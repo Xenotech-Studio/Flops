@@ -161,6 +161,7 @@ secrets/
 *.crt
 config.ini
 secrets.json
+config.py
 
 # IDE specific
 *.sublime-project

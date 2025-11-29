@@ -11,6 +11,14 @@ import os
 from utils.cos_upload import file_to_url
 import litellm
 
+# 导入配置
+try:
+    from config import LITELLM_OPENROUTER_API_KEY, LITELLM_MODEL
+except ImportError:
+    # 如果 config.py 不存在，使用环境变量作为后备
+    LITELLM_OPENROUTER_API_KEY = os.getenv("LITELLM_OPENROUTER_API_KEY", "")
+    LITELLM_MODEL = os.getenv("LITELLM_MODEL", "openrouter/openai/gpt-4o-mini")
+
 # uvicorn server:app --host 0.0.0.0 --port 8300 --reload
 
 app = FastAPI()
@@ -25,7 +33,12 @@ app.add_middleware(
 )
 
 # 配置 litellm
-os.environ.setdefault("LITELLM_OPENROUTER_API_KEY", os.getenv("LITELLM_OPENROUTER_API_KEY", ""))
+if LITELLM_OPENROUTER_API_KEY:
+    os.environ["LITELLM_OPENROUTER_API_KEY"] = LITELLM_OPENROUTER_API_KEY
+    os.environ["OPENROUTER_API_KEY"] = LITELLM_OPENROUTER_API_KEY  # 有些版本可能需要这个
+else:
+    print("⚠️ 警告: LITELLM_OPENROUTER_API_KEY 未设置")
+    print("   请检查 config.py 文件或设置环境变量 LITELLM_OPENROUTER_API_KEY")
 
 # 连接到 Redis 数据库
 # redis_client (db=21): 存储云盘文件/文件夹等业务数据
@@ -216,7 +229,6 @@ async def login(login_request: dict):
     existing_token = None
     all_tokens_records = redis_client_user.keys(f"access_token:{user_id}:*")
     for token_key in all_tokens_records:
-        print(f"Checking token: {token_key}", redis_client_user.get(token_key).decode('utf-8'))
         if redis_client_user.get(token_key).decode('utf-8') == device_name:
             # 如果找到匹配的 access token，直接返回
             existing_token = token_key.decode('utf-8').split(":")[-1]
@@ -463,13 +475,19 @@ async def chat_stream(conversation_id: str, request: dict, user_id: str = Depend
     async def generate_response():
         assistant_message = ""
         try:
-            # 使用 litellm 调用 openrouter
-            model = os.getenv("LITELLM_MODEL", "openrouter/openai/gpt-4o-mini")
+            # 检查 API Key 是否已设置
+            if not LITELLM_OPENROUTER_API_KEY or LITELLM_OPENROUTER_API_KEY.strip() == "":
+                error_msg = "LITELLM_OPENROUTER_API_KEY 未设置。请检查 config.py 文件，确保 API Key 已正确配置。"
+                yield f"data: {json.dumps({'content': '', 'error': error_msg, 'done': True})}\n\n"
+                return
             
+            # 使用 litellm 调用 openrouter
+            # 显式传递 API Key，确保认证正常
             response = litellm.completion(
-                model=model,
+                model=LITELLM_MODEL,
                 messages=llm_messages,
-                stream=True
+                stream=True,
+                api_key=LITELLM_OPENROUTER_API_KEY
             )
             
             for chunk in response:
@@ -491,8 +509,23 @@ async def chat_stream(conversation_id: str, request: dict, user_id: str = Depend
             
         except Exception as e:
             import traceback
-            error_msg = f"Error: {str(e)}"
-            traceback.print_exc()
+            error_str = str(e)
+            
+            # 格式化错误消息，对用户更友好
+            if "401" in error_str or "Unauthorized" in error_str or "No cookie auth credentials" in error_str:
+                error_msg = "API Key 认证失败。请检查 config.py 中的 LITELLM_OPENROUTER_API_KEY 是否正确设置。"
+            elif "500" in error_str or "Internal Server Error" in error_str:
+                error_msg = "OpenRouter 服务器暂时不可用，请稍后重试。"
+            elif "rate limit" in error_str.lower() or "429" in error_str:
+                error_msg = "API 调用频率过高，请稍后重试。"
+            elif "timeout" in error_str.lower():
+                error_msg = "请求超时，请稍后重试。"
+            else:
+                error_msg = f"调用 AI 模型时发生错误: {error_str}"
+            
+            # 只在非认证错误时打印详细错误信息（认证错误通常很明确）
+            if "401" not in error_str and "Unauthorized" not in error_str and "No cookie auth credentials" not in error_str:
+                traceback.print_exc()
             yield f"data: {json.dumps({'content': '', 'error': error_msg, 'done': True})}\n\n"
     
     return StreamingResponse(generate_response(), media_type="text/event-stream")

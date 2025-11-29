@@ -7,8 +7,10 @@ export default defineConfig({
   server: {
     proxy: {
       '/api': {
-        target: 'http://localhost:8300',
+        target: 'https://flops.xenotech.studio',
         changeOrigin: true,
+        secure: true, // 如果是 https，需要设置为 true
+        ws: true, // 如果需要支持 WebSocket，设置为 true
       },
     },
   },
