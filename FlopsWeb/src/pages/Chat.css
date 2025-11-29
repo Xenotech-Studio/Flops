@@ -154,3 +154,168 @@
   cursor: not-allowed;
 }
 
+/* 工具调用状态样式 - Cursor 风格 */
+.tool-calls-container {
+  width: 100%;
+  margin-top: 0.5rem;
+}
+
+.tool-calls {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+  margin-top: 0.75rem;
+}
+
+.tool-call {
+  padding: 0.875rem 1rem;
+  background: #fafafa;
+  border: 1px solid #e5e5e5;
+  border-radius: 6px;
+  border-left: 3px solid #667eea;
+  transition: all 0.2s;
+  position: relative;
+}
+
+.tool-call::before {
+  content: '';
+  position: absolute;
+  left: -1px;
+  top: 0;
+  bottom: 0;
+  width: 3px;
+  background: #667eea;
+  border-radius: 3px 0 0 3px;
+}
+
+.tool-call.running {
+  border-left-color: #ffc107;
+  background: #fffbf0;
+  animation: pulse-border 1.5s ease-in-out infinite;
+}
+
+.tool-call.running::before {
+  background: #ffc107;
+}
+
+.tool-call.completed {
+  border-left-color: #10b981;
+  background: #f0fdf4;
+}
+
+.tool-call.completed::before {
+  background: #10b981;
+}
+
+@keyframes pulse-border {
+  0%, 100% {
+    border-left-color: #ffc107;
+  }
+  50% {
+    border-left-color: #ffd54f;
+  }
+}
+
+.tool-call-header {
+  display: flex;
+  align-items: center;
+  gap: 0.625rem;
+  margin-bottom: 0.75rem;
+  font-weight: 600;
+  font-size: 0.875rem;
+  color: #1f2937;
+}
+
+.tool-icon {
+  font-size: 1rem;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+}
+
+.tool-name {
+  color: #667eea;
+  font-family: 'SF Mono', 'Monaco', 'Menlo', 'Courier New', monospace;
+  font-size: 0.875rem;
+  font-weight: 600;
+  background: rgba(102, 126, 234, 0.1);
+  padding: 0.125rem 0.5rem;
+  border-radius: 4px;
+}
+
+.tool-status {
+  margin-left: auto;
+  font-size: 0.75rem;
+  color: #6b7280;
+  font-weight: 500;
+  font-style: italic;
+  text-transform: uppercase;
+  letter-spacing: 0.025em;
+}
+
+.tool-status.completed {
+  color: #10b981;
+  font-style: normal;
+}
+
+.tool-arguments,
+.tool-result {
+  margin-top: 0.75rem;
+  padding-top: 0.75rem;
+  border-top: 1px solid #e5e7eb;
+}
+
+.tool-label {
+  display: block;
+  font-size: 0.75rem;
+  color: #6b7280;
+  margin-bottom: 0.5rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+
+.tool-call code,
+.tool-call pre {
+  display: block;
+  padding: 0.75rem;
+  background: white;
+  border: 1px solid #e5e7eb;
+  border-radius: 4px;
+  font-family: 'SF Mono', 'Monaco', 'Menlo', 'Courier New', monospace;
+  font-size: 0.8125rem;
+  overflow-x: auto;
+  margin: 0;
+  color: #1f2937;
+  line-height: 1.5;
+}
+
+.tool-call pre {
+  white-space: pre-wrap;
+  word-wrap: break-word;
+  max-height: 300px;
+  overflow-y: auto;
+  background: #f9fafb;
+}
+
+.tool-call pre::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.tool-call pre::-webkit-scrollbar-track {
+  background: #f1f1f1;
+  border-radius: 3px;
+}
+
+.tool-call pre::-webkit-scrollbar-thumb {
+  background: #cbd5e1;
+  border-radius: 3px;
+}
+
+.tool-call pre::-webkit-scrollbar-thumb:hover {
+  background: #94a3b8;
+}
+

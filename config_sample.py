@@ -5,5 +5,10 @@
 LITELLM_OPENROUTER_API_KEY = "sk-xxx"
 
 # 使用的模型名称
-LITELLM_MODEL = "openrouter/openai/gpt-4o-mini"
+# DeepSeek 模型选项：
+# - deepseek/deepseek-chat (推荐，通用聊天模型)
+# - deepseek/deepseek-coder (代码专用)
+# - deepseek/deepseek-reasoner (推理模型)
+# - deepseek/deepseek-r1:free (免费推理模型)
+LITELLM_MODEL = "deepseek/deepseek-chat"
 
