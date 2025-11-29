@@ -115,55 +115,74 @@ export default function Chat() {
       }
 
       const reader = response.body.getReader();
-      const decoder = new TextDecoder();
+      const decoder = new TextDecoder('utf-8');
       let buffer = '';
       let assistantMessageContent = '';
 
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
+      // 确保每次收到数据立即处理
+      const processChunk = async () => {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
 
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split('\n');
-        buffer = lines.pop() || '';
-
-        for (const line of lines) {
-          if (line.startsWith('data: ')) {
-            try {
-              const data = JSON.parse(line.slice(6));
-              if (data.error) {
-                throw new Error(data.error);
-              }
-              if (data.content) {
-                assistantMessageContent += data.content;
-                setCurrentResponse(assistantMessageContent);
-              }
-              if (data.done) {
-                // 流式传输完成，保存消息
-                const finalMessage = { role: 'assistant', content: assistantMessageContent };
-                setMessages((prev) => [...prev, finalMessage]);
-                setCurrentResponse('');
-                
-                // 重新加载对话以获取最新状态（包括标题等）
-                const reloadResponse = await fetch(`${API_BASE}/conversations/${currentConversationId}`, {
-                  headers: getAuthHeaders(),
-                });
-                if (reloadResponse.ok) {
-                  const updatedConv = await reloadResponse.json();
-                  setConversation(updatedConv);
-                  // 使用服务器返回的消息列表（确保一致性）
-                  setMessages(updatedConv.messages || []);
-                  // 触发对话列表更新
-                  window.dispatchEvent(new Event('conversation-updated'));
+          if (value) {
+            // 立即解码，不等待完整块
+            buffer += decoder.decode(value, { stream: true });
+            
+            // 立即处理所有完整的行
+            let newlineIndex;
+            while ((newlineIndex = buffer.indexOf('\n')) !== -1) {
+              const line = buffer.slice(0, newlineIndex);
+              buffer = buffer.slice(newlineIndex + 1);
+              
+              if (line.trim() === '') continue;  // 跳过空行
+              
+              if (line.startsWith('data: ')) {
+                try {
+                  const jsonStr = line.slice(6).trim();
+                  if (!jsonStr) continue;
+                  const data = JSON.parse(jsonStr);
+                  
+                  if (data.error) {
+                    throw new Error(data.error);
+                  }
+                  
+                  if (data.content) {
+                    assistantMessageContent += data.content;
+                    // 立即更新 UI
+                    setCurrentResponse(assistantMessageContent);
+                  }
+                  
+                  if (data.done) {
+                    // 流式传输完成
+                    const finalMessage = { role: 'assistant', content: assistantMessageContent };
+                    setMessages((prev) => [...prev, finalMessage]);
+                    setCurrentResponse('');
+                    setStreaming(false);
+                    
+                    // 重新加载对话以获取最新状态
+                    const reloadResponse = await fetch(`${API_BASE}/conversations/${currentConversationId}`, {
+                      headers: getAuthHeaders(),
+                    });
+                    if (reloadResponse.ok) {
+                      const updatedConv = await reloadResponse.json();
+                      setConversation(updatedConv);
+                      setMessages(updatedConv.messages || []);
+                      window.dispatchEvent(new Event('conversation-updated'));
+                    }
+                    assistantMessageContent = '';
+                    return;
+                  }
+                } catch (e) {
+                  console.error('解析 SSE 数据失败:', e, 'Line:', line);
                 }
-                assistantMessageContent = '';
               }
-            } catch (e) {
-              console.error('解析 SSE 数据失败:', e);
             }
           }
         }
-      }
+      };
+      
+      await processChunk();
     } catch (error) {
       console.error('发送消息失败:', error);
       setMessages((prev) => [...prev, { role: 'assistant', content: `错误: ${error.message}` }]);

@@ -8,6 +8,7 @@ from datetime import datetime
 import uuid
 import time
 import os
+import asyncio
 from utils.cos_upload import file_to_url
 import litellm
 
@@ -496,8 +497,11 @@ async def chat_stream(conversation_id: str, request: dict, user_id: str = Depend
                     if delta and hasattr(delta, 'content') and delta.content:
                         content = delta.content
                         assistant_message += content
-                        # 发送 SSE 数据
-                        yield f"data: {json.dumps({'content': content, 'done': False})}\n\n"
+                        # 发送 SSE 数据，立即刷新
+                        data = f"data: {json.dumps({'content': content, 'done': False})}\n\n"
+                        yield data
+                        # 让出控制权，确保数据立即发送（不延迟，立即让出）
+                        await asyncio.sleep(0)
             
             # 流式传输完成
             yield f"data: {json.dumps({'content': '', 'done': True})}\n\n"
@@ -528,7 +532,15 @@ async def chat_stream(conversation_id: str, request: dict, user_id: str = Depend
                 traceback.print_exc()
             yield f"data: {json.dumps({'content': '', 'error': error_msg, 'done': True})}\n\n"
     
-    return StreamingResponse(generate_response(), media_type="text/event-stream")
+    return StreamingResponse(
+        generate_response(), 
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",  # 禁用 nginx 缓冲
+        }
+    )
 
 @app.delete("/api/conversations/{conversation_id}")
 async def delete_conversation(conversation_id: str, user_id: str = Depends(get_current_user_id)):
