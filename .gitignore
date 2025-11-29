@@ -174,3 +174,5 @@ secrets.json
 .local/
 local_settings.py
 
+nginx.conf
+start.sh

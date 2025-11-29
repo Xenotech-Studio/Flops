@@ -28,13 +28,13 @@ app.add_middleware(
 os.environ.setdefault("LITELLM_OPENROUTER_API_KEY", os.getenv("LITELLM_OPENROUTER_API_KEY", ""))
 
 # 连接到 Redis 数据库
-# redis_client (db=19): 存储云盘文件/文件夹等业务数据
+# redis_client (db=21): 存储云盘文件/文件夹等业务数据
 # redis_client_user (db=7): 存储用户相关数据（用户信息、访问令牌）
 # 使用连接池提高性能
 redis_client = Redis(
     host='localhost', 
     port=6379, 
-    db=19,
+    db=21,
     decode_responses=False,  # 保持bytes格式，避免重复编码
     socket_connect_timeout=5,
     socket_timeout=5,
