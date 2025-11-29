@@ -59,6 +59,10 @@
   display: flex;
   flex-direction: column;
   gap: 1.5rem;
+  /* 优化滚动性能，减少重排 */
+  will-change: scroll-position;
+  /* 使用 contain 优化渲染 */
+  contain: layout style paint;
 }
 
 .empty-state {
@@ -73,6 +77,12 @@
 .message {
   display: flex;
   max-width: 80%;
+  /* 确保消息容器不会因为内容变化而移动 */
+  flex-shrink: 0;
+  /* 使用 contain 隔离布局，防止内容变化影响其他消息 */
+  contain: layout style;
+  /* 优化渲染性能 */
+  transform: translateZ(0);
 }
 
 .message.user {
@@ -81,6 +91,27 @@
 
 .message.assistant {
   align-self: flex-start;
+}
+
+/* 包含工具调用的消息使用固定宽度（填充式） */
+.message.assistant .tool-calls-container {
+  width: 100%;
+  max-width: 100%;
+  min-width: 100%;
+}
+
+/* 如果消息包含 tool-calls-container，确保消息容器使用固定宽度（80%） */
+.message.assistant:has(.tool-calls-container) {
+  width: 80%;
+  max-width: 80%;
+  min-width: 80%;
+}
+
+/* 兼容不支持 :has() 的浏览器，使用类名方式 */
+.message.assistant.with-tool-calls {
+  width: 80%;
+  max-width: 80%;
+  min-width: 80%;
 }
 
 .message-content {
@@ -157,14 +188,42 @@
 /* 工具调用状态样式 - Cursor 风格 */
 .tool-calls-container {
   width: 100%;
+  max-width: 100%;
   margin-top: 0.5rem;
+  display: flex;
+  flex-direction: column;
+  /* 确保容器布局稳定 */
+  align-items: flex-start;
+  /* 使用 contain 隔离布局，防止内容变化影响其他元素 */
+  contain: layout style;
+  /* 确保工具调用容器的宽度与消息容器一致 */
+  box-sizing: border-box;
+}
+
+.tool-calls-container .message-content {
+  /* 思考文本区域，允许增长但不影响工具调用位置 */
+  flex-shrink: 0;
+  margin-bottom: 0.75rem;
+  /* 确保文本区域不会推动工具调用 */
+  width: 100%;
+  box-sizing: border-box;
+  /* 优化渲染性能 */
+  will-change: contents;
 }
 
 .tool-calls {
   display: flex;
   flex-direction: column;
   gap: 1rem;
-  margin-top: 0.75rem;
+  /* 工具调用区域固定，不会被顶开 */
+  flex-shrink: 0;
+  width: 100%;
+  /* 确保工具调用区域有稳定的位置 */
+  position: relative;
+  /* 防止被思考文本的增长影响 */
+  min-height: 0;
+  /* 使用 contain 隔离布局 */
+  contain: layout;
 }
 
 .tool-call {
@@ -175,6 +234,9 @@
   border-left: 3px solid #667eea;
   transition: all 0.2s;
   position: relative;
+  /* 确保工具调用气泡始终使用填充式宽度 */
+  width: 100%;
+  box-sizing: border-box;
 }
 
 .tool-call::before {

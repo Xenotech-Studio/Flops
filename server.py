@@ -719,48 +719,107 @@ async def chat_stream(conversation_id: str, request: dict, user_id: str = Depend
                 logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 调用LLM API，消息数量: {len(llm_messages)}")
                 
                 step_start_time = time.time()
-                # 先进行非流式调用以检查是否有tool_calls
-                check_response = litellm.completion(
+                # 使用流式调用，实时输出文本内容，并在结束时检查工具调用
+                logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 开始流式调用LLM API")
+                stream_response = litellm.completion(
                     model=LITELLM_MODEL,
                     messages=llm_messages,
                     tools=TOOLS,
-                    stream=False,
+                    stream=True,  # 使用流式调用
                     api_key=LITELLM_OPENROUTER_API_KEY
                 )
-                step_duration = time.time() - step_start_time
-                logger.info(f"[{request_id}] {get_time_offset(request_start_time)} LLM API调用完成，耗时: {step_duration:.2f}秒")
                 
-                choice = check_response.choices[0]
-                message = choice.message
+                # 用于收集完整响应信息
+                tool_message_content = ""
                 tool_calls = None
+                final_choice = None
                 
-                # 检查是否有tool_calls
-                if hasattr(message, 'tool_calls') and message.tool_calls:
-                    tool_calls = message.tool_calls
-                    logger.info(f"[{request_id}] {get_time_offset(request_start_time)} LLM返回了 {len(tool_calls)} 个工具调用")
-                elif hasattr(message, 'function_call') and message.function_call:
-                    # 兼容旧格式
-                    tool_calls = [message.function_call]
-                    logger.info(f"[{request_id}] {get_time_offset(request_start_time)} LLM返回了旧格式的工具调用")
-                else:
-                    logger.info(f"[{request_id}] {get_time_offset(request_start_time)} LLM返回了普通文本响应")
+                # 实时流式输出文本内容
+                chunk_count = 0
+                for chunk in stream_response:
+                    try:
+                        if hasattr(chunk, 'choices') and chunk.choices:
+                            choice = chunk.choices[0]
+                            delta = choice.delta if hasattr(choice, 'delta') else None
+                            
+                            # 保存完整的choice对象（最后一个chunk可能包含完整信息）
+                            if hasattr(choice, 'message') and choice.message:
+                                final_choice = choice
+                            
+                            # 实时输出文本内容
+                            if delta and hasattr(delta, 'content') and delta.content:
+                                content_chunk = delta.content
+                                tool_message_content += content_chunk
+                                chunk_count += 1
+                                # 立即发送到前端
+                                data = f"data: {json.dumps({'content': content_chunk, 'done': False})}\n\n"
+                                yield data
+                                await asyncio.sleep(0)  # 让出控制权，确保立即发送
+                            
+                            # 检查是否有工具调用（在流式响应的最后几个chunk中）
+                            if delta and hasattr(delta, 'tool_calls') and delta.tool_calls:
+                                # 工具调用信息在流式响应中
+                                logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 在流式响应中检测到工具调用增量")
+                    except Exception as e:
+                        logger.warning(f"[{request_id}] {get_time_offset(request_start_time)} 流式处理chunk时出错: {e}")
+                        continue
+                
+                step_duration = time.time() - step_start_time
+                logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 流式调用完成，耗时: {step_duration:.2f}秒，收到 {chunk_count} 个文本chunks")
+                
+                # 流式响应结束后，从最后一个chunk或进行非流式调用以获取完整的工具调用信息
+                # 因为流式响应可能不包含完整的工具调用信息
+                if final_choice and hasattr(final_choice, 'message'):
+                    message = final_choice.message
+                    # 检查是否有tool_calls
+                    if hasattr(message, 'tool_calls') and message.tool_calls:
+                        tool_calls = message.tool_calls
+                        logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 从流式响应中获取到 {len(tool_calls)} 个工具调用")
+                    elif hasattr(message, 'function_call') and message.function_call:
+                        tool_calls = [message.function_call]
+                        logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 从流式响应中获取到旧格式的工具调用")
+                
+                # 如果流式响应中没有工具调用信息，进行一次非流式调用以获取完整信息
+                # 注意：这可能会重复调用API，但为了获取完整的工具调用信息是必要的
+                # 如果流式响应已经包含了工具调用信息，则跳过这一步
+                if tool_calls is None:
+                    logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 流式响应中未检测到工具调用，进行非流式调用以确认")
+                    check_start_time = time.time()
+                    check_response = litellm.completion(
+                        model=LITELLM_MODEL,
+                        messages=llm_messages,
+                        tools=TOOLS,
+                        stream=False,
+                        api_key=LITELLM_OPENROUTER_API_KEY
+                    )
+                    check_duration = time.time() - check_start_time
+                    choice = check_response.choices[0]
+                    message = choice.message
+                    
+                    # 检查是否有tool_calls
+                    if hasattr(message, 'tool_calls') and message.tool_calls:
+                        tool_calls = message.tool_calls
+                        logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 非流式调用返回了 {len(tool_calls)} 个工具调用，耗时: {check_duration:.2f}秒")
+                        # 如果流式输出中没有内容，但非流式调用有内容，使用非流式的内容
+                        if not tool_message_content and hasattr(message, 'content') and message.content:
+                            tool_message_content = message.content
+                    elif hasattr(message, 'function_call') and message.function_call:
+                        tool_calls = [message.function_call]
+                        logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 非流式调用返回了旧格式的工具调用，耗时: {check_duration:.2f}秒")
+                    else:
+                        logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 非流式调用确认：LLM返回了普通文本响应，耗时: {check_duration:.2f}秒")
+                        # 如果是普通文本响应，说明是最终回答，不需要继续处理工具调用
+                        # 但这里我们已经流式输出了内容，所以直接退出循环
+                        assistant_message = tool_message_content
+                        break
                 
                 # 如果LLM返回了tool_calls，执行工具并继续循环
                 if tool_calls:
                     logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 开始处理工具调用")
-                    # 输出assistant的消息内容（如果有）
-                    tool_message_content = message.content if hasattr(message, 'content') and message.content else ""
-                    
-                    # 明确记录是否有content内容
                     if tool_message_content:
-                        logger.info(f"[{request_id}] {get_time_offset(request_start_time)} Assistant消息内容: {tool_message_content[:100]}{'...' if len(tool_message_content) > 100 else ''} (长度: {len(tool_message_content)} 字符)")
-                        # 直接输出完整内容（工具调用前的文本通常很短，不需要模拟流式）
-                        data = f"data: {json.dumps({'content': tool_message_content, 'done': False})}\n\n"
-                        yield data
-                        await asyncio.sleep(0)  # 让出控制权，确保内容立即发送
-                        logger.info(f"[{request_id}] {get_time_offset(request_start_time)} Assistant消息内容已输出")
+                        logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 工具调用前的文本内容已流式输出，长度: {len(tool_message_content)} 字符")
                     else:
-                        logger.info(f"[{request_id}] {get_time_offset(request_start_time)} Assistant消息内容: 无 (模型直接调用工具，未输出文本)")
+                        logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 模型直接调用工具，未输出文本")
                     
                     # 添加assistant的响应（包含tool_calls）到消息列表
                     assistant_msg = {
@@ -838,79 +897,66 @@ async def chat_stream(conversation_id: str, request: dict, user_id: str = Depend
                     
                     logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 所有工具执行完成，继续下一轮循环")
                     
+                    # 保存当前步骤到 Redis（包含工具调用和工具结果）
+                    # llm_messages 已经包含了 assistant 消息（含 tool_calls）和所有 tool 消息
+                    # 需要更新整个 conversation 对象，而不是只保存 messages
+                    try:
+                        # 重新加载对话对象，确保保留其他字段（如 title, created_at 等）
+                        conversation = json.loads(redis_client_user.get(key))
+                        # 更新 messages 字段
+                        conversation["messages"] = llm_messages
+                        conversation["updated_at"] = datetime.now().isoformat()
+                        # 保存回 Redis
+                        redis_client_user.set(key, json.dumps(conversation))
+                        logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 当前步骤已保存到 Redis，消息数量: {len(llm_messages)}")
+                    except Exception as e:
+                        logger.error(f"[{request_id}] {get_time_offset(request_start_time)} 保存步骤到 Redis 失败: {e}")
+                        # 如果加载失败，至少保存 messages
+                        conversation_data = {
+                            "messages": llm_messages
+                        }
+                        redis_client_user.set(key, json.dumps(conversation_data))
+                    
+                    # 发送步骤完成信号，告知前端可以保存这一步了
+                    yield f"data: {json.dumps({'type': 'step_complete'})}\n\n"
+                    await asyncio.sleep(0)  # 让出控制权，确保信号立即发送
+                    
                     # 继续下一轮循环
                     continue
                 else:
-                    # 模型已经给出最终回答，使用真正的流式输出
-                    logger.info(f"[{request_id}] {get_time_offset(request_start_time)} LLM返回最终回答，开始真正的流式输出")
+                    # 流式响应中没有工具调用，且非流式调用确认是普通文本响应
+                    # 此时已经流式输出了内容，作为当前步骤的最终回答
+                    assistant_message = tool_message_content
                     
-                    # 先发送一个信号告知前端开始流式输出
-                    yield f"data: {json.dumps({'type': 'stream_start', 'done': False})}\n\n"
+                    # 保存当前步骤到 Redis（只有说话内容，没有工具调用）
+                    assistant_msg = {
+                        "role": "assistant",
+                        "content": assistant_message
+                    }
+                    llm_messages.append(assistant_msg)
+                    # 需要更新整个 conversation 对象，而不是只保存 messages
+                    try:
+                        # 重新加载对话对象，确保保留其他字段（如 title, created_at 等）
+                        conversation = json.loads(redis_client_user.get(key))
+                        # 更新 messages 字段
+                        conversation["messages"] = llm_messages
+                        conversation["updated_at"] = datetime.now().isoformat()
+                        # 保存回 Redis
+                        redis_client_user.set(key, json.dumps(conversation))
+                        logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 当前步骤（仅说话内容）已保存到 Redis，消息数量: {len(llm_messages)}")
+                    except Exception as e:
+                        logger.error(f"[{request_id}] {get_time_offset(request_start_time)} 保存步骤到 Redis 失败: {e}")
+                        # 如果加载失败，至少保存 messages
+                        conversation_data = {
+                            "messages": llm_messages
+                        }
+                        redis_client_user.set(key, json.dumps(conversation_data))
+                    
+                    # 发送步骤完成信号
+                    yield f"data: {json.dumps({'type': 'step_complete'})}\n\n"
                     await asyncio.sleep(0)  # 让出控制权，确保信号立即发送
                     
-                    # 使用流式调用获取最终回答
-                    stream_start_time = time.time()
-                    logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 开始调用流式LLM API")
-                    stream_response = litellm.completion(
-                        model=LITELLM_MODEL,
-                        messages=llm_messages,
-                        tools=TOOLS,
-                        stream=True,  # 真正的流式调用
-                        api_key=LITELLM_OPENROUTER_API_KEY
-                    )
-                    
-                    # 实时流式输出
-                    chunk_count = 0
-                    first_chunk_time = None
-                    last_chunk_time = None
-                    
-                    logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 开始接收流式chunks")
-                    for chunk in stream_response:
-                        try:
-                            chunk_received_time = time.time()
-                            if first_chunk_time is None:
-                                first_chunk_time = chunk_received_time
-                                first_chunk_delay = chunk_received_time - stream_start_time
-                                logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 收到第一个chunk，延迟: {first_chunk_delay:.2f}秒")
-                            
-                            # 检查chunk的结构
-                            if hasattr(chunk, 'choices') and chunk.choices:
-                                delta = chunk.choices[0].delta
-                                if hasattr(delta, 'content') and delta.content:
-                                    content_chunk = delta.content
-                                    assistant_message += content_chunk
-                                    chunk_count += 1
-                                    last_chunk_time = chunk_received_time
-                                    
-                                    # 立即发送到前端
-                                    data = f"data: {json.dumps({'content': content_chunk, 'done': False})}\n\n"
-                                    yield data
-                                    # 让出控制权，确保数据立即发送
-                                    await asyncio.sleep(0)
-                                    
-                                    # 每10个chunk记录一次进度
-                                    if chunk_count % 10 == 0:
-                                        logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 已处理 {chunk_count} 个chunks，当前内容长度: {len(assistant_message)}")
-                            else:
-                                # 记录chunk的结构以便调试
-                                logger.debug(f"[{request_id}] {get_time_offset(request_start_time)} 收到非标准chunk: {type(chunk)}, 属性: {dir(chunk)}")
-                        except Exception as e:
-                            logger.warning(f"[{request_id}] {get_time_offset(request_start_time)} 流式输出处理chunk时出错: {e}, chunk类型: {type(chunk)}")
-                            import traceback
-                            logger.debug(traceback.format_exc())
-                            continue
-                    
-                    stream_duration = time.time() - stream_start_time
-                    if first_chunk_time:
-                        time_to_first_chunk = first_chunk_time - stream_start_time
-                        logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 流式输出完成，共 {chunk_count} 个chunk，总耗时: {stream_duration:.2f}秒，首chunk延迟: {time_to_first_chunk:.2f}秒")
-                    else:
-                        logger.warning(f"[{request_id}] {get_time_offset(request_start_time)} 流式输出完成，但没有收到任何chunk！")
-                    
-                    if not assistant_message:
-                        logger.warning(f"[{request_id}] {get_time_offset(request_start_time)} LLM返回的最终回答为空")
-                    
-                    # 退出循环
+                    logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 当前步骤已流式输出，长度: {len(assistant_message)} 字符")
                     logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 工具调用循环结束，总步数: {step + 1}")
                     break
             
@@ -920,45 +966,18 @@ async def chat_stream(conversation_id: str, request: dict, user_id: str = Depend
             
             # 保存完整对话到 Redis
             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} ========== 开始保存对话到Redis ==========")
-            # 保存完整的对话历史，包括所有工具调用过程
-            final_messages = conversation.get("messages", [])
+            # 重新从 Redis 加载最新的对话对象，因为 step_complete 时可能已经更新了
+            try:
+                latest_conversation = json.loads(redis_client_user.get(key))
+                logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 从Redis重新加载对话，当前消息数量: {len(latest_conversation.get('messages', []))}")
+            except Exception as e:
+                logger.warning(f"[{request_id}] {get_time_offset(request_start_time)} 重新加载对话失败，使用原始conversation: {e}")
+                latest_conversation = conversation
             
-            # 计算已有消息的数量（用于判断哪些是新消息）
-            original_message_count = len(messages)
-            logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 原始消息数量: {original_message_count}, LLM消息数量: {len(llm_messages)}")
-            
-            # 从 llm_messages 中提取所有新的 assistant 和 tool 消息
-            # llm_messages 的前 original_message_count 条是已有消息，后面的都是新的
-            new_messages_count = 0
-            for i, msg in enumerate(llm_messages):
-                if i < original_message_count:
-                    continue  # 跳过已有消息
-                
-                new_messages_count += 1
-                if msg["role"] == "assistant":
-                    # 如果包含 tool_calls，保存完整的工具调用信息
-                    if "tool_calls" in msg:
-                        logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 保存assistant消息（含工具调用）: {len(msg.get('tool_calls', []))} 个工具")
-                        final_messages.append(msg)
-                    # 如果是最终回答（没有 tool_calls），保存内容
-                    elif msg.get("content"):
-                        logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 保存assistant消息（最终回答）: {len(msg['content'])} 字符")
-                        # 检查最后一条是否是带 tool_calls 的 assistant 消息
-                        if final_messages and final_messages[-1].get("role") == "assistant" and final_messages[-1].get("tool_calls"):
-                            # 在工具调用后添加最终回答
-                            final_messages.append({"role": "assistant", "content": msg["content"]})
-                        else:
-                            # 更新或添加最终回答
-                            if final_messages and final_messages[-1].get("role") == "assistant" and not final_messages[-1].get("tool_calls"):
-                                final_messages[-1]["content"] = msg["content"]
-                            else:
-                                final_messages.append({"role": "assistant", "content": msg["content"]})
-                elif msg["role"] == "tool":
-                    # 保存工具执行结果
-                    logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 保存tool消息: tool_call_id={msg.get('tool_call_id', 'unknown')}")
-                    final_messages.append(msg)
-            
-            logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 处理了 {new_messages_count} 条新消息")
+            # 直接使用 llm_messages 作为最终消息列表
+            # 因为 step_complete 时已经保存了中间步骤，llm_messages 应该包含所有消息
+            final_messages = llm_messages
+            logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 使用 llm_messages 作为最终消息列表，消息数量: {len(final_messages)}")
             
             # 如果最终有内容但没有保存（可能因为最终回答没有 tool_calls 且 content 为空）
             if assistant_message:
@@ -973,7 +992,9 @@ async def chat_stream(conversation_id: str, request: dict, user_id: str = Depend
                     # 更新最后一条 assistant 消息的内容
                     final_messages[-1]["content"] = assistant_message
             
-            conversation["messages"] = final_messages
+            # 更新 conversation 对象
+            latest_conversation["messages"] = final_messages
+            conversation = latest_conversation
             save_start_time = time.time()
             redis_client_user.set(key, json.dumps(conversation))
             save_duration = time.time() - save_start_time

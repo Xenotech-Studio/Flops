@@ -55,10 +55,18 @@ export default function Chat() {
     loadConversation();
   }, [conversationId, token, navigate, getAuthHeaders]);
 
-  // 滚动到底部
+  // 滚动到底部（优化：避免在思考文本流式输出时频繁滚动）
   useEffect(() => {
+    // 只在消息列表变化或工具调用状态变化时滚动，不在思考文本更新时滚动
+    // 这样可以避免工具调用气泡被顶开
+    const scrollToBottom = () => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages, currentResponse, toolCalls]);
+    };
+    
+    // 使用 setTimeout 来批量处理滚动，避免频繁触发
+    const timeoutId = setTimeout(scrollToBottom, 100);
+    return () => clearTimeout(timeoutId);
+  }, [messages, toolCalls]); // 移除 currentResponse 依赖，避免频繁滚动
 
   // 发送消息
   const sendMessage = async () => {
@@ -121,6 +129,7 @@ export default function Chat() {
       const decoder = new TextDecoder('utf-8');
       let buffer = '';
       let assistantMessageContent = '';
+      let isNewStep = false; // 标记是否是新步骤的开始
 
       // 确保每次收到数据立即处理
       const processChunk = async () => {
@@ -153,47 +162,90 @@ export default function Chat() {
                   // 处理工具调用状态
                   if (data.type === 'tool_start') {
                     flushSync(() => {
-                      setToolCalls((prev) => {
-                        const newToolCall = {
-                          id: `tool_${Date.now()}_${prev.length}`,
-                          tool_name: data.tool_name,
-                          arguments: data.arguments,
-                          status: 'running',
-                          result: null,
-                        };
-                        return [...prev, newToolCall];
+                    setToolCalls((prev) => {
+                      const newToolCall = {
+                        id: `tool_${Date.now()}_${prev.length}`,
+                        tool_name: data.tool_name,
+                        arguments: data.arguments,
+                        status: 'running',
+                        result: null,
+                      };
+                      return [...prev, newToolCall];
                       });
                     });
                   } else if (data.type === 'tool_result') {
                     flushSync(() => {
-                      setToolCalls((prev) => {
-                        // 找到最近一个相同工具名且状态为running的工具调用
-                        const updated = [...prev];
-                        for (let i = updated.length - 1; i >= 0; i--) {
-                          if (updated[i].tool_name === data.tool_name && updated[i].status === 'running') {
-                            updated[i] = {
-                              ...updated[i],
-                              status: 'completed',
-                              result: data.result,
-                            };
-                            break;
-                          }
+                    setToolCalls((prev) => {
+                      // 找到最近一个相同工具名且状态为running的工具调用
+                      const updated = [...prev];
+                      for (let i = updated.length - 1; i >= 0; i--) {
+                        if (updated[i].tool_name === data.tool_name && updated[i].status === 'running') {
+                          updated[i] = {
+                            ...updated[i],
+                            status: 'completed',
+                            result: data.result,
+                          };
+                          break;
                         }
-                        return updated;
-                      });
+                      }
+                      return updated;
                     });
+                    });
+                  } else if (data.type === 'step_complete') {
+                    // 步骤完成信号：立即重新加载对话，确保前一步骤已保存到 messages 中
+                    // 这样新步骤的内容就会显示在旧步骤之后
+                    // 注意：保留 currentResponse，因为当前步骤的内容可能还在流式输出中
+                    console.log('[step_complete] 收到步骤完成信号，重新加载对话');
+                    console.log('[step_complete] 当前 messages 数量:', messages.length);
+                    console.log('[step_complete] 当前 currentResponse 长度:', currentResponse.length);
+                    const reloadResponse = await fetch(`${API_BASE}/conversations/${currentConversationId}`, {
+                      headers: getAuthHeaders(),
+                    });
+                    if (reloadResponse.ok) {
+                      const updatedConv = await reloadResponse.json();
+                      console.log('[step_complete] 重新加载后 messages 数量:', updatedConv.messages?.length || 0);
+                      // 合并已保存的消息和当前正在流式输出的内容
+                      // 确保所有步骤都能显示
+                      setMessages(updatedConv.messages || []);
+                      // 清空工具调用状态，因为已经保存到 messages 中了
+                      setToolCalls([]);
+                      // 标记下一个 content 是新步骤的开始
+                      isNewStep = true;
+                    }
                   } else if (data.content) {
-                    // 普通内容消息
+                    // 普通内容消息（当前步骤的说话内容流式输出）
+                    // 如果这是新步骤的第一个内容，清空之前的内容
+                    if (isNewStep) {
+                      // 这是新步骤的开始，清空 currentResponse 和 assistantMessageContent 开始累积新内容
+                      setCurrentResponse('');
+                      assistantMessageContent = '';
+                      isNewStep = false;
+                    }
+                    
                     assistantMessageContent += data.content;
-                    // 立即更新 UI
+                    // 立即更新 UI（但不触发滚动）
                     setCurrentResponse(assistantMessageContent);
+                    
+                    // 只在内容更新时，如果用户已经在底部附近，才滚动
+                    // 这样可以避免工具调用气泡被顶开
+                    const scrollContainer = messagesEndRef.current?.parentElement?.parentElement;
+                    if (scrollContainer) {
+                      const isNearBottom = scrollContainer.scrollHeight - scrollContainer.scrollTop - scrollContainer.clientHeight < 100;
+                      if (isNearBottom) {
+                        // 用户已经在底部附近，可以滚动
+                        messagesEndRef.current?.scrollIntoView({ behavior: 'auto', block: 'nearest' });
+                      }
+                    }
                   } else if (data.done) {
                     // 流式传输完成
-                    const finalMessage = { role: 'assistant', content: assistantMessageContent };
-                    setMessages((prev) => [...prev, finalMessage]);
+                    // 先清空流式状态，避免在重新加载前显示混乱
                     setCurrentResponse('');
                     setStreaming(false);
                     setToolCalls([]); // 清空工具调用状态
+                    
+                    // 临时添加最终消息到列表（在重新加载前显示）
+                    const finalMessage = { role: 'assistant', content: assistantMessageContent };
+                    setMessages((prev) => [...prev, finalMessage]);
                     
                     // 重新加载对话以获取最新状态
                     const reloadResponse = await fetch(`${API_BASE}/conversations/${currentConversationId}`, {
@@ -338,60 +390,87 @@ export default function Chat() {
             const content = renderMessage();
             if (content === null) return null; // 跳过 tool 消息的单独显示
 
+            // 检查是否包含工具调用，如果是则添加 with-tool-calls 类名
+            const hasToolCalls = msg.role === 'assistant' && msg.tool_calls && msg.tool_calls.length > 0;
+            const messageClassName = `message ${msg.role}${hasToolCalls ? ' with-tool-calls' : ''}`;
+
             return (
-              <div key={index} className={`message ${msg.role}`}>
+            <div key={index} className={messageClassName}>
                 {content}
-              </div>
+            </div>
             );
           })}
-          {/* 显示流式传输中的工具调用状态 */}
-          {toolCalls.length > 0 && (
-            <div className="message assistant tool-calls-container">
-              {currentResponse && (
-                <div className="message-content">{currentResponse}</div>
-              )}
-              <div className="tool-calls">
-                {toolCalls.map((toolCall) => (
-                  <div key={toolCall.id} className={`tool-call ${toolCall.status}`}>
-                    <div className="tool-call-header">
-                      <span className="tool-icon">🔧</span>
-                      <span className="tool-name">{toolCall.tool_name}</span>
-                      {toolCall.status === 'running' && (
-                        <span className="tool-status">执行中...</span>
+          {/* 显示流式传输中的工具调用状态（只在有工具调用且不在 messages 中时显示） */}
+          {toolCalls.length > 0 && (() => {
+            // 检查这些工具调用是否已经在 messages 中保存了
+            // 如果已经保存，就不显示流式版本，避免重复
+            const lastAssistantMsg = messages.filter(m => m.role === 'assistant' && m.tool_calls).pop();
+            if (lastAssistantMsg && lastAssistantMsg.tool_calls) {
+              // 检查 toolCalls 中的工具是否都在 lastAssistantMsg.tool_calls 中
+              const allToolCallsSaved = toolCalls.every(tc => 
+                lastAssistantMsg.tool_calls.some(savedTc => 
+                  savedTc.function?.name === tc.tool_name
+                )
+              );
+              if (allToolCallsSaved) {
+                // 所有工具调用都已保存，不显示流式版本
+                return null;
+              }
+            }
+            
+            return (
+              <div className="message assistant with-tool-calls">
+                <div className="tool-calls-container">
+                  {/* 显示工具调用前的思考文本（如果有） */}
+                  {currentResponse && (
+                    <div className="message-content">{currentResponse}</div>
+                  )}
+                  {/* 显示工具调用 */}
+                  <div className="tool-calls">
+                  {toolCalls.map((toolCall) => (
+                    <div key={toolCall.id} className={`tool-call ${toolCall.status}`}>
+                      <div className="tool-call-header">
+                        <span className="tool-icon">🔧</span>
+                        <span className="tool-name">{toolCall.tool_name}</span>
+                        {toolCall.status === 'running' && (
+                          <span className="tool-status">执行中...</span>
+                        )}
+                        {toolCall.status === 'completed' && (
+                          <span className="tool-status completed">✓ 完成</span>
+                        )}
+                      </div>
+                      {toolCall.arguments && toolCall.arguments !== '{}' && (
+                        <div className="tool-arguments">
+                          <span className="tool-label">参数:</span>
+                          <code>
+                            {(() => {
+                              try {
+                                const args = typeof toolCall.arguments === 'string'
+                                  ? JSON.parse(toolCall.arguments)
+                                  : toolCall.arguments;
+                                return JSON.stringify(args, null, 2);
+                              } catch (e) {
+                                return toolCall.arguments;
+                              }
+                            })()}
+                          </code>
+                        </div>
                       )}
-                      {toolCall.status === 'completed' && (
-                        <span className="tool-status completed">✓ 完成</span>
+                      {toolCall.result && toolCall.status === 'completed' && (
+                        <div className="tool-result">
+                          <span className="tool-label">结果:</span>
+                          <pre>{JSON.stringify(toolCall.result, null, 2)}</pre>
+                        </div>
                       )}
                     </div>
-                    {toolCall.arguments && toolCall.arguments !== '{}' && (
-                      <div className="tool-arguments">
-                        <span className="tool-label">参数:</span>
-                        <code>
-                          {(() => {
-                            try {
-                              const args = typeof toolCall.arguments === 'string'
-                                ? JSON.parse(toolCall.arguments)
-                                : toolCall.arguments;
-                              return JSON.stringify(args, null, 2);
-                            } catch (e) {
-                              return toolCall.arguments;
-                            }
-                          })()}
-                        </code>
-                      </div>
-                    )}
-                    {toolCall.result && toolCall.status === 'completed' && (
-                      <div className="tool-result">
-                        <span className="tool-label">结果:</span>
-                        <pre>{JSON.stringify(toolCall.result, null, 2)}</pre>
-                      </div>
-                    )}
+                  ))}
                   </div>
-                ))}
+                </div>
               </div>
-            </div>
-          )}
-          {streaming && currentResponse && (
+            );
+          })()}
+          {/* 显示流式传输中的最终回答（只在没有工具调用时显示，确保在最后） */}
+          {streaming && currentResponse && toolCalls.length === 0 && (
             <div className="message assistant">
               <div className="message-content">{currentResponse}</div>
             </div>
