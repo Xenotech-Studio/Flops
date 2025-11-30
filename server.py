@@ -8,220 +8,8 @@ from datetime import datetime
 import uuid
 import time
 import os
-import asyncio
-import logging
 from utils.cos_upload import file_to_url
 import litellm
-
-# 配置日志
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
-    datefmt='%Y-%m-%d %H:%M:%S'
-)
-logger = logging.getLogger(__name__)
-
-def get_time_offset(start_time):
-    """获取相对于开始时间的偏移量（秒），格式化为字符串"""
-    offset = time.time() - start_time
-    return f"+{offset:.3f}s"
-
-# -------------------- Tool System --------------------
-# 最大执行步骤数
-MAX_STEPS = 10
-
-# 定义可用的工具列表
-TOOLS = [
-    {
-        "type": "function",
-        "function": {
-            "name": "get_current_time",
-            "description": "获取当前时间，返回ISO格式的时间字符串（例如：2025-11-30T03:13:54.123456）。如果需要日期信息，可以从时间字符串中提取：年份是前4位数字（2025），月份是第6-7位数字（11），日期是第9-10位数字（30）。",
-            "parameters": {
-                "type": "object",
-                "properties": {},
-                "required": []
-            }
-        }
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "get_moon_phase",
-            "description": "根据日期获取月相信息。需要提供年、月、日三个参数。如果需要获取今天的月相，应该先调用get_current_time工具获取当前时间，然后从时间字符串中提取年、月、日三个数字（例如：2025-11-30T03:17:25 中提取 year=2025, month=11, day=30）。返回月相名称（新月、上弦月、满月、下弦月等）和月相百分比（0-100，0表示新月，50表示满月）。",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "year": {
-                        "type": "integer",
-                        "description": "年份，例如：2025"
-                    },
-                    "month": {
-                        "type": "integer",
-                        "description": "月份，范围1-12，例如：11"
-                    },
-                    "day": {
-                        "type": "integer",
-                        "description": "日期，范围1-31，例如：30"
-                    }
-                },
-                "required": ["year", "month", "day"]
-            }
-        }
-    }
-]
-
-def calculate_moon_phase(year=None, month=None, day=None):
-    """
-    计算指定日期的月相
-    
-    Args:
-        year: 年份（整数）
-        month: 月份（1-12的整数）
-        day: 日期（1-31的整数）
-        如果任何参数为None，则使用当前日期
-        
-    Returns:
-        dict: 包含月相信息的字典
-    """
-    from datetime import datetime as dt, date
-    
-    # 如果没有提供完整的日期参数，使用当前日期
-    if year is None or month is None or day is None:
-        now = dt.now()
-        year = year if year is not None else now.year
-        month = month if month is not None else now.month
-        day = day if day is not None else now.day
-    
-    # 验证并创建日期对象
-    try:
-        # 验证月份范围
-        if not (1 <= month <= 12):
-            raise ValueError(f"月份必须在1-12之间，当前值: {month}")
-        
-        # 验证日期范围（粗略检查，具体日期有效性由date构造函数检查）
-        if not (1 <= day <= 31):
-            raise ValueError(f"日期必须在1-31之间，当前值: {day}")
-        
-        # 创建日期对象（会自动验证日期有效性，如2月30日会报错）
-        target_date = date(year, month, day)
-    except (ValueError, TypeError) as e:
-        # 如果日期无效，使用当前日期并记录错误
-        logger.warning(f"无效的日期参数: year={year}, month={month}, day={day}, 错误: {e}，使用当前日期")
-        now = dt.now()
-        target_date = now.date()
-        year = now.year
-        month = now.month
-        day = now.day
-    
-    # 使用一个已知的新月日期作为参考点（2024年11月1日是新月）
-    # 这个日期可以根据实际情况调整，使用较近的日期可以提高精度
-    reference_new_moon = date(2024, 11, 1)
-    
-    # 计算天数差（现在两个都是date对象）
-    days_diff = (target_date - reference_new_moon).days
-    
-    # 月相周期约为29.53天
-    lunar_cycle = 29.53059
-    # 计算月相角度（0-360度，0度是新月，180度是满月）
-    phase_angle = (days_diff % lunar_cycle) / lunar_cycle * 360
-    
-    # 计算月相百分比（0-100）
-    phase_percent = (days_diff % lunar_cycle) / lunar_cycle * 100
-    
-    # 根据角度确定月相名称
-    if phase_percent < 1.56 or phase_percent >= 98.44:
-        phase_name = "新月"
-        phase_emoji = "🌑"
-    elif phase_percent < 23.44:
-        phase_name = "蛾眉月（渐盈）"
-        phase_emoji = "🌒"
-    elif phase_percent < 26.56:
-        phase_name = "上弦月"
-        phase_emoji = "🌓"
-    elif phase_percent < 48.44:
-        phase_name = "盈凸月"
-        phase_emoji = "🌔"
-    elif phase_percent < 51.56:
-        phase_name = "满月"
-        phase_emoji = "🌕"
-    elif phase_percent < 73.44:
-        phase_name = "亏凸月"
-        phase_emoji = "🌖"
-    elif phase_percent < 76.56:
-        phase_name = "下弦月"
-        phase_emoji = "🌗"
-    else:
-        phase_name = "残月（渐亏）"
-        phase_emoji = "🌘"
-    
-    return {
-        "date": target_date.isoformat(),
-        "phase_name": phase_name,
-        "phase_emoji": phase_emoji,
-        "phase_percent": round(phase_percent, 2),
-        "days_since_new_moon": days_diff % lunar_cycle,
-        "lunar_cycle_day": round((days_diff % lunar_cycle), 2)
-    }
-
-def execute_tool(tool_call):
-    """
-    执行工具调用
-    
-    Args:
-        tool_call: litellm工具调用对象，包含name和arguments
-        
-    Returns:
-        dict: 工具执行结果
-    """
-    function_name = tool_call.function.name
-    arguments = json.loads(tool_call.function.arguments) if isinstance(tool_call.function.arguments, str) else tool_call.function.arguments
-    
-    logger.info(f"执行工具: {function_name}, 参数: {arguments}")
-    
-    if function_name == "get_current_time":
-        # 获取当前时间
-        current_time = datetime.now().isoformat()
-        result = {
-            "success": True,
-            "result": current_time,
-            "message": f"当前时间: {current_time}"
-        }
-        logger.info(f"工具执行成功: {function_name}, 结果: {result}")
-        return result
-    elif function_name == "get_moon_phase":
-        # 获取月相信息
-        if isinstance(arguments, dict):
-            year = arguments.get("year")
-            month = arguments.get("month")
-            day = arguments.get("day")
-            
-            # 尝试将字符串转换为整数（如果模型传的是字符串）
-            try:
-                year = int(year) if year is not None else None
-                month = int(month) if month is not None else None
-                day = int(day) if day is not None else None
-            except (ValueError, TypeError) as e:
-                logger.warning(f"月相工具参数类型转换失败: year={year}, month={month}, day={day}, 错误: {e}")
-                year = month = day = None
-        else:
-            year = month = day = None
-        
-        moon_phase_info = calculate_moon_phase(year=year, month=month, day=day)
-        result = {
-            "success": True,
-            "result": moon_phase_info,
-            "message": f"{moon_phase_info['phase_emoji']} {moon_phase_info['date']} 的月相是: {moon_phase_info['phase_name']} (月相百分比: {moon_phase_info['phase_percent']}%)"
-        }
-        logger.info(f"工具执行成功: {function_name}, 结果: {result}")
-        return result
-    else:
-        result = {
-            "success": False,
-            "error": f"未知的工具: {function_name}"
-        }
-        logger.warning(f"工具执行失败: {function_name}, 错误: {result['error']}")
-        return result
 
 # 导入配置
 try:
@@ -229,7 +17,7 @@ try:
 except ImportError:
     # 如果 config.py 不存在，使用环境变量作为后备
     LITELLM_OPENROUTER_API_KEY = os.getenv("LITELLM_OPENROUTER_API_KEY", "")
-    LITELLM_MODEL = os.getenv("LITELLM_MODEL", "deepseek/deepseek-chat")
+    LITELLM_MODEL = os.getenv("LITELLM_MODEL", "openrouter/openai/gpt-4o-mini")
 
 # uvicorn server:app --host 0.0.0.0 --port 8300 --reload
 
@@ -654,29 +442,18 @@ async def get_conversation(conversation_id: str, user_id: str = Depends(get_curr
 
 @app.post("/api/conversations/{conversation_id}/chat")
 async def chat_stream(conversation_id: str, request: dict, user_id: str = Depends(get_current_user_id)):
-    """流式对话接口（SSE），支持工具调用"""
-    request_id = uuid.uuid4().hex[:8]
-    request_start_time = time.time()
-    logger.info(f"[{request_id}] {get_time_offset(request_start_time)} ========== 收到聊天请求 ==========")
-    logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 用户ID: {user_id}, 对话ID: {conversation_id}")
-    
+    """流式对话接口（SSE）"""
     message = request.get("message", "").strip()
     if not message:
-        logger.warning(f"[{request_id}] {get_time_offset(request_start_time)} 消息为空，返回400错误")
         raise HTTPException(status_code=400, detail="Message is required")
-    
-    logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 用户消息: {message[:100]}{'...' if len(message) > 100 else ''}")
     
     # 获取对话
     key = f"conversation:{user_id}:{conversation_id}"
     if not redis_client_user.exists(key):
-        logger.error(f"[{request_id}] {get_time_offset(request_start_time)} 对话不存在: {conversation_id}")
         raise HTTPException(status_code=404, detail="Conversation not found")
     
-    logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 从Redis加载对话数据")
     conversation = json.loads(redis_client_user.get(key))
     messages = conversation.get("messages", [])
-    logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 当前对话已有 {len(messages)} 条消息")
     
     # 添加用户消息
     messages.append({"role": "user", "content": message})
@@ -684,370 +461,80 @@ async def chat_stream(conversation_id: str, request: dict, user_id: str = Depend
     # 如果是第一条消息，更新对话标题
     if len(messages) == 1:
         conversation["title"] = message[:50]  # 使用前50个字符作为标题
-        logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 这是第一条消息，设置对话标题: {conversation['title']}")
     
     # 更新对话时间
     conversation["updated_at"] = datetime.now().isoformat()
     
     # 先保存用户消息到 Redis
-    logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 保存用户消息到Redis")
     conversation["messages"] = messages
     redis_client_user.set(key, json.dumps(conversation))
     
     # 准备发送给 LLM 的消息（不需要 system prompt，直接回答）
     llm_messages = [{"role": msg["role"], "content": msg["content"]} for msg in messages]
-    logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 准备发送给LLM的消息数量: {len(llm_messages)}")
     
     async def generate_response():
         assistant_message = ""
         try:
-            logger.info(f"[{request_id}] {get_time_offset(request_start_time)} ========== 开始生成响应 ==========")
-            logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 使用模型: {LITELLM_MODEL}")
-            logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 可用工具数量: {len(TOOLS)}")
-            
             # 检查 API Key 是否已设置
             if not LITELLM_OPENROUTER_API_KEY or LITELLM_OPENROUTER_API_KEY.strip() == "":
-                logger.error(f"[{request_id}] {get_time_offset(request_start_time)} API Key 未设置")
                 error_msg = "LITELLM_OPENROUTER_API_KEY 未设置。请检查 config.py 文件，确保 API Key 已正确配置。"
                 yield f"data: {json.dumps({'content': '', 'error': error_msg, 'done': True})}\n\n"
                 return
             
-            # 按照 DEVNOTE 的架构实现工具调用循环
-            logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 开始工具调用循环，最大步数: {MAX_STEPS}")
-            for step in range(MAX_STEPS):
-                logger.info(f"[{request_id}] {get_time_offset(request_start_time)} --- 步骤 {step + 1}/{MAX_STEPS} ---")
-                logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 调用LLM API，消息数量: {len(llm_messages)}")
-                
-                step_start_time = time.time()
-                # 使用流式调用，实时输出文本内容，并在结束时检查工具调用
-                logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 开始流式调用LLM API")
-                stream_response = litellm.completion(
-                    model=LITELLM_MODEL,
-                    messages=llm_messages,
-                    tools=TOOLS,
-                    stream=True,  # 使用流式调用
-                    api_key=LITELLM_OPENROUTER_API_KEY
-                )
-                
-                # 用于收集完整响应信息
-                tool_message_content = ""
-                tool_calls = None
-                final_choice = None
-                
-                # 实时流式输出文本内容
-                chunk_count = 0
-                for chunk in stream_response:
-                    try:
-                        if hasattr(chunk, 'choices') and chunk.choices:
-                            choice = chunk.choices[0]
-                            delta = choice.delta if hasattr(choice, 'delta') else None
-                            
-                            # 保存完整的choice对象（最后一个chunk可能包含完整信息）
-                            if hasattr(choice, 'message') and choice.message:
-                                final_choice = choice
-                            
-                            # 实时输出文本内容
-                            if delta and hasattr(delta, 'content') and delta.content:
-                                content_chunk = delta.content
-                                tool_message_content += content_chunk
-                                chunk_count += 1
-                                # 立即发送到前端
-                                data = f"data: {json.dumps({'content': content_chunk, 'done': False})}\n\n"
-                                yield data
-                                await asyncio.sleep(0)  # 让出控制权，确保立即发送
-                            
-                            # 检查是否有工具调用（在流式响应的最后几个chunk中）
-                            if delta and hasattr(delta, 'tool_calls') and delta.tool_calls:
-                                # 工具调用信息在流式响应中
-                                logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 在流式响应中检测到工具调用增量")
-                    except Exception as e:
-                        logger.warning(f"[{request_id}] {get_time_offset(request_start_time)} 流式处理chunk时出错: {e}")
-                        continue
-                
-                step_duration = time.time() - step_start_time
-                logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 流式调用完成，耗时: {step_duration:.2f}秒，收到 {chunk_count} 个文本chunks")
-                
-                # 流式响应结束后，从最后一个chunk或进行非流式调用以获取完整的工具调用信息
-                # 因为流式响应可能不包含完整的工具调用信息
-                if final_choice and hasattr(final_choice, 'message'):
-                    message = final_choice.message
-                    # 检查是否有tool_calls
-                    if hasattr(message, 'tool_calls') and message.tool_calls:
-                        tool_calls = message.tool_calls
-                        logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 从流式响应中获取到 {len(tool_calls)} 个工具调用")
-                    elif hasattr(message, 'function_call') and message.function_call:
-                        tool_calls = [message.function_call]
-                        logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 从流式响应中获取到旧格式的工具调用")
-                
-                # 如果流式响应中没有工具调用信息，进行一次非流式调用以获取完整信息
-                # 注意：这可能会重复调用API，但为了获取完整的工具调用信息是必要的
-                # 如果流式响应已经包含了工具调用信息，则跳过这一步
-                if tool_calls is None:
-                    logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 流式响应中未检测到工具调用，进行非流式调用以确认")
-                    check_start_time = time.time()
-                    check_response = litellm.completion(
-                        model=LITELLM_MODEL,
-                        messages=llm_messages,
-                        tools=TOOLS,
-                        stream=False,
-                        api_key=LITELLM_OPENROUTER_API_KEY
-                    )
-                    check_duration = time.time() - check_start_time
-                    choice = check_response.choices[0]
-                    message = choice.message
-                    
-                    # 检查是否有tool_calls
-                    if hasattr(message, 'tool_calls') and message.tool_calls:
-                        tool_calls = message.tool_calls
-                        logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 非流式调用返回了 {len(tool_calls)} 个工具调用，耗时: {check_duration:.2f}秒")
-                        # 如果流式输出中没有内容，但非流式调用有内容，使用非流式的内容
-                        if not tool_message_content and hasattr(message, 'content') and message.content:
-                            tool_message_content = message.content
-                    elif hasattr(message, 'function_call') and message.function_call:
-                        tool_calls = [message.function_call]
-                        logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 非流式调用返回了旧格式的工具调用，耗时: {check_duration:.2f}秒")
-                    else:
-                        logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 非流式调用确认：LLM返回了普通文本响应，耗时: {check_duration:.2f}秒")
-                        # 如果是普通文本响应，说明是最终回答，不需要继续处理工具调用
-                        # 但这里我们已经流式输出了内容，所以直接退出循环
-                        assistant_message = tool_message_content
-                        break
-                
-                # 如果LLM返回了tool_calls，执行工具并继续循环
-                if tool_calls:
-                    logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 开始处理工具调用")
-                    if tool_message_content:
-                        logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 工具调用前的文本内容已流式输出，长度: {len(tool_message_content)} 字符")
-                    else:
-                        logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 模型直接调用工具，未输出文本")
-                    
-                    # 添加assistant的响应（包含tool_calls）到消息列表
-                    assistant_msg = {
-                        "role": "assistant",
-                        "content": tool_message_content if tool_message_content else None
-                    }
-                    
-                    # 转换tool_calls为字典格式
-                    tool_calls_dict = []
-                    for tc in tool_calls:
-                        if hasattr(tc, 'function'):
-                            # 新格式：tool_calls是对象列表
-                            tool_calls_dict.append({
-                                "id": tc.id if hasattr(tc, 'id') else f"call_{uuid.uuid4().hex[:8]}",
-                                "type": tc.type if hasattr(tc, 'type') else "function",
-                                "function": {
-                                    "name": tc.function.name if hasattr(tc.function, 'name') else "",
-                                    "arguments": tc.function.arguments if hasattr(tc.function, 'arguments') else "{}"
-                                }
-                            })
-                        else:
-                            # 旧格式：function_call是单个对象
-                            tool_calls_dict.append({
-                                "id": f"call_{uuid.uuid4().hex[:8]}",
-                                "type": "function",
-                                "function": {
-                                    "name": tc.name if hasattr(tc, 'name') else "",
-                                    "arguments": tc.arguments if hasattr(tc, 'arguments') else "{}"
-                                }
-                            })
-                    
-                    if tool_calls_dict:
-                        assistant_msg["tool_calls"] = tool_calls_dict
-                    llm_messages.append(assistant_msg)
-                    
-                    # 执行每个tool_call
-                    for i, tc in enumerate(tool_calls):
-                        tool_name = tool_calls_dict[i]['function']['name']
-                        tool_args = tool_calls_dict[i]['function']['arguments']
-                        
-                        logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 执行工具 {i+1}/{len(tool_calls)}: {tool_name}")
-                        logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 工具参数: {tool_args[:200]}{'...' if len(str(tool_args)) > 200 else ''}")
-                        
-                        # 发送工具调用开始事件
-                        yield f"data: {json.dumps({'type': 'tool_start', 'tool_name': tool_name, 'arguments': tool_args})}\n\n"
-                        await asyncio.sleep(0)  # 让出控制权，确保事件立即发送
-                        
-                        tool_call_obj = type('ToolCall', (), {
-                            'id': tool_calls_dict[i]['id'],
-                            'type': tool_calls_dict[i]['type'],
-                            'function': type('Function', (), {
-                                'name': tool_name,
-                                'arguments': tool_args
-                            })()
-                        })()
-                        
-                        tool_start_time = time.time()
-                        result = execute_tool(tool_call_obj)
-                        tool_duration = time.time() - tool_start_time
-                        logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 工具执行完成，耗时: {tool_duration:.3f}秒")
-                        logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 工具执行结果: {json.dumps(result)[:200]}{'...' if len(json.dumps(result)) > 200 else ''}")
-                        
-                        # 发送工具调用结果事件
-                        yield f"data: {json.dumps({'type': 'tool_result', 'tool_name': tool_name, 'result': result})}\n\n"
-                        await asyncio.sleep(0)  # 让出控制权，确保事件立即发送
-                        
-                        # 添加tool结果到消息列表
-                        tool_call_id = tool_calls_dict[i]['id']
-                        llm_messages.append({
-                            "role": "tool",
-                            "tool_call_id": tool_call_id,
-                            "content": json.dumps(result)
-                        })
-                        logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 工具结果已添加到消息列表")
-                    
-                    logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 所有工具执行完成，继续下一轮循环")
-                    
-                    # 保存当前步骤到 Redis（包含工具调用和工具结果）
-                    # llm_messages 已经包含了 assistant 消息（含 tool_calls）和所有 tool 消息
-                    # 需要更新整个 conversation 对象，而不是只保存 messages
-                    try:
-                        # 重新加载对话对象，确保保留其他字段（如 title, created_at 等）
-                        conversation = json.loads(redis_client_user.get(key))
-                        # 更新 messages 字段
-                        conversation["messages"] = llm_messages
-                        conversation["updated_at"] = datetime.now().isoformat()
-                        # 保存回 Redis
-                        redis_client_user.set(key, json.dumps(conversation))
-                        logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 当前步骤已保存到 Redis，消息数量: {len(llm_messages)}")
-                    except Exception as e:
-                        logger.error(f"[{request_id}] {get_time_offset(request_start_time)} 保存步骤到 Redis 失败: {e}")
-                        # 如果加载失败，至少保存 messages
-                        conversation_data = {
-                            "messages": llm_messages
-                        }
-                        redis_client_user.set(key, json.dumps(conversation_data))
-                    
-                    # 发送步骤完成信号，告知前端可以保存这一步了
-                    yield f"data: {json.dumps({'type': 'step_complete'})}\n\n"
-                    await asyncio.sleep(0)  # 让出控制权，确保信号立即发送
-                    
-                    # 继续下一轮循环
-                    continue
-                else:
-                    # 流式响应中没有工具调用，且非流式调用确认是普通文本响应
-                    # 此时已经流式输出了内容，作为当前步骤的最终回答
-                    assistant_message = tool_message_content
-                    
-                    # 保存当前步骤到 Redis（只有说话内容，没有工具调用）
-                    assistant_msg = {
-                        "role": "assistant",
-                        "content": assistant_message
-                    }
-                    llm_messages.append(assistant_msg)
-                    # 需要更新整个 conversation 对象，而不是只保存 messages
-                    try:
-                        # 重新加载对话对象，确保保留其他字段（如 title, created_at 等）
-                        conversation = json.loads(redis_client_user.get(key))
-                        # 更新 messages 字段
-                        conversation["messages"] = llm_messages
-                        conversation["updated_at"] = datetime.now().isoformat()
-                        # 保存回 Redis
-                        redis_client_user.set(key, json.dumps(conversation))
-                        logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 当前步骤（仅说话内容）已保存到 Redis，消息数量: {len(llm_messages)}")
-                    except Exception as e:
-                        logger.error(f"[{request_id}] {get_time_offset(request_start_time)} 保存步骤到 Redis 失败: {e}")
-                        # 如果加载失败，至少保存 messages
-                        conversation_data = {
-                            "messages": llm_messages
-                        }
-                        redis_client_user.set(key, json.dumps(conversation_data))
-                    
-                    # 发送步骤完成信号
-                    yield f"data: {json.dumps({'type': 'step_complete'})}\n\n"
-                    await asyncio.sleep(0)  # 让出控制权，确保信号立即发送
-                    
-                    logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 当前步骤已流式输出，长度: {len(assistant_message)} 字符")
-                    logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 工具调用循环结束，总步数: {step + 1}")
-                    break
+            # 使用 litellm 调用 openrouter
+            # 显式传递 API Key，确保认证正常
+            response = litellm.completion(
+                model=LITELLM_MODEL,
+                messages=llm_messages,
+                stream=True,
+                api_key=LITELLM_OPENROUTER_API_KEY
+            )
+            
+            for chunk in response:
+                if chunk.choices and len(chunk.choices) > 0:
+                    delta = chunk.choices[0].delta
+                    if delta and hasattr(delta, 'content') and delta.content:
+                        content = delta.content
+                        assistant_message += content
+                        # 发送 SSE 数据
+                        yield f"data: {json.dumps({'content': content, 'done': False})}\n\n"
             
             # 流式传输完成
-            logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 流式传输完成，发送done信号")
             yield f"data: {json.dumps({'content': '', 'done': True})}\n\n"
             
             # 保存完整对话到 Redis
-            logger.info(f"[{request_id}] {get_time_offset(request_start_time)} ========== 开始保存对话到Redis ==========")
-            # 重新从 Redis 加载最新的对话对象，因为 step_complete 时可能已经更新了
-            try:
-                latest_conversation = json.loads(redis_client_user.get(key))
-                logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 从Redis重新加载对话，当前消息数量: {len(latest_conversation.get('messages', []))}")
-            except Exception as e:
-                logger.warning(f"[{request_id}] {get_time_offset(request_start_time)} 重新加载对话失败，使用原始conversation: {e}")
-                latest_conversation = conversation
-            
-            # 直接使用 llm_messages 作为最终消息列表
-            # 因为 step_complete 时已经保存了中间步骤，llm_messages 应该包含所有消息
-            final_messages = llm_messages
-            logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 使用 llm_messages 作为最终消息列表，消息数量: {len(final_messages)}")
-            
-            # 如果最终有内容但没有保存（可能因为最终回答没有 tool_calls 且 content 为空）
-            if assistant_message:
-                # 检查最后一条是否是带 tool_calls 的 assistant 消息
-                if final_messages and final_messages[-1].get("role") == "assistant" and final_messages[-1].get("tool_calls"):
-                    # 在工具调用后添加最终回答
-                    final_messages.append({"role": "assistant", "content": assistant_message})
-                elif not final_messages or final_messages[-1].get("role") != "assistant" or final_messages[-1].get("tool_calls"):
-                    # 如果最后一条不是普通 assistant 消息，添加最终回答
-                    final_messages.append({"role": "assistant", "content": assistant_message})
-                elif final_messages[-1].get("role") == "assistant" and not final_messages[-1].get("tool_calls"):
-                    # 更新最后一条 assistant 消息的内容
-                    final_messages[-1]["content"] = assistant_message
-            
-            # 更新 conversation 对象
-            latest_conversation["messages"] = final_messages
-            conversation = latest_conversation
-            save_start_time = time.time()
+            messages.append({"role": "assistant", "content": assistant_message})
+            conversation["messages"] = messages
             redis_client_user.set(key, json.dumps(conversation))
-            save_duration = time.time() - save_start_time
-            logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 对话保存完成，耗时: {save_duration:.3f}秒")
-            logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 最终消息数量: {len(final_messages)}")
-            
-            total_duration = time.time() - request_start_time
-            logger.info(f"[{request_id}] {get_time_offset(request_start_time)} ========== 请求处理完成 ==========")
-            logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 总耗时: {total_duration:.2f}秒")
             
         except Exception as e:
             import traceback
             error_str = str(e)
-            logger.error(f"[{request_id}] {get_time_offset(request_start_time)} ========== 发生错误 ==========")
-            logger.error(f"[{request_id}] {get_time_offset(request_start_time)} 错误类型: {type(e).__name__}")
-            logger.error(f"[{request_id}] {get_time_offset(request_start_time)} 错误信息: {error_str}")
-            logger.error(f"[{request_id}] {get_time_offset(request_start_time)} 错误堆栈:")
-            traceback.print_exc()
             
             # 格式化错误消息，对用户更友好
             if "401" in error_str or "Unauthorized" in error_str or "No cookie auth credentials" in error_str:
                 error_msg = "API Key 认证失败。请检查 config.py 中的 LITELLM_OPENROUTER_API_KEY 是否正确设置。"
-                logger.error(f"[{request_id}] {get_time_offset(request_start_time)} API Key 认证失败")
             elif "500" in error_str or "Internal Server Error" in error_str:
                 error_msg = "OpenRouter 服务器暂时不可用，请稍后重试。"
-                logger.error(f"[{request_id}] {get_time_offset(request_start_time)} OpenRouter 服务器错误")
             elif "rate limit" in error_str.lower() or "429" in error_str:
                 error_msg = "API 调用频率过高，请稍后重试。"
-                logger.warning(f"[{request_id}] {get_time_offset(request_start_time)} API 调用频率限制")
             elif "timeout" in error_str.lower():
                 error_msg = "请求超时，请稍后重试。"
-                logger.error(f"[{request_id}] {get_time_offset(request_start_time)} 请求超时")
             else:
                 error_msg = f"调用 AI 模型时发生错误: {error_str}"
-                logger.error(f"[{request_id}] {get_time_offset(request_start_time)} 未知错误: {error_str}")
             
-            # 打印详细错误信息
-            logger.error(f"[{request_id}] {get_time_offset(request_start_time)} 完整错误堆栈:")
-            traceback.print_exc()
+            # 只在非认证错误时打印详细错误信息（认证错误通常很明确）
+            if "401" not in error_str and "Unauthorized" not in error_str and "No cookie auth credentials" not in error_str:
+                traceback.print_exc()
             yield f"data: {json.dumps({'content': '', 'error': error_msg, 'done': True})}\n\n"
-            total_duration = time.time() - request_start_time
-            logger.info(f"[{request_id}] {get_time_offset(request_start_time)} ========== 错误处理完成 ==========")
-            logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 总耗时: {total_duration:.2f}秒")
     
     return StreamingResponse(
         generate_response(), 
         media_type="text/event-stream",
         headers={
-            "Cache-Control": "no-cache, no-transform",
+            "Cache-Control": "no-cache",
             "Connection": "keep-alive",
             "X-Accel-Buffering": "no",  # 禁用 nginx 缓冲
-            "Content-Type": "text/event-stream",
-            "Transfer-Encoding": "chunked",
         }
     )
 
@@ -1066,4 +553,41 @@ async def delete_conversation(conversation_id: str, user_id: str = Depends(get_c
     redis_client_user.srem(conversations_key, conversation_id)
     
     return {"message": "Conversation deleted successfully"}
+
+# -------------------- Admin Column Width APIs --------------------
+@app.get("/api/admin/column-widths")
+async def get_column_widths(user_id: str = Depends(get_current_user_id)):
+    """获取用户的列宽设置（仅限 steven）"""
+    # 检查用户是否是管理员
+    key = f"user:{user_id}"
+    if not redis_client_user.exists(key):
+        raise HTTPException(status_code=404, detail="User not found")
+    user = json.loads(redis_client_user.get(key))
+    if user.get("id") != "steven":
+        raise HTTPException(status_code=403, detail="Access denied. Admin only.")
+    
+    # 从 Redis 获取列宽设置
+    column_widths_key = f"admin_column_widths:{user_id}"
+    if redis_client_user.exists(column_widths_key):
+        column_widths_data = redis_client_user.get(column_widths_key)
+        return json.loads(column_widths_data)
+    else:
+        return {}
+
+@app.post("/api/admin/column-widths")
+async def save_column_widths(column_widths: dict, user_id: str = Depends(get_current_user_id)):
+    """保存用户的列宽设置（仅限 steven）"""
+    # 检查用户是否是管理员
+    key = f"user:{user_id}"
+    if not redis_client_user.exists(key):
+        raise HTTPException(status_code=404, detail="User not found")
+    user = json.loads(redis_client_user.get(key))
+    if user.get("id") != "steven":
+        raise HTTPException(status_code=403, detail="Access denied. Admin only.")
+    
+    # 保存列宽设置到 Redis
+    column_widths_key = f"admin_column_widths:{user_id}"
+    redis_client_user.set(column_widths_key, json.dumps(column_widths))
+    
+    return {"message": "Column widths saved successfully", "column_widths": column_widths}
 
