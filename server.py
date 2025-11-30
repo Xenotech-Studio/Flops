@@ -13,6 +13,12 @@ import logging
 from utils.cos_upload import file_to_url
 import litellm
 
+# 导入工具系统
+from tools.registry import register_tool, get_tools_for_domain, get_tool_handler, get_available_domains, TOOL_REGISTRY
+from tools.navigation import set_redis_client, list_tool_packages_handler, enter_tool_package_handler, exit_tool_package_handler
+from tools.general.tools import get_current_time_handler, get_moon_phase_handler
+from tools.flowtask.tools import get_tasks_handler
+
 # 配置日志
 logging.basicConfig(
     level=logging.INFO,
@@ -30,146 +36,184 @@ def get_time_offset(start_time):
 # 最大执行步骤数
 MAX_STEPS = 10
 
-# 定义可用的工具列表
-TOOLS = [
-    {
+# 初始化工具注册表
+def init_tool_registry():
+    """初始化工具注册表，注册所有工具"""
+    
+    # 设置 Redis 客户端（用于导航工具）
+    # 注意：这里先设置 None，在 redis_client_user 初始化后再设置
+    # 实际设置在 redis_client_user 初始化后调用 set_redis_client(redis_client_user)
+    
+    # 注册导航工具（/tools 路径）
+    register_tool(
+        "/tools",
+        "list_tool_packages",
+        {
+            "type": "function",
+            "function": {
+                "name": "list_tool_packages",
+                "description": "列出所有可用的工具包。每个工具包包含一组相关的工具。执行此工具可以查看有哪些工具包可用。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {},
+                    "required": []
+                }
+            }
+        },
+        list_tool_packages_handler
+    )
+    
+    # 注册进入工具包工具（/tools 路径）
+    register_tool(
+        "/tools",
+        "enter_tool_package",
+        {
+            "type": "function",
+            "function": {
+                "name": "enter_tool_package",
+                "description": "进入某个工具包。执行此工具将使得下一次任务循环展开该工具包下的所有工具。需要先调用 list_tool_packages 查看可用工具包。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "package_path": {
+                            "type": "string",
+                            "description": "工具包路径，例如：'/tools/flowtask' 或 '/tools/general'。必须是 list_tool_packages 返回的路径之一。"
+                        }
+                    },
+                    "required": ["package_path"]
+                }
+            }
+        },
+        enter_tool_package_handler
+    )
+    
+    # 注册退出工具包工具（子路径，如 /tools/flowtask）
+    # 这个工具会在所有子路径中注册
+    exit_tool_def = {
         "type": "function",
         "function": {
-            "name": "get_current_time",
-            "description": "获取当前时间，返回ISO格式的时间字符串（例如：2025-11-30T03:13:54.123456）。如果需要日期信息，可以从时间字符串中提取：年份是前4位数字（2025），月份是第6-7位数字（11），日期是第9-10位数字（30）。",
+            "name": "exit_tool_package",
+            "description": "退出当前工具包，返回到工具导航界面。执行此工具将会使得下次任务循环退回到更general的索引性工具，以便你展开其他的工具包。",
             "parameters": {
                 "type": "object",
                 "properties": {},
                 "required": []
             }
         }
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "get_moon_phase",
-            "description": "根据日期获取月相信息。需要提供年、月、日三个参数。如果需要获取今天的月相，应该先调用get_current_time工具获取当前时间，然后从时间字符串中提取年、月、日三个数字（例如：2025-11-30T03:17:25 中提取 year=2025, month=11, day=30）。返回月相名称（新月、上弦月、满月、下弦月等）和月相百分比（0-100，0表示新月，50表示满月）。",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "year": {
-                        "type": "integer",
-                        "description": "年份，例如：2025"
-                    },
-                    "month": {
-                        "type": "integer",
-                        "description": "月份，范围1-12，例如：11"
-                    },
-                    "day": {
-                        "type": "integer",
-                        "description": "日期，范围1-31，例如：30"
-                    }
-                },
-                "required": ["year", "month", "day"]
+    }
+    
+    # 注册通用工具（/tools/general 路径）
+    register_tool(
+        "/tools/general",
+        "get_current_time",
+        {
+            "type": "function",
+            "function": {
+                "name": "get_current_time",
+                "description": "获取当前时间，返回ISO格式的时间字符串（例如：2025-11-30T03:13:54.123456）。如果需要日期信息，可以从时间字符串中提取：年份是前4位数字（2025），月份是第6-7位数字（11），日期是第9-10位数字（30）。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {},
+                    "required": []
+                }
             }
-        }
-    }
-]
+        },
+        get_current_time_handler
+    )
+    
+    register_tool(
+        "/tools/general",
+        "get_moon_phase",
+        {
+            "type": "function",
+            "function": {
+                "name": "get_moon_phase",
+                "description": "根据日期获取月相信息。需要提供年、月、日三个参数。如果需要获取今天的月相，应该先调用get_current_time工具获取当前时间，然后从时间字符串中提取年、月、日三个数字（例如：2025-11-30T03:17:25 中提取 year=2025, month=11, day=30）。返回月相名称（新月、上弦月、满月、下弦月等）和月相百分比（0-100，0表示新月，50表示满月）。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "year": {
+                            "type": "integer",
+                            "description": "年份，例如：2025"
+                        },
+                        "month": {
+                            "type": "integer",
+                            "description": "月份，范围1-12，例如：11"
+                        },
+                        "day": {
+                            "type": "integer",
+                            "description": "日期，范围1-31，例如：30"
+                        }
+                    },
+                    "required": ["year", "month", "day"]
+                }
+            }
+        },
+        get_moon_phase_handler
+    )
+    
+    # 在所有子路径注册退出工具
+    # 注意：FlowTask 工具会在后续注册时添加退出工具
+    # 这里先为 general 路径注册
+    register_tool("/tools/general", "exit_tool_package", exit_tool_def, exit_tool_package_handler)
+    
+    # 注册 FlowTask 工具（/tools/flowtask 路径）
+    register_tool(
+        "/tools/flowtask",
+        "get_tasks",
+        {
+            "type": "function",
+            "function": {
+                "name": "get_tasks",
+                "description": "获取当前用户的任务列表。默认返回当前用户的所有任务（包括所有项目中的任务）。支持按日期和完成状态过滤。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "year": {
+                            "type": "integer",
+                            "description": "年份（可选），用于按日期过滤任务。如果指定了 year，可以进一步指定 month 和 day。"
+                        },
+                        "month": {
+                            "type": "integer",
+                            "description": "月份 1-12（可选），必须与 year 一起使用。如果指定了 month，可以进一步指定 day。"
+                        },
+                        "day": {
+                            "type": "integer",
+                            "description": "日期 1-31（可选），必须与 month 和 year 一起使用。"
+                        },
+                        "done": {
+                            "type": "boolean",
+                            "description": "完成状态（可选）。True 表示只返回已完成的任务，False 表示只返回未完成的任务，不指定则返回所有任务。"
+                        },
+                        "date_field": {
+                            "type": "string",
+                            "description": "用于过滤的日期字段（可选，默认 'createddatetime'）。重要提示：如果要查询任务的截止日期，应使用 'enddatetime'；如果要查询任务的创建时间，使用 'createddatetime'；如果要查询任务的开始时间，使用 'startdatetime'。可选值：'createddatetime'（创建时间）、'startdatetime'（开始时间）、'enddatetime'（截止时间/到期时间，常用于查询今天或未来的任务）、'lastediteddatetime'（最后编辑时间）。",
+                            "enum": ["createddatetime", "startdatetime", "enddatetime", "lastediteddatetime"]
+                        }
+                    },
+                    "required": []
+                }
+            }
+        },
+        get_tasks_handler
+    )
+    
+    # 为 FlowTask 路径注册退出工具
+    register_tool("/tools/flowtask", "exit_tool_package", exit_tool_def, exit_tool_package_handler)
 
-def calculate_moon_phase(year=None, month=None, day=None):
-    """
-    计算指定日期的月相
-    
-    Args:
-        year: 年份（整数）
-        month: 月份（1-12的整数）
-        day: 日期（1-31的整数）
-        如果任何参数为None，则使用当前日期
-        
-    Returns:
-        dict: 包含月相信息的字典
-    """
-    from datetime import datetime as dt, date
-    
-    # 如果没有提供完整的日期参数，使用当前日期
-    if year is None or month is None or day is None:
-        now = dt.now()
-        year = year if year is not None else now.year
-        month = month if month is not None else now.month
-        day = day if day is not None else now.day
-    
-    # 验证并创建日期对象
-    try:
-        # 验证月份范围
-        if not (1 <= month <= 12):
-            raise ValueError(f"月份必须在1-12之间，当前值: {month}")
-        
-        # 验证日期范围（粗略检查，具体日期有效性由date构造函数检查）
-        if not (1 <= day <= 31):
-            raise ValueError(f"日期必须在1-31之间，当前值: {day}")
-        
-        # 创建日期对象（会自动验证日期有效性，如2月30日会报错）
-        target_date = date(year, month, day)
-    except (ValueError, TypeError) as e:
-        # 如果日期无效，使用当前日期并记录错误
-        logger.warning(f"无效的日期参数: year={year}, month={month}, day={day}, 错误: {e}，使用当前日期")
-        now = dt.now()
-        target_date = now.date()
-        year = now.year
-        month = now.month
-        day = now.day
-    
-    # 使用一个已知的新月日期作为参考点（2024年11月1日是新月）
-    # 这个日期可以根据实际情况调整，使用较近的日期可以提高精度
-    reference_new_moon = date(2024, 11, 1)
-    
-    # 计算天数差（现在两个都是date对象）
-    days_diff = (target_date - reference_new_moon).days
-    
-    # 月相周期约为29.53天
-    lunar_cycle = 29.53059
-    # 计算月相角度（0-360度，0度是新月，180度是满月）
-    phase_angle = (days_diff % lunar_cycle) / lunar_cycle * 360
-    
-    # 计算月相百分比（0-100）
-    phase_percent = (days_diff % lunar_cycle) / lunar_cycle * 100
-    
-    # 根据角度确定月相名称
-    if phase_percent < 1.56 or phase_percent >= 98.44:
-        phase_name = "新月"
-        phase_emoji = "🌑"
-    elif phase_percent < 23.44:
-        phase_name = "蛾眉月（渐盈）"
-        phase_emoji = "🌒"
-    elif phase_percent < 26.56:
-        phase_name = "上弦月"
-        phase_emoji = "🌓"
-    elif phase_percent < 48.44:
-        phase_name = "盈凸月"
-        phase_emoji = "🌔"
-    elif phase_percent < 51.56:
-        phase_name = "满月"
-        phase_emoji = "🌕"
-    elif phase_percent < 73.44:
-        phase_name = "亏凸月"
-        phase_emoji = "🌖"
-    elif phase_percent < 76.56:
-        phase_name = "下弦月"
-        phase_emoji = "🌗"
-    else:
-        phase_name = "残月（渐亏）"
-        phase_emoji = "🌘"
-    
-    return {
-        "date": target_date.isoformat(),
-        "phase_name": phase_name,
-        "phase_emoji": phase_emoji,
-        "phase_percent": round(phase_percent, 2),
-        "days_since_new_moon": days_diff % lunar_cycle,
-        "lunar_cycle_day": round((days_diff % lunar_cycle), 2)
-    }
+# 初始化工具注册表
+init_tool_registry()
 
-async def execute_tool(tool_call):
+
+async def execute_tool(tool_call, current_domain: str, user_id: str, conversation_id: str):
     """
     执行工具调用（异步版本，避免阻塞事件循环）
     
     Args:
         tool_call: litellm工具调用对象，包含name和arguments
+        current_domain: 当前工具路径，如 "/tools" 或 "/tools/flowtask"
+        user_id: 用户ID（用于导航工具）
+        conversation_id: 对话ID（用于导航工具）
         
     Returns:
         dict: 工具执行结果
@@ -177,58 +221,97 @@ async def execute_tool(tool_call):
     function_name = tool_call.function.name
     arguments = json.loads(tool_call.function.arguments) if isinstance(tool_call.function.arguments, str) else tool_call.function.arguments
     
-    logger.info(f"执行工具: {function_name}, 参数: {arguments}")
+    logger.info(f"执行工具: {function_name}, 参数: {arguments}, 当前路径: {current_domain}")
     
-    if function_name == "get_current_time":
-        # 测试：添加延迟，模拟耗时操作（使用异步sleep，不阻塞事件循环）
-        logger.info(f"工具 {function_name} 开始执行，等待10秒...")
-        await asyncio.sleep(10)  # 使用异步sleep，不阻塞事件循环
-        logger.info(f"工具 {function_name} 延迟完成，继续执行")
-        
-        # 获取当前时间
-        current_time = datetime.now().isoformat()
-        result = {
-            "success": True,
-            "result": current_time,
-            "message": f"当前时间: {current_time}"
-        }
-        logger.info(f"工具执行成功: {function_name}, 结果: {result}")
-        return result
-    elif function_name == "get_moon_phase":
-        # 测试：添加延迟，模拟耗时操作（使用异步sleep，不阻塞事件循环）
-        logger.info(f"工具 {function_name} 开始执行，等待10秒...")
-        await asyncio.sleep(10)  # 使用异步sleep，不阻塞事件循环
-        logger.info(f"工具 {function_name} 延迟完成，继续执行")
-        
-        # 获取月相信息
-        if isinstance(arguments, dict):
-            year = arguments.get("year")
-            month = arguments.get("month")
-            day = arguments.get("day")
+    # 从注册表获取工具处理函数
+    handler = get_tool_handler(current_domain, function_name)
+    
+    if handler:
+        # 调用工具处理函数
+        try:
+            # 根据工具类型传递参数
+            if function_name in ["list_tool_packages"]:
+                result = await handler(user_id, conversation_id)
+            elif function_name == "enter_tool_package":
+                package_path = arguments.get("package_path") if isinstance(arguments, dict) else arguments
+                result = await handler(package_path, user_id, conversation_id)
+            elif function_name == "exit_tool_package":
+                result = await handler(user_id, conversation_id)
+            elif function_name == "get_current_time":
+                result = await handler()
+            elif function_name == "get_moon_phase":
+                if isinstance(arguments, dict):
+                    year = arguments.get("year")
+                    month = arguments.get("month")
+                    day = arguments.get("day")
+                    try:
+                        year = int(year) if year is not None else None
+                        month = int(month) if month is not None else None
+                        day = int(day) if day is not None else None
+                    except (ValueError, TypeError):
+                        year = month = day = None
+                else:
+                    year = month = day = None
+                result = await handler(year, month, day)
+            elif function_name == "get_tasks":
+                # FlowTask 工具需要 user_id 和 access_token
+                access_token = get_user_access_token(user_id)
+                if not access_token:
+                    return {
+                        "success": False,
+                        "error": "无法获取用户的访问令牌，请确保用户已登录 FlowTask"
+                    }
+                
+                # 提取参数
+                if isinstance(arguments, dict):
+                    year = arguments.get("year")
+                    month = arguments.get("month")
+                    day = arguments.get("day")
+                    done = arguments.get("done")
+                    date_field = arguments.get("date_field", "createddatetime")
+                    
+                    # 类型转换
+                    try:
+                        year = int(year) if year is not None else None
+                        month = int(month) if month is not None else None
+                        day = int(day) if day is not None else None
+                        if done is not None:
+                            done = bool(done)
+                    except (ValueError, TypeError) as e:
+                        logger.warning(f"参数类型转换失败: {e}")
+                    
+                    result = await handler(
+                        user_id=user_id,
+                        access_token=access_token,
+                        year=year,
+                        month=month,
+                        day=day,
+                        done=done,
+                        date_field=date_field
+                    )
+                else:
+                    result = await handler(user_id=user_id, access_token=access_token)
+            else:
+                # 其他工具直接调用 handler，传递 arguments
+                if isinstance(arguments, dict):
+                    result = await handler(**arguments)
+                else:
+                    result = await handler(arguments)
             
-            # 尝试将字符串转换为整数（如果模型传的是字符串）
-            try:
-                year = int(year) if year is not None else None
-                month = int(month) if month is not None else None
-                day = int(day) if day is not None else None
-            except (ValueError, TypeError) as e:
-                logger.warning(f"月相工具参数类型转换失败: year={year}, month={month}, day={day}, 错误: {e}")
-                year = month = day = None
-        else:
-            year = month = day = None
-        
-        moon_phase_info = calculate_moon_phase(year=year, month=month, day=day)
-        result = {
-            "success": True,
-            "result": moon_phase_info,
-            "message": f"{moon_phase_info['phase_emoji']} {moon_phase_info['date']} 的月相是: {moon_phase_info['phase_name']} (月相百分比: {moon_phase_info['phase_percent']}%)"
-        }
-        logger.info(f"工具执行成功: {function_name}, 结果: {result}")
-        return result
+            logger.info(f"工具执行成功: {function_name}, 结果: {result}")
+            return result
+        except Exception as e:
+            logger.error(f"工具执行出错: {function_name}, 错误: {e}")
+            import traceback
+            traceback.print_exc()
+            return {
+                "success": False,
+                "error": f"工具执行出错: {str(e)}"
+            }
     else:
         result = {
             "success": False,
-            "error": f"未知的工具: {function_name}"
+            "error": f"未知的工具: {function_name} (在路径 {current_domain} 下)"
         }
         logger.warning(f"工具执行失败: {function_name}, 错误: {result['error']}")
         return result
@@ -286,6 +369,33 @@ redis_client_user = Redis(
     retry_on_timeout=True,
     health_check_interval=30
 )
+
+# 设置导航工具的 Redis 客户端
+set_redis_client(redis_client_user)
+
+def get_user_access_token(user_id: str) -> str:
+    """
+    从 Redis 获取用户的一个有效 access_token（用于调用 FlowTaskServer）
+    
+    Args:
+        user_id: 用户ID
+    
+    Returns:
+        str: access_token，如果找不到则返回 None
+    """
+    # 查找用户的所有 access_token
+    all_token_keys = redis_client_user.keys(f"access_token:{user_id}:*")
+    if not all_token_keys:
+        return None
+    
+    # 返回第一个有效的 token
+    for token_key in all_token_keys:
+        if redis_client_user.exists(token_key):
+            # 提取 token（格式：access_token:{user_id}:{token}）
+            token = token_key.decode('utf-8').split(":")[-1]
+            return token
+    
+    return None
 
 
 # -------------------- 文件上传接口 --------------------
@@ -848,8 +958,22 @@ async def chat_stream(conversation_id: str, request: dict, user_id: str = Depend
     messages = conversation.get("messages", [])
     logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 当前对话已有 {len(messages)} 条消息")
     
-    # 添加用户消息
-    messages.append({"role": "user", "content": message})
+    # 获取或初始化 current_domain
+    current_domain = conversation.get("current_domain", "/tools")
+    logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 当前工具路径: {current_domain}")
+    
+    # 获取当前时间戳
+    current_timestamp = datetime.now().isoformat()
+    
+    # 添加用户消息（包含时间戳 metadata）
+    user_message = {
+        "role": "user",
+        "content": message,
+        "metadata": {
+            "timestamp": current_timestamp
+        }
+    }
+    messages.append(user_message)
     
     # 如果是第一条消息，更新对话标题
     if len(messages) == 1:
@@ -857,15 +981,38 @@ async def chat_stream(conversation_id: str, request: dict, user_id: str = Depend
         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 这是第一条消息，设置对话标题: {conversation['title']}")
     
     # 更新对话时间
-    conversation["updated_at"] = datetime.now().isoformat()
+    conversation["updated_at"] = current_timestamp
+    conversation["current_domain"] = current_domain  # 确保 current_domain 被保存
     
     # 先保存用户消息到 Redis
     logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 保存用户消息到Redis")
     conversation["messages"] = messages
     redis_client_user.set(key, json.dumps(conversation))
     
-    # 准备发送给 LLM 的消息（不需要 system prompt，直接回答）
-    llm_messages = [{"role": msg["role"], "content": msg["content"]} for msg in messages]
+    # 准备发送给 LLM 的消息
+    # 将 metadata 中的时间戳信息整合到 content 中，让 LLM 能够看到
+    llm_messages = []
+    for msg in messages:
+        if msg.get("role") == "user" and "metadata" in msg:
+            # 用户消息：将时间戳信息添加到 content 中
+            timestamp = msg["metadata"].get("timestamp", "")
+            if timestamp:
+                # 在消息内容前添加时间信息（以注释形式，不影响原消息）
+                enhanced_content = f"[当前时间: {timestamp}]\n\n{msg['content']}"
+                llm_messages.append({"role": msg["role"], "content": enhanced_content})
+            else:
+                llm_messages.append({"role": msg["role"], "content": msg["content"]})
+        else:
+            # 其他消息（assistant, tool）直接使用原格式
+            llm_messages.append({"role": msg["role"], "content": msg["content"]})
+            # 如果有 tool_calls，也保留
+            if "tool_calls" in msg:
+                llm_msg = llm_messages[-1]
+                llm_msg["tool_calls"] = msg["tool_calls"]
+            # 如果有 tool_call_id，也保留（tool 消息）
+            if "tool_call_id" in msg:
+                llm_msg = llm_messages[-1]
+                llm_msg["tool_call_id"] = msg["tool_call_id"]
     logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 准备发送给LLM的消息数量: {len(llm_messages)}")
     
     async def generate_response():
@@ -873,7 +1020,6 @@ async def chat_stream(conversation_id: str, request: dict, user_id: str = Depend
         try:
             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} ========== 开始生成响应 ==========")
             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 使用模型: {LITELLM_MODEL}")
-            logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 可用工具数量: {len(TOOLS)}")
             
             # 检查 API Key 是否已设置
             if not LITELLM_OPENROUTER_API_KEY or LITELLM_OPENROUTER_API_KEY.strip() == "":
@@ -884,9 +1030,55 @@ async def chat_stream(conversation_id: str, request: dict, user_id: str = Depend
             
             # 按照 DEVNOTE 的架构实现工具调用循环
             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 开始工具调用循环，最大步数: {MAX_STEPS}")
+            
+            # 在循环中维护 current_domain（从对话状态读取，可能被导航工具更新）
+            loop_current_domain = current_domain
+            
             for step in range(MAX_STEPS):
                 logger.info(f"[{request_id}] {get_time_offset(request_start_time)} --- 步骤 {step + 1}/{MAX_STEPS} ---")
                 logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 调用LLM API，消息数量: {len(llm_messages)}")
+                
+                # 重新加载对话状态，获取最新的 current_domain（可能被导航工具更新）
+                try:
+                    latest_conversation = json.loads(redis_client_user.get(key))
+                    loop_current_domain = latest_conversation.get("current_domain", "/tools")
+                    logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 当前工具路径: {loop_current_domain}")
+                except Exception as e:
+                    logger.warning(f"[{request_id}] {get_time_offset(request_start_time)} 重新加载对话状态失败: {e}")
+                    # 使用之前的 loop_current_domain
+                
+                # 根据当前路径动态构建可用工具列表
+                available_tools = get_tools_for_domain(loop_current_domain)
+                
+                # 如果不是根路径，添加退出工具
+                if loop_current_domain != "/tools":
+                    exit_tool = get_tools_for_domain(loop_current_domain)
+                    # 检查是否已有退出工具，如果没有则添加
+                    has_exit = any(tool["function"]["name"] == "exit_tool_package" for tool in available_tools)
+                    if not has_exit:
+                        from tools.navigation import exit_tool_package_handler
+                        from tools.registry import register_tool
+                        # 临时注册退出工具（如果还没有注册）
+                        register_tool(
+                            loop_current_domain,
+                            "exit_tool_package",
+                            {
+                                "type": "function",
+                                "function": {
+                                    "name": "exit_tool_package",
+                                    "description": "退出当前工具包，返回到工具导航界面。执行此工具将会使得下次任务循环退回到更general的索引性工具，以便你展开其他的工具包。",
+                                    "parameters": {
+                                        "type": "object",
+                                        "properties": {},
+                                        "required": []
+                                    }
+                                }
+                            },
+                            exit_tool_package_handler
+                        )
+                        available_tools = get_tools_for_domain(loop_current_domain)
+                
+                logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 当前路径 {loop_current_domain} 下有 {len(available_tools)} 个可用工具")
                 
                 # 在开始调用 LLM API 之前，立即发送"思考中"事件，让前端显示加载状态
                 logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 发送 thinking 事件（步骤 {step + 1}）")
@@ -899,7 +1091,7 @@ async def chat_stream(conversation_id: str, request: dict, user_id: str = Depend
                 stream_response = litellm.completion(
                     model=LITELLM_MODEL,
                     messages=llm_messages,
-                    tools=TOOLS,
+                    tools=available_tools,  # 使用动态构建的工具列表
                     stream=True,  # 使用流式调用
                     api_key=LITELLM_OPENROUTER_API_KEY
                 )
@@ -973,7 +1165,7 @@ async def chat_stream(conversation_id: str, request: dict, user_id: str = Depend
                         litellm.completion,
                         model=LITELLM_MODEL,
                         messages=llm_messages,
-                        tools=TOOLS,
+                        tools=available_tools,  # 使用动态构建的工具列表
                         stream=False,
                         api_key=LITELLM_OPENROUTER_API_KEY
                     )
@@ -1064,8 +1256,18 @@ async def chat_stream(conversation_id: str, request: dict, user_id: str = Depend
                         })()
                         
                         tool_start_time = time.time()
-                        result = await execute_tool(tool_call_obj)  # 使用 await 调用异步函数
+                        result = await execute_tool(tool_call_obj, loop_current_domain, user_id, conversation_id)  # 传递 current_domain 和用户信息
                         tool_duration = time.time() - tool_start_time
+                        
+                        # 如果执行的是导航工具，更新 loop_current_domain
+                        if tool_name in ["enter_tool_package", "exit_tool_package"]:
+                            # 重新加载对话状态，获取更新后的 current_domain
+                            try:
+                                updated_conversation = json.loads(redis_client_user.get(key))
+                                loop_current_domain = updated_conversation.get("current_domain", loop_current_domain)
+                                logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 导航工具执行后，路径更新为: {loop_current_domain}")
+                            except Exception as e:
+                                logger.warning(f"[{request_id}] {get_time_offset(request_start_time)} 更新路径失败: {e}")
                         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 工具执行完成，耗时: {tool_duration:.3f}秒")
                         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 工具执行结果: {json.dumps(result)[:200]}{'...' if len(json.dumps(result)) > 200 else ''}")
                         

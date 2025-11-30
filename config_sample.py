@@ -12,3 +12,6 @@ LITELLM_OPENROUTER_API_KEY = "sk-xxx"
 # - deepseek/deepseek-r1:free (免费推理模型)
 LITELLM_MODEL = "deepseek/deepseek-chat"
 
+# FlowTaskServer 的 base URL（可选，默认 https://task.xenotech.studio）
+# FLOWTASK_SERVER_URL = "https://task.xenotech.studio"
+
