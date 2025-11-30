@@ -878,6 +878,11 @@ async def chat_stream(conversation_id: str, request: dict, user_id: str = Depend
                 logger.info(f"[{request_id}] {get_time_offset(request_start_time)} --- 步骤 {step + 1}/{MAX_STEPS} ---")
                 logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 调用LLM API，消息数量: {len(llm_messages)}")
                 
+                # 在开始调用 LLM API 之前，立即发送"思考中"事件，让前端显示加载状态
+                logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 发送 thinking 事件（步骤 {step + 1}）")
+                yield f"data: {json.dumps({'type': 'thinking'})}\n\n"
+                await asyncio.sleep(0)  # 让出控制权，确保事件立即发送
+                
                 step_start_time = time.time()
                 # 使用流式调用，实时输出文本内容，并在结束时检查工具调用
                 logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 开始流式调用LLM API")
@@ -920,6 +925,8 @@ async def chat_stream(conversation_id: str, request: dict, user_id: str = Depend
                             if delta and hasattr(delta, 'tool_calls') and delta.tool_calls:
                                 # 工具调用信息在流式响应中
                                 logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 在流式响应中检测到工具调用增量")
+                                # 如果检测到工具调用增量，立即标记，后续会处理完整的工具调用
+                                # 这里不立即发送事件，因为工具调用的完整信息可能还在后续chunk中
                     except Exception as e:
                         logger.warning(f"[{request_id}] {get_time_offset(request_start_time)} 流式处理chunk时出错: {e}")
                         continue
@@ -944,6 +951,10 @@ async def chat_stream(conversation_id: str, request: dict, user_id: str = Depend
                 # 如果流式响应已经包含了工具调用信息，则跳过这一步
                 if tool_calls is None:
                     logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 流式响应中未检测到工具调用，进行非流式调用以确认")
+                    # 在非流式调用之前，发送"检查工具调用"事件，让前端知道正在处理
+                    yield f"data: {json.dumps({'type': 'checking_tools'})}\n\n"
+                    await asyncio.sleep(0)  # 让出控制权，确保事件立即发送
+                    
                     check_start_time = time.time()
                     check_response = litellm.completion(
                         model=LITELLM_MODEL,
@@ -1076,6 +1087,12 @@ async def chat_stream(conversation_id: str, request: dict, user_id: str = Depend
                             "messages": llm_messages
                         }
                         redis_client_user.set(key, json.dumps(conversation_data))
+                    
+                    # 在发送步骤完成信号之前，先发送"思考中"事件
+                    # 这样前端在重新加载对话后，仍然能看到思考状态
+                    logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 发送 thinking 事件（在 step_complete 之前，准备进入步骤 {step + 2}）")
+                    yield f"data: {json.dumps({'type': 'thinking'})}\n\n"
+                    await asyncio.sleep(0)  # 让出控制权，确保事件立即发送
                     
                     # 发送步骤完成信号，告知前端可以保存这一步了
                     yield f"data: {json.dumps({'type': 'step_complete'})}\n\n"

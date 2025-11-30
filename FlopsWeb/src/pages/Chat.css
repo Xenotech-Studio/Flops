@@ -149,6 +149,22 @@
   border-bottom-left-radius: 4px;
 }
 
+.message.assistant .message-content.thinking-status {
+  background: #f8f9fa;
+  color: #666;
+  font-style: italic;
+  animation: pulse 1.5s ease-in-out infinite;
+}
+
+@keyframes pulse {
+  0%, 100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.6;
+  }
+}
+
 .chat-input-container {
   display: flex;
   padding: 1rem 2rem;

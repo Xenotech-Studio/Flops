@@ -18,6 +18,7 @@ export default function Chat() {
   const [streaming, setStreaming] = useState(false);
   const [currentResponse, setCurrentResponse] = useState('');
   const [toolCalls, setToolCalls] = useState([]); // 存储工具调用状态
+  const [thinkingStatus, setThinkingStatus] = useState(''); // 思考状态：'thinking' | 'checking_tools' | ''
   const messagesEndRef = useRef(null);
   const conversationCreatedRef = useRef(false);
 
@@ -77,6 +78,7 @@ export default function Chat() {
     setLoading(true);
     setCurrentResponse('');
     setToolCalls([]); // 清空工具调用状态
+    setThinkingStatus(''); // 清空思考状态
 
     let currentConversationId = conversationId;
 
@@ -159,8 +161,15 @@ export default function Chat() {
                     throw new Error(data.error);
                   }
                   
-                  // 处理工具调用状态
-                  if (data.type === 'tool_start') {
+                  // 处理思考状态
+                  if (data.type === 'thinking') {
+                    setThinkingStatus('thinking');
+                  } else if (data.type === 'checking_tools') {
+                    setThinkingStatus('checking_tools');
+                  } else if (data.type === 'tool_start') {
+                    // 工具调用开始时，清空思考状态
+                    setThinkingStatus('');
+                    // 处理工具调用状态
                     flushSync(() => {
                     setToolCalls((prev) => {
                       const newToolCall = {
@@ -194,10 +203,13 @@ export default function Chat() {
                   } else if (data.type === 'step_complete') {
                     // 步骤完成信号：立即重新加载对话，确保前一步骤已保存到 messages 中
                     // 这样新步骤的内容就会显示在旧步骤之后
-                    // 注意：保留 currentResponse，因为当前步骤的内容可能还在流式输出中
+                    // 注意：保留 currentResponse 和 thinkingStatus，因为当前步骤的内容可能还在流式输出中
                     console.log('[step_complete] 收到步骤完成信号，重新加载对话');
                     console.log('[step_complete] 当前 messages 数量:', messages.length);
                     console.log('[step_complete] 当前 currentResponse 长度:', currentResponse.length);
+                    console.log('[step_complete] 当前 thinkingStatus:', thinkingStatus);
+                    // 保存当前的思考状态，避免在重新加载时丢失
+                    const currentThinkingStatus = thinkingStatus;
                     const reloadResponse = await fetch(`${API_BASE}/conversations/${currentConversationId}`, {
                       headers: getAuthHeaders(),
                     });
@@ -209,6 +221,21 @@ export default function Chat() {
                       setMessages(updatedConv.messages || []);
                       // 清空工具调用状态，因为已经保存到 messages 中了
                       setToolCalls([]);
+                      // 恢复思考状态（如果存在），因为下一轮循环可能已经开始
+                      // 注意：即使 currentThinkingStatus 为空，也要检查是否有新的 thinking 事件
+                      // 因为 thinking 事件可能在 step_complete 之后才到达
+                      // 但是，如果 currentThinkingStatus 为空，说明在 step_complete 之前没有收到 thinking 事件
+                      // 这可能是因为事件顺序问题，所以我们需要设置一个默认的思考状态
+                      if (currentThinkingStatus) {
+                        console.log('[step_complete] 恢复思考状态:', currentThinkingStatus);
+                        setThinkingStatus(currentThinkingStatus);
+                      } else {
+                        // 如果没有保存的思考状态，但下一轮循环可能已经开始
+                        // 设置一个默认的思考状态，直到收到新的 thinking 事件或工具调用
+                        // 这样可以确保用户看到反馈，即使事件顺序有问题
+                        console.log('[step_complete] 没有保存的思考状态，设置默认思考状态（可能事件顺序有问题）');
+                        setThinkingStatus('thinking');
+                      }
                       // 标记下一个 content 是新步骤的开始
                       isNewStep = true;
                     }
@@ -242,6 +269,7 @@ export default function Chat() {
                     setCurrentResponse('');
                     setStreaming(false);
                     setToolCalls([]); // 清空工具调用状态
+                    setThinkingStatus(''); // 清空思考状态
                     
                     // 临时添加最终消息到列表（在重新加载前显示）
                     const finalMessage = { role: 'assistant', content: assistantMessageContent };
@@ -278,6 +306,7 @@ export default function Chat() {
       setStreaming(false);
       setCurrentResponse('');
       setToolCalls([]);
+      setThinkingStatus(''); // 清空思考状态
     }
   };
 
@@ -472,6 +501,15 @@ export default function Chat() {
               </div>
             );
           })()}
+          {/* 显示思考状态 */}
+          {streaming && thinkingStatus && !currentResponse && toolCalls.length === 0 && (
+            <div className="message assistant">
+              <div className="message-content thinking-status">
+                {thinkingStatus === 'thinking' && '🤔 思考中...'}
+                {thinkingStatus === 'checking_tools' && '🔍 检查工具调用...'}
+              </div>
+            </div>
+          )}
           {/* 显示流式传输中的最终回答（只在没有工具调用时显示，确保在最后） */}
           {streaming && currentResponse && toolCalls.length === 0 && (
             <div className="message assistant">
