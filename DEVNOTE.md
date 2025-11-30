@@ -42,3 +42,15 @@ resp = litellm.completion(
 )
 ```
 
+## UI反馈（工具调用）
+
+**后端：**
+- 发送事件：`thinking`（每步开始）、`checking_tools`（非流式调用前）、`tool_start`、`tool_result`、`step_complete`
+- 阻塞调用（如非流式`litellm.completion`）必须用`asyncio.to_thread`，否则会阻塞事件循环导致SSE事件被缓冲
+- 发送事件后`await asyncio.sleep(0.1)`确保事件发送到客户端
+
+**前端：**
+- 使用`flushSync`确保状态立即更新（`thinkingStatus`、`toolCalls`）
+- `step_complete`时先设置默认`thinking`状态，再重新加载消息，避免状态丢失
+- 显示条件：`streaming && thinkingStatus && !currentResponse && (toolCalls.length === 0 || toolCalls.every(tc => tc.status === 'completed'))`
+

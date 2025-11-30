@@ -164,9 +164,9 @@ def calculate_moon_phase(year=None, month=None, day=None):
         "lunar_cycle_day": round((days_diff % lunar_cycle), 2)
     }
 
-def execute_tool(tool_call):
+async def execute_tool(tool_call):
     """
-    执行工具调用
+    执行工具调用（异步版本，避免阻塞事件循环）
     
     Args:
         tool_call: litellm工具调用对象，包含name和arguments
@@ -180,6 +180,11 @@ def execute_tool(tool_call):
     logger.info(f"执行工具: {function_name}, 参数: {arguments}")
     
     if function_name == "get_current_time":
+        # 测试：添加延迟，模拟耗时操作（使用异步sleep，不阻塞事件循环）
+        logger.info(f"工具 {function_name} 开始执行，等待10秒...")
+        await asyncio.sleep(10)  # 使用异步sleep，不阻塞事件循环
+        logger.info(f"工具 {function_name} 延迟完成，继续执行")
+        
         # 获取当前时间
         current_time = datetime.now().isoformat()
         result = {
@@ -190,6 +195,11 @@ def execute_tool(tool_call):
         logger.info(f"工具执行成功: {function_name}, 结果: {result}")
         return result
     elif function_name == "get_moon_phase":
+        # 测试：添加延迟，模拟耗时操作（使用异步sleep，不阻塞事件循环）
+        logger.info(f"工具 {function_name} 开始执行，等待10秒...")
+        await asyncio.sleep(10)  # 使用异步sleep，不阻塞事件循环
+        logger.info(f"工具 {function_name} 延迟完成，继续执行")
+        
         # 获取月相信息
         if isinstance(arguments, dict):
             year = arguments.get("year")
@@ -953,10 +963,14 @@ async def chat_stream(conversation_id: str, request: dict, user_id: str = Depend
                     logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 流式响应中未检测到工具调用，进行非流式调用以确认")
                     # 在非流式调用之前，发送"检查工具调用"事件，让前端知道正在处理
                     yield f"data: {json.dumps({'type': 'checking_tools'})}\n\n"
-                    await asyncio.sleep(0)  # 让出控制权，确保事件立即发送
+                    # 使用稍长的延迟，确保事件被发送到客户端，避免被后续的阻塞调用缓冲
+                    await asyncio.sleep(0.1)  # 让出控制权，确保事件立即发送到客户端
+                    logger.info(f"[{request_id}] {get_time_offset(request_start_time)} checking_tools 事件已发送，开始非流式调用")
                     
                     check_start_time = time.time()
-                    check_response = litellm.completion(
+                    # 将阻塞的同步调用移到后台线程，避免阻塞事件循环
+                    check_response = await asyncio.to_thread(
+                        litellm.completion,
                         model=LITELLM_MODEL,
                         messages=llm_messages,
                         tools=TOOLS,
@@ -1034,9 +1048,11 @@ async def chat_stream(conversation_id: str, request: dict, user_id: str = Depend
                         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 执行工具 {i+1}/{len(tool_calls)}: {tool_name}")
                         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 工具参数: {tool_args[:200]}{'...' if len(str(tool_args)) > 200 else ''}")
                         
-                        # 发送工具调用开始事件
+                        # 发送工具调用开始事件（在工具执行之前发送，让前端立即显示工具调用气泡）
+                        logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 发送 tool_start 事件: {tool_name}")
                         yield f"data: {json.dumps({'type': 'tool_start', 'tool_name': tool_name, 'arguments': tool_args})}\n\n"
                         await asyncio.sleep(0)  # 让出控制权，确保事件立即发送
+                        logger.info(f"[{request_id}] {get_time_offset(request_start_time)} tool_start 事件已发送，准备执行工具")
                         
                         tool_call_obj = type('ToolCall', (), {
                             'id': tool_calls_dict[i]['id'],
@@ -1048,7 +1064,7 @@ async def chat_stream(conversation_id: str, request: dict, user_id: str = Depend
                         })()
                         
                         tool_start_time = time.time()
-                        result = execute_tool(tool_call_obj)
+                        result = await execute_tool(tool_call_obj)  # 使用 await 调用异步函数
                         tool_duration = time.time() - tool_start_time
                         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 工具执行完成，耗时: {tool_duration:.3f}秒")
                         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 工具执行结果: {json.dumps(result)[:200]}{'...' if len(json.dumps(result)) > 200 else ''}")

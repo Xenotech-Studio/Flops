@@ -163,23 +163,34 @@ export default function Chat() {
                   
                   // 处理思考状态
                   if (data.type === 'thinking') {
-                    setThinkingStatus('thinking');
-                  } else if (data.type === 'checking_tools') {
-                    setThinkingStatus('checking_tools');
-                  } else if (data.type === 'tool_start') {
-                    // 工具调用开始时，清空思考状态
-                    setThinkingStatus('');
-                    // 处理工具调用状态
+                    console.log('[SSE] 收到 thinking 事件，当前 thinkingStatus:', thinkingStatus);
                     flushSync(() => {
-                    setToolCalls((prev) => {
-                      const newToolCall = {
-                        id: `tool_${Date.now()}_${prev.length}`,
-                        tool_name: data.tool_name,
-                        arguments: data.arguments,
-                        status: 'running',
-                        result: null,
-                      };
-                      return [...prev, newToolCall];
+                      setThinkingStatus('thinking');
+                    });
+                    console.log('[SSE] 设置 thinkingStatus 为 thinking');
+                  } else if (data.type === 'checking_tools') {
+                    console.log('[SSE] 收到 checking_tools 事件，当前 thinkingStatus:', thinkingStatus);
+                    flushSync(() => {
+                      setThinkingStatus('checking_tools');
+                    });
+                    console.log('[SSE] 设置 thinkingStatus 为 checking_tools');
+                  } else if (data.type === 'tool_start') {
+                    // 工具调用开始时，立即清空思考状态
+                    console.log('[SSE] 收到 tool_start 事件，工具:', data.tool_name);
+                    console.log('[SSE] 清空思考状态，添加工具调用气泡');
+                    // 使用 flushSync 确保状态立即更新
+                    flushSync(() => {
+                      setThinkingStatus(''); // 立即清空思考状态
+                      setToolCalls((prev) => {
+                        const newToolCall = {
+                          id: `tool_${Date.now()}_${prev.length}`,
+                          tool_name: data.tool_name,
+                          arguments: data.arguments,
+                          status: 'running',
+                          result: null,
+                        };
+                        console.log('[SSE] 添加工具调用到列表:', newToolCall);
+                        return [...prev, newToolCall];
                       });
                     });
                   } else if (data.type === 'tool_result') {
@@ -210,6 +221,13 @@ export default function Chat() {
                     console.log('[step_complete] 当前 thinkingStatus:', thinkingStatus);
                     // 保存当前的思考状态，避免在重新加载时丢失
                     const currentThinkingStatus = thinkingStatus;
+                    
+                    // 立即设置默认思考状态，确保用户看到反馈
+                    // 这样即使后续的 thinking 事件在重新加载期间到达，也能看到状态
+                    flushSync(() => {
+                      setThinkingStatus('thinking');
+                    });
+                    
                     const reloadResponse = await fetch(`${API_BASE}/conversations/${currentConversationId}`, {
                       headers: getAuthHeaders(),
                     });
@@ -221,21 +239,25 @@ export default function Chat() {
                       setMessages(updatedConv.messages || []);
                       // 清空工具调用状态，因为已经保存到 messages 中了
                       setToolCalls([]);
+                      // 清空当前响应内容，为下一轮循环做准备
+                      setCurrentResponse('');
                       // 恢复思考状态（如果存在），因为下一轮循环可能已经开始
-                      // 注意：即使 currentThinkingStatus 为空，也要检查是否有新的 thinking 事件
-                      // 因为 thinking 事件可能在 step_complete 之后才到达
-                      // 但是，如果 currentThinkingStatus 为空，说明在 step_complete 之前没有收到 thinking 事件
-                      // 这可能是因为事件顺序问题，所以我们需要设置一个默认的思考状态
+                      // 注意：如果 currentThinkingStatus 存在，使用它；否则保持刚才设置的默认状态
+                      // 但是，如果后续收到 thinking 或 checking_tools 事件，会更新这个状态
+                      // 所以这里不需要强制恢复，让后续的事件来更新状态
                       if (currentThinkingStatus) {
                         console.log('[step_complete] 恢复思考状态:', currentThinkingStatus);
-                        setThinkingStatus(currentThinkingStatus);
+                        flushSync(() => {
+                          setThinkingStatus(currentThinkingStatus);
+                        });
                       } else {
-                        // 如果没有保存的思考状态，但下一轮循环可能已经开始
-                        // 设置一个默认的思考状态，直到收到新的 thinking 事件或工具调用
-                        // 这样可以确保用户看到反馈，即使事件顺序有问题
-                        console.log('[step_complete] 没有保存的思考状态，设置默认思考状态（可能事件顺序有问题）');
-                        setThinkingStatus('thinking');
+                        // 如果没有保存的思考状态，保持刚才设置的默认思考状态
+                        // 这样即使后续的 thinking 或 checking_tools 事件还没到达，用户也能看到反馈
+                        console.log('[step_complete] 没有保存的思考状态，保持默认思考状态');
+                        // 状态已经在上面设置了，这里不需要再次设置
                       }
+                      // 注意：后续的 thinking 或 checking_tools 事件会更新这个状态
+                      console.log('[step_complete] step_complete 处理完成，当前 thinkingStatus:', thinkingStatus);
                       // 标记下一个 content 是新步骤的开始
                       isNewStep = true;
                     }
@@ -502,7 +524,17 @@ export default function Chat() {
             );
           })()}
           {/* 显示思考状态 */}
-          {streaming && thinkingStatus && !currentResponse && toolCalls.length === 0 && (
+          {/* 显示条件：streaming 为 true，且有思考状态，且没有正在显示的内容，且没有正在执行的工具调用 */}
+          {/* 注意：如果有工具调用在执行，应该显示工具调用气泡，而不是思考状态 */}
+          {(() => {
+            const shouldShow = streaming && thinkingStatus && !currentResponse && (
+              toolCalls.length === 0 || toolCalls.every(tc => tc.status === 'completed')
+            );
+            if (shouldShow) {
+              console.log('[UI] 显示思考状态:', thinkingStatus, 'streaming:', streaming, 'currentResponse:', currentResponse, 'toolCalls.length:', toolCalls.length);
+            }
+            return shouldShow;
+          })() && (
             <div className="message assistant">
               <div className="message-content thinking-status">
                 {thinkingStatus === 'thinking' && '🤔 思考中...'}
