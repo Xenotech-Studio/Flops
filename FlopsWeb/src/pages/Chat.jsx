@@ -303,6 +303,9 @@ export default function Chat() {
           <h2>{conversation?.title || '新对话'}</h2>
           <div className="header-actions">
             <span className="user-name">{user?.nickname || user?.id}</span>
+            {user?.id === 'steven' && (
+              <button onClick={() => navigate('/admin')} className="admin-button">进入后台</button>
+            )}
             <button onClick={logout} className="logout-button">退出</button>
           </div>
         </div>

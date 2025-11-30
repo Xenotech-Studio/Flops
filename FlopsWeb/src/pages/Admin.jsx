@@ -27,6 +27,20 @@ export default function Admin() {
   // 筛选器展开状态
   const [filterExpanded, setFilterExpanded] = useState(false);
   
+  // 多选状态：{ 'users': Set, 'conversations': Set, 'messages': Set }
+  const [selectedItems, setSelectedItems] = useState({
+    users: new Set(),
+    conversations: new Set(),
+    messages: new Set(),
+  });
+  
+  // 删除进度状态
+  const [deleteProgress, setDeleteProgress] = useState({
+    show: false,
+    current: 0,
+    total: 0,
+  });
+  
   // 列宽状态：{ 'users-0': 150, 'users-1': 150, ... }
   const [columnWidths, setColumnWidths] = useState({});
   const draggingRef = useRef({
@@ -274,6 +288,11 @@ export default function Admin() {
     } else {
       setFilterExpanded(true);
     }
+    // 清空选择
+    setSelectedItems((prev) => ({
+      ...prev,
+      [tab]: new Set(),
+    }));
     updateSearchParams(tab, filters[tab].column, filters[tab].value);
   };
 
@@ -282,6 +301,112 @@ export default function Admin() {
     setActiveTab('messages');
     handleFilterChange('messages', 'conversation_id', conversationId);
     updateSearchParams('messages', 'conversation_id', conversationId);
+  };
+
+  // 处理单项选择
+  const handleItemSelect = (tab, itemId, checked) => {
+    setSelectedItems((prev) => {
+      const newSet = new Set(prev[tab]);
+      if (checked) {
+        newSet.add(itemId);
+      } else {
+        newSet.delete(itemId);
+      }
+      return {
+        ...prev,
+        [tab]: newSet,
+      };
+    });
+  };
+
+  // 处理全选/取消全选
+  const handleSelectAll = (tab, items, checked) => {
+    setSelectedItems((prev) => {
+      const newSet = checked ? new Set(items.map(item => item.id)) : new Set();
+      return {
+        ...prev,
+        [tab]: newSet,
+      };
+    });
+  };
+
+  // 批量删除（仅对话表）
+  const handleBatchDelete = async () => {
+    if (activeTab !== 'conversations') return;
+    
+    const selectedIds = Array.from(selectedItems.conversations);
+    if (selectedIds.length === 0) return;
+
+    if (!confirm(`确定要删除选中的 ${selectedIds.length} 个对话吗？`)) return;
+
+    // 如果超过一个，显示进度条
+    const showProgress = selectedIds.length > 1;
+    if (showProgress) {
+      setDeleteProgress({
+        show: true,
+        current: 0,
+        total: selectedIds.length,
+      });
+    }
+
+    try {
+      // 逐个删除
+      for (let i = 0; i < selectedIds.length; i++) {
+        const conversationId = selectedIds[i];
+        try {
+          const response = await fetch(`${API_BASE}/conversations/${conversationId}`, {
+            method: 'DELETE',
+            headers: getAuthHeaders(),
+          });
+          if (!response.ok) {
+            console.error(`删除对话 ${conversationId} 失败`);
+          }
+        } catch (error) {
+          console.error(`删除对话 ${conversationId} 时出错:`, error);
+        }
+        
+        // 更新进度
+        if (showProgress) {
+          setDeleteProgress({
+            show: true,
+            current: i + 1,
+            total: selectedIds.length,
+          });
+        }
+      }
+
+      // 清空选择
+      setSelectedItems((prev) => ({
+        ...prev,
+        conversations: new Set(),
+      }));
+
+      // 隐藏进度条
+      if (showProgress) {
+        setDeleteProgress({
+          show: false,
+          current: 0,
+          total: 0,
+        });
+      }
+
+      // 重新加载数据
+      const currentFilter = filters[activeTab];
+      await loadData(activeTab, currentFilter.column, currentFilter.value);
+    } catch (error) {
+      console.error('批量删除失败:', error);
+      // 出错时也隐藏进度条
+      setDeleteProgress({
+        show: false,
+        current: 0,
+        total: 0,
+      });
+    }
+  };
+
+  // 获取当前选中的数量
+  const getSelectedCount = (tab) => {
+    return selectedItems[tab].size;
   };
 
   // 获取列宽
@@ -312,6 +437,7 @@ export default function Admin() {
 
   // 用户列表列配置
   const userColumns = [
+    { key: 'checkbox', label: '' },
     { key: 'id', label: 'ID' },
     { key: 'nickname', label: '昵称' },
     { key: 'avatar', label: '头像' },
@@ -320,6 +446,7 @@ export default function Admin() {
 
   // 对话列表列配置
   const conversationColumns = [
+    { key: 'checkbox', label: '' },
     { key: 'id', label: '对话ID' },
     { key: 'user_id', label: '用户ID' },
     { key: 'title', label: '标题' },
@@ -332,6 +459,7 @@ export default function Admin() {
 
   // 消息列表列配置
   const messageColumns = [
+    { key: 'checkbox', label: '' },
     { key: 'id', label: '消息ID' },
     { key: 'conversation_id', label: '对话ID' },
     { key: 'user_id', label: '用户ID' },
@@ -398,56 +526,83 @@ export default function Admin() {
 
       {/* 筛选UI */}
       <div className="admin-filters">
-        {(!filterExpanded && !filters[activeTab].column && !filters[activeTab].value) ? (
-          <button
-            onClick={toggleFilter}
-            className="filter-toggle-button"
-          >
-            筛选
-          </button>
-        ) : (
-          <div className="filter-controls">
-            <label>按列筛选：</label>
-            <select
-              value={filters[activeTab].column}
-              onChange={(e) => handleFilterChange(activeTab, e.target.value, filters[activeTab].value)}
-              className="filter-select"
+        <div className="filter-row">
+          {(!filterExpanded && !filters[activeTab].column && !filters[activeTab].value) ? (
+            <button
+              onClick={toggleFilter}
+              className="filter-toggle-button"
             >
-              <option value="">-- 选择列 --</option>
-              {getFilterableColumns(activeTab).map((col) => (
-                <option key={col.value} value={col.value}>
-                  {col.label}
-                </option>
-              ))}
-            </select>
-            <label>等于：</label>
-            <input
-              type="text"
-              value={filters[activeTab].value}
-              onChange={(e) => handleFilterChange(activeTab, filters[activeTab].column, e.target.value)}
-              placeholder="输入筛选值"
-              className="filter-input"
-              disabled={!filters[activeTab].column}
-            />
-            {filters[activeTab].column && filters[activeTab].value && (
-              <button
-                onClick={() => {
-                  handleFilterChange(activeTab, '', '');
-                  setFilterExpanded(false);
-                }}
-                className="filter-clear-button"
+              筛选
+            </button>
+          ) : (
+            <div className="filter-controls">
+              <label>按列筛选：</label>
+              <select
+                value={filters[activeTab].column}
+                onChange={(e) => handleFilterChange(activeTab, e.target.value, filters[activeTab].value)}
+                className="filter-select"
               >
-                清除筛选
-              </button>
-            )}
-            {(!filters[activeTab].column && !filters[activeTab].value) && (
-              <button
-                onClick={toggleFilter}
-                className="filter-collapse-button"
-              >
-                收起
-              </button>
-            )}
+                <option value="">-- 选择列 --</option>
+                {getFilterableColumns(activeTab).map((col) => (
+                  <option key={col.value} value={col.value}>
+                    {col.label}
+                  </option>
+                ))}
+              </select>
+              <label>等于：</label>
+              <input
+                type="text"
+                value={filters[activeTab].value}
+                onChange={(e) => handleFilterChange(activeTab, filters[activeTab].column, e.target.value)}
+                placeholder="输入筛选值"
+                className="filter-input"
+                disabled={!filters[activeTab].column}
+              />
+              {filters[activeTab].column && filters[activeTab].value && (
+                <button
+                  onClick={() => {
+                    handleFilterChange(activeTab, '', '');
+                    setFilterExpanded(false);
+                  }}
+                  className="filter-clear-button"
+                >
+                  清除筛选
+                </button>
+              )}
+              {(!filters[activeTab].column && !filters[activeTab].value) && (
+                <button
+                  onClick={toggleFilter}
+                  className="filter-collapse-button"
+                >
+                  收起
+                </button>
+              )}
+            </div>
+          )}
+          {/* 批量删除按钮 */}
+          {getSelectedCount(activeTab) > 0 && (
+            <button
+              onClick={handleBatchDelete}
+              disabled={activeTab !== 'conversations' || deleteProgress.show}
+              className={`batch-delete-button ${activeTab !== 'conversations' ? 'disabled' : ''}`}
+              title={activeTab !== 'conversations' ? '仅对话表支持批量删除' : `删除选中的 ${getSelectedCount(activeTab)} 项`}
+            >
+              批量删除 ({getSelectedCount(activeTab)})
+            </button>
+          )}
+        </div>
+        {/* 删除进度条 */}
+        {deleteProgress.show && (
+          <div className="delete-progress-container">
+            <div className="delete-progress-info">
+              <span>正在删除：{deleteProgress.current} / {deleteProgress.total}</span>
+            </div>
+            <div className="delete-progress-bar">
+              <div
+                className="delete-progress-fill"
+                style={{ width: `${(deleteProgress.current / deleteProgress.total) * 100}%` }}
+              />
+            </div>
           </div>
         )}
       </div>
@@ -468,7 +623,16 @@ export default function Admin() {
                         className="flex-table-cell flex-table-header-cell"
                         style={{ width: `${getColumnWidth('users', index)}px`, minWidth: `${getColumnWidth('users', index)}px` }}
                       >
-                        <span>{col.label}</span>
+                        {col.key === 'checkbox' ? (
+                          <input
+                            type="checkbox"
+                            checked={users.length > 0 && users.every(u => selectedItems.users.has(u.id))}
+                            onChange={(e) => handleSelectAll('users', users, e.target.checked)}
+                            title="全选/取消全选"
+                          />
+                        ) : (
+                          <span>{col.label}</span>
+                        )}
                         {index < userColumns.length - 1 && (
                           <div
                             className="resizer"
@@ -495,6 +659,13 @@ export default function Admin() {
                               className="flex-table-cell"
                               style={{ width: `${getColumnWidth('users', index)}px`, minWidth: `${getColumnWidth('users', index)}px` }}
                             >
+                              {col.key === 'checkbox' && (
+                                <input
+                                  type="checkbox"
+                                  checked={selectedItems.users.has(u.id)}
+                                  onChange={(e) => handleItemSelect('users', u.id, e.target.checked)}
+                                />
+                              )}
                               {col.key === 'id' && u.id}
                               {col.key === 'nickname' && (u.nickname || '-')}
                               {col.key === 'avatar' && (
@@ -534,7 +705,16 @@ export default function Admin() {
                         className="flex-table-cell flex-table-header-cell"
                         style={{ width: `${getColumnWidth('conversations', index)}px`, minWidth: `${getColumnWidth('conversations', index)}px` }}
                       >
-                        <span>{col.label}</span>
+                        {col.key === 'checkbox' ? (
+                          <input
+                            type="checkbox"
+                            checked={conversations.length > 0 && conversations.every(conv => selectedItems.conversations.has(conv.id))}
+                            onChange={(e) => handleSelectAll('conversations', conversations, e.target.checked)}
+                            title="全选/取消全选"
+                          />
+                        ) : (
+                          <span>{col.label}</span>
+                        )}
                         {index < conversationColumns.length - 1 && (
                           <div
                             className="resizer"
@@ -561,6 +741,13 @@ export default function Admin() {
                               className="flex-table-cell"
                               style={{ width: `${getColumnWidth('conversations', index)}px`, minWidth: `${getColumnWidth('conversations', index)}px` }}
                             >
+                              {col.key === 'checkbox' && (
+                                <input
+                                  type="checkbox"
+                                  checked={selectedItems.conversations.has(conv.id)}
+                                  onChange={(e) => handleItemSelect('conversations', conv.id, e.target.checked)}
+                                />
+                              )}
                               {col.key === 'id' && <span className="conversation-id">{conv.id}</span>}
                               {col.key === 'user_id' && conv.user_id}
                               {col.key === 'title' && (conv.title || '新对话')}
@@ -606,7 +793,16 @@ export default function Admin() {
                         className="flex-table-cell flex-table-header-cell"
                         style={{ width: `${getColumnWidth('messages', index)}px`, minWidth: `${getColumnWidth('messages', index)}px` }}
                       >
-                        <span>{col.label}</span>
+                        {col.key === 'checkbox' ? (
+                          <input
+                            type="checkbox"
+                            checked={messages.length > 0 && messages.every(msg => selectedItems.messages.has(msg.id))}
+                            onChange={(e) => handleSelectAll('messages', messages, e.target.checked)}
+                            title="全选/取消全选"
+                          />
+                        ) : (
+                          <span>{col.label}</span>
+                        )}
                         {index < messageColumns.length - 1 && (
                           <div
                             className="resizer"
@@ -633,6 +829,13 @@ export default function Admin() {
                               className="flex-table-cell"
                               style={{ width: `${getColumnWidth('messages', index)}px`, minWidth: `${getColumnWidth('messages', index)}px` }}
                             >
+                              {col.key === 'checkbox' && (
+                                <input
+                                  type="checkbox"
+                                  checked={selectedItems.messages.has(msg.id)}
+                                  onChange={(e) => handleItemSelect('messages', msg.id, e.target.checked)}
+                                />
+                              )}
                               {col.key === 'id' && <span className="conversation-id">{msg.id}</span>}
                               {col.key === 'conversation_id' && <span className="conversation-id">{msg.conversation_id}</span>}
                               {col.key === 'user_id' && msg.user_id}
