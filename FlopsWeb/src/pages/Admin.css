@@ -387,3 +387,95 @@ body:has(.resizer:active) {
   border-color: #ccc;
 }
 
+/* 筛选UI样式 */
+.admin-filters {
+  padding: 1rem 2rem;
+  background-color: #f5f5f5;
+  border-bottom: 1px solid #e0e0e0;
+}
+
+.filter-controls {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+}
+
+.filter-controls label {
+  font-size: 0.9rem;
+  color: #666;
+  white-space: nowrap;
+}
+
+.filter-select {
+  padding: 0.5rem;
+  border: 1px solid #ddd;
+  border-radius: 4px;
+  font-size: 0.9rem;
+  min-width: 150px;
+}
+
+.filter-input {
+  padding: 0.5rem;
+  border: 1px solid #ddd;
+  border-radius: 4px;
+  font-size: 0.9rem;
+  flex: 1;
+  max-width: 300px;
+}
+
+.filter-input:disabled {
+  background-color: #f5f5f5;
+  cursor: not-allowed;
+}
+
+.filter-clear-button {
+  padding: 0.5rem 1rem;
+  border: 1px solid #ddd;
+  border-radius: 4px;
+  background-color: #fff;
+  color: #666;
+  cursor: pointer;
+  font-size: 0.9rem;
+  transition: all 0.2s;
+}
+
+.filter-clear-button:hover {
+  background-color: #e0e0e0;
+  border-color: #ccc;
+}
+
+.filter-toggle-button,
+.filter-collapse-button {
+  padding: 0.5rem 1rem;
+  border: 1px solid #ddd;
+  border-radius: 4px;
+  background-color: #fff;
+  color: #333;
+  cursor: pointer;
+  font-size: 0.9rem;
+  transition: all 0.2s;
+}
+
+.filter-toggle-button:hover,
+.filter-collapse-button:hover {
+  background-color: #e0e0e0;
+  border-color: #ccc;
+}
+
+/* 查看内容按钮 */
+.view-button {
+  padding: 0.5rem 1rem;
+  border: 1px solid #007bff;
+  border-radius: 4px;
+  background-color: #007bff;
+  color: white;
+  cursor: pointer;
+  font-size: 0.9rem;
+  transition: all 0.2s;
+}
+
+.view-button:hover {
+  background-color: #0056b3;
+  border-color: #0056b3;
+}
+

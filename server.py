@@ -285,6 +285,81 @@ async def get_current_user_id(authorization: str = Header(None)) -> str:
     
     return user_id
 
+# -------------------- Admin APIs --------------------
+@app.get("/api/admin/users")
+async def get_all_users(
+    filter_column: str = None,
+    filter_value: str = None,
+    user_id: str = Depends(get_current_user_id)
+):
+    """管理员接口：获取所有用户列表（仅限 steven），支持筛选"""
+    # 检查用户是否是管理员
+    key = f"user:{user_id}"
+    if not redis_client_user.exists(key):
+        raise HTTPException(status_code=404, detail="User not found")
+    user = json.loads(redis_client_user.get(key))
+    if user.get("id") != "steven":
+        raise HTTPException(status_code=403, detail="Access denied. Admin only.")
+    
+    # 返回所有用户信息（隐藏密码）
+    users = []
+    for key in redis_client_user.keys("user:*"):
+        user_info = json.loads(redis_client_user.get(key))
+        # 隐藏密码字段
+        user_info_hidden = {k: v for k, v in user_info.items() if k not in self_userinfo_keys_mask}
+        users.append(user_info_hidden)
+    
+    # 应用筛选
+    if filter_column and filter_value:
+        users = [
+            u for u in users
+            if str(u.get(filter_column, "")).lower().find(str(filter_value).lower()) != -1
+        ]
+    
+    return users
+
+@app.get("/api/admin/conversations")
+async def get_all_conversations(
+    filter_column: str = None,
+    filter_value: str = None,
+    user_id: str = Depends(get_current_user_id)
+):
+    """管理员接口：获取所有用户的对话列表（仅限 steven），支持筛选"""
+    # 检查用户是否是管理员
+    key = f"user:{user_id}"
+    if not redis_client_user.exists(key):
+        raise HTTPException(status_code=404, detail="User not found")
+    user = json.loads(redis_client_user.get(key))
+    if user.get("id") != "steven":
+        raise HTTPException(status_code=403, detail="Access denied. Admin only.")
+    
+    # 获取所有对话
+    all_conversations = []
+    # 遍历所有 conversation 键
+    for key in redis_client_user.keys("conversation:*"):
+        if redis_client_user.exists(key):
+            conv_data = json.loads(redis_client_user.get(key))
+            # 只返回对话基本信息，不包括完整消息列表
+            all_conversations.append({
+                "id": conv_data["id"],
+                "user_id": conv_data["user_id"],
+                "title": conv_data["title"],
+                "created_at": conv_data["created_at"],
+                "updated_at": conv_data["updated_at"],
+                "message_count": len(conv_data.get("messages", []))
+            })
+    
+    # 应用筛选
+    if filter_column and filter_value:
+        all_conversations = [
+            conv for conv in all_conversations
+            if str(conv.get(filter_column, "")).lower().find(str(filter_value).lower()) != -1
+        ]
+    
+    # 按更新时间倒序排序
+    all_conversations.sort(key=lambda x: x["updated_at"], reverse=True)
+    return all_conversations
+
 @app.get("/api/validate_login")
 async def validate_login(user_id: str, access_token: str):
     """Validate user login with access token"""
@@ -590,4 +665,54 @@ async def save_column_widths(column_widths: dict, user_id: str = Depends(get_cur
     redis_client_user.set(column_widths_key, json.dumps(column_widths))
     
     return {"message": "Column widths saved successfully", "column_widths": column_widths}
+
+# -------------------- Admin Messages APIs --------------------
+@app.get("/api/admin/messages")
+async def get_all_messages(
+    filter_column: str = None,
+    filter_value: str = None,
+    user_id: str = Depends(get_current_user_id)
+):
+    """管理员接口：获取所有消息列表（仅限 steven），支持筛选"""
+    # 检查用户是否是管理员
+    key = f"user:{user_id}"
+    if not redis_client_user.exists(key):
+        raise HTTPException(status_code=404, detail="User not found")
+    user = json.loads(redis_client_user.get(key))
+    if user.get("id") != "steven":
+        raise HTTPException(status_code=403, detail="Access denied. Admin only.")
+    
+    # 获取所有消息
+    all_messages = []
+    # 遍历所有 conversation 键
+    for key in redis_client_user.keys("conversation:*"):
+        if redis_client_user.exists(key):
+            conv_data = json.loads(redis_client_user.get(key))
+            conversation_id = conv_data.get("id")
+            user_id_conv = conv_data.get("user_id")
+            messages = conv_data.get("messages", [])
+            
+            # 为每条消息添加对话ID和用户ID
+            for index, msg in enumerate(messages):
+                message_item = {
+                    "id": f"{conversation_id}-{index}",
+                    "conversation_id": conversation_id,
+                    "user_id": user_id_conv,
+                    "index": index,
+                    "role": msg.get("role", ""),
+                    "content": msg.get("content", ""),
+                    "tool_calls": msg.get("tool_calls"),
+                }
+                all_messages.append(message_item)
+    
+    # 应用筛选
+    if filter_column and filter_value:
+        all_messages = [
+            msg for msg in all_messages
+            if str(msg.get(filter_column, "")).lower().find(str(filter_value).lower()) != -1
+        ]
+    
+    # 按对话ID和索引排序
+    all_messages.sort(key=lambda x: (x["conversation_id"], x["index"]))
+    return all_messages
 
