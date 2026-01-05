@@ -10,7 +10,7 @@ import time
 import os
 import asyncio
 import logging
-from utils.cos_upload import file_to_url
+from user_system import register_user_apis, file_to_url, create_get_current_user_id_dependency, check_access_token
 import litellm
 
 # 导入工具系统
@@ -347,8 +347,6 @@ else:
 
 # 连接到 Redis 数据库
 # redis_client (db=21): 存储云盘文件/文件夹等业务数据
-# redis_client_user (db=7): 存储用户相关数据（用户信息、访问令牌）
-# 使用连接池提高性能
 redis_client = Redis(
     host='localhost', 
     port=6379, 
@@ -359,19 +357,22 @@ redis_client = Redis(
     retry_on_timeout=True,
     health_check_interval=30
 )
-redis_client_user = Redis(
-    host='localhost', 
-    port=6379, 
-    db=7,
-    decode_responses=False,
-    socket_connect_timeout=5,
-    socket_timeout=5,
-    retry_on_timeout=True,
-    health_check_interval=30
-)
 
-# 设置导航工具的 Redis 客户端
-set_redis_client(redis_client_user)
+# redis_client_user (db=7): 存储用户相关数据（用户信息、访问令牌）
+# 由 user_system 在 startup 时初始化，这里先设为 None
+redis_client_user = None
+
+# 注册用户系统 API（会在 startup 时初始化 app.state.redis_user）
+register_user_apis(app)
+
+# 在 startup 事件中设置 redis_client_user 和导航工具的 Redis 客户端
+@app.on_event("startup")
+def startup_event():
+    global redis_client_user
+    # 让 redis_client_user 指向 user_system 创建的连接
+    redis_client_user = app.state.redis_user
+    # 设置导航工具的 Redis 客户端
+    set_redis_client(redis_client_user)
 
 def get_user_access_token(user_id: str) -> str:
     """
@@ -383,14 +384,19 @@ def get_user_access_token(user_id: str) -> str:
     Returns:
         str: access_token，如果找不到则返回 None
     """
+    # 使用 app.state.redis_user（如果 redis_client_user 还未初始化，则使用 app.state.redis_user）
+    r_user = redis_client_user if redis_client_user else app.state.redis_user
+    if not r_user:
+        return None
+    
     # 查找用户的所有 access_token
-    all_token_keys = redis_client_user.keys(f"access_token:{user_id}:*")
+    all_token_keys = r_user.keys(f"access_token:{user_id}:*")
     if not all_token_keys:
         return None
     
     # 返回第一个有效的 token
     for token_key in all_token_keys:
-        if redis_client_user.exists(token_key):
+        if r_user.exists(token_key):
             # 提取 token（格式：access_token:{user_id}:{token}）
             token = token_key.decode('utf-8').split(":")[-1]
             return token
@@ -411,289 +417,13 @@ async def upload_file(file: UploadFile = File(...), folder: str = Form("")):
     return {"url": result_url}
 
 
-# -------------------- User APIs --------------------
-# Redis 结构说明（与用户相关）：
-# - 键：user:{user_id} -> JSON 用户对象
-# - 键：user_deleted:{user_id} -> JSON（被删除用户的快照）
-# - 键：access_token:{user_id}:{token} -> String deviceName（并设置TTL=30天）
-#
-# 访问控制：
-# - 绝大多数按 user_id 查询的场景需要 access_token 校验；
-# - 超级命令 super_command == "just do it" 可跳过校验用于管理/初始化。
+# 用户系统 API 已由 user_system 模块提供
+# 创建 get_current_user_id 依赖注入
+get_current_user_id = create_get_current_user_id_dependency(app)
 
+# 用户信息访问控制配置（已由 user_system 管理，保留用于兼容）
 visitor_userinfo_keys = ["id", "nickname", "avatarUrl"]
 self_userinfo_keys_mask = ["password"]
-
-@app.get("/api/users")
-async def get_users(super_command: str = None):
-    """Retrieve all users from Redis. not commonly used."""
-    if super_command == "just do it":
-        # 如果是超级命令，返回所有用户信息
-        users = []
-        for key in redis_client_user.keys("user:*"):
-            user_info = json.loads(redis_client_user.get(key))
-            users.append(user_info)
-    else:
-        # 否则只返回部分用户信息
-        users = []
-        for key in redis_client_user.keys("user:*"):
-            user_info = json.loads(redis_client_user.get(key))
-            processed_user_info = {k: v for k, v in user_info.items() if k in visitor_userinfo_keys}
-            users.append(processed_user_info)
-    return users
-
-@app.get("/api/user/{user_id}")
-async def get_user(user_id: str, access_token: str = None):
-    """Retrieve a single user by ID"""
-    key = f"user:{user_id}"
-    if not redis_client_user.exists(key):
-        raise HTTPException(status_code=404, detail="User not found")
-    
-    userInfo = json.loads(redis_client_user.get(key))
-    is_self = False
-    
-    # 检查 access token 是否存在
-    if access_token:
-        authed, device_name = check_access_token(access_token, user_id)
-        if not authed:
-            raise HTTPException(status_code=403, detail="Invalid access token")
-        # 如果有 access token，返回完整用户信息
-        is_self = True
-
-    processedUserInfo = {}
-    
-    if not is_self:
-        # 如果不是访问自己的用户信息，则只返回部分信息
-        processedUserInfo = {k: v for k, v in userInfo.items() if k in visitor_userinfo_keys}
-    else:
-        # 如果是访问自己的用户信息，则返回完整信息，但按照mask隐藏部分字段
-        processedUserInfo = {k: v for k, v in userInfo.items() if k not in self_userinfo_keys_mask}
-    
-    return processedUserInfo
-
-@app.post("/api/user")
-async def update_or_create_user(user_data: dict):
-    """Add or update a user in Redis"""
-    user_id = user_data.get("id")
-    if not user_id:
-        raise HTTPException(status_code=400, detail="User ID is required")
-    key = f"user:{user_id}"
-    if redis_client_user.exists(key):
-        # 更新用户信息
-        existing_user = json.loads(redis_client_user.get(key))
-        existing_user.update(user_data)
-        redis_client_user.set(key, json.dumps(existing_user))
-        return {"message": "User updated successfully", "user": existing_user}
-    else:
-        # 添加新用户
-        redis_client_user.set(key, json.dumps(user_data))
-        return {"message": "User added successfully", "user": user_data}
-
-@app.post("/api/delete_user")
-async def delete_user(user_data: dict):
-    """Delete a user by ID"""
-    user_id = user_data.get("id")
-    if not user_id:
-        raise HTTPException(status_code=400, detail="User ID is required")
-    key = f"user:{user_id}"
-    if not redis_client_user.exists(key):
-        raise HTTPException(status_code=404, detail="User not found")
-    redis_client_user.delete(key)
-
-    # 备份已删除用户数据至 deleted_user 表
-    deleted_key = f"user_deleted:{user_id}"
-    redis_client_user.set(deleted_key, json.dumps(user_data))
-
-    return {"message": f"User {user_id} deleted successfully"}
-
-@app.post("/api/change_user_password")
-async def change_user_password(change_request: dict):
-    """Change a user's password"""
-    user_id = change_request.get("id")
-    if not user_id:
-        raise HTTPException(status_code=400, detail="User ID is required")
-    key = f"user:{user_id}"
-    if not redis_client_user.exists(key):
-        raise HTTPException(status_code=404, detail="User not found")
-    user = json.loads(redis_client_user.get(key))
-    new_password = change_request.get("password")
-    old_password = change_request.get("old_password")
-    super_command = change_request.get("super_command")
-    
-    if not new_password:
-        raise HTTPException(status_code=400, detail="New password is required")
-    if not old_password:
-        raise HTTPException(status_code=400, detail="Old password is required")
-
-    # 如果原本user数据有password字段，则验证旧密码 (可以用 super command 跳过)
-    if "password" in user and user["password"] != old_password and super_command != "just do it":
-        raise HTTPException(status_code=400, detail="Old password is incorrect")
-
-    user["password"] = new_password
-    redis_client_user.set(key, json.dumps(user))
-
-    user_hidding_password = user.copy()
-    user_hidding_password.pop("password", None)
-    return {"message": "Password changed successfully", "user": user_hidding_password}
-
-@app.post("/api/login")
-async def login(login_request: dict):
-    """User login"""
-    user_id = login_request.get("id")
-    if not user_id:
-        raise HTTPException(status_code=400, detail="User ID is required")
-    key = f"user:{user_id}"
-    if not redis_client_user.exists(key):
-        raise HTTPException(status_code=404, detail="User not found")
-    user = json.loads(redis_client_user.get(key))
-    password = login_request.get("password")
-    if not password:
-        raise HTTPException(status_code=400, detail="Password is required")
-    
-    # 验证密码
-    if "password" in user and user["password"] != password:
-        raise HTTPException(status_code=400, detail="Incorrect password")
-
-    # 获取 Device Name (尽量确保 Device Name 独特)
-    device_name = login_request.get("device_name", "Unknown Device")
-
-    # 检查是否有 access token 对应该设备
-    existing_token = None
-    all_tokens_records = redis_client_user.keys(f"access_token:{user_id}:*")
-    for token_key in all_tokens_records:
-        if redis_client_user.get(token_key).decode('utf-8') == device_name:
-            # 如果找到匹配的 access token，直接返回
-            existing_token = token_key.decode('utf-8').split(":")[-1]
-            # 刷新 access token 的有效期
-            redis_client_user.expire(token_key, 30 * 24 * 60 * 60)  # 设置有效期为 30 天
-
-    # 如果没有找到匹配的 access token，则创建一个新的
-    if not existing_token:
-        # 创建 access token 用 uuid
-        new_access_token = uuid.uuid4().hex
-        new_access_token_key = f"access_token:{user_id}:{new_access_token}"
-        # 设置 access token 有效期为 30 天
-        redis_client_user.set(new_access_token_key, device_name, ex=30 * 24 * 60 * 60)
-        existing_token = new_access_token
-
-    return {"message": "Login successful", "user": user, "access_token": existing_token}
-
-def check_access_token(token: str, user_id: str):
-    """Check if the access token is valid for the user."""
-    key = f"access_token:{user_id}:{token}"
-    if not redis_client_user.exists(key):
-        return False, ""
-    return True, redis_client_user.get(key).decode('utf-8')
-
-def get_user_id_from_token(token: str) -> str | None:
-    """从token获取user_id（通过遍历所有access_token键）"""
-    # 遍历所有access_token键，查找匹配的token
-    all_token_keys = redis_client_user.keys("access_token:*")
-    for token_key in all_token_keys:
-        key_parts = token_key.decode('utf-8').split(":")
-        if len(key_parts) >= 3 and key_parts[-1] == token:
-            # 格式：access_token:{user_id}:{token}
-            user_id = key_parts[1]
-            # 验证token是否有效
-            if redis_client_user.exists(token_key):
-                return user_id
-    return None
-
-async def get_current_user_id(authorization: str = Header(None)) -> str:
-    """从请求头获取当前用户ID（用于需要认证的API）"""
-    if not authorization:
-        raise HTTPException(status_code=401, detail="Authorization header is required")
-    
-    # 提取Bearer token
-    if not authorization.startswith("Bearer "):
-        raise HTTPException(status_code=401, detail="Invalid authorization format")
-    
-    token = authorization[7:]  # 移除 "Bearer " 前缀
-    
-    # 从token获取user_id
-    user_id = get_user_id_from_token(token)
-    if not user_id:
-        raise HTTPException(status_code=403, detail="Invalid access token")
-    
-    return user_id
-
-@app.get("/api/validate_login")
-async def validate_login(user_id: str, access_token: str):
-    """Validate user login with access token"""
-    if not user_id or not access_token:
-        raise HTTPException(status_code=400, detail="User ID and access token are required")
-    
-    authed, device_name = check_access_token(access_token, user_id)
-    if not authed:
-        raise HTTPException(status_code=403, detail="Invalid access token")
-
-    #更新 access token 的有效期
-    token_key = f"access_token:{user_id}:{access_token}"
-    redis_client_user.expire(token_key, 30 * 24 * 60 * 60)  # 设置有效期为 30 天
-
-    # 获取用户信息
-    key = f"user:{user_id}"
-    if not redis_client_user.exists(key):
-        raise HTTPException(status_code=404, detail="User not found")
-    
-    user = json.loads(redis_client_user.get(key))
-    return {"message": "Login validated successfully", "user": user, "device_name": device_name}
-
-@app.post("/api/logout")
-async def logout(logout_request: dict):
-    """Logout user from a specific device"""
-    user_id = logout_request.get("id")
-    if not user_id:
-        raise HTTPException(status_code=400, detail="User ID is required")
-    key = f"user:{user_id}"
-    if not redis_client_user.exists(key):
-        raise HTTPException(status_code=404, detail="User not found")
-
-    # 检查权限
-    access_token = logout_request.get("access_token")
-    if not access_token:
-        raise HTTPException(status_code=400, detail="Access token is required")
-    authed, device_name = check_access_token(access_token, user_id)
-
-    if not authed:
-        raise HTTPException(status_code=403, detail="Invalid access token")
-
-    # 删除对应的 access token
-    token_key = f"access_token:{user_id}:{access_token}"
-    if redis_client_user.exists(token_key):
-        redis_client_user.delete(token_key)
-        print(f"User {user_id} logged out from device {device_name}.")
-        return {"message": "Logged out successfully"}
-    
-    raise HTTPException(status_code=404, detail="Access token not found")
-
-@app.post("/api/logout_all_devices")
-async def logout_all_devices(logout_request: dict):
-    """Logout user from all devices"""
-    user_id = logout_request.get("id")
-    if not user_id:
-        raise HTTPException(status_code=400, detail="User ID is required")
-    key = f"user:{user_id}"
-    if not redis_client_user.exists(key):
-        raise HTTPException(status_code=404, detail="User not found")
-
-    # 检查权限
-    access_token = logout_request.get("access_token")
-    if not access_token:
-        raise HTTPException(status_code=400, detail="Access token is required")
-    authed, device_name = check_access_token(access_token, user_id)
-
-    if not authed:
-        raise HTTPException(status_code=403, detail="Invalid access token")
-
-    # 删除所有 access token
-    all_tokens_records = redis_client_user.keys(f"access_token:{user_id}:*")
-    for token_key in all_tokens_records:
-        redis_client_user.delete(token_key)
-
-    print(f"User {user_id} logged out all devices (from device {device_name}).")
-
-    return {"message": "Logged out from all devices successfully"}
 
 # -------------------- Admin APIs --------------------
 @app.get("/api/admin/users")

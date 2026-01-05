@@ -1,3 +1,6 @@
 [submodule "wechat_auto"]
 	path = wechat_auto
 	url = git@github.com:Xenotech-Studio/wechat_auto.git
+[submodule "user_system"]
+	path = user_system
+	url = git@github.com:Xenotech-Studio/FlowUserSystem.git
