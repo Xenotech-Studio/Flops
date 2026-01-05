@@ -371,8 +371,8 @@ def startup_event():
     global redis_client_user
     # 让 redis_client_user 指向 user_system 创建的连接
     redis_client_user = app.state.redis_user
-    # 设置导航工具的 Redis 客户端
-    set_redis_client(redis_client_user)
+# 设置导航工具的 Redis 客户端
+set_redis_client(redis_client_user)
 
 def get_user_access_token(user_id: str) -> str:
     """

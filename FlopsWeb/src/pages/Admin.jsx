@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
-import { useAuth } from '../contexts/AuthContext';
+import { useAuthContext } from '../userSystem/app/index.js';
 import './Admin.css';
 
 const API_BASE = '/api';
@@ -9,7 +9,7 @@ const DEFAULT_COLUMN_WIDTH = 150;
 export default function Admin() {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
-  const { user, getAuthHeaders, logout } = useAuth();
+  const { user, getAuthHeaders, logout } = useAuthContext();
   const [users, setUsers] = useState([]);
   const [conversations, setConversations] = useState([]);
   const [messages, setMessages] = useState([]);

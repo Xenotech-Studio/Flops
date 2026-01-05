@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
-import { useAuth } from '../contexts/AuthContext';
+import { useAuthContext } from '../userSystem/app/index.js';
 import './ConversationList.css';
 
 const API_BASE = '/api';
@@ -8,7 +8,7 @@ const API_BASE = '/api';
 export default function ConversationList({ onNewChat }) {
   const navigate = useNavigate();
   const { conversationId } = useParams();
-  const { token, getAuthHeaders } = useAuth();
+  const { token, getAuthHeaders } = useAuthContext();
   const [conversations, setConversations] = useState([]);
   const [loading, setLoading] = useState(true);
 

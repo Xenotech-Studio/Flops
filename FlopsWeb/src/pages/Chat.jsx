@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef } from 'react';
 import { flushSync } from 'react-dom';
 import { useParams, useNavigate } from 'react-router-dom';
-import { useAuth } from '../contexts/AuthContext';
+import { useAuthContext } from '../userSystem/app/index.js';
 import ConversationList from '../components/ConversationList';
 import './Chat.css';
 
@@ -10,7 +10,7 @@ const API_BASE = '/api';
 export default function Chat() {
   const { conversationId } = useParams();
   const navigate = useNavigate();
-  const { user, token, getAuthHeaders, logout } = useAuth();
+  const { user, token, getAuthHeaders, logout } = useAuthContext();
   const [conversation, setConversation] = useState(null);
   const [messages, setMessages] = useState([]);
   const [input, setInput] = useState('');

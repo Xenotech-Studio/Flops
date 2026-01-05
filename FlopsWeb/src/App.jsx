@@ -1,5 +1,5 @@
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
-import { AuthProvider, useAuth } from './contexts/AuthContext';
+import { AuthProvider, useAuthContext } from './userSystem/app/index.js';
 import Login from './pages/Login';
 import Chat from './pages/Chat';
 import Admin from './pages/Admin';
@@ -7,7 +7,7 @@ import './App.css';
 
 // 保护路由组件
 function ProtectedRoute({ children }) {
-  const { user, loading } = useAuth();
+  const { user, loading } = useAuthContext();
 
   if (loading) {
     return <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', height: '100vh' }}>加载中...</div>;
@@ -22,7 +22,7 @@ function ProtectedRoute({ children }) {
 
 // 公开路由组件（如果已登录则重定向）
 function PublicRoute({ children }) {
-  const { user, loading } = useAuth();
+  const { user, loading } = useAuthContext();
 
   if (loading) {
     return <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', height: '100vh' }}>加载中...</div>;
@@ -37,7 +37,7 @@ function PublicRoute({ children }) {
 
 // 管理员路由组件（仅限 steven）
 function AdminRoute({ children }) {
-  const { user, loading } = useAuth();
+  const { user, loading } = useAuthContext();
 
   if (loading) {
     return <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', height: '100vh' }}>加载中...</div>;
