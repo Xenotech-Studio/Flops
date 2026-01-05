@@ -1,4 +1,5 @@
 import { createContext, useContext, useState, useEffect } from 'react';
+import { login as userSystemLogin, logout as userSystemLogout, validateLogin, authStorage } from '../userSystem';
 
 const AuthContext = createContext(null);
 
@@ -7,58 +8,82 @@ export function AuthProvider({ children }) {
   const [token, setToken] = useState(null);
   const [loading, setLoading] = useState(true);
 
-  // 从 localStorage 恢复登录状态
+  // 从 userSystem 恢复登录状态
   useEffect(() => {
-    const savedUser = localStorage.getItem('user');
-    const savedToken = localStorage.getItem('access_token');
-    if (savedUser && savedToken) {
-      setUser(JSON.parse(savedUser));
-      setToken(savedToken);
+    const { userId, accessToken } = authStorage.get();
+    if (userId && accessToken) {
+      // 验证登录状态并获取用户信息
+      validateLogin(
+        (res) => {
+          if (res.ok && res.user) {
+            setUser(res.user);
+            setToken(accessToken);
+            // 保存用户信息到 localStorage（用于兼容）
+            localStorage.setItem('user', JSON.stringify(res.user));
+          } else {
+            // 登录已过期，清除
+            authStorage.clear();
+            localStorage.removeItem('user');
+          }
+          setLoading(false);
+        },
+        (err) => {
+          console.error('验证登录失败:', err);
+          authStorage.clear();
+          localStorage.removeItem('user');
+          setLoading(false);
+        }
+      );
+    } else {
+      setLoading(false);
     }
-    setLoading(false);
   }, []);
 
   const login = async (userId, password) => {
-    try {
-      const response = await fetch('/api/login', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
+    return new Promise((resolve, reject) => {
+      userSystemLogin(
+        { id: userId, password },
+        (data) => {
+          if (data?.message?.toLowerCase().includes('success') || data?.user) {
+            setUser(data.user);
+            setToken(data.access_token);
+            // 保存用户信息到 localStorage（用于兼容）
+            localStorage.setItem('user', JSON.stringify(data.user));
+            resolve(data);
+          } else {
+            reject(new Error(data?.detail || '登录失败'));
+          }
         },
-        body: JSON.stringify({
-          id: userId,
-          password: password,
-          device_name: navigator.userAgent,
-        }),
-      });
-
-      if (!response.ok) {
-        const error = await response.json();
-        throw new Error(error.detail || '登录失败');
-      }
-
-      const data = await response.json();
-      setUser(data.user);
-      setToken(data.access_token);
-      localStorage.setItem('user', JSON.stringify(data.user));
-      localStorage.setItem('access_token', data.access_token);
-      return data;
-    } catch (error) {
-      throw error;
-    }
+        (err) => {
+          reject(err);
+        }
+      );
+    });
   };
 
   const logout = () => {
-    setUser(null);
-    setToken(null);
-    localStorage.removeItem('user');
-    localStorage.removeItem('access_token');
+    userSystemLogout(
+      () => {
+        setUser(null);
+        setToken(null);
+        localStorage.removeItem('user');
+      },
+      (err) => {
+        console.error('登出失败:', err);
+        // 即使登出失败，也清除本地状态
+        setUser(null);
+        setToken(null);
+        authStorage.clear();
+        localStorage.removeItem('user');
+      }
+    );
   };
 
   const getAuthHeaders = () => {
-    if (!token) return {};
+    const { accessToken } = authStorage.get();
+    if (!accessToken) return {};
     return {
-      'Authorization': `Bearer ${token}`,
+      'Authorization': `Bearer ${accessToken}`,
     };
   };
 
