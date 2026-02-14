@@ -222,6 +222,69 @@ async def execute_tool(tool_call, current_domain: str, user_id: str, conversatio
     arguments = json.loads(tool_call.function.arguments) if isinstance(tool_call.function.arguments, str) else tool_call.function.arguments
     
     logger.info(f"执行工具: {function_name}, 参数: {arguments}, 当前路径: {current_domain}")
+
+    # local_* 工具通过本地执行器路由，不在云端直接执行
+    if function_name.startswith("local_"):
+        conv_key = f"conversation:{user_id}:{conversation_id}"
+        if not redis_client_user.exists(conv_key):
+            return {"success": False, "error": "Conversation not found while executing local tool"}
+
+        conv_data = json.loads(redis_client_user.get(conv_key))
+        active_device_id = conv_data.get("active_device_id") or conv_data.get("bound_device_id")
+        if not active_device_id:
+            return {"success": False, "error": "No active local device bound to this conversation"}
+
+        executor_key = f"local_executor:{user_id}:{active_device_id}"
+        if not redis_client_user.exists(executor_key):
+            return {"success": False, "error": f"Local executor is offline for device {active_device_id}"}
+
+        task_id = uuid.uuid4().hex
+        now = datetime.now().isoformat()
+        task_key = f"local_task:{user_id}:{active_device_id}:{task_id}"
+        queue_key = f"local_task_queue:{user_id}:{active_device_id}"
+        task_data = {
+            "task_id": task_id,
+            "conversation_id": conversation_id,
+            "user_id": user_id,
+            "device_id": active_device_id,
+            "tool_name": function_name,
+            "arguments": arguments if isinstance(arguments, dict) else {},
+            "status": "pending",
+            "created_at": now,
+            "updated_at": now,
+        }
+        redis_client_user.set(task_key, json.dumps(task_data), ex=LOCAL_TASK_TTL_SECONDS)
+        redis_client_user.rpush(queue_key, task_id)
+
+        timeout_seconds = 75
+        poll_interval = 0.4
+        waited = 0.0
+        while waited < timeout_seconds:
+            if is_conversation_cancelled(user_id, conversation_id):
+                if redis_client_user.exists(task_key):
+                    latest = json.loads(redis_client_user.get(task_key))
+                    latest["status"] = "failed"
+                    latest["error"] = "Cancelled by user"
+                    latest["updated_at"] = datetime.now().isoformat()
+                    redis_client_user.set(task_key, json.dumps(latest), ex=LOCAL_TASK_TTL_SECONDS)
+                return {"success": False, "error": "Cancelled by user"}
+            if not redis_client_user.exists(task_key):
+                break
+            latest = json.loads(redis_client_user.get(task_key))
+            status = latest.get("status")
+            if status == "completed":
+                return latest.get("result") or {"success": True}
+            if status == "failed":
+                return {"success": False, "error": latest.get("error") or "Local executor task failed"}
+            await asyncio.sleep(poll_interval)
+            waited += poll_interval
+
+        return {
+            "success": False,
+            "error": f"Local executor task timeout ({timeout_seconds}s): {function_name}",
+            "task_id": task_id,
+            "device_id": active_device_id,
+        }
     
     # 从注册表获取工具处理函数
     handler = get_tool_handler(current_domain, function_name)
@@ -424,6 +487,66 @@ get_current_user_id = create_get_current_user_id_dependency(app)
 # 用户信息访问控制配置（已由 user_system 管理，保留用于兼容）
 visitor_userinfo_keys = ["id", "nickname", "avatarUrl"]
 self_userinfo_keys_mask = ["password"]
+LOCAL_EXECUTOR_TTL_SECONDS = 90
+LOCAL_TASK_TTL_SECONDS = 600
+
+LOCAL_EXECUTOR_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "local_exec_command",
+            "description": "在当前用户绑定的本地设备上执行命令行命令。适合 git clone、安装依赖、运行构建/测试命令。返回 exit_code/stdout/stderr。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string", "description": "命令字符串，例如 git clone https://..."},
+                    "cwd": {"type": "string", "description": "可选。工作目录（相对本地工作区根目录或绝对路径）"},
+                    "timeout_seconds": {"type": "integer", "description": "可选。超时秒数，默认120"}
+                },
+                "required": ["command"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "local_list_files",
+            "description": "列出本地工作区目录内容，适合查看项目结构。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "目录路径（相对工作区根目录或绝对路径）"},
+                    "max_depth": {"type": "integer", "description": "可选。递归深度，默认2"}
+                },
+                "required": []
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "local_read_file",
+            "description": "读取本地文本文件内容，适合读取 README 或配置文件来分析如何运行项目。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "文件路径（相对工作区根目录或绝对路径）"},
+                    "max_bytes": {"type": "integer", "description": "可选。最多读取字节数，默认200000"}
+                },
+                "required": ["path"]
+            }
+        }
+    },
+]
+
+
+def get_conversation_cancel_key(user_id: str, conversation_id: str) -> str:
+    return f"conversation_cancel:{user_id}:{conversation_id}"
+
+
+def is_conversation_cancelled(user_id: str, conversation_id: str) -> bool:
+    key = get_conversation_cancel_key(user_id, conversation_id)
+    return bool(redis_client_user and redis_client_user.exists(key))
 
 # -------------------- Admin APIs --------------------
 @app.get("/api/admin/users")
@@ -601,8 +724,158 @@ async def get_all_messages(
 #   }
 # - 键：conversations:{user_id} -> Set 对话ID列表
 
+# -------------------- Local Executor APIs --------------------
+@app.post("/api/local_executor/register")
+async def register_local_executor(
+    request: dict,
+    user_id: str = Depends(get_current_user_id),
+    x_flops_device_id: str = Header(None, alias="X-Flops-Device-Id")
+):
+    """注册本地执行器（由本地 core 调用）"""
+    device_id = (request.get("device_id") or "").strip()
+    if not device_id:
+        raise HTTPException(status_code=400, detail="device_id is required")
+    if x_flops_device_id and x_flops_device_id != device_id:
+        raise HTTPException(status_code=400, detail="device_id mismatch between header and payload")
+
+    device_name = (request.get("device_name") or "").strip() or "UnknownDevice"
+    workspace_root = (request.get("workspace_root") or "").strip()
+    capabilities = request.get("capabilities") or []
+    if not isinstance(capabilities, list):
+        capabilities = []
+
+    now = datetime.now().isoformat()
+    executor_key = f"local_executor:{user_id}:{device_id}"
+    executor_data = {
+        "user_id": user_id,
+        "device_id": device_id,
+        "device_name": device_name,
+        "workspace_root": workspace_root,
+        "capabilities": capabilities,
+        "status": "online",
+        "registered_at": now,
+        "last_heartbeat_at": now,
+        "updated_at": now,
+    }
+
+    redis_client_user.set(executor_key, json.dumps(executor_data), ex=LOCAL_EXECUTOR_TTL_SECONDS)
+    redis_client_user.sadd(f"local_executors:{user_id}", device_id)
+    return {"message": "Local executor registered", "executor": executor_data}
+
+
+@app.post("/api/local_executor/heartbeat")
+async def heartbeat_local_executor(
+    request: dict,
+    user_id: str = Depends(get_current_user_id),
+    x_flops_device_id: str = Header(None, alias="X-Flops-Device-Id")
+):
+    """本地执行器心跳续约"""
+    device_id = (request.get("device_id") or "").strip()
+    if not device_id:
+        raise HTTPException(status_code=400, detail="device_id is required")
+    if x_flops_device_id and x_flops_device_id != device_id:
+        raise HTTPException(status_code=400, detail="device_id mismatch between header and payload")
+
+    executor_key = f"local_executor:{user_id}:{device_id}"
+    if not redis_client_user.exists(executor_key):
+        raise HTTPException(status_code=404, detail="Local executor not registered")
+
+    executor_data = json.loads(redis_client_user.get(executor_key))
+    now = datetime.now().isoformat()
+    executor_data["status"] = "online"
+    executor_data["last_heartbeat_at"] = now
+    executor_data["updated_at"] = now
+    redis_client_user.set(executor_key, json.dumps(executor_data), ex=LOCAL_EXECUTOR_TTL_SECONDS)
+    return {"message": "Heartbeat accepted", "executor": executor_data}
+
+
+@app.post("/api/local_executor/pull_task")
+async def pull_local_executor_task(
+    request: dict,
+    user_id: str = Depends(get_current_user_id),
+    x_flops_device_id: str = Header(None, alias="X-Flops-Device-Id")
+):
+    """本地执行器拉取待执行任务"""
+    device_id = (request.get("device_id") or "").strip()
+    if not device_id:
+        raise HTTPException(status_code=400, detail="device_id is required")
+    if x_flops_device_id and x_flops_device_id != device_id:
+        raise HTTPException(status_code=400, detail="device_id mismatch between header and payload")
+
+    queue_key = f"local_task_queue:{user_id}:{device_id}"
+    task_id_raw = redis_client_user.lpop(queue_key)
+    if not task_id_raw:
+        return {"task": None}
+
+    task_id = task_id_raw.decode('utf-8') if isinstance(task_id_raw, bytes) else task_id_raw
+    task_key = f"local_task:{user_id}:{device_id}:{task_id}"
+    if not redis_client_user.exists(task_key):
+        return {"task": None}
+
+    task_data = json.loads(redis_client_user.get(task_key))
+    now = datetime.now().isoformat()
+    task_data["status"] = "running"
+    task_data["updated_at"] = now
+    task_data["started_at"] = now
+    redis_client_user.set(task_key, json.dumps(task_data), ex=LOCAL_TASK_TTL_SECONDS)
+    return {"task": task_data}
+
+
+@app.post("/api/local_executor/task_result")
+async def local_executor_task_result(
+    request: dict,
+    user_id: str = Depends(get_current_user_id),
+    x_flops_device_id: str = Header(None, alias="X-Flops-Device-Id")
+):
+    """本地执行器提交任务结果"""
+    device_id = (request.get("device_id") or "").strip()
+    task_id = (request.get("task_id") or "").strip()
+    status = (request.get("status") or "").strip()
+    if not device_id or not task_id or status not in ["completed", "failed"]:
+        raise HTTPException(status_code=400, detail="device_id, task_id, status are required")
+    if x_flops_device_id and x_flops_device_id != device_id:
+        raise HTTPException(status_code=400, detail="device_id mismatch between header and payload")
+
+    task_key = f"local_task:{user_id}:{device_id}:{task_id}"
+    if not redis_client_user.exists(task_key):
+        raise HTTPException(status_code=404, detail="task not found")
+
+    task_data = json.loads(redis_client_user.get(task_key))
+    now = datetime.now().isoformat()
+    task_data["status"] = status
+    task_data["updated_at"] = now
+    task_data["completed_at"] = now
+    if status == "completed":
+        task_data["result"] = request.get("result")
+    else:
+        task_data["error"] = request.get("error") or "Local task failed"
+
+    redis_client_user.set(task_key, json.dumps(task_data), ex=LOCAL_TASK_TTL_SECONDS)
+    return {"message": "task result accepted", "task_id": task_id, "status": status}
+
+
+@app.get("/api/local_executor/devices")
+async def list_local_executors(user_id: str = Depends(get_current_user_id)):
+    """查看当前用户在线/最近注册的本地执行器"""
+    devices_key = f"local_executors:{user_id}"
+    device_ids = redis_client_user.smembers(devices_key)
+    executors = []
+
+    for raw_device_id in device_ids:
+        device_id = raw_device_id.decode('utf-8') if isinstance(raw_device_id, bytes) else raw_device_id
+        key = f"local_executor:{user_id}:{device_id}"
+        if not redis_client_user.exists(key):
+            continue
+        executors.append(json.loads(redis_client_user.get(key)))
+
+    executors.sort(key=lambda x: x.get("updated_at", ""), reverse=True)
+    return {"devices": executors}
+
 @app.post("/api/conversations")
-async def create_conversation(user_id: str = Depends(get_current_user_id)):
+async def create_conversation(
+    user_id: str = Depends(get_current_user_id),
+    x_flops_device_id: str = Header(None, alias="X-Flops-Device-Id")
+):
     """创建新对话"""
     conversation_id = uuid.uuid4().hex
     now = datetime.now().isoformat()
@@ -613,7 +886,9 @@ async def create_conversation(user_id: str = Depends(get_current_user_id)):
         "title": "新对话",
         "created_at": now,
         "updated_at": now,
-        "messages": []
+        "messages": [],
+        "bound_device_id": x_flops_device_id or None,
+        "active_device_id": x_flops_device_id or None,
     }
     
     # 保存对话
@@ -645,7 +920,9 @@ async def get_conversations(user_id: str = Depends(get_current_user_id)):
                 "title": conv_data["title"],
                 "created_at": conv_data["created_at"],
                 "updated_at": conv_data["updated_at"],
-                "message_count": len(conv_data.get("messages", []))
+                "message_count": len(conv_data.get("messages", [])),
+                "bound_device_id": conv_data.get("bound_device_id"),
+                "active_device_id": conv_data.get("active_device_id"),
             })
     
     # 按更新时间倒序排序
@@ -662,8 +939,38 @@ async def get_conversation(conversation_id: str, user_id: str = Depends(get_curr
     conversation = json.loads(redis_client_user.get(key))
     return conversation
 
+
+@app.post("/api/conversations/{conversation_id}/cancel")
+async def cancel_conversation(
+    conversation_id: str,
+    request: dict,
+    user_id: str = Depends(get_current_user_id),
+    x_flops_device_id: str = Header(None, alias="X-Flops-Device-Id")
+):
+    """取消当前对话的执行（云端循环 + 本地任务等待）"""
+    key = f"conversation:{user_id}:{conversation_id}"
+    if not redis_client_user.exists(key):
+        raise HTTPException(status_code=404, detail="Conversation not found")
+
+    device_id = (request.get("device_id") or "").strip() or (x_flops_device_id or "").strip()
+    cancel_key = get_conversation_cancel_key(user_id, conversation_id)
+    redis_client_user.set(cancel_key, "1", ex=120)
+
+    # 记录最后一次取消来源，便于排查
+    conv_data = json.loads(redis_client_user.get(key))
+    conv_data["cancelled_at"] = datetime.now().isoformat()
+    if device_id:
+        conv_data["cancelled_by_device_id"] = device_id
+    redis_client_user.set(key, json.dumps(conv_data))
+    return {"message": "Conversation cancel signal sent", "conversation_id": conversation_id}
+
 @app.post("/api/conversations/{conversation_id}/chat")
-async def chat_stream(conversation_id: str, request: dict, user_id: str = Depends(get_current_user_id)):
+async def chat_stream(
+    conversation_id: str,
+    request: dict,
+    user_id: str = Depends(get_current_user_id),
+    x_flops_device_id: str = Header(None, alias="X-Flops-Device-Id")
+):
     """流式对话接口（SSE），支持工具调用"""
     request_id = uuid.uuid4().hex[:8]
     request_start_time = time.time()
@@ -671,6 +978,8 @@ async def chat_stream(conversation_id: str, request: dict, user_id: str = Depend
     logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 用户ID: {user_id}, 对话ID: {conversation_id}")
     
     message = request.get("message", "").strip()
+    request_device_id = (request.get("device_id") or "").strip()
+    active_device_id = request_device_id or (x_flops_device_id or "").strip()
     if not message:
         logger.warning(f"[{request_id}] {get_time_offset(request_start_time)} 消息为空，返回400错误")
         raise HTTPException(status_code=400, detail="Message is required")
@@ -685,6 +994,9 @@ async def chat_stream(conversation_id: str, request: dict, user_id: str = Depend
     
     logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 从Redis加载对话数据")
     conversation = json.loads(redis_client_user.get(key))
+    cancel_key = get_conversation_cancel_key(user_id, conversation_id)
+    # 新一轮请求开始时清理旧取消标记
+    redis_client_user.delete(cancel_key)
     messages = conversation.get("messages", [])
     logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 当前对话已有 {len(messages)} 条消息")
     
@@ -700,7 +1012,8 @@ async def chat_stream(conversation_id: str, request: dict, user_id: str = Depend
         "role": "user",
         "content": message,
         "metadata": {
-            "timestamp": current_timestamp
+            "timestamp": current_timestamp,
+            "device_id": active_device_id if active_device_id else None,
         }
     }
     messages.append(user_message)
@@ -713,6 +1026,10 @@ async def chat_stream(conversation_id: str, request: dict, user_id: str = Depend
     # 更新对话时间
     conversation["updated_at"] = current_timestamp
     conversation["current_domain"] = current_domain  # 确保 current_domain 被保存
+    if active_device_id:
+        if not conversation.get("bound_device_id"):
+            conversation["bound_device_id"] = active_device_id
+        conversation["active_device_id"] = active_device_id
     
     # 先保存用户消息到 Redis
     logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 保存用户消息到Redis")
@@ -765,10 +1082,18 @@ async def chat_stream(conversation_id: str, request: dict, user_id: str = Depend
             loop_current_domain = current_domain
             
             for step in range(MAX_STEPS):
+                if is_conversation_cancelled(user_id, conversation_id):
+                    logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 对话被取消，结束当前响应")
+                    yield f"data: {json.dumps({'type': 'cancelled', 'done': True})}\n\n"
+                    return
                 logger.info(f"[{request_id}] {get_time_offset(request_start_time)} --- 步骤 {step + 1}/{MAX_STEPS} ---")
                 logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 调用LLM API，消息数量: {len(llm_messages)}")
                 
                 # 重新加载对话状态，获取最新的 current_domain（可能被导航工具更新）
+                latest_conversation = {
+                    "messages": llm_messages,
+                    "current_domain": loop_current_domain,
+                }
                 try:
                     latest_conversation = json.loads(redis_client_user.get(key))
                     loop_current_domain = latest_conversation.get("current_domain", "/tools")
@@ -807,6 +1132,14 @@ async def chat_stream(conversation_id: str, request: dict, user_id: str = Depend
                             exit_tool_package_handler
                         )
                         available_tools = get_tools_for_domain(loop_current_domain)
+
+                # 会话绑定了在线本地设备时，把 local_* 工具注入给 LLM
+                bound_device_id = latest_conversation.get("active_device_id") or latest_conversation.get("bound_device_id")
+                if bound_device_id:
+                    executor_key = f"local_executor:{user_id}:{bound_device_id}"
+                    if redis_client_user.exists(executor_key):
+                        available_tools = available_tools + LOCAL_EXECUTOR_TOOLS
+                        logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 已注入本地工具，device_id: {bound_device_id}")
                 
                 logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 当前路径 {loop_current_domain} 下有 {len(available_tools)} 个可用工具")
                 
@@ -964,6 +1297,10 @@ async def chat_stream(conversation_id: str, request: dict, user_id: str = Depend
                     
                     # 执行每个tool_call
                     for i, tc in enumerate(tool_calls):
+                        if is_conversation_cancelled(user_id, conversation_id):
+                            logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 工具执行前检测到取消信号")
+                            yield f"data: {json.dumps({'type': 'cancelled', 'done': True})}\n\n"
+                            return
                         tool_name = tool_calls_dict[i]['function']['name']
                         tool_args = tool_calls_dict[i]['function']['arguments']
                         
@@ -1097,7 +1434,9 @@ async def chat_stream(conversation_id: str, request: dict, user_id: str = Depend
                 logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 从Redis重新加载对话，当前消息数量: {len(latest_conversation.get('messages', []))}")
             except Exception as e:
                 logger.warning(f"[{request_id}] {get_time_offset(request_start_time)} 重新加载对话失败，使用原始conversation: {e}")
-                latest_conversation = conversation
+                latest_conversation = {
+                    "messages": llm_messages
+                }
             
             # 直接使用 llm_messages 作为最终消息列表
             # 因为 step_complete 时已经保存了中间步骤，llm_messages 应该包含所有消息
@@ -1119,9 +1458,9 @@ async def chat_stream(conversation_id: str, request: dict, user_id: str = Depend
             
             # 更新 conversation 对象
             latest_conversation["messages"] = final_messages
-            conversation = latest_conversation
+            final_conversation = latest_conversation
             save_start_time = time.time()
-            redis_client_user.set(key, json.dumps(conversation))
+            redis_client_user.set(key, json.dumps(final_conversation))
             save_duration = time.time() - save_start_time
             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 对话保存完成，耗时: {save_duration:.3f}秒")
             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 最终消息数量: {len(final_messages)}")
