@@ -381,11 +381,53 @@ async def execute_tool(tool_call, current_domain: str, user_id: str, conversatio
 
 # 导入配置
 try:
-    from config import LITELLM_OPENROUTER_API_KEY, LITELLM_MODEL
+    import config as _config  # type: ignore
+    LITELLM_OPENROUTER_API_KEY = getattr(_config, "LITELLM_OPENROUTER_API_KEY", os.getenv("LITELLM_OPENROUTER_API_KEY", ""))
+    LITELLM_MODEL = getattr(_config, "LITELLM_MODEL", os.getenv("LITELLM_MODEL", "openrouter/qwen/qwen-plus"))
 except ImportError:
     # 如果 config.py 不存在，使用环境变量作为后备
     LITELLM_OPENROUTER_API_KEY = os.getenv("LITELLM_OPENROUTER_API_KEY", "")
-    LITELLM_MODEL = os.getenv("LITELLM_MODEL", "deepseek/deepseek-chat")
+    LITELLM_MODEL = os.getenv("LITELLM_MODEL", "openrouter/qwen/qwen-plus")
+
+# 可用模型列表直接在主文件维护（key=显示名称, value=模型ID）
+AVAILABLE_LITELLM_MODEL_MAP = {
+    "Qwen Plus": "openrouter/qwen/qwen-plus",
+    "Qwen Max Thinking": "openrouter/qwen/qwen3-max-thinking",
+    "Qwen Coder Next": "openrouter/qwen/qwen3-coder-next",
+    "Claude Sonnet 4.5": "openrouter/anthropic/claude-sonnet-4.5",
+    "GPT-5.2 Chat": "openrouter/openai/gpt-5.2-chat",
+    "GPT-5.2 Codex": "openrouter/openai/gpt-5.2-codex",
+    "Kimi K2.5": "openrouter/moonshotai/kimi-k2.5",
+    "GLM 5": "openrouter/z-ai/glm-5",
+    "DeepSeek V3.2": "openrouter/deepseek/deepseek-v3.2",
+    "Gemini 3 Flash Preview": "openrouter/google/gemini-3-flash-preview",
+    "Mistral Large 3": "openrouter/mistralai/mistral-large-2512",
+    "OpenRouter Free": "openrouter/free",
+}
+
+
+def _normalize_available_models(raw_models, fallback_model: str):
+    normalized = []
+
+    if isinstance(raw_models, str):
+        raw_items = [item.strip() for item in raw_models.split(",")]
+    elif isinstance(raw_models, (list, tuple, set)):
+        raw_items = [str(item).strip() for item in raw_models]
+    else:
+        raw_items = []
+
+    for item in raw_items:
+        if item and item not in normalized:
+            normalized.append(item)
+
+    if fallback_model and fallback_model not in normalized:
+        normalized.append(fallback_model)
+
+    return normalized if normalized else [fallback_model]
+
+
+AVAILABLE_LITELLM_MODELS = _normalize_available_models(list(AVAILABLE_LITELLM_MODEL_MAP.values()), LITELLM_MODEL)
+MODEL_ID_TO_LABEL = {model_id: label for label, model_id in AVAILABLE_LITELLM_MODEL_MAP.items()}
 
 # uvicorn server:app --host 0.0.0.0 --port 8300 --reload
 
@@ -465,6 +507,49 @@ def get_user_access_token(user_id: str) -> str:
             return token
     
     return None
+
+
+def _get_model_pref_key(user_id: str) -> str:
+    return f"user_model_pref:{user_id}"
+
+
+def get_user_selected_model(user_id: str) -> str:
+    default_model = AVAILABLE_LITELLM_MODELS[0]
+    if not redis_client_user:
+        return LITELLM_MODEL if LITELLM_MODEL in AVAILABLE_LITELLM_MODELS else default_model
+
+    key = _get_model_pref_key(user_id)
+    if redis_client_user.exists(key):
+        value = redis_client_user.get(key)
+        value = value.decode("utf-8") if isinstance(value, bytes) else str(value)
+        value = value.strip()
+        if value in AVAILABLE_LITELLM_MODELS:
+            return value
+    return LITELLM_MODEL if LITELLM_MODEL in AVAILABLE_LITELLM_MODELS else default_model
+
+
+def get_model_config_payload(user_id: str) -> dict:
+    selected = get_user_selected_model(user_id)
+    selected_label = MODEL_ID_TO_LABEL.get(selected, selected)
+    return {
+        "available_models": AVAILABLE_LITELLM_MODEL_MAP,
+        "selected_model": selected,
+        "selected_model_label": selected_label,
+        "default_model": LITELLM_MODEL,
+    }
+
+
+def set_user_selected_model(user_id: str, model_name: str) -> str:
+    model = (model_name or "").strip()
+    if not model:
+        raise HTTPException(status_code=400, detail="model is required")
+    if model not in AVAILABLE_LITELLM_MODELS:
+        raise HTTPException(status_code=400, detail=f"model '{model}' is not in available_models")
+    if not redis_client_user:
+        raise HTTPException(status_code=500, detail="Redis user client not ready")
+
+    redis_client_user.set(_get_model_pref_key(user_id), model)
+    return model
 
 
 # -------------------- 文件上传接口 --------------------
@@ -707,6 +792,21 @@ async def get_all_messages(
     # 按对话ID和索引排序
     all_messages.sort(key=lambda x: (x["conversation_id"], x["index"]))
     return all_messages
+
+
+@app.get("/api/models/config")
+async def get_model_config(user_id: str = Depends(get_current_user_id)):
+    """获取当前用户可用模型列表与已选择模型"""
+    return get_model_config_payload(user_id)
+
+
+@app.post("/api/models/select")
+async def set_model_config(request: dict, user_id: str = Depends(get_current_user_id)):
+    """设置当前用户使用的模型（云端持久化）"""
+    selected = set_user_selected_model(user_id, request.get("model"))
+    payload = get_model_config_payload(user_id)
+    payload["message"] = f"Model updated to {selected}"
+    return payload
 
 # -------------------- Chatbot APIs --------------------
 # Redis 结构说明（对话相关，使用 redis_client_user，db=7）：
@@ -1064,9 +1164,10 @@ async def chat_stream(
     
     async def generate_response():
         assistant_message = ""
+        model_for_user = get_user_selected_model(user_id)
         try:
             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} ========== 开始生成响应 ==========")
-            logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 使用模型: {LITELLM_MODEL}")
+            logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 使用模型: {model_for_user}")
             
             # 检查 API Key 是否已设置
             if not LITELLM_OPENROUTER_API_KEY or LITELLM_OPENROUTER_API_KEY.strip() == "":
@@ -1152,7 +1253,7 @@ async def chat_stream(
                 # 使用流式调用，实时输出文本内容，并在结束时检查工具调用
                 logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 开始流式调用LLM API")
                 stream_response = litellm.completion(
-                    model=LITELLM_MODEL,
+                    model=model_for_user,
                     messages=llm_messages,
                     tools=available_tools,  # 使用动态构建的工具列表
                     stream=True,  # 使用流式调用
@@ -1226,7 +1327,7 @@ async def chat_stream(
                     # 将阻塞的同步调用移到后台线程，避免阻塞事件循环
                     check_response = await asyncio.to_thread(
                         litellm.completion,
-                        model=LITELLM_MODEL,
+                        model=model_for_user,
                         messages=llm_messages,
                         tools=available_tools,  # 使用动态构建的工具列表
                         stream=False,
@@ -1491,8 +1592,22 @@ async def chat_stream(
             elif "timeout" in error_str.lower():
                 error_msg = "请求超时，请稍后重试。"
                 logger.error(f"[{request_id}] {get_time_offset(request_start_time)} 请求超时")
+            elif "not available in your region" in error_str.lower():
+                error_msg = (
+                    f"当前模型不可用：{model_for_user}\n"
+                    "原因：该模型在你当前区域不可用（OpenRouter 403）。\n"
+                    "建议：在下方模型选择器切换到其他可用模型。"
+                )
+                logger.warning(f"[{request_id}] {get_time_offset(request_start_time)} 区域限制: {model_for_user}")
+            elif "request not allowed" in error_str.lower():
+                error_msg = (
+                    f"当前模型请求被拒绝：{model_for_user}\n"
+                    "可能原因：账号权限、区域限制或 provider 策略限制。\n"
+                    "建议：切换模型后重试。"
+                )
+                logger.warning(f"[{request_id}] {get_time_offset(request_start_time)} 请求被拒绝: {model_for_user}")
             else:
-                error_msg = f"调用 AI 模型时发生错误: {error_str}"
+                error_msg = f"调用模型 {model_for_user} 时发生错误：{error_str}"
                 logger.error(f"[{request_id}] {get_time_offset(request_start_time)} 未知错误: {error_str}")
             
             # 打印详细错误信息
