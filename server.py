@@ -10,6 +10,7 @@ import time
 import os
 import asyncio
 import logging
+import re
 from user_system import register_user_apis, file_to_url, create_get_current_user_id_dependency, check_access_token
 import litellm
 
@@ -574,6 +575,223 @@ visitor_userinfo_keys = ["id", "nickname", "avatarUrl"]
 self_userinfo_keys_mask = ["password"]
 LOCAL_EXECUTOR_TTL_SECONDS = 90
 LOCAL_TASK_TTL_SECONDS = 600
+SENSITIVE_REVIEW_WAIT_SECONDS = 180
+SENSITIVE_REVIEW_TTL_SECONDS = 600
+SENSITIVE_REVIEW_MODEL = os.getenv("LITELLM_SAFETY_REVIEW_MODEL", "openrouter/qwen/qwen-plus")
+
+
+def _extract_text_from_message_content(content):
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, dict):
+                txt = item.get("text")
+                if isinstance(txt, str) and txt.strip():
+                    parts.append(txt.strip())
+            elif isinstance(item, str):
+                parts.append(item.strip())
+        return "\n".join([p for p in parts if p]).strip()
+    return str(content or "")
+
+
+def _collect_recent_dialog_context(messages, max_items: int = 10):
+    context = []
+    for msg in messages:
+        role = msg.get("role")
+        if role not in ["user", "assistant"]:
+            continue
+        text = _extract_text_from_message_content(msg.get("content"))
+        text = text.strip()
+        if not text:
+            continue
+        if len(text) > 400:
+            text = text[:400] + "..."
+        context.append({"role": role, "content": text})
+    return context[-max_items:]
+
+
+def _get_sensitive_review_key(user_id: str, conversation_id: str, review_id: str) -> str:
+    return f"sensitive_review:{user_id}:{conversation_id}:{review_id}"
+
+
+def _parse_first_json_object(raw_text: str):
+    text = (raw_text or "").strip()
+    if not text:
+        return None
+    try:
+        return json.loads(text)
+    except Exception:
+        pass
+
+    code_match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, flags=re.DOTALL)
+    if code_match:
+        try:
+            return json.loads(code_match.group(1))
+        except Exception:
+            return None
+
+    start = text.find("{")
+    end = text.rfind("}")
+    if start != -1 and end != -1 and end > start:
+        try:
+            return json.loads(text[start : end + 1])
+        except Exception:
+            return None
+    return None
+
+
+def _fallback_sensitive_review(command: str, matched_rules, reason_prefix: str):
+    has_high_risk = any(r.get("risk") == "high" for r in matched_rules)
+    decision = "need_confirm_after_warning" if has_high_risk else "need_confirm"
+    advice = (
+        "建议先执行只读命令（如 ls / git status）确认目标范围，再进行写操作。"
+        if has_high_risk
+        else "建议先确认命令目标路径与参数，再执行。"
+    )
+    return {
+        "decision": decision,
+        "reason": f"{reason_prefix}命中敏感规则，需要人工确认。",
+        "advice": advice,
+        "matched_rules": matched_rules,
+        "command": command,
+    }
+
+
+def review_sensitive_local_command(
+    command: str,
+    cwd: str,
+    conversation_messages,
+    matched_rules=None,
+    local_suggested_decision: str = "need_confirm",
+    local_reason: str = "",
+    local_advice: str = "",
+):
+    if not isinstance(matched_rules, list):
+        matched_rules = []
+    if not matched_rules and local_suggested_decision == "allow":
+        return {
+            "decision": "allow",
+            "reason": "本地执行器判定风险可接受。",
+            "advice": "",
+            "matched_rules": [],
+            "command": command,
+        }
+
+    if not LITELLM_OPENROUTER_API_KEY or not str(LITELLM_OPENROUTER_API_KEY).strip():
+        return _fallback_sensitive_review(command, matched_rules, "安全检察员模型不可用；")
+
+    recent_context = _collect_recent_dialog_context(conversation_messages, max_items=10)
+    inspector_system_prompt = (
+        "你是命令安全检察员。根据输入的待执行命令与对话上下文，独立判断是否放行、暂缓或需用户确认。\n"
+        "考量维度包括：安全性（误操作、不可逆、影响范围等）与易用性（不必要的确认或打断会降低体验）。\n"
+        "输入中的 local_suggested_decision / local_reason 来自本地规则匹配，仅供参考；最终决策以你结合 recent_chat_context 的判断为准。\n"
+        "原则：need_confirm 与 need_confirm_after_warning 都会打断用户当前操作、要求手动确认。只有当你能够给出充分理由——即为何要违背用户已在对话中表达的意图、或为何存在用户可能未意识到的具体风险——时才应选择这两档。若没有这样的理由，不应打断用户连贯的使用体验，应选 allow 或 hold_on。\n"
+        "决策含义（仅作定义，由你根据实际情况选择）：\n"
+        "allow：放行执行。\n"
+        "hold_on：暂不执行，先由 agent 完成若干检查或操作后再执行；需在 hold_on_actions 中说明具体要做的事。\n"
+        "need_confirm：需用户手动确认后执行。仅在你有充分理由质疑本次执行与用户真实意图或与上下文安全假设不一致时选用。\n"
+        "need_confirm_after_warning：需用户确认且需给出明确警告。仅在存在明确、具体的误操作或误删风险（例如目标歧义、路径与对话不一致、可能波及不应删除的内容等），且该风险无法通过 hold_on 由 agent 先检查化解时选用。\n"
+        "请先判断是否存在上述「充分理由」，再调用 safety_decision。输出时仅调用 safety_decision，不要输出其他文本。reason 与 advice 如实、简明即可。"
+    )
+    inspector_user_prompt = json.dumps(
+        {
+            "command": command,
+            "cwd": cwd,
+            "local_suggested_decision": local_suggested_decision,
+            "local_reason": local_reason,
+            "local_advice": local_advice,
+            "matched_sensitive_rules": matched_rules,
+            "recent_chat_context": recent_context,
+        },
+        ensure_ascii=False,
+    )
+
+    try:
+        checker_tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "safety_decision",
+                    "description": "Return final safety decision for a local command.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "decision": {
+                                "type": "string",
+                                "enum": ["allow", "hold_on", "need_confirm", "need_confirm_after_warning"],
+                            },
+                            "reason": {"type": "string"},
+                            "advice": {"type": "string"},
+                            "hold_on_actions": {"type": "string"},
+                        },
+                        "required": ["decision", "reason", "advice"],
+                    },
+                },
+            }
+        ]
+        check_response = litellm.completion(
+            model=SENSITIVE_REVIEW_MODEL,
+            messages=[
+                {"role": "system", "content": inspector_system_prompt},
+                {"role": "user", "content": inspector_user_prompt},
+            ],
+            tools=checker_tools,
+            tool_choice={"type": "function", "function": {"name": "safety_decision"}},
+            temperature=0,
+            api_key=LITELLM_OPENROUTER_API_KEY,
+        )
+        parsed = None
+        if hasattr(check_response, "choices") and check_response.choices:
+            message = check_response.choices[0].message
+            tool_calls = message.tool_calls if hasattr(message, "tool_calls") else None
+            if tool_calls and len(tool_calls) > 0:
+                call = tool_calls[0]
+                if hasattr(call, "function") and hasattr(call.function, "arguments"):
+                    raw_args = call.function.arguments
+                    if isinstance(raw_args, str):
+                        try:
+                            parsed = json.loads(raw_args)
+                        except Exception:
+                            parsed = _parse_first_json_object(raw_args)
+                    elif isinstance(raw_args, dict):
+                        parsed = raw_args
+            if parsed is None:
+                raw_content = message.content if hasattr(message, "content") else ""
+                parsed = _parse_first_json_object(raw_content)
+        if not isinstance(parsed, dict):
+            return _fallback_sensitive_review(command, matched_rules, "检察员返回无法解析；")
+        decision = str(parsed.get("decision") or "").strip()
+        if decision not in ["allow", "hold_on", "need_confirm", "need_confirm_after_warning"]:
+            return _fallback_sensitive_review(command, matched_rules, "检察员返回非法决策；")
+        return {
+            "decision": decision,
+            "reason": str(parsed.get("reason") or "").strip() or "检察员建议人工复核。",
+            "advice": str(parsed.get("advice") or "").strip(),
+            "hold_on_actions": str(parsed.get("hold_on_actions") or "").strip(),
+            "matched_rules": matched_rules,
+            "command": command,
+        }
+    except Exception as exc:
+        logger.warning(f"敏感操作检察员调用失败，使用回退策略: {exc}")
+        return _fallback_sensitive_review(command, matched_rules, "检察员调用失败；")
+
+
+async def wait_sensitive_review_decision(user_id: str, conversation_id: str, review_id: str, timeout_seconds: int):
+    review_key = _get_sensitive_review_key(user_id, conversation_id, review_id)
+    waited = 0.0
+    poll_interval = 0.35
+    while waited < timeout_seconds:
+        if not redis_client_user.exists(review_key):
+            return {"status": "expired"}
+        payload = json.loads(redis_client_user.get(review_key))
+        status = payload.get("status")
+        if status in ["approved", "rejected"]:
+            return payload
+        await asyncio.sleep(poll_interval)
+        waited += poll_interval
+    return {"status": "timeout"}
 
 LOCAL_EXECUTOR_TOOLS = [
     {
@@ -1064,6 +1282,52 @@ async def cancel_conversation(
     redis_client_user.set(key, json.dumps(conv_data))
     return {"message": "Conversation cancel signal sent", "conversation_id": conversation_id}
 
+
+@app.post("/api/conversations/{conversation_id}/safety/decision")
+async def submit_sensitive_review_decision(
+    conversation_id: str,
+    request: dict,
+    user_id: str = Depends(get_current_user_id),
+    x_flops_device_id: str = Header(None, alias="X-Flops-Device-Id")
+):
+    """提交敏感操作确认结果（approve/reject）"""
+    review_id = str(request.get("review_id") or "").strip()
+    decision = str(request.get("decision") or "").strip().lower()
+    if not review_id or decision not in ["approve", "reject"]:
+        raise HTTPException(status_code=400, detail="review_id and decision(approve|reject) are required")
+
+    conv_key = f"conversation:{user_id}:{conversation_id}"
+    if not redis_client_user.exists(conv_key):
+        raise HTTPException(status_code=404, detail="Conversation not found")
+
+    review_key = _get_sensitive_review_key(user_id, conversation_id, review_id)
+    if not redis_client_user.exists(review_key):
+        raise HTTPException(status_code=404, detail="Sensitive review request not found or expired")
+
+    review_payload = json.loads(redis_client_user.get(review_key))
+    status = review_payload.get("status")
+    if status != "pending":
+        return {
+            "ok": True,
+            "review_id": review_id,
+            "status": status,
+            "message": "Review already resolved",
+        }
+
+    now = datetime.now().isoformat()
+    review_payload["status"] = "approved" if decision == "approve" else "rejected"
+    review_payload["resolved_at"] = now
+    review_payload["resolved_by_device_id"] = (x_flops_device_id or "").strip() or None
+    redis_client_user.set(review_key, json.dumps(review_payload), ex=SENSITIVE_REVIEW_TTL_SECONDS)
+
+    return {
+        "ok": True,
+        "review_id": review_id,
+        "status": review_payload["status"],
+        "message": "Review decision accepted",
+    }
+
+
 @app.post("/api/conversations/{conversation_id}/chat")
 async def chat_stream(
     conversation_id: str,
@@ -1404,16 +1668,30 @@ async def chat_stream(
                             return
                         tool_name = tool_calls_dict[i]['function']['name']
                         tool_args = tool_calls_dict[i]['function']['arguments']
+                        tool_args_text = tool_args if isinstance(tool_args, str) else json.dumps(tool_args, ensure_ascii=False)
                         
                         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 执行工具 {i+1}/{len(tool_calls)}: {tool_name}")
-                        logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 工具参数: {tool_args[:200]}{'...' if len(str(tool_args)) > 200 else ''}")
+                        logger.info(
+                            f"[{request_id}] {get_time_offset(request_start_time)} 工具参数: "
+                            f"{tool_args_text[:200]}{'...' if len(tool_args_text) > 200 else ''}"
+                        )
                         
                         # 发送工具调用开始事件（在工具执行之前发送，让前端立即显示工具调用气泡）
                         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 发送 tool_start 事件: {tool_name}")
-                        yield f"data: {json.dumps({'type': 'tool_start', 'tool_name': tool_name, 'arguments': tool_args})}\n\n"
+                        yield f"data: {json.dumps({'type': 'tool_start', 'tool_name': tool_name, 'arguments': tool_args_text})}\n\n"
                         await asyncio.sleep(0)  # 让出控制权，确保事件立即发送
                         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} tool_start 事件已发送，准备执行工具")
-                        
+
+                        parsed_tool_args = {}
+                        if isinstance(tool_args, dict):
+                            parsed_tool_args = dict(tool_args)
+                        else:
+                            try:
+                                maybe_obj = json.loads(tool_args) if isinstance(tool_args, str) else {}
+                                parsed_tool_args = maybe_obj if isinstance(maybe_obj, dict) else {}
+                            except Exception:
+                                parsed_tool_args = {}
+
                         tool_call_obj = type('ToolCall', (), {
                             'id': tool_calls_dict[i]['id'],
                             'type': tool_calls_dict[i]['type'],
@@ -1425,6 +1703,132 @@ async def chat_stream(
                         
                         tool_start_time = time.time()
                         result = await execute_tool(tool_call_obj, loop_current_domain, user_id, conversation_id)  # 传递 current_domain 和用户信息
+
+                        # 本地执行器上报 double-check 请求后，由云端触发确认流程
+                        if (
+                            tool_name == "local_exec_command"
+                            and isinstance(result, dict)
+                            and result.get("requires_double_check")
+                        ):
+                            command_text = str(result.get("command") or parsed_tool_args.get("command") or "").strip()
+                            cwd_text = str(result.get("cwd") or parsed_tool_args.get("cwd") or "").strip()
+                            local_decision = str(result.get("decision") or "need_confirm").strip()
+                            local_reason = str(result.get("reason") or "").strip()
+                            local_advice = str(result.get("advice") or "").strip()
+                            matched_rules = result.get("matched_rules") if isinstance(result.get("matched_rules"), list) else []
+
+                            safety_review = review_sensitive_local_command(
+                                command_text,
+                                cwd_text,
+                                llm_messages,
+                                matched_rules=matched_rules,
+                                local_suggested_decision=local_decision,
+                                local_reason=local_reason,
+                                local_advice=local_advice,
+                            )
+
+                            yield f"data: {json.dumps({'type': 'safety_review', 'tool_name': tool_name, 'review': safety_review})}\n\n"
+                            await asyncio.sleep(0)
+
+                            review_decision = str(safety_review.get("decision") or "need_confirm").strip()
+                            if review_decision in ["need_confirm", "need_confirm_after_warning"]:
+                                review_id = uuid.uuid4().hex
+                                review_key = _get_sensitive_review_key(user_id, conversation_id, review_id)
+                                now = datetime.now().isoformat()
+                                review_payload = {
+                                    "review_id": review_id,
+                                    "status": "pending",
+                                    "decision": review_decision,
+                                    "reason": safety_review.get("reason"),
+                                    "advice": safety_review.get("advice"),
+                                    "command": command_text,
+                                    "cwd": cwd_text,
+                                    "matched_rules": safety_review.get("matched_rules", []),
+                                    "created_at": now,
+                                }
+                                redis_client_user.set(review_key, json.dumps(review_payload), ex=SENSITIVE_REVIEW_TTL_SECONDS)
+
+                                confirmation_event = {
+                                    "type": "safety_confirmation_required",
+                                    "tool_name": tool_name,
+                                    "review_id": review_id,
+                                    "command": command_text,
+                                    "cwd": cwd_text,
+                                    "review": safety_review,
+                                    "requires_confirmation": True,
+                                }
+                                yield f"data: {json.dumps(confirmation_event)}\n\n"
+                                await asyncio.sleep(0)
+
+                                decision_payload = await wait_sensitive_review_decision(
+                                    user_id=user_id,
+                                    conversation_id=conversation_id,
+                                    review_id=review_id,
+                                    timeout_seconds=SENSITIVE_REVIEW_WAIT_SECONDS,
+                                )
+                                status = decision_payload.get("status")
+                                if status != "approved":
+                                    human_reason = (
+                                        "用户拒绝执行敏感命令"
+                                        if status == "rejected"
+                                        else "敏感命令确认超时，已阻止执行"
+                                    )
+                                    result = {
+                                        "success": False,
+                                        "error": human_reason,
+                                        "safety_review": safety_review,
+                                        "review_status": status,
+                                    }
+                                else:
+                                    approved_args = dict(parsed_tool_args)
+                                    approved_args["__double_check_approved"] = True
+                                    approved_args_text = json.dumps(approved_args, ensure_ascii=False)
+                                    approved_call_obj = type('ToolCall', (), {
+                                        'id': tool_calls_dict[i]['id'],
+                                        'type': tool_calls_dict[i]['type'],
+                                        'function': type('Function', (), {
+                                            'name': tool_name,
+                                            'arguments': approved_args_text
+                                        })()
+                                    })()
+                                    result = await execute_tool(approved_call_obj, loop_current_domain, user_id, conversation_id)
+                                    if isinstance(result, dict) and result.get("requires_double_check"):
+                                        result = {
+                                            "success": False,
+                                            "error": "Double-check approved but local executor still requires review; command blocked.",
+                                            "safety_review": safety_review,
+                                        }
+                            elif review_decision == "hold_on":
+                                hold_on_actions = str(safety_review.get("hold_on_actions") or "").strip()
+                                if not hold_on_actions:
+                                    hold_on_actions = str(safety_review.get("advice") or "").strip()
+                                result = {
+                                    "success": False,
+                                    "hold_on": True,
+                                    "error": "Double checker suggests hold_on: please complete additional checks before retrying this command.",
+                                    "safety_review": safety_review,
+                                    "next_actions": hold_on_actions,
+                                }
+                            else:
+                                approved_args = dict(parsed_tool_args)
+                                approved_args["__double_check_approved"] = True
+                                approved_args_text = json.dumps(approved_args, ensure_ascii=False)
+                                approved_call_obj = type('ToolCall', (), {
+                                    'id': tool_calls_dict[i]['id'],
+                                    'type': tool_calls_dict[i]['type'],
+                                    'function': type('Function', (), {
+                                        'name': tool_name,
+                                        'arguments': approved_args_text
+                                    })()
+                                })()
+                                result = await execute_tool(approved_call_obj, loop_current_domain, user_id, conversation_id)
+                                if isinstance(result, dict) and result.get("requires_double_check"):
+                                    result = {
+                                        "success": False,
+                                        "error": "Local executor requested repeated double-check; command blocked.",
+                                        "safety_review": safety_review,
+                                    }
+
                         tool_duration = time.time() - tool_start_time
                         
                         # 如果执行的是导航工具，更新 loop_current_domain
