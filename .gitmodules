@@ -10,3 +10,6 @@
 [submodule "FlopsDesktop"]
 	path = FlopsDesktop
 	url = git@github.com:Xenotech-Studio/FlopsDesktop.git
+[submodule "FlopsMobile"]
+	path = FlopsMobile
+	url = git@github.com:Xenotech-Studio/FlopsMobile.git
