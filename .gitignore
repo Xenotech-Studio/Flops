@@ -122,6 +122,9 @@ yarn-error.log*
 pnpm-debug.log*
 lerna-debug.log*
 
+# LLM debug logs (generated locally)
+llm_logs/
+
 # Editor directories and files
 .vscode/*
 !.vscode/extensions.json

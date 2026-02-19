@@ -11,6 +11,8 @@ import os
 import asyncio
 import logging
 import re
+from typing import Any, Dict, List, Optional
+from pathlib import Path
 from user_system import register_user_apis, file_to_url, create_get_current_user_id_dependency, check_access_token
 import litellm
 
@@ -48,6 +50,54 @@ def get_time_offset(start_time):
 # -------------------- Tool System --------------------
 # 最大执行步骤数
 MAX_STEPS = 10
+
+# -------------------- LLM Debug Logging --------------------
+# 仅用于 debug：把每次发给 LLM 的“原始请求负载”写入 llm_logs/ 下的独立文件。
+# 默认关闭，避免长期落盘对话内容。
+FLOPS_DEBUG_LLM_LOGS = False
+FLOPS_DEBUG_LLM_LOG_MAX_CHARS = 2_000_000  # 约 2M 字符上限（由 config.py 覆盖）
+
+
+def _llm_logs_dir() -> Path:
+    # 固定落在仓库根目录（与 server.py 同级）
+    return Path(__file__).resolve().parent / "llm_logs"
+
+
+def _truncate_for_llm_log(value: Any, *, max_chars: int) -> Any:
+    """
+    防止极端情况下日志文件爆炸；尽量保留原始结构，仅对超长字符串做截断。
+    """
+    if max_chars <= 0:
+        return value
+    if isinstance(value, str):
+        if len(value) <= max_chars:
+            return value
+        return value[:max_chars] + f"\n...[truncated {len(value) - max_chars} chars]"
+    if isinstance(value, list):
+        return [_truncate_for_llm_log(v, max_chars=max_chars) for v in value]
+    if isinstance(value, dict):
+        return {k: _truncate_for_llm_log(v, max_chars=max_chars) for k, v in value.items()}
+    return value
+
+
+def _write_llm_request_log(*, tag: str, payload: Dict[str, Any]) -> None:
+    if not FLOPS_DEBUG_LLM_LOGS:
+        return
+    try:
+        log_dir = _llm_logs_dir()
+        log_dir.mkdir(parents=True, exist_ok=True)
+
+        safe_tag = re.sub(r"[^a-zA-Z0-9._-]+", "_", tag).strip("_") or "llm"
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        suffix = uuid.uuid4().hex[:8]
+        path = log_dir / f"{ts}_{safe_tag}_{suffix}.json"
+
+        to_write = _truncate_for_llm_log(payload, max_chars=FLOPS_DEBUG_LLM_LOG_MAX_CHARS)
+        with path.open("w", encoding="utf-8") as f:
+            json.dump(to_write, f, ensure_ascii=False, indent=2)
+    except Exception:
+        # debug 日志失败不影响主流程
+        return
 
 # 初始化工具注册表
 def init_tool_registry():
@@ -257,13 +307,85 @@ async def execute_tool(tool_call, *, tool_domains: list, user_id: str, conversat
             return {"success": False, "error": "Conversation not found while executing local tool"}
 
         conv_data = json.loads(redis_client_user.get(conv_key))
-        active_device_id = conv_data.get("active_device_id") or conv_data.get("bound_device_id")
+        requested_executor_id = ""
+        if isinstance(arguments, dict):
+            requested_executor_id = str(arguments.get("executor_id") or "").strip()
+
+        online_executors = _list_online_local_executors(user_id)
+        required_caps = LOCAL_TOOL_CAPABILITY_REQUIREMENTS.get(function_name) or []
+
+        # 阶段四：如果对话未绑定设备且用户未指定 executor_id，则用“记忆”选择默认执行端
+        explicit_bound = bool(
+            str(conv_data.get("active_executor_id") or conv_data.get("active_device_id") or conv_data.get("bound_device_id") or "").strip()
+        )
+
+        # 显式要求：当在线执行端多于一台且对话未绑定时，必须显式提供 executor_id
+        # 目的：避免在多台机器同时在线时误把命令发到“最近在线”的那台。
+        if not requested_executor_id and not explicit_bound and len(online_executors) > 1:
+            return {
+                "success": False,
+                "error": "Multiple local executors are online. Please specify executor_id for local tool calls.",
+                "requires_executor_id": True,
+                "tool_name": function_name,
+                "required_capabilities": required_caps,
+                "available_executors": [
+                    {
+                        "device_id": ex.get("device_id"),
+                        "device_name": ex.get("device_name"),
+                        "capabilities": ex.get("capabilities", []),
+                        "workspace_root": ex.get("workspace_root", ""),
+                        "updated_at": ex.get("updated_at", ""),
+                        "last_heartbeat_at": ex.get("last_heartbeat_at", ""),
+                    }
+                    for ex in online_executors
+                ],
+                "hint": "Retry the same local_* tool call with executor_id set to the target device_id.",
+            }
+
+        if not requested_executor_id and not explicit_bound:
+            default_executor_id = _choose_executor_by_memory(
+                user_id=user_id,
+                online_executors=online_executors,
+                tool_name=function_name,
+                required_capabilities=required_caps,
+            )
+        else:
+            default_executor_id = _pick_default_executor_id(conv_data, online_executors)
+
+        active_device_id = requested_executor_id or default_executor_id
         if not active_device_id:
-            return {"success": False, "error": "No active local device bound to this conversation"}
+            return {"success": False, "error": "No online local executor available for this user"}
+
+        # 记录本轮默认执行端，便于后续调用省略 executor_id（不强依赖会话绑定）
+        if not requested_executor_id:
+            try:
+                conv_data["active_executor_id"] = active_device_id
+                redis_client_user.set(conv_key, json.dumps(conv_data))
+            except Exception:
+                pass
 
         executor_key = f"local_executor:{user_id}:{active_device_id}"
         if not redis_client_user.exists(executor_key):
             return {"success": False, "error": f"Local executor is offline for device {active_device_id}"}
+
+        # 能力校验：执行端必须声明具备该工具所需的 capabilities
+        try:
+            executor_data = json.loads(redis_client_user.get(executor_key))
+        except Exception:
+            executor_data = {}
+        executor_caps = executor_data.get("capabilities") if isinstance(executor_data, dict) else []
+        if not isinstance(executor_caps, list):
+            executor_caps = []
+
+        missing = [cap for cap in required_caps if cap not in executor_caps]
+        if missing:
+            return {
+                "success": False,
+                "error": f"Local executor {active_device_id} missing capabilities: {missing}",
+                "device_id": active_device_id,
+                "required_capabilities": required_caps,
+                "executor_capabilities": executor_caps,
+            }
 
         task_id = uuid.uuid4().hex
         now = datetime.now().isoformat()
@@ -300,6 +422,16 @@ async def execute_tool(tool_call, *, tool_domains: list, user_id: str, conversat
             latest = json.loads(redis_client_user.get(task_key))
             status = latest.get("status")
             if status == "completed":
+                # 任务成功，写入执行端偏好记忆
+                try:
+                    _record_executor_memory_success(
+                        user_id=user_id,
+                        executor_id=active_device_id,
+                        tool_name=function_name,
+                        required_capabilities=required_caps,
+                    )
+                except Exception:
+                    pass
                 return latest.get("result") or {"success": True}
             if status == "failed":
                 return {"success": False, "error": latest.get("error") or "Local executor task failed"}
@@ -435,6 +567,14 @@ try:
     import config as _config  # type: ignore
     LITELLM_OPENROUTER_API_KEY = getattr(_config, "LITELLM_OPENROUTER_API_KEY", os.getenv("LITELLM_OPENROUTER_API_KEY", ""))
     LITELLM_MODEL = getattr(_config, "LITELLM_MODEL", os.getenv("LITELLM_MODEL", "openrouter/qwen/qwen-plus"))
+
+    # LLM 调用落盘日志：只读 config.py，不读环境变量（debug 用）
+    FLOPS_DEBUG_LLM_LOGS = bool(getattr(_config, "FLOPS_DEBUG_LLM_LOGS", False))
+    try:
+        FLOPS_DEBUG_LLM_LOG_MAX_CHARS = int(getattr(_config, "FLOPS_DEBUG_LLM_LOG_MAX_CHARS", FLOPS_DEBUG_LLM_LOG_MAX_CHARS))
+    except Exception:
+        # 保留默认值
+        pass
 except ImportError:
     # 如果 config.py 不存在，使用环境变量作为后备
     LITELLM_OPENROUTER_API_KEY = os.getenv("LITELLM_OPENROUTER_API_KEY", "")
@@ -781,6 +921,20 @@ def review_sensitive_local_command(
                 },
             }
         ]
+        _write_llm_request_log(
+            tag=f"safety_review_{uuid.uuid4().hex[:8]}",
+            payload={
+                "kind": "safety_review",
+                "model": SENSITIVE_REVIEW_MODEL,
+                "messages": [
+                    {"role": "system", "content": inspector_system_prompt},
+                    {"role": "user", "content": inspector_user_prompt},
+                ],
+                "tools": checker_tools,
+                "tool_choice": {"type": "function", "function": {"name": "safety_decision"}},
+                "temperature": 0,
+            },
+        )
         check_response = litellm.completion(
             model=SENSITIVE_REVIEW_MODEL,
             messages=[
@@ -848,10 +1002,11 @@ LOCAL_EXECUTOR_TOOLS = [
         "type": "function",
         "function": {
             "name": "local_exec_command",
-            "description": "在当前用户绑定的本地设备上执行命令行命令。适合 git clone、安装依赖、运行构建/测试命令。返回 exit_code/stdout/stderr。",
+            "description": "在本地执行端上执行命令行命令。适合 git clone、安装依赖、运行构建/测试命令。返回 exit_code/stdout/stderr。可选传 executor_id 指定在哪台设备执行。",
             "parameters": {
                 "type": "object",
                 "properties": {
+                    "executor_id": {"type": "string", "description": "可选。目标执行端ID（device_id）。不填则使用当前会话绑定的设备。"},
                     "command": {"type": "string", "description": "命令字符串，例如 git clone https://..."},
                     "cwd": {"type": "string", "description": "可选。工作目录（相对本地工作区根目录或绝对路径）"},
                     "timeout_seconds": {"type": "integer", "description": "可选。超时秒数，默认120"}
@@ -868,6 +1023,7 @@ LOCAL_EXECUTOR_TOOLS = [
             "parameters": {
                 "type": "object",
                 "properties": {
+                    "executor_id": {"type": "string", "description": "可选。目标执行端ID（device_id）。不填则使用当前会话绑定的设备。"},
                     "path": {"type": "string", "description": "目录路径（相对工作区根目录或绝对路径）"},
                     "max_depth": {"type": "integer", "description": "可选。递归深度，默认2"}
                 },
@@ -883,6 +1039,7 @@ LOCAL_EXECUTOR_TOOLS = [
             "parameters": {
                 "type": "object",
                 "properties": {
+                    "executor_id": {"type": "string", "description": "可选。目标执行端ID（device_id）。不填则使用当前会话绑定的设备。"},
                     "path": {"type": "string", "description": "文件路径（相对工作区根目录或绝对路径）"},
                     "max_bytes": {"type": "integer", "description": "可选。最多读取字节数，默认200000"}
                 },
@@ -890,7 +1047,30 @@ LOCAL_EXECUTOR_TOOLS = [
             }
         }
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "local_detect_run_summary",
+            "description": "根据项目目录探测推荐的运行/构建命令摘要（例如 npm scripts、python 入口等）。可选传 executor_id 指定在哪台设备执行。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "executor_id": {"type": "string", "description": "可选。目标执行端ID（device_id）。不填则使用当前会话绑定的设备。"},
+                    "path": {"type": "string", "description": "可选。项目路径（相对工作区根目录或绝对路径）"},
+                },
+                "required": [],
+            },
+        },
+    },
 ]
+
+# 每个本地工具所需能力（由执行端上报 capabilities）
+LOCAL_TOOL_CAPABILITY_REQUIREMENTS = {
+    "local_exec_command": ["executor.command.exec"],
+    "local_list_files": ["executor.files.list"],
+    "local_read_file": ["executor.files.read"],
+    "local_detect_run_summary": ["executor.project.run_summary"],
+}
 
 
 def get_conversation_cancel_key(user_id: str, conversation_id: str) -> str:
@@ -900,6 +1080,217 @@ def get_conversation_cancel_key(user_id: str, conversation_id: str) -> str:
 def is_conversation_cancelled(user_id: str, conversation_id: str) -> bool:
     key = get_conversation_cancel_key(user_id, conversation_id)
     return bool(redis_client_user and redis_client_user.exists(key))
+
+
+def _list_online_local_executors(user_id: str) -> List[Dict[str, Any]]:
+    """
+    获取当前用户在线/最近注册的本地执行端列表（从 Redis 读取）。
+
+    Returns:
+        list[dict]: executor_data 列表（按 updated_at 倒序）
+    """
+    if not redis_client_user:
+        return []
+    devices_key = f"local_executors:{user_id}"
+    try:
+        raw_ids = redis_client_user.smembers(devices_key) or set()
+    except Exception:
+        raw_ids = set()
+
+    executors: List[Dict[str, Any]] = []
+    for raw_device_id in raw_ids:
+        device_id = raw_device_id.decode("utf-8") if isinstance(raw_device_id, (bytes, bytearray)) else str(raw_device_id)
+        device_id = (device_id or "").strip()
+        if not device_id:
+            continue
+        key = f"local_executor:{user_id}:{device_id}"
+        if not redis_client_user.exists(key):
+            continue
+        try:
+            payload = json.loads(redis_client_user.get(key))
+            if isinstance(payload, dict):
+                executors.append(payload)
+        except Exception:
+            continue
+
+    executors.sort(key=lambda x: x.get("updated_at", "") or "", reverse=True)
+    return executors
+
+
+def _pick_default_executor_id(conversation: Dict[str, Any], online_executors: List[Dict[str, Any]]) -> str:
+    """
+    选择本轮默认 executor_id。
+    优先：对话显式 active_device_id/bound_device_id；否则：最近在线的一台。
+    """
+    if isinstance(conversation, dict):
+        for k in ["active_executor_id", "active_device_id", "bound_device_id"]:
+            v = str(conversation.get(k) or "").strip()
+            if v:
+                return v
+    if online_executors:
+        return str(online_executors[0].get("device_id") or "").strip()
+    return ""
+
+
+def _executor_memory_key(user_id: str) -> str:
+    return f"executor_memory:{user_id}"
+
+
+def _load_executor_memory(user_id: str) -> Dict[str, Any]:
+    """
+    读取用户的执行端偏好记忆（JSON）。
+
+    结构（v1）：
+    {
+      "version": 1,
+      "updated_at": "...",
+      "by_capability": {
+        "executor.command.exec": {
+          "dev_xxx": {"count": 3, "last_used_at": "..."}
+        }
+      },
+      "by_tool": {
+        "local_exec_command": {
+          "dev_xxx": {"count": 3, "last_used_at": "..."}
+        }
+      }
+    }
+    """
+    if not redis_client_user:
+        return {"version": 1, "updated_at": "", "by_capability": {}, "by_tool": {}}
+    key = _executor_memory_key(user_id)
+    if not redis_client_user.exists(key):
+        return {"version": 1, "updated_at": "", "by_capability": {}, "by_tool": {}}
+    try:
+        raw = redis_client_user.get(key)
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            parsed.setdefault("version", 1)
+            parsed.setdefault("by_capability", {})
+            parsed.setdefault("by_tool", {})
+            return parsed
+    except Exception:
+        pass
+    return {"version": 1, "updated_at": "", "by_capability": {}, "by_tool": {}}
+
+
+def _save_executor_memory(user_id: str, memory: Dict[str, Any]) -> None:
+    if not redis_client_user:
+        return
+    try:
+        memory["version"] = 1
+        memory["updated_at"] = datetime.now().isoformat()
+        redis_client_user.set(_executor_memory_key(user_id), json.dumps(memory))
+    except Exception:
+        # 记忆写入失败不影响主流程
+        return
+
+
+def _record_executor_memory_success(
+    *,
+    user_id: str,
+    executor_id: str,
+    tool_name: str,
+    required_capabilities: List[str],
+) -> None:
+    """
+    在本地工具成功执行后，写入“偏好记忆”。
+    这里用非常轻量的计数模型：某能力/工具在哪台设备成功次数越多，偏好越强。
+    """
+    executor_id = (executor_id or "").strip()
+    tool_name = (tool_name or "").strip()
+    if not executor_id or not tool_name:
+        return
+    mem = _load_executor_memory(user_id)
+    by_cap = mem.get("by_capability")
+    by_tool = mem.get("by_tool")
+    if not isinstance(by_cap, dict):
+        by_cap = {}
+        mem["by_capability"] = by_cap
+    if not isinstance(by_tool, dict):
+        by_tool = {}
+        mem["by_tool"] = by_tool
+
+    now = datetime.now().isoformat()
+    # 按工具统计
+    tool_map = by_tool.get(tool_name)
+    if not isinstance(tool_map, dict):
+        tool_map = {}
+        by_tool[tool_name] = tool_map
+    tool_stats = tool_map.get(executor_id) if isinstance(tool_map.get(executor_id), dict) else {}
+    tool_stats["count"] = int(tool_stats.get("count") or 0) + 1
+    tool_stats["last_used_at"] = now
+    tool_map[executor_id] = tool_stats
+
+    # 按能力统计
+    if isinstance(required_capabilities, list):
+        for cap in required_capabilities:
+            if not isinstance(cap, str) or not cap.strip():
+                continue
+            cap = cap.strip()
+            cap_map = by_cap.get(cap)
+            if not isinstance(cap_map, dict):
+                cap_map = {}
+                by_cap[cap] = cap_map
+            cap_stats = cap_map.get(executor_id) if isinstance(cap_map.get(executor_id), dict) else {}
+            cap_stats["count"] = int(cap_stats.get("count") or 0) + 1
+            cap_stats["last_used_at"] = now
+            cap_map[executor_id] = cap_stats
+
+    _save_executor_memory(user_id, mem)
+
+
+def _choose_executor_by_memory(
+    *,
+    user_id: str,
+    online_executors: List[Dict[str, Any]],
+    tool_name: str,
+    required_capabilities: List[str],
+) -> str:
+    """
+    在用户未指定 executor_id 且对话也未绑定时，用记忆选择默认执行端。
+    策略（v1）：
+    - 优先按工具名的历史成功次数（仅在 online executors 范围内选择）
+    - 再按 required_capabilities 的历史成功次数（求和）
+    - 最后回退最近在线的一台（由阶段三的排序保证）
+    """
+    if not online_executors:
+        return ""
+    online_ids = []
+    for ex in online_executors:
+        did = str(ex.get("device_id") or "").strip()
+        if did:
+            online_ids.append(did)
+    if not online_ids:
+        return ""
+
+    mem = _load_executor_memory(user_id)
+    by_tool = mem.get("by_tool") if isinstance(mem.get("by_tool"), dict) else {}
+    by_cap = mem.get("by_capability") if isinstance(mem.get("by_capability"), dict) else {}
+
+    scores: Dict[str, int] = {did: 0 for did in online_ids}
+
+    # 工具维度权重更高
+    tool_hist = by_tool.get(tool_name) if isinstance(by_tool.get(tool_name), dict) else {}
+    for did in online_ids:
+        stats = tool_hist.get(did) if isinstance(tool_hist.get(did), dict) else {}
+        scores[did] += int(stats.get("count") or 0) * 10
+
+    # 能力维度加权
+    if isinstance(required_capabilities, list):
+        for cap in required_capabilities:
+            if not isinstance(cap, str) or not cap.strip():
+                continue
+            cap_hist = by_cap.get(cap.strip()) if isinstance(by_cap.get(cap.strip()), dict) else {}
+            for did in online_ids:
+                stats = cap_hist.get(did) if isinstance(cap_hist.get(did), dict) else {}
+                scores[did] += int(stats.get("count") or 0)
+
+    # 选分数最高；若全为0则返回最近在线的一台
+    best = max(online_ids, key=lambda did: scores.get(did, 0))
+    if scores.get(best, 0) <= 0:
+        return online_ids[0]
+    return best
 
 # -------------------- Admin APIs --------------------
 @app.get("/api/admin/users")
@@ -1149,6 +1540,9 @@ async def heartbeat_local_executor(
         raise HTTPException(status_code=404, detail="Local executor not registered")
 
     executor_data = json.loads(redis_client_user.get(executor_key))
+    capabilities = request.get("capabilities")
+    if isinstance(capabilities, list):
+        executor_data["capabilities"] = capabilities
     now = datetime.now().isoformat()
     executor_data["status"] = "online"
     executor_data["last_heartbeat_at"] = now
@@ -1530,13 +1924,47 @@ async def chat_stream(
                         seen_tool_names.add(tool_name)
                         available_tools.append(tool)
 
-                # 会话绑定了在线本地设备时，把 local_* 工具注入给 LLM
-                bound_device_id = latest_conversation.get("active_device_id") or latest_conversation.get("bound_device_id")
-                if bound_device_id:
-                    executor_key = f"local_executor:{user_id}:{bound_device_id}"
-                    if redis_client_user.exists(executor_key):
-                        available_tools = available_tools + LOCAL_EXECUTOR_TOOLS
-                        logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 已注入本地工具，device_id: {bound_device_id}")
+                # 阶段三：不要求会话绑定设备；只要用户有在线执行端，就可注入本地工具
+                online_executors = _list_online_local_executors(user_id)
+                # 当有多台执行端在线且对话未绑定时，不提供 default_executor_id，促使模型显式选择 executor_id
+                default_executor_id = _pick_default_executor_id(latest_conversation, online_executors)
+                explicit_bound = bool(
+                    str(
+                        latest_conversation.get("active_executor_id")
+                        or latest_conversation.get("active_device_id")
+                        or latest_conversation.get("bound_device_id")
+                        or ""
+                    ).strip()
+                )
+                if not explicit_bound and len(online_executors) > 1:
+                    default_executor_id = ""
+                if online_executors:
+                    # 以“能力并集”决定哪些本地工具值得暴露给模型
+                    union_caps: List[str] = []
+                    for ex in online_executors:
+                        caps = ex.get("capabilities")
+                        if isinstance(caps, list):
+                            for c in caps:
+                                if isinstance(c, str) and c not in union_caps:
+                                    union_caps.append(c)
+
+                    filtered_local_tools = []
+                    for tool in LOCAL_EXECUTOR_TOOLS:
+                        try:
+                            name = tool.get("function", {}).get("name")
+                        except Exception:
+                            name = None
+                        if not name:
+                            continue
+                        req = LOCAL_TOOL_CAPABILITY_REQUIREMENTS.get(name) or []
+                        if req and any(r not in union_caps for r in req):
+                            continue
+                        filtered_local_tools.append(tool)
+
+                    available_tools = available_tools + filtered_local_tools
+                    logger.info(
+                        f"[{request_id}] {get_time_offset(request_start_time)} 已注入本地工具，online_executors={len(online_executors)}, default_executor_id={default_executor_id or 'none'}"
+                    )
                 
                 logger.info(
                     f"[{request_id}] {get_time_offset(request_start_time)} 已打开工具包: {opened_packages}；当前共有 {len(available_tools)} 个可用工具"
@@ -1554,13 +1982,57 @@ async def chat_stream(
                 tool_context = {
                     "opened_tool_packages": opened_packages,
                     "tool_catalog": get_tool_catalog_json(include_root=True, include_parameters=False),
+                    "online_executors": [
+                        {
+                            "device_id": ex.get("device_id"),
+                            "device_name": ex.get("device_name"),
+                            "capabilities": ex.get("capabilities", []),
+                            "workspace_root": ex.get("workspace_root", ""),
+                            "updated_at": ex.get("updated_at", ""),
+                            "last_heartbeat_at": ex.get("last_heartbeat_at", ""),
+                        }
+                        for ex in online_executors
+                    ],
+                    "default_executor_id": (default_executor_id or None),
+                    # 阶段四：注入执行端偏好记忆摘要（供模型选择 executor_id 时参考）
+                    "executor_memory": _load_executor_memory(user_id),
+                    "executor_selection_policy": {
+                        "require_executor_id_when_multiple_online": True,
+                        "notes": "If more than one executor is online and the conversation is not device-bound, local_* calls must include executor_id.",
+                    },
+                    "glossary": {
+                        "executor": "本地执行端/执行器（桌面端或 headless runtime 注册到服务器的设备）",
+                        "executer": "同 executor（用户可能拼写为 executer）",
+                        "device_id": "执行端ID（也可称 executor_id）",
+                        "executor_id": "同 device_id；用于 local_* 工具定向到某台执行端",
+                    },
+                    "answering_rules": [
+                        "如果用户问“有哪些 executor/executer 在线”，直接读取 online_executors 列表回答；不需要调用任何工具。",
+                        "如果 online_executors 为空，直接回答“当前没有在线执行端”。",
+                        "如果有多台在线且未绑定对话设备，local_* 工具必须带 executor_id；否则会被系统拒绝并要求重试。",
+                    ],
                     "notes": "要使用某工具包下的工具，请先调用 open_tool_packages(package_paths=[...]) 打开；工具包可并列使用，除非显式 close_tool_packages 关闭。",
                 }
                 tool_context_msg = {
                     "role": "system",
-                    "content": "Tool packages (JSON):\n" + json.dumps(tool_context, ensure_ascii=False),
+                    "content": "Flops runtime context (JSON, read-only):\n" + json.dumps(tool_context, ensure_ascii=False),
                 }
                 call_messages = [tool_context_msg] + llm_messages
+
+                _write_llm_request_log(
+                    tag=f"chat_{request_id}_step{step + 1}_stream",
+                    payload={
+                        "kind": "chat_stream",
+                        "request_id": request_id,
+                        "conversation_id": conversation_id,
+                        "user_id": user_id,
+                        "step": step + 1,
+                        "model": model_for_user,
+                        "messages": call_messages,
+                        "tools": available_tools,
+                        "stream": True,
+                    },
+                )
                 stream_response = litellm.completion(
                     model=model_for_user,
                     messages=call_messages,
@@ -1634,6 +2106,20 @@ async def chat_stream(
                     
                     check_start_time = time.time()
                     # 将阻塞的同步调用移到后台线程，避免阻塞事件循环
+                    _write_llm_request_log(
+                        tag=f"chat_{request_id}_step{step + 1}_check_tools",
+                        payload={
+                            "kind": "chat_check_tools",
+                            "request_id": request_id,
+                            "conversation_id": conversation_id,
+                            "user_id": user_id,
+                            "step": step + 1,
+                            "model": model_for_user,
+                            "messages": call_messages,
+                            "tools": available_tools,
+                            "stream": False,
+                        },
+                    )
                     check_response = await asyncio.to_thread(
                         litellm.completion,
                         model=model_for_user,
