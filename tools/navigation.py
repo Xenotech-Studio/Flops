@@ -2,7 +2,6 @@
 导航工具实现
 """
 import json
-from redis import Redis
 from tools.utils import truncate_tool_output
 
 # 需要从 server.py 导入 redis_client_user，这里先定义，实际使用时从外部传入
@@ -20,86 +19,122 @@ async def list_tool_packages_handler(user_id: str, conversation_id: str):
     Returns:
         dict: 包含可用工具包列表
     """
-    from tools.registry import get_available_domains
-    
+    # 新系统：直接返回完整的「工具包目录结构」JSON
+    # 旧系统：仅返回 packages 列表（路径 + name + description）
+    from tools.registry import get_available_domains, get_tool_catalog_json
+
     domains = get_available_domains()
-    
+    catalog = get_tool_catalog_json(include_root=True, include_parameters=False)
+
     result = {
         "success": True,
         "packages": domains,
-        "message": f"当前有 {len(domains)} 个工具包可用"
+        "catalog": catalog,
+        "message": f"当前有 {len(domains)} 个工具包可用（已包含完整目录结构 catalog）",
     }
     
     return truncate_tool_output(result)
 
-async def enter_tool_package_handler(package_path: str, user_id: str, conversation_id: str):
+async def open_tool_packages_handler(package_paths, user_id: str, conversation_id: str):
     """
-    进入某个工具包
-    
-    Args:
-        package_path: 工具包路径，如 "/tools/flowtask"
-        user_id: 用户ID
-        conversation_id: 对话ID
-    
-    Returns:
-        dict: 执行结果
-    """
-    from tools.registry import get_tools_for_domain
-    
-    # 验证路径格式
-    if not package_path.startswith("/tools/"):
-        return {
-            "success": False,
-            "error": f"无效的工具包路径: {package_path}。路径必须以 /tools/ 开头。"
-        }
-    
-    # 检查工具包是否存在
-    available_tools = get_tools_for_domain(package_path)
-    if not available_tools:
-        return {
-            "success": False,
-            "error": f"工具包 {package_path} 不存在或为空"
-        }
-    
-    # 更新对话状态中的 current_domain
-    key = f"conversation:{user_id}:{conversation_id}"
-    if redis_client_user and redis_client_user.exists(key):
-        conversation = json.loads(redis_client_user.get(key))
-        conversation["current_domain"] = package_path
-        redis_client_user.set(key, json.dumps(conversation))
-    
-    result = {
-        "success": True,
-        "domain": package_path,
-        "available_tools": [tool["function"]["name"] for tool in available_tools],
-        "message": f"已进入工具包 {package_path}，现在可以使用 {len(available_tools)} 个工具"
-    }
-    
-    return truncate_tool_output(result)
+    打开一个或多个工具包（累加，不关闭已有）。
 
-async def exit_tool_package_handler(user_id: str, conversation_id: str):
-    """
-    退出当前工具包，返回到根路径 /tools
-    
     Args:
-        user_id: 用户ID
-        conversation_id: 对话ID
-    
-    Returns:
-        dict: 执行结果
+        package_paths: list[str] 工具包路径列表（例如 ['/tools/general', '/tools/flowtask']）
     """
-    # 更新对话状态中的 current_domain 为 /tools
+    from tools.registry import TOOL_REGISTRY
+
+    if isinstance(package_paths, str):
+        package_paths = [package_paths]
+    if not isinstance(package_paths, list) or not all(isinstance(p, str) for p in package_paths):
+        return {"success": False, "error": "package_paths 必须是字符串列表"}
+
+    normalized = []
+    for raw in package_paths:
+        p = (raw or "").strip()
+        if not p:
+            continue
+        if p == "/tools":
+            # /tools 是导航域，不作为可打开包
+            continue
+        if not p.startswith("/tools/"):
+            return {"success": False, "error": f"无效的工具包路径: {p}（必须以 /tools/ 开头）"}
+        if p not in TOOL_REGISTRY or not TOOL_REGISTRY.get(p):
+            return {"success": False, "error": f"工具包不存在或为空: {p}"}
+        normalized.append(p)
+
+    if not normalized:
+        return {"success": False, "error": "未提供可打开的有效工具包路径"}
+
     key = f"conversation:{user_id}:{conversation_id}"
-    if redis_client_user and redis_client_user.exists(key):
-        conversation = json.loads(redis_client_user.get(key))
-        conversation["current_domain"] = "/tools"
-        redis_client_user.set(key, json.dumps(conversation))
-    
-    result = {
-        "success": True,
-        "domain": "/tools",
-        "message": "已退出工具包，返回到工具导航界面"
-    }
-    
-    return truncate_tool_output(result)
+    if not (redis_client_user and redis_client_user.exists(key)):
+        return {"success": False, "error": "Conversation not found"}
+
+    conversation = json.loads(redis_client_user.get(key))
+    opened = conversation.get("opened_tool_packages") or []
+    if not isinstance(opened, list):
+        opened = []
+
+    opened_set = {p for p in opened if isinstance(p, str) and p.strip()}
+    for p in normalized:
+        opened_set.add(p)
+
+    opened_sorted = sorted(opened_set)
+    conversation["opened_tool_packages"] = opened_sorted
+    redis_client_user.set(key, json.dumps(conversation))
+
+    return truncate_tool_output(
+        {
+            "success": True,
+            "opened_tool_packages": opened_sorted,
+            "message": f"已打开 {len(normalized)} 个工具包（当前共打开 {len(opened_sorted)} 个）",
+        }
+    )
+
+
+async def close_tool_packages_handler(package_paths, user_id: str, conversation_id: str):
+    """
+    关闭一个或多个工具包（从已打开集合移除）。
+
+    Args:
+        package_paths: list[str] 工具包路径列表
+    """
+    if isinstance(package_paths, str):
+        package_paths = [package_paths]
+    if not isinstance(package_paths, list) or not all(isinstance(p, str) for p in package_paths):
+        return {"success": False, "error": "package_paths 必须是字符串列表"}
+
+    normalized = []
+    for raw in package_paths:
+        p = (raw or "").strip()
+        if not p:
+            continue
+        if p == "/tools":
+            continue
+        normalized.append(p)
+
+    key = f"conversation:{user_id}:{conversation_id}"
+    if not (redis_client_user and redis_client_user.exists(key)):
+        return {"success": False, "error": "Conversation not found"}
+
+    conversation = json.loads(redis_client_user.get(key))
+    opened = conversation.get("opened_tool_packages") or []
+    if not isinstance(opened, list):
+        opened = []
+
+    opened_set = {p for p in opened if isinstance(p, str) and p.strip()}
+    for p in normalized:
+        opened_set.discard(p)
+
+    opened_sorted = sorted(opened_set)
+    conversation["opened_tool_packages"] = opened_sorted
+    redis_client_user.set(key, json.dumps(conversation))
+
+    return truncate_tool_output(
+        {
+            "success": True,
+            "opened_tool_packages": opened_sorted,
+            "message": f"已关闭 {len(normalized)} 个工具包（当前共打开 {len(opened_sorted)} 个）",
+        }
+    )
 

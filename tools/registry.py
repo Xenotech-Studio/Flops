@@ -4,9 +4,34 @@
 工具路径结构：
 /tools - 根路径，显示导航工具
 /tools/flowtask - FlowTask 工具包
-/tools/general - 通用工具包（时间、月相等）
+/tools/general - 通用工具包（时间等）
+/tools/astro - 天文工具包（月相等）
 /tools/search - 信息检索工具包（未来扩展）
 """
+
+# 工具包元信息（用于给 Agent 展示目录结构）
+DOMAIN_INFO = {
+    "/tools": {
+        "name": "工具导航",
+        "description": "工具包目录与包管理（例如列出/打开/关闭工具包）。",
+    },
+    "/tools/flowtask": {
+        "name": "FlowTask工具包",
+        "description": "FlowTask 是一款任务管理软件，提供任务查询、项目管理、任务关系分析等功能。包含获取任务列表、查询任务详情、分析任务树结构等工具。",
+    },
+    "/tools/general": {
+        "name": "通用工具包",
+        "description": "包含时间查询等通用工具。",
+    },
+    "/tools/astro": {
+        "name": "天文工具包",
+        "description": "包含月相等天文相关工具。",
+    },
+    "/tools/search": {
+        "name": "信息检索工具包",
+        "description": "提供网络搜索、文档检索等信息检索功能（未来扩展）。",
+    },
+}
 
 # 工具注册表结构
 # 每个工具包含：
@@ -80,24 +105,10 @@ def get_available_domains():
         list: 可用工具包列表，每个元素包含 name, path, description
     """
     domains = []
-    
-    # 定义工具包信息
-    domain_info = {
-        "/tools/flowtask": {
-            "name": "FlowTask工具包",
-            "description": "FlowTask 是一款任务管理软件，提供任务查询、项目管理、任务关系分析等功能。包含获取任务列表、查询任务详情、分析任务树结构等工具。"
-        },
-        "/tools/general": {
-            "name": "通用工具包",
-            "description": "包含时间查询、月相计算等通用工具。"
-        },
-        "/tools/search": {
-            "name": "信息检索工具包",
-            "description": "提供网络搜索、文档检索等信息检索功能（未来扩展）。"
-        }
-    }
-    
-    for path, info in domain_info.items():
+
+    for path, info in DOMAIN_INFO.items():
+        if path == "/tools":
+            continue
         if path in TOOL_REGISTRY and TOOL_REGISTRY[path]:
             domains.append({
                 "path": path,
@@ -106,4 +117,46 @@ def get_available_domains():
             })
     
     return domains
+
+
+def get_tool_catalog_json(*, include_root: bool = True, include_parameters: bool = False) -> dict:
+    """
+    导出「工具包目录结构」JSON，用于直接注入给 Agent。
+
+    注意：这是对现有 TOOL_REGISTRY 的序列化视图，不要求工具包一定由 JSON 文件维护。
+
+    Returns:
+        dict: JSON 可序列化目录结构
+    """
+    packages = []
+    domain_paths = sorted(TOOL_REGISTRY.keys())
+    for path in domain_paths:
+        if not include_root and path == "/tools":
+            continue
+        info = DOMAIN_INFO.get(path, {"name": path, "description": ""})
+        tools = []
+        for _tool_name, tool_def in TOOL_REGISTRY.get(path, {}).items():
+            fn = (tool_def or {}).get("function") or {}
+            tool_item = {
+                "name": fn.get("name") or _tool_name,
+                "description": fn.get("description") or "",
+            }
+            if include_parameters:
+                tool_item["parameters"] = fn.get("parameters") or {}
+            tools.append(tool_item)
+
+        # 如果路径下没有工具则跳过（避免向 Agent 暴露空包）
+        if not tools:
+            continue
+
+        packages.append(
+            {
+                "path": path,
+                "name": info.get("name") or path,
+                "description": info.get("description") or "",
+                "tools": sorted(tools, key=lambda x: x.get("name", "")),
+            }
+        )
+
+    return {"root": "/tools", "packages": packages}
 

@@ -15,8 +15,20 @@ from user_system import register_user_apis, file_to_url, create_get_current_user
 import litellm
 
 # 导入工具系统
-from tools.registry import register_tool, get_tools_for_domain, get_tool_handler, get_available_domains, TOOL_REGISTRY
-from tools.navigation import set_redis_client, list_tool_packages_handler, enter_tool_package_handler, exit_tool_package_handler
+from tools.registry import (
+    register_tool,
+    get_tools_for_domain,
+    get_tool_handler,
+    get_available_domains,
+    get_tool_catalog_json,
+    TOOL_REGISTRY,
+)
+from tools.navigation import (
+    set_redis_client,
+    list_tool_packages_handler,
+    open_tool_packages_handler,
+    close_tool_packages_handler,
+)
 from tools.general.tools import get_current_time_handler, get_moon_phase_handler
 from tools.flowtask.tools import get_tasks_handler
 
@@ -53,7 +65,7 @@ def init_tool_registry():
             "type": "function",
             "function": {
                 "name": "list_tool_packages",
-                "description": "列出所有可用的工具包。每个工具包包含一组相关的工具。执行此工具可以查看有哪些工具包可用。",
+                "description": "列出所有可用的工具包。返回 packages（包列表）以及 catalog（完整工具目录结构，JSON）。通常你不需要频繁调用此工具，因为系统会在上下文中提供目录结构。",
                 "parameters": {
                     "type": "object",
                     "properties": {},
@@ -63,45 +75,55 @@ def init_tool_registry():
         },
         list_tool_packages_handler
     )
-    
-    # 注册进入工具包工具（/tools 路径）
+
+    # 新系统：打开/关闭工具包（可并列、累加）
     register_tool(
         "/tools",
-        "enter_tool_package",
+        "open_tool_packages",
         {
             "type": "function",
             "function": {
-                "name": "enter_tool_package",
-                "description": "进入某个工具包。执行此工具将使得下一次任务循环展开该工具包下的所有工具。需要先调用 list_tool_packages 查看可用工具包。",
+                "name": "open_tool_packages",
+                "description": "打开一个或多个工具包（累加，不关闭已有）。打开后，这些工具包下的所有工具会并列出现在可用工具列表中，直到显式关闭。",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "package_path": {
-                            "type": "string",
-                            "description": "工具包路径，例如：'/tools/flowtask' 或 '/tools/general'。必须是 list_tool_packages 返回的路径之一。"
+                        "package_paths": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "要打开的工具包路径列表，例如 ['/tools/general','/tools/flowtask']",
                         }
                     },
-                    "required": ["package_path"]
-                }
-            }
+                    "required": ["package_paths"],
+                },
+            },
         },
-        enter_tool_package_handler
+        open_tool_packages_handler,
     )
-    
-    # 注册退出工具包工具（子路径，如 /tools/flowtask）
-    # 这个工具会在所有子路径中注册
-    exit_tool_def = {
-        "type": "function",
-        "function": {
-            "name": "exit_tool_package",
-            "description": "退出当前工具包，返回到工具导航界面。执行此工具将会使得下次任务循环退回到更general的索引性工具，以便你展开其他的工具包。",
-            "parameters": {
-                "type": "object",
-                "properties": {},
-                "required": []
-            }
-        }
-    }
+
+    register_tool(
+        "/tools",
+        "close_tool_packages",
+        {
+            "type": "function",
+            "function": {
+                "name": "close_tool_packages",
+                "description": "关闭一个或多个工具包（从已打开集合移除）。关闭后，对应工具包下的工具将不再出现在可用工具列表中。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "package_paths": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "要关闭的工具包路径列表",
+                        }
+                    },
+                    "required": ["package_paths"],
+                },
+            },
+        },
+        close_tool_packages_handler,
+    )
     
     # 注册通用工具（/tools/general 路径）
     register_tool(
@@ -123,7 +145,7 @@ def init_tool_registry():
     )
     
     register_tool(
-        "/tools/general",
+        "/tools/astro",
         "get_moon_phase",
         {
             "type": "function",
@@ -153,10 +175,7 @@ def init_tool_registry():
         get_moon_phase_handler
     )
     
-    # 在所有子路径注册退出工具
-    # 注意：FlowTask 工具会在后续注册时添加退出工具
-    # 这里先为 general 路径注册
-    register_tool("/tools/general", "exit_tool_package", exit_tool_def, exit_tool_package_handler)
+    # 新系统：不再注册 exit_tool_package / enter_tool_package
     
     # 注册 FlowTask 工具（/tools/flowtask 路径）
     register_tool(
@@ -199,22 +218,21 @@ def init_tool_registry():
         get_tasks_handler
     )
     
-    # 为 FlowTask 路径注册退出工具
-    register_tool("/tools/flowtask", "exit_tool_package", exit_tool_def, exit_tool_package_handler)
+    # 新系统：不再注册 exit_tool_package / enter_tool_package
 
 # 初始化工具注册表
 init_tool_registry()
 
 
-async def execute_tool(tool_call, current_domain: str, user_id: str, conversation_id: str):
+async def execute_tool(tool_call, *, tool_domains: list, user_id: str, conversation_id: str):
     """
     执行工具调用（异步版本，避免阻塞事件循环）
     
     Args:
         tool_call: litellm工具调用对象，包含name和arguments
-        current_domain: 当前工具路径，如 "/tools" 或 "/tools/flowtask"
-        user_id: 用户ID（用于导航工具）
-        conversation_id: 对话ID（用于导航工具）
+        tool_domains: 本轮可用的工具域列表（例如 ['/tools','/tools/general','/tools/flowtask']）
+        user_id: 用户ID
+        conversation_id: 对话ID
         
     Returns:
         dict: 工具执行结果
@@ -222,7 +240,15 @@ async def execute_tool(tool_call, current_domain: str, user_id: str, conversatio
     function_name = tool_call.function.name
     arguments = json.loads(tool_call.function.arguments) if isinstance(tool_call.function.arguments, str) else tool_call.function.arguments
     
-    logger.info(f"执行工具: {function_name}, 参数: {arguments}, 当前路径: {current_domain}")
+    logger.info(f"执行工具: {function_name}, 参数: {arguments}, tool_domains: {tool_domains}")
+
+    # 确保 tools/navigation.py 使用的是当前进程的 Redis 连接。
+    # 在多进程/热重载/启动时序下，模块级全局变量可能未被正确注入。
+    try:
+        if redis_client_user:
+            set_redis_client(redis_client_user)
+    except Exception as _e:
+        pass
 
     # local_* 工具通过本地执行器路由，不在云端直接执行
     if function_name.startswith("local_"):
@@ -287,8 +313,31 @@ async def execute_tool(tool_call, current_domain: str, user_id: str, conversatio
             "device_id": active_device_id,
         }
     
-    # 从注册表获取工具处理函数
-    handler = get_tool_handler(current_domain, function_name)
+    # 从注册表获取工具处理函数（新系统：不依赖会话中的“当前目录”状态）
+    handler = None
+    domain_hint = None
+    try:
+        domain_candidates = [d for d in (tool_domains or []) if isinstance(d, str) and d.strip()]
+    except Exception:
+        domain_candidates = []
+
+    # 优先在本轮已打开的 domains 内查找
+    for d in domain_candidates:
+        h = get_tool_handler(d, function_name)
+        if h:
+            handler = h
+            domain_hint = d
+            break
+
+    # 兜底：全局扫描（不建议依赖；若有重名工具可能导致不确定性）
+    if not handler:
+        for d, defs in TOOL_REGISTRY.items():
+            if not isinstance(d, str) or not d.strip():
+                continue
+            if function_name in defs and defs[function_name].get("_handler"):
+                handler = defs[function_name].get("_handler")
+                domain_hint = d
+                break
     
     if handler:
         # 调用工具处理函数
@@ -296,11 +345,12 @@ async def execute_tool(tool_call, current_domain: str, user_id: str, conversatio
             # 根据工具类型传递参数
             if function_name in ["list_tool_packages"]:
                 result = await handler(user_id, conversation_id)
-            elif function_name == "enter_tool_package":
-                package_path = arguments.get("package_path") if isinstance(arguments, dict) else arguments
-                result = await handler(package_path, user_id, conversation_id)
-            elif function_name == "exit_tool_package":
-                result = await handler(user_id, conversation_id)
+            elif function_name == "open_tool_packages":
+                package_paths = arguments.get("package_paths") if isinstance(arguments, dict) else arguments
+                result = await handler(package_paths, user_id, conversation_id)
+            elif function_name == "close_tool_packages":
+                package_paths = arguments.get("package_paths") if isinstance(arguments, dict) else arguments
+                result = await handler(package_paths, user_id, conversation_id)
             elif function_name == "get_current_time":
                 result = await handler()
             elif function_name == "get_moon_phase":
@@ -365,7 +415,7 @@ async def execute_tool(tool_call, current_domain: str, user_id: str, conversatio
             logger.info(f"工具执行成功: {function_name}, 结果: {result}")
             return result
         except Exception as e:
-            logger.error(f"工具执行出错: {function_name}, 错误: {e}")
+            logger.error(f"工具执行出错: {function_name} (domain_hint={domain_hint}), 错误: {e}")
             import traceback
             traceback.print_exc()
             return {
@@ -375,7 +425,7 @@ async def execute_tool(tool_call, current_domain: str, user_id: str, conversatio
     else:
         result = {
             "success": False,
-            "error": f"未知的工具: {function_name} (在路径 {current_domain} 下)"
+            "error": f"未知的工具: {function_name} (tool_domains={tool_domains})"
         }
         logger.warning(f"工具执行失败: {function_name}, 错误: {result['error']}")
         return result
@@ -477,8 +527,8 @@ def startup_event():
     global redis_client_user
     # 让 redis_client_user 指向 user_system 创建的连接
     redis_client_user = app.state.redis_user
-# 设置导航工具的 Redis 客户端
-set_redis_client(redis_client_user)
+    # 设置导航工具模块使用的 Redis 客户端
+    set_redis_client(redis_client_user)
 
 def get_user_access_token(user_id: str) -> str:
     """
@@ -1205,6 +1255,8 @@ async def create_conversation(
         "created_at": now,
         "updated_at": now,
         "messages": [],
+        # 新工具包系统：默认打开通用工具包，避免每次都要先 open 才能获取时间等基础能力
+        "opened_tool_packages": ["/tools/general"],
         "bound_device_id": x_flops_device_id or None,
         "active_device_id": x_flops_device_id or None,
     }
@@ -1364,10 +1416,6 @@ async def chat_stream(
     messages = conversation.get("messages", [])
     logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 当前对话已有 {len(messages)} 条消息")
     
-    # 获取或初始化 current_domain
-    current_domain = conversation.get("current_domain", "/tools")
-    logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 当前工具路径: {current_domain}")
-    
     # 获取当前时间戳
     current_timestamp = datetime.now().isoformat()
     
@@ -1389,7 +1437,6 @@ async def chat_stream(
     
     # 更新对话时间
     conversation["updated_at"] = current_timestamp
-    conversation["current_domain"] = current_domain  # 确保 current_domain 被保存
     if active_device_id:
         if not conversation.get("bound_device_id"):
             conversation["bound_device_id"] = active_device_id
@@ -1443,9 +1490,6 @@ async def chat_stream(
             # 按照 DEVNOTE 的架构实现工具调用循环
             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 开始工具调用循环，最大步数: {MAX_STEPS}")
             
-            # 在循环中维护 current_domain（从对话状态读取，可能被导航工具更新）
-            loop_current_domain = current_domain
-            
             for step in range(MAX_STEPS):
                 if is_conversation_cancelled(user_id, conversation_id):
                     logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 对话被取消，结束当前响应")
@@ -1454,49 +1498,37 @@ async def chat_stream(
                 logger.info(f"[{request_id}] {get_time_offset(request_start_time)} --- 步骤 {step + 1}/{MAX_STEPS} ---")
                 logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 调用LLM API，消息数量: {len(llm_messages)}")
                 
-                # 重新加载对话状态，获取最新的 current_domain（可能被导航工具更新）
-                latest_conversation = {
-                    "messages": llm_messages,
-                    "current_domain": loop_current_domain,
-                }
+                # 重新加载对话状态，获取最新的“已打开工具包集合”
+                latest_conversation = {"messages": llm_messages}
+                opened_packages = ["/tools/general"]
                 try:
                     latest_conversation = json.loads(redis_client_user.get(key))
-                    loop_current_domain = latest_conversation.get("current_domain", "/tools")
-                    logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 当前工具路径: {loop_current_domain}")
+                    opened_packages = latest_conversation.get("opened_tool_packages") or opened_packages
                 except Exception as e:
                     logger.warning(f"[{request_id}] {get_time_offset(request_start_time)} 重新加载对话状态失败: {e}")
-                    # 使用之前的 loop_current_domain
-                
-                # 根据当前路径动态构建可用工具列表
-                available_tools = get_tools_for_domain(loop_current_domain)
-                
-                # 如果不是根路径，添加退出工具
-                if loop_current_domain != "/tools":
-                    exit_tool = get_tools_for_domain(loop_current_domain)
-                    # 检查是否已有退出工具，如果没有则添加
-                    has_exit = any(tool["function"]["name"] == "exit_tool_package" for tool in available_tools)
-                    if not has_exit:
-                        from tools.navigation import exit_tool_package_handler
-                        from tools.registry import register_tool
-                        # 临时注册退出工具（如果还没有注册）
-                        register_tool(
-                            loop_current_domain,
-                            "exit_tool_package",
-                            {
-                                "type": "function",
-                                "function": {
-                                    "name": "exit_tool_package",
-                                    "description": "退出当前工具包，返回到工具导航界面。执行此工具将会使得下次任务循环退回到更general的索引性工具，以便你展开其他的工具包。",
-                                    "parameters": {
-                                        "type": "object",
-                                        "properties": {},
-                                        "required": []
-                                    }
-                                }
-                            },
-                            exit_tool_package_handler
-                        )
-                        available_tools = get_tools_for_domain(loop_current_domain)
+
+                if not isinstance(opened_packages, list):
+                    opened_packages = ["/tools/general"]
+                opened_packages = [
+                    p.strip()
+                    for p in opened_packages
+                    if isinstance(p, str) and p.strip() and p.startswith("/tools/") and p != "/tools"
+                ]
+
+                # 新工具包系统：可用工具 = /tools 导航工具 + 所有已打开工具包的工具（并列）
+                tool_domains = ["/tools"] + opened_packages
+                available_tools = []
+                seen_tool_names = set()
+                for domain in tool_domains:
+                    for tool in get_tools_for_domain(domain):
+                        try:
+                            tool_name = tool.get("function", {}).get("name")
+                        except Exception:
+                            tool_name = None
+                        if not tool_name or tool_name in seen_tool_names:
+                            continue
+                        seen_tool_names.add(tool_name)
+                        available_tools.append(tool)
 
                 # 会话绑定了在线本地设备时，把 local_* 工具注入给 LLM
                 bound_device_id = latest_conversation.get("active_device_id") or latest_conversation.get("bound_device_id")
@@ -1506,7 +1538,9 @@ async def chat_stream(
                         available_tools = available_tools + LOCAL_EXECUTOR_TOOLS
                         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 已注入本地工具，device_id: {bound_device_id}")
                 
-                logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 当前路径 {loop_current_domain} 下有 {len(available_tools)} 个可用工具")
+                logger.info(
+                    f"[{request_id}] {get_time_offset(request_start_time)} 已打开工具包: {opened_packages}；当前共有 {len(available_tools)} 个可用工具"
+                )
                 
                 # 在开始调用 LLM API 之前，立即发送"思考中"事件，让前端显示加载状态
                 logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 发送 thinking 事件（步骤 {step + 1}）")
@@ -1516,9 +1550,20 @@ async def chat_stream(
                 step_start_time = time.time()
                 # 使用流式调用，实时输出文本内容，并在结束时检查工具调用
                 logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 开始流式调用LLM API")
+                # 注入完整工具目录结构（JSON），让 Agent 一次性看到全貌并选择 open/close
+                tool_context = {
+                    "opened_tool_packages": opened_packages,
+                    "tool_catalog": get_tool_catalog_json(include_root=True, include_parameters=False),
+                    "notes": "要使用某工具包下的工具，请先调用 open_tool_packages(package_paths=[...]) 打开；工具包可并列使用，除非显式 close_tool_packages 关闭。",
+                }
+                tool_context_msg = {
+                    "role": "system",
+                    "content": "Tool packages (JSON):\n" + json.dumps(tool_context, ensure_ascii=False),
+                }
+                call_messages = [tool_context_msg] + llm_messages
                 stream_response = litellm.completion(
                     model=model_for_user,
-                    messages=llm_messages,
+                    messages=call_messages,
                     tools=available_tools,  # 使用动态构建的工具列表
                     stream=True,  # 使用流式调用
                     api_key=LITELLM_OPENROUTER_API_KEY
@@ -1592,7 +1637,7 @@ async def chat_stream(
                     check_response = await asyncio.to_thread(
                         litellm.completion,
                         model=model_for_user,
-                        messages=llm_messages,
+                        messages=call_messages,
                         tools=available_tools,  # 使用动态构建的工具列表
                         stream=False,
                         api_key=LITELLM_OPENROUTER_API_KEY
@@ -1702,7 +1747,12 @@ async def chat_stream(
                         })()
                         
                         tool_start_time = time.time()
-                        result = await execute_tool(tool_call_obj, loop_current_domain, user_id, conversation_id)  # 传递 current_domain 和用户信息
+                        result = await execute_tool(
+                            tool_call_obj,
+                            tool_domains=tool_domains,
+                            user_id=user_id,
+                            conversation_id=conversation_id,
+                        )
 
                         # 本地执行器上报 double-check 请求后，由云端触发确认流程
                         if (
@@ -1791,7 +1841,12 @@ async def chat_stream(
                                             'arguments': approved_args_text
                                         })()
                                     })()
-                                    result = await execute_tool(approved_call_obj, loop_current_domain, user_id, conversation_id)
+                                    result = await execute_tool(
+                                        approved_call_obj,
+                                        tool_domains=tool_domains,
+                                        user_id=user_id,
+                                        conversation_id=conversation_id,
+                                    )
                                     if isinstance(result, dict) and result.get("requires_double_check"):
                                         result = {
                                             "success": False,
@@ -1821,7 +1876,12 @@ async def chat_stream(
                                         'arguments': approved_args_text
                                     })()
                                 })()
-                                result = await execute_tool(approved_call_obj, loop_current_domain, user_id, conversation_id)
+                                result = await execute_tool(
+                                    approved_call_obj,
+                                    tool_domains=tool_domains,
+                                    user_id=user_id,
+                                    conversation_id=conversation_id,
+                                )
                                 if isinstance(result, dict) and result.get("requires_double_check"):
                                     result = {
                                         "success": False,
@@ -1831,15 +1891,6 @@ async def chat_stream(
 
                         tool_duration = time.time() - tool_start_time
                         
-                        # 如果执行的是导航工具，更新 loop_current_domain
-                        if tool_name in ["enter_tool_package", "exit_tool_package"]:
-                            # 重新加载对话状态，获取更新后的 current_domain
-                            try:
-                                updated_conversation = json.loads(redis_client_user.get(key))
-                                loop_current_domain = updated_conversation.get("current_domain", loop_current_domain)
-                                logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 导航工具执行后，路径更新为: {loop_current_domain}")
-                            except Exception as e:
-                                logger.warning(f"[{request_id}] {get_time_offset(request_start_time)} 更新路径失败: {e}")
                         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 工具执行完成，耗时: {tool_duration:.3f}秒")
                         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 工具执行结果: {json.dumps(result)[:200]}{'...' if len(json.dumps(result)) > 200 else ''}")
                         
