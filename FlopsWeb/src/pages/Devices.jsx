@@ -1,0 +1,133 @@
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
+import { useAuthContext } from '../userSystem/app/index.js';
+import './Devices.css';
+
+const API_BASE = '/api';
+const REFRESH_INTERVAL_MS = 3000;
+
+function formatTime(raw) {
+  if (!raw) return '-';
+  const date = new Date(raw);
+  if (Number.isNaN(date.getTime())) return String(raw);
+  return date.toLocaleString('zh-CN', {
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+}
+
+export default function Devices() {
+  const navigate = useNavigate();
+  const { user, getAuthHeaders, logout } = useAuthContext();
+  const [devices, setDevices] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [lastUpdatedAt, setLastUpdatedAt] = useState('');
+
+  const loadDevices = useCallback(async ({ silent = false } = {}) => {
+    if (!silent) {
+      setLoading(true);
+    }
+    setError('');
+    try {
+      const response = await fetch(`${API_BASE}/local_executor/devices`, {
+        headers: getAuthHeaders(),
+      });
+      if (!response.ok) {
+        const text = await response.text();
+        throw new Error(text || `HTTP ${response.status}`);
+      }
+      const payload = await response.json();
+      const list = Array.isArray(payload?.devices) ? payload.devices : [];
+      setDevices(list);
+      setLastUpdatedAt(new Date().toISOString());
+    } catch (e) {
+      setError(e.message || String(e));
+    } finally {
+      if (!silent) {
+        setLoading(false);
+      }
+    }
+  }, [getAuthHeaders]);
+
+  useEffect(() => {
+    loadDevices();
+  }, [loadDevices]);
+
+  useEffect(() => {
+    const timer = setInterval(() => {
+      loadDevices({ silent: true });
+    }, REFRESH_INTERVAL_MS);
+    return () => clearInterval(timer);
+  }, [loadDevices]);
+
+  const onlineDevices = useMemo(() => devices.filter((d) => d?.online), [devices]);
+  const offlineDevices = useMemo(() => devices.filter((d) => !d?.online), [devices]);
+
+  return (
+    <div className="devices-page">
+      <div className="devices-header">
+        <h2>设备可见性</h2>
+        <div className="devices-header-actions">
+          <span className="devices-user">{user?.nickname || user?.id}</span>
+          <button onClick={() => navigate('/')} className="devices-btn">返回聊天</button>
+          <button onClick={logout} className="devices-btn devices-btn-danger">退出</button>
+        </div>
+      </div>
+
+      <div className="devices-note">
+        仅 <code>online = true</code> 的设备会被注入 LLM 上下文并可被本地工具调用。
+      </div>
+
+      <div className="devices-toolbar">
+        <div>
+          在线：<strong>{onlineDevices.length}</strong> / 总计：<strong>{devices.length}</strong>
+        </div>
+        <div className="devices-toolbar-right">
+          <span>更新时间：{lastUpdatedAt ? formatTime(lastUpdatedAt) : '-'}</span>
+          <button onClick={() => loadDevices()} className="devices-btn">刷新</button>
+        </div>
+      </div>
+
+      {loading ? <div className="devices-loading">加载中...</div> : null}
+      {error ? <div className="devices-error">{error}</div> : null}
+
+      {!loading && !error && (
+        <div className="devices-list">
+          {devices.length === 0 ? (
+            <div className="devices-empty">当前没有可见执行器。</div>
+          ) : (
+            [...onlineDevices, ...offlineDevices].map((device) => (
+              <div
+                key={device.device_id || Math.random()}
+                className={`device-card ${device.online ? 'is-online' : 'is-offline'}`}
+              >
+                <div className="device-title-row">
+                  <div className="device-title">{device.device_name || device.device_id || 'Unknown Device'}</div>
+                  <span className={`device-badge ${device.online ? 'is-online' : 'is-offline'}`}>
+                    {device.online ? 'online' : 'offline'}
+                  </span>
+                </div>
+                <div className="device-meta">device_id: {device.device_id || '-'}</div>
+                <div className="device-meta">workspace_root: {device.workspace_root || '-'}</div>
+                <div className="device-meta">last_heartbeat_at: {formatTime(device.last_heartbeat_at)}</div>
+                <div className="device-meta">stale_seconds: {device.stale_seconds ?? '-'}</div>
+                <div className="device-meta">ttl_seconds: {device.ttl_seconds ?? '-'}</div>
+                <div className="device-meta">
+                  capabilities: {Array.isArray(device.capabilities) && device.capabilities.length > 0
+                    ? device.capabilities.join(', ')
+                    : '-'}
+                </div>
+              </div>
+            ))
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+

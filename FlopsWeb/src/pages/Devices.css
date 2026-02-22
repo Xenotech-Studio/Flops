@@ -1,0 +1,142 @@
+.devices-page {
+  padding: 16px;
+  color: #111827;
+}
+
+.devices-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.devices-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.devices-user {
+  color: #4b5563;
+  font-size: 14px;
+}
+
+.devices-note {
+  background: #f3f4f6;
+  border: 1px solid #e5e7eb;
+  border-radius: 10px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  font-size: 14px;
+}
+
+.devices-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.devices-toolbar-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: #4b5563;
+  font-size: 13px;
+}
+
+.devices-btn {
+  border: 1px solid #d1d5db;
+  background: #fff;
+  color: #111827;
+  border-radius: 8px;
+  padding: 6px 10px;
+  cursor: pointer;
+}
+
+.devices-btn:hover {
+  background: #f9fafb;
+}
+
+.devices-btn-danger {
+  border-color: #fca5a5;
+  color: #991b1b;
+}
+
+.devices-loading,
+.devices-error,
+.devices-empty {
+  padding: 16px;
+  border-radius: 10px;
+  border: 1px solid #e5e7eb;
+  background: #fff;
+}
+
+.devices-error {
+  border-color: #fecaca;
+  background: #fef2f2;
+  color: #991b1b;
+}
+
+.devices-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+  gap: 12px;
+}
+
+.device-card {
+  border: 1px solid #e5e7eb;
+  border-radius: 10px;
+  padding: 12px;
+  background: #fff;
+}
+
+.device-card.is-online {
+  border-color: #86efac;
+  background: #f0fdf4;
+}
+
+.device-card.is-offline {
+  border-color: #e5e7eb;
+  background: #f9fafb;
+}
+
+.device-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+}
+
+.device-title {
+  font-weight: 600;
+}
+
+.device-badge {
+  border-radius: 999px;
+  font-size: 12px;
+  padding: 2px 8px;
+  border: 1px solid transparent;
+}
+
+.device-badge.is-online {
+  border-color: #16a34a;
+  color: #166534;
+  background: #dcfce7;
+}
+
+.device-badge.is-offline {
+  border-color: #9ca3af;
+  color: #4b5563;
+  background: #f3f4f6;
+}
+
+.device-meta {
+  font-size: 13px;
+  color: #374151;
+  margin: 4px 0;
+  word-break: break-all;
+}
+

@@ -3,6 +3,7 @@ import { AuthProvider, useAuthContext } from './userSystem/app/index.js';
 import Login from './pages/Login';
 import Chat from './pages/Chat';
 import Admin from './pages/Admin';
+import Devices from './pages/Devices';
 import './App.css';
 
 // 保护路由组件
@@ -87,6 +88,14 @@ function AppRoutes() {
           <AdminRoute>
             <Admin />
           </AdminRoute>
+        }
+      />
+      <Route
+        path="/devices"
+        element={
+          <ProtectedRoute>
+            <Devices />
+          </ProtectedRoute>
         }
       />
     </Routes>

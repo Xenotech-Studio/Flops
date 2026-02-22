@@ -1146,7 +1146,16 @@ def _parse_iso_datetime(raw_value: Any) -> Optional[datetime]:
 
 
 def _executor_online_state(executor_data: Dict[str, Any]) -> Dict[str, Any]:
-    now = datetime.utcnow()
+    explicit_status = str(executor_data.get("status") or "").strip().lower()
+    if explicit_status == "offline":
+        return {
+            "online": False,
+            "stale_seconds": None,
+            "ttl_seconds": LOCAL_EXECUTOR_ONLINE_WINDOW_SECONDS,
+        }
+    # Heartbeat timestamps are currently stored with local wall-clock (datetime.now()).
+    # Use the same clock basis here to avoid timezone skew causing stale_seconds=0 forever.
+    now = datetime.now()
     last_heartbeat = _parse_iso_datetime(
         executor_data.get("last_heartbeat_at") or executor_data.get("updated_at")
     )
@@ -1562,7 +1571,8 @@ async def register_local_executor(
         "updated_at": now,
     }
 
-    redis_client_user.set(executor_key, json.dumps(executor_data), ex=LOCAL_EXECUTOR_TTL_SECONDS)
+    # Persist executor record without TTL so offline history does not disappear automatically.
+    redis_client_user.set(executor_key, json.dumps(executor_data))
     redis_client_user.sadd(f"local_executors:{user_id}", device_id)
     return {"message": "Local executor registered", "executor": executor_data}
 
@@ -1592,7 +1602,8 @@ async def heartbeat_local_executor(
     executor_data["status"] = "online"
     executor_data["last_heartbeat_at"] = now
     executor_data["updated_at"] = now
-    redis_client_user.set(executor_key, json.dumps(executor_data), ex=LOCAL_EXECUTOR_TTL_SECONDS)
+    # Persist executor record without TTL so offline history does not disappear automatically.
+    redis_client_user.set(executor_key, json.dumps(executor_data))
     return {"message": "Heartbeat accepted", "executor": executor_data}
 
 
@@ -1610,9 +1621,23 @@ async def offline_local_executor(
         raise HTTPException(status_code=400, detail="device_id mismatch between header and payload")
 
     executor_key = f"local_executor:{user_id}:{device_id}"
-    redis_client_user.delete(executor_key)
-    redis_client_user.srem(f"local_executors:{user_id}", device_id)
-    return {"message": "Local executor marked offline", "device_id": device_id}
+    now = datetime.now().isoformat()
+    if redis_client_user.exists(executor_key):
+        try:
+            payload = json.loads(redis_client_user.get(executor_key))
+        except Exception:
+            payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
+    else:
+        payload = {"user_id": user_id, "device_id": device_id, "capabilities": []}
+    payload["status"] = "offline"
+    payload["offline_reported_at"] = now
+    payload["updated_at"] = now
+    # Persist executor record without TTL so offline history does not disappear automatically.
+    redis_client_user.set(executor_key, json.dumps(payload))
+    redis_client_user.sadd(f"local_executors:{user_id}", device_id)
+    return {"message": "Local executor marked offline", "device_id": device_id, "executor": payload}
 
 
 @app.post("/api/local_executor/pull_task")
