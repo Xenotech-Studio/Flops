@@ -4,7 +4,7 @@ from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from fastapi.middleware.cors import CORSMiddleware
 from redis import Redis
 import json
-from datetime import datetime
+from datetime import datetime, timezone
 import uuid
 import time
 import os
@@ -373,6 +373,15 @@ async def execute_tool(tool_call, *, tool_domains: list, user_id: str, conversat
             executor_data = json.loads(redis_client_user.get(executor_key))
         except Exception:
             executor_data = {}
+        if not isinstance(executor_data, dict):
+            executor_data = {}
+        executor_state = _executor_online_state(executor_data)
+        if not executor_state.get("online"):
+            return {
+                "success": False,
+                "error": f"Local executor is offline for device {active_device_id}",
+                "executor_state": executor_state,
+            }
         executor_caps = executor_data.get("capabilities") if isinstance(executor_data, dict) else []
         if not isinstance(executor_caps, list):
             executor_caps = []
@@ -764,6 +773,7 @@ get_current_user_id = create_get_current_user_id_dependency(app)
 visitor_userinfo_keys = ["id", "nickname", "avatarUrl"]
 self_userinfo_keys_mask = ["password"]
 LOCAL_EXECUTOR_TTL_SECONDS = 90
+LOCAL_EXECUTOR_ONLINE_WINDOW_SECONDS = 10
 LOCAL_TASK_TTL_SECONDS = 600
 SENSITIVE_REVIEW_WAIT_SECONDS = 180
 SENSITIVE_REVIEW_TTL_SECONDS = 600
@@ -1109,12 +1119,47 @@ def _list_online_local_executors(user_id: str) -> List[Dict[str, Any]]:
         try:
             payload = json.loads(redis_client_user.get(key))
             if isinstance(payload, dict):
-                executors.append(payload)
+                state = _executor_online_state(payload)
+                if state["online"]:
+                    merged = dict(payload)
+                    merged.update(state)
+                    executors.append(merged)
         except Exception:
             continue
 
-    executors.sort(key=lambda x: x.get("updated_at", "") or "", reverse=True)
+    executors.sort(key=lambda x: x.get("last_heartbeat_at", "") or x.get("updated_at", "") or "", reverse=True)
     return executors
+
+
+def _parse_iso_datetime(raw_value: Any) -> Optional[datetime]:
+    text = str(raw_value or "").strip()
+    if not text:
+        return None
+    normalized = text.replace("Z", "+00:00")
+    try:
+        parsed = datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone(timezone.utc).replace(tzinfo=None)
+    return parsed
+
+
+def _executor_online_state(executor_data: Dict[str, Any]) -> Dict[str, Any]:
+    now = datetime.utcnow()
+    last_heartbeat = _parse_iso_datetime(
+        executor_data.get("last_heartbeat_at") or executor_data.get("updated_at")
+    )
+    stale_seconds: Optional[int] = None
+    online = False
+    if last_heartbeat is not None:
+        stale_seconds = max(0, int((now - last_heartbeat).total_seconds()))
+        online = stale_seconds <= LOCAL_EXECUTOR_ONLINE_WINDOW_SECONDS
+    return {
+        "online": online,
+        "stale_seconds": stale_seconds,
+        "ttl_seconds": LOCAL_EXECUTOR_ONLINE_WINDOW_SECONDS,
+    }
 
 
 def _pick_default_executor_id(conversation: Dict[str, Any], online_executors: List[Dict[str, Any]]) -> str:
@@ -1551,6 +1596,25 @@ async def heartbeat_local_executor(
     return {"message": "Heartbeat accepted", "executor": executor_data}
 
 
+@app.post("/api/local_executor/offline")
+async def offline_local_executor(
+    request: dict,
+    user_id: str = Depends(get_current_user_id),
+    x_flops_device_id: str = Header(None, alias="X-Flops-Device-Id")
+):
+    """本地执行器主动下线（用于应用停机时立即通知云端）"""
+    device_id = (request.get("device_id") or x_flops_device_id or "").strip()
+    if not device_id:
+        raise HTTPException(status_code=400, detail="device_id is required")
+    if x_flops_device_id and x_flops_device_id != device_id:
+        raise HTTPException(status_code=400, detail="device_id mismatch between header and payload")
+
+    executor_key = f"local_executor:{user_id}:{device_id}"
+    redis_client_user.delete(executor_key)
+    redis_client_user.srem(f"local_executors:{user_id}", device_id)
+    return {"message": "Local executor marked offline", "device_id": device_id}
+
+
 @app.post("/api/local_executor/pull_task")
 async def pull_local_executor_task(
     request: dict,
@@ -1628,9 +1692,21 @@ async def list_local_executors(user_id: str = Depends(get_current_user_id)):
         key = f"local_executor:{user_id}:{device_id}"
         if not redis_client_user.exists(key):
             continue
-        executors.append(json.loads(redis_client_user.get(key)))
+        payload = json.loads(redis_client_user.get(key))
+        if not isinstance(payload, dict):
+            continue
+        state = _executor_online_state(payload)
+        merged = dict(payload)
+        merged.update(state)
+        executors.append(merged)
 
-    executors.sort(key=lambda x: x.get("updated_at", ""), reverse=True)
+    executors.sort(
+        key=lambda x: (
+            1 if x.get("online") else 0,
+            x.get("last_heartbeat_at", "") or x.get("updated_at", "") or "",
+        ),
+        reverse=True,
+    )
     return {"devices": executors}
 
 @app.post("/api/conversations")
