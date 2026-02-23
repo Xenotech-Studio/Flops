@@ -457,6 +457,9 @@ async def execute_tool(tool_call, *, tool_domains: list, user_id: str, conversat
             "task_id": task_id,
             "device_id": active_device_id,
         }
+
+    # 非 local_* 工具走注册表
+    # （local_* 在上面已 return，不会到这里）
     
     # 从注册表获取工具处理函数（新系统：不依赖会话中的“当前目录”状态）
     handler = None
@@ -1087,7 +1090,8 @@ LOCAL_EXECUTOR_TOOLS = [
                     "executor_id": {"type": "string", "description": "可选。目标执行端ID（device_id）。不填则使用当前会话绑定的设备。"},
                     "prompt": {"type": "string", "description": "发给 Cursor Agent 的任务描述，例如：Fix the bug in src/utils.py that causes None when input is empty."},
                     "cwd": {"type": "string", "description": "可选。工作目录，必须为相对 workspace_root 的相对路径（如 FlowSeries/Flops）。online_executors 中有 workspace_root；若用户只说项目名（如 Flops），先用 local_list_files 在 workspace_root 下查找实际子路径再传此参数，勿猜测绝对路径。"},
-                    "timeout_seconds": {"type": "integer", "description": "可选。超时秒数，默认300，最大1800。"},
+                    "stream_idle_timeout_seconds": {"type": "integer", "description": "可选。流式输出时，若连续超过该秒数无新 chunk 则结束，默认 90。无需设很长。"},
+                    "timeout_seconds": {"type": "integer", "description": "可选。总时长上限秒数，0 表示不限制，默认 0。结束以 stream_idle_timeout_seconds 为主。"},
                     "model": {"type": "string", "description": "可选。Cursor 使用的模型，如 auto（自动选模型）、claude-4、gpt-5 等。不填则用 Cursor 默认；建议填 auto。"}
                 },
                 "required": ["prompt"]
@@ -1113,6 +1117,223 @@ def get_conversation_cancel_key(user_id: str, conversation_id: str) -> str:
 def is_conversation_cancelled(user_id: str, conversation_id: str) -> bool:
     key = get_conversation_cancel_key(user_id, conversation_id)
     return bool(redis_client_user and redis_client_user.exists(key))
+
+
+def _create_local_cursor_agent_task(
+    tool_call, *, user_id: str, conversation_id: str
+) -> tuple:
+    """
+    仅用于 local_cursor_agent：做与 execute_tool 相同的校验与建任务，返回 (task_id, task_key, stream_key, active_device_id, required_caps, timeout_seconds)
+    或 (None, error_dict)。
+    """
+    function_name = getattr(tool_call.function, "name", "") or ""
+    arguments = (
+        json.loads(tool_call.function.arguments)
+        if isinstance(getattr(tool_call.function, "arguments", None), str)
+        else (tool_call.function.arguments or {})
+    )
+    if isinstance(arguments, str):
+        try:
+            arguments = json.loads(arguments)
+        except Exception:
+            arguments = {}
+    if not isinstance(arguments, dict):
+        arguments = {}
+
+    conv_key = f"conversation:{user_id}:{conversation_id}"
+    if not redis_client_user or not redis_client_user.exists(conv_key):
+        return (None, {"success": False, "error": "Conversation not found while executing local tool"})
+
+    conv_data = json.loads(redis_client_user.get(conv_key))
+    requested_executor_id = str(arguments.get("executor_id") or "").strip()
+    online_executors = _list_online_local_executors(user_id)
+    required_caps = LOCAL_TOOL_CAPABILITY_REQUIREMENTS.get("local_cursor_agent") or []
+
+    explicit_bound = bool(
+        str(
+            conv_data.get("active_executor_id")
+            or conv_data.get("active_device_id")
+            or conv_data.get("bound_device_id")
+            or ""
+        ).strip()
+    )
+    if not requested_executor_id and not explicit_bound and len(online_executors) > 1:
+        return (
+            None,
+            {
+                "success": False,
+                "error": "Multiple local executors are online. Please specify executor_id for local tool calls.",
+                "requires_executor_id": True,
+            },
+        )
+    if not requested_executor_id and not explicit_bound:
+        default_executor_id = _choose_executor_by_memory(
+            user_id=user_id,
+            online_executors=online_executors,
+            tool_name="local_cursor_agent",
+            required_capabilities=required_caps,
+        )
+    else:
+        default_executor_id = _pick_default_executor_id(conv_data, online_executors)
+    active_device_id = requested_executor_id or default_executor_id
+    if not active_device_id:
+        return (None, {"success": False, "error": "No online local executor available for this user"})
+
+    if not requested_executor_id:
+        try:
+            conv_data["active_executor_id"] = active_device_id
+            redis_client_user.set(conv_key, json.dumps(conv_data))
+        except Exception:
+            pass
+
+    executor_key = f"local_executor:{user_id}:{active_device_id}"
+    if not redis_client_user.exists(executor_key):
+        return (None, {"success": False, "error": f"Local executor is offline for device {active_device_id}"})
+
+    try:
+        executor_data = json.loads(redis_client_user.get(executor_key))
+    except Exception:
+        executor_data = {}
+    executor_state = _executor_online_state(executor_data)
+    if not executor_state.get("online"):
+        return (
+            None,
+            {"success": False, "error": f"Local executor is offline for device {active_device_id}"},
+        )
+    executor_caps = executor_data.get("capabilities") if isinstance(executor_data, dict) else []
+    missing = [c for c in required_caps if c not in (executor_caps or [])]
+    if missing:
+        return (
+            None,
+            {"success": False, "error": f"Local executor {active_device_id} missing capabilities: {missing}"},
+        )
+
+    task_id = uuid.uuid4().hex
+    now = datetime.now().isoformat()
+    task_key = f"local_task:{user_id}:{active_device_id}:{task_id}"
+    queue_key = f"local_task_queue:{user_id}:{active_device_id}"
+    stream_key = f"local_task_stream:{user_id}:{active_device_id}:{task_id}"
+    task_data = {
+        "task_id": task_id,
+        "conversation_id": conversation_id,
+        "user_id": user_id,
+        "device_id": active_device_id,
+        "tool_name": "local_cursor_agent",
+        "arguments": arguments,
+        "status": "pending",
+        "created_at": now,
+        "updated_at": now,
+    }
+    redis_client_user.set(task_key, json.dumps(task_data), ex=LOCAL_TASK_TTL_SECONDS)
+    redis_client_user.rpush(queue_key, task_id)
+    stream_idle = int(arguments.get("stream_idle_timeout_seconds") or 90)
+    stream_idle = max(15, min(stream_idle, 300))
+    max_total = int(arguments.get("timeout_seconds") or 0)
+    max_total = max(0, min(max_total, 7200))  # 0 = no cap
+    return (task_id, task_key, stream_key, active_device_id, required_caps, stream_idle, max_total)
+
+
+async def _stream_local_cursor_agent_poll(
+    user_id: str,
+    conversation_id: str,
+    task_id: str,
+    task_key: str,
+    stream_key: str,
+    active_device_id: str,
+    required_caps: list,
+    stream_idle_timeout_seconds: int,
+    max_total_seconds: int,
+):
+    """轮询 stream 与任务状态，yield stream_chunk；连续无 chunk 超过 stream_idle_timeout_seconds 或总时长超 max_total（>0 时）则结束并等待最终结果。"""
+    poll_interval = 0.4
+    start_time = time.time()
+    last_chunk_time = time.time()
+
+    while True:
+        if is_conversation_cancelled(user_id, conversation_id):
+            if redis_client_user and redis_client_user.exists(task_key):
+                try:
+                    latest = json.loads(redis_client_user.get(task_key))
+                    latest["status"] = "failed"
+                    latest["error"] = "Cancelled by user"
+                    latest["updated_at"] = datetime.now().isoformat()
+                    redis_client_user.set(task_key, json.dumps(latest), ex=LOCAL_TASK_TTL_SECONDS)
+                except Exception:
+                    pass
+            yield {"type": "result", "result": {"success": False, "error": "Cancelled by user"}}
+            return
+
+        had_chunk = False
+        while redis_client_user and redis_client_user.llen(stream_key) > 0:
+            raw = redis_client_user.lpop(stream_key)
+            if raw is not None:
+                chunk = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else str(raw)
+                last_chunk_time = time.time()
+                had_chunk = True
+                yield {"type": "stream_chunk", "chunk": chunk}
+
+        if not redis_client_user or not redis_client_user.exists(task_key):
+            yield {"type": "result", "result": {"success": False, "error": "task disappeared"}}
+            return
+
+        latest = json.loads(redis_client_user.get(task_key))
+        status = latest.get("status")
+        if status == "completed":
+            try:
+                _record_executor_memory_success(
+                    user_id=user_id,
+                    executor_id=active_device_id,
+                    tool_name="local_cursor_agent",
+                    required_capabilities=required_caps,
+                )
+            except Exception:
+                pass
+            yield {"type": "result", "result": latest.get("result") or {"success": True}}
+            return
+        if status == "failed":
+            yield {"type": "result", "result": {"success": False, "error": latest.get("error") or "Local executor task failed"}}
+            return
+
+        now = time.time()
+        if (now - last_chunk_time) >= stream_idle_timeout_seconds:
+            break
+        if max_total_seconds > 0 and (now - start_time) >= max_total_seconds:
+            break
+
+        await asyncio.sleep(poll_interval)
+
+    # 流式空闲或总时长到：再等一段时间拿最终结果
+    wait_result_until = time.time() + 60
+    while time.time() < wait_result_until:
+        if not redis_client_user or not redis_client_user.exists(task_key):
+            yield {"type": "result", "result": {"success": False, "error": "task disappeared"}}
+            return
+        latest = json.loads(redis_client_user.get(task_key))
+        status = latest.get("status")
+        if status == "completed":
+            try:
+                _record_executor_memory_success(
+                    user_id=user_id,
+                    executor_id=active_device_id,
+                    tool_name="local_cursor_agent",
+                    required_capabilities=required_caps,
+                )
+            except Exception:
+                pass
+            yield {"type": "result", "result": latest.get("result") or {"success": True}}
+            return
+        if status == "failed":
+            yield {"type": "result", "result": {"success": False, "error": latest.get("error") or "Local executor task failed"}}
+            return
+        await asyncio.sleep(0.5)
+
+    yield {
+        "type": "result",
+        "result": {
+            "success": True,
+            "note": "Stream ended after idle timeout; final result may still be processing on device.",
+        },
+    }
 
 
 def _list_online_local_executors(user_id: str) -> List[Dict[str, Any]]:
@@ -1728,6 +1949,33 @@ async def local_executor_task_result(
     return {"message": "task result accepted", "task_id": task_id, "status": status}
 
 
+@app.post("/api/local_executor/task_stream")
+async def push_local_executor_task_stream(
+    request: dict,
+    user_id: str = Depends(get_current_user_id),
+    x_flops_device_id: str = Header(None, alias="X-Flops-Device-Id")
+):
+    """本地执行器推送任务流式输出（如 Cursor 逐段 stdout），供 chat SSE 转发给前端"""
+    device_id = (request.get("device_id") or "").strip()
+    task_id = (request.get("task_id") or "").strip()
+    chunk = request.get("chunk")
+    if not device_id or not task_id:
+        raise HTTPException(status_code=400, detail="device_id and task_id are required")
+    if x_flops_device_id and x_flops_device_id != device_id:
+        raise HTTPException(status_code=400, detail="device_id mismatch between header and payload")
+
+    task_key = f"local_task:{user_id}:{device_id}:{task_id}"
+    if not redis_client_user.exists(task_key):
+        raise HTTPException(status_code=404, detail="task not found")
+
+    stream_key = f"local_task_stream:{user_id}:{device_id}:{task_id}"
+    chunk_str = chunk if isinstance(chunk, str) else (json.dumps(chunk) if chunk is not None else "")
+    if chunk_str:
+        redis_client_user.rpush(stream_key, chunk_str)
+        redis_client_user.expire(stream_key, LOCAL_TASK_TTL_SECONDS)
+    return {"message": "chunk accepted", "task_id": task_id}
+
+
 @app.get("/api/local_executor/devices")
 async def list_local_executors(user_id: str = Depends(get_current_user_id)):
     """查看当前用户在线/最近注册的本地执行器"""
@@ -2138,6 +2386,7 @@ async def chat_stream(
                         "如果有多台在线且未绑定对话设备，local_* 工具必须带 executor_id；否则会被系统拒绝并要求重试。",
                         "如果用户问「这台电脑是否支持 Cursor」「是否支持 Cursor」「有没有 Cursor」等：根据 online_executors 中是否有任意执行端的 capabilities 包含 executor.cursor.agent 判断。若包含，回答支持，并说明本系统可通过 local_cursor_agent 在该执行端上运行 Cursor Agent；可列出具备该能力的 device_name/device_id。若不包含，说明当前执行端未安装 Cursor CLI，需在执行端机器上安装 Cursor CLI（cursor 进入 PATH）并保持执行端在线后即可获得该能力。不要回答「Cursor 不是命令行工具、需用 .dmg 安装」等与本系统无关的泛化说法；本系统已集成 Cursor CLI 作为本地执行能力。",
                         "【重要】当任务涉及以下任一时，应直接使用 local_cursor_agent，而不是仅用 local_read_file 读少量文件后由本 Agent 归纳：代码/项目深度分析、架构或工作原理梳理、多文件关联理解、运行机制解析、生成结构化技术报告、复杂编程/开发类任务。把完整需求写成一条清晰的 prompt 传给 local_cursor_agent（可包含 cwd 指定项目目录），让 Cursor 在本地执行分析与输出；不要拆成「先 read_file 几个文件再自己总结」的流程。",
+                        "【只读优先】当用户仅要求「看项目、分析项目、介绍项目、生成技术报告」等只读/分析类需求时：在 local_cursor_agent 的 prompt 中必须明确要求 Cursor「只读不写」——不要创建、修改或删除项目内任何文件；分析结果仅通过对话输出（或明确写「仅输出到对话/回复中，不要写入仓库」）。若任务确实需要 Cursor 先写临时文件（如报告）再展示：在 prompt 中要求 Cursor 在输出/展示完内容后立即删除该文件，不得在项目内留下新文件。",
                         "若 local_cursor_agent 返回「Cancelled by user」或「任务被用户取消」：告知用户「任务被取消。若您未主动点击停止，可能是 Cursor 执行时间较长导致前端超时，请直接重试一次。」并可自动或建议用户重试同一 local_cursor_agent 调用。",
                     ],
                     "local_cursor_agent_usage": "对于「代码理解、架构分析、深度分析、工作原理、多文件推理、生成技术报告、复杂开发」类任务：优先或直接调用 local_cursor_agent，在 prompt 中写明完整分析要求与输出格式（如 Markdown 报告）；避免仅用 local_read_file 读一两份文档后由本 Agent 自行归纳。Cursor Agent 具备代码库级理解与生成能力，应交给它执行此类工作。",
@@ -2364,12 +2613,32 @@ async def chat_stream(
                         })()
                         
                         tool_start_time = time.time()
-                        result = await execute_tool(
-                            tool_call_obj,
-                            tool_domains=tool_domains,
-                            user_id=user_id,
-                            conversation_id=conversation_id,
-                        )
+                        if tool_name == "local_cursor_agent":
+                            created = _create_local_cursor_agent_task(
+                                tool_call_obj, user_id=user_id, conversation_id=conversation_id
+                            )
+                            if created[0] is None:
+                                result = created[1]
+                            else:
+                                task_id, task_key, stream_key, active_device_id, required_caps, stream_idle_sec, max_total_sec = created
+                                result = None
+                                async for event in _stream_local_cursor_agent_poll(
+                                    user_id, conversation_id,
+                                    task_id, task_key, stream_key, active_device_id, required_caps,
+                                    stream_idle_sec, max_total_sec,
+                                ):
+                                    if event.get("type") == "stream_chunk":
+                                        yield f"data: {json.dumps({'type': 'tool_stream', 'tool_name': tool_name, 'chunk': event.get('chunk', '')})}\n\n"
+                                        await asyncio.sleep(0)
+                                    else:
+                                        result = event.get("result")
+                        else:
+                            result = await execute_tool(
+                                tool_call_obj,
+                                tool_domains=tool_domains,
+                                user_id=user_id,
+                                conversation_id=conversation_id,
+                            )
 
                         # 本地执行器上报 double-check 请求后，由云端触发确认流程
                         if (

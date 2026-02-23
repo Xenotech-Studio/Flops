@@ -188,9 +188,29 @@ export default function Chat() {
                           arguments: data.arguments,
                           status: 'running',
                           result: null,
+                          streaming_content: '', // 流式输出累积（如 Cursor Agent）
                         };
                         console.log('[SSE] 添加工具调用到列表:', newToolCall);
                         return [...prev, newToolCall];
+                      });
+                    });
+                  } else if (data.type === 'tool_stream') {
+                    // 工具执行过程中的流式输出（如 local_cursor_agent）
+                    const chunk = typeof data.chunk === 'string' ? data.chunk : '';
+                    if (!chunk) return;
+                    flushSync(() => {
+                      setToolCalls((prev) => {
+                        const updated = [...prev];
+                        for (let i = updated.length - 1; i >= 0; i--) {
+                          if (updated[i].tool_name === (data.tool_name || 'local_cursor_agent') && updated[i].status === 'running') {
+                            updated[i] = {
+                              ...updated[i],
+                              streaming_content: (updated[i].streaming_content || '') + chunk,
+                            };
+                            break;
+                          }
+                        }
+                        return updated;
                       });
                     });
                   } else if (data.type === 'tool_result') {
@@ -509,6 +529,12 @@ export default function Chat() {
                               }
                             })()}
                           </code>
+                        </div>
+                      )}
+                      {toolCall.streaming_content && (
+                        <div className="tool-streaming-result">
+                          <span className="tool-label">输出:</span>
+                          <pre className="tool-streaming-pre">{toolCall.streaming_content}</pre>
                         </div>
                       )}
                       {toolCall.result && toolCall.status === 'completed' && (

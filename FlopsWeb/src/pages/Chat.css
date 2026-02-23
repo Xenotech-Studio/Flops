@@ -354,10 +354,18 @@
 }
 
 .tool-arguments,
-.tool-result {
+.tool-result,
+.tool-streaming-result {
   margin-top: 0.75rem;
   padding-top: 0.75rem;
   border-top: 1px solid #e5e7eb;
+}
+
+.tool-streaming-pre {
+  white-space: pre-wrap;
+  word-wrap: break-word;
+  max-height: 320px;
+  overflow-y: auto;
 }
 
 .tool-label {
