@@ -39,7 +39,7 @@ export LITELLM_MODEL=openrouter/openai/gpt-4o-mini
 
 确保 Redis 服务运行在 `localhost:6379`，使用：
 - db=7: 存储用户数据和对话数据
-- db=19: 存储业务数据
+- db=21: 存储业务数据（云盘/文件等，与 server.py 中 redis_client 一致）
 
 ### WebApp
 
