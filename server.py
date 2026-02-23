@@ -1,4 +1,4 @@
-from fastapi import FastAPI, HTTPException, UploadFile, File, Form, Path, Header, Depends
+from fastapi import FastAPI, HTTPException, UploadFile, File, Form, Path, Header, Depends, Request
 from fastapi.responses import PlainTextResponse, StreamingResponse
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from fastapi.middleware.cors import CORSMiddleware
@@ -31,7 +31,7 @@ from tools.navigation import (
     open_tool_packages_handler,
     close_tool_packages_handler,
 )
-from tools.general.tools import get_current_time_handler, get_moon_phase_handler
+from tools.general.tools import get_current_time_handler, get_moon_phase_handler, get_weather_handler
 from tools.flowtask.tools import get_tasks_handler
 
 # 配置日志
@@ -267,14 +267,74 @@ def init_tool_registry():
         },
         get_tasks_handler
     )
-    
+
+    # 天气查询：覆盖 Open-Meteo 能力（当前、历史、预报；按日/按小时；可指定变量）
+    register_tool(
+        "/tools/general",
+        "get_weather",
+        {
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "查询天气（Open-Meteo 全能力）。位置：可指定 city 或 latitude/longitude，都不指定则按当前请求公网 IP 定位。时间：不填 start_date/end_date 时仅返回当前天气；填写 start_date 与 end_date（YYYY-MM-DD）时返回该区间的历史或预报（纯过去用历史 API，含今天/未来用预报 API）。可同时要日聚合(daily)、逐小时(hourly)，变量可用 daily_variables/hourly_variables 指定或使用默认（温度、降水、天气现象等）。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "city": {
+                            "type": "string",
+                            "description": "城市名（可选），如「北京」「Shanghai」。与经纬度二选一；都不提供则按 IP 定位。",
+                        },
+                        "latitude": {
+                            "type": "number",
+                            "description": "纬度（可选），与 longitude 一起使用。",
+                        },
+                        "longitude": {
+                            "type": "number",
+                            "description": "经度（可选），与 latitude 一起使用。",
+                        },
+                        "start_date": {
+                            "type": "string",
+                            "description": "区间开始日期，YYYY-MM-DD。与 end_date 同时提供时返回该区间天气（历史或预报），否则仅返回当前天气。",
+                        },
+                        "end_date": {
+                            "type": "string",
+                            "description": "区间结束日期，YYYY-MM-DD。与 start_date 同时使用。",
+                        },
+                        "include_current": {
+                            "type": "boolean",
+                            "description": "在请求了 start_date/end_date 时，是否同时包含当前时刻天气。默认 false。",
+                        },
+                        "daily": {
+                            "type": "boolean",
+                            "description": "区间数据是否包含日聚合（日最高/最低/平均温、降水等）。有区间时默认 true。",
+                        },
+                        "hourly": {
+                            "type": "boolean",
+                            "description": "区间数据是否包含逐小时数据。有区间时默认 false（数据量较大）。",
+                        },
+                        "daily_variables": {
+                            "type": "string",
+                            "description": "日变量列表，逗号分隔，如 temperature_2m_max,temperature_2m_min,precipitation_sum。不填则用默认（温度、降水、天气码）。",
+                        },
+                        "hourly_variables": {
+                            "type": "string",
+                            "description": "小时变量列表，逗号分隔，如 temperature_2m,precipitation,weather_code。不填则用默认。",
+                        },
+                    },
+                    "required": [],
+                },
+            },
+        },
+        get_weather_handler,
+    )
+
     # 新系统：不再注册 exit_tool_package / enter_tool_package
 
 # 初始化工具注册表
 init_tool_registry()
 
 
-async def execute_tool(tool_call, *, tool_domains: list, user_id: str, conversation_id: str):
+async def execute_tool(tool_call, *, tool_domains: list, user_id: str, conversation_id: str, client_ip: Optional[str] = None):
     """
     执行工具调用（异步版本，避免阻塞事件循环）
     
@@ -515,6 +575,34 @@ async def execute_tool(tool_call, *, tool_domains: list, user_id: str, conversat
                 else:
                     year = month = day = None
                 result = await handler(year, month, day)
+            elif function_name == "get_weather":
+                if isinstance(arguments, dict):
+                    city = arguments.get("city")
+                    latitude = arguments.get("latitude")
+                    longitude = arguments.get("longitude")
+                    start_date = arguments.get("start_date")
+                    end_date = arguments.get("end_date")
+                    include_current = arguments.get("include_current")
+                    daily = arguments.get("daily")
+                    hourly = arguments.get("hourly")
+                    daily_variables = arguments.get("daily_variables")
+                    hourly_variables = arguments.get("hourly_variables")
+                else:
+                    city = latitude = longitude = start_date = end_date = None
+                    include_current = daily = hourly = daily_variables = hourly_variables = None
+                result = await handler(
+                    city=city,
+                    latitude=latitude,
+                    longitude=longitude,
+                    client_ip=client_ip,
+                    start_date=start_date,
+                    end_date=end_date,
+                    include_current=include_current,
+                    daily=daily,
+                    hourly=hourly,
+                    daily_variables=daily_variables,
+                    hourly_variables=hourly_variables,
+                )
             elif function_name == "get_tasks":
                 # FlowTask 工具需要 user_id 和 access_token
                 access_token = get_user_access_token(user_id)
@@ -2183,16 +2271,28 @@ async def submit_sensitive_review_decision(
     }
 
 
+def _get_client_ip_from_request(req: Request) -> Optional[str]:
+    """从请求中解析客户端 IP（用于天气等按 IP 定位）。优先 X-Forwarded-For，否则 request.client.host。"""
+    forwarded = req.headers.get("x-forwarded-for") if req else None
+    if forwarded:
+        return forwarded.split(",")[0].strip() or None
+    if req and req.client:
+        return req.client.host
+    return None
+
+
 @app.post("/api/conversations/{conversation_id}/chat")
 async def chat_stream(
     conversation_id: str,
     request: dict,
+    http_request: Request,
     user_id: str = Depends(get_current_user_id),
     x_flops_device_id: str = Header(None, alias="X-Flops-Device-Id")
 ):
     """流式对话接口（SSE），支持工具调用"""
     request_id = uuid.uuid4().hex[:8]
     request_start_time = time.time()
+    client_ip = _get_client_ip_from_request(http_request)
     logger.info(f"[{request_id}] {get_time_offset(request_start_time)} ========== 收到聊天请求 ==========")
     logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 用户ID: {user_id}, 对话ID: {conversation_id}")
     
@@ -2677,6 +2777,7 @@ async def chat_stream(
                                 tool_domains=tool_domains,
                                 user_id=user_id,
                                 conversation_id=conversation_id,
+                                client_ip=client_ip,
                             )
 
                         # 本地执行器上报 double-check 请求后，由云端触发确认流程
@@ -2771,6 +2872,7 @@ async def chat_stream(
                                         tool_domains=tool_domains,
                                         user_id=user_id,
                                         conversation_id=conversation_id,
+                                        client_ip=client_ip,
                                     )
                                     if isinstance(result, dict) and result.get("requires_double_check"):
                                         result = {
@@ -2806,6 +2908,7 @@ async def chat_stream(
                                     tool_domains=tool_domains,
                                     user_id=user_id,
                                     conversation_id=conversation_id,
+                                    client_ip=client_ip,
                                 )
                                 if isinstance(result, dict) and result.get("requires_double_check"):
                                     result = {

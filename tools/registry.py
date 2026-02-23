@@ -21,7 +21,7 @@ DOMAIN_INFO = {
     },
     "/tools/general": {
         "name": "通用工具包",
-        "description": "包含时间查询等通用工具。",
+        "description": "包含时间查询、天气查询等通用工具。天气覆盖 Open-Meteo 全能力：当前天气、历史区间与预报、按日/按小时、可指定变量；位置支持城市、经纬度或公网 IP 定位。",
     },
     "/tools/astro": {
         "name": "天文工具包",
