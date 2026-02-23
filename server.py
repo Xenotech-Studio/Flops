@@ -31,7 +31,7 @@ from tools.navigation import (
     open_tool_packages_handler,
     close_tool_packages_handler,
 )
-from tools.general.tools import get_current_time_handler, get_moon_phase_handler, get_weather_handler
+from tools.general.tools import get_current_time_handler, get_moon_phase_handler, get_weather_handler, get_lunar_calendar_handler
 from tools.flowtask.tools import get_tasks_handler
 
 # 配置日志
@@ -328,6 +328,54 @@ def init_tool_registry():
         get_weather_handler,
     )
 
+    # 农历（阴历）日历：公历与农历互转、某年春节/端午/中秋等公历日期（需 pip install zhdate）
+    register_tool(
+        "/tools/general",
+        "get_lunar_calendar",
+        {
+            "type": "function",
+            "function": {
+                "name": "get_lunar_calendar",
+                "description": "查询农历（阴历）日历：公历与农历互转、某年春节/端午/中秋等节日的公历日期。支持约1900–2100年。三种用法任选其一：① solar_date（公历 YYYY-MM-DD）→ 得到农历日期及是否节日；② lunar_year + lunar_month + lunar_day（农历年月日，闰月可设 leap_month=true）→ 得到公历日期；③ festival + festival_year（如春节、端午、中秋、元宵、七夕、重阳 + 年份）→ 得到该年该节日的公历日期。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "solar_date": {
+                            "type": "string",
+                            "description": "公历日期 YYYY-MM-DD。传入则返回该日对应的农历日期及是否为常见节日。",
+                        },
+                        "lunar_year": {
+                            "type": "integer",
+                            "description": "农历年。与 lunar_month、lunar_day 一起使用，得到对应公历日期。",
+                        },
+                        "lunar_month": {
+                            "type": "integer",
+                            "description": "农历月（1–12）。与 lunar_year、lunar_day 一起使用。",
+                        },
+                        "lunar_day": {
+                            "type": "integer",
+                            "description": "农历日。与 lunar_year、lunar_month 一起使用。",
+                        },
+                        "leap_month": {
+                            "type": "boolean",
+                            "description": "是否为闰月。仅在与农历年月日一起使用时有效。",
+                        },
+                        "festival": {
+                            "type": "string",
+                            "description": "农历节日名：春节、元宵/元宵节、端午/端午节、七夕/七夕节、中秋/中秋节、重阳/重阳节。与 festival_year 一起使用，得到该年该节日的公历日期。",
+                        },
+                        "festival_year": {
+                            "type": "integer",
+                            "description": "农历年份。与 festival 一起使用，如查询「2026年春节是几号」则 festival=春节、festival_year=2026。",
+                        },
+                    },
+                    "required": [],
+                },
+            },
+        },
+        get_lunar_calendar_handler,
+    )
+
     # 新系统：不再注册 exit_tool_package / enter_tool_package
 
 # 初始化工具注册表
@@ -602,6 +650,26 @@ async def execute_tool(tool_call, *, tool_domains: list, user_id: str, conversat
                     hourly=hourly,
                     daily_variables=daily_variables,
                     hourly_variables=hourly_variables,
+                )
+            elif function_name == "get_lunar_calendar":
+                if isinstance(arguments, dict):
+                    solar_date = arguments.get("solar_date")
+                    lunar_year = arguments.get("lunar_year")
+                    lunar_month = arguments.get("lunar_month")
+                    lunar_day = arguments.get("lunar_day")
+                    leap_month = arguments.get("leap_month")
+                    festival = arguments.get("festival")
+                    festival_year = arguments.get("festival_year")
+                else:
+                    solar_date = lunar_year = lunar_month = lunar_day = leap_month = festival = festival_year = None
+                result = await handler(
+                    solar_date=solar_date,
+                    lunar_year=lunar_year,
+                    lunar_month=lunar_month,
+                    lunar_day=lunar_day,
+                    leap_month=leap_month,
+                    festival=festival,
+                    festival_year=festival_year,
                 )
             elif function_name == "get_tasks":
                 # FlowTask 工具需要 user_id 和 access_token

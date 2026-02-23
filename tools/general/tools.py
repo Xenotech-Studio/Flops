@@ -10,6 +10,29 @@ from typing import Optional, Tuple
 
 from tools.utils import truncate_tool_output
 
+# 农历库（可选依赖）：pip install zhdate
+try:
+    from zhdate import ZhDate
+    _ZHDATE_AVAILABLE = True
+except ImportError:
+    ZhDate = None  # type: ignore
+    _ZHDATE_AVAILABLE = False
+
+# 常见农历节日：名称 -> (农历月, 农历日)
+LUNAR_FESTIVALS = {
+    "春节": (1, 1),
+    "元宵": (1, 15),
+    "元宵节": (1, 15),
+    "端午": (5, 5),
+    "端午节": (5, 5),
+    "七夕": (7, 7),
+    "七夕节": (7, 7),
+    "中秋": (8, 15),
+    "中秋节": (8, 15),
+    "重阳": (9, 9),
+    "重阳节": (9, 9),
+}
+
 # 内网/本地 IP 不用于公网定位
 def _is_private_or_local_ip(ip: Optional[str]) -> bool:
     if not ip or not isinstance(ip, str):
@@ -291,6 +314,134 @@ async def get_moon_phase_handler(year: int, month: int, day: int):
         "message": f"{moon_phase_info['phase_emoji']} {moon_phase_info['date']} 的月相是: {moon_phase_info['phase_name']} (月相百分比: {moon_phase_info['phase_percent']}%)"
     }
     return truncate_tool_output(result)
+
+
+def _lunar_festival_on_date(lunar_month: int, lunar_day: int) -> Optional[str]:
+    """农历月日对应的节日名（若有）。"""
+    for name, (m, d) in LUNAR_FESTIVALS.items():
+        if (m, d) == (lunar_month, lunar_day):
+            return name
+    return None
+
+
+async def get_lunar_calendar_handler(
+    solar_date: Optional[str] = None,
+    lunar_year: Optional[int] = None,
+    lunar_month: Optional[int] = None,
+    lunar_day: Optional[int] = None,
+    leap_month: Optional[bool] = None,
+    festival: Optional[str] = None,
+    festival_year: Optional[int] = None,
+):
+    """
+    农历（阴历）日历查询：公历与农历互转、某年春节/端午/中秋等节日的公历日期。
+    依赖 zhdate（pip install zhdate），支持约 1900–2100 年。
+    """
+    if not _ZHDATE_AVAILABLE:
+        return truncate_tool_output({
+            "success": False,
+            "error": "未安装农历库 zhdate。请在运行环境中执行: pip install zhdate",
+        })
+
+    # 1) 某年某农历节日的公历日期（如「2026年春节是几号」）
+    if festival and festival_year is not None:
+        key = festival.strip()
+        if key not in LUNAR_FESTIVALS:
+            keys = "、".join(sorted(set(k for k in LUNAR_FESTIVALS.keys() if len(k) <= 3)))
+            return truncate_tool_output({
+                "success": False,
+                "error": f"不支持的节日名称「{festival}」。支持: {keys}",
+            })
+        try:
+            y = int(festival_year)
+            m, d = LUNAR_FESTIVALS[key]
+            z = ZhDate(y, m, d)
+            g = z.to_datetime().date()
+            name_cn = z.chinese()
+            return truncate_tool_output({
+                "success": True,
+                "result": {
+                    "festival": key,
+                    "festival_year_lunar": y,
+                    "solar_date": g.isoformat(),
+                    "lunar_display": name_cn,
+                },
+                "message": f"{y}年{key}是公历 {g.isoformat()}（{name_cn}）",
+            })
+        except (ValueError, TypeError) as e:
+            return truncate_tool_output({
+                "success": False,
+                "error": f"日期无效或超出支持范围（约1900–2100）: {e}",
+            })
+
+    # 2) 公历 -> 农历（如「今天农历几号」「2025-01-29 是农历几号」）
+    if solar_date:
+        try:
+            parts = solar_date.strip().split("-")
+            if len(parts) != 3:
+                raise ValueError("solar_date 格式应为 YYYY-MM-DD")
+            y, m, d = int(parts[0]), int(parts[1]), int(parts[2])
+            g = date(y, m, d)
+            z = ZhDate.from_datetime(dt.combine(g, dt.min.time()))
+            lunar_m, lunar_d = z.lunar_month, z.lunar_day
+            is_leap = getattr(z, "leap_month", False)
+            name_cn = z.chinese()
+            fest = _lunar_festival_on_date(lunar_m, lunar_d)
+            out = {
+                "solar_date": g.isoformat(),
+                "lunar_year": z.lunar_year,
+                "lunar_month": lunar_m,
+                "lunar_day": lunar_d,
+                "leap_month": is_leap,
+                "lunar_display": name_cn,
+            }
+            if fest:
+                out["festival"] = fest
+            msg = f"{g.isoformat()} 对应农历 {name_cn}"
+            if fest:
+                msg += f"（{fest}）"
+            return truncate_tool_output({"success": True, "result": out, "message": msg})
+        except (ValueError, TypeError) as e:
+            return truncate_tool_output({
+                "success": False,
+                "error": f"公历日期无效或超出支持范围: {e}",
+            })
+
+    # 3) 农历 -> 公历（如「农历2025正月初一公历是几号」）
+    if lunar_year is not None and lunar_month is not None and lunar_day is not None:
+        try:
+            y = int(lunar_year)
+            m = int(lunar_month)
+            d = int(lunar_day)
+            leap = bool(leap_month) if leap_month is not None else False
+            z = ZhDate(y, m, d, leap_month=leap)
+            g = z.to_datetime().date()
+            name_cn = z.chinese()
+            fest = _lunar_festival_on_date(m, d)
+            out = {
+                "lunar_year": y,
+                "lunar_month": m,
+                "lunar_day": d,
+                "leap_month": leap,
+                "solar_date": g.isoformat(),
+                "lunar_display": name_cn,
+            }
+            if fest:
+                out["festival"] = fest
+            msg = f"农历 {name_cn} 对应公历 {g.isoformat()}"
+            if fest:
+                msg += f"（{fest}）"
+            return truncate_tool_output({"success": True, "result": out, "message": msg})
+        except (ValueError, TypeError) as e:
+            return truncate_tool_output({
+                "success": False,
+                "error": f"农历日期无效或超出支持范围（约1900–2100）: {e}",
+            })
+
+    return truncate_tool_output({
+        "success": False,
+        "error": "请提供：solar_date（公历 YYYY-MM-DD）、或 lunar_year+lunar_month+lunar_day（农历年月日）、或 festival+festival_year（如春节+2026）。",
+    })
 
 
 def _resolve_location(
