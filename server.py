@@ -1090,7 +1090,7 @@ LOCAL_EXECUTOR_TOOLS = [
                     "executor_id": {"type": "string", "description": "可选。目标执行端ID（device_id）。不填则使用当前会话绑定的设备。"},
                     "prompt": {"type": "string", "description": "发给 Cursor Agent 的任务描述，例如：Fix the bug in src/utils.py that causes None when input is empty."},
                     "cwd": {"type": "string", "description": "可选。工作目录，必须为相对 workspace_root 的相对路径（如 FlowSeries/Flops）。online_executors 中有 workspace_root；若用户只说项目名（如 Flops），先用 local_list_files 在 workspace_root 下查找实际子路径再传此参数，勿猜测绝对路径。"},
-                    "stream_idle_timeout_seconds": {"type": "integer", "description": "可选。流式输出时，若连续超过该秒数无新 chunk 则结束，默认 90。无需设很长。"},
+                    "stream_idle_timeout_seconds": {"type": "integer", "description": "可选。流式输出时，若连续超过该秒数无新 chunk 则结束，默认 180（长报告可能段落间隔较长）。"},
                     "timeout_seconds": {"type": "integer", "description": "可选。总时长上限秒数，0 表示不限制，默认 0。结束以 stream_idle_timeout_seconds 为主。"},
                     "model": {"type": "string", "description": "可选。Cursor 使用的模型，如 auto（自动选模型）、claude-4、gpt-5 等。不填则用 Cursor 默认；建议填 auto。"}
                 },
@@ -1226,8 +1226,8 @@ def _create_local_cursor_agent_task(
     }
     redis_client_user.set(task_key, json.dumps(task_data), ex=LOCAL_TASK_TTL_SECONDS)
     redis_client_user.rpush(queue_key, task_id)
-    stream_idle = int(arguments.get("stream_idle_timeout_seconds") or 90)
-    stream_idle = max(15, min(stream_idle, 300))
+    stream_idle = int(arguments.get("stream_idle_timeout_seconds") or 180)
+    stream_idle = max(30, min(stream_idle, 600))
     max_total = int(arguments.get("timeout_seconds") or 0)
     max_total = max(0, min(max_total, 7200))  # 0 = no cap
     return (task_id, task_key, stream_key, active_device_id, required_caps, stream_idle, max_total)
@@ -1244,10 +1244,10 @@ async def _stream_local_cursor_agent_poll(
     stream_idle_timeout_seconds: int,
     max_total_seconds: int,
 ):
-    """轮询 stream 与任务状态，yield stream_chunk；连续无 chunk 超过 stream_idle_timeout_seconds 或总时长超 max_total（>0 时）则结束并等待最终结果。"""
-    poll_interval = 0.4
+    """消费 stream：用 Redis BLPOP 阻塞等待新 chunk，有数据立刻 yield，实现近实时；连续无 chunk 超过 stream_idle_timeout_seconds 或总时长超 max_total（>0 时）则结束并等待最终结果。"""
     start_time = time.time()
     last_chunk_time = time.time()
+    blpop_timeout = 1  # 秒：等待新 chunk 时最多阻塞多久，以便定期检查取消/任务状态
 
     while True:
         if is_conversation_cancelled(user_id, conversation_id):
@@ -1263,14 +1263,16 @@ async def _stream_local_cursor_agent_poll(
             yield {"type": "result", "result": {"success": False, "error": "Cancelled by user"}}
             return
 
-        had_chunk = False
+        # 排空当前已有 chunk，合并为一次发送，避免服务器攒多段只发多频小包
+        accumulated = []
         while redis_client_user and redis_client_user.llen(stream_key) > 0:
             raw = redis_client_user.lpop(stream_key)
             if raw is not None:
-                chunk = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else str(raw)
-                last_chunk_time = time.time()
-                had_chunk = True
-                yield {"type": "stream_chunk", "chunk": chunk}
+                decoded = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else str(raw)
+                accumulated.append(decoded)
+        if accumulated:
+            last_chunk_time = time.time()
+            yield {"type": "stream_chunk", "chunk": "".join(accumulated)}
 
         if not redis_client_user or not redis_client_user.exists(task_key):
             yield {"type": "result", "result": {"success": False, "error": "task disappeared"}}
@@ -1279,6 +1281,14 @@ async def _stream_local_cursor_agent_poll(
         latest = json.loads(redis_client_user.get(task_key))
         status = latest.get("status")
         if status == "completed":
+            # 设备已标记完成，先排空 stream 并一次性发完积攒内容，再返回 result
+            acc = []
+            while redis_client_user and redis_client_user.llen(stream_key) > 0:
+                raw = redis_client_user.lpop(stream_key)
+                if raw is not None:
+                    acc.append(raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else str(raw))
+            if acc:
+                yield {"type": "stream_chunk", "chunk": "".join(acc)}
             try:
                 _record_executor_memory_success(
                     user_id=user_id,
@@ -1300,17 +1310,44 @@ async def _stream_local_cursor_agent_poll(
         if max_total_seconds > 0 and (now - start_time) >= max_total_seconds:
             break
 
-        await asyncio.sleep(poll_interval)
+        # 用 BLPOP 阻塞等待新 chunk；取到后把当前队列里积攒的一并排空，合并成一次发送
+        result = await asyncio.to_thread(
+            redis_client_user.blpop, stream_key, blpop_timeout
+        ) if redis_client_user else None
+        if result is not None:
+            _key, raw = result
+            combined = [raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else str(raw)]
+            while redis_client_user and redis_client_user.llen(stream_key) > 0:
+                r = redis_client_user.lpop(stream_key)
+                if r is not None:
+                    combined.append(r.decode("utf-8") if isinstance(r, (bytes, bytearray)) else str(r))
+            last_chunk_time = time.time()
+            yield {"type": "stream_chunk", "chunk": "".join(combined)}
 
-    # 流式空闲或总时长到：再等一段时间拿最终结果
-    wait_result_until = time.time() + 60
+    # 流式空闲或总时长到：继续排空 stream（可能有延迟到达的 chunk），并等待任务完成，最多 120s
+    wait_result_until = time.time() + 120
     while time.time() < wait_result_until:
+        # 排空 stream，合并为一次发送
+        acc2 = []
+        while redis_client_user and redis_client_user.llen(stream_key) > 0:
+            raw = redis_client_user.lpop(stream_key)
+            if raw is not None:
+                acc2.append(raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else str(raw))
+        if acc2:
+            yield {"type": "stream_chunk", "chunk": "".join(acc2)}
         if not redis_client_user or not redis_client_user.exists(task_key):
             yield {"type": "result", "result": {"success": False, "error": "task disappeared"}}
             return
         latest = json.loads(redis_client_user.get(task_key))
         status = latest.get("status")
         if status == "completed":
+            acc3 = []
+            while redis_client_user and redis_client_user.llen(stream_key) > 0:
+                raw = redis_client_user.lpop(stream_key)
+                if raw is not None:
+                    acc3.append(raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else str(raw))
+            if acc3:
+                yield {"type": "stream_chunk", "chunk": "".join(acc3)}
             try:
                 _record_executor_memory_success(
                     user_id=user_id,
@@ -1331,7 +1368,7 @@ async def _stream_local_cursor_agent_poll(
         "type": "result",
         "result": {
             "success": True,
-            "note": "Stream ended after idle timeout; final result may still be processing on device.",
+            "note": "Stream ended after idle timeout; output may be truncated. Suggest user retry for full report.",
         },
     }
 
@@ -2388,6 +2425,8 @@ async def chat_stream(
                         "【重要】当任务涉及以下任一时，应直接使用 local_cursor_agent，而不是仅用 local_read_file 读少量文件后由本 Agent 归纳：代码/项目深度分析、架构或工作原理梳理、多文件关联理解、运行机制解析、生成结构化技术报告、复杂编程/开发类任务。把完整需求写成一条清晰的 prompt 传给 local_cursor_agent（可包含 cwd 指定项目目录），让 Cursor 在本地执行分析与输出；不要拆成「先 read_file 几个文件再自己总结」的流程。",
                         "【只读优先】当用户仅要求「看项目、分析项目、介绍项目、生成技术报告」等只读/分析类需求时：在 local_cursor_agent 的 prompt 中必须明确要求 Cursor「只读不写」——不要创建、修改或删除项目内任何文件；分析结果仅通过对话输出（或明确写「仅输出到对话/回复中，不要写入仓库」）。若任务确实需要 Cursor 先写临时文件（如报告）再展示：在 prompt 中要求 Cursor 在输出/展示完内容后立即删除该文件，不得在项目内留下新文件。",
                         "若 local_cursor_agent 返回「Cancelled by user」或「任务被用户取消」：告知用户「任务被取消。若您未主动点击停止，可能是 Cursor 执行时间较长导致前端超时，请直接重试一次。」并可自动或建议用户重试同一 local_cursor_agent 调用。",
+                        "若 local_cursor_agent 返回的 result 中含有 note 或提示「idle timeout」「truncated」「输出可能被截断」：说明流式因长时间无新输出而结束，Cursor 可能尚未说完。应告知用户「当前输出可能不完整，建议重试一次以获取完整报告」；不要将已有部分当作完整结论总结。",
+                        "【不重复 Cursor 输出】local_cursor_agent 执行完成后，用户聊天界面里已经会展示 Cursor 的完整输出（在工具气泡的「回答」区域）。因此本 Agent 不需要再复述、总结或大段引用 Cursor 说了什么；只需简短收尾即可，例如「如上，Cursor 的输出已在上方，你可以直接阅读。」「输出已在上方，请自阅。」「有需要再问我。」避免把 Cursor 的长篇内容再讲一遍。",
                     ],
                     "local_cursor_agent_usage": "对于「代码理解、架构分析、深度分析、工作原理、多文件推理、生成技术报告、复杂开发」类任务：优先或直接调用 local_cursor_agent，在 prompt 中写明完整分析要求与输出格式（如 Markdown 报告）；避免仅用 local_read_file 读一两份文档后由本 Agent 自行归纳。Cursor Agent 具备代码库级理解与生成能力，应交给它执行此类工作。",
                     "local_cursor_agent_cwd_rule": "local_cursor_agent 的 cwd 必须为相对 workspace_root 的路径（如 FlowSeries/Flops）。若用户只说项目名（如「Flops」），必须先 local_list_files(path=workspace_root, max_depth=1 或 2) 找到该名称对应的相对路径再传 cwd，勿猜测为「项目名」或绝对路径，否则会报路径不存在。",

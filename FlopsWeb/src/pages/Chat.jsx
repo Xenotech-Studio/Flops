@@ -203,10 +203,12 @@ export default function Chat() {
                         const updated = [...prev];
                         for (let i = updated.length - 1; i >= 0; i--) {
                           if (updated[i].tool_name === (data.tool_name || 'local_cursor_agent') && updated[i].status === 'running') {
-                            updated[i] = {
-                              ...updated[i],
-                              streaming_content: (updated[i].streaming_content || '') + chunk,
-                            };
+                            const cur = updated[i].streaming_content || '';
+                            let next;
+                            if (chunk.startsWith(cur)) next = chunk;
+                            else if (cur.endsWith(chunk) || chunk === cur) next = cur;
+                            else next = cur + chunk;
+                            updated[i] = { ...updated[i], streaming_content: next };
                             break;
                           }
                         }
