@@ -6,6 +6,23 @@ import './Devices.css';
 const API_BASE = '/api';
 const REFRESH_INTERVAL_MS = 3000;
 
+/** 执行端 capability 与友好名称、是否视为「Cursor 支持」 */
+const CAPABILITY_LABELS = {
+  'executor.command.exec': { label: '执行命令', cursorRelated: false },
+  'executor.files.list': { label: '列出文件', cursorRelated: false },
+  'executor.files.read': { label: '读取文件', cursorRelated: false },
+  'executor.project.run_summary': { label: '项目运行摘要', cursorRelated: false },
+  'executor.cursor.agent': { label: 'Cursor Agent', cursorRelated: true },
+};
+
+function getCapabilityLabel(cap) {
+  return CAPABILITY_LABELS[cap]?.label ?? cap;
+}
+
+function isCursorCapability(cap) {
+  return CAPABILITY_LABELS[cap]?.cursorRelated === true;
+}
+
 function formatTime(raw) {
   if (!raw) return '-';
   const date = new Date(raw);
@@ -115,12 +132,30 @@ export default function Devices() {
                 <div className="device-meta">device_id: {device.device_id || '-'}</div>
                 <div className="device-meta">workspace_root: {device.workspace_root || '-'}</div>
                 <div className="device-meta">last_heartbeat_at: {formatTime(device.last_heartbeat_at)}</div>
-                <div className="device-meta">stale_seconds: {device.stale_seconds ?? '-'}</div>
-                <div className="device-meta">ttl_seconds: {device.ttl_seconds ?? '-'}</div>
-                <div className="device-meta">
-                  capabilities: {Array.isArray(device.capabilities) && device.capabilities.length > 0
-                    ? device.capabilities.join(', ')
-                    : '-'}
+                <div className="device-capabilities-section">
+                  <div className="device-capabilities-title">
+                    {device.online ? '本机上报的能力（可被调用的本地工具）' : '上次上报的能力'}
+                  </div>
+                  {Array.isArray(device.capabilities) && device.capabilities.length > 0 ? (
+                    <div className="device-capabilities-list">
+                      {device.capabilities.map((cap) => (
+                        <span
+                          key={cap}
+                          className={`device-capability-chip ${isCursorCapability(cap) ? 'is-cursor' : ''}`}
+                          title={cap}
+                        >
+                          {getCapabilityLabel(cap)}
+                        </span>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="device-meta">无</div>
+                  )}
+                </div>
+                <div className="device-cursor-status">
+                  {Array.isArray(device.capabilities) && device.capabilities.includes('executor.cursor.agent')
+                    ? '✅ 支持 Cursor Agent（可使用 local_cursor_agent 工具）'
+                    : '❌ 不支持 Cursor Agent（需在本机安装 Cursor CLI 并保持执行端在线）'}
                 </div>
               </div>
             ))

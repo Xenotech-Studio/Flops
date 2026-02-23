@@ -180,3 +180,5 @@ local_settings.py
 
 nginx.conf
 start.sh
+
+*yarn.lock

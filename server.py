@@ -414,7 +414,8 @@ async def execute_tool(tool_call, *, tool_domains: list, user_id: str, conversat
         redis_client_user.set(task_key, json.dumps(task_data), ex=LOCAL_TASK_TTL_SECONDS)
         redis_client_user.rpush(queue_key, task_id)
 
-        timeout_seconds = 75
+        # Cursor 任务通常需 1–5 分钟，其余本地任务 75s 足够
+        timeout_seconds = 300 if function_name == "local_cursor_agent" else 75
         poll_interval = 0.4
         waited = 0.0
         while waited < timeout_seconds:
@@ -425,7 +426,10 @@ async def execute_tool(tool_call, *, tool_domains: list, user_id: str, conversat
                     latest["error"] = "Cancelled by user"
                     latest["updated_at"] = datetime.now().isoformat()
                     redis_client_user.set(task_key, json.dumps(latest), ex=LOCAL_TASK_TTL_SECONDS)
-                return {"success": False, "error": "Cancelled by user"}
+                return {
+                    "success": False,
+                    "error": "Cancelled by user. If you did not click Stop, the task may have run too long; suggest the user to try again (local_cursor_agent can take 1–5 minutes).",
+                }
             if not redis_client_user.exists(task_key):
                 break
             latest = json.loads(redis_client_user.get(task_key))
@@ -1072,6 +1076,24 @@ LOCAL_EXECUTOR_TOOLS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "local_cursor_agent",
+            "description": "在本地执行端上运行 Cursor CLI Agent，完成代码级/项目级任务。适用场景：项目或代码深度分析、架构/工作原理梳理、多文件关联理解、生成结构化技术报告、修 bug、按说明改代码等。应优先用本工具完成上述复杂任务，而非仅用 local_read_file 读少量文件后自行归纳。仅当执行端上报 executor.cursor.agent 时可用。cwd 必须为相对 workspace_root 的路径（如 FlowSeries/Flops），勿传绝对路径；不确定项目路径时先用 local_list_files 确认再调用。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "executor_id": {"type": "string", "description": "可选。目标执行端ID（device_id）。不填则使用当前会话绑定的设备。"},
+                    "prompt": {"type": "string", "description": "发给 Cursor Agent 的任务描述，例如：Fix the bug in src/utils.py that causes None when input is empty."},
+                    "cwd": {"type": "string", "description": "可选。工作目录，必须为相对 workspace_root 的相对路径（如 FlowSeries/Flops）。online_executors 中有 workspace_root；若用户只说项目名（如 Flops），先用 local_list_files 在 workspace_root 下查找实际子路径再传此参数，勿猜测绝对路径。"},
+                    "timeout_seconds": {"type": "integer", "description": "可选。超时秒数，默认300，最大1800。"},
+                    "model": {"type": "string", "description": "可选。Cursor 使用的模型，如 auto（自动选模型）、claude-4、gpt-5 等。不填则用 Cursor 默认；建议填 auto。"}
+                },
+                "required": ["prompt"]
+            }
+        }
+    },
 ]
 
 # 每个本地工具所需能力（由执行端上报 capabilities）
@@ -1080,6 +1102,7 @@ LOCAL_TOOL_CAPABILITY_REQUIREMENTS = {
     "local_list_files": ["executor.files.list"],
     "local_read_file": ["executor.files.read"],
     "local_detect_run_summary": ["executor.project.run_summary"],
+    "local_cursor_agent": ["executor.cursor.agent"],
 }
 
 
@@ -2106,12 +2129,19 @@ async def chat_stream(
                         "executer": "同 executor（用户可能拼写为 executer）",
                         "device_id": "执行端ID（也可称 executor_id）",
                         "executor_id": "同 device_id；用于 local_* 工具定向到某台执行端",
+                        "executor.cursor.agent": "执行端已安装 Cursor CLI（cursor 在 PATH），可通过 local_cursor_agent 工具在该端运行 Cursor Agent 完成代码级任务。本系统「支持 Cursor」即指有在线执行端具备此能力。",
                     },
                     "answering_rules": [
+                        "【优先】当用户说「帮我看下这个项目」「分析/介绍这个项目」「这个项目是做什么的」等且仅给项目名（如 Flops）时：① 先根据 online_executors 的 workspace_root 用 local_list_files 列出根目录或一层子目录，确认项目实际相对路径（如 FlowSeries/Flops）；② 再调用 local_cursor_agent，cwd 传该相对路径（勿传绝对路径），prompt 写明分析要求与输出格式。不要盲目传 cwd 为 /workspace_root/项目名（项目可能在子目录下）。",
                         "如果用户问“有哪些 executor/executer 在线”，直接读取 online_executors 列表回答；不需要调用任何工具。",
                         "如果 online_executors 为空，直接回答“当前没有在线执行端”。",
                         "如果有多台在线且未绑定对话设备，local_* 工具必须带 executor_id；否则会被系统拒绝并要求重试。",
+                        "如果用户问「这台电脑是否支持 Cursor」「是否支持 Cursor」「有没有 Cursor」等：根据 online_executors 中是否有任意执行端的 capabilities 包含 executor.cursor.agent 判断。若包含，回答支持，并说明本系统可通过 local_cursor_agent 在该执行端上运行 Cursor Agent；可列出具备该能力的 device_name/device_id。若不包含，说明当前执行端未安装 Cursor CLI，需在执行端机器上安装 Cursor CLI（cursor 进入 PATH）并保持执行端在线后即可获得该能力。不要回答「Cursor 不是命令行工具、需用 .dmg 安装」等与本系统无关的泛化说法；本系统已集成 Cursor CLI 作为本地执行能力。",
+                        "【重要】当任务涉及以下任一时，应直接使用 local_cursor_agent，而不是仅用 local_read_file 读少量文件后由本 Agent 归纳：代码/项目深度分析、架构或工作原理梳理、多文件关联理解、运行机制解析、生成结构化技术报告、复杂编程/开发类任务。把完整需求写成一条清晰的 prompt 传给 local_cursor_agent（可包含 cwd 指定项目目录），让 Cursor 在本地执行分析与输出；不要拆成「先 read_file 几个文件再自己总结」的流程。",
+                        "若 local_cursor_agent 返回「Cancelled by user」或「任务被用户取消」：告知用户「任务被取消。若您未主动点击停止，可能是 Cursor 执行时间较长导致前端超时，请直接重试一次。」并可自动或建议用户重试同一 local_cursor_agent 调用。",
                     ],
+                    "local_cursor_agent_usage": "对于「代码理解、架构分析、深度分析、工作原理、多文件推理、生成技术报告、复杂开发」类任务：优先或直接调用 local_cursor_agent，在 prompt 中写明完整分析要求与输出格式（如 Markdown 报告）；避免仅用 local_read_file 读一两份文档后由本 Agent 自行归纳。Cursor Agent 具备代码库级理解与生成能力，应交给它执行此类工作。",
+                    "local_cursor_agent_cwd_rule": "local_cursor_agent 的 cwd 必须为相对 workspace_root 的路径（如 FlowSeries/Flops）。若用户只说项目名（如「Flops」），必须先 local_list_files(path=workspace_root, max_depth=1 或 2) 找到该名称对应的相对路径再传 cwd，勿猜测为「项目名」或绝对路径，否则会报路径不存在。",
                     "notes": "要使用某工具包下的工具，请先调用 open_tool_packages(package_paths=[...]) 打开；工具包可并列使用，除非显式 close_tool_packages 关闭。",
                 }
                 tool_context_msg = {
