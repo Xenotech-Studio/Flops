@@ -33,6 +33,7 @@ from tools.navigation import (
 )
 from tools.general.tools import get_current_time_handler, get_moon_phase_handler, get_weather_handler, get_lunar_calendar_handler
 from tools.flowtask.tools import get_tasks_handler
+from tools.web_search import web_search_handler, multi_web_search_handler, goal_reading_handler
 
 # 配置日志
 logging.basicConfig(
@@ -376,6 +377,94 @@ def init_tool_registry():
         get_lunar_calendar_handler,
     )
 
+    # 单条网络搜索：固定百度 + Playwright 无头（与 multi_web_search 一致，避免无 X 服务器报错）
+    register_tool(
+        "/tools/web_search",
+        "web_search",
+        {
+            "type": "function",
+            "function": {
+                "name": "web_search",
+                "description": "在网络上搜索信息：输入搜索关键词，返回结构化结果列表（title/url/desc）。内部使用百度、Playwright 无头模式。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {
+                            "type": "string",
+                            "description": "搜索关键词或短语，例如「AI Skill 是什么」「Python 3.13 新特性」。",
+                        },
+                        "num_pages": {"type": "integer", "description": "抓取页数（1～5），默认 1。"},
+                        "top_n": {"type": "integer", "description": "抽取结果条数（1～50），默认 10。"},
+                    },
+                    "required": ["query"],
+                },
+            },
+        },
+        web_search_handler,
+    )
+
+    # 默认搜索工具：固定百度 + Playwright 无头，不向模型暴露引擎/浏览器/headless 选项
+    register_tool(
+        "/tools/web_search",
+        "multi_web_search",
+        {
+            "type": "function",
+            "function": {
+                "name": "multi_web_search",
+                "description": "搜索工具：传入一条或多条查询，并行搜索后返回结构化结果列表（每项 title、url、desc）。内部使用百度、Playwright 无头模式。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "queries": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "搜索关键词列表。可只传一条或多条并行。例如 [\"Agent Skills\"] 或 [\"大模型 Skills\", \"Agent Skills 技术\"]。",
+                        },
+                        "num_pages": {"type": "integer", "description": "每条查询抓取页数（1～5），默认 1。"},
+                        "top_n": {"type": "integer", "description": "合并后保留的结构化条数（1～50），默认 10。"},
+                    },
+                    "required": ["queries"],
+                },
+            },
+        },
+        multi_web_search_handler,
+    )
+
+    # 并行有目标阅读：固定 Playwright 无头，不向模型暴露抓取方式/headless 选项
+    register_tool(
+        "/tools/web_reading",
+        "goal_reading",
+        {
+            "type": "function",
+            "function": {
+                "name": "goal_reading",
+                "description": "并行有目标阅读：对一组网页链接先抓取页面，再并行用 LLM 做理解与总结。输入通常来自 multi_web_search 的 results；产出每页概括与要点（有用性、来源类型、可靠性、回答要点、原文引用）。内部使用 Playwright 无头模式。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "items": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "url": {"type": "string", "description": "网页 URL"},
+                                    "title": {"type": "string", "description": "可选，标题"},
+                                },
+                            },
+                            "description": "待阅读的条目列表，每项含 url（必填），可选 title。",
+                        },
+                        "goal": {
+                            "type": "string",
+                            "description": "阅读目标，例如「为用户讲解清楚 Agent Skills 概念」或「总结该页与查询的关联要点」。",
+                        },
+                    },
+                    "required": ["items", "goal"],
+                },
+            },
+        },
+        goal_reading_handler,
+    )
+
     # 新系统：不再注册 exit_tool_package / enter_tool_package
 
 # 初始化工具注册表
@@ -709,6 +798,14 @@ async def execute_tool(tool_call, *, tool_domains: list, user_id: str, conversat
                     )
                 else:
                     result = await handler(user_id=user_id, access_token=access_token)
+            elif function_name in ("multi_web_search", "goal_reading"):
+                # 搜索/阅读工具：注入用户配置（API Key、模型），与 agent 回答问题时一致
+                api_key = LITELLM_OPENROUTER_API_KEY
+                model = get_user_selected_model(user_id)
+                if isinstance(arguments, dict):
+                    result = await handler(**{**arguments, "api_key": api_key, "model": model})
+                else:
+                    result = await handler(arguments)
             else:
                 # 其他工具直接调用 handler，传递 arguments
                 if isinstance(arguments, dict):

@@ -6,7 +6,8 @@
 /tools/flowtask - FlowTask 工具包
 /tools/general - 通用工具包（时间等）
 /tools/astro - 天文工具包（月相等）
-/tools/search - 信息检索工具包（未来扩展）
+/tools/web_search - 网络搜索工具包
+/tools/web_reading - 有目标阅读工具包
 """
 
 # 工具包元信息（用于给 Agent 展示目录结构）
@@ -27,9 +28,13 @@ DOMAIN_INFO = {
         "name": "天文工具包",
         "description": "包含月相等天文相关工具。",
     },
-    "/tools/search": {
-        "name": "信息检索工具包",
-        "description": "提供网络搜索、文档检索等信息检索功能（未来扩展）。",
+    "/tools/web_search": {
+        "name": "网络搜索工具包",
+        "description": "提供网络搜索：单条/并行多查询，返回结构化结果列表（title/url/desc）。",
+    },
+    "/tools/web_reading": {
+        "name": "有目标阅读工具包",
+        "description": "对网页链接按阅读目标抓取并 LLM 概括。默认 HTTP 爬虫（不依赖本地浏览器），可选浏览器自动化。",
     },
 }
 

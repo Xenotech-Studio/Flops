@@ -1,0 +1,7 @@
+# 网络搜索（tools/web_search）与有目标阅读（tools/web_reading）依赖
+# 安装: pip install -r requirements-search.txt
+# 然后: playwright install chromium
+playwright>=1.40.0
+beautifulsoup4>=4.12.0
+httpx>=0.27.0
+trafilatura>=1.6.0
