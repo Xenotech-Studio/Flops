@@ -738,7 +738,6 @@ async def execute_tool(tool_call, *, tool_domains: list, user_id: str, conversat
 try:
     import config as _config  # type: ignore
     LITELLM_OPENROUTER_API_KEY = getattr(_config, "LITELLM_OPENROUTER_API_KEY", os.getenv("LITELLM_OPENROUTER_API_KEY", ""))
-    LITELLM_MODEL = getattr(_config, "LITELLM_MODEL", os.getenv("LITELLM_MODEL", "openrouter/qwen/qwen-plus"))
 
     # LLM 调用落盘日志：只读 config.py，不读环境变量（debug 用）
     FLOPS_DEBUG_LLM_LOGS = bool(getattr(_config, "FLOPS_DEBUG_LLM_LOGS", False))
@@ -750,23 +749,78 @@ try:
 except ImportError:
     # 如果 config.py 不存在，使用环境变量作为后备
     LITELLM_OPENROUTER_API_KEY = os.getenv("LITELLM_OPENROUTER_API_KEY", "")
-    LITELLM_MODEL = os.getenv("LITELLM_MODEL", "openrouter/qwen/qwen-plus")
 
 # 可用模型列表直接在主文件维护（key=显示名称, value=模型ID）
 AVAILABLE_LITELLM_MODEL_MAP = {
+    # --- 付费模型 ---
     "Qwen Plus": "openrouter/qwen/qwen-plus",
     "Qwen Max Thinking": "openrouter/qwen/qwen3-max-thinking",
     "Qwen Coder Next": "openrouter/qwen/qwen3-coder-next",
     "Claude Sonnet 4.5": "openrouter/anthropic/claude-sonnet-4.5",
+    "Claude 3.5 Haiku": "openrouter/anthropic/claude-3.5-haiku",
     "GPT-5.2 Chat": "openrouter/openai/gpt-5.2-chat",
     "GPT-5.2 Codex": "openrouter/openai/gpt-5.2-codex",
+    "GPT-4o Mini": "openrouter/openai/gpt-4o-mini",
     "Kimi K2.5": "openrouter/moonshotai/kimi-k2.5",
     "GLM 5": "openrouter/z-ai/glm-5",
     "DeepSeek V3.2": "openrouter/deepseek/deepseek-v3.2",
     "Gemini 3 Flash Preview": "openrouter/google/gemini-3-flash-preview",
+    "Gemini 2.0 Flash": "openrouter/google/gemini-2.0-flash-001",
     "Mistral Large 3": "openrouter/mistralai/mistral-large-2512",
+    "Mistral Small 3.1": "openrouter/mistralai/mistral-small-3.1-24b-instruct",
+    # --- 免费模型（OpenRouter $0/M）---
     "OpenRouter Free": "openrouter/free",
+    "DeepSeek R1": "openrouter/deepseek/deepseek-r1-0528",
+    "Llama 3.3 70B": "openrouter/meta-llama/llama-3.3-70b-instruct",
+    "Gemma 3 27B": "openrouter/google/gemma-3-27b",
+    "GLM 4.5 Air": "openrouter/z-ai/glm-4.5-air",
+    "Step 3.5 Flash": "openrouter/stepfun/step-3.5-flash",
+    "Trinity Large": "openrouter/arcee-ai/trinity-large-preview",
 }
+
+# 模型价格参考（仅供参考，实际价格以供应商实时为准）。
+# value: 0 = 免费；dict = 按量计费，input/output 为美元/百万 tokens（$/M）
+MODEL_PRICE_REFERENCE = {
+    # 免费模型（0 = 免费）
+    "openrouter/free": 0,
+    "openrouter/deepseek/deepseek-r1-0528": 0,
+    "openrouter/meta-llama/llama-3.3-70b-instruct": 0,
+    "openrouter/google/gemma-3-27b": 0,
+    "openrouter/z-ai/glm-4.5-air": 0,
+    "openrouter/stepfun/step-3.5-flash": 0,
+    "openrouter/arcee-ai/trinity-large-preview": 0,
+    # 按量计费（$/M input, $/M output，来自 OpenRouter 公开报价，仅供参考）
+    "openrouter/qwen/qwen-plus": {"input": 0.40, "output": 1.20},
+    "openrouter/qwen/qwen3-max-thinking": {"input": 1.00, "output": 4.00},
+    "openrouter/qwen/qwen3-coder-next": {"input": 0.60, "output": 1.80},
+    "openrouter/anthropic/claude-sonnet-4.5": {"input": 3.00, "output": 15.00},
+    "openrouter/anthropic/claude-3.5-haiku": {"input": 0.80, "output": 4.00},
+    "openrouter/openai/gpt-5.2-chat": {"input": 1.25, "output": 10.00},
+    "openrouter/openai/gpt-5.2-codex": {"input": 1.25, "output": 10.00},
+    "openrouter/openai/gpt-4o-mini": {"input": 0.15, "output": 0.60},
+    "openrouter/moonshotai/kimi-k2.5": {"input": 0.60, "output": 2.40},
+    "openrouter/z-ai/glm-5": {"input": 0.50, "output": 1.50},
+    "openrouter/deepseek/deepseek-v3.2": {"input": 0.26, "output": 0.38},
+    "openrouter/google/gemini-3-flash-preview": {"input": 0.50, "output": 3.00},
+    "openrouter/google/gemini-2.0-flash-001": {"input": 0.50, "output": 3.00},
+    "openrouter/mistralai/mistral-large-2512": {"input": 1.00, "output": 5.00},
+    "openrouter/mistralai/mistral-small-3.1-24b-instruct": {"input": 0.10, "output": 0.32},
+}
+
+# Model allowlist：未设置过个人 allowlist 的用户使用此默认勾选集合（可直接在代码中修改）
+DEFAULT_MODEL_ALLOWLIST_IDS = [
+    "openrouter/qwen/qwen-plus",
+    "openrouter/openai/gpt-4o-mini",
+    "openrouter/anthropic/claude-3.5-haiku",
+    "openrouter/free",
+    "openrouter/deepseek/deepseek-r1-0528",
+    "openrouter/meta-llama/llama-3.3-70b-instruct",
+]
+
+# 服务端默认模型（用户未选择时、API 的 default_model 等），与默认 allowlist 首项一致
+LITELLM_MODEL = DEFAULT_MODEL_ALLOWLIST_IDS[0]
+
+_allowlist_ids = DEFAULT_MODEL_ALLOWLIST_IDS.copy()
 
 
 def _normalize_available_models(raw_models, fallback_model: str):
@@ -791,6 +845,15 @@ def _normalize_available_models(raw_models, fallback_model: str):
 
 AVAILABLE_LITELLM_MODELS = _normalize_available_models(list(AVAILABLE_LITELLM_MODEL_MAP.values()), LITELLM_MODEL)
 MODEL_ID_TO_LABEL = {model_id: label for label, model_id in AVAILABLE_LITELLM_MODEL_MAP.items()}
+
+# 仅 allowlist 内的模型参与下拉与选择（Model allowlist）
+ENABLED_LITELLM_MODEL_MAP = {
+    label: mid for label, mid in AVAILABLE_LITELLM_MODEL_MAP.items() if mid in _allowlist_ids
+}
+_fallback_enabled = (
+    LITELLM_MODEL if LITELLM_MODEL in _allowlist_ids else (_allowlist_ids[0] if _allowlist_ids else LITELLM_MODEL)
+)
+ENABLED_LITELLM_MODELS = _normalize_available_models(list(ENABLED_LITELLM_MODEL_MAP.values()), _fallback_enabled)
 
 # uvicorn server:app --host 0.0.0.0 --port 8300 --reload
 
@@ -876,26 +939,86 @@ def _get_model_pref_key(user_id: str) -> str:
     return f"user_model_pref:{user_id}"
 
 
-def get_user_selected_model(user_id: str) -> str:
-    default_model = AVAILABLE_LITELLM_MODELS[0]
+def _get_user_allowlist_key(user_id: str) -> str:
+    return f"user_model_allowlist:{user_id}"
+
+
+def get_user_allowlist(user_id: str) -> list:
+    """返回当前用户的 allowlist（模型 ID 列表）。未设置过则使用 DEFAULT_MODEL_ALLOWLIST_IDS。"""
+    default_ids = DEFAULT_MODEL_ALLOWLIST_IDS.copy()
     if not redis_client_user:
-        return LITELLM_MODEL if LITELLM_MODEL in AVAILABLE_LITELLM_MODELS else default_model
+        return default_ids
+    key = _get_user_allowlist_key(user_id)
+    if not redis_client_user.exists(key):
+        return default_ids
+    raw = redis_client_user.get(key)
+    if not raw:
+        return default_ids
+    try:
+        ids = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
+    except Exception:
+        return default_ids
+    if not isinstance(ids, list) or len(ids) == 0:
+        return default_ids
+    # 只保留在全量 catalog 中的 ID
+    valid = [str(x).strip() for x in ids if str(x).strip() in AVAILABLE_LITELLM_MODEL_MAP.values()]
+    return valid if valid else default_ids
+
+
+def set_user_allowlist(user_id: str, model_ids: list) -> list:
+    """设置当前用户的 allowlist。model_ids 须为全量 catalog 中的 ID。返回保存后的列表。"""
+    if not redis_client_user:
+        raise HTTPException(status_code=500, detail="Redis user client not ready")
+    valid_ids = list(AVAILABLE_LITELLM_MODEL_MAP.values())
+    ids = [str(x).strip() for x in (model_ids or []) if str(x).strip() in valid_ids]
+    if not ids:
+        raise HTTPException(status_code=400, detail="allowlist must contain at least one model id from the catalog")
+    key = _get_user_allowlist_key(user_id)
+    redis_client_user.set(key, json.dumps(ids).encode("utf-8"))
+    return ids
+
+
+def _get_enabled_models_for_user(user_id: str) -> tuple:
+    """返回 (enabled_map, enabled_list)。enabled_map 为 label->id，enabled_list 为 id 列表。"""
+    allowlist_ids = get_user_allowlist(user_id)
+    enabled_map = {
+        label: mid for label, mid in AVAILABLE_LITELLM_MODEL_MAP.items() if mid in allowlist_ids
+    }
+    fallback = (
+        LITELLM_MODEL if LITELLM_MODEL in allowlist_ids else (allowlist_ids[0] if allowlist_ids else LITELLM_MODEL)
+    )
+    enabled_list = _normalize_available_models(list(enabled_map.values()), fallback)
+    return enabled_map, enabled_list
+
+
+def get_user_selected_model(user_id: str) -> str:
+    """返回当前用户所选模型；必须在该用户 allowlist 内，否则回退到默认。"""
+    _, enabled_list = _get_enabled_models_for_user(user_id)
+    default_model = enabled_list[0] if enabled_list else LITELLM_MODEL
+    if not redis_client_user:
+        return LITELLM_MODEL if LITELLM_MODEL in enabled_list else default_model
 
     key = _get_model_pref_key(user_id)
     if redis_client_user.exists(key):
         value = redis_client_user.get(key)
         value = value.decode("utf-8") if isinstance(value, bytes) else str(value)
         value = value.strip()
-        if value in AVAILABLE_LITELLM_MODELS:
+        if value in enabled_list:
             return value
-    return LITELLM_MODEL if LITELLM_MODEL in AVAILABLE_LITELLM_MODELS else default_model
+    return LITELLM_MODEL if LITELLM_MODEL in enabled_list else default_model
 
 
 def get_model_config_payload(user_id: str) -> dict:
+    """返回模型配置；available_models 为该用户 allowlist 内的模型；含 all_models 与 allowlist_ids 供前端打勾。"""
+    enabled_map, enabled_list = _get_enabled_models_for_user(user_id)
+    allowlist_ids = get_user_allowlist(user_id)
     selected = get_user_selected_model(user_id)
     selected_label = MODEL_ID_TO_LABEL.get(selected, selected)
     return {
-        "available_models": AVAILABLE_LITELLM_MODEL_MAP,
+        "available_models": enabled_map,
+        "all_models": AVAILABLE_LITELLM_MODEL_MAP,
+        "allowlist_ids": allowlist_ids,
+        "model_price_reference": MODEL_PRICE_REFERENCE,
         "selected_model": selected,
         "selected_model_label": selected_label,
         "default_model": LITELLM_MODEL,
@@ -903,11 +1026,12 @@ def get_model_config_payload(user_id: str) -> dict:
 
 
 def set_user_selected_model(user_id: str, model_name: str) -> str:
+    _, enabled_list = _get_enabled_models_for_user(user_id)
     model = (model_name or "").strip()
     if not model:
         raise HTTPException(status_code=400, detail="model is required")
-    if model not in AVAILABLE_LITELLM_MODELS:
-        raise HTTPException(status_code=400, detail=f"model '{model}' is not in available_models")
+    if model not in enabled_list:
+        raise HTTPException(status_code=400, detail=f"model '{model}' is not in your allowlist")
     if not redis_client_user:
         raise HTTPException(status_code=500, detail="Redis user client not ready")
 
@@ -1958,6 +2082,19 @@ async def set_model_config(request: dict, user_id: str = Depends(get_current_use
     payload["message"] = f"Model updated to {selected}"
     return payload
 
+
+@app.post("/api/models/allowlist")
+async def set_model_allowlist(request: dict, user_id: str = Depends(get_current_user_id)):
+    """设置当前用户的模型 allowlist（打勾列表）。body: {"model_ids": ["id1", "id2", ...]}"""
+    model_ids = request.get("model_ids")
+    if not isinstance(model_ids, list):
+        raise HTTPException(status_code=400, detail="model_ids must be a list of model ids")
+    ids = set_user_allowlist(user_id, model_ids)
+    payload = get_model_config_payload(user_id)
+    payload["message"] = f"Allowlist updated ({len(ids)} models)"
+    return payload
+
+
 # -------------------- Chatbot APIs --------------------
 # Redis 结构说明（对话相关，使用 redis_client_user，db=7）：
 # - 键：conversation:{user_id}:{conversation_id} -> JSON 对话对象
@@ -2458,7 +2595,7 @@ async def chat_stream(
                 yield f"data: {json.dumps({'content': '', 'error': error_msg, 'done': True})}\n\n"
                 return
             
-            # 按照 DEVNOTE 的架构实现工具调用循环
+            # 工具调用循环（见 README How the system works）
             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 开始工具调用循环，最大步数: {MAX_STEPS}")
             
             for step in range(MAX_STEPS):
