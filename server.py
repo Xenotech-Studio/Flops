@@ -2556,18 +2556,29 @@ async def chat_stream(
     redis_client_user.set(key, json.dumps(conversation))
     
     # 准备发送给 LLM 的消息
-    # 将 metadata 中的时间戳信息整合到 content 中，让 LLM 能够看到
+    # 用户消息的 metadata（发送时间等）通过紧挨在其前的 system 消息传递，不写入用户 content，避免模型误判、前端误展示
+    def _format_message_metadata(meta: dict) -> str:
+        parts = []
+        if meta.get("timestamp"):
+            parts.append(f"sent_at={meta['timestamp']}")
+        if meta.get("device_id"):
+            parts.append(f"device_id={meta['device_id']}")
+        for k, v in meta.items():
+            if k in ("timestamp", "device_id") or v is None:
+                continue
+            parts.append(f"{k}={v}")
+        return "; ".join(parts) if parts else ""
+
     llm_messages = []
     for msg in messages:
         if msg.get("role") == "user" and "metadata" in msg:
-            # 用户消息：将时间戳信息添加到 content 中
-            timestamp = msg["metadata"].get("timestamp", "")
-            if timestamp:
-                # 在消息内容前添加时间信息（以注释形式，不影响原消息）
-                enhanced_content = f"[当前时间: {timestamp}]\n\n{msg['content']}"
-                llm_messages.append({"role": msg["role"], "content": enhanced_content})
-            else:
-                llm_messages.append({"role": msg["role"], "content": msg["content"]})
+            meta_str = _format_message_metadata(msg["metadata"])
+            if meta_str:
+                llm_messages.append({
+                    "role": "system",
+                    "content": f"Message metadata (not user speech): {meta_str}",
+                })
+            llm_messages.append({"role": msg["role"], "content": msg["content"]})
         else:
             # 其他消息（assistant, tool）直接使用原格式
             llm_messages.append({"role": msg["role"], "content": msg["content"]})
