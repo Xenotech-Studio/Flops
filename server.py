@@ -2769,6 +2769,7 @@ async def chat_stream(
                 tool_message_content = ""
                 tool_calls = None
                 final_choice = None
+                stream_finish_reason = None  # 流式最后一个 chunk 的 finish_reason，用于判断是否可跳过「检查工具」的非流式调用
                 
                 # 实时流式输出文本内容
                 chunk_count = 0
@@ -2777,6 +2778,10 @@ async def chat_stream(
                         if hasattr(chunk, 'choices') and chunk.choices:
                             choice = chunk.choices[0]
                             delta = choice.delta if hasattr(choice, 'delta') else None
+                            
+                            # 记录 finish_reason（最后一个 chunk 通常带 stop/tool_calls 等）
+                            if getattr(choice, 'finish_reason', None):
+                                stream_finish_reason = choice.finish_reason
                             
                             # 保存完整的choice对象（最后一个chunk可能包含完整信息）
                             if hasattr(choice, 'message') and choice.message:
@@ -2817,7 +2822,13 @@ async def chat_stream(
                         tool_calls = [message.function_call]
                         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 从流式响应中获取到旧格式的工具调用")
                 
-                # 如果流式响应中没有工具调用信息，进行一次非流式调用以获取完整信息
+                # 如果流式响应中没有工具调用信息，且流式已明确 finish_reason='stop'，说明是纯文本结束，无需再发起非流式确认
+                if tool_calls is None and stream_finish_reason == "stop":
+                    logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 流式已返回 finish_reason=stop，确认为纯文本响应，跳过非流式检查")
+                    assistant_message = tool_message_content
+                    break
+                
+                # 如果流式响应中没有工具调用信息且无明确 stop，进行一次非流式调用以获取完整信息
                 # 注意：这可能会重复调用API，但为了获取完整的工具调用信息是必要的
                 # 如果流式响应已经包含了工具调用信息，则跳过这一步
                 if tool_calls is None:
