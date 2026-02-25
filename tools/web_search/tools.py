@@ -109,7 +109,7 @@ async def multi_web_search_handler(
 
 async def goal_reading_handler(
     items: list[dict[str, Any]],
-    goal: str,
+    goal: str = "",
     api_key: str | None = None,
     model: str | None = None,
     *,
@@ -122,9 +122,7 @@ async def goal_reading_handler(
     """
     if not items or not isinstance(items, list):
         return {"success": False, "error": "items 不能为空，且需为列表"}
-    if not goal or not str(goal).strip():
-        return {"success": False, "error": "goal 不能为空"}
-    goal = str(goal).strip()
+    goal = (goal and str(goal).strip()) or "概括该页主要内容与要点"
     # 对模型隐藏：默认 Playwright、headless；测试/内部可传参覆盖
     use_browser_val = use_browser if use_browser is not None else True
     headless_val = headless if headless is not None else True

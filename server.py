@@ -374,14 +374,14 @@ def init_tool_registry():
             "type": "function",
             "function": {
                 "name": "web_search",
-                "description": "网络搜索：可传入一条或多条搜索句，会并行执行搜索并汇总出最相关的 n 个结果（每项含 title、url、desc）。结果条数 n 由你自行决定，默认 5。重要：搜索结果中的 title 和 desc 仅供了解每条条目大致是什么，不应作为最终信息源；请自行对选中链接调用 goal_reading 展开阅读以获取详情，再基于阅读结果作答。",
+                "description": "使用搜索引擎获取与查询相关的一系列链接。支持并行多查询：queries 为数组，可传多条搜索句（如 [\"A\", \"B\", \"C\"]），一次调用并行执行后合并去重、取最相关 n 条，多角度/多关键词时尽量一次传多条而非多次单条调用。仅产出链接列表，不获取页面正文。重要：不可只调用本工具即结束，须对结果做后续操作（如 read_pages）；结果中的 title、desc 不能作为事实依据，要得出可靠结论必须用 read_pages 阅读页面后再作答。",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "queries": {
                             "type": "array",
                             "items": {"type": "string"},
-                            "description": "搜索句列表。一条即单次搜索，多条则并行搜索后合并去重、按相关性取前 n 条。",
+                            "description": "参数名必须为 queries（复数）。搜索句数组：单条传 [\"搜索词\"]，多条传 [\"词1\", \"词2\", ...] 会并行执行后合并去重、按相关性取前 n 条。多角度查证时优先传多条。",
                         },
                         "num_pages": {"type": "integer", "description": "每条查询抓取页数（1～5），默认 1。"},
                         "top_n": {"type": "integer", "description": "汇总后保留的最相关结果数量（1～50），默认 5。可根据问题需要自行决定。"},
@@ -393,15 +393,15 @@ def init_tool_registry():
         multi_web_search_handler,
     )
 
-    # 并行有目标阅读：与网络搜索同一工具包，固定 Playwright 无头，不向模型暴露抓取方式/headless 选项
+    # 读页面：对指定 URL 抓取并理解，与 web_search 同包；goal 可选
     register_tool(
         "/tools/web_search",
-        "goal_reading",
+        "read_pages",
         {
             "type": "function",
             "function": {
-                "name": "goal_reading",
-                "description": "展开阅读链接以获取详情：对一组网页链接抓取页面并用 LLM 理解与总结。输入来自 web_search 的 results（用 url 选定要读的链接）。产出为每页的概括与要点（回答要点、原文引用等），应作为最终信息源在回答中引用并注明来源。搜索仅提供条目概览，详情须通过本工具阅读获得。",
+                "name": "read_pages",
+                "description": "读取网页内容：传入 items（数组，每项 {url, title?}）对每个 URL 抓取并概括。与 web_search 区别：本工具取回页面正文。建议传入 goal：说明你需要阅读工具帮你重点查找什么（如用户问题的要点），便于提取相关信息；不传则概括该页要点。",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -414,14 +414,14 @@ def init_tool_registry():
                                     "title": {"type": "string", "description": "可选，标题"},
                                 },
                             },
-                            "description": "待阅读的条目列表，每项含 url（必填），可选 title。",
+                            "description": "参数名必须为 items（数组）。待读取的网页列表，每项含 url（必填）、可选 title；单页时传 items: [{\"url\": \"https://...\"}]。",
                         },
                         "goal": {
                             "type": "string",
-                            "description": "阅读目标，例如「为用户讲解清楚 Agent Skills 概念」或「总结该页与查询的关联要点」。",
+                            "description": "建议传入。你需要阅读工具帮你重点查找哪些事情（如与用户问题相关的要点），便于从页面中提取有用信息；不传则概括该页主要内容。",
                         },
                     },
-                    "required": ["items", "goal"],
+                    "required": ["items"],
                 },
             },
         },
@@ -763,12 +763,25 @@ async def execute_tool(tool_call, *, tool_domains: list, user_id: str, conversat
                     )
                 else:
                     result = await handler(user_id=user_id, access_token=access_token)
-            elif function_name in ("web_search", "goal_reading"):
+            elif function_name in ("web_search", "read_pages"):
                 # 搜索/阅读工具：注入用户配置（API Key、模型），与 agent 回答问题时一致
                 api_key = LITELLM_OPENROUTER_API_KEY
                 model = get_user_selected_model(user_id)
                 if isinstance(arguments, dict):
-                    result = await handler(**{**arguments, "api_key": api_key, "model": model})
+                    args = dict(arguments)
+                    # web_search：兼容 LLM 传 query（单条）而非 queries（列表）
+                    if function_name == "web_search" and "queries" not in args and "query" in args:
+                        q = args.pop("query", None)
+                        if q is not None:
+                            args["queries"] = [q] if isinstance(q, str) else (q if isinstance(q, list) else [str(q)])
+                    # read_pages：兼容 LLM 传 url（单条）而非 items（列表）
+                    if function_name == "read_pages" and "items" not in args and "url" in args:
+                        u = args.pop("url", None)
+                        t = args.pop("title", None)
+                        if u is not None:
+                            args["items"] = [{"url": str(u), **({"title": t} if t is not None else {})}
+                            ]
+                    result = await handler(**{**args, "api_key": api_key, "model": model})
                 else:
                     result = await handler(arguments)
             else:
