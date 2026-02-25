@@ -385,7 +385,7 @@ def init_tool_registry():
             "type": "function",
             "function": {
                 "name": "web_search",
-                "description": "网络搜索：可传入一条或多条搜索句，会并行执行搜索并汇总出最相关的 n 个结果（每项含 title、url、desc）。结果条数 n 由你自行决定，默认 5。注意：返回的 title/desc 仅用于了解各链接大致内容、便于挑选链接做进一步阅读，不可作为可靠信源；要引用请对选中链接使用 goal_reading 后再引用。",
+                "description": "网络搜索：可传入一条或多条搜索句，会并行执行搜索并汇总出最相关的 n 个结果（每项含 title、url、desc）。结果条数 n 由你自行决定，默认 5。重要：搜索结果中的 title 和 desc 仅供了解每条条目大致是什么，不应作为最终信息源；请自行对选中链接调用 goal_reading 展开阅读以获取详情，再基于阅读结果作答。",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -412,7 +412,7 @@ def init_tool_registry():
             "type": "function",
             "function": {
                 "name": "goal_reading",
-                "description": "并行有目标阅读：对一组网页链接先抓取页面，再并行用 LLM 做理解与总结。输入通常来自 web_search 的 results（用其 url 与可选 title 选定要读的链接）；产出每页概括与要点（有用性、来源类型、可靠性、回答要点、原文引用），可作为可靠信源在最终回答中引用并注明来源。内部使用 Playwright 无头模式。",
+                "description": "展开阅读链接以获取详情：对一组网页链接抓取页面并用 LLM 理解与总结。输入来自 web_search 的 results（用 url 选定要读的链接）。产出为每页的概括与要点（回答要点、原文引用等），应作为最终信息源在回答中引用并注明来源。搜索仅提供条目概览，详情须通过本工具阅读获得。",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -2573,13 +2573,15 @@ async def chat_stream(
     logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 用户ID: {user_id}, 对话ID: {conversation_id}")
     
     message = request.get("message", "").strip()
+    regenerate = request.get("regenerate") is True
     request_device_id = (request.get("device_id") or "").strip()
     active_device_id = request_device_id or (x_flops_device_id or "").strip()
-    if not message:
+    if not regenerate and not message:
         logger.warning(f"[{request_id}] {get_time_offset(request_start_time)} 消息为空，返回400错误")
         raise HTTPException(status_code=400, detail="Message is required")
     
-    logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 用户消息: {message[:100]}{'...' if len(message) > 100 else ''}")
+    if not regenerate:
+        logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 用户消息: {message[:100]}{'...' if len(message) > 100 else ''}")
     
     # 获取对话
     key = f"conversation:{user_id}:{conversation_id}"
@@ -2595,36 +2597,75 @@ async def chat_stream(
     messages = conversation.get("messages", [])
     logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 当前对话已有 {len(messages)} 条消息")
     
-    # 获取当前时间戳
-    current_timestamp = datetime.now().isoformat()
-    
-    # 添加用户消息（包含时间戳 metadata）
-    user_message = {
-        "role": "user",
-        "content": message,
-        "metadata": {
-            "timestamp": current_timestamp,
-            "device_id": active_device_id if active_device_id else None,
+    if regenerate:
+        # 重新回答：截断到指定 user 消息（含）之后，再重新生成。after_user_index 为 0-based 的第几条 user 消息（0=第1条）
+        after_user_index = request.get("after_user_index")
+        if after_user_index is not None:
+            try:
+                after_user_index = int(after_user_index)
+            except (TypeError, ValueError):
+                after_user_index = None
+        keep_through_idx = None
+        if after_user_index is not None and after_user_index >= 0:
+            # 找到第 (after_user_index+1) 条 user 消息在 messages 中的下标
+            user_count = 0
+            for i, msg in enumerate(messages):
+                if msg.get("role") == "user":
+                    if user_count == after_user_index:
+                        keep_through_idx = i
+                        break
+                    user_count += 1
+            if keep_through_idx is not None:
+                messages = messages[: keep_through_idx + 1]
+                logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 已截断至第 {after_user_index + 1} 条 user 消息，当前消息数: {len(messages)}")
+            else:
+                logger.warning(f"[{request_id}] {get_time_offset(request_start_time)} after_user_index={after_user_index} 超出范围，回退到最后一条 user")
+        if keep_through_idx is None:
+            # 未传或无效：截断到最后一条 user 消息（原逻辑）
+            last_user_idx = None
+            for i in range(len(messages) - 1, -1, -1):
+                if messages[i].get("role") == "user":
+                    last_user_idx = i
+                    break
+            if last_user_idx is None:
+                logger.warning(f"[{request_id}] {get_time_offset(request_start_time)} 重新回答时未找到 user 消息")
+                raise HTTPException(status_code=400, detail="No user message to regenerate from")
+            messages = messages[: last_user_idx + 1]
+            logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 已截断至最后一条 user 消息，当前消息数: {len(messages)}")
+        conversation["messages"] = messages
+        conversation["updated_at"] = datetime.now().isoformat()
+        redis_client_user.set(key, json.dumps(conversation))
+    else:
+        # 获取当前时间戳
+        current_timestamp = datetime.now().isoformat()
+        
+        # 添加用户消息（包含时间戳 metadata）
+        user_message = {
+            "role": "user",
+            "content": message,
+            "metadata": {
+                "timestamp": current_timestamp,
+                "device_id": active_device_id if active_device_id else None,
+            }
         }
-    }
-    messages.append(user_message)
-    
-    # 如果是第一条消息，更新对话标题
-    if len(messages) == 1:
-        conversation["title"] = message[:50]  # 使用前50个字符作为标题
-        logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 这是第一条消息，设置对话标题: {conversation['title']}")
-    
-    # 更新对话时间
-    conversation["updated_at"] = current_timestamp
-    if active_device_id:
-        if not conversation.get("bound_device_id"):
-            conversation["bound_device_id"] = active_device_id
-        conversation["active_device_id"] = active_device_id
-    
-    # 先保存用户消息到 Redis
-    logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 保存用户消息到Redis")
-    conversation["messages"] = messages
-    redis_client_user.set(key, json.dumps(conversation))
+        messages.append(user_message)
+        
+        # 如果是第一条消息，更新对话标题
+        if len(messages) == 1:
+            conversation["title"] = message[:50]  # 使用前50个字符作为标题
+            logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 这是第一条消息，设置对话标题: {conversation['title']}")
+        
+        # 更新对话时间
+        conversation["updated_at"] = current_timestamp
+        if active_device_id:
+            if not conversation.get("bound_device_id"):
+                conversation["bound_device_id"] = active_device_id
+            conversation["active_device_id"] = active_device_id
+        
+        # 先保存用户消息到 Redis
+        logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 保存用户消息到Redis")
+        conversation["messages"] = messages
+        redis_client_user.set(key, json.dumps(conversation))
     
     # 准备发送给 LLM 的消息
     # 用户消息的 metadata（发送时间等）通过紧挨在其前的 system 消息传递，不写入用户 content，避免模型误判、前端误展示
@@ -2804,8 +2845,8 @@ async def chat_stream(
                         "executor.cursor.agent": "执行端已安装 Cursor CLI（cursor 在 PATH），可通过 local_cursor_agent 工具在该端运行 Cursor Agent 完成代码级任务。本系统「支持 Cursor」即指有在线执行端具备此能力。",
                     },
                     "answering_rules": [
-                        "【输出风格】思考与回复时保持干练：不要复述、逐条念叨或转述本 context 中的规则与条文；内心遵守即可，输出只写与当前步骤直接相关的简短判断或即将执行的动作。若无必要，可先直接调用工具，再在工具返回后给用户结论。",
-                        "【搜索与引用】当用户问的是外部事实、产品/工具能力、当前信息、或「有没有/是否支持/能不能」类问题时：① 必须先 open_tool_packages(package_paths=[\"/tools/web_search\"]) 打开网络搜索工具包，再调用 web_search 执行搜索（可传一条或多条搜索句，并行搜索后汇总最相关 n 条）；② 搜索返回的 title/desc 仅用于建立大致印象、判断各链接是干嘛的，以便挑选链接做进一步阅读，不能作为可靠信源引用；③ 要作为信源引用时，必须对选中链接调用 goal_reading 实际抓取并理解页面，再基于 goal_reading 的产出（回答要点、原文引用等）作答并注明来源。不得仅凭模型自身印象或训练知识给出事实性结论；若未执行搜索也不要对事实性问题下斩钉截铁的结论。",
+                        "【输出风格】严禁：复述或重读本 context/规则、念叨「根据规则我…」「接下来我会…」「正在…」等步骤说明。直接执行工具调用或给出结论；需要说明时只写一句必要信息。宁可少说、不说过程，不要啰嗦。",
+                        "【搜索与引用】当用户问的是外部事实、产品/工具能力、当前信息、或「有没有/是否支持/能不能」类问题时：① 打开工具包并调用 web_search 执行搜索；② 搜索结果中的标题和 desc 仅供了解条目大致内容，不应作为最终信息源；③ 必须对选中的链接调用 goal_reading 展开阅读以获取详情，最终回答必须基于 goal_reading 的产出并注明来源。未执行 goal_reading 不得给出事实性结论。",
                         "【优先】当用户说「帮我看下这个项目」「分析/介绍这个项目」「这个项目是做什么的」等且仅给项目名（如 Flops）时：① 先根据 online_executors 的 workspace_root 用 local_list_files 列出根目录或一层子目录，确认项目实际相对路径（如 FlowSeries/Flops）；② 再调用 local_cursor_agent，cwd 传该相对路径（勿传绝对路径），prompt 写明分析要求与输出格式。不要盲目传 cwd 为 /workspace_root/项目名（项目可能在子目录下）。",
                         "如果用户问“有哪些 executor/executer 在线”，直接读取 online_executors 列表回答；不需要调用任何工具。",
                         "如果 online_executors 为空，直接回答“当前没有在线执行端”。",
