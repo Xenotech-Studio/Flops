@@ -33,7 +33,7 @@ from tools.navigation import (
 )
 from tools.general.tools import get_current_time_handler, get_moon_phase_handler, get_weather_handler, get_lunar_calendar_handler
 from tools.flowtask.tools import get_tasks_handler
-from tools.web_search import web_search_handler, multi_web_search_handler, goal_reading_handler
+from tools.web_search import multi_web_search_handler, goal_reading_handler
 
 # 配置日志
 logging.basicConfig(
@@ -377,7 +377,7 @@ def init_tool_registry():
         get_lunar_calendar_handler,
     )
 
-    # 单条网络搜索：固定百度 + Playwright 无头（与 multi_web_search 一致，避免无 X 服务器报错）
+    # 网络搜索：可传一条或多条搜索句，并行搜索后汇总出最相关的 n 个结果；默认 5 条，可由模型自定
     register_tool(
         "/tools/web_search",
         "web_search",
@@ -385,43 +385,17 @@ def init_tool_registry():
             "type": "function",
             "function": {
                 "name": "web_search",
-                "description": "在网络上搜索信息：输入搜索关键词，返回结构化结果列表（title/url/desc）。内部使用百度、Playwright 无头模式。",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "query": {
-                            "type": "string",
-                            "description": "搜索关键词或短语，例如「AI Skill 是什么」「Python 3.13 新特性」。",
-                        },
-                        "num_pages": {"type": "integer", "description": "抓取页数（1～5），默认 1。"},
-                        "top_n": {"type": "integer", "description": "抽取结果条数（1～50），默认 10。"},
-                    },
-                    "required": ["query"],
-                },
-            },
-        },
-        web_search_handler,
-    )
-
-    # 默认搜索工具：固定百度 + Playwright 无头，不向模型暴露引擎/浏览器/headless 选项
-    register_tool(
-        "/tools/web_search",
-        "multi_web_search",
-        {
-            "type": "function",
-            "function": {
-                "name": "multi_web_search",
-                "description": "搜索工具：传入一条或多条查询，并行搜索后返回结构化结果列表（每项 title、url、desc）。内部使用百度、Playwright 无头模式。",
+                "description": "网络搜索：可传入一条或多条搜索句，会并行执行搜索并汇总出最相关的 n 个结果（每项含 title、url、desc）。结果条数 n 由你自行决定，默认 5。注意：返回的 title/desc 仅用于了解各链接大致内容、便于挑选链接做进一步阅读，不可作为可靠信源；要引用请对选中链接使用 goal_reading 后再引用。",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "queries": {
                             "type": "array",
                             "items": {"type": "string"},
-                            "description": "搜索关键词列表。可只传一条或多条并行。例如 [\"Agent Skills\"] 或 [\"大模型 Skills\", \"Agent Skills 技术\"]。",
+                            "description": "搜索句列表。一条即单次搜索，多条则并行搜索后合并去重、按相关性取前 n 条。",
                         },
                         "num_pages": {"type": "integer", "description": "每条查询抓取页数（1～5），默认 1。"},
-                        "top_n": {"type": "integer", "description": "合并后保留的结构化条数（1～50），默认 10。"},
+                        "top_n": {"type": "integer", "description": "汇总后保留的最相关结果数量（1～50），默认 5。可根据问题需要自行决定。"},
                     },
                     "required": ["queries"],
                 },
@@ -438,7 +412,7 @@ def init_tool_registry():
             "type": "function",
             "function": {
                 "name": "goal_reading",
-                "description": "并行有目标阅读：对一组网页链接先抓取页面，再并行用 LLM 做理解与总结。输入通常来自 multi_web_search 的 results；产出每页概括与要点（有用性、来源类型、可靠性、回答要点、原文引用）。内部使用 Playwright 无头模式。",
+                "description": "并行有目标阅读：对一组网页链接先抓取页面，再并行用 LLM 做理解与总结。输入通常来自 web_search 的 results（用其 url 与可选 title 选定要读的链接）；产出每页概括与要点（有用性、来源类型、可靠性、回答要点、原文引用），可作为可靠信源在最终回答中引用并注明来源。内部使用 Playwright 无头模式。",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -798,7 +772,7 @@ async def execute_tool(tool_call, *, tool_domains: list, user_id: str, conversat
                     )
                 else:
                     result = await handler(user_id=user_id, access_token=access_token)
-            elif function_name in ("multi_web_search", "goal_reading"):
+            elif function_name in ("web_search", "goal_reading"):
                 # 搜索/阅读工具：注入用户配置（API Key、模型），与 agent 回答问题时一致
                 api_key = LITELLM_OPENROUTER_API_KEY
                 model = get_user_selected_model(user_id)
@@ -2831,7 +2805,7 @@ async def chat_stream(
                     },
                     "answering_rules": [
                         "【输出风格】思考与回复时保持干练：不要复述、逐条念叨或转述本 context 中的规则与条文；内心遵守即可，输出只写与当前步骤直接相关的简短判断或即将执行的动作。若无必要，可先直接调用工具，再在工具返回后给用户结论。",
-                        "【搜索与引用】当用户问的是外部事实、产品/工具能力、当前信息、或「有没有/是否支持/能不能」类问题时（例如「OpenClaw 有没有剪视频的 tool」「某产品是否支持某功能」）：① 必须先 open_tool_packages(package_paths=[\"/tools/web_search\"]) 打开网络搜索工具包，再调用 web_search 或 multi_web_search 执行搜索；② 最终回答必须基于搜索结果，并引用 source（标题、URL 或结果描述），不得仅凭模型自身印象或训练知识给出事实性结论。若未执行搜索，不要对事实性问题给出斩钉截铁的答案，应先执行搜索再回答或说明「需要先搜索确认」。",
+                        "【搜索与引用】当用户问的是外部事实、产品/工具能力、当前信息、或「有没有/是否支持/能不能」类问题时：① 必须先 open_tool_packages(package_paths=[\"/tools/web_search\"]) 打开网络搜索工具包，再调用 web_search 执行搜索（可传一条或多条搜索句，并行搜索后汇总最相关 n 条）；② 搜索返回的 title/desc 仅用于建立大致印象、判断各链接是干嘛的，以便挑选链接做进一步阅读，不能作为可靠信源引用；③ 要作为信源引用时，必须对选中链接调用 goal_reading 实际抓取并理解页面，再基于 goal_reading 的产出（回答要点、原文引用等）作答并注明来源。不得仅凭模型自身印象或训练知识给出事实性结论；若未执行搜索也不要对事实性问题下斩钉截铁的结论。",
                         "【优先】当用户说「帮我看下这个项目」「分析/介绍这个项目」「这个项目是做什么的」等且仅给项目名（如 Flops）时：① 先根据 online_executors 的 workspace_root 用 local_list_files 列出根目录或一层子目录，确认项目实际相对路径（如 FlowSeries/Flops）；② 再调用 local_cursor_agent，cwd 传该相对路径（勿传绝对路径），prompt 写明分析要求与输出格式。不要盲目传 cwd 为 /workspace_root/项目名（项目可能在子目录下）。",
                         "如果用户问“有哪些 executor/executer 在线”，直接读取 online_executors 列表回答；不需要调用任何工具。",
                         "如果 online_executors 为空，直接回答“当前没有在线执行端”。",

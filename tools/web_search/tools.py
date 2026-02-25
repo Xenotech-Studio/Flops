@@ -65,7 +65,7 @@ def _default_headless() -> bool:
 async def multi_web_search_handler(
     queries: list[str],
     num_pages: int = 1,
-    top_n: int = 10,
+    top_n: int = 5,
     api_key: str | None = None,
     model: str | None = None,
     *,
