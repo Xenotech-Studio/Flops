@@ -1,5 +1,5 @@
 """
-网络搜索与有目标阅读的 handler：/tools/web_search（搜索）、/tools/web_reading（阅读）。
+网络搜索与有目标阅读的 handler，均属 /tools/web_search 工具包。
 API Key 与模型由云端 execute_tool 注入用户配置，不写死在工具内。
 无显示器/显卡的 Linux 服务器上请传 headless=True（或依赖自动检测：无 DISPLAY 时默认 headless）。
 部署时需安装：pip install playwright && playwright install chromium；部分 Linux 需先执行 playwright install-deps。
