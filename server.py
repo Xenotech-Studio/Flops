@@ -2830,6 +2830,7 @@ async def chat_stream(
                         "executor.cursor.agent": "执行端已安装 Cursor CLI（cursor 在 PATH），可通过 local_cursor_agent 工具在该端运行 Cursor Agent 完成代码级任务。本系统「支持 Cursor」即指有在线执行端具备此能力。",
                     },
                     "answering_rules": [
+                        "【搜索与引用】当用户问的是外部事实、产品/工具能力、当前信息、或「有没有/是否支持/能不能」类问题时（例如「OpenClaw 有没有剪视频的 tool」「某产品是否支持某功能」）：① 必须先 open_tool_packages(package_paths=[\"/tools/web_search\"]) 打开网络搜索工具包，再调用 web_search 或 multi_web_search 执行搜索；② 最终回答必须基于搜索结果，并引用 source（标题、URL 或结果描述），不得仅凭模型自身印象或训练知识给出事实性结论。若未执行搜索，不要对事实性问题给出斩钉截铁的答案，应先执行搜索再回答或说明「需要先搜索确认」。",
                         "【优先】当用户说「帮我看下这个项目」「分析/介绍这个项目」「这个项目是做什么的」等且仅给项目名（如 Flops）时：① 先根据 online_executors 的 workspace_root 用 local_list_files 列出根目录或一层子目录，确认项目实际相对路径（如 FlowSeries/Flops）；② 再调用 local_cursor_agent，cwd 传该相对路径（勿传绝对路径），prompt 写明分析要求与输出格式。不要盲目传 cwd 为 /workspace_root/项目名（项目可能在子目录下）。",
                         "如果用户问“有哪些 executor/executer 在线”，直接读取 online_executors 列表回答；不需要调用任何工具。",
                         "如果 online_executors 为空，直接回答“当前没有在线执行端”。",
