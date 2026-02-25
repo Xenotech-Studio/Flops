@@ -453,7 +453,11 @@ async def execute_tool(tool_call, *, tool_domains: list, user_id: str, conversat
     """
     function_name = tool_call.function.name
     arguments = json.loads(tool_call.function.arguments) if isinstance(tool_call.function.arguments, str) else tool_call.function.arguments
-    
+
+    # 宣告结束工具：仅返回成功，实际结束逻辑在 chat 循环内处理（不展示、不记入历史）
+    if function_name == AGENT_FINISH_TOOL_NAME:
+        return {"success": True}
+
     logger.info(f"执行工具: {function_name}, 参数: {arguments}, tool_domains: {tool_domains}")
 
     # 确保 tools/navigation.py 使用的是当前进程的 Redis 连接。
@@ -1477,6 +1481,17 @@ LOCAL_EXECUTOR_TOOLS_BY_DOMAIN = {
 
 # 初始化工具注册表（须在 LOCAL_EXECUTOR_TOOLS_BY_DOMAIN / LOCAL_EXECUTOR_TOOLS 定义之后）
 init_tool_registry()
+
+# 宣告结束工具：agent 调用此工具表示本轮对话结束，不再继续循环。此工具的调用不展示给前端、不记入聊天记录。
+AGENT_FINISH_TOOL_NAME = "agent_finish"
+AGENT_FINISH_TOOL = {
+    "type": "function",
+    "function": {
+        "name": AGENT_FINISH_TOOL_NAME,
+        "description": "当你已经完成回答、不需要再使用任何其他工具时，调用此工具来结束本轮对话。调用后对话将结束。此工具的调用不会展示给用户、不会记入聊天记录，仅用于向系统宣告结束。",
+        "parameters": {"type": "object", "properties": {}, "required": []},
+    },
+}
 
 
 def get_conversation_cancel_key(user_id: str, conversation_id: str) -> str:
@@ -2806,6 +2821,10 @@ async def chat_stream(
                                 continue
                         seen_tool_names.add(tool_name)
                         available_tools.append(tool)
+                # 始终加入宣告结束工具，供 agent 主动结束本轮（调用不展示、不记入历史）
+                if AGENT_FINISH_TOOL_NAME not in seen_tool_names:
+                    seen_tool_names.add(AGENT_FINISH_TOOL_NAME)
+                    available_tools.append(AGENT_FINISH_TOOL)
                 if online_executors and any(p.startswith("/tools/on_executor") for p in opened_packages):
                     logger.info(
                         f"[{request_id}] {get_time_offset(request_start_time)} 已注入执行端包内工具，online_executors={len(online_executors)}, default_executor_id={default_executor_id or 'none'}"
@@ -3047,10 +3066,12 @@ async def chat_stream(
                                     "arguments": tc.arguments if hasattr(tc, 'arguments') else "{}"
                                 }
                             })
-                    
-                    if tool_calls_dict:
-                        assistant_msg["tool_calls"] = tool_calls_dict
-                    llm_messages.append(assistant_msg)
+                    # 宣告结束工具不记入聊天记录、不展示；仅用于结束循环
+                    filtered_tool_calls_dict = [t for t in tool_calls_dict if t["function"]["name"] != AGENT_FINISH_TOOL_NAME]
+                    has_agent_finish = len(filtered_tool_calls_dict) < len(tool_calls_dict)
+                    if filtered_tool_calls_dict:
+                        assistant_msg["tool_calls"] = filtered_tool_calls_dict
+                        llm_messages.append(assistant_msg)
                     
                     # 执行每个tool_call
                     for i, tc in enumerate(tool_calls):
@@ -3059,6 +3080,10 @@ async def chat_stream(
                             yield f"data: {json.dumps({'type': 'cancelled', 'done': True})}\n\n"
                             return
                         tool_name = tool_calls_dict[i]['function']['name']
+                        # 宣告结束工具：不展示、不记入历史，仅用于结束循环
+                        if tool_name == AGENT_FINISH_TOOL_NAME:
+                            logger.info(f"[{request_id}] {get_time_offset(request_start_time)} agent 调用了宣告结束工具，本轮结束")
+                            continue
                         tool_args = tool_calls_dict[i]['function']['arguments']
                         tool_args_text = tool_args if isinstance(tool_args, str) else json.dumps(tool_args, ensure_ascii=False)
                         
@@ -3268,7 +3293,7 @@ async def chat_stream(
                         yield f"data: {json.dumps({'type': 'tool_result', 'tool_name': tool_name, 'result': result})}\n\n"
                         await asyncio.sleep(0)  # 让出控制权，确保事件立即发送
                         
-                        # 添加tool结果到消息列表
+                        # 添加tool结果到消息列表（agent_finish 已在上面 continue 跳过，不会进入此处）
                         tool_call_id = tool_calls_dict[i]['id']
                         llm_messages.append({
                             "role": "tool",
@@ -3278,6 +3303,28 @@ async def chat_stream(
                         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 工具结果已添加到消息列表")
                     
                     logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 所有工具执行完成，继续下一轮循环")
+                    
+                    # 若 agent 调用了宣告结束工具，结束循环（不展示、不记入历史的逻辑已在上面处理）
+                    if has_agent_finish:
+                        assistant_message = tool_message_content
+                        if filtered_tool_calls_dict:
+                            # 本轮还有其它工具调用，保存到 Redis 并通知前端
+                            try:
+                                conversation = json.loads(redis_client_user.get(key))
+                                conversation["messages"] = llm_messages
+                                conversation["updated_at"] = datetime.now().isoformat()
+                                redis_client_user.set(key, json.dumps(conversation))
+                                logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 当前步骤已保存到 Redis（含宣告结束），消息数量: {len(llm_messages)}")
+                            except Exception as e:
+                                logger.error(f"[{request_id}] {get_time_offset(request_start_time)} 保存步骤到 Redis 失败: {e}")
+                                conversation_data = {"messages": llm_messages}
+                                redis_client_user.set(key, json.dumps(conversation_data))
+                            yield f"data: {json.dumps({'type': 'thinking'})}\n\n"
+                            await asyncio.sleep(0)
+                            yield f"data: {json.dumps({'type': 'step_complete'})}\n\n"
+                            await asyncio.sleep(0)
+                        logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 因宣告结束工具退出 agent 循环")
+                        break
                     
                     # 保存当前步骤到 Redis（包含工具调用和工具结果）
                     # llm_messages 已经包含了 assistant 消息（含 tool_calls）和所有 tool 消息
