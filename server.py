@@ -23,17 +23,24 @@ from tools.registry import (
     get_tool_handler,
     get_available_domains,
     get_tool_catalog_json,
+    get_opened_package_prompts,
     TOOL_REGISTRY,
 )
 from tools.navigation import (
     set_redis_client,
-    list_tool_packages_handler,
     open_tool_packages_handler,
     close_tool_packages_handler,
 )
 from tools.general.tools import get_current_time_handler, get_moon_phase_handler, get_weather_handler, get_lunar_calendar_handler
 from tools.flowtask.tools import get_tasks_handler
 from tools.web_search import multi_web_search_handler, goal_reading_handler
+from prompts import (
+    build_system_prompt_plain_text,
+    build_runtime_context_dict,
+    format_available_packages_block,
+    format_runtime_context_for_llm,
+    REPLY_STYLE_AT_END,
+)
 
 # 配置日志
 logging.basicConfig(
@@ -108,25 +115,7 @@ def init_tool_registry():
     # 注意：这里先设置 None，在 redis_client_user 初始化后再设置
     # 实际设置在 redis_client_user 初始化后调用 set_redis_client(redis_client_user)
     
-    # 注册导航工具（/tools 路径）
-    register_tool(
-        "/tools",
-        "list_tool_packages",
-        {
-            "type": "function",
-            "function": {
-                "name": "list_tool_packages",
-                "description": "列出所有可用的工具包。返回 packages（包列表）以及 catalog（完整工具目录结构，JSON）。通常你不需要频繁调用此工具，因为系统会在上下文中提供目录结构。",
-                "parameters": {
-                    "type": "object",
-                    "properties": {},
-                    "required": []
-                }
-            }
-        },
-        list_tool_packages_handler
-    )
-
+    # 注册导航工具（/tools 路径）：打开/关闭工具包；包列表已在 system 的「全部可用工具包」中提供，不再提供 list_tool_packages
     # 新系统：打开/关闭工具包（可并列、累加）
     register_tool(
         "/tools",
@@ -135,7 +124,7 @@ def init_tool_registry():
             "type": "function",
             "function": {
                 "name": "open_tool_packages",
-                "description": "打开一个或多个工具包（累加，不关闭已有）。打开后，这些工具包下的所有工具会并列出现在可用工具列表中，直到显式关闭。",
+                "description": "打开一个或多个工具包（累加）。",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -159,7 +148,7 @@ def init_tool_registry():
             "type": "function",
             "function": {
                 "name": "close_tool_packages",
-                "description": "关闭一个或多个工具包（从已打开集合移除）。关闭后，对应工具包下的工具将不再出现在可用工具列表中。",
+                "description": "关闭一个或多个工具包。",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -439,10 +428,14 @@ def init_tool_registry():
         goal_reading_handler,
     )
 
-    # 新系统：不再注册 exit_tool_package / enter_tool_package
+    # 执行端工具包：本地工具按包注册，agent 打开包且执行端在线时才会加入 available_tools
+    for _domain_path, _tool_names in LOCAL_EXECUTOR_TOOLS_BY_DOMAIN.items():
+        for _tname in _tool_names:
+            _tdef = next((t for t in LOCAL_EXECUTOR_TOOLS if (t.get("function") or {}).get("name") == _tname), None)
+            if _tdef:
+                register_tool(_domain_path, _tname, _tdef, None)
 
-# 初始化工具注册表
-init_tool_registry()
+    # 新系统：不再注册 exit_tool_package / enter_tool_package
 
 
 async def execute_tool(tool_call, *, tool_domains: list, user_id: str, conversation_id: str, client_ip: Optional[str] = None):
@@ -662,9 +655,7 @@ async def execute_tool(tool_call, *, tool_domains: list, user_id: str, conversat
         # 调用工具处理函数
         try:
             # 根据工具类型传递参数
-            if function_name in ["list_tool_packages"]:
-                result = await handler(user_id, conversation_id)
-            elif function_name == "open_tool_packages":
+            if function_name == "open_tool_packages":
                 package_paths = arguments.get("package_paths") if isinstance(arguments, dict) else arguments
                 result = await handler(package_paths, user_id, conversation_id)
             elif function_name == "close_tool_packages":
@@ -1459,6 +1450,20 @@ LOCAL_TOOL_CAPABILITY_REQUIREMENTS = {
     "local_detect_run_summary": ["executor.project.run_summary"],
     "local_cursor_agent": ["executor.cursor.agent"],
 }
+
+# 本地工具按「执行端工具包」归属，agent 打开对应包且执行端在线时才会加入 available_tools
+LOCAL_EXECUTOR_TOOLS_BY_DOMAIN = {
+    "/tools/on_executor/basic": [
+        "local_exec_command",
+        "local_list_files",
+        "local_read_file",
+        "local_detect_run_summary",
+    ],
+    "/tools/on_executor/coding": ["local_cursor_agent"],
+}
+
+# 初始化工具注册表（须在 LOCAL_EXECUTOR_TOOLS_BY_DOMAIN / LOCAL_EXECUTOR_TOOLS 定义之后）
+init_tool_registry()
 
 
 def get_conversation_cancel_key(user_id: str, conversation_id: str) -> str:
@@ -2422,8 +2427,8 @@ async def create_conversation(
         "created_at": now,
         "updated_at": now,
         "messages": [],
-        # 新工具包系统：默认打开通用工具包，避免每次都要先 open 才能获取时间等基础能力
-        "opened_tool_packages": ["/tools/general"],
+        # 新工具包系统：默认不打开任何工具包，由 agent 按需 open_tool_packages
+        "opened_tool_packages": [],
         "bound_device_id": x_flops_device_id or None,
         "active_device_id": x_flops_device_id or None,
     }
@@ -2731,7 +2736,7 @@ async def chat_stream(
                 
                 # 重新加载对话状态，获取最新的“已打开工具包集合”
                 latest_conversation = {"messages": llm_messages}
-                opened_packages = ["/tools/general"]
+                opened_packages = []
                 try:
                     latest_conversation = json.loads(redis_client_user.get(key))
                     opened_packages = latest_conversation.get("opened_tool_packages") or opened_packages
@@ -2739,31 +2744,15 @@ async def chat_stream(
                     logger.warning(f"[{request_id}] {get_time_offset(request_start_time)} 重新加载对话状态失败: {e}")
 
                 if not isinstance(opened_packages, list):
-                    opened_packages = ["/tools/general"]
+                    opened_packages = []
                 opened_packages = [
                     p.strip()
                     for p in opened_packages
                     if isinstance(p, str) and p.strip() and p.startswith("/tools/") and p != "/tools"
                 ]
 
-                # 新工具包系统：可用工具 = /tools 导航工具 + 所有已打开工具包的工具（并列）
-                tool_domains = ["/tools"] + opened_packages
-                available_tools = []
-                seen_tool_names = set()
-                for domain in tool_domains:
-                    for tool in get_tools_for_domain(domain):
-                        try:
-                            tool_name = tool.get("function", {}).get("name")
-                        except Exception:
-                            tool_name = None
-                        if not tool_name or tool_name in seen_tool_names:
-                            continue
-                        seen_tool_names.add(tool_name)
-                        available_tools.append(tool)
-
-                # 阶段三：不要求会话绑定设备；只要用户有在线执行端，就可注入本地工具
+                # 可用工具 = /tools 导航 + 已打开包内工具（含执行端包；执行端包仅在有在线执行端时加入且按能力过滤）
                 online_executors = _list_online_local_executors(user_id)
-                # 当有多台执行端在线且对话未绑定时，不提供 default_executor_id，促使模型显式选择 executor_id
                 default_executor_id = _pick_default_executor_id(latest_conversation, online_executors)
                 explicit_bound = bool(
                     str(
@@ -2775,9 +2764,8 @@ async def chat_stream(
                 )
                 if not explicit_bound and len(online_executors) > 1:
                     default_executor_id = ""
+                union_caps: List[str] = []
                 if online_executors:
-                    # 以“能力并集”决定哪些本地工具值得暴露给模型
-                    union_caps: List[str] = []
                     for ex in online_executors:
                         caps = ex.get("capabilities")
                         if isinstance(caps, list):
@@ -2785,22 +2773,29 @@ async def chat_stream(
                                 if isinstance(c, str) and c not in union_caps:
                                     union_caps.append(c)
 
-                    filtered_local_tools = []
-                    for tool in LOCAL_EXECUTOR_TOOLS:
+                tool_domains = ["/tools"] + opened_packages
+                available_tools = []
+                seen_tool_names = set()
+                for domain in tool_domains:
+                    if domain.startswith("/tools/on_executor"):
+                        if not online_executors:
+                            continue
+                    for tool in get_tools_for_domain(domain):
                         try:
-                            name = tool.get("function", {}).get("name")
+                            tool_name = tool.get("function", {}).get("name")
                         except Exception:
-                            name = None
-                        if not name:
+                            tool_name = None
+                        if not tool_name or tool_name in seen_tool_names:
                             continue
-                        req = LOCAL_TOOL_CAPABILITY_REQUIREMENTS.get(name) or []
-                        if req and any(r not in union_caps for r in req):
-                            continue
-                        filtered_local_tools.append(tool)
-
-                    available_tools = available_tools + filtered_local_tools
+                        if domain.startswith("/tools/on_executor"):
+                            req = LOCAL_TOOL_CAPABILITY_REQUIREMENTS.get(tool_name) or []
+                            if req and any(r not in union_caps for r in req):
+                                continue
+                        seen_tool_names.add(tool_name)
+                        available_tools.append(tool)
+                if online_executors and any(p.startswith("/tools/on_executor") for p in opened_packages):
                     logger.info(
-                        f"[{request_id}] {get_time_offset(request_start_time)} 已注入本地工具，online_executors={len(online_executors)}, default_executor_id={default_executor_id or 'none'}"
+                        f"[{request_id}] {get_time_offset(request_start_time)} 已注入执行端包内工具，online_executors={len(online_executors)}, default_executor_id={default_executor_id or 'none'}"
                     )
                 
                 logger.info(
@@ -2815,11 +2810,13 @@ async def chat_stream(
                 step_start_time = time.time()
                 # 使用流式调用，实时输出文本内容，并在结束时检查工具调用
                 logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 开始流式调用LLM API")
-                # 注入完整工具目录结构（JSON），让 Agent 一次性看到全貌并选择 open/close
-                tool_context = {
-                    "opened_tool_packages": opened_packages,
-                    "tool_catalog": get_tool_catalog_json(include_root=True, include_parameters=False),
-                    "online_executors": [
+                # 单条 system：人设与规则 + 运行时简报（含已打开工具包说明，注入在简报内）
+                package_catalog = get_available_domains()
+                opened_package_prompts = get_opened_package_prompts(opened_packages)
+                runtime_dict = build_runtime_context_dict(
+                    opened_tool_packages=opened_packages,
+                    tool_catalog=get_tool_catalog_json(include_root=True, include_parameters=False),
+                    online_executors=[
                         {
                             "device_id": ex.get("device_id"),
                             "device_name": ex.get("device_name"),
@@ -2830,43 +2827,34 @@ async def chat_stream(
                         }
                         for ex in online_executors
                     ],
-                    "default_executor_id": (default_executor_id or None),
-                    # 阶段四：注入执行端偏好记忆摘要（供模型选择 executor_id 时参考）
-                    "executor_memory": _load_executor_memory(user_id),
-                    "executor_selection_policy": {
+                    default_executor_id=default_executor_id or None,
+                    executor_memory=_load_executor_memory(user_id),
+                    executor_selection_policy={
                         "require_executor_id_when_multiple_online": True,
                         "notes": "If more than one executor is online and the conversation is not device-bound, local_* calls must include executor_id.",
                     },
-                    "glossary": {
+                    glossary={
                         "executor": "本地执行端/执行器（桌面端或 headless runtime 注册到服务器的设备）",
                         "executer": "同 executor（用户可能拼写为 executer）",
                         "device_id": "执行端ID（也可称 executor_id）",
                         "executor_id": "同 device_id；用于 local_* 工具定向到某台执行端",
+                        "default_executor_id": "当前默认/聚焦的执行端。仅一台在线或对话已绑定时有值；多台在线且未绑定时为空，此时 local_* 调用须传 executor_id。用户问「当前用的是哪台」即指此。",
                         "executor.cursor.agent": "执行端已安装 Cursor CLI（cursor 在 PATH），可通过 local_cursor_agent 工具在该端运行 Cursor Agent 完成代码级任务。本系统「支持 Cursor」即指有在线执行端具备此能力。",
                     },
-                    "answering_rules": [
-                        "【输出风格】严禁：复述或重读本 context/规则、念叨「根据规则我…」「接下来我会…」「正在…」等步骤说明。直接执行工具调用或给出结论；需要说明时只写一句必要信息。宁可少说、不说过程，不要啰嗦。",
-                        "【搜索与引用】当用户问的是外部事实、产品/工具能力、当前信息、或「有没有/是否支持/能不能」类问题时：① 打开工具包并调用 web_search 执行搜索；② 搜索结果中的标题和 desc 仅供了解条目大致内容，不应作为最终信息源；③ 必须对选中的链接调用 goal_reading 展开阅读以获取详情，最终回答必须基于 goal_reading 的产出并注明来源。未执行 goal_reading 不得给出事实性结论。",
-                        "【优先】当用户说「帮我看下这个项目」「分析/介绍这个项目」「这个项目是做什么的」等且仅给项目名（如 Flops）时：① 先根据 online_executors 的 workspace_root 用 local_list_files 列出根目录或一层子目录，确认项目实际相对路径（如 FlowSeries/Flops）；② 再调用 local_cursor_agent，cwd 传该相对路径（勿传绝对路径），prompt 写明分析要求与输出格式。不要盲目传 cwd 为 /workspace_root/项目名（项目可能在子目录下）。",
-                        "如果用户问“有哪些 executor/executer 在线”，直接读取 online_executors 列表回答；不需要调用任何工具。",
-                        "如果 online_executors 为空，直接回答“当前没有在线执行端”。",
-                        "如果有多台在线且未绑定对话设备，local_* 工具必须带 executor_id；否则会被系统拒绝并要求重试。",
-                        "如果用户问「这台电脑是否支持 Cursor」「是否支持 Cursor」「有没有 Cursor」等：根据 online_executors 中是否有任意执行端的 capabilities 包含 executor.cursor.agent 判断。若包含，回答支持，并说明本系统可通过 local_cursor_agent 在该执行端上运行 Cursor Agent；可列出具备该能力的 device_name/device_id。若不包含，说明当前执行端未安装 Cursor CLI，需在执行端机器上安装 Cursor CLI（cursor 进入 PATH）并保持执行端在线后即可获得该能力。不要回答「Cursor 不是命令行工具、需用 .dmg 安装」等与本系统无关的泛化说法；本系统已集成 Cursor CLI 作为本地执行能力。",
-                        "【重要】当任务涉及以下任一时，应直接使用 local_cursor_agent，而不是仅用 local_read_file 读少量文件后由本 Agent 归纳：代码/项目深度分析、架构或工作原理梳理、多文件关联理解、运行机制解析、生成结构化技术报告、复杂编程/开发类任务。把完整需求写成一条清晰的 prompt 传给 local_cursor_agent（可包含 cwd 指定项目目录），让 Cursor 在本地执行分析与输出；不要拆成「先 read_file 几个文件再自己总结」的流程。",
-                        "【只读优先】当用户仅要求「看项目、分析项目、介绍项目、生成技术报告」等只读/分析类需求时：在 local_cursor_agent 的 prompt 中必须明确要求 Cursor「只读不写」——不要创建、修改或删除项目内任何文件；分析结果仅通过对话输出（或明确写「仅输出到对话/回复中，不要写入仓库」）。若任务确实需要 Cursor 先写临时文件（如报告）再展示：在 prompt 中要求 Cursor 在输出/展示完内容后立即删除该文件，不得在项目内留下新文件。",
-                        "若 local_cursor_agent 返回「Cancelled by user」或「任务被用户取消」：告知用户「任务被取消。若您未主动点击停止，可能是 Cursor 执行时间较长导致前端超时，请直接重试一次。」并可自动或建议用户重试同一 local_cursor_agent 调用。",
-                        "若 local_cursor_agent 返回的 result 中含有 note 或提示「idle timeout」「truncated」「输出可能被截断」：说明流式因长时间无新输出而结束，Cursor 可能尚未说完。应告知用户「当前输出可能不完整，建议重试一次以获取完整报告」；不要将已有部分当作完整结论总结。",
-                        "【不重复 Cursor 输出】local_cursor_agent 执行完成后，用户聊天界面里已经会展示 Cursor 的完整输出（在工具气泡的「回答」区域）。因此本 Agent 不需要再复述、总结或大段引用 Cursor 说了什么；只需简短收尾即可，例如「如上，Cursor 的输出已在上方，你可以直接阅读。」「输出已在上方，请自阅。」「有需要再问我。」避免把 Cursor 的长篇内容再讲一遍。",
-                    ],
-                    "local_cursor_agent_usage": "对于「代码理解、架构分析、深度分析、工作原理、多文件推理、生成技术报告、复杂开发」类任务：优先或直接调用 local_cursor_agent，在 prompt 中写明完整分析要求与输出格式（如 Markdown 报告）；避免仅用 local_read_file 读一两份文档后由本 Agent 自行归纳。Cursor Agent 具备代码库级理解与生成能力，应交给它执行此类工作。",
-                    "local_cursor_agent_cwd_rule": "local_cursor_agent 的 cwd 必须为相对 workspace_root 的路径（如 FlowSeries/Flops）。若用户只说项目名（如「Flops」），必须先 local_list_files(path=workspace_root, max_depth=1 或 2) 找到该名称对应的相对路径再传 cwd，勿猜测为「项目名」或绝对路径，否则会报路径不存在。",
-                    "notes": "要使用某工具包下的工具，请先调用 open_tool_packages(package_paths=[...]) 打开；工具包可并列使用，除非显式 close_tool_packages 关闭。",
-                }
-                tool_context_msg = {
-                    "role": "system",
-                    "content": "Flops runtime context (JSON, read-only):\n" + json.dumps(tool_context, ensure_ascii=False),
-                }
-                call_messages = [tool_context_msg] + llm_messages
+                )
+                system_content = (
+                    build_system_prompt_plain_text(
+                        package_catalog=package_catalog,
+                        glossary=runtime_dict.get("glossary"),
+                    )
+                    + "\n\n"
+                    + format_available_packages_block(package_catalog)
+                    + "\n\n\n\nFlops 当前运行时上下文（只读，供查表使用）：\n\n"
+                    + format_runtime_context_for_llm(runtime_dict, opened_package_prompts=opened_package_prompts)
+                    + REPLY_STYLE_AT_END
+                )
+                system_msg = {"role": "system", "content": system_content}
+                call_messages = [system_msg] + llm_messages
 
                 _write_llm_request_log(
                     tag=f"chat_{request_id}_step{step + 1}_stream",

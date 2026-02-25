@@ -7,7 +7,10 @@
 /tools/general - 通用工具包（时间等）
 /tools/astro - 天文工具包（月相等）
 /tools/web_search - 网络搜索与有目标阅读工具包（搜索 + 对链接抓取并 LLM 概括）
+/tools/on_executor/basic - 执行端基础工具包（列目录、读文件、执行命令、探测运行方式）
+/tools/on_executor/coding - 执行端编程工具包（Cursor Agent）
 """
+from typing import List
 
 # 工具包元信息（用于给 Agent 展示目录结构）
 DOMAIN_INFO = {
@@ -31,6 +34,32 @@ DOMAIN_INFO = {
         "name": "网络搜索工具包",
         "description": "网络搜索（单条/并行多查询，返回 title/url/desc）+ 有目标阅读（对链接抓取并 LLM 概括，输入通常来自搜索结果）。",
     },
+    "/tools/on_executor/basic": {
+        "name": "执行端基础工具包",
+        "description": "在已连接执行端上执行的基础能力：列目录、读文件、执行命令、探测项目运行方式。需有在线执行端且打开本包后可用。",
+    },
+    "/tools/on_executor/coding": {
+        "name": "执行端编程工具包",
+        "description": "在已连接执行端上运行 Cursor Agent，完成代码级/项目级任务。需执行端具备 executor.cursor.agent 且打开本包后可用。",
+    },
+}
+
+# 各工具包的系统提示片段：打开该包时注入到 system。键为 path，与 DOMAIN_INFO 一致。
+# 用于「按需注入」：具体工具的使用规范写在各包此处，不写在中央 system，避免过拟合。
+PACKAGE_SYSTEM_PROMPTS = {
+    "/tools/flowtask": "",
+    "/tools/general": "",
+    "/tools/astro": "",
+    "/tools/web_search": """## 网络搜索工具包（已打开）
+- 当用户问的是外部事实、产品/工具能力、当前信息、或「有没有/是否支持/能不能」类问题时，打开本包并调用 web_search 执行搜索。
+- 搜索结果的 title/desc 仅供了解条目，不应作为最终信息源；须对选中的链接调用 goal_reading 展开阅读，最终回答基于 goal_reading 的产出并注明来源。未执行 goal_reading 不得给出事实性结论。""",
+    "/tools/on_executor/basic": """## 执行端基础工具包（已打开）
+- local_list_files、local_read_file、local_exec_command、local_detect_run_summary 均在当前默认/指定执行端上执行；多台在线且未绑定时须在调用中传 executor_id。
+- 路径参数为相对 workspace_root 或绝对路径；不确定项目在何路径时可先用 local_list_files 在 workspace_root 下列一层再传。""",
+    "/tools/on_executor/coding": """## 执行端编程工具包（已打开）
+- local_cursor_agent 的 cwd 必须为相对 workspace_root 的路径（如 FlowSeries/Flops）；用户只说项目名时先用 local_list_files 在 workspace_root 下找实际子路径再传 cwd。
+- 代码理解、架构分析、技术报告等优先交给 local_cursor_agent 在 prompt 中写明要求；只读分析类任务在 prompt 中要求 Cursor 只读不写。
+- 执行完成后用户界面已展示 Cursor 输出，本 Agent 简短收尾即可，不要复述长篇。""",
 }
 
 # 工具注册表结构
@@ -159,4 +188,21 @@ def get_tool_catalog_json(*, include_root: bool = True, include_parameters: bool
         )
 
     return {"root": "/tools", "packages": packages}
+
+
+def get_opened_package_prompts(opened_packages: List[str]) -> str:
+    """
+    根据当前已打开的工具包路径，拼接各包的系统提示片段（用于按需注入 system）。
+    仅当某包在 PACKAGE_SYSTEM_PROMPTS 中有非空内容时才追加。
+    """
+    parts = []
+    for path in opened_packages or []:
+        if not path or path == "/tools":
+            continue
+        prompt = PACKAGE_SYSTEM_PROMPTS.get(path, "").strip()
+        if prompt:
+            parts.append(prompt)
+    if not parts:
+        return ""
+    return "\n\n".join(parts)
 

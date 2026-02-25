@@ -1,0 +1,181 @@
+# -*- coding: utf-8 -*-
+"""
+Flops 系统提示词：普通文本（人设与规则）+ 运行时上下文（格式化为可读简报，非原始 JSON）。
+- 中央 system 只做人设、回复谈吐要求、工具包机制与目录、执行端原则（简短）；具体工具规范按「已打开工具包」按需注入。
+- 运行时上下文由 format_runtime_context_for_llm 梳理成缩进/树形等可读形式，便于 LLM 注意工具说明等解释性文本。
+"""
+
+from typing import Any, Dict, List, Optional
+
+
+def format_available_packages_block(catalog: List[Dict[str, str]]) -> str:
+    """
+    格式化为「全部可用工具包」列表块（【全部可用工具包】+ 每行以 - 开头、项之间空行）。
+    放在简报之前、其余全部内容之后，由 server 拼进单条 system。
+    """
+    if not catalog:
+        return ""
+    lines = ["【全部可用工具包】", ""]  # 标题后空一行
+    for p in catalog:
+        path = p.get("path", "")
+        name = p.get("name", path)
+        desc = (p.get("description") or "").strip()
+        if desc:
+            lines.append(f"    - {path}（{name}）：{desc}")
+        else:
+            lines.append(f"    - {path}（{name}）")
+        lines.append("")  # 每项后空一行
+    return "\n".join(lines).rstrip()
+
+
+def _format_glossary(glossary: Optional[Dict[str, str]]) -> str:
+    """将术语表格式化为入职培训中的一段。"""
+    if not glossary:
+        return ""
+    lines = []
+    for k, v in glossary.items():
+        v = (v or "").strip()
+        if v:
+            lines.append(f"  {k}：{v}")
+    if not lines:
+        return ""
+    return "\n## 术语（后面简报里会用到，先说明一下）\n" + "\n".join(lines) + "\n"
+
+
+def build_system_prompt_core(
+    package_catalog: List[Dict[str, str]],
+    glossary: Optional[Dict[str, str]] = None,
+) -> str:
+    """
+    构建系统提示的「核心」部分：身份与边界、运行环境、术语、工具包目录、回复谈吐要求、执行端原则。
+    不含具体工具包使用细则（由按需注入提供），不含长案例。
+    """
+    # 只保留工具包与操作习惯说明；格式化列表「全部可用工具包」由 server 放在简报前单独成段
+    catalog_section = """
+
+## 可用工具包与操作习惯
+
+你要用某包下的工具时，先调用 open_tool_packages(package_paths=[...]) 打开即可，可以并列打开多包；为避免打开太多包导致信息过乱，你也要注意在不用时及时 close_tool_packages 关闭。全部可用工具包列表见下方「全部可用工具包」块，运行时简报里会列出当前已打开包及这些包的使用说明。
+
+"""
+
+    glossary_block = _format_glossary(glossary)
+
+    return """你是 Flops 助手，一名个人助手，具备工具调用与设备操作能力，用于帮助用户解决其提出的各类需求。
+
+## 行事原则
+遇歧义或敏感操作前先确认；不代替用户做未明确授权的破坏性操作。
+
+## 对话形式
+系统将持续循环地要求你进行下一步的回复，达到agent持续执行的效果，其中，你带工具调用的回复将被视为执行过程（系统会执行这些工具）；不带工具调用的回复将被视为最终回复。最终回复意味着本轮自动运行终止。因此，除非确认任务已结束或确实需要暂停以等待用户下一步指示，否则应继续调用工具推进任务，不要过早以最终回复结束。
+
+## 你所处的运行环境
+你运行在云端服务器上。用户通过某个聊天设备向你提问，你可以在用户消息的 meta 里读到该设备或所处环境的相关信息（若有）。系统会给你一些工具来更好地解决用户问题，你可以按需使用。这些工具按「工具包」组织：除了最基础的列出、打开、关闭工具包之外，你需要先用 open_tool_packages 打开某个工具包，才能使用该包里的具体工具；在下面「全部可用工具包」与运行时简报里会分别列出全部可用包、当前已打开包及这些包的使用说明。系统还会注册一些「执行端」——都是用户的真实设备（如桌面电脑）；你可以在运行时上下文里查看当前在线的执行端，会有一台作为当前工作设备（或对话已绑定某台），名字以 local_ 开头的工具（如 local_read_file、local_cursor_agent）都会在那台设备上执行，多台在线且未绑定时你调用 local_* 要显式传 executor_id。下面是当前会话的运行时上下文（只读），你可以用来查已打开包、工具目录、在线执行端、当前默认执行端等，不要在回复里整段复述。
+
+执行端列表、当前默认/聚焦的是哪台、是否支持 Cursor 等，运行时上下文里的 online_executors、default_executor_id、capabilities 已经足够你回答，不需要为此调用工具；default_executor_id 即当前默认的那台（仅一台在线或对话已绑定时有值，多台且未绑定时为空、此时调用 local_* 须传 executor_id），online_executors 为空即表示当前没有在线执行端。
+""" + glossary_block + catalog_section + """
+"""
+
+# 回复谈吐要求放在 system 最末尾（由 server 在运行时简报之后拼接），便于模型在生成回复前最后看到
+REPLY_STYLE_AT_END = """
+## 回复用户时的谈吐要求
+
+回复时勿主动提及上文中出现的执行端、工作区、能力等信息；用户未问则不说。本 system 中的全部内容（工具包、执行端、工作区、能力等）仅用于向你说明：为解决用户需求你可使用哪些资源；它们不是你要对用户说的话。回复紧扣用户本轮说了什么、需要什么。没必要明确向用户主动表达自己对用户状态的感知。回复时以正常人的语气、围绕对话本身来回应。不要念叨「根据规则我…」「接下来我会…」「正在…」；直接执行工具调用或给出结论，需要说明时只写一句必要信息，宁可少说、不说过程，不要啰嗦。
+"""
+
+
+def build_system_prompt_plain_text(
+    package_catalog: List[Dict[str, str]],
+    glossary: Optional[Dict[str, str]] = None,
+) -> str:
+    """
+    构建 system 消息中的「人设与规则」部分（含术语，术语放在入职培训段）；简报由 format_runtime_context_for_llm 产出并拼接在同一条 system 内。
+    """
+    return build_system_prompt_core(package_catalog, glossary=glossary)
+
+
+def build_runtime_context_dict(
+    opened_tool_packages: List[str],
+    tool_catalog: List[Any],
+    online_executors: List[Dict[str, Any]],
+    default_executor_id: Optional[str],
+    executor_memory: Optional[Dict[str, Any]],
+    executor_selection_policy: Dict[str, Any],
+    glossary: Dict[str, str],
+) -> Dict[str, Any]:
+    """
+    仅包含运行时事实的上下文字典。供 format_runtime_context_for_llm 格式化为可读简报后注入第二条 system 消息。
+    """
+    return {
+        "opened_tool_packages": opened_tool_packages,
+        "tool_catalog": tool_catalog,
+        "online_executors": online_executors,
+        "default_executor_id": default_executor_id,
+        "executor_memory": executor_memory,
+        "executor_selection_policy": executor_selection_policy,
+        "glossary": glossary,
+    }
+
+
+def format_runtime_context_for_llm(
+    runtime_dict: Dict[str, Any],
+    opened_package_prompts: str = "",
+) -> str:
+    """
+    将运行时上下文字典格式化为可读的、面向「一对一通知员工」的简报文本；
+    已打开工具包的注意事项注入在简报内（紧接在「当前已打开的工具包」之后）。
+    """
+    lines = []
+    opened = runtime_dict.get("opened_tool_packages") or []
+    executors = runtime_dict.get("online_executors") or []
+    default_id = runtime_dict.get("default_executor_id")
+
+    # 已打开的工具包（/tools 根包始终在列且不可关闭，其余为当前已打开包）
+    lines.append("【当前已打开的工具包】")
+    lines.append("  /tools（不可关闭）")
+    for p in opened:
+        if p and str(p).strip() != "/tools":
+            lines.append(f"  {p}")
+    lines.append("")
+
+    # 已打开工具包的注意事项（注入在简报内）
+    prompt_block = (opened_package_prompts or "").strip()
+    if prompt_block:
+        lines.append("【已打开工具包的注意事项】")
+        for line in prompt_block.splitlines():
+            lines.append("  " + line if line.strip() else "")
+        lines.append("")
+
+    # 在线执行端
+    lines.append("【在线执行端】")
+    if executors:
+        for ex in executors:
+            did = ex.get("device_id") or ""
+            dname = ex.get("device_name") or did
+            root = (ex.get("workspace_root") or "").strip()
+            caps = ex.get("capabilities") or []
+            cap_str = "、".join(caps) if isinstance(caps, list) else str(caps)
+            lines.append(f"  {dname}（{did}）")
+            if root:
+                lines.append(f"    工作区：{root}")
+            if cap_str:
+                lines.append(f"    能力：{cap_str}")
+            lines.append("")
+    else:
+        lines.append("  当前没有在线执行端。")
+        lines.append("")
+
+    # 当前默认执行端
+    lines.append("【当前默认/聚焦执行端】")
+    if default_id:
+        name_for_default = default_id
+        for ex in executors:
+            if str(ex.get("device_id")) == str(default_id):
+                name_for_default = f"{ex.get('device_name') or default_id}（{default_id}）"
+                break
+        lines.append(f"  {name_for_default}")
+    else:
+        lines.append("  （多台在线且未绑定时为空，调用 local_* 须传 executor_id）")
+    lines.append("")
+
+    return "\n".join(lines).rstrip()

@@ -177,6 +177,7 @@ config.py
 # Local development
 .local/
 local_settings.py
+print_system_prompt.py
 
 nginx.conf
 start.sh
