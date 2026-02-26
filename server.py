@@ -33,7 +33,7 @@ from tools.navigation import (
 )
 from tools.general.tools import get_current_time_handler, get_moon_phase_handler, get_weather_handler, get_lunar_calendar_handler
 from tools.flowtask.tools import get_tasks_handler
-from tools.web_search import multi_web_search_handler, goal_reading_handler
+from tools.search_engine import multi_web_search_handler, goal_reading_handler
 from prompts import (
     build_system_prompt_plain_text,
     build_runtime_context_dict,
@@ -366,14 +366,14 @@ def init_tool_registry():
         get_lunar_calendar_handler,
     )
 
-    # 网络搜索：可传一条或多条搜索句，并行搜索后合并去重；数量由「每条 query 要的结果数」控制，默认 10（百度约 2 页）
+    # 搜索引擎：可传一条或多条搜索句，并行搜索后合并去重；数量由「每条 query 要的结果数」控制，默认 10
     register_tool(
-        "/tools/web_search",
-        "web_search",
+        "/tools/search_engine",
+        "search_engine",
         {
             "type": "function",
             "function": {
-                "name": "web_search",
+                "name": "search_engine",
                 "description": "使用搜索引擎获取与查询相关的一系列链接。支持并行多查询：queries 为数组，可传多条搜索句（如 [\"A\", \"B\", \"C\"]），一次调用并行执行，每条 query 取若干条结果后合并去重。仅产出链接列表，不获取页面正文。重要：不可只调用本工具即结束，须对结果做后续操作（如 read_pages）；结果中的 title、desc 不能作为事实依据，要得出可靠结论必须用 read_pages 阅读页面后再作答。搜索引擎可选三种（不传默认 duckduckgo-http），见 search_mode 参数说明。",
                 "parameters": {
                     "type": "object",
@@ -399,15 +399,15 @@ def init_tool_registry():
         multi_web_search_handler,
     )
 
-    # 读页面：对指定 URL 抓取并理解，与 web_search 同包；goal 可选
+    # 读页面：对指定 URL 抓取并理解，与 search_engine 同包；goal 可选
     register_tool(
-        "/tools/web_search",
+        "/tools/search_engine",
         "read_pages",
         {
             "type": "function",
             "function": {
                 "name": "read_pages",
-                "description": "读取网页内容：传入 items（数组，每项 {url, title?}）对每个 URL 抓取并概括。与 web_search 区别：本工具取回页面正文。建议传入 goal：说明你需要阅读工具帮你重点查找什么（如用户问题的要点），便于提取相关信息；不传则概括该页要点。",
+                "description": "读取网页内容：传入 items（数组，每项 {url, title?}）对每个 URL 抓取并概括。与 search_engine 区别：本工具取回页面正文。建议传入 goal：说明你需要阅读工具帮你重点查找什么（如用户问题的要点），便于提取相关信息；不传则概括该页要点。",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -773,14 +773,14 @@ async def execute_tool(tool_call, *, tool_domains: list, user_id: str, conversat
                     )
                 else:
                     result = await handler(user_id=user_id, access_token=access_token)
-            elif function_name in ("web_search", "read_pages"):
+            elif function_name in ("search_engine", "read_pages"):
                 # 搜索/阅读工具：注入用户配置（API Key、模型），与 agent 回答问题时一致
                 api_key = LITELLM_OPENROUTER_API_KEY
                 model = get_user_selected_model(user_id)
                 if isinstance(arguments, dict):
                     args = dict(arguments)
-                    # web_search：兼容 LLM 传 query（单条）而非 queries（列表）
-                    if function_name == "web_search" and "queries" not in args and "query" in args:
+                    # search_engine：兼容 LLM 传 query（单条）而非 queries（列表）
+                    if function_name == "search_engine" and "queries" not in args and "query" in args:
                         q = args.pop("query", None)
                         if q is not None:
                             args["queries"] = [q] if isinstance(q, str) else (q if isinstance(q, list) else [str(q)])

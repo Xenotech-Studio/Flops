@@ -1,4 +1,4 @@
-# 网络搜索（tools/web_search）与有目标阅读（tools/web_reading）依赖
+# 搜索引擎（tools/search_engine）与有目标阅读（tools/web_reading）依赖
 # 安装: pip install -r requirements-search.txt
 # 然后: playwright install chromium
 playwright>=1.40.0

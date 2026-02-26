@@ -2,7 +2,7 @@
 """
 固定脚本：测试 agent 并发多查询搜索 + 有目标阅读。
 
-与 AI 调用的 web_search 一致，仅在两种搜索方式间切换：
+与 AI 调用的 search_engine 工具一致，仅在两种搜索方式间切换：
 - baidu-playwright-headless：百度 + 无头浏览器（国内直连、无搜索 API 费用）
 - tencent-api：腾讯云联网搜索 API（需配置 TENCENT_SECRET_ID/SECRET_KEY）
 
@@ -12,14 +12,14 @@
 3. 可选：加 --reading 时对结果做「有目标阅读」；默认不触发
 
 运行：在项目根目录执行
-  python -m tools.web_search.test_concurrent_search
-  python -m tools.web_search.test_concurrent_search --search-mode tencent-api
-  python -m tools.web_search.test_concurrent_search --results-per-query 15 --reading
+  python -m tools.search_engine.test_concurrent_search
+  python -m tools.search_engine.test_concurrent_search --search-mode tencent-api
+  python -m tools.search_engine.test_concurrent_search --results-per-query 15 --reading
   自定义词条与目标（命令行）:
-  python -m tools.web_search.test_concurrent_search --queries "词1" --queries "词2" --search-goal "本次要达成的目标" --reading-goal "阅读时重点找什么"
-  python -m tools.web_search.test_concurrent_search --queries "A|B|C" --search-goal "目标"
+  python -m tools.search_engine.test_concurrent_search --queries "词1" --queries "词2" --search-goal "本次要达成的目标" --reading-goal "阅读时重点找什么"
+  python -m tools.search_engine.test_concurrent_search --queries "A|B|C" --search-goal "目标"
   环境变量覆盖（未传对应参数时生效）:
-  FLOPS_TEST_QUERIES="词1|词2" FLOPS_TEST_SEARCH_GOAL="目标" python -m tools.web_search.test_concurrent_search
+  FLOPS_TEST_QUERIES="词1|词2" FLOPS_TEST_SEARCH_GOAL="目标" python -m tools.search_engine.test_concurrent_search
 """
 from __future__ import annotations
 
@@ -33,7 +33,7 @@ from pathlib import Path
 # 项目根
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from tools.web_search.tools import (
+from tools.search_engine.tools import (
     multi_web_search_handler,
     SEARCH_MODE_BAIDU_PLAYWRIGHT,
     SEARCH_MODE_TENCENT_API,
@@ -70,7 +70,7 @@ async def main() -> None:
         "--search-mode",
         default=SEARCH_MODE_TENCENT_API,
         choices=(SEARCH_MODE_BAIDU_PLAYWRIGHT, SEARCH_MODE_TENCENT_API, SEARCH_MODE_DUCKDUCKGO_HTTP),
-        help="搜索方式，与 AI 调用的 web_search 一致。默认 tencent-api",
+        help="搜索方式，与 AI 调用的 search_engine 一致。默认 tencent-api",
     )
     parser.add_argument("--results-per-query", type=int, default=10, help="每条 query 要的结果数（1～50），默认 10；百度约 1 页")
     parser.add_argument("--model", type=str, default=None, help="搜索抽取用的 LLM 模型 ID（默认用模块内 SEARCH_EXTRACT_LLM_MODEL）")

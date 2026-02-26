@@ -6,7 +6,7 @@
 /tools/flowtask - FlowTask 工具包
 /tools/general - 通用工具包（时间等）
 /tools/astro - 天文工具包（月相等）
-/tools/web_search - 搜索引擎 + 读页面工具包（search 得链接列表，read_pages 取页面正文）
+/tools/search_engine - 搜索引擎 + 读页面工具包（search_engine 得链接列表，read_pages 取页面正文）
 /tools/on_executor/basic - 执行端基础工具包（列目录、读文件、执行命令、探测运行方式）
 /tools/on_executor/coding - 执行端编程工具包（Cursor Agent）
 """
@@ -30,9 +30,9 @@ DOMAIN_INFO = {
         "name": "天文工具包",
         "description": "包含月相等天文相关工具。",
     },
-    "/tools/web_search": {
+    "/tools/search_engine": {
         "name": "搜索引擎与读页面工具包",
-        "description": "web_search：支持多条 queries 并行搜索；read_pages：传入 items 抓取并理解页面，建议带 goal 指明阅读重点。先 search 得链接，再 read_pages 读选中页。",
+        "description": "search_engine：支持多条 queries 并行搜索；read_pages：传入 items 抓取并理解页面，建议带 goal 指明阅读重点。先 search_engine 得链接，再 read_pages 读选中页。",
     },
     "/tools/on_executor/basic": {
         "name": "执行端基础工具包",
@@ -50,12 +50,12 @@ PACKAGE_SYSTEM_PROMPTS = {
     "/tools/flowtask": "",
     "/tools/general": "",
     "/tools/astro": "",
-    "/tools/web_search": """## 搜索引擎与读页面工具包（已打开）
-- web_search：支持并行多查询——queries 为数组，可一次传多条搜索句（如 [\"角度1\", \"角度2\"]），并行执行后合并去重。多角度/多关键词时用一条调用传多条 queries，不要拆成多次单条调用。仅产出链接列表，不获取页面正文。搜索结果的 title、desc 只供参考，不能作为事实依据；要确定实情须对选中链接用 read_pages。可考虑用 read_pages 并行读全部结果，也不会多花很多时间。
+    "/tools/search_engine": """## 搜索引擎与读页面工具包（已打开）
+- search_engine：支持并行多查询——queries 为数组，可一次传多条搜索句（如 [\"角度1\", \"角度2\"]），并行执行后合并去重。多角度/多关键词时用一条调用传多条 queries，不要拆成多次单条调用。仅产出链接列表，不获取页面正文。搜索结果的 title、desc 只供参考，不能作为事实依据；要确定实情须对选中链接用 read_pages。可考虑用 read_pages 并行读全部结果，也不会多花很多时间。
 - 搜索引擎三选一（search_mode 参数，不传默认 duckduckgo-http）：(1) duckduckgo-http（默认）——DuckDuckGo HTTP 抓取，结果更接近一手信息与官方文档，适合技术、文档、事实查证；(2) tencent-api——腾讯云联网搜索，稳定、摘要好、中文内容多，需要稳定或偏中文经验时可选；(3) baidu-playwright-headless——百度无头浏览器，已弃用，不要选用。
-- read_pages：传入 items（数组，每项含 url）读取页面内容。建议带上 goal：说明要重点查找什么（如用户问题的要点），便于从页面中提取相关信息；不传则概括该页要点。需要某链接的正文时用本工具，不要再用 web_search。
-- 当用户问外部事实、产品能力、当前信息等时，先 web_search 得链接（多角度时传多条 queries），再对选中链接用 read_pages 取正文（建议传 goal）；事实性结论必须基于 read_pages 的产出并注明来源，不得仅凭搜索结果中的 title/desc 作答。
-- 永远不可以只调用 web_search 就结束；搜到链接后必须做后续操作（如用 read_pages 读选中页），再基于阅读结果回答。""",
+- read_pages：传入 items（数组，每项含 url）读取页面内容。建议带上 goal：说明要重点查找什么（如用户问题的要点），便于从页面中提取相关信息；不传则概括该页要点。需要某链接的正文时用本工具，不要再用 search_engine。
+- 当用户问外部事实、产品能力、当前信息等时，先 search_engine 得链接（多角度时传多条 queries），再对选中链接用 read_pages 取正文（建议传 goal）；事实性结论必须基于 read_pages 的产出并注明来源，不得仅凭搜索结果中的 title/desc 作答。
+- 永远不可以只调用 search_engine 就结束；搜到链接后必须做后续操作（如用 read_pages 读选中页），再基于阅读结果回答。""",
     "/tools/on_executor/basic": """## 执行端基础工具包（已打开）
 - local_list_files、local_read_file、local_exec_command、local_detect_run_summary 均在当前默认/指定执行端上执行；多台在线且未绑定时须在调用中传 executor_id。
 - 路径参数为相对 workspace_root 或绝对路径；不确定项目在何路径时可先用 local_list_files 在 workspace_root 下列一层再传。""",

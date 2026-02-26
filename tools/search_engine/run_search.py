@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """
 独立运行：从搜索词打开指定搜索引擎，将页面压缩为 DOM 树输出。
-用法: python -m tools.web_search.run_search "你的搜索词"
-      python -m tools.web_search.run_search "你的搜索词" --engine baidu
-      python -m tools.web_search.run_search "你的搜索词" --headless --pages 2
-      python -m tools.web_search.run_search "你的搜索词" --extract   # 用千问抽结构化 JSON（需 LITELLM_OPENROUTER_API_KEY）
-      python -m tools.web_search.run_search "你的搜索词" --pages 2 --top 5 --extract
-      FLOPS_SEARCH_HEADLESS=1 python -m tools.web_search.run_search "你的搜索词"
+用法: python -m tools.search_engine.run_search "你的搜索词"
+      python -m tools.search_engine.run_search "你的搜索词" --engine baidu
+      python -m tools.search_engine.run_search "你的搜索词" --headless --pages 2
+      python -m tools.search_engine.run_search "你的搜索词" --extract   # 用千问抽结构化 JSON（需 LITELLM_OPENROUTER_API_KEY）
+      python -m tools.search_engine.run_search "你的搜索词" --pages 2 --top 5 --extract
+      FLOPS_SEARCH_HEADLESS=1 python -m tools.search_engine.run_search "你的搜索词"
 引擎: --engine google | baidu | bilibili（默认 google）
 可调: --pages N 抓取页数（默认 3）；--top N 抽取条数（仅 --extract 时有效，默认 10）
 """
@@ -17,7 +17,7 @@ import json
 # 允许在项目根目录执行
 sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parents[2]))
 
-from tools.web_search.google_search import web_search
+from tools.search_engine.engine_crawler import web_search
 
 _VALID_ENGINES = ("google", "baidu", "bilibili")
 

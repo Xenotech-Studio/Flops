@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
 对 20 组 (queries, goal) 分别用 tencent-api 与 duckduckgo-http 搜索，top_n=5，
-将结果整理到 flowseries/Flops/tools/web_search/SEARCH_COMPARE_README.md。
-在项目根目录执行: python -m tools.web_search.run_20_search_compare
+将结果整理到 flowseries/Flops/tools/search_engine/SEARCH_COMPARE_README.md。
+在项目根目录执行: python -m tools.search_engine.run_20_search_compare
 """
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from tools.web_search.tools import (
+from tools.search_engine.tools import (
     multi_web_search_handler,
     SEARCH_MODE_TENCENT_API,
     SEARCH_MODE_DUCKDUCKGO_HTTP,

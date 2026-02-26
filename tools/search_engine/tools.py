@@ -1,5 +1,5 @@
 """
-网络搜索与有目标阅读的 handler，均属 /tools/web_search 工具包。
+搜索引擎与有目标阅读的 handler，均属 /tools/search_engine 工具包。
 API Key 与模型由云端 execute_tool 注入用户配置，不写死在工具内。
 无显示器/显卡的 Linux 服务器上请传 headless=True（或依赖自动检测：无 DISPLAY 时默认 headless）。
 部署时需安装：pip install playwright && playwright install chromium；部分 Linux 需先执行 playwright install-deps。
@@ -10,7 +10,7 @@ import sys
 import time
 from typing import Any
 
-from .google_search import web_search, web_search_multi_queries, pick_top_n_results_via_llm_mask
+from .engine_crawler import web_search, web_search_multi_queries, pick_top_n_results_via_llm_mask
 from .tencent_search import tencent_web_search
 from tools.web_reading import read_pages_with_goal_parallel
 

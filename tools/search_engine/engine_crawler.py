@@ -1,9 +1,8 @@
 """
-多引擎网页搜索（Playwright）
+多引擎爬虫式搜索（任意搜索引擎结果页抓取）
 
-从搜索词打开指定搜索引擎页面，用 page.content() 取回 HTML，在 Python 端解析并压缩为树，
-不向页面注入任何脚本，避免被站点拦截。
-支持：google, baidu, bilibili。
+从搜索词打开指定搜索引擎结果页，用 Playwright 或 HTTP 取回 HTML，在 Python 端解析并压缩，
+不向页面注入任何脚本，避免被站点拦截。支持：google, baidu, bilibili, duckduckgo。
 """
 
 from __future__ import annotations

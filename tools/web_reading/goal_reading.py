@@ -26,7 +26,7 @@ except Exception:
 
 # 与搜索抽取共用同一模型与 Key 配置
 try:
-    from tools.web_search.google_search import (
+    from tools.search_engine.engine_crawler import (
         SEARCH_EXTRACT_LLM_MODEL as _READER_LLM_MODEL,
         _SEARCH_EXTRACT_OPENROUTER_API_KEY as _READER_API_KEY_DEFAULT,
     )
