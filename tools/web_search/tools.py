@@ -96,18 +96,18 @@ async def multi_web_search_handler(
     if not isinstance(queries, list):
         queries = [queries] if queries is not None else []
     q_list = [str(q).strip() for q in queries if str(q).strip()]
+    mode = (search_mode or SEARCH_MODE_BAIDU_PLAYWRIGHT).strip().lower()
     if not q_list:
-        return {"success": False, "error": "queries 不能为空"}
+        return {"success": False, "error": "queries 不能为空", "search_mode_used": mode}
 
     num_pages = max(1, min(5, int(num_pages)))
     top_n = max(1, min(50, int(top_n)))
-    mode = (search_mode or SEARCH_MODE_BAIDU_PLAYWRIGHT).strip().lower()
 
     if mode == SEARCH_MODE_TENCENT_API:
         result = await asyncio.to_thread(tencent_web_search, q_list, top_n=top_n)
         if not result.get("success"):
-            return {"success": False, "error": result.get("error") or "腾讯云搜索失败"}
-        return {"success": True, "results": result.get("results") or []}
+            return {"success": False, "error": result.get("error") or "腾讯云搜索失败", "search_mode_used": SEARCH_MODE_TENCENT_API}
+        return {"success": True, "results": result.get("results") or [], "search_mode_used": SEARCH_MODE_TENCENT_API}
 
     # baidu-playwright-headless（默认）或未识别的 mode
     engine = (search_engine or "baidu").strip().lower() or "baidu"
@@ -126,10 +126,10 @@ async def multi_web_search_handler(
         model=model,
     )
     if not result.get("success"):
-        return {"success": False, "error": result.get("error") or "搜索失败"}
+        return {"success": False, "error": result.get("error") or "搜索失败", "search_mode_used": SEARCH_MODE_BAIDU_PLAYWRIGHT}
     results = result.get("results") or []
     results = await _resolve_baidu_result_urls(results, engine)
-    return {"success": True, "results": results}
+    return {"success": True, "results": results, "search_mode_used": SEARCH_MODE_BAIDU_PLAYWRIGHT}
 
 
 async def goal_reading_handler(

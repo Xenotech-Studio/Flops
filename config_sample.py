@@ -14,6 +14,13 @@ LITELLM_OPENROUTER_API_KEY = "sk-xxx"
 # PROXY_URL = "http://127.0.0.1:7890"
 
 # --------------------
+# 腾讯云 API 密钥（与 COS 上传、联网搜索 search_mode=tencent-api 共用）
+# --------------------
+# 不配置时，COS 与联网搜索会使用 user_system/cos_upload 中的默认密钥。若需单独配置可在此填写。
+# TENCENT_SECRET_ID = "your-secret-id"
+# TENCENT_SECRET_KEY = "your-secret-key"
+
+# --------------------
 # Debug：记录每次发给 LLM 的原始请求
 # --------------------
 # 说明：

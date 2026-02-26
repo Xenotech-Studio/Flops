@@ -7,15 +7,9 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 from typing import Any
 
 logger = logging.getLogger(__name__)
-
-# 环境变量（与腾讯云控制台 API 密钥一致，可与 COS 共用）
-TENCENT_SECRET_ID_ENV = "TENCENT_SECRET_ID"
-TENCENT_SECRET_KEY_ENV = "TENCENT_SECRET_KEY"
-
 
 def tencent_web_search(
     queries: list[str],
@@ -27,11 +21,25 @@ def tencent_web_search(
     """
     调用腾讯云联网搜索 API（SearchPro），多查询依次请求后合并去重、按相关性取前 top_n 条。
     返回与 multi_web_search_handler 一致：{"success": True, "results": [{"title", "url", "desc"}, ...]} 或 {"success": False, "error": "..."}。
+    密钥来源（按优先级）：传入参数 → config.TENCENT_SECRET_ID/SECRET_KEY → user_system.cos_upload.get_tencent_credentials()（与 COS 共用）。
     """
-    secret_id = (secret_id or os.environ.get(TENCENT_SECRET_ID_ENV) or "").strip()
-    secret_key = (secret_key or os.environ.get(TENCENT_SECRET_KEY_ENV) or "").strip()
+    secret_id = (secret_id or "").strip()
+    secret_key = (secret_key or "").strip()
     if not secret_id or not secret_key:
-        return {"success": False, "error": "未配置腾讯云 API 密钥（TENCENT_SECRET_ID / TENCENT_SECRET_KEY）"}
+        try:
+            import config as _config
+            secret_id = (secret_id or getattr(_config, "TENCENT_SECRET_ID", "") or "").strip()
+            secret_key = (secret_key or getattr(_config, "TENCENT_SECRET_KEY", "") or "").strip()
+        except Exception:
+            pass
+    if not secret_id or not secret_key:
+        try:
+            from user_system.cos_upload import get_tencent_credentials
+            secret_id, secret_key = get_tencent_credentials()
+        except Exception:
+            pass
+    if not (secret_id and secret_key):
+        return {"success": False, "error": "未配置腾讯云 API 密钥（在 config.py 中配置 TENCENT_SECRET_ID / TENCENT_SECRET_KEY，或与 COS 共用 user_system）"}
 
     q_list = [str(q).strip() for q in (queries or []) if str(q).strip()]
     if not q_list:
