@@ -374,7 +374,7 @@ def init_tool_registry():
             "type": "function",
             "function": {
                 "name": "search_engine",
-                "description": "使用搜索引擎获取与查询相关的一系列链接。支持并行多查询：queries 为数组，可传多条搜索句（如 [\"A\", \"B\", \"C\"]），一次调用并行执行，每条 query 取若干条结果后合并去重。仅产出链接列表，不获取页面正文。重要：不可只调用本工具即结束，须对结果做后续操作（如 read_pages）；结果中的 title、desc 不能作为事实依据，要得出可靠结论必须用 read_pages 阅读页面后再作答。搜索引擎可选三种（不传默认 duckduckgo-http），见 search_mode 参数说明。",
+                "description": "使用搜索引擎获取与查询相关的一系列链接。支持并行多查询：queries 为数组，可传多条搜索句（如 [\"A\", \"B\", \"C\"]），一次调用并行执行后合并去重。多条 query 时必须提供 top_n（正整数）和 search_goal；单条 query 时可选。仅产出链接列表，不获取页面正文；须对结果做后续操作（如 read_pages），结果中的 title、desc 不能作为事实依据。搜索引擎见 search_mode 参数（不传默认 duckduckgo-http）。",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -384,8 +384,8 @@ def init_tool_registry():
                             "description": "参数名必须为 queries（复数）。搜索句数组：单条传 [\"搜索词\"]，多条传 [\"词1\", \"词2\", ...] 会并行执行，每条取 results_per_query 条后合并去重。多角度查证时优先传多条。",
                         },
                         "results_per_query": {"type": "integer", "description": "每条 query 要的结果数（1～50），默认 10。DDG/百度等按每页约 10 条推算页数；腾讯 API 每条请求取前 N 条后合并。"},
-                        "top_n": {"type": "integer", "description": "合并去重后若结果条数大于 top_n，则用 LLM 再筛出最相关的 top_n 条作为最终返回。0 或不传表示不筛、返回全部；传正整数（如 8）则只返回筛选后的 top_n 条。"},
-                        "search_goal": {"type": "string", "description": "可选。本次批量搜索的总目标/意图（例如：对比 A 与 B、综述某主题、为写报告收集材料）。当传多条 queries 且使用了 top_n 时强烈建议填写，便于 LLM 选出最能服务该目标的 n 条结果；不传则仅综合考量各条 query。"},
+                        "top_n": {"type": "integer", "description": "合并去重后用 LLM 筛出最相关的 top_n 条。当 queries 为多条时必传且须为正整数（如 5、8）；单条 query 时可传 0 或不传表示不筛、返回全部。"},
+                        "search_goal": {"type": "string", "description": "本次批量搜索的总目标/意图（例如：对比 A 与 B、综述某主题、为写报告收集材料）。当 queries 为多条时必传，便于 LLM 按该目标筛选 top_n 条；单条 query 时可选。"},
                         "search_mode": {
                             "type": "string",
                             "enum": ["duckduckgo-http", "tencent-api", "baidu-playwright-headless"],
