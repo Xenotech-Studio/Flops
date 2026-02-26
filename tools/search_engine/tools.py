@@ -178,8 +178,7 @@ async def goal_reading_handler(
     headless: bool | None = None,
 ) -> dict[str, Any]:
     """
-    并行有目标阅读：默认 HTTP 爬虫（不依赖本地浏览器），可选浏览器。
-    fetch_mode: "http"|"crawler"|"browser"；use_browser 为 True 时等价于 browser。不传时默认 http。
+    并行有目标阅读：默认无头浏览器（Playwright）抓取，走代理；不传 use_browser 时即用浏览器。
     """
     if not items or not isinstance(items, list):
         return {"success": False, "error": "items 不能为空，且需为列表"}

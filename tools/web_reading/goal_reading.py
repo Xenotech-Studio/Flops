@@ -1,7 +1,7 @@
 """
 有目标阅读：针对「阅读与学习」的网页阅读任务。
 
-- 抓取 URL：默认使用 HTTP 爬虫（httpx，不依赖本地浏览器）；可选 use_browser=True 使用 Playwright。
+- 抓取 URL：默认使用无头浏览器（Playwright），走代理；可选 use_browser=False 改用 HTTP 爬虫（httpx）。
 - 阅读向瘦身（提炼正文，与「找链接」的搜索瘦身不同）→ 一次 LLM 产出：
   - 简单概括：有没有用、是什么来源、如何介绍内容、是否可靠
   - 与目标相关的 takeaway：可用来回答的要点、有用原文引用
@@ -230,7 +230,7 @@ def read_page_with_goal(
     url: str,
     goal: str,
     *,
-    use_browser: bool = False,
+    use_browser: bool = True,
     headless: bool = True,
     max_text_chars: int = _READER_MAX_TEXT_CHARS,
     api_key: str | None = None,
@@ -351,7 +351,7 @@ async def read_pages_with_goal_parallel(
     items: list[dict[str, Any]],
     goal: str,
     *,
-    use_browser: bool = False,
+    use_browser: bool = True,
     headless: bool = True,
     max_text_chars: int = _READER_MAX_TEXT_CHARS,
     api_key: str | None = None,
