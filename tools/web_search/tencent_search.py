@@ -11,15 +11,33 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
+# desc 截断：最多保留前 30 字，从第 30 字起向后找标点/空格作为截断点，结尾加省略号
+_DESC_MAX_LEN = 30
+_DESC_BREAK_CHARS = frozenset("。，、．,.;:!?；：！？\t\n\r ")
+
+
+def _truncate_desc_at_break(s: str, max_len: int = _DESC_MAX_LEN) -> str:
+    """保留前 max_len 字；超长则从 max_len 起向后找标点或空格截断，末尾加 …。"""
+    s = (s or "").strip()
+    if len(s) <= max_len:
+        return s
+    search_region = s[max_len : max_len + 15]  # 最多向后看 15 字
+    for i, c in enumerate(search_region):
+        if c in _DESC_BREAK_CHARS:
+            return s[: max_len + i + 1] + "…"
+    return s[:max_len] + "…"
+
+
 def tencent_web_search(
     queries: list[str],
     *,
-    top_n: int = 10,
+    results_per_query: int = 10,
     secret_id: str | None = None,
     secret_key: str | None = None,
 ) -> dict[str, Any]:
     """
-    调用腾讯云联网搜索 API（SearchPro），多查询依次请求后合并去重、按相关性取前 top_n 条。
+    调用腾讯云联网搜索 API（SearchPro），多查询依次请求。
+    每条 query 按 API 返回的 score 取前 results_per_query 条，合并后按 URL 去重返回。默认每条 10 条。
     返回与 multi_web_search_handler 一致：{"success": True, "results": [{"title", "url", "desc"}, ...]} 或 {"success": False, "error": "..."}。
     密钥来源（按优先级）：传入参数 → config.TENCENT_SECRET_ID/SECRET_KEY → user_system.cos_upload.get_tencent_credentials()（与 COS 共用）。
     """
@@ -45,7 +63,7 @@ def tencent_web_search(
     if not q_list:
         return {"success": False, "error": "queries 不能为空"}
 
-    top_n = max(1, min(50, int(top_n)))
+    results_per_query = max(1, min(50, int(results_per_query)))
 
     try:
         from tencentcloud.common.credential import Credential
@@ -74,6 +92,7 @@ def tencent_web_search(
             continue
         if not getattr(resp, "Pages", None):
             continue
+        query_items: list[dict[str, Any]] = []
         for item in resp.Pages:
             if not isinstance(item, str):
                 continue
@@ -82,15 +101,23 @@ def tencent_web_search(
             except json.JSONDecodeError:
                 continue
             url = (obj.get("url") or "").strip()
-            if not url or url in seen_urls:
+            if not url:
                 continue
-            seen_urls.add(url)
             title = (obj.get("title") or "").strip()
             passage = (obj.get("passage") or "").strip()
             score = float(obj.get("score", 0)) if obj.get("score") is not None else 0.0
-            all_results.append({"title": title, "url": url, "desc": passage, "_score": score})
+            query_items.append({"title": title, "url": url, "desc": _truncate_desc_at_break(passage), "_score": score})
+        query_items.sort(key=lambda x: x.get("_score", 0), reverse=True)
+        taken = 0
+        for r in query_items:
+            if taken >= results_per_query:
+                break
+            url = r["url"]
+            if url in seen_urls:
+                continue
+            seen_urls.add(url)
+            all_results.append({"title": r["title"], "url": url, "desc": r["desc"]})
+            taken += 1
 
-    # 按 score 降序后取前 top_n
-    all_results.sort(key=lambda x: x.get("_score", 0), reverse=True)
-    results = [{"title": r["title"], "url": r["url"], "desc": r["desc"]} for r in all_results[:top_n]]
+    results = [{"title": r["title"], "url": r["url"], "desc": r["desc"]} for r in all_results]
     return {"success": True, "results": results}

@@ -52,6 +52,7 @@ PACKAGE_SYSTEM_PROMPTS = {
     "/tools/astro": "",
     "/tools/web_search": """## 搜索引擎与读页面工具包（已打开）
 - web_search：支持并行多查询——queries 为数组，可一次传多条搜索句（如 [\"角度1\", \"角度2\"]），并行执行后合并去重。多角度/多关键词时用一条调用传多条 queries，不要拆成多次单条调用。仅产出链接列表，不获取页面正文。搜索结果的 title、desc 只供参考，不能作为事实依据；要确定实情须对选中链接用 read_pages。可考虑用 read_pages 并行读全部结果，也不会多花很多时间。
+- 搜索引擎三选一（search_mode 参数，不传默认 duckduckgo-http）：(1) duckduckgo-http（默认）——DuckDuckGo HTTP 抓取，结果更接近一手信息与官方文档，适合技术、文档、事实查证；(2) tencent-api——腾讯云联网搜索，稳定、摘要好、中文内容多，需要稳定或偏中文经验时可选；(3) baidu-playwright-headless——百度无头浏览器，已弃用，不要选用。
 - read_pages：传入 items（数组，每项含 url）读取页面内容。建议带上 goal：说明要重点查找什么（如用户问题的要点），便于从页面中提取相关信息；不传则概括该页要点。需要某链接的正文时用本工具，不要再用 web_search。
 - 当用户问外部事实、产品能力、当前信息等时，先 web_search 得链接（多角度时传多条 queries），再对选中链接用 read_pages 取正文（建议传 goal）；事实性结论必须基于 read_pages 的产出并注明来源，不得仅凭搜索结果中的 title/desc 作答。
 - 永远不可以只调用 web_search 就结束；搜到链接后必须做后续操作（如用 read_pages 读选中页），再基于阅读结果回答。""",

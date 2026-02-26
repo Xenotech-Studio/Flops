@@ -366,7 +366,7 @@ def init_tool_registry():
         get_lunar_calendar_handler,
     )
 
-    # 网络搜索：可传一条或多条搜索句，并行搜索后汇总出最相关的 n 个结果；默认 5 条，可由模型自定
+    # 网络搜索：可传一条或多条搜索句，并行搜索后合并去重；数量由「每条 query 要的结果数」控制，默认 10（百度约 2 页）
     register_tool(
         "/tools/web_search",
         "web_search",
@@ -374,21 +374,22 @@ def init_tool_registry():
             "type": "function",
             "function": {
                 "name": "web_search",
-                "description": "使用搜索引擎获取与查询相关的一系列链接。支持并行多查询：queries 为数组，可传多条搜索句（如 [\"A\", \"B\", \"C\"]），一次调用并行执行后合并去重、取最相关 n 条，多角度/多关键词时尽量一次传多条而非多次单条调用。仅产出链接列表，不获取页面正文。重要：不可只调用本工具即结束，须对结果做后续操作（如 read_pages）；结果中的 title、desc 不能作为事实依据，要得出可靠结论必须用 read_pages 阅读页面后再作答。",
+                "description": "使用搜索引擎获取与查询相关的一系列链接。支持并行多查询：queries 为数组，可传多条搜索句（如 [\"A\", \"B\", \"C\"]），一次调用并行执行，每条 query 取若干条结果后合并去重。仅产出链接列表，不获取页面正文。重要：不可只调用本工具即结束，须对结果做后续操作（如 read_pages）；结果中的 title、desc 不能作为事实依据，要得出可靠结论必须用 read_pages 阅读页面后再作答。搜索引擎可选三种（不传默认 duckduckgo-http），见 search_mode 参数说明。",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "queries": {
                             "type": "array",
                             "items": {"type": "string"},
-                            "description": "参数名必须为 queries（复数）。搜索句数组：单条传 [\"搜索词\"]，多条传 [\"词1\", \"词2\", ...] 会并行执行后合并去重、按相关性取前 n 条。多角度查证时优先传多条。",
+                            "description": "参数名必须为 queries（复数）。搜索句数组：单条传 [\"搜索词\"]，多条传 [\"词1\", \"词2\", ...] 会并行执行，每条取 results_per_query 条后合并去重。多角度查证时优先传多条。",
                         },
-                        "num_pages": {"type": "integer", "description": "每条查询抓取页数（1～5），默认 1。仅对 baidu-playwright-headless 生效；tencent-api 忽略。"},
-                        "top_n": {"type": "integer", "description": "汇总后保留的最相关结果数量（1～50），默认 5。可根据问题需要自行决定。"},
+                        "results_per_query": {"type": "integer", "description": "每条 query 要的结果数（1～50），默认 10。DDG/百度等按每页约 10 条推算页数；腾讯 API 每条请求取前 N 条后合并。"},
+                        "top_n": {"type": "integer", "description": "合并去重后若结果条数大于 top_n，则用 LLM 再筛出最相关的 top_n 条作为最终返回。0 或不传表示不筛、返回全部；传正整数（如 8）则只返回筛选后的 top_n 条。"},
+                        "search_goal": {"type": "string", "description": "可选。本次批量搜索的总目标/意图（例如：对比 A 与 B、综述某主题、为写报告收集材料）。当传多条 queries 且使用了 top_n 时强烈建议填写，便于 LLM 选出最能服务该目标的 n 条结果；不传则仅综合考量各条 query。"},
                         "search_mode": {
                             "type": "string",
-                            "enum": ["baidu-playwright-headless", "tencent-api"],
-                            "description": "搜索方式。baidu-playwright-headless：百度+无头浏览器抓取（国内直连、无搜索 API 费用）。tencent-api：腾讯云联网搜索 API（国内直连、需开通并配置 TENCENT_SECRET_ID/SECRET_KEY）。不传默认 baidu-playwright-headless。",
+                            "enum": ["duckduckgo-http", "tencent-api", "baidu-playwright-headless"],
+                            "description": "搜索引擎与抓取方式，不传时默认 duckduckgo-http。三选一：duckduckgo-http（默认）：DuckDuckGo HTML 版 HTTP 抓取，结果更接近一手信息/官方文档，适合技术、文档、事实查证；tencent-api：腾讯云联网搜索 API，稳定、摘要丰富、中文 UGC 多，适合要稳定或偏中文经验时；baidu-playwright-headless：百度+无头浏览器，已弃用，不要选用。",
                         },
                     },
                     "required": ["queries"],

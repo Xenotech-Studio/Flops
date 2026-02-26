@@ -23,9 +23,19 @@ from tools.proxy_config import get_playwright_proxy, get_proxy_url
 
 logger = logging.getLogger(__name__)
 
+
+def _log_stage(name: str, sec: float) -> None:
+    """各阶段耗时：打印到 stderr 并写 logger，便于追踪。"""
+    msg = "[搜索耗时] %s: %.2f s" % (name, sec)
+    logger.info(msg)
+    print(msg, file=sys.stderr)
+
+
 # 千问抽取：模型 ID 与 OpenRouter API Key（环境变量 LITELLM_OPENROUTER_API_KEY 可覆盖 Key）
-SEARCH_EXTRACT_LLM_MODEL = "openrouter/qwen/qwen-plus"
-# SEARCH_EXTRACT_LLM_MODEL = "openrouter/deepseek/deepseek-v3.2"
+# 实测同条件下 LLM 阶段耗时：Gemini Flash 17s < qwen-plus 27s < gpt-4o-mini 39s < Claude Haiku 59s
+SEARCH_EXTRACT_LLM_MODEL = "openrouter/google/gemini-2.0-flash-001"
+# SEARCH_EXTRACT_LLM_MODEL = "openrouter/qwen/qwen-plus"
+# SEARCH_EXTRACT_LLM_MODEL = "openrouter/openai/gpt-4o-mini"
 _SEARCH_EXTRACT_OPENROUTER_API_KEY = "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"
 _SEARCH_EXTRACT_MAX_HTML_CHARS = 120000  # 超长 HTML 截断，避免超上下文
 
@@ -37,10 +47,11 @@ _ENGINE_ORIGINS: dict[str, str] = {
     "google": "https://www.google.com",
     "baidu": "https://www.baidu.com",
     "bilibili": "https://www.bilibili.com",
+    "duckduckgo": "https://html.duckduckgo.com",
 }
 
 # 搜索引擎：base URL（不含查询）、查询参数名、分页方式（pageno 从 1 起）
-# 分页：start = (p-1)*10 | first = (p-1)*10+1 | pn = (p-1)*10 | page = p
+# 分页：start = (p-1)*10 | first = (p-1)*10+1 | pn = (p-1)*10 | page = p | ddg: s=(p-1)*30, dc=(p-1)*30+1
 _SEARCH_ENGINES: dict[str, dict[str, Any]] = {
     "google": {
         "base": "https://www.google.com/search",
@@ -56,6 +67,11 @@ _SEARCH_ENGINES: dict[str, dict[str, Any]] = {
         "base": "https://search.bilibili.com/all",
         "query_param": "keyword",
         "pagination": "page",  # page=1,2,3,...
+    },
+    "duckduckgo": {
+        "base": "https://html.duckduckgo.com/html",
+        "query_param": "q",
+        "pagination": "ddg",  # s=(p-1)*30, dc=(p-1)*30+1，第 1 页可不带
     },
 }
 
@@ -79,6 +95,9 @@ def _build_search_url(engine: str, query: str, pageno: int) -> str:
             parts.append(f"pn={(pageno - 1) * 10}")
         elif pag == "page":
             parts.append(f"page={pageno}")
+        elif pag == "ddg":
+            parts.append(f"s={(pageno - 1) * 30}")
+            parts.append(f"dc={(pageno - 1) * 30 + 1}")
     return "&".join(parts)
 
 
@@ -98,7 +117,7 @@ def _fetch_search_page_http(engine: str, query: str, pageno: int) -> tuple[str, 
     except ImportError:
         logger.warning("未安装 httpx，无法使用 HTTP 搜索路径")
         return "", url
-    proxy = get_proxy_url()
+    proxy = get_proxy_url(engine=engine)
     try:
         r = httpx.get(
             url,
@@ -142,13 +161,13 @@ async def _fetch_multi_queries_http_async(
     return out
 
 
-def _launch_non_persistent(p, headless: bool):
-    """无持久化目录时的启动方式（每次全新会话）。返回 (browser, context) 便于 finally 里关闭。"""
+def _launch_non_persistent(p, headless: bool, engine: str | None = None):
+    """无持久化目录时的启动方式（每次全新会话）。返回 (browser, context) 便于 finally 里关闭。百度/B 站时不走代理。"""
     try:
         browser = p.chromium.launch(headless=headless, channel="chrome")
     except Exception:
         browser = p.chromium.launch(headless=headless)
-    proxy = get_playwright_proxy()
+    proxy = get_playwright_proxy(engine=engine)
     ctx = browser.new_context(
         user_agent=(
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -523,6 +542,31 @@ def _normalize_result_url(url: str, engine: str) -> str:
     return u
 
 
+def _truncate_title(s: str, max_len: int = 20) -> str:
+    """标题截断到 max_len 字以内；超长时保留前几字与末尾（中间用…省略），便于保留末尾关键信息。"""
+    s = (s or "").strip()
+    if len(s) <= max_len:
+        return s
+    head = 4
+    tail = max_len - 1 - head  # 4 + "…" + tail = max_len
+    if tail <= 0:
+        return s[:max_len]
+    return s[:head] + "…" + s[-tail:]
+
+
+def _ensure_litellm_proxy() -> None:
+    """让本进程内 litellm 请求走 proxy_config 的代理（仅当前进程，不改系统环境）。"""
+    proxy_url = get_proxy_url(engine=None)
+    if proxy_url:
+        os.environ["HTTPS_PROXY"] = proxy_url
+        os.environ["HTTP_PROXY"] = proxy_url
+    try:
+        import litellm as _lm
+        _lm.aiohttp_trust_env = True
+    except Exception:
+        pass
+
+
 def _parse_first_json_array(raw_text: str) -> list | None:
     """从模型返回文本中解析第一个 JSON 数组。支持被 ```json 包裹或裸数组。"""
     text = (raw_text or "").strip()
@@ -554,15 +598,19 @@ def extract_search_results_via_llm(
     *,
     engine: str = "google",
     max_results: int = 10,
+    list_all: bool = False,
+    return_timing: bool = False,
     api_key: str | None = None,
     model: str | None = None,
-) -> list[dict[str, Any]]:
+) -> list[dict[str, Any]] | tuple[list[dict[str, Any]], float, float]:
     """
     使用 LLM 阅读简化 HTML，抽取与搜索目标相关的搜索引擎结果列表，返回结构化 JSON。
     每项包含 title、url、desc。api_key/model 不传时使用环境变量与模块默认（本地/脚本）；云端由调用方传入用户配置。
 
     Args:
-        max_results: 最多抽取几条结果（关联度从高到低），默认 10。
+        max_results: 最多抽取几条结果（list_all=False 时按关联度取前 N）；list_all=True 时仅作安全上限。
+        list_all: True 时要求 LLM 列出能识别出的全部条目、不要求条数，避免为凑数编造。
+        return_timing: True 时使用流式调用并返回 (results, time_to_first_s, time_to_complete_s)。
         api_key: 可选，OpenRouter API Key；不传则读 LITELLM_OPENROUTER_API_KEY 或模块默认。
         model: 可选，模型 ID；不传则用 SEARCH_EXTRACT_LLM_MODEL。
     """
@@ -587,11 +635,34 @@ def extract_search_results_via_llm(
             print("---\n", file=sys.stderr)
 
     n = max(1, min(50, int(max_results)))
-    system_prompt = f"""你是一个搜索引擎结果解析器。你会收到一段来自搜索引擎结果页的、经过爬取并简单删减后的 HTML（无脚本、无样式，仅保留链接和文本结构）。
+    if list_all:
+        system_prompt = """你是一个搜索引擎结果解析器。你会收到一段来自搜索引擎结果页的、经过爬取并简单删减后的 HTML（无脚本、无样式，仅保留链接和文本结构）。
+
+要求：
+1. 数量：请把你能从 HTML 中识别出的**所有**搜索结果条目都列出来，有多少列多少，按出现顺序或与搜索目标关联度排列。不要凑数、不要编造；识别不出或不确定的条目不要输出。
+2. 准确：每条结果的 title、url、desc 必须与该条在页面中的真实内容严格对应。url 必须来自该条对应的 <a href="...">，且必须是完整的绝对地址（以 https:// 或 http:// 开头）。若 HTML 里是相对路径（以 / 或 // 开头），请根据当前搜索引擎站点补全为完整 URL。不要编造、不要合并不同条目。title 限20字以内，若末尾有关键信息则省略中间部分（用…表示）；desc 为摘要/副文案的**20字以内**有效信息，无则填空字符串。
+
+需忽略的内容（不要放入结果）：
+- 站内导航（首页、新闻、视频、贴吧、文库等入口）
+- 相关搜索/大家还在搜/推荐词
+- 分页链接（上一页、下一页、页码）
+- 广告、热门推荐、热搜榜、民生榜等与本次搜索无关的区块
+- 帮助、举报、设置、登录等页脚链接
+
+请仅输出一个 JSON 数组，不要任何其他解释或 markdown。数组中每个元素必须且仅包含三个字符串字段：title、url、desc。"""
+        user_prompt = f"""搜索目标（用户输入的查询）：{query}
+搜索引擎：{engine}
+
+以下为简化后的结果页 HTML。请列出其中你能识别出的**全部**搜索结果条目，输出 JSON 数组，每项含 title（限20字以内，末尾关键信息可保留、中间省略）、url、desc（限20字以内）。有多少列多少，不要编造。
+
+HTML：
+{html_for_llm}"""
+    else:
+        system_prompt = f"""你是一个搜索引擎结果解析器。你会收到一段来自搜索引擎结果页的、经过爬取并简单删减后的 HTML（无脚本、无样式，仅保留链接和文本结构）。
 
 要求：
 1. 数量：从 HTML 中筛选出与「搜索目标」关联度最高的 {n} 条搜索结果，只输出这 {n} 条，按关联度从高到低排列。不足 {n} 条则全部输出。
-2. 准确：每条结果的 title、url、desc 必须与该条在页面中的真实内容严格对应。url 必须来自该条对应的 <a href="...">，且必须是完整的绝对地址（以 https:// 或 http:// 开头）。若 HTML 里是相对路径（以 / 或 // 开头），请根据当前搜索引擎站点补全为完整 URL（例如 //www.bilibili.com/video/xxx 应输出 https://www.bilibili.com/video/xxx）。不要编造、不要合并不同条目。title 为该条标题或主文案，desc 为摘要/副文案（无则填空字符串）。
+2. 准确：每条结果的 title、url、desc 必须与该条在页面中的真实内容严格对应。url 必须来自该条对应的 <a href="...">，且必须是完整的绝对地址（以 https:// 或 http:// 开头）。若 HTML 里是相对路径（以 / 或 // 开头），请根据当前搜索引擎站点补全为完整 URL（例如 //www.bilibili.com/video/xxx 应输出 https://www.bilibili.com/video/xxx）。不要编造、不要合并不同条目。title 限20字以内，若末尾有关键信息则省略中间部分（用…表示）；desc 为摘要/副文案的**20字以内**有效信息，无则填空字符串。
 
 需忽略的内容（不要放入结果）：
 - 站内导航（首页、新闻、视频、贴吧、文库等入口）
@@ -602,25 +673,265 @@ def extract_search_results_via_llm(
 
 请仅输出一个 JSON 数组，不要任何其他解释或 markdown。数组中每个元素必须且仅包含三个字符串字段：title、url、desc。"""
 
+        user_prompt = f"""搜索目标（用户输入的查询）：{query}
+搜索引擎：{engine}
+
+以下为简化后的结果页 HTML。请从中找出与上述搜索目标关联度最高的 {n} 条搜索结果，按关联度从高到低输出 JSON 数组，每项含 title（限20字以内，末尾关键可保留、中间省略）、url、desc（限20字以内，不足 {n} 条则全部输出）。
+
+HTML：
+{html_for_llm}"""
+
     # 各平台特殊提示：百度强调忽略无关信息，B 站强调视频标题/UP/时间
     _engine_hints: dict[str, str] = {
         "baidu": """
 【百度】重点：严格忽略与搜索无关的内容——站内导航（新闻、hao123、地图、视频、贴吧、学术、图片）、热搜榜/民生榜/财经榜、相关搜索/大家还在搜、热门游戏推荐、分页、帮助/举报/企业推广等。只保留真正的搜索结果条目（标题+链接+摘要）。""",
         "bilibili": """
-【哔哩哔哩】结果多为视频。每条：title 填视频标题；url 填该视频页的完整链接；desc 可填 UP 主名、发布时间等副信息（如「UP：xxx 2024-01-15」）。""",
+【哔哩哔哩】结果多为视频。每条：title 限20字以内（可省略中间保留末尾）；url 填该视频页的完整链接；desc 限20字以内，可填 UP 主名、发布时间等（如「UP：xxx 2024-01-15」）。""",
+        "duckduckgo": """
+【DuckDuckGo】结果页为 HTML 版，每条通常含标题、链接、摘要；忽略 Next/Previous 分页、侧边栏等非结果条目。""",
     }
     engine_hint = _engine_hints.get(engine.strip().lower(), "")
     if engine_hint:
         system_prompt = system_prompt.rstrip() + "\n" + engine_hint.strip() + "\n"
 
+    t_start = time.perf_counter()
+    content = ""
+    t_first: float | None = None
+    t_end: float | None = None
+
+    _ensure_litellm_proxy()
+    try:
+        import litellm
+        if return_timing:
+            stream = litellm.completion(
+                model=model,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                temperature=0,
+                api_key=api_key,
+                stream=True,
+            )
+            for chunk in stream:
+                if t_first is None:
+                    t_first = time.perf_counter() - t_start
+                if getattr(chunk, "choices", None) and chunk.choices:
+                    delta = getattr(chunk.choices[0], "delta", None)
+                    if delta and getattr(delta, "content", None):
+                        content += delta.content or ""
+            t_end = time.perf_counter() - t_start
+        else:
+            response = litellm.completion(
+                model=model,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                temperature=0,
+                api_key=api_key,
+            )
+            if getattr(response, "choices", None) and response.choices:
+                content = getattr(response.choices[0].message, "content", None) or ""
+    except Exception as e:
+        logger.warning("LLM 抽取搜索结果失败: %s", e)
+        return [] if not return_timing else ([], 0.0, 0.0)
+
+    arr = _parse_first_json_array(content)
+    if not isinstance(arr, list):
+        return [] if not return_timing else ([], t_first or 0.0, t_end or 0.0)
+
+    out: list[dict[str, Any]] = []
+    for i, item in enumerate(arr):
+        if not isinstance(item, dict):
+            continue
+        title = item.get("title")
+        url = item.get("url")
+        desc = item.get("desc")
+        if title is None and url is None:
+            continue
+        title_str = (str(title).strip() if title is not None else "").strip()
+        url_str = str(url).strip() if url is not None else ""
+        url_str = _normalize_result_url(url_str, engine)
+        if list_all and (not url_str or not title_str):
+            continue
+        out.append({
+            "title": _truncate_title(title_str),
+            "url": url_str,
+            "desc": str(desc).strip() if desc is not None else "",
+        })
+    if list_all:
+        out = out[: max(1, min(100, int(max_results)))]
+    else:
+        out = out[:n]
+    if return_timing:
+        return (out, t_first or 0.0, t_end or 0.0)
+    return out
+
+
+async def _extract_one_topic_streaming_async(
+    query_idx: int,
+    query: str,
+    tree: str,
+    engine: str,
+    n_per_topic: int,
+    api_key: str,
+    model: str,
+) -> tuple[int, str, str, list[dict[str, Any]], float, float]:
+    """
+    单话题异步流式 LLM 抽取：与 extract_search_results_via_llm(list_all=False) 同逻辑，
+    使用 litellm.acompletion(stream=True) 避免多线程下 fd 冲突。返回 (query_idx, query, tree, results, t_first, t_complete)。
+    """
+    n = max(1, min(50, int(n_per_topic)))
+    html_for_llm = tree
+    if len(html_for_llm) > _SEARCH_EXTRACT_MAX_HTML_CHARS:
+        html_for_llm = html_for_llm[:_SEARCH_EXTRACT_MAX_HTML_CHARS] + "\n...(已截断)"
+
+    system_prompt = f"""你是一个搜索引擎结果解析器。你会收到一段来自搜索引擎结果页的、经过爬取并简单删减后的 HTML（无脚本、无样式，仅保留链接和文本结构）。
+
+要求：
+1. 数量：从 HTML 中筛选出与「搜索目标」关联度最高的 {n} 条搜索结果，只输出这 {n} 条，按关联度从高到低排列。不足 {n} 条则全部输出。
+2. 准确：每条结果的 title、url、desc 必须与该条在页面中的真实内容严格对应。url 必须来自该条对应的 <a href="...">，且必须是完整的绝对地址（以 https:// 或 http:// 开头）。若 HTML 里是相对路径（以 / 或 // 开头），请根据当前搜索引擎站点补全为完整 URL（例如 //www.bilibili.com/video/xxx 应输出 https://www.bilibili.com/video/xxx）。不要编造、不要合并不同条目。title 限20字以内，若末尾有关键信息则省略中间部分（用…表示）；desc 为摘要/副文案的**20字以内**有效信息，无则填空字符串。
+
+需忽略的内容（不要放入结果）：
+- 站内导航（首页、新闻、视频、贴吧、文库等入口）
+- 相关搜索/大家还在搜/推荐词
+- 分页链接（上一页、下一页、页码）
+- 广告、热门推荐、热搜榜、民生榜等与本次搜索无关的区块
+- 帮助、举报、设置、登录等页脚链接
+
+请仅输出一个 JSON 数组，不要任何其他解释或 markdown。数组中每个元素必须且仅包含三个字符串字段：title、url、desc。"""
+
     user_prompt = f"""搜索目标（用户输入的查询）：{query}
 搜索引擎：{engine}
 
-以下为简化后的结果页 HTML。请从中找出与上述搜索目标关联度最高的 {n} 条搜索结果，按关联度从高到低输出 JSON 数组，每项含 title、url、desc（不足 {n} 条则全部输出）。
+以下为简化后的结果页 HTML。请从中找出与上述搜索目标关联度最高的 {n} 条搜索结果，按关联度从高到低输出 JSON 数组，每项含 title（限20字以内，末尾关键可保留、中间省略）、url、desc（限20字以内，不足 {n} 条则全部输出）。
 
 HTML：
 {html_for_llm}"""
 
+    _engine_hints: dict[str, str] = {
+        "baidu": """
+【百度】重点：严格忽略与搜索无关的内容——站内导航（新闻、hao123、地图、视频、贴吧、学术、图片）、热搜榜/民生榜/财经榜、相关搜索/大家还在搜、热门游戏推荐、分页、帮助/举报/企业推广等。只保留真正的搜索结果条目（标题+链接+摘要）。""",
+        "bilibili": """
+【哔哩哔哩】结果多为视频。每条：title 限20字以内（可省略中间保留末尾）；url 填该视频页的完整链接；desc 限20字以内，可填 UP 主名、发布时间等（如「UP：xxx 2024-01-15」）。""",
+        "duckduckgo": """
+【DuckDuckGo】结果页为 HTML 版，每条通常含标题、链接、摘要；忽略 Next/Previous 分页、侧边栏等非结果条目。""",
+    }
+    engine_hint = _engine_hints.get(engine.strip().lower(), "")
+    if engine_hint:
+        system_prompt = system_prompt.rstrip() + "\n" + engine_hint.strip() + "\n"
+
+    t_start = time.perf_counter()
+    content = ""
+    t_first: float | None = None
+
+    _ensure_litellm_proxy()
+    try:
+        import litellm
+        stream = await litellm.acompletion(
+            model=model,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            temperature=0,
+            api_key=api_key,
+            stream=True,
+        )
+        async for chunk in stream:
+            if t_first is None:
+                t_first = time.perf_counter() - t_start
+            if getattr(chunk, "choices", None) and chunk.choices:
+                delta = getattr(chunk.choices[0], "delta", None)
+                if delta and getattr(delta, "content", None):
+                    content += delta.content or ""
+    except Exception as e:
+        logger.warning("多查询单话题 LLM 抽取失败 query_idx=%s: %s", query_idx, e)
+        return (query_idx, query, tree, [], 0.0, 0.0)
+
+    t_end = time.perf_counter() - t_start
+    arr = _parse_first_json_array(content)
+    if not isinstance(arr, list):
+        return (query_idx, query, tree, [], t_first or 0.0, t_end)
+
+    out: list[dict[str, Any]] = []
+    for item in arr:
+        if not isinstance(item, dict):
+            continue
+        title = item.get("title")
+        url = item.get("url")
+        desc = item.get("desc")
+        if title is None and url is None:
+            continue
+        title_str = (str(title).strip() if title is not None else "").strip()
+        url_str = str(url).strip() if url is not None else ""
+        url_str = _normalize_result_url(url_str, engine)
+        out.append({
+            "title": _truncate_title(title_str),
+            "url": url_str,
+            "desc": str(desc).strip() if desc is not None else "",
+        })
+    out = out[:n]
+    return (query_idx, query, tree, out, t_first or 0.0, t_end)
+
+
+def _dedupe_results_by_url(results: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """按 url 去重，保留首次出现的项。"""
+    seen: set[str] = set()
+    out: list[dict[str, Any]] = []
+    for r in results:
+        url = (r.get("url") or "").strip()
+        if not url or url in seen:
+            continue
+        seen.add(url)
+        out.append(dict(r))
+    return out
+
+
+def pick_top_n_results_via_llm(
+    results: list[dict[str, Any]],
+    queries: list[str],
+    top_n: int,
+    *,
+    api_key: str | None = None,
+    model: str | None = None,
+) -> list[dict[str, Any]]:
+    """
+    从已合并的搜索结果列表中，用 LLM 选出与多查询最相关的 top_n 条。
+    每项需含 title、url、desc。返回选中的子列表（顺序按相关性）。
+    """
+    if not results or top_n <= 0:
+        return []
+    if len(results) <= top_n:
+        return list(results)
+    api_key = (api_key or os.getenv("LITELLM_OPENROUTER_API_KEY") or _SEARCH_EXTRACT_OPENROUTER_API_KEY or "").strip()
+    model = (model or SEARCH_EXTRACT_LLM_MODEL or "").strip()
+    if not api_key:
+        logger.warning("OpenRouter API Key 未设置，跳过 LLM 挑选，返回前 top_n 条")
+        return results[:top_n]
+
+    lines = []
+    for i, r in enumerate(results, 1):
+        t = (r.get("title") or "").strip()
+        u = (r.get("url") or "").strip()
+        d = (r.get("desc") or "").strip()
+        lines.append(f"{i}. [{t}] {u} | {d[:200]}")
+    text_list = "\n".join(lines)
+    n = max(1, min(top_n, len(results)))
+
+    system_prompt = """你是一个搜索结果筛选器。你会收到一组已合并的搜索结果（每条有编号、标题、URL、摘要）。
+用户进行了多话题搜索，请从中选出与这些话题综合最相关、最有价值的 """ + str(n) + """ 条，按相关性从高到低排列。
+只输出选中的编号，用英文逗号分隔，例如：2,5,1,8,3。不要输出其他解释。"""
+
+    user_prompt = f"""用户的多条搜索查询：{queries}
+
+搜索结果列表（每行格式：编号. [标题] URL | 摘要）：
+{text_list}
+
+请选出综合最相关的 {n} 条，只输出编号（逗号分隔），如：1,4,7,2,9"""
+
+    _ensure_litellm_proxy()
     try:
         import litellm
         response = litellm.completion(
@@ -633,32 +944,116 @@ HTML：
             api_key=api_key,
         )
     except Exception as e:
-        logger.warning("LLM 抽取搜索结果失败: %s", e)
-        return []
+        logger.warning("LLM 挑选 top_n 失败: %s，返回前 top_n 条", e)
+        return results[:top_n]
 
     if not getattr(response, "choices", None) or not response.choices:
-        return []
-    content = getattr(response.choices[0].message, "content", None) or ""
-    arr = _parse_first_json_array(content)
-    if not isinstance(arr, list):
-        return []
+        return results[:top_n]
+    content = (getattr(response.choices[0].message, "content", None) or "").strip()
+    indices: list[int] = []
+    for part in content.replace("，", ",").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            idx = int(part)
+            if 1 <= idx <= len(results) and idx not in indices:
+                indices.append(idx)
+        except ValueError:
+            continue
+    if len(indices) > top_n:
+        indices = indices[:top_n]
+    out = [results[i - 1] for i in indices if 1 <= i <= len(results)]
+    return out
 
-    out: list[dict[str, Any]] = []
-    for i, item in enumerate(arr):
-        if not isinstance(item, dict):
-            continue
-        title = item.get("title")
-        url = item.get("url")
-        desc = item.get("desc")
-        if title is None and url is None:
-            continue
-        url_str = str(url).strip() if url is not None else ""
-        url_str = _normalize_result_url(url_str, engine)
-        out.append({
-            "title": str(title).strip() if title is not None else "",
-            "url": url_str,
-            "desc": str(desc).strip() if desc is not None else "",
-        })
+
+def pick_top_n_results_via_llm_mask(
+    results: list[dict[str, Any]],
+    queries: list[str],
+    top_n: int,
+    *,
+    search_goal: str | None = None,
+    api_key: str | None = None,
+    model: str | None = None,
+) -> list[dict[str, Any]]:
+    """
+    从已合并的搜索结果中，用 LLM 输出一个与列表等长的 0/1 串（1=保留该位），
+    再按该串程序化筛出 top_n 条作为最终结果。search_goal 为本次批量搜索的总目标，传入后 LLM 会据此优先选出最能服务该目标的结果。
+    """
+    if not results or top_n <= 0:
+        return []
+    L = len(results)
+    if L <= top_n:
+        return list(results)
+    n = min(top_n, L)
+    api_key = (api_key or os.getenv("LITELLM_OPENROUTER_API_KEY") or _SEARCH_EXTRACT_OPENROUTER_API_KEY or "").strip()
+    model = (model or SEARCH_EXTRACT_LLM_MODEL or "").strip()
+    if not api_key:
+        logger.warning("OpenRouter API Key 未设置，跳过 LLM 挑选，返回前 top_n 条")
+        return results[:n]
+
+    lines = []
+    for i, r in enumerate(results):
+        t = (r.get("title") or "").strip()[:80]
+        u = (r.get("url") or "").strip()
+        d = (r.get("desc") or "").strip()[:60]
+        lines.append(f"{i}. {t} | {u} | {d}")
+    text_list = "\n".join(lines)
+
+    goal_hint = ""
+    if search_goal and str(search_goal).strip():
+        goal_hint = f"用户本次批量搜索的总目标是：{search_goal.strip()}。请据此选出最能服务该目标的恰好 {n} 条。\n"
+    else:
+        goal_hint = "请对用户的全部几条查询做综合考量，选出最相关、最有价值的恰好 {n} 条。\n".format(n=n)
+    system_prompt = f"""你是一个搜索结果筛选器。你会收到用户的多条搜索查询和一份长度为 {L} 的搜索结果列表（每条有编号、标题、URL、摘要）。
+{goal_hint}你只能输出一个长度为 {L} 的字符串，由且仅由字符 0 和 1 组成：第 i 个字符（i 从 0 开始）为 1 表示保留列表中第 i+1 条，为 0 表示不保留。
+字符串中必须恰好有 {n} 个 1。不要输出任何其他内容、换行或解释。"""
+
+    user_prompt = f"""用户的搜索查询：{queries}
+
+搜索结果列表（共 {L} 条，编号从 0 开始对应输出串的位置）：
+{text_list}
+
+请输出一个长度为 {L} 的 0/1 串，恰好包含 {n} 个 1，表示保留哪些条。"""
+
+    _ensure_litellm_proxy()
+    try:
+        import litellm
+        response = litellm.completion(
+            model=model,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            temperature=0,
+            api_key=api_key,
+        )
+    except Exception as e:
+        logger.warning("LLM 挑选 top_n（掩码）失败: %s，返回前 top_n 条", e)
+        return results[:n]
+
+    if not getattr(response, "choices", None) or not response.choices:
+        return results[:n]
+    content = (getattr(response.choices[0].message, "content", None) or "").strip()
+    # 只保留 0/1，按顺序取前 L 个
+    mask_chars = [c for c in content if c in "01"][:L]
+    if len(mask_chars) < L:
+        # 长度不够则前面补 0，再保证恰好 n 个 1：先取已有的 1，不足再从前部补 1
+        mask_chars = mask_chars + ["0"] * (L - len(mask_chars))
+    ones = sum(1 for c in mask_chars if c == "1")
+    if ones != n:
+        # 修正为恰好 n 个 1：多退少补
+        if ones > n:
+            for idx in range(L):
+                if mask_chars[idx] == "1" and ones > n:
+                    mask_chars[idx] = "0"
+                    ones -= 1
+        elif ones < n:
+            for idx in range(L):
+                if mask_chars[idx] == "0" and ones < n:
+                    mask_chars[idx] = "1"
+                    ones += 1
+    out = [results[i] for i in range(L) if i < len(mask_chars) and mask_chars[i] == "1"]
     return out[:n]
 
 
@@ -684,7 +1079,7 @@ async def _fetch_pages_parallel_async(
         "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
     )
     viewport = {"width": 1280, "height": 720}
-    proxy = get_playwright_proxy()
+    proxy = get_playwright_proxy(engine=engine)
 
     async with async_playwright() as p:
         browser = None
@@ -801,7 +1196,7 @@ async def _fetch_multi_queries_single_browser_async(
         "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
     )
     viewport = {"width": 1280, "height": 720}
-    proxy = get_playwright_proxy()
+    proxy = get_playwright_proxy(engine=engine)
 
     async with async_playwright() as p:
         browser = None
@@ -884,17 +1279,18 @@ def web_search_multi_queries(
     queries: list[str],
     *,
     engine: str = "google",
+    results_per_query: int = 10,
     num_pages: int = 1,
     headless: bool = False,
     use_browser: bool = True,
     timeout_ms: int = 25000,
     sorry_wait_timeout_sec: int = _SORRY_PAGE_WAIT_TIMEOUT_SEC,
-    top_n: int = 10,
     api_key: str | None = None,
     model: str | None = None,
 ) -> dict[str, Any]:
     """
     并行多查询：use_browser=True 时单窗口多标签页 Playwright；use_browser=False 时用 HTTP 抓取（不依赖本地浏览器，适合百度等）。
+    num_pages 由调用方按「每条 query 要 results_per_query 条、每页约 10 条」推算；LLM 抽取上限为 len(queries)*results_per_query，再按 URL 去重返回。
     返回与 multi_web_search_handler 一致的形状：{"success": True, "results_per_query": [...]} 或 {"success": False, "error": str}。
     """
     if not queries:
@@ -905,9 +1301,10 @@ def web_search_multi_queries(
     engine = (engine or "google").strip().lower()
     if engine not in _SEARCH_ENGINES:
         return {"success": False, "error": f"不支持的搜索引擎: {engine}"}
+    results_per_query = max(1, min(50, int(results_per_query)))
     num_pages = max(1, min(5, int(num_pages)))
-    top_n = max(1, min(50, int(top_n)))
 
+    t0 = time.perf_counter()
     try:
         if use_browser:
             profile_dir = _BROWSER_USER_DATA_DIR
@@ -937,74 +1334,159 @@ def web_search_multi_queries(
     except Exception as e:
         logger.exception("多查询抓取失败")
         return {"success": False, "error": str(e)}
+    t1 = time.perf_counter()
+    _log_stage("1.并行抓取", t1 - t0)
 
-    # 全部汇总：按 (query_idx, pageno) 排序后合并为一份大文档，再交给一次 LLM 选出最终结果
+    # 多页合并、多话题不合并：按 query_idx 分组，每个话题合并该话题的多页 HTML 后单独跑一次 LLM，再合并去重
     raw_tuples.sort(key=lambda x: (x[0], x[1]))
-    all_raw: list[dict] = []
     final_url = ""
-    last_qi = -1
-    last_pageno = 0
-    for query_idx, pageno, query, html, url in raw_tuples:
-        if url:
-            final_url = url
-        if query_idx != last_qi:
-            all_raw.append({
-                "d": 0, "tag": "span",
-                "text": f"--- 查询: {query} ---",
-                "href": "",
-            })
-            last_qi = query_idx
-            last_pageno = 0
-        if pageno > 1 and pageno != last_pageno:
-            all_raw.append({
-                "d": 0, "tag": "span",
-                "text": f"--- Page {pageno} ---",
-                "href": "",
-            })
-            last_pageno = pageno
-        page_nodes = _parse_and_walk_html(html) if html else []
-        page_nodes = _filter_and_dedupe_nodes(page_nodes)
-        all_raw.extend(page_nodes)
+    all_results: list[dict[str, Any]] = []
+    query_results_detail: list[dict[str, Any]] = []
 
-    if not all_raw:
-        return {
-            "success": True,
-            "results": [],
-            "results_per_query": [{
-                "query": " | ".join(q_list),
+    # 第一阶段：并行获取 + 瘦身已完成，为每个话题生成 tree
+    topics_with_trees: list[tuple[int, str, str]] = []
+    for query_idx in sorted({t[0] for t in raw_tuples}):
+        group = [t for t in raw_tuples if t[0] == query_idx]
+        query = group[0][2] if group else ""
+        if group and group[0][4]:
+            final_url = group[0][4]
+        topic_raw: list[dict] = []
+        last_pageno = 0
+        for _qi, pageno, _q, html, _url in group:
+            if pageno > 1 and pageno != last_pageno:
+                topic_raw.append({
+                    "d": 0, "tag": "span",
+                    "text": f"--- Page {pageno} ---",
+                    "href": "",
+                })
+            last_pageno = pageno
+            page_nodes = _parse_and_walk_html(html) if html else []
+            page_nodes = _filter_and_dedupe_nodes(page_nodes)
+            topic_raw.extend(page_nodes)
+
+        if not topic_raw:
+            query_results_detail.append({
+                "query": query,
                 "success": False,
                 "results": [],
                 "tree": "",
                 "url": final_url,
                 "error": "未解析到任何内容",
-            }],
-        }
+            })
+            continue
 
-    tree = _nodes_to_simple_html(all_raw)
-    combined_instruction = (
-        "综合以下多话题、多页搜索结果，请选出综合价值最高的若干条（去重，同一来源只保留一条）。"
-        "筛选时综合考虑：① 与各话题的关联度；② 对可能话题的有益程度（是否有助于回答或拓展用户可能关心的问题、是否对理解/实践有实质帮助）；"
-        "③ 权威性与时效性。按综合价值从高到低排列输出。"
-    )
-    try:
-        results = extract_search_results_via_llm(
-            combined_instruction, tree, engine=engine, max_results=top_n,
-            api_key=api_key, model=model,
-        )
-    except Exception as e:
-        logger.warning("多查询汇总 LLM 抽取失败: %s", e)
-        results = []
-    return {
-        "success": True,
-        "results": results,
-        "results_per_query": [{
-            "query": " | ".join(q_list),
+        tree = _nodes_to_simple_html(topic_raw)
+        topics_with_trees.append((query_idx, query, tree))
+
+    t2 = time.perf_counter()
+    _log_stage("2.瘦身/合并", t2 - t1)
+    logger.info("爬虫版：并行获取与瘦身 HTML 已结束，开始多话题并行 LLM 识别（共 %d 个话题）", len(topics_with_trees))
+    print("爬虫版：并行获取与瘦身 HTML 已结束，开始多话题并行 LLM 识别（共 %d 个话题）" % len(topics_with_trees), file=sys.stderr)
+
+    n_per_topic = max(1, min(50, results_per_query))
+    _api_key = (api_key or os.getenv("LITELLM_OPENROUTER_API_KEY") or _SEARCH_EXTRACT_OPENROUTER_API_KEY or "").strip()
+    _model = (model or SEARCH_EXTRACT_LLM_MODEL or "").strip()
+
+    results_by_idx: dict[int, tuple[str, str, list[dict[str, Any]], float, float]] = {}
+    if topics_with_trees:
+        _saved: list[list[tuple[int, str, str, list[dict[str, Any]], float, float]]] = []  # 供 tear down 报错时取结果
+
+        async def _run_all_topics_async() -> list[tuple[int, str, str, list[dict[str, Any]], float, float]]:
+            _ensure_litellm_proxy()
+            loop = asyncio.get_running_loop()
+            def _swallow_loop_closed(loop: asyncio.AbstractEventLoop, ctx: dict) -> None:
+                exc = ctx.get("exception")
+                if isinstance(exc, RuntimeError) and "Event loop is closed" in str(exc):
+                    return
+                asyncio.default_exception_handler(loop, ctx)
+            loop.set_exception_handler(_swallow_loop_closed)
+            import aiohttp
+            from litellm.llms.custom_httpx.aiohttp_handler import BaseLLMAIOHTTPHandler
+            import litellm as _litellm
+            session = aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=120),
+                connector=aiohttp.TCPConnector(limit=10, limit_per_host=5),
+                trust_env=True,
+            )
+            _litellm.base_llm_aiohttp_handler = BaseLLMAIOHTTPHandler(client_session=session)
+            try:
+                tasks = [
+                    _extract_one_topic_streaming_async(qidx, q, t, engine, n_per_topic, _api_key, _model)
+                    for qidx, q, t in topics_with_trees
+                ]
+                out = list(await asyncio.gather(*tasks))
+                _saved.append(out)  # 先存一份，asyncio.run() tear down 时若报 Event loop is closed 仍可用
+                return out
+            finally:
+                await session.close()
+
+        _asyncio_logger = logging.getLogger("asyncio")
+        _old_level = _asyncio_logger.level
+
+        class _SuppressLoopClosed(logging.Filter):
+            def filter(self, record: logging.LogRecord) -> bool:
+                try:
+                    msg = record.getMessage()
+                except Exception:
+                    msg = str(record.msg)
+                if "Event loop is closed" in msg or "Fatal error on SSL transport" in msg:
+                    return False
+                return True
+
+        _filter = _SuppressLoopClosed()
+        _asyncio_logger.addFilter(_filter)
+        try:
+            try:
+                results_list = asyncio.run(_run_all_topics_async())
+            except RuntimeError as e:
+                if "Event loop is closed" in str(e) and _saved:
+                    results_list = _saved[0]
+                else:
+                    raise
+        finally:
+            _asyncio_logger.removeFilter(_filter)
+        for item in results_list:
+            query_idx, query, tree, res, t_first, t_complete = item
+            results_by_idx[query_idx] = (query, tree, res, t_first, t_complete)
+
+    t3 = time.perf_counter()
+    _log_stage("3.LLM识别", t3 - t2)
+    for query_idx in sorted(results_by_idx.keys()):
+        query, tree, res, t_first, t_complete = results_by_idx[query_idx]
+        print("[搜索耗时] 话题 %d 「%s」: 首包 %.2fs, 流式完成 %.2fs" % (query_idx, query[:20] + ("…" if len(query) > 20 else ""), t_first, t_complete), file=sys.stderr)
+
+    for query_idx in sorted(results_by_idx.keys()):
+        query, tree, res, _t0, _t1 = results_by_idx[query_idx]
+        query_results_detail.append({
+            "query": query,
             "success": True,
-            "results": results,
+            "results": res,
             "tree": tree,
             "url": final_url,
             "error": "",
-        }],
+        })
+        all_results.extend(res)
+
+    if all_results:
+        all_results = _dedupe_results_by_url(all_results)
+    t4 = time.perf_counter()
+    _log_stage("4.去重", t4 - t3)
+    _log_stage("总耗时", t4 - t0)
+
+    if not query_results_detail:
+        query_results_detail = [{
+            "query": " | ".join(q_list),
+            "success": False,
+            "results": [],
+            "tree": "",
+            "url": final_url,
+            "error": "未解析到任何内容",
+        }]
+
+    return {
+        "success": True,
+        "results": all_results,
+        "results_per_query": query_results_detail,
     }
 
 
@@ -1083,7 +1565,7 @@ def web_search(
                 all_raw.append({"d": 0, "tag": "span", "text": f"--- Page {pageno} ---", "href": ""})
             all_raw.extend(page_nodes)
     else:
-        proxy = get_playwright_proxy()
+        proxy = get_playwright_proxy(engine=engine)
         with sync_playwright() as p:
             browser = None
             if profile_dir and engine == "google":
@@ -1102,9 +1584,9 @@ def web_search(
                         proxy=proxy,
                     )
                 except Exception:
-                    browser, context = _launch_non_persistent(p, headless)
+                    browser, context = _launch_non_persistent(p, headless, engine=engine)
             else:
-                browser, context = _launch_non_persistent(p, headless)
+                browser, context = _launch_non_persistent(p, headless, engine=engine)
 
             try:
                 page = context.pages[0] if context.pages else context.new_page()
