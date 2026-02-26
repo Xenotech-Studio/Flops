@@ -9,11 +9,20 @@ import os
 from typing import Any
 
 from .google_search import web_search, web_search_multi_queries
+from .tencent_search import tencent_web_search
 from tools.web_reading import read_pages_with_goal_parallel
 
 # 百度临时链接解析：并行将 baidu.com/link?url=... 解析为最终 URL
 _RESOLVE_TIMEOUT = 8
 _RESOLVE_BAIDU_LINK_MARKER = "baidu.com/link"
+
+
+def _get_proxy_url() -> str | None:
+    try:
+        from tools.proxy_config import get_proxy_url
+        return get_proxy_url()
+    except Exception:
+        return None
 
 
 async def _resolve_redirect(url: str, timeout: float = _RESOLVE_TIMEOUT) -> str:
@@ -23,13 +32,14 @@ async def _resolve_redirect(url: str, timeout: float = _RESOLVE_TIMEOUT) -> str:
     except ImportError:
         return url
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0.0.0"}
+    proxy = _get_proxy_url()
     try:
-        async with httpx.AsyncClient(follow_redirects=True) as client:
+        async with httpx.AsyncClient(follow_redirects=True, proxy=proxy) as client:
             r = await client.head(url, timeout=timeout, headers=headers)
             return str(r.url)
     except Exception:
         try:
-            async with httpx.AsyncClient(follow_redirects=True) as client:
+            async with httpx.AsyncClient(follow_redirects=True, proxy=proxy) as client:
                 r = await client.get(url, timeout=timeout, headers=headers)
                 return str(r.url)
         except Exception:
@@ -62,10 +72,16 @@ def _default_headless() -> bool:
     return (os.environ.get("DISPLAY") or "").strip() == ""
 
 
+# 对模型暴露的两种搜索模式（合并引擎+抓取方式）
+SEARCH_MODE_BAIDU_PLAYWRIGHT = "baidu-playwright-headless"
+SEARCH_MODE_TENCENT_API = "tencent-api"
+
+
 async def multi_web_search_handler(
     queries: list[str],
     num_pages: int = 1,
     top_n: int = 5,
+    search_mode: str = SEARCH_MODE_BAIDU_PLAYWRIGHT,
     api_key: str | None = None,
     model: str | None = None,
     *,
@@ -74,18 +90,27 @@ async def multi_web_search_handler(
     headless: bool | None = None,
 ) -> dict[str, Any]:
     """
-    并行多查询搜索。对模型暴露的入口固定为百度 + Playwright + headless；
-    内部/测试可通过关键字参数 search_engine、use_browser、headless 覆盖。
+    并行多查询搜索。对模型只暴露 search_mode：baidu-playwright-headless | tencent-api。
+    内部/测试可通过 search_engine、use_browser、headless 覆盖（仅对 baidu 路径生效）。
     """
     if not isinstance(queries, list):
         queries = [queries] if queries is not None else []
     q_list = [str(q).strip() for q in queries if str(q).strip()]
     if not q_list:
         return {"success": False, "error": "queries 不能为空"}
-    # 对模型隐藏：默认百度、Playwright、headless；测试/内部可传参覆盖
-    engine = (search_engine or "baidu").strip().lower() or "baidu"
+
     num_pages = max(1, min(5, int(num_pages)))
     top_n = max(1, min(50, int(top_n)))
+    mode = (search_mode or SEARCH_MODE_BAIDU_PLAYWRIGHT).strip().lower()
+
+    if mode == SEARCH_MODE_TENCENT_API:
+        result = await asyncio.to_thread(tencent_web_search, q_list, top_n=top_n)
+        if not result.get("success"):
+            return {"success": False, "error": result.get("error") or "腾讯云搜索失败"}
+        return {"success": True, "results": result.get("results") or []}
+
+    # baidu-playwright-headless（默认）或未识别的 mode
+    engine = (search_engine or "baidu").strip().lower() or "baidu"
     use_browser_val = use_browser if use_browser is not None else True
     headless_val = headless if headless is not None else True
 

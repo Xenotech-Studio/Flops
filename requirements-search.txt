@@ -5,3 +5,5 @@ playwright>=1.40.0
 beautifulsoup4>=4.12.0
 httpx>=0.27.0
 trafilatura>=1.6.0
+# 腾讯云联网搜索（search_mode=tencent-api 时使用）
+tencentcloud-sdk-python-wsa>=3.0.1000

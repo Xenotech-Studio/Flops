@@ -8,6 +8,12 @@ LITELLM_OPENROUTER_API_KEY = "sk-xxx"
 # FLOWTASK_SERVER_URL = "https://task.xenotech.studio"
 
 # --------------------
+# 网络代理（搜索、读页等网络工具默认走代理；腾讯云联网搜索 tencent-api 始终直连）
+# --------------------
+# 默认 http://127.0.0.1:7890（如本机 Clash）。设为 None 或 "" 则关闭代理、直连。
+# PROXY_URL = "http://127.0.0.1:7890"
+
+# --------------------
 # Debug：记录每次发给 LLM 的原始请求
 # --------------------
 # 说明：

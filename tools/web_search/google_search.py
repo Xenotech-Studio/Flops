@@ -19,6 +19,8 @@ import urllib.parse
 from collections import defaultdict
 from typing import Any
 
+from tools.proxy_config import get_playwright_proxy, get_proxy_url
+
 logger = logging.getLogger(__name__)
 
 # 千问抽取：模型 ID 与 OpenRouter API Key（环境变量 LITELLM_OPENROUTER_API_KEY 可覆盖 Key）
@@ -96,12 +98,14 @@ def _fetch_search_page_http(engine: str, query: str, pageno: int) -> tuple[str, 
     except ImportError:
         logger.warning("未安装 httpx，无法使用 HTTP 搜索路径")
         return "", url
+    proxy = get_proxy_url()
     try:
         r = httpx.get(
             url,
             timeout=_HTTP_SEARCH_TIMEOUT_SEC,
             follow_redirects=True,
             headers={"User-Agent": _HTTP_SEARCH_USER_AGENT},
+            proxy=proxy,
         )
         r.raise_for_status()
         return r.text, url
@@ -144,6 +148,7 @@ def _launch_non_persistent(p, headless: bool):
         browser = p.chromium.launch(headless=headless, channel="chrome")
     except Exception:
         browser = p.chromium.launch(headless=headless)
+    proxy = get_playwright_proxy()
     ctx = browser.new_context(
         user_agent=(
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -151,6 +156,7 @@ def _launch_non_persistent(p, headless: bool):
         ),
         viewport={"width": 1280, "height": 720},
         locale="en-US",
+        proxy=proxy,
     )
     return browser, ctx
 
@@ -678,6 +684,7 @@ async def _fetch_pages_parallel_async(
         "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
     )
     viewport = {"width": 1280, "height": 720}
+    proxy = get_playwright_proxy()
 
     async with async_playwright() as p:
         browser = None
@@ -691,6 +698,7 @@ async def _fetch_pages_parallel_async(
                     locale="en-US",
                     user_agent=user_agent,
                     accept_downloads=False,
+                    proxy=proxy,
                 )
             except Exception:
                 try:
@@ -698,7 +706,7 @@ async def _fetch_pages_parallel_async(
                 except Exception:
                     browser = await p.chromium.launch(headless=headless)
                 context = await browser.new_context(
-                    user_agent=user_agent, viewport=viewport, locale="en-US"
+                    user_agent=user_agent, viewport=viewport, locale="en-US", proxy=proxy
                 )
         else:
             try:
@@ -706,7 +714,7 @@ async def _fetch_pages_parallel_async(
             except Exception:
                 browser = await p.chromium.launch(headless=headless)
             context = await browser.new_context(
-                user_agent=user_agent, viewport=viewport, locale="en-US"
+                user_agent=user_agent, viewport=viewport, locale="en-US", proxy=proxy
             )
 
         try:
@@ -793,6 +801,7 @@ async def _fetch_multi_queries_single_browser_async(
         "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
     )
     viewport = {"width": 1280, "height": 720}
+    proxy = get_playwright_proxy()
 
     async with async_playwright() as p:
         browser = None
@@ -806,6 +815,7 @@ async def _fetch_multi_queries_single_browser_async(
                     locale="en-US",
                     user_agent=user_agent,
                     accept_downloads=False,
+                    proxy=proxy,
                 )
             except Exception:
                 try:
@@ -813,7 +823,7 @@ async def _fetch_multi_queries_single_browser_async(
                 except Exception:
                     browser = await p.chromium.launch(headless=headless)
                 context = await browser.new_context(
-                    user_agent=user_agent, viewport=viewport, locale="en-US"
+                    user_agent=user_agent, viewport=viewport, locale="en-US", proxy=proxy
                 )
         else:
             try:
@@ -821,7 +831,7 @@ async def _fetch_multi_queries_single_browser_async(
             except Exception:
                 browser = await p.chromium.launch(headless=headless)
             context = await browser.new_context(
-                user_agent=user_agent, viewport=viewport, locale="en-US"
+                user_agent=user_agent, viewport=viewport, locale="en-US", proxy=proxy
             )
 
         try:
@@ -1073,6 +1083,7 @@ def web_search(
                 all_raw.append({"d": 0, "tag": "span", "text": f"--- Page {pageno} ---", "href": ""})
             all_raw.extend(page_nodes)
     else:
+        proxy = get_playwright_proxy()
         with sync_playwright() as p:
             browser = None
             if profile_dir and engine == "google":
@@ -1088,6 +1099,7 @@ def web_search(
                             "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
                         ),
                         accept_downloads=False,
+                        proxy=proxy,
                     )
                 except Exception:
                     browser, context = _launch_non_persistent(p, headless)

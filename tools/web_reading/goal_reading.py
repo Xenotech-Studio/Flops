@@ -17,6 +17,13 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
+# 网络代理（与搜索工具一致，读页也默认走代理）
+try:
+    from tools.proxy_config import get_playwright_proxy, get_proxy_url as _get_proxy_url
+except Exception:
+    _get_proxy_url = lambda: None
+    get_playwright_proxy = lambda: None
+
 # 与搜索抽取共用同一模型与 Key 配置
 try:
     from tools.web_search.google_search import (
@@ -41,12 +48,14 @@ def _fetch_page(url: str) -> tuple[str, str | None]:
         import httpx
     except ImportError:
         return "", "未安装 httpx，请 pip install httpx"
+    proxy = _get_proxy_url()
     try:
         r = httpx.get(
             url,
             timeout=_FETCH_TIMEOUT_SEC,
             follow_redirects=True,
             headers={"User-Agent": _USER_AGENT},
+            proxy=proxy,
         )
         r.raise_for_status()
         return r.text, None
@@ -65,6 +74,7 @@ def _fetch_page_via_browser(url: str, headless: bool = True) -> tuple[str, str |
     except ImportError:
         return "", "未安装 playwright，请 pip install playwright && playwright install chromium"
     try:
+        proxy = get_playwright_proxy()
         with sync_playwright() as p:
             try:
                 browser = p.chromium.launch(headless=headless, channel="chrome")
@@ -75,6 +85,7 @@ def _fetch_page_via_browser(url: str, headless: bool = True) -> tuple[str, str |
                     user_agent=_USER_AGENT,
                     viewport={"width": 1280, "height": 720},
                     locale="zh-CN",
+                    proxy=proxy,
                 )
                 page = context.new_page()
                 page.goto(url, wait_until="domcontentloaded", timeout=_FETCH_TIMEOUT_SEC * 1000)
@@ -99,6 +110,7 @@ async def _fetch_pages_via_browser_async(urls: list[str], headless: bool = True)
     if not urls:
         return []
     n = len(urls)
+    proxy = get_playwright_proxy()
     async with async_playwright() as p:
         try:
             browser = await p.chromium.launch(headless=headless, channel="chrome")
@@ -108,6 +120,7 @@ async def _fetch_pages_via_browser_async(urls: list[str], headless: bool = True)
             user_agent=_USER_AGENT,
             viewport={"width": 1280, "height": 720},
             locale="zh-CN",
+            proxy=proxy,
         )
         try:
             pages = [await context.new_page() for _ in range(n)]
