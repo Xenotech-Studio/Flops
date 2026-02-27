@@ -13,3 +13,6 @@
 [submodule "FlopsMobile"]
 	path = FlopsMobile
 	url = git@github.com:Xenotech-Studio/FlopsMobile.git
+[submodule "FlopsWeb/src/flowdoc-editor-core"]
+	path = FlopsWeb/src/flowdoc-editor-core
+	url = git@github.com:Xenotech-Studio/flowdoc-editor-core.git
