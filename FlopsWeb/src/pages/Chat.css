@@ -257,6 +257,15 @@
   contain: layout;
 }
 
+/* 工具包打开/关闭：一行灰色小字，不显示为卡片 */
+.tool-call-package-nav {
+  font-size: 0.75rem;
+  color: #9ca3af;
+  line-height: 1.4;
+  padding: 0.25rem 0;
+  width: 100%;
+}
+
 .tool-call {
   padding: 0.875rem 1rem;
   background: #fafafa;

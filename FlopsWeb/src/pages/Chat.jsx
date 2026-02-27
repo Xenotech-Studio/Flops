@@ -7,6 +7,26 @@ import './Chat.css';
 
 const API_BASE = '/api';
 
+const TOOL_PACKAGE_NAV_NAMES = ['open_tool_packages', 'close_tool_packages'];
+
+function isToolPackageNav(name) {
+  return TOOL_PACKAGE_NAV_NAMES.includes(name);
+}
+
+function getToolPackageNavLabel(name, args) {
+  let paths = [];
+  try {
+    const raw = typeof args === 'string' ? args : (args && typeof args === 'object' ? JSON.stringify(args) : '{}');
+    const obj = typeof raw === 'string' ? JSON.parse(raw || '{}') : raw;
+    paths = Array.isArray(obj.package_paths) ? obj.package_paths : [];
+  } catch (_) {}
+  const list = paths.map((p) => (typeof p === 'string' ? p : String(p))).filter(Boolean);
+  const isOpen = name === 'open_tool_packages';
+  if (list.length === 0) return isOpen ? '工具包已激活' : '工具包已关闭';
+  if (list.length === 1) return `${list[0]} 工具包已${isOpen ? '激活' : '关闭'}`;
+  return `${list[0]} 等 ${list.length} 个工具包已${isOpen ? '激活' : '关闭'}`;
+}
+
 export default function Chat() {
   const { conversationId } = useParams();
   const navigate = useNavigate();
@@ -401,6 +421,15 @@ export default function Chat() {
                     )}
                     <div className="tool-calls">
                       {msg.tool_calls.map((toolCall, tcIndex) => {
+                        const toolName = toolCall.function?.name || 'unknown';
+                        const toolArgs = toolCall.function?.arguments;
+                        if (isToolPackageNav(toolName)) {
+                          return (
+                            <div key={toolCall.id || tcIndex} className="tool-call-package-nav">
+                              {getToolPackageNavLabel(toolName, toolArgs)}
+                            </div>
+                          );
+                        }
                         // 查找对应的 tool 响应
                         const toolResponse = messages
                           .slice(index + 1)
@@ -410,21 +439,21 @@ export default function Chat() {
                           <div key={toolCall.id || tcIndex} className="tool-call completed">
                             <div className="tool-call-header">
                               <span className="tool-icon">🔧</span>
-                              <span className="tool-name">{toolCall.function?.name || 'unknown'}</span>
+                              <span className="tool-name">{toolName}</span>
                               <span className="tool-status completed">✓ 完成</span>
                             </div>
-                            {toolCall.function?.arguments && toolCall.function.arguments !== '{}' && (
+                            {toolArgs && toolArgs !== '{}' && (
                               <div className="tool-arguments">
                                 <span className="tool-label">参数:</span>
                                 <code>
                                   {(() => {
                                     try {
-                                      const args = typeof toolCall.function.arguments === 'string'
-                                        ? JSON.parse(toolCall.function.arguments)
-                                        : toolCall.function.arguments;
+                                      const args = typeof toolArgs === 'string'
+                                        ? JSON.parse(toolArgs)
+                                        : toolArgs;
                                       return JSON.stringify(args, null, 2);
                                     } catch (e) {
-                                      return toolCall.function.arguments;
+                                      return toolArgs;
                                     }
                                   })()}
                                 </code>
@@ -504,7 +533,15 @@ export default function Chat() {
                   )}
                   {/* 显示工具调用 */}
                   <div className="tool-calls">
-                  {toolCalls.map((toolCall) => (
+                  {toolCalls.map((toolCall) => {
+                    if (isToolPackageNav(toolCall.tool_name)) {
+                      return (
+                        <div key={toolCall.id} className="tool-call-package-nav">
+                          {getToolPackageNavLabel(toolCall.tool_name, toolCall.arguments)}
+                        </div>
+                      );
+                    }
+                    return (
                     <div key={toolCall.id} className={`tool-call ${toolCall.status}`}>
                       <div className="tool-call-header">
                         <span className="tool-icon">🔧</span>
@@ -546,7 +583,8 @@ export default function Chat() {
                         </div>
                       )}
                     </div>
-                  ))}
+                  );
+                  })}
                   </div>
                 </div>
               </div>
