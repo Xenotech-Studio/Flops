@@ -5,6 +5,12 @@
 		},
 		{
 			"path": "../../Temp/openclaw"
+		},
+		{
+			"path": "../flowdoc-server"
+		},
+		{
+			"path": "../FlowDoc"
 		}
 	]
 }

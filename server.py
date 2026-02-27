@@ -1,5 +1,5 @@
-from fastapi import FastAPI, HTTPException, UploadFile, File, Form, Path, Header, Depends, Request
-from fastapi.responses import PlainTextResponse, StreamingResponse
+from fastapi import FastAPI, HTTPException, UploadFile, File, Form, Path, Header, Depends, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import PlainTextResponse, StreamingResponse, JSONResponse
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from fastapi.middleware.cors import CORSMiddleware
 from redis import Redis
@@ -11,9 +11,11 @@ import os
 import asyncio
 import logging
 import re
+
+import httpx
 from typing import Any, Dict, List, Optional
 from pathlib import Path
-from user_system import register_user_apis, file_to_url, create_get_current_user_id_dependency, check_access_token
+from user_system import register_user_apis, file_to_url, create_get_current_user_id_dependency, check_access_token, get_user_id_from_token
 import litellm
 
 # 导入工具系统
@@ -34,6 +36,14 @@ from tools.navigation import (
 from tools.general.tools import get_current_time_handler, get_moon_phase_handler, get_weather_handler, get_lunar_calendar_handler
 from tools.flowtask.tools import get_tasks_handler
 from tools.search_engine import multi_web_search_handler, goal_reading_handler
+from tools.flowdoc.tools import (
+    TOOL_GET_DOC_TREE,
+    TOOL_START_DOC_RECORDING,
+    TOOL_STOP_DOC_RECORDING,
+    get_doc_tree_handler,
+    start_doc_recording_handler,
+    stop_doc_recording_handler,
+)
 from prompts import (
     build_system_prompt_plain_text,
     build_runtime_context_dict,
@@ -434,6 +444,11 @@ def init_tool_registry():
         goal_reading_handler,
     )
 
+    # FlowDoc 文档工具包
+    register_tool("/tools/flowdoc", "get_doc_tree", TOOL_GET_DOC_TREE, get_doc_tree_handler)
+    register_tool("/tools/flowdoc", "start_doc_recording", TOOL_START_DOC_RECORDING, start_doc_recording_handler)
+    register_tool("/tools/flowdoc", "stop_doc_recording", TOOL_STOP_DOC_RECORDING, stop_doc_recording_handler)
+
     # 执行端工具包：本地工具按包注册，agent 打开包且执行端在线时才会加入 available_tools
     for _domain_path, _tool_names in LOCAL_EXECUTOR_TOOLS_BY_DOMAIN.items():
         for _tname in _tool_names:
@@ -459,10 +474,6 @@ async def execute_tool(tool_call, *, tool_domains: list, user_id: str, conversat
     """
     function_name = tool_call.function.name
     arguments = json.loads(tool_call.function.arguments) if isinstance(tool_call.function.arguments, str) else tool_call.function.arguments
-
-    # 宣告结束工具：仅返回成功，实际结束逻辑在 chat 循环内处理（不展示、不记入历史）
-    if function_name == AGENT_FINISH_TOOL_NAME:
-        return {"success": True}
 
     logger.info(f"执行工具: {function_name}, 参数: {arguments}, tool_domains: {tool_domains}")
 
@@ -794,6 +805,33 @@ async def execute_tool(tool_call, *, tool_domains: list, user_id: str, conversat
                     result = await handler(**{**args, "api_key": api_key, "model": model})
                 else:
                     result = await handler(arguments)
+            elif function_name == "get_doc_tree":
+                base_url, auth_header = _get_flowdoc_config(user_id, conversation_id)
+                if not base_url:
+                    result = {"success": False, "error": "未配置 FLOWDOC_API_BASE_URL，无法获取文档树"}
+                elif not auth_header:
+                    result = {"success": False, "error": "未配置 FlowDoc 认证（会话 flowdoc_auth_header 或环境变量 FLOWDOC_AUTH_HEADER）"}
+                else:
+                    root_id = (arguments.get("root_id") if isinstance(arguments, dict) else None) or None
+                    result = await handler(root_id=root_id, base_url=base_url, auth_header=auth_header)
+            elif function_name == "start_doc_recording":
+                base_url, auth_header = _get_flowdoc_config(user_id, conversation_id)
+                if not base_url:
+                    result = {"success": False, "error": "未配置 FLOWDOC_API_BASE_URL，无法创建文档"}
+                elif not auth_header:
+                    result = {"success": False, "error": "未配置 FlowDoc 认证"}
+                else:
+                    parent_id = (arguments.get("parent_id") if isinstance(arguments, dict) else None) or ""
+                    title = (arguments.get("title") if isinstance(arguments, dict) else None) or ""
+                    result = await handler(
+                        parent_id=parent_id,
+                        title=title,
+                        base_url=base_url,
+                        auth_header=auth_header,
+                    )
+            elif function_name == "stop_doc_recording":
+                doc_id = (arguments.get("doc_id") if isinstance(arguments, dict) else None) or ""
+                result = await handler(doc_id=doc_id)
             else:
                 # 其他工具直接调用 handler，传递 arguments
                 if isinstance(arguments, dict):
@@ -801,6 +839,19 @@ async def execute_tool(tool_call, *, tool_domains: list, user_id: str, conversat
                 else:
                     result = await handler(arguments)
             
+            # FlowDoc 文档块状态：记录未闭合的 doc_id，供流式结束时做闭合鉴定
+            conv_key = f"conversation:{user_id}:{conversation_id}"
+            if redis_client_user and redis_client_user.exists(conv_key):
+                try:
+                    conv_data = json.loads(redis_client_user.get(conv_key))
+                    if function_name == "start_doc_recording" and isinstance(result, dict) and result.get("doc_id"):
+                        conv_data["open_flowdoc_doc_id"] = result["doc_id"]
+                        redis_client_user.set(conv_key, json.dumps(conv_data))
+                    elif function_name == "stop_doc_recording":
+                        conv_data.pop("open_flowdoc_doc_id", None)
+                        redis_client_user.set(conv_key, json.dumps(conv_data))
+                except Exception:
+                    pass
             logger.info(f"工具执行成功: {function_name}, 结果: {result}")
             return result
         except Exception as e:
@@ -1020,6 +1071,43 @@ def get_user_access_token(user_id: str) -> str:
     return None
 
 
+def _get_flowdoc_config(user_id: str, conversation_id: str) -> tuple:
+    """
+    获取 FlowDoc API 的 base_url 与 auth_header。
+    Flops 与 FlowDoc 用户系统互通：优先用会话中的 flowdoc_auth_header（即当前请求的 Flops 登录凭证），
+    否则用环境变量 FLOWDOC_AUTH_HEADER。
+    """
+    try:
+        from config import FLOWDOC_API_BASE_URL as base_url
+    except ImportError:
+        base_url = os.getenv("FLOWDOC_API_BASE_URL", "")
+    auth_header = ""
+    conv_key = f"conversation:{user_id}:{conversation_id}"
+    if redis_client_user and redis_client_user.exists(conv_key):
+        try:
+            conv_data = json.loads(redis_client_user.get(conv_key))
+            auth_header = (conv_data.get("flowdoc_auth_header") or "").strip()
+        except Exception:
+            pass
+    if not auth_header:
+        auth_header = (os.getenv("FLOWDOC_AUTH_HEADER") or "").strip()
+    return base_url, auth_header
+
+
+def _get_flowdoc_ws_url(base_url: str, doc_id: str) -> str:
+    """从 FlowDoc HTTP base URL 得到 WebSocket URL。"""
+    base = (base_url or "").strip().rstrip("/")
+    if base.startswith("https://"):
+        base = "wss://" + base[8:]
+    elif base.startswith("http://"):
+        base = "ws://" + base[7:]
+    elif base and not base.startswith("ws"):
+        base = "wss://" + base
+    if "/api" not in base:
+        base = base + "/api"
+    return f"{base}/ws/{doc_id}"
+
+
 def _get_model_pref_key(user_id: str) -> str:
     return f"user_model_pref:{user_id}"
 
@@ -1140,6 +1228,146 @@ async def upload_file(file: UploadFile = File(...), folder: str = Form("")):
 # 用户系统 API 已由 user_system 模块提供
 # 创建 get_current_user_id 依赖注入
 get_current_user_id = create_get_current_user_id_dependency(app)
+
+
+# -------------------- FlowDoc 代理（文档同步、快照、WS 经 Flops 中转） --------------------
+
+@app.post("/api/flowdoc/doc/{doc_id}/snapshot")
+async def flowdoc_proxy_snapshot(
+    doc_id: str,
+    request: Request,
+    user_id: str = Depends(get_current_user_id),
+):
+    """将前端上传的 Y.Doc 快照二进制转发到 FlowDoc 后端。需登录；Flops 与 FlowDoc 用户系统互通，用当前请求的 Authorization。"""
+    base_url, _ = _get_flowdoc_config(user_id, "")
+    if not base_url:
+        raise HTTPException(status_code=502, detail="FLOWDOC_API_BASE_URL not configured")
+    body = await request.body()
+    url = f"{base_url.rstrip('/')}/api/doc/{doc_id}/snapshot"
+    headers = {"Content-Type": "application/octet-stream"}
+    # 与 FlowDoc 用户系统互通：直接用当前请求的 Flops 登录凭证
+    auth_header = (request.headers.get("Authorization") or "").strip()
+    if auth_header:
+        headers["Authorization"] = auth_header
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            r = await client.post(url, content=body, headers=headers)
+            if r.status_code != 200:
+                return JSONResponse(
+                    content={"ok": False, "error": r.text or str(r.status_code)},
+                    status_code=r.status_code,
+                )
+            return r.json()
+    except Exception as e:
+        logger.exception("flowdoc snapshot proxy error")
+        raise HTTPException(status_code=502, detail=str(e))
+
+
+@app.websocket("/api/flowdoc/ws/{doc_id}")
+async def flowdoc_proxy_websocket(websocket: WebSocket, doc_id: str):
+    """将浏览器 WebSocket 与 FlowDoc 文档同步 WS 双向转发。需带鉴权：query 传 access_token（Flops 登录 token），转发到 FlowDoc 时带 FlowDoc 的 Authorization。"""
+    # 从 query 取 Flops access_token，解析 user_id，再取 FlowDoc 认证并带给 FlowDoc
+    query_string = (websocket.scope.get("query_string") or b"").decode("utf-8")
+    token = None
+    for part in query_string.split("&"):
+        if part.startswith("access_token="):
+            token = part.split("=", 1)[1]
+            break
+    user_id = None
+    if token and getattr(app.state, "redis_user", None):
+        try:
+            user_id = get_user_id_from_token(token, app.state.redis_user)
+        except Exception:
+            pass
+    if not user_id:
+        await websocket.close(code=4401, reason="Missing or invalid access_token (query)")
+        return
+    try:
+        base_url = os.getenv("FLOWDOC_API_BASE_URL", "")
+        try:
+            from config import FLOWDOC_API_BASE_URL as _u
+            base_url = _u or base_url
+        except ImportError:
+            pass
+    except Exception:
+        base_url = ""
+    if not base_url:
+        await websocket.close(code=1011, reason="FLOWDOC_API_BASE_URL not configured")
+        return
+    flowdoc_ws_url = _get_flowdoc_ws_url(base_url, doc_id)
+    try:
+        import websockets
+    except ImportError:
+        await websocket.close(code=1011, reason="websockets package required for FlowDoc proxy")
+        return
+
+    # 与 FlowDoc 用户系统互通：用 query 里的 Flops token 作为 Bearer 连 FlowDoc
+    additional_headers = {}
+    if token and token.strip():
+        additional_headers["Authorization"] = f"Bearer {token.strip()}"
+
+    await websocket.accept()
+
+    async def run_proxy():
+        remote = None
+        try:
+            remote = await websockets.connect(
+                flowdoc_ws_url,
+                additional_headers=additional_headers if additional_headers else None,
+            )
+            closed = asyncio.Event()
+
+            async def from_client():
+                try:
+                    while not closed.is_set():
+                        msg = await websocket.receive()
+                        if msg.get("type") == "websocket.disconnect":
+                            break
+                        if msg.get("type") == "websocket.receive":
+                            if "bytes" in msg:
+                                await remote.send(msg["bytes"])
+                            elif "text" in msg:
+                                await remote.send(msg["text"])
+                except WebSocketDisconnect:
+                    pass
+                except Exception:
+                    pass
+                finally:
+                    closed.set()
+                    if remote and not remote.closed:
+                        await remote.close()
+
+            async def from_remote():
+                try:
+                    while not closed.is_set() and remote and not remote.closed:
+                        try:
+                            message = await asyncio.wait_for(remote.recv(), timeout=1.0)
+                            if isinstance(message, bytes):
+                                await websocket.send_bytes(message)
+                            else:
+                                await websocket.send_text(message)
+                        except asyncio.TimeoutError:
+                            continue
+                except Exception:
+                    pass
+                finally:
+                    closed.set()
+
+            await asyncio.gather(from_client(), from_remote())
+        except WebSocketDisconnect:
+            pass
+        except Exception as e:
+            logger.exception("flowdoc ws proxy error: %s", e)
+        finally:
+            if remote and not remote.closed:
+                await remote.close()
+            try:
+                await websocket.close()
+            except Exception:
+                pass
+
+    await run_proxy()
+
 
 # 用户信息访问控制配置（已由 user_system 管理，保留用于兼容）
 visitor_userinfo_keys = ["id", "nickname", "avatarUrl"]
@@ -1488,16 +1716,42 @@ LOCAL_EXECUTOR_TOOLS_BY_DOMAIN = {
 # 初始化工具注册表（须在 LOCAL_EXECUTOR_TOOLS_BY_DOMAIN / LOCAL_EXECUTOR_TOOLS 定义之后）
 init_tool_registry()
 
-# 宣告结束工具：agent 调用此工具表示本轮对话结束，不再继续循环。此工具的调用不展示给前端、不记入聊天记录。
-AGENT_FINISH_TOOL_NAME = "agent_finish"
-AGENT_FINISH_TOOL = {
-    "type": "function",
-    "function": {
-        "name": AGENT_FINISH_TOOL_NAME,
-        "description": "当你已经完成回答、不需要再使用任何其他工具时，调用此工具来结束本轮对话。调用后对话将结束。此工具的调用不会展示给用户、不会记入聊天记录，仅用于向系统宣告结束。",
-        "parameters": {"type": "object", "properties": {}, "required": []},
-    },
-}
+def build_available_tools_for_chat(
+    opened_packages: List[str],
+    online_executors: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """
+    构建发给 LLM 的可用工具列表：/tools 导航 + 已打开包内工具（含执行端包按能力过滤）。
+    与 chat 请求中实际使用的逻辑一致，可供测试脚本等复用。
+    """
+    union_caps: List[str] = []
+    for ex in online_executors or []:
+        caps = ex.get("capabilities")
+        if isinstance(caps, list):
+            for c in caps:
+                if isinstance(c, str) and c not in union_caps:
+                    union_caps.append(c)
+    tool_domains = ["/tools"] + list(opened_packages)
+    available_tools: List[Dict[str, Any]] = []
+    seen_tool_names = set()
+    for domain in tool_domains:
+        if domain.startswith("/tools/on_executor"):
+            if not online_executors:
+                continue
+        for tool in get_tools_for_domain(domain):
+            try:
+                tool_name = tool.get("function", {}).get("name")
+            except Exception:
+                tool_name = None
+            if not tool_name or tool_name in seen_tool_names:
+                continue
+            if domain.startswith("/tools/on_executor"):
+                req = LOCAL_TOOL_CAPABILITY_REQUIREMENTS.get(tool_name) or []
+                if req and any(r not in union_caps for r in req):
+                    continue
+            seen_tool_names.add(tool_name)
+            available_tools.append(tool)
+    return available_tools
 
 
 def get_conversation_cancel_key(user_id: str, conversation_id: str) -> str:
@@ -2674,6 +2928,11 @@ async def chat_stream(
     
     logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 从Redis加载对话数据")
     conversation = json.loads(redis_client_user.get(key))
+    # Flops 与 FlowDoc 用户系统互通：用当前请求的 Flops 登录凭证作为 FlowDoc 认证，供本流内工具调用使用
+    flops_auth = (http_request.headers.get("Authorization") or "").strip()
+    if flops_auth:
+        conversation["flowdoc_auth_header"] = flops_auth
+        redis_client_user.set(key, json.dumps(conversation))
     cancel_key = get_conversation_cancel_key(user_id, conversation_id)
     # 新一轮请求开始时清理旧取消标记
     redis_client_user.delete(cancel_key)
@@ -2845,39 +3104,8 @@ async def chat_stream(
                 )
                 if not explicit_bound and len(online_executors) > 1:
                     default_executor_id = ""
-                union_caps: List[str] = []
-                if online_executors:
-                    for ex in online_executors:
-                        caps = ex.get("capabilities")
-                        if isinstance(caps, list):
-                            for c in caps:
-                                if isinstance(c, str) and c not in union_caps:
-                                    union_caps.append(c)
-
-                tool_domains = ["/tools"] + opened_packages
-                available_tools = []
-                seen_tool_names = set()
-                for domain in tool_domains:
-                    if domain.startswith("/tools/on_executor"):
-                        if not online_executors:
-                            continue
-                    for tool in get_tools_for_domain(domain):
-                        try:
-                            tool_name = tool.get("function", {}).get("name")
-                        except Exception:
-                            tool_name = None
-                        if not tool_name or tool_name in seen_tool_names:
-                            continue
-                        if domain.startswith("/tools/on_executor"):
-                            req = LOCAL_TOOL_CAPABILITY_REQUIREMENTS.get(tool_name) or []
-                            if req and any(r not in union_caps for r in req):
-                                continue
-                        seen_tool_names.add(tool_name)
-                        available_tools.append(tool)
-                # 始终加入宣告结束工具，供 agent 主动结束本轮（调用不展示、不记入历史）
-                if AGENT_FINISH_TOOL_NAME not in seen_tool_names:
-                    seen_tool_names.add(AGENT_FINISH_TOOL_NAME)
-                    available_tools.append(AGENT_FINISH_TOOL)
+                available_tools = build_available_tools_for_chat(opened_packages, online_executors)
+                tool_domains = ["/tools"] + list(opened_packages)
                 if online_executors and any(p.startswith("/tools/on_executor") for p in opened_packages):
                     logger.info(
                         f"[{request_id}] {get_time_offset(request_start_time)} 已注入执行端包内工具，online_executors={len(online_executors)}, default_executor_id={default_executor_id or 'none'}"
@@ -3024,6 +3252,30 @@ async def chat_stream(
                 if tool_calls is None and stream_finish_reason == "stop":
                     logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 流式已返回 finish_reason=stop，确认为纯文本响应，跳过非流式检查")
                     assistant_message = tool_message_content
+                    # 若存在未闭合任务（如文档录制未 stop），不结束，继续 agent 循环
+                    has_unclosed = False
+                    try:
+                        c = json.loads(redis_client_user.get(key))
+                        has_unclosed = bool(c.get("open_flowdoc_doc_id"))
+                    except Exception:
+                        pass
+                    if has_unclosed:
+                        logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 存在未闭合任务（如文档录制），不结束，继续 agent 循环")
+                        assistant_msg = {"role": "assistant", "content": assistant_message or ""}
+                        llm_messages.append(assistant_msg)
+                        try:
+                            conversation = json.loads(redis_client_user.get(key))
+                            conversation["messages"] = llm_messages
+                            conversation["updated_at"] = datetime.now().isoformat()
+                            redis_client_user.set(key, json.dumps(conversation))
+                        except Exception as e:
+                            logger.error(f"[{request_id}] {get_time_offset(request_start_time)} 保存步骤到 Redis 失败: {e}")
+                            redis_client_user.set(key, json.dumps({"messages": llm_messages}))
+                        yield f"data: {json.dumps({'type': 'step_complete'})}\n\n"
+                        await asyncio.sleep(0)
+                        yield f"data: {json.dumps({'type': 'thinking'})}\n\n"
+                        await asyncio.sleep(0)
+                        continue
                     break
                 
                 # 如果流式响应中没有工具调用信息且无明确 stop，进行一次非流式调用以获取完整信息
@@ -3031,12 +3283,9 @@ async def chat_stream(
                 # 如果流式响应已经包含了工具调用信息，则跳过这一步
                 if tool_calls is None:
                     logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 流式响应中未检测到工具调用，进行非流式调用以确认")
-                    # 在非流式调用之前，发送"检查工具调用"事件，让前端知道正在处理
+                    # 非流式调用确认是否有 tool_calls，先发 checking_tools 让前端显示「检查工具调用」状态
                     yield f"data: {json.dumps({'type': 'checking_tools'})}\n\n"
-                    # 使用稍长的延迟，确保事件被发送到客户端，避免被后续的阻塞调用缓冲
-                    await asyncio.sleep(0.1)  # 让出控制权，确保事件立即发送到客户端
-                    logger.info(f"[{request_id}] {get_time_offset(request_start_time)} checking_tools 事件已发送，开始非流式调用")
-                    
+                    await asyncio.sleep(0.05)
                     check_start_time = time.time()
                     # 将阻塞的同步调用移到后台线程，避免阻塞事件循环
                     _write_llm_request_log(
@@ -3077,9 +3326,31 @@ async def chat_stream(
                         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 非流式调用返回了旧格式的工具调用，耗时: {check_duration:.2f}秒")
                     else:
                         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 非流式调用确认：LLM返回了普通文本响应，耗时: {check_duration:.2f}秒")
-                        # 如果是普通文本响应，说明是最终回答，不需要继续处理工具调用
-                        # 但这里我们已经流式输出了内容，所以直接退出循环
-                        assistant_message = tool_message_content
+                        assistant_message = tool_message_content or (message.content if getattr(message, "content", None) else "")
+                        # 若存在未闭合任务（如文档录制未 stop），不结束，继续 agent 循环
+                        has_unclosed = False
+                        try:
+                            c = json.loads(redis_client_user.get(key))
+                            has_unclosed = bool(c.get("open_flowdoc_doc_id"))
+                        except Exception:
+                            pass
+                        if has_unclosed:
+                            logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 存在未闭合任务（如文档录制），不结束，继续 agent 循环")
+                            assistant_msg = {"role": "assistant", "content": assistant_message or ""}
+                            llm_messages.append(assistant_msg)
+                            try:
+                                conversation = json.loads(redis_client_user.get(key))
+                                conversation["messages"] = llm_messages
+                                conversation["updated_at"] = datetime.now().isoformat()
+                                redis_client_user.set(key, json.dumps(conversation))
+                            except Exception as e:
+                                logger.error(f"[{request_id}] {get_time_offset(request_start_time)} 保存步骤到 Redis 失败: {e}")
+                                redis_client_user.set(key, json.dumps({"messages": llm_messages}))
+                            yield f"data: {json.dumps({'type': 'step_complete'})}\n\n"
+                            await asyncio.sleep(0)
+                            yield f"data: {json.dumps({'type': 'thinking'})}\n\n"
+                            await asyncio.sleep(0)
+                            continue
                         break
                 
                 # 如果LLM返回了tool_calls，执行工具并继续循环
@@ -3119,11 +3390,8 @@ async def chat_stream(
                                     "arguments": tc.arguments if hasattr(tc, 'arguments') else "{}"
                                 }
                             })
-                    # 宣告结束工具不记入聊天记录、不展示；仅用于结束循环
-                    filtered_tool_calls_dict = [t for t in tool_calls_dict if t["function"]["name"] != AGENT_FINISH_TOOL_NAME]
-                    has_agent_finish = len(filtered_tool_calls_dict) < len(tool_calls_dict)
-                    if filtered_tool_calls_dict:
-                        assistant_msg["tool_calls"] = filtered_tool_calls_dict
+                    if tool_calls_dict:
+                        assistant_msg["tool_calls"] = tool_calls_dict
                         llm_messages.append(assistant_msg)
                     
                     # 执行每个tool_call
@@ -3133,10 +3401,6 @@ async def chat_stream(
                             yield f"data: {json.dumps({'type': 'cancelled', 'done': True})}\n\n"
                             return
                         tool_name = tool_calls_dict[i]['function']['name']
-                        # 宣告结束工具：不展示、不记入历史，仅用于结束循环
-                        if tool_name == AGENT_FINISH_TOOL_NAME:
-                            logger.info(f"[{request_id}] {get_time_offset(request_start_time)} agent 调用了宣告结束工具，本轮结束")
-                            continue
                         tool_args = tool_calls_dict[i]['function']['arguments']
                         tool_args_text = tool_args if isinstance(tool_args, str) else json.dumps(tool_args, ensure_ascii=False)
                         
@@ -3346,7 +3610,7 @@ async def chat_stream(
                         yield f"data: {json.dumps({'type': 'tool_result', 'tool_name': tool_name, 'result': result})}\n\n"
                         await asyncio.sleep(0)  # 让出控制权，确保事件立即发送
                         
-                        # 添加tool结果到消息列表（agent_finish 已在上面 continue 跳过，不会进入此处）
+                        # 添加tool结果到消息列表
                         tool_call_id = tool_calls_dict[i]['id']
                         llm_messages.append({
                             "role": "tool",
@@ -3356,29 +3620,6 @@ async def chat_stream(
                         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 工具结果已添加到消息列表")
                     
                     logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 所有工具执行完成，继续下一轮循环")
-                    
-                    # 若 agent 调用了宣告结束工具，结束循环（不展示、不记入历史的逻辑已在上面处理）
-                    if has_agent_finish:
-                        assistant_message = tool_message_content
-                        if filtered_tool_calls_dict:
-                            # 本轮还有其它工具调用，保存到 Redis 并通知前端
-                            try:
-                                conversation = json.loads(redis_client_user.get(key))
-                                conversation["messages"] = llm_messages
-                                conversation["updated_at"] = datetime.now().isoformat()
-                                redis_client_user.set(key, json.dumps(conversation))
-                                logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 当前步骤已保存到 Redis（含宣告结束），消息数量: {len(llm_messages)}")
-                            except Exception as e:
-                                logger.error(f"[{request_id}] {get_time_offset(request_start_time)} 保存步骤到 Redis 失败: {e}")
-                                conversation_data = {"messages": llm_messages}
-                                redis_client_user.set(key, json.dumps(conversation_data))
-                            yield f"data: {json.dumps({'type': 'thinking'})}\n\n"
-                            await asyncio.sleep(0)
-                            yield f"data: {json.dumps({'type': 'step_complete'})}\n\n"
-                            await asyncio.sleep(0)
-                        logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 因宣告结束工具退出 agent 循环")
-                        break
-                    
                     # 保存当前步骤到 Redis（包含工具调用和工具结果）
                     # llm_messages 已经包含了 assistant 消息（含 tool_calls）和所有 tool 消息
                     # 需要更新整个 conversation 对象，而不是只保存 messages
@@ -3412,38 +3653,33 @@ async def chat_stream(
                     # 继续下一轮循环
                     continue
                 else:
-                    # 流式响应中没有工具调用，且非流式调用确认是普通文本响应
-                    # 此时已经流式输出了内容，作为当前步骤的最终回答
+                    # 流式响应中没有工具调用，且非流式调用确认是普通文本响应；若有未闭合任务则继续循环，否则结束
                     assistant_message = tool_message_content
-                    
-                    # 保存当前步骤到 Redis（只有说话内容，没有工具调用）
-                    assistant_msg = {
-                        "role": "assistant",
-                        "content": assistant_message
-                    }
+                    assistant_msg = {"role": "assistant", "content": assistant_message or ""}
                     llm_messages.append(assistant_msg)
-                    # 需要更新整个 conversation 对象，而不是只保存 messages
                     try:
-                        # 重新加载对话对象，确保保留其他字段（如 title, created_at 等）
                         conversation = json.loads(redis_client_user.get(key))
-                        # 更新 messages 字段
                         conversation["messages"] = llm_messages
                         conversation["updated_at"] = datetime.now().isoformat()
-                        # 保存回 Redis
                         redis_client_user.set(key, json.dumps(conversation))
                         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 当前步骤（仅说话内容）已保存到 Redis，消息数量: {len(llm_messages)}")
                     except Exception as e:
                         logger.error(f"[{request_id}] {get_time_offset(request_start_time)} 保存步骤到 Redis 失败: {e}")
-                        # 如果加载失败，至少保存 messages
-                        conversation_data = {
-                            "messages": llm_messages
-                        }
+                        conversation_data = {"messages": llm_messages}
                         redis_client_user.set(key, json.dumps(conversation_data))
-                    
-                    # 发送步骤完成信号
                     yield f"data: {json.dumps({'type': 'step_complete'})}\n\n"
-                    await asyncio.sleep(0)  # 让出控制权，确保信号立即发送
-                    
+                    await asyncio.sleep(0)
+                    has_unclosed = False
+                    try:
+                        c = json.loads(redis_client_user.get(key))
+                        has_unclosed = bool(c.get("open_flowdoc_doc_id"))
+                    except Exception:
+                        pass
+                    if has_unclosed:
+                        logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 存在未闭合任务（如文档录制），不结束，继续 agent 循环")
+                        yield f"data: {json.dumps({'type': 'thinking'})}\n\n"
+                        await asyncio.sleep(0)
+                        continue
                     logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 当前步骤已流式输出，长度: {len(assistant_message)} 字符")
                     logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 工具调用循环结束，总步数: {step + 1}")
                     break

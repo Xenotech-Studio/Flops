@@ -8,6 +8,14 @@ LITELLM_OPENROUTER_API_KEY = "sk-xxx"
 # FLOWTASK_SERVER_URL = "https://task.xenotech.studio"
 
 # --------------------
+# FlowDoc（文档树 / 文档块工具、快照与 WS 代理）
+# --------------------
+# FlowDoc 后端地址，用于 get_doc_tree、start_doc_recording 及代理转发
+FLOWDOC_API_BASE_URL = "https://doc.xenotech.studio"
+# 可选：FlowDoc 认证头（如 "Bearer <token>"），未设时可由会话 flowdoc_auth_header 提供
+# FLOWDOC_AUTH_HEADER = "Bearer xxx"
+
+# --------------------
 # 网络代理（搜索、读页等网络工具默认走代理；腾讯云联网搜索 tencent-api 始终直连）
 # --------------------
 # 默认 http://127.0.0.1:7890（如本机 Clash）。设为 None 或 "" 则关闭代理、直连。

@@ -34,6 +34,10 @@ DOMAIN_INFO = {
         "name": "搜索引擎与读页面工具包",
         "description": "search_engine：支持多条 queries 并行搜索；read_pages：传入 items 抓取并理解页面，建议带 goal 指明阅读重点。先 search_engine 得链接，再 read_pages 读选中页。",
     },
+    "/tools/flowdoc": {
+        "name": "FlowDoc 文档工具包",
+        "description": "与 FlowDoc 文档树与富文本文档协作。包含：获取文档树（规划放置位置）、start_doc_recording（开始「录」文档）、stop_doc_recording（停止录制并落盘）。像录音机一样：录的是 Markdown 文档。需配置 FlowDoc 认证。",
+    },
     "/tools/on_executor/basic": {
         "name": "执行端基础工具包",
         "description": "在已连接执行端上执行的基础能力：列目录、读文件、执行命令、探测项目运行方式。需有在线执行端且打开本包后可用。",
@@ -56,6 +60,11 @@ PACKAGE_SYSTEM_PROMPTS = {
 - read_pages：传入 items（数组，每项含 url）读取页面内容。建议带上 goal：说明要重点查找什么（如用户问题的要点），便于从页面中提取相关信息；不传则概括该页要点。需要某链接的正文时用本工具，不要再用 search_engine。
 - 当用户问外部事实、产品能力、当前信息等时，先 search_engine 得链接（多角度时传多条 queries），再对选中链接用 read_pages 取正文（建议传 goal）；事实性结论必须基于 read_pages 的产出并注明来源，不得仅凭搜索结果中的 title/desc 作答。
 - 永远不可以只调用 search_engine 就结束；搜到链接后必须做后续操作（如用 read_pages 读选中页），再基于阅读结果回答。""",
+    "/tools/flowdoc": """## FlowDoc 文档工具包（已打开）— 文档像「录音」一样写
+- get_doc_tree：获取文档树，规划新文档放在哪个文件夹（parent_id）与标题。
+- start_doc_recording：**按下「录音」键**。在 FlowDoc 里创建一篇文档（传 parent_id、title），之后你输出的每一段话都会被「录」进这篇文档——录的是 **Markdown 文档**（标题、段落、列表、代码块、表格等），不是对用户说的聊天。所以：调用返回后，**直接开始「说」文档内容**（用 Markdown），不要先对用户说「开始录了」「文档已创建」「该文档将包含…」——那些话也会被录进去，文档就会空或错乱。
+- stop_doc_recording：**按停止键**。传入 start_doc_recording 返回的 doc_id，刚才「录」下的内容会保存。调用后你再说的话才恢复为普通聊天；对用户说「已保存」「需要修改吗」请放在调用 stop_doc_recording **之后**。
+- 正确顺序：start_doc_recording → **直接输出整篇文档的 Markdown** → stop_doc_recording → 再对用户总结或询问。""",
     "/tools/on_executor/basic": """## 执行端基础工具包（已打开）
 - local_list_files、local_read_file、local_exec_command、local_detect_run_summary 均在当前默认/指定执行端上执行；多台在线且未绑定时须在调用中传 executor_id。
 - 路径参数为相对 workspace_root 或绝对路径；不确定项目在何路径时可先用 local_list_files 在 workspace_root 下列一层再传。""",

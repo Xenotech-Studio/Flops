@@ -17,7 +17,8 @@ Flops 是一个**会动手的对话助手**：用自然语言聊天，它会按�
 
 - **正式环境**：已部署在 `https://flops.xenotech.studio/api/...`，各端可配置该基地址连接。
 ```bash
-pip install fastapi uvicorn redis litellm
+pip install fastapi uvicorn redis litellm httpx
+# 若需在 Flops 内嵌 FlowDoc 编辑器并经 Flops 代理文档同步/快照/WS，再装：pip install websockets
 uvicorn server:app --host 0.0.0.0 --port 8300 --reload
 ```
 
