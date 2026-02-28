@@ -1,6 +1,6 @@
 # FlowDoc 文档工具包
 
-LLM 可用的三个文档工具，用于在 FlowDoc 中规划放置位置、以「录音」方式写文档（start 录 → 输出 Markdown → stop 保存）。
+LLM 可用的文档工具，用于在 FlowDoc 中规划放置位置、以「录音」方式写文档、删除文档、移动文档。
 
 ## 工具列表
 
@@ -12,6 +12,18 @@ LLM 可用的三个文档工具，用于在 FlowDoc 中规划放置位置、以�
 
 3. **stop_doc_recording**  
    停止录制：传 `start_doc_recording` 返回的 `doc_id`，刚才录下的内容会写入 FlowDoc 并创建快照；调用后对话恢复为普通聊天。
+
+4. **delete_doc**  
+   删除文档或文件夹。传 `item_ids`（字符串数组），可单篇删除或批量删除。删除文件夹会递归删除其下所有子项。根文件夹不可删除。ID 可从 `get_doc_tree` 获取。
+
+5. **move_doc**  
+   将文档或文件夹移动到新父节点下。传 `item_id` 和 `parent_id`。目标父节点必须是文件夹。
+
+6. **read_doc**  
+   读取文档的完整内容，返回 Markdown 格式。传 `doc_id`。后端通过 Playwright 爬取 FlowDoc 前端的 `/tools_for_backend/export_doc` 页面，复用前端的 Y.Doc→Markdown 转换逻辑。需安装 `playwright` 且执行 `playwright install chromium`。
+
+7. **import_to_doc**  
+   将 Markdown 内容写入指定文档，完全替换原有内容。传 `doc_id` 和 `markdown`。后端通过 Playwright 爬取 FlowDoc 前端的 `/tools_for_backend/import_to_doc` 页面完成写入。
 
 - **Prompt**：包内用「录音机」隐喻：start = 按录音键，你接下来「说」的就是文档（Markdown）；stop = 按停止键保存。强调「直接开始说文档内容，不要先对用户说已创建/将写入」。
 - **闭合校验**：仅在 LLM 调用「宣告结束对话」工具（agent_finish）时检查：若存在未闭合的文档块（调了 start 未调 stop），则**拒绝结束**，返回失败结果（请先调用 stop_doc_recording 保存后再结束），对话继续循环；不会在「本轮工具执行完」或「纯文本结束」时自动闭合。
@@ -44,4 +56,11 @@ LLM 可用的三个文档工具，用于在 FlowDoc 中规划放置位置、以�
 
 ## 打开工具包
 
-在对话中让 LLM 打开 `/tools/flowdoc` 即可使用上述三个工具。
+在对话中让 LLM 打开 `/tools/flowdoc` 即可使用上述工具。
+
+## 前端 tools_for_backend 页面（FlowDoc）
+
+FlowDoc 提供两个供后端爬虫调用的页面，复用前端的 Y.Doc↔Markdown 转换逻辑，避免在 Python 端维护两套转换：
+
+- **`/tools_for_backend/export_doc`**：`?doc_id=xxx&access_token=yyy`。页面加载后拉取快照、转换并写入 `#tools-export-result[data-markdown]`。
+- **`/tools_for_backend/import_to_doc`**：`?doc_id=xxx&access_token=yyy`。后端需在页面加载后通过 `page.evaluate` 设置 `window.__IMPORT_MARKDOWN__` 并触发 `import-markdown-ready` 事件。

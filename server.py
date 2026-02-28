@@ -37,10 +37,18 @@ from tools.general.tools import get_current_time_handler, get_moon_phase_handler
 from tools.flowtask.tools import get_tasks_handler
 from tools.search_engine import multi_web_search_handler, goal_reading_handler
 from tools.flowdoc.tools import (
+    TOOL_DELETE_DOC,
     TOOL_GET_DOC_TREE,
+    TOOL_IMPORT_TO_DOC,
+    TOOL_MOVE_DOC,
+    TOOL_READ_DOC,
     TOOL_START_DOC_RECORDING,
     TOOL_STOP_DOC_RECORDING,
+    delete_doc_handler,
     get_doc_tree_handler,
+    import_to_doc_handler,
+    move_doc_handler,
+    read_doc_handler,
     start_doc_recording_handler,
     stop_doc_recording_handler,
 )
@@ -448,6 +456,10 @@ def init_tool_registry():
     register_tool("/tools/flowdoc", "get_doc_tree", TOOL_GET_DOC_TREE, get_doc_tree_handler)
     register_tool("/tools/flowdoc", "start_doc_recording", TOOL_START_DOC_RECORDING, start_doc_recording_handler)
     register_tool("/tools/flowdoc", "stop_doc_recording", TOOL_STOP_DOC_RECORDING, stop_doc_recording_handler)
+    register_tool("/tools/flowdoc", "delete_doc", TOOL_DELETE_DOC, delete_doc_handler)
+    register_tool("/tools/flowdoc", "move_doc", TOOL_MOVE_DOC, move_doc_handler)
+    register_tool("/tools/flowdoc", "read_doc", TOOL_READ_DOC, read_doc_handler)
+    register_tool("/tools/flowdoc", "import_to_doc", TOOL_IMPORT_TO_DOC, import_to_doc_handler)
 
     # 执行端工具包：本地工具按包注册，agent 打开包且执行端在线时才会加入 available_tools
     for _domain_path, _tool_names in LOCAL_EXECUTOR_TOOLS_BY_DOMAIN.items():
@@ -832,6 +844,56 @@ async def execute_tool(tool_call, *, tool_domains: list, user_id: str, conversat
             elif function_name == "stop_doc_recording":
                 doc_id = (arguments.get("doc_id") if isinstance(arguments, dict) else None) or ""
                 result = await handler(doc_id=doc_id)
+            elif function_name == "delete_doc":
+                base_url, auth_header = _get_flowdoc_config(user_id, conversation_id)
+                if not base_url:
+                    result = {"success": False, "error": "未配置 FLOWDOC_API_BASE_URL，无法删除文档"}
+                elif not auth_header:
+                    result = {"success": False, "error": "未配置 FlowDoc 认证"}
+                else:
+                    item_ids = (arguments.get("item_ids") if isinstance(arguments, dict) else None) or []
+                    if not isinstance(item_ids, list):
+                        item_ids = [item_ids] if item_ids else []
+                    result = await handler(item_ids=item_ids, base_url=base_url, auth_header=auth_header)
+            elif function_name == "move_doc":
+                base_url, auth_header = _get_flowdoc_config(user_id, conversation_id)
+                if not base_url:
+                    result = {"success": False, "error": "未配置 FLOWDOC_API_BASE_URL，无法移动文档"}
+                elif not auth_header:
+                    result = {"success": False, "error": "未配置 FlowDoc 认证"}
+                else:
+                    item_id = (arguments.get("item_id") if isinstance(arguments, dict) else None) or ""
+                    parent_id = (arguments.get("parent_id") if isinstance(arguments, dict) else None) or ""
+                    result = await handler(
+                        item_id=item_id,
+                        parent_id=parent_id,
+                        base_url=base_url,
+                        auth_header=auth_header,
+                    )
+            elif function_name == "read_doc":
+                base_url, auth_header = _get_flowdoc_config(user_id, conversation_id)
+                if not base_url:
+                    result = {"success": False, "error": "未配置 FLOWDOC_API_BASE_URL，无法读取文档"}
+                elif not auth_header:
+                    result = {"success": False, "error": "未配置 FlowDoc 认证"}
+                else:
+                    doc_id = (arguments.get("doc_id") if isinstance(arguments, dict) else None) or ""
+                    result = await handler(doc_id=doc_id, base_url=base_url, auth_header=auth_header)
+            elif function_name == "import_to_doc":
+                base_url, auth_header = _get_flowdoc_config(user_id, conversation_id)
+                if not base_url:
+                    result = {"success": False, "error": "未配置 FLOWDOC_API_BASE_URL，无法导入文档"}
+                elif not auth_header:
+                    result = {"success": False, "error": "未配置 FlowDoc 认证"}
+                else:
+                    doc_id = (arguments.get("doc_id") if isinstance(arguments, dict) else None) or ""
+                    markdown = (arguments.get("markdown") if isinstance(arguments, dict) else None) or ""
+                    result = await handler(
+                        doc_id=doc_id,
+                        markdown=markdown,
+                        base_url=base_url,
+                        auth_header=auth_header,
+                    )
             else:
                 # 其他工具直接调用 handler，传递 arguments
                 if isinstance(arguments, dict):

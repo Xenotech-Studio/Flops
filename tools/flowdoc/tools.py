@@ -1,10 +1,11 @@
 """
-FlowDoc 文档工具：获取树（供 LLM 规划放置位置）、开始/停止文档录制（录音机隐喻）。
+FlowDoc 文档工具：获取树、开始/停止文档录制、删除文档、移动文档。
 """
 import logging
-from typing import Optional
+from typing import List, Optional
 
-from tools.flowdoc.client import create_document, get_tree
+from tools.flowdoc.client import create_document, delete_item, get_tree, move_item
+from tools.flowdoc.crawler import crawl_export_doc, crawl_import_to_doc
 
 logger = logging.getLogger(__name__)
 
@@ -67,6 +68,87 @@ TOOL_STOP_DOC_RECORDING = {
     },
 }
 
+TOOL_DELETE_DOC = {
+    "type": "function",
+    "function": {
+        "name": "delete_doc",
+        "description": "删除 FlowDoc 中的文档或文件夹。可单篇删除（item_ids 传一个 id）或批量删除（传多个 id）。删除文件夹会递归删除其下所有子项。根文件夹不可删除。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "item_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "要删除的文档或文件夹 ID 列表。可从 get_doc_tree 获取。",
+                },
+            },
+            "required": ["item_ids"],
+        },
+    },
+}
+
+TOOL_MOVE_DOC = {
+    "type": "function",
+    "function": {
+        "name": "move_doc",
+        "description": "将 FlowDoc 中的文档或文件夹移动到新的父节点下。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "item_id": {
+                    "type": "string",
+                    "description": "要移动的文档或文件夹 ID。",
+                },
+                "parent_id": {
+                    "type": "string",
+                    "description": "目标父节点 ID（文件夹或根文件夹的 id）。",
+                },
+            },
+            "required": ["item_id", "parent_id"],
+        },
+    },
+}
+
+TOOL_READ_DOC = {
+    "type": "function",
+    "function": {
+        "name": "read_doc",
+        "description": "读取 FlowDoc 中指定文档的完整内容，返回 Markdown 格式。需先通过 get_doc_tree 获取 doc_id。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "doc_id": {
+                    "type": "string",
+                    "description": "要读取的文档 ID（document 类型节点的 id）。",
+                },
+            },
+            "required": ["doc_id"],
+        },
+    },
+}
+
+TOOL_IMPORT_TO_DOC = {
+    "type": "function",
+    "function": {
+        "name": "import_to_doc",
+        "description": "将 Markdown 内容写入 FlowDoc 中指定文档，完全替换原有内容。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "doc_id": {
+                    "type": "string",
+                    "description": "目标文档 ID。",
+                },
+                "markdown": {
+                    "type": "string",
+                    "description": "要写入的 Markdown 内容，将完全替换文档现有内容。",
+                },
+            },
+            "required": ["doc_id", "markdown"],
+        },
+    },
+}
+
 
 async def get_doc_tree_handler(
     root_id: Optional[str] = None,
@@ -121,3 +203,81 @@ async def stop_doc_recording_handler(doc_id: str) -> dict:
         "doc_id": doc_id,
         "message": "录制已停止，内容将由前端写入 FlowDoc 并创建快照。",
     }
+
+
+async def delete_doc_handler(
+    item_ids: List[str],
+    *,
+    base_url: str,
+    auth_header: str,
+) -> dict:
+    """删除一个或多个文档/文件夹。"""
+    if not item_ids:
+        return {"success": False, "error": "item_ids 不能为空"}
+    deleted = []
+    errors = []
+    for iid in item_ids:
+        if not iid or not isinstance(iid, str):
+            errors.append({"item_id": iid, "error": "无效的 item_id"})
+            continue
+        try:
+            await delete_item(base_url, auth_header, iid)
+            deleted.append(iid)
+        except Exception as e:
+            errors.append({"item_id": iid, "error": str(e)})
+    return {
+        "success": len(errors) == 0,
+        "deleted": deleted,
+        "errors": errors if errors else None,
+    }
+
+
+async def move_doc_handler(
+    item_id: str,
+    parent_id: str,
+    *,
+    base_url: str,
+    auth_header: str,
+) -> dict:
+    """将文档或文件夹移动到新父节点下。"""
+    item = await move_item(base_url, auth_header, item_id, parent_id)
+    return {
+        "success": True,
+        "item": item,
+        "message": f"已移动到 {parent_id} 下。",
+    }
+
+
+def _extract_access_token(auth_header: str) -> str:
+    """从 auth_header（如 'Bearer xxx'）提取 token。"""
+    if not auth_header:
+        return ""
+    s = auth_header.strip()
+    if s.lower().startswith("bearer "):
+        return s[7:].strip()
+    return s
+
+
+async def read_doc_handler(
+    doc_id: str,
+    *,
+    base_url: str,
+    auth_header: str,
+    timeout_ms: int = 30000,
+    headless: bool = True,
+) -> dict:
+    """通过爬取前端 export 页面获取文档的 Markdown 内容。"""
+    access_token = _extract_access_token(auth_header)
+    return await crawl_export_doc(base_url, doc_id, access_token, timeout_ms=timeout_ms, headless=headless)
+
+
+async def import_to_doc_handler(
+    doc_id: str,
+    markdown: str,
+    *,
+    base_url: str,
+    auth_header: str,
+) -> dict:
+    """通过爬取前端 import 页面将 Markdown 写入文档。"""
+    access_token = _extract_access_token(auth_header)
+    return await crawl_import_to_doc(base_url, doc_id, markdown, access_token)

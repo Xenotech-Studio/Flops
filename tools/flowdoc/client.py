@@ -58,3 +58,38 @@ async def create_document(base_url: str, auth_header: str, title: str, parent_id
         if not data.get("ok"):
             raise Exception(data.get("error", "Failed to create document"))
         return data.get("item", {})
+
+
+async def delete_item(base_url: str, auth_header: str, item_id: str) -> dict:
+    """删除 FlowDoc 中的单个文档或文件夹（递归删除子项）。"""
+    if not base_url:
+        raise ValueError("FLOWDOC_API_BASE_URL is not set")
+    async with httpx.AsyncClient() as client:
+        r = await client.delete(
+            f"{base_url.rstrip('/')}/api/tree/item/{item_id}",
+            headers=_headers(auth_header),
+            timeout=15.0,
+        )
+        r.raise_for_status()
+        data = r.json()
+        if not data.get("ok"):
+            raise Exception(data.get("error", "Failed to delete item"))
+        return data
+
+
+async def move_item(base_url: str, auth_header: str, item_id: str, parent_id: str) -> dict:
+    """将 FlowDoc 中的文档或文件夹移动到新父节点下。"""
+    if not base_url:
+        raise ValueError("FLOWDOC_API_BASE_URL is not set")
+    async with httpx.AsyncClient() as client:
+        r = await client.put(
+            f"{base_url.rstrip('/')}/api/tree/item/{item_id}",
+            headers=_headers(auth_header),
+            json={"parentId": parent_id},
+            timeout=15.0,
+        )
+        r.raise_for_status()
+        data = r.json()
+        if not data.get("ok"):
+            raise Exception(data.get("error", "Failed to move item"))
+        return data.get("item", {})
