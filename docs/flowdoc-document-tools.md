@@ -29,7 +29,7 @@ LLM 可用的三个文档工具，用于在 FlowDoc 中规划放置位置、以�
 
 - 聊天历史结构：`[start_doc_recording 工具记录, 中间 LLM 文本, stop_doc_recording 工具记录]`。
 - 前端将上述序列合并为一条 **文档块**（`type: "document_block"`），用 Markdown 只读预览展示；未收到结束工具时标为「生成中」。
-- **落盘**：收到 `stop_doc_recording` 时，应由前端将累积的 Markdown 转为 Y.Doc 快照并 POST 到 FlowDoc `POST /api/doc/{doc_id}/snapshot`。当前落盘逻辑待实现（需在 flowdoc-editor-core 中提供 `markdownToYDocSnapshot` 或由前端用 Y.Doc + Slate 绑定生成快照后上传）。
+- **落盘**：收到 `stop_doc_recording` 时，FlopsDesktop 将累积的 Markdown 转为 Y.Doc 快照（`markdownToYDocSnapshot`），经 runtime 代理 POST 到 FlowDoc `POST /api/flowdoc/doc/{doc_id}/snapshot`。
 
 ## FlowDoc 经 Flops 中转（无跨域）
 
