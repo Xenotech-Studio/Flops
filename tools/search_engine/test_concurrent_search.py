@@ -2,12 +2,14 @@
 """
 固定脚本：测试 agent 并发多查询搜索 + 有目标阅读。
 
-与 AI 调用的 search_engine 工具一致，仅在两种搜索方式间切换：
-- baidu-playwright-headless：百度 + 无头浏览器（国内直连、无搜索 API 费用）
-- tencent-api：腾讯云联网搜索 API（需配置 TENCENT_SECRET_ID/SECRET_KEY）
+与 AI 调用的 search_engine 工具一致，支持多种搜索方式（--search-mode）：
+- tencent-api：腾讯云联网搜索 API（需 TENCENT_SECRET_ID/SECRET_KEY）
+- google_serp_api / bing_serp_api / ddg_serp_api：SerpAPI 的 Google、Bing、DuckDuckGo（需 SERPAPI_API_KEY）
+- duckduckgo-playwright：DuckDuckGo HTML 版（可能被验证页拦截）
+- baidu-playwright-headless：百度 + 无头浏览器（国内直连）
 
 流程：
-1. 并行执行多条搜索（按 --search-mode 二选一），每条 query 取 results_per_query 条（默认 10；百度约 1 页）
+1. 并行执行多条搜索（按 --search-mode 选择引擎），每条 query 取 results_per_query 条（默认 10）
 2. 合并去重后返回
 3. 可选：加 --reading 时对结果做「有目标阅读」；默认不触发
 
@@ -37,6 +39,9 @@ from tools.search_engine.tools import (
     multi_web_search_handler,
     SEARCH_MODE_BAIDU_PLAYWRIGHT,
     SEARCH_MODE_TENCENT_API,
+    SEARCH_MODE_GOOGLE_SERPAPI,
+    SEARCH_MODE_BING_SERPAPI,
+    SEARCH_MODE_DDG_SERPAPI,
     SEARCH_MODE_DUCKDUCKGO_PLAYWRIGHT,
 )
 from tools.web_reading import read_pages_with_goal_parallel
@@ -65,11 +70,11 @@ def _parse_queries(s: str | None) -> list[str]:
 
 
 async def main() -> None:
-    parser = argparse.ArgumentParser(description="测试并发多查询搜索 + 有目标阅读（与 AI 工具一致：仅 baidu-playwright-headless / tencent-api）")
+    parser = argparse.ArgumentParser(description="测试并发多查询搜索 + 有目标阅读（与 AI 工具一致：tencent-api / serpapi / duckduckgo-playwright / baidu-playwright-headless）")
     parser.add_argument(
         "--search-mode",
         default=SEARCH_MODE_TENCENT_API,
-        choices=(SEARCH_MODE_BAIDU_PLAYWRIGHT, SEARCH_MODE_TENCENT_API, SEARCH_MODE_DUCKDUCKGO_PLAYWRIGHT),
+        choices=(SEARCH_MODE_BAIDU_PLAYWRIGHT, SEARCH_MODE_TENCENT_API, SEARCH_MODE_GOOGLE_SERPAPI, SEARCH_MODE_BING_SERPAPI, SEARCH_MODE_DDG_SERPAPI, SEARCH_MODE_DUCKDUCKGO_PLAYWRIGHT),
         help="搜索方式，与 AI 调用的 search_engine 一致。默认 tencent-api",
     )
     parser.add_argument("--results-per-query", type=int, default=10, help="每条 query 要的结果数（1～50），默认 10；百度约 1 页")

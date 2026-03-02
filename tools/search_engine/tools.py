@@ -10,8 +10,9 @@ import sys
 import time
 from typing import Any
 
-from .engine_crawler import web_search, web_search_multi_queries, pick_top_n_results_via_llm_mask
+from .engine_crawler import web_search, pick_top_n_results_via_llm_mask
 from .tencent_search import tencent_web_search
+from .serpapi_search import serpapi_web_search
 from tools.web_reading import read_pages_with_goal_parallel
 
 # 百度临时链接解析：并行将 baidu.com/link?url=... 解析为最终 URL
@@ -74,12 +75,21 @@ def _default_headless() -> bool:
     return (os.environ.get("DISPLAY") or "").strip() == ""
 
 
-# 对模型暴露的搜索模式（合并引擎+抓取方式）
-SEARCH_MODE_BAIDU_PLAYWRIGHT = "baidu-playwright-headless"
+# 对模型暴露的搜索模式（仅 API，无硬爬）
 SEARCH_MODE_TENCENT_API = "tencent-api"
-SEARCH_MODE_DUCKDUCKGO_PLAYWRIGHT = "duckduckgo-playwright"
-# 兼容旧调用，与 duckduckgo-playwright 行为一致（均用 Playwright）
-SEARCH_MODE_DUCKDUCKGO_HTTP = "duckduckgo-http"
+# SerpAPI 按引擎拆分为独立选项（需配置 SERPAPI_API_KEY）；Google 质量最佳
+SEARCH_MODE_GOOGLE_SERPAPI = "google_serp_api"
+SEARCH_MODE_BING_SERPAPI = "bing_serp_api"
+SEARCH_MODE_DDG_SERPAPI = "ddg_serp_api"
+SEARCH_MODE_SERPAPI = "serpapi"  # 兼容旧调用，等价于 google_serp_api
+
+# SerpAPI 模式 -> SerpAPI 引擎名（用于请求参数 engine=）
+_SERPAPI_MODE_ENGINE: dict[str, str] = {
+    SEARCH_MODE_GOOGLE_SERPAPI: "google",
+    SEARCH_MODE_BING_SERPAPI: "bing",
+    SEARCH_MODE_DDG_SERPAPI: "duckduckgo",
+    SEARCH_MODE_SERPAPI: "google",
+}
 
 # 百度等引擎每页约 10 条，用于由「每条 query 要的结果数」推算请求页数
 RESULTS_PER_PAGE = 10
@@ -88,7 +98,7 @@ RESULTS_PER_PAGE = 10
 async def multi_web_search_handler(
     queries: list[str],
     results_per_query: int = 10,
-    search_mode: str = SEARCH_MODE_DUCKDUCKGO_PLAYWRIGHT,
+    search_mode: str = SEARCH_MODE_TENCENT_API,
     api_key: str | None = None,
     model: str | None = None,
     *,
@@ -100,14 +110,14 @@ async def multi_web_search_handler(
     **kwargs: Any,
 ) -> dict[str, Any]:
     """
-    并行多查询搜索。数量控制：results_per_query 为每条 query 要的结果数（默认 10）；
-    top_n：合并去重后若结果数大于 top_n（且 top_n>0），则用 LLM 输出 0/1 掩码再筛出 top_n 条；search_goal 为本次批量搜索的总目标，传入后 LLM 会据此优先选出最能服务该目标的结果，默认 0 表示不筛、全部返回。
-    内部/测试可通过 search_engine、use_browser、headless 覆盖（仅对 baidu 路径生效）。
+    并行多查询搜索。默认使用腾讯云 API；最优质为 Google SerpAPI（需配置 SERPAPI_API_KEY），其余为备选。
+    数量控制：results_per_query 为每条 query 要的结果数（默认 10）；
+    top_n：合并去重后若结果数大于 top_n（且 top_n>0），则用 LLM 筛出 top_n 条；search_goal 为批量搜索的总目标。
     """
     if not isinstance(queries, list):
         queries = [queries] if queries is not None else []
     q_list = [str(q).strip() for q in queries if str(q).strip()]
-    mode = (search_mode or SEARCH_MODE_DUCKDUCKGO_PLAYWRIGHT).strip().lower()
+    mode = (search_mode or SEARCH_MODE_TENCENT_API).strip().lower()
     if not q_list:
         return {"success": False, "error": "queries 不能为空", "search_mode_used": mode}
 
@@ -129,45 +139,40 @@ async def multi_web_search_handler(
             print("[搜索耗时] 6.top_n筛选: %.2f s" % (t_tn1 - t_tn0), file=sys.stderr)
         return {"success": True, "results": results, "search_mode_used": SEARCH_MODE_TENCENT_API}
 
-    # 爬虫路径：百度或 DuckDuckGo，由 mode 决定 engine 与是否用浏览器
-    if mode in (SEARCH_MODE_DUCKDUCKGO_PLAYWRIGHT, SEARCH_MODE_DUCKDUCKGO_HTTP):
-        engine = "duckduckgo"
-        use_browser_val = True  # DuckDuckGo 使用 Playwright 抓取（与百度一致）
-    else:
-        engine = (search_engine or "baidu").strip().lower() or "baidu"
-        use_browser_val = use_browser if use_browser is not None else True
-    num_pages = max(1, min(5, (results_per_query + RESULTS_PER_PAGE - 1) // RESULTS_PER_PAGE))
-    headless_val = headless if headless is not None else True
-
-    result = await asyncio.to_thread(
-        web_search_multi_queries,
-        q_list,
-        engine=engine,
-        results_per_query=results_per_query,
-        num_pages=num_pages,
-        headless=headless_val,
-        use_browser=use_browser_val,
-        api_key=api_key,
-        model=model,
-    )
-    if not result.get("success"):
-        return {"success": False, "error": result.get("error") or "搜索失败", "search_mode_used": mode}
-    results = result.get("results") or []
-    t_resolve_0 = time.perf_counter()
-    results = await _resolve_baidu_result_urls(results, engine)
-    t_resolve_1 = time.perf_counter()
-    if t_resolve_1 - t_resolve_0 >= 0.001:
-        print("[搜索耗时] 5.百度链接解析: %.2f s" % (t_resolve_1 - t_resolve_0), file=sys.stderr)
-    top_n_val = max(0, int(top_n)) if top_n is not None else 0
-    if top_n_val > 0 and len(results) > top_n_val:
-        t_tn0 = time.perf_counter()
-        results = await asyncio.to_thread(
-            pick_top_n_results_via_llm_mask, results, q_list, top_n_val,
-            search_goal=search_goal, api_key=api_key, model=model,
+    if mode in _SERPAPI_MODE_ENGINE:
+        serpapi_engine = _SERPAPI_MODE_ENGINE[mode]
+        serpapi_key = kwargs.get("serpapi_api_key") or os.environ.get("SERPAPI_API_KEY")
+        try:
+            import config as _config
+            serpapi_key = serpapi_key or getattr(_config, "SERPAPI_API_KEY", None)
+        except Exception:
+            pass
+        result = await asyncio.to_thread(
+            serpapi_web_search,
+            q_list,
+            results_per_query=results_per_query,
+            engine=serpapi_engine,
+            api_key=serpapi_key,
         )
-        t_tn1 = time.perf_counter()
-        print("[搜索耗时] 6.top_n筛选: %.2f s" % (t_tn1 - t_tn0), file=sys.stderr)
-    return {"success": True, "results": results, "search_mode_used": mode}
+        if not result.get("success"):
+            return {"success": False, "error": result.get("error") or "SerpAPI 失败", "search_mode_used": mode}
+        results = result.get("results") or []
+        top_n_val = max(0, int(top_n)) if top_n is not None else 0
+        if top_n_val > 0 and len(results) > top_n_val:
+            t_tn0 = time.perf_counter()
+            results = await asyncio.to_thread(
+                pick_top_n_results_via_llm_mask, results, q_list, top_n_val,
+                search_goal=search_goal, api_key=api_key, model=model,
+            )
+            t_tn1 = time.perf_counter()
+            print("[搜索耗时] 6.top_n筛选: %.2f s" % (t_tn1 - t_tn0), file=sys.stderr)
+        return {"success": True, "results": results, "search_mode_used": mode}
+
+    return {
+        "success": False,
+        "error": f"不支持的 search_mode: {mode}，可选: tencent-api（默认）、google_serp_api（最优质，需 SERPAPI_API_KEY）、bing_serp_api、ddg_serp_api",
+        "search_mode_used": mode,
+    }
 
 
 async def goal_reading_handler(

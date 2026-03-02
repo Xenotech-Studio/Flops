@@ -397,6 +397,7 @@ export default function Chat() {
           <div className="header-actions">
             <span className="user-name">{user?.nickname || user?.id}</span>
             <button onClick={() => navigate('/devices')} className="admin-button">在线设备</button>
+            <button onClick={() => navigate('/tools-test')} className="admin-button">工具测试</button>
             {user?.id === 'steven' && (
               <button onClick={() => navigate('/admin')} className="admin-button">进入后台</button>
             )}
