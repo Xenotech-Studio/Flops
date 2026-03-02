@@ -37,7 +37,7 @@ from tools.search_engine.tools import (
     multi_web_search_handler,
     SEARCH_MODE_BAIDU_PLAYWRIGHT,
     SEARCH_MODE_TENCENT_API,
-    SEARCH_MODE_DUCKDUCKGO_HTTP,
+    SEARCH_MODE_DUCKDUCKGO_PLAYWRIGHT,
 )
 from tools.web_reading import read_pages_with_goal_parallel
 
@@ -69,7 +69,7 @@ async def main() -> None:
     parser.add_argument(
         "--search-mode",
         default=SEARCH_MODE_TENCENT_API,
-        choices=(SEARCH_MODE_BAIDU_PLAYWRIGHT, SEARCH_MODE_TENCENT_API, SEARCH_MODE_DUCKDUCKGO_HTTP),
+        choices=(SEARCH_MODE_BAIDU_PLAYWRIGHT, SEARCH_MODE_TENCENT_API, SEARCH_MODE_DUCKDUCKGO_PLAYWRIGHT),
         help="搜索方式，与 AI 调用的 search_engine 一致。默认 tencent-api",
     )
     parser.add_argument("--results-per-query", type=int, default=10, help="每条 query 要的结果数（1～50），默认 10；百度约 1 页")

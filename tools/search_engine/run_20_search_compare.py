@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-对 20 组 (queries, goal) 分别用 tencent-api 与 duckduckgo-http 搜索，top_n=5，
+对 20 组 (queries, goal) 分别用 tencent-api 与 duckduckgo-playwright 搜索，top_n=5，
 将结果整理到 flowseries/Flops/tools/search_engine/SEARCH_COMPARE_README.md。
 在项目根目录执行: python -m tools.search_engine.run_20_search_compare
 """
@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from tools.search_engine.tools import (
     multi_web_search_handler,
     SEARCH_MODE_TENCENT_API,
-    SEARCH_MODE_DUCKDUCKGO_HTTP,
+    SEARCH_MODE_DUCKDUCKGO_PLAYWRIGHT,
 )
 
 # 20 组 (queries, search_goal)，每组 queries 为 list[str]
@@ -91,7 +91,7 @@ async def run_one_group(
     try:
         res = await multi_web_search_handler(
             queries=queries,
-            search_mode=SEARCH_MODE_DUCKDUCKGO_HTTP,
+            search_mode=SEARCH_MODE_DUCKDUCKGO_PLAYWRIGHT,
             results_per_query=10,
             top_n=5,
             search_goal=goal,

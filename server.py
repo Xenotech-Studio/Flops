@@ -392,7 +392,7 @@ def init_tool_registry():
             "type": "function",
             "function": {
                 "name": "search_engine",
-                "description": "使用搜索引擎获取与查询相关的一系列链接。支持并行多查询：queries 为数组，可传多条搜索句（如 [\"A\", \"B\", \"C\"]），一次调用并行执行后合并去重。多条 query 时必须提供 top_n（正整数）和 search_goal；单条 query 时可选。仅产出链接列表，不获取页面正文；须对结果做后续操作（如 read_pages），结果中的 title、desc 不能作为事实依据。搜索引擎见 search_mode 参数（不传默认 duckduckgo-http）。",
+                "description": "使用搜索引擎获取与查询相关的一系列链接。支持并行多查询：queries 为数组，可传多条搜索句（如 [\"A\", \"B\", \"C\"]），一次调用并行执行后合并去重。多条 query 时必须提供 top_n（正整数）和 search_goal；单条 query 时可选。仅产出链接列表，不获取页面正文；须对结果做后续操作（如 read_pages），结果中的 title、desc 不能作为事实依据。搜索引擎见 search_mode 参数（不传默认 duckduckgo-playwright）。",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -406,8 +406,8 @@ def init_tool_registry():
                         "search_goal": {"type": "string", "description": "本次批量搜索的总目标/意图（例如：对比 A 与 B、综述某主题、为写报告收集材料）。当 queries 为多条时必传，便于 LLM 按该目标筛选 top_n 条；单条 query 时可选。"},
                         "search_mode": {
                             "type": "string",
-                            "enum": ["duckduckgo-http", "tencent-api", "baidu-playwright-headless"],
-                            "description": "搜索引擎与抓取方式，不传时默认 duckduckgo-http。三选一：duckduckgo-http（默认）：DuckDuckGo HTML 版 HTTP 抓取，结果更接近一手信息/官方文档，适合技术、文档、事实查证；tencent-api：腾讯云联网搜索 API，稳定、摘要丰富、中文 UGC 多，适合要稳定或偏中文经验时；baidu-playwright-headless：百度+无头浏览器，已弃用，不要选用。",
+                            "enum": ["duckduckgo-playwright", "tencent-api", "baidu-playwright-headless"],
+                            "description": "搜索引擎与抓取方式，不传时默认 duckduckgo-playwright。三选一：duckduckgo-playwright（默认）：DuckDuckGo HTML 版 + Playwright 无头浏览器抓取，结果更接近一手信息/官方文档，适合技术、文档、事实查证；tencent-api：腾讯云联网搜索 API，稳定、摘要丰富、中文 UGC 多，适合要稳定或偏中文经验时；baidu-playwright-headless：百度+无头浏览器，已弃用，不要选用。",
                         },
                     },
                     "required": ["queries"],
