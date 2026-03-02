@@ -77,6 +77,8 @@ def _default_headless() -> bool:
 # 对模型暴露的搜索模式（合并引擎+抓取方式）
 SEARCH_MODE_BAIDU_PLAYWRIGHT = "baidu-playwright-headless"
 SEARCH_MODE_TENCENT_API = "tencent-api"
+SEARCH_MODE_DUCKDUCKGO_PLAYWRIGHT = "duckduckgo-playwright"
+# 兼容旧调用，与 duckduckgo-playwright 行为一致（均用 Playwright）
 SEARCH_MODE_DUCKDUCKGO_HTTP = "duckduckgo-http"
 
 # 百度等引擎每页约 10 条，用于由「每条 query 要的结果数」推算请求页数
@@ -86,7 +88,7 @@ RESULTS_PER_PAGE = 10
 async def multi_web_search_handler(
     queries: list[str],
     results_per_query: int = 10,
-    search_mode: str = SEARCH_MODE_DUCKDUCKGO_HTTP,
+    search_mode: str = SEARCH_MODE_DUCKDUCKGO_PLAYWRIGHT,
     api_key: str | None = None,
     model: str | None = None,
     *,
@@ -105,7 +107,7 @@ async def multi_web_search_handler(
     if not isinstance(queries, list):
         queries = [queries] if queries is not None else []
     q_list = [str(q).strip() for q in queries if str(q).strip()]
-    mode = (search_mode or SEARCH_MODE_DUCKDUCKGO_HTTP).strip().lower()
+    mode = (search_mode or SEARCH_MODE_DUCKDUCKGO_PLAYWRIGHT).strip().lower()
     if not q_list:
         return {"success": False, "error": "queries 不能为空", "search_mode_used": mode}
 
@@ -128,9 +130,9 @@ async def multi_web_search_handler(
         return {"success": True, "results": results, "search_mode_used": SEARCH_MODE_TENCENT_API}
 
     # 爬虫路径：百度或 DuckDuckGo，由 mode 决定 engine 与是否用浏览器
-    if mode == SEARCH_MODE_DUCKDUCKGO_HTTP:
+    if mode in (SEARCH_MODE_DUCKDUCKGO_PLAYWRIGHT, SEARCH_MODE_DUCKDUCKGO_HTTP):
         engine = "duckduckgo"
-        use_browser_val = False
+        use_browser_val = True  # DuckDuckGo 使用 Playwright 抓取（与百度一致）
     else:
         engine = (search_engine or "baidu").strip().lower() or "baidu"
         use_browser_val = use_browser if use_browser is not None else True
