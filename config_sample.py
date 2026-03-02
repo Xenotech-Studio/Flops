@@ -29,6 +29,11 @@ FLOWDOC_API_BASE_URL = "https://doc.xenotech.studio"
 # TENCENT_SECRET_KEY = "your-secret-key"
 
 # --------------------
+# SerpAPI Key（search_mode=serpapi 时使用，支持 Google/Bing/DuckDuckGo 等）
+# --------------------
+# SERPAPI_API_KEY = "your-serpapi-key"
+
+# --------------------
 # Debug：记录每次发给 LLM 的原始请求
 # --------------------
 # 说明：

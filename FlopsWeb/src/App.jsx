@@ -4,6 +4,7 @@ import Login from './pages/Login';
 import Chat from './pages/Chat';
 import Admin from './pages/Admin';
 import Devices from './pages/Devices';
+import ToolTest from './pages/ToolTest';
 import './App.css';
 
 // 保护路由组件
@@ -95,6 +96,22 @@ function AppRoutes() {
         element={
           <ProtectedRoute>
             <Devices />
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/tools-test/:packagePath/:toolName"
+        element={
+          <ProtectedRoute>
+            <ToolTest />
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/tools-test"
+        element={
+          <ProtectedRoute>
+            <ToolTest />
           </ProtectedRoute>
         }
       />

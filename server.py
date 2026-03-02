@@ -392,7 +392,7 @@ def init_tool_registry():
             "type": "function",
             "function": {
                 "name": "search_engine",
-                "description": "使用搜索引擎获取与查询相关的一系列链接。支持并行多查询：queries 为数组，可传多条搜索句（如 [\"A\", \"B\", \"C\"]），一次调用并行执行后合并去重。多条 query 时必须提供 top_n（正整数）和 search_goal；单条 query 时可选。仅产出链接列表，不获取页面正文；须对结果做后续操作（如 read_pages），结果中的 title、desc 不能作为事实依据。搜索引擎见 search_mode 参数（不传默认 duckduckgo-playwright）。",
+                "description": "使用搜索引擎获取与查询相关的一系列链接。支持并行多查询：queries 为数组，可传多条搜索句（如 [\"A\", \"B\", \"C\"]），一次调用并行执行后合并去重。多条 query 时必须提供 top_n（正整数）和 search_goal；单条 query 时可选。仅产出链接列表，不获取页面正文；须对结果做后续操作（如 read_pages），结果中的 title、desc 不能作为事实依据。搜索引擎见 search_mode 参数（不传默认 tencent-api）。",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -401,13 +401,13 @@ def init_tool_registry():
                             "items": {"type": "string"},
                             "description": "参数名必须为 queries（复数）。搜索句数组：单条传 [\"搜索词\"]，多条传 [\"词1\", \"词2\", ...] 会并行执行，每条取 results_per_query 条后合并去重。多角度查证时优先传多条。",
                         },
-                        "results_per_query": {"type": "integer", "description": "每条 query 要的结果数（1～50），默认 10。DDG/百度等按每页约 10 条推算页数；腾讯 API 每条请求取前 N 条后合并。"},
+                        "results_per_query": {"type": "integer", "description": "每条 query 要的结果数（1～50），默认 10。腾讯 API / SerpAPI 每条请求取前 N 条后合并。"},
                         "top_n": {"type": "integer", "description": "合并去重后用 LLM 筛出最相关的 top_n 条。当 queries 为多条时必传且须为正整数（如 5、8）；单条 query 时可传 0 或不传表示不筛、返回全部。"},
                         "search_goal": {"type": "string", "description": "本次批量搜索的总目标/意图（例如：对比 A 与 B、综述某主题、为写报告收集材料）。当 queries 为多条时必传，便于 LLM 按该目标筛选 top_n 条；单条 query 时可选。"},
                         "search_mode": {
                             "type": "string",
-                            "enum": ["duckduckgo-playwright", "tencent-api", "baidu-playwright-headless"],
-                            "description": "搜索引擎与抓取方式，不传时默认 duckduckgo-playwright。三选一：duckduckgo-playwright（默认）：DuckDuckGo HTML 版 + Playwright 无头浏览器抓取，结果更接近一手信息/官方文档，适合技术、文档、事实查证；tencent-api：腾讯云联网搜索 API，稳定、摘要丰富、中文 UGC 多，适合要稳定或偏中文经验时；baidu-playwright-headless：百度+无头浏览器，已弃用，不要选用。",
+                            "enum": ["tencent-api", "google_serp_api", "bing_serp_api", "ddg_serp_api"],
+                            "description": "搜索引擎，不传时默认 tencent-api。可选：tencent-api（默认）：腾讯云联网搜索，稳定、中文多；google_serp_api：SerpAPI 的 Google，质量最佳，需配置 SERPAPI_API_KEY；bing_serp_api、ddg_serp_api：SerpAPI 的 Bing/DuckDuckGo，备选，需配置 SERPAPI_API_KEY。",
                         },
                     },
                     "required": ["queries"],
@@ -1290,6 +1290,72 @@ async def upload_file(file: UploadFile = File(...), folder: str = Form("")):
 # 用户系统 API 已由 user_system 模块提供
 # 创建 get_current_user_id 依赖注入
 get_current_user_id = create_get_current_user_id_dependency(app)
+
+
+# -------------------- 工具测试 API（Web 工具测试页） --------------------
+
+@app.get("/api/tools/catalog")
+async def get_tools_catalog(user_id: str = Depends(get_current_user_id)):
+    """获取工具包目录（树状列表用），不包含根路径、含各工具名与描述。"""
+    catalog = get_tool_catalog_json(include_root=False, include_parameters=False)
+    return catalog
+
+
+# 支持在「工具测试」页直接调用的工具（其余显示「暂不支持测试」）
+TOOLS_TESTABLE = frozenset({"search_engine", "read_pages"})
+
+
+@app.post("/api/tools/test")
+async def test_tool(
+    request: dict,
+    user_id: str = Depends(get_current_user_id),
+):
+    """
+    执行单个工具调用（仅用于 Web 工具测试页）。
+    body: { "domain_path": "/tools/search_engine", "tool_name": "search_engine", "arguments": {...} }
+    仅允许 TOOLS_TESTABLE 中的工具。
+    """
+    domain_path = (request.get("domain_path") or "").strip()
+    tool_name = (request.get("tool_name") or "").strip()
+    arguments = request.get("arguments")
+    if not isinstance(arguments, dict):
+        arguments = {}
+
+    if not domain_path or not tool_name:
+        raise HTTPException(status_code=400, detail="domain_path and tool_name are required")
+    if tool_name not in TOOLS_TESTABLE:
+        raise HTTPException(status_code=400, detail=f"Tool {tool_name} is not testable via this API")
+
+    handler = get_tool_handler(domain_path, tool_name)
+    if not handler:
+        raise HTTPException(status_code=404, detail=f"Tool {tool_name} not found in {domain_path}")
+
+    try:
+        if tool_name == "search_engine":
+            api_key = LITELLM_OPENROUTER_API_KEY
+            model = get_user_selected_model(user_id)
+            args = dict(arguments)
+            if "queries" not in args and "query" in args:
+                q = args.pop("query", None)
+                if q is not None:
+                    args["queries"] = [q] if isinstance(q, str) else (q if isinstance(q, list) else [str(q)])
+            result = await handler(**{**args, "api_key": api_key, "model": model})
+        elif tool_name == "read_pages":
+            api_key = LITELLM_OPENROUTER_API_KEY
+            model = get_user_selected_model(user_id)
+            args = dict(arguments)
+            if "items" not in args and "url" in args:
+                u = args.pop("url", None)
+                t = args.pop("title", None)
+                if u is not None:
+                    args["items"] = [{"url": str(u), **({"title": t} if t is not None else {})}]
+            result = await handler(**{**args, "api_key": api_key, "model": model})
+        else:
+            result = await handler(**arguments)
+        return result
+    except Exception as e:
+        logger.exception("tools/test %s.%s failed", domain_path, tool_name)
+        raise HTTPException(status_code=500, detail=str(e))
 
 
 # -------------------- FlowDoc 代理（文档同步、快照、WS 经 Flops 中转） --------------------

@@ -852,6 +852,16 @@ HTML：
     t_end = time.perf_counter() - t_start
     arr = _parse_first_json_array(content)
     if not isinstance(arr, list):
+        if engine == "duckduckgo" and os.environ.get("FLOPS_SEARCH_DEBUG", "").strip().lower() in ("1", "true", "yes"):
+            print("[DDG调试] LLM 返回非 JSON 数组，content 前 800 字: %s" % (content[:800] if content else "(空)"), file=sys.stderr)
+            if os.environ.get("FLOPS_SEARCH_DEBUG_SAVE_HTML", "").strip().lower() in ("1", "true", "yes") and tree:
+                _path = os.path.expanduser("~/flops_ddg_debug_tree.html")
+                try:
+                    with open(_path, "w", encoding="utf-8") as f:
+                        f.write(tree)
+                    print("[DDG调试] 已保存发给 LLM 的 tree 到 %s" % _path, file=sys.stderr)
+                except Exception as e:
+                    print("[DDG调试] 保存 tree 失败: %s" % e, file=sys.stderr)
         return (query_idx, query, tree, [], t_first or 0.0, t_end)
 
     out: list[dict[str, Any]] = []
@@ -872,6 +882,16 @@ HTML：
             "desc": str(desc).strip() if desc is not None else "",
         })
     out = out[:n]
+    if engine == "duckduckgo" and len(out) == 0 and content and os.environ.get("FLOPS_SEARCH_DEBUG", "").strip().lower() in ("1", "true", "yes"):
+        print("[DDG调试] LLM 返回数组但解析后结果为空，content 前 800 字: %s" % content[:800], file=sys.stderr)
+        if os.environ.get("FLOPS_SEARCH_DEBUG_SAVE_HTML", "").strip().lower() in ("1", "true", "yes") and tree:
+            _path = os.path.expanduser("~/flops_ddg_debug_tree.html")
+            try:
+                with open(_path, "w", encoding="utf-8") as f:
+                    f.write(tree)
+                print("[DDG调试] 已保存发给 LLM 的 tree 到 %s" % _path, file=sys.stderr)
+            except Exception as e:
+                print("[DDG调试] 保存 tree 失败: %s" % e, file=sys.stderr)
     return (query_idx, query, tree, out, t_first or 0.0, t_end)
 
 
@@ -1336,6 +1356,24 @@ def web_search_multi_queries(
     t1 = time.perf_counter()
     _log_stage("1.并行抓取", t1 - t0)
 
+    _debug = os.environ.get("FLOPS_SEARCH_DEBUG", "").strip().lower() in ("1", "true", "yes")
+    _debug_save = os.environ.get("FLOPS_SEARCH_DEBUG_SAVE_HTML", "").strip().lower() in ("1", "true", "yes")
+    if _debug and raw_tuples:
+        _qi, _p, _q, first_html, first_url = raw_tuples[0]
+        _hlen = len(first_html or "")
+        print("[DDG调试] 首页 HTML 长度: %d, url: %s" % (_hlen, (first_url or "")[:80]), file=sys.stderr)
+        if first_html:
+            _snippet = (first_html[:500] + "..." if len(first_html) > 500 else first_html).replace("\n", " ")
+            print("[DDG调试] 首页内容片段: %s" % _snippet[:400], file=sys.stderr)
+            if _debug_save:
+                _path = os.path.expanduser("~/flops_ddg_debug_raw.html")
+                try:
+                    with open(_path, "w", encoding="utf-8") as f:
+                        f.write(first_html)
+                    print("[DDG调试] 已保存首页 HTML 到 %s" % _path, file=sys.stderr)
+                except Exception as e:
+                    print("[DDG调试] 保存失败: %s" % e, file=sys.stderr)
+
     # 多页合并、多话题不合并：按 query_idx 分组，每个话题合并该话题的多页 HTML 后单独跑一次 LLM，再合并去重
     raw_tuples.sort(key=lambda x: (x[0], x[1]))
     final_url = ""
@@ -1360,10 +1398,24 @@ def web_search_multi_queries(
                 })
             last_pageno = pageno
             page_nodes = _parse_and_walk_html(html) if html else []
+            if _debug and engine == "duckduckgo" and pageno == 1:
+                _before = len(page_nodes)
             page_nodes = _filter_and_dedupe_nodes(page_nodes)
+            if _debug and engine == "duckduckgo" and pageno == 1:
+                print("[DDG调试] 话题 %d 第1页: 解析节点数 %d, 过滤后 %d" % (query_idx, _before, len(page_nodes)), file=sys.stderr)
             topic_raw.extend(page_nodes)
 
         if not topic_raw:
+            if _debug and engine == "duckduckgo" and group:
+                print("[DDG调试] 话题 %d 解析后 topic_raw 为空，可能为验证页或结构变化" % query_idx, file=sys.stderr)
+                if _debug_save and group[0][3]:
+                    _path = os.path.expanduser("~/flops_ddg_debug_empty_page.html")
+                    try:
+                        with open(_path, "w", encoding="utf-8") as f:
+                            f.write(group[0][3])
+                        print("[DDG调试] 已保存空结果页 HTML 到 %s" % _path, file=sys.stderr)
+                    except Exception as e:
+                        print("[DDG调试] 保存失败: %s" % e, file=sys.stderr)
             query_results_detail.append({
                 "query": query,
                 "success": False,
