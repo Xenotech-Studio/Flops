@@ -425,7 +425,7 @@ def init_tool_registry():
             "type": "function",
             "function": {
                 "name": "read_pages",
-                "description": "读取网页内容：传入 items（数组，每项 {url, title?}）对每个 URL 抓取并概括。与 search_engine 区别：本工具取回页面正文。建议传入 goal：说明你需要阅读工具帮你重点查找什么（如用户问题的要点），便于提取相关信息；不传则概括该页要点。",
+                "description": "读取网页内容：传入 items（数组，每项 {url, title?}）对每个 URL 抓取并概括。与 search_engine 区别：本工具取回页面正文。建议传入 goal：说明你需要阅读工具帮你重点查找什么（如用户问题的要点），便于提取相关信息；不传则概括该页要点。每条结果含 readings[].links（该页上与目标相关的链接 [{title, url, desc}]），你可根据需要用这些链接进一步调用 read_pages 做延伸阅读。",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -438,7 +438,7 @@ def init_tool_registry():
                                     "title": {"type": "string", "description": "可选，标题"},
                                 },
                             },
-                            "description": "参数名必须为 items（数组）。待读取的网页列表，每项含 url（必填）、可选 title；单页时传 items: [{\"url\": \"https://...\"}]。",
+                            "description": "参数名必须为 items（数组）。待读取的网页列表，每项含 url（必填）、可选 title；单页时传 items: [{\"url\": \"https://...\"}]。若要做延伸阅读，可将上一轮 read_pages 返回的 readings[].links 中的项作为本轮的 items。",
                         },
                         "goal": {
                             "type": "string",

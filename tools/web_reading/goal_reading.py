@@ -5,6 +5,7 @@
 - 阅读向瘦身（提炼正文，与「找链接」的搜索瘦身不同）→ 一次 LLM 产出：
   - 简单概括：有没有用、是什么来源、如何介绍内容、是否可靠
   - 与目标相关的 takeaway：可用来回答的要点、有用原文引用
+- 并行：页面内链接抽取（同搜索的瘦身+小 agent 结构化），结果放入 readings[].links。
 """
 from __future__ import annotations
 
@@ -14,6 +15,7 @@ import logging
 import os
 import re
 from typing import Any
+from urllib.parse import urljoin
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +37,7 @@ except ImportError:
     _READER_API_KEY_DEFAULT = ""
 
 _READER_MAX_TEXT_CHARS = 32000  # 瘦身后正文给 LLM 的最大长度，超则截断
+_LINK_EXTRACT_MAX_HTML_CHARS = 100000  # 链接抽取时发给 LLM 的简化 HTML 最大长度
 _FETCH_TIMEOUT_SEC = 20
 _USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -226,6 +229,141 @@ def _parse_reading_result_json(raw: str) -> dict[str, Any]:
     return {}
 
 
+def _parse_first_json_array(raw_text: str) -> list | None:
+    """从 LLM 返回文本中解析第一个 JSON 数组。"""
+    raw = (raw_text or "").strip()
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        pass
+    m = re.search(r"```(?:json)?\s*(\[\s*\{.*?\}\s*\])\s*```", raw, flags=re.DOTALL)
+    if m:
+        try:
+            return json.loads(m.group(1))
+        except json.JSONDecodeError:
+            pass
+    start, end = raw.find("["), raw.rfind("]")
+    if start != -1 and end != -1 and end > start:
+        try:
+            return json.loads(raw[start : end + 1])
+        except json.JSONDecodeError:
+            pass
+    return None
+
+
+def _normalize_link_url(href: str, base_url: str) -> str:
+    """将相对或协议相对 URL 转为绝对 URL。"""
+    h = (href or "").strip()
+    if not h:
+        return ""
+    if h.startswith("//"):
+        return "https:" + h
+    if h.startswith("http://") or h.startswith("https://"):
+        return h
+    try:
+        return urljoin(base_url, h)
+    except Exception:
+        return h
+
+
+def extract_links_from_html(
+    html: str,
+    page_url: str,
+    goal: str,
+    *,
+    max_links: int = 30,
+    max_html_chars: int = _LINK_EXTRACT_MAX_HTML_CHARS,
+    api_key: str | None = None,
+    model: str | None = None,
+) -> list[dict[str, Any]]:
+    """
+    从页面 HTML 中瘦身（与搜索引擎同 pipeline：解析→过滤去重→简化 HTML）后，
+    用 LLM 按目标抽取「与目标相关的」链接，返回 [{title, url, desc}, ...]。
+    """
+    try:
+        from tools.search_engine.engine_crawler import (
+            _parse_and_walk_html,
+            _filter_and_dedupe_nodes,
+            _nodes_to_simple_html,
+        )
+    except ImportError:
+        logger.warning("无法导入 engine_crawler，跳过页面内链接抽取")
+        return []
+
+    if not html or not html.strip():
+        return []
+    page_url = (page_url or "").strip()
+    nodes = _parse_and_walk_html(html)
+    nodes = _filter_and_dedupe_nodes(nodes)
+    simple_html = _nodes_to_simple_html(nodes)
+    if len(simple_html) > max_html_chars:
+        simple_html = simple_html[:max_html_chars] + "\n...(已截断)"
+
+    api_key = (api_key or os.environ.get("LITELLM_OPENROUTER_API_KEY") or _READER_API_KEY_DEFAULT or "").strip()
+    model = (model or _READER_LLM_MODEL or "").strip()
+    if not api_key:
+        return []
+
+    n_links = max(1, min(50, max_links))
+    system_prompt = """你是一个「页面内链接抽取」助手。你会收到一个目标和一段从网页中抽取并简化后的 HTML（仅保留标签、链接和文本，无样式脚本）。
+
+请从该 HTML 中找出与「目标」相关的、有价值的链接（如进一步阅读、相关文档、参考来源等），输出一个 JSON 数组。数组中每项为对象，包含三个字符串字段：
+- title：链接文案或简短标题（20 字以内）
+- url：完整绝对 URL（若 HTML 中为相对路径，请根据当前页面 URL 补全为 https 绝对地址）
+- desc：与该目标相关的简要说明（20 字以内，可为空字符串）
+
+只输出 JSON 数组，不要其他解释。忽略导航、登录、页脚、广告等与目标无关的链接。最多输出 """ + str(n_links) + """ 条。"""
+
+    user_prompt = f"""当前页面 URL：{page_url}
+
+阅读/抽取目标：{goal}
+
+简化后的页面 HTML：
+{simple_html}
+
+请输出与目标相关的链接的 JSON 数组，每项含 title、url、desc。"""
+
+    try:
+        import litellm
+        response = litellm.completion(
+            model=model,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            temperature=0,
+            api_key=api_key,
+        )
+    except Exception as e:
+        logger.warning("页面内链接抽取 LLM 失败: %s", e)
+        return []
+
+    content = getattr(response, "choices", None) and response.choices
+    if not content:
+        return []
+    raw_text = getattr(content[0].message, "content", None) or ""
+    arr = _parse_first_json_array(raw_text)
+    if not isinstance(arr, list):
+        return []
+
+    out: list[dict[str, Any]] = []
+    for item in arr:
+        if not isinstance(item, dict):
+            continue
+        title = (item.get("title") or "").strip() or "(无标题)"
+        href = (item.get("url") or "").strip()
+        desc = (item.get("desc") or "").strip()
+        url_abs = _normalize_link_url(href, page_url)
+        if not url_abs:
+            continue
+        out.append({"title": title[:80], "url": url_abs, "desc": desc[:200]})
+        if len(out) >= max_links:
+            break
+    return out
+
+
 def read_page_with_goal(
     url: str,
     goal: str,
@@ -247,9 +385,12 @@ def read_page_with_goal(
             "title": "",
             "summary": {},
             "takeaway": {"answers": [], "quotes": []},
+            "links": [],
             "error": err,
         }
-    return _read_html_with_goal(html, url, goal, max_text_chars=max_text_chars, api_key=api_key, model=model)
+    res = _read_html_with_goal(html, url, goal, max_text_chars=max_text_chars, api_key=api_key, model=model)
+    res.setdefault("links", [])
+    return res
 
 
 def _read_html_with_goal(
@@ -261,12 +402,13 @@ def _read_html_with_goal(
     api_key: str | None = None,
     model: str | None = None,
 ) -> dict[str, Any]:
-    """在已有 HTML 上做阅读向瘦身 + 一次 LLM 产出概括与 takeaway。api_key/model 不传时用环境变量与模块默认。"""
+    """在已有 HTML 上做阅读向瘦身 + 一次 LLM 产出概括与 takeaway。api_key/model 不传时用环境变量与模块默认。不含 links，由上层并行抽取后合并。"""
     out: dict[str, Any] = {
         "url": url,
         "title": "",
         "summary": {},
         "takeaway": {"answers": [], "quotes": []},
+        "links": [],
         "error": "",
     }
     slimmed = slim_page_for_reading(html, url)
@@ -374,6 +516,7 @@ async def read_pages_with_goal_parallel(
             "error": "无 URL" if not u else "",
             "summary": {},
             "takeaway": {"answers": [], "quotes": []},
+            "links": [],
         })
     if not valid:
         return out
@@ -394,19 +537,35 @@ async def read_pages_with_goal_parallel(
     no_err = [(idx, url, title, html) for (idx, url, title), (html, err) in zip(valid, fetch_results) if not err]
     err_only = [(idx, url, title, err) for (idx, url, title), (html, err) in zip(valid, fetch_results) if err]
     for idx, url, title, err in err_only:
-        out[idx] = {"url": url, "title": title, "error": err or "抓取失败", "summary": {}, "takeaway": {"answers": [], "quotes": []}}
+        out[idx] = {"url": url, "title": title, "error": err or "抓取失败", "summary": {}, "takeaway": {"answers": [], "quotes": []}, "links": []}
     if no_err:
-        tasks = [
-            asyncio.to_thread(
+        # 并行：阅读概括 + 页面内链接抽取（同搜索瘦身+LLM 结构化）
+        async def read_and_links(idx: int, url: str, title: str, html: str):
+            read_task = asyncio.to_thread(
                 _read_html_with_goal, html, url, goal,
                 max_text_chars=max_text_chars, api_key=api_key, model=model,
             )
-            for _idx, url, _title, html in no_err
-        ]
+            links_task = asyncio.to_thread(
+                extract_links_from_html, html, url, goal,
+                api_key=api_key, model=model,
+            )
+            reading_result, links_list = await asyncio.gather(read_task, links_task)
+            if isinstance(reading_result, BaseException):
+                return idx, url, title, {"url": url, "title": title, "error": str(reading_result), "summary": {}, "takeaway": {"answers": [], "quotes": []}, "links": []}
+            if isinstance(links_list, BaseException):
+                links_list = []
+            elif not isinstance(links_list, list):
+                links_list = []
+            reading_result["links"] = links_list
+            return idx, url, title, reading_result
+
+        tasks = [read_and_links(idx, url, title, html) for idx, url, title, html in no_err]
         results = await asyncio.gather(*tasks, return_exceptions=True)
-        for (idx, url, title, _html), r in zip(no_err, results):
+        for i, r in enumerate(results):
             if isinstance(r, BaseException):
-                out[idx] = {"url": url, "title": title, "error": str(r), "summary": {}, "takeaway": {"answers": [], "quotes": []}}
+                idx, url, title = no_err[i][0], no_err[i][1], no_err[i][2]
+                out[idx] = {"url": url, "title": title, "error": str(r), "summary": {}, "takeaway": {"answers": [], "quotes": []}, "links": []}
             else:
-                out[idx] = r
+                _idx, _url, _title, merged = r
+                out[_idx] = merged
     return out
