@@ -1506,6 +1506,105 @@ LOCAL_TASK_TTL_SECONDS = 600
 SENSITIVE_REVIEW_WAIT_SECONDS = 180
 SENSITIVE_REVIEW_TTL_SECONDS = 600
 SENSITIVE_REVIEW_MODEL = os.getenv("LITELLM_SAFETY_REVIEW_MODEL", "openrouter/qwen/qwen-plus")
+# 对话标题 mini-agent：每次用户发消息后根据完整历史建议是否更新标题（function call 输出）
+TITLE_AGENT_MODEL = os.getenv("LITELLM_TITLE_AGENT_MODEL", SENSITIVE_REVIEW_MODEL)
+
+# 标题 agent 使用的 function：是否需要更新标题、新标题（可选）
+TITLE_AGENT_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "suggest_conversation_title",
+            "description": "根据对话内容判断是否需要更新对话标题，以及若需要则给出新标题。标题应简短（建议不超过20字），概括对话主题。若当前标题已合适或对话尚未形成明确主题，则 need_update 为 false，可不填 new_title。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "need_update": {"type": "boolean", "description": "是否需要更新标题"},
+                    "new_title": {"type": "string", "description": "若 need_update 为 true 时给出新标题，简短概括对话主题，建议不超过20字"},
+                },
+                "required": ["need_update"],
+            },
+        },
+    }
+]
+
+
+def _suggest_conversation_title_sync(
+    current_title: str,
+    messages: List[dict],
+    request_id: str,
+    request_start_time: float,
+) -> tuple:
+    """
+    同步调用：把完整对话历史交给 mini-agent，通过 function call 返回 (need_update: bool, new_title: str|None)。
+    使用最后若干条消息、单条内容截断，控制 token。
+    """
+    max_messages = 12
+    max_content_chars = 600
+    lines = []
+    for msg in messages[-max_messages:]:
+        role = msg.get("role") or "unknown"
+        content = _extract_text_from_message_content(msg.get("content") or "")
+        if len(content) > max_content_chars:
+            content = content[: max_content_chars] + "…"
+        if role == "user":
+            lines.append(f"【用户】{content}")
+        elif role == "assistant":
+            lines.append(f"【助手】{content}")
+        else:
+            lines.append(f"【{role}】{content}")
+    dialog_text = "\n\n".join(lines) if lines else "（无内容）"
+    system_prompt = (
+        "你是对话标题助手。根据下面的对话内容，判断是否需要更新对话标题。"
+        "标题应简短（建议不超过20字），概括对话主题。"
+        "若当前标题已合适、或对话尚未形成明确主题、或仅寒暄，则不需要更新（need_update 填 false）。"
+        "必须通过 suggest_conversation_title 工具输出你的判断；need_update 为 true 时必须提供 new_title。"
+    )
+    user_prompt = f"当前标题：{current_title or '（无）'}\n\n对话内容：\n{dialog_text}"
+    try:
+        response = litellm.completion(
+            model=TITLE_AGENT_MODEL,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            tools=TITLE_AGENT_TOOLS,
+            tool_choice={"type": "function", "function": {"name": "suggest_conversation_title"}},
+            temperature=0,
+            api_key=LITELLM_OPENROUTER_API_KEY,
+        )
+        parsed = None
+        if hasattr(response, "choices") and response.choices:
+            message = response.choices[0].message
+            tool_calls = getattr(message, "tool_calls", None)
+            if tool_calls and len(tool_calls) > 0:
+                call = tool_calls[0]
+                if hasattr(call, "function") and hasattr(call.function, "arguments"):
+                    raw_args = call.function.arguments
+                    if isinstance(raw_args, str):
+                        try:
+                            parsed = json.loads(raw_args)
+                        except Exception:
+                            parsed = _parse_first_json_object(raw_args)
+                    elif isinstance(raw_args, dict):
+                        parsed = raw_args
+            if parsed is None and getattr(message, "content", None):
+                parsed = _parse_first_json_object(str(message.content))
+        if not isinstance(parsed, dict):
+            return (False, None)
+        need_update = bool(parsed.get("need_update") is True)
+        new_title = (parsed.get("new_title") or "").strip()
+        if need_update and new_title:
+            # 限制长度，避免异常长标题
+            new_title = new_title[: 80]
+            return (True, new_title)
+        return (False, None)
+    except Exception as e:
+        logger.warning(
+            f"[{request_id}] {get_time_offset(request_start_time)} 标题 agent 调用失败: {e}",
+            exc_info=False,
+        )
+        return (False, None)
 
 
 def _extract_text_from_message_content(content):
@@ -3066,7 +3165,7 @@ async def chat_stream(
     redis_client_user.delete(cancel_key)
     messages = conversation.get("messages", [])
     logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 当前对话已有 {len(messages)} 条消息")
-    
+    stream_initial_title = None  # 若本条请求刚设置了标题，在流开头下发一次供前端更新
     if regenerate:
         # 重新回答：截断到指定 user 消息（含）之后，再重新生成。after_user_index 为 0-based 的第几条 user 消息（0=第1条）
         after_user_index = request.get("after_user_index")
@@ -3126,6 +3225,7 @@ async def chat_stream(
         # 如果是第一条消息，更新对话标题
         if len(messages) == 1:
             conversation["title"] = message[:50]  # 使用前50个字符作为标题
+            stream_initial_title = conversation["title"]
             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 这是第一条消息，设置对话标题: {conversation['title']}")
         
         # 更新对话时间
@@ -3190,6 +3290,9 @@ async def chat_stream(
                 error_msg = "LITELLM_OPENROUTER_API_KEY 未设置。请检查 config.py 文件，确保 API Key 已正确配置。"
                 yield f"data: {json.dumps({'content': '', 'error': error_msg, 'done': True})}\n\n"
                 return
+            
+            if stream_initial_title is not None:
+                yield f"data: {json.dumps({'type': 'conversation_title', 'title': stream_initial_title, 'conversation_id': conversation_id})}\n\n"
             
             # 工具调用循环（见 README How the system works）
             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 开始工具调用循环，最大步数: {MAX_STEPS}")
@@ -3812,13 +3915,8 @@ async def chat_stream(
                     logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 工具调用循环结束，总步数: {step + 1}")
                     break
             
-            # 流式传输完成
-            logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 流式传输完成，发送done信号")
-            yield f"data: {json.dumps({'content': '', 'done': True})}\n\n"
-            
-            # 保存完整对话到 Redis
+            # 先保存完整对话到 Redis，再跑标题 agent，最后再发 done
             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} ========== 开始保存对话到Redis ==========")
-            # 重新从 Redis 加载最新的对话对象，因为 step_complete 时可能已经更新了
             try:
                 latest_conversation = json.loads(redis_client_user.get(key))
                 logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 从Redis重新加载对话，当前消息数量: {len(latest_conversation.get('messages', []))}")
@@ -3828,25 +3926,17 @@ async def chat_stream(
                     "messages": llm_messages
                 }
             
-            # 直接使用 llm_messages 作为最终消息列表
-            # 因为 step_complete 时已经保存了中间步骤，llm_messages 应该包含所有消息
             final_messages = llm_messages
             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 使用 llm_messages 作为最终消息列表，消息数量: {len(final_messages)}")
             
-            # 如果最终有内容但没有保存（可能因为最终回答没有 tool_calls 且 content 为空）
             if assistant_message:
-                # 检查最后一条是否是带 tool_calls 的 assistant 消息
                 if final_messages and final_messages[-1].get("role") == "assistant" and final_messages[-1].get("tool_calls"):
-                    # 在工具调用后添加最终回答
                     final_messages.append({"role": "assistant", "content": assistant_message})
                 elif not final_messages or final_messages[-1].get("role") != "assistant" or final_messages[-1].get("tool_calls"):
-                    # 如果最后一条不是普通 assistant 消息，添加最终回答
                     final_messages.append({"role": "assistant", "content": assistant_message})
                 elif final_messages[-1].get("role") == "assistant" and not final_messages[-1].get("tool_calls"):
-                    # 更新最后一条 assistant 消息的内容
                     final_messages[-1]["content"] = assistant_message
             
-            # 更新 conversation 对象
             latest_conversation["messages"] = final_messages
             final_conversation = latest_conversation
             save_start_time = time.time()
@@ -3855,9 +3945,36 @@ async def chat_stream(
             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 对话保存完成，耗时: {save_duration:.3f}秒")
             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 最终消息数量: {len(final_messages)}")
             
+            # 标题 mini-agent：根据完整对话历史决定是否更新标题，通过 function call 输出
+            suggested_title = None
+            messages_for_title = [
+                {"role": m["role"], "content": _extract_text_from_message_content(m.get("content") or "")}
+                for m in final_messages
+                if m.get("role") in ("user", "assistant")
+            ]
+            if messages_for_title:
+                current_title = (final_conversation.get("title") or "").strip() or "新对话"
+                need_update, new_title = await asyncio.to_thread(
+                    _suggest_conversation_title_sync,
+                    current_title,
+                    messages_for_title,
+                    request_id,
+                    request_start_time,
+                )
+                if need_update and new_title:
+                    final_conversation["title"] = new_title
+                    redis_client_user.set(key, json.dumps(final_conversation))
+                    suggested_title = new_title
+                    logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 标题 agent 建议更新为: {new_title}")
+            
+            if suggested_title:
+                yield f"data: {json.dumps({'type': 'conversation_title', 'title': suggested_title, 'conversation_id': conversation_id})}\n\n"
+            
             total_duration = time.time() - request_start_time
             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} ========== 请求处理完成 ==========")
             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 总耗时: {total_duration:.2f}秒")
+            logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 流式传输完成，发送done信号")
+            yield f"data: {json.dumps({'content': '', 'done': True})}\n\n"
             
         except Exception as e:
             import traceback
