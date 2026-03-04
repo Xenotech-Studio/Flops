@@ -47,6 +47,11 @@
   background: white;
   border-right: 1px solid #e0e0e0;
   overflow-y: auto;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+.tool-test-sidebar::-webkit-scrollbar {
+  display: none;
 }
 
 .tool-test-sidebar-loading {
@@ -128,6 +133,73 @@
   overflow-y: auto;
   padding: 1.5rem;
   background: white;
+}
+
+/* 树侧栏与主内容之间的拖拽条 */
+.tool-test-resize-handle {
+  flex-shrink: 0;
+  width: 6px;
+  cursor: col-resize;
+  background: #e0e0e0;
+  transition: background 0.15s;
+}
+.tool-test-resize-handle:hover,
+.tool-test-resize-handle:active {
+  background: #667eea;
+}
+.tool-test-resize-handle-tree {
+  align-self: stretch;
+}
+.tool-test-resize-handle-params {
+  align-self: stretch;
+}
+
+/* 面板内左右分栏：左侧参数配置，右侧调用结果 */
+.tool-test-panel-layout {
+  display: flex;
+  gap: 1.25rem;
+  margin-top: 0.75rem;
+  min-height: 0;
+  flex: 1;
+}
+
+.tool-test-panel-params {
+  width: 320px;
+  flex-shrink: 0;
+  overflow-y: auto;
+  padding-right: 1rem;
+  border-right: 1px solid #e0e0e0;
+}
+
+.tool-test-panel-params .tool-test-form {
+  max-width: none;
+}
+
+.tool-test-panel-result {
+  flex: 1;
+  min-width: 0;
+  overflow-y: auto;
+  padding-left: 1rem;
+}
+
+.tool-test-panel-result .tool-test-error {
+  margin-top: 0;
+}
+
+.tool-test-panel {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+
+.tool-test-panel h2 {
+  flex-shrink: 0;
+}
+
+.tool-test-panel-layout {
+  flex: 1;
+  min-height: 200px;
 }
 
 .tool-test-placeholder,
@@ -222,6 +294,471 @@
   color: #333;
 }
 
+.tool-test-result h3 {
+  margin: 0 0 0.75rem;
+  font-size: 1rem;
+  color: #333;
+}
+
+.tool-test-result-tabs {
+  display: flex;
+  gap: 0.25rem;
+  margin-bottom: 0.75rem;
+}
+
+.tool-test-result-tabs button {
+  padding: 0.4rem 0.9rem;
+  border: 1px solid #ccc;
+  border-radius: 6px;
+  background: #fff;
+  cursor: pointer;
+  font-size: 0.9rem;
+  color: #555;
+}
+
+.tool-test-result-tabs button:hover {
+  background: #f5f5f5;
+  border-color: #999;
+}
+
+.tool-test-result-tabs button.active {
+  background: #667eea;
+  border-color: #667eea;
+  color: #fff;
+}
+
+.tool-test-result-raw {
+  margin: 0;
+  padding: 1rem;
+  background: #f5f5f5;
+  border: 1px solid #e0e0e0;
+  border-radius: 6px;
+  overflow: auto;
+  font-size: 0.85rem;
+  line-height: 1.4;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.tool-result-nice {
+  padding: 1rem;
+  background: #fafafa;
+  border: 1px solid #e8e8e8;
+  border-radius: 8px;
+  font-size: 0.95rem;
+}
+
+.tool-result-msg {
+  margin: 0.5rem 0 0;
+  color: #555;
+  font-size: 0.9rem;
+}
+
+.tool-result-muted {
+  margin: 0;
+  color: #888;
+  font-size: 0.9rem;
+}
+
+.tool-result-status {
+  display: inline-block;
+  padding: 0.25rem 0.6rem;
+  border-radius: 4px;
+  font-size: 0.85rem;
+  font-weight: 500;
+}
+
+.tool-result-status.success {
+  background: #e8f5e9;
+  color: #2e7d32;
+}
+
+.tool-result-status.error {
+  background: #ffebee;
+  color: #c62828;
+}
+
+.tool-result-row {
+  margin: 0.35rem 0;
+}
+
+.tool-result-row span {
+  margin-right: 0.5rem;
+  color: #666;
+}
+
+.tool-result-time-value {
+  font-size: 1.25rem;
+  font-weight: 600;
+  color: #333;
+  font-variant-numeric: tabular-nums;
+}
+
+.tool-result-moon {
+  text-align: center;
+}
+
+.tool-result-moon-emoji {
+  font-size: 3rem;
+  line-height: 1;
+  margin-bottom: 0.5rem;
+}
+
+.tool-result-moon-date {
+  font-size: 1.1rem;
+  font-weight: 600;
+  color: #333;
+}
+
+.tool-result-moon-name {
+  color: #555;
+  margin: 0.25rem 0 0.5rem;
+}
+
+.tool-result-moon-bar {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin-top: 0.5rem;
+  max-width: 200px;
+  margin-left: auto;
+  margin-right: auto;
+}
+
+.tool-result-moon-bar-fill {
+  height: 8px;
+  background: #667eea;
+  border-radius: 4px;
+  min-width: 0;
+}
+
+.tool-result-weather-loc {
+  font-weight: 600;
+  color: #333;
+  margin-bottom: 0.5rem;
+}
+
+.tool-result-weather-current {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  margin-bottom: 0.75rem;
+}
+
+.tool-result-weather-desc {
+  font-weight: 500;
+}
+
+.tool-result-weather-daily h4 {
+  margin: 0.5rem 0 0.25rem;
+  font-size: 0.9rem;
+  color: #555;
+}
+
+.tool-result-weather-daily ul {
+  margin: 0;
+  padding-left: 1.25rem;
+  font-size: 0.9rem;
+}
+
+.tool-result-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+/* 搜索结果：每项一张卡片，标题一行 + link 一行 + 灰色小字 desc */
+.tool-result-search-cards {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.tool-result-search-card {
+  padding: 0.9rem 1rem;
+  background: #fff;
+  border: 1px solid #e5e5e5;
+  border-radius: 8px;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
+}
+
+.tool-result-search-title {
+  font-size: 1rem;
+  font-weight: 500;
+  color: #222;
+  line-height: 1.35;
+  margin-bottom: 0.35rem;
+}
+
+.tool-result-search-link-line {
+  display: flex;
+  align-items: baseline;
+  gap: 0.4rem;
+  margin-bottom: 0.4rem;
+  font-size: 0.9rem;
+}
+
+.tool-result-search-link-label {
+  flex-shrink: 0;
+  color: #888;
+  font-size: 0.8rem;
+}
+
+.tool-result-search-url {
+  color: #667eea;
+  text-decoration: none;
+  word-break: break-all;
+}
+
+.tool-result-search-url:hover {
+  text-decoration: underline;
+}
+
+.tool-result-search-desc {
+  font-size: 0.8rem;
+  color: #666;
+  line-height: 1.45;
+}
+
+.tool-result-search-item,
+.tool-result-reading-item {
+  margin-bottom: 0.75rem;
+  padding-bottom: 0.75rem;
+  border-bottom: 1px solid #eee;
+}
+
+.tool-result-search-item:last-child,
+.tool-result-reading-item:last-child {
+  border-bottom: none;
+  margin-bottom: 0;
+  padding-bottom: 0;
+}
+
+.tool-result-search-item a,
+.tool-result-reading-item a {
+  color: #667eea;
+  text-decoration: none;
+  font-weight: 500;
+}
+
+.tool-result-search-item a:hover,
+.tool-result-reading-item a:hover {
+  text-decoration: underline;
+}
+
+.tool-result-snippet {
+  margin: 0.35rem 0 0;
+  font-size: 0.9rem;
+  color: #555;
+  line-height: 1.4;
+}
+
+/* 页面阅读总结：每页一张卡片，排版正文 */
+.tool-result-reading-cards {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+}
+
+.tool-result-reading-card {
+  background: #fff;
+  border: 1px solid #e5e5e5;
+  border-radius: 8px;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
+  overflow: hidden;
+}
+
+.tool-result-reading-card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.75rem 1rem;
+  background: #f8f8f8;
+  border-bottom: 1px solid #eee;
+}
+
+.tool-result-reading-card-title {
+  font-size: 0.95rem;
+  font-weight: 500;
+  color: #333;
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tool-result-reading-card-link {
+  flex-shrink: 0;
+  font-size: 0.85rem;
+  color: #667eea;
+  text-decoration: none;
+}
+
+.tool-result-reading-card-link:hover {
+  text-decoration: underline;
+}
+
+.tool-result-reading-card-body {
+  padding: 1rem;
+  font-size: 0.9rem;
+  line-height: 1.6;
+  color: #333;
+  word-break: break-word;
+  max-height: 480px;
+  overflow-y: auto;
+}
+
+.tool-result-reading-card-body .tool-result-reading-text {
+  white-space: pre-wrap;
+  margin-bottom: 1rem;
+}
+
+.tool-result-reading-card-body p {
+  margin: 0 0 0.6em;
+}
+
+.tool-result-reading-card-body p:last-child {
+  margin-bottom: 0;
+}
+
+.tool-result-reading-summary {
+  margin-bottom: 1rem;
+}
+
+.tool-result-reading-brief {
+  font-weight: 500;
+  color: #222;
+}
+
+.tool-result-reading-meta {
+  font-size: 0.85rem;
+  color: #666;
+}
+
+.tool-result-reading-card-body .label {
+  color: #666;
+  margin-right: 0.35rem;
+}
+
+.tool-result-reading-takeaway {
+  margin-bottom: 1rem;
+}
+
+.tool-result-reading-takeaway h4,
+.tool-result-reading-links h4 {
+  margin: 0.6rem 0 0.35rem;
+  font-size: 0.88rem;
+  color: #555;
+}
+
+.tool-result-reading-takeaway ul,
+.tool-result-reading-links ul {
+  margin: 0;
+  padding-left: 1.25rem;
+}
+
+.tool-result-reading-takeaway ul.quotes li {
+  margin-bottom: 0.5em;
+  font-style: italic;
+  color: #444;
+}
+
+.tool-result-reading-links ul {
+  list-style: none;
+  padding-left: 0;
+}
+
+.tool-result-reading-links li {
+  margin-bottom: 0.4rem;
+}
+
+.tool-result-reading-links a {
+  color: #667eea;
+  text-decoration: none;
+}
+
+.tool-result-reading-links a:hover {
+  text-decoration: underline;
+}
+
+.tool-result-reading-links .link-desc {
+  display: block;
+  font-size: 0.8rem;
+  color: #666;
+  margin-top: 0.15rem;
+  margin-left: 0;
+}
+
+.tool-result-reading-body {
+  margin: 0.35rem 0 0;
+  font-size: 0.9rem;
+  color: #444;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.tool-result-doctree-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  font-size: 0.9rem;
+}
+
+.tool-result-doctree-list li {
+  margin: 0.25rem 0;
+  padding: 0.25rem 0;
+}
+
+.tool-result-doctree-type {
+  display: inline-block;
+  min-width: 4.5em;
+  padding: 0.1rem 0.35rem;
+  margin-right: 0.5rem;
+  background: #e8e8e8;
+  border-radius: 4px;
+  font-size: 0.8rem;
+  color: #555;
+}
+
+.tool-result-doctree-id {
+  margin-left: 0.5rem;
+  font-size: 0.8rem;
+  color: #888;
+}
+
+.tool-result-flowdoc ul {
+  margin: 0.35rem 0 0;
+  padding-left: 1.25rem;
+  font-size: 0.9rem;
+  color: #c62828;
+}
+
+.tool-result-stdout,
+.tool-result-stderr,
+.tool-result-file,
+.tool-result-markdown,
+.tool-result-summary {
+  margin: 0.5rem 0 0;
+  padding: 0.75rem;
+  background: #1e1e1e;
+  color: #d4d4d4;
+  border-radius: 6px;
+  font-size: 0.85rem;
+  line-height: 1.4;
+  white-space: pre-wrap;
+  word-break: break-all;
+  max-height: 300px;
+  overflow: auto;
+}
+
+.tool-result-stderr {
+  background: #2d1f1f;
+  color: #f48771;
+}
+
 .tool-test-result pre {
   margin: 0;
   padding: 1rem;
@@ -233,4 +770,54 @@
   line-height: 1.4;
   white-space: pre-wrap;
   word-break: break-all;
+}
+
+.tool-test-loading {
+  padding: 1.5rem;
+  color: #666;
+  font-size: 0.95rem;
+}
+
+.tool-test-no-executor {
+  pointer-events: none;
+  opacity: 0.75;
+  background: #e8e8e8;
+  border-radius: 8px;
+}
+
+.tool-test-no-executor-msg {
+  font-size: 1.1rem;
+  font-weight: 600;
+  color: #555;
+  margin: 0.5rem 0;
+}
+
+.tool-test-no-executor-hint {
+  font-size: 0.9rem;
+  color: #777;
+  margin: 0.25rem 0 0;
+}
+
+.tool-test-executor-select {
+  margin-bottom: 1rem;
+  max-width: 560px;
+}
+
+.tool-test-executor-select label span {
+  font-size: 0.9rem;
+  color: #555;
+}
+
+.tool-test-executor-select select {
+  padding: 0.5rem 0.75rem;
+  border: 1px solid #ddd;
+  border-radius: 6px;
+  font-size: 0.95rem;
+  min-width: 280px;
+}
+
+.tool-test-form-hint {
+  margin: 0 0 0.5rem;
+  font-size: 0.9rem;
+  color: #666;
 }
