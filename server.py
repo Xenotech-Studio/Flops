@@ -1302,7 +1302,12 @@ async def get_tools_catalog(user_id: str = Depends(get_current_user_id)):
 
 
 # 支持在「工具测试」页直接调用的工具（其余显示「暂不支持测试」）
-TOOLS_TESTABLE = frozenset({"search_engine", "read_pages"})
+TOOLS_TESTABLE = frozenset({
+    "search_engine", "read_pages",
+    "get_current_time", "get_weather", "get_lunar_calendar", "get_moon_phase",
+    "local_list_files", "local_read_file", "local_exec_command", "local_detect_run_summary", "local_cursor_agent",
+    "get_doc_tree", "delete_doc", "move_doc", "read_doc", "import_to_doc",
+})
 
 
 @app.post("/api/tools/test")
@@ -2657,6 +2662,36 @@ async def get_all_messages(
     # 按对话ID和索引排序
     all_messages.sort(key=lambda x: (x["conversation_id"], x["index"]))
     return all_messages
+
+
+
+@app.get("/api/user/layout-preferences")
+async def get_layout_preferences(user_id: str = Depends(get_current_user_id)):
+    """获取当前用户的布局偏好（如工具测试页侧栏宽度），任意登录用户可用。"""
+    key = f"user_layout_preferences:{user_id}"
+    if redis_client_user.exists(key):
+        try:
+            return json.loads(redis_client_user.get(key))
+        except Exception:
+            pass
+    return {}
+
+
+@app.post("/api/user/layout-preferences")
+async def save_layout_preferences(prefs: dict, user_id: str = Depends(get_current_user_id)):
+    """保存当前用户的布局偏好（合并到已有偏好）。"""
+    key = f"user_layout_preferences:{user_id}"
+    current = {}
+    if redis_client_user.exists(key):
+        try:
+            current = json.loads(redis_client_user.get(key))
+        except Exception:
+            pass
+    if not isinstance(current, dict):
+        current = {}
+    current.update(prefs)
+    redis_client_user.set(key, json.dumps(current))
+    return {"message": "ok", "preferences": current}
 
 
 @app.get("/api/models/config")

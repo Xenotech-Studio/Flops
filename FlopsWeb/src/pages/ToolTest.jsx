@@ -1,10 +1,14 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { useAuthContext } from '../userSystem/app/index.js';
 import './ToolTest.css';
 
 const API_BASE = '/api';
 const STORAGE_KEY = 'flops_tool_test_params';
+const DEFAULT_TREE_WIDTH = 260;
+const DEFAULT_PARAMS_WIDTH = 320;
+const MIN_TREE_WIDTH = 180;
+const MIN_PARAMS_WIDTH = 240;
 const STORAGE_KEY_SELECTION = 'flops_tool_test_selection';
 const STORAGE_KEY_COLLAPSED = 'flops_tool_test_collapsed';
 
@@ -82,10 +86,34 @@ function setStoredCollapsed(collapsed) {
 }
 
 /** 当前支持在页面上测试的工具名 */
-const TESTABLE_TOOLS = new Set(['search_engine', 'read_pages']);
+const TESTABLE_TOOLS = new Set([
+  'search_engine', 'read_pages',
+  'get_current_time', 'get_weather', 'get_lunar_calendar', 'get_moon_phase',
+  'local_list_files', 'local_read_file', 'local_exec_command', 'local_detect_run_summary', 'local_cursor_agent',
+  'get_doc_tree', 'delete_doc', 'move_doc', 'read_doc', 'import_to_doc',
+]);
 
 function isTestable(toolName) {
   return TESTABLE_TOOLS.has(toolName);
+}
+
+function isExecutorTool(toolName) {
+  return typeof toolName === 'string' && toolName.startsWith('local_');
+}
+
+const STORAGE_KEY_EXECUTOR = 'flops_tool_test_executor_id';
+function getStoredExecutorId() {
+  try {
+    return localStorage.getItem(STORAGE_KEY_EXECUTOR) || '';
+  } catch {
+    return '';
+  }
+}
+function setStoredExecutorId(id) {
+  try {
+    if (id) localStorage.setItem(STORAGE_KEY_EXECUTOR, id);
+    else localStorage.removeItem(STORAGE_KEY_EXECUTOR);
+  } catch (_) {}
 }
 
 /** 在 catalog 中校验 selected 是否有效 */
@@ -95,6 +123,336 @@ function validateSelection(catalog, selected) {
   if (!pkg) return null;
   const hasTool = (pkg.tools || []).some((t) => (t.name || '') === selected.tool_name);
   return hasTool ? selected : null;
+}
+
+// ---------- 结果展示：Tab 切换 JSON 源码 / 友好显示 ----------
+function ToolTestResult({ toolName, result }) {
+  const [tab, setTab] = useState('nice');
+  if (!result) return null;
+  return (
+    <div className="tool-test-result">
+      <h3>结果</h3>
+      <div className="tool-test-result-tabs">
+        <button
+          type="button"
+          className={tab === 'nice' ? 'active' : ''}
+          onClick={() => setTab('nice')}
+        >
+          友好显示
+        </button>
+        <button
+          type="button"
+          className={tab === 'json' ? 'active' : ''}
+          onClick={() => setTab('json')}
+        >
+          JSON 源码
+        </button>
+      </div>
+      {tab === 'json' ? (
+        <pre className="tool-test-result-raw">{JSON.stringify(result, null, 2)}</pre>
+      ) : (
+        <ToolResultNiceView toolName={toolName} result={result} />
+      )}
+    </div>
+  );
+}
+
+function ToolResultNiceView({ toolName, result }) {
+  const ok = result && (result.success !== false && !result.error);
+  const res = result?.result ?? result;
+  const msg = result?.message ?? result?.error;
+
+  if (toolName === 'get_current_time') {
+    const time = typeof res === 'string' ? res : (res?.current_time ?? res?.result ?? '');
+    return (
+      <div className="tool-result-nice tool-result-time">
+        <div className="tool-result-time-value">{time}</div>
+        {msg && <p className="tool-result-msg">{msg}</p>}
+      </div>
+    );
+  }
+
+  if (toolName === 'get_moon_phase' && res && typeof res === 'object') {
+    return (
+      <div className="tool-result-nice tool-result-moon">
+        <div className="tool-result-moon-emoji">{res.phase_emoji || '🌙'}</div>
+        <div className="tool-result-moon-date">{res.date}</div>
+        <div className="tool-result-moon-name">{res.phase_name}</div>
+        {res.phase_percent != null && (
+          <div className="tool-result-moon-bar">
+            <div className="tool-result-moon-bar-fill" style={{ width: `${Math.min(100, res.phase_percent)}%` }} />
+            <span>{res.phase_percent}%</span>
+          </div>
+        )}
+        {msg && <p className="tool-result-msg">{msg}</p>}
+      </div>
+    );
+  }
+
+  if (toolName === 'get_lunar_calendar' && res && typeof res === 'object') {
+    return (
+      <div className="tool-result-nice tool-result-lunar">
+        {res.solar_date && <div className="tool-result-row"><span>公历</span><strong>{res.solar_date}</strong></div>}
+        {res.lunar_display && <div className="tool-result-row"><span>农历</span><strong>{res.lunar_display}</strong></div>}
+        {res.festival && <div className="tool-result-row"><span>节日</span><strong>{res.festival}</strong></div>}
+        {res.festival_year_lunar != null && <div className="tool-result-row"><span>农历年</span><strong>{res.festival_year_lunar}</strong></div>}
+        {msg && <p className="tool-result-msg">{msg}</p>}
+      </div>
+    );
+  }
+
+  if (toolName === 'get_weather' && res && typeof res === 'object') {
+    const cur = res.current ?? res;
+    const loc = res.location ?? '';
+    return (
+      <div className="tool-result-nice tool-result-weather">
+        {loc && <div className="tool-result-weather-loc">{loc}</div>}
+        {cur && typeof cur === 'object' && (
+          <div className="tool-result-weather-current">
+            <span className="tool-result-weather-desc">{cur.weather_desc ?? cur.weather_code ?? ''}</span>
+            {cur.temperature_2m != null && <span>{cur.temperature_2m}°C</span>}
+            {cur.relative_humidity_2m != null && <span>湿度 {cur.relative_humidity_2m}%</span>}
+            {cur.wind_speed_10m != null && <span>风速 {cur.wind_speed_10m} km/h</span>}
+          </div>
+        )}
+        {res.daily && res.daily.time && res.daily.time.length > 0 && (
+          <div className="tool-result-weather-daily">
+            <h4>逐日</h4>
+            <ul>{res.daily.time.slice(0, 7).map((t, i) => (
+              <li key={t}>
+                {t}
+                {res.daily.temperature_2m_max?.[i] != null && ` 最高 ${res.daily.temperature_2m_max[i]}°C`}
+                {res.daily.temperature_2m_min?.[i] != null && ` 最低 ${res.daily.temperature_2m_min[i]}°C`}
+              </li>
+            ))}</ul>
+          </div>
+        )}
+        {msg && <p className="tool-result-msg">{msg}</p>}
+      </div>
+    );
+  }
+
+  if (toolName === 'search_engine') {
+    const items = result?.results ?? result?.links ?? (Array.isArray(res) ? res : []);
+    return (
+      <div className="tool-result-nice tool-result-search">
+        {msg && <p className="tool-result-msg">{msg}</p>}
+        {Array.isArray(items) && items.length > 0 ? (
+          <div className="tool-result-search-cards">
+            {items.slice(0, 20).map((item, i) => (
+              <div key={i} className="tool-result-search-card">
+                <div className="tool-result-search-title">{item.title || item.name || '无标题'}</div>
+                <div className="tool-result-search-link-line">
+                  <span className="tool-result-search-link-label">link</span>
+                  <a href={item.url || item.link} target="_blank" rel="noopener noreferrer" className="tool-result-search-url">{item.url || item.link || ''}</a>
+                </div>
+                {(item.desc || item.snippet || item.description) && (
+                  <div className="tool-result-search-desc">{item.desc || item.snippet || item.description}</div>
+                )}
+              </div>
+            ))}
+          </div>
+        ) : (
+          <p className="tool-result-muted">无结果或结构不同，请查看 JSON 源码。</p>
+        )}
+      </div>
+    );
+  }
+
+  if (toolName === 'read_pages') {
+    const readings = result?.readings ?? (Array.isArray(res) ? res : []);
+    return (
+      <div className="tool-result-nice tool-result-readings">
+        {Array.isArray(readings) && readings.length > 0 ? (
+          <div className="tool-result-reading-cards">
+            {readings.map((r, i) => {
+              const title = r.title || r.url || `页面 ${i + 1}`;
+              const bodyStr = typeof r.content === 'string' ? r.content : (typeof r.text === 'string' ? r.text : '');
+              const summaryObj = r.summary && typeof r.summary === 'object' ? r.summary : null;
+              const takeawayObj = r.takeaway && typeof r.takeaway === 'object' ? r.takeaway : null;
+              const linksList = Array.isArray(r.links) ? r.links : [];
+              return (
+                <div key={i} className="tool-result-reading-card">
+                  <div className="tool-result-reading-card-header">
+                    <span className="tool-result-reading-card-title">{title}</span>
+                    <a href={r.url} target="_blank" rel="noopener noreferrer" className="tool-result-reading-card-link">打开链接</a>
+                  </div>
+                  <div className="tool-result-reading-card-body">
+                    {bodyStr && <div className="tool-result-reading-text">{bodyStr}</div>}
+                    {summaryObj && (
+                      <div className="tool-result-reading-summary">
+                        {summaryObj.brief && <p className="tool-result-reading-brief">{summaryObj.brief}</p>}
+                        {summaryObj.source_type && <p className="tool-result-reading-meta"><span className="label">来源类型</span> {summaryObj.source_type}</p>}
+                        {summaryObj.how_introduces && <p><span className="label">引入方式</span> {summaryObj.how_introduces}</p>}
+                        {summaryObj.reliable && <p><span className="label">可信度</span> {summaryObj.reliable}</p>}
+                      </div>
+                    )}
+                    {takeawayObj && (
+                      <div className="tool-result-reading-takeaway">
+                        {Array.isArray(takeawayObj.answers) && takeawayObj.answers.length > 0 && (
+                          <>
+                            <h4>要点</h4>
+                            <ul>{takeawayObj.answers.map((a, j) => <li key={j}>{a}</li>)}</ul>
+                          </>
+                        )}
+                        {Array.isArray(takeawayObj.quotes) && takeawayObj.quotes.length > 0 && (
+                          <>
+                            <h4>引用</h4>
+                            <ul className="quotes">{takeawayObj.quotes.map((q, j) => <li key={j}>{q}</li>)}</ul>
+                          </>
+                        )}
+                      </div>
+                    )}
+                    {linksList.length > 0 && (
+                      <div className="tool-result-reading-links">
+                        <h4>相关链接</h4>
+                        <ul>
+                          {linksList.map((l, j) => (
+                            <li key={j}>
+                              <a href={l.url} target="_blank" rel="noopener noreferrer">{l.title || l.url}</a>
+                              {l.desc && <span className="link-desc">{l.desc}</span>}
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+                    {!bodyStr && !summaryObj && !takeawayObj && linksList.length === 0 && (
+                      <p className="tool-result-muted">无正文或结构化摘要。</p>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        ) : (
+          <p className="tool-result-muted">无阅读结果或结构不同，请查看 JSON 源码。</p>
+        )}
+      </div>
+    );
+  }
+
+  if (toolName === 'get_doc_tree' && Array.isArray(result?.tree)) {
+    const byId = {};
+    result.tree.forEach((n) => { byId[n.id] = n; });
+    const walk = (id, depth) => {
+      const n = byId[id];
+      if (!n) return [];
+      const children = (n.children || []).map((cid) => walk(cid, depth + 1)).flat();
+      return [{ ...n, _depth: depth }, ...children];
+    };
+    const roots = result.tree.filter((n) => !n.parentId || !byId[n.parentId]);
+    const list = roots.flatMap((r) => walk(r.id, 0));
+    return (
+      <div className="tool-result-nice tool-result-doctree">
+        <ul className="tool-result-doctree-list">
+          {list.map((n) => (
+            <li key={n.id} style={{ paddingLeft: (n._depth || 0) * 16 }}>
+              <span className="tool-result-doctree-type">{n.type || 'node'}</span>
+              <strong>{n.name || n.id}</strong>
+              <code className="tool-result-doctree-id">{n.id}</code>
+            </li>
+          ))}
+        </ul>
+      </div>
+    );
+  }
+
+  if (['delete_doc', 'move_doc', 'import_to_doc', 'read_doc'].includes(toolName)) {
+    return (
+      <div className="tool-result-nice tool-result-flowdoc">
+        <div className={`tool-result-status ${ok ? 'success' : 'error'}`}>{ok ? '成功' : '失败'}</div>
+        {msg && <p className="tool-result-msg">{msg}</p>}
+        {result?.deleted?.length > 0 && <p>已删除: {result.deleted.join(', ')}</p>}
+        {result?.errors?.length > 0 && <ul>{result.errors.map((e, i) => <li key={i}>{e.item_id}: {e.error}</li>)}</ul>}
+        {result?.item && <p>已移动: {JSON.stringify(result.item)}</p>}
+        {res && typeof res === 'string' && <pre className="tool-result-markdown">{res}</pre>}
+      </div>
+    );
+  }
+
+  if (toolName?.startsWith('local_')) {
+    const err = result?.error;
+    const out = result?.stdout ?? result?.output ?? (typeof res === 'string' ? res : null);
+    const stderr = result?.stderr;
+    const exitCode = result?.exit_code ?? result?.exitCode;
+    const entries = result?.entries ?? res?.entries;
+    const content = result?.content ?? res?.content ?? (typeof res === 'string' ? res : null);
+    const summary = result?.summary ?? res?.summary ?? res?.run_summary;
+    return (
+      <div className="tool-result-nice tool-result-local">
+        {err && <div className="tool-result-status error">{err}</div>}
+        {exitCode != null && <div className="tool-result-row"><span>退出码</span><strong>{exitCode}</strong></div>}
+        {out && <pre className="tool-result-stdout">{out}</pre>}
+        {stderr && <pre className="tool-result-stderr">{stderr}</pre>}
+        {content && <pre className="tool-result-file">{content}</pre>}
+        {summary && <pre className="tool-result-summary">{typeof summary === 'string' ? summary : JSON.stringify(summary, null, 2)}</pre>}
+        {Array.isArray(entries) && entries.length > 0 && (
+          <ul className="tool-result-list">
+            {entries.map((e, i) => (
+              <li key={i}>
+                {e.name ?? e.path ?? e}
+                {e.type === 'dir' ? ' 📁' : ''}
+              </li>
+            ))}
+          </ul>
+        )}
+        {!err && !out && !stderr && !content && !summary && !(Array.isArray(entries) && entries.length > 0) && (
+          <p className="tool-result-muted">请查看 JSON 源码了解完整结构。</p>
+        )}
+      </div>
+    );
+  }
+
+  return (
+    <div className="tool-result-nice tool-result-fallback">
+      {msg && <p className="tool-result-msg">{msg}</p>}
+      {ok && <div className="tool-result-status success">成功</div>}
+      <p className="tool-result-muted">该工具暂无专用友好展示，请切换至 JSON 源码查看。</p>
+    </div>
+  );
+}
+
+/** 可拖拽宽度的左右分栏：左侧固定宽，中间拖拽条，右侧自适应 */
+function ResizablePanelLayout({ leftWidth, onLeftWidthChange, minLeft = MIN_PARAMS_WIDTH, left, right }) {
+  const dragRef = useRef({ active: false, startX: 0, startW: 0 });
+
+  const handleMove = useCallback((e) => {
+    if (!dragRef.current.active) return;
+    const diff = e.clientX - dragRef.current.startX;
+    const newW = Math.max(minLeft, dragRef.current.startW + diff);
+    onLeftWidthChange(newW);
+  }, [minLeft, onLeftWidthChange]);
+
+  const handleEnd = useCallback(() => {
+    dragRef.current.active = false;
+    document.removeEventListener('mousemove', handleMove);
+    document.removeEventListener('mouseup', handleEnd);
+    document.body.style.cursor = '';
+    document.body.style.userSelect = '';
+  }, [handleMove]);
+
+  const handleStart = useCallback((e) => {
+    e.preventDefault();
+    dragRef.current = { active: true, startX: e.clientX, startW: leftWidth };
+    document.addEventListener('mousemove', handleMove);
+    document.addEventListener('mouseup', handleEnd);
+    document.body.style.cursor = 'col-resize';
+    document.body.style.userSelect = 'none';
+  }, [leftWidth, handleMove, handleEnd]);
+
+  return (
+    <div className="tool-test-panel-layout">
+      <aside className="tool-test-panel-params" style={{ width: leftWidth }}>
+        {left}
+      </aside>
+      <div
+        className="tool-test-resize-handle tool-test-resize-handle-params"
+        onMouseDown={handleStart}
+        aria-label="拖拽调整参数栏宽度"
+      />
+      <div className="tool-test-panel-result">{right}</div>
+    </div>
+  );
 }
 
 export default function ToolTest() {
@@ -107,15 +465,82 @@ export default function ToolTest() {
   const [selected, setSelected] = useState(null);
   const initialSyncDone = useRef(false);
 
+  const [treeSidebarWidth, setTreeSidebarWidth] = useState(DEFAULT_TREE_WIDTH);
+  const [paramsSidebarWidth, setParamsSidebarWidth] = useState(DEFAULT_PARAMS_WIDTH);
+  const layoutSaveTimeoutRef = useRef(null);
+  const treeDragRef = useRef({ active: false, startX: 0, startW: 0 });
+
+  const saveLayoutPrefs = useCallback((updates) => {
+    const payload = { ...updates };
+    if (layoutSaveTimeoutRef.current) clearTimeout(layoutSaveTimeoutRef.current);
+    layoutSaveTimeoutRef.current = setTimeout(async () => {
+      try {
+        await fetch(`${API_BASE}/user/layout-preferences`, {
+          method: 'POST',
+          headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+      } catch (e) {
+        console.error('保存布局偏好失败', e);
+      }
+      layoutSaveTimeoutRef.current = null;
+    }, 400);
+  }, [getAuthHeaders]);
+
+  const handleTreeResizeMove = useCallback((e) => {
+    if (!treeDragRef.current.active) return;
+    const diff = e.clientX - treeDragRef.current.startX;
+    const newW = Math.max(MIN_TREE_WIDTH, treeDragRef.current.startW + diff);
+    setTreeSidebarWidth(newW);
+    saveLayoutPrefs({ tool_test_tree_width: newW });
+  }, [saveLayoutPrefs]);
+
+  const handleTreeResizeEnd = useCallback(() => {
+    treeDragRef.current.active = false;
+    document.removeEventListener('mousemove', handleTreeResizeMove);
+    document.removeEventListener('mouseup', handleTreeResizeEnd);
+    document.body.style.cursor = '';
+    document.body.style.userSelect = '';
+  }, [handleTreeResizeMove]);
+
+  const handleTreeResizeStart = useCallback((e) => {
+    e.preventDefault();
+    treeDragRef.current = { active: true, startX: e.clientX, startW: treeSidebarWidth };
+    document.addEventListener('mousemove', handleTreeResizeMove);
+    document.addEventListener('mouseup', handleTreeResizeEnd);
+    document.body.style.cursor = 'col-resize';
+    document.body.style.userSelect = 'none';
+  }, [treeSidebarWidth, handleTreeResizeMove, handleTreeResizeEnd]);
+
+  const handleParamsWidthChange = useCallback((newW) => {
+    setParamsSidebarWidth(newW);
+    saveLayoutPrefs({ tool_test_params_width: newW });
+  }, [saveLayoutPrefs]);
+
   useEffect(() => {
     let cancelled = false;
     (async () => {
       try {
         setLoading(true);
-        const res = await fetch(`${API_BASE}/tools/catalog`, { headers: getAuthHeaders() });
-        if (!res.ok) throw new Error('加载工具目录失败');
-        const data = await res.json();
-        if (!cancelled) setCatalog(data);
+        const [catalogRes, prefsRes] = await Promise.all([
+          fetch(`${API_BASE}/tools/catalog`, { headers: getAuthHeaders() }),
+          fetch(`${API_BASE}/user/layout-preferences`, { headers: getAuthHeaders() }),
+        ]);
+        if (!cancelled) {
+          if (catalogRes.ok) {
+            const data = await catalogRes.json();
+            setCatalog(data);
+          }
+          if (prefsRes.ok) {
+            const prefs = await prefsRes.json();
+            if (typeof prefs.tool_test_tree_width === 'number' && prefs.tool_test_tree_width >= MIN_TREE_WIDTH) {
+              setTreeSidebarWidth(prefs.tool_test_tree_width);
+            }
+            if (typeof prefs.tool_test_params_width === 'number' && prefs.tool_test_params_width >= MIN_PARAMS_WIDTH) {
+              setParamsSidebarWidth(prefs.tool_test_params_width);
+            }
+          }
+        }
       } catch (e) {
         if (!cancelled) console.error(e);
       } finally {
@@ -124,6 +549,14 @@ export default function ToolTest() {
     })();
     return () => { cancelled = true; };
   }, [getAuthHeaders]);
+
+  useEffect(() => {
+    return () => {
+      document.removeEventListener('mousemove', handleTreeResizeMove);
+      document.removeEventListener('mouseup', handleTreeResizeEnd);
+      if (layoutSaveTimeoutRef.current) clearTimeout(layoutSaveTimeoutRef.current);
+    };
+  }, [handleTreeResizeMove, handleTreeResizeEnd]);
 
   // URL 与 localStorage 同步：catalog 加载后根据 URL 或本地持久化决定 selected
   useEffect(() => {
@@ -179,7 +612,7 @@ export default function ToolTest() {
         </button>
       </header>
       <div className="tool-test-body">
-        <aside className="tool-test-sidebar">
+        <aside className="tool-test-sidebar" style={{ width: treeSidebarWidth }}>
           {loading ? (
             <div className="tool-test-sidebar-loading">加载中…</div>
           ) : (
@@ -196,7 +629,7 @@ export default function ToolTest() {
                       aria-expanded={!isCollapsed}
                     >
                       <span className="tool-test-tree-chevron">{isCollapsed ? '▶' : '▼'}</span>
-                      <span>{pkg.name || pkg.path}</span>
+                      <span>{pkg.path}</span>
                     </button>
                     {!isCollapsed && (
                       <ul className="tool-test-tree-tools">
@@ -223,6 +656,11 @@ export default function ToolTest() {
             </ul>
           )}
         </aside>
+        <div
+          className="tool-test-resize-handle tool-test-resize-handle-tree"
+          onMouseDown={handleTreeResizeStart}
+          aria-label="拖拽调整工具列宽度"
+        />
         <main className="tool-test-main">
           {!selected ? (
             <div className="tool-test-placeholder">请在左侧选择要测试的工具</div>
@@ -232,12 +670,39 @@ export default function ToolTest() {
                 domainPath={selected.domain_path}
                 toolName={selected.tool_name}
                 getAuthHeaders={getAuthHeaders}
+                paramsSidebarWidth={paramsSidebarWidth}
+                onParamsResize={handleParamsWidthChange}
               />
-            ) : (
+            ) : selected.tool_name === 'read_pages' ? (
               <ReadPagesTestPanel
                 domainPath={selected.domain_path}
                 toolName={selected.tool_name}
                 getAuthHeaders={getAuthHeaders}
+                paramsSidebarWidth={paramsSidebarWidth}
+                onParamsResize={handleParamsWidthChange}
+              />
+            ) : isExecutorTool(selected.tool_name) ? (
+              <ExecutorTestWrap
+                selected={selected}
+                getAuthHeaders={getAuthHeaders}
+                paramsSidebarWidth={paramsSidebarWidth}
+                onParamsResize={handleParamsWidthChange}
+              />
+            ) : selected.domain_path === '/tools/flowdoc' ? (
+              <FlowDocTestPanel
+                domainPath={selected.domain_path}
+                toolName={selected.tool_name}
+                getAuthHeaders={getAuthHeaders}
+                paramsSidebarWidth={paramsSidebarWidth}
+                onParamsResize={handleParamsWidthChange}
+              />
+            ) : (
+              <GeneralAstroTestPanel
+                domainPath={selected.domain_path}
+                toolName={selected.tool_name}
+                getAuthHeaders={getAuthHeaders}
+                paramsSidebarWidth={paramsSidebarWidth}
+                onParamsResize={handleParamsWidthChange}
               />
             )
           ) : (
@@ -249,7 +714,7 @@ export default function ToolTest() {
   );
 }
 
-function SearchTestPanel({ domainPath, toolName, getAuthHeaders }) {
+function SearchTestPanel({ domainPath, toolName, getAuthHeaders, paramsSidebarWidth, onParamsResize }) {
   const stored = getStoredParams('search_engine');
   const [queriesText, setQueriesText] = useState(stored.queriesText ?? '');
   const [resultsPerQuery, setResultsPerQuery] = useState(
@@ -333,69 +798,74 @@ function SearchTestPanel({ domainPath, toolName, getAuthHeaders }) {
   return (
     <div className="tool-test-panel">
       <h2>搜索 (search_engine)</h2>
-      <form onSubmit={handleSubmit} className="tool-test-form">
-        <label>
-          <span>搜索词（每行一条，多条将并行搜索）</span>
-          <textarea
-            value={queriesText}
-            onChange={(e) => setQueriesText(e.target.value)}
-            rows={4}
-            placeholder="例如：React 18 新特性"
-          />
-        </label>
-        <label>
-          <span>每条查询结果数 (1–50)</span>
-          <input
-            type="number"
-            min={1}
-            max={50}
-            value={resultsPerQuery}
-            onChange={(e) => setResultsPerQuery(Number(e.target.value) || 10)}
-          />
-        </label>
-        <label>
-          <span>搜索目标（多条搜索时必填，用于 top_n 筛选）</span>
-          <input
-            type="text"
-            value={searchGoal}
-            onChange={(e) => setSearchGoal(e.target.value)}
-            placeholder="例如：对比 A 与 B、综述某主题"
-          />
-        </label>
-        <label>
-          <span>Top N（合并后保留条数，0 表示不筛）</span>
-          <input
-            type="number"
-            min={0}
-            value={topN}
-            onChange={(e) => setTopN(Number(e.target.value) || 0)}
-          />
-        </label>
-        <label>
-          <span>搜索引擎</span>
-          <select value={searchMode} onChange={(e) => setSearchMode(e.target.value)}>
-            <option value="tencent-api">腾讯云 API（默认）</option>
-            <option value="google_serp_api">Google SerpAPI（最优质，需 SERPAPI_API_KEY）</option>
-            <option value="bing_serp_api">Bing SerpAPI（备选）</option>
-            <option value="ddg_serp_api">DuckDuckGo SerpAPI（备选）</option>
-          </select>
-        </label>
-        <button type="submit" disabled={loading}>
-          {loading ? '执行中…' : '执行搜索'}
-        </button>
-      </form>
-      {error && <div className="tool-test-error">{error}</div>}
-      {result && (
-        <div className="tool-test-result">
-          <h3>结果</h3>
-          <pre>{JSON.stringify(result, null, 2)}</pre>
-        </div>
-      )}
+      <ResizablePanelLayout
+        leftWidth={paramsSidebarWidth ?? DEFAULT_PARAMS_WIDTH}
+        onLeftWidthChange={onParamsResize}
+        left={
+          <form onSubmit={handleSubmit} className="tool-test-form">
+            <label>
+              <span>搜索词（每行一条，多条将并行搜索）</span>
+              <textarea
+                value={queriesText}
+                onChange={(e) => setQueriesText(e.target.value)}
+                rows={4}
+                placeholder="例如：React 18 新特性"
+              />
+            </label>
+            <label>
+              <span>每条查询结果数 (1–50)</span>
+              <input
+                type="number"
+                min={1}
+                max={50}
+                value={resultsPerQuery}
+                onChange={(e) => setResultsPerQuery(Number(e.target.value) || 10)}
+              />
+            </label>
+            <label>
+              <span>搜索目标（多条搜索时必填，用于 top_n 筛选）</span>
+              <input
+                type="text"
+                value={searchGoal}
+                onChange={(e) => setSearchGoal(e.target.value)}
+                placeholder="例如：对比 A 与 B、综述某主题"
+              />
+            </label>
+            <label>
+              <span>Top N（合并后保留条数，0 表示不筛）</span>
+              <input
+                type="number"
+                min={0}
+                value={topN}
+                onChange={(e) => setTopN(Number(e.target.value) || 0)}
+              />
+            </label>
+            <label>
+              <span>搜索引擎</span>
+              <select value={searchMode} onChange={(e) => setSearchMode(e.target.value)}>
+                <option value="tencent-api">腾讯云 API（默认）</option>
+                <option value="google_serp_api">Google SerpAPI（最优质，需 SERPAPI_API_KEY）</option>
+                <option value="bing_serp_api">Bing SerpAPI（备选）</option>
+                <option value="ddg_serp_api">DuckDuckGo SerpAPI（备选）</option>
+              </select>
+            </label>
+            <button type="submit" disabled={loading}>
+              {loading ? '执行中…' : '执行搜索'}
+            </button>
+          </form>
+        }
+        right={
+          <>
+            {error && <div className="tool-test-error">{error}</div>}
+            {result && <ToolTestResult toolName="search_engine" result={result} />}
+          </>
+        }
+      />
     </div>
   );
 }
 
-function ReadPagesTestPanel({ domainPath, toolName, getAuthHeaders }) {
+function ReadPagesTestPanel({ domainPath, toolName, getAuthHeaders, paramsSidebarWidth, onParamsResize }) {
   const stored = getStoredParams('read_pages');
   const [urlsText, setUrlsText] = useState(stored.urlsText ?? '');
   const [goal, setGoal] = useState(stored.goal ?? '');
@@ -452,36 +922,487 @@ function ReadPagesTestPanel({ domainPath, toolName, getAuthHeaders }) {
   return (
     <div className="tool-test-panel">
       <h2>页面阅读总结 (read_pages)</h2>
-      <form onSubmit={handleSubmit} className="tool-test-form">
-        <label>
-          <span>URL 列表（每行一个）</span>
-          <textarea
-            value={urlsText}
-            onChange={(e) => setUrlsText(e.target.value)}
-            rows={5}
-            placeholder="https://example.com/page1\nhttps://example.com/page2"
-          />
-        </label>
-        <label>
-          <span>阅读目标（可选，说明要重点查找什么）</span>
-          <input
-            type="text"
-            value={goal}
-            onChange={(e) => setGoal(e.target.value)}
-            placeholder="例如：提取产品价格与规格"
-          />
-        </label>
-        <button type="submit" disabled={loading}>
-          {loading ? '执行中…' : '执行阅读'}
-        </button>
-      </form>
-      {error && <div className="tool-test-error">{error}</div>}
-      {result && (
-        <div className="tool-test-result">
-          <h3>结果</h3>
-          <pre>{JSON.stringify(result, null, 2)}</pre>
+      <div className="tool-test-panel-layout">
+        <aside className="tool-test-panel-params">
+          <form onSubmit={handleSubmit} className="tool-test-form">
+            <label>
+              <span>URL 列表（每行一个）</span>
+              <textarea
+                value={urlsText}
+                onChange={(e) => setUrlsText(e.target.value)}
+                rows={5}
+                placeholder="https://example.com/page1\nhttps://example.com/page2"
+              />
+            </label>
+            <label>
+              <span>阅读目标（可选，说明要重点查找什么）</span>
+              <input
+                type="text"
+                value={goal}
+                onChange={(e) => setGoal(e.target.value)}
+                placeholder="例如：提取产品价格与规格"
+              />
+            </label>
+            <button type="submit" disabled={loading}>
+              {loading ? '执行中…' : '执行阅读'}
+            </button>
+          </form>
+        </aside>
+        <div className="tool-test-panel-result">
+          {error && <div className="tool-test-error">{error}</div>}
+          {result && <ToolTestResult toolName="read_pages" result={result} />}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function FlowDocTestPanel({ domainPath, toolName, getAuthHeaders, paramsSidebarWidth, onParamsResize }) {
+  const stored = getStoredParams(`flowdoc_${toolName}`);
+  const [loading, setLoading] = useState(false);
+  const [result, setResult] = useState(null);
+  const [error, setError] = useState(null);
+  const [rootId, setRootId] = useState(stored.rootId ?? '');
+  const [itemIdsText, setItemIdsText] = useState(stored.itemIdsText ?? '');
+  const [itemId, setItemId] = useState(stored.itemId ?? '');
+  const [parentId, setParentId] = useState(stored.parentId ?? '');
+  const [docId, setDocId] = useState(stored.docId ?? '');
+  const [markdown, setMarkdown] = useState(stored.markdown ?? '');
+
+  useEffect(() => {
+    setStoredParams(`flowdoc_${toolName}`, {
+      rootId, itemIdsText, itemId, parentId, docId, markdown,
+    });
+  }, [toolName, rootId, itemIdsText, itemId, parentId, docId, markdown]);
+
+  const runTest = async (args) => {
+    setError(null);
+    setResult(null);
+    setLoading(true);
+    try {
+      const res = await fetch(`${API_BASE}/tools/test`, {
+        method: 'POST',
+        headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ domain_path: domainPath, tool_name: toolName, arguments: args }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setError(data.detail || data.error || res.statusText);
+        return;
+      }
+      setResult(data);
+    } catch (e) {
+      setError(e.message || '请求失败');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleSubmit = (e) => {
+    e.preventDefault();
+    if (toolName === 'get_doc_tree') {
+      runTest(rootId.trim() ? { root_id: rootId.trim() } : {});
+    } else if (toolName === 'delete_doc') {
+      const ids = itemIdsText.split(/[\s,]+/).map((s) => s.trim()).filter(Boolean);
+      if (!ids.length) {
+        setError('请填写至少一个 item_id');
+        return;
+      }
+      runTest({ item_ids: ids });
+    } else if (toolName === 'move_doc') {
+      if (!itemId.trim() || !parentId.trim()) {
+        setError('请填写 item_id 与 parent_id');
+        return;
+      }
+      runTest({ item_id: itemId.trim(), parent_id: parentId.trim() });
+    } else if (toolName === 'read_doc') {
+      if (!docId.trim()) {
+        setError('请填写 doc_id');
+        return;
+      }
+      runTest({ doc_id: docId.trim() });
+    } else if (toolName === 'import_to_doc') {
+      if (!docId.trim()) {
+        setError('请填写 doc_id');
+        return;
+      }
+      runTest({ doc_id: docId.trim(), markdown: markdown || '' });
+    }
+  };
+
+  const flowdocTestable = ['get_doc_tree', 'delete_doc', 'move_doc', 'read_doc', 'import_to_doc'].includes(toolName);
+  if (!flowdocTestable) {
+    return (
+      <div className="tool-test-panel">
+        <div className="tool-test-unsupported">暂不支持测试</div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="tool-test-panel">
+      <h2>FlowDoc：{toolName}</h2>
+      <ResizablePanelLayout
+        leftWidth={paramsSidebarWidth ?? DEFAULT_PARAMS_WIDTH}
+        onLeftWidthChange={onParamsResize}
+        left={
+          <form onSubmit={handleSubmit} className="tool-test-form">
+            {toolName === 'get_doc_tree' && (
+              <label><span>root_id（可选，只返回该节点为根的子树）</span><input type="text" value={rootId} onChange={(e) => setRootId(e.target.value)} placeholder="不填则返回完整树" /></label>
+            )}
+            {toolName === 'delete_doc' && (
+              <label><span>item_ids（多个用逗号或空格分隔）</span><input type="text" value={itemIdsText} onChange={(e) => setItemIdsText(e.target.value)} placeholder="id1, id2" /></label>
+            )}
+            {toolName === 'move_doc' && (
+              <>
+                <label><span>item_id</span><input type="text" value={itemId} onChange={(e) => setItemId(e.target.value)} placeholder="要移动的文档/文件夹 ID" /></label>
+                <label><span>parent_id</span><input type="text" value={parentId} onChange={(e) => setParentId(e.target.value)} placeholder="目标父节点 ID" /></label>
+              </>
+            )}
+            {toolName === 'read_doc' && (
+              <label><span>doc_id</span><input type="text" value={docId} onChange={(e) => setDocId(e.target.value)} placeholder="文档 ID" /></label>
+            )}
+            {toolName === 'import_to_doc' && (
+              <>
+                <label><span>doc_id</span><input type="text" value={docId} onChange={(e) => setDocId(e.target.value)} placeholder="目标文档 ID" /></label>
+                <label><span>markdown（将完全替换文档内容）</span><textarea value={markdown} onChange={(e) => setMarkdown(e.target.value)} rows={6} placeholder="# 标题&#10;段落..." /></label>
+              </>
+            )}
+            <button type="submit" disabled={loading}>{loading ? '执行中…' : '执行'}</button>
+          </form>
+        }
+        right={
+          <>
+            {error && <div className="tool-test-error">{error}</div>}
+            {result && <ToolTestResult toolName={toolName} result={result} />}
+          </>
+        }
+      />
+    </div>
+  );
+}
+
+function ExecutorTestWrap({ selected, getAuthHeaders, paramsSidebarWidth, onParamsResize }) {
+  const [devices, setDevices] = useState([]);
+  const [loadingDevices, setLoadingDevices] = useState(true);
+  const [executorId, setExecutorId] = useState(getStoredExecutorId());
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        setLoadingDevices(true);
+        const res = await fetch(`${API_BASE}/local_executor/devices`, { headers: getAuthHeaders() });
+        if (!res.ok) throw new Error('获取执行端列表失败');
+        const data = await res.json();
+        if (!cancelled) setDevices(data.devices || []);
+      } catch (e) {
+        if (!cancelled) setDevices([]);
+      } finally {
+        if (!cancelled) setLoadingDevices(false);
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [getAuthHeaders]);
+
+  const online = (devices || []).filter((d) => d.online);
+  const onlineIds = online.map((d) => String(d.device_id || '').trim()).filter(Boolean);
+
+  useEffect(() => {
+    if (loadingDevices || onlineIds.length === 0) return;
+    const current = String(executorId || '').trim();
+    if (!current || !onlineIds.includes(current)) {
+      const next = onlineIds[0] || '';
+      setExecutorId(next);
+      setStoredExecutorId(next);
+    }
+  }, [loadingDevices, onlineIds.join(',')]); // 不依赖 executorId，避免覆盖用户选择
+
+  const handleSelectExecutor = (e) => {
+    const id = e.target.value || '';
+    setExecutorId(id);
+    setStoredExecutorId(id);
+  };
+
+  if (loadingDevices) {
+    return (
+      <div className="tool-test-panel">
+        <div className="tool-test-loading">加载执行端列表…</div>
+      </div>
+    );
+  }
+
+  if (online.length === 0) {
+    return (
+      <div className="tool-test-panel tool-test-no-executor">
+        <h2>执行端工具：{selected.tool_name}</h2>
+        <div className="tool-test-no-executor-msg">没有执行端在线</div>
+        <p className="tool-test-no-executor-hint">请先启动本地执行端并完成注册与心跳后再测试。</p>
+      </div>
+    );
+  }
+
+  const effectiveId = onlineIds.includes(executorId) ? executorId : onlineIds[0];
+
+  return (
+    <div className="tool-test-panel">
+      <h2>执行端工具：{selected.tool_name}</h2>
+      <ExecutorToolTestPanel
+        domainPath={selected.domain_path}
+        toolName={selected.tool_name}
+        getAuthHeaders={getAuthHeaders}
+        executorId={effectiveId}
+        onlineDevices={online}
+        onSelectExecutor={handleSelectExecutor}
+        paramsSidebarWidth={paramsSidebarWidth}
+        onParamsResize={onParamsResize}
+      />
+    </div>
+  );
+}
+
+function GeneralAstroTestPanel({ domainPath, toolName, getAuthHeaders, paramsSidebarWidth, onParamsResize }) {
+  const stored = getStoredParams(toolName);
+  const [loading, setLoading] = useState(false);
+  const [result, setResult] = useState(null);
+  const [error, setError] = useState(null);
+
+  const [year, setYear] = useState(stored.year ?? new Date().getFullYear());
+  const [month, setMonth] = useState(stored.month ?? new Date().getMonth() + 1);
+  const [day, setDay] = useState(stored.day ?? new Date().getDate());
+  const [city, setCity] = useState(stored.city ?? '');
+  const [startDate, setStartDate] = useState(stored.startDate ?? '');
+  const [endDate, setEndDate] = useState(stored.endDate ?? '');
+  const [solarDate, setSolarDate] = useState(stored.solarDate ?? '');
+  const [festival, setFestival] = useState(stored.festival ?? '');
+  const [festivalYear, setFestivalYear] = useState(stored.festivalYear ?? new Date().getFullYear());
+
+  useEffect(() => {
+    setStoredParams(toolName, { year, month, day, city, startDate, endDate, solarDate, festival, festivalYear });
+  }, [toolName, year, month, day, city, startDate, endDate, solarDate, festival, festivalYear]);
+
+  const runTest = async (args) => {
+    setError(null);
+    setResult(null);
+    setLoading(true);
+    try {
+      const res = await fetch(`${API_BASE}/tools/test`, {
+        method: 'POST',
+        headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ domain_path: domainPath, tool_name: toolName, arguments: args }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setError(data.detail || data.error || res.statusText);
+        return;
+      }
+      setResult(data);
+    } catch (e) {
+      setError(e.message || '请求失败');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleSubmit = (e) => {
+    e.preventDefault();
+    if (toolName === 'get_current_time') {
+      runTest({});
+    } else if (toolName === 'get_moon_phase') {
+      runTest({ year: Number(year), month: Number(month), day: Number(day) });
+    } else if (toolName === 'get_weather') {
+      const args = {};
+      if (city.trim()) args.city = city.trim();
+      if (startDate.trim()) args.start_date = startDate.trim();
+      if (endDate.trim()) args.end_date = endDate.trim();
+      runTest(args);
+    } else if (toolName === 'get_lunar_calendar') {
+      const args = {};
+      if (solarDate.trim()) args.solar_date = solarDate.trim();
+      if (festival.trim()) {
+        args.festival = festival.trim();
+        args.festival_year = Number(festivalYear) || new Date().getFullYear();
+      }
+      runTest(args);
+    }
+  };
+
+  return (
+    <div className="tool-test-panel">
+      <h2>{toolName}</h2>
+      <ResizablePanelLayout
+        leftWidth={paramsSidebarWidth ?? DEFAULT_PARAMS_WIDTH}
+        onLeftWidthChange={onParamsResize}
+        left={
+          <form onSubmit={handleSubmit} className="tool-test-form">
+            {toolName === 'get_current_time' && (
+              <p className="tool-test-form-hint">无需参数，直接获取当前服务器时间。</p>
+            )}
+            {toolName === 'get_moon_phase' && (
+              <>
+                <label><span>年</span><input type="number" value={year} onChange={(e) => setYear(e.target.value)} min={1900} max={2100} /></label>
+                <label><span>月</span><input type="number" value={month} onChange={(e) => setMonth(e.target.value)} min={1} max={12} /></label>
+                <label><span>日</span><input type="number" value={day} onChange={(e) => setDay(e.target.value)} min={1} max={31} /></label>
+              </>
+            )}
+            {toolName === 'get_weather' && (
+              <>
+                <label><span>城市（可选）</span><input type="text" value={city} onChange={(e) => setCity(e.target.value)} placeholder="北京" /></label>
+                <label><span>开始日期 YYYY-MM-DD（可选）</span><input type="text" value={startDate} onChange={(e) => setStartDate(e.target.value)} placeholder="2025-01-01" /></label>
+                <label><span>结束日期 YYYY-MM-DD（可选）</span><input type="text" value={endDate} onChange={(e) => setEndDate(e.target.value)} placeholder="2025-01-07" /></label>
+              </>
+            )}
+            {toolName === 'get_lunar_calendar' && (
+              <>
+                <label><span>公历日期 YYYY-MM-DD（可选）</span><input type="text" value={solarDate} onChange={(e) => setSolarDate(e.target.value)} placeholder="2025-01-29" /></label>
+                <label><span>节日（可选，与年份二选一）</span><input type="text" value={festival} onChange={(e) => setFestival(e.target.value)} placeholder="春节、端午、中秋" /></label>
+                <label><span>节日年份</span><input type="number" value={festivalYear} onChange={(e) => setFestivalYear(e.target.value)} min={1900} max={2100} /></label>
+              </>
+            )}
+            <button type="submit" disabled={loading}>{loading ? '执行中…' : '执行'}</button>
+          </form>
+        }
+        right={
+          <>
+            {error && <div className="tool-test-error">{error}</div>}
+            {result && <ToolTestResult toolName={toolName} result={result} />}
+          </>
+        }
+      />
+    </div>
+  );
+}
+
+function ExecutorToolTestPanel({ domainPath, toolName, getAuthHeaders, executorId, onlineDevices, onSelectExecutor, paramsSidebarWidth, onParamsResize }) {
+  const stored = getStoredParams(toolName);
+  const [loading, setLoading] = useState(false);
+  const [result, setResult] = useState(null);
+  const [error, setError] = useState(null);
+
+  const [path, setPath] = useState(stored.path ?? '.');
+  const [maxDepth, setMaxDepth] = useState(stored.maxDepth !== undefined ? stored.maxDepth : 2);
+  const [maxBytes, setMaxBytes] = useState(stored.maxBytes !== undefined ? stored.maxBytes : 200000);
+  const [command, setCommand] = useState(stored.command ?? '');
+  const [cwd, setCwd] = useState(stored.cwd ?? '');
+  const [timeoutSeconds, setTimeoutSeconds] = useState(stored.timeoutSeconds !== undefined ? stored.timeoutSeconds : 120);
+  const [prompt, setPrompt] = useState(stored.prompt ?? '');
+
+  useEffect(() => {
+    setStoredParams(toolName, { path, maxDepth, maxBytes, command, cwd, timeoutSeconds, prompt });
+  }, [toolName, path, maxDepth, maxBytes, command, cwd, timeoutSeconds, prompt]);
+
+  const runTest = async (args) => {
+    const fullArgs = { ...args, executor_id: executorId };
+    setError(null);
+    setResult(null);
+    setLoading(true);
+    try {
+      const res = await fetch(`${API_BASE}/tools/test`, {
+        method: 'POST',
+        headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ domain_path: domainPath, tool_name: toolName, arguments: fullArgs }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setError(data.detail || data.error || res.statusText);
+        return;
+      }
+      setResult(data);
+    } catch (e) {
+      setError(e.message || '请求失败');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleSubmit = (e) => {
+    e.preventDefault();
+    if (toolName === 'local_list_files') {
+      runTest({ path: path || '.', max_depth: maxDepth });
+    } else if (toolName === 'local_read_file') {
+      if (!path.trim()) {
+        setError('请填写文件路径');
+        return;
+      }
+      runTest({ path: path.trim(), max_bytes: maxBytes });
+    } else if (toolName === 'local_exec_command') {
+      if (!command.trim()) {
+        setError('请填写命令');
+        return;
+      }
+      runTest({ command: command.trim(), cwd: cwd.trim() || undefined, timeout_seconds: timeoutSeconds });
+    } else if (toolName === 'local_detect_run_summary') {
+      runTest({ path: path.trim() || undefined });
+    } else if (toolName === 'local_cursor_agent') {
+      if (!prompt.trim()) {
+        setError('请填写任务描述');
+        return;
+      }
+      runTest({ prompt: prompt.trim(), cwd: cwd.trim() || undefined });
+    }
+  };
+
+  const leftContent = (
+    <>
+      {onlineDevices?.length > 0 && onSelectExecutor && (
+        <div className="tool-test-executor-select">
+          <label>
+            <span>选择执行端</span>
+            <select value={executorId} onChange={onSelectExecutor}>
+              {onlineDevices.map((d) => (
+                <option key={d.device_id} value={d.device_id}>
+                  {d.device_name || d.device_id} {d.workspace_root ? `(${d.workspace_root})` : ''}
+                </option>
+              ))}
+            </select>
+          </label>
         </div>
       )}
-    </div>
+      <form onSubmit={handleSubmit} className="tool-test-form">
+        {toolName === 'local_list_files' && (
+          <>
+            <label><span>目录路径</span><input type="text" value={path} onChange={(e) => setPath(e.target.value)} placeholder=". 或 子目录" /></label>
+            <label><span>递归深度</span><input type="number" value={maxDepth} onChange={(e) => setMaxDepth(Number(e.target.value) || 2)} min={1} max={10} /></label>
+          </>
+        )}
+        {toolName === 'local_read_file' && (
+          <>
+            <label><span>文件路径</span><input type="text" value={path} onChange={(e) => setPath(e.target.value)} placeholder="README.md" /></label>
+            <label><span>最大字节数</span><input type="number" value={maxBytes} onChange={(e) => setMaxBytes(Number(e.target.value) || 200000)} /></label>
+          </>
+        )}
+        {toolName === 'local_exec_command' && (
+          <>
+            <label><span>命令</span><input type="text" value={command} onChange={(e) => setCommand(e.target.value)} placeholder="ls -la" /></label>
+            <label><span>工作目录（可选）</span><input type="text" value={cwd} onChange={(e) => setCwd(e.target.value)} placeholder="." /></label>
+            <label><span>超时秒数</span><input type="number" value={timeoutSeconds} onChange={(e) => setTimeoutSeconds(Number(e.target.value) || 120)} /></label>
+          </>
+        )}
+        {toolName === 'local_detect_run_summary' && (
+          <label><span>项目路径（可选）</span><input type="text" value={path} onChange={(e) => setPath(e.target.value)} placeholder="." /></label>
+        )}
+        {toolName === 'local_cursor_agent' && (
+          <>
+            <label><span>任务描述（prompt）</span><textarea value={prompt} onChange={(e) => setPrompt(e.target.value)} rows={4} placeholder="分析项目结构并输出 README 摘要" /></label>
+            <label><span>工作目录（可选，相对 workspace_root）</span><input type="text" value={cwd} onChange={(e) => setCwd(e.target.value)} placeholder="FlowSeries/Flops" /></label>
+          </>
+        )}
+        <button type="submit" disabled={loading}>{loading ? '执行中…' : '执行'}</button>
+      </form>
+    </>
+  );
+
+  return (
+    <ResizablePanelLayout
+      leftWidth={paramsSidebarWidth ?? DEFAULT_PARAMS_WIDTH}
+      onLeftWidthChange={onParamsResize}
+      left={leftContent}
+      right={
+        <>
+          {error && <div className="tool-test-error">{error}</div>}
+          {result && <ToolTestResult toolName={toolName} result={result} />}
+        </>
+      }
+    />
   );
 }
