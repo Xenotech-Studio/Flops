@@ -91,6 +91,14 @@ _SERPAPI_MODE_ENGINE: dict[str, str] = {
     SEARCH_MODE_SERPAPI: "google",
 }
 
+# Agent 常误传 search_engine（如 "google"）而非 search_mode（如 "google_serp_api"），此处做兼容
+_SEARCH_ENGINE_TO_MODE: dict[str, str] = {
+    "google": SEARCH_MODE_GOOGLE_SERPAPI,
+    "bing": SEARCH_MODE_BING_SERPAPI,
+    "duckduckgo": SEARCH_MODE_DDG_SERPAPI,
+    "ddg": SEARCH_MODE_DDG_SERPAPI,
+}
+
 # 百度等引擎每页约 10 条，用于由「每条 query 要的结果数」推算请求页数
 RESULTS_PER_PAGE = 10
 
@@ -118,6 +126,11 @@ async def multi_web_search_handler(
         queries = [queries] if queries is not None else []
     q_list = [str(q).strip() for q in queries if str(q).strip()]
     mode = (search_mode or SEARCH_MODE_TENCENT_API).strip().lower()
+    # 兼容：Agent 传了 search_engine（如 "google"）未传 search_mode 时，按 search_engine 解析
+    if (not search_mode or mode == SEARCH_MODE_TENCENT_API) and search_engine:
+        eng = (search_engine or "").strip().lower()
+        if eng in _SEARCH_ENGINE_TO_MODE:
+            mode = _SEARCH_ENGINE_TO_MODE[eng]
     if not q_list:
         return {"success": False, "error": "queries 不能为空", "search_mode_used": mode}
 

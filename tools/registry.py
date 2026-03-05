@@ -56,7 +56,8 @@ PACKAGE_SYSTEM_PROMPTS = {
     "/tools/astro": "",
     "/tools/search_engine": """## 搜索引擎与读页面工具包（已打开）
 - search_engine：支持并行多查询——queries 为数组，可一次传多条搜索句（如 [\"角度1\", \"角度2\"]），并行执行后合并去重。多条 query 时必须同时传 top_n（正整数）和 search_goal，否则工具会报错。单条 query 时 top_n、search_goal 可选。仅产出链接列表，不获取页面正文；要确定实情须对选中链接用 read_pages。
-- 搜索引擎（search_mode 参数，不传默认 tencent-api）：(1) tencent-api——腾讯云联网搜索（默认），稳定、中文多；(2) google_serp_api——SerpAPI 的 Google，**质量最佳**，需配置 SERPAPI_API_KEY；(3) bing_serp_api / ddg_serp_api——SerpAPI 的 Bing、DuckDuckGo，作为备选，需配置 SERPAPI_API_KEY。
+- 搜索引擎：参数名必须为 **search_mode**（不要用 search_engine）；选 Google 时值必须为 **google_serp_api**（不要写 google）。(1) tencent-api 默认；(2) google_serp_api 为 Google，质量最佳，需 SERPAPI_API_KEY；(3) bing_serp_api / ddg_serp_api 为备选。
+- **按话题选择搜索引擎**：与开发、技术、学术、关键实时信息相关的话题，用 search_mode=google_serp_api；其他日常、非紧要话题用默认 tencent-api。若先用 tencent-api 搜到结果很少或明显不相关，应再试一次 search_mode=google_serp_api。
 - read_pages：传入 items（数组，每项含 url）读取页面内容。建议带上 goal。每条结果含 readings[].links（该页上与目标相关的链接 [{title, url, desc}]），可根据需要用这些链接进一步调用 read_pages 做延伸阅读。需要某链接的正文时用本工具。
 - 当用户问外部事实、产品能力、当前信息等时，先 search_engine 得链接（多角度时传多条 queries），再对选中链接用 read_pages 取正文（建议传 goal）；事实性结论必须基于 read_pages 的产出并注明来源，不得仅凭搜索结果中的 title/desc 作答。
 - 永远不可以只调用 search_engine 就结束；搜到链接后必须做后续操作（如用 read_pages 读选中页），再基于阅读结果回答。""",
