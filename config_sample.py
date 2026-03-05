@@ -4,6 +4,9 @@
 # OpenRouter API Key
 LITELLM_OPENROUTER_API_KEY = "sk-xxx"
 
+# MiniMax API Key（可选，用于可选模型列表中的 MiniMax M2 / M2.1 / M2.5 等）
+# MINIMAX_API_KEY = "sk-xxx"
+
 # FlowTaskServer 的 base URL（可选，默认 https://task.xenotech.studio）
 # FLOWTASK_SERVER_URL = "https://task.xenotech.studio"
 

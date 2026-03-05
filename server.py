@@ -953,6 +953,7 @@ async def execute_tool(tool_call, *, tool_domains: list, user_id: str, conversat
 try:
     import config as _config  # type: ignore
     LITELLM_OPENROUTER_API_KEY = getattr(_config, "LITELLM_OPENROUTER_API_KEY", os.getenv("LITELLM_OPENROUTER_API_KEY", ""))
+    MINIMAX_API_KEY = getattr(_config, "MINIMAX_API_KEY", os.getenv("MINIMAX_API_KEY", ""))
 
     # LLM 调用落盘日志：只读 config.py，不读环境变量（debug 用）
     FLOPS_DEBUG_LLM_LOGS = bool(getattr(_config, "FLOPS_DEBUG_LLM_LOGS", False))
@@ -964,6 +965,27 @@ try:
 except ImportError:
     # 如果 config.py 不存在，使用环境变量作为后备
     LITELLM_OPENROUTER_API_KEY = os.getenv("LITELLM_OPENROUTER_API_KEY", "")
+    MINIMAX_API_KEY = os.getenv("MINIMAX_API_KEY", "")
+
+
+def _get_litellm_api_key(model_id: str) -> str:
+    """按模型 ID 返回对应供应商的 API Key：minimax/* 用 MINIMAX_API_KEY，其余用 OpenRouter。"""
+    if model_id and str(model_id).strip().startswith("minimax/"):
+        return MINIMAX_API_KEY or ""
+    return LITELLM_OPENROUTER_API_KEY or ""
+
+
+def _get_provider_from_model(model_id: str) -> str:
+    """从主模型 ID 推导供应商状态：openrouter / minimax / other（未来可扩展）。"""
+    if not model_id or not str(model_id).strip():
+        return "openrouter"
+    mid = str(model_id).strip()
+    if mid.startswith("openrouter/"):
+        return "openrouter"
+    if mid.startswith("minimax/"):
+        return "minimax"
+    return "other"
+
 
 # 可用模型列表直接在主文件维护（key=显示名称, value=模型ID）
 AVAILABLE_LITELLM_MODEL_MAP = {
@@ -983,6 +1005,12 @@ AVAILABLE_LITELLM_MODEL_MAP = {
     "Gemini 2.0 Flash": "openrouter/google/gemini-2.0-flash-001",
     "Mistral Large 3": "openrouter/mistralai/mistral-large-2512",
     "Mistral Small 3.1": "openrouter/mistralai/mistral-small-3.1-24b-instruct",
+    # --- MiniMax 文本模型（需配置 MINIMAX_API_KEY）---
+    "MiniMax M2.5": "minimax/MiniMax-M2.5",
+    "MiniMax M2.5 极速": "minimax/MiniMax-M2.5-highspeed",
+    "MiniMax M2.1": "minimax/MiniMax-M2.1",
+    "MiniMax M2.1 极速": "minimax/MiniMax-M2.1-highspeed",
+    "MiniMax M2": "minimax/MiniMax-M2",
     # --- 免费模型（OpenRouter $0/M）---
     "OpenRouter Free": "openrouter/free",
     "DeepSeek R1": "openrouter/deepseek/deepseek-r1-0528",
@@ -1020,6 +1048,12 @@ MODEL_PRICE_REFERENCE = {
     "openrouter/google/gemini-2.0-flash-001": {"input": 0.50, "output": 3.00},
     "openrouter/mistralai/mistral-large-2512": {"input": 1.00, "output": 5.00},
     "openrouter/mistralai/mistral-small-3.1-24b-instruct": {"input": 0.10, "output": 0.32},
+    # MiniMax 按量计费（$/M input, $/M output；来自官方/第三方公开报价，仅供参考，以 platform.minimaxi.com 为准）
+    "minimax/MiniMax-M2.5": {"input": 0.30, "output": 1.20},
+    "minimax/MiniMax-M2.5-highspeed": {"input": 0.30, "output": 2.40},
+    "minimax/MiniMax-M2.1": {"input": 0.27, "output": 0.95},
+    "minimax/MiniMax-M2.1-highspeed": {"input": 0.27, "output": 1.90},
+    "minimax/MiniMax-M2": {"input": 0.26, "output": 1.00},
 }
 
 # Model allowlist：未设置过个人 allowlist 的用户使用此默认勾选集合（可直接在代码中修改）
@@ -1090,6 +1124,11 @@ if LITELLM_OPENROUTER_API_KEY:
 else:
     print("⚠️ 警告: LITELLM_OPENROUTER_API_KEY 未设置")
     print("   请检查 config.py 文件或设置环境变量 LITELLM_OPENROUTER_API_KEY")
+if MINIMAX_API_KEY:
+    os.environ["MINIMAX_API_KEY"] = MINIMAX_API_KEY
+# 关闭 LiteLLM 的冗余日志：不打印 "Provider List" 链接、每次 completion 的 model/provider 等
+litellm.suppress_debug_info = True
+logging.getLogger("LiteLLM").setLevel(logging.WARNING)
 
 # 连接到 Redis 数据库
 # redis_client (db=21): 存储云盘文件/文件夹等业务数据
@@ -1533,6 +1572,8 @@ SENSITIVE_REVIEW_TTL_SECONDS = 600
 SENSITIVE_REVIEW_MODEL = os.getenv("LITELLM_SAFETY_REVIEW_MODEL", "openrouter/qwen/qwen-plus")
 # 对话标题 mini-agent：每次用户发消息后根据完整历史建议是否更新标题（function call 输出）
 TITLE_AGENT_MODEL = os.getenv("LITELLM_TITLE_AGENT_MODEL", SENSITIVE_REVIEW_MODEL)
+# MiniMax 状态下标题/敏感审核等辅助任务用较小较快模型（与主模型同供应商）
+MINIMAX_AUXILIARY_MODEL = "minimax/MiniMax-M2.1-highspeed"
 
 # 标题 agent 使用的 function：是否需要更新标题、新标题（可选）
 TITLE_AGENT_TOOLS = [
@@ -1554,16 +1595,31 @@ TITLE_AGENT_TOOLS = [
 ]
 
 
+def _get_auxiliary_model(main_model_id: str, purpose: str) -> str:
+    """
+    按主模型供应商状态返回辅助任务（标题 agent / 敏感审核）所用模型。
+    purpose 为 "title" 或 "sensitive"；openrouter 用 env 配置，minimax 用较小较快模型，other 回退 openrouter。
+    """
+    provider = _get_provider_from_model(main_model_id)
+    if provider == "minimax":
+        return MINIMAX_AUXILIARY_MODEL
+    if provider == "openrouter":
+        return TITLE_AGENT_MODEL if purpose == "title" else SENSITIVE_REVIEW_MODEL
+    return TITLE_AGENT_MODEL if purpose == "title" else SENSITIVE_REVIEW_MODEL
+
+
 def _suggest_conversation_title_sync(
     current_title: str,
     messages: List[dict],
     request_id: str,
     request_start_time: float,
+    main_model_id: str,
 ) -> tuple:
     """
     同步调用：把完整对话历史交给 mini-agent，通过 function call 返回 (need_update: bool, new_title: str|None)。
-    使用最后若干条消息、单条内容截断，控制 token。
+    使用最后若干条消息、单条内容截断，控制 token。模型按主模型供应商状态选用（openrouter/minimax 等）。
     """
+    auxiliary_model = _get_auxiliary_model(main_model_id, "title")
     max_messages = 12
     max_content_chars = 600
     lines = []
@@ -1588,7 +1644,7 @@ def _suggest_conversation_title_sync(
     user_prompt = f"当前标题：{current_title or '（无）'}\n\n对话内容：\n{dialog_text}"
     try:
         response = litellm.completion(
-            model=TITLE_AGENT_MODEL,
+            model=auxiliary_model,
             messages=[
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
@@ -1596,7 +1652,7 @@ def _suggest_conversation_title_sync(
             tools=TITLE_AGENT_TOOLS,
             tool_choice={"type": "function", "function": {"name": "suggest_conversation_title"}},
             temperature=0,
-            api_key=LITELLM_OPENROUTER_API_KEY,
+            api_key=_get_litellm_api_key(auxiliary_model),
         )
         parsed = None
         if hasattr(response, "choices") and response.choices:
@@ -1719,6 +1775,7 @@ def review_sensitive_local_command(
     local_suggested_decision: str = "need_confirm",
     local_reason: str = "",
     local_advice: str = "",
+    user_id: str = "",
 ):
     if not isinstance(matched_rules, list):
         matched_rules = []
@@ -1731,7 +1788,10 @@ def review_sensitive_local_command(
             "command": command,
         }
 
-    if not LITELLM_OPENROUTER_API_KEY or not str(LITELLM_OPENROUTER_API_KEY).strip():
+    main_model = get_user_selected_model(user_id) if user_id else ""
+    auxiliary_model = _get_auxiliary_model(main_model, "sensitive")
+    api_key = _get_litellm_api_key(auxiliary_model)
+    if not api_key or not str(api_key).strip():
         return _fallback_sensitive_review(command, matched_rules, "安全检察员模型不可用；")
 
     recent_context = _collect_recent_dialog_context(conversation_messages, max_items=10)
@@ -1787,7 +1847,7 @@ def review_sensitive_local_command(
             tag=f"safety_review_{uuid.uuid4().hex[:8]}",
             payload={
                 "kind": "safety_review",
-                "model": SENSITIVE_REVIEW_MODEL,
+                "model": auxiliary_model,
                 "messages": [
                     {"role": "system", "content": inspector_system_prompt},
                     {"role": "user", "content": inspector_user_prompt},
@@ -1798,7 +1858,7 @@ def review_sensitive_local_command(
             },
         )
         check_response = litellm.completion(
-            model=SENSITIVE_REVIEW_MODEL,
+            model=auxiliary_model,
             messages=[
                 {"role": "system", "content": inspector_system_prompt},
                 {"role": "user", "content": inspector_user_prompt},
@@ -1806,7 +1866,7 @@ def review_sensitive_local_command(
             tools=checker_tools,
             tool_choice={"type": "function", "function": {"name": "safety_decision"}},
             temperature=0,
-            api_key=LITELLM_OPENROUTER_API_KEY,
+            api_key=api_key,
         )
         parsed = None
         if hasattr(check_response, "choices") and check_response.choices:
@@ -3335,11 +3395,12 @@ async def chat_stream(
     async def generate_response():
         assistant_message = ""
         model_for_user = get_user_selected_model(user_id)
-        # 主对话 agent 走代理（与读页/搜索工具一致，使用 config PROXY_URL）
+        # 仅 OpenRouter 走代理；MiniMax 直连（与读页/搜索工具一致，使用 config PROXY_URL）
         _llm_proxy_saved = {}
         try:
             _proxy_url = get_llm_proxy_url()
-            if _proxy_url:
+            _use_proxy = _proxy_url and not (model_for_user and str(model_for_user).strip().startswith("minimax/"))
+            if _use_proxy:
                 for _k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
                     _llm_proxy_saved[_k] = os.environ.get(_k)
                     os.environ[_k] = _proxy_url
@@ -3481,7 +3542,7 @@ async def chat_stream(
                     messages=call_messages,
                     tools=available_tools,  # 使用动态构建的工具列表
                     stream=True,  # 使用流式调用
-                    api_key=LITELLM_OPENROUTER_API_KEY
+                    api_key=_get_litellm_api_key(model_for_user)
                 )
                 
                 # 用于收集完整响应信息
@@ -3601,7 +3662,7 @@ async def chat_stream(
                         messages=call_messages,
                         tools=available_tools,  # 使用动态构建的工具列表
                         stream=False,
-                        api_key=LITELLM_OPENROUTER_API_KEY
+                        api_key=_get_litellm_api_key(model_for_user)
                     )
                     check_duration = time.time() - check_start_time
                     choice = check_response.choices[0]
@@ -3778,6 +3839,7 @@ async def chat_stream(
                                 local_suggested_decision=local_decision,
                                 local_reason=local_reason,
                                 local_advice=local_advice,
+                                user_id=user_id,
                             )
 
                             yield f"data: {json.dumps({'type': 'safety_review', 'tool_name': tool_name, 'review': safety_review})}\n\n"
@@ -4022,6 +4084,7 @@ async def chat_stream(
                     messages_for_title,
                     request_id,
                     request_start_time,
+                    model_for_user,
                 )
                 if need_update and new_title:
                     final_conversation["title"] = new_title
