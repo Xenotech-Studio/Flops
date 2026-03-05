@@ -954,6 +954,7 @@ try:
     import config as _config  # type: ignore
     LITELLM_OPENROUTER_API_KEY = getattr(_config, "LITELLM_OPENROUTER_API_KEY", os.getenv("LITELLM_OPENROUTER_API_KEY", ""))
     MINIMAX_API_KEY = getattr(_config, "MINIMAX_API_KEY", os.getenv("MINIMAX_API_KEY", ""))
+    DASHSCOPE_API_KEY = getattr(_config, "DASHSCOPE_API_KEY", os.getenv("DASHSCOPE_API_KEY", ""))
 
     # LLM 调用落盘日志：只读 config.py，不读环境变量（debug 用）
     FLOPS_DEBUG_LLM_LOGS = bool(getattr(_config, "FLOPS_DEBUG_LLM_LOGS", False))
@@ -966,17 +967,23 @@ except ImportError:
     # 如果 config.py 不存在，使用环境变量作为后备
     LITELLM_OPENROUTER_API_KEY = os.getenv("LITELLM_OPENROUTER_API_KEY", "")
     MINIMAX_API_KEY = os.getenv("MINIMAX_API_KEY", "")
+    DASHSCOPE_API_KEY = os.getenv("DASHSCOPE_API_KEY", "")
 
 
 def _get_litellm_api_key(model_id: str) -> str:
-    """按模型 ID 返回对应供应商的 API Key：minimax/* 用 MINIMAX_API_KEY，其余用 OpenRouter。"""
-    if model_id and str(model_id).strip().startswith("minimax/"):
+    """按模型 ID 返回对应供应商的 API Key：minimax/*、dashscope/* 各用其 key，其余用 OpenRouter。"""
+    if not model_id or not str(model_id).strip():
+        return LITELLM_OPENROUTER_API_KEY or ""
+    mid = str(model_id).strip()
+    if mid.startswith("minimax/"):
         return MINIMAX_API_KEY or ""
+    if mid.startswith("dashscope/"):
+        return DASHSCOPE_API_KEY or ""
     return LITELLM_OPENROUTER_API_KEY or ""
 
 
 def _get_provider_from_model(model_id: str) -> str:
-    """从主模型 ID 推导供应商状态：openrouter / minimax / other（未来可扩展）。"""
+    """从主模型 ID 推导供应商状态：openrouter / minimax / qwen(dashscope) / other（未来可扩展）。"""
     if not model_id or not str(model_id).strip():
         return "openrouter"
     mid = str(model_id).strip()
@@ -984,6 +991,8 @@ def _get_provider_from_model(model_id: str) -> str:
         return "openrouter"
     if mid.startswith("minimax/"):
         return "minimax"
+    if mid.startswith("dashscope/"):
+        return "qwen"
     return "other"
 
 
@@ -1011,6 +1020,10 @@ AVAILABLE_LITELLM_MODEL_MAP = {
     "MiniMax M2.1": "minimax/MiniMax-M2.1",
     "MiniMax M2.1 极速": "minimax/MiniMax-M2.1-highspeed",
     "MiniMax M2": "minimax/MiniMax-M2",
+    # --- Qwen 直连 DashScope（需配置 DASHSCOPE_API_KEY）---
+    "Qwen Plus 直连": "dashscope/qwen-plus",
+    "Qwen Turbo 直连": "dashscope/qwen-turbo",
+    "Qwen Max 直连": "dashscope/qwen-max",
     # --- 免费模型（OpenRouter $0/M）---
     "OpenRouter Free": "openrouter/free",
     "DeepSeek R1": "openrouter/deepseek/deepseek-r1-0528",
@@ -1054,6 +1067,10 @@ MODEL_PRICE_REFERENCE = {
     "minimax/MiniMax-M2.1": {"input": 0.27, "output": 0.95},
     "minimax/MiniMax-M2.1-highspeed": {"input": 0.27, "output": 1.90},
     "minimax/MiniMax-M2": {"input": 0.26, "output": 1.00},
+    # DashScope 直连（元/百万 token 换算为 $ 约数，以阿里云为准）
+    "dashscope/qwen-plus": {"input": 0.20, "output": 0.60},
+    "dashscope/qwen-turbo": {"input": 0.08, "output": 0.20},
+    "dashscope/qwen-max": {"input": 0.80, "output": 2.40},
 }
 
 # Model allowlist：未设置过个人 allowlist 的用户使用此默认勾选集合（可直接在代码中修改）
@@ -1126,6 +1143,8 @@ else:
     print("   请检查 config.py 文件或设置环境变量 LITELLM_OPENROUTER_API_KEY")
 if MINIMAX_API_KEY:
     os.environ["MINIMAX_API_KEY"] = MINIMAX_API_KEY
+if DASHSCOPE_API_KEY:
+    os.environ["DASHSCOPE_API_KEY"] = DASHSCOPE_API_KEY  # LiteLLM DashScope 直连 Qwen 使用
 # 关闭 LiteLLM 的冗余日志：不打印 "Provider List" 链接、每次 completion 的 model/provider 等
 litellm.suppress_debug_info = True
 logging.getLogger("LiteLLM").setLevel(logging.WARNING)
@@ -1574,6 +1593,8 @@ SENSITIVE_REVIEW_MODEL = os.getenv("LITELLM_SAFETY_REVIEW_MODEL", "openrouter/qw
 TITLE_AGENT_MODEL = os.getenv("LITELLM_TITLE_AGENT_MODEL", SENSITIVE_REVIEW_MODEL)
 # MiniMax 状态下标题/敏感审核等辅助任务用较小较快模型（与主模型同供应商）
 MINIMAX_AUXILIARY_MODEL = "minimax/MiniMax-M2.1-highspeed"
+# Qwen 直连状态下标题/敏感审核等辅助任务用较小较快模型
+QWEN_AUXILIARY_MODEL = "dashscope/qwen-turbo"
 
 # 标题 agent 使用的 function：是否需要更新标题、新标题（可选）
 TITLE_AGENT_TOOLS = [
@@ -1598,11 +1619,13 @@ TITLE_AGENT_TOOLS = [
 def _get_auxiliary_model(main_model_id: str, purpose: str) -> str:
     """
     按主模型供应商状态返回辅助任务（标题 agent / 敏感审核）所用模型。
-    purpose 为 "title" 或 "sensitive"；openrouter 用 env 配置，minimax 用较小较快模型，other 回退 openrouter。
+    purpose 为 "title" 或 "sensitive"；openrouter 用 env 配置，minimax/qwen 用较小较快模型，other 回退 openrouter。
     """
     provider = _get_provider_from_model(main_model_id)
     if provider == "minimax":
         return MINIMAX_AUXILIARY_MODEL
+    if provider == "qwen":
+        return QWEN_AUXILIARY_MODEL
     if provider == "openrouter":
         return TITLE_AGENT_MODEL if purpose == "title" else SENSITIVE_REVIEW_MODEL
     return TITLE_AGENT_MODEL if purpose == "title" else SENSITIVE_REVIEW_MODEL
@@ -3399,7 +3422,7 @@ async def chat_stream(
         _llm_proxy_saved = {}
         try:
             _proxy_url = get_llm_proxy_url()
-            _use_proxy = _proxy_url and not (model_for_user and str(model_for_user).strip().startswith("minimax/"))
+            _use_proxy = _proxy_url and not (model_for_user and str(model_for_user).strip().startswith("minimax/")) and not (model_for_user and str(model_for_user).strip().startswith("dashscope/"))
             if _use_proxy:
                 for _k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
                     _llm_proxy_saved[_k] = os.environ.get(_k)
@@ -3407,10 +3430,11 @@ async def chat_stream(
             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} ========== 开始生成响应 ==========")
             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 使用模型: {model_for_user}")
             
-            # 检查 API Key 是否已设置
-            if not LITELLM_OPENROUTER_API_KEY or LITELLM_OPENROUTER_API_KEY.strip() == "":
-                logger.error(f"[{request_id}] {get_time_offset(request_start_time)} API Key 未设置")
-                error_msg = "LITELLM_OPENROUTER_API_KEY 未设置。请检查 config.py 文件，确保 API Key 已正确配置。"
+            # 检查当前模型对应供应商的 API Key 是否已设置
+            _api_key = _get_litellm_api_key(model_for_user)
+            if not _api_key or not str(_api_key).strip():
+                logger.error(f"[{request_id}] {get_time_offset(request_start_time)} API Key 未设置（模型: {model_for_user}）")
+                error_msg = "当前模型所需 API Key 未设置。请检查 config.py（OpenRouter / MINIMAX_API_KEY / DASHSCOPE_API_KEY）并配置对应 Key。"
                 yield f"data: {json.dumps({'content': '', 'error': error_msg, 'done': True})}\n\n"
                 return
             
@@ -4112,7 +4136,7 @@ async def chat_stream(
             
             # 格式化错误消息，对用户更友好
             if "401" in error_str or "Unauthorized" in error_str or "No cookie auth credentials" in error_str:
-                error_msg = "API Key 认证失败。请检查 config.py 中的 LITELLM_OPENROUTER_API_KEY 是否正确设置。"
+                error_msg = "API Key 认证失败。请检查 config.py 中当前模型对应 Key（OpenRouter / MINIMAX_API_KEY / DASHSCOPE_API_KEY）是否正确。"
                 logger.error(f"[{request_id}] {get_time_offset(request_start_time)} API Key 认证失败")
             elif "500" in error_str or "Internal Server Error" in error_str:
                 error_msg = "OpenRouter 服务器暂时不可用，请稍后重试。"
