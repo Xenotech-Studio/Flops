@@ -59,6 +59,10 @@ from prompts import (
     format_runtime_context_for_llm,
     REPLY_STYLE_AT_END,
 )
+try:
+    from tools.proxy_config import get_proxy_url as get_llm_proxy_url
+except Exception:
+    get_llm_proxy_url = lambda: None  # 无 proxy_config 时主对话不走代理
 
 # 配置日志
 logging.basicConfig(
@@ -3331,7 +3335,14 @@ async def chat_stream(
     async def generate_response():
         assistant_message = ""
         model_for_user = get_user_selected_model(user_id)
+        # 主对话 agent 走代理（与读页/搜索工具一致，使用 config PROXY_URL）
+        _llm_proxy_saved = {}
         try:
+            _proxy_url = get_llm_proxy_url()
+            if _proxy_url:
+                for _k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+                    _llm_proxy_saved[_k] = os.environ.get(_k)
+                    os.environ[_k] = _proxy_url
             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} ========== 开始生成响应 ==========")
             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 使用模型: {model_for_user}")
             
@@ -4074,6 +4085,12 @@ async def chat_stream(
             total_duration = time.time() - request_start_time
             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} ========== 错误处理完成 ==========")
             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 总耗时: {total_duration:.2f}秒")
+        finally:
+            for _k, _v in _llm_proxy_saved.items():
+                if _v is None:
+                    os.environ.pop(_k, None)
+                else:
+                    os.environ[_k] = _v
     
     return StreamingResponse(
         generate_response(), 
