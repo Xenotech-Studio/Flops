@@ -68,6 +68,19 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+
+class _SuppressLocalExecutorAccessLog(logging.Filter):
+    """过滤掉 /api/local_executor/* 的 Uvicorn 访问日志，减少心跳/拉任务等刷屏。"""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            msg = record.getMessage()
+            if "/api/local_executor/" in msg:
+                return False
+        except Exception:
+            pass
+        return True
+
 def get_time_offset(start_time):
     """获取相对于开始时间的偏移量（秒），格式化为字符串"""
     offset = time.time() - start_time
@@ -392,7 +405,7 @@ def init_tool_registry():
             "type": "function",
             "function": {
                 "name": "search_engine",
-                "description": "使用搜索引擎获取与查询相关的一系列链接。支持并行多查询：queries 为数组，可传多条搜索句（如 [\"A\", \"B\", \"C\"]），一次调用并行执行后合并去重。多条 query 时必须提供 top_n（正整数）和 search_goal；单条 query 时可选。仅产出链接列表，不获取页面正文；须对结果做后续操作（如 read_pages），结果中的 title、desc 不能作为事实依据。搜索引擎见 search_mode 参数（不传默认 tencent-api）。",
+                "description": "使用搜索引擎获取与查询相关的一系列链接。支持并行多查询：queries 为数组，可传多条搜索句（如 [\"A\", \"B\", \"C\"]），一次调用并行执行后合并去重。多条 query 时必须提供 top_n（正整数）和 search_goal；单条 query 时可选。仅产出链接列表，不获取页面正文；须对结果做后续操作（如 read_pages），结果中的 title、desc 不能作为事实依据。选择搜索引擎时：参数名必须为 search_mode（不要用 search_engine）；选 Google 时值必须为 google_serp_api（不要写 google）。不传 search_mode 时默认 tencent-api。",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -407,7 +420,7 @@ def init_tool_registry():
                         "search_mode": {
                             "type": "string",
                             "enum": ["tencent-api", "google_serp_api", "bing_serp_api", "ddg_serp_api"],
-                            "description": "搜索引擎，不传时默认 tencent-api。可选：tencent-api（默认）：腾讯云联网搜索，稳定、中文多；google_serp_api：SerpAPI 的 Google，质量最佳，需配置 SERPAPI_API_KEY；bing_serp_api、ddg_serp_api：SerpAPI 的 Bing/DuckDuckGo，备选，需配置 SERPAPI_API_KEY。",
+                            "description": "搜索引擎。参数名必须为 search_mode，取值必须为下列之一（不能写 google/bing 等简称）：tencent-api（默认，腾讯云）；google_serp_api（Google，质量最佳，需 SERPAPI_API_KEY）；bing_serp_api、ddg_serp_api（Bing/DuckDuckGo）。按话题选择：开发/技术/学术/关键实时用 google_serp_api，日常琐事用 tencent-api；tencent 结果不足时可改用 google_serp_api 再搜。不传时默认 tencent-api。",
                         },
                     },
                     "required": ["queries"],
@@ -1102,6 +1115,9 @@ def startup_event():
     redis_client_user = app.state.redis_user
     # 设置导航工具模块使用的 Redis 客户端
     set_redis_client(redis_client_user)
+    # 屏蔽 /api/local_executor/* 的 Uvicorn 访问日志（心跳、拉任务等太吵）
+    uvicorn_access = logging.getLogger("uvicorn.access")
+    uvicorn_access.addFilter(_SuppressLocalExecutorAccessLog())
 
 def get_user_access_token(user_id: str) -> str:
     """
