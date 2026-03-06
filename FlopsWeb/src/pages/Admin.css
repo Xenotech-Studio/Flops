@@ -5,6 +5,25 @@
   background-color: #f5f5f5;
 }
 
+.admin-desktop-releases {
+  padding: 0.5rem 0;
+}
+
+.admin-desktop-hint {
+  margin: 0 0 1rem 0;
+  padding: 0.75rem 1rem;
+  background: #f0f7ff;
+  border-radius: 6px;
+  font-size: 0.9rem;
+  color: #333;
+}
+
+.admin-desktop-hint code {
+  background: #e0e8f0;
+  padding: 0.15rem 0.4rem;
+  border-radius: 4px;
+}
+
 .admin-header {
   display: flex;
   justify-content: space-between;
