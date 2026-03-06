@@ -13,6 +13,8 @@
 from typing import List
 
 # 工具包元信息（用于给 Agent 展示目录结构）
+# 注意：此处的 description 会出现在「全部可用工具包」块中，模型在打开包之前就能看到。
+# 只写能力/用途说明，不要写具体工具名（如 search_engine、read_pages），避免模型在未打开包时就尝试调用。
 DOMAIN_INFO = {
     "/tools": {
         "name": "工具导航",
@@ -20,31 +22,31 @@ DOMAIN_INFO = {
     },
     "/tools/flowtask": {
         "name": "FlowTask工具包",
-        "description": "FlowTask 是一款任务管理软件，提供任务查询、项目管理、任务关系分析等功能。包含获取任务列表、查询任务详情、分析任务树结构等工具。",
+        "description": "FlowTask 任务管理：任务查询、项目管理、任务关系分析等。",
     },
     "/tools/general": {
         "name": "通用工具包",
-        "description": "包含时间查询、天气查询、农历（阴历）日历等通用工具。天气覆盖 Open-Meteo 全能力；农历支持公历与农历互转、春节/端午/中秋等节日的公历日期（需 zhdate）。",
+        "description": "时间、天气、农历（阴历）日历等；天气覆盖 Open-Meteo；农历支持公历与农历互转及节日公历日期（需 zhdate）。",
     },
     "/tools/astro": {
         "name": "天文工具包",
-        "description": "包含月相等天文相关工具。",
+        "description": "月相等天文相关能力。",
     },
     "/tools/search_engine": {
         "name": "搜索引擎与读页面工具包",
-        "description": "search_engine：支持多条 queries 并行搜索；read_pages：传入 items 抓取并理解页面，建议带 goal 指明阅读重点。先 search_engine 得链接，再 read_pages 读选中页。",
+        "description": "多查询并行搜索得链接列表，并对选中链接抓取、理解页面正文。先搜后读、按需带阅读重点。",
     },
     "/tools/flowdoc": {
         "name": "FlowDoc 文档工具包",
-        "description": "与 FlowDoc 文档树与富文本文档协作。包含：获取文档树（规划放置位置）、start_doc_recording（开始「录」文档）、stop_doc_recording（停止录制并落盘）。像录音机一样：录的是 Markdown 文档。需配置 FlowDoc 认证。",
+        "description": "与 FlowDoc 文档树与富文本文档协作：获取文档树、创建并「录」Markdown 文档、停止录制并保存。需配置 FlowDoc 认证。",
     },
     "/tools/on_executor/basic": {
         "name": "执行端基础工具包",
-        "description": "在已连接执行端上执行的基础能力：列目录、读文件、执行命令、探测项目运行方式。需有在线执行端且打开本包后可用。",
+        "description": "在已连接执行端上列目录、读文件、执行命令、探测项目运行方式。需有在线执行端且打开本包后可用。",
     },
     "/tools/on_executor/coding": {
         "name": "执行端编程工具包",
-        "description": "在已连接执行端上运行 Cursor Agent，完成代码级/项目级任务。需执行端具备 executor.cursor.agent 且打开本包后可用。",
+        "description": "在已连接执行端上运行 Cursor Agent 完成代码/项目级任务。需执行端具备 executor.cursor.agent 且打开本包后可用。",
     },
 }
 

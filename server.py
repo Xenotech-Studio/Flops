@@ -28,6 +28,7 @@ from tools.registry import (
     get_tool_catalog_json,
     get_opened_package_prompts,
     TOOL_REGISTRY,
+    DOMAIN_INFO,
 )
 from tools.navigation import (
     set_redis_client,
@@ -564,6 +565,23 @@ async def execute_tool(tool_call, *, tool_domains: list, user_id: str, conversat
 
     # local_* 工具通过本地执行器路由，不在云端直接执行
     if function_name.startswith("local_"):
+        # 执行端工具必须先打开对应工具包才能调用
+        required_domain = None
+        for dom, tools_list in LOCAL_EXECUTOR_TOOLS_BY_DOMAIN.items():
+            if function_name in tools_list:
+                required_domain = dom
+                break
+        if required_domain and required_domain not in (tool_domains or []):
+            pkg_info = DOMAIN_INFO.get(required_domain, {})
+            pkg_name = pkg_info.get("name") or required_domain
+            return {
+                "success": False,
+                "error": f"使用执行端工具 {function_name} 前，请先调用 open_tool_packages 打开对应工具包。",
+                "required_package_path": required_domain,
+                "required_package_name": pkg_name,
+                "hint": f"先调用 open_tool_packages(package_paths=[\"{required_domain}\"]) 打开「{pkg_name}」后再重试。",
+            }
+
         conv_key = f"conversation:{user_id}:{conversation_id}"
         if not redis_client_user.exists(conv_key):
             return {"success": False, "error": "Conversation not found while executing local tool"}
@@ -731,7 +749,7 @@ async def execute_tool(tool_call, *, tool_domains: list, user_id: str, conversat
     except Exception:
         domain_candidates = []
 
-    # 优先在本轮已打开的 domains 内查找
+    # 仅在本轮已打开的 domains 内查找；未打开包则拒绝执行，避免「未打开就调用」的泄露行为
     for d in domain_candidates:
         h = get_tool_handler(d, function_name)
         if h:
@@ -739,16 +757,32 @@ async def execute_tool(tool_call, *, tool_domains: list, user_id: str, conversat
             domain_hint = d
             break
 
-    # 兜底：全局扫描（不建议依赖；若有重名工具可能导致不确定性）
     if not handler:
+        # 工具不在已打开包中：若注册表里有，提示先打开对应包；否则报未知工具
+        required_domain = None
         for d, defs in TOOL_REGISTRY.items():
             if not isinstance(d, str) or not d.strip():
                 continue
             if function_name in defs and defs[function_name].get("_handler"):
-                handler = defs[function_name].get("_handler")
-                domain_hint = d
+                required_domain = d
                 break
-    
+        if required_domain and required_domain != "/tools":
+            pkg_info = DOMAIN_INFO.get(required_domain, {})
+            pkg_name = pkg_info.get("name") or required_domain
+            return {
+                "success": False,
+                "error": f"使用工具 {function_name} 前，请先调用 open_tool_packages 打开对应工具包。",
+                "required_package_path": required_domain,
+                "required_package_name": pkg_name,
+                "hint": f"先调用 open_tool_packages(package_paths=[\"{required_domain}\"]) 打开「{pkg_name}」后再重试。",
+            }
+        result = {
+            "success": False,
+            "error": f"未知的工具: {function_name} (tool_domains={tool_domains})"
+        }
+        logger.warning(f"工具执行失败: {function_name}, 错误: {result['error']}")
+        return result
+
     if handler:
         # 调用工具处理函数
         try:
@@ -989,13 +1023,6 @@ async def execute_tool(tool_call, *, tool_domains: list, user_id: str, conversat
                 "success": False,
                 "error": f"工具执行出错: {str(e)}"
             }
-    else:
-        result = {
-            "success": False,
-            "error": f"未知的工具: {function_name} (tool_domains={tool_domains})"
-        }
-        logger.warning(f"工具执行失败: {function_name}, 错误: {result['error']}")
-        return result
 
 # 导入配置
 try:
