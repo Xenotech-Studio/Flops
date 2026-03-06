@@ -13,8 +13,9 @@ export default function Admin() {
   const [users, setUsers] = useState([]);
   const [conversations, setConversations] = useState([]);
   const [messages, setMessages] = useState([]);
+  const [desktopReleases, setDesktopReleases] = useState([]);
   const [loading, setLoading] = useState(true);
-  const [activeTab, setActiveTab] = useState('users'); // 'users', 'conversations', or 'messages'
+  const [activeTab, setActiveTab] = useState('users'); // 'users', 'conversations', 'messages', 'desktop'
   const [modalOpen, setModalOpen] = useState(false);
   const [modalContent, setModalContent] = useState('');
   
@@ -23,6 +24,7 @@ export default function Admin() {
     users: { column: '', value: '' },
     conversations: { column: '', value: '' },
     messages: { column: '', value: '' },
+    desktop: { column: '', value: '' },
   });
   // 筛选器展开状态
   const [filterExpanded, setFilterExpanded] = useState(false);
@@ -116,6 +118,36 @@ export default function Admin() {
       return prev;
     });
   }, [handleResizeMove, saveColumnWidths]);
+
+  // 加载桌面端版本列表
+  const loadDesktopReleases = useCallback(async () => {
+    try {
+      const res = await fetch(`${API_BASE}/admin/desktop-releases`, { headers: getAuthHeaders() });
+      if (res.ok) {
+        const data = await res.json();
+        setDesktopReleases(Array.isArray(data) ? data : []);
+      }
+    } catch (e) {
+      console.error('加载桌面端版本失败:', e);
+    }
+  }, [getAuthHeaders]);
+
+  // 设置桌面端版本发布状态
+  const setDesktopReleasePublished = useCallback(async (version, published) => {
+    try {
+      const res = await fetch(`${API_BASE}/admin/desktop-releases/${encodeURIComponent(version)}`, {
+        method: 'PATCH',
+        headers: {
+          ...getAuthHeaders(),
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ published }),
+      });
+      if (res.ok) await loadDesktopReleases();
+    } catch (e) {
+      console.error('设置发布状态失败:', e);
+    }
+  }, [getAuthHeaders, loadDesktopReleases]);
 
   // 从URL参数初始化
   useEffect(() => {
@@ -228,15 +260,18 @@ export default function Admin() {
   // 当筛选条件或tab变化时重新加载数据
   useEffect(() => {
     if (!user || user.id !== 'steven') return;
-    
+
     const currentFilter = filters[activeTab];
-    const filterColumn = currentFilter.column || '';
-    const filterValue = currentFilter.value || '';
-    
-    loadData(activeTab, filterColumn, filterValue);
+    const filterColumn = (currentFilter && currentFilter.column) || '';
+    const filterValue = (currentFilter && currentFilter.value) || '';
+
+    if (activeTab === 'desktop') {
+      loadDesktopReleases();
+    } else {
+      loadData(activeTab, filterColumn, filterValue);
+    }
     updateSearchParams(activeTab, filterColumn, filterValue);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeTab, filters]);
+  }, [activeTab, filters, user, loadDesktopReleases, loadData, updateSearchParams]);
 
   const handleBackToHome = () => {
     navigate('/');
@@ -522,6 +557,12 @@ export default function Admin() {
         >
           消息列表 ({messages.length})
         </button>
+        <button
+          className={`tab-button ${activeTab === 'desktop' ? 'active' : ''}`}
+          onClick={() => handleTabChange('desktop')}
+        >
+          桌面端版本 ({desktopReleases.length})
+        </button>
       </div>
 
       {/* 筛选UI */}
@@ -777,6 +818,58 @@ export default function Admin() {
                         </div>
                       ))
                     )}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {activeTab === 'desktop' && (
+              <div className="admin-desktop-releases">
+                <p className="admin-desktop-hint">
+                  上传新版本请在本地 FlopsDesktop 目录执行 <code>yarn build:upload</code>（需配置 FLOPS_SERVER_URL 与 FLOPS_ACCESS_TOKEN）。发布后，客户端「检查更新」可见。
+                </p>
+                <div className="flex-table-container">
+                  <div className="flex-table">
+                    <div className="flex-table-header">
+                      <div className="flex-table-cell flex-table-header-cell">版本</div>
+                      <div className="flex-table-cell flex-table-header-cell">上传时间</div>
+                      <div className="flex-table-cell flex-table-header-cell">状态</div>
+                      <div className="flex-table-cell flex-table-header-cell">操作</div>
+                    </div>
+                    <div className="flex-table-body">
+                      {desktopReleases.length === 0 ? (
+                        <div className="flex-table-row empty-row">
+                          <div className="flex-table-cell empty-cell" style={{ width: '100%' }}>暂无桌面端版本</div>
+                        </div>
+                      ) : (
+                        desktopReleases.map((r) => (
+                          <div key={r.version} className="flex-table-row">
+                            <div className="flex-table-cell">{r.version}</div>
+                            <div className="flex-table-cell">{formatDate(r.uploaded_at || r.release_date)}</div>
+                            <div className="flex-table-cell">{r.published ? '已发布' : '未发布'}</div>
+                            <div className="flex-table-cell">
+                              {r.published ? (
+                                <button
+                                  type="button"
+                                  className="view-button"
+                                  onClick={() => setDesktopReleasePublished(r.version, false)}
+                                >
+                                  取消发布
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  className="source-button"
+                                  onClick={() => setDesktopReleasePublished(r.version, true)}
+                                >
+                                  发布
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        ))
+                      )}
+                    </div>
                   </div>
                 </div>
               </div>

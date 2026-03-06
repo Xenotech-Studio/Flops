@@ -1446,6 +1446,10 @@ async def upload_file(file: UploadFile = File(...), folder: str = Form("")):
 # 创建 get_current_user_id 依赖注入
 get_current_user_id = create_get_current_user_id_dependency(app)
 
+# 桌面端自动更新：路由与逻辑在 desktop_update 模块
+from desktop_update import register_desktop_update_routes
+register_desktop_update_routes(app, get_current_user_id, file_to_url)
+
 
 # -------------------- 工具测试 API（Web 工具测试页） --------------------
 
@@ -2682,6 +2686,10 @@ def _choose_executor_by_memory(
     if scores.get(best, 0) <= 0:
         return online_ids[0]
     return best
+
+# -------------------- Desktop 自动更新（路由与逻辑均在 desktop_update.py） --------------------
+# 在 get_current_user_id 创建后注册
+# 见下方 startup 之后 register_desktop_update_routes 调用
 
 # -------------------- Admin APIs --------------------
 @app.get("/api/admin/users")
