@@ -124,6 +124,8 @@ lerna-debug.log*
 
 # LLM debug logs (generated locally)
 llm_logs/
+# 会话日志：按用户/对话写入，不提交
+llmlogs/
 
 # Editor directories and files
 .vscode/*
