@@ -1,6 +1,8 @@
 """
 桌面端自动更新：版本元数据与安装包托管、API 路由。
-Redis：desktop_releases（集合）、desktop_release:{version}（详情）、desktop_release_published（当前发布版本）。
+按平台区分：win32（Windows .exe）、darwin（Mac .dmg）。
+发布为验证标记：同平台可多版本同时为已发布；客户端拉取 latest.yml 时取该平台已发布中的最新版本。
+Redis：desktop_releases（集合，成员 version:platform）、desktop_release:{version}:{platform}（详情含 published 字段）。
 """
 
 import json
@@ -12,6 +14,11 @@ from fastapi import Depends, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import PlainTextResponse, RedirectResponse
 
 DESKTOP_COS_FOLDER = "flops-desktop"
+PLATFORM_WIN32 = "win32"
+PLATFORM_DARWIN = "darwin"
+PLATFORMS = (PLATFORM_WIN32, PLATFORM_DARWIN)
+EXT_TO_PLATFORM = {".exe": PLATFORM_WIN32, ".dmg": PLATFORM_DARWIN}
+PLATFORM_LABEL = {PLATFORM_WIN32: "Windows", PLATFORM_DARWIN: "Mac"}
 
 
 def _decode_str(raw: Any) -> str:
@@ -34,20 +41,60 @@ def require_admin(redis_client, user_id: str) -> None:
         raise HTTPException(status_code=403, detail="Access denied. Admin only.")
 
 
-def get_latest_yml_content(redis_client) -> str:
-    """返回当前已发布版本的 latest.yml 正文。无发布版本时抛出 HTTPException。"""
+def _release_key(version: str, platform: str) -> str:
+    return f"desktop_release:{version}:{platform}"
+
+
+def _version_tuple(version: str) -> tuple:
+    """将 x.y.z 转为 (x,y,z) 便于比较，非数字部分视为 0。"""
+    parts = []
+    for s in (version or "").strip().split("."):
+        try:
+            parts.append(int(s))
+        except ValueError:
+            parts.append(0)
+    return tuple(parts) if parts else (0,)
+
+
+def get_platform_from_filename(filename: str) -> Optional[str]:
+    """根据文件名后缀返回 win32 或 darwin，无法识别返回 None。"""
+    if not filename:
+        return None
+    fn = filename.lower()
+    for ext, plat in EXT_TO_PLATFORM.items():
+        if fn.endswith(ext):
+            return plat
+    return None
+
+
+def get_latest_yml_content(redis_client, platform: str) -> str:
+    """返回指定平台已发布版本中最新版本的 latest.yml 正文。无发布版本时抛出 HTTPException。"""
     if not redis_client:
         raise HTTPException(status_code=503, detail="Service unavailable")
-    published_raw = redis_client.get("desktop_release_published")
-    if not published_raw:
-        raise HTTPException(status_code=404, detail="No published desktop release")
-    version = _decode_str(published_raw)
-    key = f"desktop_release:{version}"
-    if not redis_client.exists(key):
-        raise HTTPException(status_code=404, detail="Published release not found")
-    data = json.loads(redis_client.get(key))
+    if platform not in PLATFORMS:
+        raise HTTPException(status_code=400, detail="Invalid platform")
+    # 该平台下所有已发布的版本，取版本号最大者
+    candidates = []
+    for raw in redis_client.smembers("desktop_releases"):
+        comp = _decode_str(raw)
+        if ":" not in comp:
+            continue
+        version, p = comp.split(":", 1)
+        if p != platform:
+            continue
+        key = _release_key(version, platform)
+        if not redis_client.exists(key):
+            continue
+        data = json.loads(redis_client.get(key))
+        if not data.get("published"):
+            continue
+        candidates.append((version, data))
+    if not candidates:
+        raise HTTPException(status_code=404, detail=f"No published desktop release for {platform}")
+    version, data = max(candidates, key=lambda t: _version_tuple(t[0]))
+    ext = ".exe" if platform == PLATFORM_WIN32 else ".dmg"
     release_date = data.get("release_date") or data.get("uploaded_at") or datetime.now(timezone.utc).isoformat()
-    path_val = data.get("filename") or f"FlopsDesktop-{version}.exe"
+    path_val = data.get("filename") or f"FlopsDesktop-{version}{ext}"
     lines = [
         f"version: {version}",
         f"releaseDate: '{release_date}'",
@@ -62,44 +109,57 @@ def get_download_url(redis_client, filename: str) -> Optional[str]:
     """根据安装包文件名查找 COS 下载 URL，未找到返回 None。"""
     if not redis_client or not filename or ".." in filename:
         return None
-    versions_raw = redis_client.smembers("desktop_releases")
-    if not versions_raw:
+    composite_keys = redis_client.smembers("desktop_releases")
+    if not composite_keys:
         return None
-    for raw in versions_raw:
-        v = _decode_str(raw)
-        key = f"desktop_release:{v}"
+    for raw in composite_keys:
+        comp = _decode_str(raw)
+        if ":" not in comp:
+            continue
+        version, platform = comp.split(":", 1)
+        key = _release_key(version, platform)
         if not redis_client.exists(key):
             continue
         data = json.loads(redis_client.get(key))
-        if (data.get("filename") or f"FlopsDesktop-{v}.exe") == filename:
+        if (data.get("filename") or "").strip() == filename:
             return data.get("cos_url")
     return None
 
 
 def parse_version_from_filename(filename: str) -> Optional[str]:
-    """从文件名解析版本号，如 FlopsDesktop-1.0.1.exe 或 FlopsDesktop Setup 1.0.1.exe。"""
-    if not filename or not filename.endswith(".exe"):
+    """从文件名解析版本号，支持 .exe 与 .dmg。"""
+    if not filename:
         return None
-    match = re.search(r"FlopsDesktop(?:\s+Setup)?-?\s*([\d.]+)\.exe", filename, re.IGNORECASE)
+    match = re.search(r"FlopsDesktop(?:\s+Setup)?-?\s*([\d.]+)\.(exe|dmg)", filename, re.IGNORECASE)
     return match.group(1) if match else None
 
 
-async def upload_release(redis_client, file: UploadFile, version: Optional[str], file_to_url_fn) -> dict:
+async def upload_release(
+    redis_client, file: UploadFile, version: Optional[str], platform: Optional[str], file_to_url_fn
+) -> dict:
     """
-    上传安装包到 COS 并写入 Redis。file_to_url_fn 为 user_system.file_to_url，需在调用方传入以避免循环依赖。
-    返回 {"version", "cos_url", "published"} 等。
+    上传安装包到 COS 并写入 Redis。platform 可由文件名推断（.exe→win32, .dmg→darwin）。
+    返回 {"version", "platform", "cos_url", "published"} 等。
     """
     import asyncio
     import logging
 
     logger = logging.getLogger(__name__)
-    ver = (version or "").strip() or parse_version_from_filename(file.filename or "")
+    fname = (file.filename or "").strip()
+    plat = (platform or "").strip().lower() or get_platform_from_filename(fname)
+    if plat not in PLATFORMS:
+        raise HTTPException(
+            status_code=400,
+            detail="platform required (win32 or darwin), or upload .exe / .dmg file",
+        )
+    ver = (version or "").strip() or parse_version_from_filename(fname)
     if not ver:
         raise HTTPException(
             status_code=400,
-            detail="version required or filename must be FlopsDesktop-x.y.z.exe",
+            detail="version required or filename must be FlopsDesktop-x.y.z.exe / .dmg",
         )
-    cos_filename = f"FlopsDesktop-{ver}.exe"
+    ext = ".exe" if plat == PLATFORM_WIN32 else ".dmg"
+    cos_filename = f"FlopsDesktop-{ver}{ext}"
     try:
         cos_url = await asyncio.to_thread(
             file_to_url_fn,
@@ -113,6 +173,7 @@ async def upload_release(redis_client, file: UploadFile, version: Optional[str],
     now = datetime.now(timezone.utc).isoformat()
     release_data = {
         "version": ver,
+        "platform": plat,
         "cos_url": cos_url,
         "filename": cos_filename,
         "release_date": now,
@@ -120,57 +181,57 @@ async def upload_release(redis_client, file: UploadFile, version: Optional[str],
         "published": False,
         "sha512": None,
     }
-    rkey = f"desktop_release:{ver}"
+    rkey = _release_key(ver, plat)
     redis_client.set(rkey, json.dumps(release_data))
-    redis_client.sadd("desktop_releases", ver)
-    return {"message": "Uploaded", "version": ver, "cos_url": cos_url, "published": False}
+    redis_client.sadd("desktop_releases", f"{ver}:{plat}")
+    return {"message": "Uploaded", "version": ver, "platform": plat, "cos_url": cos_url, "published": False}
 
 
 def list_releases(redis_client) -> list:
-    """列出所有桌面端版本（含 published 标记）。"""
+    """列出所有桌面端版本（含 platform、published 标记）。published 以各条记录自身为准，同平台可多版本共存。"""
     if not redis_client:
         return []
-    published_raw = redis_client.get("desktop_release_published")
-    published_ver = _decode_str(published_raw) if published_raw else None
-    versions_raw = redis_client.smembers("desktop_releases")
+    composite_keys = redis_client.smembers("desktop_releases")
     releases = []
-    for raw in versions_raw:
-        v = _decode_str(raw)
-        key = f"desktop_release:{v}"
+    for raw in composite_keys:
+        comp = _decode_str(raw)
+        if ":" not in comp:
+            continue
+        version, platform = comp.split(":", 1)
+        key = _release_key(version, platform)
         if not redis_client.exists(key):
             continue
         data = json.loads(redis_client.get(key))
-        data["published"] = v == published_ver
+        data["published"] = data.get("published") is True
+        data["platform_label"] = PLATFORM_LABEL.get(platform, platform)
         releases.append(data)
     releases.sort(key=lambda r: r.get("uploaded_at") or r.get("version") or "", reverse=True)
     return releases
 
 
-def set_release_published(redis_client, version: str, published: bool) -> dict:
-    """设置某版本的发布状态。同一时间仅能有一个已发布版本。返回 {"message", "version", "published"}。"""
-    key = f"desktop_release:{version}"
+def set_release_published(redis_client, version: str, platform: str, published: bool) -> dict:
+    """设置某版本在某平台下的发布状态（验证标记）。同平台可多版本同时为已发布，客户端取最新版本。"""
+    if platform not in PLATFORMS:
+        raise HTTPException(status_code=400, detail="platform must be win32 or darwin")
+    key = _release_key(version, platform)
     if not redis_client.exists(key):
         raise HTTPException(status_code=404, detail="Release not found")
     data = json.loads(redis_client.get(key))
-    if published:
-        redis_client.set("desktop_release_published", version)
-        for raw in redis_client.smembers("desktop_releases"):
-            v = _decode_str(raw)
-            if v == version:
-                continue
-            k = f"desktop_release:{v}"
-            if redis_client.exists(k):
-                d = json.loads(redis_client.get(k))
-                d["published"] = False
-                redis_client.set(k, json.dumps(d))
-        data["published"] = True
-    else:
-        current = redis_client.get("desktop_release_published")
-        if _decode_str(current) == version:
-            redis_client.delete("desktop_release_published")
-        data["published"] = False
+    data["published"] = bool(published)
     redis_client.set(key, json.dumps(data))
-    return {"message": "Updated", "version": version, "published": data["published"]}
+    return {"message": "Updated", "version": version, "platform": platform, "published": data["published"]}
+
+
+def delete_release(redis_client, version: str, platform: str) -> dict:
+    """删除某版本在某平台下的记录（Redis + 集合成员）。COS 文件不删。"""
+    if platform not in PLATFORMS:
+        raise HTTPException(status_code=400, detail="platform must be win32 or darwin")
+    key = _release_key(version, platform)
+    if not redis_client.exists(key):
+        raise HTTPException(status_code=404, detail="Release not found")
+    redis_client.delete(key)
+    redis_client.srem("desktop_releases", f"{version}:{platform}")
+    return {"message": "Deleted", "version": version, "platform": platform}
 
 
 # -------------------- API 路由注册 --------------------
@@ -197,8 +258,14 @@ def register_desktop_update_routes(
 
     @app.get("/api/desktop-update/latest.yml")
     async def get_desktop_update_latest_yml(redis_client=redis_dep):
-        """桌面端 electron-updater 拉取：当前已发布版本的 latest.yml（匿名可访问）。"""
-        content = get_latest_yml_content(redis_client)
+        """Windows 客户端拉取：当前已发布版本的 latest.yml（匿名可访问）。"""
+        content = get_latest_yml_content(redis_client, PLATFORM_WIN32)
+        return PlainTextResponse(content, media_type="text/plain; charset=utf-8")
+
+    @app.get("/api/desktop-update/latest-mac.yml")
+    async def get_desktop_update_latest_mac_yml(redis_client=redis_dep):
+        """Mac 客户端拉取：当前已发布版本的 latest-mac.yml（匿名可访问）。"""
+        content = get_latest_yml_content(redis_client, PLATFORM_DARWIN)
         return PlainTextResponse(content, media_type="text/plain; charset=utf-8")
 
     @app.get("/api/desktop-update/{filename:path}")
@@ -213,14 +280,18 @@ def register_desktop_update_routes(
     async def upload_desktop_release(
         file: UploadFile = File(...),
         version: Optional[str] = Form(None),
+        platform: Optional[str] = Form(None),
         user_id: str = Depends(get_current_user_id),
         redis_client=redis_dep,
     ):
-        """管理员上传桌面端安装包（仅 steven）。默认未发布。"""
+        """管理员上传桌面端安装包（仅 steven）。支持 .exe（Windows）、.dmg（Mac）。platform 可省略，由文件名推断。"""
         require_admin(redis_client, user_id)
-        if not file.filename or not file.filename.endswith(".exe"):
-            raise HTTPException(status_code=400, detail="Only .exe file is accepted")
-        return await upload_release(redis_client, file, version, file_to_url_fn)
+        if not file.filename:
+            raise HTTPException(status_code=400, detail="File is required")
+        ext = file.filename.lower().split(".").pop() if "." in file.filename else ""
+        if ext not in ("exe", "dmg"):
+            raise HTTPException(status_code=400, detail="Only .exe (Windows) or .dmg (Mac) is accepted")
+        return await upload_release(redis_client, file, version, platform or None, file_to_url_fn)
 
     @app.get("/api/admin/desktop-releases")
     async def list_desktop_releases(
@@ -238,10 +309,31 @@ def register_desktop_update_routes(
         user_id: str = Depends(get_current_user_id),
         redis_client=redis_dep,
     ):
-        """管理员：设置某版本已发布/未发布（仅 steven）。body: {"published": true|false}。"""
+        """管理员：设置某版本在某平台下已发布/未发布。body: {"published": true|false, "platform": "win32"|"darwin"}。"""
         require_admin(redis_client, user_id)
         try:
             body = await request.json()
         except Exception:
             body = {}
-        return set_release_published(redis_client, version, body.get("published") is True)
+        plat = (body.get("platform") or "").strip().lower()
+        if plat not in PLATFORMS:
+            raise HTTPException(status_code=400, detail="body.platform is required (win32 or darwin)")
+        return set_release_published(redis_client, version, plat, body.get("published") is True)
+
+    @app.delete("/api/admin/desktop-releases/{version}")
+    async def delete_desktop_release(
+        version: str,
+        request: Request,
+        user_id: str = Depends(get_current_user_id),
+        redis_client=redis_dep,
+    ):
+        """管理员：删除某版本在某平台下的记录。body: {"platform": "win32"|"darwin"}。"""
+        require_admin(redis_client, user_id)
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        plat = (body.get("platform") or "").strip().lower()
+        if plat not in PLATFORMS:
+            raise HTTPException(status_code=400, detail="body.platform is required (win32 or darwin)")
+        return delete_release(redis_client, version, plat)

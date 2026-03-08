@@ -9,19 +9,161 @@
   padding: 0.5rem 0;
 }
 
-.admin-desktop-hint {
-  margin: 0 0 1rem 0;
-  padding: 0.75rem 1rem;
-  background: #f0f7ff;
-  border-radius: 6px;
+.admin-desktop-platform-status {
+  margin-bottom: 1rem;
+}
+
+.admin-desktop-platform-status-title {
   font-size: 0.9rem;
+  font-weight: 600;
+  color: #333;
+  margin-bottom: 0.5rem;
+}
+
+.admin-desktop-platform-cards {
+  display: flex;
+  gap: 1rem;
+  flex-wrap: wrap;
+}
+
+.admin-desktop-platform-card {
+  min-width: 140px;
+  padding: 0.6rem 1rem;
+  border-radius: 8px;
+  border: 1px solid #e0e0e0;
+  background: #fafafa;
+}
+
+.admin-desktop-platform-card.is-ready {
+  border-color: #0a7b0a;
+  background: #f0f9f0;
+}
+
+.admin-desktop-platform-card-label {
+  display: block;
+  font-size: 0.8rem;
+  color: #666;
+  margin-bottom: 0.25rem;
+}
+
+.admin-desktop-platform-card-value {
+  font-size: 0.95rem;
+  font-weight: 500;
   color: #333;
 }
 
-.admin-desktop-hint code {
-  background: #e0e8f0;
-  padding: 0.15rem 0.4rem;
+.admin-desktop-platform-card.is-ready .admin-desktop-platform-card-value {
+  color: #0a7b0a;
+}
+
+/* 按版本表格：每行一个版本，Windows/Mac 列显示就绪情况 */
+.admin-desktop-version-cell {
+  font-weight: 500;
+}
+
+.admin-desktop-platform-cell {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.admin-desktop-platform-cell.is-published .admin-desktop-platform-status-text {
+  color: #0a7b0a;
+}
+
+.admin-desktop-platform-cell.is-uploaded .admin-desktop-platform-status-text {
+  color: #666;
+}
+
+.admin-desktop-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  margin-left: 0.25rem;
+}
+
+/* 无背景无边框，默认半透明，hover 不透明 */
+.admin-desktop-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0.25rem;
+  border: none;
+  background: none;
+  color: inherit;
+  cursor: pointer;
   border-radius: 4px;
+  opacity: 0.35;
+  transition: opacity 0.15s;
+}
+
+.admin-desktop-icon-btn:hover {
+  opacity: 1;
+}
+
+.admin-desktop-icon-btn-danger {
+  color: #666;
+}
+
+.admin-desktop-icon-btn-danger:hover {
+  color: #c62828;
+}
+
+/* 桌面端版本表：固定列宽，避免发布按钮撑开列 */
+.admin-desktop-releases-table .admin-desktop-col-version {
+  width: 100px;
+  min-width: 100px;
+  max-width: 100px;
+}
+
+.admin-desktop-releases-table .admin-desktop-col-platform {
+  width: 150px;
+  min-width: 150px;
+  max-width: 150px;
+}
+
+.admin-desktop-releases-table .admin-desktop-col-date {
+  width: 165px;
+  min-width: 165px;
+  max-width: 165px;
+}
+
+.admin-desktop-releases-table .admin-desktop-platform-cell {
+  flex-wrap: nowrap;
+  min-width: 0;
+}
+
+.admin-desktop-releases-table .admin-desktop-platform-cell .admin-desktop-platform-status-text {
+  flex-shrink: 0;
+}
+
+.admin-desktop-releases-table .admin-desktop-platform-cell .admin-desktop-icon-btn {
+  flex-shrink: 0;
+}
+
+.admin-desktop-delete-modal .modal-body p {
+  margin: 0;
+  color: #333;
+}
+
+.admin-desktop-delete-confirm-btn {
+  padding: 0.5rem 1rem;
+  border: none;
+  border-radius: 4px;
+  background: #c62828;
+  color: #fff;
+  cursor: pointer;
+  font-size: 0.95rem;
+}
+
+.admin-desktop-delete-confirm-btn:hover {
+  background: #b71c1c;
+}
+
+.admin-copy-config-feedback {
+  font-size: 0.85rem;
+  color: #0a7b0a;
 }
 
 .admin-header {
@@ -418,6 +560,38 @@ body:has(.resizer:active) {
   align-items: center;
   justify-content: space-between;
   gap: 1rem;
+}
+
+.filter-row-left {
+  flex: 1;
+  min-width: 0;
+}
+
+.filter-row-right {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.admin-filter-copy-config-btn {
+  padding: 0.4rem 0.75rem;
+  border: 1px solid #ddd;
+  border-radius: 4px;
+  background-color: #fff;
+  color: #333;
+  font-size: 0.9rem;
+  cursor: pointer;
+  transition: background-color 0.2s, border-color 0.2s;
+}
+
+.admin-filter-copy-config-btn:hover:not(:disabled) {
+  background-color: #f0f0f0;
+  border-color: #ccc;
+}
+
+.admin-filter-copy-config-btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
 }
 
 .filter-controls {
