@@ -159,6 +159,9 @@ uploads/
 static/uploads/
 media/uploads/
 
+# FlopsDesktop 上传配置（含 token，勿提交）
+FlopsDesktop/upload-config.json
+
 # Secrets and credentials
 secrets/
 *.pem

@@ -1,5 +1,6 @@
-import { useState, useEffect, useRef, useCallback } from 'react';
+import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
+import { Check, X, Trash2 } from 'lucide-react';
 import { useAuthContext } from '../userSystem/app/index.js';
 import './Admin.css';
 
@@ -9,15 +10,17 @@ const DEFAULT_COLUMN_WIDTH = 150;
 export default function Admin() {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
-  const { user, getAuthHeaders, logout } = useAuthContext();
+  const { user, token, getAuthHeaders, logout } = useAuthContext();
   const [users, setUsers] = useState([]);
   const [conversations, setConversations] = useState([]);
   const [messages, setMessages] = useState([]);
   const [desktopReleases, setDesktopReleases] = useState([]);
+  const [copyUploadConfigFeedback, setCopyUploadConfigFeedback] = useState('');
   const [loading, setLoading] = useState(true);
   const [activeTab, setActiveTab] = useState('users'); // 'users', 'conversations', 'messages', 'desktop'
   const [modalOpen, setModalOpen] = useState(false);
   const [modalContent, setModalContent] = useState('');
+  const [desktopDeletePending, setDesktopDeletePending] = useState(null); // { version, platform, platformLabel }
   
   // 筛选状态：{ 'users': { column: 'id', value: '' }, ... }
   const [filters, setFilters] = useState({
@@ -132,8 +135,26 @@ export default function Admin() {
     }
   }, [getAuthHeaders]);
 
-  // 设置桌面端版本发布状态
-  const setDesktopReleasePublished = useCallback(async (version, published) => {
+  // 一键复制上传配置（供粘贴到 FlopsDesktop/upload-config.json）
+  const handleCopyUploadConfig = useCallback(async () => {
+    const serverUrl = window.location.origin;
+    const accessToken = token || '';
+    const content = JSON.stringify(
+      { FLOPS_SERVER_URL: serverUrl, FLOPS_ACCESS_TOKEN: accessToken },
+      null,
+      2,
+    );
+    try {
+      await navigator.clipboard.writeText(content);
+      setCopyUploadConfigFeedback('已复制到剪贴板，请粘贴到 FlopsDesktop/upload-config.json');
+      setTimeout(() => setCopyUploadConfigFeedback(''), 3000);
+    } catch (e) {
+      setCopyUploadConfigFeedback('复制失败：' + (e.message || '无权限'));
+    }
+  }, [token]);
+
+  // 设置桌面端版本发布状态（按平台）
+  const setDesktopReleasePublished = useCallback(async (version, platform, published) => {
     try {
       const res = await fetch(`${API_BASE}/admin/desktop-releases/${encodeURIComponent(version)}`, {
         method: 'PATCH',
@@ -141,13 +162,49 @@ export default function Admin() {
           ...getAuthHeaders(),
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ published }),
+        body: JSON.stringify({ published, platform }),
       });
       if (res.ok) await loadDesktopReleases();
     } catch (e) {
       console.error('设置发布状态失败:', e);
     }
   }, [getAuthHeaders, loadDesktopReleases]);
+
+  // 删除桌面端某版本某平台记录
+  const deleteDesktopRelease = useCallback(async (version, platform) => {
+    try {
+      const res = await fetch(`${API_BASE}/admin/desktop-releases/${encodeURIComponent(version)}`, {
+        method: 'DELETE',
+        headers: {
+          ...getAuthHeaders(),
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ platform }),
+      });
+      if (res.ok) {
+        await loadDesktopReleases();
+        setDesktopDeletePending(null);
+      } else {
+        const t = await res.text();
+        console.error('删除失败:', res.status, t);
+      }
+    } catch (e) {
+      console.error('删除桌面端版本失败:', e);
+    }
+  }, [getAuthHeaders, loadDesktopReleases]);
+
+  // 按版本聚合：每行一个版本，含 win32/darwin 就绪情况
+  const desktopReleasesByVersion = useMemo(() => {
+    const map = {};
+    for (const r of desktopReleases) {
+      if (!map[r.version]) map[r.version] = { version: r.version, win32: null, darwin: null, latestAt: '' };
+      if (r.platform === 'win32') map[r.version].win32 = r;
+      if (r.platform === 'darwin') map[r.version].darwin = r;
+      const at = r.uploaded_at || r.release_date || '';
+      if (at > (map[r.version].latestAt || '')) map[r.version].latestAt = at;
+    }
+    return Object.values(map).sort((a, b) => (b.latestAt || b.version).localeCompare(a.latestAt || a.version));
+  }, [desktopReleases]);
 
   // 从URL参数初始化
   useEffect(() => {
@@ -439,9 +496,10 @@ export default function Admin() {
     }
   };
 
-  // 获取当前选中的数量
+  // 获取当前选中的数量（桌面端等无多选的 tab 无 selectedItems[tab]，返回 0）
   const getSelectedCount = (tab) => {
-    return selectedItems[tab].size;
+    const set = selectedItems[tab];
+    return set ? set.size : 0;
   };
 
   // 获取列宽
@@ -561,63 +619,81 @@ export default function Admin() {
           className={`tab-button ${activeTab === 'desktop' ? 'active' : ''}`}
           onClick={() => handleTabChange('desktop')}
         >
-          桌面端版本 ({desktopReleases.length})
+          桌面端版本 ({desktopReleasesByVersion.length})
         </button>
       </div>
 
       {/* 筛选UI */}
       <div className="admin-filters">
         <div className="filter-row">
-          {(!filterExpanded && !filters[activeTab].column && !filters[activeTab].value) ? (
-            <button
-              onClick={toggleFilter}
-              className="filter-toggle-button"
-            >
-              筛选
-            </button>
-          ) : (
-            <div className="filter-controls">
-              <label>按列筛选：</label>
-              <select
-                value={filters[activeTab].column}
-                onChange={(e) => handleFilterChange(activeTab, e.target.value, filters[activeTab].value)}
-                className="filter-select"
+          <div className="filter-row-left">
+            {(!filterExpanded && !filters[activeTab].column && !filters[activeTab].value) ? (
+              <button
+                onClick={toggleFilter}
+                className="filter-toggle-button"
               >
-                <option value="">-- 选择列 --</option>
-                {getFilterableColumns(activeTab).map((col) => (
-                  <option key={col.value} value={col.value}>
-                    {col.label}
-                  </option>
-                ))}
-              </select>
-              <label>等于：</label>
-              <input
-                type="text"
-                value={filters[activeTab].value}
-                onChange={(e) => handleFilterChange(activeTab, filters[activeTab].column, e.target.value)}
-                placeholder="输入筛选值"
-                className="filter-input"
-                disabled={!filters[activeTab].column}
-              />
-              {filters[activeTab].column && filters[activeTab].value && (
-                <button
-                  onClick={() => {
-                    handleFilterChange(activeTab, '', '');
-                    setFilterExpanded(false);
-                  }}
-                  className="filter-clear-button"
+                筛选
+              </button>
+            ) : (
+              <div className="filter-controls">
+                <label>按列筛选：</label>
+                <select
+                  value={filters[activeTab].column}
+                  onChange={(e) => handleFilterChange(activeTab, e.target.value, filters[activeTab].value)}
+                  className="filter-select"
                 >
-                  清除筛选
-                </button>
-              )}
-              {(!filters[activeTab].column && !filters[activeTab].value) && (
-                <button
-                  onClick={toggleFilter}
-                  className="filter-collapse-button"
-                >
-                  收起
-                </button>
-              )}
+                  <option value="">-- 选择列 --</option>
+                  {getFilterableColumns(activeTab).map((col) => (
+                    <option key={col.value} value={col.value}>
+                      {col.label}
+                    </option>
+                  ))}
+                </select>
+                <label>等于：</label>
+                <input
+                  type="text"
+                  value={filters[activeTab].value}
+                  onChange={(e) => handleFilterChange(activeTab, filters[activeTab].column, e.target.value)}
+                  placeholder="输入筛选值"
+                  className="filter-input"
+                  disabled={!filters[activeTab].column}
+                />
+                {filters[activeTab].column && filters[activeTab].value && (
+                  <button
+                    onClick={() => {
+                      handleFilterChange(activeTab, '', '');
+                      setFilterExpanded(false);
+                    }}
+                    className="filter-clear-button"
+                  >
+                    清除筛选
+                  </button>
+                )}
+                {(!filters[activeTab].column && !filters[activeTab].value) && (
+                  <button
+                    onClick={toggleFilter}
+                    className="filter-collapse-button"
+                  >
+                    收起
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+          {activeTab === 'desktop' && (
+            <div className="filter-row-right">
+              <button
+                type="button"
+                className="admin-filter-copy-config-btn"
+                onClick={handleCopyUploadConfig}
+                disabled={!token}
+                title={token ? '复制为 FlopsDesktop/upload-config.json 内容' : '请先登录'}
+              >
+                复制上传配置
+              </button>
+              {copyUploadConfigFeedback ? (
+                <span className="admin-copy-config-feedback">{copyUploadConfigFeedback}</span>
+              ) : null}
             </div>
           )}
           {/* 批量删除按钮 */}
@@ -825,47 +901,54 @@ export default function Admin() {
 
             {activeTab === 'desktop' && (
               <div className="admin-desktop-releases">
-                <p className="admin-desktop-hint">
-                  上传新版本请在本地 FlopsDesktop 目录执行 <code>yarn build:upload</code>（需配置 FLOPS_SERVER_URL 与 FLOPS_ACCESS_TOKEN）。发布后，客户端「检查更新」可见。
-                </p>
                 <div className="flex-table-container">
-                  <div className="flex-table">
+                  <div className="flex-table admin-desktop-releases-table">
                     <div className="flex-table-header">
-                      <div className="flex-table-cell flex-table-header-cell">版本</div>
-                      <div className="flex-table-cell flex-table-header-cell">上传时间</div>
-                      <div className="flex-table-cell flex-table-header-cell">状态</div>
-                      <div className="flex-table-cell flex-table-header-cell">操作</div>
+                      <div className="flex-table-cell flex-table-header-cell admin-desktop-col-version">版本</div>
+                      <div className="flex-table-cell flex-table-header-cell admin-desktop-col-platform">Windows</div>
+                      <div className="flex-table-cell flex-table-header-cell admin-desktop-col-platform">Mac</div>
+                      <div className="flex-table-cell flex-table-header-cell admin-desktop-col-date">最近上传</div>
                     </div>
                     <div className="flex-table-body">
-                      {desktopReleases.length === 0 ? (
+                      {desktopReleasesByVersion.length === 0 ? (
                         <div className="flex-table-row empty-row">
                           <div className="flex-table-cell empty-cell" style={{ width: '100%' }}>暂无桌面端版本</div>
                         </div>
                       ) : (
-                        desktopReleases.map((r) => (
-                          <div key={r.version} className="flex-table-row">
-                            <div className="flex-table-cell">{r.version}</div>
-                            <div className="flex-table-cell">{formatDate(r.uploaded_at || r.release_date)}</div>
-                            <div className="flex-table-cell">{r.published ? '已发布' : '未发布'}</div>
-                            <div className="flex-table-cell">
-                              {r.published ? (
-                                <button
-                                  type="button"
-                                  className="view-button"
-                                  onClick={() => setDesktopReleasePublished(r.version, false)}
-                                >
-                                  取消发布
-                                </button>
-                              ) : (
-                                <button
-                                  type="button"
-                                  className="source-button"
-                                  onClick={() => setDesktopReleasePublished(r.version, true)}
-                                >
-                                  发布
-                                </button>
-                              )}
-                            </div>
+                        desktopReleasesByVersion.map((row) => (
+                          <div key={row.version} className="flex-table-row">
+                            <div className="flex-table-cell admin-desktop-version-cell admin-desktop-col-version">{row.version}</div>
+                            {!row.win32 ? (
+                              <div className="flex-table-cell admin-desktop-platform-cell admin-desktop-col-platform">—</div>
+                            ) : (
+                              <div className={`flex-table-cell admin-desktop-platform-cell admin-desktop-col-platform ${row.win32.published ? 'is-published' : 'is-uploaded'}`}>
+                                <span className="admin-desktop-platform-status-text">{row.win32.published ? '已发布' : '已上传'}</span>
+                                <span className="admin-desktop-actions">
+                                  {row.win32.published ? (
+                                    <button type="button" className="admin-desktop-icon-btn" onClick={() => setDesktopReleasePublished(row.win32.version, row.win32.platform, false)} title="取消发布"><X size={16} /></button>
+                                  ) : (
+                                    <button type="button" className="admin-desktop-icon-btn" onClick={() => setDesktopReleasePublished(row.win32.version, row.win32.platform, true)} title="发布"><Check size={16} /></button>
+                                  )}
+                                  <button type="button" className="admin-desktop-icon-btn admin-desktop-icon-btn-danger" onClick={() => setDesktopDeletePending({ version: row.win32.version, platform: row.win32.platform, platformLabel: 'Windows' })} title="删除"><Trash2 size={16} /></button>
+                                </span>
+                              </div>
+                            )}
+                            {!row.darwin ? (
+                              <div className="flex-table-cell admin-desktop-platform-cell admin-desktop-col-platform">—</div>
+                            ) : (
+                              <div className={`flex-table-cell admin-desktop-platform-cell admin-desktop-col-platform ${row.darwin.published ? 'is-published' : 'is-uploaded'}`}>
+                                <span className="admin-desktop-platform-status-text">{row.darwin.published ? '已发布' : '已上传'}</span>
+                                <span className="admin-desktop-actions">
+                                  {row.darwin.published ? (
+                                    <button type="button" className="admin-desktop-icon-btn" onClick={() => setDesktopReleasePublished(row.darwin.version, row.darwin.platform, false)} title="取消发布"><X size={16} /></button>
+                                  ) : (
+                                    <button type="button" className="admin-desktop-icon-btn" onClick={() => setDesktopReleasePublished(row.darwin.version, row.darwin.platform, true)} title="发布"><Check size={16} /></button>
+                                  )}
+                                  <button type="button" className="admin-desktop-icon-btn admin-desktop-icon-btn-danger" onClick={() => setDesktopDeletePending({ version: row.darwin.version, platform: row.darwin.platform, platformLabel: 'Mac' })} title="删除"><Trash2 size={16} /></button>
+                                </span>
+                              </div>
+                            )}
+                            <div className="flex-table-cell admin-desktop-col-date">{row.latestAt ? formatDate(row.latestAt) : '—'}</div>
                           </div>
                         ))
                       )}
@@ -962,6 +1045,24 @@ export default function Admin() {
       </div>
 
       {/* JSON 源码弹窗 */}
+      {desktopDeletePending && (
+        <div className="modal-overlay" onClick={() => setDesktopDeletePending(null)}>
+          <div className="modal-content admin-desktop-delete-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <h2>确认删除</h2>
+              <button type="button" className="modal-close-button" onClick={() => setDesktopDeletePending(null)}>×</button>
+            </div>
+            <div className="modal-body">
+              <p>确定删除 <strong>{desktopDeletePending.version}</strong>（{desktopDeletePending.platformLabel}）的安装包记录？删除后需重新上传该包才能再次发布。</p>
+            </div>
+            <div className="modal-footer">
+              <button type="button" className="modal-close-button-footer" onClick={() => setDesktopDeletePending(null)}>取消</button>
+              <button type="button" className="admin-desktop-delete-confirm-btn" onClick={() => deleteDesktopRelease(desktopDeletePending.version, desktopDeletePending.platform)}>确定删除</button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {modalOpen && (
         <div className="modal-overlay" onClick={handleCloseModal}>
           <div className="modal-content" onClick={(e) => e.stopPropagation()}>
