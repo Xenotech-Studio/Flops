@@ -97,12 +97,14 @@ def get_latest_yml_content(redis_client, platform: str) -> str:
     path_val = data.get("filename") or f"FlopsDesktop-{version}{ext}"
     sha512 = data.get("sha512") or ""
     size = data.get("size") or 0
+    is_admin = "true" if platform == PLATFORM_WIN32 else "false"
     lines = [
         f"version: {version}",
         f"files:",
         f"  - url: {path_val}",
         f"    sha512: {sha512}",
         f"    size: {size}",
+        f"    isAdminRightsRequired: {is_admin}",
         f"path: {path_val}",
         f"sha512: {sha512}",
         f"releaseDate: '{release_date}'",
