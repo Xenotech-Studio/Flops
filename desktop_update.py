@@ -95,13 +95,18 @@ def get_latest_yml_content(redis_client, platform: str) -> str:
     ext = ".exe" if platform == PLATFORM_WIN32 else ".dmg"
     release_date = data.get("release_date") or data.get("uploaded_at") or datetime.now(timezone.utc).isoformat()
     path_val = data.get("filename") or f"FlopsDesktop-{version}{ext}"
+    sha512 = data.get("sha512") or ""
+    size = data.get("size") or 0
     lines = [
         f"version: {version}",
-        f"releaseDate: '{release_date}'",
+        f"files:",
+        f"  - url: {path_val}",
+        f"    sha512: {sha512}",
+        f"    size: {size}",
         f"path: {path_val}",
+        f"sha512: {sha512}",
+        f"releaseDate: '{release_date}'",
     ]
-    if data.get("sha512"):
-        lines.append(f"sha512: {data['sha512']}")
     return "\n".join(lines)
 
 
@@ -139,9 +144,12 @@ async def upload_release(
 ) -> dict:
     """
     上传安装包到 COS 并写入 Redis。platform 可由文件名推断（.exe→win32, .dmg→darwin）。
+    上传时计算 sha512 与文件大小，供 electron-updater 校验。
     返回 {"version", "platform", "cos_url", "published"} 等。
     """
     import asyncio
+    import base64
+    import hashlib
     import logging
 
     logger = logging.getLogger(__name__)
@@ -160,6 +168,12 @@ async def upload_release(
         )
     ext = ".exe" if plat == PLATFORM_WIN32 else ".dmg"
     cos_filename = f"FlopsDesktop-{ver}{ext}"
+
+    file_content = await file.read()
+    file_size = len(file_content)
+    sha512_digest = base64.b64encode(hashlib.sha512(file_content).digest()).decode("ascii")
+    await file.seek(0)
+
     try:
         cos_url = await asyncio.to_thread(
             file_to_url_fn,
@@ -179,7 +193,8 @@ async def upload_release(
         "release_date": now,
         "uploaded_at": now,
         "published": False,
-        "sha512": None,
+        "sha512": sha512_digest,
+        "size": file_size,
     }
     rkey = _release_key(ver, plat)
     redis_client.set(rkey, json.dumps(release_data))
