@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
-import { Check, X, Trash2 } from 'lucide-react';
+import { Check, X, Trash2, Download } from 'lucide-react';
 import { useAuthContext } from '../userSystem/app/index.js';
 import './Admin.css';
 
@@ -924,6 +924,9 @@ export default function Admin() {
                               <div className={`flex-table-cell admin-desktop-platform-cell admin-desktop-col-platform ${row.win32.published ? 'is-published' : 'is-uploaded'}`}>
                                 <span className="admin-desktop-platform-status-text">{row.win32.published ? '已发布' : '已上传'}</span>
                                 <span className="admin-desktop-actions">
+                                  {row.win32.cos_url && (
+                                    <a href={row.win32.cos_url} target="_blank" rel="noopener noreferrer" className="admin-desktop-icon-btn" title="下载"><Download size={16} /></a>
+                                  )}
                                   {row.win32.published ? (
                                     <button type="button" className="admin-desktop-icon-btn" onClick={() => setDesktopReleasePublished(row.win32.version, row.win32.platform, false)} title="取消发布"><X size={16} /></button>
                                   ) : (
@@ -939,6 +942,9 @@ export default function Admin() {
                               <div className={`flex-table-cell admin-desktop-platform-cell admin-desktop-col-platform ${row.darwin.published ? 'is-published' : 'is-uploaded'}`}>
                                 <span className="admin-desktop-platform-status-text">{row.darwin.published ? '已发布' : '已上传'}</span>
                                 <span className="admin-desktop-actions">
+                                  {row.darwin.cos_url && (
+                                    <a href={row.darwin.cos_url} target="_blank" rel="noopener noreferrer" className="admin-desktop-icon-btn" title="下载"><Download size={16} /></a>
+                                  )}
                                   {row.darwin.published ? (
                                     <button type="button" className="admin-desktop-icon-btn" onClick={() => setDesktopReleasePublished(row.darwin.version, row.darwin.platform, false)} title="取消发布"><X size={16} /></button>
                                   ) : (
