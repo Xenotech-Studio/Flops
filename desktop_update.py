@@ -285,6 +285,22 @@ def register_desktop_update_routes(
         content = get_latest_yml_content(redis_client, PLATFORM_DARWIN)
         return PlainTextResponse(content, media_type="text/plain; charset=utf-8")
 
+    @app.get("/api/desktop-update/releases")
+    async def list_published_releases(
+        platform: Optional[str] = None,
+        redis_client=redis_dep,
+    ):
+        """公开接口：列出所有已发布的桌面端版本。可选 ?platform=win32|darwin 筛选。"""
+        all_releases = list_releases(redis_client)
+        published = [r for r in all_releases if r.get("published")]
+        if platform:
+            plat = platform.strip().lower()
+            if plat in PLATFORMS:
+                published = [r for r in published if r.get("platform") == plat]
+        for r in published:
+            r.pop("cos_url", None)
+        return published
+
     @app.get("/api/desktop-update/{filename:path}")
     async def redirect_desktop_update_file(filename: str, redis_client=redis_dep):
         """桌面端下载安装包：按文件名重定向到 COS。"""
