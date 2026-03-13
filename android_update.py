@@ -1,0 +1,305 @@
+"""
+Android 应用自动更新：版本元数据与 APK 托管、API 路由。
+与桌面端（desktop_update）独立：单独 Redis 集合与 key，独立代码与 API。
+Redis：android_releases（集合，成员为版本号）、android_release:{version}（单条版本 JSON，含 cos_url/filename/sha512/size/published 等）。
+"""
+
+import json
+import re
+from datetime import datetime, timezone
+from typing import Any, Callable, Optional
+
+from fastapi import Depends, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import RedirectResponse
+
+ANDROID_COS_FOLDER = "flops-android"
+
+
+def _decode_str(raw: Any) -> str:
+    if raw is None:
+        return ""
+    if isinstance(raw, bytes):
+        return raw.decode("utf-8")
+    return str(raw)
+
+
+def require_admin(redis_client, user_id: str) -> None:
+    """仅 steven 可访问；否则 raise 403。"""
+    if not redis_client:
+        raise HTTPException(status_code=404, detail="User not found")
+    key = f"user:{user_id}"
+    if not redis_client.exists(key):
+        raise HTTPException(status_code=404, detail="User not found")
+    user = json.loads(redis_client.get(key))
+    if user.get("id") != "steven":
+        raise HTTPException(status_code=403, detail="Access denied. Admin only.")
+
+
+def _release_key(version: str) -> str:
+    return f"android_release:{version}"
+
+
+def _version_tuple(version: str) -> tuple:
+    """将 x.y.z 转为 (x,y,z) 便于比较，非数字部分视为 0。"""
+    parts = []
+    for s in (version or "").strip().split("."):
+        try:
+            parts.append(int(s))
+        except ValueError:
+            parts.append(0)
+    return tuple(parts) if parts else (0,)
+
+
+def parse_version_from_filename(filename: str) -> Optional[str]:
+    """从 APK 文件名解析版本号，支持常见命名如 app-release.apk、FlopsMobile-1.2.3.apk 等。"""
+    if not filename:
+        return None
+    match = re.search(r"([\d.]+)\.apk$", filename, re.IGNORECASE)
+    if match:
+        return match.group(1)
+    match = re.search(r"FlopsMobile[-_]?([\d.]+)", filename, re.IGNORECASE)
+    return match.group(1) if match else None
+
+
+def get_latest_release(redis_client) -> Optional[dict]:
+    """返回已发布版本中最新的一条（用于客户端检查更新）。无则返回 None。"""
+    if not redis_client:
+        return None
+    versions = []
+    for raw in redis_client.smembers("android_releases"):
+        version = _decode_str(raw).strip()
+        if not version:
+            continue
+        key = _release_key(version)
+        if not redis_client.exists(key):
+            continue
+        data = json.loads(redis_client.get(key))
+        if not data.get("published"):
+            continue
+        versions.append((version, data))
+    if not versions:
+        return None
+    version, data = max(versions, key=lambda t: _version_tuple(t[0]))
+    return {
+        "version": version,
+        "filename": data.get("filename") or f"FlopsMobile-{version}.apk",
+        "url": data.get("cos_url"),
+        "size": data.get("size") or 0,
+        "release_date": data.get("release_date") or data.get("uploaded_at") or "",
+    }
+
+
+def get_download_url(redis_client, filename: str) -> Optional[str]:
+    """根据 APK 文件名查找 COS 下载 URL。"""
+    if not redis_client or not filename or ".." in filename:
+        return None
+    for raw in redis_client.smembers("android_releases"):
+        version = _decode_str(raw).strip()
+        if not version:
+            continue
+        key = _release_key(version)
+        if not redis_client.exists(key):
+            continue
+        data = json.loads(redis_client.get(key))
+        if (data.get("filename") or "").strip() == filename.strip():
+            return data.get("cos_url")
+    return None
+
+
+async def upload_release(
+    redis_client,
+    file: UploadFile,
+    version: Optional[str],
+    file_to_url_fn,
+) -> dict:
+    """上传 APK 到 COS 并写入 Redis。版本默认未发布。"""
+    import asyncio
+    import base64
+    import hashlib
+    import logging
+
+    logger = logging.getLogger(__name__)
+    fname = (file.filename or "").strip()
+    if not fname.lower().endswith(".apk"):
+        raise HTTPException(status_code=400, detail="Only .apk file is accepted")
+    ver = (version or "").strip() or parse_version_from_filename(fname)
+    if not ver:
+        raise HTTPException(
+            status_code=400,
+            detail="version required or filename must contain version (e.g. x.y.z.apk)",
+        )
+
+    file_content = await file.read()
+    file_size = len(file_content)
+    sha512_digest = base64.b64encode(hashlib.sha512(file_content).digest()).decode("ascii")
+    await file.seek(0)
+    # COS 默认域名禁止直接分发 .apk/.ipa，存储为 .apk1 规避
+    cos_filename = fname[:-4] + ".apk1" if fname.lower().endswith(".apk") else fname
+
+    try:
+        cos_url = await asyncio.to_thread(
+            file_to_url_fn,
+            file,
+            folder_name=ANDROID_COS_FOLDER,
+            cos_filename=cos_filename,
+        )
+    except Exception as e:
+        logger.exception("android release upload to COS failed")
+        raise HTTPException(status_code=502, detail=f"Upload to COS failed: {e}") from e
+
+    now = datetime.now(timezone.utc).isoformat()
+    # Redis 中 filename 保持 .apk，供客户端本地保存为 .apk 以便系统安装器识别
+    release_data = {
+        "version": ver,
+        "cos_url": cos_url,
+        "filename": fname,
+        "release_date": now,
+        "uploaded_at": now,
+        "published": False,
+        "sha512": sha512_digest,
+        "size": file_size,
+    }
+    rkey = _release_key(ver)
+    redis_client.set(rkey, json.dumps(release_data))
+    redis_client.sadd("android_releases", ver)
+    return {
+        "message": "Uploaded",
+        "version": ver,
+        "cos_url": cos_url,
+        "published": False,
+    }
+
+
+def list_releases(redis_client) -> list:
+    """列出所有 Android 版本（含 published 标记），按版本号倒序。"""
+    if not redis_client:
+        return []
+    releases = []
+    for raw in redis_client.smembers("android_releases"):
+        version = _decode_str(raw).strip()
+        if not version:
+            continue
+        key = _release_key(version)
+        if not redis_client.exists(key):
+            continue
+        data = json.loads(redis_client.get(key))
+        data["published"] = data.get("published") is True
+        releases.append(data)
+    releases.sort(key=lambda r: _version_tuple(r.get("version") or ""), reverse=True)
+    return releases
+
+
+def set_release_published(redis_client, version: str, published: bool) -> dict:
+    """设置某版本的发布状态。"""
+    key = _release_key(version)
+    if not redis_client.exists(key):
+        raise HTTPException(status_code=404, detail="Release not found")
+    data = json.loads(redis_client.get(key))
+    data["published"] = bool(published)
+    redis_client.set(key, json.dumps(data))
+    return {"message": "Updated", "version": version, "published": data["published"]}
+
+
+def delete_release(redis_client, version: str) -> dict:
+    """删除某版本记录（Redis）。COS 文件不删。"""
+    key = _release_key(version)
+    if not redis_client.exists(key):
+        raise HTTPException(status_code=404, detail="Release not found")
+    redis_client.delete(key)
+    redis_client.srem("android_releases", version)
+    return {"message": "Deleted", "version": version}
+
+
+# -------------------- API 路由注册 --------------------
+
+
+def _get_redis_user(request: Request):
+    r = getattr(request.app.state, "redis_user", None)
+    if r is None:
+        raise HTTPException(status_code=503, detail="Service unavailable")
+    return r
+
+
+def register_android_update_routes(
+    app,
+    get_current_user_id: Callable,
+    file_to_url_fn: Callable,
+) -> None:
+    """在 FastAPI app 上注册 Android 更新相关路由。"""
+    redis_dep = Depends(_get_redis_user)
+
+    @app.get("/api/android-update/latest")
+    async def get_android_latest(redis_client=redis_dep):
+        """公开：返回当前已发布的最新版本信息（版本号、下载 URL、文件名、大小等），供客户端检查更新。"""
+        latest = get_latest_release(redis_client)
+        if not latest:
+            raise HTTPException(status_code=404, detail="No published Android release")
+        return latest
+
+    @app.get("/api/android-update/releases")
+    async def list_published_android_releases(redis_client=redis_dep):
+        """公开：列出所有已发布的 Android 版本（不含 cos_url，仅版本号/大小/日期等）。"""
+        all_releases = list_releases(redis_client)
+        published = [r for r in all_releases if r.get("published")]
+        for r in published:
+            r.pop("cos_url", None)
+        return published
+
+    @app.get("/api/android-update/{filename:path}")
+    async def redirect_android_apk(filename: str, redis_client=redis_dep):
+        """公开：按 APK 文件名重定向到 COS 下载。"""
+        if not filename.strip().lower().endswith(".apk"):
+            raise HTTPException(status_code=400, detail="Invalid filename")
+        url = get_download_url(redis_client, filename)
+        if not url:
+            raise HTTPException(status_code=404, detail="Not found")
+        return RedirectResponse(url=url, status_code=302)
+
+    @app.post("/api/admin/android-releases/upload")
+    async def upload_android_release(
+        file: UploadFile = File(...),
+        version: Optional[str] = Form(None),
+        user_id: str = Depends(get_current_user_id),
+        redis_client=redis_dep,
+    ):
+        """管理员上传 Android APK（仅 steven）。上传后默认未发布，需在后台发布。"""
+        require_admin(redis_client, user_id)
+        if not file.filename:
+            raise HTTPException(status_code=400, detail="File is required")
+        if not file.filename.lower().endswith(".apk"):
+            raise HTTPException(status_code=400, detail="Only .apk is accepted")
+        return await upload_release(redis_client, file, version, file_to_url_fn)
+
+    @app.get("/api/admin/android-releases")
+    async def list_android_releases_admin(
+        user_id: str = Depends(get_current_user_id),
+        redis_client=redis_dep,
+    ):
+        """管理员：列出所有 Android 版本。"""
+        require_admin(redis_client, user_id)
+        return list_releases(redis_client)
+
+    @app.patch("/api/admin/android-releases/{version}")
+    async def set_android_release_published(
+        version: str,
+        request: Request,
+        user_id: str = Depends(get_current_user_id),
+        redis_client=redis_dep,
+    ):
+        """管理员：设置某版本已发布/未发布。body: {"published": true|false}。"""
+        require_admin(redis_client, user_id)
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        return set_release_published(redis_client, version, body.get("published") is True)
+
+    @app.delete("/api/admin/android-releases/{version}")
+    async def delete_android_release(
+        version: str,
+        user_id: str = Depends(get_current_user_id),
+        redis_client=redis_dep,
+    ):
+        """管理员：删除某版本记录。"""
+        require_admin(redis_client, user_id)
+        return delete_release(redis_client, version)
