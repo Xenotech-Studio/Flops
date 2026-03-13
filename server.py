@@ -1450,6 +1450,10 @@ get_current_user_id = create_get_current_user_id_dependency(app)
 from desktop_update import register_desktop_update_routes
 register_desktop_update_routes(app, get_current_user_id, file_to_url)
 
+# Android 应用自动更新：独立集合与 API，见 android_update 模块
+from android_update import register_android_update_routes
+register_android_update_routes(app, get_current_user_id, file_to_url)
+
 
 # -------------------- 工具测试 API（Web 工具测试页） --------------------
 

@@ -15,12 +15,14 @@ export default function Admin() {
   const [conversations, setConversations] = useState([]);
   const [messages, setMessages] = useState([]);
   const [desktopReleases, setDesktopReleases] = useState([]);
+  const [androidReleases, setAndroidReleases] = useState([]);
   const [copyUploadConfigFeedback, setCopyUploadConfigFeedback] = useState('');
   const [loading, setLoading] = useState(true);
-  const [activeTab, setActiveTab] = useState('users'); // 'users', 'conversations', 'messages', 'desktop'
+  const [activeTab, setActiveTab] = useState('users'); // 'users', 'conversations', 'messages', 'desktop', 'android'
   const [modalOpen, setModalOpen] = useState(false);
   const [modalContent, setModalContent] = useState('');
   const [desktopDeletePending, setDesktopDeletePending] = useState(null); // { version, platform, platformLabel }
+  const [androidDeletePending, setAndroidDeletePending] = useState(null); // { version }
   
   // 筛选状态：{ 'users': { column: 'id', value: '' }, ... }
   const [filters, setFilters] = useState({
@@ -28,6 +30,7 @@ export default function Admin() {
     conversations: { column: '', value: '' },
     messages: { column: '', value: '' },
     desktop: { column: '', value: '' },
+    android: { column: '', value: '' },
   });
   // 筛选器展开状态
   const [filterExpanded, setFilterExpanded] = useState(false);
@@ -135,8 +138,21 @@ export default function Admin() {
     }
   }, [getAuthHeaders]);
 
-  // 一键复制上传配置（供粘贴到 FlopsDesktop/upload-config.json）
-  const handleCopyUploadConfig = useCallback(async () => {
+  // 加载 Android 版本列表
+  const loadAndroidReleases = useCallback(async () => {
+    try {
+      const res = await fetch(`${API_BASE}/admin/android-releases`, { headers: getAuthHeaders() });
+      if (res.ok) {
+        const data = await res.json();
+        setAndroidReleases(Array.isArray(data) ? data : []);
+      }
+    } catch (e) {
+      console.error('加载 Android 版本失败:', e);
+    }
+  }, [getAuthHeaders]);
+
+  // 一键复制上传配置（供粘贴到 FlopsDesktop 或 FlopsMobile 的 upload-config.json）
+  const handleCopyUploadConfig = useCallback(async (target) => {
     const serverUrl = window.location.origin;
     const accessToken = token || '';
     const content = JSON.stringify(
@@ -144,9 +160,10 @@ export default function Admin() {
       null,
       2,
     );
+    const label = target === 'android' ? 'FlopsMobile' : 'FlopsDesktop';
     try {
       await navigator.clipboard.writeText(content);
-      setCopyUploadConfigFeedback('已复制到剪贴板，请粘贴到 FlopsDesktop/upload-config.json');
+      setCopyUploadConfigFeedback(`已复制到剪贴板，请粘贴到 ${label}/upload-config.json`);
       setTimeout(() => setCopyUploadConfigFeedback(''), 3000);
     } catch (e) {
       setCopyUploadConfigFeedback('复制失败：' + (e.message || '无权限'));
@@ -192,6 +209,42 @@ export default function Admin() {
       console.error('删除桌面端版本失败:', e);
     }
   }, [getAuthHeaders, loadDesktopReleases]);
+
+  // 设置 Android 版本发布状态
+  const setAndroidReleasePublished = useCallback(async (version, published) => {
+    try {
+      const res = await fetch(`${API_BASE}/admin/android-releases/${encodeURIComponent(version)}`, {
+        method: 'PATCH',
+        headers: {
+          ...getAuthHeaders(),
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ published }),
+      });
+      if (res.ok) await loadAndroidReleases();
+    } catch (e) {
+      console.error('设置 Android 发布状态失败:', e);
+    }
+  }, [getAuthHeaders, loadAndroidReleases]);
+
+  // 删除 Android 某版本记录
+  const deleteAndroidRelease = useCallback(async (version) => {
+    try {
+      const res = await fetch(`${API_BASE}/admin/android-releases/${encodeURIComponent(version)}`, {
+        method: 'DELETE',
+        headers: getAuthHeaders(),
+      });
+      if (res.ok) {
+        await loadAndroidReleases();
+        setAndroidDeletePending(null);
+      } else {
+        const t = await res.text();
+        console.error('删除 Android 版本失败:', res.status, t);
+      }
+    } catch (e) {
+      console.error('删除 Android 版本失败:', e);
+    }
+  }, [getAuthHeaders, loadAndroidReleases]);
 
   // 按版本聚合：每行一个版本，含 win32/darwin 就绪情况
   const desktopReleasesByVersion = useMemo(() => {
@@ -324,11 +377,13 @@ export default function Admin() {
 
     if (activeTab === 'desktop') {
       loadDesktopReleases();
+    } else if (activeTab === 'android') {
+      loadAndroidReleases();
     } else {
       loadData(activeTab, filterColumn, filterValue);
     }
     updateSearchParams(activeTab, filterColumn, filterValue);
-  }, [activeTab, filters, user, loadDesktopReleases, loadData, updateSearchParams]);
+  }, [activeTab, filters, user, loadDesktopReleases, loadAndroidReleases, loadData, updateSearchParams]);
 
   const handleBackToHome = () => {
     navigate('/');
@@ -374,8 +429,9 @@ export default function Admin() {
   // 处理tab切换
   const handleTabChange = (tab) => {
     setActiveTab(tab);
+    const tabFilters = filters[tab];
     // 如果新tab没有筛选条件，折叠筛选器
-    if (!filters[tab].column && !filters[tab].value) {
+    if (!tabFilters || (!tabFilters.column && !tabFilters.value)) {
       setFilterExpanded(false);
     } else {
       setFilterExpanded(true);
@@ -385,7 +441,7 @@ export default function Admin() {
       ...prev,
       [tab]: new Set(),
     }));
-    updateSearchParams(tab, filters[tab].column, filters[tab].value);
+    updateSearchParams(tab, tabFilters ? tabFilters.column : '', tabFilters ? tabFilters.value : '');
   };
 
   // 处理查看对话内容
@@ -621,6 +677,12 @@ export default function Admin() {
         >
           桌面端版本 ({desktopReleasesByVersion.length})
         </button>
+        <button
+          className={`tab-button ${activeTab === 'android' ? 'active' : ''}`}
+          onClick={() => handleTabChange('android')}
+        >
+          Android 版本 ({androidReleases.length})
+        </button>
       </div>
 
       {/* 筛选UI */}
@@ -680,14 +742,14 @@ export default function Admin() {
               </div>
             )}
           </div>
-          {activeTab === 'desktop' && (
+          {(activeTab === 'desktop' || activeTab === 'android') && (
             <div className="filter-row-right">
               <button
                 type="button"
                 className="admin-filter-copy-config-btn"
-                onClick={handleCopyUploadConfig}
+                onClick={() => handleCopyUploadConfig(activeTab)}
                 disabled={!token}
-                title={token ? '复制为 FlopsDesktop/upload-config.json 内容' : '请先登录'}
+                title={token ? `复制为 ${activeTab === 'android' ? 'FlopsMobile' : 'FlopsDesktop'}/upload-config.json 内容` : '请先登录'}
               >
                 复制上传配置
               </button>
@@ -964,6 +1026,54 @@ export default function Admin() {
               </div>
             )}
 
+            {activeTab === 'android' && (
+              <div className="admin-android-releases">
+                <div className="flex-table-container">
+                  <div className="flex-table admin-desktop-releases-table admin-android-releases-table">
+                    <div className="flex-table-header">
+                      <div className="flex-table-cell flex-table-header-cell admin-desktop-col-version">版本</div>
+                      <div className="flex-table-cell flex-table-header-cell admin-android-col-filename">APK 文件名</div>
+                      <div className="flex-table-cell flex-table-header-cell admin-android-col-size">大小</div>
+                      <div className="flex-table-cell flex-table-header-cell admin-desktop-col-date">上传时间</div>
+                      <div className="flex-table-cell flex-table-header-cell admin-desktop-col-platform">状态 / 操作</div>
+                    </div>
+                    <div className="flex-table-body">
+                      {androidReleases.length === 0 ? (
+                        <div className="flex-table-row empty-row">
+                          <div className="flex-table-cell empty-cell" style={{ width: '100%' }}>暂无 Android 版本，请使用 yarn build android upload 上传</div>
+                        </div>
+                      ) : (
+                        androidReleases.map((r) => (
+                          <div key={r.version} className="flex-table-row">
+                            <div className="flex-table-cell admin-desktop-version-cell admin-desktop-col-version">{r.version}</div>
+                            <div className="flex-table-cell admin-android-col-filename">{r.filename || '—'}</div>
+                            <div className="flex-table-cell admin-android-col-size">
+                              {r.size != null ? (r.size >= 1024 * 1024 ? (r.size / (1024 * 1024)).toFixed(1) + ' MB' : (r.size / 1024).toFixed(1) + ' KB') : '—'}
+                            </div>
+                            <div className="flex-table-cell admin-desktop-col-date">{r.uploaded_at || r.release_date ? formatDate(r.uploaded_at || r.release_date) : '—'}</div>
+                            <div className={`flex-table-cell admin-desktop-platform-cell admin-desktop-col-platform ${r.published ? 'is-published' : 'is-uploaded'}`}>
+                              <span className="admin-desktop-platform-status-text">{r.published ? '已发布' : '已上传'}</span>
+                              <span className="admin-desktop-actions">
+                                {r.cos_url && (
+                                  <a href={r.cos_url} target="_blank" rel="noopener noreferrer" className="admin-desktop-icon-btn" title="下载 APK"><Download size={16} /></a>
+                                )}
+                                {r.published ? (
+                                  <button type="button" className="admin-desktop-icon-btn" onClick={() => setAndroidReleasePublished(r.version, false)} title="取消发布"><X size={16} /></button>
+                                ) : (
+                                  <button type="button" className="admin-desktop-icon-btn" onClick={() => setAndroidReleasePublished(r.version, true)} title="发布"><Check size={16} /></button>
+                                )}
+                                <button type="button" className="admin-desktop-icon-btn admin-desktop-icon-btn-danger" onClick={() => setAndroidDeletePending({ version: r.version })} title="删除"><Trash2 size={16} /></button>
+                              </span>
+                            </div>
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
+
             {activeTab === 'messages' && (
               <div className="flex-table-container">
                 <div className="flex-table">
@@ -1064,6 +1174,24 @@ export default function Admin() {
             <div className="modal-footer">
               <button type="button" className="modal-close-button-footer" onClick={() => setDesktopDeletePending(null)}>取消</button>
               <button type="button" className="admin-desktop-delete-confirm-btn" onClick={() => deleteDesktopRelease(desktopDeletePending.version, desktopDeletePending.platform)}>确定删除</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {androidDeletePending && (
+        <div className="modal-overlay" onClick={() => setAndroidDeletePending(null)}>
+          <div className="modal-content admin-desktop-delete-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <h2>确认删除</h2>
+              <button type="button" className="modal-close-button" onClick={() => setAndroidDeletePending(null)}>×</button>
+            </div>
+            <div className="modal-body">
+              <p>确定删除 Android 版本 <strong>{androidDeletePending.version}</strong> 的记录？删除后需重新上传 APK 才能再次发布。</p>
+            </div>
+            <div className="modal-footer">
+              <button type="button" className="modal-close-button-footer" onClick={() => setAndroidDeletePending(null)}>取消</button>
+              <button type="button" className="admin-desktop-delete-confirm-btn" onClick={() => deleteAndroidRelease(androidDeletePending.version)}>确定删除</button>
             </div>
           </div>
         </div>

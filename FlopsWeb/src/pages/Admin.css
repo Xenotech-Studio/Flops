@@ -161,6 +161,24 @@
   background: #b71c1c;
 }
 
+/* Android 版本表 */
+.admin-android-releases {
+  padding: 0.5rem 0;
+}
+
+.admin-android-releases-table .admin-android-col-filename {
+  width: 220px;
+  min-width: 220px;
+  max-width: 280px;
+  word-break: break-all;
+}
+
+.admin-android-releases-table .admin-android-col-size {
+  width: 80px;
+  min-width: 80px;
+  max-width: 100px;
+}
+
 .admin-copy-config-feedback {
   font-size: 0.85rem;
   color: #0a7b0a;

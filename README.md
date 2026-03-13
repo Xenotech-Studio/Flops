@@ -36,7 +36,7 @@ cd FlopsWeb && npm install && npm run dev
 
 #### 其他端
 
-- **移动端**：见 FlopsMobile 目录
+- **移动端**：见 [FlopsMobile](./FlopsMobile/README.md) 目录。**Android 打正式包（Release）前需配置 keystore**，详见该目录 README。
 - **桌面端**：见 FlopsDesktop 目录
 
 ### 微信助手
