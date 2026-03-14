@@ -1643,7 +1643,7 @@ async def get_tools_catalog(user_id: str = Depends(get_current_user_id)):
 TOOLS_TESTABLE = frozenset({
     "search_engine", "read_pages",
     "get_current_time", "get_weather", "get_lunar_calendar", "get_moon_phase",
-    "local_list_files", "local_read_file", "local_exec_command", "local_detect_run_summary", "local_cursor_agent", "local_cursor_agent_list_sessions",
+    "local_list_files", "local_read_file", "local_write_file", "local_edit_file", "local_exec_command", "local_detect_run_summary", "local_cursor_agent", "local_cursor_agent_list_sessions",
     "get_doc_tree", "delete_doc", "move_doc", "read_doc", "import_to_doc",
 })
 
@@ -2317,15 +2317,55 @@ LOCAL_EXECUTOR_TOOLS = [
         "type": "function",
         "function": {
             "name": "local_read_file",
-            "description": "读取本地文本文件内容，适合读取 README 或配置文件来分析如何运行项目。",
+            "description": "读取本地文本文件内容，适合读取 README 或配置文件来分析如何运行项目。支持 path 或 file_path（二选一）；大文件可用 offset/limit 分页续读。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "executor_id": {"type": "string", "description": "可选。目标执行端ID（device_id）。不填则使用当前会话绑定的设备。"},
                     "path": {"type": "string", "description": "文件路径（相对工作区根目录或绝对路径）"},
-                    "max_bytes": {"type": "integer", "description": "可选。最多读取字节数，默认200000"}
+                    "file_path": {"type": "string", "description": "与 path 同义，二选一即可"},
+                    "max_bytes": {"type": "integer", "description": "可选。最多读取字节数，默认200000"},
+                    "offset": {"type": "integer", "description": "可选。从第几行开始读（1-based），用于大文件分页续读"},
+                    "limit": {"type": "integer", "description": "可选。单次最多返回行数，用于控制单次读取长度"}
                 },
-                "required": ["path"]
+                "required": []
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "local_write_file",
+            "description": "在本地工作区创建或覆盖写入整个文件。路径用 path 或 file_path（二选一）；content 为要写入的完整内容。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "executor_id": {"type": "string", "description": "可选。目标执行端ID（device_id）。不填则使用当前会话绑定的设备。"},
+                    "path": {"type": "string", "description": "文件路径（相对工作区根目录或绝对路径）"},
+                    "file_path": {"type": "string", "description": "与 path 同义，二选一即可"},
+                    "content": {"type": "string", "description": "要写入的完整文件内容（整文件覆盖）"}
+                },
+                "required": ["content"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "local_edit_file",
+            "description": "对本地文件做精确替换：在文件中找到与 old_string/oldText 完全一致的一段文本，替换为 new_string/newText。用于小范围修改。路径用 path 或 file_path；old 与 new 可用 old_string/new_string 或 oldText/newText。new 可为空表示删除该段。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "executor_id": {"type": "string", "description": "可选。目标执行端ID（device_id）。不填则使用当前会话绑定的设备。"},
+                    "path": {"type": "string", "description": "文件路径（相对工作区根目录或绝对路径）"},
+                    "file_path": {"type": "string", "description": "与 path 同义，二选一即可"},
+                    "old_string": {"type": "string", "description": "要替换的精确原文（必须与文件内连续片段完全一致）"},
+                    "oldText": {"type": "string", "description": "与 old_string 同义，二选一即可"},
+                    "new_string": {"type": "string", "description": "替换后的内容，可为空表示删除该段"},
+                    "newText": {"type": "string", "description": "与 new_string 同义，二选一即可"}
+                },
+                "required": []
             }
         }
     },
@@ -2387,6 +2427,8 @@ LOCAL_TOOL_CAPABILITY_REQUIREMENTS = {
     "local_exec_command": ["executor.command.exec"],
     "local_list_files": ["executor.files.list"],
     "local_read_file": ["executor.files.read"],
+    "local_write_file": ["executor.files.write"],
+    "local_edit_file": ["executor.files.write"],
     "local_detect_run_summary": ["executor.project.run_summary"],
     "local_cursor_agent": ["executor.cursor.agent"],
     "local_cursor_agent_list_sessions": ["executor.cursor.agent"],
@@ -2398,6 +2440,8 @@ LOCAL_EXECUTOR_TOOLS_BY_DOMAIN = {
         "local_exec_command",
         "local_list_files",
         "local_read_file",
+        "local_write_file",
+        "local_edit_file",
         "local_detect_run_summary",
     ],
     "/tools/on_executor/coding": ["local_cursor_agent", "local_cursor_agent_list_sessions"],

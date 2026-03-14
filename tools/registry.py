@@ -69,8 +69,8 @@ PACKAGE_SYSTEM_PROMPTS = {
 - stop_doc_recording：**按停止键**。传入 start_doc_recording 返回的 doc_id，刚才「录」下的内容会保存。调用后你再说的话才恢复为普通聊天；对用户说「已保存」「需要修改吗」请放在调用 stop_doc_recording **之后**。
 - 正确顺序：start_doc_recording → **直接输出整篇文档的 Markdown** → stop_doc_recording → 再对用户总结或询问。""",
     "/tools/on_executor/basic": """## 执行端基础工具包（已打开）
-- local_list_files、local_read_file、local_exec_command、local_detect_run_summary 均在当前默认/指定执行端上执行；多台在线且未绑定时须在调用中传 executor_id。
-- 路径参数为相对 workspace_root 或绝对路径；不确定项目在何路径时可先用 local_list_files 在 workspace_root 下列一层再传。""",
+- local_list_files、local_read_file、local_write_file、local_edit_file、local_exec_command、local_detect_run_summary 均在当前默认/指定执行端上执行；多台在线且未绑定时须在调用中传 executor_id。
+- 路径参数为相对 workspace_root 或绝对路径；文件类工具支持 path 或 file_path（二选一）。local_read_file 支持 offset/limit 分页续读；local_edit_file 为精确替换（old_string→new_string，可空表示删除）。不确定项目在何路径时可先用 local_list_files 在 workspace_root 下列一层再传。""",
     "/tools/on_executor/coding": """## 执行端编程工具包（已打开）— Cursor 会话语义
 - **会话即线程**：local_cursor_agent 每次调用要么新开一轮 Cursor 会话，要么接着已有会话继续。返回结果中的 session_id 即该轮会话标识；下一轮若要在同一会话中追问，必须把该 session_id 作为 resume_session_id 传入。
 - **何时新开会话**：用户明确新话题（如「分析一下 Flops 项目」「新开一个，帮我看看 auth 模块」）、或没有可继续的上一轮 session_id 时，不传 resume_session_id。
