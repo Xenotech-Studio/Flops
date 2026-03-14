@@ -3674,7 +3674,27 @@ async def chat_stream(
                     tool_calls = None
                     final_choice = None
                     stream_finish_reason = None  # 流式最后一个 chunk 的 finish_reason，用于判断是否可跳过「检查工具」的非流式调用
-                    
+                    # 流式累积 tool_calls：按 index 合并 delta，避免末尾非流式二次请求
+                    accumulated_tool_calls = []  # list of {"id": "", "type": "function", "function": {"name": "", "arguments": ""}}
+
+                    # 将累积的 dict 列表转为下游期望的对象格式（.id, .type, .function.name, .function.arguments）
+                    def _streamed_tool_calls_to_objects(acc):
+                        out = []
+                        for d in acc:
+                            if not d.get("function"):
+                                continue
+                            name = (d["function"].get("name") or "").strip()
+                            args = (d["function"].get("arguments") or "").strip()
+                            if not name and not args:
+                                continue
+                            obj = type("ToolCall", (), {
+                                "id": d.get("id") or f"call_{uuid.uuid4().hex[:8]}",
+                                "type": d.get("type") or "function",
+                                "function": type("Fn", (), {"name": name, "arguments": args or "{}"})(),
+                            })()
+                            out.append(obj)
+                        return out if out else None
+
                     # 实时流式输出文本内容
                     chunk_count = 0
                     for chunk in stream_response:
@@ -3701,12 +3721,26 @@ async def chat_stream(
                                     yield data
                                     await asyncio.sleep(0)  # 让出控制权，确保立即发送
                                 
-                                # 检查是否有工具调用（在流式响应的最后几个chunk中）
+                                # 流式累积 tool_calls（OpenAI/LiteLLM：delta.tool_calls 每项可有 index, id, type, function.name, function.arguments 分片）
                                 if delta and hasattr(delta, 'tool_calls') and delta.tool_calls:
-                                    # 工具调用信息在流式响应中
-                                    logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 在流式响应中检测到工具调用增量")
-                                    # 如果检测到工具调用增量，立即标记，后续会处理完整的工具调用
-                                    # 这里不立即发送事件，因为工具调用的完整信息可能还在后续chunk中
+                                    for tc in delta.tool_calls:
+                                        idx = getattr(tc, 'index', len(accumulated_tool_calls))
+                                        while len(accumulated_tool_calls) <= idx:
+                                            accumulated_tool_calls.append({
+                                                "id": "",
+                                                "type": "function",
+                                                "function": {"name": "", "arguments": ""},
+                                            })
+                                        if getattr(tc, 'id', None):
+                                            accumulated_tool_calls[idx]["id"] = tc.id
+                                        if getattr(tc, 'type', None):
+                                            accumulated_tool_calls[idx]["type"] = tc.type
+                                        if hasattr(tc, 'function') and tc.function:
+                                            fn = tc.function
+                                            if getattr(fn, 'name', None):
+                                                accumulated_tool_calls[idx]["function"]["name"] = fn.name
+                                            if getattr(fn, 'arguments', None):
+                                                accumulated_tool_calls[idx]["function"]["arguments"] += fn.arguments
                         except Exception as e:
                             logger.warning(f"[{request_id}] {get_time_offset(request_start_time)} 流式处理chunk时出错: {e}")
                             continue
@@ -3714,17 +3748,20 @@ async def chat_stream(
                     step_duration = time.time() - step_start_time
                     logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 流式调用完成，耗时: {step_duration:.2f}秒，收到 {chunk_count} 个文本chunks")
                     
-                    # 流式响应结束后，从最后一个chunk或进行非流式调用以获取完整的工具调用信息
-                    # 因为流式响应可能不包含完整的工具调用信息
-                    if final_choice and hasattr(final_choice, 'message'):
+                    # 优先使用流式累积的 tool_calls，避免非流式二次请求
+                    if accumulated_tool_calls:
+                        tool_calls = _streamed_tool_calls_to_objects(accumulated_tool_calls)
+                        if tool_calls:
+                            logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 从流式累积获取到 {len(tool_calls)} 个工具调用，跳过非流式确认")
+                    # 否则退化为最后一个 chunk 的 message 或后续非流式调用
+                    if tool_calls is None and final_choice and hasattr(final_choice, 'message'):
                         message = final_choice.message
-                        # 检查是否有tool_calls
                         if hasattr(message, 'tool_calls') and message.tool_calls:
                             tool_calls = message.tool_calls
-                            logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 从流式响应中获取到 {len(tool_calls)} 个工具调用")
+                            logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 从流式响应最后 chunk 获取到 {len(tool_calls)} 个工具调用")
                         elif hasattr(message, 'function_call') and message.function_call:
                             tool_calls = [message.function_call]
-                            logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 从流式响应中获取到旧格式的工具调用")
+                            logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 从流式响应获取到旧格式的工具调用")
                     
                     # 如果流式响应中没有工具调用信息，且流式已明确 finish_reason='stop'，说明是纯文本结束，无需再发起非流式确认
                     if tool_calls is None and stream_finish_reason == "stop":
