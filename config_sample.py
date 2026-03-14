@@ -10,6 +10,9 @@ LITELLM_OPENROUTER_API_KEY = "sk-xxx"
 # Qwen 直连 DashScope API Key（可选，用于可选模型列表中的 Qwen Plus/Turbo/Max 直连）
 # DASHSCOPE_API_KEY = "sk-xxx"
 
+# BoundlessAI API Key（可选，用于可选模型列表中的 BoundlessAI 模型，见 docs/boundlessai-api.md）
+# BOUNDLESSAI_API_KEY = "sk-xxx"
+
 # FlowTaskServer 的 base URL（可选，默认 https://task.xenotech.studio）
 # FLOWTASK_SERVER_URL = "https://task.xenotech.studio"
 
