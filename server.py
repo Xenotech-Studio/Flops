@@ -1494,6 +1494,77 @@ async def test_tool(
     if tool_name not in TOOLS_TESTABLE:
         raise HTTPException(status_code=400, detail=f"Tool {tool_name} is not testable via this API")
 
+    # local_* 工具在注册表中 handler 为 None，走执行端任务队列并轮询结果
+    if tool_name.startswith("local_"):
+        if not redis_client_user:
+            raise HTTPException(status_code=503, detail="Redis not available for local executor")
+        requested_executor_id = (arguments.get("executor_id") or "").strip()
+        if not requested_executor_id:
+            raise HTTPException(status_code=400, detail="local tool test requires executor_id in arguments")
+        online_executors = _list_online_local_executors(user_id)
+        online_ids = [str(e.get("device_id") or "").strip() for e in online_executors if (e.get("device_id") or "").strip()]
+        if requested_executor_id not in online_ids:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Executor {requested_executor_id} not found or offline. Available: {online_ids}",
+            )
+        active_device_id = requested_executor_id
+        executor_key = f"local_executor:{user_id}:{active_device_id}"
+        if not redis_client_user or not redis_client_user.exists(executor_key):
+            raise HTTPException(status_code=400, detail=f"Executor {active_device_id} is offline")
+        try:
+            executor_data = json.loads(redis_client_user.get(executor_key))
+        except Exception:
+            executor_data = {}
+        executor_state = _executor_online_state(executor_data)
+        if not executor_state.get("online"):
+            raise HTTPException(status_code=400, detail=f"Executor {active_device_id} is offline")
+        required_caps = LOCAL_TOOL_CAPABILITY_REQUIREMENTS.get(tool_name) or []
+        executor_caps = executor_data.get("capabilities") if isinstance(executor_data, dict) else []
+        if not isinstance(executor_caps, list):
+            executor_caps = []
+        missing = [c for c in required_caps if c not in executor_caps]
+        if missing:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Executor {active_device_id} missing capabilities: {missing}",
+            )
+        task_id = uuid.uuid4().hex
+        now = datetime.now().isoformat()
+        task_key = f"local_task:{user_id}:{active_device_id}:{task_id}"
+        queue_key = f"local_task_queue:{user_id}:{active_device_id}"
+        task_data = {
+            "task_id": task_id,
+            "conversation_id": "tool-test",
+            "user_id": user_id,
+            "device_id": active_device_id,
+            "tool_name": tool_name,
+            "arguments": arguments,
+            "status": "pending",
+            "created_at": now,
+            "updated_at": now,
+        }
+        redis_client_user.set(task_key, json.dumps(task_data), ex=LOCAL_TASK_TTL_SECONDS)
+        redis_client_user.rpush(queue_key, task_id)
+        timeout_seconds = 300 if tool_name == "local_cursor_agent" else 75
+        poll_interval = 0.4
+        waited = 0.0
+        while waited < timeout_seconds:
+            if not redis_client_user.exists(task_key):
+                raise HTTPException(status_code=504, detail="Task lost (key expired or removed)")
+            latest = json.loads(redis_client_user.get(task_key))
+            status = latest.get("status")
+            if status == "completed":
+                return latest.get("result") or {"success": True}
+            if status == "failed":
+                return {"success": False, "error": latest.get("error") or "Local executor task failed"}
+            await asyncio.sleep(poll_interval)
+            waited += poll_interval
+        return {
+            "success": False,
+            "error": f"Local executor task timeout ({timeout_seconds}s): {tool_name}",
+        }
+
     handler = get_tool_handler(domain_path, tool_name)
     if not handler:
         raise HTTPException(status_code=404, detail=f"Tool {tool_name} not found in {domain_path}")

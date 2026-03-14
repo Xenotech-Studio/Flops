@@ -125,35 +125,58 @@ function validateSelection(catalog, selected) {
   return hasTool ? selected : null;
 }
 
-// ---------- 结果展示：Tab 切换 JSON 源码 / 友好显示 ----------
-function ToolTestResult({ toolName, result }) {
-  const [tab, setTab] = useState('nice');
+// ---------- 结果展示：仅渲染当前 tab 的内容体（供 ToolTestResultPanel 使用） ----------
+function ToolTestResultBody({ toolName, result, requestPayload, tab }) {
+  if (tab === 'request' && requestPayload != null) {
+    return <pre className="tool-test-result-raw">{JSON.stringify(requestPayload, null, 2)}</pre>;
+  }
   if (!result) return null;
+  if (tab === 'json') {
+    return <pre className="tool-test-result-raw">{JSON.stringify(result, null, 2)}</pre>;
+  }
+  return <ToolResultNiceView toolName={toolName} result={result} />;
+}
+
+// 整个右侧结果区域：无结果时占位提示，有结果时顶部 tab（调用JSON | 结果友好 | 结果JSON）+ 内容，默认选中结果（友好显示）
+function ToolTestResultPanel({ toolName, result, error, requestPayload }) {
+  const [tab, setTab] = useState('nice');
   return (
-    <div className="tool-test-result">
-      <h3>结果</h3>
-      <div className="tool-test-result-tabs">
-        <button
-          type="button"
-          className={tab === 'nice' ? 'active' : ''}
-          onClick={() => setTab('nice')}
-        >
-          友好显示
-        </button>
-        <button
-          type="button"
-          className={tab === 'json' ? 'active' : ''}
-          onClick={() => setTab('json')}
-        >
-          JSON 源码
-        </button>
-      </div>
-      {tab === 'json' ? (
-        <pre className="tool-test-result-raw">{JSON.stringify(result, null, 2)}</pre>
-      ) : (
-        <ToolResultNiceView toolName={toolName} result={result} />
+    <>
+      {error && <div className="tool-test-error">{error}</div>}
+      {!result && !error && (
+        <div className="tool-test-result-placeholder">运行工具以获取结果</div>
       )}
-    </div>
+      {result && (
+        <>
+          <div className="tool-test-result-tabs">
+            <button
+              type="button"
+              className={tab === 'request' ? 'active' : ''}
+              onClick={() => setTab('request')}
+            >
+              调用JSON
+            </button>
+            <button
+              type="button"
+              className={tab === 'nice' ? 'active' : ''}
+              onClick={() => setTab('nice')}
+            >
+              结果（友好显示）
+            </button>
+            <button
+              type="button"
+              className={tab === 'json' ? 'active' : ''}
+              onClick={() => setTab('json')}
+            >
+              结果（JSON）
+            </button>
+          </div>
+          <div className="tool-test-result-body">
+            <ToolTestResultBody toolName={toolName} result={result} requestPayload={requestPayload} tab={tab} />
+          </div>
+        </>
+      )}
+    </>
   );
 }
 
@@ -447,6 +470,7 @@ function ResizablePanelLayout({ leftWidth, onLeftWidthChange, minLeft = MIN_PARA
       </aside>
       <div
         className="tool-test-resize-handle tool-test-resize-handle-params"
+        style={{ left: `${leftWidth - 2}px` }}
         onMouseDown={handleStart}
         aria-label="拖拽调整参数栏宽度"
       />
@@ -658,6 +682,7 @@ export default function ToolTest() {
         </aside>
         <div
           className="tool-test-resize-handle tool-test-resize-handle-tree"
+          style={{ left: `${treeSidebarWidth - 2}px` }}
           onMouseDown={handleTreeResizeStart}
           aria-label="拖拽调整工具列宽度"
         />
@@ -729,6 +754,7 @@ function SearchTestPanel({ domainPath, toolName, getAuthHeaders, paramsSidebarWi
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState(null);
   const [error, setError] = useState(null);
+  const [lastRequest, setLastRequest] = useState(null);
   const saveTimeoutRef = useRef(null);
 
   useEffect(() => {
@@ -776,17 +802,19 @@ function SearchTestPanel({ domainPath, toolName, getAuthHeaders, paramsSidebarWi
     setError(null);
     setResult(null);
     setLoading(true);
+    const payload = { domain_path: domainPath, tool_name: toolName, arguments: args };
     try {
       const res = await fetch(`${API_BASE}/tools/test`, {
         method: 'POST',
         headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
-        body: JSON.stringify({ domain_path: domainPath, tool_name: toolName, arguments: args }),
+        body: JSON.stringify(payload),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         setError(data.detail || data.error || res.statusText);
         return;
       }
+      setLastRequest(payload);
       setResult(data);
     } catch (e) {
       setError(e.message || '请求失败');
@@ -797,12 +825,13 @@ function SearchTestPanel({ domainPath, toolName, getAuthHeaders, paramsSidebarWi
 
   return (
     <div className="tool-test-panel">
-      <h2>搜索 (search_engine)</h2>
       <ResizablePanelLayout
         leftWidth={paramsSidebarWidth ?? DEFAULT_PARAMS_WIDTH}
         onLeftWidthChange={onParamsResize}
         left={
-          <form onSubmit={handleSubmit} className="tool-test-form">
+          <>
+            <div className="tool-test-params-title">search_engine</div>
+            <form onSubmit={handleSubmit} className="tool-test-form">
             <label>
               <span>搜索词（每行一条，多条将并行搜索）</span>
               <textarea
@@ -853,13 +882,9 @@ function SearchTestPanel({ domainPath, toolName, getAuthHeaders, paramsSidebarWi
               {loading ? '执行中…' : '执行搜索'}
             </button>
           </form>
-        }
-        right={
-          <>
-            {error && <div className="tool-test-error">{error}</div>}
-            {result && <ToolTestResult toolName="search_engine" result={result} />}
           </>
         }
+        right={<ToolTestResultPanel toolName="search_engine" result={result} error={error} requestPayload={lastRequest} />}
       />
     </div>
   );
@@ -872,6 +897,7 @@ function ReadPagesTestPanel({ domainPath, toolName, getAuthHeaders, paramsSideba
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState(null);
   const [error, setError] = useState(null);
+  const [lastRequest, setLastRequest] = useState(null);
   const saveTimeoutRef = useRef(null);
 
   useEffect(() => {
@@ -900,17 +926,19 @@ function ReadPagesTestPanel({ domainPath, toolName, getAuthHeaders, paramsSideba
     setError(null);
     setResult(null);
     setLoading(true);
+    const payload = { domain_path: domainPath, tool_name: toolName, arguments: args };
     try {
       const res = await fetch(`${API_BASE}/tools/test`, {
         method: 'POST',
         headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
-        body: JSON.stringify({ domain_path: domainPath, tool_name: toolName, arguments: args }),
+        body: JSON.stringify(payload),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         setError(data.detail || data.error || res.statusText);
         return;
       }
+      setLastRequest(payload);
       setResult(data);
     } catch (e) {
       setError(e.message || '请求失败');
@@ -921,9 +949,9 @@ function ReadPagesTestPanel({ domainPath, toolName, getAuthHeaders, paramsSideba
 
   return (
     <div className="tool-test-panel">
-      <h2>页面阅读总结 (read_pages)</h2>
       <div className="tool-test-panel-layout">
         <aside className="tool-test-panel-params">
+          <div className="tool-test-params-title">read_pages</div>
           <form onSubmit={handleSubmit} className="tool-test-form">
             <label>
               <span>URL 列表（每行一个）</span>
@@ -949,8 +977,7 @@ function ReadPagesTestPanel({ domainPath, toolName, getAuthHeaders, paramsSideba
           </form>
         </aside>
         <div className="tool-test-panel-result">
-          {error && <div className="tool-test-error">{error}</div>}
-          {result && <ToolTestResult toolName="read_pages" result={result} />}
+          <ToolTestResultPanel toolName="read_pages" result={result} error={error} requestPayload={lastRequest} />
         </div>
       </div>
     </div>
@@ -962,6 +989,7 @@ function FlowDocTestPanel({ domainPath, toolName, getAuthHeaders, paramsSidebarW
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState(null);
   const [error, setError] = useState(null);
+  const [lastRequest, setLastRequest] = useState(null);
   const [rootId, setRootId] = useState(stored.rootId ?? '');
   const [itemIdsText, setItemIdsText] = useState(stored.itemIdsText ?? '');
   const [itemId, setItemId] = useState(stored.itemId ?? '');
@@ -979,17 +1007,19 @@ function FlowDocTestPanel({ domainPath, toolName, getAuthHeaders, paramsSidebarW
     setError(null);
     setResult(null);
     setLoading(true);
+    const payload = { domain_path: domainPath, tool_name: toolName, arguments: args };
     try {
       const res = await fetch(`${API_BASE}/tools/test`, {
         method: 'POST',
         headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
-        body: JSON.stringify({ domain_path: domainPath, tool_name: toolName, arguments: args }),
+        body: JSON.stringify(payload),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         setError(data.detail || data.error || res.statusText);
         return;
       }
+      setLastRequest(payload);
       setResult(data);
     } catch (e) {
       setError(e.message || '请求失败');
@@ -1041,12 +1071,13 @@ function FlowDocTestPanel({ domainPath, toolName, getAuthHeaders, paramsSidebarW
 
   return (
     <div className="tool-test-panel">
-      <h2>FlowDoc：{toolName}</h2>
       <ResizablePanelLayout
         leftWidth={paramsSidebarWidth ?? DEFAULT_PARAMS_WIDTH}
         onLeftWidthChange={onParamsResize}
         left={
-          <form onSubmit={handleSubmit} className="tool-test-form">
+          <>
+            <div className="tool-test-params-title">FlowDoc：{toolName}</div>
+            <form onSubmit={handleSubmit} className="tool-test-form">
             {toolName === 'get_doc_tree' && (
               <label><span>root_id（可选，只返回该节点为根的子树）</span><input type="text" value={rootId} onChange={(e) => setRootId(e.target.value)} placeholder="不填则返回完整树" /></label>
             )}
@@ -1070,13 +1101,9 @@ function FlowDocTestPanel({ domainPath, toolName, getAuthHeaders, paramsSidebarW
             )}
             <button type="submit" disabled={loading}>{loading ? '执行中…' : '执行'}</button>
           </form>
-        }
-        right={
-          <>
-            {error && <div className="tool-test-error">{error}</div>}
-            {result && <ToolTestResult toolName={toolName} result={result} />}
           </>
         }
+        right={<ToolTestResultPanel toolName={toolName} result={result} error={error} requestPayload={lastRequest} />}
       />
     </div>
   );
@@ -1135,7 +1162,7 @@ function ExecutorTestWrap({ selected, getAuthHeaders, paramsSidebarWidth, onPara
   if (online.length === 0) {
     return (
       <div className="tool-test-panel tool-test-no-executor">
-        <h2>执行端工具：{selected.tool_name}</h2>
+        <div className="tool-test-params-title">执行端：{selected.tool_name}</div>
         <div className="tool-test-no-executor-msg">没有执行端在线</div>
         <p className="tool-test-no-executor-hint">请先启动本地执行端并完成注册与心跳后再测试。</p>
       </div>
@@ -1146,8 +1173,8 @@ function ExecutorTestWrap({ selected, getAuthHeaders, paramsSidebarWidth, onPara
 
   return (
     <div className="tool-test-panel">
-      <h2>执行端工具：{selected.tool_name}</h2>
       <ExecutorToolTestPanel
+        key={selected.tool_name}
         domainPath={selected.domain_path}
         toolName={selected.tool_name}
         getAuthHeaders={getAuthHeaders}
@@ -1166,6 +1193,7 @@ function GeneralAstroTestPanel({ domainPath, toolName, getAuthHeaders, paramsSid
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState(null);
   const [error, setError] = useState(null);
+  const [lastRequest, setLastRequest] = useState(null);
 
   const [year, setYear] = useState(stored.year ?? new Date().getFullYear());
   const [month, setMonth] = useState(stored.month ?? new Date().getMonth() + 1);
@@ -1185,17 +1213,19 @@ function GeneralAstroTestPanel({ domainPath, toolName, getAuthHeaders, paramsSid
     setError(null);
     setResult(null);
     setLoading(true);
+    const payload = { domain_path: domainPath, tool_name: toolName, arguments: args };
     try {
       const res = await fetch(`${API_BASE}/tools/test`, {
         method: 'POST',
         headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
-        body: JSON.stringify({ domain_path: domainPath, tool_name: toolName, arguments: args }),
+        body: JSON.stringify(payload),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         setError(data.detail || data.error || res.statusText);
         return;
       }
+      setLastRequest(payload);
       setResult(data);
     } catch (e) {
       setError(e.message || '请求失败');
@@ -1229,12 +1259,13 @@ function GeneralAstroTestPanel({ domainPath, toolName, getAuthHeaders, paramsSid
 
   return (
     <div className="tool-test-panel">
-      <h2>{toolName}</h2>
       <ResizablePanelLayout
         leftWidth={paramsSidebarWidth ?? DEFAULT_PARAMS_WIDTH}
         onLeftWidthChange={onParamsResize}
         left={
-          <form onSubmit={handleSubmit} className="tool-test-form">
+          <>
+            <div className="tool-test-params-title">{toolName}</div>
+            <form onSubmit={handleSubmit} className="tool-test-form">
             {toolName === 'get_current_time' && (
               <p className="tool-test-form-hint">无需参数，直接获取当前服务器时间。</p>
             )}
@@ -1261,13 +1292,9 @@ function GeneralAstroTestPanel({ domainPath, toolName, getAuthHeaders, paramsSid
             )}
             <button type="submit" disabled={loading}>{loading ? '执行中…' : '执行'}</button>
           </form>
-        }
-        right={
-          <>
-            {error && <div className="tool-test-error">{error}</div>}
-            {result && <ToolTestResult toolName={toolName} result={result} />}
           </>
         }
+        right={<ToolTestResultPanel toolName={toolName} result={result} error={error} requestPayload={lastRequest} />}
       />
     </div>
   );
@@ -1278,6 +1305,7 @@ function ExecutorToolTestPanel({ domainPath, toolName, getAuthHeaders, executorI
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState(null);
   const [error, setError] = useState(null);
+  const [lastRequest, setLastRequest] = useState(null);
 
   const [path, setPath] = useState(stored.path ?? '.');
   const [maxDepth, setMaxDepth] = useState(stored.maxDepth !== undefined ? stored.maxDepth : 2);
@@ -1296,17 +1324,19 @@ function ExecutorToolTestPanel({ domainPath, toolName, getAuthHeaders, executorI
     setError(null);
     setResult(null);
     setLoading(true);
+    const payload = { domain_path: domainPath, tool_name: toolName, arguments: fullArgs };
     try {
       const res = await fetch(`${API_BASE}/tools/test`, {
         method: 'POST',
         headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
-        body: JSON.stringify({ domain_path: domainPath, tool_name: toolName, arguments: fullArgs }),
+        body: JSON.stringify(payload),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         setError(data.detail || data.error || res.statusText);
         return;
       }
+      setLastRequest(payload);
       setResult(data);
     } catch (e) {
       setError(e.message || '请求失败');
@@ -1344,6 +1374,7 @@ function ExecutorToolTestPanel({ domainPath, toolName, getAuthHeaders, executorI
 
   const leftContent = (
     <>
+      <div className="tool-test-params-title">执行端：{toolName}</div>
       {onlineDevices?.length > 0 && onSelectExecutor && (
         <div className="tool-test-executor-select">
           <label>
@@ -1397,12 +1428,7 @@ function ExecutorToolTestPanel({ domainPath, toolName, getAuthHeaders, executorI
       leftWidth={paramsSidebarWidth ?? DEFAULT_PARAMS_WIDTH}
       onLeftWidthChange={onParamsResize}
       left={leftContent}
-      right={
-        <>
-          {error && <div className="tool-test-error">{error}</div>}
-          {result && <ToolTestResult toolName={toolName} result={result} />}
-        </>
-      }
+      right={<ToolTestResultPanel toolName={toolName} result={result} error={error} requestPayload={lastRequest} />}
     />
   );
 }
