@@ -4124,81 +4124,34 @@ async def chat_stream(
                             continue
                         break
                     
-                    # 如果流式响应中没有工具调用信息且无明确 stop，进行一次非流式调用以获取完整信息
-                    # 注意：这可能会重复调用API，但为了获取完整的工具调用信息是必要的
-                    # 如果流式响应已经包含了工具调用信息，则跳过这一步
+                    # 流式未返回工具调用且非 stop 时，按纯文本结束处理，不再发起非流式确认
                     if tool_calls is None:
-                        logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 流式响应中未检测到工具调用，进行非流式调用以确认")
-                        # 非流式调用确认是否有 tool_calls，先发 checking_tools 让前端显示「检查工具调用」状态
-                        yield f"data: {json.dumps({'type': 'checking_tools'})}\n\n"
-                        await asyncio.sleep(0.05)
-                        check_start_time = time.time()
-                        # 将阻塞的同步调用移到后台线程，避免阻塞事件循环
-                        _write_llm_request_log(
-                            tag=f"chat_{request_id}_step{step + 1}_check_tools",
-                            payload={
-                                "kind": "chat_check_tools",
-                                "request_id": request_id,
-                                "conversation_id": conversation_id,
-                                "user_id": user_id,
-                                "step": step + 1,
-                                "model": model_for_user,
-                                "messages": call_messages,
-                                "tools": available_tools,
-                                "stream": False,
-                            },
-                        )
-                        _lm_model, _lm_kw = _get_litellm_model_and_kwargs(model_for_user)
-                        check_response = await asyncio.to_thread(
-                            litellm.completion,
-                            model=_lm_model,
-                            messages=call_messages,
-                            tools=available_tools,  # 使用动态构建的工具列表
-                            stream=False,
-                            **_lm_kw,
-                        )
-                        check_duration = time.time() - check_start_time
-                        choice = check_response.choices[0]
-                        message = choice.message
-                        
-                        # 检查是否有tool_calls
-                        if hasattr(message, 'tool_calls') and message.tool_calls:
-                            tool_calls = message.tool_calls
-                            logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 非流式调用返回了 {len(tool_calls)} 个工具调用，耗时: {check_duration:.2f}秒")
-                            # 如果流式输出中没有内容，但非流式调用有内容，使用非流式的内容
-                            if not tool_message_content and hasattr(message, 'content') and message.content:
-                                tool_message_content = message.content
-                        elif hasattr(message, 'function_call') and message.function_call:
-                            tool_calls = [message.function_call]
-                            logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 非流式调用返回了旧格式的工具调用，耗时: {check_duration:.2f}秒")
-                        else:
-                            logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 非流式调用确认：LLM返回了普通文本响应，耗时: {check_duration:.2f}秒")
-                            assistant_message = tool_message_content or (message.content if getattr(message, "content", None) else "")
-                            # 若存在未闭合任务（如文档录制未 stop），不结束，继续 agent 循环
-                            has_unclosed = False
+                        logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 流式未检测到工具调用，按纯文本响应结束")
+                        assistant_message = tool_message_content or ""
+                        has_unclosed = False
+                        try:
+                            c = json.loads(redis_client_user.get(key))
+                            has_unclosed = bool(c.get("open_flowdoc_doc_id"))
+                        except Exception:
+                            pass
+                        if has_unclosed:
+                            logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 存在未闭合任务（如文档录制），不结束，继续 agent 循环")
+                            assistant_msg = {"role": "assistant", "content": assistant_message or ""}
+                            llm_messages.append(assistant_msg)
                             try:
-                                c = json.loads(redis_client_user.get(key))
-                                has_unclosed = bool(c.get("open_flowdoc_doc_id"))
-                            except Exception:
-                                pass
-                            if has_unclosed:
-                                logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 存在未闭合任务（如文档录制），不结束，继续 agent 循环")
-                                assistant_msg = {"role": "assistant", "content": assistant_message or ""}
-                                llm_messages.append(assistant_msg)
-                                try:
-                                    conversation = json.loads(redis_client_user.get(key))
-                                    conversation["messages"] = llm_messages
-                                    conversation["updated_at"] = datetime.now().isoformat()
-                                    redis_client_user.set(key, json.dumps(conversation))
-                                except Exception as e:
-                                    logger.error(f"[{request_id}] {get_time_offset(request_start_time)} 保存步骤到 Redis 失败: {e}")
-                                    redis_client_user.set(key, json.dumps({"messages": llm_messages}))
-                                yield f"data: {json.dumps({'type': 'step_complete'})}\n\n"
-                                await asyncio.sleep(0)
-                                yield f"data: {json.dumps({'type': 'thinking'})}\n\n"
-                                await asyncio.sleep(0)
-                                continue
-                            break
+                                conversation = json.loads(redis_client_user.get(key))
+                                conversation["messages"] = llm_messages
+                                conversation["updated_at"] = datetime.now().isoformat()
+                                redis_client_user.set(key, json.dumps(conversation))
+                            except Exception as e:
+                                logger.error(f"[{request_id}] {get_time_offset(request_start_time)} 保存步骤到 Redis 失败: {e}")
+                                redis_client_user.set(key, json.dumps({"messages": llm_messages}))
+                            yield f"data: {json.dumps({'type': 'step_complete'})}\n\n"
+                            await asyncio.sleep(0)
+                            yield f"data: {json.dumps({'type': 'thinking'})}\n\n"
+                            await asyncio.sleep(0)
+                            continue
+                        break
                     
                     # 如果LLM返回了tool_calls，执行工具并继续循环
                     if tool_calls:
