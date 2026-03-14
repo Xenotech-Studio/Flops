@@ -1643,7 +1643,7 @@ async def get_tools_catalog(user_id: str = Depends(get_current_user_id)):
 TOOLS_TESTABLE = frozenset({
     "search_engine", "read_pages",
     "get_current_time", "get_weather", "get_lunar_calendar", "get_moon_phase",
-    "local_list_files", "local_read_file", "local_exec_command", "local_detect_run_summary", "local_cursor_agent",
+    "local_list_files", "local_read_file", "local_exec_command", "local_detect_run_summary", "local_cursor_agent", "local_cursor_agent_list_sessions",
     "get_doc_tree", "delete_doc", "move_doc", "read_doc", "import_to_doc",
 })
 
@@ -2348,18 +2348,35 @@ LOCAL_EXECUTOR_TOOLS = [
         "type": "function",
         "function": {
             "name": "local_cursor_agent",
-            "description": "在本地执行端上运行 Cursor CLI Agent，完成代码级/项目级任务。适用场景：项目或代码深度分析、架构/工作原理梳理、多文件关联理解、生成结构化技术报告、修 bug、按说明改代码等。应优先用本工具完成上述复杂任务，而非仅用 local_read_file 读少量文件后自行归纳。仅当执行端上报 executor.cursor.agent 时可用。cwd 必须为相对 workspace_root 的路径（如 FlowSeries/Flops），勿传绝对路径；不确定项目路径时先用 local_list_files 确认再调用。",
+            "description": "在本地执行端上运行 Cursor CLI Agent，完成代码级/项目级任务。支持多轮：不传 resume_session_id 表示新开一轮对话；传上一轮返回的 session_id 表示接着该会话继续。适用场景：项目或代码深度分析、架构/工作原理梳理、多文件关联理解、生成结构化技术报告、修 bug、按说明改代码等。仅当执行端上报 executor.cursor.agent 时可用。cwd 必须为相对 workspace_root 的路径（如 FlowSeries/Flops）；不确定项目路径时先用 local_list_files 确认。返回中含 session_id，下一轮继续时传入 resume_session_id。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "executor_id": {"type": "string", "description": "可选。目标执行端ID（device_id）。不填则使用当前会话绑定的设备。"},
-                    "prompt": {"type": "string", "description": "发给 Cursor Agent 的任务描述，例如：Fix the bug in src/utils.py that causes None when input is empty."},
-                    "cwd": {"type": "string", "description": "可选。工作目录，必须为相对 workspace_root 的相对路径（如 FlowSeries/Flops）。online_executors 中有 workspace_root；若用户只说项目名（如 Flops），先用 local_list_files 在 workspace_root 下查找实际子路径再传此参数，勿猜测绝对路径。"},
-                    "stream_idle_timeout_seconds": {"type": "integer", "description": "可选。流式输出时，若连续超过该秒数无新 chunk 则结束，默认 180（长报告可能段落间隔较长）。"},
-                    "timeout_seconds": {"type": "integer", "description": "可选。总时长上限秒数，0 表示不限制，默认 0。结束以 stream_idle_timeout_seconds 为主。"},
-                    "model": {"type": "string", "description": "可选。Cursor 使用的模型，如 auto（自动选模型）、claude-4、gpt-5 等。不填则用 Cursor 默认；建议填 auto。"}
+                    "prompt": {"type": "string", "description": "发给 Cursor Agent 的任务描述或追问内容。"},
+                    "cwd": {"type": "string", "description": "可选。工作目录，必须为相对 workspace_root 的相对路径（如 FlowSeries/Flops）。"},
+                    "resume_session_id": {"type": "string", "description": "可选。上一轮 local_cursor_agent 返回的 session_id。传入则在该 Cursor 会话中继续对话；不传则新开一轮会话。用户说「继续」「接着改」「在刚才那个对话里」时应传此参数。"},
+                    "stream_idle_timeout_seconds": {"type": "integer", "description": "可选。流式输出时，若连续超过该秒数无新 chunk 则结束，默认 180。"},
+                    "timeout_seconds": {"type": "integer", "description": "可选。总时长上限秒数，0 表示不限制，默认 0。"},
+                    "model": {"type": "string", "description": "可选。Cursor 使用的模型，如 auto、claude-4、gpt-5 等。不填则用 Cursor 默认。"}
                 },
                 "required": ["prompt"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "local_cursor_agent_list_sessions",
+            "description": "列出本执行端上、指定项目目录下已进行过的 Cursor 会话（含 session_id、首条 prompt 摘要、创建时间）。用于用户说「找一下之前讨论过 xxx 的那次」「上次改 Flops 的那个会话」时：先调本工具按 cwd 列出会话，根据 prompt_preview 或时间帮用户定位，再对选中的 session_id 调用 local_cursor_agent(..., resume_session_id=该 id) 继续。仅当执行端上报 executor.cursor.agent 时可用。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "executor_id": {"type": "string", "description": "可选。目标执行端ID。不填则使用当前会话绑定的设备。"},
+                    "cwd": {"type": "string", "description": "可选。工作目录（相对 workspace_root），如 FlowSeries/Flops。不填则列出工作区根目录下的会话。"},
+                    "limit": {"type": "integer", "description": "可选。最多返回条数，默认 20，最大 100。"}
+                },
+                "required": []
             }
         }
     },
@@ -2372,6 +2389,7 @@ LOCAL_TOOL_CAPABILITY_REQUIREMENTS = {
     "local_read_file": ["executor.files.read"],
     "local_detect_run_summary": ["executor.project.run_summary"],
     "local_cursor_agent": ["executor.cursor.agent"],
+    "local_cursor_agent_list_sessions": ["executor.cursor.agent"],
 }
 
 # 本地工具按「执行端工具包」归属，agent 打开对应包且执行端在线时才会加入 available_tools
@@ -2382,7 +2400,7 @@ LOCAL_EXECUTOR_TOOLS_BY_DOMAIN = {
         "local_read_file",
         "local_detect_run_summary",
     ],
-    "/tools/on_executor/coding": ["local_cursor_agent"],
+    "/tools/on_executor/coding": ["local_cursor_agent", "local_cursor_agent_list_sessions"],
 }
 
 # 初始化工具注册表（须在 LOCAL_EXECUTOR_TOOLS_BY_DOMAIN / LOCAL_EXECUTOR_TOOLS 定义之后）
