@@ -3636,6 +3636,7 @@ async def chat_stream(
         
         if not regenerate:
             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 用户消息: {message[:100]}{'...' if len(message) > 100 else ''}")
+            logger.info(f"[{request_id}] {get_time_offset(request_start_time)} [用户消息全文]\n{message}")
         
         # 获取对话
         key = f"conversation:{user_id}:{conversation_id}"
@@ -3695,6 +3696,9 @@ async def chat_stream(
             # 根据截断后的历史重放 open/close 工具包，使 opened_tool_packages 与历史一致
             conversation["opened_tool_packages"] = _replay_opened_tool_packages_from_messages(messages)
             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 重放后 opened_tool_packages: {conversation['opened_tool_packages']}")
+            if messages and messages[-1].get("role") == "user":
+                _last_user_content = _extract_text_from_message_content(messages[-1].get("content") or "")
+                logger.info(f"[{request_id}] {get_time_offset(request_start_time)} [用户消息全文-重新生成]\n{_last_user_content}")
             conversation["updated_at"] = datetime.now().isoformat()
             redis_client_user.set(key, json.dumps(conversation))
         else:
@@ -3914,6 +3918,7 @@ async def chat_stream(
                         },
                     )
                     _lm_model, _lm_kw = _get_litellm_model_and_kwargs(model_for_user)
+                    logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 请求 LLM completion stream=True（供应商将收到 stream: true 参数）")
                     stream_response = litellm.completion(
                         model=_lm_model,
                         messages=call_messages,
@@ -3969,6 +3974,10 @@ async def chat_stream(
                                     content_chunk = delta.content
                                     tool_message_content += content_chunk
                                     chunk_count += 1
+                                    if chunk_count == 1:
+                                        logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 收到首个流式文本 chunk（确认为流式响应）")
+                                    _chunk_for_log = (content_chunk or "").replace("\r", "\\r").replace("\n", "\\n")
+                                    logger.info(f"[{request_id}] {get_time_offset(request_start_time)} [TEXT流式] {_chunk_for_log}")
                                     # 立即发送到前端
                                     data = f"data: {json.dumps({'content': content_chunk, 'done': False})}\n\n"
                                     yield data
@@ -3994,6 +4003,13 @@ async def chat_stream(
                                                 accumulated_tool_calls[idx]["function"]["name"] = fn.name
                                             if getattr(fn, 'arguments', None):
                                                 accumulated_tool_calls[idx]["function"]["arguments"] += fn.arguments
+                                        # 工具调用增量日志：每次收到 delta 打一条（name/arguments 片段，避免过长）
+                                        _tc_name = getattr(tc.function, "name", None) if hasattr(tc, "function") and tc.function else None
+                                        _tc_args_chunk = getattr(tc.function, "arguments", None) if hasattr(tc, "function") and tc.function else None
+                                        _args_preview = (str(_tc_args_chunk) or "")[:80].replace("\r", "\\r").replace("\n", "\\n")
+                                        logger.info(
+                                            f"[{request_id}] {get_time_offset(request_start_time)} [FUNC流式] index={idx} name={_tc_name or ''} args_chunk={_args_preview}{'...' if len(str(_tc_args_chunk or '')) > 80 else ''}"
+                                        )
                         except Exception as e:
                             logger.warning(f"[{request_id}] {get_time_offset(request_start_time)} 流式处理chunk时出错: {e}")
                             continue
@@ -4162,6 +4178,7 @@ async def chat_stream(
                         if tool_calls_dict:
                             assistant_msg["tool_calls"] = tool_calls_dict
                             llm_messages.append(assistant_msg)
+                            logger.info(f"[{request_id}] {get_time_offset(request_start_time)} [工具调用JSON]\n{json.dumps(tool_calls_dict, ensure_ascii=False, indent=2)}")
                         
                         # 执行每个tool_call
                         for i, tc in enumerate(tool_calls):
@@ -4522,6 +4539,37 @@ async def chat_stream(
                 logger.error(f"[{request_id}] {get_time_offset(request_start_time)} ========== 发生错误 ==========")
                 logger.error(f"[{request_id}] {get_time_offset(request_start_time)} 错误类型: {type(e).__name__}")
                 logger.error(f"[{request_id}] {get_time_offset(request_start_time)} 错误信息: {error_str}")
+                # 尝试记录异常上的供应商/状态码/原始响应（LiteLLM 异常常有 status_code, llm_provider, response 等）
+                # 注：llm_provider 多为 'openai'，因我们所有供应商都按 OpenAI 兼容格式接入，并非真实调用 OpenAI 官方 API
+                _status = getattr(e, "status_code", None)
+                _provider = getattr(e, "llm_provider", None)
+                _msg_attr = getattr(e, "message", None)
+                _body = getattr(e, "body", None)
+                _response = getattr(e, "response", None)
+                logger.error(
+                    f"[{request_id}] {get_time_offset(request_start_time)} 异常属性: status_code={_status!r} llm_provider={_provider!r} message_attr={_msg_attr!r} body={_body!r} response={type(_response).__name__ if _response is not None else None}"
+                )
+                if _body is not None:
+                    logger.error(f"[{request_id}] {get_time_offset(request_start_time)} 供应商响应 body 原文: {_body!r}")
+                if _response is not None:
+                    _resp_text = (
+                        getattr(_response, "text", None)
+                        or getattr(_response, "content", None)
+                        or getattr(_response, "body", None)
+                    )
+                    if _resp_text is None and callable(getattr(_response, "read", None)):
+                        try:
+                            _resp_text = _response.read()
+                        except Exception:
+                            pass
+                    if _resp_text is not None and not isinstance(_resp_text, str):
+                        _resp_text = _resp_text.decode("utf-8", errors="replace") if isinstance(_resp_text, bytes) else str(_resp_text)
+                    if _resp_text:
+                        logger.error(f"[{request_id}] {get_time_offset(request_start_time)} 供应商 response 原文: {_resp_text!r}")
+                    else:
+                        _resp_type = type(_response).__name__
+                        _resp_status = getattr(_response, "status_code", getattr(_response, "status", None))
+                        logger.error(f"[{request_id}] {get_time_offset(request_start_time)} 供应商 response 无正文或为空 (type={_resp_type} status={_resp_status})")
                 logger.error(f"[{request_id}] {get_time_offset(request_start_time)} 错误堆栈:")
                 traceback.print_exc()
                 
@@ -4530,8 +4578,8 @@ async def chat_stream(
                     error_msg = "API Key 认证失败。请检查 config.py 中当前模型对应 Key（OpenRouter / MINIMAX_API_KEY / DASHSCOPE_API_KEY）是否正确。"
                     logger.error(f"[{request_id}] {get_time_offset(request_start_time)} API Key 认证失败")
                 elif "500" in error_str or "Internal Server Error" in error_str:
-                    error_msg = "OpenRouter 服务器暂时不可用，请稍后重试。"
-                    logger.error(f"[{request_id}] {get_time_offset(request_start_time)} OpenRouter 服务器错误")
+                    error_msg = "当前模型供应商服务器暂时不可用，请稍后重试。"
+                    logger.error(f"[{request_id}] {get_time_offset(request_start_time)} 供应商 500 错误")
                 elif "rate limit" in error_str.lower() or "429" in error_str:
                     error_msg = "API 调用频率过高，请稍后重试。"
                     logger.warning(f"[{request_id}] {get_time_offset(request_start_time)} API 调用频率限制")
