@@ -4,7 +4,7 @@
 			"path": "."
 		},
 		{
-			"path": "../../Temp/openclaw"
+			"path": "../../tmp/openclaw"
 		},
 		{
 			"path": "../flowdoc-server"

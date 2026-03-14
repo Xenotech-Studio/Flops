@@ -46,7 +46,7 @@ DOMAIN_INFO = {
     },
     "/tools/on_executor/coding": {
         "name": "执行端编程工具包",
-        "description": "在已连接执行端上运行 Cursor Agent 完成代码/项目级任务。需执行端具备 executor.cursor.agent 且打开本包后可用。",
+        "description": "在已连接执行端上运行 Cursor Agent 完成代码/项目级任务；支持多轮会话（新开/继续/按描述查找旧会话）。需执行端具备 executor.cursor.agent 且打开本包后可用。",
     },
 }
 
@@ -71,7 +71,11 @@ PACKAGE_SYSTEM_PROMPTS = {
     "/tools/on_executor/basic": """## 执行端基础工具包（已打开）
 - local_list_files、local_read_file、local_exec_command、local_detect_run_summary 均在当前默认/指定执行端上执行；多台在线且未绑定时须在调用中传 executor_id。
 - 路径参数为相对 workspace_root 或绝对路径；不确定项目在何路径时可先用 local_list_files 在 workspace_root 下列一层再传。""",
-    "/tools/on_executor/coding": """## 执行端编程工具包（已打开）
+    "/tools/on_executor/coding": """## 执行端编程工具包（已打开）— Cursor 会话语义
+- **会话即线程**：local_cursor_agent 每次调用要么新开一轮 Cursor 会话，要么接着已有会话继续。返回结果中的 session_id 即该轮会话标识；下一轮若要在同一会话中追问，必须把该 session_id 作为 resume_session_id 传入。
+- **何时新开会话**：用户明确新话题（如「分析一下 Flops 项目」「新开一个，帮我看看 auth 模块」）、或没有可继续的上一轮 session_id 时，不传 resume_session_id。
+- **何时继续会话**：用户说「继续」「接着改」「在刚才那个对话里加一个 xxx」「接着上次的改」时，必须传 resume_session_id，且值为上一轮 local_cursor_agent 返回的 session_id（从本对话历史中取）。
+- **如何按描述找旧会话**：用户说「找一下之前讨论过 xxx 的那次」「上次改 Flops 的那个会话」时，先调用 local_cursor_agent_list_sessions(cwd=项目相对路径, limit=20)，根据返回的 sessions 里的 prompt_preview、created_at 帮用户定位是哪一条，再对选中的 session_id 调用 local_cursor_agent(prompt=用户的追问, cwd=同一路径, resume_session_id=该 session_id) 继续。
 - local_cursor_agent 的 cwd 必须为相对 workspace_root 的路径（如 FlowSeries/Flops）；用户只说项目名时先用 local_list_files 在 workspace_root 下找实际子路径再传 cwd。
 - 代码理解、架构分析、技术报告等优先交给 local_cursor_agent 在 prompt 中写明要求；只读分析类任务在 prompt 中要求 Cursor 只读不写。
 - 执行完成后用户界面已展示 Cursor 输出，本 Agent 简短收尾即可，不要复述长篇。""",
