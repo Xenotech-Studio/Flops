@@ -1030,6 +1030,7 @@ try:
     LITELLM_OPENROUTER_API_KEY = getattr(_config, "LITELLM_OPENROUTER_API_KEY", os.getenv("LITELLM_OPENROUTER_API_KEY", ""))
     MINIMAX_API_KEY = getattr(_config, "MINIMAX_API_KEY", os.getenv("MINIMAX_API_KEY", ""))
     DASHSCOPE_API_KEY = getattr(_config, "DASHSCOPE_API_KEY", os.getenv("DASHSCOPE_API_KEY", ""))
+    BOUNDLESSAI_API_KEY = getattr(_config, "BOUNDLESSAI_API_KEY", os.getenv("BOUNDLESSAI_API_KEY", ""))
 
     # LLM 调用落盘日志：只读 config.py，不读环境变量（debug 用）
     FLOPS_DEBUG_LLM_LOGS = bool(getattr(_config, "FLOPS_DEBUG_LLM_LOGS", False))
@@ -1043,10 +1044,15 @@ except ImportError:
     LITELLM_OPENROUTER_API_KEY = os.getenv("LITELLM_OPENROUTER_API_KEY", "")
     MINIMAX_API_KEY = os.getenv("MINIMAX_API_KEY", "")
     DASHSCOPE_API_KEY = os.getenv("DASHSCOPE_API_KEY", "")
+    BOUNDLESSAI_API_KEY = os.getenv("BOUNDLESSAI_API_KEY", "")
+
+
+# BoundlessAI OpenAI 兼容 Base URL（见 docs/boundlessai-api.md）
+BOUNDLESSAI_API_BASE = "http://tokenapi.boundlessai.tech/v1"
 
 
 def _get_litellm_api_key(model_id: str) -> str:
-    """按模型 ID 返回对应供应商的 API Key：minimax/*、dashscope/* 各用其 key，其余用 OpenRouter。"""
+    """按模型 ID 返回对应供应商的 API Key：minimax/*、dashscope/*、boundlessai/* 各用其 key，其余用 OpenRouter。"""
     if not model_id or not str(model_id).strip():
         return LITELLM_OPENROUTER_API_KEY or ""
     mid = str(model_id).strip()
@@ -1054,11 +1060,13 @@ def _get_litellm_api_key(model_id: str) -> str:
         return MINIMAX_API_KEY or ""
     if mid.startswith("dashscope/"):
         return DASHSCOPE_API_KEY or ""
+    if mid.startswith("boundlessai/"):
+        return BOUNDLESSAI_API_KEY or ""
     return LITELLM_OPENROUTER_API_KEY or ""
 
 
 def _get_provider_from_model(model_id: str) -> str:
-    """从主模型 ID 推导供应商状态：openrouter / minimax / qwen(dashscope) / other（未来可扩展）。"""
+    """从主模型 ID 推导供应商状态：openrouter / minimax / qwen(dashscope) / boundlessai / other。"""
     if not model_id or not str(model_id).strip():
         return "openrouter"
     mid = str(model_id).strip()
@@ -1068,7 +1076,24 @@ def _get_provider_from_model(model_id: str) -> str:
         return "minimax"
     if mid.startswith("dashscope/"):
         return "qwen"
+    if mid.startswith("boundlessai/"):
+        return "boundlessai"
     return "other"
+
+
+def _get_litellm_model_and_kwargs(model_id: str) -> tuple:
+    """
+    返回 (model_string, kwargs) 供 litellm.completion 使用。
+    BoundlessAI 为 OpenAI 兼容接口，需传 api_base；其余只传 api_key。
+    """
+    if not model_id or not str(model_id).strip():
+        return (model_id or "", {"api_key": LITELLM_OPENROUTER_API_KEY or ""})
+    mid = str(model_id).strip()
+    if mid.startswith("boundlessai/"):
+        # LiteLLM 用 openai/ 前缀 + api_base 调用任意 OpenAI 兼容端点；模型名为去掉前缀的部分
+        litellm_model = "openai/" + mid[len("boundlessai/"):]
+        return (litellm_model, {"api_key": BOUNDLESSAI_API_KEY or "", "api_base": BOUNDLESSAI_API_BASE})
+    return (mid, {"api_key": _get_litellm_api_key(mid)})
 
 
 # 可用模型列表直接在主文件维护（key=显示名称, value=模型ID）
@@ -1099,6 +1124,14 @@ AVAILABLE_LITELLM_MODEL_MAP = {
     "Qwen Plus 直连": "dashscope/qwen-plus",
     "Qwen Turbo 直连": "dashscope/qwen-turbo",
     "Qwen Max 直连": "dashscope/qwen-max",
+    # --- BoundlessAI（需配置 BOUNDLESSAI_API_KEY，见 docs/boundlessai-api.md）---
+    "BoundlessAI GLM-4.7": "boundlessai/Pro/zai-org/GLM-4.7",
+    "BoundlessAI GLM-5": "boundlessai/Pro/zai-org/GLM-5",
+    "BoundlessAI DeepSeek V3.2": "boundlessai/deepseek-ai/DeepSeek-V3.2",
+    "BoundlessAI Qwen3.5 32B": "boundlessai/Qwen/Qwen3.5-27B",
+    "BoundlessAI Qwen2.5 7B": "boundlessai/Qwen/Qwen2.5-7B-Instruct",
+    "BoundlessAI Kimi K2.5": "boundlessai/Pro/moonshotai/Kimi-K2.5",
+    "BoundlessAI MiniMax M2.5": "boundlessai/Pro/MiniMaxAI/MiniMax-M2.5",
     # --- 免费模型（OpenRouter $0/M）---
     "OpenRouter Free": "openrouter/free",
     "DeepSeek R1": "openrouter/deepseek/deepseek-r1-0528",
@@ -1146,6 +1179,14 @@ MODEL_PRICE_REFERENCE = {
     "dashscope/qwen-plus": {"input": 0.20, "output": 0.60},
     "dashscope/qwen-turbo": {"input": 0.08, "output": 0.20},
     "dashscope/qwen-max": {"input": 0.80, "output": 2.40},
+    # BoundlessAI 按量计费（以平台为准，此处为占位）
+    "boundlessai/Pro/zai-org/GLM-4.7": {"input": 0.50, "output": 1.50},
+    "boundlessai/Pro/zai-org/GLM-5": {"input": 0.50, "output": 1.50},
+    "boundlessai/deepseek-ai/DeepSeek-V3.2": {"input": 0.26, "output": 0.38},
+    "boundlessai/Qwen/Qwen3.5-27B": {"input": 0.40, "output": 1.20},
+    "boundlessai/Qwen/Qwen2.5-7B-Instruct": {"input": 0.10, "output": 0.30},
+    "boundlessai/Pro/moonshotai/Kimi-K2.5": {"input": 0.60, "output": 2.40},
+    "boundlessai/Pro/MiniMaxAI/MiniMax-M2.5": {"input": 0.30, "output": 1.20},
 }
 
 # Model allowlist：未设置过个人 allowlist 的用户使用此默认勾选集合（可直接在代码中修改）
@@ -1751,6 +1792,8 @@ TITLE_AGENT_MODEL = os.getenv("LITELLM_TITLE_AGENT_MODEL", SENSITIVE_REVIEW_MODE
 MINIMAX_AUXILIARY_MODEL = "minimax/MiniMax-M2.1-highspeed"
 # Qwen 直连状态下标题/敏感审核等辅助任务用较小较快模型
 QWEN_AUXILIARY_MODEL = "dashscope/qwen-turbo"
+# BoundlessAI 状态下标题/敏感审核等辅助任务用较小较快模型（见 docs/boundlessai-api.md）
+BOUNDLESSAI_AUXILIARY_MODEL = "boundlessai/Qwen/Qwen2.5-7B-Instruct"
 
 # 标题 agent 使用的 function：是否需要更新标题、新标题（可选）
 TITLE_AGENT_TOOLS = [
@@ -1775,13 +1818,15 @@ TITLE_AGENT_TOOLS = [
 def _get_auxiliary_model(main_model_id: str, purpose: str) -> str:
     """
     按主模型供应商状态返回辅助任务（标题 agent / 敏感审核）所用模型。
-    purpose 为 "title" 或 "sensitive"；openrouter 用 env 配置，minimax/qwen 用较小较快模型，other 回退 openrouter。
+    purpose 为 "title" 或 "sensitive"；openrouter 用 env 配置，minimax/qwen/boundlessai 用较小较快模型，other 回退 openrouter。
     """
     provider = _get_provider_from_model(main_model_id)
     if provider == "minimax":
         return MINIMAX_AUXILIARY_MODEL
     if provider == "qwen":
         return QWEN_AUXILIARY_MODEL
+    if provider == "boundlessai":
+        return BOUNDLESSAI_AUXILIARY_MODEL
     if provider == "openrouter":
         return TITLE_AGENT_MODEL if purpose == "title" else SENSITIVE_REVIEW_MODEL
     return TITLE_AGENT_MODEL if purpose == "title" else SENSITIVE_REVIEW_MODEL
@@ -1822,8 +1867,9 @@ def _suggest_conversation_title_sync(
     )
     user_prompt = f"当前标题：{current_title or '（无）'}\n\n对话内容：\n{dialog_text}"
     try:
+        _lm_model, _lm_kw = _get_litellm_model_and_kwargs(auxiliary_model)
         response = litellm.completion(
-            model=auxiliary_model,
+            model=_lm_model,
             messages=[
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
@@ -1831,7 +1877,7 @@ def _suggest_conversation_title_sync(
             tools=TITLE_AGENT_TOOLS,
             tool_choice={"type": "function", "function": {"name": "suggest_conversation_title"}},
             temperature=0,
-            api_key=_get_litellm_api_key(auxiliary_model),
+            **_lm_kw,
         )
         parsed = None
         if hasattr(response, "choices") and response.choices:
@@ -2036,8 +2082,9 @@ def review_sensitive_local_command(
                 "temperature": 0,
             },
         )
+        _lm_model, _lm_kw = _get_litellm_model_and_kwargs(auxiliary_model)
         check_response = litellm.completion(
-            model=auxiliary_model,
+            model=_lm_model,
             messages=[
                 {"role": "system", "content": inspector_system_prompt},
                 {"role": "user", "content": inspector_user_prompt},
@@ -2045,7 +2092,7 @@ def review_sensitive_local_command(
             tools=checker_tools,
             tool_choice={"type": "function", "function": {"name": "safety_decision"}},
             temperature=0,
-            api_key=api_key,
+            **_lm_kw,
         )
         parsed = None
         if hasattr(check_response, "choices") and check_response.choices:
@@ -3593,7 +3640,7 @@ async def chat_stream(
             _llm_proxy_saved = {}
             try:
                 _proxy_url = get_llm_proxy_url()
-                _use_proxy = _proxy_url and not (model_for_user and str(model_for_user).strip().startswith("minimax/")) and not (model_for_user and str(model_for_user).strip().startswith("dashscope/"))
+                _use_proxy = _proxy_url and not (model_for_user and str(model_for_user).strip().startswith("minimax/")) and not (model_for_user and str(model_for_user).strip().startswith("dashscope/")) and not (model_for_user and str(model_for_user).strip().startswith("boundlessai/"))
                 if _use_proxy:
                     for _k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
                         _llm_proxy_saved[_k] = os.environ.get(_k)
@@ -3605,7 +3652,7 @@ async def chat_stream(
                 _api_key = _get_litellm_api_key(model_for_user)
                 if not _api_key or not str(_api_key).strip():
                     logger.error(f"[{request_id}] {get_time_offset(request_start_time)} API Key 未设置（模型: {model_for_user}）")
-                    error_msg = "当前模型所需 API Key 未设置。请检查 config.py（OpenRouter / MINIMAX_API_KEY / DASHSCOPE_API_KEY）并配置对应 Key。"
+                    error_msg = "当前模型所需 API Key 未设置。请检查 config.py（OpenRouter / MINIMAX_API_KEY / DASHSCOPE_API_KEY / BOUNDLESSAI_API_KEY）并配置对应 Key。"
                     yield f"data: {json.dumps({'content': '', 'error': error_msg, 'done': True})}\n\n"
                     return
                 
@@ -3732,12 +3779,13 @@ async def chat_stream(
                             "stream": True,
                         },
                     )
+                    _lm_model, _lm_kw = _get_litellm_model_and_kwargs(model_for_user)
                     stream_response = litellm.completion(
-                        model=model_for_user,
+                        model=_lm_model,
                         messages=call_messages,
                         tools=available_tools,  # 使用动态构建的工具列表
                         stream=True,  # 使用流式调用
-                        api_key=_get_litellm_api_key(model_for_user)
+                        **_lm_kw,
                     )
                     
                     # 用于收集完整响应信息
@@ -3888,13 +3936,14 @@ async def chat_stream(
                                 "stream": False,
                             },
                         )
+                        _lm_model, _lm_kw = _get_litellm_model_and_kwargs(model_for_user)
                         check_response = await asyncio.to_thread(
                             litellm.completion,
-                            model=model_for_user,
+                            model=_lm_model,
                             messages=call_messages,
                             tools=available_tools,  # 使用动态构建的工具列表
                             stream=False,
-                            api_key=_get_litellm_api_key(model_for_user)
+                            **_lm_kw,
                         )
                         check_duration = time.time() - check_start_time
                         choice = check_response.choices[0]
