@@ -3996,6 +3996,7 @@ async def chat_stream(
                     stream_finish_reason = None  # 流式最后一个 chunk 的 finish_reason，用于判断是否可跳过「检查工具」的非流式调用
                     # 流式累积 tool_calls：按 index 合并 delta，避免末尾非流式二次请求
                     accumulated_tool_calls = []  # list of {"id": "", "type": "function", "function": {"name": "", "arguments": ""}}
+                    tool_call_start_emitted = set()  # 已向前端发送 tool_call_start 的 index，避免重复
 
                     # 将累积的 dict 列表转为下游期望的对象格式（.id, .type, .function.name, .function.arguments）
                     def _streamed_tool_calls_to_objects(acc):
@@ -4063,8 +4064,18 @@ async def chat_stream(
                                             fn = tc.function
                                             if getattr(fn, 'name', None):
                                                 accumulated_tool_calls[idx]["function"]["name"] = fn.name
+                                                # 工具名首次出现时即通知前端展示卡片
+                                                if idx not in tool_call_start_emitted:
+                                                    tool_call_start_emitted.add(idx)
+                                                    _name = accumulated_tool_calls[idx]["function"]["name"]
+                                                    yield f"data: {json.dumps({'type': 'tool_call_start', 'index': idx, 'name': _name})}\n\n"
+                                                    await asyncio.sleep(0)
                                             if getattr(fn, 'arguments', None):
-                                                accumulated_tool_calls[idx]["function"]["arguments"] += fn.arguments
+                                                _args_delta = fn.arguments
+                                                accumulated_tool_calls[idx]["function"]["arguments"] += _args_delta
+                                                # 流式推送参数片段，前端可实时展示或拼接
+                                                yield f"data: {json.dumps({'type': 'tool_call_delta', 'index': idx, 'arguments_delta': _args_delta})}\n\n"
+                                                await asyncio.sleep(0)
                                         # 工具调用增量日志：每次收到 delta 打一条（name/arguments 片段，避免过长）
                                         _tc_name = getattr(tc.function, "name", None) if hasattr(tc, "function") and tc.function else None
                                         _tc_args_chunk = getattr(tc.function, "arguments", None) if hasattr(tc, "function") and tc.function else None
@@ -4194,6 +4205,15 @@ async def chat_stream(
                             assistant_msg["tool_calls"] = tool_calls_dict
                             llm_messages.append(assistant_msg)
                             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} [工具调用JSON]\n{json.dumps(tool_calls_dict, ensure_ascii=False, indent=2)}")
+                            # 需求已完整：通知前端展示参数并显示等待态（三点跳动）
+                            for _i, _d in enumerate(tool_calls_dict):
+                                _fn = _d.get("function") or {}
+                                _name = _fn.get("name") or ""
+                                _args = _fn.get("arguments") or "{}"
+                                if isinstance(_args, dict):
+                                    _args = json.dumps(_args, ensure_ascii=False)
+                                yield f"data: {json.dumps({'type': 'tool_call_ready', 'index': _i, 'name': _name, 'arguments': _args})}\n\n"
+                                await asyncio.sleep(0)
                         
                         # 执行每个tool_call
                         for i, tc in enumerate(tool_calls):
@@ -4211,9 +4231,12 @@ async def chat_stream(
                                 f"{tool_args_text[:200]}{'...' if len(tool_args_text) > 200 else ''}"
                             )
                             
+                            # 通知前端：该工具开始执行（可切换为旋转态）
+                            yield f"data: {json.dumps({'type': 'tool_call_executing', 'index': i})}\n\n"
+                            await asyncio.sleep(0)
                             # 发送工具调用开始事件（在工具执行之前发送，让前端立即显示工具调用气泡）
                             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 发送 tool_start 事件: {tool_name}")
-                            yield f"data: {json.dumps({'type': 'tool_start', 'tool_name': tool_name, 'arguments': tool_args_text})}\n\n"
+                            yield f"data: {json.dumps({'type': 'tool_start', 'tool_name': tool_name, 'arguments': tool_args_text, 'index': i})}\n\n"
                             await asyncio.sleep(0)  # 让出控制权，确保事件立即发送
                             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} tool_start 事件已发送，准备执行工具")
     
@@ -4408,9 +4431,13 @@ async def chat_stream(
                             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 工具执行完成，耗时: {tool_duration:.3f}秒")
                             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 工具执行结果: {json.dumps(result)[:200]}{'...' if len(json.dumps(result)) > 200 else ''}")
                             
-                            # 发送工具调用结果事件
-                            yield f"data: {json.dumps({'type': 'tool_result', 'tool_name': tool_name, 'result': result})}\n\n"
+                            # 发送工具调用结果事件（保留原格式供老前端使用）
+                            yield f"data: {json.dumps({'type': 'tool_result', 'tool_name': tool_name, 'result': result, 'index': i})}\n\n"
                             await asyncio.sleep(0)  # 让出控制权，确保事件立即发送
+                            # 通知前端：该工具执行完成（可显示对号）；详情在 tool_result 中
+                            _ok = not (isinstance(result, dict) and result.get("error"))
+                            yield f"data: {json.dumps({'type': 'tool_call_done', 'index': i, 'success': _ok})}\n\n"
+                            await asyncio.sleep(0)
                             
                             # 添加tool结果到消息列表
                             tool_call_id = tool_calls_dict[i]['id']
