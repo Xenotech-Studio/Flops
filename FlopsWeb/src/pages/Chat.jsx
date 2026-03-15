@@ -38,7 +38,7 @@ export default function Chat() {
   const [streaming, setStreaming] = useState(false);
   const [currentResponse, setCurrentResponse] = useState('');
   const [toolCalls, setToolCalls] = useState([]); // 存储工具调用状态
-  const [thinkingStatus, setThinkingStatus] = useState(''); // 思考状态：'thinking' | 'checking_tools' | ''
+  const [thinkingStatus, setThinkingStatus] = useState(''); // 'thinking' | 'checking_tools' | 'tool_running' | 'tool_result' | 'awaiting_safety_confirmation' | ''
   const messagesEndRef = useRef(null);
   const conversationCreatedRef = useRef(false);
 
@@ -195,16 +195,20 @@ export default function Chat() {
                     });
                     console.log('[SSE] 设置 thinkingStatus 为 checking_tools');
                   } else if (data.type === 'tool_call_start') {
-                    // 工具名首次出现：展示卡片，参数尚未就绪
                     const idx = data.index ?? 0;
                     const name = data.name || '';
                     flushSync(() => {
                       setThinkingStatus('');
                       setToolCalls((prev) => {
-                        const next = [...prev];
-                        while (next.length <= idx) next.push({ index: next.length, name: '', arguments: '', status: 'pending', result: null, streaming_content: '', id: `tool_${Date.now()}_${next.length}` });
-                        next[idx] = { ...next[idx], index: idx, name, id: next[idx].id || `tool_${Date.now()}_${idx}`, status: 'pending' };
-                        return next;
+                        const findLastByIndex = (arr, index) => { for (let i = arr.length - 1; i >= 0; i--) if (arr[i].index === index) return i; return -1; };
+                        const i = findLastByIndex(prev, idx);
+                        const completed = i >= 0 && prev[i].status === 'completed';
+                        if (i >= 0 && !completed) {
+                          const next = [...prev];
+                          next[i] = { ...next[i], index: idx, name, id: next[i].id || `tool_${Date.now()}_${idx}`, status: 'pending' };
+                          return next;
+                        }
+                        return [...prev, { index: idx, name, arguments: '', status: 'pending', result: null, streaming_content: '', id: `tool_${Date.now()}_${prev.length}` }];
                       });
                     });
                   } else if (data.type === 'tool_call_delta') {
@@ -212,9 +216,11 @@ export default function Chat() {
                     const delta = data.arguments_delta || '';
                     flushSync(() => {
                       setToolCalls((prev) => {
+                        const findLastByIndex = (arr, index) => { for (let i = arr.length - 1; i >= 0; i--) if (arr[i].index === index) return i; return -1; };
+                        const i = findLastByIndex(prev, idx);
+                        if (i < 0) return prev;
                         const next = [...prev];
-                        while (next.length <= idx) next.push({ index: next.length, name: '', arguments: '', status: 'pending', result: null, streaming_content: '', id: `tool_${Date.now()}_${next.length}` });
-                        next[idx] = { ...next[idx], arguments: (next[idx].arguments || '') + delta };
+                        next[i] = { ...next[i], arguments: (next[i].arguments || '') + delta };
                         return next;
                       });
                     });
@@ -225,18 +231,26 @@ export default function Chat() {
                     flushSync(() => {
                       setThinkingStatus('');
                       setToolCalls((prev) => {
-                        const next = [...prev];
-                        while (next.length <= idx) next.push({ index: next.length, name: '', arguments: '', status: 'pending', result: null, streaming_content: '', id: `tool_${Date.now()}_${next.length}` });
-                        next[idx] = { ...next[idx], index: idx, name: name || next[idx].name, arguments: args, status: 'waiting', id: next[idx].id || `tool_${Date.now()}_${idx}` };
-                        return next;
+                        const findLastByIndex = (arr, index) => { for (let i = arr.length - 1; i >= 0; i--) if (arr[i].index === index) return i; return -1; };
+                        const i = findLastByIndex(prev, idx);
+                        if (i >= 0) {
+                          const next = [...prev];
+                          next[i] = { ...next[i], index: idx, name: name || next[i].name, arguments: args, status: 'waiting' };
+                          return next;
+                        }
+                        return [...prev, { index: idx, name, status: 'waiting', arguments: args, streaming_content: '', id: `tool_${Date.now()}_${prev.length}` }];
                       });
                     });
                   } else if (data.type === 'tool_call_executing') {
                     const idx = data.index ?? 0;
                     flushSync(() => {
+                      setThinkingStatus('tool_running');
                       setToolCalls((prev) => {
+                        const findLastByIndex = (arr, index) => { for (let i = arr.length - 1; i >= 0; i--) if (arr[i].index === index) return i; return -1; };
+                        const i = findLastByIndex(prev, idx);
+                        if (i < 0) return prev;
                         const next = [...prev];
-                        if (idx < next.length) next[idx] = { ...next[idx], status: 'running' };
+                        next[i] = { ...next[i], status: 'running' };
                         return next;
                       });
                     });
@@ -244,27 +258,35 @@ export default function Chat() {
                     const idx = data.index ?? 0;
                     const success = data.success !== false;
                     flushSync(() => {
+                      setThinkingStatus('tool_result');
                       setToolCalls((prev) => {
+                        const findLastByIndex = (arr, index) => { for (let i = arr.length - 1; i >= 0; i--) if (arr[i].index === index) return i; return -1; };
+                        const i = findLastByIndex(prev, idx);
+                        if (i < 0) return prev;
                         const next = [...prev];
-                        if (idx < next.length) next[idx] = { ...next[idx], status: 'completed', result: next[idx].result, success };
+                        next[i] = { ...next[i], status: 'completed', result: next[i].result, success };
                         return next;
                       });
                     });
                   } else if (data.type === 'tool_start') {
-                    // 兼容：无 index 时按原逻辑追加；有 index 时与 tool_call_* 对齐
                     const idx = data.index;
                     const toolName = data.tool_name || '';
                     const toolArgs = data.arguments ?? '{}';
                     flushSync(() => {
-                      setThinkingStatus('');
+                      setThinkingStatus('tool_running');
                       setToolCalls((prev) => {
-                        if (typeof idx === 'number') {
+                        if (typeof idx !== 'number') {
+                          return [...prev, { id: `tool_${Date.now()}_${prev.length}`, tool_name: toolName, arguments: toolArgs, status: 'running', result: null, streaming_content: '' }];
+                        }
+                        const findLastByIndex = (arr, index) => { for (let i = arr.length - 1; i >= 0; i--) if (arr[i].index === index) return i; return -1; };
+                        const i = findLastByIndex(prev, idx);
+                        const completed = i >= 0 && prev[i].status === 'completed';
+                        if (i >= 0 && !completed) {
                           const next = [...prev];
-                          while (next.length <= idx) next.push({ index: next.length, name: '', arguments: '', status: 'running', result: null, streaming_content: '', id: `tool_${Date.now()}_${next.length}` });
-                          next[idx] = { ...next[idx], index: idx, name: toolName, arguments: toolArgs, status: 'running', id: next[idx].id || `tool_${Date.now()}_${idx}` };
+                          next[i] = { ...next[i], index: idx, name: toolName, arguments: toolArgs, status: 'running' };
                           return next;
                         }
-                        return [...prev, { id: `tool_${Date.now()}_${prev.length}`, tool_name: toolName, arguments: toolArgs, status: 'running', result: null, streaming_content: '' }];
+                        return [...prev, { index: idx, name: toolName, arguments: toolArgs, status: 'running', result: null, streaming_content: '', id: `tool_${Date.now()}_${prev.length}` }];
                       });
                     });
                   } else if (data.type === 'tool_stream') {
@@ -288,13 +310,38 @@ export default function Chat() {
                         return updated;
                       });
                     });
+                  } else if (data.type === 'tool_result_chunk') {
+                    const idx = data.index ?? 0;
+                    const stdoutAppend = data.stdout_append;
+                    const setObj = data.set;
+                    flushSync(() => {
+                      setToolCalls((prev) => {
+                        const findLastByIndex = (arr, index) => { for (let i = arr.length - 1; i >= 0; i--) if (arr[i].index === index) return i; return -1; };
+                        const i = findLastByIndex(prev, idx);
+                        if (i < 0) return prev;
+                        const cur = prev[i];
+                        let result = cur.result != null && typeof cur.result === 'object' ? { ...cur.result } : {};
+                        if (typeof stdoutAppend === 'string') {
+                          result.stdout = (result.stdout || '') + stdoutAppend;
+                        }
+                        if (setObj != null && typeof setObj === 'object') {
+                          result = { ...result, ...setObj };
+                        }
+                        const next = [...prev];
+                        next[i] = { ...cur, result };
+                        return next;
+                      });
+                    });
                   } else if (data.type === 'tool_result') {
                     const idx = data.index;
                     flushSync(() => {
+                      setThinkingStatus('tool_result');
                       setToolCalls((prev) => {
                         const updated = [...prev];
-                        if (typeof idx === 'number' && idx < updated.length) {
-                          updated[idx] = { ...updated[idx], status: 'completed', result: data.result };
+                        if (typeof idx === 'number') {
+                          const findLastByIndex = (arr, index) => { for (let i = arr.length - 1; i >= 0; i--) if (arr[i].index === index) return i; return -1; };
+                          const i = findLastByIndex(prev, idx);
+                          if (i >= 0) updated[i] = { ...updated[i], status: 'completed', result: data.result };
                         } else {
                           for (let i = updated.length - 1; i >= 0; i--) {
                             if ((updated[i].tool_name === data.tool_name || updated[i].name === data.tool_name) && updated[i].status === 'running') {
@@ -358,6 +405,7 @@ export default function Chat() {
                     }
                   } else if (data.content) {
                     // 普通内容消息（当前步骤的说话内容流式输出）
+                    flushSync(() => setThinkingStatus(''));
                     // 如果这是新步骤的第一个内容，清空之前的内容
                     if (isNewStep) {
                       // 这是新步骤的开始，清空 currentResponse 和 assistantMessageContent 开始累积新内容
@@ -440,6 +488,19 @@ export default function Chat() {
     setMessages([]);
     setCurrentResponse('');
   };
+
+  const streamStatusBracketLabel =
+    toolCalls.some((tc) => tc.status === 'running')
+      ? 'calling tools'
+      : thinkingStatus === 'thinking'
+        ? 'thinking'
+        : thinkingStatus === 'checking_tools'
+          ? 'checking tools'
+          : thinkingStatus === 'tool_running' || thinkingStatus === 'tool_result'
+            ? 'calling tools'
+            : thinkingStatus === 'awaiting_safety_confirmation'
+              ? 'awaiting confirmation'
+              : 'talking';
 
   return (
     <div className="chat-container">
@@ -581,6 +642,7 @@ export default function Chat() {
             return (
               <div className="message assistant with-tool-calls">
                 <div className="tool-calls-container">
+                  <div className="message-content message-role-label">Flops ({streamStatusBracketLabel})</div>
                   {/* 显示工具调用前的思考文本（如果有） */}
                   {currentResponse && (
                     <div className="message-content">{currentResponse}</div>
@@ -625,10 +687,17 @@ export default function Chat() {
                           </code>
                         </div>
                       )}
-                      {toolCall.streaming_content && (
+                      {(toolCall.streaming_content || (toolCall.result && (toolCall.result.stdout != null || toolCall.result.progress != null))) && (
                         <div className="tool-streaming-result">
                           <span className="tool-label">输出:</span>
-                          <pre className="tool-streaming-pre">{toolCall.streaming_content}</pre>
+                          <pre className="tool-streaming-pre">
+                            {toolCall.result && toolCall.result.stdout != null
+                              ? toolCall.result.stdout
+                              : toolCall.streaming_content || ''}
+                            {toolCall.result && toolCall.result.progress != null && (
+                              <span className="tool-progress"> progress: {(toolCall.result.progress * 100).toFixed(0)}%{toolCall.result.message ? ` — ${toolCall.result.message}` : ''}</span>
+                            )}
+                          </pre>
                         </div>
                       )}
                       {toolCall.result && toolCall.status === 'completed' && (
@@ -658,6 +727,7 @@ export default function Chat() {
             return shouldShow;
           })() && (
             <div className="message assistant">
+              <div className="message-content message-role-label">Flops ({streamStatusBracketLabel})</div>
               <div className="message-content thinking-status">
                 {thinkingStatus === 'thinking' && '🤔 思考中...'}
                 {thinkingStatus === 'checking_tools' && '🔍 检查工具调用...'}
@@ -667,6 +737,7 @@ export default function Chat() {
           {/* 显示流式传输中的最终回答（只在没有工具调用时显示，确保在最后） */}
           {streaming && currentResponse && toolCalls.length === 0 && (
             <div className="message assistant">
+              <div className="message-content message-role-label">Flops ({streamStatusBracketLabel})</div>
               <div className="message-content">{currentResponse}</div>
             </div>
           )}

@@ -48,6 +48,10 @@ DOMAIN_INFO = {
         "name": "执行端编程工具包",
         "description": "在已连接执行端上运行 Cursor Agent 完成代码/项目级任务；支持多轮会话（新开/继续/按描述查找旧会话）。需执行端具备 executor.cursor.agent 且打开本包后可用。",
     },
+    "/tools/dev": {
+        "name": "开发/测试工具包",
+        "description": "流式测试：generate_article_test 用迷你模型流式生成短文，typer_test 逐字输出，progress_test 进度条。用于验证工具结果流式协议。",
+    },
 }
 
 # 各工具包的系统提示片段：打开该包时注入到 system。键为 path，与 DOMAIN_INFO 一致。
@@ -79,6 +83,7 @@ PACKAGE_SYSTEM_PROMPTS = {
 - local_cursor_agent 的 cwd 必须为相对 workspace_root 的路径（如 FlowSeries/Flops）；用户只说项目名时先用 local_list_files 在 workspace_root 下找实际子路径再传 cwd。
 - 代码理解、架构分析、技术报告等优先交给 local_cursor_agent 在 prompt 中写明要求；只读分析类任务在 prompt 中要求 Cursor 只读不写。
 - 执行完成后用户界面已展示 Cursor 输出，本 Agent 简短收尾即可，不要复述长篇。""",
+    "/tools/dev": "",
 }
 
 # 工具注册表结构

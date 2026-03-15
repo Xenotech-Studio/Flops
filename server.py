@@ -14,7 +14,7 @@ import logging
 import re
 
 import httpx
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 from pathlib import Path
 from user_system import register_user_apis, file_to_url, create_get_current_user_id_dependency, check_access_token, get_user_id_from_token
 import litellm
@@ -54,6 +54,7 @@ from tools.flowdoc.tools import (
     start_doc_recording_handler,
     stop_doc_recording_handler,
 )
+from tools.stream_test import typer_test_handler, progress_test_handler, generate_article_test_handler
 from prompts import (
     build_system_prompt_plain_text,
     build_runtime_context_dict,
@@ -527,6 +528,64 @@ def init_tool_registry():
     register_tool("/tools/flowdoc", "read_doc", TOOL_READ_DOC, read_doc_handler)
     register_tool("/tools/flowdoc", "import_to_doc", TOOL_IMPORT_TO_DOC, import_to_doc_handler)
 
+    # 临时流式测试工具（需打开「开发/测试工具包」/tools/dev）
+    register_tool(
+        "/tools/dev",
+        "typer_test",
+        {
+            "type": "function",
+            "function": {
+                "name": "typer_test",
+                "description": "【测试】在服务端模拟打字机效果：逐字输出 message，用于验证工具结果流式输出。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "message": {"type": "string", "description": "要逐字输出的内容", "default": ""},
+                        "delay_per_char": {"type": "number", "description": "每字间隔秒数", "default": 0.05},
+                    },
+                },
+            },
+        },
+        typer_test_handler,
+    )
+    register_tool(
+        "/tools/dev",
+        "progress_test",
+        {
+            "type": "function",
+            "function": {
+                "name": "progress_test",
+                "description": "【测试】在服务端模拟进度条：步进 total 步，每步 delay 秒，用于验证工具结果流式更新（set 字段）。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "total": {"type": "integer", "description": "总步数", "default": 10},
+                        "delay": {"type": "number", "description": "每步间隔秒数", "default": 0.3},
+                    },
+                },
+            },
+        },
+        progress_test_handler,
+    )
+    register_tool(
+        "/tools/dev",
+        "generate_article_test",
+        {
+            "type": "function",
+            "function": {
+                "name": "generate_article_test",
+                "description": "【测试】用迷你小模型根据主题流式生成一篇短文（200～400 字），结果通过流式输出推给前端。可与 typer_test 配合：先调本工具生成文章，再调 typer_test 用打字机效果逐字输出。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "topic": {"type": "string", "description": "文章主题或简短要求，例如「春天的公园」「介绍 Python」；不传则随机写一篇。"},
+                    },
+                },
+            },
+        },
+        generate_article_test_handler,
+    )
+
     # 执行端工具包：本地工具按包注册，agent 打开包且执行端在线时才会加入 available_tools
     for _domain_path, _tool_names in LOCAL_EXECUTOR_TOOLS_BY_DOMAIN.items():
         for _tname in _tool_names:
@@ -537,16 +596,38 @@ def init_tool_registry():
     # 新系统：不再注册 exit_tool_package / enter_tool_package
 
 
-async def execute_tool(tool_call, *, tool_domains: list, user_id: str, conversation_id: str, client_ip: Optional[str] = None):
+# 支持流式结果（通过 stream_sink 推送 tool_result_chunk）的工具名集合
+STREAMING_CAPABLE_TOOLS = {"typer_test", "progress_test", "generate_article_test"}
+
+# 生成文章测试用迷你模型（小模型、流式生成短文，可覆盖为 config.ARTICLE_GEN_TEST_MODEL）
+try:
+    from config import ARTICLE_GEN_TEST_MODEL as _ARTICLE_GEN_MODEL  # type: ignore
+except Exception:
+    _ARTICLE_GEN_MODEL = None
+ARTICLE_GEN_TEST_MODEL = _ARTICLE_GEN_MODEL or os.getenv("ARTICLE_GEN_TEST_MODEL") or "openrouter/google/gemini-2.0-flash-001"
+
+# 按供应商选文章生成迷你模型（与用户当前所选主模型同供应商）
+ARTICLE_GEN_MINI_MODEL_BY_PROVIDER = {
+    "openrouter": "openrouter/google/gemini-2.0-flash-001",
+    "minimax": "minimax/MiniMax-M2.5-highspeed",
+    "qwen": "dashscope/qwen-turbo",
+    "boundlessai": "boundlessai/Pro/MiniMaxAI/MiniMax-M2.5",
+}
+
+
+async def execute_tool(
+    tool_call,
+    *,
+    tool_domains: list,
+    user_id: str,
+    conversation_id: str,
+    client_ip: Optional[str] = None,
+    stream_sink: Optional[Callable[[dict], None]] = None,
+):
     """
-    执行工具调用（异步版本，避免阻塞事件循环）
+    执行工具调用（异步版本，避免阻塞事件循环）。
+    若工具在 STREAMING_CAPABLE_TOOLS 且传入 stream_sink，则执行过程中可调用 stream_sink(delta) 推送增量（stdout_append / set）。
     
-    Args:
-        tool_call: litellm工具调用对象，包含name和arguments
-        tool_domains: 本轮可用的工具域列表（例如 ['/tools','/tools/general','/tools/flowtask']）
-        user_id: 用户ID
-        conversation_id: 对话ID
-        
     Returns:
         dict: 工具执行结果
     """
@@ -993,10 +1074,28 @@ async def execute_tool(tool_call, *, tool_domains: list, user_id: str, conversat
                         base_url=base_url,
                         auth_header=auth_header,
                     )
+            elif function_name == "typer_test":
+                msg = (arguments.get("message") if isinstance(arguments, dict) else None) or ""
+                delay = float(arguments.get("delay_per_char", 0.05)) if isinstance(arguments, dict) else 0.05
+                result = await typer_test_handler(message=msg, delay_per_char=delay, stream_sink=stream_sink)
+            elif function_name == "progress_test":
+                total = int(arguments.get("total", 10)) if isinstance(arguments, dict) else 10
+                delay = float(arguments.get("delay", 0.3)) if isinstance(arguments, dict) else 0.3
+                result = await progress_test_handler(total=total, delay=delay, stream_sink=stream_sink)
+            elif function_name == "generate_article_test":
+                topic = (arguments.get("topic") or arguments.get("prompt") or "") if isinstance(arguments, dict) else ""
+                model_id = (arguments.get("model_id") or "").strip() or _get_article_gen_model_for_user(user_id)
+                api_key = _get_litellm_api_key(model_id)
+                result = await generate_article_test_handler(
+                    topic=topic, stream_sink=stream_sink, model_id=model_id, api_key=api_key
+                )
             else:
                 # 其他工具直接调用 handler，传递 arguments
                 if isinstance(arguments, dict):
-                    result = await handler(**arguments)
+                    kwargs = dict(arguments)
+                    if stream_sink and function_name in STREAMING_CAPABLE_TOOLS:
+                        kwargs["stream_sink"] = stream_sink
+                    result = await handler(**kwargs)
                 else:
                     result = await handler(arguments)
             
@@ -1573,6 +1672,14 @@ def get_user_selected_model(user_id: str) -> str:
     return LITELLM_MODEL if LITELLM_MODEL in enabled_list else default_model
 
 
+# 按「当前用户所选模型的供应商」选文章生成用迷你模型（与主模型同供应商，避免跨供应商 key）
+def _get_article_gen_model_for_user(user_id: str) -> str:
+    """返回与当前用户所选模型同供应商的迷你模型，用于 generate_article_test。"""
+    selected = get_user_selected_model(user_id)
+    provider = _get_provider_from_model(selected)
+    return ARTICLE_GEN_MINI_MODEL_BY_PROVIDER.get(provider) or ARTICLE_GEN_TEST_MODEL
+
+
 def get_model_config_payload(user_id: str) -> dict:
     """返回模型配置；available_models 为该用户 allowlist 内的模型；含 all_models 与 allowlist_ids 供前端打勾。"""
     enabled_map, enabled_list = _get_enabled_models_for_user(user_id)
@@ -1643,6 +1750,7 @@ async def get_tools_catalog(user_id: str = Depends(get_current_user_id)):
 TOOLS_TESTABLE = frozenset({
     "search_engine", "read_pages",
     "get_current_time", "get_weather", "get_lunar_calendar", "get_moon_phase",
+    "typer_test", "progress_test", "generate_article_test",
     "local_list_files", "local_read_file", "local_write_file", "local_edit_file", "local_exec_command", "local_detect_run_summary", "local_cursor_agent", "local_cursor_agent_list_sessions",
     "get_doc_tree", "delete_doc", "move_doc", "read_doc", "import_to_doc",
 })
@@ -2420,6 +2528,36 @@ LOCAL_EXECUTOR_TOOLS = [
             }
         }
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "local_typer_test",
+            "description": "【测试】在本地执行端模拟打字机：逐字输出 message，用于验证工具结果流式。需执行端实现并向 stream 推送 stdout_append。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "executor_id": {"type": "string", "description": "可选。目标执行端ID。"},
+                    "message": {"type": "string", "description": "要逐字输出的内容", "default": ""},
+                    "delay_per_char": {"type": "number", "description": "每字间隔秒数", "default": 0.05},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "local_progress_test",
+            "description": "【测试】在本地执行端模拟进度条：步进 total 步，用于验证工具结果流式更新。需执行端实现并向 stream 推送 set(progress/current/total)。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "executor_id": {"type": "string", "description": "可选。目标执行端ID。"},
+                    "total": {"type": "integer", "description": "总步数", "default": 10},
+                    "delay": {"type": "number", "description": "每步间隔秒数", "default": 0.3},
+                },
+            },
+        },
+    },
 ]
 
 # 每个本地工具所需能力（由执行端上报 capabilities）
@@ -2432,6 +2570,8 @@ LOCAL_TOOL_CAPABILITY_REQUIREMENTS = {
     "local_detect_run_summary": ["executor.project.run_summary"],
     "local_cursor_agent": ["executor.cursor.agent"],
     "local_cursor_agent_list_sessions": ["executor.cursor.agent"],
+    "local_typer_test": [],
+    "local_progress_test": [],
 }
 
 # 本地工具按「执行端工具包」归属，agent 打开对应包且执行端在线时才会加入 available_tools
@@ -2443,6 +2583,8 @@ LOCAL_EXECUTOR_TOOLS_BY_DOMAIN = {
         "local_write_file",
         "local_edit_file",
         "local_detect_run_summary",
+        "local_typer_test",
+        "local_progress_test",
     ],
     "/tools/on_executor/coding": ["local_cursor_agent", "local_cursor_agent_list_sessions"],
 }
@@ -4275,10 +4417,50 @@ async def chat_stream(
                                         stream_idle_sec, max_total_sec,
                                     ):
                                         if event.get("type") == "stream_chunk":
-                                            yield f"data: {json.dumps({'type': 'tool_stream', 'tool_name': tool_name, 'chunk': event.get('chunk', '')})}\n\n"
+                                            chunk = event.get("chunk", "") or ""
+                                            yield f"data: {json.dumps({'type': 'tool_stream', 'tool_name': tool_name, 'chunk': chunk, 'index': i})}\n\n"
+                                            yield f"data: {json.dumps({'type': 'tool_result_chunk', 'index': i, 'stdout_append': chunk})}\n\n"
                                             await asyncio.sleep(0)
                                         else:
                                             result = event.get("result")
+                            elif tool_name in STREAMING_CAPABLE_TOOLS:
+                                # 流式结果：通过 queue 收 delta，向前端发 tool_result_chunk（与 Cursor 同一套协议）
+                                stream_queue = asyncio.Queue()
+
+                                def _stream_sink(delta: dict) -> None:
+                                    stream_queue.put_nowait(delta)
+
+                                async def _run_streaming_tool() -> Any:
+                                    r = await execute_tool(
+                                        tool_call_obj,
+                                        tool_domains=tool_domains,
+                                        user_id=user_id,
+                                        conversation_id=conversation_id,
+                                        client_ip=client_ip,
+                                        stream_sink=_stream_sink,
+                                    )
+                                    stream_queue.put_nowait(None)  # sentinel
+                                    return r
+
+                                task = asyncio.create_task(_run_streaming_tool())
+                                # 先发一个空 result，便于前端初始化合并目标
+                                yield f"data: {json.dumps({'type': 'tool_result_chunk', 'index': i, 'set': {}})}\n\n"
+                                await asyncio.sleep(0)
+                                while True:
+                                    delta = await stream_queue.get()
+                                    if delta is None:
+                                        break
+                                    payload = {"type": "tool_result_chunk", "index": i}
+                                    if "stdout_append" in delta:
+                                        payload["stdout_append"] = delta["stdout_append"]
+                                    if "set" in delta:
+                                        payload["set"] = delta["set"]
+                                    yield f"data: {json.dumps(payload)}\n\n"
+                                    await asyncio.sleep(0)
+                                try:
+                                    result = await task
+                                except Exception as e:
+                                    result = {"success": False, "error": str(e)}
                             else:
                                 result = await execute_tool(
                                     tool_call_obj,
