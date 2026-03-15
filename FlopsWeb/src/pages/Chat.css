@@ -387,6 +387,18 @@
   letter-spacing: 0.05em;
 }
 
+.tool-arguments.tool-arguments-single-line {
+  margin-top: 0.35rem;
+}
+.tool-arguments-single-line .tool-arguments-code {
+  display: inline;
+  color: #6b7280;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .tool-call code,
 .tool-call pre {
   display: block;

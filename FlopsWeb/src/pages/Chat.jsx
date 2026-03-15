@@ -194,24 +194,77 @@ export default function Chat() {
                       setThinkingStatus('checking_tools');
                     });
                     console.log('[SSE] 设置 thinkingStatus 为 checking_tools');
-                  } else if (data.type === 'tool_start') {
-                    // 工具调用开始时，立即清空思考状态
-                    console.log('[SSE] 收到 tool_start 事件，工具:', data.tool_name);
-                    console.log('[SSE] 清空思考状态，添加工具调用气泡');
-                    // 使用 flushSync 确保状态立即更新
+                  } else if (data.type === 'tool_call_start') {
+                    // 工具名首次出现：展示卡片，参数尚未就绪
+                    const idx = data.index ?? 0;
+                    const name = data.name || '';
                     flushSync(() => {
-                      setThinkingStatus(''); // 立即清空思考状态
+                      setThinkingStatus('');
                       setToolCalls((prev) => {
-                        const newToolCall = {
-                          id: `tool_${Date.now()}_${prev.length}`,
-                          tool_name: data.tool_name,
-                          arguments: data.arguments,
-                          status: 'running',
-                          result: null,
-                          streaming_content: '', // 流式输出累积（如 Cursor Agent）
-                        };
-                        console.log('[SSE] 添加工具调用到列表:', newToolCall);
-                        return [...prev, newToolCall];
+                        const next = [...prev];
+                        while (next.length <= idx) next.push({ index: next.length, name: '', arguments: '', status: 'pending', result: null, streaming_content: '', id: `tool_${Date.now()}_${next.length}` });
+                        next[idx] = { ...next[idx], index: idx, name, id: next[idx].id || `tool_${Date.now()}_${idx}`, status: 'pending' };
+                        return next;
+                      });
+                    });
+                  } else if (data.type === 'tool_call_delta') {
+                    const idx = data.index ?? 0;
+                    const delta = data.arguments_delta || '';
+                    flushSync(() => {
+                      setToolCalls((prev) => {
+                        const next = [...prev];
+                        while (next.length <= idx) next.push({ index: next.length, name: '', arguments: '', status: 'pending', result: null, streaming_content: '', id: `tool_${Date.now()}_${next.length}` });
+                        next[idx] = { ...next[idx], arguments: (next[idx].arguments || '') + delta };
+                        return next;
+                      });
+                    });
+                  } else if (data.type === 'tool_call_ready') {
+                    const idx = data.index ?? 0;
+                    const name = data.name || '';
+                    const args = data.arguments ?? '{}';
+                    flushSync(() => {
+                      setThinkingStatus('');
+                      setToolCalls((prev) => {
+                        const next = [...prev];
+                        while (next.length <= idx) next.push({ index: next.length, name: '', arguments: '', status: 'pending', result: null, streaming_content: '', id: `tool_${Date.now()}_${next.length}` });
+                        next[idx] = { ...next[idx], index: idx, name: name || next[idx].name, arguments: args, status: 'waiting', id: next[idx].id || `tool_${Date.now()}_${idx}` };
+                        return next;
+                      });
+                    });
+                  } else if (data.type === 'tool_call_executing') {
+                    const idx = data.index ?? 0;
+                    flushSync(() => {
+                      setToolCalls((prev) => {
+                        const next = [...prev];
+                        if (idx < next.length) next[idx] = { ...next[idx], status: 'running' };
+                        return next;
+                      });
+                    });
+                  } else if (data.type === 'tool_call_done') {
+                    const idx = data.index ?? 0;
+                    const success = data.success !== false;
+                    flushSync(() => {
+                      setToolCalls((prev) => {
+                        const next = [...prev];
+                        if (idx < next.length) next[idx] = { ...next[idx], status: 'completed', result: next[idx].result, success };
+                        return next;
+                      });
+                    });
+                  } else if (data.type === 'tool_start') {
+                    // 兼容：无 index 时按原逻辑追加；有 index 时与 tool_call_* 对齐
+                    const idx = data.index;
+                    const toolName = data.tool_name || '';
+                    const toolArgs = data.arguments ?? '{}';
+                    flushSync(() => {
+                      setThinkingStatus('');
+                      setToolCalls((prev) => {
+                        if (typeof idx === 'number') {
+                          const next = [...prev];
+                          while (next.length <= idx) next.push({ index: next.length, name: '', arguments: '', status: 'running', result: null, streaming_content: '', id: `tool_${Date.now()}_${next.length}` });
+                          next[idx] = { ...next[idx], index: idx, name: toolName, arguments: toolArgs, status: 'running', id: next[idx].id || `tool_${Date.now()}_${idx}` };
+                          return next;
+                        }
+                        return [...prev, { id: `tool_${Date.now()}_${prev.length}`, tool_name: toolName, arguments: toolArgs, status: 'running', result: null, streaming_content: '' }];
                       });
                     });
                   } else if (data.type === 'tool_stream') {
@@ -222,7 +275,7 @@ export default function Chat() {
                       setToolCalls((prev) => {
                         const updated = [...prev];
                         for (let i = updated.length - 1; i >= 0; i--) {
-                          if (updated[i].tool_name === (data.tool_name || 'local_cursor_agent') && updated[i].status === 'running') {
+                          if ((updated[i].tool_name === (data.tool_name || 'local_cursor_agent') || updated[i].name === (data.tool_name || 'local_cursor_agent')) && updated[i].status === 'running') {
                             const cur = updated[i].streaming_content || '';
                             let next;
                             if (chunk.startsWith(cur)) next = chunk;
@@ -236,22 +289,22 @@ export default function Chat() {
                       });
                     });
                   } else if (data.type === 'tool_result') {
+                    const idx = data.index;
                     flushSync(() => {
-                    setToolCalls((prev) => {
-                      // 找到最近一个相同工具名且状态为running的工具调用
-                      const updated = [...prev];
-                      for (let i = updated.length - 1; i >= 0; i--) {
-                        if (updated[i].tool_name === data.tool_name && updated[i].status === 'running') {
-                          updated[i] = {
-                            ...updated[i],
-                            status: 'completed',
-                            result: data.result,
-                          };
-                          break;
+                      setToolCalls((prev) => {
+                        const updated = [...prev];
+                        if (typeof idx === 'number' && idx < updated.length) {
+                          updated[idx] = { ...updated[idx], status: 'completed', result: data.result };
+                        } else {
+                          for (let i = updated.length - 1; i >= 0; i--) {
+                            if ((updated[i].tool_name === data.tool_name || updated[i].name === data.tool_name) && updated[i].status === 'running') {
+                              updated[i] = { ...updated[i], status: 'completed', result: data.result };
+                              break;
+                            }
+                          }
                         }
-                      }
-                      return updated;
-                    });
+                        return updated;
+                      });
                     });
                   } else if (data.type === 'step_complete') {
                     // 步骤完成信号：立即重新加载对话，确保前一步骤已保存到 messages 中
@@ -516,7 +569,7 @@ export default function Chat() {
               // 检查 toolCalls 中的工具是否都在 lastAssistantMsg.tool_calls 中
               const allToolCallsSaved = toolCalls.every(tc => 
                 lastAssistantMsg.tool_calls.some(savedTc => 
-                  savedTc.function?.name === tc.tool_name
+                  savedTc.function?.name === (tc.name ?? tc.tool_name)
                 )
               );
               if (allToolCallsSaved) {
@@ -535,37 +588,38 @@ export default function Chat() {
                   {/* 显示工具调用 */}
                   <div className="tool-calls">
                   {toolCalls.map((toolCall) => {
-                    if (isToolPackageNav(toolCall.tool_name)) {
+                    const displayName = toolCall.name ?? toolCall.tool_name;
+                    if (isToolPackageNav(displayName)) {
                       return (
                         <div key={toolCall.id} className="tool-call-package-nav">
-                          {getToolPackageNavLabel(toolCall.tool_name, toolCall.arguments)}
+                          {getToolPackageNavLabel(displayName, toolCall.arguments)}
                         </div>
                       );
                     }
+                    const statusLabel = toolCall.status === 'pending' ? '⋯ 参数生成中' : toolCall.status === 'waiting' ? '⋯ 等待执行' : toolCall.status === 'running' ? '执行中...' : toolCall.status === 'completed' ? '✓ 完成' : '';
                     return (
                     <div key={toolCall.id} className={`tool-call ${toolCall.status}`}>
                       <div className="tool-call-header">
                         <span className="tool-icon">🔧</span>
-                        <span className="tool-name">{toolCall.tool_name}</span>
-                        {toolCall.status === 'running' && (
-                          <span className="tool-status">执行中...</span>
-                        )}
-                        {toolCall.status === 'completed' && (
-                          <span className="tool-status completed">✓ 完成</span>
+                        <span className="tool-name">{displayName}</span>
+                        {statusLabel && (
+                          <span className={`tool-status ${toolCall.status === 'completed' ? 'completed' : ''}`}>{statusLabel}</span>
                         )}
                       </div>
                       {toolCall.arguments && toolCall.arguments !== '{}' && (
-                        <div className="tool-arguments">
+                        <div className="tool-arguments tool-arguments-single-line">
                           <span className="tool-label">参数:</span>
-                          <code>
+                          <code className="tool-arguments-code" title={typeof toolCall.arguments === 'string' ? toolCall.arguments : JSON.stringify(toolCall.arguments)}>
                             {(() => {
                               try {
                                 const args = typeof toolCall.arguments === 'string'
                                   ? JSON.parse(toolCall.arguments)
                                   : toolCall.arguments;
-                                return JSON.stringify(args, null, 2);
+                                const str = JSON.stringify(args);
+                                return str.length > 120 ? str.slice(0, 120) + '…' : str;
                               } catch (e) {
-                                return toolCall.arguments;
+                                const s = String(toolCall.arguments);
+                                return s.length > 120 ? s.slice(0, 120) + '…' : s;
                               }
                             })()}
                           </code>
