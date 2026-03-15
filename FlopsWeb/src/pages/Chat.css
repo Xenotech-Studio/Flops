@@ -149,6 +149,13 @@
   border-bottom-left-radius: 4px;
 }
 
+.message.assistant .message-content.message-role-label {
+  padding-bottom: 0.25rem;
+  font-size: 0.9rem;
+  color: #666;
+  background: transparent;
+}
+
 .message.assistant .message-content.thinking-status {
   background: #f8f9fa;
   color: #666;
