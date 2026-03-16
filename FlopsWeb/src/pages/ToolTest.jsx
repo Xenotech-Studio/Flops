@@ -89,8 +89,9 @@ function setStoredCollapsed(collapsed) {
 const TESTABLE_TOOLS = new Set([
   'search_engine', 'read_pages',
   'get_current_time', 'get_weather', 'get_lunar_calendar', 'get_moon_phase',
-  'local_list_files', 'local_read_file', 'local_exec_command', 'local_detect_run_summary', 'local_cursor_agent',
+  'local_list_files', 'local_read_file', 'local_write_file', 'local_edit_file', 'local_exec_command', 'local_detect_run_summary', 'local_cursor_agent',
   'get_doc_tree', 'delete_doc', 'move_doc', 'read_doc', 'import_to_doc',
+  'typer_test', 'progress_test', 'generate_article_test',
 ]);
 
 function isTestable(toolName) {
@@ -395,6 +396,16 @@ function ToolResultNiceView({ toolName, result }) {
 
   if (toolName?.startsWith('local_')) {
     const err = result?.error;
+    const success = result?.success === true && !err;
+    const writtenPath = result?.path ?? result?.written_path ?? result?.file_path;
+    if ((toolName === 'local_write_file' || toolName === 'local_edit_file') && success) {
+      return (
+        <div className="tool-result-nice tool-result-local">
+          <div className="tool-result-status success">成功</div>
+          <p className="tool-result-msg">{toolName === 'local_write_file' ? '文件已写入' : '文件已修改'}{writtenPath ? `：${writtenPath}` : ''}</p>
+        </div>
+      );
+    }
     const out = result?.stdout ?? result?.output ?? (typeof res === 'string' ? res : null);
     const stderr = result?.stderr;
     const exitCode = result?.exit_code ?? result?.exitCode;
@@ -404,6 +415,7 @@ function ToolResultNiceView({ toolName, result }) {
     return (
       <div className="tool-result-nice tool-result-local">
         {err && <div className="tool-result-status error">{err}</div>}
+        {!err && <div className="tool-result-status success">成功</div>}
         {exitCode != null && <div className="tool-result-row"><span>退出码</span><strong>{exitCode}</strong></div>}
         {out && <pre className="tool-result-stdout">{out}</pre>}
         {stderr && <pre className="tool-result-stderr">{stderr}</pre>}
@@ -715,6 +727,14 @@ export default function ToolTest() {
               />
             ) : selected.domain_path === '/tools/flowdoc' ? (
               <FlowDocTestPanel
+                domainPath={selected.domain_path}
+                toolName={selected.tool_name}
+                getAuthHeaders={getAuthHeaders}
+                paramsSidebarWidth={paramsSidebarWidth}
+                onParamsResize={handleParamsWidthChange}
+              />
+            ) : selected.domain_path === '/tools/dev' ? (
+              <DevToolsTestPanel
                 domainPath={selected.domain_path}
                 toolName={selected.tool_name}
                 getAuthHeaders={getAuthHeaders}
@@ -1188,6 +1208,95 @@ function ExecutorTestWrap({ selected, getAuthHeaders, paramsSidebarWidth, onPara
   );
 }
 
+/** 开发/测试工具包：typer_test、progress_test、generate_article_test */
+function DevToolsTestPanel({ domainPath, toolName, getAuthHeaders, paramsSidebarWidth, onParamsResize }) {
+  const storageKey = `dev_${toolName}`;
+  const stored = getStoredParams(storageKey);
+  const [loading, setLoading] = useState(false);
+  const [result, setResult] = useState(null);
+  const [error, setError] = useState(null);
+  const [lastRequest, setLastRequest] = useState(null);
+
+  const [message, setMessage] = useState(stored.message ?? '你好，这是打字机测试。');
+  const [delayPerChar, setDelayPerChar] = useState(stored.delayPerChar !== undefined ? Number(stored.delayPerChar) : 0.05);
+  const [total, setTotal] = useState(stored.total !== undefined ? Number(stored.total) : 10);
+  const [delay, setDelay] = useState(stored.delay !== undefined ? Number(stored.delay) : 0.3);
+  const [topic, setTopic] = useState(stored.topic ?? '');
+
+  useEffect(() => {
+    setStoredParams(storageKey, { message, delayPerChar, total, delay, topic });
+  }, [storageKey, message, delayPerChar, total, delay, topic]);
+
+  const runTest = async (args) => {
+    setError(null);
+    setResult(null);
+    setLoading(true);
+    const payload = { domain_path: domainPath, tool_name: toolName, arguments: args };
+    try {
+      const res = await fetch(`${API_BASE}/tools/test`, {
+        method: 'POST',
+        headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setError(data.detail || data.error || res.statusText);
+        return;
+      }
+      setLastRequest(payload);
+      setResult(data);
+    } catch (e) {
+      setError(e.message || '请求失败');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleSubmit = (e) => {
+    e.preventDefault();
+    if (toolName === 'typer_test') {
+      runTest({ message: message.trim() || '', delay_per_char: Number(delayPerChar) || 0.05 });
+    } else if (toolName === 'progress_test') {
+      runTest({ total: Number(total) || 10, delay: Number(delay) || 0.3 });
+    } else if (toolName === 'generate_article_test') {
+      runTest(topic.trim() ? { topic: topic.trim() } : {});
+    }
+  };
+
+  return (
+    <div className="tool-test-panel">
+      <ResizablePanelLayout
+        leftWidth={paramsSidebarWidth ?? DEFAULT_PARAMS_WIDTH}
+        onLeftWidthChange={onParamsResize}
+        left={
+          <>
+            <div className="tool-test-params-title">{toolName}</div>
+            <form onSubmit={handleSubmit} className="tool-test-form">
+              {toolName === 'typer_test' && (
+                <>
+                  <label><span>message</span><input type="text" value={message} onChange={(e) => setMessage(e.target.value)} placeholder="要逐字输出的内容" /></label>
+                  <label><span>delay_per_char（秒）</span><input type="number" step="0.01" min="0" value={delayPerChar} onChange={(e) => setDelayPerChar(e.target.value)} /></label>
+                </>
+              )}
+              {toolName === 'progress_test' && (
+                <>
+                  <label><span>total（步数）</span><input type="number" min="1" value={total} onChange={(e) => setTotal(e.target.value)} /></label>
+                  <label><span>delay（秒/步）</span><input type="number" step="0.1" min="0" value={delay} onChange={(e) => setDelay(e.target.value)} /></label>
+                </>
+              )}
+              {toolName === 'generate_article_test' && (
+                <label><span>topic（可选）</span><input type="text" value={topic} onChange={(e) => setTopic(e.target.value)} placeholder="例如：春天的公园" /></label>
+              )}
+              <button type="submit" disabled={loading}>{loading ? '执行中…' : '执行'}</button>
+            </form>
+          </>
+        }
+        right={<ToolTestResultPanel toolName={toolName} result={result} error={error} requestPayload={lastRequest} />}
+      />
+    </div>
+  );
+}
+
 function GeneralAstroTestPanel({ domainPath, toolName, getAuthHeaders, paramsSidebarWidth, onParamsResize }) {
   const stored = getStoredParams(toolName);
   const [loading, setLoading] = useState(false);
@@ -1314,10 +1423,13 @@ function ExecutorToolTestPanel({ domainPath, toolName, getAuthHeaders, executorI
   const [cwd, setCwd] = useState(stored.cwd ?? '');
   const [timeoutSeconds, setTimeoutSeconds] = useState(stored.timeoutSeconds !== undefined ? stored.timeoutSeconds : 120);
   const [prompt, setPrompt] = useState(stored.prompt ?? '');
+  const [content, setContent] = useState(stored.content ?? '');
+  const [oldString, setOldString] = useState(stored.oldString ?? '');
+  const [newString, setNewString] = useState(stored.newString ?? '');
 
   useEffect(() => {
-    setStoredParams(toolName, { path, maxDepth, maxBytes, command, cwd, timeoutSeconds, prompt });
-  }, [toolName, path, maxDepth, maxBytes, command, cwd, timeoutSeconds, prompt]);
+    setStoredParams(toolName, { path, maxDepth, maxBytes, command, cwd, timeoutSeconds, prompt, content, oldString, newString });
+  }, [toolName, path, maxDepth, maxBytes, command, cwd, timeoutSeconds, prompt, content, oldString, newString]);
 
   const runTest = async (args) => {
     const fullArgs = { ...args, executor_id: executorId };
@@ -1355,6 +1467,24 @@ function ExecutorToolTestPanel({ domainPath, toolName, getAuthHeaders, executorI
         return;
       }
       runTest({ path: path.trim(), max_bytes: maxBytes });
+    } else if (toolName === 'local_write_file') {
+      if (!path.trim()) {
+        setError('请填写文件路径');
+        return;
+      }
+      runTest({ path: path.trim(), content });
+    } else if (toolName === 'local_edit_file') {
+      if (!path.trim()) {
+        setError('请填写文件路径');
+        return;
+      }
+      const oldVal = oldString.trim() || undefined;
+      const newVal = newString;
+      if (oldVal === undefined) {
+        setError('请填写要替换的原文（old_string）');
+        return;
+      }
+      runTest({ path: path.trim(), old_string: oldVal, new_string: newVal });
     } else if (toolName === 'local_exec_command') {
       if (!command.trim()) {
         setError('请填写命令');
@@ -1400,6 +1530,19 @@ function ExecutorToolTestPanel({ domainPath, toolName, getAuthHeaders, executorI
           <>
             <label><span>文件路径</span><input type="text" value={path} onChange={(e) => setPath(e.target.value)} placeholder="README.md" /></label>
             <label><span>最大字节数</span><input type="number" value={maxBytes} onChange={(e) => setMaxBytes(Number(e.target.value) || 200000)} /></label>
+          </>
+        )}
+        {toolName === 'local_write_file' && (
+          <>
+            <label><span>文件路径（相对工作区或绝对路径）</span><input type="text" value={path} onChange={(e) => setPath(e.target.value)} placeholder="test.txt 或 subdir/note.md" /></label>
+            <label><span>文件内容（整文件覆盖写入）</span><textarea value={content} onChange={(e) => setContent(e.target.value)} rows={10} placeholder="输入要写入的完整内容..." /></label>
+          </>
+        )}
+        {toolName === 'local_edit_file' && (
+          <>
+            <label><span>文件路径</span><input type="text" value={path} onChange={(e) => setPath(e.target.value)} placeholder="README.md" /></label>
+            <label><span>要替换的原文（old_string，需与文件内连续片段完全一致）</span><textarea value={oldString} onChange={(e) => setOldString(e.target.value)} rows={3} placeholder="精确原文" /></label>
+            <label><span>替换后的内容（new_string，留空表示删除该段）</span><textarea value={newString} onChange={(e) => setNewString(e.target.value)} rows={3} placeholder="新内容或留空" /></label>
           </>
         )}
         {toolName === 'local_exec_command' && (
