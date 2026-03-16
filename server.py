@@ -1872,6 +1872,13 @@ async def test_tool(
                 if u is not None:
                     args["items"] = [{"url": str(u), **({"title": t} if t is not None else {})}]
             result = await handler(**{**args, "api_key": api_key, "model": model})
+        elif tool_name == "generate_article_test":
+            topic = (arguments.get("topic") or arguments.get("prompt") or "").strip()
+            model_id = (arguments.get("model_id") or "").strip() or _get_article_gen_model_for_user(user_id)
+            api_key = _get_litellm_api_key(model_id)
+            result = await handler(
+                topic=topic, stream_sink=None, model_id=model_id, api_key=api_key
+            )
         else:
             result = await handler(**arguments)
         return result
