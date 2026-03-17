@@ -1700,14 +1700,15 @@ function ExecutorToolTestPanel({ domainPath, toolName, getAuthHeaders, executorI
   const [command, setCommand] = useState(stored.command ?? '');
   const [cwd, setCwd] = useState(stored.cwd ?? '');
   const [timeoutSeconds, setTimeoutSeconds] = useState(stored.timeoutSeconds !== undefined ? stored.timeoutSeconds : 120);
+  const [execDescription, setExecDescription] = useState(stored.description ?? '');
   const [prompt, setPrompt] = useState(stored.prompt ?? '');
   const [content, setContent] = useState(stored.content ?? '');
   const [oldString, setOldString] = useState(stored.oldString ?? '');
   const [newString, setNewString] = useState(stored.newString ?? '');
 
   useEffect(() => {
-    setStoredParams(toolName, { path, maxDepth, maxBytes, command, cwd, timeoutSeconds, prompt, content, oldString, newString });
-  }, [toolName, path, maxDepth, maxBytes, command, cwd, timeoutSeconds, prompt, content, oldString, newString]);
+    setStoredParams(toolName, { path, maxDepth, maxBytes, command, cwd, timeoutSeconds, description: execDescription, prompt, content, oldString, newString });
+  }, [toolName, path, maxDepth, maxBytes, command, cwd, timeoutSeconds, execDescription, prompt, content, oldString, newString]);
 
   const runTest = async (args) => {
     const fullArgs = { ...args, executor_id: executorId };
@@ -1768,7 +1769,7 @@ function ExecutorToolTestPanel({ domainPath, toolName, getAuthHeaders, executorI
         setError('请填写命令');
         return;
       }
-      runTest({ command: command.trim(), cwd: cwd.trim() || undefined, timeout_seconds: timeoutSeconds });
+      runTest({ description: execDescription.trim() || undefined, command: command.trim(), cwd: cwd.trim() || undefined, timeout_seconds: timeoutSeconds });
     } else if (toolName === 'local_detect_run_summary') {
       runTest({ path: path.trim() || undefined });
     } else if (toolName === 'local_cursor_agent') {
@@ -1825,6 +1826,7 @@ function ExecutorToolTestPanel({ domainPath, toolName, getAuthHeaders, executorI
         )}
         {toolName === 'local_exec_command' && (
           <>
+            <label><span>目的（可选）</span><input type="text" value={execDescription} onChange={(e) => setExecDescription(e.target.value)} placeholder="列出目录、安装依赖 等" /></label>
             <label><span>命令</span><input type="text" value={command} onChange={(e) => setCommand(e.target.value)} placeholder="ls -la" /></label>
             <label><span>工作目录（可选）</span><input type="text" value={cwd} onChange={(e) => setCwd(e.target.value)} placeholder="." /></label>
             <label><span>超时秒数</span><input type="number" value={timeoutSeconds} onChange={(e) => setTimeoutSeconds(Number(e.target.value) || 120)} /></label>

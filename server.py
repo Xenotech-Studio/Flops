@@ -2515,14 +2515,15 @@ LOCAL_EXECUTOR_TOOLS = [
         "type": "function",
         "function": {
             "name": "local_exec_command",
-            "description": "在本地执行端上执行命令行命令。适合 git clone、安装依赖、运行构建/测试命令。返回 exit_code/stdout/stderr。可选传 executor_id 指定在哪台设备执行。",
+            "description": "在本地执行端上执行命令行命令。适合 git clone、安装依赖、运行构建/测试命令。返回 exit_code/stdout/stderr。调用时请先输出 description（目的描述），再输出 command 等其余字段，便于界面流式展示。可选传 executor_id 指定在哪台设备执行。",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "executor_id": {"type": "string", "description": "可选。目标执行端ID（device_id）。不填则使用当前会话绑定的设备。"},
+                    "description": {"type": "string", "description": "该命令的极简短目的描述（几个字），用于界面展示，例如：列出目录、安装依赖、运行测试。请优先输出此字段。不填则界面显示为「终端命令」。"},
                     "command": {"type": "string", "description": "命令字符串，例如 git clone https://..."},
                     "cwd": {"type": "string", "description": "可选。工作目录（相对本地工作区根目录或绝对路径）"},
-                    "timeout_seconds": {"type": "integer", "description": "可选。超时秒数，默认120"}
+                    "timeout_seconds": {"type": "integer", "description": "可选。超时秒数，默认120"},
+                    "executor_id": {"type": "string", "description": "可选。目标执行端ID（device_id）。不填则使用当前会话绑定的设备。"}
                 },
                 "required": ["command"]
             }
