@@ -1,6 +1,8 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { useAuthContext } from '../userSystem/app/index.js';
+import { ToolBlockRenderer } from '../flops-chat-ui';
+import '../flops-chat-ui/chat-ui.css';
 import './ToolTest.css';
 
 const API_BASE = '/api';
@@ -126,28 +128,228 @@ function validateSelection(catalog, selected) {
   return hasTool ? selected : null;
 }
 
-// ---------- 结果展示：仅渲染当前 tab 的内容体（供 ToolTestResultPanel 使用） ----------
-function ToolTestResultBody({ toolName, result, requestPayload, tab }) {
-  if (tab === 'request' && requestPayload != null) {
-    return <pre className="tool-test-result-raw">{JSON.stringify(requestPayload, null, 2)}</pre>;
+/**
+ * 调用流式工具测试 API，解析 SSE，与聊天界面同一套协议（tool_call_start/delta/ready/executing + tool_result_chunk/tool_result）。
+ * onChunk(block) 每次 block 更新时调用；onResult(result, requestPayload) 收到 tool_result 时调用；onError(message) 失败时调用。
+ */
+async function runToolTestStream({
+  domainPath,
+  toolName,
+  arguments: args,
+  getAuthHeaders,
+  onChunk,
+  onResult,
+  onError,
+}) {
+  const requestPayload = { domain_path: domainPath, tool_name: toolName, arguments: args ?? {} };
+  let res;
+  try {
+    res = await fetch(`${API_BASE}/tools/test/stream`, {
+      method: 'POST',
+      headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+      body: JSON.stringify(requestPayload),
+    });
+  } catch (e) {
+    onError(e.message || '网络错误');
+    return;
   }
-  if (!result) return null;
-  if (tab === 'json') {
-    return <pre className="tool-test-result-raw">{JSON.stringify(result, null, 2)}</pre>;
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    onError(data.detail || data.error || res.statusText);
+    return;
   }
-  return <ToolResultNiceView toolName={toolName} result={result} />;
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder('utf-8');
+  let buffer = '';
+  let currentBlock = null;
+  let liveResult = {};
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let idx;
+      while ((idx = buffer.indexOf('\n\n')) !== -1) {
+        const line = buffer.slice(0, idx).trim();
+        buffer = buffer.slice(idx + 2);
+        if (!line.startsWith('data: ')) continue;
+        try {
+          const data = JSON.parse(line.slice(6));
+          if (data.type === 'tool_call_start') {
+            currentBlock = {
+              type: 'tool',
+              tool_name: data.name || toolName,
+              status: 'pending',
+              arguments: '',
+              result: null,
+            };
+            onChunk(currentBlock);
+          } else if (data.type === 'tool_call_delta') {
+            if (currentBlock) {
+              currentBlock = {
+                ...currentBlock,
+                arguments: (currentBlock.arguments || '') + (data.arguments_delta || ''),
+              };
+              onChunk(currentBlock);
+            }
+          } else if (data.type === 'tool_call_ready') {
+            if (currentBlock) {
+              currentBlock = {
+                ...currentBlock,
+                arguments: data.arguments ?? currentBlock.arguments ?? '{}',
+                status: 'waiting',
+              };
+              onChunk(currentBlock);
+            }
+          } else if (data.type === 'tool_call_executing') {
+            if (currentBlock) {
+              currentBlock = { ...currentBlock, status: 'running', result: {} };
+              onChunk(currentBlock);
+            }
+          } else if (data.type === 'tool_result_chunk') {
+            if (currentBlock) {
+              if (typeof data.stdout_append === 'string') {
+                liveResult.stdout = (liveResult.stdout || '') + data.stdout_append;
+              }
+              if (data.set != null && typeof data.set === 'object') {
+                liveResult = { ...liveResult, ...data.set };
+              }
+              currentBlock = { ...currentBlock, status: 'running', result: { ...liveResult } };
+              onChunk(currentBlock);
+            }
+          } else if (data.type === 'tool_result') {
+            const final = data.result != null ? data.result : { success: true };
+            onResult(final, requestPayload);
+            return;
+          }
+        } catch (_) {}
+      }
+    }
+    onError('流结束未收到结果');
+  } catch (e) {
+    onError(e.message || '流读取失败');
+  }
 }
 
-// 整个右侧结果区域：无结果时占位提示，有结果时顶部 tab（调用JSON | 结果友好 | 结果JSON）+ 内容，默认选中结果（友好显示）
-function ToolTestResultPanel({ toolName, result, error, requestPayload }) {
-  const [tab, setTab] = useState('nice');
+/**
+ * 模拟 LLM 流式：将完整 requestPayload 的 JSON 字符串逐块输出，用于「调用JSON」tab。
+ * 当 isActive 且 payload 存在时，从 '' 开始按块（约 2–8 字符、35–50ms）追加，返回当前已输出字符串。
+ */
+function useStreamRequestJson(payload, isActive) {
+  const [streamed, setStreamed] = useState('');
+  useEffect(() => {
+    if (!isActive || payload == null) return;
+    const full = JSON.stringify(payload, null, 2);
+    setStreamed('');
+    let i = 0;
+    const t = setInterval(() => {
+      if (i >= full.length) {
+        clearInterval(t);
+        return;
+      }
+      const chunkSize = Math.min(
+        Math.max(2, Math.floor(2 + Math.random() * 6)),
+        full.length - i
+      );
+      i += chunkSize;
+      setStreamed(full.slice(0, i));
+    }, 40);
+    return () => clearInterval(t);
+  }, [isActive, payload]);
+  return streamed;
+}
+
+/** 构造与对话列表同构的 tool block，供 ToolBlockRenderer 渲染「结果（模拟）」 */
+function buildSimulateBlock(toolName, requestPayload, result) {
+  const args = requestPayload?.arguments;
+  const argsStr =
+    typeof args === 'object' && args !== null
+      ? JSON.stringify(args)
+      : typeof args === 'string'
+        ? args
+        : '{}';
+  return {
+    type: 'tool',
+    tool_name: toolName,
+    status: 'completed',
+    arguments: argsStr,
+    result: result,
+  };
+}
+
+// ---------- 结果展示：仅渲染当前 tab 的内容体（供 ToolTestResultPanel 使用） ----------
+function ToolTestResultBody({
+  domainPath,
+  toolName,
+  result,
+  requestPayload,
+  liveBlock,
+  streamedRequestJson,
+  tab,
+  toolCardViewMode,
+  setToolCardMode,
+}) {
+  if (tab === 'request') {
+    // 优先使用「整段 JSON 流式」模拟（与真实 LLM 逐字输出一致）；否则用 liveBlock.arguments 或 requestPayload
+    if (streamedRequestJson != null && streamedRequestJson !== '') {
+      return <pre className="tool-test-result-raw">{streamedRequestJson}</pre>;
+    }
+    const displayPayload =
+      liveBlock != null && liveBlock.arguments != null
+        ? { domain_path: domainPath, tool_name: toolName, arguments: liveBlock.arguments }
+        : requestPayload;
+    if (displayPayload == null) return null;
+    return <pre className="tool-test-result-raw">{JSON.stringify(displayPayload, null, 2)}</pre>;
+  }
+  const displayResult = result ?? liveBlock?.result;
+  if (tab === 'json') {
+    if (displayResult == null) return null;
+    return <pre className="tool-test-result-raw">{JSON.stringify(displayResult, null, 2)}</pre>;
+  }
+  if (tab === 'simulate') {
+    const block =
+      liveBlock != null && liveBlock.tool_name === toolName
+        ? liveBlock
+        : result != null && requestPayload != null
+          ? buildSimulateBlock(toolName, requestPayload, result)
+          : null;
+    if (!block) return null;
+    const cardKey = 'tool-test-simulate';
+    return (
+      <div className="tool-cards-wrap">
+        <ToolBlockRenderer
+          block={block}
+          cardKey={cardKey}
+          conversationId={undefined}
+          toolCardViewMode={toolCardViewMode}
+          setToolCardMode={setToolCardMode}
+          stickyExpandVisibleByKey={{}}
+          fileCardScrollRefs={{}}
+          onSafetyDecision={undefined}
+          submittingSafetyReviewId={null}
+        />
+      </div>
+    );
+  }
+  if (displayResult == null) return null;
+  return <ToolResultNiceView toolName={toolName} result={displayResult} />;
+}
+
+// 整个右侧结果区域：无结果时占位提示，有结果或流式 block 时顶部 tab + 内容，默认选中结果（模拟）
+function ToolTestResultPanel({ domainPath, toolName, result, error, requestPayload, liveBlock, streamedRequestJson }) {
+  const [tab, setTab] = useState('simulate');
+  const [toolCardViewMode, setToolCardViewMode] = useState({ 'tool-test-simulate': 'preview' });
+  const setToolCardMode = useCallback((cardKey, mode) => {
+    setToolCardViewMode((prev) => ({ ...prev, [cardKey]: mode }));
+  }, []);
+  const hasContent = result || liveBlock || error || (streamedRequestJson != null && streamedRequestJson !== '');
   return (
     <>
       {error && <div className="tool-test-error">{error}</div>}
-      {!result && !error && (
+      {!hasContent && (
         <div className="tool-test-result-placeholder">运行工具以获取结果</div>
       )}
-      {result && (
+      {hasContent && (
         <>
           <div className="tool-test-result-tabs">
             <button
@@ -156,6 +358,13 @@ function ToolTestResultPanel({ toolName, result, error, requestPayload }) {
               onClick={() => setTab('request')}
             >
               调用JSON
+            </button>
+            <button
+              type="button"
+              className={tab === 'simulate' ? 'active' : ''}
+              onClick={() => setTab('simulate')}
+            >
+              结果（模拟）
             </button>
             <button
               type="button"
@@ -173,7 +382,17 @@ function ToolTestResultPanel({ toolName, result, error, requestPayload }) {
             </button>
           </div>
           <div className="tool-test-result-body">
-            <ToolTestResultBody toolName={toolName} result={result} requestPayload={requestPayload} tab={tab} />
+            <ToolTestResultBody
+              domainPath={domainPath}
+              toolName={toolName}
+              result={result}
+              requestPayload={requestPayload}
+              liveBlock={liveBlock}
+              streamedRequestJson={streamedRequestJson}
+              tab={tab}
+              toolCardViewMode={toolCardViewMode}
+              setToolCardMode={setToolCardMode}
+            />
           </div>
         </>
       )}
@@ -775,6 +994,8 @@ function SearchTestPanel({ domainPath, toolName, getAuthHeaders, paramsSidebarWi
   const [result, setResult] = useState(null);
   const [error, setError] = useState(null);
   const [lastRequest, setLastRequest] = useState(null);
+  const [liveBlock, setLiveBlock] = useState(null);
+  const streamedRequestJson = useStreamRequestJson(lastRequest, loading);
   const saveTimeoutRef = useRef(null);
 
   useEffect(() => {
@@ -821,26 +1042,26 @@ function SearchTestPanel({ domainPath, toolName, getAuthHeaders, paramsSidebarWi
     }
     setError(null);
     setResult(null);
+    setLastRequest({ domain_path: domainPath, tool_name: toolName, arguments: args });
+    setLiveBlock(null);
     setLoading(true);
-    const payload = { domain_path: domainPath, tool_name: toolName, arguments: args };
-    try {
-      const res = await fetch(`${API_BASE}/tools/test`, {
-        method: 'POST',
-        headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        setError(data.detail || data.error || res.statusText);
-        return;
-      }
-      setLastRequest(payload);
-      setResult(data);
-    } catch (e) {
-      setError(e.message || '请求失败');
-    } finally {
-      setLoading(false);
-    }
+    await runToolTestStream({
+      domainPath,
+      toolName,
+      arguments: args,
+      getAuthHeaders,
+      onChunk: setLiveBlock,
+      onResult: (res, payload) => {
+        setResult(res);
+        setLastRequest(payload);
+        setLiveBlock((prev) => (prev ? { ...prev, status: 'completed', result: res } : buildSimulateBlock(toolName, payload, res)));
+        setLoading(false);
+      },
+      onError: (msg) => {
+        setError(msg);
+        setLoading(false);
+      },
+    });
   };
 
   return (
@@ -904,7 +1125,17 @@ function SearchTestPanel({ domainPath, toolName, getAuthHeaders, paramsSidebarWi
           </form>
           </>
         }
-        right={<ToolTestResultPanel toolName="search_engine" result={result} error={error} requestPayload={lastRequest} />}
+        right={
+          <ToolTestResultPanel
+            domainPath={domainPath}
+            toolName="search_engine"
+            result={result}
+            error={error}
+            requestPayload={lastRequest}
+            liveBlock={liveBlock}
+            streamedRequestJson={streamedRequestJson}
+          />
+        }
       />
     </div>
   );
@@ -918,6 +1149,8 @@ function ReadPagesTestPanel({ domainPath, toolName, getAuthHeaders, paramsSideba
   const [result, setResult] = useState(null);
   const [error, setError] = useState(null);
   const [lastRequest, setLastRequest] = useState(null);
+  const [liveBlock, setLiveBlock] = useState(null);
+  const streamedRequestJson = useStreamRequestJson(lastRequest, loading);
   const saveTimeoutRef = useRef(null);
 
   useEffect(() => {
@@ -945,26 +1178,26 @@ function ReadPagesTestPanel({ domainPath, toolName, getAuthHeaders, paramsSideba
     if (goal.trim()) args.goal = goal.trim();
     setError(null);
     setResult(null);
+    setLastRequest({ domain_path: domainPath, tool_name: toolName, arguments: args });
+    setLiveBlock(null);
     setLoading(true);
-    const payload = { domain_path: domainPath, tool_name: toolName, arguments: args };
-    try {
-      const res = await fetch(`${API_BASE}/tools/test`, {
-        method: 'POST',
-        headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        setError(data.detail || data.error || res.statusText);
-        return;
-      }
-      setLastRequest(payload);
-      setResult(data);
-    } catch (e) {
-      setError(e.message || '请求失败');
-    } finally {
-      setLoading(false);
-    }
+    await runToolTestStream({
+      domainPath,
+      toolName,
+      arguments: args,
+      getAuthHeaders,
+      onChunk: setLiveBlock,
+      onResult: (res, payload) => {
+        setResult(res);
+        setLastRequest(payload);
+        setLiveBlock((prev) => (prev ? { ...prev, status: 'completed', result: res } : buildSimulateBlock(toolName, payload, res)));
+        setLoading(false);
+      },
+      onError: (msg) => {
+        setError(msg);
+        setLoading(false);
+      },
+    });
   };
 
   return (
@@ -997,7 +1230,15 @@ function ReadPagesTestPanel({ domainPath, toolName, getAuthHeaders, paramsSideba
           </form>
         </aside>
         <div className="tool-test-panel-result">
-          <ToolTestResultPanel toolName="read_pages" result={result} error={error} requestPayload={lastRequest} />
+          <ToolTestResultPanel
+            domainPath={domainPath}
+            toolName="read_pages"
+            result={result}
+            error={error}
+            requestPayload={lastRequest}
+            liveBlock={liveBlock}
+            streamedRequestJson={streamedRequestJson}
+          />
         </div>
       </div>
     </div>
@@ -1010,6 +1251,8 @@ function FlowDocTestPanel({ domainPath, toolName, getAuthHeaders, paramsSidebarW
   const [result, setResult] = useState(null);
   const [error, setError] = useState(null);
   const [lastRequest, setLastRequest] = useState(null);
+  const [liveBlock, setLiveBlock] = useState(null);
+  const streamedRequestJson = useStreamRequestJson(lastRequest, loading);
   const [rootId, setRootId] = useState(stored.rootId ?? '');
   const [itemIdsText, setItemIdsText] = useState(stored.itemIdsText ?? '');
   const [itemId, setItemId] = useState(stored.itemId ?? '');
@@ -1026,26 +1269,26 @@ function FlowDocTestPanel({ domainPath, toolName, getAuthHeaders, paramsSidebarW
   const runTest = async (args) => {
     setError(null);
     setResult(null);
+    setLastRequest({ domain_path: domainPath, tool_name: toolName, arguments: args });
+    setLiveBlock(null);
     setLoading(true);
-    const payload = { domain_path: domainPath, tool_name: toolName, arguments: args };
-    try {
-      const res = await fetch(`${API_BASE}/tools/test`, {
-        method: 'POST',
-        headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        setError(data.detail || data.error || res.statusText);
-        return;
-      }
-      setLastRequest(payload);
-      setResult(data);
-    } catch (e) {
-      setError(e.message || '请求失败');
-    } finally {
-      setLoading(false);
-    }
+    await runToolTestStream({
+      domainPath,
+      toolName,
+      arguments: args,
+      getAuthHeaders,
+      onChunk: setLiveBlock,
+      onResult: (res, payload) => {
+        setResult(res);
+        setLastRequest(payload);
+        setLiveBlock((prev) => (prev ? { ...prev, status: 'completed', result: res } : buildSimulateBlock(toolName, payload, res)));
+        setLoading(false);
+      },
+      onError: (msg) => {
+        setError(msg);
+        setLoading(false);
+      },
+    });
   };
 
   const handleSubmit = (e) => {
@@ -1123,7 +1366,17 @@ function FlowDocTestPanel({ domainPath, toolName, getAuthHeaders, paramsSidebarW
           </form>
           </>
         }
-        right={<ToolTestResultPanel toolName={toolName} result={result} error={error} requestPayload={lastRequest} />}
+        right={
+          <ToolTestResultPanel
+            domainPath={domainPath}
+            toolName={toolName}
+            result={result}
+            error={error}
+            requestPayload={lastRequest}
+            liveBlock={liveBlock}
+            streamedRequestJson={streamedRequestJson}
+          />
+        }
       />
     </div>
   );
@@ -1216,6 +1469,8 @@ function DevToolsTestPanel({ domainPath, toolName, getAuthHeaders, paramsSidebar
   const [result, setResult] = useState(null);
   const [error, setError] = useState(null);
   const [lastRequest, setLastRequest] = useState(null);
+  const [liveBlock, setLiveBlock] = useState(null);
+  const streamedRequestJson = useStreamRequestJson(lastRequest, loading);
 
   const [message, setMessage] = useState(stored.message ?? '你好，这是打字机测试。');
   const [delayPerChar, setDelayPerChar] = useState(stored.delayPerChar !== undefined ? Number(stored.delayPerChar) : 0.05);
@@ -1230,26 +1485,26 @@ function DevToolsTestPanel({ domainPath, toolName, getAuthHeaders, paramsSidebar
   const runTest = async (args) => {
     setError(null);
     setResult(null);
+    setLastRequest({ domain_path: domainPath, tool_name: toolName, arguments: args });
+    setLiveBlock(null);
     setLoading(true);
-    const payload = { domain_path: domainPath, tool_name: toolName, arguments: args };
-    try {
-      const res = await fetch(`${API_BASE}/tools/test`, {
-        method: 'POST',
-        headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        setError(data.detail || data.error || res.statusText);
-        return;
-      }
-      setLastRequest(payload);
-      setResult(data);
-    } catch (e) {
-      setError(e.message || '请求失败');
-    } finally {
-      setLoading(false);
-    }
+    await runToolTestStream({
+      domainPath,
+      toolName,
+      arguments: args,
+      getAuthHeaders,
+      onChunk: setLiveBlock,
+      onResult: (res, payload) => {
+        setResult(res);
+        setLastRequest(payload);
+        setLiveBlock((prev) => (prev ? { ...prev, status: 'completed', result: res } : buildSimulateBlock(toolName, payload, res)));
+        setLoading(false);
+      },
+      onError: (msg) => {
+        setError(msg);
+        setLoading(false);
+      },
+    });
   };
 
   const handleSubmit = (e) => {
@@ -1291,7 +1546,16 @@ function DevToolsTestPanel({ domainPath, toolName, getAuthHeaders, paramsSidebar
             </form>
           </>
         }
-        right={<ToolTestResultPanel toolName={toolName} result={result} error={error} requestPayload={lastRequest} />}
+        right={
+          <ToolTestResultPanel
+            domainPath={domainPath}
+            toolName={toolName}
+            result={result}
+            error={error}
+            requestPayload={lastRequest}
+            liveBlock={liveBlock}
+          />
+        }
       />
     </div>
   );
@@ -1303,6 +1567,8 @@ function GeneralAstroTestPanel({ domainPath, toolName, getAuthHeaders, paramsSid
   const [result, setResult] = useState(null);
   const [error, setError] = useState(null);
   const [lastRequest, setLastRequest] = useState(null);
+  const [liveBlock, setLiveBlock] = useState(null);
+  const streamedRequestJson = useStreamRequestJson(lastRequest, loading);
 
   const [year, setYear] = useState(stored.year ?? new Date().getFullYear());
   const [month, setMonth] = useState(stored.month ?? new Date().getMonth() + 1);
@@ -1321,26 +1587,26 @@ function GeneralAstroTestPanel({ domainPath, toolName, getAuthHeaders, paramsSid
   const runTest = async (args) => {
     setError(null);
     setResult(null);
+    setLastRequest({ domain_path: domainPath, tool_name: toolName, arguments: args });
+    setLiveBlock(null);
     setLoading(true);
-    const payload = { domain_path: domainPath, tool_name: toolName, arguments: args };
-    try {
-      const res = await fetch(`${API_BASE}/tools/test`, {
-        method: 'POST',
-        headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        setError(data.detail || data.error || res.statusText);
-        return;
-      }
-      setLastRequest(payload);
-      setResult(data);
-    } catch (e) {
-      setError(e.message || '请求失败');
-    } finally {
-      setLoading(false);
-    }
+    await runToolTestStream({
+      domainPath,
+      toolName,
+      arguments: args,
+      getAuthHeaders,
+      onChunk: setLiveBlock,
+      onResult: (res, payload) => {
+        setResult(res);
+        setLastRequest(payload);
+        setLiveBlock((prev) => (prev ? { ...prev, status: 'completed', result: res } : buildSimulateBlock(toolName, payload, res)));
+        setLoading(false);
+      },
+      onError: (msg) => {
+        setError(msg);
+        setLoading(false);
+      },
+    });
   };
 
   const handleSubmit = (e) => {
@@ -1403,7 +1669,17 @@ function GeneralAstroTestPanel({ domainPath, toolName, getAuthHeaders, paramsSid
           </form>
           </>
         }
-        right={<ToolTestResultPanel toolName={toolName} result={result} error={error} requestPayload={lastRequest} />}
+        right={
+          <ToolTestResultPanel
+            domainPath={domainPath}
+            toolName={toolName}
+            result={result}
+            error={error}
+            requestPayload={lastRequest}
+            liveBlock={liveBlock}
+            streamedRequestJson={streamedRequestJson}
+          />
+        }
       />
     </div>
   );
@@ -1415,6 +1691,8 @@ function ExecutorToolTestPanel({ domainPath, toolName, getAuthHeaders, executorI
   const [result, setResult] = useState(null);
   const [error, setError] = useState(null);
   const [lastRequest, setLastRequest] = useState(null);
+  const [liveBlock, setLiveBlock] = useState(null);
+  const streamedRequestJson = useStreamRequestJson(lastRequest, loading);
 
   const [path, setPath] = useState(stored.path ?? '.');
   const [maxDepth, setMaxDepth] = useState(stored.maxDepth !== undefined ? stored.maxDepth : 2);
@@ -1435,26 +1713,26 @@ function ExecutorToolTestPanel({ domainPath, toolName, getAuthHeaders, executorI
     const fullArgs = { ...args, executor_id: executorId };
     setError(null);
     setResult(null);
+    setLastRequest({ domain_path: domainPath, tool_name: toolName, arguments: fullArgs });
+    setLiveBlock(null);
     setLoading(true);
-    const payload = { domain_path: domainPath, tool_name: toolName, arguments: fullArgs };
-    try {
-      const res = await fetch(`${API_BASE}/tools/test`, {
-        method: 'POST',
-        headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        setError(data.detail || data.error || res.statusText);
-        return;
-      }
-      setLastRequest(payload);
-      setResult(data);
-    } catch (e) {
-      setError(e.message || '请求失败');
-    } finally {
-      setLoading(false);
-    }
+    await runToolTestStream({
+      domainPath,
+      toolName,
+      arguments: fullArgs,
+      getAuthHeaders,
+      onChunk: setLiveBlock,
+      onResult: (res, payload) => {
+        setResult(res);
+        setLastRequest(payload);
+        setLiveBlock((prev) => (prev ? { ...prev, status: 'completed', result: res } : buildSimulateBlock(toolName, payload, res)));
+        setLoading(false);
+      },
+      onError: (msg) => {
+        setError(msg);
+        setLoading(false);
+      },
+    });
   };
 
   const handleSubmit = (e) => {
@@ -1571,7 +1849,17 @@ function ExecutorToolTestPanel({ domainPath, toolName, getAuthHeaders, executorI
       leftWidth={paramsSidebarWidth ?? DEFAULT_PARAMS_WIDTH}
       onLeftWidthChange={onParamsResize}
       left={leftContent}
-      right={<ToolTestResultPanel toolName={toolName} result={result} error={error} requestPayload={lastRequest} />}
+      right={
+        <ToolTestResultPanel
+          domainPath={domainPath}
+          toolName={toolName}
+          result={result}
+          error={error}
+          requestPayload={lastRequest}
+          liveBlock={liveBlock}
+          streamedRequestJson={streamedRequestJson}
+        />
+      }
     />
   );
 }

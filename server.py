@@ -15,6 +15,7 @@ import re
 
 import httpx
 from typing import Any, Callable, Dict, List, Optional
+from types import SimpleNamespace
 from pathlib import Path
 from user_system import register_user_apis, file_to_url, create_get_current_user_id_dependency, check_access_token, get_user_id_from_token
 import litellm
@@ -1885,6 +1886,203 @@ async def test_tool(
     except Exception as e:
         logger.exception("tools/test %s.%s failed", domain_path, tool_name)
         raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/tools/test/stream")
+async def test_tool_stream(
+    request: dict,
+    user_id: str = Depends(get_current_user_id),
+):
+    """
+    执行单个工具调用并流式返回 SSE（与聊天界面同一套 tool_result_chunk / tool_result 协议）。
+    body 同 /api/tools/test。仅对 STREAMING_CAPABLE_TOOLS 真正流式；其余先执行再发一条 tool_result。
+    """
+    domain_path = (request.get("domain_path") or "").strip()
+    tool_name = (request.get("tool_name") or "").strip()
+    arguments = request.get("arguments")
+    if not isinstance(arguments, dict):
+        arguments = {}
+
+    if not domain_path or not tool_name:
+        raise HTTPException(status_code=400, detail="domain_path and tool_name are required")
+    if tool_name not in TOOLS_TESTABLE:
+        raise HTTPException(status_code=400, detail=f"Tool {tool_name} is not testable via this API")
+
+    INDEX = 0
+    # 模拟 LLM 流式输出：将 arguments JSON 分块发送，与真实日志中 args_chunk 类似
+    _args_str = json.dumps(arguments, ensure_ascii=False) if isinstance(arguments, dict) else str(arguments or "{}")
+    _chunk_delay = 0.04  # 秒，每块间隔
+
+    async def _emit_tool_call_streaming():
+        """先发送 tool_call_start → 多次 tool_call_delta（arguments 逐块）→ tool_call_ready → tool_call_executing。"""
+        import random
+        yield f"data: {json.dumps({'type': 'tool_call_start', 'index': INDEX, 'name': tool_name}, ensure_ascii=False)}\n\n"
+        await asyncio.sleep(0)
+        # 可变长分块，模拟真实 LLM（参考 llmlogs 中 args_chunk 长度不一）
+        start = 0
+        while start < len(_args_str):
+            chunk_len = min(len(_args_str) - start, max(2, int(random.gauss(8, 4))))
+            chunk_len = max(1, chunk_len)
+            chunk = _args_str[start : start + chunk_len]
+            start += chunk_len
+            yield f"data: {json.dumps({'type': 'tool_call_delta', 'index': INDEX, 'arguments_delta': chunk}, ensure_ascii=False)}\n\n"
+            await asyncio.sleep(_chunk_delay)
+        yield f"data: {json.dumps({'type': 'tool_call_ready', 'index': INDEX, 'name': tool_name, 'arguments': _args_str}, ensure_ascii=False)}\n\n"
+        await asyncio.sleep(0)
+        yield f"data: {json.dumps({'type': 'tool_call_executing', 'index': INDEX}, ensure_ascii=False)}\n\n"
+        await asyncio.sleep(0)
+
+    async def event_stream():
+        nonlocal domain_path, tool_name, arguments, user_id, INDEX
+        try:
+            # local_*：与 test_tool 相同轮询，最后发一条 tool_result（不流式）
+            if tool_name.startswith("local_"):
+                if not redis_client_user:
+                    yield f"data: {json.dumps({'type': 'tool_result', 'index': INDEX, 'tool_name': tool_name, 'result': {'success': False, 'error': 'Redis not available for local executor'}}, ensure_ascii=False)}\n\n"
+                    return
+                requested_executor_id = (arguments.get("executor_id") or "").strip()
+                if not requested_executor_id:
+                    yield f"data: {json.dumps({'type': 'tool_result', 'index': INDEX, 'tool_name': tool_name, 'result': {'success': False, 'error': 'local tool test requires executor_id in arguments'}}, ensure_ascii=False)}\n\n"
+                    return
+                online_executors = _list_online_local_executors(user_id)
+                online_ids = [str(e.get("device_id") or "").strip() for e in online_executors if (e.get("device_id") or "").strip()]
+                if requested_executor_id not in online_ids:
+                    yield f"data: {json.dumps({'type': 'tool_result', 'index': INDEX, 'tool_name': tool_name, 'result': {'success': False, 'error': f'Executor {requested_executor_id} not found or offline'}}, ensure_ascii=False)}\n\n"
+                    return
+                active_device_id = requested_executor_id
+                executor_key = f"local_executor:{user_id}:{active_device_id}"
+                if not redis_client_user.exists(executor_key):
+                    yield f"data: {json.dumps({'type': 'tool_result', 'index': INDEX, 'tool_name': tool_name, 'result': {'success': False, 'error': f'Executor {active_device_id} is offline'}}, ensure_ascii=False)}\n\n"
+                    return
+                # 模拟 LLM 流式：先发 tool_call_start / delta / ready / executing
+                async for ev in _emit_tool_call_streaming():
+                    yield ev
+                task_id = uuid.uuid4().hex
+                now = datetime.now().isoformat()
+                task_key = f"local_task:{user_id}:{active_device_id}:{task_id}"
+                queue_key = f"local_task_queue:{user_id}:{active_device_id}"
+                task_data = {
+                    "task_id": task_id,
+                    "conversation_id": "tool-test",
+                    "user_id": user_id,
+                    "device_id": active_device_id,
+                    "tool_name": tool_name,
+                    "arguments": arguments,
+                    "status": "pending",
+                    "created_at": now,
+                    "updated_at": now,
+                }
+                redis_client_user.set(task_key, json.dumps(task_data), ex=LOCAL_TASK_TTL_SECONDS)
+                redis_client_user.rpush(queue_key, task_id)
+                # local_cursor_agent：消费 Redis stream，与 Desktop 对话一样发 tool_result_chunk，再发 tool_result
+                if tool_name == "local_cursor_agent":
+                    stream_key = f"local_task_stream:{user_id}:{active_device_id}:{task_id}"
+                    stream_idle_sec = int(arguments.get("stream_idle_timeout_seconds") or 180)
+                    stream_idle_sec = max(30, min(stream_idle_sec, 600))
+                    max_total_sec = int(arguments.get("timeout_seconds") or 0)
+                    max_total_sec = max(0, min(max_total_sec, 7200))
+                    required_caps = LOCAL_TOOL_CAPABILITY_REQUIREMENTS.get("local_cursor_agent") or []
+                    async for event in _stream_local_cursor_agent_poll(
+                        user_id, "tool-test", task_id, task_key, stream_key, active_device_id,
+                        required_caps, stream_idle_sec, max_total_sec,
+                    ):
+                        if event.get("type") == "stream_chunk":
+                            chunk = event.get("chunk", "") or ""
+                            yield f"data: {json.dumps({'type': 'tool_result_chunk', 'index': INDEX, 'stdout_append': chunk}, ensure_ascii=False)}\n\n"
+                        else:
+                            yield f"data: {json.dumps({'type': 'tool_result', 'index': INDEX, 'tool_name': tool_name, 'result': event.get('result')}, ensure_ascii=False)}\n\n"
+                            return
+                    return
+                # 其他 local_*：轮询 status，最后发一条 tool_result
+                timeout_seconds = 75
+                poll_interval = 0.4
+                waited = 0.0
+                while waited < timeout_seconds:
+                    if not redis_client_user.exists(task_key):
+                        yield f"data: {json.dumps({'type': 'tool_result', 'index': INDEX, 'tool_name': tool_name, 'result': {'success': False, 'error': 'Task lost'}}, ensure_ascii=False)}\n\n"
+                        return
+                    latest = json.loads(redis_client_user.get(task_key))
+                    status = latest.get("status")
+                    if status == "completed":
+                        yield f"data: {json.dumps({'type': 'tool_result', 'index': INDEX, 'tool_name': tool_name, 'result': latest.get('result') or {'success': True}}, ensure_ascii=False)}\n\n"
+                        return
+                    if status == "failed":
+                        yield f"data: {json.dumps({'type': 'tool_result', 'index': INDEX, 'tool_name': tool_name, 'result': {'success': False, 'error': latest.get('error') or 'Local executor task failed'}}, ensure_ascii=False)}\n\n"
+                        return
+                    await asyncio.sleep(poll_interval)
+                    waited += poll_interval
+                yield f"data: {json.dumps({'type': 'tool_result', 'index': INDEX, 'tool_name': tool_name, 'result': {'success': False, 'error': f'Timeout ({timeout_seconds}s)'}}, ensure_ascii=False)}\n\n"
+                return
+
+            # 模拟 LLM 流式：先发 tool_call_start / delta / ready / executing
+            async for ev in _emit_tool_call_streaming():
+                yield ev
+
+            # 非 local_*：用 execute_tool，支持流式的工具通过 stream_sink 发 tool_result_chunk
+            tool_call = SimpleNamespace(
+                function=SimpleNamespace(
+                    name=tool_name,
+                    arguments=_args_str,
+                )
+            )
+            tool_domains = [domain_path]
+            conversation_id = "tool-test"
+
+            if tool_name in STREAMING_CAPABLE_TOOLS:
+                stream_queue = asyncio.Queue()
+
+                def _stream_sink(delta: dict) -> None:
+                    stream_queue.put_nowait(delta)
+
+                async def _run() -> Any:
+                    r = await execute_tool(
+                        tool_call,
+                        tool_domains=tool_domains,
+                        user_id=user_id,
+                        conversation_id=conversation_id,
+                        client_ip=None,
+                        stream_sink=_stream_sink,
+                    )
+                    stream_queue.put_nowait(None)
+                    return r
+
+                task = asyncio.create_task(_run())
+                yield f"data: {json.dumps({'type': 'tool_result_chunk', 'index': INDEX, 'set': {}}, ensure_ascii=False)}\n\n"
+                await asyncio.sleep(0)
+                while True:
+                    delta = await stream_queue.get()
+                    if delta is None:
+                        break
+                    payload = {"type": "tool_result_chunk", "index": INDEX}
+                    if "stdout_append" in delta:
+                        payload["stdout_append"] = delta["stdout_append"]
+                    if "set" in delta:
+                        payload["set"] = delta["set"]
+                    yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+                    await asyncio.sleep(0)
+                try:
+                    result = await task
+                except Exception as e:
+                    result = {"success": False, "error": str(e)}
+                yield f"data: {json.dumps({'type': 'tool_result', 'index': INDEX, 'tool_name': tool_name, 'result': result}, ensure_ascii=False)}\n\n"
+            else:
+                result = await execute_tool(
+                    tool_call,
+                    tool_domains=tool_domains,
+                    user_id=user_id,
+                    conversation_id=conversation_id,
+                    client_ip=None,
+                )
+                yield f"data: {json.dumps({'type': 'tool_result', 'index': INDEX, 'tool_name': tool_name, 'result': result}, ensure_ascii=False)}\n\n"
+        except Exception as e:
+            logger.exception("tools/test/stream %s.%s failed", domain_path, tool_name)
+            yield f"data: {json.dumps({'type': 'tool_result', 'index': INDEX, 'tool_name': tool_name, 'result': {'success': False, 'error': str(e)}}, ensure_ascii=False)}\n\n"
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 # -------------------- FlowDoc 代理（文档同步、快照、WS 经 Flops 中转） --------------------
