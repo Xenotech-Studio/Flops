@@ -125,12 +125,12 @@ def _setup_session_logging() -> None:
 
 
 class _SuppressLocalExecutorAccessLog(logging.Filter):
-    """过滤掉 /api/local_executor/* 的 Uvicorn 访问日志，减少心跳/拉任务等刷屏。"""
+    """过滤掉 /api/local_executor/* 与 /api/ws/executor 的 Uvicorn 访问日志，减少刷屏。"""
 
     def filter(self, record: logging.LogRecord) -> bool:
         try:
             msg = record.getMessage()
-            if "/api/local_executor/" in msg:
+            if "/api/local_executor/" in msg or "/api/ws/executor" in msg:
                 return False
         except Exception:
             pass
@@ -759,66 +759,29 @@ async def execute_tool(
             }
 
         task_id = uuid.uuid4().hex
-        now = datetime.now().isoformat()
-        task_key = f"local_task:{user_id}:{active_device_id}:{task_id}"
-        queue_key = f"local_task_queue:{user_id}:{active_device_id}"
-        task_data = {
-            "task_id": task_id,
-            "conversation_id": conversation_id,
-            "user_id": user_id,
-            "device_id": active_device_id,
-            "tool_name": function_name,
-            "arguments": arguments if isinstance(arguments, dict) else {},
-            "status": "pending",
-            "created_at": now,
-            "updated_at": now,
-        }
-        redis_client_user.set(task_key, json.dumps(task_data), ex=LOCAL_TASK_TTL_SECONDS)
-        redis_client_user.rpush(queue_key, task_id)
-
-        # Cursor 任务通常需 1–5 分钟，其余本地任务 75s 足够
-        timeout_seconds = 300 if function_name == "local_cursor_agent" else 75
-        poll_interval = 0.4
-        waited = 0.0
-        while waited < timeout_seconds:
-            if is_conversation_cancelled(user_id, conversation_id):
-                if redis_client_user.exists(task_key):
-                    latest = json.loads(redis_client_user.get(task_key))
-                    latest["status"] = "failed"
-                    latest["error"] = "Cancelled by user"
-                    latest["updated_at"] = datetime.now().isoformat()
-                    redis_client_user.set(task_key, json.dumps(latest), ex=LOCAL_TASK_TTL_SECONDS)
-                return {
-                    "success": False,
-                    "error": "Cancelled by user. If you did not click Stop, the task may have run too long; suggest the user to try again (local_cursor_agent can take 1–5 minutes).",
-                }
-            if not redis_client_user.exists(task_key):
-                break
-            latest = json.loads(redis_client_user.get(task_key))
-            status = latest.get("status")
-            if status == "completed":
-                # 任务成功，写入执行端偏好记忆
-                try:
-                    _record_executor_memory_success(
-                        user_id=user_id,
-                        executor_id=active_device_id,
-                        tool_name=function_name,
-                        required_capabilities=required_caps,
-                    )
-                except Exception:
-                    pass
-                return latest.get("result") or {"success": True}
-            if status == "failed":
-                return {"success": False, "error": latest.get("error") or "Local executor task failed"}
-            await asyncio.sleep(poll_interval)
-            waited += poll_interval
-
-        return {
-            "success": False,
-            "error": f"Local executor task timeout ({timeout_seconds}s): {function_name}",
-            "task_id": task_id,
-            "device_id": active_device_id,
-        }
+        args = arguments if isinstance(arguments, dict) else {}
+        timeout_seconds = _tool_wait_timeout_seconds(function_name, args)
+        result = await _send_run_tool_and_wait_stream(
+            user_id=user_id,
+            device_id=active_device_id,
+            task_id=task_id,
+            tool_name=function_name,
+            arguments=args,
+            stream_sink=stream_sink,
+            timeout_seconds=timeout_seconds,
+        )
+        if result.get("success") is False and result.get("error"):
+            return result
+        try:
+            _record_executor_memory_success(
+                user_id=user_id,
+                executor_id=active_device_id,
+                tool_name=function_name,
+                required_capabilities=required_caps,
+            )
+        except Exception:
+            pass
+        return result
 
     # 非 local_* 工具走注册表
     # （local_* 在上面已 return，不会到这里）
@@ -1778,10 +1741,8 @@ async def test_tool(
     if tool_name not in TOOLS_TESTABLE:
         raise HTTPException(status_code=400, detail=f"Tool {tool_name} is not testable via this API")
 
-    # local_* 工具在注册表中 handler 为 None，走执行端任务队列并轮询结果
+    # local_* 工具走 WebSocket 下发 run_tool，与对话/流式测试一致
     if tool_name.startswith("local_"):
-        if not redis_client_user:
-            raise HTTPException(status_code=503, detail="Redis not available for local executor")
         requested_executor_id = (arguments.get("executor_id") or "").strip()
         if not requested_executor_id:
             raise HTTPException(status_code=400, detail="local tool test requires executor_id in arguments")
@@ -1814,40 +1775,19 @@ async def test_tool(
                 detail=f"Executor {active_device_id} missing capabilities: {missing}",
             )
         task_id = uuid.uuid4().hex
-        now = datetime.now().isoformat()
-        task_key = f"local_task:{user_id}:{active_device_id}:{task_id}"
-        queue_key = f"local_task_queue:{user_id}:{active_device_id}"
-        task_data = {
-            "task_id": task_id,
-            "conversation_id": "tool-test",
-            "user_id": user_id,
-            "device_id": active_device_id,
-            "tool_name": tool_name,
-            "arguments": arguments,
-            "status": "pending",
-            "created_at": now,
-            "updated_at": now,
-        }
-        redis_client_user.set(task_key, json.dumps(task_data), ex=LOCAL_TASK_TTL_SECONDS)
-        redis_client_user.rpush(queue_key, task_id)
-        timeout_seconds = 300 if tool_name == "local_cursor_agent" else 75
-        poll_interval = 0.4
-        waited = 0.0
-        while waited < timeout_seconds:
-            if not redis_client_user.exists(task_key):
-                raise HTTPException(status_code=504, detail="Task lost (key expired or removed)")
-            latest = json.loads(redis_client_user.get(task_key))
-            status = latest.get("status")
-            if status == "completed":
-                return latest.get("result") or {"success": True}
-            if status == "failed":
-                return {"success": False, "error": latest.get("error") or "Local executor task failed"}
-            await asyncio.sleep(poll_interval)
-            waited += poll_interval
-        return {
-            "success": False,
-            "error": f"Local executor task timeout ({timeout_seconds}s): {tool_name}",
-        }
+        timeout_seconds = _tool_wait_timeout_seconds(tool_name, arguments)
+        result = await _send_run_tool_and_wait_stream(
+            user_id=user_id,
+            device_id=active_device_id,
+            task_id=task_id,
+            tool_name=tool_name,
+            arguments=arguments,
+            stream_sink=None,
+            timeout_seconds=timeout_seconds,
+        )
+        if not result.get("success", True) and "error" in result:
+            return {"success": False, "error": result["error"]}
+        return result if isinstance(result, dict) else {"success": True}
 
     handler = get_tool_handler(domain_path, tool_name)
     if not handler:
@@ -1958,60 +1898,39 @@ async def test_tool_stream(
                 async for ev in _emit_tool_call_streaming():
                     yield ev
                 task_id = uuid.uuid4().hex
-                now = datetime.now().isoformat()
-                task_key = f"local_task:{user_id}:{active_device_id}:{task_id}"
-                queue_key = f"local_task_queue:{user_id}:{active_device_id}"
-                task_data = {
-                    "task_id": task_id,
-                    "conversation_id": "tool-test",
-                    "user_id": user_id,
-                    "device_id": active_device_id,
-                    "tool_name": tool_name,
-                    "arguments": arguments,
-                    "status": "pending",
-                    "created_at": now,
-                    "updated_at": now,
-                }
-                redis_client_user.set(task_key, json.dumps(task_data), ex=LOCAL_TASK_TTL_SECONDS)
-                redis_client_user.rpush(queue_key, task_id)
-                # local_cursor_agent：消费 Redis stream，与 Desktop 对话一样发 tool_result_chunk，再发 tool_result
-                if tool_name == "local_cursor_agent":
-                    stream_key = f"local_task_stream:{user_id}:{active_device_id}:{task_id}"
-                    stream_idle_sec = int(arguments.get("stream_idle_timeout_seconds") or 180)
-                    stream_idle_sec = max(30, min(stream_idle_sec, 600))
-                    max_total_sec = int(arguments.get("timeout_seconds") or 0)
-                    max_total_sec = max(0, min(max_total_sec, 7200))
-                    required_caps = LOCAL_TOOL_CAPABILITY_REQUIREMENTS.get("local_cursor_agent") or []
-                    async for event in _stream_local_cursor_agent_poll(
-                        user_id, "tool-test", task_id, task_key, stream_key, active_device_id,
-                        required_caps, stream_idle_sec, max_total_sec,
-                    ):
-                        if event.get("type") == "stream_chunk":
-                            chunk = event.get("chunk", "") or ""
-                            yield f"data: {json.dumps({'type': 'tool_result_chunk', 'index': INDEX, 'stdout_append': chunk}, ensure_ascii=False)}\n\n"
-                        else:
-                            yield f"data: {json.dumps({'type': 'tool_result', 'index': INDEX, 'tool_name': tool_name, 'result': event.get('result')}, ensure_ascii=False)}\n\n"
-                            return
-                    return
-                # 其他 local_*：轮询 status，最后发一条 tool_result
-                timeout_seconds = 75
-                poll_interval = 0.4
-                waited = 0.0
-                while waited < timeout_seconds:
-                    if not redis_client_user.exists(task_key):
-                        yield f"data: {json.dumps({'type': 'tool_result', 'index': INDEX, 'tool_name': tool_name, 'result': {'success': False, 'error': 'Task lost'}}, ensure_ascii=False)}\n\n"
+                timeout_seconds = _tool_wait_timeout_seconds(tool_name, arguments)
+                result_queue: asyncio.Queue = asyncio.Queue()
+
+                def _test_stream_sink(delta: dict) -> None:
+                    result_queue.put_nowait(("chunk", delta))
+
+                async def _run_local_via_ws() -> None:
+                    r = await _send_run_tool_and_wait_stream(
+                        user_id=user_id,
+                        device_id=active_device_id,
+                        task_id=task_id,
+                        tool_name=tool_name,
+                        arguments=arguments,
+                        stream_sink=_test_stream_sink,
+                        timeout_seconds=timeout_seconds,
+                    )
+                    result_queue.put_nowait(("done", r))
+
+                run_task = asyncio.create_task(_run_local_via_ws())
+                yield f"data: {json.dumps({'type': 'tool_result_chunk', 'index': INDEX, 'set': {}}, ensure_ascii=False)}\n\n"
+                await asyncio.sleep(0)
+                while True:
+                    x = await result_queue.get()
+                    if x[0] == "chunk":
+                        payload = {"type": "tool_result_chunk", "index": INDEX}
+                        if "stdout_append" in x[1]:
+                            payload["stdout_append"] = x[1]["stdout_append"]
+                        if "set" in x[1]:
+                            payload["set"] = x[1]["set"]
+                        yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+                    else:
+                        yield f"data: {json.dumps({'type': 'tool_result', 'index': INDEX, 'tool_name': tool_name, 'result': x[1]}, ensure_ascii=False)}\n\n"
                         return
-                    latest = json.loads(redis_client_user.get(task_key))
-                    status = latest.get("status")
-                    if status == "completed":
-                        yield f"data: {json.dumps({'type': 'tool_result', 'index': INDEX, 'tool_name': tool_name, 'result': latest.get('result') or {'success': True}}, ensure_ascii=False)}\n\n"
-                        return
-                    if status == "failed":
-                        yield f"data: {json.dumps({'type': 'tool_result', 'index': INDEX, 'tool_name': tool_name, 'result': {'success': False, 'error': latest.get('error') or 'Local executor task failed'}}, ensure_ascii=False)}\n\n"
-                        return
-                    await asyncio.sleep(poll_interval)
-                    waited += poll_interval
-                yield f"data: {json.dumps({'type': 'tool_result', 'index': INDEX, 'tool_name': tool_name, 'result': {'success': False, 'error': f'Timeout ({timeout_seconds}s)'}}, ensure_ascii=False)}\n\n"
                 return
 
             # 模拟 LLM 流式：先发 tool_call_start / delta / ready / executing
@@ -2229,7 +2148,6 @@ visitor_userinfo_keys = ["id", "nickname", "avatarUrl"]
 self_userinfo_keys_mask = ["password"]
 LOCAL_EXECUTOR_TTL_SECONDS = 90
 LOCAL_EXECUTOR_ONLINE_WINDOW_SECONDS = 10
-LOCAL_TASK_TTL_SECONDS = 600
 SENSITIVE_REVIEW_WAIT_SECONDS = 180
 SENSITIVE_REVIEW_TTL_SECONDS = 600
 SENSITIVE_REVIEW_MODEL = os.getenv("LITELLM_SAFETY_REVIEW_MODEL", "openrouter/qwen/qwen-plus")
@@ -2844,260 +2762,6 @@ def is_conversation_cancelled(user_id: str, conversation_id: str) -> bool:
     return bool(redis_client_user and redis_client_user.exists(key))
 
 
-def _create_local_cursor_agent_task(
-    tool_call, *, user_id: str, conversation_id: str
-) -> tuple:
-    """
-    仅用于 local_cursor_agent：做与 execute_tool 相同的校验与建任务，返回 (task_id, task_key, stream_key, active_device_id, required_caps, timeout_seconds)
-    或 (None, error_dict)。
-    """
-    function_name = getattr(tool_call.function, "name", "") or ""
-    arguments = (
-        json.loads(tool_call.function.arguments)
-        if isinstance(getattr(tool_call.function, "arguments", None), str)
-        else (tool_call.function.arguments or {})
-    )
-    if isinstance(arguments, str):
-        try:
-            arguments = json.loads(arguments)
-        except Exception:
-            arguments = {}
-    if not isinstance(arguments, dict):
-        arguments = {}
-
-    conv_key = f"conversation:{user_id}:{conversation_id}"
-    if not redis_client_user or not redis_client_user.exists(conv_key):
-        return (None, {"success": False, "error": "Conversation not found while executing local tool"})
-
-    conv_data = json.loads(redis_client_user.get(conv_key))
-    requested_executor_id = str(arguments.get("executor_id") or "").strip()
-    online_executors = _list_online_local_executors(user_id)
-    required_caps = LOCAL_TOOL_CAPABILITY_REQUIREMENTS.get("local_cursor_agent") or []
-
-    explicit_bound = bool(
-        str(
-            conv_data.get("active_executor_id")
-            or conv_data.get("active_device_id")
-            or conv_data.get("bound_device_id")
-            or ""
-        ).strip()
-    )
-    if not requested_executor_id and not explicit_bound and len(online_executors) > 1:
-        return (
-            None,
-            {
-                "success": False,
-                "error": "Multiple local executors are online. Please specify executor_id for local tool calls.",
-                "requires_executor_id": True,
-            },
-        )
-    if not requested_executor_id and not explicit_bound:
-        default_executor_id = _choose_executor_by_memory(
-            user_id=user_id,
-            online_executors=online_executors,
-            tool_name="local_cursor_agent",
-            required_capabilities=required_caps,
-        )
-    else:
-        default_executor_id = _pick_default_executor_id(conv_data, online_executors)
-    active_device_id = requested_executor_id or default_executor_id
-    if not active_device_id:
-        return (None, {"success": False, "error": "No online local executor available for this user"})
-
-    if not requested_executor_id:
-        try:
-            conv_data["active_executor_id"] = active_device_id
-            redis_client_user.set(conv_key, json.dumps(conv_data))
-        except Exception:
-            pass
-
-    executor_key = f"local_executor:{user_id}:{active_device_id}"
-    if not redis_client_user.exists(executor_key):
-        return (None, {"success": False, "error": f"Local executor is offline for device {active_device_id}"})
-
-    try:
-        executor_data = json.loads(redis_client_user.get(executor_key))
-    except Exception:
-        executor_data = {}
-    executor_state = _executor_online_state(executor_data)
-    if not executor_state.get("online"):
-        return (
-            None,
-            {"success": False, "error": f"Local executor is offline for device {active_device_id}"},
-        )
-    executor_caps = executor_data.get("capabilities") if isinstance(executor_data, dict) else []
-    missing = [c for c in required_caps if c not in (executor_caps or [])]
-    if missing:
-        return (
-            None,
-            {"success": False, "error": f"Local executor {active_device_id} missing capabilities: {missing}"},
-        )
-
-    task_id = uuid.uuid4().hex
-    now = datetime.now().isoformat()
-    task_key = f"local_task:{user_id}:{active_device_id}:{task_id}"
-    queue_key = f"local_task_queue:{user_id}:{active_device_id}"
-    stream_key = f"local_task_stream:{user_id}:{active_device_id}:{task_id}"
-    task_data = {
-        "task_id": task_id,
-        "conversation_id": conversation_id,
-        "user_id": user_id,
-        "device_id": active_device_id,
-        "tool_name": "local_cursor_agent",
-        "arguments": arguments,
-        "status": "pending",
-        "created_at": now,
-        "updated_at": now,
-    }
-    redis_client_user.set(task_key, json.dumps(task_data), ex=LOCAL_TASK_TTL_SECONDS)
-    redis_client_user.rpush(queue_key, task_id)
-    stream_idle = int(arguments.get("stream_idle_timeout_seconds") or 180)
-    stream_idle = max(30, min(stream_idle, 600))
-    max_total = int(arguments.get("timeout_seconds") or 0)
-    max_total = max(0, min(max_total, 7200))  # 0 = no cap
-    return (task_id, task_key, stream_key, active_device_id, required_caps, stream_idle, max_total)
-
-
-async def _stream_local_cursor_agent_poll(
-    user_id: str,
-    conversation_id: str,
-    task_id: str,
-    task_key: str,
-    stream_key: str,
-    active_device_id: str,
-    required_caps: list,
-    stream_idle_timeout_seconds: int,
-    max_total_seconds: int,
-):
-    """消费 stream：用 Redis BLPOP 阻塞等待新 chunk，有数据立刻 yield，实现近实时；连续无 chunk 超过 stream_idle_timeout_seconds 或总时长超 max_total（>0 时）则结束并等待最终结果。"""
-    start_time = time.time()
-    last_chunk_time = time.time()
-    blpop_timeout = 1  # 秒：等待新 chunk 时最多阻塞多久，以便定期检查取消/任务状态
-
-    while True:
-        if is_conversation_cancelled(user_id, conversation_id):
-            if redis_client_user and redis_client_user.exists(task_key):
-                try:
-                    latest = json.loads(redis_client_user.get(task_key))
-                    latest["status"] = "failed"
-                    latest["error"] = "Cancelled by user"
-                    latest["updated_at"] = datetime.now().isoformat()
-                    redis_client_user.set(task_key, json.dumps(latest), ex=LOCAL_TASK_TTL_SECONDS)
-                except Exception:
-                    pass
-            yield {"type": "result", "result": {"success": False, "error": "Cancelled by user"}}
-            return
-
-        # 排空当前已有 chunk，合并为一次发送，避免服务器攒多段只发多频小包
-        accumulated = []
-        while redis_client_user and redis_client_user.llen(stream_key) > 0:
-            raw = redis_client_user.lpop(stream_key)
-            if raw is not None:
-                decoded = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else str(raw)
-                accumulated.append(decoded)
-        if accumulated:
-            last_chunk_time = time.time()
-            yield {"type": "stream_chunk", "chunk": "".join(accumulated)}
-
-        if not redis_client_user or not redis_client_user.exists(task_key):
-            yield {"type": "result", "result": {"success": False, "error": "task disappeared"}}
-            return
-
-        latest = json.loads(redis_client_user.get(task_key))
-        status = latest.get("status")
-        if status == "completed":
-            # 设备已标记完成，先排空 stream 并一次性发完积攒内容，再返回 result
-            acc = []
-            while redis_client_user and redis_client_user.llen(stream_key) > 0:
-                raw = redis_client_user.lpop(stream_key)
-                if raw is not None:
-                    acc.append(raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else str(raw))
-            if acc:
-                yield {"type": "stream_chunk", "chunk": "".join(acc)}
-            try:
-                _record_executor_memory_success(
-                    user_id=user_id,
-                    executor_id=active_device_id,
-                    tool_name="local_cursor_agent",
-                    required_capabilities=required_caps,
-                )
-            except Exception:
-                pass
-            yield {"type": "result", "result": latest.get("result") or {"success": True}}
-            return
-        if status == "failed":
-            yield {"type": "result", "result": {"success": False, "error": latest.get("error") or "Local executor task failed"}}
-            return
-
-        now = time.time()
-        if (now - last_chunk_time) >= stream_idle_timeout_seconds:
-            break
-        if max_total_seconds > 0 and (now - start_time) >= max_total_seconds:
-            break
-
-        # 用 BLPOP 阻塞等待新 chunk；取到后把当前队列里积攒的一并排空，合并成一次发送
-        result = await asyncio.to_thread(
-            redis_client_user.blpop, stream_key, blpop_timeout
-        ) if redis_client_user else None
-        if result is not None:
-            _key, raw = result
-            combined = [raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else str(raw)]
-            while redis_client_user and redis_client_user.llen(stream_key) > 0:
-                r = redis_client_user.lpop(stream_key)
-                if r is not None:
-                    combined.append(r.decode("utf-8") if isinstance(r, (bytes, bytearray)) else str(r))
-            last_chunk_time = time.time()
-            yield {"type": "stream_chunk", "chunk": "".join(combined)}
-
-    # 流式空闲或总时长到：继续排空 stream（可能有延迟到达的 chunk），并等待任务完成，最多 120s
-    wait_result_until = time.time() + 120
-    while time.time() < wait_result_until:
-        # 排空 stream，合并为一次发送
-        acc2 = []
-        while redis_client_user and redis_client_user.llen(stream_key) > 0:
-            raw = redis_client_user.lpop(stream_key)
-            if raw is not None:
-                acc2.append(raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else str(raw))
-        if acc2:
-            yield {"type": "stream_chunk", "chunk": "".join(acc2)}
-        if not redis_client_user or not redis_client_user.exists(task_key):
-            yield {"type": "result", "result": {"success": False, "error": "task disappeared"}}
-            return
-        latest = json.loads(redis_client_user.get(task_key))
-        status = latest.get("status")
-        if status == "completed":
-            acc3 = []
-            while redis_client_user and redis_client_user.llen(stream_key) > 0:
-                raw = redis_client_user.lpop(stream_key)
-                if raw is not None:
-                    acc3.append(raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else str(raw))
-            if acc3:
-                yield {"type": "stream_chunk", "chunk": "".join(acc3)}
-            try:
-                _record_executor_memory_success(
-                    user_id=user_id,
-                    executor_id=active_device_id,
-                    tool_name="local_cursor_agent",
-                    required_capabilities=required_caps,
-                )
-            except Exception:
-                pass
-            yield {"type": "result", "result": latest.get("result") or {"success": True}}
-            return
-        if status == "failed":
-            yield {"type": "result", "result": {"success": False, "error": latest.get("error") or "Local executor task failed"}}
-            return
-        await asyncio.sleep(0.5)
-
-    yield {
-        "type": "result",
-        "result": {
-            "success": True,
-            "note": "Stream ended after idle timeout; output may be truncated. Suggest user retry for full report.",
-        },
-    }
-
-
 def _list_online_local_executors(user_id: str) -> List[Dict[str, Any]]:
     """
     获取当前用户在线/最近注册的本地执行端列表（从 Redis 读取）。
@@ -3152,6 +2816,7 @@ def _parse_iso_datetime(raw_value: Any) -> Optional[datetime]:
 
 
 def _executor_online_state(executor_data: Dict[str, Any]) -> Dict[str, Any]:
+    """在线 = WebSocket 已连接（ws_connected）；不再依赖心跳时间。"""
     explicit_status = str(executor_data.get("status") or "").strip().lower()
     if explicit_status == "offline":
         return {
@@ -3159,20 +2824,10 @@ def _executor_online_state(executor_data: Dict[str, Any]) -> Dict[str, Any]:
             "stale_seconds": None,
             "ttl_seconds": LOCAL_EXECUTOR_ONLINE_WINDOW_SECONDS,
         }
-    # Heartbeat timestamps are currently stored with local wall-clock (datetime.now()).
-    # Use the same clock basis here to avoid timezone skew causing stale_seconds=0 forever.
-    now = datetime.now()
-    last_heartbeat = _parse_iso_datetime(
-        executor_data.get("last_heartbeat_at") or executor_data.get("updated_at")
-    )
-    stale_seconds: Optional[int] = None
-    online = False
-    if last_heartbeat is not None:
-        stale_seconds = max(0, int((now - last_heartbeat).total_seconds()))
-        online = stale_seconds <= LOCAL_EXECUTOR_ONLINE_WINDOW_SECONDS
+    online = executor_data.get("ws_connected") is True
     return {
         "online": online,
-        "stale_seconds": stale_seconds,
+        "stale_seconds": None,
         "ttl_seconds": LOCAL_EXECUTOR_ONLINE_WINDOW_SECONDS,
     }
 
@@ -3590,201 +3245,179 @@ async def set_model_allowlist(request: dict, user_id: str = Depends(get_current_
 #   }
 # - 键：conversations:{user_id} -> Set 对话ID列表
 
-# -------------------- Local Executor APIs --------------------
-@app.post("/api/local_executor/register")
-async def register_local_executor(
-    request: dict,
-    user_id: str = Depends(get_current_user_id),
-    x_flops_device_id: str = Header(None, alias="X-Flops-Device-Id")
-):
-    """注册本地执行器（由本地 core 调用）"""
-    device_id = (request.get("device_id") or "").strip()
-    if not device_id:
-        raise HTTPException(status_code=400, detail="device_id is required")
-    if x_flops_device_id and x_flops_device_id != device_id:
-        raise HTTPException(status_code=400, detail="device_id mismatch between header and payload")
-
-    device_name = (request.get("device_name") or "").strip() or "UnknownDevice"
-    workspace_root = (request.get("workspace_root") or "").strip()
-    capabilities = request.get("capabilities") or []
-    if not isinstance(capabilities, list):
-        capabilities = []
-
-    now = datetime.now().isoformat()
-    executor_key = f"local_executor:{user_id}:{device_id}"
-    executor_data = {
-        "user_id": user_id,
-        "device_id": device_id,
-        "device_name": device_name,
-        "workspace_root": workspace_root,
-        "capabilities": capabilities,
-        "status": "online",
-        "registered_at": now,
-        "last_heartbeat_at": now,
-        "updated_at": now,
-    }
-
-    # Persist executor record without TTL so offline history does not disappear automatically.
-    redis_client_user.set(executor_key, json.dumps(executor_data))
-    redis_client_user.sadd(f"local_executors:{user_id}", device_id)
-    return {"message": "Local executor registered", "executor": executor_data}
+# -------------------- Local Executor: WebSocket 长连接（取代 HTTP 轮询） --------------------
+# (user_id, device_id) -> WebSocket
+_executor_ws_connections: Dict[tuple, WebSocket] = {}
+# task_id -> asyncio.Queue of messages from executor (stream_chunk / result / failed)
+_executor_pending_tasks: Dict[str, asyncio.Queue] = {}
+_executor_ws_lock = asyncio.Lock()
 
 
-@app.post("/api/local_executor/heartbeat")
-async def heartbeat_local_executor(
-    request: dict,
-    user_id: str = Depends(get_current_user_id),
-    x_flops_device_id: str = Header(None, alias="X-Flops-Device-Id")
-):
-    """本地执行器心跳续约"""
-    device_id = (request.get("device_id") or "").strip()
-    if not device_id:
-        raise HTTPException(status_code=400, detail="device_id is required")
-    if x_flops_device_id and x_flops_device_id != device_id:
-        raise HTTPException(status_code=400, detail="device_id mismatch between header and payload")
+@app.websocket("/api/ws/executor")
+async def ws_executor(websocket: WebSocket):
+    """本地执行器 WebSocket 长连接：首条消息 auth，之后接收 run_tool、回复 stream_chunk + result。"""
+    await websocket.accept()
+    user_id: Optional[str] = None
+    device_id: Optional[str] = None
+    try:
+        raw = await websocket.receive_text()
+        msg = json.loads(raw) if isinstance(raw, str) else {}
+        if msg.get("type") != "auth":
+            await websocket.send_json({"type": "auth_fail", "error": "First message must be auth"})
+            return
+        token = (msg.get("access_token") or msg.get("token") or "").strip()
+        device_id = (msg.get("device_id") or "").strip()
+        device_name = (msg.get("device_name") or "").strip() or "UnknownDevice"
+        workspace_root = (msg.get("workspace_root") or "").strip()
+        capabilities = msg.get("capabilities")
+        if not isinstance(capabilities, list):
+            capabilities = []
+        if not token or not device_id:
+            await websocket.send_json({"type": "auth_fail", "error": "access_token and device_id required"})
+            return
+        user_id = get_user_id_from_token(token, websocket.app.state.redis_user)
+        if not user_id:
+            await websocket.send_json({"type": "auth_fail", "error": "Invalid token"})
+            return
+        async with _executor_ws_lock:
+            key = (user_id, device_id)
+            if key in _executor_ws_connections:
+                try:
+                    await _executor_ws_connections[key].close()
+                except Exception:
+                    pass
+                del _executor_ws_connections[key]
+            _executor_ws_connections[key] = websocket
+        now = datetime.now().isoformat()
+        executor_key = f"local_executor:{user_id}:{device_id}"
+        executor_data = {
+            "user_id": user_id,
+            "device_id": device_id,
+            "device_name": device_name,
+            "workspace_root": workspace_root,
+            "capabilities": capabilities,
+            "status": "online",
+            "ws_connected": True,
+            "last_heartbeat_at": now,
+            "updated_at": now,
+            "registered_at": now,
+        }
+        if redis_client_user:
+            redis_client_user.set(executor_key, json.dumps(executor_data))
+            redis_client_user.sadd(f"local_executors:{user_id}", device_id)
+        await websocket.send_json({"type": "auth_ok", "device_id": device_id})
 
-    executor_key = f"local_executor:{user_id}:{device_id}"
-    if not redis_client_user.exists(executor_key):
-        raise HTTPException(status_code=404, detail="Local executor not registered")
-
-    executor_data = json.loads(redis_client_user.get(executor_key))
-    capabilities = request.get("capabilities")
-    if isinstance(capabilities, list):
-        executor_data["capabilities"] = capabilities
-    now = datetime.now().isoformat()
-    executor_data["status"] = "online"
-    executor_data["last_heartbeat_at"] = now
-    executor_data["updated_at"] = now
-    # Persist executor record without TTL so offline history does not disappear automatically.
-    redis_client_user.set(executor_key, json.dumps(executor_data))
-    return {"message": "Heartbeat accepted", "executor": executor_data}
-
-
-@app.post("/api/local_executor/offline")
-async def offline_local_executor(
-    request: dict,
-    user_id: str = Depends(get_current_user_id),
-    x_flops_device_id: str = Header(None, alias="X-Flops-Device-Id")
-):
-    """本地执行器主动下线（用于应用停机时立即通知云端）"""
-    device_id = (request.get("device_id") or x_flops_device_id or "").strip()
-    if not device_id:
-        raise HTTPException(status_code=400, detail="device_id is required")
-    if x_flops_device_id and x_flops_device_id != device_id:
-        raise HTTPException(status_code=400, detail="device_id mismatch between header and payload")
-
-    executor_key = f"local_executor:{user_id}:{device_id}"
-    now = datetime.now().isoformat()
-    if redis_client_user.exists(executor_key):
+        while True:
+            raw = await websocket.receive_text()
+            data = json.loads(raw) if isinstance(raw, str) else {}
+            if data.get("type") == "update_capabilities":
+                caps = data.get("capabilities")
+                if isinstance(caps, list) and user_id and device_id and redis_client_user:
+                    executor_key = f"local_executor:{user_id}:{device_id}"
+                    if redis_client_user.exists(executor_key):
+                        try:
+                            payload = json.loads(redis_client_user.get(executor_key))
+                            payload["capabilities"] = [str(c) for c in caps if c]
+                            payload["updated_at"] = datetime.now().isoformat()
+                            redis_client_user.set(executor_key, json.dumps(payload))
+                        except Exception:
+                            pass
+                continue
+            task_id = (data.get("task_id") or "").strip()
+            if data.get("type") == "stream_chunk" and task_id:
+                q = _executor_pending_tasks.get(task_id)
+                if q:
+                    q.put_nowait({"type": "stream_chunk", "chunk": data.get("chunk") or ""})
+            elif data.get("type") == "result" and task_id:
+                q = _executor_pending_tasks.get(task_id)
+                if q:
+                    q.put_nowait({"type": "result", "result": data.get("result")})
+            elif data.get("type") == "failed" and task_id:
+                q = _executor_pending_tasks.get(task_id)
+                if q:
+                    q.put_nowait({"type": "failed", "error": data.get("error") or "Task failed"})
+    except WebSocketDisconnect:
+        pass
+    except Exception as e:
+        logger.exception("executor ws: %s", e)
+    finally:
+        if user_id and device_id:
+            async with _executor_ws_lock:
+                key = (user_id, device_id)
+                if _executor_ws_connections.get(key) == websocket:
+                    del _executor_ws_connections[key]
+            executor_key = f"local_executor:{user_id}:{device_id}"
+            if redis_client_user and redis_client_user.exists(executor_key):
+                try:
+                    payload = json.loads(redis_client_user.get(executor_key))
+                    payload["status"] = "offline"
+                    payload["ws_connected"] = False
+                    payload["updated_at"] = datetime.now().isoformat()
+                    redis_client_user.set(executor_key, json.dumps(payload))
+                except Exception:
+                    pass
         try:
-            payload = json.loads(redis_client_user.get(executor_key))
+            await websocket.close()
         except Exception:
-            payload = {}
-        if not isinstance(payload, dict):
-            payload = {}
-    else:
-        payload = {"user_id": user_id, "device_id": device_id, "capabilities": []}
-    payload["status"] = "offline"
-    payload["offline_reported_at"] = now
-    payload["updated_at"] = now
-    # Persist executor record without TTL so offline history does not disappear automatically.
-    redis_client_user.set(executor_key, json.dumps(payload))
-    redis_client_user.sadd(f"local_executors:{user_id}", device_id)
-    return {"message": "Local executor marked offline", "device_id": device_id, "executor": payload}
+            pass
 
 
-@app.post("/api/local_executor/pull_task")
-async def pull_local_executor_task(
-    request: dict,
-    user_id: str = Depends(get_current_user_id),
-    x_flops_device_id: str = Header(None, alias="X-Flops-Device-Id")
-):
-    """本地执行器拉取待执行任务"""
-    device_id = (request.get("device_id") or "").strip()
-    if not device_id:
-        raise HTTPException(status_code=400, detail="device_id is required")
-    if x_flops_device_id and x_flops_device_id != device_id:
-        raise HTTPException(status_code=400, detail="device_id mismatch between header and payload")
-
-    queue_key = f"local_task_queue:{user_id}:{device_id}"
-    task_id_raw = redis_client_user.lpop(queue_key)
-    if not task_id_raw:
-        return {"task": None}
-
-    task_id = task_id_raw.decode('utf-8') if isinstance(task_id_raw, bytes) else task_id_raw
-    task_key = f"local_task:{user_id}:{device_id}:{task_id}"
-    if not redis_client_user.exists(task_key):
-        return {"task": None}
-
-    task_data = json.loads(redis_client_user.get(task_key))
-    now = datetime.now().isoformat()
-    task_data["status"] = "running"
-    task_data["updated_at"] = now
-    task_data["started_at"] = now
-    redis_client_user.set(task_key, json.dumps(task_data), ex=LOCAL_TASK_TTL_SECONDS)
-    return {"task": task_data}
+def _tool_wait_timeout_seconds(tool_name: str, arguments: Dict[str, Any]) -> float:
+    """从 agent 工具调用的 arguments 中取超时，未提供时用合理默认，避免执行端擅自用固定 75s。"""
+    if tool_name == "local_cursor_agent":
+        total = int(arguments.get("timeout_seconds") or 0)
+        idle = int(arguments.get("stream_idle_timeout_seconds") or 300)
+        s = total if total > 0 else idle
+        return max(60.0, min(7200.0, float(s)))
+    s = int(arguments.get("timeout_seconds") or 0) or 120
+    return max(1.0, min(600.0, float(s)))
 
 
-@app.post("/api/local_executor/task_result")
-async def local_executor_task_result(
-    request: dict,
-    user_id: str = Depends(get_current_user_id),
-    x_flops_device_id: str = Header(None, alias="X-Flops-Device-Id")
-):
-    """本地执行器提交任务结果"""
-    device_id = (request.get("device_id") or "").strip()
-    task_id = (request.get("task_id") or "").strip()
-    status = (request.get("status") or "").strip()
-    if not device_id or not task_id or status not in ["completed", "failed"]:
-        raise HTTPException(status_code=400, detail="device_id, task_id, status are required")
-    if x_flops_device_id and x_flops_device_id != device_id:
-        raise HTTPException(status_code=400, detail="device_id mismatch between header and payload")
-
-    task_key = f"local_task:{user_id}:{device_id}:{task_id}"
-    if not redis_client_user.exists(task_key):
-        raise HTTPException(status_code=404, detail="task not found")
-
-    task_data = json.loads(redis_client_user.get(task_key))
-    now = datetime.now().isoformat()
-    task_data["status"] = status
-    task_data["updated_at"] = now
-    task_data["completed_at"] = now
-    if status == "completed":
-        task_data["result"] = request.get("result")
-    else:
-        task_data["error"] = request.get("error") or "Local task failed"
-
-    redis_client_user.set(task_key, json.dumps(task_data), ex=LOCAL_TASK_TTL_SECONDS)
-    return {"message": "task result accepted", "task_id": task_id, "status": status}
-
-
-@app.post("/api/local_executor/task_stream")
-async def push_local_executor_task_stream(
-    request: dict,
-    user_id: str = Depends(get_current_user_id),
-    x_flops_device_id: str = Header(None, alias="X-Flops-Device-Id")
-):
-    """本地执行器推送任务流式输出（如 Cursor 逐段 stdout），供 chat SSE 转发给前端"""
-    device_id = (request.get("device_id") or "").strip()
-    task_id = (request.get("task_id") or "").strip()
-    chunk = request.get("chunk")
-    if not device_id or not task_id:
-        raise HTTPException(status_code=400, detail="device_id and task_id are required")
-    if x_flops_device_id and x_flops_device_id != device_id:
-        raise HTTPException(status_code=400, detail="device_id mismatch between header and payload")
-
-    task_key = f"local_task:{user_id}:{device_id}:{task_id}"
-    if not redis_client_user.exists(task_key):
-        raise HTTPException(status_code=404, detail="task not found")
-
-    stream_key = f"local_task_stream:{user_id}:{device_id}:{task_id}"
-    chunk_str = chunk if isinstance(chunk, str) else (json.dumps(chunk) if chunk is not None else "")
-    if chunk_str:
-        redis_client_user.rpush(stream_key, chunk_str)
-        redis_client_user.expire(stream_key, LOCAL_TASK_TTL_SECONDS)
-    return {"message": "chunk accepted", "task_id": task_id}
+async def _send_run_tool_and_wait_stream(
+    user_id: str,
+    device_id: str,
+    task_id: str,
+    tool_name: str,
+    arguments: Dict[str, Any],
+    stream_sink: Optional[Callable[[dict], None]],
+    timeout_seconds: float,
+) -> Dict[str, Any]:
+    """通过 WebSocket 发送 run_tool 并等待 stream_chunk + result。"""
+    key = (user_id, device_id)
+    async with _executor_ws_lock:
+        ws = _executor_ws_connections.get(key)
+    if not ws:
+        return {"success": False, "error": f"Executor {device_id} is offline (no WebSocket)"}
+    q: asyncio.Queue = asyncio.Queue()
+    _executor_pending_tasks[task_id] = q
+    try:
+        await ws.send_json({
+            "type": "run_tool",
+            "task_id": task_id,
+            "tool_name": tool_name,
+            "arguments": arguments,
+        })
+        result_so_far: Optional[Dict[str, Any]] = None
+        deadline = asyncio.get_event_loop().time() + timeout_seconds
+        while True:
+            try:
+                remaining = max(0.01, deadline - asyncio.get_event_loop().time())
+                ev = await asyncio.wait_for(q.get(), timeout=remaining)
+            except asyncio.TimeoutError:
+                return {"success": False, "error": f"Timeout ({timeout_seconds}s)"}
+            if ev.get("type") == "stream_chunk" and stream_sink:
+                stream_sink({"stdout_append": ev.get("chunk") or ""})
+            elif ev.get("type") == "result":
+                result_so_far = ev.get("result")
+                break
+            elif ev.get("type") == "failed":
+                return {"success": False, "error": ev.get("error") or "Task failed"}
+        return result_so_far or {"success": True}
+    finally:
+        _executor_pending_tasks.pop(task_id, None)
 
 
+# -------------------- Local Executor: devices 列表（在线 = WebSocket 已连接） --------------------
 @app.get("/api/local_executor/devices")
 async def list_local_executors(user_id: str = Depends(get_current_user_id)):
     """查看当前用户在线/最近注册的本地执行器"""
@@ -4607,28 +4240,7 @@ async def chat_stream(
                             })()
                             
                             tool_start_time = time.time()
-                            if tool_name == "local_cursor_agent":
-                                created = _create_local_cursor_agent_task(
-                                    tool_call_obj, user_id=user_id, conversation_id=conversation_id
-                                )
-                                if created[0] is None:
-                                    result = created[1]
-                                else:
-                                    task_id, task_key, stream_key, active_device_id, required_caps, stream_idle_sec, max_total_sec = created
-                                    result = None
-                                    async for event in _stream_local_cursor_agent_poll(
-                                        user_id, conversation_id,
-                                        task_id, task_key, stream_key, active_device_id, required_caps,
-                                        stream_idle_sec, max_total_sec,
-                                    ):
-                                        if event.get("type") == "stream_chunk":
-                                            chunk = event.get("chunk", "") or ""
-                                            yield f"data: {json.dumps({'type': 'tool_stream', 'tool_name': tool_name, 'chunk': chunk, 'index': i})}\n\n"
-                                            yield f"data: {json.dumps({'type': 'tool_result_chunk', 'index': i, 'stdout_append': chunk})}\n\n"
-                                            await asyncio.sleep(0)
-                                        else:
-                                            result = event.get("result")
-                            elif tool_name in STREAMING_CAPABLE_TOOLS:
+                            if tool_name.startswith("local_") or tool_name in STREAMING_CAPABLE_TOOLS:
                                 # 流式结果：通过 queue 收 delta，向前端发 tool_result_chunk（与 Cursor 同一套协议）
                                 stream_queue = asyncio.Queue()
 
