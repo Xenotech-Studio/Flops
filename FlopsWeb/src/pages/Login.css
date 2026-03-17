@@ -1,81 +1,89 @@
+/* 与 FlopsDesktop 一致的登录页风格：白/浅灰背景、黑主按钮、统一边框与圆角 */
 .login-container {
   display: flex;
   justify-content: center;
   align-items: center;
   min-height: 100vh;
-  background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+  background: #f3f4f6;
 }
 
 .login-box {
-  background: white;
-  padding: 2rem 3rem;
-  border-radius: 12px;
-  box-shadow: 0 10px 40px rgba(0, 0, 0, 0.2);
+  background: #ffffff;
+  padding: 2rem 2.5rem;
+  border-radius: 10px;
+  border: 1px solid #e5e5e5;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.06);
   width: 100%;
   max-width: 400px;
 }
 
 .login-box h1 {
-  margin: 0 0 2rem 0;
+  margin: 0 0 1.5rem 0;
   text-align: center;
-  color: #333;
-  font-size: 2rem;
+  color: #171717;
+  font-size: 1.5rem;
+  font-weight: 700;
 }
 
 .form-group {
-  margin-bottom: 1.5rem;
+  margin-bottom: 1.25rem;
 }
 
 .form-group label {
   display: block;
   margin-bottom: 0.5rem;
-  color: #555;
+  color: #525252;
+  font-size: 14px;
   font-weight: 500;
 }
 
 .form-group input {
   width: 100%;
-  padding: 0.75rem;
-  border: 1px solid #ddd;
-  border-radius: 6px;
-  font-size: 1rem;
+  padding: 10px 12px;
+  border: 1px solid #d4d4d4;
+  border-radius: 10px;
+  font-size: 14px;
+  background: #ffffff;
+  outline: none;
   box-sizing: border-box;
 }
 
 .form-group input:focus {
-  outline: none;
-  border-color: #667eea;
-  box-shadow: 0 0 0 3px rgba(102, 126, 234, 0.1);
+  border-color: #737373;
+  box-shadow: 0 0 0 2px rgba(0, 0, 0, 0.06);
 }
 
-.error-message {
-  color: #e74c3c;
+.login-container .error-message {
   margin-bottom: 1rem;
-  padding: 0.75rem;
-  background: #fee;
-  border-radius: 6px;
-  font-size: 0.9rem;
+  padding: 10px 12px;
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+  color: #b91c1c;
+  border-radius: 8px;
+  font-size: 14px;
 }
 
 .login-button {
   width: 100%;
-  padding: 0.75rem;
-  background: #667eea;
-  color: white;
-  border: none;
-  border-radius: 6px;
-  font-size: 1rem;
+  padding: 10px 12px;
+  background: #000000;
+  color: #ffffff;
+  border: 1px solid #000000;
+  border-radius: 10px;
+  font-size: 14px;
   font-weight: 600;
   cursor: pointer;
-  transition: background 0.2s;
+  transition: background 0.12s ease, border-color 0.12s ease;
 }
 
 .login-button:hover:not(:disabled) {
-  background: #5568d3;
+  background: #262626;
+  border-color: #262626;
 }
 
 .login-button:disabled {
-  background: #ccc;
+  background: #a3a3a3;
+  border-color: #a3a3a3;
   cursor: not-allowed;
+  opacity: 0.8;
 }
-
