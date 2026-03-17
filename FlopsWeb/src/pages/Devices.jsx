@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuthContext } from '../userSystem/app/index.js';
+import AccountMenu from '../components/AccountMenu';
 import './Devices.css';
 
 const API_BASE = '/api';
@@ -90,17 +91,17 @@ export default function Devices() {
       <div className="devices-header">
         <h2>设备可见性</h2>
         <div className="devices-header-actions">
-          <span className="devices-user">{user?.nickname || user?.id}</span>
           <button onClick={() => navigate('/')} className="devices-btn">返回聊天</button>
-          <button onClick={logout} className="devices-btn devices-btn-danger">退出</button>
+          <AccountMenu user={user} onLogout={logout} className="devices-account-menu" />
         </div>
       </div>
 
-      <div className="devices-note">
-        仅 <code>online = true</code> 的设备会被注入 LLM 上下文并可被本地工具调用。
-      </div>
+      <div className="devices-content">
+        <div className="devices-note">
+          仅 <code>online = true</code> 的设备会被注入 LLM 上下文并可被本地工具调用。
+        </div>
 
-      <div className="devices-toolbar">
+        <div className="devices-toolbar">
         <div>
           在线：<strong>{onlineDevices.length}</strong> / 总计：<strong>{devices.length}</strong>
         </div>
@@ -162,6 +163,7 @@ export default function Devices() {
           )}
         </div>
       )}
+      </div>
     </div>
   );
 }

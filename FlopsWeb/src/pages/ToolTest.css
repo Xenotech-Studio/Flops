@@ -2,7 +2,7 @@
   display: flex;
   flex-direction: column;
   height: 100vh;
-  background: #f5f5f5;
+  background: #f3f4f6;
 }
 
 .tool-test-header {
@@ -10,29 +10,32 @@
   align-items: center;
   justify-content: space-between;
   padding: 0.75rem 1.5rem;
-  background: white;
-  border-bottom: 1px solid #e0e0e0;
+  background: #ffffff;
+  border-bottom: 1px solid #e5e5e5;
 }
 
 .tool-test-header h1 {
   margin: 0;
   font-size: 1.25rem;
   font-weight: 600;
-  color: #333;
+  color: #171717;
 }
 
 .tool-test-back {
-  padding: 0.5rem 1rem;
-  background: #667eea;
-  color: white;
-  border: none;
-  border-radius: 6px;
+  padding: 6px 12px;
+  background: #000000;
+  color: #ffffff;
+  border: 1px solid #000000;
+  border-radius: 8px;
   cursor: pointer;
-  font-size: 0.9rem;
+  font-size: 13px;
+  font-weight: 500;
+  transition: background 0.12s ease, border-color 0.12s ease;
 }
 
 .tool-test-back:hover {
-  background: #5568d3;
+  background: #262626;
+  border-color: #262626;
 }
 
 .tool-test-body {
@@ -45,8 +48,8 @@
 .tool-test-sidebar {
   width: 260px;
   flex-shrink: 0;
-  background: white;
-  border-right: 1px solid #e0e0e0;
+  background: #ffffff;
+  border-right: 1px solid #e5e5e5;
   overflow-y: auto;
   scrollbar-width: none;
   -ms-overflow-style: none;
@@ -57,8 +60,8 @@
 
 .tool-test-sidebar-loading {
   padding: 1rem;
-  color: #666;
-  font-size: 0.9rem;
+  color: #737373;
+  font-size: 14px;
 }
 
 .tool-test-tree {
@@ -81,7 +84,7 @@
   background: transparent;
   cursor: pointer;
   font-size: 0.95rem;
-  color: #333;
+  color: #262626;
 }
 
 .tool-test-tree-package-btn:hover {
@@ -93,7 +96,7 @@
   width: 1.2em;
   margin-right: 0.25rem;
   font-size: 0.7rem;
-  color: #666;
+  color: #525252;
 }
 
 .tool-test-tree-tools {
@@ -120,7 +123,7 @@
 
 .tool-test-tree-tool-btn:hover {
   background: #f0f0f0;
-  color: #333;
+  color: #262626;
 }
 
 .tool-test-tree-tool-btn.active {
@@ -183,7 +186,7 @@
   overflow-y: auto;
   overflow-x: hidden;
   padding: 1rem;
-  border-right: 1px solid #e0e0e0;
+  border-right: 1px solid #e5e5e5;
   min-width: 0;
 }
 
@@ -272,7 +275,7 @@
 }
 
 .tool-test-unsupported {
-  color: #666;
+  color: #525252;
 }
 
 
@@ -345,7 +348,7 @@
   gap: 0.25rem;
   margin-bottom: 0;
   padding: 0.5rem 1rem 0 1rem;
-  border-bottom: 1px solid #e0e0e0;
+  border-bottom: 1px solid #e5e5e5;
   background: transparent;
 }
 
@@ -364,11 +367,11 @@
   background: transparent;
   cursor: pointer;
   font-size: 0.9rem;
-  color: #666;
+  color: #525252;
 }
 
 .tool-test-result-tabs button:hover {
-  color: #333;
+  color: #262626;
 }
 
 .tool-test-result-tabs button.active {
@@ -381,7 +384,7 @@
   margin: 0;
   padding: 1rem;
   background: #f5f5f5;
-  border: 1px solid #e0e0e0;
+  border: 1px solid #e5e5e5;
   border-radius: 6px;
   overflow: auto;
   font-size: 0.85rem;
@@ -451,13 +454,13 @@
 
 .tool-result-row span {
   margin-right: 0.5rem;
-  color: #666;
+  color: #525252;
 }
 
 .tool-result-time-value {
   font-size: 1.25rem;
   font-weight: 600;
-  color: #333;
+  color: #262626;
   font-variant-numeric: tabular-nums;
 }
 
@@ -474,7 +477,7 @@
 .tool-result-moon-date {
   font-size: 1.1rem;
   font-weight: 600;
-  color: #333;
+  color: #262626;
 }
 
 .tool-result-moon-name {
@@ -501,7 +504,7 @@
 
 .tool-result-weather-loc {
   font-weight: 600;
-  color: #333;
+  color: #262626;
   margin-bottom: 0.5rem;
 }
 
@@ -583,7 +586,7 @@
 
 .tool-result-search-desc {
   font-size: 0.8rem;
-  color: #666;
+  color: #525252;
   line-height: 1.45;
 }
 
@@ -648,7 +651,7 @@
 .tool-result-reading-card-title {
   font-size: 0.95rem;
   font-weight: 500;
-  color: #333;
+  color: #262626;
   flex: 1;
   min-width: 0;
   overflow: hidden;
@@ -671,7 +674,7 @@
   padding: 1rem;
   font-size: 0.9rem;
   line-height: 1.6;
-  color: #333;
+  color: #262626;
   word-break: break-word;
   max-height: 480px;
   overflow-y: auto;
@@ -701,11 +704,11 @@
 
 .tool-result-reading-meta {
   font-size: 0.85rem;
-  color: #666;
+  color: #525252;
 }
 
 .tool-result-reading-card-body .label {
-  color: #666;
+  color: #525252;
   margin-right: 0.35rem;
 }
 
@@ -753,7 +756,7 @@
 .tool-result-reading-links .link-desc {
   display: block;
   font-size: 0.8rem;
-  color: #666;
+  color: #525252;
   margin-top: 0.15rem;
   margin-left: 0;
 }
@@ -838,7 +841,7 @@
 
 .tool-test-loading {
   padding: 1.5rem;
-  color: #666;
+  color: #525252;
   font-size: 0.95rem;
 }
 
@@ -894,5 +897,5 @@
 .tool-test-form-hint {
   margin: 0 0 0.5rem;
   font-size: 0.9rem;
-  color: #666;
+  color: #525252;
 }

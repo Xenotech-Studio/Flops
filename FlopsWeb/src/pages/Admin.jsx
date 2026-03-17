@@ -2,6 +2,7 @@ import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { Check, X, Trash2, Download } from 'lucide-react';
 import { useAuthContext } from '../userSystem/app/index.js';
+import AccountMenu from '../components/AccountMenu';
 import './Admin.css';
 
 const API_BASE = '/api';
@@ -646,9 +647,8 @@ export default function Admin() {
       <div className="admin-header">
         <h1>管理员面板</h1>
         <div className="admin-header-actions">
-          <span className="user-name">{user?.nickname || user?.id}</span>
           <button onClick={handleBackToHome} className="back-button">返回首页</button>
-          <button onClick={logout} className="logout-button">退出</button>
+          <AccountMenu user={user} onLogout={logout} className="admin-account-menu" />
         </div>
       </div>
 

@@ -1,82 +1,89 @@
 .chat-container {
   display: flex;
   height: 100vh;
-  background: #f5f5f5;
+  background: var(--color-bg);
 }
 
 .chat-main {
   flex: 1;
   display: flex;
   flex-direction: column;
-  background: white;
+  background: var(--color-bg);
 }
 
 .chat-header {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  padding: 1rem 2rem;
-  border-bottom: 1px solid #e0e0e0;
-  background: white;
+  padding: var(--space-header-y) var(--space-header-x);
+  border-bottom: 1px solid var(--color-border);
+  background: var(--color-bg);
 }
 
 .chat-header h2 {
   margin: 0;
-  font-size: 1.25rem;
-  color: #333;
+  font-size: var(--text-lg);
+  font-weight: var(--font-weight-semibold);
+  color: var(--color-text-strong);
 }
 
 .header-actions {
   display: flex;
   align-items: center;
-  gap: 1rem;
+  gap: var(--space-gap-md);
+}
+
+.header-actions .header-account-menu {
+  flex-shrink: 0;
 }
 
 .user-name {
-  color: #666;
-  font-size: 0.9rem;
+  color: var(--color-text-muted);
+  font-size: var(--text-base);
 }
 
 .admin-button {
-  padding: 0.5rem 1rem;
-  background: #667eea;
-  color: white;
-  border: none;
-  border-radius: 6px;
+  padding: 6px 12px;
+  background: var(--color-bg-muted);
+  color: var(--color-text-muted-alt);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
   cursor: pointer;
-  font-size: 0.9rem;
-  transition: background 0.2s;
+  font-size: var(--text-sm);
+  font-weight: var(--font-weight-medium);
+  transition: background var(--transition-fast), color var(--transition-fast);
 }
 
 .admin-button:hover {
-  background: #5568d3;
+  background: var(--color-border);
+  color: var(--color-text);
 }
 
 .logout-button {
-  padding: 0.5rem 1rem;
-  background: #f44336;
-  color: white;
-  border: none;
-  border-radius: 6px;
+  padding: 6px 12px;
+  background: var(--color-danger-bg);
+  color: var(--color-danger);
+  border: 1px solid var(--color-danger-border);
+  border-radius: var(--radius-md);
   cursor: pointer;
-  font-size: 0.9rem;
-  transition: background 0.2s;
+  font-size: var(--text-sm);
+  font-weight: var(--font-weight-medium);
+  transition: background var(--transition-fast), color var(--transition-fast);
 }
 
 .logout-button:hover {
-  background: #d32f2f;
+  background: #fee2e2;
+  color: var(--color-danger-hover);
 }
 
 .chat-messages {
   flex: 1;
   overflow-y: auto;
-  padding: 2rem;
+  padding: var(--space-content);
   display: flex;
   flex-direction: column;
   gap: 1.5rem;
-  /* 优化滚动性能，减少重排 */
   will-change: scroll-position;
-  /* 使用 contain 优化渲染 */
   contain: layout style paint;
 }
 
@@ -85,8 +92,8 @@
   justify-content: center;
   align-items: center;
   height: 100%;
-  color: #999;
-  font-size: 1.1rem;
+  color: var(--color-text-subtle);
+  font-size: var(--text-base);
 }
 
 .message {
@@ -130,35 +137,35 @@
 }
 
 .message-content {
-  padding: 1rem 1.5rem;
-  border-radius: 12px;
+  padding: var(--space-gap-lg) 1.5rem;
+  border-radius: var(--radius-xl);
   line-height: 1.6;
   white-space: pre-wrap;
   word-wrap: break-word;
 }
 
 .message.user .message-content {
-  background: #667eea;
-  color: white;
-  border-bottom-right-radius: 4px;
+  background: var(--color-primary);
+  color: var(--color-bg);
+  border-bottom-right-radius: var(--radius-sm);
 }
 
 .message.assistant .message-content {
-  background: #f0f0f0;
-  color: #333;
-  border-bottom-left-radius: 4px;
+  background: var(--color-bg-subtle);
+  color: var(--color-text-body);
+  border-bottom-left-radius: var(--radius-sm);
 }
 
 .message.assistant .message-content.message-role-label {
   padding-bottom: 0.25rem;
-  font-size: 0.9rem;
-  color: #666;
+  font-size: var(--text-sm);
+  color: var(--color-text-muted);
   background: transparent;
 }
 
 .message.assistant .message-content.thinking-status {
-  background: #f8f9fa;
-  color: #666;
+  background: #fafafa;
+  color: var(--color-text-subtle);
   font-style: italic;
   animation: pulse 1.5s ease-in-out infinite;
 }
@@ -174,53 +181,57 @@
 
 .chat-input-container {
   display: flex;
-  padding: 1rem 2rem;
-  border-top: 1px solid #e0e0e0;
-  background: white;
-  gap: 1rem;
+  padding: var(--space-gap-lg) var(--space-header-x);
+  border-top: 1px solid var(--color-border);
+  background: var(--color-bg);
+  gap: var(--space-gap-md);
 }
 
 .chat-input {
   flex: 1;
-  padding: 0.75rem 1rem;
-  border: 1px solid #ddd;
-  border-radius: 8px;
-  font-size: 1rem;
+  padding: 10px 12px;
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-lg);
+  font-size: var(--text-base);
   font-family: inherit;
   resize: none;
   max-height: 150px;
+  background: var(--color-bg);
+  outline: none;
 }
 
 .chat-input:focus {
-  outline: none;
-  border-color: #667eea;
-  box-shadow: 0 0 0 3px rgba(102, 126, 234, 0.1);
+  border-color: var(--color-text-subtle);
+  box-shadow: 0 0 0 2px rgba(0, 0, 0, 0.06);
 }
 
 .chat-input:disabled {
-  background: #f5f5f5;
+  background: var(--color-bg-muted);
   cursor: not-allowed;
 }
 
 .send-button {
-  padding: 0.75rem 2rem;
-  background: #667eea;
-  color: white;
-  border: none;
-  border-radius: 8px;
-  font-size: 1rem;
-  font-weight: 600;
+  padding: 10px 1.5rem;
+  background: var(--color-primary);
+  color: var(--color-bg);
+  border: 1px solid var(--color-primary);
+  border-radius: var(--radius-lg);
+  font-size: var(--text-base);
+  font-weight: var(--font-weight-semibold);
   cursor: pointer;
-  transition: background 0.2s;
+  transition: background var(--transition-fast), border-color var(--transition-fast);
 }
 
 .send-button:hover:not(:disabled) {
-  background: #5568d3;
+  background: var(--color-primary-hover);
+  border-color: var(--color-primary-hover);
 }
 
 .send-button:disabled {
-  background: #ccc;
+  background: var(--color-disabled);
+  border-color: var(--color-disabled);
   cursor: not-allowed;
+  opacity: 0.8;
 }
 
 /* 工具调用状态样式 - Cursor 风格 */
@@ -266,7 +277,7 @@
 
 /* 工具包打开/关闭：一行灰色小字，不显示为卡片 */
 .tool-call-package-nav {
-  font-size: 0.75rem;
+  font-size: 12px;
   color: #9ca3af;
   line-height: 1.4;
   padding: 0.25rem 0;
@@ -275,13 +286,12 @@
 
 .tool-call {
   padding: 0.875rem 1rem;
-  background: #fafafa;
-  border: 1px solid #e5e5e5;
-  border-radius: 6px;
-  border-left: 3px solid #667eea;
-  transition: all 0.2s;
+  background: var(--color-bg-subtle);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-lg);
+  border-left: 3px solid var(--color-text-subtle);
+  transition: all 0.15s ease;
   position: relative;
-  /* 确保工具调用气泡始终使用填充式宽度 */
   width: 100%;
   box-sizing: border-box;
 }
@@ -293,7 +303,7 @@
   top: 0;
   bottom: 0;
   width: 3px;
-  background: #667eea;
+  background: var(--color-text-subtle);
   border-radius: 3px 0 0 3px;
 }
 
@@ -330,9 +340,9 @@
   align-items: center;
   gap: 0.625rem;
   margin-bottom: 0.75rem;
-  font-weight: 600;
-  font-size: 0.875rem;
-  color: #1f2937;
+  font-weight: var(--font-weight-semibold);
+  font-size: var(--text-xs);
+  color: var(--color-text-body);
 }
 
 .tool-icon {
@@ -345,20 +355,20 @@
 }
 
 .tool-name {
-  color: #667eea;
-  font-family: 'SF Mono', 'Monaco', 'Menlo', 'Courier New', monospace;
-  font-size: 0.875rem;
-  font-weight: 600;
-  background: rgba(102, 126, 234, 0.1);
-  padding: 0.125rem 0.5rem;
-  border-radius: 4px;
+  color: var(--color-text-body);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+  font-size: var(--text-xs);
+  font-weight: var(--font-weight-semibold);
+  background: var(--color-border);
+  padding: 2px 8px;
+  border-radius: var(--radius-sm);
 }
 
 .tool-status {
   margin-left: auto;
-  font-size: 0.75rem;
-  color: #6b7280;
-  font-weight: 500;
+  font-size: 11px;
+  color: var(--color-text-subtle);
+  font-weight: var(--font-weight-medium);
   font-style: italic;
   text-transform: uppercase;
   letter-spacing: 0.025em;
@@ -374,7 +384,7 @@
 .tool-streaming-result {
   margin-top: 0.75rem;
   padding-top: 0.75rem;
-  border-top: 1px solid #e5e7eb;
+  border-top: 1px solid var(--color-border);
 }
 
 .tool-streaming-pre {
@@ -386,10 +396,10 @@
 
 .tool-label {
   display: block;
-  font-size: 0.75rem;
-  color: #6b7280;
-  margin-bottom: 0.5rem;
-  font-weight: 600;
+  font-size: 11px;
+  color: var(--color-text-subtle);
+  margin-bottom: var(--space-gap-sm);
+  font-weight: var(--font-weight-semibold);
   text-transform: uppercase;
   letter-spacing: 0.05em;
 }
@@ -410,14 +420,14 @@
 .tool-call pre {
   display: block;
   padding: 0.75rem;
-  background: white;
-  border: 1px solid #e5e7eb;
-  border-radius: 4px;
-  font-family: 'SF Mono', 'Monaco', 'Menlo', 'Courier New', monospace;
-  font-size: 0.8125rem;
+  background: var(--color-bg);
+  border: 1px solid var(--color-border);
+  border-radius: 6px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+  font-size: var(--text-xs);
   overflow-x: auto;
   margin: 0;
-  color: #1f2937;
+  color: var(--color-text-body);
   line-height: 1.5;
 }
 
@@ -446,5 +456,12 @@
 
 .tool-call pre::-webkit-scrollbar-thumb:hover {
   background: #94a3b8;
+}
+
+/* 文档块占位（子模块无此 class，仅 Web 用） */
+.assistant-doc-block {
+  font-size: 0.875rem;
+  color: #6b7280;
+  padding: 0.5rem 0;
 }
 

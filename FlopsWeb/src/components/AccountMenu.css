@@ -1,0 +1,96 @@
+/* 账户下拉：与 FlopsDesktop 一致的灰底、边框、圆角 */
+.account-menu {
+  position: relative;
+}
+
+.account-menu-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 10px;
+  background: var(--color-bg-muted);
+  color: var(--color-text-muted-alt);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  font-size: var(--text-sm);
+  font-weight: var(--font-weight-medium);
+  cursor: pointer;
+  outline: none;
+  transition: background var(--transition-fast), color var(--transition-fast), border-color var(--transition-fast);
+  max-width: 160px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.account-menu-trigger:hover {
+  background: var(--color-border);
+  color: var(--color-text);
+}
+
+.account-menu-trigger[aria-expanded="true"] {
+  background: var(--color-border);
+  border-color: var(--color-border-strong);
+  color: var(--color-text);
+}
+
+.account-menu-trigger-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.account-menu-chevron {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--color-text-subtle);
+  transition: transform 0.15s ease;
+}
+
+.account-menu-chevron.is-open {
+  transform: rotate(180deg);
+}
+
+.account-menu-dropdown {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 6px);
+  min-width: 200px;
+  background: var(--color-bg);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-lg);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.12);
+  padding: 8px 0;
+  z-index: 100;
+  overflow: hidden;
+}
+
+.account-menu-user {
+  padding: 8px 12px 10px;
+  font-size: var(--text-sm);
+  color: var(--color-text-muted);
+  border-bottom: 1px solid var(--color-border);
+}
+
+.account-menu-user strong {
+  color: var(--color-text-body);
+  font-weight: var(--font-weight-semibold);
+}
+
+.account-menu-logout {
+  display: block;
+  width: 100%;
+  text-align: left;
+  padding: 8px 12px;
+  border: none;
+  background: transparent;
+  color: var(--color-danger);
+  font-size: var(--text-sm);
+  cursor: pointer;
+  transition: background var(--transition-fast);
+}
+
+.account-menu-logout:hover {
+  background: var(--color-danger-bg);
+}

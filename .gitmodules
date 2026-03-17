@@ -16,3 +16,6 @@
 [submodule "FlopsWeb/src/flowdoc-editor-core"]
 	path = FlopsWeb/src/flowdoc-editor-core
 	url = git@github.com:Xenotech-Studio/flowdoc-editor-core.git
+[submodule "FlopsWeb/src/flops-chat-ui"]
+	path = FlopsWeb/src/flops-chat-ui
+	url = git@github.com:Xenotech-Studio/flops-chat-ui.git
