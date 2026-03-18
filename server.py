@@ -12,6 +12,7 @@ import asyncio
 import contextvars
 import logging
 import re
+import inspect
 
 import httpx
 from typing import Any, Callable, Dict, List, Optional
@@ -500,10 +501,14 @@ def init_tool_registry():
             "type": "function",
             "function": {
                 "name": "read_pages",
-                "description": "读取网页内容：传入 items（数组，每项 {url, title?}）对每个 URL 抓取并概括。与 search_engine 区别：本工具取回页面正文。建议传入 goal：说明你需要阅读工具帮你重点查找什么（如用户问题的要点），便于提取相关信息；不传则概括该页要点。每条结果含 readings[].links（该页上与目标相关的链接 [{title, url, desc}]），你可根据需要用这些链接进一步调用 read_pages 做延伸阅读。",
+                "description": "读取网页内容：对每个 URL 抓取并概括。**输出参数 JSON 时请按字段顺序：先 goal（阅读目标），再 items（URL 列表）**，便于流式展示。与 search_engine 区别：本工具取回页面正文。goal 说明要重点查找什么；不传则概括该页要点。返回 readings 为对象：键为 URL（同一批重复 URL 时为 url::__下标），值为该页结果；无 URL 的项键为 __no_url__:下标。每页含 .links（与目标相关的 [{title, url, desc}]），可继续作为 items 调用 read_pages。",
                 "parameters": {
                     "type": "object",
                     "properties": {
+                        "goal": {
+                            "type": "string",
+                            "description": "阅读目标：需要阅读工具重点查找什么（如用户问题的要点）；建议放在 JSON 第一位。不传则概括该页主要内容。",
+                        },
                         "items": {
                             "type": "array",
                             "items": {
@@ -513,11 +518,7 @@ def init_tool_registry():
                                     "title": {"type": "string", "description": "可选，标题"},
                                 },
                             },
-                            "description": "参数名必须为 items（数组）。待读取的网页列表，每项含 url（必填）、可选 title；单页时传 items: [{\"url\": \"https://...\"}]。若要做延伸阅读，可将上一轮 read_pages 返回的 readings[].links 中的项作为本轮的 items。",
-                        },
-                        "goal": {
-                            "type": "string",
-                            "description": "建议传入。你需要阅读工具帮你重点查找哪些事情（如与用户问题相关的要点），便于从页面中提取有用信息；不传则概括该页主要内容。",
+                            "description": "待读 URL 列表（建议放在 goal 之后）。每项含 url（必填）、可选 title；单页时 items: [{\"url\": \"https://...\"}]。延伸阅读：从上一轮 readings[某URL].links 取项作为本轮 items。",
                         },
                     },
                     "required": ["items"],
@@ -604,9 +605,6 @@ def init_tool_registry():
     # 新系统：不再注册 exit_tool_package / enter_tool_package
 
 
-# 支持流式结果（通过 stream_sink 推送 tool_result_chunk）的工具名集合
-STREAMING_CAPABLE_TOOLS = {"typer_test", "progress_test", "generate_article_test"}
-
 # 生成文章测试用迷你模型（小模型、流式生成短文，可覆盖为 config.ARTICLE_GEN_TEST_MODEL）
 try:
     from config import ARTICLE_GEN_TEST_MODEL as _ARTICLE_GEN_MODEL  # type: ignore
@@ -623,6 +621,55 @@ ARTICLE_GEN_MINI_MODEL_BY_PROVIDER = {
 }
 
 
+# ---------------------------------------------------------------------------
+# 工具流式：封装边界（给后续维护者）
+#
+# 【框架统一负责】聊天 / test/stream 对前端的协议：每条工具调用固定先发 tool_result_chunk
+# （空壳），再按需多条 chunk，最后 tool_result。与具体业务无关。
+#
+# 【工具自行负责】何时、往结果里推什么：在 handler 内若拿到 stream_sink，可多次调用
+# stream_sink({...})，delta 形状见 _sse_tool_result_chunk_payload。不关心流式的工具不必声明
+# stream_sink（也无 **kwargs），则只有「空 chunk + 最终返回值」；关心流式的工具加参数
+# stream_sink 或用 **kwargs 接收即可（见 _kwargs_with_stream_sink）。
+#
+# 构造 delta 可复用 tools.stream_delta。前端合并见 FlopsWeb mergeToolResultChunk。
+# ---------------------------------------------------------------------------
+
+
+def _kwargs_with_stream_sink(
+    handler: Callable[..., Any],
+    kwargs: dict,
+    stream_sink: Optional[Callable[[dict], None]],
+) -> dict:
+    """仅在 handler 签名包含 stream_sink 或 **kwargs 时注入，避免无关工具因多余参数报错。"""
+    if stream_sink is None or not isinstance(kwargs, dict):
+        return kwargs
+    try:
+        sig = inspect.signature(handler)
+        if "stream_sink" in sig.parameters:
+            return {**kwargs, "stream_sink": stream_sink}
+        for p in sig.parameters.values():
+            if p.kind == inspect.Parameter.VAR_KEYWORD:
+                return {**kwargs, "stream_sink": stream_sink}
+    except (ValueError, TypeError):
+        pass
+    return kwargs
+
+
+def _sse_tool_result_chunk_payload(index: int, delta: dict) -> dict:
+    """由 stream_sink(delta) 写入的字段原样进 SSE；与 FlopsWeb/FlopsMobile 解析保持一致。"""
+    payload: Dict[str, Any] = {"type": "tool_result_chunk", "index": index}
+    if "stdout_append" in delta:
+        payload["stdout_append"] = delta["stdout_append"]
+    if isinstance(delta.get("set"), dict):
+        payload["set"] = delta["set"]
+    if "patches" in delta:
+        payload["patches"] = delta["patches"]
+    if isinstance(delta.get("readings_by_url"), dict):
+        payload["readings_by_url"] = delta["readings_by_url"]
+    return payload
+
+
 async def execute_tool(
     tool_call,
     *,
@@ -633,11 +680,9 @@ async def execute_tool(
     stream_sink: Optional[Callable[[dict], None]] = None,
 ):
     """
-    执行工具调用（异步版本，避免阻塞事件循环）。
-    若工具在 STREAMING_CAPABLE_TOOLS 且传入 stream_sink，则执行过程中可调用 stream_sink(delta) 推送增量（stdout_append / set）。
-    
-    Returns:
-        dict: 工具执行结果
+    执行工具。流式「写什么、何时写」由可选的 stream_sink 决定（见本文件「工具流式：封装边界」注释块）。
+    delta 字段：stdout_append、set（根浅合并）、patches（路径 append/set）。
+    无 stream_sink 形参的 handler：正常 return；聊天侧仍会先推空 chunk 再推最终 tool_result。
     """
     function_name = tool_call.function.name
     arguments = json.loads(tool_call.function.arguments) if isinstance(tool_call.function.arguments, str) else tool_call.function.arguments
@@ -961,15 +1006,16 @@ async def execute_tool(
                         t = args.pop("title", None)
                         if u is not None:
                             args["items"] = [{"url": str(u), **({"title": t} if t is not None else {})}]
-                    result = await handler(
-                        **{
-                            **args,
-                            "api_key": _b.api_key or None,
-                            "model": _b.litellm_model or None,
-                            "litellm_api_base": _b.api_base,
-                            "summarizer_model_id": _b.logical_model_id,
-                        },
-                    )
+                    _read_kw: dict = {
+                        **args,
+                        "api_key": _b.api_key or None,
+                        "model": _b.litellm_model or None,
+                        "litellm_api_base": _b.api_base,
+                        "summarizer_model_id": _b.logical_model_id,
+                    }
+                    if function_name == "read_pages" and stream_sink is not None:
+                        _read_kw["stream_sink"] = stream_sink
+                    result = await handler(**_read_kw)
                 else:
                     result = await handler(arguments)
             elif function_name == "get_doc_tree":
@@ -1065,11 +1111,9 @@ async def execute_tool(
                     topic=topic, stream_sink=stream_sink, model_id=model_id, api_key=api_key
                 )
             else:
-                # 其他工具直接调用 handler，传递 arguments
+                # 其他工具：arguments 为 dict 时按需注入 stream_sink
                 if isinstance(arguments, dict):
-                    kwargs = dict(arguments)
-                    if stream_sink and function_name in STREAMING_CAPABLE_TOOLS:
-                        kwargs["stream_sink"] = stream_sink
+                    kwargs = _kwargs_with_stream_sink(handler, dict(arguments), stream_sink)
                     result = await handler(**kwargs)
                 else:
                     result = await handler(arguments)
@@ -1810,7 +1854,7 @@ async def test_tool_stream(
 ):
     """
     执行单个工具调用并流式返回 SSE（与聊天界面同一套 tool_result_chunk / tool_result 协议）。
-    body 同 /api/tools/test。仅对 STREAMING_CAPABLE_TOOLS 真正流式；其余先执行再发一条 tool_result。
+    body 同 /api/tools/test。与聊天一致：先发 tool_result_chunk（可含 patches），再 tool_result。
     """
     domain_path = (request.get("domain_path") or "").strip()
     tool_name = (request.get("tool_name") or "").strip()
@@ -1897,12 +1941,7 @@ async def test_tool_stream(
                 while True:
                     x = await result_queue.get()
                     if x[0] == "chunk":
-                        payload = {"type": "tool_result_chunk", "index": INDEX}
-                        if "stdout_append" in x[1]:
-                            payload["stdout_append"] = x[1]["stdout_append"]
-                        if "set" in x[1]:
-                            payload["set"] = x[1]["set"]
-                        yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+                        yield f"data: {json.dumps(_sse_tool_result_chunk_payload(INDEX, x[1]), ensure_ascii=False)}\n\n"
                     else:
                         yield f"data: {json.dumps({'type': 'tool_result', 'index': INDEX, 'tool_name': tool_name, 'result': x[1]}, ensure_ascii=False)}\n\n"
                         return
@@ -1912,7 +1951,7 @@ async def test_tool_stream(
             async for ev in _emit_tool_call_streaming():
                 yield ev
 
-            # 非 local_*：用 execute_tool，支持流式的工具通过 stream_sink 发 tool_result_chunk
+            # 非 local_*：execute_tool + 统一 chunk 协议（见文件头 TOOL STREAMING）
             tool_call = SimpleNamespace(
                 function=SimpleNamespace(
                     name=tool_name,
@@ -1922,52 +1961,37 @@ async def test_tool_stream(
             tool_domains = [domain_path]
             conversation_id = "tool-test"
 
-            if tool_name in STREAMING_CAPABLE_TOOLS:
-                stream_queue = asyncio.Queue()
+            stream_queue = asyncio.Queue()
 
-                def _stream_sink(delta: dict) -> None:
-                    stream_queue.put_nowait(delta)
+            def _stream_sink(delta: dict) -> None:
+                stream_queue.put_nowait(delta)
 
-                async def _run() -> Any:
-                    r = await execute_tool(
-                        tool_call,
-                        tool_domains=tool_domains,
-                        user_id=user_id,
-                        conversation_id=conversation_id,
-                        client_ip=None,
-                        stream_sink=_stream_sink,
-                    )
-                    stream_queue.put_nowait(None)
-                    return r
-
-                task = asyncio.create_task(_run())
-                yield f"data: {json.dumps({'type': 'tool_result_chunk', 'index': INDEX, 'set': {}}, ensure_ascii=False)}\n\n"
-                await asyncio.sleep(0)
-                while True:
-                    delta = await stream_queue.get()
-                    if delta is None:
-                        break
-                    payload = {"type": "tool_result_chunk", "index": INDEX}
-                    if "stdout_append" in delta:
-                        payload["stdout_append"] = delta["stdout_append"]
-                    if "set" in delta:
-                        payload["set"] = delta["set"]
-                    yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
-                    await asyncio.sleep(0)
-                try:
-                    result = await task
-                except Exception as e:
-                    result = {"success": False, "error": str(e)}
-                yield f"data: {json.dumps({'type': 'tool_result', 'index': INDEX, 'tool_name': tool_name, 'result': result}, ensure_ascii=False)}\n\n"
-            else:
-                result = await execute_tool(
+            async def _run() -> Any:
+                r = await execute_tool(
                     tool_call,
                     tool_domains=tool_domains,
                     user_id=user_id,
                     conversation_id=conversation_id,
                     client_ip=None,
+                    stream_sink=_stream_sink,
                 )
-                yield f"data: {json.dumps({'type': 'tool_result', 'index': INDEX, 'tool_name': tool_name, 'result': result}, ensure_ascii=False)}\n\n"
+                stream_queue.put_nowait(None)
+                return r
+
+            task = asyncio.create_task(_run())
+            yield f"data: {json.dumps(_sse_tool_result_chunk_payload(INDEX, {'set': {}}), ensure_ascii=False)}\n\n"
+            await asyncio.sleep(0)
+            while True:
+                delta = await stream_queue.get()
+                if delta is None:
+                    break
+                yield f"data: {json.dumps(_sse_tool_result_chunk_payload(INDEX, delta), ensure_ascii=False)}\n\n"
+                await asyncio.sleep(0)
+            try:
+                result = await task
+            except Exception as e:
+                result = {"success": False, "error": str(e)}
+            yield f"data: {json.dumps({'type': 'tool_result', 'index': INDEX, 'tool_name': tool_name, 'result': result}, ensure_ascii=False)}\n\n"
         except Exception as e:
             logger.exception("tools/test/stream %s.%s failed", domain_path, tool_name)
             yield f"data: {json.dumps({'type': 'tool_result', 'index': INDEX, 'tool_name': tool_name, 'result': {'success': False, 'error': str(e)}}, ensure_ascii=False)}\n\n"
@@ -3356,7 +3380,14 @@ async def _send_run_tool_and_wait_stream(
             except asyncio.TimeoutError:
                 return {"success": False, "error": f"Timeout ({timeout_seconds}s)"}
             if ev.get("type") == "stream_chunk" and stream_sink:
-                stream_sink({"stdout_append": ev.get("chunk") or ""})
+                d: Dict[str, Any] = {}
+                ch = ev.get("chunk")
+                if ch is not None and str(ch):
+                    d["stdout_append"] = str(ch)
+                if ev.get("patches") is not None:
+                    d["patches"] = ev["patches"]
+                if d:
+                    stream_sink(d)
             elif ev.get("type") == "result":
                 result_so_far = ev.get("result")
                 break
@@ -4190,52 +4221,37 @@ async def chat_stream(
                             })()
                             
                             tool_start_time = time.time()
-                            if tool_name.startswith("local_") or tool_name in STREAMING_CAPABLE_TOOLS:
-                                # 流式结果：通过 queue 收 delta，向前端发 tool_result_chunk（与 Cursor 同一套协议）
-                                stream_queue = asyncio.Queue()
+                            # 统一传输层（见「工具流式：封装边界」）；中间 chunk 仅当 handler 调用 stream_sink
+                            stream_queue = asyncio.Queue()
 
-                                def _stream_sink(delta: dict) -> None:
-                                    stream_queue.put_nowait(delta)
+                            def _stream_sink(delta: dict) -> None:
+                                stream_queue.put_nowait(delta)
 
-                                async def _run_streaming_tool() -> Any:
-                                    r = await execute_tool(
-                                        tool_call_obj,
-                                        tool_domains=tool_domains,
-                                        user_id=user_id,
-                                        conversation_id=conversation_id,
-                                        client_ip=client_ip,
-                                        stream_sink=_stream_sink,
-                                    )
-                                    stream_queue.put_nowait(None)  # sentinel
-                                    return r
-
-                                task = asyncio.create_task(_run_streaming_tool())
-                                # 先发一个空 result，便于前端初始化合并目标
-                                yield f"data: {json.dumps({'type': 'tool_result_chunk', 'index': i, 'set': {}})}\n\n"
-                                await asyncio.sleep(0)
-                                while True:
-                                    delta = await stream_queue.get()
-                                    if delta is None:
-                                        break
-                                    payload = {"type": "tool_result_chunk", "index": i}
-                                    if "stdout_append" in delta:
-                                        payload["stdout_append"] = delta["stdout_append"]
-                                    if "set" in delta:
-                                        payload["set"] = delta["set"]
-                                    yield f"data: {json.dumps(payload)}\n\n"
-                                    await asyncio.sleep(0)
-                                try:
-                                    result = await task
-                                except Exception as e:
-                                    result = {"success": False, "error": str(e)}
-                            else:
-                                result = await execute_tool(
+                            async def _run_streaming_tool() -> Any:
+                                r = await execute_tool(
                                     tool_call_obj,
                                     tool_domains=tool_domains,
                                     user_id=user_id,
                                     conversation_id=conversation_id,
                                     client_ip=client_ip,
+                                    stream_sink=_stream_sink,
                                 )
+                                stream_queue.put_nowait(None)
+                                return r
+
+                            task = asyncio.create_task(_run_streaming_tool())
+                            yield f"data: {json.dumps(_sse_tool_result_chunk_payload(i, {'set': {}}), ensure_ascii=False)}\n\n"
+                            await asyncio.sleep(0)
+                            while True:
+                                delta = await stream_queue.get()
+                                if delta is None:
+                                    break
+                                yield f"data: {json.dumps(_sse_tool_result_chunk_payload(i, delta), ensure_ascii=False)}\n\n"
+                                await asyncio.sleep(0)
+                            try:
+                                result = await task
+                            except Exception as e:
+                                result = {"success": False, "error": str(e)}
     
                             # 本地执行器上报 double-check 请求后，由云端触发确认流程
                             if (

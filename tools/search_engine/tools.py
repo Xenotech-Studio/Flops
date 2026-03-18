@@ -8,6 +8,7 @@ import asyncio
 import os
 import sys
 import time
+from collections.abc import Callable
 from typing import Any
 
 from .engine_crawler import web_search, pick_top_n_results_via_llm_mask
@@ -213,8 +214,8 @@ async def multi_web_search_handler(
 
 
 async def goal_reading_handler(
-    items: list[dict[str, Any]],
     goal: str = "",
+    items: list[dict[str, Any]] | None = None,
     api_key: str | None = None,
     model: str | None = None,
     *,
@@ -222,11 +223,15 @@ async def goal_reading_handler(
     headless: bool | None = None,
     litellm_api_base: str | None = None,
     summarizer_model_id: str | None = None,
+    stream_sink: Callable[[dict], None] | None = None,
 ) -> dict[str, Any]:
     """
     并行有目标阅读：默认无头浏览器（Playwright）抓取，走代理；不传 use_browser 时即用浏览器。
+    参数顺序与 schema 一致：goal 在前，items 在后（调用时均为关键字传参即可）。
     """
-    if not items or not isinstance(items, list):
+    if items is None or not isinstance(items, list):
+        return {"success": False, "error": "items 不能为空，且需为列表"}
+    if not items:
         return {"success": False, "error": "items 不能为空，且需为列表"}
     goal = (goal and str(goal).strip()) or "概括该页主要内容与要点"
     # 对模型隐藏：默认 Playwright、headless；测试/内部可传参覆盖
@@ -242,6 +247,7 @@ async def goal_reading_handler(
             model=model,
             litellm_api_base=litellm_api_base,
             summarizer_model_id=summarizer_model_id,
+            stream_sink=stream_sink,
         )
         return {"success": True, "readings": readings}
     except Exception as e:

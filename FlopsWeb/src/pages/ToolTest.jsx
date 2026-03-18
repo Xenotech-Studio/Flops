@@ -1,10 +1,10 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { useAuthContext } from '../userSystem/app/index.js';
-import { ToolBlockRenderer } from '../flops-chat-ui';
+import { ToolBlockRenderer, ReadPagesNiceResult } from '../flops-chat-ui';
 import '../flops-chat-ui/chat-ui.css';
 import './ToolTest.css';
-
+import { mergeToolResultChunk } from '../utils/toolResultPatch.js';
 const API_BASE = '/api';
 const STORAGE_KEY = 'flops_tool_test_params';
 const DEFAULT_TREE_WIDTH = 260;
@@ -203,17 +203,20 @@ async function runToolTestStream({
             }
           } else if (data.type === 'tool_call_executing') {
             if (currentBlock) {
-              currentBlock = { ...currentBlock, status: 'running', result: {} };
+              // 勿清空 result：首条 tool_result_chunk 可能与 executing 紧邻，避免闪成空对象
+              currentBlock = {
+                ...currentBlock,
+                status: 'running',
+                result:
+                  currentBlock.result != null && typeof currentBlock.result === 'object'
+                    ? { ...currentBlock.result }
+                    : {},
+              };
               onChunk(currentBlock);
             }
           } else if (data.type === 'tool_result_chunk') {
             if (currentBlock) {
-              if (typeof data.stdout_append === 'string') {
-                liveResult.stdout = (liveResult.stdout || '') + data.stdout_append;
-              }
-              if (data.set != null && typeof data.set === 'object') {
-                liveResult = { ...liveResult, ...data.set };
-              }
+              liveResult = mergeToolResultChunk(liveResult, data);
               currentBlock = { ...currentBlock, status: 'running', result: { ...liveResult } };
               onChunk(currentBlock);
             }
@@ -503,73 +506,9 @@ function ToolResultNiceView({ toolName, result }) {
   }
 
   if (toolName === 'read_pages') {
-    const readings = result?.readings ?? (Array.isArray(res) ? res : []);
     return (
-      <div className="tool-result-nice tool-result-readings">
-        {Array.isArray(readings) && readings.length > 0 ? (
-          <div className="tool-result-reading-cards">
-            {readings.map((r, i) => {
-              const title = r.title || r.url || `页面 ${i + 1}`;
-              const bodyStr = typeof r.content === 'string' ? r.content : (typeof r.text === 'string' ? r.text : '');
-              const summaryObj = r.summary && typeof r.summary === 'object' ? r.summary : null;
-              const takeawayObj = r.takeaway && typeof r.takeaway === 'object' ? r.takeaway : null;
-              const linksList = Array.isArray(r.links) ? r.links : [];
-              return (
-                <div key={i} className="tool-result-reading-card">
-                  <div className="tool-result-reading-card-header">
-                    <span className="tool-result-reading-card-title">{title}</span>
-                    <a href={r.url} target="_blank" rel="noopener noreferrer" className="tool-result-reading-card-link">打开链接</a>
-                  </div>
-                  <div className="tool-result-reading-card-body">
-                    {bodyStr && <div className="tool-result-reading-text">{bodyStr}</div>}
-                    {summaryObj && (
-                      <div className="tool-result-reading-summary">
-                        {summaryObj.brief && <p className="tool-result-reading-brief">{summaryObj.brief}</p>}
-                        {summaryObj.source_type && <p className="tool-result-reading-meta"><span className="label">来源类型</span> {summaryObj.source_type}</p>}
-                        {summaryObj.how_introduces && <p><span className="label">引入方式</span> {summaryObj.how_introduces}</p>}
-                        {summaryObj.reliable && <p><span className="label">可信度</span> {summaryObj.reliable}</p>}
-                      </div>
-                    )}
-                    {takeawayObj && (
-                      <div className="tool-result-reading-takeaway">
-                        {Array.isArray(takeawayObj.answers) && takeawayObj.answers.length > 0 && (
-                          <>
-                            <h4>要点</h4>
-                            <ul>{takeawayObj.answers.map((a, j) => <li key={j}>{a}</li>)}</ul>
-                          </>
-                        )}
-                        {Array.isArray(takeawayObj.quotes) && takeawayObj.quotes.length > 0 && (
-                          <>
-                            <h4>引用</h4>
-                            <ul className="quotes">{takeawayObj.quotes.map((q, j) => <li key={j}>{q}</li>)}</ul>
-                          </>
-                        )}
-                      </div>
-                    )}
-                    {linksList.length > 0 && (
-                      <div className="tool-result-reading-links">
-                        <h4>相关链接</h4>
-                        <ul>
-                          {linksList.map((l, j) => (
-                            <li key={j}>
-                              <a href={l.url} target="_blank" rel="noopener noreferrer">{l.title || l.url}</a>
-                              {l.desc && <span className="link-desc">{l.desc}</span>}
-                            </li>
-                          ))}
-                        </ul>
-                      </div>
-                    )}
-                    {!bodyStr && !summaryObj && !takeawayObj && linksList.length === 0 && (
-                      <p className="tool-result-muted">无正文或结构化摘要。</p>
-                    )}
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        ) : (
-          <p className="tool-result-muted">无阅读结果或结构不同，请查看 JSON 源码。</p>
-        )}
+      <div className="tool-result-nice">
+        <ReadPagesNiceResult result={result} />
       </div>
     );
   }
@@ -1174,8 +1113,8 @@ function ReadPagesTestPanel({ domainPath, toolName, getAuthHeaders, paramsSideba
       return;
     }
     const items = urls.map((url) => ({ url }));
-    const args = { items };
-    if (goal.trim()) args.goal = goal.trim();
+    const g = goal.trim();
+    const args = g ? { goal: g, items } : { items };
     setError(null);
     setResult(null);
     setLastRequest({ domain_path: domainPath, tool_name: toolName, arguments: args });
@@ -1207,21 +1146,21 @@ function ReadPagesTestPanel({ domainPath, toolName, getAuthHeaders, paramsSideba
           <div className="tool-test-params-title">read_pages</div>
           <form onSubmit={handleSubmit} className="tool-test-form">
             <label>
+              <span>阅读目标（可选，与工具调用顺序一致：先目标再 URL）</span>
+              <input
+                type="text"
+                value={goal}
+                onChange={(e) => setGoal(e.target.value)}
+                placeholder="例如：提取产品价格与规格"
+              />
+            </label>
+            <label>
               <span>URL 列表（每行一个）</span>
               <textarea
                 value={urlsText}
                 onChange={(e) => setUrlsText(e.target.value)}
                 rows={5}
                 placeholder="https://example.com/page1\nhttps://example.com/page2"
-              />
-            </label>
-            <label>
-              <span>阅读目标（可选，说明要重点查找什么）</span>
-              <input
-                type="text"
-                value={goal}
-                onChange={(e) => setGoal(e.target.value)}
-                placeholder="例如：提取产品价格与规格"
               />
             </label>
             <button type="submit" disabled={loading}>
