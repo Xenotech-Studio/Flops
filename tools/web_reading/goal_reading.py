@@ -5,15 +5,21 @@
 - 阅读向瘦身（提炼正文，与「找链接」的搜索瘦身不同）→ 一次 LLM 产出：
   - 简单概括：有没有用、是什么来源、如何介绍内容、是否可靠
   - 与目标相关的 takeaway：可用来回答的要点、有用原文引用
-- 并行：页面内链接抽取（同搜索的瘦身+小 agent 结构化），结果放入 readings[].links。
+- 并行：页面内链接抽取（同搜索的瘦身+小 agent 结构化），结果放入 readings[url].links。
 """
 from __future__ import annotations
 
 import asyncio
+import base64
+import copy
 import json
 import logging
 import os
+import queue
 import re
+import threading
+import time
+from collections.abc import Callable
 from typing import Any
 from urllib.parse import urljoin
 
@@ -39,6 +45,8 @@ except ImportError:
 _READER_MAX_TEXT_CHARS = 32000  # 瘦身后正文给 LLM 的最大长度，超则截断
 _LINK_EXTRACT_MAX_HTML_CHARS = 100000  # 链接抽取时发给 LLM 的简化 HTML 最大长度
 _FETCH_TIMEOUT_SEC = 20
+# 原页预览：整段视口宽度 × 视口高度 JPEG（供前端模糊底图；不再只截左上角小块）
+_PAGE_PREVIEW_JPEG_QUALITY = 50
 _USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
@@ -112,15 +120,505 @@ def _fetch_page_via_browser(url: str, headless: bool = True) -> tuple[str, str |
         return "", str(e)
 
 
-async def _fetch_pages_via_browser_async(urls: list[str], headless: bool = True) -> list[tuple[str, str | None]]:
-    """单窗口多 tab 并行用 Playwright 抓取多个 URL。headless=True 时无需显示器，适合 Linux 服务器。"""
+def _fetch_failed_reading(url: str, title: str, err: str) -> dict[str, Any]:
+    return {
+        "url": url,
+        "title": title,
+        "error": err or "抓取失败",
+        "summary": {},
+        "takeaway": {"answers": [], "quotes": []},
+        "links": [],
+    }
+
+
+async def _playwright_page_preview_jpeg_data_url(page: Any) -> str | None:
+    """整页视口宽度（与浏览器 viewport 同宽，顶到视口底）JPEG，data URL。失败返回 None。"""
+    try:
+        vp = page.viewport_size
+        w = int((vp or {}).get("width") or 1280)
+        h = int((vp or {}).get("height") or 720)
+        w = max(320, min(w, 2560))
+        h = max(200, min(h, 1600))
+        raw = await page.screenshot(
+            type="jpeg",
+            quality=_PAGE_PREVIEW_JPEG_QUALITY,
+            clip={"x": 0, "y": 0, "width": w, "height": h},
+        )
+        if not raw:
+            return None
+        b64 = base64.standard_b64encode(raw).decode("ascii")
+        return f"data:image/jpeg;base64,{b64}"
+    except Exception:
+        logger.debug("page preview screenshot failed", exc_info=True)
+        return None
+
+
+def _reading_keys_for_items(items: list[dict[str, Any]]) -> list[str]:
+    """
+    每条 item 对应 readings 对象的一个键：一般为 URL；无 URL 为 __no_url__:{下标}；
+    同一批内重复 URL 用 {url}::__{下标} 保证唯一。
+    """
+    from collections import Counter
+
+    urls = [(it.get("url") or "").strip() for it in items]
+    cnt = Counter(u for u in urls if u)
+    keys: list[str] = []
+    for i, u in enumerate(urls):
+        if not u:
+            keys.append(f"__no_url__:{i}")
+        elif cnt[u] > 1:
+            keys.append(f"{u}::__{i}")
+        else:
+            keys.append(u)
+    return keys
+
+
+def _emit_reading_entry(
+    stream_sink: Callable[[dict], None] | None,
+    result_key: str,
+    reading: dict[str, Any],
+) -> None:
+    """每页完成后向工具结果注入 readings[result_key]（chunk 字段 readings_by_url）。"""
+    if stream_sink is None:
+        return
+    try:
+        stream_sink({"readings_by_url": {result_key: copy.deepcopy(reading)}})
+    except Exception:
+        logger.debug("read_pages stream_sink emit failed", exc_info=True)
+
+
+def _reading_with_preview(d: dict[str, Any], preview: str | None) -> dict[str, Any]:
+    out = copy.deepcopy(d)
+    if preview:
+        out["page_preview_data_url"] = preview
+    return out
+
+
+def _reading_placeholder(
+    url: str,
+    title: str,
+    *,
+    phase: str = "opening",
+    llm_raw: str = "",
+    error: str = "",
+    loading: bool = True,
+) -> dict[str, Any]:
+    """打开 tab / 开始请求时的占位；reading/llm 阶段带 llm_raw（可先为空串）。"""
+    d: dict[str, Any] = {
+        "url": url,
+        "title": title or "",
+        "loading": loading,
+        "phase": phase,
+        "summary": {},
+        "takeaway": {"answers": [], "quotes": []},
+        "links": [],
+        "error": error,
+    }
+    if phase in ("reading", "llm") or llm_raw:
+        d["llm_raw"] = llm_raw
+    return d
+
+
+_READING_SYSTEM_PROMPT = """你是一个「有目标阅读」助手。你会收到一个阅读目标和一段从网页中抽取出的正文（已做阅读向瘦身，去除了导航、广告等）。
+
+请基于正文完成两件事：
+
+1) 简单概括（summary）：用 JSON 字段表达，不要 markdown 包裹。
+   - useful: 布尔，该页面对本次阅读目标是否有用。
+   - source_type: 字符串，来源类型，如「官方文档」「技术博客」「教程」「新闻」「论坛」等。
+   - how_introduces: 字符串，简要说明该页是如何介绍相关内容的（角度、结构、侧重点）。
+   - reliable: 字符串，简要说明看起来是否可靠（如权威性、时效性、是否有据可查）。
+   - brief: 字符串，一两句话概括该页在讲什么。
+
+2) 与目标相关的 takeaway（takeaway）：用 JSON 字段表达。
+   - answers: 字符串数组，基于该页能直接回答目标问题的要点（每条一两句，可多条）。
+   - quotes: 字符串数组，对理解目标特别有用的原文引用（摘录关键句，保留原意）。
+
+只输出一个 JSON 对象，且必须包含 summary 与 takeaway 两个键。不要输出其他解释。"""
+
+
+def _litellm_reading_stream_worker(
+    q: "queue.Queue[tuple[str, Any]]",
+    *,
+    model: str,
+    api_key: str,
+    litellm_api_base: str | None,
+    user_prompt: str,
+) -> None:
+    acc = ""
+    try:
+        import litellm
+
+        _kw: dict[str, Any] = {"api_key": api_key, "stream": True}
+        if litellm_api_base and str(litellm_api_base).strip():
+            _kw["api_base"] = str(litellm_api_base).strip()
+        resp = litellm.completion(
+            model=model,
+            messages=[
+                {"role": "system", "content": _READING_SYSTEM_PROMPT},
+                {"role": "user", "content": user_prompt},
+            ],
+            temperature=0,
+            **_kw,
+        )
+        for chunk in resp:
+            chs = getattr(chunk, "choices", None) or []
+            if not chs:
+                continue
+            delta = getattr(chs[0], "delta", None)
+            piece = getattr(delta, "content", None) if delta else None
+            if piece:
+                acc += piece
+                q.put(("delta", acc))
+        q.put(("done", acc))
+    except Exception as e:
+        logger.warning("有目标阅读 LLM 流式失败: %s", e)
+        q.put(("err", str(e)))
+
+
+def _build_reading_from_llm_text(
+    raw_text: str,
+    url: str,
+    page_title: str,
+    summarizer_model_id: str | None,
+    model: str | None,
+) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "url": url,
+        "title": page_title,
+        "summary": {},
+        "takeaway": {"answers": [], "quotes": []},
+        "links": [],
+        "error": "",
+    }
+    if not (raw_text or "").strip():
+        out["error"] = _read_err_prefix(summarizer_model_id, model) + "LLM 未返回内容"
+        out["summarizer_model"] = _summarizer_label(summarizer_model_id, model)
+        return out
+    parsed = _parse_reading_result_json(raw_text)
+    if isinstance(parsed.get("summary"), dict):
+        out["summary"] = parsed["summary"]
+    if isinstance(parsed.get("takeaway"), dict):
+        ta = parsed["takeaway"]
+        if isinstance(ta.get("answers"), list):
+            out["takeaway"]["answers"] = [str(x) for x in ta["answers"] if x]
+        if isinstance(ta.get("quotes"), list):
+            out["takeaway"]["quotes"] = [str(x) for x in ta["quotes"] if x]
+    return out
+
+
+async def _drain_reading_llm_stream(
+    q: "queue.Queue[tuple[str, Any]]",
+    worker: threading.Thread,
+    stream_sink: Callable[[dict], None],
+    result_key: str,
+    url: str,
+    display_title: str,
+    *,
+    page_preview_data_url: str | None = None,
+    min_interval_sec: float = 0.07,
+    min_chars: int = 20,
+) -> tuple[str, str | None]:
+    """消费流式 LLM；返回 (完整 raw, 错误信息或 None)。"""
+    acc = ""
+    last_emit_t = 0.0
+    last_emit_len = 0
+
+    def emit_llm_partial() -> None:
+        nonlocal last_emit_t, last_emit_len
+        ph = _reading_placeholder(
+            url,
+            display_title,
+            phase="llm",
+            llm_raw=acc,
+            loading=True,
+        )
+        _emit_reading_entry(
+            stream_sink,
+            result_key,
+            _reading_with_preview(ph, page_preview_data_url),
+        )
+        last_emit_t = time.monotonic()
+        last_emit_len = len(acc)
+
+    deadline = time.monotonic() + 300.0
+    while time.monotonic() < deadline:
+        drained = False
+        try:
+            while True:
+                typ, data = q.get_nowait()
+                drained = True
+                if typ == "delta":
+                    acc = str(data)
+                elif typ == "done":
+                    acc = str(data)
+                    if acc:
+                        emit_llm_partial()
+                    return acc, None
+                elif typ == "err":
+                    return "", str(data)
+        except queue.Empty:
+            pass
+        now = time.monotonic()
+        if acc and len(acc) - last_emit_len >= min_chars:
+            emit_llm_partial()
+        elif acc and now - last_emit_t >= min_interval_sec * 2 and len(acc) > last_emit_len:
+            emit_llm_partial()
+        if not worker.is_alive() and not drained:
+            try:
+                typ, data = q.get_nowait()
+                if typ == "done":
+                    return str(data), None
+                if typ == "err":
+                    return "", str(data)
+            except queue.Empty:
+                break
+        await asyncio.sleep(0.02)
+    return acc or "", "LLM 流超时"
+
+
+async def _async_read_and_links_merge(
+    html: str,
+    url: str,
+    title: str,
+    goal: str,
+    *,
+    max_text_chars: int,
+    api_key: str | None,
+    model: str | None,
+    litellm_api_base: str | None,
+    summarizer_model_id: str | None,
+    stream_sink: Callable[[dict], None] | None = None,
+    result_key: str | None = None,
+    page_preview_data_url: str | None = None,
+) -> tuple[dict[str, Any], bool]:
+    """
+    单页：LLM 概括 + 链接抽取合并。
+    若传入 stream_sink + result_key：打开后即由上层注入占位；此处 HTML 就绪后流式 LLM（llm_raw），
+    再解析 JSON 写入 summary/takeaway，最后发一条 loading=false。
+    返回 (merged, streamed_final) — streamed_final 为 True 表示已自行 emit 最终结果，调用方勿再推全量。
+    """
+    if stream_sink and result_key:
+        links_task = asyncio.to_thread(
+            extract_links_from_html,
+            html,
+            url,
+            goal,
+            api_key=api_key,
+            model=model,
+            litellm_api_base=litellm_api_base,
+            summarizer_model_id=summarizer_model_id,
+        )
+        slimmed = slim_page_for_reading(html, url)
+        page_title = (slimmed.get("title") or "").strip() or (title or "")
+        main_text = slimmed.get("main_text") or ""
+        display_title = page_title or title or url
+
+        if not main_text:
+            err_out = {
+                "url": url,
+                "title": display_title,
+                "error": "页面未抽取出有效正文",
+                "summary": {},
+                "takeaway": {"answers": [], "quotes": []},
+                "links": [],
+                "loading": False,
+                "phase": "done",
+            }
+            _emit_reading_entry(
+                stream_sink, result_key, _reading_with_preview(err_out, page_preview_data_url)
+            )
+            try:
+                await links_task
+            except Exception:
+                pass
+            return err_out, True
+
+        if len(main_text) > max_text_chars:
+            main_text = main_text[:max_text_chars] + "\n...(已截断)"
+
+        ak = (api_key or os.environ.get("LITELLM_OPENROUTER_API_KEY") or _READER_API_KEY_DEFAULT or "").strip()
+        md = (model or _READER_LLM_MODEL or "").strip()
+        if not ak:
+            err_out = {
+                "url": url,
+                "title": display_title,
+                "error": (
+                    _read_err_prefix(summarizer_model_id, md)
+                    + "未配置对应供应商 API Key，无法调用 LLM 做阅读概括"
+                ),
+                "summarizer_model": _summarizer_label(summarizer_model_id, md),
+                "summary": {},
+                "takeaway": {"answers": [], "quotes": []},
+                "links": [],
+                "loading": False,
+                "phase": "done",
+            }
+            _emit_reading_entry(
+                stream_sink, result_key, _reading_with_preview(err_out, page_preview_data_url)
+            )
+            try:
+                await links_task
+            except Exception:
+                pass
+            return err_out, True
+
+        _emit_reading_entry(
+            stream_sink,
+            result_key,
+            _reading_with_preview(
+                _reading_placeholder(url, display_title, phase="reading", llm_raw="", loading=True),
+                page_preview_data_url,
+            ),
+        )
+
+        user_prompt = f"""阅读目标：{goal}
+
+页面标题：{page_title}
+URL：{url}
+
+正文（已瘦身）：
+{main_text}
+
+请输出上述要求的 JSON（含 summary 与 takeaway）。"""
+
+        q: queue.Queue[tuple[str, Any]] = queue.Queue()
+        worker = threading.Thread(
+            target=_litellm_reading_stream_worker,
+            args=(q,),
+            kwargs={
+                "model": md,
+                "api_key": ak,
+                "litellm_api_base": litellm_api_base,
+                "user_prompt": user_prompt,
+            },
+            daemon=True,
+        )
+        worker.start()
+        raw_text, stream_err = await _drain_reading_llm_stream(
+            q,
+            worker,
+            stream_sink,
+            result_key,
+            url,
+            display_title,
+            page_preview_data_url=page_preview_data_url,
+        )
+        worker.join(timeout=5.0)
+
+        try:
+            links_list = await asyncio.wait_for(links_task, timeout=120.0)
+        except BaseException:
+            links_list = []
+        if not isinstance(links_list, list):
+            links_list = []
+
+        if stream_err:
+            err_out = {
+                "url": url,
+                "title": display_title,
+                "error": _read_err_prefix(summarizer_model_id, md) + stream_err,
+                "summarizer_model": _summarizer_label(summarizer_model_id, md),
+                "summary": {},
+                "takeaway": {"answers": [], "quotes": []},
+                "links": links_list,
+                "loading": False,
+                "phase": "done",
+            }
+            _emit_reading_entry(
+                stream_sink, result_key, _reading_with_preview(err_out, page_preview_data_url)
+            )
+            return err_out, True
+
+        reading_result = _build_reading_from_llm_text(
+            raw_text, url, display_title, summarizer_model_id, md
+        )
+        reading_result["links"] = links_list
+        reading_result["loading"] = False
+        reading_result["phase"] = "done"
+        _emit_reading_entry(
+            stream_sink, result_key, _reading_with_preview(reading_result, page_preview_data_url)
+        )
+        return reading_result, True
+
+    read_task = asyncio.to_thread(
+        _read_html_with_goal,
+        html,
+        url,
+        goal,
+        max_text_chars=max_text_chars,
+        api_key=api_key,
+        model=model,
+        litellm_api_base=litellm_api_base,
+        summarizer_model_id=summarizer_model_id,
+    )
+    links_task = asyncio.to_thread(
+        extract_links_from_html,
+        html,
+        url,
+        goal,
+        api_key=api_key,
+        model=model,
+        litellm_api_base=litellm_api_base,
+        summarizer_model_id=summarizer_model_id,
+    )
+    reading_result, links_list = await asyncio.gather(read_task, links_task)
+    if isinstance(reading_result, BaseException):
+        return (
+            {
+                "url": url,
+                "title": title,
+                "error": _read_err_prefix(summarizer_model_id, model) + str(reading_result),
+                "summarizer_model": _summarizer_label(summarizer_model_id, model),
+                "summary": {},
+                "takeaway": {"answers": [], "quotes": []},
+                "links": [],
+            },
+            False,
+        )
+    if isinstance(links_list, BaseException):
+        links_list = []
+    elif not isinstance(links_list, list):
+        links_list = []
+    reading_result["links"] = links_list
+    return reading_result, False
+
+
+async def _read_pages_browser_per_tab(
+    valid: list[tuple[str, str, str]],
+    goal: str,
+    *,
+    headless: bool,
+    max_text_chars: int,
+    api_key: str | None,
+    model: str | None,
+    litellm_api_base: str | None,
+    summarizer_model_id: str | None,
+    stream_sink: Callable[[dict], None] | None = None,
+) -> list[tuple[str, dict[str, Any]]]:
+    """
+    每 tab 一条协程：该 tab goto 完成后立刻跑该页的 LLM，不等待其它 tab 加载。
+    valid 每项为 (readings 结果键, url, title)。返回 [(result_key, 该项 readings 字典), ...]。
+    """
     try:
         from playwright.async_api import async_playwright
     except ImportError:
-        return [("", "未安装 playwright")] * len(urls)
-    if not urls:
+        pairs = []
+        for rk, url, title in valid:
+            if stream_sink:
+                _emit_reading_entry(
+                    stream_sink,
+                    rk,
+                    _reading_placeholder(url, title, phase="opening"),
+                )
+            d = _fetch_failed_reading(url, title, "未安装 playwright")
+            d["loading"] = False
+            d["phase"] = "done"
+            pairs.append((rk, d))
+            _emit_reading_entry(stream_sink, rk, d)
+        return pairs
+    if not valid:
         return []
-    n = len(urls)
     proxy = get_playwright_proxy()
     async with async_playwright() as p:
         try:
@@ -134,21 +632,120 @@ async def _fetch_pages_via_browser_async(urls: list[str], headless: bool = True)
             proxy=proxy,
         )
         try:
-            pages = [await context.new_page() for _ in range(n)]
+            pages = [await context.new_page() for _ in valid]
 
-            async def load_one(i: int) -> tuple[str, str | None]:
+            async def tab_pipeline(slot: int) -> tuple[str, dict[str, Any]]:
+                result_key, url, title = valid[slot][0], valid[slot][1], valid[slot][2]
+                if stream_sink:
+                    _emit_reading_entry(
+                        stream_sink,
+                        result_key,
+                        _reading_placeholder(url, title, phase="opening"),
+                    )
+                page = pages[slot]
                 try:
-                    await pages[i].goto(urls[i], wait_until="domcontentloaded", timeout=_FETCH_TIMEOUT_SEC * 1000)
+                    await page.goto(url, wait_until="domcontentloaded", timeout=_FETCH_TIMEOUT_SEC * 1000)
+                    early_preview: str | None = None
+                    if stream_sink:
+                        try:
+                            early_preview = await _playwright_page_preview_jpeg_data_url(page)
+                        except Exception:
+                            logger.debug("early page preview screenshot failed", exc_info=True)
+                        if early_preview:
+                            _emit_reading_entry(
+                                stream_sink,
+                                result_key,
+                                {
+                                    "url": url,
+                                    "title": title,
+                                    "page_preview_data_url": early_preview,
+                                    "loading": True,
+                                    "phase": "page_preview",
+                                    "summary": {},
+                                    "takeaway": {"answers": [], "quotes": []},
+                                    "links": [],
+                                    "error": "",
+                                },
+                            )
                     try:
-                        await pages[i].wait_for_load_state("load", timeout=_FETCH_TIMEOUT_SEC * 1000)
+                        await page.wait_for_load_state("load", timeout=_FETCH_TIMEOUT_SEC * 1000)
                     except Exception:
                         pass
-                    content = await pages[i].content()
-                    return (content, None)
+                    html = await page.content()
+                    final_preview: str | None = None
+                    try:
+                        final_preview = await _playwright_page_preview_jpeg_data_url(page)
+                    except Exception:
+                        logger.debug("final page preview screenshot failed", exc_info=True)
+                    preview_data_url = final_preview or early_preview
+                    if stream_sink and final_preview and (
+                        not early_preview or final_preview != early_preview
+                    ):
+                        _emit_reading_entry(
+                            stream_sink,
+                            result_key,
+                            {
+                                "url": url,
+                                "title": title,
+                                "page_preview_data_url": final_preview,
+                                "loading": True,
+                                "phase": "page_preview",
+                                "summary": {},
+                                "takeaway": {"answers": [], "quotes": []},
+                                "links": [],
+                                "error": "",
+                            },
+                        )
                 except Exception as e:
-                    return ("", str(e))
+                    failed = _fetch_failed_reading(url, title, str(e))
+                    failed["loading"] = False
+                    failed["phase"] = "done"
+                    _emit_reading_entry(stream_sink, result_key, failed)
+                    return (result_key, failed)
+                merged, streamed = await _async_read_and_links_merge(
+                    html,
+                    url,
+                    title,
+                    goal,
+                    max_text_chars=max_text_chars,
+                    api_key=api_key,
+                    model=model,
+                    litellm_api_base=litellm_api_base,
+                    summarizer_model_id=summarizer_model_id,
+                    stream_sink=stream_sink,
+                    result_key=result_key if stream_sink else None,
+                    page_preview_data_url=preview_data_url,
+                )
+                if preview_data_url:
+                    merged["page_preview_data_url"] = preview_data_url
+                if stream_sink:
+                    _emit_reading_entry(stream_sink, result_key, merged)
+                return (result_key, merged)
 
-            return list(await asyncio.gather(*[load_one(i) for i in range(n)]))
+            results = await asyncio.gather(
+                *[tab_pipeline(i) for i in range(len(valid))],
+                return_exceptions=True,
+            )
+            out_pairs: list[tuple[str, dict[str, Any]]] = []
+            for i, r in enumerate(results):
+                result_key, url, title = valid[i][0], valid[i][1], valid[i][2]
+                if isinstance(r, BaseException):
+                    err_d = {
+                        "url": url,
+                        "title": title,
+                        "error": _read_err_prefix(summarizer_model_id, model) + str(r),
+                        "summarizer_model": _summarizer_label(summarizer_model_id, model),
+                        "summary": {},
+                        "takeaway": {"answers": [], "quotes": []},
+                        "links": [],
+                        "loading": False,
+                        "phase": "done",
+                    }
+                    _emit_reading_entry(stream_sink, result_key, err_d)
+                    out_pairs.append((result_key, err_d))
+                else:
+                    out_pairs.append(r)
+            return out_pairs
         finally:
             await context.close()
             await browser.close()
@@ -539,108 +1136,123 @@ async def read_pages_with_goal_parallel(
     model: str | None = None,
     litellm_api_base: str | None = None,
     summarizer_model_id: str | None = None,
-) -> list[dict[str, Any]]:
+    stream_sink: Callable[[dict], None] | None = None,
+) -> dict[str, Any]:
     """
-    两阶段并行：阶段一并行获取页面（浏览器时 headless=True 可无显示器）；阶段二并行 LLM 概括。
+    返回 readings：以 URL（或 __no_url__:i、重复 URL 时的 url::__i）为键的对象。
+    流式：readings_by_url 逐键合并。
     """
     if not items or not goal:
-        return []
+        return {}
+    keys = _reading_keys_for_items(items)
     indexed = [(i, (it.get("url") or "").strip(), it.get("title", "")) for i, it in enumerate(items)]
-    valid = [(idx, url, title) for idx, url, title in indexed if url]
-    # 仅对真正无 URL 的项标「无 URL」；有 URL 的项先占位，后续会被抓取结果或 LLM 结果覆盖
-    out: list[dict[str, Any]] = []
-    for it in items:
+    valid = [(keys[i], url, title) for i, url, title in indexed if url]
+
+    def _row_for_item(it: dict[str, Any]) -> dict[str, Any]:
         u = (it.get("url") or "").strip()
-        out.append({
+        return {
             "url": u,
             "title": it.get("title", ""),
             "error": "无 URL" if not u else "",
             "summary": {},
             "takeaway": {"answers": [], "quotes": []},
             "links": [],
-        })
+        }
+
+    out: dict[str, Any] = {keys[i]: _row_for_item(items[i]) for i in range(len(items))}
+
+    if stream_sink is not None:
+        try:
+            # 单条 chunk：避免「仅 success:true」卡住到浏览器启动完毕（Playwright launch 可能数十秒）
+            init_readings: dict[str, Any] = {}
+            pending_phase = "pending_launch" if use_browser else "pending_fetch"
+            for i, k in enumerate(keys):
+                row = out[k]
+                if row.get("error") == "无 URL":
+                    init_readings[k] = copy.deepcopy(row)
+                else:
+                    it = items[i]
+                    u = (it.get("url") or "").strip()
+                    init_readings[k] = _reading_placeholder(
+                        u,
+                        str(it.get("title") or ""),
+                        phase=pending_phase,
+                    )
+            stream_sink({"set": {"success": True}, "readings_by_url": init_readings})
+        except Exception:
+            logger.debug("read_pages initial stream_sink failed", exc_info=True)
     if not valid:
         return out
 
-    urls = [url for _idx, url, _title in valid]
-
-    # 阶段一：并行获取所有页面
     if use_browser:
-        fetch_results = await _fetch_pages_via_browser_async(urls, headless=headless)
-    else:
-        raw = await asyncio.gather(
-            *[asyncio.to_thread(_fetch_page, url) for url in urls],
-            return_exceptions=True,
+        pairs = await _read_pages_browser_per_tab(
+            valid,
+            goal,
+            headless=headless,
+            max_text_chars=max_text_chars,
+            api_key=api_key,
+            model=model,
+            litellm_api_base=litellm_api_base,
+            summarizer_model_id=summarizer_model_id,
+            stream_sink=stream_sink,
         )
-        fetch_results = [r if isinstance(r, tuple) else ("", str(r)) for r in raw]
+        for result_key, merged in pairs:
+            out[result_key] = merged
+        return out
 
-    # 阶段二：并行请求 LLM 做瘦身、理解与总结
-    no_err = [(idx, url, title, html) for (idx, url, title), (html, err) in zip(valid, fetch_results) if not err]
-    err_only = [(idx, url, title, err) for (idx, url, title), (html, err) in zip(valid, fetch_results) if err]
-    for idx, url, title, err in err_only:
-        out[idx] = {"url": url, "title": title, "error": err or "抓取失败", "summary": {}, "takeaway": {"answers": [], "quotes": []}, "links": []}
-    if no_err:
-        # 并行：阅读概括 + 页面内链接抽取（同搜索瘦身+LLM 结构化）
-        async def read_and_links(idx: int, url: str, title: str, html: str):
-            read_task = asyncio.to_thread(
-                _read_html_with_goal,
-                html,
-                url,
-                goal,
-                max_text_chars=max_text_chars,
-                api_key=api_key,
-                model=model,
-                litellm_api_base=litellm_api_base,
-                summarizer_model_id=summarizer_model_id,
+    async def http_pipeline(slot: int) -> tuple[str, dict[str, Any]]:
+        result_key, url, title = valid[slot][0], valid[slot][1], valid[slot][2]
+        if stream_sink:
+            _emit_reading_entry(
+                stream_sink,
+                result_key,
+                _reading_placeholder(url, title, phase="opening"),
             )
-            links_task = asyncio.to_thread(
-                extract_links_from_html,
-                html,
-                url,
-                goal,
-                api_key=api_key,
-                model=model,
-                litellm_api_base=litellm_api_base,
-                summarizer_model_id=summarizer_model_id,
-            )
-            reading_result, links_list = await asyncio.gather(read_task, links_task)
-            if isinstance(reading_result, BaseException):
-                return (
-                    idx,
-                    url,
-                    title,
-                    {
-                        "url": url,
-                        "title": title,
-                        "error": _read_err_prefix(summarizer_model_id, model) + str(reading_result),
-                        "summarizer_model": _summarizer_label(summarizer_model_id, model),
-                        "summary": {},
-                        "takeaway": {"answers": [], "quotes": []},
-                        "links": [],
-                    },
-                )
-            if isinstance(links_list, BaseException):
-                links_list = []
-            elif not isinstance(links_list, list):
-                links_list = []
-            reading_result["links"] = links_list
-            return idx, url, title, reading_result
+        raw = await asyncio.to_thread(_fetch_page, url)
+        html, err = raw if isinstance(raw, tuple) else ("", str(raw))
+        if err:
+            failed = _fetch_failed_reading(url, title, err)
+            failed["loading"] = False
+            failed["phase"] = "done"
+            _emit_reading_entry(stream_sink, result_key, failed)
+            return (result_key, failed)
+        merged, streamed = await _async_read_and_links_merge(
+            html,
+            url,
+            title,
+            goal,
+            max_text_chars=max_text_chars,
+            api_key=api_key,
+            model=model,
+            litellm_api_base=litellm_api_base,
+            summarizer_model_id=summarizer_model_id,
+            stream_sink=stream_sink,
+            result_key=result_key if stream_sink else None,
+        )
+        if stream_sink and not streamed:
+            _emit_reading_entry(stream_sink, result_key, merged)
+        return (result_key, merged)
 
-        tasks = [read_and_links(idx, url, title, html) for idx, url, title, html in no_err]
-        results = await asyncio.gather(*tasks, return_exceptions=True)
-        for i, r in enumerate(results):
-            if isinstance(r, BaseException):
-                idx, url, title = no_err[i][0], no_err[i][1], no_err[i][2]
-                out[idx] = {
-                    "url": url,
-                    "title": title,
-                    "error": _read_err_prefix(summarizer_model_id, model) + str(r),
-                    "summarizer_model": _summarizer_label(summarizer_model_id, model),
-                    "summary": {},
-                    "takeaway": {"answers": [], "quotes": []},
-                    "links": [],
-                }
-            else:
-                _idx, _url, _title, merged = r
-                out[_idx] = merged
+    http_results = await asyncio.gather(
+        *[http_pipeline(i) for i in range(len(valid))],
+        return_exceptions=True,
+    )
+    for i, r in enumerate(http_results):
+        result_key, url, title = valid[i][0], valid[i][1], valid[i][2]
+        if isinstance(r, BaseException):
+            err_d = {
+                "url": url,
+                "title": title,
+                "error": _read_err_prefix(summarizer_model_id, model) + str(r),
+                "summarizer_model": _summarizer_label(summarizer_model_id, model),
+                "summary": {},
+                "takeaway": {"answers": [], "quotes": []},
+                "links": [],
+                "loading": False,
+                "phase": "done",
+            }
+            _emit_reading_entry(stream_sink, result_key, err_d)
+            out[result_key] = err_d
+        else:
+            out[r[0]] = r[1]
     return out

@@ -157,8 +157,8 @@ async def main() -> None:
     )
     print(f"   共 {len(readings)} 篇完成。\n", file=sys.stderr)
 
-    print("--- 有目标阅读结果（概括 + takeaway） ---")
-    for r in readings:
+    print("--- 有目标阅读结果（readings 以 URL 为键） ---")
+    for _k, r in readings.items():
         print(json.dumps(r, ensure_ascii=False, indent=2))
         print()
 

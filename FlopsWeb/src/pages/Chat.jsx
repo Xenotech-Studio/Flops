@@ -10,6 +10,7 @@ import {
 } from '../flops-chat-ui';
 import '../flops-chat-ui/chat-ui.css';
 import { rawMessagesToLocal } from '../utils/messageTransform.js';
+import { mergeToolResultChunk } from '../utils/toolResultPatch.js';
 import ConversationList from '../components/ConversationList';
 import AccountMenu from '../components/AccountMenu';
 import './Chat.css';
@@ -297,9 +298,7 @@ export default function Chat() {
                     const i = findLastToolByIndex(idx);
                     if (i >= 0) {
                       const cur = localAssistantBlocks[i];
-                      let result = cur.result != null && typeof cur.result === 'object' ? { ...cur.result } : {};
-                      if (typeof data.stdout_append === 'string') result.stdout = (result.stdout || '') + data.stdout_append;
-                      if (data.set != null && typeof data.set === 'object') result = { ...result, ...data.set };
+                      const result = mergeToolResultChunk(cur.result, data);
                       localAssistantBlocks[i] = { ...cur, result };
                       syncBlocks();
                     }
@@ -563,9 +562,7 @@ export default function Chat() {
                     const i = findLastToolByIndex(idx);
                     if (i >= 0) {
                       const cur = localAssistantBlocks[i];
-                      let result = cur.result != null && typeof cur.result === 'object' ? { ...cur.result } : {};
-                      if (typeof data.stdout_append === 'string') result.stdout = (result.stdout || '') + data.stdout_append;
-                      if (data.set != null && typeof data.set === 'object') result = { ...result, ...data.set };
+                      const result = mergeToolResultChunk(cur.result, data);
                       localAssistantBlocks[i] = { ...cur, result };
                       syncBlocks();
                     }
