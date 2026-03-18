@@ -994,6 +994,7 @@ def pick_top_n_results_via_llm_mask(
     search_goal: str | None = None,
     api_key: str | None = None,
     model: str | None = None,
+    api_base: str | None = None,
 ) -> list[dict[str, Any]]:
     """
     从已合并的搜索结果中，用 LLM 输出一个与列表等长的 0/1 串（1=保留该位），
@@ -1038,6 +1039,9 @@ def pick_top_n_results_via_llm_mask(
     _ensure_litellm_proxy()
     try:
         import litellm
+        _kw: dict[str, Any] = {"api_key": api_key}
+        if api_base and str(api_base).strip():
+            _kw["api_base"] = str(api_base).strip()
         response = litellm.completion(
             model=model,
             messages=[
@@ -1045,7 +1049,7 @@ def pick_top_n_results_via_llm_mask(
                 {"role": "user", "content": user_prompt},
             ],
             temperature=0,
-            api_key=api_key,
+            **_kw,
         )
     except Exception as e:
         logger.warning("LLM 挑选 top_n（掩码）失败: %s，返回前 top_n 条", e)

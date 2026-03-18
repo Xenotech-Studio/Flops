@@ -1,0 +1,151 @@
+"""
+按「用户当前主模型」的供应商，选用对应的小快辅助模型，并给出 LiteLLm.completion 所需的 model / api_key / api_base。
+
+统一场景（purpose）：
+- web_read：页面总结、搜索引擎结果 top_n 筛选等
+- title：对话标题 mini-agent
+- sensitive：本地命令安全审核
+
+新增类似需求时：在 MINIMAX/QWEN/BOUNDLESS 常量或 OpenRouter 分支中扩展即可，避免在 server / 各工具里复制分支。
+"""
+from __future__ import annotations
+
+import os
+from typing import Literal, NamedTuple
+
+try:
+    import config as _config  # type: ignore
+
+    _LITELLM_OPENROUTER_API_KEY = getattr(
+        _config, "LITELLM_OPENROUTER_API_KEY", os.getenv("LITELLM_OPENROUTER_API_KEY", "")
+    )
+    _MINIMAX_API_KEY = getattr(_config, "MINIMAX_API_KEY", os.getenv("MINIMAX_API_KEY", ""))
+    _DASHSCOPE_API_KEY = getattr(_config, "DASHSCOPE_API_KEY", os.getenv("DASHSCOPE_API_KEY", ""))
+    _BOUNDLESSAI_API_KEY = getattr(_config, "BOUNDLESSAI_API_KEY", os.getenv("BOUNDLESSAI_API_KEY", ""))
+except ImportError:
+    _LITELLM_OPENROUTER_API_KEY = os.getenv("LITELLM_OPENROUTER_API_KEY", "")
+    _MINIMAX_API_KEY = os.getenv("MINIMAX_API_KEY", "")
+    _DASHSCOPE_API_KEY = os.getenv("DASHSCOPE_API_KEY", "")
+    _BOUNDLESSAI_API_KEY = os.getenv("BOUNDLESSAI_API_KEY", "")
+
+BOUNDLESSAI_API_BASE = "http://tokenapi.boundlessai.tech/v1"
+
+# 与主模型同供应商时的「小快」模型（title / sensitive / web_read 共用 minimax、qwen、boundless 三套）
+MINIMAX_AUXILIARY_MODEL = "minimax/MiniMax-M2.1-highspeed"
+QWEN_AUXILIARY_MODEL = "dashscope/qwen-turbo"
+BOUNDLESSAI_AUXILIARY_MODEL = "boundlessai/Qwen/Qwen2.5-7B-Instruct"
+
+_SENSITIVE_REVIEW_MODEL = os.getenv("LITELLM_SAFETY_REVIEW_MODEL", "openrouter/qwen/qwen-plus")
+_TITLE_AGENT_MODEL = os.getenv("LITELLM_TITLE_AGENT_MODEL", _SENSITIVE_REVIEW_MODEL)
+_WEB_READ_OPENROUTER_MODEL = os.getenv("LITELLM_WEB_READ_MODEL", "openrouter/google/gemini-2.0-flash-001")
+
+AuxiliaryPurpose = Literal["web_read", "title", "sensitive"]
+
+
+class AuxiliaryTaskLitellmBundle(NamedTuple):
+    """logical_model_id：配置意义上的模型 id（展示、日志）；litellm_model：实际传给 litellm 的 model 字符串。"""
+
+    litellm_model: str
+    api_key: str
+    api_base: str | None
+    logical_model_id: str
+
+
+def get_litellm_api_key(model_id: str) -> str:
+    """按模型 ID 返回对应供应商 API Key；其余走 OpenRouter。"""
+    if not model_id or not str(model_id).strip():
+        return _LITELLM_OPENROUTER_API_KEY or ""
+    mid = str(model_id).strip()
+    if mid.startswith("minimax/"):
+        return _MINIMAX_API_KEY or ""
+    if mid.startswith("dashscope/"):
+        return _DASHSCOPE_API_KEY or ""
+    if mid.startswith("boundlessai/"):
+        return _BOUNDLESSAI_API_KEY or ""
+    return _LITELLM_OPENROUTER_API_KEY or ""
+
+
+def get_provider_from_model(model_id: str) -> str:
+    """openrouter / minimax / qwen(dashscope) / boundlessai / other。"""
+    if not model_id or not str(model_id).strip():
+        return "openrouter"
+    mid = str(model_id).strip()
+    if mid.startswith("openrouter/"):
+        return "openrouter"
+    if mid.startswith("minimax/"):
+        return "minimax"
+    if mid.startswith("dashscope/"):
+        return "qwen"
+    if mid.startswith("boundlessai/"):
+        return "boundlessai"
+    return "other"
+
+
+def get_litellm_model_and_kwargs(model_id: str) -> tuple[str, dict]:
+    """(model_string, kwargs) 供 litellm.completion；BoundlessAI 需 api_base。"""
+    if not model_id or not str(model_id).strip():
+        return (model_id or "", {"api_key": _LITELLM_OPENROUTER_API_KEY or ""})
+    mid = str(model_id).strip()
+    if mid.startswith("boundlessai/"):
+        litellm_model = "openai/" + mid[len("boundlessai/") :]
+        return (
+            litellm_model,
+            {"api_key": _BOUNDLESSAI_API_KEY or "", "api_base": BOUNDLESSAI_API_BASE},
+        )
+    return (mid, {"api_key": get_litellm_api_key(mid)})
+
+
+def get_auxiliary_model_id(main_model_id: str, purpose: AuxiliaryPurpose) -> str:
+    """
+    根据用户主模型供应商，返回该场景应使用的逻辑模型 id（非 Boundless 下的 openai/ 改写形式）。
+    """
+    provider = get_provider_from_model(main_model_id)
+    if purpose == "web_read":
+        if provider == "minimax":
+            return MINIMAX_AUXILIARY_MODEL
+        if provider == "qwen":
+            return QWEN_AUXILIARY_MODEL
+        if provider == "boundlessai":
+            return BOUNDLESSAI_AUXILIARY_MODEL
+        return _WEB_READ_OPENROUTER_MODEL
+    if provider == "minimax":
+        return MINIMAX_AUXILIARY_MODEL
+    if provider == "qwen":
+        return QWEN_AUXILIARY_MODEL
+    if provider == "boundlessai":
+        return BOUNDLESSAI_AUXILIARY_MODEL
+    if provider == "openrouter":
+        return _TITLE_AGENT_MODEL if purpose == "title" else _SENSITIVE_REVIEW_MODEL
+    return _TITLE_AGENT_MODEL if purpose == "title" else _SENSITIVE_REVIEW_MODEL
+
+
+def auxiliary_task_litellm_bundle(
+    main_model_id: str, purpose: AuxiliaryPurpose
+) -> AuxiliaryTaskLitellmBundle:
+    """读页 / 标题 / 安全审核等：一次拿到 litellm 参数 + 逻辑模型名。"""
+    logical = get_auxiliary_model_id(main_model_id or "", purpose)
+    lm_model, lm_kw = get_litellm_model_and_kwargs(logical)
+    key = (lm_kw.get("api_key") or "").strip()
+    base = lm_kw.get("api_base")
+    base_s = base.strip() if isinstance(base, str) and base.strip() else None
+    return AuxiliaryTaskLitellmBundle(
+        litellm_model=lm_model,
+        api_key=key,
+        api_base=base_s,
+        logical_model_id=logical,
+    )
+
+
+__all__ = [
+    "AuxiliaryPurpose",
+    "AuxiliaryTaskLitellmBundle",
+    "BOUNDLESSAI_API_BASE",
+    "BOUNDLESSAI_AUXILIARY_MODEL",
+    "MINIMAX_AUXILIARY_MODEL",
+    "QWEN_AUXILIARY_MODEL",
+    "auxiliary_task_litellm_bundle",
+    "get_auxiliary_model_id",
+    "get_litellm_api_key",
+    "get_litellm_model_and_kwargs",
+    "get_provider_from_model",
+]
