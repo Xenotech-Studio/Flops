@@ -1,6 +1,6 @@
 """
 搜索引擎与有目标阅读的 handler，均属 /tools/search_engine 工具包。
-API Key 与模型由云端 execute_tool 注入用户配置，不写死在工具内。
+API Key 与模型由 server 按 tools.auxiliary_litellm（web_read）注入，与主对话同供应商的小模型。
 无显示器/显卡的 Linux 服务器上请传 headless=True（或依赖自动检测：无 DISPLAY 时默认 headless）。
 部署时需安装：pip install playwright && playwright install chromium；部分 Linux 需先执行 playwright install-deps。
 """
@@ -115,6 +115,8 @@ async def multi_web_search_handler(
     search_engine: str | None = None,
     use_browser: bool | None = None,
     headless: bool | None = None,
+    litellm_api_base: str | None = None,
+    summarizer_model_id: str | None = None,
     **kwargs: Any,
 ) -> dict[str, Any]:
     """
@@ -145,12 +147,23 @@ async def multi_web_search_handler(
         if top_n_val > 0 and len(results) > top_n_val:
             t_tn0 = time.perf_counter()
             results = await asyncio.to_thread(
-                pick_top_n_results_via_llm_mask, results, q_list, top_n_val,
-                search_goal=search_goal, api_key=api_key, model=model,
+                pick_top_n_results_via_llm_mask,
+                results,
+                q_list,
+                top_n_val,
+                search_goal=search_goal,
+                api_key=api_key,
+                model=model,
+                api_base=litellm_api_base,
             )
             t_tn1 = time.perf_counter()
             print("[搜索耗时] 6.top_n筛选: %.2f s" % (t_tn1 - t_tn0), file=sys.stderr)
-        return {"success": True, "results": results, "search_mode_used": SEARCH_MODE_TENCENT_API}
+        return {
+            "success": True,
+            "results": results,
+            "search_mode_used": SEARCH_MODE_TENCENT_API,
+            **({"web_read_model": summarizer_model_id} if summarizer_model_id else {}),
+        }
 
     if mode in _SERPAPI_MODE_ENGINE:
         serpapi_engine = _SERPAPI_MODE_ENGINE[mode]
@@ -174,12 +187,23 @@ async def multi_web_search_handler(
         if top_n_val > 0 and len(results) > top_n_val:
             t_tn0 = time.perf_counter()
             results = await asyncio.to_thread(
-                pick_top_n_results_via_llm_mask, results, q_list, top_n_val,
-                search_goal=search_goal, api_key=api_key, model=model,
+                pick_top_n_results_via_llm_mask,
+                results,
+                q_list,
+                top_n_val,
+                search_goal=search_goal,
+                api_key=api_key,
+                model=model,
+                api_base=litellm_api_base,
             )
             t_tn1 = time.perf_counter()
             print("[搜索耗时] 6.top_n筛选: %.2f s" % (t_tn1 - t_tn0), file=sys.stderr)
-        return {"success": True, "results": results, "search_mode_used": mode}
+        return {
+            "success": True,
+            "results": results,
+            "search_mode_used": mode,
+            **({"web_read_model": summarizer_model_id} if summarizer_model_id else {}),
+        }
 
     return {
         "success": False,
@@ -196,6 +220,8 @@ async def goal_reading_handler(
     *,
     use_browser: bool | None = None,
     headless: bool | None = None,
+    litellm_api_base: str | None = None,
+    summarizer_model_id: str | None = None,
 ) -> dict[str, Any]:
     """
     并行有目标阅读：默认无头浏览器（Playwright）抓取，走代理；不传 use_browser 时即用浏览器。
@@ -208,8 +234,14 @@ async def goal_reading_handler(
     headless_val = headless if headless is not None else True
     try:
         readings = await read_pages_with_goal_parallel(
-            items, goal, use_browser=use_browser_val, headless=headless_val,
-            api_key=api_key, model=model,
+            items,
+            goal,
+            use_browser=use_browser_val,
+            headless=headless_val,
+            api_key=api_key,
+            model=model,
+            litellm_api_base=litellm_api_base,
+            summarizer_model_id=summarizer_model_id,
         )
         return {"success": True, "readings": readings}
     except Exception as e:

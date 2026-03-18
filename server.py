@@ -39,6 +39,13 @@ from tools.navigation import (
 from tools.general.tools import get_current_time_handler, get_moon_phase_handler, get_weather_handler, get_lunar_calendar_handler
 from tools.flowtask.tools import get_tasks_handler
 from tools.search_engine import multi_web_search_handler, goal_reading_handler
+from tools.auxiliary_litellm import (
+    auxiliary_task_litellm_bundle,
+    get_auxiliary_model_id as _get_auxiliary_model_id,
+    get_litellm_api_key as _get_litellm_api_key,
+    get_litellm_model_and_kwargs as _get_litellm_model_and_kwargs,
+    get_provider_from_model as _get_provider_from_model,
+)
 from tools.flowdoc.tools import (
     TOOL_DELETE_DOC,
     TOOL_GET_DOC_TREE,
@@ -941,24 +948,28 @@ async def execute_tool(
                 else:
                     result = await handler(user_id=user_id, access_token=access_token)
             elif function_name in ("search_engine", "read_pages"):
-                # 搜索/阅读工具：注入用户配置（API Key、模型），与 agent 回答问题时一致
-                api_key = LITELLM_OPENROUTER_API_KEY
-                model = get_user_selected_model(user_id)
+                # 读页/搜索筛选用「与主模型同供应商」的小快模型 + 对应 Key（勿用主模型 ID + OpenRouter Key）
+                _b = auxiliary_task_litellm_bundle(get_user_selected_model(user_id) or "", "web_read")
                 if isinstance(arguments, dict):
                     args = dict(arguments)
-                    # search_engine：兼容 LLM 传 query（单条）而非 queries（列表）
                     if function_name == "search_engine" and "queries" not in args and "query" in args:
                         q = args.pop("query", None)
                         if q is not None:
                             args["queries"] = [q] if isinstance(q, str) else (q if isinstance(q, list) else [str(q)])
-                    # read_pages：兼容 LLM 传 url（单条）而非 items（列表）
                     if function_name == "read_pages" and "items" not in args and "url" in args:
                         u = args.pop("url", None)
                         t = args.pop("title", None)
                         if u is not None:
-                            args["items"] = [{"url": str(u), **({"title": t} if t is not None else {})}
-                            ]
-                    result = await handler(**{**args, "api_key": api_key, "model": model})
+                            args["items"] = [{"url": str(u), **({"title": t} if t is not None else {})}]
+                    result = await handler(
+                        **{
+                            **args,
+                            "api_key": _b.api_key or None,
+                            "model": _b.litellm_model or None,
+                            "litellm_api_base": _b.api_base,
+                            "summarizer_model_id": _b.logical_model_id,
+                        },
+                    )
                 else:
                     result = await handler(arguments)
             elif function_name == "get_doc_tree":
@@ -1108,56 +1119,6 @@ except ImportError:
     MINIMAX_API_KEY = os.getenv("MINIMAX_API_KEY", "")
     DASHSCOPE_API_KEY = os.getenv("DASHSCOPE_API_KEY", "")
     BOUNDLESSAI_API_KEY = os.getenv("BOUNDLESSAI_API_KEY", "")
-
-
-# BoundlessAI OpenAI 兼容 Base URL（见 docs/boundlessai-api.md）
-BOUNDLESSAI_API_BASE = "http://tokenapi.boundlessai.tech/v1"
-
-
-def _get_litellm_api_key(model_id: str) -> str:
-    """按模型 ID 返回对应供应商的 API Key：minimax/*、dashscope/*、boundlessai/* 各用其 key，其余用 OpenRouter。"""
-    if not model_id or not str(model_id).strip():
-        return LITELLM_OPENROUTER_API_KEY or ""
-    mid = str(model_id).strip()
-    if mid.startswith("minimax/"):
-        return MINIMAX_API_KEY or ""
-    if mid.startswith("dashscope/"):
-        return DASHSCOPE_API_KEY or ""
-    if mid.startswith("boundlessai/"):
-        return BOUNDLESSAI_API_KEY or ""
-    return LITELLM_OPENROUTER_API_KEY or ""
-
-
-def _get_provider_from_model(model_id: str) -> str:
-    """从主模型 ID 推导供应商状态：openrouter / minimax / qwen(dashscope) / boundlessai / other。"""
-    if not model_id or not str(model_id).strip():
-        return "openrouter"
-    mid = str(model_id).strip()
-    if mid.startswith("openrouter/"):
-        return "openrouter"
-    if mid.startswith("minimax/"):
-        return "minimax"
-    if mid.startswith("dashscope/"):
-        return "qwen"
-    if mid.startswith("boundlessai/"):
-        return "boundlessai"
-    return "other"
-
-
-def _get_litellm_model_and_kwargs(model_id: str) -> tuple:
-    """
-    返回 (model_string, kwargs) 供 litellm.completion 使用。
-    BoundlessAI 为 OpenAI 兼容接口，需传 api_base；其余只传 api_key。
-    """
-    if not model_id or not str(model_id).strip():
-        return (model_id or "", {"api_key": LITELLM_OPENROUTER_API_KEY or ""})
-    mid = str(model_id).strip()
-    if mid.startswith("boundlessai/"):
-        # LiteLLM 用 openai/ 前缀 + api_base 调用任意 OpenAI 兼容端点；模型名为去掉前缀的部分
-        litellm_model = "openai/" + mid[len("boundlessai/"):]
-        return (litellm_model, {"api_key": BOUNDLESSAI_API_KEY or "", "api_base": BOUNDLESSAI_API_BASE})
-    return (mid, {"api_key": _get_litellm_api_key(mid)})
-
 
 # 可用模型列表直接在主文件维护（key=显示名称, value=模型ID）
 AVAILABLE_LITELLM_MODEL_MAP = {
@@ -1795,24 +1756,38 @@ async def test_tool(
 
     try:
         if tool_name == "search_engine":
-            api_key = LITELLM_OPENROUTER_API_KEY
-            model = get_user_selected_model(user_id)
+            _b = auxiliary_task_litellm_bundle(get_user_selected_model(user_id) or "", "web_read")
             args = dict(arguments)
             if "queries" not in args and "query" in args:
                 q = args.pop("query", None)
                 if q is not None:
                     args["queries"] = [q] if isinstance(q, str) else (q if isinstance(q, list) else [str(q)])
-            result = await handler(**{**args, "api_key": api_key, "model": model})
+            result = await handler(
+                **{
+                    **args,
+                    "api_key": _b.api_key or None,
+                    "model": _b.litellm_model or None,
+                    "litellm_api_base": _b.api_base,
+                    "summarizer_model_id": _b.logical_model_id,
+                },
+            )
         elif tool_name == "read_pages":
-            api_key = LITELLM_OPENROUTER_API_KEY
-            model = get_user_selected_model(user_id)
+            _b = auxiliary_task_litellm_bundle(get_user_selected_model(user_id) or "", "web_read")
             args = dict(arguments)
             if "items" not in args and "url" in args:
                 u = args.pop("url", None)
                 t = args.pop("title", None)
                 if u is not None:
                     args["items"] = [{"url": str(u), **({"title": t} if t is not None else {})}]
-            result = await handler(**{**args, "api_key": api_key, "model": model})
+            result = await handler(
+                **{
+                    **args,
+                    "api_key": _b.api_key or None,
+                    "model": _b.litellm_model or None,
+                    "litellm_api_base": _b.api_base,
+                    "summarizer_model_id": _b.logical_model_id,
+                },
+            )
         elif tool_name == "generate_article_test":
             topic = (arguments.get("topic") or arguments.get("prompt") or "").strip()
             model_id = (arguments.get("model_id") or "").strip() or _get_article_gen_model_for_user(user_id)
@@ -2150,15 +2125,6 @@ LOCAL_EXECUTOR_TTL_SECONDS = 90
 LOCAL_EXECUTOR_ONLINE_WINDOW_SECONDS = 10
 SENSITIVE_REVIEW_WAIT_SECONDS = 180
 SENSITIVE_REVIEW_TTL_SECONDS = 600
-SENSITIVE_REVIEW_MODEL = os.getenv("LITELLM_SAFETY_REVIEW_MODEL", "openrouter/qwen/qwen-plus")
-# 对话标题 mini-agent：每次用户发消息后根据完整历史建议是否更新标题（function call 输出）
-TITLE_AGENT_MODEL = os.getenv("LITELLM_TITLE_AGENT_MODEL", SENSITIVE_REVIEW_MODEL)
-# MiniMax 状态下标题/敏感审核等辅助任务用较小较快模型（与主模型同供应商）
-MINIMAX_AUXILIARY_MODEL = "minimax/MiniMax-M2.1-highspeed"
-# Qwen 直连状态下标题/敏感审核等辅助任务用较小较快模型
-QWEN_AUXILIARY_MODEL = "dashscope/qwen-turbo"
-# BoundlessAI 状态下标题/敏感审核等辅助任务用较小较快模型（见 docs/boundlessai-api.md）
-BOUNDLESSAI_AUXILIARY_MODEL = "boundlessai/Qwen/Qwen2.5-7B-Instruct"
 
 # 标题 agent 使用的 function：是否需要更新标题、新标题（可选）
 TITLE_AGENT_TOOLS = [
@@ -2180,23 +2146,6 @@ TITLE_AGENT_TOOLS = [
 ]
 
 
-def _get_auxiliary_model(main_model_id: str, purpose: str) -> str:
-    """
-    按主模型供应商状态返回辅助任务（标题 agent / 敏感审核）所用模型。
-    purpose 为 "title" 或 "sensitive"；openrouter 用 env 配置，minimax/qwen/boundlessai 用较小较快模型，other 回退 openrouter。
-    """
-    provider = _get_provider_from_model(main_model_id)
-    if provider == "minimax":
-        return MINIMAX_AUXILIARY_MODEL
-    if provider == "qwen":
-        return QWEN_AUXILIARY_MODEL
-    if provider == "boundlessai":
-        return BOUNDLESSAI_AUXILIARY_MODEL
-    if provider == "openrouter":
-        return TITLE_AGENT_MODEL if purpose == "title" else SENSITIVE_REVIEW_MODEL
-    return TITLE_AGENT_MODEL if purpose == "title" else SENSITIVE_REVIEW_MODEL
-
-
 def _suggest_conversation_title_sync(
     current_title: str,
     messages: List[dict],
@@ -2208,7 +2157,7 @@ def _suggest_conversation_title_sync(
     同步调用：把完整对话历史交给 mini-agent，通过 function call 返回 (need_update: bool, new_title: str|None)。
     使用最后若干条消息、单条内容截断，控制 token。模型按主模型供应商状态选用（openrouter/minimax 等）。
     """
-    auxiliary_model = _get_auxiliary_model(main_model_id, "title")
+    auxiliary_model = _get_auxiliary_model_id(main_model_id, "title")
     max_messages = 12
     max_content_chars = 600
     lines = []
@@ -2379,7 +2328,7 @@ def review_sensitive_local_command(
         }
 
     main_model = get_user_selected_model(user_id) if user_id else ""
-    auxiliary_model = _get_auxiliary_model(main_model, "sensitive")
+    auxiliary_model = _get_auxiliary_model_id(main_model, "sensitive")
     api_key = _get_litellm_api_key(auxiliary_model)
     if not api_key or not str(api_key).strip():
         return _fallback_sensitive_review(command, matched_rules, "安全检察员模型不可用；")

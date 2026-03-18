@@ -45,6 +45,14 @@ _USER_AGENT = (
 )
 
 
+def _summarizer_label(summarizer_model_id: str | None, model: str | None) -> str:
+    return ((summarizer_model_id or model or "unknown") or "unknown").strip()
+
+
+def _read_err_prefix(summarizer_model_id: str | None, model: str | None) -> str:
+    return f"[页面总结模型: {_summarizer_label(summarizer_model_id, model)}] "
+
+
 def _fetch_page(url: str) -> tuple[str, str | None]:
     """HTTP 抓取 URL，返回 (html, error)。失败时 html 为空、error 为原因。"""
     try:
@@ -277,6 +285,8 @@ def extract_links_from_html(
     max_html_chars: int = _LINK_EXTRACT_MAX_HTML_CHARS,
     api_key: str | None = None,
     model: str | None = None,
+    litellm_api_base: str | None = None,
+    summarizer_model_id: str | None = None,
 ) -> list[dict[str, Any]]:
     """
     从页面 HTML 中瘦身（与搜索引擎同 pipeline：解析→过滤去重→简化 HTML）后，
@@ -327,6 +337,9 @@ def extract_links_from_html(
 
     try:
         import litellm
+        _kw: dict[str, Any] = {"api_key": api_key}
+        if litellm_api_base and str(litellm_api_base).strip():
+            _kw["api_base"] = str(litellm_api_base).strip()
         response = litellm.completion(
             model=model,
             messages=[
@@ -334,10 +347,14 @@ def extract_links_from_html(
                 {"role": "user", "content": user_prompt},
             ],
             temperature=0,
-            api_key=api_key,
+            **_kw,
         )
     except Exception as e:
-        logger.warning("页面内链接抽取 LLM 失败: %s", e)
+        logger.warning(
+            "页面内链接抽取 LLM 失败 [%s]: %s",
+            _summarizer_label(summarizer_model_id, model),
+            e,
+        )
         return []
 
     content = getattr(response, "choices", None) and response.choices
@@ -373,6 +390,8 @@ def read_page_with_goal(
     max_text_chars: int = _READER_MAX_TEXT_CHARS,
     api_key: str | None = None,
     model: str | None = None,
+    litellm_api_base: str | None = None,
+    summarizer_model_id: str | None = None,
 ) -> dict[str, Any]:
     """
     有目标阅读：抓取 URL（HTTP 或浏览器）→ 阅读向瘦身 → 一次 LLM 产出概括与 takeaway。
@@ -388,7 +407,16 @@ def read_page_with_goal(
             "links": [],
             "error": err,
         }
-    res = _read_html_with_goal(html, url, goal, max_text_chars=max_text_chars, api_key=api_key, model=model)
+    res = _read_html_with_goal(
+        html,
+        url,
+        goal,
+        max_text_chars=max_text_chars,
+        api_key=api_key,
+        model=model,
+        litellm_api_base=litellm_api_base,
+        summarizer_model_id=summarizer_model_id,
+    )
     res.setdefault("links", [])
     return res
 
@@ -401,6 +429,8 @@ def _read_html_with_goal(
     max_text_chars: int = _READER_MAX_TEXT_CHARS,
     api_key: str | None = None,
     model: str | None = None,
+    litellm_api_base: str | None = None,
+    summarizer_model_id: str | None = None,
 ) -> dict[str, Any]:
     """在已有 HTML 上做阅读向瘦身 + 一次 LLM 产出概括与 takeaway。api_key/model 不传时用环境变量与模块默认。不含 links，由上层并行抽取后合并。"""
     out: dict[str, Any] = {
@@ -426,7 +456,11 @@ def _read_html_with_goal(
     api_key = (api_key or os.environ.get("LITELLM_OPENROUTER_API_KEY") or _READER_API_KEY_DEFAULT or "").strip()
     model = (model or _READER_LLM_MODEL or "").strip()
     if not api_key:
-        out["error"] = "未配置 LITELLM_OPENROUTER_API_KEY，无法调用 LLM 做阅读概括"
+        out["error"] = (
+            _read_err_prefix(summarizer_model_id, model)
+            + "未配置对应供应商 API Key，无法调用 LLM 做阅读概括"
+        )
+        out["summarizer_model"] = _summarizer_label(summarizer_model_id, model)
         return out
 
     system_prompt = """你是一个「有目标阅读」助手。你会收到一个阅读目标和一段从网页中抽取出的正文（已做阅读向瘦身，去除了导航、广告等）。
@@ -458,6 +492,9 @@ URL：{url}
 
     try:
         import litellm
+        _kw: dict[str, Any] = {"api_key": api_key}
+        if litellm_api_base and str(litellm_api_base).strip():
+            _kw["api_base"] = str(litellm_api_base).strip()
         response = litellm.completion(
             model=model,
             messages=[
@@ -465,16 +502,18 @@ URL：{url}
                 {"role": "user", "content": user_prompt},
             ],
             temperature=0,
-            api_key=api_key,
+            **_kw,
         )
     except Exception as e:
         logger.warning("有目标阅读 LLM 调用失败: %s", e)
-        out["error"] = str(e)
+        out["error"] = _read_err_prefix(summarizer_model_id, model) + str(e)
+        out["summarizer_model"] = _summarizer_label(summarizer_model_id, model)
         return out
 
     content = getattr(response, "choices", None) and response.choices
     if not content:
-        out["error"] = "LLM 未返回内容"
+        out["error"] = _read_err_prefix(summarizer_model_id, model) + "LLM 未返回内容"
+        out["summarizer_model"] = _summarizer_label(summarizer_model_id, model)
         return out
     raw_text = getattr(content[0].message, "content", None) or ""
     parsed = _parse_reading_result_json(raw_text)
@@ -498,6 +537,8 @@ async def read_pages_with_goal_parallel(
     max_text_chars: int = _READER_MAX_TEXT_CHARS,
     api_key: str | None = None,
     model: str | None = None,
+    litellm_api_base: str | None = None,
+    summarizer_model_id: str | None = None,
 ) -> list[dict[str, Any]]:
     """
     两阶段并行：阶段一并行获取页面（浏览器时 headless=True 可无显示器）；阶段二并行 LLM 概括。
@@ -542,16 +583,42 @@ async def read_pages_with_goal_parallel(
         # 并行：阅读概括 + 页面内链接抽取（同搜索瘦身+LLM 结构化）
         async def read_and_links(idx: int, url: str, title: str, html: str):
             read_task = asyncio.to_thread(
-                _read_html_with_goal, html, url, goal,
-                max_text_chars=max_text_chars, api_key=api_key, model=model,
+                _read_html_with_goal,
+                html,
+                url,
+                goal,
+                max_text_chars=max_text_chars,
+                api_key=api_key,
+                model=model,
+                litellm_api_base=litellm_api_base,
+                summarizer_model_id=summarizer_model_id,
             )
             links_task = asyncio.to_thread(
-                extract_links_from_html, html, url, goal,
-                api_key=api_key, model=model,
+                extract_links_from_html,
+                html,
+                url,
+                goal,
+                api_key=api_key,
+                model=model,
+                litellm_api_base=litellm_api_base,
+                summarizer_model_id=summarizer_model_id,
             )
             reading_result, links_list = await asyncio.gather(read_task, links_task)
             if isinstance(reading_result, BaseException):
-                return idx, url, title, {"url": url, "title": title, "error": str(reading_result), "summary": {}, "takeaway": {"answers": [], "quotes": []}, "links": []}
+                return (
+                    idx,
+                    url,
+                    title,
+                    {
+                        "url": url,
+                        "title": title,
+                        "error": _read_err_prefix(summarizer_model_id, model) + str(reading_result),
+                        "summarizer_model": _summarizer_label(summarizer_model_id, model),
+                        "summary": {},
+                        "takeaway": {"answers": [], "quotes": []},
+                        "links": [],
+                    },
+                )
             if isinstance(links_list, BaseException):
                 links_list = []
             elif not isinstance(links_list, list):
@@ -564,7 +631,15 @@ async def read_pages_with_goal_parallel(
         for i, r in enumerate(results):
             if isinstance(r, BaseException):
                 idx, url, title = no_err[i][0], no_err[i][1], no_err[i][2]
-                out[idx] = {"url": url, "title": title, "error": str(r), "summary": {}, "takeaway": {"answers": [], "quotes": []}, "links": []}
+                out[idx] = {
+                    "url": url,
+                    "title": title,
+                    "error": _read_err_prefix(summarizer_model_id, model) + str(r),
+                    "summarizer_model": _summarizer_label(summarizer_model_id, model),
+                    "summary": {},
+                    "takeaway": {"answers": [], "quotes": []},
+                    "links": [],
+                }
             else:
                 _idx, _url, _title, merged = r
                 out[_idx] = merged
