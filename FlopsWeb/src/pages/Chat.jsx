@@ -670,8 +670,8 @@ export default function Chat() {
         <div key={`${keyPrefix}-text-${blockIdx}`} className="assistant-text-block">
           <MarkdownContent
             text={block.content}
-            showCopyButton={regenOpts != null}
-            showRegenerateButton={regenOpts != null}
+            showCopyButton={regenOpts?.showCopyButton ?? false}
+            showRegenerateButton={regenOpts?.showRegenerateButton ?? false}
             onRegenerate={regenOpts?.onRegenerate}
             regenerateDisabled={regenOpts?.disabled}
           />
@@ -747,6 +747,8 @@ export default function Chat() {
               const afterUserIndex = messages.slice(0, idx).filter((m) => m.role === 'user').length - 1;
               const isLastAssistant = idx === lastAssistantIdx;
               const regenDisabled = !conversationId || loading || streaming;
+              const onRegenerateForThis = afterUserIndex >= 0 ? () => handleRegenerate(afterUserIndex) : undefined;
+              const canRegenerate = afterUserIndex >= 0;
               let lastTextBlockIdx = -1;
               if (msg.blocks && msg.blocks.length > 0) {
                 msg.blocks.forEach((b, i) => {
@@ -761,12 +763,12 @@ export default function Chat() {
                       <div className="tool-cards-wrap">
                         {msg.blocks.map((block, blockIdx) => {
                           const regenOpts =
-                            isLastAssistant &&
-                            block.type === 'text' &&
-                            blockIdx === lastTextBlockIdx
+                            block.type === 'text' && blockIdx === lastTextBlockIdx
                               ? {
-                                  onRegenerate: () => handleRegenerate(afterUserIndex),
+                                  onRegenerate: onRegenerateForThis,
                                   disabled: regenDisabled,
+                                  showCopyButton: true,
+                                  showRegenerateButton: canRegenerate,
                                 }
                               : null;
                           return renderBlock(block, blockIdx, `msg-${idx}`, false, regenOpts);
@@ -776,9 +778,9 @@ export default function Chat() {
                       <div className="assistant-text-block">
                         <MarkdownContent
                           text={msg.content || ''}
-                          showCopyButton={isLastAssistant}
-                          showRegenerateButton={isLastAssistant}
-                          onRegenerate={isLastAssistant ? () => handleRegenerate(afterUserIndex) : undefined}
+                          showCopyButton
+                          showRegenerateButton={canRegenerate}
+                          onRegenerate={onRegenerateForThis}
                           regenerateDisabled={regenDisabled}
                         />
                       </div>
