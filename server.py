@@ -3828,6 +3828,77 @@ async def chat_stream(
                 if stream_initial_title is not None:
                     yield f"data: {json.dumps({'type': 'conversation_title', 'title': stream_initial_title, 'conversation_id': conversation_id})}\n\n"
                 
+                # read_pages 的 page_preview_data_url（data:image/... base64）仅用于前端缩略图，
+                # 不应进入发送给 LLM 的上下文，避免上下文膨胀。
+                def stripReadPagesDisplayOnlyForLLM(input_obj):
+                    if input_obj is None:
+                        return None
+                    if isinstance(input_obj, list):
+                        return [stripReadPagesDisplayOnlyForLLM(x) for x in input_obj]
+                    if isinstance(input_obj, dict):
+                        out = {}
+                        for k, v in input_obj.items():
+                            if k == "page_preview_data_url":
+                                continue
+                            out[k] = stripReadPagesDisplayOnlyForLLM(v)
+                        return out
+                    return input_obj
+
+                def buildLLMMessagesWithReadPagesDisplayStripped(messages):
+                    """
+                    仅用于发给 LLM 的 messages 版本：
+                    - 前端展示仍保留原始 tool result（含 page_preview_data_url）
+                    - LLM 上下文里移除 page_preview_data_url，避免上下文爆炸
+                    """
+                    # tool_call_id -> tool_name
+                    id_to_tool_name = {}
+                    for m in messages or []:
+                        if not isinstance(m, dict):
+                            continue
+                        if m.get("role") != "assistant":
+                            continue
+                        tcs = m.get("tool_calls")
+                        if not isinstance(tcs, list):
+                            continue
+                        for tc in tcs:
+                            if not isinstance(tc, dict):
+                                continue
+                            tc_id = tc.get("id") or tc.get("tool_call_id")
+                            fn = tc.get("function")
+                            fn_name = fn.get("name") if isinstance(fn, dict) else None
+                            if tc_id and fn_name:
+                                id_to_tool_name[str(tc_id)] = str(fn_name)
+
+                    out = []
+                    for m in messages or []:
+                        if not isinstance(m, dict):
+                            out.append(m)
+                            continue
+                        if m.get("role") != "tool":
+                            out.append(m)
+                            continue
+
+                        tool_call_id = m.get("tool_call_id")
+                        tool_name = id_to_tool_name.get(str(tool_call_id)) if tool_call_id is not None else None
+                        if tool_name != "read_pages":
+                            out.append(m)
+                            continue
+
+                        raw_content = m.get("content")
+                        if not isinstance(raw_content, str) or not raw_content.strip():
+                            out.append(m)
+                            continue
+
+                        try:
+                            parsed = json.loads(raw_content)
+                            sanitized = stripReadPagesDisplayOnlyForLLM(parsed)
+                            mm = dict(m)
+                            mm["content"] = json.dumps(sanitized)
+                            out.append(mm)
+                        except Exception:
+                            out.append(m)
+                    return out
+
                 # 工具调用循环（见 README How the system works）
                 logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 开始工具调用循环，最大步数: {MAX_STEPS}")
                 
@@ -3932,7 +4003,8 @@ async def chat_stream(
                         + REPLY_STYLE_AT_END
                     )
                     system_msg = {"role": "system", "content": system_content}
-                    call_messages = [system_msg] + llm_messages
+                    llm_messages_for_model = buildLLMMessagesWithReadPagesDisplayStripped(llm_messages)
+                    call_messages = [system_msg] + llm_messages_for_model
     
                     _write_llm_request_log(
                         tag=f"chat_{request_id}_step{step + 1}_stream",
@@ -4417,6 +4489,8 @@ async def chat_stream(
                             llm_messages.append({
                                 "role": "tool",
                                 "tool_call_id": tool_call_id,
+                                # 注意：这里保留原始 tool result（含 page_preview_data_url）
+                                # 前端展示需要；发送给 LLM 时会在 call_messages 构造阶段再做脱敏。
                                 "content": json.dumps(result)
                             })
                             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 工具结果已添加到消息列表")
