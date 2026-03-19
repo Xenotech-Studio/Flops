@@ -3,6 +3,7 @@ import { useNavigate, useSearchParams } from 'react-router-dom';
 import { Check, X, Trash2, Download } from 'lucide-react';
 import { useAuthContext } from '../userSystem/app/index.js';
 import AccountMenu from '../components/AccountMenu';
+import { ADMIN_USER_IDS } from '../constants.js';
 import './Admin.css';
 
 const API_BASE = '/api';
@@ -342,8 +343,8 @@ export default function Admin() {
   }, [getAuthHeaders]);
 
   useEffect(() => {
-    // 检查用户是否是 steven
-    if (!user || user.id !== 'steven') {
+    // 检查用户是否是管理员
+    if (!user || !ADMIN_USER_IDS.includes(user.id)) {
       navigate('/');
       return;
     }
@@ -370,7 +371,7 @@ export default function Admin() {
 
   // 当筛选条件或tab变化时重新加载数据
   useEffect(() => {
-    if (!user || user.id !== 'steven') return;
+    if (!user || !ADMIN_USER_IDS.includes(user.id)) return;
 
     const currentFilter = filters[activeTab];
     const filterColumn = (currentFilter && currentFilter.column) || '';

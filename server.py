@@ -19,6 +19,14 @@ from typing import Any, Callable, Dict, List, Optional
 from types import SimpleNamespace
 from pathlib import Path
 from user_system import register_user_apis, file_to_url, create_get_current_user_id_dependency, check_access_token, get_user_id_from_token
+try:
+    # config.py 被 gitignore，真实管理员列表应只放这里
+    from config import ADMIN_USER_IDS as _ADMIN_USER_IDS  # type: ignore
+except Exception:
+    # 未配置时只允许 steven，避免在没有本地 config.py 的环境里直接报错
+    _ADMIN_USER_IDS = ("steven",)
+
+ADMIN_USER_IDS = tuple(_ADMIN_USER_IDS)
 import litellm
 
 # 导入工具系统
@@ -2992,13 +3000,13 @@ async def get_all_users(
     filter_value: str = None,
     user_id: str = Depends(get_current_user_id)
 ):
-    """管理员接口：获取所有用户列表（仅限 steven），支持筛选"""
+    """管理员接口：获取所有用户列表（仅限管理员），支持筛选"""
     # 检查用户是否是管理员
     key = f"user:{user_id}"
     if not redis_client_user.exists(key):
         raise HTTPException(status_code=404, detail="User not found")
     user = json.loads(redis_client_user.get(key))
-    if user.get("id") != "steven":
+    if user.get("id") not in ADMIN_USER_IDS:
         raise HTTPException(status_code=403, detail="Access denied. Admin only.")
     
     # 返回所有用户信息（隐藏密码）
@@ -3024,13 +3032,13 @@ async def get_all_conversations(
     filter_value: str = None,
     user_id: str = Depends(get_current_user_id)
 ):
-    """管理员接口：获取所有用户的对话列表（仅限 steven），支持筛选"""
+    """管理员接口：获取所有用户的对话列表（仅限管理员），支持筛选"""
     # 检查用户是否是管理员
     key = f"user:{user_id}"
     if not redis_client_user.exists(key):
         raise HTTPException(status_code=404, detail="User not found")
     user = json.loads(redis_client_user.get(key))
-    if user.get("id") != "steven":
+    if user.get("id") not in ADMIN_USER_IDS:
         raise HTTPException(status_code=403, detail="Access denied. Admin only.")
     
     # 获取所有对话
@@ -3062,13 +3070,13 @@ async def get_all_conversations(
 
 @app.get("/api/admin/column-widths")
 async def get_column_widths(user_id: str = Depends(get_current_user_id)):
-    """获取用户的列宽设置（仅限 steven）"""
+    """获取用户的列宽设置（仅限管理员）"""
     # 检查用户是否是管理员
     key = f"user:{user_id}"
     if not redis_client_user.exists(key):
         raise HTTPException(status_code=404, detail="User not found")
     user = json.loads(redis_client_user.get(key))
-    if user.get("id") != "steven":
+    if user.get("id") not in ADMIN_USER_IDS:
         raise HTTPException(status_code=403, detail="Access denied. Admin only.")
     
     # 从 Redis 获取列宽设置
@@ -3081,13 +3089,13 @@ async def get_column_widths(user_id: str = Depends(get_current_user_id)):
 
 @app.post("/api/admin/column-widths")
 async def save_column_widths(column_widths: dict, user_id: str = Depends(get_current_user_id)):
-    """保存用户的列宽设置（仅限 steven）"""
+    """保存用户的列宽设置（仅限管理员）"""
     # 检查用户是否是管理员
     key = f"user:{user_id}"
     if not redis_client_user.exists(key):
         raise HTTPException(status_code=404, detail="User not found")
     user = json.loads(redis_client_user.get(key))
-    if user.get("id") != "steven":
+    if user.get("id") not in ADMIN_USER_IDS:
         raise HTTPException(status_code=403, detail="Access denied. Admin only.")
     
     # 保存列宽设置到 Redis
@@ -3102,13 +3110,13 @@ async def get_all_messages(
     filter_value: str = None,
     user_id: str = Depends(get_current_user_id)
 ):
-    """管理员接口：获取所有消息列表（仅限 steven），支持筛选"""
+    """管理员接口：获取所有消息列表（仅限管理员），支持筛选"""
     # 检查用户是否是管理员
     key = f"user:{user_id}"
     if not redis_client_user.exists(key):
         raise HTTPException(status_code=404, detail="User not found")
     user = json.loads(redis_client_user.get(key))
-    if user.get("id") != "steven":
+    if user.get("id") not in ADMIN_USER_IDS:
         raise HTTPException(status_code=403, detail="Access denied. Admin only.")
     
     # 获取所有消息

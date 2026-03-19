@@ -24,6 +24,11 @@ FLOWDOC_API_BASE_URL = "https://doc.xenotech.studio"
 # 可选：FlowDoc 认证头（如 "Bearer <token>"），未设时可由会话 flowdoc_auth_header 提供
 # FLOWDOC_AUTH_HEADER = "Bearer xxx"
 
+# 管理员用户 ID 列表（用于后台与发布相关接口权限校验）
+# 真实部署请在本地的 `config.py`（gitignore）里配置
+# 这里仅给出最小示例
+ADMIN_USER_IDS = ("steven",)
+
 # --------------------
 # 网络代理（搜索、读页等网络工具默认走代理；腾讯云联网搜索 tencent-api 始终直连）
 # --------------------

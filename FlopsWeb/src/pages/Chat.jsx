@@ -13,6 +13,7 @@ import { rawMessagesToLocal } from '../utils/messageTransform.js';
 import { mergeToolResultChunk } from '../utils/toolResultPatch.js';
 import ConversationList from '../components/ConversationList';
 import AccountMenu from '../components/AccountMenu';
+import { ADMIN_USER_IDS } from '../constants.js';
 import './Chat.css';
 
 const API_BASE = '/api';
@@ -719,7 +720,7 @@ export default function Chat() {
           <div className="header-actions">
             <button onClick={() => navigate('/devices')} className="admin-button">在线设备</button>
             <button onClick={() => navigate('/tools-test')} className="admin-button">工具测试</button>
-            {user?.id === 'steven' && (
+            {ADMIN_USER_IDS.includes(user?.id) && (
               <button onClick={() => navigate('/admin')} className="admin-button">进入后台</button>
             )}
             <AccountMenu user={user} onLogout={logout} className="header-account-menu" />

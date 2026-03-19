@@ -12,6 +12,15 @@ from typing import Any, Callable, Optional
 from fastapi import Depends, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import RedirectResponse
 
+try:
+    # config.py 被 gitignore，真实管理员列表应只放这里
+    from config import ADMIN_USER_IDS as _ADMIN_USER_IDS  # type: ignore
+except Exception:
+    # 未配置时只允许 steven，避免在没有本地 config.py 的环境里直接报错
+    _ADMIN_USER_IDS = ("steven",)
+
+ADMIN_USER_IDS = tuple(_ADMIN_USER_IDS)
+
 ANDROID_COS_FOLDER = "flops-android"
 
 
@@ -24,14 +33,14 @@ def _decode_str(raw: Any) -> str:
 
 
 def require_admin(redis_client, user_id: str) -> None:
-    """仅 steven 可访问；否则 raise 403。"""
+    """仅管理员可访问；否则 raise 403。"""
     if not redis_client:
         raise HTTPException(status_code=404, detail="User not found")
     key = f"user:{user_id}"
     if not redis_client.exists(key):
         raise HTTPException(status_code=404, detail="User not found")
     user = json.loads(redis_client.get(key))
-    if user.get("id") != "steven":
+    if user.get("id") not in ADMIN_USER_IDS:
         raise HTTPException(status_code=403, detail="Access denied. Admin only.")
 
 
@@ -262,7 +271,7 @@ def register_android_update_routes(
         user_id: str = Depends(get_current_user_id),
         redis_client=redis_dep,
     ):
-        """管理员上传 Android APK（仅 steven）。上传后默认未发布，需在后台发布。"""
+        """管理员上传 Android APK（仅限管理员）。上传后默认未发布，需在后台发布。"""
         require_admin(redis_client, user_id)
         if not file.filename:
             raise HTTPException(status_code=400, detail="File is required")

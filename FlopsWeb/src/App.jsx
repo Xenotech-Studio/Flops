@@ -1,5 +1,6 @@
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
 import { AuthProvider, useAuthContext } from './userSystem/app/index.js';
+import { ADMIN_USER_IDS } from './constants.js';
 import Login from './pages/Login';
 import Chat from './pages/Chat';
 import Admin from './pages/Admin';
@@ -37,7 +38,7 @@ function PublicRoute({ children }) {
   return children;
 }
 
-// 管理员路由组件（仅限 steven）
+// 管理员路由组件（仅限 ADMIN_USER_IDS 中的用户）
 function AdminRoute({ children }) {
   const { user, loading } = useAuthContext();
 
@@ -49,7 +50,7 @@ function AdminRoute({ children }) {
     return <Navigate to="/login" replace />;
   }
 
-  if (user.id !== 'steven') {
+  if (!ADMIN_USER_IDS.includes(user.id)) {
     return <Navigate to="/" replace />;
   }
 

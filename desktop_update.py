@@ -13,6 +13,15 @@ from typing import Any, Callable, Optional
 from fastapi import Depends, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import PlainTextResponse, RedirectResponse
 
+try:
+    # config.py 被 gitignore，真实管理员列表应只放这里
+    from config import ADMIN_USER_IDS as _ADMIN_USER_IDS  # type: ignore
+except Exception:
+    # 未配置时只允许 steven，避免在没有本地 config.py 的环境里直接报错
+    _ADMIN_USER_IDS = ("steven",)
+
+ADMIN_USER_IDS = tuple(_ADMIN_USER_IDS)
+
 DESKTOP_COS_FOLDER = "flops-desktop"
 PLATFORM_WIN32 = "win32"
 PLATFORM_DARWIN = "darwin"
@@ -32,14 +41,14 @@ def _decode_str(raw: Any) -> str:
 
 
 def require_admin(redis_client, user_id: str) -> None:
-    """仅 steven 可访问；否则 raise 403。"""
+    """仅管理员可访问；否则 raise 403。"""
     if not redis_client:
         raise HTTPException(status_code=404, detail="User not found")
     key = f"user:{user_id}"
     if not redis_client.exists(key):
         raise HTTPException(status_code=404, detail="User not found")
     user = json.loads(redis_client.get(key))
-    if user.get("id") != "steven":
+    if user.get("id") not in ADMIN_USER_IDS:
         raise HTTPException(status_code=403, detail="Access denied. Admin only.")
 
 
@@ -382,7 +391,7 @@ def register_desktop_update_routes(
         user_id: str = Depends(get_current_user_id),
         redis_client=redis_dep,
     ):
-        """管理员上传桌面端安装包（仅 steven）。Windows: .exe；macOS: 需上传两次，.zip（artifact=zip）与 .dmg（artifact=dmg），合并为同一版本，缺一则该版本不展示且不参与更新。"""
+        """管理员上传桌面端安装包（仅限管理员）。Windows: .exe；macOS: 需上传两次，.zip（artifact=zip）与 .dmg（artifact=dmg），合并为同一版本，缺一则该版本不展示且不参与更新。"""
         require_admin(redis_client, user_id)
         if not file.filename:
             raise HTTPException(status_code=400, detail="File is required")
@@ -398,7 +407,7 @@ def register_desktop_update_routes(
         user_id: str = Depends(get_current_user_id),
         redis_client=redis_dep,
     ):
-        """管理员：列出所有桌面端版本（仅 steven）。"""
+        """管理员：列出所有桌面端版本（仅限管理员）。"""
         require_admin(redis_client, user_id)
         return list_releases(redis_client)
 
