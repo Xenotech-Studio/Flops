@@ -77,6 +77,8 @@ export default function Chat() {
   /** 切换侧边栏会话时拉取 GET /conversations/:id 的过渡态，避免先高亮侧栏仍显示上一会话内容 */
   const [conversationFetchLoading, setConversationFetchLoading] = useState(false);
   const [streaming, setStreaming] = useState(false);
+  /** 当前流式是否来自「恢复未完成 chat_v2」（刷新/重连 subscribe_only），用于占位与角标 copy */
+  const [streamingFromResume, setStreamingFromResume] = useState(false);
   const [currentAssistantBlocks, setCurrentAssistantBlocks] = useState([]);
   const [thinkingStatus, setThinkingStatus] = useState('');
   const [toolCardViewMode, setToolCardViewMode] = useState({});
@@ -146,6 +148,7 @@ export default function Chat() {
   useEffect(() => {
     setCurrentAssistantBlocks([]);
     setThinkingStatus('');
+    setStreamingFromResume(false);
     if (skipOutboundStreamResetOnRouteRef.current) {
       skipOutboundStreamResetOnRouteRef.current = false;
     } else {
@@ -172,6 +175,7 @@ export default function Chat() {
 
     (async () => {
       setStreaming(true);
+      setStreamingFromResume(true);
       setCurrentAssistantBlocks([]);
       setThinkingStatus('');
 
@@ -384,6 +388,7 @@ export default function Chat() {
                 streamCompleted = true;
                 setCurrentAssistantBlocks([]);
                 setStreaming(false);
+                setStreamingFromResume(false);
                 setThinkingStatus('');
 
                 setMessages((prev) => [...prev, { role: 'assistant', content: assistantMessageContent, blocks: mergeDocumentBlocks(localAssistantBlocks) }]);
@@ -459,6 +464,7 @@ export default function Chat() {
       } finally {
         if (!cancelled && conversationIdRef.current === effectConvId) {
           setStreaming(false);
+          setStreamingFromResume(false);
           setCurrentAssistantBlocks([]);
           setThinkingStatus('');
         }
@@ -469,6 +475,7 @@ export default function Chat() {
       cancelled = true;
       ac.abort();
       setStreaming(false);
+      setStreamingFromResume(false);
       setCurrentAssistantBlocks([]);
       setThinkingStatus('');
     };
@@ -481,12 +488,23 @@ export default function Chat() {
   useLayoutEffect(() => {
     const list = messagesEndRef.current?.parentElement;
     if (!list) return;
-    if (conversationFetchLoading || !streaming) {
+    // 恢复流刷新后 scrollTop 常为 0，near-bottom 不成立，需与加载完成一样瞬贴底。
+    if (
+      conversationFetchLoading ||
+      !streaming ||
+      streamingFromResume
+    ) {
       list.scrollTop = list.scrollHeight;
       return;
     }
     scrollThreadIfNearBottom(messagesEndRef, 'smooth');
-  }, [messages, currentAssistantBlocks, conversationFetchLoading, streaming]);
+  }, [
+    messages,
+    currentAssistantBlocks,
+    conversationFetchLoading,
+    streaming,
+    streamingFromResume,
+  ]);
 
   const sendMessage = async () => {
     if (!input.trim() || loading || streaming) return;
@@ -529,6 +547,7 @@ export default function Chat() {
 
     setMessages((prev) => [...prev, { role: 'user', content: userMessage }]);
     setStreaming(true);
+    setStreamingFromResume(false);
     setCurrentAssistantBlocks([]);
 
     try {
@@ -741,6 +760,7 @@ export default function Chat() {
                 streamCompleted = true;
                 setCurrentAssistantBlocks([]);
                 setStreaming(false);
+                setStreamingFromResume(false);
                 setThinkingStatus('');
 
                 setMessages((prev) => [...prev, { role: 'assistant', content: assistantMessageContent, blocks: mergeDocumentBlocks(localAssistantBlocks) }]);
@@ -807,6 +827,7 @@ export default function Chat() {
       setLoading(false);
       if (conversationIdRef.current === streamConvId) {
         setStreaming(false);
+        setStreamingFromResume(false);
         setCurrentAssistantBlocks([]);
         setThinkingStatus('');
       }
@@ -841,6 +862,7 @@ export default function Chat() {
     setMessages((prev) => prev.slice(0, truncateIdx + 1));
     setLoading(true);
     setStreaming(true);
+    setStreamingFromResume(false);
     setCurrentAssistantBlocks([]);
     setThinkingStatus('');
 
@@ -1045,6 +1067,7 @@ export default function Chat() {
                     streamCompleted = true;
                     setCurrentAssistantBlocks([]);
                     setStreaming(false);
+                    setStreamingFromResume(false);
                     setThinkingStatus('');
                     setMessages((prev) => [...prev, { role: 'assistant', content: assistantMessageContent, blocks: mergeDocumentBlocks(localAssistantBlocks) }]);
                     const reloadResponse = await fetch(`${API_BASE}/conversations/${streamConvId}`, {
@@ -1108,6 +1131,7 @@ export default function Chat() {
       setLoading(false);
       if (conversationIdRef.current === streamConvId) {
         setStreaming(false);
+        setStreamingFromResume(false);
         setCurrentAssistantBlocks([]);
         setThinkingStatus('');
       }
@@ -1131,7 +1155,9 @@ export default function Chat() {
             ? 'calling tools'
             : thinkingStatus === 'awaiting_safety_confirmation'
               ? 'awaiting confirmation'
-              : 'talking';
+              : streamingFromResume
+                ? 'resuming'
+                : 'talking';
 
   const streamBlocks = useMemo(() => mergeDocumentBlocks(currentAssistantBlocks), [currentAssistantBlocks]);
 
@@ -1294,7 +1320,7 @@ export default function Chat() {
                           .filter((b) => b.type === 'text')
                           .map((b) => b.content)
                           .join('')
-                          .trim() || 'Thinking...'
+                          .trim() || (streamingFromResume ? 'Resuming…' : 'Thinking…')
                       }
                     />
                   </div>
