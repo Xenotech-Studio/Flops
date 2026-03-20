@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useMemo } from 'react';
+import { useState, useEffect, useLayoutEffect, useRef, useMemo } from 'react';
 import { flushSync } from 'react-dom';
 import { useParams, useNavigate } from 'react-router-dom';
 import { useAuthContext } from '../userSystem/app/index.js';
@@ -50,14 +50,32 @@ function truncateMessagesAfterLastUser(messages) {
   return messages.slice(0, lastUserIdx + 1);
 }
 
+/** messagesEndRef 的父节点即 `.chat-messages` 滚动容器 */
+function scrollThreadIfNearBottom(messagesEndRef, behavior) {
+  const list = messagesEndRef.current?.parentElement;
+  if (!list) return;
+  const threshold = 100;
+  const isNearBottom = list.scrollHeight - list.scrollTop - list.clientHeight < threshold;
+  if (isNearBottom) list.scrollTo({ top: list.scrollHeight, behavior });
+}
+
 export default function Chat() {
   const { conversationId } = useParams();
   const navigate = useNavigate();
   const { user, token, getAuthHeaders, logout } = useAuthContext();
+  /** 始终为当前路由对话 id，供流式回调判断「是否仍应对该会话更新 UI」 */
+  const conversationIdRef = useRef(conversationId);
+  conversationIdRef.current = conversationId;
+  /** 用户主动发送/重答 的 chat_v2 fetch：切换对话时中止，避免旧流污染新会话 state */
+  const outboundStreamAbortRef = useRef(null);
+  /** 首页「发首条消息新建对话」 navigate 后，下一帧不要 setStreaming(false)，否则刚拉起的 outbound 流会被抹掉 */
+  const skipOutboundStreamResetOnRouteRef = useRef(false);
   const [conversation, setConversation] = useState(null);
   const [messages, setMessages] = useState([]); // 本地格式：role, content, blocks?, metadata?
   const [input, setInput] = useState('');
   const [loading, setLoading] = useState(false);
+  /** 切换侧边栏会话时拉取 GET /conversations/:id 的过渡态，避免先高亮侧栏仍显示上一会话内容 */
+  const [conversationFetchLoading, setConversationFetchLoading] = useState(false);
   const [streaming, setStreaming] = useState(false);
   const [currentAssistantBlocks, setCurrentAssistantBlocks] = useState([]);
   const [thinkingStatus, setThinkingStatus] = useState('');
@@ -72,40 +90,80 @@ export default function Chat() {
       return;
     }
 
+    const ac = new AbortController();
+    const rid = conversationId;
+
     const loadConversation = async () => {
-      if (conversationId) {
-        try {
-          const response = await fetch(`${API_BASE}/conversations/${conversationId}`, {
-            headers: getAuthHeaders(),
-          });
-          if (!response.ok) throw new Error('对话不存在');
-          const data = await response.json();
-          setConversation(data);
-          let localMsgs = rawMessagesToLocal(data.messages || []);
-          if (data.active_chat_v2_run_id) {
-            localMsgs = truncateMessagesAfterLastUser(localMsgs);
-          }
-          setMessages(localMsgs);
-        } catch (error) {
-          console.error('加载对话失败:', error);
-          navigate('/');
-        }
-      } else {
+      if (!rid) {
+        setConversationFetchLoading(false);
         setConversation(null);
         setMessages([]);
+        return;
+      }
+      setConversationFetchLoading(true);
+      setConversation(null);
+      setMessages([]);
+      try {
+        const response = await fetch(`${API_BASE}/conversations/${rid}`, {
+          headers: getAuthHeaders(),
+          signal: ac.signal,
+        });
+        if (!response.ok) throw new Error('对话不存在');
+        const data = await response.json();
+        if (conversationIdRef.current !== rid) return;
+        setConversation(data);
+        let localMsgs = rawMessagesToLocal(data.messages || []);
+        if (data.active_chat_v2_run_id) {
+          localMsgs = truncateMessagesAfterLastUser(localMsgs);
+        }
+        setMessages(localMsgs);
+      } catch (error) {
+        if (error?.name === 'AbortError') return;
+        console.error('加载对话失败:', error);
+        if (conversationIdRef.current === rid) {
+          setConversationFetchLoading(false);
+        }
+        navigate('/');
+      } finally {
+        if (conversationIdRef.current === rid) {
+          setConversationFetchLoading(false);
+        }
       }
     };
 
     loadConversation();
+    return () => {
+      ac.abort();
+    };
   }, [conversationId, token, navigate, getAuthHeaders]);
+
+  /** 切换路由会话时清掉「上一会话」的流式块与思考条，避免 sayMessage 的 assistant 块挂到新会话上（finally 在换页时可能故意不清 streaming 以免竞态） */
+  useEffect(() => {
+    setCurrentAssistantBlocks([]);
+    setThinkingStatus('');
+    if (skipOutboundStreamResetOnRouteRef.current) {
+      skipOutboundStreamResetOnRouteRef.current = false;
+    } else {
+      setStreaming(false);
+    }
+  }, [conversationId]);
+
+  useEffect(() => {
+    return () => {
+      outboundStreamAbortRef.current?.abort();
+      outboundStreamAbortRef.current = null;
+    };
+  }, [conversationId]);
 
   /** 页面刷新或重新打开：服务端仍标记有进行中的 chat_v2 run 时，自动订阅并回放 + 续播 */
   useEffect(() => {
     const rid = conversation?.active_chat_v2_run_id;
     if (!token || !conversationId || !rid) return;
 
+    const effectConvId = conversationId;
     const ac = new AbortController();
     let cancelled = false;
+    const isRestoreActive = () => conversationIdRef.current === effectConvId && !cancelled;
 
     (async () => {
       setStreaming(true);
@@ -121,6 +179,7 @@ export default function Chat() {
       let localAssistantBlocks = [];
 
       const syncBlocks = () => {
+        if (!isRestoreActive()) return;
         setCurrentAssistantBlocks([...localAssistantBlocks]);
       };
 
@@ -167,7 +226,7 @@ export default function Chat() {
       const consumeReader = async (reader) => {
         const decoder = new TextDecoder('utf-8');
         let buffer = '';
-        while (!cancelled) {
+        while (isRestoreActive()) {
           const { done, value } = await reader.read();
           if (done) break;
           if (!value) continue;
@@ -190,9 +249,9 @@ export default function Chat() {
               if (data.error) throw new Error(data.error);
 
               if (data.type === 'thinking') {
-                flushSync(() => setThinkingStatus('thinking'));
+                if (isRestoreActive()) flushSync(() => setThinkingStatus('thinking'));
               } else if (data.type === 'checking_tools') {
-                flushSync(() => setThinkingStatus('checking_tools'));
+                if (isRestoreActive()) flushSync(() => setThinkingStatus('checking_tools'));
               } else if (data.type === 'tool_call_start') {
                 const idx = data.index ?? 0;
                 flushSync(() => {
@@ -225,7 +284,7 @@ export default function Chat() {
                 const i = findLastToolByIndex(idx);
                 if (i >= 0) {
                   localAssistantBlocks[i] = { ...localAssistantBlocks[i], status: 'running' };
-                  setThinkingStatus('tool_running');
+                  if (isRestoreActive()) setThinkingStatus('tool_running');
                   syncBlocks();
                 }
               } else if (data.type === 'tool_call_done') {
@@ -233,11 +292,11 @@ export default function Chat() {
                 const i = findLastToolByIndex(idx);
                 if (i >= 0) {
                   localAssistantBlocks[i] = { ...localAssistantBlocks[i], status: 'completed' };
-                  setThinkingStatus('tool_result');
+                  if (isRestoreActive()) setThinkingStatus('tool_result');
                   syncBlocks();
                 }
               } else if (data.type === 'tool_start') {
-                setThinkingStatus('tool_running');
+                if (isRestoreActive()) setThinkingStatus('tool_running');
                 const idx = data.index;
                 const toolName = data.tool_name || '';
                 const toolArgs = data.arguments ?? '{}';
@@ -302,27 +361,21 @@ export default function Chat() {
                     }
                   }
                 }
-                setThinkingStatus('tool_result');
+                if (isRestoreActive()) setThinkingStatus('tool_result');
                 syncBlocks();
               } else if (data.type === 'step_complete') {
-                flushSync(() => setThinkingStatus('thinking'));
+                if (isRestoreActive()) flushSync(() => setThinkingStatus('thinking'));
                 isNewStep = true;
               } else if (data.content) {
-                flushSync(() => setThinkingStatus(''));
+                if (isRestoreActive()) flushSync(() => setThinkingStatus(''));
                 if (isNewStep) {
                   assistantMessageContent = '';
                   isNewStep = false;
                 }
                 assistantMessageContent += data.content;
                 appendTextChunk(data.content);
-
-                const scrollContainer = messagesEndRef.current?.parentElement?.parentElement;
-                if (scrollContainer) {
-                  const isNearBottom =
-                    scrollContainer.scrollHeight - scrollContainer.scrollTop - scrollContainer.clientHeight < 100;
-                  if (isNearBottom) messagesEndRef.current?.scrollIntoView({ behavior: 'auto', block: 'nearest' });
-                }
               } else if (data.done) {
+                if (!isRestoreActive()) return;
                 streamCompleted = true;
                 setCurrentAssistantBlocks([]);
                 setStreaming(false);
@@ -330,14 +383,16 @@ export default function Chat() {
 
                 setMessages((prev) => [...prev, { role: 'assistant', content: assistantMessageContent, blocks: mergeDocumentBlocks(localAssistantBlocks) }]);
 
-                const reloadResponse = await fetch(`${API_BASE}/conversations/${conversationId}`, {
+                const reloadResponse = await fetch(`${API_BASE}/conversations/${effectConvId}`, {
                   headers: getAuthHeaders(),
                 });
                 if (reloadResponse.ok) {
                   const updatedConv = await reloadResponse.json();
-                  setConversation(updatedConv);
-                  setMessages(rawMessagesToLocal(updatedConv.messages || []));
-                  window.dispatchEvent(new Event('conversation-updated'));
+                  if (conversationIdRef.current === effectConvId) {
+                    setConversation(updatedConv);
+                    setMessages(rawMessagesToLocal(updatedConv.messages || []));
+                    window.dispatchEvent(new Event('conversation-updated'));
+                  }
                 }
                 return;
               }
@@ -351,14 +406,14 @@ export default function Chat() {
       };
 
       try {
-        while (!streamCompleted && !cancelled) {
+        while (!streamCompleted && isRestoreActive()) {
           const isReconnect = reconnectAttempt > 0;
           const requestPayload = {
             subscribe_only: true,
             run_id: v2RunId,
             replay_from: isReconnect ? replayFrom : 0,
           };
-          const response = await fetch(`${API_BASE}/conversations/${conversationId}/chat_v2`, {
+          const response = await fetch(`${API_BASE}/conversations/${effectConvId}/chat_v2`, {
             method: 'POST',
             headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
             body: JSON.stringify(requestPayload),
@@ -366,8 +421,8 @@ export default function Chat() {
           });
           if (!response.ok) {
             if (response.status === 404) {
-              const again = await fetch(`${API_BASE}/conversations/${conversationId}`, { headers: getAuthHeaders() });
-              if (again.ok) {
+              const again = await fetch(`${API_BASE}/conversations/${effectConvId}`, { headers: getAuthHeaders() });
+              if (again.ok && conversationIdRef.current === effectConvId) {
                 const updatedConv = await again.json();
                 setConversation(updatedConv);
                 setMessages(rawMessagesToLocal(updatedConv.messages || []));
@@ -378,7 +433,7 @@ export default function Chat() {
           }
           if (!response.body) throw new Error('流响应缺少 body');
           await consumeReader(response.body.getReader());
-          if (streamCompleted || cancelled) break;
+          if (streamCompleted || !isRestoreActive()) break;
           if (!v2RunId) throw new Error('流缺少 run_id');
           reconnectAttempt += 1;
           if (reconnectAttempt > CHAT_V2_RECONNECT_MAX) {
@@ -389,14 +444,15 @@ export default function Chat() {
       } catch (err) {
         if (err?.name === 'AbortError' || cancelled) return;
         console.error('恢复 chat_v2 流失败:', err);
-        const again = await fetch(`${API_BASE}/conversations/${conversationId}`, { headers: getAuthHeaders() });
-        if (again.ok) {
+        if (conversationIdRef.current !== effectConvId) return;
+        const again = await fetch(`${API_BASE}/conversations/${effectConvId}`, { headers: getAuthHeaders() });
+        if (again.ok && conversationIdRef.current === effectConvId) {
           const updatedConv = await again.json();
           setConversation(updatedConv);
           setMessages(rawMessagesToLocal(updatedConv.messages || []));
         }
       } finally {
-        if (!cancelled) {
+        if (!cancelled && conversationIdRef.current === effectConvId) {
           setStreaming(false);
           setCurrentAssistantBlocks([]);
           setThinkingStatus('');
@@ -413,13 +469,19 @@ export default function Chat() {
     };
   }, [conversationId, conversation?.active_chat_v2_run_id, token, getAuthHeaders]);
 
-  useEffect(() => {
-    const scrollToBottom = () => {
-      messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-    };
-    const timeoutId = setTimeout(scrollToBottom, 100);
-    return () => clearTimeout(timeoutId);
-  }, [messages, currentAssistantBlocks]);
+  /**
+   * 切会话 / 拉完列表 / 流式结束：绘制前瞬贴底，避免闪动。
+   * 流式进行中：在同一 layout 阶段用已提交的 DOM 做 near-bottom + smooth，避免块内抢跑导致 scrollHeight 过时。
+   */
+  useLayoutEffect(() => {
+    const list = messagesEndRef.current?.parentElement;
+    if (!list) return;
+    if (conversationFetchLoading || !streaming) {
+      list.scrollTop = list.scrollHeight;
+      return;
+    }
+    scrollThreadIfNearBottom(messagesEndRef, 'smooth');
+  }, [messages, currentAssistantBlocks, conversationFetchLoading, streaming]);
 
   const sendMessage = async () => {
     if (!input.trim() || loading || streaming) return;
@@ -443,12 +505,22 @@ export default function Chat() {
         currentConversationId = newConv.id;
         setConversation(newConv);
         navigate(`/c/${currentConversationId}`, { replace: true });
+        // 下一帧前 useParams 可能尚未更新，流式请求需立刻与 streamConvId 对齐
+        conversationIdRef.current = currentConversationId;
+        skipOutboundStreamResetOnRouteRef.current = true;
       } catch (error) {
         console.error('创建对话失败:', error);
         setLoading(false);
         return;
       }
     }
+
+    outboundStreamAbortRef.current?.abort();
+    const streamAc = new AbortController();
+    outboundStreamAbortRef.current = streamAc;
+    const streamConvId = currentConversationId;
+    const streamAlive = () =>
+      conversationIdRef.current === streamConvId && !streamAc.signal.aborted;
 
     setMessages((prev) => [...prev, { role: 'user', content: userMessage }]);
     setStreaming(true);
@@ -464,6 +536,7 @@ export default function Chat() {
       let localAssistantBlocks = [];
 
       const syncBlocks = () => {
+        if (!streamAlive()) return;
         setCurrentAssistantBlocks([...localAssistantBlocks]);
       };
 
@@ -510,7 +583,7 @@ export default function Chat() {
       const consumeReader = async (reader) => {
         const decoder = new TextDecoder('utf-8');
         let buffer = '';
-        while (true) {
+        while (streamAlive()) {
           const { done, value } = await reader.read();
           if (done) break;
           if (!value) continue;
@@ -533,9 +606,9 @@ export default function Chat() {
               if (data.error) throw new Error(data.error);
 
               if (data.type === 'thinking') {
-                flushSync(() => setThinkingStatus('thinking'));
+                if (streamAlive()) flushSync(() => setThinkingStatus('thinking'));
               } else if (data.type === 'checking_tools') {
-                flushSync(() => setThinkingStatus('checking_tools'));
+                if (streamAlive()) flushSync(() => setThinkingStatus('checking_tools'));
               } else if (data.type === 'tool_call_start') {
                 const idx = data.index ?? 0;
                 flushSync(() => {
@@ -568,7 +641,7 @@ export default function Chat() {
                 const i = findLastToolByIndex(idx);
                 if (i >= 0) {
                   localAssistantBlocks[i] = { ...localAssistantBlocks[i], status: 'running' };
-                  setThinkingStatus('tool_running');
+                  if (streamAlive()) setThinkingStatus('tool_running');
                   syncBlocks();
                 }
               } else if (data.type === 'tool_call_done') {
@@ -576,11 +649,11 @@ export default function Chat() {
                 const i = findLastToolByIndex(idx);
                 if (i >= 0) {
                   localAssistantBlocks[i] = { ...localAssistantBlocks[i], status: 'completed' };
-                  setThinkingStatus('tool_result');
+                  if (streamAlive()) setThinkingStatus('tool_result');
                   syncBlocks();
                 }
               } else if (data.type === 'tool_start') {
-                setThinkingStatus('tool_running');
+                if (streamAlive()) setThinkingStatus('tool_running');
                 const idx = data.index;
                 const toolName = data.tool_name || '';
                 const toolArgs = data.arguments ?? '{}';
@@ -645,27 +718,21 @@ export default function Chat() {
                     }
                   }
                 }
-                setThinkingStatus('tool_result');
+                if (streamAlive()) setThinkingStatus('tool_result');
                 syncBlocks();
               } else if (data.type === 'step_complete') {
-                flushSync(() => setThinkingStatus('thinking'));
+                if (streamAlive()) flushSync(() => setThinkingStatus('thinking'));
                 isNewStep = true;
               } else if (data.content) {
-                flushSync(() => setThinkingStatus(''));
+                if (streamAlive()) flushSync(() => setThinkingStatus(''));
                 if (isNewStep) {
                   assistantMessageContent = '';
                   isNewStep = false;
                 }
                 assistantMessageContent += data.content;
                 appendTextChunk(data.content);
-
-                const scrollContainer = messagesEndRef.current?.parentElement?.parentElement;
-                if (scrollContainer) {
-                  const isNearBottom =
-                    scrollContainer.scrollHeight - scrollContainer.scrollTop - scrollContainer.clientHeight < 100;
-                  if (isNearBottom) messagesEndRef.current?.scrollIntoView({ behavior: 'auto', block: 'nearest' });
-                }
               } else if (data.done) {
+                if (!streamAlive()) return;
                 streamCompleted = true;
                 setCurrentAssistantBlocks([]);
                 setStreaming(false);
@@ -673,14 +740,17 @@ export default function Chat() {
 
                 setMessages((prev) => [...prev, { role: 'assistant', content: assistantMessageContent, blocks: mergeDocumentBlocks(localAssistantBlocks) }]);
 
-                const reloadResponse = await fetch(`${API_BASE}/conversations/${currentConversationId}`, {
+                const reloadResponse = await fetch(`${API_BASE}/conversations/${streamConvId}`, {
                   headers: getAuthHeaders(),
+                  signal: streamAc.signal,
                 });
                 if (reloadResponse.ok) {
                   const updatedConv = await reloadResponse.json();
-                  setConversation(updatedConv);
-                  setMessages(rawMessagesToLocal(updatedConv.messages || []));
-                  window.dispatchEvent(new Event('conversation-updated'));
+                  if (conversationIdRef.current === streamConvId) {
+                    setConversation(updatedConv);
+                    setMessages(rawMessagesToLocal(updatedConv.messages || []));
+                    window.dispatchEvent(new Event('conversation-updated'));
+                  }
                 }
                 return;
               }
@@ -691,15 +761,16 @@ export default function Chat() {
         }
       };
 
-      while (!streamCompleted) {
+      while (!streamCompleted && streamAlive()) {
         const isReconnect = reconnectAttempt > 0;
         const requestPayload = isReconnect
           ? { subscribe_only: true, run_id: v2RunId, replay_from: replayFrom }
           : { message: userMessage };
-        const response = await fetch(`${API_BASE}/conversations/${currentConversationId}/chat_v2`, {
+        const response = await fetch(`${API_BASE}/conversations/${streamConvId}/chat_v2`, {
           method: 'POST',
           headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
           body: JSON.stringify(requestPayload),
+          signal: streamAc.signal,
         });
         if (!response.ok) {
           if (response.status === 409) {
@@ -711,6 +782,7 @@ export default function Chat() {
         if (!response.body) throw new Error('流响应缺少 body');
         await consumeReader(response.body.getReader());
         if (streamCompleted) break;
+        if (!streamAlive()) break;
         if (!v2RunId) throw new Error('流中断且缺少 run_id，无法恢复');
         reconnectAttempt += 1;
         if (reconnectAttempt > CHAT_V2_RECONNECT_MAX) {
@@ -719,13 +791,20 @@ export default function Chat() {
         await new Promise((resolve) => setTimeout(resolve, CHAT_V2_RECONNECT_DELAY_MS));
       }
     } catch (error) {
-      console.error('发送消息失败:', error);
-      setMessages((prev) => [...prev, { role: 'assistant', content: `错误: ${error.message}`, blocks: [{ type: 'text', content: `错误: ${error.message}` }] }]);
+      if (error?.name === 'AbortError' || streamAc.signal.aborted || conversationIdRef.current !== streamConvId) {
+        /* 切换对话或主动中止 */
+      } else {
+        console.error('发送消息失败:', error);
+        setMessages((prev) => [...prev, { role: 'assistant', content: `错误: ${error.message}`, blocks: [{ type: 'text', content: `错误: ${error.message}` }] }]);
+      }
     } finally {
+      if (outboundStreamAbortRef.current === streamAc) outboundStreamAbortRef.current = null;
       setLoading(false);
-      setStreaming(false);
-      setCurrentAssistantBlocks([]);
-      setThinkingStatus('');
+      if (conversationIdRef.current === streamConvId) {
+        setStreaming(false);
+        setCurrentAssistantBlocks([]);
+        setThinkingStatus('');
+      }
     }
   };
 
@@ -760,11 +839,19 @@ export default function Chat() {
     setCurrentAssistantBlocks([]);
     setThinkingStatus('');
 
+    outboundStreamAbortRef.current?.abort();
+    const streamAc = new AbortController();
+    outboundStreamAbortRef.current = streamAc;
+    const streamConvId = cid;
+    const streamAlive = () =>
+      conversationIdRef.current === streamConvId && !streamAc.signal.aborted;
+
     let assistantMessageContent = '';
     let isNewStep = false;
     let localAssistantBlocks = [];
 
     const syncBlocks = () => {
+      if (!streamAlive()) return;
       setCurrentAssistantBlocks([...localAssistantBlocks]);
     };
 
@@ -809,7 +896,7 @@ export default function Chat() {
       const consumeReader = async (reader) => {
         const decoder = new TextDecoder('utf-8');
         let buffer = '';
-        while (true) {
+        while (streamAlive()) {
           const { done, value } = await reader.read();
           if (done) break;
           if (value) {
@@ -830,9 +917,11 @@ export default function Chat() {
                     continue;
                   }
                   if (data.error) throw new Error(data.error);
-                  if (data.type === 'thinking') flushSync(() => setThinkingStatus('thinking'));
-                  else if (data.type === 'checking_tools') flushSync(() => setThinkingStatus('checking_tools'));
-                  else if (data.type === 'tool_call_start') {
+                  if (data.type === 'thinking') {
+                    if (streamAlive()) flushSync(() => setThinkingStatus('thinking'));
+                  } else if (data.type === 'checking_tools') {
+                    if (streamAlive()) flushSync(() => setThinkingStatus('checking_tools'));
+                  } else if (data.type === 'tool_call_start') {
                     const idx = data.index ?? 0;
                     flushSync(() =>
                       upsertToolByIndex(idx, data.name, {
@@ -864,7 +953,7 @@ export default function Chat() {
                     const i = findLastToolByIndex(idx);
                     if (i >= 0) {
                       localAssistantBlocks[i] = { ...localAssistantBlocks[i], status: 'running' };
-                      setThinkingStatus('tool_running');
+                      if (streamAlive()) setThinkingStatus('tool_running');
                       syncBlocks();
                     }
                   } else if (data.type === 'tool_call_done') {
@@ -872,11 +961,11 @@ export default function Chat() {
                     const i = findLastToolByIndex(idx);
                     if (i >= 0) {
                       localAssistantBlocks[i] = { ...localAssistantBlocks[i], status: 'completed' };
-                      setThinkingStatus('tool_result');
+                      if (streamAlive()) setThinkingStatus('tool_result');
                       syncBlocks();
                     }
                   } else if (data.type === 'tool_start') {
-                    setThinkingStatus('tool_running');
+                    if (streamAlive()) setThinkingStatus('tool_running');
                     const idx = data.index;
                     const toolName = data.tool_name || '';
                     const toolArgs = data.arguments ?? '{}';
@@ -933,37 +1022,37 @@ export default function Chat() {
                         }
                       }
                     }
-                    setThinkingStatus('tool_result');
+                    if (streamAlive()) setThinkingStatus('tool_result');
                     syncBlocks();
                   } else if (data.type === 'step_complete') {
-                    flushSync(() => setThinkingStatus('thinking'));
+                    if (streamAlive()) flushSync(() => setThinkingStatus('thinking'));
                     isNewStep = true;
                   } else if (data.content) {
-                    flushSync(() => setThinkingStatus(''));
+                    if (streamAlive()) flushSync(() => setThinkingStatus(''));
                     if (isNewStep) {
                       assistantMessageContent = '';
                       isNewStep = false;
                     }
                     assistantMessageContent += data.content;
                     appendTextChunk(data.content);
-                    const scrollContainer = messagesEndRef.current?.parentElement?.parentElement;
-                    if (scrollContainer) {
-                      const isNearBottom =
-                        scrollContainer.scrollHeight - scrollContainer.scrollTop - scrollContainer.clientHeight < 100;
-                      if (isNearBottom) messagesEndRef.current?.scrollIntoView({ behavior: 'auto', block: 'nearest' });
-                    }
                   } else if (data.done) {
+                    if (!streamAlive()) return;
                     streamCompleted = true;
                     setCurrentAssistantBlocks([]);
                     setStreaming(false);
                     setThinkingStatus('');
                     setMessages((prev) => [...prev, { role: 'assistant', content: assistantMessageContent, blocks: mergeDocumentBlocks(localAssistantBlocks) }]);
-                    const reloadResponse = await fetch(`${API_BASE}/conversations/${cid}`, { headers: getAuthHeaders() });
+                    const reloadResponse = await fetch(`${API_BASE}/conversations/${streamConvId}`, {
+                      headers: getAuthHeaders(),
+                      signal: streamAc.signal,
+                    });
                     if (reloadResponse.ok) {
                       const updatedConv = await reloadResponse.json();
-                      setConversation(updatedConv);
-                      setMessages(rawMessagesToLocal(updatedConv.messages || []));
-                      window.dispatchEvent(new Event('conversation-updated'));
+                      if (conversationIdRef.current === streamConvId) {
+                        setConversation(updatedConv);
+                        setMessages(rawMessagesToLocal(updatedConv.messages || []));
+                        window.dispatchEvent(new Event('conversation-updated'));
+                      }
                     }
                     return;
                   }
@@ -976,15 +1065,16 @@ export default function Chat() {
         }
       };
 
-      while (!streamCompleted) {
+      while (!streamCompleted && streamAlive()) {
         const isReconnect = reconnectAttempt > 0;
         const requestPayload = isReconnect
           ? { subscribe_only: true, run_id: v2RunId, replay_from: replayFrom }
           : { regenerate: true, after_user_index: afterUserIndex };
-        const response = await fetch(`${API_BASE}/conversations/${cid}/chat_v2`, {
+        const response = await fetch(`${API_BASE}/conversations/${streamConvId}/chat_v2`, {
           method: 'POST',
           headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
           body: JSON.stringify(requestPayload),
+          signal: streamAc.signal,
         });
         if (!response.ok) {
           if (isReconnect) throw new Error(`重新回答流重连失败(${response.status})`);
@@ -993,6 +1083,7 @@ export default function Chat() {
         if (!response.body) throw new Error('流响应缺少 body');
         await consumeReader(response.body.getReader());
         if (streamCompleted) break;
+        if (!streamAlive()) break;
         if (!v2RunId) throw new Error('流中断且缺少 run_id，无法恢复');
         reconnectAttempt += 1;
         if (reconnectAttempt > CHAT_V2_RECONNECT_MAX) {
@@ -1001,13 +1092,20 @@ export default function Chat() {
         await new Promise((resolve) => setTimeout(resolve, CHAT_V2_RECONNECT_DELAY_MS));
       }
     } catch (error) {
-      console.error('重新回答失败:', error);
-      setMessages((prev) => [...prev, { role: 'assistant', content: `错误: ${error.message}`, blocks: [{ type: 'text', content: `错误: ${error.message}` }] }]);
+      if (error?.name === 'AbortError' || streamAc.signal.aborted || conversationIdRef.current !== streamConvId) {
+        /* 切换对话等 */
+      } else {
+        console.error('重新回答失败:', error);
+        setMessages((prev) => [...prev, { role: 'assistant', content: `错误: ${error.message}`, blocks: [{ type: 'text', content: `错误: ${error.message}` }] }]);
+      }
     } finally {
+      if (outboundStreamAbortRef.current === streamAc) outboundStreamAbortRef.current = null;
       setLoading(false);
-      setStreaming(false);
-      setCurrentAssistantBlocks([]);
-      setThinkingStatus('');
+      if (conversationIdRef.current === streamConvId) {
+        setStreaming(false);
+        setCurrentAssistantBlocks([]);
+        setThinkingStatus('');
+      }
     }
   };
 
@@ -1091,7 +1189,9 @@ export default function Chat() {
       <ConversationList onNewChat={handleNewChat} />
       <div className="chat-main">
         <div className="chat-header">
-          <h2>{conversation?.title || '新对话'}</h2>
+          <h2>
+            {conversationFetchLoading && conversationId ? '加载中…' : conversation?.title || '新对话'}
+          </h2>
           <div className="header-actions">
             <button onClick={() => navigate('/devices')} className="admin-button">在线设备</button>
             <button onClick={() => navigate('/tools-test')} className="admin-button">工具测试</button>
@@ -1102,12 +1202,19 @@ export default function Chat() {
           </div>
         </div>
         <div className="chat-messages">
-          {messages.length === 0 && !streaming && (
+          {conversationFetchLoading && conversationId ? (
+            <div className="conversation-thread-loading" aria-busy="true" aria-label="加载对话">
+              <div className="conversation-thread-loading-spinner" />
+              <p>加载对话…</p>
+            </div>
+          ) : null}
+          {!conversationFetchLoading && messages.length === 0 && !streaming && (
             <div className="empty-state">
               <p>开始新的对话吧！</p>
             </div>
           )}
-          {messages.map((msg, idx) => {
+          {!conversationFetchLoading &&
+            messages.map((msg, idx) => {
             if (msg.role === 'user') {
               return (
                 <div key={`user-${idx}`} className="user-bubble-wrap">
@@ -1121,7 +1228,7 @@ export default function Chat() {
             if (msg.role === 'assistant') {
               const afterUserIndex = messages.slice(0, idx).filter((m) => m.role === 'user').length - 1;
               const isLastAssistant = idx === lastAssistantIdx;
-              const regenDisabled = !conversationId || loading || streaming;
+              const regenDisabled = !conversationId || loading || streaming || conversationFetchLoading;
               const onRegenerateForThis = afterUserIndex >= 0 ? () => handleRegenerate(afterUserIndex) : undefined;
               const canRegenerate = afterUserIndex >= 0;
               let lastTextBlockIdx = -1;
@@ -1166,7 +1273,7 @@ export default function Chat() {
             }
             return null;
           })}
-          {streaming ? (
+          {!conversationFetchLoading && streaming ? (
             <div className="assistant-bubble-wrap">
               <div className="bubble assistant-bubble">
                 <span className="bubble-role">Flops ({streamStatusLabel})</span>
@@ -1199,14 +1306,14 @@ export default function Chat() {
             onChange={(e) => setInput(e.target.value)}
             onKeyPress={handleKeyPress}
             placeholder="输入消息..."
-            disabled={loading || streaming}
+            disabled={loading || streaming || conversationFetchLoading}
             rows={1}
             style={{ resize: 'none' }}
           />
           <button
             className="send-button"
             onClick={sendMessage}
-            disabled={!input.trim() || loading || streaming}
+            disabled={!input.trim() || loading || streaming || conversationFetchLoading}
           >
             {loading || streaming ? '发送中...' : '发送'}
           </button>

@@ -3292,6 +3292,10 @@ _chat_v2_runs: Dict[Tuple[str, str, str], _ChatV2Run] = {}
 _chat_v2_latest_run: Dict[Tuple[str, str], str] = {}
 _chat_v2_lock = asyncio.Lock()
 
+# user_id -> subscriber queues（对话列表「进行中」等即时状态，进程内推送；多副本需日后接 Redis pubsub）
+_inbox_sse_subscribers: Dict[str, Set[asyncio.Queue]] = {}
+_inbox_sse_lock = asyncio.Lock()
+
 
 async def _chat_v2_cleanup_locked(user_id: str, conversation_id: str) -> None:
     """清理该会话的旧 run，避免 buffer 无限增长。需在 _chat_v2_lock 内调用。"""
@@ -3386,9 +3390,100 @@ async def _chat_v2_clear_redis_active_run(
         if str(conv.get("active_chat_v2_run_id") or "").strip() == str(run_id).strip():
             conv.pop("active_chat_v2_run_id", None)
             conv.pop("active_chat_v2_run_started_at", None)
+            # 本轮 v2 已结束：标记「有未读完成」，打开会话（GET）后清除
+            conv["chat_v2_unread"] = True
             redis_client_user.set(rkey, json.dumps(conv))
+            await _inbox_sse_notify_conversation_run(user_id, conversation_id, False)
+            await _inbox_sse_notify_conversation_unread(user_id, conversation_id, True)
     except Exception:
         pass
+
+
+async def _inbox_sse_register(user_id: str) -> asyncio.Queue:
+    q: asyncio.Queue = asyncio.Queue()
+    async with _inbox_sse_lock:
+        _inbox_sse_subscribers.setdefault(user_id, set()).add(q)
+    return q
+
+
+async def _inbox_sse_unregister(user_id: str, q: asyncio.Queue) -> None:
+    async with _inbox_sse_lock:
+        subs = _inbox_sse_subscribers.get(user_id)
+        if not subs:
+            return
+        subs.discard(q)
+        if not subs:
+            del _inbox_sse_subscribers[user_id]
+
+
+async def _inbox_sse_broadcast_line(user_id: str, line: str) -> None:
+    async with _inbox_sse_lock:
+        targets = list(_inbox_sse_subscribers.get(user_id, ()))
+    for q in targets:
+        try:
+            q.put_nowait(line)
+        except Exception:
+            pass
+
+
+async def _inbox_sse_notify_conversation_run(user_id: str, conversation_id: str, running: bool) -> None:
+    payload = {"type": "conversation_run", "conversation_id": conversation_id, "running": running}
+    line = f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+    await _inbox_sse_broadcast_line(user_id, line)
+
+
+async def _inbox_sse_notify_conversation_unread(user_id: str, conversation_id: str, unread: bool) -> None:
+    payload = {"type": "conversation_unread", "conversation_id": conversation_id, "unread": unread}
+    line = f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+    await _inbox_sse_broadcast_line(user_id, line)
+
+
+def _inbox_running_snapshot_for_user(user_id: str) -> Dict[str, bool]:
+    """Redis 中标记了 active_chat_v2_run_id 的对话 -> True（与列表 chat_v2_running 一致）。"""
+    out: Dict[str, bool] = {}
+    if not redis_client_user:
+        return out
+    conversations_key = f"conversations:{user_id}"
+    try:
+        conversation_ids = redis_client_user.smembers(conversations_key)
+    except Exception:
+        return out
+    for raw_id in conversation_ids or []:
+        conv_id = raw_id.decode("utf-8") if isinstance(raw_id, bytes) else str(raw_id)
+        key = f"conversation:{user_id}:{conv_id}"
+        if not redis_client_user.exists(key):
+            continue
+        try:
+            conv_data = json.loads(redis_client_user.get(key))
+            if str(conv_data.get("active_chat_v2_run_id") or "").strip():
+                out[conv_id] = True
+        except Exception:
+            continue
+    return out
+
+
+def _inbox_unread_snapshot_for_user(user_id: str) -> Dict[str, bool]:
+    """Redis 中 chat_v2_unread 为真的对话（与列表 chat_v2_unread 一致）。"""
+    out: Dict[str, bool] = {}
+    if not redis_client_user:
+        return out
+    conversations_key = f"conversations:{user_id}"
+    try:
+        conversation_ids = redis_client_user.smembers(conversations_key)
+    except Exception:
+        return out
+    for raw_id in conversation_ids or []:
+        conv_id = raw_id.decode("utf-8") if isinstance(raw_id, bytes) else str(raw_id)
+        key = f"conversation:{user_id}:{conv_id}"
+        if not redis_client_user.exists(key):
+            continue
+        try:
+            conv_data = json.loads(redis_client_user.get(key))
+            if conv_data.get("chat_v2_unread"):
+                out[conv_id] = True
+        except Exception:
+            continue
+    return out
 
 
 @app.websocket("/api/ws/executor")
@@ -3646,11 +3741,50 @@ async def get_conversations(user_id: str = Depends(get_current_user_id)):
                 "message_count": len(conv_data.get("messages", [])),
                 "bound_device_id": conv_data.get("bound_device_id"),
                 "active_device_id": conv_data.get("active_device_id"),
+                # 可选：chat_v2 是否有进行中的 run（旧版客户端可忽略）
+                "chat_v2_running": bool(str(conv_data.get("active_chat_v2_run_id") or "").strip()),
+                # 可选：chat_v2 刚结束一轮后未打开会话读过（旧版可忽略）
+                "chat_v2_unread": bool(conv_data.get("chat_v2_unread")),
             })
     
     # 按更新时间倒序排序
     conversations.sort(key=lambda x: x["updated_at"], reverse=True)
     return conversations
+
+
+@app.get("/api/conversations/inbox/stream")
+async def conversations_inbox_stream(user_id: str = Depends(get_current_user_id)):
+    """侧栏对话列表用 SSE：推送 chat_v2 会话级 running 状态，连接先发 inbox_snapshot。需 Authorization: Bearer。
+
+    使用 GET + 标准 SSE，前端可用 fetch + ReadableStream 携带 Bearer（EventSource 无法自定义头）。
+    未连接本条流的客户端仍可仅用 GET /api/conversations 的 chat_v2_running 字段（轮询/事件刷新）。"""
+    async def event_stream():
+        snap_run = _inbox_running_snapshot_for_user(user_id)
+        snap_unread = _inbox_unread_snapshot_for_user(user_id)
+        yield f"data: {json.dumps({'type': 'inbox_snapshot', 'running': snap_run, 'unread': snap_unread}, ensure_ascii=False)}\n\n"
+        q = await _inbox_sse_register(user_id)
+        try:
+            while True:
+                try:
+                    line = await asyncio.wait_for(q.get(), timeout=25.0)
+                    yield line
+                except asyncio.TimeoutError:
+                    yield ": keepalive\n\n"
+        finally:
+            await _inbox_sse_unregister(user_id, q)
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+            "Content-Type": "text/event-stream",
+            "Transfer-Encoding": "chunked",
+        },
+    )
+
 
 @app.get("/api/conversations/{conversation_id}")
 async def get_conversation(conversation_id: str, user_id: str = Depends(get_current_user_id)):
@@ -3660,7 +3794,15 @@ async def get_conversation(conversation_id: str, user_id: str = Depends(get_curr
         raise HTTPException(status_code=404, detail="Conversation not found")
     
     conversation = json.loads(redis_client_user.get(key))
+    dirty = False
+    if "chat_v2_unread" in conversation:
+        conversation.pop("chat_v2_unread", None)
+        dirty = True
+        await _inbox_sse_notify_conversation_unread(user_id, conversation_id, False)
     if await _chat_v2_sanitize_conversation_payload(conversation, user_id, conversation_id):
+        await _inbox_sse_notify_conversation_run(user_id, conversation_id, False)
+        dirty = True
+    if dirty:
         redis_client_user.set(key, json.dumps(conversation))
     return conversation
 
@@ -3844,6 +3986,7 @@ async def chat_stream(
                             conv_stale.pop("active_chat_v2_run_id", None)
                             conv_stale.pop("active_chat_v2_run_started_at", None)
                             redis_client_user.set(key, json.dumps(conv_stale))
+                            await _inbox_sse_notify_conversation_run(user_id, conversation_id, False)
                     except Exception:
                         pass
                 raise HTTPException(status_code=404, detail="chat_v2 run not found")
@@ -4929,9 +5072,13 @@ async def chat_stream(
 
             try:
                 conv_now = json.loads(redis_client_user.get(key))
+                had_unread = bool(conv_now.pop("chat_v2_unread", None))
                 conv_now["active_chat_v2_run_id"] = run_id
                 conv_now["active_chat_v2_run_started_at"] = datetime.now().isoformat()
                 redis_client_user.set(key, json.dumps(conv_now))
+                await _inbox_sse_notify_conversation_run(user_id, conversation_id, True)
+                if had_unread:
+                    await _inbox_sse_notify_conversation_unread(user_id, conversation_id, False)
             except Exception:
                 pass
 
