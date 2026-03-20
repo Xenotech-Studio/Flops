@@ -159,12 +159,15 @@ async def multi_web_search_handler(
             )
             t_tn1 = time.perf_counter()
             print("[搜索耗时] 6.top_n筛选: %.2f s" % (t_tn1 - t_tn0), file=sys.stderr)
-        return {
+        out = {
             "success": True,
             "results": results,
             "search_mode_used": SEARCH_MODE_TENCENT_API,
             **({"web_read_model": summarizer_model_id} if summarizer_model_id else {}),
         }
+        if "results_by_query" in result:
+            out["results_by_query"] = result["results_by_query"]
+        return out
 
     if mode in _SERPAPI_MODE_ENGINE:
         serpapi_engine = _SERPAPI_MODE_ENGINE[mode]
@@ -199,12 +202,15 @@ async def multi_web_search_handler(
             )
             t_tn1 = time.perf_counter()
             print("[搜索耗时] 6.top_n筛选: %.2f s" % (t_tn1 - t_tn0), file=sys.stderr)
-        return {
+        out = {
             "success": True,
             "results": results,
             "search_mode_used": mode,
             **({"web_read_model": summarizer_model_id} if summarizer_model_id else {}),
         }
+        if "results_by_query" in result:
+            out["results_by_query"] = result["results_by_query"]
+        return out
 
     return {
         "success": False,

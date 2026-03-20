@@ -81,6 +81,7 @@ def tencent_web_search(
 
     all_results: list[dict[str, Any]] = []
     seen_urls: set[str] = set()
+    results_by_query: dict[str, list[dict[str, Any]]] = {}
 
     for query in q_list:
         req = models.SearchProRequest()
@@ -89,8 +90,10 @@ def tencent_web_search(
             resp = client.SearchPro(req)
         except TencentCloudSDKException as e:
             logger.warning("腾讯云 SearchPro 请求失败 query=%s: %s", query[:50], e)
+            results_by_query[query] = []
             continue
         if not getattr(resp, "Pages", None):
+            results_by_query[query] = []
             continue
         query_items: list[dict[str, Any]] = []
         for item in resp.Pages:
@@ -108,6 +111,9 @@ def tencent_web_search(
             score = float(obj.get("score", 0)) if obj.get("score") is not None else 0.0
             query_items.append({"title": title, "url": url, "desc": _truncate_desc_at_break(passage), "_score": score})
         query_items.sort(key=lambda x: x.get("_score", 0), reverse=True)
+        # 该 query 的直接结果（前 results_per_query 条，供前端按 query 展开；不提供给 Agent）
+        direct = [{"title": r["title"], "url": r["url"], "desc": r["desc"]} for r in query_items[:results_per_query]]
+        results_by_query[query] = direct
         taken = 0
         for r in query_items:
             if taken >= results_per_query:
@@ -120,4 +126,4 @@ def tencent_web_search(
             taken += 1
 
     results = [{"title": r["title"], "url": r["url"], "desc": r["desc"]} for r in all_results]
-    return {"success": True, "results": results}
+    return {"success": True, "results": results, "results_by_query": results_by_query}
