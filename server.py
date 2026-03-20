@@ -15,7 +15,7 @@ import re
 import inspect
 
 import httpx
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from types import SimpleNamespace
 from pathlib import Path
 from user_system import register_user_apis, file_to_url, create_get_current_user_id_dependency, check_access_token, get_user_id_from_token
@@ -3235,6 +3235,162 @@ _executor_pending_tasks: Dict[str, asyncio.Queue] = {}
 _executor_ws_lock = asyncio.Lock()
 
 
+# -------------------- Chat v2: detached run + buffer + subscribers --------------------
+class _ChatV2Run:
+    def __init__(self, user_id: str, conversation_id: str, run_id: str):
+        self.user_id = user_id
+        self.conversation_id = conversation_id
+        self.run_id = run_id
+        self.buffer: List[str] = []
+        self.subscribers: Set[asyncio.Queue] = set()
+        self.done = False
+        self.created_at = time.time()
+        self.finished_at: Optional[float] = None
+        self.worker_task: Optional[asyncio.Task] = None
+        self.lock = asyncio.Lock()
+
+    async def append(self, chunk: str) -> None:
+        async with self.lock:
+            self.buffer.append(chunk)
+            subscribers = list(self.subscribers)
+        for q in subscribers:
+            try:
+                q.put_nowait(chunk)
+            except Exception:
+                pass
+
+    async def finish(self) -> None:
+        async with self.lock:
+            self.done = True
+            self.finished_at = time.time()
+            subscribers = list(self.subscribers)
+        for q in subscribers:
+            try:
+                q.put_nowait(None)
+            except Exception:
+                pass
+
+    async def add_subscriber(self, q: asyncio.Queue) -> None:
+        async with self.lock:
+            self.subscribers.add(q)
+
+    async def remove_subscriber(self, q: asyncio.Queue) -> None:
+        async with self.lock:
+            self.subscribers.discard(q)
+
+    async def snapshot(self, replay_from: int = 0) -> Tuple[List[str], bool]:
+        async with self.lock:
+            idx = max(0, int(replay_from or 0))
+            return list(self.buffer[idx:]), self.done
+
+    async def is_active(self) -> bool:
+        async with self.lock:
+            return not self.done
+
+
+_chat_v2_runs: Dict[Tuple[str, str, str], _ChatV2Run] = {}
+_chat_v2_latest_run: Dict[Tuple[str, str], str] = {}
+_chat_v2_lock = asyncio.Lock()
+
+
+async def _chat_v2_cleanup_locked(user_id: str, conversation_id: str) -> None:
+    """清理该会话的旧 run，避免 buffer 无限增长。需在 _chat_v2_lock 内调用。"""
+    conv_key = (user_id, conversation_id)
+    now = time.time()
+    stale_keys: List[Tuple[str, str, str]] = []
+    finished_keys: List[Tuple[str, str, str]] = []
+    for k, run in _chat_v2_runs.items():
+        if k[0] != user_id or k[1] != conversation_id:
+            continue
+        if run.done and run.finished_at and (now - run.finished_at) > 1800:
+            stale_keys.append(k)
+            continue
+        if run.done:
+            finished_keys.append(k)
+    for k in stale_keys:
+        _chat_v2_runs.pop(k, None)
+    if len(finished_keys) > 3:
+        finished_keys.sort(key=lambda key: _chat_v2_runs[key].finished_at or 0.0, reverse=True)
+        for k in finished_keys[3:]:
+            _chat_v2_runs.pop(k, None)
+    latest = _chat_v2_latest_run.get(conv_key)
+    if latest:
+        rk = (user_id, conversation_id, latest)
+        if rk not in _chat_v2_runs:
+            _chat_v2_latest_run.pop(conv_key, None)
+
+
+async def _chat_v2_get_run(user_id: str, conversation_id: str, run_id: str) -> Optional[_ChatV2Run]:
+    async with _chat_v2_lock:
+        if run_id:
+            return _chat_v2_runs.get((user_id, conversation_id, run_id))
+        latest = _chat_v2_latest_run.get((user_id, conversation_id))
+        if not latest:
+            return None
+        return _chat_v2_runs.get((user_id, conversation_id, latest))
+
+
+async def _chat_v2_subscribe_stream(run: _ChatV2Run, replay_from: int = 0):
+    replay, done = await run.snapshot(replay_from=replay_from)
+    for chunk in replay:
+        yield chunk
+    if done:
+        return
+    q: asyncio.Queue = asyncio.Queue()
+    await run.add_subscriber(q)
+    try:
+        while True:
+            item = await q.get()
+            if item is None:
+                break
+            yield item
+    finally:
+        await run.remove_subscriber(q)
+
+
+async def _chat_v2_sanitize_conversation_payload(
+    conversation: Dict[str, Any],
+    user_id: str,
+    conversation_id: str,
+) -> bool:
+    """若 active_chat_v2_run_id 指向的 run 已结束或进程内不存在，从 payload 中移除该字段。返回是否修改。"""
+    rid = str(conversation.get("active_chat_v2_run_id") or "").strip()
+    if not rid:
+        return False
+    async with _chat_v2_lock:
+        run = _chat_v2_runs.get((user_id, conversation_id, rid))
+    if run is None:
+        conversation.pop("active_chat_v2_run_id", None)
+        conversation.pop("active_chat_v2_run_started_at", None)
+        return True
+    if not await run.is_active():
+        conversation.pop("active_chat_v2_run_id", None)
+        conversation.pop("active_chat_v2_run_started_at", None)
+        return True
+    return False
+
+
+async def _chat_v2_clear_redis_active_run(
+    user_id: str,
+    conversation_id: str,
+    run_id: str,
+) -> None:
+    """worker 结束时清除会话上记录的进行中 v2 run（幂等）。"""
+    if not redis_client_user:
+        return
+    rkey = f"conversation:{user_id}:{conversation_id}"
+    if not redis_client_user.exists(rkey):
+        return
+    try:
+        conv = json.loads(redis_client_user.get(rkey))
+        if str(conv.get("active_chat_v2_run_id") or "").strip() == str(run_id).strip():
+            conv.pop("active_chat_v2_run_id", None)
+            conv.pop("active_chat_v2_run_started_at", None)
+            redis_client_user.set(rkey, json.dumps(conv))
+    except Exception:
+        pass
+
+
 @app.websocket("/api/ws/executor")
 async def ws_executor(websocket: WebSocket):
     """本地执行器 WebSocket 长连接：首条消息 auth，之后接收 run_tool、回复 stream_chunk + result。"""
@@ -3504,6 +3660,8 @@ async def get_conversation(conversation_id: str, user_id: str = Depends(get_curr
         raise HTTPException(status_code=404, detail="Conversation not found")
     
     conversation = json.loads(redis_client_user.get(key))
+    if await _chat_v2_sanitize_conversation_payload(conversation, user_id, conversation_id):
+        redis_client_user.set(key, json.dumps(conversation))
     return conversation
 
 
@@ -3632,6 +3790,7 @@ def _replay_opened_tool_packages_from_messages(messages: List[dict]) -> List[str
 
 
 @app.post("/api/conversations/{conversation_id}/chat")
+@app.post("/api/conversations/{conversation_id}/chat_v2")
 async def chat_stream(
     conversation_id: str,
     request: dict,
@@ -3656,11 +3815,50 @@ async def chat_stream(
     try:
         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} ========== 收到聊天请求 ==========")
         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 用户ID: {user_id}, 对话ID: {conversation_id}")
-        
+
+        is_chat_v2 = str(http_request.url.path or "").endswith("/chat_v2")
         message = request.get("message", "").strip()
         regenerate = request.get("regenerate") is True
         request_device_id = (request.get("device_id") or "").strip()
         active_device_id = request_device_id or (x_flops_device_id or "").strip()
+        subscribe_only = bool(request.get("subscribe_only"))
+        run_id_from_client = str(request.get("run_id") or "").strip()
+        replay_from = request.get("replay_from")
+        try:
+            replay_from = int(replay_from) if replay_from is not None else 0
+        except (TypeError, ValueError):
+            replay_from = 0
+
+        key = f"conversation:{user_id}:{conversation_id}"
+        if not redis_client_user.exists(key):
+            logger.error(f"[{request_id}] {get_time_offset(request_start_time)} 对话不存在: {conversation_id}")
+            raise HTTPException(status_code=404, detail="Conversation not found")
+
+        if is_chat_v2 and (subscribe_only or (not message and not regenerate)):
+            run = await _chat_v2_get_run(user_id, conversation_id, run_id_from_client)
+            if run is None:
+                if run_id_from_client:
+                    try:
+                        conv_stale = json.loads(redis_client_user.get(key))
+                        if str(conv_stale.get("active_chat_v2_run_id") or "").strip() == run_id_from_client:
+                            conv_stale.pop("active_chat_v2_run_id", None)
+                            conv_stale.pop("active_chat_v2_run_started_at", None)
+                            redis_client_user.set(key, json.dumps(conv_stale))
+                    except Exception:
+                        pass
+                raise HTTPException(status_code=404, detail="chat_v2 run not found")
+            return StreamingResponse(
+                _chat_v2_subscribe_stream(run, replay_from=max(0, replay_from)),
+                media_type="text/event-stream",
+                headers={
+                    "Cache-Control": "no-cache, no-transform",
+                    "Connection": "keep-alive",
+                    "X-Accel-Buffering": "no",
+                    "Content-Type": "text/event-stream",
+                    "Transfer-Encoding": "chunked",
+                },
+            )
+
         if not regenerate and not message:
             logger.warning(f"[{request_id}] {get_time_offset(request_start_time)} 消息为空，返回400错误")
             raise HTTPException(status_code=400, detail="Message is required")
@@ -3669,12 +3867,6 @@ async def chat_stream(
             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 用户消息: {message[:100]}{'...' if len(message) > 100 else ''}")
             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} [用户消息全文]\n{message}")
         
-        # 获取对话
-        key = f"conversation:{user_id}:{conversation_id}"
-        if not redis_client_user.exists(key):
-            logger.error(f"[{request_id}] {get_time_offset(request_start_time)} 对话不存在: {conversation_id}")
-            raise HTTPException(status_code=404, detail="Conversation not found")
-        
         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 从Redis加载对话数据")
         conversation = json.loads(redis_client_user.get(key))
         # Flops 与 FlowDoc 用户系统互通：用当前请求的 Flops 登录凭证作为 FlowDoc 认证，供本流内工具调用使用
@@ -3682,6 +3874,10 @@ async def chat_stream(
         if flops_auth:
             conversation["flowdoc_auth_header"] = flops_auth
             redis_client_user.set(key, json.dumps(conversation))
+        if is_chat_v2:
+            existing_run = await _chat_v2_get_run(user_id, conversation_id, run_id_from_client)
+            if existing_run is not None and await existing_run.is_active():
+                raise HTTPException(status_code=409, detail="A chat_v2 run is already active for this conversation")
         cancel_key = get_conversation_cancel_key(user_id, conversation_id)
         # 新一轮请求开始时清理旧取消标记
         redis_client_user.delete(cancel_key)
@@ -4723,6 +4919,51 @@ async def chat_stream(
                     else:
                         os.environ[_k] = _v
         
+        if is_chat_v2:
+            run_id = uuid.uuid4().hex
+            run = _ChatV2Run(user_id=user_id, conversation_id=conversation_id, run_id=run_id)
+            async with _chat_v2_lock:
+                _chat_v2_runs[(user_id, conversation_id, run_id)] = run
+                _chat_v2_latest_run[(user_id, conversation_id)] = run_id
+                await _chat_v2_cleanup_locked(user_id, conversation_id)
+
+            try:
+                conv_now = json.loads(redis_client_user.get(key))
+                conv_now["active_chat_v2_run_id"] = run_id
+                conv_now["active_chat_v2_run_started_at"] = datetime.now().isoformat()
+                redis_client_user.set(key, json.dumps(conv_now))
+            except Exception:
+                pass
+
+            # 给前端一个可重连的 run_id；旧前端会忽略未知事件类型。
+            await run.append(
+                f"data: {json.dumps({'type': 'v2_run', 'run_id': run_id, 'done': False})}\n\n"
+            )
+
+            async def _v2_worker() -> None:
+                try:
+                    async for chunk in generate_response():
+                        await run.append(chunk)
+                except Exception as exc:
+                    fallback = f"data: {json.dumps({'content': '', 'error': str(exc), 'done': True})}\n\n"
+                    await run.append(fallback)
+                finally:
+                    await run.finish()
+                    await _chat_v2_clear_redis_active_run(user_id, conversation_id, run_id)
+
+            run.worker_task = asyncio.create_task(_v2_worker())
+            return StreamingResponse(
+                _chat_v2_subscribe_stream(run, replay_from=max(0, replay_from)),
+                media_type="text/event-stream",
+                headers={
+                    "Cache-Control": "no-cache, no-transform",
+                    "Connection": "keep-alive",
+                    "X-Accel-Buffering": "no",  # 禁用 nginx 缓冲
+                    "Content-Type": "text/event-stream",
+                    "Transfer-Encoding": "chunked",
+                },
+            )
+
         return StreamingResponse(
             generate_response(),
             media_type="text/event-stream",

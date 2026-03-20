@@ -8,6 +8,8 @@
 - **Content-Type**：`text/event-stream`
 - **每条推送**：一行 `data: <JSON>`，以 `\n\n` 结尾。JSON 为 UTF-8 编码。
 
+**FlopsWeb** 默认使用 **`/api/conversations/{id}/chat_v2`**：agent 循环在后台与 HTTP 连接解耦，支持多订阅与刷新后恢复；核心机制见 [chat-v2-streaming.md](./chat-v2-streaming.md)。兼容路径 **`/chat`** 仍在一次 HTTP 响应内直接跑生成器（桌面端等未升级的客户端可继续使用）。
+
 ## 通用字段约定
 
 - **`type`**：事件类型（见下表）。无 `type` 的为「文本内容块」。
