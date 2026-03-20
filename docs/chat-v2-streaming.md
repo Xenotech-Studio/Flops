@@ -91,6 +91,16 @@
 3. **整页刷新**：
    - `GET` 对话若含 `active_chat_v2_run_id`，先将消息列表 **截断到最后一条 user 之后**，避免 Redis 中半截 assistant/tool 与 buffer 全量回放 **叠成两行**。
    - 再自动 **`subscribe_only`，`replay_from: 0`**，回放完整 run 再续播。
+4. **侧栏列表**：见下一节。
+
+---
+
+## 侧栏：对话列表与「进行中」同步
+
+- **`GET /api/conversations`**：列表项可选字段 **`chat_v2_running`**、**`chat_v2_unread`**（bool）。前者表示是否仍有进行中的 v2 run；后者表示 **本轮 v2 已结束** 但 **任意客户端尚未通过 `GET /api/conversations/{id}` 打开过该会话**（侧栏用对勾代替原 loading 位）。旧客户端可忽略。
+- **Redis**：会话对象上的 **`chat_v2_unread`** 在 v2 worker **`finally`** 与清除 `active_chat_v2_run_id` 时一并写入 `true`；**`GET /api/conversations/{id}`** 进入时若存在则 **移除并写回**，并 SSE 通知 **`conversation_unread`: false**。新开一轮 v2（写入新 `active_chat_v2_run_id`）时会 **去掉** 该标记并在曾有过 unread 时推送 **`unread`: false**。
+- **`GET /api/conversations/inbox/stream`**：首帧 **`type: "inbox_snapshot"`** 含 **`running`** 与 **`unread`**（各为 `conversation_id -> true` 的映射，通常仅有进行中的会话出现在 `running`、仅有未打开过的会话出现在 `unread`）；之后有 **`conversation_run`**、**`conversation_unread`** 事件（均含 **`conversation_id`**；后者另有 **`unread`** bool）。认证与传输方式同前。
+- **进程内广播**：与 v2 run buffer 相同；多 API 副本时各副本只推送连到本机的侧栏客户端，**权威状态仍以 Redis + 列表字段为准**。
 
 ---
 

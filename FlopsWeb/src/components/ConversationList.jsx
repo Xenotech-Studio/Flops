@@ -10,6 +10,10 @@ export default function ConversationList({ onNewChat }) {
   const { conversationId } = useParams();
   const { token, getAuthHeaders } = useAuthContext();
   const [conversations, setConversations] = useState([]);
+  /** 侧栏「进行中」：来自 GET /conversations 的 chat_v2_running + /conversations/inbox/stream SSE */
+  const [chatV2RunningByConv, setChatV2RunningByConv] = useState({});
+  /** chat_v2 刚结束未打开：列表对勾（打开会话 GET 后清除） */
+  const [chatV2UnreadByConv, setChatV2UnreadByConv] = useState({});
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
@@ -29,6 +33,77 @@ export default function ConversationList({ onNewChat }) {
     };
   }, [token]);
 
+  // SSE 收件箱状态（Bearer 需 fetch+ReadableStream，不能用 EventSource）
+  useEffect(() => {
+    if (!token) return undefined;
+    const ac = new AbortController();
+    const readLoop = async () => {
+      try {
+        const res = await fetch(`${API_BASE}/conversations/inbox/stream`, {
+          headers: getAuthHeaders(),
+          signal: ac.signal,
+        });
+        if (!res.ok || !res.body) return;
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          let sep;
+          while ((sep = buffer.indexOf('\n\n')) !== -1) {
+            const frame = buffer.slice(0, sep);
+            buffer = buffer.slice(sep + 2);
+            const dataLine = frame.split('\n').find((l) => l.startsWith('data:'));
+            if (!dataLine) continue;
+            const raw = dataLine.slice(5).trim();
+            if (!raw) continue;
+            try {
+              const msg = JSON.parse(raw);
+              if (msg.type === 'inbox_snapshot' && msg.running && typeof msg.running === 'object') {
+                setChatV2RunningByConv(
+                  Object.fromEntries(Object.entries(msg.running).filter(([, v]) => v === true))
+                );
+              }
+              if (msg.type === 'inbox_snapshot' && Object.prototype.hasOwnProperty.call(msg, 'unread') && msg.unread && typeof msg.unread === 'object') {
+                setChatV2UnreadByConv(
+                  Object.fromEntries(Object.entries(msg.unread).filter(([, v]) => v === true))
+                );
+              }
+              if (msg.type === 'conversation_run' && msg.conversation_id != null) {
+                const id = String(msg.conversation_id);
+                setChatV2RunningByConv((prev) => {
+                  const next = { ...prev };
+                  if (msg.running) next[id] = true;
+                  else delete next[id];
+                  return next;
+                });
+              } else if (msg.type === 'conversation_unread' && msg.conversation_id != null) {
+                const id = String(msg.conversation_id);
+                setChatV2UnreadByConv((prev) => {
+                  const next = { ...prev };
+                  if (msg.unread) next[id] = true;
+                  else delete next[id];
+                  return next;
+                });
+              }
+            } catch {
+              /* ignore bad JSON */
+            }
+          }
+        }
+      } catch (e) {
+        if (e?.name !== 'AbortError') {
+          console.warn('inbox stream:', e);
+        }
+      }
+    };
+    readLoop();
+    return () => ac.abort();
+    // 仅用 token：getAuthHeaders 在 Provider 里每 render 新建，放入 deps 会导致反复断连
+  }, [token]);
+
   const loadConversations = async () => {
     try {
       setLoading(true);
@@ -38,6 +113,27 @@ export default function ConversationList({ onNewChat }) {
       if (response.ok) {
         const data = await response.json();
         setConversations(data);
+        setChatV2RunningByConv((prev) => {
+          const next = { ...prev };
+          data.forEach((c) => {
+            // 旧版 API 无 chat_v2_running 字段时不要清空（仍可由 SSE 维护）
+            if (Object.prototype.hasOwnProperty.call(c, 'chat_v2_running')) {
+              if (c.chat_v2_running) next[c.id] = true;
+              else delete next[c.id];
+            }
+          });
+          return next;
+        });
+        setChatV2UnreadByConv((prev) => {
+          const next = { ...prev };
+          data.forEach((c) => {
+            if (Object.prototype.hasOwnProperty.call(c, 'chat_v2_unread')) {
+              if (c.chat_v2_unread) next[c.id] = true;
+              else delete next[c.id];
+            }
+          });
+          return next;
+        });
       }
     } catch (error) {
       console.error('加载对话列表失败:', error);
@@ -61,6 +157,16 @@ export default function ConversationList({ onNewChat }) {
       });
       if (response.ok) {
         setConversations((prev) => prev.filter((c) => c.id !== id));
+        setChatV2RunningByConv((prev) => {
+          const next = { ...prev };
+          delete next[id];
+          return next;
+        });
+        setChatV2UnreadByConv((prev) => {
+          const next = { ...prev };
+          delete next[id];
+          return next;
+        });
         if (conversationId === id) {
           navigate('/');
         }
@@ -89,7 +195,16 @@ export default function ConversationList({ onNewChat }) {
               className={`conversation-item ${conversationId === conv.id ? 'active' : ''}`}
               onClick={() => handleConversationClick(conv.id)}
             >
-              <div className="conversation-title">{conv.title || '新对话'}</div>
+              <div className="conversation-item-title-row">
+                <div className="conversation-title">{conv.title || '新对话'}</div>
+                {chatV2RunningByConv[conv.id] ? (
+                  <span className="inbox-run-spinner" title="生成中" aria-label="生成中" />
+                ) : chatV2UnreadByConv[conv.id] ? (
+                  <span className="inbox-unread-check" title="新回复" aria-label="新回复">
+                    ✓
+                  </span>
+                ) : null}
+              </div>
               <div className="conversation-meta">
                 {new Date(conv.updated_at).toLocaleString('zh-CN', {
                   month: 'short',
