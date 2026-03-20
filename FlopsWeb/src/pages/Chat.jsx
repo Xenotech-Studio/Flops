@@ -1,4 +1,4 @@
-import { useState, useEffect, useLayoutEffect, useRef, useMemo } from 'react';
+import { useState, useEffect, useLayoutEffect, useRef, useMemo, useCallback } from 'react';
 import { flushSync } from 'react-dom';
 import { useParams, useNavigate } from 'react-router-dom';
 import { useAuthContext } from '../userSystem/app/index.js';
@@ -82,7 +82,12 @@ export default function Chat() {
   const [toolCardViewMode, setToolCardViewMode] = useState({});
   const messagesEndRef = useRef(null);
 
-  const setToolCardMode = (k, m) => setToolCardViewMode((prev) => ({ ...prev, [k]: m }));
+  const setToolCardMode = useCallback((k, m) => {
+    setToolCardViewMode((prev) => {
+      if (prev[k] === m) return prev;
+      return { ...prev, [k]: m };
+    });
+  }, []);
 
   useEffect(() => {
     if (!token) {
