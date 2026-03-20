@@ -3847,8 +3847,8 @@ async def chat_stream(
                 def buildLLMMessagesWithReadPagesDisplayStripped(messages):
                     """
                     仅用于发给 LLM 的 messages 版本：
-                    - 前端展示仍保留原始 tool result（含 page_preview_data_url）
-                    - LLM 上下文里移除 page_preview_data_url，避免上下文爆炸
+                    - 前端展示仍保留原始 tool result（含 page_preview_data_url、results_by_query）
+                    - LLM 上下文里移除：read_pages 的 page_preview_data_url；search_engine 的 results_by_query（各 query 直接结果仅前端展示，对 Agent 隐藏）
                     """
                     # tool_call_id -> tool_name
                     id_to_tool_name = {}
@@ -3880,23 +3880,33 @@ async def chat_stream(
 
                         tool_call_id = m.get("tool_call_id")
                         tool_name = id_to_tool_name.get(str(tool_call_id)) if tool_call_id is not None else None
-                        if tool_name != "read_pages":
-                            out.append(m)
-                            continue
-
                         raw_content = m.get("content")
                         if not isinstance(raw_content, str) or not raw_content.strip():
                             out.append(m)
                             continue
 
-                        try:
-                            parsed = json.loads(raw_content)
-                            sanitized = stripReadPagesDisplayOnlyForLLM(parsed)
-                            mm = dict(m)
-                            mm["content"] = json.dumps(sanitized)
-                            out.append(mm)
-                        except Exception:
-                            out.append(m)
+                        if tool_name == "read_pages":
+                            try:
+                                parsed = json.loads(raw_content)
+                                sanitized = stripReadPagesDisplayOnlyForLLM(parsed)
+                                mm = dict(m)
+                                mm["content"] = json.dumps(sanitized)
+                                out.append(mm)
+                            except Exception:
+                                out.append(m)
+                            continue
+                        if tool_name == "search_engine":
+                            try:
+                                parsed = json.loads(raw_content)
+                                if isinstance(parsed, dict) and "results_by_query" in parsed:
+                                    parsed = {k: v for k, v in parsed.items() if k != "results_by_query"}
+                                mm = dict(m)
+                                mm["content"] = json.dumps(parsed)
+                                out.append(mm)
+                            except Exception:
+                                out.append(m)
+                            continue
+                        out.append(m)
                     return out
 
                 # 工具调用循环（见 README How the system works）

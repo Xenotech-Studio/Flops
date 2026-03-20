@@ -61,6 +61,7 @@ def serpapi_web_search(
     base = "https://serpapi.com/search"
     all_results: list[dict[str, Any]] = []
     seen_urls: set[str] = set()
+    results_by_query: dict[str, list[dict[str, Any]]] = {}
 
     for query in q_list:
         params = {
@@ -75,9 +76,11 @@ def serpapi_web_search(
             data = r.json()
         except httpx.HTTPStatusError as e:
             logger.warning("SerpAPI HTTP 错误 query=%s: %s", query[:50], e)
+            results_by_query[query] = []
             continue
         except Exception as e:
             logger.warning("SerpAPI 请求失败 query=%s: %s", query[:50], e)
+            results_by_query[query] = []
             continue
 
         err = data.get("error")
@@ -85,23 +88,24 @@ def serpapi_web_search(
             return {"success": False, "error": "SerpAPI: %s" % (err if isinstance(err, str) else str(data))}
 
         organic = data.get("organic_results") or []
+        direct: list[dict[str, Any]] = []
         for item in organic:
             if not isinstance(item, dict):
                 continue
             url = (item.get("link") or item.get("url") or "").strip()
-            if not url or url in seen_urls:
+            if not url:
                 continue
-            seen_urls.add(url)
             title = (item.get("title") or "").strip()
             snippet = (item.get("snippet") or item.get("description") or "").strip()
-            all_results.append({
-                "title": title or "(无标题)",
-                "url": url,
-                "desc": _truncate_desc(snippet),
-            })
-            if len(all_results) >= len(q_list) * results_per_query * 2:
+            row = {"title": title or "(无标题)", "url": url, "desc": _truncate_desc(snippet)}
+            direct.append(row)
+            if url not in seen_urls:
+                seen_urls.add(url)
+                all_results.append(row)
+            if len(direct) >= results_per_query:
                 break
+        results_by_query[query] = direct
         if len(all_results) >= len(q_list) * results_per_query * 2:
             break
 
-    return {"success": True, "results": all_results}
+    return {"success": True, "results": all_results, "results_by_query": results_by_query}
