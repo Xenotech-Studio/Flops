@@ -19,6 +19,7 @@ from collections import defaultdict
 from typing import Any
 
 from tools.proxy_config import get_playwright_proxy, get_proxy_url
+from tools.usage_metering import parse_usage_from_chunk_or_response, report_llm_usage, stream_extra_kwargs_for_usage
 
 logger = logging.getLogger(__name__)
 
@@ -601,6 +602,7 @@ def extract_search_results_via_llm(
     return_timing: bool = False,
     api_key: str | None = None,
     model: str | None = None,
+    logical_model_id: str | None = None,
 ) -> list[dict[str, Any]] | tuple[list[dict[str, Any]], float, float]:
     """
     使用 LLM 阅读简化 HTML，抽取与搜索目标相关的搜索引擎结果列表，返回结构化 JSON。
@@ -699,9 +701,11 @@ HTML：
     t_end: float | None = None
 
     _ensure_litellm_proxy()
+    _lid = (logical_model_id or model or "").strip()
     try:
         import litellm
         if return_timing:
+            _stream_ex = stream_extra_kwargs_for_usage(_lid)
             stream = litellm.completion(
                 model=model,
                 messages=[
@@ -711,8 +715,13 @@ HTML：
                 temperature=0,
                 api_key=api_key,
                 stream=True,
+                **_stream_ex,
             )
+            last_u = None
             for chunk in stream:
+                _pu = parse_usage_from_chunk_or_response(chunk)
+                if _pu:
+                    last_u = _pu
                 if t_first is None:
                     t_first = time.perf_counter() - t_start
                 if getattr(chunk, "choices", None) and chunk.choices:
@@ -720,7 +729,10 @@ HTML：
                     if delta and getattr(delta, "content", None):
                         content += delta.content or ""
             t_end = time.perf_counter() - t_start
+            if _lid and last_u:
+                report_llm_usage(_lid, last_u)
         else:
+            _stream_ex = stream_extra_kwargs_for_usage(_lid)
             response = litellm.completion(
                 model=model,
                 messages=[
@@ -729,7 +741,11 @@ HTML：
                 ],
                 temperature=0,
                 api_key=api_key,
+                **_stream_ex,
             )
+            if _lid:
+                _u = parse_usage_from_chunk_or_response(response)
+                report_llm_usage(_lid, _u)
             if getattr(response, "choices", None) and response.choices:
                 content = getattr(response.choices[0].message, "content", None) or ""
     except Exception as e:
@@ -776,6 +792,7 @@ async def _extract_one_topic_streaming_async(
     n_per_topic: int,
     api_key: str,
     model: str,
+    logical_model_id: str | None = None,
 ) -> tuple[int, str, str, list[dict[str, Any]], float, float]:
     """
     单话题异步流式 LLM 抽取：与 extract_search_results_via_llm(list_all=False) 同逻辑，
@@ -825,9 +842,12 @@ HTML：
     content = ""
     t_first: float | None = None
 
+    _lid = (logical_model_id or model or "").strip()
+    last_u = None
     _ensure_litellm_proxy()
     try:
         import litellm
+        _kw = dict(stream_extra_kwargs_for_usage(_lid))
         stream = await litellm.acompletion(
             model=model,
             messages=[
@@ -837,8 +857,12 @@ HTML：
             temperature=0,
             api_key=api_key,
             stream=True,
+            **_kw,
         )
         async for chunk in stream:
+            _pu = parse_usage_from_chunk_or_response(chunk)
+            if _pu:
+                last_u = _pu
             if t_first is None:
                 t_first = time.perf_counter() - t_start
             if getattr(chunk, "choices", None) and chunk.choices:
@@ -848,6 +872,9 @@ HTML：
     except Exception as e:
         logger.warning("多查询单话题 LLM 抽取失败 query_idx=%s: %s", query_idx, e)
         return (query_idx, query, tree, [], 0.0, 0.0)
+
+    if _lid and last_u:
+        report_llm_usage(_lid, last_u)
 
     t_end = time.perf_counter() - t_start
     arr = _parse_first_json_array(content)
@@ -915,6 +942,7 @@ def pick_top_n_results_via_llm(
     *,
     api_key: str | None = None,
     model: str | None = None,
+    logical_model_id: str | None = None,
 ) -> list[dict[str, Any]]:
     """
     从已合并的搜索结果列表中，用 LLM 选出与多查询最相关的 top_n 条。
@@ -951,6 +979,7 @@ def pick_top_n_results_via_llm(
 请选出综合最相关的 {n} 条，只输出编号（逗号分隔），如：1,4,7,2,9"""
 
     _ensure_litellm_proxy()
+    _lid = (logical_model_id or model or "").strip()
     try:
         import litellm
         response = litellm.completion(
@@ -961,10 +990,15 @@ def pick_top_n_results_via_llm(
             ],
             temperature=0,
             api_key=api_key,
+            **stream_extra_kwargs_for_usage(_lid),
         )
     except Exception as e:
         logger.warning("LLM 挑选 top_n 失败: %s，返回前 top_n 条", e)
         return results[:top_n]
+
+    if _lid:
+        _u = parse_usage_from_chunk_or_response(response)
+        report_llm_usage(_lid, _u)
 
     if not getattr(response, "choices", None) or not response.choices:
         return results[:top_n]
@@ -995,6 +1029,7 @@ def pick_top_n_results_via_llm_mask(
     api_key: str | None = None,
     model: str | None = None,
     api_base: str | None = None,
+    logical_model_id: str | None = None,
 ) -> list[dict[str, Any]]:
     """
     从已合并的搜索结果中，用 LLM 输出一个与列表等长的 0/1 串（1=保留该位），
@@ -1037,11 +1072,13 @@ def pick_top_n_results_via_llm_mask(
 请输出一个长度为 {L} 的 0/1 串，恰好包含 {n} 个 1，表示保留哪些条。"""
 
     _ensure_litellm_proxy()
+    _lid = (logical_model_id or model or "").strip()
     try:
         import litellm
         _kw: dict[str, Any] = {"api_key": api_key}
         if api_base and str(api_base).strip():
             _kw["api_base"] = str(api_base).strip()
+        _kw.update(stream_extra_kwargs_for_usage(_lid))
         response = litellm.completion(
             model=model,
             messages=[
@@ -1054,6 +1091,10 @@ def pick_top_n_results_via_llm_mask(
     except Exception as e:
         logger.warning("LLM 挑选 top_n（掩码）失败: %s，返回前 top_n 条", e)
         return results[:n]
+
+    if _lid:
+        _u = parse_usage_from_chunk_or_response(response)
+        report_llm_usage(_lid, _u)
 
     if not getattr(response, "choices", None) or not response.choices:
         return results[:n]
@@ -1310,6 +1351,7 @@ def web_search_multi_queries(
     sorry_wait_timeout_sec: int = _SORRY_PAGE_WAIT_TIMEOUT_SEC,
     api_key: str | None = None,
     model: str | None = None,
+    logical_model_id: str | None = None,
 ) -> dict[str, Any]:
     """
     并行多查询：use_browser=True 时单窗口多标签页 Playwright；use_browser=False 时用 HTTP 抓取（不依赖本地浏览器，适合百度等）。
@@ -1466,7 +1508,9 @@ def web_search_multi_queries(
             _litellm.base_llm_aiohttp_handler = BaseLLMAIOHTTPHandler(client_session=session)
             try:
                 tasks = [
-                    _extract_one_topic_streaming_async(qidx, q, t, engine, n_per_topic, _api_key, _model)
+                    _extract_one_topic_streaming_async(
+                        qidx, q, t, engine, n_per_topic, _api_key, _model, logical_model_id
+                    )
                     for qidx, q, t in topics_with_trees
                 ]
                 out = list(await asyncio.gather(*tasks))
@@ -1557,6 +1601,7 @@ def web_search(
     num_pages: int = 1,
     extract_results: bool = False,
     max_extract_results: int = 10,
+    logical_model_id: str | None = None,
 ) -> dict[str, Any]:
     """
     使用 Playwright 打开指定搜索引擎，将页面压缩后返回。
@@ -1713,7 +1758,11 @@ def web_search(
         # 已是 html 时直接复用，避免再跑一遍 _nodes_to_simple_html
         html_for_extract = tree if output_format == "html" else _nodes_to_simple_html(raw)
         out["results"] = extract_search_results_via_llm(
-            query, html_for_extract, engine=engine, max_results=max_extract_results
+            query,
+            html_for_extract,
+            engine=engine,
+            max_results=max_extract_results,
+            logical_model_id=logical_model_id,
         )
     return out
 

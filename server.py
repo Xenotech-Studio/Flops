@@ -1,4 +1,4 @@
-from fastapi import FastAPI, HTTPException, UploadFile, File, Form, Path, Header, Depends, Request, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, UploadFile, File, Form, Path, Header, Depends, Request, WebSocket, WebSocketDisconnect, Query
 from fastapi.responses import PlainTextResponse, StreamingResponse, JSONResponse
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from fastapi.middleware.cors import CORSMiddleware
@@ -18,7 +18,7 @@ import httpx
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from types import SimpleNamespace
 from pathlib import Path
-from user_system import register_user_apis, file_to_url, create_get_current_user_id_dependency, check_access_token, get_user_id_from_token
+from user_system import register_user_apis, init_user_redis, file_to_url, create_get_current_user_id_dependency, check_access_token, get_user_id_from_token
 try:
     # config.py 被 gitignore，真实管理员列表应只放这里
     from config import ADMIN_USER_IDS as _ADMIN_USER_IDS  # type: ignore
@@ -55,6 +55,15 @@ from tools.auxiliary_litellm import (
     get_litellm_model_and_kwargs as _get_litellm_model_and_kwargs,
     get_provider_from_model as _get_provider_from_model,
 )
+from tools.usage_metering import (
+    ConversationUsageTracker,
+    merge_usage_stats,
+    parse_usage_from_chunk_or_response,
+    reset_conversation_usage_tracker,
+    set_conversation_usage_tracker,
+    stream_extra_kwargs_for_usage,
+)
+from tools.usage_aggregation import accumulate_user_usage_for_request, fetch_user_usage_summary
 from tools.flowdoc.tools import (
     TOOL_DELETE_DOC,
     TOOL_GET_DOC_TREE,
@@ -1492,8 +1501,12 @@ redis_client = Redis(
 # 由 user_system 在 startup 时初始化，这里先设为 None
 redis_client_user = None
 
-# 注册用户系统 API（会在 startup 时初始化 app.state.redis_user）
-register_user_apis(app)
+# 注意：register_user_apis(app, register_redis_init=False) 必须在文件末尾调用（见文末）。
+# 其中含 GET /api/user/{user_id}，若先于本文件内更具体的 /api/user/usage-summary、
+# /api/user/layout-preferences 等注册，会错误匹配 user_id="usage-summary" 并返回 404。
+# init_user_redis 须在本段 startup_event 之前注册，否则 startup_event 读不到 app.state.redis_user。
+
+init_user_redis(app)
 
 # 在 startup 事件中设置 redis_client_user 和导航工具的 Redis 客户端
 @app.on_event("startup")
@@ -2186,7 +2199,8 @@ def _suggest_conversation_title_sync(
     main_model_id: str,
 ) -> tuple:
     """
-    同步调用：把完整对话历史交给 mini-agent，通过 function call 返回 (need_update: bool, new_title: str|None)。
+    同步调用：把完整对话历史交给 mini-agent，通过 function call 返回
+    (need_update: bool, new_title: str|None, title_usage: dict|None)；title_usage 为本次调用的 token 用量（若供应商返回）。
     使用最后若干条消息、单条内容截断，控制 token。模型按主模型供应商状态选用（openrouter/minimax 等）。
     """
     auxiliary_model = _get_auxiliary_model_id(main_model_id, "title")
@@ -2225,6 +2239,7 @@ def _suggest_conversation_title_sync(
             temperature=0,
             **_lm_kw,
         )
+        title_usage = parse_usage_from_chunk_or_response(response)
         parsed = None
         if hasattr(response, "choices") and response.choices:
             message = response.choices[0].message
@@ -2243,20 +2258,20 @@ def _suggest_conversation_title_sync(
             if parsed is None and getattr(message, "content", None):
                 parsed = _parse_first_json_object(str(message.content))
         if not isinstance(parsed, dict):
-            return (False, None)
+            return (False, None, title_usage)
         need_update = bool(parsed.get("need_update") is True)
         new_title = (parsed.get("new_title") or "").strip()
         if need_update and new_title:
             # 限制长度，避免异常长标题
             new_title = new_title[: 80]
-            return (True, new_title)
-        return (False, None)
+            return (True, new_title, title_usage)
+        return (False, None, title_usage)
     except Exception as e:
         logger.warning(
             f"[{request_id}] {get_time_offset(request_start_time)} 标题 agent 调用失败: {e}",
             exc_info=False,
         )
-        return (False, None)
+        return (False, None, None)
 
 
 def _extract_text_from_message_content(content):
@@ -3167,6 +3182,20 @@ async def get_layout_preferences(user_id: str = Depends(get_current_user_id)):
     return {}
 
 
+@app.get("/api/user/usage-summary")
+async def get_user_usage_summary(
+    user_id: str = Depends(get_current_user_id),
+    days: int = Query(90, ge=1, le=366),
+):
+    """
+    当前用户按 UTC 日历日聚合的用量与预估费用（本地价目表），用于 Web 端统计。
+    数据在每次聊天请求成功结束时由单次 run 用量累加。
+    """
+    if not redis_client_user:
+        raise HTTPException(status_code=503, detail="Redis not ready")
+    return fetch_user_usage_summary(redis_client_user, user_id, days)
+
+
 @app.post("/api/user/layout-preferences")
 async def save_layout_preferences(prefs: dict, user_id: str = Depends(get_current_user_id)):
     """保存当前用户的布局偏好（合并到已有偏好）。"""
@@ -4012,6 +4041,8 @@ async def chat_stream(
         
         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 从Redis加载对话数据")
         conversation = json.loads(redis_client_user.get(key))
+        # 本条请求开始前的累计 token（本请求结束后会与 usage_session 合并写入 usage_stats）
+        usage_stats_at_request_start = conversation.get("usage_stats")
         # Flops 与 FlowDoc 用户系统互通：用当前请求的 Flops 登录凭证作为 FlowDoc 认证，供本流内工具调用使用
         flops_auth = (http_request.headers.get("Authorization") or "").strip()
         if flops_auth:
@@ -4140,10 +4171,14 @@ async def chat_stream(
                     llm_msg = llm_messages[-1]
                     llm_msg["tool_call_id"] = msg["tool_call_id"]
         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 准备发送给LLM的消息数量: {len(llm_messages)}")
+        # 本次用户发送/重新回答对应的单次 run id（与 chat_v2 的 v2_run 一致，并写入 usage_runs）
+        chat_run_id = uuid.uuid4().hex
         
         async def generate_response():
             assistant_message = ""
             model_for_user = get_user_selected_model(user_id)
+            usage_session = ConversationUsageTracker(MODEL_PRICE_REFERENCE)
+            _usage_ctx_token = set_conversation_usage_tracker(usage_session)
             # 仅 OpenRouter 走代理；MiniMax 直连（与读页/搜索工具一致，使用 config PROXY_URL）
             _llm_proxy_saved = {}
             try:
@@ -4252,6 +4287,8 @@ async def chat_stream(
                 logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 开始工具调用循环，最大步数: {MAX_STEPS}")
                 
                 for step in range(MAX_STEPS):
+                    # 每步刷新选用模型：多轮对话间用户可能切换模型；同 run 内多步也按当前 Redis 偏好累计到 by_model
+                    model_for_user = get_user_selected_model(user_id)
                     if is_conversation_cancelled(user_id, conversation_id):
                         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 对话被取消，结束当前响应")
                         yield f"data: {json.dumps({'type': 'cancelled', 'done': True})}\n\n"
@@ -4370,13 +4407,15 @@ async def chat_stream(
                         },
                     )
                     _lm_model, _lm_kw = _get_litellm_model_and_kwargs(model_for_user)
+                    _stream_kw = dict(_lm_kw)
+                    _stream_kw.update(stream_extra_kwargs_for_usage(model_for_user))
                     logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 请求 LLM completion stream=True（供应商将收到 stream: true 参数）")
                     stream_response = litellm.completion(
                         model=_lm_model,
                         messages=call_messages,
                         tools=available_tools,  # 使用动态构建的工具列表
                         stream=True,  # 使用流式调用
-                        **_lm_kw,
+                        **_stream_kw,
                     )
                     
                     # 用于收集完整响应信息
@@ -4408,8 +4447,12 @@ async def chat_stream(
 
                     # 实时流式输出文本内容
                     chunk_count = 0
+                    last_step_usage = None
                     for chunk in stream_response:
                         try:
+                            _pu = parse_usage_from_chunk_or_response(chunk)
+                            if _pu:
+                                last_step_usage = _pu
                             if hasattr(chunk, 'choices') and chunk.choices:
                                 choice = chunk.choices[0]
                                 delta = choice.delta if hasattr(choice, 'delta') else None
@@ -4477,6 +4520,7 @@ async def chat_stream(
                             logger.warning(f"[{request_id}] {get_time_offset(request_start_time)} 流式处理chunk时出错: {e}")
                             continue
                     
+                    usage_session.add_step(model_for_user, last_step_usage)
                     step_duration = time.time() - step_start_time
                     logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 流式调用完成，耗时: {step_duration:.2f}秒，收到 {chunk_count} 个文本chunks")
                     
@@ -4933,6 +4977,17 @@ async def chat_stream(
                 
                 latest_conversation["messages"] = final_messages
                 final_conversation = latest_conversation
+                try:
+                    final_conversation["usage_stats"] = merge_usage_stats(
+                        usage_stats_at_request_start,
+                        usage_session.to_dict(),
+                        MODEL_PRICE_REFERENCE,
+                    )
+                except Exception as _ue:
+                    logger.warning(
+                        f"[{request_id}] {get_time_offset(request_start_time)} 合并 usage_stats 失败: {_ue}",
+                        exc_info=False,
+                    )
                 save_start_time = time.time()
                 redis_client_user.set(key, json.dumps(final_conversation))
                 save_duration = time.time() - save_start_time
@@ -4948,7 +5003,7 @@ async def chat_stream(
                 ]
                 if messages_for_title:
                     current_title = (final_conversation.get("title") or "").strip() or "新对话"
-                    need_update, new_title = await asyncio.to_thread(
+                    need_update, new_title, title_usage = await asyncio.to_thread(
                         _suggest_conversation_title_sync,
                         current_title,
                         messages_for_title,
@@ -4956,14 +5011,91 @@ async def chat_stream(
                         request_start_time,
                         model_for_user,
                     )
+                    if title_usage:
+                        usage_session.add_step(_get_auxiliary_model_id(model_for_user, "title"), title_usage)
+                        try:
+                            final_conversation["usage_stats"] = merge_usage_stats(
+                                usage_stats_at_request_start,
+                                usage_session.to_dict(),
+                                MODEL_PRICE_REFERENCE,
+                            )
+                        except Exception as _ue2:
+                            logger.warning(
+                                f"[{request_id}] {get_time_offset(request_start_time)} 合并标题 agent usage 失败: {_ue2}",
+                                exc_info=False,
+                            )
                     if need_update and new_title:
                         final_conversation["title"] = new_title
                         redis_client_user.set(key, json.dumps(final_conversation))
                         suggested_title = new_title
                         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 标题 agent 建议更新为: {new_title}")
+                    elif title_usage:
+                        redis_client_user.set(key, json.dumps(final_conversation))
+                
+                # 单次 run 用量（本条 HTTP 请求），便于前端按轮展示；与 usage_stats 累计并存
+                try:
+                    _snap = usage_session.to_dict()
+                    _run_entry = {
+                        "run_id": chat_run_id,
+                        "completed_at": datetime.now().isoformat(),
+                        "regenerate": bool(regenerate),
+                        "after_user_index": request.get("after_user_index") if regenerate else None,
+                        "last_message_index": len(final_messages) - 1 if final_messages else -1,
+                        "usage": _snap
+                        if _snap
+                        else {
+                            "prompt_tokens": 0,
+                            "completion_tokens": 0,
+                            "total_tokens": 0,
+                            "estimated_cost_usd": 0.0,
+                            "by_model": {},
+                        },
+                    }
+                    _ur = final_conversation.get("usage_runs")
+                    if not isinstance(_ur, list):
+                        _ur = []
+                    _ur.append(_run_entry)
+                    if len(_ur) > 500:
+                        _ur = _ur[-500:]
+                    final_conversation["usage_runs"] = _ur
+                    redis_client_user.set(key, json.dumps(final_conversation))
+                    try:
+                        if _snap and (
+                            int(_snap.get("prompt_tokens") or 0) or int(_snap.get("completion_tokens") or 0)
+                        ):
+                            accumulate_user_usage_for_request(
+                                redis_client_user,
+                                user_id,
+                                MODEL_PRICE_REFERENCE,
+                                _snap,
+                            )
+                    except Exception as _ue_agg:
+                        logger.warning(
+                            f"[{request_id}] {get_time_offset(request_start_time)} 用户级用量聚合失败: {_ue_agg}",
+                            exc_info=False,
+                        )
+                except Exception as _ue3:
+                    logger.warning(
+                        f"[{request_id}] {get_time_offset(request_start_time)} 写入 usage_runs 失败: {_ue3}",
+                        exc_info=False,
+                    )
                 
                 if suggested_title:
                     yield f"data: {json.dumps({'type': 'conversation_title', 'title': suggested_title, 'conversation_id': conversation_id})}\n\n"
+                
+                try:
+                    _us = final_conversation.get("usage_stats")
+                    if _us:
+                        _ur_last = None
+                        try:
+                            _ur_list = final_conversation.get("usage_runs")
+                            if isinstance(_ur_list, list) and _ur_list:
+                                _ur_last = _ur_list[-1]
+                        except Exception:
+                            _ur_last = None
+                        yield f"data: {json.dumps({'type': 'usage', 'usage_stats': _us, 'usage_run': _ur_last, 'conversation_id': conversation_id})}\n\n"
+                except Exception:
+                    pass
                 
                 total_duration = time.time() - request_start_time
                 logger.info(f"[{request_id}] {get_time_offset(request_start_time)} ========== 请求处理完成 ==========")
@@ -5050,6 +5182,7 @@ async def chat_stream(
                 logger.info(f"[{request_id}] {get_time_offset(request_start_time)} ========== 错误处理完成 ==========")
                 logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 总耗时: {total_duration:.2f}秒")
             finally:
+                reset_conversation_usage_tracker(_usage_ctx_token)
                 _session_log_file.set(None)
                 if session_log_file is not None:
                     try:
@@ -5063,7 +5196,7 @@ async def chat_stream(
                         os.environ[_k] = _v
         
         if is_chat_v2:
-            run_id = uuid.uuid4().hex
+            run_id = chat_run_id
             run = _ChatV2Run(user_id=user_id, conversation_id=conversation_id, run_id=run_id)
             async with _chat_v2_lock:
                 _chat_v2_runs[(user_id, conversation_id, run_id)] = run
@@ -5147,3 +5280,7 @@ async def delete_conversation(conversation_id: str, user_id: str = Depends(get_c
     
     return {"message": "Conversation deleted successfully"}
 
+
+# 注册用户系统 API（Redis 初始化已由上文 init_user_redis 完成）。
+# 必须在本文件所有 @app 路由之后注册，否则 /api/user/{user_id} 会吞掉 /api/user/usage-summary 等路径。
+register_user_apis(app, register_redis_init=False)

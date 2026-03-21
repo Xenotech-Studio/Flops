@@ -23,6 +23,8 @@ from collections.abc import Callable
 from typing import Any
 from urllib.parse import urljoin
 
+from tools.usage_metering import parse_usage_from_chunk_or_response, report_llm_usage, stream_extra_kwargs_for_usage
+
 logger = logging.getLogger(__name__)
 
 # 网络代理（与搜索工具一致，读页也默认走代理）
@@ -244,6 +246,7 @@ def _litellm_reading_stream_worker(
     api_key: str,
     litellm_api_base: str | None,
     user_prompt: str,
+    summarizer_model_id: str | None = None,
 ) -> None:
     acc = ""
     try:
@@ -252,6 +255,8 @@ def _litellm_reading_stream_worker(
         _kw: dict[str, Any] = {"api_key": api_key, "stream": True}
         if litellm_api_base and str(litellm_api_base).strip():
             _kw["api_base"] = str(litellm_api_base).strip()
+        _lid = (summarizer_model_id or model or "").strip()
+        _kw.update(stream_extra_kwargs_for_usage(_lid))
         resp = litellm.completion(
             model=model,
             messages=[
@@ -261,7 +266,11 @@ def _litellm_reading_stream_worker(
             temperature=0,
             **_kw,
         )
+        last_u = None
         for chunk in resp:
+            _pu = parse_usage_from_chunk_or_response(chunk)
+            if _pu:
+                last_u = _pu
             chs = getattr(chunk, "choices", None) or []
             if not chs:
                 continue
@@ -270,6 +279,8 @@ def _litellm_reading_stream_worker(
             if piece:
                 acc += piece
                 q.put(("delta", acc))
+        if _lid and last_u:
+            report_llm_usage(_lid, last_u)
         q.put(("done", acc))
     except Exception as e:
         logger.warning("有目标阅读 LLM 流式失败: %s", e)
@@ -491,6 +502,7 @@ URL：{url}
                 "api_key": ak,
                 "litellm_api_base": litellm_api_base,
                 "user_prompt": user_prompt,
+                "summarizer_model_id": summarizer_model_id,
             },
             daemon=True,
         )
@@ -937,6 +949,8 @@ def extract_links_from_html(
         _kw: dict[str, Any] = {"api_key": api_key}
         if litellm_api_base and str(litellm_api_base).strip():
             _kw["api_base"] = str(litellm_api_base).strip()
+        _lid = (summarizer_model_id or model or "").strip()
+        _kw.update(stream_extra_kwargs_for_usage(_lid))
         response = litellm.completion(
             model=model,
             messages=[
@@ -953,6 +967,10 @@ def extract_links_from_html(
             e,
         )
         return []
+
+    if summarizer_model_id:
+        _u = parse_usage_from_chunk_or_response(response)
+        report_llm_usage(summarizer_model_id, _u)
 
     content = getattr(response, "choices", None) and response.choices
     if not content:
@@ -1092,6 +1110,8 @@ URL：{url}
         _kw: dict[str, Any] = {"api_key": api_key}
         if litellm_api_base and str(litellm_api_base).strip():
             _kw["api_base"] = str(litellm_api_base).strip()
+        _lid = (summarizer_model_id or model or "").strip()
+        _kw.update(stream_extra_kwargs_for_usage(_lid))
         response = litellm.completion(
             model=model,
             messages=[
@@ -1106,6 +1126,10 @@ URL：{url}
         out["error"] = _read_err_prefix(summarizer_model_id, model) + str(e)
         out["summarizer_model"] = _summarizer_label(summarizer_model_id, model)
         return out
+
+    if summarizer_model_id:
+        _u = parse_usage_from_chunk_or_response(response)
+        report_llm_usage(summarizer_model_id, _u)
 
     content = getattr(response, "choices", None) and response.choices
     if not content:

@@ -56,7 +56,8 @@
   position: absolute;
   right: 0;
   top: calc(100% + 6px);
-  min-width: 200px;
+  min-width: 280px;
+  max-width: min(360px, calc(100vw - 24px));
   background: var(--color-bg);
   border: 1px solid var(--color-border);
   border-radius: var(--radius-lg);
@@ -78,6 +79,21 @@
   font-weight: var(--font-weight-semibold);
 }
 
+.account-menu-settings-link {
+  display: block;
+  padding: 8px 12px;
+  font-size: var(--text-sm);
+  font-weight: var(--font-weight-medium);
+  color: var(--color-text-body);
+  text-decoration: none;
+  border-bottom: 1px solid var(--color-border);
+  transition: background var(--transition-fast);
+}
+
+.account-menu-settings-link:hover {
+  background: var(--color-bg-muted);
+}
+
 .account-menu-logout {
   display: block;
   width: 100%;
@@ -93,4 +109,112 @@
 
 .account-menu-logout:hover {
   background: var(--color-danger-bg);
+}
+
+/* 用量统计（可折叠） */
+.account-menu-usage {
+  border-bottom: 1px solid var(--color-border);
+}
+
+.account-menu-usage-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  padding: 8px 12px;
+  border: none;
+  background: transparent;
+  color: var(--color-text-body);
+  font-size: var(--text-sm);
+  font-weight: var(--font-weight-medium);
+  cursor: pointer;
+  text-align: left;
+  transition: background var(--transition-fast);
+}
+
+.account-menu-usage-toggle:hover {
+  background: var(--color-bg-muted);
+}
+
+.account-menu-usage-chevron {
+  flex-shrink: 0;
+  display: flex;
+  color: var(--color-text-subtle);
+  transition: transform 0.15s ease;
+}
+
+.account-menu-usage-chevron.is-open {
+  transform: rotate(180deg);
+}
+
+.account-menu-usage-body {
+  padding: 0 12px 10px;
+  max-height: 320px;
+  overflow-y: auto;
+}
+
+.account-menu-usage-note {
+  margin: 0 0 8px;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--color-text-muted);
+}
+
+.account-menu-usage-muted {
+  margin: 0;
+  font-size: var(--text-sm);
+  color: var(--color-text-muted);
+}
+
+.account-menu-usage-err {
+  margin: 0 0 6px;
+  font-size: var(--text-sm);
+  color: var(--color-danger);
+}
+
+.account-menu-usage-section {
+  margin-bottom: 10px;
+}
+
+.account-menu-usage-label {
+  font-size: 11px;
+  font-weight: var(--font-weight-semibold);
+  color: var(--color-text-muted);
+  margin-bottom: 4px;
+}
+
+.account-menu-usage-list,
+.account-menu-usage-daily {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--color-text-body);
+}
+
+.account-menu-usage-list li,
+.account-menu-usage-daily li {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 4px 8px;
+  padding: 3px 0;
+  border-bottom: 1px solid var(--color-border);
+}
+
+.account-menu-usage-list li:last-child,
+.account-menu-usage-daily li:last-child {
+  border-bottom: none;
+}
+
+.account-menu-usage-month,
+.account-menu-usage-date {
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text-muted);
+}
+
+.account-menu-usage-nums {
+  font-variant-numeric: tabular-nums;
+  text-align: right;
 }

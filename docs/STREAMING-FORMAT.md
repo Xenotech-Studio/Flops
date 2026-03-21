@@ -198,6 +198,35 @@
 
 ---
 
+### 13. 对话用量（累计 token 与参考价）
+
+在本轮流式结束前（通常在 `done: true` 之前），服务端可能推送一条 **本对话累计** 的用量摘要，便于展示「本轮结束后」的统计。完整累计仍以 **`GET /api/conversations/{id}`** 返回的对话对象中的 `usage_stats` 为准。
+
+| 字段 | 类型 | 说明 |
+|------|------|------|
+| `type` | string | `"usage"` |
+| `conversation_id` | string | 对话 ID |
+| `usage_stats` | object | 见下表 |
+| `usage_run` | object \| null | 可选；**仅本次 HTTP 请求** 对应的一条 run 记录（与 Redis `usage_runs` 末项一致），便于前端在流式结束前更新「本段」用量 |
+
+`usage_stats` 常见字段：
+
+| 字段 | 类型 | 说明 |
+|------|------|------|
+| `prompt_tokens` | number | 累计输入 tokens |
+| `completion_tokens` | number | 累计输出 tokens |
+| `total_tokens` | number | 累计总 tokens（各步之和，可能与 prompt+completion 一致） |
+| `estimated_cost_usd` | number | 按服务端本地 **参考价目表** 估算的美元成本（非供应商实时账单） |
+| `by_model` | object | 按 **逻辑模型 id**（如 `openrouter/...`、`minimax/...`、`dashscope/...`、`boundlessai/...`）分列的 tokens 与 `estimated_cost_usd` |
+
+若某供应商在流式响应中未返回 `usage`，该步无法计入 token，参考价也会相应缺失。未在价目表中的模型按 0 美元参考价处理。
+
+**`usage_run`（单次发送/重新回答）** 常见字段：`run_id`、`completed_at`、`regenerate`、`after_user_index`、`last_message_index`（对应该轮结束后消息列表中最后一条的下标，便于与 assistant 气泡对齐）、`usage`（形状同累计中的单段，含 `prompt_tokens` / `completion_tokens` / `by_model` / `estimated_cost_usd`）。完整历史在 **`GET /api/conversations/{id}`** 的 **`usage_runs`** 数组中。
+
+**示例**：`{"type": "usage", "conversation_id": "...", "usage_stats": {...}, "usage_run": {...}}`
+
+---
+
 ## 事件顺序（典型一轮）
 
 1. 若干 `thinking` / `checking_tools`（可选）
@@ -206,7 +235,7 @@
    - `tool_start` →（可选）`tool_stream`、`safety_review`、`safety_confirmation_required` → `tool_result`；可多组
    - 然后 `thinking`（下一步）→ `step_complete`
    - 若下一步仍无最终回复，重复 1–3
-4. 最终：若干 **文本内容块** 后跟 **正常结束** `{ content: "", done: true }`，或 **错误结束** `{ error, done: true }`，或 **取消** `{ type: "cancelled", done: true }`
+4. 最终：可选 **`usage`**（累计用量）→ **正常结束** `{ content: "", done: true }`，或 **错误结束** `{ error, done: true }`，或 **取消** `{ type: "cancelled", done: true }`
 
 ---
 
