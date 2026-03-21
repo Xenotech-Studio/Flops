@@ -6,6 +6,8 @@ import Chat from './pages/Chat';
 import Admin from './pages/Admin';
 import Devices from './pages/Devices';
 import ToolTest from './pages/ToolTest';
+import Settings from './pages/Settings';
+import { DisplaySettingsProvider } from './context/DisplaySettingsContext.jsx';
 import './App.css';
 
 // 保护路由组件
@@ -101,6 +103,14 @@ function AppRoutes() {
         }
       />
       <Route
+        path="/settings"
+        element={
+          <ProtectedRoute>
+            <Settings />
+          </ProtectedRoute>
+        }
+      />
+      <Route
         path="/tools-test/:packagePath/:toolName"
         element={
           <ProtectedRoute>
@@ -123,9 +133,11 @@ function AppRoutes() {
 function App() {
   return (
     <AuthProvider>
-      <BrowserRouter>
-        <AppRoutes />
-      </BrowserRouter>
+      <DisplaySettingsProvider>
+        <BrowserRouter>
+          <AppRoutes />
+        </BrowserRouter>
+      </DisplaySettingsProvider>
     </AuthProvider>
   );
 }

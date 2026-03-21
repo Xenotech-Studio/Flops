@@ -127,4 +127,66 @@ export function rawMessagesToLocal(rawMessages) {
   return out;
 }
 
+/**
+ * 服务端 messages 为「原始」OpenAI 式列表；usage_runs[].last_message_index 是该数组下标。
+ * 界面用 rawMessagesToLocal 合并为更少的 assistant 气泡，下标与原始不一致。
+ * 本函数将「原始下标」映射到合并后的本地 assistant 消息下标（与 messages.map 中 assistant 的 idx 对齐）。
+ */
+export function mapRawMessageIndexToLocalAssistantIndex(rawMessages) {
+  const rawToLocal = new Map();
+  let pendingMetadata = null;
+  const out = [];
+  let assistantGroup = [];
+
+  function flushAssistantGroup() {
+    if (assistantGroup.length === 0) return;
+    const groupMsgs = assistantGroup.map((x) => x.msg);
+    const one = coalesceAssistantTurn(groupMsgs);
+    if (one) {
+      out.push(one);
+      const localAssistantIdx = out.length - 1;
+      for (const { rawIndex } of assistantGroup) {
+        rawToLocal.set(rawIndex, localAssistantIdx);
+      }
+    }
+    assistantGroup = [];
+  }
+
+  const arr = rawMessages || [];
+  for (let i = 0; i < arr.length; i++) {
+    const msg = arr[i];
+    if (!msg || typeof msg.role !== 'string') continue;
+    if (msg.role === 'system') {
+      const parsed = parseMessageMetadataFromSystemContent(msg.content);
+      if (parsed) pendingMetadata = parsed;
+      continue;
+    }
+    if (msg.role === 'user') {
+      flushAssistantGroup();
+      const inherited = pendingMetadata;
+      pendingMetadata = null;
+      const local = serverMessageToLocal(msg, inherited);
+      if (local) out.push(local);
+      continue;
+    }
+    if (msg.role === 'assistant' || msg.role === 'tool') {
+      assistantGroup.push({ msg, rawIndex: i });
+      continue;
+    }
+  }
+  flushAssistantGroup();
+  return rawToLocal;
+}
+
+/** 将 usage 的 last_message_index（原始下标）解析为本地 assistant 气泡下标 */
+export function resolveLocalAssistantIndexFromRawUsageIndex(rawToLocal, rawIdx) {
+  if (!(rawToLocal instanceof Map) || typeof rawIdx !== 'number' || rawIdx < 0) return -1;
+  if (rawToLocal.has(rawIdx)) return rawToLocal.get(rawIdx);
+  for (let d = 1; d <= 12; d++) {
+    const j = rawIdx - d;
+    if (j >= 0 && rawToLocal.has(j)) return rawToLocal.get(j);
+  }
+  return -1;
+}
+
 export { mergeDocumentBlocks };

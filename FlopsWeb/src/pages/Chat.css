@@ -14,23 +14,45 @@
 .chat-header {
   display: flex;
   justify-content: space-between;
-  align-items: center;
+  align-items: flex-start;
+  gap: 12px;
   padding: var(--space-header-y) var(--space-header-x);
   border-bottom: 1px solid var(--color-border);
   background: var(--color-bg);
 }
 
-.chat-header h2 {
+.chat-header-title-block {
+  flex: 1;
+  min-width: 0;
+}
+
+.chat-header-title-row {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  min-width: 0;
+  justify-content: flex-start;
+}
+
+.chat-header-title-row h2 {
   margin: 0;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: min(100%, 28rem);
   font-size: var(--text-lg);
   font-weight: var(--font-weight-semibold);
   color: var(--color-text-strong);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .header-actions {
   display: flex;
   align-items: center;
   gap: var(--space-gap-md);
+  flex-shrink: 0;
 }
 
 .header-actions .header-account-menu {
@@ -209,6 +231,13 @@
   }
 }
 
+.chat-composer-wrap {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  background: var(--color-bg);
+}
+
 .chat-input-container {
   display: flex;
   padding: var(--space-gap-lg) var(--space-header-x);
@@ -262,6 +291,119 @@
   border-color: var(--color-disabled);
   cursor: not-allowed;
   opacity: 0.8;
+}
+
+/* 输入框下方模型选择（与 Desktop ModelPicker 对齐） */
+.chat-composer-wrap .model-row {
+  width: 100%;
+  display: flex;
+  justify-content: flex-start;
+  margin-top: -4px;
+  margin-bottom: 0;
+  padding: 0 var(--space-header-x) var(--space-gap-lg);
+  box-sizing: border-box;
+}
+
+.chat-composer-wrap .model-select-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  color: var(--color-text-muted);
+  font-size: 13px;
+}
+
+.chat-composer-wrap .model-trigger {
+  border: none;
+  background: transparent;
+  color: inherit;
+  font-size: inherit;
+  line-height: 1.25;
+  padding: 0;
+  margin: 0;
+  outline: none;
+  appearance: none;
+  -webkit-appearance: none;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.chat-composer-wrap .model-value {
+  display: inline-block;
+}
+
+.chat-composer-wrap .model-chevron {
+  width: 12px;
+  height: 12px;
+  color: var(--color-text-subtle);
+  stroke: currentColor;
+  stroke-width: 1.5;
+  fill: none;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  pointer-events: none;
+  flex-shrink: 0;
+  transition: transform 120ms ease;
+}
+
+.chat-composer-wrap .model-chevron.is-open {
+  transform: rotate(180deg);
+}
+
+.chat-composer-wrap .model-menu {
+  position: absolute;
+  left: -10px;
+  bottom: calc(100% + 6px);
+  min-width: 220px;
+  max-width: min(320px, calc(100vw - 2rem));
+  background: var(--color-bg);
+  border: 1px solid var(--color-border-strong);
+  border-radius: 10px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.12);
+  padding: 0;
+  z-index: 30;
+  overflow: hidden;
+}
+
+.chat-composer-wrap .model-option {
+  width: 100%;
+  text-align: left;
+  border: none;
+  background: transparent;
+  color: var(--color-text-strong);
+  font-size: 13px;
+  line-height: 1.3;
+  padding: 7px 10px;
+  border-radius: 0;
+  cursor: pointer;
+}
+
+.chat-composer-wrap .model-option:hover {
+  background: var(--color-bg-muted);
+}
+
+.chat-composer-wrap .model-option.is-selected {
+  background: var(--color-border);
+  color: var(--color-text-strong);
+}
+
+.chat-composer-wrap .model-option.has-price {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.chat-composer-wrap .model-option-label {
+  flex: 1;
+  min-width: 0;
+}
+
+.chat-composer-wrap .model-option-price {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--color-text-muted);
 }
 
 /* 工具调用状态样式 - Cursor 风格 */

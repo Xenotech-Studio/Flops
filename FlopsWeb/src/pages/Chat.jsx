@@ -1,4 +1,9 @@
 import { useState, useEffect, useLayoutEffect, useRef, useMemo, useCallback } from 'react';
+import {
+  formatUsageTiny,
+  formatConversationUsageHeaderLine,
+  formatUsageHoverDetail,
+} from '../utils/formatUsage.js';
 import { flushSync } from 'react-dom';
 import { useParams, useNavigate } from 'react-router-dom';
 import { useAuthContext } from '../userSystem/app/index.js';
@@ -7,12 +12,20 @@ import {
   formatMessageTime,
   MarkdownContent,
   ToolBlockRenderer,
+  UsageHoverTooltip,
+  USAGE_HINT_INLINE_ELLIPSIS_CLASS,
 } from '../flops-chat-ui';
 import '../flops-chat-ui/chat-ui.css';
-import { rawMessagesToLocal } from '../utils/messageTransform.js';
+import {
+  rawMessagesToLocal,
+  mapRawMessageIndexToLocalAssistantIndex,
+  resolveLocalAssistantIndexFromRawUsageIndex,
+} from '../utils/messageTransform.js';
 import { mergeToolResultChunk } from '../utils/toolResultPatch.js';
 import ConversationList from '../components/ConversationList';
 import AccountMenu from '../components/AccountMenu';
+import ModelPicker from '../components/ModelPicker';
+import { useDisplaySettings } from '../context/DisplaySettingsContext.jsx';
 import { ADMIN_USER_IDS } from '../constants.js';
 import './Chat.css';
 
@@ -63,6 +76,7 @@ export default function Chat() {
   const { conversationId } = useParams();
   const navigate = useNavigate();
   const { user, token, getAuthHeaders, logout } = useAuthContext();
+  const { showTokenUsageInChat, usageCurrencyDisplay } = useDisplaySettings();
   /** 始终为当前路由对话 id，供流式回调判断「是否仍应对该会话更新 UI」 */
   const conversationIdRef = useRef(conversationId);
   conversationIdRef.current = conversationId;
@@ -82,6 +96,15 @@ export default function Chat() {
   const [currentAssistantBlocks, setCurrentAssistantBlocks] = useState([]);
   const [thinkingStatus, setThinkingStatus] = useState('');
   const [toolCardViewMode, setToolCardViewMode] = useState({});
+  /** 目录价与当前选用模型，供用量悬停与底部模型切换 */
+  const [modelConfigSnapshot, setModelConfigSnapshot] = useState({
+    model_price_reference: {},
+    selected_model: null,
+    selected_model_label: null,
+    available_models: {},
+  });
+  const [modelMenuOpen, setModelMenuOpen] = useState(false);
+  const modelMenuRef = useRef(null);
   const messagesEndRef = useRef(null);
 
   const setToolCardMode = useCallback((k, m) => {
@@ -143,6 +166,136 @@ export default function Chat() {
       ac.abort();
     };
   }, [conversationId, token, navigate, getAuthHeaders]);
+
+  useEffect(() => {
+    if (!token) return;
+    const ac = new AbortController();
+    (async () => {
+      try {
+        const res = await fetch(`${API_BASE}/models/config`, {
+          headers: getAuthHeaders(),
+          signal: ac.signal,
+        });
+        if (!res.ok) return;
+        const data = await res.json();
+        const ref =
+          data?.model_price_reference && typeof data.model_price_reference === 'object'
+            ? data.model_price_reference
+            : {};
+        const sel = typeof data?.selected_model === 'string' ? data.selected_model : null;
+        const label =
+          typeof data?.selected_model_label === 'string' ? data.selected_model_label : sel;
+        const am =
+          data?.available_models && typeof data.available_models === 'object' && !Array.isArray(data.available_models)
+            ? data.available_models
+            : {};
+        setModelConfigSnapshot({
+          model_price_reference: ref,
+          selected_model: sel,
+          selected_model_label: label,
+          available_models: am,
+        });
+      } catch (e) {
+        if (e?.name !== 'AbortError') {
+          /* 目录价可选 */
+        }
+      }
+    })();
+    return () => ac.abort();
+  }, [token, getAuthHeaders]);
+
+  const modelOptions = useMemo(() => {
+    const am = modelConfigSnapshot.available_models || {};
+    const entries = Object.entries(am);
+    if (entries.length > 0) {
+      return entries
+        .filter(([, v]) => typeof v === 'string' && v.trim())
+        .map(([label, modelId]) => ({ label: label || modelId, value: modelId.trim() }))
+        .sort((a, b) => a.label.localeCompare(b.label, 'zh-CN'));
+    }
+    const sel = modelConfigSnapshot.selected_model;
+    if (typeof sel === 'string' && sel.trim()) {
+      return [
+        {
+          label: modelConfigSnapshot.selected_model_label || sel.trim(),
+          value: sel.trim(),
+        },
+      ];
+    }
+    return [];
+  }, [modelConfigSnapshot]);
+
+  const selectedModelLabel = useMemo(() => {
+    const sel = modelConfigSnapshot.selected_model;
+    if (!sel) return '模型';
+    const found = modelOptions.find((o) => o.value === sel);
+    if (found) return found.label;
+    return modelConfigSnapshot.selected_model_label || sel;
+  }, [modelConfigSnapshot, modelOptions]);
+
+  const handleSelectModel = useCallback(
+    async (modelId) => {
+      const model = String(modelId || '').trim();
+      if (!model) return;
+      setModelMenuOpen(false);
+      if (model === modelConfigSnapshot.selected_model) return;
+      const snapshotBefore = modelConfigSnapshot;
+      const opt = modelOptions.find((o) => o.value === model);
+      setModelConfigSnapshot((s) => ({
+        ...s,
+        selected_model: model,
+        selected_model_label: opt?.label ?? s.selected_model_label,
+      }));
+      try {
+        const res = await fetch(`${API_BASE}/models/select`, {
+          method: 'POST',
+          headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+          body: JSON.stringify({ model }),
+        });
+        if (!res.ok) {
+          const errText = await res.text().catch(() => '');
+          throw new Error(errText || `HTTP ${res.status}`);
+        }
+        const data = await res.json();
+        setModelConfigSnapshot((s) => {
+          const ref =
+            data?.model_price_reference && typeof data.model_price_reference === 'object'
+              ? data.model_price_reference
+              : s.model_price_reference;
+          const sel = typeof data?.selected_model === 'string' ? data.selected_model : model;
+          const label =
+            typeof data?.selected_model_label === 'string'
+              ? data.selected_model_label
+              : opt?.label ?? sel;
+          const am =
+            data?.available_models && typeof data.available_models === 'object' && !Array.isArray(data.available_models)
+              ? data.available_models
+              : s.available_models;
+          return {
+            model_price_reference: ref,
+            selected_model: sel,
+            selected_model_label: label,
+            available_models: am,
+          };
+        });
+      } catch (e) {
+        console.error(e);
+        setModelConfigSnapshot(snapshotBefore);
+      }
+    },
+    [modelConfigSnapshot, modelOptions, getAuthHeaders],
+  );
+
+  useEffect(() => {
+    if (!modelMenuOpen) return;
+    function handleDocumentPointerDown(event) {
+      if (modelMenuRef.current && !modelMenuRef.current.contains(event.target)) {
+        setModelMenuOpen(false);
+      }
+    }
+    document.addEventListener('mousedown', handleDocumentPointerDown);
+    return () => document.removeEventListener('mousedown', handleDocumentPointerDown);
+  }, [modelMenuOpen]);
 
   /** 切换路由会话时清掉「上一会话」的流式块与思考条，避免 sayMessage 的 assistant 块挂到新会话上（finally 在换页时可能故意不清 streaming 以免竞态） */
   useEffect(() => {
@@ -383,6 +536,24 @@ export default function Chat() {
                 }
                 assistantMessageContent += data.content;
                 appendTextChunk(data.content);
+              } else if (data.type === 'usage') {
+                if (
+                  data.usage_stats &&
+                  conversationIdRef.current === effectConvId &&
+                  data.conversation_id === effectConvId
+                ) {
+                  setConversation((prev) => {
+                    const next = { ...(prev || {}), usage_stats: data.usage_stats };
+                    if (data.usage_run) {
+                      const ur = [...(prev?.usage_runs || [])];
+                      const ix = ur.findIndex((r) => r.run_id === data.usage_run.run_id);
+                      if (ix >= 0) ur[ix] = data.usage_run;
+                      else ur.push(data.usage_run);
+                      next.usage_runs = ur;
+                    }
+                    return next;
+                  });
+                }
               } else if (data.done) {
                 if (!isRestoreActive()) return;
                 streamCompleted = true;
@@ -755,6 +926,25 @@ export default function Chat() {
                 }
                 assistantMessageContent += data.content;
                 appendTextChunk(data.content);
+              } else if (data.type === 'usage') {
+                if (
+                  data.usage_stats &&
+                  streamAlive() &&
+                  conversationIdRef.current === streamConvId &&
+                  data.conversation_id === streamConvId
+                ) {
+                  setConversation((prev) => {
+                    const next = { ...(prev || {}), usage_stats: data.usage_stats };
+                    if (data.usage_run) {
+                      const ur = [...(prev?.usage_runs || [])];
+                      const ix = ur.findIndex((r) => r.run_id === data.usage_run.run_id);
+                      if (ix >= 0) ur[ix] = data.usage_run;
+                      else ur.push(data.usage_run);
+                      next.usage_runs = ur;
+                    }
+                    return next;
+                  });
+                }
               } else if (data.done) {
                 if (!streamAlive()) return;
                 streamCompleted = true;
@@ -1062,6 +1252,25 @@ export default function Chat() {
                     }
                     assistantMessageContent += data.content;
                     appendTextChunk(data.content);
+                  } else if (data.type === 'usage') {
+                    if (
+                      data.usage_stats &&
+                      streamAlive() &&
+                      conversationIdRef.current === streamConvId &&
+                      data.conversation_id === streamConvId
+                    ) {
+                      setConversation((prev) => {
+                        const next = { ...(prev || {}), usage_stats: data.usage_stats };
+                        if (data.usage_run) {
+                          const ur = [...(prev?.usage_runs || [])];
+                          const ix = ur.findIndex((r) => r.run_id === data.usage_run.run_id);
+                          if (ix >= 0) ur[ix] = data.usage_run;
+                          else ur.push(data.usage_run);
+                          next.usage_runs = ur;
+                        }
+                        return next;
+                      });
+                    }
                   } else if (data.done) {
                     if (!streamAlive()) return;
                     streamCompleted = true;
@@ -1161,14 +1370,40 @@ export default function Chat() {
 
   const streamBlocks = useMemo(() => mergeDocumentBlocks(currentAssistantBlocks), [currentAssistantBlocks]);
 
-  const lastAssistantIdx = (() => {
-    for (let i = messages.length - 1; i >= 0; i--) {
-      if (messages[i].role === 'assistant') return i;
+  /**
+   * 按 usage_runs 映射到每条「合并后」assistant 气泡下的本段用量。
+   * last_message_index 是服务端原始 messages 下标，需经 mapRawMessageIndexToLocalAssistantIndex 对齐到界面 idx。
+   */
+  const usageByAssistantIdx = useMemo(() => {
+    const m = {};
+    const runs = conversation?.usage_runs;
+    const raw = conversation?.messages;
+    if (!Array.isArray(runs)) return m;
+    const rawToLocal =
+      Array.isArray(raw) && raw.length > 0 ? mapRawMessageIndexToLocalAssistantIndex(raw) : null;
+    for (const r of runs) {
+      const rawIdx = r.last_message_index;
+      let localIdx = -1;
+      if (rawToLocal) {
+        localIdx = resolveLocalAssistantIndexFromRawUsageIndex(rawToLocal, rawIdx);
+      }
+      if (localIdx < 0 && typeof rawIdx === 'number' && rawIdx >= 0) {
+        localIdx = rawIdx;
+      }
+      if (localIdx >= 0) m[localIdx] = r.usage;
     }
-    return -1;
-  })();
+    return m;
+  }, [conversation?.usage_runs, conversation?.messages]);
 
-  const renderBlock = (block, blockIdx, keyPrefix, isStreaming = false, regenOpts = null) => {
+  const renderBlock = (
+    block,
+    blockIdx,
+    keyPrefix,
+    isStreaming = false,
+    regenOpts = null,
+    usageHint = null,
+    usageHoverTitle = null,
+  ) => {
     if (block.type === 'text') {
       return (
         <div key={`${keyPrefix}-text-${blockIdx}`} className="assistant-text-block">
@@ -1178,6 +1413,8 @@ export default function Chat() {
             showRegenerateButton={regenOpts?.showRegenerateButton ?? false}
             onRegenerate={regenOpts?.onRegenerate}
             regenerateDisabled={regenOpts?.disabled}
+            usageHint={usageHint || undefined}
+            usageHoverTitle={usageHoverTitle || undefined}
           />
         </div>
       );
@@ -1220,11 +1457,36 @@ export default function Chat() {
       <ConversationList onNewChat={handleNewChat} />
       <div className="chat-main">
         <div className="chat-header">
-          <h2>
-            {conversationFetchLoading && conversationId ? '加载中…' : conversation?.title || '新对话'}
-          </h2>
+          <div className="chat-header-title-block">
+            <div className="chat-header-title-row">
+              <h2>
+                {conversationFetchLoading && conversationId ? '加载中…' : conversation?.title || '新对话'}
+              </h2>
+              {showTokenUsageInChat &&
+              conversation?.usage_stats &&
+              !conversationFetchLoading &&
+              conversationId ? (
+                <UsageHoverTooltip
+                  className={USAGE_HINT_INLINE_ELLIPSIS_CLASS}
+                  content={formatUsageHoverDetail(conversation.usage_stats, {
+                    currencyMode: usageCurrencyDisplay,
+                    modelPriceReference: modelConfigSnapshot.model_price_reference,
+                    selectedModelId: modelConfigSnapshot.selected_model,
+                    scope: 'conversation',
+                  })}
+                  placement="below"
+                  align="start"
+                >
+                  {formatConversationUsageHeaderLine(conversation.usage_stats, {
+                    currencyMode: usageCurrencyDisplay,
+                  })}
+                </UsageHoverTooltip>
+              ) : null}
+            </div>
+          </div>
           <div className="header-actions">
             <button onClick={() => navigate('/devices')} className="admin-button">在线设备</button>
+            <button onClick={() => navigate('/settings')} className="admin-button">设置</button>
             <button onClick={() => navigate('/tools-test')} className="admin-button">工具测试</button>
             {ADMIN_USER_IDS.includes(user?.id) && (
               <button onClick={() => navigate('/admin')} className="admin-button">进入后台</button>
@@ -1258,7 +1520,6 @@ export default function Chat() {
             }
             if (msg.role === 'assistant') {
               const afterUserIndex = messages.slice(0, idx).filter((m) => m.role === 'user').length - 1;
-              const isLastAssistant = idx === lastAssistantIdx;
               const regenDisabled = !conversationId || loading || streaming || conversationFetchLoading;
               const onRegenerateForThis = afterUserIndex >= 0 ? () => handleRegenerate(afterUserIndex) : undefined;
               const canRegenerate = afterUserIndex >= 0;
@@ -1268,25 +1529,53 @@ export default function Chat() {
                   if (b.type === 'text') lastTextBlockIdx = i;
                 });
               }
+              const segmentUsageHint =
+                showTokenUsageInChat && usageByAssistantIdx[idx]
+                  ? formatUsageTiny(usageByAssistantIdx[idx], { currencyMode: usageCurrencyDisplay })
+                  : undefined;
+              const segmentUsageHover =
+                showTokenUsageInChat && usageByAssistantIdx[idx]
+                  ? formatUsageHoverDetail(usageByAssistantIdx[idx], {
+                      currencyMode: usageCurrencyDisplay,
+                      modelPriceReference: modelConfigSnapshot.model_price_reference,
+                      selectedModelId: modelConfigSnapshot.selected_model,
+                      scope: 'segment',
+                    })
+                  : undefined;
               return (
                 <div key={`assistant-${idx}`} className="assistant-bubble-wrap">
                   <div className="bubble assistant-bubble">
                     <span className="bubble-role">Flops</span>
                     {msg.blocks && msg.blocks.length > 0 ? (
-                      <div className="tool-cards-wrap">
-                        {msg.blocks.map((block, blockIdx) => {
-                          const regenOpts =
-                            block.type === 'text' && blockIdx === lastTextBlockIdx
-                              ? {
-                                  onRegenerate: onRegenerateForThis,
-                                  disabled: regenDisabled,
-                                  showCopyButton: true,
-                                  showRegenerateButton: canRegenerate,
-                                }
-                              : null;
-                          return renderBlock(block, blockIdx, `msg-${idx}`, false, regenOpts);
-                        })}
-                      </div>
+                      <>
+                        <div className="tool-cards-wrap">
+                          {msg.blocks.map((block, blockIdx) => {
+                            const regenOpts =
+                              block.type === 'text' && blockIdx === lastTextBlockIdx
+                                ? {
+                                    onRegenerate: onRegenerateForThis,
+                                    disabled: regenDisabled,
+                                    showCopyButton: true,
+                                    showRegenerateButton: canRegenerate,
+                                  }
+                                : null;
+                            const hintForBlock =
+                              block.type === 'text' && blockIdx === lastTextBlockIdx ? segmentUsageHint : undefined;
+                            const hoverForBlock =
+                              block.type === 'text' && blockIdx === lastTextBlockIdx ? segmentUsageHover : undefined;
+                            return renderBlock(block, blockIdx, `msg-${idx}`, false, regenOpts, hintForBlock, hoverForBlock);
+                          })}
+                        </div>
+                        {showTokenUsageInChat && usageByAssistantIdx[idx] && lastTextBlockIdx < 0 ? (
+                          <div className="assistant-text-block assistant-usage-toolbar-only">
+                            <MarkdownContent
+                              text=""
+                              usageHint={segmentUsageHint}
+                              usageHoverTitle={segmentUsageHover}
+                            />
+                          </div>
+                        ) : null}
+                      </>
                     ) : (
                       <div className="assistant-text-block">
                         <MarkdownContent
@@ -1295,6 +1584,8 @@ export default function Chat() {
                           showRegenerateButton={canRegenerate}
                           onRegenerate={onRegenerateForThis}
                           regenerateDisabled={regenDisabled}
+                          usageHint={segmentUsageHint}
+                          usageHoverTitle={segmentUsageHover}
                         />
                       </div>
                     )}
@@ -1330,24 +1621,39 @@ export default function Chat() {
           ) : null}
           <div ref={messagesEndRef} />
         </div>
-        <div className="chat-input-container">
-          <textarea
-            className="chat-input"
-            value={input}
-            onChange={(e) => setInput(e.target.value)}
-            onKeyPress={handleKeyPress}
-            placeholder="输入消息..."
-            disabled={loading || streaming || conversationFetchLoading}
-            rows={1}
-            style={{ resize: 'none' }}
-          />
-          <button
-            className="send-button"
-            onClick={sendMessage}
-            disabled={!input.trim() || loading || streaming || conversationFetchLoading}
-          >
-            {loading || streaming ? '发送中...' : '发送'}
-          </button>
+        <div className="chat-composer-wrap">
+          <div className="chat-input-container">
+            <textarea
+              className="chat-input"
+              value={input}
+              onChange={(e) => setInput(e.target.value)}
+              onKeyPress={handleKeyPress}
+              placeholder="输入消息..."
+              disabled={loading || streaming || conversationFetchLoading}
+              rows={1}
+              style={{ resize: 'none' }}
+            />
+            <button
+              className="send-button"
+              onClick={sendMessage}
+              disabled={!input.trim() || loading || streaming || conversationFetchLoading}
+            >
+              {loading || streaming ? '发送中...' : '发送'}
+            </button>
+          </div>
+          {modelOptions.length > 0 ? (
+            <ModelPicker
+              menuRef={modelMenuRef}
+              isOpen={modelMenuOpen}
+              onOpenChange={setModelMenuOpen}
+              selectedModel={modelConfigSnapshot.selected_model || ''}
+              selectedModelLabel={selectedModelLabel}
+              options={modelOptions}
+              modelPriceReference={modelConfigSnapshot.model_price_reference}
+              showModelPriceInDropdown={showTokenUsageInChat}
+              onSelect={handleSelectModel}
+            />
+          ) : null}
         </div>
       </div>
     </div>

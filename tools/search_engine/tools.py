@@ -156,6 +156,7 @@ async def multi_web_search_handler(
                 api_key=api_key,
                 model=model,
                 api_base=litellm_api_base,
+                logical_model_id=summarizer_model_id,
             )
             t_tn1 = time.perf_counter()
             print("[搜索耗时] 6.top_n筛选: %.2f s" % (t_tn1 - t_tn0), file=sys.stderr)
@@ -199,6 +200,7 @@ async def multi_web_search_handler(
                 api_key=api_key,
                 model=model,
                 api_base=litellm_api_base,
+                logical_model_id=summarizer_model_id,
             )
             t_tn1 = time.perf_counter()
             print("[搜索耗时] 6.top_n筛选: %.2f s" % (t_tn1 - t_tn0), file=sys.stderr)
