@@ -131,6 +131,144 @@
   max-width: 640px;
 }
 
+/* Agents：与 settings-main 同宽无额外缩进，无外层卡片；左侧即切换列表 */
+.settings-agents-wrap {
+  max-width: none;
+  margin-left: -24px;
+  margin-right: -24px;
+  padding-bottom: 8px;
+}
+
+.settings-agents-err-banner {
+  margin: 0 24px 12px;
+}
+
+.settings-agents-layout {
+  display: flex;
+  flex-direction: row;
+  align-items: stretch;
+  min-height: 360px;
+  margin: 0;
+  border: none;
+  border-radius: 0;
+  overflow: hidden;
+  background: var(--color-bg-elevated, #fff);
+}
+
+.settings-agents-rail {
+  width: 168px;
+  flex-shrink: 0;
+  border-right: 1px solid var(--color-border, #e5e7eb);
+  background: var(--color-bg-elevated, #fff);
+  display: flex;
+  flex-direction: column;
+}
+
+.settings-agents-rail-inner {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  padding: 10px 0 10px;
+}
+
+.settings-agents-rail-hint {
+  margin: 0 12px 8px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--color-text-muted, #9ca3af);
+}
+
+.settings-agents-rail-list {
+  list-style: none;
+  margin: 0;
+  padding: 0 8px;
+  flex: 1;
+  overflow-y: auto;
+  min-height: 0;
+}
+
+.settings-agents-rail-item {
+  width: 100%;
+  text-align: left;
+  padding: 8px 10px;
+  margin-bottom: 2px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--color-text-muted, #525252);
+  background: transparent;
+  border: none;
+  border-radius: 8px;
+  cursor: pointer;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.settings-agents-rail-item:hover {
+  background: var(--color-bg-muted, #f3f4f6);
+  color: var(--color-text-strong, #111);
+}
+
+.settings-agents-rail-item.is-active {
+  background: var(--color-bg-muted, #e5e7eb);
+  color: var(--color-text-strong, #111);
+  font-weight: 600;
+}
+
+.settings-agents-new {
+  margin: 10px 10px 0;
+  padding: 8px 10px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--color-accent, #2563eb);
+  background: transparent;
+  border: 1px dashed var(--color-border, #d1d5db);
+  border-radius: 8px;
+  cursor: pointer;
+}
+
+.settings-agents-new:hover {
+  background: var(--color-bg-muted, #f3f4f6);
+  border-style: solid;
+}
+
+.settings-agents-panel {
+  flex: 1;
+  min-width: 0;
+  padding: 16px 18px 20px;
+  background: var(--color-bg-elevated, #fff);
+  overflow-y: auto;
+}
+
+.settings-agents-panel-empty {
+  margin: 0;
+  font-size: 14px;
+  color: var(--color-text-muted, #6b7280);
+}
+
+.settings-agents-panel-meta {
+  margin: 0 0 12px;
+  font-size: 13px;
+  color: var(--color-text-muted, #6b7280);
+}
+
+.settings-agents-id-code {
+  font-size: 12px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: var(--color-bg-muted, #f3f4f6);
+  color: var(--color-text-strong, #111);
+}
+
+.settings-agents-subtitle {
+  margin: 0 0 4px;
+  font-size: 1rem;
+  font-weight: 600;
+}
+
+.settings-agents-subdesc {
+  margin-bottom: 12px !important;
+}
+
 .settings-card {
   background: var(--color-bg-elevated, #fff);
   border: 1px solid var(--color-border, #e5e7eb);
@@ -283,4 +421,65 @@
   margin: 0 0 8px;
   font-size: 13px;
   color: var(--color-danger, #dc2626);
+}
+
+.settings-soul-textarea {
+  width: 100%;
+  box-sizing: border-box;
+  margin-top: 8px;
+  padding: 12px;
+  font-size: 14px;
+  line-height: 1.5;
+  border: 1px solid var(--color-border, #e5e7eb);
+  border-radius: 10px;
+  background: var(--color-bg-muted, #f9fafb);
+  color: var(--color-text-body, #1a1a1a);
+  resize: vertical;
+  min-height: 200px;
+  font-family: inherit;
+}
+
+.settings-soul-counter {
+  margin: 8px 0 0;
+  font-size: 12px;
+  text-align: right;
+  color: var(--color-text-muted, #9ca3af);
+}
+
+.settings-soul-counter.is-over {
+  color: var(--color-danger, #dc2626);
+  font-weight: 600;
+}
+
+.settings-soul-err {
+  margin: 10px 0 0;
+  font-size: 13px;
+  color: var(--color-danger, #dc2626);
+}
+
+.settings-soul-ok {
+  margin: 8px 0 0;
+  font-size: 13px;
+  color: #059669;
+}
+
+.settings-save-soul {
+  margin-top: 14px;
+  padding: 10px 18px;
+  font-size: 14px;
+  font-weight: 600;
+  color: #fff;
+  background: var(--color-accent, #2563eb);
+  border: none;
+  border-radius: 8px;
+  cursor: pointer;
+}
+
+.settings-save-soul:hover:not(:disabled) {
+  filter: brightness(1.05);
+}
+
+.settings-save-soul:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
