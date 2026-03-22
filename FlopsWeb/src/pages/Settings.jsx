@@ -1,9 +1,11 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useAuthContext } from '../userSystem/app/index.js';
 import { useDisplaySettings } from '../context/DisplaySettingsContext.jsx';
 import AccountMenu from '../components/AccountMenu';
+import FieldTemplateBar from '../components/FieldTemplateBar';
 import UsageStatsPanel from '../components/UsageStatsPanel';
+import { API_AGENT_FIELD_TEMPLATES } from '../constants/agentFieldTemplates.js';
 import {
   USD_CNY_REFERENCE_NOTE,
   USD_TO_CNY_FIXED,
@@ -15,10 +17,26 @@ import './Settings.css';
 
 const API_USAGE = '/api/user/usage-summary';
 const API_AGENT_IDS = '/api/agentf/agent-ids';
+const API_AGENT_PROFILE = '/api/agent/profile';
+const AGENT_NAME_MAX = 64;
+const AUTO_SAVE_PROFILE_MS = 450;
+const AUTO_SAVE_SOUL_MS = 650;
 
-/** 新建 agent 时写入的初始 SOUL，与后端 prompts.DEFAULT_SOUL_SEED_FOR_NEW_USER 一致 */
-const DEFAULT_NEW_AGENT_SOUL =
-  '你是 Flops 助手，一名个人助手，具备工具调用与设备操作能力，用于帮助用户解决其提出的各类需求。';
+function normalizeSoulTemplatesFromApi(data) {
+  if (!data || typeof data !== 'object') return [];
+  const by = data.by_target;
+  if (!by || typeof by !== 'object') return [];
+  const soul = by.soul;
+  if (!Array.isArray(soul)) return [];
+  return soul.filter(
+    (t) =>
+      t &&
+      typeof t === 'object' &&
+      typeof t.id === 'string' &&
+      typeof t.label === 'string' &&
+      typeof t.content === 'string',
+  );
+}
 
 function isValidAgentId(raw) {
   const s = String(raw || '').trim();
@@ -68,6 +86,25 @@ export default function Settings() {
   const [soulErr, setSoulErr] = useState(null);
   const [soulOk, setSoulOk] = useState(false);
 
+  const [displayName, setDisplayName] = useState('');
+  const [callName, setCallName] = useState('');
+  const [profileSaving, setProfileSaving] = useState(false);
+  const [profileErr, setProfileErr] = useState(null);
+  const [profileOk, setProfileOk] = useState(false);
+
+  const [soulQuickTemplates, setSoulQuickTemplates] = useState([]);
+  const [defaultNewAgentSoul, setDefaultNewAgentSoul] = useState('');
+  const [fieldTemplatesLoading, setFieldTemplatesLoading] = useState(false);
+  const [fieldTemplatesErr, setFieldTemplatesErr] = useState(null);
+
+  const selectedAgentIdRef = useRef(null);
+  const profileBaselineRef = useRef({ agentId: null, displayName: '', callName: '' });
+  const soulBaselineRef = useRef({ agentId: null, text: '' });
+
+  useEffect(() => {
+    selectedAgentIdRef.current = selectedAgentId;
+  }, [selectedAgentId]);
+
   const loadUsage = useCallback(async () => {
     setUsageLoading(true);
     setUsageErr(null);
@@ -111,6 +148,32 @@ export default function Settings() {
     }
   }, [getAuthHeaders]);
 
+  const loadFieldTemplates = useCallback(async () => {
+    setFieldTemplatesLoading(true);
+    setFieldTemplatesErr(null);
+    try {
+      const r = await fetch(API_AGENT_FIELD_TEMPLATES, { headers: getAuthHeaders() });
+      if (!r.ok) {
+        const t = await r.text();
+        throw new Error(t || `HTTP ${r.status}`);
+      }
+      const data = await r.json();
+      setSoulQuickTemplates(normalizeSoulTemplatesFromApi(data));
+      const seed = data?.defaults?.new_agent_soul;
+      if (typeof seed === 'string') setDefaultNewAgentSoul(seed);
+    } catch (e) {
+      setFieldTemplatesErr(e?.message || String(e));
+      setSoulQuickTemplates([]);
+    } finally {
+      setFieldTemplatesLoading(false);
+    }
+  }, [getAuthHeaders]);
+
+  useEffect(() => {
+    if (activeSection !== 'agents') return;
+    loadFieldTemplates();
+  }, [activeSection, loadFieldTemplates]);
+
   useEffect(() => {
     if (activeSection !== 'agents') return;
     (async () => {
@@ -126,19 +189,38 @@ export default function Settings() {
     async (agentId) => {
       if (!agentId) {
         setSoulText('');
+        setDisplayName('');
+        setCallName('');
         return;
       }
       setSoulLoading(true);
       setSoulErr(null);
       try {
-        const r = await fetch(soulAgentfUrl(agentId, false), { headers: getAuthHeaders() });
+        const [r, pr] = await Promise.all([
+          fetch(soulAgentfUrl(agentId, false), { headers: getAuthHeaders() }),
+          fetch(`${API_AGENT_PROFILE}?agent_id=${encodeURIComponent(agentId)}`, {
+            headers: getAuthHeaders(),
+          }),
+        ]);
         if (!r.ok) {
           const t = await r.text();
           throw new Error(t || `HTTP ${r.status}`);
         }
         const data = await r.json();
-        setSoulText(typeof data.content === 'string' ? data.content : '');
+        const content = typeof data.content === 'string' ? data.content : '';
         setSoulMax(typeof data.max_chars === 'number' ? data.max_chars : 32000);
+        let disp = '';
+        let call = '';
+        if (pr.ok) {
+          const p = await pr.json();
+          disp = typeof p.display_name === 'string' ? p.display_name : '';
+          call = typeof p.call_name === 'string' ? p.call_name : '';
+        }
+        setSoulText(content);
+        setDisplayName(disp);
+        setCallName(call);
+        profileBaselineRef.current = { agentId, displayName: disp, callName: call };
+        soulBaselineRef.current = { agentId, text: content };
       } catch (e) {
         setSoulErr(e?.message || String(e));
       } finally {
@@ -153,39 +235,108 @@ export default function Settings() {
     loadSoul(selectedAgentId);
   }, [activeSection, selectedAgentId, loadSoul]);
 
-  const saveSoul = useCallback(async () => {
-    if (!selectedAgentId) return;
-    if (soulText.length > soulMax) {
-      setSoulErr(`超出上限（最多 ${soulMax} 字）`);
+  useEffect(() => {
+    if (!selectedAgentId || soulLoading) return;
+    const b = profileBaselineRef.current;
+    if (b.agentId !== selectedAgentId) return;
+    if (displayName === b.displayName && callName === b.callName) return;
+    if (displayName.length > AGENT_NAME_MAX || callName.length > AGENT_NAME_MAX) {
+      setProfileErr(`名称每项最多 ${AGENT_NAME_MAX} 字`);
       return;
     }
-    setSoulSaving(true);
-    setSoulErr(null);
-    setSoulOk(false);
-    try {
-      const r = await fetch(soulAgentfUrl(selectedAgentId, true), {
-        method: 'POST',
-        headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
-        body: JSON.stringify({ content: soulText }),
-      });
-      if (!r.ok) {
-        const t = await r.text();
-        throw new Error(t || `HTTP ${r.status}`);
+    setProfileErr(null);
+    const aid = selectedAgentId;
+    const dn = displayName;
+    const cn = callName;
+    const t = setTimeout(async () => {
+      if (selectedAgentIdRef.current !== aid) return;
+      setProfileSaving(true);
+      setProfileOk(false);
+      try {
+        const r = await fetch(API_AGENT_PROFILE, {
+          method: 'PUT',
+          headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            agent_id: aid,
+            display_name: dn,
+            call_name: cn,
+          }),
+        });
+        if (!r.ok) {
+          const errText = await r.text();
+          throw new Error(errText || `HTTP ${r.status}`);
+        }
+        const p = await r.json();
+        const nextD = typeof p.display_name === 'string' ? p.display_name : '';
+        const nextC = typeof p.call_name === 'string' ? p.call_name : '';
+        if (selectedAgentIdRef.current !== aid) return;
+        setDisplayName(nextD);
+        setCallName(nextC);
+        profileBaselineRef.current = { agentId: aid, displayName: nextD, callName: nextC };
+        setProfileOk(true);
+        setTimeout(() => setProfileOk(false), 1800);
+      } catch (e) {
+        if (selectedAgentIdRef.current === aid) {
+          setProfileErr(e?.message || String(e));
+        }
+      } finally {
+        if (selectedAgentIdRef.current === aid) {
+          setProfileSaving(false);
+        }
       }
-      const data = await r.json();
-      setSoulText(typeof data.content === 'string' ? data.content : soulText);
-      setSoulOk(true);
-      setTimeout(() => setSoulOk(false), 2000);
-      const ids = await loadAgentIds();
-      if (selectedAgentId && !ids.includes(selectedAgentId)) {
-        setSelectedAgentId(ids[0] ?? null);
-      }
-    } catch (e) {
-      setSoulErr(e?.message || String(e));
-    } finally {
-      setSoulSaving(false);
+    }, AUTO_SAVE_PROFILE_MS);
+    return () => clearTimeout(t);
+  }, [displayName, callName, selectedAgentId, soulLoading, getAuthHeaders]);
+
+  useEffect(() => {
+    if (!selectedAgentId || soulLoading) return;
+    const b = soulBaselineRef.current;
+    if (b.agentId !== selectedAgentId) return;
+    if (soulText === b.text) return;
+    if (soulText.length > soulMax) {
+      setSoulErr(`超出上限（最多 ${soulMax} 字），请删至限额内后才会自动保存`);
+      return;
     }
-  }, [getAuthHeaders, soulText, soulMax, selectedAgentId, loadAgentIds]);
+    setSoulErr(null);
+    const aid = selectedAgentId;
+    const text = soulText;
+    const t = setTimeout(async () => {
+      if (selectedAgentIdRef.current !== aid) return;
+      setSoulSaving(true);
+      setSoulOk(false);
+      try {
+        const r = await fetch(soulAgentfUrl(aid, true), {
+          method: 'POST',
+          headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+          body: JSON.stringify({ content: text }),
+        });
+        if (!r.ok) {
+          const errText = await r.text();
+          throw new Error(errText || `HTTP ${r.status}`);
+        }
+        const data = await r.json();
+        const saved = typeof data.content === 'string' ? data.content : text;
+        if (selectedAgentIdRef.current !== aid) return;
+        setSoulText(saved);
+        soulBaselineRef.current = { agentId: aid, text: saved };
+        setSoulOk(true);
+        setTimeout(() => setSoulOk(false), 1800);
+        const ids = await loadAgentIds();
+        if (selectedAgentIdRef.current === aid && aid && !ids.includes(aid)) {
+          setSelectedAgentId(ids[0] ?? null);
+        }
+      } catch (e) {
+        if (selectedAgentIdRef.current === aid) {
+          setSoulErr(e?.message || String(e));
+        }
+      } finally {
+        if (selectedAgentIdRef.current === aid) {
+          setSoulSaving(false);
+        }
+      }
+    }, AUTO_SAVE_SOUL_MS);
+    return () => clearTimeout(t);
+  }, [soulText, soulMax, selectedAgentId, soulLoading, getAuthHeaders, loadAgentIds]);
 
   const handleCreateAgent = useCallback(async () => {
     const raw = window.prompt(
@@ -205,10 +356,27 @@ export default function Settings() {
     }
     setAgentsErr(null);
     try {
+      let seed = defaultNewAgentSoul;
+      if (!seed) {
+        const tr = await fetch(API_AGENT_FIELD_TEMPLATES, { headers: getAuthHeaders() });
+        if (tr.ok) {
+          const td = await tr.json();
+          const s = td?.defaults?.new_agent_soul;
+          if (typeof s === 'string' && s) {
+            seed = s;
+            setDefaultNewAgentSoul(s);
+            setSoulQuickTemplates(normalizeSoulTemplatesFromApi(td));
+          }
+        }
+      }
+      if (!seed) {
+        window.alert('无法获取默认人设，请稍后重试或检查网络。');
+        return;
+      }
       const r = await fetch(soulAgentfUrl(id, true), {
         method: 'POST',
         headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
-        body: JSON.stringify({ content: DEFAULT_NEW_AGENT_SOUL }),
+        body: JSON.stringify({ content: seed }),
       });
       if (!r.ok) {
         const t = await r.text();
@@ -219,7 +387,7 @@ export default function Settings() {
     } catch (e) {
       setAgentsErr(e?.message || String(e));
     }
-  }, [getAuthHeaders, agentIds, loadAgentIds]);
+  }, [getAuthHeaders, agentIds, loadAgentIds, defaultNewAgentSoul]);
 
   return (
     <div className="settings-page">
@@ -358,10 +526,61 @@ export default function Settings() {
                       <p className="settings-agents-panel-meta">
                         当前：<code className="settings-agents-id-code">{soulFilePath(selectedAgentId)}</code>
                       </p>
-                      <h3 className="settings-agents-subtitle">人设（SOUL）</h3>
+                      <h3 className="settings-agents-subtitle">显示名与称呼</h3>
                       <p className="settings-card-desc settings-agents-subdesc">
-                        保存后下一条消息起，绑定到该 agent 的对话会使用此内容。
+                        显示名用于对话里每条助手回复前的标题；称呼名会写入系统提示，指导模型如何被称呼与自称（留空则仅用 SOUL
+                        与人设默认）。修改后短暂停顿即自动保存。
                       </p>
+                      <label className="settings-agent-name-label">
+                        <span className="settings-agent-name-caption">显示名（气泡标题）</span>
+                        <input
+                          type="text"
+                          className="settings-agent-name-input"
+                          value={displayName}
+                          onChange={(e) => setDisplayName(e.target.value)}
+                          placeholder="留空则用默认（如 default → FLOPS）"
+                          maxLength={AGENT_NAME_MAX}
+                          disabled={soulLoading}
+                        />
+                      </label>
+                      <label className="settings-agent-name-label">
+                        <span className="settings-agent-name-caption">称呼名（对用户/自称）</span>
+                        <input
+                          type="text"
+                          className="settings-agent-name-input"
+                          value={callName}
+                          onChange={(e) => setCallName(e.target.value)}
+                          placeholder="例如：小智"
+                          maxLength={AGENT_NAME_MAX}
+                          disabled={soulLoading}
+                        />
+                      </label>
+                      <p className="settings-soul-counter">
+                        {displayName.length} / {AGENT_NAME_MAX} · {callName.length} / {AGENT_NAME_MAX}
+                        {profileSaving ? (
+                          <span className="settings-autosave-hint"> · 正在保存…</span>
+                        ) : null}
+                      </p>
+                      {profileErr ? <p className="settings-soul-err">{profileErr}</p> : null}
+                      {profileOk ? <p className="settings-soul-ok">已自动保存</p> : null}
+                      <div className="settings-soul-section-head">
+                        <h3 className="settings-agents-subtitle settings-soul-section-title">人设（SOUL）</h3>
+                        <FieldTemplateBar
+                          className="settings-soul-template-hint"
+                          templates={soulQuickTemplates}
+                          onApply={setSoulText}
+                          hasExistingContent={Boolean(String(soulText || '').trim())}
+                          disabled={soulLoading}
+                          loading={fieldTemplatesLoading}
+                          modalTitle="插入 SOUL 模板"
+                        />
+                      </div>
+                      <p className="settings-card-desc settings-agents-subdesc">
+                        修改后短暂停顿即自动保存；下一条消息起，绑定到该 agent 的对话会使用此内容。
+                      </p>
+                      {fieldTemplatesErr ? (
+                        <p className="settings-soul-err settings-field-templates-err">{fieldTemplatesErr}</p>
+                      ) : null}
                       <textarea
                         className="settings-soul-textarea"
                         rows={12}
@@ -374,17 +593,12 @@ export default function Settings() {
                         className={`settings-soul-counter${soulText.length > soulMax ? ' is-over' : ''}`}
                       >
                         {soulText.length} / {soulMax}
+                        {soulSaving ? (
+                          <span className="settings-autosave-hint"> · 正在保存…</span>
+                        ) : null}
                       </p>
                       {soulErr ? <p className="settings-soul-err">{soulErr}</p> : null}
-                      {soulOk ? <p className="settings-soul-ok">已保存</p> : null}
-                      <button
-                        type="button"
-                        className="settings-save-soul"
-                        onClick={saveSoul}
-                        disabled={soulSaving || soulText.length > soulMax}
-                      >
-                        {soulSaving ? '保存中…' : '保存人设'}
-                      </button>
+                      {soulOk ? <p className="settings-soul-ok">已自动保存</p> : null}
                     </>
                   )}
                 </div>

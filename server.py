@@ -84,6 +84,7 @@ from tools.stream_test import typer_test_handler, progress_test_handler, generat
 from prompts import (
     build_system_prompt_plain_text,
     build_runtime_context_dict,
+    format_agent_call_name_system_section,
     format_available_packages_block,
     format_runtime_context_for_llm,
     format_user_soul_system_section,
@@ -93,12 +94,17 @@ from agentf_storage import (
     get_agentf_text,
     set_agentf_text,
     get_soul_text_for_agent,
+    get_agent_profile,
+    set_agent_profile,
     ensure_agent_soul_file_exists,
+    ensure_user_has_at_least_one_agentf_soul,
+    is_valid_bound_agent_id,
     list_agentf_soul_agent_ids,
     normalize_agentf_file_param,
     max_chars_for_path,
     resolve_conversation_bound_agent_id,
 )
+from agent_field_templates import build_agent_field_templates_payload
 try:
     from tools.proxy_config import get_proxy_url as get_llm_proxy_url
 except Exception:
@@ -3297,6 +3303,56 @@ async def list_user_agentf_agent_ids(user_id: str = Depends(get_current_user_id)
     return {"agent_ids": ids}
 
 
+@app.get("/api/agent/field-templates")
+async def get_agent_field_templates(user_id: str = Depends(get_current_user_id)):
+    """
+    快捷模板：按编辑目标（soul、memory 等）分列表，各端独立取用；非「一键填多文件」。
+    defaults.new_agent_soul 与 prompts.DEFAULT_SOUL_SEED_FOR_NEW_USER 一致。
+    """
+    return build_agent_field_templates_payload()
+
+
+@app.get("/api/agent/profile")
+async def get_agent_profile_api(
+    agent_id: str = Query(..., description="逻辑 agent_id"),
+    user_id: str = Depends(get_current_user_id),
+):
+    """读取 agent 的显示名、称呼名（对话气泡与 system 注入用）。"""
+    if not redis_client_user:
+        raise HTTPException(status_code=503, detail="Redis not ready")
+    aid = (agent_id or "").strip()
+    if not is_valid_bound_agent_id(aid):
+        raise HTTPException(status_code=400, detail="invalid agent_id")
+    return get_agent_profile(redis_client_user, user_id, aid)
+
+
+@app.put("/api/agent/profile")
+async def put_agent_profile_api(request: dict, user_id: str = Depends(get_current_user_id)):
+    """更新 agent 显示名 / 称呼名。body: { agent_id, display_name?, call_name? }；缺省字段表示不修改，空字符串表示清除。"""
+    if not redis_client_user:
+        raise HTTPException(status_code=503, detail="Redis not ready")
+    raw_id = request.get("agent_id")
+    if not isinstance(raw_id, str) or not is_valid_bound_agent_id(raw_id.strip()):
+        raise HTTPException(status_code=400, detail="invalid or missing agent_id")
+    aid = raw_id.strip()
+    display_name = request["display_name"] if "display_name" in request else None
+    call_name = request["call_name"] if "call_name" in request else None
+    if display_name is not None and not isinstance(display_name, str):
+        raise HTTPException(status_code=400, detail="display_name must be a string")
+    if call_name is not None and not isinstance(call_name, str):
+        raise HTTPException(status_code=400, detail="call_name must be a string")
+    try:
+        return set_agent_profile(
+            redis_client_user,
+            user_id,
+            aid,
+            display_name=display_name,
+            call_name=call_name,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
 @app.get("/api/models/config")
 async def get_model_config(user_id: str = Depends(get_current_user_id)):
     """获取当前用户可用模型列表与已选择模型"""
@@ -3326,7 +3382,8 @@ async def set_model_allowlist(request: dict, user_id: str = Depends(get_current_
 
 # -------------------- Chatbot APIs --------------------
 # Redis 结构说明（对话相关，使用 redis_client_user，db=7）：
-# - 键：agentf:{user_id}/{agent_id}/SOUL.md -> UTF-8 人设（canonical 为 default/SOUL.md）；旧部署可能仍有 agentf:{user_id}/SOUL.md，仅注入只读兼容；见 GET|POST /api/agentf?file=
+# - 键：agent:{user_id}:{agent_id} -> JSON 逻辑 agent（含 soul 等）；user_agents:{user_id} -> SET of agent_id（列举用，见 agentf_storage）
+# - 兼容：旧键 agentf:{user_id}/{agent_id}/SOUL.md 与 agentf:{user_id}/SOUL.md 会在 SET 为空时 reconcile 或按 agent 读取时迁入并删除；API 仍为 GET|POST /api/agentf?file=
 # - 键：conversation:{user_id}:{conversation_id} -> JSON 对话对象
 #   {
 #     "id": "conversation_id",
@@ -3808,10 +3865,19 @@ async def list_local_executors(user_id: str = Depends(get_current_user_id)):
 
 @app.post("/api/conversations")
 async def create_conversation(
+    request: Request,
     user_id: str = Depends(get_current_user_id),
     x_flops_device_id: str = Header(None, alias="X-Flops-Device-Id")
 ):
-    """创建新对话"""
+    """创建新对话。可选 JSON 体：{"bound_agent_id": "<逻辑 agent>"}（Web 新会话页选用）。"""
+    body: dict = {}
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+
     conversation_id = uuid.uuid4().hex
     now = datetime.now().isoformat()
     
@@ -3827,6 +3893,16 @@ async def create_conversation(
         "bound_device_id": x_flops_device_id or None,
         "active_device_id": x_flops_device_id or None,
     }
+
+    raw_bound = body.get("bound_agent_id")
+    if raw_bound is not None:
+        aid = str(raw_bound).strip()
+        if aid:
+            if not is_valid_bound_agent_id(aid):
+                raise HTTPException(status_code=400, detail="invalid bound_agent_id")
+            ensure_user_has_at_least_one_agentf_soul(redis_client_user, user_id)
+            ensure_agent_soul_file_exists(redis_client_user, user_id, aid)
+            conversation["bound_agent_id"] = aid
     
     # 保存对话
     key = f"conversation:{user_id}:{conversation_id}"
@@ -3835,7 +3911,13 @@ async def create_conversation(
     # 添加到用户对话列表
     conversations_key = f"conversations:{user_id}"
     redis_client_user.sadd(conversations_key, conversation_id)
-    
+
+    ba = str(conversation.get("bound_agent_id") or "").strip()
+    if ba and is_valid_bound_agent_id(ba):
+        conversation["agent_profile"] = get_agent_profile(redis_client_user, user_id, ba)
+    else:
+        conversation["agent_profile"] = {"agent_id": "", "display_name": "", "call_name": ""}
+
     return conversation
 
 @app.get("/api/conversations")
@@ -3923,6 +4005,11 @@ async def get_conversation(conversation_id: str, user_id: str = Depends(get_curr
         dirty = True
     if dirty:
         redis_client_user.set(key, json.dumps(conversation))
+    ba = str(conversation.get("bound_agent_id") or "").strip()
+    if ba and is_valid_bound_agent_id(ba):
+        conversation["agent_profile"] = get_agent_profile(redis_client_user, user_id, ba)
+    else:
+        conversation["agent_profile"] = {"agent_id": "", "display_name": "", "call_name": ""}
     return conversation
 
 
@@ -4484,7 +4571,10 @@ async def chat_stream(
                         bound_agent_id = _bound_agent
                     ensure_agent_soul_file_exists(redis_client_user, user_id, bound_agent_id)
                     soul_raw = get_soul_text_for_agent(redis_client_user, user_id, bound_agent_id)
-                    soul_section = format_user_soul_system_section(soul_raw)
+                    _prof = get_agent_profile(redis_client_user, user_id, bound_agent_id)
+                    soul_section = format_agent_call_name_system_section(
+                        _prof.get("call_name", "")
+                    ) + format_user_soul_system_section(soul_raw)
                     system_content = (
                         soul_section
                         + build_system_prompt_plain_text(
