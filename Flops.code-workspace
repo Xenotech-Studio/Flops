@@ -11,6 +11,12 @@
 		},
 		{
 			"path": "../FlowDoc"
+		},
+		{
+			"path": "../FlowTask"
+		},
+		{
+			"path": "../flowtaskserver"
 		}
 	]
 }
