@@ -293,6 +293,33 @@
   opacity: 0.8;
 }
 
+/* 输入框下方：模型 + 助手（agent）同一行 */
+.chat-composer-model-agent-row {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 10px 16px;
+  width: 100%;
+  margin-top: -4px;
+  margin-bottom: 0;
+  padding: 0 var(--space-header-x) var(--space-gap-lg);
+  box-sizing: border-box;
+}
+
+.chat-composer-model-agent-row .agent-picker-row {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  color: var(--color-text-muted);
+  font-size: 13px;
+  line-height: 1.25;
+}
+
+.chat-composer-model-agent-row .chat-agent-readonly-label {
+  user-select: none;
+}
+
 /* 输入框下方模型选择（与 Desktop ModelPicker 对齐） */
 .chat-composer-wrap .model-row {
   width: 100%;
@@ -302,6 +329,16 @@
   margin-bottom: 0;
   padding: 0 var(--space-header-x) var(--space-gap-lg);
   box-sizing: border-box;
+}
+
+/* 与 agent 并排时覆盖上一段：避免 width:100% 把助手挤到下一行（特异性高于 .chat-composer-wrap .model-row） */
+.chat-composer-wrap .chat-composer-model-agent-row > .model-row {
+  width: auto;
+  max-width: 100%;
+  flex: 0 1 auto;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
 }
 
 .chat-composer-wrap .model-select-wrap {

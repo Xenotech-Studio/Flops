@@ -97,6 +97,17 @@ REPLY_STYLE_AT_END = """
 """
 
 
+def format_agent_call_name_system_section(call_name: str) -> str:
+    """
+    将「称呼/自称」注入 system，紧挨用户 SOUL 之前。
+    call_name 为空则不注入。
+    """
+    n = (call_name or "").strip()
+    if not n:
+        return ""
+    return f"【称呼与自称】\n用户可用「{n}」称呼你；你在回复中自称时也请使用「{n}」。\n\n"
+
+
 def format_user_soul_system_section(soul_text: str) -> str:
     """
     将用户编辑的 SOUL 拼入单条 system 消息最开头（若有内容）。

@@ -13,8 +13,8 @@
 - **默认用户为 steven**：不传 --user 时，若环境变量 FLOPS_PRINT_SYSTEM_USER 也未设置，则 user_id=steven 并连接 Redis。
   显式 `--user ""` 时不连 Redis；SOUL 段使用与新建用户相同的种子正文（`DEFAULT_SOUL_SEED_FOR_NEW_USER`），便于本地看结构。
 - 也可通过 FLOPS_PRINT_SYSTEM_USER 覆盖默认用户（在未传 --user 时生效）。
-- 连接 Redis 后会在解析前调用 ensure_user_has_at_least_one_agentf_soul：用户没有任何 <agent_id>/SOUL.md 时，
-  会迁移旧根键 SOUL.md 到 default/SOUL.md，否则写入种子 default/SOUL.md（与线上一致）。
+- 连接 Redis 后会在解析前调用 ensure_user_has_at_least_one_agentf_soul：用户没有任何 agent 记录时，
+  会 reconcile 旧 agentf: 键或写入 default agent（JSON + user_agents SET，与线上一致）。
 - 未指定 --agent 时：在 ensure 之后取 list_agentf_soul_agent_ids 的**字母序第一个**，与主对话里
   resolve_conversation_bound_agent_id 在「未绑定/非法绑定」时的选择一致（不再单独优先 default）。
 
@@ -39,6 +39,7 @@ import redis
 from agentf_storage import (
     ensure_agent_soul_file_exists,
     ensure_user_has_at_least_one_agentf_soul,
+    get_agent_profile,
     get_agentf_text,
     list_agentf_soul_agent_ids,
 )
@@ -46,6 +47,7 @@ from prompts import (
     DEFAULT_SOUL_SEED_FOR_NEW_USER,
     build_system_prompt_plain_text,
     build_runtime_context_dict,
+    format_agent_call_name_system_section,
     format_available_packages_block,
     format_runtime_context_for_llm,
     format_user_soul_system_section,
@@ -205,7 +207,15 @@ def main():
     runtime_dict = _example_runtime_dict(opened_packages)
 
     agent_label, soul_raw, all_agent_ids, resolve_note = _resolve_soul(r, user_id, args.agent)
-    soul_section = format_user_soul_system_section(soul_raw)
+    _agent_profile = None
+    if r and user_id and agent_label:
+        _agent_profile = get_agent_profile(r, user_id, agent_label)
+    _call_for_prompt = (
+        (_agent_profile or {}).get("call_name", "") if _agent_profile else ""
+    )
+    soul_section = format_agent_call_name_system_section(
+        _call_for_prompt
+    ) + format_user_soul_system_section(soul_raw)
 
     system_content = (
         soul_section
@@ -234,7 +244,13 @@ def main():
     print(f"# 示例用户问题: {example_user_question}")
     _uid_disp = repr(user_id) if user_id else "（未设置，未连 Redis）"
     print(f"# user_id: {_uid_disp}")
+    if _agent_profile is not None:
+        _dn_disp = repr(_agent_profile.get("display_name") or "")
+        _cn_disp = repr(_agent_profile.get("call_name") or "")
+    else:
+        _dn_disp = _cn_disp = "（未连 Redis 或未读）"
     print(f"# agent: {agent_label!r} ｜ SOUL 解析: {resolve_note}")
+    print(f"# agent profile: display_name={_dn_disp} call_name={_cn_disp}")
     if all_agent_ids:
         print(f"# 该用户全部 agent_id（SOUL 键）: {', '.join(all_agent_ids)}")
     print(f"# SOUL 段非空: {bool((soul_raw or '').strip())}（平台 core 固定为「上文 SOUL」衔接，无无-SOUL 分支）")

@@ -25,6 +25,7 @@ import { mergeToolResultChunk } from '../utils/toolResultPatch.js';
 import ConversationList from '../components/ConversationList';
 import AccountMenu from '../components/AccountMenu';
 import ModelPicker from '../components/ModelPicker';
+import AgentPicker from '../components/AgentPicker';
 import { useDisplaySettings } from '../context/DisplaySettingsContext.jsx';
 import { ADMIN_USER_IDS } from '../constants.js';
 import './Chat.css';
@@ -37,6 +38,12 @@ const TOOL_PACKAGE_NAV_NAMES = ['open_tool_packages', 'close_tool_packages'];
 
 function isToolPackageNav(name) {
   return TOOL_PACKAGE_NAV_NAMES.includes(name);
+}
+
+function formatAgentDisplayLabel(agentId) {
+  const s = String(agentId || '').trim();
+  if (!s || s === 'default') return 'FLOPS';
+  return s;
 }
 
 function getToolPackageNavLabel(name, args) {
@@ -105,6 +112,11 @@ export default function Chat() {
   });
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const modelMenuRef = useRef(null);
+  const [agentIds, setAgentIds] = useState([]);
+  const [draftAgentId, setDraftAgentId] = useState(null);
+  const [draftAgentProfile, setDraftAgentProfile] = useState({ display_name: '', call_name: '' });
+  const [agentMenuOpen, setAgentMenuOpen] = useState(false);
+  const agentMenuRef = useRef(null);
   const messagesEndRef = useRef(null);
 
   const setToolCardMode = useCallback((k, m) => {
@@ -166,6 +178,64 @@ export default function Chat() {
       ac.abort();
     };
   }, [conversationId, token, navigate, getAuthHeaders]);
+
+  /** 首页新会话草稿：拉取可选逻辑 agent 列表 */
+  useEffect(() => {
+    if (!token || conversationId) return;
+    const ac = new AbortController();
+    (async () => {
+      try {
+        const res = await fetch(`${API_BASE}/agentf/agent-ids`, {
+          headers: getAuthHeaders(),
+          signal: ac.signal,
+        });
+        if (!res.ok) return;
+        const data = await res.json();
+        const ids = Array.isArray(data.agent_ids) ? data.agent_ids.map(String) : [];
+        setAgentIds(ids);
+      } catch (e) {
+        if (e?.name !== 'AbortError') {
+          /* 可选：列表失败时仍可发首条消息，由服务端解析默认 agent */
+        }
+      }
+    })();
+    return () => ac.abort();
+  }, [token, conversationId, getAuthHeaders]);
+
+  /** 草稿页默认选中字母序第一个 agent（与 resolve_conversation_bound_agent_id 一致） */
+  useEffect(() => {
+    if (conversationId) return;
+    if (!agentIds.length) return;
+    setDraftAgentId((prev) => (prev && agentIds.includes(prev) ? prev : agentIds[0]));
+  }, [conversationId, agentIds]);
+
+  /** 首页草稿：拉取当前选中 agent 的显示名等（用于气泡标签） */
+  useEffect(() => {
+    if (!token || conversationId || !draftAgentId) return;
+    const ac = new AbortController();
+    (async () => {
+      try {
+        const res = await fetch(
+          `${API_BASE}/agent/profile?agent_id=${encodeURIComponent(draftAgentId)}`,
+          { headers: getAuthHeaders(), signal: ac.signal },
+        );
+        if (!res.ok) {
+          setDraftAgentProfile({ display_name: '', call_name: '' });
+          return;
+        }
+        const data = await res.json();
+        setDraftAgentProfile({
+          display_name: typeof data.display_name === 'string' ? data.display_name : '',
+          call_name: typeof data.call_name === 'string' ? data.call_name : '',
+        });
+      } catch (e) {
+        if (e?.name !== 'AbortError') {
+          setDraftAgentProfile({ display_name: '', call_name: '' });
+        }
+      }
+    })();
+    return () => ac.abort();
+  }, [token, conversationId, draftAgentId, getAuthHeaders]);
 
   useEffect(() => {
     if (!token) return;
@@ -286,22 +356,59 @@ export default function Chat() {
     [modelConfigSnapshot, modelOptions, getAuthHeaders],
   );
 
+  const agentPickerOptions = useMemo(
+    () => agentIds.map((id) => ({ value: id, label: formatAgentDisplayLabel(id) })),
+    [agentIds],
+  );
+
+  const composerAgentLabel = useMemo(() => {
+    const fromProf = (conversation?.agent_profile?.display_name || '').trim();
+    if (fromProf) return fromProf;
+    if (conversationId) {
+      const bound = String(conversation?.bound_agent_id || '').trim();
+      return formatAgentDisplayLabel(bound || 'default');
+    }
+    const draftDn = (draftAgentProfile.display_name || '').trim();
+    if (draftDn) return draftDn;
+    return formatAgentDisplayLabel(draftAgentId);
+  }, [
+    conversationId,
+    conversation?.bound_agent_id,
+    conversation?.agent_profile?.display_name,
+    draftAgentId,
+    draftAgentProfile.display_name,
+  ]);
+
+  /** 每条助手气泡与流式占位左侧标题（与 composer 区 agent 标签一致） */
+  const assistantBubbleName = composerAgentLabel;
+
+  const handleSelectAgent = useCallback((agentId) => {
+    const id = String(agentId || '').trim();
+    if (!id) return;
+    setDraftAgentId(id);
+    setAgentMenuOpen(false);
+  }, []);
+
   useEffect(() => {
-    if (!modelMenuOpen) return;
+    if (!modelMenuOpen && !agentMenuOpen) return;
     function handleDocumentPointerDown(event) {
-      if (modelMenuRef.current && !modelMenuRef.current.contains(event.target)) {
+      if (modelMenuOpen && modelMenuRef.current && !modelMenuRef.current.contains(event.target)) {
         setModelMenuOpen(false);
+      }
+      if (agentMenuOpen && agentMenuRef.current && !agentMenuRef.current.contains(event.target)) {
+        setAgentMenuOpen(false);
       }
     }
     document.addEventListener('mousedown', handleDocumentPointerDown);
     return () => document.removeEventListener('mousedown', handleDocumentPointerDown);
-  }, [modelMenuOpen]);
+  }, [modelMenuOpen, agentMenuOpen]);
 
   /** 切换路由会话时清掉「上一会话」的流式块与思考条，避免 sayMessage 的 assistant 块挂到新会话上（finally 在换页时可能故意不清 streaming 以免竞态） */
   useEffect(() => {
     setCurrentAssistantBlocks([]);
     setThinkingStatus('');
     setStreamingFromResume(false);
+    setAgentMenuOpen(false);
     if (skipOutboundStreamResetOnRouteRef.current) {
       skipOutboundStreamResetOnRouteRef.current = false;
     } else {
@@ -690,9 +797,14 @@ export default function Chat() {
 
     if (!currentConversationId) {
       try {
+        const createBody =
+          draftAgentId && typeof draftAgentId === 'string' && draftAgentId.trim()
+            ? JSON.stringify({ bound_agent_id: draftAgentId.trim() })
+            : '{}';
         const createResponse = await fetch(`${API_BASE}/conversations`, {
           method: 'POST',
           headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+          body: createBody,
         });
         if (!createResponse.ok) throw new Error('创建对话失败');
         const newConv = await createResponse.json();
@@ -1545,7 +1657,7 @@ export default function Chat() {
               return (
                 <div key={`assistant-${idx}`} className="assistant-bubble-wrap">
                   <div className="bubble assistant-bubble">
-                    <span className="bubble-role">Flops</span>
+                    <span className="bubble-role">{assistantBubbleName}</span>
                     {msg.blocks && msg.blocks.length > 0 ? (
                       <>
                         <div className="tool-cards-wrap">
@@ -1598,7 +1710,9 @@ export default function Chat() {
           {!conversationFetchLoading && streaming ? (
             <div className="assistant-bubble-wrap">
               <div className="bubble assistant-bubble">
-                <span className="bubble-role">Flops ({streamStatusLabel})</span>
+                <span className="bubble-role">
+                  {assistantBubbleName} ({streamStatusLabel})
+                </span>
                 {streamBlocks.length > 0 ? (
                   <div className="tool-cards-wrap">
                     {streamBlocks.map((block, blockIdx) => renderBlock(block, blockIdx, 'stream', true))}
@@ -1641,19 +1755,39 @@ export default function Chat() {
               {loading || streaming ? '发送中...' : '发送'}
             </button>
           </div>
-          {modelOptions.length > 0 ? (
-            <ModelPicker
-              menuRef={modelMenuRef}
-              isOpen={modelMenuOpen}
-              onOpenChange={setModelMenuOpen}
-              selectedModel={modelConfigSnapshot.selected_model || ''}
-              selectedModelLabel={selectedModelLabel}
-              options={modelOptions}
-              modelPriceReference={modelConfigSnapshot.model_price_reference}
-              showModelPriceInDropdown={showTokenUsageInChat}
-              onSelect={handleSelectModel}
-            />
-          ) : null}
+          {(modelOptions.length > 0 || token) && (
+            <div className="chat-composer-model-agent-row">
+              {modelOptions.length > 0 ? (
+                <ModelPicker
+                  menuRef={modelMenuRef}
+                  isOpen={modelMenuOpen}
+                  onOpenChange={setModelMenuOpen}
+                  selectedModel={modelConfigSnapshot.selected_model || ''}
+                  selectedModelLabel={selectedModelLabel}
+                  options={modelOptions}
+                  modelPriceReference={modelConfigSnapshot.model_price_reference}
+                  showModelPriceInDropdown={showTokenUsageInChat}
+                  onSelect={handleSelectModel}
+                />
+              ) : null}
+              {token ? (
+                <AgentPicker
+                  menuRef={agentMenuRef}
+                  isOpen={agentMenuOpen}
+                  onOpenChange={setAgentMenuOpen}
+                  readOnly={Boolean(conversationId) || agentPickerOptions.length === 0}
+                  displayLabel={composerAgentLabel}
+                  options={agentPickerOptions}
+                  selectedAgentId={
+                    conversationId
+                      ? String(conversation?.bound_agent_id || '').trim()
+                      : String(draftAgentId || '').trim()
+                  }
+                  onSelect={handleSelectAgent}
+                />
+              ) : null}
+            </div>
+          )}
         </div>
       </div>
     </div>

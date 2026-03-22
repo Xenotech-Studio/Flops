@@ -22,7 +22,8 @@ export default function ConversationList({ onNewChat }) {
     
     // 监听对话更新事件
     const handleUpdate = () => {
-      loadConversations();
+      // 回复结束等场景会频繁触发：后台刷新即可，避免清空列表造成闪烁
+      loadConversations({ silent: true });
     };
     window.addEventListener('conversation-updated', handleUpdate);
     window.addEventListener('conversation-changed', handleUpdate);
@@ -104,9 +105,10 @@ export default function ConversationList({ onNewChat }) {
     // 仅用 token：getAuthHeaders 在 Provider 里每 render 新建，放入 deps 会导致反复断连
   }, [token]);
 
-  const loadConversations = async () => {
+  const loadConversations = async (opts = {}) => {
+    const silent = Boolean(opts.silent);
     try {
-      setLoading(true);
+      if (!silent) setLoading(true);
       const response = await fetch(`${API_BASE}/conversations`, {
         headers: getAuthHeaders(),
       });
@@ -138,7 +140,7 @@ export default function ConversationList({ onNewChat }) {
     } catch (error) {
       console.error('加载对话列表失败:', error);
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   };
 
