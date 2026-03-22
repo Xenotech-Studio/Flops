@@ -3308,9 +3308,13 @@ class _ChatV2Run:
             self.subscribers.discard(q)
 
     async def snapshot(self, replay_from: int = 0) -> Tuple[List[str], bool]:
+        """复制 buffer 必须在锁外完成：大 buffer 时 list(slice) 很慢，若占锁会阻塞
+        get_conversation 里的 is_active() 等短临界区，表现为有 running 时 GET 偶发数百 ms+。"""
+        idx = max(0, int(replay_from or 0))
         async with self.lock:
-            idx = max(0, int(replay_from or 0))
-            return list(self.buffer[idx:]), self.done
+            done = self.done
+        # 单线程事件循环下 list() 不 await；此处与 append 交错只会多带几条尾部 chunk，对 SSE replay 可接受。
+        return list(self.buffer[idx:]), done
 
     async def is_active(self) -> bool:
         async with self.lock:
