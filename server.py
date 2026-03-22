@@ -86,7 +86,18 @@ from prompts import (
     build_runtime_context_dict,
     format_available_packages_block,
     format_runtime_context_for_llm,
+    format_user_soul_system_section,
     REPLY_STYLE_AT_END,
+)
+from agentf_storage import (
+    get_agentf_text,
+    set_agentf_text,
+    get_soul_text_for_agent,
+    ensure_agent_soul_file_exists,
+    list_agentf_soul_agent_ids,
+    normalize_agentf_file_param,
+    max_chars_for_path,
+    resolve_conversation_bound_agent_id,
 )
 try:
     from tools.proxy_config import get_proxy_url as get_llm_proxy_url
@@ -3213,6 +3224,79 @@ async def save_layout_preferences(prefs: dict, user_id: str = Depends(get_curren
     return {"message": "ok", "preferences": current}
 
 
+@app.get("/api/agentf")
+async def get_agentf(
+    file: str = Query(..., description="逻辑路径，须含 agent_id，如 default/SOUL.md"),
+    meta: Optional[str] = Query(None, description="传 1/true 时返回 JSON（含 max_chars）；否则仅返回文件正文 text/plain"),
+    user_id: str = Depends(get_current_user_id),
+):
+    """
+    读取当前用户的逻辑 agent 文件。阶段 0 仅允许 <agent_id>/SOUL.md（如 default/SOUL.md）。
+    例：GET /api/agentf?file=default/SOUL.md&meta=1
+    """
+    if not redis_client_user:
+        raise HTTPException(status_code=503, detail="Redis not ready")
+    try:
+        rel = normalize_agentf_file_param(file)
+        text = get_agentf_text(redis_client_user, user_id, rel)
+        max_c = max_chars_for_path(rel)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    want_meta = str(meta or "").strip().lower() in ("1", "true", "yes", "on")
+    if want_meta:
+        return {"content": text, "file": rel, "max_chars": max_c}
+    return PlainTextResponse(text, media_type="text/plain; charset=utf-8")
+
+
+@app.put("/api/agentf")
+@app.post("/api/agentf")
+async def put_agentf(
+    request: Request,
+    file: str = Query(..., description="逻辑路径，如 default/SOUL.md"),
+    user_id: str = Depends(get_current_user_id),
+):
+    """
+    写入逻辑 agent 文件。Body 可为 text/plain（全文）或 JSON {\"content\":\"...\"}。
+    例：POST /api/agentf?file=default/SOUL.md
+    """
+    if not redis_client_user:
+        raise HTTPException(status_code=503, detail="Redis not ready")
+    try:
+        rel = normalize_agentf_file_param(file)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    raw = await request.body()
+    ct = (request.headers.get("content-type") or "").split(";")[0].strip().lower()
+    if ct == "application/json":
+        try:
+            obj = json.loads(raw.decode("utf-8") or "{}")
+        except json.JSONDecodeError:
+            raise HTTPException(status_code=400, detail="invalid JSON body")
+        if not isinstance(obj, dict) or "content" not in obj:
+            raise HTTPException(status_code=400, detail='JSON body must include "content" string field')
+        c = obj.get("content")
+        if c is not None and not isinstance(c, str):
+            raise HTTPException(status_code=400, detail="content must be a string")
+        payload_text = c if isinstance(c, str) else ""
+    else:
+        payload_text = raw.decode("utf-8", errors="replace")
+    try:
+        saved = set_agentf_text(redis_client_user, user_id, rel, payload_text)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    max_c = max_chars_for_path(rel)
+    return {"message": "ok", "content": saved, "file": rel, "max_chars": max_c}
+
+
+@app.get("/api/agentf/agent-ids")
+async def list_user_agentf_agent_ids(user_id: str = Depends(get_current_user_id)):
+    """返回当前用户已存在 SOUL 键的逻辑 agent_id 列表（字母序，与 Redis 扫描一致）。"""
+    if not redis_client_user:
+        raise HTTPException(status_code=503, detail="Redis not ready")
+    ids = list_agentf_soul_agent_ids(redis_client_user, user_id)
+    return {"agent_ids": ids}
+
+
 @app.get("/api/models/config")
 async def get_model_config(user_id: str = Depends(get_current_user_id)):
     """获取当前用户可用模型列表与已选择模型"""
@@ -3242,10 +3326,12 @@ async def set_model_allowlist(request: dict, user_id: str = Depends(get_current_
 
 # -------------------- Chatbot APIs --------------------
 # Redis 结构说明（对话相关，使用 redis_client_user，db=7）：
+# - 键：agentf:{user_id}/{agent_id}/SOUL.md -> UTF-8 人设（canonical 为 default/SOUL.md）；旧部署可能仍有 agentf:{user_id}/SOUL.md，仅注入只读兼容；见 GET|POST /api/agentf?file=
 # - 键：conversation:{user_id}:{conversation_id} -> JSON 对话对象
 #   {
 #     "id": "conversation_id",
 #     "user_id": "user_id",
+#     "bound_agent_id": "default",  // 逻辑 agent；缺省/非法时绑定字母序第一个已有 SOUL；已声明但键缺失时会补建该 agent 的 SOUL.md（不偷偷改绑到 default）
 #     "title": "对话标题",
 #     "created_at": "2024-01-01T00:00:00",
 #     "updated_at": "2024-01-01T00:00:00",
@@ -4138,7 +4224,19 @@ async def chat_stream(
             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 保存用户消息到Redis")
             conversation["messages"] = messages
             redis_client_user.set(key, json.dumps(conversation))
-        
+
+        _bound_agent, _bound_agent_persisted = resolve_conversation_bound_agent_id(
+            redis_client_user,
+            user_id,
+            conversation_id,
+            conversation,
+            redis_key=key,
+        )
+        logger.info(
+            f"[{request_id}] {get_time_offset(request_start_time)} "
+            f"逻辑 agent: {_bound_agent!r}, 绑定写回 Redis: {_bound_agent_persisted}"
+        )
+
         # 准备发送给 LLM 的消息
         # 用户消息的 metadata（发送时间等）通过紧挨在其前的 system 消息传递，不写入用户 content，避免模型误判、前端误展示
         def _format_message_metadata(meta: dict) -> str:
@@ -4381,8 +4479,15 @@ async def chat_stream(
                             "executor.cursor.agent": "执行端已安装 Cursor CLI（cursor 在 PATH），可通过 local_cursor_agent 工具在该端运行 Cursor Agent 完成代码级任务。本系统「支持 Cursor」即指有在线执行端具备此能力。",
                         },
                     )
+                    bound_agent_id = str(latest_conversation.get("bound_agent_id") or "").strip()
+                    if not bound_agent_id:
+                        bound_agent_id = _bound_agent
+                    ensure_agent_soul_file_exists(redis_client_user, user_id, bound_agent_id)
+                    soul_raw = get_soul_text_for_agent(redis_client_user, user_id, bound_agent_id)
+                    soul_section = format_user_soul_system_section(soul_raw)
                     system_content = (
-                        build_system_prompt_plain_text(
+                        soul_section
+                        + build_system_prompt_plain_text(
                             package_catalog=package_catalog,
                             glossary=runtime_dict.get("glossary"),
                         )

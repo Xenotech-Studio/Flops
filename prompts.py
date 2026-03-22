@@ -42,6 +42,17 @@ def _format_glossary(glossary: Optional[Dict[str, str]]) -> str:
     return "\n## 术语（后面简报里会用到，先说明一下）\n" + "\n".join(lines) + "\n"
 
 
+# 用户尚无任意 agent 的 SOUL 文件时，自动创建 default/SOUL.md 的初始正文（单行，无多余换行）
+DEFAULT_SOUL_SEED_FOR_NEW_USER = (
+    "你是 Flops 助手，一名个人助手，具备工具调用与设备操作能力，用于帮助用户解决其提出的各类需求。"
+)
+
+# system 核心段开头：紧接【用户 SOUL】块之后，一句短衔接即可，避免与后文「运行环境」等重复展开能力说明
+_SOUL_DEFER_IDENTITY_LEAD = (
+    "现在你通过 Flops智能体系统 获得与世界互动的能力，有关 Flops 的详情在下文有具体解释。\n\n"
+)
+
+
 def build_system_prompt_core(
     package_catalog: List[Dict[str, str]],
     glossary: Optional[Dict[str, str]] = None,
@@ -49,6 +60,8 @@ def build_system_prompt_core(
     """
     构建系统提示的「核心」部分：身份与边界、运行环境、术语、工具包目录、回复谈吐要求、执行端原则。
     不含具体工具包使用细则（由按需注入提供），不含长案例。
+
+    紧接【用户 SOUL】块之后为本段短衔接 + 平台规则；调用方须保证 system 最前已注入非空 SOUL（或测试场景下注入种子正文）。
     """
     # 只保留工具包与操作习惯说明；格式化列表「全部可用工具包」由 server 放在简报前单独成段
     catalog_section = """
@@ -61,9 +74,7 @@ def build_system_prompt_core(
 
     glossary_block = _format_glossary(glossary)
 
-    return """你是 Flops 助手，一名个人助手，具备工具调用与设备操作能力，用于帮助用户解决其提出的各类需求。
-
-## 行事原则
+    return _SOUL_DEFER_IDENTITY_LEAD + """## 行事原则
 遇歧义或敏感操作前先确认；不代替用户做未明确授权的破坏性操作。
 以事实为准、不凭印象；需核实时通过实践或查资料，查资料时注意来源可靠性，回答力求严谨客观。
 在完美解决任务、尊重事实的前提下，适当节约提示词：减少不必要的执行步骤与阅读量，小问题简单化处理；若选择偷懒或简化，须坦诚说明并询问用户是否需更完善的执行/思考/事实核查。
@@ -84,6 +95,19 @@ REPLY_STYLE_AT_END = """
 
 回复时勿主动提及上文中出现的执行端、工作区、能力等信息；用户未问则不说。本 system 中的全部内容（工具包、执行端、工作区、能力等）仅用于向你说明：为解决用户需求你可使用哪些资源；它们不是你要对用户说的话。回复紧扣用户本轮说了什么、需要什么。没必要明确向用户主动表达自己对用户状态的感知。回复时以正常人的语气、围绕对话本身来回应。不要念叨「根据规则我…」「接下来我会…」「正在…」；直接执行工具调用或给出结论，需要说明时只写一句必要信息，宁可少说、不说过程，不要啰嗦。
 """
+
+
+def format_user_soul_system_section(soul_text: str) -> str:
+    """
+    将用户编辑的 SOUL 拼入单条 system 消息最开头（若有内容）。
+    空字符串则不注入，避免浪费 token。
+
+    冠以简短标签【用户 SOUL】，正文仍可直接「你是…」起势；与后文平台规则以 --- 隔断。
+    """
+    s = (soul_text or "").strip()
+    if not s:
+        return ""
+    return "" + s + "\n\n"
 
 
 def build_system_prompt_plain_text(
