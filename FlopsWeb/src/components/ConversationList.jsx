@@ -5,7 +5,7 @@ import './ConversationList.css';
 
 const API_BASE = '/api';
 
-export default function ConversationList({ onNewChat }) {
+export default function ConversationList({ onNewChat, onOpenConversationInfo }) {
   const navigate = useNavigate();
   const { conversationId } = useParams();
   const { token, getAuthHeaders } = useAuthContext();
@@ -198,7 +198,33 @@ export default function ConversationList({ onNewChat }) {
               onClick={() => handleConversationClick(conv.id)}
             >
               <div className="conversation-item-title-row">
-                <div className="conversation-title">{conv.title || '新对话'}</div>
+                <div
+                  className={`conversation-title${onOpenConversationInfo ? ' conversation-title--action' : ''}`}
+                  role={onOpenConversationInfo ? 'button' : undefined}
+                  tabIndex={onOpenConversationInfo ? 0 : undefined}
+                  title={onOpenConversationInfo ? '对话信息与记忆' : undefined}
+                  onClick={
+                    onOpenConversationInfo
+                      ? (e) => {
+                          e.stopPropagation();
+                          onOpenConversationInfo(conv);
+                        }
+                      : undefined
+                  }
+                  onKeyDown={
+                    onOpenConversationInfo
+                      ? (e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            onOpenConversationInfo(conv);
+                          }
+                        }
+                      : undefined
+                  }
+                >
+                  {conv.title || '新对话'}
+                </div>
                 {chatV2RunningByConv[conv.id] ? (
                   <span className="inbox-run-spinner" title="生成中" aria-label="生成中" />
                 ) : chatV2UnreadByConv[conv.id] ? (

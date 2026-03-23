@@ -1,0 +1,1046 @@
+# -*- coding: utf-8 -*-
+"""
+记忆管理员（迷你 agent）：在 assistant 完成一轮回复后，根据本轮对话与当前记忆快照，
+通过**分阶段**多轮对话 + function call 写入：对话级印象 → 今日按日 → MEMORY_RECENT → MEMORY.md。
+
+每步单独一条 user 消息说明该层在系统设计中的职责与维护策略；模型在本步内自决读/改，并以 memory_steward_done 结束该步。
+文件类三层均使用与主对话 local_edit_file 相同的「精确 old_string → new_string」局部替换（禁止整文件覆盖）。
+
+关闭：环境变量 FLOPS_MEMORY_STEWARD=0（或 false/off/no）。
+每步最大工具轮数：FLOPS_MEMORY_STEWARD_MAX_TURNS（默认 8，按「对话→今日→近期→长期」各算一步）。
+文件日志：llmlogs/<user_id>/<conversation_id>_memstew.log（关闭：FLOPS_MEMORY_STEWARD_LOG=0）。
+所用模型与当前会话主模型一致（传入的 main_model_id / 用户所选模型）。
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import traceback
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+
+import litellm
+
+from agentf_storage import (
+    AGENTF_MEMORY_DAY_MAX_CHARS,
+    AGENTF_MEMORY_MAX_CHARS,
+    AGENTF_MEMORY_RECENT_MAX_CHARS,
+    AGENTF_CONV_IMPRESSION_SEGMENT_MAX_CHARS,
+    apply_conversation_impression_segment,
+    ensure_agent_soul_file_exists,
+    get_agentf_text,
+    set_agentf_text,
+    sync_agent_memory_day_conv_snippet_for_conversation_redis,
+)
+from tools.auxiliary_litellm import get_litellm_model_and_kwargs
+from tools.usage_metering import parse_usage_from_chunk_or_response
+
+logger = logging.getLogger(__name__)
+
+# 写入 llmlogs/<user_id>/<conversation_id>_memstew.log；关闭：FLOPS_MEMORY_STEWARD_LOG=0
+_MEMORY_TARGET_ENUM = ["day", "recent", "long"]
+
+# memory_apply_edit 专用保留 old_string（整串相等才触发，勿与普通片段混淆）
+_MEMSTEW_OLD_APPEND_END = "END"
+_MEMSTEW_OLD_REPLACE_ALL = "ALL"
+
+# 工具结果写入日志时，单字段（如 memory_read 的 content）最大长度
+_MEMSTEW_LOG_MAX_FIELD = 4000
+_MEMSTEW_LOG_MAX_ARG = 1200
+
+
+def _sanitize_log_path(s: str) -> str:
+    """与 server._sanitize_log_path 一致：文件名/目录名安全字符。"""
+    if not s or not isinstance(s, str):
+        return "unknown"
+    s = re.sub(r"[^\w\-.]", "_", s.strip())
+    return s[:200] if s else "unknown"
+
+
+def memstew_log_file_path(user_id: str, conversation_id: str) -> Path:
+    """
+    记忆 steward 专用日志路径（与主会话 llmlogs/<uid>/<cid>.log 同目录，文件名 <cid>_memstew.log）。
+    """
+    base = Path(__file__).resolve().parent / "llmlogs"
+    u = _sanitize_log_path(user_id)
+    c = _sanitize_log_path(conversation_id or "unknown")
+    return base / u / f"{c}_memstew.log"
+
+
+def append_memstew_log(user_id: str, conversation_id: str, text: str) -> None:
+    """
+    向 memstew 日志追加一行或多行（供 server 在异步任务外层捕获异常时写入，便于与本轮 steward 日志同文件）。
+    """
+    if not _memstew_log_enabled():
+        return
+    try:
+        path = memstew_log_file_path(user_id, conversation_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(text.rstrip() + "\n")
+    except Exception:
+        pass
+
+
+def _memstew_log_enabled() -> bool:
+    return (os.getenv("FLOPS_MEMORY_STEWARD_LOG") or "1").strip().lower() not in (
+        "0",
+        "false",
+        "off",
+        "no",
+    )
+
+
+def _open_memstew_log_file(user_id: str, conversation_id: str) -> Optional[Any]:
+    if not _memstew_log_enabled():
+        return None
+    try:
+        path = memstew_log_file_path(user_id, conversation_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        return open(path, "a", encoding="utf-8")
+    except Exception:
+        return None
+
+
+def _memstew_log_line(log_file: Optional[Any], msg: str) -> None:
+    if not log_file:
+        return
+    try:
+        log_file.write(msg.rstrip() + "\n")
+        log_file.flush()
+    except Exception:
+        pass
+
+
+def _format_tool_args_for_log(fn_name: str, args: dict) -> str:
+    if not args:
+        return "{}"
+    a = dict(args)
+    if fn_name == "memory_apply_edit":
+        for k in ("old_string", "new_string"):
+            v = a.get(k)
+            if isinstance(v, str) and len(v) > _MEMSTEW_LOG_MAX_ARG:
+                a[k] = v[:_MEMSTEW_LOG_MAX_ARG] + f"…（共 {len(v)} 字符）"
+    try:
+        return json.dumps(a, ensure_ascii=False)
+    except Exception:
+        return str(a)[:2000]
+
+
+def _format_tool_result_for_log(result_str: str) -> str:
+    raw = result_str or ""
+    try:
+        o = json.loads(raw)
+        if isinstance(o, dict) and isinstance(o.get("content"), str):
+            c = o["content"]
+            if len(c) > _MEMSTEW_LOG_MAX_FIELD:
+                o["content"] = (
+                    c[:_MEMSTEW_LOG_MAX_FIELD] + f"\n…（日志截断，全文 {len(c)} 字符）"
+                )
+            return json.dumps(o, ensure_ascii=False)
+    except Exception:
+        pass
+    if len(raw) > 8000:
+        return raw[:8000] + "…（截断）"
+    return raw
+
+MEMORY_STEWARD_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "memory_read_file",
+            "description": (
+                "读取允许的记忆文件全文（UTF-8）。对某 target 执行 memory_apply_edit 之前必须先读取该 target，"
+                "以便 old_string 与磁盘一致。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "target": {
+                        "type": "string",
+                        "enum": _MEMORY_TARGET_ENUM,
+                        "description": "day=今日按日 md；recent=MEMORY_RECENT.md；long=MEMORY.md（长期）",
+                    },
+                },
+                "required": ["target"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "memory_apply_edit",
+            "description": (
+                "对记忆文件写入。默认：在全文找到与 old_string 完全一致的连续片段，替换为 new_string（空 new_string 表示删除该段）；"
+                "old_string 必须恰好出现一次，否则失败。"
+                "保留字（整串精确匹配，不可用于普通替换）："
+                "old_string 为字面量 END 表示在文件末尾追加 new_string（非空文件时自动补一个换行再接）；"
+                "old_string 为字面量 ALL 表示用 new_string 全文替换整个文件（慎用，需先 read）。"
+                "若文件当前为空（或仅空白）且要首次写入，可令 old_string 为空串、new_string 为全文。"
+                "优先最小局部替换；仅在确有必要时使用 END/ALL。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "target": {
+                        "type": "string",
+                        "enum": _MEMORY_TARGET_ENUM,
+                        "description": "要修改的记忆文件，含义同 memory_read_file",
+                    },
+                    "old_string": {
+                        "type": "string",
+                        "description": (
+                            "替换目标：与文件逐字一致的片段；或空串仅当文件为空时首次写入；"
+                            "或保留字 END（末尾追加）、ALL（全文替换）"
+                        ),
+                    },
+                    "new_string": {
+                        "type": "string",
+                        "description": "替换后内容、追加内容或全文；ALL 时为完整新文件正文",
+                    },
+                },
+                "required": ["target", "old_string", "new_string"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "update_conversation_impression",
+            "description": (
+                "写入本会话当前活跃时段的简练摘要（与按日/近期/长期记忆独立）。"
+                "仅当用户消息里提供了会话 id 时可用；否则不要调用。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "conversation_impression_markdown": {
+                        "type": "string",
+                        "description": "本会话当前时段的简练摘要（Markdown）",
+                    },
+                },
+                "required": ["conversation_impression_markdown"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "memory_steward_done",
+            "description": (
+                "结束**当前步骤**（对应当前 user 消息所指的那一类记忆）。"
+                "无论本步是否写入，都必须调用一次，系统才会进入下一类记忆的指引。"
+                "不要在本步未结束时提前结束整个四步流程。"
+            ),
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+]
+
+# 分阶段执行顺序（与 user 消息注入顺序一致）
+_MEMORY_STEWARD_PHASE_ORDER: Tuple[str, ...] = ("conversation", "day", "recent", "long")
+
+# 各步允许的文件类 target（conversation 步无文件）
+_PHASE_ALLOWED_TARGETS: Dict[str, Set[str]] = {
+    "conversation": set(),
+    "day": {"day"},
+    "recent": {"recent"},
+    "long": {"long"},
+}
+
+
+def _tools_for_phase(phase: str) -> List[dict]:
+    """conversation 步仅印象 + done；其余步为读/改文件 + done。"""
+    names_conv = {"update_conversation_impression", "memory_steward_done"}
+    names_file = {"memory_read_file", "memory_apply_edit", "memory_steward_done"}
+    want = names_conv if phase == "conversation" else names_file
+    out: List[dict] = []
+    for t in MEMORY_STEWARD_TOOLS:
+        fn = t.get("function") or {}
+        if fn.get("name") in want:
+            out.append(t)
+    return out
+
+
+def _memory_steward_system_prompt() -> str:
+    return """你是 Flops 的「记忆 steward」（记忆管理员），按阶段分步执行：主对话里的助手不能直接改分层记忆，由你通过工具唯一写入口落库。
+
+【系统分层（设计要点）】
+1) 对话级印象：挂在**当前会话**的 Redis 记录上（按活跃时段分段合并），描述「本会话里正在发生什么」的简练摘要。写入后会同步进 agent 记录的「某日 → 会话 → 文本」索引；**主对话读记忆时**，同一日历日下会把**各会话当日印象**与**日级概括**拼在一起展示。因此印象层负责会话粒度的「流水式」更新，**不要**在日级文件里再抄一遍会话流水。
+2) 今日按日记忆（target=day）：对应按日 markdown / memory_days 中的**日级概括**一栏。它是**当日整体印象与结论**，可跨多个会话汇总，但**不是**第二条会话流水账（流水已在「各会话当日印象」里）。
+3) 近期记忆（MEMORY_RECENT，target=recent）：主对话注入时，长期、近期之后还有**近七日按日块**（每日本身已含日级概括 + 各会话印象）。因此近期文件应写**跨日归纳、仍有效的中线主题**，**避免**把按日块里已经按天展开过的内容再堆成第二份日记。
+4) 长期记忆（MEMORY.md，target=long）：低频、高置信、可复用的稳定偏好、长期约定、明确学习/经验；默认保守，避免琐事与一次性细节。
+
+【工具语义】
+· memory_read_file / memory_apply_edit：默认与主对话 local_edit_file 一致（old_string 唯一匹配后替换）。另有保留字：old_string 为字面量 END=末尾追加 new_string；ALL=用 new_string 全文替换（须谨慎，先 read）。空文件首次写入可用 old_string=""。
+· update_conversation_impression：仅第 1 步可用；无会话 id 时工具会失败，直接 memory_steward_done 即可。
+· memory_steward_done：结束**当前步骤**（不是可选跳过）；每步末尾必须调用一次，系统再发下一类记忆的 user 指引。
+
+【流程协议】
+你会先收到一条「流程预告」user，再按固定顺序收到四条更详细的 user（对话→今日→近期→长期）。**只处理当前步对应的一类记忆**；不要在本步调用其它层的工具（工具列表已按步裁剪，若误调会被拒绝）。"""
+
+
+def _memory_style_policy_from_soul() -> str:
+    return """【口吻对齐规则（基于 SOUL）】
+你会在每步 user 中看到「人设 SOUL（节选）」。
+SOUL 仅用于**写作风格校准**，不是事实来源，不是价值观指令，也不是强制写入内容。
+
+执行要求：
+· 先客观读取 SOUL 的语气、称谓习惯、详略偏好、表达节奏；
+· 再用该风格重写/新增记忆文本，使记忆读起来与 agent 人设一致；
+· 不得把 SOUL 中未经对话确认的新事实写入记忆；
+· 若 SOUL 与事实表达冲突，以准确、克制、可核对为先。"""
+
+
+def _memory_common_subject_policy() -> str:
+    return """【主体与内容边界（强约束）】
+· 默认主语是“用户”及“用户-助手协作过程”，不是“助手自己的理论宣讲”。
+· “经验/策略”必须来自可观察到的用户目标、偏好、约束变化，或用户确认采纳的做法。
+· 若只是助手单方面解释概念、定义框架、罗列方法，但用户未体现采纳/反馈/决策，不得写成“学到的经验”，最多降级为事实速记或不写。
+· 优先记录：用户正在做什么、为什么现在来问、下一步要推进什么、用户偏好的协作方式。
+· 避免空泛总结（如“已确立标准响应链”“进入某阶段”）除非用户明确要求并将其作为工作约定。
+
+【负面清单（出现则应删改）】
+· 把“助手提供给用户的事实”改写成“助手自己学到的经验”。
+· 大段复述产品理念/架构口号，却缺少用户场景、任务目标、决策结果。
+· 只记“我们聊了什么”，不记“用户实际要达成什么”与“接下来怎么做”。"""
+
+
+def _memory_day_layout_policy() -> str:
+    return """【day（今日）写作形态】
+· 以“当日整体概括”为目标，尽量写成一整段连贯叙述（单段优先）。
+· 可在一段内自然包含：今天发生了什么、用户当前意图/卡点、下一步方向；不要拆成三段标题体。
+· 会话级细粒度流水已在对话印象层，不在 day 里重复展开。"""
+
+
+def _memory_recent_layout_policy() -> str:
+    return """【recent（三段式，仅用于近期记忆）】
+写入或重写时，优先维持/整理为三段结构（允许仅保留有内容的段）：
+1) 发生了什么 / 经历了什么（主体）
+2) 学到了什么经验教训 / 可复用策略（主体）
+3) 事实速记（辅助）
+
+权重要求：
+· “经历 + 经验”合计应 ≥ 50%；
+· “事实速记”应 ≤ 50%，且保持简短，不堆砌百科式背景。
+
+与主对话读记忆的层次关系（避免重复劳动）：
+· 近七日按日块已在主对话里提供「分日」信息，近期文件勿再逐日复述，只写跨日仍成立的归纳或跟进主题。"""
+
+
+def _memory_long_layout_policy() -> str:
+    return """【long（长期）写作形态】
+· 不强制三段式；以“稳定、可复用、可长期成立”优先，结构从简。
+· 默认低频修改，宁缺毋滥；仅写长期偏好、持久约定、可迁移经验。"""
+
+
+def _user_preview_memstew() -> str:
+    return """【流程预告｜四步分阶段】
+
+接下来将按**固定顺序**维护四类记忆，每一步我会单独发一条 user 消息，补充该层在系统设计里的职责与维护要点。你在**当前步**内自行决定是否读取、是否局部修改；完成本步（含「确认无须改」）后，**必须**调用 `memory_steward_done`，不要提前结束整个流程或抢做下一步。
+
+顺序：**① 对话级印象 → ② 今日按日 → ③ 近期 MEMORY_RECENT → ④ 长期 MEMORY.md**。
+
+下面请等待下一条 user（第 1 步：对话级印象）。"""
+
+
+def _synthetic_ack_preview() -> str:
+    return "收到。我会严格按步执行；每步结束时会调用 memory_steward_done。请发送第 1 步指引。"
+
+
+def _synthetic_phase_closed(phase_label: str) -> str:
+    return f"（{phase_label} 已结束，系统即将发送下一步指引。）"
+
+
+def _shared_context_block(conv_note: str, today_iso: str, dialog_text: str, soul_text: str) -> str:
+    style_policy = _memory_style_policy_from_soul()
+    return (
+        f"{conv_note}\n"
+        f"今日日期（day 文件键）：{today_iso}\n\n"
+        f"{style_policy}\n\n"
+        f"【人设 SOUL（节选，仅用于口吻对齐）】\n{soul_text or '（空）'}\n\n"
+        f"【本轮对话摘录】\n{dialog_text}\n"
+    )
+
+
+def _user_phase_conversation(conv_note: str, today_iso: str, dialog_text: str, soul_text: str) -> str:
+    body = _shared_context_block(conv_note, today_iso, dialog_text, soul_text)
+    return f"""【第 1 步：对话级印象】
+
+【本层在系统里的位置】
+写在**当前会话**的 Redis 中，按活跃间隔合并段落；供**同一会话**后续轮次快速回忆「我们正在聊什么、刚达成什么共识」，不替代按日/近期/长期文件。
+
+【维护要点】
+· 适合：本轮新出现的、对**继续对话**有帮助的语境、称谓、临时结论、待办线索（仍偏本会话内）。
+· 这些摘要会在 agent 侧按日历日编入「各会话当日印象」，与「日级概括」一起在主对话里按日展示；因此**不要**指望在日级文件里重复本会话的细粒度流水。
+· 不适合：明显应进长期的事实、整段技术教程、密钥与隐私；这些留给后三步判断。
+· 若无会话 id，本步无法写入印象，直接 `memory_steward_done`。
+· 仍要用简练 Markdown；宁短勿滥。
+
+{body}
+本步**仅**可使用：update_conversation_impression、memory_steward_done。完成后调用 memory_steward_done。"""
+
+
+def _user_phase_day(
+    conv_note: str,
+    today_iso: str,
+    dialog_text: str,
+    preview_today: str,
+    soul_text: str,
+) -> str:
+    body = _shared_context_block(conv_note, today_iso, dialog_text, soul_text)
+    common = _memory_common_subject_policy()
+    day_layout = _memory_day_layout_policy()
+    return f"""【第 2 步：今日按日记忆（target=day）】
+
+【本层在系统里的位置】
+对应 agent 的按日 markdown（日历键 {today_iso}）中的**日级概括**。主对话里同一日历日还会展示「各会话当日印象」（来自第 1 步写入、按会话汇总的摘要），二者**读时拼接**，因此本层**只写当日整体印象与结论**，不要写成第二条会话流水账。
+
+【维护要点】
+· 更新频率：**相对较高**；有新事实、进度、当日约定时，用 memory_read_file 取全文后再 memory_apply_edit 做局部替换。
+· 仍避免流水账式堆砌；与后两步分工：今日偏「今天内」、近期偏「跨日仍在窗口内」、长期偏「可复用很久」。
+
+{common}
+
+{day_layout}
+
+【当前今日文件节选（编辑前务必 read 全文）】
+{preview_today or "（空）"}
+
+{body}
+本步**仅**允许 target=day。完成后调用 memory_steward_done。"""
+
+
+def _user_phase_recent(
+    conv_note: str,
+    today_iso: str,
+    dialog_text: str,
+    preview_recent: str,
+    soul_text: str,
+) -> str:
+    body = _shared_context_block(conv_note, today_iso, dialog_text, soul_text)
+    common = _memory_common_subject_policy()
+    recent_layout = _memory_recent_layout_policy()
+    return f"""【第 3 步：近期记忆 MEMORY_RECENT（target=recent）】
+
+【本层在系统里的位置】
+跨日滚动摘要，承接「最近仍相关」但尚未沉淀到长期的内容。主对话注入时，**近七日按日块**已经按天提供了日级概括 + 各会话印象，因此本文件应写**跨日主题级**的归纳（仍有效的中线结论、跨会话仍适用的跟进），**不要**再逐日复制「日记式」流水。
+
+【维护要点】
+· 更新频率：**较高**；对话里出现新的中期约定、跨日跟进项、阶段性结论时，read 全文后局部改。
+· 不要把明显一次性或纯寒暄写进来；长期金句留给第 4 步。
+· 近期记忆应优先回答四件事：用户这段时间在推进什么、卡在什么、偏好怎样协作、下一步最可能做什么。
+· 若本轮主要是你在解释概念，而用户没有给出新的目标/选择/反馈，不要硬写“经验教训”段，宁可少写或不写。
+
+{common}
+
+{recent_layout}
+
+【当前 MEMORY_RECENT 节选（编辑前务必 read 全文）】
+{preview_recent or "（空）"}
+
+{body}
+本步**仅**允许 target=recent。完成后调用 memory_steward_done。"""
+
+
+def _user_phase_long(
+    conv_note: str,
+    today_iso: str,
+    dialog_text: str,
+    preview_long: str,
+    soul_text: str,
+) -> str:
+    body = _shared_context_block(conv_note, today_iso, dialog_text, soul_text)
+    common = _memory_common_subject_policy()
+    long_layout = _memory_long_layout_policy()
+    return f"""【第 4 步：长期记忆 MEMORY.md（target=long）】
+
+【本层在系统里的位置】
+长期稳定偏好、可复用学习/经验、持久约定；注入主对话系统提示时的「压舱石」。**默认低频次修改**。
+
+【维护要点】
+· **仅当**信息明确、可跨周月复用、属于学习/经验/稳定偏好/长期约定时才写入或修订；琐事、一次性任务细节、当日情绪类内容应拒绝进本层。
+· 不确定则**不改**，直接 memory_steward_done。
+· 任何修改必须先 read 全文，再局部替换。
+
+{common}
+
+{long_layout}
+
+【当前 MEMORY.md 节选（编辑前务必 read 全文）】
+{preview_long or "（空）"}
+
+{body}
+本步**仅**允许 target=long。完成后调用 memory_steward_done（亦为整轮四步的收尾）。"""
+
+
+def _phase_user_message(
+    phase: str,
+    conv_note: str,
+    today_iso: str,
+    dialog_text: str,
+    preview_today: str,
+    preview_recent: str,
+    preview_long: str,
+    soul_text: str,
+) -> str:
+    if phase == "conversation":
+        return _user_phase_conversation(conv_note, today_iso, dialog_text, soul_text)
+    if phase == "day":
+        return _user_phase_day(conv_note, today_iso, dialog_text, preview_today, soul_text)
+    if phase == "recent":
+        return _user_phase_recent(conv_note, today_iso, dialog_text, preview_recent, soul_text)
+    if phase == "long":
+        return _user_phase_long(conv_note, today_iso, dialog_text, preview_long, soul_text)
+    return ""
+
+
+def _phase_log_label(phase: str) -> str:
+    return {
+        "conversation": "第1步·对话印象",
+        "day": "第2步·今日",
+        "recent": "第3步·近期",
+        "long": "第4步·长期",
+    }.get(phase, phase)
+
+
+def _memory_steward_enabled() -> bool:
+    v = (os.getenv("FLOPS_MEMORY_STEWARD") or "1").strip().lower()
+    return v not in ("0", "false", "off", "no")
+
+
+def _memory_steward_max_turns() -> int:
+    try:
+        n = int((os.getenv("FLOPS_MEMORY_STEWARD_MAX_TURNS") or "8").strip())
+    except ValueError:
+        n = 8
+    return max(1, min(n, 24))
+
+
+def _truncate(s: str, max_chars: int) -> str:
+    t = (s or "").replace("\r\n", "\n").replace("\r", "\n")
+    if len(t) <= max_chars:
+        return t
+    suffix = "\n\n…（系统截断）"
+    return t[: max(0, max_chars - len(suffix))] + suffix
+
+
+def _merge_usage(
+    acc: Optional[Dict[str, int]],
+    step: Optional[Dict[str, int]],
+) -> Optional[Dict[str, int]]:
+    if not step:
+        return acc
+    if not acc:
+        return dict(step)
+    return {
+        "prompt_tokens": int(acc.get("prompt_tokens", 0)) + int(step.get("prompt_tokens", 0)),
+        "completion_tokens": int(acc.get("completion_tokens", 0)) + int(step.get("completion_tokens", 0)),
+        "total_tokens": int(acc.get("total_tokens", 0)) + int(step.get("total_tokens", 0)),
+    }
+
+
+def _format_dialog_for_steward(messages: List[dict], max_messages: int, max_content_chars: int) -> str:
+    lines = []
+    for msg in messages[-max_messages:]:
+        role = msg.get("role") or "unknown"
+        content = msg.get("content") or ""
+        if not isinstance(content, str):
+            content = str(content)
+        if len(content) > max_content_chars:
+            content = content[:max_content_chars] + "…"
+        if role == "user":
+            lines.append(f"【用户】{content}")
+        elif role == "assistant":
+            lines.append(f"【助手】{content}")
+        else:
+            lines.append(f"【{role}】{content}")
+    return "\n\n".join(lines) if lines else "（无内容）"
+
+
+def _resolve_memory_path(agent_id: str, today_iso: str, target: str) -> Tuple[Optional[str], int, str]:
+    """返回 (redis_path, max_chars, applied_label)。"""
+    aid = (agent_id or "").strip()
+    t = (target or "").strip().lower()
+    if t == "day":
+        return f"{aid}/memory/{today_iso}.md", AGENTF_MEMORY_DAY_MAX_CHARS, "memory_day"
+    if t == "recent":
+        return f"{aid}/MEMORY_RECENT.md", AGENTF_MEMORY_RECENT_MAX_CHARS, "memory_recent"
+    if t == "long":
+        return f"{aid}/MEMORY.md", AGENTF_MEMORY_MAX_CHARS, "memory_long"
+    return None, 0, ""
+
+
+def _apply_exact_replace(current: str, old_string: str, new_string: str) -> Tuple[Optional[str], str]:
+    """
+    返回 (new_full_text, error_message)。error 非空表示失败。
+    new_string 不做 strip，与 local_edit 一致按字面替换。
+    保留字：old_string 为 END / ALL 时走特殊语义（见工具说明）。
+    """
+    cur = (current or "").replace("\r\n", "\n").replace("\r", "\n")
+    old = old_string if isinstance(old_string, str) else ""
+    new = new_string if isinstance(new_string, str) else ""
+
+    if old == _MEMSTEW_OLD_APPEND_END:
+        if not cur.strip():
+            return new, ""
+        if cur.endswith("\n"):
+            return cur + new, ""
+        return cur + "\n" + new, ""
+
+    if old == _MEMSTEW_OLD_REPLACE_ALL:
+        return new, ""
+
+    if old == "":
+        if not cur.strip():
+            return new, ""
+        return None, "old_string 为空仅允许在目标文件当前为空（或仅空白）时用于首次写入"
+
+    n = cur.count(old)
+    if n == 0:
+        return None, "未找到与 old_string 完全一致的片段（请先 memory_read_file 核对全文）"
+    if n > 1:
+        return None, f"old_string 在文件中出现 {n} 次，请加长锚点使唯一匹配"
+    return cur.replace(old, new, 1), ""
+
+
+def _parse_tool_arguments(raw: Any) -> dict:
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str):
+        try:
+            o = json.loads(raw)
+            return o if isinstance(o, dict) else {}
+        except Exception:
+            return {}
+    return {}
+
+
+def _tool_call_to_message_dict(tc: Any) -> dict:
+    fn = getattr(tc, "function", None)
+    name = getattr(fn, "name", None) or ""
+    raw_args = getattr(fn, "arguments", None) if fn is not None else None
+    if isinstance(raw_args, dict):
+        args_str = json.dumps(raw_args, ensure_ascii=False)
+    elif isinstance(raw_args, str):
+        args_str = raw_args
+    else:
+        args_str = "{}"
+    return {
+        "id": getattr(tc, "id", "") or "",
+        "type": getattr(tc, "type", None) or "function",
+        "function": {"name": name, "arguments": args_str},
+    }
+
+
+def _assistant_message_to_dict(message: Any) -> dict:
+    role = getattr(message, "role", None) or "assistant"
+    content = getattr(message, "content", None)
+    tool_calls = getattr(message, "tool_calls", None)
+    out: Dict[str, Any] = {
+        "role": role,
+        "content": content if content is not None else None,
+    }
+    if tool_calls:
+        out["tool_calls"] = [_tool_call_to_message_dict(tc) for tc in tool_calls]
+    return out
+
+
+def _execute_memory_steward_tool(
+    name: str,
+    args: dict,
+    r: Any,
+    uid: str,
+    aid: str,
+    today_iso: str,
+    conv_id: str,
+    request_id: str,
+    request_start_time: float,
+    get_time_offset: Callable[[float], str],
+    applied: Set[str],
+    phase: str,
+) -> str:
+    if name == "memory_steward_done":
+        return json.dumps({"ok": True, "message": "已结束"}, ensure_ascii=False)
+
+    if name == "memory_read_file":
+        if phase == "conversation":
+            return json.dumps(
+                {
+                    "ok": False,
+                    "error": "本步（对话印象）不允许读取文件类记忆，请用 update_conversation_impression 或 memory_steward_done",
+                },
+                ensure_ascii=False,
+            )
+        tgt = (args.get("target") or "").strip().lower()
+        allowed = _PHASE_ALLOWED_TARGETS.get(phase, set())
+        if tgt not in allowed:
+            return json.dumps(
+                {
+                    "ok": False,
+                    "error": f"本步仅允许 target∈{sorted(allowed)}，当前为 {tgt!r}",
+                },
+                ensure_ascii=False,
+            )
+        path, _, _ = _resolve_memory_path(aid, today_iso, tgt)
+        if not path:
+            return json.dumps({"ok": False, "error": "未知 target"}, ensure_ascii=False)
+        raw = get_agentf_text(r, uid, path)
+        text = (raw or "").replace("\r\n", "\n").replace("\r", "\n")
+        # 不在此截断：否则模型看不到全文，old_string 无法与磁盘一致（写入侧已有 max 字符上限）
+        return json.dumps(
+            {"ok": True, "target": tgt, "content": text},
+            ensure_ascii=False,
+        )
+
+    if name == "memory_apply_edit":
+        if phase == "conversation":
+            return json.dumps(
+                {
+                    "ok": False,
+                    "error": "本步（对话印象）不允许 memory_apply_edit",
+                },
+                ensure_ascii=False,
+            )
+        tgt = (args.get("target") or "").strip().lower()
+        allowed = _PHASE_ALLOWED_TARGETS.get(phase, set())
+        if tgt not in allowed:
+            return json.dumps(
+                {
+                    "ok": False,
+                    "error": f"本步仅允许 target∈{sorted(allowed)}，当前为 {tgt!r}",
+                },
+                ensure_ascii=False,
+            )
+        path, max_c, label = _resolve_memory_path(aid, today_iso, tgt)
+        if not path:
+            return json.dumps({"ok": False, "error": "未知 target"}, ensure_ascii=False)
+        old_string = args.get("old_string")
+        new_string = args.get("new_string")
+        if not isinstance(old_string, str):
+            old_string = "" if old_string is None else str(old_string)
+        if not isinstance(new_string, str):
+            new_string = "" if new_string is None else str(new_string)
+
+        current = (get_agentf_text(r, uid, path) or "").replace("\r\n", "\n").replace("\r", "\n")
+        new_full, err = _apply_exact_replace(current, old_string, new_string)
+        if err:
+            return json.dumps({"ok": False, "error": err}, ensure_ascii=False)
+        assert new_full is not None
+        body = _truncate(new_full, max_c)
+        try:
+            set_agentf_text(r, uid, path, body)
+            applied.add(label)
+            return json.dumps({"ok": True, "target": tgt, "message": "已写入"}, ensure_ascii=False)
+        except Exception as e:
+            logger.warning(
+                "[%s] %s 记忆 steward 写入失败 (%s): %s",
+                request_id,
+                get_time_offset(request_start_time),
+                path,
+                e,
+                exc_info=False,
+            )
+            return json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False)
+
+    if name == "update_conversation_impression":
+        if phase != "conversation":
+            return json.dumps(
+                {
+                    "ok": False,
+                    "error": "update_conversation_impression 仅在第 1 步（对话印象）可用",
+                },
+                ensure_ascii=False,
+            )
+        cid = (conv_id or "").strip()
+        if not cid:
+            return json.dumps(
+                {"ok": False, "error": "当前无会话 id，不能写入对话级印象"},
+                ensure_ascii=False,
+            )
+        cbody = args.get("conversation_impression_markdown")
+        if not isinstance(cbody, str):
+            cbody = ""
+        cbody = _truncate(cbody, AGENTF_CONV_IMPRESSION_SEGMENT_MAX_CHARS).strip()
+        if not cbody:
+            return json.dumps({"ok": False, "error": "摘要为空"}, ensure_ascii=False)
+        try:
+            if apply_conversation_impression_segment(
+                r,
+                uid,
+                cid,
+                cbody,
+                calendar_day=today_iso,
+            ):
+                sync_agent_memory_day_conv_snippet_for_conversation_redis(r, uid, aid, cid, today_iso)
+                applied.add("conversation_impression")
+                return json.dumps({"ok": True, "message": "对话印象已更新"}, ensure_ascii=False)
+            return json.dumps(
+                {
+                    "ok": False,
+                    "error": "未能写入（会话 Redis 记录不存在、日历日无效或内容为空）",
+                },
+                ensure_ascii=False,
+            )
+        except Exception as e:
+            logger.warning(
+                "[%s] %s 记忆 steward 写入对话印象失败: %s",
+                request_id,
+                get_time_offset(request_start_time),
+                e,
+                exc_info=False,
+            )
+            return json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False)
+
+    return json.dumps({"ok": False, "error": f"未知工具: {name}"}, ensure_ascii=False)
+
+
+def run_memory_steward_after_turn_sync(
+    r: Any,
+    user_id: str,
+    agent_id: str,
+    messages: List[dict],
+    main_model_id: str,
+    request_id: str,
+    request_start_time: float,
+    get_time_offset: Callable[[float], str],
+    today_iso: str,
+    conversation_id: str = "",
+) -> Tuple[Optional[dict], List[str]]:
+    """
+    同步调用记忆管理员。返回 (usage_dict|None, applied_labels)。
+    失败或跳过时 usage 可能为 None；applied_labels 为实际写入过的逻辑名列表。
+    """
+    if not _memory_steward_enabled():
+        return None, []
+
+    uid = (user_id or "").strip()
+    aid = (agent_id or "").strip()
+    if not r or not uid or not aid or not messages:
+        return None, []
+
+    preview_long = _truncate(
+        get_agentf_text(r, uid, f"{aid}/MEMORY.md"),
+        6000,
+    )
+    preview_recent = _truncate(
+        get_agentf_text(r, uid, f"{aid}/MEMORY_RECENT.md"),
+        4000,
+    )
+    preview_soul = _truncate(
+        get_agentf_text(r, uid, f"{aid}/SOUL.md"),
+        2500,
+    )
+    day_path = f"{aid}/memory/{today_iso}.md"
+    preview_today = _truncate(get_agentf_text(r, uid, day_path), 2000)
+
+    dialog_text = _format_dialog_for_steward(messages, max_messages=14, max_content_chars=900)
+
+    conv_id = (conversation_id or "").strip()
+    conv_note = (
+        f"当前会话 id：{conv_id or '（未知）'}\n"
+        + (
+            "第 1 步中，若有会话 id，可将值得记住的内容用 update_conversation_impression 写入（本会话当前时段简练摘要）。\n"
+            if conv_id
+            else "当前无会话 id：第 1 步无法写入对话印象，直接 memory_steward_done 即可。\n"
+        )
+    )
+
+    logical_model = (main_model_id or "").strip()
+    if not logical_model:
+        logger.warning(
+            "[%s] %s 记忆 steward 跳过：主模型 id 为空",
+            request_id,
+            get_time_offset(request_start_time),
+        )
+        return None, []
+
+    applied_set: Set[str] = set()
+    usage_acc: Optional[Dict[str, int]] = None
+    max_turns = _memory_steward_max_turns()
+    log_f = _open_memstew_log_file(uid, conv_id or "unknown")
+
+    try:
+        _memstew_log_line(
+            log_f,
+            f"{datetime.now().isoformat()} === memory_steward start (phased) "
+            f"request_id={request_id} model={logical_model} agent_id={aid} "
+            f"conversation_id={conv_id or '(empty)'} today={today_iso} max_turns_per_phase={max_turns}",
+        )
+        ensure_agent_soul_file_exists(r, uid, aid)
+        _lm_model, _lm_kw = get_litellm_model_and_kwargs(logical_model)
+        msg_list: List[dict] = [
+            {"role": "system", "content": _memory_steward_system_prompt()},
+            {"role": "user", "content": _user_preview_memstew()},
+            {"role": "assistant", "content": _synthetic_ack_preview()},
+        ]
+
+        for phase in _MEMORY_STEWARD_PHASE_ORDER:
+            phase_user = _phase_user_message(
+                phase,
+                conv_note,
+                today_iso,
+                dialog_text,
+                preview_today,
+                preview_recent,
+                preview_long,
+                preview_soul,
+            )
+            msg_list.append({"role": "user", "content": phase_user})
+            tools = _tools_for_phase(phase)
+            phase_label = _phase_log_label(phase)
+            _memstew_log_line(log_f, f"=== phase {phase} ({phase_label})")
+
+            saw_done_this_phase = False
+            nudged_no_tools = False
+            for turn_i in range(max_turns):
+                _memstew_log_line(log_f, f"--- turn {turn_i + 1}/{max_turns} [{phase}]")
+                response = litellm.completion(
+                    model=_lm_model,
+                    messages=msg_list,
+                    tools=tools,
+                    tool_choice="auto",
+                    temperature=0,
+                    **_lm_kw,
+                )
+                step_u = parse_usage_from_chunk_or_response(response)
+                usage_acc = _merge_usage(usage_acc, step_u)
+                if step_u:
+                    _memstew_log_line(log_f, f"usage_step: {step_u}")
+
+                if not hasattr(response, "choices") or not response.choices:
+                    _memstew_log_line(log_f, "(no choices in response, stop phase)")
+                    break
+                message = response.choices[0].message
+                tool_calls = getattr(message, "tool_calls", None)
+                ac = getattr(message, "content", None)
+                if ac:
+                    _memstew_log_line(
+                        log_f,
+                        "assistant_text: " + _truncate(str(ac), 1500),
+                    )
+
+                if not tool_calls:
+                    if not nudged_no_tools:
+                        nudged_no_tools = True
+                        _memstew_log_line(
+                            log_f,
+                            "(no tool_calls — nudge: require memory_steward_done or read/edit)",
+                        )
+                        msg_list.append(
+                            {
+                                "role": "user",
+                                "content": (
+                                    "【系统提示】本步尚未调用任何工具。"
+                                    "若无须写入本层记忆，请调用 memory_steward_done 结束本步；"
+                                    "若要改文件须先 memory_read_file 再 memory_apply_edit。"
+                                    "不要仅回复纯文字。"
+                                ),
+                            },
+                        )
+                        continue
+                    _memstew_log_line(log_f, "(no tool_calls after nudge, end phase)")
+                    break
+
+                msg_list.append(_assistant_message_to_dict(message))
+
+                saw_done = False
+                for tc in tool_calls:
+                    fn = getattr(tc, "function", None)
+                    fn_name = getattr(fn, "name", None) or ""
+                    args = _parse_tool_arguments(getattr(fn, "arguments", None) if fn else None)
+                    tid = getattr(tc, "id", None) or ""
+                    _memstew_log_line(
+                        log_f,
+                        f"tool_call {fn_name} id={tid} args={_format_tool_args_for_log(fn_name, args)}",
+                    )
+                    result = _execute_memory_steward_tool(
+                        fn_name,
+                        args,
+                        r,
+                        uid,
+                        aid,
+                        today_iso,
+                        conv_id,
+                        request_id,
+                        request_start_time,
+                        get_time_offset,
+                        applied_set,
+                        phase,
+                    )
+                    _memstew_log_line(
+                        log_f,
+                        f"tool_result {fn_name}: {_format_tool_result_for_log(result)}",
+                    )
+                    msg_list.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tid,
+                            "content": result,
+                        }
+                    )
+                    if fn_name == "memory_steward_done":
+                        saw_done = True
+
+                if saw_done:
+                    saw_done_this_phase = True
+                    _memstew_log_line(log_f, "(memory_steward_done, next phase)")
+                    break
+
+            if not saw_done_this_phase:
+                _memstew_log_line(
+                    log_f,
+                    f"WARNING phase {phase} ended without memory_steward_done",
+                )
+
+            msg_list.append(
+                {
+                    "role": "assistant",
+                    "content": _synthetic_phase_closed(phase_label),
+                }
+            )
+
+        applied = sorted(applied_set)
+        _memstew_log_line(
+            log_f,
+            f"=== memory_steward end request_id={request_id} "
+            f"applied={applied} usage_total={usage_acc}",
+        )
+        if applied:
+            logger.info(
+                "[%s] %s 记忆 steward 已写入: %s",
+                request_id,
+                get_time_offset(request_start_time),
+                ", ".join(applied),
+            )
+        return usage_acc, applied
+    except Exception as e:
+        _memstew_log_line(
+            log_f,
+            f"EXCEPTION request_id={request_id}: {e}\n{traceback.format_exc()}",
+        )
+        logger.warning(
+            "[%s] %s 记忆 steward 调用失败: %s",
+            request_id,
+            get_time_offset(request_start_time),
+            e,
+            exc_info=False,
+        )
+        return None, []
+    finally:
+        if log_f:
+            try:
+                log_f.close()
+            except Exception:
+                pass
+
+
+__all__ = [
+    "MEMORY_STEWARD_TOOLS",
+    "append_memstew_log",
+    "memstew_log_file_path",
+    "run_memory_steward_after_turn_sync",
+]

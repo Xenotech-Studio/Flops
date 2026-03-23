@@ -35,7 +35,8 @@
   justify-content: flex-start;
 }
 
-.chat-header-title-row h2 {
+.chat-header-title-row h2,
+.chat-header-title-button {
   margin: 0;
   flex: 0 1 auto;
   min-width: 0;
@@ -46,6 +47,29 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.chat-header-title-button {
+  display: block;
+  text-align: left;
+  font-family: inherit;
+  line-height: inherit;
+  background: none;
+  border: none;
+  padding: 0;
+  cursor: pointer;
+  border-radius: var(--radius-sm);
+}
+
+.chat-header-title-button:hover:not(:disabled) {
+  color: var(--color-text);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.chat-header-title-button:disabled {
+  cursor: default;
+  opacity: 0.85;
 }
 
 .header-actions {

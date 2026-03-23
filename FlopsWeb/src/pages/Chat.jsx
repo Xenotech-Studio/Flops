@@ -23,6 +23,7 @@ import {
 } from '../utils/messageTransform.js';
 import { mergeToolResultChunk } from '../utils/toolResultPatch.js';
 import ConversationList from '../components/ConversationList';
+import ConversationInfoModal from '../components/ConversationInfoModal';
 import AccountMenu from '../components/AccountMenu';
 import ModelPicker from '../components/ModelPicker';
 import AgentPicker from '../components/AgentPicker';
@@ -113,6 +114,8 @@ export default function Chat() {
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const modelMenuRef = useRef(null);
   const [agentIds, setAgentIds] = useState([]);
+  /** 对话信息弹窗：null 关闭；有值时展示该摘要并联拉记忆 */
+  const [conversationInfoSummary, setConversationInfoSummary] = useState(null);
   const [draftAgentId, setDraftAgentId] = useState(null);
   const [draftAgentProfile, setDraftAgentProfile] = useState({ display_name: '', call_name: '' });
   const [agentMenuOpen, setAgentMenuOpen] = useState(false);
@@ -360,6 +363,20 @@ export default function Chat() {
     () => agentIds.map((id) => ({ value: id, label: formatAgentDisplayLabel(id) })),
     [agentIds],
   );
+
+  const openConversationInfoFromHeader = useCallback(() => {
+    if (!conversationId || conversationFetchLoading || !conversation) return;
+    setConversationInfoSummary({
+      id: conversation.id || conversationId,
+      title: conversation.title,
+      created_at: conversation.created_at,
+      updated_at: conversation.updated_at,
+      message_count: Array.isArray(conversation.messages) ? conversation.messages.length : undefined,
+      bound_agent_id: conversation.bound_agent_id,
+      agent_profile: conversation.agent_profile,
+      memory_impressions: conversation.memory_impressions,
+    });
+  }, [conversationId, conversationFetchLoading, conversation]);
 
   const composerAgentLabel = useMemo(() => {
     const fromProf = (conversation?.agent_profile?.display_name || '').trim();
@@ -1567,13 +1584,25 @@ export default function Chat() {
   return (
     <div className="chat-container">
       <ConversationList onNewChat={handleNewChat} />
+      <ConversationInfoModal
+        open={Boolean(conversationInfoSummary)}
+        onClose={() => setConversationInfoSummary(null)}
+        summary={conversationInfoSummary}
+        agentIds={agentIds}
+      />
       <div className="chat-main">
         <div className="chat-header">
           <div className="chat-header-title-block">
             <div className="chat-header-title-row">
-              <h2>
+              <button
+                type="button"
+                className="chat-header-title-button"
+                onClick={openConversationInfoFromHeader}
+                disabled={!conversationId || conversationFetchLoading || !conversation}
+                title={conversationId ? '查看对话信息' : undefined}
+              >
                 {conversationFetchLoading && conversationId ? '加载中…' : conversation?.title || '新对话'}
-              </h2>
+              </button>
               {showTokenUsageInChat &&
               conversation?.usage_stats &&
               !conversationFetchLoading &&

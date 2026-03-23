@@ -103,6 +103,14 @@ function AppRoutes() {
         }
       />
       <Route
+        path="/settings/:section"
+        element={
+          <ProtectedRoute>
+            <Settings />
+          </ProtectedRoute>
+        }
+      />
+      <Route
         path="/settings"
         element={
           <ProtectedRoute>
