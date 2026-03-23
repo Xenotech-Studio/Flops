@@ -2383,6 +2383,55 @@ async def _run_memory_steward_background(
         )
 
 
+_memory_steward_locks: Dict[str, asyncio.Lock] = {}
+_memory_steward_locks_guard = asyncio.Lock()
+
+
+async def _get_memory_steward_lock(user_id: str, agent_id: str) -> asyncio.Lock:
+    key = f"{(user_id or '').strip()}::{(agent_id or '').strip()}"
+    async with _memory_steward_locks_guard:
+        lk = _memory_steward_locks.get(key)
+        if lk is None:
+            lk = asyncio.Lock()
+            _memory_steward_locks[key] = lk
+        return lk
+
+
+async def _run_memory_steward_background_serialized(
+    r: Redis,
+    user_id: str,
+    conv_redis_key: str,
+    chat_run_id: str,
+    agent_id: str,
+    messages_for_steward: List[dict],
+    main_model_id: str,
+    request_id: str,
+    request_start_time: float,
+    today_iso: str,
+    get_time_offset_fn: Callable[[float], str],
+    conversation_id: str = "",
+) -> None:
+    """
+    同一 user_id + agent_id 的记忆 steward 串行执行，避免并发写入互相覆盖。
+    """
+    lk = await _get_memory_steward_lock(user_id, agent_id)
+    async with lk:
+        await _run_memory_steward_background(
+            r,
+            user_id,
+            conv_redis_key,
+            chat_run_id,
+            agent_id,
+            messages_for_steward,
+            main_model_id,
+            request_id,
+            request_start_time,
+            today_iso,
+            get_time_offset_fn,
+            conversation_id,
+        )
+
+
 def _extract_text_from_message_content(content):
     if isinstance(content, str):
         return content
@@ -5367,7 +5416,7 @@ async def chat_stream(
                     if _mem_agent_id and _msgs_steward:
                         _today_iso = datetime.now().date().isoformat()
                         asyncio.create_task(
-                            _run_memory_steward_background(
+                            _run_memory_steward_background_serialized(
                                 redis_client_user,
                                 user_id,
                                 key,
