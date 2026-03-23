@@ -291,6 +291,15 @@ def _memory_steward_system_prompt() -> str:
 · 在 recent/long 中写入只属于单次会话的一次性细节，导致原有跨日主题消失。
 · 把“文风优化”当成重写理由。文风可微调，但不得改变记忆语义主干。
 
+【输出协议（强约束，优先级最高）】
+· 你的首选输出是工具调用，不是解释性文本；能判断动作时直接调用工具。
+· 非工具文本仅允许两种情况：
+  1) 工具报错后一句极短重试说明；
+  2) 本步确认无改动并即将 done 前的一句确认。
+· 非工具文本长度上限：80 个中文字符；严禁长段推理、分点论证、复述上下文。
+· 仅输出“memory_steward_done”文字无效；必须调用 memory_steward_done 工具函数。
+· 若本步无需修改，立刻调用 memory_steward_done。
+
 【工具语义】
 · memory_read_file / memory_apply_edit：默认与主对话 local_edit_file 一致（old_string 唯一匹配后替换）。另有保留字：old_string 为字面量 END=末尾追加 new_string；ALL=用 new_string 全文替换（须谨慎，先 read）。空文件首次写入可用 old_string=""。
 · update_conversation_impression：仅第 1 步可用；无会话 id 时工具会失败，直接 memory_steward_done 即可。
@@ -830,6 +839,7 @@ def run_memory_steward_after_turn_sync(
     get_time_offset: Callable[[float], str],
     today_iso: str,
     conversation_id: str = "",
+    requested_phases: Optional[List[str]] = None,
 ) -> Tuple[Optional[dict], List[str]]:
     """
     同步调用记忆管理员。返回 (usage_dict|None, applied_labels)。
@@ -899,7 +909,18 @@ def run_memory_steward_after_turn_sync(
             {"role": "assistant", "content": _synthetic_ack_preview()},
         ]
 
-        for phase in _MEMORY_STEWARD_PHASE_ORDER:
+        allowed_phases = set(_MEMORY_STEWARD_PHASE_ORDER)
+        if requested_phases is None:
+            phases_to_run: Tuple[str, ...] = _MEMORY_STEWARD_PHASE_ORDER
+        else:
+            cleaned = []
+            for p in requested_phases:
+                ps = (p or "").strip().lower()
+                if ps in allowed_phases and ps not in cleaned:
+                    cleaned.append(ps)
+            phases_to_run = tuple(cleaned)
+
+        for phase in phases_to_run:
             phase_user = _phase_user_message(
                 phase,
                 conv_note,
