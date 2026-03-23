@@ -2323,6 +2323,9 @@ async def _run_memory_steward_background(
     匹配到的本轮 usage_runs 条目，并累加用户级聚合。
     """
     try:
+        _requested_phases = _select_memory_steward_phases(messages_for_steward)
+        if not _requested_phases:
+            return
         mem_usage, _mem_applied = await asyncio.to_thread(
             run_memory_steward_after_turn_sync,
             r,
@@ -2336,6 +2339,7 @@ async def _run_memory_steward_background(
             today_iso,
             (conversation_id or "").strip()
             or _conversation_id_from_conv_redis_key(conv_redis_key, user_id),
+            _requested_phases,
         )
         if not mem_usage:
             return
@@ -2381,6 +2385,39 @@ async def _run_memory_steward_background(
             f"[{request_id}] {get_time_offset_fn(request_start_time)} 记忆 steward 后台任务失败: {e}",
             exc_info=False,
         )
+
+
+_MEMSTEW_FULL_HINT_RE = re.compile(
+    r"(复盘|总结|回顾|沉淀|长期|记住|约定|偏好|经验|以后|总结一下|总结下|长期记忆)",
+    re.IGNORECASE,
+)
+_MEMSTEW_TRIVIAL_ACK_RE = re.compile(
+    r"^\s*(嗯|嗯嗯|好|好的|收到|知道了|ok|okay|thanks|thank you|谢了|谢谢|行|可|好的谢谢|ok thanks)[!！。.\s]*$",
+    re.IGNORECASE,
+)
+
+
+def _select_memory_steward_phases(messages_for_steward: List[dict]) -> List[str]:
+    """
+    规则版「掌门人」：
+    - trivial ack：跳过
+    - 默认 light：conversation + day
+    - 命中复盘/长期/约定等关键词：full（四阶段）
+    """
+    if not isinstance(messages_for_steward, list) or not messages_for_steward:
+        return []
+    last_user = ""
+    for m in reversed(messages_for_steward):
+        if (m.get("role") or "") == "user":
+            last_user = _extract_text_from_message_content(m.get("content") or "").strip()
+            break
+    if not last_user:
+        return ["conversation", "day"]
+    if _MEMSTEW_TRIVIAL_ACK_RE.fullmatch(last_user):
+        return []
+    if _MEMSTEW_FULL_HINT_RE.search(last_user):
+        return ["conversation", "day", "recent", "long"]
+    return ["conversation", "day"]
 
 
 _memory_steward_locks: Dict[str, asyncio.Lock] = {}
