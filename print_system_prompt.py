@@ -40,11 +40,13 @@ from agentf_storage import (
     ensure_agent_soul_file_exists,
     ensure_user_has_at_least_one_agentf_soul,
     get_agent_profile,
+    get_agent_memory_system_section_text,
     get_agentf_text,
     list_agentf_soul_agent_ids,
 )
 from prompts import (
     DEFAULT_SOUL_SEED_FOR_NEW_USER,
+    build_platform_system_body_for_memory_dedupe,
     build_system_prompt_plain_text,
     build_runtime_context_dict,
     format_agent_call_name_system_section,
@@ -213,9 +215,26 @@ def main():
     _call_for_prompt = (
         (_agent_profile or {}).get("call_name", "") if _agent_profile else ""
     )
-    soul_section = format_agent_call_name_system_section(
-        _call_for_prompt
-    ) + format_user_soul_system_section(soul_raw)
+    _mem_sec = ""
+    if r and user_id and agent_label:
+        _mem_ref_call = format_agent_call_name_system_section(_call_for_prompt)
+        _mem_ref_platform = build_platform_system_body_for_memory_dedupe(
+            package_catalog,
+            runtime_dict,
+            opened_package_prompts,
+            glossary=runtime_dict.get("glossary"),
+        )
+        _mem_dedupe_extra = "\n\n".join(
+            x for x in (_mem_ref_call.strip(), _mem_ref_platform) if x
+        ).strip()
+        _mem_sec = get_agent_memory_system_section_text(
+            r, user_id, agent_label, extra_reference_text=_mem_dedupe_extra
+        )
+    soul_section = (
+        format_agent_call_name_system_section(_call_for_prompt)
+        + format_user_soul_system_section(soul_raw)
+        + _mem_sec
+    )
 
     system_content = (
         soul_section

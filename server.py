@@ -82,6 +82,7 @@ from tools.flowdoc.tools import (
 )
 from tools.stream_test import typer_test_handler, progress_test_handler, generate_article_test_handler
 from prompts import (
+    build_platform_system_body_for_memory_dedupe,
     build_system_prompt_plain_text,
     build_runtime_context_dict,
     format_agent_call_name_system_section,
@@ -103,8 +104,10 @@ from agentf_storage import (
     normalize_agentf_file_param,
     max_chars_for_path,
     resolve_conversation_bound_agent_id,
+    get_agent_memory_system_section_text,
 )
 from agent_field_templates import build_agent_field_templates_payload
+from memory_steward import append_memstew_log, run_memory_steward_after_turn_sync
 try:
     from tools.proxy_config import get_proxy_url as get_llm_proxy_url
 except Exception:
@@ -118,7 +121,8 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-# 会话日志：聊天请求期间将 log 写入 llmlogs/<user_id>/<conversation_id>.log，不打到 stdout
+# 会话日志：聊天请求期间将 log 写入 llmlogs/<user_id>/<conversation_id>.log，不打到 stdout；
+# 记忆 steward 另写 llmlogs/<user_id>/<conversation_id>_memstew.log（FLOPS_MEMORY_STEWARD_LOG=0 可关）
 _session_log_file: contextvars.ContextVar[Optional[Any]] = contextvars.ContextVar("session_log_file", default=None)
 
 
@@ -2291,6 +2295,94 @@ def _suggest_conversation_title_sync(
         return (False, None, None)
 
 
+def _conversation_id_from_conv_redis_key(conv_redis_key: str, user_id: str) -> str:
+    uid = (user_id or "").strip()
+    prefix = f"conversation:{uid}:"
+    crk = conv_redis_key or ""
+    if crk.startswith(prefix):
+        return crk[len(prefix) :]
+    return ""
+
+
+async def _run_memory_steward_background(
+    r: Redis,
+    user_id: str,
+    conv_redis_key: str,
+    chat_run_id: str,
+    agent_id: str,
+    messages_for_steward: List[dict],
+    main_model_id: str,
+    request_id: str,
+    request_start_time: float,
+    today_iso: str,
+    get_time_offset_fn: Callable[[float], str],
+    conversation_id: str = "",
+) -> None:
+    """
+    记忆 steward：在 SSE 已结束后后台执行；完成后把用量合并进对话 usage_stats、
+    匹配到的本轮 usage_runs 条目，并累加用户级聚合。
+    """
+    try:
+        mem_usage, _mem_applied = await asyncio.to_thread(
+            run_memory_steward_after_turn_sync,
+            r,
+            user_id,
+            agent_id,
+            messages_for_steward,
+            main_model_id,
+            request_id,
+            request_start_time,
+            get_time_offset_fn,
+            today_iso,
+            (conversation_id or "").strip()
+            or _conversation_id_from_conv_redis_key(conv_redis_key, user_id),
+        )
+        if not mem_usage:
+            return
+        t = ConversationUsageTracker(MODEL_PRICE_REFERENCE)
+        t.add_step(main_model_id, mem_usage)
+        delta = t.to_dict()
+        if not delta:
+            return
+        raw = r.get(conv_redis_key)
+        if not raw:
+            return
+        conv = json.loads(raw)
+        conv["usage_stats"] = merge_usage_stats(conv.get("usage_stats"), delta, MODEL_PRICE_REFERENCE)
+        _ur = conv.get("usage_runs")
+        if isinstance(_ur, list) and _ur:
+            last = _ur[-1]
+            if last.get("run_id") == chat_run_id:
+                last["usage"] = merge_usage_stats(last.get("usage") or {}, delta, MODEL_PRICE_REFERENCE)
+        r.set(conv_redis_key, json.dumps(conv))
+        try:
+            accumulate_user_usage_for_request(r, user_id, MODEL_PRICE_REFERENCE, delta)
+        except Exception as _uagg:
+            logger.warning(
+                f"[{request_id}] {get_time_offset_fn(request_start_time)} "
+                f"记忆 steward 后台用户用量聚合失败: {_uagg}",
+                exc_info=False,
+            )
+    except Exception as e:
+        import traceback
+
+        _cid = (conversation_id or "").strip() or _conversation_id_from_conv_redis_key(
+            conv_redis_key, user_id
+        )
+        try:
+            append_memstew_log(
+                user_id,
+                _cid,
+                f"[{request_id}] memory_steward 后台任务外层异常: {e}\n{traceback.format_exc()}",
+            )
+        except Exception:
+            pass
+        logger.warning(
+            f"[{request_id}] {get_time_offset_fn(request_start_time)} 记忆 steward 后台任务失败: {e}",
+            exc_info=False,
+        )
+
+
 def _extract_text_from_message_content(content):
     if isinstance(content, str):
         return content
@@ -3232,12 +3324,13 @@ async def save_layout_preferences(prefs: dict, user_id: str = Depends(get_curren
 
 @app.get("/api/agentf")
 async def get_agentf(
-    file: str = Query(..., description="逻辑路径，须含 agent_id，如 default/SOUL.md"),
+    file: str = Query(..., description="逻辑路径，如 default/SOUL.md、default/MEMORY.md"),
     meta: Optional[str] = Query(None, description="传 1/true 时返回 JSON（含 max_chars）；否则仅返回文件正文 text/plain"),
     user_id: str = Depends(get_current_user_id),
 ):
     """
-    读取当前用户的逻辑 agent 文件。阶段 0 仅允许 <agent_id>/SOUL.md（如 default/SOUL.md）。
+    读取当前用户的逻辑 agent 文件。允许：
+    <agent_id>/SOUL.md、MEMORY.md、MEMORY_RECENT.md、memory/YYYY-MM-DD.md。
     例：GET /api/agentf?file=default/SOUL.md&meta=1
     """
     if not redis_client_user:
@@ -3306,7 +3399,7 @@ async def list_user_agentf_agent_ids(user_id: str = Depends(get_current_user_id)
 @app.get("/api/agent/field-templates")
 async def get_agent_field_templates(user_id: str = Depends(get_current_user_id)):
     """
-    快捷模板：按编辑目标（soul、memory 等）分列表，各端独立取用；非「一键填多文件」。
+    快捷模板：按编辑目标（soul、memory_long、memory_recent）分列表；非「一键填多文件」。
     defaults.new_agent_soul 与 prompts.DEFAULT_SOUL_SEED_FOR_NEW_USER 一致。
     """
     return build_agent_field_templates_payload()
@@ -3933,6 +4026,10 @@ async def get_conversations(user_id: str = Depends(get_current_user_id)):
         if redis_client_user.exists(key):
             conv_data = json.loads(redis_client_user.get(key))
             # 只返回对话基本信息，不包括完整消息列表
+            _mi = conv_data.get("memory_impressions")
+            if isinstance(_mi, list) and len(_mi) > 12:
+                _mi = _mi[-12:]
+            # 对话级印象（多段）；列表仅附最近若干段，完整 GET 返回全部
             conversations.append({
                 "id": conv_data["id"],
                 "user_id": conv_data["user_id"],
@@ -3940,8 +4037,10 @@ async def get_conversations(user_id: str = Depends(get_current_user_id)):
                 "created_at": conv_data["created_at"],
                 "updated_at": conv_data["updated_at"],
                 "message_count": len(conv_data.get("messages", [])),
+                "bound_agent_id": conv_data.get("bound_agent_id"),
                 "bound_device_id": conv_data.get("bound_device_id"),
                 "active_device_id": conv_data.get("active_device_id"),
+                "memory_impressions": _mi if isinstance(_mi, list) else conv_data.get("memory_impressions"),
                 # 可选：chat_v2 是否有进行中的 run（旧版客户端可忽略）
                 "chat_v2_running": bool(str(conv_data.get("active_chat_v2_run_id") or "").strip()),
                 # 可选：chat_v2 刚结束一轮后未打开会话读过（旧版可忽略）
@@ -4572,9 +4671,27 @@ async def chat_stream(
                     ensure_agent_soul_file_exists(redis_client_user, user_id, bound_agent_id)
                     soul_raw = get_soul_text_for_agent(redis_client_user, user_id, bound_agent_id)
                     _prof = get_agent_profile(redis_client_user, user_id, bound_agent_id)
-                    soul_section = format_agent_call_name_system_section(
-                        _prof.get("call_name", "")
-                    ) + format_user_soul_system_section(soul_raw)
+                    _mem_ref_call = format_agent_call_name_system_section(_prof.get("call_name", ""))
+                    _mem_ref_platform = build_platform_system_body_for_memory_dedupe(
+                        package_catalog,
+                        runtime_dict,
+                        opened_package_prompts,
+                        glossary=runtime_dict.get("glossary"),
+                    )
+                    _mem_dedupe_extra = "\n\n".join(
+                        x for x in (_mem_ref_call.strip(), _mem_ref_platform) if x
+                    ).strip()
+                    _mem_sec = get_agent_memory_system_section_text(
+                        redis_client_user,
+                        user_id,
+                        bound_agent_id,
+                        extra_reference_text=_mem_dedupe_extra,
+                    )
+                    soul_section = (
+                        format_agent_call_name_system_section(_prof.get("call_name", ""))
+                        + format_user_soul_system_section(soul_raw)
+                        + _mem_sec
+                    )
                     system_content = (
                         soul_section
                         + build_system_prompt_plain_text(
@@ -5230,6 +5347,45 @@ async def chat_stream(
                         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 标题 agent 建议更新为: {new_title}")
                     elif title_usage:
                         redis_client_user.set(key, json.dumps(final_conversation))
+
+                # 记忆管理员 mini-agent：后台异步执行，不阻塞 SSE 结束（FLOPS_MEMORY_STEWARD=0 关闭）
+                if (os.getenv("FLOPS_MEMORY_STEWARD") or "1").strip().lower() not in (
+                    "0",
+                    "false",
+                    "off",
+                    "no",
+                ):
+                    _mem_agent_id = str(final_conversation.get("bound_agent_id") or "").strip() or _bound_agent
+                    _msgs_steward = [
+                        {
+                            "role": m["role"],
+                            "content": _extract_text_from_message_content(m.get("content") or ""),
+                        }
+                        for m in final_messages
+                        if m.get("role") in ("user", "assistant")
+                    ]
+                    if _mem_agent_id and _msgs_steward:
+                        _today_iso = datetime.now().date().isoformat()
+                        asyncio.create_task(
+                            _run_memory_steward_background(
+                                redis_client_user,
+                                user_id,
+                                key,
+                                chat_run_id,
+                                _mem_agent_id,
+                                _msgs_steward,
+                                model_for_user,
+                                request_id,
+                                request_start_time,
+                                _today_iso,
+                                get_time_offset,
+                                _conversation_id_from_conv_redis_key(key, user_id),
+                            )
+                        )
+                        logger.info(
+                            f"[{request_id}] {get_time_offset(request_start_time)} "
+                            "记忆 steward 已调度后台执行（不阻塞流式结束）"
+                        )
                 
                 # 单次 run 用量（本条 HTTP 请求），便于前端按轮展示；与 usage_stats 累计并存
                 try:

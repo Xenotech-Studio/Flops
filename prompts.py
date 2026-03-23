@@ -3,9 +3,15 @@
 Flops 系统提示词：普通文本（人设与规则）+ 运行时上下文（格式化为可读简报，非原始 JSON）。
 - 中央 system 只做人设、回复谈吐要求、工具包机制与目录、执行端原则（简短）；具体工具规范按「已打开工具包」按需注入。
 - 运行时上下文由 format_runtime_context_for_llm 梳理成缩进/树形等可读形式，便于 LLM 注意工具说明等解释性文本。
+- 注入 MEMORY 等时与【用户 SOUL】、系统术语表等做段落级去重，减少重复占用 token。
 """
 
-from typing import Any, Dict, List, Optional
+import re
+from typing import Any, Dict, List, Optional, Tuple
+
+# 记忆去重：过短片段不做「重复」判定，避免误删列表项、单字等
+_MEMORY_DEDUPE_MIN_UNIT_CHARS = 28
+_MEMORY_DEDUPE_MIN_SUBSTRING_CHARS = 36
 
 
 def format_available_packages_block(catalog: List[Dict[str, str]]) -> str:
@@ -121,6 +127,135 @@ def format_user_soul_system_section(soul_text: str) -> str:
     return "" + s + "\n\n"
 
 
+def _normalize_for_memory_dedupe(s: str) -> str:
+    t = (s or "").strip().lower()
+    return re.sub(r"\s+", " ", t).strip()
+
+
+def _memory_paragraph_units(text: str) -> List[str]:
+    if not (text or "").strip():
+        return []
+    parts = re.split(r"\n\s*\n+", text.strip())
+    return [p.strip() for p in parts if p.strip()]
+
+
+def _memory_reference_unit_norms(*texts: str) -> set:
+    out: set = set()
+    for raw in texts:
+        if not (raw or "").strip():
+            continue
+        for u in _memory_paragraph_units(raw):
+            n = _normalize_for_memory_dedupe(u)
+            if len(n) >= _MEMORY_DEDUPE_MIN_UNIT_CHARS:
+                out.add(n)
+    return out
+
+
+def _memory_reference_blob(*texts: str) -> str:
+    joined = "\n\n".join((t or "").strip() for t in texts if (t or "").strip())
+    return _normalize_for_memory_dedupe(joined)
+
+
+def _filter_redundant_memory_units(
+    units: List[str],
+    reference_blob: str,
+    reference_unit_norms: set,
+) -> List[str]:
+    kept: List[str] = []
+    for u in units:
+        n = _normalize_for_memory_dedupe(u)
+        ln = len(n)
+        if ln < _MEMORY_DEDUPE_MIN_UNIT_CHARS:
+            kept.append(u)
+            continue
+        if n in reference_unit_norms:
+            continue
+        if ln >= _MEMORY_DEDUPE_MIN_SUBSTRING_CHARS and n in reference_blob:
+            continue
+        kept.append(u)
+    return kept
+
+
+def dedupe_memory_layers_for_system_prompt(
+    soul_text: str,
+    memory_long: str,
+    memory_recent: str,
+    daily_combined: str,
+    extra_reference_text: str = "",
+) -> Tuple[str, str, str]:
+    """
+    在拼入 system 前压缩记忆：
+    - 相对【用户 SOUL】与 extra_reference_text（一般为称呼段 + 记忆之后的整段平台 system）去掉重复段落或长句重复；
+    - 近期相对长期、按日相对长期+近期再去重，避免三层抄同一句话。
+    返回 (long, recent, daily) 均为 strip 后的正文。
+    """
+    soul = soul_text or ""
+    extra = extra_reference_text or ""
+
+    blob0 = _memory_reference_blob(soul, extra)
+    norms0 = _memory_reference_unit_norms(soul, extra)
+
+    u_long = _memory_paragraph_units(memory_long)
+    k_long = _filter_redundant_memory_units(u_long, blob0, norms0)
+    long_out = "\n\n".join(k_long).strip()
+
+    norms1 = set(norms0)
+    for u in k_long:
+        n = _normalize_for_memory_dedupe(u)
+        if len(n) >= _MEMORY_DEDUPE_MIN_UNIT_CHARS:
+            norms1.add(n)
+    blob1 = _memory_reference_blob(soul, extra, long_out)
+
+    u_recent = _memory_paragraph_units(memory_recent)
+    k_recent = _filter_redundant_memory_units(u_recent, blob1, norms1)
+    recent_out = "\n\n".join(k_recent).strip()
+
+    norms2 = set(norms1)
+    for u in k_recent:
+        n = _normalize_for_memory_dedupe(u)
+        if len(n) >= _MEMORY_DEDUPE_MIN_UNIT_CHARS:
+            norms2.add(n)
+    blob2 = _memory_reference_blob(soul, extra, long_out, recent_out)
+
+    u_daily = _memory_paragraph_units(daily_combined)
+    k_daily = _filter_redundant_memory_units(u_daily, blob2, norms2)
+    daily_out = "\n\n".join(k_daily).strip()
+
+    return long_out, recent_out, daily_out
+
+
+def format_agent_memory_system_section(
+    memory_long: str,
+    memory_recent: str,
+    daily_combined: str,
+    *,
+    soul_text: str = "",
+    extra_reference_text: str = "",
+) -> str:
+    """
+    将用户可编辑的长期 / 近期 / 按日记忆拼入 system，紧接在【用户 SOUL】语义段之后。
+    空块不注入，避免浪费 token。
+    默认按 soul_text、extra_reference_text（一般为称呼段 + 记忆之后的整段平台 system）及 long→recent→daily 级联去重。
+    """
+    ml, mr, md = dedupe_memory_layers_for_system_prompt(
+        soul_text,
+        memory_long or "",
+        memory_recent or "",
+        daily_combined or "",
+        extra_reference_text=extra_reference_text or "",
+    )
+    blocks: List[str] = []
+    if ml:
+        blocks.append("【长期记忆 MEMORY】\n" + ml)
+    if mr:
+        blocks.append("【近期记忆 MEMORY_RECENT】\n" + mr)
+    if md:
+        blocks.append("【按日记忆（近七日，新→旧）】\n" + md)
+    if not blocks:
+        return ""
+    return "\n\n".join(blocks) + "\n\n"
+
+
 def build_system_prompt_plain_text(
     package_catalog: List[Dict[str, str]],
     glossary: Optional[Dict[str, str]] = None,
@@ -129,6 +264,30 @@ def build_system_prompt_plain_text(
     构建 system 消息中的「人设与规则」部分（含术语，术语放在入职培训段）；简报由 format_runtime_context_for_llm 产出并拼接在同一条 system 内。
     """
     return build_system_prompt_core(package_catalog, glossary=glossary)
+
+
+def build_platform_system_body_for_memory_dedupe(
+    package_catalog: List[Dict[str, str]],
+    runtime_dict: Dict[str, Any],
+    opened_package_prompts: str = "",
+    *,
+    glossary: Optional[Dict[str, str]] = None,
+) -> str:
+    """
+    与主对话里【记忆段之后】拼入的 system 主体一致（核心规则、全部工具包块、运行时简报、谈吐要求），
+    不含称呼、【用户 SOUL】、记忆块。用于记忆注入前与平台固定文案去重，减少重复 token。
+    须与 server 里 system_content 在 soul_section 之后的拼接方式保持同步。
+    """
+    gl = glossary if glossary is not None else (runtime_dict.get("glossary") if runtime_dict else None)
+    core = build_system_prompt_plain_text(package_catalog=package_catalog, glossary=gl)
+    pkgs = format_available_packages_block(package_catalog)
+    runtime_heading = "Flops 当前运行时上下文（只读，供查表使用）："
+    runtime_body = format_runtime_context_for_llm(
+        runtime_dict, opened_package_prompts=opened_package_prompts or ""
+    )
+    tail = (REPLY_STYLE_AT_END or "").strip()
+    parts = [core, pkgs, runtime_heading, runtime_body, tail]
+    return "\n\n".join(p for p in parts if p).strip()
 
 
 def build_runtime_context_dict(

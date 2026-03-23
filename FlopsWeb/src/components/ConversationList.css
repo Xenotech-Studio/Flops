@@ -74,6 +74,16 @@
   padding-right: 2rem;
 }
 
+.conversation-title--action {
+  cursor: pointer;
+  border-radius: 4px;
+}
+
+.conversation-title--action:hover {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
 .conversation-title {
   font-size: 14px;
   font-weight: 500;

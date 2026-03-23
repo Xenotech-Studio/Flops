@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
+import { SETTINGS_AGENT_MEMORY_HASH, settingsSectionHref } from '../constants/settingsNavigation.js';
 import { useAuthContext } from '../userSystem/app/index.js';
 import { useDisplaySettings } from '../context/DisplaySettingsContext.jsx';
 import AccountMenu from '../components/AccountMenu';
@@ -20,15 +21,14 @@ const API_AGENT_IDS = '/api/agentf/agent-ids';
 const API_AGENT_PROFILE = '/api/agent/profile';
 const AGENT_NAME_MAX = 64;
 const AUTO_SAVE_PROFILE_MS = 450;
-const AUTO_SAVE_SOUL_MS = 650;
 
-function normalizeSoulTemplatesFromApi(data) {
+function normalizeFieldTemplatesFromApi(data, targetKey) {
   if (!data || typeof data !== 'object') return [];
   const by = data.by_target;
   if (!by || typeof by !== 'object') return [];
-  const soul = by.soul;
-  if (!Array.isArray(soul)) return [];
-  return soul.filter(
+  const arr = by[targetKey];
+  if (!Array.isArray(arr)) return [];
+  return arr.filter(
     (t) =>
       t &&
       typeof t === 'object' &&
@@ -36,6 +36,38 @@ function normalizeSoulTemplatesFromApi(data) {
       typeof t.label === 'string' &&
       typeof t.content === 'string',
   );
+}
+
+function agentfFileUrl(relativePath, forWrite = false) {
+  const q = new URLSearchParams({ file: relativePath });
+  if (!forWrite) q.set('meta', '1');
+  return `/api/agentf?${q.toString()}`;
+}
+
+function localCalendarToday() {
+  const d = new Date();
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function normalizeComparableText(v) {
+  return String(v ?? '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+}
+
+function lastNDatesLocal(n) {
+  const out = [];
+  for (let i = 0; i < n; i++) {
+    const d = new Date();
+    d.setHours(0, 0, 0, 0);
+    d.setDate(d.getDate() - i);
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    out.push(`${y}-${m}-${day}`);
+  }
+  return out;
 }
 
 function isValidAgentId(raw) {
@@ -48,11 +80,7 @@ function soulFilePath(agentId) {
   return `${String(agentId || '').trim()}/SOUL.md`;
 }
 
-const soulAgentfUrl = (agentId, forWrite = false) => {
-  const q = new URLSearchParams({ file: soulFilePath(agentId) });
-  if (!forWrite) q.set('meta', '1');
-  return `/api/agentf?${q.toString()}`;
-};
+const soulAgentfUrl = (agentId, forWrite = false) => agentfFileUrl(soulFilePath(agentId), forWrite);
 
 const SETTINGS_SECTIONS = [
   { id: 'prefs', label: '偏好设置' },
@@ -60,7 +88,67 @@ const SETTINGS_SECTIONS = [
   { id: 'usage', label: '用量统计' },
 ];
 
+const SETTINGS_SECTION_IDS = new Set(SETTINGS_SECTIONS.map((s) => s.id));
+const LS_SETTINGS_ACTIVE_SECTION = 'flops.settings.activeSection';
+
+function readStoredActiveSection() {
+  try {
+    const raw = localStorage.getItem(LS_SETTINGS_ACTIVE_SECTION);
+    if (typeof raw === 'string' && SETTINGS_SECTION_IDS.has(raw)) return raw;
+  } catch {
+    /* private mode / quota */
+  }
+  return 'prefs';
+}
+
+/** 首屏：路径段 > hash 深链 > localStorage（与 URL 同步 effect 一致） */
+function readInitialActiveSectionFromLocation() {
+  if (typeof window === 'undefined') return 'prefs';
+  try {
+    const m = window.location.pathname.match(/^\/settings\/([^/]+)$/);
+    if (m && SETTINGS_SECTION_IDS.has(m[1])) return m[1];
+    const hash = (window.location.hash || '').replace(/^#/, '');
+    if (hash === SETTINGS_AGENT_MEMORY_HASH) return 'agents';
+  } catch {
+    /* ignore */
+  }
+  return readStoredActiveSection();
+}
+
+const AGENT_FILE_TABS = [
+  { id: 'basic', label: '基本与 SOUL' },
+  { id: 'memory-long', label: '长期记忆' },
+  { id: 'memory-recent', label: '近期记忆' },
+  { id: 'memory-day', label: '每日记忆' },
+];
+
+/** 与 FlowDoc 侧栏拖拽类似：持久化到 localStorage，键名带 flops 前缀以免与 FlowDoc 冲突 */
+const LS_SETTINGS_SECTION_NAV_W = 'flops.settings.sectionNavWidth';
+const LS_SETTINGS_AGENTS_RAIL_W = 'flops.settings.agentsRailWidth';
+const SETTINGS_SECTION_NAV_W = { def: 180, min: 120, max: 420 };
+const SETTINGS_AGENTS_RAIL_W = { def: 168, min: 120, max: 480 };
+
+function readStoredPaneWidth(key, spec) {
+  try {
+    const raw = localStorage.getItem(key);
+    if (raw == null || raw === '') return spec.def;
+    const n = parseInt(raw, 10);
+    if (!Number.isFinite(n)) return spec.def;
+    return Math.max(spec.min, Math.min(spec.max, n));
+  } catch {
+    return spec.def;
+  }
+}
+
+function formatMemoryDayTabLabel(iso) {
+  const t = localCalendarToday();
+  if (iso === t) return '今天';
+  return iso.slice(5);
+}
+
 export default function Settings() {
+  const location = useLocation();
+  const navigate = useNavigate();
   const { user, getAuthHeaders, logout } = useAuthContext();
   const {
     showTokenUsageInChat,
@@ -72,17 +160,18 @@ export default function Settings() {
   const [usageSummary, setUsageSummary] = useState(null);
   const [usageErr, setUsageErr] = useState(null);
   const [usageLoading, setUsageLoading] = useState(true);
-  const [activeSection, setActiveSection] = useState('prefs');
+  const [activeSection, setActiveSection] = useState(readInitialActiveSectionFromLocation);
 
   const [agentIds, setAgentIds] = useState([]);
   const [agentsLoading, setAgentsLoading] = useState(false);
   const [agentsErr, setAgentsErr] = useState(null);
   const [selectedAgentId, setSelectedAgentId] = useState(null);
+  const [agentFileTab, setAgentFileTab] = useState('basic');
 
   const [soulText, setSoulText] = useState('');
   const [soulMax, setSoulMax] = useState(32000);
   const [soulLoading, setSoulLoading] = useState(false);
-  const [soulSaving, setSoulSaving] = useState(false);
+  const [agentSoulMemorySaving, setAgentSoulMemorySaving] = useState(false);
   const [soulErr, setSoulErr] = useState(null);
   const [soulOk, setSoulOk] = useState(false);
 
@@ -93,13 +182,118 @@ export default function Settings() {
   const [profileOk, setProfileOk] = useState(false);
 
   const [soulQuickTemplates, setSoulQuickTemplates] = useState([]);
+  const [memoryLongTemplates, setMemoryLongTemplates] = useState([]);
+  const [memoryRecentTemplates, setMemoryRecentTemplates] = useState([]);
   const [defaultNewAgentSoul, setDefaultNewAgentSoul] = useState('');
   const [fieldTemplatesLoading, setFieldTemplatesLoading] = useState(false);
   const [fieldTemplatesErr, setFieldTemplatesErr] = useState(null);
 
+  const [memoryLongText, setMemoryLongText] = useState('');
+  const [memoryLongMax, setMemoryLongMax] = useState(32000);
+  const [memoryLongErr, setMemoryLongErr] = useState(null);
+  const [memoryLongOk, setMemoryLongOk] = useState(false);
+
+  const [memoryRecentText, setMemoryRecentText] = useState('');
+  const [memoryRecentMax, setMemoryRecentMax] = useState(12000);
+  const [memoryRecentErr, setMemoryRecentErr] = useState(null);
+  const [memoryRecentOk, setMemoryRecentOk] = useState(false);
+
+  const [memoryDayText, setMemoryDayText] = useState('');
+  const [memoryDayMax, setMemoryDayMax] = useState(8000);
+  const [memoryDayDate, setMemoryDayDate] = useState('');
+  const [memoryDayErr, setMemoryDayErr] = useState(null);
+  const [memoryDayOk, setMemoryDayOk] = useState(false);
+
   const selectedAgentIdRef = useRef(null);
   const profileBaselineRef = useRef({ agentId: null, displayName: '', callName: '' });
   const soulBaselineRef = useRef({ agentId: null, text: '' });
+  const memoryLongBaselineRef = useRef({ agentId: null, text: '' });
+  const memoryRecentBaselineRef = useRef({ agentId: null, text: '' });
+  const memoryDayBaselineRef = useRef({ agentId: null, date: '', text: '' });
+
+  const [settingsSectionNavWidth, setSettingsSectionNavWidth] = useState(() =>
+    readStoredPaneWidth(LS_SETTINGS_SECTION_NAV_W, SETTINGS_SECTION_NAV_W),
+  );
+  const [agentsRailWidth, setAgentsRailWidth] = useState(() =>
+    readStoredPaneWidth(LS_SETTINGS_AGENTS_RAIL_W, SETTINGS_AGENTS_RAIL_W),
+  );
+  const settingsSectionNavWidthRef = useRef(settingsSectionNavWidth);
+  const agentsRailWidthRef = useRef(agentsRailWidth);
+  const [resizeTarget, setResizeTarget] = useState(null);
+  const resizeStartXRef = useRef(0);
+  const resizeStartWidthRef = useRef(0);
+
+  useEffect(() => {
+    settingsSectionNavWidthRef.current = settingsSectionNavWidth;
+  }, [settingsSectionNavWidth]);
+  useEffect(() => {
+    agentsRailWidthRef.current = agentsRailWidth;
+  }, [agentsRailWidth]);
+
+  useEffect(() => {
+    if (!resizeTarget) return;
+    const spec =
+      resizeTarget === 'sectionNav'
+        ? {
+            min: SETTINGS_SECTION_NAV_W.min,
+            max: SETTINGS_SECTION_NAV_W.max,
+            key: LS_SETTINGS_SECTION_NAV_W,
+            setW: setSettingsSectionNavWidth,
+            refW: settingsSectionNavWidthRef,
+          }
+        : {
+            min: SETTINGS_AGENTS_RAIL_W.min,
+            max: SETTINGS_AGENTS_RAIL_W.max,
+            key: LS_SETTINGS_AGENTS_RAIL_W,
+            setW: setAgentsRailWidth,
+            refW: agentsRailWidthRef,
+          };
+
+    const onMove = (e) => {
+      const delta = e.clientX - resizeStartXRef.current;
+      const next = Math.max(spec.min, Math.min(spec.max, resizeStartWidthRef.current + delta));
+      spec.setW(next);
+      spec.refW.current = next;
+    };
+    const onUp = () => {
+      try {
+        localStorage.setItem(spec.key, String(spec.refW.current));
+      } catch {
+        /* ignore quota / private mode */
+      }
+      setResizeTarget(null);
+      document.body.style.userSelect = '';
+      document.body.style.cursor = '';
+    };
+
+    document.addEventListener('mousemove', onMove);
+    document.addEventListener('mouseup', onUp);
+    document.body.style.userSelect = 'none';
+    document.body.style.cursor = 'col-resize';
+
+    return () => {
+      document.removeEventListener('mousemove', onMove);
+      document.removeEventListener('mouseup', onUp);
+      document.body.style.userSelect = '';
+      document.body.style.cursor = '';
+    };
+  }, [resizeTarget]);
+
+  const startResizeSectionNav = useCallback((e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    resizeStartXRef.current = e.clientX;
+    resizeStartWidthRef.current = settingsSectionNavWidthRef.current;
+    setResizeTarget('sectionNav');
+  }, []);
+
+  const startResizeAgentsRail = useCallback((e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    resizeStartXRef.current = e.clientX;
+    resizeStartWidthRef.current = agentsRailWidthRef.current;
+    setResizeTarget('agentsRail');
+  }, []);
 
   useEffect(() => {
     selectedAgentIdRef.current = selectedAgentId;
@@ -158,7 +352,9 @@ export default function Settings() {
         throw new Error(t || `HTTP ${r.status}`);
       }
       const data = await r.json();
-      setSoulQuickTemplates(normalizeSoulTemplatesFromApi(data));
+      setSoulQuickTemplates(normalizeFieldTemplatesFromApi(data, 'soul'));
+      setMemoryLongTemplates(normalizeFieldTemplatesFromApi(data, 'memory_long'));
+      setMemoryRecentTemplates(normalizeFieldTemplatesFromApi(data, 'memory_recent'));
       const seed = data?.defaults?.new_agent_soul;
       if (typeof seed === 'string') setDefaultNewAgentSoul(seed);
     } catch (e) {
@@ -191,16 +387,26 @@ export default function Settings() {
         setSoulText('');
         setDisplayName('');
         setCallName('');
+        setMemoryLongText('');
+        setMemoryRecentText('');
+        setMemoryDayText('');
+        setMemoryDayDate('');
         return;
       }
       setSoulLoading(true);
       setSoulErr(null);
+      setMemoryLongErr(null);
+      setMemoryRecentErr(null);
+      setMemoryDayErr(null);
+      const today = localCalendarToday();
+      const headers = getAuthHeaders();
       try {
-        const [r, pr] = await Promise.all([
-          fetch(soulAgentfUrl(agentId, false), { headers: getAuthHeaders() }),
-          fetch(`${API_AGENT_PROFILE}?agent_id=${encodeURIComponent(agentId)}`, {
-            headers: getAuthHeaders(),
-          }),
+        const [r, pr, ml, mr, md] = await Promise.all([
+          fetch(soulAgentfUrl(agentId, false), { headers }),
+          fetch(`${API_AGENT_PROFILE}?agent_id=${encodeURIComponent(agentId)}`, { headers }),
+          fetch(agentfFileUrl(`${agentId}/MEMORY.md`), { headers }),
+          fetch(agentfFileUrl(`${agentId}/MEMORY_RECENT.md`), { headers }),
+          fetch(agentfFileUrl(`${agentId}/memory/${today}.md`), { headers }),
         ]);
         if (!r.ok) {
           const t = await r.text();
@@ -221,6 +427,40 @@ export default function Settings() {
         setCallName(call);
         profileBaselineRef.current = { agentId, displayName: disp, callName: call };
         soulBaselineRef.current = { agentId, text: content };
+
+        let longContent = '';
+        let longMax = 32000;
+        if (ml.ok) {
+          const j = await ml.json();
+          longContent = typeof j.content === 'string' ? j.content : '';
+          longMax = typeof j.max_chars === 'number' ? j.max_chars : longMax;
+        }
+        setMemoryLongText(longContent);
+        setMemoryLongMax(longMax);
+        memoryLongBaselineRef.current = { agentId, text: longContent };
+
+        let recentContent = '';
+        let recentMax = 12000;
+        if (mr.ok) {
+          const j = await mr.json();
+          recentContent = typeof j.content === 'string' ? j.content : '';
+          recentMax = typeof j.max_chars === 'number' ? j.max_chars : recentMax;
+        }
+        setMemoryRecentText(recentContent);
+        setMemoryRecentMax(recentMax);
+        memoryRecentBaselineRef.current = { agentId, text: recentContent };
+
+        let dayContent = '';
+        let dayMax = 8000;
+        if (md.ok) {
+          const j = await md.json();
+          dayContent = typeof j.content === 'string' ? j.content : '';
+          dayMax = typeof j.max_chars === 'number' ? j.max_chars : dayMax;
+        }
+        setMemoryDayText(dayContent);
+        setMemoryDayMax(dayMax);
+        setMemoryDayDate(today);
+        memoryDayBaselineRef.current = { agentId, date: today, text: dayContent };
       } catch (e) {
         setSoulErr(e?.message || String(e));
       } finally {
@@ -234,6 +474,73 @@ export default function Settings() {
     if (activeSection !== 'agents' || !selectedAgentId) return;
     loadSoul(selectedAgentId);
   }, [activeSection, selectedAgentId, loadSoul]);
+
+  /**
+   * URL 优先：/settings/:section 决定顶层分区；非法段回退 prefs。
+   * 仅 /settings 时用 localStorage（或记忆 hash）补全路径并 replace，不写多余历史。
+   * 记忆锚点 hash 要求 Agents 时，若路径段不是 agents 则改到 /settings/agents。
+   */
+  useEffect(() => {
+    const m = location.pathname.match(/^\/settings(?:\/([^/]+))?$/);
+    if (!m) return;
+    const seg = m[1] ?? null;
+    const hashRaw = (location.hash || '').replace(/^#/, '');
+    const memoryNav = hashRaw === SETTINGS_AGENT_MEMORY_HASH;
+    const suffix = `${location.search}${location.hash}`;
+
+    if (seg && !SETTINGS_SECTION_IDS.has(seg)) {
+      navigate(`/settings/prefs${suffix}`, { replace: true });
+      return;
+    }
+
+    if (!seg) {
+      const fromStore = readStoredActiveSection();
+      const target = memoryNav ? 'agents' : fromStore;
+      navigate(`/settings/${target}${suffix}`, { replace: true });
+      return;
+    }
+
+    if (memoryNav && seg !== 'agents') {
+      navigate(`/settings/agents${suffix}`, { replace: true });
+      return;
+    }
+
+    if (activeSection !== seg) setActiveSection(seg);
+  }, [location.pathname, location.search, location.hash, navigate, activeSection]);
+
+  useEffect(() => {
+    try {
+      if (SETTINGS_SECTION_IDS.has(activeSection)) {
+        localStorage.setItem(LS_SETTINGS_ACTIVE_SECTION, activeSection);
+      }
+    } catch {
+      /* ignore */
+    }
+  }, [activeSection]);
+
+  useEffect(() => {
+    const hash = (location.hash || '').replace(/^#/, '');
+    if (hash !== SETTINGS_AGENT_MEMORY_HASH) return;
+    setAgentFileTab('memory-long');
+    const params = new URLSearchParams(location.search);
+    const agentParam = params.get('agent');
+    if (agentParam && isValidAgentId(agentParam)) {
+      setSelectedAgentId(agentParam);
+    }
+  }, [location.hash, location.search]);
+
+  useEffect(() => {
+    const hash = (location.hash || '').replace(/^#/, '');
+    if (hash !== SETTINGS_AGENT_MEMORY_HASH) return;
+    if (activeSection !== 'agents' || !selectedAgentId || agentsLoading) return;
+    if (agentFileTab !== 'memory-long') return;
+    const el = document.getElementById(SETTINGS_AGENT_MEMORY_HASH);
+    if (!el) return;
+    const tid = window.setTimeout(() => {
+      el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 220);
+    return () => clearTimeout(tid);
+  }, [location.hash, activeSection, selectedAgentId, agentsLoading, agentFileTab, soulLoading]);
 
   useEffect(() => {
     if (!selectedAgentId || soulLoading) return;
@@ -288,57 +595,348 @@ export default function Settings() {
     return () => clearTimeout(t);
   }, [displayName, callName, selectedAgentId, soulLoading, getAuthHeaders]);
 
-  useEffect(() => {
+  const soulMemoryDirty = (() => {
+    if (!selectedAgentId || soulLoading) return false;
+    const sid = selectedAgentId;
+    const sb = soulBaselineRef.current;
+    if (sb.agentId === sid && normalizeComparableText(soulText) !== normalizeComparableText(sb.text)) return true;
+    const lb = memoryLongBaselineRef.current;
+    if (lb.agentId === sid && normalizeComparableText(memoryLongText) !== normalizeComparableText(lb.text)) return true;
+    const rb = memoryRecentBaselineRef.current;
+    if (rb.agentId === sid && normalizeComparableText(memoryRecentText) !== normalizeComparableText(rb.text)) return true;
+    const db = memoryDayBaselineRef.current;
+    if (
+      memoryDayDate &&
+      db.agentId === sid &&
+      db.date === memoryDayDate &&
+      normalizeComparableText(memoryDayText) !== normalizeComparableText(db.text)
+    ) {
+      return true;
+    }
+    return false;
+  })();
+
+  const soulMemoryOverLimit = useMemo(() => {
+    if (soulText.length > soulMax) return true;
+    if (memoryLongText.length > memoryLongMax) return true;
+    if (memoryRecentText.length > memoryRecentMax) return true;
+    if (memoryDayDate && memoryDayText.length > memoryDayMax) return true;
+    return false;
+  }, [
+    soulText,
+    soulMax,
+    memoryLongText,
+    memoryLongMax,
+    memoryRecentText,
+    memoryRecentMax,
+    memoryDayText,
+    memoryDayMax,
+    memoryDayDate,
+  ]);
+
+  const saveSoulAndMemories = useCallback(async () => {
     if (!selectedAgentId || soulLoading) return;
-    const b = soulBaselineRef.current;
-    if (b.agentId !== selectedAgentId) return;
-    if (soulText === b.text) return;
+    const sid = selectedAgentId;
+
+    setSoulErr(null);
+    setMemoryLongErr(null);
+    setMemoryRecentErr(null);
+    setMemoryDayErr(null);
+
     if (soulText.length > soulMax) {
-      setSoulErr(`超出上限（最多 ${soulMax} 字），请删至限额内后才会自动保存`);
+      setSoulErr(`SOUL 超出上限（最多 ${soulMax} 字）`);
       return;
     }
-    setSoulErr(null);
-    const aid = selectedAgentId;
-    const text = soulText;
-    const t = setTimeout(async () => {
-      if (selectedAgentIdRef.current !== aid) return;
-      setSoulSaving(true);
-      setSoulOk(false);
-      try {
-        const r = await fetch(soulAgentfUrl(aid, true), {
-          method: 'POST',
-          headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
-          body: JSON.stringify({ content: text }),
-        });
-        if (!r.ok) {
-          const errText = await r.text();
-          throw new Error(errText || `HTTP ${r.status}`);
-        }
-        const data = await r.json();
-        const saved = typeof data.content === 'string' ? data.content : text;
-        if (selectedAgentIdRef.current !== aid) return;
-        setSoulText(saved);
-        soulBaselineRef.current = { agentId: aid, text: saved };
-        setSoulOk(true);
-        setTimeout(() => setSoulOk(false), 1800);
-        const ids = await loadAgentIds();
-        if (selectedAgentIdRef.current === aid && aid && !ids.includes(aid)) {
-          setSelectedAgentId(ids[0] ?? null);
-        }
-      } catch (e) {
-        if (selectedAgentIdRef.current === aid) {
-          setSoulErr(e?.message || String(e));
-        }
-      } finally {
-        if (selectedAgentIdRef.current === aid) {
-          setSoulSaving(false);
+    if (memoryLongText.length > memoryLongMax) {
+      setMemoryLongErr(`超出上限（最多 ${memoryLongMax} 字）`);
+      return;
+    }
+    if (memoryRecentText.length > memoryRecentMax) {
+      setMemoryRecentErr(`超出上限（最多 ${memoryRecentMax} 字）`);
+      return;
+    }
+    if (memoryDayDate && memoryDayText.length > memoryDayMax) {
+      setMemoryDayErr(`超出上限（最多 ${memoryDayMax} 字）`);
+      return;
+    }
+
+    const sb = soulBaselineRef.current;
+    const lb = memoryLongBaselineRef.current;
+    const rb = memoryRecentBaselineRef.current;
+    const db = memoryDayBaselineRef.current;
+
+    const dirtySoul =
+      sb.agentId === sid && normalizeComparableText(soulText) !== normalizeComparableText(sb.text);
+    const dirtyLong =
+      lb.agentId === sid && normalizeComparableText(memoryLongText) !== normalizeComparableText(lb.text);
+    const dirtyRecent =
+      rb.agentId === sid && normalizeComparableText(memoryRecentText) !== normalizeComparableText(rb.text);
+    const dirtyDay =
+      Boolean(memoryDayDate) &&
+      db.agentId === sid &&
+      db.date === memoryDayDate &&
+      normalizeComparableText(memoryDayText) !== normalizeComparableText(db.text);
+
+    if (!dirtySoul && !dirtyLong && !dirtyRecent && !dirtyDay) return;
+
+    setAgentSoulMemorySaving(true);
+    setSoulOk(false);
+    setMemoryLongOk(false);
+    setMemoryRecentOk(false);
+    setMemoryDayOk(false);
+
+    const scheduleOkFade = () => {
+      window.setTimeout(() => {
+        setSoulOk(false);
+        setMemoryLongOk(false);
+        setMemoryRecentOk(false);
+        setMemoryDayOk(false);
+      }, 1800);
+    };
+
+    try {
+      if (dirtySoul) {
+        try {
+          const r = await fetch(soulAgentfUrl(sid, true), {
+            method: 'POST',
+            headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+            body: JSON.stringify({ content: soulText }),
+          });
+          if (!r.ok) {
+            const errText = await r.text();
+            throw new Error(errText || `HTTP ${r.status}`);
+          }
+          const data = await r.json();
+          const saved = typeof data.content === 'string' ? data.content : soulText;
+          if (selectedAgentIdRef.current !== sid) return;
+          setSoulText(saved);
+          soulBaselineRef.current = { agentId: sid, text: saved };
+          setSoulOk(true);
+          const ids = await loadAgentIds();
+          if (selectedAgentIdRef.current === sid && sid && !ids.includes(sid)) {
+            setSelectedAgentId(ids[0] ?? null);
+            return;
+          }
+        } catch (e) {
+          if (selectedAgentIdRef.current === sid) {
+            setSoulErr(e?.message || String(e));
+          }
+          return;
         }
       }
-    }, AUTO_SAVE_SOUL_MS);
-    return () => clearTimeout(t);
-  }, [soulText, soulMax, selectedAgentId, soulLoading, getAuthHeaders, loadAgentIds]);
+
+      if (dirtyLong) {
+        try {
+          const r = await fetch(agentfFileUrl(`${sid}/MEMORY.md`, true), {
+            method: 'POST',
+            headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+            body: JSON.stringify({ content: memoryLongText }),
+          });
+          if (!r.ok) {
+            const errText = await r.text();
+            throw new Error(errText || `HTTP ${r.status}`);
+          }
+          const data = await r.json();
+          const saved = typeof data.content === 'string' ? data.content : memoryLongText;
+          if (selectedAgentIdRef.current !== sid) return;
+          setMemoryLongText(saved);
+          memoryLongBaselineRef.current = { agentId: sid, text: saved };
+          setMemoryLongOk(true);
+        } catch (e) {
+          if (selectedAgentIdRef.current === sid) {
+            setMemoryLongErr(e?.message || String(e));
+          }
+          return;
+        }
+      }
+
+      if (dirtyRecent) {
+        try {
+          const r = await fetch(agentfFileUrl(`${sid}/MEMORY_RECENT.md`, true), {
+            method: 'POST',
+            headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+            body: JSON.stringify({ content: memoryRecentText }),
+          });
+          if (!r.ok) {
+            const errText = await r.text();
+            throw new Error(errText || `HTTP ${r.status}`);
+          }
+          const data = await r.json();
+          const saved = typeof data.content === 'string' ? data.content : memoryRecentText;
+          if (selectedAgentIdRef.current !== sid) return;
+          setMemoryRecentText(saved);
+          memoryRecentBaselineRef.current = { agentId: sid, text: saved };
+          setMemoryRecentOk(true);
+        } catch (e) {
+          if (selectedAgentIdRef.current === sid) {
+            setMemoryRecentErr(e?.message || String(e));
+          }
+          return;
+        }
+      }
+
+      if (dirtyDay && memoryDayDate) {
+        try {
+          const r = await fetch(agentfFileUrl(`${sid}/memory/${memoryDayDate}.md`, true), {
+            method: 'POST',
+            headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+            body: JSON.stringify({ content: memoryDayText }),
+          });
+          if (!r.ok) {
+            const errText = await r.text();
+            throw new Error(errText || `HTTP ${r.status}`);
+          }
+          const data = await r.json();
+          const saved = typeof data.content === 'string' ? data.content : memoryDayText;
+          if (selectedAgentIdRef.current !== sid) return;
+          setMemoryDayText(saved);
+          memoryDayBaselineRef.current = { agentId: sid, date: memoryDayDate, text: saved };
+          setMemoryDayOk(true);
+        } catch (e) {
+          if (selectedAgentIdRef.current === sid) {
+            setMemoryDayErr(e?.message || String(e));
+          }
+          return;
+        }
+      }
+
+      // 某些情况下（例如隐藏 tab 的保存失败或并发编辑）按钮会继续显示，给出明确提示避免“已保存但还在”困惑。
+      const sb2 = soulBaselineRef.current;
+      const lb2 = memoryLongBaselineRef.current;
+      const rb2 = memoryRecentBaselineRef.current;
+      const db2 = memoryDayBaselineRef.current;
+      const remaining = [];
+      if (sb2.agentId === sid && normalizeComparableText(soulText) !== normalizeComparableText(sb2.text)) {
+        remaining.push('SOUL');
+      }
+      if (lb2.agentId === sid && normalizeComparableText(memoryLongText) !== normalizeComparableText(lb2.text)) {
+        remaining.push('长期记忆');
+      }
+      if (rb2.agentId === sid && normalizeComparableText(memoryRecentText) !== normalizeComparableText(rb2.text)) {
+        remaining.push('近期记忆');
+      }
+      if (
+        memoryDayDate &&
+        db2.agentId === sid &&
+        db2.date === memoryDayDate &&
+        normalizeComparableText(memoryDayText) !== normalizeComparableText(db2.text)
+      ) {
+        remaining.push('每日记忆');
+      }
+      if (remaining.length) {
+        setSoulErr(`仍有未保存项：${remaining.join('、')}。请再次点击保存；若反复出现，请切到对应 tab 查看错误。`);
+      }
+
+      scheduleOkFade();
+    } finally {
+      setAgentSoulMemorySaving(false);
+    }
+  }, [
+    selectedAgentId,
+    soulLoading,
+    soulText,
+    soulMax,
+    memoryLongText,
+    memoryLongMax,
+    memoryRecentText,
+    memoryRecentMax,
+    memoryDayText,
+    memoryDayMax,
+    memoryDayDate,
+    getAuthHeaders,
+    loadAgentIds,
+  ]);
+
+  const discardSoulAndMemories = useCallback(() => {
+    if (!selectedAgentId || soulLoading || !soulMemoryDirty) return;
+    const sid = selectedAgentId;
+    const sb = soulBaselineRef.current;
+    const lb = memoryLongBaselineRef.current;
+    const rb = memoryRecentBaselineRef.current;
+    const db = memoryDayBaselineRef.current;
+
+    setSoulErr(null);
+    setMemoryLongErr(null);
+    setMemoryRecentErr(null);
+    setMemoryDayErr(null);
+    setSoulOk(false);
+    setMemoryLongOk(false);
+    setMemoryRecentOk(false);
+    setMemoryDayOk(false);
+
+    if (sb.agentId === sid) setSoulText(sb.text);
+    if (lb.agentId === sid) setMemoryLongText(lb.text);
+    if (rb.agentId === sid) setMemoryRecentText(rb.text);
+    if (memoryDayDate && db.agentId === sid && db.date === memoryDayDate) {
+      setMemoryDayText(db.text);
+    }
+  }, [selectedAgentId, soulLoading, soulMemoryDirty, memoryDayDate]);
+
+  const requestSelectAgent = useCallback(
+    (id) => {
+      if (id === selectedAgentId) {
+        setAgentFileTab('basic');
+        return;
+      }
+      if (
+        soulMemoryDirty &&
+        !window.confirm('SOUL 或记忆有未保存修改，切换 agent 将丢弃未保存内容，确定吗？')
+      ) {
+        return;
+      }
+      setSelectedAgentId(id);
+      setAgentFileTab('basic');
+    },
+    [selectedAgentId, soulMemoryDirty],
+  );
+
+  const switchMemoryDayTab = useCallback(
+    async (nextDate) => {
+      if (!selectedAgentId || !nextDate || nextDate === memoryDayDate) return;
+      const aid = selectedAgentId;
+      const prevDate = memoryDayDate;
+      const prevText = memoryDayText;
+      const b = memoryDayBaselineRef.current;
+      if (
+        prevDate &&
+        b.agentId === aid &&
+        b.date === prevDate &&
+        prevText !== b.text
+      ) {
+        setMemoryDayErr('当前日期有未保存的修改，请先点击下方「保存」后再切换。');
+        return;
+      }
+      setMemoryDayErr(null);
+      setMemoryDayOk(false);
+      try {
+        const rr = await fetch(agentfFileUrl(`${aid}/memory/${nextDate}.md`), {
+          headers: getAuthHeaders(),
+        });
+        let content = '';
+        let max = 8000;
+        if (rr.ok) {
+          const j = await rr.json();
+          content = typeof j.content === 'string' ? j.content : '';
+          max = typeof j.max_chars === 'number' ? j.max_chars : max;
+        }
+        setMemoryDayText(content);
+        setMemoryDayMax(max);
+        setMemoryDayDate(nextDate);
+        memoryDayBaselineRef.current = { agentId: aid, date: nextDate, text: content };
+      } catch (e) {
+        setMemoryDayErr(e?.message || String(e));
+      }
+    },
+    [selectedAgentId, memoryDayDate, memoryDayText, memoryDayMax, getAuthHeaders],
+  );
 
   const handleCreateAgent = useCallback(async () => {
+    if (
+      soulMemoryDirty &&
+      !window.confirm('SOUL 或记忆有未保存修改，新建 agent 后当前编辑将丢失，确定继续？')
+    ) {
+      return;
+    }
     const raw = window.prompt(
       '新建逻辑助手：请输入 agent_id（仅字母数字、下划线、连字符；首字符须为字母或数字；最长 64）',
       '',
@@ -351,7 +949,7 @@ export default function Settings() {
     }
     if (agentIds.includes(id)) {
       window.alert('该 agent_id 已存在。');
-      setSelectedAgentId(id);
+      requestSelectAgent(id);
       return;
     }
     setAgentsErr(null);
@@ -384,10 +982,13 @@ export default function Settings() {
       }
       await loadAgentIds();
       setSelectedAgentId(id);
+      setAgentFileTab('basic');
     } catch (e) {
       setAgentsErr(e?.message || String(e));
     }
-  }, [getAuthHeaders, agentIds, loadAgentIds, defaultNewAgentSoul]);
+  }, [getAuthHeaders, agentIds, loadAgentIds, defaultNewAgentSoul, soulMemoryDirty, requestSelectAgent]);
+
+  const anyAgentSaveErr = soulErr || memoryLongErr || memoryRecentErr || memoryDayErr;
 
   return (
     <div className="settings-page">
@@ -402,23 +1003,39 @@ export default function Settings() {
       </header>
 
       <div className="settings-body">
-        <nav className="settings-sidebar" aria-label="设置分区">
-          <ul className="settings-sidebar-list">
-            {SETTINGS_SECTIONS.map((item) => (
-              <li key={item.id}>
-                <button
-                  type="button"
-                  className={`settings-sidebar-item${activeSection === item.id ? ' is-active' : ''}`}
-                  onClick={() => setActiveSection(item.id)}
-                >
-                  {item.label}
-                </button>
-              </li>
-            ))}
-          </ul>
-        </nav>
+        <div
+          className={`settings-sidebar-shell${resizeTarget === 'sectionNav' ? ' is-resizing' : ''}`}
+          style={{ width: settingsSectionNavWidth }}
+        >
+          <nav className="settings-sidebar" aria-label="设置分区">
+            <ul className="settings-sidebar-list">
+              {SETTINGS_SECTIONS.map((item) => (
+                <li key={item.id}>
+                  <button
+                    type="button"
+                    className={`settings-sidebar-item${activeSection === item.id ? ' is-active' : ''}`}
+                    onClick={() => {
+                      setActiveSection(item.id);
+                      navigate(settingsSectionHref(item.id));
+                    }}
+                  >
+                    {item.label}
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </nav>
+          <div
+            className="settings-pane-resize-handle"
+            onMouseDown={startResizeSectionNav}
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="拖拽调整设置分区栏宽度"
+            title="拖拽调整宽度"
+          />
+        </div>
 
-        <main className="settings-main">
+        <main className={`settings-main${activeSection === 'agents' ? ' settings-main--agents' : ''}`}>
           {activeSection === 'prefs' ? (
             <div className="settings-sections">
               <section className="settings-card">
@@ -488,118 +1105,432 @@ export default function Settings() {
             <div className="settings-agents-wrap">
               {agentsErr ? <p className="settings-soul-err settings-agents-err-banner">{agentsErr}</p> : null}
               <div className="settings-agents-layout">
-                <aside className="settings-agents-rail" aria-label="Agent 列表">
-                  <div className="settings-agents-rail-inner">
-                    {agentsLoading && !agentIds.length ? (
-                      <p className="settings-agents-rail-hint">加载中…</p>
-                    ) : null}
-                    {!agentsLoading && !agentIds.length ? (
-                      <p className="settings-agents-rail-hint">暂无 agent，请点击下方新建。</p>
-                    ) : null}
-                    <ul className="settings-agents-rail-list">
-                      {agentIds.map((id) => (
-                        <li key={id}>
-                          <button
-                            type="button"
-                            className={`settings-agents-rail-item${
-                              selectedAgentId === id ? ' is-active' : ''
-                            }`}
-                            onClick={() => setSelectedAgentId(id)}
-                          >
-                            {id}
-                          </button>
-                        </li>
-                      ))}
-                    </ul>
-                    <button type="button" className="settings-agents-new" onClick={handleCreateAgent}>
-                      + 新建
-                    </button>
-                  </div>
-                </aside>
+                <div
+                  className={`settings-agents-rail-shell${resizeTarget === 'agentsRail' ? ' is-resizing' : ''}`}
+                  style={{ width: agentsRailWidth }}
+                >
+                  <aside className="settings-agents-rail" aria-label="Agent 列表">
+                    <div className="settings-agents-rail-inner">
+                      {agentsLoading && !agentIds.length ? (
+                        <p className="settings-agents-rail-hint">加载中…</p>
+                      ) : null}
+                      {!agentsLoading && !agentIds.length ? (
+                        <p className="settings-agents-rail-hint">暂无 agent，请点击下方新建。</p>
+                      ) : null}
+                      <ul className="settings-agents-rail-list">
+                        {agentIds.map((id) => (
+                          <li key={id}>
+                            <button
+                              type="button"
+                              className={`settings-agents-rail-item${
+                                selectedAgentId === id ? ' is-active' : ''
+                              }`}
+                              onClick={() => requestSelectAgent(id)}
+                            >
+                              {id}
+                            </button>
+                          </li>
+                        ))}
+                      </ul>
+                      <button type="button" className="settings-agents-new" onClick={handleCreateAgent}>
+                        + 新建
+                      </button>
+                    </div>
+                  </aside>
+                  <div
+                    className="settings-pane-resize-handle"
+                    onMouseDown={startResizeAgentsRail}
+                    role="separator"
+                    aria-orientation="vertical"
+                    aria-label="拖拽调整 Agent 列表宽度"
+                    title="拖拽调整宽度"
+                  />
+                </div>
                 <div className="settings-agents-panel">
                   {!selectedAgentId ? (
                     <p className="settings-agents-panel-empty">请选择左侧 agent 或新建一个。</p>
                   ) : soulLoading ? (
-                    <p className="settings-card-desc">加载人设中…</p>
+                    <p className="settings-card-desc settings-agents-panel-loading">加载人设中…</p>
                   ) : (
-                    <>
+                    <div className="settings-agent-detail-body">
+                      {anyAgentSaveErr ? (
+                        <p className="settings-agent-editor-header-err">{anyAgentSaveErr}</p>
+                      ) : null}
                       <p className="settings-agents-panel-meta">
                         当前：<code className="settings-agents-id-code">{soulFilePath(selectedAgentId)}</code>
                       </p>
-                      <h3 className="settings-agents-subtitle">显示名与称呼</h3>
-                      <p className="settings-card-desc settings-agents-subdesc">
-                        显示名用于对话里每条助手回复前的标题；称呼名会写入系统提示，指导模型如何被称呼与自称（留空则仅用 SOUL
-                        与人设默认）。修改后短暂停顿即自动保存。
-                      </p>
-                      <label className="settings-agent-name-label">
-                        <span className="settings-agent-name-caption">显示名（气泡标题）</span>
-                        <input
-                          type="text"
-                          className="settings-agent-name-input"
-                          value={displayName}
-                          onChange={(e) => setDisplayName(e.target.value)}
-                          placeholder="留空则用默认（如 default → FLOPS）"
-                          maxLength={AGENT_NAME_MAX}
-                          disabled={soulLoading}
-                        />
-                      </label>
-                      <label className="settings-agent-name-label">
-                        <span className="settings-agent-name-caption">称呼名（对用户/自称）</span>
-                        <input
-                          type="text"
-                          className="settings-agent-name-input"
-                          value={callName}
-                          onChange={(e) => setCallName(e.target.value)}
-                          placeholder="例如：小智"
-                          maxLength={AGENT_NAME_MAX}
-                          disabled={soulLoading}
-                        />
-                      </label>
-                      <p className="settings-soul-counter">
-                        {displayName.length} / {AGENT_NAME_MAX} · {callName.length} / {AGENT_NAME_MAX}
-                        {profileSaving ? (
-                          <span className="settings-autosave-hint"> · 正在保存…</span>
-                        ) : null}
-                      </p>
-                      {profileErr ? <p className="settings-soul-err">{profileErr}</p> : null}
-                      {profileOk ? <p className="settings-soul-ok">已自动保存</p> : null}
-                      <div className="settings-soul-section-head">
-                        <h3 className="settings-agents-subtitle settings-soul-section-title">人设（SOUL）</h3>
-                        <FieldTemplateBar
-                          className="settings-soul-template-hint"
-                          templates={soulQuickTemplates}
-                          onApply={setSoulText}
-                          hasExistingContent={Boolean(String(soulText || '').trim())}
-                          disabled={soulLoading}
-                          loading={fieldTemplatesLoading}
-                          modalTitle="插入 SOUL 模板"
-                        />
+                      <div className="settings-agent-detail-split">
+                        <nav className="settings-agent-file-rail" aria-label="Agent 文件">
+                          {AGENT_FILE_TABS.map((t) => (
+                            <button
+                              key={t.id}
+                              type="button"
+                              className={`settings-agent-file-tab${
+                                agentFileTab === t.id ? ' is-active' : ''
+                              }`}
+                              onClick={() => setAgentFileTab(t.id)}
+                            >
+                              {t.label}
+                            </button>
+                          ))}
+                        </nav>
+                        <div className="settings-agent-file-content">
+                          {agentFileTab === 'basic' ? (
+                            <div className="settings-agent-editor-page">
+                              <header className="settings-agent-editor-header">
+                                <div className="settings-agent-editor-header-top">
+                                  <h3 className="settings-agent-editor-title">基本配置与人设（SOUL.md）</h3>
+                                  <FieldTemplateBar
+                                    className="settings-soul-template-hint"
+                                    templates={soulQuickTemplates}
+                                    onApply={setSoulText}
+                                    hasExistingContent={Boolean(String(soulText || '').trim())}
+                                    disabled={soulLoading}
+                                    loading={fieldTemplatesLoading}
+                                    modalTitle="插入 SOUL 模板"
+                                  />
+                                </div>
+                                <p className="settings-agent-editor-hint">
+                                  显示名用于助手气泡标题；称呼名写入系统提示（输入停顿后自动保存）。SOUL
+                                  与三层记忆需点击下方「保存」才会写入服务器。
+                                </p>
+                                <div className="settings-agent-editor-header-fields">
+                                  <label className="settings-agent-editor-field">
+                                    <span className="settings-agent-editor-field-cap">显示名</span>
+                                    <input
+                                      type="text"
+                                      className="settings-agent-editor-field-input"
+                                      value={displayName}
+                                      onChange={(e) => setDisplayName(e.target.value)}
+                                      placeholder="默认如 FLOPS"
+                                      maxLength={AGENT_NAME_MAX}
+                                      disabled={soulLoading}
+                                    />
+                                  </label>
+                                  <label className="settings-agent-editor-field">
+                                    <span className="settings-agent-editor-field-cap">称呼名</span>
+                                    <input
+                                      type="text"
+                                      className="settings-agent-editor-field-input"
+                                      value={callName}
+                                      onChange={(e) => setCallName(e.target.value)}
+                                      placeholder="例如：小智"
+                                      maxLength={AGENT_NAME_MAX}
+                                      disabled={soulLoading}
+                                    />
+                                  </label>
+                                </div>
+                                {profileErr ? (
+                                  <p className="settings-agent-editor-header-err">{profileErr}</p>
+                                ) : null}
+                                {fieldTemplatesErr ? (
+                                  <p className="settings-agent-editor-header-err">{fieldTemplatesErr}</p>
+                                ) : null}
+                                {soulErr ? (
+                                  <p className="settings-agent-editor-header-err">{soulErr}</p>
+                                ) : null}
+                              </header>
+                              <div className="settings-agent-editor-body">
+                                <textarea
+                                  className="settings-agent-code-editor"
+                                  value={soulText}
+                                  onChange={(e) => setSoulText(e.target.value)}
+                                  placeholder="语气、称呼、边界、角色等 Markdown 正文…"
+                                  maxLength={soulMax + 500}
+                                  spellCheck={false}
+                                  autoCapitalize="off"
+                                  autoCorrect="off"
+                                />
+                              </div>
+                              <footer className="settings-agent-editor-footer">
+                                <div className="settings-agent-editor-footer-meta">
+                                  <span className="settings-agent-editor-status-line">
+                                    名称 {displayName.length}/{AGENT_NAME_MAX} · {callName.length}/{AGENT_NAME_MAX}
+                                    {profileSaving ? (
+                                      <span className="settings-autosave-hint"> · 正在保存…</span>
+                                    ) : null}
+                                    {' · '}
+                                    SOUL {soulText.length}/{soulMax}
+                                    {agentSoulMemorySaving ? (
+                                      <span className="settings-autosave-hint"> · 正在保存…</span>
+                                    ) : null}
+                                  </span>
+                                  <span className="settings-agent-editor-ok-row">
+                                    {profileOk ? (
+                                      <span className="settings-agent-editor-ok">名称已保存</span>
+                                    ) : null}
+                                    {soulOk ? (
+                                      <span className="settings-agent-editor-ok">SOUL 已保存</span>
+                                    ) : null}
+                                  </span>
+                                  {soulMemoryDirty ? (
+                                    <span className="settings-agent-editor-actions">
+                                      <button
+                                        type="button"
+                                        className="settings-agent-editor-btn settings-agent-editor-btn-ghost"
+                                        onClick={discardSoulAndMemories}
+                                        disabled={agentSoulMemorySaving}
+                                      >
+                                        丢弃
+                                      </button>
+                                      <button
+                                        type="button"
+                                        className="settings-agent-editor-btn settings-agent-editor-btn-primary"
+                                        onClick={() => void saveSoulAndMemories()}
+                                        disabled={agentSoulMemorySaving || soulMemoryOverLimit}
+                                      >
+                                        {agentSoulMemorySaving ? '保存中…' : '保存'}
+                                      </button>
+                                    </span>
+                                  ) : null}
+                                </div>
+                              </footer>
+                            </div>
+                          ) : null}
+
+                          {agentFileTab === 'memory-long' ? (
+                            <div
+                              id={SETTINGS_AGENT_MEMORY_HASH}
+                              className="settings-agent-editor-page settings-agent-memory-anchor"
+                              tabIndex={-1}
+                            >
+                              <header className="settings-agent-editor-header">
+                                <div className="settings-agent-editor-header-top">
+                                  <h3 className="settings-agent-editor-title">长期记忆 · MEMORY.md</h3>
+                                  <FieldTemplateBar
+                                    className="settings-soul-template-hint"
+                                    templates={memoryLongTemplates}
+                                    onApply={setMemoryLongText}
+                                    hasExistingContent={Boolean(String(memoryLongText || '').trim())}
+                                    disabled={soulLoading}
+                                    loading={fieldTemplatesLoading}
+                                    modalTitle="插入长期记忆模板"
+                                  />
+                                </div>
+                                <p className="settings-agent-editor-hint">
+                                  稳定事实与偏好，与 SOUL 一并写入 system；请使用下方「保存」写入。
+                                </p>
+                                {memoryLongErr ? (
+                                  <p className="settings-agent-editor-header-err">{memoryLongErr}</p>
+                                ) : null}
+                              </header>
+                              <div className="settings-agent-editor-body">
+                                <textarea
+                                  className="settings-agent-code-editor"
+                                  value={memoryLongText}
+                                  onChange={(e) => setMemoryLongText(e.target.value)}
+                                  placeholder="用户偏好、长期项目、约定…"
+                                  maxLength={memoryLongMax + 500}
+                                  disabled={soulLoading}
+                                  spellCheck={false}
+                                  autoCapitalize="off"
+                                  autoCorrect="off"
+                                />
+                              </div>
+                              <footer className="settings-agent-editor-footer">
+                                <div className="settings-agent-editor-footer-meta">
+                                  <span
+                                    className={`settings-agent-editor-status-line${
+                                      memoryLongText.length > memoryLongMax ? ' is-over' : ''
+                                    }`}
+                                  >
+                                    {memoryLongText.length} / {memoryLongMax}
+                                    {agentSoulMemorySaving ? (
+                                      <span className="settings-autosave-hint"> · 正在保存…</span>
+                                    ) : null}
+                                  </span>
+                                  {memoryLongOk ? (
+                                    <span className="settings-agent-editor-ok">已保存</span>
+                                  ) : null}
+                                  {soulMemoryDirty ? (
+                                    <span className="settings-agent-editor-actions">
+                                      <button
+                                        type="button"
+                                        className="settings-agent-editor-btn settings-agent-editor-btn-ghost"
+                                        onClick={discardSoulAndMemories}
+                                        disabled={agentSoulMemorySaving}
+                                      >
+                                        丢弃
+                                      </button>
+                                      <button
+                                        type="button"
+                                        className="settings-agent-editor-btn settings-agent-editor-btn-primary"
+                                        onClick={() => void saveSoulAndMemories()}
+                                        disabled={agentSoulMemorySaving || soulMemoryOverLimit}
+                                      >
+                                        {agentSoulMemorySaving ? '保存中…' : '保存'}
+                                      </button>
+                                    </span>
+                                  ) : null}
+                                </div>
+                              </footer>
+                            </div>
+                          ) : null}
+
+                          {agentFileTab === 'memory-recent' ? (
+                            <div className="settings-agent-editor-page">
+                              <header className="settings-agent-editor-header">
+                                <div className="settings-agent-editor-header-top">
+                                  <h3 className="settings-agent-editor-title">近期记忆 · MEMORY_RECENT.md</h3>
+                                  <FieldTemplateBar
+                                    className="settings-soul-template-hint"
+                                    templates={memoryRecentTemplates}
+                                    onApply={setMemoryRecentText}
+                                    hasExistingContent={Boolean(String(memoryRecentText || '').trim())}
+                                    disabled={soulLoading}
+                                    loading={fieldTemplatesLoading}
+                                    modalTitle="插入近期记忆模板"
+                                  />
+                                </div>
+                                <p className="settings-agent-editor-hint">
+                                  数日概况与待跟进；注入时排在长期记忆之后；请使用下方「保存」写入。
+                                </p>
+                                {memoryRecentErr ? (
+                                  <p className="settings-agent-editor-header-err">{memoryRecentErr}</p>
+                                ) : null}
+                              </header>
+                              <div className="settings-agent-editor-body">
+                                <textarea
+                                  className="settings-agent-code-editor"
+                                  value={memoryRecentText}
+                                  onChange={(e) => setMemoryRecentText(e.target.value)}
+                                  placeholder="本周焦点、临时备忘…"
+                                  maxLength={memoryRecentMax + 500}
+                                  disabled={soulLoading}
+                                  spellCheck={false}
+                                  autoCapitalize="off"
+                                  autoCorrect="off"
+                                />
+                              </div>
+                              <footer className="settings-agent-editor-footer">
+                                <div className="settings-agent-editor-footer-meta">
+                                  <span
+                                    className={`settings-agent-editor-status-line${
+                                      memoryRecentText.length > memoryRecentMax ? ' is-over' : ''
+                                    }`}
+                                  >
+                                    {memoryRecentText.length} / {memoryRecentMax}
+                                    {agentSoulMemorySaving ? (
+                                      <span className="settings-autosave-hint"> · 正在保存…</span>
+                                    ) : null}
+                                  </span>
+                                  {memoryRecentOk ? (
+                                    <span className="settings-agent-editor-ok">已保存</span>
+                                  ) : null}
+                                  {soulMemoryDirty ? (
+                                    <span className="settings-agent-editor-actions">
+                                      <button
+                                        type="button"
+                                        className="settings-agent-editor-btn settings-agent-editor-btn-ghost"
+                                        onClick={discardSoulAndMemories}
+                                        disabled={agentSoulMemorySaving}
+                                      >
+                                        丢弃
+                                      </button>
+                                      <button
+                                        type="button"
+                                        className="settings-agent-editor-btn settings-agent-editor-btn-primary"
+                                        onClick={() => void saveSoulAndMemories()}
+                                        disabled={agentSoulMemorySaving || soulMemoryOverLimit}
+                                      >
+                                        {agentSoulMemorySaving ? '保存中…' : '保存'}
+                                      </button>
+                                    </span>
+                                  ) : null}
+                                </div>
+                              </footer>
+                            </div>
+                          ) : null}
+
+                          {agentFileTab === 'memory-day' ? (
+                            <div className="settings-agent-editor-page">
+                              <header className="settings-agent-editor-header">
+                                <div className="settings-agent-editor-header-top">
+                                  <h3 className="settings-agent-editor-title">每日记忆</h3>
+                                </div>
+                                <div
+                                  className="settings-memory-day-tabs settings-memory-day-tabs--header"
+                                  role="tablist"
+                                  aria-label="按日历日选择"
+                                >
+                                  {lastNDatesLocal(7).map((dt) => (
+                                    <button
+                                      key={dt}
+                                      type="button"
+                                      role="tab"
+                                      aria-selected={memoryDayDate === dt}
+                                      title={dt}
+                                      className={`settings-memory-day-tab${
+                                        memoryDayDate === dt ? ' is-active' : ''
+                                      }`}
+                                      onClick={() => void switchMemoryDayTab(dt)}
+                                    >
+                                      {formatMemoryDayTabLabel(dt)}
+                                    </button>
+                                  ))}
+                                </div>
+                                <p className="settings-agent-editor-hint">
+                                  {`当前文件 memory/${memoryDayDate || '…'}.md · 切换日期前请先保存（下方「保存」）`}
+                                </p>
+                                {memoryDayErr ? (
+                                  <p className="settings-agent-editor-header-err">{memoryDayErr}</p>
+                                ) : null}
+                              </header>
+                              <div className="settings-agent-editor-body">
+                                <textarea
+                                  className="settings-agent-code-editor"
+                                  value={memoryDayText}
+                                  onChange={(e) => setMemoryDayText(e.target.value)}
+                                  placeholder="该日小结、流水…"
+                                  maxLength={memoryDayMax + 500}
+                                  disabled={soulLoading}
+                                  spellCheck={false}
+                                  autoCapitalize="off"
+                                  autoCorrect="off"
+                                />
+                              </div>
+                              <footer className="settings-agent-editor-footer">
+                                <div className="settings-agent-editor-footer-meta">
+                                  <span
+                                    className={`settings-agent-editor-status-line${
+                                      memoryDayText.length > memoryDayMax ? ' is-over' : ''
+                                    }`}
+                                  >
+                                    {memoryDayText.length} / {memoryDayMax}
+                                    {agentSoulMemorySaving ? (
+                                      <span className="settings-autosave-hint"> · 正在保存…</span>
+                                    ) : null}
+                                  </span>
+                                  {memoryDayOk ? (
+                                    <span className="settings-agent-editor-ok">已保存</span>
+                                  ) : null}
+                                  {soulMemoryDirty ? (
+                                    <span className="settings-agent-editor-actions">
+                                      <button
+                                        type="button"
+                                        className="settings-agent-editor-btn settings-agent-editor-btn-ghost"
+                                        onClick={discardSoulAndMemories}
+                                        disabled={agentSoulMemorySaving}
+                                      >
+                                        丢弃
+                                      </button>
+                                      <button
+                                        type="button"
+                                        className="settings-agent-editor-btn settings-agent-editor-btn-primary"
+                                        onClick={() => void saveSoulAndMemories()}
+                                        disabled={agentSoulMemorySaving || soulMemoryOverLimit}
+                                      >
+                                        {agentSoulMemorySaving ? '保存中…' : '保存'}
+                                      </button>
+                                    </span>
+                                  ) : null}
+                                </div>
+                              </footer>
+                            </div>
+                          ) : null}
+                        </div>
                       </div>
-                      <p className="settings-card-desc settings-agents-subdesc">
-                        修改后短暂停顿即自动保存；下一条消息起，绑定到该 agent 的对话会使用此内容。
-                      </p>
-                      {fieldTemplatesErr ? (
-                        <p className="settings-soul-err settings-field-templates-err">{fieldTemplatesErr}</p>
-                      ) : null}
-                      <textarea
-                        className="settings-soul-textarea"
-                        rows={12}
-                        value={soulText}
-                        onChange={(e) => setSoulText(e.target.value)}
-                        placeholder="例如：语气偏好、称呼、边界、长期角色等…"
-                        maxLength={soulMax + 500}
-                      />
-                      <p
-                        className={`settings-soul-counter${soulText.length > soulMax ? ' is-over' : ''}`}
-                      >
-                        {soulText.length} / {soulMax}
-                        {soulSaving ? (
-                          <span className="settings-autosave-hint"> · 正在保存…</span>
-                        ) : null}
-                      </p>
-                      {soulErr ? <p className="settings-soul-err">{soulErr}</p> : null}
-                      {soulOk ? <p className="settings-soul-ok">已自动保存</p> : null}
-                    </>
+                    </div>
                   )}
                 </div>
               </div>
@@ -636,6 +1567,7 @@ export default function Settings() {
           ) : null}
         </main>
       </div>
+
     </div>
   );
 }
