@@ -950,32 +950,39 @@ def resolve_conversation_bound_agent_id(
     确定 conv_data['bound_agent_id']：
     - 已声明且合法：保持该 agent；若无记录则补建 soul（种子正文），不偷偷改绑。
     - 未声明或非法：在至少有一个 agent 的前提下，绑定字母序第一个，并写回对话 JSON。
+
+    性能：若已绑定合法 agent_id，仅补建该 agent 的 soul，不列举全量 agent（避免 list + SCAN reconcile）。
     """
     uid = (user_id or "").strip()
     cid = (conversation_id or "").strip()
     if not r or not uid or not cid or not isinstance(conv_data, dict):
         return "default", False
 
+    bound = str(conv_data.get("bound_agent_id") or "").strip()
+    changed = False
+
+    # 已绑定合法 token：不跑 list_agentf_soul_agent_ids / reconcile（首包前热点路径）
+    if _is_valid_agent_id_token(bound):
+        ensure_agent_soul_file_exists(r, uid, bound)
+        chosen = bound
+        if conv_data.get("bound_agent_id") != chosen:
+            conv_data["bound_agent_id"] = chosen
+            changed = True
+        if changed:
+            k = redis_key if redis_key else f"conversation:{uid}:{cid}"
+            r.set(k, json.dumps(conv_data))
+        return chosen, changed
+
+    # 未绑定或非法：需至少一个 agent + 字母序第一个
     ensure_user_has_at_least_one_agentf_soul(r, uid)
     ids = list_agentf_soul_agent_ids(r, uid)
     if not ids:
         return "default", False
 
-    bound = str(conv_data.get("bound_agent_id") or "").strip()
-    changed = False
-
-    if _is_valid_agent_id_token(bound):
-        if bound not in ids:
-            ensure_agent_soul_file_exists(r, uid, bound)
-        chosen = bound
-        if conv_data.get("bound_agent_id") != chosen:
-            conv_data["bound_agent_id"] = chosen
-            changed = True
-    else:
-        chosen = ids[0]
-        if conv_data.get("bound_agent_id") != chosen:
-            conv_data["bound_agent_id"] = chosen
-            changed = True
+    chosen = ids[0]
+    if conv_data.get("bound_agent_id") != chosen:
+        conv_data["bound_agent_id"] = chosen
+        changed = True
 
     if changed:
         k = redis_key if redis_key else f"conversation:{uid}:{cid}"
