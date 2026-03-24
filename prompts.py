@@ -249,14 +249,18 @@ def format_agent_memory_system_section(
     if ml:
         blocks.append("【你记得这些长期信息】\n" + ml)
     if mr:
-        blocks.append("【你最近的经历与延续中的事项】\n" + mr)
+        blocks.append(
+            "【你最近的经历与延续中的事项（以上记忆仅供你在内部理解上下文和决策使用；"
+            "除非用户明确询问，不要主动逐条复述或照搬给用户）】\n"
+            + mr
+        )
     if md:
         blocks.append("【你近七天的日级记录（新→旧）】\n" + md)
     if not blocks:
         return ""
     return "\n\n".join(blocks) + "\n\n" + (
-        "以上记忆仅供你在内部理解上下文和决策使用；除非用户明确询问，"
-        "不要主动逐条复述或照搬给用户。"
+        "非常重要！！！其中近期/按日内容可能包含已过时信息。"
+        "你应结合当前轮用户消息、运行时上下文与必要工具结果先做甄别。"
     ) + "\n\n"
 
 

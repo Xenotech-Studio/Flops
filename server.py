@@ -799,7 +799,31 @@ async def execute_tool(
         else:
             default_executor_id = _pick_default_executor_id(conv_data, online_executors)
 
-        active_device_id = requested_executor_id or default_executor_id
+        resolved = None
+        if requested_executor_id:
+            resolved = _resolve_executor_id(user_id, requested_executor_id)
+            if not resolved.get("ok"):
+                reason = resolved.get("reason")
+                if reason == "ambiguous":
+                    return {
+                        "success": False,
+                        "error": f"Executor selector '{requested_executor_id}' is ambiguous.",
+                        "error_code": "executor_selector_ambiguous",
+                        "requested_executor_id": requested_executor_id,
+                        "candidates": resolved.get("candidates") or [],
+                        "hint": "Please pass exact device_id from the candidates list.",
+                    }
+                return {
+                    "success": False,
+                    "error": f"Executor '{requested_executor_id}' is not registered for this user.",
+                    "error_code": "executor_not_registered",
+                    "requested_executor_id": requested_executor_id,
+                    "available_device_ids": resolved.get("available_device_ids") or [],
+                    "available_device_names": resolved.get("available_device_names") or [],
+                    "hint": "Use exact device_id (preferred) or a unique device_name.",
+                }
+
+        active_device_id = (resolved.get("device_id") if isinstance(resolved, dict) else "") or default_executor_id
         if not active_device_id:
             return {"success": False, "error": "No online local executor available for this user"}
 
@@ -813,7 +837,12 @@ async def execute_tool(
 
         executor_key = f"local_executor:{user_id}:{active_device_id}"
         if not redis_client_user.exists(executor_key):
-            return {"success": False, "error": f"Local executor is offline for device {active_device_id}"}
+            return {
+                "success": False,
+                "error": f"Local executor is offline for device {active_device_id}",
+                "error_code": "executor_offline",
+                "device_id": active_device_id,
+            }
 
         # 能力校验：执行端必须声明具备该工具所需的 capabilities
         try:
@@ -1788,14 +1817,22 @@ async def test_tool(
         requested_executor_id = (arguments.get("executor_id") or "").strip()
         if not requested_executor_id:
             raise HTTPException(status_code=400, detail="local tool test requires executor_id in arguments")
-        online_executors = _list_online_local_executors(user_id)
-        online_ids = [str(e.get("device_id") or "").strip() for e in online_executors if (e.get("device_id") or "").strip()]
-        if requested_executor_id not in online_ids:
+        resolved = _resolve_executor_id(user_id, requested_executor_id)
+        if not resolved.get("ok"):
+            if resolved.get("reason") == "ambiguous":
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Executor selector '{requested_executor_id}' is ambiguous. Candidates: {resolved.get('candidates') or []}",
+                )
             raise HTTPException(
                 status_code=400,
-                detail=f"Executor {requested_executor_id} not found or offline. Available: {online_ids}",
+                detail=(
+                    f"Executor '{requested_executor_id}' is not registered. "
+                    f"Available ids: {resolved.get('available_device_ids') or []}, "
+                    f"names: {resolved.get('available_device_names') or []}"
+                ),
             )
-        active_device_id = requested_executor_id
+        active_device_id = str(resolved.get("device_id") or "").strip()
         executor_key = f"local_executor:{user_id}:{active_device_id}"
         if not redis_client_user or not redis_client_user.exists(executor_key):
             raise HTTPException(status_code=400, detail=f"Executor {active_device_id} is offline")
@@ -1940,12 +1977,35 @@ async def test_tool_stream(
                 if not requested_executor_id:
                     yield f"data: {json.dumps({'type': 'tool_result', 'index': INDEX, 'tool_name': tool_name, 'result': {'success': False, 'error': 'local tool test requires executor_id in arguments'}}, ensure_ascii=False)}\n\n"
                     return
-                online_executors = _list_online_local_executors(user_id)
-                online_ids = [str(e.get("device_id") or "").strip() for e in online_executors if (e.get("device_id") or "").strip()]
-                if requested_executor_id not in online_ids:
-                    yield f"data: {json.dumps({'type': 'tool_result', 'index': INDEX, 'tool_name': tool_name, 'result': {'success': False, 'error': f'Executor {requested_executor_id} not found or offline'}}, ensure_ascii=False)}\n\n"
+                resolved = _resolve_executor_id(user_id, requested_executor_id)
+                if not resolved.get("ok"):
+                    if resolved.get("reason") == "ambiguous":
+                        payload = {
+                            "type": "tool_result",
+                            "index": INDEX,
+                            "tool_name": tool_name,
+                            "result": {
+                                "success": False,
+                                "error": f"Executor selector '{requested_executor_id}' is ambiguous",
+                                "candidates": resolved.get("candidates") or [],
+                            },
+                        }
+                        yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+                        return
+                    payload = {
+                        "type": "tool_result",
+                        "index": INDEX,
+                        "tool_name": tool_name,
+                        "result": {
+                            "success": False,
+                            "error": f"Executor '{requested_executor_id}' is not registered",
+                            "available_device_ids": resolved.get("available_device_ids") or [],
+                            "available_device_names": resolved.get("available_device_names") or [],
+                        },
+                    }
+                    yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
                     return
-                active_device_id = requested_executor_id
+                active_device_id = str(resolved.get("device_id") or "").strip()
                 executor_key = f"local_executor:{user_id}:{active_device_id}"
                 if not redis_client_user.exists(executor_key):
                     yield f"data: {json.dumps({'type': 'tool_result', 'index': INDEX, 'tool_name': tool_name, 'result': {'success': False, 'error': f'Executor {active_device_id} is offline'}}, ensure_ascii=False)}\n\n"
@@ -2986,6 +3046,127 @@ def _list_online_local_executors(user_id: str) -> List[Dict[str, Any]]:
 
     executors.sort(key=lambda x: x.get("last_heartbeat_at", "") or x.get("updated_at", "") or "", reverse=True)
     return executors
+
+
+def _list_registered_local_executors(user_id: str) -> List[Dict[str, Any]]:
+    """获取当前用户已注册执行端（含离线），并附带 online 状态字段。"""
+    if not redis_client_user:
+        return []
+    devices_key = f"local_executors:{user_id}"
+    try:
+        raw_ids = redis_client_user.smembers(devices_key) or set()
+    except Exception:
+        raw_ids = set()
+
+    executors: List[Dict[str, Any]] = []
+    for raw_device_id in raw_ids:
+        device_id = raw_device_id.decode("utf-8") if isinstance(raw_device_id, (bytes, bytearray)) else str(raw_device_id)
+        device_id = (device_id or "").strip()
+        if not device_id:
+            continue
+        key = f"local_executor:{user_id}:{device_id}"
+        if not redis_client_user.exists(key):
+            continue
+        try:
+            payload = json.loads(redis_client_user.get(key))
+            if isinstance(payload, dict):
+                state = _executor_online_state(payload)
+                merged = dict(payload)
+                merged.update(state)
+                if not merged.get("device_id"):
+                    merged["device_id"] = device_id
+                executors.append(merged)
+        except Exception:
+            continue
+    executors.sort(key=lambda x: x.get("last_heartbeat_at", "") or x.get("updated_at", "") or "", reverse=True)
+    return executors
+
+
+def _normalize_executor_token(value: Any) -> str:
+    s = str(value or "").strip().casefold()
+    # 高容错：忽略空格/下划线/连字符等分隔符
+    return re.sub(r"[^0-9a-z]+", "", s)
+
+
+def _resolve_executor_id(user_id: str, requested: str) -> Dict[str, Any]:
+    """
+    将 executor_id 做鲁棒匹配：
+    1) device_id 精确
+    2) device_id 规范化后精确
+    3) device_name 大小写精确
+    4) device_name 规范化后精确
+    5) device_name/device_id 子串模糊（唯一命中才接受）
+    """
+    raw = str(requested or "").strip()
+    if not raw:
+        return {"ok": False, "reason": "empty"}
+
+    all_executors = _list_registered_local_executors(user_id)
+    if not all_executors:
+        return {"ok": False, "reason": "no_registered", "available": []}
+
+    all_ids = [str(e.get("device_id") or "").strip() for e in all_executors if str(e.get("device_id") or "").strip()]
+    all_names = [str(e.get("device_name") or "").strip() for e in all_executors if str(e.get("device_name") or "").strip()]
+
+    # 1) device_id 精确
+    for ex in all_executors:
+        did = str(ex.get("device_id") or "").strip()
+        if did == raw:
+            return {"ok": True, "device_id": did, "executor": ex, "match": "device_id_exact"}
+
+    norm_raw = _normalize_executor_token(raw)
+
+    # 2) device_id 规范化精确
+    for ex in all_executors:
+        did = str(ex.get("device_id") or "").strip()
+        if _normalize_executor_token(did) == norm_raw:
+            return {"ok": True, "device_id": did, "executor": ex, "match": "device_id_normalized"}
+
+    # 3) device_name 大小写精确
+    for ex in all_executors:
+        name = str(ex.get("device_name") or "").strip()
+        did = str(ex.get("device_id") or "").strip()
+        if name and name.casefold() == raw.casefold():
+            return {"ok": True, "device_id": did, "executor": ex, "match": "device_name_exact"}
+
+    # 4) device_name 规范化精确
+    for ex in all_executors:
+        name = str(ex.get("device_name") or "").strip()
+        did = str(ex.get("device_id") or "").strip()
+        if name and _normalize_executor_token(name) == norm_raw:
+            return {"ok": True, "device_id": did, "executor": ex, "match": "device_name_normalized"}
+
+    # 5) 子串模糊匹配（唯一命中）
+    fuzzy_hits: List[Dict[str, Any]] = []
+    for ex in all_executors:
+        did = str(ex.get("device_id") or "").strip()
+        name = str(ex.get("device_name") or "").strip()
+        did_n = _normalize_executor_token(did)
+        name_n = _normalize_executor_token(name)
+        if norm_raw and ((norm_raw in did_n) or (norm_raw in name_n)):
+            fuzzy_hits.append(ex)
+    if len(fuzzy_hits) == 1:
+        ex = fuzzy_hits[0]
+        did = str(ex.get("device_id") or "").strip()
+        return {"ok": True, "device_id": did, "executor": ex, "match": "fuzzy_unique"}
+    if len(fuzzy_hits) > 1:
+        return {
+            "ok": False,
+            "reason": "ambiguous",
+            "requested": raw,
+            "candidates": [
+                {"device_id": str(e.get("device_id") or ""), "device_name": str(e.get("device_name") or ""), "online": bool(e.get("online"))}
+                for e in fuzzy_hits
+            ],
+        }
+
+    return {
+        "ok": False,
+        "reason": "not_registered",
+        "requested": raw,
+        "available_device_ids": all_ids,
+        "available_device_names": all_names,
+    }
 
 
 def _parse_iso_datetime(raw_value: Any) -> Optional[datetime]:
