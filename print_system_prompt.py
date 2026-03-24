@@ -46,14 +46,9 @@ from agentf_storage import (
 )
 from prompts import (
     DEFAULT_SOUL_SEED_FOR_NEW_USER,
+    build_chat_system_prompt_content,
     build_platform_system_body_for_memory_dedupe,
-    build_system_prompt_plain_text,
     build_runtime_context_dict,
-    format_agent_call_name_system_section,
-    format_available_packages_block,
-    format_runtime_context_for_llm,
-    format_user_soul_system_section,
-    REPLY_STYLE_AT_END,
 )
 from tools.registry import (
     get_available_domains,
@@ -212,41 +207,23 @@ def main():
     _agent_profile = None
     if r and user_id and agent_label:
         _agent_profile = get_agent_profile(r, user_id, agent_label)
-    _call_for_prompt = (
-        (_agent_profile or {}).get("call_name", "") if _agent_profile else ""
-    )
     _mem_sec = ""
     if r and user_id and agent_label:
-        _mem_ref_call = format_agent_call_name_system_section(_call_for_prompt)
         _mem_ref_platform = build_platform_system_body_for_memory_dedupe(
             package_catalog,
             runtime_dict,
             opened_package_prompts,
             glossary=runtime_dict.get("glossary"),
         )
-        _mem_dedupe_extra = "\n\n".join(
-            x for x in (_mem_ref_call.strip(), _mem_ref_platform) if x
-        ).strip()
         _mem_sec = get_agent_memory_system_section_text(
-            r, user_id, agent_label, extra_reference_text=_mem_dedupe_extra
+            r, user_id, agent_label, extra_reference_text=_mem_ref_platform
         )
-    soul_section = (
-        format_agent_call_name_system_section(_call_for_prompt)
-        + format_user_soul_system_section(soul_raw)
-        + _mem_sec
-    )
-
-    system_content = (
-        soul_section
-        + build_system_prompt_plain_text(
-            package_catalog=package_catalog,
-            glossary=runtime_dict.get("glossary"),
-        )
-        + "\n\n"
-        + format_available_packages_block(package_catalog)
-        + "\n\n\n\nFlops 当前运行时上下文（只读，供查表使用）：\n\n"
-        + format_runtime_context_for_llm(runtime_dict, opened_package_prompts=opened_package_prompts)
-        + REPLY_STYLE_AT_END
+    system_content = build_chat_system_prompt_content(
+        soul_raw,
+        _mem_sec,
+        package_catalog,
+        runtime_dict,
+        opened_package_prompts,
     )
 
     example_user_question = "现在几点了？顺便查一下 Cursor 是否支持 Python。"

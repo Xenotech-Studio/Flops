@@ -82,14 +82,9 @@ from tools.flowdoc.tools import (
 )
 from tools.stream_test import typer_test_handler, progress_test_handler, generate_article_test_handler
 from prompts import (
+    build_chat_system_prompt_content,
     build_platform_system_body_for_memory_dedupe,
-    build_system_prompt_plain_text,
     build_runtime_context_dict,
-    format_agent_call_name_system_section,
-    format_available_packages_block,
-    format_runtime_context_for_llm,
-    format_user_soul_system_section,
-    REPLY_STYLE_AT_END,
 )
 from agentf_storage import (
     get_agentf_text,
@@ -4774,39 +4769,24 @@ async def chat_stream(
                         bound_agent_id = _bound_agent
                     ensure_agent_soul_file_exists(redis_client_user, user_id, bound_agent_id)
                     soul_raw = get_soul_text_for_agent(redis_client_user, user_id, bound_agent_id)
-                    _prof = get_agent_profile(redis_client_user, user_id, bound_agent_id)
-                    _mem_ref_call = format_agent_call_name_system_section(_prof.get("call_name", ""))
                     _mem_ref_platform = build_platform_system_body_for_memory_dedupe(
                         package_catalog,
                         runtime_dict,
                         opened_package_prompts,
                         glossary=runtime_dict.get("glossary"),
                     )
-                    _mem_dedupe_extra = "\n\n".join(
-                        x for x in (_mem_ref_call.strip(), _mem_ref_platform) if x
-                    ).strip()
                     _mem_sec = get_agent_memory_system_section_text(
                         redis_client_user,
                         user_id,
                         bound_agent_id,
-                        extra_reference_text=_mem_dedupe_extra,
+                        extra_reference_text=_mem_ref_platform,
                     )
-                    soul_section = (
-                        format_agent_call_name_system_section(_prof.get("call_name", ""))
-                        + format_user_soul_system_section(soul_raw)
-                        + _mem_sec
-                    )
-                    system_content = (
-                        soul_section
-                        + build_system_prompt_plain_text(
-                            package_catalog=package_catalog,
-                            glossary=runtime_dict.get("glossary"),
-                        )
-                        + "\n\n"
-                        + format_available_packages_block(package_catalog)
-                        + "\n\n\n\nFlops 当前运行时上下文（只读，供查表使用）：\n\n"
-                        + format_runtime_context_for_llm(runtime_dict, opened_package_prompts=opened_package_prompts)
-                        + REPLY_STYLE_AT_END
+                    system_content = build_chat_system_prompt_content(
+                        soul_raw,
+                        _mem_sec,
+                        package_catalog,
+                        runtime_dict,
+                        opened_package_prompts,
                     )
                     system_msg = {"role": "system", "content": system_content}
                     llm_messages_for_model = buildLLMMessagesWithReadPagesDisplayStripped(llm_messages)
