@@ -80,7 +80,7 @@ def build_system_prompt_core(
 
     glossary_block = _format_glossary(glossary)
 
-    return _SOUL_DEFER_IDENTITY_LEAD + """## 行事原则
+    return """## 行事原则
 遇歧义或敏感操作前先确认；不代替用户做未明确授权的破坏性操作。
 以事实为准、不凭印象；需核实时通过实践或查资料，查资料时注意来源可靠性，回答力求严谨客观。
 在完美解决任务、尊重事实的前提下，适当节约提示词：减少不必要的执行步骤与阅读量，小问题简单化处理；若选择偷懒或简化，须坦诚说明并询问用户是否需更完善的执行/思考/事实核查。
@@ -105,8 +105,9 @@ REPLY_STYLE_AT_END = """
 
 def format_agent_call_name_system_section(call_name: str) -> str:
     """
-    将「称呼/自称」注入 system，紧挨用户 SOUL 之前。
-    call_name 为空则不注入。
+    将「称呼/自称」格式化为可拼接正文（【称呼与自称】段落）。
+    主对话 system 已不再使用；称呼与自称请写在 SOUL。保留函数供脚本或未来需要时使用。
+    call_name 为空则返回空串。
     """
     n = (call_name or "").strip()
     if not n:
@@ -246,14 +247,17 @@ def format_agent_memory_system_section(
     )
     blocks: List[str] = []
     if ml:
-        blocks.append("【长期记忆 MEMORY】\n" + ml)
+        blocks.append("【你记得这些长期信息】\n" + ml)
     if mr:
-        blocks.append("【近期记忆 MEMORY_RECENT】\n" + mr)
+        blocks.append("【你最近的经历与延续中的事项】\n" + mr)
     if md:
-        blocks.append("【按日记忆（近七日，新→旧）】\n" + md)
+        blocks.append("【你近七天的日级记录（新→旧）】\n" + md)
     if not blocks:
         return ""
-    return "\n\n".join(blocks) + "\n\n"
+    return "\n\n".join(blocks) + "\n\n" + (
+        "以上记忆仅供你在内部理解上下文和决策使用；除非用户明确询问，"
+        "不要主动逐条复述或照搬给用户。"
+    ) + "\n\n"
 
 
 def build_system_prompt_plain_text(
@@ -266,6 +270,54 @@ def build_system_prompt_plain_text(
     return build_system_prompt_core(package_catalog, glossary=glossary)
 
 
+def build_chat_system_platform_tail(
+    package_catalog: List[Dict[str, str]],
+    runtime_dict: Dict[str, Any],
+    opened_package_prompts: str = "",
+    *,
+    glossary: Optional[Dict[str, str]] = None,
+) -> str:
+    """
+    主对话单条 system 中，紧接 SOUL + 记忆段之后的平台固定尾部（core、工具包列表、运行时简报、谈吐要求）。
+    server、print_system_prompt、记忆去重参考文均须通过此函数生成，避免复制粘贴漂移。
+    """
+    gl = glossary if glossary is not None else (runtime_dict.get("glossary") if runtime_dict else None)
+    return (
+        build_system_prompt_plain_text(package_catalog=package_catalog, glossary=gl)
+        + "\n\n"
+        + format_available_packages_block(package_catalog)
+        + "\n\n\n\nFlops 当前运行时上下文（只读，供查表使用）：\n\n"
+        + format_runtime_context_for_llm(
+            runtime_dict, opened_package_prompts=opened_package_prompts or ""
+        )
+        + REPLY_STYLE_AT_END
+    )
+
+
+def build_chat_system_prompt_content(
+    soul_raw: str,
+    agent_memory_section: str,
+    package_catalog: List[Dict[str, str]],
+    runtime_dict: Dict[str, Any],
+    opened_package_prompts: str = "",
+) -> str:
+    """
+    组装主对话单条 system 的全文：【用户 SOUL】+ 记忆段 + 平台尾部。
+    agent_memory_section 由 get_agent_memory_system_section_text 等预先算好（可无 Redis 时传空串）。
+    """
+    return (
+        format_user_soul_system_section(soul_raw)
+        + _SOUL_DEFER_IDENTITY_LEAD
+        + (agent_memory_section or "")
+        + build_chat_system_platform_tail(
+            package_catalog,
+            runtime_dict,
+            opened_package_prompts,
+            glossary=runtime_dict.get("glossary") if runtime_dict else None,
+        )
+    )
+
+
 def build_platform_system_body_for_memory_dedupe(
     package_catalog: List[Dict[str, str]],
     runtime_dict: Dict[str, Any],
@@ -274,20 +326,16 @@ def build_platform_system_body_for_memory_dedupe(
     glossary: Optional[Dict[str, str]] = None,
 ) -> str:
     """
-    与主对话里【记忆段之后】拼入的 system 主体一致（核心规则、全部工具包块、运行时简报、谈吐要求），
-    不含称呼、【用户 SOUL】、记忆块。用于记忆注入前与平台固定文案去重，减少重复 token。
-    须与 server 里 system_content 在 soul_section 之后的拼接方式保持同步。
+    与主对话里【记忆段之后】的平台尾部一致（strip 后用于记忆去重参考）。
+    不含【用户 SOUL】、记忆块。
     """
     gl = glossary if glossary is not None else (runtime_dict.get("glossary") if runtime_dict else None)
-    core = build_system_prompt_plain_text(package_catalog=package_catalog, glossary=gl)
-    pkgs = format_available_packages_block(package_catalog)
-    runtime_heading = "Flops 当前运行时上下文（只读，供查表使用）："
-    runtime_body = format_runtime_context_for_llm(
-        runtime_dict, opened_package_prompts=opened_package_prompts or ""
-    )
-    tail = (REPLY_STYLE_AT_END or "").strip()
-    parts = [core, pkgs, runtime_heading, runtime_body, tail]
-    return "\n\n".join(p for p in parts if p).strip()
+    return build_chat_system_platform_tail(
+        package_catalog,
+        runtime_dict,
+        opened_package_prompts,
+        glossary=gl,
+    ).strip()
 
 
 def build_runtime_context_dict(

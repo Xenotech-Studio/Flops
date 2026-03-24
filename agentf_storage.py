@@ -466,12 +466,13 @@ def sync_agent_memory_day_conv_snippet_for_conversation_redis(
 def format_agent_memory_daily_for_prompt(rec: Optional[Dict[str, Any]], *, max_days: int = 7) -> str:
     """
     将按日记忆格式化为注入用文本（新→旧，最多 max_days 个日历日）。
-    每日块含：【日级概括】（memory_days）与【各会话当日印象】（memory_day_conv_snippets，读时拼接）。
+    仅含【日级概括】（memory_days）：不注入按会话拆条的印象（memory_day_conv_snippets），避免逐条对话进 system。
     """
     md = _memory_days_from_record(rec)
-    sn = _memory_day_conv_snippets_from_record(rec)
+    if not md:
+        return ""
     dset: List[date] = []
-    for k in set(md.keys()) | set(sn.keys()):
+    for k in md.keys():
         try:
             dset.append(date.fromisoformat(k[:10]))
         except ValueError:
@@ -483,19 +484,9 @@ def format_agent_memory_daily_for_prompt(rec: Optional[Dict[str, Any]], *, max_d
     for d in ordered:
         k = d.isoformat()
         day_body = (md.get(k) or "").strip()
-        inner = sn.get(k) or {}
-        has_snips = any((t or "").strip() for t in inner.values())
-        if not day_body and not has_snips:
+        if not day_body:
             continue
-        block = [f"### {k}"]
-        block.append("【日级概括】")
-        block.append(day_body if day_body else "（暂无）")
-        if has_snips:
-            block.append("【各会话当日印象】")
-            for conv_id, txt in sorted(inner.items()):
-                t = (txt or "").strip()
-                if t:
-                    block.append(f"- {conv_id}: {t}")
+        block = [f"### {k}", "【日级概括】", day_body]
         parts.append("\n".join(block))
     return "\n\n".join(parts)
 
@@ -991,7 +982,8 @@ def get_agent_memory_system_section_text(
     extra_reference_text: str = "",
 ) -> str:
     """
-    读取 agent 记忆三件套并格式化为可拼入单条 system 的文本（无内容则空串）。
+    读取 agent 记忆并格式化为可拼入单条 system 的文本（无内容则空串）。
+    主对话注入：MEMORY（长期）、MEMORY_RECENT（近期）、近七日按日块（仅日级概括）；不注入按会话拆条的按日印象。
     与同 agent 的 SOUL 及 extra_reference_text（一般为称呼 + 记忆之后的整段平台 system）去重后再注入。
     """
     from prompts import format_agent_memory_system_section
