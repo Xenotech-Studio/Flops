@@ -1477,8 +1477,8 @@ _fallback_enabled = (
 )
 ENABLED_LITELLM_MODELS = _normalize_available_models(list(ENABLED_LITELLM_MODEL_MAP.values()), _fallback_enabled)
 
-# uvicorn server:app --host 0.0.0.0 --port 8300 --reload
 
+# 开发: uvicorn server:app --host 0.0.0.0 --port 8300 --reload
 app = FastAPI()
 
 # 配置 CORS
@@ -4172,14 +4172,30 @@ async def conversations_inbox_stream(user_id: str = Depends(get_current_user_id)
     )
 
 
+def _redis_get_conversation_json_for_api(r: Redis, key: str) -> Optional[dict]:
+    """在默认线程池执行，避免同步 Redis 阻塞 asyncio 事件循环（Web 与长连接 chat_v2 同域并发时 GET 会长时间不返回）。"""
+    if not r.exists(key):
+        return None
+    raw = r.get(key)
+    if raw is None:
+        return None
+    return json.loads(raw)
+
+
+def _redis_set_conversation_json_for_api(r: Redis, key: str, conversation: dict) -> None:
+    r.set(key, json.dumps(conversation, ensure_ascii=False))
+
+
 @app.get("/api/conversations/{conversation_id}")
 async def get_conversation(conversation_id: str, user_id: str = Depends(get_current_user_id)):
     """获取单个对话的完整信息"""
     key = f"conversation:{user_id}:{conversation_id}"
-    if not redis_client_user.exists(key):
+    conversation = await asyncio.to_thread(
+        _redis_get_conversation_json_for_api, redis_client_user, key
+    )
+    if conversation is None:
         raise HTTPException(status_code=404, detail="Conversation not found")
-    
-    conversation = json.loads(redis_client_user.get(key))
+
     dirty = False
     if "chat_v2_unread" in conversation:
         conversation.pop("chat_v2_unread", None)
@@ -4189,7 +4205,9 @@ async def get_conversation(conversation_id: str, user_id: str = Depends(get_curr
         await _inbox_sse_notify_conversation_run(user_id, conversation_id, False)
         dirty = True
     if dirty:
-        redis_client_user.set(key, json.dumps(conversation))
+        await asyncio.to_thread(
+            _redis_set_conversation_json_for_api, redis_client_user, key, conversation
+        )
     ba = str(conversation.get("bound_agent_id") or "").strip()
     if ba and is_valid_bound_agent_id(ba):
         conversation["agent_profile"] = get_agent_profile(redis_client_user, user_id, ba)
@@ -4322,180 +4340,6 @@ def _replay_opened_tool_packages_from_messages(messages: List[dict]) -> List[str
     return sorted(opened_set)
 
 
-def _chat_sync_bootstrap(
-    redis_client: Redis,
-    key: str,
-    user_id: str,
-    conversation_id: str,
-    request: dict,
-    regenerate: bool,
-    message: str,
-    active_device_id: str,
-    flops_auth: str,
-    request_id: str,
-    request_start_time: float,
-) -> Dict[str, Any]:
-    """
-    聊天首段：Redis 加载、写入用户消息或 regenerate 截断、resolve agent、构建 llm_messages。
-    同步阻塞 IO，应由 asyncio.to_thread 调用，避免占满事件循环。
-    """
-    cancel_key = get_conversation_cancel_key(user_id, conversation_id)
-    redis_client.delete(cancel_key)
-
-    logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 从Redis加载对话数据")
-    conversation = json.loads(redis_client.get(key))
-    usage_stats_at_request_start = conversation.get("usage_stats")
-    if flops_auth:
-        conversation["flowdoc_auth_header"] = flops_auth
-        redis_client.set(key, json.dumps(conversation))
-
-    messages = conversation.get("messages", [])
-    logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 当前对话已有 {len(messages)} 条消息")
-    stream_initial_title = None
-
-    if regenerate:
-        after_user_index = request.get("after_user_index")
-        if after_user_index is not None:
-            try:
-                after_user_index = int(after_user_index)
-            except (TypeError, ValueError):
-                after_user_index = None
-        keep_through_idx = None
-        if after_user_index is not None and after_user_index >= 0:
-            user_count = 0
-            for i, msg in enumerate(messages):
-                if msg.get("role") == "user":
-                    if user_count == after_user_index:
-                        keep_through_idx = i
-                        break
-                    user_count += 1
-            if keep_through_idx is not None:
-                messages = messages[: keep_through_idx + 1]
-                logger.info(
-                    f"[{request_id}] {get_time_offset(request_start_time)} "
-                    f"已截断至第 {after_user_index + 1} 条 user 消息，当前消息数: {len(messages)}"
-                )
-            else:
-                logger.warning(
-                    f"[{request_id}] {get_time_offset(request_start_time)} "
-                    f"after_user_index={after_user_index} 超出范围，回退到最后一条 user"
-                )
-        if keep_through_idx is None:
-            last_user_idx = None
-            for i in range(len(messages) - 1, -1, -1):
-                if messages[i].get("role") == "user":
-                    last_user_idx = i
-                    break
-            if last_user_idx is None:
-                logger.warning(
-                    f"[{request_id}] {get_time_offset(request_start_time)} 重新回答时未找到 user 消息"
-                )
-                return {
-                    "ok": False,
-                    "error": "No user message to regenerate from",
-                }
-            messages = messages[: last_user_idx + 1]
-            logger.info(
-                f"[{request_id}] {get_time_offset(request_start_time)} "
-                f"已截断至最后一条 user 消息，当前消息数: {len(messages)}"
-            )
-        conversation["messages"] = messages
-        conversation["opened_tool_packages"] = _replay_opened_tool_packages_from_messages(messages)
-        logger.info(
-            f"[{request_id}] {get_time_offset(request_start_time)} "
-            f"重放后 opened_tool_packages: {conversation['opened_tool_packages']}"
-        )
-        if messages and messages[-1].get("role") == "user":
-            _last_user_content = _extract_text_from_message_content(messages[-1].get("content") or "")
-            logger.info(f"[{request_id}] {get_time_offset(request_start_time)} [用户消息全文-重新生成]\n{_last_user_content}")
-        conversation["updated_at"] = datetime.now().isoformat()
-        redis_client.set(key, json.dumps(conversation))
-    else:
-        current_timestamp = datetime.now().isoformat()
-        user_message = {
-            "role": "user",
-            "content": message,
-            "metadata": {
-                "timestamp": current_timestamp,
-                "device_id": active_device_id if active_device_id else None,
-            },
-        }
-        messages.append(user_message)
-        if len(messages) == 1:
-            conversation["title"] = message[:50]
-            stream_initial_title = conversation["title"]
-            logger.info(
-                f"[{request_id}] {get_time_offset(request_start_time)} "
-                f"这是第一条消息，设置对话标题: {conversation['title']}"
-            )
-        conversation["updated_at"] = current_timestamp
-        if active_device_id:
-            if not conversation.get("bound_device_id"):
-                conversation["bound_device_id"] = active_device_id
-            conversation["active_device_id"] = active_device_id
-        logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 保存用户消息到Redis")
-        conversation["messages"] = messages
-        redis_client.set(key, json.dumps(conversation))
-
-    _bound_agent, _bound_agent_persisted = resolve_conversation_bound_agent_id(
-        redis_client,
-        user_id,
-        conversation_id,
-        conversation,
-        redis_key=key,
-    )
-    logger.info(
-        f"[{request_id}] {get_time_offset(request_start_time)} "
-        f"逻辑 agent: {_bound_agent!r}, 绑定写回 Redis: {_bound_agent_persisted}"
-    )
-
-    def _format_message_metadata(meta: dict) -> str:
-        parts = []
-        if meta.get("timestamp"):
-            parts.append(f"sent_at={meta['timestamp']}")
-        if meta.get("device_id"):
-            parts.append(f"device_id={meta['device_id']}")
-        for k, v in meta.items():
-            if k in ("timestamp", "device_id") or v is None:
-                continue
-            parts.append(f"{k}={v}")
-        return "; ".join(parts) if parts else ""
-
-    llm_messages: List[dict] = []
-    for msg in messages:
-        if msg.get("role") == "user" and "metadata" in msg:
-            meta_str = _format_message_metadata(msg["metadata"])
-            if meta_str:
-                llm_messages.append(
-                    {
-                        "role": "system",
-                        "content": f"Message metadata (not user speech): {meta_str}",
-                    }
-                )
-            llm_messages.append({"role": msg["role"], "content": msg["content"]})
-        else:
-            llm_messages.append({"role": msg["role"], "content": msg["content"]})
-            if "tool_calls" in msg:
-                llm_msg = llm_messages[-1]
-                llm_msg["tool_calls"] = msg["tool_calls"]
-            if "tool_call_id" in msg:
-                llm_msg = llm_messages[-1]
-                llm_msg["tool_call_id"] = msg["tool_call_id"]
-    logger.info(
-        f"[{request_id}] {get_time_offset(request_start_time)} 准备发送给LLM的消息数量: {len(llm_messages)}"
-    )
-    return {
-        "ok": True,
-        "conversation": conversation,
-        "messages": messages,
-        "llm_messages": llm_messages,
-        "stream_initial_title": stream_initial_title,
-        "usage_stats_at_request_start": usage_stats_at_request_start,
-        "_bound_agent": _bound_agent,
-        "_bound_agent_persisted": _bound_agent_persisted,
-    }
-
-
 @app.post("/api/conversations/{conversation_id}/chat")
 @app.post("/api/conversations/{conversation_id}/chat_v2")
 async def chat_stream(
@@ -4574,48 +4418,155 @@ async def chat_stream(
         if not regenerate:
             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 用户消息: {message[:100]}{'...' if len(message) > 100 else ''}")
             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} [用户消息全文]\n{message}")
-
-        # Flops 与 FlowDoc 用户系统互通：供 _chat_sync_bootstrap 写入 Redis
+        
+        logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 从Redis加载对话数据")
+        conversation = json.loads(redis_client_user.get(key))
+        # 本条请求开始前的累计 token（本请求结束后会与 usage_session 合并写入 usage_stats）
+        usage_stats_at_request_start = conversation.get("usage_stats")
+        # Flops 与 FlowDoc 用户系统互通：用当前请求的 Flops 登录凭证作为 FlowDoc 认证，供本流内工具调用使用
         flops_auth = (http_request.headers.get("Authorization") or "").strip()
+        if flops_auth:
+            conversation["flowdoc_auth_header"] = flops_auth
+            redis_client_user.set(key, json.dumps(conversation))
         if is_chat_v2:
             existing_run = await _chat_v2_get_run(user_id, conversation_id, run_id_from_client)
             if existing_run is not None and await existing_run.is_active():
                 raise HTTPException(status_code=409, detail="A chat_v2 run is already active for this conversation")
+        cancel_key = get_conversation_cancel_key(user_id, conversation_id)
+        # 新一轮请求开始时清理旧取消标记
+        redis_client_user.delete(cancel_key)
+        messages = conversation.get("messages", [])
+        logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 当前对话已有 {len(messages)} 条消息")
+        stream_initial_title = None  # 若本条请求刚设置了标题，在流开头下发一次供前端更新
+        if regenerate:
+            # 重新回答：截断到指定 user 消息（含）之后，再重新生成。after_user_index 为 0-based 的第几条 user 消息（0=第1条）
+            after_user_index = request.get("after_user_index")
+            if after_user_index is not None:
+                try:
+                    after_user_index = int(after_user_index)
+                except (TypeError, ValueError):
+                    after_user_index = None
+            keep_through_idx = None
+            if after_user_index is not None and after_user_index >= 0:
+                # 找到第 (after_user_index+1) 条 user 消息在 messages 中的下标
+                user_count = 0
+                for i, msg in enumerate(messages):
+                    if msg.get("role") == "user":
+                        if user_count == after_user_index:
+                            keep_through_idx = i
+                            break
+                        user_count += 1
+                if keep_through_idx is not None:
+                    messages = messages[: keep_through_idx + 1]
+                    logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 已截断至第 {after_user_index + 1} 条 user 消息，当前消息数: {len(messages)}")
+                else:
+                    logger.warning(f"[{request_id}] {get_time_offset(request_start_time)} after_user_index={after_user_index} 超出范围，回退到最后一条 user")
+            if keep_through_idx is None:
+                # 未传或无效：截断到最后一条 user 消息（原逻辑）
+                last_user_idx = None
+                for i in range(len(messages) - 1, -1, -1):
+                    if messages[i].get("role") == "user":
+                        last_user_idx = i
+                        break
+                if last_user_idx is None:
+                    logger.warning(f"[{request_id}] {get_time_offset(request_start_time)} 重新回答时未找到 user 消息")
+                    raise HTTPException(status_code=400, detail="No user message to regenerate from")
+                messages = messages[: last_user_idx + 1]
+                logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 已截断至最后一条 user 消息，当前消息数: {len(messages)}")
+            conversation["messages"] = messages
+            # 根据截断后的历史重放 open/close 工具包，使 opened_tool_packages 与历史一致
+            conversation["opened_tool_packages"] = _replay_opened_tool_packages_from_messages(messages)
+            logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 重放后 opened_tool_packages: {conversation['opened_tool_packages']}")
+            if messages and messages[-1].get("role") == "user":
+                _last_user_content = _extract_text_from_message_content(messages[-1].get("content") or "")
+                logger.info(f"[{request_id}] {get_time_offset(request_start_time)} [用户消息全文-重新生成]\n{_last_user_content}")
+            conversation["updated_at"] = datetime.now().isoformat()
+            redis_client_user.set(key, json.dumps(conversation))
+        else:
+            # 获取当前时间戳
+            current_timestamp = datetime.now().isoformat()
+            
+            # 添加用户消息（包含时间戳 metadata）
+            user_message = {
+                "role": "user",
+                "content": message,
+                "metadata": {
+                    "timestamp": current_timestamp,
+                    "device_id": active_device_id if active_device_id else None,
+                }
+            }
+            messages.append(user_message)
+            
+            # 如果是第一条消息，更新对话标题
+            if len(messages) == 1:
+                conversation["title"] = message[:50]  # 使用前50个字符作为标题
+                stream_initial_title = conversation["title"]
+                logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 这是第一条消息，设置对话标题: {conversation['title']}")
+            
+            # 更新对话时间
+            conversation["updated_at"] = current_timestamp
+            if active_device_id:
+                if not conversation.get("bound_device_id"):
+                    conversation["bound_device_id"] = active_device_id
+                conversation["active_device_id"] = active_device_id
+            
+            # 先保存用户消息到 Redis
+            logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 保存用户消息到Redis")
+            conversation["messages"] = messages
+            redis_client_user.set(key, json.dumps(conversation))
 
-        # 与 chat_v2 的 v2_run / usage_runs 一致；需在 generate_response 外生成供 is_chat_v2 分支使用
+        _bound_agent, _bound_agent_persisted = resolve_conversation_bound_agent_id(
+            redis_client_user,
+            user_id,
+            conversation_id,
+            conversation,
+            redis_key=key,
+        )
+        logger.info(
+            f"[{request_id}] {get_time_offset(request_start_time)} "
+            f"逻辑 agent: {_bound_agent!r}, 绑定写回 Redis: {_bound_agent_persisted}"
+        )
+
+        # 准备发送给 LLM 的消息
+        # 用户消息的 metadata（发送时间等）通过紧挨在其前的 system 消息传递，不写入用户 content，避免模型误判、前端误展示
+        def _format_message_metadata(meta: dict) -> str:
+            parts = []
+            if meta.get("timestamp"):
+                parts.append(f"sent_at={meta['timestamp']}")
+            if meta.get("device_id"):
+                parts.append(f"device_id={meta['device_id']}")
+            for k, v in meta.items():
+                if k in ("timestamp", "device_id") or v is None:
+                    continue
+                parts.append(f"{k}={v}")
+            return "; ".join(parts) if parts else ""
+    
+        llm_messages = []
+        for msg in messages:
+            if msg.get("role") == "user" and "metadata" in msg:
+                meta_str = _format_message_metadata(msg["metadata"])
+                if meta_str:
+                    llm_messages.append({
+                        "role": "system",
+                        "content": f"Message metadata (not user speech): {meta_str}",
+                    })
+                llm_messages.append({"role": msg["role"], "content": msg["content"]})
+            else:
+                # 其他消息（assistant, tool）直接使用原格式
+                llm_messages.append({"role": msg["role"], "content": msg["content"]})
+                # 如果有 tool_calls，也保留
+                if "tool_calls" in msg:
+                    llm_msg = llm_messages[-1]
+                    llm_msg["tool_calls"] = msg["tool_calls"]
+                # 如果有 tool_call_id，也保留（tool 消息）
+                if "tool_call_id" in msg:
+                    llm_msg = llm_messages[-1]
+                    llm_msg["tool_call_id"] = msg["tool_call_id"]
+        logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 准备发送给LLM的消息数量: {len(llm_messages)}")
+        # 本次用户发送/重新回答对应的单次 run id（与 chat_v2 的 v2_run 一致，并写入 usage_runs）
         chat_run_id = uuid.uuid4().hex
-
+        
         async def generate_response():
-            # 首包：尽快让前端进入「思考中」，避免阻塞事件循环导致全站 API 假死
-            yield f"data: {json.dumps({'type': 'thinking'})}\n\n"
-            await asyncio.sleep(0)
-            boot = await asyncio.to_thread(
-                _chat_sync_bootstrap,
-                redis_client_user,
-                key,
-                user_id,
-                conversation_id,
-                request,
-                regenerate,
-                message,
-                active_device_id,
-                flops_auth,
-                request_id,
-                request_start_time,
-            )
-            if not boot.get("ok"):
-                err = str(boot.get("error") or "bootstrap failed")
-                if err == "No user message to regenerate from":
-                    err = "重新生成失败：对话中没有可依据的用户消息。"
-                yield f"data: {json.dumps({'content': '', 'error': err, 'done': True})}\n\n"
-                return
-            conversation = boot["conversation"]
-            messages = boot["messages"]
-            llm_messages = boot["llm_messages"]
-            stream_initial_title = boot["stream_initial_title"]
-            usage_stats_at_request_start = boot["usage_stats_at_request_start"]
-            _bound_agent = boot["_bound_agent"]
-            _bound_agent_persisted = boot["_bound_agent_persisted"]
             assistant_message = ""
             model_for_user = get_user_selected_model(user_id)
             usage_session = ConversationUsageTracker(MODEL_PRICE_REFERENCE)
@@ -4778,11 +4729,10 @@ async def chat_stream(
                         f"[{request_id}] {get_time_offset(request_start_time)} 已打开工具包: {opened_packages}；当前共有 {len(available_tools)} 个可用工具"
                     )
                     
-                    # 步骤 > 0 时发送 thinking；步骤 0 已在流开头发送过（bootstrap 前），避免重复闪烁
-                    if step > 0:
-                        logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 发送 thinking 事件（步骤 {step + 1}）")
-                        yield f"data: {json.dumps({'type': 'thinking'})}\n\n"
-                        await asyncio.sleep(0)  # 让出控制权，确保事件立即发送
+                    # 在开始调用 LLM API 之前，立即发送"思考中"事件，让前端显示加载状态
+                    logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 发送 thinking 事件（步骤 {step + 1}）")
+                    yield f"data: {json.dumps({'type': 'thinking'})}\n\n"
+                    await asyncio.sleep(0)  # 让出控制权，确保事件立即发送
                     
                     step_start_time = time.time()
                     # 使用流式调用，实时输出文本内容，并在结束时检查工具调用
@@ -5793,3 +5743,25 @@ async def delete_conversation(conversation_id: str, user_id: str = Depends(get_c
 # 注册用户系统 API（Redis 初始化已由上文 init_user_redis 完成）。
 # 必须在本文件所有 @app 路由之后注册，否则 /api/user/{user_id} 会吞掉 /api/user/usage-summary 等路径。
 register_user_apis(app, register_redis_init=False)
+
+
+def _apply_uvicorn_default_graceful_shutdown() -> None:
+    """Uvicorn 在 Config() 里已把 timeout_graceful_shutdown 设为 None 之后才 import 本模块，patch __init__ 无效。
+    在首次加载本模块时，调用栈上仍有 Config.load，直接改当前 Config 实例（含 --reload 子进程）。"""
+    _UVICORN_GRACEFUL_SHUTDOWN_SEC = 0.1
+    try:
+        import inspect
+
+        import uvicorn.config as uc
+    except ImportError:
+        return
+    for fr in inspect.stack():
+        if fr.function != "load":
+            continue
+        cfg = fr.frame.f_locals.get("self")
+        if isinstance(cfg, uc.Config) and cfg.timeout_graceful_shutdown is None:
+            cfg.timeout_graceful_shutdown = _UVICORN_GRACEFUL_SHUTDOWN_SEC
+            return
+
+
+_apply_uvicorn_default_graceful_shutdown()

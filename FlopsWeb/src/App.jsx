@@ -1,4 +1,5 @@
-import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
+import { useMemo } from 'react';
+import { BrowserRouter, Routes, Route, Navigate, Outlet, useLocation } from 'react-router-dom';
 import { AuthProvider, useAuthContext } from './userSystem/app/index.js';
 import { ADMIN_USER_IDS } from './constants.js';
 import Login from './pages/Login';
@@ -59,6 +60,31 @@ function AdminRoute({ children }) {
   return children;
 }
 
+/**
+ * 首页与 /c/:id 若用两个独立 Route 各渲染一份 Chat，从 / navigate 到 /c/:id 会卸载再挂载，
+ * 首条消息的流式 fetch、defer ref、乐观 state 会全部丢失。pathless layout 只挂载一份 Chat，
+ * 仅随 location 更新「当前会话 id」。
+ */
+function ChatPersistentLayout() {
+  const location = useLocation();
+  const routeConversationId = useMemo(() => {
+    const m = /^\/c\/([^/]+)\/?$/.exec(location.pathname || '');
+    if (!m) return undefined;
+    try {
+      return decodeURIComponent(m[1]);
+    } catch {
+      return m[1];
+    }
+  }, [location.pathname]);
+
+  return (
+    <>
+      <Outlet />
+      <Chat routeConversationId={routeConversationId} />
+    </>
+  );
+}
+
 function AppRoutes() {
   return (
     <Routes>
@@ -71,21 +97,15 @@ function AppRoutes() {
         }
       />
       <Route
-        path="/"
         element={
           <ProtectedRoute>
-            <Chat />
+            <ChatPersistentLayout />
           </ProtectedRoute>
         }
-      />
-      <Route
-        path="/c/:conversationId"
-        element={
-          <ProtectedRoute>
-            <Chat />
-          </ProtectedRoute>
-        }
-      />
+      >
+        <Route index element={null} />
+        <Route path="c/:conversationId" element={null} />
+      </Route>
       <Route
         path="/admin"
         element={

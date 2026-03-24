@@ -80,8 +80,11 @@ function scrollThreadIfNearBottom(messagesEndRef, behavior) {
   if (isNearBottom) list.scrollTo({ top: list.scrollHeight, behavior });
 }
 
-export default function Chat() {
-  const { conversationId } = useParams();
+export default function Chat({ routeConversationId }) {
+  const params = useParams();
+  /** 与 App 中 pathless layout 配合：Chat 挂在父级时 useParams 拿不到 c/:id，需由父传入 */
+  const conversationId =
+    routeConversationId !== undefined ? routeConversationId : params.conversationId;
   const navigate = useNavigate();
   const { user, token, getAuthHeaders, logout } = useAuthContext();
   const { showTokenUsageInChat, usageCurrencyDisplay } = useDisplaySettings();
@@ -92,6 +95,12 @@ export default function Chat() {
   const outboundStreamAbortRef = useRef(null);
   /** 首页「发首条消息新建对话」 navigate 后，下一帧不要 setStreaming(false)，否则刚拉起的 outbound 流会被抹掉 */
   const skipOutboundStreamResetOnRouteRef = useRef(false);
+  /**
+   * POST 创建会话后立即 navigate 到 /c/:id 时，若立刻 GET /conversations/:id，会与同进程的 chat_v2 SSE 争用事件循环而长时间挂起，
+   * UI 会卡在「加载对话…」全屏遮罩。此时会话与首条 user 消息已在 sendMessage 里写入 state，应跳过阻塞式 GET，直到 outbound 流结束再靠 done 回调拉取。
+   * 值为 conversation_id 字符串时表示对该 id 跳过 loadConversation。
+   */
+  const deferConversationGetUntilStreamDoneRef = useRef(null);
   const [conversation, setConversation] = useState(null);
   const [messages, setMessages] = useState([]); // 本地格式：role, content, blocks?, metadata?
   const [input, setInput] = useState('');
@@ -145,6 +154,11 @@ export default function Chat() {
         setMessages([]);
         return;
       }
+      // 首条消息创建会话后的路由切换：保留本地乐观状态，不阻塞在 GET（见 deferConversationGetUntilStreamDoneRef 注释）
+      if (deferConversationGetUntilStreamDoneRef.current === rid) {
+        setConversationFetchLoading(false);
+        return;
+      }
       setConversationFetchLoading(true);
       setConversation(null);
       setMessages([]);
@@ -181,6 +195,15 @@ export default function Chat() {
       ac.abort();
     };
   }, [conversationId, token, navigate, getAuthHeaders]);
+
+  /** 切换走别的会话或回首页时，勿让「跳过 GET」标记泄漏到后续进入 /c/:id */
+  useEffect(() => {
+    const d = deferConversationGetUntilStreamDoneRef.current;
+    if (!d) return;
+    if (conversationId !== d) {
+      deferConversationGetUntilStreamDoneRef.current = null;
+    }
+  }, [conversationId]);
 
   /** 首页新会话草稿：拉取可选逻辑 agent 列表 */
   useEffect(() => {
@@ -435,6 +458,8 @@ export default function Chat() {
 
   useEffect(() => {
     return () => {
+      // 与 skipOutboundStreamResetOnRouteRef 一致：首页首条消息 navigate 到 /c/:id 时勿中止刚发起的 outbound 流
+      if (skipOutboundStreamResetOnRouteRef.current) return;
       outboundStreamAbortRef.current?.abort();
       outboundStreamAbortRef.current = null;
     };
@@ -827,10 +852,11 @@ export default function Chat() {
         const newConv = await createResponse.json();
         currentConversationId = newConv.id;
         setConversation(newConv);
-        navigate(`/c/${currentConversationId}`, { replace: true });
-        // 下一帧前 useParams 可能尚未更新，流式请求需立刻与 streamConvId 对齐
+        // 须在 navigate 之前设置：Router 可能同步提交路由，若 defer 晚于 navigate，loadConversation 会先发起阻塞 GET
         conversationIdRef.current = currentConversationId;
         skipOutboundStreamResetOnRouteRef.current = true;
+        deferConversationGetUntilStreamDoneRef.current = currentConversationId;
+        navigate(`/c/${currentConversationId}`, { replace: true });
       } catch (error) {
         console.error('创建对话失败:', error);
         setLoading(false);
@@ -1144,6 +1170,9 @@ export default function Chat() {
     } finally {
       if (outboundStreamAbortRef.current === streamAc) outboundStreamAbortRef.current = null;
       setLoading(false);
+      if (deferConversationGetUntilStreamDoneRef.current === streamConvId) {
+        deferConversationGetUntilStreamDoneRef.current = null;
+      }
       if (conversationIdRef.current === streamConvId) {
         setStreaming(false);
         setStreamingFromResume(false);
