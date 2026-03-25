@@ -4873,45 +4873,8 @@ async def chat_stream(
                         out.append(m)
                     return out
 
-                def _summarize_message_diff(prev_messages, curr_messages):
-                    """给日志用：概括两次请求 messages 的差异。"""
-                    prev = prev_messages or []
-                    curr = curr_messages or []
-                    summary = {
-                        "has_previous_step": bool(prev),
-                        "prev_messages_count": len(prev),
-                        "curr_messages_count": len(curr),
-                        "prefix_equal_count": 0,
-                        "prev_is_prefix_of_curr": False,
-                        "first_diff_index": None,
-                        "first_diff_prev_role": None,
-                        "first_diff_curr_role": None,
-                        "system_message_changed": False,
-                    }
-                    if not prev:
-                        return summary
-                    prefix_equal_count = 0
-                    for i in range(min(len(prev), len(curr))):
-                        if prev[i] == curr[i]:
-                            prefix_equal_count += 1
-                            continue
-                        summary["first_diff_index"] = i
-                        summary["first_diff_prev_role"] = (prev[i].get("role") if isinstance(prev[i], dict) else None)
-                        summary["first_diff_curr_role"] = (curr[i].get("role") if isinstance(curr[i], dict) else None)
-                        break
-                    else:
-                        if len(prev) != len(curr):
-                            summary["first_diff_index"] = min(len(prev), len(curr))
-                    summary["prefix_equal_count"] = prefix_equal_count
-                    summary["prev_is_prefix_of_curr"] = (prefix_equal_count == len(prev))
-                    if prev and curr and isinstance(prev[0], dict) and isinstance(curr[0], dict):
-                        if prev[0].get("role") == "system" and curr[0].get("role") == "system":
-                            summary["system_message_changed"] = (prev[0] != curr[0])
-                    return summary
-
                 # 工具调用循环（见 README How the system works）
                 logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 开始工具调用循环，最大步数: {MAX_STEPS}")
-                previous_step_call_messages = None
                 
                 for step in range(MAX_STEPS):
                     # 每步刷新选用模型：多轮对话间用户可能切换模型；同 run 内多步也按当前 Redis 偏好累计到 by_model
@@ -4984,6 +4947,8 @@ async def chat_stream(
                                 "device_name": ex.get("device_name"),
                                 "capabilities": ex.get("capabilities", []),
                                 "workspace_root": ex.get("workspace_root", ""),
+                                "updated_at": ex.get("updated_at", ""),
+                                "last_heartbeat_at": ex.get("last_heartbeat_at", ""),
                             }
                             for ex in online_executors
                         ],
@@ -5033,7 +4998,6 @@ async def chat_stream(
                         msgs_before_context_cache, model_for_user
                     )
                     dashscope_explicit_cache_attempted = call_messages is not msgs_before_context_cache
-                    message_diff_summary = _summarize_message_diff(previous_step_call_messages, call_messages)
     
                     _write_llm_request_log(
                         tag=f"chat_{request_id}_step{step + 1}_stream",
@@ -5052,7 +5016,6 @@ async def chat_stream(
                                 "note": "若为 true，表示已在 messages 中注入百炼显式 cache_control；"
                                 "是否命中见同一步的 *_stream_usage 日志中的 cached_tokens。",
                             },
-                            "message_diff_from_prev_step": message_diff_summary,
                         },
                     )
                     _lm_model, _lm_kw = _get_litellm_model_and_kwargs(model_for_user)
@@ -5098,7 +5061,6 @@ async def chat_stream(
                     chunk_count = 0
                     last_step_usage = None
                     last_stream_usage_raw = None
-                    first_stream_output_ts = None
                     for chunk in stream_response:
                         try:
                             _u_raw = getattr(chunk, "usage", None)
@@ -5124,8 +5086,6 @@ async def chat_stream(
                                 # 实时输出文本内容
                                 if delta and hasattr(delta, 'content') and delta.content:
                                     content_chunk = delta.content
-                                    if first_stream_output_ts is None:
-                                        first_stream_output_ts = time.time()
                                     tool_message_content += content_chunk
                                     chunk_count += 1
                                     if chunk_count == 1:
@@ -5139,8 +5099,6 @@ async def chat_stream(
                                 
                                 # 流式累积 tool_calls（OpenAI/LiteLLM：delta.tool_calls 每项可有 index, id, type, function.name, function.arguments 分片）
                                 if delta and hasattr(delta, 'tool_calls') and delta.tool_calls:
-                                    if first_stream_output_ts is None:
-                                        first_stream_output_ts = time.time()
                                     for tc in delta.tool_calls:
                                         idx = getattr(tc, 'index', len(accumulated_tool_calls))
                                         while len(accumulated_tool_calls) <= idx:
@@ -5184,20 +5142,6 @@ async def chat_stream(
                     _cache_effect = context_cache_effect_label(
                         _cache_stats, dashscope_explicit_cache_attempted
                     )
-                    _prompt_tokens = int((last_step_usage or {}).get("prompt_tokens") or 0)
-                    _cached_tokens = int(_cache_stats.get("cached_tokens") or 0)
-                    _cache_hit_ratio = round((_cached_tokens / _prompt_tokens), 6) if _prompt_tokens > 0 else None
-                    _ttft_from_request_start_ms = (
-                        int((first_stream_output_ts - request_start_time) * 1000)
-                        if first_stream_output_ts is not None
-                        else None
-                    )
-                    _ttft_from_step_start_ms = (
-                        int((first_stream_output_ts - step_start_time) * 1000)
-                        if first_stream_output_ts is not None
-                        else None
-                    )
-                    _stream_total_ms = int((time.time() - step_start_time) * 1000)
                     _write_llm_request_log(
                         tag=f"chat_{request_id}_step{step + 1}_stream_usage",
                         payload={
@@ -5217,17 +5161,9 @@ async def chat_stream(
                                 "prompt_tokens_details": _cache_stats.get("prompt_tokens_details"),
                                 "usage_present_in_stream": _cache_stats.get("usage_present", False),
                                 "effect": _cache_effect,
-                                "cache_hit_ratio": _cache_hit_ratio,
-                            },
-                            "message_diff_from_prev_step": message_diff_summary,
-                            "latency_ms": {
-                                "ttft_from_request_start": _ttft_from_request_start_ms,
-                                "ttft_from_step_start": _ttft_from_step_start_ms,
-                                "stream_total": _stream_total_ms,
                             },
                         },
                     )
-                    previous_step_call_messages = call_messages
                     if (
                         dashscope_explicit_cache_attempted
                         or _cache_stats.get("cached_tokens", 0) > 0
