@@ -1655,6 +1655,7 @@ export default function Chat({ routeConversationId }) {
             </div>
           </div>
           <div className="header-actions">
+            <button onClick={() => navigate('/download')} className="admin-button">下载</button>
             <button onClick={() => navigate('/devices')} className="admin-button">在线设备</button>
             <button onClick={() => navigate('/settings')} className="admin-button">设置</button>
             <button onClick={() => navigate('/tools-test')} className="admin-button">工具测试</button>

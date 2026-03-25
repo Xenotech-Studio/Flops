@@ -1180,3 +1180,16 @@
   color: #059669;
 }
 
+.settings-cli-snippet {
+  margin: 0.75rem 0;
+  padding: 0.75rem 1rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.85rem;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+  border-radius: 8px;
+  background: var(--color-bg-muted, rgba(0, 0, 0, 0.06));
+  border: 1px solid var(--color-border-subtle, rgba(0, 0, 0, 0.08));
+}
+
