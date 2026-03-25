@@ -1226,7 +1226,12 @@ except ImportError:
     DASHSCOPE_API_KEY = os.getenv("DASHSCOPE_API_KEY", "")
     BOUNDLESSAI_API_KEY = os.getenv("BOUNDLESSAI_API_KEY", "")
 
-# 可用模型列表直接在主文件维护（key=显示名称, value=模型ID）
+# 可用模型列表直接在主文件维护（key=显示名称, value=模型ID）。
+# 扩展供应商模型名时优先查官方清单与 LiteLLM 前缀约定：
+# - 阿里云百炼 / DashScope 模型名称与计价：https://help.aliyun.com/zh/model-studio/getting-started/models
+# - DashScope 调用说明（model 字段）：https://help.aliyun.com/zh/model-studio/qwen-api-via-dashscope
+# - OpenAI 兼容模式与 DashScope：https://help.aliyun.com/zh/model-studio/compatibility-of-openai-with-dashscope
+# - LiteLLM dashscope/ 前缀：https://docs.litellm.ai/docs/providers/dashscope
 AVAILABLE_LITELLM_MODEL_MAP = {
     # --- 付费模型 ---
     "Qwen Plus": "openrouter/qwen/qwen-plus",
@@ -1250,10 +1255,11 @@ AVAILABLE_LITELLM_MODEL_MAP = {
     "MiniMax M2.1": "minimax/MiniMax-M2.1",
     "MiniMax M2.1 极速": "minimax/MiniMax-M2.1-highspeed",
     "MiniMax M2": "minimax/MiniMax-M2",
-    # --- Qwen 直连 DashScope（需配置 DASHSCOPE_API_KEY）---
+    # --- Qwen 直连 DashScope（需配置 DASHSCOPE_API_KEY）；模型 id 见上方「阿里云百炼模型名称」链接 ---
     "Qwen Plus 直连": "dashscope/qwen-plus",
     "Qwen Turbo 直连": "dashscope/qwen-turbo",
     "Qwen Max 直连": "dashscope/qwen-max",
+    "Qwen3.5 27B 直连": "dashscope/qwen3.5-27b",
     # --- BoundlessAI 政府公益（需配置 BOUNDLESSAI_API_KEY，见 docs/boundlessai-api.md）---
     "BoundlessAI MiniMax M2.5": "boundlessai/Pro/MiniMaxAI/MiniMax-M2.5",
     "BoundlessAI GLM-5": "boundlessai/Pro/zai-org/GLM-5",
@@ -1376,6 +1382,10 @@ MODEL_PRICE_REFERENCE = {
     "dashscope/qwen-plus": {"input": 0.20, "output": 0.60},
     "dashscope/qwen-turbo": {"input": 0.08, "output": 0.20},
     "dashscope/qwen-max": {"input": 0.80, "output": 2.40},
+    # qwen3.5-27b：官方为阶梯计价且分地域；下列 $/M 非账单依据，仅为 Flops 用量估算占位。
+    # 未从控制台逐档抄表；曾按网传约 0.8/4.8 元每百万 Token、≈7 人民币/美元粗算。国际线路常见口径约 0.30/2.40 $/M，请以模型列表为准自行改数：
+    # https://help.aliyun.com/zh/model-studio/getting-started/models
+    "dashscope/qwen3.5-27b": {"input": 0.11, "output": 0.69},
     # BoundlessAI 政府公益项目，所有模型免费
     "boundlessai/Pro/MiniMaxAI/MiniMax-M2.5": 0,
     "boundlessai/Pro/zai-org/GLM-5": 0,
