@@ -36,6 +36,7 @@ from agentf_storage import (
     sync_agent_memory_day_conv_snippet_for_conversation_redis,
 )
 from tools.auxiliary_litellm import get_litellm_model_and_kwargs
+from tools.dashscope_context_cache import maybe_apply_dashscope_context_cache
 from tools.usage_metering import parse_usage_from_chunk_or_response
 
 logger = logging.getLogger(__name__)
@@ -950,9 +951,10 @@ def run_memory_steward_after_turn_sync(
             nudged_no_tools = False
             for turn_i in range(max_turns):
                 _memstew_log_line(log_f, f"--- turn {turn_i + 1}/{max_turns} [{phase}]")
+                _msgs_for_api = maybe_apply_dashscope_context_cache(msg_list, logical_model)
                 response = litellm.completion(
                     model=_lm_model,
-                    messages=msg_list,
+                    messages=_msgs_for_api,
                     tools=tools,
                     tool_choice="auto",
                     temperature=0,

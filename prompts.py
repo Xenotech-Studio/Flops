@@ -408,12 +408,24 @@ def format_runtime_context_for_llm(
     # 在线执行端
     lines.append("【在线执行端】")
     if executors:
-        for ex in executors:
+        # 为避免前缀缓存抖动：同一集合的执行端，无论心跳/注册先后，只用稳定排序渲染到 system 简报。
+        def _ex_sort_key(ex: Dict[str, Any]) -> tuple[str, str]:
+            did = str(ex.get("device_id") or "").strip()
+            dname = str(ex.get("device_name") or "").strip()
+            return (did, dname)
+
+        executors_sorted = sorted(executors, key=_ex_sort_key)
+
+        for ex in executors_sorted:
             did = ex.get("device_id") or ""
             dname = ex.get("device_name") or did
             root = (ex.get("workspace_root") or "").strip()
             caps = ex.get("capabilities") or []
-            cap_str = "、".join(caps) if isinstance(caps, list) else str(caps)
+            if isinstance(caps, list):
+                # capabilities 列表顺序不保证稳定；排序后再拼接，减少前缀差异。
+                cap_str = "、".join(sorted(str(c) for c in caps if c is not None))
+            else:
+                cap_str = str(caps)
             lines.append(f"  {dname}（{did}）")
             if root:
                 lines.append(f"    工作区：{root}")
@@ -428,7 +440,9 @@ def format_runtime_context_for_llm(
     lines.append("【当前默认/聚焦执行端】")
     if default_id:
         name_for_default = default_id
-        for ex in executors:
+        # 这里用同一个稳定排序后的列表，避免 device_name 找不到时的顺序差异造成系统文本漂移。
+        executors_sorted_for_default = sorted(executors, key=_ex_sort_key) if executors else []
+        for ex in executors_sorted_for_default:
             if str(ex.get("device_id")) == str(default_id):
                 name_for_default = f"{ex.get('device_name') or default_id}（{default_id}）"
                 break
