@@ -55,8 +55,11 @@ from tools.auxiliary_litellm import (
     get_litellm_model_and_kwargs as _get_litellm_model_and_kwargs,
     get_provider_from_model as _get_provider_from_model,
 )
+from tools.dashscope_context_cache import maybe_apply_dashscope_context_cache as _maybe_apply_dashscope_context_cache
 from tools.usage_metering import (
     ConversationUsageTracker,
+    context_cache_effect_label,
+    extract_context_cache_stats_from_usage,
     merge_usage_stats,
     parse_usage_from_chunk_or_response,
     reset_conversation_usage_tracker,
@@ -189,6 +192,8 @@ MAX_STEPS = 10
 # -------------------- LLM Debug Logging --------------------
 # 仅用于 debug：把每次发给 LLM 的“原始请求负载”写入 llm_logs/ 下的独立文件。
 # 默认关闭，避免长期落盘对话内容。
+# 主对话每步：chat_*_stream.json（请求，含 context_cache.dashscope_explicit_attempted）、
+# chat_*_stream_usage.json（流式结束后：百炼缓存命中/创建见 cached_tokens、cache_creation_input_tokens、effect）。
 FLOPS_DEBUG_LLM_LOGS = False
 FLOPS_DEBUG_LLM_LOG_MAX_CHARS = 2_000_000  # 约 2M 字符上限（由 config.py 覆盖）
 
@@ -1781,6 +1786,9 @@ register_desktop_update_routes(app, get_current_user_id, file_to_url)
 from android_update import register_android_update_routes
 register_android_update_routes(app, get_current_user_id, file_to_url)
 
+from cli_release import register_cli_release_routes
+register_cli_release_routes(app, get_current_user_id, file_to_url)
+
 
 # -------------------- 工具测试 API（Web 工具测试页） --------------------
 
@@ -2314,12 +2322,14 @@ def _suggest_conversation_title_sync(
     user_prompt = f"当前标题：{current_title or '（无）'}\n\n对话内容：\n{dialog_text}"
     try:
         _lm_model, _lm_kw = _get_litellm_model_and_kwargs(auxiliary_model)
+        _title_msgs = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ]
+        _title_msgs = _maybe_apply_dashscope_context_cache(_title_msgs, auxiliary_model)
         response = litellm.completion(
             model=_lm_model,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
+            messages=_title_msgs,
             tools=TITLE_AGENT_TOOLS,
             tool_choice={"type": "function", "function": {"name": "suggest_conversation_title"}},
             temperature=0,
@@ -2704,12 +2714,14 @@ def review_sensitive_local_command(
             },
         )
         _lm_model, _lm_kw = _get_litellm_model_and_kwargs(auxiliary_model)
+        _safety_msgs = [
+            {"role": "system", "content": inspector_system_prompt},
+            {"role": "user", "content": inspector_user_prompt},
+        ]
+        _safety_msgs = _maybe_apply_dashscope_context_cache(_safety_msgs, auxiliary_model)
         check_response = litellm.completion(
             model=_lm_model,
-            messages=[
-                {"role": "system", "content": inspector_system_prompt},
-                {"role": "user", "content": inspector_user_prompt},
-            ],
+            messages=_safety_msgs,
             tools=checker_tools,
             tool_choice={"type": "function", "function": {"name": "safety_decision"}},
             temperature=0,
@@ -4861,8 +4873,45 @@ async def chat_stream(
                         out.append(m)
                     return out
 
+                def _summarize_message_diff(prev_messages, curr_messages):
+                    """给日志用：概括两次请求 messages 的差异。"""
+                    prev = prev_messages or []
+                    curr = curr_messages or []
+                    summary = {
+                        "has_previous_step": bool(prev),
+                        "prev_messages_count": len(prev),
+                        "curr_messages_count": len(curr),
+                        "prefix_equal_count": 0,
+                        "prev_is_prefix_of_curr": False,
+                        "first_diff_index": None,
+                        "first_diff_prev_role": None,
+                        "first_diff_curr_role": None,
+                        "system_message_changed": False,
+                    }
+                    if not prev:
+                        return summary
+                    prefix_equal_count = 0
+                    for i in range(min(len(prev), len(curr))):
+                        if prev[i] == curr[i]:
+                            prefix_equal_count += 1
+                            continue
+                        summary["first_diff_index"] = i
+                        summary["first_diff_prev_role"] = (prev[i].get("role") if isinstance(prev[i], dict) else None)
+                        summary["first_diff_curr_role"] = (curr[i].get("role") if isinstance(curr[i], dict) else None)
+                        break
+                    else:
+                        if len(prev) != len(curr):
+                            summary["first_diff_index"] = min(len(prev), len(curr))
+                    summary["prefix_equal_count"] = prefix_equal_count
+                    summary["prev_is_prefix_of_curr"] = (prefix_equal_count == len(prev))
+                    if prev and curr and isinstance(prev[0], dict) and isinstance(curr[0], dict):
+                        if prev[0].get("role") == "system" and curr[0].get("role") == "system":
+                            summary["system_message_changed"] = (prev[0] != curr[0])
+                    return summary
+
                 # 工具调用循环（见 README How the system works）
                 logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 开始工具调用循环，最大步数: {MAX_STEPS}")
+                previous_step_call_messages = None
                 
                 for step in range(MAX_STEPS):
                     # 每步刷新选用模型：多轮对话间用户可能切换模型；同 run 内多步也按当前 Redis 偏好累计到 by_model
@@ -4935,8 +4984,6 @@ async def chat_stream(
                                 "device_name": ex.get("device_name"),
                                 "capabilities": ex.get("capabilities", []),
                                 "workspace_root": ex.get("workspace_root", ""),
-                                "updated_at": ex.get("updated_at", ""),
-                                "last_heartbeat_at": ex.get("last_heartbeat_at", ""),
                             }
                             for ex in online_executors
                         ],
@@ -4981,7 +5028,12 @@ async def chat_stream(
                     )
                     system_msg = {"role": "system", "content": system_content}
                     llm_messages_for_model = buildLLMMessagesWithReadPagesDisplayStripped(llm_messages)
-                    call_messages = [system_msg] + llm_messages_for_model
+                    msgs_before_context_cache = [system_msg] + llm_messages_for_model
+                    call_messages = _maybe_apply_dashscope_context_cache(
+                        msgs_before_context_cache, model_for_user
+                    )
+                    dashscope_explicit_cache_attempted = call_messages is not msgs_before_context_cache
+                    message_diff_summary = _summarize_message_diff(previous_step_call_messages, call_messages)
     
                     _write_llm_request_log(
                         tag=f"chat_{request_id}_step{step + 1}_stream",
@@ -4995,6 +5047,12 @@ async def chat_stream(
                             "messages": call_messages,
                             "tools": available_tools,
                             "stream": True,
+                            "context_cache": {
+                                "dashscope_explicit_attempted": dashscope_explicit_cache_attempted,
+                                "note": "若为 true，表示已在 messages 中注入百炼显式 cache_control；"
+                                "是否命中见同一步的 *_stream_usage 日志中的 cached_tokens。",
+                            },
+                            "message_diff_from_prev_step": message_diff_summary,
                         },
                     )
                     _lm_model, _lm_kw = _get_litellm_model_and_kwargs(model_for_user)
@@ -5039,8 +5097,15 @@ async def chat_stream(
                     # 实时流式输出文本内容
                     chunk_count = 0
                     last_step_usage = None
+                    last_stream_usage_raw = None
+                    first_stream_output_ts = None
                     for chunk in stream_response:
                         try:
+                            _u_raw = getattr(chunk, "usage", None)
+                            if _u_raw is None and isinstance(chunk, dict):
+                                _u_raw = chunk.get("usage")
+                            if _u_raw is not None:
+                                last_stream_usage_raw = _u_raw
                             _pu = parse_usage_from_chunk_or_response(chunk)
                             if _pu:
                                 last_step_usage = _pu
@@ -5059,6 +5124,8 @@ async def chat_stream(
                                 # 实时输出文本内容
                                 if delta and hasattr(delta, 'content') and delta.content:
                                     content_chunk = delta.content
+                                    if first_stream_output_ts is None:
+                                        first_stream_output_ts = time.time()
                                     tool_message_content += content_chunk
                                     chunk_count += 1
                                     if chunk_count == 1:
@@ -5072,6 +5139,8 @@ async def chat_stream(
                                 
                                 # 流式累积 tool_calls（OpenAI/LiteLLM：delta.tool_calls 每项可有 index, id, type, function.name, function.arguments 分片）
                                 if delta and hasattr(delta, 'tool_calls') and delta.tool_calls:
+                                    if first_stream_output_ts is None:
+                                        first_stream_output_ts = time.time()
                                     for tc in delta.tool_calls:
                                         idx = getattr(tc, 'index', len(accumulated_tool_calls))
                                         while len(accumulated_tool_calls) <= idx:
@@ -5110,6 +5179,67 @@ async def chat_stream(
                         except Exception as e:
                             logger.warning(f"[{request_id}] {get_time_offset(request_start_time)} 流式处理chunk时出错: {e}")
                             continue
+                    
+                    _cache_stats = extract_context_cache_stats_from_usage(last_stream_usage_raw)
+                    _cache_effect = context_cache_effect_label(
+                        _cache_stats, dashscope_explicit_cache_attempted
+                    )
+                    _prompt_tokens = int((last_step_usage or {}).get("prompt_tokens") or 0)
+                    _cached_tokens = int(_cache_stats.get("cached_tokens") or 0)
+                    _cache_hit_ratio = round((_cached_tokens / _prompt_tokens), 6) if _prompt_tokens > 0 else None
+                    _ttft_from_request_start_ms = (
+                        int((first_stream_output_ts - request_start_time) * 1000)
+                        if first_stream_output_ts is not None
+                        else None
+                    )
+                    _ttft_from_step_start_ms = (
+                        int((first_stream_output_ts - step_start_time) * 1000)
+                        if first_stream_output_ts is not None
+                        else None
+                    )
+                    _stream_total_ms = int((time.time() - step_start_time) * 1000)
+                    _write_llm_request_log(
+                        tag=f"chat_{request_id}_step{step + 1}_stream_usage",
+                        payload={
+                            "kind": "chat_stream_usage",
+                            "request_id": request_id,
+                            "conversation_id": conversation_id,
+                            "user_id": user_id,
+                            "step": step + 1,
+                            "model": model_for_user,
+                            "usage_tokens": last_step_usage,
+                            "context_cache": {
+                                "dashscope_explicit_attempted": dashscope_explicit_cache_attempted,
+                                "cached_tokens": _cache_stats.get("cached_tokens", 0),
+                                "cache_creation_input_tokens": _cache_stats.get(
+                                    "cache_creation_input_tokens", 0
+                                ),
+                                "prompt_tokens_details": _cache_stats.get("prompt_tokens_details"),
+                                "usage_present_in_stream": _cache_stats.get("usage_present", False),
+                                "effect": _cache_effect,
+                                "cache_hit_ratio": _cache_hit_ratio,
+                            },
+                            "message_diff_from_prev_step": message_diff_summary,
+                            "latency_ms": {
+                                "ttft_from_request_start": _ttft_from_request_start_ms,
+                                "ttft_from_step_start": _ttft_from_step_start_ms,
+                                "stream_total": _stream_total_ms,
+                            },
+                        },
+                    )
+                    previous_step_call_messages = call_messages
+                    if (
+                        dashscope_explicit_cache_attempted
+                        or _cache_stats.get("cached_tokens", 0) > 0
+                        or _cache_stats.get("cache_creation_input_tokens", 0) > 0
+                    ):
+                        logger.info(
+                            f"[{request_id}] {get_time_offset(request_start_time)} context_cache "
+                            f"model={model_for_user} explicit_attempted={dashscope_explicit_cache_attempted} "
+                            f"cached_tokens={_cache_stats.get('cached_tokens', 0)} "
+                            f"cache_creation_input_tokens={_cache_stats.get('cache_creation_input_tokens', 0)} "
+                            f"effect={_cache_effect}"
+                        )
                     
                     usage_session.add_step(model_for_user, last_step_usage)
                     step_duration = time.time() - step_start_time

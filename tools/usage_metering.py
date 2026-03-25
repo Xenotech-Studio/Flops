@@ -7,7 +7,7 @@ usage 或 input/output_tokens，均可汇总；未返回用量的步骤跳过，
 from __future__ import annotations
 
 from contextvars import ContextVar
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Mapping, Optional
 
 # 单次 HTTP 聊天请求内：供工具内 litellm 调用把用量记入同一会话的 ConversationUsageTracker
 _conversation_usage_tracker_ctx: ContextVar[Optional["ConversationUsageTracker"]] = ContextVar(
@@ -108,6 +108,89 @@ def parse_usage_from_chunk_or_response(obj: Any) -> Optional[Dict[str, int]]:
                 if parsed:
                     return parsed
     return None
+
+
+def extract_context_cache_stats_from_usage(usage: Any) -> Dict[str, Any]:
+    """
+    从供应商返回的 usage 中提取与 Prompt/上下文缓存相关的字段。
+    百炼 DashScope（OpenAI 兼容）：usage.prompt_tokens_details.cached_tokens、
+    cache_creation_input_tokens。其它供应商若返回同类结构也会被记录。
+    """
+    result: Dict[str, Any] = {
+        "cached_tokens": 0,
+        "cache_creation_input_tokens": 0,
+        "prompt_tokens_details": None,
+        "usage_present": usage is not None,
+    }
+    if usage is None:
+        return result
+
+    ptd: Any = None
+    udict: Optional[dict] = None
+    if isinstance(usage, dict):
+        udict = usage
+        ptd = usage.get("prompt_tokens_details")
+    elif hasattr(usage, "model_dump"):
+        try:
+            udict = usage.model_dump()
+            ptd = udict.get("prompt_tokens_details") if udict else None
+        except Exception:
+            ptd = getattr(usage, "prompt_tokens_details", None)
+    else:
+        ptd = getattr(usage, "prompt_tokens_details", None)
+
+    details_dict: Optional[Dict[str, Any]] = None
+    if isinstance(ptd, dict):
+        details_dict = dict(ptd)
+    elif ptd is not None and hasattr(ptd, "model_dump"):
+        try:
+            details_dict = dict(ptd.model_dump())
+        except Exception:
+            details_dict = None
+    if details_dict is None and ptd is not None:
+        details_dict = {}
+        for key in ("cached_tokens", "cache_creation_input_tokens"):
+            if hasattr(ptd, key):
+                details_dict[key] = getattr(ptd, key, None)
+
+    if details_dict:
+        result["prompt_tokens_details"] = details_dict
+        result["cached_tokens"] = _coerce_int(details_dict.get("cached_tokens"))
+        result["cache_creation_input_tokens"] = _coerce_int(
+            details_dict.get("cache_creation_input_tokens")
+        )
+
+    # 少数代理在 usage 顶层提供缓存读计数
+    if result["cached_tokens"] == 0 and udict:
+        alt = udict.get("cache_read_input_tokens")
+        if alt is not None:
+            result["cached_tokens"] = _coerce_int(alt)
+
+    return result
+
+
+def context_cache_effect_label(cache_stats: Mapping[str, Any], explicit_cache_attempted: bool) -> str:
+    """
+    人类可读：本步缓存语义（依赖供应商是否返回 prompt_tokens_details）。
+    """
+    if not cache_stats.get("usage_present"):
+        return "usage_not_returned_in_stream"
+    hit = _coerce_int(cache_stats.get("cached_tokens"))
+    created = _coerce_int(cache_stats.get("cache_creation_input_tokens"))
+    if hit > 0:
+        return "hit_cached_prefix"
+    if created > 0:
+        return "created_cache_block"
+    if explicit_cache_attempted:
+        return "explicit_markers_sent_no_cache_metrics_or_miss"
+    return "no_explicit_attempt"
+
+
+def extract_context_cache_stats_from_stream_chunk(chunk: Any) -> Dict[str, Any]:
+    u = getattr(chunk, "usage", None)
+    if u is None and isinstance(chunk, dict):
+        u = chunk.get("usage")
+    return extract_context_cache_stats_from_usage(u)
 
 
 def estimate_reference_cost_usd(
@@ -239,7 +322,10 @@ class ConversationUsageTracker:
 
 __all__ = [
     "ConversationUsageTracker",
+    "context_cache_effect_label",
     "estimate_reference_cost_usd",
+    "extract_context_cache_stats_from_stream_chunk",
+    "extract_context_cache_stats_from_usage",
     "get_conversation_usage_tracker",
     "merge_usage_stats",
     "parse_usage_from_chunk_or_response",

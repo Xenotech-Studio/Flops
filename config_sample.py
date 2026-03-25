@@ -53,6 +53,8 @@ ADMIN_USER_IDS = ("steven",)
 # 说明：
 # - 开启后会在仓库根目录生成 llm_logs/ 文件夹
 # - 每次调用 LLM 会写一个独立 JSON 文件（包含 messages/tools 等），仅建议 debug 阶段使用
+# - 主对话流式：除 *_stream.json（请求）外，另有 *_stream_usage.json，含 context_cache
+#   （dashscope_explicit_attempted / cached_tokens / cache_creation_input_tokens / effect）
 FLOPS_DEBUG_LLM_LOGS = False
 
 # 单次日志中允许写入的最大字符数（仅对超长字符串截断，避免文件过大）
