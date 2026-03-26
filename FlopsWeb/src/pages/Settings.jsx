@@ -120,6 +120,7 @@ const AGENT_FILE_TABS = [
   { id: 'memory-long', label: '长期记忆' },
   { id: 'memory-recent', label: '近期记忆' },
   { id: 'memory-day', label: '每日记忆' },
+  { id: 'other-actions', label: '其他操作' },
 ];
 
 /** 与 FlowDoc 侧栏拖拽类似：持久化到 localStorage，键名带 flops 前缀以免与 FlowDoc 冲突 */
@@ -203,6 +204,11 @@ export default function Settings() {
   const [memoryDayDate, setMemoryDayDate] = useState('');
   const [memoryDayErr, setMemoryDayErr] = useState(null);
   const [memoryDayOk, setMemoryDayOk] = useState(false);
+  const [otherOpsErr, setOtherOpsErr] = useState(null);
+  const [otherOpsOk, setOtherOpsOk] = useState(null);
+  const [agentDeleteLoading, setAgentDeleteLoading] = useState(false);
+  const [agentImportLoading, setAgentImportLoading] = useState(false);
+  const importFileInputRef = useRef(null);
 
   const selectedAgentIdRef = useRef(null);
   const profileBaselineRef = useRef({ agentId: null, displayName: '', callName: '' });
@@ -890,6 +896,151 @@ export default function Settings() {
     [selectedAgentId, soulMemoryDirty],
   );
 
+  const clearOtherOpsNoticeSoon = useCallback(() => {
+    window.setTimeout(() => setOtherOpsOk(null), 1800);
+  }, []);
+
+  const buildAgentExportPayload = useCallback(() => {
+    if (!selectedAgentId) return null;
+    const sid = selectedAgentId;
+    const out = {
+      version: 1,
+      exported_at: new Date().toISOString(),
+      agent_id: sid,
+      display_name: displayName,
+      call_name: callName,
+      soul: soulText,
+      memory: memoryLongText,
+      memory_recent: memoryRecentText,
+      memory_days: {},
+    };
+    const db = memoryDayBaselineRef.current;
+    if (
+      db &&
+      db.agentId === sid &&
+      typeof db.date === 'string' &&
+      db.date &&
+      typeof db.text === 'string' &&
+      db.text.trim()
+    ) {
+      out.memory_days[db.date] = db.text;
+    }
+    if (memoryDayDate && memoryDayText.trim()) {
+      out.memory_days[memoryDayDate] = memoryDayText;
+    }
+    return out;
+  }, [selectedAgentId, displayName, callName, soulText, memoryLongText, memoryRecentText, memoryDayDate, memoryDayText]);
+
+  const handleExportAgentJson = useCallback(() => {
+    setOtherOpsErr(null);
+    setOtherOpsOk(null);
+    const data = buildAgentExportPayload();
+    if (!data) return;
+    try {
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `agent-${data.agent_id || 'unknown'}-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      setOtherOpsOk('已导出 JSON');
+      clearOtherOpsNoticeSoon();
+    } catch (e) {
+      setOtherOpsErr(e?.message || String(e));
+    }
+  }, [buildAgentExportPayload, clearOtherOpsNoticeSoon]);
+
+  const handlePickImportJson = useCallback(() => {
+    setOtherOpsErr(null);
+    setOtherOpsOk(null);
+    if (importFileInputRef.current) {
+      importFileInputRef.current.value = '';
+      importFileInputRef.current.click();
+    }
+  }, []);
+
+  const handleImportJsonFile = useCallback(
+    async (event) => {
+      if (!selectedAgentId) return;
+      const file = event?.target?.files?.[0];
+      if (!file) return;
+      setOtherOpsErr(null);
+      setOtherOpsOk(null);
+      setAgentImportLoading(true);
+      try {
+        const text = await file.text();
+        const payload = JSON.parse(text);
+        if (!payload || typeof payload !== 'object') {
+          throw new Error('JSON 格式不正确');
+        }
+
+        const nextDisplayName = typeof payload.display_name === 'string' ? payload.display_name : '';
+        const nextCallName = typeof payload.call_name === 'string' ? payload.call_name : '';
+        const nextSoul = typeof payload.soul === 'string' ? payload.soul : '';
+        const nextMemory = typeof payload.memory === 'string' ? payload.memory : '';
+        const nextMemoryRecent = typeof payload.memory_recent === 'string' ? payload.memory_recent : '';
+        const dayMap = payload.memory_days && typeof payload.memory_days === 'object' ? payload.memory_days : {};
+        const today = localCalendarToday();
+        const nextDay = typeof dayMap[today] === 'string' ? dayMap[today] : '';
+
+        setDisplayName(nextDisplayName);
+        setCallName(nextCallName);
+        setSoulText(nextSoul);
+        setMemoryLongText(nextMemory);
+        setMemoryRecentText(nextMemoryRecent);
+        setMemoryDayDate(today);
+        setMemoryDayText(nextDay);
+        setAgentFileTab('basic');
+        setSoulErr(null);
+        setMemoryLongErr(null);
+        setMemoryRecentErr(null);
+        setMemoryDayErr(null);
+        setOtherOpsOk('已导入到编辑区，请点击保存生效');
+        clearOtherOpsNoticeSoon();
+      } catch (e) {
+        setOtherOpsErr(e?.message || String(e));
+      } finally {
+        setAgentImportLoading(false);
+      }
+    },
+    [selectedAgentId, clearOtherOpsNoticeSoon],
+  );
+
+  const handleDeleteCurrentAgent = useCallback(async () => {
+    if (!selectedAgentId || agentDeleteLoading) return;
+    const sid = selectedAgentId;
+    const ok = window.confirm(`确认删除 agent「${sid}」？此操作会清空其 SOUL 并从列表移除。`);
+    if (!ok) return;
+    setOtherOpsErr(null);
+    setOtherOpsOk(null);
+    setAgentDeleteLoading(true);
+    try {
+      const r = await fetch(soulAgentfUrl(sid, true), {
+        method: 'POST',
+        headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ content: '' }),
+      });
+      if (!r.ok) {
+        const t = await r.text();
+        throw new Error(t || `HTTP ${r.status}`);
+      }
+      const ids = await loadAgentIds();
+      setSelectedAgentId((prev) => {
+        if (prev !== sid) return prev;
+        return ids[0] ?? null;
+      });
+      setOtherOpsOk('已删除当前 Agent');
+      clearOtherOpsNoticeSoon();
+    } catch (e) {
+      setOtherOpsErr(e?.message || String(e));
+    } finally {
+      setAgentDeleteLoading(false);
+    }
+  }, [selectedAgentId, agentDeleteLoading, getAuthHeaders, loadAgentIds, clearOtherOpsNoticeSoon]);
+
   const switchMemoryDayTab = useCallback(
     async (nextDate) => {
       if (!selectedAgentId || !nextDate || nextDate === memoryDayDate) return;
@@ -1526,6 +1677,59 @@ export default function Settings() {
                                   ) : null}
                                 </div>
                               </footer>
+                            </div>
+                          ) : null}
+
+                          {agentFileTab === 'other-actions' ? (
+                            <div className="settings-agent-editor-page">
+                              <header className="settings-agent-editor-header">
+                                <div className="settings-agent-editor-header-top">
+                                  <h3 className="settings-agent-editor-title">其他操作</h3>
+                                </div>
+                                <p className="settings-agent-editor-hint">
+                                  以下操作均为前端入口：导入只写入当前编辑区，不会自动保存到服务器。
+                                </p>
+                                {otherOpsErr ? (
+                                  <p className="settings-agent-editor-header-err">{otherOpsErr}</p>
+                                ) : null}
+                                {otherOpsOk ? (
+                                  <p className="settings-soul-ok">{otherOpsOk}</p>
+                                ) : null}
+                              </header>
+                              <div className="settings-agent-editor-body">
+                                <div className="settings-agent-otherops">
+                                  <button
+                                    type="button"
+                                    className="settings-agent-editor-btn settings-agent-editor-btn-ghost"
+                                    onClick={handleExportAgentJson}
+                                  >
+                                    导出 JSON
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="settings-agent-editor-btn settings-agent-editor-btn-ghost"
+                                    onClick={handlePickImportJson}
+                                    disabled={agentImportLoading}
+                                  >
+                                    {agentImportLoading ? '导入中…' : '从 JSON 导入'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="settings-agent-editor-btn settings-agent-editor-btn-danger"
+                                    onClick={() => void handleDeleteCurrentAgent()}
+                                    disabled={agentDeleteLoading}
+                                  >
+                                    {agentDeleteLoading ? '删除中…' : '删除当前 Agent'}
+                                  </button>
+                                  <input
+                                    ref={importFileInputRef}
+                                    type="file"
+                                    accept="application/json,.json"
+                                    className="settings-agent-import-input"
+                                    onChange={(e) => void handleImportJsonFile(e)}
+                                  />
+                                </div>
+                              </div>
                             </div>
                           ) : null}
                         </div>
