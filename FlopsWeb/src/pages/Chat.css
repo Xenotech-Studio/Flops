@@ -264,57 +264,235 @@
 
 .chat-input-container {
   display: flex;
-  padding: var(--space-gap-lg) var(--space-header-x);
+  flex-direction: column;
+  gap: 8px;
+  padding: var(--space-gap-lg) var(--space-header-x) 10px;
   border-top: 1px solid var(--color-border);
   background: var(--color-bg);
-  gap: var(--space-gap-md);
 }
 
-.chat-input {
-  flex: 1;
-  padding: 10px 12px;
+/* 与 FlopsDesktop `.attachment-row` / `.attachment-chip` 一致 */
+.attachment-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  width: 100%;
+}
+
+.attachment-chip {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 999px;
   border: 1px solid var(--color-border-strong);
-  border-radius: var(--radius-lg);
-  font-size: var(--text-base);
-  font-family: inherit;
-  resize: none;
-  max-height: 150px;
-  background: var(--color-bg);
-  outline: none;
-}
-
-.chat-input:focus {
-  border-color: var(--color-text-subtle);
-  box-shadow: 0 0 0 2px rgba(0, 0, 0, 0.06);
-}
-
-.chat-input:disabled {
   background: var(--color-bg-muted);
-  cursor: not-allowed;
+  color: var(--color-text-muted);
+  font-size: 12px;
+  padding: 4px 10px;
+  gap: 6px;
 }
 
-.send-button {
-  padding: 10px 1.5rem;
-  background: var(--color-primary);
-  color: var(--color-bg);
-  border: 1px solid var(--color-primary);
-  border-radius: var(--radius-lg);
-  font-size: var(--text-base);
-  font-weight: var(--font-weight-semibold);
+.attachment-chip-remove {
+  border: none;
+  background: transparent;
+  color: var(--color-text-subtle);
   cursor: pointer;
-  transition: background var(--transition-fast), border-color var(--transition-fast);
+  padding: 0;
+  font-size: 16px;
+  line-height: 1;
 }
 
-.send-button:hover:not(:disabled) {
-  background: var(--color-primary-hover);
-  border-color: var(--color-primary-hover);
+.attachment-chip-remove:hover:not(:disabled) {
+  color: var(--color-text);
 }
 
-.send-button:disabled {
-  background: var(--color-disabled);
-  border-color: var(--color-disabled);
+.attachment-chip-remove:disabled {
   cursor: not-allowed;
-  opacity: 0.8;
+  opacity: 0.5;
+}
+
+.composer-pill > .hidden-file-input {
+  display: none;
+}
+
+/* 胶囊单行总高 54px；圆角由 fitComposerTextarea 写入（单行≈半高，多行固定 26px，与 Desktop 一致） */
+.composer-pill {
+  --composer-pill-height: 54px;
+  flex: 1;
+  width: 100%;
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  grid-template-rows: auto;
+  align-items: center;
+  column-gap: 4px;
+  border: 1px solid var(--color-border-strong);
+  border-radius: calc(var(--composer-pill-height) / 2);
+  background: var(--color-bg);
+  padding: 6px 8px;
+  min-height: var(--composer-pill-height);
+  box-sizing: border-box;
+  transition:
+    border-color var(--transition-fast),
+    box-shadow var(--transition-fast),
+    border-radius 160ms ease;
+}
+
+/* 多行布局：须用 .composer-pill.composer-pill--stacked 提高权重，否则会被后面的 .composer-pill > .attach-button / .send-button 覆盖 */
+.composer-pill--stacked {
+  grid-template-rows: auto auto;
+  row-gap: 0;
+  align-items: center;
+  padding: 6px 12px 8px;
+}
+
+.composer-pill > .attach-button {
+  grid-column: 1;
+  grid-row: 1;
+}
+
+.attach-button {
+  width: 32px;
+  height: 32px;
+  border-radius: 999px;
+  border: none;
+  background: transparent;
+  color: #6b7280;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  outline: none;
+  appearance: none;
+  -webkit-appearance: none;
+  padding: 0;
+  flex-shrink: 0;
+  box-shadow: none;
+  transition: background-color 120ms ease;
+}
+
+.attach-button:hover:not(:disabled) {
+  background: #f3f4f6;
+}
+
+.attach-button:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+
+.attach-icon {
+  width: 18px;
+  height: 18px;
+  display: block;
+}
+
+/* 多行：自动折行 + JS 控制高度（fitComposerTextarea.js 上限 220px）；滚动条隐藏但仍可滚轮/触控滚动 */
+textarea.composer-field {
+  display: block;
+  grid-column: 2;
+  grid-row: 1;
+  min-width: 0;
+  width: 100%;
+  margin: 0;
+  border: none;
+  background: transparent;
+  padding: 8px 0;
+  outline: none;
+  font-size: 15px;
+  line-height: 1.45;
+  font-family: inherit;
+  color: var(--color-text);
+  resize: none;
+  overflow-y: auto;
+  min-height: 40px;
+  max-height: 220px;
+  box-sizing: border-box;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+textarea.composer-field::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
+textarea.composer-field::placeholder {
+  color: var(--color-text-muted);
+}
+
+textarea.composer-field:disabled {
+  cursor: not-allowed;
+  opacity: 0.65;
+}
+
+textarea.composer-field:focus,
+textarea.composer-field:focus-visible {
+  outline: none;
+  box-shadow: none;
+}
+
+/* FlopsDesktop `.send-button`：置于胶囊内右侧 */
+.composer-pill > .send-button {
+  grid-column: 3;
+  grid-row: 1;
+  flex-shrink: 0;
+  width: 32px;
+  height: 32px;
+  border-radius: 999px;
+  border: 1px solid #111111;
+  background: #111111;
+  color: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 15px;
+  font-weight: 700;
+  line-height: 1;
+  padding: 0;
+  cursor: pointer;
+  opacity: 1;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12);
+  transition: background 120ms ease, border-color 120ms ease, box-shadow 120ms ease;
+  outline: none;
+  appearance: none;
+  -webkit-appearance: none;
+}
+
+.composer-pill > .send-button:hover:not(:disabled) {
+  background: #262626;
+  border-color: #262626;
+}
+
+.composer-pill > .send-button:disabled {
+  border-color: #a3a3a3;
+  background: #a3a3a3;
+  cursor: not-allowed;
+  opacity: 0.6;
+  box-shadow: none;
+}
+
+.composer-pill > .send-button.is-stop {
+  font-size: 11px;
+  letter-spacing: 0.02em;
+}
+
+/* 多行：首行仅输入；底行左右为 [+] 与 [发送]（写在 .composer-pill > .send-button 之后，且双类提高特异性，避免被覆盖） */
+.composer-pill.composer-pill--stacked > textarea.composer-field {
+  grid-column: 1 / -1;
+  grid-row: 1;
+  padding: 8px 12px 6px;
+}
+
+.composer-pill.composer-pill--stacked > .attach-button {
+  grid-column: 1;
+  grid-row: 2;
+  justify-self: start;
+}
+
+.composer-pill.composer-pill--stacked > .send-button {
+  grid-column: 3;
+  grid-row: 2;
+  justify-self: end;
 }
 
 /* 输入框下方：模型 + 助手（agent）同一行 */
@@ -325,9 +503,10 @@
   align-items: center;
   gap: 10px 16px;
   width: 100%;
-  margin-top: -4px;
+  margin-top: 2px;
   margin-bottom: 0;
-  padding: 0 var(--space-header-x) var(--space-gap-lg);
+  /* 左缘略大于右缘，与胶囊内「+」按钮视觉对齐更舒服 */
+  padding: 0 var(--space-header-x) var(--space-gap-lg) calc(var(--space-header-x) + 15px);
   box-sizing: border-box;
 }
 
