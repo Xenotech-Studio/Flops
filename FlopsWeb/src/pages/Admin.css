@@ -758,3 +758,39 @@ body:has(.resizer:active) {
   border-radius: 4px;
 }
 
+/* 管理后台：对话 / 消息分页 */
+.admin-pagination {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  margin-top: 0.75rem;
+  padding: 0.5rem 0;
+}
+
+.admin-pagination-info {
+  font-size: 0.9rem;
+  color: var(--color-text-subtle, #666);
+  margin-right: auto;
+}
+
+.admin-pagination-btn {
+  padding: 0.35rem 0.75rem;
+  border: 1px solid var(--color-border, #ccc);
+  border-radius: 4px;
+  background: var(--color-bg, #fff);
+  color: var(--color-text-body, #333);
+  font-size: 0.875rem;
+  cursor: pointer;
+  transition: background 0.15s ease;
+}
+
+.admin-pagination-btn:hover:not(:disabled) {
+  background: var(--color-bg-muted, #f5f5f5);
+}
+
+.admin-pagination-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+

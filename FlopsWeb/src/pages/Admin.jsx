@@ -9,6 +9,12 @@ import './Admin.css';
 const API_BASE = '/api';
 const DEFAULT_COLUMN_WIDTH = 150;
 
+function parsePositiveInt(raw, fallback) {
+  const n = parseInt(String(raw ?? ''), 10);
+  if (!Number.isFinite(n) || n < 1) return fallback;
+  return n;
+}
+
 export default function Admin() {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -16,6 +22,10 @@ export default function Admin() {
   const [users, setUsers] = useState([]);
   const [conversations, setConversations] = useState([]);
   const [messages, setMessages] = useState([]);
+  const [conversationsTotal, setConversationsTotal] = useState(0);
+  const [messagesTotal, setMessagesTotal] = useState(0);
+  const [conversationsPageMeta, setConversationsPageMeta] = useState({ page: 1, totalPages: 0 });
+  const [messagesPageMeta, setMessagesPageMeta] = useState({ page: 1, totalPages: 0 });
   const [desktopReleases, setDesktopReleases] = useState([]);
   const [androidReleases, setAndroidReleases] = useState([]);
   const [cliReleases, setCliReleases] = useState([]);
@@ -340,67 +350,148 @@ export default function Admin() {
     }
   }, []); // 只在组件挂载时执行一次
 
-  // 更新URL参数
+  // 更新URL参数（保留分页等其它 query）
   const updateSearchParams = useCallback((tab, filterColumn, filterValue) => {
-    const params = new URLSearchParams();
-    if (tab) params.set('tab', tab);
-    if (filterColumn) params.set('filter_column', filterColumn);
-    if (filterValue) params.set('filter_value', filterValue);
-    setSearchParams(params);
+    setSearchParams((prev) => {
+      const params = new URLSearchParams(prev);
+      if (tab) params.set('tab', tab);
+      if (filterColumn) params.set('filter_column', filterColumn);
+      else params.delete('filter_column');
+      if (filterValue) params.set('filter_value', filterValue);
+      else params.delete('filter_value');
+      return params;
+    });
   }, [setSearchParams]);
 
+  const adminSetConvPage = useCallback(
+    (nextPage) => {
+      const p = Math.max(1, nextPage);
+      setSearchParams((prev) => {
+        const params = new URLSearchParams(prev);
+        params.set('conv_page', String(p));
+        return params;
+      });
+    },
+    [setSearchParams],
+  );
+
+  const adminSetMsgPage = useCallback(
+    (nextPage) => {
+      const p = Math.max(1, nextPage);
+      setSearchParams((prev) => {
+        const params = new URLSearchParams(prev);
+        params.set('msg_page', String(p));
+        return params;
+      });
+    },
+    [setSearchParams],
+  );
+
   // 加载数据的函数
-  const loadData = useCallback(async (tab, filterColumn, filterValue) => {
-    try {
-      setLoading(true);
-      const params = new URLSearchParams();
-      if (filterColumn) params.set('filter_column', filterColumn);
-      if (filterValue) params.set('filter_value', filterValue);
-      const queryString = params.toString();
-      const urlSuffix = queryString ? `?${queryString}` : '';
+  const loadData = useCallback(
+    async (tab, filterColumn, filterValue) => {
+      try {
+        setLoading(true);
+        const filterParams = new URLSearchParams();
+        if (filterColumn) filterParams.set('filter_column', filterColumn);
+        if (filterValue) filterParams.set('filter_value', filterValue);
+        const filterQs = filterParams.toString();
+        const usersSuffix = filterQs ? `?${filterQs}` : '';
 
-      const [usersResponse, conversationsResponse, messagesResponse, columnWidthsResponse] = await Promise.all([
-        fetch(`${API_BASE}/admin/users${urlSuffix}`, {
-          headers: getAuthHeaders(),
-        }),
-        fetch(`${API_BASE}/admin/conversations${urlSuffix}`, {
-          headers: getAuthHeaders(),
-        }),
-        fetch(`${API_BASE}/admin/messages${urlSuffix}`, {
-          headers: getAuthHeaders(),
-        }),
-        fetch(`${API_BASE}/admin/column-widths`, {
-          headers: getAuthHeaders(),
-        }),
-      ]);
+        const requestedConvPage = parsePositiveInt(searchParams.get('conv_page'), 1);
+        const requestedConvPageSize = parsePositiveInt(searchParams.get('conv_page_size'), 20);
+        const requestedMsgPage = parsePositiveInt(searchParams.get('msg_page'), 1);
+        const requestedMsgPageSize = parsePositiveInt(searchParams.get('msg_page_size'), 50);
 
-      if (usersResponse.ok) {
-        const usersData = await usersResponse.json();
-        setUsers(usersData);
-      }
+        const convParams = new URLSearchParams(filterParams);
+        convParams.set('page', String(requestedConvPage));
+        convParams.set('page_size', String(requestedConvPageSize));
+        const msgParams = new URLSearchParams(filterParams);
+        msgParams.set('page', String(requestedMsgPage));
+        msgParams.set('page_size', String(requestedMsgPageSize));
 
-      if (conversationsResponse.ok) {
-        const conversationsData = await conversationsResponse.json();
-        setConversations(conversationsData);
-      }
+        const [usersResponse, conversationsResponse, messagesResponse, columnWidthsResponse] = await Promise.all([
+          fetch(`${API_BASE}/admin/users${usersSuffix}`, {
+            headers: getAuthHeaders(),
+          }),
+          fetch(`${API_BASE}/admin/conversations?${convParams.toString()}`, {
+            headers: getAuthHeaders(),
+          }),
+          fetch(`${API_BASE}/admin/messages?${msgParams.toString()}`, {
+            headers: getAuthHeaders(),
+          }),
+          fetch(`${API_BASE}/admin/column-widths`, {
+            headers: getAuthHeaders(),
+          }),
+        ]);
 
-      if (messagesResponse.ok) {
-        const messagesData = await messagesResponse.json();
-        setMessages(messagesData);
-      }
-
-      if (columnWidthsResponse.ok) {
-        const columnWidthsData = await columnWidthsResponse.json();
-        if (Object.keys(columnWidthsData).length > 0) {
-          setColumnWidths(columnWidthsData);
+        if (usersResponse.ok) {
+          const usersData = await usersResponse.json();
+          setUsers(usersData);
         }
+
+        if (conversationsResponse.ok) {
+          const conversationsData = await conversationsResponse.json();
+          if (Array.isArray(conversationsData)) {
+            setConversations([]);
+            setConversationsTotal(0);
+            setConversationsPageMeta({ page: 1, totalPages: 0 });
+          } else {
+            setConversations(conversationsData.items ?? []);
+            setConversationsTotal(conversationsData.total ?? 0);
+            setConversationsPageMeta({
+              page: conversationsData.page ?? 1,
+              totalPages: conversationsData.total_pages ?? 0,
+            });
+            const eff = conversationsData.page;
+            if (eff != null && eff !== requestedConvPage) {
+              setSearchParams((prev) => {
+                const params = new URLSearchParams(prev);
+                params.set('conv_page', String(eff));
+                return params;
+              });
+            }
+          }
+        }
+
+        if (messagesResponse.ok) {
+          const messagesData = await messagesResponse.json();
+          if (Array.isArray(messagesData)) {
+            setMessages([]);
+            setMessagesTotal(0);
+            setMessagesPageMeta({ page: 1, totalPages: 0 });
+          } else {
+            setMessages(messagesData.items ?? []);
+            setMessagesTotal(messagesData.total ?? 0);
+            setMessagesPageMeta({
+              page: messagesData.page ?? 1,
+              totalPages: messagesData.total_pages ?? 0,
+            });
+            const eff = messagesData.page;
+            if (eff != null && eff !== requestedMsgPage) {
+              setSearchParams((prev) => {
+                const params = new URLSearchParams(prev);
+                params.set('msg_page', String(eff));
+                return params;
+              });
+            }
+          }
+        }
+
+        if (columnWidthsResponse.ok) {
+          const columnWidthsData = await columnWidthsResponse.json();
+          if (Object.keys(columnWidthsData).length > 0) {
+            setColumnWidths(columnWidthsData);
+          }
+        }
+      } catch (error) {
+        console.error('加载数据失败:', error);
+      } finally {
+        setLoading(false);
       }
-    } catch (error) {
-      console.error('加载数据失败:', error);
-    } finally {
-      setLoading(false);
-    }
-  }, [getAuthHeaders]);
+    },
+    [getAuthHeaders, searchParams, setSearchParams],
+  );
 
   useEffect(() => {
     // 检查用户是否是管理员
@@ -510,6 +601,12 @@ export default function Admin() {
       ...prev,
       [tab]: { column, value },
     }));
+    setSearchParams((prev) => {
+      const params = new URLSearchParams(prev);
+      params.set('conv_page', '1');
+      params.set('msg_page', '1');
+      return params;
+    });
     // 如果有筛选条件，自动展开
     if (column || value) {
       setFilterExpanded(true);
@@ -757,13 +854,13 @@ export default function Admin() {
           className={`tab-button ${activeTab === 'conversations' ? 'active' : ''}`}
           onClick={() => handleTabChange('conversations')}
         >
-          对话列表 ({conversations.length})
+          对话列表 ({conversationsTotal})
         </button>
         <button
           className={`tab-button ${activeTab === 'messages' ? 'active' : ''}`}
           onClick={() => handleTabChange('messages')}
         >
-          消息列表 ({messages.length})
+          消息列表 ({messagesTotal})
         </button>
         <button
           className={`tab-button ${activeTab === 'desktop' ? 'active' : ''}`}
@@ -1064,6 +1161,33 @@ export default function Admin() {
                     )}
                   </div>
                 </div>
+                <div className="admin-pagination">
+                  <span className="admin-pagination-info">
+                    {conversationsTotal === 0
+                      ? '暂无数据'
+                      : `第 ${conversationsPageMeta.page} / ${conversationsPageMeta.totalPages} 页，共 ${conversationsTotal} 条`}
+                  </span>
+                  <button
+                    type="button"
+                    className="admin-pagination-btn"
+                    disabled={conversationsPageMeta.page <= 1 || conversationsTotal === 0}
+                    onClick={() => adminSetConvPage(conversationsPageMeta.page - 1)}
+                  >
+                    上一页
+                  </button>
+                  <button
+                    type="button"
+                    className="admin-pagination-btn"
+                    disabled={
+                      conversationsTotal === 0 ||
+                      conversationsPageMeta.totalPages === 0 ||
+                      conversationsPageMeta.page >= conversationsPageMeta.totalPages
+                    }
+                    onClick={() => adminSetConvPage(conversationsPageMeta.page + 1)}
+                  >
+                    下一页
+                  </button>
+                </div>
               </div>
             )}
 
@@ -1363,6 +1487,33 @@ export default function Admin() {
                       ))
                     )}
                   </div>
+                </div>
+                <div className="admin-pagination">
+                  <span className="admin-pagination-info">
+                    {messagesTotal === 0
+                      ? '暂无数据'
+                      : `第 ${messagesPageMeta.page} / ${messagesPageMeta.totalPages} 页，共 ${messagesTotal} 条`}
+                  </span>
+                  <button
+                    type="button"
+                    className="admin-pagination-btn"
+                    disabled={messagesPageMeta.page <= 1 || messagesTotal === 0}
+                    onClick={() => adminSetMsgPage(messagesPageMeta.page - 1)}
+                  >
+                    上一页
+                  </button>
+                  <button
+                    type="button"
+                    className="admin-pagination-btn"
+                    disabled={
+                      messagesTotal === 0 ||
+                      messagesPageMeta.totalPages === 0 ||
+                      messagesPageMeta.page >= messagesPageMeta.totalPages
+                    }
+                    onClick={() => adminSetMsgPage(messagesPageMeta.page + 1)}
+                  >
+                    下一页
+                  </button>
                 </div>
               </div>
             )}
