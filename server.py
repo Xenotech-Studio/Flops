@@ -3407,6 +3407,33 @@ def _choose_executor_by_memory(
 # 见下方 startup 之后 register_desktop_update_routes 调用
 
 # -------------------- Admin APIs --------------------
+def _admin_paginated_response(items: List[Any], page: int, page_size: int) -> Dict[str, Any]:
+    """Slice a list for admin JSON; always returns a single page (never the full list as top-level array)."""
+    if page_size < 1:
+        page_size = 1
+    if page < 1:
+        page = 1
+    total = len(items)
+    if total == 0:
+        return {
+            "items": [],
+            "page": 1,
+            "page_size": page_size,
+            "total": 0,
+            "total_pages": 0,
+        }
+    total_pages = (total + page_size - 1) // page_size
+    effective_page = min(page, total_pages)
+    start = (effective_page - 1) * page_size
+    return {
+        "items": items[start : start + page_size],
+        "page": effective_page,
+        "page_size": page_size,
+        "total": total,
+        "total_pages": total_pages,
+    }
+
+
 @app.get("/api/admin/users")
 async def get_all_users(
     filter_column: str = None,
@@ -3443,9 +3470,11 @@ async def get_all_users(
 async def get_all_conversations(
     filter_column: str = None,
     filter_value: str = None,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1),
     user_id: str = Depends(get_current_user_id)
 ):
-    """管理员接口：获取所有用户的对话列表（仅限管理员），支持筛选"""
+    """管理员接口：分页获取对话摘要（仅限管理员），支持筛选。响应恒为分页对象，不会返回整表数组。"""
     # 检查用户是否是管理员
     key = f"user:{user_id}"
     if not redis_client_user.exists(key):
@@ -3479,7 +3508,7 @@ async def get_all_conversations(
     
     # 按更新时间倒序排序
     all_conversations.sort(key=lambda x: x["updated_at"], reverse=True)
-    return all_conversations
+    return _admin_paginated_response(all_conversations, page, page_size)
 
 @app.get("/api/admin/column-widths")
 async def get_column_widths(user_id: str = Depends(get_current_user_id)):
@@ -3521,9 +3550,11 @@ async def save_column_widths(column_widths: dict, user_id: str = Depends(get_cur
 async def get_all_messages(
     filter_column: str = None,
     filter_value: str = None,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(50, ge=1),
     user_id: str = Depends(get_current_user_id)
 ):
-    """管理员接口：获取所有消息列表（仅限管理员），支持筛选"""
+    """管理员接口：分页获取消息列表（仅限管理员），支持筛选。响应恒为分页对象，不会返回整表数组。"""
     # 检查用户是否是管理员
     key = f"user:{user_id}"
     if not redis_client_user.exists(key):
@@ -3564,8 +3595,7 @@ async def get_all_messages(
     
     # 按对话ID和索引排序
     all_messages.sort(key=lambda x: (x["conversation_id"], x["index"]))
-    return all_messages
-
+    return _admin_paginated_response(all_messages, page, page_size)
 
 
 @app.get("/api/user/layout-preferences")
