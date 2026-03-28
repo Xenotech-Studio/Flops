@@ -67,6 +67,11 @@ from tools.usage_metering import (
     stream_extra_kwargs_for_usage,
 )
 from tools.usage_aggregation import accumulate_user_usage_for_request, fetch_user_usage_summary
+from tools.conversation_context_compress import (
+    build_llm_messages_with_context_projection,
+    maybe_compress_and_update_conversation,
+    repair_stale_context_summary,
+)
 from tools.flowdoc.tools import (
     TOOL_DELETE_DOC,
     TOOL_GET_DOC_TREE,
@@ -4725,6 +4730,26 @@ async def chat_stream(
             f"逻辑 agent: {_bound_agent!r}, 绑定写回 Redis: {_bound_agent_persisted}"
         )
 
+        # 对话内上下文压缩（可选）：与逐条 messages 共存，仅影响下方 LLM 投影。在 config.py 设 FLOPS_CONTEXT_COMPRESS_ENABLED = True
+        main_model_for_compress = get_user_selected_model(user_id)
+        _cc_dirty = repair_stale_context_summary(conversation)
+        conversation, _cc_compressed = maybe_compress_and_update_conversation(
+            conversation,
+            main_model_id=main_model_for_compress,
+            redis_client=redis_client_user,
+            redis_key=key,
+            request_id=request_id,
+        )
+        if _cc_dirty and not _cc_compressed:
+            try:
+                redis_client_user.set(key, json.dumps(conversation))
+            except Exception as _cc_save_err:
+                logger.warning(
+                    f"[{request_id}] {get_time_offset(request_start_time)} "
+                    f"context_compress repair 写回 Redis 失败: {_cc_save_err}"
+                )
+        messages = conversation.get("messages", messages)
+
         # 准备发送给 LLM 的消息
         # 用户消息的 metadata（发送时间等）通过紧挨在其前的 system 消息传递，不写入用户 content，避免模型误判、前端误展示
         def _format_message_metadata(meta: dict) -> str:
@@ -4738,28 +4763,12 @@ async def chat_stream(
                     continue
                 parts.append(f"{k}={v}")
             return "; ".join(parts) if parts else ""
-    
-        llm_messages = []
-        for msg in messages:
-            if msg.get("role") == "user" and "metadata" in msg:
-                meta_str = _format_message_metadata(msg["metadata"])
-                if meta_str:
-                    llm_messages.append({
-                        "role": "system",
-                        "content": f"Message metadata (not user speech): {meta_str}",
-                    })
-                llm_messages.append({"role": msg["role"], "content": msg["content"]})
-            else:
-                # 其他消息（assistant, tool）直接使用原格式
-                llm_messages.append({"role": msg["role"], "content": msg["content"]})
-                # 如果有 tool_calls，也保留
-                if "tool_calls" in msg:
-                    llm_msg = llm_messages[-1]
-                    llm_msg["tool_calls"] = msg["tool_calls"]
-                # 如果有 tool_call_id，也保留（tool 消息）
-                if "tool_call_id" in msg:
-                    llm_msg = llm_messages[-1]
-                    llm_msg["tool_call_id"] = msg["tool_call_id"]
+
+        llm_messages = build_llm_messages_with_context_projection(
+            messages,
+            conversation,
+            format_metadata=_format_message_metadata,
+        )
         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 准备发送给LLM的消息数量: {len(llm_messages)}")
         # 本次用户发送/重新回答对应的单次 run id（与 chat_v2 的 v2_run 一致，并写入 usage_runs）
         chat_run_id = uuid.uuid4().hex

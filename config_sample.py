@@ -60,3 +60,13 @@ FLOPS_DEBUG_LLM_LOGS = False
 # 单次日志中允许写入的最大字符数（仅对超长字符串截断，避免文件过大）
 FLOPS_DEBUG_LLM_LOG_MAX_CHARS = 2_000_000
 
+# --------------------
+# 对话上下文压缩（与 Redis 逐条历史共存；仅影响发给 LLM 的上下文投影）
+# --------------------
+# 开启后，在对话足够长时会用辅助模型（与标题生成同源的 title 链路）生成摘要并写入会话；
+# UI 仍显示完整 messages，模型侧为「system 摘要 + 尾部逐条」。
+# FLOPS_CONTEXT_COMPRESS_ENABLED = True
+# FLOPS_CONTEXT_COMPRESS_KEEP_LAST = 8       # 尾部保留条数（canonical messages）
+# FLOPS_CONTEXT_COMPRESS_MIN_TOTAL = 20      # 至少多少条消息才考虑压缩
+# FLOPS_CONTEXT_COMPRESS_MIN_NEW = 10        # 相对上次覆盖终点至少新增多少条才触发新一轮压缩
+

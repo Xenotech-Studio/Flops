@@ -22,6 +22,7 @@ import {
   resolveLocalAssistantIndexFromRawUsageIndex,
 } from '../utils/messageTransform.js';
 import { mergeToolResultChunk } from '../utils/toolResultPatch.js';
+import { useComposerStackedLayout } from '../utils/useComposerStackedLayout.js';
 import ConversationList from '../components/ConversationList';
 import ConversationInfoModal from '../components/ConversationInfoModal';
 import AccountMenu from '../components/AccountMenu';
@@ -93,6 +94,10 @@ export default function Chat({ routeConversationId }) {
   conversationIdRef.current = conversationId;
   /** 用户主动发送/重答 的 chat_v2 fetch：切换对话时中止，避免旧流污染新会话 state */
   const outboundStreamAbortRef = useRef(null);
+  /** 刷新后恢复 chat_v2 订阅流的 AbortController，供「停止」与切会话共用 */
+  const resumeStreamAbortRef = useRef(null);
+  /** 用户点击「停止」：与路由切换中止区分，避免错误提示或错误收尾 */
+  const manualStopRef = useRef(false);
   /** 首页「发首条消息新建对话」 navigate 后，下一帧不要 setStreaming(false)，否则刚拉起的 outbound 流会被抹掉 */
   const skipOutboundStreamResetOnRouteRef = useRef(false);
   /**
@@ -130,6 +135,11 @@ export default function Chat({ routeConversationId }) {
   const [agentMenuOpen, setAgentMenuOpen] = useState(false);
   const agentMenuRef = useRef(null);
   const messagesEndRef = useRef(null);
+  const attachmentInputRef = useRef(null);
+  const composerTextareaRef = useRef(null);
+  const composerStacked = useComposerStackedLayout(input, composerTextareaRef);
+  /** 待发送附件（与 FlopsDesktop 一致，发送时经 /api/file_to_url 上传后并入 message） */
+  const [pendingAttachments, setPendingAttachments] = useState([]);
 
   const setToolCardMode = useCallback((k, m) => {
     setToolCardViewMode((prev) => {
@@ -472,6 +482,7 @@ export default function Chat({ routeConversationId }) {
 
     const effectConvId = conversationId;
     const ac = new AbortController();
+    resumeStreamAbortRef.current = ac;
     let cancelled = false;
     const isRestoreActive = () => conversationIdRef.current === effectConvId && !cancelled;
 
@@ -703,6 +714,24 @@ export default function Chat({ routeConversationId }) {
                     return next;
                   });
                 }
+              } else if (data.type === 'cancelled') {
+                if (!isRestoreActive()) return;
+                streamCompleted = true;
+                setCurrentAssistantBlocks([]);
+                setStreaming(false);
+                setStreamingFromResume(false);
+                setThinkingStatus('');
+                setLoading(false);
+                const reloadResponse = await fetch(`${API_BASE}/conversations/${effectConvId}`, {
+                  headers: getAuthHeaders(),
+                });
+                if (reloadResponse.ok && conversationIdRef.current === effectConvId) {
+                  const updatedConv = await reloadResponse.json();
+                  setConversation(updatedConv);
+                  setMessages(rawMessagesToLocal(updatedConv.messages || []));
+                  window.dispatchEvent(new Event('conversation-updated'));
+                }
+                return;
               } else if (data.done) {
                 if (!isRestoreActive()) return;
                 streamCompleted = true;
@@ -793,6 +822,7 @@ export default function Chat({ routeConversationId }) {
 
     return () => {
       cancelled = true;
+      resumeStreamAbortRef.current = null;
       ac.abort();
       setStreaming(false);
       setStreamingFromResume(false);
@@ -826,14 +856,130 @@ export default function Chat({ routeConversationId }) {
     streamingFromResume,
   ]);
 
-  const sendMessage = async () => {
-    if (!input.trim() || loading || streaming) return;
+  const postCancelConversation = useCallback(
+    async (cid) => {
+      if (!cid) return;
+      try {
+        const res = await fetch(`${API_BASE}/conversations/${cid}/cancel`, {
+          method: 'POST',
+          headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+          body: JSON.stringify({}),
+        });
+        if (!res.ok) await res.json().catch(() => ({}));
+      } catch {
+        /* ignore */
+      }
+    },
+    [getAuthHeaders],
+  );
 
-    const userMessage = input.trim();
-    setInput('');
+  const handleStopCurrentRun = useCallback(async () => {
+    if (!loading && !streaming) return;
+    const cid = conversationIdRef.current;
+    manualStopRef.current = true;
+
+    const snapshotBlocks = [...currentAssistantBlocks];
+    const snapshotText = snapshotBlocks
+      .filter((b) => b.type === 'text')
+      .map((b) => b.content)
+      .join('');
+
+    if (snapshotBlocks.length > 0 || (snapshotText && snapshotText.trim())) {
+      const stoppedPrefix = '[已停止]\n';
+      const text = (snapshotText || '').trim();
+      flushSync(() => {
+        setMessages((prev) => [
+          ...prev,
+          {
+            role: 'assistant',
+            content: text ? `${stoppedPrefix}${text}` : '[已停止]',
+            blocks: [{ type: 'text', content: stoppedPrefix }, ...mergeDocumentBlocks(snapshotBlocks)],
+          },
+        ]);
+      });
+    }
+
+    outboundStreamAbortRef.current?.abort();
+    resumeStreamAbortRef.current?.abort();
+
+    if (cid) {
+      await postCancelConversation(cid);
+    }
+
+    setLoading(false);
+    setStreaming(false);
+    setStreamingFromResume(false);
+    setCurrentAssistantBlocks([]);
+    setThinkingStatus('');
+    manualStopRef.current = false;
+    window.dispatchEvent(new Event('conversation-updated'));
+  }, [loading, streaming, currentAssistantBlocks, postCancelConversation]);
+
+  const handlePickAttachments = useCallback(() => {
+    attachmentInputRef.current?.click();
+  }, []);
+
+  const handleAttachmentSelected = useCallback((event) => {
+    const files = Array.from(event.target.files || []);
+    if (files.length) setPendingAttachments((prev) => [...prev, ...files]);
+    event.target.value = '';
+  }, []);
+
+  const handleRemoveAttachment = useCallback((indexToRemove) => {
+    setPendingAttachments((prev) => prev.filter((_, i) => i !== indexToRemove));
+  }, []);
+
+  /** @param {File[]} files */
+  const uploadFilesForChat = useCallback(
+    async (files) => {
+      const auth = getAuthHeaders();
+      const headers = {};
+      if (auth.Authorization) headers.Authorization = auth.Authorization;
+      const out = [];
+      for (const file of files) {
+        const fd = new FormData();
+        fd.append('file', file);
+        fd.append('folder', '');
+        const res = await fetch(`${API_BASE}/file_to_url`, {
+          method: 'POST',
+          headers,
+          body: fd,
+        });
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({}));
+          throw new Error(err.detail || `上传失败: ${res.status}`);
+        }
+        const data = await res.json();
+        if (!data.url) throw new Error('上传未返回 URL');
+        out.push({ name: file.name, url: data.url });
+      }
+      return out;
+    },
+    [getAuthHeaders],
+  );
+
+  const sendMessage = async () => {
+    const textPart = input.trim();
+    const filesSnapshot = [...pendingAttachments];
+    if ((!textPart && filesSnapshot.length === 0) || loading || streaming) return;
+
     setLoading(true);
     setCurrentAssistantBlocks([]);
     setThinkingStatus('');
+
+    let userMessage = textPart;
+    try {
+      if (filesSnapshot.length > 0) {
+        const uploaded = await uploadFilesForChat(filesSnapshot);
+        const lines = uploaded.map((x) => `- ${x.name}: ${x.url}`).join('\n');
+        userMessage = (userMessage || '请结合下列附件回复。') + `\n\n[附件]\n${lines}`;
+      }
+    } catch (err) {
+      console.error('附件上传失败:', err);
+      setLoading(false);
+      alert(err?.message || '附件上传失败');
+      return;
+    }
 
     let currentConversationId = conversationId;
 
@@ -863,6 +1009,9 @@ export default function Chat({ routeConversationId }) {
         return;
       }
     }
+
+    setInput('');
+    setPendingAttachments([]);
 
     outboundStreamAbortRef.current?.abort();
     const streamAc = new AbortController();
@@ -1100,6 +1249,25 @@ export default function Chat({ routeConversationId }) {
                     return next;
                   });
                 }
+              } else if (data.type === 'cancelled') {
+                if (!streamAlive()) return;
+                streamCompleted = true;
+                setCurrentAssistantBlocks([]);
+                setStreaming(false);
+                setStreamingFromResume(false);
+                setThinkingStatus('');
+                setLoading(false);
+                const reloadResponse = await fetch(`${API_BASE}/conversations/${streamConvId}`, {
+                  headers: getAuthHeaders(),
+                  signal: streamAc.signal,
+                });
+                if (reloadResponse.ok && conversationIdRef.current === streamConvId) {
+                  const updatedConv = await reloadResponse.json();
+                  setConversation(updatedConv);
+                  setMessages(rawMessagesToLocal(updatedConv.messages || []));
+                  window.dispatchEvent(new Event('conversation-updated'));
+                }
+                return;
               } else if (data.done) {
                 if (!streamAlive()) return;
                 streamCompleted = true;
@@ -1185,6 +1353,8 @@ export default function Chat({ routeConversationId }) {
   const handleKeyPress = (e) => {
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
+      if (loading || streaming) return;
+      if (!input.trim() && pendingAttachments.length === 0) return;
       sendMessage();
     }
   };
@@ -1429,6 +1599,25 @@ export default function Chat({ routeConversationId }) {
                         return next;
                       });
                     }
+                  } else if (data.type === 'cancelled') {
+                    if (!streamAlive()) return;
+                    streamCompleted = true;
+                    setCurrentAssistantBlocks([]);
+                    setStreaming(false);
+                    setStreamingFromResume(false);
+                    setThinkingStatus('');
+                    setLoading(false);
+                    const reloadResponse = await fetch(`${API_BASE}/conversations/${streamConvId}`, {
+                      headers: getAuthHeaders(),
+                      signal: streamAc.signal,
+                    });
+                    if (reloadResponse.ok && conversationIdRef.current === streamConvId) {
+                      const updatedConv = await reloadResponse.json();
+                      setConversation(updatedConv);
+                      setMessages(rawMessagesToLocal(updatedConv.messages || []));
+                      window.dispatchEvent(new Event('conversation-updated'));
+                    }
+                    return;
                   } else if (data.done) {
                     if (!streamAlive()) return;
                     streamCompleted = true;
@@ -1796,23 +1985,69 @@ export default function Chat({ routeConversationId }) {
         </div>
         <div className="chat-composer-wrap">
           <div className="chat-input-container">
-            <textarea
-              className="chat-input"
-              value={input}
-              onChange={(e) => setInput(e.target.value)}
-              onKeyPress={handleKeyPress}
-              placeholder="输入消息..."
-              disabled={loading || streaming || conversationFetchLoading}
-              rows={1}
-              style={{ resize: 'none' }}
-            />
-            <button
-              className="send-button"
-              onClick={sendMessage}
-              disabled={!input.trim() || loading || streaming || conversationFetchLoading}
-            >
-              {loading || streaming ? '发送中...' : '发送'}
-            </button>
+            {pendingAttachments.length > 0 ? (
+              <div className="attachment-row">
+                {pendingAttachments.map((file, index) => (
+                  <span key={`${file.name}-${index}`} className="attachment-chip">
+                    {file.name}
+                    <button
+                      type="button"
+                      onClick={() => handleRemoveAttachment(index)}
+                      className="attachment-chip-remove"
+                      aria-label={`移除 ${file.name}`}
+                      disabled={loading || streaming}
+                    >
+                      ×
+                    </button>
+                  </span>
+                ))}
+              </div>
+            ) : null}
+            <div className={`composer-pill${composerStacked ? ' composer-pill--stacked' : ''}`}>
+              <input
+                ref={attachmentInputRef}
+                type="file"
+                multiple
+                className="hidden-file-input"
+                onChange={handleAttachmentSelected}
+              />
+              <button
+                type="button"
+                onClick={handlePickAttachments}
+                className="attach-button"
+                aria-label="添加附件"
+                disabled={loading || streaming || conversationFetchLoading}
+              >
+                <svg viewBox="0 0 24 24" fill="none" className="attach-icon" aria-hidden="true">
+                  <path d="M12 5V19" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+                  <path d="M5 12H19" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+                </svg>
+              </button>
+              <textarea
+                ref={composerTextareaRef}
+                className="composer-field"
+                value={input}
+                onChange={(e) => setInput(e.target.value)}
+                onKeyPress={handleKeyPress}
+                placeholder="输入消息..."
+                disabled={loading || streaming || conversationFetchLoading}
+                rows={1}
+                autoComplete="off"
+              />
+              <button
+                type="button"
+                className={`send-button${loading || streaming ? ' is-stop' : ''}`}
+                onClick={loading || streaming ? handleStopCurrentRun : sendMessage}
+                disabled={
+                  loading || streaming
+                    ? false
+                    : ((!input.trim() && pendingAttachments.length === 0) || conversationFetchLoading)
+                }
+                aria-label={loading || streaming ? '停止' : '发送'}
+              >
+                {loading || streaming ? '■' : '↑'}
+              </button>
+            </div>
           </div>
           {(modelOptions.length > 0 || token) && (
             <div className="chat-composer-model-agent-row">
