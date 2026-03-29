@@ -4,7 +4,7 @@ import { useAuthContext } from '../userSystem/app/index.js';
 import { ToolBlockRenderer, ReadPagesNiceResult } from '../flops-chat-ui';
 import '../flops-chat-ui/chat-ui.css';
 import './ToolTest.css';
-import { mergeToolResultChunk } from '../utils/toolResultPatch.js';
+import { mergeToolResultChunk } from '../flops-chat-ui/utils/toolResultPatch.js';
 const API_BASE = '/api';
 const STORAGE_KEY = 'flops_tool_test_params';
 const DEFAULT_TREE_WIDTH = 260;
