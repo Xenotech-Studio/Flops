@@ -1,8 +1,9 @@
-import { useState, useEffect, useLayoutEffect, useRef, useMemo, useCallback } from 'react';
+import { useState, useEffect, useLayoutEffect, useRef, useMemo, useCallback, Fragment } from 'react';
 import {
   formatUsageTiny,
   formatConversationUsageHeaderLine,
   formatUsageHoverDetail,
+  getConversationContextCompressMessagePercent,
 } from '../utils/formatUsage.js';
 import { flushSync } from 'react-dom';
 import { useParams, useNavigate } from 'react-router-dom';
@@ -14,12 +15,15 @@ import {
   ToolBlockRenderer,
   UsageHoverTooltip,
   USAGE_HINT_INLINE_ELLIPSIS_CLASS,
+  ContextCompressDivider,
+  resolveContextCompressDividerPlacement,
 } from '../flops-chat-ui';
 import '../flops-chat-ui/chat-ui.css';
 import {
   rawMessagesToLocal,
   mapRawMessageIndexToLocalAssistantIndex,
   resolveLocalAssistantIndexFromRawUsageIndex,
+  rawCoversExclusiveEndToVisualPlacement,
 } from '../utils/messageTransform.js';
 import { mergeToolResultChunk } from '../flops-chat-ui/utils/toolResultPatch.js';
 import { useComposerStackedLayout } from '../utils/useComposerStackedLayout.js';
@@ -79,6 +83,20 @@ function scrollThreadIfNearBottom(messagesEndRef, behavior) {
   const threshold = 100;
   const isNearBottom = list.scrollHeight - list.scrollTop - list.clientHeight < threshold;
   if (isNearBottom) list.scrollTo({ top: list.scrollHeight, behavior });
+}
+
+/** 将 `[data-flops-context-compress-anchor]` 滚到对话区垂直方向大致居中 */
+function scrollChatToContextCompressCentered(messagesEndRef) {
+  const container = messagesEndRef.current?.parentElement;
+  if (!container) return;
+  const anchor = container.querySelector("[data-flops-context-compress-anchor]");
+  if (!anchor) return;
+  const cr = container.getBoundingClientRect();
+  const er = anchor.getBoundingClientRect();
+  const anchorTopInContent = container.scrollTop + (er.top - cr.top);
+  const target = anchorTopInContent - container.clientHeight / 2 + er.height / 2;
+  const maxScroll = Math.max(0, container.scrollHeight - container.clientHeight);
+  container.scrollTo({ top: Math.min(maxScroll, Math.max(0, target)), behavior: "smooth" });
 }
 
 export default function Chat({ routeConversationId }) {
@@ -1742,6 +1760,189 @@ export default function Chat({ routeConversationId }) {
     return m;
   }, [conversation?.usage_runs, conversation?.messages]);
 
+  /** Web 试点：在摘要覆盖边界插入非消息 UI（依赖 GET 会话中的 context_summaries / active） */
+  /** 按原始消息条数计的上下文压缩比例，展示在最后一条助手气泡的用量旁 */
+  const contextCompressMessagePercent = useMemo(
+    () => getConversationContextCompressMessagePercent(conversation),
+    [
+      conversation,
+      conversation?.active_context_summary_id,
+      conversation?.context_summaries,
+      conversation?.messages,
+    ],
+  );
+
+  const lastAssistantMessageIndex = useMemo(() => {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (messages[i]?.role === 'assistant') return i;
+    }
+    return -1;
+  }, [messages]);
+
+  const contextCompressScrollToAnchorTitle = '滚动到「摘要」位置（尽量居中）';
+
+  const scrollToContextCompressAnchor = useCallback(() => {
+    scrollChatToContextCompressCentered(messagesEndRef);
+  }, []);
+
+  const contextCompressPlacement = useMemo(
+    () =>
+      resolveContextCompressDividerPlacement({
+        messageCount: messages.length,
+        rawMessages: conversation?.messages,
+        contextSummaries: conversation?.context_summaries,
+        activeContextSummaryId: conversation?.active_context_summary_id,
+      }),
+    [
+      messages.length,
+      conversation?.messages,
+      conversation?.context_summaries,
+      conversation?.active_context_summary_id,
+    ],
+  );
+
+  const contextCompressLogRef = useRef({ key: null });
+  useEffect(() => {
+    function messagePreview(m) {
+      if (!m) return '(无)';
+      const role = m.role ?? '?';
+      if (typeof m.content === 'string' && m.content.trim()) {
+        const t = m.content.trim();
+        return `[${role}] ${t.length > 300 ? `${t.slice(0, 300)}…` : t}`;
+      }
+      if (Array.isArray(m.blocks) && m.blocks.length > 0) {
+        const parts = m.blocks.slice(0, 4).map((b) => {
+          if (b.type === 'text' && typeof b.content === 'string') {
+            const s = b.content;
+            return `text:${s.length > 120 ? `${s.slice(0, 120)}…` : s}`;
+          }
+          if (b.type === 'tool') return `tool:${b.tool_name || '?'}`;
+          return String(b.type);
+        });
+        return `[${role}] blocks×${m.blocks.length}: ${parts.join(' | ')}`;
+      }
+      return `[${role}] (无文本/仅结构)`;
+    }
+
+    if (!contextCompressPlacement) {
+      contextCompressLogRef.current = { key: null };
+      return;
+    }
+    const pl = contextCompressPlacement;
+    const logKey =
+      pl.kind === 'beforeIndex'
+        ? `before:${pl.insertBeforeIndex}:${pl.coversExclusiveEndRaw ?? '?'}:${pl.visibleCount}:${pl.fullCount}`
+        : pl.kind === 'insideAssistantBlocks'
+          ? `inA:${pl.assistantMessageIndex}:${pl.insertBeforeBlockIndex}:${pl.coversExclusiveEndRaw}:${pl.visibleCount}`
+          : `after:${pl.coversExclusiveEnd}:${pl.localInsertBeforeIndex}:${pl.visibleCount}:${pl.fullCount}`;
+    if (contextCompressLogRef.current.key === logKey) return;
+    contextCompressLogRef.current = { key: logKey };
+
+    if (pl.kind === 'beforeIndex') {
+      const localE = pl.insertBeforeIndex;
+      const rawE = pl.coversExclusiveEndRaw;
+      const lastInCompressed = localE > 0 ? messages[localE - 1] : null;
+      const firstInVerbatim = localE < messages.length ? messages[localE] : null;
+      console.log(
+        '[context-compress] 压缩区最后一条（合并列表下标 %d）内容预览:',
+        localE - 1,
+        messagePreview(lastInCompressed),
+      );
+      console.log(
+        '[context-compress] 逐字区最早一条（合并列表下标 %d；服务端原始下标 %s）内容预览:',
+        localE,
+        rawE != null ? String(rawE) : '?',
+        messagePreview(firstInVerbatim),
+      );
+      console.log('[context-compress] 灰色分隔线插在这两条之间；完整对象:', {
+        服务端原始逐字起点下标: rawE,
+        合并列表插入下标: localE,
+        压缩区最后一条: lastInCompressed,
+        逐字区最早一条: firstInVerbatim,
+      });
+    } else if (pl.kind === 'insideAssistantBlocks') {
+      const aidx = pl.assistantMessageIndex;
+      const bib = pl.insertBeforeBlockIndex;
+      const rawE = pl.coversExclusiveEndRaw;
+      const am = messages[aidx];
+      const nBlocks = Array.isArray(am?.blocks) ? am.blocks.length : 0;
+      const ib = Math.min(bib, nBlocks);
+      console.log(
+        '[context-compress] 分界在助手气泡内：合并消息下标 %d，插在合并后第 %d 个 block 前（原始下标 %s；当前该气泡共 %d 个 block）。',
+        aidx,
+        ib,
+        rawE != null ? String(rawE) : '?',
+        nBlocks,
+      );
+      console.log('[context-compress] 该助手气泡预览:', messagePreview(am));
+    } else {
+      const rawE = pl.coversExclusiveEnd;
+      const localB = pl.localInsertBeforeIndex;
+      const n = messages.length;
+      console.log(
+        '[context-compress] 列表截断：逐字起点在合并列表中下标 %d ≥ 当前界面条数 %d（服务端原始下标 %d；原始条数 %d；合并后全量气泡 %d）。分隔线暂贴在列表末尾。',
+        localB,
+        pl.visibleCount,
+        rawE,
+        pl.fullCount,
+        pl.fullLocalBubbleCount,
+      );
+      console.log(
+        '[context-compress] 界面所见「最后一条」（合并下标 %d）内容预览:',
+        n - 1,
+        messagePreview(n > 0 ? messages[n - 1] : null),
+      );
+      console.log(
+        '[context-compress] 逐字区最早一条尚未出现在当前列表中；在全量会话里从原始下标 %d（合并列表下标 %d）起为逐字区。',
+        rawE,
+        localB,
+      );
+    }
+  }, [contextCompressPlacement, messages]);
+
+  useEffect(() => {
+    const aidRaw = conversation?.active_context_summary_id;
+    const aid = typeof aidRaw === 'string' ? aidRaw.trim() : '';
+    const sums = conversation?.context_summaries;
+    const hasMeta = Boolean(aid) || (Array.isArray(sums) && sums.length > 0);
+    if (!hasMeta) return;
+    if (contextCompressPlacement) return;
+
+    const nVis = messages.length;
+    const rawArr = Array.isArray(conversation?.messages) ? conversation.messages : [];
+    const nFullRaw = rawArr.length;
+    const active = Array.isArray(sums) ? sums.find((s) => s && s.id === aid) : null;
+    const e = active?.covers_exclusive_end;
+
+    let reason = '未知';
+    if (!aid) reason = '无 active_context_summary_id';
+    else if (!active) reason = 'active id 在 context_summaries 中无匹配项';
+    else if (typeof e !== 'number' || !Number.isFinite(e)) reason = 'covers_exclusive_end 非法';
+    else if (e <= 0) reason = 'e<=0，无已摘要前缀';
+    else if (e >= nFullRaw) reason = 'e>=全量原始条数（整段已摘要或无逐字尾）';
+    else if (nFullRaw === 0) reason = '会话无原始 messages';
+    else if (rawCoversExclusiveEndToVisualPlacement(rawArr, e) === null)
+      reason = 'covers_exclusive_end 无法映射到界面位置（例如落在未展示的 system 行等）';
+
+    console.warn('[context-compress] 有压缩元数据但未展示分隔线', {
+      原因: reason,
+      active_context_summary_id: aid || null,
+      context_summaries_length: Array.isArray(sums) ? sums.length : 0,
+      covers_exclusive_end: e,
+      界面合并消息条数: nVis,
+      会话全量原始条数: nFullRaw,
+      active_chat_v2_run_id: conversation?.active_chat_v2_run_id ?? null,
+    });
+  }, [
+    conversation,
+    conversation?.active_context_summary_id,
+    conversation?.context_summaries,
+    conversation?.messages,
+    conversation?.active_chat_v2_run_id,
+    messages.length,
+    contextCompressPlacement,
+  ]);
+
   const renderBlock = (
     block,
     blockIdx,
@@ -1750,6 +1951,9 @@ export default function Chat({ routeConversationId }) {
     regenOpts = null,
     usageHint = null,
     usageHoverTitle = null,
+    compressHint = null,
+    onCompressClick = null,
+    compressAriaLabel = null,
   ) => {
     if (block.type === 'text') {
       return (
@@ -1762,6 +1966,13 @@ export default function Chat({ routeConversationId }) {
             regenerateDisabled={regenOpts?.disabled}
             usageHint={usageHint || undefined}
             usageHoverTitle={usageHoverTitle || undefined}
+            compressHint={compressHint || undefined}
+            onCompressClick={typeof onCompressClick === 'function' ? onCompressClick : undefined}
+            compressAriaLabel={
+              typeof compressAriaLabel === 'string' && compressAriaLabel.trim()
+                ? compressAriaLabel.trim()
+                : undefined
+            }
           />
         </div>
       );
@@ -1870,12 +2081,21 @@ export default function Chat({ routeConversationId }) {
             messages.map((msg, idx) => {
             if (msg.role === 'user') {
               return (
-                <div key={`user-${idx}`} className="user-bubble-wrap">
-                  {msg.metadata?.timestamp && (
-                    <div className="user-message-time">{formatMessageTime(msg.metadata.timestamp)}</div>
-                  )}
-                  <div className="bubble user-bubble">{msg.content}</div>
-                </div>
+                <Fragment key={`user-${idx}`}>
+                  {contextCompressPlacement?.kind === 'beforeIndex' &&
+                  idx === contextCompressPlacement.insertBeforeIndex ? (
+                    <ContextCompressDivider
+                      activeSummary={contextCompressPlacement.activeSummary}
+                      rawMessages={conversation?.messages}
+                    />
+                  ) : null}
+                  <div className="user-bubble-wrap">
+                    {msg.metadata?.timestamp && (
+                      <div className="user-message-time">{formatMessageTime(msg.metadata.timestamp)}</div>
+                    )}
+                    <div className="bubble user-bubble">{msg.content}</div>
+                  </div>
+                </Fragment>
               );
             }
             if (msg.role === 'assistant') {
@@ -1889,11 +2109,20 @@ export default function Chat({ routeConversationId }) {
                   if (b.type === 'text') lastTextBlockIdx = i;
                 });
               }
-              const segmentUsageHint =
+              const showCompressOnThisAssistant =
+                showTokenUsageInChat &&
+                conversationId &&
+                contextCompressMessagePercent != null &&
+                idx === lastAssistantMessageIndex &&
+                !streaming;
+              const compressUsagePart = showCompressOnThisAssistant
+                ? `${contextCompressMessagePercent}%已压缩`
+                : '';
+              const segmentTiny =
                 showTokenUsageInChat && usageByAssistantIdx[idx]
                   ? formatUsageTiny(usageByAssistantIdx[idx], { currencyMode: usageCurrencyDisplay })
-                  : undefined;
-              const segmentUsageHover =
+                  : '';
+              const segmentUsageHoverBase =
                 showTokenUsageInChat && usageByAssistantIdx[idx]
                   ? formatUsageHoverDetail(usageByAssistantIdx[idx], {
                       currencyMode: usageCurrencyDisplay,
@@ -1901,12 +2130,21 @@ export default function Chat({ routeConversationId }) {
                       selectedModelId: modelConfigSnapshot.selected_model,
                       scope: 'segment',
                     })
-                  : undefined;
+                  : '';
+              const ccPl = contextCompressPlacement;
+              const ccInside =
+                ccPl?.kind === 'insideAssistantBlocks' && ccPl.assistantMessageIndex === idx;
+              const ccBlockInsert =
+                ccInside && Array.isArray(msg.blocks) && msg.blocks.length > 0
+                  ? Math.min(ccPl.insertBeforeBlockIndex, msg.blocks.length)
+                  : -1;
+
               return (
-                <div key={`assistant-${idx}`} className="assistant-bubble-wrap">
-                  <div className="bubble assistant-bubble">
-                    <span className="bubble-role">{assistantBubbleName}</span>
-                    {msg.blocks && msg.blocks.length > 0 ? (
+                <Fragment key={`assistant-${idx}`}>
+                  <div className="assistant-bubble-wrap">
+                    <div className="bubble assistant-bubble">
+                      <span className="bubble-role">{assistantBubbleName}</span>
+                      {msg.blocks && msg.blocks.length > 0 ? (
                       <>
                         <div className="tool-cards-wrap">
                           {msg.blocks.map((block, blockIdx) => {
@@ -1919,42 +2157,118 @@ export default function Chat({ routeConversationId }) {
                                     showRegenerateButton: canRegenerate,
                                   }
                                 : null;
-                            const hintForBlock =
-                              block.type === 'text' && blockIdx === lastTextBlockIdx ? segmentUsageHint : undefined;
-                            const hoverForBlock =
-                              block.type === 'text' && blockIdx === lastTextBlockIdx ? segmentUsageHover : undefined;
-                            return renderBlock(block, blockIdx, `msg-${idx}`, false, regenOpts, hintForBlock, hoverForBlock);
+                            const usageHintForBlock =
+                              block.type === 'text' && blockIdx === lastTextBlockIdx
+                                ? segmentTiny || undefined
+                                : undefined;
+                            const usageHoverForBlock =
+                              block.type === 'text' && blockIdx === lastTextBlockIdx
+                                ? segmentUsageHoverBase || undefined
+                                : undefined;
+                            const compressHintForBlock =
+                              block.type === 'text' && blockIdx === lastTextBlockIdx && showCompressOnThisAssistant
+                                ? compressUsagePart || undefined
+                                : undefined;
+                            return (
+                              <Fragment key={`msg-${idx}-blkwrap-${blockIdx}`}>
+                                {ccInside && ccBlockInsert === blockIdx && blockIdx < msg.blocks.length ? (
+                                  <ContextCompressDivider
+                                    activeSummary={ccPl.activeSummary}
+                                    rawMessages={conversation?.messages}
+                                  />
+                                ) : null}
+                                {renderBlock(
+                                  block,
+                                  blockIdx,
+                                  `msg-${idx}`,
+                                  false,
+                                  regenOpts,
+                                  usageHintForBlock,
+                                  usageHoverForBlock,
+                                  compressHintForBlock,
+                                  showCompressOnThisAssistant && blockIdx === lastTextBlockIdx
+                                    ? scrollToContextCompressAnchor
+                                    : null,
+                                  showCompressOnThisAssistant && blockIdx === lastTextBlockIdx
+                                    ? contextCompressScrollToAnchorTitle
+                                    : null,
+                                )}
+                              </Fragment>
+                            );
                           })}
+                          {ccInside && ccBlockInsert >= msg.blocks.length ? (
+                            <ContextCompressDivider
+                              activeSummary={ccPl.activeSummary}
+                              rawMessages={conversation?.messages}
+                            />
+                          ) : null}
                         </div>
-                        {showTokenUsageInChat && usageByAssistantIdx[idx] && lastTextBlockIdx < 0 ? (
+                        {showTokenUsageInChat &&
+                        (segmentTiny || compressUsagePart) &&
+                        lastTextBlockIdx < 0 ? (
                           <div className="assistant-text-block assistant-usage-toolbar-only">
                             <MarkdownContent
                               text=""
-                              usageHint={segmentUsageHint}
-                              usageHoverTitle={segmentUsageHover}
+                              usageHint={segmentTiny || undefined}
+                              usageHoverTitle={segmentUsageHoverBase || undefined}
+                              compressHint={compressUsagePart || undefined}
+                              onCompressClick={
+                                showCompressOnThisAssistant ? scrollToContextCompressAnchor : undefined
+                              }
+                              compressAriaLabel={
+                                showCompressOnThisAssistant
+                                  ? contextCompressScrollToAnchorTitle
+                                  : undefined
+                              }
                             />
                           </div>
                         ) : null}
                       </>
                     ) : (
-                      <div className="assistant-text-block">
-                        <MarkdownContent
-                          text={msg.content || ''}
-                          showCopyButton
-                          showRegenerateButton={canRegenerate}
-                          onRegenerate={onRegenerateForThis}
-                          regenerateDisabled={regenDisabled}
-                          usageHint={segmentUsageHint}
-                          usageHoverTitle={segmentUsageHover}
-                        />
-                      </div>
+                      <>
+                        {ccInside && ccPl.insertBeforeBlockIndex <= 0 ? (
+                          <ContextCompressDivider
+                            activeSummary={ccPl.activeSummary}
+                            rawMessages={conversation?.messages}
+                          />
+                        ) : null}
+                        <div className="assistant-text-block">
+                          <MarkdownContent
+                            text={msg.content || ''}
+                            showCopyButton
+                            showRegenerateButton={canRegenerate}
+                            onRegenerate={onRegenerateForThis}
+                            regenerateDisabled={regenDisabled}
+                            usageHint={segmentTiny || undefined}
+                            usageHoverTitle={segmentUsageHoverBase || undefined}
+                            compressHint={compressUsagePart || undefined}
+                            onCompressClick={
+                              showCompressOnThisAssistant ? scrollToContextCompressAnchor : undefined
+                            }
+                            compressAriaLabel={
+                              showCompressOnThisAssistant
+                                ? contextCompressScrollToAnchorTitle
+                                : undefined
+                            }
+                          />
+                        </div>
+                      </>
                     )}
+                    </div>
                   </div>
-                </div>
+                </Fragment>
               );
             }
             return null;
           })}
+          {!conversationFetchLoading &&
+            contextCompressPlacement?.kind === 'afterLastVisible' &&
+            messages.length > 0 ? (
+              <ContextCompressDivider
+                activeSummary={contextCompressPlacement.activeSummary}
+                rawMessages={conversation?.messages}
+              />
+            ) : null}
           {!conversationFetchLoading &&
             messages.length > 0 &&
             (() => {
@@ -1985,32 +2299,75 @@ export default function Chat({ routeConversationId }) {
                 </div>
               );
             })()}
-          {!conversationFetchLoading && streaming ? (
-            <div className="assistant-bubble-wrap">
-              <div className="bubble assistant-bubble">
-                <span className="bubble-role">
-                  {assistantBubbleName} ({streamStatusLabel})
-                </span>
-                {streamBlocks.length > 0 ? (
-                  <div className="tool-cards-wrap">
-                    {streamBlocks.map((block, blockIdx) => renderBlock(block, blockIdx, 'stream', true))}
-                  </div>
-                ) : (
-                  <div className="assistant-text-block">
-                    <MarkdownContent
-                      text={
-                        currentAssistantBlocks
-                          .filter((b) => b.type === 'text')
-                          .map((b) => b.content)
-                          .join('')
-                          .trim() || (streamingFromResume ? 'Resuming…' : 'Thinking…')
-                      }
-                    />
-                  </div>
-                )}
+          {!conversationFetchLoading && streaming ? (() => {
+            let streamLastTextIdx = -1;
+            for (let i = 0; i < streamBlocks.length; i++) {
+              if (streamBlocks[i]?.type === 'text') streamLastTextIdx = i;
+            }
+            const compressOnStream =
+              showTokenUsageInChat &&
+              conversationId &&
+              contextCompressMessagePercent != null;
+            const streamCompressHint = compressOnStream
+              ? `${contextCompressMessagePercent}%已压缩`
+              : undefined;
+            return (
+              <div className="assistant-bubble-wrap">
+                <div className="bubble assistant-bubble">
+                  <span className="bubble-role">
+                    {assistantBubbleName} ({streamStatusLabel})
+                  </span>
+                  {streamBlocks.length > 0 ? (
+                    <div className="tool-cards-wrap">
+                      {streamBlocks.map((block, blockIdx) =>
+                        renderBlock(
+                          block,
+                          blockIdx,
+                          'stream',
+                          true,
+                          null,
+                          undefined,
+                          undefined,
+                          block.type === 'text' && blockIdx === streamLastTextIdx
+                            ? streamCompressHint
+                            : undefined,
+                          compressOnStream &&
+                            block.type === 'text' &&
+                            blockIdx === streamLastTextIdx
+                            ? scrollToContextCompressAnchor
+                            : null,
+                          compressOnStream &&
+                            block.type === 'text' &&
+                            blockIdx === streamLastTextIdx
+                            ? contextCompressScrollToAnchorTitle
+                            : null,
+                        ),
+                      )}
+                    </div>
+                  ) : (
+                    <div className="assistant-text-block">
+                      <MarkdownContent
+                        text={
+                          currentAssistantBlocks
+                            .filter((b) => b.type === 'text')
+                            .map((b) => b.content)
+                            .join('')
+                            .trim() || (streamingFromResume ? 'Resuming…' : 'Thinking…')
+                        }
+                        compressHint={streamCompressHint}
+                        onCompressClick={
+                          compressOnStream ? scrollToContextCompressAnchor : undefined
+                        }
+                        compressAriaLabel={
+                          compressOnStream ? contextCompressScrollToAnchorTitle : undefined
+                        }
+                      />
+                    </div>
+                  )}
+                </div>
               </div>
-            </div>
-          ) : null}
+            );
+          })() : null}
           <div ref={messagesEndRef} />
         </div>
         <div className="chat-composer-wrap">
