@@ -729,6 +729,75 @@ body:has(.resizer:active) {
   max-height: 60vh;
 }
 
+.admin-create-user-modal.modal-content {
+  width: min(420px, 94vw);
+  max-width: 94vw;
+}
+
+.admin-create-user-form {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+}
+
+.admin-create-user-label {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  font-size: 0.9rem;
+  color: var(--color-text-body, #333);
+}
+
+.admin-create-user-input {
+  padding: 0.5rem 0.65rem;
+  border: 1px solid #ddd;
+  border-radius: 4px;
+  font-size: 0.95rem;
+  background: #fff;
+  color: var(--color-text-body, #333);
+}
+
+.admin-create-user-input:disabled {
+  opacity: 0.65;
+  cursor: not-allowed;
+}
+
+.admin-create-user-required {
+  color: var(--color-danger, #c62828);
+}
+
+.admin-create-user-error {
+  color: var(--color-danger, #c62828);
+  font-size: 0.9rem;
+  line-height: 1.4;
+}
+
+.admin-create-user-footer {
+  margin-top: 0.25rem;
+  padding-top: 1rem;
+  border-top: 1px solid var(--color-border, #e5e5e5);
+  gap: 0.5rem;
+}
+
+.admin-create-user-submit {
+  padding: 0.45rem 1.1rem;
+  border: none;
+  border-radius: 4px;
+  background: #0a7b0a;
+  color: #fff;
+  font-size: 0.9rem;
+  cursor: pointer;
+}
+
+.admin-create-user-submit:hover:not(:disabled) {
+  background: #088208;
+}
+
+.admin-create-user-submit:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
 .modal-footer {
   display: flex;
   justify-content: flex-end;
@@ -780,6 +849,30 @@ body:has(.resizer:active) {
 .filter-row-left {
   flex: 1;
   min-width: 0;
+}
+
+.filter-row-left--with-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.75rem;
+}
+
+.admin-create-user-button {
+  padding: 0.5rem 1rem;
+  border: 1px solid #0a7b0a;
+  border-radius: 4px;
+  background-color: #0a7b0a;
+  color: #fff;
+  font-size: 0.9rem;
+  cursor: pointer;
+  transition: background-color 0.2s, border-color 0.2s;
+  white-space: nowrap;
+}
+
+.admin-create-user-button:hover {
+  background-color: #088208;
+  border-color: #088208;
 }
 
 .filter-row-trailing {

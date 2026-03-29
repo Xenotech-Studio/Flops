@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { Check, X, Trash2, Download } from 'lucide-react';
-import { useAuthContext } from '../userSystem/app/index.js';
+import { useAuthContext, EditProfileModal } from '../userSystem/app/index.js';
 import AccountMenu from '../components/AccountMenu';
 import { ADMIN_USER_IDS } from '../constants.js';
 import './Admin.css';
@@ -27,7 +27,7 @@ function parsePositiveInt(raw, fallback) {
 export default function Admin() {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
-  const { user, token, getAuthHeaders, logout } = useAuthContext();
+  const { user, token, getAuthHeaders, logout, checkAuth } = useAuthContext();
   const [users, setUsers] = useState([]);
   const [conversations, setConversations] = useState([]);
   const [messages, setMessages] = useState([]);
@@ -55,7 +55,12 @@ export default function Admin() {
   const [desktopDeletePending, setDesktopDeletePending] = useState(null); // { version, platform, platformLabel }
   const [androidDeletePending, setAndroidDeletePending] = useState(null); // { version }
   const [cliDeletePending, setCliDeletePending] = useState(null); // { version, variant }
-  
+  const [createUserModalOpen, setCreateUserModalOpen] = useState(false);
+  const [createUserForm, setCreateUserForm] = useState({ id: '', password: '', nickname: '' });
+  const [createUserError, setCreateUserError] = useState('');
+  const [createUserSubmitting, setCreateUserSubmitting] = useState(false);
+  const [profileEditUser, setProfileEditUser] = useState(null);
+
   // 筛选状态：{ 'users': { column: 'id', value: '' }, ... }
   const [filters, setFilters] = useState({
     users: { column: '', value: '' },
@@ -604,6 +609,20 @@ export default function Admin() {
     [getAuthHeaders, searchParams, setSearchParams],
   );
 
+  const refreshAdminUsersList = useCallback(async () => {
+    const uf = filters.users;
+    const filterParams = new URLSearchParams();
+    if (uf.column) filterParams.set('filter_column', uf.column);
+    if (uf.value) filterParams.set('filter_value', uf.value);
+    const usersQs = filterParams.toString();
+    const listRes = await fetch(`${API_BASE}/admin/users${usersQs ? `?${usersQs}` : ''}`, {
+      headers: getAuthHeaders(),
+    });
+    if (listRes.ok) {
+      setUsers(await listRes.json());
+    }
+  }, [filters.users, getAuthHeaders]);
+
   useEffect(() => {
     // 检查用户是否是管理员
     if (!user || !ADMIN_USER_IDS.includes(user.id)) {
@@ -710,6 +729,83 @@ export default function Admin() {
   const handleCloseModal = () => {
     setModalOpen(false);
     setModalContent('');
+  };
+
+  const openCreateUserModal = () => {
+    setCreateUserForm({ id: '', password: '', nickname: '' });
+    setCreateUserError('');
+    setCreateUserModalOpen(true);
+  };
+
+  const closeCreateUserModal = () => {
+    setCreateUserModalOpen(false);
+    setCreateUserError('');
+    setCreateUserSubmitting(false);
+  };
+
+  const parseApiErrorDetail = async (res) => {
+    try {
+      const data = await res.json();
+      if (typeof data.detail === 'string') return data.detail;
+      if (Array.isArray(data.detail)) {
+        return data.detail.map((d) => (typeof d === 'object' && d?.msg ? d.msg : String(d))).join('; ');
+      }
+    } catch {
+      /* ignore */
+    }
+    return `请求失败 (${res.status})`;
+  };
+
+  const handleCreateUserSubmit = async (e) => {
+    e.preventDefault();
+    setCreateUserError('');
+    const id = createUserForm.id.trim();
+    const password = createUserForm.password;
+    const nickname = createUserForm.nickname.trim();
+    if (!id) {
+      setCreateUserError('请填写用户 ID');
+      return;
+    }
+    if (!password) {
+      setCreateUserError('请填写密码');
+      return;
+    }
+    setCreateUserSubmitting(true);
+    try {
+      const res = await fetch(`${API_BASE}/admin/users`, {
+        method: 'POST',
+        headers: {
+          ...getAuthHeaders(),
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          id,
+          password,
+          ...(nickname ? { nickname } : {}),
+        }),
+      });
+      if (!res.ok) {
+        setCreateUserError(await parseApiErrorDetail(res));
+        return;
+      }
+      const uf = filters.users;
+      const filterParams = new URLSearchParams();
+      if (uf.column) filterParams.set('filter_column', uf.column);
+      if (uf.value) filterParams.set('filter_value', uf.value);
+      const usersQs = filterParams.toString();
+      const listRes = await fetch(`${API_BASE}/admin/users${usersQs ? `?${usersQs}` : ''}`, {
+        headers: getAuthHeaders(),
+      });
+      if (listRes.ok) {
+        const usersData = await listRes.json();
+        setUsers(usersData);
+      }
+      closeCreateUserModal();
+    } catch (err) {
+      setCreateUserError(err?.message || String(err));
+    } finally {
+      setCreateUserSubmitting(false);
+    }
   };
 
   // 处理筛选变化
@@ -921,6 +1017,7 @@ export default function Admin() {
     { key: 'id', label: 'ID' },
     { key: 'nickname', label: '昵称' },
     { key: 'avatar', label: '头像' },
+    { key: 'editProfile', label: '资料' },
     { key: 'source', label: '源码' },
   ];
 
@@ -1060,7 +1157,7 @@ export default function Admin() {
       {/* 筛选UI */}
       <div className="admin-filters">
         <div className="filter-row">
-          <div className="filter-row-left">
+          <div className="filter-row-left filter-row-left--with-actions">
             {(!filterExpanded && !filters[activeTab].column && !filters[activeTab].value) ? (
               <button
                 onClick={toggleFilter}
@@ -1112,6 +1209,15 @@ export default function Admin() {
                   </button>
                 )}
               </div>
+            )}
+            {activeTab === 'users' && (
+              <button
+                type="button"
+                className="admin-create-user-button"
+                onClick={openCreateUserModal}
+              >
+                创建用户
+              </button>
             )}
           </div>
           {((activeTab === 'desktop' || activeTab === 'android' || activeTab === 'cli') ||
@@ -1237,6 +1343,16 @@ export default function Admin() {
                                 ) : (
                                   '-'
                                 )
+                              )}
+                              {col.key === 'editProfile' && (
+                                <button
+                                  type="button"
+                                  className="source-button"
+                                  onClick={() => setProfileEditUser(u)}
+                                  title="编辑昵称与头像"
+                                >
+                                  编辑
+                                </button>
                               )}
                               {col.key === 'source' && (
                                 <button
@@ -1950,6 +2066,86 @@ export default function Admin() {
           </div>
         </div>
       )}
+
+      {createUserModalOpen && (
+        <div className="modal-overlay" onClick={closeCreateUserModal}>
+          <div className="modal-content admin-create-user-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <h2>创建新用户</h2>
+              <button type="button" className="modal-close-button" onClick={closeCreateUserModal} aria-label="关闭">
+                ×
+              </button>
+            </div>
+            <form className="modal-body admin-create-user-form" onSubmit={handleCreateUserSubmit}>
+              <label className="admin-create-user-label">
+                用户 ID <span className="admin-create-user-required">*</span>
+                <input
+                  type="text"
+                  className="admin-create-user-input"
+                  value={createUserForm.id}
+                  onChange={(ev) => setCreateUserForm((f) => ({ ...f, id: ev.target.value }))}
+                  disabled={createUserSubmitting}
+                  autoComplete="username"
+                  placeholder="登录用，不可含冒号"
+                />
+              </label>
+              <label className="admin-create-user-label">
+                密码 <span className="admin-create-user-required">*</span>
+                <input
+                  type="password"
+                  className="admin-create-user-input"
+                  value={createUserForm.password}
+                  onChange={(ev) => setCreateUserForm((f) => ({ ...f, password: ev.target.value }))}
+                  disabled={createUserSubmitting}
+                  autoComplete="new-password"
+                />
+              </label>
+              <label className="admin-create-user-label">
+                昵称（可选）
+                <input
+                  type="text"
+                  className="admin-create-user-input"
+                  value={createUserForm.nickname}
+                  onChange={(ev) => setCreateUserForm((f) => ({ ...f, nickname: ev.target.value }))}
+                  disabled={createUserSubmitting}
+                  placeholder="留空则与用户 ID 相同"
+                />
+              </label>
+              {createUserError ? (
+                <div className="admin-create-user-error" role="alert">
+                  {createUserError}
+                </div>
+              ) : null}
+              <div className="modal-footer admin-create-user-footer">
+                <button
+                  type="button"
+                  className="modal-close-button-footer"
+                  onClick={closeCreateUserModal}
+                  disabled={createUserSubmitting}
+                >
+                  取消
+                </button>
+                <button type="submit" className="admin-create-user-submit" disabled={createUserSubmitting}>
+                  {createUserSubmitting ? '创建中…' : '创建'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      <EditProfileModal
+        open={!!profileEditUser}
+        onClose={() => setProfileEditUser(null)}
+        user={profileEditUser}
+        title="编辑用户资料"
+        onSaved={async () => {
+          await refreshAdminUsersList();
+          if (profileEditUser && user && profileEditUser.id === user.id) {
+            await checkAuth();
+          }
+        }}
+      />
 
       {modalOpen && (
         <div className="modal-overlay" onClick={handleCloseModal}>

@@ -3468,6 +3468,49 @@ async def get_all_users(
     
     return users
 
+
+@app.post("/api/admin/users")
+async def admin_create_user(
+    body: Dict[str, Any],
+    operator_id: str = Depends(get_current_user_id),
+):
+    """管理员接口：创建新用户（仅限管理员）。用户 ID 不可包含冒号（与 token 键格式冲突）。"""
+    key_op = f"user:{operator_id}"
+    if not redis_client_user.exists(key_op):
+        raise HTTPException(status_code=404, detail="User not found")
+    op = json.loads(redis_client_user.get(key_op))
+    if op.get("id") not in ADMIN_USER_IDS:
+        raise HTTPException(status_code=403, detail="Access denied. Admin only.")
+
+    new_id = str(body.get("id") or "").strip()
+    password = body.get("password")
+    nickname_raw = body.get("nickname")
+    nickname = str(nickname_raw).strip() if nickname_raw is not None else ""
+    avatar_url = body.get("avatarUrl") or body.get("avatar_url") or ""
+
+    if not new_id:
+        raise HTTPException(status_code=400, detail="User ID is required")
+    if ":" in new_id:
+        raise HTTPException(status_code=400, detail="User ID must not contain ':'")
+    pwd_str = str(password).strip() if password is not None else ""
+    if not pwd_str:
+        raise HTTPException(status_code=400, detail="Password is required")
+
+    ukey = f"user:{new_id}"
+    if redis_client_user.exists(ukey):
+        raise HTTPException(status_code=409, detail="User already exists")
+
+    user_data: Dict[str, Any] = {
+        "id": new_id,
+        "password": pwd_str,
+        "nickname": nickname or new_id,
+        "avatarUrl": str(avatar_url).strip() if avatar_url else "",
+    }
+    redis_client_user.set(ukey, json.dumps(user_data).encode("utf-8"))
+    safe = {k: v for k, v in user_data.items() if k not in self_userinfo_keys_mask}
+    return {"message": "User created successfully", "user": safe}
+
+
 @app.get("/api/admin/conversations")
 async def get_all_conversations(
     filter_column: str = None,
