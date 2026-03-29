@@ -94,6 +94,26 @@
   background: var(--color-bg-muted);
 }
 
+.account-menu-profile-button {
+  display: block;
+  width: 100%;
+  padding: 8px 12px;
+  font-size: var(--text-sm);
+  font-weight: var(--font-weight-medium);
+  font-family: inherit;
+  text-align: left;
+  color: var(--color-text-body);
+  background: transparent;
+  border: none;
+  border-bottom: 1px solid var(--color-border);
+  cursor: pointer;
+  transition: background var(--transition-fast);
+}
+
+.account-menu-profile-button:hover {
+  background: var(--color-bg-muted);
+}
+
 .account-menu-logout {
   display: block;
   width: 100%;

@@ -1,6 +1,6 @@
 import { useState, useRef, useEffect } from 'react';
 import { Link } from 'react-router-dom';
-import { useAuthContext } from '../userSystem/app/index.js';
+import { useAuthContext, EditProfileModal } from '../userSystem/app/index.js';
 import UsageStatsPanel from './UsageStatsPanel';
 import './AccountMenu.css';
 
@@ -11,8 +11,9 @@ const API_USAGE = '/api/user/usage-summary';
  * 可选：用量统计（按 UTC 日聚合、按月汇总、本地参考价）。
  */
 export default function AccountMenu({ user, onLogout, className = '' }) {
-  const { token, getAuthHeaders } = useAuthContext();
+  const { token, getAuthHeaders, checkAuth } = useAuthContext();
   const [open, setOpen] = useState(false);
+  const [profileOpen, setProfileOpen] = useState(false);
   const menuRef = useRef(null);
   const [usageSummary, setUsageSummary] = useState(null);
   const [usageErr, setUsageErr] = useState(null);
@@ -89,6 +90,17 @@ export default function AccountMenu({ user, onLogout, className = '' }) {
             设置
           </Link>
 
+          <button
+            type="button"
+            className="account-menu-profile-button"
+            onClick={() => {
+              setOpen(false);
+              setProfileOpen(true);
+            }}
+          >
+            编辑个人信息
+          </button>
+
           <div className="account-menu-usage">
             <button
               type="button"
@@ -134,6 +146,15 @@ export default function AccountMenu({ user, onLogout, className = '' }) {
           </button>
         </div>
       )}
+
+      <EditProfileModal
+        open={profileOpen}
+        onClose={() => setProfileOpen(false)}
+        user={user}
+        onSaved={async () => {
+          await checkAuth();
+        }}
+      />
     </div>
   );
 }
