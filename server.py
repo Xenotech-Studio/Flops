@@ -894,6 +894,17 @@ async def execute_tool(
         task_id = uuid.uuid4().hex
         args = arguments if isinstance(arguments, dict) else {}
         args = _apply_llm_default_timeouts_for_local_tools(function_name, args)
+        if stream_sink and function_name == "local_exec_command":
+            try:
+                stream_sink(
+                    {
+                        "set": {
+                            "executor_timeout_seconds": _executor_effective_timeout_seconds_local_exec(args),
+                        }
+                    }
+                )
+            except Exception:
+                pass
         timeout_seconds = _tool_wait_timeout_seconds(function_name, args)
         result = await _send_run_tool_and_wait_stream(
             user_id=user_id,
@@ -4308,6 +4319,12 @@ async def ws_executor(websocket: WebSocket):
                 q = _executor_pending_tasks.get(task_id)
                 if q:
                     q.put_nowait({"type": "stream_chunk", "chunk": data.get("chunk") or ""})
+            elif data.get("type") == "stream_meta" and task_id:
+                q = _executor_pending_tasks.get(task_id)
+                if q:
+                    sm = data.get("set")
+                    if isinstance(sm, dict) and sm:
+                        q.put_nowait({"type": "stream_meta", "set": sm})
             elif data.get("type") == "result" and task_id:
                 q = _executor_pending_tasks.get(task_id)
                 if q:
@@ -4360,6 +4377,24 @@ def _apply_llm_default_timeouts_for_local_tools(tool_name: str, args: Dict[str, 
         if out.get("stream_idle_timeout_seconds") is None:
             out["stream_idle_timeout_seconds"] = TOOL_TIMEOUT_LLM_DEFAULT_SECONDS
     return out
+
+
+def _executor_effective_timeout_seconds_local_exec(arguments: Dict[str, Any]) -> int:
+    """与 FlopsDesktop python_core shared/service/runtime_service._executor_timeout_seconds 一致。
+
+    表示执行端对本次 run_tool.arguments 实际用于子进程等待的秒数（与发往 WS 的 payload 一致，已含服务端注入后的 timeout_seconds）。
+    """
+    cap = int(TOOL_TIMEOUT_CAP_SECONDS)
+    raw = arguments.get("timeout_seconds")
+    if raw is None or (isinstance(raw, str) and not str(raw).strip()):
+        return cap
+    try:
+        v = int(raw)
+    except (TypeError, ValueError):
+        return cap
+    if v <= 0:
+        return cap
+    return max(1, min(v, cap))
 
 
 def _tool_wait_timeout_seconds(tool_name: str, arguments: Dict[str, Any]) -> float:
@@ -4436,7 +4471,11 @@ async def _send_run_tool_and_wait_stream(
                 ev = await asyncio.wait_for(q.get(), timeout=remaining)
             except asyncio.TimeoutError:
                 return {"success": False, "error": f"Timeout ({timeout_seconds}s)"}
-            if ev.get("type") == "stream_chunk" and stream_sink:
+            if ev.get("type") == "stream_meta" and stream_sink:
+                sm = ev.get("set")
+                if isinstance(sm, dict) and sm:
+                    stream_sink({"set": sm})
+            elif ev.get("type") == "stream_chunk" and stream_sink:
                 d: Dict[str, Any] = {}
                 ch = ev.get("chunk")
                 if ch is not None and str(ch):
