@@ -21,7 +21,7 @@ import {
   mapRawMessageIndexToLocalAssistantIndex,
   resolveLocalAssistantIndexFromRawUsageIndex,
 } from '../utils/messageTransform.js';
-import { mergeToolResultChunk } from '../utils/toolResultPatch.js';
+import { mergeToolResultChunk } from '../flops-chat-ui/utils/toolResultPatch.js';
 import { useComposerStackedLayout } from '../utils/useComposerStackedLayout.js';
 import ConversationList from '../components/ConversationList';
 import ConversationInfoModal from '../components/ConversationInfoModal';
