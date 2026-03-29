@@ -970,7 +970,9 @@ def resolve_conversation_bound_agent_id(
 
     if changed:
         k = redis_key if redis_key else f"conversation:{uid}:{cid}"
-        r.set(k, json.dumps(conv_data))
+        from tools.conversation_redis_store import save_merged_conversation
+
+        save_merged_conversation(r, k, conv_data)
     return chosen, changed
 
 

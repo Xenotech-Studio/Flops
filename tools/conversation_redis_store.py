@@ -1,0 +1,294 @@
+"""
+对话在 Redis 中的存储：根 key 仅存会话元数据；每条消息独立 key；压缩归档独立 key；顺序由 LIST 维护。
+
+键：
+- conversation:{user_id}:{conversation_id}
+  元数据 JSON（不含 messages / context_summaries 数组；含 message_count 等）
+- conversation:{user_id}:{conversation_id}:message_order
+  LIST，元素为 message id（字符串），顺序即对话顺序
+- message:{user_id}:{conversation_id}:{msg_id}
+  单条消息的 JSON（可含内部字段 _msg_id / _msg_index，合并返回 API 时会剥离）
+- conversation:{user_id}:{conversation_id}:compaction_order
+  LIST，compaction 记录 id
+- compaction:{user_id}:{conversation_id}:{compaction_id}
+  单条压缩归档（context_summaries 元素）
+
+对外仍使用合并后的 dict：messages、context_summaries 与 HTTP API 形状一致。
+"""
+from __future__ import annotations
+
+import json
+from typing import Any, Dict, List, Optional, Tuple
+
+INTERNAL_MSG_KEYS = frozenset({"_msg_id", "_msg_index"})
+
+
+def _decode_redis(raw: Any) -> Optional[str]:
+    if raw is None:
+        return None
+    if isinstance(raw, bytes):
+        return raw.decode("utf-8", errors="replace")
+    return str(raw)
+
+
+def parse_conversation_key(conv_key: str) -> Optional[Tuple[str, str]]:
+    """conversation:{user_id}:{conversation_id} -> (user_id, conversation_id)。"""
+    if not conv_key.startswith("conversation:"):
+        return None
+    rest = conv_key[len("conversation:") :]
+    idx = rest.find(":")
+    if idx <= 0 or idx >= len(rest) - 1:
+        return None
+    return rest[:idx], rest[idx + 1 :]
+
+
+def conversation_meta_key(user_id: str, conversation_id: str) -> str:
+    return f"conversation:{user_id}:{conversation_id}"
+
+
+def message_order_key(user_id: str, conversation_id: str) -> str:
+    return f"conversation:{user_id}:{conversation_id}:message_order"
+
+
+def compaction_order_key(user_id: str, conversation_id: str) -> str:
+    return f"conversation:{user_id}:{conversation_id}:compaction_order"
+
+
+def message_data_key(user_id: str, conversation_id: str, msg_id: str) -> str:
+    return f"message:{user_id}:{conversation_id}:{msg_id}"
+
+
+def compaction_data_key(user_id: str, conversation_id: str, compaction_id: str) -> str:
+    return f"compaction:{user_id}:{conversation_id}:{compaction_id}"
+
+
+def _strip_internal_msg_fields(msg: dict) -> dict:
+    return {k: v for k, v in msg.items() if k not in INTERNAL_MSG_KEYS}
+
+
+def load_merged_conversation(r: Any, conv_key: str) -> Optional[dict]:
+    """读取对话，返回合并 dict（含 messages、context_summaries）。"""
+    parsed = parse_conversation_key(conv_key)
+    if not parsed:
+        return None
+    user_id, conversation_id = parsed
+    if not r.exists(conv_key):
+        return None
+    raw = _decode_redis(r.get(conv_key))
+    if not raw:
+        return None
+    try:
+        meta = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(meta, dict):
+        return None
+    return _assemble_from_child_keys(r, user_id, conversation_id, meta)
+
+
+def _assemble_from_child_keys(r: Any, user_id: str, conversation_id: str, meta: dict) -> dict:
+    base = _meta_for_persistence(meta)
+    out = dict(base)
+    order_k = message_order_key(user_id, conversation_id)
+    msg_ids = r.lrange(order_k, 0, -1) or []
+    messages: List[dict] = []
+    for i, mid_raw in enumerate(msg_ids):
+        mid = _decode_redis(mid_raw) or ""
+        if not mid:
+            continue
+        mk = message_data_key(user_id, conversation_id, mid)
+        blob = _decode_redis(r.get(mk))
+        if not blob:
+            continue
+        try:
+            one = json.loads(blob)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(one, dict):
+            if "_msg_index" not in one:
+                one = {**one, "_msg_index": i}
+            messages.append(_strip_internal_msg_fields(one))
+    out["messages"] = messages
+
+    comp_k = compaction_order_key(user_id, conversation_id)
+    cids = r.lrange(comp_k, 0, -1) or []
+    summaries: List[dict] = []
+    for cid_raw in cids:
+        cid = _decode_redis(cid_raw) or ""
+        if not cid:
+            continue
+        ck = compaction_data_key(user_id, conversation_id, cid)
+        cb = _decode_redis(r.get(ck))
+        if not cb:
+            continue
+        try:
+            rec = json.loads(cb)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(rec, dict):
+            summaries.append(rec)
+    out["context_summaries"] = summaries
+    return out
+
+
+def _meta_for_persistence(meta: dict) -> dict:
+    """写回根 key 前的元数据：去掉不应存放在根 key 的字段。"""
+    m = dict(meta)
+    m.pop("messages", None)
+    m.pop("context_summaries", None)
+    m.pop("storage_layout", None)
+    return m
+
+
+def _write_messages(
+    r: Any,
+    user_id: str,
+    conversation_id: str,
+    messages: List[Any],
+    *,
+    pipe: Any = None,
+) -> None:
+    """覆盖写入 message keys 与 message_order。"""
+    exe = pipe or r
+    order_k = message_order_key(user_id, conversation_id)
+    if pipe is None:
+        old_ids = r.lrange(order_k, 0, -1) or []
+        for mid_raw in old_ids:
+            mid = _decode_redis(mid_raw) or ""
+            if mid:
+                r.delete(message_data_key(user_id, conversation_id, mid))
+        r.delete(order_k)
+    else:
+        old_ids = r.lrange(order_k, 0, -1) or []
+        for mid_raw in old_ids:
+            mid = _decode_redis(mid_raw) or ""
+            if mid:
+                pipe.delete(message_data_key(user_id, conversation_id, mid))
+        pipe.delete(order_k)
+
+    for idx, msg in enumerate(messages):
+        if not isinstance(msg, dict):
+            continue
+        msg_id = msg.get("_msg_id")
+        if not isinstance(msg_id, str) or not msg_id:
+            msg_id = f"m{idx:09d}"
+        stored = dict(msg)
+        stored["_msg_id"] = msg_id
+        stored["_msg_index"] = idx
+        mk = message_data_key(user_id, conversation_id, msg_id)
+        exe.set(mk, json.dumps(stored, ensure_ascii=False))
+        exe.rpush(order_k, msg_id)
+
+
+def _write_compactions(
+    r: Any,
+    user_id: str,
+    conversation_id: str,
+    summaries: List[Any],
+    *,
+    pipe: Any = None,
+) -> None:
+    exe = pipe or r
+    order_k = compaction_order_key(user_id, conversation_id)
+    if pipe is None:
+        old = r.lrange(order_k, 0, -1) or []
+        for x in old:
+            cid = _decode_redis(x) or ""
+            if cid:
+                r.delete(compaction_data_key(user_id, conversation_id, cid))
+        r.delete(order_k)
+    else:
+        old = r.lrange(order_k, 0, -1) or []
+        for x in old:
+            cid = _decode_redis(x) or ""
+            if cid:
+                pipe.delete(compaction_data_key(user_id, conversation_id, cid))
+        pipe.delete(order_k)
+
+    for rec in summaries:
+        if not isinstance(rec, dict):
+            continue
+        cid = rec.get("id")
+        if not isinstance(cid, str) or not cid:
+            continue
+        exe.set(
+            compaction_data_key(user_id, conversation_id, cid),
+            json.dumps(rec, ensure_ascii=False),
+        )
+        exe.rpush(order_k, cid)
+
+
+def save_merged_conversation(r: Any, conv_key: str, merged: dict) -> None:
+    """将合并态对话写回 Redis（根 meta + 分条 message + compaction）。"""
+    parsed = parse_conversation_key(conv_key)
+    if not parsed:
+        raise ValueError(f"invalid conversation key: {conv_key}")
+    user_id, conversation_id = parsed
+    messages = merged.get("messages")
+    if not isinstance(messages, list):
+        messages = []
+    summaries = merged.get("context_summaries")
+    if not isinstance(summaries, list):
+        summaries = []
+
+    meta = _meta_for_persistence(merged)
+    meta["message_count"] = len([m for m in messages if isinstance(m, dict)])
+    pipe = r.pipeline(transaction=True)
+    _write_messages(r, user_id, conversation_id, messages, pipe=pipe)
+    _write_compactions(r, user_id, conversation_id, summaries, pipe=pipe)
+    pipe.set(conv_key, json.dumps(meta, ensure_ascii=False))
+    pipe.execute()
+
+
+def create_empty_conversation(
+    r: Any,
+    user_id: str,
+    conversation_id: str,
+    meta_fields: dict,
+) -> None:
+    """新建会话（无消息、无压缩归档）。"""
+    conv_key = conversation_meta_key(user_id, conversation_id)
+    meta = _meta_for_persistence(dict(meta_fields))
+    meta["message_count"] = 0
+    pipe = r.pipeline(transaction=True)
+    order_k = message_order_key(user_id, conversation_id)
+    comp_k = compaction_order_key(user_id, conversation_id)
+    pipe.delete(order_k)
+    pipe.delete(comp_k)
+    pipe.set(conv_key, json.dumps(meta, ensure_ascii=False))
+    pipe.execute()
+
+
+def read_message_count_only(r: Any, conv_key: str) -> int:
+    """列表页用：不加载全部 message body。"""
+    parsed = parse_conversation_key(conv_key)
+    if not parsed or not r.exists(conv_key):
+        return 0
+    uid, cid = parsed
+    raw = _decode_redis(r.get(conv_key))
+    if not raw:
+        return 0
+    try:
+        meta = json.loads(raw)
+    except json.JSONDecodeError:
+        return 0
+    if not isinstance(meta, dict):
+        return 0
+    mc = meta.get("message_count")
+    if isinstance(mc, int) and mc >= 0:
+        return mc
+    try:
+        return int(r.llen(message_order_key(uid, cid)) or 0)
+    except Exception:
+        return 0
+
+
+def list_conversation_root_keys(r: Any) -> List[str]:
+    """返回 conversation:uid:cid 形式的根 key（排除 message_order 等子 key）。"""
+    out: List[str] = []
+    for k in r.scan_iter(match="conversation:*"):
+        ks = k.decode("utf-8") if isinstance(k, bytes) else str(k)
+        if ks.count(":") != 2:
+            continue
+        out.append(ks)
+    return sorted(out)
