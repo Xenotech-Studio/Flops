@@ -8,6 +8,15 @@ import './Admin.css';
 
 const API_BASE = '/api';
 const DEFAULT_COLUMN_WIDTH = 150;
+/** 用户 / 对话 / 消息表第一列复选框固定宽度，不参与列宽拖拽与持久化 */
+const CHECKBOX_COLUMN_WIDTH = 52;
+/** 上下文压缩表列宽（无列宽拖拽） */
+const CONTEXT_COMPRESS_COL_WIDTHS = [200, 120, 200, 72, 72, 220, 100, 160, 100];
+
+function getContextCompressCellStyle(index) {
+  const w = CONTEXT_COMPRESS_COL_WIDTHS[index] ?? DEFAULT_COLUMN_WIDTH;
+  return { width: `${w}px`, minWidth: `${w}px` };
+}
 
 function parsePositiveInt(raw, fallback) {
   const n = parseInt(String(raw ?? ''), 10);
@@ -26,12 +35,21 @@ export default function Admin() {
   const [messagesTotal, setMessagesTotal] = useState(0);
   const [conversationsPageMeta, setConversationsPageMeta] = useState({ page: 1, totalPages: 0 });
   const [messagesPageMeta, setMessagesPageMeta] = useState({ page: 1, totalPages: 0 });
+  const [contextCompressItems, setContextCompressItems] = useState([]);
+  const [contextCompressTotal, setContextCompressTotal] = useState(0);
+  const [contextCompressPageMeta, setContextCompressPageMeta] = useState({ page: 1, totalPages: 0 });
+  const [ccDetail, setCcDetail] = useState({
+    open: false,
+    loading: false,
+    error: '',
+    data: null,
+  });
   const [desktopReleases, setDesktopReleases] = useState([]);
   const [androidReleases, setAndroidReleases] = useState([]);
   const [cliReleases, setCliReleases] = useState([]);
   const [copyUploadConfigFeedback, setCopyUploadConfigFeedback] = useState('');
   const [loading, setLoading] = useState(true);
-  const [activeTab, setActiveTab] = useState('users'); // 'users', 'conversations', 'messages', 'desktop', 'android', 'cli'
+  const [activeTab, setActiveTab] = useState('users'); // 'users', 'conversations', 'messages', 'contextCompress', 'desktop', 'android', 'cli'
   const [modalOpen, setModalOpen] = useState(false);
   const [modalContent, setModalContent] = useState('');
   const [desktopDeletePending, setDesktopDeletePending] = useState(null); // { version, platform, platformLabel }
@@ -46,6 +64,7 @@ export default function Admin() {
     desktop: { column: '', value: '' },
     android: { column: '', value: '' },
     cli: { column: '', value: '' },
+    contextCompress: { column: '', value: '' },
   });
   // 筛选器展开状态
   const [filterExpanded, setFilterExpanded] = useState(false);
@@ -387,6 +406,98 @@ export default function Admin() {
     [setSearchParams],
   );
 
+  const adminSetCcPage = useCallback(
+    (nextPage) => {
+      const p = Math.max(1, nextPage);
+      setSearchParams((prev) => {
+        const params = new URLSearchParams(prev);
+        params.set('cc_page', String(p));
+        return params;
+      });
+    },
+    [setSearchParams],
+  );
+
+  const loadContextCompress = useCallback(
+    async (filterColumn, filterValue) => {
+      try {
+        setLoading(true);
+        const requestedCcPage = parsePositiveInt(searchParams.get('cc_page'), 1);
+        const requestedCcPageSize = parsePositiveInt(searchParams.get('cc_page_size'), 20);
+        const p = new URLSearchParams();
+        if (filterColumn) p.set('filter_column', filterColumn);
+        if (filterValue) p.set('filter_value', filterValue);
+        p.set('page', String(requestedCcPage));
+        p.set('page_size', String(requestedCcPageSize));
+        const res = await fetch(`${API_BASE}/admin/context-compress?${p}`, {
+          headers: getAuthHeaders(),
+        });
+        if (res.ok) {
+          const data = await res.json();
+          setContextCompressItems(data.items ?? []);
+          setContextCompressTotal(data.total ?? 0);
+          setContextCompressPageMeta({
+            page: data.page ?? 1,
+            totalPages: data.total_pages ?? 0,
+          });
+          const eff = data.page;
+          if (eff != null && eff !== requestedCcPage) {
+            setSearchParams((prev) => {
+              const params = new URLSearchParams(prev);
+              params.set('cc_page', String(eff));
+              return params;
+            });
+          }
+        }
+      } catch (error) {
+        console.error('加载上下文压缩列表失败:', error);
+      } finally {
+        setLoading(false);
+      }
+    },
+    [getAuthHeaders, searchParams, setSearchParams],
+  );
+
+  const openContextCompressDetail = useCallback(
+    async (row) => {
+      if (!row?.id || !row?.user_id) return;
+      setCcDetail({ open: true, loading: true, error: '', data: null });
+      try {
+        const p = new URLSearchParams({
+          conv_user_id: row.user_id,
+          conversation_id: row.id,
+        });
+        const res = await fetch(`${API_BASE}/admin/context-compress/detail?${p}`, {
+          headers: getAuthHeaders(),
+        });
+        if (!res.ok) {
+          const t = await res.text();
+          setCcDetail({
+            open: true,
+            loading: false,
+            error: t || `HTTP ${res.status}`,
+            data: null,
+          });
+          return;
+        }
+        const data = await res.json();
+        setCcDetail({ open: true, loading: false, error: '', data });
+      } catch (e) {
+        setCcDetail({
+          open: true,
+          loading: false,
+          error: e?.message || String(e),
+          data: null,
+        });
+      }
+    },
+    [getAuthHeaders],
+  );
+
+  const closeContextCompressDetail = useCallback(() => {
+    setCcDetail({ open: false, loading: false, error: '', data: null });
+  }, []);
+
   // 加载数据的函数
   const loadData = useCallback(
     async (tab, filterColumn, filterValue) => {
@@ -514,6 +625,8 @@ export default function Admin() {
     } else if (tab === 'cli') {
       setLoading(false);
       loadCliReleases();
+    } else if (tab === 'contextCompress') {
+      loadContextCompress(filterColumn, filterValue);
     } else {
       loadData(tab, filterColumn, filterValue);
     }
@@ -540,6 +653,7 @@ export default function Admin() {
     loadDesktopReleases,
     loadAndroidReleases,
     loadCliReleases,
+    loadContextCompress,
   ]);
 
   // 当筛选条件或tab变化时重新加载数据
@@ -556,6 +670,8 @@ export default function Admin() {
       loadAndroidReleases();
     } else if (activeTab === 'cli') {
       loadCliReleases();
+    } else if (activeTab === 'contextCompress') {
+      loadContextCompress(filterColumn, filterValue);
     } else {
       loadData(activeTab, filterColumn, filterValue);
     }
@@ -567,6 +683,7 @@ export default function Admin() {
     loadDesktopReleases,
     loadAndroidReleases,
     loadCliReleases,
+    loadContextCompress,
     loadData,
     updateSearchParams,
   ]);
@@ -605,6 +722,7 @@ export default function Admin() {
       const params = new URLSearchParams(prev);
       params.set('conv_page', '1');
       params.set('msg_page', '1');
+      params.set('cc_page', '1');
       return params;
     });
     // 如果有筛选条件，自动展开
@@ -752,14 +870,35 @@ export default function Admin() {
 
   // 获取列宽
   const getColumnWidth = useCallback((tableType, columnIndex) => {
+    if (
+      columnIndex === 0 &&
+      (tableType === 'users' || tableType === 'conversations' || tableType === 'messages')
+    ) {
+      return CHECKBOX_COLUMN_WIDTH;
+    }
     const key = `${tableType}-${columnIndex}`;
     return columnWidths[key] || DEFAULT_COLUMN_WIDTH;
   }, [columnWidths]);
+
+  const getSelectionTableCellStyle = (tableType, col, columnIndex) => {
+    const w = getColumnWidth(tableType, columnIndex);
+    const style = { width: `${w}px`, minWidth: `${w}px` };
+    if (col.key === 'checkbox') {
+      style.maxWidth = `${w}px`;
+    }
+    return style;
+  };
 
   // 开始拖拽
   const handleResizeStart = (e, tableType, columnIndex) => {
     e.preventDefault();
     e.stopPropagation();
+    if (
+      columnIndex === 0 &&
+      (tableType === 'users' || tableType === 'conversations' || tableType === 'messages')
+    ) {
+      return;
+    }
     
     const startWidth = getColumnWidth(tableType, columnIndex);
     draggingRef.current = {
@@ -810,6 +949,18 @@ export default function Admin() {
     { key: 'source', label: '源码' },
   ];
 
+  const contextCompressColumns = [
+    { key: 'id', label: '对话ID' },
+    { key: 'user_id', label: '用户ID' },
+    { key: 'title', label: '标题' },
+    { key: 'message_count', label: '消息数' },
+    { key: 'archive_count', label: '归档条数' },
+    { key: 'active_context_summary_id', label: '当前摘要 ID' },
+    { key: 'covers_exclusive_end', label: '覆盖至下标' },
+    { key: 'updated_at', label: '更新时间' },
+    { key: 'detail', label: '归档详情' },
+  ];
+
   // 获取可筛选的列
   const getFilterableColumns = (tab) => {
     if (tab === 'users') {
@@ -829,6 +980,14 @@ export default function Admin() {
         { value: 'user_id', label: '用户ID' },
         { value: 'role', label: '角色' },
       ];
+    } else if (tab === 'contextCompress') {
+      return [
+        { value: 'id', label: '对话ID' },
+        { value: 'user_id', label: '用户ID' },
+        { value: 'title', label: '标题' },
+        { value: 'active_context_summary_id', label: '当前摘要 ID' },
+        { value: 'archive_count', label: '归档条数' },
+      ];
     }
     return [];
   };
@@ -843,45 +1002,61 @@ export default function Admin() {
         </div>
       </div>
 
-      <div className="admin-tabs">
-        <button
-          className={`tab-button ${activeTab === 'users' ? 'active' : ''}`}
-          onClick={() => handleTabChange('users')}
-        >
-          用户列表 ({users.length})
-        </button>
-        <button
-          className={`tab-button ${activeTab === 'conversations' ? 'active' : ''}`}
-          onClick={() => handleTabChange('conversations')}
-        >
-          对话列表 ({conversationsTotal})
-        </button>
-        <button
-          className={`tab-button ${activeTab === 'messages' ? 'active' : ''}`}
-          onClick={() => handleTabChange('messages')}
-        >
-          消息列表 ({messagesTotal})
-        </button>
-        <button
-          className={`tab-button ${activeTab === 'desktop' ? 'active' : ''}`}
-          onClick={() => handleTabChange('desktop')}
-        >
-          桌面端版本 ({desktopReleasesByVersion.length})
-        </button>
-        <button
-          className={`tab-button ${activeTab === 'android' ? 'active' : ''}`}
-          onClick={() => handleTabChange('android')}
-        >
-          Android 版本 ({androidReleases.length})
-        </button>
-        <button
-          className={`tab-button ${activeTab === 'cli' ? 'active' : ''}`}
-          onClick={() => handleTabChange('cli')}
-        >
-          CLI / Headless ({cliReleases.length})
-        </button>
-      </div>
-
+      <div className="admin-body">
+        <aside className="admin-sidebar" aria-label="管理模块">
+          <nav className="admin-tabs admin-tabs--sidebar">
+            <button
+              type="button"
+              className={`tab-button ${activeTab === 'users' ? 'active' : ''}`}
+              onClick={() => handleTabChange('users')}
+            >
+              用户列表 ({users.length})
+            </button>
+            <button
+              type="button"
+              className={`tab-button ${activeTab === 'conversations' ? 'active' : ''}`}
+              onClick={() => handleTabChange('conversations')}
+            >
+              对话列表 ({conversationsTotal})
+            </button>
+            <button
+              type="button"
+              className={`tab-button ${activeTab === 'messages' ? 'active' : ''}`}
+              onClick={() => handleTabChange('messages')}
+            >
+              消息列表 ({messagesTotal})
+            </button>
+            <button
+              type="button"
+              className={`tab-button ${activeTab === 'contextCompress' ? 'active' : ''}`}
+              onClick={() => handleTabChange('contextCompress')}
+            >
+              上下文压缩 ({contextCompressTotal})
+            </button>
+            <button
+              type="button"
+              className={`tab-button ${activeTab === 'desktop' ? 'active' : ''}`}
+              onClick={() => handleTabChange('desktop')}
+            >
+              桌面端版本 ({desktopReleasesByVersion.length})
+            </button>
+            <button
+              type="button"
+              className={`tab-button ${activeTab === 'android' ? 'active' : ''}`}
+              onClick={() => handleTabChange('android')}
+            >
+              Android 版本 ({androidReleases.length})
+            </button>
+            <button
+              type="button"
+              className={`tab-button ${activeTab === 'cli' ? 'active' : ''}`}
+              onClick={() => handleTabChange('cli')}
+            >
+              CLI / Headless ({cliReleases.length})
+            </button>
+          </nav>
+        </aside>
+        <div className="admin-main">
       {/* 筛选UI */}
       <div className="admin-filters">
         <div className="filter-row">
@@ -939,38 +1114,43 @@ export default function Admin() {
               </div>
             )}
           </div>
-          {(activeTab === 'desktop' || activeTab === 'android' || activeTab === 'cli') && (
-            <div className="filter-row-right">
-              <button
-                type="button"
-                className="admin-filter-copy-config-btn"
-                onClick={() => handleCopyUploadConfig(activeTab)}
-                disabled={!token}
-                title={
-                  token
-                    ? `复制为 ${
-                        activeTab === 'android' ? 'FlopsMobile' : 'FlopsDesktop'
-                      }/upload-config.json 内容`
-                    : '请先登录'
-                }
-              >
-                复制上传配置
-              </button>
-              {copyUploadConfigFeedback ? (
-                <span className="admin-copy-config-feedback">{copyUploadConfigFeedback}</span>
-              ) : null}
+          {((activeTab === 'desktop' || activeTab === 'android' || activeTab === 'cli') ||
+            getSelectedCount(activeTab) > 0) && (
+            <div className="filter-row-trailing">
+              {(activeTab === 'desktop' || activeTab === 'android' || activeTab === 'cli') && (
+                <div className="filter-row-right">
+                  <button
+                    type="button"
+                    className="admin-filter-copy-config-btn"
+                    onClick={() => handleCopyUploadConfig(activeTab)}
+                    disabled={!token}
+                    title={
+                      token
+                        ? `复制为 ${
+                            activeTab === 'android' ? 'FlopsMobile' : 'FlopsDesktop'
+                          }/upload-config.json 内容`
+                        : '请先登录'
+                    }
+                  >
+                    复制上传配置
+                  </button>
+                  {copyUploadConfigFeedback ? (
+                    <span className="admin-copy-config-feedback">{copyUploadConfigFeedback}</span>
+                  ) : null}
+                </div>
+              )}
+              {getSelectedCount(activeTab) > 0 && (
+                <button
+                  type="button"
+                  onClick={handleBatchDelete}
+                  disabled={activeTab !== 'conversations' || deleteProgress.show}
+                  className={`batch-delete-button ${activeTab !== 'conversations' ? 'disabled' : ''}`}
+                  title={activeTab !== 'conversations' ? '仅对话表支持批量删除' : `删除选中的 ${getSelectedCount(activeTab)} 项`}
+                >
+                  批量删除 ({getSelectedCount(activeTab)})
+                </button>
+              )}
             </div>
-          )}
-          {/* 批量删除按钮 */}
-          {getSelectedCount(activeTab) > 0 && (
-            <button
-              onClick={handleBatchDelete}
-              disabled={activeTab !== 'conversations' || deleteProgress.show}
-              className={`batch-delete-button ${activeTab !== 'conversations' ? 'disabled' : ''}`}
-              title={activeTab !== 'conversations' ? '仅对话表支持批量删除' : `删除选中的 ${getSelectedCount(activeTab)} 项`}
-            >
-              批量删除 ({getSelectedCount(activeTab)})
-            </button>
           )}
         </div>
         {/* 删除进度条 */}
@@ -993,17 +1173,18 @@ export default function Admin() {
         {loading ? (
           <div className="loading">加载中...</div>
         ) : (
-          <>
+          <div className="admin-content-body">
             {activeTab === 'users' && (
-              <div className="flex-table-container">
-                <div className="flex-table">
+              <div className="admin-table-panel admin-table-panel--compact">
+                <div className="admin-table-panel-scroll flex-table-container--compact">
+                  <div className="flex-table">
                   {/* 表头 */}
                   <div className="flex-table-header">
                     {userColumns.map((col, index) => (
                       <div
                         key={col.key}
-                        className="flex-table-cell flex-table-header-cell"
-                        style={{ width: `${getColumnWidth('users', index)}px`, minWidth: `${getColumnWidth('users', index)}px` }}
+                        className={`flex-table-cell flex-table-header-cell${col.key === 'checkbox' ? ' flex-table-cell--checkbox' : ''}`}
+                        style={getSelectionTableCellStyle('users', col, index)}
                       >
                         {col.key === 'checkbox' ? (
                           <input
@@ -1015,7 +1196,7 @@ export default function Admin() {
                         ) : (
                           <span>{col.label}</span>
                         )}
-                        {index < userColumns.length - 1 && (
+                        {index < userColumns.length - 1 && col.key !== 'checkbox' && (
                           <div
                             className="resizer"
                             onMouseDown={(e) => handleResizeStart(e, 'users', index)}
@@ -1038,8 +1219,8 @@ export default function Admin() {
                           {userColumns.map((col, index) => (
                             <div
                               key={col.key}
-                              className="flex-table-cell"
-                              style={{ width: `${getColumnWidth('users', index)}px`, minWidth: `${getColumnWidth('users', index)}px` }}
+                              className={`flex-table-cell${col.key === 'checkbox' ? ' flex-table-cell--checkbox' : ''}`}
+                              style={getSelectionTableCellStyle('users', col, index)}
                             >
                               {col.key === 'checkbox' && (
                                 <input
@@ -1073,19 +1254,21 @@ export default function Admin() {
                     )}
                   </div>
                 </div>
+                </div>
               </div>
             )}
 
             {activeTab === 'conversations' && (
-              <div className="flex-table-container">
-                <div className="flex-table">
+              <div className="admin-table-panel admin-table-panel--compact">
+                <div className="admin-table-panel-scroll flex-table-container--compact">
+                  <div className="flex-table">
                   {/* 表头 */}
                   <div className="flex-table-header">
                     {conversationColumns.map((col, index) => (
                       <div
                         key={col.key}
-                        className="flex-table-cell flex-table-header-cell"
-                        style={{ width: `${getColumnWidth('conversations', index)}px`, minWidth: `${getColumnWidth('conversations', index)}px` }}
+                        className={`flex-table-cell flex-table-header-cell${col.key === 'checkbox' ? ' flex-table-cell--checkbox' : ''}`}
+                        style={getSelectionTableCellStyle('conversations', col, index)}
                       >
                         {col.key === 'checkbox' ? (
                           <input
@@ -1097,7 +1280,7 @@ export default function Admin() {
                         ) : (
                           <span>{col.label}</span>
                         )}
-                        {index < conversationColumns.length - 1 && (
+                        {index < conversationColumns.length - 1 && col.key !== 'checkbox' && (
                           <div
                             className="resizer"
                             onMouseDown={(e) => handleResizeStart(e, 'conversations', index)}
@@ -1120,8 +1303,8 @@ export default function Admin() {
                           {conversationColumns.map((col, index) => (
                             <div
                               key={col.key}
-                              className="flex-table-cell"
-                              style={{ width: `${getColumnWidth('conversations', index)}px`, minWidth: `${getColumnWidth('conversations', index)}px` }}
+                              className={`flex-table-cell${col.key === 'checkbox' ? ' flex-table-cell--checkbox' : ''}`}
+                              style={getSelectionTableCellStyle('conversations', col, index)}
                             >
                               {col.key === 'checkbox' && (
                                 <input
@@ -1160,6 +1343,7 @@ export default function Admin() {
                       ))
                     )}
                   </div>
+                </div>
                 </div>
                 <div className="admin-pagination">
                   <span className="admin-pagination-info">
@@ -1409,15 +1593,16 @@ export default function Admin() {
             )}
 
             {activeTab === 'messages' && (
-              <div className="flex-table-container">
-                <div className="flex-table">
+              <div className="admin-table-panel admin-table-panel--compact">
+                <div className="admin-table-panel-scroll flex-table-container--compact">
+                  <div className="flex-table">
                   {/* 表头 */}
                   <div className="flex-table-header">
                     {messageColumns.map((col, index) => (
                       <div
                         key={col.key}
-                        className="flex-table-cell flex-table-header-cell"
-                        style={{ width: `${getColumnWidth('messages', index)}px`, minWidth: `${getColumnWidth('messages', index)}px` }}
+                        className={`flex-table-cell flex-table-header-cell${col.key === 'checkbox' ? ' flex-table-cell--checkbox' : ''}`}
+                        style={getSelectionTableCellStyle('messages', col, index)}
                       >
                         {col.key === 'checkbox' ? (
                           <input
@@ -1429,7 +1614,7 @@ export default function Admin() {
                         ) : (
                           <span>{col.label}</span>
                         )}
-                        {index < messageColumns.length - 1 && (
+                        {index < messageColumns.length - 1 && col.key !== 'checkbox' && (
                           <div
                             className="resizer"
                             onMouseDown={(e) => handleResizeStart(e, 'messages', index)}
@@ -1452,8 +1637,8 @@ export default function Admin() {
                           {messageColumns.map((col, index) => (
                             <div
                               key={col.key}
-                              className="flex-table-cell"
-                              style={{ width: `${getColumnWidth('messages', index)}px`, minWidth: `${getColumnWidth('messages', index)}px` }}
+                              className={`flex-table-cell${col.key === 'checkbox' ? ' flex-table-cell--checkbox' : ''}`}
+                              style={getSelectionTableCellStyle('messages', col, index)}
                             >
                               {col.key === 'checkbox' && (
                                 <input
@@ -1488,6 +1673,7 @@ export default function Admin() {
                     )}
                   </div>
                 </div>
+                </div>
                 <div className="admin-pagination">
                   <span className="admin-pagination-info">
                     {messagesTotal === 0
@@ -1517,8 +1703,106 @@ export default function Admin() {
                 </div>
               </div>
             )}
-          </>
+
+            {activeTab === 'contextCompress' && (
+              <div className="admin-table-panel admin-table-panel--compact">
+                <p className="settings-card-desc" style={{ margin: '0 0 0.75rem' }}>
+                  仅列出存在 <code>context_summaries</code> 归档或 <code>active_context_summary_id</code> 的对话。
+                  点击「归档详情」可查看各版摘要正文与当前 active。
+                </p>
+                <div className="admin-table-panel-scroll flex-table-container--compact">
+                  <div className="flex-table">
+                    <div className="flex-table-header">
+                      {contextCompressColumns.map((col, index) => (
+                        <div
+                          key={col.key}
+                          className="flex-table-cell flex-table-header-cell"
+                          style={getContextCompressCellStyle(index)}
+                        >
+                          <span>{col.label}</span>
+                        </div>
+                      ))}
+                    </div>
+                    <div className="flex-table-body">
+                      {contextCompressItems.length === 0 ? (
+                        <div className="flex-table-row empty-row">
+                          <div className="flex-table-cell empty-cell" style={{ width: '100%' }}>
+                            暂无带压缩归档的对话（或当前页为空）
+                          </div>
+                        </div>
+                      ) : (
+                        contextCompressItems.map((row) => (
+                          <div key={`${row.user_id}:${row.id}`} className="flex-table-row">
+                            {contextCompressColumns.map((col, index) => (
+                              <div
+                                key={col.key}
+                                className="flex-table-cell"
+                                style={getContextCompressCellStyle(index)}
+                              >
+                                {col.key === 'id' && <span className="conversation-id">{row.id}</span>}
+                                {col.key === 'user_id' && row.user_id}
+                                {col.key === 'title' && (row.title || '新对话')}
+                                {col.key === 'message_count' && (row.message_count ?? 0)}
+                                {col.key === 'archive_count' && (row.archive_count ?? 0)}
+                                {col.key === 'active_context_summary_id' && (
+                                  <span className="conversation-id" title={row.active_context_summary_id || ''}>
+                                    {row.active_context_summary_id || '—'}
+                                  </span>
+                                )}
+                                {col.key === 'covers_exclusive_end' &&
+                                  (row.covers_exclusive_end != null ? row.covers_exclusive_end : '—')}
+                                {col.key === 'updated_at' &&
+                                  (row.updated_at ? formatDate(row.updated_at) : '—')}
+                                {col.key === 'detail' && (
+                                  <button
+                                    type="button"
+                                    className="view-button"
+                                    onClick={() => openContextCompressDetail(row)}
+                                  >
+                                    归档详情
+                                  </button>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  </div>
+                </div>
+                <div className="admin-pagination">
+                  <span className="admin-pagination-info">
+                    {contextCompressTotal === 0
+                      ? '暂无数据'
+                      : `第 ${contextCompressPageMeta.page} / ${contextCompressPageMeta.totalPages} 页，共 ${contextCompressTotal} 条`}
+                  </span>
+                  <button
+                    type="button"
+                    className="admin-pagination-btn"
+                    disabled={contextCompressPageMeta.page <= 1 || contextCompressTotal === 0}
+                    onClick={() => adminSetCcPage(contextCompressPageMeta.page - 1)}
+                  >
+                    上一页
+                  </button>
+                  <button
+                    type="button"
+                    className="admin-pagination-btn"
+                    disabled={
+                      contextCompressTotal === 0 ||
+                      contextCompressPageMeta.totalPages === 0 ||
+                      contextCompressPageMeta.page >= contextCompressPageMeta.totalPages
+                    }
+                    onClick={() => adminSetCcPage(contextCompressPageMeta.page + 1)}
+                  >
+                    下一页
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
         )}
+      </div>
+        </div>
       </div>
 
       {/* JSON 源码弹窗 */}
@@ -1584,6 +1868,84 @@ export default function Admin() {
             <div className="modal-footer">
               <button type="button" className="modal-close-button-footer" onClick={() => setAndroidDeletePending(null)}>取消</button>
               <button type="button" className="admin-desktop-delete-confirm-btn" onClick={() => deleteAndroidRelease(androidDeletePending.version)}>确定删除</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {ccDetail.open && (
+        <div className="modal-overlay" onClick={closeContextCompressDetail}>
+          <div
+            className="modal-content admin-cc-detail-modal"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="modal-header">
+              <h2>上下文压缩归档</h2>
+              <button
+                type="button"
+                className="modal-close-button"
+                onClick={closeContextCompressDetail}
+              >
+                ×
+              </button>
+            </div>
+            <div className="modal-body">
+              {ccDetail.loading && <p>加载中…</p>}
+              {ccDetail.error && !ccDetail.loading && (
+                <p className="admin-cc-detail-error">{ccDetail.error}</p>
+              )}
+              {ccDetail.data && !ccDetail.loading && (
+                <>
+                  <p className="settings-card-desc" style={{ marginBottom: '0.75rem' }}>
+                    对话 <code>{ccDetail.data.conversation_id}</code> · 用户{' '}
+                    <code>{ccDetail.data.user_id}</code>
+                    {ccDetail.data.title ? ` · ${ccDetail.data.title}` : ''}
+                    <br />
+                    服务端压缩开关（config）：{' '}
+                    <strong>{ccDetail.data.compress_enabled_runtime ? '已启用' : '未启用'}</strong>
+                    {' · '}
+                    当前 active ID：{' '}
+                    <code>{ccDetail.data.active_context_summary_id || '—'}</code>
+                  </p>
+                  {(ccDetail.data.context_summaries || []).length === 0 ? (
+                    <p>无归档条目（仅可能存在孤立的 active 指针）。</p>
+                  ) : (
+                    (ccDetail.data.context_summaries || []).map((s, i) => {
+                      const isActive = ccDetail.data.active_context_summary_id === s?.id;
+                      return (
+                        <div
+                          key={s?.id || i}
+                          className={`admin-cc-detail-summary${isActive ? ' is-active' : ''}`}
+                        >
+                          <div className="admin-cc-detail-summary-meta">
+                            <strong>{s?.id || '(无 id)'}</strong>
+                            {isActive && <span className="admin-cc-detail-badge">当前 active</span>}
+                            <span className="admin-cc-detail-meta-bits">
+                              {s?.created_at ? `创建 ${formatDate(s.created_at)}` : ''}
+                              {s?.covers_exclusive_end != null
+                                ? ` · 覆盖至下标 ${s.covers_exclusive_end}`
+                                : ''}
+                              {s?.supersedes ? ` · 接替 ${s.supersedes}` : ''}
+                            </span>
+                          </div>
+                          <pre className="admin-cc-detail-summary-text">
+                            {(s?.summary_text || '').trim() || '（无正文）'}
+                          </pre>
+                        </div>
+                      );
+                    })
+                  )}
+                </>
+              )}
+            </div>
+            <div className="modal-footer">
+              <button
+                type="button"
+                className="modal-close-button-footer"
+                onClick={closeContextCompressDetail}
+              >
+                关闭
+              </button>
             </div>
           </div>
         </div>

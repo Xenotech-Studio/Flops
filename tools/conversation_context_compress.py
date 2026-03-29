@@ -5,6 +5,7 @@
 - context_summaries：归档，只追加不删
 - active_context_summary_id：当前用于 LLM 投影的一条
 - covers_exclusive_end：该摘要覆盖 canonical messages[0:covers_exclusive_end]；LLM 侧用一条 system 摘要 + 从该下标起的逐条展开
+- 截断/重新生成导致 active 的 covers_exclusive_end 超出当前长度时：先在归档里按「尾部明文条数」区间重选一条；否则清空 active，由下一轮 maybe_compress 用 len-KEEP_LAST 生成新摘要
 
 启用与阈值：在仓库根目录的 config.py 中设置（见 config_sample.py 示例）。
 """
@@ -119,6 +120,31 @@ def min_new_messages() -> int:
     return _cfg_int("FLOPS_CONTEXT_COMPRESS_MIN_NEW", 10)
 
 
+def rollback_min_verbatim_tail() -> int:
+    """
+    回退后从归档重选摘要时：尾部明文条数 (len - covers_exclusive_end) 的下限。
+    未配置（0）时为 max(KEEP_LAST, MIN_NEW)。
+    """
+    v = _cfg_int("FLOPS_CONTEXT_COMPRESS_ROLLBACK_MIN_VERBATIM", 0)
+    if v > 0:
+        return max(1, v)
+    return max(keep_last_n(), min_new_messages())
+
+
+def rollback_max_verbatim_tail() -> int:
+    """
+    回退重选时尾部明文条数上限（不至于过多）；未配置（0）时自动为
+    max(120, MIN_TOTAL*3, KEEP_LAST*10)，且不小于下限。
+    """
+    lo = rollback_min_verbatim_tail()
+    v = _cfg_int("FLOPS_CONTEXT_COMPRESS_ROLLBACK_MAX_VERBATIM", 0)
+    if v > 0:
+        return max(v, lo)
+    keep = keep_last_n()
+    mt = min_total_messages()
+    return max(lo, 120, mt * 3, keep * 10)
+
+
 def _utc_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -197,31 +223,97 @@ def _get_active_summary(conversation: dict) -> Optional[dict]:
     return None
 
 
+def _try_rehome_context_summary_from_archive(conversation: dict, msg_len: int) -> bool:
+    """
+    在 context_summaries 中寻找仍适用于当前长度的记录：0 <= covers_exclusive_end <= msg_len，
+    且尾部明文条数 (msg_len - E) 落在 [rollback_min_verbatim_tail, rollback_max_verbatim_tail]。
+    若有多个，取 covers_exclusive_end 最大者（压缩最强）。成功则设置 active_context_summary_id。
+    """
+    if msg_len <= 0:
+        return False
+    summaries = conversation.get("context_summaries") or []
+    if not isinstance(summaries, list):
+        return False
+    lo = rollback_min_verbatim_tail()
+    hi = rollback_max_verbatim_tail()
+    if lo > hi:
+        hi = lo
+
+    best_e: int = -1
+    best_id: Optional[str] = None
+    for s in summaries:
+        if not isinstance(s, dict):
+            continue
+        e = s.get("covers_exclusive_end")
+        if not isinstance(e, int) or e < 0 or e > msg_len:
+            continue
+        st = (s.get("summary_text") or "").strip()
+        if len(st) < 40:
+            continue
+        sid = s.get("id")
+        if not isinstance(sid, str) or not sid:
+            continue
+        tail = msg_len - e
+        if tail < lo or tail > hi:
+            continue
+        if e > best_e:
+            best_e = e
+            best_id = sid
+
+    if best_id is None:
+        return False
+    conversation["active_context_summary_id"] = best_id
+    logger.info(
+        "context_compress: rehomed active to summary id=%s covers_exclusive_end=%s "
+        "(len=%s verbatim_tail=%s, bounds=[%s,%s])",
+        best_id,
+        best_e,
+        msg_len,
+        msg_len - best_e,
+        lo,
+        hi,
+    )
+    return True
+
+
 def repair_stale_context_summary(conversation: dict) -> bool:
-    """若 active 的覆盖终点已超过当前消息长度（回退编辑等），则取消 active，归档记录保留。返回是否改动了会话字段（需写回 Redis）。"""
+    """
+    若 active 无效（covers_exclusive_end 非法或大于当前消息长度，常见于截断/重新生成回退）：
+    先在 context_summaries 归档中按「尾部明文条数在配置的合理区间内」重选一条启用；
+    若无合适记录则清空 active（随后 maybe_compress 可按 len - KEEP_LAST 生成新摘要）。
+    返回是否改动了会话字段（需写回 Redis）。
+    """
     summaries = conversation.get("context_summaries")
     if not isinstance(summaries, list):
         conversation["context_summaries"] = []
     msgs = conversation.get("messages") or []
+    if not isinstance(msgs, list):
+        msgs = []
+    L = len(msgs)
+
     active = _get_active_summary(conversation)
     if not active:
         if conversation.get("active_context_summary_id"):
             conversation["active_context_summary_id"] = None
             return True
         return False
+
     end_exc = active.get("covers_exclusive_end")
-    if not isinstance(end_exc, int) or end_exc < 0:
-        conversation["active_context_summary_id"] = None
+    stale = not isinstance(end_exc, int) or end_exc < 0 or end_exc > L
+    if not stale:
+        return False
+
+    logger.info(
+        "context_compress: active stale (covers_exclusive_end=%s len=%s), trying archive rehome",
+        end_exc,
+        L,
+    )
+    if _try_rehome_context_summary_from_archive(conversation, L):
         return True
-    if end_exc > len(msgs):
-        logger.info(
-            "context_compress: active summary covers_exclusive_end=%s > len(messages)=%s, clearing active",
-            end_exc,
-            len(msgs),
-        )
-        conversation["active_context_summary_id"] = None
-        return True
-    return False
+
+    logger.info("context_compress: no archive rehome candidate, clearing active")
+    conversation["active_context_summary_id"] = None
+    return True
 
 
 def _call_summary_llm(
@@ -366,6 +458,41 @@ def _default_format_metadata(meta: dict) -> str:
     return "; ".join(parts) if parts else ""
 
 
+def _adjust_tail_start_for_tool_protocol(messages: List[dict], start_idx: int) -> int:
+    """
+    压缩切分点落在「工具轮」中间时，尾部会从 role=tool 开始；OpenAI/Dashscope 等要求 tool
+    必须紧跟在带 tool_calls 的 assistant 之后。若检测到以 tool 开头，则向前对齐到该轮 assistant，
+    否则丢弃首部孤立的 tool 块。
+    """
+    n = len(messages)
+    if start_idx <= 0 or start_idx >= n:
+        return start_idx
+    if messages[start_idx].get("role") != "tool":
+        return start_idx
+    j = start_idx - 1
+    while j >= 0 and messages[j].get("role") == "tool":
+        j -= 1
+    if j >= 0 and messages[j].get("role") == "assistant" and messages[j].get("tool_calls"):
+        if j < start_idx:
+            logger.info(
+                "context_compress: tail start %s was tool; extended backward to assistant with tool_calls at %s",
+                start_idx,
+                j,
+            )
+        return j
+    k = start_idx
+    while k < n and messages[k].get("role") == "tool":
+        k += 1
+    if k > start_idx:
+        logger.warning(
+            "context_compress: orphan tool block at tail start %s..%s, skipping to %s",
+            start_idx,
+            k - 1,
+            k,
+        )
+    return k
+
+
 def expand_canonical_to_llm_messages(
     messages: List[dict],
     *,
@@ -422,9 +549,10 @@ def build_llm_messages_with_context_projection(
     if end_exc > len(messages):
         return expand_canonical_to_llm_messages(messages, format_metadata=format_metadata)
 
+    tail_start = _adjust_tail_start_for_tool_protocol(messages, end_exc)
     tail = expand_canonical_to_llm_messages(
         messages,
-        start_idx=end_exc,
+        start_idx=tail_start,
         format_metadata=format_metadata,
     )
     prefix = {
