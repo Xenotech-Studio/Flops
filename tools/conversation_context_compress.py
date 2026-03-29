@@ -1,13 +1,17 @@
 """
-对话上下文压缩（首版）：与逐条 Redis 历史共存；仅影响发给 LLM 的 messages 投影。
+对话上下文压缩：与逐条 Redis 历史共存；仅影响发给 LLM 的 messages 投影。
 
 设计要点：
-- context_summaries：归档，只追加不删
+- context_summaries：归档；选定 active 后会删掉 covers_exclusive_end 大于选定值的归档（更「激进」的旧摘要）
 - active_context_summary_id：当前用于 LLM 投影的一条
-- covers_exclusive_end：该摘要覆盖 canonical messages[0:covers_exclusive_end]；LLM 侧用一条 system 摘要 + 从该下标起的逐条展开
-- 截断/重新生成导致 active 的 covers_exclusive_end 超出当前长度时：先在归档里按「尾部明文条数」区间重选一条；否则清空 active，由下一轮 maybe_compress 用 len-KEEP_LAST 生成新摘要
+- covers_exclusive_end = x：摘要覆盖 messages[0:x)，LLM 为 system 摘要 + messages[x:] 逐条展开（经 tool 协议对齐）
+- 配置 FLOPS_CONTEXT_COMPRESS_VERBATIM_{MIN,MAX}_CHARS：未压缩尾部在「进主模型 L1 口径」下的字符数目标区间 [MIN, MAX]
+- 当当前尾部字数 > MAX 时触发压缩；切分点 x 取「在 [MIN,MAX] 内尽量多压摘要」即最大的可行 x（不可行时退化为尽量满足 MIN）
+- repair：先校验 active 是否长度合法且尾部字数在 [MIN,MAX]；否则在归档中选尾部在区间内的记录里 covers_exclusive_end 最大者，并 prune
 
-启用与阈值：在仓库根目录的 config.py 中设置（见 config_sample.py 示例）。
+启用与阈值：config.py（见 config_sample.py）。
+
+工具结果软裁剪（L1）：仅影响发给主模型与压缩摘要的 tool 文本，Redis 仍存全文。
 """
 from __future__ import annotations
 
@@ -20,6 +24,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import litellm
 
 from tools.auxiliary_litellm import auxiliary_task_litellm_bundle
+from tools.conversation_redis_store import save_merged_conversation
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +53,16 @@ def _cfg_int(name: str, default: int) -> int:
     v = getattr(_flops_config, name, default)
     try:
         return max(1, int(v))
+    except (TypeError, ValueError):
+        return default
+
+
+def _cfg_int_nonneg(name: str, default: int = 0) -> int:
+    if _flops_config is None:
+        return default
+    v = getattr(_flops_config, name, default)
+    try:
+        return max(0, int(v))
     except (TypeError, ValueError):
         return default
 
@@ -108,41 +123,95 @@ def context_compress_enabled() -> bool:
     return _cfg_bool("FLOPS_CONTEXT_COMPRESS_ENABLED", False)
 
 
-def keep_last_n() -> int:
-    return _cfg_int("FLOPS_CONTEXT_COMPRESS_KEEP_LAST", 8)
+def verbatim_min_chars() -> int:
+    """未压缩尾部（L1 投影）目标下限字符数；默认 8000。"""
+    return max(0, _cfg_int_nonneg("FLOPS_CONTEXT_COMPRESS_VERBATIM_MIN_CHARS", 8_000))
 
 
-def min_total_messages() -> int:
-    return _cfg_int("FLOPS_CONTEXT_COMPRESS_MIN_TOTAL", 20)
+def verbatim_max_chars_limit() -> int:
+    """未压缩尾部（L1 投影）上限；超过则触发压缩。未配置或非法时默认 120000。"""
+    if _flops_config is None:
+        return 120_000
+    v = getattr(_flops_config, "FLOPS_CONTEXT_COMPRESS_VERBATIM_MAX_CHARS", 120_000)
+    try:
+        mx = int(v)
+    except (TypeError, ValueError):
+        mx = 120_000
+    if mx <= 0:
+        mx = 120_000
+    return mx
 
 
-def min_new_messages() -> int:
-    return _cfg_int("FLOPS_CONTEXT_COMPRESS_MIN_NEW", 10)
+def verbatim_bounds() -> Tuple[int, int]:
+    """返回 (MIN, MAX)，且保证 MAX > MIN。"""
+    mn = verbatim_min_chars()
+    mx = verbatim_max_chars_limit()
+    if mx <= mn:
+        mx = mn + 1
+    return mn, mx
 
 
-def rollback_min_verbatim_tail() -> int:
+def context_compress_verbatim_bounds() -> Dict[str, int]:
+    """供管理接口等读取生效区间。"""
+    mn, mx = verbatim_bounds()
+    return {"verbatim_min_chars": mn, "verbatim_max_chars": mx}
+
+
+def tool_soft_trim_enabled() -> bool:
+    """是否对 role=tool 的 content 做头尾保留、中间省略（主模型与压缩摘要均适用）。"""
+    return _cfg_bool("FLOPS_TOOL_SOFT_TRIM_ENABLED", True)
+
+
+def tool_soft_trim_max_chars() -> int:
+    return max(200, _cfg_int("FLOPS_TOOL_SOFT_TRIM_MAX_CHARS", 4000))
+
+
+def tool_soft_trim_head_chars() -> int:
+    return max(0, _cfg_int("FLOPS_TOOL_SOFT_TRIM_HEAD_CHARS", 1500))
+
+
+def tool_soft_trim_tail_chars() -> int:
+    return max(0, _cfg_int("FLOPS_TOOL_SOFT_TRIM_TAIL_CHARS", 1500))
+
+
+def soft_trim_tool_text(s: str) -> str:
     """
-    回退后从归档重选摘要时：尾部明文条数 (len - covers_exclusive_end) 的下限。
-    未配置（0）时为 max(KEEP_LAST, MIN_NEW)。
+    超过 max 字符时保留头、尾各一段，中间用省略标记（与 OpenClaw context-pruning 软裁剪同思路）。
+    未超长则原样返回。
     """
-    v = _cfg_int("FLOPS_CONTEXT_COMPRESS_ROLLBACK_MIN_VERBATIM", 0)
-    if v > 0:
-        return max(1, v)
-    return max(keep_last_n(), min_new_messages())
+    if not tool_soft_trim_enabled() or not s:
+        return s
+    max_c = tool_soft_trim_max_chars()
+    if len(s) <= max_c:
+        return s
+    head_n = tool_soft_trim_head_chars()
+    tail_n = tool_soft_trim_tail_chars()
+    marker = "\n...[middle omitted {n} chars]...\n"
+    marker_room = len(marker.format(n=0)) + 32
+    budget = max_c - marker_room
+    if budget < 64:
+        return s[:max_c] + f"\n...[truncated {len(s) - max_c} chars]"
+    h = min(head_n, budget // 2)
+    t = min(tail_n, budget - h)
+    if h + t == 0 or h + t >= len(s):
+        return s[:max_c] + f"\n...[truncated {len(s) - max_c} chars]"
+    omitted = len(s) - h - t
+    mid = marker.format(n=omitted)
+    return s[:h] + mid + s[len(s) - t :]
 
 
-def rollback_max_verbatim_tail() -> int:
-    """
-    回退重选时尾部明文条数上限（不至于过多）；未配置（0）时自动为
-    max(120, MIN_TOTAL*3, KEEP_LAST*10)，且不小于下限。
-    """
-    lo = rollback_min_verbatim_tail()
-    v = _cfg_int("FLOPS_CONTEXT_COMPRESS_ROLLBACK_MAX_VERBATIM", 0)
-    if v > 0:
-        return max(v, lo)
-    keep = keep_last_n()
-    mt = min_total_messages()
-    return max(lo, 120, mt * 3, keep * 10)
+def tool_content_to_trimmed_str(content: Any) -> str:
+    """将 tool 消息的 content 规范为字符串再软裁剪。"""
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        raw = content
+    else:
+        try:
+            raw = json.dumps(content, ensure_ascii=False)
+        except (TypeError, ValueError):
+            raw = str(content)
+    return soft_trim_tool_text(raw)
 
 
 def _utc_iso() -> str:
@@ -169,14 +238,102 @@ def _text_from_content(content: Any, max_chars: int = 8000) -> str:
     return s
 
 
+_METADATA_LINE_PREFIX = "Message metadata (not user speech): "
+
+
+def _assistant_projection_char_weight(m: dict) -> int:
+    """与 expand 一致：正文 + tool_calls 的 arguments 字符串长度（未再截断）。"""
+    w = len(_text_from_content(m.get("content"), 10**9))
+    tcs = m.get("tool_calls")
+    if not isinstance(tcs, list):
+        return w
+    for tc in tcs:
+        if not isinstance(tc, dict):
+            continue
+        fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+        if not isinstance(fn, dict):
+            continue
+        args = fn.get("arguments")
+        if isinstance(args, str):
+            arg_s = args
+        else:
+            try:
+                arg_s = json.dumps(args, ensure_ascii=False)
+            except (TypeError, ValueError):
+                arg_s = str(args)
+        w += len(arg_s)
+    return w
+
+
+def _verbatim_slice_char_count(
+    messages: List[dict],
+    start: int,
+    end: int,
+    format_metadata: Callable[[dict], str],
+) -> int:
+    """messages[start:end) 在进主模型口径下的累计字符（与 _projection_char_weight 一致）。"""
+    total = 0
+    for i in range(max(0, start), min(end, len(messages))):
+        m = messages[i]
+        if isinstance(m, dict):
+            total += _projection_char_weight(m, format_metadata)
+    return total
+
+
+def _prune_context_summaries_above_exclusive_end(conversation: dict, cap_exclusive_end: int) -> bool:
+    """删除 covers_exclusive_end > cap 的归档（覆盖范围更激进的旧摘要）。返回是否改动了列表。"""
+    summaries = conversation.get("context_summaries")
+    if not isinstance(summaries, list):
+        return False
+    kept: List[dict] = []
+    for s in summaries:
+        if not isinstance(s, dict):
+            continue
+        ex = s.get("covers_exclusive_end")
+        if isinstance(ex, int) and ex > cap_exclusive_end:
+            continue
+        kept.append(s)
+    if len(kept) == len(summaries):
+        return False
+    n_drop = len(summaries) - len(kept)
+    conversation["context_summaries"] = kept
+    logger.info(
+        "context_compress: pruned %s archive record(s) with covers_exclusive_end > %s",
+        n_drop,
+        cap_exclusive_end,
+    )
+    return True
+
+
+def _projection_char_weight(msg: dict, format_metadata: Callable[[dict], str]) -> int:
+    """
+    单条 canonical 消息在「进主模型」口径下的字符权重：tool 用 L1 后长度；
+    user 含 metadata 前置 system 等价长度；assistant 含 tool_calls 参数。
+    """
+    if not isinstance(msg, dict):
+        return 0
+    role = msg.get("role") or ""
+    if role == "user":
+        w = len(_text_from_content(msg.get("content"), 10**9))
+        meta = msg.get("metadata")
+        if isinstance(meta, dict):
+            ms = format_metadata(meta).strip()
+            if ms:
+                w += len(_METADATA_LINE_PREFIX) + len(ms)
+        return w
+    if role == "assistant":
+        return _assistant_projection_char_weight(msg)
+    if role == "tool":
+        return len(tool_content_to_trimmed_str(msg.get("content")))
+    return len(_text_from_content(msg.get("content"), 10**9))
+
+
 def serialize_messages_for_summary(
     messages: List[dict],
     start: int,
     end: int,
-    *,
-    tool_body_max: int = 2000,
 ) -> str:
-    """闭区间逻辑：[start, end) 与 Python slice 一致。"""
+    """闭区间逻辑：[start, end) 与 Python slice 一致。tool 行使用与主模型相同的软裁剪。"""
     lines: List[str] = []
     for i in range(max(0, start), min(end, len(messages))):
         m = messages[i]
@@ -202,10 +359,7 @@ def serialize_messages_for_summary(
                         arg_s = arg_s[:1200] + "..."
                     lines.append(f"[Assistant tool]: {name}({arg_s})")
         elif role == "tool":
-            raw = m.get("content")
-            s = raw if isinstance(raw, str) else json.dumps(raw, ensure_ascii=False)
-            if len(s) > tool_body_max:
-                s = s[:tool_body_max] + f"\n...[truncated {len(s) - tool_body_max}]"
+            s = tool_content_to_trimmed_str(m.get("content"))
             tid = m.get("tool_call_id") or ""
             lines.append(f"[Tool {tid}]: {s}")
         else:
@@ -225,27 +379,27 @@ def _get_active_summary(conversation: dict) -> Optional[dict]:
 
 def _try_rehome_context_summary_from_archive(conversation: dict, msg_len: int) -> bool:
     """
-    在 context_summaries 中寻找仍适用于当前长度的记录：0 <= covers_exclusive_end <= msg_len，
-    且尾部明文条数 (msg_len - E) 落在 [rollback_min_verbatim_tail, rollback_max_verbatim_tail]。
-    若有多个，取 covers_exclusive_end 最大者（压缩最强）。成功则设置 active_context_summary_id。
+    在归档中寻找 0 <= covers_exclusive_end <= msg_len 且尾部 L1 字符数在 [MIN,MAX] 内的记录；
+    若有多个，取 covers_exclusive_end 最大者。成功则设 active 并 prune 掉 e 更大的归档。
     """
     if msg_len <= 0:
         return False
     summaries = conversation.get("context_summaries") or []
     if not isinstance(summaries, list):
         return False
-    lo = rollback_min_verbatim_tail()
-    hi = rollback_max_verbatim_tail()
-    if lo > hi:
-        hi = lo
+    msgs_raw = conversation.get("messages")
+    msgs: List[dict] = msgs_raw if isinstance(msgs_raw, list) else []
+    fmt = _default_format_metadata
+    lo_c, hi_c = verbatim_bounds()
 
     best_e: int = -1
     best_id: Optional[str] = None
+    best_tail_chars: int = 0
     for s in summaries:
         if not isinstance(s, dict):
             continue
         e = s.get("covers_exclusive_end")
-        if not isinstance(e, int) or e < 0 or e > msg_len:
+        if not isinstance(e, int) or e < 0 or e > msg_len or e == msg_len:
             continue
         st = (s.get("summary_text") or "").strip()
         if len(st) < 40:
@@ -253,34 +407,35 @@ def _try_rehome_context_summary_from_archive(conversation: dict, msg_len: int) -
         sid = s.get("id")
         if not isinstance(sid, str) or not sid:
             continue
-        tail = msg_len - e
-        if tail < lo or tail > hi:
+        tail_chars = _verbatim_slice_char_count(msgs, e, msg_len, fmt)
+        if tail_chars < lo_c or tail_chars > hi_c:
             continue
         if e > best_e:
             best_e = e
             best_id = sid
+            best_tail_chars = tail_chars
 
     if best_id is None:
         return False
     conversation["active_context_summary_id"] = best_id
+    _prune_context_summaries_above_exclusive_end(conversation, best_e)
     logger.info(
         "context_compress: rehomed active to summary id=%s covers_exclusive_end=%s "
-        "(len=%s verbatim_tail=%s, bounds=[%s,%s])",
+        "(len=%s tail_chars=%s char_bounds=[%s,%s])",
         best_id,
         best_e,
         msg_len,
-        msg_len - best_e,
-        lo,
-        hi,
+        best_tail_chars,
+        lo_c,
+        hi_c,
     )
     return True
 
 
 def repair_stale_context_summary(conversation: dict) -> bool:
     """
-    若 active 无效（covers_exclusive_end 非法或大于当前消息长度，常见于截断/重新生成回退）：
-    先在 context_summaries 归档中按「尾部明文条数在配置的合理区间内」重选一条启用；
-    若无合适记录则清空 active（随后 maybe_compress 可按 len - KEEP_LAST 生成新摘要）。
+    修正 active：长度越界时从归档重选；否则若当前尾部 L1 字符不在 [MIN,MAX] 也重选。
+    重选成功后 prune 更激进的归档；若无候选则清空 active。
     返回是否改动了会话字段（需写回 Redis）。
     """
     summaries = conversation.get("context_summaries")
@@ -290,6 +445,8 @@ def repair_stale_context_summary(conversation: dict) -> bool:
     if not isinstance(msgs, list):
         msgs = []
     L = len(msgs)
+    fmt = _default_format_metadata
+    lo_c, hi_c = verbatim_bounds()
 
     active = _get_active_summary(conversation)
     if not active:
@@ -299,9 +456,27 @@ def repair_stale_context_summary(conversation: dict) -> bool:
         return False
 
     end_exc = active.get("covers_exclusive_end")
-    stale = not isinstance(end_exc, int) or end_exc < 0 or end_exc > L
-    if not stale:
-        return False
+    stale_len = (
+        not isinstance(end_exc, int)
+        or end_exc < 0
+        or end_exc > L
+        or end_exc == L
+    )
+    if not stale_len:
+        tail_c = _verbatim_slice_char_count(msgs, end_exc, L, fmt)
+        if lo_c <= tail_c <= hi_c:
+            return False
+        logger.info(
+            "context_compress: active tail_chars=%s outside [%s,%s], trying archive rehome",
+            tail_c,
+            lo_c,
+            hi_c,
+        )
+        if _try_rehome_context_summary_from_archive(conversation, L):
+            return True
+        logger.info("context_compress: no rehome candidate for out-of-band tail, clearing active")
+        conversation["active_context_summary_id"] = None
+        return True
 
     logger.info(
         "context_compress: active stale (covers_exclusive_end=%s len=%s), trying archive rehome",
@@ -368,12 +543,11 @@ def maybe_compress_and_update_conversation(
     msgs = conversation.get("messages")
     if not isinstance(msgs, list):
         return conversation, False
+    if len(msgs) < 2:
+        return conversation, False
 
-    keep = keep_last_n()
-    if len(msgs) <= keep + 1:
-        return conversation, False
-    if len(msgs) < min_total_messages():
-        return conversation, False
+    lo_c, hi_c = verbatim_bounds()
+    fmt = _default_format_metadata
 
     active = _get_active_summary(conversation)
     prev_end = 0
@@ -382,11 +556,23 @@ def maybe_compress_and_update_conversation(
         prev_end = max(0, int(active["covers_exclusive_end"]))
         prev_text = (active.get("summary_text") or "").strip()
 
-    new_until = len(msgs) - keep
-    if new_until <= prev_end:
+    tail_now = _verbatim_slice_char_count(msgs, prev_end, len(msgs), fmt)
+    if tail_now <= hi_c:
         return conversation, False
-    new_span_len = new_until - prev_end
-    if new_span_len < min_new_messages():
+
+    new_until = _compute_ideal_covers_exclusive_end(msgs, lo_c, hi_c, fmt)
+    if new_until <= 0 or new_until >= len(msgs):
+        return conversation, False
+    if new_until <= prev_end:
+        logger.warning(
+            "[%s] context_compress: tail_chars=%s > max=%s but ideal covers_exclusive_end=%s "
+            "does not advance past prev_end=%s; skip",
+            request_id,
+            tail_now,
+            hi_c,
+            new_until,
+            prev_end,
+        )
         return conversation, False
 
     transcript = serialize_messages_for_summary(msgs, prev_end, new_until)
@@ -428,9 +614,10 @@ def maybe_compress_and_update_conversation(
     }
     summaries.append(record)
     conversation["active_context_summary_id"] = new_id
+    _prune_context_summaries_above_exclusive_end(conversation, new_until)
 
     try:
-        redis_client.set(redis_key, json.dumps(conversation))
+        save_merged_conversation(redis_client, redis_key, conversation)
         logger.info(
             "[%s] context_compress: new summary id=%s covers_exclusive_end=%s archived=%s",
             request_id,
@@ -493,6 +680,47 @@ def _adjust_tail_start_for_tool_protocol(messages: List[dict], start_idx: int) -
     return k
 
 
+def _compute_ideal_covers_exclusive_end(
+    messages: List[dict],
+    min_c: int,
+    max_c: int,
+    format_metadata: Callable[[dict], str],
+) -> int:
+    """
+    目标：选 x 使尾部 [x,L) 的 L1 字符和落在 [min_c, max_c] 时，取最大的 x（尽量多压进摘要）。
+    若不存在，退化为满足尾部 >= min_c 的最小尾部（最小 x）对应的切分，再经 tool 协议修正。
+    """
+    L = len(messages)
+    if L <= 0:
+        return 0
+    mc = max(0, min_c)
+    xc = max(mc + 1, max_c)
+
+    suffix = [0] * (L + 1)
+    for i in range(L - 1, -1, -1):
+        m = messages[i]
+        w = _projection_char_weight(m, format_metadata) if isinstance(m, dict) else 0
+        suffix[i] = suffix[i + 1] + w
+
+    best_feasible = -1
+    for n in range(L):
+        s = suffix[n]
+        if mc <= s <= xc:
+            best_feasible = n
+
+    if best_feasible >= 0:
+        raw = best_feasible
+    else:
+        raw = 0
+        for n in range(L - 1, -1, -1):
+            if suffix[n] >= mc:
+                raw = n
+                break
+    if raw >= L:
+        raw = max(0, L - 1)
+    return _adjust_tail_start_for_tool_protocol(messages, raw)
+
+
 def expand_canonical_to_llm_messages(
     messages: List[dict],
     *,
@@ -513,12 +741,16 @@ def expand_canonical_to_llm_messages(
                 out.append(
                     {
                         "role": "system",
-                        "content": f"Message metadata (not user speech): {meta_str}",
+                        "content": _METADATA_LINE_PREFIX + meta_str,
                     }
                 )
             out.append({"role": "user", "content": msg.get("content")})
         else:
-            out.append({"role": msg.get("role"), "content": msg.get("content")})
+            role = msg.get("role")
+            content: Any = msg.get("content")
+            if role == "tool":
+                content = tool_content_to_trimmed_str(content)
+            out.append({"role": role, "content": content})
             llm_msg = out[-1]
             if "tool_calls" in msg:
                 llm_msg["tool_calls"] = msg["tool_calls"]

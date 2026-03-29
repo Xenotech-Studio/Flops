@@ -65,11 +65,16 @@ FLOPS_DEBUG_LLM_LOG_MAX_CHARS = 2_000_000
 # --------------------
 # 开启后，在对话足够长时会用辅助模型（与标题生成同源的 title 链路）生成摘要并写入会话；
 # UI 仍显示完整 messages，模型侧为「system 摘要 + 尾部逐条」。
-# FLOPS_CONTEXT_COMPRESS_ENABLED = True
-# FLOPS_CONTEXT_COMPRESS_KEEP_LAST = 8       # 尾部保留条数（canonical messages）
-# FLOPS_CONTEXT_COMPRESS_MIN_TOTAL = 20      # 至少多少条消息才考虑压缩
-# FLOPS_CONTEXT_COMPRESS_MIN_NEW = 10        # 相对上次覆盖终点至少新增多少条才触发新一轮压缩
-# 截断/重新生成后 active 失效时，从 context_summaries 里重选摘要：尾部明文条数 = len(messages)-covers_exclusive_end
-# FLOPS_CONTEXT_COMPRESS_ROLLBACK_MIN_VERBATIM = 0   # 下限；0 表示用 max(KEEP_LAST, MIN_NEW)
-# FLOPS_CONTEXT_COMPRESS_ROLLBACK_MAX_VERBATIM = 0   # 上限；0 表示自动 max(120, MIN_TOTAL*3, KEEP_LAST*10)
+# 未压缩尾部字数按「进主模型 L1 口径」（tool 为软裁剪后长度）。区间 [MIN, MAX]：
+# - 当前尾部 > MAX 时触发压缩；切分点尽量使新尾部落在 [MIN,MAX]（并尽量多压进摘要）
+# - repair / 归档重选：只保留尾部在 [MIN,MAX] 的候选，取 covers_exclusive_end 最大者；并删除更激进旧归档
+FLOPS_CONTEXT_COMPRESS_ENABLED = True
+FLOPS_CONTEXT_COMPRESS_VERBATIM_MIN_CHARS = 10000
+FLOPS_CONTEXT_COMPRESS_VERBATIM_MAX_CHARS = 20000
+
+# 工具结果软裁剪（L1）：仅改写发给主模型与压缩摘要模型的 tool 文本；Redis/UI 仍为全文
+# FLOPS_TOOL_SOFT_TRIM_ENABLED = True
+# FLOPS_TOOL_SOFT_TRIM_MAX_CHARS = 4000   # 超过此长度才裁剪；总输出约在此量级内
+# FLOPS_TOOL_SOFT_TRIM_HEAD_CHARS = 1500  # 保留开头字符数
+# FLOPS_TOOL_SOFT_TRIM_TAIL_CHARS = 1500  # 保留结尾字符数
 
