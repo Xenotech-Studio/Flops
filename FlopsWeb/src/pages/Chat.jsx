@@ -1955,6 +1955,36 @@ export default function Chat({ routeConversationId }) {
             }
             return null;
           })}
+          {!conversationFetchLoading &&
+            messages.length > 0 &&
+            (() => {
+              const lastMsg = messages[messages.length - 1];
+              const showNoAssistantReplyHint =
+                !loading && !streaming && lastMsg?.role === 'user';
+              const noReplyAfterUserIndex = showNoAssistantReplyHint
+                ? messages.filter((m) => m.role === 'user').length - 1
+                : -1;
+              if (!showNoAssistantReplyHint || noReplyAfterUserIndex < 0) return null;
+              const regenDisabled =
+                !conversationId || loading || streaming || conversationFetchLoading;
+              return (
+                <div className="assistant-bubble-wrap" key="no-assistant-reply-hint">
+                  <div className="bubble assistant-bubble">
+                    <span className="bubble-role">{assistantBubbleName}</span>
+                    <div className="tool-cards-wrap">
+                      <div className="assistant-text-block assistant-empty-reply-block">
+                        <MarkdownContent
+                          text="Flops未回复任何内容"
+                          showRegenerateButton
+                          onRegenerate={() => handleRegenerate(noReplyAfterUserIndex)}
+                          regenerateDisabled={regenDisabled}
+                        />
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              );
+            })()}
           {!conversationFetchLoading && streaming ? (
             <div className="assistant-bubble-wrap">
               <div className="bubble assistant-bubble">
