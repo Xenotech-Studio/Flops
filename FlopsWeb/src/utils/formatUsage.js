@@ -123,3 +123,24 @@ export function formatUsageHoverDetail(u, options = {}) {
   }
   return lines.join('\n');
 }
+
+/**
+ * 当前会话若有 active 上下文摘要，返回「按服务端原始消息条数」计的已压缩比例 0–100（null 表示无摘要或未生效）。
+ * 与后端语义一致：covers_exclusive_end = e 表示 messages[0..e-1] 已并入摘要，比例 ≈ e / len。
+ */
+export function getConversationContextCompressMessagePercent(conversation) {
+  if (!conversation || typeof conversation !== 'object') return null;
+  const aidRaw = conversation.active_context_summary_id;
+  const aid = typeof aidRaw === 'string' ? aidRaw.trim() : '';
+  const raw = conversation.messages;
+  if (!aid || !Array.isArray(raw) || raw.length === 0) return null;
+  const sums = conversation.context_summaries;
+  const active = Array.isArray(sums) ? sums.find((s) => s && typeof s === 'object' && s.id === aid) : null;
+  if (!active) return null;
+  const e = active.covers_exclusive_end;
+  if (typeof e !== 'number' || !Number.isFinite(e)) return null;
+  const ei = Math.floor(e);
+  if (ei <= 0 || ei > raw.length) return null;
+  const pct = Math.round((ei / raw.length) * 100);
+  return Math.min(100, Math.max(0, pct));
+}
