@@ -69,6 +69,7 @@ from tools.usage_metering import (
 from tools.usage_aggregation import accumulate_user_usage_for_request, fetch_user_usage_summary
 from tools.conversation_context_compress import (
     build_llm_messages_with_context_projection,
+    context_compress_enabled,
     maybe_compress_and_update_conversation,
     repair_stale_context_summary,
 )
@@ -3596,6 +3597,102 @@ async def get_all_messages(
     # 按对话ID和索引排序
     all_messages.sort(key=lambda x: (x["conversation_id"], x["index"]))
     return _admin_paginated_response(all_messages, page, page_size)
+
+
+@app.get("/api/admin/context-compress")
+async def admin_list_context_compress(
+    filter_column: str = None,
+    filter_value: str = None,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1),
+    user_id: str = Depends(get_current_user_id),
+):
+    """管理员：列出存在上下文压缩归档或 active 指针的对话（分页、可筛选）。"""
+    key = f"user:{user_id}"
+    if not redis_client_user.exists(key):
+        raise HTTPException(status_code=404, detail="User not found")
+    user = json.loads(redis_client_user.get(key))
+    if user.get("id") not in ADMIN_USER_IDS:
+        raise HTTPException(status_code=403, detail="Access denied. Admin only.")
+
+    rows: List[Dict[str, Any]] = []
+    for rkey in redis_client_user.keys("conversation:*"):
+        if not redis_client_user.exists(rkey):
+            continue
+        try:
+            conv_data = json.loads(redis_client_user.get(rkey))
+        except Exception:
+            continue
+        summaries = conv_data.get("context_summaries") or []
+        if not isinstance(summaries, list):
+            summaries = []
+        active_id = conv_data.get("active_context_summary_id")
+        if not summaries and not active_id:
+            continue
+        active: Optional[Dict[str, Any]] = None
+        if isinstance(active_id, str):
+            for s in summaries:
+                if isinstance(s, dict) and s.get("id") == active_id:
+                    active = s
+                    break
+        row = {
+            "id": conv_data.get("id"),
+            "user_id": conv_data.get("user_id"),
+            "title": conv_data.get("title") or "",
+            "updated_at": conv_data.get("updated_at"),
+            "message_count": len(conv_data.get("messages") or []),
+            "active_context_summary_id": active_id,
+            "covers_exclusive_end": active.get("covers_exclusive_end") if active else None,
+            "active_created_at": active.get("created_at") if active else None,
+            "archive_count": len(summaries),
+        }
+        rows.append(row)
+
+    if filter_column and filter_value:
+        fv = str(filter_value).lower()
+        rows = [
+            r
+            for r in rows
+            if str(r.get(filter_column, "")).lower().find(fv) != -1
+        ]
+    rows.sort(key=lambda x: x.get("updated_at") or "", reverse=True)
+    return _admin_paginated_response(rows, page, page_size)
+
+
+@app.get("/api/admin/context-compress/detail")
+async def admin_context_compress_detail(
+    conv_user_id: str = Query(..., description="对话所属用户 ID"),
+    conversation_id: str = Query(..., description="对话 ID"),
+    user_id: str = Depends(get_current_user_id),
+):
+    """管理员：返回指定对话的完整 context_summaries（含正文）与当前 active。"""
+    key = f"user:{user_id}"
+    if not redis_client_user.exists(key):
+        raise HTTPException(status_code=404, detail="User not found")
+    user = json.loads(redis_client_user.get(key))
+    if user.get("id") not in ADMIN_USER_IDS:
+        raise HTTPException(status_code=403, detail="Access denied. Admin only.")
+
+    ckey = f"conversation:{conv_user_id}:{conversation_id}"
+    if not redis_client_user.exists(ckey):
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    try:
+        conv_data = json.loads(redis_client_user.get(ckey))
+    except Exception:
+        raise HTTPException(status_code=500, detail="Invalid conversation data")
+
+    summaries = conv_data.get("context_summaries") or []
+    if not isinstance(summaries, list):
+        summaries = []
+
+    return {
+        "conversation_id": conv_data.get("id"),
+        "user_id": conv_data.get("user_id"),
+        "title": conv_data.get("title") or "",
+        "active_context_summary_id": conv_data.get("active_context_summary_id"),
+        "context_summaries": summaries,
+        "compress_enabled_runtime": context_compress_enabled(),
+    }
 
 
 @app.get("/api/user/layout-preferences")

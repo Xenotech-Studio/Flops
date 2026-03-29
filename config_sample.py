@@ -69,4 +69,7 @@ FLOPS_DEBUG_LLM_LOG_MAX_CHARS = 2_000_000
 # FLOPS_CONTEXT_COMPRESS_KEEP_LAST = 8       # 尾部保留条数（canonical messages）
 # FLOPS_CONTEXT_COMPRESS_MIN_TOTAL = 20      # 至少多少条消息才考虑压缩
 # FLOPS_CONTEXT_COMPRESS_MIN_NEW = 10        # 相对上次覆盖终点至少新增多少条才触发新一轮压缩
+# 截断/重新生成后 active 失效时，从 context_summaries 里重选摘要：尾部明文条数 = len(messages)-covers_exclusive_end
+# FLOPS_CONTEXT_COMPRESS_ROLLBACK_MIN_VERBATIM = 0   # 下限；0 表示用 max(KEEP_LAST, MIN_NEW)
+# FLOPS_CONTEXT_COMPRESS_ROLLBACK_MAX_VERBATIM = 0   # 上限；0 表示自动 max(120, MIN_TOTAL*3, KEEP_LAST*10)
 

@@ -7,6 +7,9 @@
 
 .admin-desktop-releases {
   padding: 0.5rem 0;
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
 }
 
 .admin-desktop-platform-status {
@@ -164,6 +167,9 @@
 /* Android 版本表 */
 .admin-android-releases {
   padding: 0.5rem 0;
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
 }
 
 .admin-android-releases-table .admin-android-col-filename {
@@ -188,15 +194,16 @@
   display: flex;
   justify-content: space-between;
   align-items: center;
-  padding: var(--space-header-y) var(--space-header-x);
+  flex-shrink: 0;
+  padding: 0.5rem var(--space-header-x);
   background-color: var(--color-bg);
   border-bottom: 1px solid var(--color-border);
-  box-shadow: 0 2px 4px rgba(0, 0, 0, 0.1);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.06);
 }
 
 .admin-header h1 {
   margin: 0;
-  font-size: 1.5rem;
+  font-size: 1.2rem;
   color: #333;
 }
 
@@ -239,28 +246,71 @@
   background-color: #cc0000;
 }
 
+.admin-body {
+  flex: 1;
+  display: flex;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.admin-sidebar {
+  flex: 0 0 11.75rem;
+  max-width: 13rem;
+  background-color: var(--color-bg);
+  border-right: 1px solid var(--color-border);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.admin-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: var(--color-bg-muted);
+}
+
 .admin-tabs {
   display: flex;
-  gap: var(--space-gap-sm);
-  padding: var(--space-gap-lg) var(--space-header-x);
   background-color: var(--color-bg);
-  border-bottom: 1px solid var(--color-border);
+}
+
+.admin-tabs--sidebar {
+  flex-direction: column;
+  gap: 0.28rem;
+  padding: 0.45rem 0.35rem 0.65rem;
+  border-bottom: none;
+  flex: 1;
+  overflow-y: auto;
 }
 
 .tab-button {
-  padding: 0.75rem 1.5rem;
+  padding: 0.5rem 0.65rem;
   border: none;
   background-color: transparent;
   color: #666;
   cursor: pointer;
-  font-size: 1rem;
+  font-size: var(--text-sm);
+  line-height: 1.35;
   border-bottom: 2px solid transparent;
-  transition: all 0.2s;
+  transition: background-color 0.15s, color 0.15s, border-color 0.15s;
+  text-align: left;
+}
+
+.admin-tabs--sidebar .tab-button {
+  width: 100%;
+  padding: 0.68rem 0.72rem;
+  line-height: 1.45;
+  border-bottom: none;
+  border-left: 3px solid transparent;
+  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
 }
 
 .tab-button:hover {
   color: #333;
-  background-color: #f5f5f5;
+  background-color: var(--color-bg-muted);
 }
 
 .tab-button.active {
@@ -269,17 +319,112 @@
   font-weight: 500;
 }
 
+.admin-tabs--sidebar .tab-button.active {
+  border-bottom-color: transparent;
+  border-left-color: #007bff;
+  background-color: var(--color-bg-muted);
+}
+
 .admin-content {
   flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding: 0.75rem 1rem 1rem;
+}
+
+/* 与 e-store-panel 类似：主区域占满剩余高度，由各 tab 内部分区滚动 */
+.admin-content-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.admin-content-body > * {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+/* Paper + TableContainer：列表在上方滚动区，底栏固定分页 */
+.admin-table-panel {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  max-width: 100%;
+  background-color: var(--color-bg);
+  border-radius: var(--radius-md);
+  box-shadow: 0 2px 4px rgba(0, 0, 0, 0.1);
+}
+
+.admin-table-panel-scroll {
+  flex: 1;
+  min-height: 0;
   overflow: auto;
-  padding: var(--space-content);
+  max-width: 100%;
+}
+
+.admin-table-panel > .admin-pagination {
+  flex-shrink: 0;
+  margin-top: 0;
+  border-top: 1px solid var(--color-border, #e5e5e5);
+  padding: 0.5rem 0.75rem;
+  background: var(--color-bg);
+}
+
+.admin-table-panel--compact > .admin-pagination {
+  padding: 0.45rem 0.75rem;
+  gap: 0.65rem;
+}
+
+@media (max-width: 720px) {
+  .admin-body {
+    flex-direction: column;
+  }
+
+  .admin-sidebar {
+    flex: none;
+    max-width: none;
+    width: 100%;
+    border-right: none;
+    border-bottom: 1px solid var(--color-border);
+  }
+
+  .admin-tabs--sidebar {
+    flex-direction: row;
+    flex-wrap: wrap;
+    overflow-x: auto;
+    padding: 0.35rem 0.5rem;
+    gap: 0.25rem;
+  }
+
+  .admin-tabs--sidebar .tab-button {
+    width: auto;
+    border-left: none;
+    border-bottom: 2px solid transparent;
+    border-radius: var(--radius-sm);
+    padding: 0.5rem 0.72rem;
+    white-space: nowrap;
+  }
+
+  .admin-tabs--sidebar .tab-button.active {
+    border-left-color: transparent;
+    border-bottom-color: #007bff;
+  }
 }
 
 .loading {
   display: flex;
   justify-content: center;
   align-items: center;
-  height: 200px;
+  flex: 1;
+  min-height: 12rem;
   color: #666;
   font-size: 1.1rem;
 }
@@ -299,10 +444,10 @@
   min-width: fit-content;
 }
 
-/* 表头 */
+/* 表头：与表体同色底，不用灰色条 */
 .flex-table-header {
   display: flex;
-  background-color: var(--color-bg-muted);
+  background-color: var(--color-bg);
   border-bottom: 2px solid var(--color-border);
   position: sticky;
   top: 0;
@@ -330,9 +475,10 @@
   border-bottom: none;
 }
 
-/* 表格单元格 */
+/* 表格单元格（介于「默认 1rem」与「过矮 0.55rem」之间） */
 .flex-table-cell {
-  padding: 1rem;
+  padding: 0.72rem 0.85rem;
+  line-height: 1.4;
   display: flex;
   align-items: center;
   flex-shrink: 0;
@@ -341,6 +487,17 @@
   white-space: nowrap;
   color: #666;
   position: relative;
+}
+
+.flex-table-cell--checkbox {
+  justify-content: center;
+  box-sizing: border-box;
+  padding-left: 0.35rem;
+  padding-right: 0.35rem;
+}
+
+.flex-table-header-cell.flex-table-cell--checkbox {
+  justify-content: center;
 }
 
 .flex-table-header-cell {
@@ -357,6 +514,44 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* 对话 / 消息列表：略紧凑于默认，避免过挤 */
+.flex-table-container--compact .flex-table-header {
+  border-bottom-width: 2px;
+}
+
+.flex-table-container--compact .flex-table-cell {
+  padding: 0.52rem 0.72rem;
+  font-size: var(--text-base);
+  line-height: 1.38;
+}
+
+.flex-table-container--compact .flex-table-cell.flex-table-cell--checkbox {
+  padding: 0.52rem 0.3rem;
+}
+
+.flex-table-container--compact .flex-table-header-cell {
+  font-size: var(--text-base);
+}
+
+.flex-table-container--compact .flex-table-row {
+  border-bottom-color: #f0f0f0;
+}
+
+.flex-table-container--compact .flex-table-cell input[type="checkbox"] {
+  width: 17px;
+  height: 17px;
+}
+
+.flex-table-container--compact .conversation-id {
+  font-size: var(--text-sm);
+}
+
+.flex-table-container--compact .source-button,
+.flex-table-container--compact .view-button {
+  padding: 0.3rem 0.58rem;
+  font-size: var(--text-sm);
 }
 
 /* 拖拽调整器 */
@@ -568,21 +763,31 @@ body:has(.resizer:active) {
 
 /* 筛选UI样式 */
 .admin-filters {
-  padding: 1rem 2rem;
-  background-color: #f5f5f5;
-  border-bottom: 1px solid #e5e5e5;
+  flex-shrink: 0;
+  padding: 0.45rem 1rem;
+  background-color: var(--color-bg);
+  border-bottom: 1px solid var(--color-border);
 }
 
 .filter-row {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 1rem;
+  justify-content: flex-start;
+  flex-wrap: wrap;
+  gap: 0.5rem 0.75rem;
 }
 
 .filter-row-left {
   flex: 1;
   min-width: 0;
+}
+
+.filter-row-trailing {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-left: auto;
 }
 
 .filter-row-right {
@@ -792,5 +997,70 @@ body:has(.resizer:active) {
 .admin-pagination-btn:disabled {
   opacity: 0.45;
   cursor: not-allowed;
+}
+
+/* 上下文压缩归档详情弹窗 */
+.admin-cc-detail-modal {
+  max-width: 920px;
+  width: 92vw;
+  max-height: 88vh;
+}
+
+.admin-cc-detail-modal .modal-body {
+  overflow: auto;
+  max-height: calc(88vh - 140px);
+}
+
+.admin-cc-detail-error {
+  color: #c0392b;
+  margin: 0;
+}
+
+.admin-cc-detail-summary {
+  border: 1px solid var(--color-border, #ddd);
+  border-radius: 8px;
+  padding: 0.75rem 1rem;
+  margin-bottom: 1rem;
+  background: var(--color-bg, #fff);
+}
+
+.admin-cc-detail-summary.is-active {
+  border-color: var(--color-accent, #4a9eff);
+  box-shadow: 0 0 0 1px rgba(74, 158, 255, 0.2);
+}
+
+.admin-cc-detail-summary-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.75rem;
+  margin-bottom: 0.5rem;
+  font-size: 0.875rem;
+}
+
+.admin-cc-detail-badge {
+  font-size: 0.75rem;
+  padding: 0.15rem 0.45rem;
+  border-radius: 4px;
+  background: rgba(74, 158, 255, 0.15);
+  color: var(--color-accent, #2563eb);
+}
+
+.admin-cc-detail-meta-bits {
+  color: var(--color-text-subtle, #666);
+  flex: 1 1 100%;
+}
+
+.admin-cc-detail-summary-text {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 0.8125rem;
+  line-height: 1.45;
+  max-height: 280px;
+  overflow: auto;
+  background: var(--color-bg-muted, #f8f9fa);
+  padding: 0.65rem 0.75rem;
+  border-radius: 6px;
 }
 
