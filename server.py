@@ -14,6 +14,8 @@ import logging
 import re
 import inspect
 
+from terminal_output_normalize import normalize_tool_result_terminal_fields
+
 import httpx
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from types import SimpleNamespace
@@ -5160,6 +5162,19 @@ async def chat_stream(
                             except Exception:
                                 out.append(m)
                             continue
+                        if tool_name in ("local_exec_command", "local_cursor_agent"):
+                            try:
+                                parsed = json.loads(raw_content)
+                                if isinstance(parsed, dict):
+                                    sanitized = normalize_tool_result_terminal_fields(parsed, keep_sgr=True)
+                                    mm = dict(m)
+                                    mm["content"] = json.dumps(sanitized, ensure_ascii=False)
+                                    out.append(mm)
+                                else:
+                                    out.append(m)
+                            except Exception:
+                                out.append(m)
+                            continue
                         out.append(m)
                     return out
 
@@ -5826,6 +5841,12 @@ async def chat_stream(
                                         }
     
                             tool_duration = time.time() - tool_start_time
+
+                            if isinstance(result, dict) and tool_name in (
+                                "local_exec_command",
+                                "local_cursor_agent",
+                            ):
+                                result = normalize_tool_result_terminal_fields(result, keep_sgr=True)
                             
                             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 工具执行完成，耗时: {tool_duration:.3f}秒")
                             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 工具执行结果: {json.dumps(result)[:200]}{'...' if len(json.dumps(result)) > 200 else ''}")
