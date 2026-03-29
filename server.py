@@ -885,6 +885,7 @@ async def execute_tool(
 
         task_id = uuid.uuid4().hex
         args = arguments if isinstance(arguments, dict) else {}
+        args = _apply_llm_default_timeouts_for_local_tools(function_name, args)
         timeout_seconds = _tool_wait_timeout_seconds(function_name, args)
         result = await _send_run_tool_and_wait_stream(
             user_id=user_id,
@@ -2796,7 +2797,7 @@ LOCAL_EXECUTOR_TOOLS = [
                     "description": {"type": "string", "description": "该命令的极简短目的描述（几个字），用于界面展示，例如：列出目录、安装依赖、运行测试。请优先输出此字段。不填则界面显示为「终端命令」。"},
                     "command": {"type": "string", "description": "命令字符串，例如 git clone https://..."},
                     "cwd": {"type": "string", "description": "可选。工作目录（相对本地工作区根目录或绝对路径）"},
-                    "timeout_seconds": {"type": "integer", "description": "可选。超时秒数，默认120"},
+                    "timeout_seconds": {"type": "integer", "description": "可选。命令最长运行秒数，上限86400（24h）。短时任务建议180；较久构建/下载建议3600。若模型不填此字段，系统会默认3600。"},
                     "executor_id": {"type": "string", "description": "可选。目标执行端ID（device_id）。不填则使用当前会话绑定的设备。"}
                 },
                 "required": ["command"]
@@ -2902,8 +2903,8 @@ LOCAL_EXECUTOR_TOOLS = [
                     "prompt": {"type": "string", "description": "发给 Cursor Agent 的任务描述或追问内容。"},
                     "cwd": {"type": "string", "description": "可选。工作目录，必须为相对 workspace_root 的相对路径（如 FlowSeries/Flops）。"},
                     "resume_session_id": {"type": "string", "description": "可选。上一轮 local_cursor_agent 返回的 session_id。传入则在该 Cursor 会话中继续对话；不传则新开一轮会话。用户说「继续」「接着改」「在刚才那个对话里」时应传此参数。"},
-                    "stream_idle_timeout_seconds": {"type": "integer", "description": "可选。流式输出时，若连续超过该秒数无新 chunk 则结束，默认 180。"},
-                    "timeout_seconds": {"type": "integer", "description": "可选。总时长上限秒数，0 表示不限制，默认 0。"},
+                    "stream_idle_timeout_seconds": {"type": "integer", "description": "可选。流式输出连续无新 chunk 超过该秒数则结束子进程，上限86400。短时建议180；长任务建议3600。若模型不填，系统默认3600。"},
+                    "timeout_seconds": {"type": "integer", "description": "可选。Cursor Agent 总运行时长上限（秒），0 表示不按总时长截断；上限86400。需要硬上限时可设 3600 等。"},
                     "model": {"type": "string", "description": "可选。Cursor 使用的模型，如 auto、claude-4、gpt-5 等。不填则用 Cursor 默认。"}
                 },
                 "required": ["prompt"]
@@ -4280,15 +4281,66 @@ async def ws_executor(websocket: WebSocket):
             pass
 
 
+# 本地工具超时策略（与 FlopsDesktop python_core 执行端一致）：
+# - TOOL_TIMEOUT_CAP_SECONDS：全链路硬上限（24h，近似「不超时」）。
+# - LLM 仅通过 execute_tool 注入 TOOL_TIMEOUT_LLM_DEFAULT_SECONDS（缺省字段时），见 _apply_llm_default_timeouts_for_local_tools。
+# - 服务端等待 WS、执行端子进程：参数缺省不再使用 120/300 等短 fallback，一律按「未提供 = 一天」处理。
+TOOL_TIMEOUT_CAP_SECONDS = 86400
+TOOL_TIMEOUT_LLM_DEFAULT_SECONDS = 3600
+
+
+def _apply_llm_default_timeouts_for_local_tools(tool_name: str, args: Dict[str, Any]) -> Dict[str, Any]:
+    """仅聊天 LLM 路径调用：缺省字段时写入推荐默认，避免模型漏传导致过短超时。"""
+    out = dict(args)
+    if tool_name == "local_exec_command":
+        if out.get("timeout_seconds") is None:
+            out["timeout_seconds"] = TOOL_TIMEOUT_LLM_DEFAULT_SECONDS
+    elif tool_name == "local_cursor_agent":
+        if out.get("stream_idle_timeout_seconds") is None:
+            out["stream_idle_timeout_seconds"] = TOOL_TIMEOUT_LLM_DEFAULT_SECONDS
+    return out
+
+
 def _tool_wait_timeout_seconds(tool_name: str, arguments: Dict[str, Any]) -> float:
-    """从 agent 工具调用的 arguments 中取超时，未提供时用合理默认，避免执行端擅自用固定 75s。"""
+    """服务端等待执行端 WebSocket 回包时长；以工具 arguments 为准，缺省字段按一天计。"""
+    cap = float(TOOL_TIMEOUT_CAP_SECONDS)
     if tool_name == "local_cursor_agent":
-        total = int(arguments.get("timeout_seconds") or 0)
-        idle = int(arguments.get("stream_idle_timeout_seconds") or 300)
-        s = total if total > 0 else idle
-        return max(60.0, min(7200.0, float(s)))
-    s = int(arguments.get("timeout_seconds") or 0) or 120
-    return max(1.0, min(600.0, float(s)))
+        raw_t = arguments.get("timeout_seconds")
+        if raw_t is None or (isinstance(raw_t, str) and not str(raw_t).strip()):
+            total = 0
+        else:
+            try:
+                total = int(raw_t)
+            except (TypeError, ValueError):
+                total = 0
+        raw_i = arguments.get("stream_idle_timeout_seconds")
+        if raw_i is None or (isinstance(raw_i, str) and not str(raw_i).strip()):
+            idle = int(cap)
+        else:
+            try:
+                idle = int(raw_i)
+            except (TypeError, ValueError):
+                idle = int(cap)
+        idle_f = max(1.0, min(float(idle), cap))
+        total_eff = float(total) if total > 0 else cap
+        total_eff = max(1.0, min(total_eff, cap))
+        return max(1.0, min(cap, max(idle_f, total_eff)))
+    if tool_name == "local_exec_command":
+        raw = arguments.get("timeout_seconds")
+        if raw is None or (isinstance(raw, str) and not str(raw).strip()):
+            s = int(cap)
+        else:
+            try:
+                s = int(raw)
+            except (TypeError, ValueError):
+                s = int(cap)
+        if s <= 0:
+            s = int(cap)
+        return max(1.0, min(float(s), cap))
+    # 其它 local_*（读文件、列目录等）：不在 schema 暴露超时时，服务端等待一天即可
+    if (tool_name or "").startswith("local_"):
+        return cap
+    return cap
 
 
 async def _send_run_tool_and_wait_stream(
