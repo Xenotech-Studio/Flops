@@ -6,6 +6,7 @@
 
 .chat-main {
   flex: 1;
+  min-width: 0;
   display: flex;
   flex-direction: column;
   background: var(--color-bg);
@@ -124,6 +125,8 @@
 
 .chat-messages {
   flex: 1;
+  min-width: 0;
+  overflow-x: auto;
   overflow-y: auto;
   padding: var(--space-content);
   display: flex;
@@ -175,6 +178,7 @@
 .message {
   display: flex;
   max-width: 80%;
+  min-width: 0;
   /* 确保消息容器不会因为内容变化而移动 */
   flex-shrink: 0;
   /* 使用 contain 隔离布局，防止内容变化影响其他消息 */
@@ -218,6 +222,8 @@
   line-height: 1.6;
   white-space: pre-wrap;
   word-wrap: break-word;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .message.user .message-content {
