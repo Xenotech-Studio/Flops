@@ -134,8 +134,48 @@ def _skip_osc(s: str, esc_idx: int) -> Optional[int]:
     return len(s)
 
 
+def _split_incomplete_escape_suffix(s: str) -> Tuple[str, str]:
+    """流式 chunk 可能在 ESC/CSI/OSC 中间截断；末尾不完整序列不参与模拟，原样拼回。"""
+    esc = "\x1b"
+    li = s.rfind(esc)
+    if li < 0:
+        return s, ""
+    suf = s[li:]
+    if len(suf) == 1:
+        return s[:li], suf
+    c1 = suf[1]
+    if c1 == "[":
+        for i in range(2, len(suf)):
+            code = ord(suf[i])
+            if 0x40 <= code <= 0x7E:
+                return s, ""
+        return s[:li], suf
+    if c1 == "]":
+        rest = suf[2:]
+        if "\x07" in rest:
+            return s, ""
+        if esc + "\\" in rest:
+            return s, ""
+        return s[:li], suf
+    if len(suf) == 2:
+        code = ord(suf[1])
+        if 0x40 <= code <= 0x5F:
+            return s, ""
+    if len(suf) >= 2 and c1 in "()#":
+        if len(suf) < 3:
+            return s[:li], suf
+    return s, ""
+
+
 def normalize_terminal_output(input_s: str, *, keep_sgr: bool = True) -> str:
     if not isinstance(input_s, str) or not input_s:
+        return ""
+    body, suffix = _split_incomplete_escape_suffix(input_s)
+    return _normalize_terminal_output_core(body, keep_sgr=keep_sgr) + suffix
+
+
+def _normalize_terminal_output_core(input_s: str, *, keep_sgr: bool = True) -> str:
+    if not input_s:
         return ""
 
     lines: List[List[Token]] = [[]]
