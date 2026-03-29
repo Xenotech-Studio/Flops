@@ -73,6 +73,12 @@ from tools.conversation_context_compress import (
     maybe_compress_and_update_conversation,
     repair_stale_context_summary,
 )
+from tools.conversation_redis_store import (
+    create_empty_conversation,
+    load_merged_conversation,
+    read_message_count_only,
+    save_merged_conversation,
+)
 from tools.flowdoc.tools import (
     TOOL_DELETE_DOC,
     TOOL_GET_DOC_TREE,
@@ -3532,8 +3538,13 @@ async def get_all_conversations(
     all_conversations = []
     # 遍历所有 conversation 键
     for key in redis_client_user.keys("conversation:*"):
+        if not _is_root_conversation_redis_key(key):
+            continue
         if redis_client_user.exists(key):
+            ks = key.decode("utf-8") if isinstance(key, bytes) else str(key)
             conv_data = json.loads(redis_client_user.get(key))
+            if not isinstance(conv_data, dict):
+                continue
             # 只返回对话基本信息，不包括完整消息列表
             all_conversations.append({
                 "id": conv_data["id"],
@@ -3541,7 +3552,7 @@ async def get_all_conversations(
                 "title": conv_data["title"],
                 "created_at": conv_data["created_at"],
                 "updated_at": conv_data["updated_at"],
-                "message_count": len(conv_data.get("messages", []))
+                "message_count": read_message_count_only(redis_client_user, ks),
             })
     
     # 应用筛选
@@ -3612,8 +3623,13 @@ async def get_all_messages(
     all_messages = []
     # 遍历所有 conversation 键
     for key in redis_client_user.keys("conversation:*"):
+        if not _is_root_conversation_redis_key(key):
+            continue
         if redis_client_user.exists(key):
-            conv_data = json.loads(redis_client_user.get(key))
+            ks = key.decode("utf-8") if isinstance(key, bytes) else str(key)
+            conv_data = load_merged_conversation(redis_client_user, ks)
+            if not conv_data:
+                continue
             conversation_id = conv_data.get("id")
             user_id_conv = conv_data.get("user_id")
             messages = conv_data.get("messages", [])
@@ -3661,11 +3677,16 @@ async def admin_list_context_compress(
 
     rows: List[Dict[str, Any]] = []
     for rkey in redis_client_user.keys("conversation:*"):
+        if not _is_root_conversation_redis_key(rkey):
+            continue
         if not redis_client_user.exists(rkey):
             continue
+        ks = rkey.decode("utf-8") if isinstance(rkey, bytes) else str(rkey)
         try:
-            conv_data = json.loads(redis_client_user.get(rkey))
+            conv_data = load_merged_conversation(redis_client_user, ks)
         except Exception:
+            continue
+        if not conv_data:
             continue
         summaries = conv_data.get("context_summaries") or []
         if not isinstance(summaries, list):
@@ -3684,7 +3705,7 @@ async def admin_list_context_compress(
             "user_id": conv_data.get("user_id"),
             "title": conv_data.get("title") or "",
             "updated_at": conv_data.get("updated_at"),
-            "message_count": len(conv_data.get("messages") or []),
+            "message_count": read_message_count_only(redis_client_user, ks),
             "active_context_summary_id": active_id,
             "covers_exclusive_end": active.get("covers_exclusive_end") if active else None,
             "active_created_at": active.get("created_at") if active else None,
@@ -3721,8 +3742,10 @@ async def admin_context_compress_detail(
     if not redis_client_user.exists(ckey):
         raise HTTPException(status_code=404, detail="Conversation not found")
     try:
-        conv_data = json.loads(redis_client_user.get(ckey))
+        conv_data = load_merged_conversation(redis_client_user, ckey)
     except Exception:
+        conv_data = None
+    if not conv_data:
         raise HTTPException(status_code=500, detail="Invalid conversation data")
 
     summaries = conv_data.get("context_summaries") or []
@@ -3937,19 +3960,9 @@ async def set_model_allowlist(request: dict, user_id: str = Depends(get_current_
 # Redis 结构说明（对话相关，使用 redis_client_user，db=7）：
 # - 键：agent:{user_id}:{agent_id} -> JSON 逻辑 agent（含 soul 等）；user_agents:{user_id} -> SET of agent_id（列举用，见 agentf_storage）
 # - 兼容：旧键 agentf:{user_id}/{agent_id}/SOUL.md 与 agentf:{user_id}/SOUL.md 会在 SET 为空时 reconcile 或按 agent 读取时迁入并删除；API 仍为 GET|POST /api/agentf?file=
-# - 键：conversation:{user_id}:{conversation_id} -> JSON 对话对象
-#   {
-#     "id": "conversation_id",
-#     "user_id": "user_id",
-#     "bound_agent_id": "default",  // 逻辑 agent；缺省/非法时绑定字母序第一个已有 SOUL；已声明但键缺失时会补建该 agent 的 SOUL.md（不偷偷改绑到 default）
-#     "title": "对话标题",
-#     "created_at": "2024-01-01T00:00:00",
-#     "updated_at": "2024-01-01T00:00:00",
-#     "messages": [
-#       {"role": "user", "content": "用户消息"},
-#       {"role": "assistant", "content": "助手回复"}
-#     ]
-#   }
+# - 对话存储（详见 tools/conversation_redis_store.py）：根键 conversation:{user_id}:{conversation_id} 仅存元数据 JSON；
+#   每条消息为 message:{user_id}:{conversation_id}:{msg_id}，顺序表 conversation:...:message_order；
+#   上下文压缩归档为 compaction:... 与 compaction_order。HTTP API 仍返回合并后的 messages / context_summaries。
 # - 键：conversations:{user_id} -> Set 对话ID列表
 
 # -------------------- Local Executor: WebSocket 长连接（取代 HTTP 轮询） --------------------
@@ -4115,13 +4128,16 @@ async def _chat_v2_clear_redis_active_run(
     if not redis_client_user.exists(rkey):
         return
     try:
-        conv = json.loads(redis_client_user.get(rkey))
-        if str(conv.get("active_chat_v2_run_id") or "").strip() == str(run_id).strip():
+        conv = load_merged_conversation(redis_client_user, rkey)
+        if (
+            conv
+            and str(conv.get("active_chat_v2_run_id") or "").strip() == str(run_id).strip()
+        ):
             conv.pop("active_chat_v2_run_id", None)
             conv.pop("active_chat_v2_run_started_at", None)
             # 本轮 v2 已结束：标记「有未读完成」，打开会话（GET）后清除
             conv["chat_v2_unread"] = True
-            redis_client_user.set(rkey, json.dumps(conv))
+            save_merged_conversation(redis_client_user, rkey, conv)
             await _inbox_sse_notify_conversation_run(user_id, conversation_id, False)
             await _inbox_sse_notify_conversation_unread(user_id, conversation_id, True)
     except Exception:
@@ -4485,13 +4501,12 @@ async def create_conversation(
     conversation_id = uuid.uuid4().hex
     now = datetime.now().isoformat()
     
-    conversation = {
+    meta = {
         "id": conversation_id,
         "user_id": user_id,
         "title": "新对话",
         "created_at": now,
         "updated_at": now,
-        "messages": [],
         # 新工具包系统：默认不打开任何工具包，由 agent 按需 open_tool_packages
         "opened_tool_packages": [],
         "bound_device_id": x_flops_device_id or None,
@@ -4506,11 +4521,11 @@ async def create_conversation(
                 raise HTTPException(status_code=400, detail="invalid bound_agent_id")
             ensure_user_has_at_least_one_agentf_soul(redis_client_user, user_id)
             ensure_agent_soul_file_exists(redis_client_user, user_id, aid)
-            conversation["bound_agent_id"] = aid
-    
-    # 保存对话
+            meta["bound_agent_id"] = aid
+
     key = f"conversation:{user_id}:{conversation_id}"
-    redis_client_user.set(key, json.dumps(conversation))
+    create_empty_conversation(redis_client_user, user_id, conversation_id, meta)
+    conversation = load_merged_conversation(redis_client_user, key) or {**meta, "messages": []}
     
     # 添加到用户对话列表
     conversations_key = f"conversations:{user_id}"
@@ -4535,7 +4550,12 @@ async def get_conversations(user_id: str = Depends(get_current_user_id)):
         conv_id = conv_id.decode('utf-8') if isinstance(conv_id, bytes) else conv_id
         key = f"conversation:{user_id}:{conv_id}"
         if redis_client_user.exists(key):
-            conv_data = json.loads(redis_client_user.get(key))
+            raw_meta = redis_client_user.get(key)
+            conv_data = json.loads(
+                raw_meta.decode("utf-8") if isinstance(raw_meta, bytes) else (raw_meta or "{}")
+            )
+            if not isinstance(conv_data, dict):
+                continue
             # 只返回对话基本信息，不包括完整消息列表
             _mi = conv_data.get("memory_impressions")
             if isinstance(_mi, list) and len(_mi) > 12:
@@ -4547,7 +4567,7 @@ async def get_conversations(user_id: str = Depends(get_current_user_id)):
                 "title": conv_data["title"],
                 "created_at": conv_data["created_at"],
                 "updated_at": conv_data["updated_at"],
-                "message_count": len(conv_data.get("messages", [])),
+                "message_count": read_message_count_only(redis_client_user, key),
                 "bound_agent_id": conv_data.get("bound_agent_id"),
                 "bound_device_id": conv_data.get("bound_device_id"),
                 "active_device_id": conv_data.get("active_device_id"),
@@ -4601,14 +4621,45 @@ def _redis_get_conversation_json_for_api(r: Redis, key: str) -> Optional[dict]:
     """在默认线程池执行，避免同步 Redis 阻塞 asyncio 事件循环（Web 与长连接 chat_v2 同域并发时 GET 会长时间不返回）。"""
     if not r.exists(key):
         return None
-    raw = r.get(key)
-    if raw is None:
-        return None
-    return json.loads(raw)
+    return load_merged_conversation(r, key)
 
 
 def _redis_set_conversation_json_for_api(r: Redis, key: str, conversation: dict) -> None:
-    r.set(key, json.dumps(conversation, ensure_ascii=False))
+    save_merged_conversation(r, key, conversation)
+
+
+def _is_root_conversation_redis_key(key: Any) -> bool:
+    """排除 message_order / compaction_order 等子 key，仅根 conversation:uid:cid。"""
+    ks = key.decode("utf-8") if isinstance(key, bytes) else str(key)
+    return ks.startswith("conversation:") and ks.count(":") == 2
+
+
+def _merge_conv_meta_from_redis_meta_key(conversation: dict, r: Redis, key: str) -> None:
+    """把 Redis 根 key 上的会话级字段并入 conversation（根 key 仅存元数据）。供保存前与工具并行写 meta 对齐。"""
+    try:
+        raw = r.get(key)
+        if raw is None:
+            return
+        s = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
+        meta = json.loads(s)
+    except Exception:
+        return
+    if not isinstance(meta, dict):
+        return
+    for mk in (
+        "open_flowdoc_doc_id",
+        "opened_tool_packages",
+        "active_executor_id",
+        "active_device_id",
+        "bound_device_id",
+        "bound_agent_id",
+        "flowdoc_auth_header",
+        "chat_v2_unread",
+        "active_chat_v2_run_id",
+        "active_chat_v2_run_started_at",
+    ):
+        if mk in meta:
+            conversation[mk] = meta[mk]
 
 
 @app.get("/api/conversations/{conversation_id}")
@@ -4658,11 +4709,13 @@ async def cancel_conversation(
     redis_client_user.set(cancel_key, "1", ex=120)
 
     # 记录最后一次取消来源，便于排查
-    conv_data = json.loads(redis_client_user.get(key))
+    conv_data = load_merged_conversation(redis_client_user, key)
+    if not conv_data:
+        raise HTTPException(status_code=404, detail="Conversation not found")
     conv_data["cancelled_at"] = datetime.now().isoformat()
     if device_id:
         conv_data["cancelled_by_device_id"] = device_id
-    redis_client_user.set(key, json.dumps(conv_data))
+    save_merged_conversation(redis_client_user, key, conv_data)
     return {"message": "Conversation cancel signal sent", "conversation_id": conversation_id}
 
 
@@ -4815,11 +4868,14 @@ async def chat_stream(
             if run is None:
                 if run_id_from_client:
                     try:
-                        conv_stale = json.loads(redis_client_user.get(key))
-                        if str(conv_stale.get("active_chat_v2_run_id") or "").strip() == run_id_from_client:
+                        conv_stale = load_merged_conversation(redis_client_user, key)
+                        if (
+                            conv_stale
+                            and str(conv_stale.get("active_chat_v2_run_id") or "").strip() == run_id_from_client
+                        ):
                             conv_stale.pop("active_chat_v2_run_id", None)
                             conv_stale.pop("active_chat_v2_run_started_at", None)
-                            redis_client_user.set(key, json.dumps(conv_stale))
+                            save_merged_conversation(redis_client_user, key, conv_stale)
                             await _inbox_sse_notify_conversation_run(user_id, conversation_id, False)
                     except Exception:
                         pass
@@ -4845,14 +4901,16 @@ async def chat_stream(
             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} [用户消息全文]\n{message}")
         
         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 从Redis加载对话数据")
-        conversation = json.loads(redis_client_user.get(key))
+        conversation = load_merged_conversation(redis_client_user, key)
+        if not conversation:
+            raise HTTPException(status_code=404, detail="Conversation not found")
         # 本条请求开始前的累计 token（本请求结束后会与 usage_session 合并写入 usage_stats）
         usage_stats_at_request_start = conversation.get("usage_stats")
         # Flops 与 FlowDoc 用户系统互通：用当前请求的 Flops 登录凭证作为 FlowDoc 认证，供本流内工具调用使用
         flops_auth = (http_request.headers.get("Authorization") or "").strip()
         if flops_auth:
             conversation["flowdoc_auth_header"] = flops_auth
-            redis_client_user.set(key, json.dumps(conversation))
+            save_merged_conversation(redis_client_user, key, conversation)
         if is_chat_v2:
             existing_run = await _chat_v2_get_run(user_id, conversation_id, run_id_from_client)
             if existing_run is not None and await existing_run.is_active():
@@ -4906,7 +4964,7 @@ async def chat_stream(
                 _last_user_content = _extract_text_from_message_content(messages[-1].get("content") or "")
                 logger.info(f"[{request_id}] {get_time_offset(request_start_time)} [用户消息全文-重新生成]\n{_last_user_content}")
             conversation["updated_at"] = datetime.now().isoformat()
-            redis_client_user.set(key, json.dumps(conversation))
+            save_merged_conversation(redis_client_user, key, conversation)
         else:
             # 获取当前时间戳
             current_timestamp = datetime.now().isoformat()
@@ -4938,7 +4996,7 @@ async def chat_stream(
             # 先保存用户消息到 Redis
             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 保存用户消息到Redis")
             conversation["messages"] = messages
-            redis_client_user.set(key, json.dumps(conversation))
+            save_merged_conversation(redis_client_user, key, conversation)
 
         _bound_agent, _bound_agent_persisted = resolve_conversation_bound_agent_id(
             redis_client_user,
@@ -4964,7 +5022,7 @@ async def chat_stream(
         )
         if _cc_dirty and not _cc_compressed:
             try:
-                redis_client_user.set(key, json.dumps(conversation))
+                save_merged_conversation(redis_client_user, key, conversation)
             except Exception as _cc_save_err:
                 logger.warning(
                     f"[{request_id}] {get_time_offset(request_start_time)} "
@@ -4996,6 +5054,7 @@ async def chat_stream(
         chat_run_id = uuid.uuid4().hex
         
         async def generate_response():
+            nonlocal conversation, messages
             assistant_message = ""
             model_for_user = get_user_selected_model(user_id)
             usage_session = ConversationUsageTracker(MODEL_PRICE_REFERENCE)
@@ -5117,15 +5176,12 @@ async def chat_stream(
                     logger.info(f"[{request_id}] {get_time_offset(request_start_time)} --- 步骤 {step + 1}/{MAX_STEPS} ---")
                     logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 调用LLM API，消息数量: {len(llm_messages)}")
                     
-                    # 重新加载对话状态，获取最新的“已打开工具包集合”
-                    latest_conversation = {"messages": llm_messages}
-                    opened_packages = []
+                    # 从 Redis 刷新会话级字段（已打开工具包、设备绑定等），canonical 消息仍以闭包内 messages 为准
                     try:
-                        latest_conversation = json.loads(redis_client_user.get(key))
-                        opened_packages = latest_conversation.get("opened_tool_packages") or opened_packages
+                        _merge_conv_meta_from_redis_meta_key(conversation, redis_client_user, key)
                     except Exception as e:
                         logger.warning(f"[{request_id}] {get_time_offset(request_start_time)} 重新加载对话状态失败: {e}")
-    
+                    opened_packages = conversation.get("opened_tool_packages") or []
                     if not isinstance(opened_packages, list):
                         opened_packages = []
                     opened_packages = [
@@ -5136,12 +5192,12 @@ async def chat_stream(
     
                     # 可用工具 = /tools 导航 + 已打开包内工具（含执行端包；执行端包仅在有在线执行端时加入且按能力过滤）
                     online_executors = _list_online_local_executors(user_id)
-                    default_executor_id = _pick_default_executor_id(latest_conversation, online_executors)
+                    default_executor_id = _pick_default_executor_id(conversation, online_executors)
                     explicit_bound = bool(
                         str(
-                            latest_conversation.get("active_executor_id")
-                            or latest_conversation.get("active_device_id")
-                            or latest_conversation.get("bound_device_id")
+                            conversation.get("active_executor_id")
+                            or conversation.get("active_device_id")
+                            or conversation.get("bound_device_id")
                             or ""
                         ).strip()
                     )
@@ -5198,7 +5254,7 @@ async def chat_stream(
                             "executor.cursor.agent": "执行端已安装 Cursor CLI（cursor 在 PATH），可通过 local_cursor_agent 工具在该端运行 Cursor Agent 完成代码级任务。本系统「支持 Cursor」即指有在线执行端具备此能力。",
                         },
                     )
-                    bound_agent_id = str(latest_conversation.get("bound_agent_id") or "").strip()
+                    bound_agent_id = str(conversation.get("bound_agent_id") or "").strip()
                     if not bound_agent_id:
                         bound_agent_id = _bound_agent
                     ensure_agent_soul_file_exists(redis_client_user, user_id, bound_agent_id)
@@ -5441,15 +5497,23 @@ async def chat_stream(
                         if has_unclosed:
                             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 存在未闭合任务（如文档录制），不结束，继续 agent 循环")
                             assistant_msg = {"role": "assistant", "content": assistant_message or ""}
+                            messages.append(assistant_msg)
                             llm_messages.append(assistant_msg)
                             try:
-                                conversation = json.loads(redis_client_user.get(key))
-                                conversation["messages"] = llm_messages
+                                _merge_conv_meta_from_redis_meta_key(conversation, redis_client_user, key)
+                                conversation["messages"] = messages
                                 conversation["updated_at"] = datetime.now().isoformat()
-                                redis_client_user.set(key, json.dumps(conversation))
+                                save_merged_conversation(redis_client_user, key, conversation)
                             except Exception as e:
                                 logger.error(f"[{request_id}] {get_time_offset(request_start_time)} 保存步骤到 Redis 失败: {e}")
-                                redis_client_user.set(key, json.dumps({"messages": llm_messages}))
+                                try:
+                                    recovered = load_merged_conversation(redis_client_user, key) or {}
+                                    recovered["messages"] = messages
+                                    recovered["updated_at"] = datetime.now().isoformat()
+                                    save_merged_conversation(redis_client_user, key, recovered)
+                                    conversation.update(recovered)
+                                except Exception:
+                                    pass
                             yield f"data: {json.dumps({'type': 'step_complete'})}\n\n"
                             await asyncio.sleep(0)
                             yield f"data: {json.dumps({'type': 'thinking'})}\n\n"
@@ -5470,15 +5534,23 @@ async def chat_stream(
                         if has_unclosed:
                             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 存在未闭合任务（如文档录制），不结束，继续 agent 循环")
                             assistant_msg = {"role": "assistant", "content": assistant_message or ""}
+                            messages.append(assistant_msg)
                             llm_messages.append(assistant_msg)
                             try:
-                                conversation = json.loads(redis_client_user.get(key))
-                                conversation["messages"] = llm_messages
+                                _merge_conv_meta_from_redis_meta_key(conversation, redis_client_user, key)
+                                conversation["messages"] = messages
                                 conversation["updated_at"] = datetime.now().isoformat()
-                                redis_client_user.set(key, json.dumps(conversation))
+                                save_merged_conversation(redis_client_user, key, conversation)
                             except Exception as e:
                                 logger.error(f"[{request_id}] {get_time_offset(request_start_time)} 保存步骤到 Redis 失败: {e}")
-                                redis_client_user.set(key, json.dumps({"messages": llm_messages}))
+                                try:
+                                    recovered = load_merged_conversation(redis_client_user, key) or {}
+                                    recovered["messages"] = messages
+                                    recovered["updated_at"] = datetime.now().isoformat()
+                                    save_merged_conversation(redis_client_user, key, recovered)
+                                    conversation.update(recovered)
+                                except Exception:
+                                    pass
                             yield f"data: {json.dumps({'type': 'step_complete'})}\n\n"
                             await asyncio.sleep(0)
                             yield f"data: {json.dumps({'type': 'thinking'})}\n\n"
@@ -5525,6 +5597,7 @@ async def chat_stream(
                                 })
                         if tool_calls_dict:
                             assistant_msg["tool_calls"] = tool_calls_dict
+                            messages.append(assistant_msg)
                             llm_messages.append(assistant_msg)
                             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} [工具调用JSON]\n{json.dumps(tool_calls_dict, ensure_ascii=False, indent=2)}")
                             # 需求已完整：通知前端展示参数并显示等待态（三点跳动）
@@ -5767,35 +5840,35 @@ async def chat_stream(
                             
                             # 添加tool结果到消息列表
                             tool_call_id = tool_calls_dict[i]['id']
-                            llm_messages.append({
+                            _tool_msg = {
                                 "role": "tool",
                                 "tool_call_id": tool_call_id,
                                 # 注意：这里保留原始 tool result（含 page_preview_data_url）
                                 # 前端展示需要；发送给 LLM 时会在 call_messages 构造阶段再做脱敏。
-                                "content": json.dumps(result)
-                            })
+                                "content": json.dumps(result),
+                            }
+                            messages.append(_tool_msg)
+                            llm_messages.append(_tool_msg)
                             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 工具结果已添加到消息列表")
                         
                         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 所有工具执行完成，继续下一轮循环")
-                        # 保存当前步骤到 Redis（包含工具调用和工具结果）
-                        # llm_messages 已经包含了 assistant 消息（含 tool_calls）和所有 tool 消息
-                        # 需要更新整个 conversation 对象，而不是只保存 messages
+                        # 保存当前步骤到 Redis（包含工具调用和工具结果）；canonical 使用 messages
                         try:
-                            # 重新加载对话对象，确保保留其他字段（如 title, created_at 等）
-                            conversation = json.loads(redis_client_user.get(key))
-                            # 更新 messages 字段
-                            conversation["messages"] = llm_messages
+                            _merge_conv_meta_from_redis_meta_key(conversation, redis_client_user, key)
+                            conversation["messages"] = messages
                             conversation["updated_at"] = datetime.now().isoformat()
-                            # 保存回 Redis
-                            redis_client_user.set(key, json.dumps(conversation))
-                            logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 当前步骤已保存到 Redis，消息数量: {len(llm_messages)}")
+                            save_merged_conversation(redis_client_user, key, conversation)
+                            logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 当前步骤已保存到 Redis，消息数量: {len(messages)}")
                         except Exception as e:
                             logger.error(f"[{request_id}] {get_time_offset(request_start_time)} 保存步骤到 Redis 失败: {e}")
-                            # 如果加载失败，至少保存 messages
-                            conversation_data = {
-                                "messages": llm_messages
-                            }
-                            redis_client_user.set(key, json.dumps(conversation_data))
+                            try:
+                                recovered = load_merged_conversation(redis_client_user, key) or {}
+                                recovered["messages"] = messages
+                                recovered["updated_at"] = datetime.now().isoformat()
+                                save_merged_conversation(redis_client_user, key, recovered)
+                                conversation.update(recovered)
+                            except Exception:
+                                pass
                         
                         # 在发送步骤完成信号之前，先发送"思考中"事件
                         # 这样前端在重新加载对话后，仍然能看到思考状态
@@ -5813,17 +5886,24 @@ async def chat_stream(
                         # 流式响应中没有工具调用，且非流式调用确认是普通文本响应；若有未闭合任务则继续循环，否则结束
                         assistant_message = tool_message_content
                         assistant_msg = {"role": "assistant", "content": assistant_message or ""}
+                        messages.append(assistant_msg)
                         llm_messages.append(assistant_msg)
                         try:
-                            conversation = json.loads(redis_client_user.get(key))
-                            conversation["messages"] = llm_messages
+                            _merge_conv_meta_from_redis_meta_key(conversation, redis_client_user, key)
+                            conversation["messages"] = messages
                             conversation["updated_at"] = datetime.now().isoformat()
-                            redis_client_user.set(key, json.dumps(conversation))
-                            logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 当前步骤（仅说话内容）已保存到 Redis，消息数量: {len(llm_messages)}")
+                            save_merged_conversation(redis_client_user, key, conversation)
+                            logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 当前步骤（仅说话内容）已保存到 Redis，消息数量: {len(messages)}")
                         except Exception as e:
                             logger.error(f"[{request_id}] {get_time_offset(request_start_time)} 保存步骤到 Redis 失败: {e}")
-                            conversation_data = {"messages": llm_messages}
-                            redis_client_user.set(key, json.dumps(conversation_data))
+                            try:
+                                recovered = load_merged_conversation(redis_client_user, key) or {}
+                                recovered["messages"] = messages
+                                recovered["updated_at"] = datetime.now().isoformat()
+                                save_merged_conversation(redis_client_user, key, recovered)
+                                conversation.update(recovered)
+                            except Exception:
+                                pass
                         yield f"data: {json.dumps({'type': 'step_complete'})}\n\n"
                         await asyncio.sleep(0)
                         has_unclosed = False
@@ -5844,17 +5924,24 @@ async def chat_stream(
                 # 先保存完整对话到 Redis，再跑标题 agent，最后再发 done
                 logger.info(f"[{request_id}] {get_time_offset(request_start_time)} ========== 开始保存对话到Redis ==========")
                 try:
-                    latest_conversation = json.loads(redis_client_user.get(key))
-                    logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 从Redis重新加载对话，当前消息数量: {len(latest_conversation.get('messages', []))}")
+                    merged_reload = load_merged_conversation(redis_client_user, key)
+                    if merged_reload:
+                        for _k, _v in merged_reload.items():
+                            if _k not in ("messages", "context_summaries"):
+                                conversation[_k] = _v
+                    logger.info(
+                        f"[{request_id}] {get_time_offset(request_start_time)} "
+                        f"从Redis合并会话元数据后，当前 canonical 消息数量: {len(messages)}"
+                    )
                 except Exception as e:
-                    logger.warning(f"[{request_id}] {get_time_offset(request_start_time)} 重新加载对话失败，使用原始conversation: {e}")
-                    latest_conversation = {
-                        "messages": llm_messages
-                    }
-                
-                final_messages = llm_messages
-                logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 使用 llm_messages 作为最终消息列表，消息数量: {len(final_messages)}")
-                
+                    logger.warning(f"[{request_id}] {get_time_offset(request_start_time)} 重新加载对话失败，使用内存中的 conversation: {e}")
+
+                final_messages = messages
+                logger.info(
+                    f"[{request_id}] {get_time_offset(request_start_time)} "
+                    f"使用 canonical messages 作为最终消息列表，消息数量: {len(final_messages)}"
+                )
+
                 if assistant_message:
                     if final_messages and final_messages[-1].get("role") == "assistant" and final_messages[-1].get("tool_calls"):
                         final_messages.append({"role": "assistant", "content": assistant_message})
@@ -5862,9 +5949,10 @@ async def chat_stream(
                         final_messages.append({"role": "assistant", "content": assistant_message})
                     elif final_messages[-1].get("role") == "assistant" and not final_messages[-1].get("tool_calls"):
                         final_messages[-1]["content"] = assistant_message
-                
-                latest_conversation["messages"] = final_messages
-                final_conversation = latest_conversation
+
+                conversation["messages"] = final_messages
+                messages[:] = final_messages
+                final_conversation = conversation
                 try:
                     final_conversation["usage_stats"] = merge_usage_stats(
                         usage_stats_at_request_start,
@@ -5877,7 +5965,7 @@ async def chat_stream(
                         exc_info=False,
                     )
                 save_start_time = time.time()
-                redis_client_user.set(key, json.dumps(final_conversation))
+                save_merged_conversation(redis_client_user, key, final_conversation)
                 save_duration = time.time() - save_start_time
                 logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 对话保存完成，耗时: {save_duration:.3f}秒")
                 logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 最终消息数量: {len(final_messages)}")
@@ -5914,11 +6002,11 @@ async def chat_stream(
                             )
                     if need_update and new_title:
                         final_conversation["title"] = new_title
-                        redis_client_user.set(key, json.dumps(final_conversation))
+                        save_merged_conversation(redis_client_user, key, final_conversation)
                         suggested_title = new_title
                         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 标题 agent 建议更新为: {new_title}")
                     elif title_usage:
-                        redis_client_user.set(key, json.dumps(final_conversation))
+                        save_merged_conversation(redis_client_user, key, final_conversation)
 
                 # 记忆管理员 mini-agent：后台异步执行，不阻塞 SSE 结束（FLOPS_MEMORY_STEWARD=0 关闭）
                 if (os.getenv("FLOPS_MEMORY_STEWARD") or "1").strip().lower() not in (
@@ -5985,7 +6073,7 @@ async def chat_stream(
                     if len(_ur) > 500:
                         _ur = _ur[-500:]
                     final_conversation["usage_runs"] = _ur
-                    redis_client_user.set(key, json.dumps(final_conversation))
+                    save_merged_conversation(redis_client_user, key, final_conversation)
                     try:
                         if _snap and (
                             int(_snap.get("prompt_tokens") or 0) or int(_snap.get("completion_tokens") or 0)
@@ -6131,11 +6219,13 @@ async def chat_stream(
                 await _chat_v2_cleanup_locked(user_id, conversation_id)
 
             try:
-                conv_now = json.loads(redis_client_user.get(key))
+                conv_now = load_merged_conversation(redis_client_user, key)
+                if not conv_now:
+                    raise ValueError("missing conversation")
                 had_unread = bool(conv_now.pop("chat_v2_unread", None))
                 conv_now["active_chat_v2_run_id"] = run_id
                 conv_now["active_chat_v2_run_started_at"] = datetime.now().isoformat()
-                redis_client_user.set(key, json.dumps(conv_now))
+                save_merged_conversation(redis_client_user, key, conv_now)
                 await _inbox_sse_notify_conversation_run(user_id, conversation_id, True)
                 if had_unread:
                     await _inbox_sse_notify_conversation_unread(user_id, conversation_id, False)

@@ -1,7 +1,7 @@
 """
 导航工具实现
 """
-import json
+from tools.conversation_redis_store import load_merged_conversation, save_merged_conversation
 from tools.utils import truncate_tool_output
 
 # 需要从 server.py 导入 redis_client_user，这里先定义，实际使用时从外部传入
@@ -70,7 +70,9 @@ async def open_tool_packages_handler(package_paths, user_id: str, conversation_i
     if not (redis_client_user and redis_client_user.exists(key)):
         return {"success": False, "error": "Conversation not found"}
 
-    conversation = json.loads(redis_client_user.get(key))
+    conversation = load_merged_conversation(redis_client_user, key)
+    if not conversation:
+        return {"success": False, "error": "Conversation not found"}
     opened = conversation.get("opened_tool_packages") or []
     if not isinstance(opened, list):
         opened = []
@@ -81,7 +83,7 @@ async def open_tool_packages_handler(package_paths, user_id: str, conversation_i
 
     opened_sorted = sorted(opened_set)
     conversation["opened_tool_packages"] = opened_sorted
-    redis_client_user.set(key, json.dumps(conversation))
+    save_merged_conversation(redis_client_user, key, conversation)
 
     return truncate_tool_output(
         {
@@ -117,7 +119,9 @@ async def close_tool_packages_handler(package_paths, user_id: str, conversation_
     if not (redis_client_user and redis_client_user.exists(key)):
         return {"success": False, "error": "Conversation not found"}
 
-    conversation = json.loads(redis_client_user.get(key))
+    conversation = load_merged_conversation(redis_client_user, key)
+    if not conversation:
+        return {"success": False, "error": "Conversation not found"}
     opened = conversation.get("opened_tool_packages") or []
     if not isinstance(opened, list):
         opened = []
@@ -128,7 +132,7 @@ async def close_tool_packages_handler(package_paths, user_id: str, conversation_
 
     opened_sorted = sorted(opened_set)
     conversation["opened_tool_packages"] = opened_sorted
-    redis_client_user.set(key, json.dumps(conversation))
+    save_merged_conversation(redis_client_user, key, conversation)
 
     return truncate_tool_output(
         {
