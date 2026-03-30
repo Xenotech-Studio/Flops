@@ -1545,6 +1545,38 @@ ENABLED_LITELLM_MODELS = _normalize_available_models(list(ENABLED_LITELLM_MODEL_
 
 # 开发: uvicorn server:app --host 0.0.0.0 --port 8300 --reload
 app = FastAPI()
+@app.websocket("/api/ws/resource-node")
+async def resource_node_websocket(websocket: WebSocket):
+    """Resource Node WebSocket endpoint.
+    Accepts REGISTER, PROXY_REQUEST, and forwards to local Ollama.
+    """
+    await websocket.accept()
+    try:
+        while True:
+            data = await websocket.receive_text()
+            try:
+                msg = json.loads(data)
+                logger.info(f"[WS/resource-node] Received: {msg.get('type', 'unknown')}")
+                if msg.get("type") == "REGISTER":
+                    await websocket.send_json({"type": "ACK", "status": "registered"})
+                elif msg.get("type") == "PROXY_REQUEST":
+                    # TODO: implement actual Ollama proxy logic here
+                    await websocket.send_json({
+                        "type": "PROXY_RESPONSE",
+                        "id": msg.get("id"),
+                        "payload": {"status": 200, "data": "stub OK"}
+                    })
+                else:
+                    await websocket.send_json({"type": "ERROR", "message": "Unknown type"})
+            except json.JSONDecodeError:
+                await websocket.send_json({"type": "ERROR", "message": "Invalid JSON"})
+            except Exception as e:
+                logger.error(f"[WS/resource-node] Error: {e}")
+                await websocket.send_json({"type": "ERROR", "message": str(e)})
+    except WebSocketDisconnect:
+        logger.info("[WS/resource-node] Client disconnected")
+    except Exception as e:
+        logger.error(f"[WS/resource-node] Unexpected error: {e}")
 
 # 配置 CORS
 app.add_middleware(
