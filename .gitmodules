@@ -1,21 +1,24 @@
 [submodule "wechat_auto"]
-	path = wechat_auto
-	url = git@github.com:Xenotech-Studio/wechat_auto.git
+path = wechat_auto
+url = git@github.com:Xenotech-Studio/wechat_auto.git
 [submodule "user_system"]
-	path = user_system
-	url = git@github.com:Xenotech-Studio/FlowUserSystem.git
+path = user_system
+url = git@github.com:Xenotech-Studio/FlowUserSystem.git
 [submodule "FlopsWeb/src/userSystem"]
-	path = FlopsWeb/src/userSystem
-	url = git@github.com:Xenotech-Studio/FlowUserSystemSDK.git
+path = FlopsWeb/src/userSystem
+url = git@github.com:Xenotech-Studio/FlowUserSystemSDK.git
 [submodule "FlopsDesktop"]
-	path = FlopsDesktop
-	url = git@github.com:Xenotech-Studio/FlopsDesktop.git
+path = FlopsDesktop
+url = git@github.com:Xenotech-Studio/FlopsDesktop.git
 [submodule "FlopsMobile"]
-	path = FlopsMobile
-	url = git@github.com:Xenotech-Studio/FlopsMobile.git
+path = FlopsMobile
+url = git@github.com:Xenotech-Studio/FlopsMobile.git
 [submodule "FlopsWeb/src/flowdoc-editor-core"]
-	path = FlopsWeb/src/flowdoc-editor-core
-	url = git@github.com:Xenotech-Studio/flowdoc-editor-core.git
+path = FlopsWeb/src/flowdoc-editor-core
+url = git@github.com:Xenotech-Studio/flowdoc-editor-core.git
 [submodule "FlopsWeb/src/flops-chat-ui"]
-	path = FlopsWeb/src/flops-chat-ui
-	url = git@github.com:Xenotech-Studio/flops-chat-ui.git
+path = FlopsWeb/src/flops-chat-ui
+url = git@github.com:Xenotech-Studio/flops-chat-ui.git
+[submodule "FlopsResourceNode"]
+path = FlopsResourceNode
+url = git@github.com:Xenotech-Studio/FlopsResourceNode.git
