@@ -1854,6 +1854,18 @@ register_android_update_routes(app, get_current_user_id, file_to_url)
 from cli_release import register_cli_release_routes
 register_cli_release_routes(app, get_current_user_id, file_to_url)
 
+from release_catalog import register_release_catalog_routes
+
+register_release_catalog_routes(app)
+
+
+@app.get("/api/executor/compatibility")
+async def api_executor_compatibility():
+    """公开：当前服务器要求的最低执行器（Core）版本，供客户端展示或自检。"""
+    from executor_compat import MIN_SUPPORTED_CORE_VERSION
+
+    return {"min_supported_core_version": MIN_SUPPORTED_CORE_VERSION}
+
 
 # -------------------- 工具测试 API（Web 工具测试页） --------------------
 
@@ -4305,6 +4317,18 @@ async def ws_executor(websocket: WebSocket):
         if not token or not device_id:
             await websocket.send_json({"type": "auth_fail", "error": "access_token and device_id required"})
             return
+        from executor_compat import is_core_version_supported
+
+        core_raw = msg.get("core_version")
+        core_reported = None
+        if isinstance(core_raw, str):
+            core_reported = core_raw.strip() or None
+        elif core_raw is not None:
+            core_reported = str(core_raw).strip() or None
+        ok_cv, eff_core_ver, cv_err = is_core_version_supported(core_reported)
+        if not ok_cv:
+            await websocket.send_json({"type": "auth_fail", "error": cv_err})
+            return
         user_id = get_user_id_from_token(token, websocket.app.state.redis_user)
         if not user_id:
             await websocket.send_json({"type": "auth_fail", "error": "Invalid token"})
@@ -4326,6 +4350,7 @@ async def ws_executor(websocket: WebSocket):
             "device_name": device_name,
             "workspace_root": workspace_root,
             "capabilities": capabilities,
+            "core_version": eff_core_ver,
             "status": "online",
             "ws_connected": True,
             "last_heartbeat_at": now,

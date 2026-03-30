@@ -138,6 +138,21 @@ async def upload_release(
             detail="version required or filename must contain version (e.g. x.y.z.apk)",
         )
 
+    rkey = _release_key(ver)
+    if redis_client.exists(rkey):
+        try:
+            prev = json.loads(redis_client.get(rkey))
+        except Exception:
+            prev = {}
+        if prev.get("published") is True:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"Android release {ver} is published and locked. "
+                    "Unpublish in the admin UI before uploading again."
+                ),
+            )
+
     file_content = await file.read()
     file_size = len(file_content)
     sha512_digest = base64.b64encode(hashlib.sha512(file_content).digest()).decode("ascii")
@@ -168,7 +183,6 @@ async def upload_release(
         "sha512": sha512_digest,
         "size": file_size,
     }
-    rkey = _release_key(ver)
     redis_client.set(rkey, json.dumps(release_data))
     redis_client.sadd("android_releases", ver)
     return {

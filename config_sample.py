@@ -30,6 +30,13 @@ FLOWDOC_API_BASE_URL = "https://doc.xenotech.studio"
 ADMIN_USER_IDS = ("steven",)
 
 # --------------------
+# 执行器（Core）与 WebSocket 兼容
+# --------------------
+# 本机执行器连服务器 WebSocket 时会在首包 auth 中上报 core_version；低于此 semver 的版本会被拒绝。
+# 不设或设为 "0.0.0" 时放行所有已上报/未上报的旧端（未上报按 0.0.0 处理）。
+# MIN_SUPPORTED_CORE_VERSION = "0.1.0"
+
+# --------------------
 # 网络代理（搜索、读页等网络工具默认走代理；腾讯云联网搜索 tencent-api 始终直连）
 # --------------------
 # 默认 http://127.0.0.1:7890（如本机 Clash）。设为 None 或 "" 则关闭代理、直连。
