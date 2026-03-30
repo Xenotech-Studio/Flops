@@ -145,6 +145,114 @@
   flex-shrink: 0;
 }
 
+/* 管理后台：构建说明列（文档图标） */
+.admin-desktop-releases-table .admin-desktop-col-changelog,
+.admin-android-releases-table .admin-desktop-col-changelog {
+  width: 56px;
+  min-width: 56px;
+  max-width: 56px;
+  justify-content: center;
+}
+
+.admin-desktop-changelog-icon-cell {
+  white-space: normal;
+}
+
+.admin-changelog-icon-btn {
+  opacity: 0.8;
+}
+
+.admin-changelog-icon-btn:hover {
+  opacity: 1;
+  color: var(--color-primary, #007bff);
+}
+
+/* CLI 列表：仅复制按钮（完整命令在 title 悬停可见） */
+.admin-android-releases-table .admin-cli-col-install-cmd {
+  width: 88px;
+  min-width: 88px;
+  max-width: 88px;
+  justify-content: center;
+}
+
+.admin-cli-install-cmd-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 0.35rem 0.4rem;
+}
+
+.admin-cli-install-copy-btn {
+  flex-shrink: 0;
+}
+
+.admin-cli-install-copied {
+  font-size: 0.75rem;
+  color: var(--color-success, #2e7d32);
+  flex-shrink: 0;
+}
+
+.admin-cli-install-placeholder {
+  font-size: 0.8rem;
+  color: var(--color-text-subtle, #888);
+}
+
+.admin-release-changelog-modal {
+  max-width: 520px;
+  width: min(92vw, 520px);
+}
+
+.admin-release-changelog-modal .modal-body.admin-release-changelog-modal-body {
+  max-height: min(70vh, 560px);
+  overflow-y: auto;
+  padding-top: 0.5rem;
+}
+
+.admin-release-changelog-modal-scroll {
+  min-height: 2rem;
+}
+
+.admin-release-changelog-empty {
+  margin: 0;
+  font-size: 0.9rem;
+  color: var(--color-text-subtle, #666);
+}
+
+/* 弹窗内 changelog 分段（与旧折叠行复用类名） */
+.admin-release-notes-section {
+  margin-bottom: 0.75rem;
+}
+
+.admin-release-notes-section:last-child {
+  margin-bottom: 0;
+}
+
+.admin-release-notes-section-title {
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--color-text-subtle, #666);
+  margin-bottom: 0.35rem;
+}
+
+.admin-release-notes-list {
+  margin: 0;
+  padding-left: 1.15rem;
+  font-size: 0.86rem;
+  line-height: 1.45;
+  color: var(--color-text-body, #333);
+}
+
+.admin-release-notes-list li {
+  margin-bottom: 0.25rem;
+}
+
+.admin-release-android-hint {
+  margin: 0 0 0.75rem;
+  font-size: 0.85rem;
+  color: var(--color-text-subtle, #666);
+}
+
 .admin-desktop-delete-modal .modal-body p {
   margin: 0;
   color: #333;

@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
-import { Check, X, Trash2, Download } from 'lucide-react';
+import { Check, X, Trash2, Download, FileText, Copy } from 'lucide-react';
 import { useAuthContext, EditProfileModal } from '../userSystem/app/index.js';
 import AccountMenu from '../components/AccountMenu';
 import { ADMIN_USER_IDS } from '../constants.js';
@@ -8,6 +8,24 @@ import './Admin.css';
 
 const API_BASE = '/api';
 const DEFAULT_COLUMN_WIDTH = 150;
+
+/** 终端一行安装：与 GET /api/cli/install?version=&variant= 配套（须已发布） */
+function buildCliPinnedInstallCommand(apiBase, version, variant) {
+  const b = String(apiBase || '').trim().replace(/\/$/, '');
+  if (!b || version == null || variant == null) return '';
+  const q = new URLSearchParams({ version: String(version), variant: String(variant) });
+  return `curl -fsSL '${b}/api/cli/install?${q.toString()}' | bash`;
+}
+
+/** .zip 等：仅复制下载 URL 的 curl 示例 */
+function buildCliDownloadCurlCommand(apiBase, filename) {
+  const b = String(apiBase || '').trim().replace(/\/$/, '');
+  const fn = String(filename || '').trim();
+  if (!b || !fn) return '';
+  const enc = encodeURIComponent(fn);
+  const safeName = fn.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  return `curl -fSL '${b}/api/cli/download/${enc}' -o "${safeName}"`;
+}
 /** 用户 / 对话 / 消息表第一列复选框固定宽度，不参与列宽拖拽与持久化 */
 const CHECKBOX_COLUMN_WIDTH = 52;
 /** 上下文压缩表列宽（无列宽拖拽） */
@@ -22,6 +40,167 @@ function parsePositiveInt(raw, fallback) {
   const n = parseInt(String(raw ?? ''), 10);
   if (!Number.isFinite(n) || n < 1) return fallback;
   return n;
+}
+
+function artifactEntryLines(entryOrObject) {
+  if (!entryOrObject || typeof entryOrObject !== 'object') return [];
+  const c = entryOrObject.changes;
+  if (!Array.isArray(c)) return [];
+  return c.map((x) => String(x ?? '').trim()).filter(Boolean);
+}
+
+/** artifact_changelog：整库数组（新）或单对象（旧），按该发行版本取说明条目 */
+function artifactChangelogLinesForRelease(artifact, releaseVersion) {
+  if (artifact == null) return [];
+  if (Array.isArray(artifact)) {
+    const ver = String(releaseVersion ?? '').trim();
+    const entry = artifact.find((e) => e && String(e.version) === ver);
+    return artifactEntryLines(entry);
+  }
+  return artifactEntryLines(artifact);
+}
+
+/** core_changelog 为 python_core/changelog.json 风格的数组，按随包 Core 版本取 changes */
+function coreChangelogLinesForBundled(coreChangelog, bundledVersion) {
+  const blocks = Array.isArray(coreChangelog) ? coreChangelog : [];
+  const bcv = bundledVersion != null ? String(bundledVersion).trim() : '';
+  if (bcv) {
+    const hit = blocks.find((c) => c && String(c.version) === bcv);
+    const ch = hit?.changes;
+    return Array.isArray(ch) ? ch.map((x) => String(x ?? '').trim()).filter(Boolean) : [];
+  }
+  if (blocks.length === 1 && Array.isArray(blocks[0]?.changes)) {
+    return blocks[0].changes.map((x) => String(x ?? '').trim()).filter(Boolean);
+  }
+  return [];
+}
+
+function desktopRowBuildChangelogMeta(row) {
+  const win = row.win32;
+  const dar = row.darwin;
+  const winArt = artifactChangelogLinesForRelease(win?.artifact_changelog, row.version);
+  const darArt = artifactChangelogLinesForRelease(dar?.artifact_changelog, row.version);
+  const winStr = JSON.stringify(winArt);
+  const darStr = JSON.stringify(darArt);
+  const artifactSameAcrossPlatforms = winStr === darStr && (winArt.length > 0 || darArt.length > 0);
+  const bcv = (win?.bundled_core_version || dar?.bundled_core_version || '').trim();
+  const coreBlocks = win?.core_changelog ?? dar?.core_changelog;
+  const coreLines = coreChangelogLinesForBundled(coreBlocks, bcv);
+  const artifactCount = artifactSameAcrossPlatforms ? winArt.length : winArt.length + darArt.length;
+  const totalCount = artifactCount + coreLines.length;
+  const hasAny = totalCount > 0;
+  return {
+    winArt,
+    darArt,
+    artifactSameAcrossPlatforms,
+    bcv,
+    coreLines,
+    hasAny,
+    totalCount,
+  };
+}
+
+function cliRowBuildChangelogMeta(r) {
+  const art = artifactChangelogLinesForRelease(r?.artifact_changelog, r.version);
+  const bcv = (r?.bundled_core_version || '').trim();
+  const coreLines = coreChangelogLinesForBundled(r?.core_changelog, bcv);
+  const totalCount = art.length + coreLines.length;
+  return { art, bcv, coreLines, hasAny: totalCount > 0, totalCount };
+}
+
+/** 弹窗内：桌面或 CLI 的构建说明正文 */
+function AdminReleaseChangelogModalBody({ kind, meta }) {
+  if (kind === 'desktop') {
+    const dMeta = meta;
+    return (
+      <div className="admin-release-changelog-modal-scroll">
+        {!dMeta.hasAny ? (
+          <p className="admin-release-changelog-empty">暂无上传的 artifact / Core 说明。</p>
+        ) : (
+          <>
+            {dMeta.artifactSameAcrossPlatforms ? (
+              <div className="admin-release-notes-section">
+                <div className="admin-release-notes-section-title">桌面发行说明</div>
+                <ul className="admin-release-notes-list">
+                  {(dMeta.winArt.length ? dMeta.winArt : dMeta.darArt).map((line, i) => (
+                    <li key={`a-${i}`}>{line}</li>
+                  ))}
+                </ul>
+              </div>
+            ) : (
+              <>
+                {dMeta.winArt.length > 0 ? (
+                  <div className="admin-release-notes-section">
+                    <div className="admin-release-notes-section-title">Windows 包（artifact）</div>
+                    <ul className="admin-release-notes-list">
+                      {dMeta.winArt.map((line, i) => (
+                        <li key={`w-${i}`}>{line}</li>
+                      ))}
+                    </ul>
+                  </div>
+                ) : null}
+                {dMeta.darArt.length > 0 ? (
+                  <div className="admin-release-notes-section">
+                    <div className="admin-release-notes-section-title">Mac 包（artifact）</div>
+                    <ul className="admin-release-notes-list">
+                      {dMeta.darArt.map((line, i) => (
+                        <li key={`m-${i}`}>{line}</li>
+                      ))}
+                    </ul>
+                  </div>
+                ) : null}
+              </>
+            )}
+            {dMeta.coreLines.length > 0 ? (
+              <div className="admin-release-notes-section">
+                <div className="admin-release-notes-section-title">
+                  随包 Core{dMeta.bcv ? `（v${dMeta.bcv}）` : ''}
+                </div>
+                <ul className="admin-release-notes-list">
+                  {dMeta.coreLines.map((line, i) => (
+                    <li key={`c-${i}`}>{line}</li>
+                  ))}
+                </ul>
+              </div>
+            ) : null}
+          </>
+        )}
+      </div>
+    );
+  }
+  const cMeta = meta;
+  return (
+    <div className="admin-release-changelog-modal-scroll">
+      {!cMeta.hasAny ? (
+        <p className="admin-release-changelog-empty">暂无上传的 artifact / Core 说明。</p>
+      ) : (
+        <>
+          {cMeta.art.length > 0 ? (
+            <div className="admin-release-notes-section">
+              <div className="admin-release-notes-section-title">CLI / Headless 发行说明</div>
+              <ul className="admin-release-notes-list">
+                {cMeta.art.map((line, i) => (
+                  <li key={`a-${i}`}>{line}</li>
+                ))}
+              </ul>
+            </div>
+          ) : null}
+          {cMeta.coreLines.length > 0 ? (
+            <div className="admin-release-notes-section">
+              <div className="admin-release-notes-section-title">
+                随包 Core{cMeta.bcv ? `（v${cMeta.bcv}）` : ''}
+              </div>
+              <ul className="admin-release-notes-list">
+                {cMeta.coreLines.map((line, i) => (
+                  <li key={`c-${i}`}>{line}</li>
+                ))}
+              </ul>
+            </div>
+          ) : null}
+        </>
+      )}
+    </div>
+  );
 }
 
 export default function Admin() {
@@ -47,7 +226,12 @@ export default function Admin() {
   const [desktopReleases, setDesktopReleases] = useState([]);
   const [androidReleases, setAndroidReleases] = useState([]);
   const [cliReleases, setCliReleases] = useState([]);
+  /** 与 /api/cli/info 的 api_base 一致，用于拼用户可复制的安装命令 */
+  const [cliPublicApiBase, setCliPublicApiBase] = useState('');
+  const [cliInstallCmdCopyKey, setCliInstallCmdCopyKey] = useState('');
   const [copyUploadConfigFeedback, setCopyUploadConfigFeedback] = useState('');
+  /** 弹窗查看构建说明：{ kind, title, meta } */
+  const [releaseChangelogModal, setReleaseChangelogModal] = useState(null);
   const [loading, setLoading] = useState(true);
   const [activeTab, setActiveTab] = useState('users'); // 'users', 'conversations', 'messages', 'contextCompress', 'desktop', 'android', 'cli'
   const [modalOpen, setModalOpen] = useState(false);
@@ -288,15 +472,41 @@ export default function Admin() {
 
   const loadCliReleases = useCallback(async () => {
     try {
-      const res = await fetch(`${API_BASE}/admin/cli-releases`, { headers: getAuthHeaders() });
-      if (res.ok) {
-        const data = await res.json();
+      const [listRes, infoRes] = await Promise.all([
+        fetch(`${API_BASE}/admin/cli-releases`, { headers: getAuthHeaders() }),
+        fetch(`${API_BASE}/cli/info`),
+      ]);
+      if (listRes.ok) {
+        const data = await listRes.json();
         setCliReleases(Array.isArray(data) ? data : []);
+      }
+      if (infoRes.ok) {
+        const info = await infoRes.json();
+        const ab = info && typeof info.api_base === 'string' ? info.api_base.trim() : '';
+        setCliPublicApiBase(ab);
       }
     } catch (e) {
       console.error('加载 CLI 版本失败:', e);
     }
   }, [getAuthHeaders]);
+
+  const copyCliInstallCommand = useCallback(async (key, text) => {
+    const cmd = String(text || '').trim();
+    if (!cmd) return;
+    try {
+      await navigator.clipboard.writeText(cmd);
+      setCliInstallCmdCopyKey(key);
+      setTimeout(() => setCliInstallCmdCopyKey((k) => (k === key ? '' : k)), 1600);
+    } catch {
+      setCliInstallCmdCopyKey('');
+    }
+  }, []);
+
+  const cliInstallCommandBase = useMemo(() => {
+    if (cliPublicApiBase) return cliPublicApiBase;
+    if (typeof window !== 'undefined' && window.location?.origin) return window.location.origin;
+    return '';
+  }, [cliPublicApiBase]);
 
   const setCliReleasePublished = useCallback(
     async (version, variant, published) => {
@@ -1493,13 +1703,20 @@ export default function Admin() {
 
             {activeTab === 'desktop' && (
               <div className="admin-desktop-releases">
+                <p className="admin-release-android-hint">
+                  与 <code>yarn build-and-upload</code> 一致：每次上传会提交整份 <code>src/changelog.json</code> 与整份 Core changelog，覆盖服务端记录；点击行末**文档图标**可弹窗查看**该版本**对应的说明摘要。
+                </p>
                 <div className="flex-table-container">
                   <div className="flex-table admin-desktop-releases-table">
                     <div className="flex-table-header">
                       <div className="flex-table-cell flex-table-header-cell admin-desktop-col-version">版本</div>
+                      <div className="flex-table-cell flex-table-header-cell admin-desktop-col-platform">随包 Core</div>
                       <div className="flex-table-cell flex-table-header-cell admin-desktop-col-platform">Windows</div>
                       <div className="flex-table-cell flex-table-header-cell admin-desktop-col-platform">Mac</div>
                       <div className="flex-table-cell flex-table-header-cell admin-desktop-col-date">最近上传</div>
+                      <div className="flex-table-cell flex-table-header-cell admin-desktop-col-changelog" title="构建时提交的说明">
+                        说明
+                      </div>
                     </div>
                     <div className="flex-table-body">
                       {desktopReleasesByVersion.length === 0 ? (
@@ -1507,48 +1724,71 @@ export default function Admin() {
                           <div className="flex-table-cell empty-cell" style={{ width: '100%' }}>暂无桌面端版本</div>
                         </div>
                       ) : (
-                        desktopReleasesByVersion.map((row) => (
-                          <div key={row.version} className="flex-table-row">
-                            <div className="flex-table-cell admin-desktop-version-cell admin-desktop-col-version">{row.version}</div>
-                            {!row.win32 ? (
-                              <div className="flex-table-cell admin-desktop-platform-cell admin-desktop-col-platform">—</div>
-                            ) : (
-                              <div className={`flex-table-cell admin-desktop-platform-cell admin-desktop-col-platform ${row.win32.published ? 'is-published' : 'is-uploaded'}`}>
-                                <span className="admin-desktop-platform-status-text">{row.win32.published ? '已发布' : '已上传'}</span>
-                                <span className="admin-desktop-actions">
-                                  {row.win32.cos_url && (
-                                    <a href={row.win32.cos_url} target="_blank" rel="noopener noreferrer" className="admin-desktop-icon-btn" title="下载"><Download size={16} /></a>
-                                  )}
-                                  {row.win32.published ? (
-                                    <button type="button" className="admin-desktop-icon-btn" onClick={() => setDesktopReleasePublished(row.win32.version, row.win32.platform, false)} title="取消发布"><X size={16} /></button>
-                                  ) : (
-                                    <button type="button" className="admin-desktop-icon-btn" onClick={() => setDesktopReleasePublished(row.win32.version, row.win32.platform, true)} title="发布"><Check size={16} /></button>
-                                  )}
-                                  <button type="button" className="admin-desktop-icon-btn admin-desktop-icon-btn-danger" onClick={() => setDesktopDeletePending({ version: row.win32.version, platform: row.win32.platform, platformLabel: 'Windows' })} title="删除"><Trash2 size={16} /></button>
-                                </span>
+                        desktopReleasesByVersion.map((row) => {
+                          const dMeta = desktopRowBuildChangelogMeta(row);
+                          return (
+                            <div key={row.version} className="flex-table-row">
+                              <div className="flex-table-cell admin-desktop-version-cell admin-desktop-col-version">{row.version}</div>
+                              <div className="flex-table-cell admin-desktop-platform-cell admin-desktop-col-platform">
+                                {row.win32?.bundled_core_version || row.darwin?.bundled_core_version || "—"}
                               </div>
-                            )}
-                            {!row.darwin ? (
-                              <div className="flex-table-cell admin-desktop-platform-cell admin-desktop-col-platform">—</div>
-                            ) : (
-                              <div className={`flex-table-cell admin-desktop-platform-cell admin-desktop-col-platform ${row.darwin.published ? 'is-published' : 'is-uploaded'}`}>
-                                <span className="admin-desktop-platform-status-text">{row.darwin.published ? '已发布' : '已上传'}</span>
-                                <span className="admin-desktop-actions">
-                                  {row.darwin.cos_url && (
-                                    <a href={row.darwin.cos_url} target="_blank" rel="noopener noreferrer" className="admin-desktop-icon-btn" title="下载"><Download size={16} /></a>
-                                  )}
-                                  {row.darwin.published ? (
-                                    <button type="button" className="admin-desktop-icon-btn" onClick={() => setDesktopReleasePublished(row.darwin.version, row.darwin.platform, false)} title="取消发布"><X size={16} /></button>
-                                  ) : (
-                                    <button type="button" className="admin-desktop-icon-btn" onClick={() => setDesktopReleasePublished(row.darwin.version, row.darwin.platform, true)} title="发布"><Check size={16} /></button>
-                                  )}
-                                  <button type="button" className="admin-desktop-icon-btn admin-desktop-icon-btn-danger" onClick={() => setDesktopDeletePending({ version: row.darwin.version, platform: row.darwin.platform, platformLabel: 'Mac' })} title="删除"><Trash2 size={16} /></button>
-                                </span>
+                              {!row.win32 ? (
+                                <div className="flex-table-cell admin-desktop-platform-cell admin-desktop-col-platform">—</div>
+                              ) : (
+                                <div className={`flex-table-cell admin-desktop-platform-cell admin-desktop-col-platform ${row.win32.published ? 'is-published' : 'is-uploaded'}`}>
+                                  <span className="admin-desktop-platform-status-text">{row.win32.published ? '已发布' : '已上传'}</span>
+                                  <span className="admin-desktop-actions">
+                                    {row.win32.cos_url && (
+                                      <a href={row.win32.cos_url} target="_blank" rel="noopener noreferrer" className="admin-desktop-icon-btn" title="下载"><Download size={16} /></a>
+                                    )}
+                                    {row.win32.published ? (
+                                      <button type="button" className="admin-desktop-icon-btn" onClick={() => setDesktopReleasePublished(row.win32.version, row.win32.platform, false)} title="取消发布"><X size={16} /></button>
+                                    ) : (
+                                      <button type="button" className="admin-desktop-icon-btn" onClick={() => setDesktopReleasePublished(row.win32.version, row.win32.platform, true)} title="发布"><Check size={16} /></button>
+                                    )}
+                                    <button type="button" className="admin-desktop-icon-btn admin-desktop-icon-btn-danger" onClick={() => setDesktopDeletePending({ version: row.win32.version, platform: row.win32.platform, platformLabel: 'Windows' })} title="删除"><Trash2 size={16} /></button>
+                                  </span>
+                                </div>
+                              )}
+                              {!row.darwin ? (
+                                <div className="flex-table-cell admin-desktop-platform-cell admin-desktop-col-platform">—</div>
+                              ) : (
+                                <div className={`flex-table-cell admin-desktop-platform-cell admin-desktop-col-platform ${row.darwin.published ? 'is-published' : 'is-uploaded'}`}>
+                                  <span className="admin-desktop-platform-status-text">{row.darwin.published ? '已发布' : '已上传'}</span>
+                                  <span className="admin-desktop-actions">
+                                    {row.darwin.cos_url && (
+                                      <a href={row.darwin.cos_url} target="_blank" rel="noopener noreferrer" className="admin-desktop-icon-btn" title="下载"><Download size={16} /></a>
+                                    )}
+                                    {row.darwin.published ? (
+                                      <button type="button" className="admin-desktop-icon-btn" onClick={() => setDesktopReleasePublished(row.darwin.version, row.darwin.platform, false)} title="取消发布"><X size={16} /></button>
+                                    ) : (
+                                      <button type="button" className="admin-desktop-icon-btn" onClick={() => setDesktopReleasePublished(row.darwin.version, row.darwin.platform, true)} title="发布"><Check size={16} /></button>
+                                    )}
+                                    <button type="button" className="admin-desktop-icon-btn admin-desktop-icon-btn-danger" onClick={() => setDesktopDeletePending({ version: row.darwin.version, platform: row.darwin.platform, platformLabel: 'Mac' })} title="删除"><Trash2 size={16} /></button>
+                                  </span>
+                                </div>
+                              )}
+                              <div className="flex-table-cell admin-desktop-col-date">{row.latestAt ? formatDate(row.latestAt) : '—'}</div>
+                              <div className="flex-table-cell admin-desktop-col-changelog admin-desktop-changelog-icon-cell">
+                                <button
+                                  type="button"
+                                  className="admin-desktop-icon-btn admin-changelog-icon-btn"
+                                  onClick={() =>
+                                    setReleaseChangelogModal({
+                                      kind: 'desktop',
+                                      title: `桌面 v${row.version} · 构建说明`,
+                                      meta: dMeta,
+                                    })
+                                  }
+                                  title={dMeta.hasAny ? `查看构建说明（${dMeta.totalCount} 条）` : '查看构建说明（暂无）'}
+                                  aria-label="查看构建说明"
+                                >
+                                  <FileText size={18} />
+                                </button>
                               </div>
-                            )}
-                            <div className="flex-table-cell admin-desktop-col-date">{row.latestAt ? formatDate(row.latestAt) : '—'}</div>
-                          </div>
-                        ))
+                            </div>
+                          );
+                        })
                       )}
                     </div>
                   </div>
@@ -1562,17 +1802,21 @@ export default function Admin() {
                   使用 FlopsDesktop 仓库执行 <code>yarn cli:build-upload</code>（Linux/macOS 会先生成 headless
                   tar.gz 再上传）。发布后用户可在设置页复制{' '}
                   <code>curl … | bash</code> 安装指令。仅 <code>.tar.gz</code> 支持在线安装脚本；<code>.zip</code>{' '}
-                  请用户手动解压。
+                  请用户手动解压。每次上传提交整份 <code>python_cli/changelog.json</code> 与整份 Core changelog；点击**文档图标**弹窗查看**该 CLI 版本**的说明摘要。
+                  已发布行点<strong>复制</strong>列可将完整命令写入剪贴板（悬停按钮可看全文；<code>tar.gz</code> 为安装脚本；<code>zip</code> 为下载命令）。
                 </p>
                 <div className="flex-table-container">
                   <div className="flex-table admin-desktop-releases-table admin-android-releases-table">
                     <div className="flex-table-header">
                       <div className="flex-table-cell flex-table-header-cell admin-desktop-col-version">版本</div>
+                      <div className="flex-table-cell flex-table-header-cell admin-android-col-filename">Core</div>
                       <div className="flex-table-cell flex-table-header-cell admin-android-col-filename">variant</div>
                       <div className="flex-table-cell flex-table-header-cell admin-android-col-filename">文件名</div>
                       <div className="flex-table-cell flex-table-header-cell admin-android-col-size">格式</div>
                       <div className="flex-table-cell flex-table-header-cell admin-android-col-size">大小</div>
                       <div className="flex-table-cell flex-table-header-cell admin-desktop-col-date">上传时间</div>
+                      <div className="flex-table-cell flex-table-header-cell admin-desktop-col-changelog">说明</div>
+                      <div className="flex-table-cell flex-table-header-cell admin-cli-col-install-cmd">复制</div>
                       <div className="flex-table-cell flex-table-header-cell admin-desktop-col-platform">状态 / 操作</div>
                     </div>
                     <div className="flex-table-body">
@@ -1584,75 +1828,129 @@ export default function Admin() {
                           </div>
                         </div>
                       ) : (
-                        cliReleases.map((r) => (
-                          <div key={`${r.version}-${r.variant}`} className="flex-table-row">
-                            <div className="flex-table-cell admin-desktop-version-cell admin-desktop-col-version">
-                              {r.version}
-                            </div>
-                            <div className="flex-table-cell admin-android-col-filename">{r.variant}</div>
-                            <div className="flex-table-cell admin-android-col-filename">{r.filename || '—'}</div>
-                            <div className="flex-table-cell admin-android-col-size">{r.archive_ext || '—'}</div>
-                            <div className="flex-table-cell admin-android-col-size">
-                              {r.size != null
-                                ? r.size >= 1024 * 1024
-                                  ? (r.size / (1024 * 1024)).toFixed(1) + ' MB'
-                                  : (r.size / 1024).toFixed(1) + ' KB'
-                                : '—'}
-                            </div>
-                            <div className="flex-table-cell admin-desktop-col-date">
-                              {r.uploaded_at ? formatDate(r.uploaded_at) : '—'}
-                            </div>
-                            <div
-                              className={`flex-table-cell admin-desktop-platform-cell admin-desktop-col-platform ${
-                                r.published ? 'is-published' : 'is-uploaded'
-                              }`}
-                            >
-                              <span className="admin-desktop-platform-status-text">
-                                {r.published ? '已发布' : '已上传'}
-                              </span>
-                              <span className="admin-desktop-actions">
-                                {r.cos_url && (
-                                  <a
-                                    href={r.cos_url}
-                                    target="_blank"
-                                    rel="noopener noreferrer"
-                                    className="admin-desktop-icon-btn"
-                                    title="下载"
-                                  >
-                                    <Download size={16} />
-                                  </a>
-                                )}
-                                {r.published ? (
-                                  <button
-                                    type="button"
-                                    className="admin-desktop-icon-btn"
-                                    onClick={() => setCliReleasePublished(r.version, r.variant, false)}
-                                    title="取消发布"
-                                  >
-                                    <X size={16} />
-                                  </button>
-                                ) : (
-                                  <button
-                                    type="button"
-                                    className="admin-desktop-icon-btn"
-                                    onClick={() => setCliReleasePublished(r.version, r.variant, true)}
-                                    title="发布"
-                                  >
-                                    <Check size={16} />
-                                  </button>
-                                )}
+                        cliReleases.map((r) => {
+                          const cMeta = cliRowBuildChangelogMeta(r);
+                          const ext = String(r.archive_ext || '').toLowerCase();
+                          const isTarGz = ext === 'tar.gz' || ext === 'tgz';
+                          const installCmd =
+                            r.published && cliInstallCommandBase
+                              ? isTarGz
+                                ? buildCliPinnedInstallCommand(cliInstallCommandBase, r.version, r.variant)
+                                : buildCliDownloadCurlCommand(cliInstallCommandBase, r.filename)
+                              : '';
+                          const copyKey = `${r.version}-${r.variant}-install`;
+                          return (
+                            <div key={`${r.version}-${r.variant}`} className="flex-table-row">
+                              <div className="flex-table-cell admin-desktop-version-cell admin-desktop-col-version">
+                                {r.version}
+                              </div>
+                              <div className="flex-table-cell admin-android-col-filename">
+                                {r.bundled_core_version || "—"}
+                              </div>
+                              <div className="flex-table-cell admin-android-col-filename">{r.variant}</div>
+                              <div className="flex-table-cell admin-android-col-filename">{r.filename || '—'}</div>
+                              <div className="flex-table-cell admin-android-col-size">{r.archive_ext || '—'}</div>
+                              <div className="flex-table-cell admin-android-col-size">
+                                {r.size != null
+                                  ? r.size >= 1024 * 1024
+                                    ? (r.size / (1024 * 1024)).toFixed(1) + ' MB'
+                                    : (r.size / 1024).toFixed(1) + ' KB'
+                                  : '—'}
+                              </div>
+                              <div className="flex-table-cell admin-desktop-col-date">
+                                {r.uploaded_at ? formatDate(r.uploaded_at) : '—'}
+                              </div>
+                              <div className="flex-table-cell admin-desktop-col-changelog admin-desktop-changelog-icon-cell">
                                 <button
                                   type="button"
-                                  className="admin-desktop-icon-btn admin-desktop-icon-btn-danger"
-                                  onClick={() => setCliDeletePending({ version: r.version, variant: r.variant })}
-                                  title="删除"
+                                  className="admin-desktop-icon-btn admin-changelog-icon-btn"
+                                  onClick={() =>
+                                    setReleaseChangelogModal({
+                                      kind: 'cli',
+                                      title: `CLI v${r.version} · ${r.variant} · 构建说明`,
+                                      meta: cMeta,
+                                    })
+                                  }
+                                  title={cMeta.hasAny ? `查看构建说明（${cMeta.totalCount} 条）` : '查看构建说明（暂无）'}
+                                  aria-label="查看构建说明"
                                 >
-                                  <Trash2 size={16} />
+                                  <FileText size={18} />
                                 </button>
-                              </span>
+                              </div>
+                              <div className="flex-table-cell admin-cli-col-install-cmd">
+                                {!r.published ? (
+                                  <span className="admin-cli-install-placeholder">发布后可用</span>
+                                ) : !installCmd ? (
+                                  <span className="admin-cli-install-placeholder">缺少公开域名</span>
+                                ) : (
+                                  <div className="admin-cli-install-cmd-wrap">
+                                    <button
+                                      type="button"
+                                      className="admin-desktop-icon-btn admin-cli-install-copy-btn"
+                                      title={`${isTarGz ? '复制安装命令（Linux/macOS）' : '复制下载命令'}\n${installCmd}`}
+                                      aria-label="复制安装或下载命令"
+                                      onClick={() => copyCliInstallCommand(copyKey, installCmd)}
+                                    >
+                                      <Copy size={16} />
+                                    </button>
+                                    {cliInstallCmdCopyKey === copyKey ? (
+                                      <span className="admin-cli-install-copied">已复制</span>
+                                    ) : null}
+                                  </div>
+                                )}
+                              </div>
+                              <div
+                                className={`flex-table-cell admin-desktop-platform-cell admin-desktop-col-platform ${
+                                  r.published ? 'is-published' : 'is-uploaded'
+                                }`}
+                              >
+                                <span className="admin-desktop-platform-status-text">
+                                  {r.published ? '已发布' : '已上传'}
+                                </span>
+                                <span className="admin-desktop-actions">
+                                  {r.cos_url && (
+                                    <a
+                                      href={r.cos_url}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="admin-desktop-icon-btn"
+                                      title="下载"
+                                    >
+                                      <Download size={16} />
+                                    </a>
+                                  )}
+                                  {r.published ? (
+                                    <button
+                                      type="button"
+                                      className="admin-desktop-icon-btn"
+                                      onClick={() => setCliReleasePublished(r.version, r.variant, false)}
+                                      title="取消发布"
+                                    >
+                                      <X size={16} />
+                                    </button>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      className="admin-desktop-icon-btn"
+                                      onClick={() => setCliReleasePublished(r.version, r.variant, true)}
+                                      title="发布"
+                                    >
+                                      <Check size={16} />
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    className="admin-desktop-icon-btn admin-desktop-icon-btn-danger"
+                                    onClick={() => setCliDeletePending({ version: r.version, variant: r.variant })}
+                                    title="删除"
+                                  >
+                                    <Trash2 size={16} />
+                                  </button>
+                                </span>
+                              </div>
                             </div>
-                          </div>
-                        ))
+                          );
+                        })
                       )}
                     </div>
                   </div>
@@ -1662,6 +1960,9 @@ export default function Admin() {
 
             {activeTab === 'android' && (
               <div className="admin-android-releases">
+                <p className="admin-release-android-hint">
+                  Android 上传接口当前不接收 artifact / Core changelog；与桌面、CLI 的「构建时提交的说明」不同，此列表仅含包元数据。
+                </p>
                 <div className="flex-table-container">
                   <div className="flex-table admin-desktop-releases-table admin-android-releases-table">
                     <div className="flex-table-header">
@@ -1920,6 +2221,45 @@ export default function Admin() {
       </div>
         </div>
       </div>
+
+      {releaseChangelogModal && (
+        <div className="modal-overlay" onClick={() => setReleaseChangelogModal(null)}>
+          <div
+            className="modal-content admin-release-changelog-modal"
+            onClick={(e) => e.stopPropagation()}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="admin-release-changelog-title"
+          >
+            <div className="modal-header">
+              <h2 id="admin-release-changelog-title">{releaseChangelogModal.title}</h2>
+              <button
+                type="button"
+                className="modal-close-button"
+                onClick={() => setReleaseChangelogModal(null)}
+                aria-label="关闭"
+              >
+                ×
+              </button>
+            </div>
+            <div className="modal-body admin-release-changelog-modal-body">
+              <AdminReleaseChangelogModalBody
+                kind={releaseChangelogModal.kind}
+                meta={releaseChangelogModal.meta}
+              />
+            </div>
+            <div className="modal-footer">
+              <button
+                type="button"
+                className="modal-close-button-footer"
+                onClick={() => setReleaseChangelogModal(null)}
+              >
+                关闭
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* JSON 源码弹窗 */}
       {desktopDeletePending && (

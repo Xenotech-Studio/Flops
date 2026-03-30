@@ -32,6 +32,47 @@ ARTIFACT_ZIP = "zip"
 ARTIFACT_DMG = "dmg"
 
 
+def _merge_optional_desktop_metadata(
+    redis_client,
+    release_data: dict,
+    existing: dict,
+    bundled_core_version: Optional[str],
+    artifact_changelog_json: Optional[str],
+    core_changelog_json: Optional[str],
+) -> None:
+    """合并随包 Core 版本与 changelog 字段，并在提供 core_changelog_json 时 upsert Core 元数据。"""
+    from release_catalog import upsert_core_release_meta
+
+    if bundled_core_version is not None and str(bundled_core_version).strip():
+        release_data["bundled_core_version"] = str(bundled_core_version).strip()
+    elif existing.get("bundled_core_version"):
+        release_data["bundled_core_version"] = existing["bundled_core_version"]
+    if artifact_changelog_json is not None:
+        release_data["artifact_changelog_json"] = str(artifact_changelog_json)
+    elif existing.get("artifact_changelog_json"):
+        release_data["artifact_changelog_json"] = existing["artifact_changelog_json"]
+    if core_changelog_json is not None:
+        release_data["core_changelog_json"] = str(core_changelog_json)
+    elif existing.get("core_changelog_json"):
+        release_data["core_changelog_json"] = existing["core_changelog_json"]
+    bcv = (release_data.get("bundled_core_version") or "").strip()
+    ccj = (release_data.get("core_changelog_json") or "").strip()
+    if bcv and ccj:
+        upsert_core_release_meta(redis_client, bcv, ccj)
+
+
+def _decorate_desktop_release_row(redis_client, data: dict) -> dict:
+    from release_catalog import enrich_record_with_core_meta
+
+    row = dict(data)
+    acj = row.get("artifact_changelog_json") or ""
+    try:
+        row["artifact_changelog"] = json.loads(acj) if str(acj).strip() else None
+    except Exception:
+        row["artifact_changelog"] = None
+    return enrich_record_with_core_meta(redis_client, row)
+
+
 def _decode_str(raw: Any) -> str:
     if raw is None:
         return ""
@@ -168,6 +209,9 @@ async def upload_release(
     platform: Optional[str],
     file_to_url_fn,
     artifact: Optional[str] = None,
+    bundled_core_version: Optional[str] = None,
+    artifact_changelog_json: Optional[str] = None,
+    core_changelog_json: Optional[str] = None,
 ) -> dict:
     """
     上传安装包到 COS 并写入 Redis。
@@ -211,6 +255,23 @@ async def upload_release(
             raise HTTPException(status_code=400, detail="artifact is only for macOS (darwin)")
         artifact = None
 
+    rkey = _release_key(ver, plat)
+    existing: dict = {}
+    if redis_client.exists(rkey):
+        try:
+            existing = json.loads(redis_client.get(rkey))
+        except Exception:
+            existing = {}
+    if existing and existing.get("published") is True:
+        plat_label = PLATFORM_LABEL.get(plat, plat)
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Desktop {ver} ({plat_label}) is published and locked. "
+                "Unpublish this release in the admin UI before uploading again."
+            ),
+        )
+
     file_content = await file.read()
     file_size = len(file_content)
     sha512_digest = base64.b64encode(hashlib.sha512(file_content).digest()).decode("ascii")
@@ -228,10 +289,6 @@ async def upload_release(
         logger.exception("desktop release upload to COS failed")
         raise HTTPException(status_code=502, detail=f"Upload to COS failed: {e}") from e
     now = datetime.now(timezone.utc).isoformat()
-    rkey = _release_key(ver, plat)
-    existing = {}
-    if redis_client.exists(rkey):
-        existing = json.loads(redis_client.get(rkey))
 
     if plat == PLATFORM_WIN32:
         release_data = {
@@ -268,6 +325,15 @@ async def upload_release(
             release_data["filename_dmg"] = cos_filename
             release_data["cos_url_dmg"] = cos_url
 
+    _merge_optional_desktop_metadata(
+        redis_client,
+        release_data,
+        existing,
+        bundled_core_version,
+        artifact_changelog_json,
+        core_changelog_json,
+    )
+
     redis_client.set(rkey, json.dumps(release_data))
     redis_client.sadd("desktop_releases", f"{ver}:{plat}")
     return {"message": "Uploaded", "version": ver, "platform": plat, "cos_url": cos_url, "published": release_data.get("published") is True}
@@ -294,7 +360,7 @@ def list_releases(redis_client) -> list:
         data["platform_label"] = PLATFORM_LABEL.get(platform, platform)
         if platform == PLATFORM_DARWIN and data.get("cos_url_dmg"):
             data["cos_url"] = data["cos_url_dmg"]
-        releases.append(data)
+        releases.append(_decorate_desktop_release_row(redis_client, data))
     releases.sort(key=lambda r: r.get("uploaded_at") or r.get("version") or "", reverse=True)
     return releases
 
@@ -372,6 +438,7 @@ def register_desktop_update_routes(
                 published = [r for r in published if r.get("platform") == plat]
         for r in published:
             r.pop("cos_url", None)
+            r.pop("cos_url_dmg", None)
         return published
 
     @app.get("/api/desktop-update/{filename:path}")
@@ -388,6 +455,9 @@ def register_desktop_update_routes(
         version: Optional[str] = Form(None),
         platform: Optional[str] = Form(None),
         artifact: Optional[str] = Form(None),
+        bundled_core_version: Optional[str] = Form(None),
+        artifact_changelog_json: Optional[str] = Form(None),
+        core_changelog_json: Optional[str] = Form(None),
         user_id: str = Depends(get_current_user_id),
         redis_client=redis_dep,
     ):
@@ -399,7 +469,15 @@ def register_desktop_update_routes(
         if ext not in ("exe", "dmg", "zip"):
             raise HTTPException(status_code=400, detail="Only .exe (Windows), .dmg or .zip (Mac) is accepted")
         return await upload_release(
-            redis_client, file, version, platform or None, file_to_url_fn, artifact=artifact
+            redis_client,
+            file,
+            version,
+            platform or None,
+            file_to_url_fn,
+            artifact=artifact,
+            bundled_core_version=bundled_core_version,
+            artifact_changelog_json=artifact_changelog_json,
+            core_changelog_json=core_changelog_json,
         )
 
     @app.get("/api/admin/desktop-releases")
