@@ -233,7 +233,15 @@ export default function Admin() {
   /** 弹窗查看构建说明：{ kind, title, meta } */
   const [releaseChangelogModal, setReleaseChangelogModal] = useState(null);
   const [loading, setLoading] = useState(true);
-  const [activeTab, setActiveTab] = useState('users'); // 'users', 'conversations', 'messages', 'contextCompress', 'desktop', 'android', 'cli'
+  const [activeTab, setActiveTab] = useState('users'); // 'users', 'conversations', 'messages', 'contextCompress', 'resourceNodes', 'desktop', 'android', 'cli'
+  const [resourceNodes, setResourceNodes] = useState([]);
+  const [resourceNodesError, setResourceNodesError] = useState('');
+  const [resourceNodeTestLoading, setResourceNodeTestLoading] = useState(false);
+  const [resourceNodeTestResult, setResourceNodeTestResult] = useState(null);
+  const [llmGatewayTestLoading, setLlmGatewayTestLoading] = useState(false);
+  const [llmGatewayTestResult, setLlmGatewayTestResult] = useState(null);
+  const [litellmTestLoading, setLitellmTestLoading] = useState(false);
+  const [litellmTestResult, setLitellmTestResult] = useState(null);
   const [modalOpen, setModalOpen] = useState(false);
   const [modalContent, setModalContent] = useState('');
   const [desktopDeletePending, setDesktopDeletePending] = useState(null); // { version, platform, platformLabel }
@@ -254,6 +262,7 @@ export default function Admin() {
     android: { column: '', value: '' },
     cli: { column: '', value: '' },
     contextCompress: { column: '', value: '' },
+    resourceNodes: { column: '', value: '' },
   });
   // 筛选器展开状态
   const [filterExpanded, setFilterExpanded] = useState(false);
@@ -713,6 +722,166 @@ export default function Admin() {
     setCcDetail({ open: false, loading: false, error: '', data: null });
   }, []);
 
+  const parseApiErrorDetail = async (res) => {
+    try {
+      const data = await res.json();
+      if (typeof data.detail === 'string') return data.detail;
+      if (Array.isArray(data.detail)) {
+        return data.detail.map((d) => (typeof d === 'object' && d?.msg ? d.msg : String(d))).join('; ');
+      }
+    } catch {
+      /* ignore */
+    }
+    return `请求失败 (${res.status})`;
+  };
+
+  const loadResourceNodes = useCallback(async () => {
+    try {
+      setLoading(true);
+      setResourceNodesError('');
+      const res = await fetch(`${API_BASE}/admin/resource-nodes`, { headers: getAuthHeaders() });
+      if (!res.ok) {
+        setResourceNodes([]);
+        setResourceNodesError(await parseApiErrorDetail(res));
+        return;
+      }
+      const data = await res.json();
+      setResourceNodes(Array.isArray(data.nodes) ? data.nodes : []);
+    } catch (e) {
+      setResourceNodes([]);
+      setResourceNodesError(e?.message || String(e));
+    } finally {
+      setLoading(false);
+    }
+  }, [getAuthHeaders]);
+
+  /** 经服务端走 Resource Node → Ollama 发一条固定短提示，用于验证隧道与模型 */
+  const runResourceNodeTestChat = useCallback(async () => {
+    setResourceNodeTestLoading(true);
+    setResourceNodeTestResult(null);
+    try {
+      let modelArg = null;
+      const first = resourceNodes[0];
+      if (first && Array.isArray(first.models) && first.models.length) {
+        modelArg = String(first.models[0]).trim() || null;
+      }
+      const res = await fetch(`${API_BASE}/admin/resource-nodes/test-chat`, {
+        method: 'POST',
+        headers: {
+          ...getAuthHeaders(),
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(modelArg ? { model: modelArg } : {}),
+      });
+      let data = {};
+      try {
+        data = await res.json();
+      } catch {
+        data = {};
+      }
+      if (!res.ok) {
+        setResourceNodeTestResult({
+          ok: false,
+          error:
+            typeof data.detail === 'string'
+              ? data.detail
+              : `请求失败 (${res.status})`,
+        });
+        return;
+      }
+      setResourceNodeTestResult(data);
+    } catch (e) {
+      setResourceNodeTestResult({ ok: false, error: e?.message || String(e) });
+    } finally {
+      setResourceNodeTestLoading(false);
+    }
+  }, [getAuthHeaders, resourceNodes]);
+
+  /** 进程内走与 LiteLLM 相同的 POST /api/llm/v1/chat/completions（含网关 Bearer 鉴权） */
+  const runLlmGatewayTestChat = useCallback(async () => {
+    setLlmGatewayTestLoading(true);
+    setLlmGatewayTestResult(null);
+    try {
+      let modelArg = null;
+      const first = resourceNodes[0];
+      if (first && Array.isArray(first.models) && first.models.length) {
+        modelArg = String(first.models[0]).trim() || null;
+      }
+      const res = await fetch(`${API_BASE}/admin/llm-gateway/test-chat`, {
+        method: 'POST',
+        headers: {
+          ...getAuthHeaders(),
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(modelArg ? { model: modelArg } : {}),
+      });
+      let data = {};
+      try {
+        data = await res.json();
+      } catch {
+        data = {};
+      }
+      if (!res.ok) {
+        setLlmGatewayTestResult({
+          ok: false,
+          error:
+            typeof data.detail === 'string'
+              ? data.detail
+              : `请求失败 (${res.status})`,
+        });
+        return;
+      }
+      setLlmGatewayTestResult(data);
+    } catch (e) {
+      setLlmGatewayTestResult({ ok: false, error: e?.message || String(e) });
+    } finally {
+      setLlmGatewayTestLoading(false);
+    }
+  }, [getAuthHeaders, resourceNodes]);
+
+  /** 服务端用与主对话相同的 litellm.completion（非流式、无 tools） */
+  const runLitellmTestChat = useCallback(async () => {
+    setLitellmTestLoading(true);
+    setLitellmTestResult(null);
+    try {
+      let logicalId = null;
+      const first = resourceNodes[0];
+      if (first && Array.isArray(first.models) && first.models.length) {
+        const raw = String(first.models[0]).trim();
+        if (raw) logicalId = raw.startsWith('flops/') ? raw : `flops/${raw}`;
+      }
+      const res = await fetch(`${API_BASE}/admin/llm-gateway/test-litellm`, {
+        method: 'POST',
+        headers: {
+          ...getAuthHeaders(),
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(logicalId ? { logical_model_id: logicalId } : {}),
+      });
+      let data = {};
+      try {
+        data = await res.json();
+      } catch {
+        data = {};
+      }
+      if (!res.ok) {
+        setLitellmTestResult({
+          ok: false,
+          error:
+            typeof data.detail === 'string'
+              ? data.detail
+              : `请求失败 (${res.status})`,
+        });
+        return;
+      }
+      setLitellmTestResult(data);
+    } catch (e) {
+      setLitellmTestResult({ ok: false, error: e?.message || String(e) });
+    } finally {
+      setLitellmTestLoading(false);
+    }
+  }, [getAuthHeaders, resourceNodes]);
+
   // 加载数据的函数
   const loadData = useCallback(
     async (tab, filterColumn, filterValue) => {
@@ -854,6 +1023,8 @@ export default function Admin() {
     } else if (tab === 'cli') {
       setLoading(false);
       loadCliReleases();
+    } else if (tab === 'resourceNodes') {
+      loadResourceNodes();
     } else if (tab === 'contextCompress') {
       loadContextCompress(filterColumn, filterValue);
     } else {
@@ -882,6 +1053,7 @@ export default function Admin() {
     loadDesktopReleases,
     loadAndroidReleases,
     loadCliReleases,
+    loadResourceNodes,
     loadContextCompress,
   ]);
 
@@ -899,6 +1071,8 @@ export default function Admin() {
       loadAndroidReleases();
     } else if (activeTab === 'cli') {
       loadCliReleases();
+    } else if (activeTab === 'resourceNodes') {
+      loadResourceNodes();
     } else if (activeTab === 'contextCompress') {
       loadContextCompress(filterColumn, filterValue);
     } else {
@@ -912,6 +1086,7 @@ export default function Admin() {
     loadDesktopReleases,
     loadAndroidReleases,
     loadCliReleases,
+    loadResourceNodes,
     loadContextCompress,
     loadData,
     updateSearchParams,
@@ -951,19 +1126,6 @@ export default function Admin() {
     setCreateUserModalOpen(false);
     setCreateUserError('');
     setCreateUserSubmitting(false);
-  };
-
-  const parseApiErrorDetail = async (res) => {
-    try {
-      const data = await res.json();
-      if (typeof data.detail === 'string') return data.detail;
-      if (Array.isArray(data.detail)) {
-        return data.detail.map((d) => (typeof d === 'object' && d?.msg ? d.msg : String(d))).join('; ');
-      }
-    } catch {
-      /* ignore */
-    }
-    return `请求失败 (${res.status})`;
   };
 
   const handleCreateUserSubmit = async (e) => {
@@ -1342,6 +1504,13 @@ export default function Admin() {
             </button>
             <button
               type="button"
+              className={`tab-button ${activeTab === 'resourceNodes' ? 'active' : ''}`}
+              onClick={() => handleTabChange('resourceNodes')}
+            >
+              资源节点 ({resourceNodes.length})
+            </button>
+            <button
+              type="button"
               className={`tab-button ${activeTab === 'desktop' ? 'active' : ''}`}
               onClick={() => handleTabChange('desktop')}
             >
@@ -1368,7 +1537,206 @@ export default function Admin() {
       <div className="admin-filters">
         <div className="filter-row">
           <div className="filter-row-left filter-row-left--with-actions">
-            {(!filterExpanded && !filters[activeTab].column && !filters[activeTab].value) ? (
+            {activeTab === 'resourceNodes' ? (
+              <div
+                className="admin-resource-nodes-toolbar"
+                style={{ display: 'flex', flexDirection: 'column', gap: 10, alignItems: 'flex-start', width: '100%' }}
+              >
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+                  <button
+                    type="button"
+                    className="filter-toggle-button"
+                    onClick={() => loadResourceNodes()}
+                    disabled={loading}
+                  >
+                    刷新节点列表
+                  </button>
+                  <button
+                    type="button"
+                    className="filter-toggle-button"
+                    onClick={() => runResourceNodeTestChat()}
+                    disabled={loading || resourceNodeTestLoading}
+                    title="经服务端代理向第一个可用模型发固定短句（非流式）；优先使用表格第一行第一个模型名"
+                  >
+                    {resourceNodeTestLoading ? '测试中…' : '测试回复'}
+                  </button>
+                  <button
+                    type="button"
+                    className="filter-toggle-button"
+                    onClick={() => runLlmGatewayTestChat()}
+                    disabled={loading || llmGatewayTestLoading}
+                    title="调用 OpenAI 兼容网关 POST /api/llm/v1/chat/completions（进程内 ASGI，与 LiteLLM 路径一致；若配置了 FLOPS_RESOURCE_LLM_API_KEY 会自动带 Bearer）"
+                  >
+                    {llmGatewayTestLoading ? '网关测试中…' : '测试 LLM HTTP 网关'}
+                  </button>
+                  <button
+                    type="button"
+                    className="filter-toggle-button"
+                    onClick={() => runLitellmTestChat()}
+                    disabled={loading || litellmTestLoading}
+                    title="服务端 litellm.completion（与 chat_v2 主模型调用方式一致，非流式）；logical_model_id 默认 flops/表格首行模型"
+                  >
+                    {litellmTestLoading ? 'LiteLLM 测试中…' : '测试 LiteLLM（主对话同款）'}
+                  </button>
+                  <span className="admin-copy-config-feedback" style={{ marginLeft: 4 }}>
+                    当前 WebSocket 在线且已向服务端 REGISTER 的 Resource Node（通常为 Electron + 本机 Ollama）。
+                  </span>
+                </div>
+                {resourceNodeTestResult ? (
+                  <div
+                    className="admin-resource-node-test-result"
+                    style={{
+                      padding: '10px 12px',
+                      borderRadius: 8,
+                      background: 'var(--admin-muted-bg, rgba(0,0,0,0.06))',
+                      fontSize: 13,
+                      lineHeight: 1.5,
+                      maxWidth: '100%',
+                      wordBreak: 'break-word',
+                    }}
+                  >
+                    {resourceNodeTestResult.ok ? (
+                      <>
+                        <div>
+                          <strong>模型</strong>：{resourceNodeTestResult.model || '—'}
+                        </div>
+                        <div style={{ marginTop: 6 }}>
+                          <strong>回复</strong>：{resourceNodeTestResult.reply ?? '—'}
+                        </div>
+                      </>
+                    ) : (
+                      <>
+                        <div style={{ color: '#c62828' }}>
+                          <strong>失败</strong>
+                          {resourceNodeTestResult.model ? `（${resourceNodeTestResult.model}）` : ''}
+                        </div>
+                        <div style={{ marginTop: 6 }}>
+                          {typeof resourceNodeTestResult.error === 'object'
+                            ? JSON.stringify(resourceNodeTestResult.error, null, 2)
+                            : String(resourceNodeTestResult.error || '未知错误')}
+                        </div>
+                        {resourceNodeTestResult.upstream_status != null ? (
+                          <div style={{ marginTop: 6, opacity: 0.85 }}>
+                            上游 HTTP：{resourceNodeTestResult.upstream_status}
+                          </div>
+                        ) : null}
+                      </>
+                    )}
+                  </div>
+                ) : null}
+                {llmGatewayTestResult ? (
+                  <div
+                    className="admin-llm-gateway-test-result"
+                    style={{
+                      padding: '10px 12px',
+                      borderRadius: 8,
+                      background: 'var(--admin-muted-bg, rgba(0,0,0,0.06))',
+                      fontSize: 13,
+                      lineHeight: 1.5,
+                      maxWidth: '100%',
+                      wordBreak: 'break-word',
+                    }}
+                  >
+                    <div style={{ marginBottom: 6, opacity: 0.85 }}>
+                      <strong>LLM HTTP 网关</strong>
+                      {llmGatewayTestResult.path ? ` ${llmGatewayTestResult.path}` : ' /api/llm/v1/chat/completions'}
+                      {llmGatewayTestResult.via ? `（${llmGatewayTestResult.via}）` : ''}
+                      {llmGatewayTestResult.http_status != null
+                        ? ` · HTTP ${llmGatewayTestResult.http_status}`
+                        : ''}
+                    </div>
+                    {llmGatewayTestResult.ok ? (
+                      <>
+                        <div>
+                          <strong>请求 model</strong>：{llmGatewayTestResult.model_sent || '—'}
+                        </div>
+                        <div style={{ marginTop: 6 }}>
+                          <strong>回复</strong>：{llmGatewayTestResult.reply ?? '—'}
+                        </div>
+                      </>
+                    ) : (
+                      <>
+                        <div style={{ color: '#c62828' }}>
+                          <strong>失败</strong>
+                          {llmGatewayTestResult.model_sent ? `（${llmGatewayTestResult.model_sent}）` : ''}
+                        </div>
+                        <div style={{ marginTop: 6 }}>
+                          {typeof llmGatewayTestResult.error === 'object'
+                            ? JSON.stringify(llmGatewayTestResult.error, null, 2)
+                            : String(llmGatewayTestResult.error || '未知错误')}
+                        </div>
+                      </>
+                    )}
+                  </div>
+                ) : null}
+                {litellmTestResult ? (
+                  <div
+                    className="admin-litellm-test-result"
+                    style={{
+                      padding: '10px 12px',
+                      borderRadius: 8,
+                      background: 'var(--admin-muted-bg, rgba(0,0,0,0.06))',
+                      fontSize: 13,
+                      lineHeight: 1.5,
+                      maxWidth: '100%',
+                      wordBreak: 'break-word',
+                    }}
+                  >
+                    <div style={{ marginBottom: 6, opacity: 0.85 }}>
+                      <strong>LiteLLM</strong>
+                      {litellmTestResult.via ? `（${litellmTestResult.via}）` : ''}
+                    </div>
+                    {litellmTestResult.ok ? (
+                      <>
+                        <div>
+                          <strong>逻辑模型</strong>：{litellmTestResult.logical_model_id || '—'}
+                        </div>
+                        <div style={{ marginTop: 4 }}>
+                          <strong>litellm model</strong>：{litellmTestResult.litellm_model || '—'}
+                        </div>
+                        {litellmTestResult.litellm_kwargs_preview &&
+                        Object.keys(litellmTestResult.litellm_kwargs_preview).length > 0 ? (
+                          <div style={{ marginTop: 6, opacity: 0.9, fontSize: 12 }}>
+                            <strong>kwargs（无 api_key）</strong>：
+                            <pre style={{ margin: '6px 0 0', whiteSpace: 'pre-wrap' }}>
+                              {JSON.stringify(litellmTestResult.litellm_kwargs_preview, null, 2)}
+                            </pre>
+                          </div>
+                        ) : null}
+                        <div style={{ marginTop: 6 }}>
+                          <strong>回复</strong>：{litellmTestResult.reply ?? '—'}
+                        </div>
+                      </>
+                    ) : (
+                      <>
+                        <div style={{ color: '#c62828' }}>
+                          <strong>失败</strong>
+                          {litellmTestResult.logical_model_id
+                            ? `（${litellmTestResult.logical_model_id}）`
+                            : ''}
+                        </div>
+                        <div style={{ marginTop: 6 }}>
+                          {typeof litellmTestResult.error === 'object'
+                            ? JSON.stringify(litellmTestResult.error, null, 2)
+                            : String(litellmTestResult.error || '未知错误')}
+                        </div>
+                        {litellmTestResult.litellm_model ? (
+                          <div style={{ marginTop: 6, fontSize: 12, opacity: 0.9 }}>
+                            litellm model：{litellmTestResult.litellm_model}
+                          </div>
+                        ) : null}
+                        {litellmTestResult.litellm_kwargs_preview &&
+                        Object.keys(litellmTestResult.litellm_kwargs_preview).length > 0 ? (
+                          <pre style={{ marginTop: 6, fontSize: 12, whiteSpace: 'pre-wrap' }}>
+                            {JSON.stringify(litellmTestResult.litellm_kwargs_preview, null, 2)}
+                          </pre>
+                        ) : null}
+                      </>
+                    )}
+                  </div>
+                ) : null}
+              </div>
+            ) : (!filterExpanded && !filters[activeTab].column && !filters[activeTab].value) ? (
               <button
                 onClick={toggleFilter}
                 className="filter-toggle-button"
@@ -1490,6 +1858,62 @@ export default function Admin() {
           <div className="loading">加载中...</div>
         ) : (
           <div className="admin-content-body">
+            {activeTab === 'resourceNodes' && (
+              <div className="admin-table-panel admin-table-panel--compact">
+                {resourceNodesError ? (
+                  <div className="admin-resource-nodes-error" style={{ marginBottom: 12, color: '#c62828' }}>
+                    {resourceNodesError}
+                  </div>
+                ) : null}
+                <div className="admin-table-panel-scroll flex-table-container--compact">
+                  <div className="flex-table">
+                    <div className="flex-table-header">
+                      <div
+                        className="flex-table-cell flex-table-header-cell"
+                        style={{ width: 56, minWidth: 56 }}
+                      >
+                        #
+                      </div>
+                      <div
+                        className="flex-table-cell flex-table-header-cell"
+                        style={{ width: 240, minWidth: 140 }}
+                      >
+                        node_id
+                      </div>
+                      <div className="flex-table-cell flex-table-header-cell" style={{ minWidth: 200, flex: 1 }}>
+                        模型（REGISTER 上报）
+                      </div>
+                    </div>
+                    <div className="flex-table-body">
+                      {resourceNodes.length === 0 ? (
+                        <div className="flex-table-row empty-row">
+                          <div className="flex-table-cell empty-cell" style={{ width: '100%' }}>
+                            暂无在线节点（请确认 Electron Resource Node 已连上 WebSocket 并完成 REGISTER）
+                          </div>
+                        </div>
+                      ) : (
+                        resourceNodes.map((row) => (
+                          <div key={`${row.node_id}-${row.index}`} className="flex-table-row">
+                            <div className="flex-table-cell" style={{ width: 56 }}>
+                              {row.index}
+                            </div>
+                            <div
+                              className="flex-table-cell"
+                              style={{ width: 240, wordBreak: 'break-all' }}
+                            >
+                              {row.node_id}
+                            </div>
+                            <div className="flex-table-cell" style={{ flex: 1, wordBreak: 'break-word' }}>
+                              {(row.models || []).length ? (row.models || []).join(', ') : '—'}
+                            </div>
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
             {activeTab === 'users' && (
               <div className="admin-table-panel admin-table-panel--compact">
                 <div className="admin-table-panel-scroll flex-table-container--compact">

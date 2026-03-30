@@ -1,4 +1,4 @@
-from fastapi import FastAPI, HTTPException, UploadFile, File, Form, Path, Header, Depends, Request, WebSocket, WebSocketDisconnect, Query
+from fastapi import FastAPI, HTTPException, UploadFile, File, Form, Path, Header, Depends, Request, WebSocket, WebSocketDisconnect, Query, Body
 from fastapi.responses import PlainTextResponse, StreamingResponse, JSONResponse
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from fastapi.middleware.cors import CORSMiddleware
@@ -63,6 +63,12 @@ from tools.auxiliary_litellm import (
     get_litellm_model_and_kwargs as _get_litellm_model_and_kwargs,
     get_provider_from_model as _get_provider_from_model,
 )
+from tools.resource_node_api import (
+    router as resource_node_api_router,
+    _normalize_ollama_chat_body,
+    _sanitize_body_for_ollama_proxy,
+)
+from tools.resource_node_manager import proxy_http_via_resource_node, resource_node_hub
 from tools.dashscope_context_cache import maybe_apply_dashscope_context_cache as _maybe_apply_dashscope_context_cache
 from tools.usage_metering import (
     ConversationUsageTracker,
@@ -677,6 +683,7 @@ ARTICLE_GEN_MINI_MODEL_BY_PROVIDER = {
     "minimax": "minimax/MiniMax-M2.5-highspeed",
     "qwen": "dashscope/qwen-turbo",
     "boundlessai": "boundlessai/Pro/MiniMaxAI/MiniMax-M2.5",
+    # flops：与主模型相同（见 _get_article_gen_model_for_user）
 }
 
 
@@ -1381,6 +1388,7 @@ AVAILABLE_LITELLM_MODEL_MAP = {
     "GLM 4.5 Air": "openrouter/z-ai/glm-4.5-air",
     "Step 3.5 Flash": "openrouter/stepfun/step-3.5-flash",
     "Trinity Large": "openrouter/arcee-ai/trinity-large-preview",
+    # --- 本地 flops/<ollama> 由 Resource Node 上报并集动态注入 catalog，不在此写死 ---
 }
 
 # 模型价格参考（仅供参考，实际价格以供应商实时为准）。
@@ -1394,6 +1402,8 @@ MODEL_PRICE_REFERENCE = {
     "openrouter/z-ai/glm-4.5-air": 0,
     "openrouter/stepfun/step-3.5-flash": 0,
     "openrouter/arcee-ai/trinity-large-preview": 0,
+    # flops/*、flopslocal/* 本地穿透：未单独列出的键在计价时按 0 处理（见 estimate_reference_cost_usd）
+    "flopslocal/llama3.2": 0,
     # 按量计费（$/M input, $/M output，来自 OpenRouter 公开报价，仅供参考）
     "openrouter/qwen/qwen-plus": {"input": 0.40, "output": 1.20},
     "openrouter/qwen/qwen3-max-thinking": {"input": 1.00, "output": 4.00},
@@ -1539,6 +1549,38 @@ def _normalize_available_models(raw_models, fallback_model: str):
 
 AVAILABLE_LITELLM_MODELS = _normalize_available_models(list(AVAILABLE_LITELLM_MODEL_MAP.values()), LITELLM_MODEL)
 MODEL_ID_TO_LABEL = {model_id: label for label, model_id in AVAILABLE_LITELLM_MODEL_MAP.items()}
+STATIC_CATALOG_MODEL_IDS = set(AVAILABLE_LITELLM_MODEL_MAP.values())
+
+
+def get_flops_online_model_ids() -> list:
+    """当前已连接 Resource Node 上报的 flops/<ollama> 并集（排序）。"""
+    return resource_node_hub.get_flops_model_union()
+
+
+def build_all_models_catalog_map() -> dict:
+    """
+    打勾用全量 catalog：静态云端 + 在线 Resource Node 的 flops 并集。
+    flops 可用模型不在 AVAILABLE_LITELLM_MODEL_MAP 中写死。
+    """
+    out = dict(AVAILABLE_LITELLM_MODEL_MAP)
+    for mid in get_flops_online_model_ids():
+        short = mid[len("flops/") :] if mid.startswith("flops/") else mid
+        label = f"Ollama · {short}"
+        base_label = label
+        n = 2
+        while label in out:
+            label = f"{base_label} ({n})"
+            n += 1
+        out[label] = mid
+    return out
+
+
+def _label_for_model_id_in_catalog(model_id: str, catalog: dict) -> str:
+    for lab, m in catalog.items():
+        if m == model_id:
+            return lab
+    return model_id
+
 
 # 仅 allowlist 内的模型参与下拉与选择（Model allowlist）
 ENABLED_LITELLM_MODEL_MAP = {
@@ -1552,38 +1594,6 @@ ENABLED_LITELLM_MODELS = _normalize_available_models(list(ENABLED_LITELLM_MODEL_
 
 # 开发: uvicorn server:app --host 0.0.0.0 --port 8300 --reload
 app = FastAPI()
-@app.websocket("/api/ws/resource-node")
-async def resource_node_websocket(websocket: WebSocket):
-    """Resource Node WebSocket endpoint.
-    Accepts REGISTER, PROXY_REQUEST, and forwards to local Ollama.
-    """
-    await websocket.accept()
-    try:
-        while True:
-            data = await websocket.receive_text()
-            try:
-                msg = json.loads(data)
-                logger.info(f"[WS/resource-node] Received: {msg.get('type', 'unknown')}")
-                if msg.get("type") == "REGISTER":
-                    await websocket.send_json({"type": "ACK", "status": "registered"})
-                elif msg.get("type") == "PROXY_REQUEST":
-                    # TODO: implement actual Ollama proxy logic here
-                    await websocket.send_json({
-                        "type": "PROXY_RESPONSE",
-                        "id": msg.get("id"),
-                        "payload": {"status": 200, "data": "stub OK"}
-                    })
-                else:
-                    await websocket.send_json({"type": "ERROR", "message": "Unknown type"})
-            except json.JSONDecodeError:
-                await websocket.send_json({"type": "ERROR", "message": "Invalid JSON"})
-            except Exception as e:
-                logger.error(f"[WS/resource-node] Error: {e}")
-                await websocket.send_json({"type": "ERROR", "message": str(e)})
-    except WebSocketDisconnect:
-        logger.info("[WS/resource-node] Client disconnected")
-    except Exception as e:
-        logger.error(f"[WS/resource-node] Unexpected error: {e}")
 
 # 配置 CORS
 app.add_middleware(
@@ -1593,6 +1603,8 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+app.include_router(resource_node_api_router)
 
 # 配置 litellm
 if LITELLM_OPENROUTER_API_KEY:
@@ -1739,17 +1751,26 @@ def get_user_allowlist(user_id: str) -> list:
         return default_ids
     if not isinstance(ids, list) or len(ids) == 0:
         return default_ids
-    # 只保留在全量 catalog 中的 ID
-    valid = [str(x).strip() for x in ids if str(x).strip() in AVAILABLE_LITELLM_MODEL_MAP.values()]
+    # 静态云端 id 或已保存的 flops/*（勾选可保留，下线后不丢）
+    valid: list = []
+    for x in ids:
+        s = str(x).strip()
+        if not s:
+            continue
+        if s in STATIC_CATALOG_MODEL_IDS:
+            valid.append(s)
+        elif s.startswith("flops/") and len(s) > len("flops/"):
+            valid.append(s)
     return valid if valid else default_ids
 
 
 def set_user_allowlist(user_id: str, model_ids: list) -> list:
-    """设置当前用户的 allowlist。model_ids 须为全量 catalog 中的 ID。返回保存后的列表。"""
+    """设置当前用户的 allowlist。model_ids 须为当前全量 catalog（含在线 flops 并集）中的 ID。返回保存后的列表。"""
     if not redis_client_user:
         raise HTTPException(status_code=500, detail="Redis user client not ready")
-    valid_ids = list(AVAILABLE_LITELLM_MODEL_MAP.values())
-    ids = [str(x).strip() for x in (model_ids or []) if str(x).strip() in valid_ids]
+    catalog = build_all_models_catalog_map()
+    catalog_values = set(catalog.values())
+    ids = [str(x).strip() for x in (model_ids or []) if str(x).strip() in catalog_values]
     if not ids:
         raise HTTPException(status_code=400, detail="allowlist must contain at least one model id from the catalog")
     key = _get_user_allowlist_key(user_id)
@@ -1758,24 +1779,45 @@ def set_user_allowlist(user_id: str, model_ids: list) -> list:
 
 
 def _get_enabled_models_for_user(user_id: str) -> tuple:
-    """返回 (enabled_map, enabled_list)。enabled_map 为 label->id，enabled_list 为 id 列表。"""
+    """
+    返回 (enabled_map, enabled_list)。enabled_map 为 label->id，enabled_list 为 id 列表。
+    对 flops/*：仅当模型 id 在用户 allowlist 中且当前 Resource Node 在线并集中存在时才进入列表（交集）。
+    其它供应商：仍为 allowlist ∩ 静态 catalog。
+    """
+    catalog = build_all_models_catalog_map()
     allowlist_ids = get_user_allowlist(user_id)
-    enabled_map = {
-        label: mid for label, mid in AVAILABLE_LITELLM_MODEL_MAP.items() if mid in allowlist_ids
-    }
-    fallback = (
-        LITELLM_MODEL if LITELLM_MODEL in allowlist_ids else (allowlist_ids[0] if allowlist_ids else LITELLM_MODEL)
-    )
-    enabled_list = _normalize_available_models(list(enabled_map.values()), fallback)
+    allowset = set(allowlist_ids)
+    online_flops = set(get_flops_online_model_ids())
+    enabled_map: dict = {}
+    for label, mid in catalog.items():
+        if mid not in allowset:
+            continue
+        if str(mid).startswith("flops/"):
+            if mid not in online_flops:
+                continue
+        enabled_map[label] = mid
+
+    if not enabled_map:
+        # 交集为空：回退到允许列表中第一个非 flops，否则全局默认（避免前端无任何可选项）
+        fallback = next((x for x in allowlist_ids if not str(x).startswith("flops/")), None) or LITELLM_MODEL
+        if fallback in STATIC_CATALOG_MODEL_IDS:
+            lab = MODEL_ID_TO_LABEL.get(fallback, fallback)
+            enabled_map = {lab: fallback}
+        else:
+            enabled_map = {MODEL_ID_TO_LABEL.get(LITELLM_MODEL, LITELLM_MODEL): LITELLM_MODEL}
+
+    vals = list(enabled_map.values())
+    fb = vals[0] if vals else LITELLM_MODEL
+    enabled_list = _normalize_available_models(vals, fb)
     return enabled_map, enabled_list
 
 
 def get_user_selected_model(user_id: str) -> str:
-    """返回当前用户所选模型；必须在该用户 allowlist 内，否则回退到默认。"""
+    """返回当前用户所选模型；须在「可切换列表」enabled_list 内，否则回退到默认。"""
     _, enabled_list = _get_enabled_models_for_user(user_id)
     default_model = enabled_list[0] if enabled_list else LITELLM_MODEL
     if not redis_client_user:
-        return LITELLM_MODEL if LITELLM_MODEL in enabled_list else default_model
+        return default_model
 
     key = _get_model_pref_key(user_id)
     if redis_client_user.exists(key):
@@ -1784,7 +1826,7 @@ def get_user_selected_model(user_id: str) -> str:
         value = value.strip()
         if value in enabled_list:
             return value
-    return LITELLM_MODEL if LITELLM_MODEL in enabled_list else default_model
+    return default_model
 
 
 # 按「当前用户所选模型的供应商」选文章生成用迷你模型（与主模型同供应商，避免跨供应商 key）
@@ -1792,19 +1834,23 @@ def _get_article_gen_model_for_user(user_id: str) -> str:
     """返回与当前用户所选模型同供应商的迷你模型，用于 generate_article_test。"""
     selected = get_user_selected_model(user_id)
     provider = _get_provider_from_model(selected)
+    if provider == "flops":
+        return selected
     return ARTICLE_GEN_MINI_MODEL_BY_PROVIDER.get(provider) or ARTICLE_GEN_TEST_MODEL
 
 
 def get_model_config_payload(user_id: str) -> dict:
-    """返回模型配置；available_models 为该用户 allowlist 内的模型；含 all_models 与 allowlist_ids 供前端打勾。"""
+    """返回模型配置；available_models 为可切换模型（flops 为 allowlist∩在线并集）；all_models 含动态 flops。"""
+    catalog = build_all_models_catalog_map()
     enabled_map, enabled_list = _get_enabled_models_for_user(user_id)
     allowlist_ids = get_user_allowlist(user_id)
     selected = get_user_selected_model(user_id)
-    selected_label = MODEL_ID_TO_LABEL.get(selected, selected)
+    selected_label = _label_for_model_id_in_catalog(selected, catalog)
     return {
         "available_models": enabled_map,
-        "all_models": AVAILABLE_LITELLM_MODEL_MAP,
+        "all_models": catalog,
         "allowlist_ids": allowlist_ids,
+        "flops_online_model_ids": get_flops_online_model_ids(),
         "model_price_reference": MODEL_PRICE_REFERENCE,
         "selected_model": selected,
         "selected_model_label": selected_label,
@@ -1818,7 +1864,10 @@ def set_user_selected_model(user_id: str, model_name: str) -> str:
     if not model:
         raise HTTPException(status_code=400, detail="model is required")
     if model not in enabled_list:
-        raise HTTPException(status_code=400, detail=f"model '{model}' is not in your allowlist")
+        raise HTTPException(
+            status_code=400,
+            detail=f"model '{model}' is not in your current switcher list (allowlist ∩ online for flops)",
+        )
     if not redis_client_user:
         raise HTTPException(status_code=500, detail="Redis user client not ready")
 
@@ -3665,6 +3714,338 @@ async def save_column_widths(column_widths: dict, user_id: str = Depends(get_cur
     redis_client_user.set(column_widths_key, json.dumps(column_widths))
     
     return {"message": "Column widths saved successfully", "column_widths": column_widths}
+
+
+@app.get("/api/admin/resource-nodes")
+async def admin_list_resource_nodes(user_id: str = Depends(get_current_user_id)):
+    """管理员：当前已通过 WebSocket 连接并完成 REGISTER 的 Resource Node 列表（node_id、上报模型）。"""
+    key = f"user:{user_id}"
+    if not redis_client_user.exists(key):
+        raise HTTPException(status_code=404, detail="User not found")
+    user = json.loads(redis_client_user.get(key))
+    if user.get("id") not in ADMIN_USER_IDS:
+        raise HTTPException(status_code=403, detail="Access denied. Admin only.")
+    nodes = resource_node_hub.snapshot_connected_nodes()
+    return {"nodes": nodes, "count": len(nodes)}
+
+
+@app.post("/api/admin/resource-nodes/test-chat")
+async def admin_resource_nodes_test_chat(
+    body: Optional[Dict[str, Any]] = Body(None),
+    user_id: str = Depends(get_current_user_id),
+):
+    """
+    管理员：经 Resource Node 对本地 Ollama 发一条最短非流式 chat，用于验证隧道与模型是否可用。
+    可选 JSON：{ \"model\": \"标签名\" }；不传则使用第一个在线节点上报的第一个模型名。
+    """
+    key = f"user:{user_id}"
+    if not redis_client_user.exists(key):
+        raise HTTPException(status_code=404, detail="User not found")
+    user = json.loads(redis_client_user.get(key))
+    if user.get("id") not in ADMIN_USER_IDS:
+        raise HTTPException(status_code=403, detail="Access denied. Admin only.")
+
+    nodes = resource_node_hub.snapshot_connected_nodes()
+    if not nodes:
+        return {"ok": False, "error": "暂无已连接的 Resource Node"}
+
+    req_model = ""
+    if isinstance(body, dict) and body.get("model") is not None:
+        req_model = str(body.get("model") or "").strip()
+
+    chosen_model = req_model
+    if not chosen_model:
+        for n in nodes:
+            for m in n.get("models") or []:
+                s = str(m).strip()
+                if s:
+                    chosen_model = s
+                    break
+            if chosen_model:
+                break
+
+    if not chosen_model:
+        return {
+            "ok": False,
+            "error": "未指定模型且节点未上报任何模型名；请在 JSON body 中传 model，或确认 REGISTER 含模型列表",
+        }
+
+    timeout_sec = float(os.getenv("FLOPS_RESOURCE_NODE_PROXY_TIMEOUT_SEC", "300"))
+    inner: Dict[str, Any] = {
+        "model": chosen_model,
+        "messages": [{"role": "user", "content": "请只回复两个字：收到"}],
+        "stream": False,
+    }
+    forward = _sanitize_body_for_ollama_proxy(_normalize_ollama_chat_body(inner))
+
+    raw = await proxy_http_via_resource_node(
+        method="POST",
+        url_path="/v1/chat/completions",
+        headers={"Content-Type": "application/json"},
+        body=forward,
+        timeout_sec=min(timeout_sec, 120.0),
+        route_by_ollama_model=forward.get("model"),
+    )
+
+    if raw.get("error") == "no_resource_node":
+        return {
+            "ok": False,
+            "model": chosen_model,
+            "error": raw.get("message") or "没有已连接的 Resource Node",
+        }
+    if raw.get("error") == "no_resource_node_for_model":
+        return {
+            "ok": False,
+            "model": chosen_model,
+            "error": raw.get("message") or "没有持有该模型的 Resource Node",
+        }
+    if raw.get("error") == "timeout":
+        return {"ok": False, "model": chosen_model, "error": raw.get("message") or "Resource Node 响应超时"}
+
+    err = raw.get("error")
+    if err is not None and "status" not in raw:
+        return {"ok": False, "model": chosen_model, "error": str(err)}
+
+    if "status" not in raw or raw.get("status") is None:
+        return {
+            "ok": False,
+            "model": chosen_model,
+            "error": "Resource Node 返回不完整（无 HTTP status）",
+        }
+
+    status = int(raw["status"])
+    data = raw.get("data")
+    if status >= 400:
+        detail: Any = data
+        if isinstance(data, dict):
+            detail = data.get("error") or data
+        return {
+            "ok": False,
+            "model": chosen_model,
+            "upstream_status": status,
+            "error": detail if isinstance(detail, (dict, str)) else str(detail),
+        }
+
+    reply = ""
+    try:
+        if isinstance(data, dict):
+            choices = data.get("choices") or []
+            if choices and isinstance(choices[0], dict):
+                msg = choices[0].get("message") or {}
+                reply = str(msg.get("content") or "").strip()
+    except Exception:
+        reply = ""
+
+    return {
+        "ok": True,
+        "model": chosen_model,
+        "reply": reply if reply else "(模型返回空内容)",
+    }
+
+
+@app.post("/api/admin/llm-gateway/test-chat")
+async def admin_llm_gateway_test_chat(
+    body: Optional[Dict[str, Any]] = Body(None),
+    user_id: str = Depends(get_current_user_id),
+):
+    """
+    管理员：进程内调用 OpenAI 兼容网关 ``POST /api/llm/v1/chat/completions``（路径与鉴权与 LiteLLM 一致）。
+    使用 httpx.ASGITransport 避免单 worker 下 HTTP 回环自锁。
+    可选 JSON：{\"model\": \"openai/标签 或 裸标签\"}；不传 model 时用第一个在线节点上报的首个模型名。
+    """
+    key = f"user:{user_id}"
+    if not redis_client_user.exists(key):
+        raise HTTPException(status_code=404, detail="User not found")
+    user = json.loads(redis_client_user.get(key))
+    if user.get("id") not in ADMIN_USER_IDS:
+        raise HTTPException(status_code=403, detail="Access denied. Admin only.")
+
+    nodes = resource_node_hub.snapshot_connected_nodes()
+
+    req_model_raw = ""
+    if isinstance(body, dict) and body.get("model") is not None:
+        req_model_raw = str(body.get("model") or "").strip()
+
+    chosen_ollama = ""
+    if req_model_raw:
+        if req_model_raw.startswith("openai/"):
+            chosen_ollama = req_model_raw[len("openai/") :].strip()
+        else:
+            chosen_ollama = req_model_raw
+    else:
+        for n in nodes:
+            for m in n.get("models") or []:
+                s = str(m).strip()
+                if s:
+                    chosen_ollama = s
+                    break
+            if chosen_ollama:
+                break
+
+    if not chosen_ollama:
+        return {
+            "ok": False,
+            "error": "需要 JSON body 中指定 model（可与 LiteLLM 一致，如 openai/llama3.2 或裸标签），或存在已上报模型的 Resource Node",
+        }
+
+    if req_model_raw.startswith("openai/"):
+        api_model = req_model_raw
+    else:
+        api_model = f"openai/{chosen_ollama}"
+
+    payload: Dict[str, Any] = {
+        "model": api_model,
+        "messages": [{"role": "user", "content": "请只回复两个字：收到"}],
+        "stream": False,
+    }
+
+    gateway_key = (os.getenv("FLOPS_RESOURCE_LLM_API_KEY") or "").strip()
+    headers = {"Content-Type": "application/json"}
+    if gateway_key:
+        headers["Authorization"] = f"Bearer {gateway_key}"
+
+    path = "/api/llm/v1/chat/completions"
+    # 旧版 httpx 的 ASGITransport 不支持 lifespan= 参数（Python 3.10 / 常见服务器环境）
+    try:
+        transport = httpx.ASGITransport(app=app, lifespan="off")
+    except TypeError:
+        transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://flops-internal", timeout=120.0) as client:
+        r = await client.post(path, json=payload, headers=headers)
+
+    if r.status_code >= 400:
+        try:
+            err_body = r.json()
+        except Exception:
+            err_body = r.text
+        return {
+            "ok": False,
+            "http_status": r.status_code,
+            "path": path,
+            "model_sent": api_model,
+            "error": err_body,
+            "via": "asgi_in_process",
+        }
+
+    try:
+        data = r.json()
+    except Exception:
+        return {
+            "ok": False,
+            "http_status": r.status_code,
+            "path": path,
+            "model_sent": api_model,
+            "error": "网关返回非 JSON",
+            "via": "asgi_in_process",
+        }
+
+    reply = ""
+    try:
+        if isinstance(data, dict):
+            choices = data.get("choices") or []
+            if choices and isinstance(choices[0], dict):
+                msg = choices[0].get("message") or {}
+                reply = str(msg.get("content") or "").strip()
+    except Exception:
+        reply = ""
+
+    return {
+        "ok": True,
+        "http_status": r.status_code,
+        "path": path,
+        "model_sent": api_model,
+        "reply": reply if reply else "(模型返回空内容)",
+        "via": "asgi_in_process",
+    }
+
+
+@app.post("/api/admin/llm-gateway/test-litellm")
+async def admin_llm_gateway_test_litellm(
+    body: Optional[Dict[str, Any]] = Body(None),
+    user_id: str = Depends(get_current_user_id),
+):
+    """
+    管理员：与主对话相同入口调用 ``litellm.completion``（非流式、无 tools），验证路由/Key/api_base 等。
+    可选 JSON：logical_model_id 或 model_id（如 ``flops/qwen2:0.5b``）；不传则用第一个在线节点上报模型拼成 ``flops/<tag>``。
+    可选 message：用户消息，默认短句「请只回复两个字：收到」。
+    """
+    key = f"user:{user_id}"
+    if not redis_client_user.exists(key):
+        raise HTTPException(status_code=404, detail="User not found")
+    user = json.loads(redis_client_user.get(key))
+    if user.get("id") not in ADMIN_USER_IDS:
+        raise HTTPException(status_code=403, detail="Access denied. Admin only.")
+
+    logical = ""
+    if isinstance(body, dict):
+        logical = str(body.get("logical_model_id") or body.get("model_id") or "").strip()
+
+    if not logical:
+        for n in resource_node_hub.snapshot_connected_nodes():
+            for m in n.get("models") or []:
+                s = str(m).strip()
+                if s:
+                    logical = f"flops/{s}" if not s.startswith("flops/") else s
+                    break
+            if logical:
+                break
+
+    if not logical:
+        return {
+            "ok": False,
+            "error": "请传 logical_model_id（如 flops/qwen2:0.5b）或存在已上报模型的 Resource Node",
+        }
+
+    user_text = "请只回复两个字：收到"
+    if isinstance(body, dict) and body.get("message") is not None:
+        t = str(body.get("message") or "").strip()
+        if t:
+            user_text = t
+
+    try:
+        _lm_model, _lm_kw = _get_litellm_model_and_kwargs(logical)
+    except Exception as exc:
+        return {"ok": False, "error": f"解析模型参数失败: {exc}", "logical_model_id": logical}
+
+    safe_kw = {k: v for k, v in (_lm_kw or {}).items() if k != "api_key"}
+
+    try:
+        response = await asyncio.to_thread(
+            litellm.completion,
+            model=_lm_model,
+            messages=[{"role": "user", "content": user_text}],
+            stream=False,
+            temperature=0,
+            **_lm_kw,
+        )
+    except Exception as exc:
+        return {
+            "ok": False,
+            "logical_model_id": logical,
+            "litellm_model": _lm_model,
+            "litellm_kwargs_preview": safe_kw,
+            "error": str(exc),
+            "via": "litellm.completion",
+        }
+
+    reply = ""
+    try:
+        if response is not None and getattr(response, "choices", None):
+            ch0 = response.choices[0]
+            msg = getattr(ch0, "message", None)
+            reply = str(getattr(msg, "content", None) or "").strip()
+    except Exception:
+        reply = ""
+
+    return {
+        "ok": True,
+        "logical_model_id": logical,
+        "litellm_model": _lm_model,
+        "litellm_kwargs_preview": safe_kw,
+        "reply": reply if reply else "(空内容)",
+        "via": "litellm.completion",
+    }
+
 
 @app.get("/api/admin/messages")
 async def get_all_messages(
