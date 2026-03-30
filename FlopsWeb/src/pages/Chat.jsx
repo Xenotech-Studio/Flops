@@ -2239,7 +2239,7 @@ export default function Chat({ routeConversationId }) {
                       onClick={() => handleRemoveAttachment(index)}
                       className="attachment-chip-remove"
                       aria-label={`移除 ${file.name}`}
-                      disabled={loading || streaming}
+                      disabled={conversationFetchLoading}
                     >
                       ×
                     </button>
@@ -2260,7 +2260,7 @@ export default function Chat({ routeConversationId }) {
                 onClick={handlePickAttachments}
                 className="attach-button"
                 aria-label="添加附件"
-                disabled={loading || streaming || conversationFetchLoading}
+                disabled={conversationFetchLoading}
               >
                 <svg viewBox="0 0 24 24" fill="none" className="attach-icon" aria-hidden="true">
                   <path d="M12 5V19" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
@@ -2274,7 +2274,7 @@ export default function Chat({ routeConversationId }) {
                 onChange={(e) => setInput(e.target.value)}
                 onKeyPress={handleKeyPress}
                 placeholder="输入消息..."
-                disabled={loading || streaming || conversationFetchLoading}
+                disabled={conversationFetchLoading}
                 rows={1}
                 autoComplete="off"
               />
