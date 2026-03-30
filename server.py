@@ -13,6 +13,7 @@ import contextvars
 import logging
 import re
 import inspect
+import itertools
 
 from terminal_output_normalize import normalize_tool_result_terminal_fields
 
@@ -27,6 +28,11 @@ try:
 except Exception:
     # 未配置时只允许 steven，避免在没有本地 config.py 的环境里直接报错
     _ADMIN_USER_IDS = ("steven",)
+
+try:
+    from config import FLOPS_AGENT_MAX_STEPS as _FLOPS_AGENT_MAX_STEPS  # type: ignore
+except Exception:
+    _FLOPS_AGENT_MAX_STEPS = None
 
 ADMIN_USER_IDS = tuple(_ADMIN_USER_IDS)
 import litellm
@@ -200,8 +206,9 @@ def get_time_offset(start_time):
     return f"+{offset:.3f}s"
 
 # -------------------- Tool System --------------------
-# 最大执行步骤数
-MAX_STEPS = 10
+# 每轮用户消息内 LLM↔工具循环最大步数。负数（通常为 -1）表示不限制。
+# 可在 config.py 中设置 FLOPS_AGENT_MAX_STEPS 覆盖（例如 10）。
+MAX_STEPS = -1 if _FLOPS_AGENT_MAX_STEPS is None else int(_FLOPS_AGENT_MAX_STEPS)
 
 # -------------------- LLM Debug Logging --------------------
 # 仅用于 debug：把每次发给 LLM 的“原始请求负载”写入 llm_logs/ 下的独立文件。
@@ -5250,16 +5257,31 @@ async def chat_stream(
                     return out
 
                 # 工具调用循环（见 README How the system works）
-                logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 开始工具调用循环，最大步数: {MAX_STEPS}")
-                
-                for step in range(MAX_STEPS):
+                _max_steps_label = "无限制" if MAX_STEPS < 0 else str(MAX_STEPS)
+                logger.info(
+                    f"[{request_id}] {get_time_offset(request_start_time)} 开始工具调用循环，最大步数: {_max_steps_label}"
+                )
+
+                for step in itertools.count():
+                    if MAX_STEPS >= 0 and step >= MAX_STEPS:
+                        logger.info(
+                            f"[{request_id}] {get_time_offset(request_start_time)} 已达到最大步数 {MAX_STEPS}，结束工具调用循环"
+                        )
+                        break
                     # 每步刷新选用模型：多轮对话间用户可能切换模型；同 run 内多步也按当前 Redis 偏好累计到 by_model
                     model_for_user = get_user_selected_model(user_id)
                     if is_conversation_cancelled(user_id, conversation_id):
                         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 对话被取消，结束当前响应")
                         yield f"data: {json.dumps({'type': 'cancelled', 'done': True})}\n\n"
                         return
-                    logger.info(f"[{request_id}] {get_time_offset(request_start_time)} --- 步骤 {step + 1}/{MAX_STEPS} ---")
+                    if MAX_STEPS < 0:
+                        logger.info(
+                            f"[{request_id}] {get_time_offset(request_start_time)} --- 步骤 {step + 1} (无上限) ---"
+                        )
+                    else:
+                        logger.info(
+                            f"[{request_id}] {get_time_offset(request_start_time)} --- 步骤 {step + 1}/{MAX_STEPS} ---"
+                        )
                     logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 调用LLM API，消息数量: {len(llm_messages)}")
                     
                     # 从 Redis 刷新会话级字段（已打开工具包、设备绑定等），canonical 消息仍以闭包内 messages 为准
