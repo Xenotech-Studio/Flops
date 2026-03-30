@@ -51,11 +51,43 @@ class AuxiliaryTaskLitellmBundle(NamedTuple):
     logical_model_id: str
 
 
+def _flops_resource_llm_api_key() -> str:
+    return (os.getenv("FLOPS_RESOURCE_LLM_API_KEY") or "flops-resource-node").strip()
+
+
+# LiteLLM（flops 供应商）访问 OpenAI 兼容网关的默认公网入口（与 Nginx 对外域名一致）；本地或其它部署请设 FLOPS_RESOURCE_LLM_API_BASE 覆盖。
+_DEFAULT_FLOPS_RESOURCE_LLM_API_BASE = "https://flops.xenotech.studio/api/llm/v1"
+
+
+def _flops_resource_llm_api_base() -> str:
+    return (os.getenv("FLOPS_RESOURCE_LLM_API_BASE") or _DEFAULT_FLOPS_RESOURCE_LLM_API_BASE).strip().rstrip("/")
+
+
+_FLOPS_RESOURCE_PREFIX = "flops/"
+_FLOPS_RESOURCE_LEGACY_PREFIX = "flopslocal/"
+
+
+def _is_flops_resource_model(mid: str) -> bool:
+    return mid.startswith(_FLOPS_RESOURCE_PREFIX) or mid.startswith(_FLOPS_RESOURCE_LEGACY_PREFIX)
+
+
+def _flops_resource_ollama_name(mid: str) -> str:
+    if mid.startswith(_FLOPS_RESOURCE_PREFIX):
+        rest = mid[len(_FLOPS_RESOURCE_PREFIX) :].strip()
+    elif mid.startswith(_FLOPS_RESOURCE_LEGACY_PREFIX):
+        rest = mid[len(_FLOPS_RESOURCE_LEGACY_PREFIX) :].strip()
+    else:
+        rest = ""
+    return rest or "llama3.2"
+
+
 def get_litellm_api_key(model_id: str) -> str:
     """按模型 ID 返回对应供应商 API Key；其余走 OpenRouter。"""
     if not model_id or not str(model_id).strip():
         return _LITELLM_OPENROUTER_API_KEY or ""
     mid = str(model_id).strip()
+    if _is_flops_resource_model(mid):
+        return _flops_resource_llm_api_key()
     if mid.startswith("minimax/"):
         return _MINIMAX_API_KEY or ""
     if mid.startswith("dashscope/"):
@@ -66,7 +98,7 @@ def get_litellm_api_key(model_id: str) -> str:
 
 
 def get_provider_from_model(model_id: str) -> str:
-    """openrouter / minimax / qwen(dashscope) / boundlessai / other。"""
+    """openrouter / minimax / qwen(dashscope) / boundlessai / flops / other。"""
     if not model_id or not str(model_id).strip():
         return "openrouter"
     mid = str(model_id).strip()
@@ -78,6 +110,8 @@ def get_provider_from_model(model_id: str) -> str:
         return "qwen"
     if mid.startswith("boundlessai/"):
         return "boundlessai"
+    if _is_flops_resource_model(mid):
+        return "flops"
     return "other"
 
 
@@ -92,13 +126,23 @@ def get_litellm_model_and_kwargs(model_id: str) -> tuple[str, dict]:
             litellm_model,
             {"api_key": _BOUNDLESSAI_API_KEY or "", "api_base": BOUNDLESSAI_API_BASE},
         )
+    if _is_flops_resource_model(mid):
+        rest = _flops_resource_ollama_name(mid)
+        return (
+            f"openai/{rest}",
+            {"api_key": _flops_resource_llm_api_key(), "api_base": _flops_resource_llm_api_base()},
+        )
     return (mid, {"api_key": get_litellm_api_key(mid)})
 
 
 def get_auxiliary_model_id(main_model_id: str, purpose: AuxiliaryPurpose) -> str:
     """
     根据用户主模型供应商，返回该场景应使用的逻辑模型 id（非 Boundless 下的 openai/ 改写形式）。
+    flops 供应商：读页 / 标题 / 安全审核等均与主模型相同。
     """
+    mid = str(main_model_id or "").strip()
+    if mid and get_provider_from_model(mid) == "flops":
+        return mid
     provider = get_provider_from_model(main_model_id)
     if purpose == "web_read":
         if provider == "minimax":
