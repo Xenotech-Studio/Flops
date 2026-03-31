@@ -18,6 +18,7 @@ import itertools
 from terminal_output_normalize import normalize_tool_result_terminal_fields
 
 import httpx
+from collections.abc import AsyncIterator
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from types import SimpleNamespace
 from pathlib import Path
@@ -64,11 +65,13 @@ from tools.auxiliary_litellm import (
     get_provider_from_model as _get_provider_from_model,
 )
 from tools.resource_node_api import (
+    ROUTE_RESOURCE_NODE_ID_HEADER,
+    RESOURCE_NODE_LLM_ACCESS_LOGGER,
     router as resource_node_api_router,
     _normalize_ollama_chat_body,
     _sanitize_body_for_ollama_proxy,
 )
-from tools.resource_node_manager import proxy_http_via_resource_node, resource_node_hub
+from tools.resource_node_manager import iter_chat_completion_sse_via_resource_node, resource_node_hub
 from tools.dashscope_context_cache import maybe_apply_dashscope_context_cache as _maybe_apply_dashscope_context_cache
 from tools.usage_metering import (
     ConversationUsageTracker,
@@ -194,17 +197,36 @@ def _setup_session_logging() -> None:
     root.addHandler(session_handler)
 
 
-class _SuppressLocalExecutorAccessLog(logging.Filter):
-    """过滤掉 /api/local_executor/* 与 /api/ws/executor 的 Uvicorn 访问日志，减少刷屏。"""
+class _SuppressNoisyUvicornAccessLog(logging.Filter):
+    """过滤嘈杂路径的 Uvicorn 访问日志，避免刷屏（仍可通过专用文件 logger 查看）。"""
 
     def filter(self, record: logging.LogRecord) -> bool:
         try:
             msg = record.getMessage()
             if "/api/local_executor/" in msg or "/api/ws/executor" in msg:
                 return False
+            # Resource Node OpenAI 兼容网关：LiteLLM 会高频打 /api/llm/v1/*，详见 llmlogs/resource_node.log
+            if "/api/llm/v1/" in msg:
+                return False
         except Exception:
             pass
         return True
+
+
+def _setup_resource_node_llm_access_file_logging() -> None:
+    """仅写 llmlogs/resource_node.log，不向上传播到控制台。"""
+    log = logging.getLogger(RESOURCE_NODE_LLM_ACCESS_LOGGER)
+    if log.handlers:
+        return
+    log.setLevel(logging.INFO)
+    log.propagate = False
+    base = Path(__file__).resolve().parent / "llmlogs"
+    base.mkdir(parents=True, exist_ok=True)
+    fh = logging.FileHandler(base / "resource_node.log", encoding="utf-8")
+    fh.setFormatter(
+        logging.Formatter("%(asctime)s - %(levelname)s - %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
+    )
+    log.addHandler(fh)
 
 def get_time_offset(start_time):
     """获取相对于开始时间的偏移量（秒），格式化为字符串"""
@@ -1653,9 +1675,10 @@ def startup_event():
     redis_client_user = app.state.redis_user
     # 设置导航工具模块使用的 Redis 客户端
     set_redis_client(redis_client_user)
-    # 屏蔽 /api/local_executor/* 的 Uvicorn 访问日志（心跳、拉任务等太吵）
+    # 屏蔽部分路径的 Uvicorn 访问日志（local_executor 心跳、/api/llm/v1 LiteLLM 网关等）
     uvicorn_access = logging.getLogger("uvicorn.access")
-    uvicorn_access.addFilter(_SuppressLocalExecutorAccessLog())
+    uvicorn_access.addFilter(_SuppressNoisyUvicornAccessLog())
+    _setup_resource_node_llm_access_file_logging()
     # 会话日志：聊天请求时写入 llmlogs/<user_id>/<conversation_id>.log，不打 stdout
     _setup_session_logging()
 
@@ -3716,6 +3739,108 @@ async def save_column_widths(column_widths: dict, user_id: str = Depends(get_cur
     return {"message": "Column widths saved successfully", "column_widths": column_widths}
 
 
+def _admin_connectivity_smoke_messages(user_content: Optional[str] = None) -> List[Dict[str, Any]]:
+    """
+    管理端 LLM 连通性测试专用：一条 system（简单身份）+ 一条 user（默认「你好」），
+    用于确认各层能转发标准 chat messages；与主对话 agent 管线无关。
+    """
+    user_msg = (user_content or "").strip() or "你好"
+    return [
+        {
+            "role": "system",
+            "content": "你是 Flops 后台连通性测试中的 AI 助手。用简短、自然的中文与用户对话。",
+        },
+        {"role": "user", "content": user_msg},
+    ]
+
+
+def _openai_sse_delta_append_thinking(delta: Dict[str, Any], thinking_parts: List[str]) -> None:
+    """从 Chat Completions 流式 delta 抽取 reasoning/thinking 片段（多供应商字段名不一）。"""
+    if not isinstance(delta, dict):
+        return
+    for key in ("reasoning_content", "thinking", "reasoning"):
+        v = delta.get(key)
+        if isinstance(v, str) and v:
+            thinking_parts.append(v)
+
+
+async def _collect_openai_chat_sse_reply_and_thinking(
+    chunk_iter: AsyncIterator[bytes],
+) -> Tuple[str, str]:
+    """
+    将 OpenAI/Ollama 兼容的 text/event-stream（SSE）解析为 (助手正文, thinking/reasoning 全文)。
+    """
+    buf = bytearray()
+    parts: List[str] = []
+    thinking_parts: List[str] = []
+    async for piece in chunk_iter:
+        buf.extend(piece)
+        while True:
+            sep = buf.find(b"\n\n")
+            if sep < 0:
+                break
+            raw_block = bytes(buf[:sep])
+            del buf[: sep + 2]
+            for raw_line in raw_block.split(b"\n"):
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                payload = line[5:].strip()
+                if payload == "[DONE]":
+                    continue
+                try:
+                    obj = json.loads(payload)
+                except json.JSONDecodeError:
+                    continue
+                for ch in obj.get("choices") or []:
+                    if not isinstance(ch, dict):
+                        continue
+                    delta = ch.get("delta") if isinstance(ch.get("delta"), dict) else {}
+                    c = delta.get("content")
+                    if isinstance(c, str) and c:
+                        parts.append(c)
+                    _openai_sse_delta_append_thinking(delta, thinking_parts)
+    return "".join(parts).strip(), "".join(thinking_parts).strip()
+
+
+async def _admin_litellm_stream_collect_reply_and_thinking(
+    model: str,
+    messages: List[Dict[str, Any]],
+    lm_kw: Dict[str, Any],
+) -> Tuple[str, str]:
+    """异步消费 litellm.acompletion(stream=True)，拼出 (正文, thinking/reasoning)。"""
+    stream = await litellm.acompletion(
+        model=model, messages=messages, stream=True, temperature=0, **lm_kw
+    )
+    parts: List[str] = []
+    thinking_parts: List[str] = []
+    async for chunk in stream:
+        try:
+            if hasattr(chunk, "choices") and chunk.choices:
+                choice = chunk.choices[0]
+                delta = getattr(choice, "delta", None)
+                if delta is not None:
+                    c = getattr(delta, "content", None)
+                    if isinstance(c, str) and c:
+                        parts.append(c)
+                    for attr in ("reasoning_content", "thinking", "reasoning"):
+                        tv = getattr(delta, attr, None)
+                        if isinstance(tv, str) and tv:
+                            thinking_parts.append(tv)
+            elif isinstance(chunk, dict):
+                for ch in chunk.get("choices") or []:
+                    if not isinstance(ch, dict):
+                        continue
+                    d = ch.get("delta") if isinstance(ch.get("delta"), dict) else {}
+                    c = d.get("content")
+                    if isinstance(c, str) and c:
+                        parts.append(c)
+                    _openai_sse_delta_append_thinking(d, thinking_parts)
+        except Exception:
+            continue
+    return "".join(parts).strip(), "".join(thinking_parts).strip()
+
+
 @app.get("/api/admin/resource-nodes")
 async def admin_list_resource_nodes(user_id: str = Depends(get_current_user_id)):
     """管理员：当前已通过 WebSocket 连接并完成 REGISTER 的 Resource Node 列表（node_id、上报模型）。"""
@@ -3735,8 +3860,9 @@ async def admin_resource_nodes_test_chat(
     user_id: str = Depends(get_current_user_id),
 ):
     """
-    管理员：经 Resource Node 对本地 Ollama 发一条最短非流式 chat，用于验证隧道与模型是否可用。
-    可选 JSON：{ \"model\": \"标签名\" }；不传则使用第一个在线节点上报的第一个模型名。
+    管理员：经 Resource Node 对本地 Ollama 发流式 chat（一条 system 身份说明 + user「你好」，stream=true），用于验证隧道与模型是否可用。
+    可选 JSON：{ \"model\": \"标签名\", \"node_id\": \"REGISTER 的 node_id\" }；node_id 仅在多节点持有同名模型时需指定。
+    不传 model 则使用第一个在线节点上报的第一个模型名。
     """
     key = f"user:{user_id}"
     if not redis_client_user.exists(key):
@@ -3750,8 +3876,12 @@ async def admin_resource_nodes_test_chat(
         return {"ok": False, "error": "暂无已连接的 Resource Node"}
 
     req_model = ""
-    if isinstance(body, dict) and body.get("model") is not None:
-        req_model = str(body.get("model") or "").strip()
+    req_node = ""
+    if isinstance(body, dict):
+        if body.get("model") is not None:
+            req_model = str(body.get("model") or "").strip()
+        if body.get("node_id") is not None:
+            req_node = str(body.get("node_id") or "").strip()
 
     chosen_model = req_model
     if not chosen_model:
@@ -3773,73 +3903,49 @@ async def admin_resource_nodes_test_chat(
     timeout_sec = float(os.getenv("FLOPS_RESOURCE_NODE_PROXY_TIMEOUT_SEC", "300"))
     inner: Dict[str, Any] = {
         "model": chosen_model,
-        "messages": [{"role": "user", "content": "请只回复两个字：收到"}],
-        "stream": False,
+        "messages": _admin_connectivity_smoke_messages(),
+        "stream": True,
     }
     forward = _sanitize_body_for_ollama_proxy(_normalize_ollama_chat_body(inner))
 
-    raw = await proxy_http_via_resource_node(
-        method="POST",
-        url_path="/v1/chat/completions",
-        headers={"Content-Type": "application/json"},
-        body=forward,
-        timeout_sec=min(timeout_sec, 120.0),
-        route_by_ollama_model=forward.get("model"),
-    )
-
-    if raw.get("error") == "no_resource_node":
-        return {
-            "ok": False,
-            "model": chosen_model,
-            "error": raw.get("message") or "没有已连接的 Resource Node",
-        }
-    if raw.get("error") == "no_resource_node_for_model":
-        return {
-            "ok": False,
-            "model": chosen_model,
-            "error": raw.get("message") or "没有持有该模型的 Resource Node",
-        }
-    if raw.get("error") == "timeout":
-        return {"ok": False, "model": chosen_model, "error": raw.get("message") or "Resource Node 响应超时"}
-
-    err = raw.get("error")
-    if err is not None and "status" not in raw:
-        return {"ok": False, "model": chosen_model, "error": str(err)}
-
-    if "status" not in raw or raw.get("status") is None:
-        return {
-            "ok": False,
-            "model": chosen_model,
-            "error": "Resource Node 返回不完整（无 HTTP status）",
-        }
-
-    status = int(raw["status"])
-    data = raw.get("data")
-    if status >= 400:
-        detail: Any = data
-        if isinstance(data, dict):
-            detail = data.get("error") or data
-        return {
-            "ok": False,
-            "model": chosen_model,
-            "upstream_status": status,
-            "error": detail if isinstance(detail, (dict, str)) else str(detail),
-        }
-
-    reply = ""
     try:
-        if isinstance(data, dict):
-            choices = data.get("choices") or []
-            if choices and isinstance(choices[0], dict):
-                msg = choices[0].get("message") or {}
-                reply = str(msg.get("content") or "").strip()
-    except Exception:
-        reply = ""
+        reply, thinking_trace = await _collect_openai_chat_sse_reply_and_thinking(
+            iter_chat_completion_sse_via_resource_node(
+                method="POST",
+                url_path="/v1/chat/completions",
+                headers={"Content-Type": "application/json"},
+                body=forward,
+                timeout_sec=min(timeout_sec, 120.0),
+                route_by_ollama_model=forward.get("model"),
+                route_node_id=req_node or None,
+            )
+        )
+    except HTTPException as e:
+        det = e.detail
+        msg = det if isinstance(det, str) else str(det)
+        return {
+            "ok": False,
+            "model": chosen_model,
+            "node_id": req_node or None,
+            "error": msg,
+            "stream": True,
+        }
+    except Exception as e:
+        return {
+            "ok": False,
+            "model": chosen_model,
+            "node_id": req_node or None,
+            "error": str(e),
+            "stream": True,
+        }
 
     return {
         "ok": True,
         "model": chosen_model,
+        "node_id": req_node or None,
         "reply": reply if reply else "(模型返回空内容)",
+        "thinking": thinking_trace or None,
+        "stream": True,
     }
 
 
@@ -3851,7 +3957,7 @@ async def admin_llm_gateway_test_chat(
     """
     管理员：进程内调用 OpenAI 兼容网关 ``POST /api/llm/v1/chat/completions``（路径与鉴权与 LiteLLM 一致）。
     使用 httpx.ASGITransport 避免单 worker 下 HTTP 回环自锁。
-    可选 JSON：{\"model\": \"openai/标签 或 裸标签\"}；不传 model 时用第一个在线节点上报的首个模型名。
+    请求体为一条 system + user「你好」的连通性用例，stream=true（SSE）；可选 JSON：{\"model\": \"openai/标签 或 裸标签\", \"node_id\": \"...\"}；多节点同名模型时可传 node_id 强制路由。不传 model 时用第一个在线节点上报的首个模型名。
     """
     key = f"user:{user_id}"
     if not redis_client_user.exists(key):
@@ -3863,8 +3969,12 @@ async def admin_llm_gateway_test_chat(
     nodes = resource_node_hub.snapshot_connected_nodes()
 
     req_model_raw = ""
-    if isinstance(body, dict) and body.get("model") is not None:
-        req_model_raw = str(body.get("model") or "").strip()
+    req_node = ""
+    if isinstance(body, dict):
+        if body.get("model") is not None:
+            req_model_raw = str(body.get("model") or "").strip()
+        if body.get("node_id") is not None:
+            req_node = str(body.get("node_id") or "").strip()
 
     chosen_ollama = ""
     if req_model_raw:
@@ -3895,14 +4005,16 @@ async def admin_llm_gateway_test_chat(
 
     payload: Dict[str, Any] = {
         "model": api_model,
-        "messages": [{"role": "user", "content": "请只回复两个字：收到"}],
-        "stream": False,
+        "messages": _admin_connectivity_smoke_messages(),
+        "stream": True,
     }
 
     gateway_key = (os.getenv("FLOPS_RESOURCE_LLM_API_KEY") or "").strip()
     headers = {"Content-Type": "application/json"}
     if gateway_key:
         headers["Authorization"] = f"Bearer {gateway_key}"
+    if req_node:
+        headers[ROUTE_RESOURCE_NODE_ID_HEADER] = req_node
 
     path = "/api/llm/v1/chat/completions"
     # 旧版 httpx 的 ASGITransport 不支持 lifespan= 参数（Python 3.10 / 常见服务器环境）
@@ -3911,51 +4023,36 @@ async def admin_llm_gateway_test_chat(
     except TypeError:
         transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://flops-internal", timeout=120.0) as client:
-        r = await client.post(path, json=payload, headers=headers)
-
-    if r.status_code >= 400:
-        try:
-            err_body = r.json()
-        except Exception:
-            err_body = r.text
-        return {
-            "ok": False,
-            "http_status": r.status_code,
-            "path": path,
-            "model_sent": api_model,
-            "error": err_body,
-            "via": "asgi_in_process",
-        }
-
-    try:
-        data = r.json()
-    except Exception:
-        return {
-            "ok": False,
-            "http_status": r.status_code,
-            "path": path,
-            "model_sent": api_model,
-            "error": "网关返回非 JSON",
-            "via": "asgi_in_process",
-        }
-
-    reply = ""
-    try:
-        if isinstance(data, dict):
-            choices = data.get("choices") or []
-            if choices and isinstance(choices[0], dict):
-                msg = choices[0].get("message") or {}
-                reply = str(msg.get("content") or "").strip()
-    except Exception:
-        reply = ""
+        async with client.stream("POST", path, json=payload, headers=headers) as r:
+            http_status = r.status_code
+            if http_status >= 400:
+                err_raw = await r.aread()
+                try:
+                    err_body = json.loads(err_raw.decode("utf-8"))
+                except Exception:
+                    err_body = err_raw.decode("utf-8", errors="replace")
+                return {
+                    "ok": False,
+                    "http_status": http_status,
+                    "path": path,
+                    "model_sent": api_model,
+                    "node_id": req_node or None,
+                    "error": err_body,
+                    "via": "asgi_in_process",
+                    "stream": True,
+                }
+            reply, thinking_trace = await _collect_openai_chat_sse_reply_and_thinking(r.aiter_bytes())
 
     return {
         "ok": True,
-        "http_status": r.status_code,
+        "http_status": http_status,
         "path": path,
         "model_sent": api_model,
+        "node_id": req_node or None,
         "reply": reply if reply else "(模型返回空内容)",
+        "thinking": thinking_trace or None,
         "via": "asgi_in_process",
+        "stream": True,
     }
 
 
@@ -3965,9 +4062,9 @@ async def admin_llm_gateway_test_litellm(
     user_id: str = Depends(get_current_user_id),
 ):
     """
-    管理员：与主对话相同入口调用 ``litellm.completion``（非流式、无 tools），验证路由/Key/api_base 等。
+    管理员：与主对话相同入口调用 ``litellm.acompletion``（流式 stream=True、无 tools），验证路由/Key/api_base 等。
+    消息为一条 system（简单身份）+ 一条 user；user 正文可由可选 message 指定，默认「你好」。
     可选 JSON：logical_model_id 或 model_id（如 ``flops/qwen2:0.5b``）；不传则用第一个在线节点上报模型拼成 ``flops/<tag>``。
-    可选 message：用户消息，默认短句「请只回复两个字：收到」。
     """
     key = f"user:{user_id}"
     if not redis_client_user.exists(key):
@@ -3996,7 +4093,7 @@ async def admin_llm_gateway_test_litellm(
             "error": "请传 logical_model_id（如 flops/qwen2:0.5b）或存在已上报模型的 Resource Node",
         }
 
-    user_text = "请只回复两个字：收到"
+    user_text = "你好"
     if isinstance(body, dict) and body.get("message") is not None:
         t = str(body.get("message") or "").strip()
         if t:
@@ -4010,13 +4107,10 @@ async def admin_llm_gateway_test_litellm(
     safe_kw = {k: v for k, v in (_lm_kw or {}).items() if k != "api_key"}
 
     try:
-        response = await asyncio.to_thread(
-            litellm.completion,
-            model=_lm_model,
-            messages=[{"role": "user", "content": user_text}],
-            stream=False,
-            temperature=0,
-            **_lm_kw,
+        reply, thinking_trace = await _admin_litellm_stream_collect_reply_and_thinking(
+            _lm_model,
+            _admin_connectivity_smoke_messages(user_text),
+            _lm_kw,
         )
     except Exception as exc:
         return {
@@ -4025,17 +4119,9 @@ async def admin_llm_gateway_test_litellm(
             "litellm_model": _lm_model,
             "litellm_kwargs_preview": safe_kw,
             "error": str(exc),
-            "via": "litellm.completion",
+            "via": "litellm.acompletion(stream=True)",
+            "stream": True,
         }
-
-    reply = ""
-    try:
-        if response is not None and getattr(response, "choices", None):
-            ch0 = response.choices[0]
-            msg = getattr(ch0, "message", None)
-            reply = str(getattr(msg, "content", None) or "").strip()
-    except Exception:
-        reply = ""
 
     return {
         "ok": True,
@@ -4043,7 +4129,9 @@ async def admin_llm_gateway_test_litellm(
         "litellm_model": _lm_model,
         "litellm_kwargs_preview": safe_kw,
         "reply": reply if reply else "(空内容)",
-        "via": "litellm.completion",
+        "thinking": thinking_trace or None,
+        "via": "litellm.acompletion(stream=True)",
+        "stream": True,
     }
 
 
@@ -5822,8 +5910,8 @@ async def chat_stream(
                     _lm_model, _lm_kw = _get_litellm_model_and_kwargs(model_for_user)
                     _stream_kw = dict(_lm_kw)
                     _stream_kw.update(stream_extra_kwargs_for_usage(model_for_user))
-                    logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 请求 LLM completion stream=True（供应商将收到 stream: true 参数）")
-                    stream_response = litellm.completion(
+                    logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 请求 LLM acompletion stream=True（供应商将收到 stream: true 参数）")
+                    stream_response = await litellm.acompletion(
                         model=_lm_model,
                         messages=call_messages,
                         tools=available_tools,  # 使用动态构建的工具列表
@@ -5858,11 +5946,11 @@ async def chat_stream(
                             out.append(obj)
                         return out if out else None
 
-                    # 实时流式输出文本内容
+                    # 实时流式输出文本内容（acompletion + async for，避免阻塞事件循环导致本机网关自锁）
                     chunk_count = 0
                     last_step_usage = None
                     last_stream_usage_raw = None
-                    for chunk in stream_response:
+                    async for chunk in stream_response:
                         try:
                             _u_raw = getattr(chunk, "usage", None)
                             if _u_raw is None and isinstance(chunk, dict):

@@ -242,6 +242,14 @@ export default function Admin() {
   const [llmGatewayTestResult, setLlmGatewayTestResult] = useState(null);
   const [litellmTestLoading, setLitellmTestLoading] = useState(false);
   const [litellmTestResult, setLitellmTestResult] = useState(null);
+  /** 管线测试：选中的 Ollama 模型名（与 REGISTER 上报一致） */
+  const [resourceNodeTestSelectedModel, setResourceNodeTestSelectedModel] = useState('');
+  /** 多节点持有同一 tag 时，①② 路由到指定 node_id；单节点或不区分节点时不传 */
+  const [resourceNodeTestSelectedNodeId, setResourceNodeTestSelectedNodeId] = useState('');
+  /** 资源节点页内子视图：列表 / 管线诊断 */
+  const [resourceNodesSubTab, setResourceNodesSubTab] = useState('list');
+  const [resourceNodesRefreshing, setResourceNodesRefreshing] = useState(false);
+  const [pipelineRunAllLoading, setPipelineRunAllLoading] = useState(false);
   const [modalOpen, setModalOpen] = useState(false);
   const [modalContent, setModalContent] = useState('');
   const [desktopDeletePending, setDesktopDeletePending] = useState(null); // { version, platform, platformLabel }
@@ -735,43 +743,101 @@ export default function Admin() {
     return `请求失败 (${res.status})`;
   };
 
-  const loadResourceNodes = useCallback(async () => {
-    try {
-      setLoading(true);
-      setResourceNodesError('');
-      const res = await fetch(`${API_BASE}/admin/resource-nodes`, { headers: getAuthHeaders() });
-      if (!res.ok) {
+  const loadResourceNodes = useCallback(
+    async (opts) => {
+      const silent = opts && opts.silent;
+      try {
+        if (silent) setResourceNodesRefreshing(true);
+        else setLoading(true);
+        setResourceNodesError('');
+        const res = await fetch(`${API_BASE}/admin/resource-nodes`, { headers: getAuthHeaders() });
+        if (!res.ok) {
+          setResourceNodes([]);
+          setResourceNodesError(await parseApiErrorDetail(res));
+          return;
+        }
+        const data = await res.json();
+        setResourceNodes(Array.isArray(data.nodes) ? data.nodes : []);
+      } catch (e) {
         setResourceNodes([]);
-        setResourceNodesError(await parseApiErrorDetail(res));
-        return;
+        setResourceNodesError(e?.message || String(e));
+      } finally {
+        if (silent) setResourceNodesRefreshing(false);
+        else setLoading(false);
       }
-      const data = await res.json();
-      setResourceNodes(Array.isArray(data.nodes) ? data.nodes : []);
-    } catch (e) {
-      setResourceNodes([]);
-      setResourceNodesError(e?.message || String(e));
-    } finally {
-      setLoading(false);
-    }
-  }, [getAuthHeaders]);
+    },
+    [getAuthHeaders],
+  );
 
-  /** 经服务端走 Resource Node → Ollama 发一条固定短提示，用于验证隧道与模型 */
-  const runResourceNodeTestChat = useCallback(async () => {
-    setResourceNodeTestLoading(true);
-    setResourceNodeTestResult(null);
-    try {
-      let modelArg = null;
-      const first = resourceNodes[0];
-      if (first && Array.isArray(first.models) && first.models.length) {
-        modelArg = String(first.models[0]).trim() || null;
+  /** 从在线节点聚合可选 Ollama 模型（去重），并记录持有该 tag 的 node_id */
+  const resourceNodeModelOptions = useMemo(() => {
+    const map = new Map();
+    for (const row of resourceNodes) {
+      const nid = String(row.node_id || 'unknown').trim() || 'unknown';
+      for (const m of row.models || []) {
+        const v = String(m).trim();
+        if (!v) continue;
+        if (!map.has(v)) map.set(v, []);
+        const arr = map.get(v);
+        if (!arr.includes(nid)) arr.push(nid);
       }
+    }
+    return Array.from(map.entries())
+      .map(([value, nodeIds]) => ({
+        value,
+        nodeIds,
+        nodeLabel: nodeIds.join(' · '),
+      }))
+      .sort((a, b) => a.value.localeCompare(b.value));
+  }, [resourceNodes]);
+
+  useEffect(() => {
+    if (activeTab !== 'resourceNodes') return;
+    setResourceNodeTestSelectedModel((prev) => {
+      const values = resourceNodeModelOptions.map((o) => o.value);
+      if (prev && values.includes(prev)) return prev;
+      return values[0] || '';
+    });
+  }, [activeTab, resourceNodeModelOptions]);
+
+  const selectedResourceModelMeta = useMemo(
+    () => resourceNodeModelOptions.find((o) => o.value === resourceNodeTestSelectedModel),
+    [resourceNodeModelOptions, resourceNodeTestSelectedModel],
+  );
+
+  useEffect(() => {
+    if (activeTab !== 'resourceNodes') return;
+    const ids = selectedResourceModelMeta?.nodeIds || [];
+    if (ids.length <= 1) {
+      setResourceNodeTestSelectedNodeId('');
+    } else {
+      setResourceNodeTestSelectedNodeId((prev) =>
+        prev && ids.includes(prev) ? prev : ids[0] || '',
+      );
+    }
+  }, [activeTab, resourceNodeTestSelectedModel, selectedResourceModelMeta]);
+
+  /** 仅当多个节点持有该模型时向 ①② 传 node_id */
+  const resourceNodeRouteIdFor12 = useMemo(() => {
+    const ids = selectedResourceModelMeta?.nodeIds || [];
+    if (ids.length <= 1) return '';
+    return String(resourceNodeTestSelectedNodeId || '').trim();
+  }, [selectedResourceModelMeta, resourceNodeTestSelectedNodeId]);
+
+  const fetchResourceNodeTest = useCallback(
+    async (ollamaModel, routeNodeId) => {
+      const m = String(ollamaModel || '').trim();
+      const nid = String(routeNodeId || '').trim();
+      const body = {};
+      if (m) body.model = m;
+      if (nid) body.node_id = nid;
       const res = await fetch(`${API_BASE}/admin/resource-nodes/test-chat`, {
         method: 'POST',
         headers: {
           ...getAuthHeaders(),
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify(modelArg ? { model: modelArg } : {}),
+        body: JSON.stringify(body),
       });
       let data = {};
       try {
@@ -780,40 +846,31 @@ export default function Admin() {
         data = {};
       }
       if (!res.ok) {
-        setResourceNodeTestResult({
+        return {
           ok: false,
           error:
-            typeof data.detail === 'string'
-              ? data.detail
-              : `请求失败 (${res.status})`,
-        });
-        return;
+            typeof data.detail === 'string' ? data.detail : `请求失败 (${res.status})`,
+        };
       }
-      setResourceNodeTestResult(data);
-    } catch (e) {
-      setResourceNodeTestResult({ ok: false, error: e?.message || String(e) });
-    } finally {
-      setResourceNodeTestLoading(false);
-    }
-  }, [getAuthHeaders, resourceNodes]);
+      return data;
+    },
+    [getAuthHeaders],
+  );
 
-  /** 进程内走与 LiteLLM 相同的 POST /api/llm/v1/chat/completions（含网关 Bearer 鉴权） */
-  const runLlmGatewayTestChat = useCallback(async () => {
-    setLlmGatewayTestLoading(true);
-    setLlmGatewayTestResult(null);
-    try {
-      let modelArg = null;
-      const first = resourceNodes[0];
-      if (first && Array.isArray(first.models) && first.models.length) {
-        modelArg = String(first.models[0]).trim() || null;
-      }
+  const fetchLlmGatewayTest = useCallback(
+    async (ollamaModel, routeNodeId) => {
+      const m = String(ollamaModel || '').trim();
+      const nid = String(routeNodeId || '').trim();
+      const body = {};
+      if (m) body.model = `openai/${m}`;
+      if (nid) body.node_id = nid;
       const res = await fetch(`${API_BASE}/admin/llm-gateway/test-chat`, {
         method: 'POST',
         headers: {
           ...getAuthHeaders(),
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify(modelArg ? { model: modelArg } : {}),
+        body: JSON.stringify(body),
       });
       let data = {};
       try {
@@ -822,34 +879,21 @@ export default function Admin() {
         data = {};
       }
       if (!res.ok) {
-        setLlmGatewayTestResult({
+        return {
           ok: false,
           error:
-            typeof data.detail === 'string'
-              ? data.detail
-              : `请求失败 (${res.status})`,
-        });
-        return;
+            typeof data.detail === 'string' ? data.detail : `请求失败 (${res.status})`,
+        };
       }
-      setLlmGatewayTestResult(data);
-    } catch (e) {
-      setLlmGatewayTestResult({ ok: false, error: e?.message || String(e) });
-    } finally {
-      setLlmGatewayTestLoading(false);
-    }
-  }, [getAuthHeaders, resourceNodes]);
+      return data;
+    },
+    [getAuthHeaders],
+  );
 
-  /** 服务端用与主对话相同的 litellm.completion（非流式、无 tools） */
-  const runLitellmTestChat = useCallback(async () => {
-    setLitellmTestLoading(true);
-    setLitellmTestResult(null);
-    try {
-      let logicalId = null;
-      const first = resourceNodes[0];
-      if (first && Array.isArray(first.models) && first.models.length) {
-        const raw = String(first.models[0]).trim();
-        if (raw) logicalId = raw.startsWith('flops/') ? raw : `flops/${raw}`;
-      }
+  const fetchLitellmTest = useCallback(
+    async (ollamaModel) => {
+      const m = String(ollamaModel || '').trim();
+      const logicalId = m.startsWith('flops/') ? m : m ? `flops/${m}` : '';
       const res = await fetch(`${API_BASE}/admin/llm-gateway/test-litellm`, {
         method: 'POST',
         headers: {
@@ -865,22 +909,101 @@ export default function Admin() {
         data = {};
       }
       if (!res.ok) {
-        setLitellmTestResult({
+        return {
           ok: false,
           error:
-            typeof data.detail === 'string'
-              ? data.detail
-              : `请求失败 (${res.status})`,
-        });
+            typeof data.detail === 'string' ? data.detail : `请求失败 (${res.status})`,
+        };
+      }
+      return data;
+    },
+    [getAuthHeaders],
+  );
+
+  /** 经服务端走 Resource Node → Ollama（流式聚合），使用当前下拉的模型名 */
+  const runResourceNodeTestChat = useCallback(async () => {
+    setResourceNodeTestLoading(true);
+    setResourceNodeTestResult(null);
+    try {
+      const m = resourceNodeTestSelectedModel.trim();
+      if (!m) {
+        setResourceNodeTestResult({ ok: false, error: '请先在上方选择要测试的 Ollama 模型' });
         return;
       }
-      setLitellmTestResult(data);
+      setResourceNodeTestResult(await fetchResourceNodeTest(m, resourceNodeRouteIdFor12));
+    } catch (e) {
+      setResourceNodeTestResult({ ok: false, error: e?.message || String(e) });
+    } finally {
+      setResourceNodeTestLoading(false);
+    }
+  }, [fetchResourceNodeTest, resourceNodeTestSelectedModel, resourceNodeRouteIdFor12]);
+
+  /** 进程内走 /api/llm/v1/chat/completions（与 LiteLLM 路径一致） */
+  const runLlmGatewayTestChat = useCallback(async () => {
+    setLlmGatewayTestLoading(true);
+    setLlmGatewayTestResult(null);
+    try {
+      const m = resourceNodeTestSelectedModel.trim();
+      if (!m) {
+        setLlmGatewayTestResult({ ok: false, error: '请先在上方选择要测试的 Ollama 模型' });
+        return;
+      }
+      setLlmGatewayTestResult(await fetchLlmGatewayTest(m, resourceNodeRouteIdFor12));
+    } catch (e) {
+      setLlmGatewayTestResult({ ok: false, error: e?.message || String(e) });
+    } finally {
+      setLlmGatewayTestLoading(false);
+    }
+  }, [fetchLlmGatewayTest, resourceNodeTestSelectedModel, resourceNodeRouteIdFor12]);
+
+  /** litellm.acompletion(stream) 主对话同款入口 */
+  const runLitellmTestChat = useCallback(async () => {
+    setLitellmTestLoading(true);
+    setLitellmTestResult(null);
+    try {
+      const m = resourceNodeTestSelectedModel.trim();
+      if (!m) {
+        setLitellmTestResult({ ok: false, error: '请先在上方选择要测试的 Ollama 模型' });
+        return;
+      }
+      setLitellmTestResult(await fetchLitellmTest(m));
     } catch (e) {
       setLitellmTestResult({ ok: false, error: e?.message || String(e) });
     } finally {
       setLitellmTestLoading(false);
     }
-  }, [getAuthHeaders, resourceNodes]);
+  }, [fetchLitellmTest, resourceNodeTestSelectedModel]);
+
+  /** 按同一模型顺序跑三级（用于快速对比哪一截断了） */
+  const runResourcePipelineAll = useCallback(async () => {
+    const m = resourceNodeTestSelectedModel.trim();
+    if (!m) {
+      const err = { ok: false, error: '请先在上方选择要测试的 Ollama 模型' };
+      setResourceNodeTestResult(err);
+      setLlmGatewayTestResult(err);
+      setLitellmTestResult(err);
+      return;
+    }
+    setPipelineRunAllLoading(true);
+    setResourceNodeTestResult(null);
+    setLlmGatewayTestResult(null);
+    setLitellmTestResult(null);
+    try {
+      setResourceNodeTestResult(await fetchResourceNodeTest(m, resourceNodeRouteIdFor12));
+      setLlmGatewayTestResult(await fetchLlmGatewayTest(m, resourceNodeRouteIdFor12));
+      setLitellmTestResult(await fetchLitellmTest(m));
+    } catch (e) {
+      setLitellmTestResult({ ok: false, error: e?.message || String(e) });
+    } finally {
+      setPipelineRunAllLoading(false);
+    }
+  }, [
+    fetchLitellmTest,
+    fetchLlmGatewayTest,
+    fetchResourceNodeTest,
+    resourceNodeTestSelectedModel,
+    resourceNodeRouteIdFor12,
+  ]);
 
   // 加载数据的函数
   const loadData = useCallback(
@@ -1538,204 +1661,11 @@ export default function Admin() {
         <div className="filter-row">
           <div className="filter-row-left filter-row-left--with-actions">
             {activeTab === 'resourceNodes' ? (
-              <div
-                className="admin-resource-nodes-toolbar"
-                style={{ display: 'flex', flexDirection: 'column', gap: 10, alignItems: 'flex-start', width: '100%' }}
-              >
-                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
-                  <button
-                    type="button"
-                    className="filter-toggle-button"
-                    onClick={() => loadResourceNodes()}
-                    disabled={loading}
-                  >
-                    刷新节点列表
-                  </button>
-                  <button
-                    type="button"
-                    className="filter-toggle-button"
-                    onClick={() => runResourceNodeTestChat()}
-                    disabled={loading || resourceNodeTestLoading}
-                    title="经服务端代理向第一个可用模型发固定短句（非流式）；优先使用表格第一行第一个模型名"
-                  >
-                    {resourceNodeTestLoading ? '测试中…' : '测试回复'}
-                  </button>
-                  <button
-                    type="button"
-                    className="filter-toggle-button"
-                    onClick={() => runLlmGatewayTestChat()}
-                    disabled={loading || llmGatewayTestLoading}
-                    title="调用 OpenAI 兼容网关 POST /api/llm/v1/chat/completions（进程内 ASGI，与 LiteLLM 路径一致；若配置了 FLOPS_RESOURCE_LLM_API_KEY 会自动带 Bearer）"
-                  >
-                    {llmGatewayTestLoading ? '网关测试中…' : '测试 LLM HTTP 网关'}
-                  </button>
-                  <button
-                    type="button"
-                    className="filter-toggle-button"
-                    onClick={() => runLitellmTestChat()}
-                    disabled={loading || litellmTestLoading}
-                    title="服务端 litellm.completion（与 chat_v2 主模型调用方式一致，非流式）；logical_model_id 默认 flops/表格首行模型"
-                  >
-                    {litellmTestLoading ? 'LiteLLM 测试中…' : '测试 LiteLLM（主对话同款）'}
-                  </button>
-                  <span className="admin-copy-config-feedback" style={{ marginLeft: 4 }}>
-                    当前 WebSocket 在线且已向服务端 REGISTER 的 Resource Node（通常为 Electron + 本机 Ollama）。
-                  </span>
-                </div>
-                {resourceNodeTestResult ? (
-                  <div
-                    className="admin-resource-node-test-result"
-                    style={{
-                      padding: '10px 12px',
-                      borderRadius: 8,
-                      background: 'var(--admin-muted-bg, rgba(0,0,0,0.06))',
-                      fontSize: 13,
-                      lineHeight: 1.5,
-                      maxWidth: '100%',
-                      wordBreak: 'break-word',
-                    }}
-                  >
-                    {resourceNodeTestResult.ok ? (
-                      <>
-                        <div>
-                          <strong>模型</strong>：{resourceNodeTestResult.model || '—'}
-                        </div>
-                        <div style={{ marginTop: 6 }}>
-                          <strong>回复</strong>：{resourceNodeTestResult.reply ?? '—'}
-                        </div>
-                      </>
-                    ) : (
-                      <>
-                        <div style={{ color: '#c62828' }}>
-                          <strong>失败</strong>
-                          {resourceNodeTestResult.model ? `（${resourceNodeTestResult.model}）` : ''}
-                        </div>
-                        <div style={{ marginTop: 6 }}>
-                          {typeof resourceNodeTestResult.error === 'object'
-                            ? JSON.stringify(resourceNodeTestResult.error, null, 2)
-                            : String(resourceNodeTestResult.error || '未知错误')}
-                        </div>
-                        {resourceNodeTestResult.upstream_status != null ? (
-                          <div style={{ marginTop: 6, opacity: 0.85 }}>
-                            上游 HTTP：{resourceNodeTestResult.upstream_status}
-                          </div>
-                        ) : null}
-                      </>
-                    )}
-                  </div>
-                ) : null}
-                {llmGatewayTestResult ? (
-                  <div
-                    className="admin-llm-gateway-test-result"
-                    style={{
-                      padding: '10px 12px',
-                      borderRadius: 8,
-                      background: 'var(--admin-muted-bg, rgba(0,0,0,0.06))',
-                      fontSize: 13,
-                      lineHeight: 1.5,
-                      maxWidth: '100%',
-                      wordBreak: 'break-word',
-                    }}
-                  >
-                    <div style={{ marginBottom: 6, opacity: 0.85 }}>
-                      <strong>LLM HTTP 网关</strong>
-                      {llmGatewayTestResult.path ? ` ${llmGatewayTestResult.path}` : ' /api/llm/v1/chat/completions'}
-                      {llmGatewayTestResult.via ? `（${llmGatewayTestResult.via}）` : ''}
-                      {llmGatewayTestResult.http_status != null
-                        ? ` · HTTP ${llmGatewayTestResult.http_status}`
-                        : ''}
-                    </div>
-                    {llmGatewayTestResult.ok ? (
-                      <>
-                        <div>
-                          <strong>请求 model</strong>：{llmGatewayTestResult.model_sent || '—'}
-                        </div>
-                        <div style={{ marginTop: 6 }}>
-                          <strong>回复</strong>：{llmGatewayTestResult.reply ?? '—'}
-                        </div>
-                      </>
-                    ) : (
-                      <>
-                        <div style={{ color: '#c62828' }}>
-                          <strong>失败</strong>
-                          {llmGatewayTestResult.model_sent ? `（${llmGatewayTestResult.model_sent}）` : ''}
-                        </div>
-                        <div style={{ marginTop: 6 }}>
-                          {typeof llmGatewayTestResult.error === 'object'
-                            ? JSON.stringify(llmGatewayTestResult.error, null, 2)
-                            : String(llmGatewayTestResult.error || '未知错误')}
-                        </div>
-                      </>
-                    )}
-                  </div>
-                ) : null}
-                {litellmTestResult ? (
-                  <div
-                    className="admin-litellm-test-result"
-                    style={{
-                      padding: '10px 12px',
-                      borderRadius: 8,
-                      background: 'var(--admin-muted-bg, rgba(0,0,0,0.06))',
-                      fontSize: 13,
-                      lineHeight: 1.5,
-                      maxWidth: '100%',
-                      wordBreak: 'break-word',
-                    }}
-                  >
-                    <div style={{ marginBottom: 6, opacity: 0.85 }}>
-                      <strong>LiteLLM</strong>
-                      {litellmTestResult.via ? `（${litellmTestResult.via}）` : ''}
-                    </div>
-                    {litellmTestResult.ok ? (
-                      <>
-                        <div>
-                          <strong>逻辑模型</strong>：{litellmTestResult.logical_model_id || '—'}
-                        </div>
-                        <div style={{ marginTop: 4 }}>
-                          <strong>litellm model</strong>：{litellmTestResult.litellm_model || '—'}
-                        </div>
-                        {litellmTestResult.litellm_kwargs_preview &&
-                        Object.keys(litellmTestResult.litellm_kwargs_preview).length > 0 ? (
-                          <div style={{ marginTop: 6, opacity: 0.9, fontSize: 12 }}>
-                            <strong>kwargs（无 api_key）</strong>：
-                            <pre style={{ margin: '6px 0 0', whiteSpace: 'pre-wrap' }}>
-                              {JSON.stringify(litellmTestResult.litellm_kwargs_preview, null, 2)}
-                            </pre>
-                          </div>
-                        ) : null}
-                        <div style={{ marginTop: 6 }}>
-                          <strong>回复</strong>：{litellmTestResult.reply ?? '—'}
-                        </div>
-                      </>
-                    ) : (
-                      <>
-                        <div style={{ color: '#c62828' }}>
-                          <strong>失败</strong>
-                          {litellmTestResult.logical_model_id
-                            ? `（${litellmTestResult.logical_model_id}）`
-                            : ''}
-                        </div>
-                        <div style={{ marginTop: 6 }}>
-                          {typeof litellmTestResult.error === 'object'
-                            ? JSON.stringify(litellmTestResult.error, null, 2)
-                            : String(litellmTestResult.error || '未知错误')}
-                        </div>
-                        {litellmTestResult.litellm_model ? (
-                          <div style={{ marginTop: 6, fontSize: 12, opacity: 0.9 }}>
-                            litellm model：{litellmTestResult.litellm_model}
-                          </div>
-                        ) : null}
-                        {litellmTestResult.litellm_kwargs_preview &&
-                        Object.keys(litellmTestResult.litellm_kwargs_preview).length > 0 ? (
-                          <pre style={{ marginTop: 6, fontSize: 12, whiteSpace: 'pre-wrap' }}>
-                            {JSON.stringify(litellmTestResult.litellm_kwargs_preview, null, 2)}
-                          </pre>
-                        ) : null}
-                      </>
-                    )}
-                  </div>
-                ) : null}
-              </div>
+              <p className="admin-rn-filter-hint">
+                {resourceNodesSubTab === 'list'
+                  ? '下方为在线节点与模型列表；连通性诊断请切换到「管线诊断」。'
+                  : '模型与节点（多节点时）选择在下方；全部节点列表请切换到「全部资源节点」。'}
+              </p>
             ) : (!filterExpanded && !filters[activeTab].column && !filters[activeTab].value) ? (
               <button
                 onClick={toggleFilter}
@@ -1859,59 +1789,383 @@ export default function Admin() {
         ) : (
           <div className="admin-content-body">
             {activeTab === 'resourceNodes' && (
-              <div className="admin-table-panel admin-table-panel--compact">
+              <div className="admin-resource-nodes-workspace">
                 {resourceNodesError ? (
-                  <div className="admin-resource-nodes-error" style={{ marginBottom: 12, color: '#c62828' }}>
+                  <div className="admin-resource-nodes-error admin-rn-banner admin-rn-banner--error">
                     {resourceNodesError}
                   </div>
                 ) : null}
-                <div className="admin-table-panel-scroll flex-table-container--compact">
-                  <div className="flex-table">
-                    <div className="flex-table-header">
-                      <div
-                        className="flex-table-cell flex-table-header-cell"
-                        style={{ width: 56, minWidth: 56 }}
+
+                <nav className="admin-rn-subtabs" role="tablist" aria-label="资源节点视图">
+                  <button
+                    type="button"
+                    role="tab"
+                    className={`admin-rn-subtab ${resourceNodesSubTab === 'list' ? 'admin-rn-subtab--active' : ''}`}
+                    aria-selected={resourceNodesSubTab === 'list'}
+                    onClick={() => setResourceNodesSubTab('list')}
+                  >
+                    全部资源节点
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    className={`admin-rn-subtab ${resourceNodesSubTab === 'pipeline' ? 'admin-rn-subtab--active' : ''}`}
+                    aria-selected={resourceNodesSubTab === 'pipeline'}
+                    onClick={() => setResourceNodesSubTab('pipeline')}
+                  >
+                    管线诊断
+                  </button>
+                </nav>
+
+                {resourceNodesSubTab === 'list' ? (
+                  <>
+                    <header className="admin-rn-hero admin-rn-hero--compact">
+                      <h2 className="admin-rn-title">在线 Resource Node</h2>
+                      <p className="admin-rn-lead">
+                        已连接节点及其上报的 Ollama 模型。点击模型将切换到「管线诊断」并带上对应 node_id（多节点持有同一 tag 时便于指定测哪一台）。
+                      </p>
+                    </header>
+                    <div className="admin-rn-toolbar admin-rn-toolbar--list-only">
+                      <button
+                        type="button"
+                        className="admin-rn-btn admin-rn-btn--secondary"
+                        onClick={() => loadResourceNodes({ silent: true })}
+                        disabled={loading || resourceNodesRefreshing}
                       >
-                        #
-                      </div>
-                      <div
-                        className="flex-table-cell flex-table-header-cell"
-                        style={{ width: 240, minWidth: 140 }}
-                      >
-                        node_id
-                      </div>
-                      <div className="flex-table-cell flex-table-header-cell" style={{ minWidth: 200, flex: 1 }}>
-                        模型（REGISTER 上报）
-                      </div>
+                        {resourceNodesRefreshing ? '刷新中…' : '刷新在线节点'}
+                      </button>
                     </div>
-                    <div className="flex-table-body">
+                    <section className="admin-rn-nodes-section" aria-labelledby="admin-rn-nodes-heading">
+                      <h3 id="admin-rn-nodes-heading" className="admin-rn-section-title">
+                        在线节点概览
+                      </h3>
                       {resourceNodes.length === 0 ? (
-                        <div className="flex-table-row empty-row">
-                          <div className="flex-table-cell empty-cell" style={{ width: '100%' }}>
-                            暂无在线节点（请确认 Electron Resource Node 已连上 WebSocket 并完成 REGISTER）
-                          </div>
-                        </div>
+                        <p className="admin-rn-empty-nodes">
+                          暂无在线节点。请确认 Electron Resource Node 已连接 WebSocket 并完成 REGISTER。
+                        </p>
                       ) : (
-                        resourceNodes.map((row) => (
-                          <div key={`${row.node_id}-${row.index}`} className="flex-table-row">
-                            <div className="flex-table-cell" style={{ width: 56 }}>
-                              {row.index}
-                            </div>
-                            <div
-                              className="flex-table-cell"
-                              style={{ width: 240, wordBreak: 'break-all' }}
-                            >
-                              {row.node_id}
-                            </div>
-                            <div className="flex-table-cell" style={{ flex: 1, wordBreak: 'break-word' }}>
-                              {(row.models || []).length ? (row.models || []).join(', ') : '—'}
-                            </div>
+                        <ul className="admin-rn-node-cards">
+                          {resourceNodes.map((row) => (
+                            <li key={`${row.node_id}-${row.index}`} className="admin-rn-node-card">
+                              <div className="admin-rn-node-card-top">
+                                <span className="admin-rn-node-card-id">{row.node_id || 'unknown'}</span>
+                                <span className="admin-rn-node-card-idx">#{row.index}</span>
+                              </div>
+                              <div className="admin-rn-node-card-models">
+                                {(row.models || []).length ? (
+                                  (row.models || []).map((m, mi) => (
+                                    <button
+                                      key={`${row.node_id}-${row.index}-${mi}`}
+                                      type="button"
+                                      className="admin-rn-model-chip"
+                                      onClick={() => {
+                                        const tag = String(m).trim();
+                                        if (!tag) return;
+                                        setResourceNodesSubTab('pipeline');
+                                        setResourceNodeTestSelectedModel(tag);
+                                        setResourceNodeTestSelectedNodeId(String(row.node_id || '').trim());
+                                      }}
+                                      disabled={!String(m).trim()}
+                                      title="打开管线诊断并选中该节点上的模型"
+                                    >
+                                      {m}
+                                    </button>
+                                  ))
+                                ) : (
+                                  <span className="admin-rn-node-card-empty">未上报模型</span>
+                                )}
+                              </div>
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </section>
+                  </>
+                ) : (
+                  <>
+                    <header className="admin-rn-hero">
+                      <h2 className="admin-rn-title">Resource Node 管线诊断</h2>
+                      <p className="admin-rn-lead">
+                        选定<strong>一个 Ollama 模型 tag</strong>（与节点 REGISTER 上报一致），按同一名字跑通三级：
+                        <span className="admin-rn-lead-mono"> WebSocket 隧道直连</span> →
+                        <span className="admin-rn-lead-mono"> /api/llm/v1</span> 网关 →
+                        <span className="admin-rn-lead-mono"> litellm.acompletion</span>
+                        （主对话入口，流式、无 tools）。便于定位卡在哪一层。
+                      </p>
+                    </header>
+
+                    <div className="admin-rn-toolbar">
+                      <label className="admin-rn-model-field">
+                        <span className="admin-rn-model-label">测试模型（Ollama tag）</span>
+                        <select
+                          className="admin-rn-model-select"
+                          value={resourceNodeTestSelectedModel}
+                          onChange={(e) => setResourceNodeTestSelectedModel(e.target.value)}
+                          disabled={!resourceNodeModelOptions.length || loading || resourceNodesRefreshing}
+                        >
+                          {!resourceNodeModelOptions.length ? (
+                            <option value="">暂无上报模型</option>
+                          ) : null}
+                          {resourceNodeModelOptions.map((o) => (
+                            <option key={o.value} value={o.value}>
+                              {o.value}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      {(selectedResourceModelMeta?.nodeIds?.length || 0) > 1 ? (
+                        <label className="admin-rn-model-field">
+                          <span className="admin-rn-model-label">①② 指定节点（node_id）</span>
+                          <select
+                            className="admin-rn-model-select"
+                            value={resourceNodeTestSelectedNodeId}
+                            onChange={(e) => setResourceNodeTestSelectedNodeId(e.target.value)}
+                            disabled={!resourceNodeModelOptions.length || loading || resourceNodesRefreshing}
+                          >
+                            {(selectedResourceModelMeta?.nodeIds || []).map((nid) => (
+                              <option key={nid} value={nid}>
+                                {nid}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                      ) : selectedResourceModelMeta ? (
+                        <span className="admin-rn-node-hint" title="①② 将自动路由到持有该 tag 的节点">
+                          ①② 路由节点：{selectedResourceModelMeta.nodeLabel}
+                        </span>
+                      ) : null}
+                      <p className="admin-rn-litellm-note">
+                        ③ LiteLLM 仅按 logical 模型（flops/&lt;tag&gt;）路由，<strong>不区分</strong>资源节点，无需选择 node。
+                      </p>
+                      <button
+                        type="button"
+                        className="admin-rn-btn admin-rn-btn--secondary"
+                        onClick={() => loadResourceNodes({ silent: true })}
+                        disabled={loading || resourceNodesRefreshing}
+                      >
+                        {resourceNodesRefreshing ? '刷新中…' : '刷新在线节点'}
+                      </button>
+                    </div>
+
+                    <div className="admin-rn-pipeline" role="list">
+                  <div className="admin-rn-step" role="listitem">
+                    <div className="admin-rn-step-badge">1</div>
+                    <div className="admin-rn-step-main">
+                      <div className="admin-rn-step-title">WS → 节点 → Ollama</div>
+                      <p className="admin-rn-step-desc">经 PROXY 发 POST /v1/chat/completions（流式 SSE 聚合）</p>
+                      <button
+                        type="button"
+                        className="admin-rn-btn admin-rn-btn--ghost"
+                        onClick={() => runResourceNodeTestChat()}
+                        disabled={
+                          !resourceNodeTestSelectedModel.trim() ||
+                          pipelineRunAllLoading ||
+                          resourceNodeTestLoading
+                        }
+                      >
+                        {resourceNodeTestLoading ? '测试中…' : '仅测本层'}
+                      </button>
+                    </div>
+                  </div>
+                  <div className="admin-rn-pipeline-connector" aria-hidden="true" />
+                  <div className="admin-rn-step" role="listitem">
+                    <div className="admin-rn-step-badge">2</div>
+                    <div className="admin-rn-step-main">
+                      <div className="admin-rn-step-title">HTTP 网关</div>
+                      <p className="admin-rn-step-desc">进程内 POST /api/llm/v1/chat/completions（与 LiteLLM 调用的 URL 一致）</p>
+                      <button
+                        type="button"
+                        className="admin-rn-btn admin-rn-btn--ghost"
+                        onClick={() => runLlmGatewayTestChat()}
+                        disabled={
+                          !resourceNodeTestSelectedModel.trim() ||
+                          pipelineRunAllLoading ||
+                          llmGatewayTestLoading
+                        }
+                      >
+                        {llmGatewayTestLoading ? '测试中…' : '仅测本层'}
+                      </button>
+                    </div>
+                  </div>
+                  <div className="admin-rn-pipeline-connector" aria-hidden="true" />
+                  <div className="admin-rn-step" role="listitem">
+                    <div className="admin-rn-step-badge">3</div>
+                    <div className="admin-rn-step-main">
+                      <div className="admin-rn-step-title">LiteLLM</div>
+                      <p className="admin-rn-step-desc">logical_model_id = flops/&lt;tag&gt;，与 chat 主路径相同供应商路由</p>
+                      <button
+                        type="button"
+                        className="admin-rn-btn admin-rn-btn--ghost"
+                        onClick={() => runLitellmTestChat()}
+                        disabled={
+                          !resourceNodeTestSelectedModel.trim() ||
+                          pipelineRunAllLoading ||
+                          litellmTestLoading
+                        }
+                      >
+                        {litellmTestLoading ? '测试中…' : '仅测本层'}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="admin-rn-run-all-wrap">
+                  <button
+                    type="button"
+                    className="admin-rn-btn admin-rn-btn--primary"
+                    onClick={() => runResourcePipelineAll()}
+                    disabled={!resourceNodeTestSelectedModel.trim() || pipelineRunAllLoading}
+                  >
+                    {pipelineRunAllLoading ? '顺序跑通中…' : '一键顺序跑通 1 → 2 → 3'}
+                  </button>
+                </div>
+
+                <div className="admin-rn-results-grid">
+                  <div className="admin-rn-result-card">
+                    <div className="admin-rn-result-card-head">
+                      <span className="admin-rn-result-card-title">① 隧道直连</span>
+                      {resourceNodeTestResult ? (
+                        resourceNodeTestResult.ok ? (
+                          <Check className="admin-rn-result-icon admin-rn-result-icon--ok" aria-label="成功" />
+                        ) : (
+                          <X className="admin-rn-result-icon admin-rn-result-icon--fail" aria-label="失败" />
+                        )
+                      ) : null}
+                    </div>
+                    <div className="admin-rn-result-card-body">
+                      {!resourceNodeTestResult ? (
+                        <span className="admin-rn-result-placeholder">尚未测试</span>
+                      ) : resourceNodeTestResult.ok ? (
+                        <>
+                          <div>
+                            <strong>模型</strong>：{resourceNodeTestResult.model || '—'}
                           </div>
-                        ))
+                          {resourceNodeTestResult.node_id ? (
+                            <div className="admin-rn-result-meta">
+                              <strong>node_id</strong>：{resourceNodeTestResult.node_id}
+                            </div>
+                          ) : null}
+                          {resourceNodeTestResult.stream ? (
+                            <div className="admin-rn-result-meta">流式</div>
+                          ) : null}
+                          <div className="admin-rn-result-reply">
+                            <strong>回复</strong>：{resourceNodeTestResult.reply ?? '—'}
+                          </div>
+                          {resourceNodeTestResult.thinking ? (
+                            <div className="admin-rn-result-thinking">
+                              <strong>thinking</strong>
+                              <span className="admin-rn-result-thinking-text">{resourceNodeTestResult.thinking}</span>
+                            </div>
+                          ) : null}
+                        </>
+                      ) : (
+                        <div className="admin-rn-result-error">
+                          {typeof resourceNodeTestResult.error === 'object'
+                            ? JSON.stringify(resourceNodeTestResult.error, null, 2)
+                            : String(resourceNodeTestResult.error || '未知错误')}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="admin-rn-result-card">
+                    <div className="admin-rn-result-card-head">
+                      <span className="admin-rn-result-card-title">② LLM 网关</span>
+                      {llmGatewayTestResult ? (
+                        llmGatewayTestResult.ok ? (
+                          <Check className="admin-rn-result-icon admin-rn-result-icon--ok" aria-label="成功" />
+                        ) : (
+                          <X className="admin-rn-result-icon admin-rn-result-icon--fail" aria-label="失败" />
+                        )
+                      ) : null}
+                    </div>
+                    <div className="admin-rn-result-card-body">
+                      {!llmGatewayTestResult ? (
+                        <span className="admin-rn-result-placeholder">尚未测试</span>
+                      ) : llmGatewayTestResult.ok ? (
+                        <>
+                          <div className="admin-rn-result-meta">
+                            {llmGatewayTestResult.model_sent || '—'}
+                            {llmGatewayTestResult.http_status != null
+                              ? ` · HTTP ${llmGatewayTestResult.http_status}`
+                              : ''}
+                          </div>
+                          {llmGatewayTestResult.node_id ? (
+                            <div className="admin-rn-result-meta">
+                              <strong>node_id</strong>：{llmGatewayTestResult.node_id}
+                            </div>
+                          ) : null}
+                          <div className="admin-rn-result-reply">
+                            <strong>回复</strong>：{llmGatewayTestResult.reply ?? '—'}
+                          </div>
+                          {llmGatewayTestResult.thinking ? (
+                            <div className="admin-rn-result-thinking">
+                              <strong>thinking</strong>
+                              <span className="admin-rn-result-thinking-text">{llmGatewayTestResult.thinking}</span>
+                            </div>
+                          ) : null}
+                        </>
+                      ) : (
+                        <div className="admin-rn-result-error">
+                          {typeof llmGatewayTestResult.error === 'object'
+                            ? JSON.stringify(llmGatewayTestResult.error, null, 2)
+                            : String(llmGatewayTestResult.error || '未知错误')}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="admin-rn-result-card">
+                    <div className="admin-rn-result-card-head">
+                      <span className="admin-rn-result-card-title">③ LiteLLM</span>
+                      {litellmTestResult ? (
+                        litellmTestResult.ok ? (
+                          <Check className="admin-rn-result-icon admin-rn-result-icon--ok" aria-label="成功" />
+                        ) : (
+                          <X className="admin-rn-result-icon admin-rn-result-icon--fail" aria-label="失败" />
+                        )
+                      ) : null}
+                    </div>
+                    <div className="admin-rn-result-card-body">
+                      {!litellmTestResult ? (
+                        <span className="admin-rn-result-placeholder">尚未测试</span>
+                      ) : litellmTestResult.ok ? (
+                        <>
+                          <div className="admin-rn-result-meta">
+                            {litellmTestResult.logical_model_id || '—'}
+                            {litellmTestResult.litellm_model
+                              ? ` → ${litellmTestResult.litellm_model}`
+                              : ''}
+                          </div>
+                          {litellmTestResult.litellm_kwargs_preview &&
+                          Object.keys(litellmTestResult.litellm_kwargs_preview).length > 0 ? (
+                            <pre className="admin-rn-result-pre">
+                              {JSON.stringify(litellmTestResult.litellm_kwargs_preview, null, 2)}
+                            </pre>
+                          ) : null}
+                          <div className="admin-rn-result-reply">
+                            <strong>回复</strong>：{litellmTestResult.reply ?? '—'}
+                          </div>
+                          {litellmTestResult.thinking ? (
+                            <div className="admin-rn-result-thinking">
+                              <strong>thinking</strong>
+                              <span className="admin-rn-result-thinking-text">{litellmTestResult.thinking}</span>
+                            </div>
+                          ) : null}
+                        </>
+                      ) : (
+                        <div className="admin-rn-result-error">
+                          {typeof litellmTestResult.error === 'object'
+                            ? JSON.stringify(litellmTestResult.error, null, 2)
+                            : String(litellmTestResult.error || '未知错误')}
+                        </div>
                       )}
                     </div>
                   </div>
                 </div>
+
+                  </>
+                )}
               </div>
             )}
             {activeTab === 'users' && (

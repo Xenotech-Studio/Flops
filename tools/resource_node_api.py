@@ -27,6 +27,13 @@ router = APIRouter(tags=["resource-node-llm"])
 
 logger = logging.getLogger(__name__)
 
+# 与 server._setup_resource_node_llm_access_file_logging 中使用同一名字
+RESOURCE_NODE_LLM_ACCESS_LOGGER = "flops.resource_node_llm_access"
+_resource_llm_access = logging.getLogger(RESOURCE_NODE_LLM_ACCESS_LOGGER)
+
+# 管理端 / 内网诊断：在「多节点同名模型」时强制走指定 REGISTER 的 node_id（普通 LiteLLM 调用勿传）
+ROUTE_RESOURCE_NODE_ID_HEADER = "X-Flops-Route-Resource-Node-Id"
+
 
 def _gateway_key() -> str:
     return (os.getenv("FLOPS_RESOURCE_LLM_API_KEY") or "").strip()
@@ -61,6 +68,9 @@ def _sanitize_body_for_ollama_proxy(body: Any) -> Any:
 
     另：LiteLLM/OpenAI 新参数（max_completion_tokens、stream_options 等）Ollama 兼容层常不支持或行为不一，
     始终在转发前规范化/剥离，与是否保留 tools 无关。
+
+    Thinking 模型（Qwen3 等）在 Ollama API 上默认会先做 reasoning，再出正文；Flops 聊天侧未展示 thinking 时会表现为长时间无输出。
+    默认注入 ``think: false`` 与 ``reasoning_effort: "none"``（设 ``FLOPS_RESOURCE_LLM_DISABLE_THINKING=0`` 则不改写，交给 Ollama 默认）。
     """
     if not isinstance(body, dict):
         return body
@@ -103,12 +113,19 @@ def _sanitize_body_for_ollama_proxy(body: Any) -> Any:
     if raw in ("0", "false", "no", "off"):
         return out
     removed: List[str] = []
-    for k in ("tools", "tool_choice", "parallel_tool_calls", "reasoning_effort", "modalities", "audio"):
+    for k in ("tools", "tool_choice", "parallel_tool_calls", "modalities", "audio"):
         if k in out:
             removed.append(k)
             del out[k]
     if removed:
         logger.info("[resource-node-llm] Ollama 代理已剥离字段: %s（设 FLOPS_RESOURCE_LLM_STRIP_TOOLS=0 可保留）", removed)
+
+    # 关闭 thinking：默认开启，避免「只跑 reasoning、正文迟迟不出」；勿再从 body 里 strip reasoning_effort，以便用户显式传入
+    _d_raw = (os.getenv("FLOPS_RESOURCE_LLM_DISABLE_THINKING") or "1").strip().lower()
+    if _d_raw not in ("0", "false", "no", "off"):
+        out["think"] = False
+        out["reasoning_effort"] = "none"
+
     return out
 
 
@@ -188,12 +205,15 @@ async def llm_v1_chat_completions(request: Request) -> Any:
     want_stream = bool(body.get("stream"))
     forward_body = _sanitize_body_for_ollama_proxy(_normalize_ollama_chat_body(body))
     route_model = forward_body.get("model")
-    logger.info(
-        "[resource-node-llm] POST chat/completions stream=%s model=%s",
+    _client = request.client.host if request.client else "-"
+    _resource_llm_access.info(
+        "POST /api/llm/v1/chat/completions stream=%s model=%s client=%s",
         want_stream,
         route_model,
+        _client,
     )
     route_by = route_model if isinstance(route_model, str) and route_model.strip() else None
+    route_node = (request.headers.get(ROUTE_RESOURCE_NODE_ID_HEADER) or "").strip() or None
     timeout_sec = float(os.getenv("FLOPS_RESOURCE_NODE_PROXY_TIMEOUT_SEC", "300"))
 
     if want_stream:
@@ -206,6 +226,7 @@ async def llm_v1_chat_completions(request: Request) -> Any:
                 body=forward_body,
                 timeout_sec=timeout_sec,
                 route_by_ollama_model=route_by,
+                route_node_id=route_node,
             ):
                 yield chunk
 
@@ -226,11 +247,14 @@ async def llm_v1_chat_completions(request: Request) -> Any:
         body=forward_body,
         timeout_sec=timeout_sec,
         route_by_ollama_model=route_by,
+        route_node_id=route_node,
     )
 
     if raw.get("error") == "no_resource_node":
         raise HTTPException(status_code=503, detail=str(raw.get("message") or raw.get("error")))
     if raw.get("error") == "no_resource_node_for_model":
+        raise HTTPException(status_code=503, detail=str(raw.get("message") or raw.get("error")))
+    if raw.get("error") == "no_resource_node_for_model_and_node":
         raise HTTPException(status_code=503, detail=str(raw.get("message") or raw.get("error")))
     if raw.get("error") == "timeout":
         raise HTTPException(status_code=504, detail=str(raw.get("message") or raw.get("error")))
@@ -245,6 +269,8 @@ async def llm_v1_chat_completions(request: Request) -> Any:
 @router.get("/api/llm/v1/models")
 async def llm_v1_models(request: Request) -> Any:
     await _require_gateway_auth(request)
+    _client = request.client.host if request.client else "-"
+    _resource_llm_access.info("GET /api/llm/v1/models client=%s", _client)
     conns = resource_node_hub.list_connections()
     if not conns:
         raise HTTPException(status_code=503, detail="没有已连接的 Resource Node")
