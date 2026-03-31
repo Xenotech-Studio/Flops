@@ -1587,7 +1587,7 @@ def build_all_models_catalog_map() -> dict:
     out = dict(AVAILABLE_LITELLM_MODEL_MAP)
     for mid in get_flops_online_model_ids():
         short = mid[len("flops/") :] if mid.startswith("flops/") else mid
-        label = f"Ollama · {short}"
+        label = f"Flops · {short}"
         base_label = label
         n = 2
         while label in out:
