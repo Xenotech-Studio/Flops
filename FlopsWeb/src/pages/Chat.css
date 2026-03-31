@@ -601,15 +601,22 @@ textarea.composer-field:focus-visible {
   position: absolute;
   left: -10px;
   bottom: calc(100% + 6px);
+  box-sizing: border-box;
   min-width: 220px;
-  max-width: min(320px, calc(100vw - 2rem));
+  width: max-content;
+  max-width: min(720px, calc(100vw - 2rem));
   background: var(--color-bg);
   border: 1px solid var(--color-border-strong);
   border-radius: 10px;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.12);
   padding: 0;
   z-index: 30;
-  overflow: hidden;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
+.chat-composer-wrap .model-option-label {
+  min-width: max-content;
 }
 
 .chat-composer-wrap .model-option {
@@ -641,9 +648,14 @@ textarea.composer-field:focus-visible {
   gap: 8px;
 }
 
-.chat-composer-wrap .model-option-label {
-  flex: 1;
-  min-width: 0;
+.chat-composer-wrap .model-option.has-price .model-option-label {
+  flex: 0 0 auto;
+  min-width: max-content;
+  white-space: nowrap;
+}
+
+.chat-composer-wrap .model-option:not(.has-price) .model-option-label {
+  white-space: nowrap;
 }
 
 .chat-composer-wrap .model-option-price {
