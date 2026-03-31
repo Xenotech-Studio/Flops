@@ -1757,6 +1757,113 @@ def _get_user_allowlist_key(user_id: str) -> str:
     return f"user_model_allowlist:{user_id}"
 
 
+# 供应商 allowlist 单一配置：key 与 model_id 前缀（LiteLLM 路由首段）一致；label 供客户端展示（GET /api/models/config）
+_ALLOWLIST_PROVIDER_CATALOG_RAW = (
+    ("openrouter", "OpenRouter"),
+    ("minimax", "MiniMax"),
+    ("dashscope", "DashScope（Qwen 直连）"),
+    ("boundlessai", "BoundlessAI"),
+    ("flops", "Flops Resource Node"),
+    ("other", "其他"),
+)
+KNOWN_ALLOWLIST_PROVIDER_KEYS = tuple(p[0] for p in _ALLOWLIST_PROVIDER_CATALOG_RAW)
+PROVIDER_ALLOWLIST_CATALOG = [{"key": k, "label": lbl} for k, lbl in _ALLOWLIST_PROVIDER_CATALOG_RAW]
+_PROVIDER_ALLOWLIST_KEY_SET = frozenset(KNOWN_ALLOWLIST_PROVIDER_KEYS)
+_LEGACY_PROVIDER_ALLOWLIST_LABEL_TO_KEY = {lbl: k for k, lbl in _ALLOWLIST_PROVIDER_CATALOG_RAW}
+
+
+def _normalize_provider_allowlist_token(raw: object) -> str | None:
+    """将请求体或 Redis 中的单条供应商项转为 canonical key；无法识别则 None。"""
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    if s in _PROVIDER_ALLOWLIST_KEY_SET:
+        return s
+    low = s.lower()
+    if low in _PROVIDER_ALLOWLIST_KEY_SET:
+        return low
+    legacy = _LEGACY_PROVIDER_ALLOWLIST_LABEL_TO_KEY.get(s)
+    if legacy:
+        return legacy
+    return None
+
+
+def _get_allowlist_provider_key(model_id: str) -> str:
+    """从 model_id 推断供应商 key（与路由前缀一致），用于与用户 allowlist 求交。"""
+    if not model_id or not isinstance(model_id, str):
+        return "other"
+    mid = str(model_id).strip()
+    if mid.startswith("openrouter/"):
+        return "openrouter"
+    if mid.startswith("flops/"):
+        return "flops"
+    if mid.startswith("minimax/"):
+        return "minimax"
+    if mid.startswith("dashscope/"):
+        return "dashscope"
+    if mid.startswith("boundlessai/"):
+        return "boundlessai"
+    return "other"
+
+
+def _get_user_provider_allowlist_key(user_id: str) -> str:
+    return f"user_provider_allowlist:{user_id}"
+
+
+def get_user_provider_allowlist(user_id: str) -> list:
+    """供应商 allowlist（canonical key 列表）；Redis 未设置过则视为全部允许。"""
+    full = list(KNOWN_ALLOWLIST_PROVIDER_KEYS)
+    if not redis_client_user:
+        return full
+    rkey = _get_user_provider_allowlist_key(user_id)
+    if not redis_client_user.exists(rkey):
+        return full
+    raw = redis_client_user.get(rkey)
+    if not raw:
+        return full
+    try:
+        items = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
+    except Exception:
+        return full
+    if not isinstance(items, list) or len(items) == 0:
+        return full
+    seen: set = set()
+    for x in items:
+        k = _normalize_provider_allowlist_token(x)
+        if k:
+            seen.add(k)
+    if not seen:
+        return full
+    final = [k for k in KNOWN_ALLOWLIST_PROVIDER_KEYS if k in seen]
+    had_non_key_token = any(str(x).strip() not in _PROVIDER_ALLOWLIST_KEY_SET for x in items)
+    if had_non_key_token:
+        try:
+            redis_client_user.set(rkey, json.dumps(final).encode("utf-8"))
+        except Exception:
+            pass
+    return final
+
+
+def set_user_provider_allowlist(user_id: str, providers: list) -> list:
+    if not redis_client_user:
+        raise HTTPException(status_code=500, detail="Redis user client not ready")
+    seen: set = set()
+    for x in providers or []:
+        k = _normalize_provider_allowlist_token(x)
+        if k:
+            seen.add(k)
+    if not seen:
+        raise HTTPException(
+            status_code=400,
+            detail="provider allowlist must contain at least one known provider key "
+            "(e.g. openrouter, flops, other)",
+        )
+    ordered = [k for k in KNOWN_ALLOWLIST_PROVIDER_KEYS if k in seen]
+    rkey = _get_user_provider_allowlist_key(user_id)
+    redis_client_user.set(rkey, json.dumps(ordered).encode("utf-8"))
+    return ordered
+
+
 def get_user_allowlist(user_id: str) -> list:
     """返回当前用户的 allowlist（模型 ID 列表）。未设置过则使用 DEFAULT_MODEL_ALLOWLIST_IDS。"""
     default_ids = DEFAULT_MODEL_ALLOWLIST_IDS.copy()
@@ -1804,21 +1911,34 @@ def set_user_allowlist(user_id: str, model_ids: list) -> list:
 def _get_enabled_models_for_user(user_id: str) -> tuple:
     """
     返回 (enabled_map, enabled_list)。enabled_map 为 label->id，enabled_list 为 id 列表。
-    对 flops/*：仅当模型 id 在用户 allowlist 中且当前 Resource Node 在线并集中存在时才进入列表（交集）。
-    其它供应商：仍为 allowlist ∩ 静态 catalog。
+    可见条件（AND）：模型在用户 model allowlist 内；供应商在用户 provider allowlist 内；
+    flops/* 还须当前在线并集中存在。
+    若 strict 交集为空，则放宽「供应商 allowlist」再算一遍，最后仍为空则用原静态回退（避免无模型可选）。
     """
     catalog = build_all_models_catalog_map()
     allowlist_ids = get_user_allowlist(user_id)
     allowset = set(allowlist_ids)
     online_flops = set(get_flops_online_model_ids())
-    enabled_map: dict = {}
-    for label, mid in catalog.items():
-        if mid not in allowset:
-            continue
-        if str(mid).startswith("flops/"):
-            if mid not in online_flops:
+    provider_allow = frozenset(get_user_provider_allowlist(user_id))
+
+    def fill_enabled(require_provider_gate: bool) -> dict:
+        em: dict = {}
+        for label, mid in catalog.items():
+            if mid not in allowset:
                 continue
-        enabled_map[label] = mid
+            if require_provider_gate:
+                pkey = _get_allowlist_provider_key(mid)
+                if pkey not in provider_allow:
+                    continue
+            if str(mid).startswith("flops/"):
+                if mid not in online_flops:
+                    continue
+            em[label] = mid
+        return em
+
+    enabled_map = fill_enabled(True)
+    if not enabled_map:
+        enabled_map = fill_enabled(False)
 
     if not enabled_map:
         # 交集为空：回退到允许列表中第一个非 flops，否则全局默认（避免前端无任何可选项）
@@ -1863,16 +1983,19 @@ def _get_article_gen_model_for_user(user_id: str) -> str:
 
 
 def get_model_config_payload(user_id: str) -> dict:
-    """返回模型配置；available_models 为可切换模型（flops 为 allowlist∩在线并集）；all_models 含动态 flops。"""
+    """返回模型配置；available_models 为可切换模型（model allow ∩ provider allow ∩ flops 在线）。"""
     catalog = build_all_models_catalog_map()
     enabled_map, enabled_list = _get_enabled_models_for_user(user_id)
     allowlist_ids = get_user_allowlist(user_id)
+    provider_allowlist = get_user_provider_allowlist(user_id)
     selected = get_user_selected_model(user_id)
     selected_label = _label_for_model_id_in_catalog(selected, catalog)
     return {
         "available_models": enabled_map,
         "all_models": catalog,
         "allowlist_ids": allowlist_ids,
+        "allowlist_provider_keys": provider_allowlist,
+        "allowlist_provider_catalog": PROVIDER_ALLOWLIST_CATALOG,
         "flops_online_model_ids": get_flops_online_model_ids(),
         "model_price_reference": MODEL_PRICE_REFERENCE,
         "selected_model": selected,
@@ -1889,7 +2012,10 @@ def set_user_selected_model(user_id: str, model_name: str) -> str:
     if model not in enabled_list:
         raise HTTPException(
             status_code=400,
-            detail=f"model '{model}' is not in your current switcher list (allowlist ∩ online for flops)",
+            detail=(
+                f"model '{model}' is not in your current switcher list "
+                "(model allowlist ∩ provider allowlist ∩ online for flops)"
+            ),
         )
     if not redis_client_user:
         raise HTTPException(status_code=500, detail="Redis user client not ready")
@@ -4486,6 +4612,18 @@ async def set_model_allowlist(request: dict, user_id: str = Depends(get_current_
     ids = set_user_allowlist(user_id, model_ids)
     payload = get_model_config_payload(user_id)
     payload["message"] = f"Allowlist updated ({len(ids)} models)"
+    return payload
+
+
+@app.post("/api/models/provider_allowlist")
+async def set_provider_allowlist(request: dict, user_id: str = Depends(get_current_user_id)):
+    """设置当前用户的供应商 allowlist。body: {"providers": ["openrouter", "flops", ...]}（model_id 前缀段）；兼容旧版人读标签。"""
+    providers = request.get("providers")
+    if not isinstance(providers, list):
+        raise HTTPException(status_code=400, detail="providers must be a list of provider keys")
+    saved = set_user_provider_allowlist(user_id, providers)
+    payload = get_model_config_payload(user_id)
+    payload["message"] = f"Provider allowlist updated ({len(saved)} providers)"
     return payload
 
 

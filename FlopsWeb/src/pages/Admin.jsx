@@ -2481,7 +2481,7 @@ export default function Admin() {
                   tar.gz 再上传）。发布后用户可在设置页复制{' '}
                   <code>curl … | bash</code> 安装指令。仅 <code>.tar.gz</code> 支持在线安装脚本；<code>.zip</code>{' '}
                   请用户手动解压。每次上传提交整份 <code>python_cli/changelog.json</code> 与整份 Core changelog；点击**文档图标**弹窗查看**该 CLI 版本**的说明摘要。
-                  已发布行点<strong>复制</strong>列可将完整命令写入剪贴板（悬停按钮可看全文；<code>tar.gz</code> 为安装脚本；<code>zip</code> 为下载命令）。
+                  已发布行在<strong>安装命令</strong>列点复制可将完整命令写入剪贴板（悬停按钮可看全文；<code>tar.gz</code> 为安装脚本；<code>zip</code> 为下载命令）。
                 </p>
                 <div className="flex-table-container">
                   <div className="flex-table admin-desktop-releases-table admin-android-releases-table">
@@ -2494,7 +2494,7 @@ export default function Admin() {
                       <div className="flex-table-cell flex-table-header-cell admin-android-col-size">大小</div>
                       <div className="flex-table-cell flex-table-header-cell admin-desktop-col-date">上传时间</div>
                       <div className="flex-table-cell flex-table-header-cell admin-desktop-col-changelog">说明</div>
-                      <div className="flex-table-cell flex-table-header-cell admin-cli-col-install-cmd">复制</div>
+                      <div className="flex-table-cell flex-table-header-cell admin-cli-col-install-cmd">安装命令</div>
                       <div className="flex-table-cell flex-table-header-cell admin-desktop-col-platform">状态 / 操作</div>
                     </div>
                     <div className="flex-table-body">
