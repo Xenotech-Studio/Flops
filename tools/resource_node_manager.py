@@ -79,22 +79,43 @@ class ResourceNodeHub:
     async def pick_connection(self) -> Optional[ResourceNodeConnection]:
         return self.first_connection()
 
-    def pick_connection_for_ollama_model(self, model: Optional[str]) -> Optional[ResourceNodeConnection]:
+    def pick_connection_for_ollama_model(
+        self, model: Optional[str], node_id: Optional[str] = None
+    ) -> Optional[ResourceNodeConnection]:
         """
         按 Ollama 模型名选择节点：在任一 conn.models 的规范名与 target 一致时返回该连接。
         model 为空时返回第一个连接（与旧行为一致）。
+        若传入 node_id（非空），则必须在**该** REGISTER 连接上也能匹配 model，否则返回 None。
         """
         target = canonical_ollama_model_name(model)
+        want_node = (node_id or "").strip()
         with self._conn_lock:
             conns = list(self._connections)
         if not conns:
             return None
+
+        def _conn_has_model(c: ResourceNodeConnection) -> bool:
+            if not target:
+                return True
+            for raw in c.models or []:
+                if canonical_ollama_model_name(raw) == target:
+                    return True
+            return False
+
+        if want_node:
+            for c in conns:
+                nid = (c.node_id or "").strip() or "unknown"
+                if nid != want_node:
+                    continue
+                if _conn_has_model(c):
+                    return c
+            return None
+
         if not target:
             return conns[0]
         for c in conns:
-            for raw in c.models or []:
-                if canonical_ollama_model_name(raw) == target:
-                    return c
+            if _conn_has_model(c):
+                return c
         return None
 
     def snapshot_connected_nodes(self) -> List[Dict[str, Any]]:
@@ -225,12 +246,26 @@ async def proxy_http_via_connection(
         resource_node_hub.abandon_pending(req_id)
 
 
-def _pick_conn_for_proxy(route_by_ollama_model: Optional[str]) -> tuple[Optional[ResourceNodeConnection], Optional[Dict[str, Any]]]:
+def _pick_conn_for_proxy(
+    route_by_ollama_model: Optional[str],
+    route_node_id: Optional[str] = None,
+) -> tuple[Optional[ResourceNodeConnection], Optional[Dict[str, Any]]]:
+    want_node = (route_node_id or "").strip()
     if route_by_ollama_model and str(route_by_ollama_model).strip():
-        conn = resource_node_hub.pick_connection_for_ollama_model(route_by_ollama_model)
+        conn = resource_node_hub.pick_connection_for_ollama_model(route_by_ollama_model, want_node or None)
         if conn is None:
             if not resource_node_hub.list_connections():
                 return None, {"error": "no_resource_node", "message": "没有已连接的 Resource Node"}
+            if want_node:
+                return None, {
+                    "error": "no_resource_node_for_model_and_node",
+                    "message": (
+                        f"未找到 node_id={want_node} 且持有该模型的 Resource Node；"
+                        "请确认该节点已连接并上报此模型 tag"
+                    ),
+                    "model": canonical_ollama_model_name(route_by_ollama_model) or route_by_ollama_model,
+                    "node_id": want_node,
+                }
             return None, {
                 "error": "no_resource_node_for_model",
                 "message": "没有持有该模型的 Resource Node（请确认节点已上报 /api/tags 中的同名模型）",
@@ -251,8 +286,9 @@ async def proxy_http_via_resource_node(
     body: Any,
     timeout_sec: float = 300.0,
     route_by_ollama_model: Optional[str] = None,
+    route_node_id: Optional[str] = None,
 ) -> Dict[str, Any]:
-    conn, err = _pick_conn_for_proxy(route_by_ollama_model)
+    conn, err = _pick_conn_for_proxy(route_by_ollama_model, route_node_id)
     if err is not None:
         return err
     assert conn is not None
@@ -274,16 +310,21 @@ async def iter_chat_completion_sse_via_resource_node(
     body: Any,
     timeout_sec: float,
     route_by_ollama_model: Optional[str],
+    route_node_id: Optional[str] = None,
 ) -> AsyncIterator[bytes]:
     """
     向 Resource Node 发流式 PROXY_REQUEST（payload.stream=true），将节点上送的 SSE 字节原样迭代给调用方。
     须在 FastAPI 收到首个 yield 前通过首包判断错误（以便返回非 200）。
     """
-    conn, err = _pick_conn_for_proxy(route_by_ollama_model)
+    conn, err = _pick_conn_for_proxy(route_by_ollama_model, route_node_id)
     if err is not None:
         from fastapi import HTTPException
 
-        code = 503 if err.get("error") in ("no_resource_node", "no_resource_node_for_model") else 502
+        code = 503 if err.get("error") in (
+            "no_resource_node",
+            "no_resource_node_for_model",
+            "no_resource_node_for_model_and_node",
+        ) else 502
         raise HTTPException(status_code=code, detail=str(err.get("message") or err.get("error")))
     assert conn is not None
 
