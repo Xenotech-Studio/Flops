@@ -34,7 +34,7 @@ DOMAIN_INFO = {
     },
     "/tools/search_engine": {
         "name": "搜索引擎与读页面工具包",
-        "description": "多查询并行搜索得链接列表，并对选中链接抓取、理解页面正文。先搜后读、按需带阅读重点。",
+        "description": "多查询并行搜索得链接列表，并对选中链接抓取、理解页面正文。先搜后读、按需带阅读重点。抓取可能因站点防护等失败，不等于链接或内容虚假；能搜到通常说明来源可被索引。",
     },
     "/tools/flowdoc": {
         "name": "FlowDoc 文档工具包",
@@ -65,7 +65,8 @@ PACKAGE_SYSTEM_PROMPTS = {
 - 搜索引擎：参数名必须为 **search_mode**（不要用 search_engine）；选 Google 时值必须为 **google_serp_api**（不要写 google）。(1) tencent-api 默认；(2) google_serp_api 为 Google，质量最佳，需 SERPAPI_API_KEY；(3) bing_serp_api / ddg_serp_api 为备选。
 - **按话题选择搜索引擎**：与开发、技术、学术、关键实时信息相关的话题，用 search_mode=google_serp_api；其他日常、非紧要话题用默认 tencent-api。若先用 tencent-api 搜到结果很少或明显不相关，应再试一次 search_mode=google_serp_api。
 - read_pages：**生成调用参数时先写 goal（阅读目标），再写 items（URL 列表）**，与工具 schema 字段顺序一致。返回 readings 以 URL 为键（见工具说明）。每页 .links 可再作为 items 延伸阅读。
-- 当用户问外部事实、产品能力、当前信息等时，先 search_engine 得链接（多角度时传多条 queries），再对选中链接用 read_pages 取正文；事实性结论必须基于 read_pages 的产出并注明来源，不得仅凭搜索结果中的 title/desc 作答。
+- **read_pages 失败 ≠ 页面虚假**：抓取可能因反爬、人机验证、登录墙、地域/网络限制、超时、动态渲染或正文抽取失败等**工具侧原因**而返回 error 或无法得到有效正文。此时**不得**据此推断该链接是假新闻、杜撰或搜索结果不可信。search_engine 能返回的链接通常表示该页可被索引、**真实存在**，只是当前环境下本服务未必能读到正文；应向用户说明「未能抓取到正文、无法在此核实细节」，可保留「搜索显示该主题存在公开来源」等表述，避免把技术失败误判为内容不实。
+- 当用户问外部事实、产品能力、当前信息等时，先 search_engine 得链接（多角度时传多条 queries），再对选中链接用 read_pages 取正文；**能成功读到时**，事实性结论须基于 read_pages 的产出并注明来源，不得仅凭搜索结果中的 title/desc 作答。若 read_pages 失败，勿编造正文；说明无法读取并区分「未验证」与「已证伪」。
 - 永远不可以只调用 search_engine 就结束；搜到链接后必须做后续操作（如用 read_pages 读选中页），再基于阅读结果回答。""",
     "/tools/flowdoc": """## FlowDoc 文档工具包（已打开）— 文档像「录音」一样写
 - get_doc_tree：获取文档树，规划新文档放在哪个文件夹（parent_id）与标题。

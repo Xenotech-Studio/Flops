@@ -588,7 +588,7 @@ def init_tool_registry():
             "type": "function",
             "function": {
                 "name": "read_pages",
-                "description": "读取网页内容：对每个 URL 抓取并概括。**输出参数 JSON 时请按字段顺序：先 goal（阅读目标），再 items（URL 列表）**，便于流式展示。与 search_engine 区别：本工具取回页面正文。goal 说明要重点查找什么；不传则概括该页要点。返回 readings 为对象：键为 URL（同一批重复 URL 时为 url::__下标），值为该页结果；无 URL 的项键为 __no_url__:下标。每页含 .links（与目标相关的 [{title, url, desc}]），可继续作为 items 调用 read_pages。",
+                "description": "读取网页内容：对每个 URL 抓取并概括。**输出参数 JSON 时请按字段顺序：先 goal（阅读目标），再 items（URL 列表）**，便于流式展示。与 search_engine 区别：本工具取回页面正文。goal 说明要重点查找什么；不传则概括该页要点。返回 readings 为对象：键为 URL（同一批重复 URL 时为 url::__下标），值为该页结果；无 URL 的项键为 __no_url__:下标。每页含 .links（与目标相关的 [{title, url, desc}]），可继续作为 items 调用 read_pages。若某条含 error 或无法得到有效正文，常见原因为反爬、验证墙、超时等工具侧限制，**不代表该 URL 虚假**；搜索引擎已返回的链接通常仍表示页面存在，勿将抓取失败当作「假新闻」依据。",
                 "parameters": {
                     "type": "object",
                     "properties": {
