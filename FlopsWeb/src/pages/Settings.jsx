@@ -1,6 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
+import { ChevronDown, ChevronRight } from 'lucide-react';
 import { SETTINGS_AGENT_MEMORY_HASH, settingsSectionHref } from '../constants/settingsNavigation.js';
+import { FLOPS_MODELS_CONFIG_REFRESH_EVENT } from '../constants.js';
+import {
+  groupModelsByProvider,
+  getAllowlistProviderKeyFromModelId,
+  providerKeyLabel,
+} from '../utils/models.js';
 import { useAuthContext } from '../userSystem/app/index.js';
 import { useDisplaySettings } from '../context/DisplaySettingsContext.jsx';
 import AccountMenu from '../components/AccountMenu';
@@ -19,6 +26,9 @@ import './Settings.css';
 const API_USAGE = '/api/user/usage-summary';
 const API_AGENT_IDS = '/api/agentf/agent-ids';
 const API_AGENT_PROFILE = '/api/agent/profile';
+const API_MODELS_CONFIG = '/api/models/config';
+const API_MODELS_ALLOWLIST = '/api/models/allowlist';
+const API_MODELS_PROVIDER_ALLOWLIST = '/api/models/provider_allowlist';
 const AGENT_NAME_MAX = 64;
 const AUTO_SAVE_PROFILE_MS = 450;
 
@@ -56,6 +66,56 @@ function normalizeComparableText(v) {
   return String(v ?? '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
 }
 
+/** 顺序与合法 key 以服务端 `allowlist_provider_catalog` 为准 */
+function normalizeAllowlistProviderKeys(arr, catalog) {
+  const orderKeys = Array.isArray(catalog) ? catalog.map((e) => e && e.key).filter(Boolean) : [];
+  const labelToKey = Object.fromEntries(
+    (Array.isArray(catalog) ? catalog : [])
+      .filter((e) => e && e.label)
+      .map((e) => [String(e.label), e.key]),
+  );
+  const keySet = new Set(orderKeys);
+  const seen = new Set();
+  for (const x of Array.isArray(arr) ? arr : []) {
+    const s = String(x).trim();
+    if (!s) continue;
+    let k = null;
+    if (keySet.size) {
+      if (keySet.has(s)) k = s;
+      else if (keySet.has(s.toLowerCase())) k = s.toLowerCase();
+      else k = labelToKey[s] || null;
+    } else {
+      k = s;
+    }
+    if (k && (!keySet.size || keySet.has(k)) && !seen.has(k)) seen.add(k);
+  }
+  if (seen.size === 0) {
+    return orderKeys.length ? orderKeys.slice() : [];
+  }
+  return orderKeys.length ? orderKeys.filter((k) => seen.has(k)) : Array.from(seen);
+}
+
+function providerKeysFromConfigResponse(res) {
+  const cat = res?.allowlist_provider_catalog;
+  const raw = Array.isArray(res?.allowlist_provider_keys)
+    ? res.allowlist_provider_keys
+    : Array.isArray(res?.allowlist_provider_labels)
+      ? res.allowlist_provider_labels
+      : null;
+  if (raw == null) {
+    return normalizeAllowlistProviderKeys([], cat);
+  }
+  return normalizeAllowlistProviderKeys(raw, cat);
+}
+
+function notifyModelsConfigChanged() {
+  try {
+    window.dispatchEvent(new CustomEvent(FLOPS_MODELS_CONFIG_REFRESH_EVENT));
+  } catch {
+    /* ignore */
+  }
+}
+
 function lastNDatesLocal(n) {
   const out = [];
   for (let i = 0; i < n; i++) {
@@ -84,6 +144,7 @@ const soulAgentfUrl = (agentId, forWrite = false) => agentfFileUrl(soulFilePath(
 
 const SETTINGS_SECTIONS = [
   { id: 'prefs', label: '偏好设置' },
+  { id: 'models', label: '模型' },
   { id: 'agents', label: 'Agents' },
   { id: 'usage', label: '用量统计' },
 ];
@@ -150,7 +211,7 @@ function formatMemoryDayTabLabel(iso) {
 export default function Settings() {
   const location = useLocation();
   const navigate = useNavigate();
-  const { user, getAuthHeaders, logout } = useAuthContext();
+  const { user, token, getAuthHeaders, logout } = useAuthContext();
   const {
     showTokenUsageInChat,
     setShowTokenUsageInChat,
@@ -209,6 +270,13 @@ export default function Settings() {
   const [agentDeleteLoading, setAgentDeleteLoading] = useState(false);
   const [agentImportLoading, setAgentImportLoading] = useState(false);
   const importFileInputRef = useRef(null);
+
+  const [modelConfigForSettings, setModelConfigForSettings] = useState(null);
+  const [allowlistSelectedIds, setAllowlistSelectedIds] = useState([]);
+  const [allowlistProviderKeys, setAllowlistProviderKeys] = useState(() => []);
+  const [allowlistSaveError, setAllowlistSaveError] = useState('');
+  const [allowlistProvidersExpanded, setAllowlistProvidersExpanded] = useState(() => ({}));
+  const [modelAllowlistLoading, setModelAllowlistLoading] = useState(false);
 
   const selectedAgentIdRef = useRef(null);
   const profileBaselineRef = useRef({ agentId: null, displayName: '', callName: '' });
@@ -386,6 +454,165 @@ export default function Settings() {
       });
     })();
   }, [activeSection, loadAgentIds]);
+
+  useEffect(() => {
+    if (activeSection !== 'models' || !token) return;
+    setAllowlistSaveError('');
+    setModelAllowlistLoading(true);
+    (async () => {
+      try {
+        const r = await fetch(API_MODELS_CONFIG, { headers: getAuthHeaders() });
+        if (!r.ok) {
+          const t = await r.text();
+          throw new Error(t || `HTTP ${r.status}`);
+        }
+        const res = await r.json();
+        const allModels = res?.all_models && typeof res.all_models === 'object' ? res.all_models : {};
+        const ids = Array.isArray(res?.allowlist_ids) ? res.allowlist_ids : [];
+        const prov = providerKeysFromConfigResponse(res);
+        setAllowlistProviderKeys(prov);
+        setModelConfigForSettings({
+          all_models: allModels,
+          allowlist_ids: ids,
+          allowlist_provider_keys: prov,
+          allowlist_provider_catalog: Array.isArray(res?.allowlist_provider_catalog)
+            ? res.allowlist_provider_catalog
+            : [],
+          model_price_reference: res?.model_price_reference || {},
+        });
+        setAllowlistSelectedIds(ids);
+      } catch (e) {
+        setModelConfigForSettings(null);
+        setAllowlistSelectedIds([]);
+        setAllowlistProviderKeys([]);
+        setAllowlistSaveError(e?.message || String(e));
+      } finally {
+        setModelAllowlistLoading(false);
+      }
+    })();
+  }, [activeSection, token, getAuthHeaders]);
+
+  useEffect(() => {
+    const cat = modelConfigForSettings?.allowlist_provider_catalog;
+    if (!Array.isArray(cat) || cat.length === 0) return;
+    setAllowlistProvidersExpanded((prev) => {
+      const next = { ...prev };
+      for (const e of cat) {
+        const key = e && e.key;
+        if (!key || Object.prototype.hasOwnProperty.call(next, key)) continue;
+        next[key] = key !== 'boundlessai';
+      }
+      return next;
+    });
+  }, [modelConfigForSettings?.allowlist_provider_catalog]);
+
+  const handleAllowlistProviderToggle = useCallback((provider) => {
+    setAllowlistProvidersExpanded((prev) => ({ ...prev, [provider]: !prev[provider] }));
+  }, []);
+
+  const handleAllowlistProviderKeyToggle = useCallback(
+    async (providerKey, currentlyChecked) => {
+      const prevProv = allowlistProviderKeys;
+      const next = currentlyChecked
+        ? prevProv.filter((p) => p !== providerKey)
+        : [...prevProv, providerKey];
+      if (next.length === 0) return;
+      const cat = modelConfigForSettings?.allowlist_provider_catalog;
+      const orderKeys = Array.isArray(cat) ? cat.map((e) => e && e.key).filter(Boolean) : [];
+      const ordered = orderKeys.length ? orderKeys.filter((k) => next.includes(k)) : [...next];
+      setAllowlistProviderKeys(ordered);
+      setAllowlistSaveError('');
+      try {
+        const r = await fetch(API_MODELS_PROVIDER_ALLOWLIST, {
+          method: 'POST',
+          headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+          body: JSON.stringify({ providers: ordered }),
+        });
+        if (!r.ok) {
+          const t = await r.text();
+          throw new Error(t || `HTTP ${r.status}`);
+        }
+        const res = await r.json();
+        const prov = providerKeysFromConfigResponse(res);
+        setAllowlistProviderKeys(prov);
+        setModelConfigForSettings((prev) =>
+          prev
+            ? {
+                ...prev,
+                allowlist_provider_keys: prov,
+                allowlist_provider_catalog: Array.isArray(res?.allowlist_provider_catalog)
+                  ? res.allowlist_provider_catalog
+                  : prev.allowlist_provider_catalog,
+                allowlist_ids: res?.allowlist_ids ?? prev.allowlist_ids,
+                all_models: res?.all_models ?? prev.all_models,
+                model_price_reference: res?.model_price_reference ?? prev.model_price_reference,
+              }
+            : prev,
+        );
+        notifyModelsConfigChanged();
+      } catch (e) {
+        setAllowlistProviderKeys(prevProv);
+        const msg = e?.message || String(e);
+        setAllowlistSaveError(
+          msg.includes('Not found') || msg.includes('404')
+            ? '服务器未支持供应商 allowlist，请更新后再试。'
+            : msg,
+        );
+      }
+    },
+    [allowlistProviderKeys, modelConfigForSettings, getAuthHeaders],
+  );
+
+  const handleAllowlistModelToggle = useCallback(
+    async (modelId, currentlyChecked) => {
+      const prevIds = allowlistSelectedIds;
+      const nextIds = currentlyChecked ? prevIds.filter((id) => id !== modelId) : [...prevIds, modelId];
+      if (nextIds.length === 0) return;
+      setAllowlistSelectedIds(nextIds);
+      setAllowlistSaveError('');
+      try {
+        const r = await fetch(API_MODELS_ALLOWLIST, {
+          method: 'POST',
+          headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+          body: JSON.stringify({ model_ids: nextIds }),
+        });
+        if (!r.ok) {
+          const t = await r.text();
+          throw new Error(t || `HTTP ${r.status}`);
+        }
+        const res = await r.json();
+        const prov =
+          Array.isArray(res?.allowlist_provider_keys) || Array.isArray(res?.allowlist_provider_labels)
+            ? providerKeysFromConfigResponse(res)
+            : null;
+        if (prov) setAllowlistProviderKeys(prov);
+        setModelConfigForSettings((prev) =>
+          prev
+            ? {
+                ...prev,
+                allowlist_ids: res?.allowlist_ids ?? nextIds,
+                all_models: res?.all_models ?? prev.all_models,
+                model_price_reference: res?.model_price_reference ?? prev.model_price_reference,
+                ...(prov ? { allowlist_provider_keys: prov } : {}),
+                ...(Array.isArray(res?.allowlist_provider_catalog)
+                  ? { allowlist_provider_catalog: res.allowlist_provider_catalog }
+                  : {}),
+              }
+            : prev,
+        );
+        notifyModelsConfigChanged();
+      } catch (e) {
+        setAllowlistSelectedIds(prevIds);
+        const msg = e?.message || String(e);
+        setAllowlistSaveError(
+          msg.includes('Not found') || msg.includes('404')
+            ? '服务器未支持模型 allowlist 接口，请更新后再试。'
+            : msg,
+        );
+      }
+    },
+    [allowlistSelectedIds, getAuthHeaders],
+  );
 
   const loadSoul = useCallback(
     async (agentId) => {
@@ -1114,7 +1341,7 @@ export default function Settings() {
           if (typeof s === 'string' && s) {
             seed = s;
             setDefaultNewAgentSoul(s);
-            setSoulQuickTemplates(normalizeSoulTemplatesFromApi(td));
+            setSoulQuickTemplates(normalizeFieldTemplatesFromApi(td, 'soul'));
           }
         }
       }
@@ -1248,6 +1475,125 @@ export default function Settings() {
                 <p className="settings-rate-line">
                   当前固定汇率：<strong>1 USD = {USD_TO_CNY_FIXED} CNY</strong>
                 </p>
+              </section>
+            </div>
+          ) : null}
+
+          {activeSection === 'models' ? (
+            <div className="settings-sections">
+              <section className="settings-card settings-models-allowlist">
+                <h2 className="settings-card-title">模型 allowlist</h2>
+                <p className="settings-card-desc">
+                  聊天页模型列表 = 已启用供应商 ∩ 下方勾选模型 ∩（Flops Resource Node 还须在线节点上报该模型）。与桌面端逻辑一致。
+                </p>
+                <p className="settings-card-desc settings-models-allowlist-note">
+                  模型下拉中的参考价是否与「偏好设置 → 在对话中显示 token 用量」一致，由该开关控制。
+                </p>
+                {allowlistSaveError ? (
+                  <p className="settings-models-allowlist-err">{allowlistSaveError}</p>
+                ) : null}
+                {modelAllowlistLoading && modelConfigForSettings == null ? (
+                  <p className="settings-card-desc">加载中…</p>
+                ) : null}
+                {!modelAllowlistLoading && modelConfigForSettings == null ? (
+                  <p className="settings-card-desc">无法加载模型目录，请检查登录状态或稍后重试。</p>
+                ) : null}
+                {modelConfigForSettings != null ? (
+                  <>
+                    <p className="settings-card-desc">以下为各模型是否在目录中勾选（可先于启用供应商预勾选）。</p>
+                    {(() => {
+                      const allModels = modelConfigForSettings.all_models || {};
+                      const groups = groupModelsByProvider(allModels);
+                      const catalog = modelConfigForSettings.allowlist_provider_catalog || [];
+                      const orderKeys =
+                        catalog.length > 0
+                          ? catalog.map((e) => e && e.key).filter(Boolean)
+                          : [...new Set(Object.keys(groups))].sort();
+                      const priceRefMap = modelConfigForSettings.model_price_reference || {};
+                      const renderRow = (label, mid) => {
+                        const checked = allowlistSelectedIds.includes(mid);
+                        const vendorAllowed = (allowlistProviderKeys || []).includes(
+                          getAllowlistProviderKeyFromModelId(mid),
+                        );
+                        const priceRef = priceRefMap[mid];
+                        const isFree = priceRef === 0;
+                        const priceObj =
+                          typeof priceRef === 'object' && priceRef != null ? priceRef : null;
+                        return (
+                          <label
+                            key={mid}
+                            className={`allowlist-checkbox-row${checked ? ' is-checked' : ''}${vendorAllowed ? '' : ' allowlist-row--vendor-off'}`}
+                          >
+                            <span className="allowlist-checkbox-wrap">
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={() => void handleAllowlistModelToggle(mid, checked)}
+                              />
+                            </span>
+                            <span className="allowlist-checkbox-label">{label}</span>
+                            <span className="allowlist-price-wrap">
+                              {isFree ? (
+                                <span className="allowlist-price-badge is-free">免费</span>
+                              ) : priceObj ? (
+                                <span className="allowlist-price-badge">
+                                  入 ${priceObj.input} · 出 ${priceObj.output} /M
+                                </span>
+                              ) : null}
+                            </span>
+                          </label>
+                        );
+                      };
+                      return orderKeys.map((providerKey) => {
+                        const entries = groups[providerKey];
+                        if (!entries || entries.length === 0) return null;
+                        const isExpanded = allowlistProvidersExpanded[providerKey] !== false;
+                        const providerTitle = providerKeyLabel(catalog, providerKey);
+                        const vendorChecked = (allowlistProviderKeys || []).includes(providerKey);
+                        return (
+                          <div key={providerKey} className="allowlist-provider-section">
+                            <div className="allowlist-provider-header">
+                              <button
+                                type="button"
+                                className="allowlist-provider-expand-btn"
+                                onClick={() => handleAllowlistProviderToggle(providerKey)}
+                                aria-expanded={isExpanded}
+                                aria-label={isExpanded ? '收起该供应商模型列表' : '展开该供应商模型列表'}
+                              >
+                                <span className="allowlist-provider-chevron">
+                                  {isExpanded ? <ChevronDown size={18} /> : <ChevronRight size={18} />}
+                                </span>
+                              </button>
+                              <label
+                                className="allowlist-provider-vendor-toggle"
+                                title="启用后，该供应商下已勾选的模型才会出现在聊天页列表"
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={vendorChecked}
+                                  onChange={() => void handleAllowlistProviderKeyToggle(providerKey, vendorChecked)}
+                                />
+                              </label>
+                              <button
+                                type="button"
+                                className="allowlist-provider-title-btn"
+                                onClick={() => handleAllowlistProviderToggle(providerKey)}
+                              >
+                                <span className="allowlist-provider-name">{providerTitle}</span>
+                                <span className="allowlist-provider-count">{entries.length}</span>
+                              </button>
+                            </div>
+                            {isExpanded ? (
+                              <div className="allowlist-checkbox-list allowlist-provider-body">
+                                {entries.map(([lbl, mid]) => renderRow(lbl, mid))}
+                              </div>
+                            ) : null}
+                          </div>
+                        );
+                      });
+                    })()}
+                  </>
+                ) : null}
               </section>
             </div>
           ) : null}
