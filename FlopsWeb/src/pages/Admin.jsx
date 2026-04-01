@@ -26,6 +26,23 @@ function buildCliDownloadCurlCommand(apiBase, filename) {
   const safeName = fn.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
   return `curl -fSL '${b}/api/cli/download/${enc}' -o "${safeName}"`;
 }
+
+/** Resource Node CLI：与 GET /api/resource-node-cli/install?version=&variant= 配套 */
+function buildRnCliPinnedInstallCommand(apiBase, version, variant) {
+  const b = String(apiBase || '').trim().replace(/\/$/, '');
+  if (!b || version == null || variant == null) return '';
+  const q = new URLSearchParams({ version: String(version), variant: String(variant) });
+  return `curl -fsSL '${b}/api/resource-node-cli/install?${q.toString()}' | bash`;
+}
+
+function buildRnCliDownloadCurlCommand(apiBase, filename) {
+  const b = String(apiBase || '').trim().replace(/\/$/, '');
+  const fn = String(filename || '').trim();
+  if (!b || !fn) return '';
+  const enc = encodeURIComponent(fn);
+  const safeName = fn.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  return `curl -fSL '${b}/api/resource-node-cli/download/${enc}' -o "${safeName}"`;
+}
 /** 用户 / 对话 / 消息表第一列复选框固定宽度，不参与列宽拖拽与持久化 */
 const CHECKBOX_COLUMN_WIDTH = 52;
 /** 上下文压缩表列宽（无列宽拖拽） */
@@ -226,14 +243,19 @@ export default function Admin() {
   const [desktopReleases, setDesktopReleases] = useState([]);
   const [androidReleases, setAndroidReleases] = useState([]);
   const [cliReleases, setCliReleases] = useState([]);
+  const [rnDesktopReleases, setRnDesktopReleases] = useState([]);
+  const [rnCliReleases, setRnCliReleases] = useState([]);
   /** 与 /api/cli/info 的 api_base 一致，用于拼用户可复制的安装命令 */
   const [cliPublicApiBase, setCliPublicApiBase] = useState('');
   const [cliInstallCmdCopyKey, setCliInstallCmdCopyKey] = useState('');
+  /** Resource Node CLI：与 /api/resource-node-cli/info 一致 */
+  const [rnCliPublicApiBase, setRnCliPublicApiBase] = useState('');
+  const [rnCliInstallCmdCopyKey, setRnCliInstallCmdCopyKey] = useState('');
   const [copyUploadConfigFeedback, setCopyUploadConfigFeedback] = useState('');
   /** 弹窗查看构建说明：{ kind, title, meta } */
   const [releaseChangelogModal, setReleaseChangelogModal] = useState(null);
   const [loading, setLoading] = useState(true);
-  const [activeTab, setActiveTab] = useState('users'); // 'users', 'conversations', 'messages', 'contextCompress', 'resourceNodes', 'desktop', 'android', 'cli'
+  const [activeTab, setActiveTab] = useState('users'); // 'users', 'conversations', 'messages', 'contextCompress', 'resourceNodes', 'desktop', 'android', 'cli', 'rnDesktop', 'rnCli'
   const [resourceNodes, setResourceNodes] = useState([]);
   const [resourceNodesError, setResourceNodesError] = useState('');
   const [resourceNodeTestLoading, setResourceNodeTestLoading] = useState(false);
@@ -255,6 +277,8 @@ export default function Admin() {
   const [desktopDeletePending, setDesktopDeletePending] = useState(null); // { version, platform, platformLabel }
   const [androidDeletePending, setAndroidDeletePending] = useState(null); // { version }
   const [cliDeletePending, setCliDeletePending] = useState(null); // { version, variant }
+  const [rnDesktopDeletePending, setRnDesktopDeletePending] = useState(null); // { version, platform, platformLabel }
+  const [rnCliDeletePending, setRnCliDeletePending] = useState(null); // { version, variant }
   const [createUserModalOpen, setCreateUserModalOpen] = useState(false);
   const [createUserForm, setCreateUserForm] = useState({ id: '', password: '', nickname: '' });
   const [createUserError, setCreateUserError] = useState('');
@@ -269,6 +293,8 @@ export default function Admin() {
     desktop: { column: '', value: '' },
     android: { column: '', value: '' },
     cli: { column: '', value: '' },
+    rnDesktop: { column: '', value: '' },
+    rnCli: { column: '', value: '' },
     contextCompress: { column: '', value: '' },
     resourceNodes: { column: '', value: '' },
   });
@@ -401,7 +427,15 @@ export default function Admin() {
       2,
     );
     const label =
-      target === 'android' ? 'FlopsMobile' : target === 'cli' ? 'FlopsDesktop（yarn cli:build-upload）' : 'FlopsDesktop';
+      target === 'android'
+        ? 'FlopsMobile'
+        : target === 'cli'
+          ? 'FlopsDesktop（yarn cli:build-upload）'
+          : target === 'rnDesktop'
+            ? 'FlopsResourceNode（yarn build:upload）'
+            : target === 'rnCli'
+              ? 'FlopsResourceNode（yarn cli:build-upload）'
+              : 'FlopsDesktop';
     try {
       await navigator.clipboard.writeText(content);
       setCopyUploadConfigFeedback(`已复制到剪贴板，请粘贴到 ${label}/upload-config.json`);
@@ -569,6 +603,144 @@ export default function Admin() {
     [getAuthHeaders, loadCliReleases],
   );
 
+  const loadRnDesktopReleases = useCallback(async () => {
+    try {
+      const res = await fetch(`${API_BASE}/admin/resource-node-releases`, { headers: getAuthHeaders() });
+      if (res.ok) {
+        const data = await res.json();
+        setRnDesktopReleases(Array.isArray(data) ? data : []);
+      }
+    } catch (e) {
+      console.error('加载 FlopsResourceNode 桌面版本失败:', e);
+    }
+  }, [getAuthHeaders]);
+
+  const setRnDesktopReleasePublished = useCallback(
+    async (version, platform, published) => {
+      try {
+        const res = await fetch(`${API_BASE}/admin/resource-node-releases/${encodeURIComponent(version)}`, {
+          method: 'PATCH',
+          headers: {
+            ...getAuthHeaders(),
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ published, platform }),
+        });
+        if (res.ok) await loadRnDesktopReleases();
+      } catch (e) {
+        console.error('设置 Resource Node 桌面发布状态失败:', e);
+      }
+    },
+    [getAuthHeaders, loadRnDesktopReleases],
+  );
+
+  const deleteRnDesktopRelease = useCallback(
+    async (version, platform) => {
+      try {
+        const res = await fetch(`${API_BASE}/admin/resource-node-releases/${encodeURIComponent(version)}`, {
+          method: 'DELETE',
+          headers: {
+            ...getAuthHeaders(),
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ platform }),
+        });
+        if (res.ok) {
+          await loadRnDesktopReleases();
+          setRnDesktopDeletePending(null);
+        } else {
+          const t = await res.text();
+          console.error('删除 Resource Node 桌面版本失败:', res.status, t);
+        }
+      } catch (e) {
+        console.error('删除 Resource Node 桌面版本失败:', e);
+      }
+    },
+    [getAuthHeaders, loadRnDesktopReleases],
+  );
+
+  const loadRnCliReleases = useCallback(async () => {
+    try {
+      const [listRes, infoRes] = await Promise.all([
+        fetch(`${API_BASE}/admin/resource-node-cli-releases`, { headers: getAuthHeaders() }),
+        fetch(`${API_BASE}/resource-node-cli/info`),
+      ]);
+      if (listRes.ok) {
+        const data = await listRes.json();
+        setRnCliReleases(Array.isArray(data) ? data : []);
+      }
+      if (infoRes.ok) {
+        const info = await infoRes.json();
+        const ab = info && typeof info.api_base === 'string' ? info.api_base.trim() : '';
+        setRnCliPublicApiBase(ab);
+      }
+    } catch (e) {
+      console.error('加载 Resource Node CLI 版本失败:', e);
+    }
+  }, [getAuthHeaders]);
+
+  const copyRnCliInstallCommand = useCallback(async (key, text) => {
+    const cmd = String(text || '').trim();
+    if (!cmd) return;
+    try {
+      await navigator.clipboard.writeText(cmd);
+      setRnCliInstallCmdCopyKey(key);
+      setTimeout(() => setRnCliInstallCmdCopyKey((k) => (k === key ? '' : k)), 1600);
+    } catch {
+      setRnCliInstallCmdCopyKey('');
+    }
+  }, []);
+
+  const rnCliInstallCommandBase = useMemo(() => {
+    if (rnCliPublicApiBase) return rnCliPublicApiBase;
+    if (typeof window !== 'undefined' && window.location?.origin) return window.location.origin;
+    return '';
+  }, [rnCliPublicApiBase]);
+
+  const setRnCliReleasePublished = useCallback(
+    async (version, variant, published) => {
+      try {
+        const res = await fetch(`${API_BASE}/admin/resource-node-cli-releases/${encodeURIComponent(version)}`, {
+          method: 'PATCH',
+          headers: {
+            ...getAuthHeaders(),
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ published, variant }),
+        });
+        if (res.ok) await loadRnCliReleases();
+      } catch (e) {
+        console.error('设置 Resource Node CLI 发布状态失败:', e);
+      }
+    },
+    [getAuthHeaders, loadRnCliReleases],
+  );
+
+  const deleteRnCliRelease = useCallback(
+    async (version, variant) => {
+      try {
+        const res = await fetch(`${API_BASE}/admin/resource-node-cli-releases/${encodeURIComponent(version)}`, {
+          method: 'DELETE',
+          headers: {
+            ...getAuthHeaders(),
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ variant }),
+        });
+        if (res.ok) {
+          await loadRnCliReleases();
+          setRnCliDeletePending(null);
+        } else {
+          const t = await res.text();
+          console.error('删除 Resource Node CLI 失败:', res.status, t);
+        }
+      } catch (e) {
+        console.error('删除 Resource Node CLI 版本失败:', e);
+      }
+    },
+    [getAuthHeaders, loadRnCliReleases],
+  );
+
   // 按版本聚合：每行一个版本，含 win32/darwin 就绪情况
   const desktopReleasesByVersion = useMemo(() => {
     const map = {};
@@ -581,6 +753,18 @@ export default function Admin() {
     }
     return Object.values(map).sort((a, b) => (b.latestAt || b.version).localeCompare(a.latestAt || a.version));
   }, [desktopReleases]);
+
+  const rnDesktopReleasesByVersion = useMemo(() => {
+    const map = {};
+    for (const r of rnDesktopReleases) {
+      if (!map[r.version]) map[r.version] = { version: r.version, win32: null, darwin: null, latestAt: '' };
+      if (r.platform === 'win32') map[r.version].win32 = r;
+      if (r.platform === 'darwin') map[r.version].darwin = r;
+      const at = r.uploaded_at || r.release_date || '';
+      if (at > (map[r.version].latestAt || '')) map[r.version].latestAt = at;
+    }
+    return Object.values(map).sort((a, b) => (b.latestAt || b.version).localeCompare(a.latestAt || a.version));
+  }, [rnDesktopReleases]);
 
   // 从URL参数初始化
   useEffect(() => {
@@ -1146,6 +1330,12 @@ export default function Admin() {
     } else if (tab === 'cli') {
       setLoading(false);
       loadCliReleases();
+    } else if (tab === 'rnDesktop') {
+      setLoading(false);
+      loadRnDesktopReleases();
+    } else if (tab === 'rnCli') {
+      setLoading(false);
+      loadRnCliReleases();
     } else if (tab === 'resourceNodes') {
       loadResourceNodes();
     } else if (tab === 'contextCompress') {
@@ -1176,6 +1366,8 @@ export default function Admin() {
     loadDesktopReleases,
     loadAndroidReleases,
     loadCliReleases,
+    loadRnDesktopReleases,
+    loadRnCliReleases,
     loadResourceNodes,
     loadContextCompress,
   ]);
@@ -1194,6 +1386,10 @@ export default function Admin() {
       loadAndroidReleases();
     } else if (activeTab === 'cli') {
       loadCliReleases();
+    } else if (activeTab === 'rnDesktop') {
+      loadRnDesktopReleases();
+    } else if (activeTab === 'rnCli') {
+      loadRnCliReleases();
     } else if (activeTab === 'resourceNodes') {
       loadResourceNodes();
     } else if (activeTab === 'contextCompress') {
@@ -1209,6 +1405,8 @@ export default function Admin() {
     loadDesktopReleases,
     loadAndroidReleases,
     loadCliReleases,
+    loadRnDesktopReleases,
+    loadRnCliReleases,
     loadResourceNodes,
     loadContextCompress,
     loadData,
@@ -1653,6 +1851,20 @@ export default function Admin() {
             >
               CLI / Headless ({cliReleases.length})
             </button>
+            <button
+              type="button"
+              className={`tab-button ${activeTab === 'rnDesktop' ? 'active' : ''}`}
+              onClick={() => handleTabChange('rnDesktop')}
+            >
+              资源节点桌面 ({rnDesktopReleasesByVersion.length})
+            </button>
+            <button
+              type="button"
+              className={`tab-button ${activeTab === 'rnCli' ? 'active' : ''}`}
+              onClick={() => handleTabChange('rnCli')}
+            >
+              资源节点 CLI ({rnCliReleases.length})
+            </button>
           </nav>
         </aside>
         <div className="admin-main">
@@ -1728,10 +1940,18 @@ export default function Admin() {
               </button>
             )}
           </div>
-          {((activeTab === 'desktop' || activeTab === 'android' || activeTab === 'cli') ||
+          {((activeTab === 'desktop' ||
+            activeTab === 'android' ||
+            activeTab === 'cli' ||
+            activeTab === 'rnDesktop' ||
+            activeTab === 'rnCli') ||
             getSelectedCount(activeTab) > 0) && (
             <div className="filter-row-trailing">
-              {(activeTab === 'desktop' || activeTab === 'android' || activeTab === 'cli') && (
+              {(activeTab === 'desktop' ||
+                activeTab === 'android' ||
+                activeTab === 'cli' ||
+                activeTab === 'rnDesktop' ||
+                activeTab === 'rnCli') && (
                 <div className="filter-row-right">
                   <button
                     type="button"
@@ -1741,7 +1961,11 @@ export default function Admin() {
                     title={
                       token
                         ? `复制为 ${
-                            activeTab === 'android' ? 'FlopsMobile' : 'FlopsDesktop'
+                            activeTab === 'android'
+                              ? 'FlopsMobile'
+                              : activeTab === 'rnDesktop' || activeTab === 'rnCli'
+                                ? 'FlopsResourceNode'
+                                : 'FlopsDesktop'
                           }/upload-config.json 内容`
                         : '请先登录'
                     }
@@ -2474,6 +2698,102 @@ export default function Admin() {
               </div>
             )}
 
+            {activeTab === 'rnDesktop' && (
+              <div className="admin-desktop-releases">
+                <p className="admin-release-android-hint">
+                  与 FlopsResourceNode 仓库 <code>yarn build:upload</code> 一致：每次上传会提交整份 <code>src/changelog.json</code>{' '}
+                  与整份 Core changelog，覆盖服务端记录；electron-updater 从 <code>/api/resource-node-update</code> 拉取更新。点击行末**文档图标**可查看该版本说明摘要。
+                </p>
+                <div className="flex-table-container">
+                  <div className="flex-table admin-desktop-releases-table">
+                    <div className="flex-table-header">
+                      <div className="flex-table-cell flex-table-header-cell admin-desktop-col-version">版本</div>
+                      <div className="flex-table-cell flex-table-header-cell admin-desktop-col-platform">随包 Core</div>
+                      <div className="flex-table-cell flex-table-header-cell admin-desktop-col-platform">Windows</div>
+                      <div className="flex-table-cell flex-table-header-cell admin-desktop-col-platform">Mac</div>
+                      <div className="flex-table-cell flex-table-header-cell admin-desktop-col-date">最近上传</div>
+                      <div className="flex-table-cell flex-table-header-cell admin-desktop-col-changelog" title="构建时提交的说明">
+                        说明
+                      </div>
+                    </div>
+                    <div className="flex-table-body">
+                      {rnDesktopReleasesByVersion.length === 0 ? (
+                        <div className="flex-table-row empty-row">
+                          <div className="flex-table-cell empty-cell" style={{ width: '100%' }}>暂无 FlopsResourceNode 桌面版本</div>
+                        </div>
+                      ) : (
+                        rnDesktopReleasesByVersion.map((row) => {
+                          const dMeta = desktopRowBuildChangelogMeta(row);
+                          return (
+                            <div key={row.version} className="flex-table-row">
+                              <div className="flex-table-cell admin-desktop-version-cell admin-desktop-col-version">{row.version}</div>
+                              <div className="flex-table-cell admin-desktop-platform-cell admin-desktop-col-platform">
+                                {row.win32?.bundled_core_version || row.darwin?.bundled_core_version || "—"}
+                              </div>
+                              {!row.win32 ? (
+                                <div className="flex-table-cell admin-desktop-platform-cell admin-desktop-col-platform">—</div>
+                              ) : (
+                                <div className={`flex-table-cell admin-desktop-platform-cell admin-desktop-col-platform ${row.win32.published ? 'is-published' : 'is-uploaded'}`}>
+                                  <span className="admin-desktop-platform-status-text">{row.win32.published ? '已发布' : '已上传'}</span>
+                                  <span className="admin-desktop-actions">
+                                    {row.win32.cos_url && (
+                                      <a href={row.win32.cos_url} target="_blank" rel="noopener noreferrer" className="admin-desktop-icon-btn" title="下载"><Download size={16} /></a>
+                                    )}
+                                    {row.win32.published ? (
+                                      <button type="button" className="admin-desktop-icon-btn" onClick={() => setRnDesktopReleasePublished(row.win32.version, row.win32.platform, false)} title="取消发布"><X size={16} /></button>
+                                    ) : (
+                                      <button type="button" className="admin-desktop-icon-btn" onClick={() => setRnDesktopReleasePublished(row.win32.version, row.win32.platform, true)} title="发布"><Check size={16} /></button>
+                                    )}
+                                    <button type="button" className="admin-desktop-icon-btn admin-desktop-icon-btn-danger" onClick={() => setRnDesktopDeletePending({ version: row.win32.version, platform: row.win32.platform, platformLabel: 'Windows' })} title="删除"><Trash2 size={16} /></button>
+                                  </span>
+                                </div>
+                              )}
+                              {!row.darwin ? (
+                                <div className="flex-table-cell admin-desktop-platform-cell admin-desktop-col-platform">—</div>
+                              ) : (
+                                <div className={`flex-table-cell admin-desktop-platform-cell admin-desktop-col-platform ${row.darwin.published ? 'is-published' : 'is-uploaded'}`}>
+                                  <span className="admin-desktop-platform-status-text">{row.darwin.published ? '已发布' : '已上传'}</span>
+                                  <span className="admin-desktop-actions">
+                                    {row.darwin.cos_url && (
+                                      <a href={row.darwin.cos_url} target="_blank" rel="noopener noreferrer" className="admin-desktop-icon-btn" title="下载"><Download size={16} /></a>
+                                    )}
+                                    {row.darwin.published ? (
+                                      <button type="button" className="admin-desktop-icon-btn" onClick={() => setRnDesktopReleasePublished(row.darwin.version, row.darwin.platform, false)} title="取消发布"><X size={16} /></button>
+                                    ) : (
+                                      <button type="button" className="admin-desktop-icon-btn" onClick={() => setRnDesktopReleasePublished(row.darwin.version, row.darwin.platform, true)} title="发布"><Check size={16} /></button>
+                                    )}
+                                    <button type="button" className="admin-desktop-icon-btn admin-desktop-icon-btn-danger" onClick={() => setRnDesktopDeletePending({ version: row.darwin.version, platform: row.darwin.platform, platformLabel: 'Mac' })} title="删除"><Trash2 size={16} /></button>
+                                  </span>
+                                </div>
+                              )}
+                              <div className="flex-table-cell admin-desktop-col-date">{row.latestAt ? formatDate(row.latestAt) : '—'}</div>
+                              <div className="flex-table-cell admin-desktop-col-changelog admin-desktop-changelog-icon-cell">
+                                <button
+                                  type="button"
+                                  className="admin-desktop-icon-btn admin-changelog-icon-btn"
+                                  onClick={() =>
+                                    setReleaseChangelogModal({
+                                      kind: 'desktop',
+                                      title: `FlopsResourceNode 桌面 v${row.version} · 构建说明`,
+                                      meta: dMeta,
+                                    })
+                                  }
+                                  title={dMeta.hasAny ? `查看构建说明（${dMeta.totalCount} 条）` : '查看构建说明（暂无）'}
+                                  aria-label="查看构建说明"
+                                >
+                                  <FileText size={18} />
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })
+                      )}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
+
             {activeTab === 'cli' && (
               <div className="admin-android-releases">
                 <p className="settings-card-desc" style={{ marginBottom: '0.75rem' }}>
@@ -2620,6 +2940,168 @@ export default function Admin() {
                                     type="button"
                                     className="admin-desktop-icon-btn admin-desktop-icon-btn-danger"
                                     onClick={() => setCliDeletePending({ version: r.version, variant: r.variant })}
+                                    title="删除"
+                                  >
+                                    <Trash2 size={16} />
+                                  </button>
+                                </span>
+                              </div>
+                            </div>
+                          );
+                        })
+                      )}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {activeTab === 'rnCli' && (
+              <div className="admin-android-releases">
+                <p className="settings-card-desc" style={{ marginBottom: '0.75rem' }}>
+                  使用 FlopsResourceNode 仓库执行 <code>yarn cli:build-upload</code>：上传至{' '}
+                  <code>/api/admin/resource-node-cli-releases/upload</code>。包名需为{' '}
+                  <code>
+                    frn-headless-{'{os}'}-{'{arch}'}.tar.gz
+                  </code>
+                  （或由脚本传入路径）。仅 <code>.tar.gz</code> 支持在线安装脚本；<code>.zip</code> 请手动下载。每次上传提交整份 <code>python_cli/changelog.json</code> 与 Core changelog。
+                </p>
+                <div className="flex-table-container">
+                  <div className="flex-table admin-desktop-releases-table admin-android-releases-table">
+                    <div className="flex-table-header">
+                      <div className="flex-table-cell flex-table-header-cell admin-desktop-col-version">版本</div>
+                      <div className="flex-table-cell flex-table-header-cell admin-android-col-filename">Core</div>
+                      <div className="flex-table-cell flex-table-header-cell admin-android-col-filename">variant</div>
+                      <div className="flex-table-cell flex-table-header-cell admin-android-col-filename">文件名</div>
+                      <div className="flex-table-cell flex-table-header-cell admin-android-col-size">格式</div>
+                      <div className="flex-table-cell flex-table-header-cell admin-android-col-size">大小</div>
+                      <div className="flex-table-cell flex-table-header-cell admin-desktop-col-date">上传时间</div>
+                      <div className="flex-table-cell flex-table-header-cell admin-desktop-col-changelog">说明</div>
+                      <div className="flex-table-cell flex-table-header-cell admin-cli-col-install-cmd">安装命令</div>
+                      <div className="flex-table-cell flex-table-header-cell admin-desktop-col-platform">状态 / 操作</div>
+                    </div>
+                    <div className="flex-table-body">
+                      {rnCliReleases.length === 0 ? (
+                        <div className="flex-table-row empty-row">
+                          <div className="flex-table-cell empty-cell" style={{ width: '100%' }}>
+                            暂无 Resource Node CLI 包，请在 FlopsResourceNode 运行 <code>yarn cli:build-upload</code>（或传入 frn-headless-*.tar.gz 路径）
+                          </div>
+                        </div>
+                      ) : (
+                        rnCliReleases.map((r) => {
+                          const cMeta = cliRowBuildChangelogMeta(r);
+                          const ext = String(r.archive_ext || '').toLowerCase();
+                          const isTarGz = ext === 'tar.gz' || ext === 'tgz';
+                          const installCmd =
+                            r.published && rnCliInstallCommandBase
+                              ? isTarGz
+                                ? buildRnCliPinnedInstallCommand(rnCliInstallCommandBase, r.version, r.variant)
+                                : buildRnCliDownloadCurlCommand(rnCliInstallCommandBase, r.filename)
+                              : '';
+                          const copyKey = `rn-${r.version}-${r.variant}-install`;
+                          return (
+                            <div key={`rn-${r.version}-${r.variant}`} className="flex-table-row">
+                              <div className="flex-table-cell admin-desktop-version-cell admin-desktop-col-version">
+                                {r.version}
+                              </div>
+                              <div className="flex-table-cell admin-android-col-filename">
+                                {r.bundled_core_version || "—"}
+                              </div>
+                              <div className="flex-table-cell admin-android-col-filename">{r.variant}</div>
+                              <div className="flex-table-cell admin-android-col-filename">{r.filename || '—'}</div>
+                              <div className="flex-table-cell admin-android-col-size">{r.archive_ext || '—'}</div>
+                              <div className="flex-table-cell admin-android-col-size">
+                                {r.size != null
+                                  ? r.size >= 1024 * 1024
+                                    ? (r.size / (1024 * 1024)).toFixed(1) + ' MB'
+                                    : (r.size / 1024).toFixed(1) + ' KB'
+                                  : '—'}
+                              </div>
+                              <div className="flex-table-cell admin-desktop-col-date">
+                                {r.uploaded_at ? formatDate(r.uploaded_at) : '—'}
+                              </div>
+                              <div className="flex-table-cell admin-desktop-col-changelog admin-desktop-changelog-icon-cell">
+                                <button
+                                  type="button"
+                                  className="admin-desktop-icon-btn admin-changelog-icon-btn"
+                                  onClick={() =>
+                                    setReleaseChangelogModal({
+                                      kind: 'cli',
+                                      title: `Resource Node CLI v${r.version} · ${r.variant} · 构建说明`,
+                                      meta: cMeta,
+                                    })
+                                  }
+                                  title={cMeta.hasAny ? `查看构建说明（${cMeta.totalCount} 条）` : '查看构建说明（暂无）'}
+                                  aria-label="查看构建说明"
+                                >
+                                  <FileText size={18} />
+                                </button>
+                              </div>
+                              <div className="flex-table-cell admin-cli-col-install-cmd">
+                                {!r.published ? (
+                                  <span className="admin-cli-install-placeholder">发布后可用</span>
+                                ) : !installCmd ? (
+                                  <span className="admin-cli-install-placeholder">缺少公开域名</span>
+                                ) : (
+                                  <div className="admin-cli-install-cmd-wrap">
+                                    <button
+                                      type="button"
+                                      className="admin-desktop-icon-btn admin-cli-install-copy-btn"
+                                      title={`${isTarGz ? '复制安装命令（Linux/macOS）' : '复制下载命令'}\n${installCmd}`}
+                                      aria-label="复制安装或下载命令"
+                                      onClick={() => copyRnCliInstallCommand(copyKey, installCmd)}
+                                    >
+                                      <Copy size={16} />
+                                    </button>
+                                    {rnCliInstallCmdCopyKey === copyKey ? (
+                                      <span className="admin-cli-install-copied">已复制</span>
+                                    ) : null}
+                                  </div>
+                                )}
+                              </div>
+                              <div
+                                className={`flex-table-cell admin-desktop-platform-cell admin-desktop-col-platform ${
+                                  r.published ? 'is-published' : 'is-uploaded'
+                                }`}
+                              >
+                                <span className="admin-desktop-platform-status-text">
+                                  {r.published ? '已发布' : '已上传'}
+                                </span>
+                                <span className="admin-desktop-actions">
+                                  {r.cos_url && (
+                                    <a
+                                      href={r.cos_url}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="admin-desktop-icon-btn"
+                                      title="下载"
+                                    >
+                                      <Download size={16} />
+                                    </a>
+                                  )}
+                                  {r.published ? (
+                                    <button
+                                      type="button"
+                                      className="admin-desktop-icon-btn"
+                                      onClick={() => setRnCliReleasePublished(r.version, r.variant, false)}
+                                      title="取消发布"
+                                    >
+                                      <X size={16} />
+                                    </button>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      className="admin-desktop-icon-btn"
+                                      onClick={() => setRnCliReleasePublished(r.version, r.variant, true)}
+                                      title="发布"
+                                    >
+                                      <Check size={16} />
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    className="admin-desktop-icon-btn admin-desktop-icon-btn-danger"
+                                    onClick={() => setRnCliDeletePending({ version: r.version, variant: r.variant })}
                                     title="删除"
                                   >
                                     <Trash2 size={16} />
@@ -2981,6 +3463,68 @@ export default function Admin() {
                 type="button"
                 className="admin-desktop-delete-confirm-btn"
                 onClick={() => deleteCliRelease(cliDeletePending.version, cliDeletePending.variant)}
+              >
+                确定删除
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {rnDesktopDeletePending && (
+        <div className="modal-overlay" onClick={() => setRnDesktopDeletePending(null)}>
+          <div className="modal-content admin-desktop-delete-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <h2>确认删除</h2>
+              <button type="button" className="modal-close-button" onClick={() => setRnDesktopDeletePending(null)}>
+                ×
+              </button>
+            </div>
+            <div className="modal-body">
+              <p>
+                确定删除 FlopsResourceNode 桌面包 <strong>{rnDesktopDeletePending.version}</strong>（
+                {rnDesktopDeletePending.platformLabel}）的记录？删除后需重新上传该包才能再次发布。
+              </p>
+            </div>
+            <div className="modal-footer">
+              <button type="button" className="modal-close-button-footer" onClick={() => setRnDesktopDeletePending(null)}>
+                取消
+              </button>
+              <button
+                type="button"
+                className="admin-desktop-delete-confirm-btn"
+                onClick={() => deleteRnDesktopRelease(rnDesktopDeletePending.version, rnDesktopDeletePending.platform)}
+              >
+                确定删除
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {rnCliDeletePending && (
+        <div className="modal-overlay" onClick={() => setRnCliDeletePending(null)}>
+          <div className="modal-content admin-desktop-delete-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <h2>确认删除</h2>
+              <button type="button" className="modal-close-button" onClick={() => setRnCliDeletePending(null)}>
+                ×
+              </button>
+            </div>
+            <div className="modal-body">
+              <p>
+                确定删除 Resource Node CLI 包 <strong>{rnCliDeletePending.version}</strong>（{rnCliDeletePending.variant}
+                ）的记录？删除后需重新上传该包才能再次发布。
+              </p>
+            </div>
+            <div className="modal-footer">
+              <button type="button" className="modal-close-button-footer" onClick={() => setRnCliDeletePending(null)}>
+                取消
+              </button>
+              <button
+                type="button"
+                className="admin-desktop-delete-confirm-btn"
+                onClick={() => deleteRnCliRelease(rnCliDeletePending.version, rnCliDeletePending.variant)}
               >
                 确定删除
               </button>
