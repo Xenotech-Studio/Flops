@@ -2052,6 +2052,12 @@ register_android_update_routes(app, get_current_user_id, file_to_url)
 from cli_release import register_cli_release_routes
 register_cli_release_routes(app, get_current_user_id, file_to_url)
 
+from resource_node_release import register_resource_node_release_routes
+register_resource_node_release_routes(app, get_current_user_id, file_to_url)
+
+from resource_node_cli_release import register_resource_node_cli_release_routes
+register_resource_node_cli_release_routes(app, get_current_user_id, file_to_url)
+
 from release_catalog import register_release_catalog_routes
 
 register_release_catalog_routes(app)
