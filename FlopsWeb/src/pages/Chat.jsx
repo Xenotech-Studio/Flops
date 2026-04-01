@@ -28,10 +28,31 @@ import AccountMenu from '../components/AccountMenu';
 import ModelPicker from '../components/ModelPicker';
 import AgentPicker from '../components/AgentPicker';
 import { useDisplaySettings } from '../context/DisplaySettingsContext.jsx';
-import { ADMIN_USER_IDS } from '../constants.js';
+import { ADMIN_USER_IDS, FLOPS_MODELS_CONFIG_REFRESH_EVENT } from '../constants.js';
 import './Chat.css';
 
 const API_BASE = '/api';
+
+function modelConfigSnapshotFromApiData(data) {
+  if (!data || typeof data !== 'object') return null;
+  const ref =
+    data.model_price_reference && typeof data.model_price_reference === 'object'
+      ? data.model_price_reference
+      : {};
+  const sel = typeof data.selected_model === 'string' ? data.selected_model : null;
+  const label =
+    typeof data.selected_model_label === 'string' ? data.selected_model_label : sel;
+  const am =
+    data.available_models && typeof data.available_models === 'object' && !Array.isArray(data.available_models)
+      ? data.available_models
+      : {};
+  return {
+    model_price_reference: ref,
+    selected_model: sel,
+    selected_model_label: label,
+    available_models: am,
+  };
+}
 const CHAT_V2_RECONNECT_MAX = 8;
 const CHAT_V2_RECONNECT_DELAY_MS = 300;
 
@@ -277,23 +298,8 @@ export default function Chat({ routeConversationId }) {
         });
         if (!res.ok) return;
         const data = await res.json();
-        const ref =
-          data?.model_price_reference && typeof data.model_price_reference === 'object'
-            ? data.model_price_reference
-            : {};
-        const sel = typeof data?.selected_model === 'string' ? data.selected_model : null;
-        const label =
-          typeof data?.selected_model_label === 'string' ? data.selected_model_label : sel;
-        const am =
-          data?.available_models && typeof data.available_models === 'object' && !Array.isArray(data.available_models)
-            ? data.available_models
-            : {};
-        setModelConfigSnapshot({
-          model_price_reference: ref,
-          selected_model: sel,
-          selected_model_label: label,
-          available_models: am,
-        });
+        const snap = modelConfigSnapshotFromApiData(data);
+        if (snap) setModelConfigSnapshot(snap);
       } catch (e) {
         if (e?.name !== 'AbortError') {
           /* 目录价可选 */
@@ -301,6 +307,25 @@ export default function Chat({ routeConversationId }) {
       }
     })();
     return () => ac.abort();
+  }, [token, getAuthHeaders]);
+
+  useEffect(() => {
+    if (!token) return;
+    const onRefresh = () => {
+      void (async () => {
+        try {
+          const res = await fetch(`${API_BASE}/models/config`, { headers: getAuthHeaders() });
+          if (!res.ok) return;
+          const data = await res.json();
+          const snap = modelConfigSnapshotFromApiData(data);
+          if (snap) setModelConfigSnapshot(snap);
+        } catch {
+          /* ignore */
+        }
+      })();
+    };
+    window.addEventListener(FLOPS_MODELS_CONFIG_REFRESH_EVENT, onRefresh);
+    return () => window.removeEventListener(FLOPS_MODELS_CONFIG_REFRESH_EVENT, onRefresh);
   }, [token, getAuthHeaders]);
 
   const modelOptions = useMemo(() => {
