@@ -9,6 +9,7 @@ import Devices from './pages/Devices';
 import ToolTest from './pages/ToolTest';
 import Settings from './pages/Settings';
 import Downloads from './pages/Downloads';
+import DownloadFrn from './pages/DownloadFrn';
 import { DisplaySettingsProvider } from './context/DisplaySettingsContext.jsx';
 import './App.css';
 
@@ -144,6 +145,14 @@ function AppRoutes() {
         element={
           <ProtectedRoute>
             <Downloads />
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/download_frn"
+        element={
+          <ProtectedRoute>
+            <DownloadFrn />
           </ProtectedRoute>
         }
       />

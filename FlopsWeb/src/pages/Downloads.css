@@ -227,9 +227,31 @@
   transition: transform 120ms ease, filter 120ms ease;
 }
 
+button.downloads-primary {
+  font: inherit;
+  cursor: pointer;
+}
+
 .downloads-primary:hover {
   transform: translateY(-1px);
   filter: brightness(1.05);
+}
+
+.downloads-inline-link {
+  appearance: none;
+  border: 0;
+  background: none;
+  padding: 0;
+  margin: 0;
+  color: rgba(107, 255, 181, 0.95);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  cursor: pointer;
+  font: inherit;
+}
+
+.downloads-inline-link:hover {
+  color: rgba(140, 255, 205, 1);
 }
 
 .downloads-secondary {
@@ -390,6 +412,37 @@
 .downloads-row-actions {
   display: flex;
   gap: 8px;
+}
+
+/* FRN 专页等：卡片纵向堆叠，避免 nth-child 桌面分列规则打乱排版 */
+.downloads-grid--stack .downloads-card {
+  grid-column: span 12;
+}
+
+.download-frn-list {
+  margin: 0;
+  padding: 0 0 0 1.1em;
+  color: rgba(255, 255, 255, 0.78);
+  font-size: 14px;
+  line-height: 1.65;
+}
+
+.download-frn-list li {
+  margin: 0 0 10px;
+}
+
+.download-frn-list li:last-child {
+  margin-bottom: 0;
+}
+
+.download-frn-list strong {
+  color: rgba(255, 255, 255, 0.92);
+  font-weight: 650;
+}
+
+.download-frn-list code {
+  font-size: 12px;
+  color: rgba(255, 200, 120, 0.95);
 }
 
 @media (min-width: 900px) {
