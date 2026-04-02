@@ -2332,8 +2332,8 @@ async def test_tool_stream(
     async def event_stream():
         nonlocal domain_path, tool_name, arguments, user_id, INDEX
         try:
-            # local_*：与 test_tool 相同轮询，最后发一条 tool_result（不流式）
-            if tool_name.startswith("local_"):
+            # local_* 与 install_skill_on_executor：与 test_tool 相同经 WS run_tool，可转发执行端流式 chunk
+            if tool_name.startswith("local_") or tool_name == "install_skill_on_executor":
                 if not redis_client_user:
                     yield f"data: {json.dumps({'type': 'tool_result', 'index': INDEX, 'tool_name': tool_name, 'result': {'success': False, 'error': 'Redis not available for local executor'}}, ensure_ascii=False)}\n\n"
                     return
@@ -2374,11 +2374,38 @@ async def test_tool_stream(
                 if not redis_client_user.exists(executor_key):
                     yield f"data: {json.dumps({'type': 'tool_result', 'index': INDEX, 'tool_name': tool_name, 'result': {'success': False, 'error': f'Executor {active_device_id} is offline'}}, ensure_ascii=False)}\n\n"
                     return
+                try:
+                    executor_data = json.loads(redis_client_user.get(executor_key))
+                except Exception:
+                    executor_data = {}
+                required_caps = LOCAL_TOOL_CAPABILITY_REQUIREMENTS.get(tool_name) or []
+                executor_caps = executor_data.get("capabilities") if isinstance(executor_data, dict) else []
+                if not isinstance(executor_caps, list):
+                    executor_caps = []
+                missing = [c for c in required_caps if c not in executor_caps]
+                if missing:
+                    yield f"data: {json.dumps({'type': 'tool_result', 'index': INDEX, 'tool_name': tool_name, 'result': {'success': False, 'error': f'Executor {active_device_id} missing capabilities: {missing}'}}, ensure_ascii=False)}\n\n"
+                    return
                 # 模拟 LLM 流式：先发 tool_call_start / delta / ready / executing
                 async for ev in _emit_tool_call_streaming():
                     yield ev
                 task_id = uuid.uuid4().hex
-                timeout_seconds = _tool_wait_timeout_seconds(tool_name, arguments)
+                if tool_name == "install_skill_on_executor":
+                    prep = await _flops_prepare_local_install_skill(user_id=user_id, arguments=arguments)
+                    if not prep.get("success"):
+                        yield f"data: {json.dumps({'type': 'tool_result', 'index': INDEX, 'tool_name': tool_name, 'result': {'success': False, 'error': prep.get('error') or 'Skill install preparation failed'}}, ensure_ascii=False)}\n\n"
+                        return
+                    inner_args = prep.get("inner_arguments")
+                    if not isinstance(inner_args, dict):
+                        yield f"data: {json.dumps({'type': 'tool_result', 'index': INDEX, 'tool_name': tool_name, 'result': {'success': False, 'error': 'Internal error: missing inner_arguments for skill install'}}, ensure_ascii=False)}\n\n"
+                        return
+                    run_tool_name = "_flops_install_skill_extract"
+                    run_arguments = inner_args
+                    timeout_seconds = _tool_wait_timeout_seconds(run_tool_name, inner_args)
+                else:
+                    run_tool_name = tool_name
+                    run_arguments = arguments
+                    timeout_seconds = _tool_wait_timeout_seconds(tool_name, arguments)
                 result_queue: asyncio.Queue = asyncio.Queue()
 
                 def _test_stream_sink(delta: dict) -> None:
@@ -2389,8 +2416,8 @@ async def test_tool_stream(
                         user_id=user_id,
                         device_id=active_device_id,
                         task_id=task_id,
-                        tool_name=tool_name,
-                        arguments=arguments,
+                        tool_name=run_tool_name,
+                        arguments=run_arguments,
                         stream_sink=_test_stream_sink,
                         timeout_seconds=timeout_seconds,
                     )
@@ -5251,11 +5278,17 @@ async def _flops_prepare_local_install_skill(*, user_id: str, arguments: Dict[st
     except Exception:
         _clawhub_proxy = None
 
-    resolved_version: str
+    resolved_version: str = ""
     registry_base: str = ""
+    cos_url: Optional[str] = None
+    zip_bytes: Optional[bytes] = None
+    cache_key: str = ""
+
     try:
         async with flops_clawhub_client.create_clawhub_httpx_client(proxy=_clawhub_proxy) as client:
-            registry_base = await flops_clawhub_client.discover_registry_base(client, site=site)
+            registry_base = await flops_clawhub_client.discover_registry_base(
+                client, site=site, redis_client=redis_client_user
+            )
             skill = await flops_clawhub_client.fetch_skill_metadata(client, registry_base, slug, token=token)
             blocked = flops_clawhub_client.moderation_blocked(skill)
             if blocked:
@@ -5263,6 +5296,28 @@ async def _flops_prepare_local_install_skill(*, user_id: str, arguments: Dict[st
             resolved_version = flops_clawhub_client.resolve_version(
                 skill, str(version_override) if version_override else None
             )
+            # 与 npm clawhub install 一致：显式 version 时再校验该版本存在
+            if version_override is not None and str(version_override).strip():
+                await flops_clawhub_client.fetch_skill_version_metadata(
+                    client, registry_base, slug, resolved_version, token=token
+                )
+
+            cache_key = _flops_skill_cos_cache_key(reg_id, slug, resolved_version)
+            try:
+                raw_cached = redis_client_user.get(cache_key)
+                if raw_cached:
+                    rec = json.loads(raw_cached.decode("utf-8") if isinstance(raw_cached, bytes) else raw_cached)
+                    if isinstance(rec, dict):
+                        u = str(rec.get("url") or "").strip()
+                        if u.startswith("http://") or u.startswith("https://"):
+                            cos_url = u
+            except Exception:
+                cos_url = None
+
+            if not cos_url:
+                zip_bytes = await flops_clawhub_client.download_skill_zip(
+                    client, registry_base, slug, resolved_version, token=token
+                )
     except httpx.HTTPStatusError as e:
         body = ""
         try:
@@ -5276,39 +5331,11 @@ async def _flops_prepare_local_install_skill(*, user_id: str, arguments: Dict[st
     except Exception as e:
         return {"success": False, "error": f"ClawHub fetch failed: {e}"}
 
-    cache_key = _flops_skill_cos_cache_key(reg_id, slug, resolved_version)
-    cos_url: Optional[str] = None
-    try:
-        raw_cached = redis_client_user.get(cache_key)
-        if raw_cached:
-            rec = json.loads(raw_cached.decode("utf-8") if isinstance(raw_cached, bytes) else raw_cached)
-            if isinstance(rec, dict):
-                u = str(rec.get("url") or "").strip()
-                if u.startswith("http://") or u.startswith("https://"):
-                    cos_url = u
-    except Exception:
-        cos_url = None
-
     if not cos_url:
+        if zip_bytes is None:
+            return {"success": False, "error": "ClawHub zip download missing after metadata fetch"}
         if not registry_base:
             return {"success": False, "error": "ClawHub registry base missing after metadata fetch"}
-        try:
-            async with flops_clawhub_client.create_clawhub_httpx_client(proxy=_clawhub_proxy) as client:
-                zip_bytes = await flops_clawhub_client.download_skill_zip(
-                    client, registry_base, slug, resolved_version, token=token
-                )
-        except httpx.HTTPStatusError as e:
-            body = ""
-            try:
-                body = (e.response.text or "")[:800]
-            except Exception:
-                body = ""
-            return {
-                "success": False,
-                "error": f"ClawHub HTTP {e.response.status_code}: {body or e.response.reason_phrase}",
-            }
-        except Exception as e:
-            return {"success": False, "error": f"ClawHub zip download failed: {e}"}
 
         safe_reg = _flops_sanitize_cos_path_segment(reg_id)
         safe_slug = _flops_sanitize_cos_path_segment(slug)

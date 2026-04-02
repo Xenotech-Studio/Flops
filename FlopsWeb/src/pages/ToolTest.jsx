@@ -87,11 +87,12 @@ function setStoredCollapsed(collapsed) {
   } catch (_) {}
 }
 
-/** 当前支持在页面上测试的工具名 */
+/** 当前支持在页面上测试的工具名（须与 server.py TOOLS_TESTABLE 对齐） */
 const TESTABLE_TOOLS = new Set([
   'search_engine', 'read_pages',
   'get_current_time', 'get_weather', 'get_lunar_calendar', 'get_moon_phase',
   'local_list_files', 'local_read_file', 'local_write_file', 'local_edit_file', 'local_exec_command', 'local_detect_run_summary', 'local_cursor_agent',
+  'install_skill_on_executor',
   'get_doc_tree', 'delete_doc', 'move_doc', 'read_doc', 'import_to_doc',
   'typer_test', 'progress_test', 'generate_article_test',
 ]);
@@ -100,8 +101,12 @@ function isTestable(toolName) {
   return TESTABLE_TOOLS.has(toolName);
 }
 
+/** 需选执行端、经 WebSocket run_tool 的工具（与 server 侧 local_* / install_skill 路由一致） */
 function isExecutorTool(toolName) {
-  return typeof toolName === 'string' && toolName.startsWith('local_');
+  return (
+    typeof toolName === 'string' &&
+    (toolName.startsWith('local_') || toolName === 'install_skill_on_executor')
+  );
 }
 
 const STORAGE_KEY_EXECUTOR = 'flops_tool_test_executor_id';
@@ -1645,9 +1650,52 @@ function ExecutorToolTestPanel({ domainPath, toolName, getAuthHeaders, executorI
   const [oldString, setOldString] = useState(stored.oldString ?? '');
   const [newString, setNewString] = useState(stored.newString ?? '');
 
+  const [skillSlug, setSkillSlug] = useState(stored.skillSlug ?? '');
+  const [skillVersion, setSkillVersion] = useState(stored.skillVersion ?? '');
+  const [skillsRelativePath, setSkillsRelativePath] = useState(stored.skillsRelativePath ?? '');
+  const [skillOverwrite, setSkillOverwrite] = useState(Boolean(stored.skillOverwrite));
+  const [clawhubSite, setClawhubSite] = useState(stored.clawhubSite ?? '');
+
   useEffect(() => {
-    setStoredParams(toolName, { path, maxDepth, maxBytes, command, cwd, timeoutSeconds, description: execDescription, prompt, content, oldString, newString });
-  }, [toolName, path, maxDepth, maxBytes, command, cwd, timeoutSeconds, execDescription, prompt, content, oldString, newString]);
+    if (toolName === 'install_skill_on_executor') return;
+    setStoredParams(toolName, {
+      path,
+      maxDepth,
+      maxBytes,
+      command,
+      cwd,
+      timeoutSeconds,
+      description: execDescription,
+      prompt,
+      content,
+      oldString,
+      newString,
+    });
+  }, [
+    toolName,
+    path,
+    maxDepth,
+    maxBytes,
+    command,
+    cwd,
+    timeoutSeconds,
+    execDescription,
+    prompt,
+    content,
+    oldString,
+    newString,
+  ]);
+
+  useEffect(() => {
+    if (toolName !== 'install_skill_on_executor') return;
+    setStoredParams(toolName, {
+      skillSlug,
+      skillVersion,
+      skillsRelativePath,
+      skillOverwrite,
+      clawhubSite,
+    });
+  }, [toolName, skillSlug, skillVersion, skillsRelativePath, skillOverwrite, clawhubSite]);
 
   const runTest = async (args) => {
     const fullArgs = { ...args, executor_id: executorId };
@@ -1717,6 +1765,18 @@ function ExecutorToolTestPanel({ domainPath, toolName, getAuthHeaders, executorI
         return;
       }
       runTest({ prompt: prompt.trim(), cwd: cwd.trim() || undefined });
+    } else if (toolName === 'install_skill_on_executor') {
+      const slug = skillSlug.trim();
+      if (!slug) {
+        setError('请填写 skill_slug');
+        return;
+      }
+      const args = { registry: 'clawhub', skill_slug: slug };
+      if (skillVersion.trim()) args.version = skillVersion.trim();
+      if (skillsRelativePath.trim()) args.skills_relative_path = skillsRelativePath.trim();
+      if (skillOverwrite) args.overwrite = true;
+      if (clawhubSite.trim()) args.clawhub_site = clawhubSite.trim();
+      runTest(args);
     }
   };
 
@@ -1778,6 +1838,43 @@ function ExecutorToolTestPanel({ domainPath, toolName, getAuthHeaders, executorI
           <>
             <label><span>任务描述（prompt）</span><textarea value={prompt} onChange={(e) => setPrompt(e.target.value)} rows={4} placeholder="分析项目结构并输出 README 摘要" /></label>
             <label><span>工作目录（可选，相对 workspace_root）</span><input type="text" value={cwd} onChange={(e) => setCwd(e.target.value)} placeholder="FlowSeries/Flops" /></label>
+          </>
+        )}
+        {toolName === 'install_skill_on_executor' && (
+          <>
+            <p className="tool-test-form-hint">
+              从 ClawHub 拉取技能 zip，经服务端缓存后由执行端下载解压到 workspace 下 skills/。需 Redis、COS；执行端须具备 executor.skills.install。
+            </p>
+            <label>
+              <span>skill_slug</span>
+              <input
+                type="text"
+                value={skillSlug}
+                onChange={(e) => setSkillSlug(e.target.value)}
+                placeholder={'与 clawhub install <slug> 一致'}
+              />
+            </label>
+            <label>
+              <span>version（可选）</span>
+              <input type="text" value={skillVersion} onChange={(e) => setSkillVersion(e.target.value)} placeholder="留空则安装 latest" />
+            </label>
+            <label>
+              <span>skills_relative_path（可选）</span>
+              <input
+                type="text"
+                value={skillsRelativePath}
+                onChange={(e) => setSkillsRelativePath(e.target.value)}
+                placeholder="须以 skills/ 开头，如 skills/my-pack"
+              />
+            </label>
+            <label className="tool-test-form-checkbox">
+              <input type="checkbox" checked={skillOverwrite} onChange={(e) => setSkillOverwrite(e.target.checked)} />
+              <span>overwrite（目标目录已存在时先删除再写入）</span>
+            </label>
+            <label>
+              <span>clawhub_site（可选）</span>
+              <input type="text" value={clawhubSite} onChange={(e) => setClawhubSite(e.target.value)} placeholder="默认 https://clawhub.ai" />
+            </label>
           </>
         )}
         <button type="submit" disabled={loading}>{loading ? '执行中…' : '执行'}</button>
