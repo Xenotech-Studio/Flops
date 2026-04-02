@@ -142,3 +142,59 @@ async def close_tool_packages_handler(package_paths, user_id: str, conversation_
         }
     )
 
+
+async def select_default_executor_for_current_session_handler(
+    executor_id: str,
+    user_id: str,
+    conversation_id: str,
+):
+    """
+    将「当前对话的默认执行端」设为指定 device_id（须为该用户已注册的执行端）。
+    之后在本对话中调用 local_* / install_skill_on_executor 时可省略 executor_id（多机在线时仍建议显式传参）。
+    """
+    ex_id = str(executor_id or "").strip()
+    if not ex_id:
+        return {"success": False, "error": "executor_id 不能为空"}
+
+    key = f"conversation:{user_id}:{conversation_id}"
+    if not (redis_client_user and redis_client_user.exists(key)):
+        return {"success": False, "error": "Conversation not found"}
+
+    devices_key = f"local_executors:{user_id}"
+    try:
+        registered = redis_client_user.smembers(devices_key) or set()
+    except Exception:
+        registered = set()
+
+    def _norm(x):
+        if x is None:
+            return ""
+        if isinstance(x, bytes):
+            return x.decode("utf-8", errors="replace").strip()
+        return str(x).strip()
+
+    reg_ids = {_norm(x) for x in registered if _norm(x)}
+    if reg_ids and ex_id not in reg_ids:
+        return {
+            "success": False,
+            "error": f"执行端 {ex_id} 未在该用户下注册（或已失效）。请从运行时简报中的在线执行端列表选取 device_id。",
+            "registered_device_ids_sample": sorted(reg_ids)[:20],
+        }
+
+    conversation = load_merged_conversation(redis_client_user, key)
+    if not conversation:
+        return {"success": False, "error": "Conversation not found"}
+
+    conversation["session_default_executor_id"] = ex_id
+    # 兼容仍读取 active_executor_id 的旧路径
+    conversation["active_executor_id"] = ex_id
+    save_merged_conversation(redis_client_user, key, conversation)
+
+    return truncate_tool_output(
+        {
+            "success": True,
+            "session_default_executor_id": ex_id,
+            "message": f"已设置当前对话的默认执行端为 {ex_id}",
+        }
+    )
+

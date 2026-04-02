@@ -22,7 +22,7 @@ from collections.abc import AsyncIterator
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from types import SimpleNamespace
 from pathlib import Path
-from user_system import register_user_apis, init_user_redis, file_to_url, create_get_current_user_id_dependency, check_access_token, get_user_id_from_token
+from user_system import register_user_apis, init_user_redis, file_to_url, bytes_to_cos_url, create_get_current_user_id_dependency, check_access_token, get_user_id_from_token
 try:
     # config.py 被 gitignore，真实管理员列表应只放这里
     from config import ADMIN_USER_IDS as _ADMIN_USER_IDS  # type: ignore
@@ -34,6 +34,13 @@ try:
     from config import FLOPS_AGENT_MAX_STEPS as _FLOPS_AGENT_MAX_STEPS  # type: ignore
 except Exception:
     _FLOPS_AGENT_MAX_STEPS = None
+
+try:
+    from config import CLAWHUB_TOKEN as _CONFIG_CLAWHUB_TOKEN  # type: ignore
+except Exception:
+    _CONFIG_CLAWHUB_TOKEN = None
+
+import flops_clawhub_client
 
 ADMIN_USER_IDS = tuple(_ADMIN_USER_IDS)
 import litellm
@@ -53,6 +60,7 @@ from tools.navigation import (
     set_redis_client,
     open_tool_packages_handler,
     close_tool_packages_handler,
+    select_default_executor_for_current_session_handler,
 )
 from tools.general.tools import get_current_time_handler, get_moon_phase_handler, get_weather_handler, get_lunar_calendar_handler
 from tools.flowtask.tools import get_tasks_handler
@@ -344,6 +352,29 @@ def init_tool_registry():
             },
         },
         close_tool_packages_handler,
+    )
+
+    register_tool(
+        "/tools",
+        "select_default_executor_for_current_session",
+        {
+            "type": "function",
+            "function": {
+                "name": "select_default_executor_for_current_session",
+                "description": "设置「当前对话的默认执行端」（device_id）。新对话初始未选择；执行 local_* 或 install_skill_on_executor 需要目标端时，多机在线且未传 executor_id 前应先调用本工具或显式传 executor_id。参数须为运行时简报中在线执行端的 device_id。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "executor_id": {
+                            "type": "string",
+                            "description": "目标执行端 device_id（与简报中「在线执行端」列表一致）。",
+                        }
+                    },
+                    "required": ["executor_id"],
+                },
+            },
+        },
+        select_default_executor_for_current_session_handler,
     )
     
     # 注册通用工具（/tools/general 路径）
@@ -689,6 +720,11 @@ def init_tool_registry():
             if _tdef:
                 register_tool(_domain_path, _tname, _tdef, None)
 
+    for _tname in ("install_skill_on_executor",):
+        _tdef = next((t for t in LOCAL_EXECUTOR_TOOLS if (t.get("function") or {}).get("name") == _tname), None)
+        if _tdef:
+            register_tool("/tools/skills", _tname, _tdef, None)
+
     # 新系统：不再注册 exit_tool_package / enter_tool_package
 
 
@@ -785,20 +821,15 @@ async def execute_tool(
     except Exception as _e:
         pass
 
-    # local_* 工具通过本地执行器路由，不在云端直接执行
-    if function_name.startswith("local_"):
-        # 执行端工具必须先打开对应工具包才能调用
-        required_domain = None
-        for dom, tools_list in LOCAL_EXECUTOR_TOOLS_BY_DOMAIN.items():
-            if function_name in tools_list:
-                required_domain = dom
-                break
+    # local_* 与 install_skill_on_executor 通过本地执行器路由，不在云端直接执行
+    if _is_local_executor_routed_tool(function_name):
+        required_domain = _required_domain_for_local_executor_tool(function_name)
         if required_domain and required_domain not in (tool_domains or []):
             pkg_info = DOMAIN_INFO.get(required_domain, {})
             pkg_name = pkg_info.get("name") or required_domain
             return {
                 "success": False,
-                "error": f"使用执行端工具 {function_name} 前，请先调用 open_tool_packages 打开对应工具包。",
+                "error": f"使用工具 {function_name} 前，请先调用 open_tool_packages 打开对应工具包。",
                 "required_package_path": required_domain,
                 "required_package_name": pkg_name,
                 "hint": f"先调用 open_tool_packages(package_paths=[\"{required_domain}\"]) 打开「{pkg_name}」后再重试。",
@@ -809,24 +840,24 @@ async def execute_tool(
             return {"success": False, "error": "Conversation not found while executing local tool"}
 
         conv_data = json.loads(redis_client_user.get(conv_key))
+        if not isinstance(conv_data, dict):
+            conv_data = {}
         requested_executor_id = ""
         if isinstance(arguments, dict):
             requested_executor_id = str(arguments.get("executor_id") or "").strip()
 
         online_executors = _list_online_local_executors(user_id)
+        online_ids = _online_executor_device_ids(online_executors)
         required_caps = LOCAL_TOOL_CAPABILITY_REQUIREMENTS.get(function_name) or []
 
-        # 阶段四：如果对话未绑定设备且用户未指定 executor_id，则用“记忆”选择默认执行端
-        explicit_bound = bool(
-            str(conv_data.get("active_executor_id") or conv_data.get("active_device_id") or conv_data.get("bound_device_id") or "").strip()
-        )
-
-        # 显式要求：当在线执行端多于一台且对话未绑定时，必须显式提供 executor_id
-        # 目的：避免在多台机器同时在线时误把命令发到“最近在线”的那台。
-        if not requested_executor_id and not explicit_bound and len(online_executors) > 1:
+        if len(online_executors) > 1 and not _has_local_tool_default_target(
+            conv_data=conv_data,
+            online_executors=online_executors,
+            requested_executor_id=requested_executor_id,
+        ):
             return {
                 "success": False,
-                "error": "Multiple local executors are online. Please specify executor_id for local tool calls.",
+                "error": "Multiple local executors are online. Specify executor_id, or call select_default_executor_for_current_session first.",
                 "requires_executor_id": True,
                 "tool_name": function_name,
                 "required_capabilities": required_caps,
@@ -841,18 +872,8 @@ async def execute_tool(
                     }
                     for ex in online_executors
                 ],
-                "hint": "Retry the same local_* tool call with executor_id set to the target device_id.",
+                "hint": "Pass executor_id on this tool call, or set the session default via select_default_executor_for_current_session(executor_id=...).",
             }
-
-        if not requested_executor_id and not explicit_bound:
-            default_executor_id = _choose_executor_by_memory(
-                user_id=user_id,
-                online_executors=online_executors,
-                tool_name=function_name,
-                required_capabilities=required_caps,
-            )
-        else:
-            default_executor_id = _pick_default_executor_id(conv_data, online_executors)
 
         resolved = None
         if requested_executor_id:
@@ -878,17 +899,18 @@ async def execute_tool(
                     "hint": "Use exact device_id (preferred) or a unique device_name.",
                 }
 
-        active_device_id = (resolved.get("device_id") if isinstance(resolved, dict) else "") or default_executor_id
+        bound_id = _bound_executor_id_from_conversation(conv_data)
+        if isinstance(resolved, dict) and resolved.get("ok") and resolved.get("device_id"):
+            active_device_id = str(resolved.get("device_id") or "").strip()
+        elif bound_id and bound_id in online_ids:
+            active_device_id = bound_id
+        elif len(online_ids) == 1:
+            active_device_id = online_ids[0]
+        else:
+            active_device_id = ""
+
         if not active_device_id:
             return {"success": False, "error": "No online local executor available for this user"}
-
-        # 记录本轮默认执行端，便于后续调用省略 executor_id（不强依赖会话绑定）
-        if not requested_executor_id:
-            try:
-                conv_data["active_executor_id"] = active_device_id
-                redis_client_user.set(conv_key, json.dumps(conv_data))
-            except Exception:
-                pass
 
         executor_key = f"local_executor:{user_id}:{active_device_id}"
         if not redis_client_user.exists(executor_key):
@@ -930,27 +952,49 @@ async def execute_tool(
         task_id = uuid.uuid4().hex
         args = arguments if isinstance(arguments, dict) else {}
         args = _apply_llm_default_timeouts_for_local_tools(function_name, args)
-        if stream_sink and function_name == "local_exec_command":
-            try:
-                stream_sink(
-                    {
-                        "set": {
-                            "executor_timeout_seconds": _executor_effective_timeout_seconds_local_exec(args),
+
+        if function_name == "install_skill_on_executor":
+            prep = await _flops_prepare_local_install_skill(user_id=user_id, arguments=args)
+            if not prep.get("success"):
+                return {
+                    "success": False,
+                    "error": prep.get("error") or "Skill install preparation failed",
+                }
+            inner_args = prep.get("inner_arguments")
+            if not isinstance(inner_args, dict):
+                return {"success": False, "error": "Internal error: missing inner_arguments for skill install"}
+            timeout_seconds = _tool_wait_timeout_seconds("_flops_install_skill_extract", inner_args)
+            result = await _send_run_tool_and_wait_stream(
+                user_id=user_id,
+                device_id=active_device_id,
+                task_id=task_id,
+                tool_name="_flops_install_skill_extract",
+                arguments=inner_args,
+                stream_sink=stream_sink,
+                timeout_seconds=timeout_seconds,
+            )
+        else:
+            if stream_sink and function_name == "local_exec_command":
+                try:
+                    stream_sink(
+                        {
+                            "set": {
+                                "executor_timeout_seconds": _executor_effective_timeout_seconds_local_exec(args),
+                            }
                         }
-                    }
-                )
-            except Exception:
-                pass
-        timeout_seconds = _tool_wait_timeout_seconds(function_name, args)
-        result = await _send_run_tool_and_wait_stream(
-            user_id=user_id,
-            device_id=active_device_id,
-            task_id=task_id,
-            tool_name=function_name,
-            arguments=args,
-            stream_sink=stream_sink,
-            timeout_seconds=timeout_seconds,
-        )
+                    )
+                except Exception:
+                    pass
+            timeout_seconds = _tool_wait_timeout_seconds(function_name, args)
+            result = await _send_run_tool_and_wait_stream(
+                user_id=user_id,
+                device_id=active_device_id,
+                task_id=task_id,
+                tool_name=function_name,
+                arguments=args,
+                stream_sink=stream_sink,
+                timeout_seconds=timeout_seconds,
+            )
         if result.get("success") is False and result.get("error"):
             return result
         try:
@@ -964,8 +1008,8 @@ async def execute_tool(
             pass
         return result
 
-    # 非 local_* 工具走注册表
-    # （local_* 在上面已 return，不会到这里）
+    # 非「执行端路由」工具走注册表
+    # （local_* / install_skill_on_executor 在上面已 return，不会到这里）
     
     # 从注册表获取工具处理函数（新系统：不依赖会话中的“当前目录”状态）
     handler = None
@@ -1016,6 +1060,9 @@ async def execute_tool(
             if function_name == "open_tool_packages":
                 package_paths = arguments.get("package_paths") if isinstance(arguments, dict) else arguments
                 result = await handler(package_paths, user_id, conversation_id)
+            elif function_name == "select_default_executor_for_current_session":
+                raw_ex = (arguments.get("executor_id") if isinstance(arguments, dict) else None)
+                result = await handler(raw_ex, user_id, conversation_id)
             elif function_name == "close_tool_packages":
                 package_paths = arguments.get("package_paths") if isinstance(arguments, dict) else arguments
                 result = await handler(package_paths, user_id, conversation_id)
@@ -2085,7 +2132,7 @@ TOOLS_TESTABLE = frozenset({
     "search_engine", "read_pages",
     "get_current_time", "get_weather", "get_lunar_calendar", "get_moon_phase",
     "typer_test", "progress_test", "generate_article_test",
-    "local_list_files", "local_read_file", "local_write_file", "local_edit_file", "local_exec_command", "local_detect_run_summary", "local_cursor_agent", "local_cursor_agent_list_sessions",
+    "local_list_files", "local_read_file", "local_write_file", "local_edit_file", "local_exec_command", "local_detect_run_summary", "install_skill_on_executor", "local_cursor_agent", "local_cursor_agent_list_sessions",
     "get_doc_tree", "delete_doc", "move_doc", "read_doc", "import_to_doc",
 })
 
@@ -2111,8 +2158,8 @@ async def test_tool(
     if tool_name not in TOOLS_TESTABLE:
         raise HTTPException(status_code=400, detail=f"Tool {tool_name} is not testable via this API")
 
-    # local_* 工具走 WebSocket 下发 run_tool，与对话/流式测试一致
-    if tool_name.startswith("local_"):
+    # local_* 与 install_skill_on_executor 走 WebSocket 下发 run_tool，与对话/流式测试一致
+    if tool_name.startswith("local_") or tool_name == "install_skill_on_executor":
         requested_executor_id = (arguments.get("executor_id") or "").strip()
         if not requested_executor_id:
             raise HTTPException(status_code=400, detail="local tool test requires executor_id in arguments")
@@ -2153,16 +2200,34 @@ async def test_tool(
                 detail=f"Executor {active_device_id} missing capabilities: {missing}",
             )
         task_id = uuid.uuid4().hex
-        timeout_seconds = _tool_wait_timeout_seconds(tool_name, arguments)
-        result = await _send_run_tool_and_wait_stream(
-            user_id=user_id,
-            device_id=active_device_id,
-            task_id=task_id,
-            tool_name=tool_name,
-            arguments=arguments,
-            stream_sink=None,
-            timeout_seconds=timeout_seconds,
-        )
+        if tool_name == "install_skill_on_executor":
+            prep = await _flops_prepare_local_install_skill(user_id=user_id, arguments=arguments)
+            if not prep.get("success"):
+                raise HTTPException(status_code=502, detail=prep.get("error") or "Skill install preparation failed")
+            inner_args = prep.get("inner_arguments")
+            if not isinstance(inner_args, dict):
+                raise HTTPException(status_code=500, detail="Internal error: missing inner_arguments for skill install")
+            timeout_seconds = _tool_wait_timeout_seconds("_flops_install_skill_extract", inner_args)
+            result = await _send_run_tool_and_wait_stream(
+                user_id=user_id,
+                device_id=active_device_id,
+                task_id=task_id,
+                tool_name="_flops_install_skill_extract",
+                arguments=inner_args,
+                stream_sink=None,
+                timeout_seconds=timeout_seconds,
+            )
+        else:
+            timeout_seconds = _tool_wait_timeout_seconds(tool_name, arguments)
+            result = await _send_run_tool_and_wait_stream(
+                user_id=user_id,
+                device_id=active_device_id,
+                task_id=task_id,
+                tool_name=tool_name,
+                arguments=arguments,
+                stream_sink=None,
+                timeout_seconds=timeout_seconds,
+            )
         if not result.get("success", True) and "error" in result:
             return {"success": False, "error": result["error"]}
         return result if isinstance(result, dict) else {"success": True}
@@ -3204,6 +3269,26 @@ LOCAL_EXECUTOR_TOOLS = [
     {
         "type": "function",
         "function": {
+            "name": "install_skill_on_executor",
+            "description": "在指定执行端安装技能（Skill）：从 registry 拉取技能包 zip，解压并落盘到该执行端 workspace 下的 skills/ 目录树（专用能力，非泛化「任意 URL 包」）。首阶段仅 ClawHub；服务端代拉 zip 并上传 COS，Redis 记录 slug+版本 与缓存 URL，执行端从 COS HTTPS 地址下载并解压。默认目录 skills/{skill_slug}/。须打开「Skills 工具包」/tools/skills；多执行端在线时请传 executor_id，或先用 select_default_executor_for_current_session 指定当前对话默认端。需服务端配置腾讯云 COS 凭证（与 file_to_url 相同）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "executor_id": {"type": "string", "description": "可选。目标执行端 device_id；多台在线且会话未绑定时必填。"},
+                    "registry": {"type": "string", "description": "技能 registry。首阶段仅支持 clawhub。", "enum": ["clawhub"]},
+                    "skill_slug": {"type": "string", "description": "ClawHub 技能 slug（与 clawhub install <slug> 一致）。"},
+                    "version": {"type": "string", "description": "可选。语义化版本；不填则安装 latest。"},
+                    "skills_relative_path": {"type": "string", "description": "可选。相对 workspace_root 的安装路径，**必须**以 skills/ 开头，例如 skills/my-skill；不填默认为 skills/{skill_slug}。"},
+                    "overwrite": {"type": "boolean", "description": "可选。若目标目录已存在是否先删除再写入，默认 false。"},
+                    "clawhub_site": {"type": "string", "description": "可选。ClawHub 站点根 URL，默认 https://clawhub.ai。"},
+                },
+                "required": ["registry", "skill_slug"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "local_typer_test",
             "description": "【测试】在本地执行端模拟打字机：逐字输出 message，用于验证工具结果流式。需执行端实现并向 stream 推送 stdout_append。",
             "parameters": {
@@ -3241,6 +3326,7 @@ LOCAL_TOOL_CAPABILITY_REQUIREMENTS = {
     "local_write_file": ["executor.files.write"],
     "local_edit_file": ["executor.files.write"],
     "local_detect_run_summary": ["executor.project.run_summary"],
+    "install_skill_on_executor": ["executor.skills.install"],
     "local_cursor_agent": ["executor.cursor.agent"],
     "local_cursor_agent_list_sessions": ["executor.cursor.agent"],
     "local_typer_test": [],
@@ -3261,6 +3347,20 @@ LOCAL_EXECUTOR_TOOLS_BY_DOMAIN = {
     ],
     "/tools/on_executor/coding": ["local_cursor_agent", "local_cursor_agent_list_sessions"],
 }
+
+
+def _is_local_executor_routed_tool(function_name: str) -> bool:
+    return bool(function_name and function_name.startswith("local_")) or function_name == "install_skill_on_executor"
+
+
+def _required_domain_for_local_executor_tool(function_name: str) -> Optional[str]:
+    for dom, tools in LOCAL_EXECUTOR_TOOLS_BY_DOMAIN.items():
+        if function_name in tools:
+            return dom
+    if function_name == "install_skill_on_executor":
+        return "/tools/skills"
+    return None
+
 
 # 初始化工具注册表（须在 LOCAL_EXECUTOR_TOOLS_BY_DOMAIN / LOCAL_EXECUTOR_TOOLS 定义之后）
 init_tool_registry()
@@ -3284,7 +3384,7 @@ def build_available_tools_for_chat(
     available_tools: List[Dict[str, Any]] = []
     seen_tool_names = set()
     for domain in tool_domains:
-        if domain.startswith("/tools/on_executor"):
+        if domain.startswith("/tools/on_executor") or domain == "/tools/skills":
             if not online_executors:
                 continue
         for tool in get_tools_for_domain(domain):
@@ -3294,7 +3394,7 @@ def build_available_tools_for_chat(
                 tool_name = None
             if not tool_name or tool_name in seen_tool_names:
                 continue
-            if domain.startswith("/tools/on_executor"):
+            if domain.startswith("/tools/on_executor") or domain == "/tools/skills":
                 req = LOCAL_TOOL_CAPABILITY_REQUIREMENTS.get(tool_name) or []
                 if req and any(r not in union_caps for r in req):
                     continue
@@ -3503,19 +3603,55 @@ def _executor_online_state(executor_data: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def _pick_default_executor_id(conversation: Dict[str, Any], online_executors: List[Dict[str, Any]]) -> str:
+def _online_executor_device_ids(online_executors: List[Dict[str, Any]]) -> List[str]:
+    out: List[str] = []
+    for ex in online_executors or []:
+        did = str(ex.get("device_id") or "").strip()
+        if did:
+            out.append(did)
+    return out
+
+
+def _bound_executor_id_from_conversation(conversation: Dict[str, Any]) -> str:
     """
-    选择本轮默认 executor_id。
-    优先：对话显式 active_device_id/bound_device_id；否则：最近在线的一台。
+    会话侧已声明的执行端：显式「当前对话默认」优先，其次历史绑定字段。
+    不含「第一台在线」回退（避免误导模型把排序误当用户选择）。
     """
-    if isinstance(conversation, dict):
-        for k in ["active_executor_id", "active_device_id", "bound_device_id"]:
-            v = str(conversation.get(k) or "").strip()
-            if v:
-                return v
-    if online_executors:
-        return str(online_executors[0].get("device_id") or "").strip()
+    if not isinstance(conversation, dict):
+        return ""
+    for k in ("session_default_executor_id", "active_executor_id", "active_device_id", "bound_device_id"):
+        v = str(conversation.get(k) or "").strip()
+        if v:
+            return v
     return ""
+
+
+def _session_default_executor_id_for_prompt(conversation: Dict[str, Any], online_executors: List[Dict[str, Any]]) -> str:
+    """仅用于简报展示：仅当用户通过工具显式设置 session_default_executor_id 且仍在线时返回。"""
+    sid = str(conversation.get("session_default_executor_id") or "").strip()
+    if not sid:
+        return ""
+    online_ids = set(_online_executor_device_ids(online_executors))
+    return sid if sid in online_ids else ""
+
+
+def _has_local_tool_default_target(
+    *,
+    conv_data: Dict[str, Any],
+    online_executors: List[Dict[str, Any]],
+    requested_executor_id: str,
+) -> bool:
+    if str(requested_executor_id or "").strip():
+        return True
+    online_ids = _online_executor_device_ids(online_executors)
+    if not online_ids:
+        return False
+    bound = _bound_executor_id_from_conversation(conv_data)
+    if bound and bound in online_ids:
+        return True
+    if len(online_ids) == 1:
+        return True
+    return False
 
 
 def _executor_memory_key(user_id: str) -> str:
@@ -3625,58 +3761,6 @@ def _record_executor_memory_success(
 
     _save_executor_memory(user_id, mem)
 
-
-def _choose_executor_by_memory(
-    *,
-    user_id: str,
-    online_executors: List[Dict[str, Any]],
-    tool_name: str,
-    required_capabilities: List[str],
-) -> str:
-    """
-    在用户未指定 executor_id 且对话也未绑定时，用记忆选择默认执行端。
-    策略（v1）：
-    - 优先按工具名的历史成功次数（仅在 online executors 范围内选择）
-    - 再按 required_capabilities 的历史成功次数（求和）
-    - 最后回退最近在线的一台（由阶段三的排序保证）
-    """
-    if not online_executors:
-        return ""
-    online_ids = []
-    for ex in online_executors:
-        did = str(ex.get("device_id") or "").strip()
-        if did:
-            online_ids.append(did)
-    if not online_ids:
-        return ""
-
-    mem = _load_executor_memory(user_id)
-    by_tool = mem.get("by_tool") if isinstance(mem.get("by_tool"), dict) else {}
-    by_cap = mem.get("by_capability") if isinstance(mem.get("by_capability"), dict) else {}
-
-    scores: Dict[str, int] = {did: 0 for did in online_ids}
-
-    # 工具维度权重更高
-    tool_hist = by_tool.get(tool_name) if isinstance(by_tool.get(tool_name), dict) else {}
-    for did in online_ids:
-        stats = tool_hist.get(did) if isinstance(tool_hist.get(did), dict) else {}
-        scores[did] += int(stats.get("count") or 0) * 10
-
-    # 能力维度加权
-    if isinstance(required_capabilities, list):
-        for cap in required_capabilities:
-            if not isinstance(cap, str) or not cap.strip():
-                continue
-            cap_hist = by_cap.get(cap.strip()) if isinstance(by_cap.get(cap.strip()), dict) else {}
-            for did in online_ids:
-                stats = cap_hist.get(did) if isinstance(cap_hist.get(did), dict) else {}
-                scores[did] += int(stats.get("count") or 0)
-
-    # 选分数最高；若全为0则返回最近在线的一台
-    best = max(online_ids, key=lambda did: scores.get(did, 0))
-    if scores.get(best, 0) <= 0:
-        return online_ids[0]
-    return best
 
 # -------------------- Desktop 自动更新（路由与逻辑均在 desktop_update.py） --------------------
 # 在 get_current_user_id 创建后注册
@@ -5074,6 +5158,198 @@ def _executor_effective_timeout_seconds_local_exec(arguments: Dict[str, Any]) ->
     return max(1, min(v, cap))
 
 
+FLOPS_SKILL_COS_CACHE_REDIS_PREFIX = "flops_skill_cos:v1:"
+
+
+def _flops_skill_cos_cache_key(reg_id: str, slug: str, resolved_version: str) -> str:
+    return f"{FLOPS_SKILL_COS_CACHE_REDIS_PREFIX}{reg_id}:{slug}:{resolved_version}"
+
+
+def _flops_sanitize_cos_path_segment(raw: str, *, fallback: str = "x", max_len: int = 200) -> str:
+    s = re.sub(r"[^A-Za-z0-9._-]+", "_", str(raw or "").strip())
+    if not s:
+        s = fallback
+    return s[:max_len]
+
+
+def _normalize_clawhub_skill_slug(raw: Any) -> Optional[str]:
+    s = str(raw or "").strip()
+    if not s or len(s) > 160:
+        return None
+    if any(ch in s for ch in ["/", "\\"]) or ".." in s:
+        return None
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", s):
+        return None
+    return s
+
+
+def _flops_skills_install_relative_path_ok(rel: str) -> bool:
+    """安装目标必须落在 workspace 的 skills/ 树下（专用技能目录）。"""
+    norm = rel.replace("\\", "/").strip("/")
+    if not norm:
+        return False
+    parts = norm.split("/")
+    if parts[0] != "skills":
+        return False
+    if ".." in parts:
+        return False
+    return True
+
+
+async def _flops_prepare_local_install_skill(*, user_id: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    从 ClawHub 解析技能并下载 zip，上传到 COS；Redis 持久记录 registry+slug+version → 缓存 URL。
+    命中缓存则跳过上游下载与 COS 重复上传。生成执行端内部工具参数（HTTPS download_url 指向 COS）。
+    失败时返回 {"success": False, "error": "..."}；成功返回 {"success": True, "inner_arguments": {...}}。
+    """
+    if not redis_client_user:
+        return {"success": False, "error": "Redis unavailable for skill COS cache"}
+
+    reg_id = str(arguments.get("registry") or "clawhub").strip().lower()
+    if reg_id != "clawhub":
+        return {
+            "success": False,
+            "error": f"Unsupported registry '{reg_id}'. Only 'clawhub' is supported in this phase.",
+        }
+
+    slug = _normalize_clawhub_skill_slug(
+        arguments.get("skill_slug") or arguments.get("package_slug") or arguments.get("slug")
+    )
+    if not slug:
+        return {"success": False, "error": "Invalid or missing skill_slug (ClawHub skill slug)."}
+
+    version_override = arguments.get("version")
+    if version_override is not None and str(version_override).strip() == "":
+        version_override = None
+    overwrite = bool(arguments.get("overwrite"))
+
+    rel_raw = str(arguments.get("skills_relative_path") or arguments.get("relative_install_dir") or "").strip()
+    if rel_raw:
+        extract_rel = rel_raw.replace("\\", "/").strip("/")
+        if not _flops_skills_install_relative_path_ok(extract_rel):
+            return {
+                "success": False,
+                "error": "skills_relative_path must start with skills/ (e.g. skills/my-skill) and must not contain '..'.",
+            }
+    else:
+        extract_rel = f"skills/{slug}"
+
+    site = str(arguments.get("clawhub_site") or flops_clawhub_client.DEFAULT_CLAWHUB_SITE).strip()
+    if not site:
+        site = flops_clawhub_client.DEFAULT_CLAWHUB_SITE
+
+    token = None
+    try:
+        if _CONFIG_CLAWHUB_TOKEN and str(_CONFIG_CLAWHUB_TOKEN).strip():
+            token = str(_CONFIG_CLAWHUB_TOKEN).strip()
+    except Exception:
+        token = None
+
+    _clawhub_proxy = None
+    try:
+        _clawhub_proxy = get_llm_proxy_url()
+    except Exception:
+        _clawhub_proxy = None
+
+    resolved_version: str
+    registry_base: str = ""
+    try:
+        async with flops_clawhub_client.create_clawhub_httpx_client(proxy=_clawhub_proxy) as client:
+            registry_base = await flops_clawhub_client.discover_registry_base(client, site=site)
+            skill = await flops_clawhub_client.fetch_skill_metadata(client, registry_base, slug, token=token)
+            blocked = flops_clawhub_client.moderation_blocked(skill)
+            if blocked:
+                return {"success": False, "error": blocked}
+            resolved_version = flops_clawhub_client.resolve_version(
+                skill, str(version_override) if version_override else None
+            )
+    except httpx.HTTPStatusError as e:
+        body = ""
+        try:
+            body = (e.response.text or "")[:800]
+        except Exception:
+            body = ""
+        return {
+            "success": False,
+            "error": f"ClawHub HTTP {e.response.status_code}: {body or e.response.reason_phrase}",
+        }
+    except Exception as e:
+        return {"success": False, "error": f"ClawHub fetch failed: {e}"}
+
+    cache_key = _flops_skill_cos_cache_key(reg_id, slug, resolved_version)
+    cos_url: Optional[str] = None
+    try:
+        raw_cached = redis_client_user.get(cache_key)
+        if raw_cached:
+            rec = json.loads(raw_cached.decode("utf-8") if isinstance(raw_cached, bytes) else raw_cached)
+            if isinstance(rec, dict):
+                u = str(rec.get("url") or "").strip()
+                if u.startswith("http://") or u.startswith("https://"):
+                    cos_url = u
+    except Exception:
+        cos_url = None
+
+    if not cos_url:
+        if not registry_base:
+            return {"success": False, "error": "ClawHub registry base missing after metadata fetch"}
+        try:
+            async with flops_clawhub_client.create_clawhub_httpx_client(proxy=_clawhub_proxy) as client:
+                zip_bytes = await flops_clawhub_client.download_skill_zip(
+                    client, registry_base, slug, resolved_version, token=token
+                )
+        except httpx.HTTPStatusError as e:
+            body = ""
+            try:
+                body = (e.response.text or "")[:800]
+            except Exception:
+                body = ""
+            return {
+                "success": False,
+                "error": f"ClawHub HTTP {e.response.status_code}: {body or e.response.reason_phrase}",
+            }
+        except Exception as e:
+            return {"success": False, "error": f"ClawHub zip download failed: {e}"}
+
+        safe_reg = _flops_sanitize_cos_path_segment(reg_id)
+        safe_slug = _flops_sanitize_cos_path_segment(slug)
+        safe_ver = _flops_sanitize_cos_path_segment(resolved_version, fallback="v")
+        folder = f"skills-cache/{safe_reg}/{safe_slug}/"
+        object_name = f"{safe_ver}.zip"
+        try:
+            cos_url = await asyncio.to_thread(
+                bytes_to_cos_url,
+                zip_bytes,
+                folder_name=folder,
+                object_name=object_name,
+                content_type="application/zip",
+            )
+        except Exception as e:
+            return {"success": False, "error": f"COS upload failed: {e}"}
+
+        record = {
+            "registry": reg_id,
+            "slug": slug,
+            "version": resolved_version,
+            "url": cos_url,
+            "user_id": user_id,
+            "cached_at": datetime.now(timezone.utc).isoformat(),
+        }
+        try:
+            redis_client_user.set(cache_key, json.dumps(record, ensure_ascii=False))
+        except Exception as e:
+            return {"success": False, "error": f"Failed to persist COS cache mapping: {e}"}
+
+    inner: Dict[str, Any] = {
+        "download_url": cos_url,
+        "extract_to_relative": extract_rel,
+        "overwrite": overwrite,
+        "slug": slug,
+        "installed_version": resolved_version,
+        "timeout_seconds": min(1800, int(TOOL_TIMEOUT_CAP_SECONDS)),
+    }
+    return {"success": True, "inner_arguments": inner}
+
+
 def _tool_wait_timeout_seconds(tool_name: str, arguments: Dict[str, Any]) -> float:
     """服务端等待执行端 WebSocket 回包时长；以工具 arguments 为准，缺省字段按一天计。"""
     cap = float(TOOL_TIMEOUT_CAP_SECONDS)
@@ -5109,6 +5385,18 @@ def _tool_wait_timeout_seconds(tool_name: str, arguments: Dict[str, Any]) -> flo
                 s = int(cap)
         if s <= 0:
             s = int(cap)
+        return max(1.0, min(float(s), cap))
+    if tool_name == "_flops_install_skill_extract":
+        raw = arguments.get("timeout_seconds")
+        if raw is None or (isinstance(raw, str) and not str(raw).strip()):
+            s = 1800
+        else:
+            try:
+                s = int(raw)
+            except (TypeError, ValueError):
+                s = 1800
+        if s <= 0:
+            s = 1800
         return max(1.0, min(float(s), cap))
     # 其它 local_*（读文件、列目录等）：不在 schema 暴露超时时，服务端等待一天即可
     if (tool_name or "").startswith("local_"):
@@ -5938,22 +6226,14 @@ async def chat_stream(
     
                     # 可用工具 = /tools 导航 + 已打开包内工具（含执行端包；执行端包仅在有在线执行端时加入且按能力过滤）
                     online_executors = _list_online_local_executors(user_id)
-                    default_executor_id = _pick_default_executor_id(conversation, online_executors)
-                    explicit_bound = bool(
-                        str(
-                            conversation.get("active_executor_id")
-                            or conversation.get("active_device_id")
-                            or conversation.get("bound_device_id")
-                            or ""
-                        ).strip()
-                    )
-                    if not explicit_bound and len(online_executors) > 1:
-                        default_executor_id = ""
+                    session_default_executor_id = _session_default_executor_id_for_prompt(conversation, online_executors)
                     available_tools = build_available_tools_for_chat(opened_packages, online_executors)
                     tool_domains = ["/tools"] + list(opened_packages)
-                    if online_executors and any(p.startswith("/tools/on_executor") for p in opened_packages):
+                    if online_executors and any(
+                        p.startswith("/tools/on_executor") or p == "/tools/skills" for p in opened_packages
+                    ):
                         logger.info(
-                            f"[{request_id}] {get_time_offset(request_start_time)} 已注入执行端包内工具，online_executors={len(online_executors)}, default_executor_id={default_executor_id or 'none'}"
+                            f"[{request_id}] {get_time_offset(request_start_time)} 已注入执行端/Skills 包内工具，online_executors={len(online_executors)}, session_default_executor_id={session_default_executor_id or 'none'}"
                         )
                     
                     logger.info(
@@ -5985,18 +6265,18 @@ async def chat_stream(
                             }
                             for ex in online_executors
                         ],
-                        default_executor_id=default_executor_id or None,
+                        session_default_executor_id=session_default_executor_id or None,
                         executor_memory=_load_executor_memory(user_id),
                         executor_selection_policy={
                             "require_executor_id_when_multiple_online": True,
-                            "notes": "If more than one executor is online and the conversation is not device-bound, local_* calls must include executor_id.",
+                            "notes": "If more than one executor is online and the session default is not set, local_* / install_skill_on_executor must include executor_id or call select_default_executor_for_current_session.",
                         },
                         glossary={
                             "executor": "本地执行端/执行器（桌面端或 headless runtime 注册到服务器的设备）",
                             "executer": "同 executor（用户可能拼写为 executer）",
                             "device_id": "执行端ID（也可称 executor_id）",
-                            "executor_id": "同 device_id；用于 local_* 工具定向到某台执行端",
-                            "default_executor_id": "当前默认/聚焦的执行端。仅一台在线或对话已绑定时有值；多台在线且未绑定时为空，此时 local_* 调用须传 executor_id。用户问「当前用的是哪台」即指此。",
+                            "executor_id": "同 device_id；用于 local_* / install_skill_on_executor 定向到某台执行端",
+                            "session_default_executor_id": "当前对话的默认执行端（仅当已调用 select_default_executor_for_current_session 设置且该端仍在线时有值）。未设置时简报为未选择；多机在线且未设置时须在工具参数中传 executor_id。",
                             "executor.cursor.agent": "执行端已安装 Cursor CLI（cursor 在 PATH），可通过 local_cursor_agent 工具在该端运行 Cursor Agent 完成代码级任务。本系统「支持 Cursor」即指有在线执行端具备此能力。",
                         },
                     )
