@@ -126,7 +126,8 @@
   grid-template-areas:
     "android android android android android android android android android android android android"
     "desktop desktop desktop desktop desktop desktop desktop desktop desktop desktop desktop desktop"
-    "cli cli cli cli cli cli cli cli cli cli cli cli";
+    "cli cli cli cli cli cli cli cli cli cli cli cli"
+    "frn frn frn frn frn frn frn frn frn frn frn frn";
   gap: 14px;
 }
 
@@ -140,6 +141,10 @@
 
 .downloads-card--cli {
   grid-area: cli;
+}
+
+.downloads-card--frn-link {
+  grid-area: frn;
 }
 
 .downloads-card {
@@ -227,31 +232,9 @@
   transition: transform 120ms ease, filter 120ms ease;
 }
 
-button.downloads-primary {
-  font: inherit;
-  cursor: pointer;
-}
-
 .downloads-primary:hover {
   transform: translateY(-1px);
   filter: brightness(1.05);
-}
-
-.downloads-inline-link {
-  appearance: none;
-  border: 0;
-  background: none;
-  padding: 0;
-  margin: 0;
-  color: rgba(107, 255, 181, 0.95);
-  text-decoration: underline;
-  text-underline-offset: 3px;
-  cursor: pointer;
-  font: inherit;
-}
-
-.downloads-inline-link:hover {
-  color: rgba(140, 255, 205, 1);
 }
 
 .downloads-secondary {
@@ -414,7 +397,12 @@ button.downloads-primary {
   gap: 8px;
 }
 
-/* FRN 专页等：卡片纵向堆叠，避免 nth-child 桌面分列规则打乱排版 */
+button.downloads-primary {
+  font: inherit;
+  cursor: pointer;
+}
+
+/* FRN 专页（/download_frn）：纵向堆叠，避免 nth-child 分列干扰 */
 .downloads-grid--stack .downloads-card {
   grid-column: span 12;
 }
@@ -445,6 +433,12 @@ button.downloads-primary {
   color: rgba(255, 200, 120, 0.95);
 }
 
+.downloads-frn-teaser-text {
+  margin: 0 0 14px;
+  max-width: 72ch;
+  line-height: 1.55;
+}
+
 @media (min-width: 900px) {
   .downloads-grid {
     grid-template-areas: none;
@@ -452,7 +446,8 @@ button.downloads-primary {
 
   .downloads-card--desktop,
   .downloads-card--android,
-  .downloads-card--cli {
+  .downloads-card--cli,
+  .downloads-card--frn-link {
     grid-area: auto;
   }
 
@@ -465,6 +460,7 @@ button.downloads-primary {
   .downloads-card:nth-child(1) { grid-column: span 7; }
   .downloads-card:nth-child(2) { grid-column: span 5; }
   .downloads-card:nth-child(3) { grid-column: span 12; }
+  .downloads-card:nth-child(4) { grid-column: span 12; }
   .downloads-split {
     grid-template-columns: 1fr 1fr;
   }
