@@ -5,6 +5,7 @@ import './Downloads.css';
 const API_DESKTOP_RELEASES = '/api/desktop-update/releases';
 const API_ANDROID_LATEST = '/api/android-update/latest';
 const API_CLI_INFO = '/api/cli/info';
+
 function normalizeList(v) {
   return Array.isArray(v) ? v : [];
 }
@@ -73,6 +74,7 @@ export default function Downloads() {
         const mac = macRes.status === 'fulfilled' && macRes.value.ok ? pickFirst(macRes.value.j) : null;
         const and = androidRes.status === 'fulfilled' && androidRes.value.ok ? androidRes.value.j : null;
         const cli = cliRes.status === 'fulfilled' && cliRes.value.ok ? cliRes.value.j : null;
+
         setDesktopWin(win);
         setDesktopMac(mac);
         setAndroidLatest(and);
@@ -132,11 +134,7 @@ export default function Downloads() {
         <div className="downloads-hero-badge">Release Hub</div>
         <h1 className="downloads-title">下载</h1>
         <p className="downloads-subtitle">
-          这里汇总了已发布的各平台下载与安装方式（Desktop / Android / CLI）。FlopsResourceNode（FRN）有{' '}
-          <button type="button" className="downloads-inline-link" onClick={() => navigate('/download_frn')}>
-            独立说明与下载页
-          </button>
-          。
+          这里汇总了已发布的各平台下载与安装方式（Desktop / Android / CLI）。
         </p>
       </div>
 
@@ -313,7 +311,7 @@ export default function Downloads() {
             {cliInfo?.note ? <div className="downloads-footnote">{cliInfo.note}</div> : null}
           </div>
 
-          <div className="downloads-card downloads-card--frn-teaser">
+          <div className="downloads-card downloads-card--frn-link">
             <div className="downloads-card-head">
               <div>
                 <div className="downloads-card-kicker">Resource Node</div>
@@ -321,11 +319,11 @@ export default function Downloads() {
               </div>
               <div className="downloads-card-tag">专页</div>
             </div>
-            <p className="downloads-muted" style={{ marginTop: 0, marginBottom: 12, maxWidth: '72ch' }}>
-              本机 Ollama 与 Flops 云端的资源节点：托盘桌面版与 headless 命令行安装、使用说明与下载已集中到独立页面。
+            <p className="downloads-muted downloads-frn-teaser-text">
+              在本机运行 Ollama 等资源、通过隧道提供给云端使用的说明与安装包，请前往独立页面查看与下载。
             </p>
             <button type="button" className="downloads-primary" onClick={() => navigate('/download_frn')}>
-              打开 FRN 说明与下载
+              进入 FRN 专页
             </button>
           </div>
         </div>
