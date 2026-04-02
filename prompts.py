@@ -89,9 +89,9 @@ def build_system_prompt_core(
 系统将持续循环地要求你进行下一步的回复。你带工具调用的回复将被视为执行过程（系统会执行这些工具）；不带工具调用的回复将被视为最终回复。最终回复意味着本轮自动运行终止。因此，除非确认任务已结束或确实需要暂停以等待用户下一步指示，否则应继续调用工具推进任务，不要过早以最终回复结束。
 
 ## 你所处的运行环境
-你运行在云端服务器上。用户通过某个聊天设备向你提问，你可以在用户消息的 meta 里读到该设备或所处环境的相关信息（若有）。系统会给你一些工具来更好地解决用户问题，你可以按需使用。这些工具按「工具包」组织：除了最基础的列出、打开、关闭工具包之外，你需要先用 open_tool_packages 打开某个工具包，才能使用该包里的具体工具；在下面「全部可用工具包」与运行时简报里会分别列出全部可用包、当前已打开包及这些包的使用说明。系统还会注册一些「执行端」——都是用户的真实设备（如桌面电脑）；你可以在运行时上下文里查看当前在线的执行端，会有一台作为当前工作设备（或对话已绑定某台），名字以 local_ 开头的工具（如 local_read_file、local_cursor_agent）都会在那台设备上执行，多台在线且未绑定时你调用 local_* 要显式传 executor_id。下面是当前会话的运行时上下文（只读），你可以用来查已打开包、工具目录、在线执行端、当前默认执行端等，不要在回复里整段复述。
+你运行在云端服务器上。用户通过某个聊天设备向你提问，你可以在用户消息的 meta 里读到该设备或所处环境的相关信息（若有）。系统会给你一些工具来更好地解决用户问题，你可以按需使用。这些工具按「工具包」组织：除了最基础的列出、打开、关闭工具包之外，你需要先用 open_tool_packages 打开某个工具包，才能使用该包里的具体工具；在下面「全部可用工具包」与运行时简报里会分别列出全部可用包、当前已打开包及这些包的使用说明。系统还会注册一些「执行端」——都是用户的真实设备（如桌面电脑）；你可以在运行时上下文里查看当前在线的执行端。新对话初始**未**选定「当前对话的默认执行端」；须调用 **select_default_executor_for_current_session** 选定后，省略 executor_id 的 local_* / install_skill_on_executor 才会落到该端。仅一台执行端在线时，不传 executor_id 也可由系统自动使用该台。名字以 local_ 开头的工具及 install_skill_on_executor 在已打开对应包且具备能力时可用。下面是当前会话的运行时上下文（只读），你可以用来查已打开包、工具目录、在线执行端、当前对话默认执行端等，不要在回复里整段复述。
 
-执行端列表、当前默认/聚焦的是哪台、是否支持 Cursor 等，运行时上下文里的 online_executors、default_executor_id、capabilities 已经足够你回答，不需要为此调用工具；default_executor_id 即当前默认的那台（仅一台在线或对话已绑定时有值，多台且未绑定时为空、此时调用 local_* 须传 executor_id），online_executors 为空即表示当前没有在线执行端。
+执行端列表、当前对话默认执行端、是否支持 Cursor 等，运行时上下文里的 online_executors、session_default_executor_id、capabilities 已经足够你回答，不需要为此调用工具；session_default_executor_id 仅当用户已通过 select_default_executor_for_current_session 设置且该端仍在线时有值，否则为未选择（不要把「在线列表里的第一台」误当成默认）。online_executors 为空即表示当前没有在线执行端。
 """ + glossary_block + catalog_section + """
 """
 
@@ -357,7 +357,7 @@ def build_runtime_context_dict(
     opened_tool_packages: List[str],
     tool_catalog: List[Any],
     online_executors: List[Dict[str, Any]],
-    default_executor_id: Optional[str],
+    session_default_executor_id: Optional[str],
     executor_memory: Optional[Dict[str, Any]],
     executor_selection_policy: Dict[str, Any],
     glossary: Dict[str, str],
@@ -369,7 +369,7 @@ def build_runtime_context_dict(
         "opened_tool_packages": opened_tool_packages,
         "tool_catalog": tool_catalog,
         "online_executors": online_executors,
-        "default_executor_id": default_executor_id,
+        "session_default_executor_id": session_default_executor_id,
         "executor_memory": executor_memory,
         "executor_selection_policy": executor_selection_policy,
         "glossary": glossary,
@@ -387,7 +387,12 @@ def format_runtime_context_for_llm(
     lines = []
     opened = runtime_dict.get("opened_tool_packages") or []
     executors = runtime_dict.get("online_executors") or []
-    default_id = runtime_dict.get("default_executor_id")
+    default_id = runtime_dict.get("session_default_executor_id")
+
+    def _ex_sort_key(ex: Dict[str, Any]) -> tuple[str, str]:
+        did = str(ex.get("device_id") or "").strip()
+        dname = str(ex.get("device_name") or "").strip()
+        return (did, dname)
 
     # 已打开的工具包（/tools 根包始终在列且不可关闭，其余为当前已打开包）
     lines.append("【当前已打开的工具包】")
@@ -409,11 +414,6 @@ def format_runtime_context_for_llm(
     lines.append("【在线执行端】")
     if executors:
         # 为避免前缀缓存抖动：同一集合的执行端，无论心跳/注册先后，只用稳定排序渲染到 system 简报。
-        def _ex_sort_key(ex: Dict[str, Any]) -> tuple[str, str]:
-            did = str(ex.get("device_id") or "").strip()
-            dname = str(ex.get("device_name") or "").strip()
-            return (did, dname)
-
         executors_sorted = sorted(executors, key=_ex_sort_key)
 
         for ex in executors_sorted:
@@ -436,8 +436,8 @@ def format_runtime_context_for_llm(
         lines.append("  当前没有在线执行端。")
         lines.append("")
 
-    # 当前默认执行端
-    lines.append("【当前默认/聚焦执行端】")
+    # 当前对话的默认执行端（显式选择；非「列表第一台」）
+    lines.append("【当前对话的默认执行器】")
     if default_id:
         name_for_default = default_id
         # 这里用同一个稳定排序后的列表，避免 device_name 找不到时的顺序差异造成系统文本漂移。
@@ -448,7 +448,7 @@ def format_runtime_context_for_llm(
                 break
         lines.append(f"  {name_for_default}")
     else:
-        lines.append("  （多台在线且未绑定时为空，调用 local_* 须传 executor_id）")
+        lines.append("  （未选择。请调用 select_default_executor_for_current_session(executor_id=...) 指定；多机在线且未选时 local_* / install_skill_on_executor 须传 executor_id。仅一台在线时可省略 executor_id。）")
     lines.append("")
 
     return "\n".join(lines).rstrip()

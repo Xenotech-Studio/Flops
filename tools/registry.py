@@ -9,6 +9,7 @@
 /tools/search_engine - 搜索引擎 + 读页面工具包（search_engine 得链接列表，read_pages 取页面正文）
 /tools/on_executor/basic - 执行端基础工具包（列目录、读文件、执行命令、探测运行方式）
 /tools/on_executor/coding - 执行端编程工具包（Cursor Agent）
+/tools/skills - Skills 工具包（从 registry 安装技能到执行端；未来将支持 invoke_skill 等）
 """
 from typing import List
 
@@ -39,6 +40,10 @@ DOMAIN_INFO = {
     "/tools/flowdoc": {
         "name": "FlowDoc 文档工具包",
         "description": "与 FlowDoc 文档树与富文本文档协作：获取文档树、创建并「录」Markdown 文档、停止录制并保存。需配置 FlowDoc 认证。",
+    },
+    "/tools/skills": {
+        "name": "Skills 工具包",
+        "description": "从 registry（首阶段 ClawHub）将技能安装到已连接执行端的 workspace/skills/ 树；未来将支持 invoke_skill 等。需有在线执行端、具备 executor.skills.install 且打开本包后可用。",
     },
     "/tools/on_executor/basic": {
         "name": "执行端基础工具包",
@@ -73,8 +78,11 @@ PACKAGE_SYSTEM_PROMPTS = {
 - start_doc_recording：**按下「录音」键**。在 FlowDoc 里创建一篇文档（传 parent_id、title），之后你输出的每一段话都会被「录」进这篇文档——录的是 **Markdown 文档**（标题、段落、列表、代码块、表格等），不是对用户说的聊天。所以：调用返回后，**直接开始「说」文档内容**（用 Markdown），不要先对用户说「开始录了」「文档已创建」「该文档将包含…」——那些话也会被录进去，文档就会空或错乱。
 - stop_doc_recording：**按停止键**。传入 start_doc_recording 返回的 doc_id，刚才「录」下的内容会保存。调用后你再说的话才恢复为普通聊天；对用户说「已保存」「需要修改吗」请放在调用 stop_doc_recording **之后**。
 - 正确顺序：start_doc_recording → **直接输出整篇文档的 Markdown** → stop_doc_recording → 再对用户总结或询问。""",
+    "/tools/skills": """## Skills 工具包（已打开）
+- install_skill_on_executor：从 registry（首阶段 ClawHub）**安装技能**到执行端 workspace 的 **skills/** 目录树（服务端代拉 zip → 上传 COS 并缓存 URL → 执行端从 COS 下载并解压；非泛化「任意 URL 包」）。须具备 executor.skills.install。多机在线且未设置当前对话默认执行端时须传 executor_id，或先调用根工具包中的 select_default_executor_for_current_session。
+- 未来将提供 invoke_skill（执行已安装技能）等，与本包一并按需打开。""",
     "/tools/on_executor/basic": """## 执行端基础工具包（已打开）
-- local_list_files、local_read_file、local_write_file、local_edit_file、local_exec_command、local_detect_run_summary 均在当前默认/指定执行端上执行；多台在线且未绑定时须在调用中传 executor_id。
+- local_list_files、local_read_file、local_write_file、local_edit_file、local_exec_command、local_detect_run_summary、local_typer_test、local_progress_test 均在当前对话默认或参数指定的执行端上执行；多机在线且未设置会话默认时须在调用中传 executor_id（或先 select_default_executor_for_current_session）。
 - 路径参数为相对 workspace_root 或绝对路径；文件类工具支持 path 或 file_path（二选一）。local_read_file 支持 offset/limit 分页续读；local_edit_file 为精确替换（old_string→new_string，可空表示删除）。不确定项目在何路径时可先用 local_list_files 在 workspace_root 下列一层再传。""",
     "/tools/on_executor/coding": """## 执行端编程工具包（已打开）— Cursor 会话语义
 - **会话即线程**：local_cursor_agent 每次调用要么新开一轮 Cursor 会话，要么接着已有会话继续。返回结果中的 session_id 即该轮会话标识；下一轮若要在同一会话中追问，必须把该 session_id 作为 resume_session_id 传入。

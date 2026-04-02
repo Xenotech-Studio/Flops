@@ -81,14 +81,14 @@ def _example_runtime_dict(opened_packages: list):
         "executer": "同 executor（用户可能拼写为 executer）",
         "device_id": "执行端ID（也可称 executor_id）",
         "executor_id": "同 device_id；用于 local_* 工具定向到某台执行端",
-        "default_executor_id": "当前默认/聚焦的执行端。仅一台在线或对话已绑定时有值；多台在线且未绑定时为空，此时 local_* 调用须传 executor_id。用户问「当前用的是哪台」即指此。",
+        "session_default_executor_id": "当前对话的默认执行端（仅当已调用 select_default_executor_for_current_session 设置且该端仍在线时有值）。未设置时简报为未选择。",
         "executor.cursor.agent": "执行端已安装 Cursor CLI（cursor 在 PATH），可通过 local_cursor_agent 工具在该端运行 Cursor Agent 完成代码级任务。本系统「支持 Cursor」即指有在线执行端具备此能力。",
     }
     return build_runtime_context_dict(
         opened_tool_packages=opened_packages,
         tool_catalog=tool_catalog,
         online_executors=online_executors,
-        default_executor_id="dev_demo_001",
+        session_default_executor_id="dev_demo_001",
         executor_memory=None,
         executor_selection_policy={
             "require_executor_id_when_multiple_online": True,

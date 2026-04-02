@@ -30,6 +30,13 @@ FLOWDOC_API_BASE_URL = "https://doc.xenotech.studio"
 ADMIN_USER_IDS = ("steven",)
 
 # --------------------
+# 执行端技能安装（ClawHub 等）：install_skill_on_executor（须打开 /tools/skills）
+# --------------------
+# 服务端将 zip 上传 COS 后把公网 URL 交给执行端下载；COS 凭证与 user_system.cos_upload.file_to_url 相同（见上方 TENCENT_SECRET_*）。
+# 可选：拉取 ClawHub 私有技能等时使用的 token（与 clawhub CLI 一致，Bearer）。
+# CLAWHUB_TOKEN = "clh_..."
+
+# --------------------
 # 执行器（Core）与 WebSocket 兼容
 # --------------------
 # 本机执行器连服务器 WebSocket 时会在首包 auth 中上报 core_version；低于此 semver 的版本会被拒绝。
