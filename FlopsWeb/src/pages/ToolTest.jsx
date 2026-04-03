@@ -92,7 +92,7 @@ const TESTABLE_TOOLS = new Set([
   'search_engine', 'read_pages',
   'get_current_time', 'get_weather', 'get_lunar_calendar', 'get_moon_phase',
   'local_list_files', 'local_read_file', 'local_write_file', 'local_edit_file', 'local_exec_command', 'local_detect_run_summary', 'local_cursor_agent',
-  'install_skill_on_executor',
+  'install_skill_on_executor', 'invoke_skill_on_executor',
   'get_doc_tree', 'delete_doc', 'move_doc', 'read_doc', 'import_to_doc',
   'typer_test', 'progress_test', 'generate_article_test',
 ]);
@@ -101,11 +101,13 @@ function isTestable(toolName) {
   return TESTABLE_TOOLS.has(toolName);
 }
 
-/** 需选执行端、经 WebSocket run_tool 的工具（与 server 侧 local_* / install_skill 路由一致） */
+/** 需选执行端、经 WebSocket run_tool 的工具（与 server 侧 local_* / install_skill / invoke_skill 路由一致） */
 function isExecutorTool(toolName) {
   return (
     typeof toolName === 'string' &&
-    (toolName.startsWith('local_') || toolName === 'install_skill_on_executor')
+    (toolName.startsWith('local_') ||
+      toolName === 'install_skill_on_executor' ||
+      toolName === 'invoke_skill_on_executor')
   );
 }
 
@@ -1655,9 +1657,10 @@ function ExecutorToolTestPanel({ domainPath, toolName, getAuthHeaders, executorI
   const [skillsRelativePath, setSkillsRelativePath] = useState(stored.skillsRelativePath ?? '');
   const [skillOverwrite, setSkillOverwrite] = useState(Boolean(stored.skillOverwrite));
   const [clawhubSite, setClawhubSite] = useState(stored.clawhubSite ?? '');
+  const [skillInvokeArgs, setSkillInvokeArgs] = useState(stored.skillInvokeArgs ?? '');
 
   useEffect(() => {
-    if (toolName === 'install_skill_on_executor') return;
+    if (toolName === 'install_skill_on_executor' || toolName === 'invoke_skill_on_executor') return;
     setStoredParams(toolName, {
       path,
       maxDepth,
@@ -1696,6 +1699,15 @@ function ExecutorToolTestPanel({ domainPath, toolName, getAuthHeaders, executorI
       clawhubSite,
     });
   }, [toolName, skillSlug, skillVersion, skillsRelativePath, skillOverwrite, clawhubSite]);
+
+  useEffect(() => {
+    if (toolName !== 'invoke_skill_on_executor') return;
+    setStoredParams(toolName, {
+      skillSlug,
+      skillsRelativePath,
+      skillInvokeArgs,
+    });
+  }, [toolName, skillSlug, skillsRelativePath, skillInvokeArgs]);
 
   const runTest = async (args) => {
     const fullArgs = { ...args, executor_id: executorId };
@@ -1777,6 +1789,16 @@ function ExecutorToolTestPanel({ domainPath, toolName, getAuthHeaders, executorI
       if (skillOverwrite) args.overwrite = true;
       if (clawhubSite.trim()) args.clawhub_site = clawhubSite.trim();
       runTest(args);
+    } else if (toolName === 'invoke_skill_on_executor') {
+      const slug = skillSlug.trim();
+      if (!slug) {
+        setError('请填写 skill_slug');
+        return;
+      }
+      const inv = { skill_slug: slug };
+      if (skillsRelativePath.trim()) inv.skills_relative_path = skillsRelativePath.trim();
+      if (skillInvokeArgs.trim()) inv.args = skillInvokeArgs.trim();
+      runTest(inv);
     }
   };
 
@@ -1874,6 +1896,40 @@ function ExecutorToolTestPanel({ domainPath, toolName, getAuthHeaders, executorI
             <label>
               <span>clawhub_site（可选）</span>
               <input type="text" value={clawhubSite} onChange={(e) => setClawhubSite(e.target.value)} placeholder="默认 https://clawhub.ai" />
+            </label>
+          </>
+        )}
+        {toolName === 'invoke_skill_on_executor' && (
+          <>
+            <p className="tool-test-form-hint">
+              读取执行端 workspace 下已安装技能的 SKILL.md，激活 overlay 工具包并将正文注入本会话 system。执行端须具备 executor.skills.invoke；须已在对话中打开 /tools/skills。
+            </p>
+            <label>
+              <span>skill_slug</span>
+              <input
+                type="text"
+                value={skillSlug}
+                onChange={(e) => setSkillSlug(e.target.value)}
+                placeholder="与 skills 目录名一致，如 my-skill"
+              />
+            </label>
+            <label>
+              <span>skills_relative_path（可选）</span>
+              <input
+                type="text"
+                value={skillsRelativePath}
+                onChange={(e) => setSkillsRelativePath(e.target.value)}
+                placeholder="须以 skills/ 开头；不填则 skills/{skill_slug}"
+              />
+            </label>
+            <label>
+              <span>args（可选）</span>
+              <textarea
+                value={skillInvokeArgs}
+                onChange={(e) => setSkillInvokeArgs(e.target.value)}
+                rows={3}
+                placeholder="传给技能的参数或用户原话片段，将出现在注入正文前的「本技能调用参数」段"
+              />
             </label>
           </>
         )}

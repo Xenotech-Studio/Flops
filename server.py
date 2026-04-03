@@ -361,7 +361,7 @@ def init_tool_registry():
             "type": "function",
             "function": {
                 "name": "select_default_executor_for_current_session",
-                "description": "设置「当前对话的默认执行端」（device_id）。新对话初始未选择；执行 local_* 或 install_skill_on_executor 需要目标端时，多机在线且未传 executor_id 前应先调用本工具或显式传 executor_id。参数须为运行时简报中在线执行端的 device_id。",
+                "description": "设置「当前对话的默认执行端」（device_id）。新对话初始未选择；执行 local_*、install_skill_on_executor 或 invoke_skill_on_executor 需要目标端时，多机在线且未传 executor_id 前应先调用本工具或显式传 executor_id。参数须为运行时简报中在线执行端的 device_id。",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -720,7 +720,7 @@ def init_tool_registry():
             if _tdef:
                 register_tool(_domain_path, _tname, _tdef, None)
 
-    for _tname in ("install_skill_on_executor",):
+    for _tname in ("install_skill_on_executor", "invoke_skill_on_executor"):
         _tdef = next((t for t in LOCAL_EXECUTOR_TOOLS if (t.get("function") or {}).get("name") == _tname), None)
         if _tdef:
             register_tool("/tools/skills", _tname, _tdef, None)
@@ -973,6 +973,79 @@ async def execute_tool(
                 stream_sink=stream_sink,
                 timeout_seconds=timeout_seconds,
             )
+            if isinstance(result, dict) and result.get("ok") is True and conversation_id:
+                try:
+                    slug_i = _normalize_clawhub_skill_slug(args.get("skill_slug"))
+                    rel_i = str(result.get("extract_to_relative") or "").strip()
+                    if slug_i and active_device_id:
+                        if not rel_i:
+                            rel_i = f"skills/{slug_i}"
+                        _conversation_skill_catalog_upsert_after_install(
+                            user_id,
+                            conversation_id,
+                            executor_id=active_device_id,
+                            skill_slug=slug_i,
+                            extract_to_relative=rel_i,
+                        )
+                except Exception as _e:
+                    logger.warning("skill catalog upsert after install failed: %s", _e)
+        elif function_name == "invoke_skill_on_executor":
+            slug_inv = _normalize_clawhub_skill_slug(args.get("skill_slug") or args.get("slug"))
+            if not slug_inv:
+                return {"success": False, "error": "Invalid or missing skill_slug"}
+            inner_inv: Dict[str, Any] = {"skill_slug": slug_inv}
+            srp_inv = args.get("skills_relative_path")
+            if srp_inv is not None and str(srp_inv).strip():
+                inner_inv["skills_relative_path"] = str(srp_inv).strip()
+            timeout_inv = _tool_wait_timeout_seconds("_flops_invoke_skill_prepare", inner_inv)
+            result = await _send_run_tool_and_wait_stream(
+                user_id=user_id,
+                device_id=active_device_id,
+                task_id=task_id,
+                tool_name="_flops_invoke_skill_prepare",
+                arguments=inner_inv,
+                stream_sink=stream_sink,
+                timeout_seconds=timeout_inv,
+            )
+            if not isinstance(result, dict) or result.get("ok") is not True:
+                return result if isinstance(result, dict) else {"success": False, "error": "invoke_skill_on_executor failed"}
+            pkgs_raw = result.get("open_tool_packages") or []
+            pkgs_v = [p for p in pkgs_raw if isinstance(p, str) and _valid_skill_overlay_package_path(p)]
+            body_v = str(result.get("body") or "")
+            args_opt = args.get("args")
+            args_str_v = str(args_opt).strip() if args_opt is not None else ""
+            if conversation_id:
+                try:
+                    _conversation_apply_invoke_skill(
+                        user_id,
+                        conversation_id,
+                        executor_id=active_device_id,
+                        skill_slug=slug_inv,
+                        skill_md_relative=str(result.get("skill_md_relative") or ""),
+                        open_tool_packages=pkgs_v,
+                        body=body_v,
+                        args_optional=args_str_v,
+                    )
+                except Exception as _e:
+                    logger.warning("apply invoke_skill conversation update failed: %s", _e)
+            try:
+                _record_executor_memory_success(
+                    user_id=user_id,
+                    executor_id=active_device_id,
+                    tool_name=function_name,
+                    required_capabilities=required_caps,
+                )
+            except Exception:
+                pass
+            return {
+                "ok": True,
+                "success": True,
+                "skill_slug": slug_inv,
+                "opened_tool_packages": pkgs_v,
+                "skill_md_relative": result.get("skill_md_relative"),
+                "body_char_count": result.get("body_char_count"),
+                "message": "技能已激活：SKILL 正文已注入 system，所列工具包已并入本轮可用工具（overlay）。",
+            }
         else:
             if stream_sink and function_name == "local_exec_command":
                 try:
@@ -1009,7 +1082,7 @@ async def execute_tool(
         return result
 
     # 非「执行端路由」工具走注册表
-    # （local_* / install_skill_on_executor 在上面已 return，不会到这里）
+    # （local_* / install_skill_on_executor / invoke_skill_on_executor 在上面已 return，不会到这里）
     
     # 从注册表获取工具处理函数（新系统：不依赖会话中的“当前目录”状态）
     handler = None
@@ -2132,7 +2205,7 @@ TOOLS_TESTABLE = frozenset({
     "search_engine", "read_pages",
     "get_current_time", "get_weather", "get_lunar_calendar", "get_moon_phase",
     "typer_test", "progress_test", "generate_article_test",
-    "local_list_files", "local_read_file", "local_write_file", "local_edit_file", "local_exec_command", "local_detect_run_summary", "install_skill_on_executor", "local_cursor_agent", "local_cursor_agent_list_sessions",
+    "local_list_files", "local_read_file", "local_write_file", "local_edit_file", "local_exec_command", "local_detect_run_summary", "install_skill_on_executor", "invoke_skill_on_executor", "local_cursor_agent", "local_cursor_agent_list_sessions",
     "get_doc_tree", "delete_doc", "move_doc", "read_doc", "import_to_doc",
 })
 
@@ -2158,8 +2231,8 @@ async def test_tool(
     if tool_name not in TOOLS_TESTABLE:
         raise HTTPException(status_code=400, detail=f"Tool {tool_name} is not testable via this API")
 
-    # local_* 与 install_skill_on_executor 走 WebSocket 下发 run_tool，与对话/流式测试一致
-    if tool_name.startswith("local_") or tool_name == "install_skill_on_executor":
+    # local_* 与 install/invoke skill 走 WebSocket 下发 run_tool，与对话/流式测试一致
+    if tool_name.startswith("local_") or tool_name in ("install_skill_on_executor", "invoke_skill_on_executor"):
         requested_executor_id = (arguments.get("executor_id") or "").strip()
         if not requested_executor_id:
             raise HTTPException(status_code=400, detail="local tool test requires executor_id in arguments")
@@ -2214,6 +2287,24 @@ async def test_tool(
                 task_id=task_id,
                 tool_name="_flops_install_skill_extract",
                 arguments=inner_args,
+                stream_sink=None,
+                timeout_seconds=timeout_seconds,
+            )
+        elif tool_name == "invoke_skill_on_executor":
+            slug_t = _normalize_clawhub_skill_slug(arguments.get("skill_slug") or arguments.get("slug"))
+            if not slug_t:
+                raise HTTPException(status_code=400, detail="Invalid or missing skill_slug")
+            inner_t: Dict[str, Any] = {"skill_slug": slug_t}
+            srp_t = arguments.get("skills_relative_path")
+            if srp_t is not None and str(srp_t).strip():
+                inner_t["skills_relative_path"] = str(srp_t).strip()
+            timeout_seconds = _tool_wait_timeout_seconds("_flops_invoke_skill_prepare", inner_t)
+            result = await _send_run_tool_and_wait_stream(
+                user_id=user_id,
+                device_id=active_device_id,
+                task_id=task_id,
+                tool_name="_flops_invoke_skill_prepare",
+                arguments=inner_t,
                 stream_sink=None,
                 timeout_seconds=timeout_seconds,
             )
@@ -2332,8 +2423,8 @@ async def test_tool_stream(
     async def event_stream():
         nonlocal domain_path, tool_name, arguments, user_id, INDEX
         try:
-            # local_* 与 install_skill_on_executor：与 test_tool 相同经 WS run_tool，可转发执行端流式 chunk
-            if tool_name.startswith("local_") or tool_name == "install_skill_on_executor":
+            # local_* 与 install/invoke skill：与 test_tool 相同经 WS run_tool，可转发执行端流式 chunk
+            if tool_name.startswith("local_") or tool_name in ("install_skill_on_executor", "invoke_skill_on_executor"):
                 if not redis_client_user:
                     yield f"data: {json.dumps({'type': 'tool_result', 'index': INDEX, 'tool_name': tool_name, 'result': {'success': False, 'error': 'Redis not available for local executor'}}, ensure_ascii=False)}\n\n"
                     return
@@ -2402,6 +2493,18 @@ async def test_tool_stream(
                     run_tool_name = "_flops_install_skill_extract"
                     run_arguments = inner_args
                     timeout_seconds = _tool_wait_timeout_seconds(run_tool_name, inner_args)
+                elif tool_name == "invoke_skill_on_executor":
+                    slug_ts = _normalize_clawhub_skill_slug(arguments.get("skill_slug") or arguments.get("slug"))
+                    if not slug_ts:
+                        yield f"data: {json.dumps({'type': 'tool_result', 'index': INDEX, 'tool_name': tool_name, 'result': {'success': False, 'error': 'Invalid or missing skill_slug'}}, ensure_ascii=False)}\n\n"
+                        return
+                    inner_ts: Dict[str, Any] = {"skill_slug": slug_ts}
+                    srp_ts = arguments.get("skills_relative_path")
+                    if srp_ts is not None and str(srp_ts).strip():
+                        inner_ts["skills_relative_path"] = str(srp_ts).strip()
+                    run_tool_name = "_flops_invoke_skill_prepare"
+                    run_arguments = inner_ts
+                    timeout_seconds = _tool_wait_timeout_seconds(run_tool_name, inner_ts)
                 else:
                     run_tool_name = tool_name
                     run_arguments = arguments
@@ -3316,6 +3419,23 @@ LOCAL_EXECUTOR_TOOLS = [
     {
         "type": "function",
         "function": {
+            "name": "invoke_skill_on_executor",
+            "description": "在执行端激活已安装技能（读取 skills/.../SKILL.md）：解析 frontmatter 的 flops_open_tool_packages，将所列工具包并入本轮可用工具（overlay），并把技能正文注入 system（「当前激活的技能」）。效果接近 Claude Code 的 Skill 工具。须打开 /tools/skills；执行端须具备 executor.skills.invoke。多机在线时请传 executor_id 或先 select_default_executor_for_current_session。可在 SKILL.md frontmatter 中声明：flops_open_tool_packages: [\"/tools/on_executor/basic\"] 或 YAML 列表。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "executor_id": {"type": "string", "description": "可选。目标执行端 device_id；多台在线且会话未绑定时必填。"},
+                    "skill_slug": {"type": "string", "description": "技能 slug（对应 skills/{slug}/ 或你安装时使用的目录名）。"},
+                    "skills_relative_path": {"type": "string", "description": "可选。相对 workspace_root 的技能目录，须以 skills/ 开头；不填默认为 skills/{skill_slug}。"},
+                    "args": {"type": "string", "description": "可选。传入技能的参数/用户原话片段，将出现在注入正文前的「本技能调用参数」段。"},
+                },
+                "required": ["skill_slug"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "local_typer_test",
             "description": "【测试】在本地执行端模拟打字机：逐字输出 message，用于验证工具结果流式。需执行端实现并向 stream 推送 stdout_append。",
             "parameters": {
@@ -3354,6 +3474,7 @@ LOCAL_TOOL_CAPABILITY_REQUIREMENTS = {
     "local_edit_file": ["executor.files.write"],
     "local_detect_run_summary": ["executor.project.run_summary"],
     "install_skill_on_executor": ["executor.skills.install"],
+    "invoke_skill_on_executor": ["executor.skills.invoke"],
     "local_cursor_agent": ["executor.cursor.agent"],
     "local_cursor_agent_list_sessions": ["executor.cursor.agent"],
     "local_typer_test": [],
@@ -3377,14 +3498,17 @@ LOCAL_EXECUTOR_TOOLS_BY_DOMAIN = {
 
 
 def _is_local_executor_routed_tool(function_name: str) -> bool:
-    return bool(function_name and function_name.startswith("local_")) or function_name == "install_skill_on_executor"
+    return bool(function_name and function_name.startswith("local_")) or function_name in (
+        "install_skill_on_executor",
+        "invoke_skill_on_executor",
+    )
 
 
 def _required_domain_for_local_executor_tool(function_name: str) -> Optional[str]:
     for dom, tools in LOCAL_EXECUTOR_TOOLS_BY_DOMAIN.items():
         if function_name in tools:
             return dom
-    if function_name == "install_skill_on_executor":
+    if function_name in ("install_skill_on_executor", "invoke_skill_on_executor"):
         return "/tools/skills"
     return None
 
@@ -3395,10 +3519,12 @@ init_tool_registry()
 def build_available_tools_for_chat(
     opened_packages: List[str],
     online_executors: List[Dict[str, Any]],
+    skill_overlay_packages: Optional[List[str]] = None,
 ) -> List[Dict[str, Any]]:
     """
     构建发给 LLM 的可用工具列表：/tools 导航 + 已打开包内工具（含执行端包按能力过滤）。
     与 chat 请求中实际使用的逻辑一致，可供测试脚本等复用。
+    skill_overlay_packages：invoke_skill_on_executor 激活的额外包路径，与 opened_packages 合并去重保序。
     """
     union_caps: List[str] = []
     for ex in online_executors or []:
@@ -3407,7 +3533,8 @@ def build_available_tools_for_chat(
             for c in caps:
                 if isinstance(c, str) and c not in union_caps:
                     union_caps.append(c)
-    tool_domains = ["/tools"] + list(opened_packages)
+    merged_opened = _merge_opened_and_skill_overlay(opened_packages, skill_overlay_packages)
+    tool_domains = ["/tools"] + list(merged_opened)
     available_tools: List[Dict[str, Any]] = []
     seen_tool_names = set()
     for domain in tool_domains:
@@ -5210,6 +5337,102 @@ def _normalize_clawhub_skill_slug(raw: Any) -> Optional[str]:
     return s
 
 
+def _valid_skill_overlay_package_path(p: str) -> bool:
+    s = (p or "").strip()
+    return bool(s.startswith("/tools/") and s != "/tools" and s in TOOL_REGISTRY)
+
+
+def _merge_opened_and_skill_overlay(
+    opened_packages: List[str],
+    overlay: Optional[List[str]],
+) -> List[str]:
+    seen: set[str] = set()
+    out: List[str] = []
+    for p in list(opened_packages or []) + list(overlay or []):
+        ps = str(p or "").strip()
+        if not ps or ps == "/tools" or ps in seen:
+            continue
+        seen.add(ps)
+        out.append(ps)
+    return out
+
+
+def _conversation_skill_catalog_upsert_after_install(
+    user_id: str,
+    conversation_id: str,
+    *,
+    executor_id: str,
+    skill_slug: str,
+    extract_to_relative: str,
+) -> None:
+    if not redis_client_user:
+        return
+    key = f"conversation:{user_id}:{conversation_id}"
+    if not redis_client_user.exists(key):
+        return
+    conv = load_merged_conversation(redis_client_user, key)
+    if not isinstance(conv, dict):
+        return
+    rel = str(extract_to_relative or "").strip().replace("\\", "/").strip("/")
+    if not rel.startswith("skills/"):
+        rel = f"skills/{skill_slug}"
+    md_rel = f"{rel}/SKILL.md"
+    cat = conv.get("skill_catalog")
+    if not isinstance(cat, list):
+        cat = []
+    ex_id = str(executor_id or "").strip()
+    merged: List[Dict[str, Any]] = []
+    for e in cat:
+        if not isinstance(e, dict):
+            continue
+        if str(e.get("skill_slug") or "") == skill_slug and str(e.get("executor_id") or "") == ex_id:
+            continue
+        merged.append(e)
+    merged.append(
+        {
+            "skill_slug": skill_slug,
+            "skill_md_relative": md_rel,
+            "executor_id": ex_id,
+        }
+    )
+    conv["skill_catalog"] = merged
+    save_merged_conversation(redis_client_user, key, conv)
+
+
+def _conversation_apply_invoke_skill(
+    user_id: str,
+    conversation_id: str,
+    *,
+    executor_id: str,
+    skill_slug: str,
+    skill_md_relative: str,
+    open_tool_packages: List[str],
+    body: str,
+    args_optional: str,
+) -> None:
+    if not redis_client_user:
+        return
+    key = f"conversation:{user_id}:{conversation_id}"
+    if not redis_client_user.exists(key):
+        return
+    conv = load_merged_conversation(redis_client_user, key)
+    if not isinstance(conv, dict):
+        return
+    validated = [p for p in open_tool_packages if isinstance(p, str) and _valid_skill_overlay_package_path(p)]
+    conv["skill_tool_package_overlay"] = validated
+    inj = str(body or "")
+    ao = str(args_optional or "").strip()
+    if ao:
+        inj = f"【本技能调用参数（args）】\n{ao}\n\n{inj}"
+    conv["active_skill_prompt"] = f"【技能：{skill_slug}】\n\n{inj}"
+    conv["active_skill_meta"] = {
+        "skill_slug": skill_slug,
+        "executor_id": str(executor_id or "").strip(),
+        "skill_md_relative": str(skill_md_relative or "").strip(),
+    }
+    save_merged_conversation(redis_client_user, key, conv)
+
+
 def _flops_skills_install_relative_path_ok(rel: str) -> bool:
     """安装目标必须落在 workspace 的 skills/ 树下（专用技能目录）。"""
     norm = rel.replace("\\", "/").strip("/")
@@ -5425,6 +5648,8 @@ def _tool_wait_timeout_seconds(tool_name: str, arguments: Dict[str, Any]) -> flo
         if s <= 0:
             s = 1800
         return max(1.0, min(float(s), cap))
+    if tool_name == "_flops_invoke_skill_prepare":
+        return min(120.0, cap)
     # 其它 local_*（读文件、列目录等）：不在 schema 暴露超时时，服务端等待一天即可
     if (tool_name or "").startswith("local_"):
         return cap
@@ -6250,12 +6475,18 @@ async def chat_stream(
                         for p in opened_packages
                         if isinstance(p, str) and p.strip() and p.startswith("/tools/") and p != "/tools"
                     ]
+                    skill_overlay = conversation.get("skill_tool_package_overlay") or []
+                    if not isinstance(skill_overlay, list):
+                        skill_overlay = []
+                    effective_opened = _merge_opened_and_skill_overlay(opened_packages, skill_overlay)
     
                     # 可用工具 = /tools 导航 + 已打开包内工具（含执行端包；执行端包仅在有在线执行端时加入且按能力过滤）
                     online_executors = _list_online_local_executors(user_id)
                     session_default_executor_id = _session_default_executor_id_for_prompt(conversation, online_executors)
-                    available_tools = build_available_tools_for_chat(opened_packages, online_executors)
-                    tool_domains = ["/tools"] + list(opened_packages)
+                    available_tools = build_available_tools_for_chat(
+                        opened_packages, online_executors, skill_overlay_packages=skill_overlay
+                    )
+                    tool_domains = ["/tools"] + list(effective_opened)
                     if online_executors and any(
                         p.startswith("/tools/on_executor") or p == "/tools/skills" for p in opened_packages
                     ):
@@ -6277,7 +6508,14 @@ async def chat_stream(
                     logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 开始流式调用LLM API")
                     # 单条 system：人设与规则 + 运行时简报（含已打开工具包说明，注入在简报内）
                     package_catalog = get_available_domains()
-                    opened_package_prompts = get_opened_package_prompts(opened_packages)
+                    opened_package_prompts = get_opened_package_prompts(effective_opened)
+                    skill_cat = conversation.get("skill_catalog") if isinstance(conversation.get("skill_catalog"), list) else []
+                    active_meta = (
+                        conversation.get("active_skill_meta")
+                        if isinstance(conversation.get("active_skill_meta"), dict)
+                        else {}
+                    )
+                    active_prompt = str(conversation.get("active_skill_prompt") or "")
                     runtime_dict = build_runtime_context_dict(
                         opened_tool_packages=opened_packages,
                         tool_catalog=get_tool_catalog_json(include_root=True, include_parameters=False),
@@ -6296,16 +6534,20 @@ async def chat_stream(
                         executor_memory=_load_executor_memory(user_id),
                         executor_selection_policy={
                             "require_executor_id_when_multiple_online": True,
-                            "notes": "If more than one executor is online and the session default is not set, local_* / install_skill_on_executor must include executor_id or call select_default_executor_for_current_session.",
+                            "notes": "If more than one executor is online and the session default is not set, local_* / install_skill_on_executor / invoke_skill_on_executor must include executor_id or call select_default_executor_for_current_session.",
                         },
                         glossary={
                             "executor": "本地执行端/执行器（桌面端或 headless runtime 注册到服务器的设备）",
                             "executer": "同 executor（用户可能拼写为 executer）",
                             "device_id": "执行端ID（也可称 executor_id）",
-                            "executor_id": "同 device_id；用于 local_* / install_skill_on_executor 定向到某台执行端",
+                            "executor_id": "同 device_id；用于 local_* / install_skill_on_executor / invoke_skill_on_executor 定向到某台执行端",
                             "session_default_executor_id": "当前对话的默认执行端（仅当已调用 select_default_executor_for_current_session 设置且该端仍在线时有值）。未设置时简报为未选择；多机在线且未设置时须在工具参数中传 executor_id。",
                             "executor.cursor.agent": "执行端已安装 Cursor CLI（cursor 在 PATH），可通过 local_cursor_agent 工具在该端运行 Cursor Agent 完成代码级任务。本系统「支持 Cursor」即指有在线执行端具备此能力。",
                         },
+                        skill_catalog=skill_cat,
+                        skill_tool_package_overlay=skill_overlay,
+                        active_skill_meta=active_meta,
+                        active_skill_prompt=active_prompt,
                     )
                     bound_agent_id = str(conversation.get("bound_agent_id") or "").strip()
                     if not bound_agent_id:
