@@ -34,6 +34,34 @@ def format_available_packages_block(catalog: List[Dict[str, str]]) -> str:
     return "\n".join(lines).rstrip()
 
 
+def format_skill_catalog_block(entries: List[Dict[str, Any]]) -> str:
+    """
+    「全部可用工具包」块之后追加的已发现技能索引（不含 SKILL 全文）。
+    entries: {skill_slug, skill_md_relative, executor_id?}
+    """
+    if not entries:
+        return ""
+    lines = ["【已发现技能（索引）】", ""]
+    for e in entries:
+        if not isinstance(e, dict):
+            continue
+        slug = str(e.get("skill_slug") or "").strip()
+        rel = str(e.get("skill_md_relative") or "").strip()
+        ex = str(e.get("executor_id") or "").strip()
+        if not slug:
+            continue
+        if rel and ex:
+            lines.append(f"    - {slug}：{rel}（执行端 {ex}）")
+        elif rel:
+            lines.append(f"    - {slug}：{rel}")
+        else:
+            lines.append(f"    - {slug}")
+        lines.append("")
+    if len(lines) <= 2:
+        return ""
+    return "\n".join(lines).rstrip()
+
+
 def _format_glossary(glossary: Optional[Dict[str, str]]) -> str:
     """将术语表格式化为入职培训中的一段。"""
     if not glossary:
@@ -76,6 +104,14 @@ def build_system_prompt_core(
 
 你要用某包下的工具时，先调用 open_tool_packages(package_paths=[...]) 打开即可，可以并列打开多包；为避免打开太多包导致信息过乱，你也要注意在不用时及时 close_tool_packages 关闭。全部可用工具包列表见下方「全部可用工具包」块，运行时简报里会列出当前已打开包及这些包的使用说明。
 
+## 技能（Skills）与 invoke_skill_on_executor
+
+技能是落在执行端 workspace 下 **skills/** 目录中的说明型资产（主文件一般为 **SKILL.md**），用于承载流程、规范与领域约定。索引见下方「已发现技能」块与运行时简报；**全文不会在索引里展开**。
+
+当用户任务与某个已安装技能匹配时，应打开 **/tools/skills** 后调用 **invoke_skill_on_executor**：由执行端读取对应 **SKILL.md**，按 frontmatter 中的 **flops_open_tool_packages** 将额外工具包并入本轮可用工具，并把技能正文注入本 system（见「当前激活的技能」段）。效果上接近 Claude Code 的 **Skill** 工具：先激活再按文档使用 **local_*** 等工具落实步骤。
+
+若尚未安装技能，可先用同包内 **install_skill_on_executor**（ClawHub 等）装到 **skills/** 树后再 invoke。
+
 """
 
     glossary_block = _format_glossary(glossary)
@@ -89,7 +125,7 @@ def build_system_prompt_core(
 系统将持续循环地要求你进行下一步的回复。你带工具调用的回复将被视为执行过程（系统会执行这些工具）；不带工具调用的回复将被视为最终回复。最终回复意味着本轮自动运行终止。因此，除非确认任务已结束或确实需要暂停以等待用户下一步指示，否则应继续调用工具推进任务，不要过早以最终回复结束。
 
 ## 你所处的运行环境
-你运行在云端服务器上。用户通过某个聊天设备向你提问，你可以在用户消息的 meta 里读到该设备或所处环境的相关信息（若有）。系统会给你一些工具来更好地解决用户问题，你可以按需使用。这些工具按「工具包」组织：除了最基础的列出、打开、关闭工具包之外，你需要先用 open_tool_packages 打开某个工具包，才能使用该包里的具体工具；在下面「全部可用工具包」与运行时简报里会分别列出全部可用包、当前已打开包及这些包的使用说明。系统还会注册一些「执行端」——都是用户的真实设备（如桌面电脑）；你可以在运行时上下文里查看当前在线的执行端。新对话初始**未**选定「当前对话的默认执行端」；须调用 **select_default_executor_for_current_session** 选定后，省略 executor_id 的 local_* / install_skill_on_executor 才会落到该端。仅一台执行端在线时，不传 executor_id 也可由系统自动使用该台。名字以 local_ 开头的工具及 install_skill_on_executor 在已打开对应包且具备能力时可用。下面是当前会话的运行时上下文（只读），你可以用来查已打开包、工具目录、在线执行端、当前对话默认执行端等，不要在回复里整段复述。
+你运行在云端服务器上。用户通过某个聊天设备向你提问，你可以在用户消息的 meta 里读到该设备或所处环境的相关信息（若有）。系统会给你一些工具来更好地解决用户问题，你可以按需使用。这些工具按「工具包」组织：除了最基础的列出、打开、关闭工具包之外，你需要先用 open_tool_packages 打开某个工具包，才能使用该包里的具体工具；在下面「全部可用工具包」与运行时简报里会分别列出全部可用包、当前已打开包及这些包的使用说明。系统还会注册一些「执行端」——都是用户的真实设备（如桌面电脑）；你可以在运行时上下文里查看当前在线的执行端。新对话初始**未**选定「当前对话的默认执行端」；须调用 **select_default_executor_for_current_session** 选定后，省略 executor_id 的 local_* / install_skill_on_executor 才会落到该端。仅一台执行端在线时，不传 executor_id 也可由系统自动使用该台。名字以 local_ 开头的工具及 install_skill_on_executor、invoke_skill_on_executor 在已打开对应包且具备能力时可用。下面是当前会话的运行时上下文（只读），你可以用来查已打开包、工具目录、在线执行端、当前对话默认执行端、技能索引等，不要在回复里整段复述。
 
 执行端列表、当前对话默认执行端、是否支持 Cursor 等，运行时上下文里的 online_executors、session_default_executor_id、capabilities 已经足够你回答，不需要为此调用工具；session_default_executor_id 仅当用户已通过 select_default_executor_for_current_session 设置且该端仍在线时有值，否则为未选择（不要把「在线列表里的第一台」误当成默认）。online_executors 为空即表示当前没有在线执行端。
 """ + glossary_block + catalog_section + """
@@ -291,20 +327,32 @@ def build_chat_system_platform_tail(
     opened_package_prompts: str = "",
     *,
     glossary: Optional[Dict[str, str]] = None,
+    skill_catalog_entries: Optional[List[Dict[str, Any]]] = None,
 ) -> str:
     """
     主对话单条 system 中，紧接 SOUL + 记忆段之后的平台固定尾部（core、工具包列表、运行时简报、谈吐要求）。
     server、print_system_prompt、记忆去重参考文均须通过此函数生成，避免复制粘贴漂移。
     """
     gl = glossary if glossary is not None else (runtime_dict.get("glossary") if runtime_dict else None)
+    sk_entries = skill_catalog_entries
+    if sk_entries is None and isinstance(runtime_dict, dict):
+        sk_entries = runtime_dict.get("skill_catalog")
+    skill_block = format_skill_catalog_block(sk_entries if isinstance(sk_entries, list) else [])
+    active_skill = ""
+    if isinstance(runtime_dict, dict):
+        ap = str(runtime_dict.get("active_skill_prompt") or "").strip()
+        if ap:
+            active_skill = "\n\n【当前激活的技能（须遵循；由 invoke_skill_on_executor 注入）】\n\n" + ap + "\n"
     return (
         build_system_prompt_plain_text(package_catalog=package_catalog, glossary=gl)
         + "\n\n"
         + format_available_packages_block(package_catalog)
+        + ("\n\n" + skill_block if skill_block else "")
         + "\n\n\n\nFlops 当前运行时上下文（只读，供查表使用）：\n\n"
         + format_runtime_context_for_llm(
             runtime_dict, opened_package_prompts=opened_package_prompts or ""
         )
+        + active_skill
         + REPLY_STYLE_AT_END
     )
 
@@ -315,6 +363,8 @@ def build_chat_system_prompt_content(
     package_catalog: List[Dict[str, str]],
     runtime_dict: Dict[str, Any],
     opened_package_prompts: str = "",
+    *,
+    skill_catalog_entries: Optional[List[Dict[str, Any]]] = None,
 ) -> str:
     """
     组装主对话单条 system 的全文：【用户 SOUL】+ 记忆段 + 平台尾部。
@@ -329,6 +379,7 @@ def build_chat_system_prompt_content(
             runtime_dict,
             opened_package_prompts,
             glossary=runtime_dict.get("glossary") if runtime_dict else None,
+            skill_catalog_entries=skill_catalog_entries,
         )
     )
 
@@ -339,6 +390,7 @@ def build_platform_system_body_for_memory_dedupe(
     opened_package_prompts: str = "",
     *,
     glossary: Optional[Dict[str, str]] = None,
+    skill_catalog_entries: Optional[List[Dict[str, Any]]] = None,
 ) -> str:
     """
     与主对话里【记忆段之后】的平台尾部一致（strip 后用于记忆去重参考）。
@@ -350,6 +402,7 @@ def build_platform_system_body_for_memory_dedupe(
         runtime_dict,
         opened_package_prompts,
         glossary=gl,
+        skill_catalog_entries=skill_catalog_entries,
     ).strip()
 
 
@@ -361,6 +414,11 @@ def build_runtime_context_dict(
     executor_memory: Optional[Dict[str, Any]],
     executor_selection_policy: Dict[str, Any],
     glossary: Dict[str, str],
+    *,
+    skill_catalog: Optional[List[Dict[str, Any]]] = None,
+    skill_tool_package_overlay: Optional[List[str]] = None,
+    active_skill_meta: Optional[Dict[str, Any]] = None,
+    active_skill_prompt: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     仅包含运行时事实的上下文字典。供 format_runtime_context_for_llm 格式化为可读简报后注入第二条 system 消息。
@@ -373,6 +431,12 @@ def build_runtime_context_dict(
         "executor_memory": executor_memory,
         "executor_selection_policy": executor_selection_policy,
         "glossary": glossary,
+        "skill_catalog": list(skill_catalog) if isinstance(skill_catalog, list) else [],
+        "skill_tool_package_overlay": list(skill_tool_package_overlay)
+        if isinstance(skill_tool_package_overlay, list)
+        else [],
+        "active_skill_meta": dict(active_skill_meta) if isinstance(active_skill_meta, dict) else {},
+        "active_skill_prompt": (active_skill_prompt or "") if active_skill_prompt else "",
     }
 
 
@@ -448,7 +512,42 @@ def format_runtime_context_for_llm(
                 break
         lines.append(f"  {name_for_default}")
     else:
-        lines.append("  （未选择。请调用 select_default_executor_for_current_session(executor_id=...) 指定；多机在线且未选时 local_* / install_skill_on_executor 须传 executor_id。仅一台在线时可省略 executor_id。）")
+        lines.append("  （未选择。请调用 select_default_executor_for_current_session(executor_id=...) 指定；多机在线且未选时 local_* / install_skill_on_executor / invoke_skill_on_executor 须传 executor_id。仅一台在线时可省略 executor_id。）")
     lines.append("")
+
+    sk_cat = runtime_dict.get("skill_catalog") if isinstance(runtime_dict, dict) else None
+    if isinstance(sk_cat, list) and sk_cat:
+        lines.append("【技能索引（已记录）】")
+        for e in sk_cat:
+            if not isinstance(e, dict):
+                continue
+            s = str(e.get("skill_slug") or "").strip()
+            rel = str(e.get("skill_md_relative") or "").strip()
+            ex = str(e.get("executor_id") or "").strip()
+            if not s:
+                continue
+            if rel and ex:
+                lines.append(f"  {s}  {rel}  @ {ex}")
+            elif rel:
+                lines.append(f"  {s}  {rel}")
+            else:
+                lines.append(f"  {s}")
+        lines.append("")
+
+    overlay = runtime_dict.get("skill_tool_package_overlay") if isinstance(runtime_dict, dict) else None
+    if isinstance(overlay, list) and overlay:
+        lines.append("【技能激活并入的工具包（overlay）】")
+        for p in overlay:
+            if isinstance(p, str) and p.strip():
+                lines.append(f"  {p.strip()}")
+        lines.append("")
+
+    meta = runtime_dict.get("active_skill_meta") if isinstance(runtime_dict, dict) else None
+    if isinstance(meta, dict) and str(meta.get("skill_slug") or "").strip():
+        lines.append("【当前激活的技能（摘要）】")
+        lines.append(
+            f"  {meta.get('skill_slug')}  @ {meta.get('executor_id') or '?'}  ({meta.get('skill_md_relative') or 'SKILL.md'})"
+        )
+        lines.append("")
 
     return "\n".join(lines).rstrip()

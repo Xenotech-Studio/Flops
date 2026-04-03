@@ -9,7 +9,7 @@
 /tools/search_engine - 搜索引擎 + 读页面工具包（search_engine 得链接列表，read_pages 取页面正文）
 /tools/on_executor/basic - 执行端基础工具包（列目录、读文件、执行命令、探测运行方式）
 /tools/on_executor/coding - 执行端编程工具包（Cursor Agent）
-/tools/skills - Skills 工具包（从 registry 安装技能到执行端；未来将支持 invoke_skill 等）
+/tools/skills - Skills 工具包（install_skill_on_executor 安装；invoke_skill_on_executor 激活并注入 SKILL 正文与工具包 overlay）
 """
 from typing import List
 
@@ -43,7 +43,7 @@ DOMAIN_INFO = {
     },
     "/tools/skills": {
         "name": "Skills 工具包",
-        "description": "从 registry（首阶段 ClawHub）将技能安装到已连接执行端的 workspace/skills/ 树；未来将支持 invoke_skill 等。需有在线执行端、具备 executor.skills.install 且打开本包后可用。",
+        "description": "从 registry（首阶段 ClawHub）将技能安装到已连接执行端的 workspace/skills/ 树；invoke_skill_on_executor 读取 SKILL.md 激活技能（注入 system、按需合并 flops_open_tool_packages）。需在线执行端具备 executor.skills.install / executor.skills.invoke（按工具）且打开本包后可用。",
     },
     "/tools/on_executor/basic": {
         "name": "执行端基础工具包",
@@ -80,7 +80,8 @@ PACKAGE_SYSTEM_PROMPTS = {
 - 正确顺序：start_doc_recording → **直接输出整篇文档的 Markdown** → stop_doc_recording → 再对用户总结或询问。""",
     "/tools/skills": """## Skills 工具包（已打开）
 - install_skill_on_executor：从 registry（首阶段 ClawHub）**安装技能**到执行端 workspace 的 **skills/** 目录树（服务端代拉 zip → 上传 COS 并缓存 URL → 执行端从 COS 下载并解压；非泛化「任意 URL 包」）。须具备 executor.skills.install。多机在线且未设置当前对话默认执行端时须传 executor_id，或先调用根工具包中的 select_default_executor_for_current_session。
-- 未来将提供 invoke_skill（执行已安装技能）等，与本包一并按需打开。""",
+- invoke_skill_on_executor：在已安装目录下读取 **SKILL.md**，解析 frontmatter 的 **flops_open_tool_packages**（须为系统已注册、且可通过 open_tool_packages 打开的 `/tools/...` 路径），将所列工具包并入本轮可用工具（overlay），并把技能正文注入 system（「当前激活的技能」）。须具备 executor.skills.invoke。可在 SKILL.md YAML frontmatter 中写例如：`flops_open_tool_packages: ["/tools/on_executor/basic"]`。
+- 技能正文中的路径与操作相对于该技能目录；安装后会话简报会出现「已安装技能索引」，可按 slug 调用 invoke。""",
     "/tools/on_executor/basic": """## 执行端基础工具包（已打开）
 - local_list_files、local_read_file、local_write_file、local_edit_file、local_exec_command、local_detect_run_summary、local_typer_test、local_progress_test 均在当前对话默认或参数指定的执行端上执行；多机在线且未设置会话默认时须在调用中传 executor_id（或先 select_default_executor_for_current_session）。
 - 路径参数为相对 workspace_root 或绝对路径；文件类工具支持 path 或 file_path（二选一）。local_read_file 支持 offset/limit 分页续读；local_edit_file 为精确替换（old_string→new_string，可空表示删除）。不确定项目在何路径时可先用 local_list_files 在 workspace_root 下列一层再传。""",

@@ -150,7 +150,7 @@ async def select_default_executor_for_current_session_handler(
 ):
     """
     将「当前对话的默认执行端」设为指定 device_id（须为该用户已注册的执行端）。
-    之后在本对话中调用 local_* / install_skill_on_executor 时可省略 executor_id（多机在线时仍建议显式传参）。
+    之后在本对话中调用 local_* / install_skill_on_executor / invoke_skill_on_executor 时可省略 executor_id（多机在线时仍建议显式传参）。
     """
     ex_id = str(executor_id or "").strip()
     if not ex_id:
