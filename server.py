@@ -101,6 +101,7 @@ from tools.conversation_context_compress import (
 from tools.conversation_redis_store import (
     create_empty_conversation,
     load_merged_conversation,
+    pop_root_meta_skill_user_injection,
     read_message_count_only,
     save_merged_conversation,
 )
@@ -361,7 +362,7 @@ def init_tool_registry():
             "type": "function",
             "function": {
                 "name": "select_default_executor_for_current_session",
-                "description": "设置「当前对话的默认执行端」（device_id）。新对话初始未选择；执行 local_*、install_skill_on_executor 或 invoke_skill_on_executor 需要目标端时，多机在线且未传 executor_id 前应先调用本工具或显式传 executor_id。参数须为运行时简报中在线执行端的 device_id。",
+                "description": "设置「当前对话的默认执行端」（device_id）。新对话初始未选择；执行 local_*、install_skill_on_executor、invoke_skill_on_executor、list_workspace_skills_on_executor 需要目标端时，多机在线且未传 executor_id 前应先调用本工具或显式传 executor_id。参数须为运行时简报中在线执行端的 device_id。",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -720,7 +721,7 @@ def init_tool_registry():
             if _tdef:
                 register_tool(_domain_path, _tname, _tdef, None)
 
-    for _tname in ("install_skill_on_executor", "invoke_skill_on_executor"):
+    for _tname in ("install_skill_on_executor", "invoke_skill_on_executor", "list_workspace_skills_on_executor"):
         _tdef = next((t for t in LOCAL_EXECUTOR_TOOLS if (t.get("function") or {}).get("name") == _tname), None)
         if _tdef:
             register_tool("/tools/skills", _tname, _tdef, None)
@@ -821,6 +822,30 @@ async def execute_tool(
     except Exception as _e:
         pass
 
+    if function_name == "list_workspace_skills_on_executor":
+        if "/tools/skills" not in (tool_domains or []):
+            pkg_info = DOMAIN_INFO.get("/tools/skills", {})
+            pkg_name = pkg_info.get("name") or "/tools/skills"
+            return {
+                "success": False,
+                "error": f"使用工具 {function_name} 前，请先调用 open_tool_packages 打开对应工具包。",
+                "required_package_path": "/tools/skills",
+                "required_package_name": pkg_name,
+                "hint": '先调用 open_tool_packages(package_paths=["/tools/skills"]) 打开「Skills 工具包」后再重试。',
+            }
+        conv_data: Dict[str, Any] = {}
+        if redis_client_user and conversation_id:
+            conv_key = f"conversation:{user_id}:{conversation_id}"
+            if redis_client_user.exists(conv_key):
+                try:
+                    raw_conv = redis_client_user.get(conv_key)
+                    conv_data = json.loads(raw_conv) if raw_conv else {}
+                except Exception:
+                    conv_data = {}
+                if not isinstance(conv_data, dict):
+                    conv_data = {}
+        return _list_workspace_skills_payload(user_id, conv_data, arguments)
+
     # local_* 与 install_skill_on_executor 通过本地执行器路由，不在云端直接执行
     if _is_local_executor_routed_tool(function_name):
         required_domain = _required_domain_for_local_executor_tool(function_name)
@@ -866,6 +891,7 @@ async def execute_tool(
                         "device_id": ex.get("device_id"),
                         "device_name": ex.get("device_name"),
                         "capabilities": ex.get("capabilities", []),
+                        "workspace_skills": _normalize_workspace_skills_list(ex.get("workspace_skills")),
                         "workspace_root": ex.get("workspace_root", ""),
                         "updated_at": ex.get("updated_at", ""),
                         "last_heartbeat_at": ex.get("last_heartbeat_at", ""),
@@ -987,6 +1013,15 @@ async def execute_tool(
                             skill_slug=slug_i,
                             extract_to_relative=rel_i,
                         )
+                        try:
+                            _executor_redis_merge_workspace_skill(
+                                user_id,
+                                active_device_id,
+                                skill_slug=slug_i,
+                                skill_md_relative=rel_i,
+                            )
+                        except Exception as _e2:
+                            logger.warning("workspace_skills redis merge after install failed: %s", _e2)
                 except Exception as _e:
                     logger.warning("skill catalog upsert after install failed: %s", _e)
         elif function_name == "invoke_skill_on_executor":
@@ -1044,7 +1079,7 @@ async def execute_tool(
                 "opened_tool_packages": pkgs_v,
                 "skill_md_relative": result.get("skill_md_relative"),
                 "body_char_count": result.get("body_char_count"),
-                "message": "技能已激活：SKILL 正文已注入 system，所列工具包已并入本轮可用工具（overlay）。",
+                "message": "技能已激活：SKILL 正文已作为会话中的元用户消息（isMeta）进入上下文；所列工具包已并入本轮可用工具（overlay）。",
             }
         else:
             if stream_sink and function_name == "local_exec_command":
@@ -2205,7 +2240,7 @@ TOOLS_TESTABLE = frozenset({
     "search_engine", "read_pages",
     "get_current_time", "get_weather", "get_lunar_calendar", "get_moon_phase",
     "typer_test", "progress_test", "generate_article_test",
-    "local_list_files", "local_read_file", "local_write_file", "local_edit_file", "local_exec_command", "local_detect_run_summary", "install_skill_on_executor", "invoke_skill_on_executor", "local_cursor_agent", "local_cursor_agent_list_sessions",
+    "local_list_files", "local_read_file", "local_write_file", "local_edit_file", "local_exec_command", "local_detect_run_summary", "install_skill_on_executor", "invoke_skill_on_executor", "list_workspace_skills_on_executor", "local_cursor_agent", "local_cursor_agent_list_sessions",
     "get_doc_tree", "delete_doc", "move_doc", "read_doc", "import_to_doc",
 })
 
@@ -2322,6 +2357,11 @@ async def test_tool(
         if not result.get("success", True) and "error" in result:
             return {"success": False, "error": result["error"]}
         return result if isinstance(result, dict) else {"success": True}
+
+    if tool_name == "list_workspace_skills_on_executor":
+        if domain_path != "/tools/skills":
+            raise HTTPException(status_code=400, detail="list_workspace_skills_on_executor requires domain_path=/tools/skills")
+        return _list_workspace_skills_payload(user_id, {}, arguments)
 
     handler = get_tool_handler(domain_path, tool_name)
     if not handler:
@@ -3436,6 +3476,20 @@ LOCAL_EXECUTOR_TOOLS = [
     {
         "type": "function",
         "function": {
+            "name": "list_workspace_skills_on_executor",
+            "description": "查询指定执行端 workspace 下已记录的技能列表（Redis 字段 workspace_skills：执行端连接/心跳上报或 install 后合并）。纯服务端读取，不要求该端当前在线；多机在线且未设置当前对话默认执行端时须传 executor_id。须打开 /tools/skills。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "executor_id": {"type": "string", "description": "可选。目标执行端 device_id（或可被 _resolve 的名称片段）；多台在线且会话未绑定时必填。"},
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "local_typer_test",
             "description": "【测试】在本地执行端模拟打字机：逐字输出 message，用于验证工具结果流式。需执行端实现并向 stream 推送 stdout_append。",
             "parameters": {
@@ -3475,6 +3529,7 @@ LOCAL_TOOL_CAPABILITY_REQUIREMENTS = {
     "local_detect_run_summary": ["executor.project.run_summary"],
     "install_skill_on_executor": ["executor.skills.install"],
     "invoke_skill_on_executor": ["executor.skills.invoke"],
+    "list_workspace_skills_on_executor": [],
     "local_cursor_agent": ["executor.cursor.agent"],
     "local_cursor_agent_list_sessions": ["executor.cursor.agent"],
     "local_typer_test": [],
@@ -3520,11 +3575,14 @@ def build_available_tools_for_chat(
     opened_packages: List[str],
     online_executors: List[Dict[str, Any]],
     skill_overlay_packages: Optional[List[str]] = None,
+    *,
+    user_id: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """
     构建发给 LLM 的可用工具列表：/tools 导航 + 已打开包内工具（含执行端包按能力过滤）。
     与 chat 请求中实际使用的逻辑一致，可供测试脚本等复用。
     skill_overlay_packages：invoke_skill_on_executor 激活的额外包路径，与 opened_packages 合并去重保序。
+    user_id：用于 /tools/skills 中仅读 Redis 的工具（如 list_workspace_skills_on_executor）在「无在线执行端但曾注册设备」时仍可出现。
     """
     union_caps: List[str] = []
     for ex in online_executors or []:
@@ -3537,9 +3595,19 @@ def build_available_tools_for_chat(
     tool_domains = ["/tools"] + list(merged_opened)
     available_tools: List[Dict[str, Any]] = []
     seen_tool_names = set()
+    reg_has_executors = False
+    uid = str(user_id or "").strip()
+    if uid and redis_client_user:
+        try:
+            reg_has_executors = (redis_client_user.scard(f"local_executors:{uid}") or 0) > 0
+        except Exception:
+            reg_has_executors = False
     for domain in tool_domains:
-        if domain.startswith("/tools/on_executor") or domain == "/tools/skills":
+        if domain.startswith("/tools/on_executor"):
             if not online_executors:
+                continue
+        elif domain == "/tools/skills":
+            if not online_executors and not reg_has_executors:
                 continue
         for tool in get_tools_for_domain(domain):
             try:
@@ -3757,6 +3825,77 @@ def _executor_online_state(executor_data: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _normalize_workspace_skills_list(raw: Any) -> List[Dict[str, Any]]:
+    """规范化执行端上报的 workspace_skills（写入 Redis / 注入 runtime）。"""
+    if not isinstance(raw, list):
+        return []
+    out: List[Dict[str, Any]] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        slug = str(item.get("skill_slug") or "").strip()
+        if not slug:
+            continue
+        rel = str(item.get("skill_md_relative") or "").strip().replace("\\", "/")
+        desc = str(item.get("description") or "").strip()
+        one: Dict[str, Any] = {"skill_slug": slug}
+        if rel:
+            one["skill_md_relative"] = rel
+        if desc:
+            one["description"] = desc
+        out.append(one)
+    return out
+
+
+def _normalize_skill_md_relative_for_slug(skill_md_relative: str, skill_slug: str) -> str:
+    r = str(skill_md_relative or "").strip().replace("\\", "/")
+    slug = str(skill_slug or "").strip()
+    if not r and slug:
+        return f"skills/{slug}/SKILL.md"
+    if r.endswith("/"):
+        r = r.rstrip("/")
+    if r.lower().endswith("skill.md"):
+        return r
+    return f"{r}/SKILL.md"
+
+
+def _executor_redis_merge_workspace_skill(
+    user_id: str,
+    device_id: str,
+    *,
+    skill_slug: str,
+    skill_md_relative: str = "",
+    description: str = "",
+) -> None:
+    """install_skill_on_executor 成功后写入 Redis，避免仅依赖桌面下一轮心跳。"""
+    if not redis_client_user or not user_id or not device_id or not skill_slug:
+        return
+    key = f"local_executor:{user_id}:{device_id}"
+    if not redis_client_user.exists(key):
+        return
+    try:
+        payload = json.loads(redis_client_user.get(key))
+    except Exception:
+        return
+    if not isinstance(payload, dict):
+        return
+    skills_raw = payload.get("workspace_skills")
+    skills = _normalize_workspace_skills_list(skills_raw) if isinstance(skills_raw, list) else []
+    rel = _normalize_skill_md_relative_for_slug(skill_md_relative, skill_slug)
+    desc = str(description or "").strip()
+    merged = [x for x in skills if str(x.get("skill_slug") or "").strip() != skill_slug]
+    entry: Dict[str, Any] = {"skill_slug": skill_slug, "skill_md_relative": rel}
+    if desc:
+        entry["description"] = desc
+    merged.append(entry)
+    payload["workspace_skills"] = merged
+    payload["updated_at"] = datetime.now().isoformat()
+    try:
+        redis_client_user.set(key, json.dumps(payload))
+    except Exception:
+        pass
+
+
 def _online_executor_device_ids(online_executors: List[Dict[str, Any]]) -> List[str]:
     out: List[str] = []
     for ex in online_executors or []:
@@ -3781,12 +3920,15 @@ def _bound_executor_id_from_conversation(conversation: Dict[str, Any]) -> str:
 
 
 def _session_default_executor_id_for_prompt(conversation: Dict[str, Any], online_executors: List[Dict[str, Any]]) -> str:
-    """仅用于简报展示：仅当用户通过工具显式设置 session_default_executor_id 且仍在线时返回。"""
-    sid = str(conversation.get("session_default_executor_id") or "").strip()
-    if not sid:
+    """仅用于简报展示：显式默认执行端且仍在线时返回。优先 session_default_executor_id，缺省回退 active_executor_id（与 select_default 写入的两字段一致）。"""
+    if not isinstance(conversation, dict):
         return ""
     online_ids = set(_online_executor_device_ids(online_executors))
-    return sid if sid in online_ids else ""
+    for k in ("session_default_executor_id", "active_executor_id"):
+        sid = str(conversation.get(k) or "").strip()
+        if sid and sid in online_ids:
+            return sid
+    return ""
 
 
 def _has_local_tool_default_target(
@@ -3806,6 +3948,114 @@ def _has_local_tool_default_target(
     if len(online_ids) == 1:
         return True
     return False
+
+
+def _list_workspace_skills_payload(
+    user_id: str,
+    conv_data: Dict[str, Any],
+    arguments: Any,
+) -> Dict[str, Any]:
+    """服务端读取 Redis 中某执行端的 workspace_skills（install/WS 同步）；不要求执行端在线。"""
+    if not redis_client_user:
+        return {"success": False, "error": "Redis unavailable"}
+    args = arguments if isinstance(arguments, dict) else {}
+    requested_executor_id = str(args.get("executor_id") or "").strip()
+    online_executors = _list_online_local_executors(user_id)
+    online_ids = _online_executor_device_ids(online_executors)
+    reg_all = _list_registered_local_executors(user_id)
+
+    if len(online_executors) > 1 and not _has_local_tool_default_target(
+        conv_data=conv_data,
+        online_executors=online_executors,
+        requested_executor_id=requested_executor_id,
+    ):
+        return {
+            "success": False,
+            "error": "Multiple local executors are online. Specify executor_id, or call select_default_executor_for_current_session first.",
+            "requires_executor_id": True,
+            "tool_name": "list_workspace_skills_on_executor",
+            "available_executors": [
+                {
+                    "device_id": ex.get("device_id"),
+                    "device_name": ex.get("device_name"),
+                    "capabilities": ex.get("capabilities", []),
+                    "workspace_skills": _normalize_workspace_skills_list(ex.get("workspace_skills")),
+                    "workspace_root": ex.get("workspace_root", ""),
+                    "online": bool(ex.get("online")),
+                }
+                for ex in online_executors
+            ],
+            "hint": "Pass executor_id on this tool call, or set the session default via select_default_executor_for_current_session(executor_id=...).",
+        }
+
+    resolved: Optional[Dict[str, Any]] = None
+    if requested_executor_id:
+        resolved = _resolve_executor_id(user_id, requested_executor_id)
+        if not resolved.get("ok"):
+            reason = resolved.get("reason")
+            if reason == "ambiguous":
+                return {
+                    "success": False,
+                    "error": f"Executor selector '{requested_executor_id}' is ambiguous.",
+                    "error_code": "executor_selector_ambiguous",
+                    "requested_executor_id": requested_executor_id,
+                    "candidates": resolved.get("candidates") or [],
+                }
+            return {
+                "success": False,
+                "error": f"Executor '{requested_executor_id}' is not registered for this user.",
+                "error_code": "executor_not_registered",
+                "requested_executor_id": requested_executor_id,
+                "available_device_ids": resolved.get("available_device_ids") or [],
+                "available_device_names": resolved.get("available_device_names") or [],
+            }
+
+    bound_id = _bound_executor_id_from_conversation(conv_data)
+    reg_ids = {str(e.get("device_id") or "").strip() for e in reg_all if str(e.get("device_id") or "").strip()}
+
+    active_device_id = ""
+    if isinstance(resolved, dict) and resolved.get("ok"):
+        active_device_id = str(resolved.get("device_id") or "").strip()
+    elif bound_id and bound_id in reg_ids:
+        active_device_id = bound_id
+    elif len(online_ids) == 1:
+        active_device_id = online_ids[0]
+    elif len(reg_all) == 1:
+        active_device_id = str(reg_all[0].get("device_id") or "").strip()
+
+    if not active_device_id:
+        return {
+            "success": False,
+            "error": "No target executor: pass executor_id, set session default with select_default_executor_for_current_session, or register exactly one device.",
+        }
+
+    executor_key = f"local_executor:{user_id}:{active_device_id}"
+    if not redis_client_user.exists(executor_key):
+        return {
+            "success": False,
+            "error": "Executor not registered",
+            "device_id": active_device_id,
+        }
+
+    try:
+        payload = json.loads(redis_client_user.get(executor_key))
+    except Exception:
+        payload = {}
+    if not isinstance(payload, dict):
+        payload = {}
+    skills = _normalize_workspace_skills_list(payload.get("workspace_skills"))
+    st = _executor_online_state(payload)
+    return {
+        "success": True,
+        "device_id": active_device_id,
+        "device_name": payload.get("device_name"),
+        "workspace_root": payload.get("workspace_root"),
+        "executor_online": bool(st.get("online")),
+        "workspace_skills": skills,
+        "skill_count": len(skills),
+        "source": "redis_workspace_skills",
+        "note": "数据来自服务端 Redis（由执行端连接/心跳上报；离线时为上次同步结果）。",
+    }
 
 
 def _executor_memory_key(user_id: str) -> str:
@@ -5195,18 +5445,35 @@ async def ws_executor(websocket: WebSocket):
             _executor_ws_connections[key] = websocket
         now = datetime.now().isoformat()
         executor_key = f"local_executor:{user_id}:{device_id}"
+        prev_registered_at = None
+        prev_workspace_skills: Optional[List[Any]] = None
+        if redis_client_user and redis_client_user.exists(executor_key):
+            try:
+                old = json.loads(redis_client_user.get(executor_key))
+                if isinstance(old, dict):
+                    prev_registered_at = old.get("registered_at")
+                    pw = old.get("workspace_skills")
+                    if isinstance(pw, list):
+                        prev_workspace_skills = pw
+            except Exception:
+                pass
+        if msg.get("workspace_skills") is not None:
+            workspace_skills = _normalize_workspace_skills_list(msg.get("workspace_skills"))
+        else:
+            workspace_skills = _normalize_workspace_skills_list(prev_workspace_skills)
         executor_data = {
             "user_id": user_id,
             "device_id": device_id,
             "device_name": device_name,
             "workspace_root": workspace_root,
             "capabilities": capabilities,
+            "workspace_skills": workspace_skills,
             "core_version": eff_core_ver,
             "status": "online",
             "ws_connected": True,
             "last_heartbeat_at": now,
             "updated_at": now,
-            "registered_at": now,
+            "registered_at": (str(prev_registered_at).strip() if prev_registered_at else "") or now,
         }
         if redis_client_user:
             redis_client_user.set(executor_key, json.dumps(executor_data))
@@ -5224,6 +5491,21 @@ async def ws_executor(websocket: WebSocket):
                         try:
                             payload = json.loads(redis_client_user.get(executor_key))
                             payload["capabilities"] = [str(c) for c in caps if c]
+                            payload["updated_at"] = datetime.now().isoformat()
+                            redis_client_user.set(executor_key, json.dumps(payload))
+                        except Exception:
+                            pass
+                continue
+            if data.get("type") == "update_workspace_skills":
+                skills = data.get("workspace_skills")
+                if user_id and device_id and redis_client_user:
+                    executor_key = f"local_executor:{user_id}:{device_id}"
+                    if redis_client_user.exists(executor_key):
+                        try:
+                            payload = json.loads(redis_client_user.get(executor_key))
+                            payload["workspace_skills"] = _normalize_workspace_skills_list(
+                                skills if isinstance(skills, list) else []
+                            )
                             payload["updated_at"] = datetime.now().isoformat()
                             redis_client_user.set(executor_key, json.dumps(payload))
                         except Exception:
@@ -5424,7 +5706,9 @@ def _conversation_apply_invoke_skill(
     ao = str(args_optional or "").strip()
     if ao:
         inj = f"【本技能调用参数（args）】\n{ao}\n\n{inj}"
-    conv["active_skill_prompt"] = f"【技能：{skill_slug}】\n\n{inj}"
+    # 技能正文经 chat_stream 在 tool 结果之后插入一条 isMeta user（见 pop_root_meta_skill_user_injection），不再塞进 system
+    conv["active_skill_prompt"] = ""
+    conv["active_skill_user_injection"] = f"【技能：{skill_slug}】\n\n{inj}"
     conv["active_skill_meta"] = {
         "skill_slug": skill_slug,
         "executor_id": str(executor_id or "").strip(),
@@ -5907,6 +6191,7 @@ def _merge_conv_meta_from_redis_meta_key(conversation: dict, r: Redis, key: str)
     for mk in (
         "open_flowdoc_doc_id",
         "opened_tool_packages",
+        "session_default_executor_id",
         "active_executor_id",
         "active_device_id",
         "bound_device_id",
@@ -5915,6 +6200,10 @@ def _merge_conv_meta_from_redis_meta_key(conversation: dict, r: Redis, key: str)
         "chat_v2_unread",
         "active_chat_v2_run_id",
         "active_chat_v2_run_started_at",
+        "skill_catalog",
+        "skill_tool_package_overlay",
+        "active_skill_meta",
+        "active_skill_prompt",
     ):
         if mk in meta:
             conversation[mk] = meta[mk]
@@ -6193,6 +6482,8 @@ async def chat_stream(
                 user_count = 0
                 for i, msg in enumerate(messages):
                     if msg.get("role") == "user":
+                        if msg.get("isMeta"):
+                            continue
                         if user_count == after_user_index:
                             keep_through_idx = i
                             break
@@ -6207,6 +6498,8 @@ async def chat_stream(
                 last_user_idx = None
                 for i in range(len(messages) - 1, -1, -1):
                     if messages[i].get("role") == "user":
+                        if messages[i].get("isMeta"):
+                            continue
                         last_user_idx = i
                         break
                 if last_user_idx is None:
@@ -6297,7 +6590,7 @@ async def chat_stream(
             if meta.get("device_id"):
                 parts.append(f"device_id={meta['device_id']}")
             for k, v in meta.items():
-                if k in ("timestamp", "device_id") or v is None:
+                if k in ("timestamp", "device_id", "isMeta") or v is None:
                     continue
                 parts.append(f"{k}={v}")
             return "; ".join(parts) if parts else ""
@@ -6356,6 +6649,14 @@ async def chat_stream(
                         return out
                     return input_obj
 
+                def _strip_to_llm_wire_message(m: dict) -> dict:
+                    """仅保留 OpenAI/LiteLLM 线路可识别的字段；去掉 isMeta 等仅 UI / 存储用键。"""
+                    out: Dict[str, Any] = {}
+                    for _k in ("role", "content", "tool_calls", "tool_call_id", "name"):
+                        if _k in m:
+                            out[_k] = m[_k]
+                    return out
+
                 def buildLLMMessagesWithReadPagesDisplayStripped(messages):
                     """
                     仅用于发给 LLM 的 messages 版本：
@@ -6387,51 +6688,51 @@ async def chat_stream(
                             out.append(m)
                             continue
                         if m.get("role") != "tool":
-                            out.append(m)
+                            out.append(_strip_to_llm_wire_message(m))
                             continue
 
                         tool_call_id = m.get("tool_call_id")
                         tool_name = id_to_tool_name.get(str(tool_call_id)) if tool_call_id is not None else None
                         raw_content = m.get("content")
                         if not isinstance(raw_content, str) or not raw_content.strip():
-                            out.append(m)
+                            out.append(_strip_to_llm_wire_message(m))
                             continue
 
                         if tool_name == "read_pages":
                             try:
                                 parsed = json.loads(raw_content)
                                 sanitized = stripReadPagesDisplayOnlyForLLM(parsed)
-                                mm = dict(m)
+                                mm = _strip_to_llm_wire_message(dict(m))
                                 mm["content"] = json.dumps(sanitized)
                                 out.append(mm)
                             except Exception:
-                                out.append(m)
+                                out.append(_strip_to_llm_wire_message(m))
                             continue
                         if tool_name == "search_engine":
                             try:
                                 parsed = json.loads(raw_content)
                                 if isinstance(parsed, dict) and "results_by_query" in parsed:
                                     parsed = {k: v for k, v in parsed.items() if k != "results_by_query"}
-                                mm = dict(m)
+                                mm = _strip_to_llm_wire_message(dict(m))
                                 mm["content"] = json.dumps(parsed)
                                 out.append(mm)
                             except Exception:
-                                out.append(m)
+                                out.append(_strip_to_llm_wire_message(m))
                             continue
                         if tool_name in ("local_exec_command", "local_cursor_agent"):
                             try:
                                 parsed = json.loads(raw_content)
                                 if isinstance(parsed, dict):
                                     sanitized = normalize_tool_result_terminal_fields(parsed, keep_sgr=True)
-                                    mm = dict(m)
+                                    mm = _strip_to_llm_wire_message(dict(m))
                                     mm["content"] = json.dumps(sanitized, ensure_ascii=False)
                                     out.append(mm)
                                 else:
-                                    out.append(m)
+                                    out.append(_strip_to_llm_wire_message(m))
                             except Exception:
-                                out.append(m)
+                                out.append(_strip_to_llm_wire_message(m))
                             continue
-                        out.append(m)
+                        out.append(_strip_to_llm_wire_message(m))
                     return out
 
                 # 工具调用循环（见 README How the system works）
@@ -6484,7 +6785,10 @@ async def chat_stream(
                     online_executors = _list_online_local_executors(user_id)
                     session_default_executor_id = _session_default_executor_id_for_prompt(conversation, online_executors)
                     available_tools = build_available_tools_for_chat(
-                        opened_packages, online_executors, skill_overlay_packages=skill_overlay
+                        opened_packages,
+                        online_executors,
+                        skill_overlay_packages=skill_overlay,
+                        user_id=user_id,
                     )
                     tool_domains = ["/tools"] + list(effective_opened)
                     if online_executors and any(
@@ -6524,6 +6828,7 @@ async def chat_stream(
                                 "device_id": ex.get("device_id"),
                                 "device_name": ex.get("device_name"),
                                 "capabilities": ex.get("capabilities", []),
+                                "workspace_skills": _normalize_workspace_skills_list(ex.get("workspace_skills")),
                                 "workspace_root": ex.get("workspace_root", ""),
                                 "updated_at": ex.get("updated_at", ""),
                                 "last_heartbeat_at": ex.get("last_heartbeat_at", ""),
@@ -7150,6 +7455,25 @@ async def chat_stream(
                             }
                             messages.append(_tool_msg)
                             llm_messages.append(_tool_msg)
+                            if (
+                                tool_name == "invoke_skill_on_executor"
+                                and isinstance(result, dict)
+                                and (result.get("ok") is True or result.get("success") is True)
+                                and redis_client_user
+                            ):
+                                try:
+                                    inj = pop_root_meta_skill_user_injection(redis_client_user, key)
+                                    conversation.pop("active_skill_user_injection", None)
+                                    conversation["active_skill_prompt"] = ""
+                                    if inj:
+                                        _meta_user = {"role": "user", "content": inj, "isMeta": True}
+                                        messages.append(_meta_user)
+                                        llm_messages.append(_meta_user)
+                                except Exception as _skill_inj_err:
+                                    logger.warning(
+                                        f"[{request_id}] {get_time_offset(request_start_time)} "
+                                        f"skill isMeta user 注入失败: {_skill_inj_err}"
+                                    )
                             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 工具结果已添加到消息列表")
                         
                         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 所有工具执行完成，继续下一轮循环")

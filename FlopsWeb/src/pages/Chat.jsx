@@ -5,7 +5,7 @@ import {
   getConversationContextCompressMessagePercent,
 } from '../utils/formatUsage.js';
 import { flushSync } from 'react-dom';
-import { useParams, useNavigate } from 'react-router-dom';
+import { useParams, useNavigate, Link } from 'react-router-dom';
 import { useAuthContext } from '../userSystem/app/index.js';
 import {
   mergeDocumentBlocks,
@@ -1850,12 +1850,22 @@ export default function Chat({ routeConversationId }) {
             </div>
           </div>
           <div className="header-actions">
-            <button onClick={() => navigate('/download')} className="admin-button">下载</button>
-            <button onClick={() => navigate('/devices')} className="admin-button">在线设备</button>
-            <button onClick={() => navigate('/settings')} className="admin-button">设置</button>
-            <button onClick={() => navigate('/tools-test')} className="admin-button">工具测试</button>
+            <Link to="/download" className="admin-button">
+              下载
+            </Link>
+            <Link to="/devices" className="admin-button">
+              在线设备
+            </Link>
+            <Link to="/settings" className="admin-button">
+              设置
+            </Link>
+            <Link to="/tools-test" className="admin-button">
+              工具测试
+            </Link>
             {ADMIN_USER_IDS.includes(user?.id) && (
-              <button onClick={() => navigate('/admin')} className="admin-button">进入后台</button>
+              <Link to="/admin" className="admin-button">
+                进入后台
+              </Link>
             )}
             <AccountMenu user={user} onLogout={logout} className="header-account-menu" />
           </div>

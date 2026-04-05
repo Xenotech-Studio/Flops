@@ -19,9 +19,6 @@
 			"path": "../flowtaskserver"
 		},
 		{
-			"path": "../../e-store-frontend/E-Store-Panel"
-		},
-		{
 			"path": "../../tmp/claudecode"
 		}
 	]

@@ -101,6 +101,11 @@
   transition: background var(--transition-fast), color var(--transition-fast);
 }
 
+a.admin-button {
+  text-decoration: none;
+  display: inline-block;
+}
+
 .admin-button:hover {
   background: var(--color-border);
   color: var(--color-text);

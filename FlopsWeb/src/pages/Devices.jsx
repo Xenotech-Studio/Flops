@@ -13,6 +13,8 @@ const CAPABILITY_LABELS = {
   'executor.files.list': { label: '列出文件', cursorRelated: false },
   'executor.files.read': { label: '读取文件', cursorRelated: false },
   'executor.project.run_summary': { label: '项目运行摘要', cursorRelated: false },
+  'executor.skills.install': { label: '安装 Skill', cursorRelated: false },
+  'executor.skills.invoke': { label: '激活 Skill', cursorRelated: false },
   'executor.cursor.agent': { label: 'Cursor Agent', cursorRelated: true },
 };
 
@@ -36,6 +38,24 @@ function formatTime(raw) {
     minute: '2-digit',
     second: '2-digit',
   });
+}
+
+/** @param {unknown} raw */
+function normalizeWorkspaceSkills(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const slug = String(item.skill_slug ?? '').trim();
+    if (!slug) continue;
+    out.push({
+      skill_slug: slug,
+      skill_md_relative: String(item.skill_md_relative ?? '').trim(),
+      description: String(item.description ?? '').trim(),
+    });
+  }
+  out.sort((a, b) => a.skill_slug.localeCompare(b.skill_slug, 'en'));
+  return out;
 }
 
 export default function Devices() {
@@ -119,7 +139,9 @@ export default function Devices() {
           {devices.length === 0 ? (
             <div className="devices-empty">当前没有可见执行器。</div>
           ) : (
-            [...onlineDevices, ...offlineDevices].map((device) => (
+            [...onlineDevices, ...offlineDevices].map((device) => {
+              const workspaceSkills = normalizeWorkspaceSkills(device.workspace_skills);
+              return (
               <div
                 key={device.device_id || Math.random()}
                 className={`device-card ${device.online ? 'is-online' : 'is-offline'}`}
@@ -153,13 +175,40 @@ export default function Devices() {
                     <div className="device-meta">无</div>
                   )}
                 </div>
+                <div className="device-skills-section">
+                  <div className="device-skills-title">
+                    {device.online
+                      ? '工作区技能（workspace_skills，由本机扫描 skills/ 上报）'
+                      : '工作区技能（上次同步；离线后可能过时）'}
+                  </div>
+                  {workspaceSkills.length > 0 ? (
+                    <ul className="device-skills-list">
+                      {workspaceSkills.map((sk) => (
+                        <li key={sk.skill_slug} className="device-skill-item">
+                          <span className="device-skill-slug">{sk.skill_slug}</span>
+                          {sk.description ? (
+                            <span className="device-skill-desc" title={sk.description}>
+                              {sk.description}
+                            </span>
+                          ) : null}
+                          {sk.skill_md_relative ? (
+                            <code className="device-skill-path">{sk.skill_md_relative}</code>
+                          ) : null}
+                        </li>
+                      ))}
+                    </ul>
+                  ) : (
+                    <div className="device-meta">无</div>
+                  )}
+                </div>
                 <div className="device-cursor-status">
                   {Array.isArray(device.capabilities) && device.capabilities.includes('executor.cursor.agent')
                     ? '✅ 支持 Cursor Agent（可使用 local_cursor_agent 工具）'
                     : '❌ 不支持 Cursor Agent（需在本机安装 Cursor CLI 并保持执行端在线）'}
                 </div>
               </div>
-            ))
+            );
+            })
           )}
         </div>
       )}

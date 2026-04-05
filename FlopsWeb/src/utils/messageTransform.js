@@ -12,12 +12,19 @@ export function parseMessageMetadataFromSystemContent(content) {
   return meta;
 }
 
+/** 服务端 isMeta user：不入 UI，且不打断 assistant+tool 连续合并（判定须与 serverMessageToLocal 一致） */
+export function rawUserMessageIsMetaOnly(msg) {
+  if (!msg || typeof msg.role !== 'string' || msg.role !== 'user') return false;
+  return msg.isMeta === true || (msg.metadata && msg.metadata.isMeta === true);
+}
+
 export function serverMessageToLocal(msg, inheritedMetadata) {
   if (!msg || typeof msg.role !== 'string') return null;
   const role = msg.role;
   const content = typeof msg.content === 'string' ? msg.content : '';
   if (role === 'system') return null;
   if (role === 'user') {
+    if (rawUserMessageIsMetaOnly(msg)) return null;
     const metadata = inheritedMetadata || msg.metadata || null;
     return { role: 'user', content, metadata };
   }
@@ -111,6 +118,10 @@ export function rawMessagesToLocal(rawMessages) {
       continue;
     }
     if (msg.role === 'user') {
+      if (rawUserMessageIsMetaOnly(msg)) {
+        pendingMetadata = null;
+        continue;
+      }
       flushAssistantGroup();
       const inherited = pendingMetadata;
       pendingMetadata = null;
@@ -162,6 +173,10 @@ export function mapRawMessageIndexToLocalAssistantIndex(rawMessages) {
       continue;
     }
     if (msg.role === 'user') {
+      if (rawUserMessageIsMetaOnly(msg)) {
+        pendingMetadata = null;
+        continue;
+      }
       flushAssistantGroup();
       const inherited = pendingMetadata;
       pendingMetadata = null;
@@ -212,6 +227,10 @@ export function mapRawMessageIndexToLocalBubbleIndex(rawMessages) {
       continue;
     }
     if (msg.role === 'user') {
+      if (rawUserMessageIsMetaOnly(msg)) {
+        pendingMetadata = null;
+        continue;
+      }
       flushAssistantGroup();
       const inherited = pendingMetadata;
       pendingMetadata = null;

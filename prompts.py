@@ -34,32 +34,128 @@ def format_available_packages_block(catalog: List[Dict[str, str]]) -> str:
     return "\n".join(lines).rstrip()
 
 
-def format_skill_catalog_block(entries: List[Dict[str, Any]]) -> str:
+def _executor_display_header(
+    executor_id: str,
+    online_executors: Optional[List[Dict[str, Any]]],
+) -> str:
+    """分段标题行（2 空格前缀，无列表符）：设备名（device_id）。"""
+    ex_id = (executor_id or "").strip()
+    if not ex_id:
+        return "  （未绑定执行端）"
+    name = ""
+    if isinstance(online_executors, list):
+        for ex in online_executors:
+            if not isinstance(ex, dict):
+                continue
+            if str(ex.get("device_id") or "").strip() == ex_id:
+                name = str(ex.get("device_name") or "").strip()
+                break
+    if name and name != ex_id:
+        return f"  {name}（{ex_id}）"
+    return f"  {ex_id}"
+
+
+def format_skill_catalog_block(
+    entries: List[Dict[str, Any]],
+    *,
+    online_executors: Optional[List[Dict[str, Any]]] = None,
+) -> str:
     """
-    「全部可用工具包」块之后追加的已发现技能索引（不含 SKILL 全文）。
-    entries: {skill_slug, skill_md_relative, executor_id?}
+    「全部可用工具包」块之后追加的技能目录（不含 SKILL 全文）。
+    按执行端（device_id）分段：段标题一行，其下每行多一级缩进，格式与工具包列表类似。
+    entries: {skill_slug, skill_md_relative?, executor_id?, description?}
     """
     if not entries:
         return ""
-    lines = ["【已发现技能（索引）】", ""]
+    # 去重：(executor_id, skill_slug) 保留最后一条
+    dedup: Dict[Tuple[str, str], Dict[str, Any]] = {}
     for e in entries:
         if not isinstance(e, dict):
             continue
         slug = str(e.get("skill_slug") or "").strip()
-        rel = str(e.get("skill_md_relative") or "").strip()
-        ex = str(e.get("executor_id") or "").strip()
         if not slug:
             continue
-        if rel and ex:
-            lines.append(f"    - {slug}：{rel}（执行端 {ex}）")
-        elif rel:
-            lines.append(f"    - {slug}：{rel}")
-        else:
-            lines.append(f"    - {slug}")
-        lines.append("")
-    if len(lines) <= 2:
+        ex = str(e.get("executor_id") or "").strip()
+        dedup[(ex, slug)] = e
+    if not dedup:
         return ""
+
+    def _skill_line(e: Dict[str, Any]) -> str:
+        slug = str(e.get("skill_slug") or "").strip()
+        rel = str(e.get("skill_md_relative") or "").strip()
+        desc = str(e.get("description") or "").strip()
+        note = desc if desc else rel
+        if note:
+            return f"    - {slug}：{note}"
+        return f"    - {slug}"
+
+    # 按 executor_id 分组
+    by_ex: Dict[str, List[Dict[str, Any]]] = {}
+    for (_ex, _slug), e in dedup.items():
+        by_ex.setdefault(_ex, []).append(e)
+    for ex_key in by_ex:
+        by_ex[ex_key].sort(key=lambda x: str(x.get("skill_slug") or ""))
+
+    # 段顺序：与在线执行端列表一致；其余 id 字典序；未绑定最后
+    online_ids: List[str] = []
+    if isinstance(online_executors, list):
+        for ex in online_executors:
+            if not isinstance(ex, dict):
+                continue
+            did = str(ex.get("device_id") or "").strip()
+            if did and did in by_ex and did not in online_ids:
+                online_ids.append(did)
+    remaining = sorted(k for k in by_ex if k and k not in online_ids)
+    ordered_keys = online_ids + remaining
+    if "" in by_ex:
+        ordered_keys.append("")
+
+    lines = ["【全部可用技能】", ""]
+    for ex_key in ordered_keys:
+        if ex_key not in by_ex:
+            continue
+        lines.append(_executor_display_header(ex_key, online_executors))
+        lines.append("")
+        for e in by_ex[ex_key]:
+            lines.append(_skill_line(e))
+            lines.append("")
     return "\n".join(lines).rstrip()
+
+
+def format_workspace_skills_block_from_executors(
+    online_executors: Optional[List[Dict[str, Any]]],
+) -> str:
+    """
+    从各执行端 Redis 中长期字段 workspace_skills（经 runtime_dict.online_executors 传入）生成「全部可用技能」块。
+    不再使用会话级 skill_catalog；与 capabilities 同为设备侧上报状态。
+    """
+    if not isinstance(online_executors, list):
+        return ""
+    entries: List[Dict[str, Any]] = []
+    for ex in online_executors:
+        if not isinstance(ex, dict):
+            continue
+        did = str(ex.get("device_id") or "").strip()
+        if not did:
+            continue
+        raw_sk = ex.get("workspace_skills")
+        if not isinstance(raw_sk, list):
+            continue
+        for item in raw_sk:
+            if not isinstance(item, dict):
+                continue
+            slug = str(item.get("skill_slug") or "").strip()
+            if not slug:
+                continue
+            entries.append(
+                {
+                    "skill_slug": slug,
+                    "skill_md_relative": str(item.get("skill_md_relative") or "").strip(),
+                    "description": str(item.get("description") or "").strip(),
+                    "executor_id": did,
+                }
+            )
+    return format_skill_catalog_block(entries, online_executors=online_executors)
 
 
 def _format_glossary(glossary: Optional[Dict[str, str]]) -> str:
@@ -106,11 +202,11 @@ def build_system_prompt_core(
 
 ## 技能（Skills）与 invoke_skill_on_executor
 
-技能是落在执行端 workspace 下 **skills/** 目录中的说明型资产（主文件一般为 **SKILL.md**），用于承载流程、规范与领域约定。索引见下方「已发现技能」块与运行时简报；**全文不会在索引里展开**。
+技能是落在执行端 workspace 下 **skills/** 目录中的说明型资产（主文件一般为 **SKILL.md**），用于承载流程、规范与领域约定。「全部可用技能」列表来自各执行端连接时写入 Redis 的 **workspace_skills**（与 **capabilities** 同为设备侧长期状态），运行时简报中也会摘要；**全文不会在目录里展开**。
 
-当用户任务与某个已安装技能匹配时，应打开 **/tools/skills** 后调用 **invoke_skill_on_executor**：由执行端读取对应 **SKILL.md**，按 frontmatter 中的 **flops_open_tool_packages** 将额外工具包并入本轮可用工具，并把技能正文注入本 system（见「当前激活的技能」段）。效果上接近 Claude Code 的 **Skill** 工具：先激活再按文档使用 **local_*** 等工具落实步骤。
+当用户任务与某个已安装技能匹配时，应打开 **/tools/skills** 后调用 **invoke_skill_on_executor**：由执行端读取对应 **SKILL.md**，按 frontmatter 中的 **flops_open_tool_packages** 将额外工具包并入本轮可用工具，并把技能正文作为会话里一条 **user（isMeta）** 插入历史（与 Claude Code 的 Skill 上下文形式一致；须遵循该条中的技能说明）。再按文档使用 **local_*** 等工具落实步骤。
 
-若尚未安装技能，可先用同包内 **install_skill_on_executor**（ClawHub 等）装到 **skills/** 树后再 invoke。
+若尚未安装技能，可先用同包内 **install_skill_on_executor**（ClawHub 等）装到 **skills/** 树后再 invoke。若需按执行端查询服务端已记录的 skill 列表，可调用 **list_workspace_skills_on_executor**（读 Redis 中的 workspace_skills，不要求该端当前在线）。
 
 """
 
@@ -125,7 +221,7 @@ def build_system_prompt_core(
 系统将持续循环地要求你进行下一步的回复。你带工具调用的回复将被视为执行过程（系统会执行这些工具）；不带工具调用的回复将被视为最终回复。最终回复意味着本轮自动运行终止。因此，除非确认任务已结束或确实需要暂停以等待用户下一步指示，否则应继续调用工具推进任务，不要过早以最终回复结束。
 
 ## 你所处的运行环境
-你运行在云端服务器上。用户通过某个聊天设备向你提问，你可以在用户消息的 meta 里读到该设备或所处环境的相关信息（若有）。系统会给你一些工具来更好地解决用户问题，你可以按需使用。这些工具按「工具包」组织：除了最基础的列出、打开、关闭工具包之外，你需要先用 open_tool_packages 打开某个工具包，才能使用该包里的具体工具；在下面「全部可用工具包」与运行时简报里会分别列出全部可用包、当前已打开包及这些包的使用说明。系统还会注册一些「执行端」——都是用户的真实设备（如桌面电脑）；你可以在运行时上下文里查看当前在线的执行端。新对话初始**未**选定「当前对话的默认执行端」；须调用 **select_default_executor_for_current_session** 选定后，省略 executor_id 的 local_* / install_skill_on_executor 才会落到该端。仅一台执行端在线时，不传 executor_id 也可由系统自动使用该台。名字以 local_ 开头的工具及 install_skill_on_executor、invoke_skill_on_executor 在已打开对应包且具备能力时可用。下面是当前会话的运行时上下文（只读），你可以用来查已打开包、工具目录、在线执行端、当前对话默认执行端、技能索引等，不要在回复里整段复述。
+你运行在云端服务器上。用户通过某个聊天设备向你提问，你可以在用户消息的 meta 里读到该设备或所处环境的相关信息（若有）。系统会给你一些工具来更好地解决用户问题，你可以按需使用。这些工具按「工具包」组织：除了最基础的列出、打开、关闭工具包之外，你需要先用 open_tool_packages 打开某个工具包，才能使用该包里的具体工具；在下面「全部可用工具包」与运行时简报里会分别列出全部可用包、当前已打开包及这些包的使用说明。系统还会注册一些「执行端」——都是用户的真实设备（如桌面电脑）；你可以在运行时上下文里查看当前在线的执行端。新对话初始**未**选定「当前对话的默认执行端」；须调用 **select_default_executor_for_current_session** 选定后，省略 executor_id 的 local_* / install_skill_on_executor 才会落到该端。仅一台执行端在线时，不传 executor_id 也可由系统自动使用该台。名字以 local_ 开头的工具及 install_skill_on_executor、invoke_skill_on_executor 在已打开对应包且具备能力时可用。下面是当前会话的运行时上下文（只读），你可以用来查已打开包、工具目录、在线执行端、当前对话默认执行端等，不要在回复里整段复述。技能目录见上文「全部可用技能」块。
 
 执行端列表、当前对话默认执行端、是否支持 Cursor 等，运行时上下文里的 online_executors、session_default_executor_id、capabilities 已经足够你回答，不需要为此调用工具；session_default_executor_id 仅当用户已通过 select_default_executor_for_current_session 设置且该端仍在线时有值，否则为未选择（不要把「在线列表里的第一台」误当成默认）。online_executors 为空即表示当前没有在线执行端。
 """ + glossary_block + catalog_section + """
@@ -332,17 +428,18 @@ def build_chat_system_platform_tail(
     """
     主对话单条 system 中，紧接 SOUL + 记忆段之后的平台固定尾部（core、工具包列表、运行时简报、谈吐要求）。
     server、print_system_prompt、记忆去重参考文均须通过此函数生成，避免复制粘贴漂移。
+    skill_catalog_entries 已废弃保留签名；技能列表仅来自 runtime_dict.online_executors[].workspace_skills（Redis）。
     """
     gl = glossary if glossary is not None else (runtime_dict.get("glossary") if runtime_dict else None)
-    sk_entries = skill_catalog_entries
-    if sk_entries is None and isinstance(runtime_dict, dict):
-        sk_entries = runtime_dict.get("skill_catalog")
-    skill_block = format_skill_catalog_block(sk_entries if isinstance(sk_entries, list) else [])
+    _ = skill_catalog_entries  # 兼容旧调用方；展示以执行端 Redis 为准
+    ox = runtime_dict.get("online_executors") if isinstance(runtime_dict, dict) else None
+    skill_block = format_workspace_skills_block_from_executors(ox if isinstance(ox, list) else None)
     active_skill = ""
     if isinstance(runtime_dict, dict):
+        # 历史兼容：旧会话若在 Redis 中仍留有 active_skill_prompt，继续注入；新逻辑以 messages 内 isMeta user 为准
         ap = str(runtime_dict.get("active_skill_prompt") or "").strip()
         if ap:
-            active_skill = "\n\n【当前激活的技能（须遵循；由 invoke_skill_on_executor 注入）】\n\n" + ap + "\n"
+            active_skill = "\n\n【当前激活的技能（须遵循；旧版经 system 注入，新版见对话中的元用户消息）】\n\n" + ap + "\n"
     return (
         build_system_prompt_plain_text(package_catalog=package_catalog, glossary=gl)
         + "\n\n"
@@ -394,7 +491,7 @@ def build_platform_system_body_for_memory_dedupe(
 ) -> str:
     """
     与主对话里【记忆段之后】的平台尾部一致（strip 后用于记忆去重参考）。
-    不含【用户 SOUL】、记忆块。
+    不含【用户 SOUL】、记忆块。skill_catalog_entries 已废弃；技能块与主对话相同，来自 runtime_dict.online_executors。
     """
     gl = glossary if glossary is not None else (runtime_dict.get("glossary") if runtime_dict else None)
     return build_chat_system_platform_tail(
@@ -495,6 +592,15 @@ def format_runtime_context_for_llm(
                 lines.append(f"    工作区：{root}")
             if cap_str:
                 lines.append(f"    能力：{cap_str}")
+            wsk = ex.get("workspace_skills")
+            if isinstance(wsk, list) and wsk:
+                slugs = sorted(
+                    str(x.get("skill_slug") or "").strip()
+                    for x in wsk
+                    if isinstance(x, dict) and str(x.get("skill_slug") or "").strip()
+                )
+                if slugs:
+                    lines.append(f"    工作区技能：{'、'.join(slugs)}")
             lines.append("")
     else:
         lines.append("  当前没有在线执行端。")
@@ -512,27 +618,8 @@ def format_runtime_context_for_llm(
                 break
         lines.append(f"  {name_for_default}")
     else:
-        lines.append("  （未选择。请调用 select_default_executor_for_current_session(executor_id=...) 指定；多机在线且未选时 local_* / install_skill_on_executor / invoke_skill_on_executor 须传 executor_id。仅一台在线时可省略 executor_id。）")
+        lines.append("  （未选择。请调用 select_default_executor_for_current_session(executor_id=...) 指定；多机在线且未选时 local_* / install_skill_on_executor / invoke_skill_on_executor / list_workspace_skills_on_executor 须传 executor_id。仅一台在线时可省略 executor_id。）")
     lines.append("")
-
-    sk_cat = runtime_dict.get("skill_catalog") if isinstance(runtime_dict, dict) else None
-    if isinstance(sk_cat, list) and sk_cat:
-        lines.append("【技能索引（已记录）】")
-        for e in sk_cat:
-            if not isinstance(e, dict):
-                continue
-            s = str(e.get("skill_slug") or "").strip()
-            rel = str(e.get("skill_md_relative") or "").strip()
-            ex = str(e.get("executor_id") or "").strip()
-            if not s:
-                continue
-            if rel and ex:
-                lines.append(f"  {s}  {rel}  @ {ex}")
-            elif rel:
-                lines.append(f"  {s}  {rel}")
-            else:
-                lines.append(f"  {s}")
-        lines.append("")
 
     overlay = runtime_dict.get("skill_tool_package_overlay") if isinstance(runtime_dict, dict) else None
     if isinstance(overlay, list) and overlay:

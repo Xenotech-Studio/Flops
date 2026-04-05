@@ -164,6 +164,7 @@ function ChatMessagesThreadInner({
             );
           }
           if (msg.role === 'assistant') {
+            const isLastAssistantInThread = idx === lastAssistantMessageIndex;
             const afterUserIndex = messages.slice(0, idx).filter((m) => m.role === 'user').length - 1;
             const regenDisabled = !conversationId || loading || streaming || conversationFetchLoading;
             const onRegenerateForThis =
@@ -215,7 +216,9 @@ function ChatMessagesThreadInner({
                         <div className="tool-cards-wrap">
                           {msg.blocks.map((block, blockIdx) => {
                             const regenOpts =
-                              block.type === 'text' && blockIdx === lastTextBlockIdx
+                              block.type === 'text' &&
+                              blockIdx === lastTextBlockIdx &&
+                              isLastAssistantInThread
                                 ? {
                                     onRegenerate: onRegenerateForThis,
                                     disabled: regenDisabled,
@@ -224,15 +227,21 @@ function ChatMessagesThreadInner({
                                   }
                                 : null;
                             const usageHintForBlock =
-                              block.type === 'text' && blockIdx === lastTextBlockIdx
+                              block.type === 'text' &&
+                              blockIdx === lastTextBlockIdx &&
+                              isLastAssistantInThread
                                 ? segmentTiny || undefined
                                 : undefined;
                             const usageHoverForBlock =
-                              block.type === 'text' && blockIdx === lastTextBlockIdx
+                              block.type === 'text' &&
+                              blockIdx === lastTextBlockIdx &&
+                              isLastAssistantInThread
                                 ? segmentUsageHoverBase || undefined
                                 : undefined;
                             const compressHintForBlock =
-                              block.type === 'text' && blockIdx === lastTextBlockIdx && showCompressOnThisAssistant
+                              block.type === 'text' &&
+                              blockIdx === lastTextBlockIdx &&
+                              showCompressOnThisAssistant
                                 ? compressUsagePart || undefined
                                 : undefined;
                             return (
@@ -268,7 +277,10 @@ function ChatMessagesThreadInner({
                             />
                           ) : null}
                         </div>
-                        {showTokenUsageInChat && (segmentTiny || compressUsagePart) && lastTextBlockIdx < 0 ? (
+                        {showTokenUsageInChat &&
+                        isLastAssistantInThread &&
+                        (segmentTiny || compressUsagePart) &&
+                        lastTextBlockIdx < 0 ? (
                           <div className="assistant-text-block assistant-usage-toolbar-only">
                             <MarkdownContent
                               text=""
@@ -296,13 +308,15 @@ function ChatMessagesThreadInner({
                         <div className="assistant-text-block">
                           <MarkdownContent
                             text={msg.content || ''}
-                            showCopyButton
-                            showRegenerateButton={canRegenerate}
+                            showCopyButton={isLastAssistantInThread}
+                            showRegenerateButton={canRegenerate && isLastAssistantInThread}
                             onRegenerate={onRegenerateForThis}
                             regenerateDisabled={regenDisabled}
-                            usageHint={segmentTiny || undefined}
-                            usageHoverTitle={segmentUsageHoverBase || undefined}
-                            compressHint={compressUsagePart || undefined}
+                            usageHint={isLastAssistantInThread ? segmentTiny || undefined : undefined}
+                            usageHoverTitle={
+                              isLastAssistantInThread ? segmentUsageHoverBase || undefined : undefined
+                            }
+                            compressHint={isLastAssistantInThread ? compressUsagePart || undefined : undefined}
                             onCompressClick={
                               showCompressOnThisAssistant ? scrollToContextCompressAnchor : undefined
                             }
