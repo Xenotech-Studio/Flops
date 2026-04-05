@@ -43,7 +43,7 @@ DOMAIN_INFO = {
     },
     "/tools/skills": {
         "name": "Skills 工具包",
-        "description": "从 registry（首阶段 ClawHub）将技能安装到已连接执行端的 workspace/skills/ 树；invoke_skill_on_executor 读取 SKILL.md 激活技能；list_workspace_skills_on_executor 从 Redis 查询某执行端 workspace_skills。install/invoke 需在线执行端具备对应 capabilities；list 为服务端只读、无需执行端在线（曾注册设备即可打开本包后出现）。",
+        "description": "围绕执行端 workspace 下 skills/ 中的可复用规程（SKILL.md 等）：从 registry（首阶段 ClawHub）拉取并安装到用户设备工作区；将已安装规程载入当前对话（含可选的额外工具包合并），以便按文档在多轮中落实；向服务端查询已上报的技能目录（持久在 Redis，查询不要求设备当下在线）。安装与载入需已连接且具备相应能力的执行端；目录查询为只读、仅依赖历史登记。",
     },
     "/tools/on_executor/basic": {
         "name": "执行端基础工具包",
@@ -80,7 +80,7 @@ PACKAGE_SYSTEM_PROMPTS = {
 - 正确顺序：start_doc_recording → **直接输出整篇文档的 Markdown** → stop_doc_recording → 再对用户总结或询问。""",
     "/tools/skills": """## Skills 工具包（已打开）
 - install_skill_on_executor：从 registry（首阶段 ClawHub）**安装技能**到执行端 workspace 的 **skills/** 目录树（服务端代拉 zip → 上传 COS 并缓存 URL → 执行端从 COS 下载并解压；非泛化「任意 URL 包」）。须具备 executor.skills.install。多机在线且未设置当前对话默认执行端时须传 executor_id，或先调用根工具包中的 select_default_executor_for_current_session。
-- invoke_skill_on_executor：在已安装目录下读取 **SKILL.md**，解析 frontmatter 的 **flops_open_tool_packages**（须为系统已注册、且可通过 open_tool_packages 打开的 `/tools/...` 路径），将所列工具包并入本轮可用工具（overlay），并把技能正文作为会话中的一条 **user（isMeta）** 插入上下文（运行时简报中仍保留「当前激活的技能（摘要）」）。须具备 executor.skills.invoke。可在 SKILL.md YAML frontmatter 中写例如：`flops_open_tool_packages: ["/tools/on_executor/basic"]`。
+- invoke_skill_on_executor：在已安装目录下读取 **SKILL.md**，解析 frontmatter 的 **flops_open_tool_packages**（须为系统已注册、且可通过 open_tool_packages 打开的 `/tools/...` 路径），将所列工具包并入本轮可用工具（overlay），并把技能正文作为会话中的一条 **user（isMeta）** 插入上下文（运行时简报中仍保留「当前激活的技能（摘要）」）。**激活不会直接跑完用户任务或给出最终结果**，只是把规程载入会话，后续轮次须按正文继续调其它工具。须具备 executor.skills.invoke。可在 SKILL.md YAML frontmatter 中写例如：`flops_open_tool_packages: ["/tools/on_executor/basic"]`。
 - list_workspace_skills_on_executor：从服务端 Redis 读取目标执行端的 **workspace_skills**（由执行端上报或 install 后写入），列出已记录的技能 slug/路径/描述；不要求该端当前在线。多机在线且未设置当前对话默认执行端时须传 **executor_id**。
 - 技能正文中的路径与操作相对于该技能目录；全部可用技能见 system「全部可用技能」与运行时简报。""",
     "/tools/on_executor/basic": """## 执行端基础工具包（已打开）
