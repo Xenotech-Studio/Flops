@@ -231,9 +231,15 @@ a.admin-button {
   max-width: 100%;
 }
 
+/* 与 flops-chat-ui .user-bubble 共用变量，明暗都避免死黑/近白刺眼 */
+.bubble.user-bubble {
+  background: var(--chat-user-bubble-bg);
+  color: var(--chat-user-bubble-fg);
+}
+
 .message.user .message-content {
-  background: var(--color-primary);
-  color: var(--color-bg);
+  background: var(--chat-user-bubble-bg);
+  color: var(--chat-user-bubble-fg);
   border-bottom-right-radius: var(--radius-sm);
 }
 
@@ -897,5 +903,68 @@ textarea.composer-field:focus-visible {
   font-size: 0.875rem;
   color: #6b7280;
   padding: 0.5rem 0;
+}
+
+/* ---------- 暗色：本页硬编码的浅色块 ---------- */
+html[data-theme="dark"] .message.assistant .message-content.thinking-status {
+  background: var(--color-bg-muted);
+  color: var(--color-text-subtle);
+}
+
+html[data-theme="dark"] .attach-button {
+  color: var(--color-text-muted);
+}
+
+html[data-theme="dark"] .attach-button:hover:not(:disabled) {
+  background: var(--color-bg-muted);
+}
+
+html[data-theme="dark"] .composer-pill > .send-button {
+  border-color: var(--color-primary);
+  background: var(--color-primary);
+  color: var(--color-bg);
+  box-shadow: none;
+}
+
+html[data-theme="dark"] .composer-pill > .send-button:hover:not(:disabled) {
+  background: var(--color-primary-hover);
+  border-color: var(--color-primary-hover);
+}
+
+html[data-theme="dark"] .composer-pill > .send-button:disabled {
+  border-color: var(--color-disabled);
+  background: var(--color-disabled);
+}
+
+html[data-theme="dark"] .tool-call-package-nav {
+  color: var(--color-text-muted);
+}
+
+html[data-theme="dark"] .tool-call.running {
+  background: rgba(234, 179, 8, 0.12);
+}
+
+html[data-theme="dark"] .tool-call.completed {
+  background: rgba(16, 185, 129, 0.12);
+}
+
+html[data-theme="dark"] .tool-arguments-single-line .tool-arguments-code {
+  color: var(--color-text-muted);
+}
+
+html[data-theme="dark"] .tool-call pre {
+  background: var(--color-bg-muted);
+}
+
+html[data-theme="dark"] .tool-call pre::-webkit-scrollbar-thumb {
+  background: var(--color-border-strong);
+}
+
+html[data-theme="dark"] .tool-call pre::-webkit-scrollbar-thumb:hover {
+  background: var(--color-text-muted);
+}
+
+html[data-theme="dark"] .assistant-doc-block {
+  color: var(--color-text-muted);
 }
 

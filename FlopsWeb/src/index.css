@@ -46,6 +46,24 @@
   --font-weight-semibold: 600;
 
   --transition-fast: 0.12s ease;
+
+  /* 设置侧栏等用到的抬升面与强调色（fallback 与 Settings.css 一致） */
+  --color-bg-elevated: #ffffff;
+  --color-accent: #2563eb;
+
+  /* 会话列表行悬停 / 选中（略深于 --color-bg-muted） */
+  --sidebar-list-hover: #f0f0f0;
+  --sidebar-list-active: #e5e5e5;
+
+  /* 用户消息气泡：略柔化纯黑/纯白对比 */
+  --chat-user-bubble-bg: #1c1c1c;
+  --chat-user-bubble-fg: #f0f0f0;
+
+  /* flops-chat-ui .assistant-bubble（与历史 #fff / #111 一致） */
+  --chat-assistant-bubble-bg: #ffffff;
+  --chat-assistant-bubble-fg: #111111;
+
+  color-scheme: light;
 }
 
 *,
@@ -107,4 +125,53 @@ textarea {
 
 *::-webkit-scrollbar-corner {
   background: transparent;
+}
+
+/* ---------- 暗色主题（由 html[data-theme="dark"] 切换） ---------- */
+html[data-theme="dark"] {
+  color-scheme: dark;
+
+  --color-bg: #121212;
+  --color-bg-muted: #1a1a1a;
+  --color-bg-subtle: #262626;
+  --color-text: #e5e5e5;
+  --color-text-strong: #fafafa;
+  --color-text-body: #e5e5e5;
+  --color-text-muted: #a3a3a3;
+  --color-text-subtle: #737373;
+  --color-text-muted-alt: #a3a3a3;
+  --color-border: #404040;
+  --color-border-strong: #525252;
+  --color-danger: #f87171;
+  --color-danger-hover: #fca5a5;
+  --color-danger-bg: rgba(127, 29, 29, 0.4);
+  --color-danger-border: #991b1b;
+  --color-primary: #f4f4f5;
+  --color-primary-hover: #e4e4e7;
+  --color-disabled: #737373;
+
+  --color-bg-elevated: #1c1c1c;
+  --color-accent: #60a5fa;
+
+  --sidebar-list-hover: #262626;
+  --sidebar-list-active: #2e2e2e;
+
+  /* 用户消息：不用近白 primary 作底，避免刺眼 */
+  --chat-user-bubble-bg: #3a3a3a;
+  --chat-user-bubble-fg: #e8e8e8;
+
+  --chat-assistant-bubble-bg: transparent;
+  --chat-assistant-bubble-fg: var(--color-text-body);
+}
+
+html[data-theme="dark"] * {
+  scrollbar-color: rgba(255, 255, 255, 0.28) transparent;
+}
+
+html[data-theme="dark"] *::-webkit-scrollbar-thumb {
+  background-color: rgba(255, 255, 255, 0.28);
+}
+
+html[data-theme="dark"] *::-webkit-scrollbar-thumb:hover {
+  background-color: rgba(255, 255, 255, 0.42);
 }
