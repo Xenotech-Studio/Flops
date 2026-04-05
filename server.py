@@ -3440,7 +3440,7 @@ LOCAL_EXECUTOR_TOOLS = [
         "type": "function",
         "function": {
             "name": "install_skill_on_executor",
-            "description": "在指定执行端安装技能（Skill）：从 registry 拉取技能包 zip，解压并落盘到该执行端 workspace 下的 skills/ 目录树（专用能力，非泛化「任意 URL 包」）。首阶段仅 ClawHub；服务端代拉 zip 并上传 COS，Redis 记录 slug+版本 与缓存 URL，执行端从 COS HTTPS 地址下载并解压。默认目录 skills/{skill_slug}/。须打开「Skills 工具包」/tools/skills；多执行端在线时请传 executor_id，或先用 select_default_executor_for_current_session 指定当前对话默认端。需服务端配置腾讯云 COS 凭证（与 file_to_url 相同）。",
+            "description": "在指定执行端安装技能（Skill）：从 registry 拉取技能包 zip，解压并落盘到该执行端 workspace 下的 skills/ 目录树（专用能力，非泛化「任意 URL 包」）。首阶段仅 ClawHub；服务端代拉 zip 并上传 COS，Redis 记录 slug+版本 与缓存 URL，执行端从 COS HTTPS 地址下载并解压。默认目录 skills/{skill_slug}/。须先用 open_tool_packages 打开路径 /tools/skills 对应的工具包；多执行端在线时请传 executor_id，或先用 select_default_executor_for_current_session 指定当前对话默认端。需服务端配置腾讯云 COS 凭证（与 file_to_url 相同）。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -3460,7 +3460,7 @@ LOCAL_EXECUTOR_TOOLS = [
         "type": "function",
         "function": {
             "name": "invoke_skill_on_executor",
-            "description": "在执行端激活已安装技能（读取 skills/.../SKILL.md）：解析 frontmatter 的 flops_open_tool_packages，将所列工具包并入本轮可用工具（overlay），并把技能正文注入 system（「当前激活的技能」）。效果接近 Claude Code 的 Skill 工具。须打开 /tools/skills；执行端须具备 executor.skills.invoke。多机在线时请传 executor_id 或先 select_default_executor_for_current_session。可在 SKILL.md frontmatter 中声明：flops_open_tool_packages: [\"/tools/on_executor/basic\"] 或 YAML 列表。",
+            "description": "在执行端激活已安装技能（读取 skills/.../SKILL.md）：解析 frontmatter 的 flops_open_tool_packages，将所列工具包并入本轮可用工具（overlay），并把技能正文以会话中的 user（isMeta）消息注入上下文；运行时简报中另有「当前激活的技能」摘要。本调用不会直接完成用户任务或返回最终结果，只是把 SKILL 中的流程与约定载入当前会话，供你在后续轮次按文继续调用其它工具落实。效果接近 Claude Code 的 Skill 工具。须先用 open_tool_packages 打开路径 /tools/skills 对应的工具包；执行端须具备 executor.skills.invoke。多机在线时请传 executor_id 或先 select_default_executor_for_current_session。可在 SKILL.md frontmatter 中声明 flops_open_tool_packages（如 [\"/tools/on_executor/basic\"]）或 YAML 列表。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -3477,7 +3477,7 @@ LOCAL_EXECUTOR_TOOLS = [
         "type": "function",
         "function": {
             "name": "list_workspace_skills_on_executor",
-            "description": "查询指定执行端 workspace 下已记录的技能列表（Redis 字段 workspace_skills：执行端连接/心跳上报或 install 后合并）。纯服务端读取，不要求该端当前在线；多机在线且未设置当前对话默认执行端时须传 executor_id。须打开 /tools/skills。",
+            "description": "查询指定执行端 workspace 下已记录的技能列表（Redis 字段 workspace_skills：执行端连接/心跳上报或 install 后合并）。纯服务端读取，不要求该端当前在线；多机在线且未设置当前对话默认执行端时须传 executor_id。须先用 open_tool_packages 打开路径 /tools/skills 对应的工具包。",
             "parameters": {
                 "type": "object",
                 "properties": {
