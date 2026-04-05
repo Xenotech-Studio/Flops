@@ -149,6 +149,17 @@ a.admin-button {
   -moz-osx-font-smoothing: auto;
 }
 
+/* 主滚动区暗色字阶/气泡（FlopsWeb Chat）；供 flops-chat-ui 内暗色规则与气泡变量继承 */
+html[data-theme="dark"] .chat-messages {
+  --color-text-body: #c4c4cc;
+  --color-text-strong: #dcdce3;
+  --color-text-muted: #8f8f9a;
+  --color-text-subtle: #65656f;
+  --chat-assistant-bubble-fg: var(--color-text-body);
+  --chat-user-bubble-bg: #34343a;
+  --chat-user-bubble-fg: #c9c9d1;
+}
+
 /* 气泡内边距与行高：贴近桌面聊天区；浅色与 Desktop 一致用 400 */
 .chat-messages .message-content {
   padding: 10px 14px;
@@ -937,15 +948,6 @@ textarea.composer-field:focus-visible {
   contain: layout;
 }
 
-/* 工具包打开/关闭：一行灰色小字，不显示为卡片 */
-.tool-call-package-nav {
-  font-size: 12px;
-  color: #9ca3af;
-  line-height: 1.4;
-  padding: 0.25rem 0;
-  width: 100%;
-}
-
 .tool-call {
   padding: 0.875rem 1rem;
   background: var(--color-bg-subtle);
@@ -1155,10 +1157,6 @@ html[data-theme="dark"] .composer-pill > .send-button:hover:not(:disabled) {
 html[data-theme="dark"] .composer-pill > .send-button:disabled {
   border-color: var(--color-disabled);
   background: var(--color-disabled);
-}
-
-html[data-theme="dark"] .tool-call-package-nav {
-  color: var(--color-text-muted);
 }
 
 html[data-theme="dark"] .tool-call.running {
