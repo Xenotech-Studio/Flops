@@ -136,12 +136,233 @@ a.admin-button {
   padding: var(--space-content);
   display: flex;
   flex-direction: column;
-  gap: 1.5rem;
+  /* 与 FlopsDesktop .chat-area-scroll 对齐：消息间距更紧凑 */
+  gap: 10px;
   will-change: scroll-position;
   contain: layout style paint;
   /* 禁止 CSS smooth + 浏览器 scroll anchoring 在内容增高时微调 scroll，减少贴底时的闪动 */
   scroll-behavior: auto;
   overflow-anchor: none;
+  font-size: 13px;
+  /* 全站 :root 的 antialiased 会让笔画偏细；聊天区用浏览器默认更接近 Electron/Desktop */
+  -webkit-font-smoothing: auto;
+  -moz-osx-font-smoothing: auto;
+}
+
+/* 气泡内边距与行高：贴近桌面聊天区；浅色与 Desktop 一致用 400 */
+.chat-messages .message-content {
+  padding: 10px 14px;
+  line-height: 1.45;
+  font-weight: 400;
+}
+
+.chat-messages .markdown-content code,
+.chat-messages .markdown-content pre,
+.chat-messages .markdown-content pre code {
+  font-weight: 400;
+}
+
+/* 深色下 Web 笔画易显细，略提字重；浅色保持 400 对齐桌面 */
+html[data-theme="dark"] .chat-messages .message-content,
+html[data-theme="dark"] .chat-messages .assistant-text-block,
+html[data-theme="dark"] .chat-messages .markdown-content {
+  font-weight: 500;
+}
+
+html[data-theme="dark"] .chat-messages .markdown-content code,
+html[data-theme="dark"] .chat-messages .markdown-content pre,
+html[data-theme="dark"] .chat-messages .markdown-content pre code {
+  font-weight: 400;
+}
+
+/* ---------- 以下与 FlopsDesktop app.css .chat-area-scroll 对齐：子模块内写死 px 的块 ---------- */
+
+.chat-messages .assistant-text-block {
+  font-size: 13px;
+}
+
+.chat-messages .empty-state {
+  font-size: 12px;
+}
+
+.chat-messages .error-message {
+  font-size: 12px;
+}
+
+.chat-messages .cursor-agent-reply-body {
+  font-size: 13px;
+}
+
+.chat-messages .cursor-agent-reply-loading,
+.chat-messages .cursor-agent-reply-empty,
+.chat-messages .cursor-agent-reply-error {
+  font-size: 12px;
+}
+
+.chat-messages .context-compress-summary-markdown .markdown-content {
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.chat-messages .markdown-copy-btn,
+.chat-messages .markdown-regenerate-btn {
+  color: #6a6a74;
+}
+
+.chat-messages .markdown-copy-btn:hover,
+.chat-messages .markdown-regenerate-btn:hover:not(:disabled) {
+  color: #4a4a52;
+}
+
+.chat-messages .tool-card-collapsed-name,
+.chat-messages .tool-card-collapsed-tail {
+  font-size: 11px;
+}
+
+.chat-messages .tool-card-collapsed-name,
+.chat-messages .tool-card-header {
+  color: #3a3a42;
+}
+
+.chat-messages .tool-card-collapsed-tail {
+  color: #5f5f6a;
+}
+
+.chat-messages .tool-card-header {
+  font-size: 11px;
+}
+
+.chat-messages .tool-card-header-edit-summary {
+  font-size: 10px;
+  color: #6a6a74;
+}
+
+.chat-messages .tool-card-badge {
+  font-size: 10px;
+  color: #5f5f6a;
+}
+
+.chat-messages .tool-card-body,
+.chat-messages .tool-card-body-muted,
+.chat-messages .tool-card-diff-pre {
+  font-size: 11px;
+}
+
+.chat-messages .tool-card-body,
+.chat-messages .tool-card-diff-pre {
+  color: #3a3a42;
+}
+
+.chat-messages .tool-card-body-muted {
+  color: #6a6a74;
+}
+
+.chat-messages .tool-card-diff-label {
+  font-size: 10px;
+  color: #6a6a74;
+}
+
+.chat-messages .tool-card:not(.tool-card-full):not(.tool-card-streaming) .tool-card-diff::after,
+.chat-messages .tool-card:not(.tool-card-full):not(.tool-card-streaming) .tool-card-write-preview::after {
+  font-size: 11px;
+  color: #6a6a74;
+}
+
+.chat-messages .tool-card-expand-row {
+  color: #6a6a74;
+}
+
+.chat-messages .tool-card-expand-row:hover {
+  color: #4a4a52;
+}
+
+.chat-messages .tool-card-read-pages .tool-card-header-main {
+  font-size: 11px;
+}
+
+.chat-messages .tool-card-exec .tool-card-exec-body {
+  font-size: 12px;
+  color: #35353c;
+}
+
+.chat-messages .tool-card-exec-prompt {
+  color: #35353c;
+}
+
+.chat-messages .tool-card-exec-cwd {
+  color: #8b8b96;
+}
+
+.chat-messages .tool-card-exec-loading,
+.chat-messages .tool-card-exec-exit {
+  font-size: 11px;
+  color: #6a6a74;
+}
+
+.chat-messages .tool-card-header-command {
+  font-size: 11px;
+}
+
+.chat-messages .tool-card-header-exec-meta {
+  font-size: 10px;
+  color: #6a6a74;
+}
+
+.chat-messages .tool-card-safety-meta {
+  font-size: 10px;
+}
+
+.chat-messages .tool-card-search-queries-prefix,
+.chat-messages .tool-card-search-query-chip {
+  font-size: 11px;
+}
+
+.chat-messages .tool-card-search-query-chip {
+  color: #6a6a74;
+}
+
+.chat-messages .tool-card-search-query-chip:hover {
+  color: #4a4a52;
+}
+
+.chat-messages .tool-card-search-query-chip.is-open {
+  color: #3a3a42;
+}
+
+.chat-messages .tool-card-search-hero-head {
+  font-size: 11px;
+}
+
+.chat-messages .tool-card-search-goal-inline {
+  color: #6a6a74;
+}
+
+.chat-messages .tool-card-search-hero-label-inline {
+  color: #5c5c64;
+}
+
+.chat-messages .tool-card-search-result-link,
+.chat-messages .tool-card-search-result-title {
+  font-size: 13px;
+  color: #2f2f36;
+}
+
+.chat-messages .tool-card-search-result-desc {
+  font-size: 11px;
+  color: #6a6a74;
+}
+
+.chat-messages .tool-card-search-muted,
+.chat-messages .tool-card-search-error {
+  font-size: 12px;
+}
+
+.chat-messages .tool-card-search-per-query-list {
+  font-size: 11px;
+}
+
+.chat-messages .tool-card-search-per-query-list .tool-card-search-result-link {
+  font-size: 11px;
 }
 
 .empty-state {

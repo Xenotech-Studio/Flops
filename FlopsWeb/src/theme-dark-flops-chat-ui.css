@@ -187,6 +187,7 @@ html[data-theme="dark"] .markdown-regenerate-btn {
 html[data-theme="dark"] .markdown-copy-btn:hover,
 html[data-theme="dark"] .markdown-regenerate-btn:hover:not(:disabled) {
   background: var(--color-bg-muted);
+  color: var(--color-text-strong);
 }
 
 html[data-theme="dark"] .markdown-content pre {
@@ -306,4 +307,17 @@ html[data-theme="dark"] .context-compress-divider-line {
 
 html[data-theme="dark"] .context-compress-divider-trigger:hover .context-compress-divider-line {
   background-color: var(--color-border-strong);
+}
+
+/*
+ * Chat 页主滚动区：与 FlopsDesktop 暗色对话区字阶、用户气泡一致（仅 .chat-messages 内继承变量）。
+ */
+html[data-theme="dark"] .chat-messages {
+  --color-text-body: #c4c4cc;
+  --color-text-strong: #dcdce3;
+  --color-text-muted: #8f8f9a;
+  --color-text-subtle: #65656f;
+  --chat-assistant-bubble-fg: var(--color-text-body);
+  --chat-user-bubble-bg: #34343a;
+  --chat-user-bubble-fg: #c9c9d1;
 }
