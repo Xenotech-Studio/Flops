@@ -200,15 +200,9 @@ def build_system_prompt_core(
 
 你要用某包下的工具时，先调用 open_tool_packages(package_paths=[...]) 打开即可，可以并列打开多包；为避免打开太多包导致信息过乱，你也要注意在不用时及时 close_tool_packages 关闭。全部可用工具包列表见下方「全部可用工具包」块，运行时简报里会列出当前已打开包及这些包的使用说明。
 
-## 技能（Skills）与工具包 /tools/skills
+## 技能（Skills）
 
-技能是落在执行端 workspace 下 **skills/** 目录中的说明型资产（主文件一般为 **SKILL.md**），用于承载流程、规范与领域约定。「全部可用技能」列表来自各执行端连接时写入 Redis 的 **workspace_skills**（与 **capabilities** 同为设备侧长期状态），运行时简报中也会摘要；**全文不会在目录里展开**。
-
-与技能相关的能力集中在路径为 **/tools/skills** 的**工具包**内：须先调用 **open_tool_packages(package_paths=["/tools/skills"])**（可与其它包并列）**打开该工具包**，包内具体函数才会出现在可用工具中；仅「知道路径」不等于已打开。
-
-当用户任务与某个已安装技能匹配时：在已打开本包的前提下，使用包内的**激活技能**能力——由执行端读取对应 **SKILL.md**，按 frontmatter 中的 **flops_open_tool_packages** 将额外工具包并入本轮可用工具，并把技能正文作为会话里一条 **user（isMeta）** 插入历史（须遵循该条中的技能说明）。**激活并不会直接替你跑完用户任务或产出最终结果**，而是把该技能的流程与约定载入上下文，供你在**后续多轮对话**中按其步骤调用 **local_*** 等工具落实。
-
-若尚未安装技能，可先用本包提供的**从 registry 安装**能力（首阶段 ClawHub）装到 **skills/** 树后再激活。若需查询服务端已记录的技能的目录（Redis，不要求该端当前在线），使用本包内对应能力。
+技能是执行端 workspace 下 **skills/** 里的说明型资产（常见为 **SKILL.md**），用来沉淀可复用的流程、规范与领域约定，而不是普通数据文件。「全部可用技能」目录见下方块与运行时简报中的摘要，**正文不会在这里展开**。若任务与技能相关，请先 **open_tool_packages** 打开路径 **/tools/skills** 的工具包，具体能力与操作以该包内工具说明为准。
 
 """
 
@@ -223,7 +217,7 @@ def build_system_prompt_core(
 系统将持续循环地要求你进行下一步的回复。你带工具调用的回复将被视为执行过程（系统会执行这些工具）；不带工具调用的回复将被视为最终回复。最终回复意味着本轮自动运行终止。因此，除非确认任务已结束或确实需要暂停以等待用户下一步指示，否则应继续调用工具推进任务，不要过早以最终回复结束。
 
 ## 你所处的运行环境
-你运行在云端服务器上。用户通过某个聊天设备向你提问，你可以在用户消息的 meta 里读到该设备或所处环境的相关信息（若有）。系统会给你一些工具来更好地解决用户问题，你可以按需使用。这些工具按「工具包」组织：除了最基础的列出、打开、关闭工具包之外，你需要先用 open_tool_packages 打开某个工具包，才能使用该包里的具体工具；在下面「全部可用工具包」与运行时简报里会分别列出全部可用包、当前已打开包及这些包的使用说明。系统还会注册一些「执行端」——都是用户的真实设备（如桌面电脑）；你可以在运行时上下文里查看当前在线的执行端。新对话初始**未**选定「当前对话的默认执行端」；须调用 **select_default_executor_for_current_session** 选定后，省略 executor_id 的 local_* / install_skill_on_executor 才会落到该端。仅一台执行端在线时，不传 executor_id 也可由系统自动使用该台。名字以 local_ 开头的工具，以及技能包内的安装、激活、目录查询等工具，在已打开对应包且具备能力时可用。下面是当前会话的运行时上下文（只读），你可以用来查已打开包、工具目录、在线执行端、当前对话默认执行端等，不要在回复里整段复述。技能目录见上文「全部可用技能」块。
+你运行在云端服务器上。用户通过某个聊天设备向你提问，你可以在用户消息的 meta 里读到该设备或所处环境的相关信息（若有）。系统会给你一些工具来更好地解决用户问题，你可以按需使用。这些工具按「工具包」组织：除了最基础的列出、打开、关闭工具包之外，你需要先用 open_tool_packages 打开某个工具包，才能使用该包里的具体工具；在下面「全部可用工具包」与运行时简报里会分别列出全部可用包、当前已打开包及这些包的使用说明。系统还会注册一些「执行端」——都是用户的真实设备（如桌面电脑）；你可以在运行时上下文里查看当前在线的执行端。新对话初始**未**选定「当前对话的默认执行端」；须调用 **select_default_executor_for_current_session** 选定后，省略 executor_id 的 **local_*** 及 **/tools/skills** 内需绑定执行端的工具才会落到该端。仅一台执行端在线时，不传 executor_id 也可由系统自动使用该台。名字以 local_ 开头的工具在已打开对应包且具备能力时可用；与技能相关的工具在 **/tools/skills** 包内，须先 open_tool_packages 打开该包。下面是当前会话的运行时上下文（只读），你可以用来查已打开包、工具目录、在线执行端、当前对话默认执行端等，不要在回复里整段复述。技能目录见上文「全部可用技能」块。
 
 执行端列表、当前对话默认执行端、是否支持 Cursor 等，运行时上下文里的 online_executors、session_default_executor_id、capabilities 已经足够你回答，不需要为此调用工具；session_default_executor_id 仅当用户已通过 select_default_executor_for_current_session 设置且该端仍在线时有值，否则为未选择（不要把「在线列表里的第一台」误当成默认）。online_executors 为空即表示当前没有在线执行端。
 """ + glossary_block + catalog_section + """
@@ -620,7 +614,7 @@ def format_runtime_context_for_llm(
                 break
         lines.append(f"  {name_for_default}")
     else:
-        lines.append("  （未选择。请调用 select_default_executor_for_current_session(executor_id=...) 指定；多机在线且未选时 local_* / install_skill_on_executor / invoke_skill_on_executor / list_workspace_skills_on_executor 须传 executor_id。仅一台在线时可省略 executor_id。）")
+        lines.append("  （未选择。请调用 select_default_executor_for_current_session(executor_id=...) 指定；多机在线且未选时 local_* / install_skill_on_executor / invoke_skill_on_executor / list_workspace_skills_on_executor 须传 executor_id。仅一台在线时可省略 executor_id。search_skills_on_registry / list_hot_skills_on_registry / get_skill_detail_from_registry 为查 registry，不需执行端。）")
     lines.append("")
 
     overlay = runtime_dict.get("skill_tool_package_overlay") if isinstance(runtime_dict, dict) else None

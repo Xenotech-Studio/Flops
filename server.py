@@ -41,6 +41,7 @@ except Exception:
     _CONFIG_CLAWHUB_TOKEN = None
 
 import flops_clawhub_client
+import flops_skill_registry
 
 ADMIN_USER_IDS = tuple(_ADMIN_USER_IDS)
 import litellm
@@ -362,7 +363,7 @@ def init_tool_registry():
             "type": "function",
             "function": {
                 "name": "select_default_executor_for_current_session",
-                "description": "设置「当前对话的默认执行端」（device_id）。新对话初始未选择；执行 local_*、install_skill_on_executor、invoke_skill_on_executor、list_workspace_skills_on_executor 需要目标端时，多机在线且未传 executor_id 前应先调用本工具或显式传 executor_id。参数须为运行时简报中在线执行端的 device_id。",
+                "description": "设置「当前对话的默认执行端」（device_id）。新对话初始未选择；执行 local_*、install_skill_on_executor、invoke_skill_on_executor、list_workspace_skills_on_executor 需要目标端时，多机在线且未传 executor_id 前应先调用本工具或显式传 executor_id。search_skills_on_registry / list_hot_skills_on_registry / get_skill_detail_from_registry 为纯服务端查 registry，不依赖执行端。参数须为运行时简报中在线执行端的 device_id。",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -721,7 +722,14 @@ def init_tool_registry():
             if _tdef:
                 register_tool(_domain_path, _tname, _tdef, None)
 
-    for _tname in ("install_skill_on_executor", "invoke_skill_on_executor", "list_workspace_skills_on_executor"):
+    for _tname in (
+        "install_skill_on_executor",
+        "invoke_skill_on_executor",
+        "list_workspace_skills_on_executor",
+        "search_skills_on_registry",
+        "list_hot_skills_on_registry",
+        "get_skill_detail_from_registry",
+    ):
         _tdef = next((t for t in LOCAL_EXECUTOR_TOOLS if (t.get("function") or {}).get("name") == _tname), None)
         if _tdef:
             register_tool("/tools/skills", _tname, _tdef, None)
@@ -795,6 +803,63 @@ def _sse_tool_result_chunk_payload(index: int, delta: dict) -> dict:
     return payload
 
 
+def _skill_registry_tool_limit(raw: Any, default: int = 25, cap: int = 200) -> int:
+    try:
+        n = int(raw)
+    except (TypeError, ValueError):
+        return default
+    return max(1, min(cap, n))
+
+
+async def _flops_skill_registry_dispatch(function_name: str, arguments: Any) -> Dict[str, Any]:
+    """服务端直连 registry 的发现类工具（不经过执行端）。"""
+    args = arguments if isinstance(arguments, dict) else {}
+    proxy = None
+    try:
+        proxy = get_llm_proxy_url()
+    except Exception:
+        proxy = None
+    token = None
+    try:
+        if _CONFIG_CLAWHUB_TOKEN and str(_CONFIG_CLAWHUB_TOKEN).strip():
+            token = str(_CONFIG_CLAWHUB_TOKEN).strip()
+    except Exception:
+        token = None
+    reg = str(args.get("registry") or "clawhub").strip().lower()
+    site_raw = str(args.get("clawhub_site") or "").strip()
+    site = site_raw or None
+    if function_name == "search_skills_on_registry":
+        return await flops_skill_registry.registry_search_skills(
+            registry=reg,
+            query=str(args.get("query") or args.get("q") or ""),
+            limit=_skill_registry_tool_limit(args.get("limit"), 25, 200),
+            clawhub_site=site,
+            token=token,
+            proxy=proxy,
+        )
+    if function_name == "list_hot_skills_on_registry":
+        return await flops_skill_registry.registry_list_skill_hotspots(
+            registry=reg,
+            sort=str(args.get("sort") or "trending"),
+            limit=_skill_registry_tool_limit(args.get("limit"), 25, 200),
+            clawhub_site=site,
+            token=token,
+            proxy=proxy,
+            redis_client=redis_client_user,
+        )
+    if function_name == "get_skill_detail_from_registry":
+        return await flops_skill_registry.registry_get_skill_detail(
+            registry=reg,
+            skill_slug=str(args.get("skill_slug") or args.get("slug") or ""),
+            include_versions=bool(args.get("include_versions")),
+            versions_limit=_skill_registry_tool_limit(args.get("versions_limit"), 25, 200),
+            clawhub_site=site,
+            token=token,
+            proxy=proxy,
+        )
+    return {"success": False, "error": f"Unknown registry skill tool: {function_name}"}
+
+
 async def execute_tool(
     tool_call,
     *,
@@ -845,6 +910,23 @@ async def execute_tool(
                 if not isinstance(conv_data, dict):
                     conv_data = {}
         return _list_workspace_skills_payload(user_id, conv_data, arguments)
+
+    if function_name in (
+        "search_skills_on_registry",
+        "list_hot_skills_on_registry",
+        "get_skill_detail_from_registry",
+    ):
+        if "/tools/skills" not in (tool_domains or []):
+            pkg_info = DOMAIN_INFO.get("/tools/skills", {})
+            pkg_name = pkg_info.get("name") or "/tools/skills"
+            return {
+                "success": False,
+                "error": f"使用工具 {function_name} 前，请先调用 open_tool_packages 打开对应工具包。",
+                "required_package_path": "/tools/skills",
+                "required_package_name": pkg_name,
+                "hint": '先调用 open_tool_packages(package_paths=["/tools/skills"]) 打开「Skills 工具包」后再重试。',
+            }
+        return await _flops_skill_registry_dispatch(function_name, arguments)
 
     # local_* 与 install_skill_on_executor 通过本地执行器路由，不在云端直接执行
     if _is_local_executor_routed_tool(function_name):
@@ -1836,6 +1918,21 @@ def startup_event():
     _setup_resource_node_llm_access_file_logging()
     # 会话日志：聊天请求时写入 llmlogs/<user_id>/<conversation_id>.log，不打 stdout
     _setup_session_logging()
+
+
+@app.on_event("startup")
+async def _startup_clawhub_hot_cache_scheduler():
+    """ClawHub 热榜 Playwright 缓存：每日北京时间 01:00 若数据非当日则后台重爬。"""
+    r = getattr(app.state, "redis_user", None) or redis_client_user
+    if not r:
+        return
+    try:
+        import flops_clawhub_hot_cache
+
+        flops_clawhub_hot_cache.start_scheduler(r)
+    except Exception as e:
+        logging.getLogger(__name__).warning("clawhub hot cache scheduler init failed: %s", e)
+
 
 def get_user_access_token(user_id: str) -> str:
     """
@@ -3490,6 +3587,61 @@ LOCAL_EXECUTOR_TOOLS = [
     {
         "type": "function",
         "function": {
+            "name": "search_skills_on_registry",
+            "description": "按自然语言/任务意图在技能 registry 中语义搜索（首阶段 ClawHub 向量检索），返回候选 slug、名称、版本与相关度分数。纯服务端请求 registry，**不需要**执行端在线。须先打开「Skills 工具包」/tools/skills。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "registry": {"type": "string", "description": "技能 registry，首阶段仅 clawhub。", "enum": ["clawhub"]},
+                    "query": {"type": "string", "description": "搜索语句，描述任务或所需能力。"},
+                    "limit": {"type": "integer", "description": "最多返回条数，默认 25，最大 200。"},
+                    "clawhub_site": {"type": "string", "description": "可选。ClawHub 站点根 URL，默认 https://clawhub.ai。"},
+                },
+                "required": ["registry", "query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_hot_skills_on_registry",
+            "description": "浏览 registry 技能热榜/排序列表（如 trending、downloads、newest），用于用户尚无明确搜索词时的发现。纯服务端请求 registry，**不需要**执行端在线。须先打开 /tools/skills。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "registry": {"type": "string", "description": "技能 registry，首阶段仅 clawhub。", "enum": ["clawhub"]},
+                    "sort": {
+                        "type": "string",
+                        "description": "排序；默认 trending。可选 newest、downloads、rating（stars）、installs、installsAllTime。",
+                    },
+                    "limit": {"type": "integer", "description": "最多返回条数，默认 25，最大 200。"},
+                    "clawhub_site": {"type": "string", "description": "可选。ClawHub 站点根 URL。"},
+                },
+                "required": ["registry"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_skill_detail_from_registry",
+            "description": "拉取 registry 上某技能的详情（元数据、moderation、latest 等，不安装）。可选附带版本历史首页。纯服务端，**不需要**执行端在线。须先打开 /tools/skills。确定 slug 后用于装前审阅。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "registry": {"type": "string", "description": "技能 registry，首阶段仅 clawhub。", "enum": ["clawhub"]},
+                    "skill_slug": {"type": "string", "description": "技能 slug（与 clawhub install <slug> 一致）。"},
+                    "include_versions": {"type": "boolean", "description": "可选。为 true 时附带版本列表（分页首页）。"},
+                    "versions_limit": {"type": "integer", "description": "可选。版本列表条数上限，默认 25，最大 200。"},
+                    "clawhub_site": {"type": "string", "description": "可选。ClawHub 站点根 URL。"},
+                },
+                "required": ["registry", "skill_slug"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "local_typer_test",
             "description": "【测试】在本地执行端模拟打字机：逐字输出 message，用于验证工具结果流式。需执行端实现并向 stream 推送 stdout_append。",
             "parameters": {
@@ -3530,6 +3682,9 @@ LOCAL_TOOL_CAPABILITY_REQUIREMENTS = {
     "install_skill_on_executor": ["executor.skills.install"],
     "invoke_skill_on_executor": ["executor.skills.invoke"],
     "list_workspace_skills_on_executor": [],
+    "search_skills_on_registry": [],
+    "list_hot_skills_on_registry": [],
+    "get_skill_detail_from_registry": [],
     "local_cursor_agent": ["executor.cursor.agent"],
     "local_cursor_agent_list_sessions": ["executor.cursor.agent"],
     "local_typer_test": [],
@@ -4472,6 +4627,53 @@ async def admin_list_resource_nodes(user_id: str = Depends(get_current_user_id))
         raise HTTPException(status_code=403, detail="Access denied. Admin only.")
     nodes = resource_node_hub.snapshot_connected_nodes()
     return {"nodes": nodes, "count": len(nodes)}
+
+
+@app.get("/api/admin/clawhub-hot-cache")
+async def admin_clawhub_hot_cache_status(
+    user_id: str = Depends(get_current_user_id),
+    clawhub_site: Optional[str] = Query(None),
+):
+    """管理员：ClawHub 热榜 Playwright 缓存（各排序维度摘要 + 最近一次爬取北京时间日期）。"""
+    key = f"user:{user_id}"
+    if not redis_client_user.exists(key):
+        raise HTTPException(status_code=404, detail="User not found")
+    user = json.loads(redis_client_user.get(key))
+    if user.get("id") not in ADMIN_USER_IDS:
+        raise HTTPException(status_code=403, detail="Access denied. Admin only.")
+    import flops_clawhub_hot_cache
+
+    site = (clawhub_site or "").strip() or None
+    return flops_clawhub_hot_cache.admin_status_payload(redis_client_user, site=site)
+
+
+@app.post("/api/admin/clawhub-hot-cache/refresh")
+async def admin_clawhub_hot_cache_refresh(
+    user_id: str = Depends(get_current_user_id),
+    body: Optional[Dict[str, Any]] = Body(None),
+):
+    """管理员：立即后台触发全排序热榜爬取并写 Redis（与定时任务同源）。"""
+    key = f"user:{user_id}"
+    if not redis_client_user.exists(key):
+        raise HTTPException(status_code=404, detail="User not found")
+    user = json.loads(redis_client_user.get(key))
+    if user.get("id") not in ADMIN_USER_IDS:
+        raise HTTPException(status_code=403, detail="Access denied. Admin only.")
+    import flops_clawhub_hot_cache as chc
+
+    site = ""
+    if isinstance(body, dict):
+        site = str(body.get("clawhub_site") or body.get("site") or "").strip()
+    r = await chc.try_start_background_crawl(
+        redis_client_user,
+        site=site or flops_clawhub_client.DEFAULT_CLAWHUB_SITE,
+        trigger="manual",
+    )
+    if not r.get("started"):
+        if r.get("busy"):
+            raise HTTPException(status_code=409, detail="爬取任务进行中，请稍后再试")
+        raise HTTPException(status_code=500, detail=str(r.get("error") or "无法启动爬取"))
+    return {"started": True, "message": "后台爬取已启动（全部排序维度），完成后刷新本页查看摘要。"}
 
 
 @app.post("/api/admin/resource-nodes/test-chat")
@@ -6024,6 +6226,175 @@ async def list_local_executors(user_id: str = Depends(get_current_user_id)):
         reverse=True,
     )
     return {"devices": executors}
+
+
+def _skill_registry_http_token_proxy() -> Tuple[Optional[str], Optional[str]]:
+    token = None
+    try:
+        if _CONFIG_CLAWHUB_TOKEN and str(_CONFIG_CLAWHUB_TOKEN).strip():
+            token = str(_CONFIG_CLAWHUB_TOKEN).strip()
+    except Exception:
+        token = None
+    proxy = None
+    try:
+        proxy = get_llm_proxy_url()
+    except Exception:
+        proxy = None
+    return token, proxy
+
+
+@app.get("/api/skill-registry/search")
+async def api_skill_registry_search(
+    user_id: str = Depends(get_current_user_id),
+    registry: str = Query("clawhub"),
+    q: str = Query(..., min_length=1),
+    limit: int = Query(25, ge=1, le=200),
+    clawhub_site: Optional[str] = Query(None),
+):
+    """按意图语义搜索技能（ClawHub /api/v1/search）。"""
+    token, proxy = _skill_registry_http_token_proxy()
+    site = (clawhub_site or "").strip() or None
+    return await flops_skill_registry.registry_search_skills(
+        registry=registry,
+        query=q,
+        limit=limit,
+        clawhub_site=site,
+        token=token,
+        proxy=proxy,
+    )
+
+
+@app.get("/api/skill-registry/hot")
+async def api_skill_registry_hot(
+    user_id: str = Depends(get_current_user_id),
+    registry: str = Query("clawhub"),
+    sort: str = Query("trending"),
+    limit: int = Query(25, ge=1, le=200),
+    clawhub_site: Optional[str] = Query(None),
+):
+    """技能列表/热榜（ClawHub /api/v1/skills）。"""
+    token, proxy = _skill_registry_http_token_proxy()
+    site = (clawhub_site or "").strip() or None
+    return await flops_skill_registry.registry_list_skill_hotspots(
+        registry=registry,
+        sort=sort,
+        limit=limit,
+        clawhub_site=site,
+        token=token,
+        proxy=proxy,
+        redis_client=redis_client_user,
+    )
+
+
+@app.get("/api/skill-registry/detail")
+async def api_skill_registry_detail(
+    user_id: str = Depends(get_current_user_id),
+    registry: str = Query("clawhub"),
+    skill_slug: str = Query(..., min_length=1),
+    include_versions: bool = Query(False),
+    versions_limit: int = Query(25, ge=1, le=200),
+    clawhub_site: Optional[str] = Query(None),
+):
+    """技能详情（不安装）。"""
+    token, proxy = _skill_registry_http_token_proxy()
+    site = (clawhub_site or "").strip() or None
+    return await flops_skill_registry.registry_get_skill_detail(
+        registry=registry,
+        skill_slug=skill_slug,
+        include_versions=include_versions,
+        versions_limit=versions_limit,
+        clawhub_site=site,
+        token=token,
+        proxy=proxy,
+    )
+
+
+@app.post("/api/skill-registry/install-to-executor")
+async def api_skill_registry_install_to_executor(
+    request: Request,
+    user_id: str = Depends(get_current_user_id),
+):
+    """
+    将技能安装到指定在线执行端（与对话内 install_skill_on_executor / 工具测试页同源）。
+    body: executor_id, registry, skill_slug, version?, skills_relative_path?, overwrite?, clawhub_site?
+    """
+    if not redis_client_user:
+        raise HTTPException(status_code=503, detail="Redis not ready")
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="JSON object body required")
+    executor_id = str(body.get("executor_id") or "").strip()
+    if not executor_id:
+        raise HTTPException(status_code=400, detail="executor_id is required")
+    resolved = _resolve_executor_id(user_id, executor_id)
+    if not resolved.get("ok"):
+        if resolved.get("reason") == "ambiguous":
+            raise HTTPException(
+                status_code=400,
+                detail=f"Executor selector '{executor_id}' is ambiguous. Candidates: {resolved.get('candidates') or []}",
+            )
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Executor '{executor_id}' is not registered. "
+                f"Available ids: {resolved.get('available_device_ids') or []}"
+            ),
+        )
+    active_device_id = str(resolved.get("device_id") or "").strip()
+    executor_key = f"local_executor:{user_id}:{active_device_id}"
+    if not redis_client_user.exists(executor_key):
+        raise HTTPException(status_code=400, detail=f"Executor {active_device_id} is offline")
+    try:
+        executor_data = json.loads(redis_client_user.get(executor_key))
+    except Exception:
+        executor_data = {}
+    executor_state = _executor_online_state(executor_data)
+    if not executor_state.get("online"):
+        raise HTTPException(status_code=400, detail=f"Executor {active_device_id} is offline")
+    executor_caps = executor_data.get("capabilities") if isinstance(executor_data, dict) else []
+    if not isinstance(executor_caps, list):
+        executor_caps = []
+    missing = [c for c in (LOCAL_TOOL_CAPABILITY_REQUIREMENTS.get("install_skill_on_executor") or []) if c not in executor_caps]
+    if missing:
+        raise HTTPException(status_code=400, detail=f"Executor missing capabilities: {missing}")
+
+    arguments: Dict[str, Any] = {
+        "registry": str(body.get("registry") or "clawhub").strip().lower(),
+        "skill_slug": body.get("skill_slug") or body.get("slug"),
+    }
+    if body.get("version") is not None:
+        arguments["version"] = body.get("version")
+    if body.get("skills_relative_path") is not None:
+        arguments["skills_relative_path"] = body.get("skills_relative_path")
+    if body.get("overwrite") is not None:
+        arguments["overwrite"] = bool(body.get("overwrite"))
+    if body.get("clawhub_site") is not None and str(body.get("clawhub_site") or "").strip():
+        arguments["clawhub_site"] = str(body.get("clawhub_site")).strip()
+
+    prep = await _flops_prepare_local_install_skill(user_id=user_id, arguments=arguments)
+    if not prep.get("success"):
+        raise HTTPException(status_code=502, detail=prep.get("error") or "Skill install preparation failed")
+    inner_args = prep.get("inner_arguments")
+    if not isinstance(inner_args, dict):
+        raise HTTPException(status_code=500, detail="Internal error: missing inner_arguments for skill install")
+    task_id = uuid.uuid4().hex
+    timeout_seconds = _tool_wait_timeout_seconds("_flops_install_skill_extract", inner_args)
+    result = await _send_run_tool_and_wait_stream(
+        user_id=user_id,
+        device_id=active_device_id,
+        task_id=task_id,
+        tool_name="_flops_install_skill_extract",
+        arguments=inner_args,
+        stream_sink=None,
+        timeout_seconds=timeout_seconds,
+    )
+    if isinstance(result, dict) and not result.get("success", True) and result.get("error"):
+        raise HTTPException(status_code=502, detail=str(result.get("error")))
+    return result if isinstance(result, dict) else {"success": True}
+
 
 @app.post("/api/conversations")
 async def create_conversation(

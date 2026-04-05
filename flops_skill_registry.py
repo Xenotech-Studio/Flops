@@ -1,0 +1,282 @@
+"""
+技能 registry 抽象：按 registry 标识路由到具体实现，供 HTTP API、Agent 工具复用。
+首阶段仅实现 clawhub；新增 registry 时在此扩展分支即可。
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import asyncio
+from typing import Any, Dict, Optional
+
+import httpx
+
+import flops_clawhub_client
+import flops_clawhub_hot_cache
+import flops_clawhub_skills_scrape
+
+REGISTRY_CLAWHUB = "clawhub"
+
+logger = logging.getLogger(__name__)
+
+
+async def _with_clawhub_client(
+    *,
+    site: str,
+    token: Optional[str],
+    proxy: Optional[str],
+    fn,
+):
+    async with flops_clawhub_client.create_clawhub_httpx_client(proxy=proxy) as client:
+        registry_base = await flops_clawhub_client.discover_registry_base(
+            client,
+            site=site,
+            redis_client=None,
+        )
+        return await fn(client, registry_base)
+
+
+async def registry_search_skills(
+    *,
+    registry: str,
+    query: str,
+    limit: int = 25,
+    clawhub_site: Optional[str] = None,
+    token: Optional[str] = None,
+    proxy: Optional[str] = None,
+) -> Dict[str, Any]:
+    reg = str(registry or "").strip().lower()
+    if reg != REGISTRY_CLAWHUB:
+        return {"success": False, "error": f"Unsupported registry '{registry}'. Supported: {REGISTRY_CLAWHUB}."}
+    q = str(query or "").strip()
+    if not q:
+        return {"success": False, "error": "query is required"}
+    site = (clawhub_site or "").strip() or flops_clawhub_client.DEFAULT_CLAWHUB_SITE
+    try:
+
+        async def _run(client, rb):
+            return await flops_clawhub_client.search_skills(
+                client, rb, q, limit=limit, token=token
+            )
+
+        data = await _with_clawhub_client(site=site, token=token, proxy=proxy, fn=_run)
+        results = data.get("results")
+        if not isinstance(results, list):
+            results = []
+        logger.info(
+            "skill_registry search ok registry=%s site=%s q_len=%d result_count=%d",
+            reg,
+            site,
+            len(q),
+            len(results),
+        )
+        return {
+            "success": True,
+            "registry": reg,
+            "query": q,
+            "results": results,
+            "raw": data,
+        }
+    except ValueError as e:
+        return {"success": False, "error": str(e)}
+    except httpx.HTTPStatusError as e:
+        body = ""
+        try:
+            body = (e.response.text or "")[:800]
+        except Exception:
+            body = ""
+        return {
+            "success": False,
+            "error": f"Registry HTTP {e.response.status_code}: {body or e.response.reason_phrase}",
+        }
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
+
+async def registry_list_skill_hotspots(
+    *,
+    registry: str,
+    sort: str = "trending",
+    limit: int = 25,
+    clawhub_site: Optional[str] = None,
+    token: Optional[str] = None,
+    proxy: Optional[str] = None,
+    redis_client: Any = None,
+) -> Dict[str, Any]:
+    reg = str(registry or "").strip().lower()
+    if reg != REGISTRY_CLAWHUB:
+        return {"success": False, "error": f"Unsupported registry '{registry}'. Supported: {REGISTRY_CLAWHUB}."}
+    site = (clawhub_site or "").strip() or flops_clawhub_client.DEFAULT_CLAWHUB_SITE
+    try:
+        if redis_client is not None:
+            try:
+                cached = await asyncio.to_thread(
+                    flops_clawhub_hot_cache.try_read_cached_hot_list,
+                    redis_client,
+                    site=site,
+                    sort=sort,
+                    limit=limit,
+                )
+            except Exception:
+                cached = None
+            if cached:
+                items = cached.get("items") if isinstance(cached.get("items"), list) else []
+                return {
+                    "success": True,
+                    "registry": reg,
+                    "sort": sort,
+                    "items": items,
+                    "raw": {
+                        "items": items,
+                        "nextCursor": None,
+                        "source": "redis_hot_cache",
+                    },
+                    "hot_cache": {
+                        "beijing_date": cached.get("hot_cache_beijing_date"),
+                        "scraped_at_iso": cached.get("hot_cache_scraped_at_iso"),
+                    },
+                }
+
+        async def _run(client, rb):
+            return await flops_clawhub_client.list_skills_explore(
+                client, rb, limit=limit, sort=sort, token=token
+            )
+
+        data = await _with_clawhub_client(site=site, token=token, proxy=proxy, fn=_run)
+        items = data.get("items")
+        if not isinstance(items, list):
+            items = []
+        playwright_scrape: Optional[Dict[str, Any]] = None
+        _pw_off = os.environ.get("FLOPS_DISABLE_CLAWHUB_PLAYWRIGHT_FALLBACK", "").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+        if not items and not _pw_off:
+            try:
+                scrape = await flops_clawhub_skills_scrape.scrape_clawhub_skills_directory(
+                    site=site,
+                    sort=sort,
+                    limit=limit,
+                    headless=True,
+                )
+                playwright_scrape = {
+                    "success": scrape.get("success"),
+                    "error": scrape.get("error"),
+                    "url": scrape.get("url"),
+                    "raw_row_count": scrape.get("raw_row_count"),
+                }
+                sc_items = scrape.get("items")
+                if scrape.get("success") and isinstance(sc_items, list) and sc_items:
+                    items = sc_items
+                    logger.info(
+                        "skill_registry hot playwright fallback registry=%s site=%s sort=%s limit=%d item_count=%d",
+                        reg,
+                        site,
+                        sort,
+                        limit,
+                        len(items),
+                    )
+            except Exception as e:
+                logger.warning("skill_registry hot playwright fallback failed: %s", e)
+                playwright_scrape = {"success": False, "error": str(e), "url": None, "raw_row_count": None}
+        logger.info(
+            "skill_registry hot ok registry=%s site=%s sort=%s limit=%d item_count=%d next_cursor=%s",
+            reg,
+            site,
+            sort,
+            limit,
+            len(items),
+            data.get("nextCursor"),
+        )
+        out: Dict[str, Any] = {
+            "success": True,
+            "registry": reg,
+            "sort": sort,
+            "items": items,
+            "raw": data,
+        }
+        if playwright_scrape is not None:
+            out["playwright_scrape"] = playwright_scrape
+        return out
+    except ValueError as e:
+        return {"success": False, "error": str(e)}
+    except httpx.HTTPStatusError as e:
+        body = ""
+        try:
+            body = (e.response.text or "")[:800]
+        except Exception:
+            body = ""
+        return {
+            "success": False,
+            "error": f"Registry HTTP {e.response.status_code}: {body or e.response.reason_phrase}",
+        }
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
+
+async def registry_get_skill_detail(
+    *,
+    registry: str,
+    skill_slug: str,
+    include_versions: bool = False,
+    versions_limit: int = 25,
+    clawhub_site: Optional[str] = None,
+    token: Optional[str] = None,
+    proxy: Optional[str] = None,
+) -> Dict[str, Any]:
+    reg = str(registry or "").strip().lower()
+    if reg != REGISTRY_CLAWHUB:
+        return {"success": False, "error": f"Unsupported registry '{registry}'. Supported: {REGISTRY_CLAWHUB}."}
+    slug = str(skill_slug or "").strip()
+    if not slug or "/" in slug or "\\" in slug or ".." in slug:
+        return {"success": False, "error": "Invalid or missing skill_slug"}
+    site = (clawhub_site or "").strip() or flops_clawhub_client.DEFAULT_CLAWHUB_SITE
+    try:
+        async with flops_clawhub_client.create_clawhub_httpx_client(proxy=proxy) as client:
+            registry_base = await flops_clawhub_client.discover_registry_base(
+                client, site=site, redis_client=None
+            )
+            skill_doc = await flops_clawhub_client.fetch_skill_metadata(
+                client, registry_base, slug, token=token
+            )
+            blocked = flops_clawhub_client.moderation_blocked(skill_doc)
+            if blocked:
+                return {"success": False, "error": blocked}
+            out: Dict[str, Any] = {
+                "success": True,
+                "registry": reg,
+                "skill_slug": slug,
+                "skill": skill_doc,
+            }
+            if include_versions:
+                vdata = await flops_clawhub_client.fetch_skill_versions_page(
+                    client,
+                    registry_base,
+                    slug,
+                    limit=versions_limit,
+                    token=token,
+                )
+                items = vdata.get("items")
+                out["versions"] = items if isinstance(items, list) else []
+            logger.info(
+                "skill_registry detail ok registry=%s site=%s slug=%s include_versions=%s",
+                reg,
+                site,
+                slug,
+                include_versions,
+            )
+            return out
+    except httpx.HTTPStatusError as e:
+        body = ""
+        try:
+            body = (e.response.text or "")[:800]
+        except Exception:
+            body = ""
+        return {
+            "success": False,
+            "error": f"Registry HTTP {e.response.status_code}: {body or e.response.reason_phrase}",
+        }
+    except Exception as e:
+        return {"success": False, "error": str(e)}
