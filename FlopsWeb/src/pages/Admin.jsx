@@ -255,7 +255,7 @@ export default function Admin() {
   /** 弹窗查看构建说明：{ kind, title, meta } */
   const [releaseChangelogModal, setReleaseChangelogModal] = useState(null);
   const [loading, setLoading] = useState(true);
-  const [activeTab, setActiveTab] = useState('users'); // 'users', 'conversations', 'messages', 'contextCompress', 'resourceNodes', 'desktop', 'android', 'cli', 'rnDesktop', 'rnCli'
+  const [activeTab, setActiveTab] = useState('users'); // 'users', 'conversations', 'messages', 'contextCompress', 'resourceNodes', 'clawhubHot', 'desktop', 'android', 'cli', 'rnDesktop', 'rnCli'
   const [resourceNodes, setResourceNodes] = useState([]);
   const [resourceNodesError, setResourceNodesError] = useState('');
   const [resourceNodeTestLoading, setResourceNodeTestLoading] = useState(false);
@@ -271,6 +271,13 @@ export default function Admin() {
   /** 资源节点页内子视图：列表 / 管线诊断 */
   const [resourceNodesSubTab, setResourceNodesSubTab] = useState('list');
   const [resourceNodesRefreshing, setResourceNodesRefreshing] = useState(false);
+  /** ClawHub 热榜 Redis 缓存（管理端） */
+  const [clawhubHotCache, setClawhubHotCache] = useState({
+    loading: false,
+    refreshLoading: false,
+    error: '',
+    data: null,
+  });
   const [pipelineRunAllLoading, setPipelineRunAllLoading] = useState(false);
   const [modalOpen, setModalOpen] = useState(false);
   const [modalContent, setModalContent] = useState('');
@@ -297,6 +304,7 @@ export default function Admin() {
     rnCli: { column: '', value: '' },
     contextCompress: { column: '', value: '' },
     resourceNodes: { column: '', value: '' },
+    clawhubHot: { column: '', value: '' },
   });
   // 筛选器展开状态
   const [filterExpanded, setFilterExpanded] = useState(false);
@@ -953,6 +961,72 @@ export default function Admin() {
     [getAuthHeaders],
   );
 
+  const loadClawhubHotCache = useCallback(async (opts) => {
+    const silent = opts && opts.silent;
+    if (!silent) {
+      setClawhubHotCache((s) => ({ ...s, loading: true, error: '' }));
+    }
+    try {
+      const res = await fetch(`${API_BASE}/admin/clawhub-hot-cache`, { headers: getAuthHeaders() });
+      if (!res.ok) {
+        const errDetail = await parseApiErrorDetail(res);
+        setClawhubHotCache((s) => ({
+          ...s,
+          loading: false,
+          data: null,
+          error: errDetail,
+        }));
+        return;
+      }
+      const data = await res.json();
+      setClawhubHotCache((s) => ({ ...s, loading: false, data, error: '' }));
+    } catch (e) {
+      setClawhubHotCache((s) => ({
+        ...s,
+        loading: false,
+        data: null,
+        error: e?.message || String(e),
+      }));
+    }
+  }, [getAuthHeaders]);
+
+  const refreshClawhubHotCache = useCallback(async () => {
+    setClawhubHotCache((s) => ({ ...s, refreshLoading: true, error: '' }));
+    try {
+      const res = await fetch(`${API_BASE}/admin/clawhub-hot-cache/refresh`, {
+        method: 'POST',
+        headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      if (res.status === 409) {
+        setClawhubHotCache((s) => ({
+          ...s,
+          refreshLoading: false,
+          error: '已有爬取任务进行中，请稍后再试。',
+        }));
+        return;
+      }
+      if (!res.ok) {
+        const errDetail = await parseApiErrorDetail(res);
+        setClawhubHotCache((s) => ({
+          ...s,
+          refreshLoading: false,
+          error: errDetail,
+        }));
+        return;
+      }
+      await loadClawhubHotCache({ silent: true });
+    } catch (e) {
+      setClawhubHotCache((s) => ({
+        ...s,
+        refreshLoading: false,
+        error: e?.message || String(e),
+      }));
+    } finally {
+      setClawhubHotCache((s) => ({ ...s, refreshLoading: false }));
+    }
+  }, [getAuthHeaders, loadClawhubHotCache]);
+
   /** 从在线节点聚合可选 Ollama 模型（去重），并记录持有该 tag 的 node_id */
   const resourceNodeModelOptions = useMemo(() => {
     const map = new Map();
@@ -1338,6 +1412,9 @@ export default function Admin() {
       loadRnCliReleases();
     } else if (tab === 'resourceNodes') {
       loadResourceNodes();
+    } else if (tab === 'clawhubHot') {
+      setLoading(false);
+      loadClawhubHotCache();
     } else if (tab === 'contextCompress') {
       loadContextCompress(filterColumn, filterValue);
     } else {
@@ -1369,6 +1446,7 @@ export default function Admin() {
     loadRnDesktopReleases,
     loadRnCliReleases,
     loadResourceNodes,
+    loadClawhubHotCache,
     loadContextCompress,
   ]);
 
@@ -1392,6 +1470,8 @@ export default function Admin() {
       loadRnCliReleases();
     } else if (activeTab === 'resourceNodes') {
       loadResourceNodes();
+    } else if (activeTab === 'clawhubHot') {
+      loadClawhubHotCache();
     } else if (activeTab === 'contextCompress') {
       loadContextCompress(filterColumn, filterValue);
     } else {
@@ -1408,6 +1488,7 @@ export default function Admin() {
     loadRnDesktopReleases,
     loadRnCliReleases,
     loadResourceNodes,
+    loadClawhubHotCache,
     loadContextCompress,
     loadData,
     updateSearchParams,
@@ -1832,6 +1913,13 @@ export default function Admin() {
             </button>
             <button
               type="button"
+              className={`tab-button ${activeTab === 'clawhubHot' ? 'active' : ''}`}
+              onClick={() => handleTabChange('clawhubHot')}
+            >
+              ClawHub 热榜缓存
+            </button>
+            <button
+              type="button"
               className={`tab-button ${activeTab === 'desktop' ? 'active' : ''}`}
               onClick={() => handleTabChange('desktop')}
             >
@@ -1877,6 +1965,10 @@ export default function Admin() {
                 {resourceNodesSubTab === 'list'
                   ? '下方为在线节点与模型列表；连通性诊断请切换到「管线诊断」。'
                   : '模型与节点（多节点时）选择在下方；全部节点列表请切换到「全部资源节点」。'}
+              </p>
+            ) : activeTab === 'clawhubHot' ? (
+              <p className="admin-chc-filter-hint">
+                Playwright 抓取结果写入 Redis；用户侧 list_hot 优先读缓存。每日北京时间 01:00 若缓存日期非当日则自动后台重爬。
               </p>
             ) : (!filterExpanded && !filters[activeTab].column && !filters[activeTab].value) ? (
               <button
@@ -2389,6 +2481,95 @@ export default function Admin() {
                 </div>
 
                   </>
+                )}
+              </div>
+            )}
+            {activeTab === 'clawhubHot' && (
+              <div className="admin-chc-panel">
+                <div className="admin-chc-toolbar">
+                  <button
+                    type="button"
+                    className="admin-rn-btn admin-rn-btn--secondary"
+                    onClick={() => loadClawhubHotCache()}
+                    disabled={clawhubHotCache.loading || clawhubHotCache.refreshLoading}
+                  >
+                    {clawhubHotCache.loading ? '加载中…' : '刷新摘要'}
+                  </button>
+                  <button
+                    type="button"
+                    className="admin-rn-btn admin-rn-btn--primary"
+                    onClick={() => {
+                      if (!window.confirm('将立即在后台启动全排序爬取（Playwright，可能耗时数分钟），确定？')) return;
+                      refreshClawhubHotCache();
+                    }}
+                    disabled={clawhubHotCache.refreshLoading || clawhubHotCache.loading}
+                  >
+                    {clawhubHotCache.refreshLoading ? '已提交…' : '立即重新爬取'}
+                  </button>
+                </div>
+                {clawhubHotCache.error ? (
+                  <div className="admin-rn-banner admin-rn-banner--error admin-chc-banner">{clawhubHotCache.error}</div>
+                ) : null}
+                {clawhubHotCache.loading && !clawhubHotCache.data ? (
+                  <p className="admin-chc-loading">加载中…</p>
+                ) : clawhubHotCache.data ? (
+                  <>
+                    <div className="admin-chc-meta">
+                      <div>
+                        <strong>站点</strong>：{clawhubHotCache.data.site || '—'}
+                      </div>
+                      <div>
+                        <strong>今日（北京）</strong>：{clawhubHotCache.data.beijing_today || '—'}
+                      </div>
+                      <div>
+                        <strong>整次爬取完成（meta）</strong>：
+                        {clawhubHotCache.data.meta?.beijing_date || '尚无'}
+                        {clawhubHotCache.data.meta?.finished_at_iso
+                          ? ` · ${clawhubHotCache.data.meta.finished_at_iso}`
+                          : ''}
+                        {clawhubHotCache.data.meta?.trigger ? ` · 触发：${clawhubHotCache.data.meta.trigger}` : ''}
+                      </div>
+                      <div>
+                        <strong>爬取进行中</strong>：{clawhubHotCache.data.crawl_in_progress ? '是（Redis 锁）' : '否'}
+                      </div>
+                    </div>
+                    <div className="admin-table-panel admin-table-panel--compact admin-chc-table-wrap">
+                      <div className="admin-table-panel-scroll">
+                        <table className="admin-chc-table">
+                          <thead>
+                            <tr>
+                              <th>排序</th>
+                              <th>已缓存</th>
+                              <th>条数</th>
+                              <th>成功</th>
+                              <th>缓存北京日期</th>
+                              <th>抓取时间（UTC ISO）</th>
+                              <th>错误</th>
+                              <th>slug 预览</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {(clawhubHotCache.data.sorts || []).map((row) => (
+                              <tr key={row.sort}>
+                                <td className="admin-chc-mono">{row.sort}</td>
+                                <td>{row.cached ? '是' : '否'}</td>
+                                <td>{row.item_count != null ? row.item_count : '—'}</td>
+                                <td>{row.success === true ? '是' : row.success === false ? '否' : '—'}</td>
+                                <td>{row.beijing_date || '—'}</td>
+                                <td className="admin-chc-mono admin-chc-iso">{row.scraped_at_iso || '—'}</td>
+                                <td className="admin-chc-err">{row.error || '—'}</td>
+                                <td className="admin-chc-preview">
+                                  {(row.preview_slugs || []).length ? row.preview_slugs.join(' · ') : '—'}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  </>
+                ) : (
+                  <p className="admin-chc-empty">暂无数据</p>
                 )}
               </div>
             )}

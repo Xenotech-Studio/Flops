@@ -387,3 +387,125 @@ def resolve_version(skill: Dict[str, Any], version_override: Optional[str]) -> s
         if v and str(v).strip():
             return str(v).strip()
     raise RuntimeError("Could not resolve skill version (missing latestVersion.version)")
+
+
+def clawhub_explore_sort_api_param(user_sort: Optional[str]) -> Optional[str]:
+    """
+    对齐 npm clawhub dist/cli/commands/skills.js resolveExploreSort：
+    newest/updated 时不传 sort 查询参数（服务端默认按更新时间）。
+    其它值映射为 API 的 sort 参数。
+    """
+    normalized = str(user_sort or "").strip().lower()
+    if not normalized or normalized in ("newest", "updated"):
+        return None
+    if normalized in ("downloads", "download"):
+        return "downloads"
+    if normalized in ("rating", "stars", "star"):
+        return "stars"
+    if normalized in (
+        "installs",
+        "install",
+        "installscurrent",
+        "installs-current",
+        "current",
+    ):
+        return "installsCurrent"
+    if normalized in ("installsalltime", "installs-all-time"):
+        return "installsAllTime"
+    if normalized == "trending":
+        return "trending"
+    raise ValueError(
+        'Invalid sort; use newest, downloads, rating, installs, installsAllTime, or trending (or "stars"/"trending" aliases).'
+    )
+
+
+def _clamp_explore_limit(limit: int, fallback: int = 25, cap: int = 200) -> int:
+    try:
+        n = int(limit)
+    except (TypeError, ValueError):
+        return fallback
+    if not math.isfinite(n):
+        return fallback
+    return int(min(max(1, n), cap))
+
+
+async def search_skills(
+    client: httpx.AsyncClient,
+    registry: str,
+    query: str,
+    *,
+    limit: int = 25,
+    token: Optional[str] = None,
+) -> Dict[str, Any]:
+    """GET /api/v1/search?q=&limit= — 与 clawhub CLI cmdSearch 一致。"""
+    reg = registry.rstrip("/")
+    q = str(query or "").strip()
+    if not q:
+        raise ValueError("search query is required")
+    lim = _clamp_explore_limit(limit, 25, 200)
+    qs = urlencode({"q": q, "limit": str(lim)})
+    url = f"{reg}/api/v1/search?{qs}"
+
+    async def _op() -> Dict[str, Any]:
+        r = await client.get(url, headers=_headers(token), timeout=CLAWHUB_JSON_TIMEOUT_SEC)
+        r.raise_for_status()
+        data = r.json()
+        if not isinstance(data, dict):
+            raise RuntimeError("ClawHub search response is not a JSON object")
+        return data
+
+    return await clawhub_run_with_retries("clawhub_search", _op)
+
+
+async def list_skills_explore(
+    client: httpx.AsyncClient,
+    registry: str,
+    *,
+    limit: int = 25,
+    sort: str = "trending",
+    token: Optional[str] = None,
+) -> Dict[str, Any]:
+    """GET /api/v1/skills?limit=&sort= — 与 clawhub explore 一致。"""
+    reg = registry.rstrip("/")
+    lim = _clamp_explore_limit(limit, 25, 200)
+    api_sort = clawhub_explore_sort_api_param(sort)
+    params: Dict[str, Any] = {"limit": str(lim)}
+    if api_sort:
+        params["sort"] = api_sort
+    url = f"{reg}/api/v1/skills"
+
+    async def _op() -> Dict[str, Any]:
+        r = await client.get(url, params=params, headers=_headers(token), timeout=CLAWHUB_JSON_TIMEOUT_SEC)
+        r.raise_for_status()
+        data = r.json()
+        if not isinstance(data, dict):
+            raise RuntimeError("ClawHub skills list response is not a JSON object")
+        return data
+
+    return await clawhub_run_with_retries("clawhub_skills_list", _op)
+
+
+async def fetch_skill_versions_page(
+    client: httpx.AsyncClient,
+    registry: str,
+    slug: str,
+    *,
+    limit: int = 25,
+    token: Optional[str] = None,
+) -> Dict[str, Any]:
+    """GET /api/v1/skills/{slug}/versions?limit= — 与 clawhub inspect --versions 一致。"""
+    reg = registry.rstrip("/")
+    enc = quote(slug, safe="")
+    lim = _clamp_explore_limit(limit, 25, 200)
+    url = f"{reg}/api/v1/skills/{enc}/versions"
+    params = {"limit": str(lim)}
+
+    async def _op() -> Dict[str, Any]:
+        r = await client.get(url, params=params, headers=_headers(token), timeout=CLAWHUB_JSON_TIMEOUT_SEC)
+        r.raise_for_status()
+        data = r.json()
+        if not isinstance(data, dict):
+            raise RuntimeError("ClawHub skill versions response is not a JSON object")
+        return data
+
+    return await clawhub_run_with_retries("clawhub_skill_versions", _op)

@@ -26,6 +26,7 @@ import {
   COLOR_THEME_LIGHT,
   COLOR_THEME_SYSTEM,
 } from '../utils/colorTheme.js';
+import SettingsSkillsSection from './SettingsSkillsSection.jsx';
 import './Settings.css';
 
 const API_USAGE = '/api/user/usage-summary';
@@ -151,6 +152,7 @@ const SETTINGS_SECTIONS = [
   { id: 'prefs', label: '偏好设置' },
   { id: 'models', label: '模型' },
   { id: 'agents', label: 'Agents' },
+  { id: 'skills', label: '技能目录' },
   { id: 'usage', label: '用量统计' },
 ];
 
@@ -2128,6 +2130,8 @@ export default function Settings() {
               </div>
             </div>
           ) : null}
+
+          {activeSection === 'skills' ? <SettingsSkillsSection getAuthHeaders={getAuthHeaders} /> : null}
 
           {activeSection === 'usage' ? (
             <div className="settings-sections">
