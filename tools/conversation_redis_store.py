@@ -218,6 +218,31 @@ def _write_compactions(
         exe.rpush(order_k, cid)
 
 
+def pop_root_meta_skill_user_injection(r: Any, conv_key: str) -> Optional[str]:
+    """
+    从会话根 meta JSON 读出并移除 active_skill_user_injection，同时清空 active_skill_prompt。
+    不读写 message 子 key，避免在 chat_stream 已追加 tool 消息但尚未 save 时，用旧 messages 覆盖 Redis。
+    """
+    if not r.exists(conv_key):
+        return None
+    raw = _decode_redis(r.get(conv_key))
+    if not raw:
+        return None
+    try:
+        meta = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(meta, dict):
+        return None
+    inj = meta.pop("active_skill_user_injection", None)
+    meta["active_skill_prompt"] = ""
+    r.set(conv_key, json.dumps(meta, ensure_ascii=False))
+    if inj is None:
+        return None
+    s = str(inj).strip()
+    return s if s else None
+
+
 def save_merged_conversation(r: Any, conv_key: str, merged: dict) -> None:
     """将合并态对话写回 Redis（根 meta + 分条 message + compaction）。"""
     parsed = parse_conversation_key(conv_key)
