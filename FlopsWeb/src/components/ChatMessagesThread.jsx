@@ -3,10 +3,11 @@ import {
   formatMessageTime,
   MarkdownContent,
   ToolBlockRenderer,
+  ToolPackageNavLineContent,
   ContextCompressDivider,
 } from '../flops-chat-ui';
 import { formatUsageTiny, formatUsageHoverDetail } from '../utils/formatUsage.js';
-import { isToolPackageNav, getToolPackageNavLabel } from '../utils/chatToolPackageNav.js';
+import { isToolPackageNav } from '../utils/chatToolPackageNav.js';
 
 const CONTEXT_COMPRESS_SCROLL_TO_ANCHOR_TITLE = '滚动到「摘要」位置（尽量居中）';
 
@@ -107,7 +108,7 @@ function ChatMessagesThreadInner({
       if (isToolPackageNav(block.tool_name)) {
         return (
           <div key={`${keyPrefix}-tool-nav-${blockIdx}`} className="tool-package-nav-line">
-            {getToolPackageNavLabel(block.tool_name, block.arguments)}
+            <ToolPackageNavLineContent name={block.tool_name} args={block.arguments} />
           </div>
         );
       }
