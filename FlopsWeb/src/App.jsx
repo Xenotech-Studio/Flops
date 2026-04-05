@@ -11,6 +11,7 @@ import Settings from './pages/Settings';
 import Downloads from './pages/Downloads';
 import DownloadFrn from './pages/DownloadFrn';
 import { DisplaySettingsProvider } from './context/DisplaySettingsContext.jsx';
+import DocumentThemeSync from './components/DocumentThemeSync.jsx';
 import './App.css';
 
 // 保护路由组件
@@ -181,6 +182,7 @@ function App() {
     <AuthProvider>
       <DisplaySettingsProvider>
         <BrowserRouter>
+          <DocumentThemeSync />
           <AppRoutes />
         </BrowserRouter>
       </DisplaySettingsProvider>

@@ -1,24 +1,25 @@
-/* 与 FlopsDesktop 一致的侧栏风格：浅灰背景、黑主按钮、统一边框与悬停 */
+/* 与 FlopsDesktop 一致的侧栏风格；颜色走全局 CSS 变量以支持明暗主题 */
 .conversation-list {
   width: 280px;
-  background: #fafafa;
-  color: #111111;
+  background: var(--color-bg-muted);
+  color: var(--color-text-strong);
   display: flex;
   flex-direction: column;
-  border-right: 1px solid #e5e5e5;
+  border-right: 1px solid var(--color-border);
 }
 
 .conversation-list-header {
   padding: 1rem;
-  border-bottom: 1px solid #e5e5e5;
+  border-bottom: 1px solid var(--color-border);
 }
 
+/* 与用户消息气泡同一套色板（index.css --chat-user-bubble-*） */
 .new-chat-button {
   width: 100%;
   padding: 10px 12px;
-  background: #000000;
-  color: #ffffff;
-  border: none;
+  background: var(--chat-user-bubble-bg);
+  color: var(--chat-user-bubble-fg);
+  border: 1px solid transparent;
   border-radius: 8px;
   font-size: 14px;
   font-weight: 600;
@@ -27,7 +28,7 @@
 }
 
 .new-chat-button:hover {
-  background: #262626;
+  background: color-mix(in srgb, var(--chat-user-bubble-bg) 78%, var(--chat-user-bubble-fg));
 }
 
 .conversation-list-content {
@@ -40,7 +41,7 @@
 .conversation-list .empty {
   padding: 1rem;
   text-align: center;
-  color: #737373;
+  color: var(--color-text-muted);
   font-size: 14px;
 }
 
@@ -54,11 +55,11 @@
 }
 
 .conversation-item:hover {
-  background: #f0f0f0;
+  background: var(--sidebar-list-hover);
 }
 
 .conversation-item.active {
-  background: #e5e5e5;
+  background: var(--sidebar-list-active);
   font-weight: 500;
 }
 
@@ -92,15 +93,15 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  color: #262626;
+  color: var(--color-text-body);
 }
 
 .inbox-run-spinner {
   flex-shrink: 0;
   width: 14px;
   height: 14px;
-  border: 2px solid #d4d4d4;
-  border-top-color: #404040;
+  border: 2px solid var(--color-border-strong);
+  border-top-color: var(--color-text-muted);
   border-radius: 50%;
   animation: inbox-run-spin 0.7s linear infinite;
 }
@@ -126,7 +127,7 @@
 
 .conversation-meta {
   font-size: 12px;
-  color: #737373;
+  color: var(--color-text-muted);
 }
 
 .delete-button {
@@ -137,7 +138,7 @@
   height: 24px;
   background: transparent;
   border: none;
-  color: #737373;
+  color: var(--color-text-muted);
   font-size: 1.25rem;
   line-height: 1;
   cursor: pointer;
@@ -150,6 +151,6 @@
 }
 
 .delete-button:hover {
-  color: #b91c1c;
-  background: #fef2f2;
+  color: var(--color-danger);
+  background: var(--color-danger-bg);
 }

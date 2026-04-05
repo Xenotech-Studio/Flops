@@ -2,6 +2,7 @@
   padding: 0;
   color: var(--color-text);
   background: var(--color-bg);
+  min-height: 100vh;
 }
 
 /* 与主聊页 .chat-header 统一：高度、内边距、边框 */
@@ -46,12 +47,26 @@
   color: var(--color-text-body);
 }
 
+.devices-note code {
+  font-size: 0.92em;
+  padding: 2px 6px;
+  border-radius: var(--radius-sm);
+  background: var(--color-bg-subtle);
+  border: 1px solid var(--color-border);
+  color: var(--color-text-body);
+}
+
 .devices-toolbar {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
   margin-bottom: var(--space-gap-lg);
+  color: var(--color-text-body);
+}
+
+.devices-toolbar strong {
+  color: var(--color-text-strong);
 }
 
 .devices-toolbar-right {
@@ -78,8 +93,8 @@
 }
 
 .devices-btn-danger {
-  border-color: #fca5a5;
-  color: var(--color-danger-hover);
+  border-color: var(--color-danger-border);
+  color: var(--color-danger);
 }
 
 .devices-loading,
@@ -117,8 +132,8 @@
 }
 
 .device-card.is-offline {
-  border-color: #e5e7eb;
-  background: #f9fafb;
+  border-color: var(--color-border);
+  background: var(--color-bg-muted);
 }
 
 .device-title-row {
@@ -130,6 +145,7 @@
 
 .device-title {
   font-weight: 600;
+  color: var(--color-text-strong);
 }
 
 .device-badge {
@@ -146,14 +162,14 @@
 }
 
 .device-badge.is-offline {
-  border-color: #9ca3af;
-  color: #4b5563;
+  border-color: var(--color-border-strong);
+  color: var(--color-text-muted);
   background: var(--color-bg-muted);
 }
 
 .device-meta {
   font-size: 13px;
-  color: #374151;
+  color: var(--color-text-muted);
   margin: 4px 0;
   word-break: break-all;
 }
@@ -161,12 +177,12 @@
 .device-capabilities-section {
   margin: 10px 0 6px;
   padding-top: 8px;
-  border-top: 1px solid rgba(0, 0, 0, 0.06);
+  border-top: 1px solid var(--color-border);
 }
 
 .device-capabilities-title {
   font-size: 12px;
-  color: #6b7280;
+  color: var(--color-text-muted);
   margin-bottom: 6px;
   font-weight: 500;
 }
@@ -182,8 +198,8 @@
   padding: 4px 10px;
   border-radius: 999px;
   background: var(--color-bg-muted);
-  border: 1px solid #e5e7eb;
-  color: #374151;
+  border: 1px solid var(--color-border);
+  color: var(--color-text-body);
 }
 
 .device-capability-chip.is-cursor {
@@ -196,12 +212,12 @@
 .device-skills-section {
   margin: 10px 0 6px;
   padding-top: 8px;
-  border-top: 1px solid rgba(0, 0, 0, 0.06);
+  border-top: 1px solid var(--color-border);
 }
 
 .device-skills-title {
   font-size: 12px;
-  color: #6b7280;
+  color: var(--color-text-muted);
   margin-bottom: 6px;
   font-weight: 500;
 }
@@ -235,7 +251,7 @@
 }
 
 .device-skill-desc {
-  color: #4b5563;
+  color: var(--color-text-muted);
   line-height: 1.4;
   display: -webkit-box;
   -webkit-line-clamp: 3;
@@ -258,11 +274,71 @@
   margin-top: 8px;
   padding: 8px 10px;
   border-radius: var(--radius-md);
-  background: #f9fafb;
-  border: 1px solid #e5e7eb;
+  background: var(--color-bg-muted);
+  border: 1px solid var(--color-border);
+  color: var(--color-text-body);
 }
+
 .device-card.is-online .device-cursor-status {
   background: #f0fdf4;
   border-color: #bbf7d0;
 }
 
+/* ---------- 暗色主题 ---------- */
+html[data-theme="dark"] .device-card.is-online {
+  border-color: rgba(34, 197, 94, 0.45);
+  background: rgba(34, 197, 94, 0.1);
+}
+
+html[data-theme="dark"] .device-card.is-offline {
+  border-color: var(--color-border);
+  background: var(--color-bg-muted);
+}
+
+html[data-theme="dark"] .device-badge.is-online {
+  border-color: #22c55e;
+  color: #bbf7d0;
+  background: rgba(34, 197, 94, 0.2);
+}
+
+html[data-theme="dark"] .device-badge.is-offline {
+  border-color: var(--color-border-strong);
+  color: var(--color-text-muted);
+  background: var(--color-bg-subtle);
+}
+
+html[data-theme="dark"] .device-capability-chip.is-cursor {
+  background: rgba(59, 130, 246, 0.22);
+  border-color: #3b82f6;
+  color: #93c5fd;
+}
+
+html[data-theme="dark"] .device-skill-item {
+  background: rgba(139, 92, 246, 0.14);
+  border-color: rgba(167, 139, 250, 0.35);
+}
+
+html[data-theme="dark"] .device-card.is-offline .device-skill-item {
+  background: rgba(139, 92, 246, 0.08);
+  border-color: var(--color-border);
+}
+
+html[data-theme="dark"] .device-skill-slug {
+  color: #c4b5fd;
+}
+
+html[data-theme="dark"] .device-skill-path {
+  color: #ddd6fe;
+  background: rgba(139, 92, 246, 0.22);
+}
+
+html[data-theme="dark"] .device-cursor-status {
+  background: var(--color-bg-muted);
+  border-color: var(--color-border);
+  color: var(--color-text-body);
+}
+
+html[data-theme="dark"] .device-card.is-online .device-cursor-status {
+  background: rgba(34, 197, 94, 0.12);
+  border-color: rgba(34, 197, 94, 0.35);
+}

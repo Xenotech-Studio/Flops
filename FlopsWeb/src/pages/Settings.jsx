@@ -21,6 +21,11 @@ import {
   USAGE_CURRENCY_CNY,
   USAGE_CURRENCY_BOTH,
 } from '../constants/pricingDisplay.js';
+import {
+  COLOR_THEME_DARK,
+  COLOR_THEME_LIGHT,
+  COLOR_THEME_SYSTEM,
+} from '../utils/colorTheme.js';
 import './Settings.css';
 
 const API_USAGE = '/api/user/usage-summary';
@@ -217,6 +222,8 @@ export default function Settings() {
     setShowTokenUsageInChat,
     usageCurrencyDisplay,
     setUsageCurrencyDisplay,
+    colorThemeMode,
+    setColorThemeMode,
     prefsLoaded,
   } = useDisplaySettings();
   const [usageSummary, setUsageSummary] = useState(null);
@@ -1416,6 +1423,41 @@ export default function Settings() {
         <main className={`settings-main${activeSection === 'agents' ? ' settings-main--agents' : ''}`}>
           {activeSection === 'prefs' ? (
             <div className="settings-sections">
+              <section className="settings-card">
+                <h2 className="settings-card-title">外观</h2>
+                <p className="settings-card-desc">选择浅色、深色，或跟随系统/浏览器的配色偏好。</p>
+                <fieldset className="settings-currency-fieldset" disabled={!prefsLoaded}>
+                  <legend className="settings-currency-legend">主题</legend>
+                  <label className="settings-currency-option">
+                    <input
+                      type="radio"
+                      name="color-theme"
+                      checked={colorThemeMode === COLOR_THEME_LIGHT}
+                      onChange={() => setColorThemeMode(COLOR_THEME_LIGHT)}
+                    />
+                    <span>浅色</span>
+                  </label>
+                  <label className="settings-currency-option">
+                    <input
+                      type="radio"
+                      name="color-theme"
+                      checked={colorThemeMode === COLOR_THEME_DARK}
+                      onChange={() => setColorThemeMode(COLOR_THEME_DARK)}
+                    />
+                    <span>深色</span>
+                  </label>
+                  <label className="settings-currency-option">
+                    <input
+                      type="radio"
+                      name="color-theme"
+                      checked={colorThemeMode === COLOR_THEME_SYSTEM}
+                      onChange={() => setColorThemeMode(COLOR_THEME_SYSTEM)}
+                    />
+                    <span>跟随系统</span>
+                  </label>
+                </fieldset>
+              </section>
+
               <section className="settings-card">
                 <h2 className="settings-card-title">对话界面</h2>
                 <p className="settings-card-desc">

@@ -1,0 +1,309 @@
+/**
+ * FlopsWeb：暗色下覆盖 flops-chat-ui（submodule）内仍硬编码的浅色。
+ * 助手气泡背景/字色由子模块 var(--chat-assistant-bubble-*) + index.css 主题变量控制。
+ */
+
+html[data-theme="dark"] .empty,
+html[data-theme="dark"] .user-message-time {
+  color: var(--color-text-subtle);
+}
+
+html[data-theme="dark"] .tool-package-nav-line {
+  color: var(--color-text-muted);
+}
+
+html[data-theme="dark"] .tool-card {
+  border-color: var(--color-border);
+  background: var(--color-bg-muted);
+}
+
+html[data-theme="dark"] .tool-card-collapsed:hover {
+  background: var(--color-bg-subtle);
+}
+
+html[data-theme="dark"] .tool-card-collapsed:focus-visible {
+  outline-color: var(--color-text-muted);
+}
+
+html[data-theme="dark"] .tool-card-collapsed-name,
+html[data-theme="dark"] .tool-card-header,
+html[data-theme="dark"] .tool-card-body {
+  color: var(--color-text-body);
+}
+
+html[data-theme="dark"] .tool-card-collapsed-tail {
+  color: var(--color-text-muted);
+}
+
+html[data-theme="dark"] .tool-card-badge-ok {
+  color: var(--color-text-body);
+  background: var(--color-bg-subtle);
+  border-color: var(--color-border-strong);
+}
+
+html[data-theme="dark"] .tool-card-expand-row {
+  border-top-color: var(--color-border);
+  color: var(--color-text-muted);
+}
+
+html[data-theme="dark"] .tool-card-expand-row:hover {
+  color: var(--color-text-body);
+  background: var(--color-bg-subtle);
+}
+
+html[data-theme="dark"] .tool-card-expand-row-sticky {
+  background: var(--color-bg-muted);
+}
+
+html[data-theme="dark"] .tool-card-header-edit-summary {
+  color: var(--color-text-muted);
+}
+
+html[data-theme="dark"] .tool-card-badge {
+  border-color: var(--color-border-strong);
+  color: var(--color-text-muted);
+  background: var(--color-bg-subtle);
+}
+
+html[data-theme="dark"] .tool-card:not(.tool-card-full):not(.tool-card-streaming) .tool-card-diff::after {
+  color: var(--color-text-muted);
+  background: linear-gradient(transparent, var(--color-bg-muted));
+}
+
+html[data-theme="dark"] .tool-card-diff-old {
+  border-right-color: var(--color-border);
+}
+
+html[data-theme="dark"] .tool-card-diff-label {
+  color: var(--color-text-muted);
+}
+
+html[data-theme="dark"] .cursor-agent-prompt-card {
+  border-color: var(--color-border);
+  background: var(--color-bg-muted);
+}
+
+html[data-theme="dark"] .cursor-agent-prompt-label,
+html[data-theme="dark"] .cursor-agent-prompt-card .cursor-agent-session-badge,
+html[data-theme="dark"] .cursor-agent-prompt-meta,
+html[data-theme="dark"] .cursor-agent-reply-loading,
+html[data-theme="dark"] .cursor-agent-reply-empty {
+  color: var(--color-text-muted);
+}
+
+html[data-theme="dark"] .cursor-agent-prompt-card .cursor-agent-session-badge {
+  background: var(--color-bg-subtle);
+}
+
+html[data-theme="dark"] .cursor-agent-prompt-text {
+  color: var(--color-text-strong);
+}
+
+html[data-theme="dark"] .cursor-agent-reply {
+  border-color: var(--color-border);
+  background: var(--color-bg-elevated);
+}
+
+html[data-theme="dark"] .cursor-agent-reply-label {
+  color: var(--color-text-muted);
+}
+
+html[data-theme="dark"] .cursor-agent-reply-body {
+  color: var(--color-text-body);
+}
+
+html[data-theme="dark"] .cursor-agent-reply-error {
+  color: var(--color-danger);
+  background: var(--color-danger-bg);
+  border-color: var(--color-danger-border);
+}
+
+html[data-theme="dark"] .tool-card-safety-meta {
+  color: var(--color-text-muted);
+}
+
+html[data-theme="dark"] .tool-card-safety-reason {
+  color: var(--color-text-body);
+}
+
+html[data-theme="dark"] .tool-card-safety-advice {
+  border-color: var(--color-border);
+  background: var(--color-bg-subtle);
+}
+
+html[data-theme="dark"] .document-block-wrap {
+  border-color: var(--color-border-strong);
+  background: var(--color-bg-muted);
+}
+
+html[data-theme="dark"] .document-block-label,
+html[data-theme="dark"] .document-block-status,
+html[data-theme="dark"] .document-block-copy-btn {
+  color: var(--color-text-muted);
+}
+
+html[data-theme="dark"] .document-block-status {
+  border-top-color: var(--color-border);
+}
+
+html[data-theme="dark"] .document-block-copy-btn:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--color-text-body);
+}
+
+html[data-theme="dark"] .document-block-copy-btn:active {
+  background: rgba(255, 255, 255, 0.12);
+}
+
+html[data-theme="dark"] .markdown-usage-sep {
+  color: var(--color-text-subtle);
+}
+
+html[data-theme="dark"] .markdown-usage-inline,
+html[data-theme="dark"] button.markdown-compress-hint,
+html[data-theme="dark"] .markdown-compress-hint--plain {
+  color: var(--color-text-muted);
+}
+
+html[data-theme="dark"] .usage-hover-tooltip-trigger.markdown-usage-inline:hover,
+html[data-theme="dark"] button.markdown-compress-hint:hover {
+  color: var(--color-text-body);
+}
+
+html[data-theme="dark"] button.markdown-compress-hint {
+  text-decoration-color: rgba(163, 163, 163, 0.45);
+}
+
+html[data-theme="dark"] button.markdown-compress-hint:focus-visible {
+  outline-color: var(--color-text-muted);
+}
+
+html[data-theme="dark"] .markdown-copy-btn,
+html[data-theme="dark"] .markdown-regenerate-btn {
+  background: var(--color-bg-elevated);
+  color: var(--color-text-muted);
+}
+
+html[data-theme="dark"] .markdown-copy-btn:hover,
+html[data-theme="dark"] .markdown-regenerate-btn:hover:not(:disabled) {
+  background: var(--color-bg-muted);
+}
+
+html[data-theme="dark"] .markdown-content pre {
+  background: var(--color-bg-muted);
+  border-color: var(--color-border);
+}
+
+html[data-theme="dark"] .markdown-content th,
+html[data-theme="dark"] .markdown-content td {
+  border-color: var(--color-border);
+}
+
+html[data-theme="dark"] .error-message {
+  background: var(--color-danger-bg);
+  border-color: var(--color-danger-border);
+  color: var(--color-danger);
+}
+
+html[data-theme="dark"] .context-compress-divider-icon {
+  color: var(--color-text-muted);
+}
+
+html[data-theme="dark"] .context-compress-divider-trigger:hover .context-compress-divider-icon {
+  color: var(--color-text-body);
+}
+
+html[data-theme="dark"] .context-compress-divider-label-text {
+  color: var(--color-text-muted);
+}
+
+html[data-theme="dark"] .context-compress-divider-trigger:hover .context-compress-divider-label-text {
+  color: var(--color-text-body);
+}
+
+html[data-theme="dark"] .context-compress-modal {
+  background: var(--color-bg-elevated);
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.55);
+}
+
+html[data-theme="dark"] .context-compress-modal-header {
+  border-bottom-color: var(--color-border);
+}
+
+html[data-theme="dark"] .context-compress-modal-header h2 {
+  color: var(--color-text-strong);
+}
+
+html[data-theme="dark"] .context-compress-modal-close {
+  color: var(--color-text-muted);
+}
+
+html[data-theme="dark"] .context-compress-modal-close:hover {
+  background: var(--color-bg-muted);
+  color: var(--color-text-body);
+}
+
+html[data-theme="dark"] .context-compress-modal-meta {
+  color: var(--color-text-muted);
+}
+
+html[data-theme="dark"] .context-compress-meta-muted {
+  color: var(--color-text-subtle);
+}
+
+html[data-theme="dark"] .context-compress-summary-markdown {
+  border-left-color: var(--color-border);
+}
+
+html[data-theme="dark"] .context-compress-empty {
+  color: var(--color-text-subtle);
+}
+
+/* 终端命令卡 */
+html[data-theme="dark"] .tool-card-exec {
+  background: var(--color-bg-subtle);
+  border-color: var(--color-border-strong);
+}
+
+html[data-theme="dark"] .tool-card-exec .tool-card-exec-body,
+html[data-theme="dark"] .tool-card-exec-prompt {
+  color: var(--color-text-body);
+}
+
+html[data-theme="dark"] .tool-card-exec-prompt-prefix {
+  color: #4ade80;
+}
+
+html[data-theme="dark"] .tool-card-exec-cwd {
+  color: var(--color-text-muted);
+}
+
+html[data-theme="dark"] .tool-card-exec-err {
+  color: #f87171;
+}
+
+html[data-theme="dark"] .tool-card-exec-loading,
+html[data-theme="dark"] .tool-card-exec-exit,
+html[data-theme="dark"] .tool-card-header-exec-meta {
+  color: var(--color-text-muted);
+}
+
+/* 可展开结果条 */
+html[data-theme="dark"] .expandable-toggle {
+  border-color: var(--color-border-strong);
+  background: var(--color-bg-elevated);
+  color: var(--color-accent);
+}
+
+/* 压缩分界装饰线 */
+html[data-theme="dark"] .context-compress-divider-trigger:focus-visible {
+  outline-color: var(--color-text-muted);
+}
+
+html[data-theme="dark"] .context-compress-divider-line {
+  background-color: var(--color-border);
+}
+
+html[data-theme="dark"] .context-compress-divider-trigger:hover .context-compress-divider-line {
+  background-color: var(--color-border-strong);
+}

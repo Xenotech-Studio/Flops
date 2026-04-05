@@ -1,26 +1,30 @@
-/* 与 FlopsDesktop 一致的登录页风格：白/浅灰背景、黑主按钮、统一边框与圆角 */
+/* 登录页：使用全局主题变量，与明暗模式一致 */
 .login-container {
   display: flex;
   justify-content: center;
   align-items: center;
   min-height: 100vh;
-  background: #f3f4f6;
+  background: var(--color-bg-muted);
 }
 
 .login-box {
-  background: #ffffff;
+  background: var(--color-bg-elevated);
   padding: 2rem 2.5rem;
   border-radius: 10px;
-  border: 1px solid #e5e5e5;
+  border: 1px solid var(--color-border);
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.06);
   width: 100%;
   max-width: 400px;
 }
 
+html[data-theme="dark"] .login-box {
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.45);
+}
+
 .login-box h1 {
   margin: 0 0 1.5rem 0;
   text-align: center;
-  color: #171717;
+  color: var(--color-text-strong);
   font-size: 1.5rem;
   font-weight: 700;
 }
@@ -32,7 +36,7 @@
 .form-group label {
   display: block;
   margin-bottom: 0.5rem;
-  color: #525252;
+  color: var(--color-text-muted);
   font-size: 14px;
   font-weight: 500;
 }
@@ -40,25 +44,30 @@
 .form-group input {
   width: 100%;
   padding: 10px 12px;
-  border: 1px solid #d4d4d4;
+  border: 1px solid var(--color-border-strong);
   border-radius: 10px;
   font-size: 14px;
-  background: #ffffff;
+  background: var(--color-bg);
+  color: var(--color-text);
   outline: none;
   box-sizing: border-box;
 }
 
 .form-group input:focus {
-  border-color: #737373;
-  box-shadow: 0 0 0 2px rgba(0, 0, 0, 0.06);
+  border-color: var(--color-text-muted);
+  box-shadow: 0 0 0 2px rgba(128, 128, 128, 0.2);
+}
+
+html[data-theme="dark"] .form-group input:focus {
+  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.08);
 }
 
 .login-container .error-message {
   margin-bottom: 1rem;
   padding: 10px 12px;
-  background: #fef2f2;
-  border: 1px solid #fecaca;
-  color: #b91c1c;
+  background: var(--color-danger-bg);
+  border: 1px solid var(--color-danger-border);
+  color: var(--color-danger);
   border-radius: 8px;
   font-size: 14px;
 }
@@ -66,9 +75,9 @@
 .login-button {
   width: 100%;
   padding: 10px 12px;
-  background: #000000;
-  color: #ffffff;
-  border: 1px solid #000000;
+  background: var(--color-primary);
+  color: var(--color-bg);
+  border: 1px solid var(--color-primary);
   border-radius: 10px;
   font-size: 14px;
   font-weight: 600;
@@ -77,13 +86,11 @@
 }
 
 .login-button:hover:not(:disabled) {
-  background: #262626;
-  border-color: #262626;
+  background: var(--color-primary-hover);
+  border-color: var(--color-primary-hover);
 }
 
 .login-button:disabled {
-  background: #a3a3a3;
-  border-color: #a3a3a3;
+  opacity: 0.55;
   cursor: not-allowed;
-  opacity: 0.8;
 }

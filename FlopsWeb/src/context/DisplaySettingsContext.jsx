@@ -1,6 +1,12 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import { useAuthContext } from '../userSystem/app/index.js';
 import { normalizeUsageCurrencyMode } from '../constants/pricingDisplay.js';
+import {
+  normalizeColorThemeMode,
+  readStoredColorThemeMode,
+  resolveEffectiveTheme,
+  writeStoredColorThemeMode,
+} from '../utils/colorTheme.js';
 
 const DisplaySettingsContext = createContext(null);
 
@@ -10,12 +16,14 @@ export function DisplaySettingsProvider({ children }) {
   const { token, getAuthHeaders } = useAuthContext();
   const [showTokenUsageInChat, setShowTokenUsageInChatState] = useState(true);
   const [usageCurrencyDisplay, setUsageCurrencyDisplayState] = useState(() => normalizeUsageCurrencyMode());
+  const [colorThemeMode, setColorThemeModeState] = useState(() => readStoredColorThemeMode());
   const [prefsLoaded, setPrefsLoaded] = useState(false);
 
   useEffect(() => {
     if (!token) {
       setShowTokenUsageInChatState(true);
       setUsageCurrencyDisplayState(normalizeUsageCurrencyMode());
+      setColorThemeModeState(readStoredColorThemeMode());
       setPrefsLoaded(true);
       return;
     }
@@ -32,6 +40,11 @@ export function DisplaySettingsProvider({ children }) {
           }
           if (prefs.usage_currency_display != null) {
             setUsageCurrencyDisplayState(normalizeUsageCurrencyMode(prefs.usage_currency_display));
+          }
+          if (prefs.color_theme != null) {
+            const next = normalizeColorThemeMode(prefs.color_theme);
+            setColorThemeModeState(next);
+            writeStoredColorThemeMode(next);
           }
         }
       } catch {
@@ -81,15 +94,50 @@ export function DisplaySettingsProvider({ children }) {
     [token, getAuthHeaders],
   );
 
+  const setColorThemeMode = useCallback(
+    async (value) => {
+      const next = writeStoredColorThemeMode(value);
+      setColorThemeModeState(next);
+      if (!token) return;
+      try {
+        await fetch(API_PREFS, {
+          method: 'POST',
+          headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+          body: JSON.stringify({ color_theme: next }),
+        });
+      } catch {
+        /* ignore */
+      }
+    },
+    [token, getAuthHeaders],
+  );
+
+  const resolvedColorTheme = useMemo(
+    () => resolveEffectiveTheme(colorThemeMode),
+    [colorThemeMode],
+  );
+
   const value = useMemo(
     () => ({
       showTokenUsageInChat,
       setShowTokenUsageInChat,
       usageCurrencyDisplay,
       setUsageCurrencyDisplay,
+      colorThemeMode,
+      setColorThemeMode,
+      resolvedColorTheme,
       prefsLoaded,
     }),
-    [showTokenUsageInChat, setShowTokenUsageInChat, usageCurrencyDisplay, setUsageCurrencyDisplay, prefsLoaded],
+    [
+      showTokenUsageInChat,
+      setShowTokenUsageInChat,
+      usageCurrencyDisplay,
+      setUsageCurrencyDisplay,
+      colorThemeMode,
+      setColorThemeMode,
+      resolvedColorTheme,
+      prefsLoaded,
+    ],
   );
 
   return <DisplaySettingsContext.Provider value={value}>{children}</DisplaySettingsContext.Provider>;
