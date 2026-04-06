@@ -178,7 +178,7 @@ export default function Devices() {
                 <div className="device-skills-section">
                   <div className="device-skills-title">
                     {device.online
-                      ? '工作区技能（workspace_skills，由本机扫描 skills/ 上报）'
+                      ? '工作区技能（workspace_skills，本机扫描 .flops/skills/ 与 skills/ 上报）'
                       : '工作区技能（上次同步；离线后可能过时）'}
                   </div>
                   {workspaceSkills.length > 0 ? (

@@ -1865,7 +1865,7 @@ function ExecutorToolTestPanel({ domainPath, toolName, getAuthHeaders, executorI
         {toolName === 'install_skill_on_executor' && (
           <>
             <p className="tool-test-form-hint">
-              从 ClawHub 拉取技能 zip，经服务端缓存后由执行端下载解压到 workspace 下 skills/。需 Redis、COS；执行端须具备 executor.skills.install。
+              从 ClawHub 拉取技能 zip，经服务端缓存后由执行端下载解压到 workspace 下 .flops/skills/（默认；兼容 skills/）。需 Redis、COS；执行端须具备 executor.skills.install。
             </p>
             <label>
               <span>skill_slug</span>
@@ -1886,7 +1886,7 @@ function ExecutorToolTestPanel({ domainPath, toolName, getAuthHeaders, executorI
                 type="text"
                 value={skillsRelativePath}
                 onChange={(e) => setSkillsRelativePath(e.target.value)}
-                placeholder="须以 skills/ 开头，如 skills/my-pack"
+                placeholder=".flops/skills/my-pack 或 skills/my-pack"
               />
             </label>
             <label className="tool-test-form-checkbox">
@@ -1919,7 +1919,7 @@ function ExecutorToolTestPanel({ domainPath, toolName, getAuthHeaders, executorI
                 type="text"
                 value={skillsRelativePath}
                 onChange={(e) => setSkillsRelativePath(e.target.value)}
-                placeholder="须以 skills/ 开头；不填则 skills/{skill_slug}"
+                placeholder="不填则在 .flops/skills/{slug} 与 skills/{slug} 中查找；或显式写路径"
               />
             </label>
             <label>

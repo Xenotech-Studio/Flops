@@ -1284,7 +1284,7 @@ async def execute_tool(
                     rel_i = str(result.get("extract_to_relative") or "").strip()
                     if slug_i and active_device_id:
                         if not rel_i:
-                            rel_i = f"skills/{slug_i}"
+                            rel_i = _flops_default_skill_install_relative(slug_i)
                         _conversation_skill_catalog_upsert_after_install(
                             user_id,
                             conversation_id,
@@ -3734,7 +3734,7 @@ LOCAL_EXECUTOR_TOOLS = [
         "type": "function",
         "function": {
             "name": "install_skill_on_executor",
-            "description": "在指定执行端安装技能（Skill）：从 registry 拉取技能包 zip，解压并落盘到该执行端 workspace 下的 skills/ 目录树（专用能力，非泛化「任意 URL 包」）。首阶段仅 ClawHub；服务端代拉 zip 并上传 COS，Redis 记录 slug+版本 与缓存 URL，执行端从 COS HTTPS 地址下载并解压。默认目录 skills/{skill_slug}/。须先用 open_tool_packages 打开路径 /tools/skills 对应的工具包；多执行端在线时请传 executor_id，或先用 select_default_executor_for_current_session 指定当前对话默认端。需服务端配置腾讯云 COS 凭证（与 file_to_url 相同）。",
+            "description": "在指定执行端安装技能（Skill）：从 registry 拉取技能包 zip，解压并落盘到该执行端 workspace 下的 .flops/skills/ 目录树（仍兼容旧路径 skills/；专用能力，非泛化「任意 URL 包」）。首阶段仅 ClawHub；服务端代拉 zip 并上传 COS，Redis 记录 slug+版本 与缓存 URL，执行端从 COS HTTPS 地址下载并解压。默认目录 .flops/skills/{skill_slug}/。须先用 open_tool_packages 打开路径 /tools/skills 对应的工具包；多执行端在线时请传 executor_id，或先用 select_default_executor_for_current_session 指定当前对话默认端。需服务端配置腾讯云 COS 凭证（与 file_to_url 相同）。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -3742,7 +3742,7 @@ LOCAL_EXECUTOR_TOOLS = [
                     "registry": {"type": "string", "description": "技能 registry。首阶段仅支持 clawhub。", "enum": ["clawhub"]},
                     "skill_slug": {"type": "string", "description": "ClawHub 技能 slug（与 clawhub install <slug> 一致）。也可用参数名 slug、package_slug、skill_name 或 skill。"},
                     "version": {"type": "string", "description": "可选。语义化版本；不填则安装 latest。"},
-                    "skills_relative_path": {"type": "string", "description": "可选。相对 workspace_root 的安装路径，**必须**以 skills/ 开头，例如 skills/my-skill；不填默认为 skills/{skill_slug}。"},
+                    "skills_relative_path": {"type": "string", "description": "可选。相对 workspace_root 的安装路径，须在 .flops/skills/ 或 skills/ 下，例如 .flops/skills/my-skill；不填默认为 .flops/skills/{skill_slug}。"},
                     "overwrite": {"type": "boolean", "description": "可选。若目标目录已存在是否先删除再写入，默认 false。"},
                     "clawhub_site": {"type": "string", "description": "可选。ClawHub 站点根 URL，默认 https://clawhub.ai。"},
                 },
@@ -3754,13 +3754,13 @@ LOCAL_EXECUTOR_TOOLS = [
         "type": "function",
         "function": {
             "name": "invoke_skill_on_executor",
-            "description": "在执行端激活已安装技能（读取 skills/.../SKILL.md）：解析 frontmatter 的 flops_open_tool_packages，将所列工具包并入本轮可用工具（overlay），并把技能正文以会话中的 user（isMeta）消息注入上下文；运行时简报中另有「当前激活的技能」摘要。本调用不会直接完成用户任务或返回最终结果，只是把 SKILL 中的流程与约定载入当前会话，供你在后续轮次按文继续调用其它工具落实。效果接近 Claude Code 的 Skill 工具。须先用 open_tool_packages 打开路径 /tools/skills 对应的工具包；执行端须具备 executor.skills.invoke。多机在线时请传 executor_id 或先 select_default_executor_for_current_session。可在 SKILL.md frontmatter 中声明 flops_open_tool_packages（如 [\"/tools/on_executor/basic\"]）或 YAML 列表。",
+            "description": "在执行端激活已安装技能（读取 .flops/skills/.../SKILL.md，兼容 skills/...）：解析 frontmatter 的 flops_open_tool_packages，将所列工具包并入本轮可用工具（overlay），并把技能正文以会话中的 user（isMeta）消息注入上下文；运行时简报中另有「当前激活的技能」摘要。本调用不会直接完成用户任务或返回最终结果，只是把 SKILL 中的流程与约定载入当前会话，供你在后续轮次按文继续调用其它工具落实。效果接近 Claude Code 的 Skill 工具。须先用 open_tool_packages 打开路径 /tools/skills 对应的工具包；执行端须具备 executor.skills.invoke。多机在线时请传 executor_id 或先 select_default_executor_for_current_session。可在 SKILL.md frontmatter 中声明 flops_open_tool_packages（如 [\"/tools/on_executor/basic\"]）或 YAML 列表。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "executor_id": {"type": "string", "description": "可选。目标执行端 device_id；多台在线且会话未绑定时必填。"},
-                    "skill_slug": {"type": "string", "description": "技能 slug（对应 skills/{slug}/ 或你安装时使用的目录名）。也可用 slug、package_slug、skill_name 或 skill。"},
-                    "skills_relative_path": {"type": "string", "description": "可选。相对 workspace_root 的技能目录，须以 skills/ 开头；不填默认为 skills/{skill_slug}。"},
+                    "skill_slug": {"type": "string", "description": "技能 slug（对应 .flops/skills/{slug}/、skills/{slug}/ 或你安装时使用的目录名）。也可用 slug、package_slug、skill_name 或 skill。"},
+                    "skills_relative_path": {"type": "string", "description": "可选。相对 workspace_root 的技能目录，须在 .flops/skills/ 或 skills/ 下；不填则自动在 .flops/skills/{skill_slug} 与 skills/{skill_slug} 中查找 SKILL.md。"},
                     "args": {"type": "string", "description": "可选。传入技能的参数/用户原话片段，将出现在注入正文前的「本技能调用参数」段。"},
                 },
                 "required": ["skill_slug"],
@@ -4203,7 +4203,7 @@ def _normalize_skill_md_relative_for_slug(skill_md_relative: str, skill_slug: st
     r = str(skill_md_relative or "").strip().replace("\\", "/")
     slug = str(skill_slug or "").strip()
     if not r and slug:
-        return f"skills/{slug}/SKILL.md"
+        return f".flops/skills/{slug}/SKILL.md"
     if r.endswith("/"):
         r = r.rstrip("/")
     if r.lower().endswith("skill.md"):
@@ -6080,8 +6080,8 @@ def _conversation_skill_catalog_upsert_after_install(
     if not isinstance(conv, dict):
         return
     rel = str(extract_to_relative or "").strip().replace("\\", "/").strip("/")
-    if not rel.startswith("skills/"):
-        rel = f"skills/{skill_slug}"
+    if not _flops_skills_install_relative_path_ok(rel):
+        rel = _flops_default_skill_install_relative(skill_slug)
     md_rel = f"{rel}/SKILL.md"
     cat = conv.get("skill_catalog")
     if not isinstance(cat, list):
@@ -6142,16 +6142,23 @@ def _conversation_apply_invoke_skill(
 
 
 def _flops_skills_install_relative_path_ok(rel: str) -> bool:
-    """安装目标必须落在 workspace 的 skills/ 树下（专用技能目录）。"""
+    """安装目标须落在 workspace 的 .flops/skills/ 或兼容路径 skills/ 下。"""
     norm = rel.replace("\\", "/").strip("/")
     if not norm:
         return False
     parts = norm.split("/")
-    if parts[0] != "skills":
-        return False
     if ".." in parts:
         return False
-    return True
+    if parts[0] == "skills":
+        return True
+    if len(parts) >= 2 and parts[0] == ".flops" and parts[1] == "skills":
+        return True
+    return False
+
+
+def _flops_default_skill_install_relative(slug: str) -> str:
+    s = str(slug or "").strip()
+    return f".flops/skills/{s}" if s else ".flops/skills"
 
 
 async def _flops_prepare_local_install_skill(*, user_id: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
@@ -6185,10 +6192,10 @@ async def _flops_prepare_local_install_skill(*, user_id: str, arguments: Dict[st
         if not _flops_skills_install_relative_path_ok(extract_rel):
             return {
                 "success": False,
-                "error": "skills_relative_path must start with skills/ (e.g. skills/my-skill) and must not contain '..'.",
+                "error": "skills_relative_path must be under .flops/skills/ or skills/ (e.g. .flops/skills/my-skill) and must not contain '..'.",
             }
     else:
-        extract_rel = f"skills/{slug}"
+        extract_rel = _flops_default_skill_install_relative(slug)
 
     site = str(arguments.get("clawhub_site") or flops_clawhub_client.DEFAULT_CLAWHUB_SITE).strip()
     if not site:

@@ -72,9 +72,15 @@ function truncateMessagesAfterLastUser(messages) {
   return messages.slice(0, lastUserIdx + 1);
 }
 
-/** messagesEndRef 的父节点即 `.chat-messages` 滚动容器 */
+/** 与 FlopsDesktop `.chat-area-scroll` 一致：滚动容器为 `.chat-messages`（消息在 `.chat-messages-inner` 内） */
+function getChatMessagesScrollEl(messagesEndRef) {
+  const el = messagesEndRef.current;
+  if (!el) return null;
+  return el.closest('.chat-messages');
+}
+
 function scrollThreadIfNearBottom(messagesEndRef, behavior) {
-  const list = messagesEndRef.current?.parentElement;
+  const list = getChatMessagesScrollEl(messagesEndRef);
   if (!list) return;
   const threshold = 100;
   const isNearBottom = list.scrollHeight - list.scrollTop - list.clientHeight < threshold;
@@ -83,7 +89,7 @@ function scrollThreadIfNearBottom(messagesEndRef, behavior) {
 
 /** 将 `[data-flops-context-compress-anchor]` 滚到对话区垂直方向大致居中 */
 function scrollChatToContextCompressCentered(messagesEndRef) {
-  const container = messagesEndRef.current?.parentElement;
+  const container = getChatMessagesScrollEl(messagesEndRef);
   if (!container) return;
   const anchor = container.querySelector("[data-flops-context-compress-anchor]");
   if (!anchor) return;
@@ -880,7 +886,7 @@ export default function Chat({ routeConversationId }) {
    * 流式进行中：在同一 layout 阶段用已提交的 DOM 做 near-bottom + smooth，避免块内抢跑导致 scrollHeight 过时。
    */
   useLayoutEffect(() => {
-    const list = messagesEndRef.current?.parentElement;
+    const list = getChatMessagesScrollEl(messagesEndRef);
     if (!list) return;
     // 恢复流刷新后 scrollTop 常为 0，near-bottom 不成立，需与加载完成一样瞬贴底。
     if (
@@ -1901,6 +1907,7 @@ export default function Chat({ routeConversationId }) {
           </div>
         </div>
         <div className="chat-messages">
+          <div className="chat-messages-inner">
           <ChatMessagesThread
             messagesEndRef={messagesEndRef}
             conversationFetchLoading={conversationFetchLoading}
@@ -1926,6 +1933,7 @@ export default function Chat({ routeConversationId }) {
             toolCardViewMode={toolCardViewMode}
             setToolCardMode={setToolCardMode}
           />
+          </div>
         </div>
         <div className="chat-composer-wrap">
           <div className="chat-input-container">
