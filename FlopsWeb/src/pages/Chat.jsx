@@ -162,6 +162,30 @@ export default function Chat({ routeConversationId }) {
     });
   }, []);
 
+  /** SSE history_revision：服务端修订了持久化消息（流式中未单独推送），与 GET /conversations/:id 对齐 */
+  const refetchConversationCanonical = useCallback(
+    async (cid) => {
+      const rid = String(cid || '').trim();
+      if (!rid || !token || conversationIdRef.current !== rid) return;
+      try {
+        const reloadResponse = await fetch(`${API_BASE}/conversations/${rid}`, {
+          headers: getAuthHeaders(),
+        });
+        if (!reloadResponse.ok || conversationIdRef.current !== rid) return;
+        const updatedConv = await reloadResponse.json();
+        setConversation(updatedConv);
+        let lm = rawMessagesToLocal(updatedConv.messages || []);
+        if (updatedConv.active_chat_v2_run_id) {
+          lm = truncateMessagesAfterLastUser(lm);
+        }
+        setMessages(lm);
+      } catch {
+        /* refetch 失败不阻断流式 */
+      }
+    },
+    [token, getAuthHeaders],
+  );
+
   useEffect(() => {
     if (!token) {
       navigate('/login');
@@ -703,6 +727,8 @@ export default function Chat({ routeConversationId }) {
                 }
                 if (isRestoreActive()) setThinkingStatus('tool_result');
                 syncBlocks();
+              } else if (data.type === 'history_revision') {
+                void refetchConversationCanonical(data.conversation_id);
               } else if (data.type === 'step_complete') {
                 if (isRestoreActive()) flushSync(() => setThinkingStatus('thinking'));
                 isNewStep = true;
@@ -847,7 +873,7 @@ export default function Chat({ routeConversationId }) {
       setCurrentAssistantBlocks([]);
       setThinkingStatus('');
     };
-  }, [conversationId, conversation?.active_chat_v2_run_id, token, getAuthHeaders]);
+  }, [conversationId, conversation?.active_chat_v2_run_id, token, getAuthHeaders, refetchConversationCanonical]);
 
   /**
    * 切会话 / 拉完列表 / 流式结束：绘制前瞬贴底，避免闪动。
@@ -1237,6 +1263,8 @@ export default function Chat({ routeConversationId }) {
                 }
                 if (streamAlive()) setThinkingStatus('tool_result');
                 syncBlocks();
+              } else if (data.type === 'history_revision') {
+                void refetchConversationCanonical(data.conversation_id);
               } else if (data.type === 'step_complete') {
                 if (streamAlive()) flushSync(() => setThinkingStatus('thinking'));
                 isNewStep = true;
@@ -1587,6 +1615,8 @@ export default function Chat({ routeConversationId }) {
                     }
                     if (streamAlive()) setThinkingStatus('tool_result');
                     syncBlocks();
+                  } else if (data.type === 'history_revision') {
+                    void refetchConversationCanonical(data.conversation_id);
                   } else if (data.type === 'step_complete') {
                     if (streamAlive()) flushSync(() => setThinkingStatus('thinking'));
                     isNewStep = true;

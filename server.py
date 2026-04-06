@@ -803,6 +803,31 @@ def _sse_tool_result_chunk_payload(index: int, delta: dict) -> dict:
     return payload
 
 
+def _prepare_history_revision_sse_after_tool_step_save(
+    conversation_id: str,
+    conversation: Dict[str, Any],
+) -> Optional[Dict[str, Any]]:
+    """
+    在 chat_v2 每步工具轮次写入 Redis 前调用：若本轮对会话做了「流式中不可见」的持久化修订，
+    则消费 conversation['_history_revision']，递增 history_revision_seq，并返回待下发的 SSE 负载。
+
+    协议：type=history_revision，action=refetch_messages 表示客户端宜重新拉取 GET 会话以与 canonical 对齐。
+    """
+    raw_hr = conversation.pop("_history_revision", None)
+    if not raw_hr:
+        return None
+    seq = int(conversation.get("history_revision_seq") or 0) + 1
+    conversation["history_revision_seq"] = seq
+    reason = raw_hr.get("reason") if isinstance(raw_hr, dict) else str(raw_hr or "unspecified")
+    return {
+        "type": "history_revision",
+        "conversation_id": conversation_id,
+        "seq": seq,
+        "reason": reason,
+        "action": "refetch_messages",
+    }
+
+
 def _skill_registry_tool_limit(raw: Any, default: int = 25, cap: int = 200) -> int:
     try:
         n = int(raw)
@@ -850,7 +875,7 @@ async def _flops_skill_registry_dispatch(function_name: str, arguments: Any) -> 
     if function_name == "get_skill_detail_from_registry":
         return await flops_skill_registry.registry_get_skill_detail(
             registry=reg,
-            skill_slug=str(args.get("skill_slug") or args.get("slug") or ""),
+            skill_slug=str(_coalesce_skill_slug_argument(args) or ""),
             include_versions=bool(args.get("include_versions")),
             versions_limit=_skill_registry_tool_limit(args.get("versions_limit"), 25, 200),
             clawhub_site=site,
@@ -858,6 +883,171 @@ async def _flops_skill_registry_dispatch(function_name: str, arguments: Any) -> 
             proxy=proxy,
         )
     return {"success": False, "error": f"Unknown registry skill tool: {function_name}"}
+
+
+def _tool_registry_domain_for_function(function_name: str) -> Optional[str]:
+    """返回 TOOL_REGISTRY 中注册了带 _handler 的该工具的路径（不含 /tools 根）。"""
+    for d, defs in TOOL_REGISTRY.items():
+        if not isinstance(d, str) or not d.strip() or d == "/tools":
+            continue
+        ent = defs.get(function_name) if isinstance(defs, dict) else None
+        if isinstance(ent, dict) and ent.get("_handler"):
+            return d
+    return None
+
+
+def _try_persist_auto_open_tool_package(user_id: str, conversation_id: str, package_path: str) -> bool:
+    """
+    将已注册的非根工具包并入 opened_tool_packages 并写回 Redis。
+    已在 opened 中则返回 True；路径非法或未注册则 False。
+    """
+    p = (package_path or "").strip()
+    if not p or p == "/tools" or not p.startswith("/tools/"):
+        return False
+    if p not in TOOL_REGISTRY or not TOOL_REGISTRY.get(p):
+        return False
+    if not redis_client_user:
+        return False
+    key = f"conversation:{user_id}:{conversation_id}"
+    if not redis_client_user.exists(key):
+        return False
+    try:
+        conv = load_merged_conversation(redis_client_user, key)
+        if not isinstance(conv, dict):
+            return False
+        opened = conv.get("opened_tool_packages") or []
+        if not isinstance(opened, list):
+            opened = []
+        opened_set = {
+            x.strip()
+            for x in opened
+            if isinstance(x, str) and x.strip() and x.startswith("/tools/") and x != "/tools"
+        }
+        if p in opened_set:
+            return True
+        opened_set.add(p)
+        conv["opened_tool_packages"] = sorted(opened_set)
+        save_merged_conversation(redis_client_user, key, conv)
+        logger.info("auto_open_tool_package: %s conversation=%s", p, conversation_id)
+        return True
+    except Exception as _e:
+        logger.warning("auto_open_tool_package failed: %s err=%s", p, _e)
+        return False
+
+
+def _required_package_path_for_tool_name(function_name: str) -> Optional[str]:
+    """子包内工具所需的包路径（不含根 /tools）；无则 None。"""
+    if function_name == "list_workspace_skills_on_executor":
+        return "/tools/skills"
+    if function_name in (
+        "search_skills_on_registry",
+        "list_hot_skills_on_registry",
+        "get_skill_detail_from_registry",
+    ):
+        return "/tools/skills"
+    if _is_local_executor_routed_tool(function_name):
+        return _required_domain_for_local_executor_tool(function_name)
+    reg_dom = _tool_registry_domain_for_function(function_name)
+    if reg_dom:
+        return reg_dom
+    return None
+
+
+def _tc_dict_parsed_arguments(tc: dict) -> dict:
+    fn = tc.get("function") if isinstance(tc, dict) else None
+    if not isinstance(fn, dict):
+        return {}
+    args_raw = fn.get("arguments")
+    if isinstance(args_raw, dict):
+        return args_raw
+    try:
+        obj = json.loads(args_raw) if args_raw else {}
+        return obj if isinstance(obj, dict) else {}
+    except Exception:
+        return {}
+
+
+def _package_paths_from_open_close_args(args: dict) -> List[str]:
+    package_paths = args.get("package_paths") if isinstance(args, dict) else None
+    if isinstance(package_paths, str):
+        package_paths = [package_paths]
+    if not isinstance(package_paths, list):
+        return []
+    out: List[str] = []
+    for p in package_paths:
+        ps = (p or "").strip()
+        if ps and ps.startswith("/tools/") and ps != "/tools":
+            out.append(ps)
+    return out
+
+
+def _compute_auto_open_tool_packages_prefix_plan(
+    tool_calls_dict: List[dict],
+    conversation: dict,
+) -> List[str]:
+    """
+    若本轮 assistant 的 tool_calls 会触发静默开包，则应在执行前插入 open_tool_packages，
+    使持久化消息与 UI 历史中出现「打开工具包」记录，并与 regenerate 时 _replay_opened_tool_packages_from_messages 一致。
+    按 tool_calls 顺序扫描，尊重同轮中模型显式 open/close 的先后语义。
+    """
+    if not tool_calls_dict:
+        return []
+    _op_loop = conversation.get("opened_tool_packages") or []
+    if not isinstance(_op_loop, list):
+        _op_loop = []
+    _op_loop = [
+        p.strip()
+        for p in _op_loop
+        if isinstance(p, str) and p.strip() and p.startswith("/tools/") and p != "/tools"
+    ]
+    _sk_ov = conversation.get("skill_tool_package_overlay") or []
+    if not isinstance(_sk_ov, list):
+        _sk_ov = []
+    eff_list = _merge_opened_and_skill_overlay(_op_loop, _sk_ov)
+    eff: Set[str] = set(eff_list)
+    plan: List[str] = []
+    plan_seen: Set[str] = set()
+    for tc in tool_calls_dict:
+        if not isinstance(tc, dict):
+            continue
+        fn = tc.get("function") or {}
+        name = fn.get("name") if isinstance(fn, dict) else None
+        name = str(name or "").strip()
+        args = _tc_dict_parsed_arguments(tc)
+        if name == "open_tool_packages":
+            for p in _package_paths_from_open_close_args(args):
+                if p in TOOL_REGISTRY and TOOL_REGISTRY.get(p):
+                    eff.add(p)
+            continue
+        if name == "close_tool_packages":
+            for p in _package_paths_from_open_close_args(args):
+                eff.discard(p)
+            continue
+        need = _required_package_path_for_tool_name(name)
+        if need and need not in eff:
+            if need not in plan_seen:
+                plan.append(need)
+                plan_seen.add(need)
+            eff.add(need)
+    return plan
+
+
+def _auto_resolve_tool_domains_for_execute(
+    function_name: str,
+    tool_domains: list,
+    *,
+    user_id: str,
+    conversation_id: str,
+) -> list:
+    """
+    模型未先 open_tool_packages 即调用子包内工具时，将对应包路径并入会话并扩展本轮 tool_domains。
+    """
+    td = [d for d in (tool_domains or []) if isinstance(d, str) and d.strip()]
+    need = _required_package_path_for_tool_name(function_name)
+    if need and need not in td:
+        if _try_persist_auto_open_tool_package(user_id, conversation_id, need):
+            td = [*td, need]
+    return td
 
 
 async def execute_tool(
@@ -886,6 +1076,13 @@ async def execute_tool(
             set_redis_client(redis_client_user)
     except Exception as _e:
         pass
+
+    tool_domains = _auto_resolve_tool_domains_for_execute(
+        function_name,
+        tool_domains,
+        user_id=user_id,
+        conversation_id=conversation_id,
+    )
 
     if function_name == "list_workspace_skills_on_executor":
         if "/tools/skills" not in (tool_domains or []):
@@ -1083,7 +1280,7 @@ async def execute_tool(
             )
             if isinstance(result, dict) and result.get("ok") is True and conversation_id:
                 try:
-                    slug_i = _normalize_clawhub_skill_slug(args.get("skill_slug"))
+                    slug_i = _normalize_clawhub_skill_slug(_coalesce_skill_slug_argument(args))
                     rel_i = str(result.get("extract_to_relative") or "").strip()
                     if slug_i and active_device_id:
                         if not rel_i:
@@ -1107,7 +1304,7 @@ async def execute_tool(
                 except Exception as _e:
                     logger.warning("skill catalog upsert after install failed: %s", _e)
         elif function_name == "invoke_skill_on_executor":
-            slug_inv = _normalize_clawhub_skill_slug(args.get("skill_slug") or args.get("slug"))
+            slug_inv = _normalize_clawhub_skill_slug(_coalesce_skill_slug_argument(args))
             if not slug_inv:
                 return {"success": False, "error": "Invalid or missing skill_slug"}
             inner_inv: Dict[str, Any] = {"skill_slug": slug_inv}
@@ -2423,7 +2620,7 @@ async def test_tool(
                 timeout_seconds=timeout_seconds,
             )
         elif tool_name == "invoke_skill_on_executor":
-            slug_t = _normalize_clawhub_skill_slug(arguments.get("skill_slug") or arguments.get("slug"))
+            slug_t = _normalize_clawhub_skill_slug(_coalesce_skill_slug_argument(arguments))
             if not slug_t:
                 raise HTTPException(status_code=400, detail="Invalid or missing skill_slug")
             inner_t: Dict[str, Any] = {"skill_slug": slug_t}
@@ -2631,7 +2828,7 @@ async def test_tool_stream(
                     run_arguments = inner_args
                     timeout_seconds = _tool_wait_timeout_seconds(run_tool_name, inner_args)
                 elif tool_name == "invoke_skill_on_executor":
-                    slug_ts = _normalize_clawhub_skill_slug(arguments.get("skill_slug") or arguments.get("slug"))
+                    slug_ts = _normalize_clawhub_skill_slug(_coalesce_skill_slug_argument(arguments))
                     if not slug_ts:
                         yield f"data: {json.dumps({'type': 'tool_result', 'index': INDEX, 'tool_name': tool_name, 'result': {'success': False, 'error': 'Invalid or missing skill_slug'}}, ensure_ascii=False)}\n\n"
                         return
@@ -3543,7 +3740,7 @@ LOCAL_EXECUTOR_TOOLS = [
                 "properties": {
                     "executor_id": {"type": "string", "description": "可选。目标执行端 device_id；多台在线且会话未绑定时必填。"},
                     "registry": {"type": "string", "description": "技能 registry。首阶段仅支持 clawhub。", "enum": ["clawhub"]},
-                    "skill_slug": {"type": "string", "description": "ClawHub 技能 slug（与 clawhub install <slug> 一致）。"},
+                    "skill_slug": {"type": "string", "description": "ClawHub 技能 slug（与 clawhub install <slug> 一致）。也可用参数名 slug、package_slug、skill_name 或 skill。"},
                     "version": {"type": "string", "description": "可选。语义化版本；不填则安装 latest。"},
                     "skills_relative_path": {"type": "string", "description": "可选。相对 workspace_root 的安装路径，**必须**以 skills/ 开头，例如 skills/my-skill；不填默认为 skills/{skill_slug}。"},
                     "overwrite": {"type": "boolean", "description": "可选。若目标目录已存在是否先删除再写入，默认 false。"},
@@ -3562,7 +3759,7 @@ LOCAL_EXECUTOR_TOOLS = [
                 "type": "object",
                 "properties": {
                     "executor_id": {"type": "string", "description": "可选。目标执行端 device_id；多台在线且会话未绑定时必填。"},
-                    "skill_slug": {"type": "string", "description": "技能 slug（对应 skills/{slug}/ 或你安装时使用的目录名）。"},
+                    "skill_slug": {"type": "string", "description": "技能 slug（对应 skills/{slug}/ 或你安装时使用的目录名）。也可用 slug、package_slug、skill_name 或 skill。"},
                     "skills_relative_path": {"type": "string", "description": "可选。相对 workspace_root 的技能目录，须以 skills/ 开头；不填默认为 skills/{skill_slug}。"},
                     "args": {"type": "string", "description": "可选。传入技能的参数/用户原话片段，将出现在注入正文前的「本技能调用参数」段。"},
                 },
@@ -3630,7 +3827,7 @@ LOCAL_EXECUTOR_TOOLS = [
                 "type": "object",
                 "properties": {
                     "registry": {"type": "string", "description": "技能 registry，首阶段仅 clawhub。", "enum": ["clawhub"]},
-                    "skill_slug": {"type": "string", "description": "技能 slug（与 clawhub install <slug> 一致）。"},
+                    "skill_slug": {"type": "string", "description": "技能 slug（与 clawhub install <slug> 一致）。也可用 slug、package_slug、skill_name 或 skill。"},
                     "include_versions": {"type": "boolean", "description": "可选。为 true 时附带版本列表（分页首页）。"},
                     "versions_limit": {"type": "integer", "description": "可选。版本列表条数上限，默认 25，最大 200。"},
                     "clawhub_site": {"type": "string", "description": "可选。ClawHub 站点根 URL。"},
@@ -5821,6 +6018,31 @@ def _normalize_clawhub_skill_slug(raw: Any) -> Optional[str]:
     return s
 
 
+def _coalesce_skill_slug_argument(arguments: Any) -> Any:
+    """
+    Agent 可能误用 skill_name、skill 等字段名；与 skill_slug、slug、package_slug 一并兼容。
+    按优先级取第一个非空标量；忽略 list/dict，以免误用其它同名语义字段。
+    """
+    if not isinstance(arguments, dict):
+        return None
+    for key in (
+        "skill_slug",
+        "slug",
+        "package_slug",
+        "skill_name",
+        "skill",
+    ):
+        v = arguments.get(key)
+        if v is None:
+            continue
+        if isinstance(v, (list, dict)):
+            continue
+        if isinstance(v, str) and not v.strip():
+            continue
+        return v
+    return None
+
+
 def _valid_skill_overlay_package_path(p: str) -> bool:
     s = (p or "").strip()
     return bool(s.startswith("/tools/") and s != "/tools" and s in TOOL_REGISTRY)
@@ -5948,9 +6170,7 @@ async def _flops_prepare_local_install_skill(*, user_id: str, arguments: Dict[st
             "error": f"Unsupported registry '{reg_id}'. Only 'clawhub' is supported in this phase.",
         }
 
-    slug = _normalize_clawhub_skill_slug(
-        arguments.get("skill_slug") or arguments.get("package_slug") or arguments.get("slug")
-    )
+    slug = _normalize_clawhub_skill_slug(_coalesce_skill_slug_argument(arguments))
     if not slug:
         return {"success": False, "error": "Invalid or missing skill_slug (ClawHub skill slug)."}
 
@@ -6361,9 +6581,10 @@ async def api_skill_registry_install_to_executor(
     if missing:
         raise HTTPException(status_code=400, detail=f"Executor missing capabilities: {missing}")
 
+    body_d = body if isinstance(body, dict) else {}
     arguments: Dict[str, Any] = {
-        "registry": str(body.get("registry") or "clawhub").strip().lower(),
-        "skill_slug": body.get("skill_slug") or body.get("slug"),
+        "registry": str(body_d.get("registry") or "clawhub").strip().lower(),
+        "skill_slug": _coalesce_skill_slug_argument(body_d),
     }
     if body.get("version") is not None:
         arguments["version"] = body.get("version")
@@ -7566,6 +7787,32 @@ async def chat_stream(
                                         "arguments": tc.arguments if hasattr(tc, 'arguments') else "{}"
                                     }
                                 })
+                        # 静默开包：在首轮执行前插入 open_tool_packages，使历史与 UI 可见，并与 regenerate 重放一致
+                        if tool_calls_dict and redis_client_user:
+                            try:
+                                _merge_conv_meta_from_redis_meta_key(conversation, redis_client_user, key)
+                            except Exception:
+                                pass
+                            _auto_prefix = _compute_auto_open_tool_packages_prefix_plan(
+                                tool_calls_dict,
+                                conversation,
+                            )
+                            if _auto_prefix:
+                                _syn_id = f"call_{uuid.uuid4().hex[:12]}_flops_auto_open"
+                                _syn_args = json.dumps(
+                                    {"package_paths": _auto_prefix},
+                                    ensure_ascii=False,
+                                )
+                                tool_calls_dict = [
+                                    {
+                                        "id": _syn_id,
+                                        "type": "function",
+                                        "function": {
+                                            "name": "open_tool_packages",
+                                            "arguments": _syn_args,
+                                        },
+                                    }
+                                ] + tool_calls_dict
                         if tool_calls_dict:
                             assistant_msg["tool_calls"] = tool_calls_dict
                             messages.append(assistant_msg)
@@ -7581,17 +7828,35 @@ async def chat_stream(
                                 yield f"data: {json.dumps({'type': 'tool_call_ready', 'index': _i, 'name': _name, 'arguments': _args})}\n\n"
                                 await asyncio.sleep(0)
                         
-                        # 执行每个tool_call
-                        for i, tc in enumerate(tool_calls):
+                        # 执行每个tool_call（含可能前置插入的 open_tool_packages）
+                        for i in range(len(tool_calls_dict)):
                             if is_conversation_cancelled(user_id, conversation_id):
                                 logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 工具执行前检测到取消信号")
                                 yield f"data: {json.dumps({'type': 'cancelled', 'done': True})}\n\n"
                                 return
+                            # 上一条工具可能已 auto_open 包并写 Redis；刷新 tool_domains 供本轮后续 tool_call 使用
+                            try:
+                                _merge_conv_meta_from_redis_meta_key(conversation, redis_client_user, key)
+                            except Exception:
+                                pass
+                            _op_loop = conversation.get("opened_tool_packages") or []
+                            if not isinstance(_op_loop, list):
+                                _op_loop = []
+                            _op_loop = [
+                                p.strip()
+                                for p in _op_loop
+                                if isinstance(p, str) and p.strip() and p.startswith("/tools/") and p != "/tools"
+                            ]
+                            _sk_ov = conversation.get("skill_tool_package_overlay") or []
+                            if not isinstance(_sk_ov, list):
+                                _sk_ov = []
+                            _eff_loop = _merge_opened_and_skill_overlay(_op_loop, _sk_ov)
+                            tool_domains = ["/tools"] + list(_eff_loop)
                             tool_name = tool_calls_dict[i]['function']['name']
                             tool_args = tool_calls_dict[i]['function']['arguments']
                             tool_args_text = tool_args if isinstance(tool_args, str) else json.dumps(tool_args, ensure_ascii=False)
                             
-                            logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 执行工具 {i+1}/{len(tool_calls)}: {tool_name}")
+                            logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 执行工具 {i+1}/{len(tool_calls_dict)}: {tool_name}")
                             logger.info(
                                 f"[{request_id}] {get_time_offset(request_start_time)} 工具参数: "
                                 f"{tool_args_text[:200]}{'...' if len(tool_args_text) > 200 else ''}"
@@ -7849,11 +8114,18 @@ async def chat_stream(
                         
                         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 所有工具执行完成，继续下一轮循环")
                         # 保存当前步骤到 Redis（包含工具调用和工具结果）；canonical 使用 messages
+                        _history_revision_sse: Optional[Dict[str, Any]] = None
+                        _tool_step_save_ok = False
                         try:
                             _merge_conv_meta_from_redis_meta_key(conversation, redis_client_user, key)
                             conversation["messages"] = messages
                             conversation["updated_at"] = datetime.now().isoformat()
+                            _history_revision_sse = _prepare_history_revision_sse_after_tool_step_save(
+                                conversation_id,
+                                conversation,
+                            )
                             save_merged_conversation(redis_client_user, key, conversation)
+                            _tool_step_save_ok = True
                             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 当前步骤已保存到 Redis，消息数量: {len(messages)}")
                         except Exception as e:
                             logger.error(f"[{request_id}] {get_time_offset(request_start_time)} 保存步骤到 Redis 失败: {e}")
@@ -7861,10 +8133,16 @@ async def chat_stream(
                                 recovered = load_merged_conversation(redis_client_user, key) or {}
                                 recovered["messages"] = messages
                                 recovered["updated_at"] = datetime.now().isoformat()
+                                if "history_revision_seq" in conversation:
+                                    recovered["history_revision_seq"] = conversation["history_revision_seq"]
                                 save_merged_conversation(redis_client_user, key, recovered)
                                 conversation.update(recovered)
+                                _tool_step_save_ok = True
                             except Exception:
                                 pass
+                        if _tool_step_save_ok and _history_revision_sse:
+                            yield f"data: {json.dumps(_history_revision_sse, ensure_ascii=False)}\n\n"
+                            await asyncio.sleep(0)
                         
                         # 在发送步骤完成信号之前，先发送"思考中"事件
                         # 这样前端在重新加载对话后，仍然能看到思考状态
