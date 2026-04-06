@@ -261,7 +261,7 @@ export default function SettingsSkillsSection({ getAuthHeaders }) {
       if (!r.ok) {
         throw new Error(data?.detail || data?.error || `HTTP ${r.status}`);
       }
-      setInstallMsg({ ok: true, text: '安装已提交，执行端将下载并解压到 skills/ 目录。' });
+      setInstallMsg({ ok: true, text: '安装已提交，执行端将下载并解压到 .flops/skills/（默认；仍兼容 skills/）。' });
       void loadDevices();
     } catch (e) {
       setInstallMsg({ ok: false, text: e?.message || String(e) });
@@ -309,7 +309,7 @@ export default function SettingsSkillsSection({ getAuthHeaders }) {
         <div className="skills-hub-hero-text">
           <h2 className="skills-hub-title">技能目录</h2>
           <p className="skills-hub-lead">
-            从 ClawHub 发现技能、语义搜索，并在已连接的电脑上安装到工作区 <code>skills/</code>。对话里激活技能仍须在聊天中打开「Skills」工具包后操作。
+            从 ClawHub 发现技能、语义搜索，并在已连接的电脑上安装到工作区 <code>.flops/skills/</code>（默认；仍兼容 <code>skills/</code>）。对话里激活技能仍须在聊天中打开「Skills」工具包后操作。
           </p>
         </div>
       </header>
@@ -419,7 +419,7 @@ export default function SettingsSkillsSection({ getAuthHeaders }) {
           {mainTab === 'installed' ? (
             <>
               <p className="skills-hub-section-desc">
-                数据来自各执行端上报的 workspace_skills（本机扫描 <code>skills/</code>）；离线设备显示为上次同步。
+                数据来自各执行端上报的 workspace_skills（本机扫描 <code>.flops/skills/</code> 与 <code>skills/</code>）；离线设备显示为上次同步。
               </p>
               {installedEntries.length === 0 ? (
                 <div className="skills-hub-empty skills-hub-empty--soft">

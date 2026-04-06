@@ -134,10 +134,9 @@ a.admin-button {
   overflow-x: auto;
   overflow-y: auto;
   padding: var(--space-content);
-  display: flex;
-  flex-direction: column;
-  /* 与 FlopsDesktop .chat-area-scroll 对齐：消息间距更紧凑 */
-  gap: 10px;
+  display: block;
+  /* 与 FlopsDesktop .chat-area 一致：正文列最大宽度 */
+  --chat-content-max-width: 768px;
   will-change: scroll-position;
   contain: layout style paint;
   /* 禁止 CSS smooth + 浏览器 scroll anchoring 在内容增高时微调 scroll，减少贴底时的闪动 */
@@ -147,6 +146,20 @@ a.admin-button {
   /* 全站 :root 的 antialiased 会让笔画偏细；聊天区用浏览器默认更接近 Electron/Desktop */
   -webkit-font-smoothing: auto;
   -moz-osx-font-smoothing: auto;
+}
+
+/* 与 FlopsDesktop .chat-area-scroll-inner：限宽居中；外层 .chat-messages 全宽负责滚动条贴右 */
+.chat-messages-inner {
+  max-width: var(--chat-content-max-width);
+  width: 100%;
+  margin-left: auto;
+  margin-right: auto;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  align-items: stretch;
+  min-width: 0;
 }
 
 /* 主滚动区暗色字阶/气泡（FlopsWeb Chat）；供 flops-chat-ui 内暗色规则与气泡变量继承 */
