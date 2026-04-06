@@ -216,10 +216,10 @@ function ChatMessagesThreadInner({
                       <>
                         <div className="tool-cards-wrap">
                           {msg.blocks.map((block, blockIdx) => {
+                            /* 复制/重新生成：每条已落库的助手气泡都应可用（与 Desktop/Mobile 一致）；
+                             * 用量/「已压缩」仍仅挂在最后一条助手消息上。 */
                             const regenOpts =
-                              block.type === 'text' &&
-                              blockIdx === lastTextBlockIdx &&
-                              isLastAssistantInThread
+                              block.type === 'text' && blockIdx === lastTextBlockIdx
                                 ? {
                                     onRegenerate: onRegenerateForThis,
                                     disabled: regenDisabled,
@@ -278,6 +278,40 @@ function ChatMessagesThreadInner({
                             />
                           ) : null}
                         </div>
+                        {lastTextBlockIdx < 0 &&
+                        canRegenerate &&
+                        onRegenerateForThis &&
+                        !(
+                          showTokenUsageInChat &&
+                          isLastAssistantInThread &&
+                          (segmentTiny || compressUsagePart)
+                        ) ? (
+                          <div className="markdown-content-toolbar markdown-content-toolbar-end">
+                            <button
+                              type="button"
+                              className="markdown-regenerate-btn"
+                              onClick={onRegenerateForThis}
+                              disabled={regenDisabled}
+                              title="重新回答"
+                              aria-label="重新回答"
+                            >
+                              <svg
+                                width="16"
+                                height="16"
+                                viewBox="0 0 24 24"
+                                fill="none"
+                                stroke="currentColor"
+                                strokeWidth="2"
+                                strokeLinecap="round"
+                                strokeLinejoin="round"
+                                aria-hidden="true"
+                              >
+                                <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+                                <path d="M3 3v5h5" />
+                              </svg>
+                            </button>
+                          </div>
+                        ) : null}
                         {showTokenUsageInChat &&
                         isLastAssistantInThread &&
                         (segmentTiny || compressUsagePart) &&
@@ -285,6 +319,9 @@ function ChatMessagesThreadInner({
                           <div className="assistant-text-block assistant-usage-toolbar-only">
                             <MarkdownContent
                               text=""
+                              showRegenerateButton={canRegenerate}
+                              onRegenerate={onRegenerateForThis}
+                              regenerateDisabled={regenDisabled}
                               usageHint={segmentTiny || undefined}
                               usageHoverTitle={segmentUsageHoverBase || undefined}
                               compressHint={compressUsagePart || undefined}
@@ -309,8 +346,8 @@ function ChatMessagesThreadInner({
                         <div className="assistant-text-block">
                           <MarkdownContent
                             text={msg.content || ''}
-                            showCopyButton={isLastAssistantInThread}
-                            showRegenerateButton={canRegenerate && isLastAssistantInThread}
+                            showCopyButton
+                            showRegenerateButton={canRegenerate}
                             onRegenerate={onRegenerateForThis}
                             regenerateDisabled={regenDisabled}
                             usageHint={isLastAssistantInThread ? segmentTiny || undefined : undefined}
