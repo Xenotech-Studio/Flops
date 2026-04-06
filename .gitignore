@@ -187,3 +187,4 @@ nginx.conf
 start.sh
 
 *yarn.lock
+.flops
