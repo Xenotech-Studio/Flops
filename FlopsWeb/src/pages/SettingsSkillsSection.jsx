@@ -29,12 +29,12 @@ const SORT_OPTIONS = [
 
 function pickSlugFromHotItem(item) {
   if (!item || typeof item !== 'object') return '';
-  return String(item.slug || '').trim();
+  return String(item.slug || item.skill_slug || item.skillSlug || '').trim();
 }
 
 function pickSlugFromSearchEntry(entry) {
   if (!entry || typeof entry !== 'object') return '';
-  return String(entry.slug || '').trim();
+  return String(entry.slug || entry.skill_slug || entry.skillSlug || '').trim();
 }
 
 /** @param {unknown} raw */
