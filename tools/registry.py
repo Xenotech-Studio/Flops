@@ -43,7 +43,7 @@ DOMAIN_INFO = {
     },
     "/tools/skills": {
         "name": "Skills 工具包",
-        "description": "围绕执行端 workspace 下 .flops/skills/（新默认，兼容 skills/）中的可复用规程（SKILL.md 等）：从 registry（首阶段 ClawHub）拉取并安装到用户设备工作区；服务端直连 registry 的语义搜索、热榜浏览、详情查询（不依赖执行端在线）；将已安装规程载入当前对话（含可选的额外工具包合并）；向服务端查询已上报的技能目录（Redis）。安装与载入需已连接且具备相应能力的执行端。",
+        "description": "围绕执行端 workspace 下 .flops/skills/（新默认，兼容 skills/）中的可复用规程（SKILL.md 等）：从 ClawHub 或公开 GitHub 安装（服务端拉 zip、COS 缓存后由执行端下载）；服务端直连 registry 的语义搜索、热榜、详情（不依赖执行端在线）；将已安装规程载入当前对话；查询已上报技能目录（Redis）。安装与载入需已连接且具备相应能力的执行端。",
     },
     "/tools/on_executor/basic": {
         "name": "执行端基础工具包",
@@ -79,7 +79,7 @@ PACKAGE_SYSTEM_PROMPTS = {
 - stop_doc_recording：**按停止键**。传入 start_doc_recording 返回的 doc_id，刚才「录」下的内容会保存。调用后你再说的话才恢复为普通聊天；对用户说「已保存」「需要修改吗」请放在调用 stop_doc_recording **之后**。
 - 正确顺序：start_doc_recording → **直接输出整篇文档的 Markdown** → stop_doc_recording → 再对用户总结或询问。""",
     "/tools/skills": """## Skills 工具包（已打开）
-- install_skill_on_executor：从 registry（首阶段 ClawHub）**安装技能**到执行端 workspace 的 **.flops/skills/** 目录树（兼容旧 **skills/**；服务端代拉 zip → 上传 COS 并缓存 URL → 执行端从 COS 下载并解压；非泛化「任意 URL 包」）。须具备 executor.skills.install。多机在线且未设置当前对话默认执行端时须传 executor_id，或先调用根工具包中的 select_default_executor_for_current_session。
+- install_skill_on_executor：**安装技能**到执行端 **.flops/skills/**（兼容 **skills/**）。**ClawHub** 与 **公开 GitHub**（**github_url**，仅 github.com）同源链路：服务端拉 zip → **COS 缓存** + Redis 记录 URL → 执行端从 **COS** 下载解压（需 Redis/COS）。GitHub 归档在执行端仍剥单层根目录，根须有 **SKILL.md**。两种来源互斥。GitHub 时 **skill_slug** 可选（目录名，默认仓库名）。须具备 executor.skills.install。多机在线且未设会话默认执行端时须传 executor_id 或先 select_default_executor_for_current_session。
 - invoke_skill_on_executor：在已安装目录下读取 **SKILL.md**，解析 frontmatter 的 **flops_open_tool_packages**（须为系统已注册、且可通过 open_tool_packages 打开的 `/tools/...` 路径），将所列工具包并入本轮可用工具（overlay），并把技能正文作为会话中的一条 **user（isMeta）** 插入上下文（运行时简报中仍保留「当前激活的技能（摘要）」）。**激活不会直接跑完用户任务或给出最终结果**，只是把规程载入会话，后续轮次须按正文继续调其它工具。须具备 executor.skills.invoke。可在 SKILL.md YAML frontmatter 中写例如：`flops_open_tool_packages: ["/tools/on_executor/basic"]`。
 - list_workspace_skills_on_executor：从服务端 Redis 读取目标执行端的 **workspace_skills**（由执行端上报或 install 后写入），列出已记录的技能 slug/路径/描述；不要求该端当前在线。多机在线且未设置当前对话默认执行端时须传 **executor_id**。
 - search_skills_on_registry：按任务意图在 registry **语义搜索**技能（首阶段 ClawHub），返回 slug/名称/相关度等；**纯服务端**，不需执行端在线。参数 **registry** 目前仅 `clawhub`。

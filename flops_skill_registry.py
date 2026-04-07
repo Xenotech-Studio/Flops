@@ -5,9 +5,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
-import asyncio
+import re
 from typing import Any, Dict, Optional
 
 import httpx
@@ -19,6 +20,25 @@ import flops_clawhub_skills_scrape
 REGISTRY_CLAWHUB = "clawhub"
 
 logger = logging.getLogger(__name__)
+
+
+def clawhub_api_skill_slug(skill_slug: Optional[str]) -> Optional[str]:
+    """
+    ClawHub GET /api/v1/skills/{slug} 使用「技能名」单段 slug。
+    站点列表链接为 /{owner}/{name} 时，仅末段 name 参与 API（与 owner 无关）。
+    """
+    s = str(skill_slug or "").strip()
+    if not s:
+        return None
+    if "/" in s:
+        s = s.split("/")[-1].strip()
+    if not s or len(s) > 160:
+        return None
+    if "\\" in s or "/" in s or ".." in s:
+        return None
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", s):
+        return None
+    return s
 
 
 async def _with_clawhub_client(
@@ -229,8 +249,8 @@ async def registry_get_skill_detail(
     reg = str(registry or "").strip().lower()
     if reg != REGISTRY_CLAWHUB:
         return {"success": False, "error": f"Unsupported registry '{registry}'. Supported: {REGISTRY_CLAWHUB}."}
-    slug = str(skill_slug or "").strip()
-    if not slug or "/" in slug or "\\" in slug or ".." in slug:
+    slug = clawhub_api_skill_slug(skill_slug)
+    if not slug:
         return {"success": False, "error": "Invalid or missing skill_slug"}
     site = (clawhub_site or "").strip() or flops_clawhub_client.DEFAULT_CLAWHUB_SITE
     try:

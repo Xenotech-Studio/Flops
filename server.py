@@ -1281,6 +1281,8 @@ async def execute_tool(
             if isinstance(result, dict) and result.get("ok") is True and conversation_id:
                 try:
                     slug_i = _normalize_clawhub_skill_slug(_coalesce_skill_slug_argument(args))
+                    if not slug_i:
+                        slug_i = _normalize_clawhub_skill_slug(inner_args.get("slug"))
                     rel_i = str(result.get("extract_to_relative") or "").strip()
                     if slug_i and active_device_id:
                         if not rel_i:
@@ -3734,19 +3736,21 @@ LOCAL_EXECUTOR_TOOLS = [
         "type": "function",
         "function": {
             "name": "install_skill_on_executor",
-            "description": "在指定执行端安装技能（Skill）：从 registry 拉取技能包 zip，解压并落盘到该执行端 workspace 下的 .flops/skills/ 目录树（仍兼容旧路径 skills/；专用能力，非泛化「任意 URL 包」）。首阶段仅 ClawHub；服务端代拉 zip 并上传 COS，Redis 记录 slug+版本 与缓存 URL，执行端从 COS HTTPS 地址下载并解压。默认目录 .flops/skills/{skill_slug}/。须先用 open_tool_packages 打开路径 /tools/skills 对应的工具包；多执行端在线时请传 executor_id，或先用 select_default_executor_for_current_session 指定当前对话默认端。需服务端配置腾讯云 COS 凭证（与 file_to_url 相同）。",
+            "description": "在指定执行端安装技能（Skill），解压到 workspace 下 .flops/skills/（兼容 skills/）。**二选一**：(A) **ClawHub**：registry=clawhub + skill_slug；(B) **公开 GitHub**：github_url（https://github.com/owner/repo 或 …/tree/ref）。两种路径均为：服务端拉 zip → 上传 COS、Redis 缓存 URL → 执行端从 COS HTTPS 下载并解压；需 Redis 与 COS（与 file_to_url 同凭证）。GitHub 源 zip 在执行端仍剥单层根目录并校验 SKILL.md。与 GitHub 互斥时不要传 registry/skill_slug；目录名默认取仓库名，可显式 skill_slug 自定义。须先 open_tool_packages(/tools/skills)；多机在线时传 executor_id 或先 select_default_executor_for_current_session。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "executor_id": {"type": "string", "description": "可选。目标执行端 device_id；多台在线且会话未绑定时必填。"},
-                    "registry": {"type": "string", "description": "技能 registry。首阶段仅支持 clawhub。", "enum": ["clawhub"]},
-                    "skill_slug": {"type": "string", "description": "ClawHub 技能 slug（与 clawhub install <slug> 一致）。也可用参数名 slug、package_slug、skill_name 或 skill。"},
-                    "version": {"type": "string", "description": "可选。语义化版本；不填则安装 latest。"},
-                    "skills_relative_path": {"type": "string", "description": "可选。相对 workspace_root 的安装路径，须在 .flops/skills/ 或 skills/ 下，例如 .flops/skills/my-skill；不填默认为 .flops/skills/{skill_slug}。"},
-                    "overwrite": {"type": "boolean", "description": "可选。若目标目录已存在是否先删除再写入，默认 false。"},
+                    "registry": {"type": "string", "description": "ClawHub 时必填：clawhub。使用 github_url 时不要填。", "enum": ["clawhub"]},
+                    "skill_slug": {"type": "string", "description": "ClawHub 时必填（或 slug 等同名字段）。GitHub 时可选：自定义安装目录名；不填则用仓库名。"},
+                    "version": {"type": "string", "description": "可选。ClawHub 语义化版本；不填则 latest。"},
+                    "skills_relative_path": {"type": "string", "description": "可选。相对 workspace_root 的安装路径，须在 .flops/skills/ 或 skills/ 下；不填则 .flops/skills/{skill_slug或仓库名}。"},
+                    "overwrite": {"type": "boolean", "description": "可选。目标目录已存在时是否先删除再写入，默认 false。"},
                     "clawhub_site": {"type": "string", "description": "可选。ClawHub 站点根 URL，默认 https://clawhub.ai。"},
+                    "github_url": {"type": "string", "description": "公开 GitHub 仓库 HTTPS 链接，如 https://github.com/owner/repo 或 https://github.com/owner/repo/tree/main。与 registry/skill_slug（ClawHub）二选一；仅 github.com。"},
+                    "github_ref": {"type": "string", "description": "可选。GitHub 分支或 tag（未在 URL 的 /tree/… 中指定时使用）；默认依次尝试 main。"},
                 },
-                "required": ["registry", "skill_slug"],
+                "required": [],
             },
         },
     },
@@ -6000,6 +6004,13 @@ def _flops_skill_cos_cache_key(reg_id: str, slug: str, resolved_version: str) ->
     return f"{FLOPS_SKILL_COS_CACHE_REDIS_PREFIX}{reg_id}:{slug}:{resolved_version}"
 
 
+def _flops_skill_cos_cache_key_github(owner: str, repo: str, ref: str) -> str:
+    o = _flops_sanitize_cos_path_segment(owner)
+    r = _flops_sanitize_cos_path_segment(repo)
+    t = _flops_sanitize_cos_path_segment(ref, fallback="ref")
+    return f"{FLOPS_SKILL_COS_CACHE_REDIS_PREFIX}github:{o}:{r}:{t}"
+
+
 def _flops_sanitize_cos_path_segment(raw: str, *, fallback: str = "x", max_len: int = 200) -> str:
     s = re.sub(r"[^A-Za-z0-9._-]+", "_", str(raw or "").strip())
     if not s:
@@ -6008,14 +6019,8 @@ def _flops_sanitize_cos_path_segment(raw: str, *, fallback: str = "x", max_len: 
 
 
 def _normalize_clawhub_skill_slug(raw: Any) -> Optional[str]:
-    s = str(raw or "").strip()
-    if not s or len(s) > 160:
-        return None
-    if any(ch in s for ch in ["/", "\\"]) or ".." in s:
-        return None
-    if not re.fullmatch(r"[A-Za-z0-9._-]+", s):
-        return None
-    return s
+    """与 flops_skill_registry.clawhub_api_skill_slug 一致：API 仅认技能名单段。"""
+    return flops_skill_registry.clawhub_api_skill_slug(str(raw or ""))
 
 
 def _coalesce_skill_slug_argument(arguments: Any) -> Any:
@@ -6161,12 +6166,259 @@ def _flops_default_skill_install_relative(slug: str) -> str:
     return f".flops/skills/{s}" if s else ".flops/skills"
 
 
+_GH_SKILL_OWNER_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38}[A-Za-z0-9])?$")
+_GH_SKILL_REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
+
+
+def _flops_parse_github_skill_install_url(raw: str) -> Optional[Tuple[str, str, Optional[str]]]:
+    """解析公开 GitHub 仓库 URL，返回 (owner, repo, ref_from_tree_or_none)。"""
+    from urllib.parse import urlparse, unquote
+
+    s = (raw or "").strip()
+    if not s:
+        return None
+    u = urlparse(s)
+    if u.scheme not in ("http", "https"):
+        return None
+    h = (u.hostname or "").lower()
+    if h == "www.github.com":
+        h = "github.com"
+    if h != "github.com":
+        return None
+    if u.username or u.password:
+        return None
+    if u.port not in (None, 443, 80):
+        return None
+    parts = [p for p in unquote(u.path or "").split("/") if p]
+    if len(parts) < 2:
+        return None
+    owner, repo = parts[0], parts[1]
+    if repo.endswith(".git"):
+        repo = repo[:-4]
+    if not _GH_SKILL_OWNER_RE.match(owner) or not _GH_SKILL_REPO_RE.match(repo):
+        return None
+    if ".." in owner or ".." in repo:
+        return None
+    if len(parts) == 2:
+        return owner, repo, None
+    if parts[2] == "tree" and len(parts) >= 4:
+        ref = "/".join(parts[3:])
+        if not ref or ".." in ref.split("/"):
+            return None
+        return owner, repo, ref
+    return None
+
+
+def _flops_github_archive_zip_url(owner: str, repo: str, ref: str) -> str:
+    from urllib.parse import quote
+
+    return f"https://github.com/{owner}/{repo}/archive/{quote(ref, safe='')}.zip"
+
+
+async def _flops_download_github_archive_zip(
+    client: httpx.AsyncClient,
+    owner: str,
+    repo: str,
+    try_refs: List[str],
+    *,
+    max_bytes: int,
+) -> Tuple[bytes, str]:
+    """
+    依次尝试 ref 列表，GET GitHub archive zip；返回 (bytes, 实际命中的 ref)。
+    """
+    last_status: Optional[int] = None
+    zip_timeout = httpx.Timeout(flops_clawhub_client.CLAWHUB_ZIP_TIMEOUT_SEC)
+    for ref in try_refs:
+        if not ref:
+            continue
+        url = _flops_github_archive_zip_url(owner, repo, ref)
+        async with client.stream("GET", url, follow_redirects=True, timeout=zip_timeout) as r:
+            if r.status_code == 404:
+                last_status = 404
+                continue
+            last_status = r.status_code
+            r.raise_for_status()
+            chunks: List[bytes] = []
+            total = 0
+            async for part in r.aiter_bytes():
+                if not part:
+                    continue
+                total += len(part)
+                if total > max_bytes:
+                    raise RuntimeError(
+                        f"GitHub archive exceeds max size ({max_bytes} bytes). Refusing to buffer further."
+                    )
+                chunks.append(part)
+        return b"".join(chunks), ref
+    if last_status == 404:
+        raise RuntimeError(
+            "GitHub archive not found for the given ref(s). "
+            "Try /tree/branch in github_url or set github_ref (e.g. main/master)."
+        )
+    raise RuntimeError(f"GitHub archive download failed (last HTTP {last_status})")
+
+
+async def _flops_prepare_github_skill_install(*, user_id: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    从公开 GitHub 拉取 archive zip，与 ClawHub 相同：服务端下载 → 上传 COS → Redis 缓存 → 执行端从 COS 下载；
+    解压时仍剥掉 GitHub zip 单层根目录并校验 SKILL.md。
+    """
+    if not redis_client_user:
+        return {"success": False, "error": "Redis unavailable for skill COS cache"}
+
+    raw_url = str(arguments.get("github_url") or arguments.get("source_github_url") or "").strip()
+    parsed = _flops_parse_github_skill_install_url(raw_url)
+    if not parsed:
+        return {
+            "success": False,
+            "error": "Invalid github_url: use https://github.com/owner/repo or https://github.com/owner/repo/tree/ref (public repos only).",
+        }
+    owner, repo, ref_from_path = parsed
+    ref_arg = str(arguments.get("github_ref") or "").strip()
+    overwrite = bool(arguments.get("overwrite"))
+
+    if ref_from_path:
+        try_refs = [ref_from_path]
+    elif ref_arg:
+        try_refs = [ref_arg]
+    else:
+        try_refs = ["main", "master"]
+
+    slug = _normalize_clawhub_skill_slug(_coalesce_skill_slug_argument(arguments))
+    if not slug:
+        slug = _normalize_clawhub_skill_slug(repo)
+    if not slug:
+        return {
+            "success": False,
+            "error": "Set skill_slug (folder name under .flops/skills) or use a valid GitHub repo name.",
+        }
+
+    rel_raw = str(arguments.get("skills_relative_path") or arguments.get("relative_install_dir") or "").strip()
+    if rel_raw:
+        extract_rel = rel_raw.replace("\\", "/").strip("/")
+        if not _flops_skills_install_relative_path_ok(extract_rel):
+            return {
+                "success": False,
+                "error": "skills_relative_path must be under .flops/skills/ or skills/ (e.g. .flops/skills/my-skill) and must not contain '..'.",
+            }
+    else:
+        extract_rel = _flops_default_skill_install_relative(slug)
+
+    resolved_ref = try_refs[0] if len(try_refs) == 1 else ""
+    cache_key = _flops_skill_cos_cache_key_github(owner, repo, resolved_ref or "main")
+    if len(try_refs) > 1:
+        cache_key = _flops_skill_cos_cache_key_github(owner, repo, "__default_branch__")
+
+    cos_url: Optional[str] = None
+    try:
+        raw_cached = redis_client_user.get(cache_key)
+        if raw_cached:
+            rec = json.loads(raw_cached.decode("utf-8") if isinstance(raw_cached, bytes) else raw_cached)
+            if isinstance(rec, dict):
+                u = str(rec.get("url") or "").strip()
+                if u.startswith("http://") or u.startswith("https://"):
+                    cos_url = u
+                    resolved_ref = str(rec.get("ref") or resolved_ref or try_refs[0])
+    except Exception:
+        cos_url = None
+
+    _proxy = None
+    try:
+        _proxy = get_llm_proxy_url()
+    except Exception:
+        _proxy = None
+    proxy_s = str(_proxy).strip() if _proxy else ""
+    client_kw: Dict[str, Any] = {
+        "follow_redirects": True,
+        "headers": {"User-Agent": "FlopsSkillInstall/1.0"},
+        "timeout": httpx.Timeout(60.0),
+    }
+    if proxy_s:
+        client_kw["proxy"] = proxy_s
+        client_kw["trust_env"] = False
+    else:
+        client_kw["trust_env"] = True
+
+    zip_max = int(flops_clawhub_client.DEFAULT_SKILL_ZIP_MAX_BYTES)
+
+    if not cos_url:
+        try:
+            async with httpx.AsyncClient(**client_kw) as client:
+                zip_bytes, hit_ref = await _flops_download_github_archive_zip(
+                    client, owner, repo, try_refs, max_bytes=zip_max
+                )
+                resolved_ref = hit_ref
+        except httpx.HTTPStatusError as e:
+            body = ""
+            try:
+                body = (e.response.text or "")[:800]
+            except Exception:
+                body = ""
+            return {
+                "success": False,
+                "error": f"GitHub HTTP {e.response.status_code}: {body or e.response.reason_phrase}",
+            }
+        except RuntimeError as e:
+            return {"success": False, "error": str(e)}
+        except Exception as e:
+            return {"success": False, "error": f"GitHub fetch failed: {e}"}
+
+        safe_o = _flops_sanitize_cos_path_segment(owner)
+        safe_r = _flops_sanitize_cos_path_segment(repo)
+        safe_ref = _flops_sanitize_cos_path_segment(resolved_ref, fallback="ref")
+        folder = f"skills-cache/github/{safe_o}/{safe_r}/"
+        object_name = f"{safe_ref}.zip"
+        try:
+            cos_url = await asyncio.to_thread(
+                bytes_to_cos_url,
+                zip_bytes,
+                folder_name=folder,
+                object_name=object_name,
+                content_type="application/zip",
+            )
+        except Exception as e:
+            return {"success": False, "error": f"COS upload failed: {e}"}
+
+        stable_cache_key = _flops_skill_cos_cache_key_github(owner, repo, resolved_ref)
+        record = {
+            "source": "github",
+            "owner": owner,
+            "repo": repo,
+            "ref": resolved_ref,
+            "url": cos_url,
+            "user_id": user_id,
+            "cached_at": datetime.now(timezone.utc).isoformat(),
+        }
+        try:
+            redis_client_user.set(stable_cache_key, json.dumps(record, ensure_ascii=False))
+            if stable_cache_key != cache_key:
+                redis_client_user.set(cache_key, json.dumps(record, ensure_ascii=False))
+        except Exception as e:
+            return {"success": False, "error": f"Failed to persist COS cache mapping: {e}"}
+
+    inner: Dict[str, Any] = {
+        "download_url": cos_url,
+        "extract_to_relative": extract_rel,
+        "overwrite": overwrite,
+        "slug": slug,
+        "installed_version": f"github:{resolved_ref}",
+        "strip_single_archive_root": True,
+        "timeout_seconds": min(1800, int(TOOL_TIMEOUT_CAP_SECONDS)),
+    }
+    return {"success": True, "inner_arguments": inner}
+
+
 async def _flops_prepare_local_install_skill(*, user_id: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
     """
     从 ClawHub 解析技能并下载 zip，上传到 COS；Redis 持久记录 registry+slug+version → 缓存 URL。
     命中缓存则跳过上游下载与 COS 重复上传。生成执行端内部工具参数（HTTPS download_url 指向 COS）。
+    若 arguments 含 github_url（或 source_github_url）则从公开 GitHub 拉取 archive zip，经 COS 缓存（与 ClawHub 同源链路），不经 ClawHub registry。
     失败时返回 {"success": False, "error": "..."}；成功返回 {"success": True, "inner_arguments": {...}}。
     """
+    gh = str(arguments.get("github_url") or arguments.get("source_github_url") or "").strip()
+    if gh:
+        return await _flops_prepare_github_skill_install(user_id=user_id, arguments=arguments)
+
     if not redis_client_user:
         return {"success": False, "error": "Redis unavailable for skill COS cache"}
 
@@ -6543,7 +6795,7 @@ async def api_skill_registry_install_to_executor(
 ):
     """
     将技能安装到指定在线执行端（与对话内 install_skill_on_executor / 工具测试页同源）。
-    body: executor_id, registry, skill_slug, version?, skills_relative_path?, overwrite?, clawhub_site?
+    body: executor_id 必填。ClawHub：registry, skill_slug, version?, …。GitHub：github_url（或 source_github_url）, github_ref?, skill_slug?, skills_relative_path?, overwrite?
     """
     if not redis_client_user:
         raise HTTPException(status_code=503, detail="Redis not ready")
@@ -6589,18 +6841,32 @@ async def api_skill_registry_install_to_executor(
         raise HTTPException(status_code=400, detail=f"Executor missing capabilities: {missing}")
 
     body_d = body if isinstance(body, dict) else {}
-    arguments: Dict[str, Any] = {
-        "registry": str(body_d.get("registry") or "clawhub").strip().lower(),
-        "skill_slug": _coalesce_skill_slug_argument(body_d),
-    }
-    if body.get("version") is not None:
-        arguments["version"] = body.get("version")
-    if body.get("skills_relative_path") is not None:
-        arguments["skills_relative_path"] = body.get("skills_relative_path")
-    if body.get("overwrite") is not None:
-        arguments["overwrite"] = bool(body.get("overwrite"))
-    if body.get("clawhub_site") is not None and str(body.get("clawhub_site") or "").strip():
-        arguments["clawhub_site"] = str(body.get("clawhub_site")).strip()
+    gh_url = str(body_d.get("github_url") or body_d.get("source_github_url") or "").strip()
+    if gh_url:
+        arguments = {"github_url": gh_url}
+        gr = str(body_d.get("github_ref") or "").strip()
+        if gr:
+            arguments["github_ref"] = gr
+        slug_c = _coalesce_skill_slug_argument(body_d)
+        if slug_c is not None and str(slug_c).strip():
+            arguments["skill_slug"] = str(slug_c).strip()
+        if body_d.get("skills_relative_path") is not None and str(body_d.get("skills_relative_path") or "").strip():
+            arguments["skills_relative_path"] = str(body_d.get("skills_relative_path")).strip()
+        if body_d.get("overwrite") is not None:
+            arguments["overwrite"] = bool(body_d.get("overwrite"))
+    else:
+        arguments = {
+            "registry": str(body_d.get("registry") or "clawhub").strip().lower(),
+            "skill_slug": _coalesce_skill_slug_argument(body_d),
+        }
+        if body.get("version") is not None:
+            arguments["version"] = body.get("version")
+        if body.get("skills_relative_path") is not None:
+            arguments["skills_relative_path"] = body.get("skills_relative_path")
+        if body.get("overwrite") is not None:
+            arguments["overwrite"] = bool(body.get("overwrite"))
+        if body.get("clawhub_site") is not None and str(body.get("clawhub_site") or "").strip():
+            arguments["clawhub_site"] = str(body.get("clawhub_site")).strip()
 
     prep = await _flops_prepare_local_install_skill(user_id=user_id, arguments=arguments)
     if not prep.get("success"):

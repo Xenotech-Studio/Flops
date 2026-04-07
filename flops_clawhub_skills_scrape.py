@@ -38,7 +38,7 @@ def _skills_directory_url(site: str, sort: str) -> str:
     return f"{base}/skills?sort={q}"
 
 
-# 列表页里技能详情链接是 https://clawhub.ai/{owner}/{skill}，不是 /skills/{slug}。
+# 列表页链接是 https://clawhub.ai/{owner}/{skill}；Registry API /api/v1/skills/{slug} 的 slug 仅为技能名 skill（末段）。
 _RESERVED_FIRST_SEGMENTS = (
     "skills",
     "plugins",
@@ -93,11 +93,12 @@ _EXTRACT_JS = """() => {
       const name = parts[1];
       if (!owner || !name) continue;
       if (reserved.has(owner.toLowerCase())) continue;
-      const slug = owner + "/" + name;
-      if (seen.has(slug)) continue;
-      seen.add(slug);
+      const slug = name;
+      const pathKey = u.pathname;
+      if (seen.has(pathKey)) continue;
+      seen.add(pathKey);
       const title = (a.textContent || "").replace(/\\s+/g, " ").trim();
-      out.push({ slug, href: a.href, title: title.slice(0, 300) });
+      out.push({ slug, owner, href: a.href, title: title.slice(0, 300) });
     } catch (e) {}
   }
   return out;
@@ -158,7 +159,7 @@ async def scrape_clawhub_skills_directory(
     proxy = get_playwright_proxy()
 
     rows_accum: List[Dict[str, Any]] = []
-    seen_slugs: set[str] = set()
+    seen_row_keys: set[str] = set()
 
     def _merge(rows: object) -> None:
         if not isinstance(rows, list):
@@ -167,9 +168,11 @@ async def scrape_clawhub_skills_directory(
             if not isinstance(r, dict):
                 continue
             s = str(r.get("slug") or "").strip()
-            if not s or s in seen_slugs:
+            href = str(r.get("href") or "").strip()
+            key = href or s
+            if not s or not key or key in seen_row_keys:
                 continue
-            seen_slugs.add(s)
+            seen_row_keys.add(key)
             rows_accum.append(r)
 
     try:

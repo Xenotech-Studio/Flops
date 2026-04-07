@@ -1657,6 +1657,8 @@ function ExecutorToolTestPanel({ domainPath, toolName, getAuthHeaders, executorI
   const [skillsRelativePath, setSkillsRelativePath] = useState(stored.skillsRelativePath ?? '');
   const [skillOverwrite, setSkillOverwrite] = useState(Boolean(stored.skillOverwrite));
   const [clawhubSite, setClawhubSite] = useState(stored.clawhubSite ?? '');
+  const [githubUrl, setGithubUrl] = useState(stored.githubUrl ?? '');
+  const [githubRef, setGithubRef] = useState(stored.githubRef ?? '');
   const [skillInvokeArgs, setSkillInvokeArgs] = useState(stored.skillInvokeArgs ?? '');
 
   useEffect(() => {
@@ -1697,8 +1699,10 @@ function ExecutorToolTestPanel({ domainPath, toolName, getAuthHeaders, executorI
       skillsRelativePath,
       skillOverwrite,
       clawhubSite,
+      githubUrl,
+      githubRef,
     });
-  }, [toolName, skillSlug, skillVersion, skillsRelativePath, skillOverwrite, clawhubSite]);
+  }, [toolName, skillSlug, skillVersion, skillsRelativePath, skillOverwrite, clawhubSite, githubUrl, githubRef]);
 
   useEffect(() => {
     if (toolName !== 'invoke_skill_on_executor') return;
@@ -1778,9 +1782,19 @@ function ExecutorToolTestPanel({ domainPath, toolName, getAuthHeaders, executorI
       }
       runTest({ prompt: prompt.trim(), cwd: cwd.trim() || undefined });
     } else if (toolName === 'install_skill_on_executor') {
+      const gh = githubUrl.trim();
+      if (gh) {
+        const args = { github_url: gh };
+        if (githubRef.trim()) args.github_ref = githubRef.trim();
+        if (skillSlug.trim()) args.skill_slug = skillSlug.trim();
+        if (skillsRelativePath.trim()) args.skills_relative_path = skillsRelativePath.trim();
+        if (skillOverwrite) args.overwrite = true;
+        runTest(args);
+        return;
+      }
       const slug = skillSlug.trim();
       if (!slug) {
-        setError('请填写 skill_slug');
+        setError('请填写 skill_slug，或填写 GitHub 仓库 URL');
         return;
       }
       const args = { registry: 'clawhub', skill_slug: slug };
@@ -1865,15 +1879,28 @@ function ExecutorToolTestPanel({ domainPath, toolName, getAuthHeaders, executorI
         {toolName === 'install_skill_on_executor' && (
           <>
             <p className="tool-test-form-hint">
-              从 ClawHub 拉取技能 zip，经服务端缓存后由执行端下载解压到 workspace 下 .flops/skills/（默认；兼容 skills/）。需 Redis、COS；执行端须具备 executor.skills.install。
+              ClawHub：填 skill_slug。GitHub：填公开仓库 HTTPS。两种路径均由服务端拉 zip、上传 COS 并写 Redis 缓存，执行端从 COS 下载；仓库根须有 SKILL.md（GitHub zip 会剥单层目录）。需 Redis、COS；执行端须具备 executor.skills.install。
             </p>
             <label>
-              <span>skill_slug</span>
+              <span>github_url（与 ClawHub 二选一）</span>
+              <input
+                type="text"
+                value={githubUrl}
+                onChange={(e) => setGithubUrl(e.target.value)}
+                placeholder="https://github.com/titanwings/colleague-skill"
+              />
+            </label>
+            <label>
+              <span>github_ref（可选，未写在 /tree/… 时用）</span>
+              <input type="text" value={githubRef} onChange={(e) => setGithubRef(e.target.value)} placeholder="main" />
+            </label>
+            <label>
+              <span>skill_slug（ClawHub 必填；GitHub 可选，自定义目录名如 create-colleague）</span>
               <input
                 type="text"
                 value={skillSlug}
                 onChange={(e) => setSkillSlug(e.target.value)}
-                placeholder={'与 clawhub install <slug> 一致'}
+                placeholder={'ClawHub 与 clawhub install <slug> 一致；GitHub 可留空则用仓库名'}
               />
             </label>
             <label>
