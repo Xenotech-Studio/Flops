@@ -40,7 +40,7 @@ async def open_tool_packages_handler(package_paths, user_id: str, conversation_i
     打开一个或多个工具包（累加，不关闭已有）。
 
     Args:
-        package_paths: list[str] 工具包路径列表（例如 ['/tools/general', '/tools/flowtask']）
+        package_paths: list[str] 工具包路径列表（例如 ['/tools/general', '/tools/planning']）
     """
     from tools.registry import TOOL_REGISTRY
 
@@ -77,7 +77,7 @@ async def open_tool_packages_handler(package_paths, user_id: str, conversation_i
     if not isinstance(opened, list):
         opened = []
 
-    opened_set = {p for p in opened if isinstance(p, str) and p.strip()}
+    opened_set = {p.strip() for p in opened if isinstance(p, str) and p.strip()}
     for p in normalized:
         opened_set.add(p)
 

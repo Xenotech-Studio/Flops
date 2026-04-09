@@ -5,8 +5,8 @@
 import json
 from typing import Any, Dict, List
 
-# 最大输出长度（字符数）
-MAX_TOOL_OUTPUT_LENGTH = 5000
+# 最大输出长度（字符数）。任务树（show_task_tree_in_project）等单项目即可达 1.3 万+ 字符，5000 会截断正文。
+MAX_TOOL_OUTPUT_LENGTH = 20000
 
 def truncate_tool_output(result: Any) -> Dict[str, Any]:
     """

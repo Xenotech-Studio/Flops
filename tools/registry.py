@@ -3,10 +3,10 @@
 
 工具路径结构：
 /tools - 根路径，显示导航工具
-/tools/flowtask - FlowTask 工具包
+/tools/planning - Planning 工具包（计划与任务）
 /tools/general - 通用工具包（时间等）
 /tools/astro - 天文工具包（月相等）
-/tools/search_engine - 搜索引擎 + 读页面工具包（search_engine 得链接列表，read_pages 取页面正文）
+/tools/web_search - Web search 工具包（search_engine 得链接列表，read_pages 取页面正文）
 /tools/on_executor/basic - 执行端基础工具包（列目录、读文件、执行命令、探测运行方式）
 /tools/on_executor/coding - 执行端编程工具包（Cursor Agent）
 /tools/skills - Skills 工具包（install_skill_on_executor 安装；invoke_skill_on_executor 激活；list_workspace_skills_on_executor 查询某执行端已记录技能列表）
@@ -21,9 +21,9 @@ DOMAIN_INFO = {
         "name": "工具导航",
         "description": "工具包目录与包管理（例如列出/打开/关闭工具包）。",
     },
-    "/tools/flowtask": {
-        "name": "FlowTask工具包",
-        "description": "FlowTask 任务管理：任务查询、项目管理、任务关系分析等。",
+    "/tools/planning": {
+        "name": "Planning 工具包",
+        "description": "基于 FlowTask 实现，**这是用户的个人任务规划系统**。用户若谈**任务规划、项目与待办、进度与执行**，或**计划、定时、分解与追踪**等，**优先打开本包**再看包内工具与系统说明。",
     },
     "/tools/general": {
         "name": "通用工具包",
@@ -33,9 +33,9 @@ DOMAIN_INFO = {
         "name": "天文工具包",
         "description": "月相等天文相关能力。",
     },
-    "/tools/search_engine": {
-        "name": "搜索引擎与读页面工具包",
-        "description": "多查询并行搜索得链接列表，并对选中链接抓取、理解页面正文。先搜后读、按需带阅读重点。抓取可能因站点防护等失败，不等于链接或内容虚假；能搜到通常说明来源可被索引。",
+    "/tools/web_search": {
+        "name": "Web search 工具包",
+        "description": "网页搜索与有目标阅读：多查询并行搜索得链接列表，并对选中链接抓取、理解页面正文。先搜后读、按需带阅读重点。抓取可能因站点防护等失败，不等于链接或内容虚假；能搜到通常说明来源可被索引。",
     },
     "/tools/flowdoc": {
         "name": "FlowDoc 文档工具包",
@@ -62,10 +62,26 @@ DOMAIN_INFO = {
 # 各工具包的系统提示片段：打开该包时注入到 system。键为 path，与 DOMAIN_INFO 一致。
 # 用于「按需注入」：具体工具的使用规范写在各包此处，不写在中央 system，避免过拟合。
 PACKAGE_SYSTEM_PROMPTS = {
-    "/tools/flowtask": "",
+    "/tools/planning": """## Planning 工具包（已打开）
+
+**何时用**：用户谈**计划、规划、日程与定时、任务分解与执行、进度与完成状态**等，优先用本包。包路径 `/tools/planning`。
+
+**FlowTask 结构（自上而下）**
+1. **项目**：用户可有多个项目，各有 `project_id`。其中 **个人项目** id 为 **`{登录用户 id}_personal`**（例：用户 `steven` → `steven_personal`）：**默认就有**，不必先创建，**不能删除**；个人规划、杂务、未归类事项可放在这里。其余项目多为协作或自建。
+2. **项目内任务与父子语义（重要）**：每个项目下有多条任务；网页画布与 `show_task_tree_in_project` 都是**主父 + 子任务**形成的层级。**业务含义上：子任务是父任务的「前置」**——先推进、完成更具体的子项，再汇总到父节点所代表的阶段或目标；整张图可以理解成**从零散的具体工作，沿依赖关系逐步收束到最终要达成的结果**（而非把父任务当成「下面挂着一堆无关子项」的文件夹）。画布上连线/顺序的细则以产品为准，但**读树、给建议时要带着「自下而上推进」**这一心智模型。
+3. **单条任务（JSON）**：至少包含 **`id`（UUID）**、`title`、`type`、**父子关系**、**时间字段**、**状态与协作**等。常见字段示例：`childrenId`、`primaryParentId`、`startdatetime`、`enddatetime`、`done`、`doing`、`priority`、`note`、`users`、`creator`……完整键集以 `get_tasks` 返回为准。
+
+**两个易混约定（记清即可）**
+- **截止 / DDL**：只看 **`enddatetime`**。**`startdatetime`** 只表示**时段开始**（可无）；二者不可互换。问「哪天交」用 `enddatetime`，问「区间从何时起」用 `startdatetime`。
+- **任务 id**：`get_tasks` 里每条是**完整 UUID**。`show_task_tree_in_project` 默认在树里只显示 **8 位十六进制缩写**；需要整 id、附加列、前缀歧义处理等，**以该工具及 FlowTask 接口的说明为准**（服务端支持用**全库唯一**的十六进制**前缀**指向已有任务）。
+
+**本包三个工具**
+- `list_flowtask_projects`：列出项目，拿到 `project_id`。
+- `get_tasks`：按用户与可选条件拉平铺任务列表（含完整 `id`）。
+- `show_task_tree_in_project`：输入 `project_id`，输出该项目的**树状文本**；`include_task_fields`、`full_task_ids` 及 `doing` / `acceptance_status` 等显示规则见**工具描述**。""",
     "/tools/general": "",
     "/tools/astro": "",
-    "/tools/search_engine": """## 搜索引擎与读页面工具包（已打开）
+    "/tools/web_search": """## Web search 工具包（已打开）
 - search_engine：支持并行多查询——queries 为数组，可一次传多条搜索句（如 [\"角度1\", \"角度2\"]），并行执行后合并去重。多条 query 时必须同时传 top_n（正整数）和 search_goal，否则工具会报错。单条 query 时 top_n、search_goal 可选。仅产出链接列表，不获取页面正文；要确定实情须对选中链接用 read_pages。
 - 搜索引擎：参数名必须为 **search_mode**（不要用 search_engine）；选 Google 时值必须为 **google_serp_api**（不要写 google）。(1) tencent-api 默认；(2) google_serp_api 为 Google，质量最佳，需 SERPAPI_API_KEY；(3) bing_serp_api / ddg_serp_api 为备选。
 - **按话题选择搜索引擎**：与开发、技术、学术、关键实时信息相关的话题，用 search_mode=google_serp_api；其他日常、非紧要话题用默认 tencent-api。若先用 tencent-api 搜到结果很少或明显不相关，应再试一次 search_mode=google_serp_api。
@@ -102,7 +118,7 @@ PACKAGE_SYSTEM_PROMPTS = {
 
 # 工具注册表结构
 # 每个工具包含：
-# - domain_path: 工具所在的路径（如 "/tools/flowtask"）
+# - domain_path: 工具所在的路径（如 "/tools/planning"）
 # - tool_def: litellm 工具定义
 # - handler: 工具执行函数
 
@@ -113,7 +129,7 @@ def register_tool(domain_path: str, tool_name: str, tool_def: dict, handler=None
     注册工具到注册表
     
     Args:
-        domain_path: 工具所在的路径，如 "/tools/flowtask"
+        domain_path: 工具所在的路径，如 "/tools/planning"
         tool_name: 工具名称
         tool_def: litellm 工具定义（包含 type, function 等）
         handler: 工具执行函数（可选）
@@ -132,7 +148,7 @@ def get_tools_for_domain(domain_path: str):
     获取指定路径下的所有工具（litellm 格式）
     
     Args:
-        domain_path: 路径，如 "/tools" 或 "/tools/flowtask"
+        domain_path: 路径，如 "/tools" 或 "/tools/planning"
     
     Returns:
         list: litellm 工具定义列表

@@ -95,6 +95,7 @@ const TESTABLE_TOOLS = new Set([
   'install_skill_on_executor', 'invoke_skill_on_executor',
   'get_doc_tree', 'delete_doc', 'move_doc', 'read_doc', 'import_to_doc',
   'typer_test', 'progress_test', 'generate_article_test',
+  'get_tasks', 'list_flowtask_projects', 'show_task_tree_in_project',
 ]);
 
 function isTestable(toolName) {
@@ -410,6 +411,49 @@ function ToolTestResultPanel({ domainPath, toolName, result, error, requestPaylo
   );
 }
 
+/** 工具测试「结果」tab：任务树头部摘要 + 代码区复制 */
+function ToolResultTaskTreeNice({ treeStr, titleLine, summaryText }) {
+  const [copied, setCopied] = useState(false);
+  const handleCopy = useCallback(
+    async (e) => {
+      e.stopPropagation();
+      try {
+        if (navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(treeStr);
+          setCopied(true);
+          setTimeout(() => setCopied(false), 1500);
+        }
+      } catch {
+        /* ignore */
+      }
+    },
+    [treeStr],
+  );
+  return (
+    <div className="tool-result-nice tool-result-task-tree">
+      <div className="tool-result-task-tree-header-bar">
+        {titleLine ? (
+          <div className="tool-result-task-tree-header-title">{titleLine}</div>
+        ) : null}
+        {summaryText ? (
+          <div className="tool-result-task-tree-header-summary">{summaryText}</div>
+        ) : null}
+      </div>
+      <div className="tool-result-task-tree-pre-wrap">
+        <button
+          type="button"
+          className="tool-result-task-tree-copy-btn"
+          onClick={handleCopy}
+          aria-label={copied ? "已复制" : "复制任务树"}
+        >
+          {copied ? "已复制" : "复制"}
+        </button>
+        <pre className="tool-result-task-tree-pre">{treeStr}</pre>
+      </div>
+    </div>
+  );
+}
+
 function ToolResultNiceView({ toolName, result }) {
   const ok = result && (result.success !== false && !result.error);
   const res = result?.result ?? result;
@@ -518,6 +562,37 @@ function ToolResultNiceView({ toolName, result }) {
         <ReadPagesNiceResult result={result} />
       </div>
     );
+  }
+
+  if (toolName === 'show_task_tree_in_project') {
+    const treeStr =
+      typeof res?.tree === "string"
+        ? res.tree
+        : typeof result?.tree === "string"
+          ? result.tree
+          : "";
+    if (result?.error || res?.error || result?.success === false) {
+      return (
+        <div className="tool-result-nice tool-result-task-tree">
+          <div className="tool-result-status error">
+            {result?.error || res?.error || "失败"}
+          </div>
+        </div>
+      );
+    }
+    if (treeStr) {
+      const pname = result?.project_name ?? res?.project_name;
+      const pid = result?.project_id ?? res?.project_id;
+      const titleLine = pname || pid ? `项目：${pname || pid}` : null;
+      const summaryText = typeof msg === "string" && msg.trim() ? msg.trim() : null;
+      return (
+        <ToolResultTaskTreeNice
+          treeStr={treeStr}
+          titleLine={titleLine}
+          summaryText={summaryText}
+        />
+      );
+    }
   }
 
   if (toolName === 'get_doc_tree' && Array.isArray(result?.tree)) {
@@ -890,6 +965,14 @@ export default function ToolTest() {
                 paramsSidebarWidth={paramsSidebarWidth}
                 onParamsResize={handleParamsWidthChange}
               />
+            ) : selected.domain_path === '/tools/planning' ? (
+              <PlanningTestPanel
+                domainPath={selected.domain_path}
+                toolName={selected.tool_name}
+                getAuthHeaders={getAuthHeaders}
+                paramsSidebarWidth={paramsSidebarWidth}
+                onParamsResize={handleParamsWidthChange}
+              />
             ) : selected.domain_path === '/tools/flowdoc' ? (
               <FlowDocTestPanel
                 domainPath={selected.domain_path}
@@ -1187,6 +1270,335 @@ function ReadPagesTestPanel({ domainPath, toolName, getAuthHeaders, paramsSideba
           />
         </div>
       </div>
+    </div>
+  );
+}
+
+/** show_task_tree_in_project 的 include_task_fields，与 Flops server TASK_TREE_EXTRA_FIELD_KEYS 一致 */
+const SHOW_TASK_TREE_INCLUDE_FIELD_OPTIONS = [
+  { value: 'startdatetime', label: '开始时间 · startdatetime（仅区间起点，不是 DDL）' },
+  { value: 'enddatetime', label: '截止时间 / DDL · enddatetime（到期看此字段）' },
+  { value: 'lastediteddatetime', label: '最后编辑 · lastediteddatetime' },
+  { value: 'createddatetime', label: '创建时间 · createddatetime' },
+  { value: 'completed_time', label: '完成时间 · completed_time' },
+  { value: 'priority', label: '优先级 · priority' },
+  { value: 'note', label: '备注 · note' },
+  { value: 'type', label: '类型 · type' },
+  { value: 'doing', label: '进行中 · doing（仅进行中时显示）' },
+  { value: 'acceptance_status', label: '验收 / 测试 · acceptance_status（仅已完成且非「完全完成」时）' },
+  { value: 'creator', label: '创建者 · creator' },
+  { value: 'users', label: '负责人 · users' },
+];
+
+const SHOW_TASK_TREE_INCLUDE_ALLOWED = new Set(SHOW_TASK_TREE_INCLUDE_FIELD_OPTIONS.map((o) => o.value));
+
+function normalizeStoredTaskTreeIncludeFields(stored) {
+  const mapLegacy = (k) => (k === 'done_quality' ? 'acceptance_status' : k);
+  const dedupe = (arr) => {
+    const out = [];
+    for (const x of arr) {
+      if (!out.includes(x)) out.push(x);
+    }
+    return out;
+  };
+  if (Array.isArray(stored.taskTreeIncludeFields)) {
+    return dedupe(
+      stored.taskTreeIncludeFields
+        .filter((x) => typeof x === 'string')
+        .map((x) => mapLegacy(x.trim()))
+        .filter((s) => SHOW_TASK_TREE_INCLUDE_ALLOWED.has(s)),
+    );
+  }
+  if (typeof stored.taskTreeIncludeFieldsRaw === 'string' && stored.taskTreeIncludeFieldsRaw.trim()) {
+    return dedupe(
+      stored.taskTreeIncludeFieldsRaw
+        .split(/[,，\s]+/)
+        .map((s) => mapLegacy(s.trim()))
+        .filter((s) => SHOW_TASK_TREE_INCLUDE_ALLOWED.has(s)),
+    );
+  }
+  return [];
+}
+
+/** 下拉展开 + 复选框多选（无需 Ctrl+点击） */
+function ToolTestIncludeFieldsMultiSelect({ value, onChange }) {
+  const [open, setOpen] = useState(false);
+  const ref = useRef(null);
+
+  useEffect(() => {
+    if (!open) return undefined;
+    const onDocDown = (e) => {
+      if (ref.current && !ref.current.contains(e.target)) setOpen(false);
+    };
+    document.addEventListener('mousedown', onDocDown);
+    return () => document.removeEventListener('mousedown', onDocDown);
+  }, [open]);
+
+  const toggle = (v) => {
+    if (value.includes(v)) onChange(value.filter((x) => x !== v));
+    else onChange([...value, v]);
+  };
+
+  const triggerText =
+    value.length === 0
+      ? '选择要在树中附加的字段…'
+      : `已选 ${value.length} 项（点击修改）`;
+
+  return (
+    <div className="tool-test-multiselect" ref={ref}>
+      <span className="tool-test-multiselect-label">include_task_fields（可选）</span>
+      <button
+        type="button"
+        className="tool-test-multiselect-trigger"
+        aria-expanded={open}
+        aria-haspopup="listbox"
+        onClick={() => setOpen((o) => !o)}
+      >
+        {triggerText}
+      </button>
+      {open && (
+        <div className="tool-test-multiselect-panel" role="listbox" aria-multiselectable="true">
+          {SHOW_TASK_TREE_INCLUDE_FIELD_OPTIONS.map(({ value: v, label }) => (
+            <label key={v} className="tool-test-multiselect-row">
+              <input type="checkbox" checked={value.includes(v)} onChange={() => toggle(v)} />
+              <span>{label}</span>
+            </label>
+          ))}
+        </div>
+      )}
+      <p className="tool-test-multiselect-hint">与 FlowTask 任务 JSON 字段名一致；输出顺序与勾选顺序一致。</p>
+    </div>
+  );
+}
+
+/** Planning 工具包：get_tasks、list_flowtask_projects、show_task_tree_in_project */
+function PlanningTestPanel({ domainPath, toolName, getAuthHeaders, paramsSidebarWidth, onParamsResize }) {
+  const storageKey = `planning_${toolName}`;
+  const stored = getStoredParams(storageKey);
+  const [loading, setLoading] = useState(false);
+  const [result, setResult] = useState(null);
+  const [error, setError] = useState(null);
+  const [lastRequest, setLastRequest] = useState(null);
+  const [liveBlock, setLiveBlock] = useState(null);
+  const streamedRequestJson = useStreamRequestJson(lastRequest, loading);
+
+  const [year, setYear] = useState(stored.year ?? '');
+  const [month, setMonth] = useState(stored.month ?? '');
+  const [day, setDay] = useState(stored.day ?? '');
+  const [doneChoice, setDoneChoice] = useState(stored.doneChoice ?? ''); // '' | 'true' | 'false'
+  const [dateField, setDateField] = useState(
+    stored.dateField && ['createddatetime', 'startdatetime', 'enddatetime', 'lastediteddatetime'].includes(stored.dateField)
+      ? stored.dateField
+      : 'createddatetime',
+  );
+  const [includeArchived, setIncludeArchived] = useState(Boolean(stored.includeArchived));
+  const [projectId, setProjectId] = useState(stored.projectId ?? '');
+  const [taskTreeFullIds, setTaskTreeFullIds] = useState(Boolean(stored.taskTreeFullIds));
+  const [taskTreeIncludeFields, setTaskTreeIncludeFields] = useState(() =>
+    normalizeStoredTaskTreeIncludeFields(stored),
+  );
+
+  useEffect(() => {
+    if (toolName !== 'show_task_tree_in_project') return;
+    const s = getStoredParams(storageKey);
+    setTaskTreeIncludeFields(normalizeStoredTaskTreeIncludeFields(s));
+  }, [storageKey, toolName]);
+
+  useEffect(() => {
+    const payload = {
+      year,
+      month,
+      day,
+      doneChoice,
+      dateField,
+      includeArchived,
+      projectId,
+      taskTreeFullIds,
+    };
+    if (toolName === 'show_task_tree_in_project') {
+      payload.taskTreeIncludeFields = taskTreeIncludeFields;
+    }
+    setStoredParams(storageKey, payload);
+  }, [
+    storageKey,
+    toolName,
+    year,
+    month,
+    day,
+    doneChoice,
+    dateField,
+    includeArchived,
+    projectId,
+    taskTreeFullIds,
+    taskTreeIncludeFields,
+  ]);
+
+  const runTest = async (args) => {
+    setError(null);
+    setResult(null);
+    setLastRequest({ domain_path: domainPath, tool_name: toolName, arguments: args });
+    setLiveBlock(null);
+    setLoading(true);
+    await runToolTestStream({
+      domainPath,
+      toolName,
+      arguments: args,
+      getAuthHeaders,
+      onChunk: setLiveBlock,
+      onResult: (res, payload) => {
+        setResult(res);
+        setLastRequest(payload);
+        setLiveBlock((prev) =>
+          prev ? { ...prev, status: 'completed', result: res } : buildSimulateBlock(toolName, payload, res),
+        );
+        setLoading(false);
+      },
+      onError: (msg) => {
+        setError(msg);
+        setLoading(false);
+      },
+    });
+  };
+
+  const parseOptionalInt = (s) => {
+    const t = String(s ?? '').trim();
+    if (!t) return undefined;
+    const n = parseInt(t, 10);
+    return Number.isFinite(n) ? n : undefined;
+  };
+
+  const handleSubmit = (e) => {
+    e.preventDefault();
+    if (toolName === 'get_tasks') {
+      const args = {};
+      const y = parseOptionalInt(year);
+      const m = parseOptionalInt(month);
+      const d = parseOptionalInt(day);
+      if (y !== undefined) args.year = y;
+      if (m !== undefined) args.month = m;
+      if (d !== undefined) args.day = d;
+      if (doneChoice === 'true') args.done = true;
+      if (doneChoice === 'false') args.done = false;
+      args.date_field = dateField;
+      runTest(args);
+    } else if (toolName === 'list_flowtask_projects') {
+      runTest(includeArchived ? { include_archived: true } : {});
+    } else if (toolName === 'show_task_tree_in_project') {
+      const pid = String(projectId || '').trim();
+      if (!pid) {
+        setError('请填写 project_id');
+        return;
+      }
+      const args = { project_id: pid };
+      if (taskTreeFullIds) args.full_task_ids = true;
+      const fields = taskTreeIncludeFields.filter((s) => SHOW_TASK_TREE_INCLUDE_ALLOWED.has(s));
+      if (fields.length) args.include_task_fields = fields;
+      runTest(args);
+    }
+  };
+
+  const planningTestable = ['get_tasks', 'list_flowtask_projects', 'show_task_tree_in_project'].includes(toolName);
+  if (!planningTestable) {
+    return (
+      <div className="tool-test-panel">
+        <div className="tool-test-unsupported">暂不支持测试</div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="tool-test-panel">
+      <ResizablePanelLayout
+        leftWidth={paramsSidebarWidth ?? DEFAULT_PARAMS_WIDTH}
+        onLeftWidthChange={onParamsResize}
+        left={
+          <>
+            <div className="tool-test-params-title">Planning：{toolName}</div>
+            <p className="tool-test-form-hint">Planning 工具由服务端代调 FlowTask 接口。</p>
+            <form onSubmit={handleSubmit} className="tool-test-form">
+              {toolName === 'get_tasks' && (
+                <>
+                  <label>
+                    <span>year（可选）</span>
+                    <input type="number" value={year} onChange={(ev) => setYear(ev.target.value)} placeholder="如 2026" />
+                  </label>
+                  <label>
+                    <span>month（可选，须配合 year）</span>
+                    <input type="number" min={1} max={12} value={month} onChange={(ev) => setMonth(ev.target.value)} placeholder="1–12" />
+                  </label>
+                  <label>
+                    <span>day（可选，须配合 month）</span>
+                    <input type="number" min={1} max={31} value={day} onChange={(ev) => setDay(ev.target.value)} placeholder="1–31" />
+                  </label>
+                  <label>
+                    <span>done（可选）</span>
+                    <select value={doneChoice} onChange={(ev) => setDoneChoice(ev.target.value)}>
+                      <option value="">不筛选</option>
+                      <option value="true">仅已完成</option>
+                      <option value="false">仅未完成</option>
+                    </select>
+                  </label>
+                  <label>
+                    <span>date_field</span>
+                    <select value={dateField} onChange={(ev) => setDateField(ev.target.value)}>
+                      <option value="createddatetime">createddatetime</option>
+                      <option value="startdatetime">startdatetime</option>
+                      <option value="enddatetime">enddatetime</option>
+                      <option value="lastediteddatetime">lastediteddatetime</option>
+                    </select>
+                  </label>
+                </>
+              )}
+              {toolName === 'list_flowtask_projects' && (
+                <label className="tool-test-form-checkbox">
+                  <input
+                    type="checkbox"
+                    checked={includeArchived}
+                    onChange={(ev) => setIncludeArchived(ev.target.checked)}
+                  />
+                  <span>include_archived（包含已归档项目）</span>
+                </label>
+              )}
+              {toolName === 'show_task_tree_in_project' && (
+                <>
+                  <label>
+                    <span>project_id</span>
+                    <input
+                      type="text"
+                      value={projectId}
+                      onChange={(ev) => setProjectId(ev.target.value)}
+                      placeholder="可先 list_flowtask_projects 获取 id"
+                    />
+                  </label>
+                  <label className="tool-test-form-checkbox">
+                    <input
+                      type="checkbox"
+                      checked={taskTreeFullIds}
+                      onChange={(ev) => setTaskTreeFullIds(ev.target.checked)}
+                    />
+                    <span>full_task_ids（树中显示完整 UUID）</span>
+                  </label>
+                  <ToolTestIncludeFieldsMultiSelect value={taskTreeIncludeFields} onChange={setTaskTreeIncludeFields} />
+                </>
+              )}
+              <button type="submit" disabled={loading}>
+                {loading ? '执行中…' : '执行'}
+              </button>
+            </form>
+          </>
+        }
+        right={
+          <ToolTestResultPanel
+            domainPath={domainPath}
+            toolName={toolName}
+            result={result}
+            error={error}
+            requestPayload={lastRequest}
+            liveBlock={liveBlock}
+            streamedRequestJson={streamedRequestJson}
+          />
+        }
+      />
     </div>
   );
 }

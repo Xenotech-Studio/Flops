@@ -652,6 +652,87 @@
   color: #888;
 }
 
+/* show_task_tree_in_project：同一行左标题右灰字摘要 + 无背景代码区 + 复制 */
+.tool-result-task-tree-header-bar {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  margin-bottom: 0.5rem;
+  min-width: 0;
+}
+
+.tool-result-task-tree-header-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 0.95rem;
+  font-weight: 600;
+  color: #1a1a1a;
+  line-height: 1.35;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tool-result-task-tree-header-summary {
+  flex: 0 1 auto;
+  max-width: min(55%, 18rem);
+  min-width: 0;
+  font-size: 0.78rem;
+  line-height: 1.35;
+  color: #737373;
+  text-align: right;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tool-result-task-tree-header-bar > .tool-result-task-tree-header-summary:first-child:last-child {
+  margin-left: auto;
+  max-width: 100%;
+  text-align: right;
+}
+
+.tool-result-task-tree-pre-wrap {
+  position: relative;
+  margin: 0;
+}
+
+.tool-result-task-tree-copy-btn {
+  position: absolute;
+  top: 0;
+  right: 0;
+  z-index: 1;
+  padding: 0.2rem 0.5rem;
+  font-size: 0.72rem;
+  line-height: 1.2;
+  color: #525252;
+  background: rgba(255, 255, 255, 0.95);
+  border: 1px solid #e5e5e5;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.tool-result-task-tree-copy-btn:hover {
+  color: #171717;
+  border-color: #d4d4d4;
+}
+
+.tool-result-task-tree-pre {
+  margin: 0;
+  padding: 1.6rem 2.25rem 0.25rem 0;
+  background: transparent;
+  border: none;
+  color: #262626;
+  font-size: 0.8125rem;
+  line-height: 1.45;
+  white-space: pre;
+  overflow: auto;
+  max-height: min(55vh, 480px);
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+}
+
 .tool-result-flowdoc ul {
   margin: 0.35rem 0 0;
   padding-left: 1.25rem;
@@ -769,4 +850,93 @@
 .tool-test-form .tool-test-form-checkbox span {
   flex: 1;
   min-width: 0;
+}
+
+/* show_task_tree_in_project：include_task_fields 下拉多选 */
+.tool-test-multiselect {
+  position: relative;
+  margin-bottom: 0.75rem;
+}
+
+.tool-test-multiselect-label {
+  display: block;
+  font-size: 13px;
+  font-weight: 500;
+  color: #404040;
+  margin-bottom: 6px;
+}
+
+.tool-test-multiselect-trigger {
+  width: 100%;
+  box-sizing: border-box;
+  text-align: left;
+  padding: 8px 10px;
+  border: 1px solid #d4d4d4;
+  border-radius: 8px;
+  background: #fff;
+  font-size: 13px;
+  color: #171717;
+  cursor: pointer;
+}
+
+.tool-test-multiselect-trigger:hover {
+  border-color: #a3a3a3;
+}
+
+.tool-test-multiselect-panel {
+  position: absolute;
+  left: 0;
+  right: 0;
+  z-index: 30;
+  margin-top: 4px;
+  max-height: 260px;
+  overflow-y: auto;
+  border: 1px solid #e5e5e5;
+  border-radius: 8px;
+  background: #fff;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.08);
+  padding: 6px 0;
+}
+
+.tool-test-multiselect-row {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  font-size: 13px;
+  cursor: pointer;
+  color: #262626;
+}
+
+/* 覆盖 .tool-test-form label { flex-direction: column }，否则复选框与文字会上下分行 */
+.tool-test-form label.tool-test-multiselect-row {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+}
+
+.tool-test-multiselect-row:hover {
+  background: #f5f5f5;
+}
+
+.tool-test-multiselect-row input[type="checkbox"] {
+  margin: 0;
+  flex-shrink: 0;
+  width: auto;
+}
+
+.tool-test-form label.tool-test-multiselect-row span {
+  flex: 1;
+  min-width: 0;
+  font-size: 13px;
+  color: #262626;
+  line-height: 1.35;
+}
+
+.tool-test-multiselect-hint {
+  margin: 6px 0 0;
+  font-size: 12px;
+  color: #737373;
+  line-height: 1.4;
 }
