@@ -278,6 +278,15 @@ export default function Admin() {
     error: '',
     data: null,
   });
+  /** ClawHub 技能详情 API 缓存（管理端） */
+  const [clawhubDetailCache, setClawhubDetailCache] = useState({
+    loading: false,
+    forceRefreshLoading: false,
+    error: '',
+    data: null,
+    forceResult: null,
+  });
+  const [clawhubDetailSlug, setClawhubDetailSlug] = useState('');
   const [pipelineRunAllLoading, setPipelineRunAllLoading] = useState(false);
   const [modalOpen, setModalOpen] = useState(false);
   const [modalContent, setModalContent] = useState('');
@@ -1027,6 +1036,78 @@ export default function Admin() {
     }
   }, [getAuthHeaders, loadClawhubHotCache]);
 
+  const loadClawhubDetailCache = useCallback(async (opts) => {
+    const silent = opts && opts.silent;
+    if (!silent) {
+      setClawhubDetailCache((s) => ({ ...s, loading: true, error: '' }));
+    }
+    try {
+      const res = await fetch(`${API_BASE}/admin/clawhub-skill-detail-cache`, { headers: getAuthHeaders() });
+      if (!res.ok) {
+        const errDetail = await parseApiErrorDetail(res);
+        setClawhubDetailCache((s) => ({
+          ...s,
+          loading: false,
+          data: null,
+          error: errDetail,
+        }));
+        return;
+      }
+      const data = await res.json();
+      setClawhubDetailCache((s) => ({ ...s, loading: false, data, error: '' }));
+    } catch (e) {
+      setClawhubDetailCache((s) => ({
+        ...s,
+        loading: false,
+        data: null,
+        error: e?.message || String(e),
+      }));
+    }
+  }, [getAuthHeaders]);
+
+  const forceClawhubDetailRefresh = useCallback(async () => {
+    const slug = clawhubDetailSlug.trim();
+    if (!slug) {
+      setClawhubDetailCache((s) => ({ ...s, error: '请填写 skill_slug' }));
+      return;
+    }
+    setClawhubDetailCache((s) => ({
+      ...s,
+      forceRefreshLoading: true,
+      error: '',
+      forceResult: null,
+    }));
+    try {
+      const res = await fetch(`${API_BASE}/admin/clawhub-skill-detail-cache/refresh`, {
+        method: 'POST',
+        headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ skill_slug: slug }),
+      });
+      if (!res.ok) {
+        const errDetail = await parseApiErrorDetail(res);
+        setClawhubDetailCache((s) => ({
+          ...s,
+          forceRefreshLoading: false,
+          error: errDetail,
+        }));
+        return;
+      }
+      const data = await res.json();
+      setClawhubDetailCache((s) => ({
+        ...s,
+        forceRefreshLoading: false,
+        forceResult: data,
+      }));
+      await loadClawhubDetailCache({ silent: true });
+    } catch (e) {
+      setClawhubDetailCache((s) => ({
+        ...s,
+        forceRefreshLoading: false,
+        error: e?.message || String(e),
+      }));
+    }
+  }, [getAuthHeaders, clawhubDetailSlug, loadClawhubDetailCache]);
+
   /** 从在线节点聚合可选 Ollama 模型（去重），并记录持有该 tag 的 node_id */
   const resourceNodeModelOptions = useMemo(() => {
     const map = new Map();
@@ -1415,6 +1496,7 @@ export default function Admin() {
     } else if (tab === 'clawhubHot') {
       setLoading(false);
       loadClawhubHotCache();
+      loadClawhubDetailCache();
     } else if (tab === 'contextCompress') {
       loadContextCompress(filterColumn, filterValue);
     } else {
@@ -1447,6 +1529,7 @@ export default function Admin() {
     loadRnCliReleases,
     loadResourceNodes,
     loadClawhubHotCache,
+    loadClawhubDetailCache,
     loadContextCompress,
   ]);
 
@@ -1472,6 +1555,7 @@ export default function Admin() {
       loadResourceNodes();
     } else if (activeTab === 'clawhubHot') {
       loadClawhubHotCache();
+      loadClawhubDetailCache();
     } else if (activeTab === 'contextCompress') {
       loadContextCompress(filterColumn, filterValue);
     } else {
@@ -1489,6 +1573,7 @@ export default function Admin() {
     loadRnCliReleases,
     loadResourceNodes,
     loadClawhubHotCache,
+    loadClawhubDetailCache,
     loadContextCompress,
     loadData,
     updateSearchParams,
@@ -1968,7 +2053,7 @@ export default function Admin() {
               </p>
             ) : activeTab === 'clawhubHot' ? (
               <p className="admin-chc-filter-hint">
-                Playwright 抓取结果写入 Redis；用户侧 list_hot 优先读缓存。每日北京时间 01:00 若缓存日期非当日则自动后台重爬。
+                Playwright 热榜写入 Redis；用户侧 list_hot 优先读热榜缓存。技能详情 GET 另有 Redis 缓存（miss 回源 ClawHub；每日北京时间 01:00 与热榜同 tick 后台刷新超过 7 天或访问量居前 20% 的条目）。每日 01:00 若热榜缓存日期非当日则自动后台重爬热榜。
               </p>
             ) : (!filterExpanded && !filters[activeTab].column && !filters[activeTab].value) ? (
               <button
@@ -2485,6 +2570,7 @@ export default function Admin() {
               </div>
             )}
             {activeTab === 'clawhubHot' && (
+              <>
               <div className="admin-chc-panel">
                 <div className="admin-chc-toolbar">
                   <button
@@ -2493,7 +2579,7 @@ export default function Admin() {
                     onClick={() => loadClawhubHotCache()}
                     disabled={clawhubHotCache.loading || clawhubHotCache.refreshLoading}
                   >
-                    {clawhubHotCache.loading ? '加载中…' : '刷新摘要'}
+                    {clawhubHotCache.loading ? '加载中…' : '刷新热榜摘要'}
                   </button>
                   <button
                     type="button"
@@ -2572,6 +2658,109 @@ export default function Admin() {
                   <p className="admin-chc-empty">暂无数据</p>
                 )}
               </div>
+              <div className="admin-chc-panel" style={{ marginTop: '1.25rem' }}>
+                <h3 className="admin-chc-subtitle" style={{ margin: '0 0 0.75rem', fontSize: '1rem' }}>
+                  技能详情 API 缓存
+                </h3>
+                <div className="admin-chc-toolbar">
+                  <button
+                    type="button"
+                    className="admin-rn-btn admin-rn-btn--secondary"
+                    onClick={() => loadClawhubDetailCache()}
+                    disabled={clawhubDetailCache.loading || clawhubDetailCache.forceRefreshLoading}
+                  >
+                    {clawhubDetailCache.loading ? '加载中…' : '刷新摘要'}
+                  </button>
+                  <input
+                    type="text"
+                    className="filter-input"
+                    style={{ minWidth: '200px', flex: '1 1 160px' }}
+                    placeholder="skill_slug（强制刷新）"
+                    value={clawhubDetailSlug}
+                    onChange={(e) => setClawhubDetailSlug(e.target.value)}
+                    aria-label="skill_slug"
+                  />
+                  <button
+                    type="button"
+                    className="admin-rn-btn admin-rn-btn--primary"
+                    onClick={() => forceClawhubDetailRefresh()}
+                    disabled={clawhubDetailCache.forceRefreshLoading || clawhubDetailCache.loading}
+                  >
+                    {clawhubDetailCache.forceRefreshLoading ? '拉取中…' : '强制刷新该技能'}
+                  </button>
+                </div>
+                {clawhubDetailCache.error ? (
+                  <div className="admin-rn-banner admin-rn-banner--error admin-chc-banner">{clawhubDetailCache.error}</div>
+                ) : null}
+                {clawhubDetailCache.loading && !clawhubDetailCache.data ? (
+                  <p className="admin-chc-loading">加载中…</p>
+                ) : clawhubDetailCache.data ? (
+                  <>
+                    <div className="admin-chc-meta">
+                      <div>
+                        <strong>站点</strong>：{clawhubDetailCache.data.site || '—'}
+                      </div>
+                      <div>
+                        <strong>已缓存条目</strong>：{clawhubDetailCache.data.total_cached_entries ?? '—'}
+                      </div>
+                      <div>
+                        <strong>定时刷新规则</strong>：缓存 ≥ {clawhubDetailCache.data.max_age_days ?? '—'} 天，或访问量排名居前{' '}
+                        {typeof clawhubDetailCache.data.top_frac === 'number'
+                          ? `${Math.round(clawhubDetailCache.data.top_frac * 100)}%`
+                          : '—'}
+                        ；单次最多 {clawhubDetailCache.data.schedule_max_refresh ?? '—'} 条。
+                      </div>
+                    </div>
+                    {clawhubDetailCache.forceResult ? (
+                      <pre
+                        className="admin-chc-mono"
+                        style={{
+                          fontSize: '12px',
+                          maxHeight: '180px',
+                          overflow: 'auto',
+                          marginTop: '0.75rem',
+                          padding: '0.5rem',
+                          background: 'var(--admin-code-bg, rgba(0,0,0,0.06))',
+                          borderRadius: '6px',
+                        }}
+                      >
+                        {JSON.stringify(clawhubDetailCache.forceResult, null, 2)}
+                      </pre>
+                    ) : null}
+                    <div className="admin-table-panel admin-table-panel--compact admin-chc-table-wrap" style={{ marginTop: '0.75rem' }}>
+                      <div className="admin-table-panel-scroll">
+                        <table className="admin-chc-table">
+                          <thead>
+                            <tr>
+                              <th>slug</th>
+                              <th>槽位</th>
+                              <th>auth</th>
+                              <th>站内访问</th>
+                              <th>缓存天数</th>
+                              <th>刷新时间（ISO）</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {(clawhubDetailCache.data.sample || []).map((row) => (
+                              <tr key={row.index_member}>
+                                <td className="admin-chc-mono">{row.slug}</td>
+                                <td className="admin-chc-mono">{row.slot}</td>
+                                <td>{row.auth}</td>
+                                <td>{row.hits != null ? row.hits : '—'}</td>
+                                <td>{row.age_days != null ? row.age_days : '—'}</td>
+                                <td className="admin-chc-mono admin-chc-iso">{row.refreshed_at_iso || '—'}</td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  </>
+                ) : (
+                  <p className="admin-chc-empty">暂无数据</p>
+                )}
+              </div>
+              </>
             )}
             {activeTab === 'users' && (
               <div className="admin-table-panel admin-table-panel--compact">

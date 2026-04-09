@@ -15,6 +15,7 @@ import httpx
 
 import flops_clawhub_client
 import flops_clawhub_hot_cache
+import flops_clawhub_skill_detail_cache
 import flops_clawhub_skills_scrape
 
 REGISTRY_CLAWHUB = "clawhub"
@@ -236,7 +237,7 @@ async def registry_list_skill_hotspots(
         return {"success": False, "error": str(e)}
 
 
-async def registry_get_skill_detail(
+async def _fetch_skill_detail_from_clawhub(
     *,
     registry: str,
     skill_slug: str,
@@ -245,6 +246,7 @@ async def registry_get_skill_detail(
     clawhub_site: Optional[str] = None,
     token: Optional[str] = None,
     proxy: Optional[str] = None,
+    redis_client: Any = None,
 ) -> Dict[str, Any]:
     reg = str(registry or "").strip().lower()
     if reg != REGISTRY_CLAWHUB:
@@ -256,7 +258,7 @@ async def registry_get_skill_detail(
     try:
         async with flops_clawhub_client.create_clawhub_httpx_client(proxy=proxy) as client:
             registry_base = await flops_clawhub_client.discover_registry_base(
-                client, site=site, redis_client=None
+                client, site=site, redis_client=redis_client
             )
             skill_doc = await flops_clawhub_client.fetch_skill_metadata(
                 client, registry_base, slug, token=token
@@ -300,3 +302,90 @@ async def registry_get_skill_detail(
         }
     except Exception as e:
         return {"success": False, "error": str(e)}
+
+
+async def registry_get_skill_detail(
+    *,
+    registry: str,
+    skill_slug: str,
+    include_versions: bool = False,
+    versions_limit: int = 25,
+    clawhub_site: Optional[str] = None,
+    token: Optional[str] = None,
+    proxy: Optional[str] = None,
+    redis_client: Any = None,
+    use_cache: bool = True,
+    count_hit: bool = True,
+) -> Dict[str, Any]:
+    reg = str(registry or "").strip().lower()
+    slug = clawhub_api_skill_slug(skill_slug)
+    site = (clawhub_site or "").strip() or flops_clawhub_client.DEFAULT_CLAWHUB_SITE
+    site_key = flops_clawhub_skill_detail_cache.normalize_site_key(site)
+    auth = flops_clawhub_skill_detail_cache.auth_tag(token)
+
+    if (
+        use_cache
+        and redis_client
+        and reg == REGISTRY_CLAWHUB
+        and slug
+    ):
+        cached = await asyncio.to_thread(
+            flops_clawhub_skill_detail_cache.try_read_cache,
+            redis_client,
+            site_key=site_key,
+            auth=auth,
+            slug=slug,
+            include_versions=include_versions,
+            versions_limit=versions_limit,
+        )
+        if isinstance(cached, dict) and cached.get("success"):
+            if count_hit:
+                await asyncio.to_thread(
+                    flops_clawhub_skill_detail_cache.increment_hit,
+                    redis_client,
+                    site_key=site_key,
+                    slug=slug,
+                )
+            logger.info(
+                "skill_registry detail cache hit registry=%s site=%s slug=%s include_versions=%s",
+                reg,
+                site,
+                slug,
+                include_versions,
+            )
+            return cached
+
+    out = await _fetch_skill_detail_from_clawhub(
+        registry=registry,
+        skill_slug=skill_slug,
+        include_versions=include_versions,
+        versions_limit=versions_limit,
+        clawhub_site=clawhub_site,
+        token=token,
+        proxy=proxy,
+        redis_client=redis_client,
+    )
+    if (
+        out.get("success")
+        and redis_client
+        and reg == REGISTRY_CLAWHUB
+        and slug
+    ):
+        await asyncio.to_thread(
+            flops_clawhub_skill_detail_cache.write_cache,
+            redis_client,
+            site_key=site_key,
+            auth=auth,
+            slug=slug,
+            include_versions=include_versions,
+            versions_limit=versions_limit,
+            payload=out,
+        )
+        if count_hit:
+            await asyncio.to_thread(
+                flops_clawhub_skill_detail_cache.increment_hit,
+                redis_client,
+                site_key=site_key,
+                slug=slug,
+            )
+    return out

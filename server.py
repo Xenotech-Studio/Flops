@@ -903,6 +903,7 @@ async def _flops_skill_registry_dispatch(function_name: str, arguments: Any) -> 
             clawhub_site=site,
             token=token,
             proxy=proxy,
+            redis_client=redis_client_user,
         )
     return {"success": False, "error": f"Unknown registry skill tool: {function_name}"}
 
@@ -4986,6 +4987,75 @@ async def admin_clawhub_hot_cache_status(
     return flops_clawhub_hot_cache.admin_status_payload(redis_client_user, site=site)
 
 
+@app.get("/api/admin/clawhub-skill-detail-cache")
+async def admin_clawhub_skill_detail_cache_status(
+    user_id: str = Depends(get_current_user_id),
+    clawhub_site: Optional[str] = Query(None),
+):
+    """管理员：技能详情 Redis 缓存摘要（条数、命中次数、缓存年龄采样）。"""
+    key = f"user:{user_id}"
+    if not redis_client_user.exists(key):
+        raise HTTPException(status_code=404, detail="User not found")
+    user = json.loads(redis_client_user.get(key))
+    if user.get("id") not in ADMIN_USER_IDS:
+        raise HTTPException(status_code=403, detail="Access denied. Admin only.")
+    import flops_clawhub_skill_detail_cache as sdc
+
+    site = (clawhub_site or "").strip() or None
+    return sdc.admin_summary_payload(redis_client_user, site=site)
+
+
+@app.post("/api/admin/clawhub-skill-detail-cache/refresh")
+async def admin_clawhub_skill_detail_cache_refresh(
+    user_id: str = Depends(get_current_user_id),
+    body: Optional[Dict[str, Any]] = Body(None),
+):
+    """管理员：强制从 ClawHub 拉取并写回技能详情缓存（可指定仅 meta 或含版本列表）。"""
+    key = f"user:{user_id}"
+    if not redis_client_user.exists(key):
+        raise HTTPException(status_code=404, detail="User not found")
+    user = json.loads(redis_client_user.get(key))
+    if user.get("id") not in ADMIN_USER_IDS:
+        raise HTTPException(status_code=403, detail="Access denied. Admin only.")
+    if not redis_client_user:
+        raise HTTPException(status_code=503, detail="Redis not ready")
+    b = body if isinstance(body, dict) else {}
+    slug_raw = str(b.get("skill_slug") or b.get("slug") or "").strip()
+    if not slug_raw:
+        raise HTTPException(status_code=400, detail="skill_slug is required")
+    site = str(b.get("clawhub_site") or b.get("site") or "").strip() or None
+    token, proxy = _skill_registry_http_token_proxy()
+    iv_specified = "include_versions" in b
+    include_versions = bool(b.get("include_versions"))
+    versions_limit = _skill_registry_tool_limit(b.get("versions_limit"), 25, 200)
+
+    async def _one(iv: bool, vl: int) -> Dict[str, Any]:
+        return await flops_skill_registry.registry_get_skill_detail(
+            registry="clawhub",
+            skill_slug=slug_raw,
+            include_versions=iv,
+            versions_limit=vl,
+            clawhub_site=site,
+            token=token,
+            proxy=proxy,
+            redis_client=redis_client_user,
+            use_cache=False,
+            count_hit=False,
+        )
+
+    if iv_specified:
+        out = await _one(include_versions, versions_limit)
+        return {"results": [{"include_versions": include_versions, "response": out}]}
+    meta = await _one(False, 25)
+    ver = await _one(True, versions_limit)
+    return {
+        "results": [
+            {"include_versions": False, "response": meta},
+            {"include_versions": True, "response": ver},
+        ],
+    }
+
+
 @app.post("/api/admin/clawhub-hot-cache/refresh")
 async def admin_clawhub_hot_cache_refresh(
     user_id: str = Depends(get_current_user_id),
@@ -7023,6 +7093,7 @@ async def api_skill_registry_detail(
         clawhub_site=site,
         token=token,
         proxy=proxy,
+        redis_client=redis_client_user,
     )
 
 

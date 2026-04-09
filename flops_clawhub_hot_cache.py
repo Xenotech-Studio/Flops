@@ -362,6 +362,12 @@ async def scheduler_loop(redis_client: Any) -> None:
             await run_scheduled_hot_crawl_if_stale(redis_client)
         except Exception:
             logger.exception("clawhub hot cache scheduled tick failed")
+        try:
+            import flops_clawhub_skill_detail_cache as _sdc
+
+            asyncio.create_task(_sdc.run_scheduled_refresh(redis_client))
+        except Exception:
+            logger.exception("clawhub skill detail cache scheduled tick dispatch failed")
 
 
 def start_scheduler(redis_client: Any) -> None:
