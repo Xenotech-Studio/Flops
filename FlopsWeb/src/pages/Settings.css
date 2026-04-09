@@ -1661,6 +1661,168 @@ body:has(.settings-page) {
   margin-bottom: 12px;
 }
 
+.skills-hub-search-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: stretch;
+  gap: 10px;
+}
+
+.skills-hub-registry-dropdown {
+  position: relative;
+  flex-shrink: 0;
+}
+
+.skills-hub-registry-trigger {
+  display: flex;
+  align-items: center;
+  height: 100%;
+  min-height: 48px;
+  padding: 0 12px 0 14px;
+  border-radius: 14px;
+  border: 1px solid var(--color-border, #e5e7eb);
+  background: var(--color-bg-elevated, #fff);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+  cursor: pointer;
+  font-size: 13px;
+  color: var(--color-text-body, #1a1a1a);
+  transition:
+    border-color 0.15s ease,
+    box-shadow 0.15s ease;
+}
+
+.skills-hub-registry-trigger:hover {
+  border-color: var(--color-text-subtle, #9ca3af);
+}
+
+.skills-hub-registry-trigger-inner {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.skills-hub-registry-trigger-label {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--color-text-muted, #6b7280);
+}
+
+.skills-hub-registry-trigger-value {
+  font-weight: 600;
+  max-width: 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.skills-hub-registry-chevron {
+  flex-shrink: 0;
+  color: var(--color-text-muted, #6b7280);
+  transition: transform 0.2s ease;
+}
+
+.skills-hub-registry-chevron.is-open {
+  transform: rotate(180deg);
+}
+
+.skills-hub-registry-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 50;
+  min-width: 100%;
+  margin: 0;
+  padding: 6px;
+  list-style: none;
+  border-radius: 12px;
+  border: 1px solid var(--color-border, #e5e7eb);
+  background: var(--color-bg-elevated, #fff);
+  box-shadow: 0 10px 40px rgba(15, 23, 42, 0.12);
+}
+
+.skills-hub-registry-option {
+  display: block;
+  width: 100%;
+  text-align: left;
+  padding: 10px 12px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  font-size: 14px;
+  color: var(--color-text-body, #1a1a1a);
+  cursor: pointer;
+}
+
+.skills-hub-registry-option:hover {
+  background: var(--color-bg-muted, #f4f4f5);
+}
+
+.skills-hub-registry-option.is-selected {
+  font-weight: 600;
+  background: var(--color-bg-muted, #f4f4f5);
+}
+
+.skills-hub-registry-option.is-disabled {
+  cursor: not-allowed;
+  opacity: 0.72;
+  color: var(--color-text-muted, #6b7280);
+}
+
+.skills-hub-registry-option-row {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+}
+
+.skills-hub-registry-option-soon {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--color-text-subtle, #9ca3af);
+}
+
+.skills-hub-search-toolbar .skills-hub-search-bar {
+  flex: 1;
+  min-width: 200px;
+}
+
+.skills-hub-github-launch {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  flex-shrink: 0;
+  min-height: 48px;
+  padding: 0 16px;
+  border-radius: 14px;
+  border: 1px solid var(--color-border, #e5e7eb);
+  background: var(--color-bg-elevated, #fff);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--color-text-body, #1a1a1a);
+  cursor: pointer;
+  transition:
+    border-color 0.15s ease,
+    background 0.15s ease;
+}
+
+.skills-hub-github-launch:hover {
+  border-color: var(--color-text-subtle, #9ca3af);
+  background: var(--color-bg-muted, #f9fafb);
+}
+
+@media (max-width: 560px) {
+  .skills-hub-github-launch-text {
+    display: none;
+  }
+  .skills-hub-github-launch {
+    padding: 0 14px;
+  }
+}
+
 .skills-hub-search-bar {
   display: flex;
   align-items: center;
@@ -1965,6 +2127,28 @@ body:has(.settings-page) {
   color: var(--color-text-subtle, #a1a1aa);
 }
 
+.skills-hub-card-source {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  margin-top: 2px;
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+.skills-hub-card-source-label {
+  font-weight: 600;
+  color: var(--color-text-muted, #6b7280);
+}
+
+.skills-hub-card-source-sub {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10px;
+  color: var(--color-text-subtle, #a1a1aa);
+  word-break: break-all;
+}
+
 .skills-hub-skeleton-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
@@ -2012,6 +2196,77 @@ body:has(.settings-page) {
   background: var(--color-bg-muted, #f5f5f5);
   color: var(--color-text-strong, #111);
   border: 1px solid var(--color-text-strong, #111);
+}
+
+.skills-hub-banner--success {
+  background: rgba(34, 197, 94, 0.08);
+  color: var(--color-text-strong, #111);
+  border: 1px solid rgba(34, 197, 94, 0.45);
+}
+
+.skills-hub-banner--info {
+  background: var(--color-bg-muted, #f4f4f5);
+  color: var(--color-text-body, #374151);
+  border: 1px solid var(--color-border, #e4e4e7);
+}
+
+.skills-hub-installed-card {
+  cursor: default;
+}
+
+.skills-hub-installed-card-main {
+  flex: 1;
+  min-width: 0;
+  width: 100%;
+  text-align: left;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  background: transparent;
+  border: none;
+  padding: 0;
+  cursor: pointer;
+  color: inherit;
+  font: inherit;
+}
+
+.skills-hub-installed-card-actions {
+  display: flex;
+  justify-content: flex-end;
+  width: 100%;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--color-border, #e8e8ec);
+}
+
+.skills-hub-uninstall-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.78rem;
+  font-weight: 600;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--color-border, #e4e4e7);
+  background: var(--color-bg-elevated, #fff);
+  color: var(--color-text-muted, #71717a);
+  cursor: pointer;
+  transition:
+    border-color 0.15s ease,
+    color 0.15s ease,
+    background 0.15s ease;
+}
+
+.skills-hub-uninstall-btn:hover:not(:disabled) {
+  border-color: #b91c1c;
+  color: #b91c1c;
+  background: rgba(185, 28, 28, 0.06);
+}
+
+.skills-hub-uninstall-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .skills-hub-inline-loading {
@@ -2118,6 +2373,51 @@ body:has(.settings-page) {
   padding: 16px 18px 20px;
   overflow-y: auto;
   font-size: 0.88rem;
+}
+
+.skills-hub-detail-local {
+  margin: 0 0 16px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--color-border, #e4e4e7);
+  background: var(--color-bg-muted, #fafafa);
+}
+
+.skills-hub-detail-local-title {
+  margin: 0 0 10px;
+  font-size: 0.82rem;
+  font-weight: 700;
+  color: var(--color-text-strong, #111);
+}
+
+.skills-hub-detail-local-line {
+  margin: 0 0 6px;
+  font-size: 0.82rem;
+  line-height: 1.45;
+  color: var(--color-text-body, #374151);
+}
+
+.skills-hub-detail-local-line:last-of-type {
+  margin-bottom: 8px;
+}
+
+.skills-hub-detail-local-code {
+  font-size: 0.78rem;
+  word-break: break-all;
+}
+
+.skills-hub-detail-local-sub {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.76rem;
+  color: var(--color-text-muted, #6b7280);
+  word-break: break-all;
+}
+
+.skills-hub-detail-local-note {
+  margin: 0;
+  font-size: 0.75rem;
+  line-height: 1.45;
+  color: var(--color-text-subtle, #a1a1aa);
 }
 
 .skills-hub-detail-slug {
@@ -2245,5 +2545,45 @@ body:has(.settings-page) {
   line-height: 1.45;
   overflow: auto;
   max-height: 220px;
+}
+
+.skills-hub-github-modal-hint {
+  margin: 0 0 12px;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--color-text-muted, #525252);
+}
+
+.skills-hub-github-modal-hint code {
+  font-size: 12px;
+  padding: 0.1em 0.35em;
+  border-radius: 4px;
+  background: var(--color-bg-muted, #f3f4f6);
+}
+
+.skills-hub-github-advanced-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 4px 0 12px;
+  padding: 4px 0;
+  border: none;
+  background: none;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--color-text-muted, #6b7280);
+  cursor: pointer;
+}
+
+.skills-hub-github-advanced-toggle:hover {
+  color: var(--color-text-strong, #111);
+}
+
+.skills-hub-github-advanced-panel {
+  margin-bottom: 14px;
+  padding: 12px;
+  border-radius: 10px;
+  background: var(--color-bg-muted, #f4f4f5);
+  border: 1px solid var(--color-border, #e5e7eb);
 }
 

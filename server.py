@@ -223,6 +223,28 @@ class _SuppressNoisyUvicornAccessLog(logging.Filter):
         return True
 
 
+class _SuppressExecutorWebSocketUvicornErrorLog(logging.Filter):
+    """压掉 /api/ws/executor 在 uvicorn.error 里的刷屏。
+
+    - 含路径的行：WebSocket ... [accepted]、403 等（由 uvicorn 打出）。
+    - websockets 库还会打无路径的 ``connection open`` / ``connection closed``（logger 同为 uvicorn.error），
+      此处一并屏蔽；无法按 URL 区分，故其它 WebSocket（如 ``/api/flowdoc/ws``）的这两条 INFO 也会被屏蔽。
+      需要调试时可暂时去掉本 Filter 或把 uvicorn.error 调到 WARNING。
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            msg = record.getMessage()
+            if "/api/ws/executor" in msg:
+                return False
+            s = msg.strip()
+            if s == "connection open" or s == "connection closed":
+                return False
+        except Exception:
+            pass
+        return True
+
+
 def _setup_resource_node_llm_access_file_logging() -> None:
     """仅写 llmlogs/resource_node.log，不向上传播到控制台。"""
     log = logging.getLogger(RESOURCE_NODE_LLM_ACCESS_LOGGER)
@@ -1263,7 +1285,7 @@ async def execute_tool(
             if not prep.get("success"):
                 return {
                     "success": False,
-                    "error": prep.get("error") or "Skill install preparation failed",
+                    "error": _skill_install_prep_error_detail(prep.get("error") or "Skill install preparation failed"),
                 }
             inner_args = prep.get("inner_arguments")
             if not isinstance(inner_args, dict):
@@ -1295,11 +1317,14 @@ async def execute_tool(
                             extract_to_relative=rel_i,
                         )
                         try:
+                            _src_rec = inner_args.get("skill_source_record")
                             _executor_redis_merge_workspace_skill(
                                 user_id,
                                 active_device_id,
                                 skill_slug=slug_i,
                                 skill_md_relative=rel_i,
+                                skill_source=_src_rec if isinstance(_src_rec, dict) else None,
+                                replace_skill_source=True,
                             )
                         except Exception as _e2:
                             logger.warning("workspace_skills redis merge after install failed: %s", _e2)
@@ -1384,6 +1409,11 @@ async def execute_tool(
                 stream_sink=stream_sink,
                 timeout_seconds=timeout_seconds,
             )
+        if function_name == "install_skill_on_executor":
+            ex_err = _skill_install_executor_raw_error(result)
+            if ex_err:
+                _, detail = _skill_install_executor_user_message(ex_err)
+                return {"success": False, "error": detail}
         if result.get("success") is False and result.get("error"):
             return result
         try:
@@ -2114,6 +2144,7 @@ def startup_event():
     # 屏蔽部分路径的 Uvicorn 访问日志（local_executor 心跳、/api/llm/v1 LiteLLM 网关等）
     uvicorn_access = logging.getLogger("uvicorn.access")
     uvicorn_access.addFilter(_SuppressNoisyUvicornAccessLog())
+    logging.getLogger("uvicorn.error").addFilter(_SuppressExecutorWebSocketUvicornErrorLog())
     _setup_resource_node_llm_access_file_logging()
     # 会话日志：聊天请求时写入 llmlogs/<user_id>/<conversation_id>.log，不打 stdout
     _setup_session_logging()
@@ -2607,7 +2638,10 @@ async def test_tool(
         if tool_name == "install_skill_on_executor":
             prep = await _flops_prepare_local_install_skill(user_id=user_id, arguments=arguments)
             if not prep.get("success"):
-                raise HTTPException(status_code=502, detail=prep.get("error") or "Skill install preparation failed")
+                raise HTTPException(
+                    status_code=502,
+                    detail=_skill_install_prep_error_detail(prep.get("error") or "Skill install preparation failed"),
+                )
             inner_args = prep.get("inner_arguments")
             if not isinstance(inner_args, dict):
                 raise HTTPException(status_code=500, detail="Internal error: missing inner_arguments for skill install")
@@ -2650,6 +2684,10 @@ async def test_tool(
                 stream_sink=None,
                 timeout_seconds=timeout_seconds,
             )
+        if tool_name == "install_skill_on_executor":
+            ex_err = _skill_install_executor_raw_error(result)
+            if ex_err:
+                _raise_skill_install_executor_http(ex_err)
         if not result.get("success", True) and "error" in result:
             return {"success": False, "error": result["error"]}
         return result if isinstance(result, dict) else {"success": True}
@@ -2820,7 +2858,8 @@ async def test_tool_stream(
                 if tool_name == "install_skill_on_executor":
                     prep = await _flops_prepare_local_install_skill(user_id=user_id, arguments=arguments)
                     if not prep.get("success"):
-                        yield f"data: {json.dumps({'type': 'tool_result', 'index': INDEX, 'tool_name': tool_name, 'result': {'success': False, 'error': prep.get('error') or 'Skill install preparation failed'}}, ensure_ascii=False)}\n\n"
+                        _pe = _skill_install_prep_error_detail(prep.get("error") or "Skill install preparation failed")
+                        yield f"data: {json.dumps({'type': 'tool_result', 'index': INDEX, 'tool_name': tool_name, 'result': {'success': False, 'error': _pe}}, ensure_ascii=False)}\n\n"
                         return
                     inner_args = prep.get("inner_arguments")
                     if not isinstance(inner_args, dict):
@@ -2870,7 +2909,13 @@ async def test_tool_stream(
                     if x[0] == "chunk":
                         yield f"data: {json.dumps(_sse_tool_result_chunk_payload(INDEX, x[1]), ensure_ascii=False)}\n\n"
                     else:
-                        yield f"data: {json.dumps({'type': 'tool_result', 'index': INDEX, 'tool_name': tool_name, 'result': x[1]}, ensure_ascii=False)}\n\n"
+                        _r = x[1]
+                        if tool_name == "install_skill_on_executor":
+                            _ex = _skill_install_executor_raw_error(_r)
+                            if _ex:
+                                _, _det = _skill_install_executor_user_message(_ex)
+                                _r = {"success": False, "error": _det, "ok": False}
+                        yield f"data: {json.dumps({'type': 'tool_result', 'index': INDEX, 'tool_name': tool_name, 'result': _r}, ensure_ascii=False)}\n\n"
                         return
                 return
 
@@ -4181,8 +4226,59 @@ def _executor_online_state(executor_data: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _sanitize_skill_source_payload(raw: Any) -> Optional[Dict[str, Any]]:
+    """
+    与 FlopsDesktop/python_core/shared/flops_skill_source.sanitize_skill_source_record 保持语义一致。
+    仅允许 github / clawhub；字段超长截断。
+    """
+    if not isinstance(raw, dict):
+        return None
+    src = str(raw.get("source") or "").strip().lower()
+    if src not in ("github", "clawhub"):
+        return None
+    out: Dict[str, Any] = {"schema_version": 1, "source": src}
+    if isinstance(raw.get("installed_at"), str) and str(raw.get("installed_at") or "").strip():
+        out["installed_at"] = str(raw["installed_at"]).strip()[:80]
+    if isinstance(raw.get("installed_version"), str) and str(raw.get("installed_version") or "").strip():
+        out["installed_version"] = str(raw["installed_version"]).strip()[:200]
+    gh = raw.get("github")
+    if isinstance(gh, dict):
+        url = str(gh.get("url") or "").strip()[:2000]
+        ref = str(gh.get("ref") or "").strip()[:200]
+        gho: Dict[str, str] = {}
+        if url:
+            gho["url"] = url
+        if ref:
+            gho["ref"] = ref
+        if src == "github" and not gho.get("url"):
+            return None
+        if gho:
+            out["github"] = gho
+    ch = raw.get("clawhub")
+    if isinstance(ch, dict):
+        reg = str(ch.get("registry") or "clawhub").strip()[:64] or "clawhub"
+        slug = str(ch.get("slug") or "").strip()[:200]
+        ver = str(ch.get("version") or "").strip()[:200]
+        site = str(ch.get("site") or "").strip()[:500]
+        cho: Dict[str, str] = {"registry": reg}
+        if slug:
+            cho["slug"] = slug
+        if ver:
+            cho["version"] = ver
+        if site:
+            cho["site"] = site
+        if src == "clawhub" and not cho.get("slug"):
+            return None
+        out["clawhub"] = cho
+    if src == "github" and "github" not in out:
+        return None
+    if src == "clawhub" and "clawhub" not in out:
+        return None
+    return out
+
+
 def _normalize_workspace_skills_list(raw: Any) -> List[Dict[str, Any]]:
-    """规范化执行端上报的 workspace_skills（写入 Redis / 注入 runtime）。"""
+    """规范化执行端上报的 workspace_skills（写入 Redis / 注入 runtime）。skill_source 为安装来源缓存，非权威。"""
     if not isinstance(raw, list):
         return []
     out: List[Dict[str, Any]] = []
@@ -4199,6 +4295,9 @@ def _normalize_workspace_skills_list(raw: Any) -> List[Dict[str, Any]]:
             one["skill_md_relative"] = rel
         if desc:
             one["description"] = desc
+        ss = _sanitize_skill_source_payload(item.get("skill_source"))
+        if ss:
+            one["skill_source"] = ss
         out.append(one)
     return out
 
@@ -4222,8 +4321,10 @@ def _executor_redis_merge_workspace_skill(
     skill_slug: str,
     skill_md_relative: str = "",
     description: str = "",
+    skill_source: Any = None,
+    replace_skill_source: bool = False,
 ) -> None:
-    """install_skill_on_executor 成功后写入 Redis，避免仅依赖桌面下一轮心跳。"""
+    """install_skill_on_executor 成功后写入 Redis，避免仅依赖桌面下一轮心跳。skill_source 为缓存，与磁盘 flops-skill-source.json 对齐。"""
     if not redis_client_user or not user_id or not device_id or not skill_slug:
         return
     key = f"local_executor:{user_id}:{device_id}"
@@ -4237,13 +4338,50 @@ def _executor_redis_merge_workspace_skill(
         return
     skills_raw = payload.get("workspace_skills")
     skills = _normalize_workspace_skills_list(skills_raw) if isinstance(skills_raw, list) else []
+    prev = next((x for x in skills if str(x.get("skill_slug") or "").strip() == skill_slug), None)
+    merged = [x for x in skills if str(x.get("skill_slug") or "").strip() != skill_slug]
     rel = _normalize_skill_md_relative_for_slug(skill_md_relative, skill_slug)
     desc = str(description or "").strip()
-    merged = [x for x in skills if str(x.get("skill_slug") or "").strip() != skill_slug]
     entry: Dict[str, Any] = {"skill_slug": skill_slug, "skill_md_relative": rel}
     if desc:
         entry["description"] = desc
+    if replace_skill_source:
+        ss_new = _sanitize_skill_source_payload(skill_source) if skill_source is not None else None
+        if ss_new:
+            entry["skill_source"] = ss_new
+    else:
+        if prev:
+            ss_prev = _sanitize_skill_source_payload(prev.get("skill_source"))
+            if ss_prev:
+                entry["skill_source"] = ss_prev
     merged.append(entry)
+    payload["workspace_skills"] = merged
+    payload["updated_at"] = datetime.now().isoformat()
+    try:
+        redis_client_user.set(key, json.dumps(payload))
+    except Exception:
+        pass
+
+
+def _executor_redis_remove_workspace_skill(user_id: str, device_id: str, skill_slug: str) -> None:
+    """卸载成功后从 Redis 执行端条目中移除该 skill_slug（执行端随后仍会心跳同步，此处减少列表滞后）。"""
+    if not redis_client_user or not user_id or not device_id or not skill_slug:
+        return
+    key = f"local_executor:{user_id}:{device_id}"
+    if not redis_client_user.exists(key):
+        return
+    try:
+        payload = json.loads(redis_client_user.get(key))
+    except Exception:
+        return
+    if not isinstance(payload, dict):
+        return
+    skills_raw = payload.get("workspace_skills")
+    skills = _normalize_workspace_skills_list(skills_raw) if isinstance(skills_raw, list) else []
+    slug = str(skill_slug).strip()
+    merged = [x for x in skills if str(x.get("skill_slug") or "").strip() != slug]
+    if len(merged) == len(skills):
+        return
     payload["workspace_skills"] = merged
     payload["updated_at"] = datetime.now().isoformat()
     try:
@@ -5882,6 +6020,16 @@ async def ws_executor(websocket: WebSocket):
             redis_client_user.set(executor_key, json.dumps(executor_data))
             redis_client_user.sadd(f"local_executors:{user_id}", device_id)
         await websocket.send_json({"type": "auth_ok", "device_id": device_id})
+        peer = websocket.client
+        peer_s = f"{peer[0]}:{peer[1]}" if peer and len(peer) >= 2 else "?"
+        logger.info(
+            "executor websocket auth_ok user_id=%s device_id=%s device_name=%s client=%s core_version=%s",
+            user_id,
+            device_id,
+            device_name,
+            peer_s,
+            eff_core_ver or "",
+        )
 
         while True:
             raw = await websocket.receive_text()
@@ -6358,10 +6506,18 @@ async def _flops_prepare_github_skill_install(*, user_id: str, arguments: Dict[s
                 "success": False,
                 "error": f"GitHub HTTP {e.response.status_code}: {body or e.response.reason_phrase}",
             }
+        except httpx.RequestError as e:
+            # 连接超时、TLS、代理不可用、DNS、防火墙等；部署机须能直连或通过代理访问 github.com
+            detail = (str(e) or "").strip() or repr(e) or type(e).__name__
+            return {
+                "success": False,
+                "error": f"GitHub fetch failed (server cannot reach GitHub): {detail}",
+            }
         except RuntimeError as e:
             return {"success": False, "error": str(e)}
         except Exception as e:
-            return {"success": False, "error": f"GitHub fetch failed: {e}"}
+            detail = (str(e) or "").strip() or repr(e) or type(e).__name__
+            return {"success": False, "error": f"GitHub fetch failed: {detail}"}
 
         safe_o = _flops_sanitize_cos_path_segment(owner)
         safe_r = _flops_sanitize_cos_path_segment(repo)
@@ -6404,6 +6560,11 @@ async def _flops_prepare_github_skill_install(*, user_id: str, arguments: Dict[s
         "installed_version": f"github:{resolved_ref}",
         "strip_single_archive_root": True,
         "timeout_seconds": min(1800, int(TOOL_TIMEOUT_CAP_SECONDS)),
+        "skill_source_record": {
+            "source": "github",
+            "github": {"url": raw_url.strip()[:2000], "ref": resolved_ref},
+            "installed_version": f"github:{resolved_ref}",
+        },
     }
     return {"success": True, "inner_arguments": inner}
 
@@ -6560,7 +6721,18 @@ async def _flops_prepare_local_install_skill(*, user_id: str, arguments: Dict[st
         "overwrite": overwrite,
         "slug": slug,
         "installed_version": resolved_version,
+        "strip_single_archive_root": True,
         "timeout_seconds": min(1800, int(TOOL_TIMEOUT_CAP_SECONDS)),
+        "skill_source_record": {
+            "source": "clawhub",
+            "clawhub": {
+                "registry": reg_id,
+                "slug": slug,
+                "version": resolved_version,
+                "site": site,
+            },
+            "installed_version": resolved_version,
+        },
     }
     return {"success": True, "inner_arguments": inner}
 
@@ -6615,10 +6787,76 @@ def _tool_wait_timeout_seconds(tool_name: str, arguments: Dict[str, Any]) -> flo
         return max(1.0, min(float(s), cap))
     if tool_name == "_flops_invoke_skill_prepare":
         return min(120.0, cap)
+    if tool_name == "_flops_uninstall_skill":
+        return min(120.0, cap)
     # 其它 local_*（读文件、列目录等）：不在 schema 暴露超时时，服务端等待一天即可
     if (tool_name or "").startswith("local_"):
         return cap
     return cap
+
+
+def _skill_install_prep_error_detail(raw: Optional[str]) -> str:
+    """服务端准备阶段（拉 GitHub / COS / Redis），与执行端、仓库布局区分。"""
+    base = str(raw or "").strip() or "Skill install preparation failed"
+    if base.startswith("【服务端准备】"):
+        return base
+    return f"【服务端准备】{base}"
+
+
+def _skill_install_executor_raw_error(result: Any) -> Optional[str]:
+    """执行端 _flops_install_skill_extract 返回 ok:false，或 WS 层 success:false。"""
+    if not isinstance(result, dict):
+        return None
+    if result.get("success") is False:
+        e = result.get("error")
+        if e is None:
+            return "执行端任务失败"
+        s = str(e).strip()
+        return s or "执行端任务失败"
+    if result.get("ok") is False:
+        e = result.get("error")
+        if e is None:
+            return "执行端安装失败"
+        s = str(e).strip()
+        return s or "执行端安装失败"
+    return None
+
+
+def _skill_install_executor_user_message(err: str) -> Tuple[int, str]:
+    """(HTTP 状态码, 给用户看的 detail)，区分仓库布局 / 执行端拉包 / 其它。"""
+    e = str(err or "").strip() or "执行端安装失败"
+    low = e.lower()
+    if "skill.md" in low and ("skill root" in low or "no skill.md" in low):
+        return (
+            422,
+            "【仓库布局】解压后目录根下没有 SKILL.md（不是「连不上 GitHub」）。"
+            "请使用根目录含 SKILL.md 的单技能仓库。详情："
+            + e,
+        )
+    if "target directory already exists" in low:
+        return (409, f"【执行端】{e}")
+    if "download failed" in low:
+        return (
+            502,
+            "【执行端下载安装包】由执行端从服务端缓存 URL 拉取，与「服务端访问 GitHub」不是同一环节；"
+            f"请检查执行端网络/代理/证书。{e}",
+        )
+    if "failed to extract" in low:
+        return (422, f"【执行端解压】{e}")
+    if "exceeds max" in low or "payload exceeds" in low:
+        return (422, f"【执行端】{e}")
+    if low.startswith("timeout"):
+        return (504, f"【执行端超时】{e}")
+    return (422, f"【执行端安装】{e}")
+
+
+def _raise_skill_install_executor_http(err: str) -> None:
+    code, detail = _skill_install_executor_user_message(err)
+    raise HTTPException(status_code=code, detail=detail)
+
+
+def _raise_executor_skill_uninstall_http(err: str) -> None:
+    raise HTTPException(status_code=422, detail=f"卸载失败：{err}")
 
 
 async def _send_run_tool_and_wait_stream(
@@ -6870,7 +7108,10 @@ async def api_skill_registry_install_to_executor(
 
     prep = await _flops_prepare_local_install_skill(user_id=user_id, arguments=arguments)
     if not prep.get("success"):
-        raise HTTPException(status_code=502, detail=prep.get("error") or "Skill install preparation failed")
+        raise HTTPException(
+            status_code=502,
+            detail=_skill_install_prep_error_detail(prep.get("error") or "Skill install preparation failed"),
+        )
     inner_args = prep.get("inner_arguments")
     if not isinstance(inner_args, dict):
         raise HTTPException(status_code=500, detail="Internal error: missing inner_arguments for skill install")
@@ -6885,9 +7126,114 @@ async def api_skill_registry_install_to_executor(
         stream_sink=None,
         timeout_seconds=timeout_seconds,
     )
-    if isinstance(result, dict) and not result.get("success", True) and result.get("error"):
-        raise HTTPException(status_code=502, detail=str(result.get("error")))
+    ex_err = _skill_install_executor_raw_error(result)
+    if ex_err:
+        _raise_skill_install_executor_http(ex_err)
+    if isinstance(result, dict) and result.get("ok") is True:
+        try:
+            slug_i = _normalize_clawhub_skill_slug(str(inner_args.get("slug") or ""))
+            if slug_i and active_device_id:
+                rel_i = str(result.get("extract_to_relative") or inner_args.get("extract_to_relative") or "").strip()
+                if not rel_i:
+                    rel_i = _flops_default_skill_install_relative(slug_i)
+                src_rec = inner_args.get("skill_source_record")
+                _executor_redis_merge_workspace_skill(
+                    user_id,
+                    active_device_id,
+                    skill_slug=slug_i,
+                    skill_md_relative=rel_i,
+                    skill_source=src_rec if isinstance(src_rec, dict) else None,
+                    replace_skill_source=True,
+                )
+        except Exception as _e:
+            logger.warning("workspace_skills redis merge after web install failed: %s", _e)
     return result if isinstance(result, dict) else {"success": True}
+
+
+@app.post("/api/skill-registry/uninstall-from-executor")
+async def api_skill_registry_uninstall_from_executor(
+    request: Request,
+    user_id: str = Depends(get_current_user_id),
+):
+    """
+    从指定在线执行端工作区卸载技能：删除 .flops/skills/<slug> 或 skills/<slug>（以 SKILL.md 所在目录为准）。
+    body: executor_id, skill_slug 必填；skill_md_relative 建议填写（与「已安装」列表一致），以便多路径时精确定位。
+    """
+    if not redis_client_user:
+        raise HTTPException(status_code=503, detail="Redis not ready")
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="JSON object body required")
+    executor_id = str(body.get("executor_id") or "").strip()
+    skill_slug = str(body.get("skill_slug") or body.get("slug") or "").strip()
+    skill_md_relative = str(body.get("skill_md_relative") or "").strip()
+    if not executor_id:
+        raise HTTPException(status_code=400, detail="executor_id is required")
+    if not skill_slug and not skill_md_relative:
+        raise HTTPException(status_code=400, detail="skill_slug or skill_md_relative is required")
+    resolved = _resolve_executor_id(user_id, executor_id)
+    if not resolved.get("ok"):
+        if resolved.get("reason") == "ambiguous":
+            raise HTTPException(
+                status_code=400,
+                detail=f"Executor selector '{executor_id}' is ambiguous. Candidates: {resolved.get('candidates') or []}",
+            )
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Executor '{executor_id}' is not registered. "
+                f"Available ids: {resolved.get('available_device_ids') or []}"
+            ),
+        )
+    active_device_id = str(resolved.get("device_id") or "").strip()
+    executor_key = f"local_executor:{user_id}:{active_device_id}"
+    if not redis_client_user.exists(executor_key):
+        raise HTTPException(status_code=400, detail=f"Executor {active_device_id} is offline")
+    try:
+        executor_data = json.loads(redis_client_user.get(executor_key))
+    except Exception:
+        executor_data = {}
+    executor_state = _executor_online_state(executor_data)
+    if not executor_state.get("online"):
+        raise HTTPException(status_code=400, detail=f"Executor {active_device_id} is offline")
+    executor_caps = executor_data.get("capabilities") if isinstance(executor_data, dict) else []
+    if not isinstance(executor_caps, list):
+        executor_caps = []
+    missing = [c for c in (LOCAL_TOOL_CAPABILITY_REQUIREMENTS.get("install_skill_on_executor") or []) if c not in executor_caps]
+    if missing:
+        raise HTTPException(status_code=400, detail=f"Executor missing capabilities: {missing}")
+
+    inner_args: Dict[str, Any] = {}
+    if skill_slug:
+        inner_args["skill_slug"] = skill_slug
+    if skill_md_relative:
+        inner_args["skill_md_relative"] = skill_md_relative
+    task_id = uuid.uuid4().hex
+    timeout_seconds = _tool_wait_timeout_seconds("_flops_uninstall_skill", inner_args)
+    result = await _send_run_tool_and_wait_stream(
+        user_id=user_id,
+        device_id=active_device_id,
+        task_id=task_id,
+        tool_name="_flops_uninstall_skill",
+        arguments=inner_args,
+        stream_sink=None,
+        timeout_seconds=timeout_seconds,
+    )
+    ex_err = _skill_install_executor_raw_error(result)
+    if ex_err:
+        _raise_executor_skill_uninstall_http(ex_err)
+    slug_done = str(skill_slug or "").strip()
+    if isinstance(result, dict) and str(result.get("skill_slug") or "").strip():
+        slug_done = str(result.get("skill_slug")).strip()
+    if slug_done:
+        try:
+            _executor_redis_remove_workspace_skill(user_id, active_device_id, slug_done)
+        except Exception:
+            pass
+    return result if isinstance(result, dict) else {"ok": True}
 
 
 @app.post("/api/conversations")
