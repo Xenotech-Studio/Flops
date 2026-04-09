@@ -22,7 +22,7 @@
   `server._list_online_local_executors`、`server._load_executor_memory`、`server._session_default_executor_id_for_prompt`、
   `server.build_available_tools_for_chat`（含 `skill_overlay_packages`），与流式 chat 循环对齐。
 - **默认不指定 `--conversation` = 模拟一条「刚开局」的对话**：用户只有那一句示例问句；会话级字段为空（无 skill 索引、无 overlay、无已选默认执行端），
-  已打开工具包仅由下方 `MOCK_OPENED_PACKAGES` 决定。在线执行端列表仍从 Redis 读真值（与「新对话第一步」时服务器能看到哪些机器在线一致）。
+  已打开工具包仅由下方 `MOCK_OPENED_PACKAGES` 决定（默认含 `/tools/planning` 与 `/tools/web_search`）。在线执行端列表仍从 Redis 读真值（与「新对话第一步」时服务器能看到哪些机器在线一致）。
 - **`--conversation`（可选）**：仅当你要对照**某条已存在的真实会话**（已打开包、技能索引、invoke 后的 overlay、绑定 agent 等）与线上一致时再传；
   用 `load_merged_conversation` 读 Redis，不写回。不是模拟新对话所必需。
 - **`--conversation latest`**：不手写 UUID，自动选该用户在 Redis 里**最近更新**的一条会话（与 `GET /api/conversations` 列表排序规则一致：`conversations:{user_id}` 集合 + 根键 `updated_at` 倒序）。
@@ -44,7 +44,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 # 无 --conversation 时模拟已打开的工具包（改这里即可换一组包做测试）
 MOCK_OPENED_PACKAGES = [
     # "/tools/general",
-    "/tools/web_search",
+    "/tools/planning",  # Planning：get_tasks、list_flowtask_projects、show_task_tree_in_project
+    "/tools/web_search",  # Web search：search_engine、read_pages
 ]
 
 import redis

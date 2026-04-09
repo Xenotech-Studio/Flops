@@ -49,13 +49,16 @@ async def get_tasks_from_flowtask(user_id: str, access_token: str, project_id: s
             logger.error(f"调用 FlowTaskServer API 失败: {e}")
             raise Exception(f"无法连接到 FlowTaskServer: {str(e)}")
 
-async def get_projects_from_flowtask(user_id: str, access_token: str):
+async def get_projects_from_flowtask(
+    user_id: str, access_token: str, *, include_archived: bool = False
+):
     """
     从 FlowTaskServer 获取项目列表
     
     Args:
         user_id: 用户ID
         access_token: 访问令牌
+        include_archived: 为 True 时包含已归档项目（传 include_archived=1）
     
     Returns:
         list: 项目列表
@@ -63,9 +66,11 @@ async def get_projects_from_flowtask(user_id: str, access_token: str):
     async with httpx.AsyncClient() as client:
         params = {
             "user_id": user_id,
-            "access_token": access_token
+            "access_token": access_token,
         }
-        
+        if include_archived:
+            params["include_archived"] = "1"
+
         try:
             response = await client.get(
                 f"{FLOWTASK_SERVER_URL}/api/projects",

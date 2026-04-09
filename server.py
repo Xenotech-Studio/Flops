@@ -64,7 +64,12 @@ from tools.navigation import (
     select_default_executor_for_current_session_handler,
 )
 from tools.general.tools import get_current_time_handler, get_moon_phase_handler, get_weather_handler, get_lunar_calendar_handler
-from tools.flowtask.tools import get_tasks_handler
+from tools.flowtask.tools import (
+    TASK_TREE_EXTRA_FIELD_KEYS,
+    get_tasks_handler,
+    list_flowtask_projects_handler,
+    show_task_tree_in_project_handler,
+)
 from tools.search_engine import multi_web_search_handler, goal_reading_handler
 from tools.auxiliary_litellm import (
     auxiliary_task_litellm_bundle,
@@ -344,7 +349,7 @@ def init_tool_registry():
                         "package_paths": {
                             "type": "array",
                             "items": {"type": "string"},
-                            "description": "要打开的工具包路径列表，例如 ['/tools/general','/tools/flowtask']",
+                            "description": "要打开的工具包路径列表，例如 ['/tools/general','/tools/planning']（Planning 工具包）",
                         }
                     },
                     "required": ["package_paths"],
@@ -453,15 +458,15 @@ def init_tool_registry():
     
     # 新系统：不再注册 exit_tool_package / enter_tool_package
     
-    # 注册 FlowTask 工具（/tools/flowtask 路径）
+    # 注册 Planning 工具包（路径 /tools/planning）
     register_tool(
-        "/tools/flowtask",
+        "/tools/planning",
         "get_tasks",
         {
             "type": "function",
             "function": {
                 "name": "get_tasks",
-                "description": "获取当前用户的任务列表。默认返回当前用户的所有任务（包括所有项目中的任务）。支持按日期和完成状态过滤。",
+                "description": "获取当前用户的任务列表。默认返回当前用户的所有任务（包括所有项目中的任务）。支持按日期和完成状态过滤。返回的每条任务中 id 为完整 UUID；若在 show_task_tree_in_project 树文本中只看到 8 位十六进制，那是同一 id 的缩写（无连字符十六进制前 8 位），FlowTask 服务端对多数「指向已有任务」的接口也接受这种前缀形式（全库唯一时）。",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -483,7 +488,7 @@ def init_tool_registry():
                         },
                         "date_field": {
                             "type": "string",
-                            "description": "用于过滤的日期字段（可选，默认 'createddatetime'）。重要提示：如果要查询任务的截止日期，应使用 'enddatetime'；如果要查询任务的创建时间，使用 'createddatetime'；如果要查询任务的开始时间，使用 'startdatetime'。可选值：'createddatetime'（创建时间）、'startdatetime'（开始时间）、'enddatetime'（截止时间/到期时间，常用于查询今天或未来的任务）、'lastediteddatetime'（最后编辑时间）。",
+                            "description": "用于过滤的日期字段（可选，默认 'createddatetime'）。FlowTask 中 startdatetime=时段开始，enddatetime=截止/DDL（二者不可混用；查 DDL 必须用 enddatetime，勿用 startdatetime 代替）。创建时间用 createddatetime；最后编辑用 lastediteddatetime。可选值：createddatetime、startdatetime、enddatetime、lastediteddatetime。",
                             "enum": ["createddatetime", "startdatetime", "enddatetime", "lastediteddatetime"]
                         }
                     },
@@ -492,6 +497,64 @@ def init_tool_registry():
             }
         },
         get_tasks_handler
+    )
+
+    register_tool(
+        "/tools/planning",
+        "list_flowtask_projects",
+        {
+            "type": "function",
+            "function": {
+                "name": "list_flowtask_projects",
+                "description": "列出当前用户在 FlowTask 中的全部项目（id、名称、是否已归档）。列表中始终含默认个人项目：project_id 为「登录用户 id + _personal」（例 steven → steven_personal）；无需创建、不可删除，适合个人规划与杂务。查看任务树时先取 project_id 再调用 show_task_tree_in_project。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "include_archived": {
+                            "type": "boolean",
+                            "description": "是否包含已归档项目，默认 false。",
+                        }
+                    },
+                    "required": [],
+                },
+            },
+        },
+        list_flowtask_projects_handler,
+    )
+
+    register_tool(
+        "/tools/planning",
+        "show_task_tree_in_project",
+        {
+            "type": "function",
+            "function": {
+                "name": "show_task_tree_in_project",
+                "description": "展示指定 FlowTask 项目内的任务层次结构，文本格式类似 Linux tree（├── / └── / │）。层级与画布主父（primaryParentId / childrenId）一致。FlowTask 中子相对父的语义是「前置」：子任务应先推进，再收束到父所代表的阶段/目标；读树时可理解为从具体事项逐步走向最终要达成的结果（详见 Planning 包系统说明）。可折叠且已折叠的里程碑类节点（milestone、chore_area、periodic 等）不展开子树，仅一行提示「共 N 条子内容已折叠」；其 childrenId 子图内的节点也不会在树中其它位置重复列出。默认括号里的任务 id **不是完整 id**：仅为完整 UUID 去掉连字符后的**前 8 位十六进制**（省上下文）；完整 id 为 36 字符 UUID。多数 FlowTask「指向已有任务」的接口支持用**任意长度的十六进制前缀**代替完整 id（全库唯一即可）；若前缀冲突服务端会报歧义，此时设 full_task_ids=true 查看完整 UUID 或加长前缀。详见已打开的 Planning 工具包系统说明。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "project_id": {
+                            "type": "string",
+                            "description": "项目 ID。可先调用 list_flowtask_projects 获取。",
+                        },
+                        "full_task_ids": {
+                            "type": "boolean",
+                            "description": "为 true 时在树中显示完整任务 UUID（前缀冲突或必须复制整 id 时用）；默认 false 为 8 位缩写（非完整 id，含义见工具说明与 Planning 包系统提示）。",
+                        },
+                        "include_task_fields": {
+                            "type": "array",
+                            "items": {
+                                "type": "string",
+                                "enum": sorted(TASK_TREE_EXTRA_FIELD_KEYS),
+                            },
+                            "description": "可选。每项任务行末尾追加展示的字段（多选，顺序即输出顺序）。startdatetime 仅=时段/区间开始（非 DDL）；enddatetime=截止/DDL（与 start 不可混用，见 Planning 包系统说明）。还可选：lastediteddatetime、createddatetime、completed_time、priority、note、type、doing（仅进行中显示）、acceptance_status、creator、users。done_quality 已弃用，映射为 acceptance_status。",
+                        },
+                    },
+                    "required": ["project_id"],
+                },
+            },
+        },
+        show_task_tree_in_project_handler,
     )
 
     # 天气查询：覆盖 Open-Meteo 能力（当前、历史、预报；按日/按小时；可指定变量）
@@ -604,7 +667,7 @@ def init_tool_registry():
 
     # 搜索引擎：可传一条或多条搜索句，并行搜索后合并去重；数量由「每条 query 要的结果数」控制，默认 10
     register_tool(
-        "/tools/search_engine",
+        "/tools/web_search",
         "search_engine",
         {
             "type": "function",
@@ -637,7 +700,7 @@ def init_tool_registry():
 
     # 读页面：对指定 URL 抓取并理解，与 search_engine 同包；goal 可选
     register_tool(
-        "/tools/search_engine",
+        "/tools/web_search",
         "read_pages",
         {
             "type": "function",
@@ -1588,6 +1651,48 @@ async def execute_tool(
                     )
                 else:
                     result = await handler(user_id=user_id, access_token=access_token)
+            elif function_name == "list_flowtask_projects":
+                access_token = get_user_access_token(user_id)
+                if not access_token:
+                    return {
+                        "success": False,
+                        "error": "无法获取用户的访问令牌，请确保用户已登录 FlowTask",
+                    }
+                include_archived = False
+                if isinstance(arguments, dict):
+                    raw = arguments.get("include_archived")
+                    if raw is not None:
+                        include_archived = bool(raw)
+                result = await handler(
+                    user_id=user_id,
+                    access_token=access_token,
+                    include_archived=include_archived,
+                )
+            elif function_name == "show_task_tree_in_project":
+                access_token = get_user_access_token(user_id)
+                if not access_token:
+                    return {
+                        "success": False,
+                        "error": "无法获取用户的访问令牌，请确保用户已登录 FlowTask",
+                    }
+                project_id = None
+                full_task_ids = False
+                include_task_fields = None
+                if isinstance(arguments, dict):
+                    project_id = arguments.get("project_id")
+                    raw_full = arguments.get("full_task_ids")
+                    if raw_full is not None:
+                        full_task_ids = bool(raw_full)
+                    include_task_fields = arguments.get("include_task_fields")
+                if project_id is not None:
+                    project_id = str(project_id).strip()
+                result = await handler(
+                    user_id=user_id,
+                    access_token=access_token,
+                    project_id=project_id or "",
+                    full_task_ids=full_task_ids,
+                    include_task_fields=include_task_fields,
+                )
             elif function_name in ("search_engine", "read_pages"):
                 # 读页/搜索筛选用「与主模型同供应商」的小快模型 + 对应 Key（勿用主模型 ID + OpenRouter Key）
                 _b = auxiliary_task_litellm_bundle(get_user_selected_model(user_id) or "", "web_read")
@@ -2570,6 +2675,7 @@ TOOLS_TESTABLE = frozenset({
     "typer_test", "progress_test", "generate_article_test",
     "local_list_files", "local_read_file", "local_write_file", "local_edit_file", "local_exec_command", "local_detect_run_summary", "install_skill_on_executor", "invoke_skill_on_executor", "list_workspace_skills_on_executor", "local_cursor_agent", "local_cursor_agent_list_sessions",
     "get_doc_tree", "delete_doc", "move_doc", "read_doc", "import_to_doc",
+    "get_tasks", "list_flowtask_projects", "show_task_tree_in_project",
 })
 
 
@@ -2580,7 +2686,7 @@ async def test_tool(
 ):
     """
     执行单个工具调用（仅用于 Web 工具测试页）。
-    body: { "domain_path": "/tools/search_engine", "tool_name": "search_engine", "arguments": {...} }
+    body: { "domain_path": "/tools/web_search", "tool_name": "search_engine", "arguments": {...} }
     仅允许 TOOLS_TESTABLE 中的工具。
     """
     domain_path = (request.get("domain_path") or "").strip()
@@ -2697,6 +2803,27 @@ async def test_tool(
         if domain_path != "/tools/skills":
             raise HTTPException(status_code=400, detail="list_workspace_skills_on_executor requires domain_path=/tools/skills")
         return _list_workspace_skills_payload(user_id, {}, arguments)
+
+    if tool_name in ("get_tasks", "list_flowtask_projects", "show_task_tree_in_project"):
+        if domain_path != "/tools/planning":
+            raise HTTPException(
+                status_code=400,
+                detail="Planning tools require domain_path=/tools/planning",
+            )
+        _tc = SimpleNamespace(
+            function=SimpleNamespace(
+                name=tool_name,
+                arguments=json.dumps(arguments, ensure_ascii=False),
+            )
+        )
+        return await execute_tool(
+            _tc,
+            tool_domains=[domain_path],
+            user_id=user_id,
+            conversation_id="tool-test",
+            client_ip=None,
+            stream_sink=None,
+        )
 
     handler = get_tool_handler(domain_path, tool_name)
     if not handler:
@@ -6347,7 +6474,7 @@ def _conversation_apply_invoke_skill(
     conv = load_merged_conversation(redis_client_user, key)
     if not isinstance(conv, dict):
         return
-    validated = [p for p in open_tool_packages if isinstance(p, str) and _valid_skill_overlay_package_path(p)]
+    validated = [p.strip() for p in open_tool_packages if isinstance(p, str) and _valid_skill_overlay_package_path(p)]
     conv["skill_tool_package_overlay"] = validated
     inj = str(body or "")
     ao = str(args_optional or "").strip()
