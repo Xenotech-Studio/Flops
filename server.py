@@ -111,21 +111,28 @@ from tools.conversation_redis_store import (
     read_message_count_only,
     save_merged_conversation,
 )
+from tools.flowdoc.client import get_item as flowdoc_client_get_item
 from tools.flowdoc.tools import (
     TOOL_DELETE_DOC,
+    TOOL_EDIT_DOC_AS_MD,
     TOOL_GET_DOC_TREE,
-    TOOL_IMPORT_TO_DOC,
     TOOL_MOVE_DOC,
+    TOOL_PATCH_DOC_AS_MD,
     TOOL_READ_DOC,
     TOOL_START_DOC_RECORDING,
     TOOL_STOP_DOC_RECORDING,
+    TOOL_WRITE_DOC_AS_MD,
+    _pair_old_new_from_payload,
+    _parse_replace_all_flag,
     delete_doc_handler,
+    edit_doc_as_md_handler,
     get_doc_tree_handler,
-    import_to_doc_handler,
     move_doc_handler,
+    patch_doc_as_md_handler,
     read_doc_handler,
     start_doc_recording_handler,
     stop_doc_recording_handler,
+    write_doc_as_md_handler,
 )
 from tools.stream_test import typer_test_handler, progress_test_handler, generate_article_test_handler
 from prompts import (
@@ -740,7 +747,9 @@ def init_tool_registry():
     register_tool("/tools/flowdoc", "delete_doc", TOOL_DELETE_DOC, delete_doc_handler)
     register_tool("/tools/flowdoc", "move_doc", TOOL_MOVE_DOC, move_doc_handler)
     register_tool("/tools/flowdoc", "read_doc", TOOL_READ_DOC, read_doc_handler)
-    register_tool("/tools/flowdoc", "import_to_doc", TOOL_IMPORT_TO_DOC, import_to_doc_handler)
+    register_tool("/tools/flowdoc", "write_doc_as_md", TOOL_WRITE_DOC_AS_MD, write_doc_as_md_handler)
+    register_tool("/tools/flowdoc", "edit_doc_as_md", TOOL_EDIT_DOC_AS_MD, edit_doc_as_md_handler)
+    register_tool("/tools/flowdoc", "patch_doc_as_md", TOOL_PATCH_DOC_AS_MD, patch_doc_as_md_handler)
 
     # 临时流式测试工具（需打开「开发/测试工具包」/tools/dev）
     register_tool(
@@ -1144,6 +1153,7 @@ async def execute_tool(
     conversation_id: str,
     client_ip: Optional[str] = None,
     stream_sink: Optional[Callable[[dict], None]] = None,
+    flops_authorization: Optional[str] = None,
 ):
     """
     执行工具。流式「写什么、何时写」由可选的 stream_sink 决定（见本文件「工具流式：封装边界」注释块）。
@@ -1720,16 +1730,24 @@ async def execute_tool(
                 else:
                     result = await handler(arguments)
             elif function_name == "get_doc_tree":
-                base_url, auth_header = _get_flowdoc_config(user_id, conversation_id)
+                base_url, auth_header = _get_flowdoc_config(
+                    user_id, conversation_id, flops_authorization=flops_authorization
+                )
                 if not base_url:
                     result = {"success": False, "error": "未配置 FLOWDOC_API_BASE_URL，无法获取文档树"}
                 elif not auth_header:
                     result = {"success": False, "error": "未配置 FlowDoc 认证（会话 flowdoc_auth_header 或环境变量 FLOWDOC_AUTH_HEADER）"}
                 else:
                     root_id = (arguments.get("root_id") if isinstance(arguments, dict) else None) or None
-                    result = await handler(root_id=root_id, base_url=base_url, auth_header=auth_header)
+                    result = await handler(
+                        root_id=root_id,
+                        base_url=base_url,
+                        auth_header=auth_header,
+                    )
             elif function_name == "start_doc_recording":
-                base_url, auth_header = _get_flowdoc_config(user_id, conversation_id)
+                base_url, auth_header = _get_flowdoc_config(
+                    user_id, conversation_id, flops_authorization=flops_authorization
+                )
                 if not base_url:
                     result = {"success": False, "error": "未配置 FLOWDOC_API_BASE_URL，无法创建文档"}
                 elif not auth_header:
@@ -1747,7 +1765,9 @@ async def execute_tool(
                 doc_id = (arguments.get("doc_id") if isinstance(arguments, dict) else None) or ""
                 result = await handler(doc_id=doc_id)
             elif function_name == "delete_doc":
-                base_url, auth_header = _get_flowdoc_config(user_id, conversation_id)
+                base_url, auth_header = _get_flowdoc_config(
+                    user_id, conversation_id, flops_authorization=flops_authorization
+                )
                 if not base_url:
                     result = {"success": False, "error": "未配置 FLOWDOC_API_BASE_URL，无法删除文档"}
                 elif not auth_header:
@@ -1758,7 +1778,9 @@ async def execute_tool(
                         item_ids = [item_ids] if item_ids else []
                     result = await handler(item_ids=item_ids, base_url=base_url, auth_header=auth_header)
             elif function_name == "move_doc":
-                base_url, auth_header = _get_flowdoc_config(user_id, conversation_id)
+                base_url, auth_header = _get_flowdoc_config(
+                    user_id, conversation_id, flops_authorization=flops_authorization
+                )
                 if not base_url:
                     result = {"success": False, "error": "未配置 FLOWDOC_API_BASE_URL，无法移动文档"}
                 elif not auth_header:
@@ -1773,7 +1795,9 @@ async def execute_tool(
                         auth_header=auth_header,
                     )
             elif function_name == "read_doc":
-                base_url, auth_header = _get_flowdoc_config(user_id, conversation_id)
+                base_url, auth_header = _get_flowdoc_config(
+                    user_id, conversation_id, flops_authorization=flops_authorization
+                )
                 if not base_url:
                     result = {"success": False, "error": "未配置 FLOWDOC_API_BASE_URL，无法读取文档"}
                 elif not auth_header:
@@ -1781,21 +1805,92 @@ async def execute_tool(
                 else:
                     doc_id = (arguments.get("doc_id") if isinstance(arguments, dict) else None) or ""
                     result = await handler(doc_id=doc_id, base_url=base_url, auth_header=auth_header)
-            elif function_name == "import_to_doc":
-                base_url, auth_header = _get_flowdoc_config(user_id, conversation_id)
+                    if (
+                        isinstance(result, dict)
+                        and result.get("success")
+                        and isinstance(result.get("markdown"), str)
+                    ):
+                        _flowdoc_mark_read_ok(user_id, conversation_id, doc_id)
+            elif function_name == "write_doc_as_md":
+                base_url, auth_header = _get_flowdoc_config(
+                    user_id, conversation_id, flops_authorization=flops_authorization
+                )
                 if not base_url:
-                    result = {"success": False, "error": "未配置 FLOWDOC_API_BASE_URL，无法导入文档"}
+                    result = {"success": False, "error": "未配置 FLOWDOC_API_BASE_URL，无法写入文档"}
                 elif not auth_header:
                     result = {"success": False, "error": "未配置 FlowDoc 认证"}
                 else:
                     doc_id = (arguments.get("doc_id") if isinstance(arguments, dict) else None) or ""
                     markdown = (arguments.get("markdown") if isinstance(arguments, dict) else None) or ""
-                    result = await handler(
-                        doc_id=doc_id,
-                        markdown=markdown,
-                        base_url=base_url,
-                        auth_header=auth_header,
-                    )
+                    _gate_w = _flowdoc_require_recent_read(user_id, conversation_id, doc_id)
+                    if _gate_w:
+                        result = {"success": False, "error": _gate_w}
+                    else:
+                        result = await handler(
+                            doc_id=doc_id,
+                            markdown=markdown,
+                            base_url=base_url,
+                            auth_header=auth_header,
+                        )
+                        if isinstance(result, dict) and result.get("success"):
+                            _flowdoc_clear_read_ok(user_id, conversation_id, doc_id)
+            elif function_name == "edit_doc_as_md":
+                base_url, auth_header = _get_flowdoc_config(
+                    user_id, conversation_id, flops_authorization=flops_authorization
+                )
+                if not base_url:
+                    result = {"success": False, "error": "未配置 FLOWDOC_API_BASE_URL，无法编辑文档"}
+                elif not auth_header:
+                    result = {"success": False, "error": "未配置 FlowDoc 认证"}
+                else:
+                    doc_id = (arguments.get("doc_id") if isinstance(arguments, dict) else None) or ""
+                    payload = arguments if isinstance(arguments, dict) else {}
+                    old_s, new_s, pair_err = _pair_old_new_from_payload(payload)
+                    if pair_err:
+                        result = {"success": False, "error": pair_err}
+                    else:
+                        _gate_e = _flowdoc_require_recent_read(user_id, conversation_id, doc_id)
+                        if _gate_e:
+                            result = {"success": False, "error": _gate_e}
+                        else:
+                            replace_all_ed = (
+                                _parse_replace_all_flag(arguments.get("replace_all"))
+                                if isinstance(arguments, dict)
+                                else False
+                            )
+                            result = await handler(
+                                doc_id=doc_id,
+                                old_string=old_s or "",
+                                new_string=new_s or "",
+                                replace_all=replace_all_ed,
+                                base_url=base_url,
+                                auth_header=auth_header,
+                            )
+                            if isinstance(result, dict) and result.get("success"):
+                                _flowdoc_clear_read_ok(user_id, conversation_id, doc_id)
+            elif function_name == "patch_doc_as_md":
+                base_url, auth_header = _get_flowdoc_config(
+                    user_id, conversation_id, flops_authorization=flops_authorization
+                )
+                if not base_url:
+                    result = {"success": False, "error": "未配置 FLOWDOC_API_BASE_URL，无法编辑文档"}
+                elif not auth_header:
+                    result = {"success": False, "error": "未配置 FlowDoc 认证"}
+                else:
+                    doc_id = (arguments.get("doc_id") if isinstance(arguments, dict) else None) or ""
+                    edits = arguments.get("edits") if isinstance(arguments, dict) else None
+                    _gate_p = _flowdoc_require_recent_read(user_id, conversation_id, doc_id)
+                    if _gate_p:
+                        result = {"success": False, "error": _gate_p}
+                    else:
+                        result = await handler(
+                            doc_id=doc_id,
+                            edits=edits if isinstance(edits, list) else [],
+                            base_url=base_url,
+                            auth_header=auth_header,
+                        )
+                        if isinstance(result, dict) and result.get("success"):
+                            _flowdoc_clear_read_ok(user_id, conversation_id, doc_id)
             elif function_name == "typer_test":
                 msg = (arguments.get("message") if isinstance(arguments, dict) else None) or ""
                 delay = float(arguments.get("delay_per_char", 0.05)) if isinstance(arguments, dict) else 0.05
@@ -2300,27 +2395,163 @@ def get_user_access_token(user_id: str) -> str:
     return None
 
 
-def _get_flowdoc_config(user_id: str, conversation_id: str) -> tuple:
+def _get_flowdoc_config(
+    user_id: str,
+    conversation_id: str,
+    *,
+    flops_authorization: Optional[str] = None,
+) -> tuple:
     """
     获取 FlowDoc API 的 base_url 与 auth_header。
-    Flops 与 FlowDoc 用户系统互通：优先用会话中的 flowdoc_auth_header（即当前请求的 Flops 登录凭证），
-    否则用环境变量 FLOWDOC_AUTH_HEADER。
+    Flops 与 FlowDoc 用户系统互通：
+    1) 若调用方传入 flops_authorization（通常为当前 HTTP 请求的 Authorization），优先使用；
+    2) 否则用会话 Redis 中的 flowdoc_auth_header（聊天流在每条用户消息开头写入）；
+    3) 否则用环境变量 FLOWDOC_AUTH_HEADER。
     """
     try:
         from config import FLOWDOC_API_BASE_URL as base_url
     except ImportError:
         base_url = os.getenv("FLOWDOC_API_BASE_URL", "")
-    auth_header = ""
-    conv_key = f"conversation:{user_id}:{conversation_id}"
-    if redis_client_user and redis_client_user.exists(conv_key):
-        try:
-            conv_data = json.loads(redis_client_user.get(conv_key))
-            auth_header = (conv_data.get("flowdoc_auth_header") or "").strip()
-        except Exception:
-            pass
+    auth_header = (flops_authorization or "").strip()
+    if not auth_header:
+        conv_key = f"conversation:{user_id}:{conversation_id}"
+        if redis_client_user and redis_client_user.exists(conv_key):
+            try:
+                conv_data = json.loads(redis_client_user.get(conv_key))
+                auth_header = (conv_data.get("flowdoc_auth_header") or "").strip()
+            except Exception:
+                pass
     if not auth_header:
         auth_header = (os.getenv("FLOWDOC_AUTH_HEADER") or "").strip()
     return base_url, auth_header
+
+
+# FlowDoc：与 claudecode readFileState 类似的「先读后改」门禁（按 user + 会话 + doc_id 记在 Redis）
+_FLOWDOC_READ_GATE_TTL_SEC = 7 * 24 * 3600
+
+
+def _flowdoc_read_gate_key(user_id: str, conversation_id: str, doc_id: str) -> str:
+    return f"flowdoc_read_gate:{user_id}:{conversation_id or ''}:{str(doc_id or '').strip()}"
+
+
+def _flowdoc_mark_read_ok(user_id: str, conversation_id: str, doc_id: str) -> None:
+    if not redis_client_user:
+        return
+    did = str(doc_id or "").strip()
+    if not did:
+        return
+    try:
+        redis_client_user.set(
+            _flowdoc_read_gate_key(user_id, conversation_id, did),
+            "1",
+            ex=_FLOWDOC_READ_GATE_TTL_SEC,
+        )
+    except Exception:
+        pass
+
+
+def _flowdoc_clear_read_ok(user_id: str, conversation_id: str, doc_id: str) -> None:
+    if not redis_client_user:
+        return
+    did = str(doc_id or "").strip()
+    if not did:
+        return
+    try:
+        redis_client_user.delete(_flowdoc_read_gate_key(user_id, conversation_id, did))
+    except Exception:
+        pass
+
+
+def _flowdoc_require_recent_read(user_id: str, conversation_id: str, doc_id: str) -> Optional[str]:
+    """
+    若返回非空字符串则为错误信息，调用方应 {success: False, error: ...}。
+    无 Redis 时降级为不拦截（避免本地无 Redis 时不可用）。
+    """
+    if not redis_client_user:
+        return None
+    did = str(doc_id or "").strip()
+    if not did:
+        return None
+    try:
+        if redis_client_user.exists(_flowdoc_read_gate_key(user_id, conversation_id, did)):
+            return None
+    except Exception:
+        return None
+    return (
+        "尚未对本 doc_id 在本对话中成功执行 read_doc，或上一轮 write/edit/patch 后需要重新读取。"
+        "请先调用 read_doc，再执行 write_doc_as_md / edit_doc_as_md / patch_doc_as_md。"
+    )
+
+
+_FLOWDOC_MUTATING_TOOLS = frozenset({"write_doc_as_md", "edit_doc_as_md", "patch_doc_as_md"})
+
+
+async def _flowdoc_coerce_write_to_read_if_gate_blocked(
+    *,
+    tool_name: str,
+    parsed_tool_args: dict,
+    user_id: str,
+    conversation_id: str,
+    flops_authorization: Optional[str],
+    tool_calls_dict: List[dict],
+    assistant_msg: Dict[str, Any],
+    slot_index: int,
+) -> Tuple[bool, Optional[Dict[str, Any]]]:
+    """
+    聊天主循环专用：若写类工具因 read 门禁被拒，则把该槽位改写为 read_doc 并代执行读取，
+    使 Redis 历史中不出现「未先读就写」的 tool 记录（与 claudecode 强制 Read 思路一致，但更温和）。
+    返回 (True, result) 时调用方应跳过 execute_tool，直接使用 result。
+    """
+    if tool_name not in _FLOWDOC_MUTATING_TOOLS:
+        return False, None
+    doc_id = str(parsed_tool_args.get("doc_id") or "").strip()
+    if not doc_id:
+        return False, None
+    gate_err = _flowdoc_require_recent_read(user_id, conversation_id, doc_id)
+    if not gate_err:
+        return False, None
+    base_url, auth_header = _get_flowdoc_config(
+        user_id, conversation_id, flops_authorization=flops_authorization
+    )
+    if not base_url or not auth_header:
+        return False, None
+    read_res = await read_doc_handler(
+        doc_id=doc_id,
+        base_url=base_url,
+        auth_header=auth_header,
+    )
+    if not isinstance(read_res, dict):
+        read_res = {"success": False, "error": str(read_res)}
+    if read_res.get("success"):
+        _flowdoc_mark_read_ok(user_id, conversation_id, doc_id)
+    syn_args = json.dumps({"doc_id": doc_id}, ensure_ascii=False)
+    if slot_index < 0 or slot_index >= len(tool_calls_dict):
+        return False, None
+    tc_id = tool_calls_dict[slot_index].get("id") or f"call_{uuid.uuid4().hex[:8]}"
+    rewritten = {
+        "id": tc_id,
+        "type": "function",
+        "function": {"name": "read_doc", "arguments": syn_args},
+    }
+    tool_calls_dict[slot_index] = rewritten
+    _atc = assistant_msg.get("tool_calls")
+    if isinstance(_atc, list) and slot_index < len(_atc):
+        _atc[slot_index] = dict(rewritten)
+
+    out = dict(read_res)
+    if out.get("success"):
+        _note = (
+            "[服务端：本次未先 read_doc，已拦截原编辑/写入工具并代你执行 read_doc；"
+            "请基于返回的 markdown 再调用 write_doc_as_md / edit_doc_as_md / patch_doc_as_md。]"
+        )
+        out["message"] = f"{(out.get('message') or '').strip()} {_note}".strip()
+        out["_flowdoc_coerced_from_gate"] = True
+    else:
+        out["error"] = (
+            f"{gate_err} 已代执行 read_doc 仍失败: {out.get('error') or 'unknown'}"
+        )
+        out["_flowdoc_coerced_from_gate"] = True
+    return True, out
 
 
 def _get_flowdoc_ws_url(base_url: str, doc_id: str) -> str:
@@ -2674,14 +2905,21 @@ TOOLS_TESTABLE = frozenset({
     "get_current_time", "get_weather", "get_lunar_calendar", "get_moon_phase",
     "typer_test", "progress_test", "generate_article_test",
     "local_list_files", "local_read_file", "local_write_file", "local_edit_file", "local_exec_command", "local_detect_run_summary", "install_skill_on_executor", "invoke_skill_on_executor", "list_workspace_skills_on_executor", "local_cursor_agent", "local_cursor_agent_list_sessions",
-    "get_doc_tree", "delete_doc", "move_doc", "read_doc", "import_to_doc",
+    "get_doc_tree",
+    "delete_doc",
+    "move_doc",
+    "read_doc",
+    "write_doc_as_md",
+    "edit_doc_as_md",
+    "patch_doc_as_md",
     "get_tasks", "list_flowtask_projects", "show_task_tree_in_project",
 })
 
 
 @app.post("/api/tools/test")
 async def test_tool(
-    request: dict,
+    body: dict,
+    http_request: Request,
     user_id: str = Depends(get_current_user_id),
 ):
     """
@@ -2689,9 +2927,9 @@ async def test_tool(
     body: { "domain_path": "/tools/web_search", "tool_name": "search_engine", "arguments": {...} }
     仅允许 TOOLS_TESTABLE 中的工具。
     """
-    domain_path = (request.get("domain_path") or "").strip()
-    tool_name = (request.get("tool_name") or "").strip()
-    arguments = request.get("arguments")
+    domain_path = (body.get("domain_path") or "").strip()
+    tool_name = (body.get("tool_name") or "").strip()
+    arguments = body.get("arguments")
     if not isinstance(arguments, dict):
         arguments = {}
 
@@ -2804,6 +3042,39 @@ async def test_tool(
             raise HTTPException(status_code=400, detail="list_workspace_skills_on_executor requires domain_path=/tools/skills")
         return _list_workspace_skills_payload(user_id, {}, arguments)
 
+    if tool_name in (
+        "get_doc_tree",
+        "start_doc_recording",
+        "stop_doc_recording",
+        "delete_doc",
+        "move_doc",
+        "read_doc",
+        "write_doc_as_md",
+        "edit_doc_as_md",
+        "patch_doc_as_md",
+    ):
+        if domain_path != "/tools/flowdoc":
+            raise HTTPException(
+                status_code=400,
+                detail="FlowDoc tools require domain_path=/tools/flowdoc",
+            )
+        _tc_fd = SimpleNamespace(
+            function=SimpleNamespace(
+                name=tool_name,
+                arguments=json.dumps(arguments, ensure_ascii=False),
+            )
+        )
+        _flops_auth_fd = (http_request.headers.get("Authorization") or "").strip() or None
+        return await execute_tool(
+            _tc_fd,
+            tool_domains=[domain_path],
+            user_id=user_id,
+            conversation_id="tool-test",
+            client_ip=None,
+            stream_sink=None,
+            flops_authorization=_flops_auth_fd,
+        )
+
     if tool_name in ("get_tasks", "list_flowtask_projects", "show_task_tree_in_project"):
         if domain_path != "/tools/planning":
             raise HTTPException(
@@ -2816,6 +3087,7 @@ async def test_tool(
                 arguments=json.dumps(arguments, ensure_ascii=False),
             )
         )
+        _flops_auth_tt = (http_request.headers.get("Authorization") or "").strip() or None
         return await execute_tool(
             _tc,
             tool_domains=[domain_path],
@@ -2823,6 +3095,7 @@ async def test_tool(
             conversation_id="tool-test",
             client_ip=None,
             stream_sink=None,
+            flops_authorization=_flops_auth_tt,
         )
 
     handler = get_tool_handler(domain_path, tool_name)
@@ -2880,16 +3153,17 @@ async def test_tool(
 
 @app.post("/api/tools/test/stream")
 async def test_tool_stream(
-    request: dict,
+    body: dict,
+    http_request: Request,
     user_id: str = Depends(get_current_user_id),
 ):
     """
     执行单个工具调用并流式返回 SSE（与聊天界面同一套 tool_result_chunk / tool_result 协议）。
     body 同 /api/tools/test。与聊天一致：先发 tool_result_chunk（可含 patches），再 tool_result。
     """
-    domain_path = (request.get("domain_path") or "").strip()
-    tool_name = (request.get("tool_name") or "").strip()
-    arguments = request.get("arguments")
+    domain_path = (body.get("domain_path") or "").strip()
+    tool_name = (body.get("tool_name") or "").strip()
+    arguments = body.get("arguments")
     if not isinstance(arguments, dict):
         arguments = {}
 
@@ -2897,6 +3171,9 @@ async def test_tool_stream(
         raise HTTPException(status_code=400, detail="domain_path and tool_name are required")
     if tool_name not in TOOLS_TESTABLE:
         raise HTTPException(status_code=400, detail=f"Tool {tool_name} is not testable via this API")
+
+    # 与聊天一致：用当前请求的 Flops 登录凭证调 FlowDoc（工具测试使用虚拟 conversation_id，Redis 中无 flowdoc_auth_header）
+    flops_auth_for_tool_test = (http_request.headers.get("Authorization") or "").strip() or None
 
     INDEX = 0
     # 模拟 LLM 流式输出：将 arguments JSON 分块发送，与真实日志中 args_chunk 类似
@@ -3074,6 +3351,7 @@ async def test_tool_stream(
                     conversation_id=conversation_id,
                     client_ip=None,
                     stream_sink=_stream_sink,
+                    flops_authorization=flops_auth_for_tool_test,
                 )
                 stream_queue.put_nowait(None)
                 return r
@@ -3134,6 +3412,42 @@ async def flowdoc_proxy_snapshot(
     except Exception as e:
         logger.exception("flowdoc snapshot proxy error")
         raise HTTPException(status_code=502, detail=str(e))
+
+
+@app.get("/api/flowdoc/tree/item/{doc_id}")
+async def flowdoc_get_tree_item_meta(
+    doc_id: str,
+    request: Request,
+    user_id: str = Depends(get_current_user_id),
+    conversation_id: Optional[str] = Query(None),
+):
+    """供前端工具卡片展示文档真标题：代理 FlowDoc GET /api/tree/item/{id}。"""
+    did = str(doc_id or "").strip()
+    if not did:
+        return {"success": False, "error": "missing doc_id"}
+    cid = (conversation_id or "").strip()
+    flops_auth = (request.headers.get("Authorization") or "").strip()
+    base_url, auth_header = _get_flowdoc_config(
+        user_id, cid, flops_authorization=flops_auth or None
+    )
+    if not base_url:
+        return {"success": False, "error": "FLOWDOC_API_BASE_URL not configured"}
+    if not auth_header:
+        return {"success": False, "error": "missing FlowDoc auth"}
+    try:
+        item = await flowdoc_client_get_item(base_url, auth_header, did)
+        raw_name = item.get("name")
+        name = str(raw_name).strip() if raw_name is not None else ""
+        return {"success": True, "id": did, "name": name or None}
+    except httpx.HTTPStatusError as e:
+        code = e.response.status_code
+        logger.warning("flowdoc tree item %s HTTP %s", did, code)
+        if code == 404:
+            return {"success": False, "error": "not_found", "id": did}
+        return {"success": False, "error": f"FlowDoc HTTP {code}", "id": did}
+    except Exception as e:
+        logger.warning("flowdoc tree item %s failed: %s", did, e)
+        return {"success": False, "error": str(e), "id": did}
 
 
 @app.websocket("/api/flowdoc/ws/{doc_id}")
@@ -8112,7 +8426,7 @@ async def chat_stream(
                                 parsed = json.loads(raw_content)
                                 sanitized = stripReadPagesDisplayOnlyForLLM(parsed)
                                 mm = _strip_to_llm_wire_message(dict(m))
-                                mm["content"] = json.dumps(sanitized)
+                                mm["content"] = json.dumps(sanitized, ensure_ascii=False)
                                 out.append(mm)
                             except Exception:
                                 out.append(_strip_to_llm_wire_message(m))
@@ -8123,7 +8437,7 @@ async def chat_stream(
                                 if isinstance(parsed, dict) and "results_by_query" in parsed:
                                     parsed = {k: v for k, v in parsed.items() if k != "results_by_query"}
                                 mm = _strip_to_llm_wire_message(dict(m))
-                                mm["content"] = json.dumps(parsed)
+                                mm["content"] = json.dumps(parsed, ensure_ascii=False)
                                 out.append(mm)
                             except Exception:
                                 out.append(_strip_to_llm_wire_message(m))
@@ -8672,22 +8986,7 @@ async def chat_stream(
                             tool_name = tool_calls_dict[i]['function']['name']
                             tool_args = tool_calls_dict[i]['function']['arguments']
                             tool_args_text = tool_args if isinstance(tool_args, str) else json.dumps(tool_args, ensure_ascii=False)
-                            
-                            logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 执行工具 {i+1}/{len(tool_calls_dict)}: {tool_name}")
-                            logger.info(
-                                f"[{request_id}] {get_time_offset(request_start_time)} 工具参数: "
-                                f"{tool_args_text[:200]}{'...' if len(tool_args_text) > 200 else ''}"
-                            )
-                            
-                            # 通知前端：该工具开始执行（可切换为旋转态）
-                            yield f"data: {json.dumps({'type': 'tool_call_executing', 'index': i})}\n\n"
-                            await asyncio.sleep(0)
-                            # 发送工具调用开始事件（在工具执行之前发送，让前端立即显示工具调用气泡）
-                            logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 发送 tool_start 事件: {tool_name}")
-                            yield f"data: {json.dumps({'type': 'tool_start', 'tool_name': tool_name, 'arguments': tool_args_text, 'index': i})}\n\n"
-                            await asyncio.sleep(0)  # 让出控制权，确保事件立即发送
-                            logger.info(f"[{request_id}] {get_time_offset(request_start_time)} tool_start 事件已发送，准备执行工具")
-    
+
                             parsed_tool_args = {}
                             if isinstance(tool_args, dict):
                                 parsed_tool_args = dict(tool_args)
@@ -8697,7 +8996,51 @@ async def chat_stream(
                                     parsed_tool_args = maybe_obj if isinstance(maybe_obj, dict) else {}
                                 except Exception:
                                     parsed_tool_args = {}
-    
+
+                            flowdoc_skip_execute = False
+                            flowdoc_prebuilt_result: Optional[Dict[str, Any]] = None
+                            _coerced, _coerced_res = await _flowdoc_coerce_write_to_read_if_gate_blocked(
+                                tool_name=tool_name,
+                                parsed_tool_args=parsed_tool_args,
+                                user_id=user_id,
+                                conversation_id=conversation_id,
+                                flops_authorization=(flops_auth or "").strip() or None,
+                                tool_calls_dict=tool_calls_dict,
+                                assistant_msg=assistant_msg,
+                                slot_index=i,
+                            )
+                            if _coerced and _coerced_res is not None:
+                                flowdoc_skip_execute = True
+                                flowdoc_prebuilt_result = _coerced_res
+                                tool_name = tool_calls_dict[i]["function"]["name"]
+                                tool_args = tool_calls_dict[i]["function"]["arguments"]
+                                tool_args_text = (
+                                    tool_args
+                                    if isinstance(tool_args, str)
+                                    else json.dumps(tool_args, ensure_ascii=False)
+                                )
+                                yield f"data: {json.dumps({'type': 'tool_call_ready', 'index': i, 'name': tool_name, 'arguments': tool_args_text}, ensure_ascii=False)}\n\n"
+                                await asyncio.sleep(0)
+                                logger.info(
+                                    f"[{request_id}] {get_time_offset(request_start_time)} "
+                                    f"FlowDoc 门禁：已将槽位 {i} 改写为 read_doc 并代执行"
+                                )
+
+                            logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 执行工具 {i+1}/{len(tool_calls_dict)}: {tool_name}")
+                            logger.info(
+                                f"[{request_id}] {get_time_offset(request_start_time)} 工具参数: "
+                                f"{tool_args_text[:200]}{'...' if len(tool_args_text) > 200 else ''}"
+                            )
+
+                            # 通知前端：该工具开始执行（可切换为旋转态）
+                            yield f"data: {json.dumps({'type': 'tool_call_executing', 'index': i})}\n\n"
+                            await asyncio.sleep(0)
+                            # 发送工具调用开始事件（在工具执行之前发送，让前端立即显示工具调用气泡）
+                            logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 发送 tool_start 事件: {tool_name}")
+                            yield f"data: {json.dumps({'type': 'tool_start', 'tool_name': tool_name, 'arguments': tool_args_text, 'index': i})}\n\n"
+                            await asyncio.sleep(0)  # 让出控制权，确保事件立即发送
+                            logger.info(f"[{request_id}] {get_time_offset(request_start_time)} tool_start 事件已发送，准备执行工具")
+
                             tool_call_obj = type('ToolCall', (), {
                                 'id': tool_calls_dict[i]['id'],
                                 'type': tool_calls_dict[i]['type'],
@@ -8706,39 +9049,44 @@ async def chat_stream(
                                     'arguments': tool_args
                                 })()
                             })()
-                            
+
                             tool_start_time = time.time()
-                            # 统一传输层（见「工具流式：封装边界」）；中间 chunk 仅当 handler 调用 stream_sink
-                            stream_queue = asyncio.Queue()
-
-                            def _stream_sink(delta: dict) -> None:
-                                stream_queue.put_nowait(delta)
-
-                            async def _run_streaming_tool() -> Any:
-                                r = await execute_tool(
-                                    tool_call_obj,
-                                    tool_domains=tool_domains,
-                                    user_id=user_id,
-                                    conversation_id=conversation_id,
-                                    client_ip=client_ip,
-                                    stream_sink=_stream_sink,
-                                )
-                                stream_queue.put_nowait(None)
-                                return r
-
-                            task = asyncio.create_task(_run_streaming_tool())
-                            yield f"data: {json.dumps(_sse_tool_result_chunk_payload(i, {'set': {}}), ensure_ascii=False)}\n\n"
-                            await asyncio.sleep(0)
-                            while True:
-                                delta = await stream_queue.get()
-                                if delta is None:
-                                    break
-                                yield f"data: {json.dumps(_sse_tool_result_chunk_payload(i, delta), ensure_ascii=False)}\n\n"
+                            if flowdoc_skip_execute:
+                                result = flowdoc_prebuilt_result or {"success": False, "error": "flowdoc coerce internal"}
+                                yield f"data: {json.dumps(_sse_tool_result_chunk_payload(i, {'set': {}}), ensure_ascii=False)}\n\n"
                                 await asyncio.sleep(0)
-                            try:
-                                result = await task
-                            except Exception as e:
-                                result = {"success": False, "error": str(e)}
+                            else:
+                                # 统一传输层（见「工具流式：封装边界」）；中间 chunk 仅当 handler 调用 stream_sink
+                                stream_queue = asyncio.Queue()
+
+                                def _stream_sink(delta: dict) -> None:
+                                    stream_queue.put_nowait(delta)
+
+                                async def _run_streaming_tool() -> Any:
+                                    r = await execute_tool(
+                                        tool_call_obj,
+                                        tool_domains=tool_domains,
+                                        user_id=user_id,
+                                        conversation_id=conversation_id,
+                                        client_ip=client_ip,
+                                        stream_sink=_stream_sink,
+                                    )
+                                    stream_queue.put_nowait(None)
+                                    return r
+
+                                task = asyncio.create_task(_run_streaming_tool())
+                                yield f"data: {json.dumps(_sse_tool_result_chunk_payload(i, {'set': {}}), ensure_ascii=False)}\n\n"
+                                await asyncio.sleep(0)
+                                while True:
+                                    delta = await stream_queue.get()
+                                    if delta is None:
+                                        break
+                                    yield f"data: {json.dumps(_sse_tool_result_chunk_payload(i, delta), ensure_ascii=False)}\n\n"
+                                    await asyncio.sleep(0)
+                                try:
+                                    result = await task
+                                except Exception as e:
+                                    result = {"success": False, "error": str(e)}
     
                             # 本地执行器上报 double-check 请求后，由云端触发确认流程
                             if (
@@ -8904,7 +9252,8 @@ async def chat_stream(
                                 "tool_call_id": tool_call_id,
                                 # 注意：这里保留原始 tool result（含 page_preview_data_url）
                                 # 前端展示需要；发送给 LLM 时会在 call_messages 构造阶段再做脱敏。
-                                "content": json.dumps(result),
+                                # ensure_ascii=False：避免中文在 JSON 串里变成 \uXXXX，否则模型易把转义序列抄进自然语言。
+                                "content": json.dumps(result, ensure_ascii=False),
                             }
                             messages.append(_tool_msg)
                             llm_messages.append(_tool_msg)

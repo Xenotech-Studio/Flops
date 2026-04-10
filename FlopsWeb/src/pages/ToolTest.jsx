@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { useAuthContext } from '../userSystem/app/index.js';
-import { ToolBlockRenderer, ReadPagesNiceResult } from '../flops-chat-ui';
+import { ToolBlockRenderer, ReadPagesNiceResult, FlowDocItemMetaProvider } from '../flops-chat-ui';
 import '../flops-chat-ui/chat-ui.css';
 import './ToolTest.css';
 import { mergeToolResultChunk } from '../flops-chat-ui/utils/toolResultPatch.js';
@@ -93,7 +93,13 @@ const TESTABLE_TOOLS = new Set([
   'get_current_time', 'get_weather', 'get_lunar_calendar', 'get_moon_phase',
   'local_list_files', 'local_read_file', 'local_write_file', 'local_edit_file', 'local_exec_command', 'local_detect_run_summary', 'local_cursor_agent',
   'install_skill_on_executor', 'invoke_skill_on_executor',
-  'get_doc_tree', 'delete_doc', 'move_doc', 'read_doc', 'import_to_doc',
+  'get_doc_tree',
+  'delete_doc',
+  'move_doc',
+  'read_doc',
+  'write_doc_as_md',
+  'edit_doc_as_md',
+  'patch_doc_as_md',
   'typer_test', 'progress_test', 'generate_article_test',
   'get_tasks', 'list_flowtask_projects', 'show_task_tree_in_project',
 ]);
@@ -595,33 +601,96 @@ function ToolResultNiceView({ toolName, result }) {
     }
   }
 
-  if (toolName === 'get_doc_tree' && Array.isArray(result?.tree)) {
-    const byId = {};
-    result.tree.forEach((n) => { byId[n.id] = n; });
-    const walk = (id, depth) => {
-      const n = byId[id];
-      if (!n) return [];
-      const children = (n.children || []).map((cid) => walk(cid, depth + 1)).flat();
-      return [{ ...n, _depth: depth }, ...children];
-    };
-    const roots = result.tree.filter((n) => !n.parentId || !byId[n.parentId]);
-    const list = roots.flatMap((r) => walk(r.id, 0));
+  if (toolName === 'get_doc_tree') {
+    const treeStr =
+      typeof res?.tree === 'string'
+        ? res.tree
+        : typeof result?.tree === 'string'
+          ? result.tree
+          : '';
+    if (result?.error || res?.error || result?.success === false) {
+      return (
+        <div className="tool-result-nice tool-result-task-tree">
+          <div className="tool-result-status error">
+            {result?.error || res?.error || '失败'}
+          </div>
+        </div>
+      );
+    }
+    if (treeStr) {
+      const summaryText = typeof result?.message === 'string' && result.message.trim()
+        ? result.message.trim()
+        : null;
+      const meta = result?.meta && typeof result.meta === 'object' ? result.meta : null;
+      const metaLine = meta
+        ? `节点 ${meta.node_count ?? '—'} 个 · 根 ${meta.root_count ?? '—'} 个 · 完整 id`
+        : null;
+      return (
+        <ToolResultTaskTreeNice
+          treeStr={treeStr}
+          titleLine={metaLine}
+          summaryText={summaryText}
+        />
+      );
+    }
+    if (Array.isArray(result?.tree)) {
+      const byId = {};
+      result.tree.forEach((n) => { byId[n.id] = n; });
+      const walk = (id, depth) => {
+        const n = byId[id];
+        if (!n) return [];
+        const children = (n.children || []).map((cid) => walk(cid, depth + 1)).flat();
+        return [{ ...n, _depth: depth }, ...children];
+      };
+      const roots = result.tree.filter((n) => !n.parentId || !byId[n.parentId]);
+      const list = roots.flatMap((r) => walk(r.id, 0));
+      return (
+        <div className="tool-result-nice tool-result-doctree">
+          <ul className="tool-result-doctree-list">
+            {list.map((n) => (
+              <li key={n.id} style={{ paddingLeft: (n._depth || 0) * 16 }}>
+                <span className="tool-result-doctree-type">{n.type || 'node'}</span>
+                <strong>{n.name || n.id}</strong>
+                <code className="tool-result-doctree-id">{n.id}</code>
+              </li>
+            ))}
+          </ul>
+        </div>
+      );
+    }
+  }
+
+  if (toolName === 'read_doc') {
+    const md = typeof result?.markdown === 'string' ? result.markdown : '';
+    if (result?.success === false || result?.error) {
+      return (
+        <div className="tool-result-nice tool-result-read-doc">
+          <div className="tool-result-status error">{result.error || '失败'}</div>
+        </div>
+      );
+    }
+    if (md) {
+      return (
+        <div className="tool-result-nice tool-result-read-doc">
+          <div className="tool-result-status success">成功</div>
+          {typeof msg === 'string' && msg.trim() && msg !== md ? (
+            <p className="tool-result-msg">{msg}</p>
+          ) : null}
+          <pre className="tool-result-markdown">{md}</pre>
+        </div>
+      );
+    }
     return (
-      <div className="tool-result-nice tool-result-doctree">
-        <ul className="tool-result-doctree-list">
-          {list.map((n) => (
-            <li key={n.id} style={{ paddingLeft: (n._depth || 0) * 16 }}>
-              <span className="tool-result-doctree-type">{n.type || 'node'}</span>
-              <strong>{n.name || n.id}</strong>
-              <code className="tool-result-doctree-id">{n.id}</code>
-            </li>
-          ))}
-        </ul>
+      <div className="tool-result-nice tool-result-read-doc">
+        <div className={`tool-result-status ${ok ? 'success' : 'error'}`}>{ok ? '成功' : '失败'}</div>
+        <p className="tool-result-muted">无 markdown 正文</p>
       </div>
     );
   }
 
-  if (['delete_doc', 'move_doc', 'import_to_doc', 'read_doc'].includes(toolName)) {
+  if (
+    ['delete_doc', 'move_doc', 'write_doc_as_md', 'edit_doc_as_md', 'patch_doc_as_md'].includes(toolName)
+  ) {
     return (
       <div className="tool-result-nice tool-result-flowdoc">
         <div className={`tool-result-status ${ok ? 'success' : 'error'}`}>{ok ? '成功' : '失败'}</div>
@@ -974,13 +1043,15 @@ export default function ToolTest() {
                 onParamsResize={handleParamsWidthChange}
               />
             ) : selected.domain_path === '/tools/flowdoc' ? (
-              <FlowDocTestPanel
-                domainPath={selected.domain_path}
-                toolName={selected.tool_name}
-                getAuthHeaders={getAuthHeaders}
-                paramsSidebarWidth={paramsSidebarWidth}
-                onParamsResize={handleParamsWidthChange}
-              />
+              <FlowDocItemMetaProvider conversationId={undefined} getAuthHeaders={getAuthHeaders}>
+                <FlowDocTestPanel
+                  domainPath={selected.domain_path}
+                  toolName={selected.tool_name}
+                  getAuthHeaders={getAuthHeaders}
+                  paramsSidebarWidth={paramsSidebarWidth}
+                  onParamsResize={handleParamsWidthChange}
+                />
+              </FlowDocItemMetaProvider>
             ) : selected.domain_path === '/tools/dev' ? (
               <DevToolsTestPanel
                 domainPath={selected.domain_path}
@@ -1617,12 +1688,39 @@ function FlowDocTestPanel({ domainPath, toolName, getAuthHeaders, paramsSidebarW
   const [parentId, setParentId] = useState(stored.parentId ?? '');
   const [docId, setDocId] = useState(stored.docId ?? '');
   const [markdown, setMarkdown] = useState(stored.markdown ?? '');
+  const [editOldString, setEditOldString] = useState(stored.editOldString ?? '');
+  const [editNewString, setEditNewString] = useState(stored.editNewString ?? '');
+  const [editReplaceAll, setEditReplaceAll] = useState(Boolean(stored.editReplaceAll));
+  const [patchEditsJson, setPatchEditsJson] = useState(
+    stored.patchEditsJson ?? '[\n  { "old_string": "", "new_string": "", "replace_all": false }\n]',
+  );
 
   useEffect(() => {
     setStoredParams(`flowdoc_${toolName}`, {
-      rootId, itemIdsText, itemId, parentId, docId, markdown,
+      rootId,
+      itemIdsText,
+      itemId,
+      parentId,
+      docId,
+      markdown,
+      editOldString,
+      editNewString,
+      editReplaceAll,
+      patchEditsJson,
     });
-  }, [toolName, rootId, itemIdsText, itemId, parentId, docId, markdown]);
+  }, [
+    toolName,
+    rootId,
+    itemIdsText,
+    itemId,
+    parentId,
+    docId,
+    markdown,
+    editOldString,
+    editNewString,
+    editReplaceAll,
+    patchEditsJson,
+  ]);
 
   const runTest = async (args) => {
     setError(null);
@@ -1672,16 +1770,56 @@ function FlowDocTestPanel({ domainPath, toolName, getAuthHeaders, paramsSidebarW
         return;
       }
       runTest({ doc_id: docId.trim() });
-    } else if (toolName === 'import_to_doc') {
+    } else if (toolName === 'write_doc_as_md') {
       if (!docId.trim()) {
         setError('请填写 doc_id');
         return;
       }
       runTest({ doc_id: docId.trim(), markdown: markdown || '' });
+    } else if (toolName === 'edit_doc_as_md') {
+      if (!docId.trim()) {
+        setError('请填写 doc_id');
+        return;
+      }
+      if (!editOldString) {
+        setError('请填写 old_string（须与文档正文完全一致，不可为空）');
+        return;
+      }
+      runTest({
+        doc_id: docId.trim(),
+        old_string: editOldString,
+        new_string: editNewString ?? '',
+        ...(editReplaceAll ? { replace_all: true } : {}),
+      });
+    } else if (toolName === 'patch_doc_as_md') {
+      if (!docId.trim()) {
+        setError('请填写 doc_id');
+        return;
+      }
+      let edits;
+      try {
+        edits = JSON.parse(patchEditsJson);
+      } catch {
+        setError('edits JSON 解析失败');
+        return;
+      }
+      if (!Array.isArray(edits) || edits.length === 0) {
+        setError('edits 须为非空 JSON 数组');
+        return;
+      }
+      runTest({ doc_id: docId.trim(), edits });
     }
   };
 
-  const flowdocTestable = ['get_doc_tree', 'delete_doc', 'move_doc', 'read_doc', 'import_to_doc'].includes(toolName);
+  const flowdocTestable = [
+    'get_doc_tree',
+    'delete_doc',
+    'move_doc',
+    'read_doc',
+    'write_doc_as_md',
+    'edit_doc_as_md',
+    'patch_doc_as_md',
+  ].includes(toolName);
   if (!flowdocTestable) {
     return (
       <div className="tool-test-panel">
@@ -1714,10 +1852,30 @@ function FlowDocTestPanel({ domainPath, toolName, getAuthHeaders, paramsSidebarW
             {toolName === 'read_doc' && (
               <label><span>doc_id</span><input type="text" value={docId} onChange={(e) => setDocId(e.target.value)} placeholder="文档 ID" /></label>
             )}
-            {toolName === 'import_to_doc' && (
+            {toolName === 'write_doc_as_md' && (
               <>
                 <label><span>doc_id</span><input type="text" value={docId} onChange={(e) => setDocId(e.target.value)} placeholder="目标文档 ID" /></label>
                 <label><span>markdown（将完全替换文档内容）</span><textarea value={markdown} onChange={(e) => setMarkdown(e.target.value)} rows={6} placeholder="# 标题&#10;段落..." /></label>
+              </>
+            )}
+            {toolName === 'edit_doc_as_md' && (
+              <>
+                <label><span>doc_id</span><input type="text" value={docId} onChange={(e) => setDocId(e.target.value)} placeholder="文档 ID" /></label>
+                <label><span>old_string（须与 read_doc 正文一致；默认要求全文唯一出现）</span><textarea value={editOldString} onChange={(e) => setEditOldString(e.target.value)} rows={4} /></label>
+                <label><span>new_string（可为空表示删除）</span><textarea value={editNewString} onChange={(e) => setEditNewString(e.target.value)} rows={4} /></label>
+                <label className="tool-test-form-checkbox">
+                  <input type="checkbox" checked={editReplaceAll} onChange={(e) => setEditReplaceAll(e.target.checked)} />
+                  <span>replace_all（替换所有出现）</span>
+                </label>
+              </>
+            )}
+            {toolName === 'patch_doc_as_md' && (
+              <>
+                <label><span>doc_id</span><input type="text" value={docId} onChange={(e) => setDocId(e.target.value)} placeholder="文档 ID" /></label>
+                <label>
+                  <span>edits（JSON 数组；每项 old_string、new_string，可选 replace_all）</span>
+                  <textarea value={patchEditsJson} onChange={(e) => setPatchEditsJson(e.target.value)} rows={10} spellCheck={false} />
+                </label>
               </>
             )}
             <button type="submit" disabled={loading}>{loading ? '执行中…' : '执行'}</button>

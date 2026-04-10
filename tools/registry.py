@@ -39,7 +39,7 @@ DOMAIN_INFO = {
     },
     "/tools/flowdoc": {
         "name": "FlowDoc 文档工具包",
-        "description": "与 FlowDoc 文档树与富文本文档协作：获取文档树、创建并「录」Markdown 文档、停止录制并保存。需配置 FlowDoc 认证。",
+        "description": "与 FlowDoc 协作：文档树、录音式写文、读全文；改已有正文以 edit/patch 为主，write 整篇覆盖仅少数例外。写/编前须先 read_doc 同一篇；写成功后下一笔编辑须再读。读完后少铺垫、尽快调工具。需 FlowDoc 与 Redis。",
     },
     "/tools/skills": {
         "name": "Skills 工具包",
@@ -89,12 +89,15 @@ PACKAGE_SYSTEM_PROMPTS = {
 - **read_pages 失败 ≠ 页面虚假**：抓取可能因反爬、人机验证、登录墙、地域/网络限制、超时、动态渲染或正文抽取失败等**工具侧原因**而返回 error 或无法得到有效正文。此时**不得**据此推断该链接是假新闻、杜撰或搜索结果不可信。search_engine 能返回的链接通常表示该页可被索引、**真实存在**，只是当前环境下本服务未必能读到正文；应向用户说明「未能抓取到正文、无法在此核实细节」，可保留「搜索显示该主题存在公开来源」等表述，避免把技术失败误判为内容不实。
 - 当用户问外部事实、产品能力、当前信息等时，先 search_engine 得链接（多角度时传多条 queries），再对选中链接用 read_pages 取正文；**能成功读到时**，事实性结论须基于 read_pages 的产出并注明来源，不得仅凭搜索结果中的 title/desc 作答。若 read_pages 失败，勿编造正文；说明无法读取并区分「未验证」与「已证伪」。
 - 永远不可以只调用 search_engine 就结束；搜到链接后必须做后续操作（如用 read_pages 读选中页），再基于阅读结果回答。""",
-    "/tools/flowdoc": """## FlowDoc 文档工具包（已打开）— 文档像「录音」一样写
-- get_doc_tree：获取文档树，规划新文档放在哪个文件夹（parent_id）与标题。
-- start_doc_recording：**按下「录音」键**。在 FlowDoc 里创建一篇文档（传 parent_id、title），之后你输出的每一段话都会被「录」进这篇文档——录的是 **Markdown 文档**（标题、段落、列表、代码块、表格等），不是对用户说的聊天。所以：调用返回后，**直接开始「说」文档内容**（用 Markdown），不要先对用户说「开始录了」「文档已创建」「该文档将包含…」——那些话也会被录进去，文档就会空或错乱。
-- stop_doc_recording：**按停止键**。传入 start_doc_recording 返回的 doc_id，刚才「录」下的内容会保存。调用后你再说的话才恢复为普通聊天；对用户说「已保存」「需要修改吗」请放在调用 stop_doc_recording **之后**。
-- 正确顺序：start_doc_recording → **直接输出整篇文档的 Markdown** → stop_doc_recording → 再对用户总结或询问。""",
-    "/tools/skills": """## Skills 工具包（已打开）
+    "/tools/flowdoc": """
+## FlowDoc 文档工具包（已打开）
+**树**：`get_doc_tree` 返回树状文本（非整棵 JSON），含类型、名称、**完整节点 id**（约 12 位 hex）、更新时间等；id 用于 read / write / edit / patch / delete / move。
+**先读后改**：对某 `doc_id` 调用 `write_doc_as_md` / `edit_doc_as_md` / `patch_doc_as_md` 前，须**本对话内已成功 `read_doc` 同一篇**（`write` 的少数例外见下）。历史里更早的 read **可能已过时**（他端已改、上一轮已写回等），**禁止凭记忆拼 `old_string`**，须以**最近一次** read 的正文为准（含缩进换行）；锚点尽量短且默认全文唯一。`read_doc` 成功后**少写铺垫**，同一轮 `tool_calls` 里尽快接写/编；要给用户交代放在**写类工具成功之后**，简短即可。任一写类工具成功后，**下一笔编辑前必须再 `read_doc`**。
+**改已有文档（重要）**：只要是在**已有正文**上做增删改，**默认** `edit_doc_as_md`（一处）或 `patch_doc_as_md`（多处）。**不要轻易** `write_doc_as_md`：整篇覆盖会丢掉未写入参数中的全部旧内容。**仅当**（1）新建/空文首次灌入；（2）用户**明确**要求整篇重写或清空重写；（3）正文已损坏、无法用替换可靠修复；（4）录音式写文流程规定应用 `write` 时——才用 `write_doc_as_md`。不要因「一次生成全文更省事」而整篇覆盖。
+**编辑**：`edit_doc_as_md` 单次替换；`patch_doc_as_md` 按顺序多处替换，任一步失败则整次不写回（勿让后一步的 old 只落在此前 new 里）。服务端对 `old_string` 有界容错（弯直引号、换行、NBSP、零宽与常见全半角标点等），仍以 read 正文为准。
+**录音式写文**：`start_doc_recording` 创建文档后，你输出的段落会**录入为 Markdown**，不是对用户聊天——返回后**直接写文档**，勿先寒暄（否则废话进文档）。`stop_doc_recording` 保存；对用户的「已保存」等放在 stop **之后**。顺序：start → 文档 Markdown → stop → 再总结。""",
+    "/tools/skills": """
+## Skills 工具包（已打开）
 - install_skill_on_executor：**安装技能**到执行端 **.flops/skills/**（兼容 **skills/**）。**ClawHub** 与 **公开 GitHub**（**github_url**，仅 github.com）同源链路：服务端拉 zip → **COS 缓存** + Redis 记录 URL → 执行端从 **COS** 下载解压（需 Redis/COS）。GitHub 归档在执行端仍剥单层根目录，根须有 **SKILL.md**。两种来源互斥。GitHub 时 **skill_slug** 可选（目录名，默认仓库名）。须具备 executor.skills.install。多机在线且未设会话默认执行端时须传 executor_id 或先 select_default_executor_for_current_session。
 - invoke_skill_on_executor：在已安装目录下读取 **SKILL.md**，解析 frontmatter 的 **flops_open_tool_packages**（须为系统已注册、且可通过 open_tool_packages 打开的 `/tools/...` 路径），将所列工具包并入本轮可用工具（overlay），并把技能正文作为会话中的一条 **user（isMeta）** 插入上下文（运行时简报中仍保留「当前激活的技能（摘要）」）。**激活不会直接跑完用户任务或给出最终结果**，只是把规程载入会话，后续轮次须按正文继续调其它工具。须具备 executor.skills.invoke。可在 SKILL.md YAML frontmatter 中写例如：`flops_open_tool_packages: ["/tools/on_executor/basic"]`。
 - list_workspace_skills_on_executor：从服务端 Redis 读取目标执行端的 **workspace_skills**（由执行端上报或 install 后写入），列出已记录的技能 slug/路径/描述；不要求该端当前在线。多机在线且未设置当前对话默认执行端时须传 **executor_id**。

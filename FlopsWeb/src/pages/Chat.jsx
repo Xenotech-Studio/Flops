@@ -12,6 +12,7 @@ import {
   UsageHoverTooltip,
   USAGE_HINT_INLINE_ELLIPSIS_CLASS,
   resolveContextCompressDividerPlacement,
+  FlowDocItemMetaProvider,
 } from '../flops-chat-ui';
 import '../flops-chat-ui/chat-ui.css';
 import {
@@ -1907,33 +1908,35 @@ export default function Chat({ routeConversationId }) {
           </div>
         </div>
         <div className="chat-messages">
-          <div className="chat-messages-inner">
-          <ChatMessagesThread
-            messagesEndRef={messagesEndRef}
-            conversationFetchLoading={conversationFetchLoading}
-            conversationId={conversationId}
-            conversation={conversation}
-            messages={messages}
-            streaming={streaming}
-            streamingFromResume={streamingFromResume}
-            loading={loading}
-            currentAssistantBlocks={currentAssistantBlocks}
-            streamBlocks={streamBlocks}
-            streamStatusLabel={streamStatusLabel}
-            assistantBubbleName={assistantBubbleName}
-            requestRegenerate={requestRegenerate}
-            showTokenUsageInChat={showTokenUsageInChat}
-            usageCurrencyDisplay={usageCurrencyDisplay}
-            modelConfigSnapshot={modelConfigSnapshot}
-            usageByAssistantIdx={usageByAssistantIdx}
-            contextCompressMessagePercent={contextCompressMessagePercent}
-            lastAssistantMessageIndex={lastAssistantMessageIndex}
-            contextCompressPlacement={contextCompressPlacement}
-            scrollToContextCompressAnchor={scrollToContextCompressAnchor}
-            toolCardViewMode={toolCardViewMode}
-            setToolCardMode={setToolCardMode}
-          />
-          </div>
+          <FlowDocItemMetaProvider conversationId={conversationId} getAuthHeaders={getAuthHeaders}>
+            <div className="chat-messages-inner">
+            <ChatMessagesThread
+              messagesEndRef={messagesEndRef}
+              conversationFetchLoading={conversationFetchLoading}
+              conversationId={conversationId}
+              conversation={conversation}
+              messages={messages}
+              streaming={streaming}
+              streamingFromResume={streamingFromResume}
+              loading={loading}
+              currentAssistantBlocks={currentAssistantBlocks}
+              streamBlocks={streamBlocks}
+              streamStatusLabel={streamStatusLabel}
+              assistantBubbleName={assistantBubbleName}
+              requestRegenerate={requestRegenerate}
+              showTokenUsageInChat={showTokenUsageInChat}
+              usageCurrencyDisplay={usageCurrencyDisplay}
+              modelConfigSnapshot={modelConfigSnapshot}
+              usageByAssistantIdx={usageByAssistantIdx}
+              contextCompressMessagePercent={contextCompressMessagePercent}
+              lastAssistantMessageIndex={lastAssistantMessageIndex}
+              contextCompressPlacement={contextCompressPlacement}
+              scrollToContextCompressAnchor={scrollToContextCompressAnchor}
+              toolCardViewMode={toolCardViewMode}
+              setToolCardMode={setToolCardMode}
+            />
+            </div>
+          </FlowDocItemMetaProvider>
         </div>
         <div className="chat-composer-wrap">
           <div className="chat-input-container">

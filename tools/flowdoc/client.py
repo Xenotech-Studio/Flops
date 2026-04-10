@@ -25,6 +25,29 @@ def _headers(auth_header: str) -> dict:
     return h
 
 
+async def get_item(base_url: str, auth_header: str, item_id: str) -> dict:
+    """按 id 取单个树节点（含 name/title 等），对应 FlowDoc GET /api/tree/item/{id}。"""
+    if not base_url:
+        raise ValueError("FLOWDOC_API_BASE_URL is not set")
+    iid = str(item_id or "").strip()
+    if not iid:
+        raise ValueError("item_id is required")
+    async with httpx.AsyncClient() as client:
+        r = await client.get(
+            f"{base_url.rstrip('/')}/api/tree/item/{iid}",
+            headers=_headers(auth_header),
+            timeout=15.0,
+        )
+        r.raise_for_status()
+        data = r.json()
+        if not data.get("ok"):
+            raise Exception(data.get("error", "Failed to get item"))
+        item = data.get("item")
+        if not isinstance(item, dict):
+            raise Exception("Invalid item in response")
+        return item
+
+
 async def get_tree(base_url: str, auth_header: str) -> list:
     """获取当前用户的完整文档树（扁平）。"""
     if not base_url:

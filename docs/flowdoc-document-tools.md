@@ -5,7 +5,7 @@ LLM 可用的文档工具，用于在 FlowDoc 中规划放置位置、以「录�
 ## 工具列表
 
 1. **get_doc_tree**  
-   获取当前用户在 FlowDoc 中的文档树（扁平）。可选 `root_id` 只返回该节点为根的子树。用于规划新文档放在哪个文件夹下。
+   获取当前用户在 FlowDoc 中的文档树，返回**树状文本**（类似 `tree` 命令），每行含类型、名称、**完整节点 id**（约 12 位 hex，可直接用于 `read_doc` / `delete_doc` / `move_doc` / `parent_id`）等。可选 `root_id` 只返回该节点为根的子树。
 
 2. **start_doc_recording**  
    开始「文档录制」：像按录音键，在 FlowDoc 里创建一篇文档（传 `parent_id`、`title`）。之后 LLM 输出的每一段话都会被「录」进这篇文档（录的是 Markdown）。返回 `doc_id`。调用后应直接输出文档内容，不要先对用户说「开始录了」等。
@@ -20,10 +20,16 @@ LLM 可用的文档工具，用于在 FlowDoc 中规划放置位置、以「录�
    将文档或文件夹移动到新父节点下。传 `item_id` 和 `parent_id`。目标父节点必须是文件夹。
 
 6. **read_doc**  
-   读取文档的完整内容，返回 Markdown 格式。传 `doc_id`。后端通过 Playwright 爬取 FlowDoc 前端的 `/tools_for_backend/export_doc` 页面，复用前端的 Y.Doc→Markdown 转换逻辑。需安装 `playwright` 且执行 `playwright install chromium`。
+   读取文档的完整内容，返回 Markdown。传 `doc_id`。**在调用 `edit_doc_as_md` / `patch_doc_as_md` 之前必须先 `read_doc`**，`old_string` 必须与读到的正文一致（含缩进与换行）。后端通过 Playwright 爬取 `/tools_for_backend/export_doc`。需安装 `playwright` 且执行 `playwright install chromium`。
 
-7. **import_to_doc**  
-   将 Markdown 内容写入指定文档，完全替换原有内容。传 `doc_id` 和 `markdown`。后端通过 Playwright 爬取 FlowDoc 前端的 `/tools_for_backend/import_to_doc` 页面完成写入。
+7. **write_doc_as_md**  
+   **整篇覆盖**写入（破坏性）。传 `doc_id` 和 `markdown`。小范围修改应优先用 edit/patch。爬取页面仍为 `/tools_for_backend/import_to_doc`。
+
+8. **edit_doc_as_md**  
+   导出 → 在内存中替换 → 再整篇写回。传 `doc_id`、`old_string`、`new_string`；可选 **`replace_all`**（默认 `false`）。**`replace_all=false` 时，匹配到的片段在全文须唯一。** 为减轻「肉眼一致却匹配失败」，服务端对 `old_string` 做**有界**归一后再匹配：弯/直引号、尾部换行差异、NBSP↔空格、剥离常见零宽字符、少量全角/半角标点（如 `！`/`!`）；优先更长、更贴近你传入文本的候选，避免误命中。仍以从最新 `read_doc` 复制的片段为准。`new_string` 可为空表示删除；与 `old_string` 完全相同则拒绝。
+
+9. **patch_doc_as_md**  
+   传 `edits`：`[{ "old_string", "new_string", "replace_all"?: boolean }, ...]`，按顺序应用；每项语义同 `edit_doc_as_md`（默认要求当步正文中 `old_string` 唯一）。任一步失败则**整次不写回**。若某步的 `old_string`（去掉尾部换行后）完全落在此前某步 `new_string` 新插入的文本中，会失败（需调整顺序或加大 `old_string` 上下文）。
 
 - **Prompt**：包内用「录音机」隐喻：start = 按录音键，你接下来「说」的就是文档（Markdown）；stop = 按停止键保存。强调「直接开始说文档内容，不要先对用户说已创建/将写入」。
 - **闭合校验**：仅在 LLM 调用「宣告结束对话」工具（agent_finish）时检查：若存在未闭合的文档块（调了 start 未调 stop），则**拒绝结束**，返回失败结果（请先调用 stop_doc_recording 保存后再结束），对话继续循环；不会在「本轮工具执行完」或「纯文本结束」时自动闭合。
@@ -36,6 +42,8 @@ LLM 可用的文档工具，用于在 FlowDoc 中规划放置位置、以「录�
   - 快照代理：直接转发当前请求的 `Authorization`。
   - WS 代理：用 query 里的 `access_token` 拼成 `Bearer <token>` 连 FlowDoc。
 - 可选覆盖：若需单独指定 FlowDoc 认证（少见），可设环境变量 `FLOWDOC_AUTH_HEADER` 或由前端写入会话 `flowdoc_auth_header`。
+- **read_doc 门禁（Redis）**：`read_doc` 成功后对本会话 + `doc_id` 写入键 `flowdoc_read_gate:...`（TTL 7 天）。`write_doc_as_md` / `edit_doc_as_md` / `patch_doc_as_md` 执行前若键不存在则直接返回错误；写类工具**成功后删除该键**，下次编辑须再 `read_doc`。未配置 Redis 时降级为不拦截。
+- **流式聊天补救**：在 `/api/conversations/.../chat` 主循环中，若写类工具被门禁拦下且能拿到 FlowDoc `base_url` 与认证，服务端会把**该轮 assistant 里对应 tool 槽位改写为 `read_doc` 并代执行**，Redis 中保存的消息序列里**不会出现**被拦下的那条 write/edit/patch；`/api/tools/test` 等仅 `execute_tool` 的路径仍只返回错误，不篡改历史。
 
 ## 前端（FlopsDesktop）
 
