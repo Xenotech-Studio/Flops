@@ -36,7 +36,9 @@ function areChatMessagesThreadPropsEqual(prev, next) {
     prev.requestRegenerate === next.requestRegenerate &&
     prev.scrollToContextCompressAnchor === next.scrollToContextCompressAnchor &&
     prev.setToolCardMode === next.setToolCardMode &&
-    prev.onActivateCowriterFromDoc === next.onActivateCowriterFromDoc
+    prev.onActivateCowriterFromDoc === next.onActivateCowriterFromDoc &&
+    prev.onSafetyDecision === next.onSafetyDecision &&
+    prev.submittingSafetyReviewId === next.submittingSafetyReviewId
   );
 }
 
@@ -65,6 +67,8 @@ function ChatMessagesThreadInner({
   toolCardViewMode,
   setToolCardMode,
   onActivateCowriterFromDoc,
+  onSafetyDecision,
+  submittingSafetyReviewId,
 }) {
   const renderBlock = (
     block,
@@ -125,8 +129,8 @@ function ChatMessagesThreadInner({
           setToolCardMode={setToolCardMode}
           stickyExpandVisibleByKey={{}}
           fileCardScrollRefs={{}}
-          onSafetyDecision={undefined}
-          submittingSafetyReviewId={null}
+          onSafetyDecision={onSafetyDecision}
+          submittingSafetyReviewId={submittingSafetyReviewId}
           onActivateCowriterFromDoc={cowriterFromDoc}
         />
       );
