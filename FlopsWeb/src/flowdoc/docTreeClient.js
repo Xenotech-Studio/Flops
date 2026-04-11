@@ -1,0 +1,142 @@
+/**
+ * 文档树客户端（与后端 /api/tree 契约一致）
+ * Flops Cowriter 经 /api/flowdoc/tx 代理到 FlowDoc；可选 conversation_id 查询供服务端解析会话级 FlowDoc 鉴权。
+ */
+export function getSubtreeFromFlatTree(flatTree, rootId) {
+  const byId = new Map(flatTree.map((item) => [item.id, item]))
+  const root = byId.get(rootId)
+  if (!root) return []
+
+  const resultIds = new Set([rootId])
+  let frontier = root.children ? [...root.children] : []
+  while (frontier.length) {
+    const id = frontier.shift()
+    if (resultIds.has(id)) continue
+    resultIds.add(id)
+    const node = byId.get(id)
+    if (node?.children) frontier.push(...node.children)
+  }
+
+  return flatTree.filter((item) => resultIds.has(item.id))
+}
+
+function buildConvQs(getConversationId) {
+  if (typeof getConversationId !== 'function') return ''
+  const c = String(getConversationId() || '').trim()
+  return c ? `?conversation_id=${encodeURIComponent(c)}` : ''
+}
+
+export function createDocTreeClient({ getAuthHeaders, baseUrl = '/api/tree', getConversationId } = {}) {
+  const qs = () => buildConvQs(getConversationId)
+
+  function getFetchOptions(overrides = {}) {
+    return {
+      ...overrides,
+      headers: {
+        'Content-Type': 'application/json',
+        ...getAuthHeaders(),
+        ...overrides.headers,
+      },
+    }
+  }
+
+  async function getRootFolder() {
+    const res = await fetch(`${baseUrl}/root${qs()}`, getFetchOptions())
+    const data = await res.json()
+    if (data.ok) return data.item
+    throw new Error(data.error || 'Failed to get root folder')
+  }
+
+  async function getItem(itemId) {
+    const res = await fetch(`${baseUrl}/item/${itemId}${qs()}`, getFetchOptions())
+    const data = await res.json()
+    if (data.ok) return data.item
+    throw new Error(data.error || 'Failed to get item')
+  }
+
+  async function getTree() {
+    const res = await fetch(`${baseUrl}/tree${qs()}`, getFetchOptions())
+    const data = await res.json()
+    if (data.ok) return data.tree
+    throw new Error(data.error || 'Failed to get tree')
+  }
+
+  async function getSubtreeFrom(rootId) {
+    const tree = await getTree()
+    return getSubtreeFromFlatTree(tree, rootId)
+  }
+
+  async function getChildren(itemId) {
+    const tree = await getTree()
+    const item = tree.find((i) => i.id === itemId)
+    if (!item || !item.children) return []
+    return item.children
+      .map((cid) => tree.find((i) => i.id === cid))
+      .filter(Boolean)
+      .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0))
+  }
+
+  async function getRootDocs() {
+    const root = await getRootFolder()
+    const tree = await getTree()
+    return tree
+      .filter((item) => item.parentId === root.id && item.type === 'document')
+      .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0))
+  }
+
+  async function createItem(name, type, parentId = null) {
+    const res = await fetch(`${baseUrl}/item${qs()}`, getFetchOptions({
+      method: 'POST',
+      body: JSON.stringify({ name, type, parentId: parentId || null }),
+    }))
+    const data = await res.json()
+    if (data.ok) return data.item
+    throw new Error(data.error || 'Failed to create item')
+  }
+
+  async function updateItem(itemId, updates) {
+    const res = await fetch(`${baseUrl}/item/${itemId}${qs()}`, getFetchOptions({
+      method: 'PUT',
+      body: JSON.stringify(updates),
+    }))
+    const data = await res.json()
+    if (data.ok) return data.item
+    throw new Error(data.error || 'Failed to update item')
+  }
+
+  async function deleteItem(itemId) {
+    const res = await fetch(`${baseUrl}/item/${itemId}${qs()}`, getFetchOptions({ method: 'DELETE' }))
+    const data = await res.json()
+    if (data.ok) return true
+    throw new Error(data.error || 'Failed to delete item')
+  }
+
+  async function updateChildrenOrder(itemId, childrenIds) {
+    const res = await fetch(`${baseUrl}/item/${itemId}/children-order${qs()}`, getFetchOptions({
+      method: 'PUT',
+      body: JSON.stringify({ children: childrenIds }),
+    }))
+    const data = await res.json()
+    if (data.ok) return data.item
+    throw new Error(data.error || 'Failed to update children order')
+  }
+
+  return {
+    getTree,
+    getItem,
+    getRootFolder,
+    getSubtreeFrom,
+    getChildren,
+    getRootDocs,
+    createItem,
+    createDoc: (title, parentId) => createItem(title, 'document', parentId),
+    createFolder: (name, parentId) => createItem(name, 'folder', parentId),
+    createTranscription: (name, parentId) => createItem(name, 'transcription', parentId),
+    createWebPage: (name, parentId) => createItem(name, 'webpage', parentId),
+    updateItem,
+    updateDocTitle: (docId, title) => updateItem(docId, { name: title }),
+    deleteItem,
+    moveItem: (itemId, newParentId) => updateItem(itemId, { parentId: newParentId }),
+    updateChildrenOrder,
+  }
+}

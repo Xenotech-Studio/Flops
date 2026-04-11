@@ -1,5 +1,5 @@
 from fastapi import FastAPI, HTTPException, UploadFile, File, Form, Path, Header, Depends, Request, WebSocket, WebSocketDisconnect, Query, Body
-from fastapi.responses import PlainTextResponse, StreamingResponse, JSONResponse
+from fastapi.responses import PlainTextResponse, StreamingResponse, JSONResponse, Response
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from fastapi.middleware.cors import CORSMiddleware
 from redis import Redis
@@ -14,6 +14,7 @@ import logging
 import re
 import inspect
 import itertools
+from urllib.parse import unquote
 
 from terminal_output_normalize import normalize_tool_result_terminal_fields
 
@@ -3388,18 +3389,24 @@ async def flowdoc_proxy_snapshot(
     doc_id: str,
     request: Request,
     user_id: str = Depends(get_current_user_id),
+    conversation_id: Optional[str] = Query(None),
 ):
-    """将前端上传的 Y.Doc 快照二进制转发到 FlowDoc 后端。需登录；Flops 与 FlowDoc 用户系统互通，用当前请求的 Authorization。"""
-    base_url, _ = _get_flowdoc_config(user_id, "")
+    """将前端上传的 Y.Doc 快照二进制转发到 FlowDoc 后端。鉴权与会话解析与 GET snapshot 一致。"""
+    did = str(doc_id or "").strip()
+    if not did:
+        raise HTTPException(status_code=400, detail="missing doc_id")
+    cid = (conversation_id or "").strip()
+    flops_auth = (request.headers.get("Authorization") or "").strip()
+    base_url, auth_header = _get_flowdoc_config(
+        user_id, cid, flops_authorization=flops_auth or None
+    )
     if not base_url:
         raise HTTPException(status_code=502, detail="FLOWDOC_API_BASE_URL not configured")
+    if not auth_header:
+        raise HTTPException(status_code=401, detail="missing FlowDoc auth")
     body = await request.body()
-    url = f"{base_url.rstrip('/')}/api/doc/{doc_id}/snapshot"
-    headers = {"Content-Type": "application/octet-stream"}
-    # 与 FlowDoc 用户系统互通：直接用当前请求的 Flops 登录凭证
-    auth_header = (request.headers.get("Authorization") or "").strip()
-    if auth_header:
-        headers["Authorization"] = auth_header
+    url = f"{base_url.rstrip('/')}/api/doc/{did}/snapshot"
+    headers = {"Content-Type": "application/octet-stream", "Authorization": auth_header}
     try:
         async with httpx.AsyncClient(timeout=30.0) as client:
             r = await client.post(url, content=body, headers=headers)
@@ -3411,6 +3418,49 @@ async def flowdoc_proxy_snapshot(
             return r.json()
     except Exception as e:
         logger.exception("flowdoc snapshot proxy error")
+        raise HTTPException(status_code=502, detail=str(e))
+
+
+@app.get("/api/flowdoc/doc/{doc_id}/snapshot")
+async def flowdoc_proxy_get_snapshot(
+    doc_id: str,
+    request: Request,
+    user_id: str = Depends(get_current_user_id),
+    conversation_id: Optional[str] = Query(None),
+):
+    """代理从 FlowDoc GET 文档 Yjs 快照，供 Web Cowriter 等与 /tools_for_backend/export_doc 同源 hydrate。"""
+    did = str(doc_id or "").strip()
+    if not did:
+        raise HTTPException(status_code=400, detail="missing doc_id")
+    cid = (conversation_id or "").strip()
+    flops_auth = (request.headers.get("Authorization") or "").strip()
+    base_url, auth_header = _get_flowdoc_config(
+        user_id, cid, flops_authorization=flops_auth or None
+    )
+    if not base_url:
+        raise HTTPException(status_code=502, detail="FLOWDOC_API_BASE_URL not configured")
+    if not auth_header:
+        raise HTTPException(status_code=401, detail="missing FlowDoc auth")
+    url = f"{base_url.rstrip('/')}/api/doc/{did}/snapshot"
+    headers = {}
+    if auth_header:
+        headers["Authorization"] = auth_header
+    try:
+        async with httpx.AsyncClient(timeout=45.0) as client:
+            r = await client.get(url, headers=headers)
+            if r.status_code != 200:
+                return Response(
+                    content=r.content or b"",
+                    status_code=r.status_code,
+                    media_type="text/plain; charset=utf-8",
+                )
+            return Response(
+                content=r.content,
+                media_type="application/octet-stream",
+                headers={"Cache-Control": "no-store"},
+            )
+    except Exception as e:
+        logger.exception("flowdoc get snapshot proxy error")
         raise HTTPException(status_code=502, detail=str(e))
 
 
@@ -3450,6 +3500,47 @@ async def flowdoc_get_tree_item_meta(
         return {"success": False, "error": str(e), "id": did}
 
 
+@app.api_route("/api/flowdoc/tx/{tree_subpath:path}", methods=["GET", "POST", "PUT", "DELETE"])
+async def flowdoc_tree_api_proxy(
+    tree_subpath: str,
+    request: Request,
+    user_id: str = Depends(get_current_user_id),
+    conversation_id: Optional[str] = Query(None),
+):
+    """
+    将 FlowDoc 文档树 REST（/api/tree/...）经 Flops 转发，供 Cowriter 内 RichEditor 使用。
+    契约与 FlowDoc createDocTreeClient 一致（JSON 含 ok / item / tree 等）。
+    """
+    sub = str(tree_subpath or "").strip().lstrip("/")
+    if not sub or ".." in sub.split("/"):
+        raise HTTPException(status_code=400, detail="invalid tree path")
+    cid = (conversation_id or "").strip()
+    flops_auth = (request.headers.get("Authorization") or "").strip()
+    base_url, auth_header = _get_flowdoc_config(
+        user_id, cid, flops_authorization=flops_auth or None
+    )
+    if not base_url:
+        raise HTTPException(status_code=502, detail="FLOWDOC_API_BASE_URL not configured")
+    if not auth_header:
+        raise HTTPException(status_code=401, detail="missing FlowDoc auth")
+    upstream = f"{base_url.rstrip('/')}/api/tree/{sub}"
+    headers: Dict[str, str] = {"Authorization": auth_header}
+    body: Optional[bytes] = None
+    if request.method in ("POST", "PUT"):
+        body = await request.body()
+        ct = (request.headers.get("content-type") or "").strip()
+        if ct:
+            headers["Content-Type"] = ct
+    try:
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            r = await client.request(request.method, upstream, headers=headers, content=body)
+        media = (r.headers.get("content-type") or "").strip() or "application/json; charset=utf-8"
+        return Response(content=r.content, status_code=r.status_code, media_type=media)
+    except Exception as e:
+        logger.exception("flowdoc tree proxy error: %s", e)
+        raise HTTPException(status_code=502, detail=str(e))
+
+
 @app.websocket("/api/flowdoc/ws/{doc_id}")
 async def flowdoc_proxy_websocket(websocket: WebSocket, doc_id: str):
     """将浏览器 WebSocket 与 FlowDoc 文档同步 WS 双向转发。需带鉴权：query 传 access_token（Flops 登录 token），转发到 FlowDoc 时带 FlowDoc 的 Authorization。"""
@@ -3458,7 +3549,7 @@ async def flowdoc_proxy_websocket(websocket: WebSocket, doc_id: str):
     token = None
     for part in query_string.split("&"):
         if part.startswith("access_token="):
-            token = part.split("=", 1)[1]
+            token = unquote(part.split("=", 1)[1])
             break
     user_id = None
     if token and getattr(app.state, "redis_user", None):
@@ -3489,9 +3580,10 @@ async def flowdoc_proxy_websocket(websocket: WebSocket, doc_id: str):
         return
 
     # 与 FlowDoc 用户系统互通：用 query 里的 Flops token 作为 Bearer 连 FlowDoc
-    additional_headers = {}
+    # websockets>=10 使用 extra_headers；误用 additional_headers 会落入 **kwargs 传到 asyncio.create_connection 并触发 TypeError，导致代理永远连不上 FlowDoc
+    extra_headers = {}
     if token and token.strip():
-        additional_headers["Authorization"] = f"Bearer {token.strip()}"
+        extra_headers["Authorization"] = f"Bearer {token.strip()}"
 
     await websocket.accept()
 
@@ -3500,7 +3592,7 @@ async def flowdoc_proxy_websocket(websocket: WebSocket, doc_id: str):
         try:
             remote = await websockets.connect(
                 flowdoc_ws_url,
-                additional_headers=additional_headers if additional_headers else None,
+                extra_headers=extra_headers if extra_headers else None,
             )
             closed = asyncio.Event()
 
@@ -3544,7 +3636,10 @@ async def flowdoc_proxy_websocket(websocket: WebSocket, doc_id: str):
         except WebSocketDisconnect:
             pass
         except Exception as e:
-            logger.exception("flowdoc ws proxy error: %s", e)
+            logger.exception(
+                "flowdoc ws proxy error (check FLOWDOC_API_BASE_URL, FlowDoc /api/ws auth, shared Redis): %s",
+                e,
+            )
         finally:
             if remote and not remote.closed:
                 await remote.close()

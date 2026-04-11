@@ -24,6 +24,7 @@ import { mergeToolResultChunk } from '../flops-chat-ui/utils/toolResultPatch.js'
 import { useComposerStackedLayout } from '../utils/useComposerStackedLayout.js';
 import ConversationList from '../components/ConversationList';
 import ChatMessagesThread from '../components/ChatMessagesThread.jsx';
+import CowriterDocPane from '../components/CowriterDocPane.jsx';
 import ConversationInfoModal from '../components/ConversationInfoModal';
 import AccountMenu from '../components/AccountMenu';
 import ModelPicker from '../components/ModelPicker';
@@ -56,6 +57,31 @@ function modelConfigSnapshotFromApiData(data) {
 }
 const CHAT_V2_RECONNECT_MAX = 8;
 const CHAT_V2_RECONNECT_DELAY_MS = 300;
+
+const CHAT_LAYOUT_STORAGE_KEY = 'flops-web-conversation-layout-v1';
+
+function readChatLayoutMap() {
+  try {
+    const raw = localStorage.getItem(CHAT_LAYOUT_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function persistChatLayoutEntry(conversationId, entry) {
+  const cid = String(conversationId || '').trim();
+  if (!cid) return;
+  const map = readChatLayoutMap();
+  map[cid] = entry;
+  try {
+    localStorage.setItem(CHAT_LAYOUT_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    /* ignore quota / private mode */
+  }
+}
 
 function formatAgentDisplayLabel(agentId) {
   const s = String(agentId || '').trim();
@@ -167,6 +193,47 @@ export default function Chat({ routeConversationId }) {
       if (prev[k] === m) return prev;
       return { ...prev, [k]: m };
     });
+  }, []);
+
+  /** 每会话布局：default 居中单列；cowriter 左侧文档区 + 右侧聊天 */
+  const [chatLayoutMode, setChatLayoutMode] = useState('default');
+  const [cowriterDocId, setCowriterDocId] = useState(null);
+
+  useEffect(() => {
+    const cid = String(conversationId || '').trim();
+    if (!cid) {
+      setChatLayoutMode('default');
+      setCowriterDocId(null);
+      return;
+    }
+    const saved = readChatLayoutMap()[cid];
+    if (
+      saved?.layoutMode === 'cowriter' &&
+      typeof saved.cowriterDocId === 'string' &&
+      saved.cowriterDocId.trim()
+    ) {
+      setChatLayoutMode('cowriter');
+      setCowriterDocId(saved.cowriterDocId.trim());
+    } else {
+      setChatLayoutMode('default');
+      setCowriterDocId(null);
+    }
+  }, [conversationId]);
+
+  const onActivateCowriterFromDoc = useCallback((docId) => {
+    const d = String(docId || '').trim();
+    const cid = String(conversationIdRef.current || '').trim();
+    if (!d || !cid) return;
+    setChatLayoutMode('cowriter');
+    setCowriterDocId(d);
+    persistChatLayoutEntry(cid, { layoutMode: 'cowriter', cowriterDocId: d });
+  }, []);
+
+  const exitCowriterLayout = useCallback(() => {
+    const cid = String(conversationIdRef.current || '').trim();
+    setChatLayoutMode('default');
+    setCowriterDocId(null);
+    if (cid) persistChatLayoutEntry(cid, { layoutMode: 'default', cowriterDocId: null });
   }, []);
 
   /** SSE history_revision：服务端修订了持久化消息（流式中未单独推送），与 GET /conversations/:id 对齐 */
@@ -1907,38 +1974,53 @@ export default function Chat({ routeConversationId }) {
             <AccountMenu user={user} onLogout={logout} className="header-account-menu" />
           </div>
         </div>
-        <div className="chat-messages">
-          <FlowDocItemMetaProvider conversationId={conversationId} getAuthHeaders={getAuthHeaders}>
-            <div className="chat-messages-inner">
-            <ChatMessagesThread
-              messagesEndRef={messagesEndRef}
-              conversationFetchLoading={conversationFetchLoading}
-              conversationId={conversationId}
-              conversation={conversation}
-              messages={messages}
-              streaming={streaming}
-              streamingFromResume={streamingFromResume}
-              loading={loading}
-              currentAssistantBlocks={currentAssistantBlocks}
-              streamBlocks={streamBlocks}
-              streamStatusLabel={streamStatusLabel}
-              assistantBubbleName={assistantBubbleName}
-              requestRegenerate={requestRegenerate}
-              showTokenUsageInChat={showTokenUsageInChat}
-              usageCurrencyDisplay={usageCurrencyDisplay}
-              modelConfigSnapshot={modelConfigSnapshot}
-              usageByAssistantIdx={usageByAssistantIdx}
-              contextCompressMessagePercent={contextCompressMessagePercent}
-              lastAssistantMessageIndex={lastAssistantMessageIndex}
-              contextCompressPlacement={contextCompressPlacement}
-              scrollToContextCompressAnchor={scrollToContextCompressAnchor}
-              toolCardViewMode={toolCardViewMode}
-              setToolCardMode={setToolCardMode}
-            />
-            </div>
-          </FlowDocItemMetaProvider>
-        </div>
-        <div className="chat-composer-wrap">
+        <FlowDocItemMetaProvider conversationId={conversationId} getAuthHeaders={getAuthHeaders}>
+          <div
+            className={`chat-body${
+              chatLayoutMode === 'cowriter' && cowriterDocId ? ' chat-body--cowriter' : ''
+            }`}
+          >
+            {chatLayoutMode === 'cowriter' && cowriterDocId ? (
+              <CowriterDocPane
+                docId={cowriterDocId}
+                conversationId={conversationId}
+                getAuthHeaders={getAuthHeaders}
+                token={token}
+                onClose={exitCowriterLayout}
+              />
+            ) : null}
+            <div className="chat-body-main">
+              <div className="chat-messages">
+                <div className="chat-messages-inner">
+                  <ChatMessagesThread
+                    messagesEndRef={messagesEndRef}
+                    conversationFetchLoading={conversationFetchLoading}
+                    conversationId={conversationId}
+                    conversation={conversation}
+                    messages={messages}
+                    streaming={streaming}
+                    streamingFromResume={streamingFromResume}
+                    loading={loading}
+                    currentAssistantBlocks={currentAssistantBlocks}
+                    streamBlocks={streamBlocks}
+                    streamStatusLabel={streamStatusLabel}
+                    assistantBubbleName={assistantBubbleName}
+                    requestRegenerate={requestRegenerate}
+                    showTokenUsageInChat={showTokenUsageInChat}
+                    usageCurrencyDisplay={usageCurrencyDisplay}
+                    modelConfigSnapshot={modelConfigSnapshot}
+                    usageByAssistantIdx={usageByAssistantIdx}
+                    contextCompressMessagePercent={contextCompressMessagePercent}
+                    lastAssistantMessageIndex={lastAssistantMessageIndex}
+                    contextCompressPlacement={contextCompressPlacement}
+                    scrollToContextCompressAnchor={scrollToContextCompressAnchor}
+                    toolCardViewMode={toolCardViewMode}
+                    setToolCardMode={setToolCardMode}
+                    onActivateCowriterFromDoc={onActivateCowriterFromDoc}
+                  />
+                </div>
+              </div>
+              <div className="chat-composer-wrap">
           <div className="chat-input-container">
             {pendingAttachments.length > 0 ? (
               <div className="attachment-row">
@@ -2038,6 +2120,9 @@ export default function Chat({ routeConversationId }) {
             </div>
           )}
         </div>
+            </div>
+          </div>
+        </FlowDocItemMetaProvider>
       </div>
     </div>
   );

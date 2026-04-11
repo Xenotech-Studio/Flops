@@ -35,7 +35,8 @@ function areChatMessagesThreadPropsEqual(prev, next) {
     prev.toolCardViewMode === next.toolCardViewMode &&
     prev.requestRegenerate === next.requestRegenerate &&
     prev.scrollToContextCompressAnchor === next.scrollToContextCompressAnchor &&
-    prev.setToolCardMode === next.setToolCardMode
+    prev.setToolCardMode === next.setToolCardMode &&
+    prev.onActivateCowriterFromDoc === next.onActivateCowriterFromDoc
   );
 }
 
@@ -63,6 +64,7 @@ function ChatMessagesThreadInner({
   scrollToContextCompressAnchor,
   toolCardViewMode,
   setToolCardMode,
+  onActivateCowriterFromDoc,
 }) {
   const renderBlock = (
     block,
@@ -74,6 +76,7 @@ function ChatMessagesThreadInner({
     compressHint = null,
     onCompressClick = null,
     compressAriaLabel = null,
+    cowriterFromDoc = undefined,
   ) => {
     if (block.type === 'text') {
       return (
@@ -124,6 +127,7 @@ function ChatMessagesThreadInner({
           fileCardScrollRefs={{}}
           onSafetyDecision={undefined}
           submittingSafetyReviewId={null}
+          onActivateCowriterFromDoc={cowriterFromDoc}
         />
       );
     }
@@ -267,6 +271,7 @@ function ChatMessagesThreadInner({
                                   showCompressOnThisAssistant && blockIdx === lastTextBlockIdx
                                     ? CONTEXT_COMPRESS_SCROLL_TO_ANCHOR_TITLE
                                     : null,
+                                  onActivateCowriterFromDoc,
                                 )}
                               </Fragment>
                             );
@@ -440,6 +445,7 @@ function ChatMessagesThreadInner({
                           compressOnStream && block.type === 'text' && blockIdx === streamLastTextIdx
                             ? CONTEXT_COMPRESS_SCROLL_TO_ANCHOR_TITLE
                             : null,
+                          onActivateCowriterFromDoc,
                         ),
                       )}
                     </div>
