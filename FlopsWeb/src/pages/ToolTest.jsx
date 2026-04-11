@@ -91,7 +91,7 @@ function setStoredCollapsed(collapsed) {
 const TESTABLE_TOOLS = new Set([
   'search_engine', 'read_pages',
   'get_current_time', 'get_weather', 'get_lunar_calendar', 'get_moon_phase',
-  'local_list_files', 'local_read_file', 'local_write_file', 'local_edit_file', 'local_exec_command', 'local_detect_run_summary', 'local_cursor_agent',
+  'local_list_files', 'local_read_file', 'local_write_file', 'local_edit_file', 'local_exec_command', 'local_delete', 'local_powershell_help', 'local_detect_run_summary', 'local_cursor_agent',
   'install_skill_on_executor', 'invoke_skill_on_executor',
   'get_doc_tree',
   'delete_doc',
@@ -2217,6 +2217,7 @@ function ExecutorToolTestPanel({ domainPath, toolName, getAuthHeaders, executorI
   const [cwd, setCwd] = useState(stored.cwd ?? '');
   const [timeoutSeconds, setTimeoutSeconds] = useState(stored.timeoutSeconds !== undefined ? stored.timeoutSeconds : 120);
   const [execDescription, setExecDescription] = useState(stored.description ?? '');
+  const [deleteDescription, setDeleteDescription] = useState(stored.deleteDescription ?? '');
   const [prompt, setPrompt] = useState(stored.prompt ?? '');
   const [content, setContent] = useState(stored.content ?? '');
   const [oldString, setOldString] = useState(stored.oldString ?? '');
@@ -2241,6 +2242,7 @@ function ExecutorToolTestPanel({ domainPath, toolName, getAuthHeaders, executorI
       cwd,
       timeoutSeconds,
       description: execDescription,
+      deleteDescription,
       prompt,
       content,
       oldString,
@@ -2255,6 +2257,7 @@ function ExecutorToolTestPanel({ domainPath, toolName, getAuthHeaders, executorI
     cwd,
     timeoutSeconds,
     execDescription,
+    deleteDescription,
     prompt,
     content,
     oldString,
@@ -2343,6 +2346,18 @@ function ExecutorToolTestPanel({ domainPath, toolName, getAuthHeaders, executorI
         return;
       }
       runTest({ description: execDescription.trim() || undefined, command: command.trim(), cwd: cwd.trim() || undefined, timeout_seconds: timeoutSeconds });
+    } else if (toolName === 'local_delete') {
+      if (!path.trim()) {
+        setError('请填写要删除的文件或目录路径');
+        return;
+      }
+      if (!deleteDescription.trim()) {
+        setError('请填写删除目的说明（description），供安全检察');
+        return;
+      }
+      runTest({ path: path.trim(), description: deleteDescription.trim() });
+    } else if (toolName === 'local_powershell_help') {
+      runTest({});
     } else if (toolName === 'local_detect_run_summary') {
       runTest({ path: path.trim() || undefined });
     } else if (toolName === 'local_cursor_agent') {
@@ -2436,6 +2451,18 @@ function ExecutorToolTestPanel({ domainPath, toolName, getAuthHeaders, executorI
             <label><span>工作目录（可选）</span><input type="text" value={cwd} onChange={(e) => setCwd(e.target.value)} placeholder="." /></label>
             <label><span>超时秒数</span><input type="number" value={timeoutSeconds} onChange={(e) => setTimeoutSeconds(Number(e.target.value) || 120)} /></label>
           </>
+        )}
+        {toolName === 'local_delete' && (
+          <>
+            <p className="tool-test-form-hint">
+              首次调用仅预检并走云端安全检察（可能需用户在对话里确认）；测试页不会自动代用户点确认。执行端须具备 executor.files.delete。
+            </p>
+            <label><span>路径（path）</span><input type="text" value={path} onChange={(e) => setPath(e.target.value)} placeholder="相对工作区或绝对路径" /></label>
+            <label><span>删除目的（description，必填）</span><input type="text" value={deleteDescription} onChange={(e) => setDeleteDescription(e.target.value)} placeholder="例如：删除已卸载技能目录" /></label>
+          </>
+        )}
+        {toolName === 'local_powershell_help' && (
+          <p className="tool-test-form-hint">无需参数；返回 PowerShell 语法与 Flops 策略参考 JSON。直接点「运行」。</p>
         )}
         {toolName === 'local_detect_run_summary' && (
           <label><span>项目路径（可选）</span><input type="text" value={path} onChange={(e) => setPath(e.target.value)} placeholder="." /></label>

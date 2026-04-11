@@ -47,7 +47,7 @@ DOMAIN_INFO = {
     },
     "/tools/on_executor/basic": {
         "name": "执行端基础工具包",
-        "description": "在已连接执行端上列目录、读文件、执行命令、探测项目运行方式。需有在线执行端且打开本包后可用。",
+        "description": "在已连接执行端上列目录、读/写/编辑文件、执行命令、PowerShell 语法参考(local_powershell_help)、专用删除、探测项目运行方式。需有在线执行端且打开本包后可用。",
     },
     "/tools/on_executor/coding": {
         "name": "执行端编程工具包",
@@ -106,8 +106,11 @@ PACKAGE_SYSTEM_PROMPTS = {
 - get_skill_detail_from_registry：按 **skill_slug** 拉取 registry **详情**（元数据等，不安装）；可选 **include_versions**；**纯服务端**。
 - 技能正文中的路径与操作相对于该技能目录；全部可用技能见 system「全部可用技能」与运行时简报。""",
     "/tools/on_executor/basic": """## 执行端基础工具包（已打开）
-- local_list_files、local_read_file、local_write_file、local_edit_file、local_exec_command、local_detect_run_summary、local_typer_test、local_progress_test 均在当前对话默认或参数指定的执行端上执行；多机在线且未设置会话默认时须在调用中传 executor_id（或先 select_default_executor_for_current_session）。
-- 路径参数为相对 workspace_root 或绝对路径；文件类工具支持 path 或 file_path（二选一）。local_read_file 支持 offset/limit 分页续读；local_edit_file 为精确替换（old_string→new_string，可空表示删除）。不确定项目在何路径时可先用 local_list_files 在 workspace_root 下列一层再传。""",
+- local_list_files、local_powershell_help、local_read_file、local_write_file、local_edit_file、local_delete、local_exec_command、local_detect_run_summary、local_typer_test、local_progress_test 均在当前对话默认或参数指定的执行端上执行；多机在线且未设置会话默认时须在调用中传 executor_id（或先 select_default_executor_for_current_session）。
+- 路径参数为相对 workspace_root 或绝对路径；文件类工具支持 path 或 file_path（二选一）。local_read_file 支持 offset/limit 分页续读；local_edit_file 为精确替换（old_string→new_string，可空表示删除）。不确定项目在何路径时可先用 local_list_files 在 workspace_root 下列一层再传。
+- **Windows 与 local_exec_command（必读）**：执行端把 command **整段写入 PowerShell 脚本**后用 `pwsh`/`powershell -File` 执行，**不是**先启动 `cmd.exe`。因此必须使用 **PowerShell 语法**；**禁止**使用 `cmd /c`、`cmd /k`（执行端会拒绝并返回原因）。**不要**用命令行删文件或删目录（如 `Remove-Item`、`del`、`rmdir`、`rm` 等）——易误伤且会命中敏感规则触发安全检察；**删除文件/目录请用 local_delete**（会先统计体积与文件数等，再走云端小检察员）。需要**系统化温习 PowerShell 写法与 Flops 策略**时，优先调用 **`local_powershell_help`**（返回 JSON，含 `powershell_syntax_guide` 与整段 `prompt_block`），再写 `local_exec_command`。
+- **常用 PowerShell（非删除）**：`Set-Location`（或 `cd`）、`Get-ChildItem`（或 `dir`/`ls`）、`Copy-Item`、`Move-Item`、`New-Item`、`Test-Path`、`Get-Content`（读小文本）、`Join-Path` 等；路径含特殊字符时优先 **`-LiteralPath`** 与**单引号**字符串。更全的说明见 **`local_powershell_help`** 的返回内容。
+- **强烈不建议**：通过 local_exec_command 执行任何**删除类**命令行（含 Windows/Linux/macOS 语境下的高危删盘/递归删目录指令）；应使用 **local_delete**。""",
     "/tools/on_executor/coding": """## 执行端编程工具包（已打开）— Cursor 会话语义
 - **会话即线程**：local_cursor_agent 每次调用要么新开一轮 Cursor 会话，要么接着已有会话继续。返回结果中的 session_id 即该轮会话标识；下一轮若要在同一会话中追问，必须把该 session_id 作为 resume_session_id 传入。
 - **何时新开会话**：用户明确新话题（如「分析一下 Flops 项目」「新开一个，帮我看看 auth 模块」）、或没有可继续的上一轮 session_id 时，不传 resume_session_id。
