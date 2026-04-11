@@ -35,10 +35,66 @@
   min-height: 0;
 }
 
-.chat-body--cowriter .cowriter-doc-pane {
-  flex: 0 0 min(52vw, 680px);
-  max-width: min(68vw, 760px);
+/* Cowriter 文档区宽度由 Chat.jsx inline + localStorage 控制；默认初值与原先 min(60vw,820)一致 */
+.chat-body--cowriter .cowriter-doc-pane-shell {
+  position: relative;
+  flex: 0 0 auto;
+  align-self: stretch;
   min-width: 320px;
+  max-width: min(78vw, 960px);
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.chat-body--cowriter .cowriter-doc-pane-shell > .cowriter-doc-pane {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+
+.cowriter-doc-pane-resize-handle {
+  position: absolute;
+  top: 0;
+  right: -8px;
+  width: 8px;
+  height: 100%;
+  cursor: col-resize;
+  z-index: 20;
+  background: transparent;
+  touch-action: none;
+}
+
+.cowriter-doc-pane-resize-handle::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 1.5px;
+  height: 100%;
+  background: var(--color-border);
+  opacity: 0;
+  transition: opacity 0.15s;
+  pointer-events: none;
+}
+
+.cowriter-doc-pane-resize-handle:hover::before,
+.cowriter-doc-pane-resize-handle:active::before,
+.cowriter-doc-pane-shell--resizing .cowriter-doc-pane-resize-handle::before {
+  opacity: 1;
+}
+
+.cowriter-doc-pane-shell--resizing {
+  user-select: none;
+  cursor: col-resize;
+}
+
+.cowriter-doc-pane-shell--resizing * {
+  pointer-events: none;
+}
+
+.cowriter-doc-pane-shell--resizing .cowriter-doc-pane-resize-handle {
+  pointer-events: auto;
 }
 
 .cowriter-doc-pane {
@@ -46,7 +102,7 @@
   flex-direction: column;
   min-height: 0;
   border-right: 1px solid var(--color-border);
-  background: var(--color-bg-muted);
+  background: var(--color-bg);
 }
 
 .cowriter-doc-pane-toolbar {
@@ -115,7 +171,7 @@
   flex: 1;
   min-height: 0;
   overflow: auto;
-  padding: 12px 16px 24px;
+  padding: 40px 40px 40px;
 }
 
 .cowriter-doc-pane-body {
@@ -170,7 +226,7 @@
   flex-shrink: 0;
   padding: 6px 10px;
   border-top: 1px solid var(--color-border);
-  background: var(--color-bg-muted);
+  background: var(--color-bg);
 }
 
 .cowriter-doc-pane-external-link {
@@ -563,6 +619,15 @@ html[data-theme="dark"] .chat-messages .tool-package-nav-line {
 
 .chat-messages .tool-card-safety-meta {
   font-size: 10px;
+}
+
+.chat-messages .tool-card-safety-blurb {
+  font-size: 12px;
+}
+
+.chat-messages .tool-card-safety-intro,
+.chat-messages .tool-card-safety-suggestion-text {
+  font-size: 12px;
 }
 
 .chat-messages .tool-card-search-queries-prefix,

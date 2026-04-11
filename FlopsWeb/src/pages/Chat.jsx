@@ -35,6 +35,24 @@ import './Chat.css';
 
 const API_BASE = '/api';
 
+/** safety_confirmation_required 携带的 local_delete 预检，合并进 block.result 供工具卡展示 */
+function mergeToolBlockResultForSafetyEvent(prevResult, eventPayload) {
+  const dp = eventPayload?.delete_pending;
+  if (!dp || typeof dp !== 'object') return prevResult;
+  const base =
+    prevResult && typeof prevResult === 'object' && !Array.isArray(prevResult) ? prevResult : {};
+  const next = {
+    ...base,
+    requires_double_check: true,
+    delete_target: dp.delete_target != null ? dp.delete_target : base.delete_target,
+    preflight_stats: dp.preflight_stats != null ? dp.preflight_stats : base.preflight_stats,
+    description: dp.description != null ? dp.description : base.description,
+  };
+  const cwd = String(eventPayload?.cwd || '').trim();
+  if (cwd) next.cwd = cwd;
+  return next;
+}
+
 function modelConfigSnapshotFromApiData(data) {
   if (!data || typeof data !== 'object') return null;
   const ref =
@@ -80,6 +98,36 @@ function persistChatLayoutEntry(conversationId, entry) {
     localStorage.setItem(CHAT_LAYOUT_STORAGE_KEY, JSON.stringify(map));
   } catch {
     /* ignore quota / private mode */
+  }
+}
+
+/** Cowriter 文档区宽度（px），与 Chat.css 默认 min(60vw, 820px) / max min(78vw, 960px) 对齐 */
+const COWRITER_PANE_WIDTH_STORAGE_KEY = 'flopsCowriterDocPaneWidth';
+
+function defaultCowriterPaneWidthPx() {
+  if (typeof window === 'undefined') return 820;
+  return Math.min(Math.round(window.innerWidth * 0.6), 820);
+}
+
+function maxCowriterPaneWidthPx() {
+  if (typeof window === 'undefined') return 960;
+  return Math.min(960, Math.floor(window.innerWidth * 0.78));
+}
+
+function clampCowriterPaneWidthPx(w) {
+  const min = 320;
+  const max = maxCowriterPaneWidthPx();
+  return Math.max(min, Math.min(max, Math.round(Number(w))));
+}
+
+function readStoredCowriterPaneWidth() {
+  try {
+    const raw = localStorage.getItem(COWRITER_PANE_WIDTH_STORAGE_KEY);
+    if (!raw) return null;
+    const n = parseInt(raw, 10);
+    return Number.isFinite(n) ? n : null;
+  } catch {
+    return null;
   }
 }
 
@@ -195,9 +243,122 @@ export default function Chat({ routeConversationId }) {
     });
   }, []);
 
+  const [submittingSafetyReviewId, setSubmittingSafetyReviewId] = useState('');
+
+  const handleSafetyDecision = useCallback(
+    async (payload) => {
+      const reviewId = String(payload?.review_id || '').trim();
+      const decision = String(payload?.decision || '').trim().toLowerCase();
+      const cid = String(payload?.conversation_id || conversationIdRef.current || '').trim();
+      if (!reviewId || (decision !== 'approve' && decision !== 'reject') || !cid) return;
+      try {
+        setSubmittingSafetyReviewId(reviewId);
+        const res = await fetch(`${API_BASE}/conversations/${encodeURIComponent(cid)}/safety/decision`, {
+          method: 'POST',
+          headers: {
+            ...getAuthHeaders(),
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ review_id: reviewId, decision }),
+        });
+        if (!res.ok) {
+          let detail = res.statusText;
+          try {
+            const j = await res.json();
+            if (j?.detail) detail = typeof j.detail === 'string' ? j.detail : JSON.stringify(j.detail);
+          } catch (_) {
+            try {
+              detail = await res.text();
+            } catch (_) {
+              /* ignore */
+            }
+          }
+          throw new Error(detail || `HTTP ${res.status}`);
+        }
+      } catch (e) {
+        console.error('[safety/decision]', e);
+      } finally {
+        setSubmittingSafetyReviewId('');
+      }
+    },
+    [getAuthHeaders],
+  );
+
   /** 每会话布局：default 居中单列；cowriter 左侧文档区 + 右侧聊天 */
   const [chatLayoutMode, setChatLayoutMode] = useState('default');
   const [cowriterDocId, setCowriterDocId] = useState(null);
+  const [cowriterPaneWidth, setCowriterPaneWidth] = useState(() => {
+    const saved = readStoredCowriterPaneWidth();
+    if (saved != null) return clampCowriterPaneWidthPx(saved);
+    return clampCowriterPaneWidthPx(defaultCowriterPaneWidthPx());
+  });
+  const [cowriterPaneResizing, setCowriterPaneResizing] = useState(false);
+  const cowriterPaneResizeStartX = useRef(0);
+  const cowriterPaneResizeStartWidth = useRef(0);
+  const cowriterPaneWidthRef = useRef(cowriterPaneWidth);
+
+  useEffect(() => {
+    cowriterPaneWidthRef.current = cowriterPaneWidth;
+  }, [cowriterPaneWidth]);
+
+  useEffect(() => {
+    const onResize = () => {
+      setCowriterPaneWidth((w) => {
+        const next = clampCowriterPaneWidthPx(w);
+        if (next !== w) {
+          try {
+            localStorage.setItem(COWRITER_PANE_WIDTH_STORAGE_KEY, String(next));
+          } catch {
+            /* ignore */
+          }
+        }
+        return next;
+      });
+    };
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
+  useEffect(() => {
+    if (!cowriterPaneResizing) return;
+
+    const handleMouseMove = (e) => {
+      const deltaX = e.clientX - cowriterPaneResizeStartX.current;
+      const next = clampCowriterPaneWidthPx(cowriterPaneResizeStartWidth.current + deltaX);
+      setCowriterPaneWidth(next);
+    };
+
+    const handleMouseUp = () => {
+      setCowriterPaneResizing(false);
+      try {
+        localStorage.setItem(COWRITER_PANE_WIDTH_STORAGE_KEY, String(cowriterPaneWidthRef.current));
+      } catch {
+        /* ignore */
+      }
+      document.body.style.userSelect = '';
+      document.body.style.cursor = '';
+    };
+
+    document.addEventListener('mousemove', handleMouseMove);
+    document.addEventListener('mouseup', handleMouseUp);
+    document.body.style.userSelect = 'none';
+    document.body.style.cursor = 'col-resize';
+
+    return () => {
+      document.removeEventListener('mousemove', handleMouseMove);
+      document.removeEventListener('mouseup', handleMouseUp);
+      document.body.style.userSelect = '';
+      document.body.style.cursor = '';
+    };
+  }, [cowriterPaneResizing]);
+
+  const onCowriterPaneResizeStart = useCallback((e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    cowriterPaneResizeStartX.current = e.clientX;
+    cowriterPaneResizeStartWidth.current = cowriterPaneWidthRef.current;
+    setCowriterPaneResizing(true);
+  }, []);
 
   useEffect(() => {
     const cid = String(conversationId || '').trim();
@@ -774,6 +935,35 @@ export default function Chat({ routeConversationId }) {
                   }
                   syncBlocks();
                 }
+              } else if (data.type === 'safety_confirmation_required') {
+                if (isRestoreActive()) flushSync(() => setThinkingStatus('awaiting_safety_confirmation'));
+                const toolName = data.tool_name || '';
+                const convId = String(data.conversation_id || effectConvId || '').trim();
+                const reviewPayload =
+                  data.review && typeof data.review === 'object' && !Array.isArray(data.review)
+                    ? { ...data.review }
+                    : {};
+                for (let i = localAssistantBlocks.length - 1; i >= 0; i--) {
+                  const b = localAssistantBlocks[i];
+                  const canAttachSafety =
+                    b.type === 'tool' &&
+                    b.tool_name === toolName &&
+                    (b.status === 'running' || b.status === 'waiting' || b.status === 'pending');
+                  if (canAttachSafety) {
+                    const mergedResult = mergeToolBlockResultForSafetyEvent(b.result, data);
+                    localAssistantBlocks[i] = {
+                      ...b,
+                      status: 'awaiting_confirmation',
+                      review_id: data.review_id || '',
+                      conversation_id: convId,
+                      review: reviewPayload,
+                      cwd: data.cwd || b.cwd || '',
+                      ...(mergedResult != null ? { result: mergedResult } : {}),
+                    };
+                    break;
+                  }
+                }
+                syncBlocks();
               } else if (data.type === 'tool_result_chunk') {
                 const idx = data.index ?? 0;
                 const i = findLastToolByIndex(idx);
@@ -785,15 +975,25 @@ export default function Chat({ routeConversationId }) {
                 }
               } else if (data.type === 'tool_result') {
                 const idx = data.index;
+                const toolStatusOk = (s) =>
+                  s === 'running' || s === 'awaiting_confirmation' || s === 'confirming';
                 if (typeof idx === 'number') {
                   const i = findLastToolByIndex(idx);
-                  if (i >= 0) {
-                    localAssistantBlocks[i] = { ...localAssistantBlocks[i], status: 'completed', result: data.result };
+                  if (i >= 0 && toolStatusOk(localAssistantBlocks[i].status)) {
+                    localAssistantBlocks[i] = {
+                      ...localAssistantBlocks[i],
+                      status: 'completed',
+                      result: data.result,
+                    };
                   }
                 } else {
                   for (let i = localAssistantBlocks.length - 1; i >= 0; i--) {
                     const b = localAssistantBlocks[i];
-                    if (b.type === 'tool' && (b.tool_name === data.tool_name || b.name === data.tool_name) && b.status === 'running') {
+                    if (
+                      b.type === 'tool' &&
+                      (b.tool_name === data.tool_name || b.name === data.tool_name) &&
+                      toolStatusOk(b.status)
+                    ) {
                       localAssistantBlocks[i] = { ...b, status: 'completed', result: data.result };
                       break;
                     }
@@ -1310,6 +1510,35 @@ export default function Chat({ routeConversationId }) {
                   }
                   syncBlocks();
                 }
+              } else if (data.type === 'safety_confirmation_required') {
+                if (streamAlive()) flushSync(() => setThinkingStatus('awaiting_safety_confirmation'));
+                const toolName = data.tool_name || '';
+                const convId = String(data.conversation_id || streamConvId || '').trim();
+                const reviewPayload =
+                  data.review && typeof data.review === 'object' && !Array.isArray(data.review)
+                    ? { ...data.review }
+                    : {};
+                for (let i = localAssistantBlocks.length - 1; i >= 0; i--) {
+                  const b = localAssistantBlocks[i];
+                  const canAttachSafety =
+                    b.type === 'tool' &&
+                    b.tool_name === toolName &&
+                    (b.status === 'running' || b.status === 'waiting' || b.status === 'pending');
+                  if (canAttachSafety) {
+                    const mergedResult = mergeToolBlockResultForSafetyEvent(b.result, data);
+                    localAssistantBlocks[i] = {
+                      ...b,
+                      status: 'awaiting_confirmation',
+                      review_id: data.review_id || '',
+                      conversation_id: convId,
+                      review: reviewPayload,
+                      cwd: data.cwd || b.cwd || '',
+                      ...(mergedResult != null ? { result: mergedResult } : {}),
+                    };
+                    break;
+                  }
+                }
+                syncBlocks();
               } else if (data.type === 'tool_result_chunk') {
                 const idx = data.index ?? 0;
                 const i = findLastToolByIndex(idx);
@@ -1321,15 +1550,25 @@ export default function Chat({ routeConversationId }) {
                 }
               } else if (data.type === 'tool_result') {
                 const idx = data.index;
+                const toolStatusOk = (s) =>
+                  s === 'running' || s === 'awaiting_confirmation' || s === 'confirming';
                 if (typeof idx === 'number') {
                   const i = findLastToolByIndex(idx);
-                  if (i >= 0) {
-                    localAssistantBlocks[i] = { ...localAssistantBlocks[i], status: 'completed', result: data.result };
+                  if (i >= 0 && toolStatusOk(localAssistantBlocks[i].status)) {
+                    localAssistantBlocks[i] = {
+                      ...localAssistantBlocks[i],
+                      status: 'completed',
+                      result: data.result,
+                    };
                   }
                 } else {
                   for (let i = localAssistantBlocks.length - 1; i >= 0; i--) {
                     const b = localAssistantBlocks[i];
-                    if (b.type === 'tool' && (b.tool_name === data.tool_name || b.name === data.tool_name) && b.status === 'running') {
+                    if (
+                      b.type === 'tool' &&
+                      (b.tool_name === data.tool_name || b.name === data.tool_name) &&
+                      toolStatusOk(b.status)
+                    ) {
                       localAssistantBlocks[i] = { ...b, status: 'completed', result: data.result };
                       break;
                     }
@@ -1663,6 +1902,35 @@ export default function Chat({ routeConversationId }) {
                       }
                       syncBlocks();
                     }
+                  } else if (data.type === 'safety_confirmation_required') {
+                    if (streamAlive()) flushSync(() => setThinkingStatus('awaiting_safety_confirmation'));
+                    const toolName = data.tool_name || '';
+                    const convId = String(data.conversation_id || streamConvId || '').trim();
+                    const reviewPayload =
+                      data.review && typeof data.review === 'object' && !Array.isArray(data.review)
+                        ? { ...data.review }
+                        : {};
+                    for (let i = localAssistantBlocks.length - 1; i >= 0; i--) {
+                      const b = localAssistantBlocks[i];
+                      const canAttachSafety =
+                        b.type === 'tool' &&
+                        b.tool_name === toolName &&
+                        (b.status === 'running' || b.status === 'waiting' || b.status === 'pending');
+                      if (canAttachSafety) {
+                        const mergedResult = mergeToolBlockResultForSafetyEvent(b.result, data);
+                        localAssistantBlocks[i] = {
+                          ...b,
+                          status: 'awaiting_confirmation',
+                          review_id: data.review_id || '',
+                          conversation_id: convId,
+                          review: reviewPayload,
+                          cwd: data.cwd || b.cwd || '',
+                          ...(mergedResult != null ? { result: mergedResult } : {}),
+                        };
+                        break;
+                      }
+                    }
+                    syncBlocks();
                   } else if (data.type === 'tool_result_chunk') {
                     const idx = data.index ?? 0;
                     const i = findLastToolByIndex(idx);
@@ -1674,14 +1942,25 @@ export default function Chat({ routeConversationId }) {
                     }
                   } else if (data.type === 'tool_result') {
                     const idx = data.index;
+                    const toolStatusOk = (s) =>
+                      s === 'running' || s === 'awaiting_confirmation' || s === 'confirming';
                     if (typeof idx === 'number') {
                       const i = findLastToolByIndex(idx);
-                      if (i >= 0)
-                        localAssistantBlocks[i] = { ...localAssistantBlocks[i], status: 'completed', result: data.result };
+                      if (i >= 0 && toolStatusOk(localAssistantBlocks[i].status)) {
+                        localAssistantBlocks[i] = {
+                          ...localAssistantBlocks[i],
+                          status: 'completed',
+                          result: data.result,
+                        };
+                      }
                     } else {
                       for (let i = localAssistantBlocks.length - 1; i >= 0; i--) {
                         const b = localAssistantBlocks[i];
-                        if (b.type === 'tool' && (b.tool_name === data.tool_name || b.name === data.tool_name) && b.status === 'running') {
+                        if (
+                          b.type === 'tool' &&
+                          (b.tool_name === data.tool_name || b.name === data.tool_name) &&
+                          toolStatusOk(b.status)
+                        ) {
                           localAssistantBlocks[i] = { ...b, status: 'completed', result: data.result };
                           break;
                         }
@@ -1981,13 +2260,28 @@ export default function Chat({ routeConversationId }) {
             }`}
           >
             {chatLayoutMode === 'cowriter' && cowriterDocId ? (
-              <CowriterDocPane
-                docId={cowriterDocId}
-                conversationId={conversationId}
-                getAuthHeaders={getAuthHeaders}
-                token={token}
-                onClose={exitCowriterLayout}
-              />
+              <div
+                className={`cowriter-doc-pane-shell${
+                  cowriterPaneResizing ? ' cowriter-doc-pane-shell--resizing' : ''
+                }`}
+                style={{ width: `${cowriterPaneWidth}px` }}
+              >
+                <CowriterDocPane
+                  docId={cowriterDocId}
+                  conversationId={conversationId}
+                  getAuthHeaders={getAuthHeaders}
+                  token={token}
+                  onClose={exitCowriterLayout}
+                />
+                <div
+                  className="cowriter-doc-pane-resize-handle"
+                  onMouseDown={onCowriterPaneResizeStart}
+                  title="拖拽调整文档区宽度"
+                  role="separator"
+                  aria-orientation="vertical"
+                  aria-valuenow={cowriterPaneWidth}
+                />
+              </div>
             ) : null}
             <div className="chat-body-main">
               <div className="chat-messages">
@@ -2017,6 +2311,8 @@ export default function Chat({ routeConversationId }) {
                     toolCardViewMode={toolCardViewMode}
                     setToolCardMode={setToolCardMode}
                     onActivateCowriterFromDoc={onActivateCowriterFromDoc}
+                    onSafetyDecision={handleSafetyDecision}
+                    submittingSafetyReviewId={submittingSafetyReviewId}
                   />
                 </div>
               </div>
