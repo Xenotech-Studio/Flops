@@ -4,6 +4,67 @@
   background: var(--color-bg);
 }
 
+.conversation-list-shell {
+  position: relative;
+  flex: 0 0 auto;
+  align-self: stretch;
+  min-width: 200px;
+  max-width: min(45vw, 520px);
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.conversation-list-shell > .conversation-list {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+
+.conversation-list-resize-handle {
+  position: absolute;
+  top: 0;
+  right: -8px;
+  width: 8px;
+  height: 100%;
+  cursor: col-resize;
+  z-index: 25;
+  background: transparent;
+  touch-action: none;
+}
+
+.conversation-list-resize-handle::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 1.5px;
+  height: 100%;
+  background: var(--color-border);
+  opacity: 0;
+  transition: opacity 0.15s;
+  pointer-events: none;
+}
+
+.conversation-list-resize-handle:hover::before,
+.conversation-list-resize-handle:active::before,
+.conversation-list-shell--resizing .conversation-list-resize-handle::before {
+  opacity: 1;
+}
+
+.conversation-list-shell--resizing {
+  user-select: none;
+  cursor: col-resize;
+}
+
+.conversation-list-shell--resizing * {
+  pointer-events: none;
+}
+
+.conversation-list-shell--resizing .conversation-list-resize-handle {
+  pointer-events: auto;
+}
+
 .chat-main {
   flex: 1;
   min-width: 0;
@@ -20,19 +81,84 @@
   display: flex;
   flex-direction: row;
   align-items: stretch;
+  overflow: visible;
+  /* Cowriter 文档卡外边距与聊天 composer 底栏共用同一数值 */
+  --chat-doc-composer-edge: 20px;
+  /* 输入条上方渐入消息区的渐变带高度（均匀两色线性，短于原 72px） */
+  --chat-composer-backdrop-fade-height: 40px;
+  /* 与 index.css *::-webkit-scrollbar width 一致；composer/文档顶底渐变右缘内缩，不盖住滚动条 */
+  --chat-main-scrollbar-gutter: 12px;
 }
 
 .chat-body-main {
+  position: relative;
   flex: 1;
   min-width: 0;
   min-height: 0;
   display: flex;
   flex-direction: column;
+  overflow: visible;
+  /* 与 FlopsDesktop 正文列一致；消息区与输入区共用 */
+  --chat-content-max-width: 768px;
+  --chat-composer-chrome-padding-bottom: max(
+    var(--chat-doc-composer-edge),
+    env(safe-area-inset-bottom, 0px)
+  );
 }
 
 .chat-body-main .chat-messages {
   flex: 1;
   min-height: 0;
+  z-index: 0;
+}
+
+.chat-body-main .chat-composer-wrap {
+  flex-shrink: 0;
+}
+
+/* Cowriter：与文档并排时聊天列更窄，左右留白小于单列（上下仍用 --space-content） */
+.chat-body--cowriter .chat-body-main {
+  --chat-cowriter-inline-pad: 12px;
+}
+.chat-body--cowriter .chat-messages {
+  padding-inline: var(--chat-cowriter-inline-pad);
+  padding-block: var(--space-content);
+}
+.chat-body--cowriter .chat-composer-chrome-parent {
+  padding-inline: var(--chat-cowriter-inline-pad);
+}
+
+/*
+ * Cowriter：顶缝单独变量（左文档壳 margin-top、右聊天列顶部遮罩实色段）；左右下仍用 --chat-doc-composer-edge
+ */
+.chat-body--cowriter {
+  --chat-cowriter-messages-top-fade-span: 36px;
+  --chat-cowriter-split-top-edge: 15px;
+  /* 文档编辑区：顶缘与滚动区内边距之间的外边距；顶渐变从该高度之下开始，避免整段只靠 padding 顶出一块纯色 */
+  --cowriter-rich-editor-top-gap: 22px;
+  /* margin-top + padding-top 目标总和（与 .cowriter-rich-editor-wrap 一致）；有 tab 时在 .cowriter-doc-pane:has(.cowriter-doc-tabs) 加大 */
+  --cowriter-rich-editor-content-inset-top: 64px;
+}
+
+.chat-body--cowriter .chat-body-main::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: var(--chat-main-scrollbar-gutter, 12px);
+  top: 0;
+  z-index: 1;
+  height: calc(
+    var(--chat-cowriter-split-top-edge) + var(--chat-cowriter-messages-top-fade-span)
+  );
+  pointer-events: none;
+  background: linear-gradient(
+    to bottom,
+    var(--color-bg) 0,
+    var(--color-bg) var(--chat-cowriter-split-top-edge),
+    color-mix(in srgb, var(--color-bg) 55%, transparent)
+      calc(var(--chat-cowriter-split-top-edge) + var(--chat-cowriter-messages-top-fade-span) * 0.55),
+    transparent calc(var(--chat-cowriter-split-top-edge) + var(--chat-cowriter-messages-top-fade-span))
+  );
 }
 
 /* Cowriter 文档区宽度由 Chat.jsx inline + localStorage 控制；默认初值与原先 min(60vw,820)一致 */
@@ -45,6 +171,9 @@
   min-height: 0;
   display: flex;
   flex-direction: column;
+  /* 顶：--chat-cowriter-split-top-edge；其余边与 composer 底栏等同 --chat-doc-composer-edge */
+  margin: var(--chat-cowriter-split-top-edge) var(--chat-doc-composer-edge)
+    var(--chat-doc-composer-edge) var(--chat-doc-composer-edge);
 }
 
 .chat-body--cowriter .cowriter-doc-pane-shell > .cowriter-doc-pane {
@@ -56,7 +185,7 @@
 .cowriter-doc-pane-resize-handle {
   position: absolute;
   top: 0;
-  right: -8px;
+  right: -10px;
   width: 8px;
   height: 100%;
   cursor: col-resize;
@@ -98,80 +227,329 @@
 }
 
 .cowriter-doc-pane {
+  --cowriter-doc-bar-inset: 14px;
+  --cowriter-doc-tab-capsule-height: 28px;
+  /* 选中 tab 大半径阴影：内边距供 scrollport 内绘制；等量负 margin 抵消布局位移，顶距仍由 --cowriter-doc-bar-inset 决定 */
+  --cowriter-doc-tab-shadow-pad: 22px;
+  /* 多标签等分变窄；窄到此后轨道变宽触发横向滚动 */
+  --cowriter-doc-tab-min-width: 72px;
+  position: relative;
   display: flex;
   flex-direction: column;
   min-height: 0;
-  border-right: 1px solid var(--color-border);
+  border: none;
+  border-radius: var(--composer-pill-radius);
   background: var(--color-bg);
+  overflow: hidden;
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--color-border) 50%, transparent),
+    0 2px 10px color-mix(in srgb, var(--color-text) 5%, transparent),
+    0 10px 32px color-mix(in srgb, var(--color-text) 4%, transparent);
 }
 
-.cowriter-doc-pane-toolbar {
+html[data-theme="dark"] .cowriter-doc-pane {
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--color-border) 40%, transparent),
+    0 4px 20px rgba(0, 0, 0, 0.42),
+    0 0 1px rgba(0, 0, 0, 0.6);
+}
+
+/* 多 tab 悬浮顶栏：增大正文顶总留白；顶渐变 ::before 的 top 随 --cowriter-rich-editor-top-gap 下移 */
+.cowriter-doc-pane:has(.cowriter-doc-tabs) {
+  --cowriter-rich-editor-top-gap: 30px;
+  --cowriter-rich-editor-content-inset-top: 92px;
+}
+
+/* 标签 + 关闭：悬浮在正文之上（不占文档流高度）；顶/左/右与关闭钮顶/右同一内边距 */
+.cowriter-doc-floating-bar {
+  position: absolute;
+  top: var(--cowriter-doc-bar-inset);
+  left: var(--cowriter-doc-bar-inset);
+  right: var(--cowriter-doc-bar-inset);
+  z-index: 21;
   display: flex;
   flex-direction: row;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 8px 10px;
-  border-bottom: 1px solid var(--color-border);
-  flex-shrink: 0;
+  align-items: flex-start;
+  /* margin-right:auto 在 .cowriter-doc-tabs 上：多标签时顶左、关闭在右；仅关闭时单元素仍靠右 */
+  justify-content: flex-end;
+  gap: var(--cowriter-doc-bar-inset);
+  pointer-events: none;
 }
 
-.cowriter-doc-pane-title-block {
+.cowriter-doc-floating-bar > * {
+  pointer-events: auto;
+}
+
+/* tab列不裁切阴影；仅内层 .cowriter-doc-tabs-scroll 做横向滚动 */
+.cowriter-doc-tabs {
   min-width: 0;
+  flex: 1;
+  margin-right: auto;
+  overflow: visible;
+  padding: 0;
+}
+
+.cowriter-doc-tabs-scroll {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  overflow-x: auto;
+  overflow-y: visible;
+  padding: var(--cowriter-doc-tab-shadow-pad) 0;
+  margin: calc(-1 * var(--cowriter-doc-tab-shadow-pad)) 0;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+}
+
+.cowriter-doc-tabs-scroll::-webkit-scrollbar {
+  display: none;
+}
+
+/* 与 tabs 列同上下留白，关闭钮与胶囊顶对齐 */
+.cowriter-doc-close-slot {
+  flex-shrink: 0;
   display: flex;
-  flex-direction: column;
-  gap: 2px;
+  align-items: flex-start;
+  padding: var(--cowriter-doc-tab-shadow-pad) 0;
+  margin: calc(-1 * var(--cowriter-doc-tab-shadow-pad)) 0;
+  box-sizing: border-box;
 }
 
-.cowriter-doc-pane-label {
-  font-size: 10px;
-  font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
+.cowriter-doc-tabs-track {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  align-items: stretch;
+  box-sizing: border-box;
+  /* 宽够时灰底随胶囊 intrinsic宽度结束；max-width:100% 时仍受滚动区限制以便等分变窄与溢出滚动 */
+  width: fit-content;
+  max-width: 100%;
+  min-width: 0;
+  min-height: var(--cowriter-doc-tab-capsule-height);
+  background: var(--color-bg-muted);
+  border-radius: 999px;
+  padding: 0;
+  gap: 0;
+  border: none;
+  box-shadow: none;
+}
+
+html[data-theme="dark"] .cowriter-doc-tabs-track {
+  background: color-mix(in srgb, var(--color-bg) 72%, var(--color-border));
+  box-shadow: none;
+}
+
+.cowriter-doc-tab-segment {
+  display: flex;
+  flex-direction: row;
+  align-items: stretch;
+  flex: 1 1 0;
+  min-width: var(--cowriter-doc-tab-min-width);
+  max-width: min(200px, 34vw);
+  min-height: var(--cowriter-doc-tab-capsule-height);
+  border-radius: 999px;
+  overflow: hidden;
+}
+
+/* 仅一个标签：按内容宽度，不拉满整行 */
+.cowriter-doc-tabs-track:has(> .cowriter-doc-tab-segment:only-child) .cowriter-doc-tab-segment {
+  flex: 0 0 auto;
+  min-width: 0;
+  max-width: min(200px, 34vw);
+}
+
+.cowriter-doc-tab-segment--active {
+  overflow: visible;
+  position: relative;
+  z-index: 1;
+  box-sizing: border-box;
+  background: var(--color-bg);
+  border: 1px solid color-mix(in srgb, var(--color-border) 72%, transparent);
+  /* 与 .composer-pill 一致：零偏移 + 较大晕影 */
+  box-shadow:
+    0 0 10px color-mix(in srgb, var(--color-text) 6%, transparent),
+    0 0 32px color-mix(in srgb, var(--color-text) 5%, transparent);
+}
+
+html[data-theme="dark"] .cowriter-doc-tab-segment--active {
+  box-shadow:
+    0 0 20px rgba(0, 0, 0, 0.5),
+    0 0 1px rgba(0, 0, 0, 0.55);
+}
+
+.cowriter-doc-tab-segment-main {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  padding: 6px 2px 5px 12px;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
   color: var(--color-text-muted);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  text-align: center;
+  transition: color 0.15s ease;
 }
 
-.cowriter-doc-pane-title {
-  font-size: 12px;
-  font-weight: 600;
+.cowriter-doc-tab-segment--active .cowriter-doc-tab-segment-main {
   color: var(--color-text-strong);
+  font-weight: 600;
+}
+
+.cowriter-doc-tab-segment:not(.cowriter-doc-tab-segment--active) .cowriter-doc-tab-segment-main:hover {
+  color: var(--color-text);
+}
+
+.cowriter-doc-tab-segment-label {
+  display: block;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
+.cowriter-doc-tab-segment-dismiss {
+  box-sizing: border-box;
+  align-self: center;
+  margin: 0 6px 0 0;
+  padding: 0;
+  width: 14px;
+  height: 14px;
+  min-width: 14px;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--color-text-muted);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  transition:
+    background-color 0.15s ease,
+    color 0.15s ease;
+}
+
+.cowriter-doc-tab-segment-dismiss-icon {
+  display: block;
+  flex-shrink: 0;
+}
+
+.cowriter-doc-tab-segment-dismiss:hover {
+  background: color-mix(in srgb, #000 12%, transparent);
+  color: var(--color-text);
+}
+
+html[data-theme="dark"] .cowriter-doc-tab-segment-dismiss:hover {
+  background: color-mix(in srgb, #000 42%, transparent);
+}
+
+.cowriter-doc-pane-stack {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.cowriter-doc-session-layer {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.cowriter-doc-session-layer[hidden] {
+  display: none !important;
+}
+
+.cowriter-doc-session-body {
+  flex: 1;
+  min-height: 0;
+}
+
 .cowriter-doc-pane-close {
+  position: relative;
+  top: auto;
+  right: auto;
+  z-index: 0;
   flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 34px;
-  height: 34px;
+  width: var(--cowriter-doc-tab-capsule-height);
+  height: var(--cowriter-doc-tab-capsule-height);
   padding: 0;
   border: none;
-  border-radius: var(--radius-md);
+  border-radius: 50%;
   background: transparent;
+  box-shadow: none;
   color: var(--color-text-muted);
   cursor: pointer;
 }
 
 .cowriter-doc-pane-close:hover {
-  background: var(--color-border);
+  background: color-mix(in srgb, #000 12%, transparent);
   color: var(--color-text);
 }
 
+html[data-theme="dark"] .cowriter-doc-pane-close:hover {
+  background: color-mix(in srgb, #000 42%, transparent);
+}
+
+.cowriter-doc-pane-close:focus-visible {
+  outline: 2px solid var(--color-accent, #2563eb);
+  outline-offset: 2px;
+}
+
 .cowriter-doc-pane-body--rich {
+  position: relative;
   display: flex;
   flex-direction: column;
   flex: 1;
   min-height: 0;
+}
+
+/* 正文区顶/底：仅均匀渐变（无纯色带），高度与聊天 composer 上沿渐变一致 */
+.cowriter-doc-pane-body--rich::before,
+.cowriter-doc-pane-body--rich::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: var(--chat-main-scrollbar-gutter, 12px);
+  height: var(--chat-composer-backdrop-fade-height, 40px);
+  pointer-events: none;
+  z-index: 2;
+}
+
+.cowriter-doc-pane-body--rich::before {
+  top: var(--cowriter-rich-editor-top-gap, 12px);
+  background: linear-gradient(to bottom, var(--color-bg), transparent);
+}
+
+.cowriter-doc-pane-body--rich::after {
+  bottom: 0;
+  background: linear-gradient(to top, var(--color-bg), transparent);
+}
+
+.cowriter-doc-pane-body--rich > * {
+  position: relative;
+  z-index: 0;
 }
 
 .cowriter-rich-editor-wrap {
   flex: 1;
   min-height: 0;
   overflow: auto;
-  padding: 40px 40px 40px;
+  margin-top: var(--cowriter-rich-editor-top-gap, 12px);
+  /* 顶距 = top-gap + padding-top = --cowriter-rich-editor-content-inset-top（单文档 64px；有 tab 见上） */
+  padding: calc(
+      var(--cowriter-rich-editor-content-inset-top, 64px) - var(--cowriter-rich-editor-top-gap, 12px)
+    )
+    38px 48px 54px;
 }
 
 .cowriter-doc-pane-body {
@@ -225,7 +603,7 @@
 .cowriter-doc-pane-footer {
   flex-shrink: 0;
   padding: 6px 10px;
-  border-top: 1px solid var(--color-border);
+  border-top: 1px solid color-mix(in srgb, var(--color-border) 38%, transparent);
   background: var(--color-bg);
 }
 
@@ -407,10 +785,9 @@ a.admin-button {
   min-width: 0;
   overflow-x: auto;
   overflow-y: auto;
+  /* 滚动区止于输入条之上；实色/渐变由下方 .chat-composer-wrap 承担，不再用超大 padding 垫高 */
   padding: var(--space-content);
   display: block;
-  /* 与 FlopsDesktop .chat-area 一致：正文列最大宽度 */
-  --chat-content-max-width: 768px;
   will-change: scroll-position;
   contain: layout style paint;
   /* 禁止 CSS smooth + 浏览器 scroll anchoring 在内容增高时微调 scroll，减少贴底时的闪动 */
@@ -420,6 +797,70 @@ a.admin-button {
   /* 全站 :root 的 antialiased 会让笔画偏细；聊天区用浏览器默认更接近 Electron/Desktop */
   -webkit-font-smoothing: auto;
   -moz-osx-font-smoothing: auto;
+}
+
+/*
+ * 聊天区 / Cowriter 文档滚动条：默认隐藏滑块，鼠标在对应滚动容器内时显示（与 index 全局常显区分）
+ */
+.chat-messages,
+.cowriter-rich-editor-wrap,
+.cowriter-doc-md-wrap {
+  /* 宽度与 index 全局一致（auto / 12px webkit），勿用 thin */
+  scrollbar-color: transparent transparent;
+}
+
+html[data-theme="dark"] .chat-messages,
+html[data-theme="dark"] .cowriter-rich-editor-wrap,
+html[data-theme="dark"] .cowriter-doc-md-wrap {
+  scrollbar-color: transparent transparent;
+}
+
+.chat-messages:hover,
+.cowriter-rich-editor-wrap:hover,
+.cowriter-doc-md-wrap:hover {
+  scrollbar-color: rgba(0, 0, 0, 0.32) transparent;
+}
+
+.chat-messages::-webkit-scrollbar-thumb,
+.cowriter-rich-editor-wrap::-webkit-scrollbar-thumb,
+.cowriter-doc-md-wrap::-webkit-scrollbar-thumb {
+  background-color: transparent;
+}
+
+html[data-theme="dark"] .chat-messages::-webkit-scrollbar-thumb,
+html[data-theme="dark"] .cowriter-rich-editor-wrap::-webkit-scrollbar-thumb,
+html[data-theme="dark"] .cowriter-doc-md-wrap::-webkit-scrollbar-thumb {
+  background-color: transparent;
+}
+
+.chat-messages:hover::-webkit-scrollbar-thumb,
+.cowriter-rich-editor-wrap:hover::-webkit-scrollbar-thumb,
+.cowriter-doc-md-wrap:hover::-webkit-scrollbar-thumb {
+  background-color: rgba(0, 0, 0, 0.32);
+}
+
+.chat-messages:hover::-webkit-scrollbar-thumb:hover,
+.cowriter-rich-editor-wrap:hover::-webkit-scrollbar-thumb:hover,
+.cowriter-doc-md-wrap:hover::-webkit-scrollbar-thumb:hover {
+  background-color: rgba(0, 0, 0, 0.48);
+}
+
+html[data-theme="dark"] .chat-messages:hover,
+html[data-theme="dark"] .cowriter-rich-editor-wrap:hover,
+html[data-theme="dark"] .cowriter-doc-md-wrap:hover {
+  scrollbar-color: rgba(255, 255, 255, 0.28) transparent;
+}
+
+html[data-theme="dark"] .chat-messages:hover::-webkit-scrollbar-thumb,
+html[data-theme="dark"] .cowriter-rich-editor-wrap:hover::-webkit-scrollbar-thumb,
+html[data-theme="dark"] .cowriter-doc-md-wrap:hover::-webkit-scrollbar-thumb {
+  background-color: rgba(255, 255, 255, 0.28);
+}
+
+html[data-theme="dark"] .chat-messages:hover::-webkit-scrollbar-thumb:hover,
+html[data-theme="dark"] .cowriter-rich-editor-wrap:hover::-webkit-scrollbar-thumb:hover,
+html[data-theme="dark"] .cowriter-doc-md-wrap:hover::-webkit-scrollbar-thumb:hover {
+  background-color: rgba(255, 255, 255, 0.42);
 }
 
 /* 与 FlopsDesktop .chat-area-scroll-inner：限宽居中；外层 .chat-messages 全宽负责滚动条贴右 */
@@ -811,20 +1252,82 @@ html[data-theme="dark"] .chat-messages .tool-package-nav-line {
   }
 }
 
+/* 背景层与控件层分离：避免实色背景与 overflow 参与裁剪输入胶囊的 box-shadow */
 .chat-composer-wrap {
+  position: relative;
+  z-index: 1;
+  flex-shrink: 0;
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+  padding: 0;
+  margin: 0;
+  background: transparent;
+  pointer-events: none;
+  overflow: visible;
+}
+
+.chat-composer-backdrop {
+  position: absolute;
+  inset: 0;
+  /* 勿用 inset 简写收尾：须保留与 .chat-messages 滚动条同宽的右侧空隙 */
+  right: var(--chat-main-scrollbar-gutter, 12px);
+  z-index: 0;
+  background: var(--color-bg);
+  pointer-events: none;
+}
+
+/* 渐变：底部贴实底，向上均匀过渡到透明（仅画在背景层上） */
+.chat-composer-backdrop::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: var(--chat-main-scrollbar-gutter, 12px);
+  bottom: 100%;
+  height: var(--chat-composer-backdrop-fade-height, 40px);
+  pointer-events: none;
+  background: linear-gradient(to top, var(--color-bg), transparent);
+}
+
+/* 与整列聊天区等宽（含与 .chat-messages 一致的水平留白）；承担 position:relative 与叠放在 backdrop 之上 */
+.chat-composer-chrome-parent {
+  position: relative;
+  z-index: 1;
+  width: 100%;
+  box-sizing: border-box;
   display: flex;
   flex-direction: column;
-  width: 100%;
-  background: var(--color-bg);
+  align-items: center;
+  padding-inline: var(--space-content);
+  pointer-events: none;
+}
+
+/* 正文列：由父级 flex 横向居中；宽度与 .chat-messages-inner 一致 */
+.chat-composer-chrome {
+  display: flex;
+  flex-direction: column;
+  flex: 0 0 auto;
+  width: min(100%, var(--chat-content-max-width) + 10px);
+  margin-right: 10px;
+  box-sizing: border-box;
+  padding: 0 0 var(--chat-composer-chrome-padding-bottom);
+  background: transparent;
+  pointer-events: none;
+  overflow: visible;
+}
+
+.chat-composer-chrome .chat-input-container,
+.chat-composer-chrome .chat-composer-model-agent-row {
+  pointer-events: auto;
 }
 
 .chat-input-container {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: var(--space-gap-lg) var(--space-header-x) 10px;
-  border-top: 1px solid var(--color-border);
-  background: var(--color-bg);
+  padding: 0 0 6px;
+  border-top: none;
+  background: transparent;
 }
 
 /* 与 FlopsDesktop `.attachment-row` / `.attachment-chip` 一致 */
@@ -871,9 +1374,8 @@ html[data-theme="dark"] .chat-messages .tool-package-nav-line {
   display: none;
 }
 
-/* 胶囊单行总高 54px；圆角由 fitComposerTextarea 写入（单行≈半高，多行固定 26px，与 Desktop 一致） */
+/* 高度/默认圆角见 :root；多行时圆角由 fitComposerTextarea 写入（与 Desktop 一致） */
 .composer-pill {
-  --composer-pill-height: 54px;
   flex: 1;
   width: 100%;
   display: grid;
@@ -881,12 +1383,15 @@ html[data-theme="dark"] .chat-messages .tool-package-nav-line {
   grid-template-rows: auto;
   align-items: center;
   column-gap: 4px;
-  border: 1px solid var(--color-border-strong);
-  border-radius: calc(var(--composer-pill-height) / 2);
+  border: 1px solid color-mix(in srgb, var(--color-border) 72%, transparent);
+  border-radius: var(--composer-pill-radius);
   background: var(--color-bg);
   padding: 6px 8px;
   min-height: var(--composer-pill-height);
   box-sizing: border-box;
+  box-shadow:
+    0 0 10px color-mix(in srgb, var(--color-text) 6%, transparent),
+    0 0 32px color-mix(in srgb, var(--color-text) 5%, transparent);
   transition:
     border-color var(--transition-fast),
     box-shadow var(--transition-fast),
@@ -1007,7 +1512,7 @@ textarea.composer-field:focus-visible {
   padding: 0;
   cursor: pointer;
   opacity: 1;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12);
+  box-shadow: 0 0 3px rgba(0, 0, 0, 0.14);
   transition: background 120ms ease, border-color 120ms ease, box-shadow 120ms ease;
   outline: none;
   appearance: none;
@@ -1061,8 +1566,8 @@ textarea.composer-field:focus-visible {
   width: 100%;
   margin-top: 2px;
   margin-bottom: 0;
-  /* 左缘略大于右缘，与胶囊内「+」按钮视觉对齐更舒服 */
-  padding: 0 var(--space-header-x) var(--space-gap-lg) calc(var(--space-header-x) + 15px);
+  /* 与胶囊内「+」对齐（chrome 已与消息区等宽，不再叠一层 header-x） */
+  padding: 0 0 0 15px;
   box-sizing: border-box;
 }
 
@@ -1447,6 +1952,12 @@ html[data-theme="dark"] .attach-button {
 
 html[data-theme="dark"] .attach-button:hover:not(:disabled) {
   background: var(--color-bg-muted);
+}
+
+html[data-theme="dark"] .composer-pill {
+  box-shadow:
+    0 0 20px rgba(0, 0, 0, 0.5),
+    0 0 1px rgba(0, 0, 0, 0.55);
 }
 
 html[data-theme="dark"] .composer-pill > .send-button {

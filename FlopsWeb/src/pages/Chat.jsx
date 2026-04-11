@@ -101,6 +101,24 @@ function persistChatLayoutEntry(conversationId, entry) {
   }
 }
 
+/** 从 localStorage 条目解析 Cowriter 多文档（兼容仅 cowriterDocId 的旧数据） */
+function normalizeCowriterLayoutFromSaved(saved) {
+  if (!saved || saved.layoutMode !== 'cowriter') return null;
+  if (Array.isArray(saved.cowriterDocIds) && saved.cowriterDocIds.length > 0) {
+    const ids = [
+      ...new Set(
+        saved.cowriterDocIds.map((x) => String(x || '').trim()).filter(Boolean),
+      ),
+    ];
+    if (!ids.length) return null;
+    let active = String(saved.cowriterActiveDocId || saved.cowriterDocId || ids[0] || '').trim();
+    if (!ids.includes(active)) active = ids[0];
+    return { ids, active };
+  }
+  const one = String(saved.cowriterDocId || '').trim();
+  return one ? { ids: [one], active: one } : null;
+}
+
 /** Cowriter 文档区宽度（px），与 Chat.css 默认 min(60vw, 820px) / max min(78vw, 960px) 对齐 */
 const COWRITER_PANE_WIDTH_STORAGE_KEY = 'flopsCowriterDocPaneWidth';
 
@@ -123,6 +141,32 @@ function clampCowriterPaneWidthPx(w) {
 function readStoredCowriterPaneWidth() {
   try {
     const raw = localStorage.getItem(COWRITER_PANE_WIDTH_STORAGE_KEY);
+    if (!raw) return null;
+    const n = parseInt(raw, 10);
+    return Number.isFinite(n) ? n : null;
+  } catch {
+    return null;
+  }
+}
+
+/** 左侧会话列表宽度（px），默认与 ConversationList.css 原 280px 一致 */
+const CONVERSATION_SIDEBAR_WIDTH_STORAGE_KEY = 'flopsConversationSidebarWidth';
+const CONVERSATION_SIDEBAR_DEFAULT_PX = 280;
+
+function maxConversationSidebarWidthPx() {
+  if (typeof window === 'undefined') return 520;
+  return Math.min(520, Math.floor(window.innerWidth * 0.45));
+}
+
+function clampConversationSidebarWidthPx(w) {
+  const min = 200;
+  const max = maxConversationSidebarWidthPx();
+  return Math.max(min, Math.min(max, Math.round(Number(w))));
+}
+
+function readStoredConversationSidebarWidth() {
+  try {
+    const raw = localStorage.getItem(CONVERSATION_SIDEBAR_WIDTH_STORAGE_KEY);
     if (!raw) return null;
     const n = parseInt(raw, 10);
     return Number.isFinite(n) ? n : null;
@@ -232,9 +276,34 @@ export default function Chat({ routeConversationId }) {
   const messagesEndRef = useRef(null);
   const attachmentInputRef = useRef(null);
   const composerTextareaRef = useRef(null);
+  const messagesScrollBeforeComposerLayoutRef = useRef(null);
   const composerStacked = useComposerStackedLayout(input, composerTextareaRef);
   /** 待发送附件（与 FlopsDesktop 一致，发送时经 /api/file_to_url 上传后并入 message） */
   const [pendingAttachments, setPendingAttachments] = useState([]);
+
+  /**
+   * 输入区增高/换行时 .chat-messages 可视高度会变；接近底部时浏览器会钳制 scrollTop，表现为「打字/空格消息列表会跳」。
+   * 在 composer 的 layout 之后（本 effect 注册在 useComposerStackedLayout 之后）恢复贴底或保持原 scrollTop。
+   */
+  useLayoutEffect(() => {
+    const list = getChatMessagesScrollEl(messagesEndRef);
+    if (!list) return;
+    const prev = messagesScrollBeforeComposerLayoutRef.current;
+    if (prev) {
+      const threshold = 100;
+      const distFromBottom = prev.scrollHeight - prev.scrollTop - prev.clientHeight;
+      if (distFromBottom < threshold) {
+        list.scrollTop = list.scrollHeight - list.clientHeight;
+      } else {
+        list.scrollTop = prev.scrollTop;
+      }
+    }
+    messagesScrollBeforeComposerLayoutRef.current = {
+      scrollTop: list.scrollTop,
+      clientHeight: list.clientHeight,
+      scrollHeight: list.scrollHeight,
+    };
+  }, [input, composerStacked, pendingAttachments.length]);
 
   const setToolCardMode = useCallback((k, m) => {
     setToolCardViewMode((prev) => {
@@ -286,7 +355,10 @@ export default function Chat({ routeConversationId }) {
 
   /** 每会话布局：default 居中单列；cowriter 左侧文档区 + 右侧聊天 */
   const [chatLayoutMode, setChatLayoutMode] = useState('default');
-  const [cowriterDocId, setCowriterDocId] = useState(null);
+  const [cowriterOpenDocIds, setCowriterOpenDocIds] = useState([]);
+  const [cowriterActiveDocId, setCowriterActiveDocId] = useState(null);
+  /** 避免 conversationId 变化后「读盘 setState 尚未提交」时 persist 用 default 覆盖 localStorage 里的 cowriter */
+  const cowriterLayoutHydratingRef = useRef(false);
   const [cowriterPaneWidth, setCowriterPaneWidth] = useState(() => {
     const saved = readStoredCowriterPaneWidth();
     if (saved != null) return clampCowriterPaneWidthPx(saved);
@@ -360,41 +432,179 @@ export default function Chat({ routeConversationId }) {
     setCowriterPaneResizing(true);
   }, []);
 
+  const [conversationSidebarWidth, setConversationSidebarWidth] = useState(() => {
+    const saved = readStoredConversationSidebarWidth();
+    if (saved != null) return clampConversationSidebarWidthPx(saved);
+    return clampConversationSidebarWidthPx(CONVERSATION_SIDEBAR_DEFAULT_PX);
+  });
+  const [conversationSidebarResizing, setConversationSidebarResizing] = useState(false);
+  const conversationSidebarResizeStartX = useRef(0);
+  const conversationSidebarResizeStartWidth = useRef(0);
+  const conversationSidebarWidthRef = useRef(conversationSidebarWidth);
+
+  useEffect(() => {
+    conversationSidebarWidthRef.current = conversationSidebarWidth;
+  }, [conversationSidebarWidth]);
+
+  useEffect(() => {
+    const onResize = () => {
+      setConversationSidebarWidth((w) => {
+        const next = clampConversationSidebarWidthPx(w);
+        if (next !== w) {
+          try {
+            localStorage.setItem(CONVERSATION_SIDEBAR_WIDTH_STORAGE_KEY, String(next));
+          } catch {
+            /* ignore */
+          }
+        }
+        return next;
+      });
+    };
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
+  useEffect(() => {
+    if (!conversationSidebarResizing) return;
+
+    const handleMouseMove = (e) => {
+      const deltaX = e.clientX - conversationSidebarResizeStartX.current;
+      const next = clampConversationSidebarWidthPx(
+        conversationSidebarResizeStartWidth.current + deltaX,
+      );
+      setConversationSidebarWidth(next);
+    };
+
+    const handleMouseUp = () => {
+      setConversationSidebarResizing(false);
+      try {
+        localStorage.setItem(
+          CONVERSATION_SIDEBAR_WIDTH_STORAGE_KEY,
+          String(conversationSidebarWidthRef.current),
+        );
+      } catch {
+        /* ignore */
+      }
+      document.body.style.userSelect = '';
+      document.body.style.cursor = '';
+    };
+
+    document.addEventListener('mousemove', handleMouseMove);
+    document.addEventListener('mouseup', handleMouseUp);
+    document.body.style.userSelect = 'none';
+    document.body.style.cursor = 'col-resize';
+
+    return () => {
+      document.removeEventListener('mousemove', handleMouseMove);
+      document.removeEventListener('mouseup', handleMouseUp);
+      document.body.style.userSelect = '';
+      document.body.style.cursor = '';
+    };
+  }, [conversationSidebarResizing]);
+
+  const onConversationSidebarResizeStart = useCallback((e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    conversationSidebarResizeStartX.current = e.clientX;
+    conversationSidebarResizeStartWidth.current = conversationSidebarWidthRef.current;
+    setConversationSidebarResizing(true);
+  }, []);
+
   useEffect(() => {
     const cid = String(conversationId || '').trim();
     if (!cid) {
+      cowriterLayoutHydratingRef.current = false;
       setChatLayoutMode('default');
-      setCowriterDocId(null);
+      setCowriterOpenDocIds([]);
+      setCowriterActiveDocId(null);
       return;
     }
+    cowriterLayoutHydratingRef.current = true;
     const saved = readChatLayoutMap()[cid];
-    if (
-      saved?.layoutMode === 'cowriter' &&
-      typeof saved.cowriterDocId === 'string' &&
-      saved.cowriterDocId.trim()
-    ) {
+    const norm = normalizeCowriterLayoutFromSaved(saved);
+    if (norm) {
       setChatLayoutMode('cowriter');
-      setCowriterDocId(saved.cowriterDocId.trim());
+      setCowriterOpenDocIds(norm.ids);
+      setCowriterActiveDocId(norm.active);
     } else {
       setChatLayoutMode('default');
-      setCowriterDocId(null);
+      setCowriterOpenDocIds([]);
+      setCowriterActiveDocId(null);
     }
   }, [conversationId]);
 
+  useEffect(() => {
+    const cid = String(conversationId || '').trim();
+    if (!cid) return;
+    if (cowriterLayoutHydratingRef.current) {
+      cowriterLayoutHydratingRef.current = false;
+      return;
+    }
+    if (
+      chatLayoutMode === 'cowriter' &&
+      cowriterOpenDocIds.length > 0 &&
+      cowriterActiveDocId &&
+      cowriterOpenDocIds.includes(cowriterActiveDocId)
+    ) {
+      persistChatLayoutEntry(cid, {
+        layoutMode: 'cowriter',
+        cowriterDocIds: cowriterOpenDocIds,
+        cowriterActiveDocId: cowriterActiveDocId,
+        cowriterDocId: cowriterActiveDocId,
+      });
+    } else if (chatLayoutMode === 'default') {
+      persistChatLayoutEntry(cid, {
+        layoutMode: 'default',
+        cowriterDocIds: [],
+        cowriterActiveDocId: null,
+        cowriterDocId: null,
+      });
+    }
+  }, [
+    chatLayoutMode,
+    cowriterOpenDocIds,
+    cowriterActiveDocId,
+    conversationId,
+  ]);
+
+  useEffect(() => {
+    if (
+      chatLayoutMode !== 'cowriter' ||
+      cowriterOpenDocIds.length === 0 ||
+      (cowriterActiveDocId && cowriterOpenDocIds.includes(cowriterActiveDocId))
+    ) {
+      return;
+    }
+    setCowriterActiveDocId(cowriterOpenDocIds[0]);
+  }, [chatLayoutMode, cowriterOpenDocIds, cowriterActiveDocId]);
+
   const onActivateCowriterFromDoc = useCallback((docId) => {
     const d = String(docId || '').trim();
-    const cid = String(conversationIdRef.current || '').trim();
-    if (!d || !cid) return;
+    if (!d) return;
     setChatLayoutMode('cowriter');
-    setCowriterDocId(d);
-    persistChatLayoutEntry(cid, { layoutMode: 'cowriter', cowriterDocId: d });
+    setCowriterOpenDocIds((prev) => (prev.includes(d) ? prev : [...prev, d]));
+    setCowriterActiveDocId(d);
+  }, []);
+
+  const removeCowriterDoc = useCallback((docId) => {
+    const id = String(docId || '').trim();
+    if (!id) return;
+    setCowriterOpenDocIds((prev) => {
+      const next = prev.filter((x) => x !== id);
+      if (next.length === 0) {
+        setChatLayoutMode('default');
+        setCowriterActiveDocId(null);
+      } else {
+        setCowriterActiveDocId((cur) => (cur === id ? next[0] : cur));
+      }
+      return next;
+    });
   }, []);
 
   const exitCowriterLayout = useCallback(() => {
-    const cid = String(conversationIdRef.current || '').trim();
     setChatLayoutMode('default');
-    setCowriterDocId(null);
-    if (cid) persistChatLayoutEntry(cid, { layoutMode: 'default', cowriterDocId: null });
+    setCowriterOpenDocIds([]);
+    setCowriterActiveDocId(null);
   }, []);
 
   /** SSE history_revision：服务端修订了持久化消息（流式中未单独推送），与 GET /conversations/:id 对齐 */
@@ -1709,6 +1919,12 @@ export default function Chat({ routeConversationId }) {
     }
   };
 
+  const handleComposerKeyDown = (e) => {
+    if (e.key === ' ' || e.code === 'Space') {
+      e.stopPropagation();
+    }
+  };
+
   const handleKeyPress = (e) => {
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
@@ -2190,7 +2406,22 @@ export default function Chat({ routeConversationId }) {
 
   return (
     <div className="chat-container">
-      <ConversationList onNewChat={handleNewChat} />
+      <div
+        className={`conversation-list-shell${
+          conversationSidebarResizing ? ' conversation-list-shell--resizing' : ''
+        }`}
+        style={{ width: `${conversationSidebarWidth}px` }}
+      >
+        <ConversationList onNewChat={handleNewChat} />
+        <div
+          className="conversation-list-resize-handle"
+          onMouseDown={onConversationSidebarResizeStart}
+          title="拖拽调整会话列表宽度"
+          role="separator"
+          aria-orientation="vertical"
+          aria-valuenow={conversationSidebarWidth}
+        />
+      </div>
       <ConversationInfoModal
         open={Boolean(conversationInfoSummary)}
         onClose={() => setConversationInfoSummary(null)}
@@ -2256,10 +2487,12 @@ export default function Chat({ routeConversationId }) {
         <FlowDocItemMetaProvider conversationId={conversationId} getAuthHeaders={getAuthHeaders}>
           <div
             className={`chat-body${
-              chatLayoutMode === 'cowriter' && cowriterDocId ? ' chat-body--cowriter' : ''
+              chatLayoutMode === 'cowriter' && cowriterOpenDocIds.length > 0
+                ? ' chat-body--cowriter'
+                : ''
             }`}
           >
-            {chatLayoutMode === 'cowriter' && cowriterDocId ? (
+            {chatLayoutMode === 'cowriter' && cowriterOpenDocIds.length > 0 ? (
               <div
                 className={`cowriter-doc-pane-shell${
                   cowriterPaneResizing ? ' cowriter-doc-pane-shell--resizing' : ''
@@ -2267,11 +2500,14 @@ export default function Chat({ routeConversationId }) {
                 style={{ width: `${cowriterPaneWidth}px` }}
               >
                 <CowriterDocPane
-                  docId={cowriterDocId}
+                  openDocIds={cowriterOpenDocIds}
+                  activeDocId={cowriterActiveDocId}
                   conversationId={conversationId}
                   getAuthHeaders={getAuthHeaders}
                   token={token}
-                  onClose={exitCowriterLayout}
+                  onSelectDoc={setCowriterActiveDocId}
+                  onCloseDoc={removeCowriterDoc}
+                  onClosePane={exitCowriterLayout}
                 />
                 <div
                   className="cowriter-doc-pane-resize-handle"
@@ -2317,105 +2553,111 @@ export default function Chat({ routeConversationId }) {
                 </div>
               </div>
               <div className="chat-composer-wrap">
-          <div className="chat-input-container">
-            {pendingAttachments.length > 0 ? (
-              <div className="attachment-row">
-                {pendingAttachments.map((file, index) => (
-                  <span key={`${file.name}-${index}`} className="attachment-chip">
-                    {file.name}
-                    <button
-                      type="button"
-                      onClick={() => handleRemoveAttachment(index)}
-                      className="attachment-chip-remove"
-                      aria-label={`移除 ${file.name}`}
-                      disabled={conversationFetchLoading}
-                    >
-                      ×
-                    </button>
-                  </span>
-                ))}
+                <div className="chat-composer-backdrop" aria-hidden="true" />
+                <div className="chat-composer-chrome-parent">
+                  <div className="chat-composer-chrome">
+                    <div className="chat-input-container">
+                      {pendingAttachments.length > 0 ? (
+                        <div className="attachment-row">
+                          {pendingAttachments.map((file, index) => (
+                            <span key={`${file.name}-${index}`} className="attachment-chip">
+                              {file.name}
+                              <button
+                                type="button"
+                                onClick={() => handleRemoveAttachment(index)}
+                                className="attachment-chip-remove"
+                                aria-label={`移除 ${file.name}`}
+                                disabled={conversationFetchLoading}
+                              >
+                                ×
+                              </button>
+                            </span>
+                          ))}
+                        </div>
+                      ) : null}
+                      <div className={`composer-pill${composerStacked ? ' composer-pill--stacked' : ''}`}>
+                        <input
+                          ref={attachmentInputRef}
+                          type="file"
+                          multiple
+                          className="hidden-file-input"
+                          onChange={handleAttachmentSelected}
+                        />
+                        <button
+                          type="button"
+                          onClick={handlePickAttachments}
+                          className="attach-button"
+                          aria-label="添加附件"
+                          disabled={conversationFetchLoading}
+                        >
+                          <svg viewBox="0 0 24 24" fill="none" className="attach-icon" aria-hidden="true">
+                            <path d="M12 5V19" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+                            <path d="M5 12H19" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+                          </svg>
+                        </button>
+                        <textarea
+                          ref={composerTextareaRef}
+                          className="composer-field"
+                          value={input}
+                          onChange={(e) => setInput(e.target.value)}
+                          onKeyDown={handleComposerKeyDown}
+                          onKeyPress={handleKeyPress}
+                          placeholder="输入消息..."
+                          disabled={conversationFetchLoading}
+                          rows={1}
+                          autoComplete="off"
+                        />
+                        <button
+                          type="button"
+                          className={`send-button${loading || streaming ? ' is-stop' : ''}`}
+                          onClick={loading || streaming ? handleStopCurrentRun : sendMessage}
+                          disabled={
+                            loading || streaming
+                              ? false
+                              : ((!input.trim() && pendingAttachments.length === 0) || conversationFetchLoading)
+                          }
+                          aria-label={loading || streaming ? '停止' : '发送'}
+                        >
+                          {loading || streaming ? '■' : '↑'}
+                        </button>
+                      </div>
+                    </div>
+                    {(modelOptions.length > 0 || token) && (
+                      <div className="chat-composer-model-agent-row">
+                        {modelOptions.length > 0 ? (
+                          <ModelPicker
+                            menuRef={modelMenuRef}
+                            isOpen={modelMenuOpen}
+                            onOpenChange={setModelMenuOpen}
+                            selectedModel={modelConfigSnapshot.selected_model || ''}
+                            selectedModelLabel={selectedModelLabel}
+                            options={modelOptions}
+                            modelPriceReference={modelConfigSnapshot.model_price_reference}
+                            showModelPriceInDropdown={showTokenUsageInChat}
+                            onSelect={handleSelectModel}
+                          />
+                        ) : null}
+                        {token ? (
+                          <AgentPicker
+                            menuRef={agentMenuRef}
+                            isOpen={agentMenuOpen}
+                            onOpenChange={setAgentMenuOpen}
+                            readOnly={Boolean(conversationId) || agentPickerOptions.length === 0}
+                            displayLabel={composerAgentLabel}
+                            options={agentPickerOptions}
+                            selectedAgentId={
+                              conversationId
+                                ? String(conversation?.bound_agent_id || '').trim()
+                                : String(draftAgentId || '').trim()
+                            }
+                            onSelect={handleSelectAgent}
+                          />
+                        ) : null}
+                      </div>
+                    )}
+                  </div>
+                </div>
               </div>
-            ) : null}
-            <div className={`composer-pill${composerStacked ? ' composer-pill--stacked' : ''}`}>
-              <input
-                ref={attachmentInputRef}
-                type="file"
-                multiple
-                className="hidden-file-input"
-                onChange={handleAttachmentSelected}
-              />
-              <button
-                type="button"
-                onClick={handlePickAttachments}
-                className="attach-button"
-                aria-label="添加附件"
-                disabled={conversationFetchLoading}
-              >
-                <svg viewBox="0 0 24 24" fill="none" className="attach-icon" aria-hidden="true">
-                  <path d="M12 5V19" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
-                  <path d="M5 12H19" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
-                </svg>
-              </button>
-              <textarea
-                ref={composerTextareaRef}
-                className="composer-field"
-                value={input}
-                onChange={(e) => setInput(e.target.value)}
-                onKeyPress={handleKeyPress}
-                placeholder="输入消息..."
-                disabled={conversationFetchLoading}
-                rows={1}
-                autoComplete="off"
-              />
-              <button
-                type="button"
-                className={`send-button${loading || streaming ? ' is-stop' : ''}`}
-                onClick={loading || streaming ? handleStopCurrentRun : sendMessage}
-                disabled={
-                  loading || streaming
-                    ? false
-                    : ((!input.trim() && pendingAttachments.length === 0) || conversationFetchLoading)
-                }
-                aria-label={loading || streaming ? '停止' : '发送'}
-              >
-                {loading || streaming ? '■' : '↑'}
-              </button>
-            </div>
-          </div>
-          {(modelOptions.length > 0 || token) && (
-            <div className="chat-composer-model-agent-row">
-              {modelOptions.length > 0 ? (
-                <ModelPicker
-                  menuRef={modelMenuRef}
-                  isOpen={modelMenuOpen}
-                  onOpenChange={setModelMenuOpen}
-                  selectedModel={modelConfigSnapshot.selected_model || ''}
-                  selectedModelLabel={selectedModelLabel}
-                  options={modelOptions}
-                  modelPriceReference={modelConfigSnapshot.model_price_reference}
-                  showModelPriceInDropdown={showTokenUsageInChat}
-                  onSelect={handleSelectModel}
-                />
-              ) : null}
-              {token ? (
-                <AgentPicker
-                  menuRef={agentMenuRef}
-                  isOpen={agentMenuOpen}
-                  onOpenChange={setAgentMenuOpen}
-                  readOnly={Boolean(conversationId) || agentPickerOptions.length === 0}
-                  displayLabel={composerAgentLabel}
-                  options={agentPickerOptions}
-                  selectedAgentId={
-                    conversationId
-                      ? String(conversation?.bound_agent_id || '').trim()
-                      : String(draftAgentId || '').trim()
-                  }
-                  onSelect={handleSelectAgent}
-                />
-              ) : null}
-            </div>
-          )}
-        </div>
             </div>
           </div>
         </FlowDocItemMetaProvider>

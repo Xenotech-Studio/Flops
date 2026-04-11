@@ -38,6 +38,10 @@
   --radius-lg: 10px;
   --radius-xl: 12px;
 
+  /* 聊天输入胶囊外轮廓（单行：半高圆角）；Cowriter 文档卡与之对齐 */
+  --composer-pill-height: 54px;
+  --composer-pill-radius: calc(var(--composer-pill-height) / 2);
+
   --text-xs: 12px;
   --text-sm: 13px;
   --text-base: 14px;
