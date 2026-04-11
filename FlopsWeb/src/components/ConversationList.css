@@ -1,6 +1,6 @@
 /* 与 FlopsDesktop 一致的侧栏风格；颜色走全局 CSS 变量以支持明暗主题 */
 .conversation-list {
-  width: 280px;
+  width: 100%;
   background: var(--color-bg-muted);
   color: var(--color-text-strong);
   display: flex;
@@ -34,7 +34,34 @@
 .conversation-list-content {
   flex: 1;
   overflow-y: auto;
-  padding: 0.5rem;
+  /* 右侧略窄：与可拖拽分割线的留白由条目内边距承担 */
+  padding: 8px 0 8px 8px;
+  /* Firefox：细条；轨道透明，不显得比滑块更宽 */
+  scrollbar-width: thin;
+  scrollbar-color: var(--color-border-strong) transparent;
+}
+
+/* Chromium / Safari：整条占用宽度 = 滑块宽度，无宽于滑块的槽底 */
+.conversation-list-content::-webkit-scrollbar {
+  width: 6px;
+}
+
+.conversation-list-content::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.conversation-list-content::-webkit-scrollbar-thumb {
+  background-color: var(--color-border-strong);
+  border-radius: 3px;
+  border: none;
+}
+
+.conversation-list-content::-webkit-scrollbar-thumb:hover {
+  background-color: var(--color-text-muted);
+}
+
+.conversation-list-content::-webkit-scrollbar-corner {
+  background: transparent;
 }
 
 .conversation-list .loading,
@@ -47,7 +74,7 @@
 
 .conversation-item {
   position: relative;
-  padding: 8px 12px;
+  padding: 8px 10px 8px 10px;
   margin-bottom: 2px;
   border-radius: 8px;
   cursor: pointer;
@@ -63,16 +90,14 @@
   font-weight: 500;
 }
 
-.conversation-item:hover .delete-button {
-  opacity: 1;
-}
-
 .conversation-item-title-row {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   margin-bottom: 0.25rem;
-  padding-right: 2rem;
+  /* 关闭按钮 position:absolute，不占文档流；不再为右侧预留 2rem，标题可多占宽度 */
+  padding-right: 0;
+  min-width: 0;
 }
 
 .conversation-title--action {
@@ -132,10 +157,12 @@
 
 .delete-button {
   position: absolute;
-  top: 0.5rem;
-  right: 0.5rem;
+  top: 6px;
+  right: 4px;
+  z-index: 2;
   width: 24px;
   height: 24px;
+  padding: 0;
   background: transparent;
   border: none;
   color: var(--color-text-muted);
@@ -143,14 +170,26 @@
   line-height: 1;
   cursor: pointer;
   opacity: 0;
-  transition: opacity 0.15s, color 0.15s;
+  pointer-events: none;
+  transition: opacity 0.15s, color 0.15s, background 0.15s;
   display: flex;
   align-items: center;
   justify-content: center;
   border-radius: 4px;
 }
 
+/* 悬停行时显示：叠在标题右上角，平时不占流式宽度 */
+.conversation-item:hover .delete-button {
+  opacity: 1;
+  pointer-events: auto;
+  background: color-mix(in srgb, var(--sidebar-list-hover) 80%, var(--color-bg));
+}
+
+.conversation-item.active:hover .delete-button {
+  background: color-mix(in srgb, var(--sidebar-list-active) 80%, var(--color-bg));
+}
+
 .delete-button:hover {
   color: var(--color-danger);
-  background: var(--color-danger-bg);
+  background: var(--color-danger-bg) !important;
 }
