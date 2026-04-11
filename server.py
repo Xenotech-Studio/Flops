@@ -398,7 +398,7 @@ def init_tool_registry():
             "type": "function",
             "function": {
                 "name": "select_default_executor_for_current_session",
-                "description": "设置「当前对话的默认执行端」（device_id）。新对话初始未选择；执行 local_*、install_skill_on_executor、invoke_skill_on_executor、list_workspace_skills_on_executor 需要目标端时，多机在线且未传 executor_id 前应先调用本工具或显式传 executor_id。search_skills_on_registry / list_hot_skills_on_registry / get_skill_detail_from_registry 为纯服务端查 registry，不依赖执行端。参数须为运行时简报中在线执行端的 device_id。",
+                "description": "设置「当前对话的默认执行端」（device_id）。新对话初始未选择；执行 local_*（含 local_delete、local_powershell_help）、install_skill_on_executor、invoke_skill_on_executor、list_workspace_skills_on_executor 需要目标端时，多机在线且未传 executor_id 前应先调用本工具或显式传 executor_id。search_skills_on_registry / list_hot_skills_on_registry / get_skill_detail_from_registry 为纯服务端查 registry，不依赖执行端。参数须为运行时简报中在线执行端的 device_id。",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -2905,7 +2905,7 @@ TOOLS_TESTABLE = frozenset({
     "search_engine", "read_pages",
     "get_current_time", "get_weather", "get_lunar_calendar", "get_moon_phase",
     "typer_test", "progress_test", "generate_article_test",
-    "local_list_files", "local_read_file", "local_write_file", "local_edit_file", "local_exec_command", "local_detect_run_summary", "install_skill_on_executor", "invoke_skill_on_executor", "list_workspace_skills_on_executor", "local_cursor_agent", "local_cursor_agent_list_sessions",
+    "local_list_files", "local_read_file", "local_write_file", "local_edit_file", "local_exec_command", "local_delete", "local_powershell_help", "local_detect_run_summary", "install_skill_on_executor", "invoke_skill_on_executor", "list_workspace_skills_on_executor", "local_cursor_agent", "local_cursor_agent_list_sessions",
     "get_doc_tree",
     "delete_doc",
     "move_doc",
@@ -4157,6 +4157,148 @@ def review_sensitive_local_command(
         return _fallback_sensitive_review(command, matched_rules, "检察员调用失败；")
 
 
+def review_sensitive_local_delete(
+    delete_target: str,
+    description: str,
+    preflight_stats: Optional[Dict[str, Any]],
+    conversation_messages,
+    matched_rules=None,
+    local_suggested_decision: str = "need_confirm_after_warning",
+    local_reason: str = "",
+    local_advice: str = "",
+    user_id: str = "",
+):
+    """与 review_sensitive_local_command 类似：针对 local_delete 的预检信息做独立检察。"""
+    if not isinstance(matched_rules, list):
+        matched_rules = []
+    if not isinstance(preflight_stats, dict):
+        preflight_stats = {}
+    if not matched_rules and local_suggested_decision == "allow":
+        return {
+            "decision": "allow",
+            "reason": "本地执行器判定风险可接受。",
+            "advice": "",
+            "matched_rules": [],
+            "command": delete_target,
+        }
+
+    main_model = get_user_selected_model(user_id) if user_id else ""
+    auxiliary_model = _get_auxiliary_model_id(main_model, "sensitive")
+    api_key = _get_litellm_api_key(auxiliary_model)
+    if not api_key or not str(api_key).strip():
+        return _fallback_sensitive_review(delete_target, matched_rules, "安全检察员模型不可用；")
+
+    recent_context = _collect_recent_dialog_context(conversation_messages, max_items=10)
+    inspector_system_prompt = (
+        "你是删除操作安全检察员。输入包含待删除路径 delete_target、模型自述目的 description、"
+        "以及执行端预检统计 preflight_stats（如 total_bytes、file_count、dir_count、truncated 等）。\n"
+        "请结合 recent_chat_context 判断：是否与用户真实意图一致、删除范围是否可疑（例如体量与声称不符、路径与对话不一致、可能波及不应删除的内容）。\n"
+        "local_suggested_decision / local_reason 来自本地策略，仅供参考；最终以你对上下文与风险的判断为准。\n"
+        "原则：need_confirm 与 need_confirm_after_warning 会打断用户并要求手动确认；只有在你能指出具体误删或越权风险时才选用；"
+        "若风险可由模型先收窄路径或改用只读核对化解，优先 hold_on 并写清 hold_on_actions。\n"
+        "输出时仅调用 safety_decision，不要输出其他文本。reason 与 advice 简明即可。"
+    )
+    inspector_user_prompt = json.dumps(
+        {
+            "delete_target": delete_target,
+            "description": description,
+            "preflight_stats": preflight_stats,
+            "local_suggested_decision": local_suggested_decision,
+            "local_reason": local_reason,
+            "local_advice": local_advice,
+            "matched_sensitive_rules": matched_rules,
+            "recent_chat_context": recent_context,
+        },
+        ensure_ascii=False,
+    )
+
+    try:
+        checker_tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "safety_decision",
+                    "description": "Return final safety decision for a local delete request.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "decision": {
+                                "type": "string",
+                                "enum": ["allow", "hold_on", "need_confirm", "need_confirm_after_warning"],
+                            },
+                            "reason": {"type": "string"},
+                            "advice": {"type": "string"},
+                            "hold_on_actions": {"type": "string"},
+                        },
+                        "required": ["decision", "reason", "advice"],
+                    },
+                },
+            }
+        ]
+        _write_llm_request_log(
+            tag=f"safety_delete_review_{uuid.uuid4().hex[:8]}",
+            payload={
+                "kind": "safety_delete_review",
+                "model": auxiliary_model,
+                "messages": [
+                    {"role": "system", "content": inspector_system_prompt},
+                    {"role": "user", "content": inspector_user_prompt},
+                ],
+                "tools": checker_tools,
+                "tool_choice": {"type": "function", "function": {"name": "safety_decision"}},
+                "temperature": 0,
+            },
+        )
+        _lm_model, _lm_kw = _get_litellm_model_and_kwargs(auxiliary_model)
+        _safety_msgs = [
+            {"role": "system", "content": inspector_system_prompt},
+            {"role": "user", "content": inspector_user_prompt},
+        ]
+        _safety_msgs = _maybe_apply_dashscope_context_cache(_safety_msgs, auxiliary_model)
+        check_response = litellm.completion(
+            model=_lm_model,
+            messages=_safety_msgs,
+            tools=checker_tools,
+            tool_choice={"type": "function", "function": {"name": "safety_decision"}},
+            temperature=0,
+            **_lm_kw,
+        )
+        parsed = None
+        if hasattr(check_response, "choices") and check_response.choices:
+            message = check_response.choices[0].message
+            tool_calls = message.tool_calls if hasattr(message, "tool_calls") else None
+            if tool_calls and len(tool_calls) > 0:
+                call = tool_calls[0]
+                if hasattr(call, "function") and hasattr(call.function, "arguments"):
+                    raw_args = call.function.arguments
+                    if isinstance(raw_args, str):
+                        try:
+                            parsed = json.loads(raw_args)
+                        except Exception:
+                            parsed = _parse_first_json_object(raw_args)
+                    elif isinstance(raw_args, dict):
+                        parsed = raw_args
+            if parsed is None:
+                raw_content = message.content if hasattr(message, "content") else ""
+                parsed = _parse_first_json_object(raw_content)
+        if not isinstance(parsed, dict):
+            return _fallback_sensitive_review(delete_target, matched_rules, "检察员返回无法解析；")
+        decision = str(parsed.get("decision") or "").strip()
+        if decision not in ["allow", "hold_on", "need_confirm", "need_confirm_after_warning"]:
+            return _fallback_sensitive_review(delete_target, matched_rules, "检察员返回非法决策；")
+        return {
+            "decision": decision,
+            "reason": str(parsed.get("reason") or "").strip() or "检察员建议人工复核。",
+            "advice": str(parsed.get("advice") or "").strip(),
+            "hold_on_actions": str(parsed.get("hold_on_actions") or "").strip(),
+            "matched_rules": matched_rules,
+            "command": delete_target,
+        }
+    except Exception as exc:
+        logger.warning(f"删除操作检察员调用失败，使用回退策略: {exc}")
+        return _fallback_sensitive_review(delete_target, matched_rules, "检察员调用失败；")
+
+
 async def wait_sensitive_review_decision(user_id: str, conversation_id: str, review_id: str, timeout_seconds: int):
     review_key = _get_sensitive_review_key(user_id, conversation_id, review_id)
     waited = 0.0
@@ -4177,7 +4319,16 @@ LOCAL_EXECUTOR_TOOLS = [
         "type": "function",
         "function": {
             "name": "local_exec_command",
-            "description": "在本地执行端上执行命令行命令。适合 git clone、安装依赖、运行构建/测试命令。返回 exit_code/stdout/stderr。调用时请先输出 description（目的描述），再输出 command 等其余字段，便于界面流式展示。可选传 executor_id 指定在哪台设备执行。",
+            "description": (
+                "在本地执行端上执行命令行命令。适合 git clone、安装依赖、运行构建/测试命令。返回 exit_code/stdout/stderr。"
+                "调用时请先输出 description（目的描述），再输出 command 等其余字段，便于界面流式展示。可选传 executor_id 指定在哪台设备执行。"
+                "**Windows（重要）**：执行端把整段 command 写入 PowerShell 脚本后用 pwsh/powershell -File 执行，**不是**先起 cmd.exe；"
+                "因此请使用 **PowerShell 语法**（例如管道、变量、`Remove-Item -LiteralPath '...'`），**禁止**写 `cmd /c`、`cmd /k`（会被执行端拒绝并返回原因）。"
+                "删除文件或目录请优先使用 **local_delete** 工具，不要用命令行删盘级路径。"
+                "**macOS/Linux**：仍经登录 shell（如 zsh/bash）执行，可用常见 Unix 命令。"
+                "常用 PowerShell 示例：`Set-Location`、`Get-ChildItem`、`Copy-Item`、`Move-Item`、`New-Item`；**强烈不建议**用 `Remove-Item`/del/rmdir 等命令行方式删文件（易误伤且会命中敏感规则触发安全检察）；应改用 local_delete。"
+                "需要系统化的语法与策略说明时，先调用 **`local_powershell_help`**，在返回的 JSON 中阅读 `powershell_syntax_guide` / `prompt_block`。"
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -4206,6 +4357,24 @@ LOCAL_EXECUTOR_TOOLS = [
                 "required": []
             }
         }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "local_powershell_help",
+            "description": (
+                "返回一份相对完整的 **PowerShell 语法与 Flops Windows 执行策略** 参考 JSON（含分节 `sections`、整段 `prompt_block`、速查表与反模式列表）；"
+                "**不执行任何 shell**。在编写或调试 **local_exec_command**（尤其引号、路径、管道）前可调用本工具温习；"
+                "与系统提示互补，**不替代** `local_delete` 等专用工具。无需参数（可选 executor_id）。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "executor_id": {"type": "string", "description": "可选。目标执行端ID（device_id）。不填则使用当前会话绑定的设备。"},
+                },
+                "required": [],
+            },
+        },
     },
     {
         "type": "function",
@@ -4262,6 +4431,31 @@ LOCAL_EXECUTOR_TOOLS = [
                 "required": []
             }
         }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "local_delete",
+            "description": (
+                "在工作区内删除**单个**文件或目录（递归删除目录）。执行前由执行端统计体量（总字节、文件数、目录数等），"
+                "再由云端安全检察员结合对话与统计综合判断是否放行；可能需用户手动确认。"
+                "路径用 path 或 file_path（二选一）。**不要**用 local_exec_command 执行 rm/del/Remove-Item 等删文件命令来完成同类任务。"
+                "须执行端具备 executor.files.delete。可选 executor_id。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "description": {
+                        "type": "string",
+                        "description": "极简短目的描述（几个字），用于界面与安全检察上下文，例如：删除已卸载技能目录。请优先填写。",
+                    },
+                    "path": {"type": "string", "description": "要删除的文件或目录路径（相对工作区根目录或绝对路径）"},
+                    "file_path": {"type": "string", "description": "与 path 同义，二选一即可"},
+                    "executor_id": {"type": "string", "description": "可选。目标执行端ID（device_id）。不填则使用当前会话绑定的设备。"},
+                },
+                "required": [],
+            },
+        },
     },
     {
         "type": "function",
@@ -4461,6 +4655,8 @@ LOCAL_TOOL_CAPABILITY_REQUIREMENTS = {
     "local_read_file": ["executor.files.read"],
     "local_write_file": ["executor.files.write"],
     "local_edit_file": ["executor.files.write"],
+    "local_delete": ["executor.files.delete"],
+    "local_powershell_help": [],
     "local_detect_run_summary": ["executor.project.run_summary"],
     "install_skill_on_executor": ["executor.skills.install"],
     "invoke_skill_on_executor": ["executor.skills.invoke"],
@@ -4479,9 +4675,11 @@ LOCAL_EXECUTOR_TOOLS_BY_DOMAIN = {
     "/tools/on_executor/basic": [
         "local_exec_command",
         "local_list_files",
+        "local_powershell_help",
         "local_read_file",
         "local_write_file",
         "local_edit_file",
+        "local_delete",
         "local_detect_run_summary",
         "local_typer_test",
         "local_progress_test",
@@ -9183,33 +9381,61 @@ async def chat_stream(
                                 except Exception as e:
                                     result = {"success": False, "error": str(e)}
     
-                            # 本地执行器上报 double-check 请求后，由云端触发确认流程
+                            # 本地执行器上报 double-check 请求后，由云端触发确认流程（local_exec_command / local_delete）
                             if (
-                                tool_name == "local_exec_command"
+                                tool_name in ("local_exec_command", "local_delete")
                                 and isinstance(result, dict)
                                 and result.get("requires_double_check")
                             ):
-                                command_text = str(result.get("command") or parsed_tool_args.get("command") or "").strip()
-                                cwd_text = str(result.get("cwd") or parsed_tool_args.get("cwd") or "").strip()
-                                local_decision = str(result.get("decision") or "need_confirm").strip()
-                                local_reason = str(result.get("reason") or "").strip()
-                                local_advice = str(result.get("advice") or "").strip()
-                                matched_rules = result.get("matched_rules") if isinstance(result.get("matched_rules"), list) else []
-    
-                                safety_review = review_sensitive_local_command(
-                                    command_text,
-                                    cwd_text,
-                                    llm_messages,
-                                    matched_rules=matched_rules,
-                                    local_suggested_decision=local_decision,
-                                    local_reason=local_reason,
-                                    local_advice=local_advice,
-                                    user_id=user_id,
-                                )
-    
+                                review_extra: Dict[str, Any] = {}
+                                if tool_name == "local_exec_command":
+                                    command_text = str(result.get("command") or parsed_tool_args.get("command") or "").strip()
+                                    cwd_text = str(result.get("cwd") or parsed_tool_args.get("cwd") or "").strip()
+                                    local_decision = str(result.get("decision") or "need_confirm").strip()
+                                    local_reason = str(result.get("reason") or "").strip()
+                                    local_advice = str(result.get("advice") or "").strip()
+                                    matched_rules = result.get("matched_rules") if isinstance(result.get("matched_rules"), list) else []
+
+                                    safety_review = review_sensitive_local_command(
+                                        command_text,
+                                        cwd_text,
+                                        llm_messages,
+                                        matched_rules=matched_rules,
+                                        local_suggested_decision=local_decision,
+                                        local_reason=local_reason,
+                                        local_advice=local_advice,
+                                        user_id=user_id,
+                                    )
+                                else:
+                                    delete_target_txt = str(result.get("delete_target") or "").strip()
+                                    command_text = str(result.get("command") or delete_target_txt).strip()
+                                    cwd_text = str(result.get("cwd") or "").strip()
+                                    local_decision = str(result.get("decision") or "need_confirm_after_warning").strip()
+                                    local_reason = str(result.get("reason") or "").strip()
+                                    local_advice = str(result.get("advice") or "").strip()
+                                    matched_rules = result.get("matched_rules") if isinstance(result.get("matched_rules"), list) else []
+                                    ps = result.get("preflight_stats") if isinstance(result.get("preflight_stats"), dict) else {}
+                                    desc = str(parsed_tool_args.get("description") or result.get("description") or "").strip()
+                                    safety_review = review_sensitive_local_delete(
+                                        delete_target_txt,
+                                        desc,
+                                        ps,
+                                        llm_messages,
+                                        matched_rules=matched_rules,
+                                        local_suggested_decision=local_decision,
+                                        local_reason=local_reason,
+                                        local_advice=local_advice,
+                                        user_id=user_id,
+                                    )
+                                    review_extra = {
+                                        "delete_target": delete_target_txt,
+                                        "preflight_stats": ps,
+                                        "description": desc,
+                                    }
+
                                 yield f"data: {json.dumps({'type': 'safety_review', 'tool_name': tool_name, 'review': safety_review})}\n\n"
                                 await asyncio.sleep(0)
-    
+
                                 review_decision = str(safety_review.get("decision") or "need_confirm").strip()
                                 if review_decision in ["need_confirm", "need_confirm_after_warning"]:
                                     review_id = uuid.uuid4().hex
@@ -9225,9 +9451,11 @@ async def chat_stream(
                                         "cwd": cwd_text,
                                         "matched_rules": safety_review.get("matched_rules", []),
                                         "created_at": now,
+                                        "tool_name": tool_name,
                                     }
+                                    review_payload.update(review_extra)
                                     redis_client_user.set(review_key, json.dumps(review_payload), ex=SENSITIVE_REVIEW_TTL_SECONDS)
-    
+
                                     confirmation_event = {
                                         "type": "safety_confirmation_required",
                                         "tool_name": tool_name,
@@ -9237,9 +9465,10 @@ async def chat_stream(
                                         "review": safety_review,
                                         "requires_confirmation": True,
                                     }
+                                    confirmation_event.update(review_extra)
                                     yield f"data: {json.dumps(confirmation_event)}\n\n"
                                     await asyncio.sleep(0)
-    
+
                                     decision_payload = await wait_sensitive_review_decision(
                                         user_id=user_id,
                                         conversation_id=conversation_id,
@@ -9249,9 +9478,9 @@ async def chat_stream(
                                     status = decision_payload.get("status")
                                     if status != "approved":
                                         human_reason = (
-                                            "用户拒绝执行敏感命令"
+                                            "用户拒绝执行该操作"
                                             if status == "rejected"
-                                            else "敏感命令确认超时，已阻止执行"
+                                            else "安全确认超时，已阻止执行"
                                         )
                                         result = {
                                             "success": False,
@@ -9281,7 +9510,7 @@ async def chat_stream(
                                         if isinstance(result, dict) and result.get("requires_double_check"):
                                             result = {
                                                 "success": False,
-                                                "error": "Double-check approved but local executor still requires review; command blocked.",
+                                                "error": "Double-check approved but local executor still requires review; operation blocked.",
                                                 "safety_review": safety_review,
                                             }
                                 elif review_decision == "hold_on":
@@ -9291,7 +9520,7 @@ async def chat_stream(
                                     result = {
                                         "success": False,
                                         "hold_on": True,
-                                        "error": "Double checker suggests hold_on: please complete additional checks before retrying this command.",
+                                        "error": "Double checker suggests hold_on: please complete additional checks before retrying.",
                                         "safety_review": safety_review,
                                         "next_actions": hold_on_actions,
                                     }
@@ -9317,7 +9546,7 @@ async def chat_stream(
                                     if isinstance(result, dict) and result.get("requires_double_check"):
                                         result = {
                                             "success": False,
-                                            "error": "Local executor requested repeated double-check; command blocked.",
+                                            "error": "Local executor requested repeated double-check; operation blocked.",
                                             "safety_review": safety_review,
                                         }
     
