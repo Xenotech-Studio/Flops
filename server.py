@@ -1463,6 +1463,44 @@ async def execute_tool(
                 "message": "技能已激活：SKILL 正文已作为会话中的元用户消息（isMeta）进入上下文；所列工具包已并入本轮可用工具（overlay）。",
             }
         else:
+            if function_name == "local_exec_command" and not bool(args.get("__double_check_approved")):
+                _cmd_line = str(args.get("command") or "").strip()
+                if _server_local_exec_invokes_cmd_exe(_cmd_line):
+                    return {
+                        "ok": False,
+                        "success": False,
+                        "error": (
+                            "Windows 执行端禁止通过 cmd.exe（如 cmd /c、cmd /k）执行命令："
+                            "本机实际由 PowerShell 脚本承载，cmd 式引号/转义与 PowerShell 规则冲突，曾导致路径解析错误等严重事故。"
+                            "请改写为纯 PowerShell 语句（勿再包一层 cmd）；删除文件或目录请优先使用 local_delete 工具。"
+                        ),
+                        "blocked_reason": "windows_cmd_invocation_not_allowed",
+                        "policy_hint": (
+                            "示例：用 `Remove-Item -LiteralPath 'D:\\path\\dir' -Recurse -Force` 代替 `cmd /c rmdir /s /q ...`；"
+                            "路径用单引号 LiteralPath，避免在双引号里使用 `\\\"`。"
+                        ),
+                        "command": _cmd_line,
+                        "cwd": str(args.get("cwd") or "").strip(),
+                    }
+                _srv_matched = _scan_sensitive_local_exec_command(_cmd_line)
+                if _srv_matched:
+                    _srv_high = any(str(x.get("risk")) == "high" for x in _srv_matched)
+                    _srv_decision = "need_confirm_after_warning" if _srv_high else "need_confirm"
+                    _srv_advice = (
+                        "High-risk command detected. Verify target scope before approving execution."
+                        if _srv_high
+                        else "Potentially destructive command detected. Confirm intent before execution."
+                    )
+                    return {
+                        "ok": False,
+                        "requires_double_check": True,
+                        "decision": _srv_decision,
+                        "reason": "Server policy requires safety review before running this command.",
+                        "advice": _srv_advice,
+                        "command": _cmd_line,
+                        "cwd": str(args.get("cwd") or "").strip(),
+                        "matched_rules": _srv_matched,
+                    }
             if stream_sink and function_name == "local_exec_command":
                 try:
                     stream_sink(
@@ -3987,6 +4025,57 @@ def _collect_recent_dialog_context_for_safety(messages, max_items: int = 6, max_
     return context[-max_items:]
 
 
+# local_exec_command：云端初筛（与历史执行端规则对齐）。执行端不再做本地敏感规则扫描；旧版执行端仍会本地双检，配合 __double_check_approved 可正常放行。
+_LOCAL_EXEC_CMD_EXE_SWITCH_RE = re.compile(r"(?i)\bcmd(?:\.exe)?\s+/[ck]\b")
+_SERVER_SENSITIVE_LOCAL_EXEC_RULES: List[Dict[str, str]] = [
+    {"id": "rm_delete", "pattern": r"\brm\b", "label": "Delete files (rm)", "risk": "high"},
+    {"id": "rmdir_delete", "pattern": r"\brmdir\b", "label": "Delete directories (rmdir)", "risk": "high"},
+    {"id": "win_cmd_rd", "pattern": r"\brd\b", "label": "Windows CMD remove directory (rd)", "risk": "high"},
+    {"id": "win_cmd_del", "pattern": r"\b(del|erase)\b", "label": "Windows CMD delete (del/erase)", "risk": "high"},
+    {"id": "ps_remove_item", "pattern": r"\bRemove-Item\b", "label": "PowerShell Remove-Item", "risk": "high"},
+    {"id": "ps_ri_alias", "pattern": r"\bri\b", "label": "PowerShell ri (Remove-Item alias)", "risk": "high"},
+    {"id": "move_overwrite", "pattern": r"\bmv\b", "label": "Move or overwrite files (mv)", "risk": "medium"},
+    {"id": "chmod_perm", "pattern": r"\bchmod\b", "label": "Change permissions (chmod)", "risk": "medium"},
+    {"id": "chown_owner", "pattern": r"\bchown\b", "label": "Change ownership (chown)", "risk": "medium"},
+    {"id": "git_hard_reset", "pattern": r"\bgit\s+reset\s+--hard\b", "label": "Git hard reset", "risk": "high"},
+    {"id": "git_clean_force", "pattern": r"\bgit\s+clean\b.*\b-f\b", "label": "Git force clean", "risk": "high"},
+    {"id": "disk_dd", "pattern": r"\bdd\b", "label": "Raw disk write (dd)", "risk": "high"},
+    {"id": "mkfs_format", "pattern": r"\bmkfs\b", "label": "Filesystem format (mkfs)", "risk": "high"},
+    {"id": "kill_process", "pattern": r"\b(kill|pkill|killall)\b", "label": "Kill process", "risk": "medium"},
+    {"id": "sudo_privilege", "pattern": r"\bsudo\b", "label": "Privilege escalation (sudo)", "risk": "high"},
+    {"id": "pipe_shell", "pattern": r"\|\s*(bash|sh|zsh)\b", "label": "Pipe directly into shell", "risk": "high"},
+]
+
+
+def _server_local_exec_invokes_cmd_exe(command: str) -> bool:
+    """执行端在 Windows 上以 PowerShell 承载；cmd /c|/k 易引号错位。与执行端策略一致，在云端先拦。"""
+    return bool(_LOCAL_EXEC_CMD_EXE_SWITCH_RE.search(command or ""))
+
+
+def _scan_sensitive_local_exec_command(command: str) -> List[Dict[str, str]]:
+    matched: List[Dict[str, str]] = []
+    normalized = (command or "").strip()
+    if not normalized:
+        return matched
+    for rule in _SERVER_SENSITIVE_LOCAL_EXEC_RULES:
+        pattern = str(rule.get("pattern") or "").strip()
+        if not pattern:
+            continue
+        try:
+            if re.search(pattern, normalized, flags=re.IGNORECASE):
+                matched.append(
+                    {
+                        "id": str(rule.get("id") or ""),
+                        "label": str(rule.get("label") or ""),
+                        "risk": str(rule.get("risk") or "medium"),
+                        "pattern": pattern,
+                    }
+                )
+        except re.error:
+            continue
+    return matched
+
+
 def _get_sensitive_review_key(user_id: str, conversation_id: str, review_id: str) -> str:
     return f"sensitive_review:{user_id}:{conversation_id}:{review_id}"
 
@@ -4066,7 +4155,7 @@ def review_sensitive_local_command(
     inspector_system_prompt = (
         "你是命令安全检察员。根据待执行命令与 recent_chat_context 摘要，独立判断是否放行、暂缓或需用户确认。\n"
         "recent_chat_context 已截断，仅用于判断意图与目标是否大致一致；**禁止**在 reason/advice 中引用、复述或照搬其中的原句（含用户怎么说、是否在做测试等元指令）。用你自己的话、且极简。\n"
-        "输入中的 local_suggested_decision / local_reason 来自本地规则，仅供参考。\n"
+        "输入中的 local_suggested_decision / local_reason 来自执行端预检或云端初筛规则，仅供参考。\n"
         "决策含义：allow放行；hold_on 暂缓（hold_on_actions 写清要先做什么）；need_confirm / need_confirm_after_warning 会打断用户，仅在确有**具体**风险或明显不一致时选用。\n"
         "输出时仅调用 safety_decision，不要输出其他文本。\n"
         "展示给用户的 reason、advice、hold_on_actions：须**简体中文**，**极短**——整段合计通常不超过两句；勿用英文（路径/命令名可保留）。\n"
@@ -4170,8 +4259,20 @@ def review_sensitive_local_command(
         decision = str(parsed.get("decision") or "").strip()
         if decision not in ["allow", "hold_on", "need_confirm", "need_confirm_after_warning"]:
             return _fallback_sensitive_review(command, matched_rules, "检察员返回非法决策；")
-        if ex_detail and ex_detail.get("operation") == "local_delete" and decision == "allow":
-            decision = "need_confirm"
+        if decision == "allow":
+            # 仅由 requires_double_check 路径触发（执行端或云端初筛）：已判需复核，禁止云端 allow 绕过界面。
+            # matched_rules 若在传输中丢失，仍须以 local_suggested_decision 为准钳制。
+            if ex_detail and ex_detail.get("operation") == "local_delete":
+                decision = "need_confirm"
+            else:
+                ls = str(local_suggested_decision or "need_confirm").strip()
+                high_from_rules = bool(
+                    matched_rules and any(str(r.get("risk")) == "high" for r in matched_rules)
+                )
+                if ls == "need_confirm_after_warning" or high_from_rules:
+                    decision = "need_confirm_after_warning"
+                else:
+                    decision = "need_confirm"
         reason_out = str(parsed.get("reason") or "").strip() or "检察员建议人工复核。"
         advice_out = str(parsed.get("advice") or "").strip()
         return {
@@ -9213,7 +9314,7 @@ async def chat_stream(
                                 except Exception as e:
                                     result = {"success": False, "error": str(e)}
     
-                            # 本地执行器上报 double-check 请求后，由云端触发确认流程
+                            # local_delete：执行端预检后上报；local_exec_command：主要由云端初筛（旧版执行端仍可能本地上报）
                             if (
                                 tool_name in ("local_exec_command", "local_delete")
                                 and isinstance(result, dict)
