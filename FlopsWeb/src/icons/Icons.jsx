@@ -1,11 +1,12 @@
 import React from 'react'
-import { 
+import {
   Heading1 as LucideHeading1,
   Heading2 as LucideHeading2,
   Heading3 as LucideHeading3,
   Heading4 as LucideHeading4,
   Heading5 as LucideHeading5,
-  Heading6 as LucideHeading6
+  Heading6 as LucideHeading6,
+  Link as LucideLink,
 } from 'lucide-react'
 
 /**
@@ -321,6 +322,11 @@ export const Image = ({ size = 14, className }) => (
     <circle cx="9" cy="9" r="2" />
     <path d="m21 15-5-5L5 21" />
   </Icon>
+)
+
+// Link图标 - flowdoc-editor-core工具栏（与 lucide 一致）
+export const Link = ({ size = 14, className }) => (
+  <LucideLink size={size} className={className} />
 )
 
 // MessageSquare图标 - 会议听写图标（对话气泡）
