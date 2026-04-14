@@ -1,25 +1,58 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { X } from 'lucide-react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { ListTree, X } from 'lucide-react';
 import * as Y from 'yjs';
 import RichEditor from '../flowdoc-editor-core/Editor.jsx';
 import { FastapiWSProvider } from '../flowdoc-editor-core/SyncProvider.js';
 import { DocTreeManager } from '../tree/DocTreeManager.js';
 import { formatFlowDocCardHeaderTitle, useFlowDocItemTitle } from '../flops-chat-ui';
+import CowriterFlowDocTreeSidebar from './CowriterFlowDocTreeSidebar.jsx';
+import FlowDocToast from './FlowDocToast.jsx';
 
 const FLOWDOC_ORIGIN =
   typeof import.meta !== 'undefined' && import.meta.env?.VITE_FLOWDOC_WEB_ORIGIN
     ? String(import.meta.env.VITE_FLOWDOC_WEB_ORIGIN).replace(/\/$/, '')
     : '';
 
+/** Web：无远端 base 时用站内相对路径；与 Desktop 传入 session.server_base_url 时行为一致 */
+function flowdocTxBase(serverBaseUrl) {
+  const s = String(serverBaseUrl || '').trim().replace(/\/$/, '');
+  if (s) return `${s}/api/flowdoc/tx`;
+  return '/api/flowdoc/tx';
+}
+
+function flowdocWsServerUrl(serverBaseUrl) {
+  const root = String(serverBaseUrl || '').trim().replace(/\/$/, '');
+  if (root) {
+    try {
+      const u = new URL(root);
+      const wsProto = u.protocol === 'https:' ? 'wss:' : 'ws:';
+      return `${wsProto}//${u.host}/api/flowdoc`;
+    } catch {
+      return '';
+    }
+  }
+  const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${protocol}//${window.location.host}/api/flowdoc`;
+}
+
+function flowdocHttpApiRoot(serverBaseUrl) {
+  const s = String(serverBaseUrl || '').trim().replace(/\/$/, '');
+  if (s) return `${s}/api/flowdoc`;
+  return '/api/flowdoc';
+}
+
+/** Mac：Command+点击；Windows/Linux：Ctrl+点击。Shift+点击亦保留目录（避免 Mac 上 Ctrl+左键触发系统菜单） */
+function flowDocTreeClickKeepsSidebarOpen(e) {
+  if (!e) return false;
+  if (e.shiftKey) return true;
+  const mac =
+    typeof navigator !== 'undefined' &&
+    (/(?:Mac|iPhone|iPad|iPod)/i.test(navigator.platform || '') || /Mac OS/i.test(navigator.userAgent || ''));
+  return mac ? e.metaKey : e.ctrlKey;
+}
+
 /** 与 FlowTask ProjectViewToggle 一致：灰色轨道 + 选中项白色浮片；多文档时可关单页 */
-function CowriterDocTabSegment({
-  docId,
-  conversationId,
-  isActive,
-  onSelect,
-  onCloseTab,
-  allowClose,
-}) {
+function CowriterDocTabSegment({ docId, conversationId, isActive, onSelect, onCloseTab, allowClose }) {
   const resolvedName = useFlowDocItemTitle(docId, conversationId);
   const label = useMemo(
     () => formatFlowDocCardHeaderTitle(resolvedName, docId) || docId || '—',
@@ -68,17 +101,22 @@ function CowriterSingleDocSession({
   conversationId,
   getAuthHeaders,
   token,
+  serverBaseUrl,
   hidden,
+  focusAnchorRequest,
+  onFocusAnchorHandled,
 }) {
   const id = typeof docId === 'string' ? docId.trim() : '';
 
+  const treeBase = flowdocTxBase(serverBaseUrl);
   const treeManager = useMemo(
     () =>
       new DocTreeManager({
         getAuthHeaders,
         getConversationId: () => String(conversationId || '').trim(),
+        baseUrl: treeBase,
       }),
-    [getAuthHeaders, conversationId],
+    [getAuthHeaders, conversationId, treeBase],
   );
 
   // eslint-disable-next-line react-hooks/exhaustive-deps -- 按 docId 换新文档
@@ -88,17 +126,19 @@ function CowriterSingleDocSession({
 
   const authReady = typeof getAuthHeaders === 'function';
   const tokenOk = typeof token === 'string' && token.trim().length > 0;
-  const missingTokenMsg =
-    id && authReady && !tokenOk ? '未登录，无法建立文档协同连接' : '';
+  const missingTokenMsg = id && authReady && !tokenOk ? '未登录，无法建立文档协同连接' : '';
+
+  const httpRoot = flowdocHttpApiRoot(serverBaseUrl);
+  const wsServerUrl = flowdocWsServerUrl(serverBaseUrl);
 
   useEffect(() => {
-    if (!id || !authReady || !tokenOk) return undefined;
+    if (!id || !authReady || !tokenOk || !httpRoot) return undefined;
     const ac = new AbortController();
     const cid = String(conversationId || '').trim();
     const q = cid ? `?conversation_id=${encodeURIComponent(cid)}` : '';
     (async () => {
       try {
-        const res = await fetch(`/api/flowdoc/doc/${encodeURIComponent(id)}/snapshot${q}`, {
+        const res = await fetch(`${httpRoot}/doc/${encodeURIComponent(id)}/snapshot${q}`, {
           headers: getAuthHeaders(),
           signal: ac.signal,
         });
@@ -112,21 +152,18 @@ function CowriterSingleDocSession({
       }
     })();
     return () => ac.abort();
-  }, [id, conversationId, ydoc, getAuthHeaders, authReady, tokenOk]);
+  }, [id, conversationId, ydoc, getAuthHeaders, authReady, tokenOk, httpRoot]);
 
   useEffect(() => {
-    if (!id || !authReady || !tokenOk) {
+    if (!id || !authReady || !tokenOk || !wsServerUrl) {
       return undefined;
     }
 
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const host = window.location.host;
-    const serverUrl = `${protocol}//${host}/api/flowdoc`;
     const cid = String(conversationId || '').trim();
     const snapshotSearch = cid ? `?conversation_id=${encodeURIComponent(cid)}` : '';
 
     const p = new FastapiWSProvider({
-      serverUrl,
+      serverUrl: wsServerUrl,
       docId: id,
       ydoc,
       debug: false,
@@ -150,7 +187,7 @@ function CowriterSingleDocSession({
       }
       window.setTimeout(() => setProvider(null), 0);
     };
-  }, [id, conversationId, ydoc, getAuthHeaders, token, authReady, tokenOk]);
+  }, [id, conversationId, ydoc, getAuthHeaders, token, authReady, tokenOk, wsServerUrl]);
 
   const externalHref = FLOWDOC_ORIGIN && id ? `${FLOWDOC_ORIGIN}/${id}` : '';
 
@@ -176,7 +213,15 @@ function CowriterSingleDocSession({
         ) : null}
         {!missingTokenMsg && provider ? (
           <div className="cowriter-rich-editor-wrap">
-            <RichEditor ydoc={ydoc} provider={provider} docId={id} treeManager={treeManager} />
+            <RichEditor
+              ydoc={ydoc}
+              provider={provider}
+              docId={id}
+              treeManager={treeManager}
+              focusAnchorRequest={focusAnchorRequest}
+              onFocusAnchorHandled={onFocusAnchorHandled}
+              editorPaneHidden={hidden}
+            />
           </div>
         ) : null}
       </div>
@@ -203,14 +248,105 @@ export default function CowriterDocPane({
   openDocIds,
   activeDocId,
   conversationId,
+  serverBaseUrl = '',
   getAuthHeaders,
   token,
   onSelectDoc,
+  onOpenDoc,
   onCloseDoc,
   onClosePane,
+  focusAnchorRequest,
+  onFocusAnchorHandled,
 }) {
-  const ids = Array.isArray(openDocIds) ? openDocIds : [];
+  const ids = useMemo(() => (Array.isArray(openDocIds) ? openDocIds : []), [openDocIds]);
   const tabsScrollRef = useRef(null);
+  const tabsTrackRef = useRef(null);
+  const [treeSidebarOpen, setTreeSidebarOpen] = useState(false);
+  const [tabsScrollOverflowing, setTabsScrollOverflowing] = useState(false);
+  const [flowdocToast, setFlowdocToast] = useState({ isOpen: false, message: '', type: 'info' });
+
+  useEffect(() => {
+    const handleFlowdocToast = (event) => {
+      const detail = event?.detail || {};
+      const message = typeof detail.message === 'string' ? detail.message : '';
+      if (!message) return;
+      const type = typeof detail.type === 'string' ? detail.type : 'info';
+      setFlowdocToast({ isOpen: true, message, type });
+    };
+    window.addEventListener('flowdoc-toast', handleFlowdocToast);
+    return () => window.removeEventListener('flowdoc-toast', handleFlowdocToast);
+  }, []);
+
+  const dismissFlowdocToast = useCallback(() => {
+    setFlowdocToast((t) => ({ ...t, isOpen: false }));
+  }, []);
+
+  const treeBase = flowdocTxBase(serverBaseUrl);
+  const paneTreeManager = useMemo(
+    () =>
+      new DocTreeManager({
+        getAuthHeaders,
+        getConversationId: () => String(conversationId || '').trim(),
+        baseUrl: treeBase,
+      }),
+    [getAuthHeaders, conversationId, treeBase],
+  );
+
+  const openDocFromTree = useCallback(
+    (docId, e) => {
+      const doc = typeof docId === 'string' ? docId.trim() : '';
+      if (!doc) return;
+      const keepTreeOpen = flowDocTreeClickKeepsSidebarOpen(e);
+      if (typeof onOpenDoc === 'function') {
+        onOpenDoc(doc);
+      } else if (ids.includes(doc)) {
+        onSelectDoc?.(doc);
+      } else {
+        return;
+      }
+      if (!keepTreeOpen) setTreeSidebarOpen(false);
+    },
+    [onOpenDoc, onSelectDoc, ids],
+  );
+
+  const openDocIdsKey = ids.join('\0');
+
+  const syncTabsScrollOverflow = useCallback(() => {
+    const el = tabsScrollRef.current;
+    if (!el) return;
+    const next = el.scrollWidth > el.clientWidth + 1;
+    setTabsScrollOverflowing((prev) => (prev === next ? prev : next));
+  }, []);
+
+  useLayoutEffect(() => {
+    const scrollEl = tabsScrollRef.current;
+    const trackEl = tabsTrackRef.current;
+    if (!scrollEl) return undefined;
+
+    let raf = 0;
+    const scheduleSync = () => {
+      cancelAnimationFrame(raf);
+      raf = requestAnimationFrame(syncTabsScrollOverflow);
+    };
+
+    scheduleSync();
+
+    const ro = new ResizeObserver(scheduleSync);
+    ro.observe(scrollEl);
+    if (trackEl) ro.observe(trackEl);
+
+    let mo;
+    if (trackEl && typeof MutationObserver !== 'undefined') {
+      mo = new MutationObserver(scheduleSync);
+      mo.observe(trackEl, { subtree: true, childList: true, characterData: true });
+    }
+
+    return () => {
+      cancelAnimationFrame(raf);
+      ro.disconnect();
+      mo?.disconnect();
+    };
+  }, [openDocIdsKey, activeDocId, conversationId, syncTabsScrollOverflow, tabsScrollOverflowing]);
 
   useEffect(() => {
     if (ids.length <= 1) return undefined;
@@ -224,30 +360,65 @@ export default function CowriterDocPane({
     };
     el.addEventListener('wheel', onWheel, { passive: false });
     return () => el.removeEventListener('wheel', onWheel);
-  }, [ids.length]);
+  }, [ids.length, tabsScrollOverflowing]);
+
+  const docTabsTrack = (
+    <div className="cowriter-doc-tabs-track" ref={tabsTrackRef}>
+      <div className="cowriter-doc-catalog-in-track">
+        <button
+          type="button"
+          className="cowriter-doc-catalog-inline-btn"
+          onClick={() => setTreeSidebarOpen((v) => !v)}
+          title="文档目录"
+          aria-label="打开或关闭 FlowDoc 文档树"
+          aria-expanded={treeSidebarOpen}
+          aria-controls="cowriter-flowdoc-tree-panel"
+        >
+          <ListTree size={14} strokeWidth={2} aria-hidden />
+        </button>
+      </div>
+      {ids.length > 1
+        ? ids.map((docId) => (
+            <CowriterDocTabSegment
+              key={docId}
+              docId={docId}
+              conversationId={conversationId}
+              isActive={docId === activeDocId}
+              onSelect={onSelectDoc}
+              onCloseTab={onCloseDoc}
+              allowClose
+            />
+          ))
+        : null}
+    </div>
+  );
 
   return (
-    <aside className="cowriter-doc-pane" aria-label="文档区">
+    <aside
+      className={`cowriter-doc-pane${treeSidebarOpen ? ' cowriter-doc-pane--flowdoc-tree-open' : ''}`}
+      aria-label="文档区"
+    >
+      <CowriterFlowDocTreeSidebar
+        open={treeSidebarOpen}
+        onClose={() => setTreeSidebarOpen(false)}
+        treeManager={paneTreeManager}
+        activeDocId={activeDocId}
+        onOpenDocument={openDocFromTree}
+      />
       <div className="cowriter-doc-floating-bar">
-        {ids.length > 1 ? (
-          <div className="cowriter-doc-tabs" role="tablist" aria-label="已打开的文档">
-            <div className="cowriter-doc-tabs-scroll" ref={tabsScrollRef}>
-              <div className="cowriter-doc-tabs-track">
-                {ids.map((docId) => (
-                  <CowriterDocTabSegment
-                    key={docId}
-                    docId={docId}
-                    conversationId={conversationId}
-                    isActive={docId === activeDocId}
-                    onSelect={onSelectDoc}
-                    onCloseTab={onCloseDoc}
-                    allowClose
-                  />
-                ))}
+        <div className="cowriter-doc-tabs" role="tablist" aria-label="已打开的文档">
+          {tabsScrollOverflowing ? (
+            <div className="cowriter-doc-tabs-scroll-shell">
+              <div className="cowriter-doc-tabs-scroll cowriter-doc-tabs-scroll--overflowing" ref={tabsScrollRef}>
+                {docTabsTrack}
               </div>
             </div>
-          </div>
-        ) : null}
+          ) : (
+            <div className="cowriter-doc-tabs-scroll" ref={tabsScrollRef}>
+              {docTabsTrack}
+            </div>
+          )}
+        </div>
         <div className="cowriter-doc-close-slot">
           <button
             type="button"
@@ -268,10 +439,21 @@ export default function CowriterDocPane({
             conversationId={conversationId}
             getAuthHeaders={getAuthHeaders}
             token={token}
+            serverBaseUrl={serverBaseUrl}
             hidden={docId !== activeDocId}
+            focusAnchorRequest={
+              focusAnchorRequest && focusAnchorRequest.docId === docId ? focusAnchorRequest : null
+            }
+            onFocusAnchorHandled={onFocusAnchorHandled}
           />
         ))}
       </div>
+      <FlowDocToast
+        isOpen={flowdocToast.isOpen}
+        message={flowdocToast.message}
+        type={flowdocToast.type}
+        onClose={dismissFlowdocToast}
+      />
     </aside>
   );
 }
