@@ -112,6 +112,7 @@ from tools.conversation_redis_store import (
     read_message_count_only,
     save_merged_conversation,
 )
+from tools.cowriter_layout import apply_cowriter_layout_after_flowdoc_tool
 from tools.flowdoc.client import get_item as flowdoc_client_get_item
 from tools.flowdoc.tools import (
     TOOL_DELETE_DOC,
@@ -8188,6 +8189,56 @@ async def get_conversation(conversation_id: str, user_id: str = Depends(get_curr
     return conversation
 
 
+@app.post("/api/conversations/{conversation_id}/cowriter_layout")
+async def post_conversation_cowriter_layout(
+    conversation_id: str,
+    body: Dict[str, Any] = Body(...),
+    user_id: str = Depends(get_current_user_id),
+):
+    """客户端同步 CoWriter 布局（用户打开/关闭文档 tab、退出分栏等）；与工具驱动的在线状态共用 Redis meta。"""
+    if not redis_client_user:
+        raise HTTPException(status_code=503, detail="Redis not available")
+    key = f"conversation:{user_id}:{conversation_id}"
+    if not redis_client_user.exists(key):
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    conv = load_merged_conversation(redis_client_user, key)
+    if not conv:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    layout_mode = str(body.get("layout_mode") or body.get("layoutMode") or "default").strip().lower()
+    if layout_mode not in ("default", "cowriter"):
+        layout_mode = "default"
+    seq = int(conv.get("cowriter_layout_seq") or 0) + 1
+    conv["cowriter_layout_seq"] = seq
+    if layout_mode == "default":
+        conv["cowriter_layout"] = {
+            "layout_mode": "default",
+            "doc_ids": [],
+            "active_doc_id": None,
+        }
+    else:
+        ids_raw = body.get("doc_ids") if isinstance(body.get("doc_ids"), list) else body.get("cowriterDocIds")
+        if not isinstance(ids_raw, list):
+            ids_raw = []
+        doc_ids = list(dict.fromkeys([str(x).strip() for x in ids_raw if str(x).strip()]))
+        active = str(body.get("active_doc_id") or body.get("cowriterActiveDocId") or "").strip()
+        if active and active not in doc_ids:
+            doc_ids.append(active)
+        if not active and doc_ids:
+            active = doc_ids[0]
+        layout: Dict[str, Any] = {
+            "layout_mode": "cowriter",
+            "doc_ids": doc_ids,
+            "active_doc_id": active or None,
+        }
+        focus = body.get("focus")
+        if isinstance(focus, dict) and focus:
+            layout["focus"] = focus
+        conv["cowriter_layout"] = layout
+    conv["updated_at"] = datetime.now().isoformat()
+    save_merged_conversation(redis_client_user, key, conv)
+    return {"ok": True, "cowriter_layout_seq": seq, "cowriter_layout": conv.get("cowriter_layout")}
+
+
 @app.post("/api/conversations/{conversation_id}/cancel")
 async def cancel_conversation(
     conversation_id: str,
@@ -9508,6 +9559,16 @@ async def chat_stream(
                             }
                             messages.append(_tool_msg)
                             llm_messages.append(_tool_msg)
+                            _cowriter_layout_evt = apply_cowriter_layout_after_flowdoc_tool(
+                                conversation,
+                                conversation_id,
+                                tool_name,
+                                parsed_tool_args,
+                                result,
+                            )
+                            if _cowriter_layout_evt:
+                                yield f"data: {json.dumps(_cowriter_layout_evt, ensure_ascii=False)}\n\n"
+                                await asyncio.sleep(0)
                             if (
                                 tool_name == "invoke_skill_on_executor"
                                 and isinstance(result, dict)
@@ -9552,6 +9613,9 @@ async def chat_stream(
                                 recovered["updated_at"] = datetime.now().isoformat()
                                 if "history_revision_seq" in conversation:
                                     recovered["history_revision_seq"] = conversation["history_revision_seq"]
+                                for _fk in ("cowriter_layout_seq", "cowriter_layout"):
+                                    if _fk in conversation:
+                                        recovered[_fk] = conversation[_fk]
                                 save_merged_conversation(redis_client_user, key, recovered)
                                 conversation.update(recovered)
                                 _tool_step_save_ok = True

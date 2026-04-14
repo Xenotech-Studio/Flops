@@ -31,6 +31,7 @@ import ModelPicker from '../components/ModelPicker';
 import AgentPicker from '../components/AgentPicker';
 import { useDisplaySettings } from '../context/DisplaySettingsContext.jsx';
 import { ADMIN_USER_IDS, FLOPS_MODELS_CONFIG_REFRESH_EVENT } from '../constants.js';
+import { serverFocusBodyFromOptions } from '../utils/cowriterServerLayout.js';
 import './Chat.css';
 
 const API_BASE = '/api';
@@ -86,18 +87,6 @@ function readChatLayoutMap() {
     return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
   } catch {
     return {};
-  }
-}
-
-function persistChatLayoutEntry(conversationId, entry) {
-  const cid = String(conversationId || '').trim();
-  if (!cid) return;
-  const map = readChatLayoutMap();
-  map[cid] = entry;
-  try {
-    localStorage.setItem(CHAT_LAYOUT_STORAGE_KEY, JSON.stringify(map));
-  } catch {
-    /* ignore quota / private mode */
   }
 }
 
@@ -357,8 +346,7 @@ export default function Chat({ routeConversationId }) {
   const [chatLayoutMode, setChatLayoutMode] = useState('default');
   const [cowriterOpenDocIds, setCowriterOpenDocIds] = useState([]);
   const [cowriterActiveDocId, setCowriterActiveDocId] = useState(null);
-  /** 避免 conversationId 变化后「读盘 setState 尚未提交」时 persist 用 default 覆盖 localStorage 里的 cowriter */
-  const cowriterLayoutHydratingRef = useRef(false);
+  const cowriterLayoutSeqRef = useRef(0);
   const [cowriterPaneWidth, setCowriterPaneWidth] = useState(() => {
     const saved = readStoredCowriterPaneWidth();
     if (saved != null) return clampCowriterPaneWidthPx(saved);
@@ -510,62 +498,62 @@ export default function Chat({ routeConversationId }) {
     setConversationSidebarResizing(true);
   }, []);
 
-  useEffect(() => {
-    const cid = String(conversationId || '').trim();
-    if (!cid) {
-      cowriterLayoutHydratingRef.current = false;
+  const applyCowriterLayoutFromServerPayload = useCallback((payload, opts = {}) => {
+    const hydrate = Boolean(opts.hydrate);
+    const seq = Math.floor(Number(payload?.seq));
+    if (!hydrate && (!Number.isFinite(seq) || seq <= cowriterLayoutSeqRef.current)) return;
+    if (Number.isFinite(seq)) cowriterLayoutSeqRef.current = seq;
+    const layout = payload?.layout;
+    if (!layout || typeof layout !== 'object') return;
+    const mode = String(layout.layout_mode || '').trim();
+    if (mode === 'default') {
       setChatLayoutMode('default');
       setCowriterOpenDocIds([]);
       setCowriterActiveDocId(null);
       return;
     }
-    cowriterLayoutHydratingRef.current = true;
-    const saved = readChatLayoutMap()[cid];
-    const norm = normalizeCowriterLayoutFromSaved(saved);
-    if (norm) {
-      setChatLayoutMode('cowriter');
-      setCowriterOpenDocIds(norm.ids);
-      setCowriterActiveDocId(norm.active);
-    } else {
-      setChatLayoutMode('default');
-      setCowriterOpenDocIds([]);
-      setCowriterActiveDocId(null);
-    }
-  }, [conversationId]);
+    const rawIds = Array.isArray(layout.doc_ids) ? layout.doc_ids : [];
+    let ids = [...new Set(rawIds.map((x) => String(x || '').trim()).filter(Boolean))];
+    const active = String(layout.active_doc_id || '').trim();
+    if (active && !ids.includes(active)) ids = [...ids, active];
+    if (!ids.length) return;
+    const act = active && ids.includes(active) ? active : ids[0];
+    setChatLayoutMode('cowriter');
+    setCowriterOpenDocIds(ids);
+    setCowriterActiveDocId(act);
+  }, []);
+
+  const pushCowriterLayoutToServer = useCallback(
+    async (body) => {
+      const cid = String(conversationIdRef.current || '').trim();
+      if (!cid || !token) return;
+      try {
+        await fetch(`${API_BASE}/conversations/${encodeURIComponent(cid)}/cowriter_layout`, {
+          method: 'POST',
+          headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+      } catch (e) {
+        console.warn('[cowriter_layout]', e);
+      }
+    },
+    [token, getAuthHeaders],
+  );
 
   useEffect(() => {
     const cid = String(conversationId || '').trim();
-    if (!cid) return;
-    if (cowriterLayoutHydratingRef.current) {
-      cowriterLayoutHydratingRef.current = false;
+    if (!cid) {
+      cowriterLayoutSeqRef.current = 0;
+      setChatLayoutMode('default');
+      setCowriterOpenDocIds([]);
+      setCowriterActiveDocId(null);
       return;
     }
-    if (
-      chatLayoutMode === 'cowriter' &&
-      cowriterOpenDocIds.length > 0 &&
-      cowriterActiveDocId &&
-      cowriterOpenDocIds.includes(cowriterActiveDocId)
-    ) {
-      persistChatLayoutEntry(cid, {
-        layoutMode: 'cowriter',
-        cowriterDocIds: cowriterOpenDocIds,
-        cowriterActiveDocId: cowriterActiveDocId,
-        cowriterDocId: cowriterActiveDocId,
-      });
-    } else if (chatLayoutMode === 'default') {
-      persistChatLayoutEntry(cid, {
-        layoutMode: 'default',
-        cowriterDocIds: [],
-        cowriterActiveDocId: null,
-        cowriterDocId: null,
-      });
-    }
-  }, [
-    chatLayoutMode,
-    cowriterOpenDocIds,
-    cowriterActiveDocId,
-    conversationId,
-  ]);
+    cowriterLayoutSeqRef.current = 0;
+    setChatLayoutMode('default');
+    setCowriterOpenDocIds([]);
+    setCowriterActiveDocId(null);
+  }, [conversationId]);
 
   useEffect(() => {
     if (
@@ -578,34 +566,61 @@ export default function Chat({ routeConversationId }) {
     setCowriterActiveDocId(cowriterOpenDocIds[0]);
   }, [chatLayoutMode, cowriterOpenDocIds, cowriterActiveDocId]);
 
-  const onActivateCowriterFromDoc = useCallback((docId) => {
-    const d = String(docId || '').trim();
-    if (!d) return;
-    setChatLayoutMode('cowriter');
-    setCowriterOpenDocIds((prev) => (prev.includes(d) ? prev : [...prev, d]));
-    setCowriterActiveDocId(d);
-  }, []);
+  const onActivateCowriterFromDoc = useCallback(
+    (docId, options = {}) => {
+      const d = String(docId || '').trim();
+      if (!d) return;
+      setChatLayoutMode('cowriter');
+      setCowriterOpenDocIds((prev) => {
+        const next = prev.includes(d) ? prev : [...prev, d];
+        const foc = serverFocusBodyFromOptions(options);
+        void pushCowriterLayoutToServer({
+          layout_mode: 'cowriter',
+          doc_ids: next,
+          active_doc_id: d,
+          ...(foc ? { focus: foc } : {}),
+        });
+        return next;
+      });
+      setCowriterActiveDocId(d);
+    },
+    [pushCowriterLayoutToServer],
+  );
 
-  const removeCowriterDoc = useCallback((docId) => {
-    const id = String(docId || '').trim();
-    if (!id) return;
-    setCowriterOpenDocIds((prev) => {
-      const next = prev.filter((x) => x !== id);
-      if (next.length === 0) {
-        setChatLayoutMode('default');
-        setCowriterActiveDocId(null);
-      } else {
-        setCowriterActiveDocId((cur) => (cur === id ? next[0] : cur));
-      }
-      return next;
-    });
-  }, []);
+  const removeCowriterDoc = useCallback(
+    (docId) => {
+      const id = String(docId || '').trim();
+      if (!id) return;
+      setCowriterOpenDocIds((prev) => {
+        const next = prev.filter((x) => x !== id);
+        if (next.length === 0) {
+          setChatLayoutMode('default');
+          setCowriterActiveDocId(null);
+          void pushCowriterLayoutToServer({ layout_mode: 'default' });
+        } else {
+          setCowriterActiveDocId((cur) => {
+            const na = cur === id ? next[0] : cur;
+            const active = na && next.includes(na) ? na : next[0];
+            void pushCowriterLayoutToServer({
+              layout_mode: 'cowriter',
+              doc_ids: next,
+              active_doc_id: active,
+            });
+            return active;
+          });
+        }
+        return next;
+      });
+    },
+    [pushCowriterLayoutToServer],
+  );
 
   const exitCowriterLayout = useCallback(() => {
     setChatLayoutMode('default');
     setCowriterOpenDocIds([]);
     setCowriterActiveDocId(null);
-  }, []);
+    void pushCowriterLayoutToServer({ layout_mode: 'default' });
+  }, [pushCowriterLayoutToServer]);
 
   /** SSE history_revision：服务端修订了持久化消息（流式中未单独推送），与 GET /conversations/:id 对齐 */
   const refetchConversationCanonical = useCallback(
@@ -624,11 +639,19 @@ export default function Chat({ routeConversationId }) {
           lm = truncateMessagesAfterLastUser(lm);
         }
         setMessages(lm);
+        if (updatedConv.cowriter_layout != null && typeof updatedConv.cowriter_layout === 'object') {
+          const sq = Math.floor(Number(updatedConv.cowriter_layout_seq ?? 0));
+          cowriterLayoutSeqRef.current = Number.isFinite(sq) ? sq : 0;
+          applyCowriterLayoutFromServerPayload(
+            { seq: cowriterLayoutSeqRef.current, layout: updatedConv.cowriter_layout },
+            { hydrate: true },
+          );
+        }
       } catch {
         /* refetch 失败不阻断流式 */
       }
     },
-    [token, getAuthHeaders],
+    [token, getAuthHeaders, applyCowriterLayoutFromServerPayload],
   );
 
   useEffect(() => {
@@ -669,6 +692,22 @@ export default function Chat({ routeConversationId }) {
           localMsgs = truncateMessagesAfterLastUser(localMsgs);
         }
         setMessages(localMsgs);
+        if (data.cowriter_layout != null && typeof data.cowriter_layout === 'object') {
+          const sq = Math.floor(Number(data.cowriter_layout_seq ?? 0));
+          cowriterLayoutSeqRef.current = Number.isFinite(sq) ? sq : 0;
+          applyCowriterLayoutFromServerPayload(
+            { seq: cowriterLayoutSeqRef.current, layout: data.cowriter_layout },
+            { hydrate: true },
+          );
+        } else {
+          const saved = readChatLayoutMap()[rid];
+          const norm = normalizeCowriterLayoutFromSaved(saved);
+          if (norm) {
+            setChatLayoutMode('cowriter');
+            setCowriterOpenDocIds(norm.ids);
+            setCowriterActiveDocId(norm.active);
+          }
+        }
       } catch (error) {
         if (error?.name === 'AbortError') return;
         console.error('加载对话失败:', error);
@@ -687,7 +726,7 @@ export default function Chat({ routeConversationId }) {
     return () => {
       ac.abort();
     };
-  }, [conversationId, token, navigate, getAuthHeaders]);
+  }, [conversationId, token, navigate, getAuthHeaders, applyCowriterLayoutFromServerPayload]);
 
   /** 切换走别的会话或回首页时，勿让「跳过 GET」标记泄漏到后续进入 /c/:id */
   useEffect(() => {
@@ -1211,6 +1250,8 @@ export default function Chat({ routeConversationId }) {
                 }
                 if (isRestoreActive()) setThinkingStatus('tool_result');
                 syncBlocks();
+              } else if (data.type === 'cowriter_layout') {
+                applyCowriterLayoutFromServerPayload(data);
               } else if (data.type === 'history_revision') {
                 void refetchConversationCanonical(data.conversation_id);
               } else if (data.type === 'step_complete') {
@@ -1786,6 +1827,8 @@ export default function Chat({ routeConversationId }) {
                 }
                 if (streamAlive()) setThinkingStatus('tool_result');
                 syncBlocks();
+              } else if (data.type === 'cowriter_layout') {
+                applyCowriterLayoutFromServerPayload(data);
               } else if (data.type === 'history_revision') {
                 void refetchConversationCanonical(data.conversation_id);
               } else if (data.type === 'step_complete') {
@@ -2184,6 +2227,8 @@ export default function Chat({ routeConversationId }) {
                     }
                     if (streamAlive()) setThinkingStatus('tool_result');
                     syncBlocks();
+                  } else if (data.type === 'cowriter_layout') {
+                    applyCowriterLayoutFromServerPayload(data);
                   } else if (data.type === 'history_revision') {
                     void refetchConversationCanonical(data.conversation_id);
                   } else if (data.type === 'step_complete') {
