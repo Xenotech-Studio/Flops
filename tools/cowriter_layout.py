@@ -1,0 +1,179 @@
+"""
+会话 CoWriter 布局：FlowDoc 读/写类工具成功后写入会话 meta（Redis），
+并通过 chat SSE 推送 cowriter_layout 事件（事件本身不入库）。
+"""
+from __future__ import annotations
+
+from typing import Any, Dict, List, Optional, Set
+
+FLOWDOC_COWRITER_TOOLS = frozenset(
+    {
+        "read_doc",
+        "write_doc_as_md",
+        "edit_doc_as_md",
+        "patch_doc_as_md",
+    }
+)
+
+
+def _tool_result_ok(result: Any) -> bool:
+    if not isinstance(result, dict):
+        return False
+    if result.get("error"):
+        return False
+    if result.get("success") is True:
+        return True
+    if result.get("ok") is True:
+        return True
+    return False
+
+
+def _doc_id_from_args(parsed_args: Dict[str, Any]) -> str:
+    return str(parsed_args.get("doc_id") or parsed_args.get("docId") or "").strip()
+
+
+def _indices_from_affected_blocks(blocks: Any) -> List[int]:
+    if not isinstance(blocks, list):
+        return []
+    out: List[int] = []
+    for b in blocks:
+        if not isinstance(b, dict) or "top_level_index" not in b:
+            continue
+        try:
+            n = int(b["top_level_index"])
+            if n >= 0:
+                out.append(n)
+        except (TypeError, ValueError):
+            continue
+    return sorted(set(out))
+
+
+def _merge_doc_ids(prev_ids: List[str], doc_id: str) -> List[str]:
+    seen: Set[str] = set()
+    out: List[str] = []
+    for x in prev_ids:
+        s = str(x).strip()
+        if not s or s in seen:
+            continue
+        seen.add(s)
+        out.append(s)
+    if doc_id and doc_id not in seen:
+        out.append(doc_id)
+    return out
+
+
+def _focus_from_edit(parsed_args: Dict[str, Any], result: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    old_s = parsed_args.get("old_string")
+    if old_s is None:
+        old_s = parsed_args.get("oldText")
+    new_s = parsed_args.get("new_string")
+    if new_s is None:
+        new_s = parsed_args.get("newText")
+    old_s = "" if old_s is None else str(old_s)
+    new_s = "" if new_s is None else str(new_s)
+    ab = result.get("affected_block_ids")
+    ids: List[str] = []
+    if isinstance(ab, list):
+        ids = [str(x).strip() for x in ab if str(x).strip()]
+    idxs = _indices_from_affected_blocks(result.get("affected_blocks"))
+    if not old_s and not new_s and not ids and not idxs:
+        return None
+    foc: Dict[str, Any] = {}
+    if old_s:
+        foc["anchor_old_string"] = old_s
+    if new_s:
+        foc["anchor_new_string"] = new_s
+    if ids:
+        foc["affected_block_ids"] = ids
+    if idxs:
+        foc["affected_top_level_indices"] = idxs
+    return foc if foc else None
+
+
+def _focus_from_patch(parsed_args: Dict[str, Any], result: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    edits = parsed_args.get("edits")
+    old_s, new_s = "", ""
+    if isinstance(edits, list) and edits:
+        e0 = edits[0]
+        if isinstance(e0, dict):
+            o = e0.get("old_string")
+            if o is None:
+                o = e0.get("oldText")
+            ns = e0.get("new_string")
+            if ns is None:
+                ns = e0.get("newText")
+            old_s = "" if o is None else str(o)
+            new_s = "" if ns is None else str(ns)
+    ab = result.get("affected_block_ids")
+    ids: List[str] = []
+    if isinstance(ab, list):
+        ids = [str(x).strip() for x in ab if str(x).strip()]
+    idxs = _indices_from_affected_blocks(result.get("affected_blocks"))
+    if not old_s and not new_s and not ids and not idxs:
+        return None
+    foc: Dict[str, Any] = {}
+    if old_s:
+        foc["anchor_old_string"] = old_s
+    if new_s:
+        foc["anchor_new_string"] = new_s
+    if ids:
+        foc["affected_block_ids"] = ids
+    if idxs:
+        foc["affected_top_level_indices"] = idxs
+    return foc if foc else None
+
+
+def apply_cowriter_layout_after_flowdoc_tool(
+    conversation: Dict[str, Any],
+    conversation_id: str,
+    tool_name: str,
+    parsed_args: Dict[str, Any],
+    result: Any,
+) -> Optional[Dict[str, Any]]:
+    """
+    若本次工具应驱动 CoWriter，则更新 conversation 的 cowriter_layout / cowriter_layout_seq，
+    并返回可经 SSE 下发的 dict（含 type=cowriter_layout）；否则返回 None。
+    """
+    if tool_name not in FLOWDOC_COWRITER_TOOLS:
+        return None
+    if not _tool_result_ok(result):
+        return None
+    if not isinstance(parsed_args, dict):
+        parsed_args = {}
+    if not isinstance(result, dict):
+        result = {}
+    doc_id = _doc_id_from_args(parsed_args)
+    if not doc_id:
+        return None
+
+    prev = conversation.get("cowriter_layout")
+    prev_ids: List[str] = []
+    if isinstance(prev, dict) and str(prev.get("layout_mode") or "") == "cowriter":
+        raw = prev.get("doc_ids")
+        if isinstance(raw, list):
+            prev_ids = [str(x).strip() for x in raw if str(x).strip()]
+
+    new_ids = _merge_doc_ids(prev_ids, doc_id)
+    focus: Optional[Dict[str, Any]] = None
+    if tool_name == "edit_doc_as_md":
+        focus = _focus_from_edit(parsed_args, result)
+    elif tool_name == "patch_doc_as_md":
+        focus = _focus_from_patch(parsed_args, result)
+
+    seq = int(conversation.get("cowriter_layout_seq") or 0) + 1
+    conversation["cowriter_layout_seq"] = seq
+    layout: Dict[str, Any] = {
+        "layout_mode": "cowriter",
+        "doc_ids": new_ids,
+        "active_doc_id": doc_id,
+    }
+    if focus:
+        layout["focus"] = focus
+    conversation["cowriter_layout"] = layout
+
+    return {
+        "type": "cowriter_layout",
+        "conversation_id": conversation_id,
+        "seq": seq,
+        "layout": layout,
+    }
