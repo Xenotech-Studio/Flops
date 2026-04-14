@@ -32,6 +32,46 @@ def _sanitize_one_line(text: object, max_len: int = 80) -> str:
     return s
 
 
+def _markdown_change_digest(
+    before_md: str,
+    old_span: str,
+    new_span: str,
+    *,
+    window_chars: int = 200,
+    max_span_preview: int = 800,
+) -> dict:
+    """
+    替换点前后 Markdown 文摘 + 被删/被插正文预览，供 LLM 理解改动；纯删除时 after 侧仍有上下文。
+    """
+    md = before_md if isinstance(before_md, str) else ""
+    o = str(old_span or "")
+    n = str(new_span or "")
+    prev_o = o[:max_span_preview] + ("..." if len(o) > max_span_preview else "")
+    prev_n = n[:max_span_preview] + ("..." if len(n) > max_span_preview else "")
+    pos = md.find(o)
+    if pos < 0:
+        return {
+            "anchor_found": False,
+            "markdown_before_snippet": "",
+            "markdown_after_snippet": "",
+            "replaced_span_preview": prev_o,
+            "inserted_span_preview": prev_n,
+            "replaced_len": len(o),
+            "inserted_len": len(n),
+        }
+    after_start = pos + len(o)
+    return {
+        "anchor_found": True,
+        "replace_offset": pos,
+        "markdown_before_snippet": md[max(0, pos - window_chars) : pos],
+        "markdown_after_snippet": md[after_start : after_start + window_chars],
+        "replaced_span_preview": prev_o,
+        "inserted_span_preview": prev_n,
+        "replaced_len": len(o),
+        "inserted_len": len(n),
+    }
+
+
 def _format_item_id(raw_id: object) -> str:
     """FlowDoc 节点 id 通常为 12 位 hex，直接完整展示，便于复制到 read_doc / delete_doc 等。"""
     if raw_id is None or raw_id == "":
@@ -305,6 +345,8 @@ TOOL_EDIT_DOC_AS_MD = {
             "历史里的 read_doc 不算，正文可能已变。old_string 从**最近一次** read_doc 的 markdown 原样复制。**read 成功后应直接调本工具**，中间不要长篇复述文档或向用户解释计划。服务端会做**有界**容错：弯/直引号、尾部换行差异、NBSP 与空格、"
             "零宽字符剥离、常见全角/半角标点（如 ！与 !）。默认 replace_all=false：匹配须在文中**唯一**，否则失败；"
             "可加长上下文或 replace_all=true。new_string 可为空表示删除。"
+            "成功时返回 change_digest（替换点前后 Markdown 文摘与被删/被插预览，便于理解纯删除等改动）；"
+            "affected_blocks 含 top_level_index（0-based 顶层块序号）供客户端在 blockId 漂移时滚动到大致位置。"
         ),
         "parameters": {
             "type": "object",
@@ -338,6 +380,7 @@ TOOL_PATCH_DOC_AS_MD = {
             "**本调用前必须刚 read_doc 过同一 doc_id**（历史 read 可能过时）。read 成功后**直接调本工具**，勿先输出大段自然语言。按顺序在同一文档上应用多处替换；任一步失败则**整次不写回**。"
             "每项默认 replace_all=false：old_string 须在**当前步骤**剩余正文中唯一出现（与 edit_doc_as_md 相同的有界归一）；"
             "也可对单项设 replace_all=true。勿让后一步的 old 仅落在此前某步 new 插入的文本中（会失败）。"
+            "成功时返回 change_digests（与 edits 顺序对应的文摘，含每项替换点前后片段与预览）。"
         ),
         "parameters": {
             "type": "object",
@@ -754,6 +797,7 @@ async def edit_doc_as_md_handler(
     out["affected_block_ids"] = ab if isinstance(ab, list) else []
     abx = imp.get("affected_blocks")
     out["affected_blocks"] = abx if isinstance(abx, list) else []
+    out["change_digest"] = _markdown_change_digest(content, actual_old, new_string)
     return out
 
 
@@ -780,6 +824,7 @@ async def patch_doc_as_md_handler(
         return {"success": False, "error": "导出结果缺少 markdown 字段"}
     current = content
     applied_new_strings: List[str] = []
+    change_digests: List[dict] = []
     for i, ed in enumerate(edits):
         if not isinstance(ed, dict):
             return {"success": False, "error": f"edits[{i}] must be an object"}
@@ -804,6 +849,9 @@ async def patch_doc_as_md_handler(
         conflict = _patch_old_conflicts_with_previous_new_strings(actual_old, applied_new_strings, i)
         if conflict:
             return {"success": False, "error": conflict}
+        d = _markdown_change_digest(current, actual_old, new_s)
+        d["edit_index"] = i
+        change_digests.append(d)
         current = (
             current.replace(actual_old, new_s) if replace_all_i else current.replace(actual_old, new_s, 1)
         )
@@ -822,4 +870,5 @@ async def patch_doc_as_md_handler(
     out["affected_block_ids"] = ab if isinstance(ab, list) else []
     abx = imp.get("affected_blocks")
     out["affected_blocks"] = abx if isinstance(abx, list) else []
+    out["change_digests"] = change_digests
     return out
