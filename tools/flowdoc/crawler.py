@@ -39,7 +39,11 @@ async def crawl_export_doc(
             try:
                 page = await browser.new_page()
                 await page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
-                await page.wait_for_selector("#tools-export-status[data-status]", timeout=timeout_ms)
+                # 须等 ok|error；[data-status] 会在 loading 阶段就匹配，导致立刻读到 loading 而误判
+                await page.wait_for_selector(
+                    '#tools-export-status[data-status="ok"], #tools-export-status[data-status="error"]',
+                    timeout=timeout_ms,
+                )
                 status = await page.get_attribute("#tools-export-status", "data-status")
                 if status == "ok":
                     markdown = await page.get_attribute("#tools-export-result", "data-markdown") or ""
