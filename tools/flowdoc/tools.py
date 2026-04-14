@@ -723,13 +723,24 @@ async def edit_doc_as_md_handler(
         return {"success": False, "error": "No changes: new_string equals the matched text."}
     occ = _occurrence_count(content, actual_old)
     new_content = content.replace(actual_old, new_string) if replace_all else content.replace(actual_old, new_string, 1)
-    imp = await crawl_import_to_doc(
-        base_url, doc_id, new_content, access_token, timeout_ms=import_timeout_ms
-    )
+    if replace_all:
+        imp = await crawl_import_to_doc(
+            base_url, doc_id, new_content, access_token, timeout_ms=import_timeout_ms
+        )
+    else:
+        imp = await crawl_import_to_doc(
+            base_url,
+            doc_id,
+            "",
+            access_token,
+            timeout_ms=import_timeout_ms,
+            edit_old_string=actual_old,
+            edit_new_string=new_string,
+        )
     if not imp.get("success"):
         return imp
     replaced_n = occ if replace_all else 1
-    return {
+    out = {
         "success": True,
         "message": (
             f"Edit applied ({replaced_n} occurrence(s) replaced)."
@@ -739,6 +750,11 @@ async def edit_doc_as_md_handler(
         "replace_all": replace_all,
         "occurrences_replaced": replaced_n,
     }
+    ab = imp.get("affected_block_ids")
+    out["affected_block_ids"] = ab if isinstance(ab, list) else []
+    abx = imp.get("affected_blocks")
+    out["affected_blocks"] = abx if isinstance(abx, list) else []
+    return out
 
 
 async def patch_doc_as_md_handler(
@@ -797,8 +813,13 @@ async def patch_doc_as_md_handler(
     )
     if not imp.get("success"):
         return imp
-    return {
+    out = {
         "success": True,
         "message": f"Applied {len(edits)} edit(s).",
         "applied_count": len(edits),
     }
+    ab = imp.get("affected_block_ids")
+    out["affected_block_ids"] = ab if isinstance(ab, list) else []
+    abx = imp.get("affected_blocks")
+    out["affected_blocks"] = abx if isinstance(abx, list) else []
+    return out
