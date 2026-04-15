@@ -176,6 +176,15 @@
     var(--chat-doc-composer-edge) var(--chat-doc-composer-edge);
 }
 
+/* 与 cowriterEditorChromePreset.js / cowriterPaneMetrics 上限一致 */
+.chat-body--cowriter .cowriter-doc-pane-shell[data-cowriter-chrome-text-preset='compact'] {
+  max-width: min(74vw, 880px);
+}
+
+.chat-body--cowriter .cowriter-doc-pane-shell[data-cowriter-chrome-text-preset='small'] {
+  max-width: min(70vw, 820px);
+}
+
 .chat-body--cowriter .cowriter-doc-pane-shell > .cowriter-doc-pane {
   flex: 1;
   min-width: 0;
@@ -253,6 +262,58 @@ html[data-theme="dark"] .cowriter-doc-pane {
     0 0 0 1px color-mix(in srgb, var(--color-border) 40%, transparent),
     0 4px 20px rgba(0, 0, 0, 0.42),
     0 0 1px rgba(0, 0, 0, 0.6);
+}
+
+/* flowdoc-editor-core 默认 Notion #37352f；主字色与对话一致用 --color-text（#111 ≈ rgb(17,17,17)），不用 --color-text-body */
+.cowriter-doc-pane .editor-wrapper {
+  --flowdoc-chrome-fg: var(--color-text, #111111);
+  --flowdoc-chrome-fg-placeholder: color-mix(in srgb, var(--color-text-muted, #525252) 52%, transparent);
+  --flowdoc-chrome-fg-muted: var(--color-text-muted, #525252);
+  --flowdoc-chrome-fg-soft: color-mix(
+    in srgb,
+    var(--color-text, #111111) 68%,
+    var(--color-text-muted, #525252)
+  );
+  --flowdoc-chrome-fg-quote: color-mix(
+    in srgb,
+    var(--color-text, #111111) 82%,
+    var(--color-text-muted, #525252)
+  );
+  --flowdoc-chrome-ui-08: color-mix(in srgb, var(--color-text, #111111) 8%, transparent);
+  --flowdoc-chrome-ui-15: color-mix(in srgb, var(--color-text, #111111) 14%, transparent);
+  --flowdoc-chrome-border-09: color-mix(
+    in srgb,
+    var(--color-border, #e5e5e5) 72%,
+    var(--color-text, #111) 8%
+  );
+  --flowdoc-chrome-border-16: color-mix(
+    in srgb,
+    var(--color-text-muted, #525252) 42%,
+    var(--color-border, #e5e5e5) 35%
+  );
+  --flowdoc-chrome-quote-bg: color-mix(
+    in srgb,
+    var(--color-bg-muted, #f3f4f6) 92%,
+    var(--color-text, #111) 4%
+  );
+  --flowdoc-chrome-code-bg: color-mix(in srgb, var(--color-text-muted, #525252) 18%, transparent);
+}
+
+.cowriter-doc-pane .toolbar {
+  background: color-mix(in srgb, var(--color-bg, #ffffff) 94%, transparent);
+  box-shadow:
+    color-mix(in srgb, var(--color-text) 6%, transparent) 0 0 0 1px,
+    color-mix(in srgb, var(--color-text) 10%, transparent) 0 3px 8px,
+    color-mix(in srgb, var(--color-text) 16%, transparent) 0 9px 24px;
+}
+
+.cowriter-doc-pane .plus-menu,
+.cowriter-doc-pane .plus-menu-submenu {
+  background: var(--color-bg, #ffffff);
+  box-shadow:
+    color-mix(in srgb, var(--color-text) 5%, transparent) 0 0 0 1px,
+    color-mix(in srgb, var(--color-text) 8%, transparent) 0 3px 6px,
+    color-mix(in srgb, var(--color-text) 14%, transparent) 0 9px 24px;
 }
 
 /* 多 tab 悬浮顶栏：增大正文顶总留白；单文档仅目录钮时不加大（与 Desktop 一致） */
@@ -392,6 +453,74 @@ html[data-theme='dark'] .cowriter-doc-tabs-scroll {
 
 html[data-theme='dark'] .cowriter-doc-tabs-scroll:not(:has(.cowriter-doc-tab-segment)) {
   background: transparent;
+}
+
+/* 文档区右键：字号（默认更小；选项写入 localStorage） */
+.cowriter-doc-text-preset-menu {
+  position: fixed;
+  z-index: 25;
+  min-width: 200px;
+  max-width: min(280px, calc(100vw - 16px));
+  padding: 6px 0;
+  margin: 0;
+  box-sizing: border-box;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--color-border, #e5e5e5) 80%, transparent);
+  background: var(--color-bg, #ffffff);
+  color: var(--color-text, #111827);
+  box-shadow:
+    rgba(15, 15, 15, 0.08) 0px 0px 0px 1px,
+    rgba(15, 15, 15, 0.12) 0px 4px 16px;
+}
+
+.cowriter-doc-text-preset-menu-heading {
+  padding: 6px 12px 4px;
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: color-mix(in srgb, var(--color-text, #111827) 55%, transparent);
+  pointer-events: none;
+}
+
+.cowriter-doc-text-preset-menu-item {
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+  margin: 0;
+  padding: 8px 12px;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font-size: 13px;
+  line-height: 1.35;
+  text-align: left;
+  cursor: pointer;
+}
+
+.cowriter-doc-text-preset-menu-item:hover {
+  background: var(--color-bg-muted, #f3f4f6);
+}
+
+.cowriter-doc-text-preset-menu-item--active {
+  font-weight: 600;
+  background: color-mix(in srgb, var(--color-bg-muted, #f3f4f6) 70%, var(--color-border, #e5e5e5));
+}
+
+html[data-theme='dark'] .cowriter-doc-text-preset-menu {
+  background: color-mix(in srgb, var(--color-bg) 96%, var(--color-border));
+  border-color: color-mix(in srgb, var(--color-border) 72%, transparent);
+  box-shadow:
+    rgba(0, 0, 0, 0.35) 0px 0px 0px 1px,
+    rgba(0, 0, 0, 0.45) 0px 8px 24px;
+}
+
+html[data-theme='dark'] .cowriter-doc-text-preset-menu-item:hover {
+  background: color-mix(in srgb, var(--color-bg) 88%, var(--color-border));
+}
+
+html[data-theme='dark'] .cowriter-doc-text-preset-menu-item--active {
+  background: color-mix(in srgb, var(--color-bg) 78%, var(--color-border));
 }
 
 .cowriter-doc-close-slot {
