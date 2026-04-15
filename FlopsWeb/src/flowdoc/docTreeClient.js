@@ -133,6 +133,7 @@ export function createDocTreeClient({ getAuthHeaders, baseUrl = '/api/tree', get
     createFolder: (name, parentId) => createItem(name, 'folder', parentId),
     createTranscription: (name, parentId) => createItem(name, 'transcription', parentId),
     createWebPage: (name, parentId) => createItem(name, 'webpage', parentId),
+    createPaper: (name, parentId) => createItem(name, 'paper', parentId),
     updateItem,
     updateDocTitle: (docId, title) => updateItem(docId, { name: title }),
     deleteItem,
