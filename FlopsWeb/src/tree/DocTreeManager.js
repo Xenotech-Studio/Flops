@@ -53,6 +53,10 @@ export class DocTreeManager {
     return this._client.createWebPage(name, parentId)
   }
 
+  async createPaper(name, parentId = null) {
+    return this._client.createPaper(name, parentId)
+  }
+
   async updateItem(itemId, updates) {
     return this._client.updateItem(itemId, updates)
   }
