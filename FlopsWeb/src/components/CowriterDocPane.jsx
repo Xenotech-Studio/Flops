@@ -7,6 +7,7 @@ import { DocTreeManager } from '../tree/DocTreeManager.js';
 import { formatFlowDocCardHeaderTitle, useFlowDocItemTitle } from '../flops-chat-ui';
 import CowriterFlowDocTreeSidebar from './CowriterFlowDocTreeSidebar.jsx';
 import FlowDocToast from './FlowDocToast.jsx';
+import { normalizeCowriterChromeTextPreset } from '../utils/cowriterEditorChromePreset.js';
 
 const FLOWDOC_ORIGIN =
   typeof import.meta !== 'undefined' && import.meta.env?.VITE_FLOWDOC_WEB_ORIGIN
@@ -39,6 +40,18 @@ function flowdocHttpApiRoot(serverBaseUrl) {
   const s = String(serverBaseUrl || '').trim().replace(/\/$/, '');
   if (s) return `${s}/api/flowdoc`;
   return '/api/flowdoc';
+}
+
+const TEXT_PRESET_MENU_EST_W = 240;
+const TEXT_PRESET_MENU_EST_H = 148;
+
+function clampCowriterTextPresetMenuPos(clientX, clientY) {
+  const pad = 8;
+  const w = typeof window !== 'undefined' ? window.innerWidth : 800;
+  const h = typeof window !== 'undefined' ? window.innerHeight : 600;
+  const x = Math.min(Math.max(pad, clientX), w - TEXT_PRESET_MENU_EST_W - pad);
+  const y = Math.min(Math.max(pad, clientY), h - TEXT_PRESET_MENU_EST_H - pad);
+  return { x, y };
 }
 
 /** Mac：Command+点击；Windows/Linux：Ctrl+点击。Shift+点击亦保留目录（避免 Mac 上 Ctrl+左键触发系统菜单） */
@@ -105,6 +118,7 @@ function CowriterSingleDocSession({
   hidden,
   focusAnchorRequest,
   onFocusAnchorHandled,
+  chromeTextPreset,
 }) {
   const id = typeof docId === 'string' ? docId.trim() : '';
 
@@ -221,6 +235,7 @@ function CowriterSingleDocSession({
               focusAnchorRequest={focusAnchorRequest}
               onFocusAnchorHandled={onFocusAnchorHandled}
               editorPaneHidden={hidden}
+              chromeTextPreset={chromeTextPreset}
             />
           </div>
         ) : null}
@@ -257,6 +272,8 @@ export default function CowriterDocPane({
   onClosePane,
   focusAnchorRequest,
   onFocusAnchorHandled,
+  chromeTextPreset,
+  onChromeTextPresetChange,
 }) {
   const ids = useMemo(() => (Array.isArray(openDocIds) ? openDocIds : []), [openDocIds]);
   const tabsScrollRef = useRef(null);
@@ -264,6 +281,35 @@ export default function CowriterDocPane({
   const [treeSidebarOpen, setTreeSidebarOpen] = useState(false);
   const [tabsScrollOverflowing, setTabsScrollOverflowing] = useState(false);
   const [flowdocToast, setFlowdocToast] = useState({ isOpen: false, message: '', type: 'info' });
+  const [textPresetMenuPos, setTextPresetMenuPos] = useState(null);
+  const textPresetMenuRef = useRef(null);
+
+  useEffect(() => {
+    if (!textPresetMenuPos) return undefined;
+    const onEsc = (ev) => {
+      if (ev.key === 'Escape') setTextPresetMenuPos(null);
+    };
+    const onPointerDown = (ev) => {
+      if (textPresetMenuRef.current?.contains(ev.target)) return;
+      setTextPresetMenuPos(null);
+    };
+    const t = window.setTimeout(() => {
+      document.addEventListener('pointerdown', onPointerDown, true);
+    }, 0);
+    window.addEventListener('keydown', onEsc);
+    return () => {
+      window.clearTimeout(t);
+      document.removeEventListener('pointerdown', onPointerDown, true);
+      window.removeEventListener('keydown', onEsc);
+    };
+  }, [textPresetMenuPos]);
+
+  const handleDocStackContextMenu = useCallback((e) => {
+    if (e.target.closest('.cowriter-doc-pane-footer')) return;
+    e.preventDefault();
+    const { x, y } = clampCowriterTextPresetMenuPos(e.clientX, e.clientY);
+    setTextPresetMenuPos({ x, y });
+  }, []);
 
   useEffect(() => {
     const handleFlowdocToast = (event) => {
@@ -431,7 +477,7 @@ export default function CowriterDocPane({
           </button>
         </div>
       </div>
-      <div className="cowriter-doc-pane-stack">
+      <div className="cowriter-doc-pane-stack" onContextMenu={handleDocStackContextMenu}>
         {ids.map((docId) => (
           <CowriterSingleDocSession
             key={docId}
@@ -445,6 +491,7 @@ export default function CowriterDocPane({
               focusAnchorRequest && focusAnchorRequest.docId === docId ? focusAnchorRequest : null
             }
             onFocusAnchorHandled={onFocusAnchorHandled}
+            chromeTextPreset={chromeTextPreset}
           />
         ))}
       </div>
@@ -454,6 +501,41 @@ export default function CowriterDocPane({
         type={flowdocToast.type}
         onClose={dismissFlowdocToast}
       />
+      {textPresetMenuPos ? (
+        <div
+          ref={textPresetMenuRef}
+          className="cowriter-doc-text-preset-menu"
+          role="menu"
+          aria-label="文档字号"
+          style={{ left: textPresetMenuPos.x, top: textPresetMenuPos.y }}
+          onPointerDown={(ev) => ev.stopPropagation()}
+        >
+          <div className="cowriter-doc-text-preset-menu-heading">文档字号</div>
+          {[
+            { value: 'small', label: '更小' },
+            { value: 'compact', label: '紧凑' },
+            { value: 'default', label: '标准（与 FlowDoc 一致）' },
+          ].map(({ value, label }) => (
+            <button
+              key={value}
+              type="button"
+              role="menuitemradio"
+              aria-checked={chromeTextPreset === value}
+              className={
+                chromeTextPreset === value
+                  ? 'cowriter-doc-text-preset-menu-item cowriter-doc-text-preset-menu-item--active'
+                  : 'cowriter-doc-text-preset-menu-item'
+              }
+              onClick={() => {
+                onChromeTextPresetChange?.(normalizeCowriterChromeTextPreset(value));
+                setTextPresetMenuPos(null);
+              }}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      ) : null}
     </aside>
   );
 }
