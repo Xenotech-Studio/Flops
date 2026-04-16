@@ -1,5 +1,7 @@
 .downloads-page {
-  min-height: 100vh;
+  min-height: 100%;
+  max-height: 100%;
+  overflow-y: auto;
   background:
     radial-gradient(1100px 500px at 18% 10%, rgba(65, 175, 255, 0.18), transparent 55%),
     radial-gradient(900px 420px at 84% 16%, rgba(255, 92, 170, 0.14), transparent 60%),

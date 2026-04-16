@@ -1,6 +1,10 @@
 .chat-container {
   display: flex;
-  height: 100vh;
+  height: 100%;
+  max-height: 100%;
+  min-height: 0;
+  /* 防止 Cowriter + Paper 等子树溢出撑高 document/body 触发整站滚动 */
+  overflow: hidden;
   background: var(--color-bg);
 }
 
@@ -68,6 +72,7 @@
 .chat-main {
   flex: 1;
   min-width: 0;
+  min-height: 0;
   display: flex;
   flex-direction: column;
   background: var(--color-bg);
@@ -138,6 +143,10 @@
   --cowriter-rich-editor-top-gap: 22px;
   /* margin-top + padding-top 目标总和（与 .cowriter-rich-editor-wrap 一致）；有 tab 时在 .cowriter-doc-pane:has(.cowriter-doc-tabs) 加大 */
   --cowriter-rich-editor-content-inset-top: 64px;
+  /* 双列行高不超过视口剩余高度，避免 Paper 列 min-content 撑开整页 */
+  min-height: 0;
+  overflow-x: visible;
+  overflow-y: hidden;
 }
 
 .chat-body--cowriter .chat-body-main::before {
@@ -1068,6 +1077,24 @@ html[data-theme="dark"] .cowriter-doc-pane-close:hover {
   flex-direction: column;
   flex: 1;
   min-height: 0;
+}
+
+/* Paper（PDF/HTML）：与富文本区同高，子 .paper-editor-wrapper 填满 */
+.cowriter-doc-pane-body--paper {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.cowriter-doc-pane-body--paper .paper-editor-wrapper {
+  /* 覆盖子模块内 height:100%，在嵌套 flex 中用 flex-basis 收缩更稳 */
+  flex: 1 1 0;
+  min-height: 0;
+  height: auto;
+  max-height: none;
 }
 
 /* 正文区顶/底：仅均匀渐变（无纯色带），高度与聊天 composer 上沿渐变一致 */

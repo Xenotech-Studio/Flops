@@ -14,7 +14,7 @@ import logging
 import re
 import inspect
 import itertools
-from urllib.parse import unquote
+from urllib.parse import unquote, urlencode
 
 from terminal_output_normalize import normalize_tool_result_terminal_fields
 
@@ -114,6 +114,14 @@ from tools.conversation_redis_store import (
 )
 from tools.cowriter_layout import apply_cowriter_layout_after_flowdoc_tool
 from tools.flowdoc.client import get_item as flowdoc_client_get_item
+from tools.flowdoc.paper_tools import (
+    TOOL_DOC_PAPER_BAKE_HTML,
+    TOOL_DOC_PAPER_GET_SECTIONS,
+    TOOL_DOC_PAPER_READ,
+    doc_paper_bake_html_handler,
+    doc_paper_get_sections_handler,
+    doc_paper_read_handler,
+)
 from tools.flowdoc.tools import (
     TOOL_DELETE_DOC,
     TOOL_EDIT_DOC_AS_MD,
@@ -754,6 +762,19 @@ def init_tool_registry():
     register_tool("/tools/flowdoc", "write_doc_as_md", TOOL_WRITE_DOC_AS_MD, write_doc_as_md_handler)
     register_tool("/tools/flowdoc", "edit_doc_as_md", TOOL_EDIT_DOC_AS_MD, edit_doc_as_md_handler)
     register_tool("/tools/flowdoc", "patch_doc_as_md", TOOL_PATCH_DOC_AS_MD, patch_doc_as_md_handler)
+    register_tool(
+        "/tools/flowdoc",
+        "doc_paper_get_sections",
+        TOOL_DOC_PAPER_GET_SECTIONS,
+        doc_paper_get_sections_handler,
+    )
+    register_tool("/tools/flowdoc", "doc_paper_read", TOOL_DOC_PAPER_READ, doc_paper_read_handler)
+    register_tool(
+        "/tools/flowdoc",
+        "doc_paper_bake_html",
+        TOOL_DOC_PAPER_BAKE_HTML,
+        doc_paper_bake_html_handler,
+    )
 
     # 临时流式测试工具（需打开「开发/测试工具包」/tools/dev）
     register_tool(
@@ -2094,6 +2115,73 @@ async def execute_tool(
                         )
                         if isinstance(result, dict) and result.get("success"):
                             _flowdoc_clear_read_ok(user_id, conversation_id, doc_id)
+            elif function_name == "doc_paper_get_sections":
+                base_url, auth_header = _get_flowdoc_config(
+                    user_id, conversation_id, flops_authorization=flops_authorization
+                )
+                if not base_url:
+                    result = {"success": False, "error": "未配置 FLOWDOC_API_BASE_URL"}
+                elif not auth_header:
+                    result = {"success": False, "error": "未配置 FlowDoc 认证"}
+                else:
+                    doc_id = (arguments.get("doc_id") if isinstance(arguments, dict) else None) or ""
+                    result = await doc_paper_get_sections_handler(
+                        doc_id, base_url=base_url, auth_header=auth_header
+                    )
+            elif function_name == "doc_paper_read":
+                base_url, auth_header = _get_flowdoc_config(
+                    user_id, conversation_id, flops_authorization=flops_authorization
+                )
+                if not base_url:
+                    result = {"success": False, "error": "未配置 FLOWDOC_API_BASE_URL"}
+                elif not auth_header:
+                    result = {"success": False, "error": "未配置 FlowDoc 认证"}
+                else:
+                    args = arguments if isinstance(arguments, dict) else {}
+                    doc_id = (args.get("doc_id") or "") or ""
+                    mc = args.get("max_chars", 24000)
+                    try:
+                        mc_i = int(mc)
+                    except (TypeError, ValueError):
+                        mc_i = 24000
+                    outp = (args.get("output") or "text") or "text"
+                    sp = args.get("section_path")
+                    if not isinstance(sp, list):
+                        sp = None
+                    oi = args.get("outline_index")
+                    if oi is not None:
+                        try:
+                            oi = int(oi)
+                        except (TypeError, ValueError):
+                            oi = None
+                    result = await doc_paper_read_handler(
+                        doc_id,
+                        base_url=base_url,
+                        auth_header=auth_header,
+                        section_id=(args.get("section_id") or None),
+                        outline_index=oi,
+                        section_path=sp,
+                        max_chars=mc_i,
+                        output=str(outp).strip().lower(),
+                    )
+            elif function_name == "doc_paper_bake_html":
+                base_url, auth_header = _get_flowdoc_config(
+                    user_id, conversation_id, flops_authorization=flops_authorization
+                )
+                if not base_url:
+                    result = {"success": False, "error": "未配置 FLOWDOC_API_BASE_URL"}
+                elif not auth_header:
+                    result = {"success": False, "error": "未配置 FlowDoc 认证"}
+                else:
+                    args = arguments if isinstance(arguments, dict) else {}
+                    doc_id = (args.get("doc_id") or "") or ""
+                    fr = args.get("force_refresh")
+                    result = await doc_paper_bake_html_handler(
+                        doc_id,
+                        base_url=base_url,
+                        auth_header=auth_header,
+                        force_refresh=bool(fr),
+                    )
             elif function_name == "typer_test":
                 msg = (arguments.get("message") if isinstance(arguments, dict) else None) or ""
                 delay = float(arguments.get("delay_per_char", 0.05)) if isinstance(arguments, dict) else 0.05
@@ -3118,6 +3206,9 @@ TOOLS_TESTABLE = frozenset({
     "write_doc_as_md",
     "edit_doc_as_md",
     "patch_doc_as_md",
+    "doc_paper_get_sections",
+    "doc_paper_read",
+    "doc_paper_bake_html",
     "get_tasks", "list_flowtask_projects", "show_task_tree_in_project",
 })
 
@@ -3258,6 +3349,9 @@ async def test_tool(
         "write_doc_as_md",
         "edit_doc_as_md",
         "patch_doc_as_md",
+        "doc_paper_get_sections",
+        "doc_paper_read",
+        "doc_paper_bake_html",
     ):
         if domain_path != "/tools/flowdoc":
             raise HTTPException(
@@ -3743,6 +3837,51 @@ async def flowdoc_tree_api_proxy(
         return Response(content=r.content, status_code=r.status_code, media_type=media)
     except Exception as e:
         logger.exception("flowdoc tree proxy error: %s", e)
+        raise HTTPException(status_code=502, detail=str(e))
+
+
+@app.api_route("/api/paper/{paper_subpath:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH"])
+async def flowdoc_paper_api_proxy(
+    paper_subpath: str,
+    request: Request,
+    user_id: str = Depends(get_current_user_id),
+    conversation_id: Optional[str] = Query(None),
+):
+    """
+    将 flowdoc-server 的论文 HTML/PDF 辅助 API（/api/paper/...）经 Flops 转发。
+    与 FlowDoc 网页同源，Cowriter 内 PaperEditor 使用相对路径 /api/paper/* 时需此代理。
+    """
+    sub = str(paper_subpath or "").strip().lstrip("/")
+    if not sub or ".." in sub.split("/"):
+        raise HTTPException(status_code=400, detail="invalid paper path")
+    cid = (conversation_id or "").strip()
+    flops_auth = (request.headers.get("Authorization") or "").strip()
+    base_url, auth_header = _get_flowdoc_config(
+        user_id, cid, flops_authorization=flops_auth or None
+    )
+    if not base_url:
+        raise HTTPException(status_code=502, detail="FLOWDOC_API_BASE_URL not configured")
+    if not auth_header:
+        raise HTTPException(status_code=401, detail="missing FlowDoc auth")
+    qp = [(k, v) for k, v in request.query_params.multi_items() if k != "conversation_id"]
+    qs = urlencode(qp) if qp else ""
+    upstream = f"{base_url.rstrip('/')}/api/paper/{sub}" + (f"?{qs}" if qs else "")
+    headers: Dict[str, str] = {"Authorization": auth_header}
+    body: Optional[bytes] = None
+    if request.method in ("POST", "PUT", "PATCH"):
+        body = await request.body()
+        ct = (request.headers.get("content-type") or "").strip()
+        if ct:
+            headers["Content-Type"] = ct
+    # 抓取/重处理 arXiv HTML 可能较慢，长于文档树代理
+    timeout = 300.0 if ("fetch-arxiv" in sub or "reprocess-arxiv" in sub) else 90.0
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            r = await client.request(request.method, upstream, headers=headers, content=body)
+        media = (r.headers.get("content-type") or "").strip() or "application/json; charset=utf-8"
+        return Response(content=r.content, status_code=r.status_code, media_type=media)
+    except Exception as e:
+        logger.exception("flowdoc paper proxy error: %s", e)
         raise HTTPException(status_code=502, detail=str(e))
 
 
