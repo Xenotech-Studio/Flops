@@ -1,11 +1,4 @@
-/* 全局由 index.css 提供（字体、背景、色板）；此处仅保留与 App 根相关的必要样式 */
+/* 全局由 index.css 提供（字体、背景、色板、#root 视口链） */
 * {
   box-sizing: border-box;
-}
-
-#root {
-  width: 100%;
-  height: 100vh;
-  margin: 0;
-  padding: 0;
 }

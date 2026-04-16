@@ -18,6 +18,7 @@ logger = logging.getLogger(__name__)
 _DOC_TYPE_CN = {
     "folder": "文件夹",
     "document": "文档",
+    "paper": "论文",
     "transcription": "转写",
     "webpage": "网页",
 }
@@ -195,7 +196,7 @@ TOOL_GET_DOC_TREE = {
     "type": "function",
     "function": {
         "name": "get_doc_tree",
-        "description": "获取当前用户在 FlowDoc 中的文档树，返回**类似 Linux tree 的文本**（与 Planning 包任务树风格一致：├── / └── / │），便于浏览层级。每行含节点类型（文件夹/文档/转写/网页）、名称、**完整节点 id**（FlowDoc 一般为 12 位十六进制，可直接用于 read_doc、delete_doc、move_doc、parent_id 等）、以及文档「空」标记与最近更新时间等摘要。**不再返回整棵树的原始 JSON**。",
+        "description": "获取当前用户在 FlowDoc 中的文档树，返回**类似 Linux tree 的文本**（与 Planning 包任务树风格一致：├── / └── / │），便于浏览层级。每行含节点类型（文件夹/文档/论文/转写/网页）、名称、**完整节点 id**（FlowDoc 一般为 12 位十六进制；**论文 paper** 用 doc_paper_get_sections / doc_paper_read / doc_paper_bake_html，其余类型 read_doc 等）、以及文档「空」标记与最近更新时间等摘要。**不再返回整棵树的原始 JSON**。",
         "parameters": {
             "type": "object",
             "properties": {

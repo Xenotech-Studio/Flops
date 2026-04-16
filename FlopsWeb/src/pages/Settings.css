@@ -4,8 +4,7 @@ body:has(.settings-page) {
 }
 
 .settings-page {
-  height: 100vh;
-  height: 100dvh;
+  height: 100%;
   max-height: 100dvh;
   min-height: 0;
   box-sizing: border-box;

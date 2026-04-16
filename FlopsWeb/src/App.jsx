@@ -19,7 +19,7 @@ function ProtectedRoute({ children }) {
   const { user, loading } = useAuthContext();
 
   if (loading) {
-    return <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', height: '100vh' }}>加载中...</div>;
+    return <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', height: '100%' }}>加载中...</div>;
   }
 
   if (!user) {
@@ -34,7 +34,7 @@ function PublicRoute({ children }) {
   const { user, loading } = useAuthContext();
 
   if (loading) {
-    return <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', height: '100vh' }}>加载中...</div>;
+    return <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', height: '100%' }}>加载中...</div>;
   }
 
   if (user) {
@@ -49,7 +49,7 @@ function AdminRoute({ children }) {
   const { user, loading } = useAuthContext();
 
   if (loading) {
-    return <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', height: '100vh' }}>加载中...</div>;
+    return <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', height: '100%' }}>加载中...</div>;
   }
 
   if (!user) {

@@ -23,11 +23,12 @@ function FlowDocTreeRows({ tree, parentId, depth, expanded, toggle, activeDocId,
     <>
       {children.map((node) => {
         const isFolder = node.type === "folder";
-        const isDoc = node.type === "document";
+        const isOpenableDoc =
+          node.type === "document" || node.type === "paper";
         const open = expanded.has(node.id);
         const hasKids = isFolder && tree.some((n) => n.parentId == node.id);
         const label = itemLabel(node);
-        const active = isDoc && node.id === activeDocId;
+        const active = isOpenableDoc && node.id === activeDocId;
 
         return (
           <React.Fragment key={node.id}>
@@ -57,7 +58,7 @@ function FlowDocTreeRows({ tree, parentId, depth, expanded, toggle, activeDocId,
                   <FileText size={14} strokeWidth={2} />
                 </span>
               )}
-              {isDoc ? (
+              {isOpenableDoc ? (
                 <button
                   type="button"
                   className="cowriter-flowdoc-tree-label-btn"

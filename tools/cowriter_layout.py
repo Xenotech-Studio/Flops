@@ -12,6 +12,9 @@ FLOWDOC_COWRITER_TOOLS = frozenset(
         "write_doc_as_md",
         "edit_doc_as_md",
         "patch_doc_as_md",
+        "doc_paper_get_sections",
+        "doc_paper_read",
+        "doc_paper_bake_html",
     }
 )
 
