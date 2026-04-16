@@ -21,7 +21,13 @@ export function rawUserMessageIsMetaOnly(msg) {
 export function serverMessageToLocal(msg, inheritedMetadata) {
   if (!msg || typeof msg.role !== 'string') return null;
   const role = msg.role;
-  const content = typeof msg.content === 'string' ? msg.content : '';
+  const rawContent = msg.content;
+  const content =
+    typeof rawContent === 'string'
+      ? rawContent
+      : Array.isArray(rawContent)
+        ? rawContent
+        : '';
   if (role === 'system') return null;
   if (role === 'user') {
     if (rawUserMessageIsMetaOnly(msg)) return null;
@@ -29,7 +35,8 @@ export function serverMessageToLocal(msg, inheritedMetadata) {
     return { role: 'user', content, metadata };
   }
   if (role === 'assistant') {
-    return { role: 'assistant', content, blocks: [{ type: 'text', content }] };
+    const text = typeof rawContent === 'string' ? rawContent : '';
+    return { role: 'assistant', content: text, blocks: [{ type: 'text', content: text }] };
   }
   return null;
 }
