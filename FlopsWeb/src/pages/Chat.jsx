@@ -246,7 +246,10 @@ export default function Chat({ routeConversationId }) {
   const composerTextareaRef = useRef(null);
   const messagesScrollBeforeComposerLayoutRef = useRef(null);
   const composerStacked = useComposerStackedLayout(input, composerTextareaRef);
-  /** 待发送附件（与 FlopsDesktop 一致，发送时经 /api/file_to_url 上传后并入 message） */
+  /**
+   * 待发送图片：选择后立即上传 COS，预发送区显示本地缩略图；发送时 message 为多模态数组（image_url 为 COS URL）。
+   * 项：{ id, file, name, previewUrl, cosUrl, status, error? }
+   */
   const [pendingAttachments, setPendingAttachments] = useState([]);
 
   /**
@@ -1600,20 +1603,6 @@ export default function Chat({ routeConversationId }) {
     window.dispatchEvent(new Event('conversation-updated'));
   }, [loading, streaming, currentAssistantBlocks, postCancelConversation]);
 
-  const handlePickAttachments = useCallback(() => {
-    attachmentInputRef.current?.click();
-  }, []);
-
-  const handleAttachmentSelected = useCallback((event) => {
-    const files = Array.from(event.target.files || []);
-    if (files.length) setPendingAttachments((prev) => [...prev, ...files]);
-    event.target.value = '';
-  }, []);
-
-  const handleRemoveAttachment = useCallback((indexToRemove) => {
-    setPendingAttachments((prev) => prev.filter((_, i) => i !== indexToRemove));
-  }, []);
-
   /** @param {File[]} files */
   const uploadFilesForChat = useCallback(
     async (files) => {
@@ -1643,27 +1632,99 @@ export default function Chat({ routeConversationId }) {
     [getAuthHeaders],
   );
 
+  const handlePickAttachments = useCallback(() => {
+    attachmentInputRef.current?.click();
+  }, []);
+
+  const handleAttachmentSelected = useCallback(
+    (event) => {
+      const files = Array.from(event.target.files || []).filter((f) =>
+        String(f.type || '').startsWith('image/'),
+      );
+      event.target.value = '';
+      if (!files.length) return;
+      for (const file of files) {
+        const id = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+        const previewUrl = URL.createObjectURL(file);
+        setPendingAttachments((prev) => [
+          ...prev,
+          {
+            id,
+            file,
+            name: file.name,
+            previewUrl,
+            cosUrl: null,
+            status: 'uploading',
+            error: null,
+          },
+        ]);
+        void (async () => {
+          try {
+            const [uploaded] = await uploadFilesForChat([file]);
+            setPendingAttachments((prev) =>
+              prev.map((x) =>
+                x.id === id ? { ...x, status: 'ready', cosUrl: uploaded.url } : x,
+              ),
+            );
+          } catch (err) {
+            setPendingAttachments((prev) =>
+              prev.map((x) =>
+                x.id === id
+                  ? { ...x, status: 'error', error: err?.message || '上传失败' }
+                  : x,
+              ),
+            );
+          }
+        })();
+      }
+    },
+    [uploadFilesForChat],
+  );
+
+  const handleRemoveAttachment = useCallback((indexToRemove) => {
+    setPendingAttachments((prev) => {
+      const item = prev[indexToRemove];
+      if (item?.previewUrl) URL.revokeObjectURL(item.previewUrl);
+      return prev.filter((_, i) => i !== indexToRemove);
+    });
+  }, []);
+
   const sendMessage = async () => {
     const textPart = input.trim();
     const filesSnapshot = [...pendingAttachments];
-    if ((!textPart && filesSnapshot.length === 0) || loading || streaming) return;
+    const readyUrls = filesSnapshot
+      .filter((a) => a.status === 'ready' && a.cosUrl)
+      .map((a) => a.cosUrl);
+    const hasReadyImages = readyUrls.length > 0;
+
+    if ((!textPart && !hasReadyImages) || loading || streaming) return;
+    if (filesSnapshot.some((a) => a.status === 'uploading')) {
+      alert('图片仍在上传，请稍候再发送');
+      return;
+    }
+    if (filesSnapshot.some((a) => a.status === 'error')) {
+      alert('有图片上传失败，请移除后再发送');
+      return;
+    }
+    if (filesSnapshot.length > 0 && !hasReadyImages) {
+      alert('请等待图片上传完成');
+      return;
+    }
 
     setLoading(true);
     setCurrentAssistantBlocks([]);
     setThinkingStatus('');
 
-    let userMessage = textPart;
-    try {
-      if (filesSnapshot.length > 0) {
-        const uploaded = await uploadFilesForChat(filesSnapshot);
-        const lines = uploaded.map((x) => `- ${x.name}: ${x.url}`).join('\n');
-        userMessage = (userMessage || '请结合下列附件回复。') + `\n\n[附件]\n${lines}`;
+    let userMessage;
+    if (hasReadyImages) {
+      const parts = [];
+      parts.push({ type: 'text', text: textPart || '请结合图片回复。' });
+      for (const u of readyUrls) {
+        parts.push({ type: 'image_url', image_url: { url: u } });
       }
-    } catch (err) {
-      console.error('附件上传失败:', err);
-      setLoading(false);
-      alert(err?.message || '附件上传失败');
-      return;
+      userMessage = parts;
+    } else {
+      userMessage = textPart;
     }
 
     let currentConversationId = conversationId;
@@ -1693,6 +1754,10 @@ export default function Chat({ routeConversationId }) {
         setLoading(false);
         return;
       }
+    }
+
+    for (const a of filesSnapshot) {
+      if (a.previewUrl) URL.revokeObjectURL(a.previewUrl);
     }
 
     setInput('');
@@ -2088,7 +2153,16 @@ export default function Chat({ routeConversationId }) {
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
       if (loading || streaming) return;
-      if (!input.trim() && pendingAttachments.length === 0) return;
+      const canSendImages = pendingAttachments.some((a) => a.status === 'ready' && a.cosUrl);
+      if (
+        !input.trim() &&
+        !canSendImages &&
+        pendingAttachments.length === 0
+      ) {
+        return;
+      }
+      if (pendingAttachments.some((a) => a.status === 'uploading')) return;
+      if (pendingAttachments.some((a) => a.status === 'error')) return;
       sendMessage();
     }
   };
@@ -2726,14 +2800,36 @@ export default function Chat({ routeConversationId }) {
                     <div className="chat-input-container">
                       {pendingAttachments.length > 0 ? (
                         <div className="attachment-row">
-                          {pendingAttachments.map((file, index) => (
-                            <span key={`${file.name}-${index}`} className="attachment-chip">
-                              {file.name}
+                          {pendingAttachments.map((att, index) => (
+                            <span
+                              key={att.id}
+                              className={`attachment-chip attachment-chip-image${
+                                att.status === 'error' ? ' attachment-chip--error' : ''
+                              }`}
+                            >
+                              <span className="attachment-thumb-wrap">
+                                <img
+                                  src={att.previewUrl}
+                                  alt=""
+                                  className="attachment-thumb"
+                                />
+                                {att.status === 'uploading' ? (
+                                  <span className="attachment-thumb-badge">上传中</span>
+                                ) : null}
+                                {att.status === 'error' ? (
+                                  <span className="attachment-thumb-badge attachment-thumb-badge--err">
+                                    失败
+                                  </span>
+                                ) : null}
+                              </span>
+                              <span className="attachment-chip-filename" title={att.name}>
+                                {att.name}
+                              </span>
                               <button
                                 type="button"
                                 onClick={() => handleRemoveAttachment(index)}
                                 className="attachment-chip-remove"
-                                aria-label={`移除 ${file.name}`}
+                                aria-label={`移除 ${att.name}`}
                                 disabled={conversationFetchLoading}
                               >
                                 ×
@@ -2746,6 +2842,7 @@ export default function Chat({ routeConversationId }) {
                         <input
                           ref={attachmentInputRef}
                           type="file"
+                          accept="image/png,image/jpeg,image/jpg,image/gif,image/webp"
                           multiple
                           className="hidden-file-input"
                           onChange={handleAttachmentSelected}
@@ -2781,7 +2878,11 @@ export default function Chat({ routeConversationId }) {
                           disabled={
                             loading || streaming
                               ? false
-                              : ((!input.trim() && pendingAttachments.length === 0) || conversationFetchLoading)
+                              : conversationFetchLoading ||
+                                pendingAttachments.some((a) => a.status === 'uploading') ||
+                                pendingAttachments.some((a) => a.status === 'error') ||
+                                (!input.trim() &&
+                                  !pendingAttachments.some((a) => a.status === 'ready' && a.cosUrl))
                           }
                           aria-label={loading || streaming ? '停止' : '发送'}
                         >

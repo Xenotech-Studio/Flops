@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
-import { Check, X, Trash2, Download, FileText, Copy } from 'lucide-react';
+import { Check, X, Trash2, Download, FileText, Copy, Image, ScanText } from 'lucide-react';
 import { useAuthContext, EditProfileModal } from '../userSystem/app/index.js';
 import AccountMenu from '../components/AccountMenu';
 import { ADMIN_USER_IDS } from '../constants.js';
@@ -43,6 +43,263 @@ function buildRnCliDownloadCurlCommand(apiBase, filename) {
   const safeName = fn.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
   return `curl -fSL '${b}/api/resource-node-cli/download/${enc}' -o "${safeName}"`;
 }
+
+/** 能力图标：深色=后端记录具备；浅色=未具备或未测（同列内左读图、右图中认读） */
+function VisionCapabilityIcon({ supported, Icon, label }) {
+  return (
+    <span
+      className={`admin-vision-cap-icon-wrap${supported ? ' admin-vision-cap-icon-wrap--on' : ' admin-vision-cap-icon-wrap--off'}`}
+      title={`${label}${supported ? '：后端记录为具备' : '：未具备或未测'}`}
+      aria-label={label}
+    >
+      <Icon className="admin-vision-cap-icon" strokeWidth={supported ? 2.25 : 1.65} aria-hidden />
+    </span>
+  );
+}
+
+/** 用于摘要行配色：合格绿、失败/错误红、其余灰 */
+function visionTestOutcomeSummaryTone(st) {
+  if (!st) return 'muted';
+  if (st.status === 'loading') return 'loading';
+  if (st.status === 'error' || st.data?.ok === false) return 'fail';
+  const d = st.data || {};
+  if (d.pass === true) return 'pass';
+  if (d.pass === false) return 'fail';
+  if (d.judge_error) return 'fail';
+  return 'muted';
+}
+
+function visionTestSummaryToneClass(tone) {
+  if (tone === 'pass') return 'admin-vision-test-sum-pass';
+  if (tone === 'fail') return 'admin-vision-test-sum-fail';
+  return 'admin-vision-test-sum-muted';
+}
+
+function VisionTestOutcomeSummaryColored({ st }) {
+  const tone = visionTestOutcomeSummaryTone(st);
+  const cls = visionTestSummaryToneClass(tone);
+  return <span className={cls}>{visionTestOutcomeSummaryLine(st)}</span>;
+}
+
+function visionTestOutcomeSummaryLine(st) {
+  if (!st) return '—';
+  if (st.status === 'loading') return '运行中…';
+  if (st.status === 'error') {
+    const m = String(st.message || '').trim();
+    return m.length > 72 ? `错误：${m.slice(0, 70)}…` : `错误：${m || '请求失败'}`;
+  }
+  if (st.data?.ok === false) {
+    const e = String(st.data?.error || '未知').trim();
+    return e.length > 64 ? `失败：${e.slice(0, 62)}…` : `失败：${e}`;
+  }
+  const d = st.data || {};
+  if (d.pass === true) {
+    return '合格';
+  }
+  if (d.pass === false) {
+    const r = d.judge?.reason ? String(d.judge.reason).trim() : '';
+    const tail = r ? ` · ${r.length > 36 ? `${r.slice(0, 34)}…` : r}` : '';
+    return `不合格${tail}`;
+  }
+  if (d.judge_error) {
+    const j = String(d.judge_error).trim();
+    return j.length > 56 ? `评委异常：${j.slice(0, 54)}…` : `评委异常：${j}`;
+  }
+  return '未评分';
+}
+
+function visionTestFormatThinking(thinking) {
+  if (thinking == null || thinking === '') return '';
+  if (typeof thinking === 'string') return thinking;
+  try {
+    return JSON.stringify(thinking, null, 2);
+  } catch {
+    return String(thinking);
+  }
+}
+
+/** 展开后完整结果（读图 / 字读共用）：未展开时仅外层 summary 一行；展开后含评委结论与完整模型回复等 */
+function VisionTestOutcomeExpanded({ st }) {
+  if (!st || st.status === 'loading') return null;
+  if (st.status === 'error') {
+    return (
+      <span className="admin-vision-test-fail admin-vision-test-fail--emph" title={st.message}>
+        错误：{st.message}
+      </span>
+    );
+  }
+  if (st.data?.ok === false) {
+    return (
+      <span className="admin-vision-test-fail admin-vision-test-fail--emph" title={st.data?.error}>
+        失败：{st.data?.error || '未知'}
+      </span>
+    );
+  }
+  const d = st.data || {};
+  const replyRaw = d.subject_reply;
+  const replyText =
+    replyRaw == null || replyRaw === '' ? '' : String(replyRaw).trim() || String(replyRaw);
+  const thinkingText = visionTestFormatThinking(d.thinking);
+  return (
+    <div className="admin-vision-test-result-block">
+      <div className="admin-vision-test-pass-row">
+        {d.simulate_full_agent_context ? (
+          <span className="admin-vision-test-badge" title="本次请求含主对话式 system + tools">
+            主对话模拟
+          </span>
+        ) : null}
+        {d.pass === true ? (
+          <span className="admin-vision-test-pass admin-vision-test-pass--emph">合格</span>
+        ) : d.pass === false ? (
+          <span className="admin-vision-test-fail admin-vision-test-fail--emph">不合格</span>
+        ) : (
+          <span className="admin-vision-test-muted">未评分</span>
+        )}
+        {d.judge?.reason && d.pass !== true ? (
+          <span className="admin-vision-test-reason" title={d.judge.reason}>
+            {d.judge.reason}
+          </span>
+        ) : null}
+        {d.judge_error ? (
+          <span className="admin-vision-test-fail admin-vision-test-fail--emph" title={d.judge_error}>
+            评委异常：{d.judge_error}
+          </span>
+        ) : null}
+      </div>
+      {d.vision_test_run_id ? (
+        <div
+          className="admin-vision-test-log-id"
+          title={
+            d.llm_logs_saved === false ? '本次未写入 llm_logs' : 'llm_logs 目录下文件名含此 id'
+          }
+        >
+          run_id：{d.vision_test_run_id}
+          {d.llm_logs_saved === false ? (
+            <span className="admin-vision-test-muted">（未落盘）</span>
+          ) : null}
+        </div>
+      ) : null}
+      {d.litellm_model ? (
+        <div className="admin-vision-test-agent-meta" title="本次请求使用的 litellm 模型名">
+          模型：<code className="admin-vision-test-meta-code">{d.litellm_model}</code>
+          {d.via ? <span className="admin-vision-test-muted"> · {d.via}</span> : null}
+        </div>
+      ) : null}
+      {d.simulate_full_agent_context && d.agent_context_meta ? (
+        <div className="admin-vision-test-agent-meta">
+          tools={String(d.tools_in_request ?? '—')} · 已打开包 {d.agent_context_meta.opened_tool_packages_count ?? '—'} ·
+          在线执行端 {d.agent_context_meta.online_executors_count ?? '—'}
+        </div>
+      ) : null}
+      {replyText ? (
+        <div className="admin-vision-test-reply-section">
+          <div className="admin-vision-test-reply-section-title">被测模型回复（全文）</div>
+          <pre className="admin-vision-test-reply-pre admin-vision-test-reply-pre--main">{replyText}</pre>
+        </div>
+      ) : (
+        <div className="admin-vision-test-muted admin-vision-test-reply-missing">（无 subject_reply）</div>
+      )}
+      {thinkingText ? (
+        <details className="admin-vision-test-details admin-vision-test-thinking-details">
+          <summary>思考过程 / reasoning（若有）</summary>
+          <pre className="admin-vision-test-reply-pre admin-vision-test-reply-pre--thinking">{thinkingText}</pre>
+        </details>
+      ) : null}
+    </div>
+  );
+}
+
+function visionTestModelCombinedTitle(st) {
+  if (!st || st.status !== 'done') return '';
+  const img = visionTestOutcomeSummaryLine(st.image ?? null);
+  const txt = visionTestOutcomeSummaryLine(st.text ?? null);
+  return `读图：${img}\n字读：${txt}\n\n展开查看两项完整回复、评委说明与 run_id 等`;
+}
+
+/** 每个模型一行：折叠为读图+字读合并摘要；展开内分两块展示详情 */
+function AdminVisionTestModelOutcome({ st }) {
+  if (!st) {
+    return <span className="admin-vision-test-muted admin-vision-test-result-one-line">—</span>;
+  }
+  if (st.status === 'loading') {
+    return (
+      <span className="admin-vision-test-muted admin-vision-test-result-one-line">
+        读图与字读并行测试中…
+      </span>
+    );
+  }
+  if (st.status === 'error') {
+    const msg = st.message || '';
+    return (
+      <span
+        className="admin-vision-test-fail admin-vision-test-fail--emph admin-vision-test-result-one-line"
+        title={msg}
+      >
+        {String(msg).length > 96 ? `${String(msg).slice(0, 94)}…` : msg}
+      </span>
+    );
+  }
+  if (st.status === 'done') {
+    return (
+      <details className="admin-vision-test-result-details">
+        <summary
+          className="admin-vision-test-result-summary"
+          title={visionTestModelCombinedTitle(st)}
+        >
+          <span className="admin-vision-test-result-summary-text">
+            <span className="admin-vision-test-sum-label">读图：</span>
+            <VisionTestOutcomeSummaryColored st={st.image} />
+            <span className="admin-vision-test-sum-sep"> · </span>
+            <span className="admin-vision-test-sum-label">字读：</span>
+            <VisionTestOutcomeSummaryColored st={st.text} />
+          </span>
+          <span className="admin-vision-test-result-summary-hint">展开</span>
+        </summary>
+        <div className="admin-vision-test-result-expanded">
+          <div className="admin-vision-test-model-branches">
+            <div className="admin-vision-test-model-branch">
+              <div
+                className={`admin-vision-test-model-branch-h admin-vision-test-model-branch-h--${visionTestOutcomeSummaryTone(st.image)}`}
+              >
+                读图
+              </div>
+              <VisionTestOutcomeExpanded st={st.image} />
+            </div>
+            <div className="admin-vision-test-model-branch">
+              <div
+                className={`admin-vision-test-model-branch-h admin-vision-test-model-branch-h--${visionTestOutcomeSummaryTone(st.text)}`}
+              >
+                字读
+              </div>
+              <VisionTestOutcomeExpanded st={st.text} />
+            </div>
+          </div>
+        </div>
+      </details>
+    );
+  }
+  return <span className="admin-vision-test-muted admin-vision-test-result-one-line">—</span>;
+}
+
+function mergeVisionCatalogCapabilityRow(row, data) {
+  if (!row || !data) return row;
+  const mi = data.model_image_understanding;
+  const mt = data.model_text_reading;
+  if (!(mi?.persisted || mt?.persisted)) return row;
+  const next = { ...row };
+  if (mi?.persisted) {
+    next.supports_image_understanding = !!mi.supports_image_understanding;
+    next.image_understanding_updated_at = mi.updated_at ?? null;
+    next.image_understanding_last_run_id = mi.last_vision_test_run_id ?? null;
+  }
+  if (mt?.persisted) {
+    next.supports_text_reading = !!mt.supports_text_reading;
+    next.text_reading_updated_at = mt.updated_at ?? null;
+    next.text_reading_last_run_id = mt.last_vision_test_run_id ?? null;
+  }
+  return next;
+}
+
 /** 用户 / 对话 / 消息表第一列复选框固定宽度，不参与列宽拖拽与持久化 */
 const CHECKBOX_COLUMN_WIDTH = 52;
 /** 上下文压缩表列宽（无列宽拖拽） */
@@ -220,7 +477,7 @@ function AdminReleaseChangelogModalBody({ kind, meta }) {
   );
 }
 
-export default function Admin() {
+function Admin() {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const { user, token, getAuthHeaders, logout, checkAuth } = useAuthContext();
@@ -271,6 +528,15 @@ export default function Admin() {
   /** 资源节点页内子视图：列表 / 管线诊断 */
   const [resourceNodesSubTab, setResourceNodesSubTab] = useState('list');
   const [resourceNodesRefreshing, setResourceNodesRefreshing] = useState(false);
+  /** 管理端：模型视觉能力测试（catalog + 每行结果） */
+  const [visionCatalog, setVisionCatalog] = useState(null);
+  const [visionCatalogLoading, setVisionCatalogLoading] = useState(false);
+  const [visionCatalogError, setVisionCatalogError] = useState('');
+  const [visionRowState, setVisionRowState] = useState({});
+  /** 视觉测试：是否注入与主对话相同的长 system + tools（用于复现 vision+tools） */
+  const [visionSimulateFullAgent, setVisionSimulateFullAgent] = useState(false);
+  /** 视觉测试：是否在服务器 llm_logs/ 写入 admin_vision_test_*（默认开，与 FLOPS_DEBUG_LLM_LOGS 无关） */
+  const [visionSaveLlmLogs, setVisionSaveLlmLogs] = useState(true);
   /** ClawHub 热榜 Redis 缓存（管理端） */
   const [clawhubHotCache, setClawhubHotCache] = useState({
     loading: false,
@@ -314,6 +580,7 @@ export default function Admin() {
     contextCompress: { column: '', value: '' },
     resourceNodes: { column: '', value: '' },
     clawhubHot: { column: '', value: '' },
+    visionTest: { column: '', value: '' },
   });
   // 筛选器展开状态
   const [filterExpanded, setFilterExpanded] = useState(false);
@@ -1450,6 +1717,109 @@ export default function Admin() {
     [getAuthHeaders, searchParams, setSearchParams],
   );
 
+  const loadVisionCatalog = useCallback(async () => {
+    setVisionCatalogLoading(true);
+    setVisionCatalogError('');
+    try {
+      const res = await fetch(`${API_BASE}/admin/vision-test/catalog`, {
+        headers: getAuthHeaders(),
+      });
+      let data = {};
+      try {
+        data = await res.json();
+      } catch {
+        data = {};
+      }
+      if (!res.ok) {
+        setVisionCatalog(null);
+        setVisionCatalogError(
+          typeof data.detail === 'string' ? data.detail : `请求失败 (${res.status})`,
+        );
+        return;
+      }
+      setVisionCatalog(data);
+    } catch (err) {
+      setVisionCatalog(null);
+      setVisionCatalogError(err?.message || String(err));
+    } finally {
+      setVisionCatalogLoading(false);
+    }
+  }, [getAuthHeaders]);
+
+  const runVisionTestsParallelForModel = useCallback(
+    async (modelId) => {
+      const id = String(modelId || '').trim();
+      if (!id) return;
+      setVisionRowState((p) => ({ ...p, [id]: { status: 'loading' } }));
+      const headers = {
+        ...getAuthHeaders(),
+        'Content-Type': 'application/json',
+      };
+      const baseBody = {
+        model_id: id,
+        simulate_full_agent_context: visionSimulateFullAgent,
+        save_llm_logs: visionSaveLlmLogs,
+      };
+      const runOne = async (testKind) => {
+        const res = await fetch(`${API_BASE}/admin/vision-test/run`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ ...baseBody, test_kind: testKind }),
+        });
+        let data = {};
+        try {
+          data = await res.json();
+        } catch {
+          data = {};
+        }
+        return { testKind, resOk: res.ok, data };
+      };
+      try {
+        const [img, txt] = await Promise.all([
+          runOne('image_understanding'),
+          runOne('text_reading'),
+        ]);
+        const toBranch = (r) => {
+          if (!r.resOk) {
+            const msg =
+              typeof r.data?.detail === 'string'
+                ? r.data.detail
+                : `请求失败（${r.testKind === 'text_reading' ? '字读' : '读图'}）`;
+            return { status: 'error', message: msg };
+          }
+          return { status: 'done', data: r.data };
+        };
+        setVisionRowState((p) => ({
+          ...p,
+          [id]: {
+            status: 'done',
+            image: toBranch(img),
+            text: toBranch(txt),
+          },
+        }));
+        setVisionCatalog((prev) => {
+          if (!prev?.models) return prev;
+          return {
+            ...prev,
+            models: prev.models.map((r) => {
+              if (r.model_id !== id) return r;
+              let next = r;
+              if (img.resOk) next = mergeVisionCatalogCapabilityRow(next, img.data);
+              if (txt.resOk) next = mergeVisionCatalogCapabilityRow(next, txt.data);
+              return next;
+            }),
+          };
+        });
+      } catch (err) {
+        setVisionRowState((p) => ({
+          ...p,
+          [id]: { status: 'error', message: err?.message || String(err) },
+        }));
+      }
+    },
+    [getAuthHeaders, visionSimulateFullAgent, visionSaveLlmLogs],
+  );
+
   const refreshAdminUsersList = useCallback(async () => {
     const uf = filters.users;
     const filterParams = new URLSearchParams();
@@ -1499,6 +1869,8 @@ export default function Admin() {
       loadClawhubDetailCache();
     } else if (tab === 'contextCompress') {
       loadContextCompress(filterColumn, filterValue);
+    } else if (tab === 'visionTest') {
+      setLoading(false);
     } else {
       loadData(tab, filterColumn, filterValue);
     }
@@ -1558,6 +1930,8 @@ export default function Admin() {
       loadClawhubDetailCache();
     } else if (activeTab === 'contextCompress') {
       loadContextCompress(filterColumn, filterValue);
+    } else if (activeTab === 'visionTest') {
+      loadVisionCatalog();
     } else {
       loadData(activeTab, filterColumn, filterValue);
     }
@@ -1575,6 +1949,7 @@ export default function Admin() {
     loadClawhubHotCache,
     loadClawhubDetailCache,
     loadContextCompress,
+    loadVisionCatalog,
     loadData,
     updateSearchParams,
   ]);
@@ -1998,6 +2373,13 @@ export default function Admin() {
             </button>
             <button
               type="button"
+              className={`tab-button ${activeTab === 'visionTest' ? 'active' : ''}`}
+              onClick={() => handleTabChange('visionTest')}
+            >
+              视觉能力测试
+            </button>
+            <button
+              type="button"
               className={`tab-button ${activeTab === 'clawhubHot' ? 'active' : ''}`}
               onClick={() => handleTabChange('clawhubHot')}
             >
@@ -2054,6 +2436,10 @@ export default function Admin() {
             ) : activeTab === 'clawhubHot' ? (
               <p className="admin-chc-filter-hint">
                 Playwright 热榜写入 Redis；用户侧 list_hot 优先读热榜缓存。技能详情 GET 另有 Redis 缓存（miss 回源 ClawHub；每日北京时间 01:00 与热榜同 tick 后台刷新超过 7 天或访问量居前 20% 的条目）。每日 01:00 若热榜缓存日期非当日则自动后台重爬热榜。
+              </p>
+            ) : activeTab === 'visionTest' ? (
+              <p className="admin-vision-test-filter-hint">
+                catalog 与设置页一致。读图测场景理解，字读测账单截图逐条数字；每行点一次「测试」并行跑两项。能力列同一格内左为读图、右为图中文字认读；图标深色=后端记录具备，浅色=未具备或未测。下方工具条可勾选「模拟主对话」「保存 llm_logs」；测试图链接与裁判、任务全文在「展开」里查看。
               </p>
             ) : (!filterExpanded && !filters[activeTab].column && !filters[activeTab].value) ? (
               <button
@@ -2761,6 +3147,164 @@ export default function Admin() {
                 )}
               </div>
               </>
+            )}
+            {activeTab === 'visionTest' && (
+              <div className="admin-vision-test-panel">
+                <div className="admin-vision-test-toolbar">
+                  <button
+                    type="button"
+                    className="admin-rn-btn admin-rn-btn--secondary"
+                    onClick={() => loadVisionCatalog()}
+                    disabled={visionCatalogLoading}
+                  >
+                    {visionCatalogLoading ? '刷新中…' : '刷新模型列表'}
+                  </button>
+                  <label className="admin-vision-test-toggle">
+                    <input
+                      type="checkbox"
+                      checked={visionSimulateFullAgent}
+                      onChange={(e) => setVisionSimulateFullAgent(e.target.checked)}
+                    />
+                    <span>模拟主对话（当前管理员的 SOUL/记忆 + 长 system + 全量已打开工具包的 tools）</span>
+                  </label>
+                  <label className="admin-vision-test-toggle">
+                    <input
+                      type="checkbox"
+                      checked={visionSaveLlmLogs}
+                      onChange={(e) => setVisionSaveLlmLogs(e.target.checked)}
+                    />
+                    <span>保存 llm_logs 请求/用量文件（关闭后仍返回 run_id，但不写盘）</span>
+                  </label>
+                </div>
+                {visionCatalogError ? (
+                  <p className="admin-vision-test-error">{visionCatalogError}</p>
+                ) : null}
+                <details className="admin-vision-test-extra">
+                  <summary className="admin-vision-test-extra-summary">
+                    展开：测试图链接、裁判模型与任务说明
+                  </summary>
+                  <div className="admin-vision-test-extra-body">
+                    <div className="admin-vision-test-toolbar admin-vision-test-toolbar--extra-links">
+                      {visionCatalog?.image_url ? (
+                        <a
+                          className="admin-vision-test-image-link"
+                          href={visionCatalog.image_url}
+                          target="_blank"
+                          rel="noreferrer"
+                        >
+                          打开读图测试图
+                        </a>
+                      ) : null}
+                      {visionCatalog?.text_reading_image_url ? (
+                        <a
+                          className="admin-vision-test-image-link"
+                          href={visionCatalog.text_reading_image_url}
+                          target="_blank"
+                          rel="noreferrer"
+                        >
+                          打开字读测试图
+                        </a>
+                      ) : null}
+                    </div>
+                    {visionCatalog && !visionCatalogError ? (
+                      <div className="admin-vision-test-meta">
+                        <div>
+                          <span className="admin-vision-test-meta-k">裁判模型（logical）</span>
+                          <code className="admin-vision-test-meta-v">
+                            {visionCatalog.judge_model_logical || '—'}
+                          </code>
+                        </div>
+                        <div className="admin-vision-test-prompt-preview">
+                          <span className="admin-vision-test-meta-k">读图任务（场景理解）</span>
+                          <pre className="admin-vision-test-prompt-pre">{visionCatalog.user_prompt || ''}</pre>
+                        </div>
+                        <div className="admin-vision-test-prompt-preview">
+                          <span className="admin-vision-test-meta-k">字读任务（账单截图逐条数字）</span>
+                          <pre className="admin-vision-test-prompt-pre">
+                            {visionCatalog.text_reading_user_prompt || ''}
+                          </pre>
+                        </div>
+                        {visionCatalog.image_understanding_note ? (
+                          <p className="admin-vision-test-filter-hint">{visionCatalog.image_understanding_note}</p>
+                        ) : null}
+                      </div>
+                    ) : null}
+                  </div>
+                </details>
+                <div className="admin-table-panel admin-table-panel--compact admin-vision-test-table-wrap">
+                  <div className="admin-table-panel-scroll">
+                    <table
+                      className="admin-vision-test-data-table"
+                      aria-label="视觉能力测试模型列表"
+                    >
+                      <thead>
+                        <tr>
+                          <th className="admin-vision-test-data-table-fit">显示名</th>
+                          <th className="admin-vision-test-data-table-fit">model_id</th>
+                          <th
+                            className="admin-vision-test-data-table-fit admin-vision-test-cap-col"
+                            title="左起：读图（场景理解）、图中文字认读"
+                          >
+                            <span className="admin-vision-test-cap-col-title">后端能力</span>
+                            <span className="admin-vision-test-cap-col-hint">读图 · 图中认读</span>
+                          </th>
+                          <th className="admin-vision-test-data-table-fit">操作</th>
+                          <th className="admin-vision-test-data-table-result">结果</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {!visionCatalog?.models?.length ? (
+                          <tr>
+                            <td colSpan={5} className="admin-vision-test-empty">
+                              {visionCatalogLoading ? '加载中…' : '暂无模型数据，请点击刷新'}
+                            </td>
+                          </tr>
+                        ) : (
+                          visionCatalog.models.map((row) => {
+                            const mid = row.model_id;
+                            const st = visionRowState[mid];
+                            return (
+                              <tr key={mid}>
+                                <td className="admin-vision-test-data-table-fit admin-vision-test-label">
+                                  {row.label}
+                                </td>
+                                <td className="admin-vision-test-data-table-fit admin-vision-test-mono">
+                                  {mid}
+                                </td>
+                                <td className="admin-vision-test-data-table-fit admin-vision-test-cap-icons-cell">
+                                  <VisionCapabilityIcon
+                                    supported={!!row.supports_image_understanding}
+                                    Icon={Image}
+                                    label="读图（场景理解）"
+                                  />
+                                  <VisionCapabilityIcon
+                                    supported={!!row.supports_text_reading}
+                                    Icon={ScanText}
+                                    label="图中文字认读（如账单数字）"
+                                  />
+                                </td>
+                                <td className="admin-vision-test-data-table-fit">
+                                  <button
+                                    type="button"
+                                    className="admin-vision-test-run-btn"
+                                    onClick={() => runVisionTestsParallelForModel(mid)}
+                                    disabled={st?.status === 'loading'}
+                                  >
+                                    {st?.status === 'loading' ? '测试中…' : '测试'}
+                                  </button>
+                                </td>
+                                <td className="admin-vision-test-result-cell">
+                                  <AdminVisionTestModelOutcome st={st} />
+                                </td>
+                              </tr>
+                            );
+                          })
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </div>
             )}
             {activeTab === 'users' && (
               <div className="admin-table-panel admin-table-panel--compact">
@@ -4109,3 +4653,4 @@ export default function Admin() {
   );
 }
 
+export default Admin;

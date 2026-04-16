@@ -15,6 +15,7 @@ from typing import Any, List, Mapping, MutableMapping, Union
 # https://help.aliyun.com/zh/model-studio/context-cache
 _SUPPORTED_MODEL_ROOTS: tuple[str, ...] = (
     "qwen3-max",
+    "qwen3.6-plus",
     "qwen3.5-plus",
     "qwen-plus",
     "qwen3.5-flash",

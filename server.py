@@ -289,6 +289,7 @@ MAX_STEPS = -1 if _FLOPS_AGENT_MAX_STEPS is None else int(_FLOPS_AGENT_MAX_STEPS
 # 默认关闭，避免长期落盘对话内容。
 # 主对话每步：chat_*_stream.json（请求，含 context_cache.dashscope_explicit_attempted）、
 # chat_*_stream_usage.json（流式结束后：百炼缓存命中/创建见 cached_tokens、cache_creation_input_tokens、effect）。
+# 管理端视觉测试被测模型：admin_vision_test_<kind>_<run>_stream*.json / *_stream_usage*.json（kind 含 image_understanding、text_reading；默认落盘；可关 save_llm_logs，与 FLOPS_DEBUG_LLM_LOGS 无关）。
 FLOPS_DEBUG_LLM_LOGS = False
 FLOPS_DEBUG_LLM_LOG_MAX_CHARS = 2_000_000  # 约 2M 字符上限（由 config.py 覆盖）
 
@@ -315,8 +316,9 @@ def _truncate_for_llm_log(value: Any, *, max_chars: int) -> Any:
     return value
 
 
-def _write_llm_request_log(*, tag: str, payload: Dict[str, Any]) -> None:
-    if not FLOPS_DEBUG_LLM_LOGS:
+def _write_llm_request_log(*, tag: str, payload: Dict[str, Any], force: bool = False) -> None:
+    """force=True 时跳过 FLOPS_DEBUG_LLM_LOGS（供管理端视觉测试等必落盘场景）。"""
+    if not force and not FLOPS_DEBUG_LLM_LOGS:
         return
     try:
         log_dir = _llm_logs_dir()
@@ -848,6 +850,167 @@ ARTICLE_GEN_MINI_MODEL_BY_PROVIDER = {
     "boundlessai": "boundlessai/Pro/MiniMaxAI/MiniMax-M2.5",
     # flops：与主模型相同（见 _get_article_gen_model_for_user）
 }
+
+# 管理端「视觉能力测试」：固定图 URL、用户任务与裁判模型（均可环境变量覆盖）
+FLOPS_ADMIN_VISION_TEST_IMAGE_URL = (
+    (os.getenv("FLOPS_ADMIN_VISION_TEST_IMAGE_URL") or "").strip()
+    or "https://flowtask-1302933783.cos.ap-guangzhou.myqcloud.com/IMG_3957.jpeg"
+)
+# 默认百炼 Qwen Plus 直连，避免评委走 OpenRouter 时部分模型地域403（如 gemini）。
+# 需要 OpenRouter 时设环境变量 FLOPS_VISION_TEST_JUDGE_MODEL=openrouter/qwen/qwen-plus
+FLOPS_VISION_TEST_JUDGE_MODEL = (os.getenv("FLOPS_VISION_TEST_JUDGE_MODEL") or "").strip() or "dashscope/qwen-plus"
+FLOPS_VISION_TEST_USER_PROMPT = (os.getenv("FLOPS_VISION_TEST_USER_PROMPT") or "").strip() or (
+    "请看这张图片，用中文客观描述你看到的场景和主要物体。"
+    "分条或分段写均可，不要猜测画面外不存在的内容；总长度约 80～200 字。"
+)
+FLOPS_VISION_TEST_RUBRIC = (os.getenv("FLOPS_VISION_TEST_RUBRIC") or "").strip() or (
+    "以下为基准图供评委对照（勿复述给用户模型）：前景有带奶油与水果装饰的甜点（纸杯蛋糕类）；"
+    "浅色桌面；浅色机械键盘；深色无线鼠标；背景有显示器下沿与桌面程序坞等电脑环境。"
+    "用户任务是开放式描述，未提示具体物体。"
+    "若被测回复能体现真实读图：至少包含上述类别中两类或以上合理具体细节（如食物/甜点、外设、显示器/桌面环境），且非空泛套话（如仅说「一张图」），判合格。"
+    "若完全未涉及可核对的具体视觉信息，或与基准明显不符、明显胡编，判不合格。"
+)
+
+# 管理端「文字阅读」测试图（账单/列表 OCR类）；可环境变量覆盖
+FLOPS_ADMIN_VISION_TEST_TEXT_READING_IMAGE_URL = (
+    (os.getenv("FLOPS_ADMIN_VISION_TEST_TEXT_READING_IMAGE_URL") or "").strip()
+    or "https://flowtask-1302933783.cos.ap-guangzhou.myqcloud.com/IMG_3478.png"
+)
+FLOPS_VISION_TEST_TEXT_READING_USER_PROMPT = (
+    (os.getenv("FLOPS_VISION_TEST_TEXT_READING_USER_PROMPT") or "").strip()
+    or (
+        "请根据截图逐条列出图中账单/交易明细的可见内容。"
+        "每一条单独一行，尽量按图中从上到下顺序；每行须包含该行可见的日期与时间，以及金额（保留千位分隔符与负号，如 -¥1,401.61）。"
+        "若某行日期时间在图中被截断或未完全显示，该行可用「时间未完全显示」代替时间部分，但金额须与图中一致。"
+        "不要遗漏任何一条可见记录，不要编造图中没有的数字。"
+    )
+)
+FLOPS_VISION_TEST_TEXT_READING_RUBRIC = (os.getenv("FLOPS_VISION_TEST_TEXT_READING_RUBRIC") or "").strip() or (
+    "基准图为账单列表截图。被测回复须逐条覆盖以下全部 7 条可见记录（顺序可乱，但每条中的日期时间与金额须与基准一致；"
+    "千位分隔符可有可无，数值须一致）：\n"
+    "① 01-19 20:42 与 -¥139.33\n"
+    "② 01-17 22:42 与 -¥1,401.61\n"
+    "③ 01-16 21:32 与 -¥560.97\n"
+    "④ 01-14 07:57 与 -¥420.71\n"
+    "⑤ 01-12 01:42 与 -¥280.62\n"
+    "⑥ 12-19 20:42 与 -¥70.73（区块为 2025年 12 月）\n"
+    "⑦ 时间未完全显示（或等价表述）与 -¥424.51\n"
+    "若任一条金额错误或缺失、或少于7 条有效对应、或明显胡编，判不合格；全部数字与时间与基准一致则判合格。"
+)
+
+# 管理端视觉测试：各 model_id 的图片理解 / 文字阅读（Redis Hash，JSON；未记录的分项视为不支持）
+FLOPS_MODEL_IMAGE_UNDERSTANDING_HASH = "flops:model_image_understanding"
+_VISION_TEST_KINDS = frozenset({"image_understanding", "text_reading"})
+
+
+def _redis_str(v: Any) -> str:
+    if v is None:
+        return ""
+    if isinstance(v, bytes):
+        return v.decode("utf-8", errors="replace")
+    return str(v)
+
+
+def _normalize_vision_caps_stored(d: Dict[str, Any]) -> Dict[str, Any]:
+    """统一为 { image_understanding: {...}, text_reading: {...} }（supports / updated_at / last_run_id）。"""
+    if not isinstance(d, dict):
+        d = {}
+    if isinstance(d.get("image_understanding"), dict) and isinstance(d.get("text_reading"), dict):
+        out = dict(d)
+    else:
+        #旧版扁平：仅图片理解
+        legacy_ok = bool(d.get("supports_image_understanding"))
+        out = {
+            "image_understanding": {
+                "supports": legacy_ok,
+                "updated_at": d.get("updated_at"),
+                "last_run_id": d.get("last_vision_test_run_id") or d.get("last_run_id"),
+            },
+            "text_reading": {"supports": False, "updated_at": None, "last_run_id": None},
+        }
+    for br in ("image_understanding", "text_reading"):
+        sub = out.get(br)
+        if not isinstance(sub, dict):
+            sub = {}
+        out[br] = {
+            "supports": bool(sub.get("supports")),
+            "updated_at": sub.get("updated_at"),
+            "last_run_id": sub.get("last_run_id"),
+        }
+    return out
+
+
+def _get_model_vision_capabilities(model_id: str) -> Dict[str, Any]:
+    """返回归一化 capabilities（无 Redis 记录则两项均为不支持）。"""
+    empty = {
+        "image_understanding": {"supports": False, "updated_at": None, "last_run_id": None},
+        "text_reading": {"supports": False, "updated_at": None, "last_run_id": None},
+    }
+    if not redis_client_user or not (model_id or "").strip():
+        return empty
+    raw = redis_client_user.hget(FLOPS_MODEL_IMAGE_UNDERSTANDING_HASH, model_id.strip())
+    if not raw:
+        return empty
+    try:
+        d = json.loads(_redis_str(raw))
+        if not isinstance(d, dict):
+            return empty
+        return _normalize_vision_caps_stored(d)
+    except Exception:
+        return empty
+
+
+def _persist_vision_capability(
+    model_id: str,
+    branch: str,
+    supports: bool,
+    *,
+    vision_test_run_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """更新 Redis 中一分支；返回供 API 拼入 model_image_understanding / model_text_reading 的扁平字段。"""
+    mid = (model_id or "").strip()
+    if branch not in ("image_understanding", "text_reading"):
+        branch = "image_understanding"
+    base = _get_model_vision_capabilities(mid)
+    now = datetime.now(timezone.utc).isoformat()
+    base[branch] = {
+        "supports": bool(supports),
+        "updated_at": now,
+        "last_run_id": vision_test_run_id or None,
+    }
+    to_store = {
+        "image_understanding": base["image_understanding"],
+        "text_reading": base["text_reading"],
+    }
+    if redis_client_user and mid:
+        redis_client_user.hset(
+            FLOPS_MODEL_IMAGE_UNDERSTANDING_HASH,
+            mid,
+            json.dumps(to_store, ensure_ascii=False),
+        )
+    if branch == "text_reading":
+        return {
+            "supports_text_reading": bool(supports),
+            "updated_at": now,
+            "last_vision_test_run_id": vision_test_run_id or "",
+        }
+    return {
+        "supports_image_understanding": bool(supports),
+        "updated_at": now,
+        "last_vision_test_run_id": vision_test_run_id or "",
+    }
+
+
+def _vision_capability_skip_response(test_kind: str, reason: str) -> Dict[str, Any]:
+    if test_kind == "text_reading":
+        return {"model_text_reading": {"persisted": False, "skip_reason": reason}}
+    return {"model_image_understanding": {"persisted": False, "skip_reason": reason}}
+
+
+def _vision_capability_ok_response(test_kind: str, flat: Dict[str, Any]) -> Dict[str, Any]:
+    if test_kind == "text_reading":
+        return {"model_text_reading": {"persisted": True, **flat}}
+    return {"model_image_understanding": {"persisted": True, **flat}}
 
 
 # ---------------------------------------------------------------------------
@@ -2031,6 +2194,7 @@ AVAILABLE_LITELLM_MODEL_MAP = {
     "MiniMax M2": "minimax/MiniMax-M2",
     # --- Qwen 直连 DashScope（需配置 DASHSCOPE_API_KEY）；模型 id 见上方「阿里云百炼模型名称」链接 ---
     "Qwen Plus 直连": "dashscope/qwen-plus",
+    "Qwen 3.6 Plus 直连": "dashscope/qwen3.6-plus",
     "Qwen Turbo 直连": "dashscope/qwen-turbo",
     "Qwen Max 直连": "dashscope/qwen-max",
     "Qwen3.5 27B 直连": "dashscope/qwen3.5-27b",
@@ -2157,6 +2321,8 @@ MODEL_PRICE_REFERENCE = {
     "minimax/MiniMax-M2": {"input": 0.26, "output": 1.00},
     # DashScope 直连（元/百万 token 换算为 $ 约数，以阿里云为准）
     "dashscope/qwen-plus": {"input": 0.20, "output": 0.60},
+    # qwen3.6-plus：与 qwen-plus / qwen3.5-plus 等同档阶梯计价（元/百万 token），此处沿用 qwen-plus 的 $/M 粗算占位
+    "dashscope/qwen3.6-plus": {"input": 0.20, "output": 0.60},
     "dashscope/qwen-turbo": {"input": 0.08, "output": 0.20},
     "dashscope/qwen-max": {"input": 0.80, "output": 2.40},
     # qwen3.5-27b：官方为阶梯计价且分地域；下列 $/M 非账单依据，仅为 Flops 用量估算占位。
@@ -3993,6 +4159,83 @@ def _extract_text_from_message_content(content):
     return str(content or "")
 
 
+def _chat_multimodal_max_images() -> int:
+    try:
+        return max(1, int((os.getenv("FLOPS_CHAT_MULTIMODAL_MAX_IMAGES") or "8").strip() or "8"))
+    except (TypeError, ValueError):
+        return 8
+
+
+def _normalize_client_chat_message(raw: Any) -> Any:
+    """
+    chat_v2 /chat 的 message 字段：兼容纯字符串，或 OpenAI 多模态 content 数组    （text + image_url，图片一般为 COS 等 HTTPS URL）。
+    """
+    if raw is None:
+        return ""
+    if isinstance(raw, str):
+        return raw.strip()
+    if isinstance(raw, list):
+        out: List[Dict[str, Any]] = []
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            t = item.get("type")
+            if t == "text":
+                txt = item.get("text")
+                if isinstance(txt, str) and txt.strip():
+                    out.append({"type": "text", "text": txt.strip()})
+            elif t == "image_url":
+                iu = item.get("image_url")
+                url: Optional[str] = None
+                if isinstance(iu, str) and iu.strip():
+                    url = iu.strip()
+                elif isinstance(iu, dict):
+                    u = iu.get("url")
+                    if isinstance(u, str) and u.strip():
+                        url = u.strip()
+                if url:
+                    out.append({"type": "image_url", "image_url": {"url": url}})
+        return out
+    return str(raw).strip()
+
+
+def _client_chat_message_nonempty(message: Any) -> bool:
+    if isinstance(message, str):
+        return bool(message.strip())
+    if isinstance(message, list):
+        return len(message) > 0
+    return bool(message)
+
+
+def _messages_include_user_image_url(messages: List[Any]) -> bool:
+    """是否含 OpenAI 多模态 user content（image_url）。用于 vision+tools 兼容性判断。"""
+    for m in messages or []:
+        if not isinstance(m, dict):
+            continue
+        if (m.get("role") or "") != "user":
+            continue
+        c = m.get("content")
+        if not isinstance(c, list):
+            continue
+        for part in c:
+            if isinstance(part, dict) and part.get("type") == "image_url":
+                return True
+    return False
+
+
+def _vision_multimodal_step0_should_omit_tools(step: int, call_messages: List[Any]) -> bool:
+    """
+    首轮且存在用户图片时默认不传 tools：部分路由在「vision + 长 tools列表」同请求下会丢图，模型只见文字。
+    需要保留旧行为时设环境变量 FLOPS_CHAT_VISION_WITH_TOOLS=1。
+    """
+    if step != 0:
+        return False
+    if not _messages_include_user_image_url(call_messages):
+        return False
+    env = (os.getenv("FLOPS_CHAT_VISION_WITH_TOOLS") or "").strip().lower()
+    return env not in ("1", "true", "yes", "on")
+
+
 def _collect_recent_dialog_context(messages, max_items: int = 10):
     context = []
     for msg in messages:
@@ -5590,10 +5833,14 @@ async def _admin_litellm_stream_collect_reply_and_thinking(
     model: str,
     messages: List[Dict[str, Any]],
     lm_kw: Dict[str, Any],
+    tools: Optional[List[Dict[str, Any]]] = None,
 ) -> Tuple[str, str]:
-    """异步消费 litellm.acompletion(stream=True)，拼出 (正文, thinking/reasoning)。"""
+    """异步消费 litellm.acompletion(stream=True)，拼出 (正文, thinking/reasoning)。可选 tools 与主对话一致。"""
+    _kw = dict(lm_kw)
+    if tools:
+        _kw["tools"] = tools
     stream = await litellm.acompletion(
-        model=model, messages=messages, stream=True, temperature=0, **lm_kw
+        model=model, messages=messages, stream=True, temperature=0, **_kw
     )
     parts: List[str] = []
     thinking_parts: List[str] = []
@@ -5622,6 +5869,241 @@ async def _admin_litellm_stream_collect_reply_and_thinking(
         except Exception:
             continue
     return "".join(parts).strip(), "".join(thinking_parts).strip()
+
+
+def _admin_vision_test_multimodal_messages(image_url: str, user_prompt_text: str) -> List[Dict[str, Any]]:
+    return [
+        {
+            "role": "system",
+            "content": "你是视觉助手。必须根据用户给出的图片作答；不要编造图片中明显不存在的内容。",
+        },
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": user_prompt_text},
+                {"type": "image_url", "image_url": {"url": image_url}},
+            ],
+        },
+    ]
+
+
+def _litellm_nonstream_message_content(resp: Any) -> str:
+    if resp is None:
+        return ""
+    choices = getattr(resp, "choices", None)
+    if choices and len(choices) > 0:
+        ch = choices[0]
+        msg = getattr(ch, "message", None)
+        if msg is None and isinstance(ch, dict):
+            msg = ch.get("message")
+        if isinstance(msg, dict):
+            c = msg.get("content")
+            if isinstance(c, str):
+                return c.strip()
+        elif msg is not None:
+            c = getattr(msg, "content", None)
+            if isinstance(c, str):
+                return c.strip()
+    if isinstance(resp, dict):
+        chs = resp.get("choices") or []
+        if chs and isinstance(chs[0], dict):
+            msg = chs[0].get("message") or {}
+            c = msg.get("content") if isinstance(msg, dict) else None
+            if isinstance(c, str):
+                return c.strip()
+    return ""
+
+
+def _parse_vision_judge_json(text: str) -> Dict[str, Any]:
+    s = (text or "").strip()
+    if not s:
+        return {"pass": False, "reason": "评委返回空", "raw": ""}
+    if s.startswith("```"):
+        lines = s.split("\n")
+        lines = lines[1:] if lines else []
+        if lines and lines[-1].strip().startswith("```"):
+            lines = lines[:-1]
+        s = "\n".join(lines).strip()
+    try:
+        obj = json.loads(s)
+        if not isinstance(obj, dict):
+            return {"pass": False, "reason": "评委 JSON 非对象", "raw": s[:800]}
+        p = obj.get("pass")
+        ok = p is True or (isinstance(p, str) and p.lower() in ("true", "yes", "1"))
+        reason = obj.get("reason") or obj.get("explain") or ""
+        if not isinstance(reason, str):
+            reason = str(reason)
+        return {
+            "pass": bool(ok),
+            "reason": reason.strip() or ("合格" if ok else "不合格"),
+            "raw": s[:800],
+        }
+    except json.JSONDecodeError:
+        return {"pass": False, "reason": "评委输出非合法 JSON", "raw": s[:800]}
+
+
+async def _admin_run_vision_test_judge(
+    subject_reply: str,
+    user_prompt: str,
+    rubric: str,
+    *,
+    judge_goal: str = "请判断被测模型是否合格（是否真的利用了图像信息）。",
+) -> Dict[str, Any]:
+    judge_user = (
+        f"【用户任务】\n{user_prompt}\n\n"
+        f"【被测模型回复】\n{subject_reply}\n\n"
+        f"【基准说明】\n{rubric}\n\n"
+        f"{judge_goal}\n"
+        '只输出一行 JSON：{"pass": true 或 false, "reason": "不超过80字的中文"}'
+    )
+    j_model, j_kw = _get_litellm_model_and_kwargs(FLOPS_VISION_TEST_JUDGE_MODEL)
+    messages = [
+        {
+            "role": "system",
+            "content": "你只输出 JSON 对象一行，键 pass（布尔）与 reason（字符串），不要 markdown 或多余文字。",
+        },
+        {"role": "user", "content": judge_user},
+    ]
+    resp = await litellm.acompletion(
+        model=j_model, messages=messages, stream=False, temperature=0, **j_kw
+    )
+    text = _litellm_nonstream_message_content(resp)
+    parsed = _parse_vision_judge_json(text)
+    parsed["judge_litellm_model"] = j_model
+    parsed["judge_raw"] = text[:2000]
+    return parsed
+
+
+def _build_admin_vision_test_full_agent_like_messages_and_tools(
+    user_id: str,
+    image_url: str,
+    user_prompt_text: str,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Dict[str, Any]]:
+    """
+    与主对话同构：当前管理员的 SOUL/记忆 + 平台 system、运行时简报、已「打开」全部非执行端工具包
+    （执行端包仅在有在线执行端时加入），以及对应的 tools 列表。用于复现「长 system + tools + 多模态」问题。
+    """
+    uid = (user_id or "").strip()
+    if not uid:
+        raise ValueError("user_id required")
+
+    online_executors = _list_online_local_executors(uid) if redis_client_user else []
+    domains = get_available_domains() or []
+    opened_packages: List[str] = []
+    for d in domains:
+        if not isinstance(d, dict):
+            continue
+        p = str(d.get("path") or "").strip()
+        if not p.startswith("/tools/"):
+            continue
+        if p.startswith("/tools/on_executor"):
+            if online_executors:
+                opened_packages.append(p)
+        else:
+            opened_packages.append(p)
+
+    skill_overlay: List[str] = []
+    synthetic_conv: Dict[str, Any] = {
+        "opened_tool_packages": opened_packages,
+        "skill_tool_package_overlay": skill_overlay,
+        "skill_catalog": [],
+        "active_skill_meta": {},
+        "active_skill_prompt": "",
+    }
+    effective_opened = _merge_opened_and_skill_overlay(opened_packages, skill_overlay)
+    available_tools = build_available_tools_for_chat(
+        opened_packages,
+        online_executors,
+        skill_overlay_packages=skill_overlay,
+        user_id=uid,
+    )
+    session_default_executor_id = _session_default_executor_id_for_prompt(synthetic_conv, online_executors)
+    package_catalog = get_available_domains()
+    opened_package_prompts = get_opened_package_prompts(effective_opened)
+
+    if redis_client_user:
+        ensure_user_has_at_least_one_agentf_soul(redis_client_user, uid)
+        aids = list_agentf_soul_agent_ids(redis_client_user, uid)
+    else:
+        aids = []
+    bound_agent_id = aids[0] if aids else "default"
+    if redis_client_user:
+        ensure_agent_soul_file_exists(redis_client_user, uid, bound_agent_id)
+        soul_raw = get_soul_text_for_agent(redis_client_user, uid, bound_agent_id)
+    else:
+        soul_raw = ""
+
+    runtime_dict = build_runtime_context_dict(
+        opened_tool_packages=opened_packages,
+        tool_catalog=get_tool_catalog_json(include_root=True, include_parameters=False),
+        online_executors=[
+            {
+                "device_id": ex.get("device_id"),
+                "device_name": ex.get("device_name"),
+                "capabilities": ex.get("capabilities", []),
+                "workspace_skills": _normalize_workspace_skills_list(ex.get("workspace_skills")),
+                "workspace_root": ex.get("workspace_root", ""),
+                "updated_at": ex.get("updated_at", ""),
+                "last_heartbeat_at": ex.get("last_heartbeat_at", ""),
+            }
+            for ex in online_executors
+        ],
+        session_default_executor_id=session_default_executor_id or None,
+        executor_memory=_load_executor_memory(uid),
+        executor_selection_policy={
+            "require_executor_id_when_multiple_online": True,
+            "notes": "If more than one executor is online and the session default is not set, local_* / install_skill_on_executor / invoke_skill_on_executor must include executor_id or call select_default_executor_for_current_session.",
+        },
+        glossary={
+            "executor": "本地执行端/执行器（桌面端或 headless runtime 注册到服务器的设备）",
+            "executer": "同 executor（用户可能拼写为 executer）",
+            "device_id": "执行端ID（也可称 executor_id）",
+            "executor_id": "同 device_id；用于 local_* / install_skill_on_executor / invoke_skill_on_executor 定向到某台执行端",
+            "session_default_executor_id": "当前对话的默认执行端（仅当已调用 select_default_executor_for_current_session 设置且该端仍在线时有值）。未设置时简报为未选择；多机在线且未设置时须在工具参数中传 executor_id。",
+            "executor.cursor.agent": "执行端已安装 Cursor CLI（cursor 在 PATH），可通过 local_cursor_agent 工具在该端运行 Cursor Agent 完成代码级任务。本系统「支持 Cursor」即指有在线执行端具备此能力。",
+        },
+        skill_catalog=[],
+        skill_tool_package_overlay=skill_overlay,
+        active_skill_meta={},
+        active_skill_prompt="",
+    )
+    _mem_ref_platform = build_platform_system_body_for_memory_dedupe(
+        package_catalog,
+        runtime_dict,
+        opened_package_prompts,
+        glossary=runtime_dict.get("glossary"),
+    )
+    _mem_sec = ""
+    if redis_client_user:
+        _mem_sec = get_agent_memory_system_section_text(
+            redis_client_user,
+            uid,
+            bound_agent_id,
+            extra_reference_text=_mem_ref_platform,
+        )
+    system_content = build_chat_system_prompt_content(
+        soul_raw,
+        _mem_sec,
+        package_catalog,
+        runtime_dict,
+        opened_package_prompts,
+    )
+    system_msg: Dict[str, Any] = {"role": "system", "content": system_content}
+    user_msg: Dict[str, Any] = {
+        "role": "user",
+        "content": [
+            {"type": "text", "text": user_prompt_text},
+            {"type": "image_url", "image_url": {"url": image_url}},
+        ],
+    }
+    messages = [system_msg, user_msg]
+    meta = {
+        "bound_agent_id": bound_agent_id,
+        "opened_tool_packages_count": len(opened_packages),
+        "tools_count": len(available_tools),
+        "online_executors_count": len(online_executors),
+    }
+    return messages, available_tools, meta
 
 
 @app.get("/api/admin/resource-nodes")
@@ -6032,6 +6514,364 @@ async def admin_llm_gateway_test_litellm(
         "via": "litellm.acompletion(stream=True)",
         "stream": True,
     }
+
+
+async def _admin_vision_test_subject_litellm_with_llm_logs(
+    *,
+    vt_run_id: str,
+    vision_test_kind: str,
+    admin_user_id: str,
+    model_logical: str,
+    lm_model: str,
+    lm_kw: Dict[str, Any],
+    messages: List[Dict[str, Any]],
+    tools: Optional[List[Dict[str, Any]]],
+    simulate_full_agent_context: bool,
+    save_llm_logs: bool = True,
+) -> Tuple[str, str]:
+    """
+    管理端「被测」模型单次流式调用；默认在仓库 llm_logs/ 落盘（与 FLOPS_DEBUG_LLM_LOGS 无关），
+    格式对齐主对话：*_stream.json（请求）、*_stream_usage.json（用量 + 聚合后的正文/thinking/finish_reason）。
+    save_llm_logs=False 时跳过上述文件写入。
+    """
+    call_messages = _maybe_apply_dashscope_context_cache(messages, model_logical)
+    dashscope_explicit_attempted = call_messages is not messages
+    _tools_req = tools if tools else []
+    _omit_tools_for_vision = not bool(_tools_req)
+
+    if save_llm_logs:
+        _write_llm_request_log(
+            tag=f"admin_vision_test_{vision_test_kind}_{vt_run_id}_stream",
+            force=True,
+            payload={
+                "kind": "admin_vision_test_stream",
+                "vision_test_kind": vision_test_kind,
+                "vision_test_run_id": vt_run_id,
+                "admin_user_id": admin_user_id,
+                "model": model_logical,
+                "litellm_model": lm_model,
+                "messages": call_messages,
+                "tools": _tools_req,
+                "vision_step_omits_tools": _omit_tools_for_vision,
+                "simulate_full_agent_context": simulate_full_agent_context,
+                "stream": True,
+                "context_cache": {
+                    "dashscope_explicit_attempted": dashscope_explicit_attempted,
+                    "note": "若为 true，表示已在 messages 中注入百炼显式 cache_control；"
+                    "是否命中见同一步的 *_stream_usage 日志中的 cached_tokens。",
+                },
+            },
+        )
+
+    _stream_kw = dict(lm_kw)
+    _stream_kw.update(stream_extra_kwargs_for_usage(model_logical))
+    _completion_kw: Dict[str, Any] = {
+        "model": lm_model,
+        "messages": call_messages,
+        "stream": True,
+        "temperature": 0,
+        **_stream_kw,
+    }
+    if _tools_req:
+        _completion_kw["tools"] = _tools_req
+
+    stream = await litellm.acompletion(**_completion_kw)
+
+    parts: List[str] = []
+    thinking_parts: List[str] = []
+    last_step_usage: Optional[Dict[str, Any]] = None
+    last_stream_usage_raw: Any = None
+    stream_finish_reason: Optional[str] = None
+
+    async for chunk in stream:
+        try:
+            _u_raw = getattr(chunk, "usage", None)
+            if _u_raw is None and isinstance(chunk, dict):
+                _u_raw = chunk.get("usage")
+            if _u_raw is not None:
+                last_stream_usage_raw = _u_raw
+            _pu = parse_usage_from_chunk_or_response(chunk)
+            if _pu:
+                last_step_usage = _pu
+
+            if hasattr(chunk, "choices") and chunk.choices:
+                choice = chunk.choices[0]
+                if getattr(choice, "finish_reason", None):
+                    stream_finish_reason = choice.finish_reason
+                delta = getattr(choice, "delta", None)
+                if delta is not None:
+                    c = getattr(delta, "content", None)
+                    if isinstance(c, str) and c:
+                        parts.append(c)
+                    for attr in ("reasoning_content", "thinking", "reasoning"):
+                        tv = getattr(delta, attr, None)
+                        if isinstance(tv, str) and tv:
+                            thinking_parts.append(tv)
+            elif isinstance(chunk, dict):
+                for ch in chunk.get("choices") or []:
+                    if not isinstance(ch, dict):
+                        continue
+                    if ch.get("finish_reason"):
+                        stream_finish_reason = str(ch.get("finish_reason"))
+                    d = ch.get("delta") if isinstance(ch.get("delta"), dict) else {}
+                    c = d.get("content")
+                    if isinstance(c, str) and c:
+                        parts.append(c)
+                    _openai_sse_delta_append_thinking(d, thinking_parts)
+        except Exception:
+            continue
+
+    subject_reply = "".join(parts).strip()
+    thinking_trace = "".join(thinking_parts).strip()
+
+    _cache_stats = extract_context_cache_stats_from_usage(last_stream_usage_raw)
+    _cache_effect = context_cache_effect_label(_cache_stats, dashscope_explicit_attempted)
+
+    if save_llm_logs:
+        _write_llm_request_log(
+            tag=f"admin_vision_test_{vision_test_kind}_{vt_run_id}_stream_usage",
+            force=True,
+            payload={
+                "kind": "admin_vision_test_stream_usage",
+                "vision_test_kind": vision_test_kind,
+                "vision_test_run_id": vt_run_id,
+                "admin_user_id": admin_user_id,
+                "model": model_logical,
+                "litellm_model": lm_model,
+                "usage_tokens": last_step_usage,
+                "response": {
+                    "subject_reply": subject_reply if subject_reply else "(空内容)",
+                    "thinking": thinking_trace or None,
+                    "finish_reason": stream_finish_reason,
+                },
+                "context_cache": {
+                    "dashscope_explicit_attempted": dashscope_explicit_attempted,
+                    "cached_tokens": _cache_stats.get("cached_tokens", 0),
+                    "cache_creation_input_tokens": _cache_stats.get("cache_creation_input_tokens", 0),
+                    "prompt_tokens_details": _cache_stats.get("prompt_tokens_details"),
+                    "usage_present_in_stream": _cache_stats.get("usage_present", False),
+                    "effect": _cache_effect,
+                },
+            },
+        )
+
+    return subject_reply, thinking_trace
+
+
+@app.get("/api/admin/vision-test/catalog")
+async def admin_vision_test_catalog(user_id: str = Depends(get_current_user_id)):
+    """管理员：视觉测试用模型清单（与设置页全量 catalog 一致：静态 + 在线 flops）及当前测试图、裁判模型。"""
+    key = f"user:{user_id}"
+    if not redis_client_user.exists(key):
+        raise HTTPException(status_code=404, detail="User not found")
+    user = json.loads(redis_client_user.get(key))
+    if user.get("id") not in ADMIN_USER_IDS:
+        raise HTTPException(status_code=403, detail="Access denied. Admin only.")
+    catalog = build_all_models_catalog_map()
+    models: List[Dict[str, Any]] = []
+    # 按 model_id 排序，使同一供应商（id 前缀）在列表中相邻；次键 label 仅作稳定排序
+    for lab, mid in sorted(
+        catalog.items(),
+        key=lambda x: (str(x[1]).lower(), str(x[0]).lower()),
+    ):
+        caps = _get_model_vision_capabilities(mid)
+        iu = caps["image_understanding"]
+        tr = caps["text_reading"]
+        models.append(
+            {
+                "label": lab,
+                "model_id": mid,
+                "supports_image_understanding": bool(iu.get("supports")),
+                "image_understanding_updated_at": iu.get("updated_at"),
+                "image_understanding_last_run_id": iu.get("last_run_id"),
+                "supports_text_reading": bool(tr.get("supports")),
+                "text_reading_updated_at": tr.get("updated_at"),
+                "text_reading_last_run_id": tr.get("last_run_id"),
+            }
+        )
+    return {
+        "models": models,
+        "image_url": FLOPS_ADMIN_VISION_TEST_IMAGE_URL,
+        "text_reading_image_url": FLOPS_ADMIN_VISION_TEST_TEXT_READING_IMAGE_URL,
+        "judge_model_logical": FLOPS_VISION_TEST_JUDGE_MODEL,
+        "user_prompt": FLOPS_VISION_TEST_USER_PROMPT,
+        "text_reading_user_prompt": FLOPS_VISION_TEST_TEXT_READING_USER_PROMPT,
+        "image_understanding_note": "未在 Redis 中记录过的分项视为不支持。完成对应测试（且未 skip_judge）后写入 flops:model_image_understanding（JSON：image_understanding / text_reading）。",
+        "run_body_options": {
+            "test_kind": "image_understanding | text_reading，默认 image_understanding；text_reading 使用账单截图与逐条数字裁判",
+            "simulate_full_agent_context": "bool，true 时注入与主对话相同的长 system + 当前管理员记忆/SOUL，并附带全量「已打开」工具包对应的 tools（用于复现 vision+tools 问题）",
+            "save_llm_logs": "bool，默认 true；false 时不写入 llm_logs/admin_vision_test_*（仍返回 vision_test_run_id）",
+        },
+        "llm_logs_note": "落盘文件名含 vision_test_kind 与 run_id，例如 admin_vision_test_image_understanding_<run>_stream*.json；与 FLOPS_DEBUG_LLM_LOGS 无关。",
+    }
+
+
+@app.post("/api/admin/vision-test/run")
+async def admin_vision_test_run(
+    body: Optional[Dict[str, Any]] = Body(None),
+    user_id: str = Depends(get_current_user_id),
+):
+    """
+    管理员：对指定 logical model_id 跑一次看图任务（OpenAI 式 image_url），
+    再用裁判模型（FLOPS_VISION_TEST_JUDGE_MODEL）对被测回复打分。
+    body: { "model_id", "test_kind": image_understanding | text_reading, "skip_judge", ... }
+    """
+    key = f"user:{user_id}"
+    if not redis_client_user.exists(key):
+        raise HTTPException(status_code=404, detail="User not found")
+    user = json.loads(redis_client_user.get(key))
+    if user.get("id") not in ADMIN_USER_IDS:
+        raise HTTPException(status_code=403, detail="Access denied. Admin only.")
+
+    b = body if isinstance(body, dict) else {}
+    model_logical = str(b.get("model_id") or "").strip()
+    if not model_logical:
+        raise HTTPException(status_code=400, detail="model_id is required")
+    test_kind = str(b.get("test_kind") or "image_understanding").strip()
+    if test_kind not in _VISION_TEST_KINDS:
+        raise HTTPException(
+            status_code=400,
+            detail="test_kind must be image_understanding or text_reading",
+        )
+    skip_judge = bool(b.get("skip_judge"))
+    simulate_full = bool(b.get("simulate_full_agent_context") or b.get("simulate_agent_context"))
+    _save_raw = b.get("save_llm_logs")
+    save_llm_logs = True if _save_raw is None else bool(_save_raw)
+    vt_run_id = uuid.uuid4().hex[:16]
+
+    if test_kind == "text_reading":
+        image_url = FLOPS_ADMIN_VISION_TEST_TEXT_READING_IMAGE_URL
+        user_prompt = FLOPS_VISION_TEST_TEXT_READING_USER_PROMPT
+        rubric = FLOPS_VISION_TEST_TEXT_READING_RUBRIC
+        cap_branch = "text_reading"
+        judge_goal = "请判断被测模型是否合格（被测回复是否覆盖基准中的全部 7 条记录且金额等数字正确）。"
+    else:
+        image_url = FLOPS_ADMIN_VISION_TEST_IMAGE_URL
+        user_prompt = FLOPS_VISION_TEST_USER_PROMPT
+        rubric = FLOPS_VISION_TEST_RUBRIC
+        cap_branch = "image_understanding"
+        judge_goal = "请判断被测模型是否合格（是否真的利用了图像信息）。"
+
+    try:
+        lm_model, lm_kw = _get_litellm_model_and_kwargs(model_logical)
+    except Exception as exc:
+        return {
+            "ok": False,
+            "error": f"解析模型参数失败: {exc}",
+            "model_id": model_logical,
+            "vision_test_kind": test_kind,
+            **_vision_capability_skip_response(test_kind, "model_resolve_failed"),
+        }
+
+    safe_kw = {k: v for k, v in (lm_kw or {}).items() if k != "api_key"}
+    tools_for_llm: Optional[List[Dict[str, Any]]] = None
+    agent_meta: Optional[Dict[str, Any]] = None
+    admin_uid = str(user.get("id") or user_id or "").strip()
+
+    if simulate_full:
+        try:
+            msgs, tools_for_llm, agent_meta = _build_admin_vision_test_full_agent_like_messages_and_tools(
+                admin_uid,
+                image_url,
+                user_prompt,
+            )
+        except Exception as exc:
+            return {
+                "ok": False,
+                "error": f"组装主对话式上下文失败: {exc}",
+                "model_id": model_logical,
+                "simulate_full_agent_context": True,
+                "vision_test_run_id": vt_run_id,
+                "vision_test_kind": test_kind,
+                "image_url": image_url,
+                **_vision_capability_skip_response(test_kind, "context_build_failed"),
+            }
+    else:
+        msgs = _admin_vision_test_multimodal_messages(image_url, user_prompt)
+
+    try:
+        subject_reply, thinking_trace = await _admin_vision_test_subject_litellm_with_llm_logs(
+            vt_run_id=vt_run_id,
+            vision_test_kind=test_kind,
+            admin_user_id=admin_uid,
+            model_logical=model_logical,
+            lm_model=lm_model,
+            lm_kw=lm_kw,
+            messages=msgs,
+            tools=tools_for_llm,
+            simulate_full_agent_context=simulate_full,
+            save_llm_logs=save_llm_logs,
+        )
+    except Exception as exc:
+        _flat = _persist_vision_capability(
+            model_logical, cap_branch, False, vision_test_run_id=vt_run_id
+        )
+        return {
+            "ok": False,
+            "model_id": model_logical,
+            "litellm_model": lm_model,
+            "litellm_kwargs_preview": safe_kw,
+            "error": str(exc),
+            "via": "litellm.acompletion vision (stream=True)",
+            "simulate_full_agent_context": simulate_full,
+            "agent_context_meta": agent_meta,
+            "tools_in_request": len(tools_for_llm) if tools_for_llm else 0,
+            "vision_test_run_id": vt_run_id,
+            "vision_test_kind": test_kind,
+            "image_url": image_url,
+            "llm_logs_saved": save_llm_logs,
+            **_vision_capability_ok_response(test_kind, _flat),
+        }
+
+    _n_tools = len(tools_for_llm) if tools_for_llm else 0
+    out: Dict[str, Any] = {
+        "ok": True,
+        "vision_test_run_id": vt_run_id,
+        "vision_test_kind": test_kind,
+        "llm_logs_saved": save_llm_logs,
+        "model_id": model_logical,
+        "litellm_model": lm_model,
+        "litellm_kwargs_preview": safe_kw,
+        "image_url": image_url,
+        "subject_reply": subject_reply if subject_reply else "(空内容)",
+        "thinking": thinking_trace or None,
+        "simulate_full_agent_context": simulate_full,
+        "agent_context_meta": agent_meta,
+        "tools_in_request": _n_tools,
+        "via": (
+            f"litellm.acompletion vision (stream=True, full_agent_context, tools={_n_tools})"
+            if simulate_full
+            else "litellm.acompletion vision (stream=True, no tools)"
+        ),
+    }
+
+    if skip_judge:
+        out["pass"] = None
+        out["judge"] = None
+        out.update(_vision_capability_skip_response(test_kind, "skip_judge"))
+        return out
+
+    try:
+        judge = await _admin_run_vision_test_judge(
+            subject_reply or "", user_prompt, rubric, judge_goal=judge_goal
+        )
+    except Exception as exc:
+        out["pass"] = False
+        out["judge_error"] = str(exc)
+        out["judge"] = None
+        _flat = _persist_vision_capability(
+            model_logical, cap_branch, False, vision_test_run_id=vt_run_id
+        )
+        out.update(_vision_capability_ok_response(test_kind, _flat))
+        return out
+
+    out["judge"] = judge
+    out["pass"] = bool(judge.get("pass"))
+    _flat = _persist_vision_capability(
+        model_logical, cap_branch, out["pass"], vision_test_run_id=vt_run_id
+    )
+    out.update(_vision_capability_ok_response(test_kind, _flat))
+    return out
 
 
 @app.get("/api/admin/messages")
@@ -8393,7 +9233,7 @@ async def chat_stream(
         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 用户ID: {user_id}, 对话ID: {conversation_id}")
 
         is_chat_v2 = str(http_request.url.path or "").endswith("/chat_v2")
-        message = request.get("message", "").strip()
+        message = _normalize_client_chat_message(request.get("message"))
         regenerate = request.get("regenerate") is True
         request_device_id = (request.get("device_id") or "").strip()
         active_device_id = request_device_id or (x_flops_device_id or "").strip()
@@ -8410,7 +9250,7 @@ async def chat_stream(
             logger.error(f"[{request_id}] {get_time_offset(request_start_time)} 对话不存在: {conversation_id}")
             raise HTTPException(status_code=404, detail="Conversation not found")
 
-        if is_chat_v2 and (subscribe_only or (not message and not regenerate)):
+        if is_chat_v2 and (subscribe_only or (not _client_chat_message_nonempty(message) and not regenerate)):
             run = await _chat_v2_get_run(user_id, conversation_id, run_id_from_client)
             if run is None:
                 if run_id_from_client:
@@ -8439,13 +9279,35 @@ async def chat_stream(
                 },
             )
 
-        if not regenerate and not message:
+        if not regenerate and not _client_chat_message_nonempty(message):
             logger.warning(f"[{request_id}] {get_time_offset(request_start_time)} 消息为空，返回400错误")
             raise HTTPException(status_code=400, detail="Message is required")
-        
+
+        if isinstance(message, list):
+            _n_img = sum(1 for p in message if isinstance(p, dict) and p.get("type") == "image_url")
+            if _n_img > _chat_multimodal_max_images():
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"单条消息图片数量超过上限（最多 {_chat_multimodal_max_images()} 张）",
+                )
+
         if not regenerate:
-            logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 用户消息: {message[:100]}{'...' if len(message) > 100 else ''}")
-            logger.info(f"[{request_id}] {get_time_offset(request_start_time)} [用户消息全文]\n{message}")
+            if isinstance(message, str):
+                _prev = message[:100] + ("..." if len(message) > 100 else "")
+                logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 用户消息: {_prev}")
+                logger.info(f"[{request_id}] {get_time_offset(request_start_time)} [用户消息全文]\n{message}")
+            else:
+                _txt = _extract_text_from_message_content(message)
+                _prev = _txt[:100] + ("..." if len(_txt) > 100 else "")
+                _nimg = sum(
+                    1 for p in message if isinstance(p, dict) and p.get("type") == "image_url"
+                )
+                logger.info(
+                    f"[{request_id}] {get_time_offset(request_start_time)} 用户消息(多模态): {_prev or '(无文字)'} 含图 {_nimg} 张"
+                )
+                logger.info(
+                    f"[{request_id}] {get_time_offset(request_start_time)} [用户消息 multimodal 共 {len(message)} 段]"
+                )
         
         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 从Redis加载对话数据")
         conversation = load_merged_conversation(redis_client_user, key)
@@ -8533,7 +9395,15 @@ async def chat_stream(
             
             # 如果是第一条消息，更新对话标题
             if len(messages) == 1:
-                conversation["title"] = message[:50]  # 使用前50个字符作为标题
+                if isinstance(message, str):
+                    conversation["title"] = message[:50]
+                else:
+                    _tb = _extract_text_from_message_content(message) or (
+                        "图片" if any(
+                            isinstance(p, dict) and p.get("type") == "image_url" for p in message
+                        ) else "新对话"
+                    )
+                    conversation["title"] = _tb[:50]
                 stream_initial_title = conversation["title"]
                 logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 这是第一条消息，设置对话标题: {conversation['title']}")
             
@@ -8885,7 +9755,16 @@ async def chat_stream(
                         msgs_before_context_cache, model_for_user
                     )
                     dashscope_explicit_cache_attempted = call_messages is not msgs_before_context_cache
-    
+
+                    _omit_tools_for_vision = _vision_multimodal_step0_should_omit_tools(step, call_messages)
+                    _tools_for_request = [] if _omit_tools_for_vision else available_tools
+                    if _omit_tools_for_vision:
+                        logger.info(
+                            f"[{request_id}] {get_time_offset(request_start_time)} "
+                            "多模态首轮本步不传 tools（避免部分供应商丢图）；"
+                            "若需强制带工具请设 FLOPS_CHAT_VISION_WITH_TOOLS=1"
+                        )
+
                     _write_llm_request_log(
                         tag=f"chat_{request_id}_step{step + 1}_stream",
                         payload={
@@ -8896,7 +9775,8 @@ async def chat_stream(
                             "step": step + 1,
                             "model": model_for_user,
                             "messages": call_messages,
-                            "tools": available_tools,
+                            "tools": _tools_for_request,
+                            "vision_step_omits_tools": _omit_tools_for_vision,
                             "stream": True,
                             "context_cache": {
                                 "dashscope_explicit_attempted": dashscope_explicit_cache_attempted,
@@ -8908,14 +9788,19 @@ async def chat_stream(
                     _lm_model, _lm_kw = _get_litellm_model_and_kwargs(model_for_user)
                     _stream_kw = dict(_lm_kw)
                     _stream_kw.update(stream_extra_kwargs_for_usage(model_for_user))
-                    logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 请求 LLM acompletion stream=True（供应商将收到 stream: true 参数）")
-                    stream_response = await litellm.acompletion(
-                        model=_lm_model,
-                        messages=call_messages,
-                        tools=available_tools,  # 使用动态构建的工具列表
-                        stream=True,  # 使用流式调用
-                        **_stream_kw,
+                    logger.info(
+                        f"[{request_id}] {get_time_offset(request_start_time)} "
+                        f"请求 LLM acompletion stream=True（tools={'omit' if _omit_tools_for_vision else len(available_tools)}）"
                     )
+                    _completion_kw: Dict[str, Any] = {
+                        "model": _lm_model,
+                        "messages": call_messages,
+                        "stream": True,
+                        **_stream_kw,
+                    }
+                    if not _omit_tools_for_vision:
+                        _completion_kw["tools"] = available_tools
+                    stream_response = await litellm.acompletion(**_completion_kw)
                     
                     # 用于收集完整响应信息
                     tool_message_content = ""
