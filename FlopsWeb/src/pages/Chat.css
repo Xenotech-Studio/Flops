@@ -252,6 +252,8 @@
   --cowriter-doc-tab-shadow-pad: 22px;
   /* 多标签等分变窄；窄到此后轨道变宽触发横向滚动 */
   --cowriter-doc-tab-min-width: 72px;
+  /* Paper：底渐变从此高度起向上淡入，避开底部 PDF/HTML 切换、页数/缩放条与 safe-area（与 paper-view-mode-row--bottom 大致对齐） */
+  --cowriter-doc-paper-bottom-fade-offset: calc(60px + max(14px, env(safe-area-inset-bottom, 0px)));
   position: relative;
   display: flex;
   flex-direction: column;
@@ -361,6 +363,27 @@ html[data-theme="dark"] .cowriter-doc-pane {
 
 .cowriter-doc-floating-bar > * {
   pointer-events: auto;
+}
+
+/* 单文档 Paper：HTML/PDF 切换顶栏水平居中（Portal 挂到 .flowdoc-paper-header-slot） */
+.cowriter-doc-floating-bar > .cowriter-doc-paper-header-center {
+  pointer-events: none;
+}
+
+.cowriter-doc-paper-header-center {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.cowriter-doc-paper-header-center .flowdoc-paper-header-slot {
+  pointer-events: auto;
+  min-height: 1px;
 }
 
 /* tab 列：灰色圆角在 scroll 视口上固定，横向滚动只带动内部透明轨道（与 Desktop cowriter-desktop.css 一致） */
@@ -1095,11 +1118,15 @@ html[data-theme="dark"] .cowriter-doc-pane-close:hover {
   min-height: 0;
   height: auto;
   max-height: none;
+  /* 与 .cowriter-rich-editor-wrap 同：顶缘让开 --cowriter-rich-editor-top-gap，与顶渐变起点对齐；不占内层滚动 padding */
+  margin-top: var(--cowriter-rich-editor-top-gap, 12px);
 }
 
-/* 正文区顶/底：仅均匀渐变（无纯色带），高度与聊天 composer 上沿渐变一致 */
+/* 正文区顶/底：仅均匀渐变（无纯色带），高度与聊天 composer 上沿渐变一致；Paper 与富文本一致 */
 .cowriter-doc-pane-body--rich::before,
-.cowriter-doc-pane-body--rich::after {
+.cowriter-doc-pane-body--rich::after,
+.cowriter-doc-pane-body--paper::before,
+.cowriter-doc-pane-body--paper::after {
   content: '';
   position: absolute;
   left: 0;
@@ -1109,7 +1136,8 @@ html[data-theme="dark"] .cowriter-doc-pane-close:hover {
   z-index: 2;
 }
 
-.cowriter-doc-pane-body--rich::before {
+.cowriter-doc-pane-body--rich::before,
+.cowriter-doc-pane-body--paper::before {
   top: var(--cowriter-rich-editor-top-gap, 12px);
   background: linear-gradient(to bottom, var(--color-bg), transparent);
 }
@@ -1119,7 +1147,13 @@ html[data-theme="dark"] .cowriter-doc-pane-close:hover {
   background: linear-gradient(to top, var(--color-bg), transparent);
 }
 
-.cowriter-doc-pane-body--rich > * {
+.cowriter-doc-pane-body--paper::after {
+  bottom: var(--cowriter-doc-paper-bottom-fade-offset);
+  background: linear-gradient(to top, var(--color-bg), transparent);
+}
+
+.cowriter-doc-pane-body--rich > *,
+.cowriter-doc-pane-body--paper > * {
   position: relative;
   z-index: 0;
 }
