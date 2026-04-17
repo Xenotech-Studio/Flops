@@ -252,8 +252,6 @@
   --cowriter-doc-tab-shadow-pad: 22px;
   /* 多标签等分变窄；窄到此后轨道变宽触发横向滚动 */
   --cowriter-doc-tab-min-width: 72px;
-  /* Paper：底渐变用 mask 在底部留出该高度不叠色，避开切换条/页数缩放与 safe-area；条带仍 bottom:0 贴底 */
-  --cowriter-doc-paper-bottom-fade-offset: calc(60px + max(14px, env(safe-area-inset-bottom, 0px)));
   position: relative;
   display: flex;
   flex-direction: column;
@@ -1122,7 +1120,7 @@ html[data-theme="dark"] .cowriter-doc-pane-close:hover {
   margin-top: var(--cowriter-rich-editor-top-gap, 12px);
 }
 
-/* 正文区顶/底：仅均匀渐变（无纯色带），高度与聊天 composer 上沿渐变一致；Paper 底条见下条（贴底 + mask） */
+/* 正文区顶/底：仅均匀渐变（无纯色带）；Paper 底条在 PDF/HTML 视口内（见 .paper-pdfjs-root::after） */
 .cowriter-doc-pane-body--rich::before,
 .cowriter-doc-pane-body--rich::after,
 .cowriter-doc-pane-body--paper::before {
@@ -1146,47 +1144,27 @@ html[data-theme="dark"] .cowriter-doc-pane-close:hover {
   background: linear-gradient(to top, var(--color-bg), transparent);
 }
 
-.cowriter-doc-pane-body--paper::after {
-  content: '';
-  position: absolute;
-  left: 0;
-  right: var(--chat-main-scrollbar-gutter, 12px);
-  bottom: 0;
-  height: calc(
-    var(--cowriter-doc-paper-bottom-fade-offset) + var(--chat-composer-backdrop-fade-height, 40px)
-  );
-  pointer-events: none;
-  z-index: 2;
-  /*
-   * 底边贴卡片：bottom:0；mask 盖住底栏高度不叠色。
-   * 色标在「底栏顶」处为实色，再向上淡出；避免 bg=白在伪元素最底边、被 mask 掉后可见段从淡色起跳（像悬空）。
-   */
-  background: linear-gradient(
-    to top,
-    transparent 0px,
-    var(--color-bg) var(--cowriter-doc-paper-bottom-fade-offset),
-    transparent 100%
-  );
-  -webkit-mask-image: linear-gradient(
-    to top,
-    transparent 0,
-    transparent var(--cowriter-doc-paper-bottom-fade-offset),
-    #000 var(--cowriter-doc-paper-bottom-fade-offset),
-    #000 100%
-  );
-  mask-image: linear-gradient(
-    to top,
-    transparent 0,
-    transparent var(--cowriter-doc-paper-bottom-fade-offset),
-    #000 var(--cowriter-doc-paper-bottom-fade-offset),
-    #000 100%
-  );
-}
-
 .cowriter-doc-pane-body--rich > *,
 .cowriter-doc-pane-body--paper > * {
   position: relative;
   z-index: 0;
+}
+
+/*
+ * Cowriter Paper：底渐变贴在 PDF/HTML 阅读区底边（与 .cowriter-doc-pane-body--rich::after 同款），
+ * 画在视口内以免盖住整块 editor；z-index:4 低于页数/缩放/HTML dock（≥5）。
+ */
+.cowriter-doc-pane-body--paper .paper-pdfjs-root::after,
+.cowriter-doc-pane-body--paper .paper-html-view::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: var(--chat-composer-backdrop-fade-height, 40px);
+  pointer-events: none;
+  z-index: 4;
+  background: linear-gradient(to top, var(--color-bg), transparent);
 }
 
 .cowriter-rich-editor-wrap {
