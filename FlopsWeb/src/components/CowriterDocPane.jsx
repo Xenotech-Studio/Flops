@@ -120,6 +120,8 @@ function CowriterSingleDocSession({
   focusAnchorRequest,
   onFocusAnchorHandled,
   chromeTextPreset,
+  paperViewModeTogglePlacement = 'bottom',
+  paperHeaderSlotId = 'flowdoc-paper-header-slot',
 }) {
   const id = typeof docId === 'string' ? docId.trim() : '';
 
@@ -286,7 +288,8 @@ function CowriterSingleDocSession({
             onPaperMetaChange={setPaperMeta}
             getAuthHeaders={getAuthHeaders}
             serverBaseUrl={serverBaseUrl}
-            viewModeTogglePlacement="bottom"
+            viewModeTogglePlacement={paperViewModeTogglePlacement}
+            paperHeaderSlotId={paperHeaderSlotId}
           />
         </div>
       );
@@ -368,6 +371,11 @@ export default function CowriterDocPane({
   onChromeTextPresetChange,
 }) {
   const ids = useMemo(() => (Array.isArray(openDocIds) ? openDocIds : []), [openDocIds]);
+  const cowriterPaperHeaderSlotId = useMemo(
+    () => `cowriter-paper-header-${String(conversationId || '').replace(/[^a-zA-Z0-9_-]/g, '_')}`,
+    [conversationId],
+  );
+  const paperViewModeTogglePlacement = ids.length === 1 ? 'header' : 'bottom';
   const tabsScrollRef = useRef(null);
   const tabsTrackRef = useRef(null);
   const [treeSidebarOpen, setTreeSidebarOpen] = useState(false);
@@ -544,6 +552,11 @@ export default function CowriterDocPane({
         onOpenDocument={openDocFromTree}
       />
       <div className="cowriter-doc-floating-bar">
+        {ids.length === 1 ? (
+          <div className="cowriter-doc-paper-header-center" aria-hidden="true">
+            <div id={cowriterPaperHeaderSlotId} className="flowdoc-paper-header-slot" />
+          </div>
+        ) : null}
         <div className="cowriter-doc-tabs" role="tablist" aria-label="已打开的文档">
           {tabsScrollOverflowing ? (
             <div className="cowriter-doc-tabs-scroll-shell">
@@ -584,6 +597,8 @@ export default function CowriterDocPane({
             }
             onFocusAnchorHandled={onFocusAnchorHandled}
             chromeTextPreset={chromeTextPreset}
+            paperViewModeTogglePlacement={paperViewModeTogglePlacement}
+            paperHeaderSlotId={cowriterPaperHeaderSlotId}
           />
         ))}
       </div>
