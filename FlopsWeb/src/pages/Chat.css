@@ -1157,20 +1157,28 @@ html[data-theme="dark"] .cowriter-doc-pane-close:hover {
   );
   pointer-events: none;
   z-index: 2;
-  background: linear-gradient(to top, var(--color-bg), transparent);
-  /* 底部一段不显示渐变（按钮区），其余仍从卡片底边向上算高度，视觉上贴底 */
+  /*
+   * 底边贴卡片：bottom:0；mask 盖住底栏高度不叠色。
+   * 色标在「底栏顶」处为实色，再向上淡出；避免 bg=白在伪元素最底边、被 mask 掉后可见段从淡色起跳（像悬空）。
+   */
+  background: linear-gradient(
+    to top,
+    transparent 0px,
+    var(--color-bg) var(--cowriter-doc-paper-bottom-fade-offset),
+    transparent 100%
+  );
   -webkit-mask-image: linear-gradient(
     to top,
     transparent 0,
     transparent var(--cowriter-doc-paper-bottom-fade-offset),
-    #000 calc(var(--cowriter-doc-paper-bottom-fade-offset) + 6px),
+    #000 var(--cowriter-doc-paper-bottom-fade-offset),
     #000 100%
   );
   mask-image: linear-gradient(
     to top,
     transparent 0,
     transparent var(--cowriter-doc-paper-bottom-fade-offset),
-    #000 calc(var(--cowriter-doc-paper-bottom-fade-offset) + 6px),
+    #000 var(--cowriter-doc-paper-bottom-fade-offset),
     #000 100%
   );
 }
