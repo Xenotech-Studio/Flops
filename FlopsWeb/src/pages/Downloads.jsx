@@ -34,7 +34,8 @@ export default function Downloads() {
   const [err, setErr] = useState('');
 
   const [desktopWin, setDesktopWin] = useState(null);
-  const [desktopMac, setDesktopMac] = useState(null);
+  const [desktopMacArm64, setDesktopMacArm64] = useState(null);
+  const [desktopMacX64, setDesktopMacX64] = useState(null);
   const [androidLatest, setAndroidLatest] = useState(null);
   const [cliInfo, setCliInfo] = useState(null);
 
@@ -61,9 +62,10 @@ export default function Downloads() {
     setErr('');
     (async () => {
       try {
-        const [winRes, macRes, androidRes, cliRes] = await Promise.allSettled([
+        const [winRes, macArmRes, macX64Res, androidRes, cliRes] = await Promise.allSettled([
           fetch(`${API_DESKTOP_RELEASES}?platform=win32`).then((r) => r.json().then((j) => ({ ok: r.ok, j, r }))),
-          fetch(`${API_DESKTOP_RELEASES}?platform=darwin`).then((r) => r.json().then((j) => ({ ok: r.ok, j, r }))),
+          fetch(`${API_DESKTOP_RELEASES}?platform=darwin-arm64`).then((r) => r.json().then((j) => ({ ok: r.ok, j, r }))),
+          fetch(`${API_DESKTOP_RELEASES}?platform=darwin-x64`).then((r) => r.json().then((j) => ({ ok: r.ok, j, r }))),
           fetch(API_ANDROID_LATEST).then((r) => r.json().then((j) => ({ ok: r.ok, j, r }))),
           fetch(API_CLI_INFO).then((r) => r.json().then((j) => ({ ok: r.ok, j, r }))),
         ]);
@@ -71,16 +73,20 @@ export default function Downloads() {
         if (cancelled) return;
 
         const win = winRes.status === 'fulfilled' && winRes.value.ok ? pickFirst(winRes.value.j) : null;
-        const mac = macRes.status === 'fulfilled' && macRes.value.ok ? pickFirst(macRes.value.j) : null;
+        const macArm =
+          macArmRes.status === 'fulfilled' && macArmRes.value.ok ? pickFirst(macArmRes.value.j) : null;
+        const macX64 =
+          macX64Res.status === 'fulfilled' && macX64Res.value.ok ? pickFirst(macX64Res.value.j) : null;
         const and = androidRes.status === 'fulfilled' && androidRes.value.ok ? androidRes.value.j : null;
         const cli = cliRes.status === 'fulfilled' && cliRes.value.ok ? cliRes.value.j : null;
 
         setDesktopWin(win);
-        setDesktopMac(mac);
+        setDesktopMacArm64(macArm);
+        setDesktopMacX64(macX64);
         setAndroidLatest(and);
         setCliInfo(cli);
 
-        if (!win && !mac && !and && !cli) {
+        if (!win && !macArm && !macX64 && !and && !cli) {
           setErr('暂无可用下载（可能尚未发布，或服务端未启用分发接口）。');
         }
       } catch (e) {
@@ -101,11 +107,17 @@ export default function Downloads() {
     return `/api/desktop-update/${safeEncodePathSegment(fn)}`;
   }, [desktopWin]);
 
-  const desktopMacDownload = useMemo(() => {
-    const fn = desktopMac?.filename_dmg || desktopMac?.filename;
+  const desktopMacArm64Download = useMemo(() => {
+    const fn = desktopMacArm64?.filename_dmg || desktopMacArm64?.filename;
     if (!fn) return null;
     return `/api/desktop-update/${safeEncodePathSegment(fn)}`;
-  }, [desktopMac]);
+  }, [desktopMacArm64]);
+
+  const desktopMacX64Download = useMemo(() => {
+    const fn = desktopMacX64?.filename_dmg || desktopMacX64?.filename;
+    if (!fn) return null;
+    return `/api/desktop-update/${safeEncodePathSegment(fn)}`;
+  }, [desktopMacX64]);
 
   const androidDownload = useMemo(() => {
     const fn = androidLatest?.filename;
@@ -177,23 +189,39 @@ export default function Downloads() {
               </div>
 
               <div className="downloads-split-col">
-                <div className="downloads-platform">macOS</div>
+                <div className="downloads-platform">macOS（Apple 芯片）</div>
                 <div className="downloads-meta">
-                  <span className="downloads-meta-item">版本：{desktopMac?.version || '—'}</span>
-                  <span className="downloads-meta-item">大小：{fmtBytes(desktopMac?.size)}</span>
+                  <span className="downloads-meta-item">版本：{desktopMacArm64?.version || '—'}</span>
+                  <span className="downloads-meta-item">大小：{fmtBytes(desktopMacArm64?.size)}</span>
                 </div>
-                {desktopMacDownload ? (
-                  <a className="downloads-primary" href={desktopMacDownload}>
-                    下载 macOS 安装包（DMG）
+                {desktopMacArm64Download ? (
+                  <a className="downloads-primary" href={desktopMacArm64Download}>
+                    下载 DMG
                   </a>
                 ) : (
-                  <div className="downloads-muted">暂无已发布 macOS 包</div>
+                  <div className="downloads-muted">暂无已发布 Apple 芯片包</div>
+                )}
+              </div>
+
+              <div className="downloads-split-col">
+                <div className="downloads-platform">macOS（Intel）</div>
+                <div className="downloads-meta">
+                  <span className="downloads-meta-item">版本：{desktopMacX64?.version || '—'}</span>
+                  <span className="downloads-meta-item">大小：{fmtBytes(desktopMacX64?.size)}</span>
+                </div>
+                {desktopMacX64Download ? (
+                  <a className="downloads-primary" href={desktopMacX64Download}>
+                    下载 DMG
+                  </a>
+                ) : (
+                  <div className="downloads-muted">暂无已发布 Intel 包</div>
                 )}
               </div>
             </div>
 
             <div className="downloads-footnote">
-              桌面端更新文件通过 <code>/api/desktop-update</code> 分发；macOS 以 DMG 供网页下载（应用内更新使用 ZIP）。
+              桌面端通过 <code>/api/desktop-update</code> 分发；Apple 芯片与 Intel 分开发布记录（<code>darwin-arm64</code> /{' '}
+              <code>darwin-x64</code>）。网页下载为 DMG，应用内更新使用 ZIP。
             </div>
           </div>
 
