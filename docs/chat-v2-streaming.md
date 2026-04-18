@@ -47,6 +47,7 @@
 **1）启动一轮生成**（与 v1 相同请求体）
 
 - Body：`{ "message": "..." }` 或 `{ "regenerate": true, "after_user_index": N }`。
+- 可选 **`client_context`**（对象）：宿主场景（如 FlowDoc CoWriter、未来 FlopsWeb 手动 CoWriter）。校验通过后写入会话 **`conversation.client_context`**，并在每轮 LLM 的 **system 运行时简报** 中注入「【宿主与集成上下文】」段落（不进入用户气泡）。`schema_version` 当前仅 **`1`**；传 **`{}`** 可清除会话内已存上下文。字段与长度限制见 `prompts.normalize_client_context_payload`。
 - 服务端完成对话预处理（写用户消息、Redis、取消键等）后：
   - 新建 `run`，写入 Redis **`active_chat_v2_run_id`**、**`active_chat_v2_run_started_at`**。
   - buffer 首帧通常为 **`type: "v2_run"`**，携带 **`run_id`**，供客户端后续重连。
@@ -75,6 +76,7 @@
 |------|------|
 | `active_chat_v2_run_id` | 当前进行中的 v2 run；无则为空/不存在 |
 | `active_chat_v2_run_started_at` | ISO 时间戳，可选排查用 |
+| `client_context` | 可选；宿主传入并经规范化后的上下文，供 system 简报使用 |
 
 **写入**：worker 启动前写入。  
 **清除**：worker **正常/异常结束**时在 finally 里按 `run_id` 匹配后删除。  
