@@ -1,3 +1,5 @@
+import React from "react";
+
 /**
  * 输入框下方工具行旁：显示尺寸为 1em，由外层 .chat-composer-context-ring-pack 的 font-size
  * 控制，与同行汉字视觉同量级（约 16px）。
