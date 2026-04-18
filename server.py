@@ -149,6 +149,7 @@ from prompts import (
     build_chat_system_prompt_content,
     build_platform_system_body_for_memory_dedupe,
     build_runtime_context_dict,
+    normalize_client_context_payload,
 )
 from agentf_storage import (
     get_agentf_text,
@@ -9459,6 +9460,27 @@ async def chat_stream(
         if flops_auth:
             conversation["flowdoc_auth_header"] = flops_auth
             save_merged_conversation(redis_client_user, key, conversation)
+
+        # 可选：宿主上下文（FlowDoc CoWriter / 未来 FlopsWeb 手动 CoWriter），写入会话并进入 system 运行时简报
+        _raw_client_ctx = request.get("client_context")
+        if _raw_client_ctx is not None:
+            if isinstance(_raw_client_ctx, dict) and len(_raw_client_ctx) == 0:
+                if conversation.pop("client_context", None) is not None:
+                    save_merged_conversation(redis_client_user, key, conversation)
+            elif isinstance(_raw_client_ctx, dict):
+                _norm_cc = normalize_client_context_payload(_raw_client_ctx)
+                if _norm_cc:
+                    conversation["client_context"] = _norm_cc
+                    save_merged_conversation(redis_client_user, key, conversation)
+                else:
+                    logger.warning(
+                        f"[{request_id}] {get_time_offset(request_start_time)} client_context 无效，已忽略"
+                    )
+            else:
+                logger.warning(
+                    f"[{request_id}] {get_time_offset(request_start_time)} client_context 类型无效，已忽略"
+                )
+
         if is_chat_v2:
             existing_run = await _chat_v2_get_run(user_id, conversation_id, run_id_from_client)
             if existing_run is not None and await existing_run.is_active():
@@ -9829,6 +9851,9 @@ async def chat_stream(
                         else {}
                     )
                     active_prompt = str(conversation.get("active_skill_prompt") or "")
+                    _cc_for_runtime = conversation.get("client_context")
+                    if not isinstance(_cc_for_runtime, dict) or not _cc_for_runtime:
+                        _cc_for_runtime = None
                     runtime_dict = build_runtime_context_dict(
                         opened_tool_packages=opened_packages,
                         tool_catalog=get_tool_catalog_json(include_root=True, include_parameters=False),
@@ -9862,6 +9887,7 @@ async def chat_stream(
                         skill_tool_package_overlay=skill_overlay,
                         active_skill_meta=active_meta,
                         active_skill_prompt=active_prompt,
+                        client_context=_cc_for_runtime,
                     )
                     bound_agent_id = str(conversation.get("bound_agent_id") or "").strip()
                     if not bound_agent_id:

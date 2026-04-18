@@ -172,6 +172,128 @@ def _format_glossary(glossary: Optional[Dict[str, str]]) -> str:
     return "\n## 术语（后面简报里会用到，先说明一下）\n" + "\n".join(lines) + "\n"
 
 
+# chat_v2 可选 body.client_context：长度与条数上限，防止恶意超大 payload
+_CLIENT_CONTEXT_MAX_HINTS = 10
+_CLIENT_CONTEXT_MAX_HINT_CHARS = 280
+_CLIENT_CONTEXT_MAX_SURFACE_CHARS = 120
+_CLIENT_CONTEXT_MAX_INTEGRATION_CHARS = 64
+_CLIENT_CONTEXT_MAX_DOC_ID_CHARS = 128
+_CLIENT_CONTEXT_MAX_DOC_TITLE_CHARS = 300
+_CLIENT_CONTEXT_MAX_URL_HINT_CHARS = 500
+_CLIENT_CONTEXT_SCHEMA_VERSION = 1
+
+
+def normalize_client_context_payload(raw: Any) -> Optional[Dict[str, Any]]:
+    """
+    校验并规范化 POST /chat_v2 的 client_context。
+    返回 None 表示无效（调用方应忽略，不覆盖会话内已有上下文）。
+    允许字段缺省；至少须含 schema_version 及一项有效业务字段（surface、cowriter、hints 等）。
+    """
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        return None
+    try:
+        sv = int(raw.get("schema_version", _CLIENT_CONTEXT_SCHEMA_VERSION))
+    except (TypeError, ValueError):
+        return None
+    if sv != _CLIENT_CONTEXT_SCHEMA_VERSION:
+        return None
+
+    out: Dict[str, Any] = {"schema_version": _CLIENT_CONTEXT_SCHEMA_VERSION}
+
+    surface = raw.get("surface")
+    if surface is not None:
+        s = str(surface).strip()[:_CLIENT_CONTEXT_MAX_SURFACE_CHARS]
+        if s:
+            out["surface"] = s
+
+    integration = raw.get("integration")
+    if integration is not None:
+        s = str(integration).strip()[:_CLIENT_CONTEXT_MAX_INTEGRATION_CHARS]
+        if s:
+            out["integration"] = s
+
+    cw = raw.get("cowriter")
+    if isinstance(cw, dict) and cw:
+        cow: Dict[str, Any] = {}
+        mode = cw.get("mode")
+        if mode is not None:
+            m = str(mode).strip()[:_CLIENT_CONTEXT_MAX_INTEGRATION_CHARS]
+            if m:
+                cow["mode"] = m
+        ad = cw.get("active_document")
+        if isinstance(ad, dict) and ad:
+            doc: Dict[str, Any] = {}
+            did = ad.get("id")
+            if did is not None and str(did).strip():
+                doc["id"] = str(did).strip()[:_CLIENT_CONTEXT_MAX_DOC_ID_CHARS]
+            title = ad.get("title")
+            if title is not None and str(title).strip():
+                doc["title"] = str(title).strip()[:_CLIENT_CONTEXT_MAX_DOC_TITLE_CHARS]
+            uh = ad.get("url_hint")
+            if uh is not None and str(uh).strip():
+                doc["url_hint"] = str(uh).strip()[:_CLIENT_CONTEXT_MAX_URL_HINT_CHARS]
+            if doc:
+                cow["active_document"] = doc
+        if cow:
+            out["cowriter"] = cow
+
+    hints = raw.get("hints")
+    if isinstance(hints, list) and hints:
+        cleaned: List[str] = []
+        for h in hints[:_CLIENT_CONTEXT_MAX_HINTS]:
+            if h is None:
+                continue
+            t = str(h).strip()
+            if not t:
+                continue
+            cleaned.append(t[:_CLIENT_CONTEXT_MAX_HINT_CHARS])
+        if cleaned:
+            out["hints"] = cleaned
+
+    if len(out) <= 1:
+        return None
+    return out
+
+
+def format_client_context_for_llm(cc: Dict[str, Any]) -> str:
+    """将规范化后的 client_context 格式化为 system 简报内一段可读文本。"""
+    lines: List[str] = []
+    lines.append("【宿主与集成上下文】（只读：由客户端声明；用于区分 Flops 主站与 FlowDoc/CoWriter 等场景）")
+    lines.append("")
+    if cc.get("surface"):
+        lines.append(f"  surface: {cc['surface']}")
+    if cc.get("integration"):
+        lines.append(f"  integration: {cc['integration']}")
+    cow = cc.get("cowriter")
+    if isinstance(cow, dict) and cow:
+        if cow.get("mode"):
+            lines.append(f"  cowriter.mode: {cow['mode']}")
+        ad = cow.get("active_document")
+        if isinstance(ad, dict) and ad:
+            parts = []
+            if ad.get("id"):
+                parts.append(f"id={ad['id']}")
+            if ad.get("title"):
+                parts.append(f"title={ad['title']}")
+            if ad.get("url_hint"):
+                parts.append(f"url_hint={ad['url_hint']}")
+            if parts:
+                lines.append(f"  当前文档: {'; '.join(parts)}")
+    hints = cc.get("hints")
+    if isinstance(hints, list) and hints:
+        lines.append("  倾向与提醒:")
+        for h in hints:
+            lines.append(f"    - {h}")
+    lines.append("")
+    lines.append(
+        "  （说明：若用户问题与上述文档相关，应先阅读文档内容再回答；需要时使用 FlowDoc 文档工具，"
+        "不要假设用户在中立、无文档绑定的 Flops 网页里提问。）"
+    )
+    return "\n".join(lines).rstrip()
+
+
 # 用户尚无任意 agent 的 SOUL 文件时，自动创建 default/SOUL.md 的初始正文（单行，无多余换行）
 DEFAULT_SOUL_SEED_FOR_NEW_USER = (
     "你是 Flops 助手，一名个人助手，具备工具调用与设备操作能力，用于帮助用户解决其提出的各类需求。"
@@ -519,11 +641,13 @@ def build_runtime_context_dict(
     skill_tool_package_overlay: Optional[List[str]] = None,
     active_skill_meta: Optional[Dict[str, Any]] = None,
     active_skill_prompt: Optional[str] = None,
+    client_context: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     仅包含运行时事实的上下文字典。供 format_runtime_context_for_llm 格式化为可读简报后注入第二条 system 消息。
+    client_context 为已规范化的宿主上下文（如 FlowDoc CoWriter），由 chat_v2 写入会话并传入。
     """
-    return {
+    d: Dict[str, Any] = {
         "opened_tool_packages": opened_tool_packages,
         "tool_catalog": tool_catalog,
         "online_executors": online_executors,
@@ -538,6 +662,9 @@ def build_runtime_context_dict(
         "active_skill_meta": dict(active_skill_meta) if isinstance(active_skill_meta, dict) else {},
         "active_skill_prompt": (active_skill_prompt or "") if active_skill_prompt else "",
     }
+    if isinstance(client_context, dict) and client_context:
+        d["client_context"] = dict(client_context)
+    return d
 
 
 def format_runtime_context_for_llm(
@@ -549,6 +676,13 @@ def format_runtime_context_for_llm(
     已打开工具包的注意事项注入在简报内（紧接在「当前已打开的工具包」之后）。
     """
     lines = []
+    cc_raw = runtime_dict.get("client_context") if isinstance(runtime_dict, dict) else None
+    if isinstance(cc_raw, dict) and cc_raw:
+        cc_fmt = format_client_context_for_llm(cc_raw)
+        if cc_fmt:
+            lines.append(cc_fmt)
+            lines.append("")
+
     opened = runtime_dict.get("opened_tool_packages") or []
     executors = runtime_dict.get("online_executors") or []
     default_id = runtime_dict.get("session_default_executor_id")
