@@ -351,14 +351,17 @@ function coreChangelogLinesForBundled(coreChangelog, bundledVersion) {
 
 function desktopRowBuildChangelogMeta(row) {
   const win = row.win32;
-  const dar = row.darwin;
+  const darArm = row.darwinArm64;
+  const darX64 = row.darwinX64;
   const winArt = artifactChangelogLinesForRelease(win?.artifact_changelog, row.version);
-  const darArt = artifactChangelogLinesForRelease(dar?.artifact_changelog, row.version);
+  const darArmArt = artifactChangelogLinesForRelease(darArm?.artifact_changelog, row.version);
+  const darX64Art = artifactChangelogLinesForRelease(darX64?.artifact_changelog, row.version);
+  const darArt = [...darArmArt, ...darX64Art];
   const winStr = JSON.stringify(winArt);
   const darStr = JSON.stringify(darArt);
   const artifactSameAcrossPlatforms = winStr === darStr && (winArt.length > 0 || darArt.length > 0);
-  const bcv = (win?.bundled_core_version || dar?.bundled_core_version || '').trim();
-  const coreBlocks = win?.core_changelog ?? dar?.core_changelog;
+  const bcv = (win?.bundled_core_version || darArm?.bundled_core_version || darX64?.bundled_core_version || '').trim();
+  const coreBlocks = win?.core_changelog ?? darArm?.core_changelog ?? darX64?.core_changelog;
   const coreLines = coreChangelogLinesForBundled(coreBlocks, bcv);
   const artifactCount = artifactSameAcrossPlatforms ? winArt.length : winArt.length + darArt.length;
   const totalCount = artifactCount + coreLines.length;
@@ -415,7 +418,7 @@ function AdminReleaseChangelogModalBody({ kind, meta }) {
                 ) : null}
                 {dMeta.darArt.length > 0 ? (
                   <div className="admin-release-notes-section">
-                    <div className="admin-release-notes-section-title">Mac 包（artifact）</div>
+                    <div className="admin-release-notes-section-title">Mac 包（Apple / Intel artifact）</div>
                     <ul className="admin-release-notes-list">
                       {dMeta.darArt.map((line, i) => (
                         <li key={`m-${i}`}>{line}</li>
@@ -1025,13 +1028,22 @@ function Admin() {
     [getAuthHeaders, loadRnCliReleases],
   );
 
-  // 按版本聚合：每行一个版本，含 win32/darwin 就绪情况
+  // 按版本聚合：每行一个版本，含 win32 / darwin-arm64 / darwin-x64 就绪情况
   const desktopReleasesByVersion = useMemo(() => {
     const map = {};
     for (const r of desktopReleases) {
-      if (!map[r.version]) map[r.version] = { version: r.version, win32: null, darwin: null, latestAt: '' };
+      if (!map[r.version]) {
+        map[r.version] = {
+          version: r.version,
+          win32: null,
+          darwinArm64: null,
+          darwinX64: null,
+          latestAt: '',
+        };
+      }
       if (r.platform === 'win32') map[r.version].win32 = r;
-      if (r.platform === 'darwin') map[r.version].darwin = r;
+      if (r.platform === 'darwin-arm64') map[r.version].darwinArm64 = r;
+      if (r.platform === 'darwin-x64') map[r.version].darwinX64 = r;
       const at = r.uploaded_at || r.release_date || '';
       if (at > (map[r.version].latestAt || '')) map[r.version].latestAt = at;
     }
@@ -3520,7 +3532,7 @@ function Admin() {
             {activeTab === 'desktop' && (
               <div className="admin-desktop-releases">
                 <p className="admin-release-android-hint">
-                  与 <code>yarn build-and-upload</code> 一致：每次上传会提交整份 <code>src/changelog.json</code> 与整份 Core changelog，覆盖服务端记录；点击行末**文档图标**可弹窗查看**该版本**对应的说明摘要。
+                  与 <code>yarn build:upload</code>（Apple 芯片）/ <code>yarn build:upload:mac-x64</code>（Intel）一致：每次上传会提交整份 <code>src/changelog.json</code> 与整份 Core changelog；Mac 分 <code>darwin-arm64</code> 与 <code>darwin-x64</code> 两条记录。点击行末**文档图标**可弹窗查看**该版本**对应的说明摘要。
                 </p>
                 <div className="flex-table-container">
                   <div className="flex-table admin-desktop-releases-table">
@@ -3528,7 +3540,8 @@ function Admin() {
                       <div className="flex-table-cell flex-table-header-cell admin-desktop-col-version">版本</div>
                       <div className="flex-table-cell flex-table-header-cell admin-desktop-col-platform">随包 Core</div>
                       <div className="flex-table-cell flex-table-header-cell admin-desktop-col-platform">Windows</div>
-                      <div className="flex-table-cell flex-table-header-cell admin-desktop-col-platform">Mac</div>
+                      <div className="flex-table-cell flex-table-header-cell admin-desktop-col-platform">Mac Apple</div>
+                      <div className="flex-table-cell flex-table-header-cell admin-desktop-col-platform">Mac Intel</div>
                       <div className="flex-table-cell flex-table-header-cell admin-desktop-col-date">最近上传</div>
                       <div className="flex-table-cell flex-table-header-cell admin-desktop-col-changelog" title="构建时提交的说明">
                         说明
@@ -3546,7 +3559,10 @@ function Admin() {
                             <div key={row.version} className="flex-table-row">
                               <div className="flex-table-cell admin-desktop-version-cell admin-desktop-col-version">{row.version}</div>
                               <div className="flex-table-cell admin-desktop-platform-cell admin-desktop-col-platform">
-                                {row.win32?.bundled_core_version || row.darwin?.bundled_core_version || "—"}
+                                {row.win32?.bundled_core_version ||
+                                  row.darwinArm64?.bundled_core_version ||
+                                  row.darwinX64?.bundled_core_version ||
+                                  '—'}
                               </div>
                               {!row.win32 ? (
                                 <div className="flex-table-cell admin-desktop-platform-cell admin-desktop-col-platform">—</div>
@@ -3566,21 +3582,39 @@ function Admin() {
                                   </span>
                                 </div>
                               )}
-                              {!row.darwin ? (
+                              {!row.darwinArm64 ? (
                                 <div className="flex-table-cell admin-desktop-platform-cell admin-desktop-col-platform">—</div>
                               ) : (
-                                <div className={`flex-table-cell admin-desktop-platform-cell admin-desktop-col-platform ${row.darwin.published ? 'is-published' : 'is-uploaded'}`}>
-                                  <span className="admin-desktop-platform-status-text">{row.darwin.published ? '已发布' : '已上传'}</span>
+                                <div className={`flex-table-cell admin-desktop-platform-cell admin-desktop-col-platform ${row.darwinArm64.published ? 'is-published' : 'is-uploaded'}`}>
+                                  <span className="admin-desktop-platform-status-text">{row.darwinArm64.published ? '已发布' : '已上传'}</span>
                                   <span className="admin-desktop-actions">
-                                    {row.darwin.cos_url && (
-                                      <a href={row.darwin.cos_url} target="_blank" rel="noopener noreferrer" className="admin-desktop-icon-btn" title="下载"><Download size={16} /></a>
+                                    {row.darwinArm64.cos_url && (
+                                      <a href={row.darwinArm64.cos_url} target="_blank" rel="noopener noreferrer" className="admin-desktop-icon-btn" title="下载"><Download size={16} /></a>
                                     )}
-                                    {row.darwin.published ? (
-                                      <button type="button" className="admin-desktop-icon-btn" onClick={() => setDesktopReleasePublished(row.darwin.version, row.darwin.platform, false)} title="取消发布"><X size={16} /></button>
+                                    {row.darwinArm64.published ? (
+                                      <button type="button" className="admin-desktop-icon-btn" onClick={() => setDesktopReleasePublished(row.darwinArm64.version, row.darwinArm64.platform, false)} title="取消发布"><X size={16} /></button>
                                     ) : (
-                                      <button type="button" className="admin-desktop-icon-btn" onClick={() => setDesktopReleasePublished(row.darwin.version, row.darwin.platform, true)} title="发布"><Check size={16} /></button>
+                                      <button type="button" className="admin-desktop-icon-btn" onClick={() => setDesktopReleasePublished(row.darwinArm64.version, row.darwinArm64.platform, true)} title="发布"><Check size={16} /></button>
                                     )}
-                                    <button type="button" className="admin-desktop-icon-btn admin-desktop-icon-btn-danger" onClick={() => setDesktopDeletePending({ version: row.darwin.version, platform: row.darwin.platform, platformLabel: 'Mac' })} title="删除"><Trash2 size={16} /></button>
+                                    <button type="button" className="admin-desktop-icon-btn admin-desktop-icon-btn-danger" onClick={() => setDesktopDeletePending({ version: row.darwinArm64.version, platform: row.darwinArm64.platform, platformLabel: 'Mac（Apple 芯片）' })} title="删除"><Trash2 size={16} /></button>
+                                  </span>
+                                </div>
+                              )}
+                              {!row.darwinX64 ? (
+                                <div className="flex-table-cell admin-desktop-platform-cell admin-desktop-col-platform">—</div>
+                              ) : (
+                                <div className={`flex-table-cell admin-desktop-platform-cell admin-desktop-col-platform ${row.darwinX64.published ? 'is-published' : 'is-uploaded'}`}>
+                                  <span className="admin-desktop-platform-status-text">{row.darwinX64.published ? '已发布' : '已上传'}</span>
+                                  <span className="admin-desktop-actions">
+                                    {row.darwinX64.cos_url && (
+                                      <a href={row.darwinX64.cos_url} target="_blank" rel="noopener noreferrer" className="admin-desktop-icon-btn" title="下载"><Download size={16} /></a>
+                                    )}
+                                    {row.darwinX64.published ? (
+                                      <button type="button" className="admin-desktop-icon-btn" onClick={() => setDesktopReleasePublished(row.darwinX64.version, row.darwinX64.platform, false)} title="取消发布"><X size={16} /></button>
+                                    ) : (
+                                      <button type="button" className="admin-desktop-icon-btn" onClick={() => setDesktopReleasePublished(row.darwinX64.version, row.darwinX64.platform, true)} title="发布"><Check size={16} /></button>
+                                    )}
+                                    <button type="button" className="admin-desktop-icon-btn admin-desktop-icon-btn-danger" onClick={() => setDesktopDeletePending({ version: row.darwinX64.version, platform: row.darwinX64.platform, platformLabel: 'Mac（Intel）' })} title="删除"><Trash2 size={16} /></button>
                                   </span>
                                 </div>
                               )}

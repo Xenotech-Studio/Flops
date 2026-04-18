@@ -464,7 +464,7 @@ button.downloads-primary {
   .downloads-card:nth-child(3) { grid-column: span 12; }
   .downloads-card:nth-child(4) { grid-column: span 12; }
   .downloads-split {
-    grid-template-columns: 1fr 1fr;
+    grid-template-columns: 1fr 1fr 1fr;
   }
 }
 
