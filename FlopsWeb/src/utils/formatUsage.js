@@ -144,3 +144,80 @@ export function getConversationContextCompressMessagePercent(conversation) {
   const pct = Math.round((ei / raw.length) * 100);
   return Math.min(100, Math.max(0, pct));
 }
+
+/** 将正整数格式化为简短中文单位（万），用于 L1 字符提示 */
+function approxChineseChars(n) {
+  const x = Math.max(0, Math.round(Number(n)));
+  if (!Number.isFinite(x)) return '';
+  if (x < 10_000) return String(x);
+  const wan = x / 10_000;
+  const s = wan >= 100 ? wan.toFixed(0) : wan >= 10 ? wan.toFixed(1) : wan.toFixed(2);
+  return `${s.replace(/\.0+$/, '').replace(/(\.\d*?)0+$/, '$1')}万`;
+}
+
+/**
+ * GET /api/conversations/:id 返回的 context_projection_l1：逐字区 L1 相对服务端压缩上限（非模型 token 窗）。
+ */
+export function formatContextProjectionL1Compact(projection) {
+  if (!projection || typeof projection !== 'object') return '';
+  const tail = Number(projection.verbatim_tail_l1_chars);
+  const max = Number(projection.verbatim_max_chars);
+  if (!Number.isFinite(tail) || tail < 0 || !Number.isFinite(max) || max <= 0) return '';
+  const pct = Math.min(100, Math.max(0, Math.round((tail / max) * 100)));
+  return `L1 ${pct}%·${approxChineseChars(tail)}/${approxChineseChars(max)}`;
+}
+
+/**
+ * 环形进度取值：优先逐字区 L1 / 压缩上限；否则用「条数已压缩」比例。
+ */
+export function getComposerContextRingPercent(conversation) {
+  if (!conversation || typeof conversation !== 'object') return null;
+  const p = conversation.context_projection_l1;
+  if (p && typeof p === 'object') {
+    const tail = Number(p.verbatim_tail_l1_chars);
+    const max = Number(p.verbatim_max_chars);
+    if (Number.isFinite(tail) && tail >= 0 && Number.isFinite(max) && max > 0) {
+      return Math.min(100, Math.max(0, (tail / max) * 100));
+    }
+  }
+  return getConversationContextCompressMessagePercent(conversation);
+}
+
+/** 无障碍等场景用的短句（与悬停详情同一信息密度）。 */
+export function formatContextProjectionL1Aria(projection) {
+  if (!projection || typeof projection !== 'object') return '';
+  const tail = Number(projection.verbatim_tail_l1_chars);
+  const max = Number(projection.verbatim_max_chars);
+  if (!Number.isFinite(tail) || tail < 0 || !Number.isFinite(max) || max <= 0) return '';
+  const pct = Math.min(100, Math.max(0, Math.round((tail / max) * 100)));
+  return `逐字 ${approxChineseChars(tail)}/${approxChineseChars(max)}，${pct}%`;
+}
+
+/**
+ * 输入框旁环形进度：悬停详情（短行、少废话）。
+ */
+export function formatContextComposerHoverDetail(conversation, options = {}) {
+  const includeScrollHint = Boolean(options.includeScrollHint);
+  const lines = [];
+  const p = conversation?.context_projection_l1;
+  if (p && typeof p === 'object') {
+    const tail = Number(p.verbatim_tail_l1_chars);
+    const max = Number(p.verbatim_max_chars);
+    if (Number.isFinite(tail) && tail >= 0 && Number.isFinite(max) && max > 0) {
+      const pct = Math.min(100, Math.max(0, Math.round((tail / max) * 100)));
+      lines.push(`逐字 ${approxChineseChars(tail)}/${approxChineseChars(max)} · ${pct}%`);
+    }
+  }
+  const msgPct = getConversationContextCompressMessagePercent(conversation);
+  if (msgPct != null) {
+    lines.push(`约 ${msgPct}% 消息在摘要里`);
+  }
+  if (lines.length === 0) {
+    const ringPct = getComposerContextRingPercent(conversation);
+    if (ringPct != null) lines.push(`约 ${Math.round(ringPct)}%`);
+  }
+  if (includeScrollHint) {
+    lines.push('点击跳转摘要分界');
+  }
+  return lines.join('\n');
+}

@@ -100,6 +100,7 @@ from tools.usage_metering import (
 )
 from tools.usage_aggregation import accumulate_user_usage_for_request, fetch_user_usage_summary
 from tools.conversation_context_compress import (
+    build_context_projection_l1_for_api,
     build_llm_messages_with_context_projection,
     context_compress_enabled,
     maybe_compress_and_update_conversation,
@@ -9166,7 +9167,9 @@ async def get_conversation(conversation_id: str, user_id: str = Depends(get_curr
         conversation["agent_profile"] = get_agent_profile(redis_client_user, user_id, ba)
     else:
         conversation["agent_profile"] = {"agent_id": "", "display_name": "", "call_name": ""}
-    return conversation
+    out = dict(conversation)
+    out["context_projection_l1"] = build_context_projection_l1_for_api(conversation)
+    return out
 
 
 @app.post("/api/conversations/{conversation_id}/cowriter_layout")
