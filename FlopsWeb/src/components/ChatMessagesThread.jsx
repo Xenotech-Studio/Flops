@@ -7,10 +7,8 @@ import {
   ContextCompressDivider,
   UserMessageContent,
 } from '../flops-chat-ui';
-import { formatUsageTiny, formatUsageHoverDetail } from '../utils/formatUsage.js';
+import { formatUsageHoverDetail, formatUsageTiny } from '../utils/formatUsage.js';
 import { isToolPackageNav } from '../utils/chatToolPackageNav.js';
-
-const CONTEXT_COMPRESS_SCROLL_TO_ANCHOR_TITLE = '滚动到「摘要」位置（尽量居中）';
 
 function areChatMessagesThreadPropsEqual(prev, next) {
   return (
@@ -30,12 +28,10 @@ function areChatMessagesThreadPropsEqual(prev, next) {
     prev.usageCurrencyDisplay === next.usageCurrencyDisplay &&
     prev.modelConfigSnapshot === next.modelConfigSnapshot &&
     prev.usageByAssistantIdx === next.usageByAssistantIdx &&
-    prev.contextCompressMessagePercent === next.contextCompressMessagePercent &&
     prev.lastAssistantMessageIndex === next.lastAssistantMessageIndex &&
     prev.contextCompressPlacement === next.contextCompressPlacement &&
     prev.toolCardViewMode === next.toolCardViewMode &&
     prev.requestRegenerate === next.requestRegenerate &&
-    prev.scrollToContextCompressAnchor === next.scrollToContextCompressAnchor &&
     prev.setToolCardMode === next.setToolCardMode &&
     prev.onActivateCowriterFromDoc === next.onActivateCowriterFromDoc &&
     prev.onSafetyDecision === next.onSafetyDecision &&
@@ -61,10 +57,8 @@ function ChatMessagesThreadInner({
   usageCurrencyDisplay,
   modelConfigSnapshot,
   usageByAssistantIdx,
-  contextCompressMessagePercent,
   lastAssistantMessageIndex,
   contextCompressPlacement,
-  scrollToContextCompressAnchor,
   toolCardViewMode,
   setToolCardMode,
   onActivateCowriterFromDoc,
@@ -188,16 +182,6 @@ function ChatMessagesThreadInner({
                 if (b.type === 'text') lastTextBlockIdx = i;
               });
             }
-            const showCompressOnThisAssistant =
-              showTokenUsageInChat &&
-              conversationId &&
-              contextCompressMessagePercent != null &&
-              idx === lastAssistantMessageIndex &&
-              !streaming &&
-              !loading;
-            const compressUsagePart = showCompressOnThisAssistant
-              ? `${contextCompressMessagePercent}%已压缩`
-              : '';
             const segmentTiny =
               showTokenUsageInChat && usageByAssistantIdx[idx]
                 ? formatUsageTiny(usageByAssistantIdx[idx], { currencyMode: usageCurrencyDisplay })
@@ -228,7 +212,7 @@ function ChatMessagesThreadInner({
                         <div className="tool-cards-wrap">
                           {msg.blocks.map((block, blockIdx) => {
                             /* 复制/重新生成：每条已落库的助手气泡都应可用（与 Desktop/Mobile 一致）；
-                             * 用量/「已压缩」仍仅挂在最后一条助手消息上。 */
+                             * 用量提示仍仅挂在最后一条助手消息上。 */
                             const regenOpts =
                               block.type === 'text' && blockIdx === lastTextBlockIdx
                                 ? {
@@ -250,12 +234,6 @@ function ChatMessagesThreadInner({
                               isLastAssistantInThread
                                 ? segmentUsageHoverBase || undefined
                                 : undefined;
-                            const compressHintForBlock =
-                              block.type === 'text' &&
-                              blockIdx === lastTextBlockIdx &&
-                              showCompressOnThisAssistant
-                                ? compressUsagePart || undefined
-                                : undefined;
                             return (
                               <Fragment key={`msg-${idx}-blkwrap-${blockIdx}`}>
                                 {ccInside && ccBlockInsert === blockIdx && blockIdx < msg.blocks.length ? (
@@ -271,13 +249,9 @@ function ChatMessagesThreadInner({
                                   regenOpts,
                                   usageHintForBlock,
                                   usageHoverForBlock,
-                                  compressHintForBlock,
-                                  showCompressOnThisAssistant && blockIdx === lastTextBlockIdx
-                                    ? scrollToContextCompressAnchor
-                                    : null,
-                                  showCompressOnThisAssistant && blockIdx === lastTextBlockIdx
-                                    ? CONTEXT_COMPRESS_SCROLL_TO_ANCHOR_TITLE
-                                    : null,
+                                  null,
+                                  null,
+                                  null,
                                   onActivateCowriterFromDoc,
                                 )}
                               </Fragment>
@@ -293,11 +267,7 @@ function ChatMessagesThreadInner({
                         {lastTextBlockIdx < 0 &&
                         canRegenerate &&
                         onRegenerateForThis &&
-                        !(
-                          showTokenUsageInChat &&
-                          isLastAssistantInThread &&
-                          (segmentTiny || compressUsagePart)
-                        ) ? (
+                        !(showTokenUsageInChat && isLastAssistantInThread && segmentTiny) ? (
                           <div className="markdown-content-toolbar markdown-content-toolbar-end">
                             <button
                               type="button"
@@ -324,10 +294,7 @@ function ChatMessagesThreadInner({
                             </button>
                           </div>
                         ) : null}
-                        {showTokenUsageInChat &&
-                        isLastAssistantInThread &&
-                        (segmentTiny || compressUsagePart) &&
-                        lastTextBlockIdx < 0 ? (
+                        {showTokenUsageInChat && isLastAssistantInThread && segmentTiny && lastTextBlockIdx < 0 ? (
                           <div className="assistant-text-block assistant-usage-toolbar-only">
                             <MarkdownContent
                               text=""
@@ -336,13 +303,6 @@ function ChatMessagesThreadInner({
                               regenerateDisabled={regenDisabled}
                               usageHint={segmentTiny || undefined}
                               usageHoverTitle={segmentUsageHoverBase || undefined}
-                              compressHint={compressUsagePart || undefined}
-                              onCompressClick={
-                                showCompressOnThisAssistant ? scrollToContextCompressAnchor : undefined
-                              }
-                              compressAriaLabel={
-                                showCompressOnThisAssistant ? CONTEXT_COMPRESS_SCROLL_TO_ANCHOR_TITLE : undefined
-                              }
                             />
                           </div>
                         ) : null}
@@ -365,13 +325,6 @@ function ChatMessagesThreadInner({
                             usageHint={isLastAssistantInThread ? segmentTiny || undefined : undefined}
                             usageHoverTitle={
                               isLastAssistantInThread ? segmentUsageHoverBase || undefined : undefined
-                            }
-                            compressHint={isLastAssistantInThread ? compressUsagePart || undefined : undefined}
-                            onCompressClick={
-                              showCompressOnThisAssistant ? scrollToContextCompressAnchor : undefined
-                            }
-                            compressAriaLabel={
-                              showCompressOnThisAssistant ? CONTEXT_COMPRESS_SCROLL_TO_ANCHOR_TITLE : undefined
                             }
                           />
                         </div>
@@ -422,13 +375,6 @@ function ChatMessagesThreadInner({
         })()}
       {!conversationFetchLoading && streaming
         ? (() => {
-            let streamLastTextIdx = -1;
-            for (let i = 0; i < streamBlocks.length; i++) {
-              if (streamBlocks[i]?.type === 'text') streamLastTextIdx = i;
-            }
-            /* 与 FlopsMobile 一致：agent 流式/轮次执行中不在占位气泡上展示「x%已压缩」 */
-            const compressOnStream = false;
-            const streamCompressHint = undefined;
             return (
               <div className="assistant-bubble-wrap">
                 <div className="bubble assistant-bubble">
@@ -445,13 +391,9 @@ function ChatMessagesThreadInner({
                           null,
                           undefined,
                           undefined,
-                          block.type === 'text' && blockIdx === streamLastTextIdx ? streamCompressHint : undefined,
-                          compressOnStream && block.type === 'text' && blockIdx === streamLastTextIdx
-                            ? scrollToContextCompressAnchor
-                            : null,
-                          compressOnStream && block.type === 'text' && blockIdx === streamLastTextIdx
-                            ? CONTEXT_COMPRESS_SCROLL_TO_ANCHOR_TITLE
-                            : null,
+                          null,
+                          null,
+                          null,
                           onActivateCowriterFromDoc,
                         ),
                       )}
@@ -466,9 +408,6 @@ function ChatMessagesThreadInner({
                             .join('')
                             .trim() || (streamingFromResume ? 'Resuming…' : 'Thinking…')
                         }
-                        compressHint={streamCompressHint}
-                        onCompressClick={compressOnStream ? scrollToContextCompressAnchor : undefined}
-                        compressAriaLabel={compressOnStream ? CONTEXT_COMPRESS_SCROLL_TO_ANCHOR_TITLE : undefined}
                       />
                     </div>
                   )}

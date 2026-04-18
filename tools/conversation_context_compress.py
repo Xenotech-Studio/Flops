@@ -157,6 +157,41 @@ def context_compress_verbatim_bounds() -> Dict[str, int]:
     return {"verbatim_min_chars": mn, "verbatim_max_chars": mx}
 
 
+def build_context_projection_l1_for_api(conversation: dict) -> Dict[str, Any]:
+    """
+    只读：计算当前会话在「进主模型 L1 口径」下的投影规模，供 GET 会话等 JSON 附加字段。
+    不参与 Redis 持久化；与 chat_stream 中 build_llm_messages_with_context_projection 的口径一致
+    （不调用 repair，避免在只读 API 上改写会话）。
+    """
+    msgs_raw = conversation.get("messages")
+    msgs: List[dict] = msgs_raw if isinstance(msgs_raw, list) else []
+    fmt = _default_format_metadata
+    bounds = context_compress_verbatim_bounds()
+    enabled = context_compress_enabled()
+
+    tail_start = 0
+    summary_injection = 0
+    active = _get_active_summary(conversation)
+    if active:
+        e = active.get("covers_exclusive_end")
+        summary_text = (active.get("summary_text") or "").strip()
+        if isinstance(e, int) and e >= 0 and e <= len(msgs) and summary_text:
+            tail_start = _adjust_tail_start_for_tool_protocol(msgs, e)
+            summary_injection = len(SUMMARY_SYSTEM_TAG) + len(summary_text)
+
+    tail_chars = _verbatim_slice_char_count(msgs, tail_start, len(msgs), fmt)
+    total_projection = summary_injection + tail_chars
+
+    return {
+        "compress_enabled": enabled,
+        "verbatim_tail_l1_chars": tail_chars,
+        "verbatim_min_chars": bounds["verbatim_min_chars"],
+        "verbatim_max_chars": bounds["verbatim_max_chars"],
+        "summary_injection_l1_chars": summary_injection,
+        "total_projection_l1_chars": total_projection,
+    }
+
+
 def tool_soft_trim_enabled() -> bool:
     """是否对 role=tool 的 content 做头尾保留、中间省略（主模型与压缩摘要均适用）。"""
     return _cfg_bool("FLOPS_TOOL_SOFT_TRIM_ENABLED", True)
@@ -639,7 +674,7 @@ def _default_format_metadata(meta: dict) -> str:
     if meta.get("device_id"):
         parts.append(f"device_id={meta['device_id']}")
     for k, v in meta.items():
-        if k in ("timestamp", "device_id") or v is None:
+        if k in ("timestamp", "device_id", "isMeta") or v is None:
             continue
         parts.append(f"{k}={v}")
     return "; ".join(parts) if parts else ""

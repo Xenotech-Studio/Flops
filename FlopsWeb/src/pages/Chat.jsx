@@ -1,7 +1,9 @@
 import { useState, useEffect, useLayoutEffect, useRef, useMemo, useCallback } from 'react';
 import {
+  formatContextComposerHoverDetail,
   formatConversationUsageHeaderLine,
   formatUsageHoverDetail,
+  getComposerContextRingPercent,
   getConversationContextCompressMessagePercent,
 } from '../utils/formatUsage.js';
 import { flushSync } from 'react-dom';
@@ -24,6 +26,7 @@ import { mergeToolResultChunk } from '../flops-chat-ui/utils/toolResultPatch.js'
 import { useComposerStackedLayout } from '../utils/useComposerStackedLayout.js';
 import ConversationList from '../components/ConversationList';
 import ChatMessagesThread from '../components/ChatMessagesThread.jsx';
+import ComposerContextRing from '../components/ComposerContextRing.jsx';
 import CowriterDocPane from '../components/CowriterDocPane.jsx';
 import ConversationInfoModal from '../components/ConversationInfoModal';
 import AccountMenu from '../components/AccountMenu';
@@ -2601,16 +2604,32 @@ export default function Chat({ routeConversationId }) {
   }, [conversation?.usage_runs, conversation?.messages]);
 
   /** Web 试点：在摘要覆盖边界插入非消息 UI（依赖 GET 会话中的 context_summaries / active） */
-  /** 按原始消息条数计的上下文压缩比例，展示在最后一条助手气泡的用量旁 */
-  const contextCompressMessagePercent = useMemo(
-    () => getConversationContextCompressMessagePercent(conversation),
-    [
-      conversation,
-      conversation?.active_context_summary_id,
-      conversation?.context_summaries,
-      conversation?.messages,
-    ],
-  );
+  /** 会话级上下文：输入框下方右侧环形进度（hover 详情，可点时跳转摘要） */
+  const composerContextMeter = useMemo(() => {
+    if (!showTokenUsageInChat || !conversationId || conversationFetchLoading || !conversation) {
+      return null;
+    }
+    const ringPct = getComposerContextRingPercent(conversation);
+    if (ringPct == null) return null;
+    const msgPct = getConversationContextCompressMessagePercent(conversation);
+    const scrollable = msgPct != null;
+    let hoverDetail = formatContextComposerHoverDetail(conversation, { includeScrollHint: scrollable }).trim();
+    if (!hoverDetail) {
+      hoverDetail = `约 ${Math.round(ringPct)}%`;
+    }
+    const ariaLabel =
+      hoverDetail.replace(/\n/g, ' ').trim() + (scrollable ? ' 点击跳转摘要分界。' : '');
+    return { ringPercent: ringPct, hoverDetail, scrollable, ariaLabel };
+  }, [
+    showTokenUsageInChat,
+    conversationId,
+    conversationFetchLoading,
+    conversation,
+    conversation?.active_context_summary_id,
+    conversation?.context_summaries,
+    conversation?.messages,
+    conversation?.context_projection_l1,
+  ]);
 
   const lastAssistantMessageIndex = useMemo(() => {
     for (let i = messages.length - 1; i >= 0; i--) {
@@ -2781,10 +2800,8 @@ export default function Chat({ routeConversationId }) {
                     usageCurrencyDisplay={usageCurrencyDisplay}
                     modelConfigSnapshot={modelConfigSnapshot}
                     usageByAssistantIdx={usageByAssistantIdx}
-                    contextCompressMessagePercent={contextCompressMessagePercent}
                     lastAssistantMessageIndex={lastAssistantMessageIndex}
                     contextCompressPlacement={contextCompressPlacement}
-                    scrollToContextCompressAnchor={scrollToContextCompressAnchor}
                     toolCardViewMode={toolCardViewMode}
                     setToolCardMode={setToolCardMode}
                     onActivateCowriterFromDoc={onActivateCowriterFromDoc}
@@ -2890,36 +2907,59 @@ export default function Chat({ routeConversationId }) {
                         </button>
                       </div>
                     </div>
-                    {(modelOptions.length > 0 || token) && (
+                    {(modelOptions.length > 0 || token || composerContextMeter) && (
                       <div className="chat-composer-model-agent-row">
-                        {modelOptions.length > 0 ? (
-                          <ModelPicker
-                            menuRef={modelMenuRef}
-                            isOpen={modelMenuOpen}
-                            onOpenChange={setModelMenuOpen}
-                            selectedModel={modelConfigSnapshot.selected_model || ''}
-                            selectedModelLabel={selectedModelLabel}
-                            options={modelOptions}
-                            modelPriceReference={modelConfigSnapshot.model_price_reference}
-                            showModelPriceInDropdown={showTokenUsageInChat}
-                            onSelect={handleSelectModel}
-                          />
-                        ) : null}
-                        {token ? (
-                          <AgentPicker
-                            menuRef={agentMenuRef}
-                            isOpen={agentMenuOpen}
-                            onOpenChange={setAgentMenuOpen}
-                            readOnly={Boolean(conversationId) || agentPickerOptions.length === 0}
-                            displayLabel={composerAgentLabel}
-                            options={agentPickerOptions}
-                            selectedAgentId={
-                              conversationId
-                                ? String(conversation?.bound_agent_id || '').trim()
-                                : String(draftAgentId || '').trim()
+                        <div className="chat-composer-model-agent-row-main">
+                          {modelOptions.length > 0 ? (
+                            <ModelPicker
+                              menuRef={modelMenuRef}
+                              isOpen={modelMenuOpen}
+                              onOpenChange={setModelMenuOpen}
+                              selectedModel={modelConfigSnapshot.selected_model || ''}
+                              selectedModelLabel={selectedModelLabel}
+                              options={modelOptions}
+                              modelPriceReference={modelConfigSnapshot.model_price_reference}
+                              showModelPriceInDropdown={showTokenUsageInChat}
+                              onSelect={handleSelectModel}
+                            />
+                          ) : null}
+                          {token ? (
+                            <AgentPicker
+                              menuRef={agentMenuRef}
+                              isOpen={agentMenuOpen}
+                              onOpenChange={setAgentMenuOpen}
+                              readOnly={Boolean(conversationId) || agentPickerOptions.length === 0}
+                              displayLabel={composerAgentLabel}
+                              options={agentPickerOptions}
+                              selectedAgentId={
+                                conversationId
+                                  ? String(conversation?.bound_agent_id || '').trim()
+                                  : String(draftAgentId || '').trim()
+                              }
+                              onSelect={handleSelectAgent}
+                            />
+                          ) : null}
+                        </div>
+                        {composerContextMeter ? (
+                          <UsageHoverTooltip
+                            content={composerContextMeter.hoverDetail}
+                            placement="above"
+                            align="end"
+                            onTriggerClick={
+                              composerContextMeter.scrollable ? scrollToContextCompressAnchor : undefined
                             }
-                            onSelect={handleSelectAgent}
-                          />
+                            triggerTitle={
+                              composerContextMeter.scrollable ? '点击滚动到摘要位置' : undefined
+                            }
+                            className="chat-composer-context-ring-tooltip"
+                          >
+                            <span className="chat-composer-context-ring-pack">
+                              <span className="chat-composer-context-ring-sr-only">
+                                {composerContextMeter.ariaLabel}
+                              </span>
+                              <ComposerContextRing percent={composerContextMeter.ringPercent} />
+                            </span>
+                          </UsageHoverTooltip>
                         ) : null}
                       </div>
                     )}

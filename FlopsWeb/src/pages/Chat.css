@@ -2239,19 +2239,87 @@ textarea.composer-field:focus-visible {
   justify-self: end;
 }
 
-/* 输入框下方：模型 + 助手（agent）同一行 */
+/* 输入框下方：模型 + 助手（agent）同一行；右侧为会话级上下文/L1 提示 */
 .chat-composer-model-agent-row {
   display: flex;
   flex-direction: row;
   flex-wrap: nowrap;
   align-items: center;
-  gap: 10px 16px;
+  justify-content: space-between;
+  gap: 10px 12px;
   width: 100%;
   margin-top: 2px;
   margin-bottom: 0;
   /* 与胶囊内「+」对齐（chrome 已与消息区等宽，不再叠一层 header-x） */
-  padding: 0 0 0 15px;
+  padding: 0 15px 0 15px;
   box-sizing: border-box;
+}
+
+.chat-composer-model-agent-row-main {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 16px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+/* 会话上下文环形进度（与约 12–13px 工具行对齐） */
+.chat-composer-wrap .usage-hover-tooltip-trigger.chat-composer-context-ring-tooltip {
+  display: inline-flex;
+  align-items: center;
+  vertical-align: middle;
+  line-height: 0;
+  flex-shrink: 0;
+}
+
+.chat-composer-wrap
+  .usage-hover-tooltip-trigger.chat-composer-context-ring-tooltip.usage-hover-tooltip-trigger--clickable {
+  cursor: pointer;
+  border-radius: 4px;
+}
+
+.chat-composer-wrap
+  .usage-hover-tooltip-trigger.chat-composer-context-ring-tooltip.usage-hover-tooltip-trigger--clickable:focus-visible {
+  outline: 2px solid var(--color-focus-ring, #3b82f6);
+  outline-offset: 2px;
+}
+
+.chat-composer-context-ring-pack {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  /* 与常见正文汉字「字身」同量级，略对齐模型/助手行 13px 旁的视觉重量 */
+  font-size: 16px;
+  line-height: 1;
+}
+
+.chat-composer-context-ring-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
+.composer-context-ring-svg {
+  display: block;
+  flex-shrink: 0;
+}
+
+.composer-context-ring-svg .composer-context-ring-track {
+  stroke: var(--color-border-strong, #e5e7eb);
+  opacity: 0.85;
+}
+
+.composer-context-ring-svg .composer-context-ring-progress {
+  stroke: var(--color-text-muted, #6b7280);
 }
 
 .chat-composer-model-agent-row .agent-picker-row {
@@ -2279,7 +2347,7 @@ textarea.composer-field:focus-visible {
 }
 
 /* 与 agent 并排时覆盖上一段：避免 width:100% 把助手挤到下一行（特异性高于 .chat-composer-wrap .model-row） */
-.chat-composer-wrap .chat-composer-model-agent-row > .model-row {
+.chat-composer-wrap .chat-composer-model-agent-row-main > .model-row {
   width: auto;
   max-width: 100%;
   flex: 0 1 auto;
