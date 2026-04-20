@@ -10560,9 +10560,8 @@ async def chat_stream(
                     }
                     if not _omit_tools_for_vision:
                         _completion_kw["tools"] = available_tools
-                    stream_response = await litellm.acompletion(**_completion_kw)
-                    
-                    # 用于收集完整响应信息
+
+                    # 用于收集完整响应信息（须在 acompletion 之前初始化，供 CancelledError 收尾）
                     tool_message_content = ""
                     tool_calls = None
                     final_choice = None
@@ -10570,6 +10569,26 @@ async def chat_stream(
                     # 流式累积 tool_calls：按 index 合并 delta，避免末尾非流式二次请求
                     accumulated_tool_calls = []  # list of {"id": "", "type": "function", "function": {"name": "", "arguments": ""}}
                     tool_call_start_emitted = set()  # 已向前端发送 tool_call_start 的 index，避免重复
+
+                    def _persist_llm_stream_cancelled_snapshot() -> None:
+                        """chat_v2 对 worker 调用 task.cancel() 时走 CancelledError，须与 is_conversation_cancelled 分支一致写 Redis。"""
+                        _te = (tool_message_content or "").strip()
+                        _body = (_te + "\n\n" + _CHAT_INTERRUPT_MARK) if _te else _CHAT_INTERRUPT_MARK
+                        messages.append({"role": "assistant", "content": _body})
+                        llm_messages.append({"role": "assistant", "content": _body})
+                        _persist_messages_after_interrupt()
+
+                    try:
+                        stream_response = await litellm.acompletion(**_completion_kw)
+                    except asyncio.CancelledError:
+                        if is_conversation_cancelled(user_id, conversation_id):
+                            logger.info(
+                                f"[{request_id}] {get_time_offset(request_start_time)} "
+                                "LLM acompletion 等待中被取消（chat_v2 worker cancel）"
+                            )
+                            _persist_llm_stream_cancelled_snapshot()
+                            yield f"data: {json.dumps({'type': 'cancelled', 'done': True})}\n\n"
+                        raise
 
                     # 将累积的 dict 列表转为下游期望的对象格式（.id, .type, .function.name, .function.arguments）
                     def _streamed_tool_calls_to_objects(acc):
@@ -10589,21 +10608,30 @@ async def chat_stream(
                             out.append(obj)
                         return out if out else None
 
-                    # 实时流式输出文本内容（acompletion + async for，避免阻塞事件循环导致本机网关自锁）
+                    # 实时流式输出：手动 __anext__ 以便捕获 CancelledError（chat_v2 对 worker task.cancel 时 async for 无法执行收尾）
                     chunk_count = 0
                     last_step_usage = None
                     last_stream_usage_raw = None
-                    async for chunk in stream_response:
+                    _stream_iter = stream_response.__aiter__()
+                    while True:
+                        try:
+                            chunk = await _stream_iter.__anext__()
+                        except StopAsyncIteration:
+                            break
+                        except asyncio.CancelledError:
+                            if is_conversation_cancelled(user_id, conversation_id):
+                                logger.info(
+                                    f"[{request_id}] {get_time_offset(request_start_time)} "
+                                    "LLM 流式 __anext__ 中被取消（chat_v2 worker cancel）"
+                                )
+                                _persist_llm_stream_cancelled_snapshot()
+                                yield f"data: {json.dumps({'type': 'cancelled', 'done': True})}\n\n"
+                            raise
                         if is_conversation_cancelled(user_id, conversation_id):
                             logger.info(
                                 f"[{request_id}] {get_time_offset(request_start_time)} LLM 流式中检测到取消，结束本步响应"
                             )
-                            _te = (tool_message_content or "").strip()
-                            # 已流式输出的正文写入历史；未完成 tool_calls 不单独落库（仅保留正文 + 提示）
-                            _body = (_te + "\n\n" + _CHAT_INTERRUPT_MARK) if _te else _CHAT_INTERRUPT_MARK
-                            messages.append({"role": "assistant", "content": _body})
-                            llm_messages.append({"role": "assistant", "content": _body})
-                            _persist_messages_after_interrupt()
+                            _persist_llm_stream_cancelled_snapshot()
                             yield f"data: {json.dumps({'type': 'cancelled', 'done': True})}\n\n"
                             return
                         try:
@@ -10678,6 +10706,15 @@ async def chat_stream(
                                         logger.info(
                                             f"[{request_id}] {get_time_offset(request_start_time)} [FUNC流式] index={idx} name={_tc_name or ''} args_chunk={_args_preview}{'...' if len(str(_tc_args_chunk or '')) > 80 else ''}"
                                         )
+                        except asyncio.CancelledError:
+                            if is_conversation_cancelled(user_id, conversation_id):
+                                logger.info(
+                                    f"[{request_id}] {get_time_offset(request_start_time)} "
+                                    "LLM 流式处理 await/yield 中被取消（chat_v2 worker cancel）"
+                                )
+                                _persist_llm_stream_cancelled_snapshot()
+                                yield f"data: {json.dumps({'type': 'cancelled', 'done': True})}\n\n"
+                            raise
                         except Exception as e:
                             logger.warning(f"[{request_id}] {get_time_offset(request_start_time)} 流式处理chunk时出错: {e}")
                             continue
@@ -10893,24 +10930,28 @@ async def chat_stream(
                                 yield f"data: {json.dumps({'type': 'tool_call_ready', 'index': _i, 'name': _name, 'arguments': _args})}\n\n"
                                 await asyncio.sleep(0)
                         
+                        def _persist_tool_execution_cancelled_from_slot(slot_index: int) -> None:
+                            """从第 slot_index 个工具起尚未执行：补 synthetic tool 行 + 尾注（避免与已完成 tool 重复）。"""
+                            for _td in tool_calls_dict[slot_index:]:
+                                _tid = str((_td.get("id") or "")).strip()
+                                if not _tid:
+                                    continue
+                                _tcj = json.dumps(
+                                    {"cancelled": True, "error": _CHAT_INTERRUPT_MARK},
+                                    ensure_ascii=False,
+                                )
+                                _tm = {"role": "tool", "tool_call_id": _tid, "content": _tcj}
+                                messages.append(_tm)
+                                llm_messages.append(_tm)
+                            messages.append({"role": "assistant", "content": _CHAT_INTERRUPT_MARK})
+                            llm_messages.append({"role": "assistant", "content": _CHAT_INTERRUPT_MARK})
+                            _persist_messages_after_interrupt()
+
                         # 执行每个tool_call（含可能前置插入的 open_tool_packages）
                         for i in range(len(tool_calls_dict)):
                             if is_conversation_cancelled(user_id, conversation_id):
                                 logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 工具执行前检测到取消信号")
-                                for _td in tool_calls_dict:
-                                    _tid = str((_td.get("id") or "")).strip()
-                                    if not _tid:
-                                        continue
-                                    _tcj = json.dumps(
-                                        {"cancelled": True, "error": _CHAT_INTERRUPT_MARK},
-                                        ensure_ascii=False,
-                                    )
-                                    _tm = {"role": "tool", "tool_call_id": _tid, "content": _tcj}
-                                    messages.append(_tm)
-                                    llm_messages.append(_tm)
-                                messages.append({"role": "assistant", "content": _CHAT_INTERRUPT_MARK})
-                                llm_messages.append({"role": "assistant", "content": _CHAT_INTERRUPT_MARK})
-                                _persist_messages_after_interrupt()
+                                _persist_tool_execution_cancelled_from_slot(i)
                                 yield f"data: {json.dumps({'type': 'cancelled', 'done': True})}\n\n"
                                 return
                             # 上一条工具可能已 auto_open 包并写 Redis；刷新 tool_domains 供本轮后续 tool_call 使用
@@ -11026,13 +11067,32 @@ async def chat_stream(
                                 yield f"data: {json.dumps(_sse_tool_result_chunk_payload(i, {'set': {}}), ensure_ascii=False)}\n\n"
                                 await asyncio.sleep(0)
                                 while True:
-                                    delta = await stream_queue.get()
+                                    try:
+                                        delta = await stream_queue.get()
+                                    except asyncio.CancelledError:
+                                        if is_conversation_cancelled(user_id, conversation_id):
+                                            logger.info(
+                                                f"[{request_id}] {get_time_offset(request_start_time)} "
+                                                "工具流式队列等待中被取消（chat_v2 worker cancel）"
+                                            )
+                                            _persist_tool_execution_cancelled_from_slot(i)
+                                            yield f"data: {json.dumps({'type': 'cancelled', 'done': True})}\n\n"
+                                        raise
                                     if delta is None:
                                         break
                                     yield f"data: {json.dumps(_sse_tool_result_chunk_payload(i, delta), ensure_ascii=False)}\n\n"
                                     await asyncio.sleep(0)
                                 try:
                                     result = await task
+                                except asyncio.CancelledError:
+                                    if is_conversation_cancelled(user_id, conversation_id):
+                                        logger.info(
+                                            f"[{request_id}] {get_time_offset(request_start_time)} "
+                                            "工具执行任务 await 中被取消（chat_v2 worker cancel）"
+                                        )
+                                        _persist_tool_execution_cancelled_from_slot(i)
+                                        yield f"data: {json.dumps({'type': 'cancelled', 'done': True})}\n\n"
+                                    raise
                                 except Exception as e:
                                     result = {"success": False, "error": str(e)}
     
