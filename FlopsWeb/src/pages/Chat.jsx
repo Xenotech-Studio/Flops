@@ -361,6 +361,7 @@ export default function Chat({ routeConversationId }) {
   const [cowriterDraftMarkdownByDocId, setCowriterDraftMarkdownByDocId] = useState({});
   const [cowriterDraftTabTitleByDocId, setCowriterDraftTabTitleByDocId] = useState({});
   const createDocFromMdSettledRef = useRef(new Set());
+  const deleteDocCowriterSettledRef = useRef(new Set());
   const [cowriterFocusAnchor, setCowriterFocusAnchor] = useState(null);
   const cowriterFocusAnchorSeqRef = useRef(0);
   const cowriterLayoutSeqRef = useRef(0);
@@ -642,6 +643,7 @@ export default function Chat({ routeConversationId }) {
       setCowriterActiveDocId(null);
       setCowriterFocusAnchor(null);
       createDocFromMdSettledRef.current = new Set();
+      deleteDocCowriterSettledRef.current = new Set();
       setCowriterDraftMarkdownByDocId({});
       setCowriterDraftTabTitleByDocId({});
       return;
@@ -652,6 +654,7 @@ export default function Chat({ routeConversationId }) {
     setCowriterActiveDocId(null);
     setCowriterFocusAnchor(null);
     createDocFromMdSettledRef.current = new Set();
+    deleteDocCowriterSettledRef.current = new Set();
     setCowriterDraftMarkdownByDocId({});
     setCowriterDraftTabTitleByDocId({});
   }, [conversationId]);
@@ -846,6 +849,27 @@ export default function Chat({ routeConversationId }) {
           delete next[pendingId];
           return next;
         });
+      }
+    }
+  }, [currentAssistantBlocks, conversationId, removeCowriterDoc]);
+
+  useEffect(() => {
+    const cid = String(conversationId || '').trim();
+    if (!cid) return;
+    for (const b of currentAssistantBlocks) {
+      if (b.type !== 'tool' || b.tool_name !== 'delete_doc' || b.status !== 'completed') continue;
+      const r = b.result;
+      if (!r || typeof r !== 'object') continue;
+      const deletedRaw = r.deleted;
+      if (!Array.isArray(deletedRaw) || deletedRaw.length === 0) continue;
+      const idx = typeof b.index === 'number' ? b.index : -1;
+      const settleKey =
+        idx >= 0 ? `${cid}:${idx}:delete_doc` : `${cid}:delete_doc:${JSON.stringify(deletedRaw)}`;
+      if (deleteDocCowriterSettledRef.current.has(settleKey)) continue;
+      deleteDocCowriterSettledRef.current.add(settleKey);
+      const ids = [...new Set(deletedRaw.map((x) => String(x || '').trim()).filter(Boolean))];
+      for (const docId of ids) {
+        removeCowriterDoc(docId);
       }
     }
   }, [currentAssistantBlocks, conversationId, removeCowriterDoc]);
