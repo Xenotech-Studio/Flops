@@ -4340,6 +4340,61 @@ def _normalize_client_chat_message(raw: Any) -> Any:
     return str(raw).strip()
 
 
+FLOPS_ATTACHMENT_PART_TYPE = "flops_attachment"
+
+
+def _extract_flops_attachments_from_raw_message(raw: Any) -> List[Dict[str, Any]]:
+    """解析客户端 message 中的 flops_attachment（非图片 COS 附件），供写入 metadata 与 isMeta。"""
+    out: List[Dict[str, Any]] = []
+    if not isinstance(raw, list):
+        return out
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        if item.get("type") != FLOPS_ATTACHMENT_PART_TYPE:
+            continue
+        url = str(item.get("url") or "").strip()
+        if not url:
+            continue
+        row: Dict[str, Any] = {
+            "url": url,
+            "filename": str(item.get("filename") or "attachment").strip() or "attachment",
+        }
+        mt = item.get("mime_type")
+        if isinstance(mt, str) and mt.strip():
+            row["mime_type"] = mt.strip()
+        out.append(row)
+    return out
+
+
+def _format_flops_attachment_is_meta_content(items: List[Dict[str, Any]]) -> str:
+    """紧挨用户正式消息之后注入的 isMeta user，供 LLM 读取附件 URL/文件名（非用户口吻）。"""
+    lines = [
+        "[系统元信息 · 非用户原话] 本轮用户在聊天中附带以下文件附件（已通过 COS 托管；若需阅读内容请使用可访问 URL 的工具拉取）：",
+    ]
+    for i, it in enumerate(items, 1):
+        fn = it.get("filename") or "attachment"
+        url = it.get("url") or ""
+        mt = it.get("mime_type") or ""
+        extra = f" MIME={mt}" if mt else ""
+        lines.append(f"{i}. {fn}{extra}\n   URL: {url}")
+    return "\n".join(lines)
+
+
+def _extend_slice_include_following_is_meta_user(messages: List[Any], end_idx: int) -> int:
+    """截断历史时保留紧跟在某条 user 之后的 isMeta user（如聊天附件元信息）。"""
+    if end_idx < 0 or end_idx >= len(messages):
+        return end_idx
+    j = end_idx
+    while j + 1 < len(messages):
+        nxt = messages[j + 1]
+        if isinstance(nxt, dict) and nxt.get("role") == "user" and nxt.get("isMeta"):
+            j += 1
+        else:
+            break
+    return j
+
+
 def _client_chat_message_nonempty(message: Any) -> bool:
     if isinstance(message, str):
         return bool(message.strip())
@@ -9376,7 +9431,9 @@ async def chat_stream(
         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 用户ID: {user_id}, 对话ID: {conversation_id}")
 
         is_chat_v2 = str(http_request.url.path or "").endswith("/chat_v2")
-        message = _normalize_client_chat_message(request.get("message"))
+        raw_client_message = request.get("message")
+        flops_attachment_meta = _extract_flops_attachments_from_raw_message(raw_client_message)
+        message = _normalize_client_chat_message(raw_client_message)
         regenerate = request.get("regenerate") is True
         request_device_id = (request.get("device_id") or "").strip()
         active_device_id = request_device_id or (x_flops_device_id or "").strip()
@@ -9393,7 +9450,8 @@ async def chat_stream(
             logger.error(f"[{request_id}] {get_time_offset(request_start_time)} 对话不存在: {conversation_id}")
             raise HTTPException(status_code=404, detail="Conversation not found")
 
-        if is_chat_v2 and (subscribe_only or (not _client_chat_message_nonempty(message) and not regenerate)):
+        _msg_nonempty = _client_chat_message_nonempty(message) or bool(flops_attachment_meta)
+        if is_chat_v2 and (subscribe_only or (not _msg_nonempty and not regenerate)):
             run = await _chat_v2_get_run(user_id, conversation_id, run_id_from_client)
             if run is None:
                 if run_id_from_client:
@@ -9422,7 +9480,7 @@ async def chat_stream(
                 },
             )
 
-        if not regenerate and not _client_chat_message_nonempty(message):
+        if not regenerate and not _msg_nonempty:
             logger.warning(f"[{request_id}] {get_time_offset(request_start_time)} 消息为空，返回400错误")
             raise HTTPException(status_code=400, detail="Message is required")
 
@@ -9515,6 +9573,7 @@ async def chat_stream(
                             break
                         user_count += 1
                 if keep_through_idx is not None:
+                    keep_through_idx = _extend_slice_include_following_is_meta_user(messages, keep_through_idx)
                     messages = messages[: keep_through_idx + 1]
                     logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 已截断至第 {after_user_index + 1} 条 user 消息，当前消息数: {len(messages)}")
                 else:
@@ -9531,6 +9590,7 @@ async def chat_stream(
                 if last_user_idx is None:
                     logger.warning(f"[{request_id}] {get_time_offset(request_start_time)} 重新回答时未找到 user 消息")
                     raise HTTPException(status_code=400, detail="No user message to regenerate from")
+                last_user_idx = _extend_slice_include_following_is_meta_user(messages, last_user_idx)
                 messages = messages[: last_user_idx + 1]
                 logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 已截断至最后一条 user 消息，当前消息数: {len(messages)}")
             conversation["messages"] = messages
@@ -9546,16 +9606,27 @@ async def chat_stream(
             # 获取当前时间戳
             current_timestamp = datetime.now().isoformat()
             
-            # 添加用户消息（包含时间戳 metadata）
+            # 添加用户消息（包含时间戳 metadata；非图片附件摘要写入 metadata 供桌面端渲染，正文仍为 OpenAI 可识别的 text/image_url）
+            _umeta: Dict[str, Any] = {
+                "timestamp": current_timestamp,
+                "device_id": active_device_id if active_device_id else None,
+            }
+            if flops_attachment_meta:
+                _umeta["flops_attachments"] = flops_attachment_meta
             user_message = {
                 "role": "user",
                 "content": message,
-                "metadata": {
-                    "timestamp": current_timestamp,
-                    "device_id": active_device_id if active_device_id else None,
-                }
+                "metadata": _umeta,
             }
             messages.append(user_message)
+            if flops_attachment_meta:
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": _format_flops_attachment_is_meta_content(flops_attachment_meta),
+                        "isMeta": True,
+                    }
+                )
             
             # 如果是第一条消息，更新对话标题
             if len(messages) == 1:
@@ -9624,7 +9695,7 @@ async def chat_stream(
             if meta.get("device_id"):
                 parts.append(f"device_id={meta['device_id']}")
             for k, v in meta.items():
-                if k in ("timestamp", "device_id", "isMeta") or v is None:
+                if k in ("timestamp", "device_id", "isMeta", "flops_attachments") or v is None:
                     continue
                 parts.append(f"{k}={v}")
             return "; ".join(parts) if parts else ""

@@ -674,7 +674,7 @@ def _default_format_metadata(meta: dict) -> str:
     if meta.get("device_id"):
         parts.append(f"device_id={meta['device_id']}")
     for k, v in meta.items():
-        if k in ("timestamp", "device_id", "isMeta") or v is None:
+        if k in ("timestamp", "device_id", "isMeta", "flops_attachments") or v is None:
             continue
         parts.append(f"{k}={v}")
     return "; ".join(parts) if parts else ""
