@@ -1601,15 +1601,20 @@ export default function Chat({ routeConversationId }) {
       .join('');
 
     if (snapshotBlocks.length > 0 || (snapshotText && snapshotText.trim())) {
-      const stoppedPrefix = '[已停止]\n';
+      const stopNote = '[已停止]';
       const text = (snapshotText || '').trim();
+      const stoppedContent = text ? `${text}\n\n${stopNote}` : stopNote;
+      const rawStoppedBlocks =
+        snapshotBlocks.length > 0
+          ? [...snapshotBlocks, { type: 'text', content: stopNote }]
+          : [{ type: 'text', content: stopNote }];
       flushSync(() => {
         setMessages((prev) => [
           ...prev,
           {
             role: 'assistant',
-            content: text ? `${stoppedPrefix}${text}` : '[已停止]',
-            blocks: [{ type: 'text', content: stoppedPrefix }, ...mergeDocumentBlocks(snapshotBlocks)],
+            content: stoppedContent,
+            blocks: mergeDocumentBlocks(rawStoppedBlocks),
           },
         ]);
       });
