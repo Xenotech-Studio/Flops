@@ -465,8 +465,9 @@ def sync_agent_memory_day_conv_snippet_for_conversation_redis(
 
 def format_agent_memory_daily_for_prompt(rec: Optional[Dict[str, Any]], *, max_days: int = 7) -> str:
     """
-    将按日记忆格式化为注入用文本（新→旧，最多 max_days 个日历日）。
-    仅含【日级概括】（memory_days）：不注入按会话拆条的印象（memory_day_conv_snippets），避免逐条对话进 system。
+    将按日记忆格式化为文本（新→旧，最多 max_days 个日历日）。
+    仅含【日级概括】（memory_days）：不含按会话拆条的印象（memory_day_conv_snippets）。
+    主对话 system 默认不注入本串；供记忆 steward 对照与按日存储使用。
     """
     md = _memory_days_from_record(rec)
     if not md:
@@ -489,6 +490,27 @@ def format_agent_memory_daily_for_prompt(rec: Optional[Dict[str, Any]], *, max_d
         block = [f"### {k}", "【日级概括】", day_body]
         parts.append("\n".join(block))
     return "\n\n".join(parts)
+
+
+def get_agent_daily_memory_snapshot_text(
+    r: "Redis | None",
+    user_id: str,
+    agent_id: str,
+    *,
+    max_days: int = 7,
+) -> str:
+    """
+    近 max_days 个日历日的按日概括（新→旧）。
+    供记忆 steward 维护 MEMORY_RECENT 时与「按日窗口」对照；主对话默认不注入。
+    """
+    if not r:
+        return ""
+    uid = (user_id or "").strip()
+    aid = (agent_id or "").strip()
+    if not uid or not aid:
+        return ""
+    rec = _load_agent_record(r, uid, aid)
+    return format_agent_memory_daily_for_prompt(rec, max_days=max_days)
 
 
 def _load_agent_record(r: "Redis", user_id: str, agent_id: str) -> Optional[Dict[str, Any]]:
@@ -985,7 +1007,7 @@ def get_agent_memory_system_section_text(
 ) -> str:
     """
     读取 agent 记忆并格式化为可拼入单条 system 的文本（无内容则空串）。
-    主对话注入：MEMORY（长期）、MEMORY_RECENT（近期）、近七日按日块（仅日级概括）；不注入按会话拆条的按日印象。
+    主对话注入：MEMORY（长期）、MEMORY_RECENT（近期）；不注入近七日按日块（按日仅由记忆 steward 维护并对照）。
     与同 agent 的 SOUL 及 extra_reference_text（一般为称呼 + 记忆之后的整段平台 system）去重后再注入。
     """
     from prompts import format_agent_memory_system_section
@@ -1005,11 +1027,10 @@ def get_agent_memory_system_section_text(
     long_s = m1.strip() if isinstance(m1, str) else ""
     m2 = rec.get("memory_recent")
     recent_s = m2.strip() if isinstance(m2, str) else ""
-    daily_s = format_agent_memory_daily_for_prompt(rec)
     return format_agent_memory_system_section(
         long_s,
         recent_s,
-        daily_s,
+        "",
         soul_text=soul_s,
         extra_reference_text=extra_reference_text or "",
     )
