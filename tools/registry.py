@@ -2,7 +2,7 @@
 工具注册表 - 基于路径的工具导航系统
 
 工具路径结构：
-/tools - 根路径，显示导航工具
+/tools - 根路径，显示导航工具与记忆检索
 /tools/planning - Planning 工具包（计划与任务）
 /tools/general - 通用工具包（时间等）
 /tools/astro - 天文工具包（月相等）
@@ -19,7 +19,7 @@ from typing import List
 DOMAIN_INFO = {
     "/tools": {
         "name": "工具导航",
-        "description": "工具包目录与包管理（例如列出/打开/关闭工具包）。",
+        "description": "工具包目录与包管理（打开/关闭工具包等）；以及按当前逻辑 agent 与对话从已存记忆中检索相关片段（简易关键词匹配，不需先打开子包）。",
     },
     "/tools/planning": {
         "name": "Planning 工具包",

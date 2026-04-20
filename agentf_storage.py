@@ -31,9 +31,8 @@ AGENTF_MEMORY_DAY_MAX_CHARS = 8000
 # 对话气泡显示名、系统提示中的称呼/自称（UTF-8 字符数上限）
 AGENT_DISPLAY_NAME_MAX_CHARS = 64
 AGENT_CALL_NAME_MAX_CHARS = 64
-# 对话印象单段摘要上限；agent 侧「按日 × 会话」索引单条上限（字符）
+# 对话印象单段摘要上限（字符）
 AGENTF_CONV_IMPRESSION_SEGMENT_MAX_CHARS = 4000
-AGENT_MEMORY_DAY_SNIPPET_PER_CONV_MAX_CHARS = 2000
 # 单会话最多保留的印象段数（超出删最旧）
 CONVERSATION_MEMORY_IMPRESSION_SEGMENTS_MAX = 80
 
@@ -195,46 +194,18 @@ def _parse_iso_datetime_for_impression(raw: Any) -> Optional[datetime]:
         return None
 
 
-def _memory_day_conv_snippets_from_record(rec: Optional[Dict[str, Any]]) -> Dict[str, Dict[str, str]]:
-    if not rec:
-        return {}
-    raw = rec.get("memory_day_conv_snippets")
-    if not isinstance(raw, dict):
-        return {}
-    out: Dict[str, Dict[str, str]] = {}
-    for dk, inner in raw.items():
-        if not isinstance(dk, str):
-            continue
-        try:
-            ndk = date.fromisoformat(dk[:10]).isoformat()
-        except ValueError:
-            continue
-        if not isinstance(inner, dict):
-            continue
-        day_map: Dict[str, str] = {}
-        for cid, txt in inner.items():
-            if isinstance(cid, str) and isinstance(txt, str):
-                tx = txt.strip()
-                if tx:
-                    day_map[cid] = tx
-        if day_map:
-            out[ndk] = day_map
-    return out
-
-
-def _prune_memory_days_and_conv_snippets_in_record(rec: Dict[str, Any], *, keep_last: int = 7) -> None:
-    """按「按日概括 + 按日会话印象索引」中出现的日历日并集，保留最近 keep_last 个日历日。"""
+def _prune_memory_days_in_record(rec: Dict[str, Any], *, keep_last: int = 7) -> None:
+    """保留最近 keep_last 个日历日的按日概括（memory_days）；去除已弃用的 memory_day_conv_snippets 字段。"""
+    rec.pop("memory_day_conv_snippets", None)
     md = _memory_days_from_record(rec)
-    sn = _memory_day_conv_snippets_from_record(rec)
     dset: List[date] = []
-    for k in set(md.keys()) | set(sn.keys()):
+    for k in md.keys():
         try:
             dset.append(date.fromisoformat(k[:10]))
         except ValueError:
             continue
     if not dset:
         rec.pop("memory_days", None)
-        rec.pop("memory_day_conv_snippets", None)
         return
     keep_dates = sorted(set(dset), reverse=True)[:keep_last]
     allowed = set(keep_dates)
@@ -249,29 +220,10 @@ def _prune_memory_days_and_conv_snippets_in_record(rec: Dict[str, Any], *, keep_
         t = (v or "").replace("\r\n", "\n").replace("\r", "\n").strip()
         if t:
             new_md[d.isoformat()] = t
-    new_sn: Dict[str, Dict[str, str]] = {}
-    for k, inner in sn.items():
-        try:
-            d = date.fromisoformat(k[:10])
-        except ValueError:
-            continue
-        if d not in allowed:
-            continue
-        imap = {
-            cid: txt
-            for cid, txt in inner.items()
-            if isinstance(cid, str) and isinstance(txt, str) and txt.strip()
-        }
-        if imap:
-            new_sn[d.isoformat()] = imap
     if new_md:
         rec["memory_days"] = new_md
     else:
         rec.pop("memory_days", None)
-    if new_sn:
-        rec["memory_day_conv_snippets"] = new_sn
-    else:
-        rec.pop("memory_day_conv_snippets", None)
 
 
 def _truncate_impression_text(s: str, max_chars: int) -> str:
@@ -280,34 +232,6 @@ def _truncate_impression_text(s: str, max_chars: int) -> str:
         return t
     suf = "\n\n…（截断）"
     return t[: max(0, max_chars - len(suf))] + suf
-
-
-def build_conv_day_snippet_for_calendar_day(conv: Dict[str, Any], day_iso: str) -> str:
-    """从会话 JSON 的 memory_impressions 汇总某一日历日的各段 summary（换行拼接）。"""
-    try:
-        nd = date.fromisoformat((day_iso or "")[:10]).isoformat()
-    except ValueError:
-        return ""
-    imps = conv.get("memory_impressions")
-    if not isinstance(imps, list):
-        return ""
-    lines: List[str] = []
-    for seg in imps:
-        if not isinstance(seg, dict):
-            continue
-        cd = seg.get("calendar_day")
-        if not isinstance(cd, str):
-            continue
-        try:
-            cdn = date.fromisoformat(cd[:10]).isoformat()
-        except ValueError:
-            continue
-        if cdn != nd:
-            continue
-        summary = (seg.get("summary") or "").strip() if isinstance(seg.get("summary"), str) else ""
-        if summary:
-            lines.append(summary)
-    return "\n".join(lines)
 
 
 def _normalize_impression_segments(raw: Any) -> List[Dict[str, Any]]:
@@ -408,65 +332,10 @@ def apply_conversation_impression_segment(
     return True
 
 
-def sync_agent_memory_day_conv_snippet_for_conversation_redis(
-    r: "Redis",
-    user_id: str,
-    agent_id: str,
-    conversation_id: str,
-    day_iso: str,
-) -> None:
-    """根据会话 Redis 中的 memory_impressions 重建 agent 记录里「某日 → 会话 id → 文本」索引。"""
-    uid = (user_id or "").strip()
-    aid = (agent_id or "").strip()
-    cid = (conversation_id or "").strip()
-    if not r or not uid or not aid or not cid:
-        return
-    try:
-        dkey = date.fromisoformat((day_iso or "")[:10]).isoformat()
-    except ValueError:
-        return
-    key = f"conversation:{uid}:{cid}"
-    raw = r.get(key)
-    if not raw:
-        return
-    try:
-        conv = json.loads(_decode_redis_str(raw))
-    except json.JSONDecodeError:
-        return
-    if not isinstance(conv, dict):
-        return
-    snippet = build_conv_day_snippet_for_calendar_day(conv, dkey)
-    snippet = _truncate_impression_text(snippet, AGENT_MEMORY_DAY_SNIPPET_PER_CONV_MAX_CHARS).strip()
-    ensure_agent_soul_file_exists(r, uid, aid)
-    rec = _load_agent_record(r, uid, aid)
-    if not rec:
-        return
-    m = rec.get("memory_day_conv_snippets")
-    if not isinstance(m, dict):
-        m = {}
-    day_map = m.get(dkey)
-    if not isinstance(day_map, dict):
-        day_map = {}
-    if snippet:
-        day_map[cid] = snippet
-    else:
-        day_map.pop(cid, None)
-    if day_map:
-        m[dkey] = day_map
-    else:
-        m.pop(dkey, None)
-    if m:
-        rec["memory_day_conv_snippets"] = m
-    else:
-        rec.pop("memory_day_conv_snippets", None)
-    _prune_memory_days_and_conv_snippets_in_record(rec, keep_last=7)
-    _save_agent_record(r, uid, aid, rec)
-
-
 def format_agent_memory_daily_for_prompt(rec: Optional[Dict[str, Any]], *, max_days: int = 7) -> str:
     """
     将按日记忆格式化为文本（新→旧，最多 max_days 个日历日）。
-    仅含【日级概括】（memory_days）：不含按会话拆条的印象（memory_day_conv_snippets）。
+    仅含【日级概括】（memory_days）。
     主对话 system 默认不注入本串；供记忆 steward 对照与按日存储使用。
     """
     md = _memory_days_from_record(rec)
@@ -523,6 +392,49 @@ def _load_agent_record(r: "Redis", user_id: str, agent_id: str) -> Optional[Dict
         return None
     raw = r.get(key)
     return _parse_agent_record(raw)
+
+
+def get_agent_memory_recall_corpus_blocks(
+    r: "Redis | None", user_id: str, agent_id: str
+) -> List[Dict[str, str]]:
+    """
+    供 memory_recall 工具：返回可检索记忆块列表，每项 {\"source\": 逻辑路径或标签, \"text\": 正文}。
+    含：MEMORY.md、MEMORY_RECENT.md、各按日概括（memory_days）。
+    会话级对话印象仅存在各会话 Redis 的 memory_impressions，由 memory_recall 另并当前会话块。
+    """
+    if not r:
+        return []
+    uid = (user_id or "").strip()
+    aid = (agent_id or "").strip()
+    if not uid or not aid or not _is_valid_agent_id_token(aid):
+        return []
+    rec = _load_agent_record(r, uid, aid)
+    if not rec:
+        return []
+    out: List[Dict[str, str]] = []
+
+    m_long = rec.get("memory")
+    if isinstance(m_long, str) and m_long.strip():
+        out.append({"source": f"{aid}/MEMORY.md", "text": m_long.strip()})
+
+    m_recent = rec.get("memory_recent")
+    if isinstance(m_recent, str) and m_recent.strip():
+        out.append({"source": f"{aid}/MEMORY_RECENT.md", "text": m_recent.strip()})
+
+    md = _memory_days_from_record(rec)
+    day_keys: List[Tuple[date, str]] = []
+    for raw_k in md.keys():
+        try:
+            day_keys.append((date.fromisoformat(raw_k[:10]), raw_k))
+        except ValueError:
+            continue
+    for _d, raw_k in sorted(day_keys, key=lambda x: x[0], reverse=True):
+        body = (md.get(raw_k) or "").strip()
+        if body:
+            nk = _d.isoformat()
+            out.append({"source": f"{aid}/memory/{nk}.md", "text": body})
+
+    return out
 
 
 def _save_agent_record(r: "Redis", user_id: str, agent_id: str, rec: Dict[str, Any]) -> None:
@@ -778,7 +690,7 @@ def set_agentf_text(r: "Redis", user_id: str, relpath: str, text: str) -> str:
             rec["memory_days"] = md_clean
         else:
             rec.pop("memory_days", None)
-        _prune_memory_days_and_conv_snippets_in_record(rec, keep_last=7)
+        _prune_memory_days_in_record(rec, keep_last=7)
     else:
         raise ValueError("unsupported agentf path kind")
 
