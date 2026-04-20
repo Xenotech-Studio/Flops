@@ -439,7 +439,7 @@ def init_tool_registry():
             "type": "function",
             "function": {
                 "name": "memory_recall",
-                "description": "从当前逻辑 agent 的可检索记忆中查找与问句相关的内容（简易版：用小模型从问句抽取若干关键词，再在各记忆块中做子串匹配/grep）。覆盖长期 MEMORY、近期 MEMORY_RECENT、近若干日按日概括、按日会话索引、以及本会话的对话级印象摘要。未来可升级为向量检索；若结果为空可换关键词或稍后再试。属根级工具，无需先打开其它工具包。",
+                "description": "从当前逻辑 agent 的可检索记忆中查找与问句相关的内容（简易版：用小模型从问句抽取若干「检索词」与可选「按日」指令，再在各记忆块中做子串匹配/grep）。检索词覆盖长期 MEMORY、近期 MEMORY_RECENT、近若干日按日概括、以及本会话的对话级印象摘要。若拆解结果中含严格格式 @DATE:YYYY-MM-DD（公历 ISO），则额外直接返回该日的按日概括，并汇总该用户各会话中该日的对话级印象段落。未来可升级为向量检索；若结果为空可换关键词或稍后再试。属根级工具，无需先打开其它工具包。",
                 "parameters": {
                     "type": "object",
                     "properties": {
