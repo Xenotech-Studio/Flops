@@ -9437,6 +9437,113 @@ def _redis_set_conversation_json_for_api(r: Redis, key: str, conversation: dict)
     save_merged_conversation(r, key, conversation)
 
 
+def _estimate_chat_primary_system_prompt_chars(
+    r: Optional[Redis],
+    user_id: str,
+    conversation: dict,
+) -> Optional[int]:
+    """
+    与 chat_stream 每步首条 system（build_chat_system_prompt_content）同口径的字符数，
+    供 context_projection_l1 与「逐字消息尾」合并展示，贴近真实进模型的静态文本规模。
+    不含 tools schema；tool 消息软裁剪与 read_pages/search_engine 等剥离仅在最终 llm_messages 上发生，
+    本估算与构造 system_msg 时一致。
+    """
+    if not r or not user_id or not isinstance(conversation, dict):
+        return None
+    try:
+        opened_packages = conversation.get("opened_tool_packages") or []
+        if not isinstance(opened_packages, list):
+            opened_packages = []
+        opened_packages = [
+            p.strip()
+            for p in opened_packages
+            if isinstance(p, str) and p.strip() and p.startswith("/tools/") and p != "/tools"
+        ]
+        skill_overlay = conversation.get("skill_tool_package_overlay") or []
+        if not isinstance(skill_overlay, list):
+            skill_overlay = []
+        effective_opened = _merge_opened_and_skill_overlay(opened_packages, skill_overlay)
+        online_executors = _list_online_local_executors(user_id)
+        session_default_executor_id = _session_default_executor_id_for_prompt(conversation, online_executors)
+        package_catalog = get_available_domains()
+        opened_package_prompts = get_opened_package_prompts(effective_opened)
+        skill_cat = conversation.get("skill_catalog") if isinstance(conversation.get("skill_catalog"), list) else []
+        active_meta = (
+            conversation.get("active_skill_meta")
+            if isinstance(conversation.get("active_skill_meta"), dict)
+            else {}
+        )
+        active_prompt = str(conversation.get("active_skill_prompt") or "")
+        _cc_for_runtime = conversation.get("client_context")
+        if not isinstance(_cc_for_runtime, dict) or not _cc_for_runtime:
+            _cc_for_runtime = None
+        runtime_dict = build_runtime_context_dict(
+            opened_tool_packages=opened_packages,
+            tool_catalog=get_tool_catalog_json(include_root=True, include_parameters=False),
+            online_executors=[
+                {
+                    "device_id": ex.get("device_id"),
+                    "device_name": ex.get("device_name"),
+                    "capabilities": ex.get("capabilities", []),
+                    "workspace_skills": _normalize_workspace_skills_list(ex.get("workspace_skills")),
+                    "workspace_root": ex.get("workspace_root", ""),
+                    "updated_at": ex.get("updated_at", ""),
+                    "last_heartbeat_at": ex.get("last_heartbeat_at", ""),
+                }
+                for ex in online_executors
+            ],
+            session_default_executor_id=session_default_executor_id or None,
+            executor_memory=_load_executor_memory(user_id),
+            executor_selection_policy={
+                "require_executor_id_when_multiple_online": True,
+                "notes": "If more than one executor is online and the session default is not set, local_* / install_skill_on_executor / invoke_skill_on_executor must include executor_id or call select_default_executor_for_current_session.",
+            },
+            glossary={
+                "executor": "本地执行端/执行器（桌面端或 headless runtime 注册到服务器的设备）",
+                "executer": "同 executor（用户可能拼写为 executer）",
+                "device_id": "执行端ID（也可称 executor_id）",
+                "executor_id": "同 device_id；用于 local_* / install_skill_on_executor / invoke_skill_on_executor 定向到某台执行端",
+                "session_default_executor_id": "当前对话的默认执行端（仅当已调用 select_default_executor_for_current_session 设置且该端仍在线时有值）。未设置时简报为未选择；多机在线且未设置时须在工具参数中传 executor_id。",
+                "executor.cursor.agent": "执行端已安装 Cursor CLI（cursor 在 PATH），可通过 local_cursor_agent 工具在该端运行 Cursor Agent 完成代码级任务。本系统「支持 Cursor」即指有在线执行端具备此能力。",
+            },
+            skill_catalog=skill_cat,
+            skill_tool_package_overlay=skill_overlay,
+            active_skill_meta=active_meta,
+            active_skill_prompt=active_prompt,
+            client_context=_cc_for_runtime,
+        )
+        bound_agent_id = str(conversation.get("bound_agent_id") or "").strip()
+        if not bound_agent_id or not is_valid_bound_agent_id(bound_agent_id):
+            ensure_user_has_at_least_one_agentf_soul(r, user_id)
+            aids = list_agentf_soul_agent_ids(r, user_id)
+            bound_agent_id = aids[0] if aids else "default"
+        ensure_agent_soul_file_exists(r, user_id, bound_agent_id)
+        soul_raw = get_soul_text_for_agent(r, user_id, bound_agent_id)
+        _mem_ref_platform = build_platform_system_body_for_memory_dedupe(
+            package_catalog,
+            runtime_dict,
+            opened_package_prompts,
+            glossary=runtime_dict.get("glossary"),
+        )
+        _mem_sec = get_agent_memory_system_section_text(
+            r,
+            user_id,
+            bound_agent_id,
+            extra_reference_text=_mem_ref_platform,
+        )
+        system_content = build_chat_system_prompt_content(
+            soul_raw,
+            _mem_sec,
+            package_catalog,
+            runtime_dict,
+            opened_package_prompts,
+        )
+        return len(system_content)
+    except Exception as exc:
+        logger.debug("context_projection_l1 primary system char estimate failed: %s", exc)
+        return None
+
+
 def _is_root_conversation_redis_key(key: Any) -> bool:
     """排除 message_order / compaction_order 等子 key，仅根 conversation:uid:cid。"""
     ks = key.decode("utf-8") if isinstance(key, bytes) else str(key)
@@ -9504,7 +9611,16 @@ async def get_conversation(conversation_id: str, user_id: str = Depends(get_curr
     else:
         conversation["agent_profile"] = {"agent_id": "", "display_name": "", "call_name": ""}
     out = dict(conversation)
-    out["context_projection_l1"] = build_context_projection_l1_for_api(conversation)
+    proj = build_context_projection_l1_for_api(conversation)
+    _primary_chars = _estimate_chat_primary_system_prompt_chars(redis_client_user, user_id, conversation)
+    if _primary_chars is not None:
+        _base_total = int(proj.get("total_projection_l1_chars") or 0)
+        proj = {
+            **proj,
+            "primary_system_l1_chars": _primary_chars,
+            "total_projection_l1_chars": _primary_chars + _base_total,
+        }
+    out["context_projection_l1"] = proj
     return out
 
 
@@ -10048,6 +10164,20 @@ async def chat_stream(
         async def generate_response():
             nonlocal conversation, messages
             assistant_message = ""
+            # 与前端手动停止文案一致：须写入 Redis，刷新后仍可见
+            _CHAT_INTERRUPT_MARK = "[用户手动打断回复]"
+
+            def _persist_messages_after_interrupt() -> None:
+                try:
+                    _merge_conv_meta_from_redis_meta_key(conversation, redis_client_user, key)
+                    conversation["messages"] = messages
+                    conversation["updated_at"] = datetime.now().isoformat()
+                    save_merged_conversation(redis_client_user, key, conversation)
+                except Exception as e:
+                    logger.error(
+                        f"[{request_id}] {get_time_offset(request_start_time)} 中断后保存对话到 Redis 失败: {e}"
+                    )
+
             model_for_user = get_user_selected_model(user_id)
             usage_session = ConversationUsageTracker(MODEL_PRICE_REFERENCE)
             _usage_ctx_token = set_conversation_usage_tracker(usage_session)
@@ -10192,6 +10322,9 @@ async def chat_stream(
                     model_for_user = get_user_selected_model(user_id)
                     if is_conversation_cancelled(user_id, conversation_id):
                         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 对话被取消，结束当前响应")
+                        messages.append({"role": "assistant", "content": _CHAT_INTERRUPT_MARK})
+                        llm_messages.append({"role": "assistant", "content": _CHAT_INTERRUPT_MARK})
+                        _persist_messages_after_interrupt()
                         yield f"data: {json.dumps({'type': 'cancelled', 'done': True})}\n\n"
                         return
                     if MAX_STEPS < 0:
@@ -10413,6 +10546,12 @@ async def chat_stream(
                             logger.info(
                                 f"[{request_id}] {get_time_offset(request_start_time)} LLM 流式中检测到取消，结束本步响应"
                             )
+                            _te = (tool_message_content or "").strip()
+                            # 已流式输出的正文写入历史；未完成 tool_calls 不单独落库（仅保留正文 + 提示）
+                            _body = (_te + "\n\n" + _CHAT_INTERRUPT_MARK) if _te else _CHAT_INTERRUPT_MARK
+                            messages.append({"role": "assistant", "content": _body})
+                            llm_messages.append({"role": "assistant", "content": _body})
+                            _persist_messages_after_interrupt()
                             yield f"data: {json.dumps({'type': 'cancelled', 'done': True})}\n\n"
                             return
                         try:
@@ -10706,6 +10845,20 @@ async def chat_stream(
                         for i in range(len(tool_calls_dict)):
                             if is_conversation_cancelled(user_id, conversation_id):
                                 logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 工具执行前检测到取消信号")
+                                for _td in tool_calls_dict:
+                                    _tid = str((_td.get("id") or "")).strip()
+                                    if not _tid:
+                                        continue
+                                    _tcj = json.dumps(
+                                        {"cancelled": True, "error": _CHAT_INTERRUPT_MARK},
+                                        ensure_ascii=False,
+                                    )
+                                    _tm = {"role": "tool", "tool_call_id": _tid, "content": _tcj}
+                                    messages.append(_tm)
+                                    llm_messages.append(_tm)
+                                messages.append({"role": "assistant", "content": _CHAT_INTERRUPT_MARK})
+                                llm_messages.append({"role": "assistant", "content": _CHAT_INTERRUPT_MARK})
+                                _persist_messages_after_interrupt()
                                 yield f"data: {json.dumps({'type': 'cancelled', 'done': True})}\n\n"
                                 return
                             # 上一条工具可能已 auto_open 包并写 Redis；刷新 tool_domains 供本轮后续 tool_call 使用
