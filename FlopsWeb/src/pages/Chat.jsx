@@ -1601,7 +1601,7 @@ export default function Chat({ routeConversationId }) {
       .join('');
 
     if (snapshotBlocks.length > 0 || (snapshotText && snapshotText.trim())) {
-      const stopNote = '用户手动打断回复';
+      const stopNote = '[用户手动打断回复]';
       const text = (snapshotText || '').trim();
       const stoppedContent = text ? `${text}\n\n${stopNote}` : stopNote;
       const rawStoppedBlocks =
