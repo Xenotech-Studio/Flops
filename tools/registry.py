@@ -39,7 +39,7 @@ DOMAIN_INFO = {
     },
     "/tools/flowdoc": {
         "name": "FlowDoc 文档工具包",
-        "description": "与 FlowDoc 协作：文档树、录音式写文、读全文；**paper** 节点用 doc_paper_get_sections / doc_paper_read / doc_paper_bake_html（arxiv HTML 缓存）。改已有正文以 edit/patch 为主，write 整篇覆盖仅少数例外。写/编前须先 read_doc 同一篇；写成功后下一笔编辑须再读。读完后少铺垫、尽快调工具。需 FlowDoc 与 Redis。",
+        "description": "与 FlowDoc 协作：文档树、录音式写文、读全文；**paper** 节点用 doc_paper_get_sections / doc_paper_read / doc_paper_bake_html（arxiv HTML 缓存）；从 **PDF URL** 导入为 paper 用 **doc_paper_import_from_pdf_url**（下载后重传 COS，与聊天附件 URL 隔离）。改已有正文以 edit/patch 为主，write 整篇覆盖仅少数例外。写/编前须先 read_doc 同一篇；写成功后下一笔编辑须再读。读完后少铺垫、尽快调工具。需 FlowDoc 与 Redis。",
     },
     "/tools/skills": {
         "name": "Skills 工具包",
@@ -96,7 +96,7 @@ PACKAGE_SYSTEM_PROMPTS = {
 **改已有文档（重要）**：只要是在**已有正文**上做增删改，**默认** `edit_doc_as_md`（一处）或 `patch_doc_as_md`（多处）。**不要轻易** `write_doc_as_md`：整篇覆盖会丢掉未写入参数中的全部旧内容。**仅当**（1）新建/空文首次灌入；（2）用户**明确**要求整篇重写或清空重写；（3）正文已损坏、无法用替换可靠修复；（4）录音式写文流程规定应用 `write` 时——才用 `write_doc_as_md`。不要因「一次生成全文更省事」而整篇覆盖。
 **编辑**：`edit_doc_as_md` 单次替换；`patch_doc_as_md` 按顺序多处替换，任一步失败则整次不写回（勿让后一步的 old 只落在此前 new 里）。服务端对 `old_string` 有界容错（弯直引号、换行、NBSP、零宽与常见全半角标点等），仍以 read 正文为准。
 **录音式写文**：`start_doc_recording` 创建文档后，你输出的段落会**录入为 Markdown**，不是对用户聊天——返回后**直接写文档**，勿先寒暄（否则废话进文档）。`stop_doc_recording` 保存；对用户的「已保存」等放在 stop **之后**。顺序：start → 文档 Markdown → stop → 再总结。
-**Paper（论文）**：树中类型为 paper 的节点**不要**用 `read_doc`（那是富文本 Markdown）。须 `doc_paper_get_sections` 取章节结构（仅已缓存 HTML）；若 `error_code=html_not_cached` 则 `doc_paper_bake_html` 抓取后再读。无 HTML 版时 `no_html_available`。读正文用 `doc_paper_read`（可 `section_id` / `outline_index` / `section_path` 如 [\"3\",\"2\"]）。""",
+**Paper（论文）**：树中类型为 paper 的节点**不要**用 `read_doc`（那是富文本 Markdown）。须 `doc_paper_get_sections` 取章节结构（仅已缓存 HTML）；若 `error_code=html_not_cached` 则 `doc_paper_bake_html` 抓取后再读。无 HTML 版时 `no_html_available`。读正文用 `doc_paper_read`（可 `section_id` / `outline_index` / `section_path` 如 [\"3\",\"2\"]）。**从 PDF URL（含聊天 COS 附件）新建 paper**：`doc_paper_import_from_pdf_url`（服务端重新上传 COS 后再绑定 pdf_url，勿把附件 URL 当最终论文 URL）。""",
     "/tools/skills": """
 ## Skills 工具包（已打开）
 - install_skill_on_executor：**安装技能**到执行端 **.flops/skills/**（兼容 **skills/**）。**ClawHub** 与 **公开 GitHub**（**github_url**，仅 github.com）同源链路：服务端拉 zip → **COS 缓存** + Redis 记录 URL → 执行端从 **COS** 下载解压（需 Redis/COS）。GitHub 归档在执行端仍剥单层根目录，根须有 **SKILL.md**。两种来源互斥。GitHub 时 **skill_slug** 可选（目录名，默认仓库名）。须具备 executor.skills.install。多机在线且未设会话默认执行端时须传 executor_id 或先 select_default_executor_for_current_session。

@@ -65,6 +65,79 @@ async def get_tree(base_url: str, auth_header: str) -> list:
         return data.get("tree", [])
 
 
+async def create_tree_item(
+    base_url: str,
+    auth_header: str,
+    name: str,
+    item_type: str,
+    parent_id: Optional[str] = None,
+) -> dict:
+    """在 FlowDoc 文档树中创建任意类型节点（document / folder / paper / …），返回 item。"""
+    if not base_url:
+        raise ValueError("FLOWDOC_API_BASE_URL is not set")
+    t = str(item_type or "").strip()
+    if t not in ("document", "folder", "transcription", "webpage", "paper"):
+        raise ValueError(f"unsupported item type: {item_type}")
+    pid = str(parent_id).strip() if parent_id else None
+    body: dict = {"name": str(name or "").strip() or "未命名", "type": t, "parentId": pid}
+    async with httpx.AsyncClient() as client:
+        r = await client.post(
+            f"{base_url.rstrip('/')}/api/tree/item",
+            headers=_headers(auth_header),
+            json=body,
+            timeout=30.0,
+        )
+        r.raise_for_status()
+        data = r.json()
+        if not data.get("ok"):
+            raise Exception(data.get("error", "Failed to create item"))
+        item = data.get("item")
+        if not isinstance(item, dict):
+            raise Exception("Invalid item in response")
+        return item
+
+
+async def update_tree_item(
+    base_url: str,
+    auth_header: str,
+    item_id: str,
+    *,
+    name: Optional[str] = None,
+    meta: Optional[dict] = None,
+    parent_id: Optional[str] = None,
+) -> dict:
+    """PUT /api/tree/item/{id}：更新名称、meta 或父节点。"""
+    if not base_url:
+        raise ValueError("FLOWDOC_API_BASE_URL is not set")
+    iid = str(item_id or "").strip()
+    if not iid:
+        raise ValueError("item_id is required")
+    body: dict = {}
+    if name is not None:
+        body["name"] = name
+    if meta is not None:
+        body["meta"] = meta
+    if parent_id is not None:
+        body["parentId"] = parent_id
+    if not body:
+        raise ValueError("no fields to update")
+    async with httpx.AsyncClient() as client:
+        r = await client.put(
+            f"{base_url.rstrip('/')}/api/tree/item/{iid}",
+            headers=_headers(auth_header),
+            json=body,
+            timeout=30.0,
+        )
+        r.raise_for_status()
+        data = r.json()
+        if not data.get("ok"):
+            raise Exception(data.get("error", "Failed to update item"))
+        item = data.get("item")
+        if not isinstance(item, dict):
+            raise Exception("Invalid item in response")
+        return item
+
+
 async def create_document(base_url: str, auth_header: str, title: str, parent_id: Optional[str]) -> dict:
     """在 FlowDoc 中创建一篇空文档，返回 item（含 id）。"""
     if not base_url:
