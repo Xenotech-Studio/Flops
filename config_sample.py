@@ -86,6 +86,10 @@ FLOPS_CONTEXT_COMPRESS_ENABLED = True
 FLOPS_CONTEXT_COMPRESS_VERBATIM_MIN_CHARS = 10000
 FLOPS_CONTEXT_COMPRESS_VERBATIM_MAX_CHARS = 20000
 
+# POST /api/file_to_url：单文件最大字节数；并发上传同时进入 COS 线程池的最大协程数（见 server.py）
+# FILE_TO_URL_MAX_BYTES = 52_428_800
+# FILE_TO_URL_MAX_CONCURRENT = 8
+
 # 工具结果软裁剪（L1）：仅改写发给主模型与压缩摘要模型的 tool 文本；Redis/UI 仍为全文
 # FLOPS_TOOL_SOFT_TRIM_ENABLED = True
 # FLOPS_TOOL_SOFT_TRIM_MAX_CHARS = 4000   # 超过此长度才裁剪；总输出约在此量级内

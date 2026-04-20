@@ -3140,15 +3140,58 @@ def set_user_selected_model(user_id: str, model_name: str) -> str:
 
 
 # -------------------- 文件上传接口 --------------------
+# 有界读入 + 线程池 COS，避免阻塞事件循环；并发由 Semaphore 限制（见 docs/SERVER-CONCURRENCY.md）。
+try:
+    from config import FILE_TO_URL_MAX_BYTES as _FILE_TO_URL_MAX_BYTES  # type: ignore
+    _FILE_TO_URL_MAX_BYTES = max(1024, int(_FILE_TO_URL_MAX_BYTES))
+except Exception:
+    _FILE_TO_URL_MAX_BYTES = 52_428_800
+try:
+    from config import FILE_TO_URL_MAX_CONCURRENT as _FILE_TO_URL_MAX_CONCURRENT  # type: ignore
+    _FILE_TO_URL_MAX_CONCURRENT = max(1, int(_FILE_TO_URL_MAX_CONCURRENT))
+except Exception:
+    _FILE_TO_URL_MAX_CONCURRENT = 8
+
+_file_to_url_upload_semaphore = asyncio.Semaphore(_FILE_TO_URL_MAX_CONCURRENT)
+
+
+async def _read_upload_file_bounded(file: UploadFile, max_bytes: int) -> bytes:
+    chunks: List[bytes] = []
+    total = 0
+    while True:
+        chunk = await file.read(1024 * 1024)
+        if not chunk:
+            break
+        if total + len(chunk) > max_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail=f"File too large (max {max_bytes} bytes)",
+            )
+        total += len(chunk)
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 @app.post("/api/file_to_url")
 async def upload_file(file: UploadFile = File(...), folder: str = Form("")):
     """
     上传文件到云存储：
       - 接收文件和可选的文件夹名称
-      - 调用 file_to_url 上传文件
+      - 先异步读入正文（有大小上限），再在默认线程池内调用 COS SDK，避免阻塞事件循环
       - 返回 JSON 格式的 {"url": "上传后的文件 URL"}
     """
-    result_url = file_to_url(file, folder_name=folder)
+    data = await _read_upload_file_bounded(file, _FILE_TO_URL_MAX_BYTES)
+    safe_name = (file.filename or "file.bin").split("/")[-1] or "file.bin"
+    ct = file.content_type
+    ctype = ct.strip() if isinstance(ct, str) and ct.strip() else None
+    async with _file_to_url_upload_semaphore:
+        result_url = await asyncio.to_thread(
+            bytes_to_cos_url,
+            data,
+            folder_name=folder,
+            object_name=safe_name,
+            content_type=ctype,
+        )
     return {"url": result_url}
 
 

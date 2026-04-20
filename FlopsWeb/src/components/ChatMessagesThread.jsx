@@ -163,7 +163,7 @@ function ChatMessagesThreadInner({
                     <div className="user-message-time">{formatMessageTime(msg.metadata.timestamp)}</div>
                   )}
                   <div className="bubble user-bubble">
-                    <UserMessageContent content={msg.content} />
+                    <UserMessageContent content={msg.content} metadata={msg.metadata} />
                   </div>
                 </div>
               </Fragment>
