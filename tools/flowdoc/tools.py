@@ -210,11 +210,15 @@ TOOL_GET_DOC_TREE = {
     },
 }
 
-TOOL_START_DOC_RECORDING = {
+TOOL_CREATE_DOC_FROM_MD = {
     "type": "function",
     "function": {
-        "name": "start_doc_recording",
-        "description": "开始「文档录制」：像按录音键一样，在 FlowDoc 里创建一篇文档（传 parent_id、title），之后你输出的每一段话都会被「录」进这篇文档（录的是 Markdown，不是语音）。所以调用返回后，直接开始「说」文档内容——用 Markdown 写标题、段落、列表、代码块等；不要先对用户说「开始录了」或「文档已创建」。录完后调用 stop_doc_recording 并传入返回的 doc_id，文档才会保存。",
+        "name": "create_doc_from_md",
+        "description": (
+            "在 FlowDoc 中**新建一篇文档**（document），可选在创建时一次性写入 **initial_content_from_md**（Markdown）。"
+            "正文在服务端经与 write_doc_as_md 相同的导入链路写入，无需再调 start/stop 或把 Markdown 当作聊天流输出。"
+            "若只需空文档，传空的 initial_content_from_md 或省略该参数，之后用 read_doc / edit_doc_as_md 等继续。"
+        ),
         "parameters": {
             "type": "object",
             "properties": {
@@ -224,28 +228,15 @@ TOOL_START_DOC_RECORDING = {
                 },
                 "title": {
                     "type": "string",
-                    "description": "文档标题。",
+                    "description": "文档标题（树中显示名称）。",
+                },
+                "initial_content_from_md": {
+                    "type": "string",
+                    "description": "可选。创建后立即写入的完整 Markdown 正文；省略或空字符串则创建空文档。",
+                    "default": "",
                 },
             },
             "required": ["parent_id", "title"],
-        },
-    },
-}
-
-TOOL_STOP_DOC_RECORDING = {
-    "type": "function",
-    "function": {
-        "name": "stop_doc_recording",
-        "description": "停止「文档录制」：像按停止键，把刚才「录」下的内容保存到 FlowDoc。传入 start_doc_recording 返回的 doc_id。调用后，你之后说的话恢复为普通聊天；若要向用户说明「已保存」或「需要修改吗」，请在调用本工具之后再说。",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "doc_id": {
-                    "type": "string",
-                    "description": "start_doc_recording 返回的文档 ID。",
-                },
-            },
-            "required": ["doc_id"],
         },
     },
 }
@@ -316,7 +307,8 @@ TOOL_WRITE_DOC_AS_MD = {
         "description": (
             "将 Markdown **整篇覆盖**写入指定文档（**破坏性**：未出现在参数里的旧正文全部丢失）。"
             "**默认禁止**用本工具改已有文档：只要是在改「现成一篇」里的局部内容，必须用 edit_doc_as_md 或 patch_doc_as_md，**禁止**为省事、怕麻烦或「一次写完」而整篇覆盖。"
-            "**仅**在下列情况之一才可用本工具：（1）**新建**文档后首次写入、或目标文档**实质为空**需一次性灌入；（2）用户**明确要求**整篇重写/清空重写；（3）正文已**损坏**、无法可靠用替换修复（先简要说明为何不能 edit/patch）；（4）**录音式写文**链路（start_doc_recording 后向文档灌入内容，仍按该流程说明）。"
+            "**仅**在下列情况之一才可用本工具：（1）**新建**文档后首次写入、或目标文档**实质为空**需一次性灌入；（2）用户**明确要求**整篇重写/清空重写；（3）正文已**损坏**、无法可靠用替换修复（先简要说明为何不能 edit/patch）。"
+            "新建带初稿的文档请优先用 **create_doc_from_md**（一次完成创建 + initial_content_from_md）。"
             "若只是润色、增删段落、改几处措辞，**一律 edit/patch**。若需参考当前正文再决定怎么写，**先 read_doc**（历史 read 可能过时）。"
         ),
         "parameters": {
@@ -455,38 +447,51 @@ async def get_doc_tree_handler(
         "meta": meta,
         "message": (
             f"共 {meta['node_count']} 个节点，{meta['root_count']} 个根；"
-            "括号内为完整节点 id（可直接用于 read_doc、write_doc_as_md、edit_doc_as_md、patch_doc_as_md、delete_doc、move_doc、parent_id）。"
+            "括号内为完整节点 id（可直接用于 read_doc、create_doc_from_md、write_doc_as_md、edit_doc_as_md、patch_doc_as_md、delete_doc、move_doc、parent_id）。"
         ),
     }
     return truncate_tool_output(result)
 
 
-async def start_doc_recording_handler(
+async def create_doc_from_md_handler(
     parent_id: str,
     title: str,
+    initial_content_from_md: str = "",
     *,
     base_url: str,
     auth_header: str,
 ) -> dict:
-    """在 FlowDoc 中创建空文档并开始「录制」，返回 doc_id。"""
+    """创建文档；若提供 Markdown 则立即整篇导入（与 write_doc_as_md 同源）。"""
     item = await create_document(base_url, auth_header, title=title, parent_id=parent_id or None)
     doc_id = item.get("id")
     if not doc_id:
         return {"success": False, "error": "FlowDoc 未返回文档 ID"}
-    return {
+    md = initial_content_from_md if isinstance(initial_content_from_md, str) else ""
+    if not md.strip():
+        return truncate_tool_output(
+            {
+                "success": True,
+                "doc_id": doc_id,
+                "message": "已创建空文档。可随后用 read_doc、write_doc_as_md、edit_doc_as_md 等继续编辑。",
+            }
+        )
+    access_token = _extract_access_token(auth_header)
+    imp = await crawl_import_to_doc(base_url, doc_id, md, access_token)
+    if not imp.get("success"):
+        return {
+            "success": False,
+            "error": imp.get("error", "写入初始 Markdown 失败"),
+            "doc_id": doc_id,
+        }
+    out: Dict[str, object] = {
         "success": True,
         "doc_id": doc_id,
-        "message": "录音已开。接下来你输出的内容会被录进这篇文档（请直接写 Markdown，如 # 标题、段落、列表）。录完后调用 stop_doc_recording 并传入此 doc_id。",
+        "message": "已创建文档并写入初始 Markdown。",
     }
-
-
-async def stop_doc_recording_handler(doc_id: str) -> dict:
-    """停止录制，结束文档块。实际写入与快照由前端在收到本工具调用后执行。"""
-    return {
-        "success": True,
-        "doc_id": doc_id,
-        "message": "录制已停止，内容将由前端写入 FlowDoc 并创建快照。",
-    }
+    for k in ("affected_block_ids", "affected_blocks"):
+        if k in imp:
+            out[k] = imp[k]
+    return truncate_tool_output(out)
 
 
 async def delete_doc_handler(

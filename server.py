@@ -126,25 +126,23 @@ from tools.flowdoc.paper_tools import (
     doc_paper_read_handler,
 )
 from tools.flowdoc.tools import (
+    TOOL_CREATE_DOC_FROM_MD,
     TOOL_DELETE_DOC,
     TOOL_EDIT_DOC_AS_MD,
     TOOL_GET_DOC_TREE,
     TOOL_MOVE_DOC,
     TOOL_PATCH_DOC_AS_MD,
     TOOL_READ_DOC,
-    TOOL_START_DOC_RECORDING,
-    TOOL_STOP_DOC_RECORDING,
     TOOL_WRITE_DOC_AS_MD,
     _pair_old_new_from_payload,
     _parse_replace_all_flag,
+    create_doc_from_md_handler,
     delete_doc_handler,
     edit_doc_as_md_handler,
     get_doc_tree_handler,
     move_doc_handler,
     patch_doc_as_md_handler,
     read_doc_handler,
-    start_doc_recording_handler,
-    stop_doc_recording_handler,
     write_doc_as_md_handler,
 )
 from tools.stream_test import typer_test_handler, progress_test_handler, generate_article_test_handler
@@ -762,8 +760,7 @@ def init_tool_registry():
 
     # FlowDoc 文档工具包
     register_tool("/tools/flowdoc", "get_doc_tree", TOOL_GET_DOC_TREE, get_doc_tree_handler)
-    register_tool("/tools/flowdoc", "start_doc_recording", TOOL_START_DOC_RECORDING, start_doc_recording_handler)
-    register_tool("/tools/flowdoc", "stop_doc_recording", TOOL_STOP_DOC_RECORDING, stop_doc_recording_handler)
+    register_tool("/tools/flowdoc", "create_doc_from_md", TOOL_CREATE_DOC_FROM_MD, create_doc_from_md_handler)
     register_tool("/tools/flowdoc", "delete_doc", TOOL_DELETE_DOC, delete_doc_handler)
     register_tool("/tools/flowdoc", "move_doc", TOOL_MOVE_DOC, move_doc_handler)
     register_tool("/tools/flowdoc", "read_doc", TOOL_READ_DOC, read_doc_handler)
@@ -1985,7 +1982,7 @@ async def execute_tool(
                         base_url=base_url,
                         auth_header=auth_header,
                     )
-            elif function_name == "start_doc_recording":
+            elif function_name == "create_doc_from_md":
                 base_url, auth_header = _get_flowdoc_config(
                     user_id, conversation_id, flops_authorization=flops_authorization
                 )
@@ -1994,17 +1991,21 @@ async def execute_tool(
                 elif not auth_header:
                     result = {"success": False, "error": "未配置 FlowDoc 认证"}
                 else:
-                    parent_id = (arguments.get("parent_id") if isinstance(arguments, dict) else None) or ""
-                    title = (arguments.get("title") if isinstance(arguments, dict) else None) or ""
+                    args = arguments if isinstance(arguments, dict) else {}
+                    parent_id = (args.get("parent_id") or "") or ""
+                    title = (args.get("title") or "") or ""
+                    init_md = args.get("initial_content_from_md")
+                    if init_md is None:
+                        init_md = ""
+                    elif not isinstance(init_md, str):
+                        init_md = str(init_md)
                     result = await handler(
                         parent_id=parent_id,
                         title=title,
+                        initial_content_from_md=init_md,
                         base_url=base_url,
                         auth_header=auth_header,
                     )
-            elif function_name == "stop_doc_recording":
-                doc_id = (arguments.get("doc_id") if isinstance(arguments, dict) else None) or ""
-                result = await handler(doc_id=doc_id)
             elif function_name == "delete_doc":
                 base_url, auth_header = _get_flowdoc_config(
                     user_id, conversation_id, flops_authorization=flops_authorization
@@ -2247,19 +2248,6 @@ async def execute_tool(
                 else:
                     result = await handler(arguments)
             
-            # FlowDoc 文档块状态：记录未闭合的 doc_id，供流式结束时做闭合鉴定
-            conv_key = f"conversation:{user_id}:{conversation_id}"
-            if redis_client_user and redis_client_user.exists(conv_key):
-                try:
-                    conv_data = json.loads(redis_client_user.get(conv_key))
-                    if function_name == "start_doc_recording" and isinstance(result, dict) and result.get("doc_id"):
-                        conv_data["open_flowdoc_doc_id"] = result["doc_id"]
-                        redis_client_user.set(conv_key, json.dumps(conv_data))
-                    elif function_name == "stop_doc_recording":
-                        conv_data.pop("open_flowdoc_doc_id", None)
-                        redis_client_user.set(conv_key, json.dumps(conv_data))
-                except Exception:
-                    pass
             logger.info(f"工具执行成功: {function_name}, 结果: {result}")
             return result
         except Exception as e:
@@ -3430,8 +3418,7 @@ async def test_tool(
 
     if tool_name in (
         "get_doc_tree",
-        "start_doc_recording",
-        "stop_doc_recording",
+        "create_doc_from_md",
         "delete_doc",
         "move_doc",
         "read_doc",
@@ -9599,7 +9586,6 @@ def _merge_conv_meta_from_redis_meta_key(conversation: dict, r: Redis, key: str)
     if not isinstance(meta, dict):
         return
     for mk in (
-        "open_flowdoc_doc_id",
         "opened_tool_packages",
         "session_default_executor_id",
         "active_executor_id",
@@ -10840,75 +10826,12 @@ async def chat_stream(
                     if tool_calls is None and stream_finish_reason == "stop":
                         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 流式已返回 finish_reason=stop，确认为纯文本响应，跳过非流式检查")
                         assistant_message = tool_message_content
-                        # 若存在未闭合任务（如文档录制未 stop），不结束，继续 agent 循环
-                        has_unclosed = False
-                        try:
-                            c = json.loads(redis_client_user.get(key))
-                            has_unclosed = bool(c.get("open_flowdoc_doc_id"))
-                        except Exception:
-                            pass
-                        if has_unclosed:
-                            logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 存在未闭合任务（如文档录制），不结束，继续 agent 循环")
-                            assistant_msg = {"role": "assistant", "content": assistant_message or ""}
-                            messages.append(assistant_msg)
-                            llm_messages.append(assistant_msg)
-                            try:
-                                _merge_conv_meta_from_redis_meta_key(conversation, redis_client_user, key)
-                                conversation["messages"] = messages
-                                conversation["updated_at"] = datetime.now().isoformat()
-                                save_merged_conversation(redis_client_user, key, conversation)
-                            except Exception as e:
-                                logger.error(f"[{request_id}] {get_time_offset(request_start_time)} 保存步骤到 Redis 失败: {e}")
-                                try:
-                                    recovered = load_merged_conversation(redis_client_user, key) or {}
-                                    recovered["messages"] = messages
-                                    recovered["updated_at"] = datetime.now().isoformat()
-                                    save_merged_conversation(redis_client_user, key, recovered)
-                                    conversation.update(recovered)
-                                except Exception:
-                                    pass
-                            yield f"data: {json.dumps({'type': 'step_complete'})}\n\n"
-                            await asyncio.sleep(0)
-                            yield f"data: {json.dumps({'type': 'thinking'})}\n\n"
-                            await asyncio.sleep(0)
-                            continue
                         break
                     
                     # 流式未返回工具调用且非 stop 时，按纯文本结束处理，不再发起非流式确认
                     if tool_calls is None:
                         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 流式未检测到工具调用，按纯文本响应结束")
                         assistant_message = tool_message_content or ""
-                        has_unclosed = False
-                        try:
-                            c = json.loads(redis_client_user.get(key))
-                            has_unclosed = bool(c.get("open_flowdoc_doc_id"))
-                        except Exception:
-                            pass
-                        if has_unclosed:
-                            logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 存在未闭合任务（如文档录制），不结束，继续 agent 循环")
-                            assistant_msg = {"role": "assistant", "content": assistant_message or ""}
-                            messages.append(assistant_msg)
-                            llm_messages.append(assistant_msg)
-                            try:
-                                _merge_conv_meta_from_redis_meta_key(conversation, redis_client_user, key)
-                                conversation["messages"] = messages
-                                conversation["updated_at"] = datetime.now().isoformat()
-                                save_merged_conversation(redis_client_user, key, conversation)
-                            except Exception as e:
-                                logger.error(f"[{request_id}] {get_time_offset(request_start_time)} 保存步骤到 Redis 失败: {e}")
-                                try:
-                                    recovered = load_merged_conversation(redis_client_user, key) or {}
-                                    recovered["messages"] = messages
-                                    recovered["updated_at"] = datetime.now().isoformat()
-                                    save_merged_conversation(redis_client_user, key, recovered)
-                                    conversation.update(recovered)
-                                except Exception:
-                                    pass
-                            yield f"data: {json.dumps({'type': 'step_complete'})}\n\n"
-                            await asyncio.sleep(0)
-                            yield f"data: {json.dumps({'type': 'thinking'})}\n\n"
-                            await asyncio.sleep(0)
-                            continue
                         break
                     
                     # 如果LLM返回了tool_calls，执行工具并继续循环
@@ -11451,17 +11374,6 @@ async def chat_stream(
                                 pass
                         yield f"data: {json.dumps({'type': 'step_complete'})}\n\n"
                         await asyncio.sleep(0)
-                        has_unclosed = False
-                        try:
-                            c = json.loads(redis_client_user.get(key))
-                            has_unclosed = bool(c.get("open_flowdoc_doc_id"))
-                        except Exception:
-                            pass
-                        if has_unclosed:
-                            logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 存在未闭合任务（如文档录制），不结束，继续 agent 循环")
-                            yield f"data: {json.dumps({'type': 'thinking'})}\n\n"
-                            await asyncio.sleep(0)
-                            continue
                         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 当前步骤已流式输出，长度: {len(assistant_message)} 字符")
                         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 工具调用循环结束，总步数: {step + 1}")
                         break

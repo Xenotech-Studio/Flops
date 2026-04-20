@@ -93,9 +93,9 @@ PACKAGE_SYSTEM_PROMPTS = {
 ## FlowDoc 文档工具包（已打开）
 **树**：`get_doc_tree` 返回树状文本（非整棵 JSON），含类型、名称、**完整节点 id**（约 12 位 hex）、更新时间等；id 用于 read / write / edit / patch / delete / move。
 **先读后改**：对某 `doc_id` 调用 `write_doc_as_md` / `edit_doc_as_md` / `patch_doc_as_md` 前，须**本对话内已成功 `read_doc` 同一篇**（`write` 的少数例外见下）。历史里更早的 read **可能已过时**（他端已改、上一轮已写回等），**禁止凭记忆拼 `old_string`**，须以**最近一次** read 的正文为准（含缩进换行）；锚点尽量短且默认全文唯一。`read_doc` 成功后**少写铺垫**，同一轮 `tool_calls` 里尽快接写/编；要给用户交代放在**写类工具成功之后**，简短即可。任一写类工具成功后，**下一笔编辑前必须再 `read_doc`**。
-**改已有文档（重要）**：只要是在**已有正文**上做增删改，**默认** `edit_doc_as_md`（一处）或 `patch_doc_as_md`（多处）。**不要轻易** `write_doc_as_md`：整篇覆盖会丢掉未写入参数中的全部旧内容。**仅当**（1）新建/空文首次灌入；（2）用户**明确**要求整篇重写或清空重写；（3）正文已损坏、无法用替换可靠修复；（4）录音式写文流程规定应用 `write` 时——才用 `write_doc_as_md`。不要因「一次生成全文更省事」而整篇覆盖。
+**改已有文档（重要）**：只要是在**已有正文**上做增删改，**默认** `edit_doc_as_md`（一处）或 `patch_doc_as_md`（多处）。**不要轻易** `write_doc_as_md`：整篇覆盖会丢掉未写入参数中的全部旧内容。**仅当**（1）已用 `create_doc_from_md` 建好空文档后首次灌入、或目标**实质为空**；（2）用户**明确**要求整篇重写或清空重写；（3）正文已损坏、无法用替换可靠修复——才用 `write_doc_as_md`。不要因「一次生成全文更省事」而整篇覆盖。
+**新建文档**：用 **`create_doc_from_md`**（`parent_id`、`title`、可选 **`initial_content_from_md`**）一次完成创建与初稿；需要空文档则省略初稿或传空字符串，再按需 `read_doc` / `edit_doc_as_md`。
 **编辑**：`edit_doc_as_md` 单次替换；`patch_doc_as_md` 按顺序多处替换，任一步失败则整次不写回（勿让后一步的 old 只落在此前 new 里）。服务端对 `old_string` 有界容错（弯直引号、换行、NBSP、零宽与常见全半角标点等），仍以 read 正文为准。
-**录音式写文**：`start_doc_recording` 创建文档后，你输出的段落会**录入为 Markdown**，不是对用户聊天——返回后**直接写文档**，勿先寒暄（否则废话进文档）。`stop_doc_recording` 保存；对用户的「已保存」等放在 stop **之后**。顺序：start → 文档 Markdown → stop → 再总结。
 **Paper（论文）**：树中类型为 paper 的节点**不要**用 `read_doc`（那是富文本 Markdown）。须 `doc_paper_get_sections` 取章节结构（仅已缓存 HTML）；若 `error_code=html_not_cached` 则 `doc_paper_bake_html` 抓取后再读。无 HTML 版时 `no_html_available`。读正文用 `doc_paper_read`（可 `section_id` / `outline_index` / `section_path` 如 [\"3\",\"2\"]）。**从 PDF URL（含聊天 COS 附件）新建 paper**：`doc_paper_import_from_pdf_url`（服务端重新上传 COS 后再绑定 pdf_url，勿把附件 URL 当最终论文 URL）。""",
     "/tools/skills": """
 ## Skills 工具包（已打开）

@@ -19,7 +19,7 @@ LITELLM_OPENROUTER_API_KEY = "sk-xxx"
 # --------------------
 # FlowDoc（文档树 / 文档块工具、快照与 WS 代理）
 # --------------------
-# FlowDoc 后端地址，用于 get_doc_tree、start_doc_recording 及代理转发
+# FlowDoc 后端地址，用于 get_doc_tree、create_doc_from_md 及代理转发
 FLOWDOC_API_BASE_URL = "https://doc.xenotech.studio"
 # 可选：FlowDoc 认证头（如 "Bearer <token>"），未设时可由会话 flowdoc_auth_header 提供
 # FLOWDOC_AUTH_HEADER = "Bearer xxx"
