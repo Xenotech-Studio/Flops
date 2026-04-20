@@ -5,8 +5,10 @@
 - context_summaries：归档；选定 active 后会删掉 covers_exclusive_end 大于选定值的归档（更「激进」的旧摘要）
 - active_context_summary_id：当前用于 LLM 投影的一条
 - covers_exclusive_end = x：摘要覆盖 messages[0:x)，LLM 为 system 摘要 + messages[x:] 逐条展开（经 tool 协议对齐）
-- 配置 FLOPS_CONTEXT_COMPRESS_VERBATIM_{MIN,MAX}_CHARS：未压缩尾部在「进主模型 L1 口径」下的字符数目标区间 [MIN, MAX]
-- 当当前尾部字数 > MAX 时触发压缩；切分点 x 取「在 [MIN,MAX] 内尽量多压摘要」即最大的可行 x（不可行时退化为尽量满足 MIN）
+- 配置 FLOPS_CONTEXT_COMPRESS_VERBATIM_{MIN,MAX}_CHARS：「进主模型 L1 口径」下 **合计** 字符数区间 [MIN, MAX]，
+  合计 = 主 system（与 chat 首条 system 同口径估算）+ tools JSON（与 build_available_tools_for_chat 同口径）
+  + 当前摘要注入（若有）+ 未压缩消息尾。
+- 当合计 > MAX 时触发压缩；切分点 x 取「在 [MIN,MAX] 内尽量多压摘要」即最大的可行 x（不可行时退化为尽量满足 MIN）
 - repair：先校验 active 是否长度合法且尾部字数在 [MIN,MAX]；否则在归档中选尾部在区间内的记录里 covers_exclusive_end 最大者，并 prune
 
 启用与阈值：config.py（见 config_sample.py）。
@@ -124,21 +126,21 @@ def context_compress_enabled() -> bool:
 
 
 def verbatim_min_chars() -> int:
-    """未压缩尾部（L1 投影）目标下限字符数；默认 8000。"""
+    """L1 合计（主 system + 摘要注入 + 消息尾）目标下限字符数；默认 8000。"""
     return max(0, _cfg_int_nonneg("FLOPS_CONTEXT_COMPRESS_VERBATIM_MIN_CHARS", 8_000))
 
 
 def verbatim_max_chars_limit() -> int:
-    """未压缩尾部（L1 投影）上限；超过则触发压缩。未配置或非法时默认 120000。"""
+    """L1 合计（主 system + 摘要注入 + 消息尾）上限；超过则触发压缩。未配置或非法时默认 100000。"""
     if _flops_config is None:
-        return 120_000
-    v = getattr(_flops_config, "FLOPS_CONTEXT_COMPRESS_VERBATIM_MAX_CHARS", 120_000)
+        return 100_000
+    v = getattr(_flops_config, "FLOPS_CONTEXT_COMPRESS_VERBATIM_MAX_CHARS", 100_000)
     try:
         mx = int(v)
     except (TypeError, ValueError):
-        mx = 120_000
+        mx = 100_000
     if mx <= 0:
-        mx = 120_000
+        mx = 100_000
     return mx
 
 
@@ -162,6 +164,9 @@ def build_context_projection_l1_for_api(conversation: dict) -> Dict[str, Any]:
     只读：计算当前会话在「进主模型 L1 口径」下的投影规模，供 GET 会话等 JSON 附加字段。
     不参与 Redis 持久化；与 chat_stream 中 build_llm_messages_with_context_projection 的口径一致
     （不调用 repair，避免在只读 API 上改写会话）。
+
+    注：不含 chat_stream 首条主 system、不含 tools JSON；二者由 server 在 GET 响应中
+    估算为 primary_system_l1_chars、tools_schema_l1_chars，并并入 total_projection_l1_chars。
     """
     msgs_raw = conversation.get("messages")
     msgs: List[dict] = msgs_raw if isinstance(msgs_raw, list) else []
@@ -412,9 +417,29 @@ def _get_active_summary(conversation: dict) -> Optional[dict]:
     return None
 
 
-def _try_rehome_context_summary_from_archive(conversation: dict, msg_len: int) -> bool:
+def _summary_injection_char_len_for_active(messages: List[dict], active: Optional[dict]) -> int:
+    """当前 active 摘要注入长度（TAG+正文）；无效或无 active 时为 0。"""
+    if not active:
+        return 0
+    e = active.get("covers_exclusive_end")
+    summary_text = (active.get("summary_text") or "").strip()
+    if not isinstance(e, int) or e < 0 or not summary_text:
+        return 0
+    if e > len(messages):
+        return 0
+    return len(SUMMARY_SYSTEM_TAG) + len(summary_text)
+
+
+def _try_rehome_context_summary_from_archive(
+    conversation: dict,
+    msg_len: int,
+    *,
+    primary_system_l1_chars: int = 0,
+    tools_schema_l1_chars: int = 0,
+) -> bool:
     """
-    在归档中寻找 0 <= covers_exclusive_end <= msg_len 且尾部 L1 字符数在 [MIN,MAX] 内的记录；
+    在归档中寻找 0 <= covers_exclusive_end <= msg_len 且 **合计** L1 字符数在 [MIN,MAX] 内的记录；
+    合计 = primary_system + 该条摘要注入 + 尾部消息。
     若有多个，取 covers_exclusive_end 最大者。成功则设 active 并 prune 掉 e 更大的归档。
     """
     if msg_len <= 0:
@@ -426,10 +451,13 @@ def _try_rehome_context_summary_from_archive(conversation: dict, msg_len: int) -
     msgs: List[dict] = msgs_raw if isinstance(msgs_raw, list) else []
     fmt = _default_format_metadata
     lo_c, hi_c = verbatim_bounds()
+    prim = max(0, int(primary_system_l1_chars))
+    tools = max(0, int(tools_schema_l1_chars))
 
     best_e: int = -1
     best_id: Optional[str] = None
     best_tail_chars: int = 0
+    best_combined: int = 0
     for s in summaries:
         if not isinstance(s, dict):
             continue
@@ -442,13 +470,16 @@ def _try_rehome_context_summary_from_archive(conversation: dict, msg_len: int) -
         sid = s.get("id")
         if not isinstance(sid, str) or not sid:
             continue
+        inj = len(SUMMARY_SYSTEM_TAG) + len(st)
         tail_chars = _verbatim_slice_char_count(msgs, e, msg_len, fmt)
-        if tail_chars < lo_c or tail_chars > hi_c:
+        combined = prim + tools + inj + tail_chars
+        if combined < lo_c or combined > hi_c:
             continue
         if e > best_e:
             best_e = e
             best_id = sid
             best_tail_chars = tail_chars
+            best_combined = combined
 
     if best_id is None:
         return False
@@ -456,20 +487,26 @@ def _try_rehome_context_summary_from_archive(conversation: dict, msg_len: int) -
     _prune_context_summaries_above_exclusive_end(conversation, best_e)
     logger.info(
         "context_compress: rehomed active to summary id=%s covers_exclusive_end=%s "
-        "(len=%s tail_chars=%s char_bounds=[%s,%s])",
+        "(len=%s tail_chars=%s combined=%s tools=%s char_bounds=[%s,%s])",
         best_id,
         best_e,
         msg_len,
         best_tail_chars,
+        best_combined,
+        tools,
         lo_c,
         hi_c,
     )
     return True
 
 
-def repair_stale_context_summary(conversation: dict) -> bool:
+def repair_stale_context_summary(
+    conversation: dict,
+    primary_system_l1_chars: int = 0,
+    tools_schema_l1_chars: int = 0,
+) -> bool:
     """
-    修正 active：长度越界时从归档重选；否则若当前尾部 L1 字符不在 [MIN,MAX] 也重选。
+    修正 active：长度越界时从归档重选；否则若当前 **合计** L1 不在 [MIN,MAX] 也重选。
     重选成功后 prune 更激进的归档；若无候选则清空 active。
     返回是否改动了会话字段（需写回 Redis）。
     """
@@ -482,6 +519,8 @@ def repair_stale_context_summary(conversation: dict) -> bool:
     L = len(msgs)
     fmt = _default_format_metadata
     lo_c, hi_c = verbatim_bounds()
+    prim = max(0, int(primary_system_l1_chars))
+    tools = max(0, int(tools_schema_l1_chars))
 
     active = _get_active_summary(conversation)
     if not active:
@@ -498,16 +537,24 @@ def repair_stale_context_summary(conversation: dict) -> bool:
         or end_exc == L
     )
     if not stale_len:
+        inj = _summary_injection_char_len_for_active(msgs, active)
         tail_c = _verbatim_slice_char_count(msgs, end_exc, L, fmt)
-        if lo_c <= tail_c <= hi_c:
+        combined = prim + tools + inj + tail_c
+        if lo_c <= combined <= hi_c:
             return False
         logger.info(
-            "context_compress: active tail_chars=%s outside [%s,%s], trying archive rehome",
+            "context_compress: active combined=%s (primary=%s tools=%s inj=%s tail=%s) outside [%s,%s], trying archive rehome",
+            combined,
+            prim,
+            tools,
+            inj,
             tail_c,
             lo_c,
             hi_c,
         )
-        if _try_rehome_context_summary_from_archive(conversation, L):
+        if _try_rehome_context_summary_from_archive(
+            conversation, L, primary_system_l1_chars=prim, tools_schema_l1_chars=tools
+        ):
             return True
         logger.info("context_compress: no rehome candidate for out-of-band tail, clearing active")
         conversation["active_context_summary_id"] = None
@@ -518,7 +565,9 @@ def repair_stale_context_summary(conversation: dict) -> bool:
         end_exc,
         L,
     )
-    if _try_rehome_context_summary_from_archive(conversation, L):
+    if _try_rehome_context_summary_from_archive(
+        conversation, L, primary_system_l1_chars=prim, tools_schema_l1_chars=tools
+    ):
         return True
 
     logger.info("context_compress: no archive rehome candidate, clearing active")
@@ -566,6 +615,8 @@ def maybe_compress_and_update_conversation(
     redis_client: Any,
     redis_key: str,
     request_id: str = "",
+    primary_system_l1_chars: int = 0,
+    tools_schema_l1_chars: int = 0,
 ) -> Tuple[dict, bool]:
     """
     若满足阈值则生成新摘要、归档、更新 active；并写回 Redis。
@@ -574,7 +625,11 @@ def maybe_compress_and_update_conversation(
     if not context_compress_enabled():
         return conversation, False
 
-    repair_stale_context_summary(conversation)
+    prim = max(0, int(primary_system_l1_chars))
+    tools = max(0, int(tools_schema_l1_chars))
+    repair_stale_context_summary(
+        conversation, primary_system_l1_chars=prim, tools_schema_l1_chars=tools
+    )
     msgs = conversation.get("messages")
     if not isinstance(msgs, list):
         return conversation, False
@@ -591,19 +646,21 @@ def maybe_compress_and_update_conversation(
         prev_end = max(0, int(active["covers_exclusive_end"]))
         prev_text = (active.get("summary_text") or "").strip()
 
+    prev_inj = len(SUMMARY_SYSTEM_TAG) + len(prev_text) if prev_text else 0
+    overhead = prim + tools + prev_inj
     tail_now = _verbatim_slice_char_count(msgs, prev_end, len(msgs), fmt)
-    if tail_now <= hi_c:
+    if overhead + tail_now <= hi_c:
         return conversation, False
 
-    new_until = _compute_ideal_covers_exclusive_end(msgs, lo_c, hi_c, fmt)
+    new_until = _compute_ideal_covers_exclusive_end(msgs, lo_c, hi_c, fmt, overhead=overhead)
     if new_until <= 0 or new_until >= len(msgs):
         return conversation, False
     if new_until <= prev_end:
         logger.warning(
-            "[%s] context_compress: tail_chars=%s > max=%s but ideal covers_exclusive_end=%s "
+            "[%s] context_compress: combined=%s > max=%s but ideal covers_exclusive_end=%s "
             "does not advance past prev_end=%s; skip",
             request_id,
-            tail_now,
+            overhead + tail_now,
             hi_c,
             new_until,
             prev_end,
@@ -720,14 +777,18 @@ def _compute_ideal_covers_exclusive_end(
     min_c: int,
     max_c: int,
     format_metadata: Callable[[dict], str],
+    *,
+    overhead: int = 0,
 ) -> int:
     """
-    目标：选 x 使尾部 [x,L) 的 L1 字符和落在 [min_c, max_c] 时，取最大的 x（尽量多压进摘要）。
-    若不存在，退化为满足尾部 >= min_c 的最小尾部（最小 x）对应的切分，再经 tool 协议修正。
+    目标：选 x 使 overhead + 尾部 [x,L) 的 L1 字符和落在 [min_c, max_c] 时，取最大的 x（尽量多压进摘要）。
+    overhead 为当前「主 system + 已有摘要注入」等不随 x 变化的字符（压缩前常量）。
+    若不存在，退化为满足合计 >= min_c 的最小尾部对应的切分，再经 tool 协议修正。
     """
     L = len(messages)
     if L <= 0:
         return 0
+    oh = max(0, int(overhead))
     mc = max(0, min_c)
     xc = max(mc + 1, max_c)
 
@@ -739,7 +800,7 @@ def _compute_ideal_covers_exclusive_end(
 
     best_feasible = -1
     for n in range(L):
-        s = suffix[n]
+        s = oh + suffix[n]
         if mc <= s <= xc:
             best_feasible = n
 
@@ -748,7 +809,7 @@ def _compute_ideal_covers_exclusive_end(
     else:
         raw = 0
         for n in range(L - 1, -1, -1):
-            if suffix[n] >= mc:
+            if oh + suffix[n] >= mc:
                 raw = n
                 break
     if raw >= L:
@@ -799,12 +860,18 @@ def build_llm_messages_with_context_projection(
     conversation: dict,
     *,
     format_metadata: Optional[Callable[[dict], str]] = None,
+    primary_system_l1_chars: int = 0,
+    tools_schema_l1_chars: int = 0,
 ) -> List[dict]:
     """
     根据 active 摘要构造发给 LLM 的 messages：1 条 system（摘要）+ 尾部逐条展开。
     无 active 或无效时与全量展开等价。
     """
-    repair_stale_context_summary(conversation)
+    repair_stale_context_summary(
+        conversation,
+        primary_system_l1_chars=primary_system_l1_chars,
+        tools_schema_l1_chars=tools_schema_l1_chars,
+    )
     active = _get_active_summary(conversation)
     if not active:
         return expand_canonical_to_llm_messages(messages, format_metadata=format_metadata)
