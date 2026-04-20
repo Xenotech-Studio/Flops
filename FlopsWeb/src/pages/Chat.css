@@ -1499,9 +1499,14 @@ html[data-theme="dark"] .cowriter-doc-md-wrap:hover::-webkit-scrollbar-thumb:hov
   box-sizing: border-box;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
   align-items: stretch;
   min-width: 0;
+}
+
+/* 用户消息（含气泡外操作条）与下一条助手消息之间再收紧一点，不合并两行 UI */
+.chat-messages-inner > .user-bubble-wrap + .assistant-bubble-wrap {
+  margin-top: -2px;
 }
 
 /* 主滚动区暗色字阶/气泡（FlopsWeb Chat）；供 flops-chat-ui 内暗色规则与气泡变量继承 */

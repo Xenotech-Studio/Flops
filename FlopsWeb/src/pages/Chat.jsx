@@ -223,6 +223,8 @@ export default function Chat({ routeConversationId }) {
   const deferConversationGetUntilStreamDoneRef = useRef(null);
   const [conversation, setConversation] = useState(null);
   const [messages, setMessages] = useState([]); // 本地格式：role, content, blocks?, metadata?
+  /** 同时仅允许一条用户消息处于编辑态：值为该条的 afterUserIndex（0-based），null 表示无 */
+  const [editingUserAfterIndex, setEditingUserAfterIndex] = useState(null);
   const [input, setInput] = useState('');
   const [loading, setLoading] = useState(false);
   /** 切换侧边栏会话时拉取 GET /conversations/:id 的过渡态，避免先高亮侧栏仍显示上一会话内容 */
@@ -392,6 +394,10 @@ export default function Chat({ routeConversationId }) {
 
   useEffect(() => {
     cowriterWasVisibleRef.current = false;
+  }, [conversationId]);
+
+  useEffect(() => {
+    setEditingUserAfterIndex(null);
   }, [conversationId]);
 
   useEffect(() => {
@@ -2091,10 +2097,11 @@ export default function Chat({ routeConversationId }) {
     }
   };
 
-  /** 重新回答：从第 afterUserIndex 条 user 消息之后重新生成 assistant 回复 */
-  const handleRegenerate = async (afterUserIndex) => {
+  /** 重新回答：从第 afterUserIndex 条 user 消息之后重新生成 assistant 回复；editedMessage 若传入则先替换该条 user 正文再生成 */
+  const handleRegenerate = async (afterUserIndex, editedMessage) => {
     const cid = conversationId;
-    if (!cid || loading || streaming) return;
+    if (!cid) return;
+    if (editedMessage === undefined && (loading || streaming)) return;
 
     let userCount = 0;
     let truncateIdx = -1;
@@ -2109,7 +2116,17 @@ export default function Chat({ routeConversationId }) {
     }
     if (truncateIdx < 0) return;
 
-    setMessages((prev) => prev.slice(0, truncateIdx + 1));
+    if (editedMessage !== undefined && (loading || streaming)) {
+      await handleStopCurrentRun();
+    }
+
+    setMessages((prev) => {
+      const sliced = prev.slice(0, truncateIdx + 1);
+      if (editedMessage === undefined) return sliced;
+      return sliced.map((m, i) =>
+        i === truncateIdx && m.role === 'user' ? { ...m, content: editedMessage } : m,
+      );
+    });
     setLoading(true);
     setStreaming(true);
     setStreamingFromResume(false);
@@ -2429,7 +2446,11 @@ export default function Chat({ routeConversationId }) {
         const isReconnect = reconnectAttempt > 0;
         const requestPayload = isReconnect
           ? { subscribe_only: true, run_id: v2RunId, replay_from: replayFrom }
-          : { regenerate: true, after_user_index: afterUserIndex };
+          : {
+              regenerate: true,
+              after_user_index: afterUserIndex,
+              ...(editedMessage !== undefined ? { message: editedMessage } : {}),
+            };
         const response = await fetch(`${API_BASE}/conversations/${streamConvId}/chat_v2`, {
           method: 'POST',
           headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
@@ -2472,8 +2493,8 @@ export default function Chat({ routeConversationId }) {
 
   const handleRegenerateRef = useRef(handleRegenerate);
   handleRegenerateRef.current = handleRegenerate;
-  const requestRegenerate = useCallback((afterUserIndex) => {
-    void handleRegenerateRef.current(afterUserIndex);
+  const requestRegenerate = useCallback((afterUserIndex, editedMessage) => {
+    void handleRegenerateRef.current(afterUserIndex, editedMessage);
   }, []);
 
   const handleNewChat = () => {
@@ -2716,6 +2737,8 @@ export default function Chat({ routeConversationId }) {
                     streamBlocks={streamBlocks}
                     streamStatusLabel={streamStatusLabel}
                     assistantBubbleName={assistantBubbleName}
+                    editingUserAfterIndex={editingUserAfterIndex}
+                    setEditingUserAfterIndex={setEditingUserAfterIndex}
                     requestRegenerate={requestRegenerate}
                     showTokenUsageInChat={showTokenUsageInChat}
                     usageCurrencyDisplay={usageCurrencyDisplay}
