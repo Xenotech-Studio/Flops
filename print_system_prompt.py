@@ -479,6 +479,8 @@ def main():
             _hist,
             conv_data,
             format_metadata=_format_message_metadata_for_projection,
+            primary_system_l1_chars=0,
+            tools_schema_l1_chars=0,
         )
         # 模拟「紧接着用户又发一句」时的下一轮请求（与线上一致：system + 投影历史 + 本条 user）
         llm_messages.append({"role": "user", "content": example_user_question})

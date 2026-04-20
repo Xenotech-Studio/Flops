@@ -9445,7 +9445,7 @@ def _estimate_chat_primary_system_prompt_chars(
     """
     与 chat_stream 每步首条 system（build_chat_system_prompt_content）同口径的字符数，
     供 context_projection_l1 与「逐字消息尾」合并展示，贴近真实进模型的静态文本规模。
-    不含 tools schema；tool 消息软裁剪与 read_pages/search_engine 等剥离仅在最终 llm_messages 上发生，
+    不含 tools schema（见 _estimate_chat_tools_schema_l1_chars）；tool 消息软裁剪与 read_pages/search_engine 等剥离仅在最终 llm_messages 上发生，
     本估算与构造 system_msg 时一致。
     """
     if not r or not user_id or not isinstance(conversation, dict):
@@ -9544,6 +9544,42 @@ def _estimate_chat_primary_system_prompt_chars(
         return None
 
 
+def _estimate_chat_tools_schema_l1_chars(
+    r: Optional[Redis],
+    user_id: str,
+    conversation: dict,
+) -> Optional[int]:
+    """
+    与 chat_stream 每步传入 litellm 的 tools 列表同口径：build_available_tools_for_chat 结果的 JSON 字符数。
+    多模态首轮省略 tools 时实际请求会更小，此处按「带工具」估算偏保守。
+    """
+    if not r or not user_id or not isinstance(conversation, dict):
+        return None
+    try:
+        opened_packages = conversation.get("opened_tool_packages") or []
+        if not isinstance(opened_packages, list):
+            opened_packages = []
+        opened_packages = [
+            p.strip()
+            for p in opened_packages
+            if isinstance(p, str) and p.strip() and p.startswith("/tools/") and p != "/tools"
+        ]
+        skill_overlay = conversation.get("skill_tool_package_overlay") or []
+        if not isinstance(skill_overlay, list):
+            skill_overlay = []
+        online_executors = _list_online_local_executors(user_id)
+        available_tools = build_available_tools_for_chat(
+            opened_packages,
+            online_executors,
+            skill_overlay,
+            user_id=user_id,
+        )
+        return len(json.dumps(available_tools, ensure_ascii=False))
+    except Exception as exc:
+        logger.debug("context_projection_l1 tools schema char estimate failed: %s", exc)
+        return None
+
+
 def _is_root_conversation_redis_key(key: Any) -> bool:
     """排除 message_order / compaction_order 等子 key，仅根 conversation:uid:cid。"""
     ks = key.decode("utf-8") if isinstance(key, bytes) else str(key)
@@ -9612,14 +9648,16 @@ async def get_conversation(conversation_id: str, user_id: str = Depends(get_curr
         conversation["agent_profile"] = {"agent_id": "", "display_name": "", "call_name": ""}
     out = dict(conversation)
     proj = build_context_projection_l1_for_api(conversation)
+    _base_total = int(proj.get("total_projection_l1_chars") or 0)
     _primary_chars = _estimate_chat_primary_system_prompt_chars(redis_client_user, user_id, conversation)
+    _tools_chars = _estimate_chat_tools_schema_l1_chars(redis_client_user, user_id, conversation)
+    proj = {
+        **proj,
+        "tools_schema_l1_chars": int(_tools_chars) if _tools_chars is not None else 0,
+        "total_projection_l1_chars": _base_total + (_primary_chars or 0) + (int(_tools_chars) if _tools_chars is not None else 0),
+    }
     if _primary_chars is not None:
-        _base_total = int(proj.get("total_projection_l1_chars") or 0)
-        proj = {
-            **proj,
-            "primary_system_l1_chars": _primary_chars,
-            "total_projection_l1_chars": _primary_chars + _base_total,
-        }
+        proj["primary_system_l1_chars"] = _primary_chars
     out["context_projection_l1"] = proj
     return out
 
@@ -10120,13 +10158,25 @@ async def chat_stream(
 
         # 对话内上下文压缩（可选）：与逐条 messages 共存，仅影响下方 LLM 投影。在 config.py 设 FLOPS_CONTEXT_COMPRESS_ENABLED = True
         main_model_for_compress = get_user_selected_model(user_id)
-        _cc_dirty = repair_stale_context_summary(conversation)
+        _primary_cc = _estimate_chat_primary_system_prompt_chars(redis_client_user, user_id, conversation)
+        if _primary_cc is None:
+            _primary_cc = 0
+        _tools_cc = _estimate_chat_tools_schema_l1_chars(redis_client_user, user_id, conversation)
+        if _tools_cc is None:
+            _tools_cc = 0
+        _cc_dirty = repair_stale_context_summary(
+            conversation,
+            primary_system_l1_chars=_primary_cc,
+            tools_schema_l1_chars=_tools_cc,
+        )
         conversation, _cc_compressed = maybe_compress_and_update_conversation(
             conversation,
             main_model_id=main_model_for_compress,
             redis_client=redis_client_user,
             redis_key=key,
             request_id=request_id,
+            primary_system_l1_chars=_primary_cc,
+            tools_schema_l1_chars=_tools_cc,
         )
         if _cc_dirty and not _cc_compressed:
             try:
@@ -10156,6 +10206,8 @@ async def chat_stream(
             messages,
             conversation,
             format_metadata=_format_message_metadata,
+            primary_system_l1_chars=_primary_cc,
+            tools_schema_l1_chars=_tools_cc,
         )
         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 准备发送给LLM的消息数量: {len(llm_messages)}")
         # 本次用户发送/重新回答对应的单次 run id（与 chat_v2 的 v2_run 一致，并写入 usage_runs）
