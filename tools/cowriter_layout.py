@@ -15,6 +15,7 @@ FLOWDOC_COWRITER_TOOLS = frozenset(
         "doc_paper_get_sections",
         "doc_paper_read",
         "doc_paper_bake_html",
+        "doc_paper_import_from_pdf_url",
     }
 )
 
@@ -145,7 +146,10 @@ def apply_cowriter_layout_after_flowdoc_tool(
         parsed_args = {}
     if not isinstance(result, dict):
         result = {}
-    doc_id = _doc_id_from_args(parsed_args)
+    if tool_name == "doc_paper_import_from_pdf_url":
+        doc_id = str(result.get("doc_id") or result.get("item_id") or "").strip()
+    else:
+        doc_id = _doc_id_from_args(parsed_args)
     if not doc_id:
         return None
 

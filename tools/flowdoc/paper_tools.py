@@ -1,13 +1,26 @@
 """
 FlowDoc Paper（arxiv HTML）Agent 工具：经 flowdoc-server /api/paper/agent/* 访问。
+另含从 URL 导入 PDF 为 paper 节点（下载后重传 COS，与聊天附件 URL 隔离）。
 """
 from __future__ import annotations
 
+import asyncio
+import logging
+import re
+import uuid
 from typing import Any, Dict, List, Optional
+from urllib.parse import unquote, urlparse
 
 import httpx
 
+from tools.flowdoc.client import create_tree_item, get_item, update_tree_item
 from tools.utils import truncate_tool_output
+from user_system.cos_upload import bytes_to_cos_url
+
+logger = logging.getLogger(__name__)
+
+# 与 Flops /api/file_to_url 默认单文件上限一致量级
+_DEFAULT_PAPER_IMPORT_MAX_BYTES = 52_428_800
 
 TOOL_DOC_PAPER_GET_SECTIONS = {
     "type": "function",
@@ -76,6 +89,44 @@ TOOL_DOC_PAPER_READ = {
         },
     },
 }
+
+TOOL_DOC_PAPER_IMPORT_FROM_PDF_URL = {
+    "type": "function",
+    "function": {
+        "name": "doc_paper_import_from_pdf_url",
+        "description": (
+            "从 **PDF 的 HTTPS（或 HTTP）链接**下载文件（例如用户聊天附件的 COS URL），在服务端 **重新上传到 COS 得到新的 pdf_url**，"
+            "再创建 FlowDoc 中 **paper** 类型节点并写入 meta（**不会**把原始附件 URL 当作论文的最终 pdf_url，二者隔离）。"
+            "行为对齐独立站中向空 paper 拖入 PDF：新 COS 链接 + 清除旧 arXiv 缓存字段。"
+            "可选 `try_bake_html=true`（默认）在成功后调用与 `doc_paper_bake_html` 相同的抓取以尝试获得 arXiv HTML；"
+            "若失败或论文非 arXiv，可再手动调用 `doc_paper_bake_html`，或使用 `read_pages` 等工具阅读相关网页作为备选。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "source_pdf_url": {
+                    "type": "string",
+                    "description": "指向 PDF 资源的完整 URL（https://…；聊天附件 COS 链接亦可）。",
+                },
+                "parent_id": {
+                    "type": "string",
+                    "description": "可选。父文件夹节点 id；不传则创建在用户根目录下。",
+                },
+                "title": {
+                    "type": "string",
+                    "description": "可选。paper 在树中的显示名称；默认根据文件名或「导入的 PDF」。",
+                },
+                "try_bake_html": {
+                    "type": "boolean",
+                    "description": "是否在导入成功后尝试 doc_paper_bake_html（默认 true）。",
+                    "default": True,
+                },
+            },
+            "required": ["source_pdf_url"],
+        },
+    },
+}
+
 
 TOOL_DOC_PAPER_BAKE_HTML = {
     "type": "function",
@@ -195,3 +246,156 @@ async def doc_paper_bake_html_handler(
         timeout=300.0,
     )
     return _map_paper_agent_result(data)
+
+
+def _safe_pdf_object_name(url: str, fallback_stem: str) -> str:
+    path = urlparse(url).path or ""
+    base = path.rsplit("/", 1)[-1] or ""
+    base = unquote(base).strip()
+    if not base.lower().endswith(".pdf"):
+        base = f"{base}.pdf" if base else f"{fallback_stem}.pdf"
+    base = re.sub(r"[^\w.\-]", "_", base).strip("._") or f"{fallback_stem}.pdf"
+    return base[:160]
+
+
+async def _download_pdf_bytes_bounded(url: str, max_bytes: int) -> bytes:
+    u = (url or "").strip()
+    if not u.startswith(("http://", "https://")):
+        raise ValueError("source_pdf_url 须为 http(s) 链接")
+    async with httpx.AsyncClient(follow_redirects=True, timeout=httpx.Timeout(180.0)) as client:
+        async with client.stream("GET", u) as r:
+            r.raise_for_status()
+            chunks: List[bytes] = []
+            total = 0
+            async for chunk in r.aiter_bytes(1024 * 1024):
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise ValueError(f"PDF 超过大小上限（{max_bytes} 字节）")
+                chunks.append(chunk)
+    return b"".join(chunks)
+
+
+async def doc_paper_import_from_pdf_url_handler(
+    source_pdf_url: str,
+    *,
+    base_url: str,
+    auth_header: str,
+    parent_id: Optional[str] = None,
+    title: Optional[str] = None,
+    try_bake_html: bool = True,
+) -> dict:
+    """
+    下载 PDF → 重传 COS → 创建 paper → 写入 meta（与独立站拖 PDF 一致）。
+    flowdoc-server 在 PUT 变更 pdf_url 后会自动按「重新解析」同等逻辑解析 arXiv 并写回 item.meta；
+    再可选 try_bake_html 抓取 HTML 快照。
+    """
+    src = (source_pdf_url or "").strip()
+    if not src:
+        return {"success": False, "error": "source_pdf_url 不能为空"}
+
+    try:
+        raw = await _download_pdf_bytes_bounded(src, _DEFAULT_PAPER_IMPORT_MAX_BYTES)
+    except Exception as e:
+        logger.exception("doc_paper_import_from_pdf_url: download failed")
+        return {"success": False, "error": f"下载 PDF 失败: {e}"}
+
+    if len(raw) < 8 or not raw.startswith(b"%PDF"):
+        return {"success": False, "error": "下载内容不是有效的 PDF（缺少 %PDF 头）"}
+
+    stem = uuid.uuid4().hex[:10]
+    object_name = _safe_pdf_object_name(src, stem)
+    try:
+        new_pdf_url = await asyncio.to_thread(
+            bytes_to_cos_url,
+            raw,
+            folder_name="paper-imports/",
+            object_name=object_name,
+            content_type="application/pdf",
+        )
+    except Exception as e:
+        logger.exception("doc_paper_import_from_pdf_url: re-upload failed")
+        return {"success": False, "error": f"重新上传到 COS 失败: {e}"}
+
+    display_name = (title or "").strip() or None
+    if not display_name:
+        display_name = object_name.rsplit(".", 1)[0] if "." in object_name else object_name
+        if not display_name.strip():
+            display_name = "导入的 PDF"
+
+    pid = str(parent_id).strip() if parent_id else None
+    if pid == "":
+        pid = None
+
+    try:
+        item = await create_tree_item(
+            base_url,
+            auth_header,
+            display_name,
+            "paper",
+            parent_id=pid,
+        )
+    except Exception as e:
+        logger.exception("doc_paper_import_from_pdf_url: create paper failed")
+        return {"success": False, "error": f"创建 paper 节点失败: {e}", "pdf_reuploaded_url": new_pdf_url}
+
+    doc_id = str(item.get("id") or "").strip()
+    if not doc_id:
+        return {
+            "success": False,
+            "error": "创建 paper 后未返回 id",
+            "pdf_reuploaded_url": new_pdf_url,
+        }
+
+    try:
+        prev = await get_item(base_url, auth_header, doc_id)
+    except Exception:
+        prev = item
+
+    prev_meta = prev.get("meta") if isinstance(prev.get("meta"), dict) else {}
+    next_meta = dict(prev_meta)
+    next_meta["pdf_url"] = new_pdf_url
+    next_meta["pdf_original_name"] = object_name
+    for k in ("arxiv_html_url", "arxiv_html_for_pdf_url", "arxiv_id"):
+        next_meta.pop(k, None)
+
+    try:
+        updated = await update_tree_item(
+            base_url,
+            auth_header,
+            doc_id,
+            meta=next_meta,
+        )
+    except Exception as e:
+        logger.exception("doc_paper_import_from_pdf_url: update meta failed")
+        return {
+            "success": False,
+            "error": f"写入 paper 的 pdf_url 失败: {e}",
+            "doc_id": doc_id,
+            "pdf_reuploaded_url": new_pdf_url,
+        }
+
+    out: Dict[str, Any] = {
+        "success": True,
+        "doc_id": doc_id,
+        "item_id": doc_id,
+        "paper_name": updated.get("name") or display_name,
+        "pdf_url": new_pdf_url,
+        "note": "pdf_url 为重新上传后的 COS 地址，与 source_pdf_url 隔离；请勿将聊天附件 URL 当作论文正式链接使用。",
+    }
+
+    if try_bake_html:
+        bake = await doc_paper_bake_html_handler(
+            doc_id,
+            base_url=base_url,
+            auth_header=auth_header,
+            force_refresh=False,
+        )
+        out["bake_html"] = bake
+        if isinstance(bake, dict) and not bake.get("success"):
+            out["hint"] = (
+                "HTML 抓取未成功时可再调用 doc_paper_bake_html，或使用 read_pages 等工具尝试阅读相关页面。"
+            )
+
+    return truncate_tool_output(out)

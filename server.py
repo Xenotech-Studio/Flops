@@ -118,9 +118,11 @@ from tools.flowdoc.client import get_item as flowdoc_client_get_item
 from tools.flowdoc.paper_tools import (
     TOOL_DOC_PAPER_BAKE_HTML,
     TOOL_DOC_PAPER_GET_SECTIONS,
+    TOOL_DOC_PAPER_IMPORT_FROM_PDF_URL,
     TOOL_DOC_PAPER_READ,
     doc_paper_bake_html_handler,
     doc_paper_get_sections_handler,
+    doc_paper_import_from_pdf_url_handler,
     doc_paper_read_handler,
 )
 from tools.flowdoc.tools import (
@@ -776,6 +778,12 @@ def init_tool_registry():
         "doc_paper_bake_html",
         TOOL_DOC_PAPER_BAKE_HTML,
         doc_paper_bake_html_handler,
+    )
+    register_tool(
+        "/tools/flowdoc",
+        "doc_paper_import_from_pdf_url",
+        TOOL_DOC_PAPER_IMPORT_FROM_PDF_URL,
+        doc_paper_import_from_pdf_url_handler,
     )
 
     # 临时流式测试工具（需打开「开发/测试工具包」/tools/dev）
@@ -2184,6 +2192,31 @@ async def execute_tool(
                         auth_header=auth_header,
                         force_refresh=bool(fr),
                     )
+            elif function_name == "doc_paper_import_from_pdf_url":
+                base_url, auth_header = _get_flowdoc_config(
+                    user_id, conversation_id, flops_authorization=flops_authorization
+                )
+                if not base_url:
+                    result = {"success": False, "error": "未配置 FLOWDOC_API_BASE_URL"}
+                elif not auth_header:
+                    result = {"success": False, "error": "未配置 FlowDoc 认证"}
+                else:
+                    args = arguments if isinstance(arguments, dict) else {}
+                    src = (args.get("source_pdf_url") or "").strip()
+                    pid = args.get("parent_id")
+                    pid_s = str(pid).strip() if pid not in (None, "") else None
+                    tit = (args.get("title") or "").strip() or None
+                    tbh = args.get("try_bake_html")
+                    if tbh is None:
+                        tbh = True
+                    result = await doc_paper_import_from_pdf_url_handler(
+                        src,
+                        base_url=base_url,
+                        auth_header=auth_header,
+                        parent_id=pid_s,
+                        title=tit,
+                        try_bake_html=bool(tbh),
+                    )
             elif function_name == "typer_test":
                 msg = (arguments.get("message") if isinstance(arguments, dict) else None) or ""
                 delay = float(arguments.get("delay_per_char", 0.05)) if isinstance(arguments, dict) else 0.05
@@ -3254,6 +3287,7 @@ TOOLS_TESTABLE = frozenset({
     "doc_paper_get_sections",
     "doc_paper_read",
     "doc_paper_bake_html",
+    "doc_paper_import_from_pdf_url",
     "get_tasks", "list_flowtask_projects", "show_task_tree_in_project",
 })
 
@@ -3397,6 +3431,7 @@ async def test_tool(
         "doc_paper_get_sections",
         "doc_paper_read",
         "doc_paper_bake_html",
+        "doc_paper_import_from_pdf_url",
     ):
         if domain_path != "/tools/flowdoc":
             raise HTTPException(
