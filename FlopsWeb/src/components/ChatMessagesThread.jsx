@@ -167,7 +167,10 @@ function ChatMessagesThreadInner({
                   metadata={msg.metadata}
                   afterUserIndex={afterUserIndex}
                   requestRegenerate={requestRegenerate}
-                  regenDisabled={!conversationId || loading || conversationFetchLoading}
+                  /* 流式进行中也要能点铅笔：此时 loading 与 streaming 同时为 true，不能只凭 loading 禁用 */
+                  regenDisabled={
+                    !conversationId || conversationFetchLoading || (loading && !streaming)
+                  }
                   editingActive={editingUserAfterIndex === afterUserIndex}
                   onRequestEdit={() => setEditingUserAfterIndex(afterUserIndex)}
                   onDismissEdit={() => setEditingUserAfterIndex(null)}
