@@ -781,9 +781,15 @@ def _compute_ideal_covers_exclusive_end(
     overhead: int = 0,
 ) -> int:
     """
-    目标：选 x 使 overhead + 尾部 [x,L) 的 L1 字符和落在 [min_c, max_c] 时，取最大的 x（尽量多压进摘要）。
-    overhead 为当前「主 system + 已有摘要注入」等不随 x 变化的字符（压缩前常量）。
-    若不存在，退化为满足合计 >= min_c 的最小尾部对应的切分，再经 tool 协议修正。
+    选尾起点下标 n（messages[n:] 逐字进模型，之前并进摘要），使合计 = overhead + suffix[n]。
+
+    在存在 n 满足 min_c <= 合计 <= max_c 时：取 **最大的** 这样的 n（尽量多并进摘要），
+    使合计在可行区间内 **尽量低、贴近 min_c**；在每条消息 L1 权重大于 0 时，等价于：
+    当前合计 >= min_c，若尾再提前一条（n→n+1，再多并进一条）则合计 < min_c。
+
+    overhead：主 system + tools + 当前摘要注入（压缩过程中对 n 不变的部分）。
+    若无 [min_c,max_c] 内切分：先尽量压到 <= max_c，再退化为 >= min_c 的最大 n。
+    最后经 tool 协议对齐尾起点（对齐后上述边际性质可能略有偏差）。
     """
     L = len(messages)
     if L <= 0:
@@ -798,20 +804,25 @@ def _compute_ideal_covers_exclusive_end(
         w = _projection_char_weight(m, format_metadata) if isinstance(m, dict) else 0
         suffix[i] = suffix[i + 1] + w
 
-    best_feasible = -1
-    for n in range(L):
+    raw = -1
+    for n in range(L - 1, -1, -1):
         s = oh + suffix[n]
         if mc <= s <= xc:
-            best_feasible = n
+            raw = n
+            break
 
-    if best_feasible >= 0:
-        raw = best_feasible
-    else:
-        raw = 0
+    if raw < 0:
+        for n in range(L - 1, -1, -1):
+            if oh + suffix[n] <= xc:
+                raw = n
+                break
+    if raw < 0:
         for n in range(L - 1, -1, -1):
             if oh + suffix[n] >= mc:
                 raw = n
                 break
+    if raw < 0:
+        raw = 0
     if raw >= L:
         raw = max(0, L - 1)
     return _adjust_tail_start_for_tool_protocol(messages, raw)
