@@ -3,12 +3,14 @@ import { ListTree, X } from 'lucide-react';
 import * as Y from 'yjs';
 import RichEditor from '../flowdoc-editor-core/Editor.jsx';
 import PaperEditor from '../flowdoc-editor-core/PaperEditor.jsx';
+import DocumentBlockEditor from '../flowdoc-editor-core/DocumentBlockEditor.jsx';
 import { FastapiWSProvider } from '../flowdoc-editor-core/SyncProvider.js';
 import { DocTreeManager } from '../tree/DocTreeManager.js';
 import { formatFlowDocCardHeaderTitle, useFlowDocItemTitle } from '../flops-chat-ui';
 import CowriterFlowDocTreeSidebar from './CowriterFlowDocTreeSidebar.jsx';
 import FlowDocToast from './FlowDocToast.jsx';
 import { normalizeCowriterChromeTextPreset } from '../utils/cowriterEditorChromePreset.js';
+import { isCowriterCreateDraftDocId } from '../utils/cowriterCreateDocDraft.js';
 
 const FLOWDOC_ORIGIN =
   typeof import.meta !== 'undefined' && import.meta.env?.VITE_FLOWDOC_WEB_ORIGIN
@@ -66,12 +68,13 @@ function flowDocTreeClickKeepsSidebarOpen(e) {
 }
 
 /** 与 FlowTask ProjectViewToggle 一致：灰色轨道 + 选中项白色浮片；多文档时可关单页 */
-function CowriterDocTabSegment({ docId, conversationId, isActive, onSelect, onCloseTab, allowClose }) {
+function CowriterDocTabSegment({ docId, conversationId, isActive, onSelect, onCloseTab, allowClose, labelOverride }) {
   const resolvedName = useFlowDocItemTitle(docId, conversationId);
-  const label = useMemo(
-    () => formatFlowDocCardHeaderTitle(resolvedName, docId) || docId || '—',
-    [resolvedName, docId],
-  );
+  const label = useMemo(() => {
+    const o = typeof labelOverride === 'string' ? labelOverride.trim() : '';
+    if (o) return o;
+    return formatFlowDocCardHeaderTitle(resolvedName, docId) || docId || '—';
+  }, [labelOverride, resolvedName, docId]);
 
   return (
     <div
@@ -107,10 +110,32 @@ function CowriterDocTabSegment({ docId, conversationId, isActive, onSelect, onCl
   );
 }
 
+function CowriterLocalDraftSession({ docId, hidden, localDraftMarkdown, chromeTextPreset = 'default' }) {
+  const id = typeof docId === 'string' ? docId.trim() : '';
+  const draftMd = typeof localDraftMarkdown === 'string' ? localDraftMarkdown : '';
+  const preset =
+    chromeTextPreset === 'small' || chromeTextPreset === 'compact' || chromeTextPreset === 'default'
+      ? chromeTextPreset
+      : 'default';
+  const editorWrapperClass =
+    preset === 'default' ? 'editor-wrapper' : `editor-wrapper flowdoc-editor-text-preset-${preset}`;
+  return (
+    <div className="cowriter-doc-session-layer" role="tabpanel" aria-labelledby={`cowriter-tab-${id}`} hidden={hidden}>
+      <div className="cowriter-doc-pane-body cowriter-doc-pane-body--rich cowriter-doc-session-body">
+        <div className="cowriter-rich-editor-wrap" data-cowriter-chrome-text-preset={preset}>
+          <div className={editorWrapperClass}>
+            <DocumentBlockEditor content={draftMd} docId={id} editable={false} />
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 /**
  * 单个文档：富文本为 Yjs + WS + RichEditor；Paper 为 PaperEditor（无 Yjs）。隐藏时富文本仍挂载以保持协同连接。
  */
-function CowriterSingleDocSession({
+function CowriterConnectedDocSession({
   docId,
   conversationId,
   getAuthHeaders,
@@ -351,6 +376,21 @@ function CowriterSingleDocSession({
   );
 }
 
+function CowriterSingleDocSession(props) {
+  const id = typeof props.docId === 'string' ? props.docId.trim() : '';
+  if (isCowriterCreateDraftDocId(id)) {
+    return (
+      <CowriterLocalDraftSession
+        docId={id}
+        hidden={props.hidden}
+        localDraftMarkdown={props.localDraftMarkdown}
+        chromeTextPreset={props.chromeTextPreset}
+      />
+    );
+  }
+  return <CowriterConnectedDocSession {...props} />;
+}
+
 /**
  * Cowriter 左侧：支持多文档标签；顶栏（标签 + 关闭）悬浮在正文之上。
  */
@@ -369,6 +409,8 @@ export default function CowriterDocPane({
   onFocusAnchorHandled,
   chromeTextPreset,
   onChromeTextPresetChange,
+  tabTitleOverrides = {},
+  localDraftMarkdownByDocId = {},
 }) {
   const ids = useMemo(() => (Array.isArray(openDocIds) ? openDocIds : []), [openDocIds]);
   const cowriterPaperHeaderSlotId = useMemo(
@@ -533,6 +575,7 @@ export default function CowriterDocPane({
               onSelect={onSelectDoc}
               onCloseTab={onCloseDoc}
               allowClose
+              labelOverride={tabTitleOverrides[docId]}
             />
           ))
         : null}
@@ -599,6 +642,7 @@ export default function CowriterDocPane({
             chromeTextPreset={chromeTextPreset}
             paperViewModeTogglePlacement={paperViewModeTogglePlacement}
             paperHeaderSlotId={cowriterPaperHeaderSlotId}
+            localDraftMarkdown={localDraftMarkdownByDocId[docId] ?? ''}
           />
         ))}
       </div>
