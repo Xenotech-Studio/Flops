@@ -46,6 +46,12 @@ import {
   effectiveCowriterPaneWidthPx,
 } from '../utils/cowriterPaneMetrics.js';
 import {
+  makeCowriterCreateDraftDocId,
+  extractCreateDocFromMdStreamFields,
+  cowriterLayoutDocIdsForServer,
+  isCowriterCreateDraftDocId,
+} from '../utils/cowriterCreateDocDraft.js';
+import {
   COWRITER_CHROME_TEXT_PRESET_STORAGE_KEY,
   readCowriterChromeTextPreset,
 } from '../utils/cowriterEditorChromePreset.js';
@@ -352,6 +358,9 @@ export default function Chat({ routeConversationId }) {
   const [chatLayoutMode, setChatLayoutMode] = useState('default');
   const [cowriterOpenDocIds, setCowriterOpenDocIds] = useState([]);
   const [cowriterActiveDocId, setCowriterActiveDocId] = useState(null);
+  const [cowriterDraftMarkdownByDocId, setCowriterDraftMarkdownByDocId] = useState({});
+  const [cowriterDraftTabTitleByDocId, setCowriterDraftTabTitleByDocId] = useState({});
+  const createDocFromMdSettledRef = useRef(new Set());
   const [cowriterFocusAnchor, setCowriterFocusAnchor] = useState(null);
   const cowriterFocusAnchorSeqRef = useRef(0);
   const cowriterLayoutSeqRef = useRef(0);
@@ -632,6 +641,9 @@ export default function Chat({ routeConversationId }) {
       setCowriterOpenDocIds([]);
       setCowriterActiveDocId(null);
       setCowriterFocusAnchor(null);
+      createDocFromMdSettledRef.current = new Set();
+      setCowriterDraftMarkdownByDocId({});
+      setCowriterDraftTabTitleByDocId({});
       return;
     }
     cowriterLayoutSeqRef.current = 0;
@@ -639,7 +651,37 @@ export default function Chat({ routeConversationId }) {
     setCowriterOpenDocIds([]);
     setCowriterActiveDocId(null);
     setCowriterFocusAnchor(null);
+    createDocFromMdSettledRef.current = new Set();
+    setCowriterDraftMarkdownByDocId({});
+    setCowriterDraftTabTitleByDocId({});
   }, [conversationId]);
+
+  useEffect(() => {
+    const cid = String(conversationId || '').trim();
+    if (!cid) return;
+    let latest = null;
+    for (let i = currentAssistantBlocks.length - 1; i >= 0; i--) {
+      const b = currentAssistantBlocks[i];
+      if (b.type !== 'tool' || b.tool_name !== 'create_doc_from_md') continue;
+      if (b.status === 'completed') continue;
+      const idx = typeof b.index === 'number' ? b.index : 0;
+      const pendingId = makeCowriterCreateDraftDocId(cid, idx);
+      const { title, initialMd } = extractCreateDocFromMdStreamFields(b.arguments || '');
+      latest = { pendingId, title, initialMd };
+      break;
+    }
+    if (!latest) return;
+    const label = (latest.title && latest.title.trim()) || '新建文档…';
+    setChatLayoutMode('cowriter');
+    setCowriterOpenDocIds((prev) => (prev.includes(latest.pendingId) ? prev : [...prev, latest.pendingId]));
+    setCowriterActiveDocId(latest.pendingId);
+    setCowriterDraftMarkdownByDocId((prev) =>
+      prev[latest.pendingId] === latest.initialMd ? prev : { ...prev, [latest.pendingId]: latest.initialMd },
+    );
+    setCowriterDraftTabTitleByDocId((prev) =>
+      prev[latest.pendingId] === label ? prev : { ...prev, [latest.pendingId]: label },
+    );
+  }, [currentAssistantBlocks, conversationId]);
 
   useEffect(() => {
     if (
@@ -664,9 +706,10 @@ export default function Chat({ routeConversationId }) {
       setCowriterOpenDocIds((prev) => {
         const next = prev.includes(d) ? prev : [...prev, d];
         const foc = serverFocusBodyFromOptions(options);
+        const serverIds = cowriterLayoutDocIdsForServer(next);
         void pushCowriterLayoutToServer({
           layout_mode: 'cowriter',
-          doc_ids: next,
+          doc_ids: serverIds.length > 0 ? serverIds : [d],
           active_doc_id: d,
           ...(foc ? { focus: foc } : {}),
         });
@@ -732,11 +775,18 @@ export default function Chat({ routeConversationId }) {
           setCowriterActiveDocId((cur) => {
             const na = cur === id ? next[0] : cur;
             const active = na && next.includes(na) ? na : next[0];
-            void pushCowriterLayoutToServer({
-              layout_mode: 'cowriter',
-              doc_ids: next,
-              active_doc_id: active,
-            });
+            const serverIds = cowriterLayoutDocIdsForServer(next);
+            if (serverIds.length > 0) {
+              const activeServer =
+                active && !isCowriterCreateDraftDocId(active) && serverIds.includes(active)
+                  ? active
+                  : serverIds[0];
+              void pushCowriterLayoutToServer({
+                layout_mode: 'cowriter',
+                doc_ids: serverIds,
+                active_doc_id: activeServer,
+              });
+            }
             return active;
           });
         }
@@ -746,11 +796,67 @@ export default function Chat({ routeConversationId }) {
     [pushCowriterLayoutToServer],
   );
 
+  useEffect(() => {
+    const cid = String(conversationId || '').trim();
+    if (!cid) return;
+    for (const b of currentAssistantBlocks) {
+      if (b.type !== 'tool' || b.tool_name !== 'create_doc_from_md' || b.status !== 'completed') continue;
+      const idx = typeof b.index === 'number' ? b.index : -1;
+      if (idx < 0) continue;
+      const pendingId = makeCowriterCreateDraftDocId(cid, idx);
+      const r = b.result;
+      const baseKey = `${cid}:${idx}`;
+      if (r && typeof r === 'object' && r.success && r.doc_id) {
+        const settleKey = `${baseKey}:ok`;
+        if (createDocFromMdSettledRef.current.has(settleKey)) continue;
+        createDocFromMdSettledRef.current.add(settleKey);
+        const realId = String(r.doc_id);
+        setCowriterDraftMarkdownByDocId((prev) => {
+          if (!(pendingId in prev)) return prev;
+          const next = { ...prev };
+          delete next[pendingId];
+          return next;
+        });
+        setCowriterDraftTabTitleByDocId((prev) => {
+          if (!(pendingId in prev)) return prev;
+          const next = { ...prev };
+          delete next[pendingId];
+          return next;
+        });
+        setCowriterOpenDocIds((prev) => {
+          if (prev.includes(pendingId)) return prev.map((id) => (id === pendingId ? realId : id));
+          if (prev.includes(realId)) return prev;
+          return [...prev, realId];
+        });
+        setCowriterActiveDocId((cur) => (cur === pendingId ? realId : cur));
+      } else if (r && typeof r === 'object' && r.success === false) {
+        const settleKey = `${baseKey}:fail`;
+        if (createDocFromMdSettledRef.current.has(settleKey)) continue;
+        createDocFromMdSettledRef.current.add(settleKey);
+        removeCowriterDoc(pendingId);
+        setCowriterDraftMarkdownByDocId((prev) => {
+          if (!(pendingId in prev)) return prev;
+          const next = { ...prev };
+          delete next[pendingId];
+          return next;
+        });
+        setCowriterDraftTabTitleByDocId((prev) => {
+          if (!(pendingId in prev)) return prev;
+          const next = { ...prev };
+          delete next[pendingId];
+          return next;
+        });
+      }
+    }
+  }, [currentAssistantBlocks, conversationId, removeCowriterDoc]);
+
   const exitCowriterLayout = useCallback(() => {
     setChatLayoutMode('default');
     setCowriterOpenDocIds([]);
     setCowriterActiveDocId(null);
     setCowriterFocusAnchor(null);
+    setCowriterDraftMarkdownByDocId({});
+    setCowriterDraftTabTitleByDocId({});
     void pushCowriterLayoutToServer({ layout_mode: 'default' });
   }, [pushCowriterLayoutToServer]);
 
@@ -2715,6 +2821,8 @@ export default function Chat({ routeConversationId }) {
                   onFocusAnchorHandled={onCowriterFocusAnchorHandled}
                   chromeTextPreset={cowriterChromeTextPreset}
                   onChromeTextPresetChange={setCowriterChromeTextPreset}
+                  tabTitleOverrides={cowriterDraftTabTitleByDocId}
+                  localDraftMarkdownByDocId={cowriterDraftMarkdownByDocId}
                 />
                 <div
                   className="cowriter-doc-pane-resize-handle"
