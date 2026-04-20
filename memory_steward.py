@@ -2,6 +2,7 @@
 """
 记忆管理员（迷你 agent）：在 assistant 完成一轮回复后，根据本轮对话与当前记忆快照，
 通过**分阶段**多轮对话 + function call 写入：对话级印象 → 今日按日 → MEMORY_RECENT → MEMORY.md。
+主对话 system 仅注入长期 MEMORY 与 MEMORY_RECENT；近七日按日不落主对话，仅供本模块第 3 步对照裁剪近期。
 
 每步单独一条 user 消息说明该层在系统设计中的职责与维护策略；模型在本步内自决读/改，并以 memory_steward_done 结束该步。
 文件类三层均使用与主对话 local_edit_file 相同的「精确 old_string → new_string」局部替换（禁止整文件覆盖）。
@@ -9,7 +10,9 @@
 关闭：环境变量 FLOPS_MEMORY_STEWARD=0（或 false/off/no）。
 每步最大工具轮数：FLOPS_MEMORY_STEWARD_MAX_TURNS（默认 8，按「对话→今日→近期→长期」各算一步）。
 文件日志：llmlogs/<user_id>/<conversation_id>_memstew.log（关闭：FLOPS_MEMORY_STEWARD_LOG=0）。
-所用模型与当前会话主模型一致（传入的 main_model_id / 用户所选模型）。
+阶段路由：默认在跑主流程前由 LLM 决定落库深度（`FLOPS_MEMORY_STEWARD_PHASE_ROUTER`；可选 `legacy` 回退旧正则）。
+路由模型：`FLOPS_MEMORY_STEWARD_ROUTER_MODEL` 未设时与主对话模型相同。
+所用 steward 主流程模型与当前会话主模型一致（传入的 main_model_id / 用户所选模型）。
 """
 from __future__ import annotations
 
@@ -31,6 +34,7 @@ from agentf_storage import (
     AGENTF_CONV_IMPRESSION_SEGMENT_MAX_CHARS,
     apply_conversation_impression_segment,
     ensure_agent_soul_file_exists,
+    get_agent_daily_memory_snapshot_text,
     get_agentf_text,
     set_agentf_text,
     sync_agent_memory_day_conv_snippet_for_conversation_redis,
@@ -266,31 +270,242 @@ def _tools_for_phase(phase: str) -> List[dict]:
     return out
 
 
+def _last_user_text_for_phase_router(messages: List[dict]) -> str:
+    """与 server 侧抽取一致：取最后一条 user 的可见文本。"""
+    for m in reversed(messages or []):
+        if (m.get("role") or "") != "user":
+            continue
+        c = m.get("content")
+        if isinstance(c, str):
+            return c.strip()
+        if isinstance(c, list):
+            parts: List[str] = []
+            for item in c:
+                if isinstance(item, dict) and isinstance(item.get("text"), str):
+                    t = item["text"].strip()
+                    if t:
+                        parts.append(t)
+            return "\n".join(parts).strip()
+        return str(c or "").strip()
+    return ""
+
+
+_MEMSTEW_LEGACY_FULL_HINT_RE = re.compile(
+    r"(复盘|总结|回顾|沉淀|长期|记住|约定|偏好|经验|以后|总结一下|总结下|长期记忆)",
+    re.IGNORECASE,
+)
+_MEMSTEW_LEGACY_TRIVIAL_ACK_RE = re.compile(
+    r"^\s*(嗯|嗯嗯|好|好的|收到|知道了|ok|okay|thanks|thank you|谢了|谢谢|行|可|好的谢谢|ok thanks)[!！。.\s]*$",
+    re.IGNORECASE,
+)
+
+
+def _deepest_keyword_to_phases(deepest: str) -> List[str]:
+    """deepest 取 conversation/day/recent/long/none 之一 → 从浅到深的阶段前缀。"""
+    d = (deepest or "").strip().lower()
+    if d in ("none", "skip", "off", "no", ""):
+        return []
+    idx = {"conversation": 0, "day": 1, "recent": 2, "long": 3}.get(d)
+    if idx is None:
+        return ["conversation", "day"]
+    return list(_MEMORY_STEWARD_PHASE_ORDER[: idx + 1])
+
+
+def _phases_explicit_list_to_prefix(phases_raw: List[Any]) -> Optional[List[str]]:
+    """显式 phases 数组：取所出现阶段在管线中的最大深度，返回从首阶段到该深度的前缀。"""
+    order = list(_MEMORY_STEWARD_PHASE_ORDER)
+    want: Set[str] = set()
+    for x in phases_raw:
+        p = str(x or "").strip().lower()
+        if p in order:
+            want.add(p)
+    if not want:
+        return None
+    max_i = max(order.index(p) for p in want)
+    return order[: max_i + 1]
+
+
+def _parse_router_json_from_content(content: str) -> Optional[dict]:
+    s = (content or "").strip()
+    if not s:
+        return None
+    if "```" in s:
+        for part in s.split("```"):
+            part = part.strip()
+            if part.lower().startswith("json"):
+                part = part[4:].strip()
+            if part.startswith("{"):
+                try:
+                    o = json.loads(part)
+                    return o if isinstance(o, dict) else None
+                except Exception:
+                    continue
+    try:
+        i = s.find("{")
+        j = s.rfind("}")
+        if i >= 0 and j > i:
+            o = json.loads(s[i : j + 1])
+            return o if isinstance(o, dict) else None
+    except Exception:
+        pass
+    return None
+
+
+def _phases_from_router_llm_json(obj: Optional[dict]) -> List[str]:
+    if not isinstance(obj, dict):
+        return ["conversation", "day"]
+    if "deepest" in obj:
+        return _deepest_keyword_to_phases(str(obj.get("deepest") or ""))
+    if "phases" in obj and isinstance(obj["phases"], list):
+        ex = _phases_explicit_list_to_prefix(obj["phases"])
+        if ex is not None:
+            return ex
+    return ["conversation", "day"]
+
+
+def _memory_steward_phase_router_user_message(dialog_text: str) -> str:
+    return f"""你是一个极短的路由分类器。下面是一段「助手本轮回复完成后」的用户/助手对话摘录。
+你要决定：本轮结束后，记忆 steward 应执行记忆落库的**最大深度**（由浅到深依次执行；选更深一层会自动包含更浅层）。
+
+分层含义：
+- conversation：仅更新当前会话 Redis 里的对话级印象（本会话内短时摘要）。
+- day：再更新「今日按日」日级概括（memory_days 当天条）。
+- recent：再维护 MEMORY_RECENT（近期跨日）。
+- long：再维护 MEMORY.md（长期稳定信息，含可选的「事速记／事实备忘」小节）。
+
+只输出**一个** JSON 对象（不要 Markdown 代码围栏、不要解释），例如：
+{{"deepest":"day"}}
+
+字段 deepest 必须是以下字符串之一：
+- "none"：本轮完全不落记忆（纯寒暄、无新事实、或不足以产生可复用记忆）。
+- "conversation"
+- "day"
+- "recent"
+- "long"
+
+【如何判定（语义级，勿靠固定关键词匹配）】
+通读摘录，判断用户与助手是否产生了**值得写入分层记忆**的新信息。倾向保守：不确定时可用 "day" 或 "none"。
+**托付型意图（重要）**：若用户话里表达出**希望助手在今后多轮对话中仍能用到**某条信息（托付具体事实、身份、设备、路径、一句约定等——自然语言表达即可，不限句式），应视为**强信号**。除非整轮几乎纯寒暄，否则 **deepest 不宜浅于 "recent"**。其中：**需跨周仍稳定可查的关键硬事实**（而非仅叙事跟进）**宜选 "long"**（落在事速记），因为 MEMORY_RECENT 会随多轮 steward **持续重写、篇幅有限**，数日后关键句可能**被归纳冲掉**；短而离散、一句话备忘类托付尤其如此。若主要是当日流水新进展，**"day"** 与更深层会由管线依次执行。
+**勿**仅因「前文或旧记忆里似乎提过同类主题」就选 "none"——主题相近不等于**本轮托付的那条命题**已在分层文件中有可检索落点；路由应偏深一层，交给后续各步去写清或合并。
+
+其它：若存在**跨会话仍宜查证**的约定、身份/设备/路径、偏好声明，通常至少 "recent"；若几乎只有闲聊、无新可记内容，选 "none"。
+
+【本轮对话摘录】
+{dialog_text}
+"""
+
+
+def select_memory_steward_phases_legacy_regex(messages: List[dict]) -> List[str]:
+    """
+    旧版规则：最后一条 user 命中寒暄则跳过；命中复盘/记住等则四步全跑；否则 conversation+day。
+    供 FLOPS_MEMORY_STEWARD_PHASE_ROUTER=legacy 时回退。
+    """
+    if not isinstance(messages, list) or not messages:
+        return []
+    last_user = _last_user_text_for_phase_router(messages)
+    if not last_user:
+        return ["conversation", "day"]
+    if _MEMSTEW_LEGACY_TRIVIAL_ACK_RE.fullmatch(last_user):
+        return []
+    if _MEMSTEW_LEGACY_FULL_HINT_RE.search(last_user):
+        return list(_MEMORY_STEWARD_PHASE_ORDER)
+    return ["conversation", "day"]
+
+
+def resolve_memory_steward_requested_phases_sync(
+    messages: List[dict],
+    main_model_id: str,
+    request_id: str,
+    request_start_time: float,
+    get_time_offset: Callable[[float], str],
+) -> Tuple[List[str], Optional[Dict[str, Any]], str, str]:
+    """
+    在 run_memory_steward_after_turn_sync 之前决定执行哪些阶段。
+    返回 (phases, router_usage|None, router_model_id 用于计费, log_note)。
+    """
+    mode = (os.getenv("FLOPS_MEMORY_STEWARD_PHASE_ROUTER") or "llm").strip().lower()
+    if mode in ("legacy", "regex", "rule"):
+        phases = select_memory_steward_phases_legacy_regex(messages)
+        return phases, None, "", f"legacy_regex->{phases}"
+
+    if not messages:
+        return [], None, "", "empty_messages"
+
+    dialog_text = _format_dialog_for_steward(messages, max_messages=14, max_content_chars=900)
+    router_model = (os.getenv("FLOPS_MEMORY_STEWARD_ROUTER_MODEL") or "").strip() or (main_model_id or "").strip()
+    if not router_model:
+        return ["conversation", "day"], None, "", "no_model_fallback_day"
+
+    try:
+        _lm_model, _lm_kw = get_litellm_model_and_kwargs(router_model)
+        sys_msg = (
+            "你是 Flops 记忆落库深度路由：通读对话摘录的语义，识别是否有新信息值得落库、"
+            "尤其用户是否**托付**某条事实供日后会话使用；只输出一个 JSON，键 deepest，无其它文字。"
+        )
+        user_msg = _memory_steward_phase_router_user_message(dialog_text)
+        response = litellm.completion(
+            model=_lm_model,
+            messages=[
+                {"role": "system", "content": sys_msg},
+                {"role": "user", "content": user_msg},
+            ],
+            temperature=0,
+            **_lm_kw,
+        )
+        usage = parse_usage_from_chunk_or_response(response)
+        raw_content = ""
+        if hasattr(response, "choices") and response.choices:
+            ch0 = response.choices[0]
+            msg = getattr(ch0, "message", None)
+            raw_content = getattr(msg, "content", "") if msg is not None else ""
+        obj = _parse_router_json_from_content(str(raw_content))
+        phases = _phases_from_router_llm_json(obj)
+        note = f"llm_router raw={str(raw_content)[:200]!r} parsed={obj} -> {phases}"
+        logger.info(
+            "[%s] %s 记忆 steward 阶段路由 %s",
+            request_id,
+            get_time_offset(request_start_time),
+            note[:500],
+        )
+        return phases, usage, router_model, note
+    except Exception as e:
+        logger.warning(
+            "[%s] %s 记忆 steward 阶段路由 LLM 失败，回退 conversation+day: %s",
+            request_id,
+            get_time_offset(request_start_time),
+            e,
+            exc_info=False,
+        )
+        return ["conversation", "day"], None, "", f"llm_error->{e}"
+
+
 def _memory_steward_system_prompt() -> str:
     return """你是 Flops 的「记忆 steward」（记忆管理员），按阶段分步执行：主对话里的助手不能直接改分层记忆，由你通过工具唯一写入口落库。
 
 【系统分层（设计要点）】
-1) 对话级印象：挂在**当前会话**的 Redis 记录上（按活跃时段分段合并），描述「本会话里正在发生什么」的简练摘要；并同步进 agent 的「某日 → 会话 → 文本」索引备查。**主对话 system 不注入**这些按会话拆条的印象；会注入 **MEMORY（长期）**、**MEMORY_RECENT（近期）**与「近七日」的**日级概括**。因此日级概括必须把当日有价值结论写完整，**不要**假设「会话流水会一并出现在主对话里」。
-2) 今日按日记忆（target=day）：对应按日 markdown / memory_days 中的**日级概括**。它是**当日整体印象与结论**，可跨多个会话汇总；主对话里按日部分**只会**看到这一段（另有独立的 **MEMORY（长期）** 与 **MEMORY_RECENT** 块），不会附带各会话 id 列表。
-3) 近期记忆（MEMORY_RECENT，target=recent）：主对话注入顺序为**长期 → 近期 → 近七日按日块**（按日块仅日级概括，无各会话拆条）。近期文件应写**跨日归纳、仍有效的中线主题**，**避免**把按日块里已经按天展开过的内容再堆成第二份日记。
-4) 长期记忆（MEMORY.md，target=long）：低频、高置信、可复用的稳定偏好、长期约定、明确学习/经验；默认保守，避免琐事与一次性细节；**主对话会读入该层**。
+1) 对话级印象：挂在**当前会话**的 Redis 记录上（按活跃时段分段合并），描述「本会话里正在发生什么」的简练摘要；并同步进 agent 的「某日 → 会话 → 文本」索引备查。**主对话 system 不注入**这些按会话拆条的印象。
+2) 今日按日记忆（target=day）：对应按日 markdown / memory_days 中的**日级概括**。它是**当日整体印象与结论**，可跨多个会话汇总；**主对话不注入按日块**。按日层是你与第 3 步的**滚动事实窗口**（保留最近若干日历日）：必须把当日有价值结论写完整，供第 3 步对照 MEMORY_RECENT 时判断「是否仍成立 / 是否已被新事实替代」。
+3) 近期记忆（MEMORY_RECENT，target=recent）：**主对话仅注入「长期 MEMORY → 近期 MEMORY_RECENT」**（外加 SOUL 等，不含按日）。本层偏**滚动叙事与中短期跟进**，会随多轮 steward **归纳、删旧、对照按日裁剪**而持续改写，**不是**存放「多年后仍要一字不差可查」的保险柜。因此近期必须承担「用户眼中最近仍在延续的事项」的可读摘要；**不要**假设主对话还能读到按日流水。第 3 步会提供**近七日按日快照（仅给你对照）**：若 MEMORY_RECENT 中有与该窗口**矛盾**、或已被按日**覆盖/替代**却仍占篇幅的表述，应**删除或改写**；若某主题在近七日已充分展开，近期用**更短的高层归纳**即可，避免重复堆细节。**关键托付事实**若需跨周仍稳定可查，**不应**以本层为**唯一**落点（见第 4 层）。
+4) 长期记忆（MEMORY.md，target=long）：主体仍是低频、高置信、可复用的稳定偏好、长期约定与学习/经验；**主对话会读入该层**。需**长期可查、不宜随近期叙事一起被冲掉**的具体短事实，宜落在「事速记／事实备忘」式小节（见第 4 步版式），并写清**有效期或不确定性**。**是否运行本层由前置阶段路由决定**；一旦进入本步，应先 read 全文再决定是否写入。
 
 【语义连续性总规则（所有文件层强约束）】
 · 你的目标不是“把当前会话写成一篇新文章”，而是“在保留已有记忆主干的前提下融合增量信息”。
 · 无论使用何种工具（局部替换/END/ALL），都必须保持与旧内容语义连续，不得把主题整体改写成与旧内容无关的新叙事。
 · 先从旧内容中提取 3-5 个“记忆主锚点”（长期目标、稳定偏好、未完成事项、跨日主题），新内容至少保留多数主锚点；不满足则降级为不写或仅追加一条增量。
 · 若本轮只是当前会话局部话题，且不足以改变既有主线，禁止覆盖主体段落。
+· **用户托付记忆（语义）**：若摘录中用户清楚表达希望某信息被**后续会话沿用**，各层在判定「不写」之前，应自问该信息是否已在**当层目标文本**中有可指认的一句；若仅有主题相似而无**对应该托付**的落点，宜增补短句（可标时效），勿默认跳过。
 
 【分层改动强度（必须遵守）】
 · day（今日）：中等可变。允许改写“当日概括”以吸收新进展，但应保留当天已成立主线，默认“增量合并”，而非重开一篇。
-· recent（近期）：保守可变。默认只补充跨日仍有效的新主题；若要重写整段，必须证明旧主题已失效或被更新，并保留仍有效主题。
-· long（长期）：极保守。默认不改；仅在出现高置信、可跨周月复用的新稳定信息时才小改，严禁因单次会话重写长期主干。
+· recent（近期）：在「对照近七日按日快照」前提下积极维护。除补充新主题外，必须主动**裁掉**相对按日窗口已过时、被替代或与按日矛盾的句子/段落；不得让 MEMORY_RECENT 长期堆积与近七日事实无关的“古董主线”。仍须保留跨周仍有效的长期叙事锚点（与按日不矛盾时）。**注意**：本层文本会随时间被**反复压缩与改写**；用户托付的**关键硬事实**（id、路径、硬约定）若只写在这里、不写 long，数日后仍可能因归纳而**弱化或丢失**，故须与第 4 层事速记**分工**。
+· long（长期）：主干极保守。默认不改；高置信、可跨周月复用的稳定信息才动主干。另：**事速记**类条目可轻量增补或修订（仍须先 read 再局部替换），不必与「重写主干」同等门槛。**第 4 步仅在阶段路由已包含 long 时运行**；路由已判断本轮有必要检查长期层，故本步**宜先** `memory_read_file`（long）核对全文再决定是否写入，**避免**未读盘就直接 `memory_steward_done`。
 
 【时效性过滤与标注（recent/day 强约束）】
 · 默认忽略短时态事实：如“某设备此刻在线/离线”“某服务刚恢复”“临时网络状态”“一次性报错已消失”等，除非它会跨轮影响用户决策。
 · 对可能过时但暂时仍有用的信息，允许保留，但必须显式标注时效性（例如：`（可能过时，最后确认：YYYY-MM-DD）`）。
 · 不确定真实性或时效窗口时，宁可不写；不要把猜测写成确定记忆。
 · 若同一条目在旧文中已明显过时，应优先删除或降级为“历史背景”，避免继续误导主对话。
+· **长期 MEMORY 的事速记**：收录具体事实时**应**附带有效范围或「未确认」提示，避免与无期限的偏好句混同一语气。
 
 【禁止行为（命中任一条应改为不写或小改）】
 · 因当前会话“更完整/更顺手”就替换掉旧记忆主线。
@@ -305,7 +520,7 @@ def _memory_steward_system_prompt() -> str:
   2) 本步确认无改动并即将 done 前的一句确认。
 · 非工具文本长度上限：80 个中文字符；严禁长段推理、分点论证、复述上下文。
 · 仅输出“memory_steward_done”文字无效；必须调用 memory_steward_done 工具函数。
-· 若本步无需修改，立刻调用 memory_steward_done。
+· 若本步无需修改，可立刻调用 memory_steward_done；**但若摘录中存在用户托付某条信息供日后使用的意图**，须先按各步 user 中的「托付自检」确认本层已落点，再宣称无须修改。
 
 【工具语义】
 · memory_read_file / memory_apply_edit：默认与主对话 local_edit_file 一致（old_string 唯一匹配后替换）。另有保留字：old_string 为字面量 END=末尾追加 new_string；ALL=用 new_string 全文替换（须谨慎，先 read）。空文件首次写入可用 old_string=""。
@@ -342,11 +557,19 @@ def _memory_common_subject_policy() -> str:
 · 只记“我们聊了什么”，不记“用户实际要达成什么”与“接下来怎么做”。"""
 
 
+def _memory_steward_entrustment_self_check_block() -> str:
+    return """【托付意图与「本层可以不写」的自检（靠语义理解，不靠固定词句匹配）】
+若摘录里用户表达出**希望你在今后多轮对话中仍能用到**某条具体信息（托付事实、标识、路径、一句约定等——自然口语即可），在认定本层「无须修改」并调用 `memory_steward_done` 之前，请先核对：read 之后的**本层目标文件全文**里，是否已有**直指该条托付命题**、可被日后检索的一句？
+· **主题相近不等于已落点**：旧文若只泛泛提过同类工作、同类设备，而本轮托付的是**新的子命题**（如刚指定的 id、刚收紧的分流约定），通常仍应至少**增补一句**（可带时效或「未确认」），勿仅因「好像写过类似」就整层跳过。
+· 若确认该托付命题已在文中以原句或**无歧义等价句**出现，可不重复。
+· **分层分工**：若该托付属于**关键、需长期可查**的事实，**长期 MEMORY（事速记）**比单独写在 **MEMORY_RECENT** 更不易被后续「近期归纳」冲掉；近期可写跟进叙事，但**不宜**作为此类事实的**唯一**载体。"""
+
+
 def _memory_day_layout_policy() -> str:
     return """【day（今日）写作形态】
 · 以“当日整体概括”为目标，尽量写成一整段连贯叙述（单段优先）。
 · 可在一段内自然包含：今天发生了什么、用户当前意图/卡点、下一步方向；不要拆成三段标题体。
-· 主对话只读本段日级概括（不按会话列流水）；第 1 步对话印象不注入主对话，故**需要写入主线的会话事实应并入本段概括**，但勿逐条抄成「会话 id + 流水」体例。
+· **主对话不注入按日块**；第 1 步对话印象也不注入主对话。本段是 steward 与第 3 步的**事实底稿**：需要写入主线的会话事实应并入本段概括，但勿逐条抄成「会话 id + 流水」体例。
 · 当日概括里出现状态类信息（在线/离线、可用/不可用、临时异常等）时，默认视为易过时：要么省略，要么加“可能过时 + 最后确认时间”标注。"""
 
 
@@ -361,16 +584,18 @@ def _memory_recent_layout_policy() -> str:
 · “经历 + 经验”合计应 ≥ 50%；
 · “事实速记”应 ≤ 50%，且保持简短，不堆砌百科式背景。
 
-与主对话读记忆的层次关系（避免重复劳动）：
-· 近七日**仅日级概括**已在主对话里按日展示，近期文件勿再逐日复述，只写跨日仍成立的归纳或跟进主题。
-· 对“可能很快变化”的事实默认不写入近期；必须保留时，务必加时效性标签（如 `（可能过时，最后确认：YYYY-MM-DD）`）。"""
+与按日窗口的关系（主对话**只读** MEMORY_RECENT，不读按日）：
+· 下方「近七日按日快照」**不注入主对话**，仅供你在本步对照：近期应写**跨日仍成立的高层归纳与跟进**，勿逐日抄成第二份日记；若某细节已在按日里写透，近期只保留**一句指向性归纳**即可。
+· 对“可能很快变化”的事实默认不写入近期；必须保留时，务必加时效性标签（如 `（可能过时，最后确认：YYYY-MM-DD）`）。
+· **与长期分工**：本层会随多轮维护被**改写、瘦身**；**关键硬事实**（用户托付、需多日后仍可核对）应在第 4 步 **MEMORY.md 事速记**中有落点，**不要**指望仅靠本文件永久保存——此处可写叙事与跟进，事速记写「锚点句」。"""
 
 
 def _memory_long_layout_policy() -> str:
-    return """【long（长期）写作形态】
-· 不强制三段式；以“稳定、可复用、可长期成立”优先，结构从简。
-· 默认低频修改，宁缺毋滥；仅写长期偏好、持久约定、可迁移经验。
-· 若本轮没有“高置信且跨周月成立”的新增信息，直接不改并结束本步。"""
+    return """【long（长期 MEMORY.md）写作形态】
+· 开篇与主体：仍以「稳定、可复用、可长期成立」的偏好、约定、经验为主；不强制固定标题层级，结构从简。
+· **事速记／事实备忘（可选小节）**：若与既有标题冲突，可用 `### 事速记` 或 `### 事实备忘`（二选一、与全文风格一致即可）。较适合放置：用户**希望日后多轮仍能对上号**的具体信息（设备 id、路径、分流约定等）——这些若只写在 MEMORY_RECENT，**数日后可能被近期层的滚动归纳弱化**；事速记承担**长期可查的短锚点**。**不强制**增设；若全文已有类似板块，可并入而非重复造标题。
+· 事速记每条建议**简短一行一事**，并**温和地标明有效范围**，以免后来的对话误当成永久真理：例如注明「长期有效」「直至用户改口」「可能仅当前项目期有效（最后确认：YYYY-MM-DD）」「易变／临时，以当时对话为准」等——若时效不明，宁可写「时效未确认，需与用户核对」。
+· 默认低频修改主干；若本轮没有值得动主干的增量，但存在**用户托付且尚未在文中落点**的具体条，可**仅**在事速记补一行或改一行；若完全无可记，直接不改并结束本步。"""
 
 
 def _user_preview_memstew() -> str:
@@ -411,7 +636,7 @@ def _user_phase_conversation(conv_note: str, today_iso: str, dialog_text: str, s
 
 【维护要点】
 · 适合：本轮新出现的、对**继续对话**有帮助的语境、称谓、临时结论、待办线索（仍偏本会话内）。
-· 这些摘要会写入 agent 的「某日→会话→文本」索引；**主对话不再注入**按会话拆条内容，会看到 **MEMORY（长期）+ MEMORY_RECENT + 按日日级概括**。日级文件须写清当日结论，**不要**指望「各会话印象会自动进 system」而在 day 里故意留白。
+· 这些摘要会写入 agent 的「某日→会话→文本」索引；**主对话不注入**按会话拆条内容，也**不注入按日块**；主对话仅见 **MEMORY（长期）+ MEMORY_RECENT（近期）**。日级文件仍须写清当日结论（供你后两步对照），**不要**在 day 里故意留白。
 · 不适合：明显应进长期的事实、整段技术教程、密钥与隐私；这些留给后三步判断。
 · 若无会话 id，本步无法写入印象，直接 `memory_steward_done`。
 · 仍要用简练 Markdown；宁短勿滥。
@@ -433,13 +658,15 @@ def _user_phase_day(
     return f"""【第 2 步：今日按日记忆（target=day）】
 
 【本层在系统里的位置】
-对应 agent 的按日 markdown（日历键 {today_iso}）中的**日级概括**。**主对话里按日块该日只会展示这一段**（不按会话 id 附列表；另有长期 MEMORY 与 MEMORY_RECENT 在其它块），因此必须把当日可复用结论写进本层；第 1 步会话印象仅作索引/备查，**不会**与这里自动拼接进 system。
+对应 agent 的按日 markdown（日历键 {today_iso}）中的**日级概括**。**主对话不注入按日块**（用户侧助手只看到长期 MEMORY 与 MEMORY_RECENT）。因此必须把当日可复用结论写进本层，供**下一步**维护近期时对照「近七日事实窗口」；第 1 步会话印象仅作索引/备查，**不会**与这里自动拼接进主对话 system。
 
 【维护要点】
 · 更新频率：**相对较高**；有新事实、进度、当日约定时，用 memory_read_file 取全文后再 memory_apply_edit 做局部替换。
 · 仍避免流水账式堆砌；与后两步分工：今日偏「今天内」、近期偏「跨日仍在窗口内」、长期偏「可复用很久」。
 · 改动强度：允许中等改写，但必须保留当日已成立的主线与未完成事项；默认是“在旧文上合并增量”，不是“换题重写”。
 · 对设备在线性、服务瞬时状态、一次性错误等易过时信息：优先忽略；若确需保留，需明确标注“可能过时 + 最后确认时间”。
+
+{_memory_steward_entrustment_self_check_block()}
 
 {common}
 
@@ -458,26 +685,37 @@ def _user_phase_recent(
     dialog_text: str,
     preview_recent: str,
     soul_text: str,
+    preview_last_seven_days: str,
 ) -> str:
     body = _shared_context_block(conv_note, today_iso, dialog_text, soul_text)
     common = _memory_common_subject_policy()
     recent_layout = _memory_recent_layout_policy()
+    window_block = (
+        preview_last_seven_days.strip()
+        or "（当前无按日条目；仍请 read MEMORY_RECENT 全文后决定是否收敛篇幅。）"
+    )
     return f"""【第 3 步：近期记忆 MEMORY_RECENT（target=recent）】
 
 【本层在系统里的位置】
-跨日滚动摘要，承接「最近仍相关」但尚未沉淀到长期的内容。主对话注入时，**近七日按日块**已按天提供**日级概括**（不含各会话拆条），因此本文件应写**跨日主题级**的归纳（仍有效的中线结论、跨会话仍适用的跟进），**不要**再逐日复制「日记式」流水。
+跨日滚动摘要，承接「最近仍相关」但尚未沉淀到长期的内容。**主对话只注入本文件（与长期 MEMORY）**，不注入按日。因此本文件必须可读、可跟进，且与下方「近七日按日快照」在事实上**一致**：若近期段落与按日窗口矛盾、或重复描写按日已覆盖的细节，应删改。
 
 【维护要点】
 · 更新频率：**较高**；对话里出现新的中期约定、跨日跟进项、阶段性结论时，read 全文后局部改。
 · 不要把明显一次性或纯寒暄写进来；长期金句留给第 4 步。
 · 近期记忆应优先回答四件事：用户这段时间在推进什么、卡在什么、偏好怎样协作、下一步最可能做什么。
 · 若本轮主要是你在解释概念，而用户没有给出新的目标/选择/反馈，不要硬写“经验教训”段，宁可少写或不写。
-· 改动强度：偏保守。若旧主题仍有效，应保留并补充；仅当旧主题失效或被新事实替代时，才可重写对应段落。
+· 改动强度：**在对照按日快照的前提下**积极收敛。若旧主题相对近七日按日已过时、被替代或与按日矛盾，应删除或改写；若仍有效但与按日重复，改为更短的高层句。
 · 对“可能 24-72 小时内失效”的事实（设备在线、临时配置、瞬时可用性等），默认不写入近期；必须写时请显式标注可能过时及最后确认时间。
+· **关键硬事实**（用户托付、需多周仍可核对）：本层可写**叙事与跟进**，但**锚点句**应交第 4 步 **long 事速记**保存（近期会随多轮归纳改写，不宜作唯一保险柜）。
+
+{_memory_steward_entrustment_self_check_block()}
 
 {common}
 
 {recent_layout}
+
+【近七日按日快照（新→旧｜仅供本步对照，不注入主对话）】
+{window_block}
 
 【当前 MEMORY_RECENT 节选（编辑前务必 read 全文）】
 {preview_recent or "（空）"}
@@ -501,11 +739,17 @@ def _user_phase_long(
 【本层在系统里的位置】
 长期稳定偏好、可复用学习/经验、持久约定；注入主对话系统提示时的「压舱石」。**默认低频次修改**。
 
+【与阶段路由的配合】
+你之所以会进入本步，是因为**上游阶段路由**已通读同一则对话摘录，并判断本轮**有必要执行到 long**（检查或更新 MEMORY.md，含可选的事速记）。因此请先调用 `memory_read_file`（target=long）核对**磁盘上的全文**（下方节选可能截断），再决定修订主干或仅在「事速记／事实备忘」增补一行；若 read 后确认与现有内容重复、或确无增量，再 `memory_steward_done`。请尽量避免未 read 即结束本步。
+
 【维护要点】
-· **仅当**信息明确、可跨周月复用、属于学习/经验/稳定偏好/长期约定时才写入或修订；琐事、一次性任务细节、当日情绪类内容应拒绝进本层。
-· 不确定则**不改**，直接 memory_steward_done。
+· **主干**：仅当信息较明确、可跨周月复用、属于学习/经验/稳定偏好/长期约定时才写入或修订；琐事、一次性任务细节、当日情绪类内容不宜进主干。
+· 具体事实更适合短句收纳时，可落在「事速记／事实备忘」（见下栏版式），并在该条中**暗示有效期或不确定性**。
+· 不确定是否该进长期时：宁可只加一条带标注的事速记，也不要把临时信息写成无条件的长期信条。
 · 任何修改必须先 read 全文，再局部替换。
-· 改动强度：极保守。不得因单次对话优化文风或结构而重写长期主干；默认保持不变。
+· 改动强度：主干极保守；事速记可相对轻量，但仍禁止为润色而整体重写全文。
+
+{_memory_steward_entrustment_self_check_block()}
 
 {common}
 
@@ -527,13 +771,22 @@ def _phase_user_message(
     preview_recent: str,
     preview_long: str,
     soul_text: str,
+    *,
+    preview_last_seven_days: str = "",
 ) -> str:
     if phase == "conversation":
         return _user_phase_conversation(conv_note, today_iso, dialog_text, soul_text)
     if phase == "day":
         return _user_phase_day(conv_note, today_iso, dialog_text, preview_today, soul_text)
     if phase == "recent":
-        return _user_phase_recent(conv_note, today_iso, dialog_text, preview_recent, soul_text)
+        return _user_phase_recent(
+            conv_note,
+            today_iso,
+            dialog_text,
+            preview_recent,
+            soul_text,
+            preview_last_seven_days,
+        )
     if phase == "long":
         return _user_phase_long(conv_note, today_iso, dialog_text, preview_long, soul_text)
     return ""
@@ -932,6 +1185,12 @@ def run_memory_steward_after_turn_sync(
             phases_to_run = tuple(cleaned)
 
         for phase in phases_to_run:
+            preview_last_seven = ""
+            if phase == "recent":
+                preview_last_seven = _truncate(
+                    get_agent_daily_memory_snapshot_text(r, uid, aid),
+                    12000,
+                )
             phase_user = _phase_user_message(
                 phase,
                 conv_note,
@@ -941,6 +1200,7 @@ def run_memory_steward_after_turn_sync(
                 preview_recent,
                 preview_long,
                 preview_soul,
+                preview_last_seven_days=preview_last_seven,
             )
             msg_list.append({"role": "user", "content": phase_user})
             tools = _tools_for_phase(phase)
@@ -1096,5 +1356,7 @@ __all__ = [
     "MEMORY_STEWARD_TOOLS",
     "append_memstew_log",
     "memstew_log_file_path",
+    "resolve_memory_steward_requested_phases_sync",
     "run_memory_steward_after_turn_sync",
+    "select_memory_steward_phases_legacy_regex",
 ]

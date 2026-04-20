@@ -493,7 +493,8 @@ def format_agent_memory_system_section(
     extra_reference_text: str = "",
 ) -> str:
     """
-    将用户可编辑的长期 / 近期 / 按日记忆拼入 system，紧接在【用户 SOUL】语义段之后。
+    将用户可编辑的长期 / 近期记忆拼入 system（紧接在【用户 SOUL】语义段之后）。
+    daily_combined 保留参数以便测试或特例；**主路径传空串**，近七日按日不注入主对话。
     空块不注入，避免浪费 token。
     默认按 soul_text、extra_reference_text（一般为称呼段 + 记忆之后的整段平台 system）及 long→recent→daily 级联去重。
     """
@@ -525,7 +526,7 @@ def format_agent_memory_system_section(
     if not blocks:
         return ""
     return "\n\n".join(blocks) + "\n\n" + (
-        "非常重要！！！其中近期/按日内容可能包含已过时信息。"
+        "非常重要！！！其中近期与长期内容可能包含已过时信息。"
         "你应结合当前轮用户消息、运行时上下文与必要工具结果先做甄别。\n"
         "回复纪律：用户若未点名记忆中的具体事项，你的回答应紧扣用户本轮字面问题；"
         "禁止用记忆中的待办、项目、设备、经历、路径等当「钩子」去延展、扭转或带偏话题。"
