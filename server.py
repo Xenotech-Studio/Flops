@@ -10571,12 +10571,71 @@ async def chat_stream(
                     tool_call_start_emitted = set()  # 已向前端发送 tool_call_start 的 index，避免重复
 
                     def _persist_llm_stream_cancelled_snapshot() -> None:
-                        """chat_v2 对 worker 调用 task.cancel() 时走 CancelledError，须与 is_conversation_cancelled 分支一致写 Redis。"""
+                        """chat_v2 对 worker 调用 task.cancel() 时走 CancelledError，须与 is_conversation_cancelled 分支一致写 Redis。
+                        若流式阶段已开始 tool_calls（accumulated_tool_calls），按 OpenAI 形态写入 assistant.tool_calls + 对应 tool 行，
+                        再追加一条仅含尾注的 assistant，便于前端 coalesce 后仍显示工具卡。"""
                         _te = (tool_message_content or "").strip()
-                        _body = (_te + "\n\n" + _CHAT_INTERRUPT_MARK) if _te else _CHAT_INTERRUPT_MARK
-                        messages.append({"role": "assistant", "content": _body})
-                        llm_messages.append({"role": "assistant", "content": _body})
-                        _persist_messages_after_interrupt()
+                        _tcd: List[Dict[str, Any]] = []
+                        for d in accumulated_tool_calls or []:
+                            if not isinstance(d, dict):
+                                continue
+                            fn = d.get("function") or {}
+                            _name = (fn.get("name") or "").strip() if isinstance(fn, dict) else ""
+                            raw_args = fn.get("arguments") if isinstance(fn, dict) else None
+                            if isinstance(raw_args, str):
+                                _args_str = raw_args.strip()
+                            elif raw_args is None:
+                                _args_str = ""
+                            else:
+                                _args_str = json.dumps(raw_args, ensure_ascii=False)
+                            if not _name and not _args_str:
+                                continue
+                            if not _args_str:
+                                _args_str = "{}"
+                            else:
+                                try:
+                                    json.loads(_args_str)
+                                except Exception:
+                                    _args_str = json.dumps(
+                                        {
+                                            "_interrupted_partial_json": True,
+                                            "preview": _args_str[:4000],
+                                        },
+                                        ensure_ascii=False,
+                                    )
+                            _tid = str(d.get("id") or "").strip() or f"call_{uuid.uuid4().hex[:12]}"
+                            _tcd.append(
+                                {
+                                    "id": _tid,
+                                    "type": "function",
+                                    "function": {"name": _name or "unknown", "arguments": _args_str},
+                                }
+                            )
+                        if _tcd:
+                            _am: Dict[str, Any] = {
+                                "role": "assistant",
+                                "content": _te or "",
+                                "tool_calls": _tcd,
+                            }
+                            messages.append(_am)
+                            llm_messages.append(_am)
+                            for _tc in _tcd:
+                                _tid = str(_tc.get("id") or "").strip()
+                                _tcj = json.dumps(
+                                    {"cancelled": True, "error": _CHAT_INTERRUPT_MARK},
+                                    ensure_ascii=False,
+                                )
+                                _tm = {"role": "tool", "tool_call_id": _tid, "content": _tcj}
+                                messages.append(_tm)
+                                llm_messages.append(_tm)
+                            messages.append({"role": "assistant", "content": _CHAT_INTERRUPT_MARK})
+                            llm_messages.append({"role": "assistant", "content": _CHAT_INTERRUPT_MARK})
+                            _persist_messages_after_interrupt()
+                        else:
+                            _body = (_te + "\n\n" + _CHAT_INTERRUPT_MARK) if _te else _CHAT_INTERRUPT_MARK
+                            messages.append({"role": "assistant", "content": _body})
+                            llm_messages.append({"role": "assistant", "content": _body})
+                            _persist_messages_after_interrupt()
 
                     try:
                         stream_response = await litellm.acompletion(**_completion_kw)
