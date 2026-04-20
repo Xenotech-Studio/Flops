@@ -1,5 +1,6 @@
 """
 memory_recall：简易「回忆」检索——小模型从问句抽取关键词，对当前 agent 可检索记忆块做子串匹配（grep 语义）。
+另支持特殊日期 token `@DATE:YYYY-MM-DD`：直接返回该日的按日概括，并汇总该用户各会话中「该日」的对话级印象。
 后续可替换为向量检索而不改工具名与入参。
 """
 from __future__ import annotations
@@ -8,13 +9,14 @@ import asyncio
 import json
 import os
 import re
+from datetime import date
 from typing import Any, Dict, List, Optional, Tuple
 
 import litellm
 
 from agentf_storage import get_agent_memory_recall_corpus_blocks, resolve_conversation_bound_agent_id
 from tools.auxiliary_litellm import auxiliary_task_litellm_bundle
-from tools.conversation_redis_store import load_merged_conversation
+from tools.conversation_redis_store import load_merged_conversation, parse_conversation_key
 from tools.utils import truncate_tool_output
 
 _MAX_KEYWORDS = 12
@@ -22,6 +24,10 @@ _MIN_KW_LEN = 2
 _MAX_TOTAL_HITS = 55
 _MAX_SNIPPET_LINE_CHARS = 420
 _CONTEXT_LINES = 2
+_MAX_CONV_ROOTS_SCAN_FOR_DAY = 800
+
+_DATE_TOKEN_RE = re.compile(r"^@DATE:(\d{4}-\d{2}-\d{2})$", re.IGNORECASE)
+_FALLBACK_DATE_IN_QUERY_RE = re.compile(r"@DATE:(\d{4}-\d{2}-\d{2})", re.IGNORECASE)
 
 
 def _trim_snippet_around_match(
@@ -85,9 +91,12 @@ def _trim_snippet_around_match(
 
 _RECALL_SYSTEM = (
     "你是检索关键词提取器。用户给出一句想从个人记忆中查找的话。"
-    "请只输出一个 JSON 数组字符串，元素为 3～12 个可能出现在记忆正文中的检索词或短语"
-    "（可含专有名词、技术词、缩写、人名、路径片段）。"
-    "优先拆成能在文本里直接匹配到的词，不要同义改写成长句。"
+    "请只输出一个 JSON 数组字符串，元素共 3～12 个，可为两类："
+    "（1）可能出现在记忆正文中的检索词或短语（专有名词、技术词、缩写、人名、路径片段等），"
+    "优先拆成能在文本里直接子串匹配到的词；"
+    "（2）若用户明确指向某一天、想查看「那一天的日记忆和各会话印象」，则输出严格形如 @DATE:YYYY-MM-DD 的项"
+    "（公历 ISO 日期，必须含四位年、两位月、两位日，例如 @DATE:2026-04-20），"
+    "可与检索词混在同一数组中。"
     "不要 markdown、不要解释，只输出 JSON 数组。"
 )
 
@@ -118,15 +127,48 @@ def _format_conversation_impressions_block(conv: Dict[str, Any], *, conversation
     return {"source": f"conversation:{cid}/memory_impressions", "text": body}
 
 
+def _normalize_date_iso(raw: str) -> Optional[str]:
+    s = (raw or "").strip()[:10]
+    if len(s) != 10:
+        return None
+    try:
+        return date.fromisoformat(s).isoformat()
+    except ValueError:
+        return None
+
+
 def _fallback_keywords(query: str) -> List[str]:
     q = (query or "").strip()
     if not q:
         return []
-    parts = re.split(r"[\s，,。、；;：:!?？！\n\r\t]+", q)
     out: List[str] = []
     seen: set[str] = set()
+
+    for m in _FALLBACK_DATE_IN_QUERY_RE.finditer(q):
+        nd = _normalize_date_iso(m.group(1))
+        if not nd:
+            continue
+        token = f"@DATE:{nd}"
+        if token.casefold() not in seen:
+            seen.add(token.casefold())
+            out.append(token)
+        if len(out) >= _MAX_KEYWORDS:
+            return out
+
+    parts = re.split(r"[\s，,。、；;：:!?？！\n\r\t]+", q)
     for p in parts:
         t = p.strip()
+        if not t:
+            continue
+        dm = _DATE_TOKEN_RE.match(t)
+        if dm:
+            nd = _normalize_date_iso(dm.group(1))
+            if nd:
+                token = f"@DATE:{nd}"
+                if token.casefold() not in seen:
+                    seen.add(token.casefold())
+                    out.append(token)
+            continue
         if len(t) < _MIN_KW_LEN:
             continue
         key = t.casefold()
@@ -168,6 +210,20 @@ def _parse_keyword_list_from_llm_text(content: str) -> List[str]:
             t = x.strip()
         else:
             continue
+        dm = _DATE_TOKEN_RE.match(t)
+        if dm:
+            nd = _normalize_date_iso(dm.group(1))
+            if not nd:
+                continue
+            token = f"@DATE:{nd}"
+            key = token.casefold()
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(token)
+            if len(out) >= _MAX_KEYWORDS:
+                break
+            continue
         if len(t) < _MIN_KW_LEN:
             continue
         key = t.casefold()
@@ -178,6 +234,148 @@ def _parse_keyword_list_from_llm_text(content: str) -> List[str]:
         if len(out) >= _MAX_KEYWORDS:
             break
     return out
+
+
+def _partition_recall_tokens(tokens: List[str]) -> Tuple[List[str], List[str]]:
+    """拆成 grep 关键词与 ISO 日期列表（去重保序）。"""
+    grep_kws: List[str] = []
+    dates: List[str] = []
+    seen_d: set[str] = set()
+    for raw in tokens:
+        t = (raw or "").strip()
+        if not t:
+            continue
+        m = _DATE_TOKEN_RE.match(t)
+        if m:
+            nd = _normalize_date_iso(m.group(1))
+            if nd and nd not in seen_d:
+                seen_d.add(nd)
+                dates.append(nd)
+        else:
+            grep_kws.append(t)
+    return grep_kws, dates
+
+
+def _decode_redis_val(raw: Any) -> str:
+    if raw is None:
+        return ""
+    if isinstance(raw, bytes):
+        return raw.decode("utf-8", errors="replace")
+    return str(raw)
+
+
+def _is_root_conversation_key(ks: str) -> bool:
+    return ks.startswith("conversation:") and ks.count(":") == 2
+
+
+def _iter_user_conversation_root_keys(
+    r: Any, user_id: str, max_keys: int
+) -> Tuple[List[str], bool]:
+    """扫描 conversation:uid:* 根键（排除 message_order 等子键）。返回 (keys, truncated)。"""
+    uid = (user_id or "").strip()
+    if not uid or not r:
+        return [], False
+    pattern = f"conversation:{uid}:*"
+    out: List[str] = []
+    truncated = False
+    cursor = 0
+    while True:
+        cursor, keys = r.scan(cursor=cursor, match=pattern, count=200)
+        for k in keys:
+            ks = _decode_redis_val(k)
+            if not _is_root_conversation_key(ks):
+                continue
+            out.append(ks)
+            if len(out) >= max_keys:
+                truncated = True
+                return out, truncated
+        if cursor == 0:
+            break
+    return out, truncated
+
+
+def _segments_matching_calendar_day(segs: Any, day_iso: str) -> List[Dict[str, Any]]:
+    d10 = (day_iso or "").strip()[:10]
+    if len(d10) != 10:
+        return []
+    if not isinstance(segs, list):
+        return []
+    matched: List[Dict[str, Any]] = []
+    for seg in segs:
+        if not isinstance(seg, dict):
+            continue
+        cd = seg.get("calendar_day")
+        cds = (cd if isinstance(cd, str) else "").strip()[:10]
+        if cds != d10:
+            continue
+        sm = seg.get("summary")
+        if not isinstance(sm, str) or not sm.strip():
+            continue
+        matched.append(seg)
+    return matched
+
+
+def _collect_impressions_for_calendar_day(
+    r: Any,
+    user_id: str,
+    day_iso: str,
+    *,
+    max_conversations: int,
+) -> Tuple[List[Dict[str, Any]], bool]:
+    """
+    汇总该用户各会话 memory_impressions 中 calendar_day 为指定日的段落（跨会话）。
+    """
+    keys, truncated = _iter_user_conversation_root_keys(r, user_id, max_conversations)
+    d10 = (day_iso or "").strip()[:10]
+    rows: List[Dict[str, Any]] = []
+    for ck in keys:
+        parsed = parse_conversation_key(ck)
+        if not parsed:
+            continue
+        _u, cid = parsed
+        raw = r.get(ck)
+        if not raw:
+            continue
+        try:
+            conv = json.loads(_decode_redis_val(raw))
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(conv, dict):
+            continue
+        segs = _segments_matching_calendar_day(conv.get("memory_impressions"), d10)
+        if not segs:
+            continue
+        lines: List[str] = []
+        for seg in segs:
+            sm = str(seg.get("summary") or "").strip()
+            if not sm:
+                continue
+            cdl = seg.get("calendar_day")
+            cdl_s = (cdl if isinstance(cdl, str) else "").strip()[:10] or d10
+            lines.append(f"[{cdl_s}] {sm}")
+        if not lines:
+            continue
+        body = "\n".join(lines)
+        rows.append(
+            {
+                "conversation_id": cid,
+                "source": f"conversation:{cid}/memory_impressions",
+                "text": body,
+                "segment_count": len(segs),
+            }
+        )
+    rows.sort(key=lambda x: str(x.get("conversation_id") or ""))
+    return rows, truncated
+
+
+def _daily_memory_for_date(
+    blocks: List[Dict[str, str]], agent_id: str, day_iso: str
+) -> Tuple[str, str]:
+    want = f"{agent_id}/memory/{day_iso}.md"
+    for b in blocks:
+        if str(b.get("source") or "") == want:
+            return want, (b.get("text") or "").strip()
+    return want, ""
 
 
 def _grep_block(
@@ -340,8 +538,9 @@ async def memory_recall_handler(
                     "keywords": [],
                     "keyword_source": kw_source,
                     "hits": [],
-                    "message": "未能从问句得到可用关键词，请换种说法或稍后再试。",
+                    "date_hits": [],
                 },
+                "message": "未能从问句得到可用关键词或日期 token，请换种说法或稍后再试。",
             }
         )
 
@@ -363,12 +562,54 @@ async def memory_recall_handler(
     if imp:
         blocks = [*blocks, imp]
 
-    hits_out, per_kw = _aggregate_hits_by_line(kws, blocks)
+    grep_kws, date_list = _partition_recall_tokens(kws)
+    if not grep_kws and not date_list:
+        return truncate_tool_output(
+            {
+                "success": True,
+                "result": {
+                    "keywords": kws,
+                    "keyword_source": kw_source,
+                    "hits": [],
+                    "date_hits": [],
+                    "per_keyword": [],
+                    "agent_id": agent_id,
+                },
+                "message": "未能拆解出可用的检索词或 @DATE:YYYY-MM-DD，请换种说法或稍后再试。",
+            }
+        )
 
-    msg_parts = [f"关键词（{kw_source}）: " + "、".join(kws)]
-    msg_parts.append(f"共 {len(hits_out)} 处匹配（agent={agent_id}）")
+    date_hits: List[Dict[str, Any]] = []
+    any_conv_scan_trunc = False
+    for d in date_list:
+        src_dm, text_dm = _daily_memory_for_date(blocks, agent_id, d)
+        conv_rows, trunc = _collect_impressions_for_calendar_day(
+            redis_client,
+            user_id,
+            d,
+            max_conversations=_MAX_CONV_ROOTS_SCAN_FOR_DAY,
+        )
+        if trunc:
+            any_conv_scan_trunc = True
+        date_hits.append(
+            {
+                "iso_date": d,
+                "daily_memory": {"source": src_dm, "text": text_dm},
+                "conversations": conv_rows,
+                "conversation_scan_truncated": trunc,
+            }
+        )
+
+    hits_out, per_kw = _aggregate_hits_by_line(grep_kws, blocks)
+
+    msg_parts = [f"拆解（{kw_source}）: " + "、".join(kws)]
+    if date_list:
+        msg_parts.append("按日拉回: " + "、".join(date_list))
+    msg_parts.append(f"grep {len(hits_out)} 处（agent={agent_id}）")
     if len(hits_out) >= _MAX_TOTAL_HITS:
-        msg_parts.append("（已达不同命中位上限，可能仍有更多匹配）")
+        msg_parts.append("（grep 已达不同命中位上限，可能仍有更多匹配）")
+    if any_conv_scan_trunc:
+        msg_parts.append("（跨会话印象扫描已达上限，可能不完整）")
 
     return truncate_tool_output(
         {
@@ -376,10 +617,14 @@ async def memory_recall_handler(
             "result": {
                 "agent_id": agent_id,
                 "keywords": kws,
+                "grep_keywords": grep_kws,
+                "date_targets": date_list,
                 "keyword_source": kw_source,
                 "per_keyword": per_kw,
                 "hits": hits_out,
                 "truncated": len(hits_out) >= _MAX_TOTAL_HITS,
+                "date_hits": date_hits,
+                "conversation_scan_truncated": any_conv_scan_trunc,
             },
             "message": "；".join(msg_parts),
         }
