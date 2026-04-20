@@ -8,6 +8,7 @@ from typing import Any, Dict, List, Optional, Set
 
 FLOWDOC_COWRITER_TOOLS = frozenset(
     {
+        "create_doc_from_md",
         "read_doc",
         "write_doc_as_md",
         "edit_doc_as_md",
@@ -146,7 +147,7 @@ def apply_cowriter_layout_after_flowdoc_tool(
         parsed_args = {}
     if not isinstance(result, dict):
         result = {}
-    if tool_name == "doc_paper_import_from_pdf_url":
+    if tool_name in ("doc_paper_import_from_pdf_url", "create_doc_from_md"):
         doc_id = str(result.get("doc_id") or result.get("item_id") or "").strip()
     else:
         doc_id = _doc_id_from_args(parsed_args)
