@@ -223,6 +223,8 @@
 
 **`usage_run`（单次发送/重新回答）** 常见字段：`run_id`、`completed_at`、`regenerate`、`after_user_index`、`last_message_index`（对应该轮结束后消息列表中最后一条的下标，便于与 assistant 气泡对齐）、`usage`（形状同累计中的单段，含 `prompt_tokens` / `completion_tokens` / `by_model` / `estimated_cost_usd`）。完整历史在 **`GET /api/conversations/{id}`** 的 **`usage_runs`** 数组中。
 
+**编辑用户消息后重新生成**：`POST .../chat` 或 `chat_v2` 在 **`regenerate: true`** 且带 **`after_user_index`** 时，若请求体中**同时包含 `message`**（格式与正常发消息相同：字符串或多模态 content 数组），服务端会先截断到该条 user（含），再用 **`message` 覆盖该条 user 的正文**（并视情况重建附件 isMeta），然后流式生成新的 assistant 回复。不传 `message` 时行为与原先「仅重新回答」一致。
+
 **示例**：`{"type": "usage", "conversation_id": "...", "usage_stats": {...}, "usage_run": {...}}`
 
 ---

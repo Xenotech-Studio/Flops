@@ -1573,6 +1573,7 @@ async def execute_tool(
                 arguments=inner_args,
                 stream_sink=stream_sink,
                 timeout_seconds=timeout_seconds,
+                conversation_id=conversation_id,
             )
             if isinstance(result, dict) and result.get("ok") is True and conversation_id:
                 try:
@@ -1621,6 +1622,7 @@ async def execute_tool(
                 arguments=inner_inv,
                 stream_sink=stream_sink,
                 timeout_seconds=timeout_inv,
+                conversation_id=conversation_id,
             )
             if not isinstance(result, dict) or result.get("ok") is not True:
                 return result if isinstance(result, dict) else {"success": False, "error": "invoke_skill_on_executor failed"}
@@ -1720,6 +1722,7 @@ async def execute_tool(
                 arguments=args,
                 stream_sink=stream_sink,
                 timeout_seconds=timeout_seconds,
+                conversation_id=conversation_id,
             )
         if function_name == "install_skill_on_executor":
             ex_err = _skill_install_executor_raw_error(result)
@@ -3379,6 +3382,7 @@ async def test_tool(
                 arguments=inner_args,
                 stream_sink=None,
                 timeout_seconds=timeout_seconds,
+                conversation_id=None,
             )
         elif tool_name == "invoke_skill_on_executor":
             slug_t = _normalize_clawhub_skill_slug(_coalesce_skill_slug_argument(arguments))
@@ -3397,6 +3401,7 @@ async def test_tool(
                 arguments=inner_t,
                 stream_sink=None,
                 timeout_seconds=timeout_seconds,
+                conversation_id=None,
             )
         else:
             timeout_seconds = _tool_wait_timeout_seconds(tool_name, arguments)
@@ -3408,6 +3413,7 @@ async def test_tool(
                 arguments=arguments,
                 stream_sink=None,
                 timeout_seconds=timeout_seconds,
+                conversation_id=None,
             )
         if tool_name == "install_skill_on_executor":
             ex_err = _skill_install_executor_raw_error(result)
@@ -3687,6 +3693,7 @@ async def test_tool_stream(
                         arguments=run_arguments,
                         stream_sink=_test_stream_sink,
                         timeout_seconds=timeout_seconds,
+                        conversation_id=None,
                     )
                     result_queue.put_nowait(("done", r))
 
@@ -4472,6 +4479,47 @@ def _extend_slice_include_following_is_meta_user(messages: List[Any], end_idx: i
         else:
             break
     return j
+
+
+def _apply_regenerate_user_message_replace(
+    messages: List[Dict[str, Any]],
+    message: Any,
+    flops_attachment_meta: List[Dict[str, Any]],
+    *,
+    active_device_id: str,
+) -> None:
+    """重新回答时若请求携带 message：就地替换截断后最后一条非 isMeta user 的正文与 metadata，并重建紧随其后的 isMeta（附件）。"""
+    last_real: Optional[int] = None
+    for i in range(len(messages) - 1, -1, -1):
+        m = messages[i]
+        if isinstance(m, dict) and m.get("role") == "user" and not m.get("isMeta"):
+            last_real = i
+            break
+    if last_real is None:
+        raise HTTPException(status_code=400, detail="No user message to replace")
+    chain_end = _extend_slice_include_following_is_meta_user(messages, last_real)
+    if chain_end > last_real:
+        del messages[last_real + 1 : chain_end + 1]
+    um = messages[last_real]
+    prev_meta = um.get("metadata") if isinstance(um.get("metadata"), dict) else {}
+    _umeta: Dict[str, Any] = {**prev_meta}
+    _umeta["timestamp"] = datetime.now().isoformat()
+    if active_device_id:
+        _umeta["device_id"] = active_device_id
+    if flops_attachment_meta:
+        _umeta["flops_attachments"] = flops_attachment_meta
+    else:
+        _umeta.pop("flops_attachments", None)
+    um["content"] = message
+    um["metadata"] = _umeta
+    if flops_attachment_meta:
+        messages.append(
+            {
+                "role": "user",
+                "content": _format_flops_attachment_is_meta_content(flops_attachment_meta),
+                "isMeta": True,
+            }
+        )
 
 
 def _client_chat_message_nonempty(message: Any) -> bool:
@@ -7530,6 +7578,9 @@ _executor_ws_connections: Dict[tuple, WebSocket] = {}
 # task_id -> asyncio.Queue of messages from executor (stream_chunk / result / failed)
 _executor_pending_tasks: Dict[str, asyncio.Queue] = {}
 _executor_ws_lock = asyncio.Lock()
+# (user_id, conversation_id) -> [(task_id, device_id), ...] 当前正通过 WS 等待的执行端任务，供 /cancel 下发 cancel_tool
+_executor_inflight_lock = asyncio.Lock()
+_executor_inflight_by_conversation: Dict[Tuple[str, str], List[Tuple[str, str]]] = {}
 
 
 # -------------------- Chat v2: detached run + buffer + subscribers --------------------
@@ -7558,6 +7609,8 @@ class _ChatV2Run:
 
     async def finish(self) -> None:
         async with self.lock:
+            if self.done:
+                return
             self.done = True
             self.finished_at = time.time()
             subscribers = list(self.subscribers)
@@ -7701,6 +7754,95 @@ async def _chat_v2_clear_redis_active_run(
             await _inbox_sse_notify_conversation_unread(user_id, conversation_id, True)
     except Exception:
         pass
+
+
+async def _chat_v2_abort_active_run(
+    user_id: str,
+    conversation_id: str,
+    *,
+    set_cancel_signal: bool = True,
+) -> Dict[str, Any]:
+    """
+    强制结束本会话在进程内的 chat_v2 run：设置取消标记、取消 worker 任务、finish run、清理 Redis 中的 active_chat_v2_run_id。
+    用于 /cancel：避免仅发信号导致 run 仍 is_active → 新消息 409 conflict。
+    """
+    out: Dict[str, Any] = {"stopped": False, "run_id": None, "had_in_process_run": False}
+    if set_cancel_signal and redis_client_user:
+        cancel_key = get_conversation_cancel_key(user_id, conversation_id)
+        redis_client_user.set(cancel_key, "1", ex=120)
+
+    run_id: Optional[str] = None
+    run: Optional[_ChatV2Run] = None
+    task: Optional[asyncio.Task] = None
+
+    async with _chat_v2_lock:
+        latest = _chat_v2_latest_run.get((user_id, conversation_id))
+        if latest:
+            run_id = str(latest).strip() or None
+            run = _chat_v2_runs.get((user_id, conversation_id, latest))
+        if run and not run.done and run.worker_task and not run.worker_task.done():
+            task = run.worker_task
+            out["had_in_process_run"] = True
+
+    if not run_id:
+        try:
+            rkey = f"conversation:{user_id}:{conversation_id}"
+            if redis_client_user and redis_client_user.exists(rkey):
+                conv = load_merged_conversation(redis_client_user, rkey)
+                rid = str(conv.get("active_chat_v2_run_id") or "").strip() if conv else ""
+                if rid:
+                    await _chat_v2_clear_redis_active_run(user_id, conversation_id, rid)
+                    out["stopped"] = True
+                    out["run_id"] = rid
+                    out["note"] = "cleared_stale_redis_active_run"
+        except Exception:
+            pass
+        if not out.get("stopped"):
+            out["note"] = "no_in_process_run"
+        return out
+
+    out["run_id"] = run_id
+
+    if run is None:
+        await _chat_v2_clear_redis_active_run(user_id, conversation_id, run_id)
+        out["stopped"] = True
+        out["note"] = "run_handle_missing_cleared_redis"
+        return out
+
+    if run.done:
+        await _chat_v2_clear_redis_active_run(user_id, conversation_id, run_id)
+        out["stopped"] = True
+        out["note"] = "run_already_done"
+        return out
+
+    if task and not task.done():
+        task.cancel()
+        try:
+            await asyncio.wait_for(task, timeout=60.0)
+        except asyncio.TimeoutError:
+            logger.error(
+                "[chat_v2_abort] worker 未在 60s 内结束 user=%s conv=%s run=%s",
+                user_id,
+                conversation_id,
+                run_id,
+            )
+            await run.finish()
+            await _chat_v2_clear_redis_active_run(user_id, conversation_id, run_id)
+            out["stopped"] = False
+            out["error"] = "worker_did_not_finish_in_time"
+            return out
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            # worker 内未捕获异常：仍收尾 run，避免 409
+            pass
+
+    if not run.done:
+        await run.finish()
+    await _chat_v2_clear_redis_active_run(user_id, conversation_id, run_id)
+    out["stopped"] = True
+    out["note"] = "aborted"
+    return out
 
 
 async def _inbox_sse_register(user_id: str) -> asyncio.Queue:
@@ -8712,6 +8854,61 @@ def _raise_executor_skill_uninstall_http(err: str) -> None:
     raise HTTPException(status_code=422, detail=f"卸载失败：{err}")
 
 
+async def _executor_register_inflight(
+    user_id: str, conversation_id: str, task_id: str, device_id: str
+) -> None:
+    if not (conversation_id and str(conversation_id).strip() and task_id and device_id):
+        return
+    cid = str(conversation_id).strip()
+    async with _executor_inflight_lock:
+        k = (user_id, cid)
+        _executor_inflight_by_conversation.setdefault(k, []).append((task_id, device_id))
+
+
+async def _executor_unregister_inflight(
+    user_id: str, conversation_id: str, task_id: str, device_id: str
+) -> None:
+    if not conversation_id or not str(conversation_id).strip() or not task_id:
+        return
+    cid = str(conversation_id).strip()
+    async with _executor_inflight_lock:
+        k = (user_id, cid)
+        lst = _executor_inflight_by_conversation.get(k)
+        if not lst:
+            return
+        _executor_inflight_by_conversation[k] = [(t, d) for t, d in lst if not (t == task_id and d == device_id)]
+        if not _executor_inflight_by_conversation[k]:
+            del _executor_inflight_by_conversation[k]
+
+
+async def _executor_ws_send_cancel_tool(user_id: str, device_id: str, task_id: str) -> bool:
+    if not task_id or not device_id:
+        return False
+    async with _executor_ws_lock:
+        ws = _executor_ws_connections.get((user_id, device_id))
+    if not ws:
+        return False
+    try:
+        await ws.send_json({"type": "cancel_tool", "task_id": task_id})
+        return True
+    except Exception:
+        return False
+
+
+async def _executor_cancel_inflight_for_conversation(user_id: str, conversation_id: str) -> int:
+    """对会话内所有进行中的执行端任务发送 cancel_tool（执行端应 terminate 对应子进程）。"""
+    if not conversation_id or not str(conversation_id).strip():
+        return 0
+    cid = str(conversation_id).strip()
+    async with _executor_inflight_lock:
+        pairs = list(_executor_inflight_by_conversation.pop((user_id, cid), []) or [])
+    n = 0
+    for task_id, device_id in pairs:
+        if await _executor_ws_send_cancel_tool(user_id, device_id, task_id):
+            n += 1
+    return n
+
+
 async def _send_run_tool_and_wait_stream(
     user_id: str,
     device_id: str,
@@ -8720,6 +8917,7 @@ async def _send_run_tool_and_wait_stream(
     arguments: Dict[str, Any],
     stream_sink: Optional[Callable[[dict], None]],
     timeout_seconds: float,
+    conversation_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """通过 WebSocket 发送 run_tool 并等待 stream_chunk + result。"""
     key = (user_id, device_id)
@@ -8729,6 +8927,7 @@ async def _send_run_tool_and_wait_stream(
         return {"success": False, "error": f"Executor {device_id} is offline (no WebSocket)"}
     q: asyncio.Queue = asyncio.Queue()
     _executor_pending_tasks[task_id] = q
+    await _executor_register_inflight(user_id, conversation_id or "", task_id, device_id)
     try:
         await ws.send_json({
             "type": "run_tool",
@@ -8765,6 +8964,7 @@ async def _send_run_tool_and_wait_stream(
         return result_so_far or {"success": True}
     finally:
         _executor_pending_tasks.pop(task_id, None)
+        await _executor_unregister_inflight(user_id, conversation_id or "", task_id, device_id)
 
 
 # -------------------- Local Executor: devices 列表（在线 = WebSocket 已连接） --------------------
@@ -8979,6 +9179,7 @@ async def api_skill_registry_install_to_executor(
         arguments=inner_args,
         stream_sink=None,
         timeout_seconds=timeout_seconds,
+        conversation_id=None,
     )
     ex_err = _skill_install_executor_raw_error(result)
     if ex_err:
@@ -9075,6 +9276,7 @@ async def api_skill_registry_uninstall_from_executor(
         arguments=inner_args,
         stream_sink=None,
         timeout_seconds=timeout_seconds,
+        conversation_id=None,
     )
     ex_err = _skill_install_executor_raw_error(result)
     if ex_err:
@@ -9363,16 +9565,21 @@ async def cancel_conversation(
     user_id: str = Depends(get_current_user_id),
     x_flops_device_id: str = Header(None, alias="X-Flops-Device-Id")
 ):
-    """取消当前对话的执行（云端循环 + 本地任务等待）"""
+    """取消当前对话的执行：协作信号 + 强制结束 chat_v2 worker，清理 active_chat_v2_run_id（避免仅发信号仍 409）。"""
     key = f"conversation:{user_id}:{conversation_id}"
     if not redis_client_user.exists(key):
         raise HTTPException(status_code=404, detail="Conversation not found")
 
     device_id = (request.get("device_id") or "").strip() or (x_flops_device_id or "").strip()
-    cancel_key = get_conversation_cancel_key(user_id, conversation_id)
-    redis_client_user.set(cancel_key, "1", ex=120)
 
-    # 记录最后一次取消来源，便于排查
+    executor_cancel_tools_sent = await _executor_cancel_inflight_for_conversation(user_id, conversation_id)
+    abort_result = await _chat_v2_abort_active_run(user_id, conversation_id, set_cancel_signal=True)
+    if abort_result.get("error") == "worker_did_not_finish_in_time":
+        raise HTTPException(
+            status_code=503,
+            detail="Interrupt timed out; the server could not stop the run in time. Try again in a few seconds.",
+        )
+
     conv_data = load_merged_conversation(redis_client_user, key)
     if not conv_data:
         raise HTTPException(status_code=404, detail="Conversation not found")
@@ -9380,7 +9587,18 @@ async def cancel_conversation(
     if device_id:
         conv_data["cancelled_by_device_id"] = device_id
     save_merged_conversation(redis_client_user, key, conv_data)
-    return {"message": "Conversation cancel signal sent", "conversation_id": conversation_id}
+
+    stopped = bool(abort_result.get("stopped"))
+    return {
+        "ok": True,
+        "conversation_id": conversation_id,
+        "stopped": stopped,
+        "run_id": abort_result.get("run_id"),
+        "had_in_process_run": bool(abort_result.get("had_in_process_run")),
+        "executor_cancel_tools_sent": int(executor_cancel_tools_sent),
+        "message": "已中断" if stopped else "已发送中断（无进行中的运行或已清理）",
+        "note": abort_result.get("note"),
+    }
 
 
 @app.post("/api/conversations/{conversation_id}/safety/decision")
@@ -9563,6 +9781,9 @@ async def chat_stream(
             logger.warning(f"[{request_id}] {get_time_offset(request_start_time)} 消息为空，返回400错误")
             raise HTTPException(status_code=400, detail="Message is required")
 
+        if regenerate and raw_client_message is not None and not _msg_nonempty:
+            raise HTTPException(status_code=400, detail="Edited message cannot be empty")
+
         if isinstance(message, list):
             _n_img = sum(1 for p in message if isinstance(p, dict) and p.get("type") == "image_url")
             if _n_img > _chat_multimodal_max_images():
@@ -9672,11 +9893,47 @@ async def chat_stream(
                 last_user_idx = _extend_slice_include_following_is_meta_user(messages, last_user_idx)
                 messages = messages[: last_user_idx + 1]
                 logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 已截断至最后一条 user 消息，当前消息数: {len(messages)}")
+            if raw_client_message is not None:
+                _apply_regenerate_user_message_replace(
+                    messages,
+                    message,
+                    flops_attachment_meta,
+                    active_device_id=active_device_id,
+                )
+                _nu = sum(
+                    1
+                    for m in messages
+                    if isinstance(m, dict) and m.get("role") == "user" and not m.get("isMeta")
+                )
+                if _nu == 1:
+                    if isinstance(message, str):
+                        conversation["title"] = message[:50]
+                    else:
+                        _tb = _extract_text_from_message_content(message) or (
+                            "图片"
+                            if any(
+                                isinstance(p, dict) and p.get("type") == "image_url"
+                                for p in (message if isinstance(message, list) else [])
+                            )
+                            else "新对话"
+                        )
+                        conversation["title"] = _tb[:50]
+                    stream_initial_title = conversation["title"]
+                    logger.info(
+                        f"[{request_id}] {get_time_offset(request_start_time)} 编辑后仅一条 user，已更新标题: {conversation['title']}"
+                    )
+                if isinstance(message, str):
+                    logger.info(f"[{request_id}] {get_time_offset(request_start_time)} [用户消息全文-编辑后重新生成]\n{message}")
+                else:
+                    _txt = _extract_text_from_message_content(message)
+                    logger.info(
+                        f"[{request_id}] {get_time_offset(request_start_time)} [用户消息-编辑后重新生成 multimodal]\n{_txt}"
+                    )
             conversation["messages"] = messages
             # 根据截断后的历史重放 open/close 工具包，使 opened_tool_packages 与历史一致
             conversation["opened_tool_packages"] = _replay_opened_tool_packages_from_messages(messages)
             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 重放后 opened_tool_packages: {conversation['opened_tool_packages']}")
-            if messages and messages[-1].get("role") == "user":
+            if raw_client_message is None and messages and messages[-1].get("role") == "user":
                 _last_user_content = _extract_text_from_message_content(messages[-1].get("content") or "")
                 logger.info(f"[{request_id}] {get_time_offset(request_start_time)} [用户消息全文-重新生成]\n{_last_user_content}")
             conversation["updated_at"] = datetime.now().isoformat()
@@ -10152,6 +10409,12 @@ async def chat_stream(
                     last_step_usage = None
                     last_stream_usage_raw = None
                     async for chunk in stream_response:
+                        if is_conversation_cancelled(user_id, conversation_id):
+                            logger.info(
+                                f"[{request_id}] {get_time_offset(request_start_time)} LLM 流式中检测到取消，结束本步响应"
+                            )
+                            yield f"data: {json.dumps({'type': 'cancelled', 'done': True})}\n\n"
+                            return
                         try:
                             _u_raw = getattr(chunk, "usage", None)
                             if _u_raw is None and isinstance(chunk, dict):

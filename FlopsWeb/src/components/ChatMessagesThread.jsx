@@ -1,11 +1,10 @@
 import { Fragment, memo } from 'react';
 import {
-  formatMessageTime,
   MarkdownContent,
   ToolBlockRenderer,
   ToolPackageNavLineContent,
   ContextCompressDivider,
-  UserMessageContent,
+  UserMessageBubbleRow,
 } from '../flops-chat-ui';
 import { formatUsageHoverDetail, formatUsageTiny } from '../utils/formatUsage.js';
 import { isToolPackageNav } from '../utils/chatToolPackageNav.js';
@@ -24,6 +23,8 @@ function areChatMessagesThreadPropsEqual(prev, next) {
     prev.streamBlocks === next.streamBlocks &&
     prev.streamStatusLabel === next.streamStatusLabel &&
     prev.assistantBubbleName === next.assistantBubbleName &&
+    prev.editingUserAfterIndex === next.editingUserAfterIndex &&
+    prev.setEditingUserAfterIndex === next.setEditingUserAfterIndex &&
     prev.showTokenUsageInChat === next.showTokenUsageInChat &&
     prev.usageCurrencyDisplay === next.usageCurrencyDisplay &&
     prev.modelConfigSnapshot === next.modelConfigSnapshot &&
@@ -52,6 +53,8 @@ function ChatMessagesThreadInner({
   streamBlocks,
   streamStatusLabel,
   assistantBubbleName,
+  editingUserAfterIndex,
+  setEditingUserAfterIndex,
   requestRegenerate,
   showTokenUsageInChat,
   usageCurrencyDisplay,
@@ -149,6 +152,7 @@ function ChatMessagesThreadInner({
       {!conversationFetchLoading &&
         messages.map((msg, idx) => {
           if (msg.role === 'user') {
+            const afterUserIndex = messages.slice(0, idx + 1).filter((m) => m.role === 'user').length - 1;
             return (
               <Fragment key={`user-${idx}`}>
                 {contextCompressPlacement?.kind === 'beforeIndex' &&
@@ -158,14 +162,16 @@ function ChatMessagesThreadInner({
                     rawMessages={conversation?.messages}
                   />
                 ) : null}
-                <div className="user-bubble-wrap">
-                  {msg.metadata?.timestamp && (
-                    <div className="user-message-time">{formatMessageTime(msg.metadata.timestamp)}</div>
-                  )}
-                  <div className="bubble user-bubble">
-                    <UserMessageContent content={msg.content} metadata={msg.metadata} />
-                  </div>
-                </div>
+                <UserMessageBubbleRow
+                  content={msg.content}
+                  metadata={msg.metadata}
+                  afterUserIndex={afterUserIndex}
+                  requestRegenerate={requestRegenerate}
+                  regenDisabled={!conversationId || loading || conversationFetchLoading}
+                  editingActive={editingUserAfterIndex === afterUserIndex}
+                  onRequestEdit={() => setEditingUserAfterIndex(afterUserIndex)}
+                  onDismissEdit={() => setEditingUserAfterIndex(null)}
+                />
               </Fragment>
             );
           }
