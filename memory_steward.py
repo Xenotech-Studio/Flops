@@ -37,7 +37,6 @@ from agentf_storage import (
     get_agent_daily_memory_snapshot_text,
     get_agentf_text,
     set_agentf_text,
-    sync_agent_memory_day_conv_snippet_for_conversation_redis,
 )
 from tools.auxiliary_litellm import get_litellm_model_and_kwargs
 from tools.dashscope_context_cache import maybe_apply_dashscope_context_cache
@@ -1069,7 +1068,6 @@ def _execute_memory_steward_tool(
                 cbody,
                 calendar_day=today_iso,
             ):
-                sync_agent_memory_day_conv_snippet_for_conversation_redis(r, uid, aid, cid, today_iso)
                 applied.add("conversation_impression")
                 return json.dumps({"ok": True, "message": "对话印象已更新"}, ensure_ascii=False)
             return json.dumps(

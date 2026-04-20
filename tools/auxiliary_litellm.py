@@ -5,6 +5,7 @@
 - web_read：页面总结、搜索引擎结果 top_n 筛选等
 - title：对话标题 mini-agent
 - sensitive：本地命令安全审核
+- recall：memory_recall 工具从问句抽检索关键词（小快模型）
 
 新增类似需求时：在 MINIMAX/QWEN/BOUNDLESS 常量或 OpenRouter 分支中扩展即可，避免在 server / 各工具里复制分支。
 """
@@ -39,7 +40,7 @@ _SENSITIVE_REVIEW_MODEL = os.getenv("LITELLM_SAFETY_REVIEW_MODEL", "openrouter/q
 _TITLE_AGENT_MODEL = os.getenv("LITELLM_TITLE_AGENT_MODEL", _SENSITIVE_REVIEW_MODEL)
 _WEB_READ_OPENROUTER_MODEL = os.getenv("LITELLM_WEB_READ_MODEL", "openrouter/google/gemini-2.0-flash-001")
 
-AuxiliaryPurpose = Literal["web_read", "title", "sensitive"]
+AuxiliaryPurpose = Literal["web_read", "title", "sensitive", "recall"]
 
 
 class AuxiliaryTaskLitellmBundle(NamedTuple):
@@ -152,6 +153,17 @@ def get_auxiliary_model_id(main_model_id: str, purpose: AuxiliaryPurpose) -> str
         if provider == "boundlessai":
             return BOUNDLESSAI_AUXILIARY_MODEL
         return _WEB_READ_OPENROUTER_MODEL
+    if purpose == "recall":
+        # 与 title 一致：轻量补全模型，用于从问句产出 JSON 关键词列表
+        if provider == "minimax":
+            return MINIMAX_AUXILIARY_MODEL
+        if provider == "qwen":
+            return QWEN_AUXILIARY_MODEL
+        if provider == "boundlessai":
+            return BOUNDLESSAI_AUXILIARY_MODEL
+        if provider == "openrouter":
+            return _TITLE_AGENT_MODEL
+        return _TITLE_AGENT_MODEL
     if provider == "minimax":
         return MINIMAX_AUXILIARY_MODEL
     if provider == "qwen":

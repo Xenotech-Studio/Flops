@@ -65,6 +65,7 @@ from tools.navigation import (
     select_default_executor_for_current_session_handler,
 )
 from tools.general.tools import get_current_time_handler, get_moon_phase_handler, get_weather_handler, get_lunar_calendar_handler
+from tools.memory_recall import memory_recall_handler
 from tools.flowtask.tools import (
     TASK_TREE_EXTRA_FIELD_KEYS,
     get_tasks_handler,
@@ -430,7 +431,30 @@ def init_tool_registry():
         },
         select_default_executor_for_current_session_handler,
     )
-    
+
+    register_tool(
+        "/tools",
+        "memory_recall",
+        {
+            "type": "function",
+            "function": {
+                "name": "memory_recall",
+                "description": "从当前逻辑 agent 的可检索记忆中查找与问句相关的内容（简易版：用小模型从问句抽取若干关键词，再在各记忆块中做子串匹配/grep）。覆盖长期 MEMORY、近期 MEMORY_RECENT、近若干日按日概括、按日会话索引、以及本会话的对话级印象摘要。未来可升级为向量检索；若结果为空可换关键词或稍后再试。属根级工具，无需先打开其它工具包。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {
+                            "type": "string",
+                            "description": "用自然语言描述想回忆的内容或问题（一句即可）。",
+                        },
+                    },
+                    "required": ["query"],
+                },
+            },
+        },
+        memory_recall_handler,
+    )
+
     # 注册通用工具（/tools/general 路径）
     register_tool(
         "/tools/general",
@@ -1860,6 +1884,18 @@ async def execute_tool(
                     leap_month=leap_month,
                     festival=festival,
                     festival_year=festival_year,
+                )
+            elif function_name == "memory_recall":
+                q = ""
+                if isinstance(arguments, dict):
+                    q = str(arguments.get("query") or "").strip()
+                main_model_id = get_user_selected_model(user_id)
+                result = await memory_recall_handler(
+                    query=q,
+                    user_id=user_id,
+                    conversation_id=conversation_id,
+                    main_model_id=main_model_id,
+                    redis_client=redis_client_user,
                 )
             elif function_name == "get_tasks":
                 # FlowTask 工具需要 user_id 和 access_token
