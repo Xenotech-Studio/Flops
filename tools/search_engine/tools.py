@@ -14,8 +14,13 @@ from typing import Any
 from .engine_crawler import web_search, pick_top_n_results_via_llm_mask
 from .tencent_search import tencent_web_search
 from .serpapi_search import serpapi_web_search
+from tools.flowdoc.tools import create_doc_from_md_handler
 from tools.web_reading.goal_reading import (
+    _PLAIN_FULL_ABSOLUTE_MAX_CHARS,
+    _PLAIN_HEAD_TAIL_DEFAULT_HEAD,
+    _PLAIN_HEAD_TAIL_DEFAULT_TAIL,
     _READER_MAX_TEXT_CHARS,
+    _emit_plain_page,
     fetch_pages_plain_text_parallel,
     read_pages_with_goal_parallel,
 )
@@ -225,7 +230,7 @@ async def multi_web_search_handler(
     }
 
 
-async def goal_reading_handler(
+async def read_page_subagent_handler(
     goal: str = "",
     items: list[dict[str, Any]] | None = None,
     api_key: str | None = None,
@@ -269,16 +274,70 @@ async def goal_reading_handler(
 _READER_PLAIN_MAX_CHARS = 500_000
 
 
-async def fetch_pages_plain_text_handler(
+async def _fetch_pages_write_flowdoc_for_page(
+    page: dict[str, Any],
+    *,
+    result_key: str,
+    parent_id: str,
+    base_url: str,
+    auth_header: str,
+    stream_sink: Callable[[dict], None] | None = None,
+) -> None:
+    """将 page 中待写入的 text_full 导入 FlowDoc，并写入 doc_id / 错误信息。"""
+    text_full = page.pop("text_full", None)
+    page.pop("pending_flowdoc", None)
+    if not text_full:
+        page["loading"] = False
+        page["phase"] = "done"
+        _emit_plain_page(stream_sink, result_key, page)
+        return
+    url = page.get("url") or result_key
+    title_doc = f"[网页原文] {(page.get('title') or url)[:100]}"
+    md = f"<!-- source: {url} -->\n\n{text_full}"
+    try:
+        doc_res = await create_doc_from_md_handler(
+            parent_id=parent_id,
+            title=title_doc,
+            initial_content_from_md=md,
+            base_url=base_url,
+            auth_header=auth_header,
+        )
+        if doc_res.get("success"):
+            page["flowdoc_doc_id"] = doc_res.get("doc_id")
+            page["flowdoc_message"] = doc_res.get("message", "")
+            page["flowdoc_hint"] = (
+                "全文已写入 FlowDoc，可用 read_doc(doc_id) 按块阅读。用完后请 delete_doc 删除或 move_doc 整理到文件夹，避免长期堆积。"
+            )
+        else:
+            page["flowdoc_error"] = doc_res.get("error") or "创建 FlowDoc 失败"
+            if doc_res.get("doc_id"):
+                page["flowdoc_doc_id"] = doc_res.get("doc_id")
+    except Exception as e:
+        page["flowdoc_error"] = str(e)
+    page["loading"] = False
+    page["phase"] = "done"
+    _emit_plain_page(stream_sink, result_key, page)
+
+
+async def read_page_raw_handler(
     items: list[dict[str, Any]] | None = None,
     *,
     use_browser: bool | None = None,
     headless: bool | None = None,
     max_text_chars: int | None = None,
+    oversize_policy: str | None = None,
+    head_keep_chars: int | None = None,
+    tail_keep_chars: int | None = None,
+    max_full_chars: int | None = None,
+    flowdoc_parent_id: str | None = None,
+    _flowdoc_base_url: str | None = None,
+    _flowdoc_auth_header: str | None = None,
+    stream_sink: Callable[[dict], None] | None = None,
 ) -> dict[str, Any]:
     """
-    批量并行抓取页面「原文」：与 read_pages 相同的 Playwright/HTTP 抓取与 slim_page_for_reading 瘦身，
-    但不调用概括 LLM；瘦身后用纯代码去残留 HTML 标签得到 text_plain。供 Agent 需逐字阅读原文时使用。
+    批量并行抓取页面「原文」：与 read_page_subagent 相同的 Playwright/HTTP 抓取与 slim_page_for_reading 瘦身，
+    但不调用概括 LLM；瘦身后用纯代码去残留 HTML 标签得到 text_plain。
+    oversize_policy：默认 **flowdoc**（超长时首尾进上下文、全文写入 FlowDoc 供慢慢读）；可选 head_tail 仅首尾、full 尽量全文（有硬上限）。
     """
     if items is None or not isinstance(items, list):
         return {"success": False, "error": "items 不能为空，且需为列表"}
@@ -293,15 +352,88 @@ async def fetch_pages_plain_text_handler(
         except (TypeError, ValueError):
             max_c = _READER_MAX_TEXT_CHARS
     max_c = max(1000, min(max_c, _READER_PLAIN_MAX_CHARS))
+    pol = (oversize_policy or "flowdoc").strip().lower()
+    hk = _PLAIN_HEAD_TAIL_DEFAULT_HEAD
+    tk = _PLAIN_HEAD_TAIL_DEFAULT_TAIL
+    if head_keep_chars is not None:
+        try:
+            hk = int(head_keep_chars)
+        except (TypeError, ValueError):
+            hk = _PLAIN_HEAD_TAIL_DEFAULT_HEAD
+    if tail_keep_chars is not None:
+        try:
+            tk = int(tail_keep_chars)
+        except (TypeError, ValueError):
+            tk = _PLAIN_HEAD_TAIL_DEFAULT_TAIL
+    fam = _PLAIN_FULL_ABSOLUTE_MAX_CHARS
+    if max_full_chars is not None:
+        try:
+            fam = int(max_full_chars)
+        except (TypeError, ValueError):
+            fam = _PLAIN_FULL_ABSOLUTE_MAX_CHARS
+    fam = max(10_000, min(fam, _PLAIN_FULL_ABSOLUTE_MAX_CHARS))
+    parent = (flowdoc_parent_id or "").strip() if flowdoc_parent_id else ""
+
     try:
-        return await fetch_pages_plain_text_parallel(
+        result = await fetch_pages_plain_text_parallel(
             items,
             use_browser=use_browser_val,
             headless=headless_val,
             max_text_chars=max_c,
+            oversize_policy=pol,
+            head_keep_chars=hk,
+            tail_keep_chars=tk,
+            max_full_chars=fam,
+            stream_sink=stream_sink,
         )
     except Exception as e:
         return {"success": False, "error": str(e)}
+
+    result["oversize_policy"] = pol
+    result["max_text_chars_threshold"] = max_c
+    result["head_keep_chars_used"] = hk
+    result["tail_keep_chars_used"] = tk
+    result["max_full_chars_used"] = fam
+
+    base_url = (_flowdoc_base_url or "").strip()
+    auth_header = (_flowdoc_auth_header or "").strip()
+    pages = result.get("pages")
+    if isinstance(pages, dict) and pol == "flowdoc":
+        pending = [(k, p) for k, p in pages.items() if isinstance(p, dict) and p.get("pending_flowdoc")]
+        if pending:
+            if not base_url or not auth_header:
+                for k, p in pending:
+                    p.pop("text_full", None)
+                    p.pop("pending_flowdoc", None)
+                    p["flowdoc_error"] = (
+                        "未配置 FlowDoc（FLOWDOC_API_BASE_URL / 会话 flowdoc_auth_header）或当前无认证，无法写入全文；"
+                        "已仅返回首尾摘要。若需全文请打开 FlowDoc 工具包并确保会话已绑定文档账号，或改用 oversize_policy=head_tail / full。"
+                    )
+                    p["loading"] = False
+                    p["phase"] = "done"
+                    _emit_plain_page(stream_sink, k, p)
+            else:
+                await asyncio.gather(
+                    *[
+                        _fetch_pages_write_flowdoc_for_page(
+                            p,
+                            result_key=k,
+                            parent_id=parent,
+                            base_url=base_url,
+                            auth_header=auth_header,
+                            stream_sink=stream_sink,
+                        )
+                        for k, p in pending
+                    ]
+                )
+    elif isinstance(pages, dict):
+        for p in pages.values():
+            if isinstance(p, dict) and p.get("text_full") is not None:
+                p.pop("text_full", None)
+            if isinstance(p, dict):
+                p.pop("pending_flowdoc", None)
+
+    return result
 
 
 async def web_search_handler(

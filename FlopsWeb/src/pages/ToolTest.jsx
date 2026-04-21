@@ -89,7 +89,7 @@ function setStoredCollapsed(collapsed) {
 
 /** 当前支持在页面上测试的工具名（须与 server.py TOOLS_TESTABLE 对齐） */
 const TESTABLE_TOOLS = new Set([
-  'search_engine', 'read_pages', 'fetch_pages_plain_text',
+  'search_engine', 'read_page_subagent', 'read_page_raw',
   'get_current_time', 'get_weather', 'get_lunar_calendar', 'get_moon_phase',
   'local_list_files', 'local_read_file', 'local_write_file', 'local_edit_file', 'local_exec_command', 'local_delete', 'local_powershell_help', 'local_detect_run_summary', 'local_cursor_agent',
   'install_skill_on_executor', 'invoke_skill_on_executor',
@@ -562,7 +562,7 @@ function ToolResultNiceView({ toolName, result }) {
     );
   }
 
-  if (toolName === 'read_pages') {
+  if (toolName === 'read_page_subagent') {
     return (
       <div className="tool-result-nice">
         <ReadPagesNiceResult result={result} />
@@ -570,7 +570,7 @@ function ToolResultNiceView({ toolName, result }) {
     );
   }
 
-  if (toolName === 'fetch_pages_plain_text') {
+  if (toolName === 'read_page_raw') {
     const pages = res?.pages ?? result?.pages;
     if (pages && typeof pages === 'object' && !Array.isArray(pages)) {
       const keys = Object.keys(pages);
@@ -1043,7 +1043,7 @@ export default function ToolTest() {
                 paramsSidebarWidth={paramsSidebarWidth}
                 onParamsResize={handleParamsWidthChange}
               />
-            ) : selected.tool_name === 'read_pages' ? (
+            ) : selected.tool_name === 'read_page_subagent' ? (
               <ReadPagesTestPanel
                 domainPath={selected.domain_path}
                 toolName={selected.tool_name}
@@ -1051,7 +1051,7 @@ export default function ToolTest() {
                 paramsSidebarWidth={paramsSidebarWidth}
                 onParamsResize={handleParamsWidthChange}
               />
-            ) : selected.tool_name === 'fetch_pages_plain_text' ? (
+            ) : selected.tool_name === 'read_page_raw' ? (
               <FetchPagesPlainTestPanel
                 domainPath={selected.domain_path}
                 toolName={selected.tool_name}
@@ -1274,7 +1274,7 @@ function SearchTestPanel({ domainPath, toolName, getAuthHeaders, paramsSidebarWi
 }
 
 function ReadPagesTestPanel({ domainPath, toolName, getAuthHeaders, paramsSidebarWidth, onParamsResize }) {
-  const stored = getStoredParams('read_pages');
+  const stored = getStoredParams('read_page_subagent');
   const [urlsText, setUrlsText] = useState(stored.urlsText ?? '');
   const [goal, setGoal] = useState(stored.goal ?? '');
   const [loading, setLoading] = useState(false);
@@ -1288,7 +1288,7 @@ function ReadPagesTestPanel({ domainPath, toolName, getAuthHeaders, paramsSideba
   useEffect(() => {
     if (saveTimeoutRef.current) clearTimeout(saveTimeoutRef.current);
     saveTimeoutRef.current = setTimeout(() => {
-      setStoredParams('read_pages', { urlsText, goal });
+      setStoredParams('read_page_subagent', { urlsText, goal });
     }, 400);
     return () => {
       if (saveTimeoutRef.current) clearTimeout(saveTimeoutRef.current);
@@ -1336,7 +1336,7 @@ function ReadPagesTestPanel({ domainPath, toolName, getAuthHeaders, paramsSideba
     <div className="tool-test-panel">
       <div className="tool-test-panel-layout">
         <aside className="tool-test-panel-params">
-          <div className="tool-test-params-title">read_pages</div>
+          <div className="tool-test-params-title">read_page_subagent</div>
           <form onSubmit={handleSubmit} className="tool-test-form">
             <label>
               <span>阅读目标（可选，与工具调用顺序一致：先目标再 URL）</span>
@@ -1364,7 +1364,7 @@ function ReadPagesTestPanel({ domainPath, toolName, getAuthHeaders, paramsSideba
         <div className="tool-test-panel-result">
           <ToolTestResultPanel
             domainPath={domainPath}
-            toolName="read_pages"
+            toolName="read_page_subagent"
             result={result}
             error={error}
             requestPayload={lastRequest}
@@ -1378,7 +1378,7 @@ function ReadPagesTestPanel({ domainPath, toolName, getAuthHeaders, paramsSideba
 }
 
 function FetchPagesPlainTestPanel({ domainPath, toolName, getAuthHeaders, paramsSidebarWidth, onParamsResize }) {
-  const stored = getStoredParams('fetch_pages_plain_text');
+  const stored = getStoredParams('read_page_raw');
   const [urlsText, setUrlsText] = useState(stored.urlsText ?? '');
   const [maxTextChars, setMaxTextChars] = useState(
     stored.maxTextChars != null && String(stored.maxTextChars) !== '' ? String(stored.maxTextChars) : '',
@@ -1394,7 +1394,7 @@ function FetchPagesPlainTestPanel({ domainPath, toolName, getAuthHeaders, params
   useEffect(() => {
     if (saveTimeoutRef.current) clearTimeout(saveTimeoutRef.current);
     saveTimeoutRef.current = setTimeout(() => {
-      setStoredParams('fetch_pages_plain_text', { urlsText, maxTextChars });
+      setStoredParams('read_page_raw', { urlsText, maxTextChars });
     }, 400);
     return () => {
       if (saveTimeoutRef.current) clearTimeout(saveTimeoutRef.current);
@@ -1446,7 +1446,7 @@ function FetchPagesPlainTestPanel({ domainPath, toolName, getAuthHeaders, params
     <div className="tool-test-panel">
       <div className="tool-test-panel-layout">
         <aside className="tool-test-panel-params">
-          <div className="tool-test-params-title">fetch_pages_plain_text</div>
+          <div className="tool-test-params-title">read_page_raw</div>
           <form onSubmit={handleSubmit} className="tool-test-form">
             <label>
               <span>max_text_chars（可选，默认约 32000）</span>
@@ -1475,7 +1475,7 @@ function FetchPagesPlainTestPanel({ domainPath, toolName, getAuthHeaders, params
         <div className="tool-test-panel-result">
           <ToolTestResultPanel
             domainPath={domainPath}
-            toolName="fetch_pages_plain_text"
+            toolName="read_page_raw"
             result={result}
             error={error}
             requestPayload={lastRequest}

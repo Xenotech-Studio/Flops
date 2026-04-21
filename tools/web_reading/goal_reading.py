@@ -191,6 +191,38 @@ def _emit_reading_entry(
         logger.debug("read_pages stream_sink emit failed", exc_info=True)
 
 
+def _sanitize_plain_page_for_stream(page: dict[str, Any]) -> dict[str, Any]:
+    """流式下发给前端：绝不带上 text_full。"""
+    out = copy.deepcopy(page)
+    out.pop("text_full", None)
+    return out
+
+
+def _emit_plain_page(
+    stream_sink: Callable[[dict], None] | None,
+    result_key: str,
+    page: dict[str, Any],
+) -> None:
+    """向工具结果注入 pages[result_key]（chunk 字段 pages_by_url）。"""
+    if stream_sink is None:
+        return
+    try:
+        stream_sink({"pages_by_url": {result_key: _sanitize_plain_page_for_stream(page)}})
+    except Exception:
+        logger.debug("fetch_pages_plain_text stream_sink emit failed", exc_info=True)
+
+
+def _plain_row_streaming_placeholder(url: str, title: str, *, phase: str) -> dict[str, Any]:
+    return {
+        "url": url,
+        "title": title or "",
+        "loading": True,
+        "phase": phase,
+        "text_plain": "",
+        "error": "",
+    }
+
+
 def _reading_with_preview(d: dict[str, Any], preview: str | None) -> dict[str, Any]:
     out = copy.deepcopy(d)
     if preview:
@@ -823,7 +855,7 @@ def slim_page_for_reading(html: str, url: str = "") -> dict[str, Any]:
 def strip_residual_html_to_plain_text(text: str) -> str:
     """
     在 slim_page_for_reading 已抽取正文之后，用纯代码去掉可能残留的 HTML 标签，得到可读纯文本。
-    与 read_pages 中交给概括模型的正文同源；此处供 Agent 直接阅读原文场景使用。
+    与 read_page_subagent 中交给概括模型的正文同源；此处供 Agent 直接阅读原文场景使用。
     """
     if not (text or "").strip():
         return ""
@@ -837,13 +869,20 @@ def strip_residual_html_to_plain_text(text: str) -> str:
     return plain
 
 
+# 超长正文：首尾保留的默认字符量（中间丢弃或仅写入 FlowDoc 全文时仍给 Agent 看首尾）。
+# 故意偏小，避免单页「预览」就占满主对话上下文的显著比例；需要更长可传 head_keep_chars / tail_keep_chars。
+_PLAIN_HEAD_TAIL_DEFAULT_HEAD = 3000
+_PLAIN_HEAD_TAIL_DEFAULT_TAIL = 3000
+# oversize_policy=full 时的硬上限，防止单次工具结果过大
+_PLAIN_FULL_ABSOLUTE_MAX_CHARS = 2_000_000
+
+
 def slim_html_to_plain_text_page(
     html: str,
     url: str,
     title_hint: str,
-    max_text_chars: int,
 ) -> dict[str, Any]:
-    """抓取得到的 HTML → 阅读向瘦身 → 去标签纯文本（不调用概括 LLM）。"""
+    """抓取得到的 HTML → 阅读向瘦身 → 去标签纯文本（不截断；不调用概括 LLM）。"""
     slim = slim_page_for_reading(html, url)
     page_title = (slim.get("title") or "").strip() or (title_hint or "").strip()
     main = slim.get("main_text") or ""
@@ -853,22 +892,126 @@ def slim_html_to_plain_text_page(
             "url": url,
             "title": page_title or "(无标题)",
             "error": "瘦身后正文为空或无法抽取",
-            "text_plain": "",
+            "text_full": "",
+            "original_char_count": 0,
             "slimmed_with": slim.get("slimmed_with") or "none",
-            "truncated": False,
+            "loading": False,
+            "phase": "done",
         }
-    truncated = False
-    if len(plain) > max_text_chars:
-        plain = plain[:max_text_chars] + "\n...(已截断)"
-        truncated = True
     return {
         "url": url,
         "title": page_title or "(无标题)",
         "error": "",
-        "text_plain": plain,
+        "text_full": plain,
+        "original_char_count": len(plain),
         "slimmed_with": slim.get("slimmed_with") or "none",
-        "truncated": truncated,
     }
+
+
+def _head_tail_text(s: str, head: int, tail: int) -> tuple[str, int]:
+    """返回 (带省略标记的文本, 中间省略的字符数)。"""
+    n = len(s)
+    if n <= head + tail:
+        return s, 0
+    h = max(0, head)
+    t = max(0, tail)
+    if h + t >= n:
+        return s, 0
+    omitted = n - h - t
+    sep = f"\n\n...[中间已省略 {omitted} 字符]...\n\n"
+    return s[:h] + sep + s[n - t :], omitted
+
+
+def apply_plain_text_delivery_policy(
+    page: dict[str, Any],
+    *,
+    oversize_policy: str,
+    threshold: int,
+    head_keep: int,
+    tail_keep: int,
+    full_abs_max: int,
+) -> dict[str, Any]:
+    """
+    根据 oversize_policy 从 text_full 生成 text_plain，并填充 policy_applied / truncated 等。
+    flowdoc 策略下若原文超过 threshold：text_plain 为首尾摘要，并置 pending_flowdoc=True 保留 text_full 供上层写入 FlowDoc。
+    """
+    if page.get("error"):
+        out = {**page}
+        out.pop("text_full", None)
+        out["text_plain"] = ""
+        out["truncated"] = False
+        out["policy_applied"] = "none"
+        out["original_char_count"] = page.get("original_char_count", 0)
+        out["loading"] = False
+        out["phase"] = "done"
+        return out
+
+    text_full = page.get("text_full") or ""
+    orig = len(text_full)
+    pol = (oversize_policy or "flowdoc").strip().lower()
+    thr = max(1, int(threshold))
+    hk = max(1000, min(int(head_keep), 200_000))
+    tk = max(1000, min(int(tail_keep), 200_000))
+    fam = max(10_000, min(int(full_abs_max), _PLAIN_FULL_ABSOLUTE_MAX_CHARS))
+
+    out: dict[str, Any] = {**page}
+    out["original_char_count"] = orig
+    out["oversize_threshold_chars"] = thr
+    out["pending_flowdoc"] = False
+
+    if pol == "full":
+        if orig <= fam:
+            out["text_plain"] = text_full
+            out["truncated"] = False
+            out["policy_applied"] = "full"
+            out["omitted_middle_chars"] = 0
+        else:
+            out["text_plain"] = text_full[:fam] + f"\n\n...[已达单次返回硬上限 {fam} 字符，尾部已截断]..."
+            out["truncated"] = True
+            out["policy_applied"] = "full_hard_cap"
+            out["omitted_middle_chars"] = max(0, orig - fam)
+        out.pop("text_full", None)
+        out["loading"] = False
+        out["phase"] = "done"
+        return out
+
+    if pol == "flowdoc":
+        if orig <= thr:
+            out["text_plain"] = text_full
+            out["truncated"] = False
+            out["policy_applied"] = "flowdoc_not_needed"
+            out["omitted_middle_chars"] = 0
+            out.pop("text_full", None)
+            out["loading"] = False
+            out["phase"] = "done"
+            return out
+        head_tail, omitted = _head_tail_text(text_full, hk, tk)
+        out["text_plain"] = head_tail
+        out["truncated"] = True
+        out["policy_applied"] = "flowdoc"
+        out["omitted_middle_chars"] = omitted
+        out["pending_flowdoc"] = True
+        out["loading"] = True
+        out["phase"] = "flowdoc_writing"
+        # text_full 保留给上层写入 FlowDoc
+        return out
+
+    # head_tail（默认）
+    if orig <= thr:
+        out["text_plain"] = text_full
+        out["truncated"] = False
+        out["policy_applied"] = "head_tail_not_needed"
+        out["omitted_middle_chars"] = 0
+    else:
+        head_tail, omitted = _head_tail_text(text_full, hk, tk)
+        out["text_plain"] = head_tail
+        out["truncated"] = True
+        out["policy_applied"] = "head_tail"
+        out["omitted_middle_chars"] = omitted
+    out.pop("text_full", None)
+    out["loading"] = False
+    out["phase"] = "done"
+    return out
 
 
 def _plain_row_failed(url: str, title: str, err: str) -> dict[str, Any]:
@@ -879,6 +1022,8 @@ def _plain_row_failed(url: str, title: str, err: str) -> dict[str, Any]:
         "text_plain": "",
         "slimmed_with": "none",
         "truncated": False,
+        "loading": False,
+        "phase": "done",
     }
 
 
@@ -891,6 +1036,8 @@ def _plain_row_placeholder(it: dict[str, Any]) -> dict[str, Any]:
         "text_plain": "",
         "slimmed_with": "none",
         "truncated": False,
+        "loading": False,
+        "phase": "skipped",
     }
 
 
@@ -912,7 +1059,12 @@ async def _plain_pages_browser_per_tab(
     valid: list[tuple[str, str, str]],
     *,
     headless: bool,
-    max_text_chars: int,
+    oversize_policy: str,
+    threshold: int,
+    head_keep: int,
+    tail_keep: int,
+    full_abs_max: int,
+    stream_sink: Callable[[dict], None] | None = None,
 ) -> list[tuple[str, dict[str, Any]]]:
     """与 _read_pages_browser_per_tab 同浏览器并行模型，仅产出纯文本页结果。"""
     try:
@@ -921,6 +1073,8 @@ async def _plain_pages_browser_per_tab(
         pairs: list[tuple[str, dict[str, Any]]] = []
         for rk, url, title in valid:
             d = _plain_row_failed(url, title, "未安装 playwright")
+            if stream_sink:
+                _emit_plain_page(stream_sink, rk, d)
             pairs.append((rk, d))
         return pairs
     if not valid:
@@ -942,11 +1096,34 @@ async def _plain_pages_browser_per_tab(
 
             async def tab_pipeline(slot: int) -> tuple[str, dict[str, Any]]:
                 result_key, url, title = valid[slot][0], valid[slot][1], valid[slot][2]
+                if stream_sink:
+                    _emit_plain_page(
+                        stream_sink,
+                        result_key,
+                        _plain_row_streaming_placeholder(url, title, phase="opening"),
+                    )
                 page = pages[slot]
                 html, err = await _playwright_tab_get_html_after_load(page, url)
                 if err or html is None:
-                    return (result_key, _plain_row_failed(url, title, err or "抓取失败"))
-                merged = slim_html_to_plain_text_page(html, url, title, max_text_chars)
+                    failed = _plain_row_failed(url, title, err or "抓取失败")
+                    _emit_plain_page(stream_sink, result_key, failed)
+                    return (result_key, failed)
+                if stream_sink:
+                    _emit_plain_page(
+                        stream_sink,
+                        result_key,
+                        _plain_row_streaming_placeholder(url, title, phase="extracting"),
+                    )
+                merged = slim_html_to_plain_text_page(html, url, title)
+                merged = apply_plain_text_delivery_policy(
+                    merged,
+                    oversize_policy=oversize_policy,
+                    threshold=threshold,
+                    head_keep=head_keep,
+                    tail_keep=tail_keep,
+                    full_abs_max=full_abs_max,
+                )
+                _emit_plain_page(stream_sink, result_key, merged)
                 return (result_key, merged)
 
             results = await asyncio.gather(
@@ -958,6 +1135,7 @@ async def _plain_pages_browser_per_tab(
                 result_key, url, title = valid[i][0], valid[i][1], valid[i][2]
                 if isinstance(r, BaseException):
                     err_d = _plain_row_failed(url, title, str(r))
+                    _emit_plain_page(stream_sink, result_key, err_d)
                     out_pairs.append((result_key, err_d))
                 else:
                     out_pairs.append(r)
@@ -973,22 +1151,56 @@ async def fetch_pages_plain_text_parallel(
     use_browser: bool = True,
     headless: bool = True,
     max_text_chars: int = _READER_MAX_TEXT_CHARS,
+    oversize_policy: str = "flowdoc",
+    head_keep_chars: int = _PLAIN_HEAD_TAIL_DEFAULT_HEAD,
+    tail_keep_chars: int = _PLAIN_HEAD_TAIL_DEFAULT_TAIL,
+    max_full_chars: int = _PLAIN_FULL_ABSOLUTE_MAX_CHARS,
+    stream_sink: Callable[[dict], None] | None = None,
 ) -> dict[str, Any]:
     """
-    并行抓取多 URL：与 read_pages 相同的抓取与 slim_page_for_reading 瘦身，但不调用概括 LLM；
+    并行抓取多 URL：与 read_page_subagent 相同的抓取与 slim_page_for_reading 瘦身，但不调用概括 LLM；
     对瘦身后正文再 strip_residual_html_to_plain_text，供 Agent 直接阅读。
 
-    返回 { success, pages }，pages 的键与 read_pages 的 readings 一致（URL / __no_url__:i / 重复 URL 的 url::__i）。
+    oversize_policy 默认 flowdoc：超长时首尾进上下文、全文待写入 FlowDoc（由 handler 完成）；可选 head_tail（超长仅首尾）| full（尽量全文）。
+
+    返回 { success, pages }，pages 的键与 read_page_subagent 的 readings 一致（URL / __no_url__:i / 重复 URL 的 url::__i）。
     """
     if not isinstance(items, list):
         return {"success": False, "error": "items 不能为空，且需为列表"}
     if not items:
         return {"success": False, "error": "items 不能为空，且需为列表"}
+    pol = (oversize_policy or "flowdoc").strip().lower()
+    if pol not in ("head_tail", "flowdoc", "full"):
+        return {"success": False, "error": f"无效的 oversize_policy: {oversize_policy}，须为 head_tail、flowdoc 或 full"}
+    thr = max(1000, int(max_text_chars))
+    hk = max(1000, min(int(head_keep_chars), 200_000))
+    tk = max(1000, min(int(tail_keep_chars), 200_000))
+    fam = max(10_000, min(int(max_full_chars), _PLAIN_FULL_ABSOLUTE_MAX_CHARS))
+
     keys = _reading_keys_for_items(items)
     indexed = [(i, (it.get("url") or "").strip(), it.get("title", "")) for i, it in enumerate(items)]
     valid = [(keys[i], url, title) for i, url, title in indexed if url]
 
     out: dict[str, Any] = {keys[i]: _plain_row_placeholder(items[i]) for i in range(len(items))}
+
+    if stream_sink is not None:
+        try:
+            init_pages: dict[str, Any] = {}
+            for i, k in enumerate(keys):
+                row = out[k]
+                if row.get("error") == "无 URL":
+                    init_pages[k] = copy.deepcopy(row)
+                else:
+                    it = items[i]
+                    u = (it.get("url") or "").strip()
+                    init_pages[k] = _plain_row_streaming_placeholder(
+                        u,
+                        str(it.get("title") or ""),
+                        phase=("pending_launch" if use_browser else "pending_fetch"),
+                    )
+            stream_sink({"set": {"success": True}, "pages_by_url": init_pages})
+        except Exception:
+            logger.debug("fetch_pages_plain_text initial stream_sink failed", exc_info=True)
 
     if not valid:
         return {"success": True, "pages": out}
@@ -997,7 +1209,12 @@ async def fetch_pages_plain_text_parallel(
         pairs = await _plain_pages_browser_per_tab(
             valid,
             headless=headless,
-            max_text_chars=max_text_chars,
+            oversize_policy=pol,
+            threshold=thr,
+            head_keep=hk,
+            tail_keep=tk,
+            full_abs_max=fam,
+            stream_sink=stream_sink,
         )
         for result_key, merged in pairs:
             out[result_key] = merged
@@ -1005,11 +1222,34 @@ async def fetch_pages_plain_text_parallel(
 
     async def _http_plain_one(slot: int) -> tuple[str, dict[str, Any]]:
         result_key, url, title = valid[slot][0], valid[slot][1], valid[slot][2]
+        if stream_sink:
+            _emit_plain_page(
+                stream_sink,
+                result_key,
+                _plain_row_streaming_placeholder(url, title, phase="opening"),
+            )
         raw = await asyncio.to_thread(_fetch_page, url)
         html, err = raw if isinstance(raw, tuple) else ("", str(raw))
         if err:
-            return (result_key, _plain_row_failed(url, title, err))
-        merged = slim_html_to_plain_text_page(html, url, title, max_text_chars)
+            failed = _plain_row_failed(url, title, err)
+            _emit_plain_page(stream_sink, result_key, failed)
+            return (result_key, failed)
+        if stream_sink:
+            _emit_plain_page(
+                stream_sink,
+                result_key,
+                _plain_row_streaming_placeholder(url, title, phase="extracting"),
+            )
+        merged = slim_html_to_plain_text_page(html, url, title)
+        merged = apply_plain_text_delivery_policy(
+            merged,
+            oversize_policy=pol,
+            threshold=thr,
+            head_keep=hk,
+            tail_keep=tk,
+            full_abs_max=fam,
+        )
+        _emit_plain_page(stream_sink, result_key, merged)
         return (result_key, merged)
 
     http_results = await asyncio.gather(
@@ -1019,7 +1259,9 @@ async def fetch_pages_plain_text_parallel(
     for i, r in enumerate(http_results):
         result_key, url, title = valid[i][0], valid[i][1], valid[i][2]
         if isinstance(r, BaseException):
-            out[result_key] = _plain_row_failed(url, title, str(r))
+            err_d = _plain_row_failed(url, title, str(r))
+            _emit_plain_page(stream_sink, result_key, err_d)
+            out[result_key] = err_d
         else:
             out[r[0]] = r[1]
     return {"success": True, "pages": out}

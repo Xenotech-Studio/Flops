@@ -2,7 +2,7 @@
 ClawHub 技能目录页（SPA）抓取：当 /api/v1/skills 返回空列表时，用 Playwright 打开
 https://clawhub.ai/skills?sort=… 等待前端渲染后再从 DOM 抽取 slug。
 
-与 tools/web_reading/goal_reading.py 中 read_pages 的浏览器模式一致：async_playwright、
+与 tools/web_reading/goal_reading.py 中 read_page_subagent（原 read_pages）的浏览器模式一致：async_playwright、
 get_playwright_proxy、chromium.launch、相同 User-Agent。
 """
 from __future__ import annotations
