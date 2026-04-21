@@ -128,6 +128,7 @@ from tools.flowdoc.paper_tools import (
 )
 from tools.flowdoc.tools import (
     TOOL_CREATE_DOC_FROM_MD,
+    TOOL_CREATE_FOLDER,
     TOOL_DELETE_DOC,
     TOOL_EDIT_DOC_AS_MD,
     TOOL_GET_DOC_TREE,
@@ -138,6 +139,7 @@ from tools.flowdoc.tools import (
     _pair_old_new_from_payload,
     _parse_replace_all_flag,
     create_doc_from_md_handler,
+    create_folder_handler,
     delete_doc_handler,
     edit_doc_as_md_handler,
     get_doc_tree_handler,
@@ -790,6 +792,7 @@ def init_tool_registry():
     # FlowDoc 文档工具包
     register_tool("/tools/flowdoc", "get_doc_tree", TOOL_GET_DOC_TREE, get_doc_tree_handler)
     register_tool("/tools/flowdoc", "create_doc_from_md", TOOL_CREATE_DOC_FROM_MD, create_doc_from_md_handler)
+    register_tool("/tools/flowdoc", "create_folder", TOOL_CREATE_FOLDER, create_folder_handler)
     register_tool("/tools/flowdoc", "delete_doc", TOOL_DELETE_DOC, delete_doc_handler)
     register_tool("/tools/flowdoc", "move_doc", TOOL_MOVE_DOC, move_doc_handler)
     register_tool("/tools/flowdoc", "read_doc", TOOL_READ_DOC, read_doc_handler)
@@ -2047,6 +2050,32 @@ async def execute_tool(
                         parent_id=parent_id,
                         title=title,
                         initial_content_from_md=init_md,
+                        base_url=base_url,
+                        auth_header=auth_header,
+                    )
+            elif function_name == "create_folder":
+                base_url, auth_header = _get_flowdoc_config(
+                    user_id, conversation_id, flops_authorization=flops_authorization
+                )
+                if not base_url:
+                    result = {"success": False, "error": "未配置 FLOWDOC_API_BASE_URL，无法创建文件夹"}
+                elif not auth_header:
+                    result = {"success": False, "error": "未配置 FlowDoc 认证"}
+                else:
+                    args = arguments if isinstance(arguments, dict) else {}
+                    folder_name = args.get("name")
+                    if folder_name is None:
+                        folder_name = ""
+                    elif not isinstance(folder_name, str):
+                        folder_name = str(folder_name)
+                    parent_for_folder = args.get("parent_id")
+                    if parent_for_folder is None:
+                        parent_for_folder = ""
+                    elif not isinstance(parent_for_folder, str):
+                        parent_for_folder = str(parent_for_folder)
+                    result = await handler(
+                        name=folder_name,
+                        parent_id=parent_for_folder,
                         base_url=base_url,
                         auth_header=auth_header,
                     )
@@ -3463,6 +3492,7 @@ async def test_tool(
     if tool_name in (
         "get_doc_tree",
         "create_doc_from_md",
+        "create_folder",
         "delete_doc",
         "move_doc",
         "read_doc",

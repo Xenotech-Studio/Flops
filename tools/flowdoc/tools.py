@@ -9,7 +9,7 @@ from collections import defaultdict
 from datetime import datetime, timezone
 from typing import Dict, List, Optional, Set, Tuple
 
-from tools.flowdoc.client import create_document, delete_item, get_tree, move_item
+from tools.flowdoc.client import create_document, create_tree_item, delete_item, get_tree, move_item
 from tools.flowdoc.crawler import crawl_export_doc, crawl_import_to_doc
 from tools.utils import truncate_tool_output
 
@@ -241,6 +241,31 @@ TOOL_CREATE_DOC_FROM_MD = {
     },
 }
 
+TOOL_CREATE_FOLDER = {
+    "type": "function",
+    "function": {
+        "name": "create_folder",
+        "description": (
+            "在 FlowDoc 文档树中**新建一个空文件夹**（folder）。"
+            "新建文档时把 **`create_doc_from_md` 的 `parent_id`** 设为该文件夹的 id，即可建在文件夹内。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "description": "文件夹名称（树中显示）。",
+                },
+                "parent_id": {
+                    "type": "string",
+                    "description": "父节点 id（某文件夹或用户根文件夹）；**省略或空字符串**则在用户**根**下创建。",
+                },
+            },
+            "required": ["name"],
+        },
+    },
+}
+
 TOOL_DELETE_DOC = {
     "type": "function",
     "function": {
@@ -447,7 +472,7 @@ async def get_doc_tree_handler(
         "meta": meta,
         "message": (
             f"共 {meta['node_count']} 个节点，{meta['root_count']} 个根；"
-            "括号内为完整节点 id（可直接用于 read_doc、create_doc_from_md、write_doc_as_md、edit_doc_as_md、patch_doc_as_md、delete_doc、move_doc、parent_id）。"
+            "括号内为完整节点 id（可直接用于 read_doc、create_doc_from_md、create_folder、write_doc_as_md、edit_doc_as_md、patch_doc_as_md、delete_doc、move_doc、parent_id）。"
         ),
     }
     return truncate_tool_output(result)
@@ -492,6 +517,36 @@ async def create_doc_from_md_handler(
         if k in imp:
             out[k] = imp[k]
     return truncate_tool_output(out)
+
+
+async def create_folder_handler(
+    name: str,
+    parent_id: Optional[str] = None,
+    *,
+    base_url: str,
+    auth_header: str,
+) -> dict:
+    """在文档树下新建空文件夹。"""
+    pid_raw = "" if parent_id is None else str(parent_id).strip()
+    pid = pid_raw or None
+    nm = (name or "").strip() or "未命名"
+    item = await create_tree_item(
+        base_url,
+        auth_header,
+        name=nm,
+        item_type="folder",
+        parent_id=pid,
+    )
+    fid = item.get("id")
+    if not fid:
+        return {"success": False, "error": "FlowDoc 未返回文件夹 ID"}
+    return truncate_tool_output(
+        {
+            "success": True,
+            "folder_id": fid,
+            "message": f"已创建文件夹「{nm}」；folder_id={fid}，可作为 create_doc_from_md 等的 parent_id。",
+        }
+    )
 
 
 async def delete_doc_handler(
