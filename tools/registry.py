@@ -6,7 +6,7 @@
 /tools/planning - Planning 工具包（计划与任务）
 /tools/general - 通用工具包（时间等）
 /tools/astro - 天文工具包（月相等）
-/tools/web_search - Web search 工具包（search_engine 得链接列表，read_pages 取页面正文）
+/tools/web_search - Web search 工具包（search_engine 得链接；read_page_subagent 概括；read_page_raw 瘦身后原文）
 /tools/on_executor/basic - 执行端基础工具包（列目录、读文件、执行命令、探测运行方式）
 /tools/on_executor/coding - 执行端编程工具包（Cursor Agent）
 /tools/skills - Skills 工具包（install_skill_on_executor 安装；invoke_skill_on_executor 激活；list_workspace_skills_on_executor 查询某执行端已记录技能列表）
@@ -15,7 +15,7 @@ from typing import List
 
 # 工具包元信息（用于给 Agent 展示目录结构）
 # 注意：此处的 description 会出现在「全部可用工具包」块中，模型在打开包之前就能看到。
-# 只写能力/用途说明，不要写具体工具名（如 search_engine、read_pages），避免模型在未打开包时就尝试调用。
+# 只写能力/用途说明，不要写具体工具名（如 search_engine、read_page_subagent），避免模型在未打开包时就尝试调用。
 DOMAIN_INFO = {
     "/tools": {
         "name": "工具导航",
@@ -82,13 +82,13 @@ PACKAGE_SYSTEM_PROMPTS = {
     "/tools/general": "",
     "/tools/astro": "",
     "/tools/web_search": """## Web search 工具包（已打开）
-- search_engine：支持并行多查询——queries 为数组，可一次传多条搜索句（如 [\"角度1\", \"角度2\"]），并行执行后合并去重。多条 query 时必须同时传 top_n（正整数）和 search_goal，否则工具会报错。单条 query 时 top_n、search_goal 可选。仅产出链接列表，不获取页面正文；要确定实情须对选中链接用 read_pages。
+- search_engine：支持并行多查询——queries 为数组，可一次传多条搜索句（如 [\"角度1\", \"角度2\"]），并行执行后合并去重。多条 query 时必须同时传 top_n（正整数）和 search_goal，否则工具会报错。单条 query 时 top_n、search_goal 可选。仅产出链接列表，不获取页面正文；要确定实情须对选中链接再调 **read_page_subagent**（概括）与/或 **read_page_raw**（原文）。
 - 搜索引擎：参数名必须为 **search_mode**（不要用 search_engine）；选 Google 时值必须为 **google_serp_api**（不要写 google）。(1) tencent-api 默认；(2) google_serp_api 为 Google，质量最佳，需 SERPAPI_API_KEY；(3) bing_serp_api / ddg_serp_api 为备选。
 - **按话题选择搜索引擎**：与开发、技术、学术、关键实时信息相关的话题，用 search_mode=google_serp_api；其他日常、非紧要话题用默认 tencent-api。若先用 tencent-api 搜到结果很少或明显不相关，应再试一次 search_mode=google_serp_api。
-- read_pages：**生成调用参数时先写 goal（阅读目标），再写 items（URL 列表）**，与工具 schema 字段顺序一致。返回 readings 以 URL 为键（见工具说明）。每页 .links 可再作为 items 延伸阅读。
-- **read_pages 失败 ≠ 页面虚假**：抓取可能因反爬、人机验证、登录墙、地域/网络限制、超时、动态渲染或正文抽取失败等**工具侧原因**而返回 error 或无法得到有效正文。此时**不得**据此推断该链接是假新闻、杜撰或搜索结果不可信。search_engine 能返回的链接通常表示该页可被索引、**真实存在**，只是当前环境下本服务未必能读到正文；应向用户说明「未能抓取到正文、无法在此核实细节」，可保留「搜索显示该主题存在公开来源」等表述，避免把技术失败误判为内容不实。
-- 当用户问外部事实、产品能力、当前信息等时，先 search_engine 得链接（多角度时传多条 queries），再对选中链接用 read_pages 取正文；**能成功读到时**，事实性结论须基于 read_pages 的产出并注明来源，不得仅凭搜索结果中的 title/desc 作答。若 read_pages 失败，勿编造正文；说明无法读取并区分「未验证」与「已证伪」。
-- 永远不可以只调用 search_engine 就结束；搜到链接后必须做后续操作（如用 read_pages 读选中页），再基于阅读结果回答。""",
+- read_page_subagent：**生成调用参数时先写 goal（阅读目标），再写 items（URL 列表）**，与工具 schema 字段顺序一致。返回 readings 以 URL 为键（见工具说明）。每页 .links 可再作为 items 延伸阅读。要原文用 read_page_raw。
+- **读页工具失败 ≠ 页面虚假**（read_page_subagent / read_page_raw 均适用）：抓取可能因反爬、人机验证、登录墙、地域/网络限制、超时、动态渲染或正文抽取失败等**工具侧原因**而返回 error 或无法得到有效正文。此时**不得**据此推断该链接是假新闻、杜撰或搜索结果不可信。search_engine 能返回的链接通常表示该页可被索引、**真实存在**，只是当前环境下本服务未必能读到正文；应向用户说明「未能抓取到正文、无法在此核实细节」，可保留「搜索显示该主题存在公开来源」等表述，避免把技术失败误判为内容不实。
+- 当用户问外部事实、产品能力、当前信息等时，先 search_engine 得链接（多角度时传多条 queries），再对选中链接用 read_page_subagent 与/或 read_page_raw；**能成功读到时**，事实性结论须基于工具产出并注明来源，不得仅凭搜索结果中的 title/desc 作答。若读页失败，勿编造正文；说明无法读取并区分「未验证」与「已证伪」。
+- 永远不可以只调用 search_engine 就结束；搜到链接后必须做后续操作，再基于阅读结果回答。""",
     "/tools/flowdoc": """
 ## FlowDoc 文档工具包（已打开）
 **树**：`get_doc_tree` 返回树状文本（非整棵 JSON），含类型、名称、**完整节点 id**（约 12 位 hex）、更新时间等；id 用于 read / write / edit / patch / delete / move / `create_folder` 的 parent_id。

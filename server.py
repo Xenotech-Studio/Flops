@@ -73,8 +73,8 @@ from tools.flowtask.tools import (
     show_task_tree_in_project_handler,
 )
 from tools.search_engine import (
-    fetch_pages_plain_text_handler,
-    goal_reading_handler,
+    read_page_raw_handler,
+    read_page_subagent_handler,
     multi_web_search_handler,
 )
 from tools.auxiliary_litellm import (
@@ -733,7 +733,7 @@ def init_tool_registry():
             "type": "function",
             "function": {
                 "name": "search_engine",
-                "description": "使用搜索引擎获取与查询相关的一系列链接。支持并行多查询：queries 为数组，可传多条搜索句（如 [\"A\", \"B\", \"C\"]），一次调用并行执行后合并去重。多条 query 时必须提供 top_n（正整数）和 search_goal；单条 query 时可选。仅产出链接列表，不获取页面正文；须对结果做后续操作（如 read_pages），结果中的 title、desc 不能作为事实依据。选择搜索引擎时：参数名必须为 search_mode（不要用 search_engine）；选 Google 时值必须为 google_serp_api（不要写 google）。不传 search_mode 时默认 tencent-api。",
+                "description": "使用搜索引擎获取与查询相关的一系列链接。支持并行多查询：queries 为数组，可传多条搜索句（如 [\"A\", \"B\", \"C\"]），一次调用并行执行后合并去重。多条 query 时必须提供 top_n（正整数）和 search_goal；单条 query 时可选。仅产出链接列表，不获取页面正文；须再调用读页工具：read_page_subagent（有目标概括、产出摘要要点）与 read_page_raw（瘦身后原文）为不同工具，按任务选择或混用；结果中的 title、desc 不能作为事实依据。选择搜索引擎时：参数名必须为 search_mode（不要用 search_engine）；选 Google 时值必须为 google_serp_api（不要写 google）。不传 search_mode 时默认 tencent-api。",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -758,15 +758,15 @@ def init_tool_registry():
         multi_web_search_handler,
     )
 
-    # 读页面：对指定 URL 抓取并理解，与 search_engine 同包；goal 可选
+    # 有目标概括读页：对指定 URL 抓取后经概括模型消化（非返回全文），与 search_engine 同包；goal 可选
     register_tool(
         "/tools/web_search",
-        "read_pages",
+        "read_page_subagent",
         {
             "type": "function",
             "function": {
-                "name": "read_pages",
-                "description": "读取网页内容：对每个 URL 抓取并概括。**输出参数 JSON 时请按字段顺序：先 goal（阅读目标），再 items（URL 列表）**，便于流式展示。与 search_engine 区别：本工具取回页面正文。goal 说明要重点查找什么；不传则概括该页要点。返回 readings 为对象：键为 URL（同一批重复 URL 时为 url::__下标），值为该页结果；无 URL 的项键为 __no_url__:下标。每页含 .links（与目标相关的 [{title, url, desc}]），可继续作为 items 调用 read_pages。若某条含 error 或无法得到有效正文，常见原因为反爬、验证墙、超时等工具侧限制，**不代表该 URL 虚假**；搜索引擎已返回的链接通常仍表示页面存在，勿将抓取失败当作「假新闻」依据。",
+                "name": "read_page_subagent",
+                "description": "有目标阅读（概括 / 侧路子 Agent）：对每个 URL 抓取后由**概括模型**生成结构化摘要、与 goal 相关的要点等；**不是**返回页面全文原文。需要瘦身后**原文**、长段引用或措辞核对请用 **read_page_raw**。**输出参数 JSON 时请按字段顺序：先 goal（阅读目标），再 items（URL 列表）**，便于流式展示。与 search_engine 区别：本工具会抓取并**消化**正文后产出二手摘要。goal 说明要重点查找什么；不传则概括该页要点。返回 readings 为对象：键为 URL（同一批重复 URL 时为 url::__下标），值为该页结果；无 URL 的项键为 __no_url__:下标。每页含 .links（与目标相关的 [{title, url, desc}]），可继续作为 items 调用 read_page_subagent。若某条含 error 或无法得到有效正文，常见原因为反爬、验证墙、超时等工具侧限制，**不代表该 URL 虚假**；搜索引擎已返回的链接通常仍表示页面存在，勿将抓取失败当作「假新闻」依据。",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -790,17 +790,17 @@ def init_tool_registry():
                 },
             },
         },
-        goal_reading_handler,
+        read_page_subagent_handler,
     )
 
     register_tool(
         "/tools/web_search",
-        "fetch_pages_plain_text",
+        "read_page_raw",
         {
             "type": "function",
             "function": {
-                "name": "fetch_pages_plain_text",
-                "description": "批量并行抓取网页「原文」纯文本：与 read_pages 使用相同的无头浏览器/HTTP 抓取与阅读向瘦身（slim），但不调用概括模型；瘦身后再用纯代码去掉残留 HTML 标签得到 text_plain，供 Agent 需要逐字阅读原文、核对事实或引用时使用。返回 pages 对象：键与 read_pages 的 readings 相同；每页含 text_plain、title、error、slimmed_with、truncated。若只需快速了解大意请用 read_pages。",
+                "name": "read_page_raw",
+                "description": "批量并行抓取网页「原文」纯文本：与 read_page_subagent 使用相同的无头浏览器/HTTP 抓取与阅读向瘦身（slim），但不调用概括模型；瘦身后再用纯代码去掉残留 HTML 标签。返回 pages：每页含 original_char_count（瘦身后正文字符数）、text_plain（按 oversize_policy 处理后的可见正文）、truncated、policy_applied 等。超长策略 oversize_policy 默认 flowdoc：超长时上下文内仅首尾摘要，完整原文写入 FlowDoc（返回 flowdoc_doc_id，可用 read_doc 慢慢读；用后请 delete_doc 或整理）；head_tail=仅保留开头+结尾、不写 FlowDoc；full=不截断直至单次硬上限。若只需快速了解大意请用 read_page_subagent。",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -813,18 +813,40 @@ def init_tool_registry():
                                     "title": {"type": "string", "description": "可选，标题"},
                                 },
                             },
-                            "description": "待抓取 URL 列表，每项含 url（必填）、可选 title；单页时 items: [{\"url\": \"https://...\"}]。",
+                            "description": "待抓取 URL 列表（多 URL 同一调用内并行）；每项含 url（必填）、可选 title。",
+                        },
+                        "oversize_policy": {
+                            "type": "string",
+                            "enum": ["head_tail", "flowdoc", "full"],
+                            "default": "flowdoc",
+                            "description": "瘦身后正文超过 max_text_chars 阈值时的处理方式；默认 flowdoc（上下文内首尾摘要 + 全文写入 FlowDoc 供 read_doc 慢读）。head_tail：仅保留开头 head_keep_chars + 结尾 tail_keep_chars（中间省略），不写 FlowDoc；flowdoc：同上展示首尾，全文写入 FlowDoc（需已配置文档服务；返回 doc_id）；full：尽量不截断，直至 max_full_chars 硬上限。未超阈值时一般直接返回全文于 text_plain。",
                         },
                         "max_text_chars": {
                             "type": "integer",
-                            "description": "每页 text_plain 最大字符数，超出则截断并标记 truncated；默认约 32000，上限 500000。",
+                            "description": "判定「超长」的阈值（字符数）：超过才对 head_tail/flowdoc 做首尾折叠或对 flowdoc 写入全文。默认约 32000，上限 500000。",
+                        },
+                        "head_keep_chars": {
+                            "type": "integer",
+                            "description": "oversize_policy 为 head_tail 或 flowdoc 且超长时，保留开头的字符数（默认约 3000，避免预览占用过多上下文）。",
+                        },
+                        "tail_keep_chars": {
+                            "type": "integer",
+                            "description": "同上，保留结尾的字符数（默认约 3000）。",
+                        },
+                        "max_full_chars": {
+                            "type": "integer",
+                            "description": "oversize_policy=full 时单次返回的硬上限（默认约 200 万，上限同）。",
+                        },
+                        "flowdoc_parent_id": {
+                            "type": "string",
+                            "description": "oversize_policy=flowdoc 且需新建文档时，文档父节点 id（空字符串表示根下，与 create_doc_from_md 一致）。",
                         },
                     },
                     "required": ["items"],
                 },
             },
         },
-        fetch_pages_plain_text_handler,
+        read_page_raw_handler,
     )
 
     # FlowDoc 文档工具包
@@ -1161,6 +1183,8 @@ def _sse_tool_result_chunk_payload(index: int, delta: dict) -> dict:
         payload["patches"] = delta["patches"]
     if isinstance(delta.get("readings_by_url"), dict):
         payload["readings_by_url"] = delta["readings_by_url"]
+    if isinstance(delta.get("pages_by_url"), dict):
+        payload["pages_by_url"] = delta["pages_by_url"]
     return payload
 
 
@@ -1429,6 +1453,12 @@ async def execute_tool(
     """
     function_name = tool_call.function.name
     arguments = json.loads(tool_call.function.arguments) if isinstance(tool_call.function.arguments, str) else tool_call.function.arguments
+
+    # 向后兼容旧工具名（历史会话 / 旧 prompt）
+    if function_name == "read_pages":
+        function_name = "read_page_subagent"
+    elif function_name == "fetch_pages_plain_text":
+        function_name = "read_page_raw"
 
     logger.info(f"执行工具: {function_name}, 参数: {arguments}, tool_domains: {tool_domains}")
 
@@ -2026,7 +2056,7 @@ async def execute_tool(
                     full_task_ids=full_task_ids,
                     include_task_fields=include_task_fields,
                 )
-            elif function_name in ("search_engine", "read_pages"):
+            elif function_name in ("search_engine", "read_page_subagent"):
                 # 读页/搜索筛选用「与主模型同供应商」的小快模型 + 对应 Key（勿用主模型 ID + OpenRouter Key）
                 _b = auxiliary_task_litellm_bundle(get_user_selected_model(user_id) or "", "web_read")
                 if isinstance(arguments, dict):
@@ -2035,7 +2065,7 @@ async def execute_tool(
                         q = args.pop("query", None)
                         if q is not None:
                             args["queries"] = [q] if isinstance(q, str) else (q if isinstance(q, list) else [str(q)])
-                    if function_name == "read_pages" and "items" not in args and "url" in args:
+                    if function_name == "read_page_subagent" and "items" not in args and "url" in args:
                         u = args.pop("url", None)
                         t = args.pop("title", None)
                         if u is not None:
@@ -2047,12 +2077,12 @@ async def execute_tool(
                         "litellm_api_base": _b.api_base,
                         "summarizer_model_id": _b.logical_model_id,
                     }
-                    if function_name == "read_pages" and stream_sink is not None:
+                    if function_name == "read_page_subagent" and stream_sink is not None:
                         _read_kw["stream_sink"] = stream_sink
                     result = await handler(**_read_kw)
                 else:
                     result = await handler(arguments)
-            elif function_name == "fetch_pages_plain_text":
+            elif function_name == "read_page_raw":
                 if isinstance(arguments, dict):
                     args = dict(arguments)
                     if "items" not in args and "url" in args:
@@ -2066,6 +2096,20 @@ async def execute_tool(
                             args["max_text_chars"] = int(mtc)
                         except (TypeError, ValueError):
                             args.pop("max_text_chars", None)
+                    for _k in ("head_keep_chars", "tail_keep_chars", "max_full_chars"):
+                        _v = args.get(_k)
+                        if _v is not None:
+                            try:
+                                args[_k] = int(_v)
+                            except (TypeError, ValueError):
+                                args.pop(_k, None)
+                    _fb, _auth = _get_flowdoc_config(
+                        user_id, conversation_id, flops_authorization=flops_authorization
+                    )
+                    args["_flowdoc_base_url"] = _fb
+                    args["_flowdoc_auth_header"] = _auth
+                    if stream_sink is not None:
+                        args["stream_sink"] = stream_sink
                     result = await handler(**args)
                 else:
                     result = await handler(arguments)
@@ -3396,7 +3440,7 @@ async def get_tools_catalog(user_id: str = Depends(get_current_user_id)):
 
 # 支持在「工具测试」页直接调用的工具（其余显示「暂不支持测试」）
 TOOLS_TESTABLE = frozenset({
-    "search_engine", "read_pages", "fetch_pages_plain_text",
+    "search_engine", "read_page_subagent", "read_page_raw",
     "get_current_time", "get_weather", "get_lunar_calendar", "get_moon_phase",
     "typer_test", "progress_test", "generate_article_test",
     "local_list_files", "local_read_file", "local_write_file", "local_edit_file", "local_exec_command", "local_detect_run_summary", "install_skill_on_executor", "invoke_skill_on_executor", "list_workspace_skills_on_executor", "local_cursor_agent", "local_cursor_agent_list_sessions",
@@ -3428,6 +3472,10 @@ async def test_tool(
     """
     domain_path = (body.get("domain_path") or "").strip()
     tool_name = (body.get("tool_name") or "").strip()
+    if tool_name == "read_pages":
+        tool_name = "read_page_subagent"
+    elif tool_name == "fetch_pages_plain_text":
+        tool_name = "read_page_raw"
     arguments = body.get("arguments")
     if not isinstance(arguments, dict):
         arguments = {}
@@ -3625,7 +3673,7 @@ async def test_tool(
                     "summarizer_model_id": _b.logical_model_id,
                 },
             )
-        elif tool_name == "read_pages":
+        elif tool_name == "read_page_subagent":
             _b = auxiliary_task_litellm_bundle(get_user_selected_model(user_id) or "", "web_read")
             args = dict(arguments)
             if "items" not in args and "url" in args:
@@ -3642,7 +3690,7 @@ async def test_tool(
                     "summarizer_model_id": _b.logical_model_id,
                 },
             )
-        elif tool_name == "fetch_pages_plain_text":
+        elif tool_name == "read_page_raw":
             args = dict(arguments)
             if "items" not in args and "url" in args:
                 u = args.pop("url", None)
@@ -3655,6 +3703,19 @@ async def test_tool(
                     args["max_text_chars"] = int(mtc)
                 except (TypeError, ValueError):
                     args.pop("max_text_chars", None)
+            for _k in ("head_keep_chars", "tail_keep_chars", "max_full_chars"):
+                _v = args.get(_k)
+                if _v is not None:
+                    try:
+                        args[_k] = int(_v)
+                    except (TypeError, ValueError):
+                        args.pop(_k, None)
+            _auth_hdr_test = (http_request.headers.get("Authorization") or "").strip() or None
+            _fb, _auth = _get_flowdoc_config(
+                user_id, conversation_id, flops_authorization=_auth_hdr_test
+            )
+            args["_flowdoc_base_url"] = _fb
+            args["_flowdoc_auth_header"] = _auth
             result = await handler(**args)
         elif tool_name == "generate_article_test":
             topic = (arguments.get("topic") or arguments.get("prompt") or "").strip()
@@ -3683,6 +3744,10 @@ async def test_tool_stream(
     """
     domain_path = (body.get("domain_path") or "").strip()
     tool_name = (body.get("tool_name") or "").strip()
+    if tool_name == "read_pages":
+        tool_name = "read_page_subagent"
+    elif tool_name == "fetch_pages_plain_text":
+        tool_name = "read_page_raw"
     arguments = body.get("arguments")
     if not isinstance(arguments, dict):
         arguments = {}
@@ -9610,7 +9675,7 @@ def _estimate_chat_primary_system_prompt_chars(
     """
     与 chat_stream 每步首条 system（build_chat_system_prompt_content）同口径的字符数，
     供 context_projection_l1 与「逐字消息尾」合并展示，贴近真实进模型的静态文本规模。
-    不含 tools schema（见 _estimate_chat_tools_schema_l1_chars）；tool 消息软裁剪与 read_pages/search_engine 等剥离仅在最终 llm_messages 上发生，
+    不含 tools schema（见 _estimate_chat_tools_schema_l1_chars）；tool 消息软裁剪与 read_page_subagent/search_engine 等剥离仅在最终 llm_messages 上发生，
     本估算与构造 system_msg 时一致。
     """
     if not r or not user_id or not isinstance(conversation, dict):
@@ -10420,7 +10485,7 @@ async def chat_stream(
                 if stream_initial_title is not None:
                     yield f"data: {json.dumps({'type': 'conversation_title', 'title': stream_initial_title, 'conversation_id': conversation_id})}\n\n"
                 
-                # read_pages 的 page_preview_data_url（data:image/... base64）仅用于前端缩略图，
+                # read_page_subagent 的 page_preview_data_url（data:image/... base64）仅用于前端缩略图，
                 # 不应进入发送给 LLM 的上下文，避免上下文膨胀。
                 def stripReadPagesDisplayOnlyForLLM(input_obj):
                     if input_obj is None:
@@ -10448,7 +10513,7 @@ async def chat_stream(
                     """
                     仅用于发给 LLM 的 messages 版本：
                     - 前端展示仍保留原始 tool result（含 page_preview_data_url、results_by_query）
-                    - LLM 上下文里移除：read_pages 的 page_preview_data_url；search_engine 的 results_by_query（各 query 直接结果仅前端展示，对 Agent 隐藏）
+                    - LLM 上下文里移除：read_page_subagent / read_pages（旧名） 的 page_preview_data_url；search_engine 的 results_by_query（各 query 直接结果仅前端展示，对 Agent 隐藏）
                     """
                     # tool_call_id -> tool_name
                     id_to_tool_name = {}
@@ -10485,7 +10550,7 @@ async def chat_stream(
                             out.append(_strip_to_llm_wire_message(m))
                             continue
 
-                        if tool_name == "read_pages":
+                        if tool_name in ("read_page_subagent", "read_pages"):
                             try:
                                 parsed = json.loads(raw_content)
                                 sanitized = stripReadPagesDisplayOnlyForLLM(parsed)

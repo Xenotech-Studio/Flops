@@ -99,7 +99,7 @@ TOOL_DOC_PAPER_IMPORT_FROM_PDF_URL = {
             "再创建 FlowDoc 中 **paper** 类型节点并写入 meta（**不会**把原始附件 URL 当作论文的最终 pdf_url，二者隔离）。"
             "行为对齐独立站中向空 paper 拖入 PDF：新 COS 链接 + 清除旧 arXiv 缓存字段。"
             "可选 `try_bake_html=true`（默认）在成功后调用与 `doc_paper_bake_html` 相同的抓取以尝试获得 arXiv HTML；"
-            "若失败或论文非 arXiv，可再手动调用 `doc_paper_bake_html`，或使用 `read_pages` 等工具阅读相关网页作为备选。"
+            "若失败或论文非 arXiv，可再手动调用 `doc_paper_bake_html`，或使用 `read_page_subagent` / `read_page_raw` 等工具阅读相关网页作为备选。"
         ),
         "parameters": {
             "type": "object",
@@ -395,7 +395,7 @@ async def doc_paper_import_from_pdf_url_handler(
         out["bake_html"] = bake
         if isinstance(bake, dict) and not bake.get("success"):
             out["hint"] = (
-                "HTML 抓取未成功时可再调用 doc_paper_bake_html，或使用 read_pages 等工具尝试阅读相关页面。"
+                "HTML 抓取未成功时可再调用 doc_paper_bake_html，或使用 read_page_subagent / read_page_raw 等工具尝试阅读相关页面。"
             )
 
     return truncate_tool_output(out)
