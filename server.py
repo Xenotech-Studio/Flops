@@ -72,7 +72,11 @@ from tools.flowtask.tools import (
     list_flowtask_projects_handler,
     show_task_tree_in_project_handler,
 )
-from tools.search_engine import multi_web_search_handler, goal_reading_handler
+from tools.search_engine import (
+    fetch_pages_plain_text_handler,
+    goal_reading_handler,
+    multi_web_search_handler,
+)
 from tools.auxiliary_litellm import (
     auxiliary_task_litellm_bundle,
     get_auxiliary_model_id as _get_auxiliary_model_id,
@@ -787,6 +791,40 @@ def init_tool_registry():
             },
         },
         goal_reading_handler,
+    )
+
+    register_tool(
+        "/tools/web_search",
+        "fetch_pages_plain_text",
+        {
+            "type": "function",
+            "function": {
+                "name": "fetch_pages_plain_text",
+                "description": "批量并行抓取网页「原文」纯文本：与 read_pages 使用相同的无头浏览器/HTTP 抓取与阅读向瘦身（slim），但不调用概括模型；瘦身后再用纯代码去掉残留 HTML 标签得到 text_plain，供 Agent 需要逐字阅读原文、核对事实或引用时使用。返回 pages 对象：键与 read_pages 的 readings 相同；每页含 text_plain、title、error、slimmed_with、truncated。若只需快速了解大意请用 read_pages。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "items": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "url": {"type": "string", "description": "网页 URL"},
+                                    "title": {"type": "string", "description": "可选，标题"},
+                                },
+                            },
+                            "description": "待抓取 URL 列表，每项含 url（必填）、可选 title；单页时 items: [{\"url\": \"https://...\"}]。",
+                        },
+                        "max_text_chars": {
+                            "type": "integer",
+                            "description": "每页 text_plain 最大字符数，超出则截断并标记 truncated；默认约 32000，上限 500000。",
+                        },
+                    },
+                    "required": ["items"],
+                },
+            },
+        },
+        fetch_pages_plain_text_handler,
     )
 
     # FlowDoc 文档工具包
@@ -2012,6 +2050,23 @@ async def execute_tool(
                     if function_name == "read_pages" and stream_sink is not None:
                         _read_kw["stream_sink"] = stream_sink
                     result = await handler(**_read_kw)
+                else:
+                    result = await handler(arguments)
+            elif function_name == "fetch_pages_plain_text":
+                if isinstance(arguments, dict):
+                    args = dict(arguments)
+                    if "items" not in args and "url" in args:
+                        u = args.pop("url", None)
+                        t = args.pop("title", None)
+                        if u is not None:
+                            args["items"] = [{"url": str(u), **({"title": t} if t is not None else {})}]
+                    mtc = args.get("max_text_chars")
+                    if mtc is not None:
+                        try:
+                            args["max_text_chars"] = int(mtc)
+                        except (TypeError, ValueError):
+                            args.pop("max_text_chars", None)
+                    result = await handler(**args)
                 else:
                     result = await handler(arguments)
             elif function_name == "get_doc_tree":
@@ -3341,7 +3396,7 @@ async def get_tools_catalog(user_id: str = Depends(get_current_user_id)):
 
 # 支持在「工具测试」页直接调用的工具（其余显示「暂不支持测试」）
 TOOLS_TESTABLE = frozenset({
-    "search_engine", "read_pages",
+    "search_engine", "read_pages", "fetch_pages_plain_text",
     "get_current_time", "get_weather", "get_lunar_calendar", "get_moon_phase",
     "typer_test", "progress_test", "generate_article_test",
     "local_list_files", "local_read_file", "local_write_file", "local_edit_file", "local_exec_command", "local_detect_run_summary", "install_skill_on_executor", "invoke_skill_on_executor", "list_workspace_skills_on_executor", "local_cursor_agent", "local_cursor_agent_list_sessions",
@@ -3587,6 +3642,20 @@ async def test_tool(
                     "summarizer_model_id": _b.logical_model_id,
                 },
             )
+        elif tool_name == "fetch_pages_plain_text":
+            args = dict(arguments)
+            if "items" not in args and "url" in args:
+                u = args.pop("url", None)
+                t = args.pop("title", None)
+                if u is not None:
+                    args["items"] = [{"url": str(u), **({"title": t} if t is not None else {})}]
+            mtc = args.get("max_text_chars")
+            if mtc is not None:
+                try:
+                    args["max_text_chars"] = int(mtc)
+                except (TypeError, ValueError):
+                    args.pop("max_text_chars", None)
+            result = await handler(**args)
         elif tool_name == "generate_article_test":
             topic = (arguments.get("topic") or arguments.get("prompt") or "").strip()
             model_id = (arguments.get("model_id") or "").strip() or _get_article_gen_model_for_user(user_id)

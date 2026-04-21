@@ -89,7 +89,7 @@ function setStoredCollapsed(collapsed) {
 
 /** 当前支持在页面上测试的工具名（须与 server.py TOOLS_TESTABLE 对齐） */
 const TESTABLE_TOOLS = new Set([
-  'search_engine', 'read_pages',
+  'search_engine', 'read_pages', 'fetch_pages_plain_text',
   'get_current_time', 'get_weather', 'get_lunar_calendar', 'get_moon_phase',
   'local_list_files', 'local_read_file', 'local_write_file', 'local_edit_file', 'local_exec_command', 'local_delete', 'local_powershell_help', 'local_detect_run_summary', 'local_cursor_agent',
   'install_skill_on_executor', 'invoke_skill_on_executor',
@@ -570,6 +570,30 @@ function ToolResultNiceView({ toolName, result }) {
     );
   }
 
+  if (toolName === 'fetch_pages_plain_text') {
+    const pages = res?.pages ?? result?.pages;
+    if (pages && typeof pages === 'object' && !Array.isArray(pages)) {
+      const keys = Object.keys(pages);
+      return (
+        <div className="tool-result-nice tool-result-fetch-plain">
+          {keys.map((k) => {
+            const p = pages[k];
+            const txt = typeof p?.text_plain === 'string' ? p.text_plain : '';
+            const preview = txt.length > 4000 ? `${txt.slice(0, 4000)}…` : txt;
+            return (
+              <div key={k} className="tool-result-fetch-plain-block">
+                <div className="tool-result-fetch-plain-title">{p?.title || k}</div>
+                {p?.error ? <div className="tool-result-status error">{p.error}</div> : null}
+                {p?.truncated ? <div className="tool-result-muted">（已截断）</div> : null}
+                <pre className="tool-result-fetch-plain-pre">{preview || '（无正文）'}</pre>
+              </div>
+            );
+          })}
+        </div>
+      );
+    }
+  }
+
   if (toolName === 'show_task_tree_in_project') {
     const treeStr =
       typeof res?.tree === "string"
@@ -1027,6 +1051,14 @@ export default function ToolTest() {
                 paramsSidebarWidth={paramsSidebarWidth}
                 onParamsResize={handleParamsWidthChange}
               />
+            ) : selected.tool_name === 'fetch_pages_plain_text' ? (
+              <FetchPagesPlainTestPanel
+                domainPath={selected.domain_path}
+                toolName={selected.tool_name}
+                getAuthHeaders={getAuthHeaders}
+                paramsSidebarWidth={paramsSidebarWidth}
+                onParamsResize={handleParamsWidthChange}
+              />
             ) : isExecutorTool(selected.tool_name) ? (
               <ExecutorTestWrap
                 selected={selected}
@@ -1333,6 +1365,117 @@ function ReadPagesTestPanel({ domainPath, toolName, getAuthHeaders, paramsSideba
           <ToolTestResultPanel
             domainPath={domainPath}
             toolName="read_pages"
+            result={result}
+            error={error}
+            requestPayload={lastRequest}
+            liveBlock={liveBlock}
+            streamedRequestJson={streamedRequestJson}
+          />
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function FetchPagesPlainTestPanel({ domainPath, toolName, getAuthHeaders, paramsSidebarWidth, onParamsResize }) {
+  const stored = getStoredParams('fetch_pages_plain_text');
+  const [urlsText, setUrlsText] = useState(stored.urlsText ?? '');
+  const [maxTextChars, setMaxTextChars] = useState(
+    stored.maxTextChars != null && String(stored.maxTextChars) !== '' ? String(stored.maxTextChars) : '',
+  );
+  const [loading, setLoading] = useState(false);
+  const [result, setResult] = useState(null);
+  const [error, setError] = useState(null);
+  const [lastRequest, setLastRequest] = useState(null);
+  const [liveBlock, setLiveBlock] = useState(null);
+  const streamedRequestJson = useStreamRequestJson(lastRequest, loading);
+  const saveTimeoutRef = useRef(null);
+
+  useEffect(() => {
+    if (saveTimeoutRef.current) clearTimeout(saveTimeoutRef.current);
+    saveTimeoutRef.current = setTimeout(() => {
+      setStoredParams('fetch_pages_plain_text', { urlsText, maxTextChars });
+    }, 400);
+    return () => {
+      if (saveTimeoutRef.current) clearTimeout(saveTimeoutRef.current);
+    };
+  }, [urlsText, maxTextChars]);
+
+  const handleSubmit = async (e) => {
+    e.preventDefault();
+    const urls = urlsText
+      .split('\n')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (!urls.length) {
+      setError('请至少输入一个 URL');
+      return;
+    }
+    const items = urls.map((url) => ({ url }));
+    const args = { items };
+    const m = maxTextChars.trim();
+    if (m) {
+      const n = parseInt(m, 10);
+      if (!Number.isNaN(n) && n > 0) args.max_text_chars = n;
+    }
+    setError(null);
+    setResult(null);
+    setLastRequest({ domain_path: domainPath, tool_name: toolName, arguments: args });
+    setLiveBlock(null);
+    setLoading(true);
+    await runToolTestStream({
+      domainPath,
+      toolName,
+      arguments: args,
+      getAuthHeaders,
+      onChunk: setLiveBlock,
+      onResult: (res, payload) => {
+        setResult(res);
+        setLastRequest(payload);
+        setLiveBlock((prev) => (prev ? { ...prev, status: 'completed', result: res } : buildSimulateBlock(toolName, payload, res)));
+        setLoading(false);
+      },
+      onError: (msg) => {
+        setError(msg);
+        setLoading(false);
+      },
+    });
+  };
+
+  return (
+    <div className="tool-test-panel">
+      <div className="tool-test-panel-layout">
+        <aside className="tool-test-panel-params">
+          <div className="tool-test-params-title">fetch_pages_plain_text</div>
+          <form onSubmit={handleSubmit} className="tool-test-form">
+            <label>
+              <span>max_text_chars（可选，默认约 32000）</span>
+              <input
+                type="text"
+                inputMode="numeric"
+                value={maxTextChars}
+                onChange={(e) => setMaxTextChars(e.target.value)}
+                placeholder="留空使用默认"
+              />
+            </label>
+            <label>
+              <span>URL 列表（每行一个）</span>
+              <textarea
+                value={urlsText}
+                onChange={(e) => setUrlsText(e.target.value)}
+                rows={5}
+                placeholder="https://example.com/page1\nhttps://example.com/page2"
+              />
+            </label>
+            <button type="submit" disabled={loading}>
+              {loading ? '执行中…' : '抓取原文'}
+            </button>
+          </form>
+        </aside>
+        <div className="tool-test-panel-result">
+          <ToolTestResultPanel
+            domainPath={domainPath}
+            toolName="fetch_pages_plain_text"
             result={result}
             error={error}
             requestPayload={lastRequest}
