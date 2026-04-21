@@ -147,6 +147,8 @@ function CowriterConnectedDocSession({
   chromeTextPreset,
   paperViewModeTogglePlacement = 'bottom',
   paperHeaderSlotId = 'flowdoc-paper-header-slot',
+  /** 登录用户系统的用户 id，与 WebSocket access_token 一致（不再使用临时 u_*） */
+  collabUser = null,
 }) {
   const id = typeof docId === 'string' ? docId.trim() : '';
 
@@ -259,6 +261,13 @@ function CowriterConnectedDocSession({
       accessToken: token.trim(),
       snapshotSearch,
       getSnapshotHeaders: () => getAuthHeaders(),
+      collabUser:
+        collabUser && collabUser.id
+          ? {
+              id: String(collabUser.id),
+              nickname: typeof collabUser.nickname === 'string' ? collabUser.nickname : '',
+            }
+          : null,
     });
 
     let cancelled = false;
@@ -277,6 +286,14 @@ function CowriterConnectedDocSession({
       window.setTimeout(() => setProvider(null), 0);
     };
   }, [docKind, id, conversationId, ydoc, getAuthHeaders, token, authReady, tokenOk, wsServerUrl]);
+
+  useEffect(() => {
+    if (!provider || !collabUser?.id) return;
+    provider.setUser({
+      id: String(collabUser.id),
+      nickname: typeof collabUser.nickname === 'string' ? collabUser.nickname : '',
+    });
+  }, [provider, collabUser?.id, collabUser?.nickname]);
 
   const externalHref = FLOWDOC_ORIGIN && id ? `${FLOWDOC_ORIGIN}/${id}` : '';
 
@@ -336,6 +353,7 @@ function CowriterConnectedDocSession({
                 onFocusAnchorHandled={onFocusAnchorHandled}
                 editorPaneHidden={hidden}
                 chromeTextPreset={chromeTextPreset}
+                viewerUserId={collabUser?.id ? String(collabUser.id) : null}
               />
             </div>
           )}
@@ -411,6 +429,7 @@ export default function CowriterDocPane({
   onChromeTextPresetChange,
   tabTitleOverrides = {},
   localDraftMarkdownByDocId = {},
+  collabUser = null,
 }) {
   const ids = useMemo(() => (Array.isArray(openDocIds) ? openDocIds : []), [openDocIds]);
   const cowriterPaperHeaderSlotId = useMemo(
@@ -643,6 +662,7 @@ export default function CowriterDocPane({
             paperViewModeTogglePlacement={paperViewModeTogglePlacement}
             paperHeaderSlotId={cowriterPaperHeaderSlotId}
             localDraftMarkdown={localDraftMarkdownByDocId[docId] ?? ''}
+            collabUser={collabUser}
           />
         ))}
       </div>

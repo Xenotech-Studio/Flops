@@ -9409,6 +9409,36 @@ async def create_conversation(
 
     return conversation
 
+
+def _slim_client_context_for_conversation_list(cc: Any) -> Optional[Dict[str, Any]]:
+    """列表接口附带轻量 client_context（无 hints），供 FlowDoc 等按文档过滤会话。"""
+    if not isinstance(cc, dict):
+        return None
+    out: Dict[str, Any] = {}
+    for k in ("schema_version", "surface", "integration"):
+        if k in cc and cc[k] is not None:
+            out[k] = cc[k]
+    cw = cc.get("cowriter")
+    if isinstance(cw, dict):
+        cow: Dict[str, Any] = {}
+        if cw.get("mode") is not None:
+            cow["mode"] = cw["mode"]
+        ad = cw.get("active_document")
+        if isinstance(ad, dict):
+            doc: Dict[str, Any] = {}
+            if ad.get("id") is not None:
+                doc["id"] = ad["id"]
+            if ad.get("title") is not None:
+                doc["title"] = ad["title"]
+            if doc:
+                cow["active_document"] = doc
+        if cow:
+            out["cowriter"] = cow
+    if not out:
+        return None
+    return out
+
+
 @app.get("/api/conversations")
 async def get_conversations(user_id: str = Depends(get_current_user_id)):
     """获取用户的所有对话列表"""
@@ -9430,6 +9460,8 @@ async def get_conversations(user_id: str = Depends(get_current_user_id)):
             _mi = conv_data.get("memory_impressions")
             if isinstance(_mi, list) and len(_mi) > 12:
                 _mi = _mi[-12:]
+            _cl = conv_data.get("cowriter_layout")
+            _cc_slim = _slim_client_context_for_conversation_list(conv_data.get("client_context"))
             # 对话级印象（多段）；列表仅附最近若干段，完整 GET 返回全部
             conversations.append({
                 "id": conv_data["id"],
@@ -9446,6 +9478,9 @@ async def get_conversations(user_id: str = Depends(get_current_user_id)):
                 "chat_v2_running": bool(str(conv_data.get("active_chat_v2_run_id") or "").strip()),
                 # 可选：chat_v2 刚结束一轮后未打开会话读过（旧版可忽略）
                 "chat_v2_unread": bool(conv_data.get("chat_v2_unread")),
+                # CoWriter 布局与轻量宿主上下文（FlowDoc 侧栏按文档筛选历史）
+                "cowriter_layout": _cl if isinstance(_cl, dict) else None,
+                "client_context": _cc_slim,
             })
     
     # 按更新时间倒序排序
