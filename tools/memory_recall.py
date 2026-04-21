@@ -1,6 +1,7 @@
 """
 memory_recall：简易「回忆」检索——小模型从问句抽取关键词，对当前 agent 可检索记忆块做子串匹配（grep 语义）。
 另支持特殊日期 token `@DATE:YYYY-MM-DD`：直接返回该日的按日概括，并汇总该用户各会话中「该日」的对话级印象。
+可与 query 互斥地传入 url，按逻辑路径（与命中 source 一致）直接读取某一记忆全文。
 后续可替换为向量检索而不改工具名与入参。
 """
 from __future__ import annotations
@@ -14,7 +15,12 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import litellm
 
-from agentf_storage import get_agent_memory_recall_corpus_blocks, resolve_conversation_bound_agent_id
+from agentf_storage import (
+    get_agent_memory_recall_corpus_blocks,
+    is_valid_bound_agent_id,
+    read_agent_memory_text_by_recall_source,
+    resolve_conversation_bound_agent_id,
+)
 from tools.auxiliary_litellm import auxiliary_task_litellm_bundle
 from tools.conversation_redis_store import load_merged_conversation, parse_conversation_key
 from tools.utils import truncate_tool_output
@@ -28,6 +34,15 @@ _MAX_CONV_ROOTS_SCAN_FOR_DAY = 800
 
 _DATE_TOKEN_RE = re.compile(r"^@DATE:(\d{4}-\d{2}-\d{2})$", re.IGNORECASE)
 _FALLBACK_DATE_IN_QUERY_RE = re.compile(r"@DATE:(\d{4}-\d{2}-\d{2})", re.IGNORECASE)
+
+_CONV_IMP_SOURCE_RE = re.compile(
+    r"^conversation:([^/]+)/memory_impressions$",
+    re.IGNORECASE,
+)
+_AGENT_MEMORY_FILE_RE = re.compile(
+    r"^([a-zA-Z0-9][a-zA-Z0-9_-]{0,63})/(MEMORY\.md|MEMORY_RECENT\.md|memory/\d{4}-\d{2}-\d{2}\.md)$",
+    re.IGNORECASE,
+)
 
 
 def _trim_snippet_around_match(
@@ -106,7 +121,31 @@ def _env_recall_disabled() -> bool:
     return v in ("1", "true", "yes", "on")
 
 
-def _format_conversation_impressions_block(conv: Dict[str, Any], *, conversation_id: str) -> Optional[Dict[str, str]]:
+def _conversation_message_and_text_chars(conv: Dict[str, Any]) -> Tuple[int, int]:
+    """对话消息条数、各条 content 文本总字符数（用于展示对话规模）。"""
+    msgs = conv.get("messages")
+    n = 0
+    ch = 0
+    if isinstance(msgs, list):
+        n = sum(1 for m in msgs if isinstance(m, dict))
+        for m in msgs:
+            if not isinstance(m, dict):
+                continue
+            c = m.get("content")
+            if isinstance(c, str):
+                ch += len(c)
+            elif isinstance(c, list):
+                for part in c:
+                    if isinstance(part, dict) and isinstance(part.get("text"), str):
+                        ch += len(part["text"])
+    else:
+        mc = conv.get("message_count")
+        if isinstance(mc, int) and mc >= 0:
+            n = mc
+    return n, ch
+
+
+def _format_conversation_impressions_block(conv: Dict[str, Any], *, conversation_id: str) -> Optional[Dict[str, Any]]:
     raw = conv.get("memory_impressions")
     if not isinstance(raw, list) or not raw:
         return None
@@ -124,7 +163,84 @@ def _format_conversation_impressions_block(conv: Dict[str, Any], *, conversation
         return None
     body = "\n".join(lines)
     cid = (conversation_id or "").strip() or "current"
-    return {"source": f"conversation:{cid}/memory_impressions", "text": body}
+    mc, tch = _conversation_message_and_text_chars(conv)
+    return {
+        "source": f"conversation:{cid}/memory_impressions",
+        "text": body,
+        "conversation_message_count": mc,
+        "conversation_text_chars": tch,
+    }
+
+
+def _normalize_memory_url(raw: str) -> str:
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    low = s.lower()
+    for prefix in ("flops-memory://", "memory://", "flops-memory:"):
+        if low.startswith(prefix):
+            s = s[len(prefix) :].lstrip("/")
+            break
+    return s.replace("\\", "/")
+
+
+def _resolve_direct_memory_by_source(
+    redis_client: Any,
+    user_id: str,
+    bound_agent_id: str,
+    normalized_path: str,
+) -> Tuple[Optional[str], str, str]:
+    """
+    按与 grep 命中相同的 source 逻辑路径读取整段记忆正文。
+    返回 (canonical_source, text, error_message)；error_message 非空表示失败。
+    """
+    uid = (user_id or "").strip()
+    path = (normalized_path or "").strip().replace("\\", "/")
+    if not path:
+        return None, "", "url 为空"
+    aid0 = (bound_agent_id or "").strip()
+
+    m = _CONV_IMP_SOURCE_RE.match(path)
+    if m:
+        cid = (m.group(1) or "").strip()
+        if not cid:
+            return None, "", "无法从 url 解析会话 id"
+        ck = f"conversation:{uid}:{cid}"
+        if not redis_client.exists(ck):
+            return None, "", "会话不存在或无权访问该对话"
+        merged = load_merged_conversation(redis_client, ck)
+        if not isinstance(merged, dict):
+            return None, "", "无法读取会话数据"
+        blk = _format_conversation_impressions_block(merged, conversation_id=cid)
+        src = f"conversation:{cid}/memory_impressions"
+        if not blk:
+            return src, "", ""
+        return src, (blk.get("text") or "").strip(), ""
+
+    m2 = _AGENT_MEMORY_FILE_RE.match(path)
+    if not m2:
+        return (
+            None,
+            "",
+            "不支持的 url：请使用与检索结果 source 一致的路径，"
+            "例如 flops-memory://{agent_id}/MEMORY.md、…/MEMORY_RECENT.md、…/memory/YYYY-MM-DD.md，"
+            "或 conversation:{conversation_id}/memory_impressions",
+        )
+    aid = (m2.group(1) or "").strip()
+    if not is_valid_bound_agent_id(aid):
+        return None, "", "非法的 agent id"
+    if aid != aid0:
+        return (
+            None,
+            "",
+            f"url 中的 agent（{aid}）与当前会话绑定的 agent（{aid0}）不一致",
+        )
+
+    want = path
+    body = read_agent_memory_text_by_recall_source(redis_client, uid, aid, want)
+    if body is None:
+        return None, "", f"未找到 agent 记忆记录或无法解析路径: {want}"
+    return want, body, ""
 
 
 def _normalize_date_iso(raw: str) -> Optional[str]:
@@ -333,16 +449,10 @@ def _collect_impressions_for_calendar_day(
         if not parsed:
             continue
         _u, cid = parsed
-        raw = r.get(ck)
-        if not raw:
+        merged = load_merged_conversation(r, ck)
+        if not isinstance(merged, dict):
             continue
-        try:
-            conv = json.loads(_decode_redis_val(raw))
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(conv, dict):
-            continue
-        segs = _segments_matching_calendar_day(conv.get("memory_impressions"), d10)
+        segs = _segments_matching_calendar_day(merged.get("memory_impressions"), d10)
         if not segs:
             continue
         lines: List[str] = []
@@ -356,12 +466,15 @@ def _collect_impressions_for_calendar_day(
         if not lines:
             continue
         body = "\n".join(lines)
+        mc, tch = _conversation_message_and_text_chars(merged)
         rows.append(
             {
                 "conversation_id": cid,
                 "source": f"conversation:{cid}/memory_impressions",
                 "text": body,
                 "segment_count": len(segs),
+                "message_count": mc,
+                "conversation_text_chars": tch,
             }
         )
     rows.sort(key=lambda x: str(x.get("conversation_id") or ""))
@@ -478,6 +591,25 @@ def _aggregate_hits_by_line(
     return hits_out, per_kw
 
 
+def _enrich_hits_with_conversation_stats(
+    hits: List[Dict[str, Any]], blocks: List[Dict[str, Any]]
+) -> None:
+    """把 corpus 块上的会话规模附到对应 source 的 grep 命中上。"""
+    by_src: Dict[str, Dict[str, int]] = {}
+    for blk in blocks:
+        src = str(blk.get("source") or "")
+        if blk.get("conversation_message_count") is None and blk.get("conversation_text_chars") is None:
+            continue
+        by_src[src] = {
+            "conversation_message_count": int(blk.get("conversation_message_count") or 0),
+            "conversation_text_chars": int(blk.get("conversation_text_chars") or 0),
+        }
+    for h in hits:
+        st = by_src.get(str(h.get("source") or ""))
+        if st:
+            h.update(st)
+
+
 async def _extract_keywords_llm(query: str, main_model_id: str) -> List[str]:
     bundle = auxiliary_task_litellm_bundle(main_model_id, "recall")
     user_msg = f"用户问句：\n{query.strip()}\n\n只输出 JSON 数组。"
@@ -505,15 +637,68 @@ async def _extract_keywords_llm(query: str, main_model_id: str) -> List[str]:
 
 async def memory_recall_handler(
     *,
-    query: str,
+    query: str = "",
+    url: str = "",
     user_id: str,
     conversation_id: str,
     main_model_id: str,
     redis_client: Any,
 ) -> Dict[str, Any]:
     q = (query or "").strip()
-    if not q:
-        return truncate_tool_output({"success": False, "error": "query 不能为空"})
+    u = (url or "").strip()
+    if q and u:
+        return truncate_tool_output({"success": False, "error": "query 与 url 互斥，请勿同时传入"})
+    if not q and not u:
+        return truncate_tool_output({"success": False, "error": "请提供 query 或 url 其一"})
+
+    if u:
+        if not redis_client:
+            return truncate_tool_output({"success": False, "error": "Redis 不可用，无法读取记忆"})
+        conv_key = f"conversation:{(user_id or '').strip()}:{(conversation_id or '').strip()}"
+        conv_data: Dict[str, Any] = {}
+        if redis_client.exists(conv_key):
+            merged = load_merged_conversation(redis_client, conv_key)
+            conv_data = merged if isinstance(merged, dict) else {}
+        agent_id, _changed = resolve_conversation_bound_agent_id(
+            redis_client, user_id, conversation_id, conv_data, redis_key=conv_key
+        )
+        norm = _normalize_memory_url(u)
+        src, body, err = _resolve_direct_memory_by_source(
+            redis_client, user_id, agent_id, norm
+        )
+        if err:
+            return truncate_tool_output({"success": False, "error": err})
+        mem_direct: Dict[str, Any] = {"source": src or norm, "text": body}
+        cm = _CONV_IMP_SOURCE_RE.match(norm)
+        if cm:
+            oc = (cm.group(1) or "").strip()
+            if oc:
+                ck_stats = f"conversation:{(user_id or '').strip()}:{oc}"
+                mg = load_merged_conversation(redis_client, ck_stats)
+                if isinstance(mg, dict):
+                    mc, tch = _conversation_message_and_text_chars(mg)
+                    mem_direct["message_count"] = mc
+                    mem_direct["conversation_text_chars"] = tch
+        return truncate_tool_output(
+            {
+                "success": True,
+                "result": {
+                    "mode": "direct_url",
+                    "agent_id": agent_id,
+                    "memory_direct": mem_direct,
+                    "keywords": [],
+                    "grep_keywords": [],
+                    "date_targets": [],
+                    "keyword_source": "direct_url",
+                    "per_keyword": [],
+                    "hits": [],
+                    "truncated": False,
+                    "date_hits": [],
+                    "conversation_scan_truncated": False,
+                },
+                "message": f"直接打开记忆：{src or norm}（agent={agent_id}）",
+            }
+        )
 
     if _env_recall_disabled():
         kws = _fallback_keywords(q)
@@ -601,6 +786,7 @@ async def memory_recall_handler(
         )
 
     hits_out, per_kw = _aggregate_hits_by_line(grep_kws, blocks)
+    _enrich_hits_with_conversation_stats(hits_out, blocks)
 
     msg_parts = [f"拆解（{kw_source}）: " + "、".join(kws)]
     if date_list:
