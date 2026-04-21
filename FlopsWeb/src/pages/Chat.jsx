@@ -2837,6 +2837,11 @@ export default function Chat({ routeConversationId }) {
                   serverBaseUrl=""
                   getAuthHeaders={getAuthHeaders}
                   token={token}
+                  collabUser={
+                    user?.id
+                      ? { id: String(user.id), nickname: user.nickname || '' }
+                      : null
+                  }
                   onSelectDoc={setCowriterActiveDocId}
                   onOpenDoc={onActivateCowriterFromDoc}
                   onCloseDoc={removeCowriterDoc}
