@@ -437,6 +437,62 @@ def get_agent_memory_recall_corpus_blocks(
     return out
 
 
+def read_agent_memory_text_by_recall_source(
+    r: "Redis | None",
+    user_id: str,
+    agent_id: str,
+    logical_source: str,
+) -> Optional[str]:
+    """
+    按 memory_recall / url 使用的逻辑路径读取 agent 正文（不省略空按日槽）。
+    返回 None：Redis 不可用、记录不存在、路径无法识别或路径中的 agent 与传入的 agent_id 不一致。
+    返回 str（可为空）：路径有效；空串表示该槽尚无正文（如该日无按日概括）。
+    """
+    uid = (user_id or "").strip()
+    aid = (agent_id or "").strip()
+    path = (logical_source or "").strip().replace("\\", "/")
+    if not r or not uid or not aid or not _is_valid_agent_id_token(aid):
+        return None
+
+    m_long = _AGENTF_MEMORY_PATH_RE.fullmatch(path)
+    m_recent = _AGENTF_MEMORY_RECENT_PATH_RE.fullmatch(path)
+    m_day = _AGENTF_MEMORY_DAY_PATH_RE.fullmatch(path)
+    if not m_long and not m_recent and not m_day:
+        return None
+
+    path_aid = (m_long or m_recent or m_day).group(1)
+    if path_aid != aid:
+        return None
+
+    rec = _load_agent_record(r, uid, aid)
+    if not rec:
+        return None
+
+    if m_long:
+        v = rec.get("memory")
+        return (v.strip() if isinstance(v, str) else "") or ""
+    if m_recent:
+        v = rec.get("memory_recent")
+        return (v.strip() if isinstance(v, str) else "") or ""
+
+    day_iso = m_day.group(2)[:10]
+    try:
+        target = date.fromisoformat(day_iso)
+    except ValueError:
+        return None
+    md = _memory_days_from_record(rec)
+    for k, v in md.items():
+        if not isinstance(k, str):
+            continue
+        try:
+            dk = date.fromisoformat(k[:10])
+        except ValueError:
+            continue
+        if dk == target:
+            return (v.strip() if isinstance(v, str) else "") or ""
+    return ""
+
+
 def _save_agent_record(r: "Redis", user_id: str, agent_id: str, rec: Dict[str, Any]) -> None:
     uid = (user_id or "").strip()
     aid = (agent_id or "").strip()

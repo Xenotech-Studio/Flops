@@ -5,7 +5,7 @@
 - web_read：页面总结、搜索引擎结果 top_n 筛选等
 - title：对话标题 mini-agent
 - sensitive：本地命令安全审核
-- recall：memory_recall 工具从问句抽检索关键词（小快模型）
+- recall：memory_recall 工具从问句抽检索关键词（小快模型）；节选 vs 全文由工具 schema 说明（query 节选 / url 全文），勿在工具返回值里向终端用户塞说明文案
 
 新增类似需求时：在 MINIMAX/QWEN/BOUNDLESS 常量或 OpenRouter 分支中扩展即可，避免在 server / 各工具里复制分支。
 """
