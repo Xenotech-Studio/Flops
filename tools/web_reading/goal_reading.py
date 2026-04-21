@@ -6,6 +6,8 @@
   - 简单概括：有没有用、是什么来源、如何介绍内容、是否可靠
   - 与目标相关的 takeaway：可用来回答的要点、有用原文引用
 - 并行：页面内链接抽取（同搜索的瘦身+小 agent 结构化），结果放入 readings[url].links。
+
+另：fetch_pages_plain_text_parallel 复用同一套抓取与 slim_page_for_reading，不经 LLM，仅输出去 HTML 后的纯文本（供 Agent 阅读原文）。
 """
 from __future__ import annotations
 
@@ -816,6 +818,211 @@ def slim_page_for_reading(html: str, url: str = "") -> dict[str, Any]:
             pass
 
     return {"title": title or "(无标题)", "main_text": main_text, "slimmed_with": slimmed_with}
+
+
+def strip_residual_html_to_plain_text(text: str) -> str:
+    """
+    在 slim_page_for_reading 已抽取正文之后，用纯代码去掉可能残留的 HTML 标签，得到可读纯文本。
+    与 read_pages 中交给概括模型的正文同源；此处供 Agent 直接阅读原文场景使用。
+    """
+    if not (text or "").strip():
+        return ""
+    try:
+        from bs4 import BeautifulSoup
+
+        plain = BeautifulSoup(text, "html.parser").get_text(separator="\n", strip=True)
+    except Exception:
+        plain = (text or "").strip()
+    plain = re.sub(r"\n{3,}", "\n\n", plain).strip()
+    return plain
+
+
+def slim_html_to_plain_text_page(
+    html: str,
+    url: str,
+    title_hint: str,
+    max_text_chars: int,
+) -> dict[str, Any]:
+    """抓取得到的 HTML → 阅读向瘦身 → 去标签纯文本（不调用概括 LLM）。"""
+    slim = slim_page_for_reading(html, url)
+    page_title = (slim.get("title") or "").strip() or (title_hint or "").strip()
+    main = slim.get("main_text") or ""
+    plain = strip_residual_html_to_plain_text(main)
+    if not plain.strip():
+        return {
+            "url": url,
+            "title": page_title or "(无标题)",
+            "error": "瘦身后正文为空或无法抽取",
+            "text_plain": "",
+            "slimmed_with": slim.get("slimmed_with") or "none",
+            "truncated": False,
+        }
+    truncated = False
+    if len(plain) > max_text_chars:
+        plain = plain[:max_text_chars] + "\n...(已截断)"
+        truncated = True
+    return {
+        "url": url,
+        "title": page_title or "(无标题)",
+        "error": "",
+        "text_plain": plain,
+        "slimmed_with": slim.get("slimmed_with") or "none",
+        "truncated": truncated,
+    }
+
+
+def _plain_row_failed(url: str, title: str, err: str) -> dict[str, Any]:
+    return {
+        "url": url,
+        "title": title or "",
+        "error": err or "抓取失败",
+        "text_plain": "",
+        "slimmed_with": "none",
+        "truncated": False,
+    }
+
+
+def _plain_row_placeholder(it: dict[str, Any]) -> dict[str, Any]:
+    u = (it.get("url") or "").strip()
+    return {
+        "url": u,
+        "title": str(it.get("title") or ""),
+        "error": "无 URL" if not u else "",
+        "text_plain": "",
+        "slimmed_with": "none",
+        "truncated": False,
+    }
+
+
+async def _playwright_tab_get_html_after_load(page: Any, url: str) -> tuple[str | None, str | None]:
+    """单 tab：加载 URL 后返回整页 HTML；失败返回 (None, error)。"""
+    try:
+        await page.goto(url, wait_until="domcontentloaded", timeout=_FETCH_TIMEOUT_SEC * 1000)
+        try:
+            await page.wait_for_load_state("load", timeout=_FETCH_TIMEOUT_SEC * 1000)
+        except Exception:
+            pass
+        html = await page.content()
+        return html, None
+    except Exception as e:
+        return None, str(e)
+
+
+async def _plain_pages_browser_per_tab(
+    valid: list[tuple[str, str, str]],
+    *,
+    headless: bool,
+    max_text_chars: int,
+) -> list[tuple[str, dict[str, Any]]]:
+    """与 _read_pages_browser_per_tab 同浏览器并行模型，仅产出纯文本页结果。"""
+    try:
+        from playwright.async_api import async_playwright
+    except ImportError:
+        pairs: list[tuple[str, dict[str, Any]]] = []
+        for rk, url, title in valid:
+            d = _plain_row_failed(url, title, "未安装 playwright")
+            pairs.append((rk, d))
+        return pairs
+    if not valid:
+        return []
+    proxy = get_playwright_proxy()
+    async with async_playwright() as p:
+        try:
+            browser = await p.chromium.launch(headless=headless, channel="chrome")
+        except Exception:
+            browser = await p.chromium.launch(headless=headless)
+        context = await browser.new_context(
+            user_agent=_USER_AGENT,
+            viewport={"width": 1280, "height": 720},
+            locale="zh-CN",
+            proxy=proxy,
+        )
+        try:
+            pages = [await context.new_page() for _ in valid]
+
+            async def tab_pipeline(slot: int) -> tuple[str, dict[str, Any]]:
+                result_key, url, title = valid[slot][0], valid[slot][1], valid[slot][2]
+                page = pages[slot]
+                html, err = await _playwright_tab_get_html_after_load(page, url)
+                if err or html is None:
+                    return (result_key, _plain_row_failed(url, title, err or "抓取失败"))
+                merged = slim_html_to_plain_text_page(html, url, title, max_text_chars)
+                return (result_key, merged)
+
+            results = await asyncio.gather(
+                *[tab_pipeline(i) for i in range(len(valid))],
+                return_exceptions=True,
+            )
+            out_pairs: list[tuple[str, dict[str, Any]]] = []
+            for i, r in enumerate(results):
+                result_key, url, title = valid[i][0], valid[i][1], valid[i][2]
+                if isinstance(r, BaseException):
+                    err_d = _plain_row_failed(url, title, str(r))
+                    out_pairs.append((result_key, err_d))
+                else:
+                    out_pairs.append(r)
+            return out_pairs
+        finally:
+            await context.close()
+            await browser.close()
+
+
+async def fetch_pages_plain_text_parallel(
+    items: list[dict[str, Any]],
+    *,
+    use_browser: bool = True,
+    headless: bool = True,
+    max_text_chars: int = _READER_MAX_TEXT_CHARS,
+) -> dict[str, Any]:
+    """
+    并行抓取多 URL：与 read_pages 相同的抓取与 slim_page_for_reading 瘦身，但不调用概括 LLM；
+    对瘦身后正文再 strip_residual_html_to_plain_text，供 Agent 直接阅读。
+
+    返回 { success, pages }，pages 的键与 read_pages 的 readings 一致（URL / __no_url__:i / 重复 URL 的 url::__i）。
+    """
+    if not isinstance(items, list):
+        return {"success": False, "error": "items 不能为空，且需为列表"}
+    if not items:
+        return {"success": False, "error": "items 不能为空，且需为列表"}
+    keys = _reading_keys_for_items(items)
+    indexed = [(i, (it.get("url") or "").strip(), it.get("title", "")) for i, it in enumerate(items)]
+    valid = [(keys[i], url, title) for i, url, title in indexed if url]
+
+    out: dict[str, Any] = {keys[i]: _plain_row_placeholder(items[i]) for i in range(len(items))}
+
+    if not valid:
+        return {"success": True, "pages": out}
+
+    if use_browser:
+        pairs = await _plain_pages_browser_per_tab(
+            valid,
+            headless=headless,
+            max_text_chars=max_text_chars,
+        )
+        for result_key, merged in pairs:
+            out[result_key] = merged
+        return {"success": True, "pages": out}
+
+    async def _http_plain_one(slot: int) -> tuple[str, dict[str, Any]]:
+        result_key, url, title = valid[slot][0], valid[slot][1], valid[slot][2]
+        raw = await asyncio.to_thread(_fetch_page, url)
+        html, err = raw if isinstance(raw, tuple) else ("", str(raw))
+        if err:
+            return (result_key, _plain_row_failed(url, title, err))
+        merged = slim_html_to_plain_text_page(html, url, title, max_text_chars)
+        return (result_key, merged)
+
+    http_results = await asyncio.gather(
+        *[_http_plain_one(i) for i in range(len(valid))],
+        return_exceptions=True,
+    )
+    for i, r in enumerate(http_results):
+        result_key, url, title = valid[i][0], valid[i][1], valid[i][2]
+        if isinstance(r, BaseException):
+            out[result_key] = _plain_row_failed(url, title, str(r))
+        else:
+            out[r[0]] = r[1]
+    return {"success": True, "pages": out}
 
 
 def _parse_reading_result_json(raw: str) -> dict[str, Any]:

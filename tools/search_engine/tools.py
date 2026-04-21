@@ -14,7 +14,11 @@ from typing import Any
 from .engine_crawler import web_search, pick_top_n_results_via_llm_mask
 from .tencent_search import tencent_web_search
 from .serpapi_search import serpapi_web_search
-from tools.web_reading import read_pages_with_goal_parallel
+from tools.web_reading.goal_reading import (
+    _READER_MAX_TEXT_CHARS,
+    fetch_pages_plain_text_parallel,
+    read_pages_with_goal_parallel,
+)
 
 # 百度临时链接解析：并行将 baidu.com/link?url=... 解析为最终 URL
 _RESOLVE_TIMEOUT = 8
@@ -258,6 +262,44 @@ async def goal_reading_handler(
             stream_sink=stream_sink,
         )
         return {"success": True, "readings": readings}
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
+
+_READER_PLAIN_MAX_CHARS = 500_000
+
+
+async def fetch_pages_plain_text_handler(
+    items: list[dict[str, Any]] | None = None,
+    *,
+    use_browser: bool | None = None,
+    headless: bool | None = None,
+    max_text_chars: int | None = None,
+) -> dict[str, Any]:
+    """
+    批量并行抓取页面「原文」：与 read_pages 相同的 Playwright/HTTP 抓取与 slim_page_for_reading 瘦身，
+    但不调用概括 LLM；瘦身后用纯代码去残留 HTML 标签得到 text_plain。供 Agent 需逐字阅读原文时使用。
+    """
+    if items is None or not isinstance(items, list):
+        return {"success": False, "error": "items 不能为空，且需为列表"}
+    if not items:
+        return {"success": False, "error": "items 不能为空，且需为列表"}
+    use_browser_val = use_browser if use_browser is not None else True
+    headless_val = headless if headless is not None else True
+    max_c = _READER_MAX_TEXT_CHARS
+    if max_text_chars is not None:
+        try:
+            max_c = int(max_text_chars)
+        except (TypeError, ValueError):
+            max_c = _READER_MAX_TEXT_CHARS
+    max_c = max(1000, min(max_c, _READER_PLAIN_MAX_CHARS))
+    try:
+        return await fetch_pages_plain_text_parallel(
+            items,
+            use_browser=use_browser_val,
+            headless=headless_val,
+            max_text_chars=max_c,
+        )
     except Exception as e:
         return {"success": False, "error": str(e)}
 
