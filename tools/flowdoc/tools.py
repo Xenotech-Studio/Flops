@@ -9,7 +9,16 @@ from collections import defaultdict
 from datetime import datetime, timezone
 from typing import Dict, List, Optional, Set, Tuple
 
-from tools.flowdoc.client import create_document, create_tree_item, delete_item, get_tree, move_item
+from tools.flowdoc.client import (
+    create_document,
+    create_tree_item,
+    delete_item,
+    get_item,
+    get_tree,
+    move_item,
+    promote_subdoc_to_tree,
+    update_tree_item,
+)
 from tools.flowdoc.crawler import crawl_export_doc, crawl_import_to_doc
 from tools.utils import truncate_tool_output
 
@@ -470,9 +479,10 @@ async def get_doc_tree_handler(
         "success": True,
         "tree": tree_text,
         "meta": meta,
-        "message": (
+            "message": (
             f"共 {meta['node_count']} 个节点，{meta['root_count']} 个根；"
-            "括号内为完整节点 id（可直接用于 read_doc、create_doc_from_md、create_folder、write_doc_as_md、edit_doc_as_md、patch_doc_as_md、delete_doc、move_doc、parent_id）。"
+            "括号内为完整节点 id（可直接用于 read_doc、create_doc_from_md、create_folder、doc_create_subdoc、doc_manage_subdoc、"
+            "doc_paper_create_note_subdoc、doc_paper_create_exp_subdoc、write_doc_as_md、edit_doc_as_md、patch_doc_as_md、delete_doc、move_doc、parent_id）。"
         ),
     }
     return truncate_tool_output(result)
@@ -933,3 +943,220 @@ async def patch_doc_as_md_handler(
     out["affected_blocks"] = abx if isinstance(abx, list) else []
     out["change_digests"] = change_digests
     return out
+
+
+_SUBDOC_ANCHOR_TYPES = frozenset({"document", "transcription", "webpage", "paper"})
+
+_DEFAULT_SUBDOC_DISPLAY_NAMES = {
+    "document": "新文档",
+    "webpage": "新网页",
+    "transcription": "新录音转写",
+    "paper": "新 PDF 论文",
+}
+
+
+def _item_is_embedded_subdoc(item: dict) -> bool:
+    m = item.get("meta") if isinstance(item.get("meta"), dict) else {}
+    return bool(m.get("subdocOf"))
+
+
+def _paper_non_richtext_subdoc_default_name(subdoc_type: str) -> str:
+    return {
+        "webpage": "WEB",
+        "transcription": "REC",
+        "paper": "REF",
+    }.get(subdoc_type, _DEFAULT_SUBDOC_DISPLAY_NAMES.get(subdoc_type, "未命名"))
+
+
+TOOL_DOC_CREATE_SUBDOC = {
+    "type": "function",
+    "function": {
+        "name": "doc_create_subdoc",
+        "description": (
+            "在支持内嵌文档的**锚点**下新建一条 subdoc（不出现在侧栏树，挂在宿主 meta.subdocs）。"
+            "锚点类型：document / transcription / webpage / paper（与 FlowDoc 一致）。"
+            "**paper 下若要新建富文本（document）内嵌稿**，勿用本工具，须用 **doc_paper_create_note_subdoc** / **doc_paper_create_exp_subdoc**。"
+            "本工具适用于 **webpage** 等锚点下新建网页/转写/论文子文档，或 paper 锚点下新建 **非 document** 类型子文档；"
+            "未传 name 时使用与客户端「新建内嵌文档」一致的默认标题（webpage 锚点下如「新网页」；paper 下网页/转写/论文子稿默认 WEB/REC/REF）。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "parent_id": {
+                    "type": "string",
+                    "description": "锚点文档节点 id（须为可挂 subdoc 的类型，且不能本身是别人的 subdoc）。",
+                },
+                "subdoc_type": {
+                    "type": "string",
+                    "description": "内嵌条目类型：document | webpage | transcription | paper。",
+                    "enum": ["document", "webpage", "transcription", "paper"],
+                },
+                "name": {
+                    "type": "string",
+                    "description": "可选。树中与 tab 上显示的标题；省略则用默认名。",
+                },
+            },
+            "required": ["parent_id", "subdoc_type"],
+        },
+    },
+}
+
+TOOL_DOC_MANAGE_SUBDOC = {
+    "type": "function",
+    "function": {
+        "name": "doc_manage_subdoc",
+        "description": (
+            "对内嵌文档（subdoc）做**罕见**操作：**delete** 永久删除；**promote_to_tree** 转为侧栏普通节点（与锚点同级、紧挨其后）。"
+            "subdoc_id 为内嵌文档自己的节点 id（read_doc / get_doc_tree 可见；subdoc 亦可能有独立 id）。"
+            "须该条目 meta.subdocOf 指向宿主；否则报错。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "subdoc_id": {"type": "string", "description": "内嵌文档条目 id。"},
+                "action": {
+                    "type": "string",
+                    "description": "delete：删除内嵌文档；promote_to_tree：移入侧栏树。",
+                    "enum": ["delete", "promote_to_tree"],
+                },
+            },
+            "required": ["subdoc_id", "action"],
+        },
+    },
+}
+
+
+async def doc_create_subdoc_handler(
+    parent_id: str,
+    subdoc_type: str,
+    name: Optional[str] = None,
+    *,
+    base_url: str,
+    auth_header: str,
+) -> dict:
+    pid = (parent_id or "").strip()
+    st = (subdoc_type or "").strip()
+    if not pid:
+        return {"success": False, "error": "parent_id 不能为空"}
+    if st not in ("document", "webpage", "transcription", "paper"):
+        return {"success": False, "error": f"不支持的 subdoc_type: {st}"}
+    try:
+        parent = await get_item(base_url, auth_header, pid)
+    except Exception as e:
+        return {"success": False, "error": f"无法读取父节点: {e}"}
+    ptype = str(parent.get("type") or "")
+    if ptype not in _SUBDOC_ANCHOR_TYPES:
+        return {"success": False, "error": f"父类型「{ptype}」不能挂内嵌文档"}
+    if _item_is_embedded_subdoc(parent):
+        return {"success": False, "error": "父节点本身是内嵌文档，不能再建 subdoc"}
+    if ptype == "paper" and st == "document":
+        return {
+            "success": False,
+            "error": "论文下的富文本内嵌文档请用 doc_paper_create_note_subdoc / doc_paper_create_exp_subdoc。",
+        }
+
+    nm = (name or "").strip() if name is not None else ""
+    if nm:
+        final_name = nm
+    else:
+        final_name = (
+            _paper_non_richtext_subdoc_default_name(st)
+            if ptype == "paper"
+            else _DEFAULT_SUBDOC_DISPLAY_NAMES.get(st, "未命名")
+        )
+
+    try:
+        item = await create_tree_item(
+            base_url,
+            auth_header,
+            final_name,
+            st,
+            parent_id=pid,
+            skip_tree_attach=True,
+        )
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+    sid = str(item.get("id") or "").strip()
+    if not sid:
+        return {"success": False, "error": "创建后未返回 subdoc id"}
+    return truncate_tool_output(
+        {
+            "success": True,
+            "subdoc_id": sid,
+            "doc_id": sid,
+            "parent_id": pid,
+            "subdoc_type": st,
+            "title": final_name,
+            "message": f"已创建内嵌文档 subdoc_id={sid}（类型 {st}）。",
+        }
+    )
+
+
+async def doc_manage_subdoc_handler(
+    subdoc_id: str,
+    action: str,
+    *,
+    base_url: str,
+    auth_header: str,
+) -> dict:
+    sid = (subdoc_id or "").strip()
+    act = (action or "").strip().lower()
+    if not sid:
+        return {"success": False, "error": "subdoc_id 不能为空"}
+    if act not in ("delete", "promote_to_tree"):
+        return {"success": False, "error": "action 须为 delete 或 promote_to_tree"}
+
+    try:
+        sub = await get_item(base_url, auth_header, sid)
+    except Exception as e:
+        return {"success": False, "error": f"无法读取 subdoc: {e}"}
+    sm = sub.get("meta") if isinstance(sub.get("meta"), dict) else {}
+    anchor_id = str(sm.get("subdocOf") or "").strip()
+    if not anchor_id:
+        return {"success": False, "error": "该节点不是内嵌文档（缺少 meta.subdocOf）"}
+
+    if act == "promote_to_tree":
+        try:
+            promoted = await promote_subdoc_to_tree(base_url, auth_header, sid)
+        except Exception as e:
+            return {"success": False, "error": str(e)}
+        return truncate_tool_output(
+            {
+                "success": True,
+                "action": act,
+                "subdoc_id": sid,
+                "item": promoted,
+                "message": "已将该内嵌文档移入侧栏树（与锚点同级，紧挨其后）。",
+            }
+        )
+
+    try:
+        parent = await get_item(base_url, auth_header, anchor_id)
+    except Exception as e:
+        return {"success": False, "error": f"无法读取锚点文档: {e}"}
+    pm = dict(parent.get("meta") or {})
+    raw_subs = pm.get("subdocs")
+    if not isinstance(raw_subs, list):
+        raw_subs = []
+    new_subs = [
+        x
+        for x in raw_subs
+        if not (isinstance(x, dict) and str(x.get("id") or "").strip() == sid)
+    ]
+    try:
+        await update_tree_item(base_url, auth_header, anchor_id, meta={**pm, "subdocs": new_subs})
+    except Exception as e:
+        return {"success": False, "error": f"更新锚点 meta.subdocs 失败: {e}"}
+    try:
+        await delete_item(base_url, auth_header, sid)
+    except Exception as e:
+        return {"success": False, "error": f"删除子文档失败（锚点 meta 已从列表移除）: {e}"}
+    return truncate_tool_output(
+        {
+            "success": True,
+            "action": act,
+            "subdoc_id": sid,
+            "anchor_id": anchor_id,
+            "message": "已删除该内嵌文档。",
+        }
+    )

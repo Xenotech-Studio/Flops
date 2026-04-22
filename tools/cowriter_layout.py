@@ -17,6 +17,9 @@ FLOWDOC_COWRITER_TOOLS = frozenset(
         "doc_paper_read",
         "doc_paper_bake_html",
         "doc_paper_import_from_pdf_url",
+        "doc_create_subdoc",
+        "doc_paper_create_note_subdoc",
+        "doc_paper_create_exp_subdoc",
     }
 )
 
@@ -147,8 +150,14 @@ def apply_cowriter_layout_after_flowdoc_tool(
         parsed_args = {}
     if not isinstance(result, dict):
         result = {}
-    if tool_name in ("doc_paper_import_from_pdf_url", "create_doc_from_md"):
-        doc_id = str(result.get("doc_id") or result.get("item_id") or "").strip()
+    if tool_name in (
+        "doc_paper_import_from_pdf_url",
+        "create_doc_from_md",
+        "doc_create_subdoc",
+        "doc_paper_create_note_subdoc",
+        "doc_paper_create_exp_subdoc",
+    ):
+        doc_id = str(result.get("doc_id") or result.get("subdoc_id") or result.get("item_id") or "").strip()
     else:
         doc_id = _doc_id_from_args(parsed_args)
     if not doc_id:

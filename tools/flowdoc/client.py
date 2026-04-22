@@ -71,15 +71,24 @@ async def create_tree_item(
     name: str,
     item_type: str,
     parent_id: Optional[str] = None,
+    *,
+    skip_tree_attach: bool = False,
 ) -> dict:
-    """在 FlowDoc 文档树中创建任意类型节点（document / folder / paper / …），返回 item。"""
+    """在 FlowDoc 文档树中创建任意类型节点（document / folder / paper / …），返回 item。
+
+    skip_tree_attach=True：创建内嵌文档（subdoc），写入父级 meta.subdocs，不出现在侧栏树；须提供 parent_id。
+    """
     if not base_url:
         raise ValueError("FLOWDOC_API_BASE_URL is not set")
     t = str(item_type or "").strip()
     if t not in ("document", "folder", "transcription", "webpage", "paper"):
         raise ValueError(f"unsupported item type: {item_type}")
     pid = str(parent_id).strip() if parent_id else None
+    if skip_tree_attach and not pid:
+        raise ValueError("parent_id is required when skip_tree_attach=True")
     body: dict = {"name": str(name or "").strip() or "未命名", "type": t, "parentId": pid}
+    if skip_tree_attach:
+        body["skipTreeAttach"] = True
     async with httpx.AsyncClient() as client:
         r = await client.post(
             f"{base_url.rstrip('/')}/api/tree/item",
@@ -189,3 +198,27 @@ async def move_item(base_url: str, auth_header: str, item_id: str, parent_id: st
         if not data.get("ok"):
             raise Exception(data.get("error", "Failed to move item"))
         return data.get("item", {})
+
+
+async def promote_subdoc_to_tree(base_url: str, auth_header: str, item_id: str) -> dict:
+    """将内嵌文档移入侧栏树（与锚点同级）；对应 POST /api/tree/item/{id}/promote-subdoc。"""
+    if not base_url:
+        raise ValueError("FLOWDOC_API_BASE_URL is not set")
+    iid = str(item_id or "").strip()
+    if not iid:
+        raise ValueError("item_id is required")
+    async with httpx.AsyncClient() as client:
+        r = await client.post(
+            f"{base_url.rstrip('/')}/api/tree/item/{iid}/promote-subdoc",
+            headers=_headers(auth_header),
+            json={},
+            timeout=60.0,
+        )
+        r.raise_for_status()
+        data = r.json()
+        if not data.get("ok"):
+            raise Exception(data.get("error", "Failed to promote subdoc"))
+        item = data.get("item")
+        if not isinstance(item, dict):
+            raise Exception("Invalid item in promote-subdoc response")
+        return item

@@ -122,10 +122,14 @@ from tools.cowriter_layout import apply_cowriter_layout_after_flowdoc_tool
 from tools.flowdoc.client import get_item as flowdoc_client_get_item
 from tools.flowdoc.paper_tools import (
     TOOL_DOC_PAPER_BAKE_HTML,
+    TOOL_DOC_PAPER_CREATE_EXP_SUBDOC,
+    TOOL_DOC_PAPER_CREATE_NOTE_SUBDOC,
     TOOL_DOC_PAPER_GET_SECTIONS,
     TOOL_DOC_PAPER_IMPORT_FROM_PDF_URL,
     TOOL_DOC_PAPER_READ,
     doc_paper_bake_html_handler,
+    doc_paper_create_exp_subdoc_handler,
+    doc_paper_create_note_subdoc_handler,
     doc_paper_get_sections_handler,
     doc_paper_import_from_pdf_url_handler,
     doc_paper_read_handler,
@@ -134,6 +138,8 @@ from tools.flowdoc.tools import (
     TOOL_CREATE_DOC_FROM_MD,
     TOOL_CREATE_FOLDER,
     TOOL_DELETE_DOC,
+    TOOL_DOC_CREATE_SUBDOC,
+    TOOL_DOC_MANAGE_SUBDOC,
     TOOL_EDIT_DOC_AS_MD,
     TOOL_GET_DOC_TREE,
     TOOL_MOVE_DOC,
@@ -145,6 +151,8 @@ from tools.flowdoc.tools import (
     create_doc_from_md_handler,
     create_folder_handler,
     delete_doc_handler,
+    doc_create_subdoc_handler,
+    doc_manage_subdoc_handler,
     edit_doc_as_md_handler,
     get_doc_tree_handler,
     move_doc_handler,
@@ -878,6 +886,30 @@ def init_tool_registry():
         "doc_paper_import_from_pdf_url",
         TOOL_DOC_PAPER_IMPORT_FROM_PDF_URL,
         doc_paper_import_from_pdf_url_handler,
+    )
+    register_tool(
+        "/tools/flowdoc",
+        "doc_create_subdoc",
+        TOOL_DOC_CREATE_SUBDOC,
+        doc_create_subdoc_handler,
+    )
+    register_tool(
+        "/tools/flowdoc",
+        "doc_manage_subdoc",
+        TOOL_DOC_MANAGE_SUBDOC,
+        doc_manage_subdoc_handler,
+    )
+    register_tool(
+        "/tools/flowdoc",
+        "doc_paper_create_note_subdoc",
+        TOOL_DOC_PAPER_CREATE_NOTE_SUBDOC,
+        doc_paper_create_note_subdoc_handler,
+    )
+    register_tool(
+        "/tools/flowdoc",
+        "doc_paper_create_exp_subdoc",
+        TOOL_DOC_PAPER_CREATE_EXP_SUBDOC,
+        doc_paper_create_exp_subdoc_handler,
     )
 
     # 临时流式测试工具（需打开「开发/测试工具包」/tools/dev）
@@ -2448,6 +2480,80 @@ async def execute_tool(
                         title=tit,
                         try_bake_html=bool(tbh),
                     )
+            elif function_name == "doc_create_subdoc":
+                base_url, auth_header = _get_flowdoc_config(
+                    user_id, conversation_id, flops_authorization=flops_authorization
+                )
+                if not base_url:
+                    result = {"success": False, "error": "未配置 FLOWDOC_API_BASE_URL"}
+                elif not auth_header:
+                    result = {"success": False, "error": "未配置 FlowDoc 认证"}
+                else:
+                    args = arguments if isinstance(arguments, dict) else {}
+                    parent_for_sd = (args.get("parent_id") or "") or ""
+                    subdoc_t = (args.get("subdoc_type") or "") or ""
+                    raw_name = args.get("name")
+                    if raw_name is None or raw_name == "":
+                        name_opt = None
+                    else:
+                        name_opt = str(raw_name).strip() or None
+                    result = await doc_create_subdoc_handler(
+                        parent_id=parent_for_sd,
+                        subdoc_type=subdoc_t,
+                        name=name_opt,
+                        base_url=base_url,
+                        auth_header=auth_header,
+                    )
+            elif function_name == "doc_manage_subdoc":
+                base_url, auth_header = _get_flowdoc_config(
+                    user_id, conversation_id, flops_authorization=flops_authorization
+                )
+                if not base_url:
+                    result = {"success": False, "error": "未配置 FLOWDOC_API_BASE_URL"}
+                elif not auth_header:
+                    result = {"success": False, "error": "未配置 FlowDoc 认证"}
+                else:
+                    args = arguments if isinstance(arguments, dict) else {}
+                    sd_id = (args.get("subdoc_id") or "") or ""
+                    sd_action = (args.get("action") or "") or ""
+                    result = await doc_manage_subdoc_handler(
+                        subdoc_id=sd_id,
+                        action=sd_action,
+                        base_url=base_url,
+                        auth_header=auth_header,
+                    )
+            elif function_name == "doc_paper_create_note_subdoc":
+                base_url, auth_header = _get_flowdoc_config(
+                    user_id, conversation_id, flops_authorization=flops_authorization
+                )
+                if not base_url:
+                    result = {"success": False, "error": "未配置 FLOWDOC_API_BASE_URL"}
+                elif not auth_header:
+                    result = {"success": False, "error": "未配置 FlowDoc 认证"}
+                else:
+                    args = arguments if isinstance(arguments, dict) else {}
+                    pid_paper = (args.get("paper_doc_id") or "") or ""
+                    result = await doc_paper_create_note_subdoc_handler(
+                        pid_paper,
+                        base_url=base_url,
+                        auth_header=auth_header,
+                    )
+            elif function_name == "doc_paper_create_exp_subdoc":
+                base_url, auth_header = _get_flowdoc_config(
+                    user_id, conversation_id, flops_authorization=flops_authorization
+                )
+                if not base_url:
+                    result = {"success": False, "error": "未配置 FLOWDOC_API_BASE_URL"}
+                elif not auth_header:
+                    result = {"success": False, "error": "未配置 FlowDoc 认证"}
+                else:
+                    args = arguments if isinstance(arguments, dict) else {}
+                    pid_paper = (args.get("paper_doc_id") or "") or ""
+                    result = await doc_paper_create_exp_subdoc_handler(
+                        pid_paper,
+                        base_url=base_url,
+                        auth_header=auth_header,
+                    )
             elif function_name == "typer_test":
                 msg = (arguments.get("message") if isinstance(arguments, dict) else None) or ""
                 delay = float(arguments.get("delay_per_char", 0.05)) if isinstance(arguments, dict) else 0.05
@@ -3520,6 +3626,10 @@ TOOLS_TESTABLE = frozenset({
     "doc_paper_read",
     "doc_paper_bake_html",
     "doc_paper_import_from_pdf_url",
+    "doc_create_subdoc",
+    "doc_manage_subdoc",
+    "doc_paper_create_note_subdoc",
+    "doc_paper_create_exp_subdoc",
     "get_tasks", "list_flowtask_projects", "show_task_tree_in_project",
 })
 
@@ -3671,6 +3781,10 @@ async def test_tool(
         "doc_paper_read",
         "doc_paper_bake_html",
         "doc_paper_import_from_pdf_url",
+        "doc_create_subdoc",
+        "doc_manage_subdoc",
+        "doc_paper_create_note_subdoc",
+        "doc_paper_create_exp_subdoc",
     ):
         if domain_path != "/tools/flowdoc":
             raise HTTPException(

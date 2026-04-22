@@ -39,7 +39,7 @@ DOMAIN_INFO = {
     },
     "/tools/flowdoc": {
         "name": "FlowDoc 文档工具包",
-        "description": "与 FlowDoc 协作：文档树、录音式写文、读全文；**paper** 节点用 doc_paper_get_sections / doc_paper_read / doc_paper_bake_html（arxiv HTML 缓存）；从 **PDF URL** 导入为 paper 用 **doc_paper_import_from_pdf_url**（下载后重传 COS，与聊天附件 URL 隔离）。改已有正文以 edit/patch 为主，write 整篇覆盖仅少数例外。写/编前须先 read_doc 同一篇；写成功后下一笔编辑须再读。读完后少铺垫、尽快调工具。需 FlowDoc 与 Redis。",
+        "description": "与 FlowDoc 协作：文档树、录音式写文、读全文；**内嵌文档**用 **doc_create_subdoc**（webpage 等锚点；paper 下富文本须 **doc_paper_create_note_subdoc** / **doc_paper_create_exp_subdoc**）、**doc_manage_subdoc**（删除或 promote 转普通节点）；**paper** 节点用 doc_paper_get_sections / doc_paper_read / doc_paper_bake_html（arxiv HTML 缓存）；从 **PDF URL** 导入为 paper 用 **doc_paper_import_from_pdf_url**（下载后重传 COS，与聊天附件 URL 隔离）。改已有正文以 edit/patch 为主，write 整篇覆盖仅少数例外。写/编前须先 read_doc 同一篇；写成功后下一笔编辑须再读。读完后少铺垫、尽快调工具。需 FlowDoc 与 Redis。",
     },
     "/tools/skills": {
         "name": "Skills 工具包",
@@ -97,6 +97,7 @@ PACKAGE_SYSTEM_PROMPTS = {
 **新建文档**：用 **`create_doc_from_md`**（`parent_id`、`title`、可选 **`initial_content_from_md`**）一次完成创建与初稿；需要空文档则省略初稿或传空字符串，再按需 `read_doc` / `edit_doc_as_md`。
 **新建文件夹**：用 **`create_folder`**（`name`、可选 **`parent_id`**；根下可省略 parent_id）。
 **编辑**：`edit_doc_as_md` 单次替换；`patch_doc_as_md` 按顺序多处替换，任一步失败则整次不写回（勿让后一步的 old 只落在此前 new 里）。服务端对 `old_string` 有界容错（弯直引号、换行、NBSP、零宽与常见全半角标点等），仍以 read 正文为准。
+**内嵌文档（subdoc）**：挂在锚点 `meta.subdocs`，侧栏不单独列出。**新建**：普通锚点（如 **webpage**）用 **`doc_create_subdoc`**（`parent_id`、`subdoc_type`：document/webpage/transcription/paper，可选 `name`）。**paper 下富文本**必须用 **`doc_paper_create_note_subdoc`** / **`doc_paper_create_exp_subdoc`**（固定 NOTE / EXP 稿，与客户端一致；勿对 paper 用 `doc_create_subdoc` 建 document）。**删除或转为树中普通文档**（少见）：**`doc_manage_subdoc`**（`subdoc_id`、`action`：`delete` | `promote_to_tree`）。
 **Paper（论文）**：树中类型为 paper 的节点**不要**用 `read_doc`（那是富文本 Markdown）。须 `doc_paper_get_sections` 取章节结构（仅已缓存 HTML）；若 `error_code=html_not_cached` 则 `doc_paper_bake_html` 抓取后再读。无 HTML 版时 `no_html_available`。读正文用 `doc_paper_read`（可 `section_id` / `outline_index` / `section_path` 如 [\"3\",\"2\"]）。**从 PDF URL（含聊天 COS 附件）新建 paper**：`doc_paper_import_from_pdf_url`（服务端重新上传 COS 后再绑定 pdf_url，勿把附件 URL 当最终论文 URL）。""",
     "/tools/skills": """
 ## Skills 工具包（已打开）

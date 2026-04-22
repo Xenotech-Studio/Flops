@@ -399,3 +399,158 @@ async def doc_paper_import_from_pdf_url_handler(
             )
 
     return truncate_tool_output(out)
+
+
+TOOL_DOC_PAPER_CREATE_NOTE_SUBDOC = {
+    "type": "function",
+    "function": {
+        "name": "doc_paper_create_note_subdoc",
+        "description": (
+            "在 **paper（论文）** 锚点下创建或复用一条 **NOTE** 富文本内嵌文档（FlowDoc document subdoc，与客户端首条富文本子稿同名）。"
+            "若已存在显示名为 NOTE 的 document subdoc，则返回其 id（幂等）。"
+            "勿用 doc_create_subdoc 在 paper 下建 document。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "paper_doc_id": {
+                    "type": "string",
+                    "description": "paper 节点 id（get_doc_tree）。",
+                },
+            },
+            "required": ["paper_doc_id"],
+        },
+    },
+}
+
+TOOL_DOC_PAPER_CREATE_EXP_SUBDOC = {
+    "type": "function",
+    "function": {
+        "name": "doc_paper_create_exp_subdoc",
+        "description": (
+            "在 **paper（论文）** 锚点下创建或复用一条 **EXP** 富文本内嵌文档（与客户端第二条富文本子稿同名）。"
+            "若已存在显示名为 EXP 的 document subdoc，则返回其 id（幂等）。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "paper_doc_id": {
+                    "type": "string",
+                    "description": "paper 节点 id（get_doc_tree）。",
+                },
+            },
+            "required": ["paper_doc_id"],
+        },
+    },
+}
+
+
+def _paper_item_is_subdoc(item: dict) -> bool:
+    m = item.get("meta") if isinstance(item.get("meta"), dict) else {}
+    return bool(m.get("subdocOf"))
+
+
+async def _paper_richtext_subdoc_id_by_exact_name(
+    base_url: str,
+    auth_header: str,
+    paper_item: dict,
+    exact_name: str,
+) -> Optional[str]:
+    want = (exact_name or "").strip()
+    if not want:
+        return None
+    meta = paper_item.get("meta") if isinstance(paper_item.get("meta"), dict) else {}
+    subs = meta.get("subdocs")
+    if not isinstance(subs, list):
+        return None
+    for ref in subs:
+        if not isinstance(ref, dict) or ref.get("type") != "document":
+            continue
+        sid = str(ref.get("id") or "").strip()
+        if not sid:
+            continue
+        try:
+            child = await get_item(base_url, auth_header, sid)
+        except Exception:
+            continue
+        if (child.get("name") or "").strip() == want:
+            return sid
+    return None
+
+
+async def _ensure_paper_richtext_subdoc(
+    base_url: str,
+    auth_header: str,
+    paper_doc_id: str,
+    fixed_title: str,
+) -> Dict[str, Any]:
+    pid = (paper_doc_id or "").strip()
+    if not pid:
+        return {"success": False, "error": "paper_doc_id 不能为空"}
+    try:
+        parent = await get_item(base_url, auth_header, pid)
+    except Exception as e:
+        return {"success": False, "error": f"无法读取 paper 节点: {e}"}
+    if str(parent.get("type") or "") != "paper":
+        return {"success": False, "error": "paper_doc_id 须指向 paper 类型节点"}
+    if _paper_item_is_subdoc(parent):
+        return {"success": False, "error": "不能在另一篇 subdoc 上再建内嵌文档"}
+
+    title = (fixed_title or "").strip()
+    existing = await _paper_richtext_subdoc_id_by_exact_name(base_url, auth_header, parent, title)
+    if existing:
+        return truncate_tool_output(
+            {
+                "success": True,
+                "subdoc_id": existing,
+                "doc_id": existing,
+                "already_existed": True,
+                "title": title,
+                "parent_paper_id": pid,
+                "message": f"已存在名为「{title}」的富文本内嵌文档，返回 subdoc_id={existing}。",
+            }
+        )
+
+    try:
+        item = await create_tree_item(
+            base_url,
+            auth_header,
+            title,
+            "document",
+            parent_id=pid,
+            skip_tree_attach=True,
+        )
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+    sid = str(item.get("id") or "").strip()
+    if not sid:
+        return {"success": False, "error": "创建 subdoc 后未返回 id"}
+    return truncate_tool_output(
+        {
+            "success": True,
+            "subdoc_id": sid,
+            "doc_id": sid,
+            "already_existed": False,
+            "title": title,
+            "parent_paper_id": pid,
+            "message": f"已创建富文本内嵌文档「{title}」subdoc_id={sid}。",
+        }
+    )
+
+
+async def doc_paper_create_note_subdoc_handler(
+    paper_doc_id: str,
+    *,
+    base_url: str,
+    auth_header: str,
+) -> dict:
+    return await _ensure_paper_richtext_subdoc(base_url, auth_header, paper_doc_id, "NOTE")
+
+
+async def doc_paper_create_exp_subdoc_handler(
+    paper_doc_id: str,
+    *,
+    base_url: str,
+    auth_header: str,
+) -> dict:
+    return await _ensure_paper_richtext_subdoc(base_url, auth_header, paper_doc_id, "EXP")
