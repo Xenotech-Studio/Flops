@@ -1125,6 +1125,7 @@ async def doc_manage_subdoc_handler(
                 "success": True,
                 "action": act,
                 "subdoc_id": sid,
+                "anchor_id": anchor_id,
                 "item": promoted,
                 "message": "已将该内嵌文档移入侧栏树（与锚点同级，紧挨其后）。",
             }
