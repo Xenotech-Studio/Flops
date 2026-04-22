@@ -2662,3 +2662,219 @@ body:has(.settings-page) {
   border: 1px solid var(--color-border, #e5e7eb);
 }
 
+/* ── FlopsHub + Global skills new styles ── */
+
+.skills-hub-chip--global {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.skills-hub-registry-option-badge {
+  display: inline-block;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  background: var(--color-accent, #6366f1);
+  color: #fff;
+  border-radius: 4px;
+  padding: 1px 5px;
+  margin-left: 6px;
+  vertical-align: middle;
+}
+
+/* Purity badge */
+.skills-hub-purity-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 500;
+  border-radius: 5px;
+  padding: 2px 7px;
+  margin-top: 4px;
+}
+.skills-hub-purity-badge--pure {
+  background: hsl(145 60% 92%);
+  color: hsl(145 50% 30%);
+  border: 1px solid hsl(145 40% 78%);
+}
+.skills-hub-purity-badge--local {
+  background: hsl(28 80% 92%);
+  color: hsl(28 60% 35%);
+  border: 1px solid hsl(28 55% 75%);
+}
+
+/* Purity info block in detail modal */
+.skills-hub-purity-info {
+  margin: 10px 0 14px;
+}
+.skills-hub-purity-reasoning {
+  font-size: 12.5px;
+  color: var(--color-text-muted, #71717a);
+  margin: 6px 0 0;
+  line-height: 1.6;
+}
+
+/* Install to global button */
+.skills-hub-install-row--global {
+  margin-bottom: 8px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--color-border, #e5e7eb);
+}
+.skills-hub-primary-btn--global {
+  background: linear-gradient(135deg, hsl(245 70% 58%), hsl(220 80% 55%));
+}
+.skills-hub-primary-btn--global:hover:not(:disabled) {
+  background: linear-gradient(135deg, hsl(245 70% 52%), hsl(220 80% 49%));
+}
+
+/* Global skills panel */
+.skills-hub-global-section {
+  margin-bottom: 28px;
+}
+.skills-hub-global-section-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--color-text-strong, #18181b);
+  margin-bottom: 12px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--color-border, #e5e7eb);
+}
+.skills-hub-global-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 18px;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--color-bg-subtle, #f0f0f1);
+  border: 1px solid var(--color-border, #dde1e5);
+  border-radius: 99px;
+  padding: 0 5px;
+  color: var(--color-text-muted, #6b7280);
+  margin-left: 2px;
+}
+
+.skills-hub-card-grid--global {
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+}
+
+/* Native card badge */
+.skills-hub-card-badge--native {
+  display: inline-flex;
+  align-items: center;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  background: hsl(262 60% 92%);
+  color: hsl(262 50% 38%);
+  border: 1px solid hsl(262 40% 78%);
+  border-radius: 4px;
+  padding: 1px 6px;
+  margin-top: 3px;
+}
+.skills-hub-card-badge {
+  display: inline-block;
+}
+
+/* Global card layout */
+.skills-hub-card--global {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0;
+  padding: 12px 14px;
+  text-align: left;
+  cursor: default;
+}
+.skills-hub-card--native {
+  background: linear-gradient(135deg, hsl(262 35% 97%), hsl(262 25% 96%));
+  border-color: hsl(262 30% 85%);
+}
+.skills-hub-card--native:hover {
+  border-color: hsl(262 40% 75%);
+  background: linear-gradient(135deg, hsl(262 40% 95%), hsl(262 30% 94%));
+}
+.skills-hub-global-card-main {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  flex: 1;
+  width: 100%;
+}
+.skills-hub-card-hint {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--color-text-muted, #9ca3af);
+  margin-top: 6px;
+}
+.skills-hub-card--global .skills-hub-uninstall-btn {
+  margin-top: 10px;
+  align-self: flex-end;
+}
+
+/* Empty state sm */
+.skills-hub-empty--sm {
+  font-size: 13px;
+  padding: 14px 14px;
+}
+
+/* Banner success */
+.skills-hub-banner--success {
+  background: hsl(145 55% 93%);
+  color: hsl(145 50% 27%);
+  border: 1px solid hsl(145 40% 78%);
+}
+
+/* Transfer button in installed cards */
+.skills-hub-transfer-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 500;
+  padding: 4px 10px;
+  border-radius: 6px;
+  border: 1px solid hsl(245 50% 75%);
+  background: hsl(245 60% 97%);
+  color: hsl(245 55% 45%);
+  cursor: pointer;
+  transition: background 0.12s, border-color 0.12s;
+  white-space: nowrap;
+}
+.skills-hub-transfer-btn:hover:not(:disabled) {
+  background: hsl(245 60% 93%);
+  border-color: hsl(245 55% 62%);
+}
+.skills-hub-transfer-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* Transfer result inline msg */
+.skills-hub-transfer-msg {
+  display: flex;
+  align-items: flex-start;
+  gap: 5px;
+  font-size: 12px;
+  line-height: 1.5;
+  border-radius: 6px;
+  padding: 6px 10px;
+  margin: 6px 0 2px;
+}
+.skills-hub-transfer-msg--ok {
+  background: hsl(145 55% 93%);
+  color: hsl(145 50% 27%);
+}
+.skills-hub-transfer-msg--err {
+  background: hsl(0 65% 95%);
+  color: hsl(0 55% 38%);
+}
+

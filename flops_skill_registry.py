@@ -1,6 +1,7 @@
 """
 技能 registry 抽象：按 registry 标识路由到具体实现，供 HTTP API、Agent 工具复用。
-首阶段仅实现 clawhub；新增 registry 时在此扩展分支即可。
+支持：clawhub（第三方社区）、flopshub（第一方）。
+新增 registry 时在此扩展分支即可。
 """
 
 from __future__ import annotations
@@ -17,8 +18,11 @@ import flops_clawhub_client
 import flops_clawhub_hot_cache
 import flops_clawhub_skill_detail_cache
 import flops_clawhub_skills_scrape
+import flops_flopshub
 
 REGISTRY_CLAWHUB = "clawhub"
+REGISTRY_FLOPSHUB = "flopshub"
+SUPPORTED_REGISTRIES = (REGISTRY_CLAWHUB, REGISTRY_FLOPSHUB)
 
 logger = logging.getLogger(__name__)
 
@@ -66,13 +70,27 @@ async def registry_search_skills(
     clawhub_site: Optional[str] = None,
     token: Optional[str] = None,
     proxy: Optional[str] = None,
+    redis_client: Any = None,
 ) -> Dict[str, Any]:
     reg = str(registry or "").strip().lower()
-    if reg != REGISTRY_CLAWHUB:
-        return {"success": False, "error": f"Unsupported registry '{registry}'. Supported: {REGISTRY_CLAWHUB}."}
     q = str(query or "").strip()
     if not q:
         return {"success": False, "error": "query is required"}
+
+    # ── FlopsHub ────────────────────────────────────────────────────────────
+    if reg == REGISTRY_FLOPSHUB:
+        if not redis_client:
+            return {"success": False, "error": "FlopsHub search requires Redis connection"}
+        try:
+            result = await asyncio.to_thread(flops_flopshub.search_skills, redis_client, q, limit)
+            logger.info("skill_registry search ok registry=flopshub q_len=%d result_count=%d", len(q), len(result.get("results", [])))
+            return result
+        except Exception as e:
+            return {"success": False, "error": str(e)}
+
+    # ── ClawHub ─────────────────────────────────────────────────────────────
+    if reg != REGISTRY_CLAWHUB:
+        return {"success": False, "error": f"Unsupported registry '{registry}'. Supported: {', '.join(SUPPORTED_REGISTRIES)}."}
     site = (clawhub_site or "").strip() or flops_clawhub_client.DEFAULT_CLAWHUB_SITE
     try:
 
@@ -126,8 +144,25 @@ async def registry_list_skill_hotspots(
     redis_client: Any = None,
 ) -> Dict[str, Any]:
     reg = str(registry or "").strip().lower()
+
+    # ── FlopsHub ────────────────────────────────────────────────────────────
+    if reg == REGISTRY_FLOPSHUB:
+        if not redis_client:
+            return {"success": False, "error": "FlopsHub hotspots requires Redis connection"}
+        try:
+            result = await asyncio.to_thread(flops_flopshub.list_skills, redis_client, limit)
+            items = result.get("items", [])
+            return {
+                "success": True,
+                "registry": REGISTRY_FLOPSHUB,
+                "sort": sort,
+                "items": items,
+            }
+        except Exception as e:
+            return {"success": False, "error": str(e)}
+
     if reg != REGISTRY_CLAWHUB:
-        return {"success": False, "error": f"Unsupported registry '{registry}'. Supported: {REGISTRY_CLAWHUB}."}
+        return {"success": False, "error": f"Unsupported registry '{registry}'. Supported: {', '.join(SUPPORTED_REGISTRIES)}."}
     site = (clawhub_site or "").strip() or flops_clawhub_client.DEFAULT_CLAWHUB_SITE
     try:
         if redis_client is not None:
@@ -250,7 +285,7 @@ async def _fetch_skill_detail_from_clawhub(
 ) -> Dict[str, Any]:
     reg = str(registry or "").strip().lower()
     if reg != REGISTRY_CLAWHUB:
-        return {"success": False, "error": f"Unsupported registry '{registry}'. Supported: {REGISTRY_CLAWHUB}."}
+        return {"success": False, "error": f"Unsupported registry '{registry}'. Supported: {', '.join(SUPPORTED_REGISTRIES)}."}
     slug = clawhub_api_skill_slug(skill_slug)
     if not slug:
         return {"success": False, "error": "Invalid or missing skill_slug"}
@@ -318,6 +353,27 @@ async def registry_get_skill_detail(
     count_hit: bool = True,
 ) -> Dict[str, Any]:
     reg = str(registry or "").strip().lower()
+
+    # ── FlopsHub ────────────────────────────────────────────────────────────
+    if reg == REGISTRY_FLOPSHUB:
+        if not redis_client:
+            return {"success": False, "error": "FlopsHub detail requires Redis connection"}
+        slug = clawhub_api_skill_slug(skill_slug)
+        if not slug:
+            return {"success": False, "error": "Invalid or missing skill_slug"}
+        try:
+            meta = await asyncio.to_thread(flops_flopshub.get_skill_meta, redis_client, slug)
+            if not meta:
+                return {"success": False, "error": f"Skill '{slug}' not found in FlopsHub"}
+            return {
+                "success": True,
+                "registry": REGISTRY_FLOPSHUB,
+                "skill_slug": slug,
+                "skill": meta,
+            }
+        except Exception as e:
+            return {"success": False, "error": str(e)}
+
     slug = clawhub_api_skill_slug(skill_slug)
     site = (clawhub_site or "").strip() or flops_clawhub_client.DEFAULT_CLAWHUB_SITE
     site_key = flops_clawhub_skill_detail_cache.normalize_site_key(site)

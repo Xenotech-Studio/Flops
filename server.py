@@ -43,6 +43,10 @@ except Exception:
 
 import flops_clawhub_client
 import flops_skill_registry
+import flops_global_skills
+import flops_native_skills
+import flops_skill_purity_eval
+import flops_flopshub
 
 ADMIN_USER_IDS = tuple(_ADMIN_USER_IDS)
 import litellm
@@ -1279,6 +1283,7 @@ async def _flops_skill_registry_dispatch(function_name: str, arguments: Any) -> 
             clawhub_site=site,
             token=token,
             proxy=proxy,
+            redis_client=redis_client_user,
         )
     if function_name == "list_hot_skills_on_registry":
         return await flops_skill_registry.registry_list_skill_hotspots(
@@ -1412,6 +1417,10 @@ def _required_package_path_for_tool_name(function_name: str) -> Optional[str]:
         "search_skills_on_registry",
         "list_hot_skills_on_registry",
         "get_skill_detail_from_registry",
+        "invoke_skill",
+        "list_global_skills",
+        "install_global_skill",
+        "transfer_skill_to_global",
     ):
         return "/tools/skills"
     if _is_local_executor_routed_tool(function_name):
@@ -1600,6 +1609,25 @@ async def execute_tool(
                 "hint": '先调用 open_tool_packages(package_paths=["/tools/skills"]) 打开「Skills 工具包」后再重试。',
             }
         return await _flops_skill_registry_dispatch(function_name, arguments)
+
+    # ── 云端全局技能工具（纯服务端，无需 executor）──────────────────────────
+    if function_name in ("invoke_skill", "list_global_skills", "install_global_skill"):
+        if "/tools/skills" not in (tool_domains or []):
+            pkg_info = DOMAIN_INFO.get("/tools/skills", {})
+            pkg_name = pkg_info.get("name") or "/tools/skills"
+            return {
+                "success": False,
+                "error": f"使用工具 {function_name} 前，请先调用 open_tool_packages 打开对应工具包。",
+                "required_package_path": "/tools/skills",
+                "required_package_name": pkg_name,
+                "hint": '先调用 open_tool_packages(package_paths=["/tools/skills"]) 打开「Skills 工具包」后再重试。',
+            }
+        if function_name == "list_global_skills":
+            return _handle_list_global_skills(user_id)
+        if function_name == "install_global_skill":
+            return await _handle_install_global_skill(user_id, arguments)
+        if function_name == "invoke_skill":
+            return _handle_invoke_skill(user_id, conversation_id, arguments)
 
     # local_* 与 install_skill_on_executor 通过本地执行器路由，不在云端直接执行
     if _is_local_executor_routed_tool(function_name):
@@ -1842,6 +1870,90 @@ async def execute_tool(
                 "skill_md_relative": result.get("skill_md_relative"),
                 "body_char_count": result.get("body_char_count"),
                 "message": "初稿已注入：可见性+SKILL 已进会话，overlay 已合入。对「辅文即核心」类技能，建议紧接着用技能根相对路径做 local_list_files，再按正文读 1 若干份关键辅件，再作面向用户的一句话收尾；本返回≠已读完所有辅文。",
+            }
+        elif function_name == "transfer_skill_to_global":
+            # 读取本地 SKILL.md → AI 评估 is_pure_prompt → 写入用户全局 Redis
+            slug_tr = _normalize_clawhub_skill_slug(_coalesce_skill_slug_argument(args))
+            if not slug_tr:
+                return {"success": False, "error": "Invalid or missing skill_slug"}
+            inner_tr: Dict[str, Any] = {"skill_slug": slug_tr}
+            srp_tr = args.get("skills_relative_path")
+            if srp_tr is not None and str(srp_tr).strip():
+                inner_tr["skills_relative_path"] = str(srp_tr).strip()
+            # 1. 向 executor 读取 SKILL.md 正文（复用 _flops_invoke_skill_prepare）
+            timeout_tr = _tool_wait_timeout_seconds("_flops_invoke_skill_prepare", inner_tr)
+            read_result = await _send_run_tool_and_wait_stream(
+                user_id=user_id,
+                device_id=active_device_id,
+                task_id=task_id,
+                tool_name="_flops_invoke_skill_prepare",
+                arguments=inner_tr,
+                stream_sink=stream_sink,
+                timeout_seconds=timeout_tr,
+                conversation_id=conversation_id,
+            )
+            if not isinstance(read_result, dict) or read_result.get("ok") is not True:
+                return {
+                    "success": False,
+                    "error": "Failed to read SKILL.md from executor. Is the skill installed?",
+                    "executor_result": read_result if isinstance(read_result, dict) else {},
+                }
+            skill_body_tr = str(read_result.get("body") or "").strip()
+            if not skill_body_tr:
+                return {"success": False, "error": "SKILL.md on executor is empty or unreadable"}
+            # 2. 检查是否与 native skill 同名（云端禁止覆盖 native）
+            if flops_native_skills.is_native_slug(slug_tr):
+                return {
+                    "success": False,
+                    "error": f"Cannot install global skill with native skill name '{slug_tr}'. Native skills are reserved by the platform.",
+                    "error_code": "native_slug_conflict",
+                    "slug": slug_tr,
+                }
+            # 3. AI 评估纯提示词
+            if stream_sink:
+                try:
+                    stream_sink({"set": {"status_text": f"正在评估技能「{slug_tr}」是否为纯提示词技能..."}})
+                except Exception:
+                    pass
+            purity = await flops_skill_purity_eval.evaluate_skill_purity(skill_body_tr)
+            if not purity.get("is_pure_prompt"):
+                return {
+                    "success": False,
+                    "error": "This skill cannot be transferred to global: it requires local tools or scripts.",
+                    "error_code": "not_pure_prompt",
+                    "is_pure_prompt": False,
+                    "purity_confidence": purity.get("confidence"),
+                    "purity_reasoning": purity.get("reasoning"),
+                    "detected_local_dependencies": purity.get("detected_local_dependencies", []),
+                    "hint": "Only pure-prompt skills (no local executables/files required) can be installed globally. Use invoke_skill_on_executor to use this skill locally.",
+                }
+            # 4. 写入用户全局 Redis
+            if not redis_client_user:
+                return {"success": False, "error": "Redis unavailable for global skill storage"}
+            # 从 executor 数据获取 skill_source（如果有）
+            write_result = flops_global_skills.write_global_skill(
+                redis_client_user,
+                user_id,
+                slug_tr,
+                skill_md_body=skill_body_tr,
+                is_pure_prompt=True,
+                purity_reasoning=str(purity.get("reasoning") or ""),
+                purity_confidence=str(purity.get("confidence") or "high"),
+                detected_local_dependencies=purity.get("detected_local_dependencies", []),
+                source={"source": "transfer", "executor_id": active_device_id},
+                description="",
+            )
+            if not write_result.get("success"):
+                return {"success": False, "error": f"Failed to save global skill: {write_result.get('error')}"}
+            return {
+                "ok": True,
+                "success": True,
+                "skill_slug": slug_tr,
+                "is_pure_prompt": True,
+                "purity_confidence": purity.get("confidence"),
+                "purity_reasoning": purity.get("reasoning"),
+                "installed_at": write_result.get("installed_at"),
+                "message": f"技能「{slug_tr}」已成功转移为全局安装。现在可以用 invoke_skill(skill_slug=\"{slug_tr}\") 在任何设备上激活它。",
             }
         else:
             if function_name == "local_exec_command" and not bool(args.get("__double_check_approved")):
@@ -3016,6 +3128,12 @@ def startup_event():
     _setup_resource_node_llm_access_file_logging()
     # 会话日志：聊天请求时写入 llmlogs/<user_id>/<conversation_id>.log，不打 stdout
     _setup_session_logging()
+    # 加载 native skills（扫 native_skills/ 目录到内存）
+    try:
+        n = flops_native_skills.load_native_skills()
+        logger.info("startup: native_skills loaded count=%d", n)
+    except Exception as _e:
+        logger.warning("startup: native_skills load failed: %s", _e)
 
 
 @app.on_event("startup")
@@ -3615,6 +3733,7 @@ TOOLS_TESTABLE = frozenset({
     "get_current_time", "get_weather", "get_lunar_calendar", "get_moon_phase",
     "typer_test", "progress_test", "generate_article_test",
     "local_list_files", "local_read_file", "local_write_file", "local_edit_file", "local_exec_command", "local_detect_run_summary", "install_skill_on_executor", "invoke_skill_on_executor", "list_workspace_skills_on_executor", "local_cursor_agent", "local_cursor_agent_list_sessions",
+    "invoke_skill", "list_global_skills", "install_global_skill", "transfer_skill_to_global",
     "get_doc_tree",
     "delete_doc",
     "move_doc",
@@ -5494,6 +5613,64 @@ LOCAL_EXECUTOR_TOOLS = [
             },
         },
     },
+    # ── 云端全局技能工具 ──────────────────────────────────────────────────────
+    {
+        "type": "function",
+        "function": {
+            "name": "invoke_skill",
+            "description": "激活**云端全局技能**（native 内置技能或用户已全局安装的纯提示词技能），把 SKILL.md 正文注入当前对话。**不需要执行端**；服务端直接从内存（native）或 Redis（用户全局）读取并注入。先用 list_global_skills 查看已有哪些云端技能；若所需技能未安装到云端，需用 install_global_skill（FlopsHub 技能）或 transfer_skill_to_global（从本地转移）安装后再 invoke。须先 open /tools/skills。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "skill_slug": {"type": "string", "description": "技能 slug（native 内置技能名或用户全局安装的技能名）。"},
+                    "args": {"type": "string", "description": "可选。传给技能的参数或用户原话片段，会出现在注入正文前的「本技能调用参数」段。"},
+                },
+                "required": ["skill_slug"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_global_skills",
+            "description": "列出当前用户的云端全局技能（用户已全局安装）与所有 native 内置技能。纯服务端，不需执行端。须先 open /tools/skills。",
+            "parameters": {
+                "type": "object",
+                "properties": {},
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "install_global_skill",
+            "description": "从 **FlopsHub**（第一方 registry）把一个**纯提示词技能**直接安装到用户云端全局（无需先装到本地）。若该技能在 FlopsHub 中标记为非纯提示词（is_pure_prompt=false），则拒绝并提示改用 install_skill_on_executor 安装到本地。安装成功后可用 invoke_skill 激活。须先 open /tools/skills。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "skill_slug": {"type": "string", "description": "FlopsHub 技能 slug。"},
+                },
+                "required": ["skill_slug"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "transfer_skill_to_global",
+            "description": "把**已在本地执行端安装**的技能「转移为全局安装」：服务端向执行端读取该技能的 SKILL.md 正文 → AI mini agent 评估是否为纯提示词技能 → 若是则写入用户云端全局（不删除本地版本）；若非纯提示词则拒绝并说明原因。需执行端在线；多机时传 executor_id。须先 open /tools/skills。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "skill_slug": {"type": "string", "description": "已在本地安装的技能 slug。"},
+                    "executor_id": {"type": "string", "description": "可选。目标执行端 device_id；多台在线且会话未绑定时必填。"},
+                    "skills_relative_path": {"type": "string", "description": "可选。相对 workspace_root 的技能目录；不填则自动在 .flops/skills/{slug} 与 skills/{slug} 中查找。"},
+                },
+                "required": ["skill_slug"],
+            },
+        },
+    },
     {
         "type": "function",
         "function": {
@@ -5544,6 +5721,12 @@ LOCAL_TOOL_CAPABILITY_REQUIREMENTS = {
     "local_cursor_agent_list_sessions": ["executor.cursor.agent"],
     "local_typer_test": [],
     "local_progress_test": [],
+    # 云端全局技能工具（纯服务端，无 executor 需求）
+    "invoke_skill": [],
+    "list_global_skills": [],
+    "install_global_skill": [],
+    # transfer_skill_to_global 需要读 executor 的文件
+    "transfer_skill_to_global": ["executor.skills.invoke"],
 }
 
 # 本地工具按「执行端工具包」归属，agent 打开对应包且执行端在线时才会加入 available_tools
@@ -5566,6 +5749,7 @@ def _is_local_executor_routed_tool(function_name: str) -> bool:
     return bool(function_name and function_name.startswith("local_")) or function_name in (
         "install_skill_on_executor",
         "invoke_skill_on_executor",
+        "transfer_skill_to_global",
     )
 
 
@@ -5573,7 +5757,7 @@ def _required_domain_for_local_executor_tool(function_name: str) -> Optional[str
     for dom, tools in LOCAL_EXECUTOR_TOOLS_BY_DOMAIN.items():
         if function_name in tools:
             return dom
-    if function_name in ("install_skill_on_executor", "invoke_skill_on_executor"):
+    if function_name in ("install_skill_on_executor", "invoke_skill_on_executor", "transfer_skill_to_global"):
         return "/tools/skills"
     return None
 
@@ -8645,6 +8829,218 @@ def _conversation_skill_catalog_upsert_after_install(
     save_merged_conversation(redis_client_user, key, conv)
 
 
+# ── 云端全局技能工具处理函数 ─────────────────────────────────────────────────
+
+def _handle_list_global_skills(user_id: str) -> Dict[str, Any]:
+    """list_global_skills 工具处理：列出用户全局技能 + native 内置技能。"""
+    if not redis_client_user:
+        return {"success": False, "error": "Redis unavailable"}
+    try:
+        user_skills = flops_global_skills.list_global_skills(redis_client_user, user_id)
+        native_skills = flops_native_skills.list_native_skills()
+        return {
+            "success": True,
+            "native_skills": native_skills,
+            "global_skills": user_skills,
+            "total_native": len(native_skills),
+            "total_global": len(user_skills),
+        }
+    except Exception as e:
+        logger.error("list_global_skills failed user=%s err=%s", user_id, e)
+        return {"success": False, "error": str(e)}
+
+
+async def _handle_install_global_skill(user_id: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+    """install_global_skill 工具处理：从 FlopsHub 直接安装纯提示词技能到用户全局。"""
+    if not redis_client_user:
+        return {"success": False, "error": "Redis unavailable"}
+    slug = _normalize_clawhub_skill_slug(_coalesce_skill_slug_argument(arguments))
+    if not slug:
+        return {"success": False, "error": "Invalid or missing skill_slug"}
+    # 检查是否与 native slug 冲突
+    if flops_native_skills.is_native_slug(slug):
+        return {
+            "success": False,
+            "error": f"Cannot install global skill with native skill name '{slug}'. Native skills are reserved by the platform.",
+            "error_code": "native_slug_conflict",
+        }
+    # 从 FlopsHub 读元数据
+    meta = await asyncio.to_thread(flops_flopshub.get_skill_meta, redis_client_user, slug)
+    if not meta:
+        return {
+            "success": False,
+            "error": f"Skill '{slug}' not found in FlopsHub. Use search_skills_on_registry(registry=\"flopshub\") to browse available skills.",
+        }
+    if not meta.get("is_pure_prompt"):
+        return {
+            "success": False,
+            "error": f"Skill '{slug}' is not a pure-prompt skill (is_pure_prompt=false) and cannot be installed globally.",
+            "error_code": "not_pure_prompt",
+            "purity_reasoning": meta.get("purity_reasoning", ""),
+            "detected_local_dependencies": meta.get("detected_local_dependencies", []),
+            "hint": "Use install_skill_on_executor to install this skill to a local executor instead.",
+        }
+    if not meta.get("has_skill_md"):
+        return {
+            "success": False,
+            "error": f"Skill '{slug}' has no stored SKILL.md body in FlopsHub. Contact the platform admin.",
+            "error_code": "no_skill_md",
+        }
+    # 读取 SKILL.md 正文
+    skill_md_body = await asyncio.to_thread(flops_flopshub.get_skill_md_body, redis_client_user, slug)
+    if not skill_md_body:
+        return {"success": False, "error": f"Failed to retrieve SKILL.md body for '{slug}' from FlopsHub"}
+    # 写入用户全局
+    write_result = await asyncio.to_thread(
+        flops_global_skills.write_global_skill,
+        redis_client_user,
+        user_id,
+        slug,
+        skill_md_body=skill_md_body,
+        is_pure_prompt=True,
+        purity_reasoning=str(meta.get("purity_reasoning") or ""),
+        purity_confidence=str(meta.get("purity_confidence") or "high"),
+        detected_local_dependencies=meta.get("detected_local_dependencies", []),
+        source={"source": "flopshub", "slug": slug, "version": meta.get("version", "")},
+        description=str(meta.get("description") or ""),
+    )
+    if not write_result.get("success"):
+        return {"success": False, "error": f"Failed to save global skill: {write_result.get('error')}"}
+    return {
+        "success": True,
+        "skill_slug": slug,
+        "name": meta.get("name", slug),
+        "description": meta.get("description", ""),
+        "version": meta.get("version", ""),
+        "installed_at": write_result.get("installed_at"),
+        "message": f"技能「{slug}」已从 FlopsHub 安装到全局。可用 invoke_skill(skill_slug=\"{slug}\") 激活。",
+    }
+
+
+def _handle_invoke_skill(
+    user_id: str,
+    conversation_id: str,
+    arguments: Dict[str, Any],
+) -> Dict[str, Any]:
+    """invoke_skill 工具处理：激活云端全局技能（native 或用户全局），注入当前对话。"""
+    slug = _normalize_clawhub_skill_slug(_coalesce_skill_slug_argument(arguments))
+    if not slug:
+        return {"success": False, "error": "Invalid or missing skill_slug"}
+
+    # 1. 优先查 native skills（内存）
+    body: Optional[str] = flops_native_skills.get_native_skill_body(slug)
+    skill_source = "native" if body is not None else None
+
+    # 2. 查用户全局 Redis
+    if body is None:
+        if not redis_client_user:
+            return {"success": False, "error": "Redis unavailable"}
+        body = flops_global_skills.read_global_skill_body(redis_client_user, user_id, slug)
+        if body is not None:
+            skill_source = "global"
+
+    if body is None:
+        return {
+            "success": False,
+            "error": f"Global skill '{slug}' not found. Use list_global_skills to see available skills, or install it first.",
+            "error_code": "skill_not_found",
+            "skill_slug": slug,
+            "hint": "Available options: (1) install_global_skill for FlopsHub skills, (2) transfer_skill_to_global for local skills.",
+        }
+
+    # 3. 注入对话
+    args_opt = str(arguments.get("args") or "").strip()
+    inj = str(body)
+    if args_opt:
+        inj = f"【本技能调用参数（args）】\n{args_opt}\n\n{inj}"
+
+    source_label = "（内置技能）" if skill_source == "native" else "（全局技能）"
+    if conversation_id and redis_client_user:
+        try:
+            conv_key = f"conversation:{user_id}:{conversation_id}"
+            if redis_client_user.exists(conv_key):
+                conv = load_merged_conversation(redis_client_user, conv_key)
+                if isinstance(conv, dict):
+                    # 云端技能：纯提示词，无 executor tool packages overlay
+                    conv["skill_tool_package_overlay"] = []
+                    conv["active_skill_prompt"] = ""
+                    conv["active_skill_user_injection"] = f"【技能：{slug}】{source_label}\n\n{inj}"
+                    conv["active_skill_meta"] = {
+                        "skill_slug": slug,
+                        "executor_id": "",
+                        "skill_md_relative": "",
+                        "is_global": True,
+                        "is_native": skill_source == "native",
+                    }
+                    save_merged_conversation(redis_client_user, conv_key, conv)
+        except Exception as _e:
+            logger.warning("invoke_skill conversation update failed: %s", _e)
+
+    return {
+        "ok": True,
+        "success": True,
+        "skill_slug": slug,
+        "skill_source": skill_source,
+        "body_char_count": len(body),
+        "message": f"技能「{slug}」{source_label}已注入对话，正文已进会话。此为纯提示词技能，无需执行端。",
+    }
+
+
+# ── /tools/skills 搜索路由中加 redis_client 透传 ─────────────────────────────
+
+async def _flops_skill_registry_dispatch_with_redis(function_name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+    """带 redis_client 参数的 registry dispatch（FlopsHub 需要 Redis）。"""
+    args = arguments if isinstance(arguments, dict) else {}
+    reg = str(args.get("registry") or "clawhub").strip().lower()
+    site = str(args.get("clawhub_site") or "").strip()
+    token = None
+    try:
+        from config import CLAWHUB_TOKEN as _t  # type: ignore
+        if _t:
+            token = str(_t).strip()
+    except Exception:
+        pass
+    proxy = None
+    try:
+        proxy = get_llm_proxy_url()
+    except Exception:
+        pass
+    if function_name == "search_skills_on_registry":
+        return await flops_skill_registry.registry_search_skills(
+            registry=reg,
+            query=str(args.get("query") or args.get("q") or ""),
+            limit=_skill_registry_tool_limit(args.get("limit"), 25, 200),
+            clawhub_site=site,
+            token=token,
+            proxy=proxy,
+            redis_client=redis_client_user,
+        )
+    if function_name == "list_hot_skills_on_registry":
+        return await flops_skill_registry.registry_list_skill_hotspots(
+            registry=reg,
+            sort=str(args.get("sort") or "trending"),
+            limit=_skill_registry_tool_limit(args.get("limit"), 25, 200),
+            clawhub_site=site,
+            token=token,
+            proxy=proxy,
+            redis_client=redis_client_user,
+        )
+    if function_name == "get_skill_detail_from_registry":
+        return await flops_skill_registry.registry_get_skill_detail(
+            registry=reg,
+            skill_slug=str(_coalesce_skill_slug_argument(args) or ""),
+            include_versions=bool(args.get("include_versions")),
+            versions_limit=_skill_registry_tool_limit(args.get("versions_limit"), 25, 200),
+            clawhub_site=site,
+            token=token,
+            proxy=proxy,
+            redis_client=redis_client_user,
+        )
+    return {"success": False, "error": f"Unknown registry skill tool: {function_name}"}
+
+
+# ── 原来的 _conversation_apply_invoke_skill ──────────────────────────────────
+
 def _conversation_apply_invoke_skill(
     user_id: str,
     conversation_id: str,
@@ -8978,10 +9374,48 @@ async def _flops_prepare_local_install_skill(*, user_id: str, arguments: Dict[st
         return {"success": False, "error": "Redis unavailable for skill COS cache"}
 
     reg_id = str(arguments.get("registry") or "clawhub").strip().lower()
+
+    # ── FlopsHub：直接从 Redis 拿 COS zip URL ────────────────────────────────
+    if reg_id == "flopshub":
+        slug_fh = _normalize_clawhub_skill_slug(_coalesce_skill_slug_argument(arguments))
+        if not slug_fh:
+            return {"success": False, "error": "Invalid or missing skill_slug (FlopsHub skill slug)."}
+        meta_fh = await asyncio.to_thread(flops_flopshub.get_skill_meta, redis_client_user, slug_fh)
+        if not meta_fh:
+            return {"success": False, "error": f"Skill '{slug_fh}' not found in FlopsHub."}
+        cos_url_fh = str(meta_fh.get("zip_cos_url") or "").strip()
+        if not cos_url_fh:
+            return {"success": False, "error": f"Skill '{slug_fh}' in FlopsHub has no zip_cos_url."}
+        overwrite_fh = bool(arguments.get("overwrite"))
+        rel_raw_fh = str(arguments.get("skills_relative_path") or "").strip()
+        if rel_raw_fh:
+            extract_rel_fh = rel_raw_fh.replace("\\", "/").strip("/")
+            if not _flops_skills_install_relative_path_ok(extract_rel_fh):
+                return {"success": False, "error": "skills_relative_path must be under .flops/skills/ or skills/."}
+        else:
+            extract_rel_fh = _flops_default_skill_install_relative(slug_fh)
+        return {
+            "success": True,
+            "inner_arguments": {
+                "download_url": cos_url_fh,
+                "extract_to_relative": extract_rel_fh,
+                "overwrite": overwrite_fh,
+                "slug": slug_fh,
+                "installed_version": str(meta_fh.get("version") or ""),
+                "strip_single_archive_root": True,
+                "timeout_seconds": min(1800, int(TOOL_TIMEOUT_CAP_SECONDS)),
+                "skill_source_record": {
+                    "source": "flopshub",
+                    "flopshub": {"slug": slug_fh, "version": meta_fh.get("version", "")},
+                    "installed_version": str(meta_fh.get("version") or ""),
+                },
+            },
+        }
+
     if reg_id != "clawhub":
         return {
             "success": False,
-            "error": f"Unsupported registry '{reg_id}'. Only 'clawhub' is supported in this phase.",
+            "error": f"Unsupported registry '{reg_id}'. Supported: clawhub, flopshub.",
         }
 
     slug = _normalize_clawhub_skill_slug(_coalesce_skill_slug_argument(arguments))
@@ -9689,6 +10123,396 @@ async def api_skill_registry_uninstall_from_executor(
         except Exception:
             pass
     return result if isinstance(result, dict) else {"ok": True}
+
+
+# ── 用户全局技能 API ──────────────────────────────────────────────────────────
+
+@app.get("/api/global-skills")
+async def api_list_global_skills(
+    user_id: str = Depends(get_current_user_id),
+):
+    """列出当前用户的全局技能（用户安装的 + native 内置）。"""
+    return _handle_list_global_skills(user_id)
+
+
+@app.delete("/api/global-skills/{slug}")
+async def api_delete_global_skill(
+    slug: str,
+    user_id: str = Depends(get_current_user_id),
+):
+    """卸载用户全局技能（不影响 native 技能）。"""
+    if not redis_client_user:
+        raise HTTPException(status_code=503, detail="Redis not ready")
+    if flops_native_skills.is_native_slug(slug):
+        raise HTTPException(status_code=400, detail=f"Cannot uninstall native skill '{slug}'")
+    result = flops_global_skills.delete_global_skill(redis_client_user, user_id, slug)
+    if not result.get("success"):
+        raise HTTPException(status_code=400, detail=result.get("error", "Delete failed"))
+    return result
+
+
+@app.post("/api/global-skills/install-from-flopshub")
+async def api_install_global_skill_from_flopshub(
+    request: Request,
+    user_id: str = Depends(get_current_user_id),
+):
+    """从 FlopsHub 安装纯提示词技能到用户全局（等同 install_global_skill 工具）。"""
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    result = await _handle_install_global_skill(user_id, body if isinstance(body, dict) else {})
+    if not result.get("success"):
+        raise HTTPException(status_code=400, detail=result.get("error", "Install failed"))
+    return result
+
+
+@app.post("/api/skill-registry/transfer-to-global")
+async def api_skill_registry_transfer_to_global(
+    request: Request,
+    user_id: str = Depends(get_current_user_id),
+):
+    """
+    把本地执行端已安装的技能「转移为全局安装」。
+    body: {executor_id（可选，多机时必填）, skill_slug（必填）, skills_relative_path（可选）}
+    服务端：向执行端读取 SKILL.md → AI 评估纯提示词 → 若是则写入用户全局 Redis。
+    """
+    if not redis_client_user:
+        raise HTTPException(status_code=503, detail="Redis not ready")
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="JSON object body required")
+
+    slug = _normalize_clawhub_skill_slug(
+        _coalesce_skill_slug_argument(body) or str(body.get("skill_slug") or "")
+    )
+    if not slug:
+        raise HTTPException(status_code=400, detail="skill_slug is required")
+
+    # 检查 native slug 冲突
+    if flops_native_skills.is_native_slug(slug):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Cannot install global skill with native skill name '{slug}'. Native skills are reserved.",
+        )
+
+    # 解析 executor
+    requested_executor_id = str(body.get("executor_id") or "").strip()
+    online_executors = _list_online_local_executors(user_id)
+    online_ids = _online_executor_device_ids(online_executors)
+
+    if requested_executor_id:
+        resolved = _resolve_executor_id(user_id, requested_executor_id)
+        if not resolved.get("ok"):
+            raise HTTPException(status_code=400, detail=f"Executor '{requested_executor_id}' not found or ambiguous")
+        active_device_id = str(resolved.get("device_id") or "").strip()
+    elif len(online_ids) == 1:
+        active_device_id = online_ids[0]
+    else:
+        if not online_ids:
+            raise HTTPException(status_code=400, detail="No online executor available for this user")
+        raise HTTPException(
+            status_code=400,
+            detail="Multiple executors online. Specify executor_id.",
+            headers={"X-Available-Executor-Ids": ",".join(online_ids[:10])},
+        )
+
+    if not active_device_id:
+        raise HTTPException(status_code=400, detail="No online executor available")
+
+    executor_key = f"local_executor:{user_id}:{active_device_id}"
+    if not redis_client_user.exists(executor_key):
+        raise HTTPException(status_code=400, detail=f"Executor {active_device_id} is offline")
+
+    try:
+        executor_data = json.loads(redis_client_user.get(executor_key))
+    except Exception:
+        executor_data = {}
+    executor_state = _executor_online_state(executor_data)
+    if not executor_state.get("online"):
+        raise HTTPException(status_code=400, detail=f"Executor {active_device_id} is offline")
+
+    # 向执行端读取 SKILL.md（复用 _flops_invoke_skill_prepare，不注入对话）
+    inner_args: Dict[str, Any] = {"skill_slug": slug}
+    srp = str(body.get("skills_relative_path") or "").strip()
+    if srp:
+        inner_args["skills_relative_path"] = srp
+    task_id = uuid.uuid4().hex
+    timeout_read = _tool_wait_timeout_seconds("_flops_invoke_skill_prepare", inner_args)
+    try:
+        read_result = await _send_run_tool_and_wait_stream(
+            user_id=user_id,
+            device_id=active_device_id,
+            task_id=task_id,
+            tool_name="_flops_invoke_skill_prepare",
+            arguments=inner_args,
+            stream_sink=None,
+            timeout_seconds=timeout_read,
+            conversation_id=None,
+        )
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to read skill from executor: {e}")
+
+    if not isinstance(read_result, dict) or read_result.get("ok") is not True:
+        err = ""
+        if isinstance(read_result, dict):
+            err = str(read_result.get("error") or read_result.get("message") or "")
+        raise HTTPException(
+            status_code=400,
+            detail=f"Failed to read SKILL.md from executor. Is the skill installed? {err}".strip(),
+        )
+
+    skill_body = str(read_result.get("body") or "").strip()
+    if not skill_body:
+        raise HTTPException(status_code=400, detail="SKILL.md on executor is empty or unreadable")
+
+    # AI 评估纯提示词
+    purity = await flops_skill_purity_eval.evaluate_skill_purity(skill_body)
+    if not purity.get("is_pure_prompt"):
+        return JSONResponse(
+            status_code=422,
+            content={
+                "success": False,
+                "error": "This skill requires local tools or scripts and cannot be installed globally.",
+                "error_code": "not_pure_prompt",
+                "is_pure_prompt": False,
+                "purity_confidence": purity.get("confidence"),
+                "purity_reasoning": purity.get("reasoning"),
+                "detected_local_dependencies": purity.get("detected_local_dependencies", []),
+            },
+        )
+
+    # 写入用户全局
+    write_result = await asyncio.to_thread(
+        flops_global_skills.write_global_skill,
+        redis_client_user,
+        user_id,
+        slug,
+        skill_md_body=skill_body,
+        is_pure_prompt=True,
+        purity_reasoning=str(purity.get("reasoning") or ""),
+        purity_confidence=str(purity.get("confidence") or "high"),
+        detected_local_dependencies=purity.get("detected_local_dependencies", []),
+        source={"source": "transfer", "executor_id": active_device_id},
+        description="",
+    )
+    if not write_result.get("success"):
+        raise HTTPException(status_code=500, detail=f"Failed to save global skill: {write_result.get('error')}")
+
+    return {
+        "success": True,
+        "skill_slug": slug,
+        "is_pure_prompt": True,
+        "purity_confidence": purity.get("confidence"),
+        "purity_reasoning": purity.get("reasoning"),
+        "installed_at": write_result.get("installed_at"),
+    }
+
+
+# ── FlopsHub Admin API ────────────────────────────────────────────────────────
+
+@app.get("/api/admin/flopshub/skills")
+async def api_admin_flopshub_list(
+    limit: int = 50,
+    offset: int = 0,
+    user_id: str = Depends(get_current_user_id),
+):
+    """（管理员）列出 FlopsHub 已发布技能。"""
+    if user_id not in ADMIN_USER_IDS:
+        raise HTTPException(status_code=403, detail="Admin only")
+    if not redis_client_user:
+        raise HTTPException(status_code=503, detail="Redis not ready")
+    return await asyncio.to_thread(flops_flopshub.list_skills, redis_client_user, limit, offset)
+
+
+@app.get("/api/admin/flopshub/skills/{slug}")
+async def api_admin_flopshub_detail(
+    slug: str,
+    user_id: str = Depends(get_current_user_id),
+):
+    """（管理员）获取 FlopsHub 某技能详情。"""
+    if user_id not in ADMIN_USER_IDS:
+        raise HTTPException(status_code=403, detail="Admin only")
+    if not redis_client_user:
+        raise HTTPException(status_code=503, detail="Redis not ready")
+    meta = await asyncio.to_thread(flops_flopshub.get_skill_meta, redis_client_user, slug)
+    if not meta:
+        raise HTTPException(status_code=404, detail=f"Skill '{slug}' not found in FlopsHub")
+    return {"success": True, "skill": meta}
+
+
+@app.post("/api/admin/flopshub/skills/publish")
+async def api_admin_flopshub_publish(
+    request: Request,
+    user_id: str = Depends(get_current_user_id),
+):
+    """
+    （管理员）发布技能到 FlopsHub。
+    body JSON 字段：
+      slug（必填）、name、description、zip_cos_url（必填）、skill_md_body（可选，纯提示词时推荐提供）、
+      version、tags
+    服务端自动运行 AI 评估 is_pure_prompt（不阻断发布，仅打标签）。
+    """
+    if user_id not in ADMIN_USER_IDS:
+        raise HTTPException(status_code=403, detail="Admin only")
+    if not redis_client_user:
+        raise HTTPException(status_code=503, detail="Redis not ready")
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="JSON body required")
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="JSON object body required")
+    slug = str(body.get("slug") or "").strip()
+    if not slug:
+        raise HTTPException(status_code=400, detail="slug is required")
+    zip_cos_url = str(body.get("zip_cos_url") or "").strip()
+    if not zip_cos_url:
+        raise HTTPException(status_code=400, detail="zip_cos_url is required")
+    skill_md_body = str(body.get("skill_md_body") or "").strip()
+    name = str(body.get("name") or slug)
+    description = str(body.get("description") or "")
+    version = str(body.get("version") or "1.0.0")
+    tags = body.get("tags") if isinstance(body.get("tags"), list) else []
+
+    # AI 自动评估 is_pure_prompt（不阻断发布）
+    purity_result: Dict[str, Any] = {}
+    eval_content = skill_md_body or description
+    if eval_content:
+        try:
+            purity_result = await flops_skill_purity_eval.evaluate_skill_purity(eval_content)
+        except Exception as _e:
+            logger.warning("flopshub publish purity eval failed slug=%s err=%s", slug, _e)
+            purity_result = {"is_pure_prompt": False, "confidence": "low", "reasoning": f"评估失败: {_e}", "detected_local_dependencies": []}
+    else:
+        purity_result = {"is_pure_prompt": False, "confidence": "low", "reasoning": "无 SKILL.md 内容可供评估", "detected_local_dependencies": []}
+
+    result = await asyncio.to_thread(
+        flops_flopshub.publish_skill,
+        redis_client_user,
+        slug=slug,
+        name=name,
+        description=description,
+        zip_cos_url=zip_cos_url,
+        is_pure_prompt=bool(purity_result.get("is_pure_prompt")),
+        purity_confidence=str(purity_result.get("confidence") or "low"),
+        purity_reasoning=str(purity_result.get("reasoning") or ""),
+        detected_local_dependencies=purity_result.get("detected_local_dependencies", []),
+        skill_md_body=skill_md_body or None,
+        version=version,
+        published_by=user_id,
+        tags=[str(t) for t in tags if isinstance(t, str)],
+    )
+    if not result.get("success"):
+        raise HTTPException(status_code=500, detail=result.get("error", "Publish failed"))
+    return {**result, "purity_eval": purity_result}
+
+
+@app.post("/api/admin/flopshub/skills/upload-and-publish")
+async def api_admin_flopshub_upload_and_publish(
+    file: UploadFile = File(...),
+    slug: str = Form(...),
+    name: str = Form(""),
+    description: str = Form(""),
+    version: str = Form("1.0.0"),
+    tags: str = Form(""),
+    user_id: str = Depends(get_current_user_id),
+):
+    """
+    （管理员）上传技能 zip 文件并发布到 FlopsHub。
+    表单字段：file（zip）、slug（必填）、name、description、version、tags（逗号分隔）。
+    服务端自动：上传 zip 到 COS → 读取 SKILL.md → AI 评估 is_pure_prompt → 发布。
+    """
+    if user_id not in ADMIN_USER_IDS:
+        raise HTTPException(status_code=403, detail="Admin only")
+    if not redis_client_user:
+        raise HTTPException(status_code=503, detail="Redis not ready")
+    if not slug or not flops_flopshub.validate_slug(slug):
+        raise HTTPException(status_code=400, detail=f"Invalid slug: {slug!r}")
+
+    # 读取 zip 内容
+    zip_bytes = await file.read()
+    if not zip_bytes:
+        raise HTTPException(status_code=400, detail="Uploaded file is empty")
+
+    # 上传到 COS
+    try:
+        cos_url = await asyncio.to_thread(
+            bytes_to_cos_url,
+            zip_bytes,
+            f"flopshub/{slug}/{version}/{slug}.zip",
+        )
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"COS upload failed: {e}")
+
+    # 解压 zip 读取 SKILL.md（从内存 zip 直接读，不写磁盘）
+    skill_md_body = ""
+    try:
+        import io, zipfile
+        with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+            # 支持有顶层目录的 zip（strip 单层根）
+            names = zf.namelist()
+            skill_md_candidates = [n for n in names if n.endswith("SKILL.md")]
+            if skill_md_candidates:
+                # 选最短路径（最浅的 SKILL.md）
+                skill_md_candidates.sort(key=lambda x: x.count("/"))
+                with zf.open(skill_md_candidates[0]) as f:
+                    skill_md_body = f.read(512 * 1024).decode("utf-8", errors="replace")
+    except Exception as _e:
+        logger.warning("flopshub upload: failed to read SKILL.md from zip slug=%s err=%s", slug, _e)
+
+    # AI 评估
+    purity_result: Dict[str, Any] = {}
+    eval_content = skill_md_body or description
+    if eval_content:
+        try:
+            purity_result = await flops_skill_purity_eval.evaluate_skill_purity(eval_content)
+        except Exception as _e:
+            logger.warning("flopshub upload purity eval failed slug=%s err=%s", slug, _e)
+            purity_result = {"is_pure_prompt": False, "confidence": "low", "reasoning": f"评估失败: {_e}", "detected_local_dependencies": []}
+    else:
+        purity_result = {"is_pure_prompt": False, "confidence": "low", "reasoning": "zip 中无 SKILL.md 也无 description", "detected_local_dependencies": []}
+
+    tags_list = [t.strip() for t in tags.split(",") if t.strip()] if tags else []
+
+    result = await asyncio.to_thread(
+        flops_flopshub.publish_skill,
+        redis_client_user,
+        slug=slug,
+        name=name or slug,
+        description=description,
+        zip_cos_url=cos_url,
+        is_pure_prompt=bool(purity_result.get("is_pure_prompt")),
+        purity_confidence=str(purity_result.get("confidence") or "low"),
+        purity_reasoning=str(purity_result.get("reasoning") or ""),
+        detected_local_dependencies=purity_result.get("detected_local_dependencies", []),
+        skill_md_body=skill_md_body or None,
+        version=version,
+        published_by=user_id,
+        tags=tags_list,
+    )
+    if not result.get("success"):
+        raise HTTPException(status_code=500, detail=result.get("error", "Publish failed"))
+    return {**result, "cos_url": cos_url, "purity_eval": purity_result, "skill_md_extracted": bool(skill_md_body)}
+
+
+@app.delete("/api/admin/flopshub/skills/{slug}")
+async def api_admin_flopshub_delete(
+    slug: str,
+    user_id: str = Depends(get_current_user_id),
+):
+    """（管理员）从 FlopsHub 删除技能。"""
+    if user_id not in ADMIN_USER_IDS:
+        raise HTTPException(status_code=403, detail="Admin only")
+    if not redis_client_user:
+        raise HTTPException(status_code=503, detail="Redis not ready")
+    result = await asyncio.to_thread(flops_flopshub.delete_skill, redis_client_user, slug)
+    if not result.get("success"):
+        raise HTTPException(status_code=400, detail=result.get("error", "Delete failed"))
+    return result
 
 
 @app.post("/api/conversations")

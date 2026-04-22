@@ -1,0 +1,228 @@
+"""
+FlopsHub — Flops 第一方技能 Registry
+
+存储层：
+  - 技能元数据（含 is_pure_prompt 标签）→ Redis (db=7)
+  - 技能 zip 包 → COS（与 ClawHub 技能缓存同一 bucket）
+  - 技能 SKILL.md 正文（纯提示词技能）→ Redis（供直接全局安装使用）
+
+Redis key 前缀 flopshub:
+  flopshub:skill:{slug}           → JSON 元数据
+  flopshub:index                  → JSON 列表（按发布时间的 slug 有序列表）
+  flopshub:skill:{slug}:skill_md  → SKILL.md 正文（纯提示词技能才有）
+
+设计：
+  - Admin 上传 zip → 异步 AI 评估 is_pure_prompt → 存元数据（含 COS zip URL + 可选 skill_md）
+  - 用户安装到本地：同 ClawHub，下载 COS zip 送到 executor
+  - 用户安装到全局（纯提示词）：直接从 skill_md 字段读出存入 global_skills Redis
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+import time
+from typing import Any, Dict, List, Optional
+
+logger = logging.getLogger(__name__)
+
+_SLUG_RE = re.compile(r"^[A-Za-z0-9._-]{1,160}$")
+_MAX_SKILL_MD_BYTES = 512 * 1024  # 512 KB per skill
+
+# ── Key 工厂 ────────────────────────────────────────────────────────────────
+
+def _meta_key(slug: str) -> str:
+    return f"flopshub:skill:{slug}"
+
+
+def _skill_md_key(slug: str) -> str:
+    return f"flopshub:skill:{slug}:skill_md"
+
+
+_INDEX_KEY = "flopshub:index"
+
+
+# ── Slug 校验 ────────────────────────────────────────────────────────────────
+
+def validate_slug(slug: str) -> bool:
+    s = str(slug or "").strip()
+    return bool(s and _SLUG_RE.fullmatch(s) and ".." not in s)
+
+
+# ── 发布（Admin 写入）────────────────────────────────────────────────────────
+
+def publish_skill(
+    r,
+    *,
+    slug: str,
+    name: str,
+    description: str,
+    zip_cos_url: str,
+    is_pure_prompt: bool,
+    purity_confidence: str = "high",
+    purity_reasoning: str = "",
+    detected_local_dependencies: Optional[List[str]] = None,
+    skill_md_body: Optional[str] = None,
+    version: str = "1.0.0",
+    published_by: str = "",
+    tags: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """
+    将一个技能发布到 FlopsHub（管理员操作）。
+    若 is_pure_prompt=True 且提供了 skill_md_body，则同时存 skill_md Redis key，
+    供用户全局安装时直接使用（不必再解压 zip）。
+    """
+    if not validate_slug(slug):
+        return {"success": False, "error": f"Invalid slug: {slug!r}"}
+
+    now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    meta: Dict[str, Any] = {
+        "slug": slug,
+        "name": str(name or slug)[:200],
+        "description": str(description or "")[:1000],
+        "version": str(version or "1.0.0")[:100],
+        "zip_cos_url": str(zip_cos_url or ""),
+        "is_pure_prompt": bool(is_pure_prompt),
+        "purity_confidence": str(purity_confidence or "high")[:20],
+        "purity_reasoning": str(purity_reasoning or "")[:2000],
+        "detected_local_dependencies": [str(x) for x in (detected_local_dependencies or [])][:10],
+        "tags": [str(t) for t in (tags or [])][:20],
+        "published_by": str(published_by or "")[:100],
+        "published_at": now,
+        "has_skill_md": False,
+    }
+
+    try:
+        # 存 skill_md（仅纯提示词技能）
+        if is_pure_prompt and skill_md_body:
+            body = str(skill_md_body).strip()
+            if len(body.encode("utf-8")) <= _MAX_SKILL_MD_BYTES:
+                r.set(_skill_md_key(slug), body)
+                meta["has_skill_md"] = True
+            else:
+                logger.warning("flopshub publish: skill_md too large for slug=%s, skip skill_md store", slug)
+
+        r.set(_meta_key(slug), json.dumps(meta, ensure_ascii=False))
+
+        # 更新 index
+        idx_raw = r.get(_INDEX_KEY)
+        idx: List[str] = json.loads(idx_raw) if idx_raw else []
+        if not isinstance(idx, list):
+            idx = []
+        if slug not in idx:
+            idx.insert(0, slug)  # 最新的在前
+        r.set(_INDEX_KEY, json.dumps(idx, ensure_ascii=False))
+
+        logger.info("flopshub publish ok slug=%s is_pure=%s", slug, is_pure_prompt)
+        return {"success": True, "slug": slug, "published_at": now, "has_skill_md": meta["has_skill_md"]}
+    except Exception as e:
+        logger.error("flopshub publish failed slug=%s err=%s", slug, e)
+        return {"success": False, "error": str(e)}
+
+
+# ── 读取元数据 ────────────────────────────────────────────────────────────────
+
+def get_skill_meta(r, slug: str) -> Optional[Dict[str, Any]]:
+    """读取单个技能元数据，不存在返回 None。"""
+    if not validate_slug(slug):
+        return None
+    try:
+        raw = r.get(_meta_key(slug))
+        if not raw:
+            return None
+        return json.loads(raw)
+    except Exception as e:
+        logger.error("flopshub get_skill_meta failed slug=%s err=%s", slug, e)
+        return None
+
+
+def get_skill_md_body(r, slug: str) -> Optional[str]:
+    """读取纯提示词技能的 SKILL.md 正文（只有 is_pure_prompt=True 且上传时有的才有）。"""
+    if not validate_slug(slug):
+        return None
+    try:
+        raw = r.get(_skill_md_key(slug))
+        return raw.decode("utf-8") if isinstance(raw, bytes) else (raw or None)
+    except Exception:
+        return None
+
+
+# ── 列表 ─────────────────────────────────────────────────────────────────────
+
+def list_skills(r, limit: int = 50, offset: int = 0) -> Dict[str, Any]:
+    """列出所有已发布技能（摘要，按发布时间倒序）。"""
+    try:
+        idx_raw = r.get(_INDEX_KEY)
+        slugs: List[str] = json.loads(idx_raw) if idx_raw else []
+        if not isinstance(slugs, list):
+            slugs = []
+        total = len(slugs)
+        page = slugs[offset: offset + limit]
+        items = []
+        for slug in page:
+            meta = get_skill_meta(r, slug)
+            if meta:
+                items.append({
+                    "slug": slug,
+                    "name": meta.get("name", slug),
+                    "description": meta.get("description", ""),
+                    "version": meta.get("version", ""),
+                    "is_pure_prompt": meta.get("is_pure_prompt", False),
+                    "purity_confidence": meta.get("purity_confidence", ""),
+                    "tags": meta.get("tags", []),
+                    "published_at": meta.get("published_at", ""),
+                    "has_skill_md": meta.get("has_skill_md", False),
+                })
+        return {"success": True, "total": total, "items": items}
+    except Exception as e:
+        logger.error("flopshub list_skills failed: %s", e)
+        return {"success": False, "error": str(e), "items": []}
+
+
+# ── 搜索（简易关键词匹配）────────────────────────────────────────────────────
+
+def search_skills(r, query: str, limit: int = 25) -> Dict[str, Any]:
+    """简易关键词搜索：在 name、description、tags 中匹配（不区分大小写）。"""
+    q = str(query or "").strip().lower()
+    if not q:
+        return {"success": False, "error": "query is required"}
+    try:
+        all_skills = list_skills(r, limit=500)
+        if not all_skills.get("success"):
+            return all_skills
+        results = []
+        for item in all_skills.get("items", []):
+            text = " ".join([
+                item.get("slug", ""),
+                item.get("name", ""),
+                item.get("description", ""),
+                " ".join(item.get("tags", [])),
+            ]).lower()
+            if q in text:
+                results.append(item)
+            if len(results) >= limit:
+                break
+        return {"success": True, "query": query, "results": results, "registry": "flopshub"}
+    except Exception as e:
+        return {"success": False, "error": str(e), "results": []}
+
+
+# ── 删除（Admin）─────────────────────────────────────────────────────────────
+
+def delete_skill(r, slug: str) -> Dict[str, Any]:
+    """从 FlopsHub 删除技能（仅管理员）。"""
+    if not validate_slug(slug):
+        return {"success": False, "error": f"Invalid slug: {slug!r}"}
+    try:
+        r.delete(_meta_key(slug))
+        r.delete(_skill_md_key(slug))
+        idx_raw = r.get(_INDEX_KEY)
+        if idx_raw:
+            idx = json.loads(idx_raw)
+            if isinstance(idx, list) and slug in idx:
+                idx.remove(slug)
+                r.set(_INDEX_KEY, json.dumps(idx, ensure_ascii=False))
+        return {"success": True, "slug": slug}
+    except Exception as e:
+        return {"success": False, "error": str(e)}
