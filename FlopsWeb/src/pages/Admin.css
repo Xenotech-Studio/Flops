@@ -2328,3 +2328,370 @@ body:has(.resizer:active) {
   padding: 1rem;
 }
 
+
+/* ═══════════════════ FlopsHub Admin Panel ═══════════════════ */
+
+.admin-fh-panel {
+  padding: 24px 28px;
+  max-width: 980px;
+}
+
+.admin-fh-title {
+  font-size: 20px;
+  font-weight: 700;
+  color: var(--color-text-strong, #18181b);
+  margin: 0 0 6px;
+}
+
+.admin-fh-lead {
+  font-size: 13.5px;
+  color: var(--color-text-muted, #71717a);
+  margin: 0 0 24px;
+  line-height: 1.6;
+}
+
+.admin-fh-section {
+  background: var(--color-bg-card, #fff);
+  border: 1px solid var(--color-border, #e5e7eb);
+  border-radius: 12px;
+  padding: 20px 22px;
+  margin-bottom: 20px;
+}
+
+.admin-fh-section-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 14px;
+}
+
+.admin-fh-section-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--color-text-strong, #18181b);
+  margin: 0 0 14px;
+}
+.admin-fh-section-head .admin-fh-section-title {
+  margin: 0;
+  flex: 1;
+}
+
+.admin-fh-refresh-btn {
+  font-size: 12px;
+  padding: 4px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--color-border, #e0e0e0);
+  background: var(--color-bg-muted, #f4f4f5);
+  cursor: pointer;
+  color: var(--color-text, #3f3f46);
+  white-space: nowrap;
+}
+.admin-fh-refresh-btn:hover:not(:disabled) { background: #ebebed; }
+
+/* Form */
+.admin-fh-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.admin-fh-form-row {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 10px;
+}
+
+.admin-fh-label {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--color-text, #3f3f46);
+}
+.admin-fh-label--full { grid-column: 1 / -1; }
+.admin-fh-required { color: #ef4444; }
+
+.admin-fh-input {
+  border: 1px solid var(--color-border, #d4d4d8);
+  border-radius: 6px;
+  padding: 7px 10px;
+  font-size: 13px;
+  background: var(--color-bg, #fff);
+  color: var(--color-text, #18181b);
+  transition: border-color 0.12s;
+}
+.admin-fh-input:focus { outline: none; border-color: hsl(245 55% 58%); }
+.admin-fh-input:disabled { opacity: 0.6; }
+
+.admin-fh-file-input {
+  font-size: 12.5px;
+  color: var(--color-text-muted, #71717a);
+}
+
+.admin-fh-file-name {
+  font-size: 12px;
+  color: hsl(145 48% 30%);
+  margin-top: 2px;
+}
+
+.admin-fh-form-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding-top: 4px;
+}
+
+.admin-fh-publish-btn {
+  padding: 8px 20px;
+  border-radius: 8px;
+  border: none;
+  background: hsl(245 65% 54%);
+  color: #fff;
+  font-size: 13.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.12s;
+}
+.admin-fh-publish-btn:hover:not(:disabled) { background: hsl(245 65% 48%); }
+.admin-fh-publish-btn:disabled { opacity: 0.55; cursor: not-allowed; }
+
+.admin-fh-msg {
+  font-size: 13px;
+  border-radius: 8px;
+  padding: 8px 12px;
+  margin: 6px 0 0;
+}
+.admin-fh-msg--ok { background: hsl(145 55% 93%); color: hsl(145 50% 27%); border: 1px solid hsl(145 40% 78%); }
+.admin-fh-msg--err { background: hsl(0 60% 95%); color: hsl(0 52% 38%); border: 1px solid hsl(0 45% 80%); }
+
+.admin-fh-publish-result {
+  border: 1px solid var(--color-border, #e5e7eb);
+  border-radius: 8px;
+  padding: 12px 14px;
+  background: var(--color-bg-muted, #f9f9f9);
+  margin-top: 4px;
+  font-size: 12.5px;
+}
+
+.admin-fh-publish-result-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 6px;
+}
+
+.admin-fh-purity-chip {
+  display: inline-block;
+  font-size: 11.5px;
+  font-weight: 600;
+  border-radius: 5px;
+  padding: 2px 8px;
+  border: 1px solid transparent;
+  white-space: nowrap;
+}
+
+.admin-fh-publish-result-conf {
+  font-size: 12px;
+  color: var(--color-text-muted, #71717a);
+}
+
+.admin-fh-publish-result-reasoning {
+  font-size: 12.5px;
+  color: var(--color-text-muted, #52525b);
+  line-height: 1.6;
+  margin: 4px 0 0;
+}
+
+.admin-fh-publish-result-deps {
+  font-size: 12px;
+  color: hsl(28 58% 35%);
+  margin: 4px 0 0;
+}
+
+/* Skills table */
+.admin-fh-skills-table {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--color-border, #e5e7eb);
+  border-radius: 10px;
+  overflow: hidden;
+  font-size: 13px;
+}
+
+.admin-fh-skills-header,
+.admin-fh-skills-row {
+  display: grid;
+  grid-template-columns: 1.6fr 1.4fr 90px 70px 110px 120px;
+  gap: 0;
+  align-items: center;
+}
+
+.admin-fh-skills-header {
+  background: var(--color-bg-muted, #f4f4f5);
+  border-bottom: 1px solid var(--color-border, #e5e7eb);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--color-text-muted, #71717a);
+  letter-spacing: 0.02em;
+}
+
+.admin-fh-skills-row {
+  border-bottom: 1px solid var(--color-border, #ebebeb);
+}
+.admin-fh-skills-row:last-child { border-bottom: none; }
+.admin-fh-skills-row:hover { background: var(--color-bg-subtle, #fafafa); }
+
+.admin-fh-col {
+  padding: 10px 12px;
+}
+
+.admin-fh-slug-code {
+  font-family: monospace;
+  font-size: 12.5px;
+  background: var(--color-bg-muted, #f0f0f1);
+  border-radius: 4px;
+  padding: 2px 6px;
+}
+
+.admin-fh-col--actions {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.admin-fh-action-btn {
+  font-size: 12px;
+  padding: 3px 9px;
+  border-radius: 5px;
+  border: 1px solid;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.1s;
+}
+.admin-fh-action-btn--detail {
+  border-color: var(--color-border, #d4d4d8);
+  background: var(--color-bg-muted, #f4f4f5);
+  color: var(--color-text, #3f3f46);
+}
+.admin-fh-action-btn--detail:hover { background: #e8e8ea; }
+.admin-fh-action-btn--delete {
+  border-color: hsl(0 50% 78%);
+  background: hsl(0 60% 97%);
+  color: hsl(0 52% 40%);
+}
+.admin-fh-action-btn--delete:hover:not(:disabled) { background: hsl(0 60% 92%); }
+.admin-fh-action-btn--delete:disabled { opacity: 0.5; cursor: not-allowed; }
+
+.admin-fh-loading,
+.admin-fh-empty {
+  font-size: 13px;
+  color: var(--color-text-muted, #71717a);
+  padding: 12px 0;
+}
+
+/* Detail drawer */
+.admin-fh-detail-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(0,0,0,0.35);
+  display: flex;
+  align-items: flex-start;
+  justify-content: flex-end;
+  z-index: 1000;
+}
+
+.admin-fh-detail-panel {
+  width: 460px;
+  max-width: 92vw;
+  height: 100vh;
+  background: var(--color-bg-card, #fff);
+  box-shadow: -4px 0 24px rgba(0,0,0,0.12);
+  display: flex;
+  flex-direction: column;
+}
+
+.admin-fh-detail-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 16px 20px;
+  border-bottom: 1px solid var(--color-border, #e5e7eb);
+  flex-shrink: 0;
+}
+
+.admin-fh-detail-title {
+  font-size: 15px;
+  font-weight: 600;
+  flex: 1;
+  margin: 0;
+  color: var(--color-text-strong, #18181b);
+}
+
+.admin-fh-detail-close {
+  font-size: 20px;
+  line-height: 1;
+  background: none;
+  border: none;
+  cursor: pointer;
+  color: var(--color-text-muted, #71717a);
+  padding: 2px 6px;
+  border-radius: 4px;
+}
+.admin-fh-detail-close:hover { background: var(--color-bg-muted, #f4f4f5); }
+
+.admin-fh-detail-body {
+  padding: 18px 20px;
+  overflow-y: auto;
+  flex: 1;
+  font-size: 13px;
+}
+
+.admin-fh-detail-desc {
+  color: var(--color-text-muted, #52525b);
+  line-height: 1.6;
+  margin: 10px 0 12px;
+}
+
+.admin-fh-detail-meta-grid {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 6px 14px;
+  font-size: 12.5px;
+  margin: 10px 0 14px;
+}
+.admin-fh-detail-meta-grid strong {
+  color: var(--color-text-muted, #71717a);
+  font-weight: 500;
+  white-space: nowrap;
+}
+.admin-fh-detail-meta-grid span, .admin-fh-detail-meta-grid a {
+  color: var(--color-text, #3f3f46);
+}
+.admin-fh-cos-link { color: hsl(245 60% 50%); text-decoration: underline; }
+
+.admin-fh-skill-md-details {
+  border: 1px solid var(--color-border, #e5e7eb);
+  border-radius: 8px;
+  padding: 0;
+  overflow: hidden;
+}
+.admin-fh-skill-md-details summary {
+  padding: 8px 12px;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  background: var(--color-bg-muted, #f4f4f5);
+}
+.admin-fh-skill-md-pre {
+  padding: 12px 14px;
+  font-size: 12px;
+  line-height: 1.6;
+  overflow-x: auto;
+  white-space: pre-wrap;
+  word-break: break-all;
+  background: var(--color-bg, #fff);
+  margin: 0;
+  max-height: 420px;
+  overflow-y: auto;
+}

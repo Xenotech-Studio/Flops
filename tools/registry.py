@@ -43,7 +43,7 @@ DOMAIN_INFO = {
     },
     "/tools/skills": {
         "name": "Skills 工具包",
-        "description": "围绕执行端 workspace 下 .flops/skills/（新默认，兼容 skills/）中的可复用规程（SKILL.md 等）：从 ClawHub 或公开 GitHub 安装（服务端拉 zip、COS 缓存后由执行端下载）；服务端直连 registry 的语义搜索、热榜、详情（不依赖执行端在线）；将已安装规程载入当前对话；查询已上报技能目录（Redis）。安装与载入需已连接且具备相应能力的执行端。",
+        "description": "技能（Skill）管理：云端全局技能（invoke_skill / list_global_skills / install_global_skill / transfer_skill_to_global，不需要执行端）；本地执行端技能（install_skill_on_executor / invoke_skill_on_executor / list_workspace_skills_on_executor，需要执行端在线）；服务端直连 registry（search_skills_on_registry / list_hot_skills_on_registry / get_skill_detail_from_registry，支持 clawhub / flopshub / skillhub）。",
     },
     "/tools/on_executor/basic": {
         "name": "执行端基础工具包",
@@ -101,13 +101,25 @@ PACKAGE_SYSTEM_PROMPTS = {
 **Paper（论文）**：树中类型为 paper 的节点**不要**用 `read_doc`（那是富文本 Markdown）。须 `doc_paper_get_sections` 取章节结构（仅已缓存 HTML）；若 `error_code=html_not_cached` 则 `doc_paper_bake_html` 抓取后再读。无 HTML 版时 `no_html_available`。读正文用 `doc_paper_read`（可 `section_id` / `outline_index` / `section_path` 如 [\"3\",\"2\"]）。**从 PDF URL（含聊天 COS 附件）新建 paper**：`doc_paper_import_from_pdf_url`（服务端重新上传 COS 后再绑定 pdf_url，勿把附件 URL 当最终论文 URL）。""",
     "/tools/skills": """
 ## Skills 工具包（已打开）
-- install_skill_on_executor：**安装技能**到执行端 **.flops/skills/**（兼容 **skills/**）。**ClawHub** 与 **公开 GitHub**（**github_url**，仅 github.com）同源链路：服务端拉 zip → **COS 缓存** + Redis 记录 URL → 执行端从 **COS** 下载解压（需 Redis/COS）。GitHub 归档在执行端仍剥单层根目录，根须有 **SKILL.md**。两种来源互斥。GitHub 时 **skill_slug** 可选（目录名，默认仓库名）。须具备 executor.skills.install。多机在线且未设会话默认执行端时须传 executor_id 或先 select_default_executor_for_current_session。
-- invoke_skill_on_executor：在已安装目录下读取 **SKILL.md**，解析 **flops_open_tool_packages** 并入工具（overlay），并在**正文前**附加 **Flops 技能包可见性**；整段以 **user（isMeta）** 插入。主对话中若你调用本工具，服务端**可能**在同轮 **`invoke` 之后** 静默再插入 **open** **`/tools/on_executor/basic`** 以便**以 local_ 开头**工具。成功**仅**=初稿+overlay；对辅文敏感的技能，**应优先**用 **local_list_files**（技能根）再 **local_read_file** 若干关键文件，**再**用自然语收束；**不必**通读全仓，**避免**在零次 list/read 时单独说「可开始/待机、要读再告诉我」。须具备 executor.skills.invoke。SKILL 可声明 `flops_open_tool_packages`（与 overlay 合并）。
-- list_workspace_skills_on_executor：从服务端 Redis 读取目标执行端的 **workspace_skills**（由执行端上报或 install 后写入），列出已记录的技能 slug/路径/描述；不要求该端当前在线。多机在线且未设置当前对话默认执行端时须传 **executor_id**。
-- search_skills_on_registry：按任务意图在 registry **语义搜索**技能（首阶段 ClawHub），返回 slug/名称/相关度等；**纯服务端**，不需执行端在线。参数 **registry** 目前仅 `clawhub`。
-- list_hot_skills_on_registry：**热榜/排序浏览**（如 trending、downloads、newest），无明确搜索词时用于发现；**纯服务端**。registry 目前仅 `clawhub`。
-- get_skill_detail_from_registry：按 **skill_slug** 拉取 registry **详情**（元数据等，不安装）；可选 **include_versions**；**纯服务端**。
-- 技能正文中的路径与操作相对于该技能目录；全部可用技能见 system「全部可用技能」与运行时简报。""",
+
+### 云端全局技能（纯提示词，不需要执行端）
+- **invoke_skill**：激活**云端全局技能**（native 内置或用户已全局安装的纯提示词技能），把 SKILL.md 正文注入当前对话。不需要执行端。参数：skill_slug（必填）、args（可选，传给技能的参数/原话）。
+- **list_global_skills**：列出当前用户已全局安装的技能（云端虚拟 FS）以及所有 native 内置技能。纯服务端，不需执行端。
+- **install_global_skill**：从 **FlopsHub**（第一方 registry）把一个**纯提示词技能**直接安装到用户云端全局。参数：skill_slug（必填）。若该技能非纯提示词则拒绝，需改用 install_skill_on_executor 安装到本地。
+- **transfer_skill_to_global**：把**已在本地安装的技能**「转移」为用户云端全局技能。流程：服务端向执行端读取 SKILL.md 正文 → AI 评估是否纯提示词 → 若是则写入用户全局云端（不删除本地版本）。需要执行端在线；多机时传 executor_id。
+
+### 本地执行端技能（需要执行端在线）
+- **install_skill_on_executor**：安装技能到执行端 **.flops/skills/**（兼容 skills/）。来源：**ClawHub**（registry=clawhub）、**FlopsHub**（registry=flopshub）、**公开 GitHub**（github_url）。服务端拉 zip → COS 缓存 → 执行端下载解压。须具备 executor.skills.install。
+- **invoke_skill_on_executor**：在执行端已安装目录下读取 SKILL.md，解析 flops_open_tool_packages 并入 overlay，注入可见性+正文（isMeta）。须具备 executor.skills.invoke。成功只=初稿入会话；辅文依赖的技能应用 local_list_files + local_read_file 补读关键文件。
+- **list_workspace_skills_on_executor**：从 Redis 读取执行端已上报的 workspace_skills（不要求该端在线）。
+
+### Registry 查询（纯服务端，不需执行端）
+- **search_skills_on_registry**：在 registry 语义搜索技能；registry 支持 `clawhub`、`flopshub`。
+- **list_hot_skills_on_registry**：浏览热榜/排序列表；registry 支持 `clawhub`、`flopshub`。
+- **get_skill_detail_from_registry**：按 skill_slug 拉取 registry 详情；registry 支持 `clawhub`、`flopshub`。
+
+### 设计哲学
+理想技能应为**纯提示词**（知识/规程说明，不依赖用户设备），可占用最直观的工具名 `invoke_skill`，安装到云端全局随处可用。依赖本地环境的「重型技能」需要 executor，用 `invoke_skill_on_executor`。""",
     "/tools/on_executor/basic": """## 执行端基础工具包（已打开）
 - 若本轮刚 **invoke** 了技能、且主文/可见性里出现 **references/、scripts/** 等，**别急着用自然语收尾**；**优先**用 **local_list_files** 扫技能根（见可见性/简报里的相对路径），再 **local_read_file** 1～多份；不必读全库。
 - local_list_files、local_powershell_help、local_read_file、local_write_file、local_edit_file、local_delete、local_exec_command、local_detect_run_summary、local_typer_test、local_progress_test 均在当前对话默认或参数指定的执行端上执行；多机在线且未设置会话默认时须在调用中传 executor_id（或先 select_default_executor_for_current_session）。

@@ -2432,6 +2432,13 @@ function Admin() {
             >
               资源节点 CLI ({rnCliReleases.length})
             </button>
+            <button
+              type="button"
+              className={`tab-button ${activeTab === 'flopsHub' ? 'active' : ''}`}
+              onClick={() => handleTabChange('flopsHub')}
+            >
+              FlopsHub
+            </button>
           </nav>
         </aside>
         <div className="admin-main">
@@ -4326,6 +4333,11 @@ function Admin() {
             )}
           </div>
         )}
+
+        {/* FlopsHub 管理 */}
+        {activeTab === 'flopsHub' && (
+          <FlopsHubAdminPanel getAuthHeaders={getAuthHeaders} />
+        )}
       </div>
         </div>
       </div>
@@ -4679,6 +4691,360 @@ function Admin() {
               <button className="modal-close-button-footer" onClick={handleCloseModal}>
                 关闭
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ═══════════════════════════ FlopsHub Admin Panel ═══════════════════════════ */
+
+function FlopsHubAdminPanel({ getAuthHeaders }) {
+  const [skills, setSkills] = useState([]);
+  const [listLoading, setListLoading] = useState(false);
+  const [listErr, setListErr] = useState(null);
+
+  const [publishForm, setPublishForm] = useState({ slug: '', name: '', description: '', tags: '', version: '' });
+  const [uploadFile, setUploadFile] = useState(null);
+  const [publishLoading, setPublishLoading] = useState(false);
+  const [publishMsg, setPublishMsg] = useState(null);
+  const [publishResult, setPublishResult] = useState(null);
+
+  const [deleteSlug, setDeleteSlug] = useState(null);
+  const [deleteLoading, setDeleteLoading] = useState(false);
+
+  const [detailSlug, setDetailSlug] = useState(null);
+  const [detailData, setDetailData] = useState(null);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [detailErr, setDetailErr] = useState(null);
+
+  const fileInputRef = useRef(null);
+
+  const loadSkills = useCallback(async () => {
+    setListLoading(true);
+    setListErr(null);
+    try {
+      const r = await fetch('/api/admin/flopshub/skills?limit=100', { headers: getAuthHeaders() });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(d?.detail || d?.error || `HTTP ${r.status}`);
+      setSkills(Array.isArray(d.skills) ? d.skills : []);
+    } catch (e) {
+      setListErr(e?.message || String(e));
+    } finally {
+      setListLoading(false);
+    }
+  }, [getAuthHeaders]);
+
+  useEffect(() => { void loadSkills(); }, [loadSkills]);
+
+  const handleUploadAndPublish = async (e) => {
+    e.preventDefault();
+    setPublishMsg(null);
+    setPublishResult(null);
+    if (!uploadFile) { setPublishMsg({ ok: false, text: '请先选择 .zip 文件' }); return; }
+    const slug = publishForm.slug.trim();
+    if (!slug) { setPublishMsg({ ok: false, text: 'slug 为必填' }); return; }
+    const name = publishForm.name.trim() || slug;
+    setPublishLoading(true);
+    try {
+      const fd = new FormData();
+      fd.append('file', uploadFile);
+      fd.append('slug', slug);
+      fd.append('name', name);
+      if (publishForm.description.trim()) fd.append('description', publishForm.description.trim());
+      if (publishForm.tags.trim()) fd.append('tags', publishForm.tags.trim());
+      if (publishForm.version.trim()) fd.append('version', publishForm.version.trim());
+      const r = await fetch('/api/admin/flopshub/skills/upload-and-publish', {
+        method: 'POST',
+        headers: getAuthHeaders(),
+        body: fd,
+      });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(d?.detail || d?.error || `HTTP ${r.status}`);
+      setPublishResult(d);
+      setPublishMsg({ ok: true, text: `「${slug}」发布成功${d.is_pure_prompt ? ' · 纯提示词 ✓' : ' · 需本地执行'}` });
+      setPublishForm({ slug: '', name: '', description: '', tags: '', version: '' });
+      setUploadFile(null);
+      if (fileInputRef.current) fileInputRef.current.value = '';
+      void loadSkills();
+    } catch (e) {
+      setPublishMsg({ ok: false, text: e?.message || String(e) });
+    } finally {
+      setPublishLoading(false);
+    }
+  };
+
+  const handleDelete = async (slug) => {
+    if (!window.confirm(`确认从 FlopsHub 删除「${slug}」？`)) return;
+    setDeleteLoading(true);
+    setDeleteSlug(slug);
+    try {
+      const r = await fetch(`/api/admin/flopshub/skills/${encodeURIComponent(slug)}`, {
+        method: 'DELETE',
+        headers: getAuthHeaders(),
+      });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(d?.detail || d?.error || `HTTP ${r.status}`);
+      void loadSkills();
+    } catch (e) {
+      alert(`删除失败：${e?.message || String(e)}`);
+    } finally {
+      setDeleteLoading(false);
+      setDeleteSlug(null);
+    }
+  };
+
+  const loadDetail = async (slug) => {
+    setDetailSlug(slug);
+    setDetailData(null);
+    setDetailErr(null);
+    setDetailLoading(true);
+    try {
+      const r = await fetch(`/api/admin/flopshub/skills/${encodeURIComponent(slug)}`, { headers: getAuthHeaders() });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(d?.detail || d?.error || `HTTP ${r.status}`);
+      setDetailData(d);
+    } catch (e) {
+      setDetailErr(e?.message || String(e));
+    } finally {
+      setDetailLoading(false);
+    }
+  };
+
+  const purityBg = (isPure) => {
+    if (isPure === true) return { background: 'hsl(145 55% 92%)', color: 'hsl(145 48% 28%)', borderColor: 'hsl(145 40% 76%)' };
+    if (isPure === false) return { background: 'hsl(28 80% 92%)', color: 'hsl(28 58% 32%)', borderColor: 'hsl(28 55% 74%)' };
+    return { background: '#f4f4f5', color: '#71717a', borderColor: '#e5e7eb' };
+  };
+
+  return (
+    <div className="admin-fh-panel">
+      <h2 className="admin-fh-title">FlopsHub 技能管理</h2>
+      <p className="admin-fh-lead">
+        管理第一方技能 Registry。上传 .zip（内含 SKILL.md）后 AI 自动评估纯提示词；用户可直接从 FlopsHub 安装到本地或全局。
+      </p>
+
+      {/* ── Upload & publish ── */}
+      <section className="admin-fh-section">
+        <h3 className="admin-fh-section-title">上传并发布技能</h3>
+        <form className="admin-fh-form" onSubmit={handleUploadAndPublish}>
+          <div className="admin-fh-form-row">
+            <label className="admin-fh-label">
+              <span>Slug <span className="admin-fh-required">*</span></span>
+              <input
+                className="admin-fh-input"
+                type="text"
+                value={publishForm.slug}
+                placeholder="writing-coach"
+                onChange={(e) => setPublishForm((f) => ({ ...f, slug: e.target.value }))}
+                disabled={publishLoading}
+              />
+            </label>
+            <label className="admin-fh-label">
+              <span>显示名称</span>
+              <input
+                className="admin-fh-input"
+                type="text"
+                value={publishForm.name}
+                placeholder="写作教练"
+                onChange={(e) => setPublishForm((f) => ({ ...f, name: e.target.value }))}
+                disabled={publishLoading}
+              />
+            </label>
+            <label className="admin-fh-label">
+              <span>版本（可选）</span>
+              <input
+                className="admin-fh-input"
+                type="text"
+                value={publishForm.version}
+                placeholder="1.0.0"
+                onChange={(e) => setPublishForm((f) => ({ ...f, version: e.target.value }))}
+                disabled={publishLoading}
+              />
+            </label>
+          </div>
+          <label className="admin-fh-label admin-fh-label--full">
+            <span>描述（可选）</span>
+            <input
+              className="admin-fh-input"
+              type="text"
+              value={publishForm.description}
+              placeholder="一行简介"
+              onChange={(e) => setPublishForm((f) => ({ ...f, description: e.target.value }))}
+              disabled={publishLoading}
+            />
+          </label>
+          <label className="admin-fh-label admin-fh-label--full">
+            <span>标签（逗号分隔，可选）</span>
+            <input
+              className="admin-fh-input"
+              type="text"
+              value={publishForm.tags}
+              placeholder="writing, productivity"
+              onChange={(e) => setPublishForm((f) => ({ ...f, tags: e.target.value }))}
+              disabled={publishLoading}
+            />
+          </label>
+          <label className="admin-fh-label admin-fh-label--full">
+            <span>技能 ZIP 包 <span className="admin-fh-required">*</span></span>
+            <input
+              ref={fileInputRef}
+              className="admin-fh-file-input"
+              type="file"
+              accept=".zip"
+              onChange={(e) => setUploadFile(e.target.files?.[0] || null)}
+              disabled={publishLoading}
+            />
+            {uploadFile && <span className="admin-fh-file-name">{uploadFile.name}（{(uploadFile.size / 1024).toFixed(1)} KB）</span>}
+          </label>
+          <div className="admin-fh-form-actions">
+            <button type="submit" className="admin-fh-publish-btn" disabled={publishLoading}>
+              {publishLoading ? '上传评估中…' : '上传并发布'}
+            </button>
+          </div>
+          {publishMsg && (
+            <p className={`admin-fh-msg ${publishMsg.ok ? 'admin-fh-msg--ok' : 'admin-fh-msg--err'}`}>
+              {publishMsg.text}
+            </p>
+          )}
+          {publishResult && (
+            <div className="admin-fh-publish-result">
+              <div className="admin-fh-publish-result-row">
+                <span
+                  className="admin-fh-purity-chip"
+                  style={purityBg(publishResult.is_pure_prompt)}
+                >
+                  {publishResult.is_pure_prompt === true ? '✓ 纯提示词' : publishResult.is_pure_prompt === false ? '✗ 需本地执行' : '? 评估失败'}
+                </span>
+                <span className="admin-fh-publish-result-conf">置信度：{publishResult.purity_confidence || '—'}</span>
+              </div>
+              {publishResult.purity_reasoning && (
+                <p className="admin-fh-publish-result-reasoning">{publishResult.purity_reasoning}</p>
+              )}
+              {Array.isArray(publishResult.detected_local_dependencies) && publishResult.detected_local_dependencies.length > 0 && (
+                <p className="admin-fh-publish-result-deps">
+                  本地依赖：{publishResult.detected_local_dependencies.join('、')}
+                </p>
+              )}
+            </div>
+          )}
+        </form>
+      </section>
+
+      {/* ── Skills list ── */}
+      <section className="admin-fh-section">
+        <div className="admin-fh-section-head">
+          <h3 className="admin-fh-section-title">已发布技能（{skills.length}）</h3>
+          <button type="button" className="admin-fh-refresh-btn" onClick={loadSkills} disabled={listLoading}>
+            {listLoading ? '加载中…' : '刷新'}
+          </button>
+        </div>
+        {listErr && <p className="admin-fh-msg admin-fh-msg--err">{listErr}</p>}
+        {listLoading && skills.length === 0 && <p className="admin-fh-loading">加载中…</p>}
+        {!listLoading && skills.length === 0 && !listErr && (
+          <p className="admin-fh-empty">暂无发布的技能。</p>
+        )}
+        {skills.length > 0 && (
+          <div className="admin-fh-skills-table">
+            <div className="admin-fh-skills-header">
+              <span className="admin-fh-col admin-fh-col--slug">Slug</span>
+              <span className="admin-fh-col admin-fh-col--name">名称</span>
+              <span className="admin-fh-col admin-fh-col--purity">纯提示词</span>
+              <span className="admin-fh-col admin-fh-col--ver">版本</span>
+              <span className="admin-fh-col admin-fh-col--date">发布时间</span>
+              <span className="admin-fh-col admin-fh-col--actions">操作</span>
+            </div>
+            {skills.map((sk) => {
+              const isDel = deleteSlug === sk.slug && deleteLoading;
+              return (
+                <div key={sk.slug} className="admin-fh-skills-row">
+                  <span className="admin-fh-col admin-fh-col--slug">
+                    <code className="admin-fh-slug-code">{sk.slug}</code>
+                  </span>
+                  <span className="admin-fh-col admin-fh-col--name">{sk.name || sk.slug}</span>
+                  <span className="admin-fh-col admin-fh-col--purity">
+                    <span className="admin-fh-purity-chip" style={purityBg(sk.is_pure_prompt)}>
+                      {sk.is_pure_prompt === true ? '纯提示词' : sk.is_pure_prompt === false ? '需本地' : '?'}
+                    </span>
+                  </span>
+                  <span className="admin-fh-col admin-fh-col--ver">{sk.version || '—'}</span>
+                  <span className="admin-fh-col admin-fh-col--date">
+                    {sk.published_at ? sk.published_at.replace('T', ' ').slice(0, 16) : '—'}
+                  </span>
+                  <span className="admin-fh-col admin-fh-col--actions">
+                    <button
+                      type="button"
+                      className="admin-fh-action-btn admin-fh-action-btn--detail"
+                      onClick={() => void loadDetail(sk.slug)}
+                    >
+                      详情
+                    </button>
+                    <button
+                      type="button"
+                      className="admin-fh-action-btn admin-fh-action-btn--delete"
+                      disabled={isDel}
+                      onClick={() => void handleDelete(sk.slug)}
+                    >
+                      {isDel ? '删除中…' : '删除'}
+                    </button>
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
+      {/* ── Detail drawer ── */}
+      {detailSlug && (
+        <div className="admin-fh-detail-overlay" onClick={(e) => { if (e.target === e.currentTarget) setDetailSlug(null); }}>
+          <div className="admin-fh-detail-panel">
+            <div className="admin-fh-detail-head">
+              <h3 className="admin-fh-detail-title">{detailSlug}</h3>
+              <button type="button" className="admin-fh-detail-close" onClick={() => setDetailSlug(null)}>×</button>
+            </div>
+            <div className="admin-fh-detail-body">
+              {detailLoading && <p>加载中…</p>}
+              {detailErr && <p className="admin-fh-msg admin-fh-msg--err">{detailErr}</p>}
+              {detailData && !detailLoading && (
+                <>
+                  <div className="admin-fh-publish-result">
+                    <div className="admin-fh-publish-result-row">
+                      <span className="admin-fh-purity-chip" style={purityBg(detailData.skill?.is_pure_prompt)}>
+                        {detailData.skill?.is_pure_prompt === true ? '✓ 纯提示词' : '✗ 需本地执行'}
+                      </span>
+                      <span className="admin-fh-publish-result-conf">置信度：{detailData.skill?.purity_confidence || '—'}</span>
+                    </div>
+                    {detailData.skill?.purity_reasoning && (
+                      <p className="admin-fh-publish-result-reasoning">{detailData.skill.purity_reasoning}</p>
+                    )}
+                    {Array.isArray(detailData.skill?.detected_local_dependencies) && detailData.skill.detected_local_dependencies.length > 0 && (
+                      <p className="admin-fh-publish-result-deps">
+                        本地依赖：{detailData.skill.detected_local_dependencies.join('、')}
+                      </p>
+                    )}
+                  </div>
+                  {detailData.skill?.description && (
+                    <p className="admin-fh-detail-desc">{detailData.skill.description}</p>
+                  )}
+                  <div className="admin-fh-detail-meta-grid">
+                    {detailData.skill?.version && <div><strong>版本</strong><span>{detailData.skill.version}</span></div>}
+                    {detailData.skill?.published_at && <div><strong>发布时间</strong><span>{detailData.skill.published_at.replace('T', ' ').slice(0, 16)}</span></div>}
+                    {detailData.skill?.tags?.length > 0 && <div><strong>标签</strong><span>{detailData.skill.tags.join('、')}</span></div>}
+                    {detailData.skill?.zip_cos_url && (
+                      <div><strong>ZIP</strong><a href={detailData.skill.zip_cos_url} target="_blank" rel="noopener noreferrer" className="admin-fh-cos-link">下载</a></div>
+                    )}
+                  </div>
+                  {detailData.skill_md_body && (
+                    <details className="admin-fh-skill-md-details">
+                      <summary>SKILL.md 内容</summary>
+                      <pre className="admin-fh-skill-md-pre">{detailData.skill_md_body}</pre>
+                    </details>
+                  )}
+                </>
+              )}
             </div>
           </div>
         </div>
