@@ -26,7 +26,7 @@
 - **`--conversation`（可选）**：仅当你要对照**某条已存在的真实会话**（已打开包、技能索引、invoke 后的 overlay、绑定 agent 等）与线上一致时再传；
   用 `load_merged_conversation` 读 Redis，不写回。不是模拟新对话所必需。
 - **`--conversation latest`**：不手写 UUID，自动选该用户在 Redis 里**最近更新**的一条会话（与 `GET /api/conversations` 列表排序规则一致：`conversations:{user_id}` 集合 + 根键 `updated_at` 倒序）。
-- 未指定 `--agent` 且无 `--conversation` 时：在 ensure 之后取 list_agentf_soul_agent_ids 的**字母序第一个**。
+- 未指定 `--agent` 且无 `--conversation` 时：在 ensure 之后取 list_agentf_soul_agent_ids 的**第一个**（与线上一致：用户可保存自定义顺序，否则为字母序）。
 
 修改下方 MOCK_OPENED_PACKAGES 可改变「无 --conversation」时的模拟已打开工具包。
 """

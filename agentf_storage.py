@@ -3,6 +3,7 @@
 逻辑 agent 存储（权威）：Redis
   - agent:{user_id}:{agent_id}  -> JSON（含 soul 等，关系查询以 user_agents SET 为准）
   - user_agents:{user_id}        -> SET of agent_id
+  - user_agent_id_order:{user_id} -> JSON 数组，用户自定义的 agent_id 全序（与 set 中 SOUL 非空者一致时生效）
 
 API 逻辑路径：<agent_id>/SOUL.md、MEMORY.md、MEMORY_RECENT.md、memory/YYYY-MM-DD.md；
 除按日文件存在 memory_days 字典外，长期/近期记忆映射到 agent JSON 的 memory / memory_recent 字段。
@@ -53,6 +54,10 @@ _MAX_REL_PATH_LEN = 200
 
 def _user_agents_set_key(user_id: str) -> str:
     return f"user_agents:{(user_id or '').strip()}"
+
+
+def _user_agent_id_order_key(user_id: str) -> str:
+    return f"user_agent_id_order:{(user_id or '').strip()}"
 
 
 def _agent_record_key(user_id: str, agent_id: str) -> str:
@@ -643,6 +648,65 @@ def _list_agent_ids_from_set(r: "Redis", user_id: str) -> list[str]:
     return sorted(out)
 
 
+def _apply_user_agent_id_order(r: "Redis", user_id: str, canonical_sorted: list[str]) -> list[str]:
+    """
+    将 Redis 中保存的自定义顺序与 canonical（字母序 SOUL 列表）合并：
+    先按已保存顺序列出仍存在的 id，再按 canonical 顺序追加未出现在保存序中的 id（新建 agent 等）。
+    """
+    if not canonical_sorted:
+        return []
+    uid = (user_id or "").strip()
+    if not uid:
+        return list(canonical_sorted)
+    try:
+        raw = r.get(_user_agent_id_order_key(uid))
+    except Exception:
+        return list(canonical_sorted)
+    s = _decode_redis_str(raw).strip() if raw else ""
+    if not s:
+        return list(canonical_sorted)
+    try:
+        parsed = json.loads(s)
+    except (json.JSONDecodeError, TypeError, ValueError):
+        return list(canonical_sorted)
+    if not isinstance(parsed, list):
+        return list(canonical_sorted)
+    order = [str(x).strip() for x in parsed if str(x).strip()]
+    canon_set = set(canonical_sorted)
+    seen: set[str] = set()
+    out: list[str] = []
+    for x in order:
+        if x in canon_set and x not in seen:
+            out.append(x)
+            seen.add(x)
+    for x in canonical_sorted:
+        if x not in seen:
+            out.append(x)
+    return out
+
+
+def set_user_agentf_id_order(r: "Redis | None", user_id: str, order: list[str]) -> None:
+    """
+    持久化全序：body 的 agent_ids 须为当前 SOUL 非空 agent 的集合的一个无重排列，否则 ValueError。
+    """
+    if not r:
+        raise ValueError("Redis not available")
+    uid = (user_id or "").strip()
+    if not uid:
+        raise ValueError("user_id is required")
+    canon = _list_agent_ids_from_set(r, uid)
+    wanted = [str(x).strip() for x in order if str(x).strip()]
+    if not canon and not wanted:
+        try:
+            r.delete(_user_agent_id_order_key(uid))
+        except Exception:
+            pass
+        return
+    if len(wanted) != len(canon) or set(wanted) != set(canon) or len(set(wanted)) != len(wanted):
+        raise ValueError("agent_ids must be a permutation of the current SOUL agent list")
+    r.set(_user_agent_id_order_key(uid), json.dumps(wanted, ensure_ascii=True))
+
+
 def get_agentf_text(r: "Redis | None", user_id: str, relpath: str) -> str:
     if not r:
         return ""
@@ -777,14 +841,16 @@ def get_soul_text_for_chat(r: "Redis | None", user_id: str) -> str:
 
 def list_agentf_soul_agent_ids(r: "Redis | None", user_id: str) -> list[str]:
     """
-    返回当前用户的逻辑 agent_id 列表（字母序）。
+    返回当前用户的逻辑 agent_id 列表。
+    基准为字母序；若存在 user_agent_id_order 且与当前集合一致则按用户保存的顺序返回（新建、未入序者接在末尾，按字母序）。
     以 user_agents:{user_id} 为主；若 SET 为空则尝试一次性从旧 agentf: 键 reconcile。
     """
     uid = (user_id or "").strip()
     if not r or not uid:
         return []
     _maybe_reconcile_legacy_to_agent_records(r, uid)
-    return _list_agent_ids_from_set(r, uid)
+    canon = _list_agent_ids_from_set(r, uid)
+    return _apply_user_agent_id_order(r, uid, canon)
 
 
 def _is_valid_agent_id_token(agent_id: str) -> bool:
@@ -930,7 +996,7 @@ def resolve_conversation_bound_agent_id(
     """
     确定 conv_data['bound_agent_id']：
     - 已声明且合法：保持该 agent；若无记录则补建 soul（种子正文），不偷偷改绑。
-    - 未声明或非法：在至少有一个 agent 的前提下，绑定字母序第一个，并写回对话 JSON。
+    - 未声明或非法：在至少有一个 agent 的前提下，绑定 list_agentf_soul_agent_ids 第一个（与 GET agent-ids 顺序一致：用户可排序，否则字母序），并写回对话 JSON。
     """
     uid = (user_id or "").strip()
     cid = (conversation_id or "").strip()

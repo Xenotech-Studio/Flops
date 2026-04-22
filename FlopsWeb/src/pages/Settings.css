@@ -315,6 +315,82 @@ body:has(.settings-page) {
   min-height: 0;
 }
 
+.settings-agents-rail-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 0 12px 8px;
+  min-height: 22px;
+}
+
+.settings-agents-rail-head-title {
+  font-size: 10px;
+  font-weight: 300;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--color-text-muted, #9ca3af);
+  font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+  user-select: none;
+  line-height: 1.2;
+}
+
+.settings-agents-rail-head-actions {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.settings-agents-rail-head-icon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  margin: 0;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--color-text-muted, #a8b0bc);
+  cursor: pointer;
+  opacity: 0.88;
+}
+
+.settings-agents-rail-head-icon:hover {
+  background: var(--color-bg-muted, #f3f4f6);
+  color: var(--color-text-muted, #6b7280);
+  opacity: 1;
+}
+
+.settings-agents-rail-row {
+  display: flex;
+  align-items: stretch;
+  gap: 2px;
+  margin-bottom: 2px;
+  border-radius: 8px;
+}
+
+.settings-agents-rail-handle {
+  flex: 0 0 22px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: grab;
+  color: var(--color-text-muted, #9ca3af);
+  border-radius: 8px;
+  user-select: none;
+}
+
+.settings-agents-rail-handle:active {
+  cursor: grabbing;
+}
+
+.settings-agents-rail-row .settings-agents-rail-item {
+  flex: 1;
+  min-width: 0;
+}
+
 .settings-agents-rail-item {
   width: 100%;
   max-width: 100%;

@@ -169,6 +169,7 @@ from agentf_storage import (
     ensure_user_has_at_least_one_agentf_soul,
     is_valid_bound_agent_id,
     list_agentf_soul_agent_ids,
+    set_user_agentf_id_order,
     normalize_agentf_file_param,
     max_chars_for_path,
     resolve_conversation_bound_agent_id,
@@ -7726,9 +7727,27 @@ async def put_agentf(
 
 @app.get("/api/agentf/agent-ids")
 async def list_user_agentf_agent_ids(user_id: str = Depends(get_current_user_id)):
-    """返回当前用户已存在 SOUL 键的逻辑 agent_id 列表（字母序，与 Redis 扫描一致）。"""
+    """返回当前用户已存在 SOUL 键的逻辑 agent_id 列表（默认字母序；若用户在设置中保存过顺序则按该顺序）。"""
     if not redis_client_user:
         raise HTTPException(status_code=503, detail="Redis not ready")
+    ids = list_agentf_soul_agent_ids(redis_client_user, user_id)
+    return {"agent_ids": ids}
+
+
+@app.put("/api/agentf/agent-order")
+async def put_user_agentf_order(request: dict, user_id: str = Depends(get_current_user_id)):
+    """保存逻辑 agent 的全序；列表首项即为新建对话默认绑定的 agent（与 GET agent-ids 顺序一致）。body: { agent_ids: string[] }"""
+    if not redis_client_user:
+        raise HTTPException(status_code=503, detail="Redis not ready")
+    if not isinstance(request, dict):
+        raise HTTPException(status_code=400, detail="invalid body")
+    raw = request.get("agent_ids")
+    if not isinstance(raw, list):
+        raise HTTPException(status_code=400, detail="agent_ids must be a list")
+    try:
+        set_user_agentf_id_order(redis_client_user, user_id, [str(x) for x in raw])
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     ids = list_agentf_soul_agent_ids(redis_client_user, user_id)
     return {"agent_ids": ids}
 
