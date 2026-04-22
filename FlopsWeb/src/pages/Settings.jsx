@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
-import { ChevronDown, ChevronRight } from 'lucide-react';
+import { ArrowUpDown, Check, ChevronDown, ChevronRight, GripVertical } from 'lucide-react';
 import { SETTINGS_AGENT_MEMORY_HASH, settingsSectionHref } from '../constants/settingsNavigation.js';
 import { FLOPS_MODELS_CONFIG_REFRESH_EVENT } from '../constants.js';
 import {
@@ -31,6 +31,7 @@ import './Settings.css';
 
 const API_USAGE = '/api/user/usage-summary';
 const API_AGENT_IDS = '/api/agentf/agent-ids';
+const API_AGENT_ORDER = '/api/agentf/agent-order';
 const API_AGENT_PROFILE = '/api/agent/profile';
 const API_MODELS_CONFIG = '/api/models/config';
 const API_MODELS_ALLOWLIST = '/api/models/allowlist';
@@ -234,6 +235,7 @@ export default function Settings() {
   const [activeSection, setActiveSection] = useState(readInitialActiveSectionFromLocation);
 
   const [agentIds, setAgentIds] = useState([]);
+  const [agentReorderMode, setAgentReorderMode] = useState(false);
   const [agentsLoading, setAgentsLoading] = useState(false);
   const [agentsErr, setAgentsErr] = useState(null);
   const [selectedAgentId, setSelectedAgentId] = useState(null);
@@ -279,6 +281,7 @@ export default function Settings() {
   const [agentDeleteLoading, setAgentDeleteLoading] = useState(false);
   const [agentImportLoading, setAgentImportLoading] = useState(false);
   const importFileInputRef = useRef(null);
+  const agentDragIdRef = useRef(null);
 
   const [modelConfigForSettings, setModelConfigForSettings] = useState(null);
   const [allowlistSelectedIds, setAllowlistSelectedIds] = useState([]);
@@ -404,6 +407,14 @@ export default function Settings() {
     loadUsage();
   }, [loadUsage]);
 
+  useEffect(() => {
+    if (activeSection !== 'agents') setAgentReorderMode(false);
+  }, [activeSection]);
+
+  useEffect(() => {
+    if (agentIds.length < 2) setAgentReorderMode(false);
+  }, [agentIds.length]);
+
   const loadAgentIds = useCallback(async () => {
     setAgentsLoading(true);
     setAgentsErr(null);
@@ -424,6 +435,53 @@ export default function Settings() {
       setAgentsLoading(false);
     }
   }, [getAuthHeaders]);
+
+  const handleAgentDragStart = useCallback((e, id) => {
+    agentDragIdRef.current = id;
+    e.dataTransfer.setData('text/plain', id);
+    e.dataTransfer.effectAllowed = 'move';
+  }, []);
+
+  const handleAgentDragEnd = useCallback(() => {
+    agentDragIdRef.current = null;
+  }, []);
+
+  const handleAgentRowDragOver = useCallback((e) => {
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'move';
+  }, []);
+
+  const handleAgentRowDrop = useCallback(
+    async (e, targetId) => {
+      e.preventDefault();
+      const fromId = (agentDragIdRef.current || e.dataTransfer.getData('text/plain') || '').trim();
+      agentDragIdRef.current = null;
+      if (!fromId || fromId === targetId) return;
+      const from = agentIds.indexOf(fromId);
+      const to = agentIds.indexOf(targetId);
+      if (from < 0 || to < 0) return;
+      const next = [...agentIds];
+      const [item] = next.splice(from, 1);
+      next.splice(to, 0, item);
+      setAgentIds(next);
+      setAgentsErr(null);
+      try {
+        const r = await fetch(API_AGENT_ORDER, {
+          method: 'PUT',
+          headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+          body: JSON.stringify({ agent_ids: next }),
+        });
+        if (!r.ok) {
+          const t = await r.text();
+          throw new Error(t || `HTTP ${r.status}`);
+        }
+      } catch (err) {
+        setAgentsErr(err?.message || String(err));
+        void loadAgentIds();
+      }
+    },
+    [agentIds, getAuthHeaders, loadAgentIds],
+  );
 
   const loadFieldTemplates = useCallback(async () => {
     setFieldTemplatesLoading(true);
@@ -1658,20 +1716,79 @@ export default function Settings() {
                       {!agentsLoading && !agentIds.length ? (
                         <p className="settings-agents-rail-hint">暂无 agent，请点击下方新建。</p>
                       ) : null}
+                      {agentIds.length > 0 ? (
+                        <div className="settings-agents-rail-head">
+                          <span className="settings-agents-rail-head-title">AGENTS</span>
+                          {agentIds.length > 1 ? (
+                            <div className="settings-agents-rail-head-actions">
+                              {agentReorderMode ? (
+                                <button
+                                  type="button"
+                                  className="settings-agents-rail-head-icon"
+                                  title="完成排序"
+                                  aria-label="完成排序"
+                                  onClick={() => setAgentReorderMode(false)}
+                                >
+                                  <Check size={13} strokeWidth={1.5} aria-hidden />
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  className="settings-agents-rail-head-icon"
+                                  title="调整顺序"
+                                  aria-label="调整顺序"
+                                  onClick={() => setAgentReorderMode(true)}
+                                >
+                                  <ArrowUpDown size={13} strokeWidth={1.5} aria-hidden />
+                                </button>
+                              )}
+                            </div>
+                          ) : null}
+                        </div>
+                      ) : null}
                       <ul className="settings-agents-rail-list">
-                        {agentIds.map((id) => (
-                          <li key={id}>
-                            <button
-                              type="button"
-                              className={`settings-agents-rail-item${
-                                selectedAgentId === id ? ' is-active' : ''
-                              }`}
-                              onClick={() => requestSelectAgent(id)}
+                        {agentIds.map((id) =>
+                          agentReorderMode && agentIds.length > 1 ? (
+                            <li
+                              key={id}
+                              className="settings-agents-rail-row"
+                              onDragOver={handleAgentRowDragOver}
+                              onDrop={(ev) => handleAgentRowDrop(ev, id)}
                             >
-                              {id}
-                            </button>
-                          </li>
-                        ))}
+                              <span
+                                className="settings-agents-rail-handle"
+                                draggable
+                                onDragStart={(ev) => handleAgentDragStart(ev, id)}
+                                onDragEnd={handleAgentDragEnd}
+                                title="拖曳排序"
+                                aria-label={`拖曳排序 ${id}`}
+                              >
+                                <GripVertical size={14} aria-hidden />
+                              </span>
+                              <button
+                                type="button"
+                                className={`settings-agents-rail-item${
+                                  selectedAgentId === id ? ' is-active' : ''
+                                }`}
+                                onClick={() => requestSelectAgent(id)}
+                              >
+                                {id}
+                              </button>
+                            </li>
+                          ) : (
+                            <li key={id}>
+                              <button
+                                type="button"
+                                className={`settings-agents-rail-item${
+                                  selectedAgentId === id ? ' is-active' : ''
+                                }`}
+                                onClick={() => requestSelectAgent(id)}
+                              >
+                                {id}
+                              </button>
+                            </li>
+                          ),
+                        )}
                       </ul>
                       <button type="button" className="settings-agents-new" onClick={handleCreateAgent}>
                         + 新建

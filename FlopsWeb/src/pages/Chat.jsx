@@ -1037,7 +1037,7 @@ export default function Chat({ routeConversationId }) {
     return () => ac.abort();
   }, [token, conversationId, getAuthHeaders]);
 
-  /** 草稿页默认选中字母序第一个 agent（与 resolve_conversation_bound_agent_id 一致） */
+  /** 草稿页默认选中列表首项（GET agent-ids：用户可排序，无自定义序时为字母序；与 resolve_conversation_bound_agent_id 一致） */
   useEffect(() => {
     if (conversationId) return;
     if (!agentIds.length) return;
