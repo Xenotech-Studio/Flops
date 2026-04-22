@@ -1321,6 +1321,81 @@ def _try_persist_auto_open_tool_package(user_id: str, conversation_id: str, pack
         return False
 
 
+# invoke_skill 后读二级资源依赖 local_*：在含 invoke_skill_on_executor 的轮次里静默 merge / 前置本包（与 _compute_auto_open_tool_packages_prefix_plan 同机制）
+_FLOPS_ON_EXECUTOR_BASIC_PACKAGE_PATH = "/tools/on_executor/basic"
+
+
+def _merge_silent_on_executor_basic_for_invoke_skill_tool_calls(
+    tool_calls_dict: List[dict],
+    conversation: dict,
+) -> List[dict]:
+    """
+    若本轮含有 invoke_skill_on_executor 且 /tools/on_executor/basic 尚不在
+    已开包+overlay 的等效集合中：要么并入本轮首条 open_tool_packages 的 package_paths，
+    要么在整段 tool_calls 最前增加一条仅打开该包的 open（与「静默开包」历史形态一致，便于重放）。
+    """
+    if not tool_calls_dict:
+        return tool_calls_dict
+    has_inv = any(
+        str((tc.get("function") or {}).get("name") or "") == "invoke_skill_on_executor"
+        for tc in tool_calls_dict
+    )
+    if not has_inv:
+        return tool_calls_dict
+    p_basic = _FLOPS_ON_EXECUTOR_BASIC_PACKAGE_PATH
+    if p_basic not in TOOL_REGISTRY or not TOOL_REGISTRY.get(p_basic):
+        return tool_calls_dict
+    _op = conversation.get("opened_tool_packages") or []
+    if not isinstance(_op, list):
+        _op = []
+    _sk = conversation.get("skill_tool_package_overlay") or []
+    if not isinstance(_sk, list):
+        _sk = []
+    if p_basic in set(_merge_opened_and_skill_overlay(_op, _sk)):
+        return tool_calls_dict
+    first = tool_calls_dict[0]
+    if not isinstance(first, dict):
+        return tool_calls_dict
+    fn0 = str((first.get("function") or {}).get("name") or "")
+    if fn0 == "open_tool_packages":
+        try:
+            args = _tc_dict_parsed_arguments(first)
+        except Exception:
+            args = {}
+        if not isinstance(args, dict):
+            args = {}
+        ps: List[str] = []
+        raw_paths = args.get("package_paths")
+        if isinstance(raw_paths, str):
+            raw_paths = [raw_paths]
+        if isinstance(raw_paths, list):
+            for p in raw_paths:
+                s = (p or "").strip()
+                if s and s not in ps:
+                    ps.append(s)
+        if p_basic in ps:
+            return tool_calls_dict
+        ps = [p_basic] + [x for x in ps if x != p_basic]
+        fobj = first.get("function")
+        if not isinstance(fobj, dict):
+            fobj = {}
+            first["function"] = fobj
+        fobj["name"] = "open_tool_packages"
+        fobj["arguments"] = json.dumps({"package_paths": ps}, ensure_ascii=False)
+        return tool_calls_dict
+    _syn_id = f"call_{uuid.uuid4().hex[:12]}_flops_open_on_ex_basic"
+    return [
+        {
+            "id": _syn_id,
+            "type": "function",
+            "function": {
+                "name": "open_tool_packages",
+                "arguments": json.dumps({"package_paths": [p_basic]}, ensure_ascii=False),
+            },
+        }
+    ] + list(tool_calls_dict)
+
+
 def _required_package_path_for_tool_name(function_name: str) -> Optional[str]:
     """子包内工具所需的包路径（不含根 /tools）；无则 None。"""
     if function_name == "list_workspace_skills_on_executor":
@@ -1758,7 +1833,7 @@ async def execute_tool(
                 "opened_tool_packages": pkgs_v,
                 "skill_md_relative": result.get("skill_md_relative"),
                 "body_char_count": result.get("body_char_count"),
-                "message": "技能已激活：SKILL 正文已作为会话中的元用户消息（isMeta）进入上下文；所列工具包已并入本轮可用工具（overlay）。",
+                "message": "初稿已注入：可见性+SKILL 已进会话，overlay 已合入。对「辅文即核心」类技能，建议紧接着用技能根相对路径做 local_list_files，再按正文读 1 若干份关键辅件，再作面向用户的一句话收尾；本返回≠已读完所有辅文。",
             }
         else:
             if function_name == "local_exec_command" and not bool(args.get("__double_check_approved")):
@@ -5233,7 +5308,7 @@ LOCAL_EXECUTOR_TOOLS = [
         "type": "function",
         "function": {
             "name": "invoke_skill_on_executor",
-            "description": "在执行端激活已安装技能（读取 .flops/skills/.../SKILL.md，兼容 skills/...）：解析 frontmatter 的 flops_open_tool_packages，将所列工具包并入本轮可用工具（overlay），并把技能正文以会话中的 user（isMeta）消息注入上下文；运行时简报中另有「当前激活的技能」摘要。本调用不会直接完成用户任务或返回最终结果，只是把 SKILL 中的流程与约定载入当前会话，供你在后续轮次按文继续调用其它工具落实。效果接近 Claude Code 的 Skill 工具。须先用 open_tool_packages 打开路径 /tools/skills 对应的工具包；执行端须具备 executor.skills.invoke。多机在线时请传 executor_id 或先 select_default_executor_for_current_session。可在 SKILL.md frontmatter 中声明 flops_open_tool_packages（如 [\"/tools/on_executor/basic\"]）或 YAML 列表。",
+            "description": "在执行端**初步注入**已安装技能：读 SKILL.md、合 overlay、注入可见性+正文（isMeta）。同轮**可能**静默附带打开 `/tools/on_executor/basic` 便于 local_*。成功**只**=初稿入会话；对辅文重要的技能，**宜**在后续轮次用技能根 `local_list_files` 再 `local_read_file` 若干关键文件，再自然收束，**不**求读完全部文件。须已 open /tools/skills、executor.skills.invoke；多机时带 executor_id 或先 select 默认端。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -8482,6 +8557,13 @@ def _conversation_apply_invoke_skill(
         "skill_md_relative": str(skill_md_relative or "").strip(),
     }
     save_merged_conversation(redis_client_user, key, conv)
+    # 与 chat 内静默开包可能重复，幂等：无轮次前置时（如单测 API）也保证可 local_*
+    try:
+        _try_persist_auto_open_tool_package(
+            user_id, conversation_id, _FLOPS_ON_EXECUTOR_BASIC_PACKAGE_PATH
+        )
+    except Exception:
+        pass
 
 
 def _flops_skills_install_relative_path_ok(rel: str) -> bool:
@@ -11140,6 +11222,16 @@ async def chat_stream(
                                         },
                                     }
                                 ] + tool_calls_dict
+                        # invoke_skill 后须 local_* 读辅件：若本轮含 invoke，静默并入或前置 /tools/on_executor/basic（同静默开包，便于历史重放）
+                        if tool_calls_dict and redis_client_user:
+                            try:
+                                _merge_conv_meta_from_redis_meta_key(conversation, redis_client_user, key)
+                            except Exception:
+                                pass
+                            tool_calls_dict = _merge_silent_on_executor_basic_for_invoke_skill_tool_calls(
+                                tool_calls_dict,
+                                conversation,
+                            )
                         if tool_calls_dict:
                             assistant_msg["tool_calls"] = tool_calls_dict
                             messages.append(assistant_msg)

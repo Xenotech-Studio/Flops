@@ -101,13 +101,14 @@ PACKAGE_SYSTEM_PROMPTS = {
     "/tools/skills": """
 ## Skills 工具包（已打开）
 - install_skill_on_executor：**安装技能**到执行端 **.flops/skills/**（兼容 **skills/**）。**ClawHub** 与 **公开 GitHub**（**github_url**，仅 github.com）同源链路：服务端拉 zip → **COS 缓存** + Redis 记录 URL → 执行端从 **COS** 下载解压（需 Redis/COS）。GitHub 归档在执行端仍剥单层根目录，根须有 **SKILL.md**。两种来源互斥。GitHub 时 **skill_slug** 可选（目录名，默认仓库名）。须具备 executor.skills.install。多机在线且未设会话默认执行端时须传 executor_id 或先 select_default_executor_for_current_session。
-- invoke_skill_on_executor：在已安装目录下读取 **SKILL.md**，解析 frontmatter 的 **flops_open_tool_packages**（须为系统已注册、且可通过 open_tool_packages 打开的 `/tools/...` 路径），将所列工具包并入本轮可用工具（overlay），并把技能正文作为会话中的一条 **user（isMeta）** 插入上下文（运行时简报中仍保留「当前激活的技能（摘要）」）。**激活不会直接跑完用户任务或给出最终结果**，只是把规程载入会话，后续轮次须按正文继续调其它工具。须具备 executor.skills.invoke。可在 SKILL.md YAML frontmatter 中写例如：`flops_open_tool_packages: ["/tools/on_executor/basic"]`。
+- invoke_skill_on_executor：在已安装目录下读取 **SKILL.md**，解析 **flops_open_tool_packages** 并入工具（overlay），并在**正文前**附加 **Flops 技能包可见性**；整段以 **user（isMeta）** 插入。主对话中若你调用本工具，服务端**可能**同轮静默并入 **`/tools/on_executor/basic`** 以便**以 local_ 开头**工具。成功**仅**=初稿+overlay；对辅文敏感的技能，**应优先**用 **local_list_files**（技能根）再 **local_read_file** 若干关键文件，**再**用自然语收束；**不必**通读全仓，**避免**在零次 list/read 时单独说「可开始/待机、要读再告诉我」。须具备 executor.skills.invoke。SKILL 可声明 `flops_open_tool_packages`（与 overlay 合并）。
 - list_workspace_skills_on_executor：从服务端 Redis 读取目标执行端的 **workspace_skills**（由执行端上报或 install 后写入），列出已记录的技能 slug/路径/描述；不要求该端当前在线。多机在线且未设置当前对话默认执行端时须传 **executor_id**。
 - search_skills_on_registry：按任务意图在 registry **语义搜索**技能（首阶段 ClawHub），返回 slug/名称/相关度等；**纯服务端**，不需执行端在线。参数 **registry** 目前仅 `clawhub`。
 - list_hot_skills_on_registry：**热榜/排序浏览**（如 trending、downloads、newest），无明确搜索词时用于发现；**纯服务端**。registry 目前仅 `clawhub`。
 - get_skill_detail_from_registry：按 **skill_slug** 拉取 registry **详情**（元数据等，不安装）；可选 **include_versions**；**纯服务端**。
 - 技能正文中的路径与操作相对于该技能目录；全部可用技能见 system「全部可用技能」与运行时简报。""",
     "/tools/on_executor/basic": """## 执行端基础工具包（已打开）
+- 若本轮刚 **invoke** 了技能、且主文/可见性里出现 **references/、scripts/** 等，**别急着用自然语收尾**；**优先**用 **local_list_files** 扫技能根（见可见性/简报里的相对路径），再 **local_read_file** 1～多份；不必读全库。
 - local_list_files、local_powershell_help、local_read_file、local_write_file、local_edit_file、local_delete、local_exec_command、local_detect_run_summary、local_typer_test、local_progress_test 均在当前对话默认或参数指定的执行端上执行；多机在线且未设置会话默认时须在调用中传 executor_id（或先 select_default_executor_for_current_session）。
 - 路径参数为相对 workspace_root 或绝对路径；文件类工具支持 path 或 file_path（二选一）。local_read_file 支持 offset/limit 分页续读；local_edit_file 为精确替换（old_string→new_string，可空表示删除）。不确定项目在何路径时可先用 local_list_files 在 workspace_root 下列一层再传。
 - **Windows 与 local_exec_command（必读）**：执行端把 command **整段写入 PowerShell 脚本**后用 `pwsh`/`powershell -File` 执行，**不是**先启动 `cmd.exe`。因此必须使用 **PowerShell 语法**；**禁止**使用 `cmd /c`、`cmd /k`（云端或执行端会拒绝并返回原因）。**不要**用命令行删文件或删目录（如 `Remove-Item`、`del`、`rmdir`、`rm` 等）——易误伤且会命中**云端**敏感初筛并触发安全检察；**删除文件/目录请用 local_delete**（会先统计体积与文件数等，再走云端小检察员）。需要**系统化温习 PowerShell 写法与 Flops 策略**时，优先调用 **`local_powershell_help`**（返回 JSON，含 `powershell_syntax_guide` 与整段 `prompt_block`），再写 `local_exec_command`。
