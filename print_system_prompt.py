@@ -45,7 +45,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 MOCK_OPENED_PACKAGES = [
     # "/tools/general",
     "/tools/flowdoc",  # FlowDoc：编辑前须再 read_doc（历史 read 可能过时）、write/edit/patch_doc_as_md 等
-    "/tools/web_search",  # Web search：search_engine、read_page_subagent、read_page_raw
+    # "/tools/web_search",  # Web search：search_engine、read_page_subagent、read_page_raw
+    "/tools/skills",  # Skills：install_skill_on_executor、invoke_skill_on_executor、list_workspace_skills_on_executor
 ]
 
 import redis
