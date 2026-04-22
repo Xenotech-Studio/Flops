@@ -2510,22 +2510,30 @@ except ImportError:
 # - OpenAI 兼容模式与 DashScope：https://help.aliyun.com/zh/model-studio/compatibility-of-openai-with-dashscope
 # - LiteLLM dashscope/ 前缀：https://docs.litellm.ai/docs/providers/dashscope
 AVAILABLE_LITELLM_MODEL_MAP = {
-    # --- 付费模型 ---
+    # --- OpenRouter 文本（需 LITELLM_OPENROUTER_API_KEY；id 以 OpenRouter 模型清单为准）---
     "Qwen Plus": "openrouter/qwen/qwen-plus",
+    "Qwen3 Max": "openrouter/qwen/qwen3-max",
     "Qwen Max Thinking": "openrouter/qwen/qwen3-max-thinking",
-    "Qwen Coder Next": "openrouter/qwen/qwen3-coder-next",
-    "Claude Sonnet 4.5": "openrouter/anthropic/claude-sonnet-4.5",
-    "Claude 3.5 Haiku": "openrouter/anthropic/claude-3.5-haiku",
-    "GPT-5.2 Chat": "openrouter/openai/gpt-5.2-chat",
-    "GPT-5.2 Codex": "openrouter/openai/gpt-5.2-codex",
+    "Qwen3 Coder Flash": "openrouter/qwen/qwen3-coder-flash",
+    "Claude Sonnet 4.6": "openrouter/anthropic/claude-sonnet-4.6",
+    "Claude Haiku 4.5": "openrouter/anthropic/claude-haiku-4.5",
+    "Claude Opus 4.5": "openrouter/anthropic/claude-opus-4.5",
+    "GPT-5.3 Chat": "openrouter/openai/gpt-5.3-chat",
+    "GPT-5.3 Codex": "openrouter/openai/gpt-5.3-codex",
+    "GPT-5.4": "openrouter/openai/gpt-5.4",
+    "GPT-5.4 Mini": "openrouter/openai/gpt-5.4-mini",
     "GPT-4o Mini": "openrouter/openai/gpt-4o-mini",
-    "Kimi K2.5": "openrouter/moonshotai/kimi-k2.5",
-    "GLM 5": "openrouter/z-ai/glm-5",
+    "Kimi K2.6": "openrouter/moonshotai/kimi-k2.6",
+    "GLM 5.1": "openrouter/z-ai/glm-5.1",
+    "GLM 4.7": "openrouter/z-ai/glm-4.7",
     "DeepSeek V3.2": "openrouter/deepseek/deepseek-v3.2",
-    "Gemini 3 Flash Preview": "openrouter/google/gemini-3-flash-preview",
-    "Gemini 2.0 Flash": "openrouter/google/gemini-2.0-flash-001",
+    "DeepSeek R1 0528": "openrouter/deepseek/deepseek-r1-0528",
+    "Gemini 2.5 Flash": "openrouter/google/gemini-2.5-flash",
+    "Gemini 2.5 Pro": "openrouter/google/gemini-2.5-pro",
+    "Gemini 3.1 Pro Preview": "openrouter/google/gemini-3.1-pro-preview",
+    "Grok 4.1 Fast": "openrouter/x-ai/grok-4.1-fast",
     "Mistral Large 3": "openrouter/mistralai/mistral-large-2512",
-    "Mistral Small 3.1": "openrouter/mistralai/mistral-small-3.1-24b-instruct",
+    "Mistral Small 3.2": "openrouter/mistralai/mistral-small-3.2-24b-instruct",
     # --- MiniMax 文本模型（需配置 MINIMAX_API_KEY）---
     "MiniMax M2.5": "minimax/MiniMax-M2.5",
     "MiniMax M2.5 极速": "minimax/MiniMax-M2.5-highspeed",
@@ -2613,46 +2621,50 @@ AVAILABLE_LITELLM_MODEL_MAP = {
     "BoundlessAI Pro Qwen2 7B": "boundlessai/Pro/Qwen/Qwen2-7B-Instruct",
     "BoundlessAI LoRA Qwen2.5 7B": "boundlessai/LoRA/Qwen/Qwen2.5-7B-Instruct",
     "BoundlessAI Pro GLM-4 9B Chat": "boundlessai/Pro/THUDM/glm-4-9b-chat",
-    # --- 免费模型（OpenRouter $0/M）---
+    # --- OpenRouter 免费档（报价以 OpenRouter 为准；以下 id 带 :free 多为 $0/M）---
     "OpenRouter Free": "openrouter/free",
-    "DeepSeek R1": "openrouter/deepseek/deepseek-r1-0528",
-    "Llama 3.3 70B": "openrouter/meta-llama/llama-3.3-70b-instruct",
-    "Gemma 3 27B": "openrouter/google/gemma-3-27b",
-    "GLM 4.5 Air": "openrouter/z-ai/glm-4.5-air",
-    "Step 3.5 Flash": "openrouter/stepfun/step-3.5-flash",
-    "Trinity Large": "openrouter/arcee-ai/trinity-large-preview",
+    "Qwen3 Coder Free": "openrouter/qwen/qwen3-coder:free",
+    "Gemma 3 27B Free": "openrouter/google/gemma-3-27b-it:free",
+    "Llama 3.3 70B Free": "openrouter/meta-llama/llama-3.3-70b-instruct:free",
+    "GLM 4.5 Air Free": "openrouter/z-ai/glm-4.5-air:free",
     # --- 本地 flops/<ollama> 由 Resource Node 上报并集动态注入 catalog，不在此写死 ---
 }
 
 # 模型价格参考（仅供参考，实际价格以供应商实时为准）。
 # value: 0 = 免费；dict = 按量计费，input/output 为美元/百万 tokens（$/M）
 MODEL_PRICE_REFERENCE = {
-    # 免费模型（0 = 免费）
+    # 免费 / 名义免费（0 = 免费；:free 模型）
     "openrouter/free": 0,
-    "openrouter/deepseek/deepseek-r1-0528": 0,
-    "openrouter/meta-llama/llama-3.3-70b-instruct": 0,
-    "openrouter/google/gemma-3-27b": 0,
-    "openrouter/z-ai/glm-4.5-air": 0,
-    "openrouter/stepfun/step-3.5-flash": 0,
-    "openrouter/arcee-ai/trinity-large-preview": 0,
+    "openrouter/qwen/qwen3-coder:free": 0,
+    "openrouter/google/gemma-3-27b-it:free": 0,
+    "openrouter/meta-llama/llama-3.3-70b-instruct:free": 0,
+    "openrouter/z-ai/glm-4.5-air:free": 0,
     # flops/*、flopslocal/* 本地穿透：未单独列出的键在计价时按 0 处理（见 estimate_reference_cost_usd）
     "flopslocal/llama3.2": 0,
     # 按量计费（$/M input, $/M output，来自 OpenRouter 公开报价，仅供参考）
     "openrouter/qwen/qwen-plus": {"input": 0.40, "output": 1.20},
+    "openrouter/qwen/qwen3-max": {"input": 0.78, "output": 3.90},
     "openrouter/qwen/qwen3-max-thinking": {"input": 1.00, "output": 4.00},
-    "openrouter/qwen/qwen3-coder-next": {"input": 0.60, "output": 1.80},
-    "openrouter/anthropic/claude-sonnet-4.5": {"input": 3.00, "output": 15.00},
-    "openrouter/anthropic/claude-3.5-haiku": {"input": 0.80, "output": 4.00},
-    "openrouter/openai/gpt-5.2-chat": {"input": 1.25, "output": 10.00},
-    "openrouter/openai/gpt-5.2-codex": {"input": 1.25, "output": 10.00},
+    "openrouter/qwen/qwen3-coder-flash": {"input": 0.20, "output": 0.98},
+    "openrouter/anthropic/claude-sonnet-4.6": {"input": 3.00, "output": 15.00},
+    "openrouter/anthropic/claude-haiku-4.5": {"input": 1.00, "output": 5.00},
+    "openrouter/anthropic/claude-opus-4.5": {"input": 5.00, "output": 25.00},
+    "openrouter/openai/gpt-5.3-chat": {"input": 1.75, "output": 14.00},
+    "openrouter/openai/gpt-5.3-codex": {"input": 1.75, "output": 14.00},
+    "openrouter/openai/gpt-5.4": {"input": 2.50, "output": 15.00},
+    "openrouter/openai/gpt-5.4-mini": {"input": 0.75, "output": 4.50},
     "openrouter/openai/gpt-4o-mini": {"input": 0.15, "output": 0.60},
-    "openrouter/moonshotai/kimi-k2.5": {"input": 0.60, "output": 2.40},
-    "openrouter/z-ai/glm-5": {"input": 0.50, "output": 1.50},
+    "openrouter/moonshotai/kimi-k2.6": {"input": 0.80, "output": 3.50},
+    "openrouter/z-ai/glm-5.1": {"input": 1.05, "output": 3.50},
+    "openrouter/z-ai/glm-4.7": {"input": 0.38, "output": 1.74},
     "openrouter/deepseek/deepseek-v3.2": {"input": 0.26, "output": 0.38},
-    "openrouter/google/gemini-3-flash-preview": {"input": 0.50, "output": 3.00},
-    "openrouter/google/gemini-2.0-flash-001": {"input": 0.50, "output": 3.00},
-    "openrouter/mistralai/mistral-large-2512": {"input": 1.00, "output": 5.00},
-    "openrouter/mistralai/mistral-small-3.1-24b-instruct": {"input": 0.10, "output": 0.32},
+    "openrouter/deepseek/deepseek-r1-0528": {"input": 0.50, "output": 2.15},
+    "openrouter/google/gemini-2.5-flash": {"input": 0.30, "output": 2.50},
+    "openrouter/google/gemini-2.5-pro": {"input": 1.25, "output": 10.00},
+    "openrouter/google/gemini-3.1-pro-preview": {"input": 2.00, "output": 12.00},
+    "openrouter/x-ai/grok-4.1-fast": {"input": 0.20, "output": 0.50},
+    "openrouter/mistralai/mistral-large-2512": {"input": 0.50, "output": 1.50},
+    "openrouter/mistralai/mistral-small-3.2-24b-instruct": {"input": 0.08, "output": 0.20},
     # MiniMax 按量计费（$/M input, $/M output；来自官方/第三方公开报价，仅供参考，以 platform.minimaxi.com 为准）
     "minimax/MiniMax-M2.5": {"input": 0.30, "output": 1.20},
     "minimax/MiniMax-M2.5-highspeed": {"input": 0.30, "output": 2.40},
@@ -2750,10 +2762,12 @@ MODEL_PRICE_REFERENCE = {
 DEFAULT_MODEL_ALLOWLIST_IDS = [
     "openrouter/qwen/qwen-plus",
     "openrouter/openai/gpt-4o-mini",
-    "openrouter/anthropic/claude-3.5-haiku",
+    "openrouter/anthropic/claude-haiku-4.5",
+    "openrouter/google/gemini-2.5-flash",
     "openrouter/free",
     "openrouter/deepseek/deepseek-r1-0528",
-    "openrouter/meta-llama/llama-3.3-70b-instruct",
+    "openrouter/qwen/qwen3-coder:free",
+    "openrouter/google/gemma-3-27b-it:free",
 ]
 
 # 服务端默认模型（用户未选择时、API 的 default_model 等），与默认 allowlist 首项一致
