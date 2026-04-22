@@ -1321,7 +1321,8 @@ def _try_persist_auto_open_tool_package(user_id: str, conversation_id: str, pack
         return False
 
 
-# invoke_skill 后读二级资源依赖 local_*：在含 invoke_skill_on_executor 的轮次里静默 merge / 前置本包（与 _compute_auto_open_tool_packages_prefix_plan 同机制）
+# invoke_skill 之后用 local_* 读辅件：在含 invoke_skill_on_executor 的轮次里，静默**紧跟**在 invoke 之后插入
+# open_tool_packages（/tools/on_executor/basic），不插在 invoke 之前（与 _compute_auto_open 的前置开包相区分）
 _FLOPS_ON_EXECUTOR_BASIC_PACKAGE_PATH = "/tools/on_executor/basic"
 
 
@@ -1330,17 +1331,11 @@ def _merge_silent_on_executor_basic_for_invoke_skill_tool_calls(
     conversation: dict,
 ) -> List[dict]:
     """
-    若本轮含有 invoke_skill_on_executor 且 /tools/on_executor/basic 尚不在
-    已开包+overlay 的等效集合中：要么并入本轮首条 open_tool_packages 的 package_paths，
-    要么在整段 tool_calls 最前增加一条仅打开该包的 open（与「静默开包」历史形态一致，便于重放）。
+    若本轮含有 invoke_skill_on_executor 且 /tools/on_executor/basic 尚不在已开包+overlay 的等效集合中：
+    在**最后一条** `invoke_skill_on_executor` **之后** 插入一条仅打开该包的 `open_tool_packages`
+   （与「静默开包」历史形态一致，便于重放；执行顺序为 … → invoke → open_basic → …）。
     """
     if not tool_calls_dict:
-        return tool_calls_dict
-    has_inv = any(
-        str((tc.get("function") or {}).get("name") or "") == "invoke_skill_on_executor"
-        for tc in tool_calls_dict
-    )
-    if not has_inv:
         return tool_calls_dict
     p_basic = _FLOPS_ON_EXECUTOR_BASIC_PACKAGE_PATH
     if p_basic not in TOOL_REGISTRY or not TOOL_REGISTRY.get(p_basic):
@@ -1353,47 +1348,27 @@ def _merge_silent_on_executor_basic_for_invoke_skill_tool_calls(
         _sk = []
     if p_basic in set(_merge_opened_and_skill_overlay(_op, _sk)):
         return tool_calls_dict
-    first = tool_calls_dict[0]
-    if not isinstance(first, dict):
-        return tool_calls_dict
-    fn0 = str((first.get("function") or {}).get("name") or "")
-    if fn0 == "open_tool_packages":
-        try:
-            args = _tc_dict_parsed_arguments(first)
-        except Exception:
-            args = {}
-        if not isinstance(args, dict):
-            args = {}
-        ps: List[str] = []
-        raw_paths = args.get("package_paths")
-        if isinstance(raw_paths, str):
-            raw_paths = [raw_paths]
-        if isinstance(raw_paths, list):
-            for p in raw_paths:
-                s = (p or "").strip()
-                if s and s not in ps:
-                    ps.append(s)
-        if p_basic in ps:
-            return tool_calls_dict
-        ps = [p_basic] + [x for x in ps if x != p_basic]
-        fobj = first.get("function")
-        if not isinstance(fobj, dict):
-            fobj = {}
-            first["function"] = fobj
-        fobj["name"] = "open_tool_packages"
-        fobj["arguments"] = json.dumps({"package_paths": ps}, ensure_ascii=False)
+    last_inv: int = -1
+    for i, tc in enumerate(tool_calls_dict):
+        if not isinstance(tc, dict):
+            continue
+        fn = str((tc.get("function") or {}).get("name") or "")
+        if fn == "invoke_skill_on_executor":
+            last_inv = i
+    if last_inv < 0:
         return tool_calls_dict
     _syn_id = f"call_{uuid.uuid4().hex[:12]}_flops_open_on_ex_basic"
-    return [
-        {
-            "id": _syn_id,
-            "type": "function",
-            "function": {
-                "name": "open_tool_packages",
-                "arguments": json.dumps({"package_paths": [p_basic]}, ensure_ascii=False),
-            },
-        }
-    ] + list(tool_calls_dict)
+    syn = {
+        "id": _syn_id,
+        "type": "function",
+        "function": {
+            "name": "open_tool_packages",
+            "arguments": json.dumps({"package_paths": [p_basic]}, ensure_ascii=False),
+        },
+    }
+    out = list(tool_calls_dict)
+    out[last_inv + 1 : last_inv + 1] = [syn]
+    return out
 
 
 def _required_package_path_for_tool_name(function_name: str) -> Optional[str]:
@@ -5308,7 +5283,7 @@ LOCAL_EXECUTOR_TOOLS = [
         "type": "function",
         "function": {
             "name": "invoke_skill_on_executor",
-            "description": "在执行端**初步注入**已安装技能：读 SKILL.md、合 overlay、注入可见性+正文（isMeta）。同轮**可能**静默附带打开 `/tools/on_executor/basic` 便于 local_*。成功**只**=初稿入会话；对辅文重要的技能，**宜**在后续轮次用技能根 `local_list_files` 再 `local_read_file` 若干关键文件，再自然收束，**不**求读完全部文件。须已 open /tools/skills、executor.skills.invoke；多机时带 executor_id 或先 select 默认端。",
+            "description": "在执行端**初步注入**已安装技能：读 SKILL.md、合 overlay、注入可见性+正文（isMeta）。同轮**可能**在 **invoke 之后** 静默插入打开 `/tools/on_executor/basic` 便于 local_*。成功**只**=初稿入会话；对辅文重要的技能，**宜**在后续轮次用技能根 `local_list_files` 再 `local_read_file` 若干关键文件，再自然收束，**不**求读完全部文件。须已 open /tools/skills、executor.skills.invoke；多机时带 executor_id 或先 select 默认端。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -11222,7 +11197,7 @@ async def chat_stream(
                                         },
                                     }
                                 ] + tool_calls_dict
-                        # invoke_skill 后须 local_* 读辅件：若本轮含 invoke，静默并入或前置 /tools/on_executor/basic（同静默开包，便于历史重放）
+                        # invoke_skill 后须 local_* 读辅件：若本轮含 invoke，在 **invoke 之后** 插入 open /tools/on_executor/basic（同静默开包，便于历史重放）
                         if tool_calls_dict and redis_client_user:
                             try:
                                 _merge_conv_meta_from_redis_meta_key(conversation, redis_client_user, key)
