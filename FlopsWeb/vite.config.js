@@ -3,7 +3,7 @@ import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 
 // https://vite.dev/config/
-// - 与 FlowDoc 等同域部署时勿共用默认 `assets/`，否则后部署会覆盖 pdf.worker 等文件，触发 PDF.js「fake worker / dynamic import」失败。
+// - `assetsDir: 'fw-assets'`：静态资源不占用默认 `assets/`，减少与同域其它站点或反代规则撞路径的概率。
 // - 若挂在子路径，构建前设置 VITE_FLOPS_WEB_BASE=/flops/（须带尾斜杠，见 Vite 文档）
 function flopsWebBase() {
   const raw = (process.env.VITE_FLOPS_WEB_BASE || '/').trim()
