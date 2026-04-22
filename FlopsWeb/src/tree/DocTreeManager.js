@@ -69,6 +69,10 @@ export class DocTreeManager {
     return this._client.deleteItem(itemId)
   }
 
+  async promoteSubdocToTree(itemId) {
+    return this._client.promoteSubdocToTree(itemId)
+  }
+
   async moveItem(itemId, newParentId) {
     return this._client.moveItem(itemId, newParentId)
   }
