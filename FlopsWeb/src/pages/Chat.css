@@ -2866,21 +2866,20 @@ html[data-theme="dark"] .assistant-doc-block {
   color: var(--color-text, #18181b);
 }
 
-.slash-skill-menu__item:hover,
-.slash-skill-menu__item.is-active {
-  background: var(--color-bg-subtle, #f4f4f6);
+.slash-skill-menu__item:hover {
+  background: color-mix(in srgb, var(--color-text) 5%, transparent);
 }
 
-html[data-theme="dark"] .slash-skill-menu__item:hover,
-html[data-theme="dark"] .slash-skill-menu__item.is-active {
-  background: var(--color-bg-hover, rgba(255,255,255,0.06));
+.slash-skill-menu__item.is-active {
+  background: color-mix(in srgb, var(--color-text) 9%, transparent);
+  box-shadow: inset 2px 0 0 var(--color-text);
 }
 
 .slash-skill-menu__slug {
   font-size: 13.5px;
   font-weight: 600;
   font-family: ui-monospace, 'SF Mono', Menlo, monospace;
-  color: hsl(245 60% 50%);
+  color: var(--color-text);
   white-space: nowrap;
   flex-shrink: 0;
 }
@@ -2891,9 +2890,9 @@ html[data-theme="dark"] .slash-skill-menu__item.is-active {
   font-size: 10px;
   font-weight: 600;
   letter-spacing: 0.03em;
-  background: hsl(262 55% 92%);
-  color: hsl(262 48% 40%);
-  border: 1px solid hsl(262 35% 80%);
+  background: color-mix(in srgb, var(--color-text) 8%, transparent);
+  color: var(--color-text-muted);
+  border: 1px solid var(--color-border);
   border-radius: 4px;
   padding: 1px 5px;
   flex-shrink: 0;
@@ -2908,20 +2907,15 @@ html[data-theme="dark"] .slash-skill-menu__item.is-active {
   flex: 1;
 }
 
+.slash-skill-menu__item.is-active .slash-skill-menu__slug {
+  /* active 时 slug 加一点强调但仍黑白 */
+  font-weight: 700;
+}
+
 html[data-theme="dark"] .slash-skill-menu {
   background: var(--color-bg-card, #1e1e21);
   border-color: var(--color-border, rgba(255,255,255,0.1));
   box-shadow: 0 8px 32px rgba(0, 0, 0, 0.4), 0 2px 8px rgba(0, 0, 0, 0.2);
-}
-
-html[data-theme="dark"] .slash-skill-menu__slug {
-  color: hsl(245 70% 70%);
-}
-
-html[data-theme="dark"] .slash-skill-menu__badge {
-  background: hsl(262 40% 22%);
-  color: hsl(262 55% 72%);
-  border-color: hsl(262 30% 35%);
 }
 
 /* 确保 chat-input-container 有定位上下文供弹出层 absolute */
