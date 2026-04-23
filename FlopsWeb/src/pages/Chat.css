@@ -2948,6 +2948,8 @@ html[data-theme="dark"] .slash-skill-menu__badge {
   /* 防止用户在内部设置光标 */
   user-select: none;
   cursor: default;
+  /* 与 textarea 基线对齐，视觉上微调 */
+  margin-bottom: 3px;
 }
 
 .composer-skill-token__icon {
