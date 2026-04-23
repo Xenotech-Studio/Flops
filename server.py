@@ -1978,6 +1978,14 @@ async def execute_tool(
                         "error": _env_profile_err,
                         "tool_name": function_name,
                     }
+                # 本机没 conda（cap 缺失）→ 即便旧会话里留存了 conda_env/conda_prefix 也要丢弃，防止下发失败命令。
+                # 与 FlopsDesktop 端 `_apply_local_exec_env_profile_wrap` 的兜底语义一致：按「当前默认环境」跑。
+                # 新会话里 schema 本就不含这两个字段，所以此 drop 一般不会生效，只是防御 regen / history 等边界场景。
+                if _LOCAL_EXEC_CONDA_CAPABILITY not in (executor_caps or []):
+                    if args.get("conda_env") or args.get("conda_prefix"):
+                        args = dict(args)
+                        args.pop("conda_env", None)
+                        args.pop("conda_prefix", None)
                 if not _executor_supports_env_profile(executor_caps):
                     args, _env_profile_err = _wrap_local_exec_command_with_env_profile(args, executor_data)
                     if _env_profile_err:
@@ -5204,6 +5212,10 @@ def _shell_quote_posix(s: str) -> str:
 # 两条路径均在进入敏感命令扫描之前统一做**输入校验**，避免把 shell 可解释字符拼进包装字符串里造成注入。
 _LOCAL_EXEC_ENV_PROFILE_KEYS = ("conda_env", "conda_prefix", "venv")
 _LOCAL_EXEC_ENV_PROFILE_CAPABILITY = "executor.command.env_profile"
+# 单独的「本机是否装了 conda」能力，由执行端启动时探测 `shutil.which("conda")` + 常见安装路径后声明。
+# build_available_tools_for_chat 据此决定是否把 `conda_env` / `conda_prefix` 暴露给 LLM 工具 schema —
+# 没这个 cap 就不让 agent 用 conda 字段（venv 始终可用，不依赖 conda）。
+_LOCAL_EXEC_CONDA_CAPABILITY = "executor.command.conda"
 _LOCAL_EXEC_ENV_PROFILE_CONDA_NAME_RE = re.compile(r"^[A-Za-z0-9._\-]+$")
 _LOCAL_EXEC_ENV_PROFILE_PATH_FORBIDDEN_RE = re.compile(r'[`$"\n\r\x00]')
 
@@ -5947,6 +5959,47 @@ def _required_domain_for_local_executor_tool(function_name: str) -> Optional[str
 # 初始化工具注册表（须在 LOCAL_EXECUTOR_TOOLS_BY_DOMAIN / LOCAL_EXECUTOR_TOOLS 定义之后）
 init_tool_registry()
 
+def _project_local_exec_command_tool_for_caps(
+    tool: Dict[str, Any],
+    union_caps: List[str],
+) -> Dict[str, Any]:
+    """根据执行端能力并集，裁剪 local_exec_command 的工具 schema。
+
+    当前只裁 `conda_env` / `conda_prefix` 两个字段：只有任一在线执行端声明
+    capability `executor.command.conda` 时才把这两个参数暴露给 LLM，
+    否则对应字段和描述里的 conda 片段都移除，避免 agent 在没 conda 的机器上调用。
+    venv 永远保留（不依赖 conda）。
+
+    不会改动输入对象：返回一份浅/深拷贝（仅当需要裁剪时）。
+    """
+    try:
+        fn = tool.get("function") or {}
+        if fn.get("name") != "local_exec_command":
+            return tool
+    except Exception:
+        return tool
+    if _LOCAL_EXEC_CONDA_CAPABILITY in (union_caps or []):
+        return tool
+    import copy as _copy
+
+    cloned = _copy.deepcopy(tool)
+    params = ((cloned.get("function") or {}).get("parameters") or {})
+    props = params.get("properties") or {}
+    for k in ("conda_env", "conda_prefix"):
+        props.pop(k, None)
+    params["properties"] = props
+    # 描述里去掉 conda 相关段，保留 venv 提示
+    fn2 = cloned.get("function") or {}
+    fn2["description"] = (
+        "在本地执行端上执行命令行命令。适合 git clone、安装依赖、运行构建/测试命令。"
+        "返回 exit_code/stdout/stderr。调用时请先输出 description（目的描述），再输出 command 等其余字段。"
+        "可选传 executor_id 指定在哪台设备执行。"
+        "可选 venv：传入 Python venv 目录路径，系统会自动在该虚拟环境内执行命令，无需在 command 里写 `source activate`。"
+        "（注：当前执行端未检测到 conda，因此不暴露 conda_env / conda_prefix 参数；如需 conda 隔离请先在该设备上安装 conda 并重启执行端。）"
+    )
+    return cloned
+
+
 def build_available_tools_for_chat(
     opened_packages: List[str],
     online_executors: List[Dict[str, Any]],
@@ -5996,6 +6049,8 @@ def build_available_tools_for_chat(
                 req = LOCAL_TOOL_CAPABILITY_REQUIREMENTS.get(tool_name) or []
                 if req and any(r not in union_caps for r in req):
                     continue
+            if tool_name == "local_exec_command":
+                tool = _project_local_exec_command_tool_for_caps(tool, union_caps)
             seen_tool_names.add(tool_name)
             available_tools.append(tool)
     return available_tools
