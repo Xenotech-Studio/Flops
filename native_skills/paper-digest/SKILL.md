@@ -21,6 +21,8 @@ flops_open_tool_packages: ["/tools/flowdoc", "/tools/web_search", "/tools/on_exe
 
 两个工具均默认 `try_bake_html=true`，会自动尝试抓取 arXiv 实验性 HTML。
 
+**确定存放位置（导入前）**：先调用 `get_doc_tree` 浏览用户的文档树，找到用户惯常存放论文的文件夹（如以「论文」「papers」「阅读」等命名的节点，或历史 paper 节点所在的父目录）。若能识别出，将其 id 作为 `parent_id` 传入导入工具；若文档树中没有明显的论文文件夹，则不传 `parent_id`（默认根目录），**不要**为此打断用户询问。
+
 导入后：
 
 1. 记录返回的 `doc_id`（paper 节点 id）与 `paper_name`。
