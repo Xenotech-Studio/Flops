@@ -1965,16 +1965,27 @@ async def execute_tool(
             }
         else:
             if function_name == "local_exec_command":
-                # 先在服务端消化 env profile（conda_env / conda_prefix / venv），
-                # 得到真正要在执行端上跑的 command。随后的 cmd.exe / 敏感规则扫描都扫描包装后的 command，
-                # 避免 agent 用 env profile 绕过安全审查；执行端收到的 payload 不含新字段（向前兼容）。
-                args, _env_profile_err = _wrap_local_exec_command_with_env_profile(args, executor_data)
+                # env profile（conda_env / conda_prefix / venv）：先做**统一的输入校验**，两条路径都过一遍；
+                # 再按执行端能力分叉：
+                #   - 有 capability `executor.command.env_profile`（新版执行端）：透传，让执行端按 sys.platform 自行包装
+                #     （命名权威、venv 跨平台更可靠）；敏感命令扫描作用在原始 command 上。
+                #   - 无该 capability（旧版执行端）：服务端就地包装并剥离字段，保持旧 payload 兼容；敏感命令扫描作用在
+                #     包装后的 command 上（避免 agent 用 conda run 前缀绕过审查）。
+                _env_profile_err = _validate_local_exec_env_profile_args(args)
                 if _env_profile_err:
                     return {
                         "success": False,
                         "error": _env_profile_err,
                         "tool_name": function_name,
                     }
+                if not _executor_supports_env_profile(executor_caps):
+                    args, _env_profile_err = _wrap_local_exec_command_with_env_profile(args, executor_data)
+                    if _env_profile_err:
+                        return {
+                            "success": False,
+                            "error": _env_profile_err,
+                            "tool_name": function_name,
+                        }
             if function_name == "local_exec_command" and not bool(args.get("__double_check_approved")):
                 _cmd_line = str(args.get("command") or "").strip()
                 if _server_local_exec_invokes_cmd_exe(_cmd_line):
@@ -5186,21 +5197,67 @@ def _shell_quote_posix(s: str) -> str:
 
 
 # 服务端对 local_exec_command 的 env profile 支持字段（聊天端工具参数层）。
-# 向前兼容要点：这些字段在云端全部就地消费掉，仅把改写后的 command 发送给执行端；
-# 旧版执行端 run_tool payload 只认 command/cwd/timeout_seconds/executor_id，不会看到新字段。
+# 两条路径：
+#   1) 执行端声明 capability `executor.command.env_profile` → 透传三字段，由执行端按 sys.platform 自行包装
+#      （命名含义权威，venv Unix/Windows 分支更可靠）。
+#   2) 执行端不具备该 capability（旧客户端）→ 服务端就地包装并**剥离**三字段，发送给执行端的 payload 与历史版本一致。
+# 两条路径均在进入敏感命令扫描之前统一做**输入校验**，避免把 shell 可解释字符拼进包装字符串里造成注入。
 _LOCAL_EXEC_ENV_PROFILE_KEYS = ("conda_env", "conda_prefix", "venv")
+_LOCAL_EXEC_ENV_PROFILE_CAPABILITY = "executor.command.env_profile"
+_LOCAL_EXEC_ENV_PROFILE_CONDA_NAME_RE = re.compile(r"^[A-Za-z0-9._\-]+$")
+_LOCAL_EXEC_ENV_PROFILE_PATH_FORBIDDEN_RE = re.compile(r'[`$"\n\r\x00]')
+
+
+def _validate_local_exec_env_profile_args(args: Dict[str, Any]) -> Optional[str]:
+    """返回错误描述；无错误返回 None。与执行端 `_validate_local_exec_env_profile` 规则严格一致。
+
+    校验在两条路径（透传 / 服务端包装）之前执行，保证统一的安全策略；执行端同样做一遍（纵深防御）。
+    """
+    selected: List[Tuple[str, str]] = []
+    for key in _LOCAL_EXEC_ENV_PROFILE_KEYS:
+        v = str((args or {}).get(key) or "").strip()
+        if v:
+            selected.append((key, v))
+    if not selected:
+        return None
+    if len(selected) > 1:
+        names = ", ".join(k for k, _ in selected)
+        return (
+            f"local_exec_command env profile 参数互斥，只能在 conda_env / conda_prefix / venv 三者中择一；"
+            f"当前同时提供了: {names}。"
+        )
+    key, val = selected[0]
+    if key == "conda_env":
+        if not _LOCAL_EXEC_ENV_PROFILE_CONDA_NAME_RE.match(val):
+            return (
+                "conda_env 必须仅包含字母、数字、点、下划线、连字符（匹配 ^[A-Za-z0-9._-]+$）；"
+                "其它字符可能被 shell 解释导致注入风险。"
+            )
+    else:
+        if _LOCAL_EXEC_ENV_PROFILE_PATH_FORBIDDEN_RE.search(val):
+            return (
+                f"{key} 路径包含禁止字符（反引号、$、双引号、换行、NUL）；"
+                "请改用普通文件路径或不要包含可被 shell 解释的特殊字符。"
+            )
+    return None
+
+
+def _executor_supports_env_profile(executor_caps: Optional[List[Any]]) -> bool:
+    caps = executor_caps if isinstance(executor_caps, list) else []
+    return _LOCAL_EXEC_ENV_PROFILE_CAPABILITY in caps
 
 
 def _wrap_local_exec_command_with_env_profile(
     args: Dict[str, Any],
     executor_data: Optional[Dict[str, Any]],
 ) -> Tuple[Dict[str, Any], Optional[str]]:
-    """为 local_exec_command 注入 conda/venv 前缀，并剥离服务端私有字段。
+    """【旧版执行端降级路径】为 local_exec_command 注入 conda/venv 前缀，并剥离服务端私有字段。
 
-    - 未提供三者时直接原样返回。
+    调用前必须已经通过 `_validate_local_exec_env_profile_args`；本函数不再重复做互斥/注入校验。
+    - 未提供三者时直接原样返回（仍会 pop 掉空字段以保持 payload 干净）。
     - conda_env / conda_prefix 跨平台一致：使用 `conda run ... --no-capture-output` 前缀。
     - venv 需 OS 分歧：Unix `. <venv>/bin/activate && <cmd>`；Windows PowerShell `& <venv>\\Scripts\\Activate.ps1; if ($?) { <cmd> }`。
-    - 三者互斥；同时提供会报错。
+      OS 通过 executor_data.device_name 前缀识别；此路径仅在新 capability 不可用时使用。
     - 包装后的 command 仍会进入现有的敏感命令扫描与双检流程（避免被 env profile 绕过）。
     """
     out = dict(args or {})
@@ -5208,36 +5265,28 @@ def _wrap_local_exec_command_with_env_profile(
     conda_prefix = str(out.pop("conda_prefix", "") or "").strip()
     venv = str(out.pop("venv", "") or "").strip()
 
-    selected = [(k, v) for k, v in (("conda_env", conda_env), ("conda_prefix", conda_prefix), ("venv", venv)) if v]
-    if not selected:
+    if not (conda_env or conda_prefix or venv):
         return out, None
-    if len(selected) > 1:
-        names = ", ".join(k for k, _ in selected)
-        return out, (
-            f"local_exec_command env profile 参数互斥，只能在 conda_env / conda_prefix / venv 三者中择一；当前同时提供了: {names}。"
-        )
 
     raw_cmd = str(out.get("command") or "").strip()
     if not raw_cmd:
         return out, "local_exec_command: command 为空，无法套用 env profile。"
 
-    key, val = selected[0]
-    if key == "conda_env":
-        # conda run 跨平台；--no-capture-output 保证 stdout/stderr 不被缓冲到结束才吐出
-        out["command"] = f'conda run -n "{val}" --no-capture-output {raw_cmd}'
+    if conda_env:
+        out["command"] = f'conda run -n "{conda_env}" --no-capture-output {raw_cmd}'
         return out, None
-    if key == "conda_prefix":
-        out["command"] = f'conda run -p "{val}" --no-capture-output {raw_cmd}'
+    if conda_prefix:
+        out["command"] = f'conda run -p "{conda_prefix}" --no-capture-output {raw_cmd}'
         return out, None
 
     os_kind = _detect_executor_os_kind(executor_data)
     if os_kind == "windows":
         # PowerShell 不支持 &&，这里用 `if ($?) { ... }` 串联，activate 失败则不跑后续命令
-        activate = val.rstrip("/\\") + "\\Scripts\\Activate.ps1"
+        activate = venv.rstrip("/\\") + "\\Scripts\\Activate.ps1"
         out["command"] = f'& "{activate}"; if ($?) {{ {raw_cmd} }}'
         return out, None
     # Unix：未知平台也按 Unix 处理（venv 使用场景大多为 Linux/macOS）
-    activate = val.rstrip("/\\") + "/bin/activate"
+    activate = venv.rstrip("/\\") + "/bin/activate"
     out["command"] = f". {_shell_quote_posix(activate)} && {raw_cmd}"
     return out, None
 
