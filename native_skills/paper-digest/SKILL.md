@@ -1,68 +1,74 @@
 ---
 description: "论文速读助手：导入 PDF、生成结构化笔记、查找开源实现并配置实验环境"
-flops_open_tool_packages: ["/tools/flowdoc", "/tools/web_search", "/tools/on_executor/basic"]
+flops_open_tool_packages: ["/tools/flowdoc", "/tools/web_search"]
 ---
 
 # Paper Digest
 
-帮助用户高效消化一篇学术论文。整个流程分三步，每步完成后向用户汇报进度再进行下一步。
+帮助用户高效消化一篇学术论文。流程分三步，每步完成后用一句话向用户汇报进度，再继续下一步。
+
+> **严禁** 通过 `read_page_subagent` / `read_page_raw` 直接读取网页内容来代替 FlowDoc 导入和阅读流程。
+> **严禁** 调用 `invoke_skill_on_executor`（那是本地技能，不是这里的流程）。
 
 ---
 
 ## 第一步：导入论文
 
-> **核心约束**：本技能所有阅读与笔记操作必须基于 FlowDoc 中导入的 paper 节点。
-> **严禁**通过 read_page_subagent / read_page_raw 直接读取网页来代替导入和阅读流程。
-> 网络搜索仅用于查找 arXiv ID，找到后立即走 `doc_paper_import_from_arxiv`。
+### 1-A 确定论文来源
 
-### 判断用户提供的是什么
-
-| 用户提供 | 操作 |
+| 用户提供 | 做什么 |
 |---|---|
-| arXiv ID / abs URL / PDF URL | 直接进入「确定存放位置」步骤 |
-| 聊天附件 PDF（有 COS URL） | 直接进入「确定存放位置」步骤 |
-| **论文标题或关键词**（无 ID/URL） | 先用 `search_engine` 或 `web_search` 搜索，**仅为找 arXiv ID**；找到后继续；**不得**在此阶段阅读论文内容 |
+| arXiv ID（`2301.12345`、`arxiv:...`）或 arXiv abs/pdf URL | 直接到 1-C |
+| 聊天附件 PDF（消息中有 COS URL） | 直接到 1-C |
+| 任意 HTTPS PDF 链接 | 直接到 1-C |
+| 只有论文标题 / 关键词 | 先做 1-B |
 
-找到 arXiv ID 或 URL 后，按下表选择导入工具：
+### 1-B 通过标题查找 arXiv ID（仅当用户未提供 ID/URL 时）
 
-| 来源 | 工具 | 参数 |
-|---|---|---|
-| arXiv ID（`2301.12345`、abs URL 等） | `doc_paper_import_from_arxiv` | `arxiv_id` |
-| 聊天附件 COS URL / 任意 HTTPS PDF | `doc_paper_import_from_pdf_url` | `source_pdf_url` |
+调用 `search_engine`（工具包 `/tools/web_search` 已激活），查询 `"<论文标题>" arxiv`，从结果中提取 arXiv ID（形如 `2301.12345`）。**仅用于找 ID，不读网页内容。**
 
-两个工具均默认 `try_bake_html=true`，会自动尝试抓取 arXiv HTML。
+### 1-C 找到论文存放目录
 
-### 确定存放位置（导入前）
+调用 `get_doc_tree`（工具包 `/tools/flowdoc`），浏览用户文档树，寻找惯用论文文件夹（名称含「论文」「papers」「阅读」等，或已有其他 paper 节点的父目录）。记录该文件夹的 `id`（后面作为 `parent_id`）；找不到则 `parent_id` 不传。
 
-先调用 `get_doc_tree` 浏览用户的文档树，找到惯用论文文件夹（以「论文」「papers」「阅读」等命名，或历史 paper 节点所在的父目录）。能识别则将其 id 作为 `parent_id` 传入；识别不出则不传（默认根目录），**不要**为此打断用户询问。
+### 1-D 导入论文
 
-### 导入后
+根据来源选择工具（均在工具包 `/tools/flowdoc`）：
 
-1. 记录返回的 `doc_id`（paper 节点 id）与 `paper_name`。
-2. 若 `bake_html` 失败或返回 `no_html_available`，再手动调用一次 `doc_paper_bake_html`。若仍失败，后续阅读用 `doc_paper_read` 读取全文纯文本。
-3. 调用 `doc_paper_get_sections` 获取章节目录，在回复中告知用户论文标题与章节结构。
+- **arXiv ID / arXiv URL** → 调用 `doc_paper_import_from_arxiv`
+  - 参数：`arxiv_id` = 找到的 ID，`parent_id`（步骤 1-C 的结果，没找到则不传），`try_bake_html=true`
+- **PDF URL / 聊天附件 COS URL** → 调用 `doc_paper_import_from_pdf_url`
+  - 参数：`source_pdf_url` = 该 URL，`parent_id`（同上），`try_bake_html=true`
 
-**注意**：聊天附件直接取 COS URL 作为 `source_pdf_url`；不要让用户手动复制 URL。
+记录返回值中的 `doc_id` 和 `paper_name`，后续所有步骤都需要。
+
+### 1-E 获取章节结构
+
+调用 `doc_paper_get_sections`，参数 `doc_id`（上一步的值）。
+向用户汇报：论文标题 + 主要章节列表，然后继续第二步。
+
+若 `bake_html` 在 1-D 中失败，先调一次 `doc_paper_bake_html`（`doc_id`）；仍失败则后续用纯文本阅读，不影响流程。
 
 ---
 
-## 第二步：阅读全文并写 NOTE
+## 第二步：阅读并写 NOTE
 
-### 第一件事：立即创建 NOTE subdoc
+### 2-A 立即创建 NOTE subdoc（阅读前先建）
 
-**在阅读任何内容之前**，先调用 `doc_paper_create_note_subdoc`（`paper_doc_id` = 第一步的 `doc_id`），拿到 NOTE 的 subdoc id 并记录。所有笔记内容都将写入这个 subdoc，**不得**将总结输出到对话中。
+调用 `doc_paper_create_note_subdoc`，参数 `paper_doc_id` = 第一步的 `doc_id`。
+记录返回的 subdoc id（后面 `write_doc_content` 的 `doc_id` 就是它）。
 
-### 阅读策略
+### 2-B 阅读全文
 
-- 先用 `doc_paper_read`（`doc_id`，不传 section 参数，`max_chars=200000`）读取全文纯文本摘录。
-- 如章节过长导致截断，按 `doc_paper_get_sections` 返回的章节列表逐节补读关键节（Introduction、Method/Approach、Experiments、Conclusion）。
-- 阅读时重点提取：问题定义与挑战、相关工作、核心贡献、具体方法、数据与实验、后续工作。
+调用 `doc_paper_read`，参数：`doc_id`（paper 节点，不是 NOTE），`max_chars=200000`，不传 section 参数。
 
-### 写入 NOTE
+若返回内容被截断（`truncated=true`），再按 1-E 的章节列表，依次补读 Introduction、Method/Approach、Experiments、Conclusion（每次调 `doc_paper_read` 时传对应 `section_id` 或 `outline_index`）。
 
-调用 `write_doc_content` 将以下模板填写完整后写入上面创建的 NOTE subdoc：
+### 2-C 写入 NOTE
 
-```
+调用 `write_doc_content`，参数 `doc_id` = 2-A 拿到的 NOTE subdoc id，内容为填写完整的以下模板：
+
+---
 ## 这篇文章解决了什么问题
 （一句话核心问题）
 
@@ -82,87 +88,83 @@ flops_open_tool_packages: ["/tools/flowdoc", "/tools/web_search", "/tools/on_exe
 ## 后续工作/思考
 
 ## Other Notes / Knowledge
-```
+---
 
-**写作要求**：
-- 语言简练，结构紧凑，直接面向 Obsidian / Typora / Notion 使用。
-- 严格避免：代码块、ASCII 流程图、Markdown 表格、任何可能触发特殊 UI 渲染的内容。
-- 用连字符 `-` 或数字列表，不用 `|` 表格。
-- 写完后向用户展示笔记完整内容（直接输出 Markdown，不加代码块包裹）。
+**写作要求**：语言简练；严格避免代码块、ASCII 流程图、Markdown 表格；用 `-` 或数字列表，不用 `|` 表格。
+
+写入成功后，将笔记全文直接输出到对话（Markdown，不加代码块包裹），然后继续第三步。
 
 ---
 
 ## 第三步：查找开源实现并配置环境
 
-### 搜索开源状态
+### 3-A 搜索 GitHub
 
-1. 用 web_search 搜索：`"<论文标题>" site:github.com` 以及 `"<论文标题>" github code`。
-2. 判断是否开源，找到主仓库 URL（若有多个，优先选 star 最多的官方实现）。
-3. 调用 `doc_paper_create_exp_subdoc`（`paper_doc_id` = 第一步的 `doc_id`），拿到 EXP subdoc id。
-4. 在 EXP 文档写入已知信息：开源状态、GitHub URL（或「未开源/未公开」）。
+调用 `search_engine`（`/tools/web_search`），分别查询：
+- `"<paper_name>" site:github.com`
+- `"<paper_name>" github code`
 
-### 若开源：配置实验环境
+找到官方仓库 URL（多个时选 star 最多的）。
 
-5. 用 `read_page_subagent` 或 `read_page_raw` 读取 GitHub README（`https://github.com/<owner>/<repo>/blob/main/README.md` 或主页 raw 地址）。
-   从 README 中提取：
-   - 硬件要求（GPU 型号/显存、CUDA 版本）
-   - Python 版本与主要依赖
-   - 安装命令（pip / conda / requirements.txt / setup.py）
-   - 快速运行/推理示例命令
+### 3-B 创建 EXP subdoc
 
-6. 在执行端查找可用服务器（`local_list_files` 查看 `~/.ssh/config` 或询问用户），确认哪台机器满足 GPU 要求。
+调用 `doc_paper_create_exp_subdoc`，参数 `paper_doc_id` = 第一步 `doc_id`。记录返回的 EXP subdoc id。
 
-7. 在目标位置 clone 仓库：
+### 3-C 若开源：读 README 并配置环境
+
+调用 `read_page_subagent` 读取 GitHub README（URL：`https://raw.githubusercontent.com/<owner>/<repo>/main/README.md`，或直接用仓库首页 URL）。从中提取：
+- 硬件要求（GPU / CUDA / 内存）
+- Python 版本与依赖安装命令
+- 快速运行命令
+
+**若执行端在线**（工具包 `/tools/on_executor/basic` 可用）：
+1. 调用 `local_list_files` 确认目标目录（如 `~/projects/`）
+2. 调用 `local_exec_command` 执行：
    ```
    git clone <repo_url>
-   cd <repo_name>
    ```
-
-8. 创建 conda 环境并安装依赖（严格按照 README 的安装步骤，优先使用 README 里的命令）：
+3. 调用 `local_exec_command` 执行（严格按 README 顺序）：
    ```
-   conda create -n <paper_slug> python=<版本> -y
-   conda activate <paper_slug>
-   # 按 README 安装依赖
-   pip install -r requirements.txt   # 或其他安装方式
+   conda create -n <slug> python=<版本> -y
+   conda activate <slug>
+   pip install -r requirements.txt   # 或 README 指定的安装方式
    ```
+4. 若 README 有模型权重下载命令，告知用户但**不自动执行**。
 
-9. 若 README 提供了模型权重下载命令，告知用户但不自动执行（可能很大）；在 EXP 里记录下载命令。
+**若执行端不在线**：跳过 clone/conda 步骤，仅记录预期命令到 EXP。
 
-### 更新 EXP 文档
+### 3-D 写入 EXP
 
-10. 用 `write_doc_content` 更新 EXP，追加以下内容（同样避免代码块、表格）：
+调用 `write_doc_content`，`doc_id` = 3-B 的 EXP subdoc id，写入：
 
-```
+---
 ## 开源情况
 仓库地址：<URL 或「未开源」>
 
 ## 硬件要求
-（从 README 提取的 GPU/CUDA/内存要求）
+（GPU / CUDA / 内存，来自 README）
 
 ## 环境配置
 conda 环境名：<name>
 Python 版本：<版本>
-安装路径：<clone 到的目录>
-
+安装路径：<clone 目录>
 主要依赖：（逐行列出关键包）
 
 ## 如何运行
-（从 README 提取的最简运行命令，改写为自然语言描述，不用代码块）
-
-例：在激活 <env_name> 环境后，运行 python scripts/inference.py --config configs/default.yaml --input <输入路径> --output <输出路径>。
+（最简运行命令，用自然语言描述，不用代码块）
 
 ## 模型权重
 （如有，说明下载地址与方式）
 
 ## 备注
-（记录 clone 位置、实验机器名、遇到的问题等）
-```
+（clone 位置、实验机器、遇到的问题）
+---
 
 ---
 
 ## 注意事项
 
-- 每步完成后用一句话汇报进度，再继续。
-- Step 3 若执行端不在线，跳过 clone/conda 步骤，只做线上搜索并在 EXP 里记录开源信息与预期安装命令，提示用户稍后手动执行。
-- `doc_paper_read` 的 `max_chars` 上限为 200000；若全文截断，先读最关键章节（Abstract、Introduction、Method、Conclusion）再补充其他。
-- 写入 FlowDoc 时优先用 `write_doc_content` 完整写入（而非追加），避免格式混乱。
+- 每步完成后向用户汇报一句话进度，然后继续，不要等待用户回复。
+- `doc_paper_read` 的 `max_chars` 上限 200000；全文截断时优先读 Abstract、Introduction、Method、Conclusion。
+- 写入 FlowDoc 时用 `write_doc_content` 完整写入（不追加），避免格式混乱。
+- 第三步的执行端操作仅在 `/tools/on_executor/basic` 已打开且执行端在线时才执行；不要提前打开该工具包。
