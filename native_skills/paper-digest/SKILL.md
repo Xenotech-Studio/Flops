@@ -163,6 +163,9 @@ flops_open_tool_packages: ["/tools/flowdoc", "/tools/web_search"]
 按文档创建 **conda 环境**（或 README 要求的方式；`conda` 与 shell 不兼容时可用 `python -m venv` 等，**以能跑通为准**）。再尝试**最简的 infer/示例/官方 quick start 脚本**（能跑通一部分即可，不必做完全部论文实验）。**任何**报错、版本冲突、与 README 不符，都记入「经验与订正」。**整篇回写 EXP**。  
 **能做到这里即视为第三步「高完成度」**；阶段四仅预留标题与一句「后续可再续」即可。
 
+> **env profile（强烈推荐）**：创建 conda 环境之后，所有需要在该环境内运行的命令，调用 `local_exec_command` 时**直接传 `conda_env="<环境名>"`**（或 `conda_prefix="<绝对路径>"` / `venv="<venv 目录>"`，三者互斥），服务端会自动把命令包装为 `conda run -n <env> --no-capture-output ...` 再下发执行端，**无需**再在 `command` 里手写 `conda activate && ...`。示例：`local_exec_command(command="python -c 'import torch; print(torch.__version__)'", conda_env="torch2", cwd="repo")`。这样 pipe/引号处理更干净，也与尚未升级的执行端全兼容（服务端已剥离新字段）。
+> 仅在「创建环境」这一步本身（如 `conda create -n torch2 python=3.10`）才不传 `conda_env`；所有**后续**的 `pip install`、`python ...`、`pytest` 等全部带上 `conda_env`。
+
 ### 未覆盖第四阶段
 
 第四阶段及更多（如完整复现、多卡、全量数据）在 EXP「待办与第四阶段」**占位**即可，**不**作为本次必须完成的收束条件。
@@ -176,4 +179,5 @@ flops_open_tool_packages: ["/tools/flowdoc", "/tools/web_search"]
 - `doc_paper_read` 的 `max_chars` 上限 200000；全文截断时优先读 Abstract、Introduction、Method、Conclusion。
 - **EXP 每次 `write_doc_content` 都发全篇**（合并上版与当前增量，避免只写增量导致丢段落）。
 - 需要本机/执行端代操时：第三步再打开 `/tools/on_executor/basic`；**在线**且应 clone/配环境时，须有**真实** `local_*` 与终端结果写回 EXP，勿只用计划代替。
+- **env profile**：在 conda 环境内跑命令优先用 `local_exec_command(..., conda_env="<name>")` 直接包装，勿在 `command` 里再手写 `conda activate && ...`（也支持 `conda_prefix` 绝对路径和 `venv` 目录，三者互斥）。
 - 执行端**不在线**时：初稿与后续里用 TODO 说清；阶段一/三不撒谎填路径。阶段**三能做完**已很强，不必为第四阶段内耗；第四阶段在 EXP 中占位即可。

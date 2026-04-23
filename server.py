@@ -1964,6 +1964,17 @@ async def execute_tool(
                 "message": f"技能「{slug_tr}」已成功转移为全局安装。现在可以用 invoke_skill(skill_slug=\"{slug_tr}\") 在任何设备上激活它。",
             }
         else:
+            if function_name == "local_exec_command":
+                # 先在服务端消化 env profile（conda_env / conda_prefix / venv），
+                # 得到真正要在执行端上跑的 command。随后的 cmd.exe / 敏感规则扫描都扫描包装后的 command，
+                # 避免 agent 用 env profile 绕过安全审查；执行端收到的 payload 不含新字段（向前兼容）。
+                args, _env_profile_err = _wrap_local_exec_command_with_env_profile(args, executor_data)
+                if _env_profile_err:
+                    return {
+                        "success": False,
+                        "error": _env_profile_err,
+                        "tool_name": function_name,
+                    }
             if function_name == "local_exec_command" and not bool(args.get("__double_check_approved")):
                 _cmd_line = str(args.get("command") or "").strip()
                 if _server_local_exec_invokes_cmd_exe(_cmd_line):
@@ -5146,6 +5157,91 @@ def _server_local_exec_invokes_cmd_exe(command: str) -> bool:
     return bool(_LOCAL_EXEC_CMD_EXE_SWITCH_RE.search(command or ""))
 
 
+def _detect_executor_os_kind(executor_data: Optional[Dict[str, Any]]) -> str:
+    """从 executor_data.device_name 的默认前缀粗略识别 OS：'windows' / 'unix' / ''（未知）。
+
+    FlopsDesktop 默认取 f"{platform.system()}-{hostname}"，即 Windows- / Darwin- / Linux- 前缀。
+    用户若手改 device_name 则可能丢失前缀，此时按未知处理，venv 分支会按 Unix 语法回退。
+    """
+    name = str((executor_data or {}).get("device_name") or "").strip()
+    low = name.lower()
+    if low.startswith("windows-") or low.startswith("windows_") or low == "windows":
+        return "windows"
+    if (
+        low.startswith("darwin-")
+        or low.startswith("darwin_")
+        or low.startswith("linux-")
+        or low.startswith("linux_")
+        or low.startswith("mac-")
+        or low.startswith("macos-")
+        or low.startswith("freebsd-")
+    ):
+        return "unix"
+    return ""
+
+
+def _shell_quote_posix(s: str) -> str:
+    """POSIX 单引号转义，保证含空格/特殊字符的路径在 sh 里被当作一个参数。"""
+    return "'" + str(s).replace("'", "'\"'\"'") + "'"
+
+
+# 服务端对 local_exec_command 的 env profile 支持字段（聊天端工具参数层）。
+# 向前兼容要点：这些字段在云端全部就地消费掉，仅把改写后的 command 发送给执行端；
+# 旧版执行端 run_tool payload 只认 command/cwd/timeout_seconds/executor_id，不会看到新字段。
+_LOCAL_EXEC_ENV_PROFILE_KEYS = ("conda_env", "conda_prefix", "venv")
+
+
+def _wrap_local_exec_command_with_env_profile(
+    args: Dict[str, Any],
+    executor_data: Optional[Dict[str, Any]],
+) -> Tuple[Dict[str, Any], Optional[str]]:
+    """为 local_exec_command 注入 conda/venv 前缀，并剥离服务端私有字段。
+
+    - 未提供三者时直接原样返回。
+    - conda_env / conda_prefix 跨平台一致：使用 `conda run ... --no-capture-output` 前缀。
+    - venv 需 OS 分歧：Unix `. <venv>/bin/activate && <cmd>`；Windows PowerShell `& <venv>\\Scripts\\Activate.ps1; if ($?) { <cmd> }`。
+    - 三者互斥；同时提供会报错。
+    - 包装后的 command 仍会进入现有的敏感命令扫描与双检流程（避免被 env profile 绕过）。
+    """
+    out = dict(args or {})
+    conda_env = str(out.pop("conda_env", "") or "").strip()
+    conda_prefix = str(out.pop("conda_prefix", "") or "").strip()
+    venv = str(out.pop("venv", "") or "").strip()
+
+    selected = [(k, v) for k, v in (("conda_env", conda_env), ("conda_prefix", conda_prefix), ("venv", venv)) if v]
+    if not selected:
+        return out, None
+    if len(selected) > 1:
+        names = ", ".join(k for k, _ in selected)
+        return out, (
+            f"local_exec_command env profile 参数互斥，只能在 conda_env / conda_prefix / venv 三者中择一；当前同时提供了: {names}。"
+        )
+
+    raw_cmd = str(out.get("command") or "").strip()
+    if not raw_cmd:
+        return out, "local_exec_command: command 为空，无法套用 env profile。"
+
+    key, val = selected[0]
+    if key == "conda_env":
+        # conda run 跨平台；--no-capture-output 保证 stdout/stderr 不被缓冲到结束才吐出
+        out["command"] = f'conda run -n "{val}" --no-capture-output {raw_cmd}'
+        return out, None
+    if key == "conda_prefix":
+        out["command"] = f'conda run -p "{val}" --no-capture-output {raw_cmd}'
+        return out, None
+
+    os_kind = _detect_executor_os_kind(executor_data)
+    if os_kind == "windows":
+        # PowerShell 不支持 &&，这里用 `if ($?) { ... }` 串联，activate 失败则不跑后续命令
+        activate = val.rstrip("/\\") + "\\Scripts\\Activate.ps1"
+        out["command"] = f'& "{activate}"; if ($?) {{ {raw_cmd} }}'
+        return out, None
+    # Unix：未知平台也按 Unix 处理（venv 使用场景大多为 Linux/macOS）
+    activate = val.rstrip("/\\") + "/bin/activate"
+    out["command"] = f". {_shell_quote_posix(activate)} && {raw_cmd}"
+    return out, None
+
+
 def _scan_sensitive_local_exec_command(command: str) -> List[Dict[str, str]]:
     matched: List[Dict[str, str]] = []
     normalized = (command or "").strip()
@@ -5402,7 +5498,7 @@ LOCAL_EXECUTOR_TOOLS = [
         "type": "function",
         "function": {
             "name": "local_exec_command",
-            "description": "在本地执行端上执行命令行命令。适合 git clone、安装依赖、运行构建/测试命令。返回 exit_code/stdout/stderr。调用时请先输出 description（目的描述），再输出 command 等其余字段，便于界面流式展示。可选传 executor_id 指定在哪台设备执行。",
+            "description": "在本地执行端上执行命令行命令。适合 git clone、安装依赖、运行构建/测试命令。返回 exit_code/stdout/stderr。调用时请先输出 description（目的描述），再输出 command 等其余字段，便于界面流式展示。可选传 executor_id 指定在哪台设备执行。可选 env profile：conda_env / conda_prefix / venv 三者择一，服务端会自动把 command 包装在对应环境中执行（无需在 command 里再写 `conda activate` / `source ...`）。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -5410,7 +5506,10 @@ LOCAL_EXECUTOR_TOOLS = [
                     "command": {"type": "string", "description": "命令字符串，例如 git clone https://..."},
                     "cwd": {"type": "string", "description": "可选。工作目录（相对本地工作区根目录或绝对路径）"},
                     "timeout_seconds": {"type": "integer", "description": "可选。命令最长运行秒数，上限86400（24h）。短时任务建议180；较久构建/下载建议3600。若模型不填此字段，系统会默认3600。"},
-                    "executor_id": {"type": "string", "description": "可选。目标执行端ID（device_id）。不填则使用当前会话绑定的设备。"}
+                    "executor_id": {"type": "string", "description": "可选。目标执行端ID（device_id）。不填则使用当前会话绑定的设备。"},
+                    "conda_env": {"type": "string", "description": "可选。conda 环境名（如 'torch2'）。服务端会把 command 包装成 `conda run -n <env> --no-capture-output <cmd>` 在该环境内执行，跨平台。前提：执行端 PATH 中可找到 conda。与 conda_prefix/venv 互斥。使用此参数时 command 里请勿再写 `conda activate`。"},
+                    "conda_prefix": {"type": "string", "description": "可选。conda 环境目录的绝对路径（prefix）。服务端会包装为 `conda run -p <prefix> --no-capture-output <cmd>`。适用于未注册到 `conda env list` 但知道路径的场景。与 conda_env/venv 互斥。"},
+                    "venv": {"type": "string", "description": "可选。Python venv 目录路径。Unix 上包装为 `. <venv>/bin/activate && <cmd>`；Windows 上包装为 `& <venv>\\Scripts\\Activate.ps1; if ($?) { <cmd> }`。OS 通过执行端 device_name 前缀（Windows-/Darwin-/Linux-）识别；默认 Unix。与 conda_env/conda_prefix 互斥。"}
                 },
                 "required": ["command"]
             }
