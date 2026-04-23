@@ -7,6 +7,12 @@ Agent 传入其一，系统会自动把 `command` 包装进对应的环境激活
 **旧版执行端**不具备该 capability 时，由**云端服务端就地包装**并剥离字段，保持与历史 payload 完全兼容。
 两条路径对 agent 是**透明等价**的。
 
+此外还有一个独立的 capability `executor.command.conda`，由执行端启动时探测 `shutil.which("conda")`
+与一组常见安装路径（`~/miniconda3/bin/conda` 等）后声明。**只有在线执行端里至少一台具备该 cap 时**，
+Flops 服务端才会把 `conda_env` / `conda_prefix` 两个参数暴露给 LLM 的 `local_exec_command` 工具 schema；
+否则 agent 视角根本看不见这两个字段，避免「本机没 conda 却告诉 agent 可以 `conda_env="torch2"`」的错乱。
+`venv` 始终保留（不依赖 conda）。
+
 > 本文描述「设计事实」。若实现与本文不符，以 `server.py` / `FlopsDesktop/python_core/shared/service/runtime_service.py` 为准，并请同步更新本文。
 
 ---
@@ -26,11 +32,15 @@ Agent 传入其一，系统会自动把 `command` 包装进对应的环境激活
 
 `server.py::LOCAL_EXECUTOR_TOOLS[0]`（`local_exec_command`）新增三个**互斥**可选字段：
 
-| 字段 | 含义 | 包装后 command 形态 |
-|------|------|----------------------|
-| `conda_env` | conda 环境名（如 `torch2`） | `conda run -n "<env>" --no-capture-output <cmd>` |
-| `conda_prefix` | conda 环境目录的绝对路径 | `conda run -p "<prefix>" --no-capture-output <cmd>` |
-| `venv` | Python venv 目录路径 | Unix：`. '<venv>/bin/activate' && <cmd>`；Windows PowerShell：`& "<venv>\Scripts\Activate.ps1"; if ($?) { <cmd> }` |
+| 字段 | 含义 | 包装后 command 形态 | 需要的执行端能力 |
+|------|------|----------------------|-----------------|
+| `conda_env` | conda 环境名（如 `torch2`） | `conda run -n "<env>" --no-capture-output <cmd>` | `executor.command.conda` |
+| `conda_prefix` | conda 环境目录的绝对路径 | `conda run -p "<prefix>" --no-capture-output <cmd>` | `executor.command.conda` |
+| `venv` | Python venv 目录路径 | Unix：`. '<venv>/bin/activate' && <cmd>`；Windows PowerShell：`& "<venv>\Scripts\Activate.ps1"; if ($?) { <cmd> }` | —（不依赖额外能力） |
+
+**动态 schema**：`build_available_tools_for_chat` 会根据当前在线执行端的能力并集（`union_caps`）**裁剪**发给 LLM 的工具 schema。
+具体见 `_project_local_exec_command_tool_for_caps`：`executor.command.conda` 不在 cap 集合里就把 `conda_env` / `conda_prefix`
+从 `properties` 中剔除，并改写 description 不再提「可以用 conda」。agent 视角只剩 `venv`（以及无环境隔离模式）。
 
 ### 2.1 输入校验（服务端 + 执行端，各做一遍）
 
@@ -57,8 +67,11 @@ execute_tool（Flops/server.py）
   → 读取 executor_data / executor_caps
   → _apply_llm_default_timeouts_for_local_tools              # 仅补 timeout_seconds
   → _validate_local_exec_env_profile_args                    # ★ 统一输入校验
+  → if "executor.command.conda" not in executor_caps:
+        # 没 conda（或用户重启前装了 conda 没声明）→ 静默丢弃 conda_env / conda_prefix，退化为默认环境
+        args.pop("conda_env"); args.pop("conda_prefix")
   → if "executor.command.env_profile" in executor_caps:
-        # 新版执行端：透传三字段，等执行端自己包装
+        # 新版执行端：透传剩余字段，等执行端自己包装
         pass
      else:
         # 旧版执行端：服务端包装 + 剥离三字段（保持旧 payload）
@@ -67,7 +80,8 @@ execute_tool（Flops/server.py）
   → _scan_sensitive_local_exec_command
   → _send_run_tool_and_wait_stream
         ├─ 旧版执行端：payload.command 已是包装后的字符串，继续走老代码
-        └─ 新版执行端：payload 含三字段 → exec_workspace_command 先校验再调用 _apply_local_exec_env_profile_wrap
+        └─ 新版执行端：payload 含 env 字段 → exec_workspace_command 先校验再调用 _apply_local_exec_env_profile_wrap
+              （若 conda_env/conda_prefix 命中但本机找不到 conda，则再兜一次底：退回原命令，不抛错）
 ```
 
 关键点：
@@ -143,6 +157,9 @@ execute_tool（Flops/server.py）
 |------|------|
 | `server.py::LOCAL_EXECUTOR_TOOLS`（`local_exec_command` 定义） | 工具 schema；声明 `conda_env` / `conda_prefix` / `venv` 参数 |
 | `server.py::_LOCAL_EXEC_ENV_PROFILE_CAPABILITY` | capability 常量 `executor.command.env_profile` |
+| `server.py::_LOCAL_EXEC_CONDA_CAPABILITY` | capability 常量 `executor.command.conda` |
+| `server.py::_project_local_exec_command_tool_for_caps` | 动态裁剪 local_exec_command schema（无 conda cap → 摘 conda_env/conda_prefix） |
+| `FlopsDesktop/.../runtime_service.py::_detect_conda_available` | 本机 conda 探测 + 缓存；决定是否声明 `executor.command.conda` |
 | `server.py::_validate_local_exec_env_profile_args` | 统一输入校验（两条路径都先过） |
 | `server.py::_executor_supports_env_profile` | 根据 `executor_caps` 判断走透传还是包装 |
 | `server.py::_wrap_local_exec_command_with_env_profile` | 【旧版 fallback】就地包装 + 字段剥离 |
