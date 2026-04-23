@@ -2812,3 +2812,107 @@ html[data-theme="dark"] .assistant-doc-block {
   color: var(--color-text-muted);
 }
 
+
+/* ── Slash 技能快捷菜单 ── */
+
+.slash-skill-menu {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  left: 0;
+  right: 0;
+  max-height: 280px;
+  overflow-y: auto;
+  background: var(--color-bg-card, #fff);
+  border: 1px solid var(--color-border, #e2e4e9);
+  border-radius: 14px;
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.12), 0 2px 8px rgba(0, 0, 0, 0.06);
+  z-index: 200;
+  padding: 6px;
+  backdrop-filter: blur(8px);
+}
+
+.slash-skill-menu__loading,
+.slash-skill-menu__empty {
+  font-size: 13px;
+  color: var(--color-text-muted, #9ca3af);
+  padding: 10px 12px;
+  text-align: center;
+}
+
+.slash-skill-menu__item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  text-align: left;
+  background: none;
+  border: none;
+  border-radius: 9px;
+  padding: 8px 12px;
+  cursor: pointer;
+  transition: background 0.1s;
+  color: var(--color-text, #18181b);
+}
+
+.slash-skill-menu__item:hover,
+.slash-skill-menu__item.is-active {
+  background: var(--color-bg-subtle, #f4f4f6);
+}
+
+html[data-theme="dark"] .slash-skill-menu__item:hover,
+html[data-theme="dark"] .slash-skill-menu__item.is-active {
+  background: var(--color-bg-hover, rgba(255,255,255,0.06));
+}
+
+.slash-skill-menu__slug {
+  font-size: 13.5px;
+  font-weight: 600;
+  font-family: ui-monospace, 'SF Mono', Menlo, monospace;
+  color: hsl(245 60% 50%);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.slash-skill-menu__badge {
+  display: inline-flex;
+  align-items: center;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  background: hsl(262 55% 92%);
+  color: hsl(262 48% 40%);
+  border: 1px solid hsl(262 35% 80%);
+  border-radius: 4px;
+  padding: 1px 5px;
+  flex-shrink: 0;
+}
+
+.slash-skill-menu__desc {
+  font-size: 12.5px;
+  color: var(--color-text-muted, #71717a);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+}
+
+html[data-theme="dark"] .slash-skill-menu {
+  background: var(--color-bg-card, #1e1e21);
+  border-color: var(--color-border, rgba(255,255,255,0.1));
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.4), 0 2px 8px rgba(0, 0, 0, 0.2);
+}
+
+html[data-theme="dark"] .slash-skill-menu__slug {
+  color: hsl(245 70% 70%);
+}
+
+html[data-theme="dark"] .slash-skill-menu__badge {
+  background: hsl(262 40% 22%);
+  color: hsl(262 55% 72%);
+  border-color: hsl(262 30% 35%);
+}
+
+/* 确保 chat-input-container 有定位上下文供弹出层 absolute */
+.chat-input-container {
+  position: relative;
+}

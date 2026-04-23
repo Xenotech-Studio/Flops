@@ -268,6 +268,14 @@ export default function Chat({ routeConversationId }) {
   const composerTextareaRef = useRef(null);
   const messagesScrollBeforeComposerLayoutRef = useRef(null);
   const composerStacked = useComposerStackedLayout(input, composerTextareaRef);
+
+  /* ── slash 技能快捷菜单 ── */
+  const [slashMenuOpen, setSlashMenuOpen] = useState(false);
+  const [slashQuery, setSlashQuery] = useState('');
+  const [slashMenuActiveIdx, setSlashMenuActiveIdx] = useState(0);
+  const [slashMenuSkills, setSlashMenuSkills] = useState([]);
+  const [slashMenuLoading, setSlashMenuLoading] = useState(false);
+
   /**
    * 待发送附件：图片走 image_url；非图片上传 COS 后以 flops_attachment 传 URL（与 Desktop 一致）。
    * 项：{ id, file, name, kind, mimeType, previewUrl?, cosUrl, status, error? }
@@ -2266,7 +2274,59 @@ export default function Chat({ routeConversationId }) {
     }
   };
 
+  /* slash 菜单：加载全局技能列表（懒加载，仅首次触发时请求） */
+  const loadSlashSkills = useCallback(async () => {
+    if (slashMenuLoading || slashMenuSkills.length > 0) return;
+    setSlashMenuLoading(true);
+    try {
+      const r = await fetch('/api/global-skills', { headers: getAuthHeaders() });
+      if (!r.ok) return;
+      const d = await r.json();
+      const native = (Array.isArray(d.native_skills) ? d.native_skills : []).map((s) => ({
+        ...s,
+        _isNative: true,
+        _label: s.description || s.slug,
+      }));
+      const user = (Array.isArray(d.global_skills) ? d.global_skills : []).map((s) => ({
+        ...s,
+        _isNative: false,
+        _label: s.description || s.slug,
+      }));
+      setSlashMenuSkills([...native, ...user]);
+    } catch {
+      /* ignore */
+    } finally {
+      setSlashMenuLoading(false);
+    }
+  }, [getAuthHeaders, slashMenuLoading, slashMenuSkills.length]);
+
+  /* slash 选择：填充 input 并关闭菜单 */
+  const handleSlashSelect = useCallback((skill) => {
+    setInput(`请激活「${skill.slug}」`);
+    setSlashMenuOpen(false);
+    setSlashQuery('');
+    requestAnimationFrame(() => composerTextareaRef.current?.focus());
+  }, []);
+
   const handleComposerKeyDown = (e) => {
+    /* slash 菜单导航 */
+    if (slashMenuOpen) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        setSlashMenuActiveIdx((i) => Math.min(i + 1, slashMenuFilteredRef.current.length - 1));
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        setSlashMenuActiveIdx((i) => Math.max(i - 1, 0));
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setSlashMenuOpen(false);
+        return;
+      }
+    }
     if (e.key === ' ' || e.code === 'Space') {
       e.stopPropagation();
     }
@@ -2274,6 +2334,13 @@ export default function Chat({ routeConversationId }) {
 
   const handleKeyPress = (e) => {
     if (e.key === 'Enter' && !e.shiftKey) {
+      /* slash 菜单 Enter = 选择当前项 */
+      if (slashMenuOpen) {
+        e.preventDefault();
+        const skill = slashMenuFilteredRef.current[slashMenuActiveIdx];
+        if (skill) handleSlashSelect(skill);
+        return;
+      }
       e.preventDefault();
       if (loading || streaming) return;
       const canSendAttachments = pendingAttachments.some((a) => a.status === 'ready' && a.cosUrl);
@@ -2289,6 +2356,25 @@ export default function Chat({ routeConversationId }) {
       sendMessage();
     }
   };
+
+  /* slash input 变化处理器 */
+  const handleComposerChange = useCallback((e) => {
+    const val = e.target.value;
+    setInput(val);
+    /* 仅当 input 完全匹配 /query（无空格）时触发菜单 */
+    const m = val.match(/^\/([^\s]*)$/);
+    if (m) {
+      const q = m[1];
+      setSlashQuery(q);
+      setSlashMenuActiveIdx(0);
+      if (!slashMenuOpen) {
+        setSlashMenuOpen(true);
+        void loadSlashSkills();
+      }
+    } else if (slashMenuOpen) {
+      setSlashMenuOpen(false);
+    }
+  }, [slashMenuOpen, loadSlashSkills]);
 
   /** 重新回答：从第 afterUserIndex 条 user 消息之后重新生成 assistant 回复；editedMessage 若传入则先替换该条 user 正文再生成 */
   const handleRegenerate = async (afterUserIndex, editedMessage) => {
@@ -2741,6 +2827,20 @@ export default function Chat({ routeConversationId }) {
 
   /** Web 试点：在摘要覆盖边界插入非消息 UI（依赖 GET 会话中的 context_summaries / active） */
   /** 会话级上下文：输入框下方右侧环形进度（hover 详情，可点时跳转摘要） */
+  /* slash 技能过滤列表 */
+  const slashMenuFiltered = useMemo(() => {
+    const q = slashQuery.toLowerCase().trim();
+    if (!q) return slashMenuSkills;
+    return slashMenuSkills.filter(
+      (s) =>
+        s.slug.toLowerCase().includes(q) ||
+        (s._label || '').toLowerCase().includes(q),
+    );
+  }, [slashMenuSkills, slashQuery]);
+  /* ref 供 keydown 同步读取（闭包问题） */
+  const slashMenuFilteredRef = useRef(slashMenuFiltered);
+  slashMenuFilteredRef.current = slashMenuFiltered;
+
   const composerContextMeter = useMemo(() => {
     if (!showTokenUsageInChat || !conversationId || conversationFetchLoading || !conversation) {
       return null;
@@ -3032,6 +3132,41 @@ export default function Chat({ routeConversationId }) {
                           ))}
                         </div>
                       ) : null}
+                      {/* slash 技能选择菜单 */}
+                      {slashMenuOpen && (
+                        <div className="slash-skill-menu" role="listbox" aria-label="选择技能">
+                          {slashMenuLoading && slashMenuSkills.length === 0 ? (
+                            <div className="slash-skill-menu__loading">加载中…</div>
+                          ) : slashMenuFiltered.length === 0 ? (
+                            <div className="slash-skill-menu__empty">无匹配技能</div>
+                          ) : (
+                            slashMenuFiltered.map((skill, idx) => (
+                              <button
+                                key={skill.slug}
+                                type="button"
+                                role="option"
+                                aria-selected={idx === slashMenuActiveIdx}
+                                className={`slash-skill-menu__item${idx === slashMenuActiveIdx ? ' is-active' : ''}`}
+                                onMouseDown={(e) => {
+                                  /* 用 mousedown 而非 click，防止 textarea blur 先触发 */
+                                  e.preventDefault();
+                                  handleSlashSelect(skill);
+                                }}
+                                onMouseEnter={() => setSlashMenuActiveIdx(idx)}
+                              >
+                                <span className="slash-skill-menu__slug">/{skill.slug}</span>
+                                {skill._isNative && (
+                                  <span className="slash-skill-menu__badge">内置</span>
+                                )}
+                                {skill._label && skill._label !== skill.slug && (
+                                  <span className="slash-skill-menu__desc">{skill._label.slice(0, 60)}</span>
+                                )}
+                              </button>
+                            ))
+                          )}
+                        </div>
+                      )}
+
                       <div className={`composer-pill${composerStacked ? ' composer-pill--stacked' : ''}`}>
                         <input
                           ref={attachmentInputRef}
@@ -3057,10 +3192,10 @@ export default function Chat({ routeConversationId }) {
                           ref={composerTextareaRef}
                           className="composer-field"
                           value={input}
-                          onChange={(e) => setInput(e.target.value)}
+                          onChange={handleComposerChange}
                           onKeyDown={handleComposerKeyDown}
                           onKeyPress={handleKeyPress}
-                          placeholder="输入消息..."
+                          placeholder="输入消息…（/ 快速选技能）"
                           disabled={conversationFetchLoading}
                           rows={1}
                           autoComplete="off"
