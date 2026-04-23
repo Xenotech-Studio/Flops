@@ -100,7 +100,7 @@ execute_tool（Flops/server.py）
 默认 `device_name` 由 `FlopsDesktop` 侧 `f"{platform.system()}-{hostname}"` 生成，见
 `FlopsDesktop/python_core/shared/storage/storage.py`。
 
-**结论**：鼓励用户升级到声明了 `executor.command.env_profile` 的新版执行端（0.1.13+）；
+**结论**：鼓励用户升级到声明了 `executor.command.env_profile` 的新版执行端（0.1.14+；env profile 与 conda 能力自该版本起）；
 即便不升级，大部分 conda 场景跨平台一致，仍然可用，仅 `venv` 分支在「Windows + 手改 device_name」的罕见组合下需要手动写 PS 激活。
 
 ---
