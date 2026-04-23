@@ -119,7 +119,15 @@ PACKAGE_SYSTEM_PROMPTS = {
 - **get_skill_detail_from_registry**：按 skill_slug 拉取 registry 详情；registry 支持 `clawhub`、`flopshub`。
 
 ### 设计哲学
-理想技能应为**纯提示词**（知识/规程说明，不依赖用户设备），可占用最直观的工具名 `invoke_skill`，安装到云端全局随处可用。依赖本地环境的「重型技能」需要 executor，用 `invoke_skill_on_executor`。""",
+理想技能应为**纯提示词**（知识/规程说明，不依赖用户设备），可占用最直观的工具名 `invoke_skill`，安装到云端全局随处可用。依赖本地环境的「重型技能」需要 executor，用 `invoke_skill_on_executor`。
+
+### 斜杠快捷指令（/slug 语法）
+用户在输入框键入 `/slug` 并发送，等同于明确指示「激活名为 slug 的技能」。收到此类消息时：
+1. 提取 `/` 后的部分作为 `skill_slug`。
+2. 优先尝试 `invoke_skill`（云端全局；native 内置技能也走这里）。
+3. 若返回「not found」，再尝试 `invoke_skill_on_executor`（本地已安装）。
+4. 两者都找不到时，简短告知用户该技能未安装，并提示可在「技能」设置页安装。
+5. 全程**无需**向用户二次确认意图、重述用户输入的技能名；直接执行工具调用。""",
     "/tools/on_executor/basic": """## 执行端基础工具包（已打开）
 - 若本轮刚 **invoke** 了技能、且主文/可见性里出现 **references/、scripts/** 等，**别急着用自然语收尾**；**优先**用 **local_list_files** 扫技能根（见可见性/简报里的相对路径），再 **local_read_file** 1～多份；不必读全库。
 - local_list_files、local_powershell_help、local_read_file、local_write_file、local_edit_file、local_delete、local_exec_command、local_detect_run_summary、local_typer_test、local_progress_test 均在当前对话默认或参数指定的执行端上执行；多机在线且未设置会话默认时须在调用中传 executor_id（或先 select_default_executor_for_current_session）。
