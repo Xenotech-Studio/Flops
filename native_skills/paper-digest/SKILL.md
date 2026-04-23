@@ -48,22 +48,19 @@ flops_open_tool_packages: ["/tools/flowdoc", "/tools/web_search", "/tools/on_exe
 
 ## 第二步：阅读全文并写 NOTE
 
+### 第一件事：立即创建 NOTE subdoc
+
+**在阅读任何内容之前**，先调用 `doc_paper_create_note_subdoc`（`paper_doc_id` = 第一步的 `doc_id`），拿到 NOTE 的 subdoc id 并记录。所有笔记内容都将写入这个 subdoc，**不得**将总结输出到对话中。
+
 ### 阅读策略
 
 - 先用 `doc_paper_read`（`doc_id`，不传 section 参数，`max_chars=200000`）读取全文纯文本摘录。
 - 如章节过长导致截断，按 `doc_paper_get_sections` 返回的章节列表逐节补读关键节（Introduction、Method/Approach、Experiments、Conclusion）。
-- 阅读时重点提取以下五个维度的信息（与笔记模板对应）：
-  1. 问题定义：现有工作的空白、输入与输出的定义、当前面临的挑战
-  2. 相关工作：列举主要比较方法或相关研究方向
-  3. 核心贡献：本文新颖之处（方法/数据集/系统/理论）
-  4. 具体方法：模型结构、关键设计决策
-  5. 数据与实验：训练集/测试集、评估指标、主要实验结论
-  6. 后续工作：文中指出的局限性与未来方向
+- 阅读时重点提取：问题定义与挑战、相关工作、核心贡献、具体方法、数据与实验、后续工作。
 
-### 创建 NOTE 并写入笔记
+### 写入 NOTE
 
-1. 调用 `doc_paper_create_note_subdoc`（`paper_doc_id` = 第一步的 `doc_id`），拿到 NOTE 的 subdoc id。
-2. 调用 `write_doc_content` 将以下模板填写完整后写入 NOTE：
+调用 `write_doc_content` 将以下模板填写完整后写入上面创建的 NOTE subdoc：
 
 ```
 ## 这篇文章解决了什么问题
