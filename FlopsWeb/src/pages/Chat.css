@@ -1786,6 +1786,10 @@ html[data-theme="dark"] .chat-messages .tool-package-nav-line {
   color: #8b8b96;
 }
 
+.chat-messages .tool-card-exec-env-tag {
+  color: #8a8a93;
+}
+
 .chat-messages .tool-card-exec-loading,
 .chat-messages .tool-card-exec-exit {
   font-size: 11px;
