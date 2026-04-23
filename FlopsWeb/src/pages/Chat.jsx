@@ -3212,7 +3212,20 @@ export default function Chat({ routeConversationId }) {
                         {/* 技能 token pill + textarea 合在一个 flex 容器里，共同占据 grid column 2 */}
                         <div className="composer-input-wrap">
                           {activeSkillToken && (
-                            <span className="composer-skill-token" title={`/${activeSkillToken.slug}`}>
+                            <span
+                              className="composer-skill-token"
+                              title={`/${activeSkillToken.slug}`}
+                              tabIndex={0}
+                              role="button"
+                              aria-label={`已选技能 ${activeSkillToken.slug}，按退格键删除`}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Backspace' || e.key === 'Delete') {
+                                  e.preventDefault();
+                                  setActiveSkillToken(null);
+                                  composerTextareaRef.current?.focus();
+                                }
+                              }}
+                            >
                               <span className="composer-skill-token__icon" aria-hidden>⚡</span>
                               <span className="composer-skill-token__slug">/{activeSkillToken.slug}</span>
                               <button
