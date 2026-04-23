@@ -2949,7 +2949,17 @@ html[data-theme="dark"] .slash-skill-menu__badge {
   user-select: none;
   cursor: default;
   /* 与 textarea 基线对齐，视觉上微调 */
-  margin-bottom: 3px;
+  margin-bottom: 2px;
+}
+
+.composer-skill-token:focus {
+  outline: none;
+  background: hsl(245 60% 85%);
+  border-color: hsl(245 55% 60%);
+  box-shadow: 0 0 0 2px hsl(245 60% 70% / 0.45);
+}
+.composer-skill-token:active {
+  background: hsl(245 58% 82%);
 }
 
 .composer-skill-token__icon {
@@ -2990,6 +3000,14 @@ html[data-theme="dark"] .composer-skill-token {
   background: hsl(245 40% 20%);
   border-color: hsl(245 40% 38%);
   color: hsl(245 65% 75%);
+}
+html[data-theme="dark"] .composer-skill-token:focus {
+  background: hsl(245 45% 28%);
+  border-color: hsl(245 50% 55%);
+  box-shadow: 0 0 0 2px hsl(245 55% 55% / 0.4);
+}
+html[data-theme="dark"] .composer-skill-token:active {
+  background: hsl(245 45% 25%);
 }
 html[data-theme="dark"] .composer-skill-token__remove {
   color: hsl(245 50% 60%);
