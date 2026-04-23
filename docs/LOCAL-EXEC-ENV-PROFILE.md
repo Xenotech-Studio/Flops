@@ -7,11 +7,11 @@ Agent 传入其一，系统会自动把 `command` 包装进对应的环境激活
 **旧版执行端**不具备该 capability 时，由**云端服务端就地包装**并剥离字段，保持与历史 payload 完全兼容。
 两条路径对 agent 是**透明等价**的。
 
-此外还有一个独立的 capability `executor.command.conda`，由执行端启动时探测 `shutil.which("conda")`
-与一组常见安装路径（`~/miniconda3/bin/conda` 等）后声明。**只有在线执行端里至少一台具备该 cap 时**，
-Flops 服务端才会把 `conda_env` / `conda_prefix` 两个参数暴露给 LLM 的 `local_exec_command` 工具 schema；
+此外还有一个独立的 capability `executor.command.conda`，由执行端**每次**上报能力时重新探测
+`shutil.which("conda")` 与一组常见安装路径（`~/miniconda3/bin/conda` 等）后决定是否声明（**无进程内缓存**）。
+**只有在线执行端里至少一台具备该 cap 时**，Flops 服务端才会把 `conda_env` / `conda_prefix` 两个参数暴露给 LLM 的 `local_exec_command` 工具 schema；
 否则 agent 视角根本看不见这两个字段，避免「本机没 conda 却告诉 agent 可以 `conda_env="torch2"`」的错乱。
-`venv` 始终保留（不依赖 conda）。
+`venv` 始终保留（不依赖 conda）。用户新装或卸载 conda 后，下一轮能力同步即可反映，无需重启 Core。
 
 > 本文描述「设计事实」。若实现与本文不符，以 `server.py` / `FlopsDesktop/python_core/shared/service/runtime_service.py` 为准，并请同步更新本文。
 
@@ -68,7 +68,7 @@ execute_tool（Flops/server.py）
   → _apply_llm_default_timeouts_for_local_tools              # 仅补 timeout_seconds
   → _validate_local_exec_env_profile_args                    # ★ 统一输入校验
   → if "executor.command.conda" not in executor_caps:
-        # 没 conda（或用户重启前装了 conda 没声明）→ 静默丢弃 conda_env / conda_prefix，退化为默认环境
+        # Redis 里尚未含该 cap（本机未探测到 conda 或能力尚未同步）→ 静默丢弃 conda_env / conda_prefix
         args.pop("conda_env"); args.pop("conda_prefix")
   → if "executor.command.env_profile" in executor_caps:
         # 新版执行端：透传剩余字段，等执行端自己包装
@@ -159,7 +159,7 @@ execute_tool（Flops/server.py）
 | `server.py::_LOCAL_EXEC_ENV_PROFILE_CAPABILITY` | capability 常量 `executor.command.env_profile` |
 | `server.py::_LOCAL_EXEC_CONDA_CAPABILITY` | capability 常量 `executor.command.conda` |
 | `server.py::_project_local_exec_command_tool_for_caps` | 动态裁剪 local_exec_command schema（无 conda cap → 摘 conda_env/conda_prefix） |
-| `FlopsDesktop/.../runtime_service.py::_detect_conda_available` | 本机 conda 探测 + 缓存；决定是否声明 `executor.command.conda` |
+| `FlopsDesktop/.../runtime_service.py::_detect_conda_available` | 本机 conda 探测（每次调用重新跑，无进程缓存）；决定是否声明 `executor.command.conda` |
 | `server.py::_validate_local_exec_env_profile_args` | 统一输入校验（两条路径都先过） |
 | `server.py::_executor_supports_env_profile` | 根据 `executor_caps` 判断走透传还是包装 |
 | `server.py::_wrap_local_exec_command_with_env_profile` | 【旧版 fallback】就地包装 + 字段剥离 |
