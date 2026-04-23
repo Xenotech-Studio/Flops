@@ -2316,22 +2316,47 @@ export default function Chat({ routeConversationId }) {
     requestAnimationFrame(() => composerTextareaRef.current?.focus());
   }, []);
 
+  /* 滚动菜单中指定 index 的按钮进视口 */
+  const scrollSlashMenuItemIntoView = (idx) => {
+    requestAnimationFrame(() => {
+      const menu = slashMenuRef.current;
+      if (!menu) return;
+      const item = menu.querySelectorAll('.slash-skill-menu__item')[idx];
+      if (item) item.scrollIntoView({ block: 'nearest' });
+    });
+  };
+
   const handleComposerKeyDown = (e) => {
     /* slash 菜单导航 */
     if (slashMenuOpen) {
       if (e.key === 'ArrowDown') {
         e.preventDefault();
-        setSlashMenuActiveIdx((i) => Math.min(i + 1, slashMenuFilteredRef.current.length - 1));
+        setSlashMenuActiveIdx((i) => {
+          const next = Math.min(i + 1, slashMenuFilteredRef.current.length - 1);
+          scrollSlashMenuItemIntoView(next);
+          return next;
+        });
         return;
       }
       if (e.key === 'ArrowUp') {
         e.preventDefault();
-        setSlashMenuActiveIdx((i) => Math.max(i - 1, 0));
+        setSlashMenuActiveIdx((i) => {
+          const next = Math.max(i - 1, 0);
+          scrollSlashMenuItemIntoView(next);
+          return next;
+        });
         return;
       }
       if (e.key === 'Escape') {
         e.preventDefault();
         setSlashMenuOpen(false);
+        return;
+      }
+      /* Tab = 选中当前高亮项 */
+      if (e.key === 'Tab') {
+        e.preventDefault();
+        const skill = slashMenuFilteredRef.current[slashMenuActiveIdx];
+        if (skill) handleSlashSelect(skill);
         return;
       }
     }
@@ -2861,6 +2886,7 @@ export default function Chat({ routeConversationId }) {
   /* ref 供 keydown 同步读取（闭包问题） */
   const slashMenuFilteredRef = useRef(slashMenuFiltered);
   slashMenuFilteredRef.current = slashMenuFiltered;
+  const slashMenuRef = useRef(null); // 菜单容器，用于 active 项自动滚动
 
   const composerContextMeter = useMemo(() => {
     if (!showTokenUsageInChat || !conversationId || conversationFetchLoading || !conversation) {
@@ -3155,7 +3181,7 @@ export default function Chat({ routeConversationId }) {
                       ) : null}
                       {/* slash 技能选择菜单 */}
                       {slashMenuOpen && (
-                        <div className="slash-skill-menu" role="listbox" aria-label="选择技能">
+                        <div className="slash-skill-menu" role="listbox" aria-label="选择技能" ref={slashMenuRef}>
                           {slashMenuLoading && slashMenuSkills.length === 0 ? (
                             <div className="slash-skill-menu__loading">加载中…</div>
                           ) : slashMenuFiltered.length === 0 ? (
