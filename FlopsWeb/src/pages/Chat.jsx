@@ -275,6 +275,8 @@ export default function Chat({ routeConversationId }) {
   const [slashMenuActiveIdx, setSlashMenuActiveIdx] = useState(0);
   const [slashMenuSkills, setSlashMenuSkills] = useState([]);
   const [slashMenuLoading, setSlashMenuLoading] = useState(false);
+  /** 已选技能 pill（独立于 input 文本，发送时拼成 /slug[ 后续文字]） */
+  const [activeSkillToken, setActiveSkillToken] = useState(null); // { slug, description }
 
   /**
    * 待发送附件：图片走 image_url；非图片上传 COS 后以 flops_attachment 传 URL（与 Desktop 一致）。
@@ -1832,7 +1834,11 @@ export default function Chat({ routeConversationId }) {
   }, [loading, streaming, currentAssistantBlocks, postCancelConversation]);
 
   const sendMessage = async () => {
-    const textPart = input.trim();
+    /* 若有 skill token，把 /slug 拼到 input 文本前 */
+    const rawText = activeSkillToken
+      ? `/${activeSkillToken.slug}${input.trim() ? '\n' + input.trim() : ''}`
+      : input.trim();
+    const textPart = rawText;
     const filesSnapshot = [...pendingAttachments];
     const readyItems = getReadyAttachmentsForSend(filesSnapshot);
     const hasReadyAttachments = readyItems.length > 0;
@@ -1891,6 +1897,7 @@ export default function Chat({ routeConversationId }) {
     }
 
     setInput('');
+    setActiveSkillToken(null);
     clearPendingAttachments();
 
     outboundStreamAbortRef.current?.abort();
@@ -2300,9 +2307,10 @@ export default function Chat({ routeConversationId }) {
     }
   }, [getAuthHeaders, slashMenuLoading, slashMenuSkills.length]);
 
-  /* slash 选择：填充 input 并关闭菜单 */
+  /* slash 选择：设置 skill token pill，清空 input 里的 /query 文本 */
   const handleSlashSelect = useCallback((skill) => {
-    setInput(`请激活「${skill.slug}」`);
+    setActiveSkillToken({ slug: skill.slug, description: skill._label || '' });
+    setInput('');        // 清掉 /query 占位文字
     setSlashMenuOpen(false);
     setSlashQuery('');
     requestAnimationFrame(() => composerTextareaRef.current?.focus());
@@ -2327,6 +2335,12 @@ export default function Chat({ routeConversationId }) {
         return;
       }
     }
+    /* Backspace 在 textarea 为空时整体清除 skill pill */
+    if ((e.key === 'Backspace' || e.key === 'Delete') && activeSkillToken && !input) {
+      e.preventDefault();
+      setActiveSkillToken(null);
+      return;
+    }
     if (e.key === ' ' || e.code === 'Space') {
       e.stopPropagation();
     }
@@ -2344,8 +2358,10 @@ export default function Chat({ routeConversationId }) {
       e.preventDefault();
       if (loading || streaming) return;
       const canSendAttachments = pendingAttachments.some((a) => a.status === 'ready' && a.cosUrl);
+      /* skill token 本身也可以作为有效内容发送 */
       if (
         !input.trim() &&
+        !activeSkillToken &&
         !canSendAttachments &&
         pendingAttachments.length === 0
       ) {
@@ -2357,10 +2373,15 @@ export default function Chat({ routeConversationId }) {
     }
   };
 
-  /* slash input 变化处理器 */
+  /* slash input 变化处理器（仅当无 skill token 时才触发 slash 菜单） */
   const handleComposerChange = useCallback((e) => {
     const val = e.target.value;
     setInput(val);
+    if (activeSkillToken) {
+      /* 已选 skill pill，输入框只负责附加文字，不触发 slash 菜单 */
+      if (slashMenuOpen) setSlashMenuOpen(false);
+      return;
+    }
     /* 仅当 input 完全匹配 /query（无空格）时触发菜单 */
     const m = val.match(/^\/([^\s]*)$/);
     if (m) {
@@ -2374,7 +2395,7 @@ export default function Chat({ routeConversationId }) {
     } else if (slashMenuOpen) {
       setSlashMenuOpen(false);
     }
-  }, [slashMenuOpen, loadSlashSkills]);
+  }, [slashMenuOpen, activeSkillToken, loadSlashSkills]);
 
   /** 重新回答：从第 afterUserIndex 条 user 消息之后重新生成 assistant 回复；editedMessage 若传入则先替换该条 user 正文再生成 */
   const handleRegenerate = async (afterUserIndex, editedMessage) => {
@@ -3188,6 +3209,26 @@ export default function Chat({ routeConversationId }) {
                             <path d="M5 12H19" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
                           </svg>
                         </button>
+                        {/* 选中的技能 token pill（原子，不可拆） */}
+                        {activeSkillToken && (
+                          <span className="composer-skill-token" title={`/${activeSkillToken.slug}`}>
+                            <span className="composer-skill-token__icon" aria-hidden>⚡</span>
+                            <span className="composer-skill-token__slug">/{activeSkillToken.slug}</span>
+                            <button
+                              type="button"
+                              className="composer-skill-token__remove"
+                              aria-label={`移除技能 ${activeSkillToken.slug}`}
+                              tabIndex={-1}
+                              onMouseDown={(e) => {
+                                e.preventDefault();
+                                setActiveSkillToken(null);
+                                composerTextareaRef.current?.focus();
+                              }}
+                            >
+                              ×
+                            </button>
+                          </span>
+                        )}
                         <textarea
                           ref={composerTextareaRef}
                           className="composer-field"
@@ -3195,7 +3236,7 @@ export default function Chat({ routeConversationId }) {
                           onChange={handleComposerChange}
                           onKeyDown={handleComposerKeyDown}
                           onKeyPress={handleKeyPress}
-                          placeholder="输入消息…（/ 快速选技能）"
+                          placeholder={activeSkillToken ? '追加内容（可选）…' : '输入消息…（/ 快速选技能）'}
                           disabled={conversationFetchLoading}
                           rows={1}
                           autoComplete="off"
@@ -3210,7 +3251,9 @@ export default function Chat({ routeConversationId }) {
                               : conversationFetchLoading ||
                                 pendingAttachments.some((a) => a.status === 'uploading') ||
                                 pendingAttachments.some((a) => a.status === 'error') ||
+                                /* skill token 本身即为有效内容 */
                                 (!input.trim() &&
+                                  !activeSkillToken &&
                                   !pendingAttachments.some((a) => a.status === 'ready' && a.cosUrl))
                           }
                           aria-label={loading || streaming ? '停止' : '发送'}

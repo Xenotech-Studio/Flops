@@ -2916,3 +2916,71 @@ html[data-theme="dark"] .slash-skill-menu__badge {
 .chat-input-container {
   position: relative;
 }
+
+/* ── composer 内联技能 token pill ── */
+
+.composer-skill-token {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  background: hsl(245 65% 93%);
+  border: 1px solid hsl(245 50% 78%);
+  color: hsl(245 55% 40%);
+  border-radius: 8px;
+  padding: 3px 4px 3px 8px;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
+  /* 防止用户在内部设置光标 */
+  user-select: none;
+  cursor: default;
+}
+
+.composer-skill-token__icon {
+  font-size: 12px;
+  line-height: 1;
+}
+
+.composer-skill-token__slug {
+  font-family: ui-monospace, 'SF Mono', Menlo, monospace;
+  font-size: 12.5px;
+  letter-spacing: -0.01em;
+}
+
+.composer-skill-token__remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 5px;
+  border: none;
+  background: none;
+  color: hsl(245 50% 55%);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 0;
+  transition: background 0.1s, color 0.1s;
+  flex-shrink: 0;
+}
+.composer-skill-token__remove:hover {
+  background: hsl(245 50% 85%);
+  color: hsl(245 55% 32%);
+}
+
+/* Dark mode */
+html[data-theme="dark"] .composer-skill-token {
+  background: hsl(245 40% 20%);
+  border-color: hsl(245 40% 38%);
+  color: hsl(245 65% 75%);
+}
+html[data-theme="dark"] .composer-skill-token__remove {
+  color: hsl(245 50% 60%);
+}
+html[data-theme="dark"] .composer-skill-token__remove:hover {
+  background: hsl(245 40% 30%);
+  color: hsl(245 60% 80%);
+}
