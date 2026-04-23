@@ -129,12 +129,14 @@ from tools.flowdoc.paper_tools import (
     TOOL_DOC_PAPER_CREATE_EXP_SUBDOC,
     TOOL_DOC_PAPER_CREATE_NOTE_SUBDOC,
     TOOL_DOC_PAPER_GET_SECTIONS,
+    TOOL_DOC_PAPER_IMPORT_FROM_ARXIV,
     TOOL_DOC_PAPER_IMPORT_FROM_PDF_URL,
     TOOL_DOC_PAPER_READ,
     doc_paper_bake_html_handler,
     doc_paper_create_exp_subdoc_handler,
     doc_paper_create_note_subdoc_handler,
     doc_paper_get_sections_handler,
+    doc_paper_import_from_arxiv_handler,
     doc_paper_import_from_pdf_url_handler,
     doc_paper_read_handler,
 )
@@ -890,6 +892,12 @@ def init_tool_registry():
         "doc_paper_import_from_pdf_url",
         TOOL_DOC_PAPER_IMPORT_FROM_PDF_URL,
         doc_paper_import_from_pdf_url_handler,
+    )
+    register_tool(
+        "/tools/flowdoc",
+        "doc_paper_import_from_arxiv",
+        TOOL_DOC_PAPER_IMPORT_FROM_ARXIV,
+        doc_paper_import_from_arxiv_handler,
     )
     register_tool(
         "/tools/flowdoc",
@@ -2592,6 +2600,31 @@ async def execute_tool(
                         title=tit,
                         try_bake_html=bool(tbh),
                     )
+            elif function_name == "doc_paper_import_from_arxiv":
+                base_url, auth_header = _get_flowdoc_config(
+                    user_id, conversation_id, flops_authorization=flops_authorization
+                )
+                if not base_url:
+                    result = {"success": False, "error": "未配置 FLOWDOC_API_BASE_URL"}
+                elif not auth_header:
+                    result = {"success": False, "error": "未配置 FlowDoc 认证"}
+                else:
+                    args = arguments if isinstance(arguments, dict) else {}
+                    axid = (args.get("arxiv_id") or "").strip()
+                    pid = args.get("parent_id")
+                    pid_s = str(pid).strip() if pid not in (None, "") else None
+                    tit = (args.get("title") or "").strip() or None
+                    tbh = args.get("try_bake_html")
+                    if tbh is None:
+                        tbh = True
+                    result = await doc_paper_import_from_arxiv_handler(
+                        axid,
+                        base_url=base_url,
+                        auth_header=auth_header,
+                        parent_id=pid_s,
+                        title=tit,
+                        try_bake_html=bool(tbh),
+                    )
             elif function_name == "doc_create_subdoc":
                 base_url, auth_header = _get_flowdoc_config(
                     user_id, conversation_id, flops_authorization=flops_authorization
@@ -3745,6 +3778,7 @@ TOOLS_TESTABLE = frozenset({
     "doc_paper_read",
     "doc_paper_bake_html",
     "doc_paper_import_from_pdf_url",
+    "doc_paper_import_from_arxiv",
     "doc_create_subdoc",
     "doc_manage_subdoc",
     "doc_paper_create_note_subdoc",

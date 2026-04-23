@@ -9,18 +9,22 @@ flops_open_tool_packages: ["/tools/flowdoc", "/tools/web_search", "/tools/on_exe
 
 ---
 
-## 第一步：导入论文 PDF
+## 第一步：导入论文
 
-询问用户提供论文 PDF，可以是：
-- 聊天附件直接上传的 PDF（系统会给出 COS URL）
-- arXiv、语义学者或任何公开 HTTPS PDF 链接
+询问用户提供论文来源，支持三种方式：
 
-拿到 URL 后：
+| 用户提供 | 使用工具 | 参数 |
+|---|---|---|
+| arXiv ID（如 `2301.12345`、`arxiv:2301.12345v2`、abs 页面 URL） | `doc_paper_import_from_arxiv` | `arxiv_id` |
+| 聊天附件 PDF（系统给出 COS URL） | `doc_paper_import_from_pdf_url` | `source_pdf_url` |
+| 任意公开 HTTPS PDF 链接 | `doc_paper_import_from_pdf_url` | `source_pdf_url` |
 
-1. 调用 `doc_paper_import_from_pdf_url`，参数 `try_bake_html=true`（默认）。
-   - 成功后记录 `doc_id`（paper 节点 id）与 `paper_name`。
-   - 该工具会自动尝试抓取 arXiv 实验性 HTML（bake_html 字段告知结果）。
-2. 若 bake_html 失败或返回 `no_html_available`，再手动调用一次 `doc_paper_bake_html`（`doc_id` 为上一步返回值）。若仍失败，后续阅读直接使用 `doc_paper_read` 读取全文纯文本。
+两个工具均默认 `try_bake_html=true`，会自动尝试抓取 arXiv 实验性 HTML。
+
+导入后：
+
+1. 记录返回的 `doc_id`（paper 节点 id）与 `paper_name`。
+2. 若 `bake_html` 失败或返回 `no_html_available`，再手动调用一次 `doc_paper_bake_html`。若仍失败，后续阅读使用 `doc_paper_read` 读取全文纯文本。
 3. 调用 `doc_paper_get_sections` 获取章节目录，在回复中告知用户论文标题与章节结构。
 
 **注意**：若用户上传的是聊天附件，直接取附件的 COS URL 作为 `source_pdf_url`；不要让用户手动复制 URL。
