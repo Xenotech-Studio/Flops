@@ -12597,8 +12597,11 @@ async def chat_stream(
                             if _cowriter_layout_evt:
                                 yield f"data: {json.dumps(_cowriter_layout_evt, ensure_ascii=False)}\n\n"
                                 await asyncio.sleep(0)
+                            # 云端 invoke_skill 与执行端 invoke_skill_on_executor 成功时，均从会话根 meta 取出
+                            # active_skill_user_injection 并插入 isMeta user（与 prompts 中「新版见元用户消息」一致）；
+                            # 若漏掉 invoke_skill，正文人留在 Redis 但不会进入 messages，模型侧表现为「没注入」或只见到工具 result 摘要。
                             if (
-                                tool_name == "invoke_skill_on_executor"
+                                tool_name in ("invoke_skill", "invoke_skill_on_executor")
                                 and isinstance(result, dict)
                                 and (result.get("ok") is True or result.get("success") is True)
                                 and redis_client_user
