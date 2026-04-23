@@ -128,6 +128,201 @@ TOOL_DOC_PAPER_IMPORT_FROM_PDF_URL = {
 }
 
 
+TOOL_DOC_PAPER_IMPORT_FROM_ARXIV = {
+    "type": "function",
+    "function": {
+        "name": "doc_paper_import_from_arxiv",
+        "description": (
+            "通过 **arXiv ID**（多种写法均可）导入论文：自动组装 PDF 链接与 HTML 链接，"
+            "下载 PDF 并重传 COS，创建 FlowDoc **paper** 节点并写入 meta（含 `arxiv_id`）。"
+            "支持的输入格式：\n"
+            "- 纯 ID：`2301.12345`、`2301.12345v2`、`cs/0301001`\n"
+            "- 带前缀：`arxiv:2301.12345`\n"
+            "- abs 页面 URL：`https://arxiv.org/abs/2301.12345`\n"
+            "- PDF URL：`https://arxiv.org/pdf/2301.12345.pdf`\n"
+            "成功后自动尝试 `doc_paper_bake_html` 抓取实验性 HTML（可关闭）。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "arxiv_id": {
+                    "type": "string",
+                    "description": "arXiv 论文标识，支持上述多种格式。",
+                },
+                "parent_id": {
+                    "type": "string",
+                    "description": "可选。父文件夹节点 id；不传则创建在用户根目录下。",
+                },
+                "title": {
+                    "type": "string",
+                    "description": "可选。paper 在树中的显示名称；默认用 arXiv ID。",
+                },
+                "try_bake_html": {
+                    "type": "boolean",
+                    "description": "是否在导入成功后尝试抓取 arXiv HTML（默认 true）。",
+                    "default": True,
+                },
+            },
+            "required": ["arxiv_id"],
+        },
+    },
+}
+
+
+# ── arXiv ID 正规化 ─────────────────────────────────────────────
+
+# 新式：YYMM.NNNNN[vN]
+_ARXIV_NEW_RE = re.compile(
+    r"(?:arxiv[:\s])?(?:https?://arxiv\.org/(?:abs|pdf|html)/)?([0-9]{4}\.[0-9]{4,5}(?:v\d+)?)",
+    re.IGNORECASE,
+)
+# 老式：category/YYMMNNN[vN]
+_ARXIV_OLD_RE = re.compile(
+    r"(?:arxiv[:\s])?(?:https?://arxiv\.org/(?:abs|pdf|html)/)?([a-zA-Z.-]+/[0-9]{7}(?:v\d+)?)",
+    re.IGNORECASE,
+)
+
+
+def _normalize_arxiv_id(raw: str) -> Optional[str]:
+    """从用户任意写法中提取规范化的 arXiv ID（含可选 vN）。"""
+    s = (raw or "").strip().rstrip("/").rstrip(".pdf").rstrip(".PDF")
+    for pat in (_ARXIV_NEW_RE, _ARXIV_OLD_RE):
+        m = pat.search(s)
+        if m:
+            return m.group(1)
+    return None
+
+
+async def doc_paper_import_from_arxiv_handler(
+    arxiv_id: str,
+    *,
+    base_url: str,
+    auth_header: str,
+    parent_id: Optional[str] = None,
+    title: Optional[str] = None,
+    try_bake_html: bool = True,
+) -> dict:
+    """
+    解析 arXiv ID → 组装 PDF URL → 下载 → 重传 COS → 创建 paper → 写 meta（含 arxiv_id）。
+    """
+    normalized = _normalize_arxiv_id(arxiv_id or "")
+    if not normalized:
+        return {
+            "success": False,
+            "error": f"无法识别的 arXiv ID 格式：{arxiv_id!r}",
+            "hint": "请传入如 2301.12345、arxiv:2301.12345v2 或 https://arxiv.org/abs/2301.12345 格式。",
+        }
+
+    # 去掉版本号后的 base ID（供 HTML URL 使用）
+    base_id = re.sub(r"v\d+$", "", normalized, flags=re.IGNORECASE)
+
+    pdf_url = f"https://arxiv.org/pdf/{normalized}.pdf"
+    html_url = f"https://arxiv.org/html/{base_id}"
+
+    # 下载 PDF
+    try:
+        raw = await _download_pdf_bytes_bounded(pdf_url, _DEFAULT_PAPER_IMPORT_MAX_BYTES)
+    except Exception as e:
+        logger.exception("doc_paper_import_from_arxiv: download failed")
+        return {"success": False, "error": f"下载 arXiv PDF 失败（{pdf_url}）: {e}"}
+
+    if len(raw) < 8 or not raw.startswith(b"%PDF"):
+        return {"success": False, "error": "下载内容不是有效的 PDF（缺少 %PDF 头）"}
+
+    # 上传 COS
+    safe_id = re.sub(r"[^\w.\-]", "_", normalized)
+    object_name = f"{safe_id}.pdf"
+    try:
+        new_pdf_url = await asyncio.to_thread(
+            bytes_to_cos_url,
+            raw,
+            folder_name="paper-imports/",
+            object_name=object_name,
+            content_type="application/pdf",
+        )
+    except Exception as e:
+        logger.exception("doc_paper_import_from_arxiv: re-upload failed")
+        return {"success": False, "error": f"重新上传到 COS 失败: {e}"}
+
+    display_name = (title or "").strip() or normalized
+    pid = str(parent_id).strip() if parent_id else None
+    if pid == "":
+        pid = None
+
+    # 创建 paper 节点
+    try:
+        item = await create_tree_item(
+            base_url,
+            auth_header,
+            display_name,
+            "paper",
+            parent_id=pid,
+        )
+    except Exception as e:
+        logger.exception("doc_paper_import_from_arxiv: create paper failed")
+        return {"success": False, "error": f"创建 paper 节点失败: {e}", "pdf_reuploaded_url": new_pdf_url}
+
+    doc_id = str(item.get("id") or "").strip()
+    if not doc_id:
+        return {"success": False, "error": "创建 paper 后未返回 id", "pdf_reuploaded_url": new_pdf_url}
+
+    # 写入 meta（含 arxiv_id 和 html_url）
+    try:
+        prev = await get_item(base_url, auth_header, doc_id)
+    except Exception:
+        prev = item
+
+    prev_meta = prev.get("meta") if isinstance(prev.get("meta"), dict) else {}
+    next_meta = dict(prev_meta)
+    next_meta["pdf_url"] = new_pdf_url
+    next_meta["pdf_original_name"] = object_name
+    next_meta["arxiv_id"] = normalized
+    next_meta["arxiv_html_url"] = html_url
+
+    try:
+        updated = await update_tree_item(
+            base_url,
+            auth_header,
+            doc_id,
+            meta=next_meta,
+        )
+    except Exception as e:
+        logger.exception("doc_paper_import_from_arxiv: update meta failed")
+        return {
+            "success": False,
+            "error": f"写入 paper meta 失败: {e}",
+            "doc_id": doc_id,
+            "pdf_reuploaded_url": new_pdf_url,
+        }
+
+    out: Dict[str, Any] = {
+        "success": True,
+        "doc_id": doc_id,
+        "item_id": doc_id,
+        "arxiv_id": normalized,
+        "paper_name": updated.get("name") or display_name,
+        "pdf_url": new_pdf_url,
+        "arxiv_pdf_url": pdf_url,
+        "arxiv_html_url": html_url,
+    }
+
+    if try_bake_html:
+        bake = await doc_paper_bake_html_handler(
+            doc_id,
+            base_url=base_url,
+            auth_header=auth_header,
+            force_refresh=False,
+        )
+        out["bake_html"] = bake
+        if isinstance(bake, dict) and not bake.get("success"):
+            out["hint"] = (
+                "HTML 抓取未成功时可再调用 doc_paper_bake_html，或通过 read_page_subagent 直接阅读 "
+                f"{html_url} 作为备选。"
+            )
+
+    return truncate_tool_output(out)
+
+
 TOOL_DOC_PAPER_BAKE_HTML = {
     "type": "function",
     "function": {
