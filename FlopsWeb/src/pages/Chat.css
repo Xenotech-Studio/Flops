@@ -2935,36 +2935,37 @@ html[data-theme="dark"] .slash-skill-menu__badge {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  background: hsl(245 65% 93%);
-  border: 1px solid hsl(245 50% 78%);
-  color: hsl(245 55% 40%);
+  background: color-mix(in srgb, var(--color-text) 8%, transparent);
+  border: 1px solid color-mix(in srgb, var(--color-border) 80%, transparent);
+  color: var(--color-text);
   border-radius: 8px;
-  padding: 3px 4px 3px 8px;
+  padding: 3px 4px 3px 7px;
   font-size: 13px;
   font-weight: 500;
   line-height: 1;
   white-space: nowrap;
   flex-shrink: 0;
-  /* 防止用户在内部设置光标 */
   user-select: none;
   cursor: default;
-  /* 与 textarea 基线对齐，视觉上微调 */
   margin-bottom: 2px;
+  transition: background 0.1s, box-shadow 0.1s;
 }
 
 .composer-skill-token:focus {
   outline: none;
-  background: hsl(245 60% 85%);
-  border-color: hsl(245 55% 60%);
-  box-shadow: 0 0 0 2px hsl(245 60% 70% / 0.45);
+  background: color-mix(in srgb, var(--color-text) 14%, transparent);
+  border-color: color-mix(in srgb, var(--color-text) 40%, transparent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--color-text) 12%, transparent);
 }
 .composer-skill-token:active {
-  background: hsl(245 58% 82%);
+  background: color-mix(in srgb, var(--color-text) 18%, transparent);
 }
 
 .composer-skill-token__icon {
-  font-size: 12px;
-  line-height: 1;
+  width: 12px;
+  height: 12px;
+  flex-shrink: 0;
+  opacity: 0.75;
 }
 
 .composer-skill-token__slug {
@@ -2982,7 +2983,7 @@ html[data-theme="dark"] .slash-skill-menu__badge {
   border-radius: 5px;
   border: none;
   background: none;
-  color: hsl(245 50% 55%);
+  color: color-mix(in srgb, var(--color-text) 50%, transparent);
   font-size: 14px;
   line-height: 1;
   cursor: pointer;
@@ -2991,28 +2992,6 @@ html[data-theme="dark"] .slash-skill-menu__badge {
   flex-shrink: 0;
 }
 .composer-skill-token__remove:hover {
-  background: hsl(245 50% 85%);
-  color: hsl(245 55% 32%);
-}
-
-/* Dark mode */
-html[data-theme="dark"] .composer-skill-token {
-  background: hsl(245 40% 20%);
-  border-color: hsl(245 40% 38%);
-  color: hsl(245 65% 75%);
-}
-html[data-theme="dark"] .composer-skill-token:focus {
-  background: hsl(245 45% 28%);
-  border-color: hsl(245 50% 55%);
-  box-shadow: 0 0 0 2px hsl(245 55% 55% / 0.4);
-}
-html[data-theme="dark"] .composer-skill-token:active {
-  background: hsl(245 45% 25%);
-}
-html[data-theme="dark"] .composer-skill-token__remove {
-  color: hsl(245 50% 60%);
-}
-html[data-theme="dark"] .composer-skill-token__remove:hover {
-  background: hsl(245 40% 30%);
-  color: hsl(245 60% 80%);
+  background: color-mix(in srgb, var(--color-text) 12%, transparent);
+  color: var(--color-text);
 }
