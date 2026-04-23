@@ -3209,38 +3209,40 @@ export default function Chat({ routeConversationId }) {
                             <path d="M5 12H19" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
                           </svg>
                         </button>
-                        {/* 选中的技能 token pill（原子，不可拆） */}
-                        {activeSkillToken && (
-                          <span className="composer-skill-token" title={`/${activeSkillToken.slug}`}>
-                            <span className="composer-skill-token__icon" aria-hidden>⚡</span>
-                            <span className="composer-skill-token__slug">/{activeSkillToken.slug}</span>
-                            <button
-                              type="button"
-                              className="composer-skill-token__remove"
-                              aria-label={`移除技能 ${activeSkillToken.slug}`}
-                              tabIndex={-1}
-                              onMouseDown={(e) => {
-                                e.preventDefault();
-                                setActiveSkillToken(null);
-                                composerTextareaRef.current?.focus();
-                              }}
-                            >
-                              ×
-                            </button>
-                          </span>
-                        )}
-                        <textarea
-                          ref={composerTextareaRef}
-                          className="composer-field"
-                          value={input}
-                          onChange={handleComposerChange}
-                          onKeyDown={handleComposerKeyDown}
-                          onKeyPress={handleKeyPress}
-                          placeholder={activeSkillToken ? '追加内容（可选）…' : '输入消息…（/ 快速选技能）'}
-                          disabled={conversationFetchLoading}
-                          rows={1}
-                          autoComplete="off"
-                        />
+                        {/* 技能 token pill + textarea 合在一个 flex 容器里，共同占据 grid column 2 */}
+                        <div className="composer-input-wrap">
+                          {activeSkillToken && (
+                            <span className="composer-skill-token" title={`/${activeSkillToken.slug}`}>
+                              <span className="composer-skill-token__icon" aria-hidden>⚡</span>
+                              <span className="composer-skill-token__slug">/{activeSkillToken.slug}</span>
+                              <button
+                                type="button"
+                                className="composer-skill-token__remove"
+                                aria-label={`移除技能 ${activeSkillToken.slug}`}
+                                tabIndex={-1}
+                                onMouseDown={(e) => {
+                                  e.preventDefault();
+                                  setActiveSkillToken(null);
+                                  composerTextareaRef.current?.focus();
+                                }}
+                              >
+                                ×
+                              </button>
+                            </span>
+                          )}
+                          <textarea
+                            ref={composerTextareaRef}
+                            className="composer-field"
+                            value={input}
+                            onChange={handleComposerChange}
+                            onKeyDown={handleComposerKeyDown}
+                            onKeyPress={handleKeyPress}
+                            placeholder={activeSkillToken ? '追加内容（可选）…' : '输入消息…（/ 快速选技能）'}
+                            disabled={conversationFetchLoading}
+                            rows={1}
+                            autoComplete="off"
+                          />
+                        </div>
                         <button
                           type="button"
                           className={`send-button${loading || streaming ? ' is-stop' : ''}`}

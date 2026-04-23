@@ -2186,10 +2186,22 @@ html[data-theme="dark"] .chat-messages .tool-package-nav-line {
 }
 
 /* 多行：自动折行 + JS 控制高度（fitComposerTextarea.js 上限 220px）；滚动条隐藏但仍可滚轮/触控滚动 */
-textarea.composer-field {
-  display: block;
+/* pill + textarea 共同占据 grid column 2 */
+.composer-input-wrap {
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 6px;
   grid-column: 2;
   grid-row: 1;
+  min-width: 0;
+  width: 100%;
+  overflow: hidden;
+}
+
+textarea.composer-field {
+  display: block;
+  flex: 1;
   min-width: 0;
   width: 100%;
   margin: 0;
@@ -2277,7 +2289,7 @@ textarea.composer-field:focus-visible {
 }
 
 /* 多行：首行仅输入；底行左右为 [+] 与 [发送]（写在 .composer-pill > .send-button 之后，且双类提高特异性，避免被覆盖） */
-.composer-pill.composer-pill--stacked > textarea.composer-field {
+.composer-pill.composer-pill--stacked > .composer-input-wrap {
   grid-column: 1 / -1;
   grid-row: 1;
   padding: 8px 12px 6px;
