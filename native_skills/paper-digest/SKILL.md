@@ -11,25 +11,38 @@ flops_open_tool_packages: ["/tools/flowdoc", "/tools/web_search", "/tools/on_exe
 
 ## 第一步：导入论文
 
-询问用户提供论文来源，支持三种方式：
+> **核心约束**：本技能所有阅读与笔记操作必须基于 FlowDoc 中导入的 paper 节点。
+> **严禁**通过 read_page_subagent / read_page_raw 直接读取网页来代替导入和阅读流程。
+> 网络搜索仅用于查找 arXiv ID，找到后立即走 `doc_paper_import_from_arxiv`。
 
-| 用户提供 | 使用工具 | 参数 |
+### 判断用户提供的是什么
+
+| 用户提供 | 操作 |
+|---|---|
+| arXiv ID / abs URL / PDF URL | 直接进入「确定存放位置」步骤 |
+| 聊天附件 PDF（有 COS URL） | 直接进入「确定存放位置」步骤 |
+| **论文标题或关键词**（无 ID/URL） | 先用 `search_engine` 或 `web_search` 搜索，**仅为找 arXiv ID**；找到后继续；**不得**在此阶段阅读论文内容 |
+
+找到 arXiv ID 或 URL 后，按下表选择导入工具：
+
+| 来源 | 工具 | 参数 |
 |---|---|---|
-| arXiv ID（如 `2301.12345`、`arxiv:2301.12345v2`、abs 页面 URL） | `doc_paper_import_from_arxiv` | `arxiv_id` |
-| 聊天附件 PDF（系统给出 COS URL） | `doc_paper_import_from_pdf_url` | `source_pdf_url` |
-| 任意公开 HTTPS PDF 链接 | `doc_paper_import_from_pdf_url` | `source_pdf_url` |
+| arXiv ID（`2301.12345`、abs URL 等） | `doc_paper_import_from_arxiv` | `arxiv_id` |
+| 聊天附件 COS URL / 任意 HTTPS PDF | `doc_paper_import_from_pdf_url` | `source_pdf_url` |
 
-两个工具均默认 `try_bake_html=true`，会自动尝试抓取 arXiv 实验性 HTML。
+两个工具均默认 `try_bake_html=true`，会自动尝试抓取 arXiv HTML。
 
-**确定存放位置（导入前）**：先调用 `get_doc_tree` 浏览用户的文档树，找到用户惯常存放论文的文件夹（如以「论文」「papers」「阅读」等命名的节点，或历史 paper 节点所在的父目录）。若能识别出，将其 id 作为 `parent_id` 传入导入工具；若文档树中没有明显的论文文件夹，则不传 `parent_id`（默认根目录），**不要**为此打断用户询问。
+### 确定存放位置（导入前）
 
-导入后：
+先调用 `get_doc_tree` 浏览用户的文档树，找到惯用论文文件夹（以「论文」「papers」「阅读」等命名，或历史 paper 节点所在的父目录）。能识别则将其 id 作为 `parent_id` 传入；识别不出则不传（默认根目录），**不要**为此打断用户询问。
+
+### 导入后
 
 1. 记录返回的 `doc_id`（paper 节点 id）与 `paper_name`。
-2. 若 `bake_html` 失败或返回 `no_html_available`，再手动调用一次 `doc_paper_bake_html`。若仍失败，后续阅读使用 `doc_paper_read` 读取全文纯文本。
+2. 若 `bake_html` 失败或返回 `no_html_available`，再手动调用一次 `doc_paper_bake_html`。若仍失败，后续阅读用 `doc_paper_read` 读取全文纯文本。
 3. 调用 `doc_paper_get_sections` 获取章节目录，在回复中告知用户论文标题与章节结构。
 
-**注意**：若用户上传的是聊天附件，直接取附件的 COS URL 作为 `source_pdf_url`；不要让用户手动复制 URL。
+**注意**：聊天附件直接取 COS URL 作为 `source_pdf_url`；不要让用户手动复制 URL。
 
 ---
 
