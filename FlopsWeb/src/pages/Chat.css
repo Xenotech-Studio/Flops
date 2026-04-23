@@ -121,9 +121,33 @@
   flex-shrink: 0;
 }
 
+.chat-body--cowriter:not(.chat-body--cowriter-wide-tree) .cowriter-doc-pane-shell {
+  margin-left: calc(var(--chat-doc-composer-edge) + var(--cowriter-group-padding-left, 0px));
+}
+
 /* Cowriter：与文档并排时聊天列更窄，左右留白小于单列（上下仍用 --space-content） */
 .chat-body--cowriter .chat-body-main {
   --chat-cowriter-inline-pad: 12px;
+  /* 缩小 cowriter 模式下聊天区的最大宽度 */
+  --chat-content-max-width: 640px;
+  /* 聊天列占据所有剩余空间，确保滚动条贴在屏幕最右侧 */
+  flex: 1;
+  max-width: none;
+}
+
+/* 聊天内容在占据所有剩余空间的 chat-body-main 内部靠左对齐，保持与文档的距离不变 */
+.chat-body--cowriter .chat-messages-inner {
+  margin-left: 0;
+  margin-right: auto;
+}
+
+.chat-body--cowriter .chat-composer-chrome-parent {
+  align-items: flex-start;
+}
+
+.chat-body--cowriter .chat-composer-chrome {
+  margin-left: 0;
+  margin-right: auto;
 }
 .chat-body--cowriter .chat-messages {
   padding-inline: var(--chat-cowriter-inline-pad);
@@ -147,6 +171,93 @@
   min-height: 0;
   overflow-x: visible;
   overflow-y: hidden;
+  /* 宽模式下外置树用绝对定位挂在 chat-body 左侧空白；用 relative 作锚 */
+  position: relative;
+}
+
+/*
+ * 宽模式外置常驻文档树：作为 flex item 参与布局，和文档、聊天一起居中。
+ * 视觉贴在背景上：无边、无阴影，背景走 --color-bg。
+ */
+.chat-body--cowriter .cowriter-external-tree-wrap {
+  flex: 0 0 var(--cowriter-external-tree-width, 240px);
+  width: var(--cowriter-external-tree-width, 240px);
+  min-width: var(--cowriter-external-tree-width, 240px);
+  max-width: var(--cowriter-external-tree-width, 240px);
+  margin-left: var(--cowriter-group-padding-left, 0px);
+  margin-top: var(--chat-cowriter-split-top-edge);
+  margin-bottom: var(--chat-doc-composer-edge);
+  margin-right: 12px;
+  z-index: 5;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  pointer-events: auto;
+  position: relative;
+}
+
+.cowriter-external-tree-resize-handle {
+  position: absolute;
+  top: 0;
+  /* 树的 margin-right: 12px，文档的 margin-left: 20px，总间距 32px。
+     设为 -30px 配合 ::before 的 right: 0，让线条刚好离文档区左边缘 2px，
+     与文档区右侧的 resize handle 保持视觉对称 */
+  right: -30px;
+  width: 8px;
+  height: 100%;
+  cursor: col-resize;
+  z-index: 20;
+  background: transparent;
+  touch-action: none;
+}
+
+.cowriter-external-tree-resize-handle::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: auto;
+  right: 0;
+  width: 1.5px;
+  height: 100%;
+  background: var(--color-border);
+  opacity: 0;
+  transition: opacity 0.15s;
+  pointer-events: none;
+}
+
+.cowriter-external-tree-resize-handle:hover::before,
+.cowriter-external-tree-resize-handle:active::before {
+  opacity: 1;
+}
+
+/* CowriterFlowDocTreeSidebar 在外置 wrap 中使用，把原本 overlay 的绝对定位与装饰全部去掉 */
+.cowriter-external-tree-wrap .cowriter-flowdoc-tree-backdrop {
+  display: none;
+}
+.cowriter-external-tree-wrap .cowriter-flowdoc-tree-panel {
+  position: relative;
+  inset: auto;
+  transform: none;
+  width: 100%;
+  max-width: 100%;
+  background: transparent;
+  border-right: none;
+  box-shadow: none;
+  transition: none;
+  pointer-events: auto;
+  flex: 1;
+  min-height: 0;
+}
+.cowriter-external-tree-wrap .cowriter-flowdoc-tree-panel--open {
+  box-shadow: none;
+  border-right: none;
+}
+.cowriter-external-tree-wrap .cowriter-flowdoc-tree-panel-header {
+  border-bottom: none;
+  padding: 14px 12px 8px;
+}
+.cowriter-external-tree-wrap .cowriter-flowdoc-tree-panel-close {
+  display: none;
 }
 
 .chat-body--cowriter .chat-body-main::before {
@@ -767,7 +878,7 @@ html[data-theme='dark'] .cowriter-doc-catalog-inline-btn:hover {
   bottom: 0;
   left: 0;
   z-index: 20;
-  width: min(288px, 86%);
+  width: min(var(--cowriter-external-tree-width, 200px), 86%);
   max-width: 100%;
   display: flex;
   flex-direction: column;
