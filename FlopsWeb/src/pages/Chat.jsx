@@ -33,6 +33,8 @@ import ConversationList from '../components/ConversationList';
 import ChatMessagesThread from '../components/ChatMessagesThread.jsx';
 import ComposerContextRing from '../components/ComposerContextRing.jsx';
 import CowriterDocPane from '../components/CowriterDocPane.jsx';
+import CowriterFlowDocTreeSidebar from '../components/CowriterFlowDocTreeSidebar.jsx';
+import { DocTreeManager } from '../tree/DocTreeManager.js';
 import ConversationInfoModal from '../components/ConversationInfoModal';
 import AccountMenu from '../components/AccountMenu';
 import ModelPicker from '../components/ModelPicker';
@@ -61,6 +63,13 @@ import {
   readCowriterChromeTextPreset,
 } from '../utils/cowriterEditorChromePreset.js';
 import './Chat.css';
+
+// 宽模式下外置文档树的宽度（px）存储 key
+const COWRITER_EXTERNAL_TREE_WIDTH_STORAGE_KEY = 'flopsCowriterExternalTreeWidth';
+const COWRITER_EXTERNAL_TREE_DEFAULT_WIDTH_PX = 240;
+// 宽模式下，右侧空白比左侧最多多出的宽度差（px）。设为 0 则左右严格居中（1:1）。
+// 当富余空间 < 3 * diff 时，左右按 1:2 分配；富余空间 >= 3 * diff 时，右侧比左侧固定多出 diff。
+const COWRITER_EXTERNAL_TREE_OFFSET_MAX_DIFF_PX = 100;
 
 const API_BASE = '/api';
 
@@ -402,6 +411,69 @@ export default function Chat({ routeConversationId }) {
   const cowriterWasVisibleRef = useRef(false);
   const cowriterPaneUserDraggedRef = useRef(false);
   const cowriterLayoutSyncRef = useRef(false);
+
+  const [cowriterExternalTreeWidth, setCowriterExternalTreeWidth] = useState(() => {
+    try {
+      const saved = localStorage.getItem(COWRITER_EXTERNAL_TREE_WIDTH_STORAGE_KEY);
+      if (saved) {
+        const n = parseInt(saved, 10);
+        if (Number.isFinite(n) && n >= 120 && n <= 600) return n;
+      }
+    } catch {
+      /* ignore */
+    }
+    return COWRITER_EXTERNAL_TREE_DEFAULT_WIDTH_PX;
+  });
+  const [cowriterExternalTreeResizing, setCowriterExternalTreeResizing] = useState(false);
+  const cowriterExternalTreeResizingRef = useRef(false);
+  const cowriterExternalTreeResizeStartX = useRef(0);
+  const cowriterExternalTreeResizeStartWidth = useRef(0);
+  const cowriterExternalTreeWidthRef = useRef(cowriterExternalTreeWidth);
+
+  useEffect(() => {
+    cowriterExternalTreeWidthRef.current = cowriterExternalTreeWidth;
+  }, [cowriterExternalTreeWidth]);
+
+  useEffect(() => {
+    cowriterExternalTreeResizingRef.current = cowriterExternalTreeResizing;
+  }, [cowriterExternalTreeResizing]);
+
+  useEffect(() => {
+    if (!cowriterExternalTreeResizing) return;
+    const handleMouseMove = (e) => {
+      const deltaX = e.clientX - cowriterExternalTreeResizeStartX.current;
+      const next = Math.max(120, Math.min(600, cowriterExternalTreeResizeStartWidth.current + deltaX));
+      setCowriterExternalTreeWidth(next);
+    };
+    const handleMouseUp = () => {
+      setCowriterExternalTreeResizing(false);
+      try {
+        localStorage.setItem(COWRITER_EXTERNAL_TREE_WIDTH_STORAGE_KEY, String(cowriterExternalTreeWidthRef.current));
+      } catch {
+        /* ignore */
+      }
+      document.body.style.userSelect = '';
+      document.body.style.cursor = '';
+    };
+    document.addEventListener('mousemove', handleMouseMove);
+    document.addEventListener('mouseup', handleMouseUp);
+    document.body.style.userSelect = 'none';
+    document.body.style.cursor = 'col-resize';
+    return () => {
+      document.removeEventListener('mousemove', handleMouseMove);
+      document.removeEventListener('mouseup', handleMouseUp);
+      document.body.style.userSelect = '';
+      document.body.style.cursor = '';
+    };
+  }, [cowriterExternalTreeResizing]);
+
+  const onCowriterExternalTreeResizeStart = useCallback((e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    cowriterExternalTreeResizeStartX.current = e.clientX;
+    cowriterExternalTreeResizeStartWidth.current = cowriterExternalTreeWidthRef.current;
+    setCowriterExternalTreeResizing(true);
+  }, []);
 
   useEffect(() => {
     cowriterPaneWidthRef.current = cowriterPaneWidth;
@@ -958,6 +1030,68 @@ export default function Chat({ routeConversationId }) {
     const row = chatBodyRowWidthPx;
     return effectiveCowriterPaneWidthPx(cowriterPaneWidth, row, cowriterChromeTextPreset);
   }, [cowriterVisible, cowriterPaneWidth, chatBodyRowWidthPx, cowriterChromeTextPreset]);
+
+  /**
+   * 宽模式判定：chat-body 在显示「树 + 文档 pane + 聊天列（正文最大宽）」之后，是否能容纳下。
+   * 阈值与 CSS 变量同源：
+   *   - 聊天列最大外宽 ≈ --chat-content-max-width(640) + --chat-cowriter-inline-pad(12) = 652
+   *   - 文档壳左右 margin 之和 = 20 + 20 = 40
+   *   - 外置树宽 = cowriterExternalTreeWidth + 12(margin-right)
+   *   - 两侧保留一点安全边距（比如总共 40px）
+   *   当 chatBodyRowWidthPx 大于等于 these 总和时，外置树作为 flex item 渲染，三者一起居中。
+   */
+  const cowriterWideTreeActive = useMemo(() => {
+    if (!cowriterVisible) return false;
+    const CHAT_MAIN_MAX_W = 652;
+    const DOC_SHELL_MARGIN_H = 40;
+    const TREE_OCCUPY_W = cowriterExternalTreeWidth + 12;
+    const SAFE_PADDING = 40;
+    
+    // 注意：这里用的是 cowriterPaneEffectiveWidthPx（文档当前实际宽度）
+    const totalNeeded = TREE_OCCUPY_W + cowriterPaneEffectiveWidthPx + DOC_SHELL_MARGIN_H + CHAT_MAIN_MAX_W + SAFE_PADDING;
+    return chatBodyRowWidthPx >= totalNeeded;
+  }, [cowriterVisible, cowriterPaneEffectiveWidthPx, chatBodyRowWidthPx, cowriterExternalTreeWidth]);
+
+  const cowriterGroupPaddingLeft = useMemo(() => {
+    if (!cowriterVisible) return 0;
+    const CHAT_MAIN_MAX_W = 652;
+    const DOC_SHELL_MARGIN_H = 40;
+    const TREE_OCCUPY_W = cowriterWideTreeActive ? cowriterExternalTreeWidth + 12 : 0;
+    const groupW = TREE_OCCUPY_W + cowriterPaneEffectiveWidthPx + DOC_SHELL_MARGIN_H + CHAT_MAIN_MAX_W;
+    const freeSpace = chatBodyRowWidthPx - groupW;
+    if (freeSpace <= 0) return 0;
+
+    const maxDiff = COWRITER_EXTERNAL_TREE_OFFSET_MAX_DIFF_PX;
+    if (maxDiff === 0) {
+      return freeSpace / 2;
+    }
+    const threshold = maxDiff * 3;
+    if (freeSpace < threshold) {
+      // 左右 1:2 分配，左侧占 1/3
+      return freeSpace / 3;
+    } else {
+      // 保持右侧比左侧多出 maxDiff，即 2 * Left = freeSpace - maxDiff
+      return (freeSpace - maxDiff) / 2;
+    }
+  }, [cowriterVisible, cowriterWideTreeActive, cowriterExternalTreeWidth, cowriterPaneEffectiveWidthPx, chatBodyRowWidthPx]);
+
+  const cowriterExternalTreeManager = useMemo(() => {
+    if (!cowriterVisible) return null;
+    return new DocTreeManager({
+      getAuthHeaders,
+      getConversationId: () => String(conversationId || '').trim(),
+      baseUrl: '/api/flowdoc/tx',
+    });
+  }, [cowriterVisible, getAuthHeaders, conversationId]);
+
+  const openDocFromExternalTree = useCallback(
+    (docId) => {
+      const doc = typeof docId === 'string' ? docId.trim() : '';
+      if (!doc) return;
+      onActivateCowriterFromDoc(doc);
+    },
+    [onActivateCowriterFromDoc],
+  );
 
   useEffect(() => {
     if (!cowriterVisible) return;
@@ -3026,8 +3160,33 @@ export default function Chat({ routeConversationId }) {
             ref={chatBodyRef}
             className={`chat-body${
               cowriterVisible ? ' chat-body--cowriter' : ''
-            }`}
+            }${cowriterWideTreeActive ? ' chat-body--cowriter-wide-tree' : ''}`}
+            style={{
+              ...(cowriterWideTreeActive
+                ? { '--cowriter-external-tree-width': `${cowriterExternalTreeWidth}px` }
+                : {}),
+              '--cowriter-group-padding-left': `${cowriterGroupPaddingLeft}px`,
+            }}
           >
+            {cowriterVisible && cowriterWideTreeActive && cowriterExternalTreeManager ? (
+              <div className="cowriter-external-tree-wrap" aria-label="外置文档目录">
+                <CowriterFlowDocTreeSidebar
+                  open
+                  onClose={() => {}}
+                  treeManager={cowriterExternalTreeManager}
+                  activeDocId={cowriterActiveDocId}
+                  onOpenDocument={openDocFromExternalTree}
+                />
+                <div
+                  className="cowriter-external-tree-resize-handle"
+                  onMouseDown={onCowriterExternalTreeResizeStart}
+                  title="拖拽调整目录宽度"
+                  role="separator"
+                  aria-orientation="vertical"
+                  aria-valuenow={cowriterExternalTreeWidth}
+                />
+              </div>
+            ) : null}
             {cowriterVisible ? (
               <div
                 className={`cowriter-doc-pane-shell${
@@ -3060,6 +3219,7 @@ export default function Chat({ routeConversationId }) {
                   onChromeTextPresetChange={setCowriterChromeTextPreset}
                   tabTitleOverrides={cowriterDraftTabTitleByDocId}
                   localDraftMarkdownByDocId={cowriterDraftMarkdownByDocId}
+                  hideInlineTreeUI={cowriterWideTreeActive}
                 />
                 <div
                   className="cowriter-doc-pane-resize-handle"
