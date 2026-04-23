@@ -2872,7 +2872,6 @@ html[data-theme="dark"] .assistant-doc-block {
 
 .slash-skill-menu__item.is-active {
   background: color-mix(in srgb, var(--color-text) 9%, transparent);
-  box-shadow: inset 2px 0 0 var(--color-text);
 }
 
 .slash-skill-menu__slug {
