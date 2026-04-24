@@ -23,13 +23,16 @@ try:
     _MINIMAX_API_KEY = getattr(_config, "MINIMAX_API_KEY", os.getenv("MINIMAX_API_KEY", ""))
     _DASHSCOPE_API_KEY = getattr(_config, "DASHSCOPE_API_KEY", os.getenv("DASHSCOPE_API_KEY", ""))
     _BOUNDLESSAI_API_KEY = getattr(_config, "BOUNDLESSAI_API_KEY", os.getenv("BOUNDLESSAI_API_KEY", ""))
+    _AIPRIMETECH_API_KEY = getattr(_config, "AIPRIMETECH_API_KEY", os.getenv("AIPRIMETECH_API_KEY", ""))
 except ImportError:
     _LITELLM_OPENROUTER_API_KEY = os.getenv("LITELLM_OPENROUTER_API_KEY", "")
     _MINIMAX_API_KEY = os.getenv("MINIMAX_API_KEY", "")
     _DASHSCOPE_API_KEY = os.getenv("DASHSCOPE_API_KEY", "")
     _BOUNDLESSAI_API_KEY = os.getenv("BOUNDLESSAI_API_KEY", "")
+    _AIPRIMETECH_API_KEY = os.getenv("AIPRIMETECH_API_KEY", "")
 
 BOUNDLESSAI_API_BASE = "http://tokenapi.boundlessai.tech/v1"
+AIPRIMETECH_API_BASE = "https://aiprimetech.io"
 
 # 与主模型同供应商时的「小快」模型（title / sensitive / web_read 共用 minimax、qwen、boundless 三套）
 MINIMAX_AUXILIARY_MODEL = "minimax/MiniMax-M2.1-highspeed"
@@ -95,6 +98,8 @@ def get_litellm_api_key(model_id: str) -> str:
         return _DASHSCOPE_API_KEY or ""
     if mid.startswith("boundlessai/"):
         return _BOUNDLESSAI_API_KEY or ""
+    if mid.startswith("aiprimetech/"):
+        return _AIPRIMETECH_API_KEY or ""
     return _LITELLM_OPENROUTER_API_KEY or ""
 
 
@@ -111,6 +116,8 @@ def get_provider_from_model(model_id: str) -> str:
         return "qwen"
     if mid.startswith("boundlessai/"):
         return "boundlessai"
+    if mid.startswith("aiprimetech/"):
+        return "aiprimetech"
     if _is_flops_resource_model(mid):
         return "flops"
     return "other"
@@ -126,6 +133,12 @@ def get_litellm_model_and_kwargs(model_id: str) -> tuple[str, dict]:
         return (
             litellm_model,
             {"api_key": _BOUNDLESSAI_API_KEY or "", "api_base": BOUNDLESSAI_API_BASE},
+        )
+    if mid.startswith("aiprimetech/"):
+        litellm_model = "anthropic/" + mid[len("aiprimetech/") :]
+        return (
+            litellm_model,
+            {"api_key": _AIPRIMETECH_API_KEY or "", "api_base": AIPRIMETECH_API_BASE},
         )
     if _is_flops_resource_model(mid):
         rest = _flops_resource_ollama_name(mid)
