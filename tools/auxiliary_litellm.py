@@ -7,7 +7,7 @@
 - sensitive：本地命令安全审核
 - recall：memory_recall 工具从问句抽检索关键词（小快模型）；节选 vs 全文由工具 schema 说明（query 节选 / url 全文），勿在工具返回值里向终端用户塞说明文案
 
-新增类似需求时：在 MINIMAX/QWEN/BOUNDLESS 常量或 OpenRouter 分支中扩展即可，避免在 server / 各工具里复制分支。
+新增类似需求时：在 MINIMAX/QWEN/BOUNDLESS/DEEPSEEK 常量或 OpenRouter 分支中扩展即可，避免在 server / 各工具里复制分支。
 """
 from __future__ import annotations
 
@@ -24,20 +24,24 @@ try:
     _DASHSCOPE_API_KEY = getattr(_config, "DASHSCOPE_API_KEY", os.getenv("DASHSCOPE_API_KEY", ""))
     _BOUNDLESSAI_API_KEY = getattr(_config, "BOUNDLESSAI_API_KEY", os.getenv("BOUNDLESSAI_API_KEY", ""))
     _AIPRIMETECH_API_KEY = getattr(_config, "AIPRIMETECH_API_KEY", os.getenv("AIPRIMETECH_API_KEY", ""))
+    _DEEPSEEK_API_KEY = getattr(_config, "DEEPSEEK_API_KEY", os.getenv("DEEPSEEK_API_KEY", ""))
 except ImportError:
     _LITELLM_OPENROUTER_API_KEY = os.getenv("LITELLM_OPENROUTER_API_KEY", "")
     _MINIMAX_API_KEY = os.getenv("MINIMAX_API_KEY", "")
     _DASHSCOPE_API_KEY = os.getenv("DASHSCOPE_API_KEY", "")
     _BOUNDLESSAI_API_KEY = os.getenv("BOUNDLESSAI_API_KEY", "")
     _AIPRIMETECH_API_KEY = os.getenv("AIPRIMETECH_API_KEY", "")
+    _DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY", "")
 
 BOUNDLESSAI_API_BASE = "http://tokenapi.boundlessai.tech/v1"
 AIPRIMETECH_API_BASE = "https://aiprimetech.io"
 
-# 与主模型同供应商时的「小快」模型（title / sensitive / web_read 共用 minimax、qwen、boundless 三套）
+# 与主模型同供应商时的「小快」模型（title / sensitive / web_read 共用 minimax、qwen、boundless、deepseek 等）
 MINIMAX_AUXILIARY_MODEL = "minimax/MiniMax-M2.1-highspeed"
 QWEN_AUXILIARY_MODEL = "dashscope/qwen-turbo"
 BOUNDLESSAI_AUXILIARY_MODEL = "boundlessai/Qwen/Qwen2.5-7B-Instruct"
+# DeepSeek 官方：V4-Flash 适合低延迟辅助（与主模型同 key）
+DEEPSEEK_AUXILIARY_MODEL = "deepseek/deepseek-v4-flash"
 
 _SENSITIVE_REVIEW_MODEL = os.getenv("LITELLM_SAFETY_REVIEW_MODEL", "openrouter/qwen/qwen-plus")
 _TITLE_AGENT_MODEL = os.getenv("LITELLM_TITLE_AGENT_MODEL", _SENSITIVE_REVIEW_MODEL)
@@ -100,6 +104,8 @@ def get_litellm_api_key(model_id: str) -> str:
         return _BOUNDLESSAI_API_KEY or ""
     if mid.startswith("aiprimetech/"):
         return _AIPRIMETECH_API_KEY or ""
+    if mid.startswith("deepseek/"):
+        return _DEEPSEEK_API_KEY or ""
     return _LITELLM_OPENROUTER_API_KEY or ""
 
 
@@ -118,6 +124,8 @@ def get_provider_from_model(model_id: str) -> str:
         return "boundlessai"
     if mid.startswith("aiprimetech/"):
         return "aiprimetech"
+    if mid.startswith("deepseek/"):
+        return "deepseek"
     if _is_flops_resource_model(mid):
         return "flops"
     return "other"
@@ -165,6 +173,8 @@ def get_auxiliary_model_id(main_model_id: str, purpose: AuxiliaryPurpose) -> str
             return QWEN_AUXILIARY_MODEL
         if provider == "boundlessai":
             return BOUNDLESSAI_AUXILIARY_MODEL
+        if provider == "deepseek":
+            return DEEPSEEK_AUXILIARY_MODEL
         return _WEB_READ_OPENROUTER_MODEL
     if purpose == "recall":
         # 与 title 一致：轻量补全模型，用于从问句产出 JSON 关键词列表
@@ -174,6 +184,8 @@ def get_auxiliary_model_id(main_model_id: str, purpose: AuxiliaryPurpose) -> str
             return QWEN_AUXILIARY_MODEL
         if provider == "boundlessai":
             return BOUNDLESSAI_AUXILIARY_MODEL
+        if provider == "deepseek":
+            return DEEPSEEK_AUXILIARY_MODEL
         if provider == "openrouter":
             return _TITLE_AGENT_MODEL
         return _TITLE_AGENT_MODEL
@@ -183,6 +195,8 @@ def get_auxiliary_model_id(main_model_id: str, purpose: AuxiliaryPurpose) -> str
         return QWEN_AUXILIARY_MODEL
     if provider == "boundlessai":
         return BOUNDLESSAI_AUXILIARY_MODEL
+    if provider == "deepseek":
+        return DEEPSEEK_AUXILIARY_MODEL
     if provider == "openrouter":
         return _TITLE_AGENT_MODEL if purpose == "title" else _SENSITIVE_REVIEW_MODEL
     return _TITLE_AGENT_MODEL if purpose == "title" else _SENSITIVE_REVIEW_MODEL
@@ -210,6 +224,7 @@ __all__ = [
     "AuxiliaryTaskLitellmBundle",
     "BOUNDLESSAI_API_BASE",
     "BOUNDLESSAI_AUXILIARY_MODEL",
+    "DEEPSEEK_AUXILIARY_MODEL",
     "MINIMAX_AUXILIARY_MODEL",
     "QWEN_AUXILIARY_MODEL",
     "auxiliary_task_litellm_bundle",

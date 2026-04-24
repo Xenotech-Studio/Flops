@@ -99,6 +99,7 @@ from tools.resource_node_api import (
 )
 from tools.resource_node_manager import iter_chat_completion_sse_via_resource_node, resource_node_hub
 from tools.dashscope_context_cache import maybe_apply_dashscope_context_cache as _maybe_apply_dashscope_context_cache
+from tools.llm_reasoning_wire import extract_canonical_reasoning_text, wire_assistant_messages_for_model
 from tools.usage_metering import (
     ConversationUsageTracker,
     context_cache_effect_label,
@@ -1025,6 +1026,7 @@ ARTICLE_GEN_MINI_MODEL_BY_PROVIDER = {
     "minimax": "minimax/MiniMax-M2.5-highspeed",
     "qwen": "dashscope/qwen-turbo",
     "boundlessai": "boundlessai/Pro/MiniMaxAI/MiniMax-M2.5",
+    "deepseek": "deepseek/deepseek-v4-flash",
     # flops：与主模型相同（见 _get_article_gen_model_for_user）
 }
 
@@ -2786,6 +2788,7 @@ try:
     DASHSCOPE_API_KEY = getattr(_config, "DASHSCOPE_API_KEY", os.getenv("DASHSCOPE_API_KEY", ""))
     BOUNDLESSAI_API_KEY = getattr(_config, "BOUNDLESSAI_API_KEY", os.getenv("BOUNDLESSAI_API_KEY", ""))
     AIPRIMETECH_API_KEY = getattr(_config, "AIPRIMETECH_API_KEY", os.getenv("AIPRIMETECH_API_KEY", ""))
+    DEEPSEEK_API_KEY = getattr(_config, "DEEPSEEK_API_KEY", os.getenv("DEEPSEEK_API_KEY", ""))
 
     # LLM 调用落盘日志：只读 config.py，不读环境变量（debug 用）
     FLOPS_DEBUG_LLM_LOGS = bool(getattr(_config, "FLOPS_DEBUG_LLM_LOGS", False))
@@ -2801,6 +2804,7 @@ except ImportError:
     DASHSCOPE_API_KEY = os.getenv("DASHSCOPE_API_KEY", "")
     BOUNDLESSAI_API_KEY = os.getenv("BOUNDLESSAI_API_KEY", "")
     AIPRIMETECH_API_KEY = os.getenv("AIPRIMETECH_API_KEY", "")
+    DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY", "")
 
 # 可用模型列表直接在主文件维护（key=显示名称, value=模型ID）。
 # 扩展供应商模型名时优先查官方清单与 LiteLLM 前缀约定：
@@ -2810,6 +2814,8 @@ except ImportError:
 # - DashScope 调用说明（model 字段）：https://help.aliyun.com/zh/model-studio/qwen-api-via-dashscope
 # - OpenAI 兼容模式与 DashScope：https://help.aliyun.com/zh/model-studio/compatibility-of-openai-with-dashscope
 # - LiteLLM dashscope/ 前缀：https://docs.litellm.ai/docs/providers/dashscope
+# - DeepSeek 官方（deepseek/）：模型与计价 https://api-docs.deepseek.com/quick_start/pricing
+#   LiteLLM 前缀与模型 id：https://docs.litellm.ai/docs/providers/deepseek
 # - AI Prime Tech（aiprimetech/）：
 #   查当前网关可用模型：GET https://aiprimetech.io/v1/models ，请求头
 #   Authorization: Bearer <config 中 AIPRIMETECH_API_KEY> ，从返回 JSON 的 data[] 读取每条 id。
@@ -2857,6 +2863,11 @@ AVAILABLE_LITELLM_MODEL_MAP = {
     "Qwen Turbo 直连": "dashscope/qwen-turbo",
     "Qwen Max 直连": "dashscope/qwen-max",
     "Qwen3.5 27B 直连": "dashscope/qwen3.5-27b",
+    # --- DeepSeek 官方 API（需配置 DEEPSEEK_API_KEY；模型 id 以官网 GET /v1/models 或文档为准）---
+    "DeepSeek V4 Pro 直连": "deepseek/deepseek-v4-pro",
+    "DeepSeek V4 Flash 直连": "deepseek/deepseek-v4-flash",
+    "DeepSeek Chat 直连": "deepseek/deepseek-chat",
+    "DeepSeek Reasoner 直连": "deepseek/deepseek-reasoner",
     # --- BoundlessAI 政府公益（需配置 BOUNDLESSAI_API_KEY，见 docs/boundlessai-api.md）---
     "BoundlessAI MiniMax M2.5": "boundlessai/Pro/MiniMaxAI/MiniMax-M2.5",
     "BoundlessAI GLM-5": "boundlessai/Pro/zai-org/GLM-5",
@@ -2994,6 +3005,11 @@ MODEL_PRICE_REFERENCE = {
     # 未从控制台逐档抄表；曾按网传约 0.8/4.8 元每百万 Token、≈7 人民币/美元粗算。国际线路常见口径约 0.30/2.40 $/M，请以模型列表为准自行改数：
     # https://help.aliyun.com/zh/model-studio/getting-started/models
     "dashscope/qwen3.5-27b": {"input": 0.11, "output": 0.69},
+    # DeepSeek 官方（$/M，取文档 cache miss 与输出价作粗算参考；V4 含缓存阶价，以账单为准）
+    "deepseek/deepseek-v4-flash": {"input": 0.14, "output": 0.28},
+    "deepseek/deepseek-v4-pro": {"input": 1.74, "output": 3.48},
+    "deepseek/deepseek-chat": {"input": 0.14, "output": 0.28},
+    "deepseek/deepseek-reasoner": {"input": 0.14, "output": 0.28},
     # BoundlessAI 政府公益项目，所有模型免费
     "boundlessai/Pro/MiniMaxAI/MiniMax-M2.5": 0,
     "boundlessai/Pro/zai-org/GLM-5": 0,
@@ -3082,6 +3098,10 @@ DEFAULT_MODEL_ALLOWLIST_IDS = [
     "openrouter/qwen/qwen3-coder:free",
     "openrouter/google/gemma-3-27b-it:free",
     "openrouter/tencent/hy3-preview:free",
+    "deepseek/deepseek-v4-pro",
+    "deepseek/deepseek-v4-flash",
+    "deepseek/deepseek-chat",
+    "deepseek/deepseek-reasoner",
 ]
 
 # 服务端默认模型（用户未选择时、API 的 default_model 等），与默认 allowlist 首项一致
@@ -3180,6 +3200,8 @@ if MINIMAX_API_KEY:
     os.environ["MINIMAX_API_KEY"] = MINIMAX_API_KEY
 if DASHSCOPE_API_KEY:
     os.environ["DASHSCOPE_API_KEY"] = DASHSCOPE_API_KEY  # LiteLLM DashScope 直连 Qwen 使用
+if DEEPSEEK_API_KEY:
+    os.environ["DEEPSEEK_API_KEY"] = DEEPSEEK_API_KEY
 # 关闭 LiteLLM 的冗余日志：不打印 "Provider List" 链接、每次 completion 的 model/provider 等
 litellm.suppress_debug_info = True
 logging.getLogger("LiteLLM").setLevel(logging.WARNING)
@@ -3461,6 +3483,7 @@ _ALLOWLIST_PROVIDER_CATALOG_RAW = (
     ("openrouter", "OpenRouter"),
     ("minimax", "MiniMax"),
     ("dashscope", "DashScope（Qwen 直连）"),
+    ("deepseek", "DeepSeek 官方 API"),
     ("boundlessai", "BoundlessAI"),
     ("aiprimetech", "aiprime"),
     ("flops", "Flops Resource Node"),
@@ -3501,6 +3524,8 @@ def _get_allowlist_provider_key(model_id: str) -> str:
         return "minimax"
     if mid.startswith("dashscope/"):
         return "dashscope"
+    if mid.startswith("deepseek/"):
+        return "deepseek"
     if mid.startswith("boundlessai/"):
         return "boundlessai"
     if mid.startswith("aiprimetech/"):
@@ -7931,8 +7956,9 @@ async def _admin_vision_test_subject_litellm_with_llm_logs(
     格式对齐主对话：*_stream.json（请求）、*_stream_usage.json（用量 + 聚合后的正文/thinking/finish_reason）。
     save_llm_logs=False 时跳过上述文件写入。
     """
-    call_messages = _maybe_apply_dashscope_context_cache(messages, model_logical)
-    dashscope_explicit_attempted = call_messages is not messages
+    _cm_after_dash = _maybe_apply_dashscope_context_cache(messages, model_logical)
+    dashscope_explicit_attempted = _cm_after_dash is not messages
+    call_messages = wire_assistant_messages_for_model(model_logical, _cm_after_dash)
     _tools_req = tools if tools else []
     _omit_tools_for_vision = not bool(_tools_req)
 
@@ -12172,8 +12198,17 @@ async def chat_stream(
         async def generate_response():
             nonlocal conversation, messages
             assistant_message = ""
+            # DeepSeek 等「思考模式」：下一轮请求须原样带回 assistant 的 reasoning_content
+            reasoning_message_content = ""
             # 与前端手动停止文案一致：须写入 Redis，刷新后仍可见
             _CHAT_INTERRUPT_MARK = "[用户手动打断回复]"
+
+            def _assistant_with_reasoning(content: str) -> dict:
+                d: Dict[str, Any] = {"role": "assistant", "content": content or ""}
+                r = (reasoning_message_content or "").strip()
+                if r:
+                    d["reasoning_content"] = reasoning_message_content
+                return d
 
             def _persist_messages_after_interrupt() -> None:
                 try:
@@ -12189,12 +12224,12 @@ async def chat_stream(
             model_for_user = get_user_selected_model(user_id)
             usage_session = ConversationUsageTracker(MODEL_PRICE_REFERENCE)
             _usage_ctx_token = set_conversation_usage_tracker(usage_session)
-            # 仅 OpenRouter（等）走代理；MiniMax / DashScope / BoundlessAI / AIPrime Tech 直连，不注入 HTTP(S)_PROXY
+            # 仅 OpenRouter（等）走代理；MiniMax / DashScope / DeepSeek 官方 / BoundlessAI / AIPrime Tech 直连，不注入 HTTP(S)_PROXY
             _llm_proxy_saved = {}
             try:
                 _proxy_url = get_llm_proxy_url()
                 _mid_for_proxy = str(model_for_user or "").strip()
-                _llm_direct_prefixes = ("minimax/", "dashscope/", "boundlessai/", "aiprimetech/")
+                _llm_direct_prefixes = ("minimax/", "dashscope/", "deepseek/", "boundlessai/", "aiprimetech/")
                 _use_proxy = _proxy_url and not any(
                     _mid_for_proxy.startswith(p) for p in _llm_direct_prefixes
                 )
@@ -12209,7 +12244,7 @@ async def chat_stream(
                 _api_key = _get_litellm_api_key(model_for_user)
                 if not _api_key or not str(_api_key).strip():
                     logger.error(f"[{request_id}] {get_time_offset(request_start_time)} API Key 未设置（模型: {model_for_user}）")
-                    error_msg = "当前模型所需 API Key 未设置。请检查 config.py（OpenRouter / MINIMAX_API_KEY / DASHSCOPE_API_KEY / BOUNDLESSAI_API_KEY / AIPRIMETECH_API_KEY）并配置对应 Key。"
+                    error_msg = "当前模型所需 API Key 未设置。请检查 config.py（OpenRouter / MINIMAX_API_KEY / DASHSCOPE_API_KEY / DEEPSEEK_API_KEY / BOUNDLESSAI_API_KEY / AIPRIMETECH_API_KEY）并配置对应 Key。"
                     yield f"data: {json.dumps({'content': '', 'error': error_msg, 'done': True})}\n\n"
                     return
                 
@@ -12238,6 +12273,10 @@ async def chat_stream(
                     for _k in ("role", "content", "tool_calls", "tool_call_id", "name"):
                         if _k in m:
                             out[_k] = m[_k]
+                    if m.get("role") == "assistant":
+                        r = extract_canonical_reasoning_text(m)
+                        if r:
+                            out["reasoning_content"] = r
                     return out
 
                 def buildLLMMessagesWithReadPagesDisplayStripped(messages):
@@ -12471,10 +12510,11 @@ async def chat_stream(
                     system_msg = {"role": "system", "content": system_content}
                     llm_messages_for_model = buildLLMMessagesWithReadPagesDisplayStripped(llm_messages)
                     msgs_before_context_cache = [system_msg] + llm_messages_for_model
-                    call_messages = _maybe_apply_dashscope_context_cache(
+                    _cm_after_dash = _maybe_apply_dashscope_context_cache(
                         msgs_before_context_cache, model_for_user
                     )
-                    dashscope_explicit_cache_attempted = call_messages is not msgs_before_context_cache
+                    dashscope_explicit_cache_attempted = _cm_after_dash is not msgs_before_context_cache
+                    call_messages = wire_assistant_messages_for_model(model_for_user, _cm_after_dash)
 
                     _omit_tools_for_vision = _vision_multimodal_step0_should_omit_tools(step, call_messages)
                     _tools_for_request = [] if _omit_tools_for_vision else available_tools
@@ -12523,6 +12563,7 @@ async def chat_stream(
 
                     # 用于收集完整响应信息（须在 acompletion 之前初始化，供 CancelledError 收尾）
                     tool_message_content = ""
+                    reasoning_message_content = ""
                     tool_calls = None
                     final_choice = None
                     stream_finish_reason = None  # 流式最后一个 chunk 的 finish_reason，用于判断是否可跳过「检查工具」的非流式调用
@@ -12577,6 +12618,8 @@ async def chat_stream(
                                 "content": _te or "",
                                 "tool_calls": _tcd,
                             }
+                            if (reasoning_message_content or "").strip():
+                                _am["reasoning_content"] = reasoning_message_content
                             messages.append(_am)
                             llm_messages.append(_am)
                             for _tc in _tcd:
@@ -12593,8 +12636,9 @@ async def chat_stream(
                             _persist_messages_after_interrupt()
                         else:
                             _body = (_te + "\n\n" + _CHAT_INTERRUPT_MARK) if _te else _CHAT_INTERRUPT_MARK
-                            messages.append({"role": "assistant", "content": _body})
-                            llm_messages.append({"role": "assistant", "content": _body})
+                            _m_cancel = _assistant_with_reasoning(_body)
+                            messages.append(_m_cancel)
+                            llm_messages.append(_m_cancel)
                             _persist_messages_after_interrupt()
 
                     try:
@@ -12688,6 +12732,13 @@ async def chat_stream(
                                     yield data
                                     await asyncio.sleep(0)  # 让出控制权，确保立即发送
                                 
+                                if delta:
+                                    for _rattr in ("reasoning_content", "thinking", "reasoning"):
+                                        _rchunk = getattr(delta, _rattr, None)
+                                        if isinstance(_rchunk, str) and _rchunk:
+                                            reasoning_message_content += _rchunk
+                                            break
+                                
                                 # 流式累积 tool_calls（OpenAI/LiteLLM：delta.tool_calls 每项可有 index, id, type, function.name, function.arguments 分片）
                                 if delta and hasattr(delta, 'tool_calls') and delta.tool_calls:
                                     for tc in delta.tool_calls:
@@ -12737,6 +12788,17 @@ async def chat_stream(
                         except Exception as e:
                             logger.warning(f"[{request_id}] {get_time_offset(request_start_time)} 流式处理chunk时出错: {e}")
                             continue
+                    
+                    if final_choice and hasattr(final_choice, "message") and final_choice.message:
+                        _fmsg = final_choice.message
+                        _full_rc = getattr(_fmsg, "reasoning_content", None) or getattr(
+                            _fmsg, "thinking", None
+                        )
+                        if isinstance(_full_rc, str) and _full_rc.strip():
+                            if not (reasoning_message_content or "").strip() or len(_full_rc) > len(
+                                reasoning_message_content or ""
+                            ):
+                                reasoning_message_content = _full_rc
                     
                     _cache_stats = extract_context_cache_stats_from_usage(last_stream_usage_raw)
                     _cache_effect = context_cache_effect_label(
@@ -12821,6 +12883,8 @@ async def chat_stream(
                             "role": "assistant",
                             "content": tool_message_content if tool_message_content else None
                         }
+                        if (reasoning_message_content or "").strip():
+                            assistant_msg["reasoning_content"] = reasoning_message_content
                         
                         # 转换tool_calls为字典格式
                         tool_calls_dict = []
@@ -13380,7 +13444,7 @@ async def chat_stream(
                     else:
                         # 流式响应中没有工具调用，且非流式调用确认是普通文本响应；若有未闭合任务则继续循环，否则结束
                         assistant_message = tool_message_content
-                        assistant_msg = {"role": "assistant", "content": assistant_message or ""}
+                        assistant_msg = _assistant_with_reasoning(assistant_message or "")
                         messages.append(assistant_msg)
                         llm_messages.append(assistant_msg)
                         try:
@@ -13426,13 +13490,18 @@ async def chat_stream(
                     f"使用 canonical messages 作为最终消息列表，消息数量: {len(final_messages)}"
                 )
 
-                if assistant_message:
+                if assistant_message or (reasoning_message_content or "").strip():
                     if final_messages and final_messages[-1].get("role") == "assistant" and final_messages[-1].get("tool_calls"):
-                        final_messages.append({"role": "assistant", "content": assistant_message})
+                        final_messages.append(_assistant_with_reasoning(assistant_message or ""))
                     elif not final_messages or final_messages[-1].get("role") != "assistant" or final_messages[-1].get("tool_calls"):
-                        final_messages.append({"role": "assistant", "content": assistant_message})
+                        final_messages.append(_assistant_with_reasoning(assistant_message or ""))
                     elif final_messages[-1].get("role") == "assistant" and not final_messages[-1].get("tool_calls"):
                         final_messages[-1]["content"] = assistant_message
+                        r = (reasoning_message_content or "").strip()
+                        if r:
+                            final_messages[-1]["reasoning_content"] = reasoning_message_content
+                        elif "reasoning_content" in final_messages[-1]:
+                            del final_messages[-1]["reasoning_content"]
 
                 conversation["messages"] = final_messages
                 messages[:] = final_messages

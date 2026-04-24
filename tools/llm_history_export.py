@@ -9,6 +9,8 @@ from typing import Any, Dict, List, Optional, Union
 
 from terminal_output_normalize import normalize_tool_result_terminal_fields
 
+from tools.llm_reasoning_wire import extract_canonical_reasoning_text
+
 
 def strip_read_pages_display_only_for_llm(input_obj: Any) -> Any:
     """移除 read_page 等工具结果中的 page_preview_data_url，与 chat 内线上一致。"""
@@ -32,6 +34,10 @@ def _strip_to_llm_wire_message(m: dict) -> dict:
     for _k in ("role", "content", "tool_calls", "tool_call_id", "name"):
         if _k in m:
             out[_k] = m[_k]
+    if m.get("role") == "assistant":
+        r = extract_canonical_reasoning_text(m)
+        if r:
+            out["reasoning_content"] = r
     return out
 
 
