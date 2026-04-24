@@ -107,6 +107,12 @@ flops_open_tool_packages: ["/tools/flowdoc", "/tools/web_search"]
 - 执行端即「在 Flops 里可见的、你通过 `local_*` 能操作的那台**机器/环境**」；clone 到该端用户工作区即「到服务器/执行端上」的落地。需要 `local_*` 时：在第三步再 `open_tool_packages` 只打开 `/tools/on_executor/basic`（勿在第一、二步提前开）。多机时按运行时简报使用默认执行端或 `executor_id`。
 - 大文件/模型权重下载：**不自动执行**，只在 EXP/对话中写明命令与风险。
 
+**`local_exec_command` 与 conda 环境（工具参数，务必遵守）**：
+
+- **唯一例外**：在「**还没有** 那个环境」时，才用**不带** `conda_env` 的命令去 **创建** 它（如 `conda create -n <name> ...`、`conda env create -f environment.yml`）。这类命令作用在“当前能用的 conda/ shell”上，目标 env 可能尚不存在，**不要**在创建这一次误传 `conda_env=<要新建的名字>`。
+- **除上述创建步骤外的所有在目标环境里执行的命令**（包括：`pip install` / `pip install -e`、编译带 CUDA 的本地包、`python` / `pytest`、在仓库里跑官方脚本、为某次安装临时设的 `CUDA_HOME` / 架构等）——**一律**通过 `local_exec_command` 的结构化参数 **`conda_env="<已存在的环境名>"`**（或等价的 **`conda_prefix`（环境绝对路径）**、**`venv`（虚拟环境目录）**，三者**互斥**）指定环境，**不要**在 `command` 里手写 `conda run`、`conda activate`、`source activate` 等。由服务端/执行端把命令包进该环境，并对 Linux/macOS 下补齐与激活环境一致的库路径，避免引号、管道、多层 shell 的错层。
+- 在 EXP 里记命令时，可写清「**conda_env=foo** 下执行了……」，便于你或用户复现，并与真实工具调用一致。
+
 ### 3-A 搜索开源仓库
 
 调用 `search_engine`（`/tools/web_search`），分别查询：  
@@ -158,13 +164,25 @@ flops_open_tool_packages: ["/tools/flowdoc", "/tools/web_search"]
 
 `read_page_subagent` 读 `raw.githubusercontent.com/.../README.md` 或仓库内 `README`、`INSTALL` 等（可配合 `local_list_files` / `local_read_file` 看已 clone 树）。**简略**把环境要求、Quick start 写入「阶段二」，再 **整篇回写 EXP**（合并阶段一 + 新内容）。
 
+### 阶段三前置：涉及 CUDA / PyTorch 本地扩展时（3DGS、NeRF 系常见）
+
+在动手「真配环境」前，先扫一眼仓库：若存在 **须编译的本地 CUDA 扩展**（常见信号：`setup.py` 含 `CUDAExtension` / `torch.utils.cpp_extension`；`pyproject.toml` 以 `torch` 为 build 依赖；子目录有 `diff-gaussian-rasterization`、`simple-knn`、`pointops2`、`fused-ssim` 等，或含 `.cu` 源码），**不要**先走「最轻量」路径（如只装 `nvcc`、或直接用系统 `/usr/local/cuda-*` 对 PyTorch），也**不要**为通过编译去 **patch `torch/utils/cpp_extension.py` 里 CUDA 版本校验**——这几乎总是环境选型错误，应回到下述顺序。
+
+- **先对齐目标**：从 README 或 `requirements` 中确认要装的 **PyTorch 版本**及其 **`+cuXX`**（如 `+cu117` 表示与 CUDA 11.7 系绑定的预编译包）。
+- **在 conda 环境中安装与 `+cuXX` 一致的完整 `cuda-toolkit`**（含 `nvcc` 与头文件，例如 `nvidia/label` 中对应 minor 的 `cuda-toolkit` 包），使编译与运行时与 PyTorch 的 CUDA 一致；**不要**假设系统里装的 CUDA 大版本能替代。
+- **用 PyTorch 官方 wheel 源一次装齐** `torch` / `torchvision` / `torchaudio`（`--extra-index-url https://download.pytorch.org/whl/cuXX` 等，与上一步 minor 一致）。**不要**在已用 pip 装好 torch 后再 `conda install torchvision`，常见后果是 **conda 把 torch 降级** 导致扩展 ABI 与 `undefined symbol`；若必须混用，用 `pip show torch` 确认最终版本，并在怀疑 ABI 时 **强制重编译** 所有本地扩展。
+- **新 GPU + 老 CUDA 工具链**（如 4090 与 CUDA 11.7）：若 `nvcc` 不认 `sm_89`，可设 `TORCH_CUDA_ARCH_LIST=8.6` 或 `CUDA_ARCHITECTURES=86` 等做向前兼容；若某子项目 `setup.py` 会强制检测本机算力，须在**同一次** `pip install` 命令环境里带上上述环境变量执行。
+
+**常见系统包（与 conda 独立）**：`apt-get` 可补 `g++` / `build-essential`；若 `import cv2` 报 `libGL.so.1` 可装 `libgl1-mesa-glx`、`libglib2.0-0` 等（以发行版为准）。若出现「版本看起来对但 import 或链接仍失败」，优先查：`pip show torch` 是否被误降级；多扩展是否需**统一**重建。
+
+完成上述判读后，再进入下方「阶段三」按 README 执行安装与试跑，并把**实际采用**的命令与踩坑写进「经验与订正」。
+
 ### 阶段三：真配环境、试跑、经验写回
 
 按文档创建 **conda 环境**（或 README 要求的方式；`conda` 与 shell 不兼容时可用 `python -m venv` 等，**以能跑通为准**）。再尝试**最简的 infer/示例/官方 quick start 脚本**（能跑通一部分即可，不必做完全部论文实验）。**任何**报错、版本冲突、与 README 不符，都记入「经验与订正」。**整篇回写 EXP**。  
 **能做到这里即视为第三步「高完成度」**；阶段四仅预留标题与一句「后续可再续」即可。
 
-> **env profile（强烈推荐）**：创建 conda 环境之后，所有需要在该环境内运行的命令，调用 `local_exec_command` 时**直接传 `conda_env="<环境名>"`**（或 `conda_prefix="<绝对路径>"` / `venv="<venv 目录>"`，三者互斥），服务端会包装为 `conda run` 下发；在 Linux/macOS 上还会在执行命令前**补齐与 `conda activate` 等价的 `LD_LIBRARY_PATH`（含 torch 的 `lib`）**，避免 C++/CUDA 扩展在未先 `import torch` 时找不到 `libc10` 等。Windows 上仍为单层 `conda run`。**不要**在 `command` 里手写 `conda activate && ...`。示例：`local_exec_command(command="python -c 'import torch; print(torch.__version__)'", conda_env="torch2", cwd="repo")`。这样 pipe/引号处理更干净，也与尚未升级的执行端全兼容（服务端已剥离新字段）。
-> 仅在「创建环境」这一步本身（如 `conda create -n torch2 python=3.10`）才不传 `conda_env`；所有**后续**的 `pip install`、`python ...`、`pytest` 等全部带上 `conda_env`。
+> **与上文「`local_exec_command` 与 conda 环境」总规则一致**：环境建好后的每一步都传 `conda_env`（或 `conda_prefix` / `venv`），不要在 `command` 里手搓激活。Linux/macOS 下工具链会为该环境补 `LD_LIBRARY_PATH`（含常见 torch `lib`），减少扩展找不到 `libc10` 等。示例：`local_exec_command(command="python -c 'import torch; print(torch.__version__)'", conda_env="torch2", cwd="repo")`。
 
 ### 未覆盖第四阶段
 
@@ -179,5 +197,5 @@ flops_open_tool_packages: ["/tools/flowdoc", "/tools/web_search"]
 - `doc_paper_read` 的 `max_chars` 上限 200000；全文截断时优先读 Abstract、Introduction、Method、Conclusion。
 - **EXP 每次 `write_doc_content` 都发全篇**（合并上版与当前增量，避免只写增量导致丢段落）。
 - 需要本机/执行端代操时：第三步再打开 `/tools/on_executor/basic`；**在线**且应 clone/配环境时，须有**真实** `local_*` 与终端结果写回 EXP，勿只用计划代替。
-- **env profile**：在 conda 环境内跑命令优先用 `local_exec_command(..., conda_env="<name>")` 直接包装，勿在 `command` 里再手写 `conda activate && ...`（也支持 `conda_prefix` 绝对路径和 `venv` 目录，三者互斥）。
+- **执行端与 conda**：除「创建 conda 环境」那几条命令外，其余凡在已建好的环境里跑的一律用 `local_exec_command` 的 `conda_env` / `conda_prefix` / `venv`，勿在 `command` 里手写激活（同第三步总原则下「`local_exec_command` 与 conda 环境」）。
 - 执行端**不在线**时：初稿与后续里用 TODO 说清；阶段一/三不撒谎填路径。阶段**三能做完**已很强，不必为第四阶段内耗；第四阶段在 EXP 中占位即可。
