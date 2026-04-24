@@ -1687,12 +1687,14 @@ html[data-theme="dark"] .chat-messages .markdown-content pre code {
 }
 
 .chat-messages .markdown-copy-btn,
-.chat-messages .markdown-regenerate-btn {
+.chat-messages .markdown-regenerate-btn,
+.chat-messages .markdown-continue-agent-btn {
   color: #6a6a74;
 }
 
 .chat-messages .markdown-copy-btn:hover,
-.chat-messages .markdown-regenerate-btn:hover:not(:disabled) {
+.chat-messages .markdown-regenerate-btn:hover:not(:disabled),
+.chat-messages .markdown-continue-agent-btn:hover:not(:disabled) {
   color: #4a4a52;
 }
 

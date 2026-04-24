@@ -33,6 +33,8 @@ function areChatMessagesThreadPropsEqual(prev, next) {
     prev.contextCompressPlacement === next.contextCompressPlacement &&
     prev.toolCardViewMode === next.toolCardViewMode &&
     prev.requestRegenerate === next.requestRegenerate &&
+    prev.requestContinueAgent === next.requestContinueAgent &&
+    prev.streamingContinuesLastAssistant === next.streamingContinuesLastAssistant &&
     prev.setToolCardMode === next.setToolCardMode &&
     prev.onActivateCowriterFromDoc === next.onActivateCowriterFromDoc &&
     prev.onSafetyDecision === next.onSafetyDecision &&
@@ -56,6 +58,8 @@ function ChatMessagesThreadInner({
   editingUserAfterIndex,
   setEditingUserAfterIndex,
   requestRegenerate,
+  requestContinueAgent,
+  streamingContinuesLastAssistant,
   showTokenUsageInChat,
   usageCurrencyDisplay,
   modelConfigSnapshot,
@@ -68,6 +72,15 @@ function ChatMessagesThreadInner({
   onSafetyDecision,
   submittingSafetyReviewId,
 }) {
+  const canContinueAgentTail =
+    messages.length > 0 && messages[messages.length - 1]?.role === 'assistant';
+  /** 继续生成时：不另起底部气泡，流式区段接到最后一条助手内 */
+  const mergeStreamIntoLastAssistant =
+    Boolean(streamingContinuesLastAssistant) &&
+    streaming &&
+    !conversationFetchLoading &&
+    messages.length > 0 &&
+    messages[messages.length - 1]?.role === 'assistant';
   const renderBlock = (
     block,
     blockIdx,
@@ -89,6 +102,9 @@ function ChatMessagesThreadInner({
             showRegenerateButton={regenOpts?.showRegenerateButton ?? false}
             onRegenerate={regenOpts?.onRegenerate}
             regenerateDisabled={regenOpts?.disabled}
+            showContinueAgentButton={regenOpts?.showContinueAgentButton ?? false}
+            onContinueAgent={regenOpts?.onContinueAgent}
+            continueAgentDisabled={regenOpts?.continueAgentDisabled}
             usageHint={usageHint || undefined}
             usageHoverTitle={usageHoverTitle || undefined}
             compressHint={compressHint || undefined}
@@ -210,6 +226,8 @@ function ChatMessagesThreadInner({
               ccInside && Array.isArray(msg.blocks) && msg.blocks.length > 0
                 ? Math.min(ccPl.insertBeforeBlockIndex, msg.blocks.length)
                 : -1;
+            const pinContinueStream = mergeStreamIntoLastAssistant && isLastAssistantInThread;
+            const hideStreamToolbar = pinContinueStream;
 
             return (
               <Fragment key={`assistant-${idx}`}>
@@ -222,25 +240,36 @@ function ChatMessagesThreadInner({
                           {msg.blocks.map((block, blockIdx) => {
                             /* 复制/重新生成：每条已落库的助手气泡都应可用（与 Desktop/Mobile 一致）；
                              * 用量提示仍仅挂在最后一条助手消息上。 */
+                            const showContinueAgentHere =
+                              isLastAssistantInThread && canContinueAgentTail;
                             const regenOpts =
                               block.type === 'text' && blockIdx === lastTextBlockIdx
                                 ? {
                                     onRegenerate: onRegenerateForThis,
                                     disabled: regenDisabled,
-                                    showCopyButton: true,
-                                    showRegenerateButton: canRegenerate,
+                                    showCopyButton: !hideStreamToolbar,
+                                    showRegenerateButton: canRegenerate && !hideStreamToolbar,
+                                    showContinueAgentButton:
+                                      showContinueAgentHere && !hideStreamToolbar,
+                                    onContinueAgent:
+                                      showContinueAgentHere && typeof requestContinueAgent === 'function'
+                                        ? requestContinueAgent
+                                        : undefined,
+                                    continueAgentDisabled: regenDisabled,
                                   }
                                 : null;
                             const usageHintForBlock =
                               block.type === 'text' &&
                               blockIdx === lastTextBlockIdx &&
-                              isLastAssistantInThread
+                              isLastAssistantInThread &&
+                              !hideStreamToolbar
                                 ? segmentTiny || undefined
                                 : undefined;
                             const usageHoverForBlock =
                               block.type === 'text' &&
                               blockIdx === lastTextBlockIdx &&
-                              isLastAssistantInThread
+                              isLastAssistantInThread &&
+                              !hideStreamToolbar
                                 ? segmentUsageHoverBase || undefined
                                 : undefined;
                             return (
@@ -276,6 +305,7 @@ function ChatMessagesThreadInner({
                         {lastTextBlockIdx < 0 &&
                         canRegenerate &&
                         onRegenerateForThis &&
+                        !pinContinueStream &&
                         !(showTokenUsageInChat && isLastAssistantInThread && segmentTiny) ? (
                           <div className="markdown-content-toolbar markdown-content-toolbar-end">
                             <button
@@ -301,17 +331,57 @@ function ChatMessagesThreadInner({
                                 <path d="M3 3v5h5" />
                               </svg>
                             </button>
+                            {isLastAssistantInThread &&
+                            canContinueAgentTail &&
+                            typeof requestContinueAgent === 'function' ? (
+                              <button
+                                type="button"
+                                className="markdown-continue-agent-btn"
+                                onClick={requestContinueAgent}
+                                disabled={regenDisabled}
+                                title="继续生成"
+                                aria-label="继续生成"
+                              >
+                                <svg
+                                  width="16"
+                                  height="16"
+                                  viewBox="0 0 24 24"
+                                  fill="none"
+                                  stroke="currentColor"
+                                  strokeWidth="2"
+                                  strokeLinecap="round"
+                                  strokeLinejoin="round"
+                                  aria-hidden="true"
+                                >
+                                  <path d="M6 5l6 6 6-6" />
+                                  <path d="M6 13l6 6 6-6" />
+                                </svg>
+                              </button>
+                            ) : null}
                           </div>
                         ) : null}
-                        {showTokenUsageInChat && isLastAssistantInThread && segmentTiny && lastTextBlockIdx < 0 ? (
+                        {showTokenUsageInChat &&
+                        isLastAssistantInThread &&
+                        segmentTiny &&
+                        lastTextBlockIdx < 0 &&
+                        !pinContinueStream ? (
                           <div className="assistant-text-block assistant-usage-toolbar-only">
                             <MarkdownContent
                               text=""
-                              showRegenerateButton={canRegenerate}
+                              showRegenerateButton={canRegenerate && !hideStreamToolbar}
                               onRegenerate={onRegenerateForThis}
                               regenerateDisabled={regenDisabled}
-                              usageHint={segmentTiny || undefined}
-                              usageHoverTitle={segmentUsageHoverBase || undefined}
+                              showContinueAgentButton={
+                                !!canContinueAgentTail && !hideStreamToolbar
+                              }
+                              onContinueAgent={canContinueAgentTail ? requestContinueAgent : undefined}
+                              continueAgentDisabled={regenDisabled}
+                              usageHint={
+                                !hideStreamToolbar ? segmentTiny || undefined : undefined
+                              }
+                              usageHoverTitle={
+                                !hideStreamToolbar ? segmentUsageHoverBase || undefined : undefined
+                              }
                             />
                           </div>
                         ) : null}
@@ -327,18 +397,67 @@ function ChatMessagesThreadInner({
                         <div className="assistant-text-block">
                           <MarkdownContent
                             text={msg.content || ''}
-                            showCopyButton
-                            showRegenerateButton={canRegenerate}
+                            showCopyButton={!hideStreamToolbar}
+                            showRegenerateButton={canRegenerate && !hideStreamToolbar}
                             onRegenerate={onRegenerateForThis}
                             regenerateDisabled={regenDisabled}
-                            usageHint={isLastAssistantInThread ? segmentTiny || undefined : undefined}
+                            showContinueAgentButton={
+                              isLastAssistantInThread && canContinueAgentTail && !hideStreamToolbar
+                            }
+                            onContinueAgent={
+                              isLastAssistantInThread && canContinueAgentTail
+                                ? requestContinueAgent
+                                : undefined
+                            }
+                            continueAgentDisabled={regenDisabled}
+                            usageHint={
+                              isLastAssistantInThread && !hideStreamToolbar
+                                ? segmentTiny || undefined
+                                : undefined
+                            }
                             usageHoverTitle={
-                              isLastAssistantInThread ? segmentUsageHoverBase || undefined : undefined
+                              isLastAssistantInThread && !hideStreamToolbar
+                                ? segmentUsageHoverBase || undefined
+                                : undefined
                             }
                           />
                         </div>
                       </>
                     )}
+                    {pinContinueStream ? (
+                      <div className="assistant-continue-stream" aria-live="polite">
+                        {streamBlocks.length > 0 ? (
+                          <div className="tool-cards-wrap">
+                            {streamBlocks.map((block, blockIdx) =>
+                              renderBlock(
+                                block,
+                                blockIdx,
+                                'stream-cont',
+                                null,
+                                undefined,
+                                undefined,
+                                null,
+                                null,
+                                null,
+                                onActivateCowriterFromDoc,
+                              ),
+                            )}
+                          </div>
+                        ) : (
+                          <div className="assistant-text-block assistant-continue-hint">
+                            <MarkdownContent
+                              text={
+                                currentAssistantBlocks
+                                  .filter((b) => b.type === 'text')
+                                  .map((b) => b.content)
+                                  .join('')
+                                  .trim() || (streamingFromResume ? 'Resuming…' : 'Thinking…')
+                              }
+                            />
+                          </div>
+                        )}
+                      </div>
+                    ) : null}
                   </div>
                 </div>
               </Fragment>
@@ -382,7 +501,7 @@ function ChatMessagesThreadInner({
             </div>
           );
         })()}
-      {!conversationFetchLoading && streaming
+      {!conversationFetchLoading && streaming && !mergeStreamIntoLastAssistant
         ? (() => {
             return (
               <div className="assistant-bubble-wrap">
