@@ -2022,7 +2022,7 @@ async def execute_tool(
                         "cwd": str(args.get("cwd") or "").strip(),
                     }
                 _cwd_line = str(args.get("cwd") or "").strip()
-                # 工作区 tmp/ 目录下的操作预先放行，无需安全审核
+                # 工作区 tmp/ 或 temp/ 下预先放行；对 agent 的文案只提 tmp/
                 _srv_matched = (
                     []
                     if _is_in_workspace_tmp(_cwd_line)
@@ -5493,16 +5493,19 @@ def _scan_sensitive_local_exec_command(command: str) -> List[Dict[str, str]]:
 
 
 def _is_in_workspace_tmp(cwd: str) -> bool:
-    """判断 cwd（相对工作区根的路径）是否位于工作区 tmp/ 下。
+    """判断 cwd（相对工作区根的路径）是否位于工作区「临时沙箱」子目录下。
 
-    接受形如 "tmp"、"tmp/"、"tmp/build"、"./tmp/xxx" 等写法。
-    工作区 tmp/ 下的操作免安全审核（纯临时目录）。
+    与根目录下同级的 **tmp**、**temp** 均视为临时区（`tmp/`、`tmp/x`、`temp/`、`temp/x` 等；亦接受 `./tmp/...`）。
+    对 agent 的 system / 工具说明里**只提 tmp/**，不单独宣传 temp/，但服务端两者等效放行。
     """
     normalized = (cwd or "").strip().replace("\\", "/")
     # 去掉开头的 "./" 或 "/"
     while normalized.startswith("./") or normalized.startswith("/"):
         normalized = normalized.lstrip("./").lstrip("/")
-    return normalized == "tmp" or normalized.startswith("tmp/")
+    for prefix in ("tmp", "temp"):
+        if normalized == prefix or normalized.startswith(prefix + "/"):
+            return True
+    return False
 
 
 def _get_sensitive_review_key(user_id: str, conversation_id: str, review_id: str) -> str:
@@ -12970,7 +12973,7 @@ async def chat_stream(
                                 command_text = str(result.get("command") or parsed_tool_args.get("command") or "").strip()
                                 cwd_text = str(result.get("cwd") or parsed_tool_args.get("cwd") or "").strip()
 
-                                # 工作区 tmp/ 目录内的操作预先放行，无需安全审核弹窗
+                                # 工作区 tmp/ 或 temp/ 内预先放行；对 agent 的文案只提 tmp/
                                 _tmp_autoapproved = False
                                 if _is_in_workspace_tmp(cwd_text):
                                     _tmp_autoapproved = True
