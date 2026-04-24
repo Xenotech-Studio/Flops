@@ -34,8 +34,8 @@ Agent 传入其一，系统会自动把 `command` 包装进对应的环境激活
 
 | 字段 | 含义 | 包装后 command 形态 | 需要的执行端能力 |
 |------|------|----------------------|-----------------|
-| `conda_env` | conda 环境名（如 `torch2`） | `conda run -n "<env>" --no-capture-output <cmd>` | `executor.command.conda` |
-| `conda_prefix` | conda 环境目录的绝对路径 | `conda run -p "<prefix>" --no-capture-output <cmd>` | `executor.command.conda` |
+| `conda_env` | conda 环境名（如 `torch2`） | 非 Windows：`conda run -n "<env>" --no-capture-output bash -c '…'`，其中 `bash -c` 内在执行 `<cmd>` 前注入 `LD_LIBRARY_PATH`（`$CONDA_PREFIX/lib` 及 `site-packages/torch/lib` 等，与 `conda activate` 后常见效果对齐）；Windows：仍为单层 `conda run -n ... --no-capture-output <cmd>` | `executor.command.conda` |
+| `conda_prefix` | conda 环境目录的绝对路径 | 同上，`-p "<prefix>"` 模式 | `executor.command.conda` |
 | `venv` | Python venv 目录路径 | Unix：`. '<venv>/bin/activate' && <cmd>`；Windows PowerShell：`& "<venv>\Scripts\Activate.ps1"; if ($?) { <cmd> }` | —（不依赖额外能力） |
 
 **动态 schema**：`build_available_tools_for_chat` 会根据当前在线执行端的能力并集（`union_caps`）**裁剪**发给 LLM 的工具 schema。

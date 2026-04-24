@@ -163,7 +163,7 @@ flops_open_tool_packages: ["/tools/flowdoc", "/tools/web_search"]
 按文档创建 **conda 环境**（或 README 要求的方式；`conda` 与 shell 不兼容时可用 `python -m venv` 等，**以能跑通为准**）。再尝试**最简的 infer/示例/官方 quick start 脚本**（能跑通一部分即可，不必做完全部论文实验）。**任何**报错、版本冲突、与 README 不符，都记入「经验与订正」。**整篇回写 EXP**。  
 **能做到这里即视为第三步「高完成度」**；阶段四仅预留标题与一句「后续可再续」即可。
 
-> **env profile（强烈推荐）**：创建 conda 环境之后，所有需要在该环境内运行的命令，调用 `local_exec_command` 时**直接传 `conda_env="<环境名>"`**（或 `conda_prefix="<绝对路径>"` / `venv="<venv 目录>"`，三者互斥），服务端会自动把命令包装为 `conda run -n <env> --no-capture-output ...` 再下发执行端，**无需**再在 `command` 里手写 `conda activate && ...`。示例：`local_exec_command(command="python -c 'import torch; print(torch.__version__)'", conda_env="torch2", cwd="repo")`。这样 pipe/引号处理更干净，也与尚未升级的执行端全兼容（服务端已剥离新字段）。
+> **env profile（强烈推荐）**：创建 conda 环境之后，所有需要在该环境内运行的命令，调用 `local_exec_command` 时**直接传 `conda_env="<环境名>"`**（或 `conda_prefix="<绝对路径>"` / `venv="<venv 目录>"`，三者互斥），服务端会包装为 `conda run` 下发；在 Linux/macOS 上还会在执行命令前**补齐与 `conda activate` 等价的 `LD_LIBRARY_PATH`（含 torch 的 `lib`）**，避免 C++/CUDA 扩展在未先 `import torch` 时找不到 `libc10` 等。Windows 上仍为单层 `conda run`。**不要**在 `command` 里手写 `conda activate && ...`。示例：`local_exec_command(command="python -c 'import torch; print(torch.__version__)'", conda_env="torch2", cwd="repo")`。这样 pipe/引号处理更干净，也与尚未升级的执行端全兼容（服务端已剥离新字段）。
 > 仅在「创建环境」这一步本身（如 `conda create -n torch2 python=3.10`）才不传 `conda_env`；所有**后续**的 `pip install`、`python ...`、`pytest` 等全部带上 `conda_env`。
 
 ### 未覆盖第四阶段
