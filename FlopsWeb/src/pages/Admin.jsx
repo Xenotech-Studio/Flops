@@ -1,6 +1,6 @@
-import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
+import { useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
-import { Check, X, Trash2, Download, FileText, Copy, Image, ScanText } from 'lucide-react';
+import { Check, X, Trash2, Download, FileText, Copy, Image, ScanText, ChevronDown } from 'lucide-react';
 import { useAuthContext, EditProfileModal } from '../userSystem/app/index.js';
 import AccountMenu from '../components/AccountMenu';
 import { ADMIN_USER_IDS } from '../constants.js';
@@ -42,6 +42,40 @@ function buildRnCliDownloadCurlCommand(apiBase, filename) {
   const enc = encodeURIComponent(fn);
   const safeName = fn.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
   return `curl -fSL '${b}/api/resource-node-cli/download/${enc}' -o "${safeName}"`;
+}
+
+/** 消息列表摘要：content 可能是 string、多段数组或单段 { type, text }（与 UserMessageContent 一致） */
+function adminMessageContentToPlainString(content) {
+  if (content == null) return '';
+  if (typeof content === 'string') return content;
+  if (typeof content === 'number' || typeof content === 'boolean') return String(content);
+  if (Array.isArray(content)) {
+    const parts = [];
+    for (const p of content) {
+      if (p && typeof p === 'object' && p.type === 'text' && typeof p.text === 'string') {
+        parts.push(p.text);
+      } else if (p && typeof p === 'object' && p.type === 'image_url') {
+        parts.push('[图片]');
+      } else if (p && typeof p === 'object' && p.type === 'flops_attachment') {
+        parts.push(`[附件:${(p.filename && String(p.filename)) || 'file'}]`);
+      } else {
+        try {
+          parts.push(typeof p === 'string' ? p : JSON.stringify(p));
+        } catch {
+          parts.push(String(p));
+        }
+      }
+    }
+    return parts.join(' ').trim();
+  }
+  if (typeof content === 'object' && content.type === 'text' && typeof content.text === 'string') {
+    return content.text;
+  }
+  try {
+    return JSON.stringify(content);
+  } catch {
+    return String(content);
+  }
 }
 
 /** 能力图标：深色=后端记录具备；浅色=未具备或未测（同列内左读图、右图中认读） */
@@ -480,10 +514,116 @@ function AdminReleaseChangelogModalBody({ kind, meta }) {
   );
 }
 
+const DEFAULT_ADMIN_FILTERS = {
+  users: { column: '', value: '' },
+  conversations: { column: '', value: '' },
+  messages: { column: '', value: '' },
+  desktop: { column: '', value: '' },
+  android: { column: '', value: '' },
+  cli: { column: '', value: '' },
+  rnDesktop: { column: '', value: '' },
+  rnCli: { column: '', value: '' },
+  contextCompress: { column: '', value: '' },
+  resourceNodes: { column: '', value: '' },
+  clawhubHot: { column: '', value: '' },
+  visionTest: { column: '', value: '' },
+};
+
+/** 首屏与带 query 直链时，tab/筛选与 URL 一致，避免后一个 useEffect 仍用 initial activeTab=users 误载全量 */
+function getInitialAdminStateFromUrl() {
+  if (typeof window === 'undefined') {
+    return { activeTab: 'users', filters: { ...DEFAULT_ADMIN_FILTERS }, filterExpanded: false };
+  }
+  const p = new URLSearchParams(window.location.search);
+  const tab = p.get('tab') || 'users';
+  const fc = p.get('filter_column') || '';
+  const fv = p.get('filter_value') || '';
+  return {
+    activeTab: tab,
+    filters: { ...DEFAULT_ADMIN_FILTERS, [tab]: { column: fc, value: fv } },
+    filterExpanded: !!(fc || fv),
+  };
+}
+
+/** 对话历史 JSON：主按钮为无压缩全量；右侧下拉可选「与发 LLM 一致（含摘要）」 */
+function AdminLlmHistorySplitDownload({ onDownload, disabled, variant = 'toolbar' }) {
+  const [menuOpen, setMenuOpen] = useState(false);
+  const wrapRef = useRef(null);
+  useEffect(() => {
+    if (!menuOpen) return;
+    const close = (e) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target)) setMenuOpen(false);
+    };
+    document.addEventListener('mousedown', close);
+    return () => document.removeEventListener('mousedown', close);
+  }, [menuOpen]);
+  const mod = variant === 'table' ? ' admin-llm-history-dl--table' : ' admin-llm-history-dl--toolbar';
+  return (
+    <div className={`admin-llm-history-dl${mod}`} ref={wrapRef}>
+      <button
+        type="button"
+        className="admin-llm-history-dl__main"
+        disabled={disabled}
+        onClick={() => onDownload('expanded')}
+        title="全量展开（无上下文压缩）"
+      >
+        <Download size={16} aria-hidden />
+        <span>{disabled ? '导出中…' : '下载'}</span>
+      </button>
+      <button
+        type="button"
+        className="admin-llm-history-dl__caret"
+        disabled={disabled}
+        onClick={() => setMenuOpen((o) => !o)}
+        aria-expanded={menuOpen}
+        aria-haspopup="menu"
+        title="其他导出格式"
+      >
+        <ChevronDown size={16} aria-hidden />
+      </button>
+      {menuOpen && (
+        <ul className="admin-llm-history-dl__menu" role="menu">
+          <li role="none">
+            <button
+              type="button"
+              className="admin-llm-history-dl__menu-item"
+              role="menuitem"
+              onClick={() => {
+                onDownload('expanded');
+                setMenuOpen(false);
+              }}
+            >
+              全量展开（无上下文压缩）
+            </button>
+          </li>
+          <li role="none">
+            <button
+              type="button"
+              className="admin-llm-history-dl__menu-item"
+              role="menuitem"
+              onClick={() => {
+                onDownload('llm_projection');
+                setMenuOpen(false);
+              }}
+            >
+              与发 LLM 一致（含摘要投影）
+            </button>
+          </li>
+        </ul>
+      )}
+    </div>
+  );
+}
+
 function Admin() {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const { user, token, getAuthHeaders, logout, checkAuth } = useAuthContext();
+  const initialFromUrlRef = useRef();
+  if (initialFromUrlRef.current === undefined) {
+    initialFromUrlRef.current = getInitialAdminStateFromUrl();
+  }
+  const urlInit = initialFromUrlRef.current;
   const [users, setUsers] = useState([]);
   const [conversations, setConversations] = useState([]);
   const [messages, setMessages] = useState([]);
@@ -515,7 +655,7 @@ function Admin() {
   /** 弹窗查看构建说明：{ kind, title, meta } */
   const [releaseChangelogModal, setReleaseChangelogModal] = useState(null);
   const [loading, setLoading] = useState(true);
-  const [activeTab, setActiveTab] = useState('users'); // 'users', 'conversations', 'messages', 'contextCompress', 'resourceNodes', 'clawhubHot', 'desktop', 'android', 'cli', 'rnDesktop', 'rnCli'
+  const [activeTab, setActiveTab] = useState(() => urlInit.activeTab);
   const [resourceNodes, setResourceNodes] = useState([]);
   const [resourceNodesError, setResourceNodesError] = useState('');
   const [resourceNodeTestLoading, setResourceNodeTestLoading] = useState(false);
@@ -571,22 +711,9 @@ function Admin() {
   const [profileEditUser, setProfileEditUser] = useState(null);
 
   // 筛选状态：{ 'users': { column: 'id', value: '' }, ... }
-  const [filters, setFilters] = useState({
-    users: { column: '', value: '' },
-    conversations: { column: '', value: '' },
-    messages: { column: '', value: '' },
-    desktop: { column: '', value: '' },
-    android: { column: '', value: '' },
-    cli: { column: '', value: '' },
-    rnDesktop: { column: '', value: '' },
-    rnCli: { column: '', value: '' },
-    contextCompress: { column: '', value: '' },
-    resourceNodes: { column: '', value: '' },
-    clawhubHot: { column: '', value: '' },
-    visionTest: { column: '', value: '' },
-  });
+  const [filters, setFilters] = useState(() => urlInit.filters);
   // 筛选器展开状态
-  const [filterExpanded, setFilterExpanded] = useState(false);
+  const [filterExpanded, setFilterExpanded] = useState(() => urlInit.filterExpanded);
   
   // 多选状态：{ 'users': Set, 'conversations': Set, 'messages': Set }
   const [selectedItems, setSelectedItems] = useState({
@@ -1062,24 +1189,20 @@ function Admin() {
     return Object.values(map).sort((a, b) => (b.latestAt || b.version).localeCompare(a.latestAt || a.version));
   }, [rnDesktopReleases]);
 
-  // 从URL参数初始化
-  useEffect(() => {
+  // 浏览器地址栏/前进返回与 state 一致；用 layout 阶段同步，使后续 useEffect(数据加载) 已读到与 URL 一致的 tab/筛选
+  useLayoutEffect(() => {
     const tab = searchParams.get('tab') || 'users';
-    setActiveTab(tab);
-    
-    const filterColumn = searchParams.get('filter_column') || '';
-    const filterValue = searchParams.get('filter_value') || '';
-    
-    if (filterColumn || filterValue) {
-      setFilters((prev) => ({
-        ...prev,
-        [tab]: { column: filterColumn, value: filterValue },
-      }));
-      setFilterExpanded(true);
-    } else {
-      setFilterExpanded(false);
-    }
-  }, []); // 只在组件挂载时执行一次
+    const fc = searchParams.get('filter_column') || '';
+    const fv = searchParams.get('filter_value') || '';
+    setActiveTab((prev) => (prev === tab ? prev : tab));
+    setFilters((prev) => {
+      const cur = prev[tab];
+      if (cur && cur.column === fc && cur.value === fv) return prev;
+      return { ...prev, [tab]: { column: fc, value: fv } };
+    });
+    const nextExp = !!(fc || fv);
+    setFilterExpanded((e) => (e === nextExp ? e : nextExp));
+  }, [searchParams]);
 
   // 更新URL参数（保留分页等其它 query）
   const updateSearchParams = useCallback((tab, filterColumn, filterValue) => {
@@ -1847,75 +1970,21 @@ function Admin() {
   }, [filters.users, getAuthHeaders]);
 
   useEffect(() => {
-    // 检查用户是否是管理员
     if (!user || !ADMIN_USER_IDS.includes(user.id)) {
       navigate('/');
       return;
     }
-
-    // 从URL参数获取筛选条件
-    const tab = searchParams.get('tab') || 'users';
-    const filterColumn = searchParams.get('filter_column') || '';
-    const filterValue = searchParams.get('filter_value') || '';
-
-    if (tab === 'desktop') {
-      setLoading(false);
-      loadDesktopReleases();
-    } else if (tab === 'android') {
-      setLoading(false);
-      loadAndroidReleases();
-    } else if (tab === 'cli') {
-      setLoading(false);
-      loadCliReleases();
-    } else if (tab === 'rnDesktop') {
-      setLoading(false);
-      loadRnDesktopReleases();
-    } else if (tab === 'rnCli') {
-      setLoading(false);
-      loadRnCliReleases();
-    } else if (tab === 'resourceNodes') {
-      loadResourceNodes();
-    } else if (tab === 'clawhubHot') {
-      setLoading(false);
-      loadClawhubHotCache();
-      loadClawhubDetailCache();
-    } else if (tab === 'contextCompress') {
-      loadContextCompress(filterColumn, filterValue);
-    } else if (tab === 'visionTest') {
-      setLoading(false);
-    } else {
-      loadData(tab, filterColumn, filterValue);
-    }
-
-    // 清理函数：组件卸载时移除事件监听器
+    // 各 tab 数据加载与 URL 更新统一由下方「当筛选条件或 tab 变化」的 effect 处理，避免与 searchParams 同 mount 时双请求一错一对
     return () => {
       document.removeEventListener('mousemove', handleResizeMove);
       document.removeEventListener('mouseup', handleResizeEnd);
       document.body.style.cursor = '';
       document.body.style.userSelect = '';
-      // 清理保存定时器
       if (saveTimeoutRef.current) {
         clearTimeout(saveTimeoutRef.current);
       }
     };
-  }, [
-    user,
-    navigate,
-    getAuthHeaders,
-    handleResizeMove,
-    handleResizeEnd,
-    loadData,
-    searchParams,
-    loadDesktopReleases,
-    loadAndroidReleases,
-    loadCliReleases,
-    loadRnDesktopReleases,
-    loadRnCliReleases,
-    loadResourceNodes,
-    loadClawhubHotCache,
-    loadClawhubDetailCache,
-    loadContextCompress,
-  ]);
+  }, [user, navigate, handleResizeMove, handleResizeEnd]);
 
   // 当筛选条件或tab变化时重新加载数据
   useEffect(() => {
@@ -1984,6 +2053,47 @@ function Admin() {
     setModalContent(JSON.stringify(data, null, 2));
     setModalOpen(true);
   };
+
+  const [llmHistoryExportLoading, setLlmHistoryExportLoading] = useState(false);
+
+  /** export_mode: expanded=无摘要全量；llm_projection=与在线 chat 相同（含上下文压缩投影） */
+  const downloadConversationLlmHistoryJson = useCallback(
+    async (conversationId, exportMode = 'expanded') => {
+      const cid = String(conversationId || '').trim();
+      if (!cid) return;
+      const mode = exportMode === 'llm_projection' ? 'llm_projection' : 'expanded';
+      setLlmHistoryExportLoading(true);
+      try {
+        const qs = new URLSearchParams({ conversation_id: cid, export_mode: mode });
+        const res = await fetch(`${API_BASE}/admin/conversation-llm-history-export?${qs.toString()}`, {
+          headers: getAuthHeaders(),
+        });
+        if (!res.ok) {
+          const t = await res.text();
+          throw new Error(t || `HTTP ${res.status}`);
+        }
+        const data = await res.json();
+        const text = JSON.stringify(data, null, 2);
+        const blob = new Blob([text], { type: 'application/json;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        const fileTag = mode === 'llm_projection' ? 'as-llm' : 'expanded';
+        a.download = `conversation-${cid}-llm-history-${fileTag}.json`;
+        a.rel = 'noopener';
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        URL.revokeObjectURL(url);
+      } catch (e) {
+        console.error(e);
+        alert(e?.message || String(e));
+      } finally {
+        setLlmHistoryExportLoading(false);
+      }
+    },
+    [getAuthHeaders],
+  );
 
   const handleCloseModal = () => {
     setModalOpen(false);
@@ -2278,6 +2388,7 @@ function Admin() {
     { key: 'updated_at', label: '更新时间' },
     { key: 'source', label: '源码' },
     { key: 'view', label: '查看内容' },
+    { key: 'llmExport', label: 'LLM历史' },
   ];
 
   // 消息列表列配置
@@ -2521,6 +2632,17 @@ function Admin() {
                 创建用户
               </button>
             )}
+            {activeTab === 'messages' &&
+              filters.messages.column === 'conversation_id' &&
+              String(filters.messages.value || '').trim() !== '' && (
+                <AdminLlmHistorySplitDownload
+                  variant="toolbar"
+                  disabled={llmHistoryExportLoading}
+                  onDownload={(exportMode) =>
+                    downloadConversationLlmHistoryJson(String(filters.messages.value).trim(), exportMode)
+                  }
+                />
+              )}
           </div>
           {((activeTab === 'desktop' ||
             activeTab === 'android' ||
@@ -3498,6 +3620,13 @@ function Admin() {
                                   查看内容
                                 </button>
                               )}
+                              {col.key === 'llmExport' && (
+                                <AdminLlmHistorySplitDownload
+                                  variant="table"
+                                  disabled={llmHistoryExportLoading}
+                                  onDownload={(exportMode) => downloadConversationLlmHistoryJson(conv.id, exportMode)}
+                                />
+                              )}
                             </div>
                           ))}
                         </div>
@@ -4164,7 +4293,9 @@ function Admin() {
                         </div>
                       </div>
                     ) : (
-                      messages.map((msg) => (
+                      messages.map((msg) => {
+                        const contentPlain = adminMessageContentToPlainString(msg.content);
+                        return (
                         <div key={msg.id} className="flex-table-row">
                           {messageColumns.map((col, index) => (
                             <div
@@ -4185,9 +4316,15 @@ function Admin() {
                               {col.key === 'index' && msg.index}
                               {col.key === 'role' && msg.role}
                               {col.key === 'content' && (
-                                <span title={msg.content}>
-                                  {msg.content ? (msg.content.length > 50 ? msg.content.substring(0, 50) + '...' : msg.content) : '-'}
-                                </span>
+                                contentPlain ? (
+                                  <span title={contentPlain}>
+                                    {contentPlain.length > 50
+                                      ? `${contentPlain.substring(0, 50)}...`
+                                      : contentPlain}
+                                  </span>
+                                ) : (
+                                  <span>-</span>
+                                )
                               )}
                               {col.key === 'source' && (
                                 <button
@@ -4201,7 +4338,8 @@ function Admin() {
                             </div>
                           ))}
                         </div>
-                      ))
+                        );
+                      })
                     )}
                   </div>
                 </div>

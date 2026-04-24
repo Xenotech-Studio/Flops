@@ -1020,6 +1020,99 @@ body:has(.resizer:active) {
   cursor: not-allowed;
 }
 
+/* 管理端：对话历史 JSON 分割按钮（主下载 + 右侧下拉选格式） */
+.admin-llm-history-dl {
+  position: relative;
+  display: inline-flex;
+  align-items: stretch;
+  border: 1px solid #2d6a9f;
+  border-radius: 4px;
+  overflow: visible;
+  background: #1a6cb3;
+  color: #fff;
+  font-size: 0.9rem;
+  vertical-align: middle;
+}
+.admin-llm-history-dl--toolbar {
+  min-height: 2rem;
+}
+.admin-llm-history-dl--table {
+  font-size: 0.85rem;
+}
+.admin-llm-history-dl__main,
+.admin-llm-history-dl__caret {
+  margin: 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.35rem;
+  padding: 0.35rem 0.5rem;
+  font: inherit;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+.admin-llm-history-dl__main {
+  padding-left: 0.65rem;
+  padding-right: 0.45rem;
+}
+.admin-llm-history-dl__main:hover:not(:disabled),
+.admin-llm-history-dl__caret:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.12);
+}
+.admin-llm-history-dl__caret {
+  border-left: 1px solid rgba(255, 255, 255, 0.35);
+  padding-left: 0.35rem;
+  padding-right: 0.45rem;
+  min-width: 2rem;
+}
+.admin-llm-history-dl__main:disabled,
+.admin-llm-history-dl__caret:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+.admin-llm-history-dl__menu {
+  position: absolute;
+  right: 0;
+  top: 100%;
+  margin: 0.2rem 0 0 0;
+  padding: 0.25rem 0;
+  list-style: none;
+  min-width: 16rem;
+  background: #fff;
+  color: #333;
+  border: 1px solid #ccc;
+  border-radius: 4px;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.12);
+  z-index: 50;
+  text-align: left;
+}
+.admin-llm-history-dl__menu-item {
+  display: block;
+  width: 100%;
+  margin: 0;
+  padding: 0.5rem 0.9rem;
+  border: none;
+  background: none;
+  color: #333;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  line-height: 1.35;
+}
+.admin-llm-history-dl__menu-item:hover {
+  background: #f0f7ff;
+}
+.admin-llm-history-dl--table .admin-llm-history-dl__main {
+  padding: 0.3rem 0.4rem 0.3rem 0.5rem;
+}
+.admin-llm-history-dl--table .admin-llm-history-dl__caret {
+  padding: 0.3rem 0.4rem;
+}
+
 .filter-controls {
   display: flex;
   align-items: center;
