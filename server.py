@@ -2778,6 +2778,7 @@ try:
     MINIMAX_API_KEY = getattr(_config, "MINIMAX_API_KEY", os.getenv("MINIMAX_API_KEY", ""))
     DASHSCOPE_API_KEY = getattr(_config, "DASHSCOPE_API_KEY", os.getenv("DASHSCOPE_API_KEY", ""))
     BOUNDLESSAI_API_KEY = getattr(_config, "BOUNDLESSAI_API_KEY", os.getenv("BOUNDLESSAI_API_KEY", ""))
+    AIPRIMETECH_API_KEY = getattr(_config, "AIPRIMETECH_API_KEY", os.getenv("AIPRIMETECH_API_KEY", ""))
 
     # LLM 调用落盘日志：只读 config.py，不读环境变量（debug 用）
     FLOPS_DEBUG_LLM_LOGS = bool(getattr(_config, "FLOPS_DEBUG_LLM_LOGS", False))
@@ -2792,13 +2793,22 @@ except ImportError:
     MINIMAX_API_KEY = os.getenv("MINIMAX_API_KEY", "")
     DASHSCOPE_API_KEY = os.getenv("DASHSCOPE_API_KEY", "")
     BOUNDLESSAI_API_KEY = os.getenv("BOUNDLESSAI_API_KEY", "")
+    AIPRIMETECH_API_KEY = os.getenv("AIPRIMETECH_API_KEY", "")
 
 # 可用模型列表直接在主文件维护（key=显示名称, value=模型ID）。
 # 扩展供应商模型名时优先查官方清单与 LiteLLM 前缀约定：
+# - OpenRouter：模型 id 以官网清单为准（与 value 中 openrouter/ 后段一致）
+#   https://openrouter.ai/models
 # - 阿里云百炼 / DashScope 模型名称与计价：https://help.aliyun.com/zh/model-studio/getting-started/models
 # - DashScope 调用说明（model 字段）：https://help.aliyun.com/zh/model-studio/qwen-api-via-dashscope
 # - OpenAI 兼容模式与 DashScope：https://help.aliyun.com/zh/model-studio/compatibility-of-openai-with-dashscope
 # - LiteLLM dashscope/ 前缀：https://docs.litellm.ai/docs/providers/dashscope
+# - AI Prime Tech（aiprimetech/）：
+#   查当前网关可用模型：GET https://aiprimetech.io/v1/models ，请求头
+#   Authorization: Bearer <config 中 AIPRIMETECH_API_KEY> ，从返回 JSON 的 data[] 读取每条 id。
+#   维护本表时 value 必须为 aiprimetech/<上一步的 id>；id 须与接口一致，勿自行拼写与清单
+#   不一致的简名（例如点号/无日期后缀），否则易 503「无可用账号」或路由失败。
+#   供应商文档、控制台子组（cheap/default/fast 等）若影响路由，以对方说明为准。
 AVAILABLE_LITELLM_MODEL_MAP = {
     # --- OpenRouter 文本（需 LITELLM_OPENROUTER_API_KEY；id 以 OpenRouter 模型清单为准）---
     "Qwen Plus": "openrouter/qwen/qwen-plus",
@@ -2808,6 +2818,10 @@ AVAILABLE_LITELLM_MODEL_MAP = {
     "Claude Sonnet 4.6": "openrouter/anthropic/claude-sonnet-4.6",
     "Claude Haiku 4.5": "openrouter/anthropic/claude-haiku-4.5",
     "Claude Opus 4.5": "openrouter/anthropic/claude-opus-4.5",
+    # --- AI Prime Tech 文本模型（查表与维护见上方「AI Prime Tech」说明）---
+    "AIPrime Claude Opus 4.6": "aiprimetech/claude-opus-4-6",
+    "AIPrime Claude Sonnet 4.6": "aiprimetech/claude-sonnet-4-6",
+    "AIPrime Claude Haiku 4.5": "aiprimetech/claude-haiku-4-5-20251001",
     "GPT-5.3 Chat": "openrouter/openai/gpt-5.3-chat",
     "GPT-5.3 Codex": "openrouter/openai/gpt-5.3-codex",
     "GPT-5.4": "openrouter/openai/gpt-5.4",
@@ -2917,6 +2931,7 @@ AVAILABLE_LITELLM_MODEL_MAP = {
     "Gemma 3 27B Free": "openrouter/google/gemma-3-27b-it:free",
     "Llama 3.3 70B Free": "openrouter/meta-llama/llama-3.3-70b-instruct:free",
     "GLM 4.5 Air Free": "openrouter/z-ai/glm-4.5-air:free",
+    "Hy3 Preview Free": "openrouter/tencent/hy3-preview:free",
     # --- 本地 flops/<ollama> 由 Resource Node 上报并集动态注入 catalog，不在此写死 ---
 }
 
@@ -2929,6 +2944,7 @@ MODEL_PRICE_REFERENCE = {
     "openrouter/google/gemma-3-27b-it:free": 0,
     "openrouter/meta-llama/llama-3.3-70b-instruct:free": 0,
     "openrouter/z-ai/glm-4.5-air:free": 0,
+    "openrouter/tencent/hy3-preview:free": 0,
     # flops/*、flopslocal/* 本地穿透：未单独列出的键在计价时按 0 处理（见 estimate_reference_cost_usd）
     "flopslocal/llama3.2": 0,
     # 按量计费（$/M input, $/M output，来自 OpenRouter 公开报价，仅供参考）
@@ -3058,6 +3074,7 @@ DEFAULT_MODEL_ALLOWLIST_IDS = [
     "openrouter/deepseek/deepseek-r1-0528",
     "openrouter/qwen/qwen3-coder:free",
     "openrouter/google/gemma-3-27b-it:free",
+    "openrouter/tencent/hy3-preview:free",
 ]
 
 # 服务端默认模型（用户未选择时、API 的 default_model 等），与默认 allowlist 首项一致
@@ -3438,6 +3455,7 @@ _ALLOWLIST_PROVIDER_CATALOG_RAW = (
     ("minimax", "MiniMax"),
     ("dashscope", "DashScope（Qwen 直连）"),
     ("boundlessai", "BoundlessAI"),
+    ("aiprimetech", "aiprime"),
     ("flops", "Flops Resource Node"),
     ("other", "其他"),
 )
@@ -3478,6 +3496,8 @@ def _get_allowlist_provider_key(model_id: str) -> str:
         return "dashscope"
     if mid.startswith("boundlessai/"):
         return "boundlessai"
+    if mid.startswith("aiprimetech/"):
+        return "aiprimetech"
     return "other"
 
 
@@ -11881,11 +11901,15 @@ async def chat_stream(
             model_for_user = get_user_selected_model(user_id)
             usage_session = ConversationUsageTracker(MODEL_PRICE_REFERENCE)
             _usage_ctx_token = set_conversation_usage_tracker(usage_session)
-            # 仅 OpenRouter 走代理；MiniMax 直连（与读页/搜索工具一致，使用 config PROXY_URL）
+            # 仅 OpenRouter（等）走代理；MiniMax / DashScope / BoundlessAI / AIPrime Tech 直连，不注入 HTTP(S)_PROXY
             _llm_proxy_saved = {}
             try:
                 _proxy_url = get_llm_proxy_url()
-                _use_proxy = _proxy_url and not (model_for_user and str(model_for_user).strip().startswith("minimax/")) and not (model_for_user and str(model_for_user).strip().startswith("dashscope/")) and not (model_for_user and str(model_for_user).strip().startswith("boundlessai/"))
+                _mid_for_proxy = str(model_for_user or "").strip()
+                _llm_direct_prefixes = ("minimax/", "dashscope/", "boundlessai/", "aiprimetech/")
+                _use_proxy = _proxy_url and not any(
+                    _mid_for_proxy.startswith(p) for p in _llm_direct_prefixes
+                )
                 if _use_proxy:
                     for _k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
                         _llm_proxy_saved[_k] = os.environ.get(_k)
@@ -11897,7 +11921,7 @@ async def chat_stream(
                 _api_key = _get_litellm_api_key(model_for_user)
                 if not _api_key or not str(_api_key).strip():
                     logger.error(f"[{request_id}] {get_time_offset(request_start_time)} API Key 未设置（模型: {model_for_user}）")
-                    error_msg = "当前模型所需 API Key 未设置。请检查 config.py（OpenRouter / MINIMAX_API_KEY / DASHSCOPE_API_KEY / BOUNDLESSAI_API_KEY）并配置对应 Key。"
+                    error_msg = "当前模型所需 API Key 未设置。请检查 config.py（OpenRouter / MINIMAX_API_KEY / DASHSCOPE_API_KEY / BOUNDLESSAI_API_KEY / AIPRIMETECH_API_KEY）并配置对应 Key。"
                     yield f"data: {json.dumps({'content': '', 'error': error_msg, 'done': True})}\n\n"
                     return
                 
@@ -13297,9 +13321,16 @@ async def chat_stream(
                 elif "500" in error_str or "Internal Server Error" in error_str:
                     error_msg = "当前模型供应商服务器暂时不可用，请稍后重试。"
                     logger.error(f"[{request_id}] {get_time_offset(request_start_time)} 供应商 500 错误")
-                elif "rate limit" in error_str.lower() or "429" in error_str:
-                    error_msg = "API 调用频率过高，请稍后重试。"
-                    logger.warning(f"[{request_id}] {get_time_offset(request_start_time)} API 调用频率限制")
+                elif (
+                    "rate limit" in error_str.lower()
+                    or "429" in error_str
+                    or "concurrency limit" in error_str.lower()
+                ):
+                    error_msg = (
+                        "供应商限流：请求过频或并发数达上限，请稍后重试，"
+                        "或减少同时进行的对话 / 多步工具轮次。"
+                    )
+                    logger.warning(f"[{request_id}] {get_time_offset(request_start_time)} API 429 / 并发或频率限制")
                 elif "timeout" in error_str.lower():
                     error_msg = "请求超时，请稍后重试。"
                     logger.error(f"[{request_id}] {get_time_offset(request_start_time)} 请求超时")
