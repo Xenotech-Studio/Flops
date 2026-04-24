@@ -2022,10 +2022,11 @@ async def execute_tool(
                         "cwd": str(args.get("cwd") or "").strip(),
                     }
                 _cwd_line = str(args.get("cwd") or "").strip()
-                # 工作区 tmp/ 或 temp/ 下预先放行；对 agent 的文案只提 tmp/
+                _wr_for_sandbox = str(executor_data.get("workspace_root") or "").strip()
+                # 工作区 tmp/temp 下或 command 内仅含 WR/tmp|WR/temp 绝对路径时预先放行；对 agent 的文案只提 tmp/
                 _srv_matched = (
                     []
-                    if _is_in_workspace_tmp(_cwd_line)
+                    if _should_skip_local_exec_sensitive_scan(_cwd_line, _cmd_line, _wr_for_sandbox or None)
                     else _scan_sensitive_local_exec_command(_cmd_line)
                 )
                 if _srv_matched:
@@ -5492,20 +5493,117 @@ def _scan_sensitive_local_exec_command(command: str) -> List[Dict[str, str]]:
     return matched
 
 
-def _is_in_workspace_tmp(cwd: str) -> bool:
-    """判断 cwd（相对工作区根的路径）是否位于工作区「临时沙箱」子目录下。
+def _workspace_root_norm_path(wr: str) -> str:
+    return (wr or "").strip().replace("\\", "/").rstrip("/")
 
-    与根目录下同级的 **tmp**、**temp** 均视为临时区（`tmp/`、`tmp/x`、`temp/`、`temp/x` 等；亦接受 `./tmp/...`）。
-    对 agent 的 system / 工具说明里**只提 tmp/**，不单独宣传 temp/，但服务端两者等效放行。
+
+def _is_in_workspace_tmp(cwd: str, workspace_root: Optional[str] = None) -> bool:
+    """判断 cwd 是否位于工作区下「仅 tmp/ 与 temp/」子树（对 agent 的文案可只写 tmp/）。
+
+    - 相对工作区根：`tmp/...`、`temp/...`（及 `./` 变体）；
+    - 若传 `workspace_root`（与执行端上报一致），**绝对路径**如 `/..../Kiri4DGS/temp/4C4D` 亦认可。
     """
-    normalized = (cwd or "").strip().replace("\\", "/")
-    # 去掉开头的 "./" 或 "/"
-    while normalized.startswith("./") or normalized.startswith("/"):
-        normalized = normalized.lstrip("./").lstrip("/")
-    for prefix in ("tmp", "temp"):
-        if normalized == prefix or normalized.startswith(prefix + "/"):
-            return True
+    c = (cwd or "").strip()
+    if not c:
+        return False
+    c_norm = c.replace("\\", "/")
+    # 相对工作区
+    if not c_norm.startswith("/"):
+        rel = c_norm
+        while rel.startswith("./"):
+            rel = rel[2:]
+        for prefix in ("tmp", "temp"):
+            if rel == prefix or rel.startswith(prefix + "/"):
+                return True
+    wrn = _workspace_root_norm_path(workspace_root or "")
+    if wrn and c_norm.startswith("/"):
+        cur = c_norm.rstrip("/")
+        if cur.lower() == wrn.lower():
+            return False
+        if cur.lower().startswith(wrn.lower() + "/"):
+            rem = cur[len(wrn) + 1 :]
+            for prefix in ("tmp", "temp"):
+                if rem == prefix or rem.startswith(prefix + "/"):
+                    return True
     return False
+
+
+def _unsafe_abs_path_outside_workspace_sandbox(workspace_root: str, command: str) -> bool:
+    """当 command 中出现工作区**绝对**路径时，若存在 `workspace_root/<非 tmp 非 temp>/...` 则视为不自动放行（True=禁止跳过审查）。"""
+    wrn = _workspace_root_norm_path(workspace_root)
+    if not wrn:
+        return True
+    c = (command or "").replace("\\", "/")
+    if ".." in c:
+        return True
+    if wrn not in c and not c.startswith(wrn + "/") and c != wrn:
+        return True
+    if re.search(re.escape(wrn) + r"/(?!tmp(?:/|$)|temp(?:/|$))", c):
+        return True
+    return False
+
+
+def _should_skip_local_exec_sensitive_scan(
+    cwd: str,
+    command: str,
+    workspace_root: Optional[str] = None,
+) -> bool:
+    """在云端初筛 local_exec 时，是否**整体**不触发敏感子串扫描（含 rm 等）。"""
+    if _is_in_workspace_tmp(cwd, workspace_root):
+        return True
+    wr = (workspace_root or "").strip()
+    if not wr:
+        return False
+    if _unsafe_abs_path_outside_workspace_sandbox(wr, command):
+        return False
+    return True
+
+
+def _get_workspace_root_for_local_tool_session(
+    user_id: str,
+    conv_data: Optional[Dict[str, Any]],
+    tool_arguments: Optional[Dict[str, Any]],
+) -> str:
+    """与 execute_tool 选择活跃执行端方式一致，从 Redis 读 workspace_root。无法唯一确定时返回 ""。
+    """
+    if not redis_client_user or not isinstance(conv_data, dict):
+        return ""
+    online_executors = _list_online_local_executors(user_id)
+    online_ids = _online_executor_device_ids(online_executors)
+    req = str((tool_arguments or {}).get("executor_id") or "").strip() if isinstance(tool_arguments, dict) else ""
+    if len(online_executors) > 1 and not _has_local_tool_default_target(
+        conv_data=conv_data,
+        online_executors=online_executors,
+        requested_executor_id=req,
+    ):
+        return ""
+    resolved: Optional[Dict[str, Any]] = None
+    if req:
+        resolved = _resolve_executor_id(user_id, req)
+        if not isinstance(resolved, dict) or not resolved.get("ok"):
+            return ""
+    bound_id = _bound_executor_id_from_conversation(conv_data)
+    active = ""
+    if isinstance(resolved, dict) and resolved.get("ok") and resolved.get("device_id"):
+        active = str(resolved.get("device_id") or "").strip()
+    elif bound_id and bound_id in online_ids:
+        active = bound_id
+    elif len(online_ids) == 1:
+        active = online_ids[0]
+    else:
+        active = ""
+    if not active:
+        return ""
+    ekey = f"local_executor:{user_id}:{active}"
+    if not redis_client_user.exists(ekey):
+        return ""
+    try:
+        raw = json.loads(redis_client_user.get(ekey))
+    except Exception:
+        raw = {}
+    if not isinstance(raw, dict):
+        return ""
+    return str(raw.get("workspace_root") or "").strip()
 
 
 def _get_sensitive_review_key(user_id: str, conversation_id: str, review_id: str) -> str:
@@ -12973,9 +13071,14 @@ async def chat_stream(
                                 command_text = str(result.get("command") or parsed_tool_args.get("command") or "").strip()
                                 cwd_text = str(result.get("cwd") or parsed_tool_args.get("cwd") or "").strip()
 
-                                # 工作区 tmp/ 或 temp/ 内预先放行；对 agent 的文案只提 tmp/
+                                # 工作区 tmp/temp 或仅含其下绝对路径的 command 内预先放行；对 agent 的文案只提 tmp/
                                 _tmp_autoapproved = False
-                                if _is_in_workspace_tmp(cwd_text):
+                                _wr_sandbox_2 = _get_workspace_root_for_local_tool_session(
+                                    user_id, conversation, parsed_tool_args
+                                )
+                                if _should_skip_local_exec_sensitive_scan(
+                                    cwd_text, command_text, _wr_sandbox_2 or None
+                                ):
                                     _tmp_autoapproved = True
                                     _tmp_approved_args = dict(parsed_tool_args)
                                     _tmp_approved_args["__double_check_approved"] = True
