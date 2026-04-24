@@ -166,16 +166,72 @@ flops_open_tool_packages: ["/tools/flowdoc", "/tools/web_search"]
 
 ### 阶段三前置：涉及 CUDA / PyTorch 本地扩展时（3DGS、NeRF 系常见）
 
-在动手「真配环境」前，先扫一眼仓库：若存在 **须编译的本地 CUDA 扩展**（常见信号：`setup.py` 含 `CUDAExtension` / `torch.utils.cpp_extension`；`pyproject.toml` 以 `torch` 为 build 依赖；子目录有 `diff-gaussian-rasterization`、`simple-knn`、`pointops2`、`fused-ssim` 等，或含 `.cu` 源码），**不要**先走「最轻量」路径（如只装 `nvcc`、或直接用系统 `/usr/local/cuda-*` 对 PyTorch），也**不要**为通过编译去 **patch `torch/utils/cpp_extension.py` 里 CUDA 版本校验**——这几乎总是环境选型错误，应回到下述顺序。
+在动手「真配环境」前，若仓库存在 **须编译的本地 CUDA 扩展**（常见信号：`setup.py` 含 `CUDAExtension` / `torch.utils.cpp_extension`；`pyproject.toml` 以 `torch` 为 build 依赖；子目录有 `diff-gaussian-rasterization`、`simple-knn`、`pointops2`、`fused-ssim` 等，或含 `.cu` 源码），**不要**直接按 `environment.yml` / README 一把梭——先做下面三段确认，能把绝大多数「装到一半发现版本不对、回头重来」的代价拦在动手之前。
 
-- **先对齐目标**：从 README 或 `requirements` 中确认要装的 **PyTorch 版本**及其 **`+cuXX`**（如 `+cu117` 表示与 CUDA 11.7 系绑定的预编译包）。
-- **在 conda 环境中安装与 `+cuXX` 一致的完整 `cuda-toolkit`**（含 `nvcc` 与头文件，例如 `nvidia/label` 中对应 minor 的 `cuda-toolkit` 包），使编译与运行时与 PyTorch 的 CUDA 一致；**不要**假设系统里装的 CUDA 大版本能替代。
-- **用 PyTorch 官方 wheel 源一次装齐** `torch` / `torchvision` / `torchaudio`（`--extra-index-url https://download.pytorch.org/whl/cuXX` 等，与上一步 minor 一致）。**不要**在已用 pip 装好 torch 后再 `conda install torchvision`，常见后果是 **conda 把 torch 降级** 导致扩展 ABI 与 `undefined symbol`；若必须混用，用 `pip show torch` 确认最终版本，并在怀疑 ABI 时 **强制重编译** 所有本地扩展。
-- **新 GPU + 老 CUDA 工具链**（如 4090 与 CUDA 11.7）：若 `nvcc` 不认 `sm_89`，可设 `TORCH_CUDA_ARCH_LIST=8.6` 或 `CUDA_ARCHITECTURES=86` 等做向前兼容；若某子项目 `setup.py` 会强制检测本机算力，须在**同一次** `pip install` 命令环境里带上上述环境变量执行。
+也**不要**为通过编译去 patch `torch/utils/cpp_extension.py` 里的 CUDA 版本校验、或去硬改项目源码绕过 `expandable_segments` 之类的运行时报错——这几乎总是版本选型错了，应回到前置 1/2 重选。
 
-**常见系统包（与 conda 独立）**：`apt-get` 可补 `g++` / `build-essential`；若 `import cv2` 报 `libGL.so.1` 可装 `libgl1-mesa-glx`、`libglib2.0-0` 等（以发行版为准）。若出现「版本看起来对但 import 或链接仍失败」，优先查：`pip show torch` 是否被误降级；多扩展是否需**统一**重建。
+#### 前置 1：识别项目内部版本声明的「自相矛盾」
 
-完成上述判读后，再进入下方「阶段三」按 README 执行安装与试跑，并把**实际采用**的命令与踩坑写进「经验与订正」。
+`environment.yml` 是论文发表时刻的快照，作者后续维护代码时**经常忘了同步它**。按它装之前先扫一眼仓库里几处真实在用的版本声明；如果相互矛盾，**以代码里实际使用 / 最近修改过的为准**，不要迷信 `environment.yml`：
+
+```bash
+cd <repo>
+grep -rn -E "torch[><=]+|TORCH_CUDA_ARCH_LIST|expandable_segments|requires-python|python_requires" \
+  environment.yml setup.py pyproject.toml requirements*.txt train*.py *.py \
+  2>/dev/null | head -30
+```
+
+典型矛盾信号（出现一条就要警觉）：
+
+- `environment.yml` 写 `pytorch=1.12.x`，但本地扩展 `setup.py` 的 `install_requires` 写 `torch==1.13.x` 或 `>=2.0`；
+- 入口脚本顶部 `os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"`（**只有 torch ≥ 2.1 支持**，出现这条几乎可以断定作者实际跑的是 2.x）；
+- `pyproject.toml` 写 `requires-python = ">=3.8"`，`environment.yml` 却锁 `python=3.7.x`；
+- README 提某 CUDA 大版本，但 `setup.py` / wheel index 用 `+cu117` / `+cu118` 之类后缀。
+
+把这次扫到的矛盾点以及**最终决定按谁的版本走**写进 EXP「经验与订正」，作为后续踩坑的解释依据。
+
+#### 前置 2：硬件 ↔ CUDA ↔ PyTorch 兼容性自查（先探测 → 再去权威源实查 → 装完先做最小烟雾测试）
+
+不要凭训练数据里的印象写版本号。装之前做三件事：
+
+**(a) 在执行端 5 秒拿到三组真实事实**（比读 README 可靠得多）：
+
+```bash
+nvidia-smi --query-gpu=name,compute_cap,driver_version --format=csv
+nvidia-smi | head -5      # 顶部 "CUDA Version: X.Y" = 当前驱动支持的 CUDA runtime 上限
+which nvcc && nvcc --version
+ls /usr/local/ 2>/dev/null | grep -i cuda
+```
+
+**(b) 用「权威 + 可访问」的源实查兼容矩阵**（PyTorch 与 CUDA 的对照每年都在变，不要靠记忆）：
+
+| 想知道的 | 怎么查 |
+|---|---|
+| 某 compute_X.Y 何时被引入 / 最低需要哪个 CUDA | `search_engine: "compute capability X.Y minimum CUDA"`、读 NVIDIA CUDA Release Notes |
+| 某 PyTorch 版本对应的 CUDA / Python 矩阵 | `read_page_subagent` 抓 `https://pytorch.org/get-started/previous-versions/`（这页就是 PyTorch 版本矩阵的 single source of truth） |
+| 某 `torch==X.Y.Z+cuAA` wheel 是否真的存在 | `pip index versions torch --extra-index-url https://download.pytorch.org/whl/cuAA`；或 `curl -s https://download.pytorch.org/whl/cuAA/torch/ \| grep -oE 'torch-X\.Y\.Z[^"]*' \| head` |
+| `nvidia/label/cuda-X.Y.Z` 渠道是否齐 | `conda search -c nvidia/label/cuda-X.Y.Z 'cuda-toolkit\|cuda-nvcc'`（不齐就退到最近一个齐的 minor，本次 11.6 不齐被迫退 11.7 即此情形） |
+
+**(c) 由 (a)+(b) 推出版本组合后，环境一建好就先跑最小烟雾测试**，不要装完一大堆 CUDA 扩展才发现 `torch.cuda.is_available()` 都过不了：
+
+```python
+import torch
+print(torch.__version__, torch.version.cuda)
+print(torch.cuda.get_device_capability(), torch.cuda.get_device_name(0))
+x = torch.zeros(1).cuda(); print(x + 1)   # 真正触发一次 kernel
+```
+
+任何一行报错（典型：`Unrecognized CachingAllocator option`、`no kernel image is available for execution on the device`、`undefined symbol: ...`）都意味着**版本组合本身有问题**，**回到 (a)/(b) 重选**，不要靠补环境变量 / 改 setup.py / patch 源码绕过。
+
+#### 前置 3：把定下的版本一次性装齐，避免来回打架
+
+- **PyTorch 三件套从官方 wheel 源一次装齐**：`torch` / `torchvision` / `torchaudio` 用 `--extra-index-url https://download.pytorch.org/whl/cuXX` 同 minor 装；**不要**在 pip 装好 torch 后再 `conda install torchvision`，常见后果是 conda 把 torch 降级 → 扩展 ABI 不一致 → `undefined symbol`。若必须混用，用 `pip show torch` 确认最终版本，怀疑 ABI 时**强制重编译所有本地扩展**。
+- **conda 装与 PyTorch `+cuXX` 同 minor 的完整 `cuda-toolkit`**（含 `nvcc` 与头文件，例如 `nvidia/label/cuda-X.Y.Z::cuda-toolkit`），让编译期与运行期 CUDA 严格一致；不要假设系统 `/usr/local/cuda-*` 能替代。
+- **兜底：新 GPU + 老 CUDA 工具链**（如 4090 + CUDA 11.7，sm_89 不被识别）：可设 `TORCH_CUDA_ARCH_LIST=8.6` 或 `CUDA_ARCHITECTURES=86` 做向前兼容，子项目 `setup.py` 强制检测本机算力时须在**同一次** `pip install` 命令环境里带上。**但**这是版本组合次优时的兜底，能在前置 2 里直接选到匹配 CUDA minor 就别走兜底。
+
+**常见系统包（与 conda 独立）**：`apt-get` 可补 `g++` / `build-essential`；若 `import cv2` 报 `libGL.so.1` 可装 `libgl1-mesa-glx`、`libglib2.0-0` 等（以发行版为准）。
+
+完成上述判读后，再进入下方「阶段三」按 README 执行安装与试跑，并把**实际采用**的命令、与 README 不一致处、以及前置 1/2 里识别到的矛盾与反推出的版本依据，全部写进「经验与订正」。
 
 ### 阶段三：真配环境、试跑、经验写回
 
