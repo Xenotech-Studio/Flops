@@ -5072,6 +5072,103 @@ def _extend_slice_include_following_is_meta_user(messages: List[Any], end_idx: i
     return j
 
 
+_USER_INTERRUPT_TRAILING_MARK = "[用户手动打断回复]"
+
+
+def _continue_agent_strip_trailing_user_interrupt(
+    messages: List[dict],
+) -> tuple[List[dict], bool, Optional[int]]:
+    """
+    继续生成前：清理 cancel 时写入的「[用户手动打断回复]」——
+    1) 反复弹掉**尾部**、仅为该文案（或空白）的 assistant 行（chat_v2 取消在 tool 结果后常追加此条）；
+    2) 对剩余尾部 assistant 去掉正文后的「..\\n\\n[用户手动打断回复]」后缀；若去空且无害则弹栈。
+    若最后只剩非 isMeta 的 user，则返回 after_user_index 走 regenerate 分支。
+
+    返回: (new_messages, modified, or_regenerate_after_user_index|None)
+    """
+    if not messages:
+        return [], False, None
+    out: List[dict] = [dict(m) for m in messages]
+    _MARK = _USER_INTERRUPT_TRAILING_MARK
+    changed = False
+
+    def _tail_non_is_meta_index() -> int:
+        k = len(out) - 1
+        while k >= 0 and out[k].get("role") == "user" and out[k].get("isMeta"):
+            k -= 1
+        return k
+
+    def _after_user_index_at_message_index(j: int) -> int:
+        u = 0
+        for k, m in enumerate(out):
+            if not isinstance(m, dict) or m.get("role") != "user" or m.get("isMeta"):
+                continue
+            if k == j:
+                return u
+            u += 1
+        return -1
+
+    def _return_if_user_tail() -> Optional[tuple]:
+        j = _tail_non_is_meta_index()
+        if j < 0:
+            return None
+        if out[j].get("role") == "user" and not out[j].get("isMeta") and changed:
+            uix = _after_user_index_at_message_index(j)
+            if uix < 0:
+                return (out, True, 0)
+            return (out, True, uix)
+        return None
+
+    # 1) 只含打断文案的整段 assistant（常见于取消流末尾单独一行）
+    while True:
+        j = _tail_non_is_meta_index()
+        if j < 0:
+            u = _return_if_user_tail()
+            return u if u is not None else (out, changed, None)
+        if out[j].get("role") != "assistant":
+            break
+        m = out[j]
+        tcs = m.get("tool_calls")
+        has_tcs = bool(tcs) and isinstance(tcs, list) and len(tcs) > 0
+        c = m.get("content")
+        if not isinstance(c, str):
+            break
+        t = c.rstrip()
+        if t == _MARK and not has_tcs:
+            del out[j]
+            changed = True
+            u = _return_if_user_tail()
+            if u is not None:
+                return u[0], u[1], u[2]
+            continue
+        break
+
+    # 2) 尾部 assistant 上剥掉 “…[用户手动打断回复]”
+    j = _tail_non_is_meta_index()
+    if j >= 0 and out[j].get("role") == "assistant":
+        m = out[j]
+        c = m.get("content")
+        tcs = m.get("tool_calls")
+        has_tcs = bool(tcs) and isinstance(tcs, list) and len(tcs) > 0
+        if isinstance(c, str):
+            t = c.rstrip()
+            if t.endswith(_MARK) and t != _MARK:
+                new_t = t[: -len(_MARK)].rstrip()
+                if not new_t and not has_tcs:
+                    del out[j]
+                    changed = True
+                elif not new_t and has_tcs:
+                    out[j] = {**m, "content": ""}
+                    changed = True
+                else:
+                    out[j] = {**m, "content": new_t}
+                    changed = True
+    u2 = _return_if_user_tail()
+    if u2 is not None:
+        return u2[0], u2[1], u2[2]
+    return out, changed, None
+
+
 def _apply_regenerate_user_message_replace(
     messages: List[Dict[str, Any]],
     message: Any,
@@ -11573,6 +11670,7 @@ async def chat_stream(
         flops_attachment_meta = _extract_flops_attachments_from_raw_message(raw_client_message)
         message = _normalize_client_chat_message(raw_client_message)
         regenerate = request.get("regenerate") is True
+        continue_agent = request.get("continue_agent") is True
         request_device_id = (request.get("device_id") or "").strip()
         active_device_id = request_device_id or (x_flops_device_id or "").strip()
         subscribe_only = bool(request.get("subscribe_only"))
@@ -11589,7 +11687,7 @@ async def chat_stream(
             raise HTTPException(status_code=404, detail="Conversation not found")
 
         _msg_nonempty = _client_chat_message_nonempty(message) or bool(flops_attachment_meta)
-        if is_chat_v2 and (subscribe_only or (not _msg_nonempty and not regenerate)):
+        if is_chat_v2 and (subscribe_only or (not _msg_nonempty and not regenerate and not continue_agent)):
             run = await _chat_v2_get_run(user_id, conversation_id, run_id_from_client)
             if run is None:
                 if run_id_from_client:
@@ -11618,9 +11716,15 @@ async def chat_stream(
                 },
             )
 
-        if not regenerate and not _msg_nonempty:
+        if not regenerate and not continue_agent and not _msg_nonempty:
             logger.warning(f"[{request_id}] {get_time_offset(request_start_time)} 消息为空，返回400错误")
             raise HTTPException(status_code=400, detail="Message is required")
+
+        if continue_agent and (regenerate or _msg_nonempty or bool(flops_attachment_meta) or subscribe_only):
+            raise HTTPException(
+                status_code=400,
+                detail="continue_agent cannot combine with message, attachments, subscribe_only, or regenerate",
+            )
 
         if regenerate and raw_client_message is not None and not _msg_nonempty:
             raise HTTPException(status_code=400, detail="Edited message cannot be empty")
@@ -11633,7 +11737,7 @@ async def chat_stream(
                     detail=f"单条消息图片数量超过上限（最多 {_chat_multimodal_max_images()} 张）",
                 )
 
-        if not regenerate:
+        if not regenerate and not continue_agent:
             if isinstance(message, str):
                 _prev = message[:100] + ("..." if len(message) > 100 else "")
                 logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 用户消息: {_prev}")
@@ -11691,7 +11795,35 @@ async def chat_stream(
         # 新一轮请求开始时清理旧取消标记
         redis_client_user.delete(cancel_key)
         messages = conversation.get("messages", [])
+        # 仅「继续且尾部为 assistant」时：勿写 Redis 的 isMeta+ZWSP，只在下方 llm 投影中注入一条，避免会话里多一条空 user
+        inject_zwsp_user_for_llm = False
         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 当前对话已有 {len(messages)} 条消息")
+        # 继续生成：若最后一条是「[用户手动打断回复]」或正文后的打断后缀，先剥掉/删空后必要时转 regenerate
+        if continue_agent and not regenerate:
+            nmsgs, mchanged, raui = _continue_agent_strip_trailing_user_interrupt(messages)
+            if mchanged and raui is not None:
+                messages = nmsgs
+                conversation["messages"] = messages
+                conversation["updated_at"] = datetime.now().isoformat()
+                save_merged_conversation(redis_client_user, key, conversation)
+                regenerate = True
+                continue_agent = False
+                if isinstance(request, dict):
+                    request["regenerate"] = True
+                    request["after_user_index"] = raui
+                else:
+                    request.update({"regenerate": True, "after_user_index": raui})
+                logger.info(
+                    f"[{request_id}] {get_time_offset(request_start_time)} continue_agent: 去打断后改走 regenerate, after_user_index={raui}"
+                )
+            elif mchanged and raui is None:
+                messages = nmsgs
+                conversation["messages"] = messages
+                conversation["updated_at"] = datetime.now().isoformat()
+                save_merged_conversation(redis_client_user, key, conversation)
+                logger.info(
+                    f"[{request_id}] {get_time_offset(request_start_time)} continue_agent: 已剥除[用户手动打断回复] 后缀或空占位"
+                )
         stream_initial_title = None  # 若本条请求刚设置了标题，在流开头下发一次供前端更新
         if regenerate:
             # 重新回答：截断到指定 user 消息（含）之后，再重新生成。after_user_index 为 0-based 的第几条 user 消息（0=第1条）
@@ -11779,6 +11911,40 @@ async def chat_stream(
                 logger.info(f"[{request_id}] {get_time_offset(request_start_time)} [用户消息全文-重新生成]\n{_last_user_content}")
             conversation["updated_at"] = datetime.now().isoformat()
             save_merged_conversation(redis_client_user, key, conversation)
+        elif continue_agent:
+            if not is_chat_v2:
+                raise HTTPException(status_code=400, detail="continue_agent is only supported on chat_v2")
+            if messages and messages[-1].get("role") == "user" and messages[-1].get("isMeta"):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Cannot continue: conversation ends with a meta user message; refresh the page and try again",
+                )
+            i = len(messages) - 1
+            while i >= 0 and messages[i].get("role") == "user" and messages[i].get("isMeta"):
+                i -= 1
+            if i < 0:
+                raise HTTPException(status_code=400, detail="No messages to continue from")
+            last_role = messages[i].get("role")
+            if last_role not in ("assistant", "tool"):
+                raise HTTPException(
+                    status_code=400, detail="continue_agent only applies when the last turn is assistant or tool"
+                )
+            messages = list(messages)
+            if last_role == "assistant":
+                # 不写入 Redis isMeta+ZWSP；只在对 LLM 的 wire 中追加（见下方 build_llm_messages 之后）
+                inject_zwsp_user_for_llm = True
+            current_timestamp = datetime.now().isoformat()
+            conversation["messages"] = messages
+            conversation["updated_at"] = current_timestamp
+            if active_device_id:
+                if not conversation.get("bound_device_id"):
+                    conversation["bound_device_id"] = active_device_id
+                conversation["active_device_id"] = active_device_id
+            save_merged_conversation(redis_client_user, key, conversation)
+            logger.info(
+                f"[{request_id}] {get_time_offset(request_start_time)} continue_agent: last={last_role}, "
+                f"llm_only_synthetic_user={bool(inject_zwsp_user_for_llm)}"
+            )
         else:
             # 获取当前时间戳
             current_timestamp = datetime.now().isoformat()
@@ -11896,6 +12062,8 @@ async def chat_stream(
             primary_system_l1_chars=_primary_cc,
             tools_schema_l1_chars=_tools_cc,
         )
+        if inject_zwsp_user_for_llm:
+            llm_messages = list(llm_messages) + [{"role": "user", "content": "\u200b"}]
         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 准备发送给LLM的消息数量: {len(llm_messages)}")
         # 本次用户发送/重新回答对应的单次 run id（与 chat_v2 的 v2_run 一致，并写入 usage_runs）
         chat_run_id = uuid.uuid4().hex
@@ -13264,6 +13432,7 @@ async def chat_stream(
                         "run_id": chat_run_id,
                         "completed_at": datetime.now().isoformat(),
                         "regenerate": bool(regenerate),
+                        "continue_agent": bool(continue_agent),
                         "after_user_index": request.get("after_user_index") if regenerate else None,
                         "last_message_index": len(final_messages) - 1 if final_messages else -1,
                         "usage": _snap

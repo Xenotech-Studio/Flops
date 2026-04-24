@@ -252,6 +252,8 @@ export default function Chat({ routeConversationId }) {
   /** 切换侧边栏会话时拉取 GET /conversations/:id 的过渡态，避免先高亮侧栏仍显示上一会话内容 */
   const [conversationFetchLoading, setConversationFetchLoading] = useState(false);
   const [streaming, setStreaming] = useState(false);
+  /** 当前为「继续生成」请求：将 SSE 并到最后一条助手气泡，不另起 FLOPS(状态) 抬头 */
+  const [streamingContinuesLastAssistant, setStreamingContinuesLastAssistant] = useState(false);
   /** 当前流式是否来自「恢复未完成 chat_v2」（刷新/重连 subscribe_only），用于占位与角标 copy */
   const [streamingFromResume, setStreamingFromResume] = useState(false);
   const [currentAssistantBlocks, setCurrentAssistantBlocks] = useState([]);
@@ -501,6 +503,10 @@ export default function Chat({ routeConversationId }) {
 
   useEffect(() => {
     setEditingUserAfterIndex(null);
+  }, [conversationId]);
+
+  useEffect(() => {
+    setStreamingContinuesLastAssistant(false);
   }, [conversationId]);
 
   useEffect(() => {
@@ -1101,7 +1107,8 @@ export default function Chat({ routeConversationId }) {
 
   /** SSE history_revision：服务端修订了持久化消息（流式中未单独推送），与 GET /conversations/:id 对齐 */
   const refetchConversationCanonical = useCallback(
-    async (cid) => {
+    async (cid, options) => {
+      const skipActiveRunTruncate = options && options.skipActiveRunTruncate === true;
       const rid = String(cid || '').trim();
       if (!rid || !token || conversationIdRef.current !== rid) return;
       try {
@@ -1112,7 +1119,7 @@ export default function Chat({ routeConversationId }) {
         const updatedConv = await reloadResponse.json();
         setConversation(updatedConv);
         let lm = rawMessagesToLocal(updatedConv.messages || []);
-        if (updatedConv.active_chat_v2_run_id) {
+        if (updatedConv.active_chat_v2_run_id && !skipActiveRunTruncate) {
           lm = truncateMessagesAfterLastUser(lm);
         }
         setMessages(lm);
@@ -1967,39 +1974,46 @@ export default function Chat({ routeConversationId }) {
     window.dispatchEvent(new Event('conversation-updated'));
   }, [loading, streaming, currentAssistantBlocks, postCancelConversation]);
 
-  const sendMessage = async () => {
-    /* 若有 skill token，把 /slug 拼到 input 文本前 */
-    const rawText = activeSkillToken
-      ? `/${activeSkillToken.slug}${input.trim() ? '\n' + input.trim() : ''}`
-      : input.trim();
+  const sendMessage = async (opts) => {
+    const isContinueAgent = Boolean(opts && opts.continueAgent);
+    /* 若有 skill token，把 /slug 拼到 input 文本前；continue_agent 走服务端静默续写，不增可见 user */
+    const rawText = isContinueAgent
+      ? ''
+      : activeSkillToken
+        ? `/${activeSkillToken.slug}${input.trim() ? '\n' + input.trim() : ''}`
+        : input.trim();
     const textPart = rawText;
-    const filesSnapshot = [...pendingAttachments];
-    const readyItems = getReadyAttachmentsForSend(filesSnapshot);
+    const filesSnapshot = isContinueAgent ? [] : [...pendingAttachments];
+    const readyItems = isContinueAgent ? [] : getReadyAttachmentsForSend(filesSnapshot);
     const hasReadyAttachments = readyItems.length > 0;
 
-    if ((!textPart && !hasReadyAttachments) || loading || streaming) return;
-    if (filesSnapshot.some((a) => a.status === 'uploading')) {
-      alert('附件仍在上传，请稍候再发送');
-      return;
-    }
-    if (filesSnapshot.some((a) => a.status === 'error')) {
-      alert('有附件上传失败，请移除后再发送');
-      return;
-    }
-    if (filesSnapshot.length > 0 && !hasReadyAttachments) {
-      alert('请等待附件上传完成');
-      return;
+    if (isContinueAgent) {
+      if (!conversationId || loading || streaming) return;
+    } else {
+      if ((!textPart && !hasReadyAttachments) || loading || streaming) return;
+      if (filesSnapshot.some((a) => a.status === 'uploading')) {
+        alert('附件仍在上传，请稍候再发送');
+        return;
+      }
+      if (filesSnapshot.some((a) => a.status === 'error')) {
+        alert('有附件上传失败，请移除后再发送');
+        return;
+      }
+      if (filesSnapshot.length > 0 && !hasReadyAttachments) {
+        alert('请等待附件上传完成');
+        return;
+      }
     }
 
     setLoading(true);
     setCurrentAssistantBlocks([]);
     setThinkingStatus('');
 
-    const userMessage = buildChatOutboundMessage(textPart, readyItems);
+    const userMessage = isContinueAgent ? null : buildChatOutboundMessage(textPart, readyItems);
 
     let currentConversationId = conversationId;
 
-    if (!currentConversationId) {
+    if (!isContinueAgent && !currentConversationId) {
       try {
         const createBody =
           draftAgentId && typeof draftAgentId === 'string' && draftAgentId.trim()
@@ -2026,13 +2040,15 @@ export default function Chat({ routeConversationId }) {
       }
     }
 
-    for (const a of filesSnapshot) {
-      if (a.previewUrl) URL.revokeObjectURL(a.previewUrl);
-    }
+    if (!isContinueAgent) {
+      for (const a of filesSnapshot) {
+        if (a.previewUrl) URL.revokeObjectURL(a.previewUrl);
+      }
 
-    setInput('');
-    setActiveSkillToken(null);
-    clearPendingAttachments();
+      setInput('');
+      setActiveSkillToken(null);
+      clearPendingAttachments();
+    }
 
     outboundStreamAbortRef.current?.abort();
     const streamAc = new AbortController();
@@ -2041,8 +2057,13 @@ export default function Chat({ routeConversationId }) {
     const streamAlive = () =>
       conversationIdRef.current === streamConvId && !streamAc.signal.aborted;
 
-    setMessages((prev) => [...prev, { role: 'user', content: userMessage }]);
+    if (!isContinueAgent) {
+      setMessages((prev) => [...prev, { role: 'user', content: userMessage }]);
+    }
     setStreaming(true);
+    if (isContinueAgent) {
+      setStreamingContinuesLastAssistant(true);
+    }
     setStreamingFromResume(false);
     setCurrentAssistantBlocks([]);
 
@@ -2341,7 +2362,17 @@ export default function Chat({ routeConversationId }) {
                 setStreamingFromResume(false);
                 setThinkingStatus('');
 
-                setMessages((prev) => [...prev, { role: 'assistant', content: assistantMessageContent, blocks: mergeDocumentBlocks(localAssistantBlocks) }]);
+                /* 继续生成时流已并入最后一条 assistant，勿再追一条，避免与拉全量重复 */
+                if (!isContinueAgent) {
+                  setMessages((prev) => [
+                    ...prev,
+                    {
+                      role: 'assistant',
+                      content: assistantMessageContent,
+                      blocks: mergeDocumentBlocks(localAssistantBlocks),
+                    },
+                  ]);
+                }
 
                 const reloadResponse = await fetch(`${API_BASE}/conversations/${streamConvId}`, {
                   headers: getAuthHeaders(),
@@ -2368,7 +2399,9 @@ export default function Chat({ routeConversationId }) {
         const isReconnect = reconnectAttempt > 0;
         const requestPayload = isReconnect
           ? { subscribe_only: true, run_id: v2RunId, replay_from: replayFrom }
-          : { message: userMessage };
+          : isContinueAgent
+            ? { continue_agent: true }
+            : { message: userMessage };
         const response = await fetch(`${API_BASE}/conversations/${streamConvId}/chat_v2`, {
           method: 'POST',
           headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
@@ -2380,7 +2413,21 @@ export default function Chat({ routeConversationId }) {
             throw new Error('该对话已有进行中的回复，请等待结束或刷新页面恢复');
           }
           if (isReconnect) throw new Error(`流重连失败(${response.status})`);
+          if (isContinueAgent) {
+            let detail = '继续生成失败';
+            try {
+              const errJson = await response.json();
+              if (errJson && typeof errJson.detail === 'string') detail = errJson.detail;
+            } catch {
+              /* ignore */
+            }
+            throw new Error(detail);
+          }
           throw new Error('发送消息失败');
+        }
+        /* 继续生成前服务端会剥除/删掉打断相关消息并已写 Redis；首包流之前拉一次与 canonical 对齐，避免本地仍带打断文案 */
+        if (isContinueAgent && !isReconnect) {
+          await refetchConversationCanonical(streamConvId, { skipActiveRunTruncate: true });
         }
         if (!response.body) throw new Error('流响应缺少 body');
         await consumeReader(response.body.getReader());
@@ -2403,6 +2450,7 @@ export default function Chat({ routeConversationId }) {
     } finally {
       if (outboundStreamAbortRef.current === streamAc) outboundStreamAbortRef.current = null;
       setLoading(false);
+      setStreamingContinuesLastAssistant(false);
       if (deferConversationGetUntilStreamDoneRef.current === streamConvId) {
         deferConversationGetUntilStreamDoneRef.current = null;
       }
@@ -2414,6 +2462,12 @@ export default function Chat({ routeConversationId }) {
       }
     }
   };
+
+  const sendMessageRef = useRef(sendMessage);
+  sendMessageRef.current = sendMessage;
+  const requestContinueAgent = useCallback(() => {
+    void sendMessageRef.current({ continueAgent: true });
+  }, []);
 
   /* slash 菜单：加载全局技能列表（懒加载，仅首次触发时请求） */
   const loadSlashSkills = useCallback(async () => {
@@ -3250,6 +3304,8 @@ export default function Chat({ routeConversationId }) {
                     editingUserAfterIndex={editingUserAfterIndex}
                     setEditingUserAfterIndex={setEditingUserAfterIndex}
                     requestRegenerate={requestRegenerate}
+                    requestContinueAgent={requestContinueAgent}
+                    streamingContinuesLastAssistant={streamingContinuesLastAssistant}
                     showTokenUsageInChat={showTokenUsageInChat}
                     usageCurrencyDisplay={usageCurrencyDisplay}
                     modelConfigSnapshot={modelConfigSnapshot}
