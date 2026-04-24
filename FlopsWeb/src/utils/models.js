@@ -6,6 +6,7 @@ export function getAllowlistProviderKeyFromModelId(modelId) {
   if (id.startsWith('flops/')) return 'flops';
   if (id.startsWith('minimax/')) return 'minimax';
   if (id.startsWith('dashscope/')) return 'dashscope';
+  if (id.startsWith('deepseek/')) return 'deepseek';
   if (id.startsWith('boundlessai/')) return 'boundlessai';
   if (id.startsWith('aiprimetech/')) return 'aiprimetech';
   return 'other';
