@@ -10,6 +10,7 @@ import time
 import os
 import asyncio
 import contextvars
+import copy
 import logging
 import re
 import shlex
@@ -113,8 +114,14 @@ from tools.conversation_context_compress import (
     build_context_projection_l1_for_api,
     build_llm_messages_with_context_projection,
     context_compress_enabled,
+    expand_canonical_to_llm_messages,
     maybe_compress_and_update_conversation,
     repair_stale_context_summary,
+)
+from tools.llm_history_export import (
+    build_admin_llm_export_how,
+    build_llm_messages_with_read_pages_stripped,
+    tool_calls_name_first_in_messages,
 )
 from tools.conversation_redis_store import (
     create_empty_conversation,
@@ -8082,6 +8089,118 @@ async def get_all_messages(
     # 按对话ID和索引排序
     all_messages.sort(key=lambda x: (x["conversation_id"], x["index"]))
     return _admin_paginated_response(all_messages, page, page_size)
+
+
+def _admin_find_conversation_root_key_by_id(target_conversation_id: str) -> Optional[str]:
+    for key in redis_client_user.keys("conversation:*"):
+        if not _is_root_conversation_redis_key(key):
+            continue
+        if not redis_client_user.exists(key):
+            continue
+        ks = key.decode("utf-8") if isinstance(key, bytes) else str(key)
+        try:
+            conv_data = load_merged_conversation(redis_client_user, ks)
+        except Exception:
+            continue
+        if conv_data and conv_data.get("id") == target_conversation_id:
+            return ks
+    return None
+
+
+def _format_message_metadata_for_llm_export(meta: dict) -> str:
+    """与 chat_stream 内 _format_message_metadata 同口径（user 消息 metadata 展开为前插 system 行）。"""
+    parts: List[str] = []
+    if meta.get("timestamp"):
+        parts.append(f"sent_at={meta['timestamp']}")
+    if meta.get("device_id"):
+        parts.append(f"device_id={meta['device_id']}")
+    for k, v in meta.items():
+        if k in ("timestamp", "device_id", "isMeta", "flops_attachments") or v is None:
+            continue
+        parts.append(f"{k}={v}")
+    return "; ".join(parts) if parts else ""
+
+
+@app.get("/api/admin/conversation-llm-history-export")
+async def admin_conversation_llm_history_export(
+    conversation_id: str = Query(..., min_length=1, description="对话 ID（与侧栏会话 id 相同）"),
+    export_mode: str = Query(
+        "expanded",
+        description="`expanded`：全量展开为 wire，不含上下文摘要；`llm_projection`：与在线 chat 一致（含 build_llm_messages_with_context_projection）。",
+    ),
+    user_id: str = Depends(get_current_user_id),
+):
+    """
+    管理员：导出经与 chat 相同「读页/搜索/终端」条处理后的 history 段。
+
+    - `expanded`（默认）：expand_canonical_to_llm_messages 全量，不触发摘要压缩投影。
+    - `llm_projection`：与主对话 build_llm_messages_with_context_projection 一致（含 active 摘要 + 尾部）。
+
+    主 system（技能包、执行端、记忆、导航等）在每次请求中动态计算，不写入本 JSON，见 export_note。
+    """
+    if export_mode not in ("expanded", "llm_projection"):
+        raise HTTPException(
+            status_code=400,
+            detail="export_mode must be 'expanded' or 'llm_projection'",
+        )
+    ukey = f"user:{user_id}"
+    if not redis_client_user.exists(ukey):
+        raise HTTPException(status_code=404, detail="User not found")
+    user = json.loads(redis_client_user.get(ukey))
+    if user.get("id") not in ADMIN_USER_IDS:
+        raise HTTPException(status_code=403, detail="Access denied. Admin only.")
+
+    cid = str(conversation_id).strip()
+    conv_key = _admin_find_conversation_root_key_by_id(cid)
+    if not conv_key:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+
+    conversation = load_merged_conversation(redis_client_user, conv_key)
+    if not conversation:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+
+    owner_uid = str(conversation.get("user_id") or "").strip()
+    if not owner_uid:
+        raise HTTPException(status_code=500, detail="Conversation missing user_id")
+
+    if export_mode == "expanded":
+        messages = list(conversation.get("messages") or [])
+        llm_messages = expand_canonical_to_llm_messages(
+            messages,
+            format_metadata=_format_message_metadata_for_llm_export,
+        )
+        export_note = (
+            "expand_canonical_to_llm_messages 全量展开 + 与 chat 相同的读页/搜索/终端工具条处理；"
+            "无上下文压缩摘要。不含每步 acompletion 前由 build_chat_system_prompt_content 拼出的主 system。"
+        )
+    else:
+        conv_work = copy.deepcopy(conversation)
+        messages = list(conv_work.get("messages") or [])
+        _primary_cc = _estimate_chat_primary_system_prompt_chars(redis_client_user, owner_uid, conv_work) or 0
+        _tools_cc = _estimate_chat_tools_schema_l1_chars(redis_client_user, owner_uid, conv_work) or 0
+        llm_messages = build_llm_messages_with_context_projection(
+            messages,
+            conv_work,
+            format_metadata=_format_message_metadata_for_llm_export,
+            primary_system_l1_chars=_primary_cc,
+            tools_schema_l1_chars=_tools_cc,
+        )
+        export_note = (
+            "与主对话中 build_llm_messages_with_context_projection + 读页/搜索/终端工具条处理一致（含 active 摘要时含摘要 system）；"
+            "不含每步 acompletion 前由 build_chat_system_prompt_content 拼出的主 system（随模型/工具/会话而变）。"
+        )
+
+    wire_messages = build_llm_messages_with_read_pages_stripped(llm_messages)
+    wire_messages = tool_calls_name_first_in_messages(wire_messages)
+
+    return {
+        "conversation_id": conversation.get("id") or cid,
+        "user_id": owner_uid,
+        "export_mode": export_mode,
+        "export_how": build_admin_llm_export_how(export_mode),
+        "messages": wire_messages,
+        "export_note": export_note,
+    }
 
 
 @app.get("/api/admin/context-compress")
