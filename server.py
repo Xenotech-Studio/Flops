@@ -12,6 +12,7 @@ import asyncio
 import contextvars
 import logging
 import re
+import shlex
 import inspect
 import itertools
 from urllib.parse import unquote, urlencode
@@ -5204,6 +5205,31 @@ def _shell_quote_posix(s: str) -> str:
     return "'" + str(s).replace("'", "'\"'\"'") + "'"
 
 
+# conda run 子进程与真实 `conda activate` 相比，往往未把 $CONDA_PREFIX/lib 等加入动态库搜索路径；
+# 导致 PyTorch C++/CUDA 扩展在「未先 import torch」时找不到 libc10 等。Unix 上在 command 前注入
+# LD_LIBRARY_PATH 扩充（含常见 torch 安装路径下的 lib），Windows 上仍用纯 conda run（DLL 搜索机制不同）。
+_LOCAL_EXEC_CONDA_RUN_LD_SH_PREFIX = (
+    'export LD_LIBRARY_PATH="${CONDA_PREFIX}/lib:${LD_LIBRARY_PATH:-}"; '
+    'for d in "${CONDA_PREFIX}"/lib/python*/site-packages/torch/lib; do '
+    '[ -d "$d" ] && export LD_LIBRARY_PATH="$d:${LD_LIBRARY_PATH}"; '
+    "done; "
+)
+
+
+def _wrap_conda_run_env_profile_for_executor(
+    *,
+    conda_flag: str,
+    raw_cmd: str,
+    executor_data: Optional[Dict[str, Any]],
+) -> str:
+    """构造 `conda run ...` 整段。Windows 保持原样；非 Windows 在 conda 环境内先设置 LD_LIBRARY_PATH 再执行 raw_cmd。"""
+    base = f"conda run {conda_flag} --no-capture-output "
+    if _detect_executor_os_kind(executor_data) == "windows":
+        return f"{base}{raw_cmd}"
+    inner = _LOCAL_EXEC_CONDA_RUN_LD_SH_PREFIX + (raw_cmd or "").strip()
+    return f"{base}bash -c {shlex.quote(inner)}"
+
+
 # 服务端对 local_exec_command 的 env profile 支持字段（聊天端工具参数层）。
 # 两条路径：
 #   1) 执行端声明 capability `executor.command.env_profile` → 透传三字段，由执行端按 sys.platform 自行包装
@@ -5267,7 +5293,8 @@ def _wrap_local_exec_command_with_env_profile(
 
     调用前必须已经通过 `_validate_local_exec_env_profile_args`；本函数不再重复做互斥/注入校验。
     - 未提供三者时直接原样返回（仍会 pop 掉空字段以保持 payload 干净）。
-    - conda_env / conda_prefix 跨平台一致：使用 `conda run ... --no-capture-output` 前缀。
+    - conda_env / conda_prefix 跨平台一致：以 `conda run ... --no-capture-output` 为基座。
+      非 Windows 执行端会在子命令前注入与 `conda activate` 等价的 `LD_LIBRARY_PATH`（见 `_wrap_conda_run_env_profile_for_executor`）。
     - venv 需 OS 分歧：Unix `. <venv>/bin/activate && <cmd>`；Windows PowerShell `& <venv>\\Scripts\\Activate.ps1; if ($?) { <cmd> }`。
       OS 通过 executor_data.device_name 前缀识别；此路径仅在新 capability 不可用时使用。
     - 包装后的 command 仍会进入现有的敏感命令扫描与双检流程（避免被 env profile 绕过）。
@@ -5285,10 +5312,18 @@ def _wrap_local_exec_command_with_env_profile(
         return out, "local_exec_command: command 为空，无法套用 env profile。"
 
     if conda_env:
-        out["command"] = f'conda run -n "{conda_env}" --no-capture-output {raw_cmd}'
+        out["command"] = _wrap_conda_run_env_profile_for_executor(
+            conda_flag=f'-n "{conda_env}"',
+            raw_cmd=raw_cmd,
+            executor_data=executor_data,
+        )
         return out, None
     if conda_prefix:
-        out["command"] = f'conda run -p "{conda_prefix}" --no-capture-output {raw_cmd}'
+        out["command"] = _wrap_conda_run_env_profile_for_executor(
+            conda_flag=f"-p {shlex.quote(conda_prefix)}",
+            raw_cmd=raw_cmd,
+            executor_data=executor_data,
+        )
         return out, None
 
     os_kind = _detect_executor_os_kind(executor_data)
@@ -5559,7 +5594,7 @@ LOCAL_EXECUTOR_TOOLS = [
         "type": "function",
         "function": {
             "name": "local_exec_command",
-            "description": "在本地执行端上执行命令行命令。适合 git clone、安装依赖、运行构建/测试命令。返回 exit_code/stdout/stderr。调用时请先输出 description（目的描述），再输出 command 等其余字段，便于界面流式展示。可选传 executor_id 指定在哪台设备执行。可选 env profile：conda_env / conda_prefix / venv 三者择一，服务端会自动把 command 包装在对应环境中执行（无需在 command 里再写 `conda activate` / `source ...`）。",
+            "description": "在本地执行端上执行命令行命令。适合 git clone、安装依赖、运行构建/测试命令。返回 exit_code/stdout/stderr。调用时请先输出 description（目的描述），再输出 command 等其余字段，便于界面流式展示。可选传 executor_id 指定在哪台设备执行。**只要命令需要在某个 conda 环境里跑，就必须传 `conda_env`（或 `conda_prefix` / `venv` 三选一），不要把 `conda run` / `conda activate` 写进 command 字符串**——服务端会包装；Linux/macOS 下会对 conda 环境补齐 `LD_LIBRARY_PATH`（含常见 torch 的 lib），避免 C++/CUDA 扩展依赖 `libc10` 等时必须先 `import torch` 才能加载。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -5568,8 +5603,8 @@ LOCAL_EXECUTOR_TOOLS = [
                     "cwd": {"type": "string", "description": "可选。工作目录（相对本地工作区根目录或绝对路径）"},
                     "timeout_seconds": {"type": "integer", "description": "可选。命令最长运行秒数，上限86400（24h）。短时任务建议180；较久构建/下载建议3600。若模型不填此字段，系统会默认3600。"},
                     "executor_id": {"type": "string", "description": "可选。目标执行端ID（device_id）。不填则使用当前会话绑定的设备。"},
-                    "conda_env": {"type": "string", "description": "可选。conda 环境名（如 'torch2'）。服务端会把 command 包装成 `conda run -n <env> --no-capture-output <cmd>` 在该环境内执行，跨平台。前提：执行端 PATH 中可找到 conda。与 conda_prefix/venv 互斥。使用此参数时 command 里请勿再写 `conda activate`。"},
-                    "conda_prefix": {"type": "string", "description": "可选。conda 环境目录的绝对路径（prefix）。服务端会包装为 `conda run -p <prefix> --no-capture-output <cmd>`。适用于未注册到 `conda env list` 但知道路径的场景。与 conda_env/venv 互斥。"},
+                    "conda_env": {"type": "string", "description": "【优先使用】conda 环境名（如 `torch2`）。凡 `pip install`、`python …`、编译扩展等需在该环境中执行的命令都应填此字段；服务端包装为 `conda run`；在 Linux/macOS 下会在执行 command 前注入与 `conda activate` 一致的 `LD_LIBRARY_PATH`（含 `$CONDA_PREFIX/lib` 及 `site-packages/torch/lib`）。前提：执行端可找到 conda。与 conda_prefix/venv 互斥；command 里勿再写 conda activate。"},
+                    "conda_prefix": {"type": "string", "description": "可选。conda 环境目录的绝对路径（prefix）。语义同 conda_env，使用 `conda run -p`；Linux/macOS 同样会注入 `LD_LIBRARY_PATH`。与 conda_env/venv 互斥。"},
                     "venv": {"type": "string", "description": "可选。Python venv 目录路径。Unix 上包装为 `. <venv>/bin/activate && <cmd>`；Windows 上包装为 `& <venv>\\Scripts\\Activate.ps1; if ($?) { <cmd> }`。OS 通过执行端 device_name 前缀（Windows-/Darwin-/Linux-）识别；默认 Unix。与 conda_env/conda_prefix 互斥。"}
                 },
                 "required": ["command"]
