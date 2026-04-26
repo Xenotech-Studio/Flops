@@ -3856,7 +3856,7 @@ TOOLS_TESTABLE = frozenset({
     "search_engine", "read_page_subagent", "read_page_raw",
     "get_current_time", "get_weather", "get_lunar_calendar", "get_moon_phase",
     "typer_test", "progress_test", "generate_article_test",
-    "local_list_files", "local_read_file", "local_write_file", "local_edit_file", "local_exec_command", "local_detect_run_summary", "install_skill_on_executor", "invoke_skill_on_executor", "list_workspace_skills_on_executor", "local_cursor_agent", "local_cursor_agent_list_sessions",
+    "local_list_files", "local_read_file", "local_write_file", "local_edit_file", "local_exec_command", "local_file_to_attachment_url", "local_url_to_workspace_file", "local_detect_run_summary", "install_skill_on_executor", "invoke_skill_on_executor", "list_workspace_skills_on_executor", "local_cursor_agent", "local_cursor_agent_list_sessions",
     "invoke_skill", "list_global_skills", "install_global_skill", "transfer_skill_to_global",
     "get_doc_tree",
     "delete_doc",
@@ -5971,6 +5971,57 @@ LOCAL_EXECUTOR_TOOLS = [
     {
         "type": "function",
         "function": {
+            "name": "local_file_to_attachment_url",
+            "description": "在本地执行端读取一个文件，经 Flops 上传至腾讯云 COS，返回可公网访问的 HTTPS URL（与用户在聊天中通过「+」添加附件同源）。供把本地路径交给其它需要「可下载链接」的能力（如 doc_paper_import_from_pdf_url、或让用户在当前客户端点链接下载）。path/file_path 为工作区相对路径或（若执行端允许）绝对路径。可选 folder 为 COS 子路径前缀。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "executor_id": {"type": "string", "description": "可选。目标执行端 device_id；多机时传或已 select 默认端。"},
+                    "path": {"type": "string", "description": "要上传的本地文件路径（相对 workspace_root 或绝对路径）"},
+                    "file_path": {"type": "string", "description": "与 path 同义，二选一"},
+                    "folder": {
+                        "type": "string",
+                        "description": "可选。COS 对象键的前缀子目录，对应 /api/file_to_url 的 form 字段 folder。",
+                    },
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "local_url_to_workspace_file",
+            "description": "从**腾讯云 COS** 的 HTTPS 直链（*.myqcloud.com）下载文件，保存到本执行端上的目标目录。directory/dest_dir 为目录路径（相对 workspace_root 或绝对路径，不存在则自动创建）。可选 filename 指定保存文件名；不传则从 URL 或响应头 Content-Disposition 推断。用于把聊天附件/同类链接落到本机（如用户桌面，若 workspace 或系统策略允许可配置 allow_paths_outside_workspace 等）。**禁止**非 COS 的 URL 以降低误用与 SSRF 风险。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "executor_id": {"type": "string", "description": "可选。目标执行端 device_id；多机时传或已 select 默认端。"},
+                    "url": {"type": "string", "description": "以 https 开头的腾讯云 COS 公网直链（主机名须为 *.myqcloud.com）"},
+                    "directory": {
+                        "type": "string",
+                        "description": "保存目标目录，相对工作区根或绝对路径。",
+                    },
+                    "dest_dir": {
+                        "type": "string",
+                        "description": "与 directory 同义，二选一",
+                    },
+                    "filename": {
+                        "type": "string",
+                        "description": "可选。保存时使用的文件名；不填则根据 URL/响应头推断",
+                    },
+                    "timeout_seconds": {
+                        "type": "integer",
+                        "description": "可选。下载超时（秒），默认 120。",
+                    },
+                },
+                "required": ["url"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "local_cursor_agent",
             "description": "在本地执行端上运行 Cursor CLI Agent，完成代码级/项目级任务。支持多轮：不传 resume_session_id 表示新开一轮对话；传上一轮返回的 session_id 表示接着该会话继续。适用场景：项目或代码深度分析、架构/工作原理梳理、多文件关联理解、生成结构化技术报告、修 bug、按说明改代码等。仅当执行端上报 executor.cursor.agent 时可用。cwd 必须为相对 workspace_root 的路径（如 FlowSeries/Flops）；不确定项目路径时先用 local_list_files 确认。返回中含 session_id，下一轮继续时传入 resume_session_id。",
             "parameters": {
@@ -6209,6 +6260,8 @@ LOCAL_TOOL_CAPABILITY_REQUIREMENTS = {
     "local_read_file": ["executor.files.read"],
     "local_write_file": ["executor.files.write"],
     "local_edit_file": ["executor.files.write"],
+    "local_file_to_attachment_url": ["executor.files.read"],
+    "local_url_to_workspace_file": ["executor.files.write"],
     "local_detect_run_summary": ["executor.project.run_summary"],
     "install_skill_on_executor": ["executor.skills.install"],
     "invoke_skill_on_executor": ["executor.skills.invoke"],
@@ -6236,6 +6289,8 @@ LOCAL_EXECUTOR_TOOLS_BY_DOMAIN = {
         "local_read_file",
         "local_write_file",
         "local_edit_file",
+        "local_file_to_attachment_url",
+        "local_url_to_workspace_file",
         "local_detect_run_summary",
         "local_typer_test",
         "local_progress_test",
