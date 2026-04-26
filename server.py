@@ -19,6 +19,7 @@ import itertools
 from urllib.parse import unquote, urlencode
 
 from terminal_output_normalize import normalize_tool_result_terminal_fields
+from flops_chat_v2_stream_coalescer import ChatV2StreamCoalescer
 
 import httpx
 from collections.abc import AsyncIterator
@@ -8826,8 +8827,10 @@ class _ChatV2Run:
         self.finished_at: Optional[float] = None
         self.worker_task: Optional[asyncio.Task] = None
         self.lock = asyncio.Lock()
+        self._coalescer = ChatV2StreamCoalescer()
 
-    async def append(self, chunk: str) -> None:
+    async def _append_one(self, chunk: str) -> None:
+        """未经合并的单条 SSE；buffer 下标与客户端 replay_from 一一对应。"""
         async with self.lock:
             self.buffer.append(chunk)
             subscribers = list(self.subscribers)
@@ -8837,7 +8840,13 @@ class _ChatV2Run:
             except Exception:
                 pass
 
+    async def append(self, chunk: str) -> None:
+        for part in self._coalescer.feed(chunk):
+            await self._append_one(part)
+
     async def finish(self) -> None:
+        for part in self._coalescer.flush():
+            await self._append_one(part)
         async with self.lock:
             if self.done:
                 return

@@ -1,0 +1,287 @@
+"""
+chat_v2 服务端：对同一 run 的 SSE 在写入 buffer / 直推前做与前端等价的按块合并，
+减少 replay/重连时的条数，且 replay_from 与条数仍一致（合并发生在发送前，客户端不感知）。
+
+与 FlopsWeb `toolResultPatch.js` 的 mergeToolResultChunk 语义对齐。
+"""
+from __future__ import annotations
+
+import json
+from typing import Any, Dict, List, Optional
+
+
+def _get_at_path(root: Any, path_str: str) -> Any:
+    if not path_str:
+        return root
+    cur = root
+    for p in path_str.split("."):
+        if not p:
+            continue
+        if cur is None or not isinstance(cur, (dict, list)):
+            return None
+        if p.isdigit() and isinstance(cur, list):
+            cur = cur[int(p)]
+        elif isinstance(cur, dict):
+            cur = cur.get(p)
+        else:
+            return None
+    return cur
+
+
+def _set_at_path(root: Any, path_str: str, value: Any) -> None:
+    parts = [x for x in path_str.split(".") if x]
+    if not parts:
+        return
+    cur: Any = root
+    for i, p in enumerate(parts[:-1]):
+        nxt = parts[i + 1]
+        next_is_index = nxt.isdigit()
+        if p.isdigit() and isinstance(cur, list):
+            idx = int(p)
+            while len(cur) <= idx:
+                cur.append([] if next_is_index else {})
+            if cur[idx] is None or not isinstance(cur[idx], (dict, list)):
+                cur[idx] = [] if next_is_index else {}
+            cur = cur[idx]
+        elif isinstance(cur, dict):
+            if p not in cur or cur[p] is None or not isinstance(cur[p], (dict, list)):
+                cur[p] = [] if next_is_index else {}
+            cur = cur[p]
+    last = parts[-1]
+    if last.isdigit() and isinstance(cur, list):
+        idx = int(last)
+        while len(cur) <= idx:
+            cur.append(None)
+        cur[idx] = value
+    elif isinstance(cur, dict):
+        cur[last] = value
+
+
+def _append_at_path(root: Any, path_str: str, suffix: str) -> None:
+    if not isinstance(suffix, str):
+        suffix = str(suffix or "")
+    cur = _get_at_path(root, path_str)
+    nxt = (cur if isinstance(cur, str) else "") + suffix if cur is None else (str(cur) if not isinstance(cur, str) else cur) + suffix
+    if cur is None and not path_str:
+        return
+    _set_at_path(root, path_str, nxt)
+
+
+def apply_tool_result_patches(result: Any, patches: Any) -> Dict[str, Any]:
+    out: Dict[str, Any] = result if (isinstance(result, dict) and not isinstance(result, type(None))) else {}
+    if not isinstance(result, dict) or result is None:
+        out = {}
+    else:
+        out = {**result}
+    if patches is None:
+        return out
+    lst = patches if isinstance(patches, list) else [patches]
+    for p in lst:
+        if not isinstance(p, dict):
+            continue
+        op = p.get("op")
+        path = p.get("path") if isinstance(p.get("path"), str) else ""
+        if not path:
+            continue
+        if op == "append":
+            _append_at_path(out, path, p.get("value", ""))
+        elif op == "set":
+            _set_at_path(out, path, p.get("value"))
+    return out
+
+
+def merge_tool_result_chunk(
+    prev_result: Optional[Dict[str, Any]], chunk: Dict[str, Any]
+) -> Dict[str, Any]:
+    if prev_result is not None and isinstance(prev_result, dict) and not isinstance(prev_result, list):
+        result: Dict[str, Any] = {**prev_result}
+    else:
+        result = {}
+    if chunk.get("patches") is not None:
+        result = apply_tool_result_patches(result, chunk.get("patches"))
+    if isinstance(chunk.get("stdout_append"), str):
+        result["stdout"] = str(result.get("stdout") or "") + chunk["stdout_append"]  # type: ignore[index]
+    if chunk.get("set") is not None and isinstance(chunk["set"], dict):
+        s = chunk["set"]
+        result = {**result, **s}
+    if chunk.get("readings_by_url") is not None and isinstance(chunk.get("readings_by_url"), dict):
+        rbu = chunk["readings_by_url"]  # type: ignore[assignment]
+        base = result.get("readings")
+        bdict = base if (isinstance(base, dict) and not isinstance(base, list)) else {}
+        rbu2: Dict[str, Any] = {**cast_dict(bdict), **cast_dict(rbu)}
+        result = {**result, "readings": rbu2}
+    if chunk.get("pages_by_url") is not None and isinstance(chunk.get("pages_by_url"), dict):
+        pbu = chunk["pages_by_url"]  # type: ignore[assignment]
+        base = result.get("pages")
+        bdict = base if (isinstance(base, dict) and not isinstance(base, list)) else {}
+        pbu2: Dict[str, Any] = {**cast_dict(bdict), **cast_dict(pbu)}
+        result = {**result, "pages": pbu2}
+    return result
+
+
+def cast_dict(x: Any) -> Dict[str, Any]:
+    return x if isinstance(x, dict) else {}
+
+
+def _is_pure_content_stream(d: Dict[str, Any]) -> bool:
+    if not isinstance(d, dict):
+        return False
+    if d.get("error"):
+        return False
+    if d.get("type") is not None:
+        return False
+    if "content" not in d or not isinstance(d.get("content"), str):
+        return False
+    keys = set(d.keys())
+    if not keys <= {"content", "done"}:
+        return False
+    return True
+
+
+def _merge_content_dict(a: Dict[str, Any], b: Dict[str, Any]) -> Dict[str, Any]:
+    c1 = a.get("content", "") or ""
+    c2 = b.get("content", "") or ""
+    out = {**a, "content": c1 + c2, "done": b.get("done", False)}
+    return out
+
+
+def _format_sse(d: Dict[str, Any]) -> str:
+    return f"data: {json.dumps(d, ensure_ascii=False)}\n\n"
+
+
+def _parse_data_json(chunk: str) -> Optional[Dict[str, Any]]:
+    s = chunk.strip()
+    if not s.startswith("data:"):
+        return None
+    raw = s[5:].strip()
+    if not raw:
+        return None
+    try:
+        j = json.loads(raw)
+    except (json.JSONDecodeError, TypeError, ValueError):
+        return None
+    return j if isinstance(j, dict) else None
+
+
+class ChatV2StreamCoalescer:
+    """
+    对 generate_response 产出的逐条 SSE 做合并，feed 的每条与 buffer 一一对应
+    到 append 的「已合并后」的条，从而 replay_from 与客户端计数的语义不变。
+    """
+
+    def __init__(self) -> None:
+        self._pending: Optional[Dict[str, Any]] = None
+        self._kind: Optional[str] = None  # "content" | "trc" | "tcd"
+        # trc: _pending is merged result dict + index; we store in _trc_index, _trc_merged
+        self._trc_index: int = 0
+        self._trc_merged: Dict[str, Any] = {}
+        # tcd: _tcd_index, _tcd_args
+        self._tcd_index: int = 0
+        self._tcd_args: str = ""
+
+    def _flush_pending(self) -> List[str]:
+        out: List[str] = []
+        if not self._kind:
+            return out
+        if self._kind == "content" and self._pending:
+            out.append(_format_sse(self._pending))
+        elif self._kind == "trc":
+            out.append(
+                _format_sse(
+                    {
+                        "type": "tool_result_chunk",
+                        "index": int(self._trc_index),
+                        "set": self._trc_merged,
+                    }
+                )
+            )
+        elif self._kind == "tcd":
+            out.append(
+                _format_sse(
+                    {
+                        "type": "tool_call_delta",
+                        "index": int(self._tcd_index),
+                        "arguments_delta": self._tcd_args,
+                    }
+                )
+            )
+        self._clear_pending()
+        return out
+
+    def _clear_pending(self) -> None:
+        self._kind = None
+        self._pending = None
+        self._trc_merged = {}
+        self._trc_index = 0
+        self._tcd_args = ""
+        self._tcd_index = 0
+
+    def can_merge_trc(self, a: Optional[str], d: Dict[str, Any]) -> bool:
+        if a != "trc" or d.get("type") != "tool_result_chunk":
+            return False
+        try:
+            idx = int(d.get("index", 0))
+        except (TypeError, ValueError):
+            return False
+        return idx == int(self._trc_index)
+
+    def feed(self, chunk: str) -> List[str]:
+        out: List[str] = []
+        d = _parse_data_json(chunk)
+        if d is None:
+            out.extend(self._flush_pending())
+            out.append(chunk)
+            return out
+
+        # 非合并类或切换：先冲掉 pending
+        def classify_mergeable() -> Optional[str]:
+            if _is_pure_content_stream(d):
+                return "content"
+            if d.get("type") == "tool_result_chunk" and "index" in d:
+                return "trc"
+            if d.get("type") == "tool_call_delta" and "index" in d:
+                return "tcd"
+            return None
+
+        k = classify_mergeable()
+
+        if k == "content" and self._kind == "content" and self._pending and _is_pure_content_stream(d):
+            self._pending = _merge_content_dict(self._pending, d)
+            return out
+
+        if k == "trc" and self.can_merge_trc(self._kind, d):
+            self._trc_merged = merge_tool_result_chunk(self._trc_merged, d)
+            return out
+
+        if k == "tcd" and self._kind == "tcd" and d.get("type") == "tool_call_delta":
+            try:
+                idx2 = int(d.get("index", 0))
+            except (TypeError, ValueError):
+                idx2 = -1
+            if idx2 == int(self._tcd_index):
+                self._tcd_args += str(d.get("arguments_delta") or "")
+                return out
+
+        out.extend(self._flush_pending())
+
+        k2 = classify_mergeable()
+        if k2 == "content":
+            self._kind = "content"
+            self._pending = dict(d)
+            return out
+        if k2 == "trc":
+            self._kind = "trc"
+            self._trc_index = int(d.get("index", 0))
+            self._trc_merged = merge_tool_result_chunk({}, d)
+            return out
+        if k2 == "tcd":
+            self._kind = "tcd"
+            self._tcd_index = int(d.get("index", 0))
+            self._tcd_args = str(d.get("arguments_delta") or "")
+            return out
+
+        out.append(_format_sse(d))
+        return out
+
+    def flush(self) -> List[str]:
+        return self._flush_pending()
