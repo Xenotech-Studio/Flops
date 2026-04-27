@@ -1,58 +1,48 @@
 import { useState, useRef, useEffect } from 'react';
 import { Link } from 'react-router-dom';
-import { useAuthContext, EditProfileModal } from '../userSystem/app/index.js';
-import UsageStatsPanel from './UsageStatsPanel';
+import { useAuthContext, EditProfileModal, ChangePasswordModal } from '../userSystem/app/index.js';
+import { settingsSectionHref } from '../constants/settingsNavigation.js';
 import './AccountMenu.css';
 
-const API_USAGE = '/api/user/usage-summary';
+function userAvatarSrc(u) {
+  if (!u) return null;
+  return u.avatar || u.avatar_url || u.avatarUrl || null;
+}
+
+function avatarInitial(u) {
+  if (!u) return '?';
+  const n = (u.nickname || '').trim();
+  if (n) return n.slice(0, 1).toUpperCase();
+  const id = String(u.id || '');
+  return id ? id.slice(0, 1).toUpperCase() : '?';
+}
 
 /**
- * 账户下拉菜单：展示当前账户，退出登录放入菜单内并带二次确认，避免误触一键登出。
- * 可选：用量统计（按 UTC 日聚合、按月汇总、本地参考价）。
+ * 账户下拉菜单：展示当前账户，用量跳转设置页「用量统计」分区；退出登录带确认。
+ * @param {'header'|'sidebar'} [props.variant] — sidebar：左下角头像行 + 菜单向上展开（对齐 FlowDoc 侧栏底栏）
  */
-export default function AccountMenu({ user, onLogout, className = '' }) {
-  const { token, getAuthHeaders, checkAuth } = useAuthContext();
+export default function AccountMenu({ user, onLogout, className = '', variant = 'header' }) {
+  const { checkAuth } = useAuthContext();
   const [open, setOpen] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
+  const [passwordOpen, setPasswordOpen] = useState(false);
   const menuRef = useRef(null);
-  const [usageSummary, setUsageSummary] = useState(null);
-  const [usageErr, setUsageErr] = useState(null);
-  const [usageLoading, setUsageLoading] = useState(false);
-  const [usageExpanded, setUsageExpanded] = useState(false);
 
   useEffect(() => {
     if (!open) return;
     const handleClickOutside = (e) => {
       if (menuRef.current && !menuRef.current.contains(e.target)) setOpen(false);
     };
-    document.addEventListener('mousedown', handleClickOutside);
-    return () => document.removeEventListener('mousedown', handleClickOutside);
-  }, [open]);
-
-  useEffect(() => {
-    if (!open || !token) return;
-    let cancelled = false;
-    setUsageLoading(true);
-    setUsageErr(null);
-    (async () => {
-      try {
-        const r = await fetch(`${API_USAGE}?days=90`, { headers: getAuthHeaders() });
-        if (!r.ok) {
-          const t = await r.text();
-          throw new Error(t || `HTTP ${r.status}`);
-        }
-        const data = await r.json();
-        if (!cancelled) setUsageSummary(data);
-      } catch (e) {
-        if (!cancelled) setUsageErr(e?.message || String(e));
-      } finally {
-        if (!cancelled) setUsageLoading(false);
-      }
-    })();
-    return () => {
-      cancelled = true;
+    const onKey = (e) => {
+      if (e.key === 'Escape') setOpen(false);
     };
-  }, [open, token, getAuthHeaders]);
+    document.addEventListener('mousedown', handleClickOutside);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [open]);
 
   const handleLogoutClick = () => {
     if (window.confirm('确定要退出登录吗？')) {
@@ -62,32 +52,77 @@ export default function AccountMenu({ user, onLogout, className = '' }) {
   };
 
   const displayName = user?.nickname || user?.id || '账户';
+  const isSidebar = variant === 'sidebar';
+  const av = user ? userAvatarSrc(user) : null;
 
   return (
-    <div className={`account-menu ${className}`} ref={menuRef}>
+    <div
+      className={`account-menu ${isSidebar ? 'account-menu--sidebar' : ''}${
+        open && isSidebar ? ' account-menu--open-anchor' : ''
+      } ${className}`}
+      ref={menuRef}
+    >
       <button
         type="button"
-        className="account-menu-trigger"
+        className={isSidebar ? 'account-menu-sidebar-trigger' : 'account-menu-trigger'}
         onClick={() => setOpen((v) => !v)}
         aria-expanded={open}
         aria-haspopup="true"
-        aria-label="账户与退出"
+        aria-label={isSidebar ? '账户菜单' : '账户与退出'}
       >
-        <span className="account-menu-trigger-label">{displayName}</span>
-        <span className={`account-menu-chevron ${open ? 'is-open' : ''}`} aria-hidden="true">
-          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-            <polyline points="6 9 12 15 18 9" />
-          </svg>
-        </span>
+        {isSidebar ? (
+          <>
+            <div className="account-menu-sidebar-avatar" aria-hidden>
+              {av ? (
+                <img className="account-menu-sidebar-avatar-img" src={av} alt="" />
+              ) : (
+                <span className="account-menu-sidebar-avatar-letter">{user ? avatarInitial(user) : '?'}</span>
+              )}
+            </div>
+            <div className="account-menu-sidebar-meta">
+              <span className="account-menu-sidebar-nick" title={user?.nickname || user?.id}>
+                {displayName}
+              </span>
+              {user?.id ? (
+                <span className="account-menu-sidebar-id" title={String(user.id)}>
+                  {user.id}
+                </span>
+              ) : null}
+            </div>
+            <span className="account-menu-sidebar-menu-icon" aria-hidden>
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+                <path
+                  d="M4 7h16M4 12h16M4 17h16"
+                  stroke="currentColor"
+                  strokeWidth="1.75"
+                  strokeLinecap="round"
+                />
+              </svg>
+            </span>
+          </>
+        ) : (
+          <>
+            <span className="account-menu-trigger-label">{displayName}</span>
+            <span className={`account-menu-chevron ${open ? 'is-open' : ''}`} aria-hidden="true">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                <polyline points="6 9 12 15 18 9" />
+              </svg>
+            </span>
+          </>
+        )}
       </button>
       {open && (
-        <div className="account-menu-dropdown" role="menu">
-          <div className="account-menu-user">
-            当前账户：<strong>{displayName}</strong>
-          </div>
-
+        <div className={`account-menu-dropdown${isSidebar ? ' account-menu-dropdown--sidebar' : ''}`} role="menu">
           <Link to="/settings" className="account-menu-settings-link" onClick={() => setOpen(false)}>
             设置
+          </Link>
+
+          <Link
+            to={settingsSectionHref('usage')}
+            className="account-menu-settings-link"
+            onClick={() => setOpen(false)}
+          >
+            用量统计
           </Link>
 
           <button
@@ -101,40 +136,16 @@ export default function AccountMenu({ user, onLogout, className = '' }) {
             编辑个人信息
           </button>
 
-          <div className="account-menu-usage">
-            <button
-              type="button"
-              className="account-menu-usage-toggle"
-              onClick={() => setUsageExpanded((v) => !v)}
-              aria-expanded={usageExpanded}
-            >
-              用量统计（参考）
-              <span className={`account-menu-usage-chevron ${usageExpanded ? 'is-open' : ''}`} aria-hidden="true">
-                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                  <polyline points="6 9 12 15 18 9" />
-                </svg>
-              </span>
-            </button>
-            {usageExpanded ? (
-              <div className="account-menu-usage-body">
-                <UsageStatsPanel
-                  usageSummary={usageSummary}
-                  loading={usageLoading}
-                  error={usageErr}
-                  noteClassName="account-menu-usage-note"
-                  sectionClassName="account-menu-usage-section"
-                  labelClassName="account-menu-usage-label"
-                  listClassName="account-menu-usage-list"
-                  dailyClassName="account-menu-usage-daily"
-                  monthClassName="account-menu-usage-month"
-                  dateClassName="account-menu-usage-date"
-                  numsClassName="account-menu-usage-nums"
-                  mutedClassName="account-menu-usage-muted"
-                  errClassName="account-menu-usage-err"
-                />
-              </div>
-            ) : null}
-          </div>
+          <button
+            type="button"
+            className="account-menu-profile-button"
+            onClick={() => {
+              setOpen(false);
+              setPasswordOpen(true);
+            }}
+          >
+            更改密码
+          </button>
 
           <button
             type="button"
@@ -154,6 +165,12 @@ export default function AccountMenu({ user, onLogout, className = '' }) {
         onSaved={async () => {
           await checkAuth();
         }}
+      />
+
+      <ChangePasswordModal
+        open={passwordOpen}
+        onClose={() => setPasswordOpen(false)}
+        userId={user?.id != null ? String(user.id) : ''}
       />
     </div>
   );

@@ -3138,6 +3138,7 @@ export default function Chat({ routeConversationId }) {
         style={{ width: `${conversationSidebarWidth}px` }}
       >
         <ConversationList onNewChat={handleNewChat} />
+        <AccountMenu user={user} onLogout={logout} variant="sidebar" className="chat-sidebar-account-menu" />
         <div
           className="conversation-list-resize-handle"
           onMouseDown={onConversationSidebarResizeStart}
@@ -3206,7 +3207,6 @@ export default function Chat({ routeConversationId }) {
                 进入后台
               </Link>
             )}
-            <AccountMenu user={user} onLogout={logout} className="header-account-menu" />
           </div>
         </div>
         <FlowDocItemMetaProvider conversationId={conversationId} getAuthHeaders={getAuthHeaders}>
