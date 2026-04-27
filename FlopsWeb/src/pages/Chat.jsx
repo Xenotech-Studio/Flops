@@ -73,6 +73,28 @@ const COWRITER_EXTERNAL_TREE_DEFAULT_WIDTH_PX = 240;
 const COWRITER_EXTERNAL_TREE_OFFSET_MAX_DIFF_PX = 100;
 
 const API_BASE = '/api';
+/** 与 server `FLOPS_API_MESSAGES_MAX_LIMIT` 及 GET `messages_limit` 一致：首屏只拉尾部，减轻下行与解析 */
+const CHAT_MESSAGES_INITIAL_LIMIT = 400;
+/** 上滚加载更早消息时每批条数（GET …/messages/before 的 limit） */
+const CHAT_MESSAGES_LOAD_OLDER = 200;
+
+function buildConversationGetUrl(conversationIdStr) {
+  const id = encodeURIComponent(String(conversationIdStr || '').trim());
+  return `${API_BASE}/conversations/${id}?messages_limit=${CHAT_MESSAGES_INITIAL_LIMIT}`;
+}
+
+function applyMessageWindowFromApiPayload(setter, data) {
+  const mw = data && data.messages_window;
+  if (mw && typeof mw.total === 'number') {
+    setter({
+      total: mw.total,
+      viewStart: mw.returned_start,
+      hasOlder: !!mw.has_older,
+    });
+  } else {
+    setter(null);
+  }
+}
 
 /** safety_confirmation_required 携带的 local_delete 预检，合并进 block.result 供工具卡展示 */
 function mergeToolBlockResultForSafetyEvent(prevResult, eventPayload) {
@@ -273,6 +295,10 @@ export default function Chat({ routeConversationId }) {
   const [loading, setLoading] = useState(false);
   /** 切换侧边栏会话时拉取 GET /conversations/:id 的过渡态，避免先高亮侧栏仍显示上一会话内容 */
   const [conversationFetchLoading, setConversationFetchLoading] = useState(false);
+  /** 上滚分页：全量条数、当前视窗首条在全量 messages 中的下标、是否还有更早 */
+  const [messageWindowMeta, setMessageWindowMeta] = useState(null);
+  const [loadingOlderMessages, setLoadingOlderMessages] = useState(false);
+  const olderScrollRestoreRef = useRef(null);
   const [streaming, setStreaming] = useState(false);
   /** 当前为「继续生成」请求：将 SSE 并到最后一条助手气泡，不另起 FLOPS(状态) 抬头 */
   const [streamingContinuesLastAssistant, setStreamingContinuesLastAssistant] = useState(false);
@@ -1138,12 +1164,13 @@ export default function Chat({ routeConversationId }) {
       const rid = String(cid || '').trim();
       if (!rid || !token || conversationIdRef.current !== rid) return;
       try {
-        const reloadResponse = await fetch(`${API_BASE}/conversations/${rid}`, {
+        const reloadResponse = await fetch(buildConversationGetUrl(rid), {
           headers: getAuthHeaders(),
         });
         if (!reloadResponse.ok || conversationIdRef.current !== rid) return;
         const updatedConv = await reloadResponse.json();
         setConversation(updatedConv);
+        applyMessageWindowFromApiPayload(setMessageWindowMeta, updatedConv);
         let lm = rawMessagesToLocal(updatedConv.messages || []);
         if (updatedConv.active_chat_v2_run_id && !skipActiveRunTruncate) {
           lm = truncateMessagesAfterLastUser(lm);
@@ -1178,6 +1205,7 @@ export default function Chat({ routeConversationId }) {
         setConversationFetchLoading(false);
         setConversation(null);
         setMessages([]);
+        setMessageWindowMeta(null);
         return;
       }
       // 首条消息创建会话后的路由切换：保留本地乐观状态，不阻塞在 GET（见 deferConversationGetUntilStreamDoneRef 注释）
@@ -1188,8 +1216,9 @@ export default function Chat({ routeConversationId }) {
       setConversationFetchLoading(true);
       setConversation(null);
       setMessages([]);
+      setMessageWindowMeta(null);
       try {
-        const response = await fetch(`${API_BASE}/conversations/${rid}`, {
+        const response = await fetch(buildConversationGetUrl(rid), {
           headers: getAuthHeaders(),
           signal: ac.signal,
         });
@@ -1197,6 +1226,7 @@ export default function Chat({ routeConversationId }) {
         const data = await response.json();
         if (conversationIdRef.current !== rid) return;
         setConversation(data);
+        applyMessageWindowFromApiPayload(setMessageWindowMeta, data);
         let localMsgs = rawMessagesToLocal(data.messages || []);
         if (data.active_chat_v2_run_id) {
           localMsgs = truncateMessagesAfterLastUser(localMsgs);
@@ -1246,6 +1276,87 @@ export default function Chat({ routeConversationId }) {
       deferConversationGetUntilStreamDoneRef.current = null;
     }
   }, [conversationId]);
+
+  const loadOlderMessages = useCallback(async () => {
+    if (!conversationId || !token) return;
+    if (loadingOlderMessages) return;
+    if (!messageWindowMeta?.hasOlder) return;
+    const vs = messageWindowMeta.viewStart;
+    if (vs == null || vs <= 0) return;
+
+    const curRaw = conversation?.messages;
+    if (!Array.isArray(curRaw)) return;
+
+    const scrollEl = chatMessagesScrollRef.current;
+    const prev =
+      scrollEl && scrollEl.scrollTop < 160
+        ? { h: scrollEl.scrollHeight, t: scrollEl.scrollTop }
+        : null;
+
+    setLoadingOlderMessages(true);
+    try {
+      const u = `${API_BASE}/conversations/${encodeURIComponent(
+        String(conversationId).trim(),
+      )}/messages/before?before_index=${vs}&limit=${CHAT_MESSAGES_LOAD_OLDER}`;
+      const res = await fetch(u, { headers: getAuthHeaders() });
+      if (!res.ok) return;
+      const data = await res.json();
+      const older = Array.isArray(data.messages) ? data.messages : [];
+      const w = data.window;
+      if (!w || typeof w.total !== 'number') return;
+
+      const combined = [...older, ...curRaw];
+      setConversation((c) => (c ? { ...c, messages: combined } : c));
+      let lm = rawMessagesToLocal(combined);
+      if (conversation?.active_chat_v2_run_id) {
+        lm = truncateMessagesAfterLastUser(lm);
+      }
+      setMessages(lm);
+      setMessageWindowMeta({
+        total: w.total,
+        viewStart: w.returned_start,
+        hasOlder: !!w.has_older,
+      });
+      if (prev && scrollEl) {
+        olderScrollRestoreRef.current = { el: scrollEl, prevH: prev.h, prevT: prev.t };
+      }
+    } catch {
+      /* 上滚分页失败保持当前视窗 */
+    } finally {
+      setLoadingOlderMessages(false);
+    }
+  }, [
+    conversationId,
+    token,
+    getAuthHeaders,
+    loadingOlderMessages,
+    messageWindowMeta,
+    conversation?.messages,
+    conversation?.active_chat_v2_run_id,
+  ]);
+
+  useLayoutEffect(() => {
+    const r = olderScrollRestoreRef.current;
+    if (!r) return;
+    olderScrollRestoreRef.current = null;
+    const { el, prevH, prevT } = r;
+    if (!el) return;
+    const delta = el.scrollHeight - prevH;
+    el.scrollTop = prevT + delta;
+  }, [messages.length]);
+
+  useEffect(() => {
+    const el = chatMessagesScrollRef.current;
+    if (!el || !conversationId) return;
+    const onScroll = () => {
+      if (el.scrollTop > 160) return;
+      if (loadingOlderMessages) return;
+      if (!messageWindowMeta?.hasOlder) return;
+      void loadOlderMessages();
+    };
+    el.addEventListener('scroll', onScroll, { passive: true });
+    return () => el.removeEventListener('scroll', onScroll);
+  }, [conversationId, loadingOlderMessages, messageWindowMeta, loadOlderMessages]);
 
   /** 首页新会话草稿：拉取可选逻辑 agent 列表 */
   useEffect(() => {
@@ -1803,12 +1914,13 @@ export default function Chat({ routeConversationId }) {
                 setStreamingFromResume(false);
                 setThinkingStatus('');
                 setLoading(false);
-                const reloadResponse = await fetch(`${API_BASE}/conversations/${effectConvId}`, {
+                const reloadResponse = await fetch(buildConversationGetUrl(effectConvId), {
                   headers: getAuthHeaders(),
                 });
                 if (reloadResponse.ok && conversationIdRef.current === effectConvId) {
                   const updatedConv = await reloadResponse.json();
                   setConversation(updatedConv);
+                  applyMessageWindowFromApiPayload(setMessageWindowMeta, updatedConv);
                   setMessages(rawMessagesToLocal(updatedConv.messages || []));
                   window.dispatchEvent(new Event('conversation-updated'));
                 }
@@ -1823,13 +1935,14 @@ export default function Chat({ routeConversationId }) {
 
                 setMessages((prev) => [...prev, { role: 'assistant', content: assistantMessageContent, blocks: mergeDocumentBlocks(localAssistantBlocks) }]);
 
-                const reloadResponse = await fetch(`${API_BASE}/conversations/${effectConvId}`, {
+                const reloadResponse = await fetch(buildConversationGetUrl(effectConvId), {
                   headers: getAuthHeaders(),
                 });
                 if (reloadResponse.ok) {
                   const updatedConv = await reloadResponse.json();
                   if (conversationIdRef.current === effectConvId) {
                     setConversation(updatedConv);
+                    applyMessageWindowFromApiPayload(setMessageWindowMeta, updatedConv);
                     setMessages(rawMessagesToLocal(updatedConv.messages || []));
                     window.dispatchEvent(new Event('conversation-updated'));
                   }
@@ -1861,10 +1974,11 @@ export default function Chat({ routeConversationId }) {
           });
           if (!response.ok) {
             if (response.status === 404) {
-              const again = await fetch(`${API_BASE}/conversations/${effectConvId}`, { headers: getAuthHeaders() });
+              const again = await fetch(buildConversationGetUrl(effectConvId), { headers: getAuthHeaders() });
               if (again.ok && conversationIdRef.current === effectConvId) {
                 const updatedConv = await again.json();
                 setConversation(updatedConv);
+                applyMessageWindowFromApiPayload(setMessageWindowMeta, updatedConv);
                 setMessages(rawMessagesToLocal(updatedConv.messages || []));
               }
             }
@@ -1885,10 +1999,11 @@ export default function Chat({ routeConversationId }) {
         if (err?.name === 'AbortError' || cancelled) return;
         console.error('恢复 chat_v2 流失败:', err);
         if (conversationIdRef.current !== effectConvId) return;
-        const again = await fetch(`${API_BASE}/conversations/${effectConvId}`, { headers: getAuthHeaders() });
+        const again = await fetch(buildConversationGetUrl(effectConvId), { headers: getAuthHeaders() });
         if (again.ok && conversationIdRef.current === effectConvId) {
           const updatedConv = await again.json();
           setConversation(updatedConv);
+          applyMessageWindowFromApiPayload(setMessageWindowMeta, updatedConv);
           setMessages(rawMessagesToLocal(updatedConv.messages || []));
         }
       } finally {
@@ -2366,13 +2481,14 @@ export default function Chat({ routeConversationId }) {
                 setStreamingFromResume(false);
                 setThinkingStatus('');
                 setLoading(false);
-                const reloadResponse = await fetch(`${API_BASE}/conversations/${streamConvId}`, {
+                const reloadResponse = await fetch(buildConversationGetUrl(streamConvId), {
                   headers: getAuthHeaders(),
                   signal: streamAc.signal,
                 });
                 if (reloadResponse.ok && conversationIdRef.current === streamConvId) {
                   const updatedConv = await reloadResponse.json();
                   setConversation(updatedConv);
+                  applyMessageWindowFromApiPayload(setMessageWindowMeta, updatedConv);
                   setMessages(rawMessagesToLocal(updatedConv.messages || []));
                   window.dispatchEvent(new Event('conversation-updated'));
                 }
@@ -2397,7 +2513,7 @@ export default function Chat({ routeConversationId }) {
                   ]);
                 }
 
-                const reloadResponse = await fetch(`${API_BASE}/conversations/${streamConvId}`, {
+                const reloadResponse = await fetch(buildConversationGetUrl(streamConvId), {
                   headers: getAuthHeaders(),
                   signal: streamAc.signal,
                 });
@@ -2405,6 +2521,7 @@ export default function Chat({ routeConversationId }) {
                   const updatedConv = await reloadResponse.json();
                   if (conversationIdRef.current === streamConvId) {
                     setConversation(updatedConv);
+                    applyMessageWindowFromApiPayload(setMessageWindowMeta, updatedConv);
                     setMessages(rawMessagesToLocal(updatedConv.messages || []));
                     window.dispatchEvent(new Event('conversation-updated'));
                   }
@@ -2937,13 +3054,14 @@ export default function Chat({ routeConversationId }) {
                     setStreamingFromResume(false);
                     setThinkingStatus('');
                     setLoading(false);
-                    const reloadResponse = await fetch(`${API_BASE}/conversations/${streamConvId}`, {
+                    const reloadResponse = await fetch(buildConversationGetUrl(streamConvId), {
                       headers: getAuthHeaders(),
                       signal: streamAc.signal,
                     });
                     if (reloadResponse.ok && conversationIdRef.current === streamConvId) {
                       const updatedConv = await reloadResponse.json();
                       setConversation(updatedConv);
+                      applyMessageWindowFromApiPayload(setMessageWindowMeta, updatedConv);
                       setMessages(rawMessagesToLocal(updatedConv.messages || []));
                       window.dispatchEvent(new Event('conversation-updated'));
                     }
@@ -2956,7 +3074,7 @@ export default function Chat({ routeConversationId }) {
                     setStreamingFromResume(false);
                     setThinkingStatus('');
                     setMessages((prev) => [...prev, { role: 'assistant', content: assistantMessageContent, blocks: mergeDocumentBlocks(localAssistantBlocks) }]);
-                    const reloadResponse = await fetch(`${API_BASE}/conversations/${streamConvId}`, {
+                    const reloadResponse = await fetch(buildConversationGetUrl(streamConvId), {
                       headers: getAuthHeaders(),
                       signal: streamAc.signal,
                     });
@@ -2964,6 +3082,7 @@ export default function Chat({ routeConversationId }) {
                       const updatedConv = await reloadResponse.json();
                       if (conversationIdRef.current === streamConvId) {
                         setConversation(updatedConv);
+                        applyMessageWindowFromApiPayload(setMessageWindowMeta, updatedConv);
                         setMessages(rawMessagesToLocal(updatedConv.messages || []));
                         window.dispatchEvent(new Event('conversation-updated'));
                       }
@@ -3139,12 +3258,20 @@ export default function Chat({ routeConversationId }) {
         rawMessages: conversation?.messages,
         contextSummaries: conversation?.context_summaries,
         activeContextSummaryId: conversation?.active_context_summary_id,
+        rawViewOffset: messageWindowMeta != null ? messageWindowMeta.viewStart : 0,
+        rawTotal:
+          messageWindowMeta != null
+            ? messageWindowMeta.total
+            : Array.isArray(conversation?.messages)
+              ? conversation.messages.length
+              : 0,
       }),
     [
       messages.length,
       conversation?.messages,
       conversation?.context_summaries,
       conversation?.active_context_summary_id,
+      messageWindowMeta,
     ],
   );
 
@@ -3319,6 +3446,14 @@ export default function Chat({ routeConversationId }) {
               <ChatScrollRootContext.Provider value={chatMessagesScrollRef}>
               <div className="chat-messages" ref={chatMessagesScrollRef}>
                 <div className="chat-messages-inner">
+                  {messageWindowMeta?.hasOlder ? (
+                    <div
+                      className="chat-load-older-hint"
+                      aria-live={loadingOlderMessages ? 'polite' : 'off'}
+                    >
+                      {loadingOlderMessages ? '加载更早消息…' : '上滚加载更早消息'}
+                    </div>
+                  ) : null}
                   <ChatMessagesThread
                     messagesEndRef={messagesEndRef}
                     virtualMessageListRef={virtualMessageListRef}
