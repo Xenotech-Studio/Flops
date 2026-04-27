@@ -36,7 +36,7 @@ function createToolTestOnAborted(toolName, setLoading, setLiveBlock, setResult, 
     setResult(r);
     setLiveBlock((prev) =>
       prev
-        ? { ...prev, status: 'completed', result: r }
+        ? mergeToolTestStreamFinalBlock(prev, toolName, { arguments: prev.arguments }, r)
         : {
             type: 'tool',
             tool_name: toolName,
@@ -425,6 +425,15 @@ function buildSimulateBlock(toolName, requestPayload, result) {
     arguments: argsStr,
     result: result,
   };
+}
+
+/** 流式 tool_result_chunk 合并的字段（如 attachment_transfer）在最终 tool_result 到达时不应被整份覆盖 */
+function mergeToolTestStreamFinalBlock(prev, toolName, payload, res) {
+  if (!prev) return buildSimulateBlock(toolName, payload, res);
+  const base =
+    prev.result != null && typeof prev.result === 'object' && !Array.isArray(prev.result) ? prev.result : {};
+  const finalRes = res != null && typeof res === 'object' && !Array.isArray(res) ? res : {};
+  return { ...prev, status: 'completed', result: { ...base, ...finalRes } };
 }
 
 // ---------- 结果展示：仅渲染当前 tab 的内容体（供 ToolTestResultPanel 使用） ----------
@@ -1324,7 +1333,7 @@ function SearchTestPanel({ domainPath, toolName, getAuthHeaders, paramsSidebarWi
       onResult: (res, payload) => {
         setResult(res);
         setLastRequest(payload);
-        setLiveBlock((prev) => (prev ? { ...prev, status: 'completed', result: res } : buildSimulateBlock(toolName, payload, res)));
+        setLiveBlock((prev) => mergeToolTestStreamFinalBlock(prev, toolName, payload, res));
         setLoading(false);
       },
       onError: (msg) => {
@@ -1468,7 +1477,7 @@ function ReadPagesTestPanel({ domainPath, toolName, getAuthHeaders, paramsSideba
       onResult: (res, payload) => {
         setResult(res);
         setLastRequest(payload);
-        setLiveBlock((prev) => (prev ? { ...prev, status: 'completed', result: res } : buildSimulateBlock(toolName, payload, res)));
+        setLiveBlock((prev) => mergeToolTestStreamFinalBlock(prev, toolName, payload, res));
         setLoading(false);
       },
       onError: (msg) => {
@@ -1586,7 +1595,7 @@ function FetchPagesPlainTestPanel({ domainPath, toolName, getAuthHeaders, params
       onResult: (res, payload) => {
         setResult(res);
         setLastRequest(payload);
-        setLiveBlock((prev) => (prev ? { ...prev, status: 'completed', result: res } : buildSimulateBlock(toolName, payload, res)));
+        setLiveBlock((prev) => mergeToolTestStreamFinalBlock(prev, toolName, payload, res));
         setLoading(false);
       },
       onError: (msg) => {
@@ -1824,9 +1833,7 @@ function PlanningTestPanel({ domainPath, toolName, getAuthHeaders, paramsSidebar
       onResult: (res, payload) => {
         setResult(res);
         setLastRequest(payload);
-        setLiveBlock((prev) =>
-          prev ? { ...prev, status: 'completed', result: res } : buildSimulateBlock(toolName, payload, res),
-        );
+        setLiveBlock((prev) => mergeToolTestStreamFinalBlock(prev, toolName, payload, res));
         setLoading(false);
       },
       onError: (msg) => {
@@ -2050,7 +2057,7 @@ function FlowDocTestPanel({ domainPath, toolName, getAuthHeaders, paramsSidebarW
       onResult: (res, payload) => {
         setResult(res);
         setLastRequest(payload);
-        setLiveBlock((prev) => (prev ? { ...prev, status: 'completed', result: res } : buildSimulateBlock(toolName, payload, res)));
+        setLiveBlock((prev) => mergeToolTestStreamFinalBlock(prev, toolName, payload, res));
         setLoading(false);
       },
       onError: (msg) => {
@@ -2336,7 +2343,7 @@ function DevToolsTestPanel({ domainPath, toolName, getAuthHeaders, paramsSidebar
       onResult: (res, payload) => {
         setResult(res);
         setLastRequest(payload);
-        setLiveBlock((prev) => (prev ? { ...prev, status: 'completed', result: res } : buildSimulateBlock(toolName, payload, res)));
+        setLiveBlock((prev) => mergeToolTestStreamFinalBlock(prev, toolName, payload, res));
         setLoading(false);
       },
       onError: (msg) => {
@@ -2448,7 +2455,7 @@ function GeneralAstroTestPanel({ domainPath, toolName, getAuthHeaders, paramsSid
       onResult: (res, payload) => {
         setResult(res);
         setLastRequest(payload);
-        setLiveBlock((prev) => (prev ? { ...prev, status: 'completed', result: res } : buildSimulateBlock(toolName, payload, res)));
+        setLiveBlock((prev) => mergeToolTestStreamFinalBlock(prev, toolName, payload, res));
         setLoading(false);
       },
       onError: (msg) => {
@@ -2665,7 +2672,7 @@ function ExecutorToolTestPanel({ domainPath, toolName, getAuthHeaders, executorI
       onResult: (res, payload) => {
         setResult(res);
         setLastRequest(payload);
-        setLiveBlock((prev) => (prev ? { ...prev, status: 'completed', result: res } : buildSimulateBlock(toolName, payload, res)));
+        setLiveBlock((prev) => mergeToolTestStreamFinalBlock(prev, toolName, payload, res));
         setLoading(false);
       },
       onError: (msg) => {

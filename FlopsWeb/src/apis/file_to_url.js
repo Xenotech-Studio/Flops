@@ -4,8 +4,8 @@
 export function uploadFileToURL(file, folder, callback, onProgress) {
   const url = '/api/file_to_url'
   const formData = new FormData()
-  formData.append('file', file)
   formData.append('folder', folder)
+  formData.append('file', file)
 
   const xhr = new XMLHttpRequest()
 
@@ -66,8 +66,8 @@ export function uploadFileForChatApi(file, opts = {}, onProgress) {
     const uploadPath = '/api/file_to_url'
     const uploadUrl = root ? `${root}${uploadPath}` : uploadPath
     const fd = new FormData()
-    fd.append('file', file)
     fd.append('folder', '')
+    fd.append('file', file)
     const xhr = new XMLHttpRequest()
     xhr.open('POST', uploadUrl)
     const headers = { ...(opts?.headers || {}) }
