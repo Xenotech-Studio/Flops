@@ -8,7 +8,7 @@ import {
   getAllowlistProviderKeyFromModelId,
   providerKeyLabel,
 } from '../utils/models.js';
-import { useAuthContext } from '../userSystem/app/index.js';
+import { useAuthContext, ChangePasswordModal } from '../userSystem/app/index.js';
 import { useDisplaySettings } from '../context/DisplaySettingsContext.jsx';
 import AccountMenu from '../components/AccountMenu';
 import FieldTemplateBar from '../components/FieldTemplateBar';
@@ -233,6 +233,7 @@ export default function Settings() {
   const [usageErr, setUsageErr] = useState(null);
   const [usageLoading, setUsageLoading] = useState(true);
   const [activeSection, setActiveSection] = useState(readInitialActiveSectionFromLocation);
+  const [changePasswordOpen, setChangePasswordOpen] = useState(false);
 
   const [agentIds, setAgentIds] = useState([]);
   const [agentReorderMode, setAgentReorderMode] = useState(false);
@@ -1484,6 +1485,20 @@ export default function Settings() {
           {activeSection === 'prefs' ? (
             <div className="settings-sections">
               <section className="settings-card">
+                <h2 className="settings-card-title">账号与安全</h2>
+                <p className="settings-card-desc">
+                  修改登录密码需验证当前密码；成功后可在各端使用新密码登录。
+                </p>
+                <button
+                  type="button"
+                  className="settings-refresh-usage"
+                  onClick={() => setChangePasswordOpen(true)}
+                >
+                  更改密码
+                </button>
+              </section>
+
+              <section className="settings-card">
                 <h2 className="settings-card-title">外观</h2>
                 <p className="settings-card-desc">选择浅色、深色，或跟随系统/浏览器的配色偏好。</p>
                 <fieldset className="settings-currency-fieldset" disabled={!prefsLoaded}>
@@ -2281,6 +2296,11 @@ export default function Settings() {
         </main>
       </div>
 
+      <ChangePasswordModal
+        open={changePasswordOpen}
+        onClose={() => setChangePasswordOpen(false)}
+        userId={user?.id != null ? String(user.id) : ''}
+      />
     </div>
   );
 }
