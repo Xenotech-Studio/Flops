@@ -9,6 +9,7 @@ import uuid
 import time
 import os
 import asyncio
+import queue
 import contextvars
 import copy
 import logging
@@ -26,7 +27,16 @@ from collections.abc import AsyncIterator
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from types import SimpleNamespace
 from pathlib import Path
-from user_system import register_user_apis, init_user_redis, file_to_url, bytes_to_cos_url, create_get_current_user_id_dependency, check_access_token, get_user_id_from_token
+from user_system import (
+    register_user_apis,
+    init_user_redis,
+    file_to_url,
+    bytes_to_cos_url,
+    multipart_upload_from_chunk_queue,
+    create_get_current_user_id_dependency,
+    check_access_token,
+    get_user_id_from_token,
+)
 try:
     # config.py 被 gitignore，真实管理员列表应只放这里
     from config import ADMIN_USER_IDS as _ADMIN_USER_IDS  # type: ignore
@@ -3863,9 +3873,8 @@ def _f2u_progress_begin_post(request: Request, pid: str, user_id: str) -> Any:
         r_user,
         pid,
         {
-            "phase": "preparing",
-            "bytes_done": 0,
-            "bytes_total": None,
+            "server_receive": {"bytes_done": 0, "bytes_total": None, "done": False},
+            "cos_upload": {"bytes_done": 0, "bytes_total": None, "done": False},
             "done": False,
             "error": None,
         },
@@ -3873,39 +3882,56 @@ def _f2u_progress_begin_post(request: Request, pid: str, user_id: str) -> Any:
     return r_user
 
 
-def _f2u_progress_cos_start(r_user: Any, pid: str, total: int) -> None:
-    _f2u_progress_set_json(
-        r_user,
-        pid,
-        {
-            "phase": "cos_upload",
-            "bytes_done": 0,
-            "bytes_total": int(total),
-            "done": False,
-            "error": None,
-        },
-    )
-
-
-def _f2u_progress_cos_bytes(r_user: Any, pid: str, done: int, total: int) -> None:
+def _f2u_progress_server_receive_bytes(r_user: Any, pid: str, done: int, total: Optional[int]) -> None:
     cur = _f2u_progress_get_json(r_user, pid) or {}
-    cur["phase"] = "cos_upload"
-    cur["bytes_done"] = int(done)
-    cur["bytes_total"] = int(total)
-    cur["done"] = False
+    prev_sr = cur.get("server_receive")
+    sr: Dict[str, Any] = dict(prev_sr) if isinstance(prev_sr, dict) else {}
+    sr["bytes_done"] = int(done)
+    if total is not None:
+        sr["bytes_total"] = int(total)
+    sr["done"] = False
+    cur["server_receive"] = sr
+    if not isinstance(cur.get("cos_upload"), dict):
+        cur["cos_upload"] = {"bytes_done": 0, "bytes_total": None, "done": False}
+    _f2u_progress_set_json(r_user, pid, cur)
+
+
+def _f2u_progress_server_receive_done(r_user: Any, pid: str, total: int) -> None:
+    t = int(total)
+    cur = _f2u_progress_get_json(r_user, pid) or {}
+    prev_sr = cur.get("server_receive")
+    sr: Dict[str, Any] = dict(prev_sr) if isinstance(prev_sr, dict) else {}
+    sr["bytes_done"] = t
+    sr["bytes_total"] = t
+    sr["done"] = True
+    cur["server_receive"] = sr
+    prev_cu = cur.get("cos_upload")
+    cu: Dict[str, Any] = dict(prev_cu) if isinstance(prev_cu, dict) else {}
+    cu["bytes_total"] = t
+    cur["cos_upload"] = cu
+    _f2u_progress_set_json(r_user, pid, cur)
+
+
+def _f2u_progress_cos_uploaded_bytes(r_user: Any, pid: str, done: int) -> None:
+    cur = _f2u_progress_get_json(r_user, pid) or {}
+    prev_cu = cur.get("cos_upload")
+    cu: Dict[str, Any] = dict(prev_cu) if isinstance(prev_cu, dict) else {}
+    cu["bytes_done"] = int(done)
+    cu["done"] = False
+    cur["cos_upload"] = cu
     if "error" not in cur:
         cur["error"] = None
     _f2u_progress_set_json(r_user, pid, cur)
 
 
-def _f2u_progress_finish_ok(r_user: Any, pid: str, total: int) -> None:
+def _f2u_progress_finish_ok_dual(r_user: Any, pid: str, total: int) -> None:
+    t = int(total)
     _f2u_progress_set_json(
         r_user,
         pid,
         {
-            "phase": "cos_upload",
-            "bytes_done": int(total),
-            "bytes_total": int(total),
+            "server_receive": {"bytes_done": t, "bytes_total": t, "done": True},
+            "cos_upload": {"bytes_done": t, "bytes_total": t, "done": True},
             "done": True,
             "error": None,
         },
@@ -3914,6 +3940,11 @@ def _f2u_progress_finish_ok(r_user: Any, pid: str, total: int) -> None:
 
 def _f2u_progress_finish_err(r_user: Any, pid: str, err: str) -> None:
     cur = _f2u_progress_get_json(r_user, pid) or {}
+    for k in ("server_receive", "cos_upload"):
+        sub = cur.get(k)
+        d: Dict[str, Any] = dict(sub) if isinstance(sub, dict) else {}
+        d["done"] = True
+        cur[k] = d
     cur["done"] = True
     cur["error"] = str(err)[:800]
     _f2u_progress_set_json(r_user, pid, cur)
@@ -3924,7 +3955,7 @@ async def file_to_url_cos_progress(
     request: Request,
     progress_id: str = Query(...),
 ):
-    """SSE：轮询 Redis 中的 COS 上传进度（需 Bearer，且 progress_id 须已由同用户的 POST /api/file_to_url 登记）。"""
+    """SSE：轮询 Redis 中的 COS 上传进度（需 Bearer）。若尚无登记，则由本 GET 惰性登记，避免先于 multipart POST 到达时长期 404。"""
     pid = _f2u_normalize_progress_id(progress_id)
     user_id = _f2u_resolve_bearer_user_id(request)
     r_user = redis_client_user if redis_client_user else getattr(request.app.state, "redis_user", None)
@@ -3933,7 +3964,11 @@ async def file_to_url_cos_progress(
     okey = _f2u_prog_owner_key(pid)
     raw_o = r_user.get(okey)
     if not raw_o:
-        raise HTTPException(status_code=404, detail="Unknown progress_id")
+        # POST /api/file_to_url 的 begin_post 在 File/Form 解析之后才会执行，SSE 往往更早到达。
+        _f2u_progress_begin_post(request, pid, user_id)
+        raw_o = r_user.get(okey)
+    if not raw_o:
+        raise HTTPException(status_code=503, detail="Redis unavailable")
     owner = raw_o.decode("utf-8") if isinstance(raw_o, bytes) else str(raw_o)
     if owner != user_id:
         raise HTTPException(status_code=403, detail="progress_id not owned by current user")
@@ -3943,7 +3978,7 @@ async def file_to_url_cos_progress(
         for _ in range(48000):
             snap = _f2u_progress_get_json(r_user, pid)
             if snap is None:
-                yield f"data: {json.dumps({'phase': 'preparing', 'bytes_done': 0, 'bytes_total': None, 'done': False, 'error': None}, ensure_ascii=False)}\n\n"
+                yield f"data: {json.dumps({'server_receive': {'bytes_done': 0, 'bytes_total': None, 'done': False}, 'cos_upload': {'bytes_done': 0, 'bytes_total': None, 'done': False}, 'done': False, 'error': None}, ensure_ascii=False)}\n\n"
             else:
                 line = json.dumps(snap, ensure_ascii=False)
                 if line != last_json:
@@ -3966,8 +4001,9 @@ async def upload_file(
     """
     上传文件到云存储：
       - 接收文件和可选的文件夹名称
-      - 可选 progress_id（UUID）+ Authorization：将 COS 上传进度写入 Redis，供 GET /api/file_to_url/progress SSE 订阅
-      - 先异步读入正文（有大小上限），再在默认线程池内调用 COS SDK，避免阻塞事件循环
+      - 可选 progress_id（UUID）+ Authorization：Redis 双通道进度（服务端接收 multipart / COS multipart），
+        边收边传 COS；GET /api/file_to_url/progress SSE 订阅
+      - 无 progress_id：整体读入内存后单次上传（与旧行为一致）
       - 返回 JSON 格式的 {"url": "上传后的文件 URL"}
     """
     pid = _f2u_normalize_progress_id(progress_id)
@@ -3976,29 +4012,15 @@ async def upload_file(
         uid = _f2u_resolve_bearer_user_id(request)
         r_user = _f2u_progress_begin_post(request, pid, uid)
 
-    data = await _read_upload_file_bounded(file, _FILE_TO_URL_MAX_BYTES)
     safe_name = (file.filename or "file.bin").split("/")[-1] or "file.bin"
     ct = file.content_type
     ctype = ct.strip() if isinstance(ct, str) and ct.strip() else None
-    if pid and r_user:
-        _f2u_progress_cos_start(r_user, pid, len(data))
 
-    async with _file_to_url_upload_semaphore:
-        try:
+    if not pid:
+        data = await _read_upload_file_bounded(file, _FILE_TO_URL_MAX_BYTES)
+        async with _file_to_url_upload_semaphore:
 
-            def _cos_upload_task() -> str:
-                if pid and r_user:
-
-                    def _on_read(done: int, tot: int) -> None:
-                        _f2u_progress_cos_bytes(r_user, pid, done, tot)
-
-                    return bytes_to_cos_url(
-                        data,
-                        folder_name=folder,
-                        object_name=safe_name,
-                        content_type=ctype,
-                        on_body_read_progress=_on_read,
-                    )
+            def _cos_once() -> str:
                 return bytes_to_cos_url(
                     data,
                     folder_name=folder,
@@ -4006,11 +4028,64 @@ async def upload_file(
                     content_type=ctype,
                 )
 
-            result_url = await asyncio.to_thread(_cos_upload_task)
-            if pid and r_user:
-                _f2u_progress_finish_ok(r_user, pid, len(data))
+            result_url = await asyncio.to_thread(_cos_once)
+        return {"url": result_url}
+
+    async with _file_to_url_upload_semaphore:
+        q: queue.Queue = queue.Queue(maxsize=128)
+        loop = asyncio.get_running_loop()
+        rx_total = {"n": 0}
+
+        async def pump() -> None:
+            total_rx = 0
+            while True:
+                chunk = await file.read(256 * 1024)
+                if not chunk:
+                    await loop.run_in_executor(None, q.put, ("end", None))
+                    rx_total["n"] = total_rx
+                    if r_user:
+                        _f2u_progress_server_receive_done(r_user, pid, total_rx)
+                    break
+                if total_rx + len(chunk) > _FILE_TO_URL_MAX_BYTES:
+                    await loop.run_in_executor(None, q.put, ("err", "too_large"))
+                    break
+                total_rx += len(chunk)
+                if r_user:
+                    _f2u_progress_server_receive_bytes(r_user, pid, total_rx, None)
+                await loop.run_in_executor(
+                    None,
+                    lambda b=bytes(chunk): q.put(("data", b)),
+                )
+
+        def _cos_run() -> str:
+            return multipart_upload_from_chunk_queue(
+                q,
+                folder_name=folder,
+                object_name=safe_name,
+                content_type=ctype,
+                on_cos_bytes=(
+                    (lambda n: _f2u_progress_cos_uploaded_bytes(r_user, pid, n)) if r_user else None
+                ),
+            )
+
+        cos_future = loop.run_in_executor(None, _cos_run)
+        try:
+            await pump()
+            result_url = await cos_future
+            if r_user:
+                _f2u_progress_finish_ok_dual(r_user, pid, rx_total["n"])
+        except ValueError as ve:
+            msg = str(ve)
+            if r_user:
+                _f2u_progress_finish_err(r_user, pid, msg)
+            if msg == "too_large":
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"File too large (max {_FILE_TO_URL_MAX_BYTES} bytes)",
+                ) from ve
+            raise HTTPException(status_code=400, detail=msg) from ve
         except Exception as e:
-            if pid and r_user:
+            if r_user:
                 _f2u_progress_finish_err(r_user, pid, str(e))
             raise
     return {"url": result_url}

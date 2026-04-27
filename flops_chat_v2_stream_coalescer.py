@@ -90,6 +90,21 @@ def apply_tool_result_patches(result: Any, patches: Any) -> Dict[str, Any]:
     return out
 
 
+def _merge_attachment_transfer(prev_at: Any, inc_at: Any) -> Dict[str, Any]:
+    """合并 stream_meta 分条上报的 attachment_transfer（含 server_receive / cos_upload 子对象）。"""
+    out: Dict[str, Any] = dict(prev_at) if isinstance(prev_at, dict) else {}
+    if not isinstance(inc_at, dict):
+        return out
+    for k, v in inc_at.items():
+        if k in ("server_receive", "cos_upload") and isinstance(v, dict):
+            base = out.get(k)
+            bdict = dict(base) if isinstance(base, dict) else {}
+            out[k] = {**bdict, **v}
+        elif v is not None:
+            out[k] = v
+    return out
+
+
 def merge_tool_result_chunk(
     prev_result: Optional[Dict[str, Any]], chunk: Dict[str, Any]
 ) -> Dict[str, Any]:
@@ -102,7 +117,11 @@ def merge_tool_result_chunk(
     if isinstance(chunk.get("stdout_append"), str):
         result["stdout"] = str(result.get("stdout") or "") + chunk["stdout_append"]  # type: ignore[index]
     if chunk.get("set") is not None and isinstance(chunk["set"], dict):
-        s = chunk["set"]
+        s = dict(chunk["set"])
+        if "attachment_transfer" in s:
+            s["attachment_transfer"] = _merge_attachment_transfer(
+                result.get("attachment_transfer"), s["attachment_transfer"]
+            )
         result = {**result, **s}
     if chunk.get("readings_by_url") is not None and isinstance(chunk.get("readings_by_url"), dict):
         rbu = chunk["readings_by_url"]  # type: ignore[assignment]
