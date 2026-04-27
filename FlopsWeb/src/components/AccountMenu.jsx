@@ -1,6 +1,11 @@
 import { useState, useRef, useEffect } from 'react';
 import { Link } from 'react-router-dom';
-import { useAuthContext, EditProfileModal, ChangePasswordModal } from '../userSystem/app/index.js';
+import {
+  useAuthContext,
+  EditProfileModal,
+  ChangePasswordModal,
+  AccountSecurityModal,
+} from '../userSystem/app/index.js';
 import { settingsSectionHref } from '../constants/settingsNavigation.js';
 import './AccountMenu.css';
 
@@ -26,6 +31,7 @@ export default function AccountMenu({ user, onLogout, className = '', variant = 
   const [open, setOpen] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
   const [passwordOpen, setPasswordOpen] = useState(false);
+  const [securityOpen, setSecurityOpen] = useState(false);
   const menuRef = useRef(null);
 
   useEffect(() => {
@@ -149,6 +155,17 @@ export default function AccountMenu({ user, onLogout, className = '', variant = 
 
           <button
             type="button"
+            className="account-menu-profile-button"
+            onClick={() => {
+              setOpen(false);
+              setSecurityOpen(true);
+            }}
+          >
+            账号安全
+          </button>
+
+          <button
+            type="button"
             className="account-menu-logout"
             onClick={handleLogoutClick}
             role="menuitem"
@@ -171,6 +188,13 @@ export default function AccountMenu({ user, onLogout, className = '', variant = 
         open={passwordOpen}
         onClose={() => setPasswordOpen(false)}
         userId={user?.id != null ? String(user.id) : ''}
+      />
+
+      <AccountSecurityModal
+        open={securityOpen}
+        onClose={() => setSecurityOpen(false)}
+        userId={user?.id != null ? String(user.id) : ''}
+        onRevokedCurrentSession={checkAuth}
       />
     </div>
   );
