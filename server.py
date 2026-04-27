@@ -3761,7 +3761,7 @@ try:
     from config import FILE_TO_URL_MAX_BYTES as _FILE_TO_URL_MAX_BYTES  # type: ignore
     _FILE_TO_URL_MAX_BYTES = max(1024, int(_FILE_TO_URL_MAX_BYTES))
 except Exception:
-    _FILE_TO_URL_MAX_BYTES = 52_428_800
+    _FILE_TO_URL_MAX_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB，与 config / nginx 部署约定一致
 try:
     from config import FILE_TO_URL_MAX_CONCURRENT as _FILE_TO_URL_MAX_CONCURRENT  # type: ignore
     _FILE_TO_URL_MAX_CONCURRENT = max(1, int(_FILE_TO_URL_MAX_CONCURRENT))
@@ -5985,6 +5985,10 @@ LOCAL_EXECUTOR_TOOLS = [
                     "folder": {
                         "type": "string",
                         "description": "可选。COS 对象键的前缀子目录，对应 /api/file_to_url 的 form 字段 folder。",
+                    },
+                    "timeout_seconds": {
+                        "type": "integer",
+                        "description": "可选。上传 HTTP 超时秒数，默认 7200，上限与执行端工具超时 cap 一致；大文件可适当增大。",
                     },
                 },
                 "required": [],
