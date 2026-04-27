@@ -155,14 +155,21 @@ function approxChineseChars(n) {
   return `${s.replace(/\.0+$/, '').replace(/(\.\d*?)0+$/, '$1')}万`;
 }
 
-/** L1 合计：主 system + tools JSON + 摘要注入 + 消息尾；分母 = verbatim_max_chars（配置 [MIN,MAX] 之 MAX，即合计上限）。 */
+/** L1 合计：主 system + tools JSON + 摘要注入 + 消息尾；分母优先 verbatim_hard_max_chars，缺省回退 verbatim_max_chars（软上限）。 */
 function contextProjectionCombinedTotals(projection) {
   if (!projection || typeof projection !== 'object') return null;
   const primary = Number(projection.primary_system_l1_chars);
   const sumInj = Number(projection.summary_injection_l1_chars);
   const tail = Number(projection.verbatim_tail_l1_chars);
   const tools = Number(projection.tools_schema_l1_chars);
-  const cap = Number(projection.verbatim_max_chars);
+  const hardCap = Number(projection.verbatim_hard_max_chars);
+  const softCap = Number(projection.verbatim_max_chars);
+  const cap =
+    Number.isFinite(hardCap) && hardCap > 0
+      ? hardCap
+      : Number.isFinite(softCap) && softCap > 0
+        ? softCap
+        : NaN;
   const prim = Number.isFinite(primary) && primary > 0 ? primary : 0;
   const sumN = Number.isFinite(sumInj) && sumInj >= 0 ? sumInj : 0;
   const tailN = Number.isFinite(tail) && tail >= 0 ? tail : 0;

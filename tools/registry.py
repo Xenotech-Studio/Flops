@@ -47,7 +47,7 @@ DOMAIN_INFO = {
     },
     "/tools/on_executor/basic": {
         "name": "执行端基础工具包",
-        "description": "在已连接执行端上列目录、读/写/编辑文件、执行命令、PowerShell 语法参考(local_powershell_help)、专用删除、探测项目运行方式。需有在线执行端且打开本包后可用。",
+        "description": "在已连接执行端上读/写/改文件、列目录、跑命令、安全删除、查运行方式等；并支持**把本机上的文件变成与聊天里文件附件同类的可分享链接**，以及**把可下载的托管直链存到本机指定目录**（如桌面）。需有在线执行端且打开本包后可用。",
     },
     "/tools/on_executor/coding": {
         "name": "执行端编程工具包",
@@ -133,6 +133,12 @@ PACKAGE_SYSTEM_PROMPTS = {
 
 **绝对禁止**：不得跳过 `invoke_skill` 调用、仅凭技能名称猜测内容后直接执行任务。技能的具体指令只存在于 SKILL.md 中，必须先调用工具加载才能得到。""",
     "/tools/on_executor/basic": """## 执行端基础工具包（已打开）
+
+**何时用（优先对照）**
+- 用户说要把**本机/这台 Mac/办公电脑/执行端**上的**某个文件**「发到对话里」「当附件给你」「变链接给对方」「和点加号发文件一样」「喂给需要 URL 的导入」等 → 先能定位文件路径，再调 **local_file_to_attachment_url** 得到可公网访问的地址（与聊天附件同源）；**不要**在尚未用本包工具前，答复称「我没法从执行端把文件发成附件/分享链接」。
+- 用户要把**已给出的云存储直链或聊天里附件的 URL** 存到**本机**某文件夹（如桌面、项目目录）→ 调 **local_url_to_workspace_file**；仅允许常见腾讯云公网直链，其它来源不在本工具范围内。
+- 多机时先 **select_default_executor_for_current_session** 或带 **executor_id**，确保操作落在用户指的那台设备上。
+
 - 若本轮刚 **invoke** 了技能、且主文/可见性里出现 **references/、scripts/** 等，**别急着用自然语收尾**；**优先**用 **local_list_files** 扫技能根（见可见性/简报里的相对路径），再 **local_read_file** 1～多份；不必读全库。
 - local_list_files、local_powershell_help、local_read_file、local_write_file、local_edit_file、local_delete、local_exec_command、local_file_to_attachment_url（本地文件→COS 可分享 URL，与聊天附件同源）、local_url_to_workspace_file（*.myqcloud.com 直链→落本地目录）、local_detect_run_summary、local_typer_test、local_progress_test 均在当前对话默认或参数指定的执行端上执行；多机在线且未设置会话默认时须在调用中传 executor_id（或先 select_default_executor_for_current_session）。
 - 路径参数为相对 workspace_root 或绝对路径；文件类工具支持 path 或 file_path（二选一）。local_read_file 支持 offset/limit 分页续读；local_edit_file 为精确替换（old_string→new_string，可空表示删除）。不确定项目在何路径时可先用 local_list_files 在 workspace_root 下列一层再传。

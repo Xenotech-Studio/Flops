@@ -5,11 +5,16 @@
 - context_summaries：归档；选定 active 后会删掉 covers_exclusive_end 大于选定值的归档（更「激进」的旧摘要）
 - active_context_summary_id：当前用于 LLM 投影的一条
 - covers_exclusive_end = x：摘要覆盖 messages[0:x)，LLM 为 system 摘要 + messages[x:] 逐条展开（经 tool 协议对齐）
-- 配置 FLOPS_CONTEXT_COMPRESS_VERBATIM_{MIN,MAX}_CHARS：「进主模型 L1 口径」下 **合计** 字符数区间 [MIN, MAX]，
-  合计 = 主 system（与 chat 首条 system 同口径估算）+ tools JSON（与 build_available_tools_for_chat 同口径）
-  + 当前摘要注入（若有）+ 未压缩消息尾。
-- 当合计 > MAX 时触发压缩；切分点 x 取「在 [MIN,MAX] 内尽量多压摘要」即最大的可行 x（不可行时退化为尽量满足 MIN）
-- repair：先校验 active 是否长度合法且尾部字数在 [MIN,MAX]；否则在归档中选尾部在区间内的记录里 covers_exclusive_end 最大者，并 prune
+- 配置 FLOPS_CONTEXT_COMPRESS_VERBATIM_MIN_CHARS / MAX_CHARS（软上限）/ HARD_MAX_CHARS：「进主模型 L1 口径」下合计字符数。
+  合计 = 主 system + tools JSON + 当前摘要注入（若有）+ 未压缩消息尾。
+  切分与 repair 的区间上界为 **软上限**；**硬上限** 仅用于「是否阻塞等待排空压缩」。
+- 可选 FLOPS_CONTEXT_COMPRESS_VERBATIM_MIN_TAIL_CHARS / MIN_TAIL_MESSAGES：verbatim 尾部另需满足
+  至少若干 L1 字符与至少若干条 canonical 消息（user/assistant/tool 均计数）；全文不足时按实际放宽。
+- 软上限 FLOPS_CONTEXT_COMPRESS_VERBATIM_MAX_CHARS：合计超过则 **异步** 派发压缩（已有任务在跑则跳过）。
+- 硬上限 FLOPS_CONTEXT_COMPRESS_VERBATIM_HARD_MAX_CHARS（须 > 软上限）：合计超过则 **阻塞等待**
+  当前会话压缩任务跑完（无任务时同步跑一轮 worker），并刷新内存中的摘要字段后再继续主模型请求。
+- 切分点仍按 [MIN, 软上限] 计算（尽量使新合计落在该区间），且须满足尾部下限。
+- repair：先校验 active 是否长度合法且尾部与合计在约束内；否则在归档中选满足约束的记录里 covers_exclusive_end 最大者，并 prune
 
 启用与阈值：config.py（见 config_sample.py）。
 
@@ -17,8 +22,10 @@
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import threading
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -26,7 +33,11 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import litellm
 
 from tools.auxiliary_litellm import auxiliary_task_litellm_bundle
-from tools.conversation_redis_store import save_merged_conversation
+from tools.conversation_redis_store import (
+    append_compaction_record_and_set_active,
+    load_merged_conversation,
+    update_root_meta_active_summary_id,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -131,7 +142,7 @@ def verbatim_min_chars() -> int:
 
 
 def verbatim_max_chars_limit() -> int:
-    """L1 合计（主 system + 摘要注入 + 消息尾）上限；超过则触发压缩。未配置或非法时默认 100000。"""
+    """软上限：L1 合计超过则触发（异步）压缩。未配置或非法时默认 100000。"""
     if _flops_config is None:
         return 100_000
     v = getattr(_flops_config, "FLOPS_CONTEXT_COMPRESS_VERBATIM_MAX_CHARS", 100_000)
@@ -144,8 +155,28 @@ def verbatim_max_chars_limit() -> int:
     return mx
 
 
+def verbatim_hard_max_chars() -> int:
+    """
+    硬上限：L1 合计超过则须等待压缩完成后再继续主请求。
+    未配置时默认 软上限 + 50000；非法或 ≤ 软上限时抬到 软上限 + 1。
+    """
+    soft = verbatim_max_chars_limit()
+    if _flops_config is None:
+        return max(soft + 1, soft + 50_000)
+    v = getattr(_flops_config, "FLOPS_CONTEXT_COMPRESS_VERBATIM_HARD_MAX_CHARS", None)
+    if v is None:
+        return max(soft + 1, soft + 50_000)
+    try:
+        h = int(v)
+    except (TypeError, ValueError):
+        h = soft + 50_000
+    if h <= soft:
+        h = soft + 1
+    return h
+
+
 def verbatim_bounds() -> Tuple[int, int]:
-    """返回 (MIN, MAX)，且保证 MAX > MIN。"""
+    """返回 (MIN, 软上限 MAX)，且保证 MAX > MIN。切分与 repair 区间均对软上限。"""
     mn = verbatim_min_chars()
     mx = verbatim_max_chars_limit()
     if mx <= mn:
@@ -153,10 +184,76 @@ def verbatim_bounds() -> Tuple[int, int]:
     return mn, mx
 
 
+def verbatim_min_tail_chars() -> int:
+    """verbatim 尾部（tool 对齐后）至少保留的 L1 字符数；0 表示不启用。"""
+    return max(0, _cfg_int_nonneg("FLOPS_CONTEXT_COMPRESS_VERBATIM_MIN_TAIL_CHARS", 0))
+
+
+def verbatim_min_tail_messages() -> int:
+    """verbatim 尾部至少保留的 canonical 消息条数（任意 role）；0 表示不启用。"""
+    return max(0, _cfg_int_nonneg("FLOPS_CONTEXT_COMPRESS_VERBATIM_MIN_TAIL_MESSAGES", 0))
+
+
 def context_compress_verbatim_bounds() -> Dict[str, int]:
     """供管理接口等读取生效区间。"""
     mn, mx = verbatim_bounds()
-    return {"verbatim_min_chars": mn, "verbatim_max_chars": mx}
+    return {
+        "verbatim_min_chars": mn,
+        "verbatim_max_chars": mx,
+        "verbatim_hard_max_chars": verbatim_hard_max_chars(),
+        "verbatim_min_tail_chars": verbatim_min_tail_chars(),
+        "verbatim_min_tail_messages": verbatim_min_tail_messages(),
+    }
+
+
+def combined_projection_l1_chars(
+    conversation: dict,
+    primary_system_l1_chars: int,
+    tools_schema_l1_chars: int,
+    *,
+    format_metadata: Optional[Callable[[dict], str]] = None,
+) -> int:
+    """
+    与 chat_stream 压缩判定同口径的 L1 合计：主 system + tools + 摘要注入 + verbatim 尾。
+    （不含 inject_zwsp 等仅 LLM 侧的补丁。）
+    """
+    fmt = format_metadata or _default_format_metadata
+    prim = max(0, int(primary_system_l1_chars))
+    tools = max(0, int(tools_schema_l1_chars))
+    msgs_raw = conversation.get("messages")
+    msgs: List[dict] = msgs_raw if isinstance(msgs_raw, list) else []
+    if not msgs:
+        return prim + tools
+
+    tail_start = 0
+    inj = 0
+    active = _get_active_summary(conversation)
+    if active:
+        e = active.get("covers_exclusive_end")
+        summary_text = (active.get("summary_text") or "").strip()
+        if isinstance(e, int) and e >= 0 and e <= len(msgs) and summary_text:
+            tail_start = _adjust_tail_start_for_tool_protocol(msgs, e)
+            inj = len(SUMMARY_SYSTEM_TAG) + len(summary_text)
+
+    tail_c = _verbatim_slice_char_count(msgs, tail_start, len(msgs), fmt)
+    return prim + tools + inj + tail_c
+
+
+def refresh_compaction_state_from_redis(
+    redis_client: Any,
+    redis_key: str,
+    conversation: dict,
+) -> bool:
+    """
+    仅从 Redis 刷新 context_summaries / active_context_summary_id 到内存 conversation；
+    **不**覆盖 messages（避免未落库的新消息丢失）。
+    """
+    fresh = load_merged_conversation(redis_client, redis_key)
+    if not fresh:
+        return False
+    conversation["context_summaries"] = fresh.get("context_summaries") or []
+    conversation["active_context_summary_id"] = fresh.get("active_context_summary_id")
+    return True
 
 
 def build_context_projection_l1_for_api(conversation: dict) -> Dict[str, Any]:
@@ -192,6 +289,9 @@ def build_context_projection_l1_for_api(conversation: dict) -> Dict[str, Any]:
         "verbatim_tail_l1_chars": tail_chars,
         "verbatim_min_chars": bounds["verbatim_min_chars"],
         "verbatim_max_chars": bounds["verbatim_max_chars"],
+        "verbatim_hard_max_chars": bounds["verbatim_hard_max_chars"],
+        "verbatim_min_tail_chars": bounds["verbatim_min_tail_chars"],
+        "verbatim_min_tail_messages": bounds["verbatim_min_tail_messages"],
         "summary_injection_l1_chars": summary_injection,
         "total_projection_l1_chars": total_projection,
     }
@@ -318,6 +418,52 @@ def _verbatim_slice_char_count(
         if isinstance(m, dict):
             total += _projection_char_weight(m, format_metadata)
     return total
+
+
+def _suffix_l1_totals(
+    messages: List[dict],
+    format_metadata: Callable[[dict], str],
+) -> List[int]:
+    """suffix[i] = messages[i:] 的 L1 累计字符；suffix[len]=0。"""
+    L = len(messages)
+    suffix = [0] * (L + 1)
+    for i in range(L - 1, -1, -1):
+        m = messages[i]
+        w = _projection_char_weight(m, format_metadata) if isinstance(m, dict) else 0
+        suffix[i] = suffix[i + 1] + w
+    return suffix
+
+
+def _tail_verbatim_constraints_met(
+    messages: List[dict],
+    tail_start: int,
+    format_metadata: Callable[[dict], str],
+    *,
+    suffix: Optional[List[int]] = None,
+) -> bool:
+    """
+    tool 对齐后的尾起点 tail_start：检查是否满足 MIN_TAIL_CHARS / MIN_TAIL_MESSAGES。
+    会话不足时按「能保留的全文」放宽（条数取 min(配置, L)；字数取 min(配置, 全文尾 L1)）。
+    """
+    L = len(messages)
+    if tail_start < 0 or tail_start > L:
+        return False
+    cfg_c = verbatim_min_tail_chars()
+    cfg_m = verbatim_min_tail_messages()
+    if cfg_c <= 0 and cfg_m <= 0:
+        return True
+    suf = suffix if suffix is not None else _suffix_l1_totals(messages, format_metadata)
+    tail_msgs = L - tail_start
+    if cfg_m > 0:
+        need_m = min(cfg_m, L)
+        if tail_msgs < need_m:
+            return False
+    if cfg_c > 0:
+        whole = suf[0]
+        need_c = min(cfg_c, whole)
+        if suf[tail_start] < need_c:
+            return False
+    return True
 
 
 def _prune_context_summaries_above_exclusive_end(conversation: dict, cap_exclusive_end: int) -> bool:
@@ -453,6 +599,7 @@ def _try_rehome_context_summary_from_archive(
     lo_c, hi_c = verbatim_bounds()
     prim = max(0, int(primary_system_l1_chars))
     tools = max(0, int(tools_schema_l1_chars))
+    suffix = _suffix_l1_totals(msgs, fmt)
 
     best_e: int = -1
     best_id: Optional[str] = None
@@ -471,7 +618,10 @@ def _try_rehome_context_summary_from_archive(
         if not isinstance(sid, str) or not sid:
             continue
         inj = len(SUMMARY_SYSTEM_TAG) + len(st)
-        tail_chars = _verbatim_slice_char_count(msgs, e, msg_len, fmt)
+        ts = _adjust_tail_start_for_tool_protocol(msgs, e)
+        if not _tail_verbatim_constraints_met(msgs, ts, fmt, suffix=suffix):
+            continue
+        tail_chars = _verbatim_slice_char_count(msgs, ts, msg_len, fmt)
         combined = prim + tools + inj + tail_chars
         if combined < lo_c or combined > hi_c:
             continue
@@ -538,9 +688,11 @@ def repair_stale_context_summary(
     )
     if not stale_len:
         inj = _summary_injection_char_len_for_active(msgs, active)
-        tail_c = _verbatim_slice_char_count(msgs, end_exc, L, fmt)
+        tail_start = _adjust_tail_start_for_tool_protocol(msgs, end_exc)
+        tail_c = _verbatim_slice_char_count(msgs, tail_start, L, fmt)
         combined = prim + tools + inj + tail_c
-        if lo_c <= combined <= hi_c:
+        tail_ok = _tail_verbatim_constraints_met(msgs, tail_start, fmt)
+        if lo_c <= combined <= hi_c and tail_ok:
             return False
         logger.info(
             "context_compress: active combined=%s (primary=%s tools=%s inj=%s tail=%s) outside [%s,%s], trying archive rehome",
@@ -608,36 +760,27 @@ def _call_summary_llm(
     return (text or "").strip()
 
 
-def maybe_compress_and_update_conversation(
+def _plan_new_compaction(
     conversation: dict,
-    *,
-    main_model_id: str,
-    redis_client: Any,
-    redis_key: str,
-    request_id: str = "",
-    primary_system_l1_chars: int = 0,
-    tools_schema_l1_chars: int = 0,
-) -> Tuple[dict, bool]:
+    primary_system_l1_chars: int,
+    tools_schema_l1_chars: int,
+) -> Optional[Dict[str, Any]]:
     """
-    若满足阈值则生成新摘要、归档、更新 active；并写回 Redis。
-    canonical messages 永不删除。
+    只读：判断是否需要触发新的压缩 + 计算切分点。返回 None 表示不需要；否则返回:
+        {"prev_end": int, "prev_text": str, "new_until": int}
+    其中 messages[prev_end:new_until) 为本次要被吞进摘要的段；
+    messages[new_until:] 仍以 verbatim 进主模型。
     """
     if not context_compress_enabled():
-        return conversation, False
+        return None
+    msgs = conversation.get("messages")
+    if not isinstance(msgs, list) or len(msgs) < 2:
+        return None
 
+    fmt = _default_format_metadata
+    lo_c, hi_c = verbatim_bounds()
     prim = max(0, int(primary_system_l1_chars))
     tools = max(0, int(tools_schema_l1_chars))
-    repair_stale_context_summary(
-        conversation, primary_system_l1_chars=prim, tools_schema_l1_chars=tools
-    )
-    msgs = conversation.get("messages")
-    if not isinstance(msgs, list):
-        return conversation, False
-    if len(msgs) < 2:
-        return conversation, False
-
-    lo_c, hi_c = verbatim_bounds()
-    fmt = _default_format_metadata
 
     active = _get_active_summary(conversation)
     prev_end = 0
@@ -650,30 +793,419 @@ def maybe_compress_and_update_conversation(
     overhead = prim + tools + prev_inj
     tail_now = _verbatim_slice_char_count(msgs, prev_end, len(msgs), fmt)
     if overhead + tail_now <= hi_c:
-        return conversation, False
+        return None
 
-    new_until = _compute_ideal_covers_exclusive_end(msgs, lo_c, hi_c, fmt, overhead=overhead)
+    new_until = _compute_ideal_covers_exclusive_end(
+        msgs, lo_c, hi_c, fmt, overhead=overhead
+    )
     if new_until <= 0 or new_until >= len(msgs):
-        return conversation, False
+        return None
     if new_until <= prev_end:
-        logger.warning(
-            "[%s] context_compress: combined=%s > max=%s but ideal covers_exclusive_end=%s "
-            "does not advance past prev_end=%s; skip",
-            request_id,
-            overhead + tail_now,
-            hi_c,
-            new_until,
-            prev_end,
+        return None
+    return {"prev_end": prev_end, "prev_text": prev_text, "new_until": new_until}
+
+
+# ---------------------------------------------------------------------------
+# 异步压缩调度（fire-and-forget）：
+# - 同一会话同时只允许一个压缩任务进行中；新调度发现仍在跑则直接跳过。
+# - 后台任务：重新 load Redis 拿最新 conversation -> repair -> plan -> 调辅助 LLM ->
+#   通过 append_compaction_record_and_set_active 增量写回，**不**写 message:* 子键，
+#   避免与并发主请求互相覆盖造成消息丢失。
+# - 当前实现仅做进程内去重；多 worker 部署需在 _try_acquire_inflight 前再加 Redis 锁。
+# ---------------------------------------------------------------------------
+
+_inflight_lock = threading.Lock()
+_inflight_tasks: Dict[str, "asyncio.Task[Any]"] = {}
+
+
+def _inflight_key(user_id: str, conversation_id: str) -> str:
+    return f"{user_id}:{conversation_id}"
+
+
+def is_compaction_running(user_id: str, conversation_id: str) -> bool:
+    """供观测/测试使用：当前会话是否有进行中的压缩任务。"""
+    with _inflight_lock:
+        t = _inflight_tasks.get(_inflight_key(user_id, conversation_id))
+        return bool(t and not t.done())
+
+
+def borrow_inflight_compaction_task(
+    user_id: str, conversation_id: str
+) -> Optional["asyncio.Task[Any]"]:
+    """取出当前会话进行中的压缩 Task（可能已完成）；用于硬上限处 await。须在锁外 await。"""
+    with _inflight_lock:
+        return _inflight_tasks.get(_inflight_key(user_id, conversation_id))
+
+
+async def await_context_compaction_if_past_hard_limit(
+    *,
+    user_id: str,
+    conversation_id: str,
+    redis_client: Any,
+    redis_key: str,
+    conversation: dict,
+    main_model_id: str,
+    primary_system_l1_chars: int = 0,
+    tools_schema_l1_chars: int = 0,
+    request_id: str = "",
+    max_drain_rounds: int = 12,
+) -> None:
+    """
+    L1 合计 > 硬上限时：先 await 已在跑的压缩任务；若无则同步跑一轮 worker；
+    再从 Redis 刷新摘要字段到内存（不覆盖 messages），必要时 repair。
+    循环直到合计 ≤ 硬上限或无法继续规划压缩。
+    """
+    if not context_compress_enabled():
+        return
+    hard = verbatim_hard_max_chars()
+    prim = max(0, int(primary_system_l1_chars))
+    tools = max(0, int(tools_schema_l1_chars))
+    fmt = _default_format_metadata
+
+    def _combined() -> int:
+        return combined_projection_l1_chars(
+            conversation, prim, tools, format_metadata=fmt
         )
+
+    if _combined() <= hard:
+        return
+
+    logger.info(
+        "[%s] context_compress: L1 combined=%s > hard_max=%s, draining before LLM",
+        request_id,
+        _combined(),
+        hard,
+    )
+
+    rounds = max(1, int(max_drain_rounds))
+    for i in range(rounds):
+        if _combined() <= hard:
+            return
+
+        t = borrow_inflight_compaction_task(user_id, conversation_id)
+        if t is not None and not t.done():
+            try:
+                await t
+            except asyncio.CancelledError:
+                logger.info(
+                    "[%s] context_compress: inflight compaction cancelled", request_id
+                )
+        else:
+            result = await asyncio.to_thread(
+                _run_compaction_worker_sync,
+                redis_client=redis_client,
+                redis_key=redis_key,
+                main_model_id=main_model_id,
+                primary_system_l1_chars=prim,
+                tools_schema_l1_chars=tools,
+                request_id=f"{request_id}:hard-drain-{i}",
+            )
+            logger.info(
+                "[%s] context_compress hard-drain sync worker: %s", request_id, result
+            )
+
+        refresh_compaction_state_from_redis(redis_client, redis_key, conversation)
+        dirty = repair_stale_context_summary(
+            conversation, primary_system_l1_chars=prim, tools_schema_l1_chars=tools
+        )
+        if dirty:
+            try:
+                update_root_meta_active_summary_id(
+                    redis_client, redis_key, conversation.get("active_context_summary_id")
+                )
+            except Exception as e:
+                logger.warning(
+                    "[%s] context_compress hard-drain repair save failed: %s",
+                    request_id,
+                    e,
+                )
+
+        if _combined() <= hard:
+            return
+
+        if _plan_new_compaction(conversation, prim, tools) is None:
+            logger.warning(
+                "[%s] context_compress: combined=%s still > hard=%s; no further compaction plan",
+                request_id,
+                _combined(),
+                hard,
+            )
+            return
+
+    logger.warning(
+        "[%s] context_compress: combined=%s still > hard=%s after %s drain rounds",
+        request_id,
+        _combined(),
+        hard,
+        rounds,
+    )
+
+
+def schedule_async_compaction_if_idle(
+    *,
+    user_id: str,
+    conversation_id: str,
+    redis_client: Any,
+    redis_key: str,
+    main_model_id: str,
+    primary_system_l1_chars: int = 0,
+    tools_schema_l1_chars: int = 0,
+    request_id: str = "",
+    conversation_hint: Optional[dict] = None,
+) -> str:
+    """
+    若未启用、当前不需要压缩或已有进行中的任务，则不派发；否则在 event loop 中起后台 task。
+
+    返回字符串状态：
+        "disabled" / "no_event_loop" / "not_needed" / "running" / "scheduled"
+
+    `conversation_hint`：调用方手中的内存版 conversation 仅用于「初步」判定是否需要压缩，
+    避免不必要的 task 派发；后台任务内部仍会 **重新 load Redis** 重新计算切分点，所以
+    与该 hint 不一致也安全（hint 偏旧不会导致漏压，最多多调度一次但被 plan==None 跳过）。
+    """
+    if not context_compress_enabled():
+        return "disabled"
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return "no_event_loop"
+
+    if isinstance(conversation_hint, dict):
+        plan_hint = _plan_new_compaction(
+            conversation_hint, primary_system_l1_chars, tools_schema_l1_chars
+        )
+        if plan_hint is None:
+            return "not_needed"
+
+    inflight_key = _inflight_key(user_id, conversation_id)
+    with _inflight_lock:
+        existing = _inflight_tasks.get(inflight_key)
+        if existing is not None and not existing.done():
+            return "running"
+        task = loop.create_task(
+            _async_compaction_runner(
+                inflight_key=inflight_key,
+                redis_client=redis_client,
+                redis_key=redis_key,
+                main_model_id=main_model_id,
+                primary_system_l1_chars=primary_system_l1_chars,
+                tools_schema_l1_chars=tools_schema_l1_chars,
+                request_id=request_id,
+            )
+        )
+        _inflight_tasks[inflight_key] = task
+
+    def _done(t: "asyncio.Task[Any]") -> None:
+        with _inflight_lock:
+            cur = _inflight_tasks.get(inflight_key)
+            if cur is t:
+                _inflight_tasks.pop(inflight_key, None)
+        if t.cancelled():
+            logger.info(
+                "[%s] async context_compress task cancelled (key=%s)",
+                request_id,
+                inflight_key,
+            )
+            return
+        exc = t.exception()
+        if exc is not None:
+            logger.warning(
+                "[%s] async context_compress task raised: %s",
+                request_id,
+                exc,
+                exc_info=False,
+            )
+
+    task.add_done_callback(_done)
+    return "scheduled"
+
+
+async def _async_compaction_runner(
+    *,
+    inflight_key: str,
+    redis_client: Any,
+    redis_key: str,
+    main_model_id: str,
+    primary_system_l1_chars: int,
+    tools_schema_l1_chars: int,
+    request_id: str,
+) -> None:
+    started = datetime.now(timezone.utc)
+    try:
+        result = await asyncio.to_thread(
+            _run_compaction_worker_sync,
+            redis_client=redis_client,
+            redis_key=redis_key,
+            main_model_id=main_model_id,
+            primary_system_l1_chars=primary_system_l1_chars,
+            tools_schema_l1_chars=tools_schema_l1_chars,
+            request_id=request_id,
+        )
+    except Exception as e:
+        logger.warning(
+            "[%s] async context_compress worker raised: %s (key=%s)",
+            request_id,
+            e,
+            inflight_key,
+            exc_info=False,
+        )
+        return
+    elapsed = (datetime.now(timezone.utc) - started).total_seconds()
+    logger.info(
+        "[%s] async context_compress finished: %s (key=%s elapsed=%.2fs)",
+        request_id,
+        result,
+        inflight_key,
+        elapsed,
+    )
+
+
+def _run_compaction_worker_sync(
+    *,
+    redis_client: Any,
+    redis_key: str,
+    main_model_id: str,
+    primary_system_l1_chars: int,
+    tools_schema_l1_chars: int,
+    request_id: str,
+) -> str:
+    """
+    工作线程：
+      1. 从 Redis 重新 load 最新合并态（含主请求并发追加的消息）
+      2. repair（仅可能改 active_context_summary_id；用单字段写）
+      3. plan + LLM 出摘要 + 增量写新归档（不动 messages）
+    """
+    if not context_compress_enabled():
+        return "disabled"
+    conv = load_merged_conversation(redis_client, redis_key)
+    if not conv:
+        return "skip:no_conversation"
+
+    prim = max(0, int(primary_system_l1_chars))
+    tools = max(0, int(tools_schema_l1_chars))
+
+    repair_dirty = repair_stale_context_summary(
+        conv, primary_system_l1_chars=prim, tools_schema_l1_chars=tools
+    )
+    if repair_dirty:
+        try:
+            update_root_meta_active_summary_id(
+                redis_client, redis_key, conv.get("active_context_summary_id")
+            )
+        except Exception as e:
+            logger.warning(
+                "[%s] async context_compress repair save failed: %s",
+                request_id,
+                e,
+                exc_info=False,
+            )
+
+    plan = _plan_new_compaction(conv, prim, tools)
+    if plan is None:
+        return "skip:not_needed"
+
+    msgs = conv.get("messages") or []
+    transcript = serialize_messages_for_summary(
+        msgs, plan["prev_end"], plan["new_until"]
+    )
+    if len(transcript.strip()) < 200:
+        return "skip:short_transcript"
+
+    try:
+        if plan["prev_text"]:
+            user_prompt = _MERGE_PROMPT.format(
+                previous=plan["prev_text"], transcript=transcript
+            )
+        else:
+            user_prompt = _INITIAL_PROMPT.format(transcript=transcript)
+        summary_text = _call_summary_llm(user_prompt, main_model_id)
+    except Exception as e:
+        logger.warning(
+            "[%s] async context_compress LLM failed: %s",
+            request_id,
+            e,
+            exc_info=False,
+        )
+        return "skip:llm_error"
+
+    if not summary_text or len(summary_text) < 80:
+        return "skip:empty_summary"
+
+    new_id = f"cs-{uuid.uuid4().hex[:12]}"
+    old_active_id = conv.get("active_context_summary_id")
+    record = {
+        "id": new_id,
+        "created_at": _utc_iso(),
+        "summary_text": summary_text,
+        "covers_exclusive_end": plan["new_until"],
+        "supersedes": old_active_id if isinstance(old_active_id, str) else None,
+    }
+
+    try:
+        ok = append_compaction_record_and_set_active(
+            redis_client,
+            redis_key,
+            record=record,
+            prune_above_exclusive_end=plan["new_until"],
+            new_active_id=new_id,
+        )
+    except Exception as e:
+        logger.warning(
+            "[%s] async context_compress save failed: %s",
+            request_id,
+            e,
+            exc_info=False,
+        )
+        return "skip:save_error"
+
+    if not ok:
+        return "skip:save_skipped"
+
+    return f"ok:new_id={new_id} covers_exclusive_end={plan['new_until']}"
+
+
+def maybe_compress_and_update_conversation(
+    conversation: dict,
+    *,
+    main_model_id: str,
+    redis_client: Any,
+    redis_key: str,
+    request_id: str = "",
+    primary_system_l1_chars: int = 0,
+    tools_schema_l1_chars: int = 0,
+) -> Tuple[dict, bool]:
+    """
+    [DEPRECATED-同步入口，保留供旧调用方使用]
+    新代码请用 schedule_async_compaction_if_idle，避免在请求路径上阻塞 agent 循环。
+
+    本函数保持原有契约：满足阈值时同步生成新摘要、增量写归档（不再覆盖 messages 子键），
+    并把改动同步到内存 conversation。canonical messages 永不删除。
+    """
+    if not context_compress_enabled():
         return conversation, False
 
-    transcript = serialize_messages_for_summary(msgs, prev_end, new_until)
+    prim = max(0, int(primary_system_l1_chars))
+    tools = max(0, int(tools_schema_l1_chars))
+    repair_stale_context_summary(
+        conversation, primary_system_l1_chars=prim, tools_schema_l1_chars=tools
+    )
+
+    plan = _plan_new_compaction(conversation, prim, tools)
+    if plan is None:
+        return conversation, False
+    msgs = conversation.get("messages") or []
+
+    transcript = serialize_messages_for_summary(
+        msgs, plan["prev_end"], plan["new_until"]
+    )
     if len(transcript.strip()) < 200:
         return conversation, False
 
     try:
-        if prev_text:
-            user_prompt = _MERGE_PROMPT.format(previous=prev_text, transcript=transcript)
+        if plan["prev_text"]:
+            user_prompt = _MERGE_PROMPT.format(
+                previous=plan["prev_text"], transcript=transcript
+            )
         else:
             user_prompt = _INITIAL_PROMPT.format(transcript=transcript)
         summary_text = _call_summary_llm(user_prompt, main_model_id)
@@ -701,20 +1233,32 @@ def maybe_compress_and_update_conversation(
         "id": new_id,
         "created_at": _utc_iso(),
         "summary_text": summary_text,
-        "covers_exclusive_end": new_until,
+        "covers_exclusive_end": plan["new_until"],
         "supersedes": old_active_id if isinstance(old_active_id, str) else None,
     }
     summaries.append(record)
     conversation["active_context_summary_id"] = new_id
-    _prune_context_summaries_above_exclusive_end(conversation, new_until)
+    _prune_context_summaries_above_exclusive_end(conversation, plan["new_until"])
 
     try:
-        save_merged_conversation(redis_client, redis_key, conversation)
+        ok = append_compaction_record_and_set_active(
+            redis_client,
+            redis_key,
+            record=record,
+            prune_above_exclusive_end=plan["new_until"],
+            new_active_id=new_id,
+        )
+        if not ok:
+            logger.warning(
+                "[%s] context_compress: append_compaction_record skipped (no conv key?)",
+                request_id,
+            )
+            return conversation, False
         logger.info(
             "[%s] context_compress: new summary id=%s covers_exclusive_end=%s archived=%s",
             request_id,
             new_id,
-            new_until,
+            plan["new_until"],
             len(summaries),
         )
     except Exception as e:
@@ -781,15 +1325,14 @@ def _compute_ideal_covers_exclusive_end(
     overhead: int = 0,
 ) -> int:
     """
-    选尾起点下标 n（messages[n:] 逐字进模型，之前并进摘要），使合计 = overhead + suffix[n]。
+    选切分点下标 n（摘要覆盖 messages[0:n)，经 tool 对齐后尾部逐字进模型），使合计 ≈ overhead + suffix[tail_start]。
 
-    在存在 n 满足 min_c <= 合计 <= max_c 时：取 **最大的** 这样的 n（尽量多并进摘要），
-    使合计在可行区间内 **尽量低、贴近 min_c**；在每条消息 L1 权重大于 0 时，等价于：
-    当前合计 >= min_c，若尾再提前一条（n→n+1，再多并进一条）则合计 < min_c。
+    在存在 n 满足 min_c <= 合计 <= max_c 且满足 MIN_TAIL_* 时：取 **最大的** 这样的 n（尽量多并进摘要）。
+    合计用对齐后的尾起点 tail_start = adjust(n) 对应的 suffix[tail_start] 估算。
 
     overhead：主 system + tools + 当前摘要注入（压缩过程中对 n 不变的部分）。
-    若无 [min_c,max_c] 内切分：先尽量压到 <= max_c，再退化为 >= min_c 的最大 n。
-    最后经 tool 协议对齐尾起点（对齐后上述边际性质可能略有偏差）。
+    若无 [min_c,max_c] 内切分：先尽量压到 <= max_c，再退化为 >= min_c 的最大 n（均须满足尾部下限）。
+    返回值经 tool 协议对齐（与历史行为一致）。
     """
     L = len(messages)
     if L <= 0:
@@ -798,27 +1341,35 @@ def _compute_ideal_covers_exclusive_end(
     mc = max(0, min_c)
     xc = max(mc + 1, max_c)
 
-    suffix = [0] * (L + 1)
-    for i in range(L - 1, -1, -1):
-        m = messages[i]
-        w = _projection_char_weight(m, format_metadata) if isinstance(m, dict) else 0
-        suffix[i] = suffix[i + 1] + w
+    suffix = _suffix_l1_totals(messages, format_metadata)
+
+    def _tot_and_tail(n: int) -> Tuple[int, int]:
+        ts = _adjust_tail_start_for_tool_protocol(messages, n)
+        return oh + suffix[ts], ts
 
     raw = -1
     for n in range(L - 1, -1, -1):
-        s = oh + suffix[n]
-        if mc <= s <= xc:
+        tot, ts = _tot_and_tail(n)
+        if not _tail_verbatim_constraints_met(messages, ts, format_metadata, suffix=suffix):
+            continue
+        if mc <= tot <= xc:
             raw = n
             break
 
     if raw < 0:
         for n in range(L - 1, -1, -1):
-            if oh + suffix[n] <= xc:
+            tot, ts = _tot_and_tail(n)
+            if not _tail_verbatim_constraints_met(messages, ts, format_metadata, suffix=suffix):
+                continue
+            if tot <= xc:
                 raw = n
                 break
     if raw < 0:
         for n in range(L - 1, -1, -1):
-            if oh + suffix[n] >= mc:
+            tot, ts = _tot_and_tail(n)
+            if not _tail_verbatim_constraints_met(messages, ts, format_metadata, suffix=suffix):
+                continue
+            if tot >= mc:
                 raw = n
                 break
     if raw < 0:
