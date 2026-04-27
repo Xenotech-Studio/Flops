@@ -1615,6 +1615,19 @@ html[data-theme="dark"] .cowriter-doc-md-wrap:hover::-webkit-scrollbar-thumb:hov
   min-width: 0;
 }
 
+.chat-load-older-hint {
+  text-align: center;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--text-secondary, #6b7280);
+  padding: 4px 8px 0;
+  flex-shrink: 0;
+}
+
+html[data-theme="dark"] .chat-load-older-hint {
+  color: var(--text-secondary, #9ca3af);
+}
+
 /* 用户消息（含气泡外操作条）与下一条助手消息之间再收紧一点，不合并两行 UI */
 .chat-messages-inner > .user-bubble-wrap + .assistant-bubble-wrap {
   margin-top: -2px;

@@ -11416,6 +11416,42 @@ def _redis_set_conversation_json_for_api(r: Redis, key: str, conversation: dict)
     save_merged_conversation(r, key, conversation)
 
 
+# GET 会话 messages 分页：省略 messages_limit 时保持全量（旧客户端）；仍从 Redis 读整段 JSON，主要减少下行与浏览器解析。
+FLOPS_API_MESSAGES_MAX_LIMIT = 500
+
+
+def _flops_apply_messages_window(out: dict, messages_limit: Optional[int]) -> None:
+    """在 out 上原地设置 messages 与 messages_window；messages_limit 为 None 或 <=0 表示不裁剪。"""
+    raw = out.get("messages")
+    if not isinstance(raw, list):
+        out["messages"] = []
+        out["messages_window"] = {
+            "total": 0,
+            "returned_start": 0,
+            "returned_end": -1,
+            "has_older": False,
+        }
+        return
+    total = len(raw)
+    if messages_limit is None or messages_limit <= 0 or total <= messages_limit:
+        out["messages"] = list(raw)
+        out["messages_window"] = {
+            "total": total,
+            "returned_start": 0,
+            "returned_end": total - 1 if total else -1,
+            "has_older": False,
+        }
+        return
+    start = total - messages_limit
+    out["messages"] = raw[-messages_limit:]
+    out["messages_window"] = {
+        "total": total,
+        "returned_start": start,
+        "returned_end": total - 1,
+        "has_older": start > 0,
+    }
+
+
 def _estimate_chat_primary_system_prompt_chars(
     r: Optional[Redis],
     user_id: str,
@@ -11598,7 +11634,16 @@ def _merge_conv_meta_from_redis_meta_key(conversation: dict, r: Redis, key: str)
 
 
 @app.get("/api/conversations/{conversation_id}")
-async def get_conversation(conversation_id: str, user_id: str = Depends(get_current_user_id)):
+async def get_conversation(
+    conversation_id: str,
+    user_id: str = Depends(get_current_user_id),
+    messages_limit: Optional[int] = Query(
+        default=None,
+        ge=1,
+        le=FLOPS_API_MESSAGES_MAX_LIMIT,
+        description="仅返回末尾最多 N 条原始 messages；省略则全量（兼容旧客户端）",
+    ),
+):
     """获取单个对话的完整信息"""
     key = f"conversation:{user_id}:{conversation_id}"
     conversation = await asyncio.to_thread(
@@ -11637,7 +11682,52 @@ async def get_conversation(conversation_id: str, user_id: str = Depends(get_curr
     if _primary_chars is not None:
         proj["primary_system_l1_chars"] = _primary_chars
     out["context_projection_l1"] = proj
+    _flops_apply_messages_window(out, messages_limit)
     return out
+
+
+@app.get("/api/conversations/{conversation_id}/messages/before")
+async def get_conversation_messages_before(
+    conversation_id: str,
+    before_index: int = Query(
+        ...,
+        ge=1,
+        description="全量 messages 中的**开区间**上界：返回子数组 raw[0:before_index] 的尾部最多 limit 条",
+    ),
+    limit: int = Query(
+        default=200,
+        ge=1,
+        le=FLOPS_API_MESSAGES_MAX_LIMIT,
+        description="本次最多返回的原始消息条数",
+    ),
+    user_id: str = Depends(get_current_user_id),
+):
+    """
+    拉取更早的原始 messages 片段，与 GET 主接口 messages_window.returned_start 配合做上滚加载。
+    与主接口相同：仍从 Redis 读取整段会话再切片。
+    """
+    key = f"conversation:{user_id}:{conversation_id}"
+    conv = await asyncio.to_thread(
+        _redis_get_conversation_json_for_api, redis_client_user, key
+    )
+    if conv is None:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    raw = conv.get("messages")
+    if not isinstance(raw, list):
+        raw = []
+    total = len(raw)
+    n = min(before_index, total)
+    start = max(0, n - limit)
+    chunk = raw[start:n]
+    return {
+        "messages": chunk,
+        "window": {
+            "total": total,
+            "returned_start": start,
+            "returned_end": n - 1 if n else -1,
+            "has_older": start > 0,
+        },
+    }
 
 
 @app.post("/api/conversations/{conversation_id}/cowriter_layout")
