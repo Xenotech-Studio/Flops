@@ -90,8 +90,15 @@ function ChatMessagesThreadInner({
     onCompressClick = null,
     compressAriaLabel = null,
     cowriterFromDoc = undefined,
+    deferredMarkdownOverride,
   ) => {
     if (block.type === 'text') {
+      const deferredMd =
+        typeof deferredMarkdownOverride === 'boolean'
+          ? deferredMarkdownOverride
+          : keyPrefix === 'stream' || keyPrefix === 'stream-cont'
+            ? false
+            : undefined;
       return (
         <div key={`${keyPrefix}-text-${blockIdx}`} className="assistant-text-block">
           <MarkdownContent
@@ -112,6 +119,7 @@ function ChatMessagesThreadInner({
                 ? compressAriaLabel.trim()
                 : undefined
             }
+            deferredMarkdown={deferredMd}
           />
         </div>
       );

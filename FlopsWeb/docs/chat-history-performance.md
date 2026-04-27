@@ -14,7 +14,7 @@
 |----|------|------|
 | 1. 虚拟列表 | `FlopsWeb/src/components/VirtualMessageList.jsx`：对展平后的「逻辑行」使用 `@tanstack/react-virtual`；`Chat.jsx` 将 `ref={chatMessagesScrollRef}` 绑在 `.chat-messages` 上并传入子组件。`useVirtualizer` 的 `getScrollElement` 指向该节点，`measureElement` 行高、overscan 减轻快速滚动白屏。 | 已做 |
 | 2. 前缀和替代 slice/filter | 在 `VirtualMessageList` 内用 `userCountBefore` 一维前缀数组，O(n) 预计算 `afterUserIndex`，替代原 `messages.map` 内每次 `messages.slice(…).filter(… user …)`。 | 与 #1 同步落地 |
-| 3. 视口外 Markdown 降级 / 延迟 | 对屏外或首批条数做纯文本或 `content-visibility` 等，减少首帧 markdown 与 layout。 | 待评估 |
+| 3. 视口外 Markdown 降级 / 延迟 | `ChatScrollRootContext`（`Chat.jsx` 包住 `.chat-messages`）+ `MarkdownContent` 内 `IntersectionObserver`（root 为聊天滚动容器，未在根内则退回视口）：离屏时只渲染纯文本，入屏前约 360px（`rootMargin`）再跑 `react-markdown`+`remark-gfm`。流式 / `stream` / `stream-cont` / `pinContinueStream` 正文明文 `deferredMarkdown={false}`；压缩摘要弹层内 `deferredMarkdown={false}`。 | 已做 |
 | 4. 服务端分页 / 默认只拉最近 N 条 | 需 API 与产品约定，上滚再拉取更早。 | 待做 |
 | 5. `MarkdownContent` 稳定 props + memo | 长列表下减少父级重渲时重复跑 markdown。 | 待小步 |
 

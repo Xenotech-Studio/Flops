@@ -15,6 +15,7 @@ import {
   USAGE_HINT_INLINE_ELLIPSIS_CLASS,
   resolveContextCompressDividerPlacement,
   FlowDocItemMetaProvider,
+  ChatScrollRootContext,
 } from '../flops-chat-ui';
 import '../flops-chat-ui/chat-ui.css';
 import {
@@ -3131,10 +3132,6 @@ export default function Chat({ routeConversationId }) {
     return -1;
   }, [messages]);
 
-  const scrollToContextCompressAnchor = useCallback(() => {
-    scrollChatToContextCompressCentered(messagesEndRef);
-  }, []);
-
   const contextCompressPlacement = useMemo(
     () =>
       resolveContextCompressDividerPlacement({
@@ -3150,6 +3147,17 @@ export default function Chat({ routeConversationId }) {
       conversation?.active_context_summary_id,
     ],
   );
+
+  const scrollToContextCompressAnchor = useCallback(() => {
+    const doFine = () => {
+      scrollChatToContextCompressCentered(messagesEndRef);
+    };
+    if (virtualMessageListRef.current?.scrollToContextCompressAnchor) {
+      virtualMessageListRef.current.scrollToContextCompressAnchor(contextCompressPlacement, doFine);
+      return;
+    }
+    doFine();
+  }, [contextCompressPlacement]);
 
   return (
     <div className="chat-container">
@@ -3308,6 +3316,7 @@ export default function Chat({ routeConversationId }) {
               </div>
             ) : null}
             <div className="chat-body-main">
+              <ChatScrollRootContext.Provider value={chatMessagesScrollRef}>
               <div className="chat-messages" ref={chatMessagesScrollRef}>
                 <div className="chat-messages-inner">
                   <ChatMessagesThread
@@ -3344,6 +3353,7 @@ export default function Chat({ routeConversationId }) {
                   />
                 </div>
               </div>
+              </ChatScrollRootContext.Provider>
               <div className="chat-composer-wrap">
                 <div className="chat-composer-backdrop" aria-hidden="true" />
                 <div className="chat-composer-chrome-parent">
