@@ -4,7 +4,7 @@ from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from fastapi.middleware.cors import CORSMiddleware
 from redis import Redis
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import uuid
 import time
 import secrets
@@ -3791,21 +3791,34 @@ def _f2u_sanitize_cos_path_segment(s: str, max_len: int = 64) -> str:
     return t if t else "f"
 
 
+# 文件名中的分钟戳用固定东八区，与中国标准时间一致（无夏令时），避免纯 UTC 与本地观感差一天。
+_F2U_COS_FILENAME_TZ = timezone(timedelta(hours=8))
+
+
+def _f2u_cos_minute_stamp_for_filename(started_ms: int) -> str:
+    """上传开始时刻、东八区精确到分钟的 10 位 YYMMDDHHmm（例 2601021220），便于肉眼区分同名文件。"""
+    ms = int(started_ms) if int(started_ms) > 0 else int(time.time() * 1000)
+    sec = ms // 1000
+    return datetime.fromtimestamp(sec, tz=_F2U_COS_FILENAME_TZ).strftime("%y%m%d%H%M")
+
+
 def _f2u_compute_chat_object_key(
     *,
     upload_user_id: Optional[str],
     client_folder: str,
     progress_id: Optional[str],
     safe_name: str,
+    started_ms: int,
 ) -> Tuple[str, str]:
     """
     返回 (folder_prefix, object_name)，chat 上传专用的 COS 命名策略。
 
     设计：
-      - 已登录：CHAT_FILES/<user_seg>/[<client_folder>/]<8hex>_<原文件名>
+      - 已登录：CHAT_FILES/<user_seg>/[<client_folder>/]<8hex>_<YYMMDDHHmm>_<原文件名>
         * 用户根目录直接铺所有文件，不再为每次上传开独立子目录（每个子目录里只有一个文件没意义）
         * 8 位 hex 前缀防同名覆盖；优先取 progress_id 的 hex 前 8 位（聊天侧每次上传都有），
           无 progress_id（外部直传）则随机 token，URL 末段仍以原文件名结尾，便于人/工具识别
+        * 中间一段为东八区精确到分钟的 10 位时间（与示例 2601021220 同形），进一步降低同名同 URL 观感冲突
         * client_folder 仅一层、可选，用于 agent 自己分类（比如 "screenshots"）
       - 未登录：保留旧行为，仅用 client_folder 作前缀，object_name = 原文件名（兼容外部调用）
     """
@@ -3829,7 +3842,8 @@ def _f2u_compute_chat_object_key(
             pid_tail = (pid_tail + secrets.token_hex(8))[:8]
     else:
         pid_tail = secrets.token_hex(4)
-    return folder, f"{pid_tail}_{safe}"
+    minute = _f2u_cos_minute_stamp_for_filename(started_ms)
+    return folder, f"{pid_tail}_{minute}_{safe}"
 
 
 async def _read_upload_file_bounded(file: UploadFile, max_bytes: int) -> bytes:
@@ -4386,7 +4400,7 @@ async def upload_file(
       - 可选 expected_bytes（与 progress_id 同用）：Redis 中 bytes_total
       - 无 progress_id：整文件读入内存后单次上传（与旧行为一致）
       - form 域顺序：folder（可选）→ conversation_id（可选，目前不参与路径计算，保留供日志/未来用）→ file（必填）
-      - 已登录时 COS 路径为 CHAT_FILES/<user>/[folder/]<8hex>_原文件名（8hex 来自 progress_id 防同名覆盖）；未登录仅 folder 前缀（兼容）
+      - 已登录时 COS 路径为 CHAT_FILES/<user>/[folder/]<8hex>_<YYMMDDHHmm>_原文件名（东八区分钟 + progress_id 前缀）；未登录仅 folder 前缀（兼容）
       - 返回 JSON 格式的 {"url": "上传后的文件 URL"}
     """
     pid = _f2u_normalize_progress_id(progress_id)
@@ -4398,7 +4412,7 @@ async def upload_file(
     else:
         upload_uid = _f2u_try_bearer_user_id(request)
 
-    # 把「上传到 CHAT_FILES/<user>/[folder/]<8hex>_<原文件名>」这条策略注入流式上传函数；
+    # 把「上传到 CHAT_FILES/<user>/[folder/]<8hex>_<YYMMDDHHmm>_<原文件名>」这条策略注入流式上传函数；
     # 流式 multipart 处理本身不知道有 chat / user 这些概念，未来想加新入口（例如 avatars 走
     # AVATARS/<user>/<sha8>.png）只需要换一个 strategy 闭包传进去。
     def _chat_object_key_strategy(view: F2UStreamCtx) -> Tuple[str, str]:
@@ -4407,6 +4421,7 @@ async def upload_file(
             client_folder=view.client_folder,
             progress_id=view.progress_id,
             safe_name=view.safe_name,
+            started_ms=view.started_ms,
         )
 
     async with _file_to_url_upload_semaphore:
