@@ -202,6 +202,27 @@ function scrollThreadIfNearBottom(messagesEndRef, behavior) {
   if (isNearBottom) list.scrollTo({ top: list.scrollHeight, behavior });
 }
 
+/**
+ * 贴到对话区最底。优先用虚拟列表的 scrollToIndex(end)（与 getMaxScrollOffset 对齐）；
+ * 加载中无列表时回退为直接改 scrollTop。
+ */
+function snapChatThreadToEnd(messagesEndRef, virtualMessageListRef) {
+  if (virtualMessageListRef?.current?.scrollToEnd) {
+    virtualMessageListRef.current.scrollToEnd();
+    return;
+  }
+  const list = getChatMessagesScrollEl(messagesEndRef);
+  if (!list) return;
+  const apply = () => {
+    list.scrollTop = Math.max(0, list.scrollHeight - list.clientHeight);
+  };
+  apply();
+  requestAnimationFrame(() => {
+    apply();
+    requestAnimationFrame(apply);
+  });
+}
+
 /** 将 `[data-flops-context-compress-anchor]` 滚到对话区垂直方向大致居中 */
 function scrollChatToContextCompressCentered(messagesEndRef) {
   const container = getChatMessagesScrollEl(messagesEndRef);
@@ -276,6 +297,10 @@ export default function Chat({ routeConversationId }) {
   const [agentMenuOpen, setAgentMenuOpen] = useState(false);
   const agentMenuRef = useRef(null);
   const messagesEndRef = useRef(null);
+  /** VirtualMessageList  imperative：scrollToIndex(end) 贴底 */
+  const virtualMessageListRef = useRef(null);
+  /** 主聊天滚动容器（.chat-messages），供消息列表虚拟化 */
+  const chatMessagesScrollRef = useRef(null);
   const composerTextareaRef = useRef(null);
   const messagesScrollBeforeComposerLayoutRef = useRef(null);
   const composerStacked = useComposerStackedLayout(input, composerTextareaRef);
@@ -1465,6 +1490,7 @@ export default function Chat({ routeConversationId }) {
 
   /** 切换路由会话时清掉「上一会话」的流式块与思考条，避免 sayMessage 的 assistant 块挂到新会话上（finally 在换页时可能故意不清 streaming 以免竞态） */
   useEffect(() => {
+    messagesScrollBeforeComposerLayoutRef.current = null;
     setCurrentAssistantBlocks([]);
     setThinkingStatus('');
     setStreamingFromResume(false);
@@ -1890,19 +1916,15 @@ export default function Chat({ routeConversationId }) {
    * 流式进行中：在同一 layout 阶段用已提交的 DOM 做 near-bottom + smooth，避免块内抢跑导致 scrollHeight 过时。
    */
   useLayoutEffect(() => {
-    const list = getChatMessagesScrollEl(messagesEndRef);
-    if (!list) return;
+    if (!getChatMessagesScrollEl(messagesEndRef)) return;
     // 恢复流刷新后 scrollTop 常为 0，near-bottom 不成立，需与加载完成一样瞬贴底。
-    if (
-      conversationFetchLoading ||
-      !streaming ||
-      streamingFromResume
-    ) {
-      list.scrollTop = list.scrollHeight;
+    if (conversationFetchLoading || !streaming || streamingFromResume) {
+      snapChatThreadToEnd(messagesEndRef, virtualMessageListRef);
       return;
     }
     scrollThreadIfNearBottom(messagesEndRef, 'smooth');
   }, [
+    conversationId,
     messages,
     currentAssistantBlocks,
     conversationFetchLoading,
@@ -3286,10 +3308,12 @@ export default function Chat({ routeConversationId }) {
               </div>
             ) : null}
             <div className="chat-body-main">
-              <div className="chat-messages">
+              <div className="chat-messages" ref={chatMessagesScrollRef}>
                 <div className="chat-messages-inner">
                   <ChatMessagesThread
                     messagesEndRef={messagesEndRef}
+                    virtualMessageListRef={virtualMessageListRef}
+                    chatMessagesScrollRef={chatMessagesScrollRef}
                     conversationFetchLoading={conversationFetchLoading}
                     conversationId={conversationId}
                     conversation={conversation}
