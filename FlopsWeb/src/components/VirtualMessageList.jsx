@@ -5,6 +5,48 @@ import { MarkdownContent, ContextCompressDivider, UserMessageBubbleRow } from '.
 import { formatUsageHoverDetail, formatUsageTiny } from '../utils/formatUsage.js';
 
 /**
+ * 与 resolveContextCompressDividerPlacement 结果对应，在 virtualRows 里找到要滚到的那一行（含分界的行）。
+ * @param {Array<{ k: string, i?: number, noReplyJ?: number }>} virtualRows
+ * @param {object | null} placement
+ * @returns {number} 下标，找不到为 -1
+ */
+export function getVirtualRowIndexForContextPlacement(virtualRows, placement) {
+  if (!placement || !Array.isArray(virtualRows) || virtualRows.length === 0) {
+    return -1;
+  }
+  if (placement.kind === 'beforeIndex') {
+    for (let j = 0; j < virtualRows.length; j += 1) {
+      if (virtualRows[j].k === 'cc-before') {
+        return j;
+      }
+    }
+    return -1;
+  }
+  if (placement.kind === 'afterLastVisible') {
+    for (let j = 0; j < virtualRows.length; j += 1) {
+      if (virtualRows[j].k === 'cc-after') {
+        return j;
+      }
+    }
+    return -1;
+  }
+  if (placement.kind === 'insideAssistantBlocks') {
+    const ai = placement.assistantMessageIndex;
+    if (typeof ai !== 'number' || !Number.isFinite(ai)) {
+      return -1;
+    }
+    for (let j = 0; j < virtualRows.length; j += 1) {
+      const r = virtualRows[j];
+      if (r.k === 'asst' && r.i === ai) {
+        return j;
+      }
+    }
+    return -1;
+  }
+  return -1;
+}
+
+/**
  * 长对话时仅挂载视口附近消息行，滚动父为 .chat-messages（getScrollElement）。
  * 行模型与「逻辑气泡」一一对应：before/after 压缩分界、user、assistant、无回复、独立流式气泡等。
  * ref.scrollToEnd()：用 virtualizer.scrollToIndex(last, end)，与 getMaxScrollOffset 对齐，避免只设 scrollTop 时停在「最后一行中间」。
@@ -144,8 +186,30 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
           requestAnimationFrame(run);
         });
       },
+      /**
+       * 先滚到含「摘要分界」的虚拟行（挂载 DOM），再交外层用 querySelector 做垂直微调。
+       * @param {object | null} placement
+       * @param {() => void} [onRowVisible]
+       */
+      scrollToContextCompressAnchor: (placement, onRowVisible) => {
+        const rowIdx = getVirtualRowIndexForContextPlacement(virtualRows, placement);
+        if (rowIdx < 0) {
+          if (typeof onRowVisible === 'function') {
+            onRowVisible();
+          }
+          return;
+        }
+        virtualizer.scrollToIndex(rowIdx, { align: 'center', behavior: 'auto' });
+        requestAnimationFrame(() => {
+          requestAnimationFrame(() => {
+            if (typeof onRowVisible === 'function') {
+              onRowVisible();
+            }
+          });
+        });
+      },
     }),
-    [virtualizer, virtualRows.length],
+    [virtualizer, virtualRows],
   );
 
   function renderUserAtIdx(idx) {
@@ -259,6 +323,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
                         null,
                         null,
                         onActivateCowriterFromDoc,
+                        pinContinueStream && block.type === 'text' ? false : undefined,
                       )}
                     </Fragment>
                   );
@@ -358,6 +423,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
               ) : null}
               <div className="assistant-text-block">
                 <MarkdownContent
+                  deferredMarkdown={pinContinueStream ? false : undefined}
                   text={msg.content || ''}
                   showCopyButton={!hideStreamToolbar}
                   showRegenerateButton={canRegenerate && !hideStreamToolbar}
@@ -400,6 +466,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
               ) : (
                 <div className="assistant-text-block assistant-continue-hint">
                   <MarkdownContent
+                    deferredMarkdown={false}
                     text={
                       currentAssistantBlocks
                         .filter((b) => b.type === 'text')
@@ -486,6 +553,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
               ) : (
                 <div className="assistant-text-block">
                   <MarkdownContent
+                    deferredMarkdown={false}
                     text={
                       currentAssistantBlocks
                         .filter((b) => b.type === 'text')
