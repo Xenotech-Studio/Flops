@@ -8,7 +8,7 @@ import {
   getAllowlistProviderKeyFromModelId,
   providerKeyLabel,
 } from '../utils/models.js';
-import { useAuthContext, ChangePasswordModal } from '../userSystem/app/index.js';
+import { useAuthContext, ChangePasswordModal, AccountSecurityModal } from '../userSystem/app/index.js';
 import { useDisplaySettings } from '../context/DisplaySettingsContext.jsx';
 import AccountMenu from '../components/AccountMenu';
 import FieldTemplateBar from '../components/FieldTemplateBar';
@@ -219,7 +219,7 @@ function formatMemoryDayTabLabel(iso) {
 export default function Settings() {
   const location = useLocation();
   const navigate = useNavigate();
-  const { user, token, getAuthHeaders, logout } = useAuthContext();
+  const { user, token, getAuthHeaders, logout, checkAuth } = useAuthContext();
   const {
     showTokenUsageInChat,
     setShowTokenUsageInChat,
@@ -234,6 +234,7 @@ export default function Settings() {
   const [usageLoading, setUsageLoading] = useState(true);
   const [activeSection, setActiveSection] = useState(readInitialActiveSectionFromLocation);
   const [changePasswordOpen, setChangePasswordOpen] = useState(false);
+  const [accountSecurityOpen, setAccountSecurityOpen] = useState(false);
 
   const [agentIds, setAgentIds] = useState([]);
   const [agentReorderMode, setAgentReorderMode] = useState(false);
@@ -1489,13 +1490,22 @@ export default function Settings() {
                 <p className="settings-card-desc">
                   修改登录密码需验证当前密码；成功后可在各端使用新密码登录。
                 </p>
-                <button
-                  type="button"
-                  className="settings-refresh-usage"
-                  onClick={() => setChangePasswordOpen(true)}
-                >
-                  更改密码
-                </button>
+                <div className="settings-account-security-actions">
+                  <button
+                    type="button"
+                    className="settings-refresh-usage"
+                    onClick={() => setChangePasswordOpen(true)}
+                  >
+                    更改密码
+                  </button>
+                  <button
+                    type="button"
+                    className="settings-refresh-usage"
+                    onClick={() => setAccountSecurityOpen(true)}
+                  >
+                    登录设备管理
+                  </button>
+                </div>
               </section>
 
               <section className="settings-card">
@@ -2300,6 +2310,13 @@ export default function Settings() {
         open={changePasswordOpen}
         onClose={() => setChangePasswordOpen(false)}
         userId={user?.id != null ? String(user.id) : ''}
+      />
+
+      <AccountSecurityModal
+        open={accountSecurityOpen}
+        onClose={() => setAccountSecurityOpen(false)}
+        userId={user?.id != null ? String(user.id) : ''}
+        onRevokedCurrentSession={checkAuth}
       />
     </div>
   );
