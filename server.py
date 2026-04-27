@@ -113,12 +113,14 @@ from tools.usage_metering import (
 )
 from tools.usage_aggregation import accumulate_user_usage_for_request, fetch_user_usage_summary
 from tools.conversation_context_compress import (
+    await_context_compaction_if_past_hard_limit,
     build_context_projection_l1_for_api,
     build_llm_messages_with_context_projection,
     context_compress_enabled,
     expand_canonical_to_llm_messages,
     maybe_compress_and_update_conversation,
     repair_stale_context_summary,
+    schedule_async_compaction_if_idle,
 )
 from tools.llm_history_export import (
     build_admin_llm_export_how,
@@ -131,6 +133,7 @@ from tools.conversation_redis_store import (
     pop_root_meta_skill_user_injection,
     read_message_count_only,
     save_merged_conversation,
+    update_root_meta_active_summary_id,
 )
 from tools.cowriter_layout import apply_cowriter_layout_after_flowdoc_tool
 from tools.flowdoc.client import get_item as flowdoc_client_get_item
@@ -12200,7 +12203,8 @@ async def chat_stream(
             f"逻辑 agent: {_bound_agent!r}, 绑定写回 Redis: {_bound_agent_persisted}"
         )
 
-        # 对话内上下文压缩（可选）：与逐条 messages 共存，仅影响下方 LLM 投影。在 config.py 设 FLOPS_CONTEXT_COMPRESS_ENABLED = True
+        # 对话内上下文压缩（可选）：与逐条 messages 共存，仅影响下方 LLM 投影。
+        # 软上限：超过则异步派发压缩（已有任务则跳过）；硬上限：须排空压缩后再调主模型。
         main_model_for_compress = get_user_selected_model(user_id)
         _primary_cc = _estimate_chat_primary_system_prompt_chars(redis_client_user, user_id, conversation)
         if _primary_cc is None:
@@ -12213,23 +12217,43 @@ async def chat_stream(
             primary_system_l1_chars=_primary_cc,
             tools_schema_l1_chars=_tools_cc,
         )
-        conversation, _cc_compressed = maybe_compress_and_update_conversation(
-            conversation,
-            main_model_id=main_model_for_compress,
-            redis_client=redis_client_user,
-            redis_key=key,
-            request_id=request_id,
-            primary_system_l1_chars=_primary_cc,
-            tools_schema_l1_chars=_tools_cc,
-        )
-        if _cc_dirty and not _cc_compressed:
+        if _cc_dirty:
             try:
-                save_merged_conversation(redis_client_user, key, conversation)
+                update_root_meta_active_summary_id(
+                    redis_client_user, key, conversation.get("active_context_summary_id")
+                )
             except Exception as _cc_save_err:
                 logger.warning(
                     f"[{request_id}] {get_time_offset(request_start_time)} "
                     f"context_compress repair 写回 Redis 失败: {_cc_save_err}"
                 )
+        _cc_sched = schedule_async_compaction_if_idle(
+            user_id=user_id,
+            conversation_id=conversation_id,
+            redis_client=redis_client_user,
+            redis_key=key,
+            main_model_id=main_model_for_compress,
+            primary_system_l1_chars=_primary_cc,
+            tools_schema_l1_chars=_tools_cc,
+            request_id=request_id,
+            conversation_hint=conversation,
+        )
+        if _cc_sched in ("scheduled", "running"):
+            logger.info(
+                f"[{request_id}] {get_time_offset(request_start_time)} "
+                f"context_compress 异步状态: {_cc_sched}"
+            )
+        await await_context_compaction_if_past_hard_limit(
+            user_id=user_id,
+            conversation_id=conversation_id,
+            redis_client=redis_client_user,
+            redis_key=key,
+            conversation=conversation,
+            main_model_id=main_model_for_compress,
+            primary_system_l1_chars=_primary_cc,
+            tools_schema_l1_chars=_tools_cc,
+            request_id=request_id,
+        )
         messages = conversation.get("messages", messages)
 
         # 准备发送给 LLM 的消息

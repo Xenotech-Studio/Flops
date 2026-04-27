@@ -84,12 +84,18 @@ FLOPS_DEBUG_LLM_LOG_MAX_CHARS = 2_000_000
 # UI 仍显示完整 messages，模型侧为「system 摘要 + 尾部逐条」。
 # 合计字数 = 主 system（与首条 system 同口径）+ tools JSON（与 build_available_tools_for_chat 同口径）
 # + 当前摘要注入（若有）+ 未压缩消息尾；
-# 按「进主模型 L1 口径」（tool 为软裁剪后长度）。区间 [MIN, MAX]：
-# - 合计 > MAX 时触发压缩；切分点尽量使新合计落在 [MIN,MAX]（并尽量多压进摘要）
-# - repair / 归档重选：只保留合计在 [MIN,MAX] 的候选，取 covers_exclusive_end 最大者；并删除更激进旧归档
+# 按「进主模型 L1 口径」（tool 为软裁剪后长度）。区间 [MIN, 软上限] 用于切分；另有硬上限：
+# - 合计 > 软上限：异步触发压缩（同会话已有任务则跳过）
+# - 合计 > 硬上限：当前请求会等待压缩排空后再调主模型
+# - MIN_TAIL_CHARS / MIN_TAIL_MESSAGES：tool 对齐后的 verbatim 尾部须同时满足（全文不足时按实际放宽）
+# - repair / 归档重选：须满足合计与尾部下限；取 covers_exclusive_end 最大者；并删除更激进旧归档
 FLOPS_CONTEXT_COMPRESS_ENABLED = True
-FLOPS_CONTEXT_COMPRESS_VERBATIM_MIN_CHARS = 40000
-FLOPS_CONTEXT_COMPRESS_VERBATIM_MAX_CHARS = 100000
+# 总合计下限；0 表示主要依赖 MIN_TAIL_*（不设此项时代码默认 8000）
+FLOPS_CONTEXT_COMPRESS_VERBATIM_MIN_CHARS = 0
+FLOPS_CONTEXT_COMPRESS_VERBATIM_MAX_CHARS = 200_000
+FLOPS_CONTEXT_COMPRESS_VERBATIM_HARD_MAX_CHARS = 250_000
+FLOPS_CONTEXT_COMPRESS_VERBATIM_MIN_TAIL_CHARS = 40_000
+FLOPS_CONTEXT_COMPRESS_VERBATIM_MIN_TAIL_MESSAGES = 20
 
 # POST /api/file_to_url：单文件最大字节数；并发上传同时进入 COS 线程池的最大协程数（见 server.py）
 # FILE_TO_URL_MAX_BYTES = 52_428_800

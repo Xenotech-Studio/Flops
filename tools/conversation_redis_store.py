@@ -317,3 +317,104 @@ def list_conversation_root_keys(r: Any) -> List[str]:
             continue
         out.append(ks)
     return sorted(out)
+
+
+def update_root_meta_active_summary_id(
+    r: Any,
+    conv_key: str,
+    new_active_id: Optional[str],
+) -> bool:
+    """
+    仅更新根 meta 的 active_context_summary_id 字段（不动 messages / compactions）。
+    用于 repair 等只想改这一个字段的场景，避免与并发主请求互相覆盖 message:* 子键。
+    返回是否实际写入（值未变化时为 False）。
+    """
+    parsed = parse_conversation_key(conv_key)
+    if not parsed:
+        return False
+    if not r.exists(conv_key):
+        return False
+    raw = _decode_redis(r.get(conv_key))
+    if not raw:
+        return False
+    try:
+        meta = json.loads(raw)
+    except json.JSONDecodeError:
+        return False
+    if not isinstance(meta, dict):
+        return False
+    cur = meta.get("active_context_summary_id")
+    if cur == new_active_id:
+        return False
+    meta["active_context_summary_id"] = new_active_id
+    r.set(conv_key, json.dumps(meta, ensure_ascii=False))
+    return True
+
+
+def append_compaction_record_and_set_active(
+    r: Any,
+    conv_key: str,
+    *,
+    record: dict,
+    prune_above_exclusive_end: int,
+    new_active_id: Optional[str],
+) -> bool:
+    """
+    增量追加一条 compaction 归档（compaction:{...} key + RPUSH compaction_order）；
+    同时 prune 掉 covers_exclusive_end > prune_above_exclusive_end 的更激进归档；
+    最后更新根 meta 的 active_context_summary_id。
+
+    **不写** message:* / message_order，避免与并发主请求互相覆盖造成消息丢失。
+    返回是否成功写入。
+    """
+    parsed = parse_conversation_key(conv_key)
+    if not parsed:
+        return False
+    user_id, conversation_id = parsed
+    if not isinstance(record, dict):
+        return False
+    cid = record.get("id")
+    if not isinstance(cid, str) or not cid:
+        return False
+    if not r.exists(conv_key):
+        return False
+    raw = _decode_redis(r.get(conv_key))
+    if not raw:
+        return False
+    try:
+        meta = json.loads(raw)
+    except json.JSONDecodeError:
+        return False
+    if not isinstance(meta, dict):
+        return False
+
+    order_k = compaction_order_key(user_id, conversation_id)
+    prune_ids: List[str] = []
+    cids_raw = r.lrange(order_k, 0, -1) or []
+    for x in cids_raw:
+        old_cid = _decode_redis(x) or ""
+        if not old_cid:
+            continue
+        ck = compaction_data_key(user_id, conversation_id, old_cid)
+        cb = _decode_redis(r.get(ck))
+        if not cb:
+            continue
+        try:
+            old_rec = json.loads(cb)
+        except json.JSONDecodeError:
+            continue
+        ee = old_rec.get("covers_exclusive_end") if isinstance(old_rec, dict) else None
+        if isinstance(ee, int) and ee > prune_above_exclusive_end:
+            prune_ids.append(old_cid)
+
+    pipe = r.pipeline(transaction=True)
+    new_ck = compaction_data_key(user_id, conversation_id, cid)
+    pipe.set(new_ck, json.dumps(record, ensure_ascii=False))
+    pipe.rpush(order_k, cid)
+    for old_cid in prune_ids:
+        pipe.lrem(order_k, 0, old_cid)
+        pipe.delete(compaction_data_key(user_id, conversation_id, old_cid))
+    meta["active_context_summary_id"] = new_active_id
+    pipe.set(conv_key, json.dumps(meta, ensure_ascii=False))
+    pipe.execute()
+    return True
