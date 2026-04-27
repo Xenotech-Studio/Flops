@@ -3788,26 +3788,231 @@ async def _read_upload_file_bounded(file: UploadFile, max_bytes: int) -> bytes:
     return b"".join(chunks)
 
 
+# ---- /api/file_to_url COS 上传进度（Redis + SSE，供执行端订阅后经 WS 回传聊天工具卡）----
+_F2U_PROG_TTL_SEC = 7200
+_F2U_PROG_STATE_PREFIX = "flops:f2u_prog:"
+_F2U_PROG_OWNER_PREFIX = "flops:f2u_prog_owner:"
+
+
+def _f2u_normalize_progress_id(raw: Optional[str]) -> Optional[str]:
+    if raw is None or not str(raw).strip():
+        return None
+    s = str(raw).strip()
+    try:
+        uuid.UUID(s)
+    except (ValueError, TypeError, AttributeError):
+        raise HTTPException(status_code=400, detail="Invalid progress_id")
+    return s
+
+
+def _f2u_prog_state_key(pid: str) -> str:
+    return f"{_F2U_PROG_STATE_PREFIX}{pid}"
+
+
+def _f2u_prog_owner_key(pid: str) -> str:
+    return f"{_F2U_PROG_OWNER_PREFIX}{pid}"
+
+
+def _f2u_progress_get_json(r: Any, pid: str) -> Optional[Dict[str, Any]]:
+    if not r:
+        return None
+    raw_b = r.get(_f2u_prog_state_key(pid))
+    if not raw_b:
+        return None
+    try:
+        s = raw_b.decode("utf-8") if isinstance(raw_b, bytes) else str(raw_b)
+        out = json.loads(s)
+        return out if isinstance(out, dict) else None
+    except Exception:
+        return None
+
+
+def _f2u_progress_set_json(r: Any, pid: str, obj: Dict[str, Any]) -> None:
+    if not r:
+        return
+    r.setex(_f2u_prog_state_key(pid), _F2U_PROG_TTL_SEC, json.dumps(obj, ensure_ascii=False))
+
+
+def _f2u_resolve_bearer_user_id(request: Request) -> str:
+    auth = request.headers.get("authorization") or request.headers.get("Authorization")
+    if not auth or not str(auth).startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Authorization header required")
+    token = str(auth)[7:].strip()
+    r_user = redis_client_user if redis_client_user else getattr(request.app.state, "redis_user", None)
+    if not r_user:
+        raise HTTPException(status_code=503, detail="Redis unavailable")
+    uid = get_user_id_from_token(token, r_user)
+    if not uid:
+        raise HTTPException(status_code=403, detail="Invalid access token")
+    return str(uid)
+
+
+def _f2u_progress_begin_post(request: Request, pid: str, user_id: str) -> Any:
+    r_user = redis_client_user if redis_client_user else getattr(request.app.state, "redis_user", None)
+    if not r_user:
+        raise HTTPException(status_code=503, detail="Redis unavailable")
+    okey = _f2u_prog_owner_key(pid)
+    existing = r_user.get(okey)
+    if existing:
+        prev = existing.decode("utf-8") if isinstance(existing, bytes) else str(existing)
+        if prev != str(user_id):
+            raise HTTPException(status_code=403, detail="progress_id not owned by current user")
+    else:
+        r_user.setex(okey, _F2U_PROG_TTL_SEC, str(user_id))
+    _f2u_progress_set_json(
+        r_user,
+        pid,
+        {
+            "phase": "preparing",
+            "bytes_done": 0,
+            "bytes_total": None,
+            "done": False,
+            "error": None,
+        },
+    )
+    return r_user
+
+
+def _f2u_progress_cos_start(r_user: Any, pid: str, total: int) -> None:
+    _f2u_progress_set_json(
+        r_user,
+        pid,
+        {
+            "phase": "cos_upload",
+            "bytes_done": 0,
+            "bytes_total": int(total),
+            "done": False,
+            "error": None,
+        },
+    )
+
+
+def _f2u_progress_cos_bytes(r_user: Any, pid: str, done: int, total: int) -> None:
+    cur = _f2u_progress_get_json(r_user, pid) or {}
+    cur["phase"] = "cos_upload"
+    cur["bytes_done"] = int(done)
+    cur["bytes_total"] = int(total)
+    cur["done"] = False
+    if "error" not in cur:
+        cur["error"] = None
+    _f2u_progress_set_json(r_user, pid, cur)
+
+
+def _f2u_progress_finish_ok(r_user: Any, pid: str, total: int) -> None:
+    _f2u_progress_set_json(
+        r_user,
+        pid,
+        {
+            "phase": "cos_upload",
+            "bytes_done": int(total),
+            "bytes_total": int(total),
+            "done": True,
+            "error": None,
+        },
+    )
+
+
+def _f2u_progress_finish_err(r_user: Any, pid: str, err: str) -> None:
+    cur = _f2u_progress_get_json(r_user, pid) or {}
+    cur["done"] = True
+    cur["error"] = str(err)[:800]
+    _f2u_progress_set_json(r_user, pid, cur)
+
+
+@app.get("/api/file_to_url/progress")
+async def file_to_url_cos_progress(
+    request: Request,
+    progress_id: str = Query(...),
+):
+    """SSE：轮询 Redis 中的 COS 上传进度（需 Bearer，且 progress_id 须已由同用户的 POST /api/file_to_url 登记）。"""
+    pid = _f2u_normalize_progress_id(progress_id)
+    user_id = _f2u_resolve_bearer_user_id(request)
+    r_user = redis_client_user if redis_client_user else getattr(request.app.state, "redis_user", None)
+    if not r_user:
+        raise HTTPException(status_code=503, detail="Redis unavailable")
+    okey = _f2u_prog_owner_key(pid)
+    raw_o = r_user.get(okey)
+    if not raw_o:
+        raise HTTPException(status_code=404, detail="Unknown progress_id")
+    owner = raw_o.decode("utf-8") if isinstance(raw_o, bytes) else str(raw_o)
+    if owner != user_id:
+        raise HTTPException(status_code=403, detail="progress_id not owned by current user")
+
+    async def _gen():
+        last_json: Optional[str] = None
+        for _ in range(48000):
+            snap = _f2u_progress_get_json(r_user, pid)
+            if snap is None:
+                yield f"data: {json.dumps({'phase': 'preparing', 'bytes_done': 0, 'bytes_total': None, 'done': False, 'error': None}, ensure_ascii=False)}\n\n"
+            else:
+                line = json.dumps(snap, ensure_ascii=False)
+                if line != last_json:
+                    last_json = line
+                    yield f"data: {line}\n\n"
+                if snap.get("done"):
+                    break
+            await asyncio.sleep(0.15)
+
+    return StreamingResponse(_gen(), media_type="text/event-stream")
+
+
 @app.post("/api/file_to_url")
-async def upload_file(file: UploadFile = File(...), folder: str = Form("")):
+async def upload_file(
+    request: Request,
+    file: UploadFile = File(...),
+    folder: str = Form(""),
+    progress_id: Optional[str] = Query(None),
+):
     """
     上传文件到云存储：
       - 接收文件和可选的文件夹名称
+      - 可选 progress_id（UUID）+ Authorization：将 COS 上传进度写入 Redis，供 GET /api/file_to_url/progress SSE 订阅
       - 先异步读入正文（有大小上限），再在默认线程池内调用 COS SDK，避免阻塞事件循环
       - 返回 JSON 格式的 {"url": "上传后的文件 URL"}
     """
+    pid = _f2u_normalize_progress_id(progress_id)
+    r_user: Optional[Any] = None
+    if pid:
+        uid = _f2u_resolve_bearer_user_id(request)
+        r_user = _f2u_progress_begin_post(request, pid, uid)
+
     data = await _read_upload_file_bounded(file, _FILE_TO_URL_MAX_BYTES)
     safe_name = (file.filename or "file.bin").split("/")[-1] or "file.bin"
     ct = file.content_type
     ctype = ct.strip() if isinstance(ct, str) and ct.strip() else None
+    if pid and r_user:
+        _f2u_progress_cos_start(r_user, pid, len(data))
+
     async with _file_to_url_upload_semaphore:
-        result_url = await asyncio.to_thread(
-            bytes_to_cos_url,
-            data,
-            folder_name=folder,
-            object_name=safe_name,
-            content_type=ctype,
-        )
+        try:
+
+            def _cos_upload_task() -> str:
+                if pid and r_user:
+
+                    def _on_read(done: int, tot: int) -> None:
+                        _f2u_progress_cos_bytes(r_user, pid, done, tot)
+
+                    return bytes_to_cos_url(
+                        data,
+                        folder_name=folder,
+                        object_name=safe_name,
+                        content_type=ctype,
+                        on_body_read_progress=_on_read,
+                    )
+                return bytes_to_cos_url(
+                    data,
+                    folder_name=folder,
+                    object_name=safe_name,
+                    content_type=ctype,
+                )
+
+            result_url = await asyncio.to_thread(_cos_upload_task)
+            if pid and r_user:
+                _f2u_progress_finish_ok(r_user, pid, len(data))
+        except Exception as e:
+            if pid and r_user:
+                _f2u_progress_finish_err(r_user, pid, str(e))
+            raise
     return {"url": result_url}
 
 
