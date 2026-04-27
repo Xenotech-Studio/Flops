@@ -223,7 +223,15 @@ class ChatV2StreamCoalescer:
             idx = int(d.get("index", 0))
         except (TypeError, ValueError):
             return False
-        return idx == int(self._trc_index)
+        if idx != int(self._trc_index):
+            return False
+        # attachment_transfer（本地↔附件进度）需逐条到达前端；合并会导致直到 tool_result 才 flush，界面长时间无进度。
+        inc_set = d.get("set")
+        if isinstance(inc_set, dict) and "attachment_transfer" in inc_set:
+            return False
+        if isinstance(self._trc_merged, dict) and "attachment_transfer" in self._trc_merged:
+            return False
+        return True
 
     def feed(self, chunk: str) -> List[str]:
         out: List[str] = []
