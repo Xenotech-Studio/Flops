@@ -23,6 +23,12 @@
 		},
 		{
 			"path": "../../tmp/skills"
+		},
+		{
+			"path": "../FlowDrive"
+		},
+		{
+			"path": "../flowdriveserver"
 		}
 	]
 }
