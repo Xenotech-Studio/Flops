@@ -545,6 +545,14 @@ def register_desktop_update_routes(
             raise HTTPException(status_code=404, detail="Not found")
         return RedirectResponse(url=url, status_code=302)
 
+    @app.get("/api/desktop-update-mac-x64/{filename:path}")
+    async def redirect_desktop_update_file_intel_mac(filename: str, redis_client=redis_dep):
+        """与上同：Intel Mac 的 generic feed 基址为 …/api/desktop-update-mac-x64，yml 内相对 url 会请求本路径。"""
+        url = get_download_url(redis_client, filename)
+        if not url:
+            raise HTTPException(status_code=404, detail="Not found")
+        return RedirectResponse(url=url, status_code=302)
+
     @app.post("/api/admin/desktop-releases/upload")
     async def upload_desktop_release(
         file: UploadFile = File(...),
