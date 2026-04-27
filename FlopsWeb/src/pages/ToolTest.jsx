@@ -6,6 +6,64 @@ import '../flops-chat-ui/chat-ui.css';
 import './ToolTest.css';
 import { mergeToolResultChunk } from '../flops-chat-ui/utils/toolResultPatch.js';
 const API_BASE = '/api';
+/** 与对话内手动停止写入的占位结果一致（ToolCardFrame「打断」） */
+function makeToolTestUserAbortResult() {
+  return { cancelled: true, error: 'Cancelled by user' };
+}
+
+async function postToolTestCancel(getAuthHeaders) {
+  try {
+    await fetch(`${API_BASE}/tools/test/cancel`, {
+      method: 'POST',
+      headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+  } catch {
+    /* ignore */
+  }
+}
+
+async function interruptToolTestStream(getAuthHeaders, streamAcRef) {
+  await postToolTestCancel(getAuthHeaders);
+  streamAcRef.current?.abort();
+}
+
+function createToolTestOnAborted(toolName, setLoading, setLiveBlock, setResult, setError) {
+  return () => {
+    setError(null);
+    setLoading(false);
+    const r = makeToolTestUserAbortResult();
+    setResult(r);
+    setLiveBlock((prev) =>
+      prev
+        ? { ...prev, status: 'completed', result: r }
+        : {
+            type: 'tool',
+            tool_name: toolName,
+            status: 'completed',
+            arguments: '{}',
+            result: r,
+          },
+    );
+  };
+}
+
+/** 执行中显示「停止」，与对话内停止同属：先通知服务端 cancel_tool，再 abort SSE */
+function ToolTestSubmitRow({ loading, loadingLabel, idleLabel, onStop }) {
+  return (
+    <div className="tool-test-form-actions">
+      <button type="submit" disabled={loading}>
+        {loading ? loadingLabel : idleLabel}
+      </button>
+      {loading ? (
+        <button type="button" className="tool-test-form-stop" onClick={onStop}>
+          停止
+        </button>
+      ) : null}
+    </div>
+  );
+}
+
 const STORAGE_KEY = 'flops_tool_test_params';
 const DEFAULT_TREE_WIDTH = 260;
 const DEFAULT_PARAMS_WIDTH = 320;
@@ -92,6 +150,7 @@ const TESTABLE_TOOLS = new Set([
   'search_engine', 'read_page_subagent', 'read_page_raw',
   'get_current_time', 'get_weather', 'get_lunar_calendar', 'get_moon_phase',
   'local_list_files', 'local_read_file', 'local_write_file', 'local_edit_file', 'local_exec_command', 'local_delete', 'local_powershell_help', 'local_detect_run_summary', 'local_cursor_agent',
+  'local_file_to_attachment_url', 'local_url_to_workspace_file',
   'install_skill_on_executor', 'invoke_skill_on_executor',
   'get_doc_tree',
   'delete_doc',
@@ -145,6 +204,7 @@ function validateSelection(catalog, selected) {
 /**
  * 调用流式工具测试 API，解析 SSE，与聊天界面同一套协议（tool_call_start/delta/ready/executing + tool_result_chunk/tool_result）。
  * onChunk(block) 每次 block 更新时调用；onResult(result, requestPayload) 收到 tool_result 时调用；onError(message) 失败时调用。
+ * signal / onAborted：用户点击「停止」时中止读取 SSE；本地工具需配合 POST /api/tools/test/cancel 向执行端发 cancel_tool。
  */
 async function runToolTestStream({
   domainPath,
@@ -154,6 +214,8 @@ async function runToolTestStream({
   onChunk,
   onResult,
   onError,
+  signal,
+  onAborted,
 }) {
   const requestPayload = { domain_path: domainPath, tool_name: toolName, arguments: args ?? {} };
   let res;
@@ -162,8 +224,13 @@ async function runToolTestStream({
       method: 'POST',
       headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
       body: JSON.stringify(requestPayload),
+      signal,
     });
   } catch (e) {
+    if (e?.name === 'AbortError' || signal?.aborted) {
+      onAborted?.();
+      return;
+    }
     onError(e.message || '网络错误');
     return;
   }
@@ -177,73 +244,139 @@ async function runToolTestStream({
   let buffer = '';
   let currentBlock = null;
   let liveResult = {};
+
+  const handleSseData = (data) => {
+    if (data.type === 'tool_call_start') {
+      currentBlock = {
+        type: 'tool',
+        tool_name: data.name || toolName,
+        status: 'pending',
+        arguments: '',
+        result: null,
+      };
+      onChunk(currentBlock);
+      return false;
+    }
+    if (data.type === 'tool_call_delta') {
+      if (currentBlock) {
+        currentBlock = {
+          ...currentBlock,
+          arguments: (currentBlock.arguments || '') + (data.arguments_delta || ''),
+        };
+        onChunk(currentBlock);
+      }
+      return false;
+    }
+    if (data.type === 'tool_call_ready') {
+      if (currentBlock) {
+        currentBlock = {
+          ...currentBlock,
+          arguments: data.arguments ?? currentBlock.arguments ?? '{}',
+          status: 'waiting',
+        };
+        onChunk(currentBlock);
+      }
+      return false;
+    }
+    if (data.type === 'tool_call_executing') {
+      if (currentBlock) {
+        currentBlock = {
+          ...currentBlock,
+          status: 'running',
+          result:
+            currentBlock.result != null && typeof currentBlock.result === 'object'
+              ? { ...currentBlock.result }
+              : {},
+        };
+        onChunk(currentBlock);
+      }
+      return false;
+    }
+    if (data.type === 'tool_result_chunk') {
+      if (currentBlock) {
+        liveResult = mergeToolResultChunk(liveResult, data);
+        currentBlock = { ...currentBlock, status: 'running', result: { ...liveResult } };
+        onChunk(currentBlock);
+      }
+      return false;
+    }
+    if (data.type === 'tool_result') {
+      const final = data.result != null ? data.result : { success: true };
+      onResult(final, requestPayload);
+      return true;
+    }
+    return false;
+  };
+
+  /** 与 Chat.jsx consumeReader 一致：按 \\n 切行解析 data: JSON（不依赖 \\n\\n，避免代理/分帧导致尾包丢事件） */
+  const drainBufferLines = () => {
+    let newlineIndex;
+    while ((newlineIndex = buffer.indexOf('\n')) !== -1) {
+      const rawLine = buffer.slice(0, newlineIndex);
+      buffer = buffer.slice(newlineIndex + 1);
+      const line = rawLine.replace(/\r$/, '').trim();
+      if (!line) continue;
+      if (!line.startsWith('data: ')) continue;
+      const jsonStr = line.slice(6).trim();
+      if (!jsonStr) continue;
+      try {
+        const data = JSON.parse(jsonStr);
+        if (handleSseData(data)) return true;
+      } catch (_) {}
+    }
+    return false;
+  };
+
   try {
     while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      let idx;
-      while ((idx = buffer.indexOf('\n\n')) !== -1) {
-        const line = buffer.slice(0, idx).trim();
-        buffer = buffer.slice(idx + 2);
-        if (!line.startsWith('data: ')) continue;
+      if (signal?.aborted) {
         try {
-          const data = JSON.parse(line.slice(6));
-          if (data.type === 'tool_call_start') {
-            currentBlock = {
-              type: 'tool',
-              tool_name: data.name || toolName,
-              status: 'pending',
-              arguments: '',
-              result: null,
-            };
-            onChunk(currentBlock);
-          } else if (data.type === 'tool_call_delta') {
-            if (currentBlock) {
-              currentBlock = {
-                ...currentBlock,
-                arguments: (currentBlock.arguments || '') + (data.arguments_delta || ''),
-              };
-              onChunk(currentBlock);
-            }
-          } else if (data.type === 'tool_call_ready') {
-            if (currentBlock) {
-              currentBlock = {
-                ...currentBlock,
-                arguments: data.arguments ?? currentBlock.arguments ?? '{}',
-                status: 'waiting',
-              };
-              onChunk(currentBlock);
-            }
-          } else if (data.type === 'tool_call_executing') {
-            if (currentBlock) {
-              // 勿清空 result：首条 tool_result_chunk 可能与 executing 紧邻，避免闪成空对象
-              currentBlock = {
-                ...currentBlock,
-                status: 'running',
-                result:
-                  currentBlock.result != null && typeof currentBlock.result === 'object'
-                    ? { ...currentBlock.result }
-                    : {},
-              };
-              onChunk(currentBlock);
-            }
-          } else if (data.type === 'tool_result_chunk') {
-            if (currentBlock) {
-              liveResult = mergeToolResultChunk(liveResult, data);
-              currentBlock = { ...currentBlock, status: 'running', result: { ...liveResult } };
-              onChunk(currentBlock);
-            }
-          } else if (data.type === 'tool_result') {
-            const final = data.result != null ? data.result : { success: true };
-            onResult(final, requestPayload);
-            return;
-          }
+          await reader.cancel();
+        } catch (_) {}
+        onAborted?.();
+        return;
+      }
+      let done;
+      let value;
+      try {
+        ({ done, value } = await reader.read());
+      } catch (readErr) {
+        if (readErr?.name === 'AbortError' || signal?.aborted) {
+          onAborted?.();
+          return;
+        }
+        throw readErr;
+      }
+      if (value) {
+        buffer += decoder.decode(value, { stream: true });
+      }
+      if (done) {
+        buffer += decoder.decode();
+      }
+      if (drainBufferLines()) return;
+      if (done) break;
+    }
+    if (signal?.aborted) {
+      onAborted?.();
+      return;
+    }
+    // 流结束但最后一行可能没有尾换行（少数代理/客户端分帧）
+    const tail = buffer.trim();
+    if (tail.startsWith('data: ')) {
+      const jsonStr = tail.slice(6).trim();
+      if (jsonStr) {
+        try {
+          const data = JSON.parse(jsonStr);
+          if (handleSseData(data)) return;
         } catch (_) {}
       }
     }
     onError('流结束未收到结果');
   } catch (e) {
+    if (e?.name === 'AbortError' || signal?.aborted) {
+      onAborted?.();
+      return;
+    }
     onError(e.message || '流读取失败');
   }
 }
@@ -1129,6 +1262,7 @@ function SearchTestPanel({ domainPath, toolName, getAuthHeaders, paramsSidebarWi
   const [liveBlock, setLiveBlock] = useState(null);
   const streamedRequestJson = useStreamRequestJson(lastRequest, loading);
   const saveTimeoutRef = useRef(null);
+  const streamAcRef = useRef(null);
 
   useEffect(() => {
     if (saveTimeoutRef.current) clearTimeout(saveTimeoutRef.current);
@@ -1177,11 +1311,15 @@ function SearchTestPanel({ domainPath, toolName, getAuthHeaders, paramsSidebarWi
     setLastRequest({ domain_path: domainPath, tool_name: toolName, arguments: args });
     setLiveBlock(null);
     setLoading(true);
+    streamAcRef.current = new AbortController();
+    const onAborted = createToolTestOnAborted(toolName, setLoading, setLiveBlock, setResult, setError);
     await runToolTestStream({
       domainPath,
       toolName,
       arguments: args,
       getAuthHeaders,
+      signal: streamAcRef.current.signal,
+      onAborted,
       onChunk: setLiveBlock,
       onResult: (res, payload) => {
         setResult(res);
@@ -1251,9 +1389,12 @@ function SearchTestPanel({ domainPath, toolName, getAuthHeaders, paramsSidebarWi
                 <option value="ddg_serp_api">DuckDuckGo SerpAPI（备选）</option>
               </select>
             </label>
-            <button type="submit" disabled={loading}>
-              {loading ? '执行中…' : '执行搜索'}
-            </button>
+            <ToolTestSubmitRow
+              loading={loading}
+              loadingLabel="执行中…"
+              idleLabel="执行搜索"
+              onStop={() => interruptToolTestStream(getAuthHeaders, streamAcRef)}
+            />
           </form>
           </>
         }
@@ -1284,6 +1425,7 @@ function ReadPagesTestPanel({ domainPath, toolName, getAuthHeaders, paramsSideba
   const [liveBlock, setLiveBlock] = useState(null);
   const streamedRequestJson = useStreamRequestJson(lastRequest, loading);
   const saveTimeoutRef = useRef(null);
+  const streamAcRef = useRef(null);
 
   useEffect(() => {
     if (saveTimeoutRef.current) clearTimeout(saveTimeoutRef.current);
@@ -1313,11 +1455,15 @@ function ReadPagesTestPanel({ domainPath, toolName, getAuthHeaders, paramsSideba
     setLastRequest({ domain_path: domainPath, tool_name: toolName, arguments: args });
     setLiveBlock(null);
     setLoading(true);
+    streamAcRef.current = new AbortController();
+    const onAborted = createToolTestOnAborted(toolName, setLoading, setLiveBlock, setResult, setError);
     await runToolTestStream({
       domainPath,
       toolName,
       arguments: args,
       getAuthHeaders,
+      signal: streamAcRef.current.signal,
+      onAborted,
       onChunk: setLiveBlock,
       onResult: (res, payload) => {
         setResult(res);
@@ -1356,9 +1502,12 @@ function ReadPagesTestPanel({ domainPath, toolName, getAuthHeaders, paramsSideba
                 placeholder="https://example.com/page1\nhttps://example.com/page2"
               />
             </label>
-            <button type="submit" disabled={loading}>
-              {loading ? '执行中…' : '执行阅读'}
-            </button>
+            <ToolTestSubmitRow
+              loading={loading}
+              loadingLabel="执行中…"
+              idleLabel="执行阅读"
+              onStop={() => interruptToolTestStream(getAuthHeaders, streamAcRef)}
+            />
           </form>
         </aside>
         <div className="tool-test-panel-result">
@@ -1390,6 +1539,7 @@ function FetchPagesPlainTestPanel({ domainPath, toolName, getAuthHeaders, params
   const [liveBlock, setLiveBlock] = useState(null);
   const streamedRequestJson = useStreamRequestJson(lastRequest, loading);
   const saveTimeoutRef = useRef(null);
+  const streamAcRef = useRef(null);
 
   useEffect(() => {
     if (saveTimeoutRef.current) clearTimeout(saveTimeoutRef.current);
@@ -1423,11 +1573,15 @@ function FetchPagesPlainTestPanel({ domainPath, toolName, getAuthHeaders, params
     setLastRequest({ domain_path: domainPath, tool_name: toolName, arguments: args });
     setLiveBlock(null);
     setLoading(true);
+    streamAcRef.current = new AbortController();
+    const onAborted = createToolTestOnAborted(toolName, setLoading, setLiveBlock, setResult, setError);
     await runToolTestStream({
       domainPath,
       toolName,
       arguments: args,
       getAuthHeaders,
+      signal: streamAcRef.current.signal,
+      onAborted,
       onChunk: setLiveBlock,
       onResult: (res, payload) => {
         setResult(res);
@@ -1467,9 +1621,12 @@ function FetchPagesPlainTestPanel({ domainPath, toolName, getAuthHeaders, params
                 placeholder="https://example.com/page1\nhttps://example.com/page2"
               />
             </label>
-            <button type="submit" disabled={loading}>
-              {loading ? '执行中…' : '抓取原文'}
-            </button>
+            <ToolTestSubmitRow
+              loading={loading}
+              loadingLabel="执行中…"
+              idleLabel="抓取原文"
+              onStop={() => interruptToolTestStream(getAuthHeaders, streamAcRef)}
+            />
           </form>
         </aside>
         <div className="tool-test-panel-result">
@@ -1595,6 +1752,7 @@ function PlanningTestPanel({ domainPath, toolName, getAuthHeaders, paramsSidebar
   const [lastRequest, setLastRequest] = useState(null);
   const [liveBlock, setLiveBlock] = useState(null);
   const streamedRequestJson = useStreamRequestJson(lastRequest, loading);
+  const streamAcRef = useRef(null);
 
   const [year, setYear] = useState(stored.year ?? '');
   const [month, setMonth] = useState(stored.month ?? '');
@@ -1653,11 +1811,15 @@ function PlanningTestPanel({ domainPath, toolName, getAuthHeaders, paramsSidebar
     setLastRequest({ domain_path: domainPath, tool_name: toolName, arguments: args });
     setLiveBlock(null);
     setLoading(true);
+    streamAcRef.current = new AbortController();
+    const onAborted = createToolTestOnAborted(toolName, setLoading, setLiveBlock, setResult, setError);
     await runToolTestStream({
       domainPath,
       toolName,
       arguments: args,
       getAuthHeaders,
+      signal: streamAcRef.current.signal,
+      onAborted,
       onChunk: setLiveBlock,
       onResult: (res, payload) => {
         setResult(res);
@@ -1795,9 +1957,12 @@ function PlanningTestPanel({ domainPath, toolName, getAuthHeaders, paramsSidebar
                   <ToolTestIncludeFieldsMultiSelect value={taskTreeIncludeFields} onChange={setTaskTreeIncludeFields} />
                 </>
               )}
-              <button type="submit" disabled={loading}>
-                {loading ? '执行中…' : '执行'}
-              </button>
+              <ToolTestSubmitRow
+                loading={loading}
+                loadingLabel="执行中…"
+                idleLabel="执行"
+                onStop={() => interruptToolTestStream(getAuthHeaders, streamAcRef)}
+              />
             </form>
           </>
         }
@@ -1825,6 +1990,7 @@ function FlowDocTestPanel({ domainPath, toolName, getAuthHeaders, paramsSidebarW
   const [lastRequest, setLastRequest] = useState(null);
   const [liveBlock, setLiveBlock] = useState(null);
   const streamedRequestJson = useStreamRequestJson(lastRequest, loading);
+  const streamAcRef = useRef(null);
   const [rootId, setRootId] = useState(stored.rootId ?? '');
   const [itemIdsText, setItemIdsText] = useState(stored.itemIdsText ?? '');
   const [itemId, setItemId] = useState(stored.itemId ?? '');
@@ -1871,11 +2037,15 @@ function FlowDocTestPanel({ domainPath, toolName, getAuthHeaders, paramsSidebarW
     setLastRequest({ domain_path: domainPath, tool_name: toolName, arguments: args });
     setLiveBlock(null);
     setLoading(true);
+    streamAcRef.current = new AbortController();
+    const onAborted = createToolTestOnAborted(toolName, setLoading, setLiveBlock, setResult, setError);
     await runToolTestStream({
       domainPath,
       toolName,
       arguments: args,
       getAuthHeaders,
+      signal: streamAcRef.current.signal,
+      onAborted,
       onChunk: setLiveBlock,
       onResult: (res, payload) => {
         setResult(res);
@@ -2021,7 +2191,12 @@ function FlowDocTestPanel({ domainPath, toolName, getAuthHeaders, paramsSidebarW
                 </label>
               </>
             )}
-            <button type="submit" disabled={loading}>{loading ? '执行中…' : '执行'}</button>
+            <ToolTestSubmitRow
+              loading={loading}
+              loadingLabel="执行中…"
+              idleLabel="执行"
+              onStop={() => interruptToolTestStream(getAuthHeaders, streamAcRef)}
+            />
           </form>
           </>
         }
@@ -2130,6 +2305,7 @@ function DevToolsTestPanel({ domainPath, toolName, getAuthHeaders, paramsSidebar
   const [lastRequest, setLastRequest] = useState(null);
   const [liveBlock, setLiveBlock] = useState(null);
   const streamedRequestJson = useStreamRequestJson(lastRequest, loading);
+  const streamAcRef = useRef(null);
 
   const [message, setMessage] = useState(stored.message ?? '你好，这是打字机测试。');
   const [delayPerChar, setDelayPerChar] = useState(stored.delayPerChar !== undefined ? Number(stored.delayPerChar) : 0.05);
@@ -2147,11 +2323,15 @@ function DevToolsTestPanel({ domainPath, toolName, getAuthHeaders, paramsSidebar
     setLastRequest({ domain_path: domainPath, tool_name: toolName, arguments: args });
     setLiveBlock(null);
     setLoading(true);
+    streamAcRef.current = new AbortController();
+    const onAborted = createToolTestOnAborted(toolName, setLoading, setLiveBlock, setResult, setError);
     await runToolTestStream({
       domainPath,
       toolName,
       arguments: args,
       getAuthHeaders,
+      signal: streamAcRef.current.signal,
+      onAborted,
       onChunk: setLiveBlock,
       onResult: (res, payload) => {
         setResult(res);
@@ -2201,7 +2381,12 @@ function DevToolsTestPanel({ domainPath, toolName, getAuthHeaders, paramsSidebar
               {toolName === 'generate_article_test' && (
                 <label><span>topic（可选）</span><input type="text" value={topic} onChange={(e) => setTopic(e.target.value)} placeholder="例如：春天的公园" /></label>
               )}
-              <button type="submit" disabled={loading}>{loading ? '执行中…' : '执行'}</button>
+              <ToolTestSubmitRow
+                loading={loading}
+                loadingLabel="执行中…"
+                idleLabel="执行"
+                onStop={() => interruptToolTestStream(getAuthHeaders, streamAcRef)}
+              />
             </form>
           </>
         }
@@ -2228,6 +2413,7 @@ function GeneralAstroTestPanel({ domainPath, toolName, getAuthHeaders, paramsSid
   const [lastRequest, setLastRequest] = useState(null);
   const [liveBlock, setLiveBlock] = useState(null);
   const streamedRequestJson = useStreamRequestJson(lastRequest, loading);
+  const streamAcRef = useRef(null);
 
   const [year, setYear] = useState(stored.year ?? new Date().getFullYear());
   const [month, setMonth] = useState(stored.month ?? new Date().getMonth() + 1);
@@ -2249,11 +2435,15 @@ function GeneralAstroTestPanel({ domainPath, toolName, getAuthHeaders, paramsSid
     setLastRequest({ domain_path: domainPath, tool_name: toolName, arguments: args });
     setLiveBlock(null);
     setLoading(true);
+    streamAcRef.current = new AbortController();
+    const onAborted = createToolTestOnAborted(toolName, setLoading, setLiveBlock, setResult, setError);
     await runToolTestStream({
       domainPath,
       toolName,
       arguments: args,
       getAuthHeaders,
+      signal: streamAcRef.current.signal,
+      onAborted,
       onChunk: setLiveBlock,
       onResult: (res, payload) => {
         setResult(res);
@@ -2324,7 +2514,12 @@ function GeneralAstroTestPanel({ domainPath, toolName, getAuthHeaders, paramsSid
                 <label><span>节日年份</span><input type="number" value={festivalYear} onChange={(e) => setFestivalYear(e.target.value)} min={1900} max={2100} /></label>
               </>
             )}
-            <button type="submit" disabled={loading}>{loading ? '执行中…' : '执行'}</button>
+            <ToolTestSubmitRow
+              loading={loading}
+              loadingLabel="执行中…"
+              idleLabel="执行"
+              onStop={() => interruptToolTestStream(getAuthHeaders, streamAcRef)}
+            />
           </form>
           </>
         }
@@ -2352,6 +2547,7 @@ function ExecutorToolTestPanel({ domainPath, toolName, getAuthHeaders, executorI
   const [lastRequest, setLastRequest] = useState(null);
   const [liveBlock, setLiveBlock] = useState(null);
   const streamedRequestJson = useStreamRequestJson(lastRequest, loading);
+  const streamAcRef = useRef(null);
 
   const [path, setPath] = useState(stored.path ?? '.');
   const [maxDepth, setMaxDepth] = useState(stored.maxDepth !== undefined ? stored.maxDepth : 2);
@@ -2375,6 +2571,16 @@ function ExecutorToolTestPanel({ domainPath, toolName, getAuthHeaders, executorI
   const [githubRef, setGithubRef] = useState(stored.githubRef ?? '');
   const [skillInvokeArgs, setSkillInvokeArgs] = useState(stored.skillInvokeArgs ?? '');
 
+  const [attachFolder, setAttachFolder] = useState(stored.attachFolder ?? '');
+  const [attachOpTimeout, setAttachOpTimeout] = useState(
+    stored.attachOpTimeout !== undefined && stored.attachOpTimeout !== null && stored.attachOpTimeout !== ''
+      ? String(stored.attachOpTimeout)
+      : ''
+  );
+  const [cosDirectUrl, setCosDirectUrl] = useState(stored.cosDirectUrl ?? '');
+  const [destDir, setDestDir] = useState(stored.destDir ?? '.');
+  const [urlSaveFilename, setUrlSaveFilename] = useState(stored.urlSaveFilename ?? '');
+
   useEffect(() => {
     if (toolName === 'install_skill_on_executor' || toolName === 'invoke_skill_on_executor') return;
     setStoredParams(toolName, {
@@ -2390,6 +2596,11 @@ function ExecutorToolTestPanel({ domainPath, toolName, getAuthHeaders, executorI
       content,
       oldString,
       newString,
+      attachFolder,
+      attachOpTimeout,
+      cosDirectUrl,
+      destDir,
+      urlSaveFilename,
     });
   }, [
     toolName,
@@ -2405,6 +2616,11 @@ function ExecutorToolTestPanel({ domainPath, toolName, getAuthHeaders, executorI
     content,
     oldString,
     newString,
+    attachFolder,
+    attachOpTimeout,
+    cosDirectUrl,
+    destDir,
+    urlSaveFilename,
   ]);
 
   useEffect(() => {
@@ -2436,11 +2652,15 @@ function ExecutorToolTestPanel({ domainPath, toolName, getAuthHeaders, executorI
     setLastRequest({ domain_path: domainPath, tool_name: toolName, arguments: fullArgs });
     setLiveBlock(null);
     setLoading(true);
+    streamAcRef.current = new AbortController();
+    const onAborted = createToolTestOnAborted(toolName, setLoading, setLiveBlock, setResult, setError);
     await runToolTestStream({
       domainPath,
       toolName,
       arguments: fullArgs,
       getAuthHeaders,
+      signal: streamAcRef.current.signal,
+      onAborted,
       onChunk: setLiveBlock,
       onResult: (res, payload) => {
         setResult(res);
@@ -2509,6 +2729,30 @@ function ExecutorToolTestPanel({ domainPath, toolName, getAuthHeaders, executorI
         return;
       }
       runTest({ prompt: prompt.trim(), cwd: cwd.trim() || undefined });
+    } else if (toolName === 'local_file_to_attachment_url') {
+      if (!path.trim()) {
+        setError('请填写要上传的本地文件路径（path）');
+        return;
+      }
+      const args = { path: path.trim() };
+      if (attachFolder.trim()) args.folder = attachFolder.trim();
+      const tmo = Number(attachOpTimeout);
+      if (attachOpTimeout.trim() && Number.isFinite(tmo) && tmo > 0) args.timeout_seconds = Math.floor(tmo);
+      runTest(args);
+    } else if (toolName === 'local_url_to_workspace_file') {
+      if (!cosDirectUrl.trim()) {
+        setError('请填写 COS HTTPS 直链（url，须为 *.myqcloud.com）');
+        return;
+      }
+      if (!destDir.trim()) {
+        setError('请填写保存目录（directory）');
+        return;
+      }
+      const args = { url: cosDirectUrl.trim(), directory: destDir.trim() };
+      if (urlSaveFilename.trim()) args.filename = urlSaveFilename.trim();
+      const tmo = Number(attachOpTimeout);
+      if (attachOpTimeout.trim() && Number.isFinite(tmo) && tmo > 0) args.timeout_seconds = Math.floor(tmo);
+      runTest(args);
     } else if (toolName === 'install_skill_on_executor') {
       const gh = githubUrl.trim();
       if (gh) {
@@ -2616,6 +2860,48 @@ function ExecutorToolTestPanel({ domainPath, toolName, getAuthHeaders, executorI
             <label><span>工作目录（可选，相对 workspace_root）</span><input type="text" value={cwd} onChange={(e) => setCwd(e.target.value)} placeholder="FlowSeries/Flops" /></label>
           </>
         )}
+        {toolName === 'local_file_to_attachment_url' && (
+          <>
+            <p className="tool-test-form-hint">
+              执行端读取本地文件并上传到 COS，返回与聊天「+」附件同源的 HTTPS URL。须具备 executor.files.read。
+            </p>
+            <label>
+              <span>文件路径（path）</span>
+              <input type="text" value={path} onChange={(e) => setPath(e.target.value)} placeholder="相对工作区或绝对路径" />
+            </label>
+            <label>
+              <span>folder（可选，COS 对象键前缀）</span>
+              <input type="text" value={attachFolder} onChange={(e) => setAttachFolder(e.target.value)} placeholder="与 /api/file_to_url 的 folder 一致" />
+            </label>
+            <label>
+              <span>timeout_seconds（可选，默认 7200）</span>
+              <input type="number" value={attachOpTimeout} onChange={(e) => setAttachOpTimeout(e.target.value)} min={60} placeholder="大文件可适当增大" />
+            </label>
+          </>
+        )}
+        {toolName === 'local_url_to_workspace_file' && (
+          <>
+            <p className="tool-test-form-hint">
+              从腾讯云 COS 直链下载到执行端目录。URL 须为 https 且主机名为 *.myqcloud.com。须具备 executor.files.write。
+            </p>
+            <label>
+              <span>url（COS HTTPS 直链）</span>
+              <input type="text" value={cosDirectUrl} onChange={(e) => setCosDirectUrl(e.target.value)} placeholder="https://…myqcloud.com/…" />
+            </label>
+            <label>
+              <span>保存目录（directory）</span>
+              <input type="text" value={destDir} onChange={(e) => setDestDir(e.target.value)} placeholder=". 或子目录" />
+            </label>
+            <label>
+              <span>filename（可选，保存文件名）</span>
+              <input type="text" value={urlSaveFilename} onChange={(e) => setUrlSaveFilename(e.target.value)} placeholder="不填则从 URL 或响应头推断" />
+            </label>
+            <label>
+              <span>timeout_seconds（可选，默认 120）</span>
+              <input type="number" value={attachOpTimeout} onChange={(e) => setAttachOpTimeout(e.target.value)} min={10} placeholder="下载超时秒数" />
+            </label>
+          </>
+        )}
         {toolName === 'install_skill_on_executor' && (
           <>
             <p className="tool-test-form-hint">
@@ -2700,7 +2986,12 @@ function ExecutorToolTestPanel({ domainPath, toolName, getAuthHeaders, executorI
             </label>
           </>
         )}
-        <button type="submit" disabled={loading}>{loading ? '执行中…' : '执行'}</button>
+        <ToolTestSubmitRow
+          loading={loading}
+          loadingLabel="执行中…"
+          idleLabel="执行"
+          onStop={() => interruptToolTestStream(getAuthHeaders, streamAcRef)}
+        />
       </form>
     </>
   );

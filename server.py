@@ -4085,6 +4085,9 @@ TOOLS_TESTABLE = frozenset({
     "get_tasks", "list_flowtask_projects", "show_task_tree_in_project",
 })
 
+# 工具测试页经 WS 执行的 local_* / skill 任务登记到此虚拟会话，便于 /api/tools/test/cancel 下发 cancel_tool（与对话内 cancel 同一套执行端中断）。
+FLOPS_TOOL_TEST_INFLIGHT_CONVERSATION_ID = "tool-test-inflight"
+
 
 @app.post("/api/tools/test")
 async def test_tool(
@@ -4173,7 +4176,7 @@ async def test_tool(
                 arguments=inner_args,
                 stream_sink=None,
                 timeout_seconds=timeout_seconds,
-                conversation_id=None,
+                conversation_id=FLOPS_TOOL_TEST_INFLIGHT_CONVERSATION_ID,
             )
         elif tool_name == "invoke_skill_on_executor":
             slug_t = _normalize_clawhub_skill_slug(_coalesce_skill_slug_argument(arguments))
@@ -4192,7 +4195,7 @@ async def test_tool(
                 arguments=inner_t,
                 stream_sink=None,
                 timeout_seconds=timeout_seconds,
-                conversation_id=None,
+                conversation_id=FLOPS_TOOL_TEST_INFLIGHT_CONVERSATION_ID,
             )
         else:
             timeout_seconds = _tool_wait_timeout_seconds(tool_name, arguments)
@@ -4204,7 +4207,7 @@ async def test_tool(
                 arguments=arguments,
                 stream_sink=None,
                 timeout_seconds=timeout_seconds,
-                conversation_id=None,
+                conversation_id=FLOPS_TOOL_TEST_INFLIGHT_CONVERSATION_ID,
             )
         if tool_name == "install_skill_on_executor":
             ex_err = _skill_install_executor_raw_error(result)
@@ -4519,7 +4522,7 @@ async def test_tool_stream(
                         arguments=run_arguments,
                         stream_sink=_test_stream_sink,
                         timeout_seconds=timeout_seconds,
-                        conversation_id=None,
+                        conversation_id=FLOPS_TOOL_TEST_INFLIGHT_CONVERSATION_ID,
                     )
                     result_queue.put_nowait(("done", r))
 
@@ -4596,6 +4599,13 @@ async def test_tool_stream(
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+
+@app.post("/api/tools/test/cancel")
+async def cancel_tool_test_run(user_id: str = Depends(get_current_user_id)):
+    """中断工具测试页进行中的执行端任务：对登记在虚拟会话上的 run_tool 发送 cancel_tool（与对话 /cancel 中的执行端中断一致）。"""
+    n = await _executor_cancel_inflight_for_conversation(user_id, FLOPS_TOOL_TEST_INFLIGHT_CONVERSATION_ID)
+    return {"ok": True, "executor_cancel_tools_sent": int(n)}
 
 
 # -------------------- FlowDoc 代理（文档同步、快照、WS 经 Flops 中转） --------------------

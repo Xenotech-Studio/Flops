@@ -334,6 +334,28 @@
   cursor: not-allowed;
 }
 
+.tool-test-form-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.tool-test-form .tool-test-form-stop {
+  align-self: flex-start;
+  padding: 0.6rem 1.2rem;
+  background: #fff;
+  color: #444;
+  border: 1px solid #c5c5c5;
+  border-radius: 6px;
+  cursor: pointer;
+  font-size: 0.95rem;
+}
+
+.tool-test-form .tool-test-form-stop:hover {
+  background: #f3f3f3;
+}
+
 .tool-test-error {
   margin-top: 1rem;
   padding: 0.75rem;
