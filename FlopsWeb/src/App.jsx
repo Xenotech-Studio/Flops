@@ -1,14 +1,13 @@
-import { useMemo } from 'react';
-import { BrowserRouter, Routes, Route, Navigate, Outlet, useLocation } from 'react-router-dom';
+import { useCallback, useEffect, useMemo, useRef } from 'react';
+import { BrowserRouter, Routes, Route, Navigate, Outlet, useLocation, useNavigate } from 'react-router-dom';
 import { AuthProvider, useAuthContext } from './userSystem/app/index.js';
 import { ADMIN_USER_IDS } from './constants.js';
 import Login from './pages/Login';
 import Chat from './pages/Chat';
 import Admin from './pages/Admin';
-import Devices from './pages/Devices';
 import ToolTest from './pages/ToolTest';
-import Settings from './pages/Settings';
 import Downloads from './pages/Downloads';
+import SettingsModalOverlay from './components/SettingsModalOverlay.jsx';
 import DownloadFrn from './pages/DownloadFrn';
 import { DisplaySettingsProvider } from './context/DisplaySettingsContext.jsx';
 import DocumentThemeSync from './components/DocumentThemeSync.jsx';
@@ -70,6 +69,16 @@ function AdminRoute({ children }) {
  */
 function ChatPersistentLayout() {
   const location = useLocation();
+  const navigate = useNavigate();
+  const prevNonSettingsPathRef = useRef('/');
+
+  useEffect(() => {
+    const p = location.pathname || '';
+    if (!p.startsWith('/settings')) {
+      prevNonSettingsPathRef.current = location.pathname + location.search + location.hash;
+    }
+  }, [location.pathname, location.search, location.hash]);
+
   const routeConversationId = useMemo(() => {
     const m = /^\/c\/([^/]+)\/?$/.exec(location.pathname || '');
     if (!m) return undefined;
@@ -80,10 +89,17 @@ function ChatPersistentLayout() {
     }
   }, [location.pathname]);
 
+  const showSettingsModal = (location.pathname || '').startsWith('/settings');
+  const closeSettingsModal = useCallback(() => {
+    const to = prevNonSettingsPathRef.current || '/';
+    navigate(to, { replace: true });
+  }, [navigate]);
+
   return (
     <>
       <Outlet />
       <Chat routeConversationId={routeConversationId} />
+      {showSettingsModal ? <SettingsModalOverlay onClose={closeSettingsModal} /> : null}
     </>
   );
 }
@@ -108,6 +124,7 @@ function AppRoutes() {
       >
         <Route index element={null} />
         <Route path="c/:conversationId" element={null} />
+        <Route path="settings/*" element={null} />
       </Route>
       <Route
         path="/admin"
@@ -121,23 +138,7 @@ function AppRoutes() {
         path="/devices"
         element={
           <ProtectedRoute>
-            <Devices />
-          </ProtectedRoute>
-        }
-      />
-      <Route
-        path="/settings/:section"
-        element={
-          <ProtectedRoute>
-            <Settings />
-          </ProtectedRoute>
-        }
-      />
-      <Route
-        path="/settings"
-        element={
-          <ProtectedRoute>
-            <Settings />
+            <Navigate to="/settings/devices" replace />
           </ProtectedRoute>
         }
       />

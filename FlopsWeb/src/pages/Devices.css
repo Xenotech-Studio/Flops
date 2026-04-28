@@ -7,6 +7,14 @@
   overflow-y: auto;
 }
 
+/* 设置弹窗内：由 .settings-main 承担纵向滚动，此处不再嵌套滚动条 */
+.devices-page--embedded {
+  overflow: visible;
+  min-height: 0;
+  max-height: none;
+  background: transparent;
+}
+
 /* 与主聊页 .chat-header 统一：高度、内边距、边框 */
 .devices-header {
   display: flex;
@@ -34,19 +42,33 @@
   padding: var(--space-content);
 }
 
-.devices-user {
-  color: var(--color-text-muted);
-  font-size: var(--text-base);
+.devices-content.devices-content--embedded {
+  padding: 0;
 }
 
 .devices-note {
   background: var(--color-bg-muted);
   border: 1px solid var(--color-border);
-  border-radius: var(--radius-lg);
-  padding: 10px 12px;
-  margin-bottom: var(--space-gap-lg);
-  font-size: var(--text-base);
+  border-radius: 8px;
+  padding: 6px 10px;
+  margin-bottom: 12px;
+  font-size: 13px;
   color: var(--color-text-body);
+  max-width: 56em;
+  line-height: 1.4;
+}
+
+.devices-note-primary {
+  margin: 0;
+}
+
+.devices-note-secondary {
+  margin: 4px 0 0;
+  padding-top: 4px;
+  border-top: 1px dashed var(--color-border);
+  font-size: 11.5px;
+  color: var(--color-text-muted);
+  line-height: 1.35;
 }
 
 .devices-note code {
@@ -94,11 +116,6 @@
   border-color: var(--color-border);
 }
 
-.devices-btn-danger {
-  border-color: var(--color-danger-border);
-  color: var(--color-danger);
-}
-
 .devices-loading,
 .devices-error,
 .devices-empty {
@@ -115,17 +132,38 @@
   color: var(--color-danger);
 }
 
+/* —— 卡片列表：响应式网格，窄卡多列；偏竖长「高卡片」 —— */
 .devices-list {
+  --device-card-col-min: 252px;
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(var(--device-card-col-min), 1fr));
   gap: 12px;
+  width: 100%;
+  align-items: start;
+}
+
+.devices-list > .devices-empty {
+  grid-column: 1 / -1;
 }
 
 .device-card {
+  position: relative;
+  box-sizing: border-box;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
   border: 1px solid var(--color-border);
-  border-radius: var(--radius-lg);
-  padding: 12px;
-  background: var(--color-bg);
+  border-radius: 10px;
+  background: var(--color-bg-elevated, #fff);
+  transition:
+    border-color 0.12s ease,
+    box-shadow 0.12s ease,
+    background 0.12s ease;
+}
+
+.device-card:hover {
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.06);
 }
 
 .device-card.is-online {
@@ -133,214 +171,411 @@
   background: #f0fdf4;
 }
 
+.device-card.is-online:hover {
+  border-color: #4ade80;
+}
+
 .device-card.is-offline {
   border-color: var(--color-border);
   background: var(--color-bg-muted);
+  opacity: 0.92;
 }
 
-.device-title-row {
+.device-card.is-offline:hover {
+  border-color: var(--color-border-strong);
+}
+
+.device-card-inner {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 8px 10px 8px;
+  gap: 5px;
+}
+
+/* —— 头部 —— */
+.device-card-header {
+  flex-shrink: 0;
+  min-width: 0;
+  display: flex;
+}
+
+.device-card-header-main {
+  flex: 1;
+  min-width: 0;
+}
+
+/* 第一行单行省略设备名；Core 独占第二行 → 不会因长主机名打乱整卡高度对齐 */
+.device-card-head-block {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-bottom: 4px;
+  min-width: 0;
+}
+
+.device-card-title-line {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  margin-bottom: 8px;
+  gap: 6px;
+  min-width: 0;
+  flex-wrap: nowrap;
 }
 
-.device-title {
+.device-status-dot {
+  flex-shrink: 0;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--color-border-strong);
+}
+
+.device-status-dot.is-online {
+  background: #16a34a;
+  box-shadow: 0 0 0 3px rgba(22, 163, 74, 0.16);
+}
+
+.device-status-dot.is-offline {
+  background: var(--color-text-subtle, #a3a3a3);
+}
+
+.device-card-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 14px;
   font-weight: 600;
+  color: var(--color-text-strong);
+  line-height: 1.35;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.device-card-core-line {
+  min-height: 22px;
+  display: flex;
+  align-items: center;
+}
+
+.device-core-slot {
+  display: block;
+  min-height: 1em;
+}
+
+/* Core：执行端版本，服务端 Redis 写入；无则保留占位以保证卡片第一块高度对齐 */
+.device-core-pill {
+  flex-shrink: 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 5px;
+  border: 1px solid rgba(139, 92, 246, 0.35);
+  background: rgba(139, 92, 246, 0.08);
   color: var(--color-text-strong);
 }
 
-.device-badge {
-  border-radius: 999px;
+.device-status-text {
+  flex: 0 0 auto;
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--color-text-muted);
+}
+
+.device-status-text.is-online {
+  color: #15803d;
+}
+
+.device-card-meta-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 3px;
+  margin: 0;
+  padding: 0;
+  align-items: baseline;
+}
+
+.device-card-meta-row {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+}
+
+.device-card-meta-row--stretch {
+  grid-column: 1 / -1;
+}
+
+.device-card-meta-row dt {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--color-text-subtle, #a3a3a3);
+  margin: 0;
+}
+
+.device-card-meta-row dd {
+  margin: 0;
+  min-width: 0;
   font-size: 12px;
-  padding: 2px 8px;
-  border: 1px solid transparent;
+  color: var(--color-text-body);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-.device-badge.is-online {
-  border-color: #16a34a;
-  color: #166534;
-  background: #dcfce7;
+.device-card-meta-row dd code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11.5px;
+  color: var(--color-text-body);
+  background: transparent;
+  padding: 0;
+  border: none;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  display: inline-block;
+  max-width: 100%;
+  vertical-align: bottom;
 }
 
-.device-badge.is-offline {
-  border-color: var(--color-border-strong);
-  color: var(--color-text-muted);
-  background: var(--color-bg-muted);
+.device-card-meta-row--stretch dd {
+  white-space: normal;
 }
 
-.device-meta {
-  font-size: 13px;
-  color: var(--color-text-muted);
-  margin: 4px 0;
+.device-card-meta-row--stretch dd code {
+  display: inline;
+  white-space: normal;
   word-break: break-all;
 }
 
-.device-capabilities-section {
-  margin: 10px 0 6px;
-  padding-top: 8px;
-  border-top: 1px solid var(--color-border);
+/* —— 折叠：能力与技能默认只显示数量 —— */
+.device-card-folds {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  border-top: 1px dashed var(--color-border);
+  padding-top: 6px;
 }
 
-.device-capabilities-title {
+.device-fold {
+  margin: 0;
+  padding: 0;
+  border: 1px solid rgba(15, 23, 42, 0.06);
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.38);
+}
+
+/* 在线卡浅绿底：折叠条用半透明白，避免「灰块贴绿底」割裂感 */
+.device-card.is-online .device-fold {
+  border-color: rgba(21, 128, 61, 0.13);
+  background: rgba(255, 255, 255, 0.34);
+}
+
+.device-card.is-offline .device-fold {
+  border-color: rgba(15, 23, 42, 0.07);
+  background: rgba(255, 255, 255, 0.42);
+}
+
+.device-fold-summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 5px 8px;
+  min-height: unset;
+  cursor: pointer;
+  user-select: none;
   font-size: 12px;
-  color: var(--color-text-muted);
-  margin-bottom: 6px;
-  font-weight: 500;
+  color: var(--color-text-body);
 }
 
-.device-capabilities-list {
+.device-fold-summary::-webkit-details-marker {
+  display: none;
+}
+
+.device-fold-summary::marker {
+  display: none;
+}
+
+.device-fold-summary-label {
+  font-weight: 500;
+  color: var(--color-text-strong);
+}
+
+.device-fold-summary-count {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--color-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.device-fold-body {
+  max-height: 144px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 0 8px 6px;
+  border-top: 1px solid rgba(15, 23, 42, 0.06);
+  background: rgba(255, 255, 255, 0.45);
+}
+
+.device-card.is-online .device-fold-body {
+  border-top-color: rgba(21, 128, 61, 0.12);
+  background: rgba(255, 255, 255, 0.42);
+}
+
+.device-card.is-offline .device-fold-body {
+  border-top-color: rgba(15, 23, 42, 0.06);
+  background: rgba(255, 255, 255, 0.47);
+}
+
+.device-card-empty-hint {
+  display: block;
+  padding: 4px 0 2px;
+  color: var(--color-text-subtle, #a3a3a3);
+  font-size: 12px;
+}
+
+/* —— 能力 chip（与 Cursor 等同级样式，不单独强调） —— */
+.device-capabilities-compact {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: 4px;
+  align-content: flex-start;
+  padding: 4px 0 3px;
 }
 
 .device-capability-chip {
-  font-size: var(--text-xs);
-  padding: 4px 10px;
-  border-radius: 999px;
-  background: var(--color-bg-muted);
-  border: 1px solid var(--color-border);
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.72);
+  border: 1px solid rgba(15, 23, 42, 0.1);
   color: var(--color-text-body);
+  line-height: 1.5;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-.device-capability-chip.is-cursor {
-  background: #dbeafe;
-  border-color: #93c5fd;
-  color: #1e40af;
-  font-weight: 500;
-}
-
-.device-skills-section {
-  margin: 10px 0 6px;
-  padding-top: 8px;
-  border-top: 1px solid var(--color-border);
-}
-
-.device-skills-title {
-  font-size: 12px;
-  color: var(--color-text-muted);
-  margin-bottom: 6px;
-  font-weight: 500;
-}
-
-.device-skills-list {
+/* —— 工作区技能列表 —— */
+.device-skills-compact-list {
   list-style: none;
   margin: 0;
-  padding: 0;
-}
-
-.device-skill-item {
-  font-size: 13px;
-  margin-bottom: 8px;
-  padding: 8px 10px;
-  border-radius: var(--radius-md);
-  background: #faf5ff;
-  border: 1px solid #e9d5ff;
+  padding: 4px 0 2px;
   display: flex;
   flex-direction: column;
-  gap: 4px;
 }
 
-.device-card.is-offline .device-skill-item {
-  background: #f5f3ff;
-  border-color: #ddd6fe;
+.device-skill-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 8px;
+  padding: 3px 0;
+  font-size: 12px;
+  line-height: 1.35;
+  border-bottom: 1px solid var(--color-border);
+  min-width: 0;
 }
 
-.device-skill-slug {
+.device-skill-row:last-child {
+  border-bottom: none;
+}
+
+.device-skill-compact-slug {
+  flex-shrink: 0;
   font-weight: 600;
-  color: #5b21b6;
+  color: var(--color-text-strong);
+  font-size: 12px;
 }
 
-.device-skill-desc {
+.device-skill-compact-desc {
+  flex: 1;
+  min-width: 120px;
   color: var(--color-text-muted);
-  line-height: 1.4;
-  display: -webkit-box;
-  -webkit-line-clamp: 3;
-  -webkit-box-orient: vertical;
   overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-.device-skill-path {
-  font-size: 11px;
-  color: #6b21a8;
-  background: #ede9fe;
-  padding: 2px 6px;
-  border-radius: 4px;
-  word-break: break-all;
-  align-self: flex-start;
+.device-skill-compact-path {
+  flex-basis: 100%;
+  margin-top: 2px;
 }
 
-.device-cursor-status {
-  font-size: var(--text-sm);
-  margin-top: 8px;
-  padding: 8px 10px;
-  border-radius: var(--radius-md);
+.device-skill-compact-path code {
+  font-size: 10.5px;
+  color: var(--color-text-muted);
   background: var(--color-bg-muted);
-  border: 1px solid var(--color-border);
-  color: var(--color-text-body);
-}
-
-.device-card.is-online .device-cursor-status {
-  background: #f0fdf4;
-  border-color: #bbf7d0;
+  padding: 1px 5px;
+  border-radius: 3px;
+  word-break: break-all;
 }
 
 /* ---------- 暗色主题 ---------- */
-html[data-theme="dark"] .device-card.is-online {
+html[data-theme='dark'] .device-card.is-online {
   border-color: rgba(34, 197, 94, 0.45);
   background: rgba(34, 197, 94, 0.1);
 }
 
-html[data-theme="dark"] .device-card.is-offline {
+html[data-theme='dark'] .device-card.is-online:hover {
+  border-color: rgba(34, 197, 94, 0.62);
+}
+
+html[data-theme='dark'] .device-card.is-offline {
   border-color: var(--color-border);
   background: var(--color-bg-muted);
 }
 
-html[data-theme="dark"] .device-badge.is-online {
-  border-color: #22c55e;
-  color: #bbf7d0;
-  background: rgba(34, 197, 94, 0.2);
-}
-
-html[data-theme="dark"] .device-badge.is-offline {
+html[data-theme='dark'] .device-card.is-offline:hover {
   border-color: var(--color-border-strong);
-  color: var(--color-text-muted);
-  background: var(--color-bg-subtle);
 }
 
-html[data-theme="dark"] .device-capability-chip.is-cursor {
-  background: rgba(59, 130, 246, 0.22);
-  border-color: #3b82f6;
-  color: #93c5fd;
+html[data-theme='dark'] .device-status-dot.is-online {
+  background: #22c55e;
+  box-shadow: 0 0 0 3px rgba(34, 197, 94, 0.22);
 }
 
-html[data-theme="dark"] .device-skill-item {
-  background: rgba(139, 92, 246, 0.14);
-  border-color: rgba(167, 139, 250, 0.35);
+html[data-theme='dark'] .device-status-text.is-online {
+  color: #4ade80;
 }
 
-html[data-theme="dark"] .device-card.is-offline .device-skill-item {
-  background: rgba(139, 92, 246, 0.08);
-  border-color: var(--color-border);
+html[data-theme='dark'] .device-core-pill {
+  border-color: rgba(167, 139, 250, 0.45);
+  background: rgba(139, 92, 246, 0.12);
+  color: #e9d5ff;
 }
 
-html[data-theme="dark"] .device-skill-slug {
-  color: #c4b5fd;
+html[data-theme='dark'] .device-fold {
+  background: rgba(0, 0, 0, 0.2);
+  border-color: rgba(255, 255, 255, 0.08);
 }
 
-html[data-theme="dark"] .device-skill-path {
-  color: #ddd6fe;
-  background: rgba(139, 92, 246, 0.22);
+html[data-theme='dark'] .device-card.is-online .device-fold {
+  background: rgba(0, 0, 0, 0.18);
+  border-color: rgba(74, 222, 128, 0.22);
 }
 
-html[data-theme="dark"] .device-cursor-status {
-  background: var(--color-bg-muted);
-  border-color: var(--color-border);
-  color: var(--color-text-body);
+html[data-theme='dark'] .device-card.is-offline .device-fold {
+  background: rgba(0, 0, 0, 0.16);
+  border-color: rgba(255, 255, 255, 0.06);
 }
 
-html[data-theme="dark"] .device-card.is-online .device-cursor-status {
-  background: rgba(34, 197, 94, 0.12);
-  border-color: rgba(34, 197, 94, 0.35);
+html[data-theme='dark'] .device-fold-body {
+  background: rgba(0, 0, 0, 0.28);
+  border-top-color: rgba(255, 255, 255, 0.08);
+}
+
+html[data-theme='dark'] .device-card.is-online .device-fold-body {
+  background: rgba(0, 0, 0, 0.24);
+  border-top-color: rgba(74, 222, 128, 0.16);
+}
+
+html[data-theme='dark'] .device-capability-chip {
+  background: rgba(0, 0, 0, 0.32);
+  border-color: rgba(255, 255, 255, 0.1);
 }

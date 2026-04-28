@@ -564,7 +564,7 @@ export default function SettingsSkillsSection({ getAuthHeaders }) {
           <Sparkles size={22} strokeWidth={1.75} />
         </div>
         <div className="skills-hub-hero-text">
-          <h2 className="skills-hub-title">技能目录</h2>
+          <h2 className="skills-hub-title">技能管理</h2>
           <p className="skills-hub-lead">
             在「发现」浏览 registry 技能并安装到本地设备；纯提示词技能可转移为「全局」，任何设备上无需安装即可在对话中激活。
           </p>
@@ -875,7 +875,7 @@ export default function SettingsSkillsSection({ getAuthHeaders }) {
                         <label className="skills-hub-field skills-hub-field--grow">
                           <span>安装到执行端</span>
                           <select value={executorId} onChange={(e) => setExecutorId(e.target.value)}>
-                            <option value="">选择在线设备</option>
+                            <option value="">选择可用设备</option>
                             {onlineDevices.map((d) => (
                               <option key={d.device_id} value={d.device_id}>
                                 {(d.device_name || d.device_id) + (d.workspace_root ? ` — ${d.workspace_root}` : '')}
@@ -962,7 +962,7 @@ export default function SettingsSkillsSection({ getAuthHeaders }) {
                 <label className="skills-hub-field skills-hub-field--grow">
                   <span>安装到执行端</span>
                   <select value={executorId} onChange={(e) => setExecutorId(e.target.value)}>
-                    <option value="">选择在线设备</option>
+                    <option value="">选择可用设备</option>
                     {onlineDevices.map((d) => (
                       <option key={d.device_id} value={d.device_id}>
                         {(d.device_name || d.device_id) + (d.workspace_root ? ` — ${d.workspace_root}` : '')}
@@ -1132,7 +1132,7 @@ function InstalledPanel({ installedEntries, installedActionMsg, uninstallingKey,
   return (
     <>
       <p className="skills-hub-section-desc">
-        数据来自各执行端上报的 workspace_skills；来源取自技能目录内 <code>flops-skill-source.json</code>。
+        数据来自各执行端上报的 workspace_skills；来源取自各技能文件夹内 <code>flops-skill-source.json</code>。
         纯提示词技能可点「转移为全局」，无需执行端即可在任何设备激活。
       </p>
       {installedActionMsg && (
