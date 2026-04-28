@@ -1,40 +1,52 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
+import { useVirtualizer } from '@tanstack/react-virtual';
+import { Archive, ArchiveRestore, X } from 'lucide-react';
 import { useAuthContext } from '../userSystem/app/index.js';
+import { getArchivedConversationIds, setArchivedConversationIds } from '../utils/conversationArchiveStorage.js';
+import UsageHoverTooltip from '../flops-chat-ui/UsageHoverTooltip.jsx';
 import './ConversationList.css';
 
 const API_BASE = '/api';
 
-export default function ConversationList({ onNewChat, onOpenConversationInfo }) {
+/** 虚拟行粗略高度（含条目 margin），真实高度由 measureElement 修正 */
+const CONVERSATION_ROW_ESTIMATE_PX = 58;
+
+/** 侧栏操作图标：悬停一段时间后出现非原生 tooltip，避免误触 */
+const CONVERSATION_ACTION_TOOLTIP_DELAY_MS = 450;
+
+export default function ConversationList({ onNewChat, onOpenConversationInfo, expandArchivedSignal }) {
   const navigate = useNavigate();
   const { conversationId } = useParams();
   const { token, getAuthHeaders } = useAuthContext();
   const [conversations, setConversations] = useState([]);
+  /** 仅 Web 端 localStorage，被归档项不进入主列表 */
+  const [archivedIds, setArchivedIds] = useState(() => getArchivedConversationIds());
+  /** 主列表与「已归档」列表二选一全屏替换，避免长列表滚到底部 */
+  const [listView, setListView] = useState('active');
   /** 侧栏「进行中」：来自 GET /conversations 的 chat_v2_running + /conversations/inbox/stream SSE */
   const [chatV2RunningByConv, setChatV2RunningByConv] = useState({});
   /** chat_v2 刚结束未打开：列表对勾（打开会话 GET 后清除） */
   const [chatV2UnreadByConv, setChatV2UnreadByConv] = useState({});
   const [loading, setLoading] = useState(true);
+  const scrollParentRef = useRef(null);
 
   useEffect(() => {
     if (!token) return;
     loadConversations();
-    
-    // 监听对话更新事件
+
     const handleUpdate = () => {
-      // 回复结束等场景会频繁触发：后台刷新即可，避免清空列表造成闪烁
       loadConversations({ silent: true });
     };
     window.addEventListener('conversation-updated', handleUpdate);
     window.addEventListener('conversation-changed', handleUpdate);
-    
+
     return () => {
       window.removeEventListener('conversation-updated', handleUpdate);
       window.removeEventListener('conversation-changed', handleUpdate);
     };
   }, [token]);
 
-  // SSE 收件箱状态（Bearer 需 fetch+ReadableStream，不能用 EventSource）
   useEffect(() => {
     if (!token) return undefined;
     const ac = new AbortController();
@@ -102,8 +114,50 @@ export default function ConversationList({ onNewChat, onOpenConversationInfo }) 
     };
     readLoop();
     return () => ac.abort();
-    // 仅用 token：getAuthHeaders 在 Provider 里每 render 新建，放入 deps 会导致反复断连
   }, [token]);
+
+  const persistArchived = useCallback((nextSet) => {
+    setArchivedConversationIds(nextSet);
+    setArchivedIds(nextSet);
+  }, []);
+
+  const activeConversations = useMemo(
+    () => conversations.filter((c) => !archivedIds.has(String(c.id))),
+    [conversations, archivedIds]
+  );
+
+  const archivedConversations = useMemo(
+    () => conversations.filter((c) => archivedIds.has(String(c.id))),
+    [conversations, archivedIds]
+  );
+
+  const listRows = useMemo(
+    () => (listView === 'archived' ? archivedConversations : activeConversations),
+    [listView, archivedConversations, activeConversations]
+  );
+
+  const initialLoadBlocking = loading && conversations.length === 0;
+
+  const virtualizer = useVirtualizer({
+    count: initialLoadBlocking ? 0 : listRows.length,
+    getScrollElement: () => scrollParentRef.current,
+    estimateSize: () => CONVERSATION_ROW_ESTIMATE_PX,
+    overscan: 12,
+    getItemKey: (index) => {
+      const row = listRows[index];
+      return row ? `conv-${String(row.id)}` : `row-${index}`;
+    },
+  });
+
+  /** 切换主列表 / 已归档时回到列表顶部，避免保留旧滚动位置 */
+  useEffect(() => {
+    scrollParentRef.current?.scrollTo({ top: 0, behavior: 'auto' });
+  }, [listView]);
+
+  useEffect(() => {
+    if (expandArchivedSignal == null || expandArchivedSignal === 0) return;
+    setListView('archived');
+  }, [expandArchivedSignal]);
 
   const loadConversations = async (opts = {}) => {
     const silent = Boolean(opts.silent);
@@ -118,7 +172,6 @@ export default function ConversationList({ onNewChat, onOpenConversationInfo }) 
         setChatV2RunningByConv((prev) => {
           const next = { ...prev };
           data.forEach((c) => {
-            // 旧版 API 无 chat_v2_running 字段时不要清空（仍可由 SSE 维护）
             if (Object.prototype.hasOwnProperty.call(c, 'chat_v2_running')) {
               if (c.chat_v2_running) next[c.id] = true;
               else delete next[c.id];
@@ -159,6 +212,11 @@ export default function ConversationList({ onNewChat, onOpenConversationInfo }) 
       });
       if (response.ok) {
         setConversations((prev) => prev.filter((c) => c.id !== id));
+        persistArchived((() => {
+          const next = new Set(archivedIds);
+          next.delete(String(id));
+          return next;
+        })());
         setChatV2RunningByConv((prev) => {
           const next = { ...prev };
           delete next[id];
@@ -178,6 +236,196 @@ export default function ConversationList({ onNewChat, onOpenConversationInfo }) 
     }
   };
 
+  const handleArchiveConversation = useCallback(
+    (e, id) => {
+      e.stopPropagation();
+      const sid = String(id);
+      persistArchived(new Set([...archivedIds, sid]));
+      setListView('archived');
+      if (conversationId === sid) {
+        navigate('/');
+      }
+    },
+    [archivedIds, conversationId, navigate, persistArchived]
+  );
+
+  const handleUnarchiveConversation = useCallback(
+    (e, id) => {
+      e.stopPropagation();
+      const sid = String(id);
+      const next = new Set(archivedIds);
+      next.delete(sid);
+      persistArchived(next);
+    },
+    [archivedIds, persistArchived]
+  );
+
+  const renderConversationRow = (conv, { archived } = {}) => (
+    <div
+      className={`conversation-item ${conversationId === conv.id ? 'active' : ''}${
+        archived ? ' conversation-item--archived' : ''
+      }`}
+      onClick={() => handleConversationClick(conv.id)}
+    >
+      <div className="conversation-item-title-row">
+        <div
+          className={`conversation-title${onOpenConversationInfo ? ' conversation-title--action' : ''}`}
+          role={onOpenConversationInfo ? 'button' : undefined}
+          tabIndex={onOpenConversationInfo ? 0 : undefined}
+          title={onOpenConversationInfo ? '对话信息与记忆' : undefined}
+          onClick={
+            onOpenConversationInfo
+              ? (e) => {
+                  e.stopPropagation();
+                  onOpenConversationInfo(conv);
+                }
+              : undefined
+          }
+          onKeyDown={
+            onOpenConversationInfo
+              ? (e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    onOpenConversationInfo(conv);
+                  }
+                }
+              : undefined
+          }
+        >
+          {conv.title || '新对话'}
+        </div>
+        {chatV2RunningByConv[conv.id] ? (
+          <span className="inbox-run-spinner" title="生成中" aria-label="生成中" />
+        ) : chatV2UnreadByConv[conv.id] ? (
+          <span className="inbox-unread-check" title="新回复" aria-label="新回复">
+            ✓
+          </span>
+        ) : null}
+      </div>
+      <div className="conversation-meta">
+        {new Date(conv.updated_at).toLocaleString('zh-CN', {
+          month: 'short',
+          day: 'numeric',
+          hour: '2-digit',
+          minute: '2-digit',
+        })}
+      </div>
+      {archived ? (
+        <span className="conversation-item-action-slot conversation-item-action-slot--unarchive">
+          <UsageHoverTooltip
+            content="取消归档"
+            placement="below"
+            align="end"
+            showDelayMs={CONVERSATION_ACTION_TOOLTIP_DELAY_MS}
+            className="conversation-item-action-tooltip-trigger"
+            panelClassName="conversation-list-icon-tooltip-panel"
+          >
+            <button
+              type="button"
+              className="unarchive-button"
+              aria-label="取消归档"
+              onClick={(e) => handleUnarchiveConversation(e, conv.id)}
+            >
+              <ArchiveRestore size={15} strokeWidth={2} />
+            </button>
+          </UsageHoverTooltip>
+        </span>
+      ) : (
+        <>
+          <span className="conversation-item-action-slot conversation-item-action-slot--archive">
+            <UsageHoverTooltip
+              content="归档"
+              placement="below"
+              align="end"
+              showDelayMs={CONVERSATION_ACTION_TOOLTIP_DELAY_MS}
+              className="conversation-item-action-tooltip-trigger"
+              panelClassName="conversation-list-icon-tooltip-panel"
+            >
+              <button
+                type="button"
+                className="archive-button"
+                aria-label="归档"
+                onClick={(e) => handleArchiveConversation(e, conv.id)}
+              >
+                <Archive size={15} strokeWidth={2} />
+              </button>
+            </UsageHoverTooltip>
+          </span>
+          <span className="conversation-item-action-slot conversation-item-action-slot--delete">
+            <UsageHoverTooltip
+              content="删除"
+              placement="below"
+              align="end"
+              showDelayMs={CONVERSATION_ACTION_TOOLTIP_DELAY_MS}
+              className="conversation-item-action-tooltip-trigger"
+              panelClassName="conversation-list-icon-tooltip-panel"
+            >
+              <button
+                type="button"
+                className="delete-button"
+                aria-label="删除对话"
+                onClick={(e) => handleDeleteConversation(e, conv.id)}
+              >
+                <X size={15} strokeWidth={2} aria-hidden />
+              </button>
+            </UsageHoverTooltip>
+          </span>
+        </>
+      )}
+    </div>
+  );
+
+  let listBody = null;
+  if (initialLoadBlocking) {
+    listBody = <div className="loading">加载中...</div>;
+  } else if (conversations.length === 0) {
+    listBody = <div className="empty">还没有对话</div>;
+  } else if (listRows.length === 0) {
+    if (listView === 'archived') {
+      listBody = <div className="empty">暂无已归档对话</div>;
+    } else if (archivedConversations.length > 0) {
+      listBody = <div className="empty">暂无未归档对话</div>;
+    } else {
+      listBody = <div className="empty">还没有对话</div>;
+    }
+  } else {
+    const v = virtualizer;
+    listBody = (
+      <div
+        className="conversation-list-virtual-outer"
+        style={{
+          position: 'relative',
+          width: '100%',
+          height: v.getTotalSize(),
+        }}
+      >
+        {v.getVirtualItems().map((vi) => {
+          const conv = listRows[vi.index];
+          if (!conv) return null;
+          const archived = listView === 'archived';
+          return (
+            <div
+              key={String(vi.key)}
+              className="conversation-list-virtual-row"
+              data-index={vi.index}
+              ref={v.measureElement}
+              style={{
+                position: 'absolute',
+                top: 0,
+                left: 0,
+                width: '100%',
+                transform: `translateY(${vi.start}px)`,
+              }}
+            >
+              {renderConversationRow(conv, { archived })}
+            </div>
+          );
+        })}
+      </div>
+    );
+  }
+
   return (
     <div className="conversation-list">
       <div className="conversation-list-header">
@@ -185,73 +433,31 @@ export default function ConversationList({ onNewChat, onOpenConversationInfo }) 
           + 新对话
         </button>
       </div>
-      <div className="conversation-list-content">
-        {loading ? (
-          <div className="loading">加载中...</div>
-        ) : conversations.length === 0 ? (
-          <div className="empty">还没有对话</div>
-        ) : (
-          conversations.map((conv) => (
-            <div
-              key={conv.id}
-              className={`conversation-item ${conversationId === conv.id ? 'active' : ''}`}
-              onClick={() => handleConversationClick(conv.id)}
-            >
-              <div className="conversation-item-title-row">
-                <div
-                  className={`conversation-title${onOpenConversationInfo ? ' conversation-title--action' : ''}`}
-                  role={onOpenConversationInfo ? 'button' : undefined}
-                  tabIndex={onOpenConversationInfo ? 0 : undefined}
-                  title={onOpenConversationInfo ? '对话信息与记忆' : undefined}
-                  onClick={
-                    onOpenConversationInfo
-                      ? (e) => {
-                          e.stopPropagation();
-                          onOpenConversationInfo(conv);
-                        }
-                      : undefined
-                  }
-                  onKeyDown={
-                    onOpenConversationInfo
-                      ? (e) => {
-                          if (e.key === 'Enter' || e.key === ' ') {
-                            e.preventDefault();
-                            e.stopPropagation();
-                            onOpenConversationInfo(conv);
-                          }
-                        }
-                      : undefined
-                  }
-                >
-                  {conv.title || '新对话'}
-                </div>
-                {chatV2RunningByConv[conv.id] ? (
-                  <span className="inbox-run-spinner" title="生成中" aria-label="生成中" />
-                ) : chatV2UnreadByConv[conv.id] ? (
-                  <span className="inbox-unread-check" title="新回复" aria-label="新回复">
-                    ✓
-                  </span>
-                ) : null}
-              </div>
-              <div className="conversation-meta">
-                {new Date(conv.updated_at).toLocaleString('zh-CN', {
-                  month: 'short',
-                  day: 'numeric',
-                  hour: '2-digit',
-                  minute: '2-digit',
-                })}
-              </div>
-              <button
-                className="delete-button"
-                onClick={(e) => handleDeleteConversation(e, conv.id)}
-              >
-                ×
-              </button>
+      <div ref={scrollParentRef} className="conversation-list-content">
+        {listView === 'archived' ? (
+          <div className="conversation-list-archived-bar" role="toolbar" aria-label="已归档">
+            <div className="conversation-list-archived-bar-main">
+              已归档：
+              <Archive
+                className="conversation-list-archived-bar-inline-icon"
+                size={14}
+                strokeWidth={2}
+                aria-hidden
+              />
+              <span className="conversation-list-archived-bar-suffix">{archivedConversations.length}</span>
             </div>
-          ))
-        )}
+            <button
+              type="button"
+              className="conversation-list-archived-bar-close"
+              onClick={() => setListView('active')}
+              aria-label="关闭已归档列表"
+            >
+              <X size={16} strokeWidth={2} aria-hidden />
+            </button>
+          </div>
+        ) : null}
+        {listBody}
       </div>
     </div>
   );
 }
-

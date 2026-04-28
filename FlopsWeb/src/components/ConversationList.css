@@ -13,6 +13,70 @@
   border-bottom: 1px solid var(--color-border);
 }
 
+/*
+ * 已归档顶栏：与 .conversation-item 相同内边距；首字符与 .conversation-title 左缘对齐（无前置图标列）。
+ * 存档图标夹在「已归档：」与数字之间，避免把整句标题整体右移。
+ */
+.conversation-list-archived-bar {
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  margin-bottom: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--color-border);
+  background: transparent;
+}
+
+.conversation-list-archived-bar-main {
+  flex: 1;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  flex-wrap: nowrap;
+  font-size: 14px;
+  font-weight: 400;
+  line-height: 1.35;
+  color: var(--color-text-body);
+}
+
+.conversation-list-archived-bar-inline-icon {
+  flex-shrink: 0;
+  color: var(--color-text-muted);
+  vertical-align: middle;
+}
+
+.conversation-list-archived-bar-main > .conversation-list-archived-bar-suffix {
+  flex-shrink: 0;
+  font-weight: 400;
+  color: var(--color-text-muted);
+}
+
+.conversation-list-archived-bar-close {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  margin-left: 2px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--color-text-muted);
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.conversation-list-archived-bar-close:hover {
+  background: var(--sidebar-list-hover);
+  color: var(--color-text-body);
+}
+
 /* 与用户消息气泡同一套色板（index.css --chat-user-bubble-*） */
 .new-chat-button {
   width: 100%;
@@ -31,11 +95,26 @@
   background: color-mix(in srgb, var(--chat-user-bubble-bg) 78%, var(--chat-user-bubble-fg));
 }
 
+/* 虚拟列表总高由内层撑起，滚动只绑定本层 */
+.conversation-list-virtual-outer {
+  contain: content;
+}
+
+.conversation-list-virtual-row {
+  box-sizing: border-box;
+  padding-bottom: 2px;
+}
+
+.conversation-list-virtual-row .conversation-item {
+  margin-bottom: 0;
+}
+
 .conversation-list-content {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
-  /* 右侧略窄：与可拖拽分割线的留白由条目内边距承担 */
-  padding: 8px 0 8px 8px;
+  /* 左右与分割条留白对称（含已归档顶栏、虚拟列表） */
+  padding: 8px;
   /* Firefox：细条；轨道透明，不显得比滑块更宽 */
   scrollbar-width: thin;
   scrollbar-color: var(--color-border-strong) transparent;
@@ -155,19 +234,112 @@
   color: var(--color-text-muted);
 }
 
-.delete-button {
+.conversation-item--archived .archive-button {
+  display: none;
+}
+
+.archive-button,
+.unarchive-button {
+  min-width: 24px;
+  height: 24px;
+  padding: 0 4px;
+  background: transparent;
+  border: none;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.15s, color 0.15s, background 0.15s;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 4px;
+  color: var(--color-text-muted);
+}
+
+/* 占位层：原删除键为 right:4 + width:24 → 左缘距容器右 28px，与归档右缘相接；两槽均 28px 宽会向左多占 4px 与归档重叠 */
+.conversation-item-action-slot {
   position: absolute;
   top: 6px;
-  right: 4px;
   z-index: 2;
-  width: 24px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
   height: 24px;
+  pointer-events: none;
+  overflow: hidden;
+  border-radius: 4px;
+}
+
+.conversation-item-action-slot--archive {
+  right: 28px;
+  width: 28px;
+}
+
+.conversation-item:hover .conversation-item-action-slot {
+  pointer-events: auto;
+}
+
+.conversation-item-action-slot--unarchive,
+.conversation-item-action-slot--delete {
+  right: 4px;
+  width: 24px;
+}
+
+.conversation-item-action-slot > .usage-hover-tooltip-trigger {
+  width: 100%;
+  height: 100%;
+  display: flex !important;
+  align-items: center;
+  justify-content: center;
+}
+
+.conversation-item-action-slot .archive-button,
+.conversation-item-action-slot .unarchive-button,
+.conversation-item-action-slot .delete-button {
+  position: static;
+  right: auto;
+  top: auto;
+  min-width: 0;
+  width: 100%;
+  height: 100%;
+  padding: 0 3px;
+}
+
+.conversation-item:hover .archive-button,
+.conversation-item:hover .unarchive-button {
+  opacity: 1;
+  pointer-events: auto;
+  background: color-mix(in srgb, var(--sidebar-list-hover) 80%, var(--color-bg));
+}
+
+.conversation-item.active:hover .archive-button,
+.conversation-item.active:hover .unarchive-button {
+  background: color-mix(in srgb, var(--sidebar-list-active) 80%, var(--color-bg));
+}
+
+.archive-button:hover {
+  color: var(--color-text-body);
+  background: var(--sidebar-list-hover) !important;
+}
+
+.unarchive-button:hover {
+  color: var(--chat-user-bubble-bg);
+  background: var(--sidebar-list-hover) !important;
+}
+
+.delete-button {
+  z-index: 2;
+  min-width: 0;
+  width: 100%;
+  height: 100%;
   padding: 0;
   background: transparent;
   border: none;
   color: var(--color-text-muted);
-  font-size: 1.25rem;
-  line-height: 1;
   cursor: pointer;
   opacity: 0;
   pointer-events: none;
@@ -178,7 +350,14 @@
   border-radius: 4px;
 }
 
-/* 悬停行时显示：叠在标题右上角，平时不占流式宽度 */
+/* 与归档图标同为 Lucide，避免「×」字形线高/基线导致的视觉不居中 */
+.conversation-item-action-slot .delete-button svg {
+  display: block;
+  flex-shrink: 0;
+}
+
+/* .delete-button 与 .archive-button 共用悬停逻辑见上 */
+
 .conversation-item:hover .delete-button {
   opacity: 1;
   pointer-events: auto;
@@ -192,4 +371,21 @@
 .delete-button:hover {
   color: var(--color-danger);
   background: var(--color-danger-bg) !important;
+}
+
+/* UsageHoverTooltip（对话操作槽内）：保持块级占位 */
+.conversation-item-action-tooltip-trigger {
+  vertical-align: top;
+}
+
+.usage-hover-tooltip-panel.conversation-list-icon-tooltip-panel {
+  width: max-content;
+  min-width: 0;
+  max-width: 15rem;
+  max-height: none;
+  padding: 5px 10px;
+  font-size: 12px;
+  line-height: 1.35;
+  white-space: nowrap;
+  overflow: visible;
 }

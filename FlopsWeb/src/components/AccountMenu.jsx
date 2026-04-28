@@ -25,8 +25,15 @@ function avatarInitial(u) {
 /**
  * 账户下拉菜单：展示当前账户，用量跳转设置页「用量统计」分区；退出登录带确认。
  * @param {'header'|'sidebar'} [props.variant] — sidebar：左下角头像行 + 菜单向上展开（对齐 FlowDoc 侧栏底栏）
+ * @param {() => void} [props.onOpenArchivedConversations] — 仅聊天侧栏：展开会话列表中的「已归档」区块
  */
-export default function AccountMenu({ user, onLogout, className = '', variant = 'header' }) {
+export default function AccountMenu({
+  user,
+  onLogout,
+  className = '',
+  variant = 'header',
+  onOpenArchivedConversations,
+}) {
   const { checkAuth } = useAuthContext();
   const [open, setOpen] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
@@ -130,6 +137,19 @@ export default function AccountMenu({ user, onLogout, className = '', variant = 
           >
             用量统计
           </Link>
+
+          {typeof onOpenArchivedConversations === 'function' ? (
+            <button
+              type="button"
+              className="account-menu-profile-button"
+              onClick={() => {
+                setOpen(false);
+                onOpenArchivedConversations();
+              }}
+            >
+              已归档的对话
+            </button>
+          ) : null}
 
           <button
             type="button"
