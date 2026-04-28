@@ -1,33 +1,41 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
 import { useAuthContext } from '../userSystem/app/index.js';
-import AccountMenu from '../components/AccountMenu';
 import './Devices.css';
 
 const API_BASE = '/api';
 const REFRESH_INTERVAL_MS = 3000;
 
-/** 执行端 capability 与友好名称、是否视为「Cursor 支持」 */
+/** 执行端 capability 与友好名称 */
 const CAPABILITY_LABELS = {
-  'executor.command.exec': { label: '执行命令', cursorRelated: false },
-  'executor.files.list': { label: '列出文件', cursorRelated: false },
-  'executor.files.read': { label: '读取文件', cursorRelated: false },
-  'executor.project.run_summary': { label: '项目运行摘要', cursorRelated: false },
-  'executor.skills.install': { label: '安装 Skill', cursorRelated: false },
-  'executor.skills.invoke': { label: '激活 Skill', cursorRelated: false },
-  'executor.cursor.agent': { label: 'Cursor Agent', cursorRelated: true },
+  'executor.command.exec': { label: '执行命令' },
+  'executor.files.list': { label: '列出文件' },
+  'executor.files.read': { label: '读取文件' },
+  'executor.project.run_summary': { label: '项目运行摘要' },
+  'executor.skills.install': { label: '安装 Skill' },
+  'executor.skills.invoke': { label: '激活 Skill' },
+  'executor.cursor.agent': { label: 'Cursor Agent' },
 };
 
 function getCapabilityLabel(cap) {
   return CAPABILITY_LABELS[cap]?.label ?? cap;
 }
 
-function isCursorCapability(cap) {
-  return CAPABILITY_LABELS[cap]?.cursorRelated === true;
+/** Redis 中 core_version 可能为字符串或兼容结构 */
+function formatCoreVersion(raw) {
+  if (raw == null || raw === '') return null;
+  if (typeof raw === 'string' || typeof raw === 'number') {
+    const s = String(raw).trim();
+    return s || null;
+  }
+  if (typeof raw === 'object' && raw !== null) {
+    const v = raw.version ?? raw.semver ?? raw.text;
+    if (v != null && String(v).trim()) return String(v).trim();
+  }
+  return null;
 }
 
 function formatTime(raw) {
-  if (!raw) return '-';
+  if (!raw) return '—';
   const date = new Date(raw);
   if (Number.isNaN(date.getTime())) return String(raw);
   return date.toLocaleString('zh-CN', {
@@ -58,9 +66,11 @@ function normalizeWorkspaceSkills(raw) {
   return out;
 }
 
-export default function Devices() {
-  const navigate = useNavigate();
-  const { user, getAuthHeaders, logout } = useAuthContext();
+/**
+ * 设置弹窗 ·「可用设备」分区：与主界面 Chat 同屏，不重载路由整页。
+ */
+export function DevicesSettingsPanel() {
+  const { getAuthHeaders } = useAuthContext();
   const [devices, setDevices] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -107,113 +117,153 @@ export default function Devices() {
   const offlineDevices = useMemo(() => devices.filter((d) => !d?.online), [devices]);
 
   return (
-    <div className="devices-page">
-      <div className="devices-header">
-        <h2>设备可见性</h2>
-        <div className="devices-header-actions">
-          <button onClick={() => navigate('/')} className="devices-btn">返回聊天</button>
-          <AccountMenu user={user} onLogout={logout} className="devices-account-menu" />
-        </div>
-      </div>
-
-      <div className="devices-content">
-        <div className="devices-note">
-          仅 <code>online = true</code> 的设备会被注入 LLM 上下文并可被本地工具调用。
+    <div className="devices-page devices-page--embedded">
+      <div className="devices-content devices-content--embedded">
+        <div className="devices-note" role="note">
+          <p className="devices-note-primary">
+            各客户端用你的<strong>当前账号</strong>登录并连接后即登记在下表，仅属于你本人。
+          </p>
+          <p className="devices-note-secondary">
+            仅服务端标记 <code>online = true</code> 的设备写入 LLM 上下文，并可供本地工具调用。
+          </p>
         </div>
 
         <div className="devices-toolbar">
-        <div>
-          在线：<strong>{onlineDevices.length}</strong> / 总计：<strong>{devices.length}</strong>
+          <div>
+            在线：<strong>{onlineDevices.length}</strong> / 总计：<strong>{devices.length}</strong>
+          </div>
+          <div className="devices-toolbar-right">
+            <span>更新时间：{lastUpdatedAt ? formatTime(lastUpdatedAt) : '—'}</span>
+            <button type="button" onClick={() => loadDevices()} className="devices-btn">
+              刷新
+            </button>
+          </div>
         </div>
-        <div className="devices-toolbar-right">
-          <span>更新时间：{lastUpdatedAt ? formatTime(lastUpdatedAt) : '-'}</span>
-          <button onClick={() => loadDevices()} className="devices-btn">刷新</button>
-        </div>
-      </div>
 
-      {loading ? <div className="devices-loading">加载中...</div> : null}
-      {error ? <div className="devices-error">{error}</div> : null}
+        {loading ? <div className="devices-loading">加载中...</div> : null}
+        {error ? <div className="devices-error">{error}</div> : null}
 
-      {!loading && !error && (
-        <div className="devices-list">
-          {devices.length === 0 ? (
-            <div className="devices-empty">当前没有可见执行器。</div>
-          ) : (
-            [...onlineDevices, ...offlineDevices].map((device) => {
-              const workspaceSkills = normalizeWorkspaceSkills(device.workspace_skills);
-              return (
-              <div
-                key={device.device_id || Math.random()}
-                className={`device-card ${device.online ? 'is-online' : 'is-offline'}`}
-              >
-                <div className="device-title-row">
-                  <div className="device-title">{device.device_name || device.device_id || 'Unknown Device'}</div>
-                  <span className={`device-badge ${device.online ? 'is-online' : 'is-offline'}`}>
-                    {device.online ? 'online' : 'offline'}
-                  </span>
-                </div>
-                <div className="device-meta">device_id: {device.device_id || '-'}</div>
-                <div className="device-meta">workspace_root: {device.workspace_root || '-'}</div>
-                <div className="device-meta">last_heartbeat_at: {formatTime(device.last_heartbeat_at)}</div>
-                <div className="device-capabilities-section">
-                  <div className="device-capabilities-title">
-                    {device.online ? '本机上报的能力（可被调用的本地工具）' : '上次上报的能力'}
-                  </div>
-                  {Array.isArray(device.capabilities) && device.capabilities.length > 0 ? (
-                    <div className="device-capabilities-list">
-                      {device.capabilities.map((cap) => (
-                        <span
-                          key={cap}
-                          className={`device-capability-chip ${isCursorCapability(cap) ? 'is-cursor' : ''}`}
-                          title={cap}
-                        >
-                          {getCapabilityLabel(cap)}
-                        </span>
-                      ))}
+        {!loading && !error && (
+          <div className="devices-list">
+            {devices.length === 0 ? (
+              <div className="devices-empty">当前没有可见执行器。</div>
+            ) : (
+              [...onlineDevices, ...offlineDevices].map((device) => {
+                const workspaceSkills = normalizeWorkspaceSkills(device.workspace_skills);
+                const caps = Array.isArray(device.capabilities) ? device.capabilities : [];
+                const coreVer = formatCoreVersion(device.core_version);
+
+                return (
+                  <div
+                    key={device.device_id || Math.random()}
+                    className={`device-card ${device.online ? 'is-online' : 'is-offline'}`}
+                  >
+                    <div className="device-card-inner">
+                      <header className="device-card-header">
+                        <div className="device-card-header-main">
+                          <div className="device-card-head-block">
+                            <div className="device-card-title-line">
+                              <span
+                                className={`device-status-dot ${device.online ? 'is-online' : 'is-offline'}`}
+                                aria-hidden
+                              />
+                              <span className="device-card-name" title={device.device_name || ''}>
+                                {device.device_name || device.device_id || 'Unknown Device'}
+                              </span>
+                              <span className={`device-status-text ${device.online ? 'is-online' : 'is-offline'}`}>
+                                {device.online ? 'online' : 'offline'}
+                              </span>
+                            </div>
+                            <div className="device-card-core-line">
+                              {coreVer ? (
+                                <span className="device-core-pill" title="执行端上报的 Flops Core 版本">
+                                  Core {coreVer}
+                                </span>
+                              ) : (
+                                <span className="device-core-slot" aria-hidden />
+                              )}
+                            </div>
+                          </div>
+                          <dl className="device-card-meta-grid">
+                            <div className="device-card-meta-row">
+                              <dt>device_id</dt>
+                              <dd title={device.device_id || ''}>
+                                <code>{device.device_id || '—'}</code>
+                              </dd>
+                            </div>
+                            <div className="device-card-meta-row">
+                              <dt>heartbeat</dt>
+                              <dd>{formatTime(device.last_heartbeat_at)}</dd>
+                            </div>
+                            <div className="device-card-meta-row device-card-meta-row--stretch">
+                              <dt>workspace</dt>
+                              <dd title={device.workspace_root || ''}>
+                                <code>{device.workspace_root || '—'}</code>
+                              </dd>
+                            </div>
+                          </dl>
+                        </div>
+                      </header>
+
+                      <div className="device-card-folds">
+                        <details className="device-fold">
+                          <summary className="device-fold-summary">
+                            <span className="device-fold-summary-label">能力</span>
+                            <span className="device-fold-summary-count">{caps.length}</span>
+                          </summary>
+                          <div className="device-fold-body">
+                            {caps.length > 0 ? (
+                              <div className="device-capabilities-compact">
+                                {caps.map((cap) => (
+                                  <span key={cap} className="device-capability-chip" title={cap}>
+                                    {getCapabilityLabel(cap)}
+                                  </span>
+                                ))}
+                              </div>
+                            ) : (
+                              <span className="device-card-empty-hint">无上报能力</span>
+                            )}
+                          </div>
+                        </details>
+
+                        <details className="device-fold">
+                          <summary className="device-fold-summary">
+                            <span className="device-fold-summary-label">工作区技能</span>
+                            <span className="device-fold-summary-count">{workspaceSkills.length}</span>
+                          </summary>
+                          <div className="device-fold-body">
+                            {workspaceSkills.length > 0 ? (
+                              <ul className="device-skills-compact-list">
+                                {workspaceSkills.map((sk) => (
+                                  <li key={sk.skill_slug} className="device-skill-row">
+                                    <span className="device-skill-compact-slug">{sk.skill_slug}</span>
+                                    {sk.description ? (
+                                      <span className="device-skill-compact-desc" title={sk.description}>
+                                        {sk.description}
+                                      </span>
+                                    ) : null}
+                                    {sk.skill_md_relative ? (
+                                      <span className="device-skill-compact-path" title={sk.skill_md_relative}>
+                                        <code>{sk.skill_md_relative}</code>
+                                      </span>
+                                    ) : null}
+                                  </li>
+                                ))}
+                              </ul>
+                            ) : (
+                              <span className="device-card-empty-hint">无工作区技能</span>
+                            )}
+                          </div>
+                        </details>
+                      </div>
                     </div>
-                  ) : (
-                    <div className="device-meta">无</div>
-                  )}
-                </div>
-                <div className="device-skills-section">
-                  <div className="device-skills-title">
-                    {device.online
-                      ? '工作区技能（workspace_skills，本机扫描 .flops/skills/ 与 skills/ 上报）'
-                      : '工作区技能（上次同步；离线后可能过时）'}
                   </div>
-                  {workspaceSkills.length > 0 ? (
-                    <ul className="device-skills-list">
-                      {workspaceSkills.map((sk) => (
-                        <li key={sk.skill_slug} className="device-skill-item">
-                          <span className="device-skill-slug">{sk.skill_slug}</span>
-                          {sk.description ? (
-                            <span className="device-skill-desc" title={sk.description}>
-                              {sk.description}
-                            </span>
-                          ) : null}
-                          {sk.skill_md_relative ? (
-                            <code className="device-skill-path">{sk.skill_md_relative}</code>
-                          ) : null}
-                        </li>
-                      ))}
-                    </ul>
-                  ) : (
-                    <div className="device-meta">无</div>
-                  )}
-                </div>
-                <div className="device-cursor-status">
-                  {Array.isArray(device.capabilities) && device.capabilities.includes('executor.cursor.agent')
-                    ? '✅ 支持 Cursor Agent（可使用 local_cursor_agent 工具）'
-                    : '❌ 不支持 Cursor Agent（需在本机安装 Cursor CLI 并保持执行端在线）'}
-                </div>
-              </div>
-            );
-            })
-          )}
-        </div>
-      )}
+                );
+              })
+            )}
+          </div>
+        )}
       </div>
     </div>
   );
 }
-

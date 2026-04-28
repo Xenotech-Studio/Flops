@@ -5,6 +5,7 @@ import {
   ChartColumn,
   KeyRound,
   LogOut,
+  Monitor,
   Shield,
   Settings,
   UserPen,
@@ -32,7 +33,7 @@ function avatarInitial(u) {
 }
 
 /**
- * 账户下拉菜单：展示当前账户，用量跳转设置页「用量统计」分区；退出登录带确认。
+ * 账户下拉菜单：设置 / 用量统计 / 可用设备；用量与设备走设置弹窗对应分区；退出登录带确认。
  * @param {'header'|'sidebar'} [props.variant] — sidebar：左下角头像行 + 菜单向上展开（对齐 FlowDoc 侧栏底栏）
  * @param {() => void} [props.onOpenArchivedConversations] — 仅聊天侧栏：展开会话列表中的「已归档」区块
  */
@@ -135,101 +136,119 @@ export default function AccountMenu({
       </button>
       {open && (
         <div className={`account-menu-dropdown${isSidebar ? ' account-menu-dropdown--sidebar' : ''}`} role="menu">
-          <Link
-            to="/settings"
-            target="_blank"
-            rel="noopener noreferrer"
-            className="account-menu-settings-link"
-            onClick={() => setOpen(false)}
-          >
-            <span className="account-menu-dropdown-icon" aria-hidden>
-              <Settings size={18} strokeWidth={2} />
-            </span>
-            <span className="account-menu-dropdown-label">设置</span>
-          </Link>
+          <div className="account-menu-dropdown-group">
+            <Link
+              to="/settings"
+              className="account-menu-settings-link"
+              onClick={() => setOpen(false)}
+            >
+              <span className="account-menu-dropdown-icon" aria-hidden>
+                <Settings size={18} strokeWidth={2} />
+              </span>
+              <span className="account-menu-dropdown-label">设置</span>
+            </Link>
 
-          <Link
-            to={settingsSectionHref('usage')}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="account-menu-settings-link"
-            onClick={() => setOpen(false)}
-          >
-            <span className="account-menu-dropdown-icon" aria-hidden>
-              <ChartColumn size={18} strokeWidth={2} />
-            </span>
-            <span className="account-menu-dropdown-label">用量统计</span>
-          </Link>
+            <Link
+              to={settingsSectionHref('usage')}
+              className="account-menu-settings-link"
+              onClick={() => setOpen(false)}
+            >
+              <span className="account-menu-dropdown-icon" aria-hidden>
+                <ChartColumn size={18} strokeWidth={2} />
+              </span>
+              <span className="account-menu-dropdown-label">用量统计</span>
+            </Link>
+
+            <Link
+              to={settingsSectionHref('devices')}
+              className="account-menu-settings-link"
+              onClick={() => setOpen(false)}
+            >
+              <span className="account-menu-dropdown-icon" aria-hidden>
+                <Monitor size={18} strokeWidth={2} />
+              </span>
+              <span className="account-menu-dropdown-label">可用设备</span>
+            </Link>
+          </div>
+
+          <div className="account-menu-dropdown-divider" role="separator" />
 
           {typeof onOpenArchivedConversations === 'function' ? (
+            <>
+              <div className="account-menu-dropdown-group">
+                <button
+                  type="button"
+                  className="account-menu-profile-button"
+                  onClick={() => {
+                    setOpen(false);
+                    onOpenArchivedConversations();
+                  }}
+                >
+                  <span className="account-menu-dropdown-icon" aria-hidden>
+                    <Archive size={18} strokeWidth={2} />
+                  </span>
+                  <span className="account-menu-dropdown-label">已归档的对话</span>
+                </button>
+              </div>
+              <div className="account-menu-dropdown-divider" role="separator" />
+            </>
+          ) : null}
+
+          <div className="account-menu-dropdown-group">
             <button
               type="button"
               className="account-menu-profile-button"
               onClick={() => {
                 setOpen(false);
-                onOpenArchivedConversations();
+                setProfileOpen(true);
               }}
             >
               <span className="account-menu-dropdown-icon" aria-hidden>
-                <Archive size={18} strokeWidth={2} />
+                <UserPen size={18} strokeWidth={2} />
               </span>
-              <span className="account-menu-dropdown-label">已归档的对话</span>
+              <span className="account-menu-dropdown-label">编辑个人信息</span>
             </button>
-          ) : null}
 
-          <button
-            type="button"
-            className="account-menu-profile-button"
-            onClick={() => {
-              setOpen(false);
-              setProfileOpen(true);
-            }}
-          >
-            <span className="account-menu-dropdown-icon" aria-hidden>
-              <UserPen size={18} strokeWidth={2} />
-            </span>
-            <span className="account-menu-dropdown-label">编辑个人信息</span>
-          </button>
+            <button
+              type="button"
+              className="account-menu-profile-button"
+              onClick={() => {
+                setOpen(false);
+                setPasswordOpen(true);
+              }}
+            >
+              <span className="account-menu-dropdown-icon" aria-hidden>
+                <KeyRound size={18} strokeWidth={2} />
+              </span>
+              <span className="account-menu-dropdown-label">更改密码</span>
+            </button>
 
-          <button
-            type="button"
-            className="account-menu-profile-button"
-            onClick={() => {
-              setOpen(false);
-              setPasswordOpen(true);
-            }}
-          >
-            <span className="account-menu-dropdown-icon" aria-hidden>
-              <KeyRound size={18} strokeWidth={2} />
-            </span>
-            <span className="account-menu-dropdown-label">更改密码</span>
-          </button>
+            <button
+              type="button"
+              className="account-menu-profile-button"
+              onClick={() => {
+                setOpen(false);
+                setSecurityOpen(true);
+              }}
+            >
+              <span className="account-menu-dropdown-icon" aria-hidden>
+                <Shield size={18} strokeWidth={2} />
+              </span>
+              <span className="account-menu-dropdown-label">账号安全</span>
+            </button>
 
-          <button
-            type="button"
-            className="account-menu-profile-button"
-            onClick={() => {
-              setOpen(false);
-              setSecurityOpen(true);
-            }}
-          >
-            <span className="account-menu-dropdown-icon" aria-hidden>
-              <Shield size={18} strokeWidth={2} />
-            </span>
-            <span className="account-menu-dropdown-label">账号安全</span>
-          </button>
-
-          <button
-            type="button"
-            className="account-menu-logout"
-            onClick={handleLogoutClick}
-            role="menuitem"
-          >
-            <span className="account-menu-dropdown-icon account-menu-dropdown-icon--danger" aria-hidden>
-              <LogOut size={18} strokeWidth={2} />
-            </span>
-            <span className="account-menu-dropdown-label">退出登录</span>
-          </button>
+            <button
+              type="button"
+              className="account-menu-logout"
+              onClick={handleLogoutClick}
+              role="menuitem"
+            >
+              <span className="account-menu-dropdown-icon account-menu-dropdown-icon--danger" aria-hidden>
+                <LogOut size={18} strokeWidth={2} />
+              </span>
+              <span className="account-menu-dropdown-label">退出登录</span>
+            </button>
+          </div>
         </div>
       )}
 

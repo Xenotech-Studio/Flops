@@ -1,6 +1,21 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
-import { ArrowUpDown, Check, ChevronDown, ChevronRight, GripVertical } from 'lucide-react';
+import {
+  ArrowUpDown,
+  BrainCog,
+  ChartColumn,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  CircleHelp,
+  Cpu,
+  GripVertical,
+  Monitor,
+  SlidersHorizontal,
+  X,
+  Zap,
+} from 'lucide-react';
 import { SETTINGS_AGENT_MEMORY_HASH, settingsSectionHref } from '../constants/settingsNavigation.js';
 import { FLOPS_MODELS_CONFIG_REFRESH_EVENT } from '../constants.js';
 import {
@@ -8,9 +23,10 @@ import {
   getAllowlistProviderKeyFromModelId,
   providerKeyLabel,
 } from '../utils/models.js';
-import { useAuthContext, ChangePasswordModal, AccountSecurityModal } from '../userSystem/app/index.js';
+import { useAuthContext } from '../userSystem/app/index.js';
 import { useDisplaySettings } from '../context/DisplaySettingsContext.jsx';
 import AccountMenu from '../components/AccountMenu';
+import { DevicesSettingsPanel } from './Devices.jsx';
 import FieldTemplateBar from '../components/FieldTemplateBar';
 import UsageStatsPanel from '../components/UsageStatsPanel';
 import { API_AGENT_FIELD_TEMPLATES } from '../constants/agentFieldTemplates.js';
@@ -150,14 +166,18 @@ function soulFilePath(agentId) {
 const soulAgentfUrl = (agentId, forWrite = false) => agentfFileUrl(soulFilePath(agentId), forWrite);
 
 const SETTINGS_SECTIONS = [
-  { id: 'prefs', label: '偏好设置' },
-  { id: 'models', label: '模型' },
-  { id: 'agents', label: 'Agents' },
-  { id: 'skills', label: '技能目录' },
-  { id: 'usage', label: '用量统计' },
+  { id: 'prefs', label: '偏好设置', Icon: SlidersHorizontal },
+  { id: 'models', label: '模型', Icon: Cpu },
+  { id: 'usage', label: '用量统计', Icon: ChartColumn },
+  { id: 'agents', label: '身份与记忆', Icon: BrainCog },
+  { id: 'devices', label: '可用设备', Icon: Monitor },
+  { id: 'skills', label: '技能管理', Icon: Zap },
 ];
 
 const SETTINGS_SECTION_IDS = new Set(SETTINGS_SECTIONS.map((s) => s.id));
+/** 身份与记忆 顶栏问号：自定义浮层说明 Agent 概念 */
+const AGENTS_PAGE_HELP_HINT =
+  'Agent 是独立的对话角色：各自拥有人设、说话风格与记忆等设定。你与助手的每一次对话都会与当前选中的 Agent 绑定。';
 const LS_SETTINGS_ACTIVE_SECTION = 'flops.settings.activeSection';
 
 function readStoredActiveSection() {
@@ -216,10 +236,10 @@ function formatMemoryDayTabLabel(iso) {
   return iso.slice(5);
 }
 
-export default function Settings() {
+export default function Settings({ onClose }) {
   const location = useLocation();
   const navigate = useNavigate();
-  const { user, token, getAuthHeaders, logout, checkAuth } = useAuthContext();
+  const { user, token, getAuthHeaders, logout } = useAuthContext();
   const {
     showTokenUsageInChat,
     setShowTokenUsageInChat,
@@ -233,9 +253,10 @@ export default function Settings() {
   const [usageErr, setUsageErr] = useState(null);
   const [usageLoading, setUsageLoading] = useState(true);
   const [activeSection, setActiveSection] = useState(readInitialActiveSectionFromLocation);
-  const [changePasswordOpen, setChangePasswordOpen] = useState(false);
-  const [accountSecurityOpen, setAccountSecurityOpen] = useState(false);
-
+  const activeSectionMeta = useMemo(
+    () => SETTINGS_SECTIONS.find((s) => s.id === activeSection),
+    [activeSection],
+  );
   const [agentIds, setAgentIds] = useState([]);
   const [agentReorderMode, setAgentReorderMode] = useState(false);
   const [agentsLoading, setAgentsLoading] = useState(false);
@@ -310,6 +331,83 @@ export default function Settings() {
   const [resizeTarget, setResizeTarget] = useState(null);
   const resizeStartXRef = useRef(0);
   const resizeStartWidthRef = useRef(0);
+
+  const [agentsHelpTipOpen, setAgentsHelpTipOpen] = useState(false);
+  const [agentsHelpTipCoords, setAgentsHelpTipCoords] = useState(null);
+  const agentsHelpAnchorRef = useRef(null);
+  const agentsHelpLeaveTimerRef = useRef(null);
+
+  const openAgentsHelpTip = useCallback(() => {
+    if (agentsHelpLeaveTimerRef.current != null) {
+      window.clearTimeout(agentsHelpLeaveTimerRef.current);
+      agentsHelpLeaveTimerRef.current = null;
+    }
+    setAgentsHelpTipOpen(true);
+  }, []);
+
+  const scheduleCloseAgentsHelpTip = useCallback(() => {
+    agentsHelpLeaveTimerRef.current = window.setTimeout(() => {
+      agentsHelpLeaveTimerRef.current = null;
+      setAgentsHelpTipOpen(false);
+      setAgentsHelpTipCoords(null);
+    }, 200);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (agentsHelpLeaveTimerRef.current != null) {
+        window.clearTimeout(agentsHelpLeaveTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (activeSection !== 'agents') {
+      setAgentsHelpTipOpen(false);
+      setAgentsHelpTipCoords(null);
+    }
+  }, [activeSection]);
+
+  useLayoutEffect(() => {
+    if (!agentsHelpTipOpen || !agentsHelpAnchorRef.current) {
+      setAgentsHelpTipCoords(null);
+      return;
+    }
+    const place = () => {
+      const el = agentsHelpAnchorRef.current;
+      if (!el) return;
+      const r = el.getBoundingClientRect();
+      const vw = window.innerWidth;
+      const margin = 10;
+      const maxW = Math.min(320, vw - margin * 2);
+      let left = r.left;
+      if (left + maxW > vw - margin) left = vw - margin - maxW;
+      if (left < margin) left = margin;
+      setAgentsHelpTipCoords({ top: r.bottom + 6, left, maxWidth: maxW });
+    };
+    place();
+    window.addEventListener('resize', place);
+    window.addEventListener('scroll', place, true);
+    return () => {
+      window.removeEventListener('resize', place);
+      window.removeEventListener('scroll', place, true);
+    };
+  }, [agentsHelpTipOpen]);
+
+  useEffect(() => {
+    if (!agentsHelpTipOpen) return;
+    const onKey = (e) => {
+      if (e.key !== 'Escape') return;
+      if (agentsHelpLeaveTimerRef.current != null) {
+        window.clearTimeout(agentsHelpLeaveTimerRef.current);
+        agentsHelpLeaveTimerRef.current = null;
+      }
+      setAgentsHelpTipOpen(false);
+      setAgentsHelpTipCoords(null);
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [agentsHelpTipOpen]);
 
   useEffect(() => {
     settingsSectionNavWidthRef.current = settingsSectionNavWidth;
@@ -807,8 +905,9 @@ export default function Settings() {
       return;
     }
 
-    if (activeSection !== seg) setActiveSection(seg);
-  }, [location.pathname, location.search, location.hash, navigate, activeSection]);
+    /* 分区与 URL 对齐；勿把 activeSection 放入依赖，避免与侧栏 navigate 竞态导致来回切 Tab 抖动 */
+    setActiveSection(seg);
+  }, [location.pathname, location.search, location.hash, navigate]);
 
   useEffect(() => {
     try {
@@ -1437,39 +1536,63 @@ export default function Settings() {
 
   const anyAgentSaveErr = soulErr || memoryLongErr || memoryRecentErr || memoryDayErr;
 
+  const isModal = typeof onClose === 'function';
+  /** 弹窗下 Agents / 技能分区结构复杂，不显示顶部分区大标题 */
+  const showModalSectionHeading =
+    isModal && activeSection !== 'agents' && activeSection !== 'skills';
+
   return (
-    <div className="settings-page">
-      <header className="settings-header">
-        <div className="settings-header-row">
-          <Link to="/" className="settings-back">
-            ← 返回对话
-          </Link>
-          <h1 className="settings-title">设置</h1>
-        </div>
-        <AccountMenu user={user} onLogout={logout} className="header-account-menu" />
-      </header>
+    <div className={`settings-page${isModal ? ' settings-page--modal' : ''}`}>
+      {!isModal ? (
+        <header className="settings-header">
+          <div className="settings-header-row">
+            <Link to="/" className="settings-back">
+              ← 返回对话
+            </Link>
+            <h1 className="settings-title">设置</h1>
+          </div>
+          <AccountMenu user={user} onLogout={logout} className="header-account-menu" />
+        </header>
+      ) : null}
 
       <div className="settings-body">
         <div
-          className={`settings-sidebar-shell${resizeTarget === 'sectionNav' ? ' is-resizing' : ''}`}
+          className={`settings-sidebar-shell${resizeTarget === 'sectionNav' ? ' is-resizing' : ''}${
+            isModal ? ' settings-sidebar-shell--modal' : ''
+          }`}
           style={{ width: settingsSectionNavWidth }}
         >
+          {isModal ? (
+            <div className="settings-sidebar-brand">
+              <button type="button" className="settings-close" onClick={onClose} aria-label="关闭设置">
+                <X size={20} strokeWidth={2} aria-hidden />
+              </button>
+              <h1 className="settings-sidebar-app-title" id="settings-modal-title">
+                设置
+              </h1>
+            </div>
+          ) : null}
           <nav className="settings-sidebar" aria-label="设置分区">
             <ul className="settings-sidebar-list">
-              {SETTINGS_SECTIONS.map((item) => (
-                <li key={item.id}>
-                  <button
-                    type="button"
-                    className={`settings-sidebar-item${activeSection === item.id ? ' is-active' : ''}`}
-                    onClick={() => {
-                      setActiveSection(item.id);
-                      navigate(settingsSectionHref(item.id));
-                    }}
-                  >
-                    {item.label}
-                  </button>
-                </li>
-              ))}
+              {SETTINGS_SECTIONS.map((item) => {
+                const SideIcon = item.Icon;
+                return (
+                  <li key={item.id}>
+                    <button
+                      type="button"
+                      className={`settings-sidebar-item${activeSection === item.id ? ' is-active' : ''}`}
+                      onClick={() => {
+                        navigate(settingsSectionHref(item.id));
+                      }}
+                    >
+                      <span className="settings-sidebar-item-icon" aria-hidden>
+                        <SideIcon size={18} strokeWidth={2} />
+                      </span>
+                      <span className="settings-sidebar-item-label">{item.label}</span>
+                    </button>
+                  </li>
+                );
+              })}
             </ul>
           </nav>
           <div
@@ -1482,32 +1605,16 @@ export default function Settings() {
           />
         </div>
 
-        <main className={`settings-main${activeSection === 'agents' ? ' settings-main--agents' : ''}`}>
+        <main
+          className={`settings-main${activeSection === 'agents' ? ' settings-main--agents' : ''}${
+            activeSection === 'skills' ? ' settings-main--section-skills' : ''
+          }${isModal ? ` settings-main--modal${!showModalSectionHeading ? ' settings-main--modal-no-section-heading' : ''}` : ''}`}
+        >
+          {showModalSectionHeading ? (
+            <h2 className="settings-main-section-heading">{activeSectionMeta?.label ?? ''}</h2>
+          ) : null}
           {activeSection === 'prefs' ? (
             <div className="settings-sections">
-              <section className="settings-card">
-                <h2 className="settings-card-title">账号与安全</h2>
-                <p className="settings-card-desc">
-                  修改登录密码需验证当前密码；成功后可在各端使用新密码登录。
-                </p>
-                <div className="settings-account-security-actions">
-                  <button
-                    type="button"
-                    className="settings-refresh-usage"
-                    onClick={() => setChangePasswordOpen(true)}
-                  >
-                    更改密码
-                  </button>
-                  <button
-                    type="button"
-                    className="settings-refresh-usage"
-                    onClick={() => setAccountSecurityOpen(true)}
-                  >
-                    登录设备管理
-                  </button>
-                </div>
-              </section>
-
               <section className="settings-card">
                 <h2 className="settings-card-title">外观</h2>
                 <p className="settings-card-desc">选择浅色、深色，或跟随系统/浏览器的配色偏好。</p>
@@ -1726,8 +1833,29 @@ export default function Settings() {
           ) : null}
 
           {activeSection === 'agents' ? (
-            <div className="settings-agents-wrap">
-              {agentsErr ? <p className="settings-soul-err settings-agents-err-banner">{agentsErr}</p> : null}
+            <>
+              <div className="settings-agents-wrap">
+                {agentsErr ? <p className="settings-soul-err settings-agents-err-banner">{agentsErr}</p> : null}
+                <header className="settings-agents-page-header">
+                  <h2 className="settings-agents-page-title">身份与记忆</h2>
+                  <div
+                    ref={agentsHelpAnchorRef}
+                    className="settings-agents-help-anchor"
+                    onMouseEnter={openAgentsHelpTip}
+                    onMouseLeave={scheduleCloseAgentsHelpTip}
+                  >
+                    <button
+                      type="button"
+                      className="settings-agents-help-btn"
+                      aria-expanded={agentsHelpTipOpen}
+                      aria-haspopup="dialog"
+                      aria-controls="settings-agents-help-tip"
+                      aria-label="身份与记忆 说明"
+                    >
+                      <CircleHelp size={14} strokeWidth={2} aria-hidden />
+                    </button>
+                  </div>
+                </header>
               <div className="settings-agents-layout">
                 <div
                   className={`settings-agents-rail-shell${resizeTarget === 'agentsRail' ? ' is-resizing' : ''}`}
@@ -2271,9 +2399,33 @@ export default function Settings() {
                 </div>
               </div>
             </div>
+              {agentsHelpTipOpen && agentsHelpTipCoords
+                ? createPortal(
+                    <div
+                      id="settings-agents-help-tip"
+                      role="tooltip"
+                      className="settings-agents-help-tip-card"
+                      style={{
+                        position: 'fixed',
+                        top: agentsHelpTipCoords.top,
+                        left: agentsHelpTipCoords.left,
+                        maxWidth: agentsHelpTipCoords.maxWidth,
+                        zIndex: 10060,
+                      }}
+                      onMouseEnter={openAgentsHelpTip}
+                      onMouseLeave={scheduleCloseAgentsHelpTip}
+                    >
+                      {AGENTS_PAGE_HELP_HINT}
+                    </div>,
+                    document.body,
+                  )
+                : null}
+            </>
           ) : null}
 
           {activeSection === 'skills' ? <SettingsSkillsSection getAuthHeaders={getAuthHeaders} /> : null}
+
+          {activeSection === 'devices' ? <DevicesSettingsPanel /> : null}
 
           {activeSection === 'usage' ? (
             <div className="settings-sections">
@@ -2305,19 +2457,6 @@ export default function Settings() {
           ) : null}
         </main>
       </div>
-
-      <ChangePasswordModal
-        open={changePasswordOpen}
-        onClose={() => setChangePasswordOpen(false)}
-        userId={user?.id != null ? String(user.id) : ''}
-      />
-
-      <AccountSecurityModal
-        open={accountSecurityOpen}
-        onClose={() => setAccountSecurityOpen(false)}
-        userId={user?.id != null ? String(user.id) : ''}
-        onRevokedCurrentSession={checkAuth}
-      />
     </div>
   );
 }

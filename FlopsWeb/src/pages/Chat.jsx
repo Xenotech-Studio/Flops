@@ -3358,8 +3358,8 @@ export default function Chat({ routeConversationId }) {
             <Link to="/download" className="admin-button">
               下载
             </Link>
-            <Link to="/devices" className="admin-button">
-              在线设备
+            <Link to="/settings/devices" className="admin-button">
+              可用设备
             </Link>
             <Link to="/settings" className="admin-button">
               设置

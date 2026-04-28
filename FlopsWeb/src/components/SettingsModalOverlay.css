@@ -1,0 +1,70 @@
+/* 分区最大宽度与安全边距：改数值只动此处自定义属性 */
+.settings-modal-root {
+  --settings-modal-max-w: 800px;
+  --settings-modal-max-w-special-wide: 1720px;
+  --settings-modal-max-w-special-mid: 1180px;
+  --settings-modal-inline-safe: 24px;
+  /* 多数分区：弹层不要占满视口高度 */
+  --settings-modal-max-h: 620px;
+  /* Agents / 技能：布局复杂，用更高上限（仍不超过视口） */
+  --settings-modal-max-h-tall: 900px;
+
+  position: fixed;
+  inset: 0;
+  z-index: 10020;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 12px 16px;
+  box-sizing: border-box;
+  pointer-events: none;
+}
+
+.settings-modal-backdrop {
+  position: absolute;
+  inset: 0;
+  pointer-events: auto;
+  cursor: pointer;
+  background: rgba(0, 0, 0, 0.42);
+}
+
+.settings-modal-panel {
+  position: relative;
+  pointer-events: auto;
+  cursor: default;
+  width: min(var(--settings-modal-max-w), calc(100vw - var(--settings-modal-inline-safe)));
+  height: min(var(--settings-modal-max-h), calc(100dvh - var(--settings-modal-inline-safe)));
+  max-height: calc(100dvh - var(--settings-modal-inline-safe));
+  border-radius: 12px;
+  overflow: hidden;
+  border: 1px solid var(--color-border);
+  box-shadow:
+    0 24px 48px rgba(0, 0, 0, 0.18),
+    0 0 0 1px rgba(0, 0, 0, 0.04);
+  transition:
+    width 0.36s cubic-bezier(0.32, 0.72, 0, 1),
+    height 0.36s cubic-bezier(0.32, 0.72, 0, 1),
+    max-height 0.36s cubic-bezier(0.32, 0.72, 0, 1);
+}
+
+.settings-modal-root--section-agents .settings-modal-panel {
+  width: min(var(--settings-modal-max-w-special-wide), calc(100vw - var(--settings-modal-inline-safe)));
+  height: min(var(--settings-modal-max-h-tall), calc(100dvh - var(--settings-modal-inline-safe)));
+}
+
+/* 可用设备 · 技能管理：同宽幅与高度上限 */
+.settings-modal-root--section-skills .settings-modal-panel,
+.settings-modal-root--section-devices .settings-modal-panel {
+  width: min(var(--settings-modal-max-w-special-mid), calc(100vw - var(--settings-modal-inline-safe)));
+  height: min(var(--settings-modal-max-h-tall), calc(100dvh - var(--settings-modal-inline-safe)));
+}
+
+.settings-modal-panel .settings-page {
+  border-radius: 12px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .settings-modal-panel {
+    transition: none;
+  }
+}

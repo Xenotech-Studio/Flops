@@ -44,6 +44,34 @@ body:has(.settings-page) {
   color: var(--color-accent, #2563eb);
 }
 
+.settings-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 36px;
+  height: 36px;
+  margin: 0;
+  padding: 0;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--color-text-muted, #6b7280);
+  cursor: pointer;
+  transition:
+    background 0.12s ease,
+    color 0.12s ease;
+}
+
+.settings-close:hover {
+  background: var(--color-bg-muted, #f3f4f6);
+  color: var(--color-text-body, #1a1a1a);
+}
+
+.settings-close svg {
+  display: block;
+}
+
 .settings-title {
   margin: 0;
   font-size: 1.25rem;
@@ -70,6 +98,8 @@ body:has(.settings-page) {
   align-self: stretch;
   min-height: 0;
   max-width: 100%;
+  border-right: 1px solid var(--color-border, #e5e7eb);
+  box-sizing: border-box;
 }
 
 .settings-sidebar-shell.is-resizing {
@@ -85,15 +115,49 @@ body:has(.settings-page) {
   pointer-events: auto;
 }
 
+.settings-sidebar-shell--modal .settings-sidebar {
+  padding: 10px 8px 16px;
+  box-sizing: border-box;
+}
+
+/* 侧栏内容与右分界保持距离；顶部略收紧、底部与分界线间距缩小 */
+.settings-sidebar-shell--modal .settings-sidebar-brand {
+  padding: 8px 8px 10px;
+  box-sizing: border-box;
+}
+
+.settings-sidebar-brand {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 10px;
+  padding: 14px 14px 18px 14px;
+  border-bottom: 1px solid var(--color-border, #e5e7eb);
+  background: var(--color-bg-elevated, #fff);
+}
+
+.settings-sidebar-app-title {
+  margin: 0;
+  font-size: 1.125rem;
+  font-weight: 600;
+  line-height: 1.2;
+  color: var(--color-text-strong, #111111);
+  /* 与 .settings-close（36px）同排时字重视觉居中 */
+  display: inline-flex;
+  align-items: center;
+  min-height: 36px;
+}
+
 .settings-sidebar {
   flex: 1;
   min-height: 0;
   width: 100%;
   box-sizing: border-box;
   flex-shrink: 0;
-  border-right: 1px solid var(--color-border, #e5e7eb);
+  border-right: none;
   background: var(--color-bg-elevated, #fff);
-  padding: 16px 0;
+  padding: 16px 8px;
   display: flex;
   flex-direction: column;
   overflow-y: auto;
@@ -111,6 +175,9 @@ body:has(.settings-page) {
 }
 
 .settings-sidebar-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
   width: 100%;
   border: none;
   background: transparent;
@@ -126,6 +193,23 @@ body:has(.settings-page) {
     color 0.12s ease;
 }
 
+.settings-sidebar-item-icon {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--color-text-muted, #737373);
+}
+
+.settings-sidebar-item-label {
+  flex: 1;
+  min-width: 0;
+}
+
+.settings-sidebar-item.is-active .settings-sidebar-item-icon {
+  color: var(--color-text-strong, #111111);
+}
+
 .settings-sidebar-item:hover {
   background: var(--color-bg-muted, #f3f4f6);
   color: var(--color-text-strong, #111111);
@@ -138,6 +222,18 @@ body:has(.settings-page) {
   border-right: 2px solid var(--color-text-strong, #111111);
 }
 
+/* 弹窗：选项在侧栏内铺满，留白由 `.settings-sidebar` 横向 padding 承担，避免顶着分界条 */
+.settings-page--modal .settings-sidebar-item {
+  margin: 3px 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  box-sizing: border-box;
+}
+
+.settings-page--modal .settings-sidebar-item.is-active {
+  border-right: none;
+}
+
 .settings-main {
   flex: 1;
   min-width: 0;
@@ -147,6 +243,36 @@ body:has(.settings-page) {
   overflow-x: hidden;
   overscroll-behavior-y: contain;
   padding: 20px 24px 48px;
+}
+
+.settings-main--modal {
+  padding-top: 28px;
+  padding-left: 28px;
+  background: var(--color-bg-elevated, #fff);
+}
+
+/* 弹窗下无分区大标题（Agents / 技能）时减小顶距 */
+.settings-main--modal-no-section-heading:not(.settings-main--agents) {
+  padding-top: 16px;
+}
+
+.settings-main--agents.settings-main--modal.settings-main--modal-no-section-heading {
+  padding-top: 0;
+}
+
+/* 技能管理：弹窗无分区大标题时，内容与顶缘留白 */
+.settings-main--section-skills.settings-main--modal-no-section-heading {
+  padding-top: 40px;
+}
+
+.settings-main-section-heading {
+  margin: 0 0 26px;
+  padding: 0;
+  font-size: clamp(1.375rem, 2.1vw, 1.75rem);
+  font-weight: 600;
+  line-height: 1.22;
+  letter-spacing: -0.02em;
+  color: var(--color-text-strong, #111111);
 }
 
 .settings-main::-webkit-scrollbar {
@@ -238,6 +364,88 @@ body:has(.settings-page) {
 .settings-agents-err-banner {
   margin: 0 16px 12px;
   flex-shrink: 0;
+}
+
+.settings-agents-page-header {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: flex-start;
+  flex-wrap: nowrap;
+  gap: 6px;
+  padding: 10px 20px;
+  border-bottom: 1px solid var(--color-border, #e5e7eb);
+  background: var(--color-bg-elevated, #fff);
+}
+
+.settings-agents-page-title {
+  margin: 0;
+  padding: 0;
+  font-size: var(--text-base, 15px);
+  font-weight: 600;
+  /* 与旁侧问号按钮（24px）对齐：行盒与 flex 交叉轴居中，减轻字重视觉偏上 */
+  line-height: 1.2;
+  display: inline-flex;
+  align-items: center;
+  min-height: 24px;
+  letter-spacing: normal;
+  color: var(--color-text-strong, #111111);
+}
+
+.settings-agents-help-anchor {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  position: relative;
+}
+
+.settings-agents-help-btn {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  margin: 0;
+  padding: 0;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--color-text-muted, #737373);
+  cursor: default;
+  transition:
+    background 0.12s ease,
+    color 0.12s ease;
+}
+
+.settings-agents-help-btn:hover {
+  background: var(--color-bg-muted, #f3f4f6);
+  color: var(--color-text-body, #374151);
+}
+
+.settings-agents-help-btn:focus-visible {
+  outline: 2px solid var(--color-accent, #2563eb);
+  outline-offset: 2px;
+}
+
+/* Portal 挂载到 body，固定在问号下方 */
+.settings-agents-help-tip-card {
+  margin: 0;
+  padding: 10px 12px;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--color-text-body, #374151);
+  background: var(--color-bg-elevated, #fff);
+  border: 1px solid var(--color-border, #e5e7eb);
+  border-radius: 8px;
+  box-shadow:
+    0 10px 30px rgba(0, 0, 0, 0.12),
+    0 2px 6px rgba(0, 0, 0, 0.06);
+  cursor: default;
+  pointer-events: auto;
+  user-select: text;
+  box-sizing: border-box;
 }
 
 .settings-agents-layout {
@@ -862,13 +1070,6 @@ body:has(.settings-page) {
 .settings-rate-line {
   margin: 0;
   font-size: var(--text-sm, 13px);
-}
-
-.settings-account-security-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 10px;
-  align-items: center;
 }
 
 .settings-toggle-row {
@@ -1539,7 +1740,7 @@ body:has(.settings-page) {
   font-weight: 500;
 }
 
-/* —— 设置 → 技能目录（registry 浏览/搜索/安装） —— */
+/* —— 设置 → 技能管理（registry 浏览/搜索/安装） —— */
 .settings-skills-registry .settings-skills-field {
   display: flex;
   flex-direction: column;
@@ -1687,7 +1888,7 @@ body:has(.settings-page) {
   border: 1px solid var(--color-border, #e5e5e5);
 }
 
-/* —— 设置页 · 技能目录（用户向 Skills Hub）—— */
+/* —— 设置页 · 技能管理（用户向 Skills Hub）—— */
 .skills-hub {
   max-width: 920px;
   margin: 0 auto;
