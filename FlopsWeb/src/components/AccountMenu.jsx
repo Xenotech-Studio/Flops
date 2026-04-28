@@ -1,6 +1,15 @@
 import { useState, useRef, useEffect } from 'react';
 import { Link } from 'react-router-dom';
 import {
+  Archive,
+  ChartColumn,
+  KeyRound,
+  LogOut,
+  Shield,
+  Settings,
+  UserPen,
+} from 'lucide-react';
+import {
   useAuthContext,
   EditProfileModal,
   ChangePasswordModal,
@@ -126,16 +135,30 @@ export default function AccountMenu({
       </button>
       {open && (
         <div className={`account-menu-dropdown${isSidebar ? ' account-menu-dropdown--sidebar' : ''}`} role="menu">
-          <Link to="/settings" className="account-menu-settings-link" onClick={() => setOpen(false)}>
-            设置
+          <Link
+            to="/settings"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="account-menu-settings-link"
+            onClick={() => setOpen(false)}
+          >
+            <span className="account-menu-dropdown-icon" aria-hidden>
+              <Settings size={18} strokeWidth={2} />
+            </span>
+            <span className="account-menu-dropdown-label">设置</span>
           </Link>
 
           <Link
             to={settingsSectionHref('usage')}
+            target="_blank"
+            rel="noopener noreferrer"
             className="account-menu-settings-link"
             onClick={() => setOpen(false)}
           >
-            用量统计
+            <span className="account-menu-dropdown-icon" aria-hidden>
+              <ChartColumn size={18} strokeWidth={2} />
+            </span>
+            <span className="account-menu-dropdown-label">用量统计</span>
           </Link>
 
           {typeof onOpenArchivedConversations === 'function' ? (
@@ -147,7 +170,10 @@ export default function AccountMenu({
                 onOpenArchivedConversations();
               }}
             >
-              已归档的对话
+              <span className="account-menu-dropdown-icon" aria-hidden>
+                <Archive size={18} strokeWidth={2} />
+              </span>
+              <span className="account-menu-dropdown-label">已归档的对话</span>
             </button>
           ) : null}
 
@@ -159,7 +185,10 @@ export default function AccountMenu({
               setProfileOpen(true);
             }}
           >
-            编辑个人信息
+            <span className="account-menu-dropdown-icon" aria-hidden>
+              <UserPen size={18} strokeWidth={2} />
+            </span>
+            <span className="account-menu-dropdown-label">编辑个人信息</span>
           </button>
 
           <button
@@ -170,7 +199,10 @@ export default function AccountMenu({
               setPasswordOpen(true);
             }}
           >
-            更改密码
+            <span className="account-menu-dropdown-icon" aria-hidden>
+              <KeyRound size={18} strokeWidth={2} />
+            </span>
+            <span className="account-menu-dropdown-label">更改密码</span>
           </button>
 
           <button
@@ -181,7 +213,10 @@ export default function AccountMenu({
               setSecurityOpen(true);
             }}
           >
-            账号安全
+            <span className="account-menu-dropdown-icon" aria-hidden>
+              <Shield size={18} strokeWidth={2} />
+            </span>
+            <span className="account-menu-dropdown-label">账号安全</span>
           </button>
 
           <button
@@ -190,7 +225,10 @@ export default function AccountMenu({
             onClick={handleLogoutClick}
             role="menuitem"
           >
-            退出登录
+            <span className="account-menu-dropdown-icon account-menu-dropdown-icon--danger" aria-hidden>
+              <LogOut size={18} strokeWidth={2} />
+            </span>
+            <span className="account-menu-dropdown-label">退出登录</span>
           </button>
         </div>
       )}

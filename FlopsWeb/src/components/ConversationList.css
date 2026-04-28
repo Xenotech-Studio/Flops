@@ -113,8 +113,8 @@
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  /* 左右与分割条留白对称（含已归档顶栏、虚拟列表） */
-  padding: 8px;
+  /* 左侧与分割条留白；顶部/底部留白；右侧贴滚动条无空隙 */
+  padding: 8px 0 8px 8px;
   /* Firefox：细条；轨道透明，不显得比滑块更宽 */
   scrollbar-width: thin;
   scrollbar-color: var(--color-border-strong) transparent;
@@ -323,12 +323,21 @@
 
 .archive-button:hover {
   color: var(--color-text-body);
-  background: var(--sidebar-list-hover) !important;
 }
 
 .unarchive-button:hover {
   color: var(--chat-user-bubble-bg);
-  background: var(--sidebar-list-hover) !important;
+}
+
+/* 操作按钮 hover：比当前行底色略深一档（普通行 / 当前选中行分别对应 hover / active 变量） */
+.conversation-item:hover .archive-button:hover,
+.conversation-item:hover .unarchive-button:hover {
+  background: color-mix(in srgb, var(--sidebar-list-hover) 88%, black) !important;
+}
+
+.conversation-item.active:hover .archive-button:hover,
+.conversation-item.active:hover .unarchive-button:hover {
+  background: color-mix(in srgb, var(--sidebar-list-active) 88%, black) !important;
 }
 
 .delete-button {
@@ -368,9 +377,14 @@
   background: color-mix(in srgb, var(--sidebar-list-active) 80%, var(--color-bg));
 }
 
-.delete-button:hover {
+.conversation-item:hover .delete-button:hover {
   color: var(--color-danger);
-  background: var(--color-danger-bg) !important;
+  background: color-mix(in srgb, var(--sidebar-list-hover) 88%, black) !important;
+}
+
+.conversation-item.active:hover .delete-button:hover {
+  color: var(--color-danger);
+  background: color-mix(in srgb, var(--sidebar-list-active) 88%, black) !important;
 }
 
 /* UsageHoverTooltip（对话操作槽内）：保持块级占位 */
