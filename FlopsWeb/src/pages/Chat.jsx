@@ -659,6 +659,8 @@ export default function Chat({ routeConversationId }) {
     return clampConversationSidebarWidthPx(CONVERSATION_SIDEBAR_DEFAULT_PX);
   });
   const [conversationSidebarResizing, setConversationSidebarResizing] = useState(false);
+  /** 底栏账户菜单「已归档的对话」：递增以驱动侧栏展开已归档区块并滚入视窗 */
+  const [expandArchivedSeq, setExpandArchivedSeq] = useState(0);
   const conversationSidebarResizeStartX = useRef(0);
   const conversationSidebarResizeStartWidth = useRef(0);
   const conversationSidebarWidthRef = useRef(conversationSidebarWidth);
@@ -3294,8 +3296,14 @@ export default function Chat({ routeConversationId }) {
         }`}
         style={{ width: `${conversationSidebarWidth}px` }}
       >
-        <ConversationList onNewChat={handleNewChat} />
-        <AccountMenu user={user} onLogout={logout} variant="sidebar" className="chat-sidebar-account-menu" />
+        <ConversationList onNewChat={handleNewChat} expandArchivedSignal={expandArchivedSeq} />
+        <AccountMenu
+          user={user}
+          onLogout={logout}
+          variant="sidebar"
+          className="chat-sidebar-account-menu"
+          onOpenArchivedConversations={() => setExpandArchivedSeq((n) => n + 1)}
+        />
         <div
           className="conversation-list-resize-handle"
           onMouseDown={onConversationSidebarResizeStart}
