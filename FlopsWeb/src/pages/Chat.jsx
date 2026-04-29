@@ -3394,6 +3394,7 @@ export default function Chat({ routeConversationId }) {
                   onClose={() => {}}
                   treeManager={cowriterExternalTreeManager}
                   activeDocId={cowriterActiveDocId}
+                  openDocIds={cowriterOpenDocIds}
                   onOpenDocument={openDocFromExternalTree}
                 />
                 <div

@@ -955,6 +955,12 @@ html[data-theme='dark'] .cowriter-flowdoc-tree-panel-close:hover {
   overflow: auto;
   padding: 8px 0 12px;
   -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.cowriter-flowdoc-tree-panel-body::-webkit-scrollbar {
+  display: none;
 }
 
 .cowriter-flowdoc-tree-hint,
@@ -984,8 +990,62 @@ html[data-theme='dark'] .cowriter-flowdoc-tree-panel-close:hover {
   box-sizing: border-box;
 }
 
-.cowriter-flowdoc-tree-row--active .cowriter-flowdoc-tree-label-btn {
+/* 文档/文件夹名称单元格 */
+.cowriter-flowdoc-tree-label-with-marker {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  line-height: 1.35;
+}
+
+.cowriter-flowdoc-tree-label-with-marker > .cowriter-flowdoc-tree-label,
+.cowriter-flowdoc-tree-label-with-marker > .cowriter-flowdoc-tree-label-btn {
+  flex: 1;
+  min-width: 0;
+  line-height: 1.35;
+}
+
+/* 当前选中标签对应文档：名称右侧对勾（与路径 · 同一槽位） */
+.cowriter-flowdoc-tree-active-check {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  align-self: center;
+  color: var(--color-text);
+  user-select: none;
+  transform: translateY(-1px);
+}
+
+.cowriter-flowdoc-tree-active-check-icon {
+  display: block;
+}
+
+/* 路径上有已打开文档时在名称右侧显示 ·，路径节点名称加粗（标签栏已打开的文档行无 ·，仅用加粗表示） */
+.cowriter-flowdoc-tree-open-marker {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  align-self: center;
+  font-size: inherit;
+  line-height: 1.35;
+  font-weight: 700;
+  color: var(--color-text);
+  user-select: none;
+  transform: translateY(-2px);
+}
+
+.cowriter-flowdoc-tree-row--open-tab .cowriter-flowdoc-tree-label-with-marker .cowriter-flowdoc-tree-label-btn,
+.cowriter-flowdoc-tree-row--active .cowriter-flowdoc-tree-label-with-marker .cowriter-flowdoc-tree-label-btn,
+.cowriter-flowdoc-tree-row--open-path .cowriter-flowdoc-tree-label-with-marker .cowriter-flowdoc-tree-label,
+.cowriter-flowdoc-tree-row--open-path .cowriter-flowdoc-tree-label-with-marker .cowriter-flowdoc-tree-label-btn {
   font-weight: 600;
+}
+
+.cowriter-flowdoc-tree-row--active .cowriter-flowdoc-tree-label-with-marker .cowriter-flowdoc-tree-label-btn {
   color: var(--color-text);
 }
 
