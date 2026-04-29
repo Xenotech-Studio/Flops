@@ -2345,7 +2345,7 @@ html[data-theme="dark"] .chat-messages .tool-package-nav-line {
   display: none;
 }
 
-/* 高度/默认圆角见 :root；多行时圆角由 fitComposerTextarea 写入（与 Desktop 一致） */
+/* 高度/默认圆角见 :root；多行时圆角改由 .composer-pill--stacked 在 CSS 里收成 26px（见下方） */
 .composer-pill {
   flex: 1;
   width: 100%;
@@ -2503,7 +2503,8 @@ html[data-theme='dark'] .composer-attach-menu {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  max-width: 180px;
+  /* JS 已按视觉宽度截短标题，这里仅作终极兜底；放宽到 240px 给 (start-end) 行号留空间 */
+  max-width: 240px;
 }
 
 .ref-chip__sub {
@@ -2531,8 +2532,8 @@ html[data-theme='dark'] .composer-attach-menu {
   opacity: 0.5;
 }
 
-/* 多行：自动折行 + fitComposerTextarea.js 上限 220px */
-/* pill + textarea 共同占据 grid column 2 */
+/* 多行：自动折行；高度上下限由 .composer-field / .composer-field--slate 自身控制 */
+/* MiniSlateComposer 占据 grid column 2 */
 .composer-input-wrap {
   display: flex;
   align-items: center;
@@ -2587,6 +2588,68 @@ textarea.composer-field:focus,
 textarea.composer-field:focus-visible {
   outline: none;
   box-shadow: none;
+}
+
+/*
+ * MiniSlateComposer 渲染的是 contenteditable <div>（class .composer-field--slate），不是 textarea。
+ * 视觉与 textarea 版本对齐：同样的字号 / 行高 / 内距 / 高度上下限 / 隐藏滚动条。
+ * 内容区由 Slate `<Editable>` 自适应增长，无需 JS 写 height。
+ */
+.composer-field.composer-field--slate {
+  display: block;
+  flex: 1;
+  min-width: 0;
+  width: 100%;
+  margin: 0;
+  border: none;
+  background: transparent;
+  padding: 8px 0;
+  outline: none;
+  font-size: 15px;
+  line-height: 1.45;
+  font-family: inherit;
+  color: var(--color-text);
+  min-height: 40px;
+  max-height: 220px;
+  overflow-y: auto;
+  box-sizing: border-box;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.composer-field.composer-field--slate::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
+/* Slate 的 Editable 自带的 placeholder 用一个绝对定位的 span，颜色复用 muted */
+.composer-field.composer-field--slate [data-slate-placeholder] {
+  color: var(--color-text-muted) !important;
+  opacity: 1 !important;
+}
+
+/* 内联 skill-pill：与历史气泡里的 .composer-skill-token 风格一致；尺寸略缩使其能与文字基线对齐 */
+.composer-skill-token--inline {
+  display: inline-flex;
+  vertical-align: baseline;
+  margin-right: 4px;
+  cursor: default;
+}
+
+/* 当 Slate 编辑器 disabled（readOnly）时整体降透明度 */
+.composer-pill:has(.composer-field--slate[contenteditable="false"]) {
+  opacity: 0.65;
+  cursor: not-allowed;
+}
+
+/*
+ * 多行布局下的圆角：MiniSlateComposer 不会写 pill.style.borderRadius，
+ * 这里直接用 CSS 表达——非 stacked 时维持药丸（默认 var），
+ * stacked 时收成 26px 固定圆角，与历史 textarea 版表现一致。
+ */
+.composer-pill.composer-pill--stacked {
+  border-radius: 26px;
 }
 
 /* FlopsDesktop `.send-button`：置于胶囊内右侧 */
