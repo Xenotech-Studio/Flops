@@ -1,5 +1,10 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
-import { ChevronRight, FileText, Folder, X } from "lucide-react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Check, ChevronRight, Folder, X } from "lucide-react";
+import {
+  FileText as FlowDocFileTextIcon,
+  FileTextWithChildren,
+  FileTextWithChildrenOpened,
+} from "../icons/Icons.jsx";
 
 function itemLabel(item) {
   if (!item || typeof item !== "object") return "";
@@ -13,7 +18,117 @@ function sortSiblings(nodes) {
   return [...nodes].sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
 }
 
-function FlowDocTreeRows({ tree, parentId, depth, expanded, toggle, activeDocId, onOpenDocument }) {
+function idEq(a, b) {
+  if (a == null && b == null) return true;
+  if (a == null || b == null) return false;
+  return String(a) === String(b);
+}
+
+/** 会话树根之下含带子文档的文档等非文件夹节点，也需计入路径展开 id（沿用原名导出 callers）。 */
+function ancestorFolderIdsToReveal(flat, rootId, activeDocId) {
+  if (!Array.isArray(flat) || !flat.length || activeDocId == null || activeDocId === "") return [];
+  const byId = new Map();
+  for (const n of flat) {
+    if (n && n.id != null) byId.set(String(n.id), n);
+  }
+  const doc = byId.get(String(activeDocId));
+  if (!doc) return [];
+  const ids = [];
+  let pid = doc.parentId;
+  while (pid != null && pid !== undefined && !idEq(pid, rootId)) {
+    ids.push(pid);
+    const parent = byId.get(String(pid));
+    if (!parent) break;
+    pid = parent.parentId;
+  }
+  return ids;
+}
+
+function treeNodeHasChildren(tree, nodeId) {
+  return tree.some((n) => n.parentId == nodeId);
+}
+
+/** id → 子树内是否存在 Cowriter 标签栏已打开的文档（用于路径 ·） */
+function buildSubtreeContainsOpenDocLookup(flat, rootId, openDocIds) {
+  const map = new Map();
+  if (!Array.isArray(flat) || !flat.length || rootId == null) return map;
+  const opens = Array.isArray(openDocIds)
+    ? [...new Set(openDocIds.filter((id) => id != null && id !== "").map(String))]
+    : [];
+  if (!opens.length) return map;
+
+  const byId = new Map();
+  for (const n of flat) {
+    if (n && n.id != null) byId.set(String(n.id), n);
+  }
+
+  for (const oid of opens) {
+    let cur = byId.get(String(oid));
+    let guard = 0;
+    while (cur && guard++ < 8192) {
+      map.set(String(cur.id), true);
+      const pid = cur.parentId;
+      if (pid == null || idEq(pid, rootId)) {
+        map.set(String(rootId), true);
+        break;
+      }
+      cur = byId.get(String(pid));
+      if (!cur) break;
+    }
+  }
+
+  return map;
+}
+
+/**
+ * 路径上显示 ·；若节点已展开且某一「直接子节点」子树仍含已打开文档，则由下层展示 ·。
+ * 标签栏已打开的文档行不显示 ·（由调用方结合 openDocIdSet 排除）。
+ */
+function shouldShowOpenDotMarker(tree, node, expanded, subtreeContainsOpenDoc) {
+  const sid = String(node.id);
+  if (subtreeContainsOpenDoc.get(sid) !== true) return false;
+  if (!expanded.has(sid)) return true;
+  const children = sortSiblings(tree.filter((n) => n.parentId == node.id));
+  const directChildCoversOpen = children.some(
+    (ch) => subtreeContainsOpenDoc.get(String(ch.id)) === true,
+  );
+  return !directChildCoversOpen;
+}
+
+/** Cowriter 树节点可在侧边栏点击打开的文档类型（与 FlowDoc tree item 一致）。 */
+function isOpenableDocType(type) {
+  return (
+    type === "document" ||
+    type === "paper" ||
+    type === "transcription" ||
+    type === "webpage"
+  );
+}
+
+function FlowDocTreeDocGlyph({ nodeType, hasKids, branchOpen }) {
+  if (nodeType === "folder") {
+    return <Folder size={14} strokeWidth={2} />;
+  }
+  if (hasKids && branchOpen) {
+    return <FileTextWithChildrenOpened size={14} />;
+  }
+  if (hasKids) {
+    return <FileTextWithChildren size={14} />;
+  }
+  return <FlowDocFileTextIcon size={14} />;
+}
+
+function FlowDocTreeRows({
+  tree,
+  parentId,
+  depth,
+  expanded,
+  toggle,
+  activeDocId,
+  openDocIdSet,
+  subtreeContainsOpenDoc,
+  onOpenDocument,
+}) {
   const children = useMemo(
     () => sortSiblings(tree.filter((n) => n.parentId == parentId)),
     [tree, parentId],
@@ -22,18 +137,21 @@ function FlowDocTreeRows({ tree, parentId, depth, expanded, toggle, activeDocId,
   return (
     <>
       {children.map((node) => {
-        const isFolder = node.type === "folder";
-        const isOpenableDoc =
-          node.type === "document" || node.type === "paper";
-        const open = expanded.has(node.id);
-        const hasKids = isFolder && tree.some((n) => n.parentId == node.id);
+        const isOpenableDoc = isOpenableDocType(node.type);
+        const open = expanded.has(String(node.id));
+        const hasKids = treeNodeHasChildren(tree, node.id);
         const label = itemLabel(node);
-        const active = isOpenableDoc && node.id === activeDocId;
+        const active = isOpenableDoc && idEq(node.id, activeDocId);
+        const isOpenTab = isOpenableDoc && openDocIdSet.has(String(node.id));
+        const dotEligible = shouldShowOpenDotMarker(tree, node, expanded, subtreeContainsOpenDoc);
+        const showOpenDotMarker = dotEligible && !isOpenTab;
 
         return (
           <React.Fragment key={node.id}>
             <div
-              className={`cowriter-flowdoc-tree-row${active ? " cowriter-flowdoc-tree-row--active" : ""}`}
+              className={`cowriter-flowdoc-tree-row${active ? " cowriter-flowdoc-tree-row--active" : ""}${
+                isOpenTab ? " cowriter-flowdoc-tree-row--open-tab" : ""
+              }${showOpenDotMarker ? " cowriter-flowdoc-tree-row--open-path" : ""}`}
               style={{ paddingLeft: `${10 + depth * 14}px` }}
             >
               {hasKids ? (
@@ -49,29 +167,34 @@ function FlowDocTreeRows({ tree, parentId, depth, expanded, toggle, activeDocId,
               ) : (
                 <span className="cowriter-flowdoc-tree-chevron-spacer" aria-hidden />
               )}
-              {isFolder ? (
-                <span className="cowriter-flowdoc-tree-icon" aria-hidden>
-                  <Folder size={14} strokeWidth={2} />
-                </span>
-              ) : (
-                <span className="cowriter-flowdoc-tree-icon" aria-hidden>
-                  <FileText size={14} strokeWidth={2} />
-                </span>
-              )}
-              {isOpenableDoc ? (
-                <button
-                  type="button"
-                  className="cowriter-flowdoc-tree-label-btn"
-                  title={label}
-                  onClick={(e) => onOpenDocument(node.id, e)}
-                >
-                  {label}
-                </button>
-              ) : (
-                <span className="cowriter-flowdoc-tree-label">{label}</span>
-              )}
+              <span className="cowriter-flowdoc-tree-icon" aria-hidden>
+                <FlowDocTreeDocGlyph nodeType={node.type} hasKids={hasKids} branchOpen={open} />
+              </span>
+              <div className="cowriter-flowdoc-tree-label-with-marker">
+                {isOpenableDoc ? (
+                  <button
+                    type="button"
+                    className="cowriter-flowdoc-tree-label-btn"
+                    title={label}
+                    onClick={(e) => onOpenDocument(node.id, e)}
+                  >
+                    {label}
+                  </button>
+                ) : (
+                  <span className="cowriter-flowdoc-tree-label">{label}</span>
+                )}
+                {showOpenDotMarker ? (
+                  <span className="cowriter-flowdoc-tree-open-marker" aria-hidden>
+                    ·
+                  </span>
+                ) : active ? (
+                  <span className="cowriter-flowdoc-tree-active-check" aria-label="当前选中的标签" title="当前标签">
+                    <Check className="cowriter-flowdoc-tree-active-check-icon" size={11} strokeWidth={2} aria-hidden />
+                  </span>
+                ) : null}
+              </div>
             </div>
-            {isFolder && hasKids && open ? (
+            {hasKids && open ? (
               <FlowDocTreeRows
                 tree={tree}
                 parentId={node.id}
@@ -79,6 +202,8 @@ function FlowDocTreeRows({ tree, parentId, depth, expanded, toggle, activeDocId,
                 expanded={expanded}
                 toggle={toggle}
                 activeDocId={activeDocId}
+                openDocIdSet={openDocIdSet}
+                subtreeContainsOpenDoc={subtreeContainsOpenDoc}
                 onOpenDocument={onOpenDocument}
               />
             ) : null}
@@ -97,6 +222,7 @@ export default function CowriterFlowDocTreeSidebar({
   onClose,
   treeManager,
   activeDocId,
+  openDocIds = [],
   onOpenDocument,
 }) {
   const [flat, setFlat] = useState([]);
@@ -104,6 +230,7 @@ export default function CowriterFlowDocTreeSidebar({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
   const [expanded, setExpanded] = useState(() => new Set());
+  const treeListRef = useRef(null);
 
   const load = useCallback(async () => {
     if (!treeManager) return;
@@ -115,8 +242,8 @@ export default function CowriterFlowDocTreeSidebar({
       setRootId(root?.id ?? null);
       setFlat(Array.isArray(tree) ? tree : []);
       setExpanded((prev) => {
-        const next = new Set(prev);
-        if (root?.id) next.add(root.id);
+        const next = new Set([...prev].map((x) => String(x)));
+        if (root?.id != null) next.add(String(root.id));
         return next;
       });
     } catch (e) {
@@ -128,19 +255,65 @@ export default function CowriterFlowDocTreeSidebar({
     }
   }, [treeManager]);
 
+  const normalizedOpenDocIds = useMemo(() => {
+    if (!Array.isArray(openDocIds)) return [];
+    return [...new Set(openDocIds.filter((id) => id != null && id !== "").map(String))];
+  }, [openDocIds]);
+
+  const openDocIdsFingerprint = useMemo(() => [...normalizedOpenDocIds].sort().join("\u001e"), [normalizedOpenDocIds]);
+
+  /** 侧边栏打开时：初次加载；已打开标签集合变化时重新拉树，否则 flat 可能不含新文档节点，路径 · 会不准 */
   useEffect(() => {
     if (!open) return;
     void load();
+  }, [open, load, openDocIdsFingerprint]);
+
+  useEffect(() => {
+    if (!open) return undefined;
+    const onTreeChanged = () => {
+      void load();
+    };
+    window.addEventListener("flowdocDocTreeChanged", onTreeChanged);
+    return () => window.removeEventListener("flowdocDocTreeChanged", onTreeChanged);
   }, [open, load]);
 
-  const toggle = useCallback((id) => {
+  /** 切换当前文档或树刷新时：展开通向该文档的路径（之后用户可手动折叠任意节点，含当前分支） */
+  useEffect(() => {
+    if (!flat.length || rootId == null || activeDocId == null || activeDocId === "") return;
+    const ancestorIds = ancestorFolderIdsToReveal(flat, rootId, activeDocId);
     setExpanded((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
+      const next = new Set([...prev].map((x) => String(x)));
+      next.add(String(rootId));
+      for (const id of ancestorIds) next.add(String(id));
+      return next;
+    });
+  }, [flat, rootId, activeDocId]);
+
+  useLayoutEffect(() => {
+    if (!open || loading || !treeListRef.current || activeDocId == null || activeDocId === "") return;
+    const row = treeListRef.current.querySelector(".cowriter-flowdoc-tree-row--active");
+    row?.scrollIntoView?.({ block: "nearest", behavior: "auto" });
+  }, [open, loading, flat, rootId, activeDocId, expanded]);
+
+  const toggle = useCallback((id) => {
+    const sid = String(id);
+    setExpanded((prev) => {
+      const next = new Set([...prev].map((x) => String(x)));
+      if (next.has(sid)) next.delete(sid);
+      else next.add(sid);
       return next;
     });
   }, []);
+
+  const openDocIdSet = useMemo(() => new Set(normalizedOpenDocIds), [normalizedOpenDocIds]);
+
+  const subtreeContainsOpenDoc = useMemo(
+    () =>
+      !flat.length || rootId == null
+        ? new Map()
+        : buildSubtreeContainsOpenDocLookup(flat, rootId, normalizedOpenDocIds),
+    [flat, rootId, normalizedOpenDocIds],
+  );
 
   return (
     <>
@@ -173,7 +346,7 @@ export default function CowriterFlowDocTreeSidebar({
           {loading ? <p className="cowriter-flowdoc-tree-hint">加载中…</p> : null}
           {!loading && error ? <p className="cowriter-flowdoc-tree-error">{error}</p> : null}
           {!loading && !error && rootId && flat.length ? (
-            <div className="cowriter-flowdoc-tree-list">
+            <div className="cowriter-flowdoc-tree-list" ref={treeListRef}>
               <FlowDocTreeRows
                 tree={flat}
                 parentId={rootId}
@@ -181,6 +354,8 @@ export default function CowriterFlowDocTreeSidebar({
                 expanded={expanded}
                 toggle={toggle}
                 activeDocId={activeDocId}
+                openDocIdSet={openDocIdSet}
+                subtreeContainsOpenDoc={subtreeContainsOpenDoc}
                 onOpenDocument={onOpenDocument}
               />
             </div>
