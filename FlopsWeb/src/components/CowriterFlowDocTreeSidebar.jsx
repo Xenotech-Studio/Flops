@@ -128,6 +128,7 @@ function FlowDocTreeRows({
   openDocIdSet,
   subtreeContainsOpenDoc,
   onOpenDocument,
+  onPickDocument,
 }) {
   const children = useMemo(
     () => sortSiblings(tree.filter((n) => n.parentId == parentId)),
@@ -176,7 +177,14 @@ function FlowDocTreeRows({
                     type="button"
                     className="cowriter-flowdoc-tree-label-btn"
                     title={label}
-                    onClick={(e) => onOpenDocument(node.id, e)}
+                    onClick={(e) => {
+                      if (onPickDocument) {
+                        e.preventDefault();
+                        onPickDocument(String(node.id), { label });
+                        return;
+                      }
+                      if (onOpenDocument) onOpenDocument(node.id, e);
+                    }}
                   >
                     {label}
                   </button>
@@ -205,6 +213,7 @@ function FlowDocTreeRows({
                 openDocIdSet={openDocIdSet}
                 subtreeContainsOpenDoc={subtreeContainsOpenDoc}
                 onOpenDocument={onOpenDocument}
+                onPickDocument={onPickDocument}
               />
             ) : null}
           </React.Fragment>
@@ -215,7 +224,9 @@ function FlowDocTreeRows({
 }
 
 /**
- * 从文档区左侧滑出的 FlowDoc 文档树（与 DocTreeManager / tx API 一致）。
+ * FlowDoc 文档树（与 DocTreeManager / tx API 一致）。drawer：侧滑；dialog：居中模态（如输入区选文）。
+ * @param {'drawer'|'dialog'} [props.presentation]
+ * @param {(docId: string, detail: { label: string }) => void} [props.onPickDocument] 若提供，点击文档走选取而非 onOpenDocument
  */
 export default function CowriterFlowDocTreeSidebar({
   open,
@@ -224,6 +235,10 @@ export default function CowriterFlowDocTreeSidebar({
   activeDocId,
   openDocIds = [],
   onOpenDocument,
+  onPickDocument,
+  presentation = "drawer",
+  panelId,
+  pickPanelTitle,
 }) {
   const [flat, setFlat] = useState([]);
   const [rootId, setRootId] = useState(null);
@@ -315,23 +330,36 @@ export default function CowriterFlowDocTreeSidebar({
     [flat, rootId, normalizedOpenDocIds],
   );
 
+  const resolvedPanelId = panelId || "cowriter-flowdoc-tree-panel";
+  const isDialog = presentation === "dialog";
+  const headerTitle =
+    pickPanelTitle != null && String(pickPanelTitle).trim()
+      ? String(pickPanelTitle).trim()
+      : onPickDocument
+        ? "选择 FlowDoc 文档"
+        : "文档目录";
+
   return (
     <>
       <div
-        className={`cowriter-flowdoc-tree-backdrop${open ? " cowriter-flowdoc-tree-backdrop--visible" : ""}`}
+        className={`cowriter-flowdoc-tree-backdrop${open ? " cowriter-flowdoc-tree-backdrop--visible" : ""}${
+          isDialog ? " cowriter-flowdoc-tree-backdrop--fixed" : ""
+        }`}
         aria-hidden={!open}
         onClick={onClose}
       />
       <div
-        id="cowriter-flowdoc-tree-panel"
-        className={`cowriter-flowdoc-tree-panel${open ? " cowriter-flowdoc-tree-panel--open" : ""}`}
+        id={resolvedPanelId}
+        className={`cowriter-flowdoc-tree-panel${open ? " cowriter-flowdoc-tree-panel--open" : ""}${
+          isDialog ? " cowriter-flowdoc-tree-panel--dialog" : ""
+        }`}
         role="dialog"
-        aria-modal="false"
-        aria-label="FlowDoc 文档树"
+        aria-modal={isDialog ? "true" : "false"}
+        aria-label={headerTitle}
         aria-hidden={!open}
       >
         <div className="cowriter-flowdoc-tree-panel-header">
-          <span className="cowriter-flowdoc-tree-panel-title">文档目录</span>
+          <span className="cowriter-flowdoc-tree-panel-title">{headerTitle}</span>
           <button
             type="button"
             className="cowriter-flowdoc-tree-panel-close"
@@ -357,6 +385,7 @@ export default function CowriterFlowDocTreeSidebar({
                 openDocIdSet={openDocIdSet}
                 subtreeContainsOpenDoc={subtreeContainsOpenDoc}
                 onOpenDocument={onOpenDocument}
+                onPickDocument={onPickDocument}
               />
             </div>
           ) : null}
