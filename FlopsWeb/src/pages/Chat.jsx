@@ -24,7 +24,6 @@ import {
   resolveLocalAssistantIndexFromRawUsageIndex,
 } from '../utils/messageTransform.js';
 import { mergeToolResultChunk } from '../flops-chat-ui/utils/toolResultPatch.js';
-import { useComposerStackedLayout } from '../utils/useComposerStackedLayout.js';
 import {
   useChatImageAttachments,
   buildChatOutboundMessage,
@@ -33,6 +32,7 @@ import {
 import ConversationList from '../components/ConversationList';
 import ChatMessagesThread from '../components/ChatMessagesThread.jsx';
 import ComposerContextRing from '../components/ComposerContextRing.jsx';
+import MiniSlateComposer from '../components/MiniSlateComposer.jsx';
 import CowriterDocPane from '../components/CowriterDocPane.jsx';
 import CowriterFlowDocTreeSidebar from '../components/CowriterFlowDocTreeSidebar.jsx';
 import { DocTreeManager } from '../tree/DocTreeManager.js';
@@ -77,6 +77,48 @@ const API_BASE = '/api';
 const CHAT_MESSAGES_INITIAL_LIMIT = 400;
 /** 上滚加载更早消息时每批条数（GET …/messages/before 的 limit） */
 const CHAT_MESSAGES_LOAD_OLDER = 200;
+
+/** 资源引用 mention 标题的最大「视觉宽度」上限：CJK 字符记 2，其它记 1。约 8 个汉字或 16 个 ASCII */
+const MENTION_TITLE_MAX_VISUAL_WIDTH = 16;
+
+/**
+ * 标题截断成短 mention 标签：超过视觉宽度上限则末尾加 …。
+ * 仅作 pill 显示与 mention_text 之用；后端拿到的 metadata.title 仍是完整标题。
+ */
+function truncateMentionTitle(title, maxVisualWidth = MENTION_TITLE_MAX_VISUAL_WIDTH) {
+  const s = String(title || '').trim();
+  if (!s) return s;
+  let width = 0;
+  let endIdx = s.length;
+  for (let i = 0; i < s.length; i++) {
+    const code = s.charCodeAt(i);
+    /* 简化的 CJK 判定：覆盖中日韩常用区段；非精确 East Asian Width，但 pill 标签场景够用 */
+    const isCjk =
+      (code >= 0x2e80 && code <= 0x9fff) ||
+      (code >= 0x3000 && code <= 0x303f) ||
+      (code >= 0xff00 && code <= 0xffef) ||
+      (code >= 0xac00 && code <= 0xd7a3);
+    const w = isCjk ? 2 : 1;
+    if (width + w > maxVisualWidth) {
+      endIdx = i;
+      break;
+    }
+    width += w;
+  }
+  return endIdx < s.length ? `${s.slice(0, endIdx)}…` : s;
+}
+
+/**
+ * 把 lineStart/lineEnd 拼成行号后缀。同一行 → "(12)"；跨行 → "(12-34)"；缺失 → ""。
+ * 与 Cursor 的 `filename (12-34)` 风格一致。
+ */
+function formatMentionLineRange(lineStart, lineEnd) {
+  const a = Number.isInteger(lineStart) && lineStart > 0 ? lineStart : null;
+  const b = Number.isInteger(lineEnd) && lineEnd > 0 ? lineEnd : null;
+  if (a == null && b == null) return '';
+  if (a != null && b != null && a !== b) return `(${a}-${b})`;
+  return `(${a ?? b})`;
+}
 
 function buildConversationGetUrl(conversationIdStr) {
   const id = encodeURIComponent(String(conversationIdStr || '').trim());
@@ -291,7 +333,29 @@ export default function Chat({ routeConversationId }) {
   const [messages, setMessages] = useState([]); // 本地格式：role, content, blocks?, metadata?
   /** 同时仅允许一条用户消息处于编辑态：值为该条的 afterUserIndex（0-based），null 表示无 */
   const [editingUserAfterIndex, setEditingUserAfterIndex] = useState(null);
-  const [input, setInput] = useState('');
+  /**
+   * Composer 真相源：Slate 编辑器（MiniSlateComposer）。
+   * 这里只保留一个 snapshot 用于驱动 UI 谓词：
+   *   - text 已经包含 /slug 前缀和 @mention，可直接发送
+   *   - skillSlug：首段第一个 skill-pill 的 slug（无则 null）
+   *   - refKeys：当前所有 ref-pill 的 key（按文档顺序）
+   *   - isMultiline / isEmpty：用于 stacked 布局与 send 按钮 disabled
+   */
+  const composerRef = useRef(null);
+  const [composerSnapshot, setComposerSnapshot] = useState({
+    text: '',
+    skillSlug: null,
+    refKeys: [],
+    isMultiline: false,
+    isEmpty: true,
+  });
+  /**
+   * ref-pill 仅在编辑器节点里持有 refKey + mention + title；完整 RefData
+   * （含 content_md / char_count / source / kind 等）由这个 Map 在 parent 端保管。
+   * 发送时按 composerSnapshot.refKeys 的顺序去 Map 取整条记录组装 flops_refs。
+   */
+  const refDataByKeyRef = useRef(new Map());
+
   const [loading, setLoading] = useState(false);
   /** 切换侧边栏会话时拉取 GET /conversations/:id 的过渡态，避免先高亮侧栏仍显示上一会话内容 */
   const [conversationFetchLoading, setConversationFetchLoading] = useState(false);
@@ -328,9 +392,23 @@ export default function Chat({ routeConversationId }) {
   const virtualMessageListRef = useRef(null);
   /** 主聊天滚动容器（.chat-messages），供消息列表虚拟化 */
   const chatMessagesScrollRef = useRef(null);
-  const composerTextareaRef = useRef(null);
   const messagesScrollBeforeComposerLayoutRef = useRef(null);
-  const composerStacked = useComposerStackedLayout(input, composerTextareaRef);
+
+  /**
+   * Stacked（多行）布局：基于编辑器内容是否多行决定。沿用旧的「粘滞」语义——一旦多行，
+   * 在内容非空前保持 stacked，避免回到单行时布局来回跳。
+   */
+  const [composerStacked, setComposerStacked] = useState(false);
+  const composerStickyMultilineRef = useRef(false);
+  useLayoutEffect(() => {
+    if (composerSnapshot.isEmpty) {
+      composerStickyMultilineRef.current = false;
+    } else if (composerSnapshot.isMultiline) {
+      composerStickyMultilineRef.current = true;
+    }
+    const next = !composerSnapshot.isEmpty && composerStickyMultilineRef.current;
+    setComposerStacked((prev) => (prev !== next ? next : prev));
+  }, [composerSnapshot.isEmpty, composerSnapshot.isMultiline]);
 
   /* ── slash 技能快捷菜单 ── */
   const [slashMenuOpen, setSlashMenuOpen] = useState(false);
@@ -338,8 +416,6 @@ export default function Chat({ routeConversationId }) {
   const [slashMenuActiveIdx, setSlashMenuActiveIdx] = useState(0);
   const [slashMenuSkills, setSlashMenuSkills] = useState([]);
   const [slashMenuLoading, setSlashMenuLoading] = useState(false);
-  /** 已选技能 pill（独立于 input 文本，发送时拼成 /slug[ 后续文字]） */
-  const [activeSkillToken, setActiveSkillToken] = useState(null); // { slug, description }
 
   /** 加号：先展开「本地上传 / FlowDoc」菜单，不直接打开文件选择 */
   const [composerAttachMenuOpen, setComposerAttachMenuOpen] = useState(false);
@@ -347,111 +423,37 @@ export default function Chat({ routeConversationId }) {
   const composerAttachMenuRef = useRef(null);
 
   /**
-   * 待发送的"资源引用"：前端 chip / composer 状态；发送时作为顶层字段 flops_refs 一起 POST。
-   * 与多模态 content[] 解耦——模型不会通过 multimodal part 看到它，而是后端展开为 isMeta user。
-   * 每条形如：{ key, kind, title, content_md, char_count, captured_at, source }
-   * - kind="*_full"/"url_full"：指针引用，content_md 为空，模型自取
-   * - kind="*_selection"/"*_lines"：摘录引用，content_md 为捕获时的 MD 片段
+   * 把一条 RefData 转成 inline pill 在编辑器里插入。同时把完整记录登记到 refDataByKeyRef，
+   * 供发送时按 refKeys 顺序回填 flops_refs。已存在同 key 的记录会被覆盖（mention 文本可能不同）。
+   *
+   * mention_text 约定：caller 显式提供时优先；否则 fallback 为 `@{title}`。
+   * 显示标签与 mention 解耦：pill 文字 = mention 去掉 @ 前缀，更紧凑（`xx (12-34)` 风格）。
    */
-  const [pendingRefs, setPendingRefs] = useState([]);
-
-  /**
-   * 在 textarea 当前光标位置插入一段文字；若已聚焦取 selectionStart/End，否则追加到末尾。
-   * 插入后把光标移到新文字之后并保持聚焦，便于继续输入。
-   */
-  const insertTextAtCursor = useCallback((insert) => {
-    const ins = String(insert || '');
-    if (!ins) return;
-    const ta = composerTextareaRef.current;
-    if (!ta) {
-      setInput((prev) => `${prev || ''}${ins}`);
-      return;
-    }
-    const start = typeof ta.selectionStart === 'number' ? ta.selectionStart : (ta.value || '').length;
-    const end = typeof ta.selectionEnd === 'number' ? ta.selectionEnd : start;
-    const before = (ta.value || '').slice(0, start);
-    const after = (ta.value || '').slice(end);
-    const next = `${before}${ins}${after}`;
-    setInput(next);
-    requestAnimationFrame(() => {
-      const el = composerTextareaRef.current;
-      if (!el) return;
-      el.focus();
-      const caret = before.length + ins.length;
-      try {
-        el.setSelectionRange(caret, caret);
-      } catch {
-        /* 某些场景下 textarea 还在重渲染，setSelectionRange 抛错可忽略 */
-      }
-    });
-  }, []);
-
-  /**
-   * 生成 ref 在文本中的内联标记。约定 `@{title}`，无歧义需求时不带后缀。
-   * 调用方可通过 ref.mention_text 显式覆盖（例如 Cowriter 选区可用 `@{title}·摘录` 加以区分）。
-   */
-  const buildMentionTextForRef = useCallback((ref) => {
-    const explicit = typeof ref?.mention_text === 'string' ? ref.mention_text.trim() : '';
-    if (explicit) return explicit;
-    const title = String(ref?.title || '').trim();
-    if (!title) return '';
-    return `@${title}`;
-  }, []);
-
-  const addPendingRef = useCallback(
-    (ref) => {
-      if (!ref || typeof ref !== 'object') return;
-      const key = String(ref.key || '').trim();
-      const kind = String(ref.kind || '').trim();
-      const title = String(ref.title || '').trim();
-      if (!key || !kind || !title) return;
-      const mentionText = buildMentionTextForRef(ref);
-      let didAdd = false;
-      setPendingRefs((prev) => {
-        if (prev.some((r) => r.key === key)) return prev;
-        didAdd = true;
-        const cm = typeof ref.content_md === 'string' ? ref.content_md : '';
-        return [
-          ...prev,
-          {
-            key,
-            kind,
-            title,
-            content_md: cm,
-            char_count: typeof ref.char_count === 'number' ? ref.char_count : cm.length,
-            captured_at: typeof ref.captured_at === 'number' ? ref.captured_at : Math.floor(Date.now() / 1000),
-            source: ref.source && typeof ref.source === 'object' ? ref.source : {},
-            mention_text: mentionText,
-          },
-        ];
-      });
-      if (didAdd && mentionText) {
-        insertTextAtCursor(`${mentionText} `);
-      }
-    },
-    [buildMentionTextForRef, insertTextAtCursor],
-  );
-
-  /**
-   * 移除 ref 时同时把 textarea 里第一处匹配的 mention_text（含可能的尾随空格）一并清掉，
-   * 避免「chip 已移除但文字残留」的语义/视觉错位。匹配失败则只删 ref。
-   */
-  const removePendingRef = useCallback((key) => {
-    if (!key) return;
-    setPendingRefs((prev) => {
-      const target = prev.find((r) => r.key === key);
-      if (target && typeof target.mention_text === 'string' && target.mention_text) {
-        const mt = target.mention_text;
-        setInput((cur) => {
-          const s = String(cur || '');
-          const idx = s.indexOf(mt);
-          if (idx < 0) return s;
-          let end = idx + mt.length;
-          if (s[end] === ' ') end += 1;
-          return s.slice(0, idx) + s.slice(end);
-        });
-      }
-      return prev.filter((r) => r.key !== key);
+  const insertRefIntoComposer = useCallback((ref) => {
+    if (!ref || typeof ref !== 'object') return;
+    const key = String(ref.key || '').trim();
+    const kind = String(ref.kind || '').trim();
+    const title = String(ref.title || '').trim();
+    if (!key || !kind || !title) return;
+    const explicitMention = typeof ref.mention_text === 'string' ? ref.mention_text.trim() : '';
+    const mention = explicitMention || `@${truncateMentionTitle(title)}`;
+    const cm = typeof ref.content_md === 'string' ? ref.content_md : '';
+    const fullRecord = {
+      key,
+      kind,
+      title,
+      content_md: cm,
+      char_count: typeof ref.char_count === 'number' ? ref.char_count : cm.length,
+      captured_at: typeof ref.captured_at === 'number' ? ref.captured_at : Math.floor(Date.now() / 1000),
+      source: ref.source && typeof ref.source === 'object' ? ref.source : {},
+      mention_text: mention,
+    };
+    refDataByKeyRef.current.set(key, fullRecord);
+    composerRef.current?.insertRefPill({
+      key,
+      mention_text: mention,
+      title: mention.replace(/^@/, ''),
+      content_md: cm,
     });
   }, []);
 
@@ -477,7 +479,8 @@ export default function Chat({ routeConversationId }) {
 
   /**
    * 输入区增高/换行时 .chat-messages 可视高度会变；接近底部时浏览器会钳制 scrollTop，表现为「打字/空格消息列表会跳」。
-   * 在 composer 的 layout 之后（本 effect 注册在 useComposerStackedLayout 之后）恢复贴底或保持原 scrollTop。
+   * 在 composer 自适应高度变化之后恢复贴底或保持原 scrollTop。
+   * 依赖 composerSnapshot.text 与 composerStacked，覆盖了「打字 / 切到多行」两种触发布局变化的源头。
    */
   useLayoutEffect(() => {
     const list = getChatMessagesScrollEl(messagesEndRef);
@@ -497,7 +500,7 @@ export default function Chat({ routeConversationId }) {
       clientHeight: list.clientHeight,
       scrollHeight: list.scrollHeight,
     };
-  }, [input, composerStacked, pendingAttachments.length]);
+  }, [composerSnapshot.text, composerStacked, pendingAttachments.length]);
 
   const setToolCardMode = useCallback((k, m) => {
     setToolCardViewMode((prev) => {
@@ -1285,40 +1288,60 @@ export default function Chat({ routeConversationId }) {
     const id = typeof docId === 'string' ? docId.trim() : '';
     if (!id) return;
     const name = String(label || '').trim() || id;
-    addPendingRef({
+    /* 全文引用：只截短标题，没有行号后缀 */
+    insertRefIntoComposer({
       key: `flowdoc_full:${id}`,
       kind: 'flowdoc_full',
       title: name,
       content_md: '',
       char_count: 0,
       source: { doc_id: id },
+      mention_text: `@${truncateMentionTitle(name)}`,
     });
-    requestAnimationFrame(() => composerTextareaRef.current?.focus());
-  }, [addPendingRef]);
+    requestAnimationFrame(() => composerRef.current?.focus());
+  }, [insertRefIntoComposer]);
 
   /**
    * Cowriter 选区 → 摘录引用。RichEditor 在工具栏点击"引用到聊天"时调用。
    * key 用 doc_id + 选区前缀哈希以避免同一段重复添加；不同选区可并存。
    */
   const handlePickSelectionAsChatRef = useCallback(
-    ({ docId, title, selectionMd }) => {
+    ({ docId, title, selectionMd, lineStart, lineEnd }) => {
       const id = typeof docId === 'string' ? docId.trim() : '';
       const md = typeof selectionMd === 'string' ? selectionMd : '';
       if (!id || !md.trim()) return;
-      // 简易稳定 key：doc_id + 选区头 24 字符 + 长度。避免 crypto 依赖。
+      const titleStr = String(title || id);
+      const titleShort = truncateMentionTitle(titleStr);
+      const lineSuffix = formatMentionLineRange(lineStart, lineEnd);
+      /*
+       * 同一篇文档的多段引用 mention 必须在「显示与文本去重」上都唯一。
+       * - 优先方案：mention = "@{titleShort} (12-34)"，跟 Cursor 风格一致
+       * - 兜底方案（行号缺失）：mention = "@{titleShort}·摘录"。同段会被 key 去重，多段则相同显示但 backend 仍能区分。
+       *   再加一个序号「·#N」最稳，但在大多数实操场景下行号都能拿到，就不再为该兜底加序号。
+       */
+      const mention = lineSuffix
+        ? `@${titleShort} ${lineSuffix}`
+        : `@${titleShort}·摘录`;
+      // 稳定 key：doc_id + 行范围 + 选区头 24 字符 + 长度；选区相同则 dedupe，选区不同则各自一份
       const head = md.slice(0, 24).replace(/\s+/g, ' ');
-      const key = `flowdoc_selection:${id}:${md.length}:${head}`;
-      addPendingRef({
+      const lineKey = lineSuffix ? lineSuffix.slice(1, -1) : 'noLine';
+      const key = `flowdoc_selection:${id}:${lineKey}:${md.length}:${head}`;
+      insertRefIntoComposer({
         key,
         kind: 'flowdoc_selection',
-        title: String(title || id),
+        title: titleStr,
         content_md: md,
         char_count: md.length,
-        source: { doc_id: id },
+        source: {
+          doc_id: id,
+          ...(Number.isInteger(lineStart) && lineStart > 0 ? { line_start: lineStart } : {}),
+          ...(Number.isInteger(lineEnd) && lineEnd > 0 ? { line_end: lineEnd } : {}),
+        },
+        mention_text: mention,
       });
-      requestAnimationFrame(() => composerTextareaRef.current?.focus());
+      requestAnimationFrame(() => composerRef.current?.focus());
     },
-    [addPendingRef],
+    [insertRefIntoComposer],
   );
 
   const onComposerAttachButtonClick = useCallback(() => {
@@ -2321,17 +2344,23 @@ export default function Chat({ routeConversationId }) {
 
   const sendMessage = async (opts) => {
     const isContinueAgent = Boolean(opts && opts.continueAgent);
-    /* 若有 skill token，把 /slug 拼到 input 文本前；continue_agent 走服务端静默续写，不增可见 user */
-    const rawText = isContinueAgent
-      ? ''
-      : activeSkillToken
-        ? `/${activeSkillToken.slug}${input.trim() ? '\n' + input.trim() : ''}`
-        : input.trim();
-    const textPart = rawText;
+    /*
+     * 编辑器是真相源：composerRef.current.getText() 已包含 /slug 前缀（来自 skill-pill）和 @mention（来自 ref-pill）。
+     * 不再有「先组合 input + activeSkillToken + pendingRefs」这一路径。
+     * continue_agent 走服务端静默续写，不增可见 user。
+     */
+    const editorText = isContinueAgent ? '' : (composerRef.current?.getText() || '');
+    const editorRefKeys = isContinueAgent ? [] : (composerRef.current?.getRefKeys() || []);
+    const textPart = editorText.trim();
     const filesSnapshot = isContinueAgent ? [] : [...pendingAttachments];
     const readyItems = isContinueAgent ? [] : getReadyAttachmentsForSend(filesSnapshot);
     const hasReadyAttachments = readyItems.length > 0;
-    const refsSnapshot = isContinueAgent ? [] : [...pendingRefs];
+    /* 按编辑器节点顺序回填完整 RefData；map 里查不到的（不应发生）跳过 */
+    const refsSnapshot = isContinueAgent
+      ? []
+      : editorRefKeys
+          .map((k) => refDataByKeyRef.current.get(k))
+          .filter((r) => r && typeof r === 'object');
     const hasRefs = refsSnapshot.length > 0;
 
     if (isContinueAgent) {
@@ -2392,10 +2421,9 @@ export default function Chat({ routeConversationId }) {
         if (a.previewUrl) URL.revokeObjectURL(a.previewUrl);
       }
 
-      setInput('');
-      setActiveSkillToken(null);
+      composerRef.current?.clear();
+      refDataByKeyRef.current = new Map();
       clearPendingAttachments();
-      setPendingRefs([]);
     }
 
     outboundStreamAbortRef.current?.abort();
@@ -2855,13 +2883,14 @@ export default function Chat({ routeConversationId }) {
     }
   }, [getAuthHeaders, slashMenuLoading, slashMenuSkills.length]);
 
-  /* slash 选择：设置 skill token pill，清空 input 里的 /query 文本 */
+  /* slash 选择：把 /query 文本前缀替换为 skill-pill inline 节点 */
   const handleSlashSelect = useCallback((skill) => {
-    setActiveSkillToken({ slug: skill.slug, description: skill._label || '' });
-    setInput('');        // 清掉 /query 占位文字
+    const slug = String(skill?.slug || '').trim();
+    if (!slug) return;
+    composerRef.current?.insertSkillPillFromSlash(slug);
     setSlashMenuOpen(false);
     setSlashQuery('');
-    requestAnimationFrame(() => composerTextareaRef.current?.focus());
+    requestAnimationFrame(() => composerRef.current?.focus());
   }, []);
 
   /* 滚动菜单中指定 index 的按钮进视口 */
@@ -2874,9 +2903,13 @@ export default function Chat({ routeConversationId }) {
     });
   };
 
-  const handleComposerKeyDown = (e) => {
-    /* slash 菜单导航 */
-    if (slashMenuOpen) {
+  /**
+   * 由 MiniSlateComposer 转发上来的 keydown：仅处理「slash 菜单导航」与「menu 打开时的 Enter/Tab 选中」。
+   * 其它情况返回不 preventDefault，让 Slate 走默认行为，再由 composer 自己的 onSend（Enter 无 shift）触发发送。
+   */
+  const handleComposerKeyDown = useCallback(
+    (e) => {
+      if (!slashMenuOpen) return;
       if (e.key === 'ArrowDown') {
         e.preventDefault();
         setSlashMenuActiveIdx((i) => {
@@ -2900,76 +2933,64 @@ export default function Chat({ routeConversationId }) {
         setSlashMenuOpen(false);
         return;
       }
-      /* Tab = 选中当前高亮项 */
-      if (e.key === 'Tab') {
+      if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
+        /* Tab / Enter（无 shift）= 选中当前高亮项；preventDefault 同时阻止 composer 默认的 Enter→send */
         e.preventDefault();
         const skill = slashMenuFilteredRef.current[slashMenuActiveIdx];
         if (skill) handleSlashSelect(skill);
-        return;
       }
-    }
-    /* Backspace 在 textarea 为空时整体清除 skill pill */
-    if ((e.key === 'Backspace' || e.key === 'Delete') && activeSkillToken && !input) {
-      e.preventDefault();
-      setActiveSkillToken(null);
+    },
+    [slashMenuOpen, slashMenuActiveIdx, handleSlashSelect],
+  );
+
+  /**
+   * Composer 的发送触发器（Enter 无 shift；菜单关闭时）：与原 handleKeyPress 同语义。
+   * disabled 校验复用 sendMessage 内部的判定，这里只挡住「明显不该发」的状态以防误触。
+   */
+  const handleComposerSend = useCallback(() => {
+    if (loading || streaming) return;
+    if (pendingAttachments.some((a) => a.status === 'uploading')) return;
+    if (pendingAttachments.some((a) => a.status === 'error')) return;
+    const canSendAttachments = pendingAttachments.some((a) => a.status === 'ready' && a.cosUrl);
+    if (
+      composerSnapshot.isEmpty &&
+      !canSendAttachments &&
+      pendingAttachments.length === 0
+    ) {
       return;
     }
-    if (e.key === ' ' || e.code === 'Space') {
-      e.stopPropagation();
-    }
-  };
+    /* sendMessage 是组件内 async 函数，未 useCallback；用 sendMessageRef 拿到最新闭包，避免依赖踩坑 */
+    void sendMessageRef.current?.();
+  }, [loading, streaming, pendingAttachments, composerSnapshot.isEmpty]);
 
-  const handleKeyPress = (e) => {
-    if (e.key === 'Enter' && !e.shiftKey) {
-      /* slash 菜单 Enter = 选择当前项 */
-      if (slashMenuOpen) {
-        e.preventDefault();
-        const skill = slashMenuFilteredRef.current[slashMenuActiveIdx];
-        if (skill) handleSlashSelect(skill);
+  /**
+   * Composer onChange 同步 + slash 菜单触发：编辑器为真相源，每次变更我们把 snapshot 缓存下来供 UI 使用。
+   * 触发 slash 菜单的条件：首段开头是 /query（无空格）且尚未有 skill-pill。
+   * 与旧版 handleComposerChange 行为等价。
+   */
+  const handleComposerSnapshotChange = useCallback(
+    (snap) => {
+      setComposerSnapshot(snap);
+      if (snap.skillSlug) {
+        if (slashMenuOpen) setSlashMenuOpen(false);
         return;
       }
-      e.preventDefault();
-      if (loading || streaming) return;
-      const canSendAttachments = pendingAttachments.some((a) => a.status === 'ready' && a.cosUrl);
-      /* skill token / 资源引用本身也可以作为有效内容发送 */
-      if (
-        !input.trim() &&
-        !activeSkillToken &&
-        !canSendAttachments &&
-        pendingAttachments.length === 0 &&
-        pendingRefs.length === 0
-      ) {
-        return;
+      const firstLine = (snap.text || '').split('\n', 1)[0] || '';
+      const m = firstLine.match(/^\/([^\s]*)$/);
+      if (m) {
+        const q = m[1];
+        setSlashQuery(q);
+        setSlashMenuActiveIdx(0);
+        if (!slashMenuOpen) {
+          setSlashMenuOpen(true);
+          void loadSlashSkills();
+        }
+      } else if (slashMenuOpen) {
+        setSlashMenuOpen(false);
       }
-      if (pendingAttachments.some((a) => a.status === 'uploading')) return;
-      if (pendingAttachments.some((a) => a.status === 'error')) return;
-      sendMessage();
-    }
-  };
-
-  /* slash input 变化处理器（仅当无 skill token 时才触发 slash 菜单） */
-  const handleComposerChange = useCallback((e) => {
-    const val = e.target.value;
-    setInput(val);
-    if (activeSkillToken) {
-      /* 已选 skill pill，输入框只负责附加文字，不触发 slash 菜单 */
-      if (slashMenuOpen) setSlashMenuOpen(false);
-      return;
-    }
-    /* 仅当 input 完全匹配 /query（无空格）时触发菜单 */
-    const m = val.match(/^\/([^\s]*)$/);
-    if (m) {
-      const q = m[1];
-      setSlashQuery(q);
-      setSlashMenuActiveIdx(0);
-      if (!slashMenuOpen) {
-        setSlashMenuOpen(true);
-        void loadSlashSkills();
-      }
-    } else if (slashMenuOpen) {
-      setSlashMenuOpen(false);
-    }
-  }, [slashMenuOpen, activeSkillToken, loadSlashSkills]);
+    },
+    [slashMenuOpen, loadSlashSkills],
+  );
 
   /** 重新回答：从第 afterUserIndex 条 user 消息之后重新生成 assistant 回复；editedMessage 若传入则先替换该条 user 正文再生成 */
   const handleRegenerate = async (afterUserIndex, editedMessage) => {
@@ -3794,41 +3815,10 @@ export default function Chat({ routeConversationId }) {
                           ))}
                         </div>
                       ) : null}
-                      {pendingRefs.length > 0 ? (
-                        <div className="ref-chip-row" role="list" aria-label="待发送资源引用">
-                          {pendingRefs.map((r) => {
-                            const isPointer = !r.content_md;
-                            const subtitle = isPointer
-                              ? '按需阅读'
-                              : `${r.char_count.toLocaleString()} 字`;
-                            const icon = r.kind && r.kind.startsWith('local_file') ? '📁' : '📄';
-                            return (
-                              <span
-                                key={r.key}
-                                className={`ref-chip${isPointer ? ' ref-chip--pointer' : ' ref-chip--excerpt'}`}
-                                role="listitem"
-                                title={`${r.title} · ${subtitle}`}
-                              >
-                                <span className="ref-chip__icon" aria-hidden="true">{icon}</span>
-                                <span className="ref-chip__title">{r.title}</span>
-                                <span className="ref-chip__sub">{subtitle}</span>
-                                <button
-                                  type="button"
-                                  className="ref-chip__remove"
-                                  onMouseDown={(e) => {
-                                    e.preventDefault();
-                                    removePendingRef(r.key);
-                                  }}
-                                  aria-label={`移除引用 ${r.title}`}
-                                  disabled={conversationFetchLoading}
-                                >
-                                  ×
-                                </button>
-                              </span>
-                            );
-                          })}
-                        </div>
-                      ) : null}
+                      {/*
+                       * 资源引用 chip 不再单独占行：所有引用以 inline pill 形式直接出现在
+                       * MiniSlateComposer 的输入文字里（Backspace 即可整体删除）。
+                       */}
                       {/* slash 技能选择菜单 */}
                       {slashMenuOpen && (
                         <div className="slash-skill-menu" role="listbox" aria-label="选择技能" ref={slashMenuRef}>
@@ -3921,62 +3911,19 @@ export default function Chat({ routeConversationId }) {
                             </div>
                           ) : null}
                         </div>
-                        {/* 技能 token pill + textarea 合在一个 flex 容器里，共同占据 grid column 2 */}
+                        {/* 富文本 composer：skill-pill / ref-pill 都内联在编辑器里 */}
                         <div className="composer-input-wrap">
-                          {activeSkillToken && (
-                            <span
-                              className="composer-skill-token"
-                              title={`/${activeSkillToken.slug}`}
-                              tabIndex={0}
-                              role="button"
-                              aria-label={`已选技能 ${activeSkillToken.slug}，按退格键删除`}
-                              onKeyDown={(e) => {
-                                if (e.key === 'Backspace' || e.key === 'Delete') {
-                                  e.preventDefault();
-                                  setActiveSkillToken(null);
-                                  composerTextareaRef.current?.focus();
-                                }
-                              }}
-                            >
-                              <svg
-                                className="composer-skill-token__icon"
-                                viewBox="0 0 24 24"
-                                fill="none"
-                                stroke="currentColor"
-                                strokeWidth="2"
-                                strokeLinecap="round"
-                                strokeLinejoin="round"
-                                aria-hidden="true"
-                              >
-                                <path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z" />
-                              </svg>
-                              <span className="composer-skill-token__slug">/{activeSkillToken.slug}</span>
-                              <button
-                                type="button"
-                                className="composer-skill-token__remove"
-                                aria-label={`移除技能 ${activeSkillToken.slug}`}
-                                tabIndex={-1}
-                                onMouseDown={(e) => {
-                                  e.preventDefault();
-                                  setActiveSkillToken(null);
-                                  composerTextareaRef.current?.focus();
-                                }}
-                              >
-                                ×
-                              </button>
-                            </span>
-                          )}
-                          <textarea
-                            ref={composerTextareaRef}
-                            className="composer-field"
-                            value={input}
-                            onChange={handleComposerChange}
-                            onKeyDown={handleComposerKeyDown}
-                            onKeyPress={handleKeyPress}
-                            placeholder={activeSkillToken ? '追加内容（可选）…' : '输入消息…（/ 快速选技能）'}
+                          <MiniSlateComposer
+                            ref={composerRef}
                             disabled={conversationFetchLoading}
-                            rows={1}
-                            autoComplete="off"
+                            placeholder={
+                              composerSnapshot.skillSlug
+                                ? '追加内容（可选）…'
+                                : '输入消息…（/ 快速选技能）'
+                            }
+                            onChange={handleComposerSnapshotChange}
+                            onKeyDown={handleComposerKeyDown}
+                            onSend={handleComposerSend}
                           />
                         </div>
                         <button
@@ -3989,11 +3936,9 @@ export default function Chat({ routeConversationId }) {
                               : conversationFetchLoading ||
                                 pendingAttachments.some((a) => a.status === 'uploading') ||
                                 pendingAttachments.some((a) => a.status === 'error') ||
-                                /* skill token / 资源引用本身即为有效内容 */
-                                (!input.trim() &&
-                                  !activeSkillToken &&
-                                  !pendingAttachments.some((a) => a.status === 'ready' && a.cosUrl) &&
-                                  pendingRefs.length === 0)
+                                /* 编辑器空 + 没有可发的附件 = 禁用 */
+                                (composerSnapshot.isEmpty &&
+                                  !pendingAttachments.some((a) => a.status === 'ready' && a.cosUrl))
                           }
                           aria-label={loading || streaming ? '停止' : '发送'}
                         >

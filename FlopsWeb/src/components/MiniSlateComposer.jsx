@@ -1,0 +1,503 @@
+import {
+  forwardRef,
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
+import { createEditor, Editor, Element, Node, Range, Text, Transforms } from 'slate';
+import { Editable, ReactEditor, Slate, withReact } from 'slate-react';
+import { withHistory } from 'slate-history';
+
+/**
+ * 聊天输入框：替代 <textarea> 的最小富文本编辑器，支持两种 inline-void pill：
+ * - skill-pill：仅出现在第一个段落首位，对应原 activeSkillToken（/slug）
+ * - ref-pill：可出现在任何位置，对应一条 flops_refs 引用项
+ *
+ * 设计原则：
+ * - 不引入新依赖：项目已用 Slate（FlowDoc Editor.jsx）。这是一个独立、可控的小编辑器。
+ * - editor 是真相源：parent 不再独立持有 input/activeSkillToken/pendingRefs，发送时从这里 extract。
+ * - 通过 onChange 把 { text, skillSlug, refKeys, isMultiline, isEmpty } 同步给 parent，便于 UI 谓词。
+ * - 通过 imperative API 接受外部插入 ref（如附件菜单 / Cowriter 选区）；技能菜单选中也走 imperative。
+ *
+ * 渲染模型：
+ *   value = [{ type: 'paragraph', children: [
+ *     { type: 'skill-pill', slug, children: [{ text: '' }] }?,   // 至多一个，固定在首段首位
+ *     { text: '...' },
+ *     { type: 'ref-pill', refKey, mention, children: [{ text: '' }] },
+ *     ...
+ *   ] }, ...]
+ *
+ * Shift+Enter 在当前段落里插入一个新段落（block）；Enter 触发 onSend。
+ */
+
+const PILL_TYPES = new Set(['ref-pill', 'skill-pill']);
+
+const EMPTY_VALUE = [
+  { type: 'paragraph', children: [{ text: '' }] },
+];
+
+function isPillElement(node) {
+  return Element.isElement(node) && PILL_TYPES.has(node.type);
+}
+
+function withInlinesAndVoids(editor) {
+  const { isInline, isVoid, isElementReadOnly, markableVoid } = editor;
+  editor.isInline = (element) => (isPillElement(element) ? true : isInline(element));
+  editor.isVoid = (element) => (isPillElement(element) ? true : isVoid(element));
+  editor.isElementReadOnly = (element) => (isPillElement(element) ? true : isElementReadOnly(element));
+  editor.markableVoid = (element) => (isPillElement(element) ? true : markableVoid(element));
+  return editor;
+}
+
+/** 取整个编辑器的"用户可见纯文本"（pill 还原为 mention_text；skill-pill 还原为 /slug） */
+function extractTextFromValue(nodes) {
+  const out = [];
+  let firstParagraph = true;
+  for (const node of nodes) {
+    if (!Element.isElement(node)) continue;
+    if (!firstParagraph) out.push('\n');
+    firstParagraph = false;
+    walkParagraph(node, out);
+  }
+  return out.join('');
+}
+
+function walkParagraph(paraNode, out) {
+  /*
+   * skill-pill 与原 activeSkillToken 行为对齐：发送给 LLM 的文本是 "/slug\n{rest}"。
+   * 这里在 emit `/slug` 后无条件追加一个 `\n`；若后面没有任何字符，sendMessage 里 .trim() 会把它清掉。
+   */
+  for (const child of paraNode.children || []) {
+    if (Text.isText(child)) {
+      out.push(child.text || '');
+    } else if (Element.isElement(child)) {
+      if (child.type === 'skill-pill') {
+        out.push(`/${String(child.slug || '').trim()}\n`);
+      } else if (child.type === 'ref-pill') {
+        out.push(String(child.mention || ''));
+      }
+    }
+  }
+}
+
+/** 是否完全空：无文本、无 pill */
+function isEditorEmpty(editor) {
+  const value = editor.children;
+  if (!Array.isArray(value) || value.length === 0) return true;
+  if (value.length > 1) return false;
+  const para = value[0];
+  if (!Element.isElement(para)) return true;
+  const kids = para.children || [];
+  if (kids.length === 0) return true;
+  for (const c of kids) {
+    if (Text.isText(c)) {
+      if (c.text && c.text.length > 0) return false;
+    } else if (Element.isElement(c)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** 取编辑器首段第一个 skill-pill 节点的 slug；不存在返回 null */
+function extractSkillSlug(editor) {
+  const value = editor.children;
+  if (!Array.isArray(value) || value.length === 0) return null;
+  const first = value[0];
+  if (!Element.isElement(first)) return null;
+  for (const child of first.children || []) {
+    if (Element.isElement(child) && child.type === 'skill-pill') {
+      const slug = String(child.slug || '').trim();
+      return slug || null;
+    }
+    if (Text.isText(child)) {
+      if ((child.text || '').length > 0) return null;
+    }
+  }
+  return null;
+}
+
+/** 列出当前编辑器中所有 ref-pill 的 refKey（按文档顺序，首次出现） */
+function extractRefKeys(editor) {
+  const seen = new Set();
+  const out = [];
+  for (const [node] of Node.descendants(editor)) {
+    if (Element.isElement(node) && node.type === 'ref-pill') {
+      const k = String(node.refKey || '');
+      if (k && !seen.has(k)) {
+        seen.add(k);
+        out.push(k);
+      }
+    }
+  }
+  return out;
+}
+
+/** 取编辑器首段开头连续的纯文本前缀（首段在第一个 element 之前的 text 字符串拼接） */
+function getLeadingPlainTextOfFirstParagraph(editor) {
+  const value = editor.children;
+  if (!Array.isArray(value) || value.length === 0) return '';
+  const first = value[0];
+  if (!Element.isElement(first)) return '';
+  let buf = '';
+  for (const child of first.children || []) {
+    if (Text.isText(child)) {
+      buf += child.text || '';
+    } else {
+      break;
+    }
+  }
+  return buf;
+}
+
+/** 把整个编辑器内容清空回到初始 EMPTY_VALUE，并把光标放到开头 */
+function clearEditor(editor) {
+  // 先取消选区，避免 unselect 后 setNodes 报错
+  Transforms.deselect(editor);
+  // 删掉所有顶层节点；Editor 不允许 children 为空，因此先 insertNode 再删旧的
+  const childCount = editor.children.length;
+  Editor.withoutNormalizing(editor, () => {
+    for (let i = childCount - 1; i >= 0; i--) {
+      Transforms.removeNodes(editor, { at: [i] });
+    }
+    Transforms.insertNodes(editor, EMPTY_VALUE[0], { at: [0] });
+  });
+  // 把选区放在第一段开头
+  Transforms.select(editor, Editor.start(editor, [0]));
+}
+
+/** 在当前光标处插入一个 ref-pill（光标缺失则附加到末尾） */
+function insertRefPillAtSelection(editor, refData) {
+  const refKey = String(refData?.key || '').trim();
+  const mention = String(refData?.mention_text || '').trim() || `@${String(refData?.title || '').trim()}`;
+  if (!refKey || !mention) return;
+
+  // 如已存在同 refKey 的 pill，则不再插入（去重）
+  for (const [node] of Node.descendants(editor)) {
+    if (Element.isElement(node) && node.type === 'ref-pill' && String(node.refKey || '') === refKey) {
+      return;
+    }
+  }
+
+  const pillNode = {
+    type: 'ref-pill',
+    refKey,
+    mention,
+    title: String(refData?.title || ''),
+    isPointer: !(typeof refData?.content_md === 'string' && refData.content_md.length > 0),
+    children: [{ text: '' }],
+  };
+
+  if (!editor.selection) {
+    // 没有选区：把光标移到末尾再插入
+    const end = Editor.end(editor, []);
+    Transforms.select(editor, end);
+  } else if (Range.isExpanded(editor.selection)) {
+    Transforms.collapse(editor, { edge: 'end' });
+  }
+
+  Editor.withoutNormalizing(editor, () => {
+    Transforms.insertNodes(editor, [pillNode, { text: ' ' }]);
+    // 把光标移到 pill 后那个空格之后
+    Transforms.move(editor);
+  });
+}
+
+/** 在编辑器首段开头插入 skill-pill（已存在则替换 slug）；如果首段开头有 "/xxx" 文本前缀则连带删掉 */
+function insertSkillPillFromSlash(editor, slug) {
+  const cleanSlug = String(slug || '').trim();
+  if (!cleanSlug) return;
+
+  Editor.withoutNormalizing(editor, () => {
+    // 1) 已有 skill-pill：替换 slug
+    let existingPath = null;
+    for (const [node, path] of Node.children(editor, [0])) {
+      if (Element.isElement(node) && node.type === 'skill-pill') {
+        existingPath = path;
+        break;
+      }
+    }
+    if (existingPath) {
+      Transforms.setNodes(editor, { slug: cleanSlug }, { at: existingPath });
+      return;
+    }
+
+    // 2) 删掉首段开头匹配 /xxx 的 text 前缀
+    const leading = getLeadingPlainTextOfFirstParagraph(editor);
+    const m = leading.match(/^\/[^\s]*/);
+    if (m) {
+      const removeLen = m[0].length;
+      // 删除 [0, 0] 文本节点开头的 removeLen 字符
+      Transforms.delete(editor, {
+        at: {
+          anchor: { path: [0, 0], offset: 0 },
+          focus: { path: [0, 0], offset: removeLen },
+        },
+      });
+    }
+
+    // 3) 在首段第 0 位插入 skill-pill
+    const pillNode = {
+      type: 'skill-pill',
+      slug: cleanSlug,
+      children: [{ text: '' }],
+    };
+    Transforms.insertNodes(editor, pillNode, { at: [0, 0] });
+    // 把光标放在 skill-pill 之后第一个文本里（Slate 会自动补一个 text 节点在 inline 之间）
+    const start = Editor.start(editor, [0]);
+    // start 现在指向首段开头；移到 pill 之后
+    Transforms.select(editor, start);
+    Transforms.move(editor); // 跳过 pill
+  });
+}
+
+function clearSkillPill(editor) {
+  for (const [node, path] of Node.children(editor, [0])) {
+    if (Element.isElement(node) && node.type === 'skill-pill') {
+      Transforms.removeNodes(editor, { at: path });
+      return;
+    }
+  }
+}
+
+function removeRefByKey(editor, key) {
+  const target = String(key || '');
+  if (!target) return;
+  // 反向收集后删除，避免路径在删除过程中位移
+  const matches = [];
+  for (const [node, path] of Node.descendants(editor)) {
+    if (Element.isElement(node) && node.type === 'ref-pill' && String(node.refKey || '') === target) {
+      matches.push(path);
+    }
+  }
+  for (let i = matches.length - 1; i >= 0; i--) {
+    Transforms.removeNodes(editor, { at: matches[i] });
+  }
+}
+
+/** 衡量 Editable 容器是否多行（首段以外或首段折行高度大于 1.5 倍行高） */
+function measureIsMultiline(domEl) {
+  if (!domEl) return false;
+  const cs = getComputedStyle(domEl);
+  const lh = parseFloat(cs.lineHeight);
+  const linePx = Number.isFinite(lh) && lh > 0 ? lh : 22;
+  const pt = parseFloat(cs.paddingTop) || 0;
+  const pb = parseFloat(cs.paddingBottom) || 0;
+  const inner = Math.max(0, domEl.scrollHeight - pt - pb);
+  return inner > linePx * 1.48;
+}
+
+const DefaultElement = (props) => {
+  const { attributes, children } = props;
+  return (
+    <p
+      {...attributes}
+      style={{
+        margin: 0,
+        padding: 0,
+        whiteSpace: 'pre-wrap',
+        wordBreak: 'break-word',
+      }}
+    >
+      {children}
+    </p>
+  );
+};
+
+const SkillPillElement = (props) => {
+  const { attributes, children, element } = props;
+  return (
+    <span {...attributes}>
+      <span
+        contentEditable={false}
+        className="composer-skill-token composer-skill-token--inline"
+        title={`/${element.slug}`}
+        style={{ userSelect: 'none' }}
+      >
+        <svg
+          className="composer-skill-token__icon"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="2"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          aria-hidden="true"
+        >
+          <path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z" />
+        </svg>
+        <span className="composer-skill-token__slug">/{element.slug}</span>
+      </span>
+      {children}
+    </span>
+  );
+};
+
+const RefPillElement = (props) => {
+  const { attributes, children, element } = props;
+  const isPointer = Boolean(element.isPointer);
+  /*
+   * 显示文字优先走 element.title（caller 已经截短并带行号），其次回退到 mention 去掉 @ 前缀。
+   * 鼠标悬停 title 仍展示去 @ 后的可读 mention，方便看到全貌。
+   */
+  const label = String(element.title || element.mention || '').replace(/^@/, '') || '(引用)';
+  return (
+    <span {...attributes}>
+      <span
+        contentEditable={false}
+        className={`ref-chip ref-chip--inline${isPointer ? ' ref-chip--pointer' : ' ref-chip--excerpt'}`}
+        title={String(element.mention || label).replace(/^@/, '')}
+        style={{ userSelect: 'none' }}
+      >
+        <span className="ref-chip__icon" aria-hidden="true">📄</span>
+        <span className="ref-chip__title">{label}</span>
+      </span>
+      {children}
+    </span>
+  );
+};
+
+function renderElement(props) {
+  switch (props.element.type) {
+    case 'skill-pill':
+      return <SkillPillElement {...props} />;
+    case 'ref-pill':
+      return <RefPillElement {...props} />;
+    default:
+      return <DefaultElement {...props} />;
+  }
+}
+
+function renderLeaf({ attributes, children }) {
+  return <span {...attributes}>{children}</span>;
+}
+
+const MiniSlateComposer = forwardRef(function MiniSlateComposer(
+  {
+    disabled = false,
+    placeholder = '',
+    onChange,
+    onSend,
+    onKeyDown: onKeyDownProp,
+  },
+  ref,
+) {
+  const editor = useMemo(() => withInlinesAndVoids(withReact(withHistory(createEditor()))), []);
+  const editableContainerRef = useRef(null);
+  // Slate 0.115：Slate 组件的 value 仅作为 initial value；后续状态由 editor 内部维护。
+  const [initialValue] = useState(() => EMPTY_VALUE);
+
+  /** 同步上报 onChange 快照，避免每次 keystroke 都让 parent re-derive */
+  const reportChange = useCallback(() => {
+    if (typeof onChange !== 'function') return;
+    const text = extractTextFromValue(editor.children);
+    const skillSlug = extractSkillSlug(editor);
+    const refKeys = extractRefKeys(editor);
+    const empty = isEditorEmpty(editor);
+    const isMultiline = measureIsMultiline(editableContainerRef.current);
+    onChange({ text, skillSlug, refKeys, isMultiline, isEmpty: empty });
+  }, [editor, onChange]);
+
+  // 初始化时同步一次（empty + 0 行）
+  useEffect(() => {
+    reportChange();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      focus: () => {
+        try {
+          ReactEditor.focus(editor);
+        } catch {
+          /* 编辑器未挂载时无副作用 */
+        }
+      },
+      isEmpty: () => isEditorEmpty(editor),
+      getText: () => extractTextFromValue(editor.children),
+      getSkillSlug: () => extractSkillSlug(editor),
+      getRefKeys: () => extractRefKeys(editor),
+      clear: () => {
+        clearEditor(editor);
+        // clear() 不会触发 Slate 的 onChange；我们手动同步快照
+        reportChange();
+      },
+      insertRefPill: (refData) => {
+        try {
+          if (!editor.selection) {
+            ReactEditor.focus(editor);
+          }
+        } catch {
+          /* ignore */
+        }
+        insertRefPillAtSelection(editor, refData);
+        reportChange();
+      },
+      removeRefByKey: (key) => {
+        removeRefByKey(editor, key);
+        reportChange();
+      },
+      insertSkillPillFromSlash: (slug) => {
+        insertSkillPillFromSlash(editor, slug);
+        reportChange();
+      },
+      clearSkillPill: () => {
+        clearSkillPill(editor);
+        reportChange();
+      },
+    }),
+    [editor, reportChange],
+  );
+
+  const onSlateChange = useCallback(() => {
+    reportChange();
+  }, [reportChange]);
+
+  const handleKeyDown = useCallback(
+    (e) => {
+      if (typeof onKeyDownProp === 'function') {
+        onKeyDownProp(e);
+        if (e.defaultPrevented) return;
+      }
+
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        if (typeof onSend === 'function') onSend();
+        return;
+      }
+      if (e.key === 'Enter' && e.shiftKey) {
+        e.preventDefault();
+        // 在当前位置插入一个新段落（块）；与 textarea 的 Shift+Enter 加换行等价
+        Transforms.splitNodes(editor, { always: true });
+        Transforms.setNodes(editor, { type: 'paragraph' });
+        return;
+      }
+    },
+    [editor, onKeyDownProp, onSend],
+  );
+
+  return (
+    <Slate editor={editor} initialValue={initialValue} onChange={onSlateChange}>
+      <div ref={editableContainerRef} className="composer-field composer-field--slate">
+        <Editable
+          readOnly={disabled}
+          placeholder={placeholder}
+          renderElement={renderElement}
+          renderLeaf={renderLeaf}
+          onKeyDown={handleKeyDown}
+          spellCheck={false}
+          autoCorrect="off"
+          // 禁掉浏览器原生的拖拽 placeholder，避免 Slate 报警
+          suppressContentEditableWarning
+          style={{ outline: 'none', minHeight: 24, lineHeight: '22px' }}
+        />
+      </div>
+    </Slate>
+  );
+});
+
+export default MiniSlateComposer;
