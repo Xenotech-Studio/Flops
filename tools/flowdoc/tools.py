@@ -233,7 +233,7 @@ TOOL_CREATE_DOC_FROM_MD = {
             "properties": {
                 "parent_id": {
                     "type": "string",
-                    "description": "父节点 ID（文件夹或根文件夹的 id）。新文档将创建在该节点下。",
+                    "description": "父节点 ID（文件夹、根文件夹，**或另一篇文档**的 id）。新文档将作为该节点的子项创建在侧栏树中。注意：**文件夹的父节点只能是文件夹**，但文档类节点（document/transcription/webpage/paper）可以挂在任意类型节点下，包括另一篇文档。",
                 },
                 "title": {
                     "type": "string",
@@ -308,7 +308,7 @@ TOOL_MOVE_DOC = {
                 },
                 "parent_id": {
                     "type": "string",
-                    "description": "目标父节点 ID（文件夹或根文件夹的 id）。",
+                    "description": "目标父节点 ID（文件夹、根文件夹，**或另一篇文档**的 id）。注意：文件夹只能移到文件夹下；文档类节点（document/transcription/webpage/paper）可移到文件夹或另一篇文档下。",
                 },
             },
             "required": ["item_id", "parent_id"],
@@ -483,6 +483,7 @@ async def get_doc_tree_handler(
             f"共 {meta['node_count']} 个节点，{meta['root_count']} 个根；"
             "括号内为完整节点 id（可直接用于 read_doc、create_doc_from_md、create_folder、doc_create_subdoc、doc_manage_subdoc、"
             "doc_paper_create_note_subdoc、doc_paper_create_exp_subdoc、write_doc_as_md、edit_doc_as_md、patch_doc_as_md、delete_doc、move_doc、parent_id）。"
+            "**重要**：create_doc_from_md / move_doc 的 parent_id 不限于文件夹——文档类节点（document/transcription/webpage/paper）也可以直接作为父节点，新文档将在侧栏树中以缩进子项形式显示；只有 create_folder 的 parent 必须是文件夹。"
         ),
     }
     return truncate_tool_output(result)
