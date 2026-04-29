@@ -14,7 +14,17 @@ function itemLabel(item) {
   return s || String(item.id || "");
 }
 
-function sortSiblings(nodes) {
+function sortSiblings(nodes, parentNode) {
+  if (parentNode?.children && Array.isArray(parentNode.children) && parentNode.children.length > 0) {
+    const orderMap = new Map();
+    parentNode.children.forEach((id, idx) => orderMap.set(String(id), idx));
+    return [...nodes].sort((a, b) => {
+      const ia = orderMap.has(String(a.id)) ? orderMap.get(String(a.id)) : Infinity;
+      const ib = orderMap.has(String(b.id)) ? orderMap.get(String(b.id)) : Infinity;
+      if (ia !== ib) return ia - ib;
+      return (a.createdAt || 0) - (b.createdAt || 0);
+    });
+  }
   return [...nodes].sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
 }
 
@@ -88,7 +98,7 @@ function shouldShowOpenDotMarker(tree, node, expanded, subtreeContainsOpenDoc) {
   const sid = String(node.id);
   if (subtreeContainsOpenDoc.get(sid) !== true) return false;
   if (!expanded.has(sid)) return true;
-  const children = sortSiblings(tree.filter((n) => n.parentId == node.id));
+  const children = sortSiblings(tree.filter((n) => n.parentId == node.id), node);
   const directChildCoversOpen = children.some(
     (ch) => subtreeContainsOpenDoc.get(String(ch.id)) === true,
   );
@@ -131,7 +141,10 @@ function FlowDocTreeRows({
   onPickDocument,
 }) {
   const children = useMemo(
-    () => sortSiblings(tree.filter((n) => n.parentId == parentId)),
+    () => {
+      const parentNode = tree.find((n) => String(n.id) === String(parentId));
+      return sortSiblings(tree.filter((n) => n.parentId == parentId), parentNode);
+    },
     [tree, parentId],
   );
 
