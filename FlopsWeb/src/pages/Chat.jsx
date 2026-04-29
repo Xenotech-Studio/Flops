@@ -341,6 +341,11 @@ export default function Chat({ routeConversationId }) {
   /** 已选技能 pill（独立于 input 文本，发送时拼成 /slug[ 后续文字]） */
   const [activeSkillToken, setActiveSkillToken] = useState(null); // { slug, description }
 
+  /** 加号：先展开「本地上传 / FlowDoc」菜单，不直接打开文件选择 */
+  const [composerAttachMenuOpen, setComposerAttachMenuOpen] = useState(false);
+  const [composerFlowdocPickOpen, setComposerFlowdocPickOpen] = useState(false);
+  const composerAttachMenuRef = useRef(null);
+
   /**
    * 待发送附件：图片走 image_url；非图片上传 COS 后以 flops_attachment 传 URL（与 Desktop 一致）。
    * 项：{ id, file, name, kind, mimeType, previewUrl?, cosUrl, status, error? }
@@ -348,7 +353,6 @@ export default function Chat({ routeConversationId }) {
   const {
     pendingAttachments,
     attachmentInputRef,
-    handlePickAttachments,
     handleAttachmentSelected,
     handleRemoveAttachment,
     clearPendingAttachments,
@@ -1144,6 +1148,17 @@ export default function Chat({ routeConversationId }) {
     });
   }, [cowriterVisible, getAuthHeaders, conversationId]);
 
+  /** 输入区「从 FlowDoc 选取」：不依赖 Cowriter 分栏是否打开 */
+  const flowdocPickTreeManager = useMemo(
+    () =>
+      new DocTreeManager({
+        getAuthHeaders,
+        getConversationId: () => String(conversationId || '').trim(),
+        baseUrl: '/api/flowdoc/tx',
+      }),
+    [getAuthHeaders, conversationId],
+  );
+
   const openDocFromExternalTree = useCallback(
     (docId) => {
       const doc = typeof docId === 'string' ? docId.trim() : '';
@@ -1152,6 +1167,55 @@ export default function Chat({ routeConversationId }) {
     },
     [onActivateCowriterFromDoc],
   );
+
+  const insertFlowDocReferenceInComposer = useCallback((docId, label) => {
+    const id = typeof docId === 'string' ? docId.trim() : '';
+    if (!id) return;
+    const name = String(label || '').trim();
+    const line = name ? `[FlowDoc 文档] doc_id: ${id} · ${name}` : `[FlowDoc 文档] doc_id: ${id}`;
+    setInput((prev) => {
+      const t = prev.trimEnd();
+      return t ? `${t}\n\n${line}\n` : `${line}\n`;
+    });
+    requestAnimationFrame(() => composerTextareaRef.current?.focus());
+  }, []);
+
+  const onComposerAttachButtonClick = useCallback(() => {
+    if (conversationFetchLoading) return;
+    setComposerAttachMenuOpen((v) => !v);
+  }, [conversationFetchLoading]);
+
+  const onComposerPickLocalFiles = useCallback(() => {
+    setComposerAttachMenuOpen(false);
+    requestAnimationFrame(() => attachmentInputRef.current?.click());
+  }, [attachmentInputRef]);
+
+  const onComposerPickFlowDoc = useCallback(() => {
+    setComposerAttachMenuOpen(false);
+    setComposerFlowdocPickOpen(true);
+  }, []);
+
+  useEffect(() => {
+    if (!composerAttachMenuOpen) return;
+    const onMouseDown = (e) => {
+      const el = composerAttachMenuRef.current;
+      if (!el || el.contains(e.target)) return;
+      setComposerAttachMenuOpen(false);
+    };
+    document.addEventListener('mousedown', onMouseDown);
+    return () => document.removeEventListener('mousedown', onMouseDown);
+  }, [composerAttachMenuOpen]);
+
+  useEffect(() => {
+    if (!composerAttachMenuOpen && !composerFlowdocPickOpen) return;
+    const onKey = (e) => {
+      if (e.key !== 'Escape') return;
+      if (composerFlowdocPickOpen) setComposerFlowdocPickOpen(false);
+      else setComposerAttachMenuOpen(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [composerAttachMenuOpen, composerFlowdocPickOpen]);
 
   useEffect(() => {
     if (!cowriterVisible) return;
@@ -3375,6 +3439,7 @@ export default function Chat({ routeConversationId }) {
           </div>
         </div>
         <FlowDocItemMetaProvider conversationId={conversationId} getAuthHeaders={getAuthHeaders}>
+          <>
           <div
             ref={chatBodyRef}
             className={`chat-body${
@@ -3617,18 +3682,54 @@ export default function Chat({ routeConversationId }) {
                           className="hidden-file-input"
                           onChange={handleAttachmentSelected}
                         />
-                        <button
-                          type="button"
-                          onClick={handlePickAttachments}
-                          className="attach-button"
-                          aria-label="添加附件"
-                          disabled={conversationFetchLoading}
-                        >
-                          <svg viewBox="0 0 24 24" fill="none" className="attach-icon" aria-hidden="true">
-                            <path d="M12 5V19" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
-                            <path d="M5 12H19" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
-                          </svg>
-                        </button>
+                        <div className="composer-attach-wrap" ref={composerAttachMenuRef}>
+                          <button
+                            type="button"
+                            onClick={onComposerAttachButtonClick}
+                            className="attach-button"
+                            aria-label="添加附件"
+                            aria-expanded={composerAttachMenuOpen}
+                            aria-haspopup="menu"
+                            aria-controls={composerAttachMenuOpen ? 'composer-attach-menu' : undefined}
+                            disabled={conversationFetchLoading}
+                          >
+                            <svg viewBox="0 0 24 24" fill="none" className="attach-icon" aria-hidden="true">
+                              <path d="M12 5V19" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+                              <path d="M5 12H19" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+                            </svg>
+                          </button>
+                          {composerAttachMenuOpen ? (
+                            <div
+                              id="composer-attach-menu"
+                              className="composer-attach-menu"
+                              role="menu"
+                              aria-label="附件来源"
+                            >
+                              <button
+                                type="button"
+                                role="menuitem"
+                                className="composer-attach-menu__item"
+                                onMouseDown={(e) => {
+                                  e.preventDefault();
+                                  onComposerPickLocalFiles();
+                                }}
+                              >
+                                本地上传…
+                              </button>
+                              <button
+                                type="button"
+                                role="menuitem"
+                                className="composer-attach-menu__item"
+                                onMouseDown={(e) => {
+                                  e.preventDefault();
+                                  onComposerPickFlowDoc();
+                                }}
+                              >
+                                FlowDoc 文档…
+                              </button>
+                            </div>
+                          ) : null}
+                        </div>
                         {/* 技能 token pill + textarea 合在一个 flex 容器里，共同占据 grid column 2 */}
                         <div className="composer-input-wrap">
                           {activeSkillToken && (
@@ -3769,6 +3870,22 @@ export default function Chat({ routeConversationId }) {
               </div>
             </div>
           </div>
+          {composerFlowdocPickOpen ? (
+            <CowriterFlowDocTreeSidebar
+              open
+              presentation="dialog"
+              panelId="composer-flowdoc-pick-panel"
+              onClose={() => setComposerFlowdocPickOpen(false)}
+              treeManager={flowdocPickTreeManager}
+              activeDocId=""
+              openDocIds={[]}
+              onPickDocument={(id, detail) => {
+                setComposerFlowdocPickOpen(false);
+                insertFlowDocReferenceInComposer(id, detail?.label);
+              }}
+            />
+          ) : null}
+          </>
         </FlowDocItemMetaProvider>
       </div>
     </div>

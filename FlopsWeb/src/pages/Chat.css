@@ -905,6 +905,31 @@ html[data-theme='dark'] .cowriter-flowdoc-tree-panel--open {
   box-shadow: 4px 0 28px rgba(0, 0, 0, 0.45);
 }
 
+.cowriter-flowdoc-tree-backdrop--fixed {
+  position: fixed;
+  inset: 0;
+  z-index: 10040;
+}
+
+.cowriter-flowdoc-tree-panel--dialog.cowriter-flowdoc-tree-panel--open {
+  position: fixed;
+  left: 50%;
+  top: 50%;
+  right: auto;
+  bottom: auto;
+  width: min(420px, 92vw);
+  max-height: min(72vh, 560px);
+  transform: translate(-50%, -50%);
+  z-index: 10050;
+  border-radius: 14px;
+  border-right: 1px solid var(--color-border);
+  box-shadow: 0 16px 48px color-mix(in srgb, var(--color-text) 22%, transparent);
+}
+
+html[data-theme='dark'] .cowriter-flowdoc-tree-panel--dialog.cowriter-flowdoc-tree-panel--open {
+  box-shadow: 0 16px 52px rgba(0, 0, 0, 0.55);
+}
+
 .cowriter-flowdoc-tree-panel-header {
   flex-shrink: 0;
   display: flex;
@@ -2344,7 +2369,7 @@ html[data-theme="dark"] .chat-messages .tool-package-nav-line {
     border-radius 160ms ease;
 }
 
-/* 多行布局：须用 .composer-pill.composer-pill--stacked 提高权重，否则会被后面的 .composer-pill > .attach-button / .send-button 覆盖 */
+/* 多行布局：须用 .composer-pill.composer-pill--stacked 提高权重，否则会被后面的 .composer-pill > .composer-attach-wrap / .send-button 覆盖 */
 .composer-pill--stacked {
   grid-template-rows: auto auto;
   row-gap: 0;
@@ -2352,9 +2377,13 @@ html[data-theme="dark"] .chat-messages .tool-package-nav-line {
   padding: 6px 12px 8px;
 }
 
-.composer-pill > .attach-button {
+.composer-pill > .composer-attach-wrap {
   grid-column: 1;
   grid-row: 1;
+  position: relative;
+  z-index: 210;
+  align-self: center;
+  justify-self: start;
 }
 
 .attach-button {
@@ -2392,7 +2421,43 @@ html[data-theme="dark"] .chat-messages .tool-package-nav-line {
   display: block;
 }
 
-/* 多行：自动折行 + JS 控制高度（fitComposerTextarea.js 上限 220px）；滚动条隐藏但仍可滚轮/触控滚动 */
+.composer-attach-menu {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  left: 0;
+  min-width: 200px;
+  padding: 6px;
+  background: var(--color-bg-card, #fff);
+  border: 1px solid var(--color-border, #e2e4e9);
+  border-radius: 12px;
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.12), 0 2px 8px rgba(0, 0, 0, 0.06);
+  z-index: 220;
+  backdrop-filter: blur(8px);
+}
+
+.composer-attach-menu__item {
+  display: block;
+  width: 100%;
+  text-align: left;
+  padding: 10px 12px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--color-text);
+  font-size: 14px;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.composer-attach-menu__item:hover {
+  background: color-mix(in srgb, var(--color-text) 8%, transparent);
+}
+
+html[data-theme='dark'] .composer-attach-menu {
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.45);
+}
+
+/* 多行：自动折行 + fitComposerTextarea.js 上限 220px */
 /* pill + textarea 共同占据 grid column 2 */
 .composer-input-wrap {
   display: flex;
@@ -2502,7 +2567,7 @@ textarea.composer-field:focus-visible {
   padding: 8px 12px 6px;
 }
 
-.composer-pill.composer-pill--stacked > .attach-button {
+.composer-pill.composer-pill--stacked > .composer-attach-wrap {
   grid-column: 1;
   grid-row: 2;
   justify-self: start;
