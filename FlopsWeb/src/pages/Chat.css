@@ -2457,6 +2457,80 @@ html[data-theme='dark'] .composer-attach-menu {
   box-shadow: 0 8px 32px rgba(0, 0, 0, 0.45);
 }
 
+/* 资源引用 chip 行：与 .attachment-row 同位置，紧挨在 composer 输入区上方 */
+.ref-chip-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  width: 100%;
+}
+
+.ref-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border-radius: 999px;
+  border: 1px solid var(--color-border-strong);
+  background: var(--color-bg-muted);
+  color: var(--color-text-muted);
+  font-size: 12px;
+  padding: 4px 10px;
+  max-width: 280px;
+}
+
+.ref-chip--pointer {
+  border-style: dashed;
+}
+
+/* inline 形态：嵌在用户气泡正文里，与中文文字基线对齐，间距更紧凑 */
+.ref-chip--inline {
+  margin: 0 2px;
+  vertical-align: baseline;
+  padding: 1px 8px;
+  font-size: 12px;
+  max-width: 320px;
+}
+
+.ref-chip__icon {
+  font-size: 13px;
+  line-height: 1;
+}
+
+.ref-chip__title {
+  color: var(--color-text);
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 180px;
+}
+
+.ref-chip__sub {
+  color: var(--color-text-subtle);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.ref-chip__remove {
+  border: none;
+  background: transparent;
+  color: var(--color-text-subtle);
+  cursor: pointer;
+  padding: 0;
+  font-size: 16px;
+  line-height: 1;
+}
+
+.ref-chip__remove:hover:not(:disabled) {
+  color: var(--color-text);
+}
+
+.ref-chip__remove:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+
 /* 多行：自动折行 + fitComposerTextarea.js 上限 220px */
 /* pill + textarea 共同占据 grid column 2 */
 .composer-input-wrap {

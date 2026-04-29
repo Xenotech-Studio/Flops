@@ -347,6 +347,115 @@ export default function Chat({ routeConversationId }) {
   const composerAttachMenuRef = useRef(null);
 
   /**
+   * 待发送的"资源引用"：前端 chip / composer 状态；发送时作为顶层字段 flops_refs 一起 POST。
+   * 与多模态 content[] 解耦——模型不会通过 multimodal part 看到它，而是后端展开为 isMeta user。
+   * 每条形如：{ key, kind, title, content_md, char_count, captured_at, source }
+   * - kind="*_full"/"url_full"：指针引用，content_md 为空，模型自取
+   * - kind="*_selection"/"*_lines"：摘录引用，content_md 为捕获时的 MD 片段
+   */
+  const [pendingRefs, setPendingRefs] = useState([]);
+
+  /**
+   * 在 textarea 当前光标位置插入一段文字；若已聚焦取 selectionStart/End，否则追加到末尾。
+   * 插入后把光标移到新文字之后并保持聚焦，便于继续输入。
+   */
+  const insertTextAtCursor = useCallback((insert) => {
+    const ins = String(insert || '');
+    if (!ins) return;
+    const ta = composerTextareaRef.current;
+    if (!ta) {
+      setInput((prev) => `${prev || ''}${ins}`);
+      return;
+    }
+    const start = typeof ta.selectionStart === 'number' ? ta.selectionStart : (ta.value || '').length;
+    const end = typeof ta.selectionEnd === 'number' ? ta.selectionEnd : start;
+    const before = (ta.value || '').slice(0, start);
+    const after = (ta.value || '').slice(end);
+    const next = `${before}${ins}${after}`;
+    setInput(next);
+    requestAnimationFrame(() => {
+      const el = composerTextareaRef.current;
+      if (!el) return;
+      el.focus();
+      const caret = before.length + ins.length;
+      try {
+        el.setSelectionRange(caret, caret);
+      } catch {
+        /* 某些场景下 textarea 还在重渲染，setSelectionRange 抛错可忽略 */
+      }
+    });
+  }, []);
+
+  /**
+   * 生成 ref 在文本中的内联标记。约定 `@{title}`，无歧义需求时不带后缀。
+   * 调用方可通过 ref.mention_text 显式覆盖（例如 Cowriter 选区可用 `@{title}·摘录` 加以区分）。
+   */
+  const buildMentionTextForRef = useCallback((ref) => {
+    const explicit = typeof ref?.mention_text === 'string' ? ref.mention_text.trim() : '';
+    if (explicit) return explicit;
+    const title = String(ref?.title || '').trim();
+    if (!title) return '';
+    return `@${title}`;
+  }, []);
+
+  const addPendingRef = useCallback(
+    (ref) => {
+      if (!ref || typeof ref !== 'object') return;
+      const key = String(ref.key || '').trim();
+      const kind = String(ref.kind || '').trim();
+      const title = String(ref.title || '').trim();
+      if (!key || !kind || !title) return;
+      const mentionText = buildMentionTextForRef(ref);
+      let didAdd = false;
+      setPendingRefs((prev) => {
+        if (prev.some((r) => r.key === key)) return prev;
+        didAdd = true;
+        const cm = typeof ref.content_md === 'string' ? ref.content_md : '';
+        return [
+          ...prev,
+          {
+            key,
+            kind,
+            title,
+            content_md: cm,
+            char_count: typeof ref.char_count === 'number' ? ref.char_count : cm.length,
+            captured_at: typeof ref.captured_at === 'number' ? ref.captured_at : Math.floor(Date.now() / 1000),
+            source: ref.source && typeof ref.source === 'object' ? ref.source : {},
+            mention_text: mentionText,
+          },
+        ];
+      });
+      if (didAdd && mentionText) {
+        insertTextAtCursor(`${mentionText} `);
+      }
+    },
+    [buildMentionTextForRef, insertTextAtCursor],
+  );
+
+  /**
+   * 移除 ref 时同时把 textarea 里第一处匹配的 mention_text（含可能的尾随空格）一并清掉，
+   * 避免「chip 已移除但文字残留」的语义/视觉错位。匹配失败则只删 ref。
+   */
+  const removePendingRef = useCallback((key) => {
+    if (!key) return;
+    setPendingRefs((prev) => {
+      const target = prev.find((r) => r.key === key);
+      if (target && typeof target.mention_text === 'string' && target.mention_text) {
+        const mt = target.mention_text;
+        setInput((cur) => {
+          const s = String(cur || '');
+          const idx = s.indexOf(mt);
+          if (idx < 0) return s;
+          let end = idx + mt.length;
+          if (s[end] === ' ') end += 1;
+          return s.slice(0, idx) + s.slice(end);
+        });
+      }
+      return prev.filter((r) => r.key !== key);
+    });
+  }, []);
+
+  /**
    * 待发送附件：图片走 image_url；非图片上传 COS 后以 flops_attachment 传 URL（与 Desktop 一致）。
    * 项：{ id, file, name, kind, mimeType, previewUrl?, cosUrl, status, error? }
    */
@@ -1168,17 +1277,49 @@ export default function Chat({ routeConversationId }) {
     [onActivateCowriterFromDoc],
   );
 
+  /**
+   * 用户从 FlowDoc 文档树挑了一篇 → 创建一条 flowdoc_full 指针引用。
+   * 不在前端拉文档正文：模型若需要读会自己调 read_doc(doc_id)，避免炸上下文。
+   */
   const insertFlowDocReferenceInComposer = useCallback((docId, label) => {
     const id = typeof docId === 'string' ? docId.trim() : '';
     if (!id) return;
-    const name = String(label || '').trim();
-    const line = name ? `[FlowDoc 文档] doc_id: ${id} · ${name}` : `[FlowDoc 文档] doc_id: ${id}`;
-    setInput((prev) => {
-      const t = prev.trimEnd();
-      return t ? `${t}\n\n${line}\n` : `${line}\n`;
+    const name = String(label || '').trim() || id;
+    addPendingRef({
+      key: `flowdoc_full:${id}`,
+      kind: 'flowdoc_full',
+      title: name,
+      content_md: '',
+      char_count: 0,
+      source: { doc_id: id },
     });
     requestAnimationFrame(() => composerTextareaRef.current?.focus());
-  }, []);
+  }, [addPendingRef]);
+
+  /**
+   * Cowriter 选区 → 摘录引用。RichEditor 在工具栏点击"引用到聊天"时调用。
+   * key 用 doc_id + 选区前缀哈希以避免同一段重复添加；不同选区可并存。
+   */
+  const handlePickSelectionAsChatRef = useCallback(
+    ({ docId, title, selectionMd }) => {
+      const id = typeof docId === 'string' ? docId.trim() : '';
+      const md = typeof selectionMd === 'string' ? selectionMd : '';
+      if (!id || !md.trim()) return;
+      // 简易稳定 key：doc_id + 选区头 24 字符 + 长度。避免 crypto 依赖。
+      const head = md.slice(0, 24).replace(/\s+/g, ' ');
+      const key = `flowdoc_selection:${id}:${md.length}:${head}`;
+      addPendingRef({
+        key,
+        kind: 'flowdoc_selection',
+        title: String(title || id),
+        content_md: md,
+        char_count: md.length,
+        source: { doc_id: id },
+      });
+      requestAnimationFrame(() => composerTextareaRef.current?.focus());
+    },
+    [addPendingRef],
+  );
 
   const onComposerAttachButtonClick = useCallback(() => {
     if (conversationFetchLoading) return;
@@ -2190,11 +2331,13 @@ export default function Chat({ routeConversationId }) {
     const filesSnapshot = isContinueAgent ? [] : [...pendingAttachments];
     const readyItems = isContinueAgent ? [] : getReadyAttachmentsForSend(filesSnapshot);
     const hasReadyAttachments = readyItems.length > 0;
+    const refsSnapshot = isContinueAgent ? [] : [...pendingRefs];
+    const hasRefs = refsSnapshot.length > 0;
 
     if (isContinueAgent) {
       if (!conversationId || loading || streaming) return;
     } else {
-      if ((!textPart && !hasReadyAttachments) || loading || streaming) return;
+      if ((!textPart && !hasReadyAttachments && !hasRefs) || loading || streaming) return;
       if (filesSnapshot.some((a) => a.status === 'uploading')) {
         alert('附件仍在上传，请稍候再发送');
         return;
@@ -2252,6 +2395,7 @@ export default function Chat({ routeConversationId }) {
       setInput('');
       setActiveSkillToken(null);
       clearPendingAttachments();
+      setPendingRefs([]);
     }
 
     outboundStreamAbortRef.current?.abort();
@@ -2262,7 +2406,14 @@ export default function Chat({ routeConversationId }) {
       conversationIdRef.current === streamConvId && !streamAc.signal.aborted;
 
     if (!isContinueAgent) {
-      setMessages((prev) => [...prev, { role: 'user', content: userMessage }]);
+      /* 乐观追加：sidecar 字段（flops_refs）需要透到 metadata，否则气泡 chip 要等流结束拉 canonical 才出现 */
+      const optimisticMeta = hasRefs ? { flops_refs: refsSnapshot } : null;
+      setMessages((prev) => [
+        ...prev,
+        optimisticMeta
+          ? { role: 'user', content: userMessage, metadata: optimisticMeta }
+          : { role: 'user', content: userMessage },
+      ]);
     }
     setStreaming(true);
     if (isContinueAgent) {
@@ -2607,7 +2758,10 @@ export default function Chat({ routeConversationId }) {
           ? { subscribe_only: true, run_id: v2RunId, replay_from: replayFrom }
           : isContinueAgent
             ? { continue_agent: true }
-            : { message: userMessage };
+            : {
+                message: userMessage,
+                ...(hasRefs ? { flops_refs: refsSnapshot } : {}),
+              };
         const response = await fetch(`${API_BASE}/conversations/${streamConvId}/chat_v2`, {
           method: 'POST',
           headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
@@ -2777,12 +2931,13 @@ export default function Chat({ routeConversationId }) {
       e.preventDefault();
       if (loading || streaming) return;
       const canSendAttachments = pendingAttachments.some((a) => a.status === 'ready' && a.cosUrl);
-      /* skill token 本身也可以作为有效内容发送 */
+      /* skill token / 资源引用本身也可以作为有效内容发送 */
       if (
         !input.trim() &&
         !activeSkillToken &&
         !canSendAttachments &&
-        pendingAttachments.length === 0
+        pendingAttachments.length === 0 &&
+        pendingRefs.length === 0
       ) {
         return;
       }
@@ -3505,6 +3660,7 @@ export default function Chat({ routeConversationId }) {
                   tabTitleOverrides={cowriterDraftTabTitleByDocId}
                   localDraftMarkdownByDocId={cowriterDraftMarkdownByDocId}
                   hideInlineTreeUI={cowriterWideTreeActive}
+                  onPickSelectionAsChatRef={handlePickSelectionAsChatRef}
                 />
                 <div
                   className="cowriter-doc-pane-resize-handle"
@@ -3636,6 +3792,41 @@ export default function Chat({ routeConversationId }) {
                               </button>
                             </span>
                           ))}
+                        </div>
+                      ) : null}
+                      {pendingRefs.length > 0 ? (
+                        <div className="ref-chip-row" role="list" aria-label="待发送资源引用">
+                          {pendingRefs.map((r) => {
+                            const isPointer = !r.content_md;
+                            const subtitle = isPointer
+                              ? '按需阅读'
+                              : `${r.char_count.toLocaleString()} 字`;
+                            const icon = r.kind && r.kind.startsWith('local_file') ? '📁' : '📄';
+                            return (
+                              <span
+                                key={r.key}
+                                className={`ref-chip${isPointer ? ' ref-chip--pointer' : ' ref-chip--excerpt'}`}
+                                role="listitem"
+                                title={`${r.title} · ${subtitle}`}
+                              >
+                                <span className="ref-chip__icon" aria-hidden="true">{icon}</span>
+                                <span className="ref-chip__title">{r.title}</span>
+                                <span className="ref-chip__sub">{subtitle}</span>
+                                <button
+                                  type="button"
+                                  className="ref-chip__remove"
+                                  onMouseDown={(e) => {
+                                    e.preventDefault();
+                                    removePendingRef(r.key);
+                                  }}
+                                  aria-label={`移除引用 ${r.title}`}
+                                  disabled={conversationFetchLoading}
+                                >
+                                  ×
+                                </button>
+                              </span>
+                            );
+                          })}
                         </div>
                       ) : null}
                       {/* slash 技能选择菜单 */}
@@ -3798,10 +3989,11 @@ export default function Chat({ routeConversationId }) {
                               : conversationFetchLoading ||
                                 pendingAttachments.some((a) => a.status === 'uploading') ||
                                 pendingAttachments.some((a) => a.status === 'error') ||
-                                /* skill token 本身即为有效内容 */
+                                /* skill token / 资源引用本身即为有效内容 */
                                 (!input.trim() &&
                                   !activeSkillToken &&
-                                  !pendingAttachments.some((a) => a.status === 'ready' && a.cosUrl))
+                                  !pendingAttachments.some((a) => a.status === 'ready' && a.cosUrl) &&
+                                  pendingRefs.length === 0)
                           }
                           aria-label={loading || streaming ? '停止' : '发送'}
                         >

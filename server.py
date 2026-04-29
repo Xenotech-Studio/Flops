@@ -5747,6 +5747,165 @@ def _format_flops_attachment_is_meta_content(items: List[Dict[str, Any]]) -> str
     return "\n".join(lines)
 
 
+# ────────────────────────── flops_refs：统一的"资源引用" sidecar ──────────────────────────
+# 与 flops_attachment（伪 multimodal part）不同，flops_refs 走请求体顶层独立字段，
+# 模型不会通过 multimodal content[] 看到它；后端解析后写入 user metadata，并在其后
+# 紧跟一条 isMeta user，把"指针/摘录 + re-fetch 提示"投影给 LLM。
+#
+# 「指针 vs 摘录」由 content_md 是否为空决定（不绑定 kind 枚举，便于未来加新 kind 而无需先升级后端）：
+#   pointer 模式（content_md 空）：仅告知"有此引用，请按需用 X 工具自取"，不灌正文，避免炸上下文。
+#   excerpt 模式（content_md 非空）：用户已截取片段；内嵌到 isMeta，并附 re-fetch 提示用于扩展上下文。
+#
+# kind 当前枚举（仅决定 re-fetch 提示用哪个工具，不决定模式）：
+#   flowdoc_full / flowdoc_selection: source = { doc_id, anchor?: {head, tail} }
+#   local_file_full / local_file_lines: source = { path, line_start?, line_end?, executor_id? }
+#   url_full: source = { url, content_type? }
+FLOPS_REFS_FIELD = "flops_refs"
+
+
+def _extract_flops_refs_from_request_body(body: Any) -> List[Dict[str, Any]]:
+    """从 /chat 请求体顶层取 flops_refs，规整后供 metadata 与 isMeta 使用。
+    宽容处理：缺 key/kind/title 的条目被丢弃；content_md 缺省视为指针（不灌正文）；
+    非数组返回 []；不抛异常。"""
+    out: List[Dict[str, Any]] = []
+    if not isinstance(body, dict):
+        return out
+    raw = body.get(FLOPS_REFS_FIELD)
+    if not isinstance(raw, list):
+        return out
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        key = str(item.get("key") or "").strip()
+        kind = str(item.get("kind") or "").strip()
+        title = str(item.get("title") or "").strip()
+        if not key or not kind or not title:
+            continue
+        cm_raw = item.get("content_md")
+        content_md = cm_raw if isinstance(cm_raw, str) else ""
+        source = item.get("source") if isinstance(item.get("source"), dict) else {}
+        try:
+            char_count = int(item.get("char_count") if item.get("char_count") is not None else len(content_md))
+        except (TypeError, ValueError):
+            char_count = len(content_md)
+        try:
+            captured_at = int(item.get("captured_at") or 0)
+        except (TypeError, ValueError):
+            captured_at = 0
+        mention_text = item.get("mention_text")
+        if not isinstance(mention_text, str):
+            mention_text = ""
+        row: Dict[str, Any] = {
+            "key": key,
+            "kind": kind,
+            "title": title,
+            "content_md": content_md,
+            "char_count": char_count,
+            "captured_at": captured_at,
+            "source": source,
+            "mention_text": mention_text,
+        }
+        out.append(row)
+    return out
+
+
+def _flops_ref_refetch_hint(kind: str, source: Dict[str, Any]) -> str:
+    """根据 kind 给模型一行可读的"如何获取/重新获取"提示。未知 kind 返回空串。"""
+    if not isinstance(source, dict):
+        source = {}
+    if kind in ("flowdoc_full", "flowdoc_selection"):
+        doc_id = str(source.get("doc_id") or "").strip()
+        if doc_id:
+            return f'read_doc(doc_id="{doc_id}")'
+        return ""
+    if kind in ("local_file_full", "local_file_lines"):
+        path = str(source.get("path") or "").strip()
+        if not path:
+            return ""
+        ls = source.get("line_start")
+        le = source.get("line_end")
+        if kind == "local_file_lines" and ls and le:
+            return f'local_read_file(path="{path}", line_start={ls}, line_end={le})'
+        return f'local_read_file(path="{path}")'
+    if kind == "url_full":
+        url = str(source.get("url") or "").strip()
+        if url:
+            return f'fetch_url(url="{url}")'
+        return ""
+    return ""
+
+
+def _flops_ref_kind_label(kind: str) -> str:
+    """指针段使用的人话资源类型短描述。未知 kind 用 "资源"。"""
+    if kind in ("flowdoc_full", "flowdoc_selection"):
+        return "FlowDoc 文档"
+    if kind in ("local_file_full", "local_file_lines"):
+        return "本地文件"
+    if kind == "url_full":
+        return "网页"
+    return "资源"
+
+
+def _flops_ref_excerpt_attrs(r: Dict[str, Any]) -> str:
+    """渲染摘录段 <flops_ref ...> 标签的属性串。"""
+    kind = str(r.get("kind") or "")
+    key = str(r.get("key") or "")
+    title = str(r.get("title") or "")
+    char_count = r.get("char_count", 0)
+    source = r.get("source") if isinstance(r.get("source"), dict) else {}
+    attrs: List[str] = [
+        f'kind="{kind}"',
+        f'key="{key}"',
+        f'title="{title}"',
+        f'char_count="{char_count}"',
+    ]
+    mention = str(r.get("mention_text") or "").strip()
+    if mention:
+        attrs.append(f'mention="{mention}"')
+    for sk in ("doc_id", "path", "line_start", "line_end", "executor_id", "url"):
+        sv = source.get(sk) if isinstance(source, dict) else None
+        if sv is None or sv == "":
+            continue
+        attrs.append(f'{sk}="{sv}"')
+    return " ".join(attrs)
+
+
+def _format_flops_refs_is_meta_content(refs: List[Dict[str, Any]]) -> str:
+    """把 flops_refs 渲染为一条 isMeta user 的 content；分"指针"/"摘录"两段，按需省略空段。"""
+    if not refs:
+        return ""
+    pointers = [r for r in refs if not (isinstance(r.get("content_md"), str) and r["content_md"])]
+    excerpts = [r for r in refs if isinstance(r.get("content_md"), str) and r["content_md"]]
+    lines: List[str] = ["[系统元信息 · 非用户原话] 本轮用户在聊天中插入了以下资源引用。"]
+    if pointers:
+        lines.append("")
+        lines.append("【指向资源（用户希望你按需用工具阅读，未直接附带正文）】")
+        for i, r in enumerate(pointers, 1):
+            kind = str(r.get("kind") or "")
+            title = str(r.get("title") or "")
+            label = _flops_ref_kind_label(kind)
+            source = r.get("source") if isinstance(r.get("source"), dict) else {}
+            hint = _flops_ref_refetch_hint(kind, source)
+            mention = str(r.get("mention_text") or "").strip()
+            mention_part = f"（用户在正文中以 `{mention}` 提及）" if mention else ""
+            tail = f" — 如需阅读用 {hint}" if hint else ""
+            lines.append(f"{i}. {label}「{title}」{mention_part}{tail}")
+    if excerpts:
+        lines.append("")
+        lines.append("【附带片段（用户已截取；如需周边上下文请用对应工具继续读取）】")
+        for r in excerpts:
+            kind = str(r.get("kind") or "")
+            source = r.get("source") if isinstance(r.get("source"), dict) else {}
+            lines.append("")
+            lines.append(f"<flops_ref {_flops_ref_excerpt_attrs(r)} begin>")
+            lines.append(str(r.get("content_md") or ""))
+            lines.append("</flops_ref>")
+            hint = _flops_ref_refetch_hint(kind, source)
+            if hint:
+                lines.append(f"（如需最新版/扩展上下文：{hint}）")
+    return "\n".join(lines).rstrip() + "\n"
+
+
 def _extend_slice_include_following_is_meta_user(messages: List[Any], end_idx: int) -> int:
     """截断历史时保留紧跟在某条 user 之后的 isMeta user（如聊天附件元信息）。"""
     if end_idx < 0 or end_idx >= len(messages):
@@ -5862,10 +6021,11 @@ def _apply_regenerate_user_message_replace(
     messages: List[Dict[str, Any]],
     message: Any,
     flops_attachment_meta: List[Dict[str, Any]],
+    flops_refs_meta: List[Dict[str, Any]],
     *,
     active_device_id: str,
 ) -> None:
-    """重新回答时若请求携带 message：就地替换截断后最后一条非 isMeta user 的正文与 metadata，并重建紧随其后的 isMeta（附件）。"""
+    """重新回答时若请求携带 message：就地替换截断后最后一条非 isMeta user 的正文与 metadata，并重建紧随其后的 isMeta（附件、资源引用）。"""
     last_real: Optional[int] = None
     for i in range(len(messages) - 1, -1, -1):
         m = messages[i]
@@ -5887,6 +6047,10 @@ def _apply_regenerate_user_message_replace(
         _umeta["flops_attachments"] = flops_attachment_meta
     else:
         _umeta.pop("flops_attachments", None)
+    if flops_refs_meta:
+        _umeta["flops_refs"] = flops_refs_meta
+    else:
+        _umeta.pop("flops_refs", None)
     um["content"] = message
     um["metadata"] = _umeta
     if flops_attachment_meta:
@@ -5894,6 +6058,14 @@ def _apply_regenerate_user_message_replace(
             {
                 "role": "user",
                 "content": _format_flops_attachment_is_meta_content(flops_attachment_meta),
+                "isMeta": True,
+            }
+        )
+    if flops_refs_meta:
+        messages.append(
+            {
+                "role": "user",
+                "content": _format_flops_refs_is_meta_content(flops_refs_meta),
                 "isMeta": True,
             }
         )
@@ -9100,7 +9272,7 @@ def _format_message_metadata_for_llm_export(meta: dict) -> str:
     if meta.get("device_id"):
         parts.append(f"device_id={meta['device_id']}")
     for k, v in meta.items():
-        if k in ("timestamp", "device_id", "isMeta", "flops_attachments") or v is None:
+        if k in ("timestamp", "device_id", "isMeta", "flops_attachments", "flops_refs") or v is None:
             continue
         parts.append(f"{k}={v}")
     return "; ".join(parts) if parts else ""
@@ -12618,6 +12790,7 @@ async def chat_stream(
         is_chat_v2 = str(http_request.url.path or "").endswith("/chat_v2")
         raw_client_message = request.get("message")
         flops_attachment_meta = _extract_flops_attachments_from_raw_message(raw_client_message)
+        flops_refs_meta = _extract_flops_refs_from_request_body(request)
         message = _normalize_client_chat_message(raw_client_message)
         regenerate = request.get("regenerate") is True
         continue_agent = request.get("continue_agent") is True
@@ -12636,7 +12809,11 @@ async def chat_stream(
             logger.error(f"[{request_id}] {get_time_offset(request_start_time)} 对话不存在: {conversation_id}")
             raise HTTPException(status_code=404, detail="Conversation not found")
 
-        _msg_nonempty = _client_chat_message_nonempty(message) or bool(flops_attachment_meta)
+        _msg_nonempty = (
+            _client_chat_message_nonempty(message)
+            or bool(flops_attachment_meta)
+            or bool(flops_refs_meta)
+        )
         if is_chat_v2 and (subscribe_only or (not _msg_nonempty and not regenerate and not continue_agent)):
             run = await _chat_v2_get_run(user_id, conversation_id, run_id_from_client)
             if run is None:
@@ -12670,7 +12847,7 @@ async def chat_stream(
             logger.warning(f"[{request_id}] {get_time_offset(request_start_time)} 消息为空，返回400错误")
             raise HTTPException(status_code=400, detail="Message is required")
 
-        if continue_agent and (regenerate or _msg_nonempty or bool(flops_attachment_meta) or subscribe_only):
+        if continue_agent and (regenerate or _msg_nonempty or bool(flops_attachment_meta) or bool(flops_refs_meta) or subscribe_only):
             raise HTTPException(
                 status_code=400,
                 detail="continue_agent cannot combine with message, attachments, subscribe_only, or regenerate",
@@ -12821,6 +12998,7 @@ async def chat_stream(
                     messages,
                     message,
                     flops_attachment_meta,
+                    flops_refs_meta,
                     active_device_id=active_device_id,
                 )
                 _nu = sum(
@@ -12906,6 +13084,8 @@ async def chat_stream(
             }
             if flops_attachment_meta:
                 _umeta["flops_attachments"] = flops_attachment_meta
+            if flops_refs_meta:
+                _umeta["flops_refs"] = flops_refs_meta
             user_message = {
                 "role": "user",
                 "content": message,
@@ -12917,6 +13097,14 @@ async def chat_stream(
                     {
                         "role": "user",
                         "content": _format_flops_attachment_is_meta_content(flops_attachment_meta),
+                        "isMeta": True,
+                    }
+                )
+            if flops_refs_meta:
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": _format_flops_refs_is_meta_content(flops_refs_meta),
                         "isMeta": True,
                     }
                 )
@@ -13021,7 +13209,7 @@ async def chat_stream(
             if meta.get("device_id"):
                 parts.append(f"device_id={meta['device_id']}")
             for k, v in meta.items():
-                if k in ("timestamp", "device_id", "isMeta", "flops_attachments") or v is None:
+                if k in ("timestamp", "device_id", "isMeta", "flops_attachments", "flops_refs") or v is None:
                     continue
                 parts.append(f"{k}={v}")
             return "; ".join(parts) if parts else ""
