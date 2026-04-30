@@ -406,9 +406,10 @@ url_full             → url_full:{url}                                         
 
 ### 桌面端
 
-- **`ChatConversationPanel` 已接入 `flops_refs`（仍为 `<textarea>`）**：附件菜单 → FlowDoc 全文指针引用；Cowriter 文档内选区 →「引用到聊天」→ `flowdoc_selection` 摘录。输入区上方有待发送 **ref chip 行**（可点 × 移除，并同步删掉文内对应 `mention_text`）。发送时请求体经本地 Core `POST /core/chat/stream` 代理，**顶层附带 `flops_refs`**（与 Web 一致）。
-- **未见 `MiniSlateComposer`**：桌面仍为纯文本输入框 + chip 行，文内为 `@…` 字面量（非内联 Slate pill）；历史气泡仍按 `metadata.flops_refs` + `mention_text` 渲染 inline pill。
-- 其他入口（如空布局首页 `index.js` 的 composer、若存在的 AppStreamMirror）**尚未**接入同一套引用发送逻辑。
+- 桌面三个发送入口（**`ChatTab` 欢迎页 / `AppStreamMirror` 镜像 / `ChatConversationPanel` 会话**）已统一接入 `flops_refs`，共用同一个 `<DesktopChatComposerPill>` + `<ComposerRefChipRow>`：附件菜单 → FlowDoc 全文指针；Cowriter 文档内选区 →「引用到聊天」→ `flowdoc_selection` 摘录。输入区上方有待发送 **ref chip 行**（可点 × 移除，并同步删掉文内对应 `mention_text`）。
+  - 欢迎页 + 镜像共享 `index.js` 顶层 `useComposerRefs` 实例（与 `messageInput` 同生命周期，发送后 `clear()`）；每个会话面板有独立 `useComposerRefs` 实例（与本 panel 的 `messageInput` 同生命周期）。
+  - 发送时请求体经本地 Core `POST /core/chat/stream` 代理，**顶层附带 `flops_refs`**（与 Web 一致）。
+- **未引入 `MiniSlateComposer`**：桌面仍为纯文本 textarea + 上方 chip 行，文内为 `@…` 字面量（非内联 Slate pill）；历史气泡按 `metadata.flops_refs` + `mention_text` 渲染 inline pill，与 Web 一致。
 - 历史 user 气泡：`flops-chat-ui/UserMessageContent.jsx` 与 Web 对齐，inline pill 正常。
 
 ---
@@ -439,7 +440,13 @@ url_full             → url_full:{url}                                         
 | `FlopsWeb/src/flops-chat-ui/UserMessageContent.jsx::RefPill` | 历史气泡里只读 inline pill |
 | `FlopsWeb/src/flops-chat-ui/UserMessageContent.jsx::inlineRefPillsInText` | 按 mention_text substring 在 user 正文里替换为 pill |
 | `FlopsWeb/src/components/CowriterDocPane.jsx` | 把 `onPickSelectionAsChatRef` 透传给 `RichEditor` |
-| `FlopsDesktop/src/components/ChatConversationPanel.jsx` | 桌面 textarea composer：`flops_refs` 发送、Cowriter / 附件菜单回调、乐观 `metadata.flops_refs` |
+| `FlopsDesktop/src/components/DesktopChatComposerPill.jsx` | 桌面三站点共用 form + pill：attach 隐藏 input、加号菜单、textarea、send/stop 按钮 |
+| `FlopsDesktop/src/components/ComposerRefChipRow.jsx` | 待发送 `flops_refs` chip 行（× 移除并同步擦掉 mention_text） |
+| `FlopsDesktop/src/utils/useComposerRefs.js` | refs 状态机 hook：`pickFlowDocRef` / `pickSelectionAsChatRef` / `removeRef` / `clear` / `snapshot(currentText)` |
+| `FlopsDesktop/src/index.js`（`composerRefs` 与 `handleSendMessage`） | 欢迎页 + 镜像共享一份 hook；发送时回填 `flops_refs` 到 stream payload 与乐观 `metadata.flops_refs` |
+| `FlopsDesktop/src/components/ChatTab.jsx` 欢迎页段 | 通过 props 把 `composerPendingRefs` / `onPickFlowDocRef` / `onRemoveComposerRef` 挂到 Pill + ChipRow |
+| `FlopsDesktop/src/components/AppStreamMirror.jsx` | 同上的 props 路径，复用 Pill + ChipRow；与欢迎页共享 refs |
+| `FlopsDesktop/src/components/ChatConversationPanel.jsx` | 自带一份 `useComposerRefs` 实例；通过 Pill + ChipRow 渲染；发送时把 `refsSnapshot` 拼进 stream payload |
 | `FlopsDesktop/src/utils/chatRefs.js` | 桌面 mention 截断与行号后缀（与 Web 字段语义对齐） |
 | `FlopsDesktop/python_core/client/remote.py::iter_chat_events` | 向 `chat_v2` 写入 `flops_refs`；regenerate 且带 `message` 时写入 `message` |
 | `FlopsDesktop/python_core/shared/service/runtime_service.py::prepare_chat_stream` | 从 Core payload 取 `flops_refs` 并传入 `iter_chat_events`；允许仅 ref、无正文发送 |
