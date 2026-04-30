@@ -406,9 +406,10 @@ url_full             → url_full:{url}                                         
 
 ### 桌面端
 
-- `FlopsDesktop` 的 ChatTab / ChatConversationPanel / AppStreamMirror 三个 composer 调用点**尚未**迁移到 `MiniSlateComposer`，desktop composer 仍是 `<textarea>`。
-- 历史 user 气泡渲染（`flops-chat-ui/UserMessageContent.jsx`）已通过子模块同步到 desktop，inline pill 在历史里已正常显示。
-- `_extract_flops_refs_from_request_body` 已就位，desktop 一旦发起带 `flops_refs` 的请求即可走通后端流程。
+- **`ChatConversationPanel` 已接入 `flops_refs`（仍为 `<textarea>`）**：附件菜单 → FlowDoc 全文指针引用；Cowriter 文档内选区 →「引用到聊天」→ `flowdoc_selection` 摘录。输入区上方有待发送 **ref chip 行**（可点 × 移除，并同步删掉文内对应 `mention_text`）。发送时请求体经本地 Core `POST /core/chat/stream` 代理，**顶层附带 `flops_refs`**（与 Web 一致）。
+- **未见 `MiniSlateComposer`**：桌面仍为纯文本输入框 + chip 行，文内为 `@…` 字面量（非内联 Slate pill）；历史气泡仍按 `metadata.flops_refs` + `mention_text` 渲染 inline pill。
+- 其他入口（如空布局首页 `index.js` 的 composer、若存在的 AppStreamMirror）**尚未**接入同一套引用发送逻辑。
+- 历史 user 气泡：`flops-chat-ui/UserMessageContent.jsx` 与 Web 对齐，inline pill 正常。
 
 ---
 
@@ -438,6 +439,10 @@ url_full             → url_full:{url}                                         
 | `FlopsWeb/src/flops-chat-ui/UserMessageContent.jsx::RefPill` | 历史气泡里只读 inline pill |
 | `FlopsWeb/src/flops-chat-ui/UserMessageContent.jsx::inlineRefPillsInText` | 按 mention_text substring 在 user 正文里替换为 pill |
 | `FlopsWeb/src/components/CowriterDocPane.jsx` | 把 `onPickSelectionAsChatRef` 透传给 `RichEditor` |
+| `FlopsDesktop/src/components/ChatConversationPanel.jsx` | 桌面 textarea composer：`flops_refs` 发送、Cowriter / 附件菜单回调、乐观 `metadata.flops_refs` |
+| `FlopsDesktop/src/utils/chatRefs.js` | 桌面 mention 截断与行号后缀（与 Web 字段语义对齐） |
+| `FlopsDesktop/python_core/client/remote.py::iter_chat_events` | 向 `chat_v2` 写入 `flops_refs`；regenerate 且带 `message` 时写入 `message` |
+| `FlopsDesktop/python_core/shared/service/runtime_service.py::prepare_chat_stream` | 从 Core payload 取 `flops_refs` 并传入 `iter_chat_events`；允许仅 ref、无正文发送 |
 
 ---
 
