@@ -2,6 +2,8 @@
  * 文档树客户端（与后端 /api/tree 契约一致）
  * Flops Cowriter 经 /api/flowdoc/tx 代理到 FlowDoc；可选 conversation_id 查询供服务端解析会话级 FlowDoc 鉴权。
  */
+import { fetchFlowdocTxItemGetJson } from './txItemSharedFetch.js'
+
 export function getSubtreeFromFlatTree(flatTree, rootId) {
   const byId = new Map(flatTree.map((item) => [item.id, item]))
   const root = byId.get(rootId)
@@ -48,8 +50,14 @@ export function createDocTreeClient({ getAuthHeaders, baseUrl = '/api/tree', get
   }
 
   async function getItem(itemId) {
-    const res = await fetch(`${baseUrl}/item/${itemId}${qs()}`, getFetchOptions())
-    const data = await res.json()
+    const iid = String(itemId ?? '').trim()
+    if (!iid) throw new Error('Failed to get item')
+    const data = await fetchFlowdocTxItemGetJson({
+      baseUrl,
+      itemId: iid,
+      conversationQuery: qs(),
+      getAuthHeaders,
+    })
     if (data.ok) return data.item
     throw new Error(data.error || 'Failed to get item')
   }
