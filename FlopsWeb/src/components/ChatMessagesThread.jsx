@@ -34,7 +34,9 @@ function areChatMessagesThreadPropsEqual(prev, next) {
     prev.onSafetyDecision === next.onSafetyDecision &&
     prev.submittingSafetyReviewId === next.submittingSafetyReviewId &&
     prev.chatMessagesScrollRef === next.chatMessagesScrollRef &&
-    prev.virtualMessageListRef === next.virtualMessageListRef
+    prev.virtualMessageListRef === next.virtualMessageListRef &&
+    prev.onEditComposerBridgeReady === next.onEditComposerBridgeReady &&
+    prev.onEditComposerBridgeClear === next.onEditComposerBridgeClear
   );
 }
 
@@ -69,6 +71,8 @@ function ChatMessagesThreadInner({
   onActivateCowriterFromDoc,
   onSafetyDecision,
   submittingSafetyReviewId,
+  onEditComposerBridgeReady,
+  onEditComposerBridgeClear,
 }) {
   const canContinueAgentTail =
     messages.length > 0 && messages[messages.length - 1]?.role === 'assistant';
@@ -197,6 +201,8 @@ function ChatMessagesThreadInner({
           assistantBubbleName={assistantBubbleName}
           editingUserAfterIndex={editingUserAfterIndex}
           setEditingUserAfterIndex={setEditingUserAfterIndex}
+          onEditComposerBridgeReady={onEditComposerBridgeReady}
+          onEditComposerBridgeClear={onEditComposerBridgeClear}
           mergeStreamIntoLastAssistant={mergeStreamIntoLastAssistant}
           canContinueAgentTail={canContinueAgentTail}
           renderBlock={renderBlock}

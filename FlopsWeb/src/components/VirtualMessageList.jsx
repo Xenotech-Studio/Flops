@@ -76,6 +76,8 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
   assistantBubbleName,
   editingUserAfterIndex,
   setEditingUserAfterIndex,
+  onEditComposerBridgeReady,
+  onEditComposerBridgeClear,
   mergeStreamIntoLastAssistant,
   canContinueAgentTail,
   renderBlock,
@@ -226,6 +228,8 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
         editingActive={editingUserAfterIndex === afterUserIndex}
         onRequestEdit={() => setEditingUserAfterIndex(afterUserIndex)}
         onDismissEdit={() => setEditingUserAfterIndex(null)}
+        onEditComposerBridgeReady={onEditComposerBridgeReady}
+        onEditComposerBridgeClear={onEditComposerBridgeClear}
       />
     );
   }

@@ -355,6 +355,14 @@ export default function Chat({ routeConversationId }) {
    * 发送时按 composerSnapshot.refKeys 的顺序去 Map 取整条记录组装 flops_refs。
    */
   const refDataByKeyRef = useRef(new Map());
+  /** 编辑历史用户消息时，Cowriter/附件菜单插入的引用目标改为该条消息内的 composer */
+  const editComposerBridgeRef = useRef(null);
+  const onEditComposerBridgeReady = useCallback((bridge) => {
+    editComposerBridgeRef.current = bridge;
+  }, []);
+  const onEditComposerBridgeClear = useCallback(() => {
+    editComposerBridgeRef.current = null;
+  }, []);
 
   const [loading, setLoading] = useState(false);
   /** 切换侧边栏会话时拉取 GET /conversations/:id 的过渡态，避免先高亮侧栏仍显示上一会话内容 */
@@ -1301,7 +1309,7 @@ export default function Chat({ routeConversationId }) {
     if (!id) return;
     const name = String(label || '').trim() || id;
     /* 全文引用：只截短标题，没有行号后缀 */
-    insertRefIntoComposer({
+    const refPayload = {
       key: `flowdoc_full:${id}`,
       kind: 'flowdoc_full',
       title: name,
@@ -1309,7 +1317,14 @@ export default function Chat({ routeConversationId }) {
       char_count: 0,
       source: { doc_id: id },
       mention_text: `@${truncateMentionTitle(name)}`,
-    });
+    };
+    const bridge = editComposerBridgeRef.current;
+    if (bridge) {
+      bridge.insertRef(refPayload);
+      requestAnimationFrame(() => bridge.focus());
+      return;
+    }
+    insertRefIntoComposer(refPayload);
     requestAnimationFrame(() => composerRef.current?.focus());
   }, [insertRefIntoComposer]);
 
@@ -1338,7 +1353,7 @@ export default function Chat({ routeConversationId }) {
       const head = md.slice(0, 24).replace(/\s+/g, ' ');
       const lineKey = lineSuffix ? lineSuffix.slice(1, -1) : 'noLine';
       const key = `flowdoc_selection:${id}:${lineKey}:${md.length}:${head}`;
-      insertRefIntoComposer({
+      const refPayload = {
         key,
         kind: 'flowdoc_selection',
         title: titleStr,
@@ -1350,7 +1365,14 @@ export default function Chat({ routeConversationId }) {
           ...(Number.isInteger(lineEnd) && lineEnd > 0 ? { line_end: lineEnd } : {}),
         },
         mention_text: mention,
-      });
+      };
+      const bridge = editComposerBridgeRef.current;
+      if (bridge) {
+        bridge.insertRef(refPayload);
+        requestAnimationFrame(() => bridge.focus());
+        return;
+      }
+      insertRefIntoComposer(refPayload);
       requestAnimationFrame(() => composerRef.current?.focus());
     },
     [insertRefIntoComposer],
@@ -3012,10 +3034,20 @@ export default function Chat({ routeConversationId }) {
     [slashMenuOpen, loadSlashSkills],
   );
 
-  /** 重新回答：从第 afterUserIndex 条 user 消息之后重新生成 assistant 回复；editedMessage 若传入则先替换该条 user 正文再生成 */
-  const handleRegenerate = async (afterUserIndex, editedMessage) => {
+  /** 重新回答：从第 afterUserIndex 条 user 消息之后重新生成 assistant 回复；editedPayload 若传入则先替换该条 user 再生成（可为 string 或 { message, flops_refs }） */
+  const handleRegenerate = async (afterUserIndex, editedPayload) => {
     const cid = conversationId;
     if (!cid) return;
+    let editedMessage = undefined;
+    let editedFlopsRefs = undefined;
+    if (editedPayload !== undefined) {
+      if (typeof editedPayload === 'string') {
+        editedMessage = editedPayload;
+      } else if (editedPayload && typeof editedPayload === 'object') {
+        editedMessage = editedPayload.message;
+        editedFlopsRefs = editedPayload.flops_refs;
+      }
+    }
     if (editedMessage === undefined && (loading || streaming)) return;
 
     let userCount = 0;
@@ -3038,9 +3070,16 @@ export default function Chat({ routeConversationId }) {
     setMessages((prev) => {
       const sliced = prev.slice(0, truncateIdx + 1);
       if (editedMessage === undefined) return sliced;
-      return sliced.map((m, i) =>
-        i === truncateIdx && m.role === 'user' ? { ...m, content: editedMessage } : m,
-      );
+      return sliced.map((m, i) => {
+        if (i !== truncateIdx || m.role !== 'user') return m;
+        const nextMeta = { ...(m.metadata || {}) };
+        if (Array.isArray(editedFlopsRefs) && editedFlopsRefs.length > 0) {
+          nextMeta.flops_refs = editedFlopsRefs;
+        } else {
+          delete nextMeta.flops_refs;
+        }
+        return { ...m, content: editedMessage, metadata: nextMeta };
+      });
     });
     setLoading(true);
     setStreaming(true);
@@ -3368,6 +3407,9 @@ export default function Chat({ routeConversationId }) {
               regenerate: true,
               after_user_index: afterUserIndex,
               ...(editedMessage !== undefined ? { message: editedMessage } : {}),
+              ...(Array.isArray(editedFlopsRefs) && editedFlopsRefs.length > 0
+                ? { flops_refs: editedFlopsRefs }
+                : {}),
             };
         const response = await fetch(`${API_BASE}/conversations/${streamConvId}/chat_v2`, {
           method: 'POST',
@@ -3756,6 +3798,8 @@ export default function Chat({ routeConversationId }) {
                     onActivateCowriterFromDoc={onActivateCowriterFromDoc}
                     onSafetyDecision={handleSafetyDecision}
                     submittingSafetyReviewId={submittingSafetyReviewId}
+                    onEditComposerBridgeReady={onEditComposerBridgeReady}
+                    onEditComposerBridgeClear={onEditComposerBridgeClear}
                   />
                 </div>
               </div>
