@@ -9,6 +9,13 @@ import './ConversationList.css';
 
 const API_BASE = '/api';
 
+/** 在新标签页打开对话（当前页不跳转）；路径与路由 /c/:id 一致 */
+function openConversationInNewBrowserTab(conversationId) {
+  const id = encodeURIComponent(String(conversationId ?? '').trim());
+  if (!id) return;
+  window.open(`/c/${id}`, '_blank', 'noopener,noreferrer');
+}
+
 /** 虚拟行粗略高度（含条目 margin），真实高度由 measureElement 修正 */
 const CONVERSATION_ROW_ESTIMATE_PX = 58;
 
@@ -251,7 +258,12 @@ export default function ConversationList({ onNewChat, onOpenConversationInfo, ex
     }
   };
 
-  const handleConversationClick = (id) => {
+  const handleConversationClick = (e, id) => {
+    if (e.metaKey || e.ctrlKey) {
+      e.preventDefault();
+      openConversationInNewBrowserTab(id);
+      return;
+    }
     navigate(`/c/${id}`);
   };
 
@@ -394,7 +406,9 @@ export default function ConversationList({ onNewChat, onOpenConversationInfo, ex
         unarchiveIn ? ' conversation-item--unarchive-in' : ''
       }`}
       aria-busy={archivingOut ? true : undefined}
-      onClick={() => !archivingOut && handleConversationClick(conv.id)}
+      onClick={(ev) =>
+        !archivingOut && !unarchiveIn && handleConversationClick(ev, conv.id)
+      }
       onAnimationEnd={(ev) => {
         if (archivingOut) handleArchiveOutAnimationEnd(ev, conv.id);
         else if (unarchiveIn) handleUnarchiveInAnimationEnd(ev, conv.id);
@@ -411,6 +425,11 @@ export default function ConversationList({ onNewChat, onOpenConversationInfo, ex
           onClick={
             onOpenConversationInfo && !archivingOut && !unarchiveIn
               ? (e) => {
+                  if (e.metaKey || e.ctrlKey) {
+                    e.preventDefault();
+                    openConversationInNewBrowserTab(conv.id);
+                    return;
+                  }
                   e.stopPropagation();
                   onOpenConversationInfo(conv);
                 }
