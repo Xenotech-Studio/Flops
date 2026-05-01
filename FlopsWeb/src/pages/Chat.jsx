@@ -851,10 +851,12 @@ export default function Chat({ routeConversationId }) {
 
   const applyCowriterLayoutFromServerPayload = useCallback((payload, opts = {}) => {
     const hydrate = Boolean(opts.hydrate);
+    const hydrateDone = () => (hydrate ? Promise.resolve() : undefined);
+
     const seq = Math.floor(Number(payload?.seq));
-    if (!hydrate && (!Number.isFinite(seq) || seq <= cowriterLayoutSeqRef.current)) return;
+    if (!hydrate && (!Number.isFinite(seq) || seq <= cowriterLayoutSeqRef.current)) return hydrateDone();
     const layout = payload?.layout;
-    if (!layout || typeof layout !== 'object') return;
+    if (!layout || typeof layout !== 'object') return hydrateDone();
     const mode = String(layout.layout_mode || '').trim();
     if (mode === 'default') {
       cowriterLayoutApplyGenRef.current += 1;
@@ -864,11 +866,11 @@ export default function Chat({ routeConversationId }) {
       setCowriterActiveDocId(null);
       setCowriterFocusAnchor(null);
       setCowriterPendingSubdocTab(null);
-      return;
+      return hydrateDone();
     }
 
     const myGen = ++cowriterLayoutApplyGenRef.current;
-    void (async () => {
+    const run = async () => {
       const rawIds = Array.isArray(layout.doc_ids) ? layout.doc_ids : [];
       const activeRaw = String(layout.active_doc_id || '').trim();
       const cid = String(conversationIdRef.current || '').trim();
@@ -908,7 +910,11 @@ export default function Chat({ routeConversationId }) {
       } else {
         setCowriterFocusAnchor(null);
       }
-    })();
+    };
+
+    if (hydrate) return run();
+    void run();
+    return undefined;
   }, []);
 
   const pushCowriterLayoutToServer = useCallback(
@@ -953,6 +959,12 @@ export default function Chat({ routeConversationId }) {
     deleteDocCowriterSettledRef.current = new Set();
     setCowriterDraftMarkdownByDocId({});
     setCowriterDraftTabTitleByDocId({});
+    const norm = normalizeCowriterLayoutFromSaved(readChatLayoutMap()[cid]);
+    if (norm) {
+      setChatLayoutMode('cowriter');
+      setCowriterOpenDocIds(norm.ids);
+      setCowriterActiveDocId(norm.active);
+    }
   }, [conversationId]);
 
   useEffect(() => {
@@ -1409,10 +1421,14 @@ export default function Chat({ routeConversationId }) {
         if (updatedConv.cowriter_layout != null && typeof updatedConv.cowriter_layout === 'object') {
           const sq = Math.floor(Number(updatedConv.cowriter_layout_seq ?? 0));
           cowriterLayoutSeqRef.current = Number.isFinite(sq) ? sq : 0;
-          applyCowriterLayoutFromServerPayload(
-            { seq: cowriterLayoutSeqRef.current, layout: updatedConv.cowriter_layout },
-            { hydrate: true },
-          );
+          try {
+            await applyCowriterLayoutFromServerPayload(
+              { seq: cowriterLayoutSeqRef.current, layout: updatedConv.cowriter_layout },
+              { hydrate: true },
+            );
+          } catch {
+            /* ignore */
+          }
         }
       } catch {
         /* refetch 失败不阻断流式 */
@@ -1465,10 +1481,14 @@ export default function Chat({ routeConversationId }) {
         if (data.cowriter_layout != null && typeof data.cowriter_layout === 'object') {
           const sq = Math.floor(Number(data.cowriter_layout_seq ?? 0));
           cowriterLayoutSeqRef.current = Number.isFinite(sq) ? sq : 0;
-          applyCowriterLayoutFromServerPayload(
-            { seq: cowriterLayoutSeqRef.current, layout: data.cowriter_layout },
-            { hydrate: true },
-          );
+          try {
+            await applyCowriterLayoutFromServerPayload(
+              { seq: cowriterLayoutSeqRef.current, layout: data.cowriter_layout },
+              { hydrate: true },
+            );
+          } catch (e) {
+            console.warn('[cowriter_layout hydrate]', e);
+          }
         } else {
           const saved = readChatLayoutMap()[rid];
           const norm = normalizeCowriterLayoutFromSaved(saved);
