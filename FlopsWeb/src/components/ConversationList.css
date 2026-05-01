@@ -103,10 +103,84 @@
 .conversation-list-virtual-row {
   box-sizing: border-box;
   padding-bottom: 2px;
+  /* 条数变化时虚拟行 translateY 平滑补位；滚动中由 .conversation-list-content--scroll-driving 禁用，避免拖拽滞后 */
+  --conv-list-row-y-duration: 0.32s;
+  transition: transform var(--conv-list-row-y-duration) cubic-bezier(0.33, 1, 0.68, 1);
+}
+
+.conversation-list-content--scroll-driving .conversation-list-virtual-row {
+  transition: none;
+}
+
+/* 归档淡出：裁切内容，避免缩进动画时文本溢出 */
+.conversation-list-virtual-row.conversation-list-virtual-row--archiving-out {
+  overflow: hidden;
+  pointer-events: none;
 }
 
 .conversation-list-virtual-row .conversation-item {
   margin-bottom: 0;
+}
+
+/*
+ * 归档：先淡出并略向左收起，动画结束后再从列表移除（见 ConversationList.jsx）。
+ * 时长与贝塞尔与 ARCHIVE_OUT_ANIMATION_NAME 需与 JS 中判定一致。
+ */
+.conversation-item.conversation-item--archiving-out {
+  pointer-events: none;
+  animation: conversation-item-archive-out 0.36s cubic-bezier(0.33, 1, 0.68, 1) forwards;
+}
+
+@keyframes conversation-item-archive-out {
+  0% {
+    opacity: 1;
+    transform: translateX(0);
+  }
+  100% {
+    opacity: 0;
+    transform: translateX(-11px);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .conversation-item.conversation-item--archiving-out {
+    animation: none;
+    opacity: 0;
+  }
+}
+
+/* 取消归档回到主列表：与 archive-out 对称的淡入 + 自左滑入 */
+.conversation-list-virtual-row.conversation-list-virtual-row--unarchive-in {
+  overflow: hidden;
+}
+
+.conversation-item.conversation-item--unarchive-in {
+  pointer-events: none;
+  animation: conversation-item-unarchive-in 0.36s cubic-bezier(0.33, 1, 0.68, 1) both;
+}
+
+@keyframes conversation-item-unarchive-in {
+  0% {
+    opacity: 0;
+    transform: translateX(-11px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .conversation-item.conversation-item--unarchive-in {
+    animation: none;
+    opacity: 1;
+    transform: none;
+    pointer-events: auto;
+  }
+
+  .conversation-list-virtual-row {
+    transition: none;
+  }
 }
 
 .conversation-list-content {
