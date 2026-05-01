@@ -406,11 +406,11 @@ url_full             → url_full:{url}                                         
 
 ### 桌面端
 
-- 桌面端**唯一发送入口**是 `ChatConversationPanel`（B1 重构后欢迎页 = `panelId=""` 的同一组件实例，不再有 `AppStreamMirror` 镜像，也不在 `index.js` 顶层做发送 / 流式 / 消息状态）。`flops_refs` 共用 `<DesktopChatComposerPill>` + `<ComposerRefChipRow>`：附件菜单 → FlowDoc 全文指针；Cowriter 文档内选区 →「引用到聊天」→ `flowdoc_selection` 摘录。输入区上方有待发送 **ref chip 行**（可点 × 移除，并同步删掉文内对应 `mention_text`）。
-  - 每个 `ChatConversationPanel` 实例自带一份 `useComposerRefs`（与本 panel 的 `messageInput` 同生命周期，发送后 `clear()`）。欢迎页面板 `panelId=""`，发送首条消息后 server SSE 第一帧塞 `conversation_id`，由 panel 内 `assignedCidRef` 接管并通过 `onConversationCreated` 上拋；`index.js` 把它登记成 `welcomeAdoptedCid`，`ChatTab` 的 panel map 跳过该 cid，欢迎槽位继续渲染（直到 tab 被关闭才换 key 重挂载）。
+- 桌面端**唯一发送入口**是 `ChatConversationPanel`（B1 重构后欢迎页 = `panelId=""` 的同一组件实例，不再有 `AppStreamMirror` 镜像，也不在 `index.js` 顶层做发送 / 流式 / 消息状态）。`flops_refs` 与 Web 一致：**`MiniSlateComposer` 内联 ref-pill / skill-pill**，附件菜单 → FlowDoc 全文指针；Cowriter 选区 → `flowdoc_selection` 摘录。父级 `refDataByKeyRef`（`Map`）按编辑器 `getRefKeys()` 顺序在发送时组装 POST 顶层 `flops_refs`。
+  - 每个 `ChatConversationPanel` 实例自带 `composerRef` + `refDataByKeyRef`（发送后 `composerRef.clear()` 并换空 `Map`）。欢迎页面板 `panelId=""`，发送首条消息后 server SSE 第一帧塞 `conversation_id`，由 panel 内 `assignedCidRef` 接管并通过 `onConversationCreated` 上拋；`index.js` 把它登记成 `welcomeAdoptedCid`，`ChatTab` 的 panel map 跳过该 cid，欢迎槽位继续渲染（直到 tab 被关闭才换 key 重挂载）。
   - 发送时请求体经本地 Core `POST /core/chat/stream` 代理，**顶层附带 `flops_refs`**（与 Web 一致）。欢迎页发送时同时附带 `bound_agent_id`、不带 `conversation_id`；之后转入正常会话路径。
-- **历史 / 对话信息浮层是 overlay**（`.chat-tab-overlay`），覆盖 `chat-tab-layout` 之上。下方 `ChatConversationPanel` 实例不会被卸载，欢迎页在浮层关闭后**草稿与 ref chip 行都会保留**（B1 修复了原"开关历史下拉就丢草稿"的回归）。
-- **未引入 `MiniSlateComposer`**：桌面仍为纯文本 textarea + 上方 chip 行，文内为 `@…` 字面量（非内联 Slate pill）；历史气泡按 `metadata.flops_refs` + `mention_text` 渲染 inline pill，与 Web 一致。
+- **历史 / 对话信息浮层是 overlay**（`.chat-tab-overlay`），覆盖 `chat-tab-layout` 之上。下方 `ChatConversationPanel` 实例不会被卸载，欢迎页在浮层关闭后**草稿与内联 ref 都会保留**（B1 修复了原"开关历史下拉就丢草稿"的回归）。
+- 桌面已引入与 Web 同源的 `FlopsDesktop/src/components/MiniSlateComposer.jsx`；历史气泡仍按 `metadata.flops_refs` + `mention_text` 渲染 inline pill。**Web 的 `/` 技能 slash 菜单**尚未搬到桌面（若在编辑器中手打 `/slug` 仍会进正文；需要与 Web 完全一致的快捷菜单可后续接入 `insertSkillPillFromSlash`）。
 - 历史 user 气泡：`flops-chat-ui/UserMessageContent.jsx` 与 Web 对齐，inline pill 正常。
 
 ---
@@ -441,11 +441,12 @@ url_full             → url_full:{url}                                         
 | `FlopsWeb/src/flops-chat-ui/UserMessageContent.jsx::RefPill` | 历史气泡里只读 inline pill |
 | `FlopsWeb/src/flops-chat-ui/UserMessageContent.jsx::inlineRefPillsInText` | 按 mention_text substring 在 user 正文里替换为 pill |
 | `FlopsWeb/src/components/CowriterDocPane.jsx` | 把 `onPickSelectionAsChatRef` 透传给 `RichEditor` |
-| `FlopsDesktop/src/components/DesktopChatComposerPill.jsx` | 桌面唯一发送 form + pill：attach 隐藏 input、加号菜单、textarea、send/stop 按钮（B1 后只有 `ChatConversationPanel` 这一个消费者，欢迎/会话同此组件） |
-| `FlopsDesktop/src/components/ComposerRefChipRow.jsx` | 待发送 `flops_refs` chip 行（× 移除并同步擦掉 mention_text） |
-| `FlopsDesktop/src/utils/useComposerRefs.js` | refs 状态机 hook：`pickFlowDocRef` / `pickSelectionAsChatRef` / `removeRef` / `clear` / `snapshot(currentText)`；每个 `ChatConversationPanel` 实例自带一份 |
-| `FlopsDesktop/src/components/ChatTab.jsx` | 渲染欢迎槽位 `<ChatConversationPanel panelId={welcomeAdoptedCid \|\| ""} isWelcomeChrome />` + 普通 conversation 列表；历史/对话信息以 `.chat-tab-overlay` 叠在 layout 之上，下方 panel 不卸载（欢迎页草稿与 ref chip 不丢） |
-| `FlopsDesktop/src/components/ChatConversationPanel.jsx` | 桌面唯一发送/流式入口：`isWelcomeChrome` 时渲染欢迎装饰；`panelId=""` 时跳过 boot/getConversation；`assignedCidRef` 接管首条 send 后 server 回的 cid 并通过 `onConversationCreated` 上拋；自带 `useComposerRefs`；unmount 时 abort 进行中的 stream |
+| `FlopsDesktop/src/components/MiniSlateComposer.jsx` | 与 Web 同源的 Slate composer；内联 ref-pill / skill-pill |
+| `FlopsDesktop/src/components/DesktopChatComposerPill.jsx` | 桌面唯一发送 form + pill：attach、加号菜单、`MiniSlateComposer`、send/stop（B1 后只有 `ChatConversationPanel` 消费） |
+| `FlopsDesktop/src/components/ComposerRefChipRow.jsx` | 遗留：此前 textarea + 上方 chip 行使用；Slate 内联 pill 后面板不再渲染 |
+| `FlopsDesktop/src/utils/useComposerRefs.js` | 遗留：textarea + chip 行时代的 refs 状态机；`ChatConversationPanel` 已改为 `refDataByKeyRef` + `insertRefIntoComposer` |
+| `FlopsDesktop/src/components/ChatTab.jsx` | 渲染欢迎槽位 `<ChatConversationPanel panelId={welcomeAdoptedCid \|\| ""} isWelcomeChrome />` + 普通 conversation 列表；历史/对话信息以 `.chat-tab-overlay` 叠在 layout 之上，下方 panel 不卸载（欢迎页草稿不丢） |
+| `FlopsDesktop/src/components/ChatConversationPanel.jsx` | 桌面唯一发送/流式入口：`insertRefIntoComposer` / `getText`+`getRefKeys` 发送；`panelId=""` 时跳过 boot；`assignedCidRef` + `onConversationCreated`；unmount 时 abort stream |
 | `FlopsDesktop/src/index.js`（`welcomeAdoptedCid` / `welcomeSlotInstance` / `handleWelcomeConversationCreated`） | 接住欢迎面板 mint 出来的新 cid，登记到 conversationList（让 `ChatTab` 在 panel map 里跳过、由欢迎槽位继续渲染）；用户关闭该 cid 时 bump `welcomeSlotInstance` 让欢迎槽位换 key 重挂载（清干净 React state）。已无顶层 `handleSendMessage` / `handleRegenerate` / streaming 状态 |
 | `FlopsDesktop/src/utils/chatRefs.js` | 桌面 mention 截断与行号后缀（与 Web 字段语义对齐） |
 | `FlopsDesktop/python_core/client/remote.py::iter_chat_events` | 向 `chat_v2` 写入 `flops_refs`；regenerate 且带 `message` 时写入 `message` |
