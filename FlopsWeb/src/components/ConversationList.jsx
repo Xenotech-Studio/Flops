@@ -15,6 +15,13 @@ const CONVERSATION_ROW_ESTIMATE_PX = 58;
 /** 侧栏操作图标：悬停一段时间后出现非原生 tooltip，避免误触 */
 const CONVERSATION_ACTION_TOOLTIP_DELAY_MS = 450;
 
+/** 与 ConversationList.css 中 @keyframes 名称一致 */
+const ARCHIVE_OUT_ANIMATION_NAME = 'conversation-item-archive-out';
+const UNARCHIVE_IN_ANIMATION_NAME = 'conversation-item-unarchive-in';
+
+/** 滚动停止多久后允许虚拟行的 translateY 过渡（与 CSS --conv-list-row-y-duration 同量级） */
+const LIST_SCROLL_LAYOUT_TRANSITION_IDLE_MS = 140;
+
 export default function ConversationList({ onNewChat, onOpenConversationInfo, expandArchivedSignal }) {
   const navigate = useNavigate();
   const { conversationId } = useParams();
@@ -30,6 +37,33 @@ export default function ConversationList({ onNewChat, onOpenConversationInfo, ex
   const [chatV2UnreadByConv, setChatV2UnreadByConv] = useState({});
   const [loading, setLoading] = useState(true);
   const scrollParentRef = useRef(null);
+  /** 正在播放「收进归档」动画的对话 id；真正写入 archivedIds 在动画结束后 */
+  const [archivingOutId, setArchivingOutId] = useState(null);
+  const archivingOutIdRef = useRef(null);
+  /** 刚从归档恢复到主列表、待播放入场动画的对话 id（仅主列表渲染时生效） */
+  const [unarchiveInIds, setUnarchiveInIds] = useState(() => new Set());
+  const listScrollLayoutIdleTimerRef = useRef(null);
+
+  const handleConversationListScroll = useCallback(() => {
+    const el = scrollParentRef.current;
+    if (!el) return;
+    el.classList.add('conversation-list-content--scroll-driving');
+    if (listScrollLayoutIdleTimerRef.current != null) {
+      clearTimeout(listScrollLayoutIdleTimerRef.current);
+    }
+    listScrollLayoutIdleTimerRef.current = window.setTimeout(() => {
+      listScrollLayoutIdleTimerRef.current = null;
+      el.classList.remove('conversation-list-content--scroll-driving');
+    }, LIST_SCROLL_LAYOUT_TRANSITION_IDLE_MS);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (listScrollLayoutIdleTimerRef.current != null) {
+        clearTimeout(listScrollLayoutIdleTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!token) return;
@@ -121,6 +155,16 @@ export default function ConversationList({ onNewChat, onOpenConversationInfo, ex
     setArchivedIds(nextSet);
   }, []);
 
+  const commitArchiveId = useCallback((sid) => {
+    setArchivedIds((prev) => {
+      if (prev.has(sid)) return prev;
+      const next = new Set(prev);
+      next.add(sid);
+      setArchivedConversationIds(next);
+      return next;
+    });
+  }, []);
+
   const activeConversations = useMemo(
     () => conversations.filter((c) => !archivedIds.has(String(c.id))),
     [conversations, archivedIds]
@@ -158,6 +202,16 @@ export default function ConversationList({ onNewChat, onOpenConversationInfo, ex
     if (expandArchivedSignal == null || expandArchivedSignal === 0) return;
     setListView('archived');
   }, [expandArchivedSignal]);
+
+  useEffect(() => {
+    return () => {
+      const id = archivingOutIdRef.current;
+      if (!id) return;
+      const next = new Set(getArchivedConversationIds());
+      next.add(id);
+      setArchivedConversationIds(next);
+    };
+  }, []);
 
   const loadConversations = async (opts = {}) => {
     const silent = Boolean(opts.silent);
@@ -217,6 +271,13 @@ export default function ConversationList({ onNewChat, onOpenConversationInfo, ex
           next.delete(String(id));
           return next;
         })());
+        setUnarchiveInIds((prev) => {
+          const sid = String(id);
+          if (!prev.has(sid)) return prev;
+          const n = new Set(prev);
+          n.delete(sid);
+          return n;
+        });
         setChatV2RunningByConv((prev) => {
           const next = { ...prev };
           delete next[id];
@@ -240,13 +301,55 @@ export default function ConversationList({ onNewChat, onOpenConversationInfo, ex
     (e, id) => {
       e.stopPropagation();
       const sid = String(id);
-      persistArchived(new Set([...archivedIds, sid]));
-      setListView('archived');
+      if (archivingOutIdRef.current === sid) return;
+
+      const activeBefore = conversations.filter((c) => !archivedIds.has(String(c.id)));
+      const idx = activeBefore.findIndex((c) => String(c.id) === sid);
+      let neighborId = null;
+      if (idx >= 0) {
+        if (idx < activeBefore.length - 1) neighborId = activeBefore[idx + 1].id;
+        else if (idx > 0) neighborId = activeBefore[idx - 1].id;
+      }
+
+      const preferInstant =
+        typeof window !== 'undefined' &&
+        Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches);
+
+      if (preferInstant) {
+        persistArchived(new Set([...archivedIds, sid]));
+        if (conversationId === sid) {
+          if (neighborId != null) navigate(`/c/${neighborId}`);
+          else navigate('/');
+        }
+        return;
+      }
+
+      const prevAnim = archivingOutIdRef.current;
+      if (prevAnim && prevAnim !== sid) {
+        commitArchiveId(prevAnim);
+      }
+      archivingOutIdRef.current = sid;
+      setArchivingOutId(sid);
+
       if (conversationId === sid) {
-        navigate('/');
+        if (neighborId != null) navigate(`/c/${neighborId}`);
+        else navigate('/');
       }
     },
-    [archivedIds, conversationId, navigate, persistArchived]
+    [archivedIds, commitArchiveId, conversationId, conversations, navigate, persistArchived]
+  );
+
+  const handleArchiveOutAnimationEnd = useCallback(
+    (e, convId) => {
+      if (e.target !== e.currentTarget) return;
+      if (e.animationName !== ARCHIVE_OUT_ANIMATION_NAME) return;
+      const sid = String(convId);
+      if (archivingOutIdRef.current !== sid) return;
+      archivingOutIdRef.current = null;
+      setArchivingOutId(null);
+      commitArchiveId(sid);
+    },
+    [commitArchiveId]
   );
 
   const handleUnarchiveConversation = useCallback(
@@ -256,25 +359,57 @@ export default function ConversationList({ onNewChat, onOpenConversationInfo, ex
       const next = new Set(archivedIds);
       next.delete(sid);
       persistArchived(next);
+
+      const preferInstant =
+        typeof window !== 'undefined' &&
+        Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches);
+      if (!preferInstant) {
+        setUnarchiveInIds((prev) => {
+          const n = new Set(prev);
+          n.add(sid);
+          return n;
+        });
+      }
     },
     [archivedIds, persistArchived]
   );
 
-  const renderConversationRow = (conv, { archived } = {}) => (
+  const handleUnarchiveInAnimationEnd = useCallback((e, convId) => {
+    if (e.target !== e.currentTarget) return;
+    if (e.animationName !== UNARCHIVE_IN_ANIMATION_NAME) return;
+    const sid = String(convId);
+    setUnarchiveInIds((prev) => {
+      if (!prev.has(sid)) return prev;
+      const n = new Set(prev);
+      n.delete(sid);
+      return n;
+    });
+  }, []);
+
+  const renderConversationRow = (conv, { archived, archivingOut, unarchiveIn } = {}) => (
     <div
       className={`conversation-item ${conversationId === conv.id ? 'active' : ''}${
         archived ? ' conversation-item--archived' : ''
+      }${archivingOut ? ' conversation-item--archiving-out' : ''}${
+        unarchiveIn ? ' conversation-item--unarchive-in' : ''
       }`}
-      onClick={() => handleConversationClick(conv.id)}
+      aria-busy={archivingOut ? true : undefined}
+      onClick={() => !archivingOut && handleConversationClick(conv.id)}
+      onAnimationEnd={(ev) => {
+        if (archivingOut) handleArchiveOutAnimationEnd(ev, conv.id);
+        else if (unarchiveIn) handleUnarchiveInAnimationEnd(ev, conv.id);
+      }}
     >
       <div className="conversation-item-title-row">
         <div
-          className={`conversation-title${onOpenConversationInfo ? ' conversation-title--action' : ''}`}
-          role={onOpenConversationInfo ? 'button' : undefined}
-          tabIndex={onOpenConversationInfo ? 0 : undefined}
+          className={`conversation-title${
+            onOpenConversationInfo && !archivingOut && !unarchiveIn ? ' conversation-title--action' : ''
+          }`}
+          role={onOpenConversationInfo && !archivingOut && !unarchiveIn ? 'button' : undefined}
+          tabIndex={onOpenConversationInfo && !archivingOut && !unarchiveIn ? 0 : undefined}
           title={onOpenConversationInfo ? '对话信息与记忆' : undefined}
           onClick={
-            onOpenConversationInfo
+            onOpenConversationInfo && !archivingOut && !unarchiveIn
               ? (e) => {
                   e.stopPropagation();
                   onOpenConversationInfo(conv);
@@ -282,7 +417,7 @@ export default function ConversationList({ onNewChat, onOpenConversationInfo, ex
               : undefined
           }
           onKeyDown={
-            onOpenConversationInfo
+            onOpenConversationInfo && !archivingOut && !unarchiveIn
               ? (e) => {
                   if (e.key === 'Enter' || e.key === ' ') {
                     e.preventDefault();
@@ -404,10 +539,14 @@ export default function ConversationList({ onNewChat, onOpenConversationInfo, ex
           const conv = listRows[vi.index];
           if (!conv) return null;
           const archived = listView === 'archived';
+          const archivingOut = !archived && String(conv.id) === archivingOutId;
+          const unarchiveIn = !archived && unarchiveInIds.has(String(conv.id));
           return (
             <div
               key={String(vi.key)}
-              className="conversation-list-virtual-row"
+              className={`conversation-list-virtual-row${
+                archivingOut ? ' conversation-list-virtual-row--archiving-out' : ''
+              }${unarchiveIn ? ' conversation-list-virtual-row--unarchive-in' : ''}`}
               data-index={vi.index}
               ref={v.measureElement}
               style={{
@@ -418,7 +557,7 @@ export default function ConversationList({ onNewChat, onOpenConversationInfo, ex
                 transform: `translateY(${vi.start}px)`,
               }}
             >
-              {renderConversationRow(conv, { archived })}
+              {renderConversationRow(conv, { archived, archivingOut, unarchiveIn })}
             </div>
           );
         })}
@@ -433,7 +572,11 @@ export default function ConversationList({ onNewChat, onOpenConversationInfo, ex
           + 新对话
         </button>
       </div>
-      <div ref={scrollParentRef} className="conversation-list-content">
+      <div
+        ref={scrollParentRef}
+        className="conversation-list-content"
+        onScroll={handleConversationListScroll}
+      >
         {listView === 'archived' ? (
           <div className="conversation-list-archived-bar" role="toolbar" aria-label="已归档">
             <div className="conversation-list-archived-bar-main">
