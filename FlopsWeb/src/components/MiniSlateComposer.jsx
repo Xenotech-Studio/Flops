@@ -394,6 +394,16 @@ function renderLeaf({ attributes, children }) {
   return <span {...attributes}>{children}</span>;
 }
 
+/** 中文等 IME 组合输入中：勿把 Enter 当成发送 / 勿强插换行（候选栏回车选字依赖默认行为） */
+function isEventDuringImeComposition(reactKeyboardEvent, imeComposingRef) {
+  const ne = reactKeyboardEvent.nativeEvent;
+  if (imeComposingRef?.current) return true;
+  if (typeof ne.isComposing === 'boolean' && ne.isComposing) return true;
+  if (ne.keyCode === 229) return true;
+  if (reactKeyboardEvent.key === 'Process') return true;
+  return false;
+}
+
 const MiniSlateComposer = forwardRef(function MiniSlateComposer(
   {
     disabled = false,
@@ -406,6 +416,7 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
 ) {
   const editor = useMemo(() => withInlinesAndVoids(withReact(withHistory(createEditor()))), []);
   const editableContainerRef = useRef(null);
+  const imeComposingRef = useRef(false);
   // Slate 0.115：Slate 组件的 value 仅作为 initial value；后续状态由 editor 内部维护。
   const [initialValue] = useState(() => EMPTY_VALUE);
 
@@ -494,11 +505,13 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
       }
 
       if (e.key === 'Enter' && !e.shiftKey) {
+        if (isEventDuringImeComposition(e, imeComposingRef)) return;
         e.preventDefault();
         if (typeof onSend === 'function') onSend();
         return;
       }
       if (e.key === 'Enter' && e.shiftKey) {
+        if (isEventDuringImeComposition(e, imeComposingRef)) return;
         e.preventDefault();
         // 在当前位置插入一个新段落（块）；与 textarea 的 Shift+Enter 加换行等价
         Transforms.splitNodes(editor, { always: true });
@@ -517,6 +530,12 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
           placeholder={placeholder}
           renderElement={renderElement}
           renderLeaf={renderLeaf}
+          onCompositionStart={() => {
+            imeComposingRef.current = true;
+          }}
+          onCompositionEnd={() => {
+            imeComposingRef.current = false;
+          }}
           onKeyDown={handleKeyDown}
           spellCheck={false}
           autoCorrect="off"
