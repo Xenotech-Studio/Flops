@@ -1,6 +1,4 @@
-/**
- * CoWriter 打开文档：内嵌 subdoc 不单独占标签，应打开锚点并切换内嵌 tab。
- */
+import { fetchFlowdocTxItemGetJson } from '../flowdoc/txItemSharedFetch.js';
 
 /** Agent 创建/删除/promote subdoc 后刷新 Paper 顶栏胶囊（与 FlowDoc FlopsFullChatPanel 一致） */
 const FLOPS_SUBDOC_MUTATION_TOOLS = new Set([
@@ -68,9 +66,12 @@ export async function resolveCowriterActivationTarget(docId, { getAuthHeaders, c
   const cid = String(conversationId || '').trim();
   const q = cid ? `?conversation_id=${encodeURIComponent(cid)}` : '';
   try {
-    const headers = typeof getAuthHeaders === 'function' ? getAuthHeaders() : {};
-    const res = await fetch(`${base}/item/${encodeURIComponent(id)}${q}`, { headers });
-    const data = await res.json().catch(() => ({}));
+    const data = await fetchFlowdocTxItemGetJson({
+      baseUrl: base,
+      itemId: id,
+      conversationQuery: q,
+      getAuthHeaders,
+    });
     if (!data.ok || !data.item) {
       return { anchorDocId: id, embeddedSubdocId: null };
     }
@@ -83,6 +84,16 @@ export async function resolveCowriterActivationTarget(docId, { getAuthHeaders, c
   } catch {
     return { anchorDocId: id, embeddedSubdocId: null };
   }
+}
+
+/** 同一次 layout 解析内复用结果，避免对同一 doc id 重复请求 tx/item。 */
+async function resolveCowriterActivationTargetCached(docId, ctx, cache) {
+  const id = String(docId || '').trim();
+  if (!id) return { anchorDocId: '', embeddedSubdocId: null };
+  if (cache.has(id)) return cache.get(id);
+  const r = await resolveCowriterActivationTarget(id, ctx);
+  cache.set(id, r);
+  return r;
 }
 
 /**
@@ -98,10 +109,11 @@ export async function resolveCowriterLayoutFromServerIds(rawDocIds, activeDocIdR
   if (activeRaw && !ids.includes(activeRaw)) ids = [...ids, activeRaw];
   if (!ids.length) return null;
 
+  const activationCache = new Map();
   const seenAnchors = new Set();
   const openDocIds = [];
   for (const id of ids) {
-    const { anchorDocId } = await resolveCowriterActivationTarget(id, ctx);
+    const { anchorDocId } = await resolveCowriterActivationTargetCached(id, ctx, activationCache);
     const a = String(anchorDocId || '').trim() || id;
     if (!seenAnchors.has(a)) {
       seenAnchors.add(a);
@@ -110,7 +122,7 @@ export async function resolveCowriterLayoutFromServerIds(rawDocIds, activeDocIdR
   }
 
   const baseForActive = activeRaw || openDocIds[0] || '';
-  const { anchorDocId, embeddedSubdocId } = await resolveCowriterActivationTarget(baseForActive, ctx);
+  const { anchorDocId, embeddedSubdocId } = await resolveCowriterActivationTargetCached(baseForActive, ctx, activationCache);
   const activeDocId = String(anchorDocId || '').trim() || baseForActive;
   if (activeDocId && !seenAnchors.has(activeDocId)) {
     seenAnchors.add(activeDocId);

@@ -180,6 +180,8 @@ function CowriterConnectedDocSession({
   const [paperPdfUrl, setPaperPdfUrl] = useState('');
   const [paperMeta, setPaperMeta] = useState(null);
   const [docLoadError, setDocLoadError] = useState('');
+  /** 树 API 已解析的富文本书名，传入 RichEditor 避免与 getItem(id) 重复请求 */
+  const [richDocTreeTitle, setRichDocTreeTitle] = useState(null);
   /** Paper 锚点 meta.subdocs（与 FlowDoc 一致；Cowriter 侧栏不列出 subdoc，但在 Paper 顶栏胶囊展示） */
   const [anchorSubdocs, setAnchorSubdocs] = useState([]);
   const [subdocActiveTab, setSubdocActiveTab] = useState('main');
@@ -207,28 +209,34 @@ function CowriterConnectedDocSession({
       setPaperPdfUrl('');
       setDocLoadError('');
       setAnchorSubdocs([]);
+      setRichDocTreeTitle(null);
       return undefined;
     }
     let cancelled = false;
     setDocKind('loading');
     setDocLoadError('');
+    setRichDocTreeTitle(null);
     (async () => {
       try {
         const item = await treeManager.getItem(id);
         if (cancelled) return;
         const t = item?.type;
         if (t === 'paper') {
+          setRichDocTreeTitle(null);
           const meta = item.meta && typeof item.meta === 'object' ? item.meta : {};
           setPaperPdfUrl(typeof meta.pdf_url === 'string' ? meta.pdf_url : '');
           setPaperMeta({ ...meta });
           setAnchorSubdocs(normalizeSubdocRefs(meta));
           setDocKind('paper');
         } else if (t === 'document') {
+          const nm = item?.name;
+          setRichDocTreeTitle(nm != null && String(nm).trim() ? String(nm).trim() : null);
           setPaperMeta(null);
           setPaperPdfUrl('');
           setAnchorSubdocs([]);
           setDocKind('rich');
         } else {
+          setRichDocTreeTitle(null);
           setPaperMeta(null);
           setPaperPdfUrl('');
           setAnchorSubdocs([]);
@@ -236,6 +244,7 @@ function CowriterConnectedDocSession({
         }
       } catch (e) {
         if (!cancelled) {
+          setRichDocTreeTitle(null);
           setDocLoadError(e?.message || '加载文档信息失败');
           setAnchorSubdocs([]);
           setDocKind('error');
@@ -886,6 +895,7 @@ function CowriterConnectedDocSession({
                 provider={provider}
                 docId={id}
                 treeManager={treeManager}
+                initialDocTitle={richDocTreeTitle != null ? richDocTreeTitle : undefined}
                 focusAnchorRequest={richFocusAnchorRequest}
                 onFocusAnchorHandled={onFocusAnchorHandled}
                 editorPaneHidden={hidden}
