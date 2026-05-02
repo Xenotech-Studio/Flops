@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Folder, FolderPlus, MessageSquare, Pencil, Plus, Search, Trash2 } from 'lucide-react';
+import { Folder, FolderPlus, MessageSquare, Plus, Search } from 'lucide-react';
 import { getArchivedConversationIds } from '../utils/conversationArchiveStorage.js';
 import FlowtaskCreateFolderModal from './FlowtaskCreateFolderModal.jsx';
 import './FlowtaskProjectDetailPage.css';
@@ -58,8 +58,6 @@ export default function FlowtaskProjectDetailPage({ projectId, getAuthHeaders, o
   const [activeTab, setActiveTab] = useState('conversations');
   const [convSearch, setConvSearch] = useState('');
   const [createFolderOpen, setCreateFolderOpen] = useState(false);
-  const [renamingFolderId, setRenamingFolderId] = useState(null);
-  const [renamingFolderDraft, setRenamingFolderDraft] = useState('');
   /**
    * 对话列表内「按文件夹」筛选：null = 默认（未归文件夹），否则为 folder id。
    * 仅当本项目存在至少一个子文件夹时显示 Tab 行。
@@ -120,8 +118,6 @@ export default function FlowtaskProjectDetailPage({ projectId, getAuthHeaders, o
   useEffect(() => {
     setActiveTab('conversations');
     setConvSearch('');
-    setRenamingFolderId(null);
-    setRenamingFolderDraft('');
     setActiveFolderScopeId(null);
   }, [projectId]);
 
@@ -197,11 +193,6 @@ export default function FlowtaskProjectDetailPage({ projectId, getAuthHeaders, o
     };
   }, [groupedConversations]);
 
-  const activeFolderObject = useMemo(() => {
-    if (activeFolderScopeId == null) return null;
-    return folders.find((f) => String(f.id) === activeFolderScopeId) || null;
-  }, [folders, activeFolderScopeId]);
-
   const activeFolderConversations = useMemo(() => {
     if (activeFolderScopeId == null) return groupedConversations.ungrouped;
     const g = groupedConversations.groups.find(
@@ -209,6 +200,10 @@ export default function FlowtaskProjectDetailPage({ projectId, getAuthHeaders, o
     );
     return g ? g.conversations : [];
   }, [groupedConversations, activeFolderScopeId]);
+
+  const folderTabSelectedValid =
+    activeFolderScopeId == null ||
+    folders.some((f) => String(f.id) === activeFolderScopeId);
 
   const handleConvClick = useCallback(
     (e, id) => {
@@ -233,117 +228,6 @@ export default function FlowtaskProjectDetailPage({ projectId, getAuthHeaders, o
       new CustomEvent('flowtask-folders-changed', { detail: { project_id: String(folder.project_id || projectId || '') } }),
     );
   }, [projectId]);
-
-  const beginRenameFolder = useCallback((folder) => {
-    setRenamingFolderId(String(folder.id));
-    setRenamingFolderDraft(String(folder.name || ''));
-  }, []);
-
-  const cancelRenameFolder = useCallback(() => {
-    setRenamingFolderId(null);
-    setRenamingFolderDraft('');
-  }, []);
-
-  const commitRenameFolder = useCallback(
-    async (folder) => {
-      const fid = String(folder.id);
-      const trimmed = renamingFolderDraft.trim();
-      const oldName = String(folder.name || '');
-      if (!trimmed || trimmed === oldName) {
-        cancelRenameFolder();
-        return;
-      }
-      setFolders((prev) =>
-        prev.map((f) => (String(f.id) === fid ? { ...f, name: trimmed } : f)),
-      );
-      cancelRenameFolder();
-      try {
-        const res = await fetch(`${API_BASE}/flowtask/folders/${encodeURIComponent(fid)}`, {
-          method: 'PATCH',
-          headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
-          body: JSON.stringify({ name: trimmed }),
-        });
-        if (!res.ok) {
-          let detail = '';
-          try {
-            const j = await res.json();
-            detail = j?.detail || j?.message || '';
-          } catch {
-            /* ignore */
-          }
-          throw new Error(detail || `HTTP ${res.status}`);
-        }
-        window.dispatchEvent(
-          new CustomEvent('flowtask-folders-changed', { detail: { project_id: String(folder.project_id || projectId || '') } }),
-        );
-      } catch (e) {
-        console.warn('rename folder failed:', e);
-        setFolders((prev) =>
-          prev.map((f) => (String(f.id) === fid ? { ...f, name: oldName } : f)),
-        );
-        alert(`重命名失败：${e?.message || e}`);
-      }
-    },
-    [cancelRenameFolder, getAuthHeaders, renamingFolderDraft, projectId],
-  );
-
-  const handleDeleteFolder = useCallback(
-    async (folder) => {
-      const fid = String(folder.id);
-      const cnt = Number(folder.conversation_count || 0);
-      const confirmMsg =
-        cnt > 0
-          ? `删除文件夹「${folder.name || '(未命名)'}」？\n其中 ${cnt} 条对话将保留并移出该文件夹（仅解除归属）。`
-          : `删除文件夹「${folder.name || '(未命名)'}」？`;
-      if (!confirm(confirmMsg)) return;
-      setActiveFolderScopeId((cur) => (cur === fid ? null : cur));
-      setFolders((prev) => prev.filter((f) => String(f.id) !== fid));
-      setConversations((list) =>
-        list.map((c) =>
-          String(c.flowtask_folder_id || '') === fid ? { ...c, flowtask_folder_id: null } : c,
-        ),
-      );
-      try {
-        const res = await fetch(`${API_BASE}/flowtask/folders/${encodeURIComponent(fid)}`, {
-          method: 'DELETE',
-          headers: getAuthHeaders(),
-        });
-        if (!res.ok) {
-          let detail = '';
-          try {
-            const j = await res.json();
-            detail = j?.detail || j?.message || '';
-          } catch {
-            /* ignore */
-          }
-          throw new Error(detail || `HTTP ${res.status}`);
-        }
-        window.dispatchEvent(
-          new CustomEvent('flowtask-folders-changed', { detail: { project_id: String(folder.project_id || projectId || '') } }),
-        );
-        window.dispatchEvent(new Event('conversation-changed'));
-      } catch (e) {
-        console.warn('delete folder failed:', e);
-        alert(`删除失败：${e?.message || e}`);
-        void load();
-      }
-    },
-    [getAuthHeaders, load, projectId],
-  );
-
-  const handleNewConvInFolder = useCallback(
-    (folder) => {
-      const pid = String((folder && folder.project_id) || projectId || '');
-      const fid = folder ? String(folder.id) : null;
-      if (typeof onNewChat === 'function') {
-        onNewChat({ flowtaskProjectId: pid, flowtaskFolderId: fid });
-      } else {
-        // 没有外部 handler 时退化：跳到首页落地后由用户输入触发
-        navigate('/');
-      }
-    },
-    [navigate, onNewChat, projectId],
-  );
 
   const handleNewConvInProject = useCallback(() => {
     const pid = String(projectId || '');
@@ -580,79 +464,13 @@ export default function FlowtaskProjectDetailPage({ projectId, getAuthHeaders, o
                               </ul>
                             )}
                           </>
-                        ) : activeFolderObject ? (
+                        ) : folderTabSelectedValid ? (
                           <>
-                            <div className="flowtask-project-detail-folder-panel-toolbar">
-                              <Folder
-                                size={16}
-                                strokeWidth={2}
-                                aria-hidden
-                                className="flowtask-project-detail-folder-panel-icon"
-                              />
-                              {renamingFolderId === activeFolderScopeId ? (
-                                <input
-                                  type="text"
-                                  className="flowtask-project-detail-folder-rename-input flowtask-project-detail-folder-rename-input--toolbar"
-                                  autoFocus
-                                  value={renamingFolderDraft}
-                                  maxLength={80}
-                                  onChange={(e) => setRenamingFolderDraft(e.target.value)}
-                                  onKeyDown={(e) => {
-                                    if (e.key === 'Enter') {
-                                      e.preventDefault();
-                                      commitRenameFolder(activeFolderObject);
-                                    } else if (e.key === 'Escape') {
-                                      e.preventDefault();
-                                      cancelRenameFolder();
-                                    }
-                                  }}
-                                  onBlur={() => commitRenameFolder(activeFolderObject)}
-                                  aria-label="重命名文件夹"
-                                />
-                              ) : (
-                                <h2
-                                  className="flowtask-project-detail-folder-panel-title"
-                                  onDoubleClick={() => beginRenameFolder(activeFolderObject)}
-                                  title={activeFolderObject.name || '(未命名)'}
-                                >
-                                  {activeFolderObject.name || '(未命名)'}
-                                </h2>
-                              )}
-                              <div className="flowtask-project-detail-folder-panel-actions">
-                                <button
-                                  type="button"
-                                  className="flowtask-project-detail-folder-action"
-                                  onClick={() => beginRenameFolder(activeFolderObject)}
-                                  title="重命名"
-                                  aria-label="重命名文件夹"
-                                >
-                                  <Pencil size={14} strokeWidth={2} aria-hidden />
-                                </button>
-                                <button
-                                  type="button"
-                                  className="flowtask-project-detail-folder-action flowtask-project-detail-folder-action--danger"
-                                  onClick={() => handleDeleteFolder(activeFolderObject)}
-                                  title="删除文件夹"
-                                  aria-label="删除文件夹"
-                                >
-                                  <Trash2 size={14} strokeWidth={2} aria-hidden />
-                                </button>
-                                <button
-                                  type="button"
-                                  className="flowtask-project-detail-folder-action flowtask-project-detail-folder-action--primary"
-                                  onClick={() => handleNewConvInFolder(activeFolderObject)}
-                                  title="在该文件夹下新建对话"
-                                  aria-label="在该文件夹下新建对话"
-                                >
-                                  <Plus size={14} strokeWidth={2.5} aria-hidden />
-                                </button>
-                              </div>
-                            </div>
                             {activeFolderConversations.length === 0 ? (
                               <p className="flowtask-project-detail-folder-empty">
                                 {convSearch.trim()
                                   ? '没有匹配的对话'
-                                  : '空文件夹（拖入会话或在此新建对话）'}
+                                  : '空文件夹（可将会话拖入侧栏该文件夹，或在侧栏文件夹行新建对话）'}
                               </p>
                             ) : (
                               <ul className="flowtask-project-detail-conv-list">
