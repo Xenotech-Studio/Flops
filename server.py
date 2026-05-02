@@ -86,6 +86,10 @@ from tools.navigation import (
 )
 from tools.general.tools import get_current_time_handler, get_moon_phase_handler, get_weather_handler, get_lunar_calendar_handler
 from tools.memory_recall import memory_recall_handler
+from tools.flowtask.client import (
+    create_project_in_flowtask,
+    get_projects_from_flowtask,
+)
 from tools.flowtask.tools import (
     TASK_TREE_EXTRA_FIELD_KEYS,
     get_tasks_handler,
@@ -141,10 +145,14 @@ from tools.llm_history_export import (
     tool_calls_name_first_in_messages,
 )
 from tools.conversation_redis_store import (
+    add_conversation_to_flowtask_project,
+    count_conversations_in_flowtask_project,
     create_empty_conversation,
+    is_personal_flowtask_project_id,
     load_merged_conversation,
     pop_root_meta_skill_user_injection,
     read_message_count_only,
+    remove_conversation_from_flowtask_project,
     save_merged_conversation,
     update_root_meta_active_summary_id,
 )
@@ -12074,13 +12082,71 @@ async def api_admin_flopshub_delete(
     return result
 
 
+async def _fetch_user_flowtask_project_id_set(
+    user_id: str, *, include_archived: bool = True
+) -> Optional[set]:
+    """
+    透传 FlowTask 拉当前用户的项目 id 集合（含归档），用于校验"会话归属是否合法"。
+    用户没有 access_token 或 FlowTask 不可达时返回 None（调用方自行决定 403 / 跳过校验）。
+    """
+    token = get_user_access_token(user_id)
+    if not token:
+        return None
+    try:
+        projects = await get_projects_from_flowtask(
+            user_id, token, include_archived=include_archived
+        )
+    except Exception as e:
+        logging.getLogger(__name__).warning(
+            "fetch flowtask project set failed (uid=%s): %s", user_id, e
+        )
+        return None
+    out: set = set()
+    if isinstance(projects, list):
+        for p in projects:
+            if not isinstance(p, dict):
+                continue
+            pid = str(p.get("id") or "").strip()
+            if pid:
+                out.add(pid)
+    return out
+
+
+def _normalize_optional_flowtask_project_id_for_assignment(
+    user_id: str, raw: Any
+) -> Optional[str]:
+    """
+    解析 body 里的 flowtask_project_id：
+      - None / 缺失：返回 None 表示「不分配」（外层 caller 用 None 直接当不带处理）；
+      - 字符串：strip 后非空且非 personal 才返回，personal 直接 400；
+      - 空串：视为「显式不分配」，返回空串「""」由 caller 区分。
+    """
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise HTTPException(status_code=400, detail="flowtask_project_id must be string or null")
+    s = raw.strip()
+    if not s:
+        return ""  # 显式 None
+    if is_personal_flowtask_project_id(user_id, s):
+        raise HTTPException(
+            status_code=400,
+            detail="cannot assign personal FlowTask project to a conversation",
+        )
+    return s
+
+
 @app.post("/api/conversations")
 async def create_conversation(
     request: Request,
     user_id: str = Depends(get_current_user_id),
     x_flops_device_id: str = Header(None, alias="X-Flops-Device-Id")
 ):
-    """创建新对话。可选 JSON 体：{"bound_agent_id": "<逻辑 agent>"}（Web 新会话页选用）。"""
+    """
+    创建新对话。可选 JSON 体：
+      - bound_agent_id: <逻辑 agent>（Web 新会话页选用）
+      - flowtask_project_id: <FlowTask 项目 id>（Web 在某项目展开下"+ 新对话"时携带）
+    """
     body: dict = {}
     try:
         body = await request.json()
@@ -12114,6 +12180,24 @@ async def create_conversation(
             ensure_agent_soul_file_exists(redis_client_user, user_id, aid)
             meta["bound_agent_id"] = aid
 
+    raw_proj = _normalize_optional_flowtask_project_id_for_assignment(
+        user_id, body.get("flowtask_project_id")
+    )
+    if raw_proj:  # 非空字符串才校验属于该用户
+        owned = await _fetch_user_flowtask_project_id_set(user_id)
+        if owned is None:
+            # FlowTask 不可达：宁可拒绝也不能写脏，避免后续侧栏永远查不到
+            raise HTTPException(
+                status_code=503,
+                detail="FlowTask 服务暂不可用，无法校验项目归属",
+            )
+        if raw_proj not in owned:
+            raise HTTPException(
+                status_code=403,
+                detail="该 FlowTask 项目不属于当前用户或不存在",
+            )
+        meta["flowtask_project_id"] = raw_proj
+
     key = f"conversation:{user_id}:{conversation_id}"
     create_empty_conversation(redis_client_user, user_id, conversation_id, meta)
     conversation = load_merged_conversation(redis_client_user, key) or {**meta, "messages": []}
@@ -12121,6 +12205,11 @@ async def create_conversation(
     # 添加到用户对话列表
     conversations_key = f"conversations:{user_id}"
     redis_client_user.sadd(conversations_key, conversation_id)
+
+    if raw_proj:
+        add_conversation_to_flowtask_project(
+            redis_client_user, user_id, raw_proj, conversation_id
+        )
 
     ba = str(conversation.get("bound_agent_id") or "").strip()
     if ba and is_valid_bound_agent_id(ba):
@@ -12161,11 +12250,33 @@ def _slim_client_context_for_conversation_list(cc: Any) -> Optional[Dict[str, An
 
 
 @app.get("/api/conversations")
-async def get_conversations(user_id: str = Depends(get_current_user_id)):
+async def get_conversations(
+    user_id: str = Depends(get_current_user_id),
+    flowtask_project_id: Optional[str] = Query(
+        default=None,
+        description=(
+            "按 FlowTask 项目过滤会话："
+            "省略=不过滤；"
+            "传 'null' 或空串=仅返回未归项目的会话；"
+            "传具体 id=仅返回归属该项目的会话。"
+        ),
+    ),
+):
     """获取用户的所有对话列表"""
     conversations_key = f"conversations:{user_id}"
     conversation_ids = redis_client_user.smembers(conversations_key)
-    
+
+    # 解析过滤参数：None = 不过滤；"" / "null" = 未归项目；其它 = 指定项目 id
+    filter_mode: Optional[str] = None  # None / "unassigned" / "project"
+    filter_project_id: Optional[str] = None
+    if flowtask_project_id is not None:
+        s = str(flowtask_project_id).strip()
+        if s == "" or s.lower() == "null":
+            filter_mode = "unassigned"
+        else:
+            filter_mode = "project"
+            filter_project_id = s
+
     conversations = []
     for conv_id in conversation_ids:
         conv_id = conv_id.decode('utf-8') if isinstance(conv_id, bytes) else conv_id
@@ -12176,6 +12287,12 @@ async def get_conversations(user_id: str = Depends(get_current_user_id)):
                 raw_meta.decode("utf-8") if isinstance(raw_meta, bytes) else (raw_meta or "{}")
             )
             if not isinstance(conv_data, dict):
+                continue
+            ftpid = conv_data.get("flowtask_project_id")
+            ftpid_norm = str(ftpid).strip() if isinstance(ftpid, str) and ftpid.strip() else None
+            if filter_mode == "unassigned" and ftpid_norm is not None:
+                continue
+            if filter_mode == "project" and ftpid_norm != filter_project_id:
                 continue
             # 只返回对话基本信息，不包括完整消息列表
             _mi = conv_data.get("memory_impressions")
@@ -12202,6 +12319,8 @@ async def get_conversations(user_id: str = Depends(get_current_user_id)):
                 # CoWriter 布局与轻量宿主上下文（FlowDoc 侧栏按文档筛选历史）
                 "cowriter_layout": _cl if isinstance(_cl, dict) else None,
                 "client_context": _cc_slim,
+                # FlowTask 项目归属（侧栏分组用）；未归属为 null
+                "flowtask_project_id": ftpid_norm,
             })
     
     # 按更新时间倒序排序
@@ -12466,6 +12585,7 @@ def _merge_conv_meta_from_redis_meta_key(conversation: dict, r: Redis, key: str)
         "skill_tool_package_overlay",
         "active_skill_meta",
         "active_skill_prompt",
+        "flowtask_project_id",
     ):
         if mk in meta:
             conversation[mk] = meta[mk]
@@ -14880,15 +15000,237 @@ async def delete_conversation(conversation_id: str, user_id: str = Depends(get_c
     key = f"conversation:{user_id}:{conversation_id}"
     if not redis_client_user.exists(key):
         raise HTTPException(status_code=404, detail="Conversation not found")
-    
+
+    # 在删除前读出 flowtask_project_id，便于同步清理反向索引
+    prev_ftpid: Optional[str] = None
+    try:
+        raw_meta = redis_client_user.get(key)
+        if raw_meta:
+            meta_blob = raw_meta.decode("utf-8") if isinstance(raw_meta, bytes) else str(raw_meta)
+            meta_obj = json.loads(meta_blob) if meta_blob else {}
+            if isinstance(meta_obj, dict):
+                v = meta_obj.get("flowtask_project_id")
+                if isinstance(v, str) and v.strip():
+                    prev_ftpid = v.strip()
+    except Exception:
+        prev_ftpid = None
+
     # 删除对话
     redis_client_user.delete(key)
-    
+
     # 从用户对话列表中移除
     conversations_key = f"conversations:{user_id}"
     redis_client_user.srem(conversations_key, conversation_id)
-    
+
+    # 同步清理 FlowTask 项目反向索引（若有归属）
+    if prev_ftpid:
+        try:
+            remove_conversation_from_flowtask_project(
+                redis_client_user, user_id, prev_ftpid, conversation_id
+            )
+        except Exception:
+            logging.getLogger(__name__).warning(
+                "remove flowtask reverse index on delete failed: uid=%s pid=%s cid=%s",
+                user_id, prev_ftpid, conversation_id,
+            )
+
     return {"message": "Conversation deleted successfully"}
+
+
+# ---- FlowTask Project ↔ Conversation -------------------------------------
+# Phase 1：仅做"会话归属 = 侧栏分组"。项目本身（CRUD、归档、改名）由 FlowTask 负责；
+# 这里只读 FlowTask 的项目列表 + 透传创建项目；移入/移出会话由 Flops 自己存。
+# 个人项目（{uid}_personal）在 Flops 视角下不可见、不可分配。
+
+
+def _filter_visible_flowtask_projects(user_id: str, projects: list) -> list:
+    """剔除个人项目，规范字段顺序。仅保留侧栏需要的少量字段。"""
+    out: list = []
+    if not isinstance(projects, list):
+        return out
+    for p in projects:
+        if not isinstance(p, dict):
+            continue
+        pid = str(p.get("id") or "").strip()
+        if not pid:
+            continue
+        if is_personal_flowtask_project_id(user_id, pid):
+            continue
+        out.append({
+            "id": pid,
+            "name": p.get("name") or p.get("title") or "(未命名)",
+            "description": p.get("description") or "",
+            "archived": bool(p.get("archived")),
+            "lastediteddatetime": p.get("lastediteddatetime"),
+            # 侧栏需要的会话计数（按反向索引算，未归档/已归档全部计数；后续 UI 决定怎么用）
+            "conversation_count": count_conversations_in_flowtask_project(
+                redis_client_user, user_id, pid
+            ),
+        })
+    return out
+
+
+@app.get("/api/flowtask/projects")
+async def list_flowtask_projects_for_sidebar(
+    user_id: str = Depends(get_current_user_id),
+    include_archived: Optional[str] = Query(default=None, description="为 1/true 时包含已归档"),
+):
+    """侧栏拉项目列表：透传 FlowTask，剔除个人项目，附带 conversation_count。"""
+    token = get_user_access_token(user_id)
+    if not token:
+        raise HTTPException(status_code=401, detail="无法获取用户的访问令牌")
+    inc = bool(include_archived) and str(include_archived).strip().lower() in {"1", "true", "yes"}
+    try:
+        projects = await get_projects_from_flowtask(user_id, token, include_archived=inc)
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"FlowTask 服务暂不可用: {e}")
+    return {"projects": _filter_visible_flowtask_projects(user_id, projects)}
+
+
+@app.post("/api/flowtask/projects")
+async def create_flowtask_project_from_flops(
+    request: Request,
+    user_id: str = Depends(get_current_user_id),
+):
+    """
+    在 FlowTask 创建项目（由 Flops 后端代为生成 id 并调 FlowTaskServer）。
+
+    Body: {"name": str, "description"?: str}
+    Response: {"project": {...}}
+    """
+    body: dict = {}
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    name = (body.get("name") or "").strip() if isinstance(body.get("name"), str) else ""
+    if not name:
+        raise HTTPException(status_code=400, detail="name 不能为空")
+    description = body.get("description")
+    if description is not None and not isinstance(description, str):
+        raise HTTPException(status_code=400, detail="description 必须为字符串")
+
+    token = get_user_access_token(user_id)
+    if not token:
+        raise HTTPException(status_code=401, detail="无法获取用户的访问令牌")
+
+    new_pid = uuid.uuid4().hex
+    try:
+        project = await create_project_in_flowtask(
+            user_id,
+            token,
+            project_id=new_pid,
+            name=name,
+            description=description or "",
+        )
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"FlowTask 创建项目失败: {e}")
+
+    # 兜底也走一遍可见性过滤的字段映射（保持响应字段与 GET 接口一致）
+    visible = _filter_visible_flowtask_projects(user_id, [project])
+    if visible:
+        return {"project": visible[0]}
+    # 极端情况：返回原 project（不应进入该分支，因新建项目不可能命中 personal 过滤）
+    return {"project": project}
+
+
+@app.post("/api/conversations/{conversation_id}/flowtask_project")
+async def assign_conversation_flowtask_project(
+    conversation_id: str,
+    request: Request,
+    user_id: str = Depends(get_current_user_id),
+):
+    """
+    把会话移入某 FlowTask 项目，或移出（flowtask_project_id 传 null/空字符串）。
+
+    Body: {"flowtask_project_id": string | null}
+    Response: {"flowtask_project_id": string | null}
+    """
+    body: dict = {}
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+
+    raw = body.get("flowtask_project_id")
+    # 解析意图：None/空串 => 设为未归属；非空字符串 => 校验后写入
+    target_pid: Optional[str]
+    if raw is None:
+        target_pid = None
+    elif isinstance(raw, str):
+        s = raw.strip()
+        if not s or s.lower() == "null":
+            target_pid = None
+        else:
+            if is_personal_flowtask_project_id(user_id, s):
+                raise HTTPException(
+                    status_code=400,
+                    detail="cannot assign personal FlowTask project to a conversation",
+                )
+            target_pid = s
+    else:
+        raise HTTPException(
+            status_code=400, detail="flowtask_project_id must be string or null"
+        )
+
+    key = f"conversation:{user_id}:{conversation_id}"
+    if not redis_client_user.exists(key):
+        raise HTTPException(status_code=404, detail="Conversation not found")
+
+    # 校验 target_pid 属于该用户（去 FlowTask 拉一次）
+    if target_pid is not None:
+        owned = await _fetch_user_flowtask_project_id_set(user_id)
+        if owned is None:
+            raise HTTPException(
+                status_code=503, detail="FlowTask 服务暂不可用，无法校验项目归属"
+            )
+        if target_pid not in owned:
+            raise HTTPException(
+                status_code=403,
+                detail="该 FlowTask 项目不属于当前用户或不存在",
+            )
+
+    # 读 meta、改字段、回写。仅改根 meta，不动 messages/compaction 子键。
+    raw_meta = redis_client_user.get(key)
+    if not raw_meta:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    try:
+        meta_obj = json.loads(
+            raw_meta.decode("utf-8") if isinstance(raw_meta, bytes) else str(raw_meta)
+        )
+    except Exception:
+        raise HTTPException(status_code=500, detail="conversation meta unreadable")
+    if not isinstance(meta_obj, dict):
+        raise HTTPException(status_code=500, detail="conversation meta invalid")
+
+    prev_pid = meta_obj.get("flowtask_project_id")
+    if isinstance(prev_pid, str):
+        prev_pid = prev_pid.strip() or None
+    else:
+        prev_pid = None
+
+    if target_pid is None:
+        meta_obj.pop("flowtask_project_id", None)
+    else:
+        meta_obj["flowtask_project_id"] = target_pid
+    meta_obj["updated_at"] = datetime.now().isoformat()
+    redis_client_user.set(key, json.dumps(meta_obj, ensure_ascii=False))
+
+    # 维护反向索引
+    if prev_pid and prev_pid != target_pid:
+        remove_conversation_from_flowtask_project(
+            redis_client_user, user_id, prev_pid, conversation_id
+        )
+    if target_pid and target_pid != prev_pid:
+        add_conversation_to_flowtask_project(
+            redis_client_user, user_id, target_pid, conversation_id
+        )
+
+    return {"flowtask_project_id": target_pid}
 
 
 # 注册用户系统 API（Redis 初始化已由上文 init_user_redis 完成）。

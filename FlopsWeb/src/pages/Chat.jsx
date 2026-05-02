@@ -329,6 +329,8 @@ export default function Chat({ routeConversationId }) {
    * 值为 conversation_id 字符串时表示对该 id 跳过 loadConversation。
    */
   const deferConversationGetUntilStreamDoneRef = useRef(null);
+  /** 由 handleNewChat({ flowtaskProjectId }) 设置；落地页发送首条消息时随 POST /api/conversations 一并提交后清空 */
+  const pendingNewChatFlowtaskProjectIdRef = useRef(null);
   const [conversation, setConversation] = useState(null);
   const [messages, setMessages] = useState([]); // 本地格式：role, content, blocks?, metadata?
   /** 同时仅允许一条用户消息处于编辑态：值为该条的 afterUserIndex（0-based），null 表示无 */
@@ -2433,10 +2435,18 @@ export default function Chat({ routeConversationId }) {
 
     if (!isContinueAgent && !currentConversationId) {
       try {
-        const createBody =
-          draftAgentId && typeof draftAgentId === 'string' && draftAgentId.trim()
-            ? JSON.stringify({ bound_agent_id: draftAgentId.trim() })
-            : '{}';
+        const pendingPid = (() => {
+          const v = pendingNewChatFlowtaskProjectIdRef.current;
+          return typeof v === 'string' && v.trim() ? v.trim() : null;
+        })();
+        const createBodyObj = {};
+        if (draftAgentId && typeof draftAgentId === 'string' && draftAgentId.trim()) {
+          createBodyObj.bound_agent_id = draftAgentId.trim();
+        }
+        if (pendingPid) {
+          createBodyObj.flowtask_project_id = pendingPid;
+        }
+        const createBody = JSON.stringify(createBodyObj);
         const createResponse = await fetch(`${API_BASE}/conversations`, {
           method: 'POST',
           headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
@@ -2444,6 +2454,8 @@ export default function Chat({ routeConversationId }) {
         });
         if (!createResponse.ok) throw new Error('创建对话失败');
         const newConv = await createResponse.json();
+        // 创建成功后清掉 pending 项目意图，避免影响后续无项目的新建
+        pendingNewChatFlowtaskProjectIdRef.current = null;
         currentConversationId = newConv.id;
         setConversation(newConv);
         // 须在 navigate 之前设置：Router 可能同步提交路由，若 defer 晚于 navigate，loadConversation 会先发起阻塞 GET
@@ -3457,11 +3469,26 @@ export default function Chat({ routeConversationId }) {
     void handleRegenerateRef.current(afterUserIndex, editedMessage);
   }, []);
 
-  const handleNewChat = () => {
+  /**
+   * 新对话入口；可选携带 FlowTask 项目归属，落地页发送首条消息时一并 POST 给 /api/conversations。
+   * @param {{ flowtaskProjectId?: string|null } | undefined} opts
+   */
+  const handleNewChat = (opts) => {
+    const pid = opts && typeof opts.flowtaskProjectId === 'string' && opts.flowtaskProjectId.trim()
+      ? opts.flowtaskProjectId.trim()
+      : null;
+    pendingNewChatFlowtaskProjectIdRef.current = pid;
     navigate('/');
     setConversation(null);
     setMessages([]);
   };
+
+  /** 用户在 pending 项目意图下转去打开已有会话，应清掉意图避免污染下次创建 */
+  useEffect(() => {
+    if (conversationId) {
+      pendingNewChatFlowtaskProjectIdRef.current = null;
+    }
+  }, [conversationId]);
 
   const streamStatusLabel =
     currentAssistantBlocks.some((b) => b.type === 'tool' && b.status === 'running')

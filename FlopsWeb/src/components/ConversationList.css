@@ -100,6 +100,275 @@
   contain: content;
 }
 
+/* ---------- 侧栏分层结构（项目 / 近期对话 / 已归档） ---------- */
+
+.sidebar-section-header {
+  display: flex;
+  align-items: center;
+  height: 26px;
+  padding: 0 8px;
+  margin-top: 6px;
+  margin-bottom: 2px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--color-text-muted);
+  user-select: none;
+}
+
+.sidebar-empty-hint {
+  display: flex;
+  align-items: center;
+  height: 30px;
+  padding: 0 12px;
+  font-size: 12px;
+  color: var(--color-text-muted);
+  font-style: italic;
+}
+
+.sidebar-projects-error {
+  display: flex;
+  align-items: center;
+  height: 30px;
+  padding: 0 10px;
+  margin-bottom: 6px;
+  font-size: 12px;
+  color: var(--color-text-muted);
+  border: 1px dashed var(--color-border);
+  border-radius: 6px;
+}
+
+/* 项目行外壳：包住左侧 toggle 按钮 + 右侧 + 按钮，统一接收 drop */
+.sidebar-project-row-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  margin: 1px 0;
+  border-radius: 6px;
+  transition: background 0.12s ease, outline 0.12s ease;
+}
+
+.sidebar-project-row-wrap:hover {
+  background: var(--sidebar-list-hover);
+}
+
+.sidebar-project-row {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 6px 0 10px;
+  background: transparent;
+  border: none;
+  border-radius: 6px;
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--color-text-body);
+  cursor: pointer;
+  text-align: left;
+  min-width: 0;
+}
+
+.sidebar-project-row-add {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  margin-right: 4px;
+  flex-shrink: 0;
+  background: transparent;
+  border: none;
+  border-radius: 4px;
+  color: var(--color-text-muted);
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.12s ease, background 0.12s ease, color 0.12s ease;
+}
+
+.sidebar-project-row-wrap:hover .sidebar-project-row-add,
+.sidebar-project-row-add:focus-visible {
+  opacity: 1;
+}
+
+.sidebar-project-row-add:hover {
+  background: var(--color-bg-muted);
+  color: var(--color-text-body);
+}
+
+.sidebar-project-row-caret {
+  flex-shrink: 0;
+  color: var(--color-text-muted);
+  transition: transform 0.18s ease;
+}
+
+.sidebar-project-row-caret--open {
+  transform: rotate(90deg);
+}
+
+.sidebar-project-row-icon {
+  flex-shrink: 0;
+  color: var(--color-text-muted);
+}
+
+.sidebar-project-row-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sidebar-project-row-count {
+  flex-shrink: 0;
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--color-text-muted);
+}
+
+.sidebar-project-archived-toggle {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+  height: 24px;
+  padding: 0 6px 0 24px; /* 与项目下 conversation-item--indented 的左缩进对齐 */
+  margin: 1px 0;
+  background: transparent;
+  border: none;
+  border-radius: 4px;
+  font-size: 11px;
+  color: var(--color-text-muted);
+  cursor: pointer;
+  text-align: left;
+  transition: background 0.12s ease;
+}
+
+.sidebar-project-archived-toggle:hover {
+  background: var(--sidebar-list-hover);
+}
+
+.sidebar-project-archived-toggle-caret,
+.sidebar-global-archived-toggle-caret {
+  transition: transform 0.18s ease;
+}
+
+.sidebar-project-archived-toggle-caret--open,
+.sidebar-global-archived-toggle-caret--open {
+  transform: rotate(90deg);
+}
+
+.sidebar-project-archived-toggle-count {
+  margin-left: 1px;
+}
+
+.sidebar-global-archived-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  height: 28px;
+  padding: 0 10px;
+  margin-top: 4px;
+  background: transparent;
+  border: none;
+  border-radius: 6px;
+  font-size: 12px;
+  color: var(--color-text-muted);
+  cursor: pointer;
+  text-align: left;
+  transition: background 0.12s ease;
+}
+
+.sidebar-global-archived-toggle:hover {
+  background: var(--sidebar-list-hover);
+}
+
+.sidebar-global-archived-toggle-count {
+  margin-left: -2px;
+}
+
+.sidebar-create-project-placeholder {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  height: 30px;
+  padding: 0 10px;
+  margin: 2px 0 4px;
+  background: transparent;
+  border: 1px dashed var(--color-border);
+  border-radius: 6px;
+  font-size: 12px;
+  color: var(--color-text-muted);
+  cursor: pointer;
+  text-align: left;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+
+.sidebar-create-project-placeholder:not(:disabled):hover {
+  background: var(--sidebar-list-hover);
+  border-color: var(--color-border-strong);
+  color: var(--color-text-body);
+}
+
+.sidebar-create-project-placeholder:disabled {
+  cursor: default;
+  opacity: 0.7;
+}
+
+.sidebar-create-project-placeholder--enabled:not(:disabled) {
+  border-style: dashed;
+  color: var(--color-text-muted);
+}
+
+/* 项目下会话：左缘缩进，让层级更清晰 */
+.conversation-item--indented {
+  margin-left: 18px;
+}
+
+/* ---------- 拖拽视觉反馈 ---------- */
+
+/* 项目行作为 drop target 时高亮（高亮加在 wrap 上） */
+.sidebar-project-row-wrap--drop-active {
+  background: var(--sidebar-list-hover);
+  outline: 2px solid var(--color-border-strong);
+  outline-offset: -2px;
+}
+
+/* 「近期对话」分区头作为 drop target；hint 仅在拖拽中显示 */
+.sidebar-section-header--droppable {
+  position: relative;
+}
+
+.sidebar-section-header-drop-hint {
+  margin-left: 8px;
+  font-size: 10px;
+  font-weight: 400;
+  letter-spacing: 0;
+  text-transform: none;
+  color: var(--color-text-muted);
+  opacity: 0;
+  transition: opacity 0.15s ease;
+}
+
+.sidebar-section-header--drop-active {
+  background: var(--sidebar-list-hover);
+  border-radius: 6px;
+}
+
+.sidebar-section-header--drop-active .sidebar-section-header-drop-hint {
+  opacity: 1;
+}
+
+/* 正在被拖动的会话：略微淡化 */
+.conversation-item[draggable='true']:active {
+  cursor: grabbing;
+}
+
 .conversation-list-virtual-row {
   box-sizing: border-box;
   padding-bottom: 2px;

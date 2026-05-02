@@ -1,10 +1,19 @@
 import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { useVirtualizer } from '@tanstack/react-virtual';
-import { Archive, ArchiveRestore, X } from 'lucide-react';
+import { Archive, ArchiveRestore, ChevronRight, Folder, Plus, X } from 'lucide-react';
 import { useAuthContext } from '../userSystem/app/index.js';
 import { getArchivedConversationIds, setArchivedConversationIds } from '../utils/conversationArchiveStorage.js';
+import {
+  getExpandedFlowtaskProjectIds,
+  setExpandedFlowtaskProjectIds,
+  getProjectArchivedExpandedIds,
+  setProjectArchivedExpandedIds,
+  getGlobalArchivedSectionExpanded,
+  setGlobalArchivedSectionExpanded,
+} from '../utils/flowtaskSidebarStorage.js';
 import UsageHoverTooltip from '../flops-chat-ui/UsageHoverTooltip.jsx';
+import FlowtaskCreateProjectModal from './FlowtaskCreateProjectModal.jsx';
 import './ConversationList.css';
 
 const API_BASE = '/api';
@@ -16,8 +25,16 @@ function openConversationInNewBrowserTab(conversationId) {
   window.open(`/c/${id}`, '_blank', 'noopener,noreferrer');
 }
 
-/** 虚拟行粗略高度（含条目 margin），真实高度由 measureElement 修正 */
-const CONVERSATION_ROW_ESTIMATE_PX = 58;
+/** 异构虚拟行的粗略高度估算（measureElement 会矫正）*/
+const ROW_ESTIMATE_PX = {
+  conversation: 58,
+  'section-header': 30,
+  'project-row': 36,
+  'project-archived-toggle': 28,
+  'global-archived-toggle': 32,
+  'create-project-placeholder': 36,
+  'empty-hint': 36,
+};
 
 /** 侧栏操作图标：悬停一段时间后出现非原生 tooltip，避免误触 */
 const CONVERSATION_ACTION_TOOLTIP_DELAY_MS = 450;
@@ -29,15 +46,145 @@ const UNARCHIVE_IN_ANIMATION_NAME = 'conversation-item-unarchive-in';
 /** 滚动停止多久后允许虚拟行的 translateY 过渡（与 CSS --conv-list-row-y-duration 同量级） */
 const LIST_SCROLL_LAYOUT_TRANSITION_IDLE_MS = 140;
 
+/**
+ * 异构侧栏行模型：
+ *   { type: 'section-header', key, text }
+ *   { type: 'project-row', key, project, expanded, count }   // count = 该项目下「未归档」会话数
+ *   { type: 'project-archived-toggle', key, projectId, expanded, count }
+ *   { type: 'create-project-placeholder', key }              // PR 3 才会替换为可点击按钮
+ *   { type: 'conversation', key, conv, archived, projectId? } // projectId 仅用于子级缩进/样式
+ *   { type: 'global-archived-toggle', key, expanded, count }
+ *   { type: 'empty-hint', key, text }
+ *
+ * 排版顺序：[项目区] -> [近期对话] -> [全局已归档]
+ *   - 项目区里项目折叠时只显示项目行；展开时显示其下未归档会话 + 可选「项目内已归档」折叠区。
+ *   - 「近期对话」 = flowtask_project_id 为空 且 未归档
+ *   - 「全局已归档」 = flowtask_project_id 为空 且 已归档
+ *   - 项目下已归档不会出现在全局已归档区（两者按归属隔离）
+ */
+function buildSidebarRows({
+  projects,
+  conversations,
+  archivedIds,
+  expandedProjectIds,
+  projectArchivedExpandedIds,
+  globalArchivedExpanded,
+}) {
+  const rows = [];
+
+  // 按归属分桶
+  const byProject = new Map(); // projectId -> conv[]
+  const recentActive = []; // 未归项目 + 未归档
+  const recentArchived = []; // 未归项目 + 已归档
+
+  for (const c of conversations) {
+    const pid = typeof c?.flowtask_project_id === 'string' && c.flowtask_project_id.trim()
+      ? c.flowtask_project_id.trim()
+      : null;
+    if (pid) {
+      if (!byProject.has(pid)) byProject.set(pid, []);
+      byProject.get(pid).push(c);
+    } else if (archivedIds.has(String(c.id))) {
+      recentArchived.push(c);
+    } else {
+      recentActive.push(c);
+    }
+  }
+
+  rows.push({ type: 'section-header', key: 'sh-projects', text: '项目' });
+
+  if (projects.length === 0) {
+    rows.push({ type: 'empty-hint', key: 'eh-projects', text: '还没有项目' });
+  }
+  for (const p of projects) {
+    const pid = String(p.id);
+    const expanded = expandedProjectIds.has(pid);
+    const projConvs = byProject.get(pid) || [];
+    const projUnarchived = projConvs.filter((c) => !archivedIds.has(String(c.id)));
+    const projArchived = projConvs.filter((c) => archivedIds.has(String(c.id)));
+
+    rows.push({
+      type: 'project-row',
+      key: `proj-${pid}`,
+      project: p,
+      expanded,
+      count: projUnarchived.length,
+    });
+
+    if (expanded) {
+      for (const c of projUnarchived) {
+        rows.push({
+          type: 'conversation',
+          key: `pconv-${c.id}`,
+          conv: c,
+          archived: false,
+          projectId: pid,
+        });
+      }
+      if (projArchived.length > 0) {
+        const aExpanded = projectArchivedExpandedIds.has(pid);
+        rows.push({
+          type: 'project-archived-toggle',
+          key: `pat-${pid}`,
+          projectId: pid,
+          expanded: aExpanded,
+          count: projArchived.length,
+        });
+        if (aExpanded) {
+          for (const c of projArchived) {
+            rows.push({
+              type: 'conversation',
+              key: `pconva-${c.id}`,
+              conv: c,
+              archived: true,
+              projectId: pid,
+            });
+          }
+        }
+      }
+    }
+  }
+
+  rows.push({ type: 'create-project-placeholder', key: 'create-project' });
+
+  rows.push({ type: 'section-header', key: 'sh-recent', text: '近期对话' });
+  if (recentActive.length === 0) {
+    rows.push({ type: 'empty-hint', key: 'eh-recent', text: '暂无未归项目的对话' });
+  } else {
+    for (const c of recentActive) {
+      rows.push({ type: 'conversation', key: `rconv-${c.id}`, conv: c, archived: false });
+    }
+  }
+
+  if (recentArchived.length > 0) {
+    rows.push({
+      type: 'global-archived-toggle',
+      key: 'gat',
+      expanded: globalArchivedExpanded,
+      count: recentArchived.length,
+    });
+    if (globalArchivedExpanded) {
+      for (const c of recentArchived) {
+        rows.push({ type: 'conversation', key: `rconva-${c.id}`, conv: c, archived: true });
+      }
+    }
+  }
+
+  return rows;
+}
+
+function estimateRowSize(row) {
+  if (!row) return ROW_ESTIMATE_PX.conversation;
+  return ROW_ESTIMATE_PX[row.type] ?? ROW_ESTIMATE_PX.conversation;
+}
+
 export default function ConversationList({ onNewChat, onOpenConversationInfo, expandArchivedSignal }) {
   const navigate = useNavigate();
   const { conversationId } = useParams();
   const { token, getAuthHeaders } = useAuthContext();
   const [conversations, setConversations] = useState([]);
-  /** 仅 Web 端 localStorage，被归档项不进入主列表 */
+  /** 仅 Web 端 localStorage：会话级归档状态 */
   const [archivedIds, setArchivedIds] = useState(() => getArchivedConversationIds());
-  /** 主列表与「已归档」列表二选一全屏替换，避免长列表滚到底部 */
-  const [listView, setListView] = useState('active');
   /** 侧栏「进行中」：来自 GET /conversations 的 chat_v2_running + /conversations/inbox/stream SSE */
   const [chatV2RunningByConv, setChatV2RunningByConv] = useState({});
   /** chat_v2 刚结束未打开：列表对勾（打开会话 GET 后清除） */
@@ -47,9 +194,37 @@ export default function ConversationList({ onNewChat, onOpenConversationInfo, ex
   /** 正在播放「收进归档」动画的对话 id；真正写入 archivedIds 在动画结束后 */
   const [archivingOutId, setArchivingOutId] = useState(null);
   const archivingOutIdRef = useRef(null);
-  /** 刚从归档恢复到主列表、待播放入场动画的对话 id（仅主列表渲染时生效） */
+  /** 刚从归档恢复到列表、待播放入场动画的对话 id */
   const [unarchiveInIds, setUnarchiveInIds] = useState(() => new Set());
   const listScrollLayoutIdleTimerRef = useRef(null);
+
+  /** FlowTask 项目（来自 GET /api/flowtask/projects；已剔 personal） */
+  const [projects, setProjects] = useState([]);
+  const [, setProjectsLoading] = useState(false);
+  const [projectsError, setProjectsError] = useState(null);
+
+  /** 展开状态（持久化） */
+  const [expandedProjectIds, setExpandedProjectIdsState] = useState(() => getExpandedFlowtaskProjectIds());
+  const [projectArchivedExpandedIds, setProjectArchivedExpandedIdsState] = useState(() =>
+    getProjectArchivedExpandedIds(),
+  );
+  const [globalArchivedExpanded, setGlobalArchivedExpandedState] = useState(() =>
+    getGlobalArchivedSectionExpanded(),
+  );
+
+  /** 新建项目弹窗 */
+  const [createProjectDialogOpen, setCreateProjectDialogOpen] = useState(false);
+
+  /**
+   * 拖拽：dropTarget 标识当前 drop target（仅用于视觉高亮）
+   *   - 'recent'   = 「近期对话」分区
+   *   - 'project:<pid>' = 某个项目行
+   *   - null       = 无目标
+   *
+   * dragSourceConvIdRef 记录正在拖拽的 conv id；从 dataTransfer 读不到时用作回退。
+   */
+  const [dropTarget, setDropTarget] = useState(null);
+  const dragSourceConvIdRef = useRef(null);
 
   const handleConversationListScroll = useCallback(() => {
     const el = scrollParentRef.current;
@@ -88,6 +263,40 @@ export default function ConversationList({ onNewChat, onOpenConversationInfo, ex
     };
   }, [token]);
 
+  /** 加载 FlowTask 项目；监听 'flowtask-projects-changed' 事件触发刷新（PR 3 新建项目时 dispatch） */
+  useEffect(() => {
+    if (!token) return;
+    let cancelled = false;
+    const load = async () => {
+      try {
+        setProjectsLoading(true);
+        setProjectsError(null);
+        const res = await fetch(`${API_BASE}/flowtask/projects`, {
+          headers: getAuthHeaders(),
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        if (cancelled) return;
+        const list = Array.isArray(data?.projects) ? data.projects : [];
+        setProjects(list);
+      } catch (e) {
+        if (!cancelled) {
+          setProjectsError(e?.message || String(e));
+          console.warn('flowtask projects load failed:', e);
+        }
+      } finally {
+        if (!cancelled) setProjectsLoading(false);
+      }
+    };
+    load();
+    const handleChanged = () => load();
+    window.addEventListener('flowtask-projects-changed', handleChanged);
+    return () => {
+      cancelled = true;
+      window.removeEventListener('flowtask-projects-changed', handleChanged);
+    };
+  }, [token, getAuthHeaders]);
+
   useEffect(() => {
     if (!token) return undefined;
     const ac = new AbortController();
@@ -117,12 +326,17 @@ export default function ConversationList({ onNewChat, onOpenConversationInfo, ex
               const msg = JSON.parse(raw);
               if (msg.type === 'inbox_snapshot' && msg.running && typeof msg.running === 'object') {
                 setChatV2RunningByConv(
-                  Object.fromEntries(Object.entries(msg.running).filter(([, v]) => v === true))
+                  Object.fromEntries(Object.entries(msg.running).filter(([, v]) => v === true)),
                 );
               }
-              if (msg.type === 'inbox_snapshot' && Object.prototype.hasOwnProperty.call(msg, 'unread') && msg.unread && typeof msg.unread === 'object') {
+              if (
+                msg.type === 'inbox_snapshot' &&
+                Object.prototype.hasOwnProperty.call(msg, 'unread') &&
+                msg.unread &&
+                typeof msg.unread === 'object'
+              ) {
                 setChatV2UnreadByConv(
-                  Object.fromEntries(Object.entries(msg.unread).filter(([, v]) => v === true))
+                  Object.fromEntries(Object.entries(msg.unread).filter(([, v]) => v === true)),
                 );
               }
               if (msg.type === 'conversation_run' && msg.conversation_id != null) {
@@ -172,42 +386,31 @@ export default function ConversationList({ onNewChat, onOpenConversationInfo, ex
     });
   }, []);
 
-  const activeConversations = useMemo(
-    () => conversations.filter((c) => !archivedIds.has(String(c.id))),
-    [conversations, archivedIds]
-  );
-
-  const archivedConversations = useMemo(
-    () => conversations.filter((c) => archivedIds.has(String(c.id))),
-    [conversations, archivedIds]
-  );
-
-  const listRows = useMemo(
-    () => (listView === 'archived' ? archivedConversations : activeConversations),
-    [listView, archivedConversations, activeConversations]
-  );
-
-  const initialLoadBlocking = loading && conversations.length === 0;
-
-  const virtualizer = useVirtualizer({
-    count: initialLoadBlocking ? 0 : listRows.length,
-    getScrollElement: () => scrollParentRef.current,
-    estimateSize: () => CONVERSATION_ROW_ESTIMATE_PX,
-    overscan: 12,
-    getItemKey: (index) => {
-      const row = listRows[index];
-      return row ? `conv-${String(row.id)}` : `row-${index}`;
-    },
-  });
-
-  /** 切换主列表 / 已归档时回到列表顶部，避免保留旧滚动位置 */
+  /** 当前路由会话所在项目 -> 自动展开（不滚动） */
   useEffect(() => {
-    scrollParentRef.current?.scrollTo({ top: 0, behavior: 'auto' });
-  }, [listView]);
+    if (!conversationId) return;
+    const conv = conversations.find((c) => String(c.id) === String(conversationId));
+    const pid = conv && typeof conv.flowtask_project_id === 'string' && conv.flowtask_project_id.trim()
+      ? conv.flowtask_project_id.trim()
+      : null;
+    if (!pid) return;
+    setExpandedProjectIdsState((prev) => {
+      if (prev.has(pid)) return prev;
+      const next = new Set(prev);
+      next.add(pid);
+      setExpandedFlowtaskProjectIds(next);
+      return next;
+    });
+  }, [conversationId, conversations]);
 
+  /** 账户菜单「已归档对话」入口 -> 展开全局归档区（不再切换列表视图） */
   useEffect(() => {
     if (expandArchivedSignal == null || expandArchivedSignal === 0) return;
-    setListView('archived');
+    setGlobalArchivedExpandedState((prev) => {
+      if (prev) return prev;
+      setGlobalArchivedSectionExpanded(true);
+      return true;
+    });
   }, [expandArchivedSignal]);
 
   useEffect(() => {
@@ -278,11 +481,13 @@ export default function ConversationList({ onNewChat, onOpenConversationInfo, ex
       });
       if (response.ok) {
         setConversations((prev) => prev.filter((c) => c.id !== id));
-        persistArchived((() => {
-          const next = new Set(archivedIds);
-          next.delete(String(id));
-          return next;
-        })());
+        persistArchived(
+          (() => {
+            const next = new Set(archivedIds);
+            next.delete(String(id));
+            return next;
+          })(),
+        );
         setUnarchiveInIds((prev) => {
           const sid = String(id);
           if (!prev.has(sid)) return prev;
@@ -315,12 +520,22 @@ export default function ConversationList({ onNewChat, onOpenConversationInfo, ex
       const sid = String(id);
       if (archivingOutIdRef.current === sid) return;
 
-      const activeBefore = conversations.filter((c) => !archivedIds.has(String(c.id)));
-      const idx = activeBefore.findIndex((c) => String(c.id) === sid);
+      // 仅在「相同分组」内找邻居：跨项目跳走会让用户更困惑
+      const conv = conversations.find((c) => String(c.id) === sid);
+      const pid = conv && typeof conv.flowtask_project_id === 'string' && conv.flowtask_project_id.trim()
+        ? conv.flowtask_project_id.trim()
+        : null;
+      const peers = conversations.filter((c) => {
+        const cpid = typeof c?.flowtask_project_id === 'string' && c.flowtask_project_id.trim()
+          ? c.flowtask_project_id.trim()
+          : null;
+        return cpid === pid && !archivedIds.has(String(c.id));
+      });
+      const idx = peers.findIndex((c) => String(c.id) === sid);
       let neighborId = null;
       if (idx >= 0) {
-        if (idx < activeBefore.length - 1) neighborId = activeBefore[idx + 1].id;
-        else if (idx > 0) neighborId = activeBefore[idx - 1].id;
+        if (idx < peers.length - 1) neighborId = peers[idx + 1].id;
+        else if (idx > 0) neighborId = peers[idx - 1].id;
       }
 
       const preferInstant =
@@ -348,7 +563,7 @@ export default function ConversationList({ onNewChat, onOpenConversationInfo, ex
         else navigate('/');
       }
     },
-    [archivedIds, commitArchiveId, conversationId, conversations, navigate, persistArchived]
+    [archivedIds, commitArchiveId, conversationId, conversations, navigate, persistArchived],
   );
 
   const handleArchiveOutAnimationEnd = useCallback(
@@ -361,7 +576,7 @@ export default function ConversationList({ onNewChat, onOpenConversationInfo, ex
       setArchivingOutId(null);
       commitArchiveId(sid);
     },
-    [commitArchiveId]
+    [commitArchiveId],
   );
 
   const handleUnarchiveConversation = useCallback(
@@ -383,7 +598,7 @@ export default function ConversationList({ onNewChat, onOpenConversationInfo, ex
         });
       }
     },
-    [archivedIds, persistArchived]
+    [archivedIds, persistArchived],
   );
 
   const handleUnarchiveInAnimationEnd = useCallback((e, convId) => {
@@ -398,14 +613,216 @@ export default function ConversationList({ onNewChat, onOpenConversationInfo, ex
     });
   }, []);
 
-  const renderConversationRow = (conv, { archived, archivingOut, unarchiveIn } = {}) => (
+  const toggleProjectExpanded = useCallback((pid) => {
+    setExpandedProjectIdsState((prev) => {
+      const next = new Set(prev);
+      if (next.has(pid)) next.delete(pid);
+      else next.add(pid);
+      setExpandedFlowtaskProjectIds(next);
+      return next;
+    });
+  }, []);
+
+  const toggleProjectArchivedExpanded = useCallback((pid) => {
+    setProjectArchivedExpandedIdsState((prev) => {
+      const next = new Set(prev);
+      if (next.has(pid)) next.delete(pid);
+      else next.add(pid);
+      setProjectArchivedExpandedIds(next);
+      return next;
+    });
+  }, []);
+
+  const toggleGlobalArchivedExpanded = useCallback(() => {
+    setGlobalArchivedExpandedState((prev) => {
+      const next = !prev;
+      setGlobalArchivedSectionExpanded(next);
+      return next;
+    });
+  }, []);
+
+  /**
+   * 把 conversation 移入/移出 FlowTask 项目（projectId === null 表示移出，归到「近期对话」）。
+   * 乐观更新本地 conversations，失败回滚。
+   */
+  const reassignConversationToProject = useCallback(
+    async (convId, targetProjectId) => {
+      const sid = String(convId);
+      const conv = conversations.find((c) => String(c.id) === sid);
+      if (!conv) return false;
+      const prev = typeof conv.flowtask_project_id === 'string' && conv.flowtask_project_id.trim()
+        ? conv.flowtask_project_id.trim()
+        : null;
+      const next = targetProjectId == null ? null : String(targetProjectId).trim();
+      if ((prev || null) === (next || null)) return false;
+
+      // 乐观更新
+      setConversations((list) =>
+        list.map((c) => (String(c.id) === sid ? { ...c, flowtask_project_id: next } : c)),
+      );
+      try {
+        const res = await fetch(`${API_BASE}/conversations/${encodeURIComponent(sid)}/flowtask_project`, {
+          method: 'POST',
+          headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+          body: JSON.stringify({ flowtask_project_id: next }),
+        });
+        if (!res.ok) {
+          let detail = '';
+          try {
+            const j = await res.json();
+            detail = j?.detail || j?.message || '';
+          } catch {
+            /* ignore */
+          }
+          throw new Error(detail || `HTTP ${res.status}`);
+        }
+        // 成功：若移入项目，自动展开
+        if (next) {
+          setExpandedProjectIdsState((p) => {
+            if (p.has(next)) return p;
+            const n = new Set(p);
+            n.add(next);
+            setExpandedFlowtaskProjectIds(n);
+            return n;
+          });
+        }
+        return true;
+      } catch (e) {
+        console.warn('reassign conversation -> project failed:', e);
+        // 回滚
+        setConversations((list) =>
+          list.map((c) => (String(c.id) === sid ? { ...c, flowtask_project_id: prev } : c)),
+        );
+        return false;
+      }
+    },
+    [conversations, getAuthHeaders],
+  );
+
+  const openCreateProjectDialog = useCallback(() => setCreateProjectDialogOpen(true), []);
+  const closeCreateProjectDialog = useCallback(() => setCreateProjectDialogOpen(false), []);
+  const handleProjectCreated = useCallback((proj) => {
+    if (!proj || !proj.id) return;
+    const pid = String(proj.id);
+    // 乐观插入项目列表（按名称简单后置；真实顺序由下一次 GET /api/flowtask/projects 校准）
+    setProjects((prev) => {
+      if (prev.some((p) => String(p.id) === pid)) return prev;
+      return [
+        ...prev,
+        {
+          id: pid,
+          name: proj.name || '(未命名)',
+          description: proj.description || '',
+          conversation_count: 0,
+        },
+      ];
+    });
+    setExpandedProjectIdsState((p) => {
+      if (p.has(pid)) return p;
+      const n = new Set(p);
+      n.add(pid);
+      setExpandedFlowtaskProjectIds(n);
+      return n;
+    });
+    // 通知其他订阅者刷新
+    window.dispatchEvent(new Event('flowtask-projects-changed'));
+  }, []);
+
+  /** 拖拽辅助：从 DataTransfer 取出会话 id，找不到则回退到 ref */
+  const readDraggedConversationId = useCallback((e) => {
+    try {
+      const fromDt = e.dataTransfer?.getData('application/x-flops-conversation-id');
+      if (fromDt) return fromDt;
+    } catch {
+      /* dragover 阶段大多浏览器无法读取，故有 ref 回退 */
+    }
+    return dragSourceConvIdRef.current;
+  }, []);
+
+  const handleConversationDragStart = useCallback((e, convId) => {
+    const sid = String(convId);
+    dragSourceConvIdRef.current = sid;
+    try {
+      e.dataTransfer.effectAllowed = 'move';
+      e.dataTransfer.setData('application/x-flops-conversation-id', sid);
+      e.dataTransfer.setData('text/plain', sid);
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
+  const handleConversationDragEnd = useCallback(() => {
+    dragSourceConvIdRef.current = null;
+    setDropTarget(null);
+  }, []);
+
+  const isDragInProgress = useCallback(() => Boolean(dragSourceConvIdRef.current), []);
+
+  const handleProjectRowDragOver = useCallback(
+    (e, projectId) => {
+      if (!isDragInProgress()) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'move';
+      const key = `project:${String(projectId)}`;
+      setDropTarget((prev) => (prev === key ? prev : key));
+    },
+    [isDragInProgress],
+  );
+
+  const handleProjectRowDragLeave = useCallback((e, projectId) => {
+    const key = `project:${String(projectId)}`;
+    setDropTarget((prev) => (prev === key ? null : prev));
+  }, []);
+
+  const handleProjectRowDrop = useCallback(
+    async (e, projectId) => {
+      if (!isDragInProgress()) return;
+      e.preventDefault();
+      const sid = readDraggedConversationId(e);
+      setDropTarget(null);
+      dragSourceConvIdRef.current = null;
+      if (sid) await reassignConversationToProject(sid, String(projectId));
+    },
+    [isDragInProgress, readDraggedConversationId, reassignConversationToProject],
+  );
+
+  const handleRecentSectionDragOver = useCallback(
+    (e) => {
+      if (!isDragInProgress()) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'move';
+      setDropTarget((prev) => (prev === 'recent' ? prev : 'recent'));
+    },
+    [isDragInProgress],
+  );
+
+  const handleRecentSectionDragLeave = useCallback(() => {
+    setDropTarget((prev) => (prev === 'recent' ? null : prev));
+  }, []);
+
+  const handleRecentSectionDrop = useCallback(
+    async (e) => {
+      if (!isDragInProgress()) return;
+      e.preventDefault();
+      const sid = readDraggedConversationId(e);
+      setDropTarget(null);
+      dragSourceConvIdRef.current = null;
+      if (sid) await reassignConversationToProject(sid, null);
+    },
+    [isDragInProgress, readDraggedConversationId, reassignConversationToProject],
+  );
+
+  const renderConversationRow = (conv, { archived, archivingOut, unarchiveIn, indented } = {}) => (
     <div
       className={`conversation-item ${conversationId === conv.id ? 'active' : ''}${
         archived ? ' conversation-item--archived' : ''
       }${archivingOut ? ' conversation-item--archiving-out' : ''}${
         unarchiveIn ? ' conversation-item--unarchive-in' : ''
-      }`}
+      }${indented ? ' conversation-item--indented' : ''}`}
       aria-busy={archivingOut ? true : undefined}
+      draggable={!archivingOut && !unarchiveIn}
+      onDragStart={(ev) => handleConversationDragStart(ev, conv.id)}
+      onDragEnd={handleConversationDragEnd}
       onClick={(ev) =>
         !archivingOut && !unarchiveIn && handleConversationClick(ev, conv.id)
       }
@@ -530,19 +947,172 @@ export default function ConversationList({ onNewChat, onOpenConversationInfo, ex
     </div>
   );
 
+  const listRows = useMemo(
+    () =>
+      buildSidebarRows({
+        projects,
+        conversations,
+        archivedIds,
+        expandedProjectIds,
+        projectArchivedExpandedIds,
+        globalArchivedExpanded,
+      }),
+    [projects, conversations, archivedIds, expandedProjectIds, projectArchivedExpandedIds, globalArchivedExpanded],
+  );
+
+  const initialLoadBlocking = loading && conversations.length === 0;
+
+  const virtualizer = useVirtualizer({
+    count: initialLoadBlocking ? 0 : listRows.length,
+    getScrollElement: () => scrollParentRef.current,
+    estimateSize: (i) => estimateRowSize(listRows[i]),
+    overscan: 12,
+    getItemKey: (index) => {
+      const row = listRows[index];
+      return row ? row.key : `row-${index}`;
+    },
+  });
+
+  const renderRow = (row) => {
+    if (!row) return null;
+    switch (row.type) {
+      case 'section-header': {
+        const isRecent = row.key === 'sh-recent';
+        const isDropTarget = isRecent && dropTarget === 'recent';
+        return (
+          <div
+            className={`sidebar-section-header${
+              isRecent ? ' sidebar-section-header--droppable' : ''
+            }${isDropTarget ? ' sidebar-section-header--drop-active' : ''}`}
+            onDragOver={isRecent ? handleRecentSectionDragOver : undefined}
+            onDragLeave={isRecent ? handleRecentSectionDragLeave : undefined}
+            onDrop={isRecent ? handleRecentSectionDrop : undefined}
+          >
+            {row.text}
+            {isRecent ? <span className="sidebar-section-header-drop-hint">放到这里 = 移出项目</span> : null}
+          </div>
+        );
+      }
+      case 'empty-hint':
+        return <div className="sidebar-empty-hint">{row.text}</div>;
+      case 'project-row': {
+        const p = row.project;
+        const expanded = row.expanded;
+        const pid = String(p.id);
+        const isDropTarget = dropTarget === `project:${pid}`;
+        return (
+          <div
+            className={`sidebar-project-row-wrap${
+              isDropTarget ? ' sidebar-project-row-wrap--drop-active' : ''
+            }`}
+            onDragOver={(e) => handleProjectRowDragOver(e, pid)}
+            onDragLeave={(e) => handleProjectRowDragLeave(e, pid)}
+            onDrop={(e) => handleProjectRowDrop(e, pid)}
+          >
+            <button
+              type="button"
+              className={`sidebar-project-row${expanded ? ' sidebar-project-row--expanded' : ''}`}
+              onClick={() => toggleProjectExpanded(pid)}
+              aria-expanded={expanded}
+              title={p.description || p.name}
+            >
+              <ChevronRight
+                className={`sidebar-project-row-caret${expanded ? ' sidebar-project-row-caret--open' : ''}`}
+                size={14}
+                strokeWidth={2.5}
+                aria-hidden
+              />
+              <Folder size={14} strokeWidth={2} aria-hidden className="sidebar-project-row-icon" />
+              <span className="sidebar-project-row-name">{p.name || '(未命名)'}</span>
+              <span className="sidebar-project-row-count">{row.count}</span>
+            </button>
+            <button
+              type="button"
+              className="sidebar-project-row-add"
+              onClick={(e) => {
+                e.stopPropagation();
+                onNewChat?.({ flowtaskProjectId: pid });
+              }}
+              title="在该项目下新建对话"
+              aria-label="在该项目下新建对话"
+            >
+              <Plus size={14} strokeWidth={2.5} aria-hidden />
+            </button>
+          </div>
+        );
+      }
+      case 'project-archived-toggle': {
+        const expanded = row.expanded;
+        return (
+          <button
+            type="button"
+            className="sidebar-project-archived-toggle"
+            onClick={() => toggleProjectArchivedExpanded(String(row.projectId))}
+            aria-expanded={expanded}
+          >
+            <ChevronRight
+              className={`sidebar-project-archived-toggle-caret${expanded ? ' sidebar-project-archived-toggle-caret--open' : ''}`}
+              size={12}
+              strokeWidth={2.5}
+              aria-hidden
+            />
+            <Archive size={12} strokeWidth={2} aria-hidden />
+            <span>已归档</span>
+            <span className="sidebar-project-archived-toggle-count">· {row.count}</span>
+          </button>
+        );
+      }
+      case 'global-archived-toggle': {
+        const expanded = row.expanded;
+        return (
+          <button
+            type="button"
+            className="sidebar-global-archived-toggle"
+            onClick={toggleGlobalArchivedExpanded}
+            aria-expanded={expanded}
+          >
+            <ChevronRight
+              className={`sidebar-global-archived-toggle-caret${expanded ? ' sidebar-global-archived-toggle-caret--open' : ''}`}
+              size={14}
+              strokeWidth={2.5}
+              aria-hidden
+            />
+            <Archive size={14} strokeWidth={2} aria-hidden />
+            <span>已归档</span>
+            <span className="sidebar-global-archived-toggle-count">· {row.count}</span>
+          </button>
+        );
+      }
+      case 'create-project-placeholder':
+        return (
+          <button
+            type="button"
+            className="sidebar-create-project-placeholder sidebar-create-project-placeholder--enabled"
+            onClick={openCreateProjectDialog}
+            title="新建 FlowTask 项目"
+          >
+            <Plus size={14} strokeWidth={2} aria-hidden />
+            <span>新建项目</span>
+          </button>
+        );
+      case 'conversation': {
+        const conv = row.conv;
+        const archived = row.archived;
+        const archivingOut = !archived && String(conv.id) === archivingOutId;
+        const unarchiveIn = !archived && unarchiveInIds.has(String(conv.id));
+        const indented = !!row.projectId;
+        return renderConversationRow(conv, { archived, archivingOut, unarchiveIn, indented });
+      }
+      default:
+        return null;
+    }
+  };
+
   let listBody = null;
   if (initialLoadBlocking) {
     listBody = <div className="loading">加载中...</div>;
-  } else if (conversations.length === 0) {
-    listBody = <div className="empty">还没有对话</div>;
   } else if (listRows.length === 0) {
-    if (listView === 'archived') {
-      listBody = <div className="empty">暂无已归档对话</div>;
-    } else if (archivedConversations.length > 0) {
-      listBody = <div className="empty">暂无未归档对话</div>;
-    } else {
-      listBody = <div className="empty">还没有对话</div>;
-    }
+    listBody = <div className="empty">还没有对话</div>;
   } else {
     const v = virtualizer;
     listBody = (
@@ -555,17 +1125,21 @@ export default function ConversationList({ onNewChat, onOpenConversationInfo, ex
         }}
       >
         {v.getVirtualItems().map((vi) => {
-          const conv = listRows[vi.index];
-          if (!conv) return null;
-          const archived = listView === 'archived';
-          const archivingOut = !archived && String(conv.id) === archivingOutId;
-          const unarchiveIn = !archived && unarchiveInIds.has(String(conv.id));
+          const row = listRows[vi.index];
+          if (!row) return null;
+          let extraRowClass = '';
+          if (row.type === 'conversation') {
+            const conv = row.conv;
+            const archived = row.archived;
+            const archivingOut = !archived && String(conv.id) === archivingOutId;
+            const unarchiveIn = !archived && unarchiveInIds.has(String(conv.id));
+            if (archivingOut) extraRowClass += ' conversation-list-virtual-row--archiving-out';
+            if (unarchiveIn) extraRowClass += ' conversation-list-virtual-row--unarchive-in';
+          }
           return (
             <div
               key={String(vi.key)}
-              className={`conversation-list-virtual-row${
-                archivingOut ? ' conversation-list-virtual-row--archiving-out' : ''
-              }${unarchiveIn ? ' conversation-list-virtual-row--unarchive-in' : ''}`}
+              className={`conversation-list-virtual-row conversation-list-virtual-row--${row.type}${extraRowClass}`}
               data-index={vi.index}
               ref={v.measureElement}
               style={{
@@ -576,7 +1150,7 @@ export default function ConversationList({ onNewChat, onOpenConversationInfo, ex
                 transform: `translateY(${vi.start}px)`,
               }}
             >
-              {renderConversationRow(conv, { archived, archivingOut, unarchiveIn })}
+              {renderRow(row)}
             </div>
           );
         })}
@@ -596,30 +1170,19 @@ export default function ConversationList({ onNewChat, onOpenConversationInfo, ex
         className="conversation-list-content"
         onScroll={handleConversationListScroll}
       >
-        {listView === 'archived' ? (
-          <div className="conversation-list-archived-bar" role="toolbar" aria-label="已归档">
-            <div className="conversation-list-archived-bar-main">
-              已归档：
-              <Archive
-                className="conversation-list-archived-bar-inline-icon"
-                size={14}
-                strokeWidth={2}
-                aria-hidden
-              />
-              <span className="conversation-list-archived-bar-suffix">{archivedConversations.length}</span>
-            </div>
-            <button
-              type="button"
-              className="conversation-list-archived-bar-close"
-              onClick={() => setListView('active')}
-              aria-label="关闭已归档列表"
-            >
-              <X size={16} strokeWidth={2} aria-hidden />
-            </button>
+        {projectsError ? (
+          <div className="sidebar-projects-error" role="status">
+            FlowTask 项目暂不可用
           </div>
         ) : null}
         {listBody}
       </div>
+      <FlowtaskCreateProjectModal
+        open={createProjectDialogOpen}
+        onClose={closeCreateProjectDialog}
+        onCreated={handleProjectCreated}
+        getAuthHeaders={getAuthHeaders}
+      />
     </div>
   );
 }
