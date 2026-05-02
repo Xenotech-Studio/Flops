@@ -360,6 +360,15 @@ export default function FlowtaskProjectDetailPage({ projectId, getAuthHeaders, o
                   <button
                     type="button"
                     className="flowtask-project-detail-conv-toolbar-btn"
+                    onClick={handleNewConvInProject}
+                    title="在项目根下新建对话"
+                  >
+                    <Plus size={16} strokeWidth={2.5} aria-hidden />
+                    <span>新建对话</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="flowtask-project-detail-conv-toolbar-btn"
                     onClick={() => setCreateFolderOpen(true)}
                     title="新建文件夹"
                   >
@@ -436,25 +445,11 @@ export default function FlowtaskProjectDetailPage({ projectId, getAuthHeaders, o
                       >
                         {activeFolderScopeId == null ? (
                           <>
-                            <div className="flowtask-project-detail-folder-panel-toolbar flowtask-project-detail-folder-panel-toolbar--default">
-                              <span className="flowtask-project-detail-folder-panel-hint">
-                                未放入文件夹的对话
-                              </span>
-                              <button
-                                type="button"
-                                className="flowtask-project-detail-folder-panel-new"
-                                onClick={handleNewConvInProject}
-                                title="在项目根下新建对话"
-                              >
-                                <Plus size={14} strokeWidth={2.5} aria-hidden />
-                                <span>新建对话</span>
-                              </button>
-                            </div>
                             {activeFolderConversations.length === 0 ? (
                               <p className="flowtask-project-detail-folder-empty">
                                 {convSearch.trim()
                                   ? '没有匹配的对话'
-                                  : '暂无未分组的对话（可拖入侧栏或新建）'}
+                                  : '暂无未分组的对话（可拖入侧栏，或使用上方「新建对话」）'}
                               </p>
                             ) : (
                               <ul className="flowtask-project-detail-conv-list">
