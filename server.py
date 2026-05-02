@@ -88,6 +88,7 @@ from tools.general.tools import get_current_time_handler, get_moon_phase_handler
 from tools.memory_recall import memory_recall_handler
 from tools.flowtask.client import (
     create_project_in_flowtask,
+    get_project_from_flowtask,
     get_projects_from_flowtask,
 )
 from tools.flowtask.tools import (
@@ -15085,6 +15086,47 @@ async def list_flowtask_projects_for_sidebar(
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"FlowTask 服务暂不可用: {e}")
     return {"projects": _filter_visible_flowtask_projects(user_id, projects)}
+
+
+@app.get("/api/flowtask/projects/{project_id}")
+async def get_flowtask_project_detail(
+    project_id: str,
+    user_id: str = Depends(get_current_user_id),
+):
+    """
+    单个 FlowTask 项目详情：先校验当前用户拥有该项目（且非 personal），再透传 FlowTask 数据并附加 conversation_count。
+    """
+    token = get_user_access_token(user_id)
+    if not token:
+        raise HTTPException(status_code=401, detail="无法获取用户的访问令牌")
+
+    pid = str(project_id or "").strip()
+    if not pid:
+        raise HTTPException(status_code=400, detail="project_id 不能为空")
+    if is_personal_flowtask_project_id(user_id, pid):
+        raise HTTPException(status_code=404, detail="Project not found")
+
+    try:
+        owned = await _fetch_user_flowtask_project_id_set(user_id)
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"校验项目权限失败: {e}")
+    if pid not in owned:
+        raise HTTPException(status_code=404, detail="Project not found or access denied")
+
+    try:
+        raw = await get_project_from_flowtask(pid)
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=str(e))
+
+    visible = _filter_visible_flowtask_projects(user_id, [raw])
+    if not visible:
+        raise HTTPException(status_code=404, detail="Project not found")
+    merged = dict(visible[0])
+    if isinstance(raw, dict):
+        u = raw.get("users")
+        if isinstance(u, list):
+            merged["users"] = [str(x) for x in u if x is not None]
+    return {"project": merged}
 
 
 @app.post("/api/flowtask/projects")

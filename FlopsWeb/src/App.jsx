@@ -95,10 +95,20 @@ function ChatPersistentLayout() {
     navigate(to, { replace: true });
   }, [navigate]);
 
+  const routeFlowtaskProjectId = useMemo(() => {
+    const m = /^\/project\/([^/]+)\/?$/.exec(location.pathname || '');
+    if (!m) return undefined;
+    try {
+      return decodeURIComponent(m[1]);
+    } catch {
+      return m[1];
+    }
+  }, [location.pathname]);
+
   return (
     <>
       <Outlet />
-      <Chat routeConversationId={routeConversationId} />
+      <Chat routeConversationId={routeConversationId} routeFlowtaskProjectId={routeFlowtaskProjectId} />
       {showSettingsModal ? <SettingsModalOverlay onClose={closeSettingsModal} /> : null}
     </>
   );
@@ -124,6 +134,7 @@ function AppRoutes() {
       >
         <Route index element={null} />
         <Route path="c/:conversationId" element={null} />
+        <Route path="project/:projectId" element={null} />
         <Route path="settings/*" element={null} />
       </Route>
       <Route

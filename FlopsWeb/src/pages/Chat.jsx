@@ -30,6 +30,7 @@ import {
   getReadyAttachmentsForSend,
 } from '../utils/chatImageAttachments.js';
 import ConversationList from '../components/ConversationList';
+import FlowtaskProjectDetailPage from '../components/FlowtaskProjectDetailPage.jsx';
 import ChatMessagesThread from '../components/ChatMessagesThread.jsx';
 import ComposerContextRing from '../components/ComposerContextRing.jsx';
 import MiniSlateComposer from '../components/MiniSlateComposer.jsx';
@@ -302,7 +303,7 @@ function scrollChatToContextCompressCentered(messagesEndRef) {
   container.scrollTo({ top: Math.min(maxScroll, Math.max(0, target)), behavior: "smooth" });
 }
 
-export default function Chat({ routeConversationId }) {
+export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   const params = useParams();
   /** 与 App 中 pathless layout 配合：Chat 挂在父级时 useParams 拿不到 c/:id，需由父传入 */
   const conversationId =
@@ -3625,7 +3626,11 @@ export default function Chat({ routeConversationId }) {
         }`}
         style={{ width: `${conversationSidebarWidth}px` }}
       >
-        <ConversationList onNewChat={handleNewChat} expandArchivedSignal={expandArchivedSeq} />
+        <ConversationList
+          onNewChat={handleNewChat}
+          expandArchivedSignal={expandArchivedSeq}
+          activeFlowtaskProjectId={routeFlowtaskProjectId}
+        />
         <AccountMenu
           user={user}
           onLogout={logout}
@@ -3649,6 +3654,13 @@ export default function Chat({ routeConversationId }) {
         agentIds={agentIds}
       />
       <div className="chat-main">
+        {routeFlowtaskProjectId ? (
+          <FlowtaskProjectDetailPage
+            projectId={routeFlowtaskProjectId}
+            getAuthHeaders={getAuthHeaders}
+          />
+        ) : (
+          <>
         <div className="chat-header">
           <div className="chat-header-title-block">
             <div className="chat-header-title-row">
@@ -4115,6 +4127,8 @@ export default function Chat({ routeConversationId }) {
           ) : null}
           </>
         </FlowDocItemMetaProvider>
+        </>
+        )}
       </div>
     </div>
   );
