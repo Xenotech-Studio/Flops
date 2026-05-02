@@ -256,34 +256,55 @@
   min-width: 0;
 }
 
+/* Project 行右侧操作（+文件夹 / +对话）：不占行宽，hover 时悬浮覆盖 count；
+ * 与对话行 .conversation-item-action-slot 同套思路。 */
+.sidebar-project-row-actions {
+  position: absolute;
+  right: 2px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: flex;
+  align-items: center;
+  gap: 0;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+
+.sidebar-project-row-wrap:hover .sidebar-project-row-actions,
+.sidebar-project-row-wrap:focus-within .sidebar-project-row-actions {
+  opacity: 1;
+  pointer-events: auto;
+}
+
 .sidebar-project-row-add {
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 26px;
-  min-height: 26px;
-  height: auto;
-  padding: 2px 0;
-  box-sizing: border-box;
-  margin-right: 2px;
+  width: 24px;
+  height: 24px;
   flex-shrink: 0;
-  background: transparent;
+  padding: 0;
+  box-sizing: border-box;
+  background: color-mix(in srgb, var(--sidebar-list-hover) 80%, var(--color-bg));
   border: none;
   border-radius: 4px;
   color: var(--color-text-muted);
   cursor: pointer;
-  opacity: 0;
-  transition: opacity 0.12s ease, background 0.12s ease, color 0.12s ease;
+  transition: background 0.12s ease, color 0.12s ease;
 }
 
-.sidebar-project-row-wrap:hover .sidebar-project-row-add,
-.sidebar-project-row-add:focus-visible {
-  opacity: 1;
+.sidebar-project-row-wrap--active .sidebar-project-row-add {
+  background: color-mix(in srgb, var(--sidebar-list-active) 80%, var(--color-bg));
 }
 
 .sidebar-project-row-add:hover {
-  background: color-mix(in srgb, var(--color-text) 8%, transparent);
+  background: color-mix(in srgb, var(--sidebar-list-hover) 88%, black);
   color: var(--color-text-body);
+}
+
+.sidebar-project-row-wrap--active .sidebar-project-row-add:hover {
+  background: color-mix(in srgb, var(--sidebar-list-active) 88%, black);
 }
 
 .sidebar-project-row-caret {
