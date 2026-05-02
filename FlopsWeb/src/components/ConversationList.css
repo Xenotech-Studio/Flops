@@ -146,6 +146,7 @@
   align-items: center;
   gap: 2px;
   margin: 1px 0;
+  padding: 3px 0;
   border-radius: 6px;
   /* 不对 background 做 transition：drop 高亮的边框是瞬时绘制，若背景再缓动会先看到边框再看到底色（暗色下像「先黑后灰」） */
 }
@@ -167,10 +168,12 @@
   align-items: center;
   justify-content: center;
   width: 26px;
-  height: 32px;
+  min-height: 30px;
+  height: auto;
   flex-shrink: 0;
   margin-left: 4px;
-  padding: 0;
+  padding: 4px 0;
+  box-sizing: border-box;
   border: none;
   border-radius: 6px;
   background: transparent;
@@ -194,8 +197,10 @@
   flex: 1;
   align-items: center;
   gap: 6px;
-  height: 32px;
-  padding: 0 6px 0 4px;
+  min-height: 30px;
+  height: auto;
+  padding: 4px 6px 4px 4px;
+  box-sizing: border-box;
   background: transparent;
   border: none;
   border-radius: 6px;
@@ -211,8 +216,11 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 24px;
-  height: 24px;
+  width: 26px;
+  min-height: 26px;
+  height: auto;
+  padding: 4px 0;
+  box-sizing: border-box;
   margin-right: 4px;
   flex-shrink: 0;
   background: transparent;

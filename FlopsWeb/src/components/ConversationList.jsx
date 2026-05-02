@@ -29,7 +29,7 @@ function openConversationInNewBrowserTab(conversationId) {
 const ROW_ESTIMATE_PX = {
   conversation: 58,
   'section-header': 30,
-  'project-row': 36,
+  'project-row': 46,
   'project-archived-toggle': 28,
   'global-archived-toggle': 32,
   'create-project-placeholder': 36,
