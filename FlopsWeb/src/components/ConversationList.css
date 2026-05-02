@@ -10,9 +10,7 @@
   --sidebar-conv-indent: 18px;
   --sidebar-conv-item-padding-x: 10px;
   --sidebar-nested-text-inset: calc(var(--sidebar-conv-indent) + var(--sidebar-conv-item-padding-x));
-  /* 项目行：chevron 列 + gap 后，主列左 padding 使文件夹左缘落在 nested 标题文字左缘 */
-  --sidebar-project-chevron-col: 20px;
-  --sidebar-project-chevron-gap: 6px;
+  /* 项目行：chevron 占满 [行左缘, 文件夹左缘) 整段宽度，箭头在该段内水平居中 */
 }
 
 .conversation-list-header {
@@ -151,7 +149,7 @@
   position: relative;
   display: flex;
   align-items: center;
-  gap: var(--sidebar-project-chevron-gap, 6px);
+  gap: 0;
   margin: 1px 0;
   padding: 2px 0;
   border-radius: 6px;
@@ -174,7 +172,8 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  width: var(--sidebar-project-chevron-col, 20px);
+  /* 与嵌套对话标题左缘对齐：本列右缘即文件夹左缘，箭头在 [行左, 文件夹左] 区间水平居中 */
+  width: var(--sidebar-nested-text-inset);
   min-height: 24px;
   height: auto;
   flex-shrink: 0;
@@ -206,12 +205,7 @@
   gap: 6px;
   min-height: 24px;
   height: auto;
-  /* chevron + gap + pl = --sidebar-nested-text-inset → 文件夹与嵌套对话标题左缘对齐 */
-  padding: 2px 6px 2px
-    calc(
-      var(--sidebar-nested-text-inset) - var(--sidebar-project-chevron-col) -
-        var(--sidebar-project-chevron-gap)
-    );
+  padding: 2px 6px 2px 0;
   box-sizing: border-box;
   background: transparent;
   border: none;
