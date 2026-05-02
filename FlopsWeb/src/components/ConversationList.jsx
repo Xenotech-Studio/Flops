@@ -1613,7 +1613,7 @@ export default function ConversationList({
             </button>
             {renaming ? (
               <div className="sidebar-folder-row sidebar-folder-row--editing">
-                <Folder size={13} strokeWidth={2} aria-hidden className="sidebar-folder-row-icon" />
+                <Folder size={14} strokeWidth={2} aria-hidden className="sidebar-folder-row-icon" />
                 <input
                   type="text"
                   className="sidebar-folder-row-rename-input"
@@ -1651,7 +1651,7 @@ export default function ConversationList({
                 }}
                 title={f.name || '(未命名)'}
               >
-                <Folder size={13} strokeWidth={2} aria-hidden className="sidebar-folder-row-icon" />
+                <Folder size={14} strokeWidth={2} aria-hidden className="sidebar-folder-row-icon" />
                 <span className="sidebar-folder-row-name">{f.name || '(未命名)'}</span>
                 <span className="sidebar-folder-row-count">{row.count}</span>
               </button>
