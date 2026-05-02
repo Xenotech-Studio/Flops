@@ -540,7 +540,7 @@
 
 .conversation-item {
   position: relative;
-  padding: 8px 10px 8px 10px;
+  padding: 4px 10px;
   margin-bottom: 2px;
   border-radius: 8px;
   cursor: pointer;
@@ -560,7 +560,7 @@
   display: flex;
   align-items: center;
   gap: 6px;
-  margin-bottom: 0.25rem;
+  margin-bottom: 0;
   /* 关闭按钮 position:absolute，不占文档流；不再为右侧预留 2rem，标题可多占宽度 */
   padding-right: 0;
   min-width: 0;
@@ -616,11 +616,6 @@
   color: #16a34a;
 }
 
-.conversation-meta {
-  font-size: 12px;
-  color: var(--color-text-muted);
-}
-
 .conversation-item--archived .archive-button {
   display: none;
 }
@@ -649,7 +644,8 @@
 /* 占位层：原删除键为 right:4 + width:24 → 左缘距容器右 28px，与归档右缘相接；两槽均 28px 宽会向左多占 4px 与归档重叠 */
 .conversation-item-action-slot {
   position: absolute;
-  top: 6px;
+  top: 50%;
+  transform: translateY(-50%);
   z-index: 2;
   display: inline-flex;
   align-items: center;
