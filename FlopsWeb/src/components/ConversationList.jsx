@@ -27,7 +27,7 @@ function openConversationInNewBrowserTab(conversationId) {
 
 /** 异构虚拟行的粗略高度估算（measureElement 会矫正）*/
 const ROW_ESTIMATE_PX = {
-  conversation: 50,
+  conversation: 52,
   'section-header': 30,
   'project-row': 46,
   'project-archived-toggle': 28,
