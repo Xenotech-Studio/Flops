@@ -35,7 +35,7 @@ function avatarInitial(u) {
 /**
  * 账户下拉菜单：设置 / 用量统计 / 可用设备；用量与设备走设置弹窗对应分区；退出登录带确认。
  * @param {'header'|'sidebar'} [props.variant] — sidebar：左下角头像行 + 菜单向上展开（对齐 FlowDoc 侧栏底栏）
- * @param {() => void} [props.onOpenArchivedConversations] — 仅聊天侧栏：展开会话列表中的「已归档」区块
+ * @param {() => void} [props.onOpenArchivedConversations] — 仅聊天侧栏：切换到「仅已归档对话」筛选列表
  */
 export default function AccountMenu({
   user,

@@ -786,7 +786,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     return clampConversationSidebarWidthPx(CONVERSATION_SIDEBAR_DEFAULT_PX);
   });
   const [conversationSidebarResizing, setConversationSidebarResizing] = useState(false);
-  /** 底栏账户菜单「已归档的对话」：递增以驱动侧栏展开已归档区块并滚入视窗 */
+  /** 底栏账户菜单「已归档的对话」：递增以切换侧栏为「仅已归档」筛选视图 */
   const [expandArchivedSeq, setExpandArchivedSeq] = useState(0);
   const conversationSidebarResizeStartX = useRef(0);
   const conversationSidebarResizeStartWidth = useRef(0);
