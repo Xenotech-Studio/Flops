@@ -415,7 +415,7 @@
 
 .conversation-list-virtual-row {
   box-sizing: border-box;
-  padding-bottom: 1px;
+  padding-bottom: 2px;
   /* 条数变化时虚拟行 translateY 平滑补位；滚动中由 .conversation-list-content--scroll-driving 禁用，避免拖拽滞后 */
   --conv-list-row-y-duration: 0.32s;
   transition: transform var(--conv-list-row-y-duration) cubic-bezier(0.33, 1, 0.68, 1);
@@ -540,8 +540,8 @@
 
 .conversation-item {
   position: relative;
-  padding: 5px 10px 4px 10px;
-  margin-bottom: 1px;
+  padding: 8px 10px 8px 10px;
+  margin-bottom: 2px;
   border-radius: 8px;
   cursor: pointer;
   transition: background 0.12s ease;
@@ -560,7 +560,7 @@
   display: flex;
   align-items: center;
   gap: 6px;
-  margin-bottom: 1px;
+  margin-bottom: 2px;
   /* 关闭按钮 position:absolute，不占文档流；不再为右侧预留 2rem，标题可多占宽度 */
   padding-right: 0;
   min-width: 0;
@@ -577,7 +577,7 @@
 }
 
 .conversation-title {
-  font-size: 13px;
+  font-size: 14px;
   font-weight: 500;
   flex: 1;
   min-width: 0;
@@ -585,7 +585,6 @@
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--color-text-body);
-  line-height: 1.25;
 }
 
 .inbox-run-spinner {
@@ -618,10 +617,9 @@
 }
 
 .conversation-meta {
-  font-size: 10px;
-  line-height: 1.2;
+  font-size: 11px;
+  line-height: 1.25;
   color: var(--color-text-muted);
-  letter-spacing: 0.01em;
 }
 
 .conversation-item--archived .archive-button {
@@ -652,7 +650,7 @@
 /* 占位层：原删除键为 right:4 + width:24 → 左缘距容器右 28px，与归档右缘相接；两槽均 28px 宽会向左多占 4px 与归档重叠 */
 .conversation-item-action-slot {
   position: absolute;
-  top: 4px;
+  top: 6px;
   z-index: 2;
   display: inline-flex;
   align-items: center;
