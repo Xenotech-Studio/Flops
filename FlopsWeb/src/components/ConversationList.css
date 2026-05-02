@@ -110,7 +110,8 @@
 .sidebar-section-header {
   display: flex;
   align-items: center;
-  height: 26px;
+  gap: 0;
+  min-height: 26px;
   padding: 0 8px;
   margin-top: 6px;
   margin-bottom: 2px;
@@ -120,6 +121,40 @@
   text-transform: uppercase;
   color: var(--color-text-muted);
   user-select: none;
+}
+
+.sidebar-section-header-title {
+  flex-shrink: 0;
+}
+
+.sidebar-section-header-create-project {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  flex-shrink: 0;
+  margin-left: auto;
+  margin-right: -2px;
+  padding: 0;
+  box-sizing: border-box;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--color-text-muted);
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.12s ease, background 0.12s ease, color 0.12s ease;
+}
+
+.sidebar-section-header:hover .sidebar-section-header-create-project,
+.sidebar-section-header-create-project:focus-visible {
+  opacity: 1;
+}
+
+.sidebar-section-header-create-project:hover {
+  background: color-mix(in srgb, var(--color-text) 8%, transparent);
+  color: var(--color-text-body);
 }
 
 .sidebar-empty-hint {
@@ -151,7 +186,7 @@
   align-items: center;
   gap: 0;
   margin: 1px 0;
-  padding: 5px 0;
+  padding: 2px 0;
   border-radius: 6px;
   /* 不对 background 做 transition：drop 高亮的边框是瞬时绘制，若背景再缓动会先看到边框再看到底色（暗色下像「先黑后灰」） */
 }
@@ -174,11 +209,11 @@
   justify-content: center;
   /* 与嵌套对话标题左缘对齐：本列右缘即文件夹左缘，箭头在 [行左, 文件夹左] 区间水平居中 */
   width: var(--sidebar-nested-text-inset);
-  min-height: 32px;
+  min-height: 26px;
   height: auto;
   flex-shrink: 0;
   margin-left: 0;
-  padding: 5px 0;
+  padding: 2px 0;
   box-sizing: border-box;
   border: none;
   border-radius: 6px;
@@ -203,9 +238,9 @@
   flex: 1;
   align-items: center;
   gap: 6px;
-  min-height: 32px;
+  min-height: 26px;
   height: auto;
-  padding: 5px 6px 5px 0;
+  padding: 2px 6px 2px 0;
   box-sizing: border-box;
   background: transparent;
   border: none;
@@ -223,9 +258,9 @@
   align-items: center;
   justify-content: center;
   width: 26px;
-  min-height: 30px;
+  min-height: 26px;
   height: auto;
-  padding: 4px 0;
+  padding: 2px 0;
   box-sizing: border-box;
   margin-right: 2px;
   flex-shrink: 0;
@@ -343,39 +378,7 @@
   margin-left: -2px;
 }
 
-.sidebar-create-project-placeholder {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  width: 100%;
-  height: 30px;
-  padding: 0 10px;
-  margin: 2px 0 4px;
-  background: transparent;
-  border: 1px dashed var(--color-border);
-  border-radius: 6px;
-  font-size: 12px;
-  color: var(--color-text-muted);
-  cursor: pointer;
-  text-align: left;
-  transition: background 0.12s ease, border-color 0.12s ease;
-}
-
-.sidebar-create-project-placeholder:not(:disabled):hover {
-  background: var(--sidebar-list-hover);
-  border-color: var(--color-border-strong);
-  color: var(--color-text-body);
-}
-
-.sidebar-create-project-placeholder:disabled {
-  cursor: default;
-  opacity: 0.7;
-}
-
-.sidebar-create-project-placeholder--enabled:not(:disabled) {
-  border-style: dashed;
-  color: var(--color-text-muted);
-}
+/* 新建项目：分区标题「项目」右侧加号（原虚线独占行已移除） */
 
 /* 项目下会话：左缘缩进，让层级更清晰（与 --sidebar-conv-indent 同源） */
 .conversation-item--indented {

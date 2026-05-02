@@ -29,10 +29,9 @@ function openConversationInNewBrowserTab(conversationId) {
 const ROW_ESTIMATE_PX = {
   conversation: 52,
   'section-header': 30,
-  'project-row': 48,
+  'project-row': 36,
   'project-archived-toggle': 24,
   'global-archived-toggle': 32,
-  'create-project-placeholder': 36,
   'empty-hint': 36,
 };
 
@@ -51,7 +50,6 @@ const LIST_SCROLL_LAYOUT_TRANSITION_IDLE_MS = 140;
  *   { type: 'section-header', key, text }
  *   { type: 'project-row', key, project, expanded, count }   // count = 该项目下「未归档」会话数
  *   { type: 'project-archived-toggle', key, projectId, expanded, count }
- *   { type: 'create-project-placeholder', key }              // PR 3 才会替换为可点击按钮
  *   { type: 'conversation', key, conv, archived, projectId? } // projectId 仅用于子级缩进/样式
  *   { type: 'global-archived-toggle', key, expanded, count }
  *   { type: 'empty-hint', key, text }
@@ -144,8 +142,6 @@ function buildSidebarRows({
       }
     }
   }
-
-  rows.push({ type: 'create-project-placeholder', key: 'create-project' });
 
   rows.push({ type: 'section-header', key: 'sh-recent', text: '近期对话' });
   if (recentActive.length === 0) {
@@ -1010,6 +1006,7 @@ export default function ConversationList({
     if (!row) return null;
     switch (row.type) {
       case 'section-header': {
+        const isProjects = row.key === 'sh-projects';
         const isRecent = row.key === 'sh-recent';
         const isDropTarget = isRecent && dropTarget === 'recent';
         return (
@@ -1021,8 +1018,22 @@ export default function ConversationList({
             onDragLeave={isRecent ? handleRecentSectionDragLeave : undefined}
             onDrop={isRecent ? handleRecentSectionDrop : undefined}
           >
-            {row.text}
+            <span className="sidebar-section-header-title">{row.text}</span>
             {isRecent ? <span className="sidebar-section-header-drop-hint">放到这里 = 移出项目</span> : null}
+            {isProjects ? (
+              <button
+                type="button"
+                className="sidebar-section-header-create-project"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  openCreateProjectDialog();
+                }}
+                title="新建 FlowTask 项目"
+                aria-label="新建项目"
+              >
+                <Plus size={14} strokeWidth={2.5} aria-hidden />
+              </button>
+            ) : null}
           </div>
         );
       }
@@ -1130,18 +1141,6 @@ export default function ConversationList({
           </button>
         );
       }
-      case 'create-project-placeholder':
-        return (
-          <button
-            type="button"
-            className="sidebar-create-project-placeholder sidebar-create-project-placeholder--enabled"
-            onClick={openCreateProjectDialog}
-            title="新建 FlowTask 项目"
-          >
-            <Plus size={14} strokeWidth={2} aria-hidden />
-            <span>新建项目</span>
-          </button>
-        );
       case 'conversation': {
         const conv = row.conv;
         const archived = row.archived;
