@@ -313,7 +313,7 @@
   color: var(--color-text-muted);
 }
 
-/* ---------- 对话面板：搜索 + 新建文件夹工具条 ---------- */
+/* ---------- 对话面板：搜索 + 新建对话 / 新建文件夹 ---------- */
 .flowtask-project-detail-conv-toolbar {
   display: flex;
   align-items: stretch;
@@ -422,47 +422,6 @@
 
 .flowtask-project-detail-folder-panel {
   min-width: 0;
-}
-
-.flowtask-project-detail-folder-panel-toolbar {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-  padding: 8px 10px;
-  margin-bottom: 12px;
-  border: 1px solid var(--color-border);
-  border-radius: 10px;
-  background: var(--color-bg-muted);
-}
-
-.flowtask-project-detail-folder-panel-toolbar--default {
-  justify-content: space-between;
-}
-
-.flowtask-project-detail-folder-panel-hint {
-  font-size: 13px;
-  color: var(--color-text-muted);
-}
-
-.flowtask-project-detail-folder-panel-new {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 5px 11px;
-  border: 1px solid var(--color-border);
-  border-radius: 8px;
-  background: var(--color-bg);
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--color-text);
-  cursor: pointer;
-  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
-}
-
-.flowtask-project-detail-folder-panel-new:hover {
-  border-color: var(--color-border-strong);
-  color: var(--color-text-strong);
 }
 
 .flowtask-project-detail-folder-empty {
