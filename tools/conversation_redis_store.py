@@ -111,6 +111,154 @@ def count_conversations_in_flowtask_project(
         return 0
 
 
+# ---- FlowTask 项目内子文件夹（Flops 自有） -----------------------------------
+# 设计：
+#   每个 FlowTask 项目下可建若干文件夹（仅 Flops 概念，不与 FlowTask 同步）。
+#   每条会话最多归属一个文件夹（meta.flowtask_folder_id），且该文件夹的 project_id
+#   必须等于会话的 flowtask_project_id（移项目时清空 folder_id 维持不变量）。
+#   v1 不支持嵌套：parent_id 始终为 null。
+#
+# Redis 键：
+#   ftfolder:{user_id}:{folder_id}                 STRING(JSON) 文件夹元数据
+#   ftfolders_by_project:{user_id}:{project_id}    SET<folder_id>      项目下的文件夹
+#   ftfolder_conversations:{user_id}:{folder_id}   SET<conversation_id> 反向索引（计数）
+
+def flowtask_folder_meta_key(user_id: str, folder_id: str) -> str:
+    return f"ftfolder:{user_id}:{folder_id}"
+
+
+def flowtask_folders_by_project_key(user_id: str, project_id: str) -> str:
+    return f"ftfolders_by_project:{user_id}:{project_id}"
+
+
+def flowtask_folder_conversations_key(user_id: str, folder_id: str) -> str:
+    return f"ftfolder_conversations:{user_id}:{folder_id}"
+
+
+def load_flowtask_folder(r: Any, user_id: str, folder_id: str) -> Optional[dict]:
+    if not user_id or not folder_id:
+        return None
+    raw = _decode_redis(r.get(flowtask_folder_meta_key(user_id, folder_id)))
+    if not raw:
+        return None
+    try:
+        obj = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+def save_flowtask_folder(r: Any, user_id: str, folder: dict) -> None:
+    """覆盖写入文件夹元数据（created_at / updated_at 由调用方填充）。"""
+    if not isinstance(folder, dict):
+        raise ValueError("folder must be dict")
+    fid = str(folder.get("id") or "").strip()
+    pid = str(folder.get("project_id") or "").strip()
+    if not user_id or not fid or not pid:
+        raise ValueError("folder missing id / project_id")
+    pipe = r.pipeline(transaction=True)
+    pipe.set(flowtask_folder_meta_key(user_id, fid), json.dumps(folder, ensure_ascii=False))
+    pipe.sadd(flowtask_folders_by_project_key(user_id, pid), fid)
+    pipe.execute()
+
+
+def delete_flowtask_folder(r: Any, user_id: str, folder_id: str) -> Optional[dict]:
+    """
+    删除文件夹及其反向索引；返回被删除的 folder dict。
+    不修改属于该文件夹的会话 meta：调用方应在调用前/后把成员会话的
+    flowtask_folder_id 清掉。
+    """
+    folder = load_flowtask_folder(r, user_id, folder_id)
+    if folder is None:
+        return None
+    pid = str(folder.get("project_id") or "").strip()
+    pipe = r.pipeline(transaction=True)
+    pipe.delete(flowtask_folder_meta_key(user_id, folder_id))
+    if pid:
+        pipe.srem(flowtask_folders_by_project_key(user_id, pid), folder_id)
+    pipe.delete(flowtask_folder_conversations_key(user_id, folder_id))
+    pipe.execute()
+    return folder
+
+
+def list_flowtask_folder_ids_for_project(
+    r: Any, user_id: str, project_id: str
+) -> List[str]:
+    if not user_id or not project_id:
+        return []
+    raw = r.smembers(flowtask_folders_by_project_key(user_id, project_id)) or set()
+    out: List[str] = []
+    for x in raw:
+        s = _decode_redis(x) or ""
+        if s:
+            out.append(s)
+    return out
+
+
+def list_flowtask_folders_for_project(
+    r: Any, user_id: str, project_id: str
+) -> List[dict]:
+    """读取项目下所有文件夹（带 conversation_count，按 created_at 升序）。"""
+    folders: List[dict] = []
+    for fid in list_flowtask_folder_ids_for_project(r, user_id, project_id):
+        f = load_flowtask_folder(r, user_id, fid)
+        if not isinstance(f, dict):
+            # 反向索引存在但 meta 已被删除：自动清理悬挂索引
+            try:
+                r.srem(flowtask_folders_by_project_key(user_id, project_id), fid)
+            except Exception:
+                pass
+            continue
+        f = dict(f)
+        f["conversation_count"] = count_conversations_in_flowtask_folder(r, user_id, fid)
+        folders.append(f)
+    folders.sort(key=lambda x: (x.get("created_at") or "", x.get("name") or ""))
+    return folders
+
+
+def add_conversation_to_flowtask_folder(
+    r: Any, user_id: str, folder_id: str, conversation_id: str
+) -> None:
+    if not user_id or not folder_id or not conversation_id:
+        return
+    r.sadd(flowtask_folder_conversations_key(user_id, folder_id), conversation_id)
+
+
+def remove_conversation_from_flowtask_folder(
+    r: Any, user_id: str, folder_id: str, conversation_id: str
+) -> None:
+    if not user_id or not folder_id or not conversation_id:
+        return
+    r.srem(flowtask_folder_conversations_key(user_id, folder_id), conversation_id)
+
+
+def count_conversations_in_flowtask_folder(
+    r: Any, user_id: str, folder_id: str
+) -> int:
+    if not user_id or not folder_id:
+        return 0
+    try:
+        return int(
+            r.scard(flowtask_folder_conversations_key(user_id, folder_id)) or 0
+        )
+    except Exception:
+        return 0
+
+
+def list_conversation_ids_in_flowtask_folder(
+    r: Any, user_id: str, folder_id: str
+) -> List[str]:
+    if not user_id or not folder_id:
+        return []
+    raw = r.smembers(flowtask_folder_conversations_key(user_id, folder_id)) or set()
+    out: List[str] = []
+    for x in raw:
+        s = _decode_redis(x) or ""
+        if s:
+            out.append(s)
+    return out
+
+
 def _strip_internal_msg_fields(msg: dict) -> dict:
     return {k: v for k, v in msg.items() if k not in INTERNAL_MSG_KEYS}
 

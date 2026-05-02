@@ -1,7 +1,7 @@
 import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { useVirtualizer } from '@tanstack/react-virtual';
-import { Archive, ArchiveRestore, ChevronRight, Folder, Plus, X } from 'lucide-react';
+import { Archive, ArchiveRestore, ChevronRight, Folder, FolderPlus, Pencil, Plus, Trash2, X } from 'lucide-react';
 import { useAuthContext } from '../userSystem/app/index.js';
 import { getArchivedConversationIds, setArchivedConversationIds } from '../utils/conversationArchiveStorage.js';
 import {
@@ -11,9 +11,12 @@ import {
   setProjectArchivedExpandedIds,
   getGlobalArchivedSectionExpanded,
   setGlobalArchivedSectionExpanded,
+  getExpandedFlowtaskFolderIds,
+  setExpandedFlowtaskFolderIds,
 } from '../utils/flowtaskSidebarStorage.js';
 import UsageHoverTooltip from '../flops-chat-ui/UsageHoverTooltip.jsx';
 import FlowtaskCreateProjectModal from './FlowtaskCreateProjectModal.jsx';
+import FlowtaskCreateFolderModal from './FlowtaskCreateFolderModal.jsx';
 import './ConversationList.css';
 
 const API_BASE = '/api';
@@ -30,6 +33,7 @@ const ROW_ESTIMATE_PX = {
   conversation: 52,
   'section-header': 30,
   'project-row': 36,
+  'folder-row': 30,
   'project-archived-toggle': 24,
   'global-archived-toggle': 32,
   'empty-hint': 36,
@@ -49,13 +53,14 @@ const LIST_SCROLL_LAYOUT_TRANSITION_IDLE_MS = 140;
  * 异构侧栏行模型：
  *   { type: 'section-header', key, text }
  *   { type: 'project-row', key, project, expanded, count }   // count = 该项目下「未归档」会话数
+ *   { type: 'folder-row', key, folder, projectId, expanded, count } // count = 该文件夹下「未归档」会话数
  *   { type: 'project-archived-toggle', key, projectId, expanded, count }
- *   { type: 'conversation', key, conv, archived, projectId? } // projectId 仅用于子级缩进/样式
+ *   { type: 'conversation', key, conv, archived, projectId?, folderId?, depth? }
  *   { type: 'global-archived-toggle', key, expanded, count }
  *   { type: 'empty-hint', key, text }
  *
  * 排版顺序：[项目区] -> [近期对话] -> [全局已归档]
- *   - 项目区里项目折叠时只显示项目行；展开时显示其下未归档会话 + 可选「项目内已归档」折叠区。
+ *   - 项目展开时：先按 folder 分组渲染（folder-row + 其下会话）；之后渲染该项目下「未归项目内文件夹」的会话；最后是「项目内已归档」折叠区
  *   - 「近期对话」 = flowtask_project_id 为空 且 未归档
  *   - 「全局已归档」 = flowtask_project_id 为空 且 已归档
  *   - 项目下已归档不会出现在全局已归档区（两者按归属隔离）
@@ -67,6 +72,8 @@ function buildSidebarRows({
   expandedProjectIds,
   projectArchivedExpandedIds,
   globalArchivedExpanded,
+  foldersByProject,
+  expandedFolderIds,
 }) {
   const rows = [];
 
@@ -110,15 +117,61 @@ function buildSidebarRows({
     });
 
     if (expanded) {
+      const folders = Array.isArray(foldersByProject?.[pid]) ? foldersByProject[pid] : [];
+      // 收纳到具体 folder 的会话集合
+      const convsByFolder = new Map(); // folderId -> conv[]
+      const projUnfolderedUnarchived = [];
       for (const c of projUnarchived) {
+        const fid = typeof c?.flowtask_folder_id === 'string' && c.flowtask_folder_id.trim()
+          ? c.flowtask_folder_id.trim()
+          : null;
+        if (fid) {
+          if (!convsByFolder.has(fid)) convsByFolder.set(fid, []);
+          convsByFolder.get(fid).push(c);
+        } else {
+          projUnfolderedUnarchived.push(c);
+        }
+      }
+
+      for (const f of folders) {
+        const fid = String(f.id);
+        const fExpanded = expandedFolderIds.has(fid);
+        const folderConvs = (convsByFolder.get(fid) || []).slice();
+        rows.push({
+          type: 'folder-row',
+          key: `folder-${fid}`,
+          folder: f,
+          projectId: pid,
+          expanded: fExpanded,
+          count: folderConvs.length,
+        });
+        if (fExpanded) {
+          for (const c of folderConvs) {
+            rows.push({
+              type: 'conversation',
+              key: `fconv-${c.id}`,
+              conv: c,
+              archived: false,
+              projectId: pid,
+              folderId: fid,
+              depth: 2,
+            });
+          }
+        }
+      }
+
+      // 直属项目（未放入任何 folder）的会话
+      for (const c of projUnfolderedUnarchived) {
         rows.push({
           type: 'conversation',
           key: `pconv-${c.id}`,
           conv: c,
           archived: false,
           projectId: pid,
+          depth: 1,
         });
       }
+
       if (projArchived.length > 0) {
         const aExpanded = projectArchivedExpandedIds.has(pid);
         rows.push({
@@ -136,6 +189,7 @@ function buildSidebarRows({
               conv: c,
               archived: true,
               projectId: pid,
+              depth: 1,
             });
           }
         }
@@ -217,9 +271,19 @@ export default function ConversationList({
   const [globalArchivedExpanded, setGlobalArchivedExpandedState] = useState(() =>
     getGlobalArchivedSectionExpanded(),
   );
+  const [expandedFolderIds, setExpandedFolderIdsState] = useState(() => getExpandedFlowtaskFolderIds());
+
+  /** Flops 项目内子文件夹（按 project_id 索引） */
+  const [foldersByProject, setFoldersByProject] = useState({});
 
   /** 新建项目弹窗 */
   const [createProjectDialogOpen, setCreateProjectDialogOpen] = useState(false);
+  /** 新建文件夹弹窗：targetProject 为 null 时关闭 */
+  const [createFolderTarget, setCreateFolderTarget] = useState(null);
+  /** 当前正在内联重命名的 folderId（null 表示无） */
+  const [renamingFolderId, setRenamingFolderId] = useState(null);
+  /** 重命名输入框临时值 */
+  const [renamingFolderDraft, setRenamingFolderDraft] = useState('');
 
   /**
    * 拖拽：dropTarget 标识当前 drop target（仅用于视觉高亮）
@@ -269,7 +333,7 @@ export default function ConversationList({
     };
   }, [token]);
 
-  /** 加载 FlowTask 项目；监听 'flowtask-projects-changed' 事件触发刷新（PR 3 新建项目时 dispatch） */
+  /** 加载 FlowTask 项目；监听 flowtask-projects-changed 事件触发刷新 */
   useEffect(() => {
     if (!token) return;
     let cancelled = false;
@@ -302,6 +366,76 @@ export default function ConversationList({
       window.removeEventListener('flowtask-projects-changed', handleChanged);
     };
   }, [token, getAuthHeaders]);
+
+  /** 拉单个项目的子文件夹列表；失败时不抛，仅置空。 */
+  const loadFoldersForProject = useCallback(
+    async (pid) => {
+      const id = String(pid || '').trim();
+      if (!id) return;
+      try {
+        const res = await fetch(
+          `${API_BASE}/flowtask/projects/${encodeURIComponent(id)}/folders`,
+          { headers: getAuthHeaders() },
+        );
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        const list = Array.isArray(data?.folders) ? data.folders : [];
+        setFoldersByProject((prev) => ({ ...prev, [id]: list }));
+      } catch (e) {
+        console.warn('flowtask folders load failed for', id, e);
+        setFoldersByProject((prev) => ({ ...prev, [id]: [] }));
+      }
+    },
+    [getAuthHeaders],
+  );
+
+  /** 项目集合变化时：批量拉 folders；并监听 flowtask-folders-changed 触发增量刷新 */
+  useEffect(() => {
+    if (!token) return undefined;
+    let cancelled = false;
+    const ids = projects.map((p) => String(p?.id || '')).filter(Boolean);
+    if (ids.length === 0) {
+      setFoldersByProject({});
+      return undefined;
+    }
+    (async () => {
+      const entries = await Promise.all(
+        ids.map(async (pid) => {
+          try {
+            const res = await fetch(
+              `${API_BASE}/flowtask/projects/${encodeURIComponent(pid)}/folders`,
+              { headers: getAuthHeaders() },
+            );
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            const data = await res.json();
+            return [pid, Array.isArray(data?.folders) ? data.folders : []];
+          } catch (e) {
+            console.warn('flowtask folders load failed for', pid, e);
+            return [pid, []];
+          }
+        }),
+      );
+      if (cancelled) return;
+      const next = {};
+      for (const [pid, list] of entries) next[pid] = list;
+      setFoldersByProject(next);
+    })();
+
+    const handleChanged = (ev) => {
+      const pid = ev?.detail?.project_id ? String(ev.detail.project_id) : null;
+      if (pid && ids.includes(pid)) {
+        loadFoldersForProject(pid);
+      } else {
+        for (const p of ids) loadFoldersForProject(p);
+      }
+    };
+    window.addEventListener('flowtask-folders-changed', handleChanged);
+    return () => {
+      cancelled = true;
+      window.removeEventListener('flowtask-folders-changed', handleChanged);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [projects, token]);
 
   useEffect(() => {
     if (!token) return undefined;
@@ -392,21 +526,34 @@ export default function ConversationList({
     });
   }, []);
 
-  /** 当前路由会话所在项目 -> 自动展开（不滚动） */
+  /** 当前路由会话所在项目 / 文件夹 -> 自动展开（不滚动） */
   useEffect(() => {
     if (!conversationId) return;
     const conv = conversations.find((c) => String(c.id) === String(conversationId));
     const pid = conv && typeof conv.flowtask_project_id === 'string' && conv.flowtask_project_id.trim()
       ? conv.flowtask_project_id.trim()
       : null;
-    if (!pid) return;
-    setExpandedProjectIdsState((prev) => {
-      if (prev.has(pid)) return prev;
-      const next = new Set(prev);
-      next.add(pid);
-      setExpandedFlowtaskProjectIds(next);
-      return next;
-    });
+    const fid = conv && typeof conv.flowtask_folder_id === 'string' && conv.flowtask_folder_id.trim()
+      ? conv.flowtask_folder_id.trim()
+      : null;
+    if (pid) {
+      setExpandedProjectIdsState((prev) => {
+        if (prev.has(pid)) return prev;
+        const next = new Set(prev);
+        next.add(pid);
+        setExpandedFlowtaskProjectIds(next);
+        return next;
+      });
+    }
+    if (fid) {
+      setExpandedFolderIdsState((prev) => {
+        if (prev.has(fid)) return prev;
+        const next = new Set(prev);
+        next.add(fid);
+        setExpandedFlowtaskFolderIds(next);
+        return next;
+      });
+    }
   }, [conversationId, conversations]);
 
   useEffect(() => {
@@ -665,30 +812,220 @@ export default function ConversationList({
     });
   }, []);
 
+  const toggleFolderExpanded = useCallback((fid) => {
+    setExpandedFolderIdsState((prev) => {
+      const s = String(fid || '');
+      if (!s) return prev;
+      const next = new Set(prev);
+      if (next.has(s)) next.delete(s);
+      else next.add(s);
+      setExpandedFlowtaskFolderIds(next);
+      return next;
+    });
+  }, []);
+
+  const ensureFolderExpanded = useCallback((fid) => {
+    const s = String(fid || '').trim();
+    if (!s) return;
+    setExpandedFolderIdsState((prev) => {
+      if (prev.has(s)) return prev;
+      const next = new Set(prev);
+      next.add(s);
+      setExpandedFlowtaskFolderIds(next);
+      return next;
+    });
+  }, []);
+
   /**
-   * 把 conversation 移入/移出 FlowTask 项目（projectId === null 表示移出，归到「近期对话」）。
-   * 乐观更新本地 conversations，失败回滚。
+   * 通过统一的 /placement 端点设置会话归属。
+   *   targetProjectId === null         => 移出项目（同时清空 folder）
+   *   targetProjectId 字符串 + folder=null => 移入项目根（清空 folder）
+   *   targetFolderId 字符串            => 移入指定 folder（项目自动跟随该 folder）
+   * 乐观更新本地 conversations，失败回滚；同时维护本地 foldersByProject 计数。
    */
-  const reassignConversationToProject = useCallback(
-    async (convId, targetProjectId) => {
+  const reassignConversationPlacement = useCallback(
+    async (convId, { projectId: targetProjectId, folderId: targetFolderId } = {}) => {
       const sid = String(convId);
       const conv = conversations.find((c) => String(c.id) === sid);
       if (!conv) return false;
-      const prev = typeof conv.flowtask_project_id === 'string' && conv.flowtask_project_id.trim()
+      const prevProj = typeof conv.flowtask_project_id === 'string' && conv.flowtask_project_id.trim()
         ? conv.flowtask_project_id.trim()
         : null;
-      const next = targetProjectId == null ? null : String(targetProjectId).trim();
-      if ((prev || null) === (next || null)) return false;
+      const prevFolder = typeof conv.flowtask_folder_id === 'string' && conv.flowtask_folder_id.trim()
+        ? conv.flowtask_folder_id.trim()
+        : null;
+
+      let nextProj = prevProj;
+      if (targetProjectId !== undefined) {
+        nextProj = targetProjectId == null ? null : String(targetProjectId).trim() || null;
+      }
+      let nextFolder = prevFolder;
+      if (targetFolderId !== undefined) {
+        nextFolder = targetFolderId == null ? null : String(targetFolderId).trim() || null;
+      }
+      // 不变量：换 project 一定清 folder
+      if (nextProj !== prevProj && targetFolderId === undefined) {
+        nextFolder = null;
+      }
+      if (nextProj === prevProj && nextFolder === prevFolder) return false;
+
+      const body = {};
+      if (targetProjectId !== undefined || nextProj !== prevProj) {
+        body.flowtask_project_id = nextProj;
+      }
+      if (targetFolderId !== undefined || nextFolder !== prevFolder) {
+        body.flowtask_folder_id = nextFolder;
+      }
 
       // 乐观更新
       setConversations((list) =>
-        list.map((c) => (String(c.id) === sid ? { ...c, flowtask_project_id: next } : c)),
+        list.map((c) =>
+          String(c.id) === sid
+            ? { ...c, flowtask_project_id: nextProj, flowtask_folder_id: nextFolder }
+            : c,
+        ),
       );
       try {
-        const res = await fetch(`${API_BASE}/conversations/${encodeURIComponent(sid)}/flowtask_project`, {
-          method: 'POST',
+        const res = await fetch(
+          `${API_BASE}/conversations/${encodeURIComponent(sid)}/placement`,
+          {
+            method: 'POST',
+            headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+          },
+        );
+        if (!res.ok) {
+          let detail = '';
+          try {
+            const j = await res.json();
+            detail = j?.detail || j?.message || '';
+          } catch {
+            /* ignore */
+          }
+          throw new Error(detail || `HTTP ${res.status}`);
+        }
+        // 成功：自动展开目标
+        if (nextProj) {
+          setExpandedProjectIdsState((p) => {
+            if (p.has(nextProj)) return p;
+            const n = new Set(p);
+            n.add(nextProj);
+            setExpandedFlowtaskProjectIds(n);
+            return n;
+          });
+        }
+        if (nextFolder) ensureFolderExpanded(nextFolder);
+        // folder 计数变化时刷新该项目 folders 列表（拉新 conversation_count）
+        if (prevFolder !== nextFolder) {
+          if (prevProj) loadFoldersForProject(prevProj);
+          if (nextProj && nextProj !== prevProj) loadFoldersForProject(nextProj);
+          if (nextProj && nextProj === prevProj) loadFoldersForProject(nextProj);
+        }
+        return true;
+      } catch (e) {
+        console.warn('reassign conversation placement failed:', e);
+        // 回滚
+        setConversations((list) =>
+          list.map((c) =>
+            String(c.id) === sid
+              ? { ...c, flowtask_project_id: prevProj, flowtask_folder_id: prevFolder }
+              : c,
+          ),
+        );
+        return false;
+      }
+    },
+    [conversations, ensureFolderExpanded, getAuthHeaders, loadFoldersForProject],
+  );
+
+  const reassignConversationToProject = useCallback(
+    (convId, targetProjectId) =>
+      reassignConversationPlacement(convId, { projectId: targetProjectId, folderId: null }),
+    [reassignConversationPlacement],
+  );
+
+  const reassignConversationToFolder = useCallback(
+    (convId, targetFolder) => {
+      const fid = targetFolder ? String(targetFolder.id) : null;
+      const fpid = targetFolder ? String(targetFolder.project_id) : null;
+      return reassignConversationPlacement(convId, { projectId: fpid, folderId: fid });
+    },
+    [reassignConversationPlacement],
+  );
+
+  const openCreateProjectDialog = useCallback(() => setCreateProjectDialogOpen(true), []);
+  const closeCreateProjectDialog = useCallback(() => setCreateProjectDialogOpen(false), []);
+
+  const openCreateFolderDialog = useCallback((project) => {
+    if (!project || !project.id) return;
+    setCreateFolderTarget({ id: String(project.id), name: project.name || '' });
+  }, []);
+  const closeCreateFolderDialog = useCallback(() => setCreateFolderTarget(null), []);
+  const handleFolderCreated = useCallback(
+    (folder) => {
+      if (!folder || !folder.id || !folder.project_id) return;
+      const pid = String(folder.project_id);
+      const fid = String(folder.id);
+      // 乐观插入
+      setFoldersByProject((prev) => {
+        const cur = Array.isArray(prev[pid]) ? prev[pid] : [];
+        if (cur.some((f) => String(f.id) === fid)) return prev;
+        return { ...prev, [pid]: [...cur, { ...folder, conversation_count: 0 }] };
+      });
+      // 自动展开父项目 + 新文件夹
+      setExpandedProjectIdsState((p) => {
+        if (p.has(pid)) return p;
+        const n = new Set(p);
+        n.add(pid);
+        setExpandedFlowtaskProjectIds(n);
+        return n;
+      });
+      ensureFolderExpanded(fid);
+      // 通知其他订阅者刷新
+      window.dispatchEvent(
+        new CustomEvent('flowtask-folders-changed', { detail: { project_id: pid } }),
+      );
+    },
+    [ensureFolderExpanded],
+  );
+
+  /** 进入内联重命名态 */
+  const beginRenameFolder = useCallback((folder) => {
+    if (!folder || !folder.id) return;
+    setRenamingFolderId(String(folder.id));
+    setRenamingFolderDraft(String(folder.name || ''));
+  }, []);
+
+  const cancelRenameFolder = useCallback(() => {
+    setRenamingFolderId(null);
+    setRenamingFolderDraft('');
+  }, []);
+
+  const commitRenameFolder = useCallback(
+    async (folder) => {
+      if (!folder || !folder.id) return;
+      const fid = String(folder.id);
+      const pid = String(folder.project_id || '');
+      const trimmed = renamingFolderDraft.trim();
+      const oldName = String(folder.name || '');
+      if (!trimmed || trimmed === oldName) {
+        cancelRenameFolder();
+        return;
+      }
+      // 乐观更新
+      setFoldersByProject((prev) => {
+        const cur = Array.isArray(prev[pid]) ? prev[pid] : [];
+        return {
+          ...prev,
+          [pid]: cur.map((f) => (String(f.id) === fid ? { ...f, name: trimmed } : f)),
+        };
+      });
+      cancelRenameFolder();
+      try {
+        const res = await fetch(`${API_BASE}/flowtask/folders/${encodeURIComponent(fid)}`, {
+          method: 'PATCH',
           headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
-          body: JSON.stringify({ flowtask_project_id: next }),
+          body: JSON.stringify({ name: trimmed }),
         });
         if (!res.ok) {
           let detail = '';
@@ -700,31 +1037,85 @@ export default function ConversationList({
           }
           throw new Error(detail || `HTTP ${res.status}`);
         }
-        // 成功：若移入项目，自动展开
-        if (next) {
-          setExpandedProjectIdsState((p) => {
-            if (p.has(next)) return p;
-            const n = new Set(p);
-            n.add(next);
-            setExpandedFlowtaskProjectIds(n);
-            return n;
-          });
-        }
-        return true;
-      } catch (e) {
-        console.warn('reassign conversation -> project failed:', e);
-        // 回滚
-        setConversations((list) =>
-          list.map((c) => (String(c.id) === sid ? { ...c, flowtask_project_id: prev } : c)),
+        window.dispatchEvent(
+          new CustomEvent('flowtask-folders-changed', { detail: { project_id: pid } }),
         );
-        return false;
+      } catch (e) {
+        console.warn('rename folder failed:', e);
+        // 回滚
+        setFoldersByProject((prev) => {
+          const cur = Array.isArray(prev[pid]) ? prev[pid] : [];
+          return {
+            ...prev,
+            [pid]: cur.map((f) => (String(f.id) === fid ? { ...f, name: oldName } : f)),
+          };
+        });
+        alert(`重命名失败：${e?.message || e}`);
       }
     },
-    [conversations, getAuthHeaders],
+    [cancelRenameFolder, getAuthHeaders, renamingFolderDraft],
   );
 
-  const openCreateProjectDialog = useCallback(() => setCreateProjectDialogOpen(true), []);
-  const closeCreateProjectDialog = useCallback(() => setCreateProjectDialogOpen(false), []);
+  const handleDeleteFolder = useCallback(
+    async (folder) => {
+      if (!folder || !folder.id) return;
+      const fid = String(folder.id);
+      const pid = String(folder.project_id || '');
+      const cnt = Number(folder.conversation_count || 0);
+      let confirmMsg;
+      if (cnt > 0) {
+        confirmMsg = `删除文件夹「${folder.name || '(未命名)'}」？\n其中 ${cnt} 条对话将保留并移出该文件夹（仅解除归属）。`;
+      } else {
+        confirmMsg = `删除文件夹「${folder.name || '(未命名)'}」？`;
+      }
+      if (!confirm(confirmMsg)) return;
+      // 乐观移除
+      setFoldersByProject((prev) => {
+        const cur = Array.isArray(prev[pid]) ? prev[pid] : [];
+        return {
+          ...prev,
+          [pid]: cur.filter((f) => String(f.id) !== fid),
+        };
+      });
+      // 本地把该文件夹下的会话立即移出（与后端 soft delete 行为一致），避免 UI 暂时空白
+      setConversations((list) =>
+        list.map((c) =>
+          String(c.flowtask_folder_id || '') === fid
+            ? { ...c, flowtask_folder_id: null }
+            : c,
+        ),
+      );
+      try {
+        const res = await fetch(`${API_BASE}/flowtask/folders/${encodeURIComponent(fid)}`, {
+          method: 'DELETE',
+          headers: getAuthHeaders(),
+        });
+        if (!res.ok) {
+          let detail = '';
+          try {
+            const j = await res.json();
+            detail = j?.detail || j?.message || '';
+          } catch {
+            /* ignore */
+          }
+          throw new Error(detail || `HTTP ${res.status}`);
+        }
+        window.dispatchEvent(
+          new CustomEvent('flowtask-folders-changed', { detail: { project_id: pid } }),
+        );
+        // 触发一次会话列表刷新，校准服务端状态
+        window.dispatchEvent(new Event('conversation-changed'));
+      } catch (e) {
+        console.warn('delete folder failed:', e);
+        alert(`删除失败：${e?.message || e}`);
+        // 失败：拉一次实际状态修正前端
+        if (pid) loadFoldersForProject(pid);
+        loadConversations({ silent: true });
+      }
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [getAuthHeaders, loadFoldersForProject],
+  );
   const handleProjectCreated = useCallback((proj) => {
     if (!proj || !proj.id) return;
     const pid = String(proj.id);
@@ -805,9 +1196,42 @@ export default function ConversationList({
       const sid = readDraggedConversationId(e);
       setDropTarget(null);
       dragSourceConvIdRef.current = null;
-      if (sid) await reassignConversationToProject(sid, String(projectId));
+      // 拖到项目根：项目设为 pid，folder 显式清空
+      if (sid)
+        await reassignConversationPlacement(sid, {
+          projectId: String(projectId),
+          folderId: null,
+        });
     },
-    [isDragInProgress, readDraggedConversationId, reassignConversationToProject],
+    [isDragInProgress, readDraggedConversationId, reassignConversationPlacement],
+  );
+
+  const handleFolderRowDragOver = useCallback(
+    (e, folderId) => {
+      if (!isDragInProgress()) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'move';
+      const key = `folder:${String(folderId)}`;
+      setDropTarget((prev) => (prev === key ? prev : key));
+    },
+    [isDragInProgress],
+  );
+
+  const handleFolderRowDragLeave = useCallback((e, folderId) => {
+    const key = `folder:${String(folderId)}`;
+    setDropTarget((prev) => (prev === key ? null : prev));
+  }, []);
+
+  const handleFolderRowDrop = useCallback(
+    async (e, folder) => {
+      if (!isDragInProgress()) return;
+      e.preventDefault();
+      const sid = readDraggedConversationId(e);
+      setDropTarget(null);
+      dragSourceConvIdRef.current = null;
+      if (sid && folder) await reassignConversationToFolder(sid, folder);
+    },
+    [isDragInProgress, readDraggedConversationId, reassignConversationToFolder],
   );
 
   const handleRecentSectionDragOver = useCallback(
@@ -836,13 +1260,15 @@ export default function ConversationList({
     [isDragInProgress, readDraggedConversationId, reassignConversationToProject],
   );
 
-  const renderConversationRow = (conv, { archived, archivingOut, unarchiveIn, indented } = {}) => (
+  const renderConversationRow = (conv, { archived, archivingOut, unarchiveIn, indented, depth } = {}) => (
     <div
       className={`conversation-item ${conversationId === conv.id ? 'active' : ''}${
         archived ? ' conversation-item--archived' : ''
       }${archivingOut ? ' conversation-item--archiving-out' : ''}${
         unarchiveIn ? ' conversation-item--unarchive-in' : ''
-      }${indented ? ' conversation-item--indented' : ''}`}
+      }${indented ? ' conversation-item--indented' : ''}${
+        depth === 2 ? ' conversation-item--indented-2' : ''
+      }`}
       aria-busy={archivingOut ? true : undefined}
       draggable={!archivingOut && !unarchiveIn}
       onDragStart={(ev) => handleConversationDragStart(ev, conv.id)}
@@ -1001,8 +1427,19 @@ export default function ConversationList({
         expandedProjectIds,
         projectArchivedExpandedIds,
         globalArchivedExpanded,
+        foldersByProject,
+        expandedFolderIds,
       }),
-    [projects, conversations, archivedIds, expandedProjectIds, projectArchivedExpandedIds, globalArchivedExpanded],
+    [
+      projects,
+      conversations,
+      archivedIds,
+      expandedProjectIds,
+      projectArchivedExpandedIds,
+      globalArchivedExpanded,
+      foldersByProject,
+      expandedFolderIds,
+    ],
   );
 
   const archivedFilterRows = useMemo(
@@ -1116,6 +1553,18 @@ export default function ConversationList({
             </button>
             <button
               type="button"
+              className="sidebar-project-row-add sidebar-project-row-add--folder"
+              onClick={(e) => {
+                e.stopPropagation();
+                openCreateFolderDialog(p);
+              }}
+              title="在该项目下新建文件夹"
+              aria-label="新建文件夹"
+            >
+              <FolderPlus size={14} strokeWidth={2.5} aria-hidden />
+            </button>
+            <button
+              type="button"
               className="sidebar-project-row-add"
               onClick={(e) => {
                 e.stopPropagation();
@@ -1126,6 +1575,130 @@ export default function ConversationList({
             >
               <Plus size={14} strokeWidth={2.5} aria-hidden />
             </button>
+          </div>
+        );
+      }
+      case 'folder-row': {
+        const f = row.folder;
+        const fid = String(f.id);
+        const expanded = row.expanded;
+        const isDropTarget = dropTarget === `folder:${fid}`;
+        const renaming = renamingFolderId === fid;
+        return (
+          <div
+            className={`sidebar-folder-row-wrap${
+              isDropTarget ? ' sidebar-folder-row-wrap--drop-active' : ''
+            }${renaming ? ' sidebar-folder-row-wrap--renaming' : ''}`}
+            onDragOver={(e) => handleFolderRowDragOver(e, fid)}
+            onDragLeave={(e) => handleFolderRowDragLeave(e, fid)}
+            onDrop={(e) => handleFolderRowDrop(e, f)}
+          >
+            <button
+              type="button"
+              className="sidebar-folder-row-chevron"
+              onClick={(e) => {
+                e.stopPropagation();
+                toggleFolderExpanded(fid);
+              }}
+              aria-expanded={expanded}
+              aria-label={expanded ? '收起文件夹' : '展开文件夹'}
+              title={expanded ? '收起' : '展开'}
+            >
+              <ChevronRight
+                className={`sidebar-folder-row-caret${expanded ? ' sidebar-folder-row-caret--open' : ''}`}
+                size={12}
+                strokeWidth={2.5}
+                aria-hidden
+              />
+            </button>
+            {renaming ? (
+              <div className="sidebar-folder-row sidebar-folder-row--editing">
+                <Folder size={13} strokeWidth={2} aria-hidden className="sidebar-folder-row-icon" />
+                <input
+                  type="text"
+                  className="sidebar-folder-row-rename-input"
+                  autoFocus
+                  value={renamingFolderDraft}
+                  maxLength={80}
+                  onChange={(e) => setRenamingFolderDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      commitRenameFolder(f);
+                    } else if (e.key === 'Escape') {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      cancelRenameFolder();
+                    }
+                  }}
+                  onBlur={() => commitRenameFolder(f)}
+                  onClick={(e) => e.stopPropagation()}
+                  aria-label="重命名文件夹"
+                />
+              </div>
+            ) : (
+              <button
+                type="button"
+                className="sidebar-folder-row sidebar-folder-row--main"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  toggleFolderExpanded(fid);
+                }}
+                onDoubleClick={(e) => {
+                  e.stopPropagation();
+                  beginRenameFolder(f);
+                }}
+                title={f.name || '(未命名)'}
+              >
+                <Folder size={13} strokeWidth={2} aria-hidden className="sidebar-folder-row-icon" />
+                <span className="sidebar-folder-row-name">{f.name || '(未命名)'}</span>
+                <span className="sidebar-folder-row-count">{row.count}</span>
+              </button>
+            )}
+            {!renaming ? (
+              <div className="sidebar-folder-row-actions">
+                <button
+                  type="button"
+                  className="sidebar-folder-row-action"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    beginRenameFolder(f);
+                  }}
+                  title="重命名"
+                  aria-label="重命名文件夹"
+                >
+                  <Pencil size={12} strokeWidth={2} aria-hidden />
+                </button>
+                <button
+                  type="button"
+                  className="sidebar-folder-row-action sidebar-folder-row-action--danger"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    handleDeleteFolder(f);
+                  }}
+                  title="删除文件夹"
+                  aria-label="删除文件夹"
+                >
+                  <Trash2 size={12} strokeWidth={2} aria-hidden />
+                </button>
+                <button
+                  type="button"
+                  className="sidebar-folder-row-action sidebar-folder-row-action--primary"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onNewChat?.({
+                      flowtaskProjectId: String(f.project_id || row.projectId || ''),
+                      flowtaskFolderId: fid,
+                    });
+                  }}
+                  title="在该文件夹下新建对话"
+                  aria-label="在该文件夹下新建对话"
+                >
+                  <Plus size={13} strokeWidth={2.5} aria-hidden />
+                </button>
+              </div>
+            ) : null}
           </div>
         );
       }
@@ -1177,7 +1750,14 @@ export default function ConversationList({
         const archivingOut = !archived && String(conv.id) === archivingOutId;
         const unarchiveIn = !archived && unarchiveInIds.has(String(conv.id));
         const indented = !!row.projectId;
-        return renderConversationRow(conv, { archived, archivingOut, unarchiveIn, indented });
+        const depth = typeof row.depth === 'number' ? row.depth : indented ? 1 : 0;
+        return renderConversationRow(conv, {
+          archived,
+          archivingOut,
+          unarchiveIn,
+          indented,
+          depth,
+        });
       }
       default:
         return null;
@@ -1283,6 +1863,14 @@ export default function ConversationList({
         open={createProjectDialogOpen}
         onClose={closeCreateProjectDialog}
         onCreated={handleProjectCreated}
+        getAuthHeaders={getAuthHeaders}
+      />
+      <FlowtaskCreateFolderModal
+        open={Boolean(createFolderTarget)}
+        projectId={createFolderTarget?.id || null}
+        projectName={createFolderTarget?.name || ''}
+        onClose={closeCreateFolderDialog}
+        onCreated={handleFolderCreated}
         getAuthHeaders={getAuthHeaders}
       />
     </div>

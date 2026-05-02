@@ -146,13 +146,22 @@ from tools.llm_history_export import (
     tool_calls_name_first_in_messages,
 )
 from tools.conversation_redis_store import (
+    add_conversation_to_flowtask_folder,
     add_conversation_to_flowtask_project,
+    count_conversations_in_flowtask_folder,
     count_conversations_in_flowtask_project,
     create_empty_conversation,
+    delete_flowtask_folder,
+    list_conversation_ids_in_flowtask_folder,
+    list_flowtask_folder_ids_for_project,
+    list_flowtask_folders_for_project,
+    load_flowtask_folder,
     load_merged_conversation,
     pop_root_meta_skill_user_injection,
     read_message_count_only,
+    remove_conversation_from_flowtask_folder,
     remove_conversation_from_flowtask_project,
+    save_flowtask_folder,
     save_merged_conversation,
     update_root_meta_active_summary_id,
 )
@@ -12193,6 +12202,30 @@ async def create_conversation(
             )
         meta["flowtask_project_id"] = raw_proj
 
+    raw_folder = body.get("flowtask_folder_id")
+    target_folder_id: Optional[str] = None
+    if raw_folder is not None:
+        if not isinstance(raw_folder, str):
+            raise HTTPException(
+                status_code=400, detail="flowtask_folder_id must be string or null"
+            )
+        s = raw_folder.strip()
+        if s and s.lower() != "null":
+            if not raw_proj:
+                raise HTTPException(
+                    status_code=400,
+                    detail="设置 flowtask_folder_id 必须同时指定 flowtask_project_id",
+                )
+            folder = load_flowtask_folder(redis_client_user, user_id, s)
+            if not isinstance(folder, dict):
+                raise HTTPException(status_code=404, detail="文件夹不存在")
+            if str(folder.get("project_id") or "").strip() != raw_proj:
+                raise HTTPException(
+                    status_code=400, detail="文件夹不属于该 FlowTask 项目"
+                )
+            target_folder_id = s
+            meta["flowtask_folder_id"] = s
+
     key = f"conversation:{user_id}:{conversation_id}"
     create_empty_conversation(redis_client_user, user_id, conversation_id, meta)
     conversation = load_merged_conversation(redis_client_user, key) or {**meta, "messages": []}
@@ -12204,6 +12237,10 @@ async def create_conversation(
     if raw_proj:
         add_conversation_to_flowtask_project(
             redis_client_user, user_id, raw_proj, conversation_id
+        )
+    if target_folder_id:
+        add_conversation_to_flowtask_folder(
+            redis_client_user, user_id, target_folder_id, conversation_id
         )
 
     ba = str(conversation.get("bound_agent_id") or "").strip()
@@ -12256,6 +12293,15 @@ async def get_conversations(
             "传具体 id=仅返回归属该项目的会话。"
         ),
     ),
+    flowtask_folder_id: Optional[str] = Query(
+        default=None,
+        description=(
+            "按项目内文件夹过滤会话："
+            "省略=不过滤；"
+            "传 'null' 或空串=仅返回未归文件夹的会话（含直属项目和未归项目）；"
+            "传具体 id=仅返回该文件夹下的会话。"
+        ),
+    ),
 ):
     """获取用户的所有对话列表"""
     conversations_key = f"conversations:{user_id}"
@@ -12272,6 +12318,16 @@ async def get_conversations(
             filter_mode = "project"
             filter_project_id = s
 
+    folder_filter_mode: Optional[str] = None  # None / "unassigned" / "folder"
+    folder_filter_id: Optional[str] = None
+    if flowtask_folder_id is not None:
+        s = str(flowtask_folder_id).strip()
+        if s == "" or s.lower() == "null":
+            folder_filter_mode = "unassigned"
+        else:
+            folder_filter_mode = "folder"
+            folder_filter_id = s
+
     conversations = []
     for conv_id in conversation_ids:
         conv_id = conv_id.decode('utf-8') if isinstance(conv_id, bytes) else conv_id
@@ -12285,9 +12341,15 @@ async def get_conversations(
                 continue
             ftpid = conv_data.get("flowtask_project_id")
             ftpid_norm = str(ftpid).strip() if isinstance(ftpid, str) and ftpid.strip() else None
+            ftfid = conv_data.get("flowtask_folder_id")
+            ftfid_norm = str(ftfid).strip() if isinstance(ftfid, str) and ftfid.strip() else None
             if filter_mode == "unassigned" and ftpid_norm is not None:
                 continue
             if filter_mode == "project" and ftpid_norm != filter_project_id:
+                continue
+            if folder_filter_mode == "unassigned" and ftfid_norm is not None:
+                continue
+            if folder_filter_mode == "folder" and ftfid_norm != folder_filter_id:
                 continue
             # 只返回对话基本信息，不包括完整消息列表
             _mi = conv_data.get("memory_impressions")
@@ -12316,6 +12378,8 @@ async def get_conversations(
                 "client_context": _cc_slim,
                 # FlowTask 项目归属（侧栏分组用）；未归属为 null
                 "flowtask_project_id": ftpid_norm,
+                # 项目内文件夹归属（Flops 自有，不与 FlowTask 同步）；未归属为 null
+                "flowtask_folder_id": ftfid_norm,
             })
     
     # 按更新时间倒序排序
@@ -14996,8 +15060,9 @@ async def delete_conversation(conversation_id: str, user_id: str = Depends(get_c
     if not redis_client_user.exists(key):
         raise HTTPException(status_code=404, detail="Conversation not found")
 
-    # 在删除前读出 flowtask_project_id，便于同步清理反向索引
+    # 在删除前读出 flowtask_project_id / folder_id，便于同步清理反向索引
     prev_ftpid: Optional[str] = None
+    prev_ftfid: Optional[str] = None
     try:
         raw_meta = redis_client_user.get(key)
         if raw_meta:
@@ -15007,8 +15072,12 @@ async def delete_conversation(conversation_id: str, user_id: str = Depends(get_c
                 v = meta_obj.get("flowtask_project_id")
                 if isinstance(v, str) and v.strip():
                     prev_ftpid = v.strip()
+                vf = meta_obj.get("flowtask_folder_id")
+                if isinstance(vf, str) and vf.strip():
+                    prev_ftfid = vf.strip()
     except Exception:
         prev_ftpid = None
+        prev_ftfid = None
 
     # 删除对话
     redis_client_user.delete(key)
@@ -15027,6 +15096,16 @@ async def delete_conversation(conversation_id: str, user_id: str = Depends(get_c
             logging.getLogger(__name__).warning(
                 "remove flowtask reverse index on delete failed: uid=%s pid=%s cid=%s",
                 user_id, prev_ftpid, conversation_id,
+            )
+    if prev_ftfid:
+        try:
+            remove_conversation_from_flowtask_folder(
+                redis_client_user, user_id, prev_ftfid, conversation_id
+            )
+        except Exception:
+            logging.getLogger(__name__).warning(
+                "remove flowtask folder reverse index on delete failed: uid=%s fid=%s cid=%s",
+                user_id, prev_ftfid, conversation_id,
             )
 
     return {"message": "Conversation deleted successfully"}
@@ -15240,10 +15319,20 @@ async def assign_conversation_flowtask_project(
     else:
         prev_pid = None
 
+    prev_fid = meta_obj.get("flowtask_folder_id")
+    if isinstance(prev_fid, str):
+        prev_fid = prev_fid.strip() or None
+    else:
+        prev_fid = None
+
     if target_pid is None:
         meta_obj.pop("flowtask_project_id", None)
     else:
         meta_obj["flowtask_project_id"] = target_pid
+    # 不变量：folder.project_id 必须等于 conversation.flowtask_project_id；
+    # 改 project（含移出）一律清空 folder 归属，避免悬挂。
+    if prev_pid != target_pid:
+        meta_obj.pop("flowtask_folder_id", None)
     meta_obj["updated_at"] = datetime.now().isoformat()
     redis_client_user.set(key, json.dumps(meta_obj, ensure_ascii=False))
 
@@ -15256,8 +15345,372 @@ async def assign_conversation_flowtask_project(
         add_conversation_to_flowtask_project(
             redis_client_user, user_id, target_pid, conversation_id
         )
+    if prev_fid and prev_pid != target_pid:
+        remove_conversation_from_flowtask_folder(
+            redis_client_user, user_id, prev_fid, conversation_id
+        )
 
     return {"flowtask_project_id": target_pid}
+
+
+# ---- FlowTask Project ↔ 子文件夹（Flops 自有，仅本端 Redis） -----------------
+
+async def _assert_user_owns_flowtask_project_async(user_id: str, project_id: str) -> None:
+    pid = str(project_id or "").strip()
+    if not pid:
+        raise HTTPException(status_code=400, detail="project_id 不能为空")
+    owned = await _fetch_user_flowtask_project_id_set(user_id)
+    if owned is None:
+        raise HTTPException(
+            status_code=503,
+            detail="FlowTask 服务暂不可用，无法校验项目归属",
+        )
+    if pid not in owned:
+        raise HTTPException(status_code=404, detail="Project not found or access denied")
+
+
+def _serialize_folder_for_api(f: dict) -> dict:
+    return {
+        "id": str(f.get("id") or ""),
+        "project_id": str(f.get("project_id") or ""),
+        "parent_id": f.get("parent_id"),
+        "name": str(f.get("name") or ""),
+        "sort_key": f.get("sort_key"),
+        "created_at": f.get("created_at"),
+        "updated_at": f.get("updated_at"),
+        "conversation_count": int(f.get("conversation_count") or 0),
+    }
+
+
+@app.get("/api/flowtask/projects/{project_id}/folders")
+async def list_flowtask_folders_in_project(
+    project_id: str,
+    user_id: str = Depends(get_current_user_id),
+):
+    """列出某 FlowTask 项目下的（Flops）子文件夹。"""
+    await _assert_user_owns_flowtask_project_async(user_id, project_id)
+    folders = list_flowtask_folders_for_project(redis_client_user, user_id, project_id)
+    return {"folders": [_serialize_folder_for_api(f) for f in folders]}
+
+
+@app.post("/api/flowtask/projects/{project_id}/folders")
+async def create_flowtask_folder_in_project(
+    project_id: str,
+    request: Request,
+    user_id: str = Depends(get_current_user_id),
+):
+    """
+    在 FlowTask 项目下新建文件夹。
+    Body: {"name": str, "parent_id"?: null}  v1：parent_id 必须为 null
+    """
+    await _assert_user_owns_flowtask_project_async(user_id, project_id)
+    body: dict = {}
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    name = body.get("name")
+    if not isinstance(name, str):
+        raise HTTPException(status_code=400, detail="name 必须为字符串")
+    name = name.strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="name 不能为空")
+    if len(name) > 80:
+        raise HTTPException(status_code=400, detail="name 过长（>80）")
+
+    parent_id = body.get("parent_id")
+    if parent_id is not None:
+        # 预留：v1 仅允许根级文件夹
+        raise HTTPException(status_code=400, detail="暂不支持嵌套文件夹")
+
+    fid = "f_" + uuid.uuid4().hex
+    now = datetime.now().isoformat()
+    folder = {
+        "id": fid,
+        "user_id": user_id,
+        "project_id": str(project_id).strip(),
+        "parent_id": None,
+        "name": name,
+        "sort_key": None,
+        "created_at": now,
+        "updated_at": now,
+    }
+    save_flowtask_folder(redis_client_user, user_id, folder)
+    out = dict(folder)
+    out["conversation_count"] = 0
+    return {"folder": _serialize_folder_for_api(out)}
+
+
+@app.patch("/api/flowtask/folders/{folder_id}")
+async def patch_flowtask_folder(
+    folder_id: str,
+    request: Request,
+    user_id: str = Depends(get_current_user_id),
+):
+    """
+    修改文件夹。Body 任一字段：
+      - name?: str
+      - sort_key?: any                # 预留排序值（前端可暂忽略）
+      - parent_id?: null              # v1 仅允许 null（即根级）
+    """
+    folder = load_flowtask_folder(redis_client_user, user_id, folder_id)
+    if not isinstance(folder, dict):
+        raise HTTPException(status_code=404, detail="文件夹不存在")
+    body: dict = {}
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+
+    changed = False
+    if "name" in body:
+        nm = body.get("name")
+        if not isinstance(nm, str):
+            raise HTTPException(status_code=400, detail="name 必须为字符串")
+        nm2 = nm.strip()
+        if not nm2:
+            raise HTTPException(status_code=400, detail="name 不能为空")
+        if len(nm2) > 80:
+            raise HTTPException(status_code=400, detail="name 过长（>80）")
+        if nm2 != str(folder.get("name") or ""):
+            folder["name"] = nm2
+            changed = True
+
+    if "sort_key" in body:
+        folder["sort_key"] = body.get("sort_key")
+        changed = True
+
+    if "parent_id" in body and body.get("parent_id") is not None:
+        raise HTTPException(status_code=400, detail="暂不支持嵌套文件夹")
+
+    if changed:
+        folder["updated_at"] = datetime.now().isoformat()
+        save_flowtask_folder(redis_client_user, user_id, folder)
+
+    out = dict(folder)
+    out["conversation_count"] = count_conversations_in_flowtask_folder(
+        redis_client_user, user_id, folder_id
+    )
+    return {"folder": _serialize_folder_for_api(out)}
+
+
+@app.delete("/api/flowtask/folders/{folder_id}")
+async def delete_flowtask_folder_endpoint(
+    folder_id: str,
+    hard: Optional[str] = Query(default=None, description="为 1/true 时同时删除文件夹内的会话；默认仅解绑"),
+    user_id: str = Depends(get_current_user_id),
+):
+    """
+    删除文件夹。默认 soft：成员会话保留，仅清空 flowtask_folder_id。
+    `hard=true` 时也删除文件夹内的会话本身（连同 message / compaction 子键）。
+    """
+    folder = load_flowtask_folder(redis_client_user, user_id, folder_id)
+    if not isinstance(folder, dict):
+        raise HTTPException(status_code=404, detail="文件夹不存在")
+    pid = str(folder.get("project_id") or "").strip()
+
+    do_hard = bool(hard) and str(hard).strip().lower() in {"1", "true", "yes"}
+    member_conv_ids = list_conversation_ids_in_flowtask_folder(
+        redis_client_user, user_id, folder_id
+    )
+
+    cleared: int = 0
+    deleted: int = 0
+    for cid in member_conv_ids:
+        key = f"conversation:{user_id}:{cid}"
+        if not redis_client_user.exists(key):
+            continue
+        if do_hard:
+            # 删除会话（与 DELETE /api/conversations/{id} 行为对齐：清子键 + 反向索引）
+            try:
+                # message_order / compaction_order 由 _write_messages/_write_compactions 写入；
+                # 这里直接删根 key 并清反向索引；后续 list_keys 会自然忽略孤儿子键。
+                redis_client_user.delete(key)
+                redis_client_user.srem(f"conversations:{user_id}", cid)
+                if pid:
+                    remove_conversation_from_flowtask_project(
+                        redis_client_user, user_id, pid, cid
+                    )
+                deleted += 1
+            except Exception:
+                logging.getLogger(__name__).warning(
+                    "hard-delete conv from folder failed uid=%s fid=%s cid=%s",
+                    user_id, folder_id, cid,
+                )
+        else:
+            # soft：仅清掉 conv.meta.flowtask_folder_id
+            try:
+                raw_meta = redis_client_user.get(key)
+                if not raw_meta:
+                    continue
+                meta_obj = json.loads(
+                    raw_meta.decode("utf-8") if isinstance(raw_meta, bytes) else str(raw_meta)
+                )
+                if not isinstance(meta_obj, dict):
+                    continue
+                if isinstance(meta_obj.get("flowtask_folder_id"), str):
+                    meta_obj.pop("flowtask_folder_id", None)
+                    meta_obj["updated_at"] = datetime.now().isoformat()
+                    redis_client_user.set(key, json.dumps(meta_obj, ensure_ascii=False))
+                    cleared += 1
+            except Exception:
+                logging.getLogger(__name__).warning(
+                    "soft-clear folder_id failed uid=%s fid=%s cid=%s",
+                    user_id, folder_id, cid,
+                )
+
+    delete_flowtask_folder(redis_client_user, user_id, folder_id)
+    return {
+        "deleted_folder_id": folder_id,
+        "hard": do_hard,
+        "conversations_cleared": cleared,
+        "conversations_deleted": deleted,
+    }
+
+
+@app.post("/api/conversations/{conversation_id}/placement")
+async def place_conversation_in_project_and_folder(
+    conversation_id: str,
+    request: Request,
+    user_id: str = Depends(get_current_user_id),
+):
+    """
+    原子设置会话的「项目 + 文件夹」归属。
+
+    Body 可任意组合：
+      - flowtask_project_id?: string | null   省略则保持不变；显式 null/'' 表示移出项目
+      - flowtask_folder_id?:  string | null   省略则保持不变；显式 null/'' 表示移出文件夹
+
+    服务端不变量：
+      - 若设置 folder_id 非空，则该 folder 的 project_id 必须等于最终的 project_id
+      - 若 project 改变（含移出），强制清空 folder_id
+    """
+    body: dict = {}
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+
+    key = f"conversation:{user_id}:{conversation_id}"
+    if not redis_client_user.exists(key):
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    raw_meta = redis_client_user.get(key)
+    if not raw_meta:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    try:
+        meta_obj = json.loads(
+            raw_meta.decode("utf-8") if isinstance(raw_meta, bytes) else str(raw_meta)
+        )
+    except Exception:
+        raise HTTPException(status_code=500, detail="conversation meta unreadable")
+    if not isinstance(meta_obj, dict):
+        raise HTTPException(status_code=500, detail="conversation meta invalid")
+
+    prev_pid = meta_obj.get("flowtask_project_id")
+    prev_pid = prev_pid.strip() if isinstance(prev_pid, str) and prev_pid.strip() else None
+    prev_fid = meta_obj.get("flowtask_folder_id")
+    prev_fid = prev_fid.strip() if isinstance(prev_fid, str) and prev_fid.strip() else None
+
+    has_proj_field = "flowtask_project_id" in body
+    has_folder_field = "flowtask_folder_id" in body
+
+    # 解析 project
+    new_pid = prev_pid
+    if has_proj_field:
+        rp = body.get("flowtask_project_id")
+        if rp is None:
+            new_pid = None
+        elif isinstance(rp, str):
+            s = rp.strip()
+            new_pid = None if (not s or s.lower() == "null") else s
+        else:
+            raise HTTPException(
+                status_code=400, detail="flowtask_project_id must be string or null"
+            )
+
+    # 解析 folder（默认沿用旧值；若 project 变化则强制清空）
+    new_fid = prev_fid
+    if has_folder_field:
+        rf = body.get("flowtask_folder_id")
+        if rf is None:
+            new_fid = None
+        elif isinstance(rf, str):
+            s = rf.strip()
+            new_fid = None if (not s or s.lower() == "null") else s
+        else:
+            raise HTTPException(
+                status_code=400, detail="flowtask_folder_id must be string or null"
+            )
+    if new_pid != prev_pid and not has_folder_field:
+        new_fid = None
+
+    # 校验 project 归属
+    if new_pid is not None:
+        owned = await _fetch_user_flowtask_project_id_set(user_id)
+        if owned is None:
+            raise HTTPException(
+                status_code=503, detail="FlowTask 服务暂不可用，无法校验项目归属"
+            )
+        if new_pid not in owned:
+            raise HTTPException(
+                status_code=403,
+                detail="该 FlowTask 项目不属于当前用户或不存在",
+            )
+
+    # 校验 folder：必须存在且 project_id 与最终 new_pid 一致
+    if new_fid is not None:
+        if new_pid is None:
+            raise HTTPException(
+                status_code=400, detail="设置 flowtask_folder_id 必须同时归属某个 project",
+            )
+        folder = load_flowtask_folder(redis_client_user, user_id, new_fid)
+        if not isinstance(folder, dict):
+            raise HTTPException(status_code=404, detail="文件夹不存在")
+        if str(folder.get("project_id") or "").strip() != new_pid:
+            raise HTTPException(
+                status_code=400, detail="文件夹不属于该 FlowTask 项目"
+            )
+
+    # 写回 meta
+    if new_pid is None:
+        meta_obj.pop("flowtask_project_id", None)
+    else:
+        meta_obj["flowtask_project_id"] = new_pid
+    if new_fid is None:
+        meta_obj.pop("flowtask_folder_id", None)
+    else:
+        meta_obj["flowtask_folder_id"] = new_fid
+    meta_obj["updated_at"] = datetime.now().isoformat()
+    redis_client_user.set(key, json.dumps(meta_obj, ensure_ascii=False))
+
+    # 维护反向索引
+    if prev_pid and prev_pid != new_pid:
+        remove_conversation_from_flowtask_project(
+            redis_client_user, user_id, prev_pid, conversation_id
+        )
+    if new_pid and new_pid != prev_pid:
+        add_conversation_to_flowtask_project(
+            redis_client_user, user_id, new_pid, conversation_id
+        )
+    if prev_fid and prev_fid != new_fid:
+        remove_conversation_from_flowtask_folder(
+            redis_client_user, user_id, prev_fid, conversation_id
+        )
+    if new_fid and new_fid != prev_fid:
+        add_conversation_to_flowtask_folder(
+            redis_client_user, user_id, new_fid, conversation_id
+        )
+
+    return {
+        "flowtask_project_id": new_pid,
+        "flowtask_folder_id": new_fid,
+    }
 
 
 # 注册用户系统 API（Redis 初始化已由上文 init_user_redis 完成）。
