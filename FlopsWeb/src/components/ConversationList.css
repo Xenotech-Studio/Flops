@@ -9,7 +9,9 @@
   /* 项目下会话缩进：须与 .conversation-item--indented、.conversation-item 左右 padding 一致 */
   --sidebar-conv-indent: 18px;
   --sidebar-conv-item-padding-x: 10px;
-  --sidebar-nested-text-inset: calc(var(--sidebar-conv-indent) + var(--sidebar-conv-item-padding-x));
+  /* FlowTask 项目/子文件夹：左侧图标+箭头同列宽度（与「主按钮」之间 gap 见下行） */
+  --sidebar-flowtask-icon-col: 16px;
+  --sidebar-flowtask-row-gap: 2px;
   /* 项目 / 文件夹行：左侧图标格宽度与 FlowDoc 树一致思路，文件夹与展开箭头同格切换 */
 }
 
@@ -187,30 +189,20 @@
   position: relative;
   display: flex;
   align-items: center;
-  gap: 2px;
+  gap: var(--sidebar-flowtask-row-gap);
   margin: 1px 0;
   padding: 0 0 0 8px;
   border-radius: 6px;
-  min-height: 26px;
+  min-height: 28px;
   /* 不对 background 做 transition：drop 高亮的边框是瞬时绘制，若背景再缓动会先看到边框再看到底色（暗色下像「先黑后灰」） */
 }
 
-/* 与「项目」标题文字左缘对齐：首列 8px + 窄图标格 flex-start，避免 28px 列居中造成大空隙 */
-.sidebar-project-row-wrap .sidebar-flowtask-icon-slot {
-  width: 16px;
-  justify-content: flex-start;
-}
-
+/* 与「项目」标题文字左缘对齐：首列 8px + 与全局一致的窄图标列 */
 .sidebar-project-row-wrap .sidebar-flowtask-expand-btn {
   width: 100%;
   min-width: 0;
   justify-content: center;
   padding: 0;
-}
-
-/* 子文件夹仍用 28px 列与 depth-2 对话对齐，图标靠列左缘，减少与文件夹名的空隙 */
-.sidebar-folder-row-wrap .sidebar-flowtask-icon-slot {
-  justify-content: flex-start;
 }
 
 .sidebar-project-row-wrap:hover {
@@ -229,16 +221,16 @@
 .sidebar-flowtask-icon-slot {
   display: flex;
   align-items: center;
-  justify-content: center;
-  width: var(--sidebar-nested-text-inset);
+  justify-content: flex-start;
+  width: var(--sidebar-flowtask-icon-col);
   box-sizing: border-box;
   flex-shrink: 0;
   margin: 0;
   padding: 0;
   /* hover 切换图标/箭头时锁定高度，避免行高跳动 */
-  height: 26px;
-  min-height: 26px;
-  max-height: 26px;
+  height: 28px;
+  min-height: 28px;
+  max-height: 28px;
 }
 
 .sidebar-flowtask-icon-slot--expandable .sidebar-flowtask-expand-btn {
@@ -282,9 +274,9 @@
   width: auto;
   min-width: 24px;
   box-sizing: border-box;
-  height: 26px;
-  min-height: 26px;
-  max-height: 26px;
+  height: 28px;
+  min-height: 28px;
+  max-height: 28px;
   margin: 0;
   padding: 0 2px;
   border: none;
@@ -310,9 +302,9 @@
   justify-content: center;
   width: auto;
   box-sizing: border-box;
-  height: 26px;
-  min-height: 26px;
-  max-height: 26px;
+  height: 28px;
+  min-height: 28px;
+  max-height: 28px;
   margin: 0;
   padding: 0;
   color: var(--color-text-muted);
@@ -334,8 +326,8 @@
   flex: 1;
   align-items: center;
   gap: 6px;
-  min-height: 26px;
-  height: 26px;
+  min-height: 28px;
+  height: 28px;
   padding: 0 6px 0 2px;
   box-sizing: border-box;
   background: transparent;
@@ -487,23 +479,25 @@
   margin-left: var(--sidebar-conv-indent);
 }
 
-/* 文件夹下会话：缩进到「项目行一级缩进 + 与项目行同宽的 chevron 列」，与文件夹图标左缘对齐 */
+/* 文件夹下会话：与文件夹行「主按钮」左缘对齐（一级缩进 + 图标列 + flex gap） */
 .conversation-item--indented-2 {
-  margin-left: calc(var(--sidebar-conv-indent) + var(--sidebar-nested-text-inset));
+  margin-left: calc(
+    var(--sidebar-conv-indent) + var(--sidebar-flowtask-icon-col) + var(--sidebar-flowtask-row-gap)
+  );
 }
 
 /* ---------- 项目内子文件夹（folder-row） ---------- */
-/* 行高 / 字号 / chevron 列宽与 .sidebar-project-row 一致；整体再 margin-left 一级缩进 */
+/* 行高与 .sidebar-project-row 一致；一级 margin-left 与 depth-1 对话相同 */
 .sidebar-folder-row-wrap {
   position: relative;
   display: flex;
   align-items: center;
-  gap: 2px;
+  gap: var(--sidebar-flowtask-row-gap);
   margin: 1px 0;
   margin-left: var(--sidebar-conv-indent);
   padding: 0;
   border-radius: 6px;
-  min-height: 26px;
+  min-height: 28px;
 }
 
 .sidebar-folder-row-wrap:hover {
@@ -515,8 +509,8 @@
   flex: 1;
   align-items: center;
   gap: 6px;
-  min-height: 26px;
-  height: 26px;
+  min-height: 28px;
+  height: 28px;
   padding: 0 6px 0 2px;
   box-sizing: border-box;
   background: transparent;
@@ -612,9 +606,9 @@
   align-items: center;
   gap: 0;
   /* 与 .sidebar-folder-row（含 2px 上下 padding）视觉同轨：重命名时去掉纵向 padding，用固定 height 锁死 */
-  min-height: 26px;
-  height: 26px;
-  max-height: 26px;
+  min-height: 28px;
+  height: 28px;
+  max-height: 28px;
   padding: 0 6px 0 2px;
   box-sizing: border-box;
   background: transparent;
