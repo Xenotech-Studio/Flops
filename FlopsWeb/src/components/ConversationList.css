@@ -10,6 +10,13 @@
   --sidebar-conv-indent: 9px;
   --sidebar-conv-item-padding-x: 10px;
   --sidebar-nested-text-inset: calc(var(--sidebar-conv-indent) + var(--sidebar-conv-item-padding-x));
+  /* 文件夹行 chevron 列：为项目行的一半宽度，整体层级更紧凑 */
+  --sidebar-folder-chevron-width: calc(var(--sidebar-nested-text-inset) / 2);
+  /* 文件夹下会话左边距：与文件夹标题文字左缘对齐（行内 gap 与 Folder 图标 14px 同 JSX） */
+  --sidebar-folder-conv-margin-left: calc(
+    var(--sidebar-conv-indent) + var(--sidebar-folder-chevron-width) + 6px + 14px -
+      var(--sidebar-conv-item-padding-x)
+  );
   /* 项目行：chevron 占满 [行左缘, 文件夹左缘) 整段宽度，箭头在该段内水平居中 */
 }
 
@@ -409,13 +416,13 @@
   margin-left: var(--sidebar-conv-indent);
 }
 
-/* 文件夹下会话：缩进到「项目行一级缩进 + 与项目行同宽的 chevron 列」，与文件夹图标左缘对齐 */
+/* 文件夹下会话：与文件夹标题文字左缘对齐（文件夹行 chevron 已减半） */
 .conversation-item--indented-2 {
-  margin-left: calc(var(--sidebar-conv-indent) + var(--sidebar-nested-text-inset));
+  margin-left: var(--sidebar-folder-conv-margin-left);
 }
 
 /* ---------- 项目内子文件夹（folder-row） ---------- */
-/* 行高 / 字号 / chevron 列宽与 .sidebar-project-row 一致；整体再 margin-left 一级缩进 */
+/* 行高 / 字号与 .sidebar-project-row 一致；chevron 列为项目行一半宽，整体更紧凑 */
 .sidebar-folder-row-wrap {
   position: relative;
   display: flex;
@@ -435,8 +442,8 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  /* 与 .sidebar-project-row-chevron 同宽：箭头在 [行左, 文件夹图标左缘) 段内居中 */
-  width: var(--sidebar-nested-text-inset);
+  /* 较项目行 chevron 窄一半，缩进更紧凑；箭头仍在该段内居中 */
+  width: var(--sidebar-folder-chevron-width);
   min-height: 26px;
   height: auto;
   flex-shrink: 0;
