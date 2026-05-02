@@ -62,6 +62,55 @@ def compaction_data_key(user_id: str, conversation_id: str, compaction_id: str) 
     return f"compaction:{user_id}:{conversation_id}:{compaction_id}"
 
 
+# ---- FlowTask 项目归属反向索引 -----------------------------------------------
+# 设计：
+#   每条会话最多归属一个 FlowTask 项目（meta.flowtask_project_id），
+#   反向索引按 (user_id, project_id) 维护一个 SET<conversation_id>，
+#   仅用来 O(1) 算「该项目下会话计数」。读列表仍以会话为权威源。
+#
+# 风险/兜底：
+#   - FlowTask 项目可能被外部删除；此时本侧索引仍存指向已不存在的 project_id 的成员，
+#     上层在拉项目列表时会过滤掉这种孤儿（不影响会话本身展示）。
+#   - 个人项目（{uid}_personal）在 Flops 视角下不允许被分配，写入接口处直接 400。
+
+def flowtask_project_conversations_key(user_id: str, project_id: str) -> str:
+    return f"ftproj_conversations:{user_id}:{project_id}"
+
+
+def is_personal_flowtask_project_id(user_id: str, project_id: str) -> bool:
+    """与 FlowTaskServer 约定：'{user_id}_personal' 判定为个人项目。"""
+    if not project_id:
+        return False
+    return str(project_id) == f"{user_id}_personal"
+
+
+def add_conversation_to_flowtask_project(
+    r: Any, user_id: str, project_id: str, conversation_id: str
+) -> None:
+    if not user_id or not project_id or not conversation_id:
+        return
+    r.sadd(flowtask_project_conversations_key(user_id, project_id), conversation_id)
+
+
+def remove_conversation_from_flowtask_project(
+    r: Any, user_id: str, project_id: str, conversation_id: str
+) -> None:
+    if not user_id or not project_id or not conversation_id:
+        return
+    r.srem(flowtask_project_conversations_key(user_id, project_id), conversation_id)
+
+
+def count_conversations_in_flowtask_project(
+    r: Any, user_id: str, project_id: str
+) -> int:
+    if not user_id or not project_id:
+        return 0
+    try:
+        return int(r.scard(flowtask_project_conversations_key(user_id, project_id)) or 0)
+    except Exception:
+        return 0
+
+
 def _strip_internal_msg_fields(msg: dict) -> dict:
     return {k: v for k, v in msg.items() if k not in INTERNAL_MSG_KEYS}
 

@@ -1,0 +1,164 @@
+.flowtask-create-project-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1300;
+  background: rgba(15, 23, 42, 0.45);
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: 80px 16px 24px;
+  overflow-y: auto;
+}
+
+.flowtask-create-project-modal {
+  width: min(460px, 100%);
+  display: flex;
+  flex-direction: column;
+  background: var(--color-bg);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-lg, 12px);
+  box-shadow: 0 18px 44px rgba(15, 23, 42, 0.18);
+}
+
+.flowtask-create-project-modal-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--color-border);
+}
+
+.flowtask-create-project-modal-header h2 {
+  margin: 0;
+  font-size: var(--text-lg, 1.125rem);
+  font-weight: 600;
+  color: var(--color-text-strong);
+}
+
+.flowtask-create-project-modal-close {
+  border: none;
+  background: transparent;
+  font-size: 1.5rem;
+  line-height: 1;
+  color: var(--color-text-muted);
+  cursor: pointer;
+  padding: 4px 8px;
+  border-radius: 6px;
+}
+
+.flowtask-create-project-modal-close:hover:not(:disabled) {
+  background: var(--color-bg-muted);
+  color: var(--color-text);
+}
+
+.flowtask-create-project-modal-body {
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.flowtask-create-project-modal-hint {
+  margin: 0;
+  font-size: 12px;
+  color: var(--color-text-muted);
+  line-height: 1.5;
+}
+
+.flowtask-create-project-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.flowtask-create-project-field-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--color-text-muted);
+}
+
+.flowtask-create-project-field-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 8px 10px;
+  font-size: 14px;
+  background: var(--color-bg);
+  color: var(--color-text);
+  border: 1px solid var(--color-border);
+  border-radius: 6px;
+  outline: none;
+  transition: border-color 0.12s ease, box-shadow 0.12s ease;
+}
+
+.flowtask-create-project-field-input:focus {
+  border-color: var(--color-border-strong);
+  box-shadow: 0 0 0 3px rgba(80, 100, 220, 0.18);
+}
+
+.flowtask-create-project-field-textarea {
+  resize: vertical;
+  min-height: 60px;
+  font-family: inherit;
+}
+
+.flowtask-create-project-modal-error {
+  padding: 8px 10px;
+  font-size: 12px;
+  color: #b91c1c;
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+  border-radius: 6px;
+}
+
+@media (prefers-color-scheme: dark) {
+  .flowtask-create-project-modal-error {
+    color: #fecaca;
+    background: rgba(127, 29, 29, 0.32);
+    border-color: rgba(220, 38, 38, 0.45);
+  }
+}
+
+.flowtask-create-project-modal-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 12px 16px 14px;
+  border-top: 1px solid var(--color-border);
+}
+
+.flowtask-create-project-modal-btn {
+  padding: 6px 14px;
+  font-size: 13px;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+  border: 1px solid transparent;
+}
+
+.flowtask-create-project-modal-btn--ghost {
+  background: transparent;
+  color: var(--color-text-muted);
+  border-color: var(--color-border);
+}
+
+.flowtask-create-project-modal-btn--ghost:hover:not(:disabled) {
+  background: var(--color-bg-muted);
+  color: var(--color-text);
+}
+
+.flowtask-create-project-modal-btn--primary {
+  background: var(--color-text-strong);
+  color: var(--color-bg);
+  border-color: var(--color-text-strong);
+}
+
+.flowtask-create-project-modal-btn--primary:hover:not(:disabled) {
+  opacity: 0.9;
+}
+
+.flowtask-create-project-modal-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
