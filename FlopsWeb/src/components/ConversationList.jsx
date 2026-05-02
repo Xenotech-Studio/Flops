@@ -32,8 +32,8 @@ function openConversationInNewBrowserTab(conversationId) {
 const ROW_ESTIMATE_PX = {
   conversation: 52,
   'section-header': 30,
-  'project-row': 36,
-  'folder-row': 30,
+  'project-row': 38,
+  'folder-row': 32,
   'project-archived-toggle': 24,
   'global-archived-toggle': 32,
   'empty-hint': 36,
@@ -52,8 +52,8 @@ const LIST_SCROLL_LAYOUT_TRANSITION_IDLE_MS = 140;
 /**
  * 异构侧栏行模型：
  *   { type: 'section-header', key, text }
- *   { type: 'project-row', key, project, expanded, count }   // count = 该项目下「未归档」会话数
- *   { type: 'folder-row', key, folder, projectId, expanded, count } // count = 该文件夹下「未归档」会话数
+ *   { type: 'project-row', key, project, expanded, count, canExpandTree }   // count = 该项目下「未归档」会话数
+ *   { type: 'folder-row', key, folder, projectId, expanded, count, canExpandTree } // count = 该文件夹下「未归档」会话数
  *   { type: 'project-archived-toggle', key, projectId, expanded, count }
  *   { type: 'conversation', key, conv, archived, projectId?, folderId?, depth? }
  *   { type: 'global-archived-toggle', key, expanded, count }
@@ -108,16 +108,19 @@ function buildSidebarRows({
     const projUnarchived = projConvs.filter((c) => !archivedIds.has(String(c.id)));
     const projArchived = projConvs.filter((c) => archivedIds.has(String(c.id)));
 
+    const folderList = Array.isArray(foldersByProject?.[pid]) ? foldersByProject[pid] : [];
     rows.push({
       type: 'project-row',
       key: `proj-${pid}`,
       project: p,
       expanded,
       count: projUnarchived.length,
+      canExpandTree:
+        folderList.length > 0 || projUnarchived.length > 0 || projArchived.length > 0,
     });
 
     if (expanded) {
-      const folders = Array.isArray(foldersByProject?.[pid]) ? foldersByProject[pid] : [];
+      const folders = folderList;
       // 收纳到具体 folder 的会话集合
       const convsByFolder = new Map(); // folderId -> conv[]
       const projUnfolderedUnarchived = [];
@@ -144,6 +147,7 @@ function buildSidebarRows({
           projectId: pid,
           expanded: fExpanded,
           count: folderConvs.length,
+          canExpandTree: folderConvs.length > 0,
         });
         if (fExpanded) {
           for (const c of folderConvs) {
@@ -1510,6 +1514,7 @@ export default function ConversationList({
         const p = row.project;
         const expanded = row.expanded;
         const pid = String(p.id);
+        const canExpandTree = Boolean(row.canExpandTree);
         const isDropTarget = dropTarget === `project:${pid}`;
         const isActive =
           activeFlowtaskProjectId != null &&
@@ -1523,31 +1528,47 @@ export default function ConversationList({
             onDragLeave={(e) => handleProjectRowDragLeave(e, pid)}
             onDrop={(e) => handleProjectRowDrop(e, pid)}
           >
-            <button
-              type="button"
-              className="sidebar-project-row-chevron"
-              onClick={(e) => {
-                e.stopPropagation();
-                toggleProjectExpanded(pid);
-              }}
-              aria-expanded={expanded}
-              aria-label={expanded ? '收起项目' : '展开项目'}
-              title={expanded ? '收起' : '展开'}
+            <div
+              className={`sidebar-flowtask-icon-slot${
+                canExpandTree ? ' sidebar-flowtask-icon-slot--expandable' : ''
+              }`}
             >
-              <ChevronRight
-                className={`sidebar-project-row-caret${expanded ? ' sidebar-project-row-caret--open' : ''}`}
-                size={14}
-                strokeWidth={2.5}
-                aria-hidden
-              />
-            </button>
+              {canExpandTree ? (
+                <>
+                  <button
+                    type="button"
+                    className="sidebar-flowtask-expand-btn"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      toggleProjectExpanded(pid);
+                    }}
+                    aria-expanded={expanded}
+                    aria-label={expanded ? '收起项目' : '展开项目'}
+                    title={expanded ? '收起' : '展开'}
+                  >
+                    <ChevronRight
+                      className={`sidebar-flowtask-caret${expanded ? ' sidebar-flowtask-caret--open' : ''}`}
+                      size={14}
+                      strokeWidth={2.5}
+                      aria-hidden
+                    />
+                  </button>
+                  <div className="sidebar-flowtask-type-icon" aria-hidden>
+                    <Folder size={14} strokeWidth={2} />
+                  </div>
+                </>
+              ) : (
+                <div className="sidebar-flowtask-type-icon sidebar-flowtask-type-icon--solo" aria-hidden>
+                  <Folder size={14} strokeWidth={2} />
+                </div>
+              )}
+            </div>
             <button
               type="button"
               className={`sidebar-project-row sidebar-project-row--main${expanded ? ' sidebar-project-row--expanded' : ''}`}
               onClick={(e) => handleProjectNavigateClick(e, pid)}
               title={p.description || p.name}
             >
-              <Folder size={14} strokeWidth={2} aria-hidden className="sidebar-project-row-icon" />
               <span className="sidebar-project-row-name">{p.name || '(未命名)'}</span>
               <span className="sidebar-project-row-count">{row.count}</span>
             </button>
@@ -1584,8 +1605,10 @@ export default function ConversationList({
         const f = row.folder;
         const fid = String(f.id);
         const expanded = row.expanded;
+        const canExpandTree = Boolean(row.canExpandTree);
         const isDropTarget = dropTarget === `folder:${fid}`;
         const renaming = renamingFolderId === fid;
+        const showExpandSwap = canExpandTree && !renaming;
         return (
           <div
             className={`sidebar-folder-row-wrap${
@@ -1595,81 +1618,83 @@ export default function ConversationList({
             onDragLeave={(e) => handleFolderRowDragLeave(e, fid)}
             onDrop={(e) => handleFolderRowDrop(e, f)}
           >
-            {renaming ? (
-              <>
-                <div
-                  className="sidebar-folder-row-expand-hit sidebar-folder-row-expand-hit--rename-only"
-                  aria-hidden
-                >
-                  <Folder size={14} strokeWidth={2} aria-hidden className="sidebar-folder-row-icon" />
-                </div>
-                <div className="sidebar-folder-row sidebar-folder-row--editing">
-                  <input
-                    type="text"
-                    className="sidebar-folder-row-rename-input"
-                    autoFocus
-                    value={renamingFolderDraft}
-                    maxLength={80}
-                    onChange={(e) => setRenamingFolderDraft(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') {
-                        e.preventDefault();
-                        e.stopPropagation();
-                        commitRenameFolder(f);
-                      } else if (e.key === 'Escape') {
-                        e.preventDefault();
-                        e.stopPropagation();
-                        cancelRenameFolder();
-                      }
+            <div
+              className={`sidebar-flowtask-icon-slot${
+                showExpandSwap ? ' sidebar-flowtask-icon-slot--expandable' : ''
+              }`}
+            >
+              {showExpandSwap ? (
+                <>
+                  <button
+                    type="button"
+                    className="sidebar-flowtask-expand-btn"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      toggleFolderExpanded(fid);
                     }}
-                    onBlur={() => commitRenameFolder(f)}
-                    onClick={(e) => e.stopPropagation()}
-                    aria-label="重命名文件夹"
-                  />
-                </div>
-              </>
-            ) : (
-              <>
-                <button
-                  type="button"
-                  className="sidebar-folder-row-expand-hit"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    toggleFolderExpanded(fid);
-                  }}
-                  aria-expanded={expanded}
-                  aria-label={expanded ? '收起文件夹' : '展开文件夹'}
-                  title={expanded ? '收起' : '展开'}
-                >
-                  <span className="sidebar-folder-row-glyph-stack" aria-hidden>
-                    <Folder size={14} strokeWidth={2} className="sidebar-folder-row-glyph-folder" />
+                    aria-expanded={expanded}
+                    aria-label={expanded ? '收起文件夹' : '展开文件夹'}
+                    title={expanded ? '收起' : '展开'}
+                  >
                     <ChevronRight
-                      className={`sidebar-folder-row-glyph-chevron sidebar-folder-row-caret${
-                        expanded ? ' sidebar-folder-row-caret--open' : ''
-                      }`}
+                      className={`sidebar-flowtask-caret${expanded ? ' sidebar-flowtask-caret--open' : ''}`}
                       size={14}
                       strokeWidth={2.5}
                       aria-hidden
                     />
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  className="sidebar-folder-row sidebar-folder-row--main"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    toggleFolderExpanded(fid);
+                  </button>
+                  <div className="sidebar-flowtask-type-icon" aria-hidden>
+                    <Folder size={14} strokeWidth={2} />
+                  </div>
+                </>
+              ) : (
+                <div className="sidebar-flowtask-type-icon sidebar-flowtask-type-icon--solo" aria-hidden>
+                  <Folder size={14} strokeWidth={2} />
+                </div>
+              )}
+            </div>
+            {renaming ? (
+              <div className="sidebar-folder-row sidebar-folder-row--editing">
+                <input
+                  type="text"
+                  className="sidebar-folder-row-rename-input"
+                  autoFocus
+                  value={renamingFolderDraft}
+                  maxLength={80}
+                  onChange={(e) => setRenamingFolderDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      commitRenameFolder(f);
+                    } else if (e.key === 'Escape') {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      cancelRenameFolder();
+                    }
                   }}
-                  onDoubleClick={(e) => {
-                    e.stopPropagation();
-                    beginRenameFolder(f);
-                  }}
-                  title={f.name || '(未命名)'}
-                >
-                  <span className="sidebar-folder-row-name">{f.name || '(未命名)'}</span>
-                  <span className="sidebar-folder-row-count">{row.count}</span>
-                </button>
-              </>
+                  onBlur={() => commitRenameFolder(f)}
+                  onClick={(e) => e.stopPropagation()}
+                  aria-label="重命名文件夹"
+                />
+              </div>
+            ) : (
+              <button
+                type="button"
+                className="sidebar-folder-row sidebar-folder-row--main"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  toggleFolderExpanded(fid);
+                }}
+                onDoubleClick={(e) => {
+                  e.stopPropagation();
+                  beginRenameFolder(f);
+                }}
+                title={f.name || '(未命名)'}
+              >
+                <span className="sidebar-folder-row-name">{f.name || '(未命名)'}</span>
+                <span className="sidebar-folder-row-count">{row.count}</span>
+              </button>
             )}
             {!renaming ? (
               <div className="sidebar-folder-row-actions">
