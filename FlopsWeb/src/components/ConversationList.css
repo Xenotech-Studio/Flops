@@ -10,7 +10,7 @@
   --sidebar-conv-indent: 18px;
   --sidebar-conv-item-padding-x: 10px;
   /* FlowTask 项目/子文件夹：左侧图标+箭头同列宽度（与「主按钮」之间 gap 见下行） */
-  --sidebar-flowtask-icon-col: 16px;
+  --sidebar-flowtask-icon-col: 22px;
   --sidebar-flowtask-row-gap: 2px;
   /* 项目 / 文件夹行：左侧图标格宽度与 FlowDoc 树一致思路，文件夹与展开箭头同格切换 */
 }
@@ -197,14 +197,6 @@
   /* 不对 background 做 transition：drop 高亮的边框是瞬时绘制，若背景再缓动会先看到边框再看到底色（暗色下像「先黑后灰」） */
 }
 
-/* 与「项目」标题文字左缘对齐：首列 8px + 与全局一致的窄图标列 */
-.sidebar-project-row-wrap .sidebar-flowtask-expand-btn {
-  width: 100%;
-  min-width: 0;
-  justify-content: center;
-  padding: 0;
-}
-
 .sidebar-project-row-wrap:hover {
   background: var(--sidebar-list-hover);
 }
@@ -271,14 +263,14 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: auto;
-  min-width: 24px;
+  width: 100%;
+  min-width: 0;
   box-sizing: border-box;
   height: 28px;
   min-height: 28px;
   max-height: 28px;
   margin: 0;
-  padding: 0 2px;
+  padding: 0 4px;
   border: none;
   border-radius: 6px;
   background: transparent;
