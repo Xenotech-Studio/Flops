@@ -1551,30 +1551,32 @@ export default function ConversationList({
               <span className="sidebar-project-row-name">{p.name || '(未命名)'}</span>
               <span className="sidebar-project-row-count">{row.count}</span>
             </button>
-            <button
-              type="button"
-              className="sidebar-project-row-add sidebar-project-row-add--folder"
-              onClick={(e) => {
-                e.stopPropagation();
-                openCreateFolderDialog(p);
-              }}
-              title="在该项目下新建文件夹"
-              aria-label="新建文件夹"
-            >
-              <FolderPlus size={14} strokeWidth={2.5} aria-hidden />
-            </button>
-            <button
-              type="button"
-              className="sidebar-project-row-add"
-              onClick={(e) => {
-                e.stopPropagation();
-                onNewChat?.({ flowtaskProjectId: pid });
-              }}
-              title="在该项目下新建对话"
-              aria-label="在该项目下新建对话"
-            >
-              <Plus size={14} strokeWidth={2.5} aria-hidden />
-            </button>
+            <div className="sidebar-project-row-actions">
+              <button
+                type="button"
+                className="sidebar-project-row-add sidebar-project-row-add--folder"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  openCreateFolderDialog(p);
+                }}
+                title="在该项目下新建文件夹"
+                aria-label="新建文件夹"
+              >
+                <FolderPlus size={14} strokeWidth={2.5} aria-hidden />
+              </button>
+              <button
+                type="button"
+                className="sidebar-project-row-add"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onNewChat?.({ flowtaskProjectId: pid });
+                }}
+                title="在该项目下新建对话"
+                aria-label="在该项目下新建对话"
+              >
+                <Plus size={14} strokeWidth={2.5} aria-hidden />
+              </button>
+            </div>
           </div>
         );
       }
