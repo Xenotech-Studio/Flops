@@ -10,8 +10,10 @@
   --sidebar-conv-indent: 18px;
   --sidebar-conv-item-padding-x: 10px;
   /* FlowTask 项目/子文件夹：左侧图标+箭头同列宽度（与「主按钮」之间 gap 见下行） */
-  --sidebar-flowtask-icon-col: 22px;
+  --sidebar-flowtask-icon-col: 16px;
   --sidebar-flowtask-row-gap: 2px;
+  --sidebar-flowtask-wrap-pl: 8px;
+  --sidebar-flowtask-main-pl: 2px;
   /* 项目 / 文件夹行：左侧图标格宽度与 FlowDoc 树一致思路，文件夹与展开箭头同格切换 */
 }
 
@@ -191,10 +193,18 @@
   align-items: center;
   gap: var(--sidebar-flowtask-row-gap);
   margin: 1px 0;
-  padding: 0 0 0 8px;
+  padding: 0 0 0 var(--sidebar-flowtask-wrap-pl);
   border-radius: 6px;
   min-height: 28px;
   /* 不对 background 做 transition：drop 高亮的边框是瞬时绘制，若背景再缓动会先看到边框再看到底色（暗色下像「先黑后灰」） */
+}
+
+/* 与「项目」标题文字左缘对齐：首列 8px + 与全局一致的窄图标列 */
+.sidebar-project-row-wrap .sidebar-flowtask-expand-btn {
+  width: 100%;
+  min-width: 0;
+  justify-content: center;
+  padding: 0;
 }
 
 .sidebar-project-row-wrap:hover {
@@ -209,7 +219,7 @@
   background: var(--sidebar-list-active);
 }
 
-/* FlowDoc 式：文件夹图标与展开箭头同格同位，支持精细指针 hover / focus-within 切换；coarse 则常显箭头 */
+/* FlowDoc 式：hover 时图标与箭头同位切换；不用 focus-within（点击后焦点会卡住箭头）。键盘用 :focus-visible */
 .sidebar-flowtask-icon-slot {
   display: flex;
   align-items: center;
@@ -235,16 +245,14 @@
 
 @media (hover: hover) {
   .sidebar-project-row-wrap:hover .sidebar-flowtask-icon-slot--expandable .sidebar-flowtask-expand-btn,
-  .sidebar-project-row-wrap:focus-within .sidebar-flowtask-icon-slot--expandable .sidebar-flowtask-expand-btn,
   .sidebar-folder-row-wrap:hover .sidebar-flowtask-icon-slot--expandable .sidebar-flowtask-expand-btn,
-  .sidebar-folder-row-wrap:focus-within .sidebar-flowtask-icon-slot--expandable .sidebar-flowtask-expand-btn {
+  .sidebar-flowtask-icon-slot--expandable .sidebar-flowtask-expand-btn:focus-visible {
     display: flex;
   }
 
   .sidebar-project-row-wrap:hover .sidebar-flowtask-icon-slot--expandable .sidebar-flowtask-type-icon,
-  .sidebar-project-row-wrap:focus-within .sidebar-flowtask-icon-slot--expandable .sidebar-flowtask-type-icon,
   .sidebar-folder-row-wrap:hover .sidebar-flowtask-icon-slot--expandable .sidebar-flowtask-type-icon,
-  .sidebar-folder-row-wrap:focus-within .sidebar-flowtask-icon-slot--expandable .sidebar-flowtask-type-icon {
+  .sidebar-flowtask-icon-slot--expandable .sidebar-flowtask-expand-btn:focus-visible ~ .sidebar-flowtask-type-icon {
     display: none;
   }
 }
@@ -262,15 +270,15 @@
 .sidebar-flowtask-expand-btn {
   display: inline-flex;
   align-items: center;
-  justify-content: flex-start;
-  width: 100%;
-  min-width: 0;
+  justify-content: center;
+  width: auto;
+  min-width: 24px;
   box-sizing: border-box;
   height: 28px;
   min-height: 28px;
   max-height: 28px;
   margin: 0;
-  padding: 0;
+  padding: 0 2px;
   border: none;
   border-radius: 6px;
   background: transparent;
@@ -291,8 +299,8 @@
 .sidebar-flowtask-type-icon {
   display: flex;
   align-items: center;
-  justify-content: flex-start;
-  width: 100%;
+  justify-content: center;
+  width: auto;
   box-sizing: border-box;
   height: 28px;
   min-height: 28px;
@@ -320,7 +328,7 @@
   gap: 6px;
   min-height: 28px;
   height: 28px;
-  padding: 0 6px 0 2px;
+  padding: 0 6px 0 var(--sidebar-flowtask-main-pl);
   box-sizing: border-box;
   background: transparent;
   border: none;
@@ -471,10 +479,11 @@
   margin-left: var(--sidebar-conv-indent);
 }
 
-/* 文件夹下会话：与文件夹行「主按钮」左缘对齐（一级缩进 + 图标列 + flex gap） */
+/* 文件夹下会话：标题与文件夹主按钮文字左缘对齐（与一级同类，多一级缩进 + 与项目行相同的 wrap 左内边距） */
 .conversation-item--indented-2 {
   margin-left: calc(
-    var(--sidebar-conv-indent) + var(--sidebar-flowtask-icon-col) + var(--sidebar-flowtask-row-gap)
+    var(--sidebar-conv-indent) + var(--sidebar-flowtask-wrap-pl) + var(--sidebar-flowtask-icon-col) +
+      var(--sidebar-flowtask-row-gap) + var(--sidebar-flowtask-main-pl) - var(--sidebar-conv-item-padding-x)
   );
 }
 
@@ -487,7 +496,7 @@
   gap: var(--sidebar-flowtask-row-gap);
   margin: 1px 0;
   margin-left: var(--sidebar-conv-indent);
-  padding: 0;
+  padding: 0 0 0 var(--sidebar-flowtask-wrap-pl);
   border-radius: 6px;
   min-height: 28px;
 }
@@ -503,7 +512,7 @@
   gap: 6px;
   min-height: 28px;
   height: 28px;
-  padding: 0 6px 0 2px;
+  padding: 0 6px 0 var(--sidebar-flowtask-main-pl);
   box-sizing: border-box;
   background: transparent;
   border: none;
@@ -562,8 +571,8 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 22px;
-  height: 22px;
+  width: 24px;
+  height: 24px;
   flex-shrink: 0;
   padding: 0;
   box-sizing: border-box;
@@ -601,7 +610,7 @@
   min-height: 28px;
   height: 28px;
   max-height: 28px;
-  padding: 0 6px 0 2px;
+  padding: 0 6px 0 var(--sidebar-flowtask-main-pl);
   box-sizing: border-box;
   background: transparent;
   border: none;

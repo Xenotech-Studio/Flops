@@ -1541,6 +1541,7 @@ export default function ConversationList({
                     onClick={(e) => {
                       e.stopPropagation();
                       toggleProjectExpanded(pid);
+                      e.currentTarget.blur();
                     }}
                     aria-expanded={expanded}
                     aria-label={expanded ? '收起项目' : '展开项目'}
@@ -1631,6 +1632,7 @@ export default function ConversationList({
                     onClick={(e) => {
                       e.stopPropagation();
                       toggleFolderExpanded(fid);
+                      e.currentTarget.blur();
                     }}
                     aria-expanded={expanded}
                     aria-label={expanded ? '收起文件夹' : '展开文件夹'}
