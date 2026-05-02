@@ -626,9 +626,9 @@ export default function ConversationList({
         setConversations((prev) => prev.filter((c) => c.id !== id));
         persistArchived(
           (() => {
-            const next = new Set(archivedIds);
-            next.delete(String(id));
-            return next;
+          const next = new Set(archivedIds);
+          next.delete(String(id));
+          return next;
           })(),
         );
         setUnarchiveInIds((prev) => {
@@ -686,8 +686,8 @@ export default function ConversationList({
         Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches);
 
       if (preferInstant) {
-        persistArchived(new Set([...archivedIds, sid]));
-        if (conversationId === sid) {
+      persistArchived(new Set([...archivedIds, sid]));
+      if (conversationId === sid) {
           if (neighborId != null) navigate(`/c/${neighborId}`);
           else navigate('/');
         }
@@ -1525,7 +1525,7 @@ export default function ConversationList({
           >
             <button
               type="button"
-              className="sidebar-project-row-chevron"
+              className="sidebar-project-row-disclosure"
               onClick={(e) => {
                 e.stopPropagation();
                 toggleProjectExpanded(pid);
@@ -1534,12 +1534,16 @@ export default function ConversationList({
               aria-label={expanded ? '收起项目' : '展开项目'}
               title={expanded ? '收起' : '展开'}
             >
-              <ChevronRight
-                className={`sidebar-project-row-caret${expanded ? ' sidebar-project-row-caret--open' : ''}`}
-                size={14}
-                strokeWidth={2.5}
-                aria-hidden
-              />
+              <span className="sidebar-row-disclosure-layer sidebar-row-disclosure-layer--folder" aria-hidden>
+                <Folder size={14} strokeWidth={2} />
+              </span>
+              <span className="sidebar-row-disclosure-layer sidebar-row-disclosure-layer--chevron" aria-hidden>
+                <ChevronRight
+                  className={`sidebar-project-row-caret${expanded ? ' sidebar-project-row-caret--open' : ''}`}
+                  size={14}
+                  strokeWidth={2.5}
+                />
+              </span>
             </button>
             <button
               type="button"
@@ -1547,7 +1551,6 @@ export default function ConversationList({
               onClick={(e) => handleProjectNavigateClick(e, pid)}
               title={p.description || p.name}
             >
-              <Folder size={14} strokeWidth={2} aria-hidden className="sidebar-project-row-icon" />
               <span className="sidebar-project-row-name">{p.name || '(未命名)'}</span>
               <span className="sidebar-project-row-count">{row.count}</span>
             </button>
@@ -1597,7 +1600,7 @@ export default function ConversationList({
           >
             <button
               type="button"
-              className="sidebar-folder-row-chevron"
+              className="sidebar-folder-row-disclosure"
               onClick={(e) => {
                 e.stopPropagation();
                 toggleFolderExpanded(fid);
@@ -1606,12 +1609,16 @@ export default function ConversationList({
               aria-label={expanded ? '收起文件夹' : '展开文件夹'}
               title={expanded ? '收起' : '展开'}
             >
-              <ChevronRight
-                className={`sidebar-folder-row-caret${expanded ? ' sidebar-folder-row-caret--open' : ''}`}
-                size={14}
-                strokeWidth={2.5}
-                aria-hidden
-              />
+              <span className="sidebar-row-disclosure-layer sidebar-row-disclosure-layer--folder" aria-hidden>
+                <Folder size={14} strokeWidth={2} />
+              </span>
+              <span className="sidebar-row-disclosure-layer sidebar-row-disclosure-layer--chevron" aria-hidden>
+                <ChevronRight
+                  className={`sidebar-folder-row-caret${expanded ? ' sidebar-folder-row-caret--open' : ''}`}
+                  size={14}
+                  strokeWidth={2.5}
+                />
+              </span>
             </button>
             {renaming ? (
               <div className="sidebar-folder-row sidebar-folder-row--editing">
@@ -1653,7 +1660,6 @@ export default function ConversationList({
                 }}
                 title={f.name || '(未命名)'}
               >
-                <Folder size={14} strokeWidth={2} aria-hidden className="sidebar-folder-row-icon" />
                 <span className="sidebar-folder-row-name">{f.name || '(未命名)'}</span>
                 <span className="sidebar-folder-row-count">{row.count}</span>
               </button>
@@ -1827,26 +1833,26 @@ export default function ConversationList({
           + 新对话
         </button>
       </div>
-      {listView === 'archived' ? (
-        <div className="conversation-list-archived-bar" role="toolbar" aria-label="已归档">
-          <div className="conversation-list-archived-bar-main">
-            已归档：
-            <Archive
-              className="conversation-list-archived-bar-inline-icon"
-              size={14}
-              strokeWidth={2}
-              aria-hidden
-            />
+        {listView === 'archived' ? (
+          <div className="conversation-list-archived-bar" role="toolbar" aria-label="已归档">
+            <div className="conversation-list-archived-bar-main">
+              已归档：
+              <Archive
+                className="conversation-list-archived-bar-inline-icon"
+                size={14}
+                strokeWidth={2}
+                aria-hidden
+              />
             <span className="conversation-list-archived-bar-suffix">{archivedConversationsSorted.length}</span>
-          </div>
-          <button
-            type="button"
-            className="conversation-list-archived-bar-close"
-            onClick={() => setListView('active')}
-            aria-label="关闭已归档列表"
-          >
-            <X size={16} strokeWidth={2} aria-hidden />
-          </button>
+            </div>
+            <button
+              type="button"
+              className="conversation-list-archived-bar-close"
+              onClick={() => setListView('active')}
+              aria-label="关闭已归档列表"
+            >
+              <X size={16} strokeWidth={2} aria-hidden />
+            </button>
         </div>
       ) : null}
       <div
