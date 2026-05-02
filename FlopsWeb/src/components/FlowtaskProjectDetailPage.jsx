@@ -60,6 +60,11 @@ export default function FlowtaskProjectDetailPage({ projectId, getAuthHeaders, o
   const [createFolderOpen, setCreateFolderOpen] = useState(false);
   const [renamingFolderId, setRenamingFolderId] = useState(null);
   const [renamingFolderDraft, setRenamingFolderDraft] = useState('');
+  /**
+   * 对话列表内「按文件夹」筛选：null = 默认（未归文件夹），否则为 folder id。
+   * 仅当本项目存在至少一个子文件夹时显示 Tab 行。
+   */
+  const [activeFolderScopeId, setActiveFolderScopeId] = useState(null);
 
   const load = useCallback(async () => {
     const pid = String(projectId || '').trim();
@@ -117,7 +122,15 @@ export default function FlowtaskProjectDetailPage({ projectId, getAuthHeaders, o
     setConvSearch('');
     setRenamingFolderId(null);
     setRenamingFolderDraft('');
+    setActiveFolderScopeId(null);
   }, [projectId]);
+
+  /** 当前选中的文件夹被删或列表变化导致 id 不存在时，回到「默认」 */
+  useEffect(() => {
+    if (activeFolderScopeId == null) return;
+    const ok = folders.some((f) => String(f.id) === activeFolderScopeId);
+    if (!ok) setActiveFolderScopeId(null);
+  }, [folders, activeFolderScopeId]);
 
   useEffect(() => {
     const onRefresh = () => void load();
@@ -173,6 +186,29 @@ export default function FlowtaskProjectDetailPage({ projectId, getAuthHeaders, o
     }));
     return { groups, ungrouped };
   }, [filteredConversations, folders]);
+
+  const folderTabCounts = useMemo(() => {
+    const byFolderId = new Map(
+      groupedConversations.groups.map((g) => [String(g.folder.id), g.conversations.length]),
+    );
+    return {
+      default: groupedConversations.ungrouped.length,
+      byFolderId,
+    };
+  }, [groupedConversations]);
+
+  const activeFolderObject = useMemo(() => {
+    if (activeFolderScopeId == null) return null;
+    return folders.find((f) => String(f.id) === activeFolderScopeId) || null;
+  }, [folders, activeFolderScopeId]);
+
+  const activeFolderConversations = useMemo(() => {
+    if (activeFolderScopeId == null) return groupedConversations.ungrouped;
+    const g = groupedConversations.groups.find(
+      (x) => String(x.folder.id) === activeFolderScopeId,
+    );
+    return g ? g.conversations : [];
+  }, [groupedConversations, activeFolderScopeId]);
 
   const handleConvClick = useCallback(
     (e, id) => {
@@ -260,6 +296,7 @@ export default function FlowtaskProjectDetailPage({ projectId, getAuthHeaders, o
           ? `删除文件夹「${folder.name || '(未命名)'}」？\n其中 ${cnt} 条对话将保留并移出该文件夹（仅解除归属）。`
           : `删除文件夹「${folder.name || '(未命名)'}」？`;
       if (!confirm(confirmMsg)) return;
+      setActiveFolderScopeId((cur) => (cur === fid ? null : cur));
       setFolders((prev) => prev.filter((f) => String(f.id) !== fid));
       setConversations((list) =>
         list.map((c) =>
@@ -453,19 +490,109 @@ export default function FlowtaskProjectDetailPage({ projectId, getAuthHeaders, o
                     </p>
                   ) : filteredConversations.length === 0 && convSearch.trim() ? (
                     <p className="flowtask-project-detail-empty">没有与「{convSearch.trim()}」匹配的对话。</p>
-                  ) : (
-                    <div className="flowtask-project-detail-conv-groups">
-                      {groupedConversations.groups.map(({ folder, conversations: convs }) => {
-                        const fid = String(folder.id);
-                        const renaming = renamingFolderId === fid;
-                        return (
-                          <section key={fid} className="flowtask-project-detail-folder">
-                            <header className="flowtask-project-detail-folder-head">
-                              <Folder size={16} strokeWidth={2} aria-hidden className="flowtask-project-detail-folder-icon" />
-                              {renaming ? (
+                  ) : folders.length > 0 ? (
+                    <>
+                      <nav
+                        className="flowtask-project-detail-folder-tabs"
+                        aria-label="按文件夹筛选对话"
+                      >
+                        <div className="flowtask-project-detail-folder-tabs-inner" role="tablist">
+                          <button
+                            type="button"
+                            role="tab"
+                            id="ft-proj-folder-tab-default"
+                            aria-selected={activeFolderScopeId == null}
+                            aria-controls="ft-proj-folder-panel"
+                            className={`flowtask-project-detail-folder-tab${
+                              activeFolderScopeId == null ? ' flowtask-project-detail-folder-tab--active' : ''
+                            }`}
+                            onClick={() => setActiveFolderScopeId(null)}
+                          >
+                            默认
+                            <span className="flowtask-project-detail-folder-tab-count">
+                              {folderTabCounts.default}
+                            </span>
+                          </button>
+                          {folders.map((f) => {
+                            const fid = String(f.id);
+                            const cnt = folderTabCounts.byFolderId.get(fid) ?? 0;
+                            return (
+                              <button
+                                key={fid}
+                                type="button"
+                                role="tab"
+                                id={`ft-proj-folder-tab-${fid}`}
+                                aria-selected={activeFolderScopeId === fid}
+                                aria-controls="ft-proj-folder-panel"
+                                className={`flowtask-project-detail-folder-tab${
+                                  activeFolderScopeId === fid ? ' flowtask-project-detail-folder-tab--active' : ''
+                                }`}
+                                onClick={() => setActiveFolderScopeId(fid)}
+                                title={f.name || '(未命名)'}
+                              >
+                                <span className="flowtask-project-detail-folder-tab-label">
+                                  {f.name || '(未命名)'}
+                                </span>
+                                <span className="flowtask-project-detail-folder-tab-count">{cnt}</span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </nav>
+
+                      <div
+                        id="ft-proj-folder-panel"
+                        role="tabpanel"
+                        aria-labelledby={
+                          activeFolderScopeId == null
+                            ? 'ft-proj-folder-tab-default'
+                            : `ft-proj-folder-tab-${activeFolderScopeId}`
+                        }
+                        className="flowtask-project-detail-folder-panel"
+                      >
+                        {activeFolderScopeId == null ? (
+                          <>
+                            <div className="flowtask-project-detail-folder-panel-toolbar flowtask-project-detail-folder-panel-toolbar--default">
+                              <span className="flowtask-project-detail-folder-panel-hint">
+                                未放入文件夹的对话
+                              </span>
+                              <button
+                                type="button"
+                                className="flowtask-project-detail-folder-panel-new"
+                                onClick={handleNewConvInProject}
+                                title="在项目根下新建对话"
+                              >
+                                <Plus size={14} strokeWidth={2.5} aria-hidden />
+                                <span>新建对话</span>
+                              </button>
+                            </div>
+                            {activeFolderConversations.length === 0 ? (
+                              <p className="flowtask-project-detail-folder-empty">
+                                {convSearch.trim()
+                                  ? '没有匹配的对话'
+                                  : '暂无未分组的对话（可拖入侧栏或新建）'}
+                              </p>
+                            ) : (
+                              <ul className="flowtask-project-detail-conv-list">
+                                {activeFolderConversations.map((c) =>
+                                  renderConversationListItem(c, handleConvClick),
+                                )}
+                              </ul>
+                            )}
+                          </>
+                        ) : activeFolderObject ? (
+                          <>
+                            <div className="flowtask-project-detail-folder-panel-toolbar">
+                              <Folder
+                                size={16}
+                                strokeWidth={2}
+                                aria-hidden
+                                className="flowtask-project-detail-folder-panel-icon"
+                              />
+                              {renamingFolderId === activeFolderScopeId ? (
                                 <input
                                   type="text"
-                                  className="flowtask-project-detail-folder-rename-input"
+                                  className="flowtask-project-detail-folder-rename-input flowtask-project-detail-folder-rename-input--toolbar"
                                   autoFocus
                                   value={renamingFolderDraft}
                                   maxLength={80}
@@ -473,30 +600,29 @@ export default function FlowtaskProjectDetailPage({ projectId, getAuthHeaders, o
                                   onKeyDown={(e) => {
                                     if (e.key === 'Enter') {
                                       e.preventDefault();
-                                      commitRenameFolder(folder);
+                                      commitRenameFolder(activeFolderObject);
                                     } else if (e.key === 'Escape') {
                                       e.preventDefault();
                                       cancelRenameFolder();
                                     }
                                   }}
-                                  onBlur={() => commitRenameFolder(folder)}
+                                  onBlur={() => commitRenameFolder(activeFolderObject)}
                                   aria-label="重命名文件夹"
                                 />
                               ) : (
                                 <h2
-                                  className="flowtask-project-detail-folder-name"
-                                  onDoubleClick={() => beginRenameFolder(folder)}
-                                  title={folder.name || '(未命名)'}
+                                  className="flowtask-project-detail-folder-panel-title"
+                                  onDoubleClick={() => beginRenameFolder(activeFolderObject)}
+                                  title={activeFolderObject.name || '(未命名)'}
                                 >
-                                  {folder.name || '(未命名)'}
+                                  {activeFolderObject.name || '(未命名)'}
                                 </h2>
                               )}
-                              <span className="flowtask-project-detail-folder-count">{convs.length}</span>
-                              <div className="flowtask-project-detail-folder-actions">
+                              <div className="flowtask-project-detail-folder-panel-actions">
                                 <button
                                   type="button"
                                   className="flowtask-project-detail-folder-action"
-                                  onClick={() => beginRenameFolder(folder)}
+                                  onClick={() => beginRenameFolder(activeFolderObject)}
                                   title="重命名"
                                   aria-label="重命名文件夹"
                                 >
@@ -505,7 +631,7 @@ export default function FlowtaskProjectDetailPage({ projectId, getAuthHeaders, o
                                 <button
                                   type="button"
                                   className="flowtask-project-detail-folder-action flowtask-project-detail-folder-action--danger"
-                                  onClick={() => handleDeleteFolder(folder)}
+                                  onClick={() => handleDeleteFolder(activeFolderObject)}
                                   title="删除文件夹"
                                   aria-label="删除文件夹"
                                 >
@@ -514,60 +640,37 @@ export default function FlowtaskProjectDetailPage({ projectId, getAuthHeaders, o
                                 <button
                                   type="button"
                                   className="flowtask-project-detail-folder-action flowtask-project-detail-folder-action--primary"
-                                  onClick={() => handleNewConvInFolder(folder)}
+                                  onClick={() => handleNewConvInFolder(activeFolderObject)}
                                   title="在该文件夹下新建对话"
                                   aria-label="在该文件夹下新建对话"
                                 >
                                   <Plus size={14} strokeWidth={2.5} aria-hidden />
                                 </button>
                               </div>
-                            </header>
-                            {convs.length === 0 ? (
+                            </div>
+                            {activeFolderConversations.length === 0 ? (
                               <p className="flowtask-project-detail-folder-empty">
-                                {convSearch.trim() ? '没有匹配的对话' : '空文件夹（拖入会话或在此新建对话）'}
+                                {convSearch.trim()
+                                  ? '没有匹配的对话'
+                                  : '空文件夹（拖入会话或在此新建对话）'}
                               </p>
                             ) : (
                               <ul className="flowtask-project-detail-conv-list">
-                                {convs.map((c) => renderConversationListItem(c, handleConvClick))}
+                                {activeFolderConversations.map((c) =>
+                                  renderConversationListItem(c, handleConvClick),
+                                )}
                               </ul>
                             )}
-                          </section>
-                        );
-                      })}
-
-                      <section className="flowtask-project-detail-folder flowtask-project-detail-folder--unfoldered">
-                        <header className="flowtask-project-detail-folder-head">
-                          <h2 className="flowtask-project-detail-folder-name flowtask-project-detail-folder-name--muted">
-                            未分组
-                          </h2>
-                          <span className="flowtask-project-detail-folder-count">
-                            {groupedConversations.ungrouped.length}
-                          </span>
-                          <div className="flowtask-project-detail-folder-actions">
-                            <button
-                              type="button"
-                              className="flowtask-project-detail-folder-action flowtask-project-detail-folder-action--primary"
-                              onClick={handleNewConvInProject}
-                              title="在该项目下新建对话"
-                              aria-label="在该项目下新建对话"
-                            >
-                              <Plus size={14} strokeWidth={2.5} aria-hidden />
-                            </button>
-                          </div>
-                        </header>
-                        {groupedConversations.ungrouped.length === 0 ? (
-                          <p className="flowtask-project-detail-folder-empty">
-                            {convSearch.trim() ? '没有匹配的对话' : '本项目下未分组的对话会出现在这里'}
-                          </p>
+                          </>
                         ) : (
-                          <ul className="flowtask-project-detail-conv-list">
-                            {groupedConversations.ungrouped.map((c) =>
-                              renderConversationListItem(c, handleConvClick),
-                            )}
-                          </ul>
+                          <p className="flowtask-project-detail-folder-empty">文件夹已不存在，请重新选择标签。</p>
                         )}
-                      </section>
-                    </div>
+                      </div>
+                    </>
+                  ) : (
+                    <ul className="flowtask-project-detail-conv-list">
+                      {filteredConversations.map((c) => renderConversationListItem(c, handleConvClick))}
+                    </ul>
                   )}
                 </section>
               </div>
