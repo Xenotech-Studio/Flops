@@ -178,7 +178,12 @@ function estimateRowSize(row) {
   return ROW_ESTIMATE_PX[row.type] ?? ROW_ESTIMATE_PX.conversation;
 }
 
-export default function ConversationList({ onNewChat, onOpenConversationInfo, expandArchivedSignal }) {
+export default function ConversationList({
+  onNewChat,
+  onOpenConversationInfo,
+  expandArchivedSignal,
+  activeFlowtaskProjectId,
+}) {
   const navigate = useNavigate();
   const { conversationId } = useParams();
   const { token, getAuthHeaders } = useAuthContext();
@@ -623,6 +628,34 @@ export default function ConversationList({ onNewChat, onOpenConversationInfo, ex
     });
   }, []);
 
+  /** 点击项目名称进入详情时：保证侧栏展开，便于同时看到子会话 */
+  const ensureProjectExpanded = useCallback((pid) => {
+    const s = String(pid || '').trim();
+    if (!s) return;
+    setExpandedProjectIdsState((prev) => {
+      if (prev.has(s)) return prev;
+      const next = new Set(prev);
+      next.add(s);
+      setExpandedFlowtaskProjectIds(next);
+      return next;
+    });
+  }, []);
+
+  const handleProjectNavigateClick = useCallback(
+    (e, pid) => {
+      const id = String(pid || '').trim();
+      if (!id) return;
+      if (e.metaKey || e.ctrlKey) {
+        e.preventDefault();
+        window.open(`/project/${encodeURIComponent(id)}`, '_blank', 'noopener,noreferrer');
+        return;
+      }
+      ensureProjectExpanded(id);
+      navigate(`/project/${encodeURIComponent(id)}`);
+    },
+    [ensureProjectExpanded, navigate],
+  );
+
   const toggleProjectArchivedExpanded = useCallback((pid) => {
     setProjectArchivedExpandedIdsState((prev) => {
       const next = new Set(prev);
@@ -1000,21 +1033,28 @@ export default function ConversationList({ onNewChat, onOpenConversationInfo, ex
         const expanded = row.expanded;
         const pid = String(p.id);
         const isDropTarget = dropTarget === `project:${pid}`;
+        const isActive =
+          activeFlowtaskProjectId != null &&
+          String(activeFlowtaskProjectId).trim() === pid;
         return (
           <div
             className={`sidebar-project-row-wrap${
               isDropTarget ? ' sidebar-project-row-wrap--drop-active' : ''
-            }`}
+            }${isActive ? ' sidebar-project-row-wrap--active' : ''}`}
             onDragOver={(e) => handleProjectRowDragOver(e, pid)}
             onDragLeave={(e) => handleProjectRowDragLeave(e, pid)}
             onDrop={(e) => handleProjectRowDrop(e, pid)}
           >
             <button
               type="button"
-              className={`sidebar-project-row${expanded ? ' sidebar-project-row--expanded' : ''}`}
-              onClick={() => toggleProjectExpanded(pid)}
+              className="sidebar-project-row-chevron"
+              onClick={(e) => {
+                e.stopPropagation();
+                toggleProjectExpanded(pid);
+              }}
               aria-expanded={expanded}
-              title={p.description || p.name}
+              aria-label={expanded ? '收起项目' : '展开项目'}
+              title={expanded ? '收起' : '展开'}
             >
               <ChevronRight
                 className={`sidebar-project-row-caret${expanded ? ' sidebar-project-row-caret--open' : ''}`}
@@ -1022,6 +1062,13 @@ export default function ConversationList({ onNewChat, onOpenConversationInfo, ex
                 strokeWidth={2.5}
                 aria-hidden
               />
+            </button>
+            <button
+              type="button"
+              className={`sidebar-project-row sidebar-project-row--main${expanded ? ' sidebar-project-row--expanded' : ''}`}
+              onClick={(e) => handleProjectNavigateClick(e, pid)}
+              title={p.description || p.name}
+            >
               <Folder size={14} strokeWidth={2} aria-hidden className="sidebar-project-row-icon" />
               <span className="sidebar-project-row-name">{p.name || '(未命名)'}</span>
               <span className="sidebar-project-row-count">{row.count}</span>

@@ -86,6 +86,45 @@ async def get_projects_from_flowtask(
             raise Exception(f"无法连接到 FlowTaskServer: {str(e)}")
 
 
+async def get_project_from_flowtask(project_id: str):
+    """
+    从 FlowTaskServer 获取单个项目（GET /api/projects/{project_id}）。
+    由 Flops 在验证用户归属后再调用；FlowTask 侧该接口本身不校验 access_token。
+    """
+    pid = str(project_id or "").strip()
+    if not pid:
+        raise ValueError("project_id 不能为空")
+
+    async with httpx.AsyncClient() as client:
+        try:
+            response = await client.get(
+                f"{FLOWTASK_SERVER_URL}/api/projects/{pid}",
+                timeout=10.0,
+            )
+            response.raise_for_status()
+            data = response.json()
+            if not isinstance(data, dict):
+                raise Exception(f"FlowTaskServer 返回格式异常: {data!r}")
+            return data
+        except httpx.HTTPStatusError as e:
+            detail = ""
+            try:
+                detail = e.response.text
+            except Exception:
+                detail = ""
+            logger.error(
+                f"FlowTaskServer 获取项目失败: status={e.response.status_code} detail={detail}"
+            )
+            if e.response.status_code == 404:
+                raise Exception("项目不存在")
+            raise Exception(
+                f"FlowTaskServer 获取项目失败 (HTTP {e.response.status_code}): {detail}"
+            )
+        except httpx.HTTPError as e:
+            logger.error(f"调用 FlowTaskServer API 失败: {e}")
+            raise Exception(f"无法连接到 FlowTaskServer: {str(e)}")
+
+
 async def create_project_in_flowtask(
     user_id: str,
     access_token: str,
