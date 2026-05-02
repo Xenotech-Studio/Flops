@@ -348,56 +348,155 @@
   color: var(--color-text-strong);
 }
 
-/* ---------- 文件夹分组 ---------- */
-.flowtask-project-detail-conv-groups {
-  display: flex;
-  flex-direction: column;
-  gap: 22px;
-}
-
-.flowtask-project-detail-folder {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.flowtask-project-detail-folder-head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 4px 4px 6px;
-  border-bottom: 1px solid var(--color-border);
+/* ---------- 子文件夹 Tab（仅本项目存在子文件夹时显示）---------- */
+.flowtask-project-detail-folder-tabs {
+  margin-bottom: 4px;
   min-width: 0;
 }
 
-.flowtask-project-detail-folder-icon {
+.flowtask-project-detail-folder-tabs-inner {
+  display: flex;
+  flex-wrap: nowrap;
+  gap: 6px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 2px 2px 12px;
+  margin: 0 -2px;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: thin;
+}
+
+.flowtask-project-detail-folder-tab {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: min(220px, 55vw);
+  padding: 6px 12px;
+  border: 1px solid var(--color-border);
+  border-radius: 999px;
+  background: var(--color-bg-muted);
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--color-text-muted);
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease, box-shadow 0.12s ease;
+}
+
+.flowtask-project-detail-folder-tab:hover {
+  color: var(--color-text);
+  border-color: var(--color-border-strong);
+}
+
+.flowtask-project-detail-folder-tab--active {
+  background: var(--color-bg);
+  color: var(--color-text-strong);
+  border-color: var(--color-border-strong);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+}
+
+@media (prefers-color-scheme: dark) {
+  .flowtask-project-detail-folder-tab--active {
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+  }
+}
+
+.flowtask-project-detail-folder-tab-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.flowtask-project-detail-folder-tab-count {
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text-muted);
+}
+
+.flowtask-project-detail-folder-tab--active .flowtask-project-detail-folder-tab-count {
+  color: var(--color-text-muted);
+}
+
+.flowtask-project-detail-folder-panel {
+  min-width: 0;
+}
+
+.flowtask-project-detail-folder-panel-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 8px 10px;
+  margin-bottom: 12px;
+  border: 1px solid var(--color-border);
+  border-radius: 10px;
+  background: var(--color-bg-muted);
+}
+
+.flowtask-project-detail-folder-panel-toolbar--default {
+  justify-content: space-between;
+}
+
+.flowtask-project-detail-folder-panel-hint {
+  font-size: 13px;
+  color: var(--color-text-muted);
+}
+
+.flowtask-project-detail-folder-panel-new {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 11px;
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
+  background: var(--color-bg);
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--color-text);
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+
+.flowtask-project-detail-folder-panel-new:hover {
+  border-color: var(--color-border-strong);
+  color: var(--color-text-strong);
+}
+
+.flowtask-project-detail-folder-panel-icon {
   flex-shrink: 0;
   color: var(--color-text-muted);
 }
 
-.flowtask-project-detail-folder-name {
+.flowtask-project-detail-folder-panel-title {
   margin: 0;
+  flex: 1;
+  min-width: 0;
   font-size: 14px;
   font-weight: 600;
   color: var(--color-text-strong);
-  flex: 1;
-  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   cursor: text;
 }
 
-.flowtask-project-detail-folder-name--muted {
-  color: var(--color-text-muted);
-  font-weight: 500;
-  cursor: default;
+.flowtask-project-detail-folder-panel-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+  margin-left: auto;
 }
 
 .flowtask-project-detail-folder-rename-input {
   flex: 1;
   min-width: 0;
-  padding: 2px 8px;
+  height: 28px;
+  box-sizing: border-box;
+  padding: 0 8px;
   font-size: 14px;
   font-weight: 600;
   border: 1px solid var(--color-border-strong);
@@ -411,28 +510,11 @@
   border-color: var(--color-accent, var(--color-border-strong));
 }
 
-.flowtask-project-detail-folder-count {
-  flex-shrink: 0;
-  font-size: 12px;
-  color: var(--color-text-muted);
-  font-variant-numeric: tabular-nums;
+.flowtask-project-detail-folder-rename-input--toolbar {
+  max-width: 100%;
 }
 
-.flowtask-project-detail-folder-actions {
-  display: flex;
-  gap: 2px;
-  align-items: center;
-  flex-shrink: 0;
-  margin-left: 4px;
-  opacity: 0;
-  transition: opacity 0.12s ease;
-}
-
-.flowtask-project-detail-folder-head:hover .flowtask-project-detail-folder-actions,
-.flowtask-project-detail-folder-head:focus-within .flowtask-project-detail-folder-actions {
-  opacity: 1;
-}
-
+/* ---------- 文件夹行内操作（详情页工具条，与侧栏图标一致）---------- */
 .flowtask-project-detail-folder-action {
   display: inline-flex;
   align-items: center;
@@ -465,8 +547,4 @@
   border: 1px dashed var(--color-border);
   border-radius: 8px;
   background: var(--color-bg-muted);
-}
-
-.flowtask-project-detail-folder--unfoldered .flowtask-project-detail-folder-head {
-  border-bottom-style: dashed;
 }
