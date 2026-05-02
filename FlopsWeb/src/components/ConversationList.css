@@ -151,7 +151,7 @@
   align-items: center;
   gap: 0;
   margin: 1px 0;
-  padding: 2px 0;
+  padding: 5px 0;
   border-radius: 6px;
   /* 不对 background 做 transition：drop 高亮的边框是瞬时绘制，若背景再缓动会先看到边框再看到底色（暗色下像「先黑后灰」） */
 }
@@ -174,11 +174,11 @@
   justify-content: center;
   /* 与嵌套对话标题左缘对齐：本列右缘即文件夹左缘，箭头在 [行左, 文件夹左] 区间水平居中 */
   width: var(--sidebar-nested-text-inset);
-  min-height: 24px;
+  min-height: 32px;
   height: auto;
   flex-shrink: 0;
   margin-left: 0;
-  padding: 2px 0;
+  padding: 5px 0;
   box-sizing: border-box;
   border: none;
   border-radius: 6px;
@@ -203,9 +203,9 @@
   flex: 1;
   align-items: center;
   gap: 6px;
-  min-height: 24px;
+  min-height: 32px;
   height: auto;
-  padding: 2px 6px 2px 0;
+  padding: 5px 6px 5px 0;
   box-sizing: border-box;
   background: transparent;
   border: none;
@@ -222,10 +222,10 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 24px;
-  min-height: 24px;
+  width: 26px;
+  min-height: 30px;
   height: auto;
-  padding: 2px 0;
+  padding: 4px 0;
   box-sizing: border-box;
   margin-right: 2px;
   flex-shrink: 0;
