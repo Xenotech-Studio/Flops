@@ -10,12 +10,11 @@
   --sidebar-conv-indent: 9px;
   --sidebar-conv-item-padding-x: 10px;
   --sidebar-nested-text-inset: calc(var(--sidebar-conv-indent) + var(--sidebar-conv-item-padding-x));
-  /* 文件夹行 chevron 列：为项目行的一半宽度，整体层级更紧凑 */
-  --sidebar-folder-chevron-width: calc(var(--sidebar-nested-text-inset) / 2);
-  /* 文件夹下会话左边距：与文件夹标题文字左缘对齐（行内 gap 与 Folder 图标 14px 同 JSX） */
+  /* 文件夹行 disclosure 槽：取半宽与图标宽度较大值，避免 Folder 与箭头叠放时裁切 */
+  --sidebar-folder-chevron-width: max(14px, calc(var(--sidebar-nested-text-inset) / 2));
+  /* 文件夹下会话：与文件夹标题文字左缘对齐（Folder 仅在 disclosure 槽位，主行无前置图标） */
   --sidebar-folder-conv-margin-left: calc(
-    var(--sidebar-conv-indent) + var(--sidebar-folder-chevron-width) + 6px + 14px -
-      var(--sidebar-conv-item-padding-x)
+    var(--sidebar-conv-indent) + var(--sidebar-folder-chevron-width) - var(--sidebar-conv-item-padding-x)
   );
   /* 项目行：chevron 占满 [行左缘, 文件夹左缘) 整段宽度，箭头在该段内水平居中 */
 }
@@ -213,11 +212,13 @@
   background: var(--sidebar-list-active);
 }
 
-.sidebar-project-row-chevron {
+/* 项目行 disclosure：Folder 与展开箭头同槽位，hover 行或 focus 时显示箭头（参考 FlowDoc 树交互） */
+.sidebar-project-row-disclosure {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: center;
-  /* 与嵌套对话标题左缘对齐：本列右缘即文件夹左缘，箭头在 [行左, 文件夹左] 区间水平居中 */
+  /* 与嵌套对话标题左缘对齐：本列右缘即主行标题左缘 */
   width: var(--sidebar-nested-text-inset);
   min-height: 26px;
   height: auto;
@@ -232,13 +233,52 @@
   color: var(--color-text-muted);
 }
 
+.sidebar-row-disclosure-layer {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: opacity 0.12s ease;
+}
+
+.sidebar-row-disclosure-layer--chevron {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  bottom: 0;
+  opacity: 0;
+  pointer-events: none;
+}
+
+@media (hover: hover) {
+  .sidebar-project-row-wrap:hover .sidebar-project-row-disclosure .sidebar-row-disclosure-layer--folder,
+  .sidebar-folder-row-wrap:hover .sidebar-folder-row-disclosure .sidebar-row-disclosure-layer--folder {
+    opacity: 0;
+  }
+
+  .sidebar-project-row-wrap:hover .sidebar-project-row-disclosure .sidebar-row-disclosure-layer--chevron,
+  .sidebar-folder-row-wrap:hover .sidebar-folder-row-disclosure .sidebar-row-disclosure-layer--chevron {
+    opacity: 1;
+  }
+}
+
+.sidebar-project-row-disclosure:focus-visible .sidebar-row-disclosure-layer--folder,
+.sidebar-folder-row-disclosure:focus-visible .sidebar-row-disclosure-layer--folder {
+  opacity: 0;
+}
+
+.sidebar-project-row-disclosure:focus-visible .sidebar-row-disclosure-layer--chevron,
+.sidebar-folder-row-disclosure:focus-visible .sidebar-row-disclosure-layer--chevron {
+  opacity: 1;
+}
+
 /* 勿用 --color-bg-muted：它比侧栏行 hover（--sidebar-list-hover）更「白」，叠在行上会像一个方补丁 */
-.sidebar-project-row-chevron:hover {
+.sidebar-project-row-disclosure:hover {
   background: color-mix(in srgb, var(--color-text) 8%, transparent);
   color: var(--color-text-body);
 }
 
-.sidebar-project-row-chevron:focus-visible {
+.sidebar-project-row-disclosure:focus-visible {
   outline: 2px solid var(--color-border-strong);
   outline-offset: 1px;
 }
@@ -316,17 +356,12 @@
 
 .sidebar-project-row-caret {
   flex-shrink: 0;
-  color: var(--color-text-muted);
+  color: inherit;
   transition: transform 0.18s ease;
 }
 
 .sidebar-project-row-caret--open {
   transform: rotate(90deg);
-}
-
-.sidebar-project-row-icon {
-  flex-shrink: 0;
-  color: var(--color-text-muted);
 }
 
 .sidebar-project-row-name {
@@ -438,11 +473,12 @@
   background: var(--sidebar-list-hover);
 }
 
-.sidebar-folder-row-chevron {
+.sidebar-folder-row-disclosure {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: center;
-  /* 较项目行 chevron 窄一半，缩进更紧凑；箭头仍在该段内居中 */
+  /* 较项目行 chevron 窄一半，缩进更紧凑；图标与箭头同槽叠放 */
   width: var(--sidebar-folder-chevron-width);
   min-height: 26px;
   height: auto;
@@ -457,12 +493,12 @@
   color: var(--color-text-muted);
 }
 
-.sidebar-folder-row-chevron:focus-visible {
+.sidebar-folder-row-disclosure:focus-visible {
   outline: 2px solid var(--color-border-strong);
   outline-offset: 1px;
 }
 
-.sidebar-folder-row-chevron:hover {
+.sidebar-folder-row-disclosure:hover {
   background: color-mix(in srgb, var(--color-text) 8%, transparent);
   color: var(--color-text-body);
 }
@@ -489,7 +525,7 @@
 
 .sidebar-folder-row-caret {
   flex-shrink: 0;
-  color: var(--color-text-muted);
+  color: inherit;
   transition: transform 0.18s ease;
 }
 
