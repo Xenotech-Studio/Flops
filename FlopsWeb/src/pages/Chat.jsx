@@ -2464,6 +2464,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         skipOutboundStreamResetOnRouteRef.current = true;
         deferConversationGetUntilStreamDoneRef.current = currentConversationId;
         navigate(`/c/${currentConversationId}`, { replace: true });
+        window.dispatchEvent(new Event('conversation-updated'));
       } catch (error) {
         console.error('创建对话失败:', error);
         setLoading(false);
