@@ -10,7 +10,7 @@
   --sidebar-conv-indent: 18px;
   --sidebar-conv-item-padding-x: 10px;
   --sidebar-nested-text-inset: calc(var(--sidebar-conv-indent) + var(--sidebar-conv-item-padding-x));
-  /* 项目行：chevron 占满 [行左缘, 文件夹左缘) 整段宽度，箭头在该段内水平居中 */
+  /* 项目 / 文件夹行：左侧图标格宽度与 FlowDoc 树一致思路，文件夹与展开箭头同格切换 */
 }
 
 .conversation-list-header {
@@ -187,7 +187,7 @@
   position: relative;
   display: flex;
   align-items: center;
-  gap: 0;
+  gap: 2px;
   margin: 1px 0;
   padding: 2px 0;
   border-radius: 6px;
@@ -206,16 +206,62 @@
   background: var(--sidebar-list-active);
 }
 
-.sidebar-project-row-chevron {
+/* FlowDoc 式：文件夹图标与展开箭头同格同位，支持精细指针 hover / focus-within 切换；coarse 则常显箭头 */
+.sidebar-flowtask-icon-slot {
   display: flex;
   align-items: center;
-  justify-content: center;
-  /* 与嵌套对话标题左缘对齐：本列右缘即文件夹左缘，箭头在 [行左, 文件夹左] 区间水平居中 */
+  justify-content: flex-end;
   width: var(--sidebar-nested-text-inset);
   min-height: 26px;
   height: auto;
   flex-shrink: 0;
-  margin-left: 0;
+  margin: 0;
+  padding: 2px 0;
+  box-sizing: border-box;
+}
+
+.sidebar-flowtask-icon-slot--expandable .sidebar-flowtask-expand-btn {
+  display: none;
+}
+
+.sidebar-flowtask-icon-slot--expandable .sidebar-flowtask-type-icon {
+  display: flex;
+}
+
+@media (hover: hover) {
+  .sidebar-project-row-wrap:hover .sidebar-flowtask-icon-slot--expandable .sidebar-flowtask-expand-btn,
+  .sidebar-project-row-wrap:focus-within .sidebar-flowtask-icon-slot--expandable .sidebar-flowtask-expand-btn,
+  .sidebar-folder-row-wrap:hover .sidebar-flowtask-icon-slot--expandable .sidebar-flowtask-expand-btn,
+  .sidebar-folder-row-wrap:focus-within .sidebar-flowtask-icon-slot--expandable .sidebar-flowtask-expand-btn {
+    display: flex;
+  }
+
+  .sidebar-project-row-wrap:hover .sidebar-flowtask-icon-slot--expandable .sidebar-flowtask-type-icon,
+  .sidebar-project-row-wrap:focus-within .sidebar-flowtask-icon-slot--expandable .sidebar-flowtask-type-icon,
+  .sidebar-folder-row-wrap:hover .sidebar-flowtask-icon-slot--expandable .sidebar-flowtask-type-icon,
+  .sidebar-folder-row-wrap:focus-within .sidebar-flowtask-icon-slot--expandable .sidebar-flowtask-type-icon {
+    display: none;
+  }
+}
+
+@media (hover: none) {
+  .sidebar-flowtask-icon-slot--expandable .sidebar-flowtask-expand-btn {
+    display: flex;
+  }
+
+  .sidebar-flowtask-icon-slot--expandable .sidebar-flowtask-type-icon {
+    display: none;
+  }
+}
+
+.sidebar-flowtask-expand-btn {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  width: 100%;
+  min-height: 26px;
+  height: auto;
+  margin: 0;
   padding: 2px 0;
   box-sizing: border-box;
   border: none;
@@ -225,15 +271,37 @@
   color: var(--color-text-muted);
 }
 
-/* 勿用 --color-bg-muted：它比侧栏行 hover（--sidebar-list-hover）更「白」，叠在行上会像一个方补丁 */
-.sidebar-project-row-chevron:hover {
+.sidebar-flowtask-expand-btn:hover {
   background: color-mix(in srgb, var(--color-text) 8%, transparent);
   color: var(--color-text-body);
 }
 
-.sidebar-project-row-chevron:focus-visible {
+.sidebar-flowtask-expand-btn:focus-visible {
   outline: 2px solid var(--color-border-strong);
   outline-offset: 1px;
+}
+
+.sidebar-flowtask-type-icon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: auto;
+  min-height: 26px;
+  margin: 0;
+  padding: 2px 0;
+  box-sizing: border-box;
+  color: var(--color-text-muted);
+  pointer-events: none;
+}
+
+.sidebar-flowtask-caret {
+  flex-shrink: 0;
+  color: var(--color-text-muted);
+  transition: transform 0.18s ease;
+}
+
+.sidebar-flowtask-caret--open {
+  transform: rotate(90deg);
 }
 
 .sidebar-project-row {
@@ -243,7 +311,8 @@
   gap: 6px;
   min-height: 26px;
   height: auto;
-  padding: 2px 6px 2px 0;
+  /* 图标已放入左格并靠格右缘，仅留小缝与标题衔接 */
+  padding: 2px 6px 2px 4px;
   box-sizing: border-box;
   background: transparent;
   border: none;
@@ -305,21 +374,6 @@
 
 .sidebar-project-row-wrap--active .sidebar-project-row-add:hover {
   background: color-mix(in srgb, var(--sidebar-list-active) 88%, black);
-}
-
-.sidebar-project-row-caret {
-  flex-shrink: 0;
-  color: var(--color-text-muted);
-  transition: transform 0.18s ease;
-}
-
-.sidebar-project-row-caret--open {
-  transform: rotate(90deg);
-}
-
-.sidebar-project-row-icon {
-  flex-shrink: 0;
-  color: var(--color-text-muted);
 }
 
 .sidebar-project-row-name {
@@ -420,7 +474,7 @@
   position: relative;
   display: flex;
   align-items: center;
-  gap: 0;
+  gap: 2px;
   margin: 1px 0;
   margin-left: var(--sidebar-conv-indent);
   padding: 2px 0;
@@ -431,96 +485,6 @@
   background: var(--sidebar-list-hover);
 }
 
-/* 与项目行一致：左侧「chevron 列」宽度 + 14px 图标槽；图标叠在同一位置，右对齐使文件夹左缘仍与 indented-2 对话对齐 */
-.sidebar-folder-row-expand-hit {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  width: calc(var(--sidebar-nested-text-inset) + 14px);
-  min-height: 26px;
-  height: auto;
-  flex-shrink: 0;
-  margin-left: 0;
-  padding: 2px 0;
-  box-sizing: border-box;
-  border: none;
-  border-radius: 6px;
-  background: transparent;
-  cursor: pointer;
-  color: var(--color-text-muted);
-}
-
-.sidebar-folder-row-expand-hit--rename-only {
-  cursor: default;
-  pointer-events: none;
-}
-
-.sidebar-folder-row-expand-hit--rename-only:hover {
-  background: transparent;
-}
-
-.sidebar-folder-row-expand-hit:focus-visible {
-  outline: 2px solid var(--color-border-strong);
-  outline-offset: 1px;
-}
-
-.sidebar-folder-row-expand-hit:hover {
-  background: color-mix(in srgb, var(--color-text) 8%, transparent);
-  color: var(--color-text-body);
-}
-
-.sidebar-folder-row-glyph-stack {
-  position: relative;
-  width: 14px;
-  height: 14px;
-  flex-shrink: 0;
-}
-
-.sidebar-folder-row-glyph-folder,
-.sidebar-folder-row-glyph-chevron {
-  position: absolute;
-  left: 50%;
-  top: 50%;
-  transform: translate(-50%, -50%);
-  transition: opacity 0.12s ease;
-}
-
-.sidebar-folder-row-glyph-folder {
-  color: var(--color-text-muted);
-  opacity: 0;
-}
-
-.sidebar-folder-row-glyph-chevron {
-  color: var(--color-text-muted);
-  transition: opacity 0.12s ease, transform 0.18s ease;
-  opacity: 1;
-}
-
-.sidebar-folder-row-glyph-chevron.sidebar-folder-row-caret--open {
-  transform: translate(-50%, -50%) rotate(90deg);
-}
-
-/* 触摸/无精确 hover：默认显示箭头；可 hover 的指针设备：idle 显示文件夹，悬停或行内聚焦时显示箭头 */
-@media (hover: hover) and (pointer: fine) {
-  .sidebar-folder-row-wrap:not(:hover):not(:focus-within) .sidebar-folder-row-glyph-folder {
-    opacity: 1;
-  }
-
-  .sidebar-folder-row-wrap:not(:hover):not(:focus-within) .sidebar-folder-row-glyph-chevron {
-    opacity: 0;
-  }
-
-  .sidebar-folder-row-wrap:hover .sidebar-folder-row-glyph-folder,
-  .sidebar-folder-row-wrap:focus-within .sidebar-folder-row-glyph-folder {
-    opacity: 0;
-  }
-
-  .sidebar-folder-row-wrap:hover .sidebar-folder-row-glyph-chevron,
-  .sidebar-folder-row-wrap:focus-within .sidebar-folder-row-glyph-chevron {
-    opacity: 1;
-  }
-}
-
 .sidebar-folder-row {
   display: flex;
   flex: 1;
@@ -528,7 +492,7 @@
   gap: 6px;
   min-height: 26px;
   height: auto;
-  padding: 2px 6px 2px 0;
+  padding: 2px 6px 2px 4px;
   box-sizing: border-box;
   background: transparent;
   border: none;
@@ -539,11 +503,6 @@
   cursor: pointer;
   text-align: left;
   min-width: 0;
-}
-
-.sidebar-folder-row-icon {
-  flex-shrink: 0;
-  color: var(--color-text-muted);
 }
 
 .sidebar-folder-row-name {
@@ -626,12 +585,12 @@
   display: flex;
   flex: 1;
   align-items: center;
-  gap: 6px;
+  gap: 0;
   /* 与 .sidebar-folder-row（含 2px 上下 padding）视觉同轨：重命名时去掉纵向 padding，用固定 height 锁死 */
   min-height: 26px;
   height: 26px;
   max-height: 26px;
-  padding: 0 6px 0 0;
+  padding: 0 6px 0 4px;
   box-sizing: border-box;
   background: transparent;
   border: none;
