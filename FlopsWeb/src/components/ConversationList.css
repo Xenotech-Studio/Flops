@@ -199,8 +199,8 @@
   /* 不对 background 做 transition：drop 高亮的边框是瞬时绘制，若背景再缓动会先看到边框再看到底色（暗色下像「先黑后灰」） */
 }
 
-/* 与「项目」标题文字左缘对齐：首列 8px + 与全局一致的窄图标列 */
-.sidebar-project-row-wrap .sidebar-flowtask-expand-btn {
+/* 展开钮填满图标列，一级/二级 hover 暗色底同宽 */
+.sidebar-flowtask-icon-slot .sidebar-flowtask-expand-btn {
   width: 100%;
   min-width: 0;
   justify-content: center;
