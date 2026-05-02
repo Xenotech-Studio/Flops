@@ -182,16 +182,35 @@
   border-radius: 6px;
 }
 
-/* 项目行外壳：包住左侧 toggle 按钮 + 右侧 + 按钮，统一接收 drop */
+/* 分区标题与列表同属 content 的 8px 左内边距；此与标题自身 padding-left:8px 叠加，首字约在 16px */
 .sidebar-project-row-wrap {
   position: relative;
   display: flex;
   align-items: center;
   gap: 2px;
   margin: 1px 0;
-  padding: 2px 0;
+  padding: 0 0 0 8px;
   border-radius: 6px;
+  min-height: 26px;
   /* 不对 background 做 transition：drop 高亮的边框是瞬时绘制，若背景再缓动会先看到边框再看到底色（暗色下像「先黑后灰」） */
+}
+
+/* 与「项目」标题文字左缘对齐：首列 8px + 窄图标格 flex-start，避免 28px 列居中造成大空隙 */
+.sidebar-project-row-wrap .sidebar-flowtask-icon-slot {
+  width: 16px;
+  justify-content: flex-start;
+}
+
+.sidebar-project-row-wrap .sidebar-flowtask-expand-btn {
+  width: 100%;
+  min-width: 0;
+  justify-content: center;
+  padding: 0;
+}
+
+/* 子文件夹仍用 28px 列与 depth-2 对话对齐，图标靠列左缘，减少与文件夹名的空隙 */
+.sidebar-folder-row-wrap .sidebar-flowtask-icon-slot {
+  justify-content: flex-start;
 }
 
 .sidebar-project-row-wrap:hover {
@@ -210,14 +229,16 @@
 .sidebar-flowtask-icon-slot {
   display: flex;
   align-items: center;
-  justify-content: flex-end;
+  justify-content: center;
   width: var(--sidebar-nested-text-inset);
-  min-height: 26px;
-  height: auto;
+  box-sizing: border-box;
   flex-shrink: 0;
   margin: 0;
-  padding: 2px 0;
-  box-sizing: border-box;
+  padding: 0;
+  /* hover 切换图标/箭头时锁定高度，避免行高跳动 */
+  height: 26px;
+  min-height: 26px;
+  max-height: 26px;
 }
 
 .sidebar-flowtask-icon-slot--expandable .sidebar-flowtask-expand-btn {
@@ -255,15 +276,17 @@
 }
 
 .sidebar-flowtask-expand-btn {
-  display: flex;
+  display: inline-flex;
   align-items: center;
-  justify-content: flex-end;
-  width: 100%;
-  min-height: 26px;
-  height: auto;
-  margin: 0;
-  padding: 2px 0;
+  justify-content: center;
+  width: auto;
+  min-width: 24px;
   box-sizing: border-box;
+  height: 26px;
+  min-height: 26px;
+  max-height: 26px;
+  margin: 0;
+  padding: 0 2px;
   border: none;
   border-radius: 6px;
   background: transparent;
@@ -286,10 +309,12 @@
   align-items: center;
   justify-content: center;
   width: auto;
-  min-height: 26px;
-  margin: 0;
-  padding: 2px 0;
   box-sizing: border-box;
+  height: 26px;
+  min-height: 26px;
+  max-height: 26px;
+  margin: 0;
+  padding: 0;
   color: var(--color-text-muted);
   pointer-events: none;
 }
@@ -310,9 +335,8 @@
   align-items: center;
   gap: 6px;
   min-height: 26px;
-  height: auto;
-  /* 图标已放入左格并靠格右缘，仅留小缝与标题衔接 */
-  padding: 2px 6px 2px 4px;
+  height: 26px;
+  padding: 0 6px 0 2px;
   box-sizing: border-box;
   background: transparent;
   border: none;
@@ -477,8 +501,9 @@
   gap: 2px;
   margin: 1px 0;
   margin-left: var(--sidebar-conv-indent);
-  padding: 2px 0;
+  padding: 0;
   border-radius: 6px;
+  min-height: 26px;
 }
 
 .sidebar-folder-row-wrap:hover {
@@ -491,8 +516,8 @@
   align-items: center;
   gap: 6px;
   min-height: 26px;
-  height: auto;
-  padding: 2px 6px 2px 4px;
+  height: 26px;
+  padding: 0 6px 0 2px;
   box-sizing: border-box;
   background: transparent;
   border: none;
@@ -590,7 +615,7 @@
   min-height: 26px;
   height: 26px;
   max-height: 26px;
-  padding: 0 6px 0 4px;
+  padding: 0 6px 0 2px;
   box-sizing: border-box;
   background: transparent;
   border: none;
