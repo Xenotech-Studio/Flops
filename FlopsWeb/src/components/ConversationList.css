@@ -540,7 +540,7 @@
 
 .conversation-item {
   position: relative;
-  padding: 8px 10px 8px 10px;
+  padding: 5px 10px 5px 10px;
   margin-bottom: 2px;
   border-radius: 8px;
   cursor: pointer;
@@ -560,7 +560,7 @@
   display: flex;
   align-items: center;
   gap: 6px;
-  margin-bottom: 2px;
+  margin-bottom: 1px;
   /* 关闭按钮 position:absolute，不占文档流；不再为右侧预留 2rem，标题可多占宽度 */
   padding-right: 0;
   min-width: 0;
@@ -577,7 +577,8 @@
 }
 
 .conversation-title {
-  font-size: 14px;
+  font-size: 13px;
+  line-height: 1.25;
   font-weight: 500;
   flex: 1;
   min-width: 0;
@@ -589,8 +590,8 @@
 
 .inbox-run-spinner {
   flex-shrink: 0;
-  width: 14px;
-  height: 14px;
+  width: 12px;
+  height: 12px;
   border: 2px solid var(--color-border-strong);
   border-top-color: var(--color-text-muted);
   border-radius: 50%;
@@ -608,17 +609,17 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 18px;
-  height: 18px;
-  font-size: 13px;
+  width: 16px;
+  height: 16px;
+  font-size: 12px;
   font-weight: 700;
   line-height: 1;
   color: #16a34a;
 }
 
 .conversation-meta {
-  font-size: 11px;
-  line-height: 1.25;
+  font-size: 10px;
+  line-height: 1.15;
   color: var(--color-text-muted);
 }
 
@@ -650,7 +651,7 @@
 /* 占位层：原删除键为 right:4 + width:24 → 左缘距容器右 28px，与归档右缘相接；两槽均 28px 宽会向左多占 4px 与归档重叠 */
 .conversation-item-action-slot {
   position: absolute;
-  top: 6px;
+  top: 4px;
   z-index: 2;
   display: inline-flex;
   align-items: center;
