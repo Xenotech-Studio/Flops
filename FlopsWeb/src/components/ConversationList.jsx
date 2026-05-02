@@ -203,7 +203,7 @@ export default function ConversationList({
   const [unarchiveInIds, setUnarchiveInIds] = useState(() => new Set());
   const listScrollLayoutIdleTimerRef = useRef(null);
 
-  /** FlowTask 项目（来自 GET /api/flowtask/projects；已剔 personal） */
+  /** FlowTask 项目（来自 GET /api/flowtask/projects，含个人项目） */
   const [projects, setProjects] = useState([]);
   const [, setProjectsLoading] = useState(false);
   const [projectsError, setProjectsError] = useState(null);

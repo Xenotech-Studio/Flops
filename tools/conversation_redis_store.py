@@ -71,7 +71,7 @@ def compaction_data_key(user_id: str, conversation_id: str, compaction_id: str) 
 # 风险/兜底：
 #   - FlowTask 项目可能被外部删除；此时本侧索引仍存指向已不存在的 project_id 的成员，
 #     上层在拉项目列表时会过滤掉这种孤儿（不影响会话本身展示）。
-#   - 个人项目（{uid}_personal）在 Flops 视角下不允许被分配，写入接口处直接 400。
+#   - 个人项目（{uid}_personal）与普通项目一样可写入反向索引；侧栏与分配接口均允许。
 
 def flowtask_project_conversations_key(user_id: str, project_id: str) -> str:
     return f"ftproj_conversations:{user_id}:{project_id}"
