@@ -147,6 +147,8 @@
   gap: 2px;
   margin: 1px 0;
   padding: 3px 0;
+  box-sizing: border-box;
+  min-height: 44px;
   border-radius: 6px;
   /* 不对 background 做 transition：drop 高亮的边框是瞬时绘制，若背景再缓动会先看到边框再看到底色（暗色下像「先黑后灰」） */
 }
@@ -368,9 +370,9 @@
   color: var(--color-text-muted);
 }
 
-/* 项目下会话：左缘缩进，让层级更清晰 */
+/* 项目下会话：与 .sidebar-project-archived-toggle 左内边距 24px 对齐 */
 .conversation-item--indented {
-  margin-left: 18px;
+  margin-left: 24px;
 }
 
 /* ---------- 拖拽视觉反馈 ---------- */
@@ -540,9 +542,14 @@
 
 .conversation-item {
   position: relative;
-  padding: 4px 10px;
-  margin-bottom: 2px;
-  border-radius: 8px;
+  display: flex;
+  align-items: center;
+  box-sizing: border-box;
+  /* 与 .sidebar-project-row-wrap 一致：上下 3px、左右留白；圆角 6px；行距 margin 1px 0 */
+  margin: 1px 0;
+  padding: 3px 56px 3px 10px;
+  min-height: 44px;
+  border-radius: 6px;
   cursor: pointer;
   transition: background 0.12s ease;
 }
@@ -561,9 +568,10 @@
   align-items: center;
   gap: 6px;
   margin-bottom: 0;
+  flex: 1;
+  min-width: 0;
   /* 关闭按钮 position:absolute，不占文档流；不再为右侧预留 2rem，标题可多占宽度 */
   padding-right: 0;
-  min-width: 0;
 }
 
 .conversation-title--action {
