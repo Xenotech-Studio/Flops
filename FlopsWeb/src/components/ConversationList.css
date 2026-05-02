@@ -570,9 +570,11 @@
   flex: 1;
   align-items: center;
   gap: 6px;
+  /* 与 .sidebar-folder-row（含 2px 上下 padding）视觉同轨：重命名时去掉纵向 padding，用固定 height 锁死 */
   min-height: 26px;
-  height: auto;
-  padding: 2px 6px 2px 0;
+  height: 26px;
+  max-height: 26px;
+  padding: 0 6px 0 0;
   box-sizing: border-box;
   background: transparent;
   border: none;
@@ -585,13 +587,22 @@
 .sidebar-folder-row-rename-input {
   flex: 1;
   min-width: 0;
-  padding: 1px 6px;
+  height: 22px;
+  min-height: 22px;
+  max-height: 22px;
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0 6px;
   border: 1px solid var(--color-border-strong);
   border-radius: 4px;
-  font: inherit;
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 20px;
+  font-family: inherit;
   color: inherit;
   background: var(--color-bg);
   outline: none;
+  vertical-align: middle;
 }
 
 .sidebar-folder-row-rename-input:focus {
