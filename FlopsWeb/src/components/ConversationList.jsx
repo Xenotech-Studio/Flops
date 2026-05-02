@@ -186,6 +186,11 @@ export default function ConversationList({
   const [conversations, setConversations] = useState([]);
   /** 仅 Web 端 localStorage：会话级归档状态 */
   const [archivedIds, setArchivedIds] = useState(() => getArchivedConversationIds());
+  /**
+   * 主侧栏 vs 「仅已归档」筛选（账户菜单入口）：二选一全表替换，不滚到底部展开折叠区。
+   * @type {'active' | 'archived'}
+   */
+  const [listView, setListView] = useState('active');
   /** 侧栏「进行中」：来自 GET /conversations 的 chat_v2_running + /conversations/inbox/stream SSE */
   const [chatV2RunningByConv, setChatV2RunningByConv] = useState({});
   /** chat_v2 刚结束未打开：列表对勾（打开会话 GET 后清除） */
@@ -403,16 +408,6 @@ export default function ConversationList({
       return next;
     });
   }, [conversationId, conversations]);
-
-  /** 账户菜单「已归档对话」入口 -> 展开全局归档区（不再切换列表视图） */
-  useEffect(() => {
-    if (expandArchivedSignal == null || expandArchivedSignal === 0) return;
-    setGlobalArchivedExpandedState((prev) => {
-      if (prev) return prev;
-      setGlobalArchivedSectionExpanded(true);
-      return true;
-    });
-  }, [expandArchivedSignal]);
 
   useEffect(() => {
     return () => {
@@ -976,7 +971,28 @@ export default function ConversationList({
     </div>
   );
 
-  const listRows = useMemo(
+  const archivedConversationsSorted = useMemo(() => {
+    const list = conversations.filter((c) => archivedIds.has(String(c.id)));
+    list.sort((a, b) => {
+      const ta = new Date(a.updated_at || 0).getTime();
+      const tb = new Date(b.updated_at || 0).getTime();
+      return tb - ta;
+    });
+    return list;
+  }, [conversations, archivedIds]);
+
+  /** 账户菜单「已归档对话」：切到筛选视图（与 FlowTask 侧栏以前的全表替换一致） */
+  useEffect(() => {
+    if (expandArchivedSignal == null || expandArchivedSignal === 0) return;
+    setListView('archived');
+  }, [expandArchivedSignal]);
+
+  /** 切换主栏 / 已归档时回到列表顶部，避免保留旧滚动位置 */
+  useEffect(() => {
+    scrollParentRef.current?.scrollTo({ top: 0, behavior: 'auto' });
+  }, [listView]);
+
+  const sidebarListRows = useMemo(
     () =>
       buildSidebarRows({
         projects,
@@ -988,6 +1004,20 @@ export default function ConversationList({
       }),
     [projects, conversations, archivedIds, expandedProjectIds, projectArchivedExpandedIds, globalArchivedExpanded],
   );
+
+  const archivedFilterRows = useMemo(
+    () =>
+      archivedConversationsSorted.map((c) => ({
+        type: 'conversation',
+        key: `archfilt-${c.id}`,
+        conv: c,
+        archived: true,
+        projectId: null,
+      })),
+    [archivedConversationsSorted],
+  );
+
+  const listRows = listView === 'archived' ? archivedFilterRows : sidebarListRows;
 
   const initialLoadBlocking = loading && conversations.length === 0;
 
@@ -1158,7 +1188,11 @@ export default function ConversationList({
   if (initialLoadBlocking) {
     listBody = <div className="loading">加载中...</div>;
   } else if (listRows.length === 0) {
-    listBody = <div className="empty">还没有对话</div>;
+    if (listView === 'archived') {
+      listBody = <div className="empty">暂无已归档对话</div>;
+    } else {
+      listBody = <div className="empty">还没有对话</div>;
+    }
   } else {
     const v = virtualizer;
     listBody = (
@@ -1211,12 +1245,34 @@ export default function ConversationList({
           + 新对话
         </button>
       </div>
+      {listView === 'archived' ? (
+        <div className="conversation-list-archived-bar" role="toolbar" aria-label="已归档">
+          <div className="conversation-list-archived-bar-main">
+            已归档：
+            <Archive
+              className="conversation-list-archived-bar-inline-icon"
+              size={14}
+              strokeWidth={2}
+              aria-hidden
+            />
+            <span className="conversation-list-archived-bar-suffix">{archivedConversationsSorted.length}</span>
+          </div>
+          <button
+            type="button"
+            className="conversation-list-archived-bar-close"
+            onClick={() => setListView('active')}
+            aria-label="关闭已归档列表"
+          >
+            <X size={16} strokeWidth={2} aria-hidden />
+          </button>
+        </div>
+      ) : null}
       <div
         ref={scrollParentRef}
         className="conversation-list-content"
         onScroll={handleConversationListScroll}
       >
-        {projectsError ? (
+        {projectsError && listView === 'active' ? (
           <div className="sidebar-projects-error" role="status">
             FlowTask 项目暂不可用
           </div>
