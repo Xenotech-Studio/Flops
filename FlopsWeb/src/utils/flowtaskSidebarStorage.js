@@ -9,11 +9,14 @@
  *     – Set<projectId>，项目内"已归档"折叠区被展开的项目集合
  *   flops_sidebar_global_archived_expanded
  *     – '1' / '0'，全局"已归档"折叠区是否展开
+ *   flops_sidebar_expanded_flowtask_folder_ids
+ *     – Set<folderId>，已展开的项目内子文件夹
  */
 
 const KEY_EXPANDED_PROJECTS = 'flops_sidebar_expanded_flowtask_project_ids';
 const KEY_PROJECT_ARCHIVED_EXPANDED = 'flops_sidebar_project_archived_expanded_ids';
 const KEY_GLOBAL_ARCHIVED_EXPANDED = 'flops_sidebar_global_archived_expanded';
+const KEY_EXPANDED_FOLDERS = 'flops_sidebar_expanded_flowtask_folder_ids';
 
 function _readSet(key) {
   if (typeof window === 'undefined' || !window.localStorage) return new Set();
@@ -68,4 +71,12 @@ export function setGlobalArchivedSectionExpanded(value) {
   } catch {
     /* ignore */
   }
+}
+
+export function getExpandedFlowtaskFolderIds() {
+  return _readSet(KEY_EXPANDED_FOLDERS);
+}
+
+export function setExpandedFlowtaskFolderIds(idSet) {
+  _writeSet(KEY_EXPANDED_FOLDERS, idSet);
 }
