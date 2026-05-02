@@ -149,7 +149,6 @@ from tools.conversation_redis_store import (
     add_conversation_to_flowtask_project,
     count_conversations_in_flowtask_project,
     create_empty_conversation,
-    is_personal_flowtask_project_id,
     load_merged_conversation,
     pop_root_meta_skill_user_injection,
     read_message_count_only,
@@ -12119,7 +12118,7 @@ def _normalize_optional_flowtask_project_id_for_assignment(
     """
     解析 body 里的 flowtask_project_id：
       - None / 缺失：返回 None 表示「不分配」（外层 caller 用 None 直接当不带处理）；
-      - 字符串：strip 后非空且非 personal 才返回，personal 直接 400；
+      - 字符串：strip 后非空则返回（含个人项目 {uid}_personal）；
       - 空串：视为「显式不分配」，返回空串「""」由 caller 区分。
     """
     if raw is None:
@@ -12129,11 +12128,6 @@ def _normalize_optional_flowtask_project_id_for_assignment(
     s = raw.strip()
     if not s:
         return ""  # 显式 None
-    if is_personal_flowtask_project_id(user_id, s):
-        raise HTTPException(
-            status_code=400,
-            detail="cannot assign personal FlowTask project to a conversation",
-        )
     return s
 
 
@@ -15041,11 +15035,11 @@ async def delete_conversation(conversation_id: str, user_id: str = Depends(get_c
 # ---- FlowTask Project ↔ Conversation -------------------------------------
 # Phase 1：仅做"会话归属 = 侧栏分组"。项目本身（CRUD、归档、改名）由 FlowTask 负责；
 # 这里只读 FlowTask 的项目列表 + 透传创建项目；移入/移出会话由 Flops 自己存。
-# 个人项目（{uid}_personal）在 Flops 视角下不可见、不可分配。
+# 个人项目（{uid}_personal）与 FlowTask 一致，在侧栏中可见、可分配。
 
 
 def _filter_visible_flowtask_projects(user_id: str, projects: list) -> list:
-    """剔除个人项目，规范字段顺序。仅保留侧栏需要的少量字段。"""
+    """规范字段顺序。仅保留侧栏需要的少量字段（含个人项目）。"""
     out: list = []
     if not isinstance(projects, list):
         return out
@@ -15054,8 +15048,6 @@ def _filter_visible_flowtask_projects(user_id: str, projects: list) -> list:
             continue
         pid = str(p.get("id") or "").strip()
         if not pid:
-            continue
-        if is_personal_flowtask_project_id(user_id, pid):
             continue
         out.append({
             "id": pid,
@@ -15076,7 +15068,7 @@ async def list_flowtask_projects_for_sidebar(
     user_id: str = Depends(get_current_user_id),
     include_archived: Optional[str] = Query(default=None, description="为 1/true 时包含已归档"),
 ):
-    """侧栏拉项目列表：透传 FlowTask，剔除个人项目，附带 conversation_count。"""
+    """侧栏拉项目列表：透传 FlowTask，附带 conversation_count（含个人项目）。"""
     token = get_user_access_token(user_id)
     if not token:
         raise HTTPException(status_code=401, detail="无法获取用户的访问令牌")
@@ -15094,7 +15086,7 @@ async def get_flowtask_project_detail(
     user_id: str = Depends(get_current_user_id),
 ):
     """
-    单个 FlowTask 项目详情：先校验当前用户拥有该项目（且非 personal），再透传 FlowTask 数据并附加 conversation_count。
+    单个 FlowTask 项目详情：先校验当前用户拥有该项目，再透传 FlowTask 数据并附加 conversation_count。
     """
     token = get_user_access_token(user_id)
     if not token:
@@ -15103,8 +15095,6 @@ async def get_flowtask_project_detail(
     pid = str(project_id or "").strip()
     if not pid:
         raise HTTPException(status_code=400, detail="project_id 不能为空")
-    if is_personal_flowtask_project_id(user_id, pid):
-        raise HTTPException(status_code=404, detail="Project not found")
 
     try:
         owned = await _fetch_user_flowtask_project_id_set(user_id)
@@ -15174,7 +15164,7 @@ async def create_flowtask_project_from_flops(
     visible = _filter_visible_flowtask_projects(user_id, [project])
     if visible:
         return {"project": visible[0]}
-    # 极端情况：返回原 project（不应进入该分支，因新建项目不可能命中 personal 过滤）
+    # 极端情况：返回原 project（例如 FlowTask 返回结构异常导致过滤为空）
     return {"project": project}
 
 
@@ -15208,11 +15198,6 @@ async def assign_conversation_flowtask_project(
         if not s or s.lower() == "null":
             target_pid = None
         else:
-            if is_personal_flowtask_project_id(user_id, s):
-                raise HTTPException(
-                    status_code=400,
-                    detail="cannot assign personal FlowTask project to a conversation",
-                )
             target_pid = s
     else:
         raise HTTPException(
