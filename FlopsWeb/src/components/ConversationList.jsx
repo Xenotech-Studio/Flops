@@ -1606,7 +1606,7 @@ export default function ConversationList({
             >
               <ChevronRight
                 className={`sidebar-folder-row-caret${expanded ? ' sidebar-folder-row-caret--open' : ''}`}
-                size={12}
+                size={14}
                 strokeWidth={2.5}
                 aria-hidden
               />
@@ -1668,7 +1668,7 @@ export default function ConversationList({
                   title="重命名"
                   aria-label="重命名文件夹"
                 >
-                  <Pencil size={12} strokeWidth={2} aria-hidden />
+                  <Pencil size={13} strokeWidth={2} aria-hidden />
                 </button>
                 <button
                   type="button"
@@ -1680,7 +1680,7 @@ export default function ConversationList({
                   title="删除文件夹"
                   aria-label="删除文件夹"
                 >
-                  <Trash2 size={12} strokeWidth={2} aria-hidden />
+                  <Trash2 size={13} strokeWidth={2} aria-hidden />
                 </button>
                 <button
                   type="button"
@@ -1695,7 +1695,7 @@ export default function ConversationList({
                   title="在该文件夹下新建对话"
                   aria-label="在该文件夹下新建对话"
                 >
-                  <Plus size={13} strokeWidth={2.5} aria-hidden />
+                  <Plus size={14} strokeWidth={2.5} aria-hidden />
                 </button>
               </div>
             ) : null}
