@@ -1525,7 +1525,7 @@ export default function ConversationList({
           >
             <button
               type="button"
-              className="sidebar-project-row-disclosure"
+              className="sidebar-project-row-chevron"
               onClick={(e) => {
                 e.stopPropagation();
                 toggleProjectExpanded(pid);
@@ -1534,16 +1534,12 @@ export default function ConversationList({
               aria-label={expanded ? '收起项目' : '展开项目'}
               title={expanded ? '收起' : '展开'}
             >
-              <span className="sidebar-row-disclosure-layer sidebar-row-disclosure-layer--folder" aria-hidden>
-                <Folder size={14} strokeWidth={2} />
-              </span>
-              <span className="sidebar-row-disclosure-layer sidebar-row-disclosure-layer--chevron" aria-hidden>
-                <ChevronRight
-                  className={`sidebar-project-row-caret${expanded ? ' sidebar-project-row-caret--open' : ''}`}
-                  size={14}
-                  strokeWidth={2.5}
-                />
-              </span>
+              <ChevronRight
+                className={`sidebar-project-row-caret${expanded ? ' sidebar-project-row-caret--open' : ''}`}
+                size={14}
+                strokeWidth={2.5}
+                aria-hidden
+              />
             </button>
             <button
               type="button"
@@ -1551,6 +1547,7 @@ export default function ConversationList({
               onClick={(e) => handleProjectNavigateClick(e, pid)}
               title={p.description || p.name}
             >
+              <Folder size={14} strokeWidth={2} aria-hidden className="sidebar-project-row-icon" />
               <span className="sidebar-project-row-name">{p.name || '(未命名)'}</span>
               <span className="sidebar-project-row-count">{row.count}</span>
             </button>
@@ -1598,71 +1595,81 @@ export default function ConversationList({
             onDragLeave={(e) => handleFolderRowDragLeave(e, fid)}
             onDrop={(e) => handleFolderRowDrop(e, f)}
           >
-            <button
-              type="button"
-              className="sidebar-folder-row-disclosure"
-              onClick={(e) => {
-                e.stopPropagation();
-                toggleFolderExpanded(fid);
-              }}
-              aria-expanded={expanded}
-              aria-label={expanded ? '收起文件夹' : '展开文件夹'}
-              title={expanded ? '收起' : '展开'}
-            >
-              <span className="sidebar-row-disclosure-layer sidebar-row-disclosure-layer--folder" aria-hidden>
-                <Folder size={14} strokeWidth={2} />
-              </span>
-              <span className="sidebar-row-disclosure-layer sidebar-row-disclosure-layer--chevron" aria-hidden>
-                <ChevronRight
-                  className={`sidebar-folder-row-caret${expanded ? ' sidebar-folder-row-caret--open' : ''}`}
-                  size={14}
-                  strokeWidth={2.5}
-                />
-              </span>
-            </button>
             {renaming ? (
-              <div className="sidebar-folder-row sidebar-folder-row--editing">
-                <Folder size={14} strokeWidth={2} aria-hidden className="sidebar-folder-row-icon" />
-                <input
-                  type="text"
-                  className="sidebar-folder-row-rename-input"
-                  autoFocus
-                  value={renamingFolderDraft}
-                  maxLength={80}
-                  onChange={(e) => setRenamingFolderDraft(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      commitRenameFolder(f);
-                    } else if (e.key === 'Escape') {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      cancelRenameFolder();
-                    }
-                  }}
-                  onBlur={() => commitRenameFolder(f)}
-                  onClick={(e) => e.stopPropagation()}
-                  aria-label="重命名文件夹"
-                />
-              </div>
+              <>
+                <div
+                  className="sidebar-folder-row-expand-hit sidebar-folder-row-expand-hit--rename-only"
+                  aria-hidden
+                >
+                  <Folder size={14} strokeWidth={2} aria-hidden className="sidebar-folder-row-icon" />
+                </div>
+                <div className="sidebar-folder-row sidebar-folder-row--editing">
+                  <input
+                    type="text"
+                    className="sidebar-folder-row-rename-input"
+                    autoFocus
+                    value={renamingFolderDraft}
+                    maxLength={80}
+                    onChange={(e) => setRenamingFolderDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        commitRenameFolder(f);
+                      } else if (e.key === 'Escape') {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        cancelRenameFolder();
+                      }
+                    }}
+                    onBlur={() => commitRenameFolder(f)}
+                    onClick={(e) => e.stopPropagation()}
+                    aria-label="重命名文件夹"
+                  />
+                </div>
+              </>
             ) : (
-              <button
-                type="button"
-                className="sidebar-folder-row sidebar-folder-row--main"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  toggleFolderExpanded(fid);
-                }}
-                onDoubleClick={(e) => {
-                  e.stopPropagation();
-                  beginRenameFolder(f);
-                }}
-                title={f.name || '(未命名)'}
-              >
-                <span className="sidebar-folder-row-name">{f.name || '(未命名)'}</span>
-                <span className="sidebar-folder-row-count">{row.count}</span>
-              </button>
+              <>
+                <button
+                  type="button"
+                  className="sidebar-folder-row-expand-hit"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    toggleFolderExpanded(fid);
+                  }}
+                  aria-expanded={expanded}
+                  aria-label={expanded ? '收起文件夹' : '展开文件夹'}
+                  title={expanded ? '收起' : '展开'}
+                >
+                  <span className="sidebar-folder-row-glyph-stack" aria-hidden>
+                    <Folder size={14} strokeWidth={2} className="sidebar-folder-row-glyph-folder" />
+                    <ChevronRight
+                      className={`sidebar-folder-row-glyph-chevron sidebar-folder-row-caret${
+                        expanded ? ' sidebar-folder-row-caret--open' : ''
+                      }`}
+                      size={14}
+                      strokeWidth={2.5}
+                      aria-hidden
+                    />
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  className="sidebar-folder-row sidebar-folder-row--main"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    toggleFolderExpanded(fid);
+                  }}
+                  onDoubleClick={(e) => {
+                    e.stopPropagation();
+                    beginRenameFolder(f);
+                  }}
+                  title={f.name || '(未命名)'}
+                >
+                  <span className="sidebar-folder-row-name">{f.name || '(未命名)'}</span>
+                  <span className="sidebar-folder-row-count">{row.count}</span>
+                </button>
+              </>
             )}
             {!renaming ? (
               <div className="sidebar-folder-row-actions">

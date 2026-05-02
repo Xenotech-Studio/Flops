@@ -7,15 +7,9 @@
   flex-direction: column;
   border-right: 1px solid var(--color-border);
   /* 项目下会话缩进：须与 .conversation-item--indented、.conversation-item 左右 padding 一致 */
-  --sidebar-conv-indent: 9px;
+  --sidebar-conv-indent: 18px;
   --sidebar-conv-item-padding-x: 10px;
   --sidebar-nested-text-inset: calc(var(--sidebar-conv-indent) + var(--sidebar-conv-item-padding-x));
-  /* 文件夹行 disclosure 槽：取半宽与图标宽度较大值，避免 Folder 与箭头叠放时裁切 */
-  --sidebar-folder-chevron-width: max(14px, calc(var(--sidebar-nested-text-inset) / 2));
-  /* 文件夹下会话：与文件夹标题文字左缘对齐（Folder 仅在 disclosure 槽位，主行无前置图标） */
-  --sidebar-folder-conv-margin-left: calc(
-    var(--sidebar-conv-indent) + var(--sidebar-folder-chevron-width) - var(--sidebar-conv-item-padding-x)
-  );
   /* 项目行：chevron 占满 [行左缘, 文件夹左缘) 整段宽度，箭头在该段内水平居中 */
 }
 
@@ -212,13 +206,11 @@
   background: var(--sidebar-list-active);
 }
 
-/* 项目行 disclosure：Folder 与展开箭头同槽位，hover 行或 focus 时显示箭头（参考 FlowDoc 树交互） */
-.sidebar-project-row-disclosure {
-  position: relative;
+.sidebar-project-row-chevron {
   display: flex;
   align-items: center;
   justify-content: center;
-  /* 与嵌套对话标题左缘对齐：本列右缘即主行标题左缘 */
+  /* 与嵌套对话标题左缘对齐：本列右缘即文件夹左缘，箭头在 [行左, 文件夹左] 区间水平居中 */
   width: var(--sidebar-nested-text-inset);
   min-height: 26px;
   height: auto;
@@ -233,52 +225,13 @@
   color: var(--color-text-muted);
 }
 
-.sidebar-row-disclosure-layer {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  transition: opacity 0.12s ease;
-}
-
-.sidebar-row-disclosure-layer--chevron {
-  position: absolute;
-  left: 0;
-  right: 0;
-  top: 0;
-  bottom: 0;
-  opacity: 0;
-  pointer-events: none;
-}
-
-@media (hover: hover) {
-  .sidebar-project-row-wrap:hover .sidebar-project-row-disclosure .sidebar-row-disclosure-layer--folder,
-  .sidebar-folder-row-wrap:hover .sidebar-folder-row-disclosure .sidebar-row-disclosure-layer--folder {
-    opacity: 0;
-  }
-
-  .sidebar-project-row-wrap:hover .sidebar-project-row-disclosure .sidebar-row-disclosure-layer--chevron,
-  .sidebar-folder-row-wrap:hover .sidebar-folder-row-disclosure .sidebar-row-disclosure-layer--chevron {
-    opacity: 1;
-  }
-}
-
-.sidebar-project-row-disclosure:focus-visible .sidebar-row-disclosure-layer--folder,
-.sidebar-folder-row-disclosure:focus-visible .sidebar-row-disclosure-layer--folder {
-  opacity: 0;
-}
-
-.sidebar-project-row-disclosure:focus-visible .sidebar-row-disclosure-layer--chevron,
-.sidebar-folder-row-disclosure:focus-visible .sidebar-row-disclosure-layer--chevron {
-  opacity: 1;
-}
-
 /* 勿用 --color-bg-muted：它比侧栏行 hover（--sidebar-list-hover）更「白」，叠在行上会像一个方补丁 */
-.sidebar-project-row-disclosure:hover {
+.sidebar-project-row-chevron:hover {
   background: color-mix(in srgb, var(--color-text) 8%, transparent);
   color: var(--color-text-body);
 }
 
-.sidebar-project-row-disclosure:focus-visible {
+.sidebar-project-row-chevron:focus-visible {
   outline: 2px solid var(--color-border-strong);
   outline-offset: 1px;
 }
@@ -356,12 +309,17 @@
 
 .sidebar-project-row-caret {
   flex-shrink: 0;
-  color: inherit;
+  color: var(--color-text-muted);
   transition: transform 0.18s ease;
 }
 
 .sidebar-project-row-caret--open {
   transform: rotate(90deg);
+}
+
+.sidebar-project-row-icon {
+  flex-shrink: 0;
+  color: var(--color-text-muted);
 }
 
 .sidebar-project-row-name {
@@ -451,13 +409,13 @@
   margin-left: var(--sidebar-conv-indent);
 }
 
-/* 文件夹下会话：与文件夹标题文字左缘对齐（文件夹行 chevron 已减半） */
+/* 文件夹下会话：缩进到「项目行一级缩进 + 与项目行同宽的 chevron 列」，与文件夹图标左缘对齐 */
 .conversation-item--indented-2 {
-  margin-left: var(--sidebar-folder-conv-margin-left);
+  margin-left: calc(var(--sidebar-conv-indent) + var(--sidebar-nested-text-inset));
 }
 
 /* ---------- 项目内子文件夹（folder-row） ---------- */
-/* 行高 / 字号与 .sidebar-project-row 一致；chevron 列为项目行一半宽，整体更紧凑 */
+/* 行高 / 字号 / chevron 列宽与 .sidebar-project-row 一致；整体再 margin-left 一级缩进 */
 .sidebar-folder-row-wrap {
   position: relative;
   display: flex;
@@ -473,13 +431,12 @@
   background: var(--sidebar-list-hover);
 }
 
-.sidebar-folder-row-disclosure {
-  position: relative;
+/* 与项目行一致：左侧「chevron 列」宽度 + 14px 图标槽；图标叠在同一位置，右对齐使文件夹左缘仍与 indented-2 对话对齐 */
+.sidebar-folder-row-expand-hit {
   display: flex;
   align-items: center;
-  justify-content: center;
-  /* 较项目行 chevron 窄一半，缩进更紧凑；图标与箭头同槽叠放 */
-  width: var(--sidebar-folder-chevron-width);
+  justify-content: flex-end;
+  width: calc(var(--sidebar-nested-text-inset) + 14px);
   min-height: 26px;
   height: auto;
   flex-shrink: 0;
@@ -493,14 +450,75 @@
   color: var(--color-text-muted);
 }
 
-.sidebar-folder-row-disclosure:focus-visible {
+.sidebar-folder-row-expand-hit--rename-only {
+  cursor: default;
+  pointer-events: none;
+}
+
+.sidebar-folder-row-expand-hit--rename-only:hover {
+  background: transparent;
+}
+
+.sidebar-folder-row-expand-hit:focus-visible {
   outline: 2px solid var(--color-border-strong);
   outline-offset: 1px;
 }
 
-.sidebar-folder-row-disclosure:hover {
+.sidebar-folder-row-expand-hit:hover {
   background: color-mix(in srgb, var(--color-text) 8%, transparent);
   color: var(--color-text-body);
+}
+
+.sidebar-folder-row-glyph-stack {
+  position: relative;
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+}
+
+.sidebar-folder-row-glyph-folder,
+.sidebar-folder-row-glyph-chevron {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  transition: opacity 0.12s ease;
+}
+
+.sidebar-folder-row-glyph-folder {
+  color: var(--color-text-muted);
+  opacity: 0;
+}
+
+.sidebar-folder-row-glyph-chevron {
+  color: var(--color-text-muted);
+  transition: opacity 0.12s ease, transform 0.18s ease;
+  opacity: 1;
+}
+
+.sidebar-folder-row-glyph-chevron.sidebar-folder-row-caret--open {
+  transform: translate(-50%, -50%) rotate(90deg);
+}
+
+/* 触摸/无精确 hover：默认显示箭头；可 hover 的指针设备：idle 显示文件夹，悬停或行内聚焦时显示箭头 */
+@media (hover: hover) and (pointer: fine) {
+  .sidebar-folder-row-wrap:not(:hover):not(:focus-within) .sidebar-folder-row-glyph-folder {
+    opacity: 1;
+  }
+
+  .sidebar-folder-row-wrap:not(:hover):not(:focus-within) .sidebar-folder-row-glyph-chevron {
+    opacity: 0;
+  }
+
+  .sidebar-folder-row-wrap:hover .sidebar-folder-row-glyph-folder,
+  .sidebar-folder-row-wrap:focus-within .sidebar-folder-row-glyph-folder {
+    opacity: 0;
+  }
+
+  .sidebar-folder-row-wrap:hover .sidebar-folder-row-glyph-chevron,
+  .sidebar-folder-row-wrap:focus-within .sidebar-folder-row-glyph-chevron {
+    opacity: 1;
+  }
 }
 
 .sidebar-folder-row {
@@ -521,16 +539,6 @@
   cursor: pointer;
   text-align: left;
   min-width: 0;
-}
-
-.sidebar-folder-row-caret {
-  flex-shrink: 0;
-  color: inherit;
-  transition: transform 0.18s ease;
-}
-
-.sidebar-folder-row-caret--open {
-  transform: rotate(90deg);
 }
 
 .sidebar-folder-row-icon {
