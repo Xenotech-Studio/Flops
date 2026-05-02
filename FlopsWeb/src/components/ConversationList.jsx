@@ -25,9 +25,26 @@ function openConversationInNewBrowserTab(conversationId) {
   window.open(`/c/${id}`, '_blank', 'noopener,noreferrer');
 }
 
+/** 侧栏不展示时间行时，整行原生 title 仍可提示更新时间 */
+function formatConversationSidebarTimeTooltip(updatedAt) {
+  if (updatedAt == null || updatedAt === '') return undefined;
+  try {
+    const t = new Date(updatedAt);
+    if (Number.isNaN(t.getTime())) return undefined;
+    return `更新：${t.toLocaleString('zh-CN', {
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    })}`;
+  } catch {
+    return undefined;
+  }
+}
+
 /** 异构虚拟行的粗略高度估算（measureElement 会矫正）*/
 const ROW_ESTIMATE_PX = {
-  conversation: 58,
+  conversation: 46,
   'section-header': 30,
   'project-row': 46,
   'project-archived-toggle': 28,
@@ -852,6 +869,7 @@ export default function ConversationList({
       }${archivingOut ? ' conversation-item--archiving-out' : ''}${
         unarchiveIn ? ' conversation-item--unarchive-in' : ''
       }${indented ? ' conversation-item--indented' : ''}`}
+      title={formatConversationSidebarTimeTooltip(conv.updated_at)}
       aria-busy={archivingOut ? true : undefined}
       draggable={!archivingOut && !unarchiveIn}
       onDragStart={(ev) => handleConversationDragStart(ev, conv.id)}
@@ -906,14 +924,6 @@ export default function ConversationList({
             ✓
           </span>
         ) : null}
-      </div>
-      <div className="conversation-meta">
-        {new Date(conv.updated_at).toLocaleString('zh-CN', {
-          month: 'short',
-          day: 'numeric',
-          hour: '2-digit',
-          minute: '2-digit',
-        })}
       </div>
       {archived ? (
         <span className="conversation-item-action-slot conversation-item-action-slot--unarchive">
