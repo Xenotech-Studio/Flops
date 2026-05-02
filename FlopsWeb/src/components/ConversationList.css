@@ -147,7 +147,7 @@
   gap: 2px;
   margin: 1px 0;
   border-radius: 6px;
-  transition: background 0.12s ease, outline 0.12s ease;
+  /* 不对 background 做 transition：drop 高亮的边框是瞬时绘制，若背景再缓动会先看到边框再看到底色（暗色下像「先黑后灰」） */
 }
 
 .sidebar-project-row-wrap:hover {
@@ -332,11 +332,12 @@
 
 /* ---------- 拖拽视觉反馈 ---------- */
 
-/* 项目行作为 drop target 时高亮（高亮加在 wrap 上） */
+/* 项目行作为 drop target 时高亮（高亮加在 wrap 上）
+ * 用 inset box-shadow 代替 outline：不占布局，且与背景同步瞬时绘制（无 transition），
+ * 避免暗色主题下"先看到边框框出黑底再渐入灰"的闪烁。 */
 .sidebar-project-row-wrap--drop-active {
   background: var(--sidebar-list-hover);
-  outline: 2px solid var(--color-border-strong);
-  outline-offset: -2px;
+  box-shadow: inset 0 0 0 1.5px var(--color-border-strong);
 }
 
 /* 「近期对话」分区头作为 drop target；hint 仅在拖拽中显示 */
