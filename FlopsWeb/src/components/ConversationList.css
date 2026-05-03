@@ -11,9 +11,9 @@
   --sidebar-conv-item-padding-x: 10px;
   /* FlowTask 项目/子文件夹：左侧图标+箭头同列宽度（与「主按钮」之间 gap 见下行） */
   --sidebar-flowtask-icon-col: 22px;
-  --sidebar-flowtask-row-gap: 2px;
+  --sidebar-flowtask-row-gap: 0px;
   --sidebar-flowtask-wrap-pl: 4px;
-  --sidebar-flowtask-main-pl: 2px;
+  --sidebar-flowtask-main-pl: 1px;
   /* 图标列内正方形与槽高上下留白（略小则 hover 热区在纵向上更大） */
   --sidebar-flowtask-icon-hit-y-inset: 6px;
   /* 项目 / 文件夹行：左侧图标格宽度与 FlowDoc 树一致思路，文件夹与展开箭头同格切换 */
