@@ -303,7 +303,7 @@
   flex-shrink: 0;
   align-self: center;
   padding: 0;
-  justify-content: flex-start;
+  justify-content: center;
   align-items: center;
   border-radius: 6px;
 }
@@ -311,7 +311,7 @@
 .sidebar-flowtask-icon-slot .sidebar-flowtask-type-icon {
   display: flex;
   align-items: center;
-  justify-content: flex-start;
+  justify-content: center;
   box-sizing: border-box;
   width: 100%;
   max-width: 100%;
