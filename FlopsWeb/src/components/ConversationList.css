@@ -14,6 +14,8 @@
   --sidebar-flowtask-row-gap: 2px;
   --sidebar-flowtask-wrap-pl: 8px;
   --sidebar-flowtask-main-pl: 2px;
+  /* 图标列内正方形与槽高上下留白（hover 暗底不贴满槽高） */
+  --sidebar-flowtask-icon-hit-y-inset: 8px;
   /* 项目 / 文件夹行：左侧图标格宽度与 FlowDoc 树一致思路，文件夹与展开箭头同格切换 */
 }
 
@@ -199,14 +201,6 @@
   /* 不对 background 做 transition：drop 高亮的边框是瞬时绘制，若背景再缓动会先看到边框再看到底色（暗色下像「先黑后灰」） */
 }
 
-/* 展开钮填满图标列，一级/二级 hover 暗色底同宽 */
-.sidebar-flowtask-icon-slot .sidebar-flowtask-expand-btn {
-  width: 100%;
-  min-width: 0;
-  justify-content: center;
-  padding: 0;
-}
-
 .sidebar-project-row-wrap:hover {
   background: var(--sidebar-list-hover);
 }
@@ -223,7 +217,7 @@
 .sidebar-flowtask-icon-slot {
   display: flex;
   align-items: center;
-  justify-content: flex-start;
+  justify-content: center;
   width: var(--sidebar-flowtask-icon-col);
   box-sizing: border-box;
   flex-shrink: 0;
@@ -296,15 +290,37 @@
   outline-offset: 1px;
 }
 
-.sidebar-flowtask-type-icon {
+/* 图标列内：箭头与文件夹同一中心、同尺寸圆角正方形区域；置于通用 expand 规则后以覆盖 height */
+.sidebar-flowtask-icon-slot .sidebar-flowtask-expand-btn {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  aspect-ratio: 1;
+  height: auto;
+  min-height: 0;
+  max-height: calc(100% - var(--sidebar-flowtask-icon-hit-y-inset));
+  flex-shrink: 0;
+  align-self: center;
+  padding: 0;
+  justify-content: center;
+  align-items: center;
+  border-radius: 6px;
+}
+
+.sidebar-flowtask-icon-slot .sidebar-flowtask-type-icon {
   display: flex;
   align-items: center;
   justify-content: center;
-  width: auto;
   box-sizing: border-box;
-  height: 28px;
-  min-height: 28px;
-  max-height: 28px;
+  width: 100%;
+  max-width: 100%;
+  aspect-ratio: 1;
+  height: auto;
+  min-height: 0;
+  max-height: calc(100% - var(--sidebar-flowtask-icon-hit-y-inset));
+  flex-shrink: 0;
+  align-self: center;
   margin: 0;
   padding: 0;
   color: var(--color-text-muted);
