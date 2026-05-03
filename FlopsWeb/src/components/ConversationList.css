@@ -213,7 +213,7 @@
   background: var(--sidebar-list-active);
 }
 
-/* FlowDoc 式：hover 时图标与箭头同位切换；不用 focus-within（点击后焦点会卡住箭头）。键盘用 :focus-visible */
+/* 图标列：仅悬停本列时展开箭头与文件夹互换（见下方 @media hover）；高度锁定避免跳动 */
 .sidebar-flowtask-icon-slot {
   display: flex;
   align-items: center;
@@ -229,6 +229,10 @@
   max-height: 28px;
 }
 
+.sidebar-flowtask-icon-slot--expandable {
+  cursor: pointer;
+}
+
 .sidebar-flowtask-icon-slot--expandable .sidebar-flowtask-expand-btn {
   display: none;
 }
@@ -237,15 +241,14 @@
   display: flex;
 }
 
+/* 仅悬停图标列（非整行）时切换为箭头；coarse 指针仍常显箭头。键盘保留 :focus-visible */
 @media (hover: hover) {
-  .sidebar-project-row-wrap:hover .sidebar-flowtask-icon-slot--expandable .sidebar-flowtask-expand-btn,
-  .sidebar-folder-row-wrap:hover .sidebar-flowtask-icon-slot--expandable .sidebar-flowtask-expand-btn,
+  .sidebar-flowtask-icon-slot--expandable:hover .sidebar-flowtask-expand-btn,
   .sidebar-flowtask-icon-slot--expandable .sidebar-flowtask-expand-btn:focus-visible {
     display: flex;
   }
 
-  .sidebar-project-row-wrap:hover .sidebar-flowtask-icon-slot--expandable .sidebar-flowtask-type-icon,
-  .sidebar-folder-row-wrap:hover .sidebar-flowtask-icon-slot--expandable .sidebar-flowtask-type-icon,
+  .sidebar-flowtask-icon-slot--expandable:hover .sidebar-flowtask-type-icon,
   .sidebar-flowtask-icon-slot--expandable .sidebar-flowtask-expand-btn:focus-visible ~ .sidebar-flowtask-type-icon {
     display: none;
   }
