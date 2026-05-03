@@ -12,7 +12,7 @@
   /* FlowTask 项目/子文件夹：左侧图标+箭头同列宽度（与「主按钮」之间 gap 见下行） */
   --sidebar-flowtask-icon-col: 22px;
   --sidebar-flowtask-row-gap: 2px;
-  --sidebar-flowtask-wrap-pl: 8px;
+  --sidebar-flowtask-wrap-pl: 4px;
   --sidebar-flowtask-main-pl: 2px;
   /* 图标列内正方形与槽高上下留白（略小则 hover 热区在纵向上更大） */
   --sidebar-flowtask-icon-hit-y-inset: 6px;
@@ -188,7 +188,7 @@
   border-radius: 6px;
 }
 
-/* 分区标题与列表同属 content 的 8px 左内边距；此与标题自身 padding-left:8px 叠加，首字约在 16px */
+/* 分区标题与列表同属 content 左内边距；项目/文件夹行再加 --sidebar-flowtask-wrap-pl 控制图标相对行首偏移 */
 .sidebar-project-row-wrap {
   position: relative;
   display: flex;
@@ -217,7 +217,7 @@
 .sidebar-flowtask-icon-slot {
   display: flex;
   align-items: center;
-  justify-content: center;
+  justify-content: flex-start;
   width: var(--sidebar-flowtask-icon-col);
   box-sizing: border-box;
   flex-shrink: 0;
@@ -303,7 +303,7 @@
   flex-shrink: 0;
   align-self: center;
   padding: 0;
-  justify-content: center;
+  justify-content: flex-start;
   align-items: center;
   border-radius: 6px;
 }
@@ -311,7 +311,7 @@
 .sidebar-flowtask-icon-slot .sidebar-flowtask-type-icon {
   display: flex;
   align-items: center;
-  justify-content: center;
+  justify-content: flex-start;
   box-sizing: border-box;
   width: 100%;
   max-width: 100%;
