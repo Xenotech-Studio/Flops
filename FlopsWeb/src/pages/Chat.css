@@ -159,6 +159,62 @@
   padding-inline: var(--chat-cowriter-inline-pad);
 }
 
+/* CoWriter：正文列右缘绝对定位拖条；.chat-messages 仍全宽，滚动条贴视口右缘 */
+.chat-body--cowriter.chat-body-main--cowriter-chat-handle {
+  position: relative;
+  /* 正文右缘与拖条可视线之间的空隙 */
+  --chat-cowriter-resize-handle-gap: 12px;
+}
+
+.chat-body-main > .chat-body-main__stack {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+}
+
+.chat-cowriter-chat-column-resize-handle {
+  position: absolute;
+  top: var(--cowriter-resize-handle-inset-block, 24px);
+  bottom: var(--cowriter-resize-handle-inset-block, 24px);
+  left: calc(
+    var(--chat-cowriter-inline-pad) +
+      min(
+        var(--chat-content-max-width),
+        100% - 2 * var(--chat-cowriter-inline-pad)
+      ) +
+      var(--chat-cowriter-resize-handle-gap, 12px)
+  );
+  transform: translateX(-50%);
+  width: 8px;
+  cursor: col-resize;
+  touch-action: none;
+  z-index: 8;
+  background: transparent;
+  box-sizing: border-box;
+}
+
+.chat-cowriter-chat-column-resize-handle::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 1.5px;
+  height: 100%;
+  background: var(--color-border);
+  opacity: 0;
+  transition: opacity 0.15s;
+  pointer-events: none;
+}
+
+.chat-cowriter-chat-column-resize-handle:hover::before,
+.chat-cowriter-chat-column-resize-handle:active::before,
+.chat-cowriter-chat-column-resize-handle--active::before {
+  opacity: 1;
+}
+
 /*
  * Cowriter：顶缝单独变量（左文档壳 margin-top、右聊天列顶部遮罩实色段）；左右下仍用 --chat-doc-composer-edge
  */
@@ -175,6 +231,8 @@
   overflow-y: hidden;
   /* 宽模式下外置树用绝对定位挂在 chat-body 左侧空白；用 relative 作锚 */
   position: relative;
+  /* 文档 / 外置目录 / 对话列：拖拽线上下留白，不贯穿整列 */
+  --cowriter-resize-handle-inset-block: 24px;
 }
 
 /*
@@ -200,13 +258,14 @@
 
 .cowriter-external-tree-resize-handle {
   position: absolute;
-  top: 0;
+  top: var(--cowriter-resize-handle-inset-block, 24px);
+  bottom: var(--cowriter-resize-handle-inset-block, 24px);
+  height: auto;
   /* 树的 margin-right: 12px，文档的 margin-left: 20px，总间距 32px。
      设为 -30px 配合 ::before 的 right: 0，让线条刚好离文档区左边缘 2px，
      与文档区右侧的 resize handle 保持视觉对称 */
   right: -30px;
   width: 8px;
-  height: 100%;
   cursor: col-resize;
   z-index: 20;
   background: transparent;
@@ -315,10 +374,11 @@
 
 .cowriter-doc-pane-resize-handle {
   position: absolute;
-  top: 0;
+  top: var(--cowriter-resize-handle-inset-block, 24px);
+  bottom: var(--cowriter-resize-handle-inset-block, 24px);
+  height: auto;
   right: -10px;
   width: 8px;
-  height: 100%;
   cursor: col-resize;
   z-index: 20;
   background: transparent;
