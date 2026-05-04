@@ -30,6 +30,76 @@ export function persistCowriterDocPaneWidthPx(w) {
   }
 }
 
+/** CoWriter 右侧对话「正文列」max-width（与 Desktop `cowriterLayoutStorage` 同 key） */
+export const COWRITER_CHAT_CONTENT_MAX_WIDTH_STORAGE_KEY = 'flopsCowriterChatContentMaxWidthPx';
+export const COWRITER_CHAT_CONTENT_MAX_DEFAULT_PX = 640;
+export const COWRITER_CHAT_CONTENT_MIN_PX = 360;
+export const COWRITER_CHAT_CONTENT_HARD_MAX_PX = 1200;
+/** 须与 Chat.css `.chat-body--cowriter` 下 `--chat-cowriter-inline-pad` 一致 */
+export const COWRITER_WEB_CHAT_INLINE_PAD_PX = 12;
+
+export function readCowriterChatContentMaxWidthFromStorage() {
+  try {
+    const raw = localStorage.getItem(COWRITER_CHAT_CONTENT_MAX_WIDTH_STORAGE_KEY);
+    if (!raw) return null;
+    const n = parseInt(String(raw).trim(), 10);
+    if (!Number.isFinite(n)) return null;
+    return n;
+  } catch {
+    return null;
+  }
+}
+
+export function persistCowriterChatContentMaxWidthPx(w) {
+  try {
+    const x = Math.round(Number(w));
+    if (!Number.isFinite(x)) return;
+    localStorage.setItem(COWRITER_CHAT_CONTENT_MAX_WIDTH_STORAGE_KEY, String(x));
+  } catch {
+    /* ignore */
+  }
+}
+
+/**
+ * @param {number} userPx
+ * @param {number} mainInnerWidthPx `.chat-body-main` 宽度；≤0 时仅应用硬上下限
+ * @param {number} inlinePadPx 单侧 padding，须与 CSS `--chat-cowriter-inline-pad` 一致
+ */
+export function clampCowriterChatContentMaxWidthPx(
+  userPx,
+  mainInnerWidthPx,
+  inlinePadPx = COWRITER_WEB_CHAT_INLINE_PAD_PX,
+) {
+  const min = COWRITER_CHAT_CONTENT_MIN_PX;
+  const maxByMain =
+    mainInnerWidthPx > 0
+      ? Math.max(min, Math.floor(mainInnerWidthPx - 2 * inlinePadPx))
+      : COWRITER_CHAT_CONTENT_HARD_MAX_PX;
+  const max = Math.min(COWRITER_CHAT_CONTENT_HARD_MAX_PX, maxByMain);
+  const x = Math.round(Number(userPx));
+  if (!Number.isFinite(x)) return COWRITER_CHAT_CONTENT_MAX_DEFAULT_PX;
+  return Math.max(min, Math.min(max, x));
+}
+
+/**
+ * `clampCowriterChatContentMaxWidthPx(user, main, …)` 在固定 main 时的上界（与 clamp 内部一致）。
+ * 用于判定对话列是否仍有「窄于列宽上限」的余量；无则不应渲染右侧拖拽条，避免绝对定位溢出触发横向滚动。
+ */
+export function maxCowriterChatContentWidthForMainPx(
+  mainInnerWidthPx,
+  inlinePadPx = COWRITER_WEB_CHAT_INLINE_PAD_PX,
+) {
+  if (mainInnerWidthPx <= 0) return 0;
+  const min = COWRITER_CHAT_CONTENT_MIN_PX;
+  const maxByMain = Math.max(min, Math.floor(mainInnerWidthPx - 2 * inlinePadPx));
+  return Math.min(COWRITER_CHAT_CONTENT_HARD_MAX_PX, maxByMain);
+}
+
+/** 与 `cowriterWideTreeActive` 等布局估算：正文 max-width + 左右 inline pad */
+export function cowriterChatMainOuterWidthPx(contentMaxPx, inlinePadPx = COWRITER_WEB_CHAT_INLINE_PAD_PX) {
+  return Math.round(Number(contentMaxPx)) + 2 * inlinePadPx;
+}
+
 /** 与 Chat.css 中 `.chat-body--cowriter .chat-body-main` 期望的最小宽度一致 */
 export const CHAT_COWRITER_MIN_WIDTH_PX = 360;
 
