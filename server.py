@@ -22,7 +22,7 @@ import itertools
 from urllib.parse import unquote, urlencode
 
 from terminal_output_normalize import normalize_tool_result_terminal_fields
-from flops_chat_v2_stream_coalescer import ChatV2StreamCoalescer
+from flops_chat_v2_stream_coalescer import ChatV2StreamCoalescer, sse_inject_replay_cursor
 
 import httpx
 from collections import deque
@@ -9739,30 +9739,38 @@ class _ChatV2Run:
         self.lock = asyncio.Lock()
         self._coalescer = ChatV2StreamCoalescer()
 
-    async def _append_one(self, chunk: str) -> None:
-        """未经合并的单条 SSE；buffer 下标与客户端 replay_from 一一对应。"""
+    async def append(self, chunk: str) -> None:
+        parts = self._coalescer.feed(chunk)
         async with self.lock:
-            self.buffer.append(chunk)
+            for part in parts:
+                self.buffer.append(part)
+            buf_len = len(self.buffer)
             subscribers = list(self.subscribers)
+        live_chunk = sse_inject_replay_cursor(chunk, buf_len)
         for q in subscribers:
             try:
-                q.put_nowait(chunk)
+                q.put_nowait(live_chunk)
             except Exception:
                 pass
 
-    async def append(self, chunk: str) -> None:
-        for part in self._coalescer.feed(chunk):
-            await self._append_one(part)
-
     async def finish(self) -> None:
-        for part in self._coalescer.flush():
-            await self._append_one(part)
+        flush_parts = self._coalescer.flush()
         async with self.lock:
+            for part in flush_parts:
+                self.buffer.append(part)
+            buf_len = len(self.buffer)
             if self.done:
                 return
             self.done = True
             self.finished_at = time.time()
             subscribers = list(self.subscribers)
+        if flush_parts:
+            cursor = f"data: {json.dumps({'type': 'v2_buffer_cursor', 'replay_from': buf_len}, ensure_ascii=False)}\n\n"
+            for q in subscribers:
+                try:
+                    q.put_nowait(cursor)
+                except Exception:
+                    pass
         for q in subscribers:
             try:
                 q.put_nowait(None)

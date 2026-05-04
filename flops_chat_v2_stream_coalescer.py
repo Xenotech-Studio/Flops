@@ -1,6 +1,7 @@
 """
-chat_v2 服务端：对同一 run 的 SSE 在写入 buffer / 直推前做与前端等价的按块合并，
-减少 replay/重连时的条数，且 replay_from 与条数仍一致（合并发生在发送前，客户端不感知）。
+chat_v2 服务端：对同一 run 的 SSE 在写入 buffer 时做与前端等价的按块合并，
+减少回放 buffer 条数；实时订阅侧仍推送合并前的原始条，并在 JSON 上附加 `_replay_from`
+（或流末尾 `v2_buffer_cursor`）以便客户端 replay_from 与 buffer 下标一致。
 
 与 FlopsWeb `toolResultPatch.js` 的 mergeToolResultChunk 语义对齐。
 """
@@ -182,10 +183,22 @@ def _parse_data_json(chunk: str) -> Optional[Dict[str, Any]]:
     return j if isinstance(j, dict) else None
 
 
+def sse_inject_replay_cursor(chunk: str, buf_len: int) -> str:
+    """为实时订阅 SSE 注入 `_replay_from`（当前已写入 buffer 的条数），供重连对齐。"""
+    d = _parse_data_json(chunk)
+    if not isinstance(d, dict):
+        return chunk
+    if d.get("type") == "v2_buffer_cursor":
+        return chunk
+    out = dict(d)
+    out["_replay_from"] = int(buf_len)
+    return _format_sse(out)
+
+
 class ChatV2StreamCoalescer:
     """
-    对 generate_response 产出的逐条 SSE 做合并，feed 的每条与 buffer 一一对应
-    到 append 的「已合并后」的条，从而 replay_from 与客户端计数的语义不变。
+    对 generate_response 产出的逐条 SSE 做合并：合并结果只进 buffer；
+    实时订阅在 server 侧另发未经合并的原始条（见 sse_inject_replay_cursor）。
     """
 
     def __init__(self) -> None:

@@ -2141,8 +2141,18 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
             try {
               const jsonStr = line.slice(6).trim();
               if (!jsonStr) continue;
-              replayFrom += 1;
               const data = JSON.parse(jsonStr);
+              if (typeof data._replay_from === 'number' && Number.isFinite(data._replay_from)) {
+                replayFrom = data._replay_from;
+              } else if (
+                data.type === 'v2_buffer_cursor' &&
+                typeof data.replay_from === 'number' &&
+                Number.isFinite(data.replay_from)
+              ) {
+                replayFrom = data.replay_from;
+              } else {
+                replayFrom += 1;
+              }
               if (data.type === 'v2_run') {
                 if (typeof data.run_id === 'string' && data.run_id) v2RunId = data.run_id;
                 continue;
@@ -2741,8 +2751,18 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
             try {
               const jsonStr = line.slice(6).trim();
               if (!jsonStr) continue;
-              replayFrom += 1;
               const data = JSON.parse(jsonStr);
+              if (typeof data._replay_from === 'number' && Number.isFinite(data._replay_from)) {
+                replayFrom = data._replay_from;
+              } else if (
+                data.type === 'v2_buffer_cursor' &&
+                typeof data.replay_from === 'number' &&
+                Number.isFinite(data.replay_from)
+              ) {
+                replayFrom = data.replay_from;
+              } else {
+                replayFrom += 1;
+              }
               if (data.type === 'v2_run') {
                 if (typeof data.run_id === 'string' && data.run_id) v2RunId = data.run_id;
                 continue;
@@ -3336,8 +3356,18 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                 try {
                   const jsonStr = line.slice(6).trim();
                   if (!jsonStr) continue;
-                  replayFrom += 1;
                   const data = JSON.parse(jsonStr);
+                  if (typeof data._replay_from === 'number' && Number.isFinite(data._replay_from)) {
+                    replayFrom = data._replay_from;
+                  } else if (
+                    data.type === 'v2_buffer_cursor' &&
+                    typeof data.replay_from === 'number' &&
+                    Number.isFinite(data.replay_from)
+                  ) {
+                    replayFrom = data.replay_from;
+                  } else {
+                    replayFrom += 1;
+                  }
                   if (data.type === 'v2_run') {
                     if (typeof data.run_id === 'string' && data.run_id) v2RunId = data.run_id;
                     continue;
