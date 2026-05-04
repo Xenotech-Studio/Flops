@@ -5,6 +5,31 @@ import {
   normalizeCowriterChromeTextPreset,
 } from './cowriterEditorChromePreset.js';
 
+/** 与 Desktop `cowriterLayoutStorage.js` 中 `COWRITER_DOC_PANE_WIDTH_STORAGE_KEY` 一致 */
+export const COWRITER_DOC_PANE_WIDTH_STORAGE_KEY = 'flopsCowriterDocPaneWidth';
+
+export function readCowriterDocPaneWidthFromStorage() {
+  try {
+    const raw = localStorage.getItem(COWRITER_DOC_PANE_WIDTH_STORAGE_KEY);
+    if (!raw) return null;
+    const n = parseInt(String(raw).trim(), 10);
+    if (!Number.isFinite(n) || n < 280 || n > 4000) return null;
+    return n;
+  } catch {
+    return null;
+  }
+}
+
+export function persistCowriterDocPaneWidthPx(w) {
+  try {
+    const x = Math.round(Number(w));
+    if (!Number.isFinite(x)) return;
+    localStorage.setItem(COWRITER_DOC_PANE_WIDTH_STORAGE_KEY, String(x));
+  } catch {
+    /* ignore */
+  }
+}
+
 /** 与 Chat.css 中 `.chat-body--cowriter .chat-body-main` 期望的最小宽度一致 */
 export const CHAT_COWRITER_MIN_WIDTH_PX = 360;
 

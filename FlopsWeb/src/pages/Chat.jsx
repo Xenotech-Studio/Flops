@@ -48,6 +48,8 @@ import {
   defaultCowriterPaneWidthPx,
   clampCowriterPaneWidthPx,
   effectiveCowriterPaneWidthPx,
+  readCowriterDocPaneWidthFromStorage,
+  persistCowriterDocPaneWidthPx,
 } from '../utils/cowriterPaneMetrics.js';
 import {
   makeCowriterCreateDraftDocId,
@@ -580,6 +582,10 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   const [cowriterChromeTextPreset, setCowriterChromeTextPreset] = useState(() => readCowriterChromeTextPreset());
   const [cowriterPaneWidth, setCowriterPaneWidth] = useState(() => {
     const preset = readCowriterChromeTextPreset();
+    const stored = readCowriterDocPaneWidthFromStorage();
+    if (stored != null) {
+      return clampCowriterPaneWidthPx(stored, undefined, preset);
+    }
     return clampCowriterPaneWidthPx(defaultCowriterPaneWidthPx(preset), undefined, preset);
   });
   const [cowriterPaneResizing, setCowriterPaneResizing] = useState(false);
@@ -591,7 +597,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   const [chatBodyRowWidthPx, setChatBodyRowWidthPx] = useState(0);
   const chatBodyRowWidthRef = useRef(0);
   const cowriterWasVisibleRef = useRef(false);
-  const cowriterPaneUserDraggedRef = useRef(false);
+  /** true：已读过本地持久化宽度，或本次会话用户拖过文档区分隔条；为 false 时行宽变化按默认比例重算 */
+  const cowriterPanePinnedRef = useRef(readCowriterDocPaneWidthFromStorage() != null);
   const cowriterLayoutSyncRef = useRef(false);
 
   const [cowriterExternalTreeWidth, setCowriterExternalTreeWidth] = useState(() => {
@@ -697,26 +704,33 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   useEffect(() => {
     const vis = chatLayoutMode === 'cowriter' && cowriterOpenDocIds.length > 0;
     if (vis && !cowriterWasVisibleRef.current) {
-      cowriterPaneUserDraggedRef.current = false;
       const row = chatBodyRowWidthRef.current > 0 ? chatBodyRowWidthRef.current : undefined;
-      setCowriterPaneWidth(
-        clampCowriterPaneWidthPx(defaultCowriterPaneWidthPx(cowriterChromeTextPreset), row, cowriterChromeTextPreset),
-      );
+      if (!cowriterPanePinnedRef.current) {
+        setCowriterPaneWidth(
+          clampCowriterPaneWidthPx(defaultCowriterPaneWidthPx(cowriterChromeTextPreset), row, cowriterChromeTextPreset),
+        );
+      } else {
+        setCowriterPaneWidth((w) => clampCowriterPaneWidthPx(w, row, cowriterChromeTextPreset));
+      }
     }
     cowriterWasVisibleRef.current = vis;
   }, [chatLayoutMode, cowriterOpenDocIds.length, cowriterChromeTextPreset]);
 
   useEffect(() => {
-    if (!cowriterLayoutSyncRef.current || cowriterPaneUserDraggedRef.current) return;
+    if (!cowriterLayoutSyncRef.current) return;
     if (cowriterPaneResizingRef.current) return;
     if (chatBodyRowWidthPx <= 0) return;
-    setCowriterPaneWidth(
-      clampCowriterPaneWidthPx(
-        defaultCowriterPaneWidthPx(cowriterChromeTextPreset),
-        chatBodyRowWidthPx,
-        cowriterChromeTextPreset,
-      ),
-    );
+    if (!cowriterPanePinnedRef.current) {
+      setCowriterPaneWidth(
+        clampCowriterPaneWidthPx(
+          defaultCowriterPaneWidthPx(cowriterChromeTextPreset),
+          chatBodyRowWidthPx,
+          cowriterChromeTextPreset,
+        ),
+      );
+    } else {
+      setCowriterPaneWidth((w) => clampCowriterPaneWidthPx(w, chatBodyRowWidthPx, cowriterChromeTextPreset));
+    }
   }, [chatBodyRowWidthPx, cowriterChromeTextPreset]);
 
   useLayoutEffect(() => {
@@ -755,7 +769,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
 
     const handleMouseUp = () => {
       setCowriterPaneResizing(false);
-      cowriterPaneUserDraggedRef.current = true;
+      cowriterPanePinnedRef.current = true;
+      persistCowriterDocPaneWidthPx(cowriterPaneWidthRef.current);
       document.body.style.userSelect = '';
       document.body.style.cursor = '';
     };
