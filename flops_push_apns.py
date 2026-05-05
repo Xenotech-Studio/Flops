@@ -1,0 +1,368 @@
+"""
+APNs（Apple Push Notification service）直连推送：
+
+- 使用 .p8 token-based 认证，ES256 JWT；不依赖 firebase / apns2 等三方库。
+- 通过 HTTP/2 直接 POST 到 api(.sandbox).push.apple.com/3/device/{token}。
+- device token 按用户存到 Redis Hash：`flops:apns:tokens:{user_id}`，field=token，value=JSON meta。
+
+设备 token 跨环境不通用：Xcode debug 真机拿到的 token 只能发 sandbox；
+TestFlight / App Store 装的只能发 production。所以登记时必须随附 env，
+本模块按每条 token 自己的 env 路由 endpoint。
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import threading
+import time
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
+
+import httpx
+import jwt as pyjwt  # PyJWT
+from fastapi import Body, Depends, HTTPException
+from fastapi.responses import JSONResponse
+
+
+logger = logging.getLogger(__name__)
+
+# Redis hash key 前缀；field=device_token_hex，value=JSON{env, ts, device_name?, ua?}
+_REDIS_TOKENS_HASH_PREFIX = "flops:apns:tokens:"
+
+_APNS_HOSTS = {
+    "sandbox": "api.sandbox.push.apple.com",
+    "production": "api.push.apple.com",
+}
+
+# JWT 苹果建议有效期 < 1 小时；这里缓存 50 分钟自动续。
+_JWT_TTL_SECONDS = 50 * 60
+
+
+def _redis_hash_key(user_id: str) -> str:
+    return f"{_REDIS_TOKENS_HASH_PREFIX}{user_id}"
+
+
+# ----------------------------- 配置读取 -----------------------------
+
+class _ApnsConfig:
+    auth_key_path: str
+    key_id: str
+    team_id: str
+    bundle_id: str
+    default_use_sandbox: bool
+
+    def __init__(self) -> None:
+        try:
+            from config import (  # type: ignore
+                APNS_AUTH_KEY_PATH,
+                APNS_KEY_ID,
+                APNS_TEAM_ID,
+                APNS_BUNDLE_ID,
+            )
+            self.auth_key_path = APNS_AUTH_KEY_PATH
+            self.key_id = APNS_KEY_ID
+            self.team_id = APNS_TEAM_ID
+            self.bundle_id = APNS_BUNDLE_ID
+        except Exception as e:
+            raise RuntimeError(
+                "config.py 缺少 APNS_AUTH_KEY_PATH / APNS_KEY_ID / APNS_TEAM_ID / APNS_BUNDLE_ID；"
+                "请参考 config_sample.py 的 APNs 段补齐"
+            ) from e
+        try:
+            from config import APNS_USE_SANDBOX  # type: ignore
+            self.default_use_sandbox = bool(APNS_USE_SANDBOX)
+        except Exception:
+            self.default_use_sandbox = True
+
+        if not os.path.isfile(self.auth_key_path):
+            raise RuntimeError(f"APNS_AUTH_KEY_PATH 不存在: {self.auth_key_path}")
+
+
+_config_singleton: Optional[_ApnsConfig] = None
+
+
+def _get_config() -> _ApnsConfig:
+    global _config_singleton
+    if _config_singleton is None:
+        _config_singleton = _ApnsConfig()
+    return _config_singleton
+
+
+# ----------------------------- JWT 缓存 -----------------------------
+
+_jwt_lock = threading.Lock()
+_jwt_cache: Dict[str, Tuple[str, float]] = {}  # key_id -> (jwt, exp_epoch)
+
+
+def _load_signing_key_pem(path: str) -> str:
+    with open(path, "r", encoding="utf-8") as f:
+        return f.read()
+
+
+def _build_apns_jwt(cfg: _ApnsConfig, now_epoch: float) -> str:
+    pem = _load_signing_key_pem(cfg.auth_key_path)
+    headers = {"alg": "ES256", "kid": cfg.key_id}
+    payload = {"iss": cfg.team_id, "iat": int(now_epoch)}
+    token = pyjwt.encode(payload, pem, algorithm="ES256", headers=headers)
+    if isinstance(token, bytes):
+        token = token.decode("ascii")
+    return token
+
+
+def _get_apns_jwt(cfg: _ApnsConfig) -> str:
+    now = time.time()
+    with _jwt_lock:
+        cached = _jwt_cache.get(cfg.key_id)
+        if cached and cached[1] - now > 60:
+            return cached[0]
+        token = _build_apns_jwt(cfg, now)
+        _jwt_cache[cfg.key_id] = (token, now + _JWT_TTL_SECONDS)
+        return token
+
+
+# ----------------------------- 发送 -----------------------------
+
+# 全局 httpx HTTP/2 client（懒初始化）：避免每次推送都重新 TLS 握手
+_client_lock = threading.Lock()
+_async_client: Optional[httpx.AsyncClient] = None
+
+
+def _get_async_client() -> httpx.AsyncClient:
+    global _async_client
+    if _async_client is None:
+        with _client_lock:
+            if _async_client is None:
+                _async_client = httpx.AsyncClient(
+                    http2=True,
+                    timeout=httpx.Timeout(connect=5.0, read=10.0, write=5.0, pool=5.0),
+                )
+    return _async_client
+
+
+async def send_apns(
+    *,
+    device_token: str,
+    env: str,
+    title: str,
+    body: str,
+    payload_extra: Optional[Dict[str, Any]] = None,
+    sound: Optional[str] = "default",
+    badge: Optional[int] = None,
+    push_type: str = "alert",  # alert | background | voip ...
+    priority: int = 10,        # 10 立即送达；5 节能
+) -> Dict[str, Any]:
+    """单条 APNs 推送。返回 {ok, status, apns_id, reason}。
+
+    apple 返回 410 表示设备 token 失效（Unregistered），调用方建议清理。
+    """
+    if env not in _APNS_HOSTS:
+        return {"ok": False, "status": 0, "apns_id": None, "reason": f"InvalidEnv:{env}"}
+
+    cfg = _get_config()
+    host = _APNS_HOSTS[env]
+    url = f"https://{host}/3/device/{device_token}"
+
+    aps: Dict[str, Any] = {"alert": {"title": title, "body": body}}
+    if sound:
+        aps["sound"] = sound
+    if badge is not None:
+        aps["badge"] = badge
+    payload: Dict[str, Any] = {"aps": aps}
+    if payload_extra:
+        payload.update(payload_extra)
+
+    headers = {
+        "authorization": f"bearer {_get_apns_jwt(cfg)}",
+        "apns-topic": cfg.bundle_id,
+        "apns-push-type": push_type,
+        "apns-priority": str(priority),
+    }
+    body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+    try:
+        client = _get_async_client()
+        resp = await client.post(url, content=body_bytes, headers=headers)
+    except Exception as e:
+        return {"ok": False, "status": 0, "apns_id": None, "reason": f"NetworkError:{e}"}
+
+    apns_id = resp.headers.get("apns-id")
+    if resp.status_code == 200:
+        return {"ok": True, "status": 200, "apns_id": apns_id, "reason": None}
+
+    reason = None
+    try:
+        reason = (resp.json() or {}).get("reason")
+    except Exception:
+        reason = (resp.text or "").strip()[:200] or None
+    return {
+        "ok": False,
+        "status": resp.status_code,
+        "apns_id": apns_id,
+        "reason": reason,
+    }
+
+
+# ----------------------------- Redis token 存取 -----------------------------
+
+def _redis(app) -> Any:
+    """从 FastAPI app.state 取 redis_user；尚未初始化时抛 503。"""
+    r = getattr(app.state, "redis_user", None)
+    if r is None:
+        raise HTTPException(status_code=503, detail="redis_user not ready")
+    return r
+
+
+def _decode_meta(value: Any) -> Dict[str, Any]:
+    if value is None:
+        return {}
+    try:
+        if isinstance(value, bytes):
+            value = value.decode("utf-8")
+        return json.loads(value) if value else {}
+    except Exception:
+        return {}
+
+
+def _list_user_tokens(r, user_id: str) -> List[Tuple[str, Dict[str, Any]]]:
+    """返回 [(token, meta), ...]，按 ts 降序。"""
+    raw = r.hgetall(_redis_hash_key(user_id)) or {}
+    items: List[Tuple[str, Dict[str, Any]]] = []
+    for k, v in raw.items():
+        token_hex = k.decode("utf-8") if isinstance(k, bytes) else str(k)
+        items.append((token_hex, _decode_meta(v)))
+    items.sort(key=lambda kv: kv[1].get("ts", 0), reverse=True)
+    return items
+
+
+def _save_user_token(
+    r,
+    user_id: str,
+    *,
+    device_token: str,
+    env: str,
+    device_name: Optional[str],
+    ua: Optional[str],
+) -> Dict[str, Any]:
+    meta: Dict[str, Any] = {
+        "env": env,
+        "ts": int(time.time() * 1000),
+    }
+    if device_name:
+        meta["device_name"] = device_name
+    if ua:
+        meta["ua"] = ua
+    r.hset(_redis_hash_key(user_id), device_token, json.dumps(meta, ensure_ascii=False))
+    return meta
+
+
+def _delete_user_token(r, user_id: str, device_token: str) -> int:
+    return int(r.hdel(_redis_hash_key(user_id), device_token) or 0)
+
+
+# ----------------------------- 路由注册 -----------------------------
+
+def register_push_apns_routes(
+    app,
+    get_current_user_id: Callable[..., Awaitable[str]],
+) -> None:
+    """注册 /api/push/apns/* 路由；在 server.py 中调用一次。"""
+
+    @app.post("/api/push/apns/register")
+    async def api_apns_register(
+        body: dict = Body(...),
+        user_id: str = Depends(get_current_user_id),
+    ):
+        device_token = (body.get("device_token") or "").strip()
+        env = (body.get("env") or "").strip().lower()
+        device_name = body.get("device_name") or None
+        ua = body.get("ua") or None
+
+        if not device_token or len(device_token) < 32:
+            raise HTTPException(status_code=400, detail="invalid device_token")
+        if env not in ("sandbox", "production"):
+            raise HTTPException(status_code=400, detail="env must be 'sandbox' or 'production'")
+
+        r = _redis(app)
+        meta = _save_user_token(
+            r, user_id,
+            device_token=device_token, env=env,
+            device_name=device_name, ua=ua,
+        )
+        logger.info("[apns] registered user=%s env=%s token=%s...", user_id, env, device_token[:8])
+        return {"ok": True, "meta": meta}
+
+    @app.get("/api/push/apns/tokens")
+    async def api_apns_tokens(user_id: str = Depends(get_current_user_id)):
+        r = _redis(app)
+        items = _list_user_tokens(r, user_id)
+        return {
+            "tokens": [
+                {
+                    "token": t,
+                    "token_short": (t[:8] + "…" + t[-6:]) if len(t) > 16 else t,
+                    **m,
+                }
+                for t, m in items
+            ]
+        }
+
+    @app.delete("/api/push/apns/tokens/{token}")
+    async def api_apns_delete_token(
+        token: str,
+        user_id: str = Depends(get_current_user_id),
+    ):
+        r = _redis(app)
+        n = _delete_user_token(r, user_id, token)
+        return {"ok": True, "removed": n}
+
+    @app.post("/api/push/apns/debug")
+    async def api_apns_debug(
+        body: Optional[dict] = Body(default=None),
+        user_id: str = Depends(get_current_user_id),
+    ):
+        body = body or {}
+        title = (body.get("title") or "Flops").strip() or "Flops"
+        text = (body.get("body") or "调试推送 · 后台/锁屏应可见").strip()
+
+        r = _redis(app)
+        items = _list_user_tokens(r, user_id)
+        if not items:
+            return JSONResponse(
+                status_code=200,
+                content={
+                    "ok": False,
+                    "reason": "NoTokenRegistered",
+                    "results": [],
+                },
+            )
+
+        results: List[Dict[str, Any]] = []
+        for token_hex, meta in items:
+            env = (meta.get("env") or "").strip().lower()
+            if env not in ("sandbox", "production"):
+                results.append({
+                    "token_short": (token_hex[:8] + "…" + token_hex[-6:]),
+                    "env": env or None,
+                    "ok": False, "status": 0, "apns_id": None,
+                    "reason": "InvalidStoredEnv",
+                })
+                continue
+            r_send = await send_apns(
+                device_token=token_hex,
+                env=env,
+                title=title,
+                body=text,
+            )
+            # 410 Unregistered → 自动清理失效 token，调用方下次登记可以发新 token
+            if r_send.get("status") == 410 or (r_send.get("reason") or "").lower() == "unregistered":
+                _delete_user_token(r, user_id, token_hex)
+                r_send["auto_removed"] = True
+            results.append({
+                "token_short": (token_hex[:8] + "…" + token_hex[-6:]),
+                "env": env,
+                **r_send,
+            })
+
+        any_ok = any(x.get("ok") for x in results)
+        return {"ok": any_ok, "count": len(results), "results": results}
