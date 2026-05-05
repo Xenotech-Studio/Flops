@@ -4502,6 +4502,11 @@ from release_catalog import register_release_catalog_routes
 
 register_release_catalog_routes(app)
 
+# APNs 推送（iOS）：登记 device token + 调试下发
+from flops_push_apns import register_push_apns_routes
+
+register_push_apns_routes(app, get_current_user_id)
+
 
 @app.get("/api/executor/compatibility")
 async def api_executor_compatibility():
