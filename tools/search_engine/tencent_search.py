@@ -39,7 +39,7 @@ def tencent_web_search(
     调用腾讯云联网搜索 API（SearchPro），多查询依次请求。
     每条 query 按 API 返回的 score 取前 results_per_query 条，合并后按 URL 去重返回。默认每条 10 条。
     返回与 multi_web_search_handler 一致：{"success": True, "results": [{"title", "url", "desc"}, ...]} 或 {"success": False, "error": "..."}。
-    密钥来源（按优先级）：传入参数 → config.TENCENT_SECRET_ID/SECRET_KEY → user_system.cos_upload.get_tencent_credentials()（与 COS 共用）。
+    密钥来源（按优先级）：传入参数 → config.TENCENT_SECRET_ID/SECRET_KEY → flow_upload.get_tencent_credentials()（与 COS 共用）。
     """
     secret_id = (secret_id or "").strip()
     secret_key = (secret_key or "").strip()
@@ -52,12 +52,12 @@ def tencent_web_search(
             pass
     if not secret_id or not secret_key:
         try:
-            from user_system.cos_upload import get_tencent_credentials
+            from flow_upload import get_tencent_credentials
             secret_id, secret_key = get_tencent_credentials()
         except Exception:
             pass
     if not (secret_id and secret_key):
-        return {"success": False, "error": "未配置腾讯云 API 密钥（在 config.py 中配置 TENCENT_SECRET_ID / TENCENT_SECRET_KEY，或与 COS 共用 user_system）"}
+        return {"success": False, "error": "未配置腾讯云 API 密钥（在 config.py 中配置 TENCENT_SECRET_ID / TENCENT_SECRET_KEY，或环境变量同名）"}
 
     q_list = [str(q).strip() for q in (queries or []) if str(q).strip()]
     if not q_list:

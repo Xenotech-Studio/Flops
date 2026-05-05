@@ -33,13 +33,19 @@ from pathlib import Path
 from user_system import (
     register_user_apis,
     init_user_redis,
-    file_to_url,
-    bytes_to_cos_url,
-    multipart_upload_from_chunk_queue,
     create_get_current_user_id_dependency,
     check_access_token,
     get_user_id_from_token,
 )
+# 文件上传 / COS / 流式 multipart / 进度 SSE 已抽离到独立 submodule flow_upload
+# （github.com/Xenotech-Studio/FlowUploadModule）。user_system 内仍保留 cos_upload.py
+# 作为兼容回退，但本仓库统一从 flow_upload 取上传 primitives。
+from flow_upload import (
+    file_to_url,
+    bytes_to_cos_url,
+    multipart_upload_from_chunk_queue,
+)
+from flow_upload.http import register_upload_routes
 try:
     # config.py 被 gitignore，真实管理员列表应只放这里
     from config import ADMIN_USER_IDS as _ADMIN_USER_IDS  # type: ignore
@@ -3798,8 +3804,10 @@ try:
 except Exception:
     _FILE_TO_URL_MAX_CONCURRENT = 8
 
-_file_to_url_upload_semaphore = asyncio.Semaphore(_FILE_TO_URL_MAX_CONCURRENT)
 
+# COS key 命名策略（聊天附件业务专用）；与 multipart 流式解析、Redis 进度等基础设施
+# 解耦——后者已抽到 flow_upload.http，本仓库只通过策略闭包注入「Flops 聊天附件
+# 应该落在 COS 哪个 key」。
 
 def _f2u_sanitize_cos_path_segment(s: str, max_len: int = 64) -> str:
     """COS 路径单段：仅安全字符，避免 .. 与斜杠注入。"""
@@ -3863,351 +3871,18 @@ def _f2u_compute_chat_object_key(
     return folder, f"{pid_tail}_{minute}_{safe}"
 
 
-async def _read_upload_file_bounded(file: UploadFile, max_bytes: int) -> bytes:
-    chunks: List[bytes] = []
-    total = 0
-    while True:
-        chunk = await file.read(1024 * 1024)
-        if not chunk:
-            break
-        if total + len(chunk) > max_bytes:
-            raise HTTPException(
-                status_code=413,
-                detail=f"File too large (max {max_bytes} bytes)",
-            )
-        total += len(chunk)
-        chunks.append(chunk)
-    return b"".join(chunks)
+# 流式 multipart 解析、F2UStreamCtx 数据类、_ObjectKeyStrategy 类型别名
+# 以及 _file_to_url_from_multipart_stream / _f2u_progress_* 状态机
+# 已搬到 flow_upload.http；本仓库通过 register_upload_routes 注入聊天侧的
+# object_key_strategy（_chat_object_key_strategy，定义在 register_upload_routes
+# 调用处附近）使用。
 
+def _flow_upload_resolve_bearer_user_id_strict(request) -> str:
+    """auth_resolver 的强制态：无 / 无效 token 抛 HTTPException。
 
-class F2UStreamCtx(NamedTuple):
-    """传给 object_key_strategy 的只读视图，专门隔离「策略」与「流式 multipart 解析」之间的耦合。
-
-    策略只读这些字段决定「这个上传应该落到 COS 桶里的哪个 key」，
-    不关心 multipart 怎么收、怎么入队、Redis 怎么报进度。
+    实现等价于原 server.py 中的 _f2u_resolve_bearer_user_id；本地 redis_client_user
+    是模块级单例，没有时回退到 request.app.state.redis_user。
     """
-
-    client_folder: str         # multipart "folder" 字段（用户在 API 调用里传的子目录提示）
-    conversation_id: str       # multipart "conversation_id" 字段
-    safe_name: str             # 文件 part 的 filename basename（已防注入）
-    started_ms: int            # 此次上传请求开始的 ms 时间戳
-    progress_id: Optional[str] # progress_id（如果客户端开了进度通道）
-
-
-_ObjectKeyStrategy = Callable[["F2UStreamCtx"], Tuple[str, str]]
-
-
-async def _file_to_url_from_multipart_stream(
-    request: Request,
-    *,
-    pid: Optional[str],
-    r_user: Optional[Any],
-    object_key_strategy: _ObjectKeyStrategy,
-) -> Tuple[str, int]:
-    """
-    直接流式读 request.body，不经过 FastAPI UploadFile（Starlette 会先整段解析 multipart 落盘再进路由，
-    导致「服务器接收」与真实入网不同步、COS 看起来要等收满才开始）。
-
-    约定：form 域顺序 folder（可选）→ conversation_id（可选）→ file（必填），须先于 file 发送，
-    以便流式起 COS 前已拿到目录与会话信息；仅 file 的客户端可省略前两域。
-
-    object_key_strategy: 接 F2UStreamCtx 返回 (folder_prefix, object_name)；
-      - 流式分支（pid）：在 ensure_cos_thread 启动 COS 线程时调用，此时 safe_name/folder/conversation_id 已可用
-      - 一次性分支（无 pid）：在 multipart 解析完后调用一次。
-    返回 (url, 收到的文件字节数)。
-    """
-    try:
-        from python_multipart.multipart import MultipartParser, parse_options_header
-    except ImportError:  # pragma: no cover
-        from multipart.multipart import MultipartParser, parse_options_header  # type: ignore[no-redef]
-
-    loop = asyncio.get_running_loop()
-    ctype_hdr = request.headers.get("content-type") or ""
-    main, opts = parse_options_header(ctype_hdr)
-    mty = main.split(b";")[0].strip().lower() if main else b""
-    if mty != b"multipart/form-data":
-        raise HTTPException(status_code=400, detail="Expected multipart/form-data")
-    boundary = opts.get(b"boundary")
-    if not boundary:
-        raise HTTPException(status_code=400, detail="Missing multipart boundary")
-
-    ctx: Dict[str, Any] = {
-        "started_ms": int(time.time() * 1000),
-        "folder_buf": bytearray(),
-        "folder_str": "",
-        "conversation_id_buf": bytearray(),
-        "conversation_id_str": "",
-        "safe_name": "file.bin",
-        "ctype": None,
-        "current_is_file": False,
-        "current_field": "",
-        "part_headers": [],
-        "hfield": b"",
-        "hvalue": b"",
-        "file_seen": False,
-    }
-    file_buf = bytearray() if not pid else None
-    q: Optional[queue.Queue] = queue.Queue(maxsize=256) if pid else None
-    pending: Optional[deque] = deque() if pid else None
-    rx = {"n": 0}
-    cos_holder: Dict[str, Any] = {"t": None, "errs": [], "out": {}}
-    pid_s = str(pid) if pid else ""
-
-    def on_cos_immediate(n: int) -> None:
-        if not r_user or not pid_s:
-            return
-        try:
-            _f2u_progress_cos_uploaded_bytes(r_user, pid_s, int(n))
-        except Exception:
-            logger.exception("file_to_url: cos progress redis update failed")
-
-    def _build_ctx_view() -> F2UStreamCtx:
-        return F2UStreamCtx(
-            client_folder=str(ctx.get("folder_str") or ""),
-            conversation_id=str(ctx.get("conversation_id_str") or ""),
-            safe_name=str(ctx.get("safe_name") or "file.bin"),
-            started_ms=int(ctx.get("started_ms") or 0),
-            progress_id=str(pid) if pid else None,
-        )
-
-    def ensure_cos_thread() -> None:
-        if not pid or q is None or cos_holder["t"] is not None:
-            return
-
-        folder_prefix, object_name = object_key_strategy(_build_ctx_view())
-
-        def _run() -> None:
-            try:
-                cos_holder["out"]["url"] = multipart_upload_from_chunk_queue(
-                    q,
-                    folder_name=folder_prefix,
-                    object_name=object_name,
-                    content_type=(str(ctx["ctype"]).strip() if ctx["ctype"] else None) or None,
-                    on_cos_bytes=on_cos_immediate if r_user else None,
-                )
-            except Exception as e:
-                cos_holder["errs"].append(e)
-
-        t = threading.Thread(target=_run, daemon=True, name="f2u-cos-chunk-consumer")
-        t.start()
-        cos_holder["t"] = t
-
-    def on_part_begin() -> None:
-        ctx["part_headers"] = []
-        ctx["hfield"] = b""
-        ctx["hvalue"] = b""
-        ctx["current_is_file"] = False
-        ctx["current_field"] = ""
-
-    def on_header_field(data: bytes, start: int, end: int) -> None:
-        ctx["hfield"] += data[start:end]
-
-    def on_header_value(data: bytes, start: int, end: int) -> None:
-        ctx["hvalue"] += data[start:end]
-
-    def on_header_end() -> None:
-        name = ctx["hfield"].lower().strip()
-        ctx["part_headers"].append((name, ctx["hvalue"]))
-        ctx["hfield"] = b""
-        ctx["hvalue"] = b""
-
-    def on_headers_finished() -> None:
-        disp_b = b""
-        pct: Optional[str] = None
-        for k, v in ctx["part_headers"]:
-            if k == b"content-disposition":
-                disp_b = v
-            elif k == b"content-type":
-                pct = v.decode("latin-1", errors="replace").strip() or None
-        if not disp_b:
-            return
-        _, cdopts = parse_options_header(disp_b.decode("latin-1", errors="replace"))
-        field_name = cdopts.get(b"name", b"").decode("latin-1", errors="replace")
-        if b"filename" in cdopts:
-            ctx["current_is_file"] = True
-            ctx["file_seen"] = True
-            raw_fn = cdopts.get(b"filename", b"file.bin").decode("latin-1", errors="replace").strip()
-            ctx["safe_name"] = (raw_fn.rsplit("\\", 1)[-1].rsplit("/", 1)[-1] or "file.bin")[:512]
-            ctx["ctype"] = pct or "application/octet-stream"
-        else:
-            ctx["current_is_file"] = False
-            ctx["current_field"] = field_name
-
-    def on_part_data(data: bytes, start: int, end: int) -> None:
-        chunk = bytes(data[start:end])
-        if not chunk:
-            return
-        if ctx["current_is_file"]:
-            if pid:
-                ensure_cos_thread()
-                assert pending is not None
-                pending.append(chunk)
-            else:
-                assert file_buf is not None
-                if len(file_buf) + len(chunk) > _FILE_TO_URL_MAX_BYTES:
-                    raise ValueError("too_large")
-                file_buf.extend(chunk)
-        elif ctx["current_field"] == "folder":
-            if len(ctx["folder_buf"]) + len(chunk) > 65536:
-                raise ValueError("folder_too_large")
-            ctx["folder_buf"].extend(chunk)
-        elif ctx["current_field"] == "conversation_id":
-            if len(ctx["conversation_id_buf"]) + len(chunk) > 2048:
-                raise ValueError("conversation_id_too_large")
-            ctx["conversation_id_buf"].extend(chunk)
-
-    def on_part_end() -> None:
-        if not ctx["current_is_file"] and ctx["current_field"] == "folder":
-            ctx["folder_str"] = ctx["folder_buf"].decode("utf-8", errors="replace").strip()
-            ctx["folder_buf"].clear()
-        elif not ctx["current_is_file"] and ctx["current_field"] == "conversation_id":
-            ctx["conversation_id_str"] = ctx["conversation_id_buf"].decode("utf-8", errors="replace").strip()
-            ctx["conversation_id_buf"].clear()
-
-    callbacks = {
-        "on_part_begin": on_part_begin,
-        "on_part_data": on_part_data,
-        "on_part_end": on_part_end,
-        "on_header_field": on_header_field,
-        "on_header_value": on_header_value,
-        "on_header_end": on_header_end,
-        "on_headers_finished": on_headers_finished,
-        "on_end": lambda: None,
-    }
-    parser = MultipartParser(boundary, callbacks, max_size=float("inf"))
-
-    async def _drain_pending() -> None:
-        if not pid or pending is None or q is None:
-            return
-        while pending:
-            b = pending.popleft()
-            lb = len(b)
-            if rx["n"] + lb > _FILE_TO_URL_MAX_BYTES:
-                await loop.run_in_executor(None, q.put, ("err", "too_large"))
-                raise ValueError("too_large")
-            rx["n"] += lb
-            if r_user and pid_s:
-                _f2u_progress_server_receive_bytes(r_user, pid_s, rx["n"], None)
-            await loop.run_in_executor(None, lambda bb=b: q.put(("data", bb)))
-
-    # 若上游一次把整段 body 交给 ASGI（常见：Nginx proxy_request_buffering），单次 parser.write
-    # 会在同步路径里跑完所有 on_part_data，pending 堆满后才 await drain，COS 线程长时间 q.get 不到数据。
-    # 将入网块再切片，每片 write 后 drain，保证边解析边入队、Redis/SSE 与 COS 能并行推进。
-    _f2u_net_slice = 256 * 1024
-    try:
-        async for net_chunk in request.stream():
-            if net_chunk:
-                if len(net_chunk) <= _f2u_net_slice:
-                    parser.write(net_chunk)
-                    if pid:
-                        await _drain_pending()
-                else:
-                    for i in range(0, len(net_chunk), _f2u_net_slice):
-                        parser.write(net_chunk[i : i + _f2u_net_slice])
-                        if pid:
-                            await _drain_pending()
-            elif pid:
-                await _drain_pending()
-        parser.finalize()
-        if pid:
-            await _drain_pending()
-    except ValueError:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=f"multipart parse error: {e}") from e
-
-    if not ctx["file_seen"]:
-        raise HTTPException(status_code=400, detail="Missing file field in multipart body")
-
-    if not pid:
-        assert file_buf is not None
-        body = bytes(file_buf)
-        folder_prefix, object_name = object_key_strategy(_build_ctx_view())
-        url = await asyncio.to_thread(
-            bytes_to_cos_url,
-            body,
-            folder_name=folder_prefix,
-            object_name=object_name,
-            content_type=(str(ctx["ctype"]).strip() if ctx["ctype"] else None) or None,
-        )
-        return url, len(body)
-
-    assert q is not None
-    await loop.run_in_executor(None, q.put, ("end", None))
-    if r_user and pid_s:
-        _f2u_progress_server_receive_done(r_user, pid_s, rx["n"])
-    t = cos_holder["t"]
-    if t is None:
-        raise RuntimeError("internal: COS consumer not started for file part")
-    await asyncio.to_thread(t.join, 86400.0)
-    if cos_holder["errs"]:
-        raise cos_holder["errs"][0]
-    url = str(cos_holder["out"].get("url") or "").strip()
-    if not url:
-        raise RuntimeError("file_to_url: COS consumer returned empty url")
-    return url, int(rx["n"])
-
-
-# ---- /api/file_to_url COS 上传进度（Redis + SSE，供执行端订阅后经 WS 回传聊天工具卡）----
-_F2U_PROG_TTL_SEC = 7200
-_F2U_PROG_STATE_PREFIX = "flops:f2u_prog:"
-_F2U_PROG_OWNER_PREFIX = "flops:f2u_prog_owner:"
-# 同一 progress_id 上 server_receive 与 cos_upload 交替更新整份 JSON，无锁时 SR 可能用旧 cos 覆盖 COS 刚写入的值，表现为 cos 条长期为 0、结束时一次拉满。
-_f2u_prog_state_locks: Dict[str, threading.Lock] = {}
-
-
-def _f2u_prog_state_lock(pid: str) -> threading.Lock:
-    lk = _f2u_prog_state_locks.get(pid)
-    if lk is None:
-        lk = threading.Lock()
-        _f2u_prog_state_locks[pid] = lk
-    return lk
-
-
-def _f2u_prog_state_lock_release(pid: str) -> None:
-    _f2u_prog_state_locks.pop(pid, None)
-
-
-def _f2u_normalize_progress_id(raw: Optional[str]) -> Optional[str]:
-    if raw is None or not str(raw).strip():
-        return None
-    s = str(raw).strip()
-    try:
-        uuid.UUID(s)
-    except (ValueError, TypeError, AttributeError):
-        raise HTTPException(status_code=400, detail="Invalid progress_id")
-    return s
-
-
-def _f2u_prog_state_key(pid: str) -> str:
-    return f"{_F2U_PROG_STATE_PREFIX}{pid}"
-
-
-def _f2u_prog_owner_key(pid: str) -> str:
-    return f"{_F2U_PROG_OWNER_PREFIX}{pid}"
-
-
-def _f2u_progress_get_json(r: Any, pid: str) -> Optional[Dict[str, Any]]:
-    if not r:
-        return None
-    raw_b = r.get(_f2u_prog_state_key(pid))
-    if not raw_b:
-        return None
-    try:
-        s = raw_b.decode("utf-8") if isinstance(raw_b, bytes) else str(raw_b)
-        out = json.loads(s)
-        return out if isinstance(out, dict) else None
-    except Exception:
-        return None
-
-
-def _f2u_progress_set_json(r: Any, pid: str, obj: Dict[str, Any]) -> None:
-    if not r:
-        return
-    r.setex(_f2u_prog_state_key(pid), _F2U_PROG_TTL_SEC, json.dumps(obj, ensure_ascii=False))
-
-
-def _f2u_resolve_bearer_user_id(request: Request) -> str:
     auth = request.headers.get("authorization") or request.headers.get("Authorization")
     if not auth or not str(auth).startswith("Bearer "):
         raise HTTPException(status_code=401, detail="Authorization header required")
@@ -4221,261 +3896,52 @@ def _f2u_resolve_bearer_user_id(request: Request) -> str:
     return str(uid)
 
 
-def _f2u_try_bearer_user_id(request: Request) -> Optional[str]:
-    """与 _f2u_resolve_bearer_user_id 相同校验，但不抛错；无/无效 token 返回 None。"""
+def _flow_upload_resolve_bearer_user_id_optional(request) -> Optional[str]:
+    """auth_resolver 的软态：无 token / 任何异常都返回 None。
+
+    仅在「无 progress_id」的兼容上传分支由 flow_upload.http 调用，决定是否能拿到
+    user_id 给业务策略（CHAT_FILES/<user>/...）；不影响主鉴权。
+    """
     try:
-        auth = request.headers.get("authorization") or request.headers.get("Authorization")
-        if not auth or not str(auth).startswith("Bearer "):
-            return None
-        token = str(auth)[7:].strip()
-        r_user = redis_client_user if redis_client_user else getattr(request.app.state, "redis_user", None)
-        if not r_user:
-            return None
-        uid = get_user_id_from_token(token, r_user)
-        return str(uid) if uid else None
+        return _flow_upload_resolve_bearer_user_id_strict(request)
     except Exception:
         return None
 
 
-def _f2u_progress_begin_post(
-    request: Request,
-    pid: str,
-    user_id: str,
-    *,
-    expected_file_bytes: Optional[int] = None,
-) -> Any:
-    r_user = redis_client_user if redis_client_user else getattr(request.app.state, "redis_user", None)
-    if not r_user:
-        raise HTTPException(status_code=503, detail="Redis unavailable")
-    with _f2u_prog_state_lock(pid):
-        okey = _f2u_prog_owner_key(pid)
-        existing = r_user.get(okey)
-        if existing:
-            prev = existing.decode("utf-8") if isinstance(existing, bytes) else str(existing)
-            if prev != str(user_id):
-                raise HTTPException(status_code=403, detail="progress_id not owned by current user")
-        else:
-            r_user.setex(okey, _F2U_PROG_TTL_SEC, str(user_id))
-        tot = int(expected_file_bytes) if expected_file_bytes is not None else None
-        _f2u_progress_set_json(
-            r_user,
-            pid,
-            {
-                "server_receive": {"bytes_done": 0, "bytes_total": tot, "done": False},
-                "cos_upload": {"bytes_done": 0, "bytes_total": tot, "done": False},
-                "done": False,
-                "error": None,
-            },
-        )
-    return r_user
+def _chat_object_key_strategy(view) -> Tuple[str, str]:
+    """聊天附件 COS key 策略（业务私货，不属于 flow_upload）。
 
-
-def _f2u_progress_server_receive_bytes(r_user: Any, pid: str, done: int, total: Optional[int]) -> None:
-    with _f2u_prog_state_lock(pid):
-        cur = _f2u_progress_get_json(r_user, pid) or {}
-        prev_sr = cur.get("server_receive")
-        sr: Dict[str, Any] = dict(prev_sr) if isinstance(prev_sr, dict) else {}
-        sr["bytes_done"] = int(done)
-        if total is not None:
-            sr["bytes_total"] = int(total)
-        sr["done"] = False
-        cur["server_receive"] = sr
-        if not isinstance(cur.get("cos_upload"), dict):
-            cur["cos_upload"] = {"bytes_done": 0, "bytes_total": None, "done": False}
-        _f2u_progress_set_json(r_user, pid, cur)
-
-
-def _f2u_progress_server_receive_done(r_user: Any, pid: str, total: int) -> None:
-    t = int(total)
-    with _f2u_prog_state_lock(pid):
-        cur = _f2u_progress_get_json(r_user, pid) or {}
-        prev_sr = cur.get("server_receive")
-        sr: Dict[str, Any] = dict(prev_sr) if isinstance(prev_sr, dict) else {}
-        sr["bytes_done"] = t
-        sr["bytes_total"] = t
-        sr["done"] = True
-        cur["server_receive"] = sr
-        prev_cu = cur.get("cos_upload")
-        cu: Dict[str, Any] = dict(prev_cu) if isinstance(prev_cu, dict) else {}
-        cu["bytes_total"] = t
-        cur["cos_upload"] = cu
-        _f2u_progress_set_json(r_user, pid, cur)
-
-
-def _f2u_progress_cos_uploaded_bytes(r_user: Any, pid: str, done: int) -> None:
-    with _f2u_prog_state_lock(pid):
-        cur = _f2u_progress_get_json(r_user, pid) or {}
-        prev_cu = cur.get("cos_upload")
-        cu: Dict[str, Any] = dict(prev_cu) if isinstance(prev_cu, dict) else {}
-        cu["bytes_done"] = int(done)
-        cu["done"] = False
-        cur["cos_upload"] = cu
-        if "error" not in cur:
-            cur["error"] = None
-        _f2u_progress_set_json(r_user, pid, cur)
-
-
-def _f2u_progress_finish_ok_dual(r_user: Any, pid: str, total: int) -> None:
-    t = int(total)
-    with _f2u_prog_state_lock(pid):
-        _f2u_progress_set_json(
-            r_user,
-            pid,
-            {
-                "server_receive": {"bytes_done": t, "bytes_total": t, "done": True},
-                "cos_upload": {"bytes_done": t, "bytes_total": t, "done": True},
-                "done": True,
-                "error": None,
-            },
-        )
-    _f2u_prog_state_lock_release(pid)
-
-
-def _f2u_progress_finish_err(r_user: Any, pid: str, err: str) -> None:
-    with _f2u_prog_state_lock(pid):
-        cur = _f2u_progress_get_json(r_user, pid) or {}
-        for k in ("server_receive", "cos_upload"):
-            sub = cur.get(k)
-            d: Dict[str, Any] = dict(sub) if isinstance(sub, dict) else {}
-            d["done"] = True
-            cur[k] = d
-        cur["done"] = True
-        cur["error"] = str(err)[:800]
-        _f2u_progress_set_json(r_user, pid, cur)
-    _f2u_prog_state_lock_release(pid)
-
-
-@app.get("/api/file_to_url/progress")
-async def file_to_url_cos_progress(
-    request: Request,
-    progress_id: str = Query(...),
-):
-    """SSE：轮询 Redis 中的 COS 上传进度（需 Bearer）。若尚无登记，则由本 GET 惰性登记，避免先于 multipart POST 到达时长期 404。"""
-    pid = _f2u_normalize_progress_id(progress_id)
-    user_id = _f2u_resolve_bearer_user_id(request)
-    r_user = redis_client_user if redis_client_user else getattr(request.app.state, "redis_user", None)
-    if not r_user:
-        raise HTTPException(status_code=503, detail="Redis unavailable")
-    okey = _f2u_prog_owner_key(pid)
-    raw_o = r_user.get(okey)
-    if not raw_o:
-        # POST 流式解析前 owner 可能尚未写入；SSE 往往早于首字节到达。
-        _f2u_progress_begin_post(request, pid, user_id)
-        raw_o = r_user.get(okey)
-    if not raw_o:
-        raise HTTPException(status_code=503, detail="Redis unavailable")
-    owner = raw_o.decode("utf-8") if isinstance(raw_o, bytes) else str(raw_o)
-    if owner != user_id:
-        raise HTTPException(status_code=403, detail="progress_id not owned by current user")
-
-    async def _gen():
-        # 不在「整段 JSON 字符串」层去重：否则 Nginx/部分代理会攒够缓冲才下发，执行端长时间读不到帧，
-        # 表现为云存储条不更新、仅结束时一次合并。每帧带单调 _sse_tick，保证周期性 flush。
-        for tick in range(48000):
-            snap = _f2u_progress_get_json(r_user, pid)
-            if snap is None:
-                payload: Dict[str, Any] = {
-                    "server_receive": {"bytes_done": 0, "bytes_total": None, "done": False},
-                    "cos_upload": {"bytes_done": 0, "bytes_total": None, "done": False},
-                    "done": False,
-                    "error": None,
-                    "_sse_tick": tick,
-                }
-            else:
-                payload = {**snap, "_sse_tick": tick}
-            yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
-            if isinstance(snap, dict) and snap.get("done"):
-                break
-            await asyncio.sleep(0.12)
-
-    return StreamingResponse(
-        _gen(),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-store, no-transform",
-            "Connection": "keep-alive",
-            "X-Accel-Buffering": "no",
-        },
+    复用历史的 _f2u_compute_chat_object_key：CHAT_FILES/<user>/<8hex>_<YYMMDDHHmm>_<原文件名>。
+    flow_upload.http.ObjectKeyContext 用 form_fields 通用容器替代了原 F2UStreamCtx
+    的 client_folder / conversation_id 字段；这里从 form_fields 取出，调用方透明。
+    """
+    return _f2u_compute_chat_object_key(
+        upload_user_id=getattr(view, "user_id", None),
+        client_folder=str(view.form_fields.get("folder", "")),
+        progress_id=getattr(view, "progress_id", None),
+        safe_name=view.safe_name,
+        started_ms=view.started_ms,
     )
 
 
-@app.post("/api/file_to_url")
-async def upload_file(
-    request: Request,
-    progress_id: Optional[str] = Query(None),
-    expected_bytes: Optional[int] = Query(
-        None,
-        ge=1,
-        le=_FILE_TO_URL_MAX_BYTES,
-        description="可选：上传正文总字节数（与 multipart 文件域一致），用于双通道进度条显示确定比例",
-    ),
-):
-    """
-    上传文件到云存储：
-      - 使用原始 body 流式解析 multipart（不用 UploadFile），以便入网与 COS 边收边传、与 Redis/SSE 双通道一致
-      - 可选 progress_id（UUID）+ Authorization：Redis 双通道进度；GET /api/file_to_url/progress SSE 订阅
-      - 可选 expected_bytes（与 progress_id 同用）：Redis 中 bytes_total
-      - 无 progress_id：整文件读入内存后单次上传（与旧行为一致）
-      - form 域顺序：folder（可选）→ conversation_id（可选，目前不参与路径计算，保留供日志/未来用）→ file（必填）
-      - 已登录时 COS 路径为 CHAT_FILES/<user>/[folder/]<8hex>_<YYMMDDHHmm>_原文件名（东八区分钟 + progress_id 前缀）；未登录仅 folder 前缀（兼容）
-      - 返回 JSON 格式的 {"url": "上传后的文件 URL"}
-    """
-    pid = _f2u_normalize_progress_id(progress_id)
-    r_user: Optional[Any] = None
-    upload_uid: Optional[str] = None
-    if pid:
-        upload_uid = _f2u_resolve_bearer_user_id(request)
-        r_user = _f2u_progress_begin_post(request, pid, upload_uid, expected_file_bytes=expected_bytes)
-    else:
-        upload_uid = _f2u_try_bearer_user_id(request)
-
-    # 把「上传到 CHAT_FILES/<user>/[folder/]<8hex>_<YYMMDDHHmm>_<原文件名>」这条策略注入流式上传函数；
-    # 流式 multipart 处理本身不知道有 chat / user 这些概念，未来想加新入口（例如 avatars 走
-    # AVATARS/<user>/<sha8>.png）只需要换一个 strategy 闭包传进去。
-    def _chat_object_key_strategy(view: F2UStreamCtx) -> Tuple[str, str]:
-        return _f2u_compute_chat_object_key(
-            upload_user_id=upload_uid,
-            client_folder=view.client_folder,
-            progress_id=view.progress_id,
-            safe_name=view.safe_name,
-            started_ms=view.started_ms,
-        )
-
-    async with _file_to_url_upload_semaphore:
-        try:
-            result_url, rx_n = await _file_to_url_from_multipart_stream(
-                request,
-                pid=pid,
-                r_user=r_user,
-                object_key_strategy=_chat_object_key_strategy,
-            )
-            if pid and r_user:
-                _f2u_progress_finish_ok_dual(r_user, pid, rx_n)
-        except ValueError as ve:
-            msg = str(ve)
-            if r_user and pid:
-                _f2u_progress_finish_err(r_user, pid, msg)
-            if msg == "too_large":
-                raise HTTPException(
-                    status_code=413,
-                    detail=f"File too large (max {_FILE_TO_URL_MAX_BYTES} bytes)",
-                ) from ve
-            if msg == "folder_too_large":
-                raise HTTPException(status_code=400, detail="folder field too large") from ve
-            if msg == "conversation_id_too_large":
-                raise HTTPException(status_code=400, detail="conversation_id field too large") from ve
-            raise HTTPException(status_code=400, detail=msg) from ve
-        except Exception as e:
-            if r_user and pid:
-                if isinstance(e, HTTPException):
-                    det = e.detail
-                    err_s = det if isinstance(det, str) else (json.dumps(det, ensure_ascii=False) if det is not None else str(e))
-                else:
-                    err_s = str(e)
-                _f2u_progress_finish_err(r_user, pid, str(err_s)[:800])
-            raise
-    return {"url": result_url}
-
+# 注册 /api/file_to_url（POST 流式上传）+ /api/file_to_url/progress（SSE 双通道）
+# Redis 命名空间前缀保持原值，兼容旧数据；extra_form_fields 声明 conversation_id
+# 让 flow_upload 解析并塞进 form_fields，由策略闭包按需读取。
+# redis_for_progress 用 lambda 而非直接传实例：redis_client_user 在 @app.on_event("startup")
+# 才被赋值，模块加载时是 None；ProgressStore 支持接 callable 在每次请求时迟绑定。
+register_upload_routes(
+    app,
+    redis_for_progress=lambda: redis_client_user,
+    auth_resolver=_flow_upload_resolve_bearer_user_id_strict,
+    auth_resolver_optional=_flow_upload_resolve_bearer_user_id_optional,
+    object_key_strategy=_chat_object_key_strategy,
+    max_bytes=_FILE_TO_URL_MAX_BYTES,
+    max_concurrent=_FILE_TO_URL_MAX_CONCURRENT,
+    route_prefix="/api/file_to_url",
+    redis_state_prefix="flops:f2u_prog:",
+    redis_owner_prefix="flops:f2u_prog_owner:",
+    extra_form_fields=["conversation_id"],
+)
 
 # 用户系统 API 已由 user_system 模块提供
 # 创建 get_current_user_id 依赖注入
@@ -15728,7 +15194,8 @@ async def place_conversation_in_project_and_folder(
 
 # 注册用户系统 API（Redis 初始化已由上文 init_user_redis 完成）。
 # 必须在本文件所有 @app 路由之后注册，否则 /api/user/{user_id} 会吞掉 /api/user/usage-summary 等路径。
-register_user_apis(app, register_redis_init=False)
+# 注入 file_to_url（来自 flow_upload）让头像上传不再走 user_system 内置 cos_upload 兼容回退。
+register_user_apis(app, register_redis_init=False, file_to_url=file_to_url)
 
 
 def _apply_uvicorn_default_graceful_shutdown() -> None:
