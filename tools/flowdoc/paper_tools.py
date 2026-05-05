@@ -15,7 +15,7 @@ import httpx
 
 from tools.flowdoc.client import create_tree_item, get_item, update_tree_item
 from tools.utils import truncate_tool_output
-from user_system.cos_upload import bytes_to_cos_url
+from flow_upload import bytes_to_cos_url
 
 logger = logging.getLogger(__name__)
 
