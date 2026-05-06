@@ -3947,6 +3947,10 @@ register_upload_routes(
 # 创建 get_current_user_id 依赖注入
 get_current_user_id = create_get_current_user_id_dependency(app)
 
+from tools.flowdrive.proxy_routes import register_flowdrive_proxy_routes
+
+register_flowdrive_proxy_routes(app, get_current_user_id)
+
 # 桌面端自动更新：路由与逻辑在 desktop_update 模块
 from desktop_update import register_desktop_update_routes
 register_desktop_update_routes(app, get_current_user_id, file_to_url)
