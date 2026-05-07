@@ -69,12 +69,12 @@ try:
 except Exception:
     _CONFIG_CLAWHUB_TOKEN = None
 
-import skills.clawhub.client
-import skills.registry
-import skills.user_global
-import skills.native
-import skills.purity_eval
-import skills.flopshub
+import skill_system.clawhub.client
+import skill_system.registry
+import skill_system.user_global
+import skill_system.native
+import skill_system.purity_eval
+import skill_system.flopshub
 
 ADMIN_USER_IDS = tuple(_ADMIN_USER_IDS)
 
@@ -162,17 +162,17 @@ from llm.auxiliary_model import (
     get_litellm_model_and_kwargs as _get_litellm_model_and_kwargs,
     get_provider_from_model as _get_provider_from_model,
 )
-from resource_node.api import (
+from resource_node_system.api import (
     ROUTE_RESOURCE_NODE_ID_HEADER,
     RESOURCE_NODE_LLM_ACCESS_LOGGER,
     router as resource_node_api_router,
     _normalize_ollama_chat_body,
     _sanitize_body_for_ollama_proxy,
 )
-from resource_node.manager import iter_chat_completion_sse_via_resource_node, resource_node_hub
+from resource_node_system.manager import iter_chat_completion_sse_via_resource_node, resource_node_hub
 from llm.dashscope_cache import maybe_apply_dashscope_context_cache as _maybe_apply_dashscope_context_cache
 from llm.reasoning_wire import extract_canonical_reasoning_text, wire_assistant_messages_for_model
-from usage.metering import (
+from usage_system.metering import (
     ConversationUsageTracker,
     context_cache_effect_label,
     extract_context_cache_stats_from_usage,
@@ -182,7 +182,7 @@ from usage.metering import (
     set_conversation_usage_tracker,
     stream_extra_kwargs_for_usage,
 )
-from usage.aggregation import accumulate_user_usage_for_request, fetch_user_usage_summary
+from usage_system.aggregation import accumulate_user_usage_for_request, fetch_user_usage_summary
 from llm.conversation_compress import (
     await_context_compaction_if_past_hard_limit,
     build_context_projection_l1_for_api,
@@ -269,7 +269,7 @@ from llm.prompts import (
     build_runtime_context_dict,
     normalize_client_context_payload,
 )
-from agentf.storage import (
+from agentf_system.storage import (
     get_agentf_text,
     set_agentf_text,
     get_soul_text_for_agent,
@@ -285,7 +285,7 @@ from agentf.storage import (
     resolve_conversation_bound_agent_id,
     get_agent_memory_system_section_text,
 )
-from agentf.field_templates import build_agent_field_templates_payload
+from agentf_system.field_templates import build_agent_field_templates_payload
 from llm.memory_steward import (
     append_memstew_log,
     resolve_memory_steward_requested_phases_sync,
@@ -1364,7 +1364,7 @@ async def _skills_registry_dispatch(function_name: str, arguments: Any) -> Dict[
     site_raw = str(args.get("clawhub_site") or "").strip()
     site = site_raw or None
     if function_name == "search_skills_on_registry":
-        return await skills.registry.registry_search_skills(
+        return await skill_system.registry.registry_search_skills(
             registry=reg,
             query=str(args.get("query") or args.get("q") or ""),
             limit=_skill_registry_tool_limit(args.get("limit"), 25, 200),
@@ -1374,7 +1374,7 @@ async def _skills_registry_dispatch(function_name: str, arguments: Any) -> Dict[
             redis_client=redis_client_user,
         )
     if function_name == "list_hot_skills_on_registry":
-        return await skills.registry.registry_list_skill_hotspots(
+        return await skill_system.registry.registry_list_skill_hotspots(
             registry=reg,
             sort=str(args.get("sort") or "trending"),
             limit=_skill_registry_tool_limit(args.get("limit"), 25, 200),
@@ -1384,7 +1384,7 @@ async def _skills_registry_dispatch(function_name: str, arguments: Any) -> Dict[
             redis_client=redis_client_user,
         )
     if function_name == "get_skill_detail_from_registry":
-        return await skills.registry.registry_get_skill_detail(
+        return await skill_system.registry.registry_get_skill_detail(
             registry=reg,
             skill_slug=str(_coalesce_skill_slug_argument(args) or ""),
             include_versions=bool(args.get("include_versions")),
@@ -1990,7 +1990,7 @@ async def execute_tool(
             if not skill_body_tr:
                 return {"success": False, "error": "SKILL.md on executor is empty or unreadable"}
             # 2. 检查是否与 native skill 同名（云端禁止覆盖 native）
-            if skills.native.is_native_slug(slug_tr):
+            if skill_system.native.is_native_slug(slug_tr):
                 return {
                     "success": False,
                     "error": f"Cannot install global skill with native skill name '{slug_tr}'. Native skills are reserved by the platform.",
@@ -2003,7 +2003,7 @@ async def execute_tool(
                     stream_sink({"set": {"status_text": f"正在评估技能「{slug_tr}」是否为纯提示词技能..."}})
                 except Exception:
                     pass
-            purity = await skills.purity_eval.evaluate_skill_purity(skill_body_tr)
+            purity = await skill_system.purity_eval.evaluate_skill_purity(skill_body_tr)
             if not purity.get("is_pure_prompt"):
                 return {
                     "success": False,
@@ -2019,7 +2019,7 @@ async def execute_tool(
             if not redis_client_user:
                 return {"success": False, "error": "Redis unavailable for global skill storage"}
             # 从 executor 数据获取 skill_source（如果有）
-            write_result = skills.user_global.write_global_skill(
+            write_result = skill_system.user_global.write_global_skill(
                 redis_client_user,
                 user_id,
                 slug_tr,
@@ -2965,7 +2965,7 @@ def startup_event():
     _setup_session_logging()
     # 加载 native skills（扫 native_skills/ 目录到内存）
     try:
-        n = skills.native.load_native_skills()
+        n = skill_system.native.load_native_skills()
         logger.info("startup: native_skills loaded count=%d", n)
     except Exception as _e:
         logger.warning("startup: native_skills load failed: %s", _e)
@@ -2978,9 +2978,9 @@ async def _startup_clawhub_hot_cache_scheduler():
     if not r:
         return
     try:
-        import skills.clawhub.hot_cache
+        import skill_system.clawhub.hot_cache
 
-        skills.clawhub.hot_cache.start_scheduler(r)
+        skill_system.clawhub.hot_cache.start_scheduler(r)
     except Exception as e:
         logging.getLogger(__name__).warning("clawhub hot cache scheduler init failed: %s", e)
 
@@ -3147,24 +3147,24 @@ from tools.flowdrive.proxy_routes import register_flowdrive_proxy_routes
 
 register_flowdrive_proxy_routes(app, get_current_user_id)
 
-# 桌面端自动更新：路由与逻辑在 releases.desktop 模块
-from releases.desktop import register_desktop_update_routes
+# 桌面端自动更新：路由与逻辑在 releasing_system.desktop 模块
+from releasing_system.desktop import register_desktop_update_routes
 register_desktop_update_routes(app, get_current_user_id, file_to_url)
 
-# Android 应用自动更新：独立集合与 API，见 releases.android 模块
-from releases.android import register_android_update_routes
+# Android 应用自动更新：独立集合与 API，见 releasing_system.android 模块
+from releasing_system.android import register_android_update_routes
 register_android_update_routes(app, get_current_user_id, file_to_url)
 
-from releases.cli import register_cli_release_routes
+from releasing_system.cli import register_cli_release_routes
 register_cli_release_routes(app, get_current_user_id, file_to_url)
 
-from releases.resource_node.app import register_resource_node_release_routes
+from releasing_system.resource_node.app import register_resource_node_release_routes
 register_resource_node_release_routes(app, get_current_user_id, file_to_url)
 
-from releases.resource_node.cli import register_resource_node_cli_release_routes
+from releasing_system.resource_node.cli import register_resource_node_cli_release_routes
 register_resource_node_cli_release_routes(app, get_current_user_id, file_to_url)
 
-from releases.catalog import register_release_catalog_routes
+from releasing_system.catalog import register_release_catalog_routes
 
 register_release_catalog_routes(app)
 
@@ -6300,7 +6300,7 @@ def _record_executor_memory_success(
     _save_executor_memory(user_id, mem)
 
 
-# -------------------- Desktop 自动更新（路由与逻辑均在 releases.desktop.py） --------------------
+# -------------------- Desktop 自动更新（路由与逻辑均在 releasing_system.desktop.py） --------------------
 # 在 get_current_user_id 创建后注册
 # 见下方 startup 之后 register_desktop_update_routes 调用
 
@@ -6859,10 +6859,10 @@ async def admin_clawhub_hot_cache_status(
     user = json.loads(redis_client_user.get(key))
     if user.get("id") not in ADMIN_USER_IDS:
         raise HTTPException(status_code=403, detail="Access denied. Admin only.")
-    import skills.clawhub.hot_cache
+    import skill_system.clawhub.hot_cache
 
     site = (clawhub_site or "").strip() or None
-    return skills.clawhub.hot_cache.admin_status_payload(redis_client_user, site=site)
+    return skill_system.clawhub.hot_cache.admin_status_payload(redis_client_user, site=site)
 
 
 @app.get("/api/admin/clawhub-skill-detail-cache")
@@ -6877,7 +6877,7 @@ async def admin_clawhub_skill_detail_cache_status(
     user = json.loads(redis_client_user.get(key))
     if user.get("id") not in ADMIN_USER_IDS:
         raise HTTPException(status_code=403, detail="Access denied. Admin only.")
-    import skills.clawhub.skill_detail_cache as sdc
+    import skill_system.clawhub.skill_detail_cache as sdc
 
     site = (clawhub_site or "").strip() or None
     return sdc.admin_summary_payload(redis_client_user, site=site)
@@ -6908,7 +6908,7 @@ async def admin_clawhub_skill_detail_cache_refresh(
     versions_limit = _skill_registry_tool_limit(b.get("versions_limit"), 25, 200)
 
     async def _one(iv: bool, vl: int) -> Dict[str, Any]:
-        return await skills.registry.registry_get_skill_detail(
+        return await skill_system.registry.registry_get_skill_detail(
             registry="clawhub",
             skill_slug=slug_raw,
             include_versions=iv,
@@ -6946,14 +6946,14 @@ async def admin_clawhub_hot_cache_refresh(
     user = json.loads(redis_client_user.get(key))
     if user.get("id") not in ADMIN_USER_IDS:
         raise HTTPException(status_code=403, detail="Access denied. Admin only.")
-    import skills.clawhub.hot_cache as chc
+    import skill_system.clawhub.hot_cache as chc
 
     site = ""
     if isinstance(body, dict):
         site = str(body.get("clawhub_site") or body.get("site") or "").strip()
     r = await chc.try_start_background_crawl(
         redis_client_user,
-        site=site or skills.clawhub.client.DEFAULT_CLAWHUB_SITE,
+        site=site or skill_system.clawhub.client.DEFAULT_CLAWHUB_SITE,
         trigger="manual",
     )
     if not r.get("started"):
@@ -7877,7 +7877,7 @@ async def admin_context_compress_detail(
 
 # -------------------- Chatbot APIs --------------------
 # Redis 结构说明（对话相关，使用 redis_client_user，db=7）：
-# - 键：agent:{user_id}:{agent_id} -> JSON 逻辑 agent（含 soul 等）；user_agents:{user_id} -> SET of agent_id（列举用，见 agentf.storage）
+# - 键：agent:{user_id}:{agent_id} -> JSON 逻辑 agent（含 soul 等）；user_agents:{user_id} -> SET of agent_id（列举用，见 agentf_system.storage）
 # - 兼容：旧键 agentf:{user_id}/{agent_id}/SOUL.md 与 agentf:{user_id}/SOUL.md 会在 SET 为空时 reconcile 或按 agent 读取时迁入并删除；API 仍为 GET|POST /api/agentf?file=
 # - 对话存储（详见 tools/conversation_redis_store.py）：根键 conversation:{user_id}:{conversation_id} 仅存元数据 JSON；
 #   每条消息为 message:{user_id}:{conversation_id}:{msg_id}，顺序表 conversation:...:message_order；
@@ -8490,8 +8490,8 @@ def _flops_sanitize_cos_path_segment(raw: str, *, fallback: str = "x", max_len: 
 
 
 def _normalize_clawhub_skill_slug(raw: Any) -> Optional[str]:
-    """与 skills.registry.clawhub_api_skill_slug 一致：API 仅认技能名单段。"""
-    return skills.registry.clawhub_api_skill_slug(str(raw or ""))
+    """与 skill_system.registry.clawhub_api_skill_slug 一致：API 仅认技能名单段。"""
+    return skill_system.registry.clawhub_api_skill_slug(str(raw or ""))
 
 
 def _coalesce_skill_slug_argument(arguments: Any) -> Any:
@@ -8588,8 +8588,8 @@ def _handle_list_global_skills(user_id: str) -> Dict[str, Any]:
     if not redis_client_user:
         return {"success": False, "error": "Redis unavailable"}
     try:
-        user_skills = skills.user_global.list_global_skills(redis_client_user, user_id)
-        native_skills = skills.native.list_native_skills()
+        user_skills = skill_system.user_global.list_global_skills(redis_client_user, user_id)
+        native_skills = skill_system.native.list_native_skills()
         return {
             "success": True,
             "native_skills": native_skills,
@@ -8610,14 +8610,14 @@ async def _handle_install_global_skill(user_id: str, arguments: Dict[str, Any]) 
     if not slug:
         return {"success": False, "error": "Invalid or missing skill_slug"}
     # 检查是否与 native slug 冲突
-    if skills.native.is_native_slug(slug):
+    if skill_system.native.is_native_slug(slug):
         return {
             "success": False,
             "error": f"Cannot install global skill with native skill name '{slug}'. Native skills are reserved by the platform.",
             "error_code": "native_slug_conflict",
         }
     # 从 FlopsHub 读元数据
-    meta = await asyncio.to_thread(skills.flopshub.get_skill_meta, redis_client_user, slug)
+    meta = await asyncio.to_thread(skill_system.flopshub.get_skill_meta, redis_client_user, slug)
     if not meta:
         return {
             "success": False,
@@ -8639,12 +8639,12 @@ async def _handle_install_global_skill(user_id: str, arguments: Dict[str, Any]) 
             "error_code": "no_skill_md",
         }
     # 读取 SKILL.md 正文
-    skill_md_body = await asyncio.to_thread(skills.flopshub.get_skill_md_body, redis_client_user, slug)
+    skill_md_body = await asyncio.to_thread(skill_system.flopshub.get_skill_md_body, redis_client_user, slug)
     if not skill_md_body:
         return {"success": False, "error": f"Failed to retrieve SKILL.md body for '{slug}' from FlopsHub"}
     # 写入用户全局
     write_result = await asyncio.to_thread(
-        skills.user_global.write_global_skill,
+        skill_system.user_global.write_global_skill,
         redis_client_user,
         user_id,
         slug,
@@ -8680,14 +8680,14 @@ def _handle_invoke_skill(
         return {"success": False, "error": "Invalid or missing skill_slug"}
 
     # 1. 优先查 native skills（内存）
-    body: Optional[str] = skills.native.get_native_skill_body(slug)
+    body: Optional[str] = skill_system.native.get_native_skill_body(slug)
     skill_source = "native" if body is not None else None
 
     # 2. 查用户全局 Redis
     if body is None:
         if not redis_client_user:
             return {"success": False, "error": "Redis unavailable"}
-        body = skills.user_global.read_global_skill_body(redis_client_user, user_id, slug)
+        body = skill_system.user_global.read_global_skill_body(redis_client_user, user_id, slug)
         if body is not None:
             skill_source = "global"
 
@@ -8758,7 +8758,7 @@ async def _skills_registry_dispatch_with_redis(function_name: str, arguments: Di
     except Exception:
         pass
     if function_name == "search_skills_on_registry":
-        return await skills.registry.registry_search_skills(
+        return await skill_system.registry.registry_search_skills(
             registry=reg,
             query=str(args.get("query") or args.get("q") or ""),
             limit=_skill_registry_tool_limit(args.get("limit"), 25, 200),
@@ -8768,7 +8768,7 @@ async def _skills_registry_dispatch_with_redis(function_name: str, arguments: Di
             redis_client=redis_client_user,
         )
     if function_name == "list_hot_skills_on_registry":
-        return await skills.registry.registry_list_skill_hotspots(
+        return await skill_system.registry.registry_list_skill_hotspots(
             registry=reg,
             sort=str(args.get("sort") or "trending"),
             limit=_skill_registry_tool_limit(args.get("limit"), 25, 200),
@@ -8778,7 +8778,7 @@ async def _skills_registry_dispatch_with_redis(function_name: str, arguments: Di
             redis_client=redis_client_user,
         )
     if function_name == "get_skill_detail_from_registry":
-        return await skills.registry.registry_get_skill_detail(
+        return await skill_system.registry.registry_get_skill_detail(
             registry=reg,
             skill_slug=str(_coalesce_skill_slug_argument(args) or ""),
             include_versions=bool(args.get("include_versions")),
@@ -8917,7 +8917,7 @@ async def _flops_download_github_archive_zip(
     依次尝试 ref 列表，GET GitHub archive zip；返回 (bytes, 实际命中的 ref)。
     """
     last_status: Optional[int] = None
-    zip_timeout = httpx.Timeout(skills.clawhub.client.CLAWHUB_ZIP_TIMEOUT_SEC)
+    zip_timeout = httpx.Timeout(skill_system.clawhub.client.CLAWHUB_ZIP_TIMEOUT_SEC)
     for ref in try_refs:
         if not ref:
             continue
@@ -9029,7 +9029,7 @@ async def _flops_prepare_github_skill_install(*, user_id: str, arguments: Dict[s
     else:
         client_kw["trust_env"] = True
 
-    zip_max = int(skills.clawhub.client.DEFAULT_SKILL_ZIP_MAX_BYTES)
+    zip_max = int(skill_system.clawhub.client.DEFAULT_SKILL_ZIP_MAX_BYTES)
 
     if not cos_url:
         try:
@@ -9132,7 +9132,7 @@ async def _flops_prepare_local_install_skill(*, user_id: str, arguments: Dict[st
         slug_fh = _normalize_clawhub_skill_slug(_coalesce_skill_slug_argument(arguments))
         if not slug_fh:
             return {"success": False, "error": "Invalid or missing skill_slug (FlopsHub skill slug)."}
-        meta_fh = await asyncio.to_thread(skills.flopshub.get_skill_meta, redis_client_user, slug_fh)
+        meta_fh = await asyncio.to_thread(skill_system.flopshub.get_skill_meta, redis_client_user, slug_fh)
         if not meta_fh:
             return {"success": False, "error": f"Skill '{slug_fh}' not found in FlopsHub."}
         cos_url_fh = str(meta_fh.get("zip_cos_url") or "").strip()
@@ -9190,9 +9190,9 @@ async def _flops_prepare_local_install_skill(*, user_id: str, arguments: Dict[st
     else:
         extract_rel = _flops_default_skill_install_relative(slug)
 
-    site = str(arguments.get("clawhub_site") or skills.clawhub.client.DEFAULT_CLAWHUB_SITE).strip()
+    site = str(arguments.get("clawhub_site") or skill_system.clawhub.client.DEFAULT_CLAWHUB_SITE).strip()
     if not site:
-        site = skills.clawhub.client.DEFAULT_CLAWHUB_SITE
+        site = skill_system.clawhub.client.DEFAULT_CLAWHUB_SITE
 
     token = None
     try:
@@ -9214,20 +9214,20 @@ async def _flops_prepare_local_install_skill(*, user_id: str, arguments: Dict[st
     cache_key: str = ""
 
     try:
-        async with skills.clawhub.client.create_clawhub_httpx_client(proxy=_clawhub_proxy) as client:
-            registry_base = await skills.clawhub.client.discover_registry_base(
+        async with skill_system.clawhub.client.create_clawhub_httpx_client(proxy=_clawhub_proxy) as client:
+            registry_base = await skill_system.clawhub.client.discover_registry_base(
                 client, site=site, redis_client=redis_client_user
             )
-            skill = await skills.clawhub.client.fetch_skill_metadata(client, registry_base, slug, token=token)
-            blocked = skills.clawhub.client.moderation_blocked(skill)
+            skill = await skill_system.clawhub.client.fetch_skill_metadata(client, registry_base, slug, token=token)
+            blocked = skill_system.clawhub.client.moderation_blocked(skill)
             if blocked:
                 return {"success": False, "error": blocked}
-            resolved_version = skills.clawhub.client.resolve_version(
+            resolved_version = skill_system.clawhub.client.resolve_version(
                 skill, str(version_override) if version_override else None
             )
             # 与 npm clawhub install 一致：显式 version 时再校验该版本存在
             if version_override is not None and str(version_override).strip():
-                await skills.clawhub.client.fetch_skill_version_metadata(
+                await skill_system.clawhub.client.fetch_skill_version_metadata(
                     client, registry_base, slug, resolved_version, token=token
                 )
 
@@ -9244,7 +9244,7 @@ async def _flops_prepare_local_install_skill(*, user_id: str, arguments: Dict[st
                 cos_url = None
 
             if not cos_url:
-                zip_bytes = await skills.clawhub.client.download_skill_zip(
+                zip_bytes = await skill_system.clawhub.client.download_skill_zip(
                     client, registry_base, slug, resolved_version, token=token
                 )
     except httpx.HTTPStatusError as e:
@@ -9612,7 +9612,7 @@ async def api_skill_registry_search(
     """按意图语义搜索技能（ClawHub /api/v1/search）。"""
     token, proxy = _skill_registry_http_token_proxy()
     site = (clawhub_site or "").strip() or None
-    return await skills.registry.registry_search_skills(
+    return await skill_system.registry.registry_search_skills(
         registry=registry,
         query=q,
         limit=limit,
@@ -9633,7 +9633,7 @@ async def api_skill_registry_hot(
     """技能列表/热榜（ClawHub /api/v1/skills）。"""
     token, proxy = _skill_registry_http_token_proxy()
     site = (clawhub_site or "").strip() or None
-    return await skills.registry.registry_list_skill_hotspots(
+    return await skill_system.registry.registry_list_skill_hotspots(
         registry=registry,
         sort=sort,
         limit=limit,
@@ -9656,7 +9656,7 @@ async def api_skill_registry_detail(
     """技能详情（不安装）。"""
     token, proxy = _skill_registry_http_token_proxy()
     site = (clawhub_site or "").strip() or None
-    return await skills.registry.registry_get_skill_detail(
+    return await skill_system.registry.registry_get_skill_detail(
         registry=registry,
         skill_slug=skill_slug,
         include_versions=include_versions,
@@ -9898,9 +9898,9 @@ async def api_delete_global_skill(
     """卸载用户全局技能（不影响 native 技能）。"""
     if not redis_client_user:
         raise HTTPException(status_code=503, detail="Redis not ready")
-    if skills.native.is_native_slug(slug):
+    if skill_system.native.is_native_slug(slug):
         raise HTTPException(status_code=400, detail=f"Cannot uninstall native skill '{slug}'")
-    result = skills.user_global.delete_global_skill(redis_client_user, user_id, slug)
+    result = skill_system.user_global.delete_global_skill(redis_client_user, user_id, slug)
     if not result.get("success"):
         raise HTTPException(status_code=400, detail=result.get("error", "Delete failed"))
     return result
@@ -9948,7 +9948,7 @@ async def api_skill_registry_transfer_to_global(
         raise HTTPException(status_code=400, detail="skill_slug is required")
 
     # 检查 native slug 冲突
-    if skills.native.is_native_slug(slug):
+    if skill_system.native.is_native_slug(slug):
         raise HTTPException(
             status_code=400,
             detail=f"Cannot install global skill with native skill name '{slug}'. Native skills are reserved.",
@@ -10025,7 +10025,7 @@ async def api_skill_registry_transfer_to_global(
         raise HTTPException(status_code=400, detail="SKILL.md on executor is empty or unreadable")
 
     # AI 评估纯提示词
-    purity = await skills.purity_eval.evaluate_skill_purity(skill_body)
+    purity = await skill_system.purity_eval.evaluate_skill_purity(skill_body)
     if not purity.get("is_pure_prompt"):
         return JSONResponse(
             status_code=422,
@@ -10042,7 +10042,7 @@ async def api_skill_registry_transfer_to_global(
 
     # 写入用户全局
     write_result = await asyncio.to_thread(
-        skills.user_global.write_global_skill,
+        skill_system.user_global.write_global_skill,
         redis_client_user,
         user_id,
         slug,
@@ -10080,7 +10080,7 @@ async def api_admin_flopshub_list(
         raise HTTPException(status_code=403, detail="Admin only")
     if not redis_client_user:
         raise HTTPException(status_code=503, detail="Redis not ready")
-    return await asyncio.to_thread(skills.flopshub.list_skills, redis_client_user, limit, offset)
+    return await asyncio.to_thread(skill_system.flopshub.list_skills, redis_client_user, limit, offset)
 
 
 @app.get("/api/admin/flopshub/skills/{slug}")
@@ -10093,7 +10093,7 @@ async def api_admin_flopshub_detail(
         raise HTTPException(status_code=403, detail="Admin only")
     if not redis_client_user:
         raise HTTPException(status_code=503, detail="Redis not ready")
-    meta = await asyncio.to_thread(skills.flopshub.get_skill_meta, redis_client_user, slug)
+    meta = await asyncio.to_thread(skill_system.flopshub.get_skill_meta, redis_client_user, slug)
     if not meta:
         raise HTTPException(status_code=404, detail=f"Skill '{slug}' not found in FlopsHub")
     return {"success": True, "skill": meta}
@@ -10138,7 +10138,7 @@ async def api_admin_flopshub_publish(
     eval_content = skill_md_body or description
     if eval_content:
         try:
-            purity_result = await skills.purity_eval.evaluate_skill_purity(eval_content)
+            purity_result = await skill_system.purity_eval.evaluate_skill_purity(eval_content)
         except Exception as _e:
             logger.warning("flopshub publish purity eval failed slug=%s err=%s", slug, _e)
             purity_result = {"is_pure_prompt": False, "confidence": "low", "reasoning": f"评估失败: {_e}", "detected_local_dependencies": []}
@@ -10146,7 +10146,7 @@ async def api_admin_flopshub_publish(
         purity_result = {"is_pure_prompt": False, "confidence": "low", "reasoning": "无 SKILL.md 内容可供评估", "detected_local_dependencies": []}
 
     result = await asyncio.to_thread(
-        skills.flopshub.publish_skill,
+        skill_system.flopshub.publish_skill,
         redis_client_user,
         slug=slug,
         name=name,
@@ -10185,7 +10185,7 @@ async def api_admin_flopshub_upload_and_publish(
         raise HTTPException(status_code=403, detail="Admin only")
     if not redis_client_user:
         raise HTTPException(status_code=503, detail="Redis not ready")
-    if not slug or not skills.flopshub.validate_slug(slug):
+    if not slug or not skill_system.flopshub.validate_slug(slug):
         raise HTTPException(status_code=400, detail=f"Invalid slug: {slug!r}")
 
     # 读取 zip 内容
@@ -10224,7 +10224,7 @@ async def api_admin_flopshub_upload_and_publish(
     eval_content = skill_md_body or description
     if eval_content:
         try:
-            purity_result = await skills.purity_eval.evaluate_skill_purity(eval_content)
+            purity_result = await skill_system.purity_eval.evaluate_skill_purity(eval_content)
         except Exception as _e:
             logger.warning("flopshub upload purity eval failed slug=%s err=%s", slug, _e)
             purity_result = {"is_pure_prompt": False, "confidence": "low", "reasoning": f"评估失败: {_e}", "detected_local_dependencies": []}
@@ -10234,7 +10234,7 @@ async def api_admin_flopshub_upload_and_publish(
     tags_list = [t.strip() for t in tags.split(",") if t.strip()] if tags else []
 
     result = await asyncio.to_thread(
-        skills.flopshub.publish_skill,
+        skill_system.flopshub.publish_skill,
         redis_client_user,
         slug=slug,
         name=name or slug,
@@ -10264,7 +10264,7 @@ async def api_admin_flopshub_delete(
         raise HTTPException(status_code=403, detail="Admin only")
     if not redis_client_user:
         raise HTTPException(status_code=503, detail="Redis not ready")
-    result = await asyncio.to_thread(skills.flopshub.delete_skill, redis_client_user, slug)
+    result = await asyncio.to_thread(skill_system.flopshub.delete_skill, redis_client_user, slug)
     if not result.get("success"):
         raise HTTPException(status_code=400, detail=result.get("error", "Delete failed"))
     return result

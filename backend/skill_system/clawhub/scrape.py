@@ -13,7 +13,7 @@ import logging
 import os
 from typing import Any, Dict, List, Optional
 
-import skills.clawhub.client
+import skill_system.clawhub.client
 
 logger = logging.getLogger(__name__)
 
@@ -33,7 +33,7 @@ def _web_sort_query(api_sort: Optional[str]) -> str:
 
 def _skills_directory_url(site: str, sort: str) -> str:
     base = str(site or "").strip().rstrip("/")
-    api_sort = skills.clawhub.client.clawhub_explore_sort_api_param(sort)
+    api_sort = skill_system.clawhub.client.clawhub_explore_sort_api_param(sort)
     q = _web_sort_query(api_sort)
     return f"{base}/skills?sort={q}"
 
@@ -153,7 +153,7 @@ async def scrape_clawhub_skills_directory(
 
     try:
         url = _skills_directory_url(site, sort)
-        lim = skills.clawhub.client._clamp_explore_limit(limit, 25, 200)
+        lim = skill_system.clawhub.client._clamp_explore_limit(limit, 25, 200)
     except ValueError as e:
         return {"success": False, "error": str(e), "items": [], "url": ""}
     proxy = get_playwright_proxy()

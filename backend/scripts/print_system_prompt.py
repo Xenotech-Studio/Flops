@@ -51,7 +51,7 @@ MOCK_OPENED_PACKAGES = [
 
 import redis
 
-from agentf.storage import (
+from agentf_system.storage import (
     ensure_agent_soul_file_exists,
     ensure_user_has_at_least_one_agentf_soul,
     get_agent_profile,

@@ -25,7 +25,7 @@ from collections.abc import Callable
 from typing import Any
 from urllib.parse import urljoin
 
-from usage.metering import parse_usage_from_chunk_or_response, report_llm_usage, stream_extra_kwargs_for_usage
+from usage_system.metering import parse_usage_from_chunk_or_response, report_llm_usage, stream_extra_kwargs_for_usage
 
 logger = logging.getLogger(__name__)
 
