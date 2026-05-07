@@ -17,8 +17,8 @@ import os
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
-import flops_clawhub_client
-import flops_clawhub_hot_cache
+import skills.clawhub.client
+import skills.clawhub.hot_cache
 
 logger = logging.getLogger(__name__)
 
@@ -31,7 +31,7 @@ SCHEDULE_CONCURRENCY = int(os.environ.get("FLOPS_SKILL_DETAIL_SCHEDULE_CONCURREN
 
 
 def normalize_site_key(site: str) -> str:
-    return flops_clawhub_hot_cache.normalize_site_key(site)
+    return skills.clawhub.hot_cache.normalize_site_key(site)
 
 
 def _redis_decode(raw: Any) -> Optional[str]:
@@ -299,7 +299,7 @@ def select_scheduled_refresh_members(
 
 
 def admin_summary_payload(redis_client: Any, *, site: Optional[str] = None, sample_limit: int = 40) -> Dict[str, Any]:
-    site_resolved = (site or "").strip() or flops_clawhub_client.DEFAULT_CLAWHUB_SITE
+    site_resolved = (site or "").strip() or skills.clawhub.client.DEFAULT_CLAWHUB_SITE
     site_key = normalize_site_key(site_resolved)
     members = list_index_members(redis_client, site_key=site_key) if redis_client else []
     rows: List[Dict[str, Any]] = []
@@ -379,9 +379,9 @@ async def run_scheduled_refresh(redis_client: Any) -> None:
         "yes",
     ):
         return
-    import flops_skill_registry as fsr
+    import skills.registry as fsr
 
-    site = flops_clawhub_client.DEFAULT_CLAWHUB_SITE
+    site = skills.clawhub.client.DEFAULT_CLAWHUB_SITE
     site_key = normalize_site_key(site)
     token, proxy = _registry_token_and_proxy()
     to_refresh = await asyncio.to_thread(
