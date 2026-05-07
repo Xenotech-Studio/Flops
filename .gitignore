@@ -163,8 +163,8 @@ media/uploads/
 FlopsDesktop/upload-config.json
 
 # Secrets and credentials
-secrets/*
-!secrets/README.md
+backend/secrets/*
+!backend/secrets/README.md
 *.pem
 *.key
 *.crt
