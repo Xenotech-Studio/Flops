@@ -122,10 +122,6 @@ yarn-error.log*
 pnpm-debug.log*
 lerna-debug.log*
 
-# LLM debug logs (generated locally)
-llm_logs/
-# 会话日志：按用户/对话写入，不提交
-llmlogs/
 
 # Editor directories and files
 .vscode/*
@@ -189,3 +185,7 @@ start.sh
 
 yarn.lock
 .flops
+
+# devtools 输出/二进制（本地辅助工具，不入仓）
+backend/devtools/hierarchy.txt
+backend/devtools/*.exe

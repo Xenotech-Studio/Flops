@@ -71,7 +71,7 @@ ADMIN_USER_IDS = ("steven",)
 # Debug：记录每次发给 LLM 的原始请求
 # --------------------
 # 说明：
-# - 开启后会在仓库根目录生成 llm_logs/ 文件夹
+# - 开启后会在仓库根目录生成 logs/llm_logs_raw/ 文件夹
 # - 每次调用 LLM 会写一个独立 JSON 文件（包含 messages/tools 等），仅建议 debug 阶段使用
 # - 主对话流式：除 *_stream.json（请求）外，另有 *_stream_usage.json，含 context_cache
 #   （dashscope_explicit_attempted / cached_tokens / cache_creation_input_tokens / effect）
