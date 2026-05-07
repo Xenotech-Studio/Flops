@@ -14,11 +14,11 @@ from typing import Any, Dict, Optional
 
 import httpx
 
-import flops_clawhub_client
-import flops_clawhub_hot_cache
-import flops_clawhub_skill_detail_cache
-import flops_clawhub_skills_scrape
-import flops_flopshub
+import skills.clawhub.client
+import skills.clawhub.hot_cache
+import skills.clawhub.skill_detail_cache
+import skills.clawhub.scrape
+import skills.flopshub
 
 REGISTRY_CLAWHUB = "clawhub"
 REGISTRY_FLOPSHUB = "flopshub"
@@ -53,8 +53,8 @@ async def _with_clawhub_client(
     proxy: Optional[str],
     fn,
 ):
-    async with flops_clawhub_client.create_clawhub_httpx_client(proxy=proxy) as client:
-        registry_base = await flops_clawhub_client.discover_registry_base(
+    async with skills.clawhub.client.create_clawhub_httpx_client(proxy=proxy) as client:
+        registry_base = await skills.clawhub.client.discover_registry_base(
             client,
             site=site,
             redis_client=None,
@@ -82,7 +82,7 @@ async def registry_search_skills(
         if not redis_client:
             return {"success": False, "error": "FlopsHub search requires Redis connection"}
         try:
-            result = await asyncio.to_thread(flops_flopshub.search_skills, redis_client, q, limit)
+            result = await asyncio.to_thread(skills.flopshub.search_skills, redis_client, q, limit)
             logger.info("skill_registry search ok registry=flopshub q_len=%d result_count=%d", len(q), len(result.get("results", [])))
             return result
         except Exception as e:
@@ -91,11 +91,11 @@ async def registry_search_skills(
     # ── ClawHub ─────────────────────────────────────────────────────────────
     if reg != REGISTRY_CLAWHUB:
         return {"success": False, "error": f"Unsupported registry '{registry}'. Supported: {', '.join(SUPPORTED_REGISTRIES)}."}
-    site = (clawhub_site or "").strip() or flops_clawhub_client.DEFAULT_CLAWHUB_SITE
+    site = (clawhub_site or "").strip() or skills.clawhub.client.DEFAULT_CLAWHUB_SITE
     try:
 
         async def _run(client, rb):
-            return await flops_clawhub_client.search_skills(
+            return await skills.clawhub.client.search_skills(
                 client, rb, q, limit=limit, token=token
             )
 
@@ -150,7 +150,7 @@ async def registry_list_skill_hotspots(
         if not redis_client:
             return {"success": False, "error": "FlopsHub hotspots requires Redis connection"}
         try:
-            result = await asyncio.to_thread(flops_flopshub.list_skills, redis_client, limit)
+            result = await asyncio.to_thread(skills.flopshub.list_skills, redis_client, limit)
             items = result.get("items", [])
             return {
                 "success": True,
@@ -163,12 +163,12 @@ async def registry_list_skill_hotspots(
 
     if reg != REGISTRY_CLAWHUB:
         return {"success": False, "error": f"Unsupported registry '{registry}'. Supported: {', '.join(SUPPORTED_REGISTRIES)}."}
-    site = (clawhub_site or "").strip() or flops_clawhub_client.DEFAULT_CLAWHUB_SITE
+    site = (clawhub_site or "").strip() or skills.clawhub.client.DEFAULT_CLAWHUB_SITE
     try:
         if redis_client is not None:
             try:
                 cached = await asyncio.to_thread(
-                    flops_clawhub_hot_cache.try_read_cached_hot_list,
+                    skills.clawhub.hot_cache.try_read_cached_hot_list,
                     redis_client,
                     site=site,
                     sort=sort,
@@ -195,7 +195,7 @@ async def registry_list_skill_hotspots(
                 }
 
         async def _run(client, rb):
-            return await flops_clawhub_client.list_skills_explore(
+            return await skills.clawhub.client.list_skills_explore(
                 client, rb, limit=limit, sort=sort, token=token
             )
 
@@ -211,7 +211,7 @@ async def registry_list_skill_hotspots(
         )
         if not items and not _pw_off:
             try:
-                scrape = await flops_clawhub_skills_scrape.scrape_clawhub_skills_directory(
+                scrape = await skills.clawhub.scrape.scrape_clawhub_skills_directory(
                     site=site,
                     sort=sort,
                     limit=limit,
@@ -289,16 +289,16 @@ async def _fetch_skill_detail_from_clawhub(
     slug = clawhub_api_skill_slug(skill_slug)
     if not slug:
         return {"success": False, "error": "Invalid or missing skill_slug"}
-    site = (clawhub_site or "").strip() or flops_clawhub_client.DEFAULT_CLAWHUB_SITE
+    site = (clawhub_site or "").strip() or skills.clawhub.client.DEFAULT_CLAWHUB_SITE
     try:
-        async with flops_clawhub_client.create_clawhub_httpx_client(proxy=proxy) as client:
-            registry_base = await flops_clawhub_client.discover_registry_base(
+        async with skills.clawhub.client.create_clawhub_httpx_client(proxy=proxy) as client:
+            registry_base = await skills.clawhub.client.discover_registry_base(
                 client, site=site, redis_client=redis_client
             )
-            skill_doc = await flops_clawhub_client.fetch_skill_metadata(
+            skill_doc = await skills.clawhub.client.fetch_skill_metadata(
                 client, registry_base, slug, token=token
             )
-            blocked = flops_clawhub_client.moderation_blocked(skill_doc)
+            blocked = skills.clawhub.client.moderation_blocked(skill_doc)
             if blocked:
                 return {"success": False, "error": blocked}
             out: Dict[str, Any] = {
@@ -308,7 +308,7 @@ async def _fetch_skill_detail_from_clawhub(
                 "skill": skill_doc,
             }
             if include_versions:
-                vdata = await flops_clawhub_client.fetch_skill_versions_page(
+                vdata = await skills.clawhub.client.fetch_skill_versions_page(
                     client,
                     registry_base,
                     slug,
@@ -362,7 +362,7 @@ async def registry_get_skill_detail(
         if not slug:
             return {"success": False, "error": "Invalid or missing skill_slug"}
         try:
-            meta = await asyncio.to_thread(flops_flopshub.get_skill_meta, redis_client, slug)
+            meta = await asyncio.to_thread(skills.flopshub.get_skill_meta, redis_client, slug)
             if not meta:
                 return {"success": False, "error": f"Skill '{slug}' not found in FlopsHub"}
             return {
@@ -375,9 +375,9 @@ async def registry_get_skill_detail(
             return {"success": False, "error": str(e)}
 
     slug = clawhub_api_skill_slug(skill_slug)
-    site = (clawhub_site or "").strip() or flops_clawhub_client.DEFAULT_CLAWHUB_SITE
-    site_key = flops_clawhub_skill_detail_cache.normalize_site_key(site)
-    auth = flops_clawhub_skill_detail_cache.auth_tag(token)
+    site = (clawhub_site or "").strip() or skills.clawhub.client.DEFAULT_CLAWHUB_SITE
+    site_key = skills.clawhub.skill_detail_cache.normalize_site_key(site)
+    auth = skills.clawhub.skill_detail_cache.auth_tag(token)
 
     if (
         use_cache
@@ -386,7 +386,7 @@ async def registry_get_skill_detail(
         and slug
     ):
         cached = await asyncio.to_thread(
-            flops_clawhub_skill_detail_cache.try_read_cache,
+            skills.clawhub.skill_detail_cache.try_read_cache,
             redis_client,
             site_key=site_key,
             auth=auth,
@@ -397,7 +397,7 @@ async def registry_get_skill_detail(
         if isinstance(cached, dict) and cached.get("success"):
             if count_hit:
                 await asyncio.to_thread(
-                    flops_clawhub_skill_detail_cache.increment_hit,
+                    skills.clawhub.skill_detail_cache.increment_hit,
                     redis_client,
                     site_key=site_key,
                     slug=slug,
@@ -428,7 +428,7 @@ async def registry_get_skill_detail(
         and slug
     ):
         await asyncio.to_thread(
-            flops_clawhub_skill_detail_cache.write_cache,
+            skills.clawhub.skill_detail_cache.write_cache,
             redis_client,
             site_key=site_key,
             auth=auth,
@@ -439,7 +439,7 @@ async def registry_get_skill_detail(
         )
         if count_hit:
             await asyncio.to_thread(
-                flops_clawhub_skill_detail_cache.increment_hit,
+                skills.clawhub.skill_detail_cache.increment_hit,
                 redis_client,
                 site_key=site_key,
                 slug=slug,
