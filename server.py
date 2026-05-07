@@ -162,14 +162,14 @@ from llm.auxiliary_model import (
     get_litellm_model_and_kwargs as _get_litellm_model_and_kwargs,
     get_provider_from_model as _get_provider_from_model,
 )
-from tools.resource_node_api import (
+from resource_node.api import (
     ROUTE_RESOURCE_NODE_ID_HEADER,
     RESOURCE_NODE_LLM_ACCESS_LOGGER,
     router as resource_node_api_router,
     _normalize_ollama_chat_body,
     _sanitize_body_for_ollama_proxy,
 )
-from tools.resource_node_manager import iter_chat_completion_sse_via_resource_node, resource_node_hub
+from resource_node.manager import iter_chat_completion_sse_via_resource_node, resource_node_hub
 from llm.dashscope_cache import maybe_apply_dashscope_context_cache as _maybe_apply_dashscope_context_cache
 from llm.reasoning_wire import extract_canonical_reasoning_text, wire_assistant_messages_for_model
 from tools.usage_metering import (
