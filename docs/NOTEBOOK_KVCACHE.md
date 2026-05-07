@@ -88,7 +88,7 @@ Flops 的 agent 回复通常不是“一次 LLM 调用”，而是一个 **工�
 
 ### 4.1 两类日志文件
 
-当开启 `llm_logs` 时（见 `config_sample.py` 注释），Flops 主要有两类文件：
+当开启 `FLOPS_DEBUG_LLM_LOGS` 时（见 `config_sample.py` 注释），Flops 在 `logs/llm_logs_raw/` 下落两类文件：
 
 - `chat_<request_id>_stepN_stream_*.json`：请求快照（messages/tools 等）
 - `chat_<request_id>_stepN_stream_usage_*.json`：流式结束后的用量与缓存计量摘要

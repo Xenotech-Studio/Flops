@@ -28,7 +28,7 @@ import itertools
 from urllib.parse import unquote, urlencode
 
 from common.terminal_normalize import normalize_tool_result_terminal_fields
-from llm.stream_coalescer import ChatV2StreamCoalescer, sse_inject_replay_cursor
+from llm_system.stream_coalescer import ChatV2StreamCoalescer, sse_inject_replay_cursor
 
 import httpx
 from collections import deque
@@ -121,7 +121,7 @@ from helpers.flowtask_helpers import (  # noqa: E402
 import litellm
 
 # 导入工具系统
-from tools.registry import (
+from tool_system.registry import (
     register_tool,
     get_tools_for_domain,
     get_tool_handler,
@@ -131,7 +131,7 @@ from tools.registry import (
     TOOL_REGISTRY,
     DOMAIN_INFO,
 )
-from tools.navigation import (
+from tool_system.navigation import (
     set_redis_client,
     open_tool_packages_handler,
     close_tool_packages_handler,
@@ -155,7 +155,7 @@ from tools.search_engine import (
     read_page_subagent_handler,
     multi_web_search_handler,
 )
-from llm.auxiliary_model import (
+from llm_system.auxiliary_model import (
     auxiliary_task_litellm_bundle,
     get_auxiliary_model_id as _get_auxiliary_model_id,
     get_litellm_api_key as _get_litellm_api_key,
@@ -170,8 +170,8 @@ from resource_node_system.api import (
     _sanitize_body_for_ollama_proxy,
 )
 from resource_node_system.manager import iter_chat_completion_sse_via_resource_node, resource_node_hub
-from llm.dashscope_cache import maybe_apply_dashscope_context_cache as _maybe_apply_dashscope_context_cache
-from llm.reasoning_wire import extract_canonical_reasoning_text, wire_assistant_messages_for_model
+from llm_system.dashscope_cache import maybe_apply_dashscope_context_cache as _maybe_apply_dashscope_context_cache
+from llm_system.reasoning_wire import extract_canonical_reasoning_text, wire_assistant_messages_for_model
 from usage_system.metering import (
     ConversationUsageTracker,
     context_cache_effect_label,
@@ -183,7 +183,7 @@ from usage_system.metering import (
     stream_extra_kwargs_for_usage,
 )
 from usage_system.aggregation import accumulate_user_usage_for_request, fetch_user_usage_summary
-from llm.conversation_compress import (
+from conversation_system.compress import (
     await_context_compaction_if_past_hard_limit,
     build_context_projection_l1_for_api,
     build_llm_messages_with_context_projection,
@@ -193,12 +193,12 @@ from llm.conversation_compress import (
     repair_stale_context_summary,
     schedule_async_compaction_if_idle,
 )
-from llm.history_export import (
+from conversation_system.history_export import (
     build_admin_llm_export_how,
     build_llm_messages_with_read_pages_stripped,
     tool_calls_name_first_in_messages,
 )
-from llm.conversation_store import (
+from conversation_system.store import (
     add_conversation_to_flowtask_folder,
     add_conversation_to_flowtask_project,
     count_conversations_in_flowtask_folder,
@@ -218,7 +218,7 @@ from llm.conversation_store import (
     save_merged_conversation,
     update_root_meta_active_summary_id,
 )
-from llm.cowriter_layout import apply_cowriter_layout_after_flowdoc_tool
+from llm_system.cowriter_layout import apply_cowriter_layout_after_flowdoc_tool
 from tools.flowdoc.client import get_item as flowdoc_client_get_item
 from tools.flowdoc.paper_tools import (
     TOOL_DOC_PAPER_BAKE_HTML,
@@ -263,7 +263,7 @@ from tools.flowdoc.tools import (
     write_doc_as_md_handler,
 )
 from tools.stream_test import typer_test_handler, progress_test_handler, generate_article_test_handler
-from llm.prompts import (
+from llm_system.prompts import (
     build_chat_system_prompt_content,
     build_platform_system_body_for_memory_dedupe,
     build_runtime_context_dict,
@@ -286,7 +286,7 @@ from agentf_system.storage import (
     get_agent_memory_system_section_text,
 )
 from agentf_system.field_templates import build_agent_field_templates_payload
-from llm.memory_steward import (
+from memory_system.steward import (
     append_memstew_log,
     resolve_memory_steward_requested_phases_sync,
     run_memory_steward_after_turn_sync,
@@ -304,8 +304,8 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-# 会话日志：聊天请求期间将 log 写入 llmlogs/<user_id>/<conversation_id>.log，不打到 stdout；
-# 记忆 steward 另写 llmlogs/<user_id>/<conversation_id>_memstew.log（FLOPS_MEMORY_STEWARD_LOG=0 可关）
+# 会话日志：聊天请求期间将 log 写入 logs/llm_logs/<user_id>/<conversation_id>.log，不打到 stdout；
+# 记忆 steward 另写 logs/llm_logs/<user_id>/<conversation_id>_memstew.log（FLOPS_MEMORY_STEWARD_LOG=0 可关）
 _session_log_file: contextvars.ContextVar[Optional[Any]] = contextvars.ContextVar("session_log_file", default=None)
 
 
@@ -361,7 +361,7 @@ class _SuppressNoisyUvicornAccessLog(logging.Filter):
             msg = record.getMessage()
             if "/api/local_executor/" in msg or "/api/ws/executor" in msg:
                 return False
-            # Resource Node OpenAI 兼容网关：LiteLLM 会高频打 /api/llm/v1/*，详见 llmlogs/resource_node.log
+            # Resource Node OpenAI 兼容网关：LiteLLM 会高频打 /api/llm/v1/*，详见 logs/resource_node.log
             if "/api/llm/v1/" in msg:
                 return False
         except Exception:
@@ -392,13 +392,13 @@ class _SuppressExecutorWebSocketUvicornErrorLog(logging.Filter):
 
 
 def _setup_resource_node_llm_access_file_logging() -> None:
-    """仅写 llmlogs/resource_node.log，不向上传播到控制台。"""
+    """仅写 logs/resource_node.log，不向上传播到控制台。"""
     log = logging.getLogger(RESOURCE_NODE_LLM_ACCESS_LOGGER)
     if log.handlers:
         return
     log.setLevel(logging.INFO)
     log.propagate = False
-    base = Path(__file__).resolve().parent / "llmlogs"
+    base = Path(__file__).resolve().parent / "logs"
     base.mkdir(parents=True, exist_ok=True)
     fh = logging.FileHandler(base / "resource_node.log", encoding="utf-8")
     fh.setFormatter(
@@ -417,7 +417,7 @@ def get_time_offset(start_time):
 MAX_STEPS = -1 if _FLOPS_AGENT_MAX_STEPS is None else int(_FLOPS_AGENT_MAX_STEPS)
 
 # -------------------- LLM Debug Logging --------------------
-# 仅用于 debug：把每次发给 LLM 的“原始请求负载”写入 llm_logs/ 下的独立文件。
+# 仅用于 debug：把每次发给 LLM 的“原始请求负载”写入 logs/llm_logs_raw/ 下的独立文件。
 # 默认关闭，避免长期落盘对话内容。
 # 主对话每步：chat_*_stream.json（请求，含 context_cache.dashscope_explicit_attempted）、
 # chat_*_stream_usage.json（流式结束后：百炼缓存命中/创建见 cached_tokens、cache_creation_input_tokens、effect）。
@@ -427,8 +427,8 @@ FLOPS_DEBUG_LLM_LOG_MAX_CHARS = 2_000_000  # 约 2M 字符上限（由 config.py
 
 
 def _llm_logs_dir() -> Path:
-    # 固定落在仓库根目录（与 server.py 同级）
-    return Path(__file__).resolve().parent / "llm_logs"
+    # 固定落在仓库根目录下的 logs/llm_logs_raw/（与 server.py 同级的 logs/）
+    return Path(__file__).resolve().parent / "logs" / "llm_logs_raw"
 
 
 def _truncate_for_llm_log(value: Any, *, max_chars: int) -> Any:
@@ -1273,7 +1273,7 @@ def _vision_capability_ok_response(test_kind: str, flat: Dict[str, Any]) -> Dict
 # stream_sink（也无 **kwargs），则只有「空 chunk + 最终返回值」；关心流式的工具加参数
 # stream_sink 或用 **kwargs 接收即可（见 _kwargs_with_stream_sink）。
 #
-# 构造 delta 可复用 llm.stream_delta。前端合并见 FlopsWeb mergeToolResultChunk。
+# 构造 delta 可复用 llm_system.stream_delta。前端合并见 FlopsWeb mergeToolResultChunk。
 # ---------------------------------------------------------------------------
 
 
@@ -2961,7 +2961,7 @@ def startup_event():
     uvicorn_access.addFilter(_SuppressNoisyUvicornAccessLog())
     logging.getLogger("uvicorn.error").addFilter(_SuppressExecutorWebSocketUvicornErrorLog())
     _setup_resource_node_llm_access_file_logging()
-    # 会话日志：聊天请求时写入 llmlogs/<user_id>/<conversation_id>.log，不打 stdout
+    # 会话日志：聊天请求时写入 logs/llm_logs/<user_id>/<conversation_id>.log，不打 stdout
     _setup_session_logging()
     # 加载 native skills（扫 native_skills/ 目录到内存）
     try:
@@ -3158,10 +3158,10 @@ register_android_update_routes(app, get_current_user_id, file_to_url)
 from releasing_system.cli import register_cli_release_routes
 register_cli_release_routes(app, get_current_user_id, file_to_url)
 
-from releasing_system.resource_node.app import register_resource_node_release_routes
+from releasing_system.resource_node_app import register_resource_node_release_routes
 register_resource_node_release_routes(app, get_current_user_id, file_to_url)
 
-from releasing_system.resource_node.cli import register_resource_node_cli_release_routes
+from releasing_system.resource_node_cli import register_resource_node_cli_release_routes
 register_resource_node_cli_release_routes(app, get_current_user_id, file_to_url)
 
 from releasing_system.catalog import register_release_catalog_routes
@@ -3536,7 +3536,7 @@ async def test_tool_stream(
         import random
         yield f"data: {json.dumps({'type': 'tool_call_start', 'index': INDEX, 'name': tool_name}, ensure_ascii=False)}\n\n"
         await asyncio.sleep(0)
-        # 可变长分块，模拟真实 LLM（参考 llmlogs 中 args_chunk 长度不一）
+        # 可变长分块，模拟真实 LLM（参考 logs/llm_logs 中 args_chunk 长度不一）
         start = 0
         while start < len(_args_str):
             chunk_len = min(len(_args_str) - start, max(2, int(random.gauss(8, 4))))
@@ -7258,7 +7258,7 @@ async def _admin_vision_test_subject_litellm_with_llm_logs(
     save_llm_logs: bool = True,
 ) -> Tuple[str, str]:
     """
-    管理端「被测」模型单次流式调用；默认在仓库 llm_logs/ 落盘（与 FLOPS_DEBUG_LLM_LOGS 无关），
+    管理端「被测」模型单次流式调用；默认在仓库 logs/llm_logs_raw/ 落盘（与 FLOPS_DEBUG_LLM_LOGS 无关），
     格式对齐主对话：*_stream.json（请求）、*_stream_usage.json（用量 + 聚合后的正文/thinking/finish_reason）。
     save_llm_logs=False 时跳过上述文件写入。
     """
@@ -7429,7 +7429,7 @@ async def admin_vision_test_catalog(user_id: str = Depends(get_current_user_id))
         "run_body_options": {
             "test_kind": "image_understanding | text_reading，默认 image_understanding；text_reading 使用账单截图与逐条数字裁判",
             "simulate_full_agent_context": "bool，true 时注入与主对话相同的长 system + 当前管理员记忆/SOUL，并附带全量「已打开」工具包对应的 tools（用于复现 vision+tools 问题）",
-            "save_llm_logs": "bool，默认 true；false 时不写入 llm_logs/admin_vision_test_*（仍返回 vision_test_run_id）",
+            "save_llm_logs": "bool，默认 true；false 时不写入 logs/llm_logs_raw/admin_vision_test_*（仍返回 vision_test_run_id）",
         },
         "llm_logs_note": "落盘文件名含 vision_test_kind 与 run_id，例如 admin_vision_test_image_understanding_<run>_stream*.json；与 FLOPS_DEBUG_LLM_LOGS 无关。",
     }
@@ -11084,7 +11084,7 @@ async def chat_stream(
     client_ip = _get_client_ip_from_request(http_request)
     session_log_file = None
     try:
-        base_dir = Path(__file__).resolve().parent / "llmlogs"
+        base_dir = Path(__file__).resolve().parent / "logs" / "llm_logs"
         user_dir = base_dir / _sanitize_log_path(user_id)
         user_dir.mkdir(parents=True, exist_ok=True)
         session_log_path = user_dir / (_sanitize_log_path(conversation_id) + ".log")

@@ -9,7 +9,7 @@
 
 关闭：环境变量 FLOPS_MEMORY_STEWARD=0（或 false/off/no）。
 每步最大工具轮数：FLOPS_MEMORY_STEWARD_MAX_TURNS（默认 8，按「对话→今日→近期→长期」各算一步）。
-文件日志：llmlogs/<user_id>/<conversation_id>_memstew.log（关闭：FLOPS_MEMORY_STEWARD_LOG=0）。
+文件日志：logs/llm_logs/<user_id>/<conversation_id>_memstew.log（关闭：FLOPS_MEMORY_STEWARD_LOG=0）。
 阶段路由：默认在跑主流程前由 LLM 决定落库深度（`FLOPS_MEMORY_STEWARD_PHASE_ROUTER`；可选 `legacy` 回退旧正则）。
 路由模型：`FLOPS_MEMORY_STEWARD_ROUTER_MODEL` 未设时与主对话模型相同。
 所用 steward 主流程模型与当前会话主模型一致（传入的 main_model_id / 用户所选模型）。
@@ -38,13 +38,13 @@ from agentf_system.storage import (
     get_agentf_text,
     set_agentf_text,
 )
-from llm.auxiliary_model import get_litellm_model_and_kwargs
-from llm.dashscope_cache import maybe_apply_dashscope_context_cache
+from llm_system.auxiliary_model import get_litellm_model_and_kwargs
+from llm_system.dashscope_cache import maybe_apply_dashscope_context_cache
 from usage_system.metering import parse_usage_from_chunk_or_response
 
 logger = logging.getLogger(__name__)
 
-# 写入 llmlogs/<user_id>/<conversation_id>_memstew.log；关闭：FLOPS_MEMORY_STEWARD_LOG=0
+# 写入 logs/llm_logs/<user_id>/<conversation_id>_memstew.log；关闭：FLOPS_MEMORY_STEWARD_LOG=0
 _MEMORY_TARGET_ENUM = ["day", "recent", "long"]
 
 # memory_apply_edit 专用保留 old_string（整串相等才触发，勿与普通片段混淆）
@@ -66,10 +66,10 @@ def _sanitize_log_path(s: str) -> str:
 
 def memstew_log_file_path(user_id: str, conversation_id: str) -> Path:
     """
-    记忆 steward 专用日志路径（与主会话 llmlogs/<uid>/<cid>.log 同目录，文件名 <cid>_memstew.log）。
+    记忆 steward 专用日志路径（与主会话 logs/llm_logs/<uid>/<cid>.log 同目录，文件名 <cid>_memstew.log）。
     """
-    # backend/ is one level below the project root; resolve up to root for the shared llmlogs dir
-    base = Path(__file__).resolve().parent.parent / "llmlogs"
+    # 此文件位于 backend/memory_system/，上溯 3 层到仓库根，再进入 logs/llm_logs/（与主会话日志同目录）
+    base = Path(__file__).resolve().parents[2] / "logs" / "llm_logs"
     u = _sanitize_log_path(user_id)
     c = _sanitize_log_path(conversation_id or "unknown")
     return base / u / f"{c}_memstew.log"
