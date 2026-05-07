@@ -38,4 +38,6 @@ alwaysApply: false
 
 ## 与 changelog 的关系
 
-- 用户可见文案见 `FlopsDesktop/.cursor/rules/changelog-style.mdc`。版本 bump 与 `changelog.json` 条目应在同一发行批次内对齐（可先 bump 再补 changelog，或同一 PR）。
+- **日常提交**：凡用户可见的改动合并进主干时，应**顺带**更新相应 `changelog.json`（**FlopsDesktop**：`FlopsDesktop/.cursor/rules/changelog-style.mdc`），**与是否即将发版无关**；避免把「写更新说明」堆到发版前再翻全库 diff。
+- 用户可见文案的写作规范见 `FlopsDesktop/.cursor/rules/changelog-style.mdc`。
+- **对外发版时**：版本 bump 与 `changelog.json` 中**该版本**条目须在**同一发行批次**内对齐（可先 bump 再补条目，或同一 PR）。
