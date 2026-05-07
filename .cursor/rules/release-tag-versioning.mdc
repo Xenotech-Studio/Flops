@@ -1,11 +1,10 @@
 ---
-description: 正式发布 Git tag、语义化版本号与可安装产物；含 Flops 主仓库对子模块版本 tag 的镜像命名与脚本。
+description: 正式发布 Git tag、语义化版本号、主仓库对 FlopsDesktop/FlopsMobile 子模块版本 tag 的镜像约定与镜像脚本；与 changelog-style 并列。
 globs:
   - "**/package.json"
   - "**/android/app/build.gradle"
   - "**/project.pbxproj"
   - "scripts/mirror-submodule-tags.py"
-  - "**/.gitmodules"
 alwaysApply: false
 ---
 
@@ -38,19 +37,16 @@ alwaysApply: false
 
 - 修改 **FlopsMobile（git submodule）** 并推送后，必须在 **Flops 主仓库**更新 submodule 指针 **并推送**，避免他人 `git clone --recursive` 得到悬空或未发布的 SHA。
 
-## Flops 主仓库镜像 tag（**版本 tag 由子仓库给出**）
+## 主仓库镜像子模块版本 tag
 
-- **来源**：Desktop 应用、CLI、Core 的发布 tag 打在 **FlopsDesktop**；Mobile 的发布 tag 打在 **FlopsMobile**。命名分别为：
-  - FlopsDesktop：**纯 semver** `x.y.z`（桌面应用）、**`cli-x.y.z`**、**`core-x.y.z`**
-  - FlopsMobile：**纯 semver** `x.y.z`
-- **子仓库不会自动让主仓库长出 tag**；主仓库需在子仓库 tag 已存在的前提下，用脚本把「子仓库某次提交 ↔ master 上首次指向该 gitlink 的提交（必要时沿子仓库 `main` 的 first-parent 递推）」落成主仓 tag。
-- **主仓库（Flops）命名**（与 `scripts/mirror-submodule-tags.py` 一致）：
-  - **`desktop/x.y.z`** — 对应 FlopsDesktop 应用 `x.y.z`
-  - **`desktop/cli-x.y.z`** — 对应 FlopsDesktop `cli-*`
-  - **`desktop/core-x.y.z`** — 对应 FlopsDesktop `core-*`
-  - **`mobile/x.y.z`** — 对应 FlopsMobile `x.y.z`
-- **操作**：在主仓库根目录执行 `python3 scripts/mirror-submodule-tags.py --apply`，再按输出对**列出的 tag** 执行 `git push origin --force …`。脚本**只创建/覆盖**上述名字的 tag，**不含**删除其它 tag 的逻辑。
-- **其它产品线**（如网页、server）若在主仓打 `web/*`、`server/*` 等，**勿占用** `desktop/*`、`mobile/*` 及 `desktop/cli-*`、`desktop/core-*`，以免下次跑镜像脚本时被 `-f` 盖写。
+- **约定**：在 **FlopsDesktop** / **FlopsMobile** 子仓库打的**对外版本 tag**，还应在 **Flops 主仓库**有对应 tag，指向「主仓库历史上首次纳入该子模块 commit（或按镜像规则等价纳入）」的 `master` 提交，便于整仓签出、发版对照与自动化。
+- **主仓库命名**（勿与网页版/server 等自管前缀冲突，另用如 `web/`、`server/` 等）：
+  - 桌面应用对外 semver（子仓 `x.y.z`）→ `desktop/x.y.z`
+  - CLI（子仓 `cli-x.y.z`）→ `desktop/cli-x.y.z`
+  - Core（子仓 `core-x.y.z`）→ `desktop/core-x.y.z`
+  - 移动端 semver（子仓 `x.y.z`）→ `mobile/x.y.z`
+- **自动化**：在主仓库根目录执行 `python3 scripts/mirror-submodule-tags.py --apply`，再按脚本提示将所列 `desktop/*`、`mobile/*` 推送到远端（必要时对单个 ref 使用 `--force`）。脚本**只创建/更新**上述名字的 tag，**不删除**其它标签；遗忘在主仓库打镜像 tag 时，补跑脚本即可对齐。
+- **维护**：子模块增加新的版本 tag 类型或命名空间时，应同步改脚本与本节约定。
 
 ## 与 changelog 的关系
 
