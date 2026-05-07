@@ -1,0 +1,672 @@
+"""
+Model catalog, pricing reference, and user model preference helpers.
+
+Extracted from server.py to break the 15k-line monolith.  All functions
+that reference Redis use ``app_state.redis_client_user`` (set at startup).
+"""
+import json
+import os
+from typing import Optional, Dict, List, Tuple, Any
+
+from fastapi import HTTPException
+
+import app_state
+
+try:
+    from tools.resource_node_manager import resource_node_hub as _resource_node_hub
+except Exception:
+    _resource_node_hub = None  # type: ignore
+
+try:
+    from tools.auxiliary_litellm import get_provider_from_model as _get_provider_from_model
+except Exception:
+    _get_provider_from_model = lambda m: "other"  # type: ignore
+
+
+# 生成文章测试用迷你模型（小模型、流式生成短文，可覆盖为 config.ARTICLE_GEN_TEST_MODEL）
+try:
+    from config import ARTICLE_GEN_TEST_MODEL as _ARTICLE_GEN_MODEL  # type: ignore
+except Exception:
+    _ARTICLE_GEN_MODEL = None
+ARTICLE_GEN_TEST_MODEL = _ARTICLE_GEN_MODEL or os.getenv("ARTICLE_GEN_TEST_MODEL") or "openrouter/google/gemini-2.0-flash-001"
+
+# 按供应商选文章生成迷你模型（与用户当前所选主模型同供应商）
+ARTICLE_GEN_MINI_MODEL_BY_PROVIDER = {
+    "openrouter": "openrouter/google/gemini-2.0-flash-001",
+    "minimax": "minimax/MiniMax-M2.5-highspeed",
+    "qwen": "dashscope/qwen-turbo",
+    "boundlessai": "boundlessai/Pro/MiniMaxAI/MiniMax-M2.5",
+    "deepseek": "deepseek/deepseek-v4-flash",
+    # flops：与主模型相同（见 _get_article_gen_model_for_user）
+}
+
+AVAILABLE_LITELLM_MODEL_MAP = {
+    # --- OpenRouter 文本（需 LITELLM_OPENROUTER_API_KEY；id 以 OpenRouter 模型清单为准）---
+    "Qwen Plus": "openrouter/qwen/qwen-plus",
+    "Qwen3 Max": "openrouter/qwen/qwen3-max",
+    "Qwen Max Thinking": "openrouter/qwen/qwen3-max-thinking",
+    "Qwen3 Coder Flash": "openrouter/qwen/qwen3-coder-flash",
+    "Claude Sonnet 4.6": "openrouter/anthropic/claude-sonnet-4.6",
+    "Claude Haiku 4.5": "openrouter/anthropic/claude-haiku-4.5",
+    "Claude Opus 4.5": "openrouter/anthropic/claude-opus-4.5",
+    # --- AI Prime Tech 文本模型（查表与维护见上方「AI Prime Tech」说明）---
+    "AIPrime Claude Opus 4.6": "aiprimetech/claude-opus-4-6",
+    "AIPrime Claude Sonnet 4.6": "aiprimetech/claude-sonnet-4-6",
+    "AIPrime Claude Haiku 4.5": "aiprimetech/claude-haiku-4-5-20251001",
+    "GPT-5.3 Chat": "openrouter/openai/gpt-5.3-chat",
+    "GPT-5.3 Codex": "openrouter/openai/gpt-5.3-codex",
+    "GPT-5.4": "openrouter/openai/gpt-5.4",
+    "GPT-5.4 Mini": "openrouter/openai/gpt-5.4-mini",
+    "GPT-4o Mini": "openrouter/openai/gpt-4o-mini",
+    "Kimi K2.6": "openrouter/moonshotai/kimi-k2.6",
+    "GLM 5.1": "openrouter/z-ai/glm-5.1",
+    "GLM 4.7": "openrouter/z-ai/glm-4.7",
+    "DeepSeek V3.2": "openrouter/deepseek/deepseek-v3.2",
+    "DeepSeek R1 0528": "openrouter/deepseek/deepseek-r1-0528",
+    "Gemini 2.5 Flash": "openrouter/google/gemini-2.5-flash",
+    "Gemini 2.5 Pro": "openrouter/google/gemini-2.5-pro",
+    "Gemini 3.1 Pro Preview": "openrouter/google/gemini-3.1-pro-preview",
+    "Grok 4.1 Fast": "openrouter/x-ai/grok-4.1-fast",
+    "Mistral Large 3": "openrouter/mistralai/mistral-large-2512",
+    "Mistral Small 3.2": "openrouter/mistralai/mistral-small-3.2-24b-instruct",
+    # --- MiniMax 文本模型（需配置 MINIMAX_API_KEY）---
+    "MiniMax M2.5": "minimax/MiniMax-M2.5",
+    "MiniMax M2.5 极速": "minimax/MiniMax-M2.5-highspeed",
+    "MiniMax M2.1": "minimax/MiniMax-M2.1",
+    "MiniMax M2.1 极速": "minimax/MiniMax-M2.1-highspeed",
+    "MiniMax M2": "minimax/MiniMax-M2",
+    # --- Qwen 直连 DashScope（需配置 DASHSCOPE_API_KEY）；模型 id 见上方「阿里云百炼模型名称」链接 ---
+    "Qwen Plus 直连": "dashscope/qwen-plus",
+    "Qwen 3.6 Plus 直连": "dashscope/qwen3.6-plus",
+    "Qwen Turbo 直连": "dashscope/qwen-turbo",
+    "Qwen Max 直连": "dashscope/qwen-max",
+    "Qwen3.5 27B 直连": "dashscope/qwen3.5-27b",
+    # --- DeepSeek 官方 API（需配置 DEEPSEEK_API_KEY；模型 id 以官网 GET /v1/models 或文档为准）---
+    "DeepSeek V4 Pro 直连": "deepseek/deepseek-v4-pro",
+    "DeepSeek V4 Flash 直连": "deepseek/deepseek-v4-flash",
+    "DeepSeek Chat 直连": "deepseek/deepseek-chat",
+    "DeepSeek Reasoner 直连": "deepseek/deepseek-reasoner",
+    # --- BoundlessAI 政府公益（需配置 BOUNDLESSAI_API_KEY，见 docs/boundlessai-api.md）---
+    "BoundlessAI MiniMax M2.5": "boundlessai/Pro/MiniMaxAI/MiniMax-M2.5",
+    "BoundlessAI GLM-5": "boundlessai/Pro/zai-org/GLM-5",
+    "BoundlessAI Kimi K2.5": "boundlessai/Pro/moonshotai/Kimi-K2.5",
+    "BoundlessAI GLM-4.7": "boundlessai/Pro/zai-org/GLM-4.7",
+    "BoundlessAI DeepSeek V3.2": "boundlessai/deepseek-ai/DeepSeek-V3.2",
+    "BoundlessAI DeepSeek V3.2 Pro": "boundlessai/Pro/deepseek-ai/DeepSeek-V3.2",
+    "BoundlessAI DeepSeek V3.1 Terminus": "boundlessai/deepseek-ai/DeepSeek-V3.1-Terminus",
+    "BoundlessAI DeepSeek V3.1 Terminus Pro": "boundlessai/Pro/deepseek-ai/DeepSeek-V3.1-Terminus",
+    "BoundlessAI Qwen3.5 397B": "boundlessai/Qwen/Qwen3.5-397B-A17B",
+    "BoundlessAI Qwen3.5 122B": "boundlessai/Qwen/Qwen3.5-122B-A10B",
+    "BoundlessAI Qwen3.5 35B": "boundlessai/Qwen/Qwen3.5-35B-A3B",
+    "BoundlessAI Qwen3.5 27B": "boundlessai/Qwen/Qwen3.5-27B",
+    "BoundlessAI Qwen3.5 9B": "boundlessai/Qwen/Qwen3.5-9B",
+    "BoundlessAI Qwen3.5 4B": "boundlessai/Qwen/Qwen3.5-4B",
+    "BoundlessAI DeepSeek R1": "boundlessai/deepseek-ai/DeepSeek-R1",
+    "BoundlessAI DeepSeek R1 Pro": "boundlessai/Pro/deepseek-ai/DeepSeek-R1",
+    "BoundlessAI DeepSeek V3": "boundlessai/deepseek-ai/DeepSeek-V3",
+    "BoundlessAI DeepSeek V3 Pro": "boundlessai/Pro/deepseek-ai/DeepSeek-V3",
+    "BoundlessAI MiniMax M2.1": "boundlessai/Pro/MiniMaxAI/MiniMax-M2.1",
+    "BoundlessAI Step 3.5 Flash": "boundlessai/stepfun-ai/Step-3.5-Flash",
+    "BoundlessAI Kimi K2 Thinking": "boundlessai/moonshotai/Kimi-K2-Thinking",
+    "BoundlessAI Kimi K2 Thinking Pro": "boundlessai/Pro/moonshotai/Kimi-K2-Thinking",
+    "BoundlessAI GLM-4.6": "boundlessai/zai-org/GLM-4.6",
+    "BoundlessAI KAT-Dev": "boundlessai/Kwaipilot/KAT-Dev",
+    "BoundlessAI Kimi K2 Instruct": "boundlessai/moonshotai/Kimi-K2-Instruct-0905",
+    "BoundlessAI Kimi K2 Instruct Pro": "boundlessai/Pro/moonshotai/Kimi-K2-Instruct-0905",
+    "BoundlessAI Qwen Next 80B Instruct": "boundlessai/Qwen/Qwen3-Next-80B-A3B-Instruct",
+    "BoundlessAI Qwen Next 80B Thinking": "boundlessai/Qwen/Qwen3-Next-80B-A3B-Thinking",
+    "BoundlessAI Ring-flash 2.0": "boundlessai/inclusionAI/Ring-flash-2.0",
+    "BoundlessAI Ling-flash 2.0": "boundlessai/inclusionAI/Ling-flash-2.0",
+    "BoundlessAI Ling-mini 2.0": "boundlessai/inclusionAI/Ling-mini-2.0",
+    "BoundlessAI 腾讯混元 MT 7B": "boundlessai/tencent/Hunyuan-MT-7B",
+    "BoundlessAI 字节 Seed 36B": "boundlessai/ByteDance-Seed/Seed-OSS-36B-Instruct",
+    "BoundlessAI GLM-4.5V": "boundlessai/zai-org/GLM-4.5V",
+    "BoundlessAI GLM-4.5 Air": "boundlessai/zai-org/GLM-4.5-Air",
+    "BoundlessAI Qwen3 Coder 30B": "boundlessai/Qwen/Qwen3-Coder-30B-A3B-Instruct",
+    "BoundlessAI Qwen3 Coder 480B": "boundlessai/Qwen/Qwen3-Coder-480B-A35B-Instruct",
+    "BoundlessAI Qwen3 30B Thinking": "boundlessai/Qwen/Qwen3-30B-A3B-Thinking-2507",
+    "BoundlessAI Qwen3 30B Instruct": "boundlessai/Qwen/Qwen3-30B-A3B-Instruct-2507",
+    "BoundlessAI Qwen3 235B Thinking": "boundlessai/Qwen/Qwen3-235B-A22B-Thinking-2507",
+    "BoundlessAI Qwen3 235B Instruct": "boundlessai/Qwen/Qwen3-235B-A22B-Instruct-2507",
+    "BoundlessAI 百度文心 4.5": "boundlessai/baidu/ERNIE-4.5-300B-A47B",
+    "BoundlessAI 腾讯混元 A13B": "boundlessai/tencent/Hunyuan-A13B-Instruct",
+    "BoundlessAI DeepSeek R1 蒸馏 Qwen 8B": "boundlessai/deepseek-ai/DeepSeek-R1-0528-Qwen3-8B",
+    "BoundlessAI Qwen3 32B": "boundlessai/Qwen/Qwen3-32B",
+    "BoundlessAI Qwen3 14B": "boundlessai/Qwen/Qwen3-14B",
+    "BoundlessAI Qwen3 8B": "boundlessai/Qwen/Qwen3-8B",
+    "BoundlessAI GLM-Z1 32B": "boundlessai/THUDM/GLM-Z1-32B-0414",
+    "BoundlessAI GLM-4 32B": "boundlessai/THUDM/GLM-4-32B-0414",
+    "BoundlessAI GLM-Z1 9B": "boundlessai/THUDM/GLM-Z1-9B-0414",
+    "BoundlessAI GLM-4 9B": "boundlessai/THUDM/GLM-4-9B-0414",
+    "BoundlessAI QwQ 32B": "boundlessai/Qwen/QwQ-32B",
+    "BoundlessAI R1 蒸馏 Qwen 32B": "boundlessai/deepseek-ai/DeepSeek-R1-Distill-Qwen-32B",
+    "BoundlessAI R1 蒸馏 Qwen 14B": "boundlessai/deepseek-ai/DeepSeek-R1-Distill-Qwen-14B",
+    "BoundlessAI R1 蒸馏 Qwen 7B": "boundlessai/deepseek-ai/DeepSeek-R1-Distill-Qwen-7B",
+    "BoundlessAI DeepSeek V2.5": "boundlessai/deepseek-ai/DeepSeek-V2.5",
+    "BoundlessAI Qwen2.5 Coder 32B": "boundlessai/Qwen/Qwen2.5-Coder-32B-Instruct",
+    "BoundlessAI Qwen2.5 72B 128K": "boundlessai/Qwen/Qwen2.5-72B-Instruct-128K",
+    "BoundlessAI Qwen2.5 72B": "boundlessai/Qwen/Qwen2.5-72B-Instruct",
+    "BoundlessAI Qwen2.5 32B": "boundlessai/Qwen/Qwen2.5-32B-Instruct",
+    "BoundlessAI Qwen2.5 14B": "boundlessai/Qwen/Qwen2.5-14B-Instruct",
+    "BoundlessAI Qwen2.5 7B": "boundlessai/Qwen/Qwen2.5-7B-Instruct",
+    "BoundlessAI Qwen2.5 Coder 7B": "boundlessai/Qwen/Qwen2.5-Coder-7B-Instruct",
+    "BoundlessAI InternLM2.5 7B": "boundlessai/internlm/internlm2_5-7b-chat",
+    "BoundlessAI Qwen2 7B": "boundlessai/Qwen/Qwen2-7B-Instruct",
+    "BoundlessAI GLM-4 9B Chat": "boundlessai/THUDM/glm-4-9b-chat",
+    "BoundlessAI LoRA Qwen2.5 32B": "boundlessai/LoRA/Qwen/Qwen2.5-32B-Instruct",
+    "BoundlessAI LoRA Qwen2.5 14B": "boundlessai/LoRA/Qwen/Qwen2.5-14B-Instruct",
+    "BoundlessAI Pro Qwen2.5 Coder 7B": "boundlessai/Pro/Qwen/Qwen2.5-Coder-7B-Instruct",
+    "BoundlessAI Pro Qwen2.5 7B": "boundlessai/Pro/Qwen/Qwen2.5-7B-Instruct",
+    "BoundlessAI LoRA Qwen2.5 72B": "boundlessai/LoRA/Qwen/Qwen2.5-72B-Instruct",
+    "BoundlessAI Pro Qwen2 7B": "boundlessai/Pro/Qwen/Qwen2-7B-Instruct",
+    "BoundlessAI LoRA Qwen2.5 7B": "boundlessai/LoRA/Qwen/Qwen2.5-7B-Instruct",
+    "BoundlessAI Pro GLM-4 9B Chat": "boundlessai/Pro/THUDM/glm-4-9b-chat",
+    # --- OpenRouter 免费档（报价以 OpenRouter 为准；以下 id 带 :free 多为 $0/M）---
+    "OpenRouter Free": "openrouter/free",
+    "Qwen3 Coder Free": "openrouter/qwen/qwen3-coder:free",
+    "Gemma 3 27B Free": "openrouter/google/gemma-3-27b-it:free",
+    "Llama 3.3 70B Free": "openrouter/meta-llama/llama-3.3-70b-instruct:free",
+    "GLM 4.5 Air Free": "openrouter/z-ai/glm-4.5-air:free",
+    "Hy3 Preview Free": "openrouter/tencent/hy3-preview:free",
+    # --- 本地 flops/<ollama> 由 Resource Node 上报并集动态注入 catalog，不在此写死 ---
+}
+
+# 模型价格参考（仅供参考，实际价格以供应商实时为准）。
+# value: 0 = 免费；dict = 按量计费，input/output 为美元/百万 tokens（$/M）
+MODEL_PRICE_REFERENCE = {
+    # 免费 / 名义免费（0 = 免费；:free 模型）
+    "openrouter/free": 0,
+    "openrouter/qwen/qwen3-coder:free": 0,
+    "openrouter/google/gemma-3-27b-it:free": 0,
+    "openrouter/meta-llama/llama-3.3-70b-instruct:free": 0,
+    "openrouter/z-ai/glm-4.5-air:free": 0,
+    "openrouter/tencent/hy3-preview:free": 0,
+    # flops/*、flopslocal/* 本地穿透：未单独列出的键在计价时按 0 处理（见 estimate_reference_cost_usd）
+    "flopslocal/llama3.2": 0,
+    # 按量计费（$/M input, $/M output，来自 OpenRouter 公开报价，仅供参考）
+    "openrouter/qwen/qwen-plus": {"input": 0.40, "output": 1.20},
+    "openrouter/qwen/qwen3-max": {"input": 0.78, "output": 3.90},
+    "openrouter/qwen/qwen3-max-thinking": {"input": 1.00, "output": 4.00},
+    "openrouter/qwen/qwen3-coder-flash": {"input": 0.20, "output": 0.98},
+    "openrouter/anthropic/claude-sonnet-4.6": {"input": 3.00, "output": 15.00},
+    "openrouter/anthropic/claude-haiku-4.5": {"input": 1.00, "output": 5.00},
+    "openrouter/anthropic/claude-opus-4.5": {"input": 5.00, "output": 25.00},
+    "openrouter/openai/gpt-5.3-chat": {"input": 1.75, "output": 14.00},
+    "openrouter/openai/gpt-5.3-codex": {"input": 1.75, "output": 14.00},
+    "openrouter/openai/gpt-5.4": {"input": 2.50, "output": 15.00},
+    "openrouter/openai/gpt-5.4-mini": {"input": 0.75, "output": 4.50},
+    "openrouter/openai/gpt-4o-mini": {"input": 0.15, "output": 0.60},
+    "openrouter/moonshotai/kimi-k2.6": {"input": 0.80, "output": 3.50},
+    "openrouter/z-ai/glm-5.1": {"input": 1.05, "output": 3.50},
+    "openrouter/z-ai/glm-4.7": {"input": 0.38, "output": 1.74},
+    "openrouter/deepseek/deepseek-v3.2": {"input": 0.26, "output": 0.38},
+    "openrouter/deepseek/deepseek-r1-0528": {"input": 0.50, "output": 2.15},
+    "openrouter/google/gemini-2.5-flash": {"input": 0.30, "output": 2.50},
+    "openrouter/google/gemini-2.5-pro": {"input": 1.25, "output": 10.00},
+    "openrouter/google/gemini-3.1-pro-preview": {"input": 2.00, "output": 12.00},
+    "openrouter/x-ai/grok-4.1-fast": {"input": 0.20, "output": 0.50},
+    "openrouter/mistralai/mistral-large-2512": {"input": 0.50, "output": 1.50},
+    "openrouter/mistralai/mistral-small-3.2-24b-instruct": {"input": 0.08, "output": 0.20},
+    # MiniMax 按量计费（$/M input, $/M output；来自官方/第三方公开报价，仅供参考，以 platform.minimaxi.com 为准）
+    "minimax/MiniMax-M2.5": {"input": 0.30, "output": 1.20},
+    "minimax/MiniMax-M2.5-highspeed": {"input": 0.30, "output": 2.40},
+    "minimax/MiniMax-M2.1": {"input": 0.27, "output": 0.95},
+    "minimax/MiniMax-M2.1-highspeed": {"input": 0.27, "output": 1.90},
+    "minimax/MiniMax-M2": {"input": 0.26, "output": 1.00},
+    # DashScope 直连（元/百万 token 换算为 $ 约数，以阿里云为准）
+    "dashscope/qwen-plus": {"input": 0.20, "output": 0.60},
+    # qwen3.6-plus：与 qwen-plus / qwen3.5-plus 等同档阶梯计价（元/百万 token），此处沿用 qwen-plus 的 $/M 粗算占位
+    "dashscope/qwen3.6-plus": {"input": 0.20, "output": 0.60},
+    "dashscope/qwen-turbo": {"input": 0.08, "output": 0.20},
+    "dashscope/qwen-max": {"input": 0.80, "output": 2.40},
+    # qwen3.5-27b：官方为阶梯计价且分地域；下列 $/M 非账单依据，仅为 Flops 用量估算占位。
+    # 未从控制台逐档抄表；曾按网传约 0.8/4.8 元每百万 Token、≈7 人民币/美元粗算。国际线路常见口径约 0.30/2.40 $/M，请以模型列表为准自行改数：
+    # https://help.aliyun.com/zh/model-studio/getting-started/models
+    "dashscope/qwen3.5-27b": {"input": 0.11, "output": 0.69},
+    # DeepSeek 官方（$/M，取文档 cache miss 与输出价作粗算参考；V4 含缓存阶价，以账单为准）
+    "deepseek/deepseek-v4-flash": {"input": 0.14, "output": 0.28},
+    "deepseek/deepseek-v4-pro": {"input": 1.74, "output": 3.48},
+    "deepseek/deepseek-chat": {"input": 0.14, "output": 0.28},
+    "deepseek/deepseek-reasoner": {"input": 0.14, "output": 0.28},
+    # BoundlessAI 政府公益项目，所有模型免费
+    "boundlessai/Pro/MiniMaxAI/MiniMax-M2.5": 0,
+    "boundlessai/Pro/zai-org/GLM-5": 0,
+    "boundlessai/Pro/moonshotai/Kimi-K2.5": 0,
+    "boundlessai/Pro/zai-org/GLM-4.7": 0,
+    "boundlessai/deepseek-ai/DeepSeek-V3.2": 0,
+    "boundlessai/Pro/deepseek-ai/DeepSeek-V3.2": 0,
+    "boundlessai/deepseek-ai/DeepSeek-V3.1-Terminus": 0,
+    "boundlessai/Pro/deepseek-ai/DeepSeek-V3.1-Terminus": 0,
+    "boundlessai/Qwen/Qwen3.5-397B-A17B": 0,
+    "boundlessai/Qwen/Qwen3.5-122B-A10B": 0,
+    "boundlessai/Qwen/Qwen3.5-35B-A3B": 0,
+    "boundlessai/Qwen/Qwen3.5-27B": 0,
+    "boundlessai/Qwen/Qwen3.5-9B": 0,
+    "boundlessai/Qwen/Qwen3.5-4B": 0,
+    "boundlessai/deepseek-ai/DeepSeek-R1": 0,
+    "boundlessai/Pro/deepseek-ai/DeepSeek-R1": 0,
+    "boundlessai/deepseek-ai/DeepSeek-V3": 0,
+    "boundlessai/Pro/deepseek-ai/DeepSeek-V3": 0,
+    "boundlessai/Pro/MiniMaxAI/MiniMax-M2.1": 0,
+    "boundlessai/stepfun-ai/Step-3.5-Flash": 0,
+    "boundlessai/moonshotai/Kimi-K2-Thinking": 0,
+    "boundlessai/Pro/moonshotai/Kimi-K2-Thinking": 0,
+    "boundlessai/zai-org/GLM-4.6": 0,
+    "boundlessai/Kwaipilot/KAT-Dev": 0,
+    "boundlessai/moonshotai/Kimi-K2-Instruct-0905": 0,
+    "boundlessai/Pro/moonshotai/Kimi-K2-Instruct-0905": 0,
+    "boundlessai/Qwen/Qwen3-Next-80B-A3B-Instruct": 0,
+    "boundlessai/Qwen/Qwen3-Next-80B-A3B-Thinking": 0,
+    "boundlessai/inclusionAI/Ring-flash-2.0": 0,
+    "boundlessai/inclusionAI/Ling-flash-2.0": 0,
+    "boundlessai/inclusionAI/Ling-mini-2.0": 0,
+    "boundlessai/tencent/Hunyuan-MT-7B": 0,
+    "boundlessai/ByteDance-Seed/Seed-OSS-36B-Instruct": 0,
+    "boundlessai/zai-org/GLM-4.5V": 0,
+    "boundlessai/zai-org/GLM-4.5-Air": 0,
+    "boundlessai/Qwen/Qwen3-Coder-30B-A3B-Instruct": 0,
+    "boundlessai/Qwen/Qwen3-Coder-480B-A35B-Instruct": 0,
+    "boundlessai/Qwen/Qwen3-30B-A3B-Thinking-2507": 0,
+    "boundlessai/Qwen/Qwen3-30B-A3B-Instruct-2507": 0,
+    "boundlessai/Qwen/Qwen3-235B-A22B-Thinking-2507": 0,
+    "boundlessai/Qwen/Qwen3-235B-A22B-Instruct-2507": 0,
+    "boundlessai/baidu/ERNIE-4.5-300B-A47B": 0,
+    "boundlessai/tencent/Hunyuan-A13B-Instruct": 0,
+    "boundlessai/deepseek-ai/DeepSeek-R1-0528-Qwen3-8B": 0,
+    "boundlessai/Qwen/Qwen3-32B": 0,
+    "boundlessai/Qwen/Qwen3-14B": 0,
+    "boundlessai/Qwen/Qwen3-8B": 0,
+    "boundlessai/THUDM/GLM-Z1-32B-0414": 0,
+    "boundlessai/THUDM/GLM-4-32B-0414": 0,
+    "boundlessai/THUDM/GLM-Z1-9B-0414": 0,
+    "boundlessai/THUDM/GLM-4-9B-0414": 0,
+    "boundlessai/Qwen/QwQ-32B": 0,
+    "boundlessai/deepseek-ai/DeepSeek-R1-Distill-Qwen-32B": 0,
+    "boundlessai/deepseek-ai/DeepSeek-R1-Distill-Qwen-14B": 0,
+    "boundlessai/deepseek-ai/DeepSeek-R1-Distill-Qwen-7B": 0,
+    "boundlessai/deepseek-ai/DeepSeek-V2.5": 0,
+    "boundlessai/Qwen/Qwen2.5-Coder-32B-Instruct": 0,
+    "boundlessai/Qwen/Qwen2.5-72B-Instruct-128K": 0,
+    "boundlessai/Qwen/Qwen2.5-72B-Instruct": 0,
+    "boundlessai/Qwen/Qwen2.5-32B-Instruct": 0,
+    "boundlessai/Qwen/Qwen2.5-14B-Instruct": 0,
+    "boundlessai/Qwen/Qwen2.5-7B-Instruct": 0,
+    "boundlessai/Qwen/Qwen2.5-Coder-7B-Instruct": 0,
+    "boundlessai/internlm/internlm2_5-7b-chat": 0,
+    "boundlessai/Qwen/Qwen2-7B-Instruct": 0,
+    "boundlessai/THUDM/glm-4-9b-chat": 0,
+    "boundlessai/LoRA/Qwen/Qwen2.5-32B-Instruct": 0,
+    "boundlessai/LoRA/Qwen/Qwen2.5-14B-Instruct": 0,
+    "boundlessai/Pro/Qwen/Qwen2.5-Coder-7B-Instruct": 0,
+    "boundlessai/Pro/Qwen/Qwen2.5-7B-Instruct": 0,
+    "boundlessai/LoRA/Qwen/Qwen2.5-72B-Instruct": 0,
+    "boundlessai/Pro/Qwen/Qwen2-7B-Instruct": 0,
+    "boundlessai/LoRA/Qwen/Qwen2.5-7B-Instruct": 0,
+    "boundlessai/Pro/THUDM/glm-4-9b-chat": 0,
+}
+
+DEFAULT_MODEL_ALLOWLIST_IDS = [
+    "openrouter/qwen/qwen-plus",
+    "openrouter/openai/gpt-4o-mini",
+    "openrouter/anthropic/claude-haiku-4.5",
+    "openrouter/google/gemini-2.5-flash",
+    "openrouter/free",
+    "openrouter/deepseek/deepseek-r1-0528",
+    "openrouter/qwen/qwen3-coder:free",
+    "openrouter/google/gemma-3-27b-it:free",
+    "openrouter/tencent/hy3-preview:free",
+    "deepseek/deepseek-v4-pro",
+    "deepseek/deepseek-v4-flash",
+    "deepseek/deepseek-chat",
+    "deepseek/deepseek-reasoner",
+]
+
+# 服务端默认模型（用户未选择时、API 的 default_model 等），与默认 allowlist 首项一致
+LITELLM_MODEL = DEFAULT_MODEL_ALLOWLIST_IDS[0]
+
+_allowlist_ids = DEFAULT_MODEL_ALLOWLIST_IDS.copy()
+
+
+def _normalize_available_models(raw_models, fallback_model: str):
+    normalized = []
+
+    if isinstance(raw_models, str):
+        raw_items = [item.strip() for item in raw_models.split(",")]
+    elif isinstance(raw_models, (list, tuple, set)):
+        raw_items = [str(item).strip() for item in raw_models]
+    else:
+        raw_items = []
+
+    for item in raw_items:
+        if item and item not in normalized:
+            normalized.append(item)
+
+    if fallback_model and fallback_model not in normalized:
+        normalized.append(fallback_model)
+
+    return normalized if normalized else [fallback_model]
+
+
+AVAILABLE_LITELLM_MODELS = _normalize_available_models(list(AVAILABLE_LITELLM_MODEL_MAP.values()), LITELLM_MODEL)
+MODEL_ID_TO_LABEL = {model_id: label for label, model_id in AVAILABLE_LITELLM_MODEL_MAP.items()}
+STATIC_CATALOG_MODEL_IDS = set(AVAILABLE_LITELLM_MODEL_MAP.values())
+
+
+def get_flops_online_model_ids() -> list:
+    """当前已连接 Resource Node 上报的 flops/<ollama> 并集（排序）。"""
+    return (_resource_node_hub.get_flops_model_union() if _resource_node_hub else [])
+
+
+def build_all_models_catalog_map() -> dict:
+    """
+    打勾用全量 catalog：静态云端 + 在线 Resource Node 的 flops 并集。
+    flops 可用模型不在 AVAILABLE_LITELLM_MODEL_MAP 中写死。
+    """
+    out = dict(AVAILABLE_LITELLM_MODEL_MAP)
+    for mid in get_flops_online_model_ids():
+        short = mid[len("flops/") :] if mid.startswith("flops/") else mid
+        label = f"Flops · {short}"
+        base_label = label
+        n = 2
+        while label in out:
+            label = f"{base_label} ({n})"
+            n += 1
+        out[label] = mid
+    return out
+
+
+def _label_for_model_id_in_catalog(model_id: str, catalog: dict) -> str:
+    for lab, m in catalog.items():
+        if m == model_id:
+            return lab
+    return model_id
+
+
+# 仅 allowlist 内的模型参与下拉与选择（Model allowlist）
+ENABLED_LITELLM_MODEL_MAP = {
+    label: mid for label, mid in AVAILABLE_LITELLM_MODEL_MAP.items() if mid in _allowlist_ids
+}
+_fallback_enabled = (
+    LITELLM_MODEL if LITELLM_MODEL in _allowlist_ids else (_allowlist_ids[0] if _allowlist_ids else LITELLM_MODEL)
+)
+ENABLED_LITELLM_MODELS = _normalize_available_models(list(ENABLED_LITELLM_MODEL_MAP.values()), _fallback_enabled)
+
+def _get_model_pref_key(user_id: str) -> str:
+    return f"user_model_pref:{user_id}"
+
+
+def _get_user_allowlist_key(user_id: str) -> str:
+    return f"user_model_allowlist:{user_id}"
+
+
+# 供应商 allowlist 单一配置：key 与 model_id 前缀（LiteLLM 路由首段）一致；label 供客户端展示（GET /api/models/config）
+_ALLOWLIST_PROVIDER_CATALOG_RAW = (
+    ("openrouter", "OpenRouter"),
+    ("minimax", "MiniMax"),
+    ("dashscope", "DashScope（Qwen 直连）"),
+    ("deepseek", "DeepSeek 官方 API"),
+    ("boundlessai", "BoundlessAI"),
+    ("aiprimetech", "aiprime"),
+    ("flops", "Flops Resource Node"),
+    ("other", "其他"),
+)
+KNOWN_ALLOWLIST_PROVIDER_KEYS = tuple(p[0] for p in _ALLOWLIST_PROVIDER_CATALOG_RAW)
+PROVIDER_ALLOWLIST_CATALOG = [{"key": k, "label": lbl} for k, lbl in _ALLOWLIST_PROVIDER_CATALOG_RAW]
+_PROVIDER_ALLOWLIST_KEY_SET = frozenset(KNOWN_ALLOWLIST_PROVIDER_KEYS)
+_LEGACY_PROVIDER_ALLOWLIST_LABEL_TO_KEY = {lbl: k for k, lbl in _ALLOWLIST_PROVIDER_CATALOG_RAW}
+
+
+def _normalize_provider_allowlist_token(raw: object) -> str | None:
+    """将请求体或 Redis 中的单条供应商项转为 canonical key；无法识别则 None。"""
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    if s in _PROVIDER_ALLOWLIST_KEY_SET:
+        return s
+    low = s.lower()
+    if low in _PROVIDER_ALLOWLIST_KEY_SET:
+        return low
+    legacy = _LEGACY_PROVIDER_ALLOWLIST_LABEL_TO_KEY.get(s)
+    if legacy:
+        return legacy
+    return None
+
+
+def _get_allowlist_provider_key(model_id: str) -> str:
+    """从 model_id 推断供应商 key（与路由前缀一致），用于与用户 allowlist 求交。"""
+    if not model_id or not isinstance(model_id, str):
+        return "other"
+    mid = str(model_id).strip()
+    if mid.startswith("openrouter/"):
+        return "openrouter"
+    if mid.startswith("flops/"):
+        return "flops"
+    if mid.startswith("minimax/"):
+        return "minimax"
+    if mid.startswith("dashscope/"):
+        return "dashscope"
+    if mid.startswith("deepseek/"):
+        return "deepseek"
+    if mid.startswith("boundlessai/"):
+        return "boundlessai"
+    if mid.startswith("aiprimetech/"):
+        return "aiprimetech"
+    return "other"
+
+
+def _get_user_provider_allowlist_key(user_id: str) -> str:
+    return f"user_provider_allowlist:{user_id}"
+
+
+def get_user_provider_allowlist(user_id: str) -> list:
+    """供应商 allowlist（canonical key 列表）；Redis 未设置过则视为全部允许。"""
+    full = list(KNOWN_ALLOWLIST_PROVIDER_KEYS)
+    if not app_state.redis_client_user:
+        return full
+    rkey = _get_user_provider_allowlist_key(user_id)
+    if not app_state.redis_client_user.exists(rkey):
+        return full
+    raw = app_state.redis_client_user.get(rkey)
+    if not raw:
+        return full
+    try:
+        items = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
+    except Exception:
+        return full
+    if not isinstance(items, list) or len(items) == 0:
+        return full
+    seen: set = set()
+    for x in items:
+        k = _normalize_provider_allowlist_token(x)
+        if k:
+            seen.add(k)
+    if not seen:
+        return full
+    final = [k for k in KNOWN_ALLOWLIST_PROVIDER_KEYS if k in seen]
+    had_non_key_token = any(str(x).strip() not in _PROVIDER_ALLOWLIST_KEY_SET for x in items)
+    if had_non_key_token:
+        try:
+            app_state.redis_client_user.set(rkey, json.dumps(final).encode("utf-8"))
+        except Exception:
+            pass
+    return final
+
+
+def set_user_provider_allowlist(user_id: str, providers: list) -> list:
+    if not app_state.redis_client_user:
+        raise HTTPException(status_code=500, detail="Redis user client not ready")
+    seen: set = set()
+    for x in providers or []:
+        k = _normalize_provider_allowlist_token(x)
+        if k:
+            seen.add(k)
+    if not seen:
+        raise HTTPException(
+            status_code=400,
+            detail="provider allowlist must contain at least one known provider key "
+            "(e.g. openrouter, flops, other)",
+        )
+    ordered = [k for k in KNOWN_ALLOWLIST_PROVIDER_KEYS if k in seen]
+    rkey = _get_user_provider_allowlist_key(user_id)
+    app_state.redis_client_user.set(rkey, json.dumps(ordered).encode("utf-8"))
+    return ordered
+
+
+def get_user_allowlist(user_id: str) -> list:
+    """返回当前用户的 allowlist（模型 ID 列表）。未设置过则使用 DEFAULT_MODEL_ALLOWLIST_IDS。"""
+    default_ids = DEFAULT_MODEL_ALLOWLIST_IDS.copy()
+    if not app_state.redis_client_user:
+        return default_ids
+    key = _get_user_allowlist_key(user_id)
+    if not app_state.redis_client_user.exists(key):
+        return default_ids
+    raw = app_state.redis_client_user.get(key)
+    if not raw:
+        return default_ids
+    try:
+        ids = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
+    except Exception:
+        return default_ids
+    if not isinstance(ids, list) or len(ids) == 0:
+        return default_ids
+    # 静态云端 id 或已保存的 flops/*（勾选可保留，下线后不丢）
+    valid: list = []
+    for x in ids:
+        s = str(x).strip()
+        if not s:
+            continue
+        if s in STATIC_CATALOG_MODEL_IDS:
+            valid.append(s)
+        elif s.startswith("flops/") and len(s) > len("flops/"):
+            valid.append(s)
+    return valid if valid else default_ids
+
+
+def set_user_allowlist(user_id: str, model_ids: list) -> list:
+    """设置当前用户的 allowlist。model_ids 须为当前全量 catalog（含在线 flops 并集）中的 ID。返回保存后的列表。"""
+    if not app_state.redis_client_user:
+        raise HTTPException(status_code=500, detail="Redis user client not ready")
+    catalog = build_all_models_catalog_map()
+    catalog_values = set(catalog.values())
+    ids = [str(x).strip() for x in (model_ids or []) if str(x).strip() in catalog_values]
+    if not ids:
+        raise HTTPException(status_code=400, detail="allowlist must contain at least one model id from the catalog")
+    key = _get_user_allowlist_key(user_id)
+    app_state.redis_client_user.set(key, json.dumps(ids).encode("utf-8"))
+    return ids
+
+
+def _get_enabled_models_for_user(user_id: str) -> tuple:
+    """
+    返回 (enabled_map, enabled_list)。enabled_map 为 label->id，enabled_list 为 id 列表。
+    可见条件（AND）：模型在用户 model allowlist 内；供应商在用户 provider allowlist 内；
+    flops/* 还须当前在线并集中存在。
+    若 strict 交集为空，则放宽「供应商 allowlist」再算一遍，最后仍为空则用原静态回退（避免无模型可选）。
+    """
+    catalog = build_all_models_catalog_map()
+    allowlist_ids = get_user_allowlist(user_id)
+    allowset = set(allowlist_ids)
+    online_flops = set(get_flops_online_model_ids())
+    provider_allow = frozenset(get_user_provider_allowlist(user_id))
+
+    def fill_enabled(require_provider_gate: bool) -> dict:
+        em: dict = {}
+        for label, mid in catalog.items():
+            if mid not in allowset:
+                continue
+            if require_provider_gate:
+                pkey = _get_allowlist_provider_key(mid)
+                if pkey not in provider_allow:
+                    continue
+            if str(mid).startswith("flops/"):
+                if mid not in online_flops:
+                    continue
+            em[label] = mid
+        return em
+
+    enabled_map = fill_enabled(True)
+    if not enabled_map:
+        enabled_map = fill_enabled(False)
+
+    if not enabled_map:
+        # 交集为空：回退到允许列表中第一个非 flops，否则全局默认（避免前端无任何可选项）
+        fallback = next((x for x in allowlist_ids if not str(x).startswith("flops/")), None) or LITELLM_MODEL
+        if fallback in STATIC_CATALOG_MODEL_IDS:
+            lab = MODEL_ID_TO_LABEL.get(fallback, fallback)
+            enabled_map = {lab: fallback}
+        else:
+            enabled_map = {MODEL_ID_TO_LABEL.get(LITELLM_MODEL, LITELLM_MODEL): LITELLM_MODEL}
+
+    vals = list(enabled_map.values())
+    fb = vals[0] if vals else LITELLM_MODEL
+    enabled_list = _normalize_available_models(vals, fb)
+    return enabled_map, enabled_list
+
+
+def get_user_selected_model(user_id: str) -> str:
+    """返回当前用户所选模型；须在「可切换列表」enabled_list 内，否则回退到默认。"""
+    _, enabled_list = _get_enabled_models_for_user(user_id)
+    default_model = enabled_list[0] if enabled_list else LITELLM_MODEL
+    if not app_state.redis_client_user:
+        return default_model
+
+    key = _get_model_pref_key(user_id)
+    if app_state.redis_client_user.exists(key):
+        value = app_state.redis_client_user.get(key)
+        value = value.decode("utf-8") if isinstance(value, bytes) else str(value)
+        value = value.strip()
+        if value in enabled_list:
+            return value
+    return default_model
+
+
+# 按「当前用户所选模型的供应商」选文章生成用迷你模型（与主模型同供应商，避免跨供应商 key）
+def _get_article_gen_model_for_user(user_id: str) -> str:
+    """返回与当前用户所选模型同供应商的迷你模型，用于 generate_article_test。"""
+    selected = get_user_selected_model(user_id)
+    provider = _get_provider_from_model(selected)
+    if provider == "flops":
+        return selected
+    return ARTICLE_GEN_MINI_MODEL_BY_PROVIDER.get(provider) or ARTICLE_GEN_TEST_MODEL
+
+
+def get_model_config_payload(user_id: str) -> dict:
+    """返回模型配置；available_models 为可切换模型（model allow ∩ provider allow ∩ flops 在线）。"""
+    catalog = build_all_models_catalog_map()
+    enabled_map, enabled_list = _get_enabled_models_for_user(user_id)
+    allowlist_ids = get_user_allowlist(user_id)
+    provider_allowlist = get_user_provider_allowlist(user_id)
+    selected = get_user_selected_model(user_id)
+    selected_label = _label_for_model_id_in_catalog(selected, catalog)
+    return {
+        "available_models": enabled_map,
+        "all_models": catalog,
+        "allowlist_ids": allowlist_ids,
+        "allowlist_provider_keys": provider_allowlist,
+        "allowlist_provider_catalog": PROVIDER_ALLOWLIST_CATALOG,
+        "flops_online_model_ids": get_flops_online_model_ids(),
+        "model_price_reference": MODEL_PRICE_REFERENCE,
+        "selected_model": selected,
+        "selected_model_label": selected_label,
+        "default_model": LITELLM_MODEL,
+    }
+
+
+def set_user_selected_model(user_id: str, model_name: str) -> str:
+    _, enabled_list = _get_enabled_models_for_user(user_id)
+    model = (model_name or "").strip()
+    if not model:
+        raise HTTPException(status_code=400, detail="model is required")
+    if model not in enabled_list:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"model '{model}' is not in your current switcher list "
+                "(model allowlist ∩ provider allowlist ∩ online for flops)"
+            ),
+        )
+    if not app_state.redis_client_user:
+        raise HTTPException(status_code=500, detail="Redis user client not ready")
+
+    app_state.redis_client_user.set(_get_model_pref_key(user_id), model)
+    return model

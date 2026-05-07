@@ -1,0 +1,38 @@
+"""
+Shared mutable application state — set at startup, read everywhere.
+
+server.py creates the Redis clients and assigns them here during @app.on_event("startup").
+All helper modules and routers import this module and read `app_state.redis_client_user`
+(and `app_state.redis_client`) at call time, so they always see the live value.
+"""
+from typing import Optional
+
+from fastapi import Header, HTTPException
+
+try:
+    from redis import Redis
+except ImportError:
+    Redis = None  # type: ignore
+
+# db=21: business data (cloud drive, etc.)
+redis_client: Optional["Redis"] = None
+
+# db=7: user data (users, conversations, tokens, etc.)
+redis_client_user: Optional["Redis"] = None
+
+
+def get_current_user_id(authorization: str = Header(None)) -> str:
+    """FastAPI dependency: extracts user_id from Bearer token via app_state.redis_client_user."""
+    if not authorization:
+        raise HTTPException(status_code=401, detail="Authorization header is required")
+    if not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Invalid authorization format")
+    token = authorization[7:]
+    r = redis_client_user
+    if not r:
+        raise HTTPException(status_code=503, detail="Redis not ready")
+    from user_system import get_user_id_from_token
+    user_id = get_user_id_from_token(token, r)
+    if not user_id:
+        raise HTTPException(status_code=403, detail="Invalid access token")
+    return user_id
