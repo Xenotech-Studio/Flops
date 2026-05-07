@@ -172,7 +172,7 @@ from resource_node.api import (
 from resource_node.manager import iter_chat_completion_sse_via_resource_node, resource_node_hub
 from llm.dashscope_cache import maybe_apply_dashscope_context_cache as _maybe_apply_dashscope_context_cache
 from llm.reasoning_wire import extract_canonical_reasoning_text, wire_assistant_messages_for_model
-from tools.usage_metering import (
+from usage.metering import (
     ConversationUsageTracker,
     context_cache_effect_label,
     extract_context_cache_stats_from_usage,
@@ -182,7 +182,7 @@ from tools.usage_metering import (
     set_conversation_usage_tracker,
     stream_extra_kwargs_for_usage,
 )
-from tools.usage_aggregation import accumulate_user_usage_for_request, fetch_user_usage_summary
+from usage.aggregation import accumulate_user_usage_for_request, fetch_user_usage_summary
 from llm.conversation_compress import (
     await_context_compaction_if_past_hard_limit,
     build_context_projection_l1_for_api,
