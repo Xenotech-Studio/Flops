@@ -10,7 +10,7 @@ import json
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 import app_state
-from usage.aggregation import fetch_user_usage_summary
+from usage_system.aggregation import fetch_user_usage_summary
 
 router = APIRouter()
 get_current_user_id = app_state.get_current_user_id

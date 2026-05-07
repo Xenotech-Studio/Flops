@@ -19,7 +19,7 @@ from collections import defaultdict
 from typing import Any
 
 from common.proxy_config import get_playwright_proxy, get_proxy_url
-from usage.metering import parse_usage_from_chunk_or_response, report_llm_usage, stream_extra_kwargs_for_usage
+from usage_system.metering import parse_usage_from_chunk_or_response, report_llm_usage, stream_extra_kwargs_for_usage
 
 logger = logging.getLogger(__name__)
 

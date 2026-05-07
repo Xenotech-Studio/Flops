@@ -13,7 +13,7 @@ from fastapi import HTTPException
 import app_state
 
 try:
-    from resource_node.manager import resource_node_hub as _resource_node_hub
+    from resource_node_system.manager import resource_node_hub as _resource_node_hub
 except Exception:
     _resource_node_hub = None  # type: ignore
 

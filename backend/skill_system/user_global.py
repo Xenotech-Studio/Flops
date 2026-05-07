@@ -1,7 +1,7 @@
 """
 用户全局技能虚拟文件系统（Redis-backed，db=7）
 
-每个用户独立存储；Native skill 不在此，由 skills.native 管理。
+每个用户独立存储；Native skill 不在此，由 skill_system.native 管理。
 
 Redis key 格式：
   global_skill:{user_id}:{slug}       → JSON 技能记录（含 skill_md_body）

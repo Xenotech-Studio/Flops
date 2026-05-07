@@ -16,8 +16,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from zoneinfo import ZoneInfo
 
-import skills.clawhub.client
-import skills.clawhub.scrape
+import skill_system.clawhub.client
+import skill_system.clawhub.scrape
 
 logger = logging.getLogger(__name__)
 
@@ -38,7 +38,7 @@ _scheduler_started = False
 
 
 def normalize_site_key(site: str) -> str:
-    return skills.clawhub.client._normalize_site_for_registry_cache(site)
+    return skill_system.clawhub.client._normalize_site_for_registry_cache(site)
 
 
 def canonical_hot_sort(user_sort: Optional[str]) -> Optional[str]:
@@ -208,7 +208,7 @@ async def run_hot_crawl(redis_client: Any, *, site: str, trigger: str) -> Dict[s
     """
     对各 canonical sort 跑 Playwright 抓取并写入 Redis。调用方须已持有 crawl_lock。
     """
-    site_resolved = (site or "").strip() or skills.clawhub.client.DEFAULT_CLAWHUB_SITE
+    site_resolved = (site or "").strip() or skill_system.clawhub.client.DEFAULT_CLAWHUB_SITE
     site_key = normalize_site_key(site_resolved)
     lim = scrape_limit()
     headless = os.environ.get("FLOPS_CLAWHUB_HOT_CACHE_HEADLESS", "1").strip().lower() not in (
@@ -218,7 +218,7 @@ async def run_hot_crawl(redis_client: Any, *, site: str, trigger: str) -> Dict[s
     )
     sort_results: List[Dict[str, Any]] = []
     for cs in CANONICAL_SORTS:
-        scrape = await skills.clawhub.scrape.scrape_clawhub_skills_directory(
+        scrape = await skill_system.clawhub.scrape.scrape_clawhub_skills_directory(
             site=site_resolved,
             sort=cs,
             limit=lim,
@@ -269,7 +269,7 @@ async def try_start_background_crawl(redis_client: Any, *, site: str, trigger: s
     """
     if not redis_client:
         return {"started": False, "busy": False, "error": "no redis"}
-    site_resolved = (site or "").strip() or skills.clawhub.client.DEFAULT_CLAWHUB_SITE
+    site_resolved = (site or "").strip() or skill_system.clawhub.client.DEFAULT_CLAWHUB_SITE
     site_key = normalize_site_key(site_resolved)
     owner = f"{trigger}:{uuid.uuid4().hex}"
     acquired = await asyncio.to_thread(acquire_crawl_lock, redis_client, site_key, owner)
@@ -291,7 +291,7 @@ async def try_start_background_crawl(redis_client: Any, *, site: str, trigger: s
 async def run_scheduled_hot_crawl_if_stale(redis_client: Any) -> None:
     if not redis_client:
         return
-    site = skills.clawhub.client.DEFAULT_CLAWHUB_SITE
+    site = skill_system.clawhub.client.DEFAULT_CLAWHUB_SITE
     site_key = normalize_site_key(site)
     today = beijing_today_str()
     meta = await asyncio.to_thread(read_meta, redis_client, site_key)
@@ -312,7 +312,7 @@ async def run_scheduled_hot_crawl_if_stale(redis_client: Any) -> None:
 
 
 def admin_status_payload(redis_client: Any, site: Optional[str] = None) -> Dict[str, Any]:
-    site_resolved = (site or "").strip() or skills.clawhub.client.DEFAULT_CLAWHUB_SITE
+    site_resolved = (site or "").strip() or skill_system.clawhub.client.DEFAULT_CLAWHUB_SITE
     site_key = normalize_site_key(site_resolved)
     meta = read_meta(redis_client, site_key) if redis_client else None
     busy = is_crawl_locked(redis_client, site_key) if redis_client else False
@@ -363,7 +363,7 @@ async def scheduler_loop(redis_client: Any) -> None:
         except Exception:
             logger.exception("clawhub hot cache scheduled tick failed")
         try:
-            import skills.clawhub.skill_detail_cache as _sdc
+            import skill_system.clawhub.skill_detail_cache as _sdc
 
             asyncio.create_task(_sdc.run_scheduled_refresh(redis_client))
         except Exception:

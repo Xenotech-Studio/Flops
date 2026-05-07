@@ -11,7 +11,7 @@ try:
 except Exception:
     _CFG_MIN = None
 
-from releases.catalog import compare_semver
+from releasing_system.catalog import compare_semver
 
 _DEFAULT_MIN = "0.0.0"
 

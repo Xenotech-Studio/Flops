@@ -14,7 +14,7 @@ from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, HTTPException, Request, WebSocket
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from resource_node.manager import (
+from resource_node_system.manager import (
     ResourceNodeConnection,
     decode_stream_delta_b64,
     iter_chat_completion_sse_via_resource_node,
