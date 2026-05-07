@@ -952,7 +952,7 @@ def ensure_agent_soul_file_exists(r: "Redis | None", user_id: str, agent_id: str
         return False
     if (cur or "").strip():
         return True
-    from llm.prompts import DEFAULT_SOUL_SEED_FOR_NEW_USER
+    from llm_system.prompts import DEFAULT_SOUL_SEED_FOR_NEW_USER
 
     set_agentf_text(r, uid, f"{aid}/SOUL.md", DEFAULT_SOUL_SEED_FOR_NEW_USER)
     return True
@@ -980,7 +980,7 @@ def ensure_user_has_at_least_one_agentf_soul(r: "Redis | None", user_id: str) ->
     _maybe_reconcile_legacy_to_agent_records(r, uid)
     if _list_agent_ids_from_set(r, uid):
         return
-    from llm.prompts import DEFAULT_SOUL_SEED_FOR_NEW_USER
+    from llm_system.prompts import DEFAULT_SOUL_SEED_FOR_NEW_USER
 
     set_agentf_text(r, uid, "default/SOUL.md", DEFAULT_SOUL_SEED_FOR_NEW_USER)
 
@@ -1026,7 +1026,7 @@ def resolve_conversation_bound_agent_id(
 
     if changed:
         k = redis_key if redis_key else f"conversation:{uid}:{cid}"
-        from llm.conversation_store import save_merged_conversation
+        from conversation_system.store import save_merged_conversation
 
         save_merged_conversation(r, k, conv_data)
     return chosen, changed
@@ -1044,7 +1044,7 @@ def get_agent_memory_system_section_text(
     主对话注入：MEMORY（长期）、MEMORY_RECENT（近期）；不注入近七日按日块（按日仅由记忆 steward 维护并对照）。
     与同 agent 的 SOUL 及 extra_reference_text（一般为称呼 + 记忆之后的整段平台 system）去重后再注入。
     """
-    from llm.prompts import format_agent_memory_system_section
+    from llm_system.prompts import format_agent_memory_system_section
 
     uid = (user_id or "").strip()
     aid = (agent_id or "").strip()
