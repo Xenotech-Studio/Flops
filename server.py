@@ -1346,7 +1346,7 @@ def _skill_registry_tool_limit(raw: Any, default: int = 25, cap: int = 200) -> i
     return max(1, min(cap, n))
 
 
-async def _skills.registry_dispatch(function_name: str, arguments: Any) -> Dict[str, Any]:
+async def _skills_registry_dispatch(function_name: str, arguments: Any) -> Dict[str, Any]:
     """服务端直连 registry 的发现类工具（不经过执行端）。"""
     args = arguments if isinstance(arguments, dict) else {}
     proxy = None
@@ -1696,7 +1696,7 @@ async def execute_tool(
                 "required_package_name": pkg_name,
                 "hint": '先调用 open_tool_packages(package_paths=["/tools/skills"]) 打开「Skills 工具包」后再重试。',
             }
-        return await _skills.registry_dispatch(function_name, arguments)
+        return await _skills_registry_dispatch(function_name, arguments)
 
     # ── 云端全局技能工具（纯服务端，无需 executor）──────────────────────────
     if function_name in ("invoke_skill", "list_global_skills", "install_global_skill"):
@@ -8740,7 +8740,7 @@ def _handle_invoke_skill(
 
 # ── /tools/skills 搜索路由中加 redis_client 透传 ─────────────────────────────
 
-async def _skills.registry_dispatch_with_redis(function_name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+async def _skills_registry_dispatch_with_redis(function_name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
     """带 redis_client 参数的 registry dispatch（FlopsHub 需要 Redis）。"""
     args = arguments if isinstance(arguments, dict) else {}
     reg = str(args.get("registry") or "clawhub").strip().lower()
