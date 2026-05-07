@@ -6581,6 +6581,39 @@ LOCAL_EXECUTOR_TOOLS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "local_flowdrive_download",
+            "description": (
+                "在本执行端把 FlowDrive 网盘文件或腾讯云 COS 直链下载到本机磁盘。"
+                "ref 接受多种形态："
+                "(1) 自身网盘路径（可选前导 `/`），如 `公司资料/产品手册.pdf`；"
+                "(2) `drive://<userid|~>/<path>`（`~` 表示当前登录用户）；"
+                "(3) `id=<UUID>`（严格、不含斜杠的 UUID 直引）；"
+                "(4) FlowDrive 网页 URL `https://drive.xenotech.studio/<userid>/<path>`（跨用户须命中 publicShare 链）；"
+                "(5) 腾讯云 COS HTTPS 直链（`*.myqcloud.com`，可不需登录态）。"
+                "**禁止**：`drive://` 缺省 userid（必须显式给）、裸 UUID（必须用 `id=<UUID>` 形式）、其他域名 URL。"
+                "output_path 可选；未给定时按 FlowDrive 元数据中的文件名落到 cwd；指向已有目录则在其下按推断文件名落盘。"
+                "用于把指定网盘资源（自己的 / 别人公开分享的 / 直链）固定下载到这台执行端。需 executor.files.write。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "executor_id": {"type": "string", "description": "可选。目标执行端 device_id；多机时传或已 select 默认端。"},
+                    "ref": {
+                        "type": "string",
+                        "description": "上述 5 种形态之一。例：`公司资料/foo.pdf`、`drive://steven/公司/x.pdf`、`drive://~/公司/x.pdf`、`id=6f9d8a3e-1c2b-4f5a-9abc-1234567890ab`、`https://drive.xenotech.studio/steven/公司/x.pdf`、`https://flowdrive-12345.cos.ap-shanghai.myqcloud.com/raw/x.bin?sign=...`。",
+                    },
+                    "output_path": {
+                        "type": "string",
+                        "description": "可选。本地保存路径（绝对或相对工作区根）。若指向已有目录，则在其下按推断文件名落盘；不传则以推断文件名落到 cwd。",
+                    },
+                },
+                "required": ["ref"],
+            },
+        },
+    },
 ]
 
 # 每个本地工具所需能力（由执行端上报 capabilities）
@@ -6592,6 +6625,7 @@ LOCAL_TOOL_CAPABILITY_REQUIREMENTS = {
     "local_edit_file": ["executor.files.write"],
     "local_file_to_attachment_url": ["executor.files.read"],
     "local_url_to_workspace_file": ["executor.files.write"],
+    "local_flowdrive_download": ["executor.files.write"],
     "local_detect_run_summary": ["executor.project.run_summary"],
     "install_skill_on_executor": ["executor.skills.install"],
     "invoke_skill_on_executor": ["executor.skills.invoke"],
@@ -6626,6 +6660,7 @@ LOCAL_EXECUTOR_TOOLS_BY_DOMAIN = {
         "local_progress_test",
     ],
     "/tools/on_executor/coding": ["local_cursor_agent", "local_cursor_agent_list_sessions"],
+    "/tools/flowdrive": ["local_flowdrive_download"],
 }
 
 
