@@ -8,7 +8,7 @@ import json
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional
 
-from tools.usage_metering import merge_usage_stats
+from usage.metering import merge_usage_stats
 
 USAGE_KEY_PREFIX = "flops_usage_v1"
 
