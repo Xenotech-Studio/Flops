@@ -1,6 +1,6 @@
 """
 搜索引擎与有目标阅读的 handler，均属 /tools/web_search 工具包（注册路径；实现代码仍在 tools/search_engine/）。
-API Key 与模型由 server 按 tools.auxiliary_litellm（web_read）注入，与主对话同供应商的小模型。
+API Key 与模型由 server 按 llm.auxiliary_model（web_read）注入，与主对话同供应商的小模型。
 无显示器/显卡的 Linux 服务器上请传 headless=True（或依赖自动检测：无 DISPLAY 时默认 headless）。
 部署时需安装：pip install playwright && playwright install chromium；部分 Linux 需先执行 playwright install-deps。
 """

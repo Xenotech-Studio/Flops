@@ -28,7 +28,7 @@ import itertools
 from urllib.parse import unquote, urlencode
 
 from terminal_output_normalize import normalize_tool_result_terminal_fields
-from flops_chat_v2_stream_coalescer import ChatV2StreamCoalescer, sse_inject_replay_cursor
+from llm.stream_coalescer import ChatV2StreamCoalescer, sse_inject_replay_cursor
 
 import httpx
 from collections import deque
@@ -155,7 +155,7 @@ from tools.search_engine import (
     read_page_subagent_handler,
     multi_web_search_handler,
 )
-from tools.auxiliary_litellm import (
+from llm.auxiliary_model import (
     auxiliary_task_litellm_bundle,
     get_auxiliary_model_id as _get_auxiliary_model_id,
     get_litellm_api_key as _get_litellm_api_key,
@@ -170,8 +170,8 @@ from tools.resource_node_api import (
     _sanitize_body_for_ollama_proxy,
 )
 from tools.resource_node_manager import iter_chat_completion_sse_via_resource_node, resource_node_hub
-from tools.dashscope_context_cache import maybe_apply_dashscope_context_cache as _maybe_apply_dashscope_context_cache
-from tools.llm_reasoning_wire import extract_canonical_reasoning_text, wire_assistant_messages_for_model
+from llm.dashscope_cache import maybe_apply_dashscope_context_cache as _maybe_apply_dashscope_context_cache
+from llm.reasoning_wire import extract_canonical_reasoning_text, wire_assistant_messages_for_model
 from tools.usage_metering import (
     ConversationUsageTracker,
     context_cache_effect_label,
@@ -183,7 +183,7 @@ from tools.usage_metering import (
     stream_extra_kwargs_for_usage,
 )
 from tools.usage_aggregation import accumulate_user_usage_for_request, fetch_user_usage_summary
-from tools.conversation_context_compress import (
+from llm.conversation_compress import (
     await_context_compaction_if_past_hard_limit,
     build_context_projection_l1_for_api,
     build_llm_messages_with_context_projection,
@@ -193,12 +193,12 @@ from tools.conversation_context_compress import (
     repair_stale_context_summary,
     schedule_async_compaction_if_idle,
 )
-from tools.llm_history_export import (
+from llm.history_export import (
     build_admin_llm_export_how,
     build_llm_messages_with_read_pages_stripped,
     tool_calls_name_first_in_messages,
 )
-from tools.conversation_redis_store import (
+from llm.conversation_store import (
     add_conversation_to_flowtask_folder,
     add_conversation_to_flowtask_project,
     count_conversations_in_flowtask_folder,
@@ -263,7 +263,7 @@ from tools.flowdoc.tools import (
     write_doc_as_md_handler,
 )
 from tools.stream_test import typer_test_handler, progress_test_handler, generate_article_test_handler
-from prompts import (
+from llm.prompts import (
     build_chat_system_prompt_content,
     build_platform_system_body_for_memory_dedupe,
     build_runtime_context_dict,
@@ -286,7 +286,7 @@ from agentf_storage import (
     get_agent_memory_system_section_text,
 )
 from agent_field_templates import build_agent_field_templates_payload
-from memory_steward import (
+from llm.memory_steward import (
     append_memstew_log,
     resolve_memory_steward_requested_phases_sync,
     run_memory_steward_after_turn_sync,
@@ -1273,7 +1273,7 @@ def _vision_capability_ok_response(test_kind: str, flat: Dict[str, Any]) -> Dict
 # stream_sink（也无 **kwargs），则只有「空 chunk + 最终返回值」；关心流式的工具加参数
 # stream_sink 或用 **kwargs 接收即可（见 _kwargs_with_stream_sink）。
 #
-# 构造 delta 可复用 tools.stream_delta。前端合并见 FlopsWeb mergeToolResultChunk。
+# 构造 delta 可复用 llm.stream_delta。前端合并见 FlopsWeb mergeToolResultChunk。
 # ---------------------------------------------------------------------------
 
 
