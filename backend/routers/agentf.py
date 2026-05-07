@@ -15,7 +15,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import PlainTextResponse
 
 import app_state
-from agentf_storage import (
+from agentf.storage import (
     get_agentf_text,
     set_agentf_text,
     get_agent_profile,
@@ -26,7 +26,7 @@ from agentf_storage import (
     normalize_agentf_file_param,
     max_chars_for_path,
 )
-from agent_field_templates import build_agent_field_templates_payload
+from agentf.field_templates import build_agent_field_templates_payload
 
 router = APIRouter()
 get_current_user_id = app_state.get_current_user_id

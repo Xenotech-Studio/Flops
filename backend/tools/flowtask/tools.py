@@ -10,7 +10,7 @@ from typing import Optional, List, Dict, Set, Tuple
 import logging
 
 from tools.flowtask.client import get_tasks_from_flowtask, get_projects_from_flowtask
-from tools.utils import truncate_tool_output
+from common.output_truncate import truncate_tool_output
 
 logger = logging.getLogger(__name__)
 

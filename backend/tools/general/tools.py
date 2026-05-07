@@ -8,7 +8,7 @@ import urllib.request
 from datetime import datetime as dt, date
 from typing import Optional, Tuple
 
-from tools.utils import truncate_tool_output
+from common.output_truncate import truncate_tool_output
 
 # 农历库（可选依赖）：pip install zhdate
 try:

@@ -25,7 +25,7 @@ def main():
     url = f"{base}?q={urllib.parse.quote_plus(query)}"
 
     try:
-        from tools.proxy_config import get_proxy_url
+        from common.proxy_config import get_proxy_url
     except ImportError:
         get_proxy_url = lambda engine: None
 

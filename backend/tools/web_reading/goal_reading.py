@@ -31,7 +31,7 @@ logger = logging.getLogger(__name__)
 
 # 网络代理（与搜索工具一致，读页也默认走代理）
 try:
-    from tools.proxy_config import get_playwright_proxy, get_proxy_url as _get_proxy_url
+    from common.proxy_config import get_playwright_proxy, get_proxy_url as _get_proxy_url
 except Exception:
     _get_proxy_url = lambda: None
     get_playwright_proxy = lambda: None

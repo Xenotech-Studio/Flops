@@ -27,7 +27,7 @@ import inspect
 import itertools
 from urllib.parse import unquote, urlencode
 
-from terminal_output_normalize import normalize_tool_result_terminal_fields
+from common.terminal_normalize import normalize_tool_result_terminal_fields
 from llm.stream_coalescer import ChatV2StreamCoalescer, sse_inject_replay_cursor
 
 import httpx
@@ -218,7 +218,7 @@ from llm.conversation_store import (
     save_merged_conversation,
     update_root_meta_active_summary_id,
 )
-from tools.cowriter_layout import apply_cowriter_layout_after_flowdoc_tool
+from llm.cowriter_layout import apply_cowriter_layout_after_flowdoc_tool
 from tools.flowdoc.client import get_item as flowdoc_client_get_item
 from tools.flowdoc.paper_tools import (
     TOOL_DOC_PAPER_BAKE_HTML,
@@ -269,7 +269,7 @@ from llm.prompts import (
     build_runtime_context_dict,
     normalize_client_context_payload,
 )
-from agentf_storage import (
+from agentf.storage import (
     get_agentf_text,
     set_agentf_text,
     get_soul_text_for_agent,
@@ -285,14 +285,14 @@ from agentf_storage import (
     resolve_conversation_bound_agent_id,
     get_agent_memory_system_section_text,
 )
-from agent_field_templates import build_agent_field_templates_payload
+from agentf.field_templates import build_agent_field_templates_payload
 from llm.memory_steward import (
     append_memstew_log,
     resolve_memory_steward_requested_phases_sync,
     run_memory_steward_after_turn_sync,
 )
 try:
-    from tools.proxy_config import get_proxy_url as get_llm_proxy_url
+    from common.proxy_config import get_proxy_url as get_llm_proxy_url
 except Exception:
     get_llm_proxy_url = lambda: None  # 无 proxy_config 时主对话不走代理
 
@@ -3169,7 +3169,7 @@ from releases.catalog import register_release_catalog_routes
 register_release_catalog_routes(app)
 
 # APNs 推送（iOS）：登记 device token + 调试下发
-from flops_push_apns import register_push_apns_routes
+from common.push_apns import register_push_apns_routes
 
 register_push_apns_routes(app, get_current_user_id)
 
@@ -3177,7 +3177,7 @@ register_push_apns_routes(app, get_current_user_id)
 @app.get("/api/executor/compatibility")
 async def api_executor_compatibility():
     """公开：当前服务器要求的最低执行器（Core）版本，供客户端展示或自检。"""
-    from executor_compat import MIN_SUPPORTED_CORE_VERSION
+    from common.executor_compat import MIN_SUPPORTED_CORE_VERSION
 
     return {"min_supported_core_version": MIN_SUPPORTED_CORE_VERSION}
 
@@ -7877,7 +7877,7 @@ async def admin_context_compress_detail(
 
 # -------------------- Chatbot APIs --------------------
 # Redis 结构说明（对话相关，使用 redis_client_user，db=7）：
-# - 键：agent:{user_id}:{agent_id} -> JSON 逻辑 agent（含 soul 等）；user_agents:{user_id} -> SET of agent_id（列举用，见 agentf_storage）
+# - 键：agent:{user_id}:{agent_id} -> JSON 逻辑 agent（含 soul 等）；user_agents:{user_id} -> SET of agent_id（列举用，见 agentf.storage）
 # - 兼容：旧键 agentf:{user_id}/{agent_id}/SOUL.md 与 agentf:{user_id}/SOUL.md 会在 SET 为空时 reconcile 或按 agent 读取时迁入并删除；API 仍为 GET|POST /api/agentf?file=
 # - 对话存储（详见 tools/conversation_redis_store.py）：根键 conversation:{user_id}:{conversation_id} 仅存元数据 JSON；
 #   每条消息为 message:{user_id}:{conversation_id}:{msg_id}，顺序表 conversation:...:message_order；
@@ -8282,7 +8282,7 @@ async def ws_executor(websocket: WebSocket):
         if not token or not device_id:
             await websocket.send_json({"type": "auth_fail", "error": "access_token and device_id required"})
             return
-        from executor_compat import is_core_version_supported
+        from common.executor_compat import is_core_version_supported
 
         core_raw = msg.get("core_version")
         core_reported = None

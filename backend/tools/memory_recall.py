@@ -15,7 +15,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import litellm
 
-from agentf_storage import (
+from agentf.storage import (
     get_agent_memory_recall_corpus_blocks,
     is_valid_bound_agent_id,
     read_agent_memory_text_by_recall_source,
@@ -23,7 +23,7 @@ from agentf_storage import (
 )
 from llm.auxiliary_model import auxiliary_task_litellm_bundle
 from llm.conversation_store import load_merged_conversation, parse_conversation_key
-from tools.utils import truncate_tool_output
+from common.output_truncate import truncate_tool_output
 
 _MAX_KEYWORDS = 12
 _MIN_KW_LEN = 2
