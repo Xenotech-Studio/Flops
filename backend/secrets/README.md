@@ -29,6 +29,7 @@
 
 CI / 本地脚本通过 ASC API 上传 IPA 到 TestFlight / App Store 用。
 
+- **存放位置**：`FlopsMobile/secrets/AuthKey_YYYYYYYYYY.p8`（归属 FlopsMobile 子仓库，不在本目录）
 - **用途**：`FlopsMobile/scripts/build-and-upload-ios.js` 通过 `FlopsMobile/ios-upload-config.json` 的 `ASC_API_KEY_PATH` 读取，调用 `xcrun altool --upload-app --apiKey ...` 上传 build
 - **签发位置**：[App Store Connect → Users and Access → Integrations](https://appstoreconnect.apple.com/access/integrations) → Team Keys
 - **Key ID**：`YYYYYYYYYY`
@@ -37,7 +38,7 @@ CI / 本地脚本通过 ASC API 上传 IPA 到 TestFlight / App Store 用。
 - **配套配置**（在 `FlopsMobile/ios-upload-config.json`）：
   - `ASC_API_KEY_ID = "YYYYYYYYYY"`
   - `ASC_ISSUER_ID = "00000000-0000-0000-0000-000000000000"`
-  - `ASC_API_KEY_PATH = "../secrets/AuthKey_YYYYYYYYYY.p8"`
+  - `ASC_API_KEY_PATH = "secrets/AuthKey_YYYYYYYYYY.p8"`
 - **有效期**：永久（除非主动 revoke）
 - **revoke 后果**：CI 无法上传新 build；TestFlight 上已发布给 testers 的 build / App Store 上架的 app 不受影响
 
