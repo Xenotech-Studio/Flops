@@ -113,10 +113,10 @@ FLOPS_CONTEXT_COMPRESS_VERBATIM_MIN_TAIL_MESSAGES = 20
 # --------------------
 # APNs（Apple Push Notification service）— iOS 后台/锁屏推送
 # --------------------
-# 私钥（.p8，从 Apple Developer 「Keys」生成的 APNs Auth Key），与 firebase JSON 同放 secrets/。
+# 私钥（.p8，从 Apple Developer 「Keys」生成的 APNs Auth Key），与 firebase JSON 同放 backend/secrets/。
 # Key ID = 文件名 AuthKey_<KEYID>.p8；Team ID 在 Apple Developer 账号右上角；Bundle ID 与 iOS 工程一致。
 # import os
-# APNS_AUTH_KEY_PATH = os.path.join("secrets", "AuthKey_XXXXXXXXXX.p8")
+# APNS_AUTH_KEY_PATH = os.path.join("backend", "secrets", "AuthKey_XXXXXXXXXX.p8")
 # APNS_KEY_ID = "XXXXXXXXXX"
 # APNS_TEAM_ID = "XXXXXXXXXX"
 # APNS_BUNDLE_ID = "com.xenotech.FlopsMobile"
