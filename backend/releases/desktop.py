@@ -1,12 +1,15 @@
 """
-FlopsResourceNode 桌面应用自动更新：版本元数据与安装包托管、API 路由。
+桌面端自动更新：版本元数据与安装包托管、API 路由。
 - win32：单文件 .exe。
-- darwin：需同时上传 .zip（应用内更新）与 .dmg（Web 下载），artifact=zip / artifact=dmg；仅当两者都存在时该版本才展示且参与更新；latest-mac.yml 返回 zip，Web 下载按钮返回 dmg。
-Redis：resource_node_releases（集合）、resource_node_release:{version}:{platform}（darwin 时存 filename/cos_url 为 zip，filename_dmg/cos_url_dmg 为 dmg）。
+- darwin-arm64 / darwin-x64：Mac 分架构；均需同时上传 .zip（应用内更新）与 .dmg（Web 下载），artifact=zip / artifact=dmg；
+  仅当两者都存在时该版本才展示且参与更新。历史键 darwin 在进程启动时迁移为 darwin-arm64（视为 Apple 芯片）。
+- /api/desktop-update/latest-mac.yml → Apple 芯片；/api/desktop-update-mac-x64/latest-mac.yml → Intel（electron-updater 仍拉 latest-mac.yml）。
+Redis：desktop_releases（集合）、desktop_release:{version}:{platform}（Mac 时 filename/cos_url 为 zip，filename_dmg/cos_url_dmg 为 dmg）。
 """
 
 import json
 import re
+import threading
 from datetime import datetime, timezone
 from typing import Any, Callable, Optional
 
@@ -22,14 +25,47 @@ except Exception:
 
 ADMIN_USER_IDS = tuple(_ADMIN_USER_IDS)
 
-RESOURCE_NODE_COS_FOLDER = "flops-resource-node"
+DESKTOP_COS_FOLDER = "flops-desktop"
 PLATFORM_WIN32 = "win32"
-PLATFORM_DARWIN = "darwin"
-PLATFORMS = (PLATFORM_WIN32, PLATFORM_DARWIN)
-EXT_TO_PLATFORM = {".exe": PLATFORM_WIN32, ".dmg": PLATFORM_DARWIN, ".zip": PLATFORM_DARWIN}
-PLATFORM_LABEL = {PLATFORM_WIN32: "Windows", PLATFORM_DARWIN: "Mac"}
+PLATFORM_LEGACY_DARWIN = "darwin"
+PLATFORM_DARWIN_ARM64 = "darwin-arm64"
+PLATFORM_DARWIN_X64 = "darwin-x64"
+PLATFORMS = (PLATFORM_WIN32, PLATFORM_DARWIN_ARM64, PLATFORM_DARWIN_X64)
+EXT_TO_PLATFORM = {".exe": PLATFORM_WIN32}
+PLATFORM_LABEL = {
+    PLATFORM_WIN32: "Windows",
+    PLATFORM_DARWIN_ARM64: "Mac（Apple 芯片）",
+    PLATFORM_DARWIN_X64: "Mac（Intel）",
+}
 ARTIFACT_ZIP = "zip"
 ARTIFACT_DMG = "dmg"
+
+_desktop_legacy_migrate_lock = threading.Lock()
+_desktop_legacy_migrated = False
+
+
+def ensure_desktop_darwin_migrated(redis_client) -> None:
+    """进程内至多执行一次：将历史 darwin 键迁到 darwin-arm64。"""
+    global _desktop_legacy_migrated
+    if not redis_client or _desktop_legacy_migrated:
+        return
+    with _desktop_legacy_migrate_lock:
+        if _desktop_legacy_migrated:
+            return
+        migrate_legacy_desktop_darwin_to_arm64(redis_client)
+        _desktop_legacy_migrated = True
+
+
+def _is_darwin_platform(platform: str) -> bool:
+    return platform in (PLATFORM_DARWIN_ARM64, PLATFORM_DARWIN_X64)
+
+
+def normalize_desktop_platform_param(plat: str) -> str:
+    """将 API 入参中的历史值 darwin 视为 darwin-arm64。"""
+    p = (plat or "").strip().lower()
+    if p == PLATFORM_LEGACY_DARWIN:
+        return PLATFORM_DARWIN_ARM64
+    return p
 
 
 def _merge_optional_desktop_metadata(
@@ -41,7 +77,7 @@ def _merge_optional_desktop_metadata(
     core_changelog_json: Optional[str],
 ) -> None:
     """合并随包 Core 版本与 changelog 字段，并在提供 core_changelog_json 时 upsert Core 元数据。"""
-    from release_catalog import upsert_core_release_meta
+    from releases.catalog import upsert_core_release_meta
 
     if bundled_core_version is not None and str(bundled_core_version).strip():
         release_data["bundled_core_version"] = str(bundled_core_version).strip()
@@ -62,7 +98,7 @@ def _merge_optional_desktop_metadata(
 
 
 def _decorate_desktop_release_row(redis_client, data: dict) -> dict:
-    from release_catalog import enrich_record_with_core_meta
+    from releases.catalog import enrich_record_with_core_meta
 
     row = dict(data)
     acj = row.get("artifact_changelog_json") or ""
@@ -81,6 +117,52 @@ def _decode_str(raw: Any) -> str:
     return str(raw)
 
 
+def migrate_legacy_desktop_darwin_to_arm64(redis_client) -> None:
+    """将 Redis 中 desktop_release:{v}:darwin 与集合成员 v:darwin 迁移为 darwin-arm64（已有 darwin-arm64 时仅删除遗留键）。"""
+    if not redis_client:
+        return
+    try:
+        members = list(redis_client.smembers("desktop_releases"))
+    except Exception:
+        return
+    for raw in members:
+        comp = _decode_str(raw)
+        if ":" not in comp:
+            continue
+        version, suffix = comp.split(":", 1)
+        if suffix != PLATFORM_LEGACY_DARWIN:
+            continue
+        old_key = _release_key(version, PLATFORM_LEGACY_DARWIN)
+        new_member = f"{version}:{PLATFORM_DARWIN_ARM64}"
+        new_key = _release_key(version, PLATFORM_DARWIN_ARM64)
+        if not redis_client.exists(old_key):
+            try:
+                redis_client.srem("desktop_releases", raw)
+            except Exception:
+                pass
+            continue
+        if redis_client.exists(new_key):
+            try:
+                redis_client.delete(old_key)
+                redis_client.srem("desktop_releases", raw)
+            except Exception:
+                pass
+            continue
+        try:
+            payload = redis_client.get(old_key)
+            data = json.loads(payload) if payload else {}
+        except Exception:
+            data = {}
+        data["platform"] = PLATFORM_DARWIN_ARM64
+        try:
+            redis_client.set(new_key, json.dumps(data))
+            redis_client.delete(old_key)
+            redis_client.srem("desktop_releases", raw)
+            redis_client.sadd("desktop_releases", new_member)
+        except Exception:
+            pass
+
+
 def require_admin(redis_client, user_id: str) -> None:
     """仅管理员可访问；否则 raise 403。"""
     if not redis_client:
@@ -94,7 +176,7 @@ def require_admin(redis_client, user_id: str) -> None:
 
 
 def _release_key(version: str, platform: str) -> str:
-    return f"resource_node_release:{version}:{platform}"
+    return f"desktop_release:{version}:{platform}"
 
 
 def _version_tuple(version: str) -> tuple:
@@ -109,7 +191,7 @@ def _version_tuple(version: str) -> tuple:
 
 
 def get_platform_from_filename(filename: str) -> Optional[str]:
-    """根据文件名后缀返回 win32 或 darwin，无法识别返回 None。.zip 视为 darwin（mac 应用内更新用）。"""
+    """根据文件名后缀仅能可靠识别 .exe → win32。.dmg/.zip 必须随表单传 platform（darwin-arm64 / darwin-x64）。"""
     if not filename:
         return None
     fn = filename.lower()
@@ -128,10 +210,11 @@ def get_latest_yml_content(redis_client, platform: str) -> str:
     """返回指定平台已发布版本中最新版本的 latest.yml 正文。无发布版本时抛出 HTTPException。macOS 仅返回 zip 的地址（应用内更新必须用 zip）。"""
     if not redis_client:
         raise HTTPException(status_code=503, detail="Service unavailable")
+    ensure_desktop_darwin_migrated(redis_client)
     if platform not in PLATFORMS:
         raise HTTPException(status_code=400, detail="Invalid platform")
     candidates = []
-    for raw in redis_client.smembers("resource_node_releases"):
+    for raw in redis_client.smembers("desktop_releases"):
         comp = _decode_str(raw)
         if ":" not in comp:
             continue
@@ -144,7 +227,7 @@ def get_latest_yml_content(redis_client, platform: str) -> str:
         data = json.loads(redis_client.get(key))
         if not data.get("published"):
             continue
-        if platform == PLATFORM_DARWIN and not _is_darwin_release_complete(data):
+        if _is_darwin_platform(platform) and not _is_darwin_release_complete(data):
             continue
         candidates.append((version, data))
     if not candidates:
@@ -152,7 +235,7 @@ def get_latest_yml_content(redis_client, platform: str) -> str:
     version, data = max(candidates, key=lambda t: _version_tuple(t[0]))
     ext = ".exe" if platform == PLATFORM_WIN32 else ".zip"
     release_date = data.get("release_date") or data.get("uploaded_at") or datetime.now(timezone.utc).isoformat()
-    path_val = data.get("filename") or f"FlopsResourceNode-{version}{ext}"
+    path_val = data.get("filename") or f"FlopsDesktop-{version}{ext}"
     sha512 = data.get("sha512") or ""
     size = data.get("size") or 0
     is_admin = "true" if platform == PLATFORM_WIN32 else "false"
@@ -174,7 +257,8 @@ def get_download_url(redis_client, filename: str) -> Optional[str]:
     """根据安装包文件名查找 COS 下载 URL。macOS 支持按 zip 或 dmg 文件名分别返回对应 URL（更新用 zip，Web 下载用 dmg）。"""
     if not redis_client or not filename or ".." in filename:
         return None
-    composite_keys = redis_client.smembers("resource_node_releases")
+    ensure_desktop_darwin_migrated(redis_client)
+    composite_keys = redis_client.smembers("desktop_releases")
     if not composite_keys:
         return None
     filename = filename.strip()
@@ -198,7 +282,7 @@ def parse_version_from_filename(filename: str) -> Optional[str]:
     """从文件名解析版本号，支持 .exe、.dmg、.zip（含 -arm64/-mac 等后缀）。"""
     if not filename:
         return None
-    match = re.search(r"FlopsResourceNode(?:\s+Setup)?-?\s*([\d.]+)(?:[-_](?:arm64|mac|x64))?\.(exe|dmg|zip)", filename, re.IGNORECASE)
+    match = re.search(r"FlopsDesktop(?:\s+Setup)?-?\s*([\d.]+)(?:[-_](?:arm64|mac|x64))?\.(exe|dmg|zip)", filename, re.IGNORECASE)
     return match.group(1) if match else None
 
 
@@ -216,7 +300,7 @@ async def upload_release(
     """
     上传安装包到 COS 并写入 Redis。
     - Windows: 单文件 .exe，一次上传即一条记录。
-    - macOS: 需两次上传，artifact=zip（应用内更新用）与 artifact=dmg（Web 下载用），合并为同一 version:darwin 记录；仅当 zip 与 dmg 都存在时该版本视为完整。
+    - macOS: 需两次上传，artifact=zip 与 artifact=dmg，合并为同一 version:darwin-arm64|darwin-x64 记录；仅当 zip 与 dmg 都存在时该版本视为完整。
     """
     import asyncio
     import base64
@@ -224,21 +308,22 @@ async def upload_release(
     import logging
 
     logger = logging.getLogger(__name__)
+    ensure_desktop_darwin_migrated(redis_client)
     fname = (file.filename or "").strip()
-    plat = (platform or "").strip().lower() or get_platform_from_filename(fname)
+    plat = normalize_desktop_platform_param((platform or "").strip().lower()) or get_platform_from_filename(fname)
     if plat not in PLATFORMS:
         raise HTTPException(
             status_code=400,
-            detail="platform required (win32 or darwin), or upload .exe / .dmg / .zip file",
+            detail="platform required (win32, darwin-arm64, darwin-x64), or upload .exe with inferred platform",
         )
     ver = (version or "").strip() or parse_version_from_filename(fname)
     if not ver:
         raise HTTPException(
             status_code=400,
-            detail="version required or filename must be FlopsResourceNode-x.y.z.(exe|dmg|zip)",
+            detail="version required or filename must be FlopsDesktop-x.y.z.(exe|dmg|zip)",
         )
     artifact = (artifact or "").strip().lower() or None
-    if plat == PLATFORM_DARWIN:
+    if _is_darwin_platform(plat):
         ext = (fname.lower().split(".")[-1] if "." in fname else "") or "zip"
         if ext == "zip":
             if artifact and artifact != ARTIFACT_ZIP:
@@ -252,7 +337,7 @@ async def upload_release(
             raise HTTPException(status_code=400, detail="macOS upload must be .zip or .dmg with artifact=zip or artifact=dmg")
     else:
         if artifact:
-            raise HTTPException(status_code=400, detail="artifact is only for macOS (darwin)")
+            raise HTTPException(status_code=400, detail="artifact is only for macOS (darwin-arm64 / darwin-x64)")
         artifact = None
 
     rkey = _release_key(ver, plat)
@@ -267,7 +352,7 @@ async def upload_release(
         raise HTTPException(
             status_code=409,
             detail=(
-                f"Resource Node {ver} ({plat_label}) is published and locked. "
+                f"Desktop {ver} ({plat_label}) is published and locked. "
                 "Unpublish this release in the admin UI before uploading again."
             ),
         )
@@ -282,7 +367,7 @@ async def upload_release(
         cos_url = await asyncio.to_thread(
             file_to_url_fn,
             file,
-            folder_name=RESOURCE_NODE_COS_FOLDER,
+            folder_name=DESKTOP_COS_FOLDER,
             cos_filename=cos_filename,
         )
     except Exception as e:
@@ -335,15 +420,16 @@ async def upload_release(
     )
 
     redis_client.set(rkey, json.dumps(release_data))
-    redis_client.sadd("resource_node_releases", f"{ver}:{plat}")
+    redis_client.sadd("desktop_releases", f"{ver}:{plat}")
     return {"message": "Uploaded", "version": ver, "platform": plat, "cos_url": cos_url, "published": release_data.get("published") is True}
 
 
 def list_releases(redis_client) -> list:
-    """列出所有Resource Node版本（含 platform、published 标记）。macOS 仅当 zip 与 dmg 均存在时才展示，否则视为损坏不展示。"""
+    """列出所有桌面端版本（含 platform、published 标记）。macOS 仅当 zip 与 dmg 均存在时才展示，否则视为损坏不展示。"""
+    ensure_desktop_darwin_migrated(redis_client)
     if not redis_client:
         return []
-    composite_keys = redis_client.smembers("resource_node_releases")
+    composite_keys = redis_client.smembers("desktop_releases")
     releases = []
     for raw in composite_keys:
         comp = _decode_str(raw)
@@ -354,11 +440,11 @@ def list_releases(redis_client) -> list:
         if not redis_client.exists(key):
             continue
         data = json.loads(redis_client.get(key))
-        if platform == PLATFORM_DARWIN and not _is_darwin_release_complete(data):
+        if _is_darwin_platform(platform) and not _is_darwin_release_complete(data):
             continue
         data["published"] = data.get("published") is True
         data["platform_label"] = PLATFORM_LABEL.get(platform, platform)
-        if platform == PLATFORM_DARWIN and data.get("cos_url_dmg"):
+        if _is_darwin_platform(platform) and data.get("cos_url_dmg"):
             data["cos_url"] = data["cos_url_dmg"]
         releases.append(_decorate_desktop_release_row(redis_client, data))
     releases.sort(key=lambda r: r.get("uploaded_at") or r.get("version") or "", reverse=True)
@@ -367,8 +453,10 @@ def list_releases(redis_client) -> list:
 
 def set_release_published(redis_client, version: str, platform: str, published: bool) -> dict:
     """设置某版本在某平台下的发布状态（验证标记）。同平台可多版本同时为已发布，客户端取最新版本。"""
+    ensure_desktop_darwin_migrated(redis_client)
+    platform = normalize_desktop_platform_param(platform)
     if platform not in PLATFORMS:
-        raise HTTPException(status_code=400, detail="platform must be win32 or darwin")
+        raise HTTPException(status_code=400, detail="platform must be win32, darwin-arm64, or darwin-x64")
     key = _release_key(version, platform)
     if not redis_client.exists(key):
         raise HTTPException(status_code=404, detail="Release not found")
@@ -380,13 +468,15 @@ def set_release_published(redis_client, version: str, platform: str, published: 
 
 def delete_release(redis_client, version: str, platform: str) -> dict:
     """删除某版本在某平台下的记录（Redis + 集合成员）。COS 文件不删。"""
+    ensure_desktop_darwin_migrated(redis_client)
+    platform = normalize_desktop_platform_param(platform)
     if platform not in PLATFORMS:
-        raise HTTPException(status_code=400, detail="platform must be win32 or darwin")
+        raise HTTPException(status_code=400, detail="platform must be win32, darwin-arm64, or darwin-x64")
     key = _release_key(version, platform)
     if not redis_client.exists(key):
         raise HTTPException(status_code=404, detail="Release not found")
     redis_client.delete(key)
-    redis_client.srem("resource_node_releases", f"{version}:{platform}")
+    redis_client.srem("desktop_releases", f"{version}:{platform}")
     return {"message": "Deleted", "version": version, "platform": platform}
 
 
@@ -401,39 +491,45 @@ def _get_redis_user(request: Request):
     return r
 
 
-def register_resource_node_release_routes(
+def register_desktop_update_routes(
     app,
     get_current_user_id: Callable,
     file_to_url_fn: Callable,
 ) -> None:
     """
-    在 FastAPI app 上注册Resource Node更新相关路由。
+    在 FastAPI app 上注册桌面端更新相关路由。
     应在 server 中在 get_current_user_id、file_to_url 就绪后调用。
     """
     redis_dep = Depends(_get_redis_user)
 
-    @app.get("/api/resource-node-update/latest.yml")
-    async def get_resource_node_update_latest_yml(redis_client=redis_dep):
+    @app.get("/api/desktop-update/latest.yml")
+    async def get_desktop_update_latest_yml(redis_client=redis_dep):
         """Windows 客户端拉取：当前已发布版本的 latest.yml（匿名可访问）。"""
         content = get_latest_yml_content(redis_client, PLATFORM_WIN32)
         return PlainTextResponse(content, media_type="text/plain; charset=utf-8")
 
-    @app.get("/api/resource-node-update/latest-mac.yml")
-    async def get_resource_node_update_latest_mac_yml(redis_client=redis_dep):
-        """Mac 客户端拉取：当前已发布版本的 latest-mac.yml（匿名可访问）。"""
-        content = get_latest_yml_content(redis_client, PLATFORM_DARWIN)
+    @app.get("/api/desktop-update/latest-mac.yml")
+    async def get_desktop_update_latest_mac_yml(redis_client=redis_dep):
+        """Apple 芯片 Mac：已发布版本的 latest-mac.yml（匿名可访问）。Intel 客户端请将 feed 指向 /api/desktop-update-mac-x64。"""
+        content = get_latest_yml_content(redis_client, PLATFORM_DARWIN_ARM64)
         return PlainTextResponse(content, media_type="text/plain; charset=utf-8")
 
-    @app.get("/api/resource-node-update/releases")
-    async def list_published_resource_node_releases(
+    @app.get("/api/desktop-update-mac-x64/latest-mac.yml")
+    async def get_desktop_update_latest_mac_intel_yml(redis_client=redis_dep):
+        """Intel Mac：将 autoUpdater generic url 设为 …/api/desktop-update-mac-x64 后拉取本路径（仍为 latest-mac.yml 文件名）。"""
+        content = get_latest_yml_content(redis_client, PLATFORM_DARWIN_X64)
+        return PlainTextResponse(content, media_type="text/plain; charset=utf-8")
+
+    @app.get("/api/desktop-update/releases")
+    async def list_published_releases(
         platform: Optional[str] = None,
         redis_client=redis_dep,
     ):
-        """公开接口：列出所有已发布的Resource Node版本。可选 ?platform=win32|darwin 筛选。"""
+        """公开接口：列出所有已发布的桌面端版本。可选 ?platform=win32|darwin-arm64|darwin-x64（darwin 视为 darwin-arm64）。"""
         all_releases = list_releases(redis_client)
         published = [r for r in all_releases if r.get("published")]
         if platform:
-            plat = platform.strip().lower()
+            plat = normalize_desktop_platform_param(platform.strip().lower())
             if plat in PLATFORMS:
                 published = [r for r in published if r.get("platform") == plat]
         for r in published:
@@ -441,16 +537,24 @@ def register_resource_node_release_routes(
             r.pop("cos_url_dmg", None)
         return published
 
-    @app.get("/api/resource-node-update/{filename:path}")
-    async def redirect_resource_node_update_file(filename: str, redis_client=redis_dep):
-        """Resource Node下载安装包：按文件名重定向到 COS。"""
+    @app.get("/api/desktop-update/{filename:path}")
+    async def redirect_desktop_update_file(filename: str, redis_client=redis_dep):
+        """桌面端下载安装包：按文件名重定向到 COS。"""
         url = get_download_url(redis_client, filename)
         if not url:
             raise HTTPException(status_code=404, detail="Not found")
         return RedirectResponse(url=url, status_code=302)
 
-    @app.post("/api/admin/resource-node-releases/upload")
-    async def upload_resource_node_release(
+    @app.get("/api/desktop-update-mac-x64/{filename:path}")
+    async def redirect_desktop_update_file_intel_mac(filename: str, redis_client=redis_dep):
+        """与上同：Intel Mac 的 generic feed 基址为 …/api/desktop-update-mac-x64，yml 内相对 url 会请求本路径。"""
+        url = get_download_url(redis_client, filename)
+        if not url:
+            raise HTTPException(status_code=404, detail="Not found")
+        return RedirectResponse(url=url, status_code=302)
+
+    @app.post("/api/admin/desktop-releases/upload")
+    async def upload_desktop_release(
         file: UploadFile = File(...),
         version: Optional[str] = Form(None),
         platform: Optional[str] = Form(None),
@@ -461,7 +565,7 @@ def register_resource_node_release_routes(
         user_id: str = Depends(get_current_user_id),
         redis_client=redis_dep,
     ):
-        """管理员上传Resource Node安装包（仅限管理员）。Windows: .exe；macOS: 需上传两次，.zip（artifact=zip）与 .dmg（artifact=dmg），合并为同一版本，缺一则该版本不展示且不参与更新。"""
+        """管理员上传桌面端安装包（仅限管理员）。Windows: .exe；macOS: 表单 platform=darwin-arm64|darwin-x64，且需上传两次 .zip（artifact=zip）与 .dmg（artifact=dmg）。"""
         require_admin(redis_client, user_id)
         if not file.filename:
             raise HTTPException(status_code=400, detail="File is required")
@@ -480,47 +584,47 @@ def register_resource_node_release_routes(
             core_changelog_json=core_changelog_json,
         )
 
-    @app.get("/api/admin/resource-node-releases")
-    async def list_resource_node_releases(
+    @app.get("/api/admin/desktop-releases")
+    async def list_desktop_releases(
         user_id: str = Depends(get_current_user_id),
         redis_client=redis_dep,
     ):
-        """管理员：列出所有Resource Node版本（仅限管理员）。"""
+        """管理员：列出所有桌面端版本（仅限管理员）。"""
         require_admin(redis_client, user_id)
         return list_releases(redis_client)
 
-    @app.patch("/api/admin/resource-node-releases/{version}")
-    async def set_resource_node_release_published(
+    @app.patch("/api/admin/desktop-releases/{version}")
+    async def set_desktop_release_published(
         version: str,
         request: Request,
         user_id: str = Depends(get_current_user_id),
         redis_client=redis_dep,
     ):
-        """管理员：设置某版本在某平台下已发布/未发布。body: {"published": true|false, "platform": "win32"|"darwin"}。"""
+        """管理员：设置某版本在某平台下已发布/未发布。body: {"published": true|false, "platform": "win32"|"darwin-arm64"|"darwin-x64"}。"""
         require_admin(redis_client, user_id)
         try:
             body = await request.json()
         except Exception:
             body = {}
-        plat = (body.get("platform") or "").strip().lower()
+        plat = normalize_desktop_platform_param((body.get("platform") or "").strip().lower())
         if plat not in PLATFORMS:
-            raise HTTPException(status_code=400, detail="body.platform is required (win32 or darwin)")
+            raise HTTPException(status_code=400, detail="body.platform is required (win32, darwin-arm64, darwin-x64)")
         return set_release_published(redis_client, version, plat, body.get("published") is True)
 
-    @app.delete("/api/admin/resource-node-releases/{version}")
-    async def delete_resource_node_release(
+    @app.delete("/api/admin/desktop-releases/{version}")
+    async def delete_desktop_release(
         version: str,
         request: Request,
         user_id: str = Depends(get_current_user_id),
         redis_client=redis_dep,
     ):
-        """管理员：删除某版本在某平台下的记录。body: {"platform": "win32"|"darwin"}。"""
+        """管理员：删除某版本在某平台下的记录。body: {"platform": "win32"|"darwin-arm64"|"darwin-x64"}。"""
         require_admin(redis_client, user_id)
         try:
             body = await request.json()
         except Exception:
             body = {}
-        plat = (body.get("platform") or "").strip().lower()
+        plat = normalize_desktop_platform_param((body.get("platform") or "").strip().lower())
         if plat not in PLATFORMS:
-            raise HTTPException(status_code=400, detail="body.platform is required (win32 or darwin)")
+            raise HTTPException(status_code=400, detail="body.platform is required (win32, darwin-arm64, darwin-x64)")
         return delete_release(redis_client, version, plat)

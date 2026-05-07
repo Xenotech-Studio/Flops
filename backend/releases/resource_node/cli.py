@@ -1,8 +1,8 @@
 """
-Flops 命令行（Headless 压缩包）分发：COS + Redis，流程对齐桌面端发版（上传 → 后台发布 → 用户侧安装指令）。
-- 按 variant 维度存储（如 linux-x64），与 build-headless 产物名 flops-headless-{os}-{arch} 一致。
-- 在线安装脚本：GET /api/cli/install（bash），仅当包为 .tar.gz / .tgz 时自动解压并软链 ~/.local/bin/flops；zip 仅支持手动下载。
-- 固定版本安装：GET /api/cli/install?version=…&variant=…（须已发布），与无参「本机最新」脚本并存。
+FlopsResourceNode CLI（Headless 压缩包）分发：COS + Redis，流程对齐桌面端发版（上传 → 后台发布 → 用户侧安装指令）。
+- 按 variant 维度存储（如 linux-x64），与 frn-headless-{os}-{arch}.tar.gz 命名一致。
+- 在线安装脚本：GET /api/resource-node-cli/install（bash），仅当包为 .tar.gz / .tgz 时自动解压并软链 ~/.local/bin/frn；zip 仅支持手动下载。
+- 固定版本安装：GET /api/resource-node-cli/install?version=…&variant=…（须已发布），与无参「本机最新」脚本并存。
 """
 
 from __future__ import annotations
@@ -17,12 +17,12 @@ from typing import Any, Callable, Optional
 from fastapi import Depends, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import PlainTextResponse, RedirectResponse
 
-from desktop_update import require_admin
+from releases.desktop import require_admin
 
-CLI_COS_FOLDER = "flops-cli"
-# 与 FlopsDesktop/scripts/build-headless.js 中 packageDirName = flops-headless-{platform}-{arch} 对齐
+RN_CLI_COS_FOLDER = "flops-resource-node-cli"
+# 与 FlopsResourceNode 上传脚本中 frn-headless-{platform}-{arch}.tar.gz 命名对齐
 CLI_VARIANTS = frozenset({"linux-x64", "linux-arm64", "darwin-x64", "darwin-arm64"})
-CLI_RELEASES_SET = "cli_releases"
+RN_CLI_RELEASES_SET = "resource_node_cli_releases"
 
 
 def _decode_str(raw: Any) -> str:
@@ -34,7 +34,7 @@ def _decode_str(raw: Any) -> str:
 
 
 def _cli_key(version: str, variant: str) -> str:
-    return f"cli_release:{version}:{variant}"
+    return f"releases.resource_node.cli:{version}:{variant}"
 
 
 def _version_tuple(version: str) -> tuple:
@@ -82,7 +82,7 @@ def get_latest_published_record(redis_client, variant: str) -> Optional[dict]:
     if not redis_client:
         return None
     best: Optional[tuple] = None  # (tuple_version, data)
-    for raw in redis_client.smembers(CLI_RELEASES_SET):
+    for raw in redis_client.smembers(RN_CLI_RELEASES_SET):
         comp = _decode_str(raw)
         if ":" not in comp:
             continue
@@ -105,7 +105,7 @@ def get_download_url_for_filename(redis_client, filename: str) -> Optional[str]:
     if not redis_client or not filename or ".." in filename or "/" in filename:
         return None
     fn = filename.strip()
-    for raw in redis_client.smembers(CLI_RELEASES_SET):
+    for raw in redis_client.smembers(RN_CLI_RELEASES_SET):
         comp = _decode_str(raw)
         if ":" not in comp:
             continue
@@ -123,7 +123,7 @@ def list_cli_releases(redis_client) -> list:
     if not redis_client:
         return []
     out = []
-    for raw in redis_client.smembers(CLI_RELEASES_SET):
+    for raw in redis_client.smembers(RN_CLI_RELEASES_SET):
         comp = _decode_str(raw)
         if ":" not in comp:
             continue
@@ -141,7 +141,7 @@ def list_cli_releases(redis_client) -> list:
 
 
 def _install_bash_script(api_base: str) -> str:
-    template_path = Path(__file__).resolve().parent / "templates" / "cli_install.sh"
+    template_path = Path(__file__).resolve().parent / "templates" / "resource_node_cli_install.sh"
     tpl = template_path.read_text(encoding="utf-8")
     return tpl.replace("%%API_BASE%%", api_base)
 
@@ -164,10 +164,10 @@ def _install_bash_script_pinned(
     if not fn:
         return (
             "#!/usr/bin/env bash\n"
-            "echo \"Flops CLI: missing package filename for this release.\" >&2\n"
+            "echo \"FlopsResourceNode CLI: missing package filename for this release.\" >&2\n"
             "exit 1\n"
         )
-    dl_url = f"{api_base.rstrip('/')}/api/cli/download/{quote(fn, safe='')}"
+    dl_url = f"{api_base.rstrip('/')}/api/resource-node-cli/download/{quote(fn, safe='')}"
     sq_ver = _shell_single_quote(version)
     sq_vrt = _shell_single_quote(variant)
     sq_url = _shell_single_quote(dl_url)
@@ -176,7 +176,7 @@ def _install_bash_script_pinned(
         safe_url = dl_url.replace("\\", "\\\\").replace('"', '\\"')
         return (
             "#!/usr/bin/env bash\n"
-            f'echo "Flops CLI {version} ({variant}): archive is {ext_disp} — download manually:" >&2\n'
+            f'echo "FlopsResourceNode CLI {version} ({variant}): archive is {ext_disp} — download manually:" >&2\n'
             f'echo "{safe_url}" >&2\n'
             "exit 1\n"
         )
@@ -187,11 +187,11 @@ API_BASE='{sq_base}'
 VERSION='{sq_ver}'
 VARIANT='{sq_vrt}'
 DOWNLOAD_URL='{sq_url}'
-echo "Flops CLI installer (pinned $VERSION / $VARIANT)"
+echo "FlopsResourceNode CLI installer (pinned $VERSION / $VARIANT)"
 TMP=$(mktemp)
 trap 'rm -f "$TMP"' EXIT
 curl -fSL "$DOWNLOAD_URL" -o "$TMP"
-DEST_PARENT="$HOME/.local/share/flops-cli/versions"
+DEST_PARENT="$HOME/.local/share/frn-cli/versions"
 mkdir -p "$DEST_PARENT"
 rm -rf "$DEST_PARENT/$VERSION"
 mkdir -p "$DEST_PARENT/$VERSION"
@@ -199,9 +199,9 @@ tar -xzf "$TMP" -C "$DEST_PARENT/$VERSION"
 TOP=$(tar -tzf "$TMP" | head -1 | sed 's|/.*||')
 INST_ROOT="$DEST_PARENT/$VERSION/$TOP"
 mkdir -p "$HOME/.local/bin"
-ln -sf "$INST_ROOT/bin/flops" "$HOME/.local/bin/flops"
-echo "Installed Flops CLI to $INST_ROOT"
-echo "Symlink: $HOME/.local/bin/flops"
+ln -sf "$INST_ROOT/bin/frn" "$HOME/.local/bin/frn"
+echo "Installed FlopsResourceNode CLI to $INST_ROOT"
+echo "Symlink: $HOME/.local/bin/frn"
 if [[ ":$PATH:" != *":$HOME/.local/bin:"* ]]; then
   echo 'Tip: add  export PATH="$HOME/.local/bin:$PATH"  to your shell rc.'
 fi
@@ -209,7 +209,7 @@ fi
 
 
 def _decorate_cli_release_row(redis_client, data: dict) -> dict:
-    from release_catalog import enrich_record_with_core_meta
+    from releases.catalog import enrich_record_with_core_meta
 
     row = dict(data)
     acj = row.get("artifact_changelog_json") or ""
@@ -269,7 +269,7 @@ async def upload_cli_release(
         cos_url = await asyncio.to_thread(
             file_to_url_fn,
             file,
-            folder_name=CLI_COS_FOLDER,
+            folder_name=RN_CLI_COS_FOLDER,
             cos_filename=fname,
         )
     except Exception as e:
@@ -301,30 +301,30 @@ async def upload_cli_release(
     bcv = (data.get("bundled_core_version") or "").strip()
     ccj = (data.get("core_changelog_json") or "").strip()
     if bcv and ccj:
-        from release_catalog import upsert_core_release_meta
+        from releases.catalog import upsert_core_release_meta
 
         upsert_core_release_meta(redis_client, bcv, ccj)
     redis_client.set(ck, json.dumps(data))
-    redis_client.sadd(CLI_RELEASES_SET, f"{ver}:{vrt}")
+    redis_client.sadd(RN_CLI_RELEASES_SET, f"{ver}:{vrt}")
     return {
         "message": "Uploaded",
         **{k: data[k] for k in ("version", "variant", "cos_url", "published", "filename", "archive_ext")},
     }
 
 
-def register_cli_release_routes(
+def register_resource_node_cli_release_routes(
     app,
     get_current_user_id: Callable,
     file_to_url_fn: Callable,
 ) -> None:
     redis_dep = Depends(_get_redis_user)
 
-    @app.get("/api/cli/info")
+    @app.get("/api/resource-node-cli/info")
     async def cli_info(request: Request, redis_client=redis_dep):
         """登录用户可读的安装说明（也允许匿名读，便于分享链接）。"""
         base = _public_api_base(request)
         published_rows = []
-        for raw in redis_client.smembers(CLI_RELEASES_SET):
+        for raw in redis_client.smembers(RN_CLI_RELEASES_SET):
             comp = _decode_str(raw)
             if ":" not in comp:
                 continue
@@ -345,7 +345,7 @@ def register_cli_release_routes(
                     "artifact_changelog": _decorate_cli_release_row(redis_client, data).get("artifact_changelog"),
                 }
             )
-        install_one_liner = f"curl -fsSL '{base}/api/cli/install' | bash"
+        install_one_liner = f"curl -fsSL '{base}/api/resource-node-cli/install' | bash"
         return {
             "api_base": base,
             "install_shell_one_liner": install_one_liner,
@@ -353,7 +353,7 @@ def register_cli_release_routes(
             "note": "安装脚本仅对已发布且为 .tar.gz/.tgz 的包自动解压；.zip 请下载后手动解压。",
         }
 
-    @app.get("/api/cli/install")
+    @app.get("/api/resource-node-cli/install")
     async def cli_install_script(
         request: Request,
         version: Optional[str] = None,
@@ -394,7 +394,7 @@ def register_cli_release_routes(
         body = _install_bash_script(base)
         return PlainTextResponse(body, media_type="text/x-shellscript; charset=utf-8")
 
-    @app.get("/api/cli/meta/{variant}")
+    @app.get("/api/resource-node-cli/meta/{variant}")
     async def cli_meta(variant: str, redis_client=redis_dep):
         """当前 variant 已发布最新包的元数据（供安装脚本使用）。"""
         vrt = _normalize_variant(variant)
@@ -410,7 +410,7 @@ def register_cli_release_routes(
             "filename": data.get("filename"),
         }
 
-    @app.get("/api/cli/latest/{variant}")
+    @app.get("/api/resource-node-cli/latest/{variant}")
     async def cli_latest_redirect(variant: str, redis_client=redis_dep):
         """302 到 COS 上最新已发布包。"""
         vrt = _normalize_variant(variant)
@@ -421,7 +421,7 @@ def register_cli_release_routes(
             raise HTTPException(status_code=404, detail="No published CLI release for this variant")
         return RedirectResponse(url=data["cos_url"], status_code=302)
 
-    @app.get("/api/cli/download/{filename}")
+    @app.get("/api/resource-node-cli/download/{filename}")
     async def cli_download_redirect(filename: str, redis_client=redis_dep):
         """按文件名重定向到 COS（与桌面端下载类似）。"""
         url = get_download_url_for_filename(redis_client, filename)
@@ -429,7 +429,7 @@ def register_cli_release_routes(
             raise HTTPException(status_code=404, detail="Not found")
         return RedirectResponse(url=url, status_code=302)
 
-    @app.post("/api/admin/cli-releases/upload")
+    @app.post("/api/admin/resource-node-cli-releases/upload")
     async def upload_cli_release_route(
         file: UploadFile = File(...),
         version: str = Form(...),
@@ -454,7 +454,7 @@ def register_cli_release_routes(
             core_changelog_json=core_changelog_json,
         )
 
-    @app.get("/api/admin/cli-releases")
+    @app.get("/api/admin/resource-node-cli-releases")
     async def list_cli_admin(
         user_id: str = Depends(get_current_user_id),
         redis_client=redis_dep,
@@ -462,7 +462,7 @@ def register_cli_release_routes(
         require_admin(redis_client, user_id)
         return list_cli_releases(redis_client)
 
-    @app.patch("/api/admin/cli-releases/{version}")
+    @app.patch("/api/admin/resource-node-cli-releases/{version}")
     async def patch_cli_release(
         version: str,
         request: Request,
@@ -485,7 +485,7 @@ def register_cli_release_routes(
         redis_client.set(key, json.dumps(data))
         return {"message": "Updated", "version": version, "variant": vrt, "published": data["published"]}
 
-    @app.delete("/api/admin/cli-releases/{version}")
+    @app.delete("/api/admin/resource-node-cli-releases/{version}")
     async def delete_cli_release(
         version: str,
         request: Request,
@@ -504,5 +504,5 @@ def register_cli_release_routes(
         if not redis_client.exists(key):
             raise HTTPException(status_code=404, detail="Release not found")
         redis_client.delete(key)
-        redis_client.srem(CLI_RELEASES_SET, f"{version}:{vrt}")
+        redis_client.srem(RN_CLI_RELEASES_SET, f"{version}:{vrt}")
         return {"message": "Deleted", "version": version, "variant": vrt}

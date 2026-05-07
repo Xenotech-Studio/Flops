@@ -3147,24 +3147,24 @@ from tools.flowdrive.proxy_routes import register_flowdrive_proxy_routes
 
 register_flowdrive_proxy_routes(app, get_current_user_id)
 
-# 桌面端自动更新：路由与逻辑在 desktop_update 模块
-from desktop_update import register_desktop_update_routes
+# 桌面端自动更新：路由与逻辑在 releases.desktop 模块
+from releases.desktop import register_desktop_update_routes
 register_desktop_update_routes(app, get_current_user_id, file_to_url)
 
-# Android 应用自动更新：独立集合与 API，见 android_update 模块
-from android_update import register_android_update_routes
+# Android 应用自动更新：独立集合与 API，见 releases.android 模块
+from releases.android import register_android_update_routes
 register_android_update_routes(app, get_current_user_id, file_to_url)
 
-from cli_release import register_cli_release_routes
+from releases.cli import register_cli_release_routes
 register_cli_release_routes(app, get_current_user_id, file_to_url)
 
-from resource_node_release import register_resource_node_release_routes
+from releases.resource_node.app import register_resource_node_release_routes
 register_resource_node_release_routes(app, get_current_user_id, file_to_url)
 
-from resource_node_cli_release import register_resource_node_cli_release_routes
+from releases.resource_node.cli import register_resource_node_cli_release_routes
 register_resource_node_cli_release_routes(app, get_current_user_id, file_to_url)
 
-from release_catalog import register_release_catalog_routes
+from releases.catalog import register_release_catalog_routes
 
 register_release_catalog_routes(app)
 
@@ -6300,7 +6300,7 @@ def _record_executor_memory_success(
     _save_executor_memory(user_id, mem)
 
 
-# -------------------- Desktop 自动更新（路由与逻辑均在 desktop_update.py） --------------------
+# -------------------- Desktop 自动更新（路由与逻辑均在 releases.desktop.py） --------------------
 # 在 get_current_user_id 创建后注册
 # 见下方 startup 之后 register_desktop_update_routes 调用
 
