@@ -15,7 +15,7 @@ import sys
 import json
 
 # 允许在项目根目录执行
-sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parents[2]))
+sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parents[3]))
 
 from tools.search_engine.engine_crawler import web_search
 

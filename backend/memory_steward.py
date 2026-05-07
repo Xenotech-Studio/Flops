@@ -68,7 +68,8 @@ def memstew_log_file_path(user_id: str, conversation_id: str) -> Path:
     """
     记忆 steward 专用日志路径（与主会话 llmlogs/<uid>/<cid>.log 同目录，文件名 <cid>_memstew.log）。
     """
-    base = Path(__file__).resolve().parent / "llmlogs"
+    # backend/ is one level below the project root; resolve up to root for the shared llmlogs dir
+    base = Path(__file__).resolve().parent.parent / "llmlogs"
     u = _sanitize_log_path(user_id)
     c = _sanitize_log_path(conversation_id or "unknown")
     return base / u / f"{c}_memstew.log"

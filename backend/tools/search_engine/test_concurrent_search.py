@@ -33,7 +33,7 @@ import sys
 from pathlib import Path
 
 # 项目根
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
 from tools.search_engine.tools import (
     multi_web_search_handler,
