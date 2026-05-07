@@ -1,6 +1,6 @@
 """
 Android 应用自动更新：版本元数据与 APK 托管、API 路由。
-与桌面端（desktop_update）独立：单独 Redis 集合与 key，独立代码与 API。
+与桌面端（releases.desktop）独立：单独 Redis 集合与 key，独立代码与 API。
 Redis：android_releases（集合，成员为版本号）、android_release:{version}（单条版本 JSON，含 cos_url/filename/sha512/size/published 等）。
 """
 
