@@ -9,7 +9,7 @@ from typing import Any, Dict, List, Optional, Union
 
 from common.terminal_normalize import normalize_tool_result_terminal_fields
 
-from llm.reasoning_wire import extract_canonical_reasoning_text
+from llm_system.reasoning_wire import extract_canonical_reasoning_text
 
 
 def strip_read_pages_display_only_for_llm(input_obj: Any) -> Any:

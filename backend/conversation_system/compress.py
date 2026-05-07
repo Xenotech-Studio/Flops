@@ -32,8 +32,8 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import litellm
 
-from llm.auxiliary_model import auxiliary_task_litellm_bundle
-from llm.conversation_store import (
+from llm_system.auxiliary_model import auxiliary_task_litellm_bundle
+from conversation_system.store import (
     append_compaction_record_and_set_active,
     load_merged_conversation,
     update_root_meta_active_summary_id,

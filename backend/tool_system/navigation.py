@@ -1,7 +1,7 @@
 """
 导航工具实现
 """
-from llm.conversation_store import load_merged_conversation, save_merged_conversation
+from conversation_system.store import load_merged_conversation, save_merged_conversation
 from common.output_truncate import truncate_tool_output
 
 # 需要从 server.py 导入 redis_client_user，这里先定义，实际使用时从外部传入
@@ -21,7 +21,7 @@ async def list_tool_packages_handler(user_id: str, conversation_id: str):
     """
     # 新系统：直接返回完整的「工具包目录结构」JSON
     # 旧系统：仅返回 packages 列表（路径 + name + description）
-    from tools.registry import get_available_domains, get_tool_catalog_json
+    from tool_system.registry import get_available_domains, get_tool_catalog_json
 
     domains = get_available_domains()
     catalog = get_tool_catalog_json(include_root=True, include_parameters=False)
@@ -42,7 +42,7 @@ async def open_tool_packages_handler(package_paths, user_id: str, conversation_i
     Args:
         package_paths: list[str] 工具包路径列表（例如 ['/tools/general', '/tools/planning']）
     """
-    from tools.registry import TOOL_REGISTRY
+    from tool_system.registry import TOOL_REGISTRY
 
     if isinstance(package_paths, str):
         package_paths = [package_paths]

@@ -41,7 +41,7 @@ cd FlopsWeb && npm install && npm run dev
 
 ### 微信助手
 
-与各端（Web/手机/桌面）的聊天界面并列的**对话入口**：单例、直连 Server，不代表任何具体用户。任何用户都可加该微信账号为好友，通过微信与 Flops 对话；消息按发信人对应到已注册用户。计划中，运行方式见 [FlopsWechatTerminal/README.md](./FlopsWechatTerminal/README.md)。
+与各端（Web/手机/桌面）的聊天界面并列的**对话入口**：单例、直连 Server，不代表任何具体用户。任何用户都可加该微信账号为好友，通过微信与 Flops 对话；消息按发信人对应到已注册用户。计划中，运行方式见 [backend/flops_wechat_terminal/README.md](./backend/flops_wechat_terminal/README.md)。
 
 ---
 

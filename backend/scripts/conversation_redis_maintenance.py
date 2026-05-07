@@ -23,7 +23,7 @@ if str(ROOT) not in sys.path:
 
 import redis  # type: ignore
 
-from llm.conversation_store import (
+from conversation_system.store import (
     load_merged_conversation,
     list_conversation_root_keys,
     message_order_key,

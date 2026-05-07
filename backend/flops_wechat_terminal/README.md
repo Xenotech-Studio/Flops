@@ -28,6 +28,6 @@ FlowsWechatTermimal 是 Flops (Flow-Oriented Pilot Service)
 
 ### 注意
 
-1. flops在线服务会负责管理不同用户、不同对话session，FlopsWechatTerminal脚本只负责转发消息
+1. flops在线服务会负责管理不同用户、不同对话session，flops_wechat_terminal 脚本只负责转发消息
 2. flops与在线服务之间通过 WebSocket 连接
 3. flops查看消息的速度、回复消息的速度都可能比较慢，对微信的操作是单线程的，可能会在多用户同时使用时响应慢。
