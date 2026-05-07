@@ -27,7 +27,7 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 import litellm
 
-from agentf_storage import (
+from agentf.storage import (
     AGENTF_MEMORY_DAY_MAX_CHARS,
     AGENTF_MEMORY_MAX_CHARS,
     AGENTF_MEMORY_RECENT_MAX_CHARS,

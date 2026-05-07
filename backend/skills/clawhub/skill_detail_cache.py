@@ -359,7 +359,7 @@ def _registry_token_and_proxy() -> Tuple[Optional[str], Optional[str]]:
         pass
     proxy = None
     try:
-        from tools.proxy_config import get_proxy_url
+        from common.proxy_config import get_proxy_url
 
         proxy = get_proxy_url()
     except Exception:

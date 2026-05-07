@@ -32,7 +32,7 @@ _RESOLVE_BAIDU_LINK_MARKER = "baidu.com/link"
 
 def _get_proxy_url(engine: str | None = None) -> str | None:
     try:
-        from tools.proxy_config import get_proxy_url
+        from common.proxy_config import get_proxy_url
         return get_proxy_url(engine=engine)
     except Exception:
         return None

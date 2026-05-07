@@ -20,7 +20,7 @@ from tools.flowdoc.client import (
     update_tree_item,
 )
 from tools.flowdoc.crawler import crawl_export_doc, crawl_import_to_doc
-from tools.utils import truncate_tool_output
+from common.output_truncate import truncate_tool_output
 
 logger = logging.getLogger(__name__)
 

@@ -7,7 +7,7 @@ from __future__ import annotations
 import json
 from typing import Any, Dict, List, Optional, Union
 
-from terminal_output_normalize import normalize_tool_result_terminal_fields
+from common.terminal_normalize import normalize_tool_result_terminal_fields
 
 from llm.reasoning_wire import extract_canonical_reasoning_text
 

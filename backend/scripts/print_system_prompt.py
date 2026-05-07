@@ -38,8 +38,8 @@ import os
 import sys
 from typing import Any, Dict, List, Optional
 
-# 保证从项目根可导入
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+# 保证从 backend/ 可导入（脚本本身在 backend/scripts/ 下，需向上一级）
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 # 无 --conversation 时模拟已打开的工具包（改这里即可换一组包做测试）
 MOCK_OPENED_PACKAGES = [
@@ -51,7 +51,7 @@ MOCK_OPENED_PACKAGES = [
 
 import redis
 
-from agentf_storage import (
+from agentf.storage import (
     ensure_agent_soul_file_exists,
     ensure_user_has_at_least_one_agentf_soul,
     get_agent_profile,

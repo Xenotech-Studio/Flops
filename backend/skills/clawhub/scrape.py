@@ -147,7 +147,7 @@ async def scrape_clawhub_skills_directory(
         }
 
     try:
-        from tools.proxy_config import get_playwright_proxy
+        from common.proxy_config import get_playwright_proxy
     except Exception:
         get_playwright_proxy = lambda: None  # type: ignore[misc, assignment]
 
