@@ -1,7 +1,7 @@
 """
 导航工具实现
 """
-from tools.conversation_redis_store import load_merged_conversation, save_merged_conversation
+from llm.conversation_store import load_merged_conversation, save_merged_conversation
 from tools.utils import truncate_tool_output
 
 # 需要从 server.py 导入 redis_client_user，这里先定义，实际使用时从外部传入

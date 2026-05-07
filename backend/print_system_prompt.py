@@ -60,14 +60,14 @@ from agentf_storage import (
     is_valid_bound_agent_id,
     list_agentf_soul_agent_ids,
 )
-from prompts import (
+from llm.prompts import (
     DEFAULT_SOUL_SEED_FOR_NEW_USER,
     build_chat_system_prompt_content,
     build_platform_system_body_for_memory_dedupe,
     build_runtime_context_dict,
 )
-from tools.conversation_context_compress import build_llm_messages_with_context_projection
-from tools.conversation_redis_store import conversation_meta_key, load_merged_conversation
+from llm.conversation_compress import build_llm_messages_with_context_projection
+from llm.conversation_store import conversation_meta_key, load_merged_conversation
 from tools.navigation import set_redis_client
 from tools.registry import (
     get_available_domains,

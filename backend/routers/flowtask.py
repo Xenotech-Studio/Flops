@@ -27,7 +27,7 @@ from tools.flowtask.client import (
     get_project_from_flowtask,
     get_projects_from_flowtask,
 )
-from tools.conversation_redis_store import (
+from llm.conversation_store import (
     add_conversation_to_flowtask_folder,
     add_conversation_to_flowtask_project,
     count_conversations_in_flowtask_folder,

@@ -38,8 +38,8 @@ from agentf_storage import (
     get_agentf_text,
     set_agentf_text,
 )
-from tools.auxiliary_litellm import get_litellm_model_and_kwargs
-from tools.dashscope_context_cache import maybe_apply_dashscope_context_cache
+from llm.auxiliary_model import get_litellm_model_and_kwargs
+from llm.dashscope_cache import maybe_apply_dashscope_context_cache
 from tools.usage_metering import parse_usage_from_chunk_or_response
 
 logger = logging.getLogger(__name__)

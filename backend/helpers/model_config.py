@@ -18,7 +18,7 @@ except Exception:
     _resource_node_hub = None  # type: ignore
 
 try:
-    from tools.auxiliary_litellm import get_provider_from_model as _get_provider_from_model
+    from llm.auxiliary_model import get_provider_from_model as _get_provider_from_model
 except Exception:
     _get_provider_from_model = lambda m: "other"  # type: ignore
 

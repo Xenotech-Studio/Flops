@@ -21,8 +21,8 @@ from agentf_storage import (
     read_agent_memory_text_by_recall_source,
     resolve_conversation_bound_agent_id,
 )
-from tools.auxiliary_litellm import auxiliary_task_litellm_bundle
-from tools.conversation_redis_store import load_merged_conversation, parse_conversation_key
+from llm.auxiliary_model import auxiliary_task_litellm_bundle
+from llm.conversation_store import load_merged_conversation, parse_conversation_key
 from tools.utils import truncate_tool_output
 
 _MAX_KEYWORDS = 12
