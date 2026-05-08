@@ -305,16 +305,9 @@ INFO:     Application startup complete.
 
 ## 已知边界
 
-### resource_node 长工具被切
+### Executor 长工具被切（Phase 5 已实现）
 
-reload 时如果当前 step 在等 resource_node 跑工具，messages 已经写了 `assistant.tool_calls`，但 tool 结果还没回 server。resume 后 worker 继续 step 循环，发现 messages 末尾是 assistant + tool_calls 没对应 tool result——会怎么处理取决于 generate_response 内部逻辑（可能重新发起 tool 调用，导致工具被执行两次）。
-
-彻底干净需要：
-- resource_node 端 outbox（本地 SQLite + delivery_id）
-- server WS 协议加 ACK
-- server 重启后 resource_node 重连时回放未 ACK 的工具结果
-
-阶段 5 工程，约 3-4 天。
+reload 时若 chat_v2 step 处于"已派发 tool_calls 但未收齐 result"，原本会重新调 LLM 重发 tool（双重执行）。Phase 5 的解决方案见末尾"Phase 5 章节"。
 
 ### LLM streaming 中重计费
 
@@ -343,6 +336,125 @@ FlopsMobile / FlopsDesktop / 微信终端：
 - reload 时仍旧表现为流断+不显示提示
 
 照搬 FlopsWeb 的 consumeReader / fetch 模式 + UI banner 即可，每端约 2-3 小时。
+
+---
+
+## Phase 5：本地长工具不被打断（Executor outbox + step-resumable）
+
+前述 Phase 1-4 解决了 chat_v2 SSE / agent 循环 resume，但**本地工具执行结果**在 reload 期间会丢：executor 把 `result` 通过 WS 发给 server 的瞬间 server 已死，结果就消失了；server 重启后 generate_response 重新调 LLM → 产出**新的 tool_call_id** → executor 跑**第二次**同一个工具（重复执行）。Phase 5 用三段协议 + step-resumable 让 reload 期间长工具结果完整保留、不重复执行。
+
+### 5.A：Server ACK + dedup（[server.py](../server.py)）
+
+```
+Executor → Server  (现有: result {task_id, result} / failed {task_id, error})
+Server → Executor  (新增: tool_result_ack {task_id})
+```
+
+ws_executor handler 每次收到 `result` / `failed`：
+1. 检查 `executor_result_dedup:{task_id}` Redis SET（TTL 1h）—— 重复 task_id 直接发 ACK 不再处理
+2. 首次：SET dedup key + 推 in-memory queue（若有 worker 在等）OR park 到 Redis（worker 已退或还没注册）
+3. 不论是否重复，**都发 `tool_result_ack {task_id}`**，让 executor 删 outbox 条目
+
+**Park 区域** (`executor_result_park:{task_id}` Redis 字符串 TTL 1h)：worker 已退但 result 已到的临时存放区。generate_response resume 时通过 `_executor_result_park_take(task_id)` 取走（取走即删）。
+
+### 5.B：Executor outbox（[FlopsDesktop/python_core/executor/result_outbox.py](../FlopsDesktop/python_core/executor/result_outbox.py)）
+
+SQLite 在 `~/.flops-desktop/executor_outbox.db`，单表 `outbox(task_id PK, payload_json, status, attempts, last_attempt_at, created_at)`。线程安全（`check_same_thread=False` + `threading.Lock`）。
+
+接入点（[executor/remote.py](../FlopsDesktop/python_core/executor/remote.py)）：
+1. **`_run_one_tool` 跑完**：先 `outbox.put(task_id, payload)` 落盘，再尝试 `ws.send(payload)`；send 抛异常或 ws 断时，结果留在 outbox 等下次重连
+2. **WS 主 recv 循环识别 `tool_result_ack`**：调 `outbox.ack(task_id)` 删条目
+3. **WS 重连后 `auth_ok` 之后第一件事**：`get_outbox().iter_pending()` 全量按 `created_at` 升序回放上送；之后才接受新 `run_tool`
+4. **每次 `auth_ok`**：`prune_old(24h)` 清掉死信，防止 SQLite 无限增长
+
+效果：executor 跑完 result 永远不丢——server 不在线就 outbox 留着，server 回来 + 重连后逐条 ACK 上送。
+
+### 5.C：Server step-resumable（[server.py](../server.py) `generate_response`）
+
+让 server reload 后 generate_response 在 step 0 **不重新调 LLM**、**不重发 tool_calls**，而是用 messages 末尾上次保留的 tool_calls 直接进入 dispatch、等 outbox replay 回流。
+
+#### Pre-dispatch checkpoint
+派发 tool_calls 之前**先 save messages 到 Redis**（带 `assistant.tool_calls` 但无 tool result）+ 写 `pending_tool_calls:{run_id}` Redis hash（`tool_call_id → JSON{tool_name, device_id, dispatched_at}`，TTL 30min）。step 末全部 tool 收齐再次 save 后 `DEL pending_tool_calls:{run_id}` 清掉标记。
+
+```
+Redis 状态可能值：
+- 上一 step 末尾 save 后：messages 末尾 = user/assistant 完整，pending_tool_calls 不存在 → 正常调 LLM
+- pre-dispatch save 后被 SIGTERM：messages 末尾 = assistant.tool_calls 无 result，pending_tool_calls 存在 → resume mode
+```
+
+#### 自动 resume detection（step 循环 step 0 入口）
+
+```python
+if step == 0 and is_chat_v2 and chat_run_id and redis_client_user and messages:
+    if messages[-1] is assistant.tool_calls 且 redis pending_tool_calls 存在:
+        _resume_dispatch_only_this_step = True
+        tool_calls_dict = list(messages[-1]["tool_calls"])  # 复用旧 id
+        tool_calls = tool_calls_dict  # truthy sentinel 让 dispatch 入口 if 通过
+        assistant_msg = dict(messages[-1])
+        tool_message_content = messages[-1].get("content") or ""
+        _executor_resume_task_ids.set(frozenset(task_ids))  # 见下
+```
+
+#### Skip LLM 段
+整个 LLM 调用段（构造 llm_messages / `await litellm.acompletion` stream / 累积 tool_calls / yield 思考事件 …）包到 `if not _resume_dispatch_only_this_step:`，resume 时跳过。每次 step 循环开头无条件 `_executor_resume_task_ids.set(frozenset())` 防止跨 step 污染。
+
+#### Skip dispatch 重复操作
+dispatch 段两处包到 `if not _resume_dispatch_only_this_step:`：
+- 重构 `assistant_msg` + 转换 `tool_calls` → `tool_calls_dict` + 静默开包
+- `messages.append(assistant_msg)` + pre-dispatch save + 写 pending_tool_calls
+
+resume 时这些已经在原 run 跑过，不重复。
+
+#### `_send_run_tool_and_wait_stream` resume mode
+
+```python
+is_resume = task_id in _executor_resume_task_ids.get()  # ContextVar
+if is_resume:
+    parked = _executor_result_park_take(task_id)
+    if parked:
+        return parked["result"] / "error"   # 旧进程已收到结果，park 中拿走即返回
+# 否则：register queue + 跳过 ws.send(run_tool)，等 executor outbox replay 推 result 进 queue
+```
+
+ContextVar `_executor_resume_task_ids` 解决"如何把 resume 信号传到 `_send_run_tool_and_wait_stream`"——避免改 `execute_tool` 签名向下透传。每个 task 调度时自动用 step 0 设置的 ContextVar 值，跨 step 自动 reset。
+
+### 5.A/B/C 协同时序
+
+```
+T0  server reload (SIGTERM)
+T1  executor 检测到 ws 断 → tool 跑完 → outbox.put(task_id, payload) → 发送失败留在 outbox
+T2  server 启动 → recovery sweep 通过 internal_resume 调 chat_stream → 创建新 _ChatV2Run + spawn worker
+T3  worker 跑 generate_response：
+      - step 0 检测 messages 末尾是 assistant.tool_calls + Redis pending_tool_calls 存在
+      - skip LLM 调用，直接进 dispatch，复用旧 tool_call_id
+      - _executor_resume_task_ids.set(frozenset(task_ids))
+      - dispatch 调 _send_run_tool_and_wait_stream(task_id=旧 id) → is_resume=True
+      - drain park：暂无 → register queue 等待
+T4  executor 重连 server WS → auth_ok → 主动 replay outbox：
+      - ws.send(payload {task_id, result})
+      - server ws_executor handler：dedup 检查→首次→SET dedup→推 queue→发 ACK
+      - executor 收 ACK → outbox.ack(task_id) 删条目
+T5  worker 的 _send_run_tool_and_wait_stream 从 queue 拿到 result → return → 后续 step 正常进行
+```
+
+### 5.A/B/C 故障兜底
+
+| 场景 | 行为 |
+|------|------|
+| executor 永远不重连（用户关机几天） | resume worker 在 `_send_run_tool_and_wait_stream` 等到 timeout（默认 24h）→ 返回失败 → step 写 tool error → LLM 决定重试 |
+| executor 重连后 outbox 上送，但 server 已经超过 1h（dedup TTL 过期） | 视为新 result，正常处理（重复风险极低，因为同一 task_id 不会被两个 active worker 同时等） |
+| Redis park entry TTL 过期（1h） | resume worker drain park 拿不到，进入 wait queue 等 outbox replay；executor 仍持有 outbox 条目（24h TTL）会重发 |
+| executor outbox 超过 24h 未送达 | `prune_old` 删条目（用户机器关机几天后开机，旧任务结果不再有意义） |
+| 重复执行（resume 后 LLM 不知道，又派发新 tool_call） | 不会发生：Phase 5.C 跳过 LLM 调用，直接复用 messages 里的 tool_calls，task_id 不变；executor 端如果收到同 task_id 的新 run_tool 也由于本地 outbox 中"未 ACK 旧条目"的存在能识别去重（未实现，目前依赖 server 端 dedup） |
+
+### Phase 5 文件清单
+
+服务端：
+- [server.py](../server.py): `_executor_result_dedup_*` / `_executor_result_park_*` / `_pending_tool_calls_key` / `_executor_resume_task_ids` ContextVar / `_send_run_tool_and_wait_stream` resume mode / generate_response 内 step 0 resume + LLM skip + dispatch guards
+
+客户端（FlopsDesktop submodule）：
+- [FlopsDesktop/python_core/executor/result_outbox.py](../FlopsDesktop/python_core/executor/result_outbox.py): SQLite outbox 模块
+- [FlopsDesktop/python_core/executor/remote.py](../FlopsDesktop/python_core/executor/remote.py): outbox 集成（put / ack / replay-on-auth_ok / prune_old）
 
 ---
 
