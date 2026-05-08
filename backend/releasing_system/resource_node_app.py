@@ -2,7 +2,7 @@
 FlopsResourceNode 桌面应用自动更新：版本元数据与安装包托管、API 路由。
 - win32：单文件 .exe。
 - darwin：需同时上传 .zip（应用内更新）与 .dmg（Web 下载），artifact=zip / artifact=dmg；仅当两者都存在时该版本才展示且参与更新；latest-mac.yml 返回 zip，Web 下载按钮返回 dmg。
-Redis：resource_node_releases（集合）、releasing_system.resource_node.app:{version}:{platform}（darwin 时存 filename/cos_url 为 zip，filename_dmg/cos_url_dmg 为 dmg）。
+Redis：resource_node_releases（集合）、resource_node_release:{version}:{platform}（darwin 时存 filename/cos_url 为 zip，filename_dmg/cos_url_dmg 为 dmg）。
 """
 
 import json
@@ -94,7 +94,7 @@ def require_admin(redis_client, user_id: str) -> None:
 
 
 def _release_key(version: str, platform: str) -> str:
-    return f"releasing_system.resource_node.app:{version}:{platform}"
+    return f"resource_node_release:{version}:{platform}"
 
 
 def _version_tuple(version: str) -> tuple:
