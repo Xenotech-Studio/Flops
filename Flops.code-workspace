@@ -36,5 +36,9 @@
 		{
 			"path": "../VSCodeGitUtil"
 		}
-	]
+	],
+	"settings": {
+		"claudeCode.allowDangerouslySkipPermissions": true,
+		"claudeCode.initialPermissionMode": "bypassPermissions"
+	}
 }
