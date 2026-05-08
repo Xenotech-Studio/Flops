@@ -28,6 +28,7 @@ import itertools
 from urllib.parse import unquote, urlencode
 
 from common.terminal_normalize import normalize_tool_result_terminal_fields
+from conversation_system.chatv2_state import ChatV2RunMeta, ChatV2RunStore
 from llm_system.stream_coalescer import ChatV2StreamCoalescer, sse_inject_replay_cursor
 
 import httpx
@@ -2949,13 +2950,16 @@ init_user_redis(app)
 # 在 startup 事件中设置 redis_client_user 和导航工具的 Redis 客户端
 @app.on_event("startup")
 def startup_event():
-    global redis_client_user
+    global redis_client_user, _chatv2_store
     # 让 redis_client_user 指向 user_system 创建的连接
     redis_client_user = app.state.redis_user
     # 同步到 app_state 供各 router / helper 模块使用
     app_state.redis_client_user = redis_client_user
     # 设置导航工具模块使用的 Redis 客户端
     set_redis_client(redis_client_user)
+    # chat_v2 run 的 Redis 持久化（buffer / meta / active_runs 集合）：
+    # 让 SSE 事件历史跨进程存活，使 reload 后前端 subscribe_only 能拿到完整内容。
+    _chatv2_store = ChatV2RunStore(redis_client_user)
     # 屏蔽部分路径的 Uvicorn 访问日志（local_executor 心跳、/api/llm/v1 LiteLLM 网关等）
     uvicorn_access = logging.getLogger("uvicorn.access")
     uvicorn_access.addFilter(_SuppressNoisyUvicornAccessLog())
@@ -2983,6 +2987,243 @@ async def _startup_clawhub_hot_cache_scheduler():
         skill_system.clawhub.hot_cache.start_scheduler(r)
     except Exception as e:
         logging.getLogger(__name__).warning("clawhub hot cache scheduler init failed: %s", e)
+
+
+def _build_internal_request(method: str, path: str) -> Request:
+    """最小化 Starlette Request：仅用于 startup recovery 内部直接 await chat_stream(...) 时填充
+    http_request 参数。FastAPI 的 Depends 注入不会触发（手动 await 的不是 ASGI 路径），所以
+    user_id 等通过关键字参数显式传入即可。
+    """
+    scope = {
+        "type": "http",
+        "method": method,
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode("utf-8"),
+        "query_string": b"",
+        "headers": [],
+        "server": ("internal", 0),
+        "client": None,
+    }
+
+    async def _receive() -> Dict[str, Any]:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    return Request(scope, _receive)
+
+
+async def _chatv2_self_call_resume(meta: ChatV2RunMeta) -> None:
+    """对自身 chat_v2 endpoint 直接发起 in-process 调用，触发 internal_resume 分支。
+    返回的 StreamingResponse 不消费——_v2_worker 已在 endpoint 内通过 asyncio.create_task spawn。
+    """
+    rid = meta.run_id
+    log = logging.getLogger(__name__)
+    fake_req = _build_internal_request(
+        "POST", f"/api/conversations/{meta.conversation_id}/chat_v2"
+    )
+    body = {"internal_resume_run_id": rid}
+    try:
+        # 直接调用 endpoint async function：绕过 FastAPI 的 Depends/Header 注入层。
+        await chat_stream(
+            conversation_id=meta.conversation_id,
+            request=body,
+            http_request=fake_req,
+            user_id=meta.user_id,
+            x_flops_device_id=None,
+        )
+    except HTTPException as he:
+        log.warning("chatv2 self-call resume HTTP %s run_id=%s detail=%s", he.status_code, rid, he.detail)
+        if _chatv2_store is not None:
+            try:
+                _chatv2_store.append_chunks(
+                    rid,
+                    [
+                        "data: "
+                        + json.dumps(
+                            {
+                                "type": "v2_resume_failed",
+                                "run_id": rid,
+                                "error": f"http_{he.status_code}: {he.detail}",
+                                "done": True,
+                            },
+                            ensure_ascii=False,
+                        )
+                        + "\n\n"
+                    ],
+                )
+                _chatv2_store.mark_finished(rid, status="resume_failed")
+                await _chat_v2_clear_redis_active_run(meta.user_id, meta.conversation_id, rid)
+            except Exception:
+                log.exception("chatv2 self-call resume cleanup failed run_id=%s", rid)
+    except Exception:
+        log.exception("chatv2 self-call resume failed run_id=%s", rid)
+        if _chatv2_store is not None:
+            try:
+                _chatv2_store.append_chunks(
+                    rid,
+                    [
+                        "data: "
+                        + json.dumps(
+                            {"type": "v2_resume_failed", "run_id": rid, "done": True},
+                            ensure_ascii=False,
+                        )
+                        + "\n\n"
+                    ],
+                )
+                _chatv2_store.mark_finished(rid, status="resume_failed")
+                await _chat_v2_clear_redis_active_run(meta.user_id, meta.conversation_id, rid)
+            except Exception:
+                log.exception("chatv2 self-call resume cleanup failed run_id=%s", rid)
+
+
+@app.on_event("startup")
+async def _startup_chatv2_install_sigterm_early_event():
+    """SIGTERM 早期信号：包装当前已注册的 SIGTERM signal handler（无论 uvicorn 用 add_signal_handler
+    还是 signal.signal 装），先 set _chatv2_shutdown_event 让所有 in-flight subscribe_stream 立刻
+    yield 一条 v2_reload_pending（在 ASGI tasks 被 cancel 之前把信号送出去），再调原 handler 让 uvicorn
+    正常 shutdown。
+
+    背景：uvicorn 顺序是 (1) Shutting down → (2) Wait connections close + 3s timeout →
+    (3) Cancel ASGI tasks → (4) Lifespan shutdown hooks。所以 lifespan hook 跑时 SSE generator
+    已被 cancel，hook push 进 queue 没人 consume。signal wrapper 在 step (1) 之前就跑，那时 generator
+    还活着，能正常 yield chunk 给 ASGI → nginx → client。
+
+    实现：用 signal.signal() 拿到原 handler（asyncio.add_signal_handler 在 unix 底层也是用
+    signal.signal 装一个 wakeup-fd writer），包装后链式调用。set event 在 sync signal handler
+    上下文里跑，与事件循环同 thread；event.set() 是非 await 的同步操作，安全。
+    """
+    import signal as _signal_mod
+    global _chatv2_shutdown_event
+    _chatv2_shutdown_event = asyncio.Event()
+
+    log = logging.getLogger(__name__)
+    try:
+        prev_handler = _signal_mod.getsignal(_signal_mod.SIGTERM)
+    except (ValueError, OSError) as e:
+        log.warning("chatv2 SIGTERM wrapper: getsignal failed: %s", e)
+        return
+
+    def _wrapped_handler(signum, frame):
+        try:
+            if _chatv2_shutdown_event is not None and not _chatv2_shutdown_event.is_set():
+                _chatv2_shutdown_event.set()
+        except Exception:
+            log.exception("chatv2 SIGTERM wrapper: failed to set shutdown event")
+        # 调原 handler 让 uvicorn 走正常 graceful shutdown 流程：
+        # asyncio 装的 sigterm handler 内部写 wakeup-fd，事件循环醒来后跑 add_signal_handler 的 callback。
+        if callable(prev_handler) and prev_handler not in (_signal_mod.SIG_DFL, _signal_mod.SIG_IGN):
+            try:
+                prev_handler(signum, frame)
+            except Exception:
+                log.exception("chatv2 SIGTERM wrapper: previous handler raised")
+
+    try:
+        _signal_mod.signal(_signal_mod.SIGTERM, _wrapped_handler)
+        log.info(
+            "chatv2 SIGTERM wrapper installed (early SSE notification before task cancel; prev=%r)",
+            prev_handler,
+        )
+    except (ValueError, OSError) as e:
+        log.warning("chatv2 SIGTERM wrapper: signal.signal failed: %s", e)
+
+
+@app.on_event("startup")
+async def _startup_chatv2_recovery_sweep():
+    """启动时扫 chatv2:active_runs：上次 SIGTERM 留下的未完成 run 在此被自动续跑。
+
+    流程：mark_resuming（status: running, resume_count++）→ asyncio.create_task 后台调自身的
+    chat_v2 endpoint with internal_resume_run_id → endpoint 走 internal_resume 分支创建 _ChatV2Run +
+    spawn _v2_worker → worker 跑 generate_response 从 Redis messages 当前状态续 step 循环。
+
+    用户视角：reload 期间 SSE 短暂断；前端 EventSource 重连（subscribe_only + 旧 run_id）拿到
+    Redis buffer 全部历史 + 新 chunks 续推；中间收到一条 v2_step_rollback 事件提示"当前 step 重发"。
+    """
+    if _chatv2_store is None or redis_client_user is None:
+        return
+    try:
+        run_ids = _chatv2_store.list_active_run_ids()
+    except Exception as e:
+        logging.getLogger(__name__).warning("chatv2 recovery: list_active_run_ids failed: %s", e)
+        return
+    if not run_ids:
+        return
+    log = logging.getLogger(__name__)
+    log.info("chatv2 recovery: found %d run(s) to resume from previous reload", len(run_ids))
+    for rid in run_ids:
+        try:
+            meta = _chatv2_store.get_meta(rid)
+            if not meta:
+                _chatv2_store.delete_run(rid)
+                continue
+            new_count = _chatv2_store.mark_resuming(rid)
+            if new_count == 0:
+                # 超过 _MAX_RESUME_COUNT 上限：mark_resuming 内部已经 mark_finished("resume_failed")
+                # 并写过 v2_resume_failed done=true 事件，这里直接跳过 spawn worker，避免无限循环。
+                log.warning(
+                    "chatv2 recovery: skipping run_id=%s — resume_count exceeded max (run finalized as resume_failed)",
+                    rid,
+                )
+                # 同步清掉 conversation 上的 active_chat_v2_run_id，防止前端再来订阅一个已 resume_failed 的 run
+                try:
+                    await _chat_v2_clear_redis_active_run(meta.user_id, meta.conversation_id, rid)
+                except Exception:
+                    log.exception("chatv2 recovery: clear_redis_active_run failed run_id=%s", rid)
+                continue
+            log.info(
+                "chatv2 recovery: scheduling resume run_id=%s user=%s conv=%s resume_count=%d",
+                rid, meta.user_id, meta.conversation_id, new_count,
+            )
+            # fire-and-forget：在后台 spawn endpoint 自调用，让 _v2_worker 在新进程里跑起来。
+            asyncio.create_task(_chatv2_self_call_resume(meta))
+        except Exception:
+            log.exception("chatv2 recovery: failed scheduling resume for run_id=%s", rid)
+
+
+@app.on_event("shutdown")
+async def _shutdown_chatv2_mark_interrupted():
+    """SIGTERM/lifespan 关闭：
+
+    1) **强制让所有进程内 SSE subscribe_stream 立即退出** —— 给每个 active run 的 subscribers 推 None。
+       否则 worker_task 被 cancel 后 finally → run.finish() 内的 await 会再次抛 CancelledError 中断，
+       subscribers 永远收不到结束信号，subscribe_stream 卡在 q.get() 不返回 → ASGI 不关流 →
+       前端 reader.read() 永久 pending → reconnect loop 不触发。这是 reload 后前端"既不报错也无新输出"的根因。
+    2) 把所有未完成 run 在 Redis 标记 interrupted_by_reload，下次 startup recovery sweep 接管续跑。
+
+    不同于用户主动 cancel：不写「[用户手动打断回复]」、不动 messages，对用户透明。
+    """
+    log = logging.getLogger(__name__)
+    awakened = 0
+    run_ids: List[str] = []
+    try:
+        if _chatv2_store is None:
+            return
+        async with _chat_v2_lock:
+            runs_snapshot = [r for r in _chat_v2_runs.values() if not r.done]
+            for r in runs_snapshot:
+                r.interrupted = True
+        run_ids = [r.run_id for r in runs_snapshot]
+        # 兜底：v2_reload_pending 已由 SIGTERM signal wrapper 在 ASGI cancel 之前推给 client。
+        # 这里 push None 仅作为兜底，确保 subscribe_stream 没看到 shutdown event 时也能正常关。
+        for r in runs_snapshot:
+            for q in list(r.subscribers):
+                try:
+                    q.put_nowait(None)
+                    awakened += 1
+                except Exception:
+                    pass
+        for rid in run_ids:
+            try:
+                _chatv2_store.mark_interrupted(rid)
+            except Exception:
+                log.exception("chatv2 shutdown: mark_interrupted failed run_id=%s", rid)
+    finally:
+        if run_ids:
+            log.info(
+                "chatv2 shutdown: %d run(s) interrupted_by_reload, woke %d residual subscriber(s)",
+                len(run_ids), awakened,
+            )
+        else:
+            log.info("chatv2 shutdown: no in-flight run to interrupt")
 
 
 
@@ -4544,7 +4785,6 @@ def _server_local_exec_invokes_cmd_exe(command: str) -> bool:
     """执行端在 Windows 上以 PowerShell 承载；cmd /c|/k 易引号错位。与执行端策略一致，在云端先拦。"""
     return bool(_LOCAL_EXEC_CMD_EXE_SWITCH_RE.search(command or ""))
 
-
 def _detect_executor_os_kind(executor_data: Optional[Dict[str, Any]]) -> str:
     """从 executor_data.device_name 的默认前缀粗略识别 OS：'windows' / 'unix' / ''（未知）。
 
@@ -4888,7 +5128,6 @@ def _fallback_sensitive_review(command: str, matched_rules, reason_prefix: str):
         "matched_rules": matched_rules,
         "command": command,
     }
-
 
 def review_sensitive_local_command(
     command: str,
@@ -7896,6 +8135,24 @@ _executor_inflight_by_conversation: Dict[Tuple[str, str], List[Tuple[str, str]]]
 
 
 # -------------------- Chat v2: detached run + buffer + subscribers --------------------
+# Redis-backed run store；reload 后前端 subscribe_only 能从 Redis buffer LRANGE 拿到完整事件历史。
+# startup_event 中初始化（晚于 redis_client_user）。
+_chatv2_store: Optional[ChatV2RunStore] = None
+
+# SIGTERM 早期信号：在 uvicorn graceful shutdown 把 ASGI tasks cancel **之前** set。subscribe_stream
+# 看到此 event 立即主动 yield 一条 v2_reload_pending 给 client（让前端 console 收到 + UI 切「Resuming…」+
+# 退出 reader 走 reconnect）。否则 hook 跑在 task cancel 之后，push 进 queue 没人 consume。
+_chatv2_shutdown_event: Optional[asyncio.Event] = None
+_CHATV2_RELOAD_PENDING_CHUNK = (
+    "data: "
+    + json.dumps(
+        {"type": "v2_reload_pending", "message": "服务器热更新中，稍后将继续"},
+        ensure_ascii=False,
+    )
+    + "\n\n"
+)
+
+
 class _ChatV2Run:
     def __init__(self, user_id: str, conversation_id: str, run_id: str):
         self.user_id = user_id
@@ -7909,6 +8166,15 @@ class _ChatV2Run:
         self.worker_task: Optional[asyncio.Task] = None
         self.lock = asyncio.Lock()
         self._coalescer = ChatV2StreamCoalescer()
+        # SIGTERM/shutdown 通知本 run 在 finish() 时把状态写成 interrupted_by_reload，而非 done。
+        self.interrupted = False
+        if _chatv2_store is not None:
+            try:
+                _chatv2_store.create_run(run_id, user_id, conversation_id)
+            except Exception:
+                logging.getLogger(__name__).exception(
+                    "chatv2 store create_run failed run_id=%s", run_id
+                )
 
     async def append(self, chunk: str) -> None:
         parts = self._coalescer.feed(chunk)
@@ -7917,6 +8183,13 @@ class _ChatV2Run:
                 self.buffer.append(part)
             buf_len = len(self.buffer)
             subscribers = list(self.subscribers)
+        if parts and _chatv2_store is not None:
+            try:
+                _chatv2_store.append_chunks(self.run_id, parts)
+            except Exception:
+                logging.getLogger(__name__).exception(
+                    "chatv2 store append_chunks failed run_id=%s", self.run_id
+                )
         live_chunk = sse_inject_replay_cursor(chunk, buf_len)
         for q in subscribers:
             try:
@@ -7935,6 +8208,24 @@ class _ChatV2Run:
             self.done = True
             self.finished_at = time.time()
             subscribers = list(self.subscribers)
+            was_interrupted = self.interrupted
+        if flush_parts and _chatv2_store is not None:
+            try:
+                _chatv2_store.append_chunks(self.run_id, flush_parts)
+            except Exception:
+                logging.getLogger(__name__).exception(
+                    "chatv2 store append_chunks (finish flush) failed run_id=%s", self.run_id
+                )
+        if _chatv2_store is not None:
+            try:
+                if was_interrupted:
+                    _chatv2_store.mark_interrupted(self.run_id)
+                else:
+                    _chatv2_store.mark_finished(self.run_id, status="done")
+            except Exception:
+                logging.getLogger(__name__).exception(
+                    "chatv2 store mark_finished/interrupted failed run_id=%s", self.run_id
+                )
         if flush_parts:
             cursor = f"data: {json.dumps({'type': 'v2_buffer_cursor', 'replay_from': buf_len}, ensure_ascii=False)}\n\n"
             for q in subscribers:
@@ -7968,6 +8259,48 @@ class _ChatV2Run:
     async def is_active(self) -> bool:
         async with self.lock:
             return not self.done
+
+    @classmethod
+    async def from_redis(
+        cls,
+        run_id: str,
+        expect_user_id: Optional[str] = None,
+        expect_conversation_id: Optional[str] = None,
+    ) -> Optional["_ChatV2Run"]:
+        """从 Redis 重建一个只读 run 实例（无 worker、无在线 subscribers）。
+
+        用于 server reload 后前端用旧 run_id subscribe_only 重连：进程内已经没有 owned 实例，
+        但 Redis 里还有完整 buffer 和 meta；该实例的 snapshot 会一次性返回所有历史 chunks，
+        is_active=False，subscribe_stream 回放完即结束。
+        """
+        if _chatv2_store is None:
+            return None
+        meta = _chatv2_store.get_meta(run_id)
+        if not meta:
+            return None
+        if expect_user_id and meta.user_id != expect_user_id:
+            return None
+        if expect_conversation_id and meta.conversation_id != expect_conversation_id:
+            return None
+        inst = cls.__new__(cls)
+        inst.user_id = meta.user_id
+        inst.conversation_id = meta.conversation_id
+        inst.run_id = run_id
+        inst.buffer = _chatv2_store.buffer_range(run_id, 0)
+        inst.subscribers = set()
+        # 关键：read-only 实例必须 done=True，subscribe_stream 才会回放完 buffer 后立即关流。
+        # 若 done=False 会进入 add_subscriber + q.get() 死等——但本实例无 worker 推送，
+        # 永远拿不到新 chunks，流也不结束 → 前端 reader 卡住、外层 reconnect loop 不触发。
+        # 关流后前端 reader 收 done=true → consumeReader break → 外层 while 看 streamCompleted=false
+        # 走 reconnect，下一次 fetch 大概率已能拿到进程内 owned 实例（self_call resume 已 spawn worker）。
+        inst.done = True
+        inst.created_at = meta.created_at
+        inst.finished_at = meta.finished_at
+        inst.worker_task = None
+        inst.lock = asyncio.Lock()
+        inst._coalescer = ChatV2StreamCoalescer()
+        inst.interrupted = (meta.status == "interrupted_by_reload")
+        return inst
 
 
 _chat_v2_runs: Dict[Tuple[str, str, str], _ChatV2Run] = {}
@@ -8007,13 +8340,28 @@ async def _chat_v2_cleanup_locked(user_id: str, conversation_id: str) -> None:
 
 
 async def _chat_v2_get_run(user_id: str, conversation_id: str, run_id: str) -> Optional[_ChatV2Run]:
+    """优先返回进程内 owned run；找不到时尝试从 Redis 重建只读 run（reload 后旧 run_id 重连场景）。"""
+    target_run_id = run_id
     async with _chat_v2_lock:
-        if run_id:
-            return _chat_v2_runs.get((user_id, conversation_id, run_id))
-        latest = _chat_v2_latest_run.get((user_id, conversation_id))
-        if not latest:
-            return None
-        return _chat_v2_runs.get((user_id, conversation_id, latest))
+        if target_run_id:
+            r = _chat_v2_runs.get((user_id, conversation_id, target_run_id))
+            if r is not None:
+                return r
+        else:
+            latest = _chat_v2_latest_run.get((user_id, conversation_id))
+            if not latest:
+                return None
+            r = _chat_v2_runs.get((user_id, conversation_id, latest))
+            if r is not None:
+                return r
+            target_run_id = latest
+    if not target_run_id or _chatv2_store is None:
+        return None
+    return await _ChatV2Run.from_redis(
+        target_run_id,
+        expect_user_id=user_id,
+        expect_conversation_id=conversation_id,
+    )
 
 
 async def _chat_v2_subscribe_stream(run: _ChatV2Run, replay_from: int = 0):
@@ -8026,7 +8374,34 @@ async def _chat_v2_subscribe_stream(run: _ChatV2Run, replay_from: int = 0):
     await run.add_subscriber(q)
     try:
         while True:
-            item = await q.get()
+            shutdown_evt = _chatv2_shutdown_event
+            if shutdown_evt is not None and shutdown_evt.is_set():
+                # SIGTERM 已经触发：主动 yield reload_pending（在 ASGI cancel 之前）让 nginx 转发到 client。
+                yield _CHATV2_RELOAD_PENDING_CHUNK
+                return
+            if shutdown_evt is None:
+                # 启动阶段 event 还没建：退化为原行为
+                item = await q.get()
+            else:
+                get_task = asyncio.create_task(q.get())
+                shutdown_task = asyncio.create_task(shutdown_evt.wait())
+                try:
+                    done_set, _ = await asyncio.wait(
+                        [get_task, shutdown_task], return_when=asyncio.FIRST_COMPLETED,
+                    )
+                finally:
+                    if not get_task.done():
+                        get_task.cancel()
+                    if not shutdown_task.done():
+                        shutdown_task.cancel()
+                if shutdown_task in done_set:
+                    yield _CHATV2_RELOAD_PENDING_CHUNK
+                    return
+                # 取 get_task 的结果；如被取消则 result() 抛 CancelledError，循环顶部会重新挂等
+                try:
+                    item = get_task.result()
+                except asyncio.CancelledError:
+                    continue
             if item is None:
                 break
             yield item
@@ -8039,21 +8414,31 @@ async def _chat_v2_sanitize_conversation_payload(
     user_id: str,
     conversation_id: str,
 ) -> bool:
-    """若 active_chat_v2_run_id 指向的 run 已结束或进程内不存在，从 payload 中移除该字段。返回是否修改。"""
+    """若 active_chat_v2_run_id 指向的 run 已结束或彻底不存在（含 Redis），从 payload 中移除该字段。
+
+    Redis fallback：进程内查不到时还要看 chatv2:run:{rid}:meta。这覆盖 server reload 后用户首次
+    GET conversation 的场景：上一进程的 owned run 没了，但 Redis 中 meta 仍可能 status=running
+    （SIGTERM 时 hook 还没跑完 / mark_interrupted 失败），此时不应过早清字段，避免破坏后续重连或 recovery。
+    """
     rid = str(conversation.get("active_chat_v2_run_id") or "").strip()
     if not rid:
         return False
     async with _chat_v2_lock:
         run = _chat_v2_runs.get((user_id, conversation_id, rid))
-    if run is None:
-        conversation.pop("active_chat_v2_run_id", None)
-        conversation.pop("active_chat_v2_run_started_at", None)
-        return True
-    if not await run.is_active():
-        conversation.pop("active_chat_v2_run_id", None)
-        conversation.pop("active_chat_v2_run_started_at", None)
-        return True
-    return False
+    if run is not None and await run.is_active():
+        return False
+    # 进程内已 done 或不存在：再问 Redis
+    if _chatv2_store is not None:
+        try:
+            meta = _chatv2_store.get_meta(rid)
+        except Exception:
+            meta = None
+        if meta and meta.user_id == user_id and meta.conversation_id == conversation_id:
+            if meta.status == "running":
+                return False
+    conversation.pop("active_chat_v2_run_id", None)
+    conversation.pop("active_chat_v2_run_started_at", None)
+    return True
 
 
 async def _chat_v2_clear_redis_active_run(
@@ -11103,6 +11488,11 @@ async def chat_stream(
         message = _normalize_client_chat_message(raw_client_message)
         regenerate = request.get("regenerate") is True
         continue_agent = request.get("continue_agent") is True
+        # internal_resume_run_id：仅由 startup recovery sweep 内部直接 await chat_stream(...) 时设置，
+        # 不在 HTTP 上下文出现（外部带也无害——会与 message/regenerate/continue_agent 互斥校验失败）。
+        # 设置时表示「以该 run_id 为身份，从 Redis 当前 messages 状态接着跑 step 循环」。
+        internal_resume_run_id = str(request.get("internal_resume_run_id") or "").strip()
+        internal_resume = bool(internal_resume_run_id) and is_chat_v2
         request_device_id = (request.get("device_id") or "").strip()
         active_device_id = request_device_id or (x_flops_device_id or "").strip()
         subscribe_only = bool(request.get("subscribe_only"))
@@ -11123,7 +11513,7 @@ async def chat_stream(
             or bool(flops_attachment_meta)
             or bool(flops_refs_meta)
         )
-        if is_chat_v2 and (subscribe_only or (not _msg_nonempty and not regenerate and not continue_agent)):
+        if is_chat_v2 and not internal_resume and (subscribe_only or (not _msg_nonempty and not regenerate and not continue_agent)):
             run = await _chat_v2_get_run(user_id, conversation_id, run_id_from_client)
             if run is None:
                 if run_id_from_client:
@@ -11152,9 +11542,15 @@ async def chat_stream(
                 },
             )
 
-        if not regenerate and not continue_agent and not _msg_nonempty:
+        if not regenerate and not continue_agent and not internal_resume and not _msg_nonempty:
             logger.warning(f"[{request_id}] {get_time_offset(request_start_time)} 消息为空，返回400错误")
             raise HTTPException(status_code=400, detail="Message is required")
+
+        if internal_resume and (regenerate or continue_agent or _msg_nonempty or bool(flops_attachment_meta) or bool(flops_refs_meta) or subscribe_only):
+            raise HTTPException(
+                status_code=400,
+                detail="internal_resume_run_id cannot combine with message, attachments, regenerate, continue_agent, or subscribe_only",
+            )
 
         if continue_agent and (regenerate or _msg_nonempty or bool(flops_attachment_meta) or bool(flops_refs_meta) or subscribe_only):
             raise HTTPException(
@@ -11382,6 +11778,26 @@ async def chat_stream(
                 f"[{request_id}] {get_time_offset(request_start_time)} continue_agent: last={last_role}, "
                 f"llm_only_synthetic_user={bool(inject_zwsp_user_for_llm)}"
             )
+        elif internal_resume:
+            # startup recovery sweep 内部触发：从 Redis 当前 messages 状态接着跑 step 循环。
+            # 与 continue_agent 不同：不要求 last_role 是 assistant/tool——LLM 还没产出 assistant 时
+            # 被 SIGTERM，messages 末尾可能仍是 user。也不写 Redis：messages 本就是 Redis 状态。
+            if not messages:
+                raise HTTPException(status_code=400, detail="internal_resume: no messages to resume from")
+            i = len(messages) - 1
+            while i >= 0 and messages[i].get("role") == "user" and messages[i].get("isMeta"):
+                i -= 1
+            if i < 0:
+                raise HTTPException(status_code=400, detail="internal_resume: no resumable message")
+            last_role = messages[i].get("role")
+            messages = list(messages)
+            if last_role == "assistant":
+                inject_zwsp_user_for_llm = True
+            logger.info(
+                f"[{request_id}] {get_time_offset(request_start_time)} internal_resume: "
+                f"run_id={internal_resume_run_id}, last_role={last_role}, "
+                f"llm_only_synthetic_user={bool(inject_zwsp_user_for_llm)}"
+            )
         else:
             # 获取当前时间戳
             current_timestamp = datetime.now().isoformat()
@@ -11534,7 +11950,8 @@ async def chat_stream(
             llm_messages = list(llm_messages) + [{"role": "user", "content": "\u200b"}]
         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 准备发送给LLM的消息数量: {len(llm_messages)}")
         # 本次用户发送/重新回答对应的单次 run id（与 chat_v2 的 v2_run 一致，并写入 usage_runs）
-        chat_run_id = uuid.uuid4().hex
+        # internal_resume：复用上一进程被中断时的旧 run_id，让前端 subscribe_only 能续上原 buffer。
+        chat_run_id = internal_resume_run_id if internal_resume else uuid.uuid4().hex
         
         async def generate_response():
             nonlocal conversation, messages
@@ -13120,24 +13537,35 @@ async def chat_stream(
                 _chat_v2_latest_run[(user_id, conversation_id)] = run_id
                 await _chat_v2_cleanup_locked(user_id, conversation_id)
 
-            try:
-                conv_now = load_merged_conversation(redis_client_user, key)
-                if not conv_now:
-                    raise ValueError("missing conversation")
-                had_unread = bool(conv_now.pop("chat_v2_unread", None))
-                conv_now["active_chat_v2_run_id"] = run_id
-                conv_now["active_chat_v2_run_started_at"] = datetime.now().isoformat()
-                save_merged_conversation(redis_client_user, key, conv_now)
-                await _inbox_sse_notify_conversation_run(user_id, conversation_id, True)
-                if had_unread:
-                    await _inbox_sse_notify_conversation_unread(user_id, conversation_id, False)
-            except Exception:
-                pass
+            if not internal_resume:
+                # 普通新 run / regenerate / continue_agent：写 conversation 上的 active_chat_v2_run_id 与时间戳。
+                # internal_resume 时这两个字段已由前一进程写过，重复写不会出错但会改 started_at；为语义清晰跳过。
+                try:
+                    conv_now = load_merged_conversation(redis_client_user, key)
+                    if not conv_now:
+                        raise ValueError("missing conversation")
+                    had_unread = bool(conv_now.pop("chat_v2_unread", None))
+                    conv_now["active_chat_v2_run_id"] = run_id
+                    conv_now["active_chat_v2_run_started_at"] = datetime.now().isoformat()
+                    save_merged_conversation(redis_client_user, key, conv_now)
+                    await _inbox_sse_notify_conversation_run(user_id, conversation_id, True)
+                    if had_unread:
+                        await _inbox_sse_notify_conversation_unread(user_id, conversation_id, False)
+                except Exception:
+                    pass
 
-            # 给前端一个可重连的 run_id；旧前端会忽略未知事件类型。
-            await run.append(
-                f"data: {json.dumps({'type': 'v2_run', 'run_id': run_id, 'done': False})}\n\n"
-            )
+            if internal_resume:
+                # 重启续跑：buffer 里可能有上一进程未写完的 partial assistant content。前端识别此事件后
+                # 应清空当前 step 还没 step_complete 的 partial chunks（避免 LLM 重跑后内容拼接重复）。
+                # 旧前端不识别会显示重复内容，视觉可接受作为协议过渡期表现。
+                await run.append(
+                    f"data: {json.dumps({'type': 'v2_step_rollback', 'run_id': run_id, 'reason': 'reload_resume'}, ensure_ascii=False)}\n\n"
+                )
+            else:
+                # 给前端一个可重连的 run_id；旧前端会忽略未知事件类型。
+                await run.append(
+                    f"data: {json.dumps({'type': 'v2_run', 'run_id': run_id, 'done': False})}\n\n"
+                )
 
             async def _v2_worker() -> None:
                 try:
@@ -13257,8 +13685,13 @@ register_user_apis(app, register_redis_init=False, file_to_url=file_to_url)
 
 def _apply_uvicorn_default_graceful_shutdown() -> None:
     """Uvicorn 在 Config() 里已把 timeout_graceful_shutdown 设为 None 之后才 import 本模块，patch __init__ 无效。
-    在首次加载本模块时，调用栈上仍有 Config.load，直接改当前 Config 实例（含 --reload 子进程）。"""
-    _UVICORN_GRACEFUL_SHUTDOWN_SEC = 0.1
+    在首次加载本模块时，调用栈上仍有 Config.load，直接改当前 Config 实例（含 --reload 子进程）。
+
+    3 秒：留给 _shutdown_chatv2_mark_interrupted 跑完所有 in-flight run 的 mark_interrupted（每条 1 次 HSET，
+    十几条规模毫秒级），并允许 SSE 连接做最后的 flush。如果 0.x 秒，shutdown hook 可能跑不完导致 Redis
+    状态没标到，下次启动 recovery sweep 就可能漏处理。
+    """
+    _UVICORN_GRACEFUL_SHUTDOWN_SEC = 3.0
     try:
         import inspect
 

@@ -186,8 +186,10 @@ function modelConfigSnapshotFromApiData(data) {
     available_models: am,
   };
 }
-const CHAT_V2_RECONNECT_MAX = 8;
-const CHAT_V2_RECONNECT_DELAY_MS = 300;
+/* server reload 实测：3s shutdown 优雅期 + ~1-3s startup hooks + recovery sweep dispatch ≈ 5-8s。
+   20 × 500ms = 10s 兜底覆盖该窗口；2.4s 太短会让 reload 期间所有重连都耗尽。 */
+const CHAT_V2_RECONNECT_MAX = 20;
+const CHAT_V2_RECONNECT_DELAY_MS = 500;
 
 const CHAT_LAYOUT_STORAGE_KEY = 'flops-web-conversation-layout-v1';
 
@@ -389,6 +391,9 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   const [streamingContinuesLastAssistant, setStreamingContinuesLastAssistant] = useState(false);
   /** 当前流式是否来自「恢复未完成 chat_v2」（刷新/重连 subscribe_only），用于占位与角标 copy */
   const [streamingFromResume, setStreamingFromResume] = useState(false);
+  /** server SIGTERM 期间 push 的 v2_reload_pending 事件触发：消息流末尾显示「服务器热更新中」banner，
+   *  reconnect fetch 200 OK 后自动清除。 */
+  const [reloadPending, setReloadPending] = useState(false);
   const [currentAssistantBlocks, setCurrentAssistantBlocks] = useState([]);
   const [thinkingStatus, setThinkingStatus] = useState('');
   const [toolCardViewMode, setToolCardViewMode] = useState({});
@@ -2078,6 +2083,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       let assistantMessageContent = '';
       let isNewStep = false;
       let localAssistantBlocks = [];
+      /* 本 step 起点（最近一次 step_complete 之后 blocks 长度）；v2_step_rollback 时回滚到此处。 */
+      let stepStartBlocksIdx = 0;
 
       const syncBlocks = () => {
         if (!isRestoreActive()) return;
@@ -2128,7 +2135,18 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         const decoder = new TextDecoder('utf-8');
         let buffer = '';
         while (isRestoreActive()) {
-          const { done, value } = await reader.read();
+          let readResult;
+          try {
+            readResult = await reader.read();
+          } catch (err) {
+            /* server reload / 网络断开：reader.read() 会抛 TypeError（NetworkError）。
+               AbortError（切对话/手动停止）须让外层 catch 正确处理；其他错误静默退出，
+               让外层 while 检查 streamCompleted=false 进入 subscribe_only + replay_from 重连。 */
+            if (err?.name === 'AbortError') throw err;
+            console.warn('[chat_v2 restore] reader interrupted, will reconnect:', err?.message || err);
+            return;
+          }
+          const { done, value } = readResult;
           if (done) break;
           if (!value) continue;
           buffer += decoder.decode(value, { stream: true });
@@ -2321,6 +2339,25 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
               } else if (data.type === 'step_complete') {
                 if (isRestoreActive()) flushSync(() => setThinkingStatus('thinking'));
                 isNewStep = true;
+                stepStartBlocksIdx = localAssistantBlocks.length;
+              } else if (data.type === 'v2_step_rollback') {
+                /* server reload 后 resume worker 重跑当前 step 前发此事件——回滚本 step 已显示的
+                   partial blocks（content / 进行中的 tool），避免 LLM 重生成内容与旧 partial 重复。 */
+                if (stepStartBlocksIdx < localAssistantBlocks.length) {
+                  localAssistantBlocks = localAssistantBlocks.slice(0, stepStartBlocksIdx);
+                  if (isRestoreActive()) syncBlocks();
+                }
+                assistantMessageContent = '';
+                isNewStep = true;
+              } else if (data.type === 'v2_reload_pending') {
+                /* server SIGTERM 前主动通知：nginx/TLS 在 close 信号传播上不可靠，靠应用层事件让 client
+                   立刻退出本次 reader 并走 reconnect。setStreamingFromResume 触发 UI 显示「Resuming…」。 */
+                console.warn('[chat_v2 restore] server reload pending, will reconnect:', data.message || '');
+                if (isRestoreActive()) flushSync(() => {
+                  setStreamingFromResume(true);
+                  setReloadPending(true);
+                });
+                return;
               } else if (data.content) {
                 if (isRestoreActive()) flushSync(() => setThinkingStatus(''));
                 if (isNewStep) {
@@ -2407,12 +2444,24 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
             run_id: v2RunId,
             replay_from: isReconnect ? replayFrom : 0,
           };
-          const response = await fetch(`${API_BASE}/conversations/${effectConvId}/chat_v2`, {
-            method: 'POST',
-            headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
-            body: JSON.stringify(requestPayload),
-            signal: ac.signal,
-          });
+          let response;
+          try {
+            response = await fetch(`${API_BASE}/conversations/${effectConvId}/chat_v2`, {
+              method: 'POST',
+              headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+              body: JSON.stringify(requestPayload),
+              signal: ac.signal,
+            });
+          } catch (fetchErr) {
+            if (fetchErr?.name === 'AbortError') throw fetchErr;
+            /* 重连阶段 server 还在起来时 fetch 直接抛 NetworkError；首次发起则透传给外层 catch。 */
+            if (!isReconnect) throw fetchErr;
+            console.warn(`[chat_v2 restore] reconnect fetch failed (attempt ${reconnectAttempt}):`, fetchErr?.message || fetchErr);
+            reconnectAttempt += 1;
+            if (reconnectAttempt > CHAT_V2_RECONNECT_MAX) throw new Error('恢复流重连次数已达上限（fetch）');
+            await new Promise((r) => setTimeout(r, CHAT_V2_RECONNECT_DELAY_MS));
+            continue;
+          }
           if (!response.ok) {
             if (response.status === 404) {
               const again = await fetch(buildConversationGetUrl(effectConvId), { headers: getAuthHeaders() });
@@ -2427,6 +2476,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
             throw new Error(`恢复流重连失败(${response.status})`);
           }
           if (!response.body) throw new Error('流响应缺少 body');
+          /* fetch 200：server 已恢复在线，清「服务器热更新中」banner（若之前 v2_reload_pending 设过） */
+          setReloadPending(false);
           await consumeReader(response.body.getReader());
           if (streamCompleted || !isRestoreActive()) break;
           if (!v2RunId) throw new Error('流缺少 run_id');
@@ -2688,6 +2739,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       let assistantMessageContent = '';
       let isNewStep = false;
       let localAssistantBlocks = [];
+      /* 本 step 起点（最近一次 step_complete 之后 blocks 长度）；v2_step_rollback 时回滚到此处。 */
+      let stepStartBlocksIdx = 0;
 
       const syncBlocks = () => {
         if (!streamAlive()) return;
@@ -2738,7 +2791,15 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         const decoder = new TextDecoder('utf-8');
         let buffer = '';
         while (streamAlive()) {
-          const { done, value } = await reader.read();
+          let readResult;
+          try {
+            readResult = await reader.read();
+          } catch (err) {
+            if (err?.name === 'AbortError') throw err;
+            console.warn('[chat_v2 send] reader interrupted, will reconnect:', err?.message || err);
+            return;
+          }
+          const { done, value } = readResult;
           if (done) break;
           if (!value) continue;
           buffer += decoder.decode(value, { stream: true });
@@ -2931,6 +2992,25 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
               } else if (data.type === 'step_complete') {
                 if (streamAlive()) flushSync(() => setThinkingStatus('thinking'));
                 isNewStep = true;
+                stepStartBlocksIdx = localAssistantBlocks.length;
+              } else if (data.type === 'v2_step_rollback') {
+                /* server reload 后 resume worker 重跑当前 step 前发此事件——回滚本 step 已显示的
+                   partial blocks（content / 进行中的 tool），避免 LLM 重生成内容与旧 partial 重复。 */
+                if (stepStartBlocksIdx < localAssistantBlocks.length) {
+                  localAssistantBlocks = localAssistantBlocks.slice(0, stepStartBlocksIdx);
+                  if (streamAlive()) syncBlocks();
+                }
+                assistantMessageContent = '';
+                isNewStep = true;
+              } else if (data.type === 'v2_reload_pending') {
+                /* server SIGTERM 前主动通知：nginx/TLS 在 close 信号传播上不可靠，靠应用层事件让 client
+                   立刻退出本次 reader 并走 reconnect。setStreamingFromResume 触发 UI 显示「Resuming…」。 */
+                console.warn('[chat_v2 send] server reload pending, will reconnect:', data.message || '');
+                if (streamAlive()) flushSync(() => {
+                  setStreamingFromResume(true);
+                  setReloadPending(true);
+                });
+                return;
               } else if (data.content) {
                 if (streamAlive()) flushSync(() => setThinkingStatus(''));
                 if (isNewStep) {
@@ -3030,12 +3110,23 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                 message: userMessage,
                 ...(hasRefs ? { flops_refs: refsSnapshot } : {}),
               };
-        const response = await fetch(`${API_BASE}/conversations/${streamConvId}/chat_v2`, {
-          method: 'POST',
-          headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
-          body: JSON.stringify(requestPayload),
-          signal: streamAc.signal,
-        });
+        let response;
+        try {
+          response = await fetch(`${API_BASE}/conversations/${streamConvId}/chat_v2`, {
+            method: 'POST',
+            headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+            body: JSON.stringify(requestPayload),
+            signal: streamAc.signal,
+          });
+        } catch (fetchErr) {
+          if (fetchErr?.name === 'AbortError') throw fetchErr;
+          if (!isReconnect) throw fetchErr;
+          console.warn(`[chat_v2 send] reconnect fetch failed (attempt ${reconnectAttempt}):`, fetchErr?.message || fetchErr);
+          reconnectAttempt += 1;
+          if (reconnectAttempt > CHAT_V2_RECONNECT_MAX) throw new Error('流重连次数已达上限（fetch）');
+          await new Promise((r) => setTimeout(r, CHAT_V2_RECONNECT_DELAY_MS));
+          continue;
+        }
         if (!response.ok) {
           if (response.status === 409) {
             throw new Error('该对话已有进行中的回复，请等待结束或刷新页面恢复');
@@ -3058,6 +3149,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
           await refetchConversationCanonical(streamConvId, { skipActiveRunTruncate: true });
         }
         if (!response.body) throw new Error('流响应缺少 body');
+        /* fetch 200：server 已恢复在线，清「服务器热更新中」banner（若之前 v2_reload_pending 设过） */
+        setReloadPending(false);
         await consumeReader(response.body.getReader());
         if (streamCompleted) break;
         if (!streamAlive()) break;
@@ -3295,6 +3388,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     let assistantMessageContent = '';
     let isNewStep = false;
     let localAssistantBlocks = [];
+    /* 本 step 起点（最近一次 step_complete 之后 blocks 长度）；v2_step_rollback 时回滚到此处。 */
+    let stepStartBlocksIdx = 0;
 
     const syncBlocks = () => {
       if (!streamAlive()) return;
@@ -3343,7 +3438,15 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         const decoder = new TextDecoder('utf-8');
         let buffer = '';
         while (streamAlive()) {
-          const { done, value } = await reader.read();
+          let readResult;
+          try {
+            readResult = await reader.read();
+          } catch (err) {
+            if (err?.name === 'AbortError') throw err;
+            console.warn('[chat_v2 regen] reader interrupted, will reconnect:', err?.message || err);
+            return;
+          }
+          const { done, value } = readResult;
           if (done) break;
           if (value) {
             buffer += decoder.decode(value, { stream: true });
@@ -3528,6 +3631,25 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                   } else if (data.type === 'step_complete') {
                     if (streamAlive()) flushSync(() => setThinkingStatus('thinking'));
                     isNewStep = true;
+                    stepStartBlocksIdx = localAssistantBlocks.length;
+                  } else if (data.type === 'v2_step_rollback') {
+                    /* server reload 后 resume worker 重跑当前 step 前发此事件——回滚本 step 已显示的
+                       partial blocks（content / 进行中的 tool），避免 LLM 重生成内容与旧 partial 重复。 */
+                    if (stepStartBlocksIdx < localAssistantBlocks.length) {
+                      localAssistantBlocks = localAssistantBlocks.slice(0, stepStartBlocksIdx);
+                      if (streamAlive()) syncBlocks();
+                    }
+                    assistantMessageContent = '';
+                    isNewStep = true;
+                  } else if (data.type === 'v2_reload_pending') {
+                    /* server SIGTERM 前主动通知：nginx/TLS 在 close 信号传播上不可靠，靠应用层事件让 client
+                       立刻退出本次 reader 并走 reconnect。setStreamingFromResume 触发 UI 显示「Resuming…」。 */
+                    console.warn('[chat_v2 regen] server reload pending, will reconnect:', data.message || '');
+                    if (streamAlive()) flushSync(() => {
+                      setStreamingFromResume(true);
+                      setReloadPending(true);
+                    });
+                    return;
                   } else if (data.content) {
                     if (streamAlive()) flushSync(() => setThinkingStatus(''));
                     if (isNewStep) {
@@ -3619,17 +3741,30 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                 ? { flops_refs: editedFlopsRefs }
                 : {}),
             };
-        const response = await fetch(`${API_BASE}/conversations/${streamConvId}/chat_v2`, {
-          method: 'POST',
-          headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
-          body: JSON.stringify(requestPayload),
-          signal: streamAc.signal,
-        });
+        let response;
+        try {
+          response = await fetch(`${API_BASE}/conversations/${streamConvId}/chat_v2`, {
+            method: 'POST',
+            headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+            body: JSON.stringify(requestPayload),
+            signal: streamAc.signal,
+          });
+        } catch (fetchErr) {
+          if (fetchErr?.name === 'AbortError') throw fetchErr;
+          if (!isReconnect) throw fetchErr;
+          console.warn(`[chat_v2 regen] reconnect fetch failed (attempt ${reconnectAttempt}):`, fetchErr?.message || fetchErr);
+          reconnectAttempt += 1;
+          if (reconnectAttempt > CHAT_V2_RECONNECT_MAX) throw new Error('重新回答流重连次数已达上限（fetch）');
+          await new Promise((r) => setTimeout(r, CHAT_V2_RECONNECT_DELAY_MS));
+          continue;
+        }
         if (!response.ok) {
           if (isReconnect) throw new Error(`重新回答流重连失败(${response.status})`);
           throw new Error('重新回答请求失败');
         }
         if (!response.body) throw new Error('流响应缺少 body');
+        /* fetch 200：server 已恢复在线，清「服务器热更新中」banner（若之前 v2_reload_pending 设过） */
+        setReloadPending(false);
         await consumeReader(response.body.getReader());
         if (streamCompleted) break;
         if (!streamAlive()) break;
@@ -4052,6 +4187,16 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                     onEditComposerBridgeReady={onEditComposerBridgeReady}
                     onEditComposerBridgeClear={onEditComposerBridgeClear}
                   />
+                  {reloadPending ? (
+                    <div className="chat-reload-pending-banner" aria-live="polite">
+                      <span className="chat-reload-pending-banner__dot" />
+                      <span className="chat-reload-pending-banner__dot" />
+                      <span className="chat-reload-pending-banner__dot" />
+                      <span className="chat-reload-pending-banner__text">
+                        服务器热更新中，稍后将继续…
+                      </span>
+                    </div>
+                  ) : null}
                 </div>
               </div>
               </ChatScrollRootContext.Provider>

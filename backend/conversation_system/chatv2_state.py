@@ -1,0 +1,231 @@
+"""
+chat_v2 run 的 Redis 持久化。
+
+目的：让 SSE buffer 与 run 元数据跨进程存活，使 server reload / SIGTERM
+后前端 subscribe_only 能拿到完整事件历史；并为后续 worker resume 提供
+"被中断 → 应被新进程接管"的索引（active_runs 集合）。
+
+键：
+- chatv2:run:{run_id}:meta     Hash
+- chatv2:run:{run_id}:buffer   List（合并后的 SSE 字符串，每条已是 "data: ...\\n\\n" 形式）
+- chatv2:active_runs           Set of run_id（仅含未 done 的 run）
+
+meta 字段：
+- run_id, user_id, conversation_id
+- status: "running" | "done" | "interrupted_by_reload"
+- created_at, finished_at（finished_at 为空字符串表示未完成）
+- resume_count（int，初始 0；每次重启后 worker 接管时 +1）
+
+完结策略：
+- 正常 done：mark_finished(status="done") 设 30min TTL，并从 active_runs 移除
+- SIGTERM：mark_interrupted() 不动 TTL、不动 active_runs，保留待恢复
+- 启动恢复：mark_resuming() 把 status 改回 "running"、resume_count +1
+
+注：所有方法直接调同步 redis client；调用方多在 asyncio 中，单条 LIST/HASH 操作在
+本机 Redis 上 < 1ms，可接受短阻塞。批量回放走 lrange 也是一次 round-trip。
+"""
+from __future__ import annotations
+
+import json
+import time
+from dataclasses import dataclass
+from typing import Any, List, Optional
+
+
+def _json_dumps(obj: Any) -> str:
+    return json.dumps(obj, ensure_ascii=False)
+
+_KEY_PREFIX = "chatv2"
+_DONE_TTL_SECONDS = 1800  # 30 分钟，用于完结后历史回放
+_MAX_RESUME_COUNT = 10  # 同一 run 最多被自动 resume 这么多次。超过则视为"reload 风暴"或卡死循环，
+                        # 强制 mark_finished("resume_failed") 写一条 v2_resume_failed 事件给前端，避免无限拖延。
+
+
+def _meta_key(run_id: str) -> str:
+    return f"{_KEY_PREFIX}:run:{run_id}:meta"
+
+
+def _buffer_key(run_id: str) -> str:
+    return f"{_KEY_PREFIX}:run:{run_id}:buffer"
+
+
+def _active_runs_key() -> str:
+    return f"{_KEY_PREFIX}:active_runs"
+
+
+def _decode(v: Any) -> str:
+    if v is None:
+        return ""
+    if isinstance(v, bytes):
+        return v.decode("utf-8", errors="replace")
+    return str(v)
+
+
+@dataclass
+class ChatV2RunMeta:
+    run_id: str
+    user_id: str
+    conversation_id: str
+    status: str
+    created_at: float
+    finished_at: Optional[float]
+    resume_count: int
+
+
+class ChatV2RunStore:
+    def __init__(self, redis_client: Any) -> None:
+        self.r = redis_client
+
+    # -------------------- meta --------------------
+    def create_run(self, run_id: str, user_id: str, conversation_id: str) -> None:
+        """幂等：若 meta 已存在（resume 路径），仅把 status 切回 running、清 finished_at；保留 created_at 与 resume_count。"""
+        now = time.time()
+        pipe = self.r.pipeline()
+        existing = self.r.hgetall(_meta_key(run_id))
+        if existing:
+            pipe.hset(
+                _meta_key(run_id),
+                mapping={"status": "running", "finished_at": ""},
+            )
+        else:
+            pipe.hset(
+                _meta_key(run_id),
+                mapping={
+                    "run_id": run_id,
+                    "user_id": user_id,
+                    "conversation_id": conversation_id,
+                    "status": "running",
+                    "created_at": str(now),
+                    "finished_at": "",
+                    "resume_count": "0",
+                },
+            )
+        # PERSIST 抵消上一轮 mark_finished 设置的 30min TTL；本 run 重新进入 running 阶段，不应被 TTL 过期。
+        pipe.persist(_meta_key(run_id))
+        pipe.persist(_buffer_key(run_id))
+        pipe.sadd(_active_runs_key(), run_id)
+        pipe.execute()
+
+    def get_meta(self, run_id: str) -> Optional[ChatV2RunMeta]:
+        raw = self.r.hgetall(_meta_key(run_id))
+        if not raw:
+            return None
+        d = {_decode(k): _decode(v) for k, v in raw.items()}
+        try:
+            fa = d.get("finished_at") or ""
+            return ChatV2RunMeta(
+                run_id=d.get("run_id") or run_id,
+                user_id=d.get("user_id") or "",
+                conversation_id=d.get("conversation_id") or "",
+                status=d.get("status") or "running",
+                created_at=float(d.get("created_at") or 0.0),
+                finished_at=(float(fa) if fa else None),
+                resume_count=int(d.get("resume_count") or 0),
+            )
+        except (TypeError, ValueError):
+            return None
+
+    def list_active_run_ids(self) -> List[str]:
+        members = self.r.smembers(_active_runs_key()) or set()
+        return sorted(_decode(x) for x in members)
+
+    # -------------------- buffer --------------------
+    def append_chunks(self, run_id: str, chunks: List[str]) -> int:
+        """RPUSH 多个 chunk，返回 push 后 list 长度。空列表时返回当前长度。"""
+        if not chunks:
+            return self.buffer_len(run_id)
+        return int(self.r.rpush(_buffer_key(run_id), *chunks))
+
+    def buffer_len(self, run_id: str) -> int:
+        return int(self.r.llen(_buffer_key(run_id)) or 0)
+
+    def buffer_range(self, run_id: str, replay_from: int = 0) -> List[str]:
+        idx = max(0, int(replay_from or 0))
+        raw = self.r.lrange(_buffer_key(run_id), idx, -1)
+        return [_decode(x) for x in (raw or [])]
+
+    # -------------------- 状态变更 --------------------
+    def mark_finished(self, run_id: str, status: str = "done") -> None:
+        now = time.time()
+        pipe = self.r.pipeline()
+        pipe.hset(
+            _meta_key(run_id),
+            mapping={"status": status, "finished_at": str(now)},
+        )
+        pipe.expire(_meta_key(run_id), _DONE_TTL_SECONDS)
+        pipe.expire(_buffer_key(run_id), _DONE_TTL_SECONDS)
+        pipe.srem(_active_runs_key(), run_id)
+        pipe.execute()
+
+    def mark_interrupted(self, run_id: str) -> None:
+        """SIGTERM 时调用：保留 active_runs 与 buffer，不设 TTL，等待启动恢复扫描接管。"""
+        if not self.r.exists(_meta_key(run_id)):
+            return
+        self.r.hset(_meta_key(run_id), mapping={"status": "interrupted_by_reload"})
+
+    def mark_resuming(self, run_id: str) -> int:
+        """recovery 拉起 worker 前的状态过渡：interrupted → running，resume_count += 1。
+
+        返回新的 resume_count；若超过 _MAX_RESUME_COUNT，自动 finalize 该 run（mark_finished
+        "resume_failed" + 给 buffer 追加一条 v2_resume_failed done=true 事件让前端流体面结束），
+        返回 0 表示调用方应跳过 spawn worker。
+        """
+        m = self.get_meta(run_id)
+        if not m:
+            return 0
+        new_count = m.resume_count + 1
+        if new_count > _MAX_RESUME_COUNT:
+            # 超限：写一条带 done=true 的失败事件给前端 + 标 resume_failed + 不再续跑。
+            failed_chunk = (
+                "data: "
+                + _json_dumps(
+                    {
+                        "type": "v2_resume_failed",
+                        "run_id": run_id,
+                        "error": f"reload resume exceeded {_MAX_RESUME_COUNT} attempts",
+                        "done": True,
+                    }
+                )
+                + "\n\n"
+            )
+            try:
+                self.r.rpush(_buffer_key(run_id), failed_chunk)
+            except Exception:
+                pass
+            self.mark_finished(run_id, status="resume_failed")
+            return 0
+        self.r.hset(
+            _meta_key(run_id),
+            mapping={"status": "running", "resume_count": str(new_count)},
+        )
+        # 清掉上一轮 worker 在 SIGTERM/CancelledError 路径写入的 done=true 残留事件——
+        # 否则 resume 后前端 subscribe_only replay 时遇到 done 即 streamCompleted=true 退出 reconnect loop。
+        self._trim_trailing_done(run_id)
+        return new_count
+
+    def _trim_trailing_done(self, run_id: str, max_trim: int = 8) -> int:
+        """RPOP 末尾连续 'done: true' / 'cancelled' 事件，最多 max_trim 条。"""
+        key = _buffer_key(run_id)
+        removed = 0
+        for _ in range(max_trim):
+            last = self.r.lrange(key, -1, -1)
+            if not last:
+                break
+            s = _decode(last[0])
+            if (
+                '"done": true' in s
+                or '"done":true' in s
+                or '"type": "cancelled"' in s
+                or '"type":"cancelled"' in s
+            ):
+                self.r.rpop(key)
+                removed += 1
+            else:
+                break
+        return removed
+
+    def delete_run(self, run_id: str) -> None:
+        pipe = self.r.pipeline()
+        pipe.delete(_meta_key(run_id), _buffer_key(run_id))
+        pipe.srem(_active_runs_key(), run_id)
+        pipe.execute()

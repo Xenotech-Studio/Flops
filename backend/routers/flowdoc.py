@@ -239,7 +239,7 @@ async def flowdoc_proxy_websocket(websocket: WebSocket, doc_id: str):
             token = unquote(part.split("=", 1)[1])
             break
     user_id = None
-    if token and getattr(app.state, "redis_user", None):
+    if token and app_state.redis_client_user is not None:
         try:
             user_id = get_user_id_from_token(token, app_state.redis_client_user)
         except Exception:
