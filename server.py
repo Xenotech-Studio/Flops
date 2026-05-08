@@ -4741,6 +4741,7 @@ def _apply_regenerate_user_message_replace(
             }
         )
 
+
 def _client_chat_message_nonempty(message: Any) -> bool:
     if isinstance(message, str):
         return bool(message.strip())

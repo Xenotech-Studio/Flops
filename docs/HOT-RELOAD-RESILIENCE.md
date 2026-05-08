@@ -369,17 +369,34 @@ SQLite 在 `~/.flops-desktop/executor_outbox.db`，单表 `outbox(task_id PK, pa
 
 效果：executor 跑完 result 永远不丢——server 不在线就 outbox 留着，server 回来 + 重连后逐条 ACK 上送。
 
-### 5.C：Server step-resumable（[server.py](../server.py) `generate_response`）
+### 5.C：Server step-resumable（[server.py](../server.py) `generate_response` + `execute_tool` + `_send_run_tool_and_wait_stream`）
 
-让 server reload 后 generate_response 在 step 0 **不重新调 LLM**、**不重发 tool_calls**，而是用 messages 末尾上次保留的 tool_calls 直接进入 dispatch、等 outbox replay 回流。
+让 server reload 后 generate_response 在 step 0 **不重新调 LLM**、**不重发 tool_calls**，而是用 messages 末尾上次保留的 tool_calls 直接进入 dispatch、复用上次的 task_id 等 outbox replay 回流。
+
+#### 关键 ID 区分
+
+需要区分两个看起来相似但语义不同的 ID：
+
+| ID | 来源 | 稳定性 | 哪里出现 |
+|----|------|--------|----------|
+| `tool_call_id` (`call_xxx`) | LLM 在每次 tool_calls 输出时生成 | 跨 reload **稳定**（写入 messages 后不变） | `messages[-1].tool_calls[*].id`、Redis `pending_tool_calls` hash 字段 |
+| `task_id` (uuid hex) | `execute_tool` 内 `uuid.uuid4().hex` 每次新生成 | 跨 reload **不稳定**（每次 dispatch 新值） | `_send_run_tool_and_wait_stream` 参数、WS `run_tool` payload、executor outbox 主键 |
+
+**注意**：很容易把两者搞混（一开始的实现就出过这个 bug）。messages 里没有 `task_id`；executor outbox 里没有 `tool_call_id`。要把两者关联起来必须靠 server 端的 `pending_tool_calls` Redis hash 显式记录 `tool_call_id → task_id` 的映射。
 
 #### Pre-dispatch checkpoint
-派发 tool_calls 之前**先 save messages 到 Redis**（带 `assistant.tool_calls` 但无 tool result）+ 写 `pending_tool_calls:{run_id}` Redis hash（`tool_call_id → JSON{tool_name, device_id, dispatched_at}`，TTL 30min）。step 末全部 tool 收齐再次 save 后 `DEL pending_tool_calls:{run_id}` 清掉标记。
+generate_response 派发 tool_calls 之前**先 save messages 到 Redis**（带 `assistant.tool_calls` 但无 tool result）+ 写 `pending_tool_calls:{run_id}` Redis hash（每个 `tool_call_id → JSON{tool_name, device_id, dispatched_at}`，TTL 30min）。**这一步的 hash 字段值还没有 task_id**（task_id 在 execute_tool 内才生成）。
+
+#### Per-tool dispatch 记录
+`execute_tool` 内 `task_id = uuid.uuid4().hex` 之后立即调 `_pending_tool_calls_record_dispatch(...)`：merge 写 hash（hget 现有 entry → 添加 `task_id` → hset 写回）。这样 reload 后 hash 中**每个 tool_call_id 都对应一个稳定的 task_id**，可以反查。
+
+step 末全部 tool 收齐再次 save 后 `DEL pending_tool_calls:{run_id}` 清掉所有记录。
 
 ```
 Redis 状态可能值：
 - 上一 step 末尾 save 后：messages 末尾 = user/assistant 完整，pending_tool_calls 不存在 → 正常调 LLM
-- pre-dispatch save 后被 SIGTERM：messages 末尾 = assistant.tool_calls 无 result，pending_tool_calls 存在 → resume mode
+- pre-dispatch save 后但 execute_tool 还没跑：hash 中 entry 没有 task_id → 极小 race window
+- execute_tool 跑过、tool 还在 executor 跑：hash 中有 task_id 完整 entry，messages 末尾 assistant.tool_calls 无 result → resume mode
 ```
 
 #### 自动 resume detection（step 循环 step 0 入口）
@@ -388,15 +405,19 @@ Redis 状态可能值：
 if step == 0 and is_chat_v2 and chat_run_id and redis_client_user and messages:
     if messages[-1] is assistant.tool_calls 且 redis pending_tool_calls 存在:
         _resume_dispatch_only_this_step = True
-        tool_calls_dict = list(messages[-1]["tool_calls"])  # 复用旧 id
+        tool_calls_dict = list(messages[-1]["tool_calls"])  # 复用旧 tool_call_id（LLM 生成）
         tool_calls = tool_calls_dict  # truthy sentinel 让 dispatch 入口 if 通过
         assistant_msg = dict(messages[-1])
         tool_message_content = messages[-1].get("content") or ""
-        _executor_resume_task_ids.set(frozenset(task_ids))  # 见下
+        # 收集 tool_call_ids（LLM 生成）和 task_ids（execute_tool 生成）；分别 set 两个 ContextVar
+        tool_call_ids = {tc.id for tc in tool_calls_dict}
+        task_ids = read pending_tool_calls hash and collect each entry's task_id field
+        _executor_resume_tool_call_ids.set(frozenset(tool_call_ids))  # 给 execute_tool 用
+        _executor_resume_task_ids.set(frozenset(task_ids))            # 给 _send_run_tool_and_wait_stream 用
 ```
 
 #### Skip LLM 段
-整个 LLM 调用段（构造 llm_messages / `await litellm.acompletion` stream / 累积 tool_calls / yield 思考事件 …）包到 `if not _resume_dispatch_only_this_step:`，resume 时跳过。每次 step 循环开头无条件 `_executor_resume_task_ids.set(frozenset())` 防止跨 step 污染。
+整个 LLM 调用段（构造 llm_messages / `await litellm.acompletion` stream / 累积 tool_calls / yield 思考事件 …）包到 `if not _resume_dispatch_only_this_step:`，resume 时跳过。每次 step 循环开头无条件 `_executor_resume_tool_call_ids.set(frozenset())` 和 `_executor_resume_task_ids.set(frozenset())` 防止跨 step 污染。
 
 #### Skip dispatch 重复操作
 dispatch 段两处包到 `if not _resume_dispatch_only_this_step:`：
@@ -405,10 +426,36 @@ dispatch 段两处包到 `if not _resume_dispatch_only_this_step:`：
 
 resume 时这些已经在原 run 跑过，不重复。
 
-#### `_send_run_tool_and_wait_stream` resume mode
+#### `execute_tool` 入口的 resume bypass
+
+未做这层 bypass 之前，resume 路径会卡在 `execute_tool` 的 online / capability / required_domain 检查上（reload 后 executor 还在重连，online 列表是空的，直接返回 `Local executor is offline for device dev_xxx`），根本进不到 `_send_run_tool_and_wait_stream`。修复：
 
 ```python
-is_resume = task_id in _executor_resume_task_ids.get()  # ContextVar
+# in execute_tool, near top of the local-executor-routed branch:
+if tool_call.id in _executor_resume_tool_call_ids.get():
+    recovered = _pending_tool_calls_lookup_for_resume(user_id, conversation_id, tool_call.id)
+    if recovered and recovered["task_id"] and recovered["device_id"]:
+        # 跳过 required_domain / executor selection / online check / capability check
+        # 用旧 task_id + 旧 device_id 直接调 _send_run_tool_and_wait_stream
+        return await _send_run_tool_and_wait_stream(
+            user_id=user_id,
+            device_id=recovered["device_id"],   # 旧
+            task_id=recovered["task_id"],       # 旧 ← 这里跟 executor outbox 的主键一致
+            tool_name=function_name,
+            arguments=arguments,
+            ...
+        )
+    # 否则 fall-through 走正常 dispatch（罕见 race window：pre-dispatch save 后 execute_tool 还没跑就 reload）
+```
+
+ContextVar `_executor_resume_tool_call_ids` 解决"如何把 resume 信号传到 `execute_tool`"——避免改其签名让所有调用点透传 resume_mode。每个 step 自动用 step 0 设置的值，跨 step reset。
+
+#### `_send_run_tool_and_wait_stream` resume mode
+
+收到 resume 信号（task_id 在 ContextVar 中）后该函数也走特殊路径：
+
+```python
+is_resume = task_id in _executor_resume_task_ids.get()
 if is_resume:
     parked = _executor_result_park_take(task_id)
     if parked:
@@ -416,7 +463,7 @@ if is_resume:
 # 否则：register queue + 跳过 ws.send(run_tool)，等 executor outbox replay 推 result 进 queue
 ```
 
-ContextVar `_executor_resume_task_ids` 解决"如何把 resume 信号传到 `_send_run_tool_and_wait_stream`"——避免改 `execute_tool` 签名向下透传。每个 task 调度时自动用 step 0 设置的 ContextVar 值，跨 step 自动 reset。
+ContextVar `_executor_resume_task_ids` 解决"如何把 resume 信号传到 `_send_run_tool_and_wait_stream`"——避免改 `execute_tool` 签名向下透传。两个 ContextVar 在 step 0 同时设置、step 循环开头同时 reset。
 
 ### 5.A/B/C 协同时序
 
@@ -426,10 +473,12 @@ T1  executor 检测到 ws 断 → tool 跑完 → outbox.put(task_id, payload) �
 T2  server 启动 → recovery sweep 通过 internal_resume 调 chat_stream → 创建新 _ChatV2Run + spawn worker
 T3  worker 跑 generate_response：
       - step 0 检测 messages 末尾是 assistant.tool_calls + Redis pending_tool_calls 存在
-      - skip LLM 调用，直接进 dispatch，复用旧 tool_call_id
-      - _executor_resume_task_ids.set(frozenset(task_ids))
-      - dispatch 调 _send_run_tool_and_wait_stream(task_id=旧 id) → is_resume=True
-      - drain park：暂无 → register queue 等待
+      - skip LLM 调用，直接进 dispatch，复用旧 tool_call_id（messages 里）
+      - 从 pending_tool_calls hash 读出每个 tool_call_id → 旧 task_id 映射
+      - _executor_resume_tool_call_ids.set(...) + _executor_resume_task_ids.set(...)
+      - dispatch 调 execute_tool → resume bypass 触发：从 hash 读旧 task_id + device_id，
+        跳过 online/capability check，调 _send_run_tool_and_wait_stream(task_id=旧)
+      - _send_run_tool_and_wait_stream 在 ContextVar 中识别 → drain park：暂无 → register queue 等待
 T4  executor 重连 server WS → auth_ok → 主动 replay outbox：
       - ws.send(payload {task_id, result})
       - server ws_executor handler：dedup 检查→首次→SET dedup→推 queue→发 ACK
@@ -445,12 +494,19 @@ T5  worker 的 _send_run_tool_and_wait_stream 从 queue 拿到 result → return
 | executor 重连后 outbox 上送，但 server 已经超过 1h（dedup TTL 过期） | 视为新 result，正常处理（重复风险极低，因为同一 task_id 不会被两个 active worker 同时等） |
 | Redis park entry TTL 过期（1h） | resume worker drain park 拿不到，进入 wait queue 等 outbox replay；executor 仍持有 outbox 条目（24h TTL）会重发 |
 | executor outbox 超过 24h 未送达 | `prune_old` 删条目（用户机器关机几天后开机，旧任务结果不再有意义） |
-| 重复执行（resume 后 LLM 不知道，又派发新 tool_call） | 不会发生：Phase 5.C 跳过 LLM 调用，直接复用 messages 里的 tool_calls，task_id 不变；executor 端如果收到同 task_id 的新 run_tool 也由于本地 outbox 中"未 ACK 旧条目"的存在能识别去重（未实现，目前依赖 server 端 dedup） |
+| 重复执行（resume 后 LLM 不知道，又派发新 tool_call） | 不会发生：Phase 5.C 跳过 LLM 调用，直接复用 messages 里的 tool_calls。`tool_call_id` 跨 reload 稳定（messages 里写过就不变）；`task_id` 通过 `pending_tool_calls` hash 反查复用旧值——server 不会用新 task_id 给 executor 发新 run_tool。即使万一发生（极小 race window：pre-dispatch save 后 execute_tool 还没跑就 reload），server 端 dedup SET 也会防止同一 task_id 的 result 被处理两次 |
+| `pending_tool_calls` hash 中只有 tool_call_id 没 task_id（race：generate_response pre-dispatch save 之后、execute_tool 还没跑就 reload） | execute_tool resume bypass 拿不到 task_id → fallback 到正常路径 → 走 online/capability check + 重新生成 task_id + 通过 ws 发 run_tool。如果之前没有发过 run_tool（race window 极短），executor 收到属于"首次"——正常执行。如果发过（更小 window），executor 端目前无 client-side dedup，可能重复执行（已知边界，需要 executor 端补 task_id-based 去重才能彻底覆盖） |
 
 ### Phase 5 文件清单
 
 服务端：
-- [server.py](../server.py): `_executor_result_dedup_*` / `_executor_result_park_*` / `_pending_tool_calls_key` / `_executor_resume_task_ids` ContextVar / `_send_run_tool_and_wait_stream` resume mode / generate_response 内 step 0 resume + LLM skip + dispatch guards
+- [server.py](../server.py):
+  - `_executor_result_dedup_*` / `_executor_result_park_*` / `_pending_tool_calls_key` (Redis 键 helper)
+  - `_pending_tool_calls_record_dispatch` (execute_tool 写 task_id 到 hash) / `_pending_tool_calls_lookup_for_resume` (resume 反查 task_id+device_id)
+  - `_executor_resume_tool_call_ids` ContextVar (execute_tool 用) / `_executor_resume_task_ids` ContextVar (`_send_run_tool_and_wait_stream` 用)
+  - `execute_tool` 入口的 Phase 5.C resume bypass（跳过 online/capability check 用旧 task_id 直接 dispatch）
+  - `_send_run_tool_and_wait_stream` resume mode（drain park / 等 outbox replay / 不发 run_tool）
+  - `generate_response` 内 step 0 resume detection + LLM section skip + dispatch reconstruction guards
 
 客户端（FlopsDesktop submodule）：
 - [FlopsDesktop/python_core/executor/result_outbox.py](../FlopsDesktop/python_core/executor/result_outbox.py): SQLite outbox 模块
