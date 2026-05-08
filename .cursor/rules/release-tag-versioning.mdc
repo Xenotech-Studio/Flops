@@ -52,8 +52,8 @@ alwaysApply: false
 
 - `yarn build:upload`（桌面）与 `yarn cli:build-upload`（CLI / Core）只把产物 + 整份 `changelog.json` 写入 COS + Redis，记录 **`published: false`**；客户端自动更新通道**只看 `published: true`** 的版本（见 `backend/releasing_system/desktop.py` `set_release_published` 与 `latest` 查询）。
 - 进入用户更新通道必须到 **Flops Web 管理后台**单独点「发布」（桌面端版本 / CLI 版本各自面板）。**脚本不会也不应该自动 publish**。
-- **顺序约定**：bump 版本号 → `build:upload` → 子仓库打 tag（`0.0.x` / `cli-0.0.x` / `core-0.1.x`）→ 主仓库 `mirror-submodule-tags.py --apply` 并推送 → **最后**在 Web Admin publish。这样 publish 时刻的不变量是「该 tag 指向的产物 + changelog 已在线上可见」；要回滚或暂缓发布只动 `published` 标志，tag 不动。
-- **遗忘补救**：忘 publish 直接去管理后台勾上即可；忘 tag / 镜像回头补打并跑脚本即可。两件事相互独立，不要因漏一边而 amend 另一边。
+- **顺序约定**：bump 版本号 → `build:upload` → 在 Web Admin publish → **publish 之后**子仓库打 tag（`0.0.x` / `cli-0.0.x` / `core-0.1.x`）→ 主仓库 `mirror-submodule-tags.py --apply` 并推送。**tag 与 publish 同步**：tag 永远只指向「线上有人能装到的版本」，避免被弃 beta 残留为永久指向未发布快照的 ref。
+- **遗忘补救**：忘 publish 直接去管理后台勾上即可；忘 tag / 镜像回头补打并跑脚本即可。打 tag 时要核对该版本仍是当前 `max(published)`（防止误给一个之后又被 unpublish 的版本打 tag）。
 
 ## Beta 通道（仅 CLI / Core）
 
@@ -67,7 +67,7 @@ alwaysApply: false
   - unpublish 的**不是**当前最高 published：该版本沦为废弃版，下载渠道既不当 stable 也不当 beta。
   - unpublish 的**是**当前最高 published：新 stable 退到上一个 published；若已有更高 unpublished，自然成为新 beta。
   - unpublish 唯一一个 published（且无更高 unpublished）：stable 通道 404；不应作为长期状态，应紧接着回滚或重发。
-- **与 tag 的关系**：**beta 也照常打 tag**（子仓 `cli-x.y.z` / `core-x.y.z` + 主仓镜像）。tag 是源代码快照锚，与 publish 状态解耦；beta → stable 升迁不重打、不移动 tag。
+- **与 tag 的关系**：**beta 期间不打 tag**。tag 与 publish 同步——只有 publish（beta → stable 晋升）那一刻才在子仓 + 主仓镜像打 tag。这样 beta 被弃用（bump 跳到下一个版本号而不是 publish）时不会留下永久指向未发布快照的 tag。
 - **范围**：本节仅适用于 CLI / Core。Desktop 应用内自动更新（electron-updater）暂只看 stable，**不参与** beta 通道。
 
 ## 与 changelog 的关系
