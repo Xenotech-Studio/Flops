@@ -126,6 +126,7 @@ export default function Downloads() {
   }, [androidLatest]);
 
   const cliInstallOneLiner = cliInfo?.install_shell_one_liner || '';
+  const cliInstallOneLinerBeta = cliInfo?.install_shell_one_liner_beta || '';
   const cliPublished = normalizeList(cliInfo?.published);
 
   return (
@@ -298,10 +299,25 @@ export default function Downloads() {
                     >
                       {copiedKey === 'cli-install' ? '已复制' : '复制命令'}
                     </button>
+                    {cliInstallOneLinerBeta ? (
+                      <button
+                        type="button"
+                        className="downloads-secondary"
+                        onClick={() => copyText('cli-install-beta', cliInstallOneLinerBeta)}
+                        title={`复制 Beta 通道安装命令\n${cliInstallOneLinerBeta}`}
+                      >
+                        {copiedKey === 'cli-install-beta' ? '已复制' : '复制 Beta 命令'}
+                      </button>
+                    ) : null}
                     <a className="downloads-secondary" href="/api/cli/install" target="_blank" rel="noreferrer">
                       查看安装脚本
                     </a>
                   </div>
+                  {cliInstallOneLinerBeta ? (
+                    <div className="downloads-footnote">
+                      Beta 通道（已上传但未发布的最新版本）：<code>{cliInstallOneLinerBeta}</code>
+                    </div>
+                  ) : null}
                 </>
               ) : (
                 <div className="downloads-muted">暂无 CLI 安装信息</div>

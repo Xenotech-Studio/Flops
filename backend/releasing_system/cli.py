@@ -2,7 +2,9 @@
 Flops 命令行（Headless 压缩包）分发：COS + Redis，流程对齐桌面端发版（上传 → 后台发布 → 用户侧安装指令）。
 - 按 variant 维度存储（如 linux-x64），与 build-headless 产物名 flops-headless-{os}-{arch} 一致。
 - 在线安装脚本：GET /api/cli/install（bash），仅当包为 .tar.gz / .tgz 时自动解压并软链 ~/.local/bin/flops；zip 仅支持手动下载。
-- 固定版本安装：GET /api/cli/install?version=…&variant=…（须已发布），与无参「本机最新」脚本并存。
+  - 默认装 stable（最新已发布）；脚本接受 `--beta` 参数装 beta（最大 unpublished 且 > max(published)）。
+- 固定版本安装：GET /api/cli/install?version=…&variant=…，**published 与未发布皆可**（版本号+variant 即记录锚点；未发布版即 beta / 过期 beta 候选）。
+- Beta 通道：GET /api/cli/meta-beta/{variant}, GET /api/cli/latest-beta/{variant}（无 beta 时 404）。
 """
 
 from __future__ import annotations
@@ -99,6 +101,43 @@ def get_latest_published_record(redis_client, variant: str) -> Optional[dict]:
         if best is None or vt > best[0]:
             best = (vt, data)
     return best[1] if best else None
+
+
+def get_latest_beta_record(redis_client, variant: str) -> Optional[dict]:
+    """返回某 variant 下当前 beta 记录：max(unpublished) where version > max(published)。
+
+    若没有 published 记录，则任何 unpublished 中版本号最大者即为 beta；
+    若所有 unpublished 的版本号都 <= max(published)，则返回 None（不存在 beta）。
+    """
+    if not redis_client:
+        return None
+    latest_pub_vt: Optional[tuple] = None
+    candidates: list[tuple] = []  # (vt, data)
+    for raw in redis_client.smembers(CLI_RELEASES_SET):
+        comp = _decode_str(raw)
+        if ":" not in comp:
+            continue
+        ver, vrt = comp.split(":", 1)
+        if vrt != variant:
+            continue
+        key = _cli_key(ver, variant)
+        if not redis_client.exists(key):
+            continue
+        data = json.loads(redis_client.get(key))
+        vt = _version_tuple(ver)
+        if data.get("published"):
+            if latest_pub_vt is None or vt > latest_pub_vt:
+                latest_pub_vt = vt
+        else:
+            candidates.append((vt, data))
+    if not candidates:
+        return None
+    if latest_pub_vt is not None:
+        candidates = [c for c in candidates if c[0] > latest_pub_vt]
+    if not candidates:
+        return None
+    candidates.sort(key=lambda x: x[0], reverse=True)
+    return candidates[0][1]
 
 
 def get_download_url_for_filename(redis_client, filename: str) -> Optional[str]:
@@ -346,9 +385,18 @@ def register_cli_release_routes(
                 }
             )
         install_one_liner = f"curl -fsSL '{base}/api/cli/install' | bash"
+        install_one_liner_beta = f"curl -fsSL '{base}/api/cli/install' | bash -s -- --beta"
+        # 探测是否存在任意 variant 的 beta，决定是否对外暴露 Beta 一行命令。
+        has_any_beta = False
+        for vrt_name in CLI_VARIANTS:
+            if get_latest_beta_record(redis_client, vrt_name) is not None:
+                has_any_beta = True
+                break
         return {
             "api_base": base,
             "install_shell_one_liner": install_one_liner,
+            "install_shell_one_liner_beta": install_one_liner_beta if has_any_beta else "",
+            "has_beta": has_any_beta,
             "published": published_rows,
             "note": "安装脚本仅对已发布且为 .tar.gz/.tgz 的包自动解压；.zip 请下载后手动解压。",
         }
@@ -362,8 +410,9 @@ def register_cli_release_routes(
     ):
         """Bash 安装脚本（macOS / Linux），匿名可访问。
 
-        无参数：按本机 OS/ARCH 拉取该 variant 下**最新已发布**包（与原行为一致）。
-        带 version + variant：安装该条**已发布**记录（zip 则脚本内提示手动下载 URL）。
+        无参数：按本机 OS/ARCH 拉取最新 stable（脚本内可加 `--beta` 改装 beta）。
+        带 version + variant：安装该条具体记录（published 与未发布皆可——版本号+variant 即记录锚点；
+        未发布版本就是 beta 或过期 beta 候选，由调用者自行确认）。zip 则脚本内提示手动下载 URL。
         """
         base = _public_api_base(request)
         v_raw = (version or "").strip()
@@ -381,8 +430,6 @@ def register_cli_release_routes(
             if not redis_client.exists(key):
                 raise HTTPException(status_code=404, detail="CLI release not found")
             data = json.loads(redis_client.get(key))
-            if not data.get("published"):
-                raise HTTPException(status_code=404, detail="CLI release is not published")
             body = _install_bash_script_pinned(
                 base,
                 v_raw,
@@ -419,6 +466,33 @@ def register_cli_release_routes(
         data = get_latest_published_record(redis_client, vrt)
         if not data or not data.get("cos_url"):
             raise HTTPException(status_code=404, detail="No published CLI release for this variant")
+        return RedirectResponse(url=data["cos_url"], status_code=302)
+
+    @app.get("/api/cli/meta-beta/{variant}")
+    async def cli_meta_beta(variant: str, redis_client=redis_dep):
+        """当前 variant 的 beta 元数据：max(unpublished) where version > max(published)；无 beta 则 404。"""
+        vrt = _normalize_variant(variant)
+        if not vrt:
+            raise HTTPException(status_code=400, detail="invalid variant")
+        data = get_latest_beta_record(redis_client, vrt)
+        if not data:
+            raise HTTPException(status_code=404, detail="No beta CLI release for this variant")
+        return {
+            "version": data.get("version"),
+            "variant": vrt,
+            "archive_ext": data.get("archive_ext"),
+            "filename": data.get("filename"),
+        }
+
+    @app.get("/api/cli/latest-beta/{variant}")
+    async def cli_latest_beta_redirect(variant: str, redis_client=redis_dep):
+        """302 到 COS 上 beta 包；无 beta 则 404。"""
+        vrt = _normalize_variant(variant)
+        if not vrt:
+            raise HTTPException(status_code=400, detail="invalid variant")
+        data = get_latest_beta_record(redis_client, vrt)
+        if not data or not data.get("cos_url"):
+            raise HTTPException(status_code=404, detail="No beta CLI release for this variant")
         return RedirectResponse(url=data["cos_url"], status_code=302)
 
     @app.get("/api/cli/download/{filename}")

@@ -48,6 +48,28 @@ alwaysApply: false
 - **自动化**：在主仓库根目录执行 `python3 scripts/mirror-submodule-tags.py --apply`，再按脚本提示将所列 `desktop/*`、`mobile/*` 推送到远端（必要时对单个 ref 使用 `--force`）。脚本**只创建/更新**上述名字的 tag，**不删除**其它标签；遗忘在主仓库打镜像 tag 时，补跑脚本即可对齐。
 - **维护**：子模块增加新的版本 tag 类型或命名空间时，应同步改脚本与本节约定。
 
+## 上传 ≠ 发布（desktop / CLI / Core）
+
+- `yarn build:upload`（桌面）与 `yarn cli:build-upload`（CLI / Core）只把产物 + 整份 `changelog.json` 写入 COS + Redis，记录 **`published: false`**；客户端自动更新通道**只看 `published: true`** 的版本（见 `backend/releasing_system/desktop.py` `set_release_published` 与 `latest` 查询）。
+- 进入用户更新通道必须到 **Flops Web 管理后台**单独点「发布」（桌面端版本 / CLI 版本各自面板）。**脚本不会也不应该自动 publish**。
+- **顺序约定**：bump 版本号 → `build:upload` → 子仓库打 tag（`0.0.x` / `cli-0.0.x` / `core-0.1.x`）→ 主仓库 `mirror-submodule-tags.py --apply` 并推送 → **最后**在 Web Admin publish。这样 publish 时刻的不变量是「该 tag 指向的产物 + changelog 已在线上可见」；要回滚或暂缓发布只动 `published` 标志，tag 不动。
+- **遗忘补救**：忘 publish 直接去管理后台勾上即可；忘 tag / 镜像回头补打并跑脚本即可。两件事相互独立，不要因漏一边而 amend 另一边。
+
+## Beta 通道（仅 CLI / Core）
+
+- **定义**：上传过但 `published=false` 的最新版本即为 beta。形式化：`beta = max(unpublished) where version > max(published)`；若不存在这样的记录，则无 beta。
+- **唯一性**：同时只能有一个 beta；开发期 bump 过几次留下的更小未发布版本是「过期 beta 候选」，下载渠道不暴露。
+- **本地无状态**：客户端不在本地存「我是 beta」标记。是否 beta 由「本地版本号 vs 服务器 `max(published)`」对照得出，无需额外字段。
+- **下载渠道**：网页给的 curl 安装脚本默认装 stable（`max(published)`）；加 `--beta` 装 beta（`max(unpublished) > max(published)`）。本地若已是超前 beta，跑稳定版脚本会重装一份 stable 覆盖掉它（版本号回退是预期行为）。
+- **重复上传**：同一未发布版本号可被 `cli:build-upload` **反复覆盖**（开发期迭代友好）；只有「试图覆盖已发布版本」才返回 409。这一点是 beta 与 stable 在写入侧的关键差异。
+- **publish 即晋升**：管理员在 Web Admin publish 后，该版本自动变成 stable（`max(published)` 追上），无需任何反向迁移。
+- **unpublish 的 corner cases**：beta 永远由上面公式自动推出，无需特殊处理。
+  - unpublish 的**不是**当前最高 published：该版本沦为废弃版，下载渠道既不当 stable 也不当 beta。
+  - unpublish 的**是**当前最高 published：新 stable 退到上一个 published；若已有更高 unpublished，自然成为新 beta。
+  - unpublish 唯一一个 published（且无更高 unpublished）：stable 通道 404；不应作为长期状态，应紧接着回滚或重发。
+- **与 tag 的关系**：**beta 也照常打 tag**（子仓 `cli-x.y.z` / `core-x.y.z` + 主仓镜像）。tag 是源代码快照锚，与 publish 状态解耦；beta → stable 升迁不重打、不移动 tag。
+- **范围**：本节仅适用于 CLI / Core。Desktop 应用内自动更新（electron-updater）暂只看 stable，**不参与** beta 通道。
+
 ## 与 changelog 的关系
 
 - **日常提交**：凡用户可见的改动合并进主干时，应**顺带**更新相应 `changelog.json`（**FlopsDesktop**：`FlopsDesktop/.cursor/rules/changelog-style.mdc`），**与是否即将发版无关**；避免把「写更新说明」堆到发版前再翻全库 diff。
