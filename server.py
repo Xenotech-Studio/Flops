@@ -1720,6 +1720,44 @@ async def execute_tool(
 
     # local_* 与 install_skill_on_executor 通过本地执行器路由，不在云端直接执行
     if _is_local_executor_routed_tool(function_name):
+        # === Phase 5.C resume bypass ===
+        # 如果当前 tool_call.id 处于 resume 集合（reload 后 step 0 复用 messages 末尾的旧 tool_calls），
+        # 跳过：required_domain / executor 选择 / online 检查 / capability 检查；用 pending_tool_calls
+        # hash 中记录的旧 task_id + 旧 device_id 直接调 _send_run_tool_and_wait_stream。executor 端
+        # 通过 outbox replay 把上次的结果送回（或者工具还在跑、跑完后直接送）。
+        _resume_tc_id = str(getattr(tool_call, "id", "") or "")
+        if _resume_tc_id and _resume_tc_id in _executor_resume_tool_call_ids.get():
+            recovered = _pending_tool_calls_lookup_for_resume(user_id, conversation_id, _resume_tc_id)
+            if recovered and recovered.get("task_id") and recovered.get("device_id"):
+                old_task_id = recovered["task_id"]
+                old_device_id = recovered["device_id"]
+                logger.info(
+                    f"Phase 5.C resume bypass: function_name={function_name} tool_call_id={_resume_tc_id} "
+                    f"reusing task_id={old_task_id} device_id={old_device_id}"
+                )
+                # 复用旧 task_id（让 _send_run_tool_and_wait_stream 在 ContextVar 中识别为 resume）
+                _resume_args = arguments if isinstance(arguments, dict) else {}
+                _resume_args = _apply_llm_default_timeouts_for_local_tools(function_name, _resume_args)
+                _resume_timeout = _tool_wait_timeout_seconds(function_name, _resume_args)
+                return await _send_run_tool_and_wait_stream(
+                    user_id=user_id,
+                    device_id=old_device_id,
+                    task_id=old_task_id,
+                    tool_name=function_name,
+                    arguments=_resume_args,
+                    stream_sink=stream_sink,
+                    timeout_seconds=_resume_timeout,
+                    conversation_id=conversation_id,
+                )
+            else:
+                # hash 里没找到 task_id（边界情况：reload 命中"消息已 save 但 hash 还没写 task_id"窗口），
+                # 退化到正常路径——LLM 段已被 skip，但此处 fall-through 让 normal dispatch 跑：
+                # 重新生成 task_id + 通过 ws 发 run_tool。executor 端如果之前已收到过同 tool_call.id 的
+                # run_tool（不太可能，因为 server 没机会发），走重复执行风险；目前接受此小窗口。
+                logger.warning(
+                    f"Phase 5.C resume bypass: tool_call_id={_resume_tc_id} no task_id in hash, fallback to normal dispatch"
+                )
+
         required_domain = _required_domain_for_local_executor_tool(function_name)
         if required_domain and required_domain not in (tool_domains or []):
             pkg_info = DOMAIN_INFO.get(required_domain, {})
@@ -1848,6 +1886,21 @@ async def execute_tool(
             }
 
         task_id = uuid.uuid4().hex
+        # Phase 5.C：把 tool_call_id → {task_id, device_id} 映射写进 pending_tool_calls hash，让
+        # reload 后 step 0 resume 能用 messages 里 tool_call_id 反查到旧 task_id 复用。
+        try:
+            _tc_id_for_record = str(getattr(tool_call, "id", "") or "")
+            if _tc_id_for_record:
+                _pending_tool_calls_record_dispatch(
+                    user_id=user_id,
+                    conversation_id=conversation_id,
+                    tool_call_id=_tc_id_for_record,
+                    task_id=task_id,
+                    tool_name=function_name,
+                    device_id=active_device_id,
+                )
+        except Exception as _record_e:
+            logger.warning(f"_pending_tool_calls_record_dispatch failed: {_record_e}")
         args = arguments if isinstance(arguments, dict) else {}
         args = _apply_llm_default_timeouts_for_local_tools(function_name, args)
 
@@ -4687,7 +4740,6 @@ def _apply_regenerate_user_message_replace(
                 "isMeta": True,
             }
         )
-
 
 def _client_chat_message_nonempty(message: Any) -> bool:
     if isinstance(message, str):
@@ -8203,12 +8255,99 @@ def _executor_result_park_take(task_id: str) -> Optional[Dict[str, Any]]:
         return None
 
 
-# Phase 5.C：当前 step 处于 resume-dispatch 模式时这个 ContextVar 包含本 step 的 tool_call_id 集合。
-# _send_run_tool_and_wait_stream 入口检查 task_id 是否在其中，若在则进入 resume mode（先 drain park，
-# 没有则 register queue 等 executor outbox replay；不通过 WS 发 run_tool，避免重复执行）。
+# Phase 5.C：当前 step 处于 resume-dispatch 模式时这两个 ContextVar 包含本 step 的 ID 集合。
+# - tool_call_ids（LLM 生成的稳定 ID）：execute_tool 入口检查，是的话从 Redis pending_tool_calls
+#   hash 读出旧 task_id + 旧 device_id，跳过 online/capability 检查直接调 _send_run_tool_and_wait_stream
+# - task_ids（server 给 executor 的 uuid）：_send_run_tool_and_wait_stream 入口检查，是的话先
+#   drain Redis park，没有则 register queue 等 executor outbox replay；不发 run_tool 避免重复执行
+_executor_resume_tool_call_ids: contextvars.ContextVar[frozenset] = contextvars.ContextVar(
+    "_executor_resume_tool_call_ids", default=frozenset()
+)
 _executor_resume_task_ids: contextvars.ContextVar[frozenset] = contextvars.ContextVar(
     "_executor_resume_task_ids", default=frozenset()
 )
+
+
+def _pending_tool_calls_record_dispatch(
+    user_id: str,
+    conversation_id: str,
+    tool_call_id: str,
+    task_id: str,
+    tool_name: str,
+    device_id: str,
+) -> None:
+    """execute_tool 生成 task_id 后立即调用：把 tool_call_id → {task_id, device_id, ...} 写进
+    pending_tool_calls:{run_id} Redis hash，让 reload 后 step 0 resume 能用旧 task_id 复用 outbox 结果。"""
+    if not redis_client_user or not tool_call_id or not task_id:
+        return
+    rkey = f"conversation:{user_id}:{conversation_id}"
+    try:
+        if not redis_client_user.exists(rkey):
+            return
+        conv = load_merged_conversation(redis_client_user, rkey)
+        if not conv:
+            return
+        chat_run_id = str(conv.get("active_chat_v2_run_id") or "").strip()
+        if not chat_run_id:
+            return
+        pending_key = _pending_tool_calls_key(chat_run_id)
+        existing_raw = redis_client_user.hget(pending_key, tool_call_id)
+        existing: Dict[str, Any] = {}
+        if existing_raw:
+            try:
+                existing = json.loads(
+                    existing_raw.decode("utf-8") if isinstance(existing_raw, bytes) else str(existing_raw)
+                )
+                if not isinstance(existing, dict):
+                    existing = {}
+            except Exception:
+                existing = {}
+        existing.update({
+            "task_id": task_id,
+            "tool_name": tool_name,
+            "device_id": device_id or "",
+            "dispatched_at": datetime.now().isoformat(),
+        })
+        redis_client_user.hset(pending_key, tool_call_id, json.dumps(existing, ensure_ascii=False))
+        redis_client_user.expire(pending_key, 1800)
+    except Exception:
+        pass
+
+
+def _pending_tool_calls_lookup_for_resume(
+    user_id: str,
+    conversation_id: str,
+    tool_call_id: str,
+) -> Optional[Dict[str, str]]:
+    """resume 路径下读 pending_tool_calls hash 取出 {task_id, device_id, tool_name} —— execute_tool
+    用它重建上次的派发参数，避免重新生成 task_id 而跟 executor outbox 里的旧 task_id 错位。"""
+    if not redis_client_user or not tool_call_id:
+        return None
+    rkey = f"conversation:{user_id}:{conversation_id}"
+    try:
+        if not redis_client_user.exists(rkey):
+            return None
+        conv = load_merged_conversation(redis_client_user, rkey)
+        if not conv:
+            return None
+        chat_run_id = str(conv.get("active_chat_v2_run_id") or "").strip()
+        if not chat_run_id:
+            return None
+        pending_key = _pending_tool_calls_key(chat_run_id)
+        raw = redis_client_user.hget(pending_key, tool_call_id)
+        if raw is None:
+            return None
+        payload = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else str(raw))
+        if not isinstance(payload, dict):
+            return None
+        out: Dict[str, str] = {}
+        for k in ("task_id", "device_id", "tool_name"):
+            v = payload.get(k)
+            if isinstance(v, str) and v:
+                out[k] = v
+        return out or None
+    except Exception:
+        return None
 
 
 # -------------------- Chat v2: detached run + buffer + subscribers --------------------
@@ -12303,10 +12442,10 @@ async def chat_stream(
                     # === Phase 5.C resume detection ===
                     # 仅 step 0 检查 resume：messages 末尾是 assistant.tool_calls + Redis pending_tool_calls 残留 →
                     # 跳过 LLM 调用（避免重发 tool_calls），用 messages 里的 tool_calls 直接进入 dispatch。
-                    # 每次 step 开头先 reset ContextVar，确保 step 1+ 的 _send_run_tool_and_wait_stream 走正常发 run_tool 路径。
+                    # 每次 step 开头先 reset 两个 ContextVar，确保 step 1+ 走正常 dispatch 路径。
+                    _executor_resume_tool_call_ids.set(frozenset())
                     _executor_resume_task_ids.set(frozenset())
                     _resume_dispatch_only_this_step = False
-                    _resume_dispatch_task_ids: Set[str] = set()
                     if step == 0 and is_chat_v2 and chat_run_id and redis_client_user and messages:
                         _last_msg = messages[-1] if isinstance(messages[-1], dict) else None
                         if (
@@ -12316,24 +12455,45 @@ async def chat_stream(
                             and _last_msg['tool_calls']
                         ):
                             try:
-                                if redis_client_user.exists(_pending_tool_calls_key(chat_run_id)):
+                                pending_key = _pending_tool_calls_key(chat_run_id)
+                                if redis_client_user.exists(pending_key):
                                     _resume_dispatch_only_this_step = True
                                     tool_calls_dict = list(_last_msg['tool_calls'])
                                     # tool_calls 仅作为 truthy sentinel 让 dispatch 入口 `if tool_calls:` 通过
                                     tool_calls = tool_calls_dict
                                     assistant_msg = dict(_last_msg)
                                     tool_message_content = _last_msg.get('content') or ''
-                                    _resume_dispatch_task_ids = {
+                                    # 收集 tool_call_ids（messages 里的，LLM 生成）
+                                    _resume_tool_call_ids: Set[str] = {
                                         str((tc.get('id') if isinstance(tc, dict) else None) or '')
                                         for tc in tool_calls_dict
                                     }
-                                    _resume_dispatch_task_ids.discard('')
-                                    # 把 task_id 集合放进 ContextVar，让 _send_run_tool_and_wait_stream
-                                    # 自动识别 resume 模式（不发 run_tool，先 drain park 再等 outbox replay）。
-                                    _executor_resume_task_ids.set(frozenset(_resume_dispatch_task_ids))
+                                    _resume_tool_call_ids.discard('')
+                                    # 从 Redis hash 读出每个 tool_call_id 对应的旧 task_id（execute_tool 在
+                                    # 派发时记录的）。execute_tool 入口靠 _executor_resume_tool_call_ids
+                                    # 识别 resume；_send_run_tool_and_wait_stream 靠 _executor_resume_task_ids
+                                    # 识别 resume → 不发 run_tool 仅等 outbox replay。
+                                    _resume_task_ids: Set[str] = set()
+                                    try:
+                                        _hash_raw = redis_client_user.hgetall(pending_key) or {}
+                                        for _k_b, _v_b in _hash_raw.items():
+                                            _v_s = _v_b.decode("utf-8") if isinstance(_v_b, bytes) else str(_v_b)
+                                            try:
+                                                _entry = json.loads(_v_s)
+                                            except Exception:
+                                                continue
+                                            if isinstance(_entry, dict):
+                                                _tid = str(_entry.get("task_id") or "").strip()
+                                                if _tid:
+                                                    _resume_task_ids.add(_tid)
+                                    except Exception:
+                                        pass
+                                    _executor_resume_tool_call_ids.set(frozenset(_resume_tool_call_ids))
+                                    _executor_resume_task_ids.set(frozenset(_resume_task_ids))
                                     logger.info(
                                         f"[{request_id}] {get_time_offset(request_start_time)} "
-                                        f"Phase 5.C resume: skip LLM, dispatch existing {len(tool_calls_dict)} tool_call(s) from messages tail"
+                                        f"Phase 5.C resume: skip LLM, dispatch existing {len(tool_calls_dict)} tool_call(s); "
+                                        f"resumed task_ids={len(_resume_task_ids)}"
                                     )
                             except Exception as _resume_e:
                                 logger.warning(f"resume detection failed: {_resume_e}")
