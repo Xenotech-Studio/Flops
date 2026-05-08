@@ -9,7 +9,7 @@ import './Admin.css';
 const API_BASE = '/api';
 const DEFAULT_COLUMN_WIDTH = 150;
 
-/** 终端一行安装：与 GET /api/cli/install?version=&variant= 配套（须已发布） */
+/** 终端一行安装：与 GET /api/cli/install?version=&variant= 配套（published / 未发布皆可——版本号+variant 即记录锚点）。 */
 function buildCliPinnedInstallCommand(apiBase, version, variant) {
   const b = String(apiBase || '').trim().replace(/\/$/, '');
   if (!b || version == null || variant == null) return '';
@@ -3914,12 +3914,11 @@ function Admin() {
                           const cMeta = cliRowBuildChangelogMeta(r);
                           const ext = String(r.archive_ext || '').toLowerCase();
                           const isTarGz = ext === 'tar.gz' || ext === 'tgz';
-                          const installCmd =
-                            r.published && cliInstallCommandBase
-                              ? isTarGz
-                                ? buildCliPinnedInstallCommand(cliInstallCommandBase, r.version, r.variant)
-                                : buildCliDownloadCurlCommand(cliInstallCommandBase, r.filename)
-                              : '';
+                          const installCmd = cliInstallCommandBase
+                            ? isTarGz
+                              ? buildCliPinnedInstallCommand(cliInstallCommandBase, r.version, r.variant)
+                              : buildCliDownloadCurlCommand(cliInstallCommandBase, r.filename)
+                            : '';
                           const copyKey = `${r.version}-${r.variant}-install`;
                           return (
                             <div key={`${r.version}-${r.variant}`} className="flex-table-row">
@@ -3960,16 +3959,14 @@ function Admin() {
                                 </button>
                               </div>
                               <div className="flex-table-cell admin-cli-col-install-cmd">
-                                {!r.published ? (
-                                  <span className="admin-cli-install-placeholder">发布后可用</span>
-                                ) : !installCmd ? (
+                                {!installCmd ? (
                                   <span className="admin-cli-install-placeholder">缺少公开域名</span>
                                 ) : (
                                   <div className="admin-cli-install-cmd-wrap">
                                     <button
                                       type="button"
                                       className="admin-desktop-icon-btn admin-cli-install-copy-btn"
-                                      title={`${isTarGz ? '复制安装命令（Linux/macOS）' : '复制下载命令'}\n${installCmd}`}
+                                      title={`${isTarGz ? '复制安装命令（Linux/macOS）' : '复制下载命令'}${r.published ? '' : '（未发布版本，仅供测试）'}\n${installCmd}`}
                                       aria-label="复制安装或下载命令"
                                       onClick={() => copyCliInstallCommand(copyKey, installCmd)}
                                     >
