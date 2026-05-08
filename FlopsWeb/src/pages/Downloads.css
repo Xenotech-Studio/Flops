@@ -316,6 +316,53 @@
   margin-bottom: 10px;
 }
 
+.downloads-block-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+
+.downloads-block-head .downloads-block-title {
+  margin-bottom: 0;
+}
+
+.downloads-channel-toggle {
+  display: inline-flex;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 999px;
+  padding: 2px;
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.downloads-channel-btn {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.72);
+  padding: 4px 12px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease;
+}
+
+.downloads-channel-btn.is-active {
+  background: rgba(255, 255, 255, 0.14);
+  color: rgba(255, 255, 255, 0.98);
+}
+
+.downloads-channel-btn:hover:not(:disabled):not(.is-active) {
+  color: rgba(255, 255, 255, 0.95);
+}
+
+.downloads-channel-btn:disabled {
+  cursor: not-allowed;
+  color: rgba(255, 255, 255, 0.3);
+}
+
 .downloads-snippet {
   margin: 0;
   padding: 10px 12px;

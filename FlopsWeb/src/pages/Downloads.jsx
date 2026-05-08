@@ -38,6 +38,7 @@ export default function Downloads() {
   const [desktopMacX64, setDesktopMacX64] = useState(null);
   const [androidLatest, setAndroidLatest] = useState(null);
   const [cliInfo, setCliInfo] = useState(null);
+  const [cliChannel, setCliChannel] = useState('stable');
 
   const [copiedKey, setCopiedKey] = useState('');
   const [toast, setToast] = useState({ open: false, text: '' });
@@ -127,7 +128,10 @@ export default function Downloads() {
 
   const cliInstallOneLiner = cliInfo?.install_shell_one_liner || '';
   const cliInstallOneLinerBeta = cliInfo?.install_shell_one_liner_beta || '';
-  const cliPublished = normalizeList(cliInfo?.published);
+  // 用户选 beta 但服务端不再有 beta（晋升或撤回）时，UI 实际回退到 stable。
+  const effectiveChannel = cliChannel === 'beta' && !cliInstallOneLinerBeta ? 'stable' : cliChannel;
+  const cliCurrentSnippet =
+    effectiveChannel === 'beta' ? cliInstallOneLinerBeta : cliInstallOneLiner;
 
   return (
     <div className="downloads-page">
@@ -263,92 +267,68 @@ export default function Downloads() {
             </div>
 
             <div className="downloads-block">
-              <div className="downloads-block-title">一键安装（Linux / macOS）</div>
-              {cliInstallOneLiner ? (
-                <>
-                  <div className="downloads-snippet-wrap">
-                    <pre className="downloads-snippet">{cliInstallOneLiner}</pre>
-                    <button
-                      type="button"
-                      className="downloads-snippet-copy"
-                      onClick={() => copyText('cli-install', cliInstallOneLiner)}
-                      aria-label="复制安装命令"
-                      title={copiedKey === 'cli-install' ? '已复制' : '复制命令'}
-                    >
-                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-                        <path
-                          d="M9 9h10v10H9V9Z"
-                          stroke="currentColor"
-                          strokeWidth="1.8"
-                          strokeLinejoin="round"
-                        />
-                        <path
-                          d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"
-                          stroke="currentColor"
-                          strokeWidth="1.8"
-                          strokeLinecap="round"
-                        />
-                      </svg>
-                    </button>
-                  </div>
-                  <div className="downloads-actions">
-                    <button
-                      type="button"
-                      className="downloads-secondary"
-                      onClick={() => copyText('cli-install', cliInstallOneLiner)}
-                    >
-                      {copiedKey === 'cli-install' ? '已复制' : '复制命令'}
-                    </button>
-                    {cliInstallOneLinerBeta ? (
-                      <button
-                        type="button"
-                        className="downloads-secondary"
-                        onClick={() => copyText('cli-install-beta', cliInstallOneLinerBeta)}
-                        title={`复制 Beta 通道安装命令\n${cliInstallOneLinerBeta}`}
-                      >
-                        {copiedKey === 'cli-install-beta' ? '已复制' : '复制 Beta 命令'}
-                      </button>
-                    ) : null}
-                    <a className="downloads-secondary" href="/api/cli/install" target="_blank" rel="noreferrer">
-                      查看安装脚本
-                    </a>
-                  </div>
-                  {cliInstallOneLinerBeta ? (
-                    <div className="downloads-footnote">
-                      Beta 通道（已上传但未发布的最新版本）：<code>{cliInstallOneLinerBeta}</code>
-                    </div>
-                  ) : null}
-                </>
-              ) : (
-                <div className="downloads-muted">暂无 CLI 安装信息</div>
-              )}
-            </div>
-
-            <div className="downloads-block">
-              <div className="downloads-block-title">可下载的已发布包</div>
-              {cliPublished.length > 0 ? (
-                <div className="downloads-table">
-                  {cliPublished.map((row) => {
-                    const key = `${row.version}-${row.variant}`;
-                    const dl = `/api/cli/latest/${safeEncodePathSegment(row.variant)}`;
-                    const meta = `${row.variant} · ${row.archive_ext || '—'} · ${row.version || '—'}`;
-                    return (
-                      <div key={key} className="downloads-row">
-                        <div className="downloads-row-main">
-                          <div className="downloads-row-title">{row.variant}</div>
-                          <div className="downloads-row-sub">{meta}</div>
-                        </div>
-                        <div className="downloads-row-actions">
-                          <a className="downloads-tertiary" href={dl}>
-                            下载
-                          </a>
-                        </div>
-                      </div>
-                    );
-                  })}
+              <div className="downloads-block-head">
+                <div className="downloads-block-title">一键安装（Linux / macOS）</div>
+                <div
+                  className="downloads-channel-toggle"
+                  role="tablist"
+                  aria-label="选择安装通道"
+                >
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={effectiveChannel === 'stable'}
+                    className={`downloads-channel-btn ${effectiveChannel === 'stable' ? 'is-active' : ''}`}
+                    onClick={() => setCliChannel('stable')}
+                    title="最新已发布版本"
+                  >
+                    稳定版
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={effectiveChannel === 'beta'}
+                    className={`downloads-channel-btn ${effectiveChannel === 'beta' ? 'is-active' : ''}`}
+                    onClick={() => setCliChannel('beta')}
+                    disabled={!cliInstallOneLinerBeta}
+                    title={
+                      cliInstallOneLinerBeta
+                        ? '已上传但未发布的最新版本（超前体验）'
+                        : '当前没有 Beta 版本'
+                    }
+                  >
+                    Beta
+                  </button>
+                </div>
+              </div>
+              {cliCurrentSnippet ? (
+                <div className="downloads-snippet-wrap">
+                  <pre className="downloads-snippet">{cliCurrentSnippet}</pre>
+                  <button
+                    type="button"
+                    className="downloads-snippet-copy"
+                    onClick={() => copyText(`cli-install-${effectiveChannel}`, cliCurrentSnippet)}
+                    aria-label="复制安装命令"
+                    title={copiedKey === `cli-install-${effectiveChannel}` ? '已复制' : '复制命令'}
+                  >
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                      <path
+                        d="M9 9h10v10H9V9Z"
+                        stroke="currentColor"
+                        strokeWidth="1.8"
+                        strokeLinejoin="round"
+                      />
+                      <path
+                        d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"
+                        stroke="currentColor"
+                        strokeWidth="1.8"
+                        strokeLinecap="round"
+                      />
+                    </svg>
+                  </button>
                 </div>
               ) : (
-                <div className="downloads-muted">暂无已发布 CLI 包</div>
+                <div className="downloads-muted">暂无 CLI 安装信息</div>
               )}
             </div>
 
