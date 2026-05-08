@@ -31,9 +31,6 @@
 			"path": "../flowdriveserver"
 		},
 		{
-			"path": "../../.claude"
-		},
-		{
 			"path": "../VSCodeGitUtil"
 		}
 	],
