@@ -34,7 +34,7 @@ def _decode_str(raw: Any) -> str:
 
 
 def _cli_key(version: str, variant: str) -> str:
-    return f"releasing_system.cli:{version}:{variant}"
+    return f"cli_release:{version}:{variant}"
 
 
 def _version_tuple(version: str) -> tuple:
