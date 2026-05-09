@@ -4,6 +4,10 @@
   --avh-modal-w: 960px;
   --avh-modal-h: 720px;
   --avh-inline-safe: 24px;
+  /* 模态内所有左对齐元素共享的横向基线：标题、tab 文本、body 内 note/version/bullet 的左缘共线。
+     调这个值会同步推动 header / tabs / body 的横向 padding（tabs 容器额外减去 tab 按钮的内 padding，
+     让首 tab 的"文本左缘"而不是"按钮外缘"落在基线上）。 */
+  --avh-inline-base: 20px;
 
   position: fixed;
   inset: 0;
@@ -36,7 +40,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 14px 16px;
+  padding: 14px var(--avh-inline-base);
   border-bottom: 1px solid var(--color-border);
   flex-shrink: 0;
 }
@@ -64,10 +68,14 @@
   color: var(--color-text);
 }
 
+/* tabs 容器横向 padding 与按钮内部 padding 相加 = 16px：
+   首 tab 的"文本左缘"自然落在 16px 基线上，与 header 标题、body 内 note / version 等左对齐元素共线；
+   每个 tab 仍保留 hover/active 的等宽内 padding（不给首 tab 特殊处理） */
 .about-version-history-modal__tabs {
   display: flex;
   gap: 4px;
-  padding: 8px 12px 0;
+  /* container_padding_x + tab_padding_x(12px) = baseline → 首 tab 文本左缘对齐 baseline */
+  padding: 8px calc(var(--avh-inline-base) - 12px) 0;
   border-bottom: 1px solid var(--color-border);
   flex-shrink: 0;
 }
@@ -76,15 +84,28 @@
   appearance: none;
   border: none;
   background: transparent;
-  padding: 8px 14px;
+  padding: 8px 12px;
   font-size: var(--text-sm);
   font-weight: var(--font-weight-medium);
   color: var(--color-text-muted);
   cursor: pointer;
   border-radius: var(--radius-md, 6px) var(--radius-md, 6px) 0 0;
-  border-bottom: 2px solid transparent;
-  margin-bottom: -1px;
-  transition: color 0.12s ease, border-color 0.12s ease, background 0.12s ease;
+  /* 用 ::after 而不是 border-bottom：把高亮底边线收窄到只覆盖文本宽度，而不是整个按钮（含 hover padding）。
+     绝对定位让它脱离布局、不影响 active/inactive 高度差 */
+  position: relative;
+  transition: color 0.12s ease, background 0.12s ease;
+}
+.about-version-history-modal__tab::after {
+  content: '';
+  position: absolute;
+  /* left/right 与按钮 padding-x 一致：底边线左右收进 12px，正好与文本宽度对齐 */
+  left: 12px;
+  right: 12px;
+  /* 让底边线压在 tabs 容器底部 1px border 上：bottom -1px + height 2px → 上 1px 在按钮内、下 1px 在容器 border 上 */
+  bottom: -1px;
+  height: 2px;
+  background: transparent;
+  transition: background 0.12s ease;
 }
 
 .about-version-history-modal__tab:hover {
@@ -94,11 +115,13 @@
 
 .about-version-history-modal__tab.is-active {
   color: var(--color-text-strong);
-  border-bottom-color: var(--color-text-strong);
+}
+.about-version-history-modal__tab.is-active::after {
+  background: var(--color-text-strong);
 }
 
 .about-version-history-modal__body {
-  padding: 14px 16px 18px;
+  padding: 14px var(--avh-inline-base) 18px;
   overflow-y: auto;
   flex: 1;
   min-height: 0;
@@ -149,6 +172,12 @@
   font-variant-numeric: tabular-nums;
   color: var(--color-text-strong);
 }
+.about-version-history-modal__entry-unreleased {
+  margin-left: 4px;
+  font-weight: 400;
+  font-size: 12px;
+  color: var(--color-text-muted, #6b7280);
+}
 
 .about-version-history-modal__entry-date {
   color: var(--color-text-muted, #9ca3af);
@@ -156,10 +185,12 @@
   font-variant-numeric: tabular-nums;
 }
 
+/* bullet 用 disc inside（而非 outside + padding-left）：marker 与文字一同从 ul 内容起点开始；
+   再给一个 4px 左 padding，让圆点稍微离开 16px 基线、视觉上不顶到 version 文本的字根上 */
 .about-version-history-modal__entry-changes {
-  list-style: disc;
+  list-style: disc inside;
   margin: 0;
-  padding-left: 18px;
+  padding-left: 4px;
   font-size: 13px;
   line-height: 1.55;
 }
