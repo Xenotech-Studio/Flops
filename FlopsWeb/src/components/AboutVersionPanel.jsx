@@ -46,26 +46,75 @@ function isChangelogAhead(entries, currentVersion) {
   return compareSemver(top.version, currentVersion) > 0;
 }
 
-/** 仅显示最新 1 条 changelog 条目（紧凑版）；条目末尾跟一颗「查看历史版本 ›」link button */
-function LatestEntry({ entries, emptyText, onViewHistory }) {
-  const latest = Array.isArray(entries) && entries.length > 0 ? entries[0] : null;
+/** 一行 bullet 的硬上限（总数）；超过时优先从尾部砍「所基于版本」的内容（见 mergeChanges） */
+const MAX_VISIBLE_CHANGES = 5;
+
+/** 把领先的新版本与所基于版本的 changes 合并展示，先新后旧，整体截断到 MAX_VISIBLE_CHANGES。
+ * 每条带 isNew 标记，用来在 UI 里把 bullet 区分为「+」（新增）/「•」（已发布基线）。
+ * 因为新版本永远在前、合并后整体 slice(0, 5)，溢出时被砍掉的总是「所基于版本」尾部的旧条目，
+ * 跟 feedback_changelog_brevity 里「单版本 ≤5 条」的硬上限协同。 */
+function mergeChanges(newEntry, baseEntry) {
+  const wrap = (arr, isNew) =>
+    (Array.isArray(arr) ? arr : []).map((t) => ({ text: t, isNew }));
+  return [...wrap(newEntry?.changes, true), ...wrap(baseEntry?.changes, false)].slice(
+    0,
+    MAX_VISIBLE_CHANGES,
+  );
+}
+
+/** 仅显示最新 1 条 changelog 条目（紧凑版）；条目末尾跟一颗「查看历史版本 ›」link button。
+ * `ahead`：当 changelog 顶条还没打 tag 时为 true，版本号尾部追加「+」并把基础版本的 bullet 也合进来。
+ * `label`：与版本号合并成同一行的段落标签（例如「网页端」「服务器端」）。 */
+function LatestEntry({ entries, emptyText, onViewHistory, ahead, label }) {
+  const list = Array.isArray(entries) ? entries : [];
+  const latest = list[0] || null;
   if (!latest) {
-    return <div className="about-version-panel__empty">{emptyText}</div>;
+    return (
+      <div className="about-version-panel__entry">
+        {label ? (
+          <div className="about-version-panel__entry-head">
+            <span className="about-version-panel__entry-label">{label}</span>
+          </div>
+        ) : null}
+        <div className="about-version-panel__empty">{emptyText}</div>
+      </div>
+    );
   }
+  const baseEntry = ahead && list.length > 1 ? list[1] : null;
+  // 统一形态：每条 { text, isNew }，方便后续给新增条目换 bullet 为「+」
+  const visibleChanges = ahead
+    ? mergeChanges(latest, baseEntry)
+    : (Array.isArray(latest.changes) ? latest.changes : [])
+        .slice(0, MAX_VISIBLE_CHANGES)
+        .map((t) => ({ text: t, isNew: false }));
   return (
     <div className="about-version-panel__entry">
       <div className="about-version-panel__entry-head">
-        <span className="about-version-panel__entry-version">{latest.version}</span>
+        {label ? <span className="about-version-panel__entry-label">{label}</span> : null}
+        <span
+          className="about-version-panel__entry-version"
+          title={ahead ? `${latest.version} 尚未打 tag（changelog 领先于当前发布版本）` : undefined}
+        >
+          {latest.version}{ahead ? '+' : ''}
+        </span>
         <span className="about-version-panel__entry-date">{latest.date || ''}</span>
       </div>
       <ul className="about-version-panel__entry-changes">
-        {(latest.changes || []).map((c, i) => (
+        {visibleChanges.map((c, i) => (
           <li key={i}>
             <span
-              className="about-version-panel__entry-change-text"
-              title={typeof c === 'string' ? c : undefined}
+              className={`about-version-panel__entry-change-marker${
+                c.isNew ? ' about-version-panel__entry-change-marker--new' : ''
+              }`}
+              aria-hidden
             >
-              {c}
+              {c.isNew ? '+' : '•'}
+            </span>
+            <span
+              className="about-version-panel__entry-change-text"
+              title={typeof c.text === 'string' ? c.text : undefined}
+            >
+              {c.text}
             </span>
           </li>
         ))}
@@ -230,23 +279,25 @@ export default function AboutVersionPanel() {
       </header>
 
       <section className="about-version-panel__section">
-        <h4 className="about-version-panel__section-title">网页端最新更新</h4>
         <LatestEntry
+          label="网页端"
           entries={webChangelog}
           emptyText="暂无更新记录"
           onViewHistory={() => openHistory('web')}
+          ahead={webAhead}
         />
       </section>
 
       <section className="about-version-panel__section">
-        <h4 className="about-version-panel__section-title">服务器端最新更新</h4>
         {serverError ? (
           <div className="about-version-panel__error">读取服务器版本失败：{serverError}</div>
         ) : (
           <LatestEntry
+            label="服务器端"
             entries={serverEntries}
             emptyText={serverLoading ? '加载中…' : '暂无更新记录'}
             onViewHistory={() => openHistory('server')}
+            ahead={serverAhead}
           />
         )}
       </section>
