@@ -2,7 +2,7 @@
 export const SETTINGS_AGENT_MEMORY_HASH = 'settings-agent-memory';
 
 /** 与 `SETTINGS_SECTIONS[].id` 一致，供路由解析等复用（非法段回退 `prefs`） */
-export const SETTINGS_ROUTE_SECTION_IDS = ['prefs', 'models', 'usage', 'agents', 'devices', 'skills'];
+export const SETTINGS_ROUTE_SECTION_IDS = ['prefs', 'models', 'usage', 'agents', 'devices', 'skills', 'about'];
 const SETTINGS_ROUTE_SECTION_SET = new Set(SETTINGS_ROUTE_SECTION_IDS);
 
 /** 顶层分区路径：`/settings/prefs` | `/settings/models` | `/settings/usage` | `/settings/devices` | … */

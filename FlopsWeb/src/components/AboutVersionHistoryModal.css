@@ -1,0 +1,179 @@
+/* 完整版本历史 modal：尺寸参照 SettingsModalOverlay 的 skills 商城模式（1180×900 capped），
+   居中 + 固定宽高 + 视口安全边距；外层不滚，body 内部滚 */
+.about-version-history-modal-backdrop {
+  --avh-modal-w: 960px;
+  --avh-modal-h: 720px;
+  --avh-inline-safe: 24px;
+
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  background: rgba(15, 23, 42, 0.45);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 12px 16px;
+  box-sizing: border-box;
+}
+
+.about-version-history-modal {
+  width: min(var(--avh-modal-w), calc(100vw - var(--avh-inline-safe)));
+  height: min(var(--avh-modal-h), calc(100dvh - var(--avh-inline-safe)));
+  max-height: calc(100dvh - var(--avh-inline-safe));
+  display: flex;
+  flex-direction: column;
+  background: var(--color-bg);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-lg, 12px);
+  box-shadow:
+    0 24px 48px rgba(0, 0, 0, 0.18),
+    0 0 0 1px rgba(0, 0, 0, 0.04);
+  overflow: hidden;
+}
+
+.about-version-history-modal__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--color-border);
+  flex-shrink: 0;
+}
+
+.about-version-history-modal__header h2 {
+  margin: 0;
+  font-size: var(--text-lg);
+  font-weight: var(--font-weight-semibold);
+  color: var(--color-text-strong);
+}
+
+.about-version-history-modal__close {
+  border: none;
+  background: transparent;
+  font-size: 1.5rem;
+  line-height: 1;
+  color: var(--color-text-muted);
+  cursor: pointer;
+  padding: 4px 8px;
+  border-radius: var(--radius-md);
+}
+
+.about-version-history-modal__close:hover {
+  background: var(--color-bg-muted);
+  color: var(--color-text);
+}
+
+.about-version-history-modal__tabs {
+  display: flex;
+  gap: 4px;
+  padding: 8px 12px 0;
+  border-bottom: 1px solid var(--color-border);
+  flex-shrink: 0;
+}
+
+.about-version-history-modal__tab {
+  appearance: none;
+  border: none;
+  background: transparent;
+  padding: 8px 14px;
+  font-size: var(--text-sm);
+  font-weight: var(--font-weight-medium);
+  color: var(--color-text-muted);
+  cursor: pointer;
+  border-radius: var(--radius-md, 6px) var(--radius-md, 6px) 0 0;
+  border-bottom: 2px solid transparent;
+  margin-bottom: -1px;
+  transition: color 0.12s ease, border-color 0.12s ease, background 0.12s ease;
+}
+
+.about-version-history-modal__tab:hover {
+  color: var(--color-text);
+  background: var(--color-bg-muted);
+}
+
+.about-version-history-modal__tab.is-active {
+  color: var(--color-text-strong);
+  border-bottom-color: var(--color-text-strong);
+}
+
+.about-version-history-modal__body {
+  padding: 14px 16px 18px;
+  overflow-y: auto;
+  flex: 1;
+  min-height: 0;
+}
+
+.about-version-history-modal__note {
+  font-size: 12px;
+  color: var(--color-text-muted, #6b7280);
+  margin-bottom: 12px;
+  padding: 8px 10px;
+  background: var(--color-bg-muted);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md, 6px);
+}
+
+/* 每个版本一段：上边一条虚线分割（首条不画） */
+.about-version-history-modal__entries {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.about-version-history-modal__entry {
+  padding: 14px 0;
+}
+.about-version-history-modal__entry:first-child {
+  padding-top: 0;
+}
+.about-version-history-modal__entry:last-child {
+  padding-bottom: 0;
+}
+.about-version-history-modal__entry + .about-version-history-modal__entry {
+  border-top: 1px dashed var(--color-border);
+}
+
+.about-version-history-modal__entry-head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  margin-bottom: 4px;
+}
+
+.about-version-history-modal__entry-version {
+  font-weight: 600;
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text-strong);
+}
+
+.about-version-history-modal__entry-date {
+  color: var(--color-text-muted, #9ca3af);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.about-version-history-modal__entry-changes {
+  list-style: disc;
+  margin: 0;
+  padding-left: 18px;
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.about-version-history-modal__entry-changes li {
+  margin: 2px 0;
+}
+
+.about-version-history-modal__empty,
+.about-version-history-modal__error {
+  color: var(--color-text-muted, #6b7280);
+  font-size: 13px;
+}
+
+.about-version-history-modal__error {
+  color: var(--color-danger, #b91c1c);
+}

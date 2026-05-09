@@ -11,6 +11,7 @@ import {
   CircleHelp,
   Cpu,
   GripVertical,
+  Info,
   Monitor,
   SlidersHorizontal,
   X,
@@ -26,6 +27,7 @@ import {
 import { useAuthContext } from '../userSystem/app/index.js';
 import { useDisplaySettings } from '../context/DisplaySettingsContext.jsx';
 import AccountMenu from '../components/AccountMenu';
+import AboutVersionPanel from '../components/AboutVersionPanel.jsx';
 import { DevicesSettingsPanel } from './Devices.jsx';
 import FieldTemplateBar from '../components/FieldTemplateBar';
 import UsageStatsPanel from '../components/UsageStatsPanel';
@@ -172,6 +174,7 @@ const SETTINGS_SECTIONS = [
   { id: 'agents', label: '身份与记忆', Icon: BrainCog },
   { id: 'devices', label: '可用设备', Icon: Monitor },
   { id: 'skills', label: '技能管理', Icon: Zap },
+  { id: 'about', label: '关于 Flops', Icon: Info },
 ];
 
 const SETTINGS_SECTION_IDS = new Set(SETTINGS_SECTIONS.map((s) => s.id));
@@ -2426,6 +2429,8 @@ export default function Settings({ onClose }) {
           {activeSection === 'skills' ? <SettingsSkillsSection getAuthHeaders={getAuthHeaders} /> : null}
 
           {activeSection === 'devices' ? <DevicesSettingsPanel /> : null}
+
+          {activeSection === 'about' ? <AboutVersionPanel /> : null}
 
           {activeSection === 'usage' ? (
             <div className="settings-sections">

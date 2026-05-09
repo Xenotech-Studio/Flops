@@ -1,6 +1,14 @@
 import path from 'node:path'
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
+
+// 把 package.json#version 注入到打包产物（运行时通过 __WEB_VERSION__ 读取）。
+// 让 UI 显示当前版本号 / API 请求带 X-Flops-Web-Version 都无需额外配置。
+const __dirname = path.dirname(fileURLToPath(import.meta.url))
+const pkg = JSON.parse(readFileSync(path.resolve(__dirname, 'package.json'), 'utf-8'))
+const WEB_VERSION = JSON.stringify(pkg.version || '0.0.0')
 
 // https://vite.dev/config/
 // - `assetsDir: 'fw-assets'`：静态资源不占用默认 `assets/`，减少与同域其它站点或反代规则撞路径的概率。
@@ -15,6 +23,9 @@ export default defineConfig({
   base: flopsWebBase(),
   build: {
     assetsDir: 'fw-assets',
+  },
+  define: {
+    __WEB_VERSION__: WEB_VERSION,
   },
   plugins: [react()],
   resolve: {
