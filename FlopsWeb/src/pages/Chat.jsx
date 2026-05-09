@@ -537,14 +537,35 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
 
   const [submittingSafetyReviewId, setSubmittingSafetyReviewId] = useState('');
 
+  /** 按 review_id 在 currentAssistantBlocks 与 messages 中同步打补丁，避免点完按钮要等命令跑完才有反馈 */
+  const patchToolBlocksByReviewId = useCallback((reviewId, patch) => {
+    if (!reviewId) return;
+    setCurrentAssistantBlocks((prev) =>
+      prev.map((b) => (b?.type === 'tool' && b.review_id === reviewId ? { ...b, ...patch } : b)),
+    );
+    setMessages((prev) =>
+      prev.map((msg) => {
+        if (!msg?.blocks || !Array.isArray(msg.blocks)) return msg;
+        return {
+          ...msg,
+          blocks: msg.blocks.map((b) =>
+            b?.type === 'tool' && b.review_id === reviewId ? { ...b, ...patch } : b,
+          ),
+        };
+      }),
+    );
+  }, []);
+
   const handleSafetyDecision = useCallback(
     async (payload) => {
       const reviewId = String(payload?.review_id || '').trim();
       const decision = String(payload?.decision || '').trim().toLowerCase();
       const cid = String(payload?.conversation_id || conversationIdRef.current || '').trim();
       if (!reviewId || (decision !== 'approve' && decision !== 'reject') || !cid) return;
+      const optimisticStatus = decision === 'approve' ? 'confirming' : 'rejected_by_user';
       try {
         setSubmittingSafetyReviewId(reviewId);
+        patchToolBlocksByReviewId(reviewId, { status: optimisticStatus });
         const res = await fetch(`${API_BASE}/conversations/${encodeURIComponent(cid)}/safety/decision`, {
           method: 'POST',
           headers: {
@@ -569,11 +590,13 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         }
       } catch (e) {
         console.error('[safety/decision]', e);
+        // 回滚乐观更新，让安全卡片再出现一次让用户重试
+        patchToolBlocksByReviewId(reviewId, { status: 'awaiting_confirmation' });
       } finally {
         setSubmittingSafetyReviewId('');
       }
     },
-    [getAuthHeaders],
+    [getAuthHeaders, patchToolBlocksByReviewId],
   );
 
   /** 每会话布局：default 居中单列；cowriter 左侧文档区 + 右侧聊天 */
@@ -2273,25 +2296,37 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                   data.review && typeof data.review === 'object' && !Array.isArray(data.review)
                     ? { ...data.review }
                     : {};
-                for (let i = localAssistantBlocks.length - 1; i >= 0; i--) {
-                  const b = localAssistantBlocks[i];
-                  const canAttachSafety =
-                    b.type === 'tool' &&
-                    b.tool_name === toolName &&
-                    (b.status === 'running' || b.status === 'waiting' || b.status === 'pending');
-                  if (canAttachSafety) {
-                    const mergedResult = mergeToolBlockResultForSafetyEvent(b.result, data);
-                    localAssistantBlocks[i] = {
-                      ...b,
-                      status: 'awaiting_confirmation',
-                      review_id: data.review_id || '',
-                      conversation_id: convId,
-                      review: reviewPayload,
-                      cwd: data.cwd || b.cwd || '',
-                      ...(mergedResult != null ? { result: mergedResult } : {}),
-                    };
-                    break;
+                // 优先按 index 精准命中，避免并行多工具时落到错的卡上；老服务端不带 index 时回退按 tool_name 找
+                let attachedIdx = -1;
+                if (typeof data.index === 'number') {
+                  const ix = findLastToolByIndex(data.index);
+                  if (ix >= 0 && localAssistantBlocks[ix].type === 'tool') attachedIdx = ix;
+                }
+                if (attachedIdx < 0) {
+                  for (let i = localAssistantBlocks.length - 1; i >= 0; i--) {
+                    const b = localAssistantBlocks[i];
+                    const canAttachSafety =
+                      b.type === 'tool' &&
+                      b.tool_name === toolName &&
+                      (b.status === 'running' || b.status === 'waiting' || b.status === 'pending');
+                    if (canAttachSafety) {
+                      attachedIdx = i;
+                      break;
+                    }
                   }
+                }
+                if (attachedIdx >= 0) {
+                  const b = localAssistantBlocks[attachedIdx];
+                  const mergedResult = mergeToolBlockResultForSafetyEvent(b.result, data);
+                  localAssistantBlocks[attachedIdx] = {
+                    ...b,
+                    status: 'awaiting_confirmation',
+                    review_id: data.review_id || '',
+                    conversation_id: convId,
+                    review: reviewPayload,
+                    cwd: data.cwd || b.cwd || '',
+                    ...(mergedResult != null ? { result: mergedResult } : {}),
+                  };
                 }
                 syncBlocks();
               } else if (data.type === 'tool_result_chunk') {
@@ -2928,25 +2963,36 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                   data.review && typeof data.review === 'object' && !Array.isArray(data.review)
                     ? { ...data.review }
                     : {};
-                for (let i = localAssistantBlocks.length - 1; i >= 0; i--) {
-                  const b = localAssistantBlocks[i];
-                  const canAttachSafety =
-                    b.type === 'tool' &&
-                    b.tool_name === toolName &&
-                    (b.status === 'running' || b.status === 'waiting' || b.status === 'pending');
-                  if (canAttachSafety) {
-                    const mergedResult = mergeToolBlockResultForSafetyEvent(b.result, data);
-                    localAssistantBlocks[i] = {
-                      ...b,
-                      status: 'awaiting_confirmation',
-                      review_id: data.review_id || '',
-                      conversation_id: convId,
-                      review: reviewPayload,
-                      cwd: data.cwd || b.cwd || '',
-                      ...(mergedResult != null ? { result: mergedResult } : {}),
-                    };
-                    break;
+                let attachedIdx = -1;
+                if (typeof data.index === 'number') {
+                  const ix = findLastToolByIndex(data.index);
+                  if (ix >= 0 && localAssistantBlocks[ix].type === 'tool') attachedIdx = ix;
+                }
+                if (attachedIdx < 0) {
+                  for (let i = localAssistantBlocks.length - 1; i >= 0; i--) {
+                    const b = localAssistantBlocks[i];
+                    const canAttachSafety =
+                      b.type === 'tool' &&
+                      b.tool_name === toolName &&
+                      (b.status === 'running' || b.status === 'waiting' || b.status === 'pending');
+                    if (canAttachSafety) {
+                      attachedIdx = i;
+                      break;
+                    }
                   }
+                }
+                if (attachedIdx >= 0) {
+                  const b = localAssistantBlocks[attachedIdx];
+                  const mergedResult = mergeToolBlockResultForSafetyEvent(b.result, data);
+                  localAssistantBlocks[attachedIdx] = {
+                    ...b,
+                    status: 'awaiting_confirmation',
+                    review_id: data.review_id || '',
+                    conversation_id: convId,
+                    review: reviewPayload,
+                    cwd: data.cwd || b.cwd || '',
+                    ...(mergedResult != null ? { result: mergedResult } : {}),
+                  };
                 }
                 syncBlocks();
               } else if (data.type === 'tool_result_chunk') {
@@ -3567,25 +3613,36 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                       data.review && typeof data.review === 'object' && !Array.isArray(data.review)
                         ? { ...data.review }
                         : {};
-                    for (let i = localAssistantBlocks.length - 1; i >= 0; i--) {
-                      const b = localAssistantBlocks[i];
-                      const canAttachSafety =
-                        b.type === 'tool' &&
-                        b.tool_name === toolName &&
-                        (b.status === 'running' || b.status === 'waiting' || b.status === 'pending');
-                      if (canAttachSafety) {
-                        const mergedResult = mergeToolBlockResultForSafetyEvent(b.result, data);
-                        localAssistantBlocks[i] = {
-                          ...b,
-                          status: 'awaiting_confirmation',
-                          review_id: data.review_id || '',
-                          conversation_id: convId,
-                          review: reviewPayload,
-                          cwd: data.cwd || b.cwd || '',
-                          ...(mergedResult != null ? { result: mergedResult } : {}),
-                        };
-                        break;
+                    let attachedIdx = -1;
+                    if (typeof data.index === 'number') {
+                      const ix = findLastToolByIndex(data.index);
+                      if (ix >= 0 && localAssistantBlocks[ix].type === 'tool') attachedIdx = ix;
+                    }
+                    if (attachedIdx < 0) {
+                      for (let i = localAssistantBlocks.length - 1; i >= 0; i--) {
+                        const b = localAssistantBlocks[i];
+                        const canAttachSafety =
+                          b.type === 'tool' &&
+                          b.tool_name === toolName &&
+                          (b.status === 'running' || b.status === 'waiting' || b.status === 'pending');
+                        if (canAttachSafety) {
+                          attachedIdx = i;
+                          break;
+                        }
                       }
+                    }
+                    if (attachedIdx >= 0) {
+                      const b = localAssistantBlocks[attachedIdx];
+                      const mergedResult = mergeToolBlockResultForSafetyEvent(b.result, data);
+                      localAssistantBlocks[attachedIdx] = {
+                        ...b,
+                        status: 'awaiting_confirmation',
+                        review_id: data.review_id || '',
+                        conversation_id: convId,
+                        review: reviewPayload,
+                        cwd: data.cwd || b.cwd || '',
+                        ...(mergedResult != null ? { result: mergedResult } : {}),
+                      };
                     }
                     syncBlocks();
                   } else if (data.type === 'tool_result_chunk') {
