@@ -2538,6 +2538,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     conversationFetchLoading,
     streaming,
     streamingFromResume,
+    /* banner 出现/消失也参与一次 near-bottom + smooth 滚动，跟 FlopsDesktop 90f0942 行为一致 */
+    reloadPending,
   ]);
 
   const postCancelConversation = useCallback(
