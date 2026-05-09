@@ -99,8 +99,10 @@ function ChangeMarker({ isNew }) {
 
 /** 仅显示最新 1 条 changelog 条目（紧凑版）；条目末尾跟一颗 "查看历史版本 ›" link button。
  * `ahead`：当 changelog 顶条还没打 tag 时为 true，版本号尾部追加 "+" 并把基础版本的 bullet 也合进来。
- * `label`：与版本号合并成同一行的段落标签（例如 "网页端" "服务器端"）。 */
-function LatestEntry({ entries, emptyText, onViewHistory, ahead, label }) {
+ * `label`：与版本号合并成同一行的段落标签（例如 "网页端" "服务器端"）。
+ * `currentVersion`：上次 tag 的版本号；领先态下显示 `${currentVersion} +`，与头部 `Web v… +` 保持一致语义
+ *   （加号永远贴在 tag 版本上，表示"该 tag 之后又有未打 tag 的进展"）。 */
+function LatestEntry({ entries, emptyText, onViewHistory, ahead, label, currentVersion }) {
   const list = Array.isArray(entries) ? entries : [];
   const latest = list[0] || null;
   if (!latest) {
@@ -122,15 +124,22 @@ function LatestEntry({ entries, emptyText, onViewHistory, ahead, label }) {
     : (Array.isArray(latest.changes) ? latest.changes : [])
         .slice(0, MAX_VISIBLE_CHANGES)
         .map((t) => ({ text: t, isNew: false }));
+  // 领先态：版本号渲染 tag（currentVersion）而非 changelog 顶条；与面板顶部 `Web v… +` 一致。
+  // 缺 currentVersion 时退回 latest.version，避免显示空字符串。
+  const displayVersion = ahead && currentVersion ? currentVersion : latest.version;
   return (
     <div className="about-version-panel__entry">
       <div className="about-version-panel__entry-head">
         {label ? <span className="about-version-panel__entry-label">{label}</span> : null}
         <span
           className="about-version-panel__entry-version"
-          title={ahead ? `${latest.version} 尚未打 tag（changelog 领先于当前发布版本）` : undefined}
+          title={
+            ahead
+              ? `当前 tag：v${currentVersion || '?'}；changelog 顶条已是 v${latest.version}（未打 tag）`
+              : undefined
+          }
         >
-          {latest.version}{ahead ? ' +' : ''}
+          {displayVersion}{ahead ? ' +' : ''}
         </span>
         <span className="about-version-panel__entry-date">{latest.date || ''}</span>
       </div>
@@ -314,6 +323,7 @@ export default function AboutVersionPanel() {
           emptyText="暂无更新记录"
           onViewHistory={() => openHistory('web')}
           ahead={webAhead}
+          currentVersion={WEB_VERSION}
         />
       </section>
 
@@ -327,6 +337,7 @@ export default function AboutVersionPanel() {
             emptyText={serverLoading ? '加载中…' : '暂无更新记录'}
             onViewHistory={() => openHistory('server')}
             ahead={serverAhead}
+            currentVersion={serverInfo?.server_version || ''}
           />
         )}
       </section>
