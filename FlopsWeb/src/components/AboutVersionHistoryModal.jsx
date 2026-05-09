@@ -1,26 +1,58 @@
 import { useEffect, useState } from 'react';
 import './AboutVersionHistoryModal.css';
 
-function ChangelogTimeline({ entries, emptyText }) {
+/** 与 AboutVersionPanel 的 compareSemver 同款：分量整数比较，不依赖 lib */
+function compareSemver(a, b) {
+  const sa = String(a || '').trim();
+  const sb = String(b || '').trim();
+  if (!sa && !sb) return 0;
+  if (!sa) return -1;
+  if (!sb) return 1;
+  const pa = sa.split('.').map((s) => parseInt(s, 10) || 0);
+  const pb = sb.split('.').map((s) => parseInt(s, 10) || 0);
+  const n = Math.max(pa.length, pb.length);
+  for (let i = 0; i < n; i++) {
+    const x = pa[i] || 0;
+    const y = pb[i] || 0;
+    if (x !== y) return x < y ? -1 : 1;
+  }
+  return 0;
+}
+
+function ChangelogTimeline({ entries, emptyText, currentVersion }) {
   const list = Array.isArray(entries) ? entries : [];
   if (!list.length) {
     return <div className="about-version-history-modal__empty">{emptyText}</div>;
   }
   return (
     <ul className="about-version-history-modal__entries">
-      {list.map((entry) => (
-        <li key={entry.version} className="about-version-history-modal__entry">
-          <div className="about-version-history-modal__entry-head">
-            <span className="about-version-history-modal__entry-version">{entry.version}</span>
-            <span className="about-version-history-modal__entry-date">{entry.date || ''}</span>
-          </div>
-          <ul className="about-version-history-modal__entry-changes">
-            {(entry.changes || []).map((c, i) => (
-              <li key={i}>{c}</li>
-            ))}
-          </ul>
-        </li>
-      ))}
+      {list.map((entry) => {
+        // currentVersion 仅 web/server tab 提供（语义为"上次 tag 的版本"）；
+        // 该条目版本 > currentVersion → 处于"未打 tag"的迭代中状态，标注 (迭代中)。
+        // desktop/cli/core 不提供 currentVersion，永远不显示该标注（它们的 version 始终跟 tag 同步）。
+        const isUnreleased =
+          currentVersion && entry?.version
+            ? compareSemver(entry.version, currentVersion) > 0
+            : false;
+        return (
+          <li key={entry.version} className="about-version-history-modal__entry">
+            <div className="about-version-history-modal__entry-head">
+              <span className="about-version-history-modal__entry-version">
+                {entry.version}
+                {isUnreleased ? (
+                  <span className="about-version-history-modal__entry-unreleased">（迭代中）</span>
+                ) : null}
+              </span>
+              <span className="about-version-history-modal__entry-date">{entry.date || ''}</span>
+            </div>
+            <ul className="about-version-history-modal__entry-changes">
+              {(entry.changes || []).map((c, i) => (
+                <li key={i}>{c}</li>
+              ))}
+            </ul>
+          </li>
+        );
+      })}
     </ul>
   );
 }
@@ -38,8 +70,10 @@ function ChangelogTimeline({ entries, emptyText }) {
  *   entries: Array,
  *   loading?: boolean,
  *   error?: string,
- *   emptyText?: string,    // 自定义空状态文案（覆盖默认「暂无更新记录」）
- *   note?: React.ReactNode // 列表上方附加说明（例如「Mobile v0.x.y · 暂无 changelog」）
+ *   emptyText?: string,         // 自定义空状态文案（覆盖默认"暂无更新记录"）
+ *   note?: React.ReactNode,     // 列表上方附加说明（例如"Mobile v0.x.y · 暂无 changelog"）
+ *   currentVersion?: string     // 仅 web/server 等"changelog 可领先 tag"的端提供：上次 tag 的版本号；
+ *                               // 大于此值的 entries 会被标注为"（迭代中）"
  * }>} props.tabs
  */
 export default function AboutVersionHistoryModal({ open, onClose, initialTab, tabs }) {
@@ -123,6 +157,7 @@ export default function AboutVersionHistoryModal({ open, onClose, initialTab, ta
                   emptyText={
                     active.emptyText || (active.loading ? '加载中…' : '暂无更新记录')
                   }
+                  currentVersion={active.currentVersion}
                 />
               </>
             )

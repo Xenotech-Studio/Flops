@@ -241,13 +241,14 @@ export default function AboutVersionPanel() {
 
   const tabs = useMemo(
     () => [
-      { id: 'web', label: '网页端', entries: webChangelog },
+      { id: 'web', label: '网页端', entries: webChangelog, currentVersion: WEB_VERSION },
       {
         id: 'server',
         label: '服务器端',
         entries: serverEntries,
         loading: serverLoading,
         error: serverError,
+        currentVersion: serverInfo?.server_version || '',
       },
       {
         id: 'desktop',
