@@ -61,12 +61,14 @@
   display: flex;
   align-items: baseline;
   gap: 10px;
-  margin-bottom: 4px;
+  margin-bottom: 8px;
 }
 .about-version-panel__entry-label {
   font-weight: 600;
   font-size: 14px;
   color: var(--color-text-strong, var(--text-primary, #111827));
+  /* label↔version 比 version↔date 更紧凑：用负 margin 压掉一半 flex gap，让"网页端"贴近版本号 */
+  margin-right: -4px;
 }
 .about-version-panel__entry-version {
   font-weight: 600;
@@ -113,7 +115,8 @@
   white-space: nowrap;
 }
 .about-version-panel__entry-foot {
-  margin-top: 8px;
+  /* 与 __entry-head 的 margin-bottom (4px) 保持一致，让"段头↔changes"与"changes↔查看历史版本"两段间距视觉对称 */
+  margin-top: 4px;
 }
 
 .about-version-panel__empty,
