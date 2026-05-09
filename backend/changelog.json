@@ -1,5 +1,16 @@
 [
   {
+    "version": "0.1.1",
+    "date": "2026-05-09",
+    "changes": [
+      "APNs 推送扩展到 agent 事件：高危确认、本轮完成 (≥60s)、本轮中断",
+      "移动端 AppState 上报 presence；app 在前台时服务端自动跳过推送",
+      "用户级提醒偏好持久化（GET / PUT /api/push/apns/prefs）",
+      "推送防噪：单用户 60s 限速 + 同对话同类型 30–120s 去重",
+      "通知点击 deep link：携带 conversation_id 直跳对应对话"
+    ]
+  },
+  {
     "version": "0.1.0",
     "date": "2026-05-09",
     "changes": [

@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import {
   ArrowUpDown,
+  Bell,
   BrainCog,
   ChartColumn,
   Check,
@@ -54,6 +55,26 @@ const API_AGENT_PROFILE = '/api/agent/profile';
 const API_MODELS_CONFIG = '/api/models/config';
 const API_MODELS_ALLOWLIST = '/api/models/allowlist';
 const API_MODELS_PROVIDER_ALLOWLIST = '/api/models/provider_allowlist';
+const API_PUSH_PREFS = '/api/push/apns/prefs';
+
+/** 与 backend/common/push_apns.py 的 _PREFS_DEFAULTS 同步；服务端默认全开。 */
+const NOTIFICATION_PREF_ROWS = [
+  {
+    key: 'need_confirm',
+    label: '高危操作待确认',
+    desc: '本地敏感命令需要你点击确认才能继续时',
+  },
+  {
+    key: 'turn_done',
+    label: '本轮完成',
+    desc: '一轮 agent 跑完且耗时 ≥ 60 秒时（短轮次不打扰）',
+  },
+  {
+    key: 'turn_failed',
+    label: '本轮中断',
+    desc: '一轮对话因错误或超时中断时',
+  },
+];
 const AGENT_NAME_MAX = 64;
 const AUTO_SAVE_PROFILE_MS = 450;
 
@@ -169,6 +190,7 @@ const soulAgentfUrl = (agentId, forWrite = false) => agentfFileUrl(soulFilePath(
 
 const SETTINGS_SECTIONS = [
   { id: 'prefs', label: '偏好设置', Icon: SlidersHorizontal },
+  { id: 'notifications', label: '提醒', Icon: Bell },
   { id: 'models', label: '模型', Icon: Cpu },
   { id: 'usage', label: '用量统计', Icon: ChartColumn },
   { id: 'agents', label: '身份与记忆', Icon: BrainCog },
@@ -255,6 +277,12 @@ export default function Settings({ onClose }) {
   const [usageSummary, setUsageSummary] = useState(null);
   const [usageErr, setUsageErr] = useState(null);
   const [usageLoading, setUsageLoading] = useState(true);
+  // 「提醒」分区：服务端持久化（按用户）；UI 层乐观更新 + 失败回滚
+  const [pushPrefs, setPushPrefs] = useState(null);
+  const [pushPrefsLoading, setPushPrefsLoading] = useState(false);
+  const [pushPrefsErr, setPushPrefsErr] = useState(null);
+  /** 当前正在写入的 kind（同时只允许一个 PUT 在飞），用来给对应行加 disabled */
+  const [pushPrefsBusyKey, setPushPrefsBusyKey] = useState(null);
   const [activeSection, setActiveSection] = useState(readInitialActiveSectionFromLocation);
   const activeSectionMeta = useMemo(
     () => SETTINGS_SECTIONS.find((s) => s.id === activeSection),
@@ -509,6 +537,60 @@ export default function Settings({ onClose }) {
   useEffect(() => {
     loadUsage();
   }, [loadUsage]);
+
+  const loadPushPrefs = useCallback(async () => {
+    setPushPrefsLoading(true);
+    setPushPrefsErr(null);
+    try {
+      const r = await fetch(API_PUSH_PREFS, { headers: getAuthHeaders() });
+      if (!r.ok) {
+        const t = await r.text();
+        throw new Error(t || `HTTP ${r.status}`);
+      }
+      const data = await r.json();
+      setPushPrefs(data && data.prefs ? data.prefs : null);
+    } catch (e) {
+      setPushPrefsErr(e?.message || String(e));
+    } finally {
+      setPushPrefsLoading(false);
+    }
+  }, [getAuthHeaders]);
+
+  // 懒加载：只有进入「提醒」分区时才请求一次（首次 / 切换回来时若已有缓存就跳过）
+  useEffect(() => {
+    if (activeSection !== 'notifications') return;
+    if (pushPrefs || pushPrefsLoading) return;
+    loadPushPrefs();
+  }, [activeSection, pushPrefs, pushPrefsLoading, loadPushPrefs]);
+
+  const togglePushPref = useCallback(
+    async (key, next) => {
+      if (!pushPrefs || pushPrefsBusyKey) return;
+      const previous = pushPrefs;
+      setPushPrefs({ ...previous, [key]: next });
+      setPushPrefsBusyKey(key);
+      setPushPrefsErr(null);
+      try {
+        const r = await fetch(API_PUSH_PREFS, {
+          method: 'PUT',
+          headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+          body: JSON.stringify({ prefs: { [key]: next } }),
+        });
+        if (!r.ok) {
+          const t = await r.text();
+          throw new Error(t || `HTTP ${r.status}`);
+        }
+        const data = await r.json();
+        if (data && data.prefs) setPushPrefs(data.prefs);
+      } catch (e) {
+        setPushPrefs(previous);
+        setPushPrefsErr(e?.message || String(e));
+      } finally {
+        setPushPrefsBusyKey(null);
+      }
+    },
+    [pushPrefs, pushPrefsBusyKey, getAuthHeaders],
+  );
 
   useEffect(() => {
     if (activeSection !== 'agents') setAgentReorderMode(false);
@@ -1712,6 +1794,60 @@ export default function Settings({ onClose }) {
                 <p className="settings-rate-line">
                   当前固定汇率：<strong>1 USD = {USD_TO_CNY_FIXED} CNY</strong>
                 </p>
+              </section>
+            </div>
+          ) : null}
+
+          {activeSection === 'notifications' ? (
+            <div className="settings-sections">
+              <section className="settings-card">
+                <h2 className="settings-card-title">提醒类型</h2>
+                <p className="settings-card-desc">
+                  选择哪些事件会通过推送提醒你；偏好按账户保存，所有终端共享。
+                  当前应用于 iOS 推送通道（需在手机端开启「接收推送通知」并把设备登记到本账户），
+                  后续接入其他平台后将复用同一开关。Flops 处于前台时不会推送。
+                </p>
+
+                {pushPrefsLoading && !pushPrefs ? (
+                  <p className="settings-card-desc">载入中…</p>
+                ) : pushPrefsErr && !pushPrefs ? (
+                  <p className="settings-card-desc settings-error-text">
+                    载入失败：{pushPrefsErr}
+                    <button
+                      type="button"
+                      className="settings-link-btn"
+                      onClick={loadPushPrefs}
+                      style={{ marginLeft: 8 }}
+                    >
+                      重试
+                    </button>
+                  </p>
+                ) : pushPrefs ? (
+                  <div className="settings-notification-prefs">
+                    {NOTIFICATION_PREF_ROWS.map((row) => (
+                      <label
+                        key={row.key}
+                        className="settings-toggle-row settings-notification-pref-row"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={!!pushPrefs[row.key]}
+                          disabled={pushPrefsBusyKey !== null}
+                          onChange={(e) => togglePushPref(row.key, e.target.checked)}
+                        />
+                        <span className="settings-notification-pref-text">
+                          <span className="settings-notification-pref-label">{row.label}</span>
+                          <span className="settings-notification-pref-desc">{row.desc}</span>
+                        </span>
+                      </label>
+                    ))}
+                    {pushPrefsErr ? (
+                      <p className="settings-error-text" style={{ marginTop: 8 }}>
+                        保存失败：{pushPrefsErr}
+                      </p>
+                    ) : null}
+                  </div>
+                ) : null}
               </section>
             </div>
           ) : null}
