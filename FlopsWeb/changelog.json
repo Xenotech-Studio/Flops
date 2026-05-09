@@ -1,5 +1,12 @@
 [
   {
+    "version": "0.1.1",
+    "date": "2026-05-09",
+    "changes": [
+      "「关于 Flops」面板：当 changelog 领先于 tag 时，版本号后追加「+」标识"
+    ]
+  },
+  {
     "version": "0.1.0",
     "date": "2026-05-09",
     "changes": [
