@@ -3,7 +3,9 @@
     "version": "0.1.1",
     "date": "2026-05-09",
     "changes": [
-      "「关于 Flops」面板：当 changelog 领先于 tag 时，版本号后追加「+」标识"
+      "「关于 Flops」面板：段头紧凑为「网页端 vX.Y.Z 日期」单行",
+      "「关于 Flops」面板：changelog 领先 tag 时版本号尾追「+」",
+      "「关于 Flops」面板：未发布条目 bullet 用「+」、基线用「•」，合并展示且总数限 5"
     ]
   },
   {
