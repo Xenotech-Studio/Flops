@@ -13374,7 +13374,7 @@ async def chat_stream(
                                         executor_context=executor_ctx or None,
                                     )
     
-                                    yield f"data: {json.dumps({'type': 'safety_review', 'tool_name': tool_name, 'review': safety_review})}\n\n"
+                                    yield f"data: {json.dumps({'type': 'safety_review', 'tool_name': tool_name, 'index': i, 'review': safety_review})}\n\n"
                                     await asyncio.sleep(0)
 
                                     review_decision = str(safety_review.get("decision") or "need_confirm").strip()
@@ -13398,6 +13398,7 @@ async def chat_stream(
                                         confirmation_event = {
                                             "type": "safety_confirmation_required",
                                             "tool_name": tool_name,
+                                            "index": i,
                                             "review_id": review_id,
                                             "command": command_text,
                                             "cwd": cwd_text,

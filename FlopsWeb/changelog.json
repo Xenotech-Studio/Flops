@@ -3,6 +3,8 @@
     "version": "0.1.2",
     "date": "2026-05-09",
     "changes": [
+      "高危确认卡：点完按钮立即翻成 \"提交中 / 已拒绝\"，不再卡在待确认直到命令跑完",
+      "并行多工具时安全确认卡按 tool index 精准命中，不再串到其它卡上",
       "设置页新增「提醒」分区：need_confirm / turn_done / turn_failed 三个独立开关",
       "偏好按账户保存（GET / PUT /api/push/apns/prefs），所有终端共享",
       "关于 Flops 面板：领先态下段落版本号与头部一致（显示 tag + ' +' 而非 changelog 顶条）"
