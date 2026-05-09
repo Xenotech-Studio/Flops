@@ -14,6 +14,38 @@ const WEB_VERSION = (() => {
   }
 })();
 
+/**
+ * Web/Server 的版本号始终是上次 tag 的版本（version.txt / package.json#version），
+ * 但 changelog 可以领先打 tag——commit 之后随时更新，留待下次 tag 一并 bump。
+ *
+ * 这个 helper 判断「changelog 头条版本 > 当前 version」，是的话面板里在版本号后面加 `+`，
+ * 表示「v0.1.0 之后又有未打 tag 的进展」。语义类似 git describe 的 `v0.1.0+N`，但不暴露 N 本身。
+ *
+ * 比较是分量整数比较；非数字段当作 0；空串/缺失视为 -∞，永远小于任何具体版本号。
+ */
+function compareSemver(a, b) {
+  const sa = String(a || '').trim();
+  const sb = String(b || '').trim();
+  if (!sa && !sb) return 0;
+  if (!sa) return -1;
+  if (!sb) return 1;
+  const pa = sa.split('.').map((s) => parseInt(s, 10) || 0);
+  const pb = sb.split('.').map((s) => parseInt(s, 10) || 0);
+  const n = Math.max(pa.length, pb.length);
+  for (let i = 0; i < n; i++) {
+    const x = pa[i] || 0;
+    const y = pb[i] || 0;
+    if (x !== y) return x < y ? -1 : 1;
+  }
+  return 0;
+}
+
+function isChangelogAhead(entries, currentVersion) {
+  const top = Array.isArray(entries) && entries.length > 0 ? entries[0] : null;
+  if (!top || !top.version) return false;
+  return compareSemver(top.version, currentVersion) > 0;
+}
+
 /** 仅显示最新 1 条 changelog 条目（紧凑版）；条目末尾跟一颗「查看历史版本 ›」link button */
 function LatestEntry({ entries, emptyText, onViewHistory }) {
   const latest = Array.isArray(entries) && entries.length > 0 ? entries[0] : null;
@@ -124,6 +156,12 @@ export default function AboutVersionPanel() {
   const cliInfo = components?.cli || null;
   const coreInfo = components?.core || null;
 
+  const webAhead = useMemo(() => isChangelogAhead(webChangelog, WEB_VERSION), []);
+  const serverAhead = useMemo(
+    () => isChangelogAhead(serverEntries, serverInfo?.server_version),
+    [serverEntries, serverInfo],
+  );
+
   const tabs = useMemo(
     () => [
       { id: 'web', label: '网页端', entries: webChangelog },
@@ -180,9 +218,13 @@ export default function AboutVersionPanel() {
         <div className="about-version-panel__title-block">
           <h3 className="about-version-panel__title">Flops</h3>
           <div className="about-version-panel__versions">
-            <span>Web v{WEB_VERSION}</span>
+            <span title={webAhead ? `当前 tag：v${WEB_VERSION}；changelog 顶条已是 v${webChangelog?.[0]?.version}（未打 tag）` : undefined}>
+              Web v{WEB_VERSION}{webAhead ? '+' : ''}
+            </span>
             <span aria-hidden>·</span>
-            <span>Server v{serverInfo?.server_version || (serverLoading ? '…' : '?')}</span>
+            <span title={serverAhead ? `当前 tag：v${serverInfo?.server_version}；changelog 顶条已是 v${serverEntries[0]?.version}（未打 tag）` : undefined}>
+              Server v{serverInfo?.server_version || (serverLoading ? '…' : '?')}{serverAhead ? '+' : ''}
+            </span>
           </div>
         </div>
       </header>
