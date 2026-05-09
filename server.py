@@ -3506,10 +3506,38 @@ from releasing_system.about import register_about_components_routes
 
 register_about_components_routes(app)
 
-# APNs 推送（iOS）：登记 device token + 调试下发
-from common.push_apns import register_push_apns_routes
+# APNs 推送（iOS）：登记 device token + 调试下发 + 业务侧 push_event
+from common.push_apns import register_push_apns_routes, push_event as _apns_push_event
 
 register_push_apns_routes(app, get_current_user_id)
+
+
+def _short_tool_label(tool_name: str) -> str:
+    """提醒文案里给 tool_name 的简短中文化（未命中即原样返回）。"""
+    return {
+        "local_exec_command": "本地命令",
+        "local_delete": "本地删除",
+    }.get(tool_name, tool_name)
+
+
+def _spawn_apns_push(coro) -> None:
+    """把 push_event 放到事件循环里跑，吞掉所有异常 — 推送失败绝不影响主对话流。
+
+    所有调用点都在 chat_v2 的 async generator 里，运行循环必然存在。
+    """
+    async def _wrap():
+        try:
+            await coro
+        except Exception as _e:
+            logger.warning("[apns] push_event task failed: %s", _e)
+    try:
+        asyncio.create_task(_wrap())
+    except RuntimeError:
+        # 不在事件循环里（理论不会发生）：避免 coro 泄漏，直接 close
+        try:
+            coro.close()
+        except Exception:
+            pass
 
 
 @app.get("/api/executor/compatibility")
@@ -13392,6 +13420,22 @@ async def chat_stream(
                                         yield f"data: {json.dumps(confirmation_event)}\n\n"
                                         await asyncio.sleep(0)
 
+                                        # 离线/锁屏时把这次 need_confirm 推到手机；前台或偏好关闭会自动跳过
+                                        _spawn_apns_push(_apns_push_event(
+                                            redis_client_user,
+                                            user_id,
+                                            kind="need_confirm",
+                                            title=("Flops 高风险确认" if review_decision == "need_confirm_after_warning" else "Flops 等你确认"),
+                                            body=f"{_short_tool_label(tool_name)}待你回应",
+                                            conversation_id=conversation_id,
+                                            extra={
+                                                "tool_name": tool_name,
+                                                "review_id": review_id,
+                                                "decision": review_decision,
+                                            },
+                                            dedup_ttl=30,
+                                        ))
+
                                         decision_payload = await wait_sensitive_review_decision(
                                             user_id=user_id,
                                             conversation_id=conversation_id,
@@ -13831,6 +13875,19 @@ async def chat_stream(
                 logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 总耗时: {total_duration:.2f}秒")
                 logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 流式传输完成，发送done信号")
                 yield f"data: {json.dumps({'content': '', 'done': True})}\n\n"
+
+                # 长任务结束推送：耗时 ≥ 60s 才考虑；前台/偏好/节流由 push_event 内部判断
+                if total_duration >= 60.0:
+                    _spawn_apns_push(_apns_push_event(
+                        redis_client_user,
+                        user_id,
+                        kind="turn_done",
+                        title="Flops 已完成本轮",
+                        body=f"耗时 {int(total_duration)} 秒，可回到对话查看结果",
+                        conversation_id=conversation_id,
+                        extra={"duration_ms": int(total_duration * 1000)},
+                        dedup_ttl=120,
+                    ))
                 
             except Exception as e:
                 import traceback
@@ -13917,6 +13974,18 @@ async def chat_stream(
                 total_duration = time.time() - request_start_time
                 logger.info(f"[{request_id}] {get_time_offset(request_start_time)} ========== 错误处理完成 ==========")
                 logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 总耗时: {total_duration:.2f}秒")
+
+                # 失败/异常推送：不卡耗时阈值，被中途打断的对话用户更需要被叫回来
+                _spawn_apns_push(_apns_push_event(
+                    redis_client_user,
+                    user_id,
+                    kind="turn_failed",
+                    title="Flops 本轮中断",
+                    body=(error_msg[:80] + "…") if isinstance(error_msg, str) and len(error_msg) > 80 else (error_msg or "本轮对话发生错误"),
+                    conversation_id=conversation_id,
+                    extra={"duration_ms": int(total_duration * 1000)},
+                    dedup_ttl=60,
+                ))
             finally:
                 reset_conversation_usage_tracker(_usage_ctx_token)
                 _session_log_file.set(None)

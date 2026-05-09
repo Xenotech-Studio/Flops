@@ -1085,6 +1085,54 @@ body:has(.settings-page) {
   height: 18px;
 }
 
+.settings-notification-prefs {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.settings-notification-pref-row {
+  align-items: flex-start;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--color-border-muted, #f1f5f9);
+}
+
+.settings-notification-pref-row:last-child {
+  border-bottom: none;
+}
+
+.settings-notification-pref-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  line-height: 1.35;
+}
+
+.settings-notification-pref-label {
+  font-size: var(--text-sm, 14px);
+  color: var(--color-text-primary, #111827);
+}
+
+.settings-notification-pref-desc {
+  font-size: var(--text-xs, 12px);
+  color: var(--color-text-muted, #6b7280);
+}
+
+.settings-error-text {
+  color: var(--color-danger, #dc2626);
+  font-size: var(--text-sm, 13px);
+}
+
+.settings-link-btn {
+  background: none;
+  border: none;
+  padding: 0;
+  font: inherit;
+  color: var(--color-primary, #2563eb);
+  cursor: pointer;
+  text-decoration: underline;
+}
+
 .settings-currency-fieldset {
   margin: 0;
   padding: 12px 14px;

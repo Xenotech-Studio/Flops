@@ -1,5 +1,13 @@
 [
   {
+    "version": "0.1.2",
+    "date": "2026-05-09",
+    "changes": [
+      "设置页新增「提醒」分区：need_confirm / turn_done / turn_failed 三个独立开关",
+      "偏好按账户保存（GET / PUT /api/push/apns/prefs），所有终端共享"
+    ]
+  },
+  {
     "version": "0.1.1",
     "date": "2026-05-09",
     "changes": [
