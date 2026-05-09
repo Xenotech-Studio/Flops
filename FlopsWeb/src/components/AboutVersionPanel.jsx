@@ -130,7 +130,7 @@ function LatestEntry({ entries, emptyText, onViewHistory, ahead, label }) {
           className="about-version-panel__entry-version"
           title={ahead ? `${latest.version} 尚未打 tag（changelog 领先于当前发布版本）` : undefined}
         >
-          {latest.version}{ahead ? '+' : ''}
+          {latest.version}{ahead ? ' +' : ''}
         </span>
         <span className="about-version-panel__entry-date">{latest.date || ''}</span>
       </div>
@@ -296,11 +296,11 @@ export default function AboutVersionPanel() {
           <h3 className="about-version-panel__title">Flops</h3>
           <div className="about-version-panel__versions">
             <span title={webAhead ? `当前 tag：v${WEB_VERSION}；changelog 顶条已是 v${webChangelog?.[0]?.version}（未打 tag）` : undefined}>
-              Web v{WEB_VERSION}{webAhead ? '+' : ''}
+              Web v{WEB_VERSION}{webAhead ? ' +' : ''}
             </span>
             <span aria-hidden>·</span>
             <span title={serverAhead ? `当前 tag：v${serverInfo?.server_version}；changelog 顶条已是 v${serverEntries[0]?.version}（未打 tag）` : undefined}>
-              Server v{serverInfo?.server_version || (serverLoading ? '…' : '?')}{serverAhead ? '+' : ''}
+              Server v{serverInfo?.server_version || (serverLoading ? '…' : '?')}{serverAhead ? ' +' : ''}
             </span>
           </div>
         </div>
