@@ -89,23 +89,18 @@
 .about-version-panel__entry-changes li {
   margin: 2px 0;
   display: flex;
-  align-items: baseline;
+  /* 行内仅一行文字（__entry-change-text 是 nowrap）；用 center 让 SVG marker 视觉中心
+     与文字 x-height 中央对齐，避免 baseline 模式下 SVG 贴底、与文字看起来错位。 */
+  align-items: center;
   gap: 8px;
   /* li 自身不开 overflow，否则 flex 子项的省略号会乱套；省略只在 __entry-change-text 上做 */
 }
 .about-version-panel__entry-change-marker {
   flex-shrink: 0;
-  width: 10px;
-  text-align: center;
-  font-size: 13px;
-  line-height: 1.55;
-  /* 与 list-style: disc 默认观感对齐：稍偏向 muted 灰、避免 marker 抢眼 */
+  display: block;
+  /* 与 list-style: disc 默认观感对齐：稍偏向 muted 灰、避免 marker 抢眼；
+     stroke/fill 都用 currentColor，靠这个变量统一着色 */
   color: var(--color-text-muted, var(--text-secondary, #6b7280));
-}
-/* "+" 视觉密度天生比 "•" 低，加粗到 700 让两种 marker 视觉体积一致；
-   颜色仍为 marker 默认 muted，保持与「•」同份量、不抢眼 */
-.about-version-panel__entry-change-marker--new {
-  font-weight: 700;
 }
 /* 单 bullet 不换行，溢出省略 —— 保证「关于」面板高度可预期、不触发外层页面滚动；
    完整内容仍可在「查看历史版本」modal 看到，鼠标悬停也会显示原始文本 */
