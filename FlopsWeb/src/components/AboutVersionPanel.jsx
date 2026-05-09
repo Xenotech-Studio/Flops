@@ -62,9 +62,44 @@ function mergeChanges(newEntry, baseEntry) {
   );
 }
 
-/** 仅显示最新 1 条 changelog 条目（紧凑版）；条目末尾跟一颗「查看历史版本 ›」link button。
- * `ahead`：当 changelog 顶条还没打 tag 时为 true，版本号尾部追加「+」并把基础版本的 bullet 也合进来。
- * `label`：与版本号合并成同一行的段落标签（例如「网页端」「服务器端」）。 */
+/** SVG bullet marker：圆点 / 加号共用同一 viewBox，几何中心同点位、视觉面积相近。
+ * 用 SVG 而不是 `•` / `+` 字符是因为字符的视觉中心受字体度量影响、跨字号难对齐到行中央；
+ * SVG 在固定 12×12 的 box 里画出来，行内通过 `align-items: center` 与文字行高居中对齐，位置零飘动。 */
+function ChangeMarker({ isNew }) {
+  if (isNew) {
+    // 加号：短粗款——两条 5px 长的线、stroke=2.2，视觉上更接近圆点的份量；过长过细会显得纤弱
+    return (
+      <svg
+        className="about-version-panel__entry-change-marker"
+        width="12"
+        height="12"
+        viewBox="0 0 12 12"
+        aria-hidden
+        focusable="false"
+      >
+        <line x1="6" y1="4" x2="6" y2="8" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" />
+        <line x1="4" y1="6" x2="8" y2="6" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" />
+      </svg>
+    );
+  }
+  // 圆点：r=2.2 → 直径 4.4，面积 ≈15px²，与加号两条 7×1.6 线视觉份量接近
+  return (
+    <svg
+      className="about-version-panel__entry-change-marker"
+      width="12"
+      height="12"
+      viewBox="0 0 12 12"
+      aria-hidden
+      focusable="false"
+    >
+      <circle cx="6" cy="6" r="2.2" fill="currentColor" />
+    </svg>
+  );
+}
+
+/** 仅显示最新 1 条 changelog 条目（紧凑版）；条目末尾跟一颗 "查看历史版本 ›" link button。
+ * `ahead`：当 changelog 顶条还没打 tag 时为 true，版本号尾部追加 "+" 并把基础版本的 bullet 也合进来。
+ * `label`：与版本号合并成同一行的段落标签（例如 "网页端" "服务器端"）。 */
 function LatestEntry({ entries, emptyText, onViewHistory, ahead, label }) {
   const list = Array.isArray(entries) ? entries : [];
   const latest = list[0] || null;
@@ -102,14 +137,7 @@ function LatestEntry({ entries, emptyText, onViewHistory, ahead, label }) {
       <ul className="about-version-panel__entry-changes">
         {visibleChanges.map((c, i) => (
           <li key={i}>
-            <span
-              className={`about-version-panel__entry-change-marker${
-                c.isNew ? ' about-version-panel__entry-change-marker--new' : ''
-              }`}
-              aria-hidden
-            >
-              {c.isNew ? '+' : '•'}
-            </span>
+            <ChangeMarker isNew={c.isNew} />
             <span
               className="about-version-panel__entry-change-text"
               title={typeof c.text === 'string' ? c.text : undefined}
