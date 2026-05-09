@@ -1,0 +1,131 @@
+/* 设置 → 关于 标签页：嵌入式（无 modal backdrop），跟其他 settings tab 视觉一致 */
+.about-version-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--color-text-body, var(--text-primary, #111827));
+}
+
+.about-version-panel__header {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding-bottom: 4px;
+}
+.about-version-panel__logo {
+  width: 56px;
+  height: 56px;
+  border-radius: 12px;
+  object-fit: contain;
+  flex-shrink: 0;
+}
+.about-version-panel__title-block {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.about-version-panel__title {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 600;
+}
+.about-version-panel__versions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--color-text-muted, var(--text-secondary, #6b7280));
+  font-variant-numeric: tabular-nums;
+}
+
+.about-version-panel__section-title {
+  margin: 0 0 10px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--color-text-muted, var(--text-secondary, #6b7280));
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.about-version-panel__list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.about-version-panel__entry-head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  margin-bottom: 4px;
+}
+.about-version-panel__entry-version {
+  font-weight: 600;
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+}
+.about-version-panel__entry-date {
+  color: var(--color-text-muted, var(--text-secondary, #9ca3af));
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.about-version-panel__entry-changes {
+  list-style: disc;
+  margin: 0;
+  padding-left: 18px;
+  font-size: 13px;
+  line-height: 1.55;
+}
+.about-version-panel__entry-changes li {
+  margin: 2px 0;
+}
+/* 单 bullet 不换行，溢出省略 —— 保证「关于」面板高度可预期、不触发外层页面滚动；
+   完整内容仍可在「查看历史版本」modal 看到，鼠标悬停也会显示原始文本。
+   把截断放到内层 span 而不是 li 上，是因为 li 加 overflow:hidden 会连带把外置的 disc list marker 裁掉。 */
+.about-version-panel__entry-change-text {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.about-version-panel__entry-foot {
+  margin-top: 8px;
+}
+
+.about-version-panel__empty,
+.about-version-panel__error {
+  color: var(--color-text-muted, var(--text-secondary, #6b7280));
+  font-size: 13px;
+}
+.about-version-panel__error {
+  color: var(--color-danger, #b91c1c);
+}
+
+/* 「查看历史版本 ›」link button：每个版本号后跟一颗，无边框、链接色，hover 下划线 */
+.about-version-panel__history-link {
+  appearance: none;
+  border: none;
+  background: transparent;
+  padding: 0;
+  margin: 0;
+  font: inherit;
+  font-size: 12px;
+  color: var(--color-link, var(--color-text-strong, #2563eb));
+  cursor: pointer;
+  display: inline-flex;
+  align-items: baseline;
+  gap: 2px;
+  line-height: 1;
+}
+.about-version-panel__history-link:hover {
+  text-decoration: underline;
+}
+.about-version-panel__history-link-chevron {
+  font-size: 14px;
+  line-height: 1;
+  transform: translateY(1px);
+}

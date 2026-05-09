@@ -1,0 +1,13 @@
+[
+  {
+    "version": "0.1.0",
+    "date": "2026-05-09",
+    "changes": [
+      "首次启用版本号 + changelog 体系",
+      "服务器热更新对前端透明：agent 循环跨进程自动恢复、SSE 流自动续推",
+      "本地长工具不被服务器重启打断：executor outbox 持有结果，重连后回放",
+      "SIGTERM 早期通过应用层事件 v2_reload_pending 通知前端，UI 显示「更新中」提示并自动消失",
+      "chat_v2 流式架构：worker 与 HTTP 解耦，支持多端订阅、刷新恢复"
+    ]
+  }
+]

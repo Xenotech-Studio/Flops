@@ -2934,6 +2934,45 @@ except ImportError:
 # 开发: uvicorn server:app --host 0.0.0.0 --port 8300 --reload
 app = FastAPI()
 
+
+# -------------------- Server 版本 / changelog --------------------
+# 与 FlopsDesktop python_core / FlopsMobile / FlopsWeb 等子模块保持一致的轻量约定：
+# - version.txt 单行 semver
+# - changelog.json 数组：[{version, date, changes: [...]}]，最新在前
+# 模块加载时读一次；watchfiles --reload 时自动重新读。
+def _read_server_version_and_changelog() -> Tuple[str, list]:
+    # version.txt / changelog.json 跟 server 后端代码一起放在 backend/ 下，
+    # 与前端 submodule（FlopsWeb 等）在目录层级上区分开。
+    base = Path(__file__).resolve().parent / "backend"
+    ver = ""
+    try:
+        v = (base / "version.txt").read_text(encoding="utf-8").strip()
+        if v:
+            ver = v
+    except Exception:
+        pass
+    cl: list = []
+    try:
+        raw = (base / "changelog.json").read_text(encoding="utf-8")
+        parsed = json.loads(raw)
+        if isinstance(parsed, list):
+            cl = parsed
+    except Exception:
+        pass
+    return ver, cl
+
+
+SERVER_VERSION, SERVER_CHANGELOG = _read_server_version_and_changelog()
+
+
+@app.get("/api/server-info")
+async def get_server_info():
+    """前端可调取展示版本号与 changelog；客户端兼容性追踪也可读这里。"""
+    return {
+        "server_version": SERVER_VERSION,
+        "changelog": SERVER_CHANGELOG,
+    }
+
 # 配置 CORS
 app.add_middleware(
     CORSMiddleware,
@@ -3461,6 +3500,11 @@ register_resource_node_cli_release_routes(app, get_current_user_id, file_to_url)
 from releasing_system.catalog import register_release_catalog_routes
 
 register_release_catalog_routes(app)
+
+# 关于面板聚合：desktop/cli/core 已发布版本与 changelog（与管理员后台同源、只读、只 published）
+from releasing_system.about import register_about_components_routes
+
+register_about_components_routes(app)
 
 # APNs 推送（iOS）：登记 device token + 调试下发
 from common.push_apns import register_push_apns_routes
@@ -13922,7 +13966,7 @@ async def chat_stream(
             else:
                 # 给前端一个可重连的 run_id；旧前端会忽略未知事件类型。
                 await run.append(
-                    f"data: {json.dumps({'type': 'v2_run', 'run_id': run_id, 'done': False})}\n\n"
+                    f"data: {json.dumps({'type': 'v2_run', 'run_id': run_id, 'done': False, 'server_version': SERVER_VERSION})}\n\n"
                 )
 
             async def _v2_worker() -> None:
