@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Pencil } from 'lucide-react';
 import { useAuthContext } from '../userSystem/app/index.js';
 import './Devices.css';
 
@@ -75,6 +76,11 @@ export function DevicesSettingsPanel() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [lastUpdatedAt, setLastUpdatedAt] = useState('');
+  const [editingId, setEditingId] = useState('');
+  const [draftName, setDraftName] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+  const [editError, setEditError] = useState('');
+  const editInputRef = useRef(null);
 
   const loadDevices = useCallback(async ({ silent = false } = {}) => {
     if (!silent) {
@@ -112,6 +118,86 @@ export function DevicesSettingsPanel() {
     }, REFRESH_INTERVAL_MS);
     return () => clearInterval(timer);
   }, [loadDevices]);
+
+  useEffect(() => {
+    if (editingId && editInputRef.current) {
+      editInputRef.current.focus();
+      editInputRef.current.select();
+    }
+  }, [editingId]);
+
+  /** 编辑中的设备若由在线变离线（轮询发现），自动放弃编辑避免 server 因离线 409 */
+  useEffect(() => {
+    if (!editingId) return;
+    const target = devices.find((d) => d?.device_id === editingId);
+    if (!target || !target.online) {
+      setEditingId('');
+      setDraftName('');
+      setEditError('');
+    }
+  }, [devices, editingId]);
+
+  const startEditDevice = useCallback((device) => {
+    if (!device?.online) return;
+    setEditingId(device.device_id || '');
+    setDraftName(String(device.device_name || ''));
+    setEditError('');
+  }, []);
+
+  const cancelEditDevice = useCallback(() => {
+    setEditingId('');
+    setDraftName('');
+    setEditError('');
+  }, []);
+
+  const submitEditDevice = useCallback(async () => {
+    const trimmed = draftName.trim();
+    const target = devices.find((d) => d?.device_id === editingId);
+    if (!editingId || !target) return;
+    if (!trimmed) {
+      setEditError('设备名不能为空');
+      return;
+    }
+    if (trimmed.length > 128) {
+      setEditError('设备名过长（≤128 字符）');
+      return;
+    }
+    if (trimmed === String(target.device_name || '')) {
+      cancelEditDevice();
+      return;
+    }
+    setSubmitting(true);
+    setEditError('');
+    try {
+      const response = await fetch(`${API_BASE}/local_executor/devices/${encodeURIComponent(editingId)}`, {
+        method: 'PATCH',
+        headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ device_name: trimmed }),
+      });
+      if (!response.ok) {
+        let detail = `HTTP ${response.status}`;
+        try {
+          const errPayload = await response.json();
+          if (errPayload && typeof errPayload.detail === 'string') detail = errPayload.detail;
+        } catch (_) {
+          /* ignore */
+        }
+        setEditError(detail);
+        return;
+      }
+      const payload = await response.json();
+      const savedName = String(payload?.device_name || trimmed);
+      setDevices((prev) =>
+        prev.map((d) => (d?.device_id === editingId ? { ...d, device_name: savedName } : d)),
+      );
+      setEditingId('');
+      setDraftName('');
+    } catch (e) {
+      setEditError(e.message || String(e));
+    } finally {
+      setSubmitting(false);
+    }
+  }, [draftName, devices, editingId, getAuthHeaders, cancelEditDevice]);
 
   const onlineDevices = useMemo(() => devices.filter((d) => d?.online), [devices]);
   const offlineDevices = useMemo(() => devices.filter((d) => !d?.online), [devices]);
@@ -167,13 +253,58 @@ export function DevicesSettingsPanel() {
                                 className={`device-status-dot ${device.online ? 'is-online' : 'is-offline'}`}
                                 aria-hidden
                               />
-                              <span className="device-card-name" title={device.device_name || ''}>
-                                {device.device_name || device.device_id || 'Unknown Device'}
-                              </span>
+                              {editingId === device.device_id ? (
+                                <input
+                                  ref={editInputRef}
+                                  type="text"
+                                  className="device-card-name-input"
+                                  value={draftName}
+                                  maxLength={128}
+                                  disabled={submitting}
+                                  onChange={(e) => setDraftName(e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') {
+                                      e.preventDefault();
+                                      submitEditDevice();
+                                    } else if (e.key === 'Escape') {
+                                      e.preventDefault();
+                                      cancelEditDevice();
+                                    }
+                                  }}
+                                  onBlur={() => {
+                                    if (!submitting) submitEditDevice();
+                                  }}
+                                  aria-label="设备名"
+                                />
+                              ) : (
+                                <span
+                                  className={`device-card-name${device.online ? ' is-editable' : ''}`}
+                                  title={device.online ? '双击编辑设备名' : (device.device_name || '')}
+                                  onDoubleClick={() => startEditDevice(device)}
+                                >
+                                  {device.device_name || device.device_id || 'Unknown Device'}
+                                </span>
+                              )}
+                              {device.online && editingId !== device.device_id ? (
+                                <button
+                                  type="button"
+                                  className="device-card-name-edit-btn"
+                                  onClick={() => startEditDevice(device)}
+                                  aria-label="编辑设备名"
+                                  title="编辑设备名"
+                                >
+                                  <Pencil size={12} aria-hidden="true" />
+                                </button>
+                              ) : null}
                               <span className={`device-status-text ${device.online ? 'is-online' : 'is-offline'}`}>
                                 {device.online ? 'online' : 'offline'}
                               </span>
                             </div>
+                            {editingId === device.device_id && editError ? (
+                              <div className="device-card-name-edit-error" role="alert">
+                                {editError}
+                              </div>
+                            ) : null}
                             <div className="device-card-core-line">
                               {coreVer ? (
                                 <span className="device-core-pill" title="执行端上报的 Flops Core 版本">
