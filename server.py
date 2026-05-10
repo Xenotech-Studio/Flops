@@ -2201,6 +2201,7 @@ async def execute_tool(
                 _, detail = _skill_install_executor_user_message(ex_err)
                 return {"success": False, "error": detail}
         if result.get("success") is False and result.get("error"):
+            _augment_local_result_with_executor(result, function_name, user_id, active_device_id)
             return result
         try:
             _record_executor_memory_success(
@@ -2211,6 +2212,7 @@ async def execute_tool(
             )
         except Exception:
             pass
+        _augment_local_result_with_executor(result, function_name, user_id, active_device_id)
         return result
 
     # 非「执行端路由」工具走注册表
@@ -6294,6 +6296,37 @@ def _list_online_local_executors(user_id: str) -> List[Dict[str, Any]]:
 
     executors.sort(key=lambda x: x.get("last_heartbeat_at", "") or x.get("updated_at", "") or "", reverse=True)
     return executors
+
+
+def _executor_display_name(user_id: str, device_id: str) -> str:
+    """读 Redis 拿 device_name；用于把执行端友好名注入 local_* 工具返回，给前端卡片图标 tooltip 用。"""
+    if not redis_client_user or not device_id:
+        return ""
+    try:
+        raw = redis_client_user.get(f"local_executor:{user_id}:{device_id}")
+        if not raw:
+            return ""
+        payload = json.loads(raw)
+        return str(payload.get("device_name") or "").strip() if isinstance(payload, dict) else ""
+    except Exception:
+        return ""
+
+
+def _augment_local_result_with_executor(
+    result: Any, function_name: str, user_id: str, active_device_id: str
+) -> None:
+    """仅 local_* 工具：把 executor_id / executor_name 注入返回 dict（前端卡片图标用，不覆盖已有字段）。"""
+    if not isinstance(result, dict):
+        return
+    if not isinstance(function_name, str) or not function_name.startswith("local_"):
+        return
+    if not active_device_id:
+        return
+    result.setdefault("executor_id", active_device_id)
+    if "executor_name" not in result:
+        nm = _executor_display_name(user_id, active_device_id)
+        if nm:
+            result["executor_name"] = nm
 
 
 def _list_registered_local_executors(user_id: str) -> List[Dict[str, Any]]:
