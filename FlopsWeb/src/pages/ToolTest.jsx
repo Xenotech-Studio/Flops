@@ -177,7 +177,7 @@ function isExecutorTool(toolName) {
   );
 }
 
-const STORAGE_KEY_EXECUTOR = 'flops_tool_test_executor_id';
+const STORAGE_KEY_EXECUTOR = 'flops_tool_test_device_id';
 function getStoredExecutorId() {
   try {
     return localStorage.getItem(STORAGE_KEY_EXECUTOR) || '';
@@ -2653,7 +2653,7 @@ function ExecutorToolTestPanel({ domainPath, toolName, getAuthHeaders, executorI
   }, [toolName, skillSlug, skillsRelativePath, skillInvokeArgs]);
 
   const runTest = async (args) => {
-    const fullArgs = { ...args, executor_id: executorId };
+    const fullArgs = { ...args, device_id: executorId };
     setError(null);
     setResult(null);
     setLastRequest({ domain_path: domainPath, tool_name: toolName, arguments: fullArgs });

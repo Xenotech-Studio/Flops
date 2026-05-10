@@ -35,11 +35,11 @@ def format_available_packages_block(catalog: List[Dict[str, str]]) -> str:
 
 
 def _executor_display_header(
-    executor_id: str,
+    device_id: str,
     online_executors: Optional[List[Dict[str, Any]]],
 ) -> str:
     """分段标题行（2 空格前缀，无列表符）：设备名（device_id）。"""
-    ex_id = (executor_id or "").strip()
+    ex_id = (device_id or "").strip()
     if not ex_id:
         return "  （未绑定执行端）"
     name = ""
@@ -63,11 +63,11 @@ def format_skill_catalog_block(
     """
     「全部可用工具包」块之后追加的技能目录（不含 SKILL 全文）。
     按执行端（device_id）分段：段标题一行，其下每行多一级缩进，格式与工具包列表类似。
-    entries: {skill_slug, skill_md_relative?, executor_id?, description?}
+    entries: {skill_slug, skill_md_relative?, device_id?, description?}
     """
     if not entries:
         return ""
-    # 去重：(executor_id, skill_slug) 保留最后一条
+    # 去重：(device_id, skill_slug) 保留最后一条
     dedup: Dict[Tuple[str, str], Dict[str, Any]] = {}
     for e in entries:
         if not isinstance(e, dict):
@@ -75,7 +75,7 @@ def format_skill_catalog_block(
         slug = str(e.get("skill_slug") or "").strip()
         if not slug:
             continue
-        ex = str(e.get("executor_id") or "").strip()
+        ex = str(e.get("device_id") or "").strip()
         dedup[(ex, slug)] = e
     if not dedup:
         return ""
@@ -89,7 +89,7 @@ def format_skill_catalog_block(
             return f"    - {slug}：{note}"
         return f"    - {slug}"
 
-    # 按 executor_id 分组
+    # 按 device_id 分组
     by_ex: Dict[str, List[Dict[str, Any]]] = {}
     for (_ex, _slug), e in dedup.items():
         by_ex.setdefault(_ex, []).append(e)
@@ -152,7 +152,7 @@ def format_workspace_skills_block_from_executors(
                     "skill_slug": slug,
                     "skill_md_relative": str(item.get("skill_md_relative") or "").strip(),
                     "description": str(item.get("description") or "").strip(),
-                    "executor_id": did,
+                    "device_id": did,
                 }
             )
     return format_skill_catalog_block(entries, online_executors=online_executors)
@@ -345,9 +345,11 @@ def build_system_prompt_core(
 系统将持续循环地要求你进行下一步的回复。你带工具调用的回复将被视为执行过程（系统会执行这些工具）；不带工具调用的回复将被视为最终回复。最终回复意味着本轮自动运行终止。因此，除非确认任务已结束或确实需要暂停以等待用户下一步指示，否则应继续调用工具推进任务，不要过早以最终回复结束。
 
 ## 你所处的运行环境
-你运行在云端服务器上。用户通过某个聊天设备向你提问，你可以在用户消息的 meta 里读到该设备或所处环境的相关信息（若有）。系统会给你一些工具来更好地解决用户问题，你可以按需使用。这些工具按「工具包」组织：除了最基础的列出、打开、关闭工具包之外，你需要先用 open_tool_packages 打开某个工具包，才能使用该包里的具体工具；在下面「全部可用工具包」与运行时简报里会分别列出全部可用包、当前已打开包及这些包的使用说明。系统还会注册一些「执行端」——都是用户的真实设备（如桌面电脑）；你可以在运行时上下文里查看当前在线的执行端。新对话初始**未**选定「当前对话的默认执行端」；须调用 **select_default_executor_for_current_session** 选定后，省略 executor_id 的 **local_*** 及 **/tools/skills** 内需绑定执行端的工具才会落到该端。仅一台执行端在线时，不传 executor_id 也可由系统自动使用该台。名字以 local_ 开头的工具在已打开对应包且具备能力时可用；与技能相关的工具在 **/tools/skills** 包内，须先 open_tool_packages 打开该包。下面是当前会话的运行时上下文（只读），你可以用来查已打开包、工具目录、在线执行端、当前对话默认执行端等，不要在回复里整段复述。技能目录见上文「全部可用技能」块。
+你运行在云端服务器上。用户通过某个聊天设备向你提问，你可以在用户消息的 meta 里读到该设备或所处环境的相关信息（若有）。系统会给你一些工具来更好地解决用户问题，你可以按需使用。这些工具按「工具包」组织：除了最基础的列出、打开、关闭工具包之外，你需要先用 open_tool_packages 打开某个工具包，才能使用该包里的具体工具；在下面「全部可用工具包」与运行时简报里会分别列出全部可用包、当前已打开包及这些包的使用说明。系统还会注册一些「执行端」——都是用户的真实设备（如桌面电脑）；你可以在运行时上下文里查看当前在线的执行端。新对话初始**未**选定「当前对话的默认执行端」；须调用 **select_default_executor_for_current_session** 选定后，省略 device_id 的 **local_*** 及 **/tools/skills** 内需绑定执行端的工具才会落到该端。仅一台执行端在线时，不传 device_id 也可由系统自动使用该台。名字以 local_ 开头的工具在已打开对应包且具备能力时可用；与技能相关的工具在 **/tools/skills** 包内，须先 open_tool_packages 打开该包。下面是当前会话的运行时上下文（只读），你可以用来查已打开包、工具目录、在线执行端、当前对话默认执行端等，不要在回复里整段复述。技能目录见上文「全部可用技能」块。
 
-执行端列表、当前对话默认执行端、是否支持 Cursor 等，运行时上下文里的 online_executors、session_default_executor_id、capabilities 已经足够你回答，不需要为此调用工具；session_default_executor_id 仅当用户已通过 select_default_executor_for_current_session 设置且该端仍在线时有值，否则为未选择（不要把「在线列表里的第一台」误当成默认）。online_executors 为空即表示当前没有在线执行端。
+执行端列表、当前对话默认执行端、是否支持 Cursor 等，运行时上下文里的 online_executors、session_default_device_id、capabilities 已经足够你回答，不需要为此调用工具；session_default_device_id 仅当用户已通过 select_default_executor_for_current_session 设置且该端仍在线时有值，否则为未选择（不要把「在线列表里的第一台」误当成默认）。online_executors 为空即表示当前没有在线执行端。
+
+**执行端字段命名规范**：device_id 是稳定唯一 ID（用户改设备名后仍不变），device_name 是用户可在 Web 设置 → 可用设备页面随时改的人类可读备注（不稳定）。**工具参数、跨轮记忆、内部引用一律用 device_id**；只在面向用户的措辞里用 device_name 更友好。
 
 **与「本机文件 / 分享链接 / 附件」有关时**：若用户要把已连接**执行端**上的**本地文件**变成**与当前聊天中文件附件同类的可分享地址**，或要把**可下载的托管直链**存回**本机某目录**——相关能力在打开 **/tools/on_executor/basic** 之后可用，**以该包内说明与工具定义为准**；在尚未 `open_tool_packages` 打开该包、或当前确实无在线执行端之前，**不要**用「我做不到从本机发附件/没有这种能力」等话一口回绝。无执行端时说明须先让设备在线/连接即可。
 """ + glossary_block + catalog_section + """
@@ -643,7 +645,7 @@ def build_runtime_context_dict(
     opened_tool_packages: List[str],
     tool_catalog: List[Any],
     online_executors: List[Dict[str, Any]],
-    session_default_executor_id: Optional[str],
+    session_default_device_id: Optional[str],
     executor_memory: Optional[Dict[str, Any]],
     executor_selection_policy: Dict[str, Any],
     glossary: Dict[str, str],
@@ -662,7 +664,7 @@ def build_runtime_context_dict(
         "opened_tool_packages": opened_tool_packages,
         "tool_catalog": tool_catalog,
         "online_executors": online_executors,
-        "session_default_executor_id": session_default_executor_id,
+        "session_default_device_id": session_default_device_id,
         "executor_memory": executor_memory,
         "executor_selection_policy": executor_selection_policy,
         "glossary": glossary,
@@ -696,7 +698,7 @@ def format_runtime_context_for_llm(
 
     opened = runtime_dict.get("opened_tool_packages") or []
     executors = runtime_dict.get("online_executors") or []
-    default_id = runtime_dict.get("session_default_executor_id")
+    default_id = runtime_dict.get("session_default_device_id")
 
     def _ex_sort_key(ex: Dict[str, Any]) -> tuple[str, str]:
         did = str(ex.get("device_id") or "").strip()
@@ -766,7 +768,7 @@ def format_runtime_context_for_llm(
                 break
         lines.append(f"  {name_for_default}")
     else:
-        lines.append("  （未选择。请调用 select_default_executor_for_current_session(executor_id=...) 指定；多机在线且未选时 local_* / install_skill_on_executor / invoke_skill_on_executor / list_workspace_skills_on_executor 须传 executor_id。仅一台在线时可省略 executor_id。search_skills_on_registry / list_hot_skills_on_registry / get_skill_detail_from_registry 为查 registry，不需执行端。）")
+        lines.append("  （未选择。请调用 select_default_executor_for_current_session(device_id=...) 指定；多机在线且未选时 local_* / install_skill_on_executor / invoke_skill_on_executor / list_workspace_skills_on_executor 须传 device_id。仅一台在线时可省略 device_id。search_skills_on_registry / list_hot_skills_on_registry / get_skill_detail_from_registry 为查 registry，不需执行端。）")
     lines.append("")
 
     overlay = runtime_dict.get("skill_tool_package_overlay") if isinstance(runtime_dict, dict) else None
@@ -781,7 +783,7 @@ def format_runtime_context_for_llm(
     if isinstance(meta, dict) and str(meta.get("skill_slug") or "").strip():
         lines.append("【当前激活的技能（摘要）】")
         lines.append(
-            f"  {meta.get('skill_slug')}  @ {meta.get('executor_id') or '?'}  ({meta.get('skill_md_relative') or 'SKILL.md'})"
+            f"  {meta.get('skill_slug')}  @ {meta.get('device_id') or '?'}  ({meta.get('skill_md_relative') or 'SKILL.md'})"
         )
         lines.append(
             "  说明：上列仅表示最近 invoke 的标识。初稿入会话后，若此技能明显依赖子目录/辅文，**建议优先**对技能根做 local_list_files 并读 SKILL 点名的或显眼目录（如 references）中的关键文件，再作面向用户的收束，勿仅靠「invoke 成功」让人以为已加载全部设定。"

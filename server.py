@@ -534,16 +534,16 @@ def init_tool_registry():
             "type": "function",
             "function": {
                 "name": "select_default_executor_for_current_session",
-                "description": "设置「当前对话的默认执行端」（device_id）。新对话初始未选择；执行 local_*、install_skill_on_executor、invoke_skill_on_executor、list_workspace_skills_on_executor 需要目标端时，多机在线且未传 executor_id 前应先调用本工具或显式传 executor_id。search_skills_on_registry / list_hot_skills_on_registry / get_skill_detail_from_registry 为纯服务端查 registry，不依赖执行端。参数须为运行时简报中在线执行端的 device_id。",
+                "description": "设置「当前对话的默认执行端」（device_id）。新对话初始未选择；执行 local_*、install_skill_on_executor、invoke_skill_on_executor、list_workspace_skills_on_executor 需要目标端时，多机在线且未传 device_id 前应先调用本工具或显式传 device_id。search_skills_on_registry / list_hot_skills_on_registry / get_skill_detail_from_registry 为纯服务端查 registry，不依赖执行端。参数须为运行时简报中在线执行端的 device_id。",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "executor_id": {
+                        "device_id": {
                             "type": "string",
                             "description": "目标执行端 device_id（与简报中「在线执行端」列表一致）。",
                         }
                     },
-                    "required": ["executor_id"],
+                    "required": ["device_id"],
                 },
             },
         },
@@ -1779,7 +1779,7 @@ async def execute_tool(
             conv_data = {}
         requested_executor_id = ""
         if isinstance(arguments, dict):
-            requested_executor_id = str(arguments.get("executor_id") or "").strip()
+            requested_executor_id = str(arguments.get("device_id") or "").strip()
 
         online_executors = _list_online_local_executors(user_id)
         online_ids = _online_executor_device_ids(online_executors)
@@ -1792,8 +1792,8 @@ async def execute_tool(
         ):
             return {
                 "success": False,
-                "error": "Multiple local executors are online. Specify executor_id, or call select_default_executor_for_current_session first.",
-                "requires_executor_id": True,
+                "error": "Multiple local executors are online. Specify device_id, or call select_default_executor_for_current_session first.",
+                "requires_device_id": True,
                 "tool_name": function_name,
                 "required_capabilities": required_caps,
                 "available_executors": [
@@ -1808,7 +1808,7 @@ async def execute_tool(
                     }
                     for ex in online_executors
                 ],
-                "hint": "Pass executor_id on this tool call, or set the session default via select_default_executor_for_current_session(executor_id=...).",
+                "hint": "Pass device_id on this tool call, or set the session default via select_default_executor_for_current_session(device_id=...).",
             }
 
         resolved = None
@@ -1821,7 +1821,7 @@ async def execute_tool(
                         "success": False,
                         "error": f"Executor selector '{requested_executor_id}' is ambiguous.",
                         "error_code": "executor_selector_ambiguous",
-                        "requested_executor_id": requested_executor_id,
+                        "requested_device_id": requested_executor_id,
                         "candidates": resolved.get("candidates") or [],
                         "hint": "Please pass exact device_id from the candidates list.",
                     }
@@ -1829,7 +1829,7 @@ async def execute_tool(
                     "success": False,
                     "error": f"Executor '{requested_executor_id}' is not registered for this user.",
                     "error_code": "executor_not_registered",
-                    "requested_executor_id": requested_executor_id,
+                    "requested_device_id": requested_executor_id,
                     "available_device_ids": resolved.get("available_device_ids") or [],
                     "available_device_names": resolved.get("available_device_names") or [],
                     "hint": "Use exact device_id (preferred) or a unique device_name.",
@@ -1937,7 +1937,7 @@ async def execute_tool(
                         _conversation_skill_catalog_upsert_after_install(
                             user_id,
                             conversation_id,
-                            executor_id=active_device_id,
+                            device_id=active_device_id,
                             skill_slug=slug_i,
                             extract_to_relative=rel_i,
                         )
@@ -1986,7 +1986,7 @@ async def execute_tool(
                     _conversation_apply_invoke_skill(
                         user_id,
                         conversation_id,
-                        executor_id=active_device_id,
+                        device_id=active_device_id,
                         skill_slug=slug_inv,
                         skill_md_relative=str(result.get("skill_md_relative") or ""),
                         open_tool_packages=pkgs_v,
@@ -1998,7 +1998,7 @@ async def execute_tool(
             try:
                 _record_executor_memory_success(
                     user_id=user_id,
-                    executor_id=active_device_id,
+                    device_id=active_device_id,
                     tool_name=function_name,
                     required_capabilities=required_caps,
                 )
@@ -2082,7 +2082,7 @@ async def execute_tool(
                 purity_reasoning=str(purity.get("reasoning") or ""),
                 purity_confidence=str(purity.get("confidence") or "high"),
                 detected_local_dependencies=purity.get("detected_local_dependencies", []),
-                source={"source": "transfer", "executor_id": active_device_id},
+                source={"source": "transfer", "device_id": active_device_id},
                 description="",
             )
             if not write_result.get("success"):
@@ -2206,7 +2206,7 @@ async def execute_tool(
         try:
             _record_executor_memory_success(
                 user_id=user_id,
-                executor_id=active_device_id,
+                device_id=active_device_id,
                 tool_name=function_name,
                 required_capabilities=required_caps,
             )
@@ -2268,7 +2268,7 @@ async def execute_tool(
                 package_paths = arguments.get("package_paths") if isinstance(arguments, dict) else arguments
                 result = await handler(package_paths, user_id, conversation_id)
             elif function_name == "select_default_executor_for_current_session":
-                raw_ex = (arguments.get("executor_id") if isinstance(arguments, dict) else None)
+                raw_ex = (arguments.get("device_id") if isinstance(arguments, dict) else None)
                 result = await handler(raw_ex, user_id, conversation_id)
             elif function_name == "close_tool_packages":
                 package_paths = arguments.get("package_paths") if isinstance(arguments, dict) else arguments
@@ -3617,9 +3617,9 @@ async def test_tool(
 
     # local_* 与 install/invoke skill 走 WebSocket 下发 run_tool，与对话/流式测试一致
     if tool_name.startswith("local_") or tool_name in ("install_skill_on_executor", "invoke_skill_on_executor"):
-        requested_executor_id = (arguments.get("executor_id") or "").strip()
+        requested_executor_id = (arguments.get("device_id") or "").strip()
         if not requested_executor_id:
-            raise HTTPException(status_code=400, detail="local tool test requires executor_id in arguments")
+            raise HTTPException(status_code=400, detail="local tool test requires device_id in arguments")
         resolved = _resolve_executor_id(user_id, requested_executor_id)
         if not resolved.get("ok"):
             if resolved.get("reason") == "ambiguous":
@@ -3926,9 +3926,9 @@ async def test_tool_stream(
                 if not redis_client_user:
                     yield f"data: {json.dumps({'type': 'tool_result', 'index': INDEX, 'tool_name': tool_name, 'result': {'success': False, 'error': 'Redis not available for local executor'}}, ensure_ascii=False)}\n\n"
                     return
-                requested_executor_id = (arguments.get("executor_id") or "").strip()
+                requested_executor_id = (arguments.get("device_id") or "").strip()
                 if not requested_executor_id:
-                    yield f"data: {json.dumps({'type': 'tool_result', 'index': INDEX, 'tool_name': tool_name, 'result': {'success': False, 'error': 'local tool test requires executor_id in arguments'}}, ensure_ascii=False)}\n\n"
+                    yield f"data: {json.dumps({'type': 'tool_result', 'index': INDEX, 'tool_name': tool_name, 'result': {'success': False, 'error': 'local tool test requires device_id in arguments'}}, ensure_ascii=False)}\n\n"
                     return
                 resolved = _resolve_executor_id(user_id, requested_executor_id)
                 if not resolved.get("ok"):
@@ -4503,7 +4503,7 @@ def _format_flops_attachment_is_meta_content(items: List[Dict[str, Any]]) -> str
 #
 # kind 当前枚举（仅决定 re-fetch 提示用哪个工具，不决定模式）：
 #   flowdoc_full / flowdoc_selection: source = { doc_id, anchor?: {head, tail} }
-#   local_file_full / local_file_lines: source = { path, line_start?, line_end?, executor_id? }
+#   local_file_full / local_file_lines: source = { path, line_start?, line_end?, device_id? }
 #   url_full: source = { url, content_type? }
 FLOPS_REFS_FIELD = "flops_refs"
 
@@ -4607,7 +4607,7 @@ def _flops_ref_excerpt_attrs(r: Dict[str, Any]) -> str:
     mention = str(r.get("mention_text") or "").strip()
     if mention:
         attrs.append(f'mention="{mention}"')
-    for sk in ("doc_id", "path", "line_start", "line_end", "executor_id", "url"):
+    for sk in ("doc_id", "path", "line_start", "line_end", "device_id", "url"):
         sv = source.get(sk) if isinstance(source, dict) else None
         if sv is None or sv == "":
             continue
@@ -5339,7 +5339,7 @@ def _get_workspace_root_for_local_tool_session(
         return ""
     online_executors = _list_online_local_executors(user_id)
     online_ids = _online_executor_device_ids(online_executors)
-    req = str((tool_arguments or {}).get("executor_id") or "").strip() if isinstance(tool_arguments, dict) else ""
+    req = str((tool_arguments or {}).get("device_id") or "").strip() if isinstance(tool_arguments, dict) else ""
     if len(online_executors) > 1 and not _has_local_tool_default_target(
         conv_data=conv_data,
         online_executors=online_executors,
@@ -5659,7 +5659,7 @@ LOCAL_EXECUTOR_TOOLS = [
         "type": "function",
         "function": {
             "name": "local_exec_command",
-            "description": "在本地执行端上执行命令行命令。适合 git clone、安装依赖、运行构建/测试命令。返回 exit_code/stdout/stderr。调用时请先输出 description（目的描述），再输出 command 等其余字段，便于界面流式展示。可选传 executor_id 指定在哪台设备执行。**只要命令需要在某个 conda 环境里跑，就必须传 `conda_env`（或 `conda_prefix` / `venv` 三选一），不要把 `conda run` / `conda activate` 写进 command 字符串**——服务端会包装；Linux/macOS 下会对 conda 环境补齐 `LD_LIBRARY_PATH`（含常见 torch 的 lib），避免 C++/CUDA 扩展依赖 `libc10` 等时必须先 `import torch` 才能加载。**`tmp/` 免审核**：若 `cwd` 设为工作区相对路径 `tmp/` 或 `tmp/子路径`，则 `rm`、`mv` 等敏感操作自动放行，无需等待用户确认弹窗——适合构建产物清理、临时文件操作等。",
+            "description": "在本地执行端上执行命令行命令。适合 git clone、安装依赖、运行构建/测试命令。返回 exit_code/stdout/stderr。调用时请先输出 description（目的描述），再输出 command 等其余字段，便于界面流式展示。可选传 device_id 指定在哪台设备执行。**只要命令需要在某个 conda 环境里跑，就必须传 `conda_env`（或 `conda_prefix` / `venv` 三选一），不要把 `conda run` / `conda activate` 写进 command 字符串**——服务端会包装；Linux/macOS 下会对 conda 环境补齐 `LD_LIBRARY_PATH`（含常见 torch 的 lib），避免 C++/CUDA 扩展依赖 `libc10` 等时必须先 `import torch` 才能加载。**`tmp/` 免审核**：若 `cwd` 设为工作区相对路径 `tmp/` 或 `tmp/子路径`，则 `rm`、`mv` 等敏感操作自动放行，无需等待用户确认弹窗——适合构建产物清理、临时文件操作等。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -5667,7 +5667,7 @@ LOCAL_EXECUTOR_TOOLS = [
                     "command": {"type": "string", "description": "命令字符串，例如 git clone https://..."},
                     "cwd": {"type": "string", "description": "可选。工作目录（相对本地工作区根目录或绝对路径）"},
                     "timeout_seconds": {"type": "integer", "description": "可选。命令最长运行秒数，上限86400（24h）。短时任务建议180；较久构建/下载建议3600。若模型不填此字段，系统会默认3600。"},
-                    "executor_id": {"type": "string", "description": "可选。目标执行端ID（device_id）。不填则使用当前会话绑定的设备。"},
+                    "device_id": {"type": "string", "description": "可选。目标执行端ID（device_id）。不填则使用当前会话绑定的设备。"},
                     "conda_env": {"type": "string", "description": "【优先使用】conda 环境名（如 `torch2`）。凡 `pip install`、`python …`、编译扩展等需在该环境中执行的命令都应填此字段；服务端包装为 `conda run`；在 Linux/macOS 下会在执行 command 前注入与 `conda activate` 一致的 `LD_LIBRARY_PATH`（含 `$CONDA_PREFIX/lib` 及 `site-packages/torch/lib`）。前提：执行端可找到 conda。与 conda_prefix/venv 互斥；command 里勿再写 conda activate。"},
                     "conda_prefix": {"type": "string", "description": "可选。conda 环境目录的绝对路径（prefix）。语义同 conda_env，使用 `conda run -p`；Linux/macOS 同样会注入 `LD_LIBRARY_PATH`。与 conda_env/venv 互斥。"},
                     "venv": {"type": "string", "description": "可选。Python venv 目录路径。Unix 上包装为 `. <venv>/bin/activate && <cmd>`；Windows 上包装为 `& <venv>\\Scripts\\Activate.ps1; if ($?) { <cmd> }`。OS 通过执行端 device_name 前缀（Windows-/Darwin-/Linux-）识别；默认 Unix。与 conda_env/conda_prefix 互斥。"}
@@ -5684,7 +5684,7 @@ LOCAL_EXECUTOR_TOOLS = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "executor_id": {"type": "string", "description": "可选。目标执行端ID（device_id）。不填则使用当前会话绑定的设备。"},
+                    "device_id": {"type": "string", "description": "可选。目标执行端ID（device_id）。不填则使用当前会话绑定的设备。"},
                     "path": {"type": "string", "description": "目录路径（相对工作区根目录或绝对路径）"},
                     "max_depth": {"type": "integer", "description": "可选。递归深度，默认2"}
                 },
@@ -5700,7 +5700,7 @@ LOCAL_EXECUTOR_TOOLS = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "executor_id": {"type": "string", "description": "可选。目标执行端ID（device_id）。不填则使用当前会话绑定的设备。"},
+                    "device_id": {"type": "string", "description": "可选。目标执行端ID（device_id）。不填则使用当前会话绑定的设备。"},
                     "path": {"type": "string", "description": "文件路径（相对工作区根目录或绝对路径）"},
                     "file_path": {"type": "string", "description": "与 path 同义，二选一即可"},
                     "max_bytes": {"type": "integer", "description": "可选。最多读取字节数，默认200000"},
@@ -5719,7 +5719,7 @@ LOCAL_EXECUTOR_TOOLS = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "executor_id": {"type": "string", "description": "可选。目标执行端ID（device_id）。不填则使用当前会话绑定的设备。"},
+                    "device_id": {"type": "string", "description": "可选。目标执行端ID（device_id）。不填则使用当前会话绑定的设备。"},
                     "path": {"type": "string", "description": "文件路径（相对工作区根目录或绝对路径）"},
                     "file_path": {"type": "string", "description": "与 path 同义，二选一即可"},
                     "content": {"type": "string", "description": "要写入的完整文件内容（整文件覆盖）"}
@@ -5736,7 +5736,7 @@ LOCAL_EXECUTOR_TOOLS = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "executor_id": {"type": "string", "description": "可选。目标执行端ID（device_id）。不填则使用当前会话绑定的设备。"},
+                    "device_id": {"type": "string", "description": "可选。目标执行端ID（device_id）。不填则使用当前会话绑定的设备。"},
                     "path": {"type": "string", "description": "文件路径（相对工作区根目录或绝对路径）"},
                     "file_path": {"type": "string", "description": "与 path 同义，二选一即可"},
                     "old_string": {"type": "string", "description": "要替换的精确原文（必须与文件内连续片段完全一致）"},
@@ -5752,11 +5752,11 @@ LOCAL_EXECUTOR_TOOLS = [
         "type": "function",
         "function": {
             "name": "local_detect_run_summary",
-            "description": "根据项目目录探测推荐的运行/构建命令摘要（例如 npm scripts、python 入口等）。可选传 executor_id 指定在哪台设备执行。",
+            "description": "根据项目目录探测推荐的运行/构建命令摘要（例如 npm scripts、python 入口等）。可选传 device_id 指定在哪台设备执行。",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "executor_id": {"type": "string", "description": "可选。目标执行端ID（device_id）。不填则使用当前会话绑定的设备。"},
+                    "device_id": {"type": "string", "description": "可选。目标执行端ID（device_id）。不填则使用当前会话绑定的设备。"},
                     "path": {"type": "string", "description": "可选。项目路径（相对工作区根目录或绝对路径）"},
                 },
                 "required": [],
@@ -5771,7 +5771,7 @@ LOCAL_EXECUTOR_TOOLS = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "executor_id": {"type": "string", "description": "可选。目标执行端 device_id；多机时传或已 select 默认端。"},
+                    "device_id": {"type": "string", "description": "可选。目标执行端 device_id；多机时传或已 select 默认端。"},
                     "path": {"type": "string", "description": "要上传的本地文件路径（相对 workspace_root 或绝对路径）"},
                     "file_path": {"type": "string", "description": "与 path 同义，二选一"},
                     "folder": {
@@ -5795,7 +5795,7 @@ LOCAL_EXECUTOR_TOOLS = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "executor_id": {"type": "string", "description": "可选。目标执行端 device_id；多机时传或已 select 默认端。"},
+                    "device_id": {"type": "string", "description": "可选。目标执行端 device_id；多机时传或已 select 默认端。"},
                     "url": {"type": "string", "description": "以 https 开头的腾讯云 COS 公网直链（主机名须为 *.myqcloud.com）"},
                     "directory": {
                         "type": "string",
@@ -5826,7 +5826,7 @@ LOCAL_EXECUTOR_TOOLS = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "executor_id": {"type": "string", "description": "可选。目标执行端ID（device_id）。不填则使用当前会话绑定的设备。"},
+                    "device_id": {"type": "string", "description": "可选。目标执行端ID（device_id）。不填则使用当前会话绑定的设备。"},
                     "prompt": {"type": "string", "description": "发给 Cursor Agent 的任务描述或追问内容。"},
                     "cwd": {"type": "string", "description": "可选。工作目录，必须为相对 workspace_root 的相对路径（如 FlowSeries/Flops）。"},
                     "resume_session_id": {"type": "string", "description": "可选。上一轮 local_cursor_agent 返回的 session_id。传入则在该 Cursor 会话中继续对话；不传则新开一轮会话。用户说「继续」「接着改」「在刚才那个对话里」时应传此参数。"},
@@ -5846,7 +5846,7 @@ LOCAL_EXECUTOR_TOOLS = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "executor_id": {"type": "string", "description": "可选。目标执行端ID。不填则使用当前会话绑定的设备。"},
+                    "device_id": {"type": "string", "description": "可选。目标执行端ID。不填则使用当前会话绑定的设备。"},
                     "cwd": {"type": "string", "description": "可选。工作目录（相对 workspace_root），如 FlowSeries/Flops。不填则列出工作区根目录下的会话。"},
                     "limit": {"type": "integer", "description": "可选。最多返回条数，默认 20，最大 100。"}
                 },
@@ -5858,11 +5858,11 @@ LOCAL_EXECUTOR_TOOLS = [
         "type": "function",
         "function": {
             "name": "install_skill_on_executor",
-            "description": "在指定执行端安装技能（Skill），解压到 workspace 下 .flops/skills/（兼容 skills/）。**二选一**：(A) **ClawHub**：registry=clawhub + skill_slug；(B) **公开 GitHub**：github_url（https://github.com/owner/repo 或 …/tree/ref）。两种路径均为：服务端拉 zip → 上传 COS、Redis 缓存 URL → 执行端从 COS HTTPS 下载并解压；需 Redis 与 COS（与 file_to_url 同凭证）。GitHub 源 zip 在执行端仍剥单层根目录并校验 SKILL.md。与 GitHub 互斥时不要传 registry/skill_slug；目录名默认取仓库名，可显式 skill_slug 自定义。须先 open_tool_packages(/tools/skills)；多机在线时传 executor_id 或先 select_default_executor_for_current_session。",
+            "description": "在指定执行端安装技能（Skill），解压到 workspace 下 .flops/skills/（兼容 skills/）。**二选一**：(A) **ClawHub**：registry=clawhub + skill_slug；(B) **公开 GitHub**：github_url（https://github.com/owner/repo 或 …/tree/ref）。两种路径均为：服务端拉 zip → 上传 COS、Redis 缓存 URL → 执行端从 COS HTTPS 下载并解压；需 Redis 与 COS（与 file_to_url 同凭证）。GitHub 源 zip 在执行端仍剥单层根目录并校验 SKILL.md。与 GitHub 互斥时不要传 registry/skill_slug；目录名默认取仓库名，可显式 skill_slug 自定义。须先 open_tool_packages(/tools/skills)；多机在线时传 device_id 或先 select_default_executor_for_current_session。",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "executor_id": {"type": "string", "description": "可选。目标执行端 device_id；多台在线且会话未绑定时必填。"},
+                    "device_id": {"type": "string", "description": "可选。目标执行端 device_id；多台在线且会话未绑定时必填。"},
                     "registry": {"type": "string", "description": "ClawHub 时必填：clawhub。使用 github_url 时不要填。", "enum": ["clawhub"]},
                     "skill_slug": {"type": "string", "description": "ClawHub 时必填（或 slug 等同名字段）。GitHub 时可选：自定义安装目录名；不填则用仓库名。"},
                     "version": {"type": "string", "description": "可选。ClawHub 语义化版本；不填则 latest。"},
@@ -5880,11 +5880,11 @@ LOCAL_EXECUTOR_TOOLS = [
         "type": "function",
         "function": {
             "name": "invoke_skill_on_executor",
-            "description": "在执行端**初步注入**已安装技能：读 SKILL.md、合 overlay、注入可见性+正文（isMeta）。同轮**可能**在 **invoke 之后** 静默插入打开 `/tools/on_executor/basic` 便于 local_*。成功**只**=初稿入会话；对辅文重要的技能，**宜**在后续轮次用技能根 `local_list_files` 再 `local_read_file` 若干关键文件，再自然收束，**不**求读完全部文件。须已 open /tools/skills、executor.skills.invoke；多机时带 executor_id 或先 select 默认端。",
+            "description": "在执行端**初步注入**已安装技能：读 SKILL.md、合 overlay、注入可见性+正文（isMeta）。同轮**可能**在 **invoke 之后** 静默插入打开 `/tools/on_executor/basic` 便于 local_*。成功**只**=初稿入会话；对辅文重要的技能，**宜**在后续轮次用技能根 `local_list_files` 再 `local_read_file` 若干关键文件，再自然收束，**不**求读完全部文件。须已 open /tools/skills、executor.skills.invoke；多机时带 device_id 或先 select 默认端。",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "executor_id": {"type": "string", "description": "可选。目标执行端 device_id；多台在线且会话未绑定时必填。"},
+                    "device_id": {"type": "string", "description": "可选。目标执行端 device_id；多台在线且会话未绑定时必填。"},
                     "skill_slug": {"type": "string", "description": "技能 slug（对应 .flops/skills/{slug}/、skills/{slug}/ 或你安装时使用的目录名）。也可用 slug、package_slug、skill_name 或 skill。"},
                     "skills_relative_path": {"type": "string", "description": "可选。相对 workspace_root 的技能目录，须在 .flops/skills/ 或 skills/ 下；不填则自动在 .flops/skills/{skill_slug} 与 skills/{skill_slug} 中查找 SKILL.md。"},
                     "args": {"type": "string", "description": "可选。传入技能的参数/用户原话片段，将出现在注入正文前的「本技能调用参数」段。"},
@@ -5897,11 +5897,11 @@ LOCAL_EXECUTOR_TOOLS = [
         "type": "function",
         "function": {
             "name": "list_workspace_skills_on_executor",
-            "description": "查询指定执行端 workspace 下已记录的技能列表（Redis 字段 workspace_skills：执行端连接/心跳上报或 install 后合并）。纯服务端读取，不要求该端当前在线；多机在线且未设置当前对话默认执行端时须传 executor_id。须先用 open_tool_packages 打开路径 /tools/skills 对应的工具包。",
+            "description": "查询指定执行端 workspace 下已记录的技能列表（Redis 字段 workspace_skills：执行端连接/心跳上报或 install 后合并）。纯服务端读取，不要求该端当前在线；多机在线且未设置当前对话默认执行端时须传 device_id。须先用 open_tool_packages 打开路径 /tools/skills 对应的工具包。",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "executor_id": {"type": "string", "description": "可选。目标执行端 device_id（或可被 _resolve 的名称片段）；多台在线且会话未绑定时必填。"},
+                    "device_id": {"type": "string", "description": "可选。目标执行端 device_id（或可被 _resolve 的名称片段）；多台在线且会话未绑定时必填。"},
                 },
                 "required": [],
             },
@@ -6008,12 +6008,12 @@ LOCAL_EXECUTOR_TOOLS = [
         "type": "function",
         "function": {
             "name": "transfer_skill_to_global",
-            "description": "把**已在本地执行端安装**的技能「转移为全局安装」：服务端向执行端读取该技能的 SKILL.md 正文 → AI mini agent 评估是否为纯提示词技能 → 若是则写入用户云端全局（不删除本地版本）；若非纯提示词则拒绝并说明原因。需执行端在线；多机时传 executor_id。须先 open /tools/skills。",
+            "description": "把**已在本地执行端安装**的技能「转移为全局安装」：服务端向执行端读取该技能的 SKILL.md 正文 → AI mini agent 评估是否为纯提示词技能 → 若是则写入用户云端全局（不删除本地版本）；若非纯提示词则拒绝并说明原因。需执行端在线；多机时传 device_id。须先 open /tools/skills。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "skill_slug": {"type": "string", "description": "已在本地安装的技能 slug。"},
-                    "executor_id": {"type": "string", "description": "可选。目标执行端 device_id；多台在线且会话未绑定时必填。"},
+                    "device_id": {"type": "string", "description": "可选。目标执行端 device_id；多台在线且会话未绑定时必填。"},
                     "skills_relative_path": {"type": "string", "description": "可选。相对 workspace_root 的技能目录；不填则自动在 .flops/skills/{slug} 与 skills/{slug} 中查找。"},
                 },
                 "required": ["skill_slug"],
@@ -6028,7 +6028,7 @@ LOCAL_EXECUTOR_TOOLS = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "executor_id": {"type": "string", "description": "可选。目标执行端ID。"},
+                    "device_id": {"type": "string", "description": "可选。目标执行端ID。"},
                     "message": {"type": "string", "description": "要逐字输出的内容", "default": ""},
                     "delay_per_char": {"type": "number", "description": "每字间隔秒数", "default": 0.05},
                 },
@@ -6043,7 +6043,7 @@ LOCAL_EXECUTOR_TOOLS = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "executor_id": {"type": "string", "description": "可选。目标执行端ID。"},
+                    "device_id": {"type": "string", "description": "可选。目标执行端ID。"},
                     "total": {"type": "integer", "description": "总步数", "default": 10},
                     "delay": {"type": "number", "description": "每步间隔秒数", "default": 0.3},
                 },
@@ -6069,7 +6069,7 @@ LOCAL_EXECUTOR_TOOLS = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "executor_id": {"type": "string", "description": "可选。目标执行端 device_id；多机时传或已 select 默认端。"},
+                    "device_id": {"type": "string", "description": "可选。目标执行端 device_id；多机时传或已 select 默认端。"},
                     "ref": {
                         "type": "string",
                         "description": "上述 5 种形态之一。例：`公司资料/foo.pdf`、`drive://steven/公司/x.pdf`、`drive://~/公司/x.pdf`、`id=6f9d8a3e-1c2b-4f5a-9abc-1234567890ab`、`https://drive.xenotech.studio/steven/公司/x.pdf`、`https://flowdrive-12345.cos.ap-shanghai.myqcloud.com/raw/x.bin?sign=...`。",
@@ -6187,7 +6187,7 @@ def _project_local_exec_command_tool_for_caps(
     fn2["description"] = (
         "在本地执行端上执行命令行命令。适合 git clone、安装依赖、运行构建/测试命令。"
         "返回 exit_code/stdout/stderr。调用时请先输出 description（目的描述），再输出 command 等其余字段。"
-        "可选传 executor_id 指定在哪台设备执行。"
+        "可选传 device_id 指定在哪台设备执行。"
         "可选 venv：传入 Python venv 目录路径，系统会自动在该虚拟环境内执行命令，无需在 command 里写 `source activate`。"
         "（注：当前执行端未检测到 conda，因此不暴露 conda_env / conda_prefix 参数；如需 conda 隔离请先在该设备上安装 conda 并重启执行端。）"
     )
@@ -6315,18 +6315,18 @@ def _executor_display_name(user_id: str, device_id: str) -> str:
 def _augment_local_result_with_executor(
     result: Any, function_name: str, user_id: str, active_device_id: str
 ) -> None:
-    """仅 local_* 工具：把 executor_id / executor_name 注入返回 dict（前端卡片图标用，不覆盖已有字段）。"""
+    """仅 local_* 工具：把 device_id / device_name 注入返回 dict（前端卡片图标用，不覆盖已有字段）。"""
     if not isinstance(result, dict):
         return
     if not isinstance(function_name, str) or not function_name.startswith("local_"):
         return
     if not active_device_id:
         return
-    result.setdefault("executor_id", active_device_id)
-    if "executor_name" not in result:
+    result.setdefault("device_id", active_device_id)
+    if "device_name" not in result:
         nm = _executor_display_name(user_id, active_device_id)
         if nm:
-            result["executor_name"] = nm
+            result["device_name"] = nm
 
 
 def _list_registered_local_executors(user_id: str) -> List[Dict[str, Any]]:
@@ -6371,7 +6371,7 @@ def _normalize_executor_token(value: Any) -> str:
 
 def _resolve_executor_id(user_id: str, requested: str) -> Dict[str, Any]:
     """
-    将 executor_id 做鲁棒匹配：
+    将 device_id 做鲁棒匹配：
     1) device_id 精确
     2) device_id 规范化后精确
     3) device_name 大小写精确
@@ -6661,19 +6661,26 @@ def _bound_executor_id_from_conversation(conversation: Dict[str, Any]) -> str:
     """
     if not isinstance(conversation, dict):
         return ""
-    for k in ("session_default_executor_id", "active_executor_id", "active_device_id", "bound_device_id"):
+    # fallback 顺序：新 key 优先；旧 key (session_default_executor_id / active_executor_id / active_device_id / bound_device_id) 兼容旧 Redis 数据
+    for k in (
+        "session_default_device_id",
+        "session_default_executor_id",
+        "active_device_id",
+        "active_executor_id",
+        "bound_device_id",
+    ):
         v = str(conversation.get(k) or "").strip()
         if v:
             return v
     return ""
 
 
-def _session_default_executor_id_for_prompt(conversation: Dict[str, Any], online_executors: List[Dict[str, Any]]) -> str:
-    """仅用于简报展示：显式默认执行端且仍在线时返回。优先 session_default_executor_id，缺省回退 active_executor_id（与 select_default 写入的两字段一致）。"""
+def _session_default_device_id_for_prompt(conversation: Dict[str, Any], online_executors: List[Dict[str, Any]]) -> str:
+    """仅用于简报展示：显式默认执行端且仍在线时返回。优先新 key session_default_device_id；旧用户数据回退 session_default_executor_id / active_executor_id。"""
     if not isinstance(conversation, dict):
         return ""
     online_ids = set(_online_executor_device_ids(online_executors))
-    for k in ("session_default_executor_id", "active_executor_id"):
+    for k in ("session_default_device_id", "session_default_executor_id", "active_executor_id"):
         sid = str(conversation.get(k) or "").strip()
         if sid and sid in online_ids:
             return sid
@@ -6708,7 +6715,7 @@ def _list_workspace_skills_payload(
     if not redis_client_user:
         return {"success": False, "error": "Redis unavailable"}
     args = arguments if isinstance(arguments, dict) else {}
-    requested_executor_id = str(args.get("executor_id") or "").strip()
+    requested_executor_id = str(args.get("device_id") or "").strip()
     online_executors = _list_online_local_executors(user_id)
     online_ids = _online_executor_device_ids(online_executors)
     reg_all = _list_registered_local_executors(user_id)
@@ -6720,8 +6727,8 @@ def _list_workspace_skills_payload(
     ):
         return {
             "success": False,
-            "error": "Multiple local executors are online. Specify executor_id, or call select_default_executor_for_current_session first.",
-            "requires_executor_id": True,
+            "error": "Multiple local executors are online. Specify device_id, or call select_default_executor_for_current_session first.",
+            "requires_device_id": True,
             "tool_name": "list_workspace_skills_on_executor",
             "available_executors": [
                 {
@@ -6734,7 +6741,7 @@ def _list_workspace_skills_payload(
                 }
                 for ex in online_executors
             ],
-            "hint": "Pass executor_id on this tool call, or set the session default via select_default_executor_for_current_session(executor_id=...).",
+            "hint": "Pass device_id on this tool call, or set the session default via select_default_executor_for_current_session(device_id=...).",
         }
 
     resolved: Optional[Dict[str, Any]] = None
@@ -6747,14 +6754,14 @@ def _list_workspace_skills_payload(
                     "success": False,
                     "error": f"Executor selector '{requested_executor_id}' is ambiguous.",
                     "error_code": "executor_selector_ambiguous",
-                    "requested_executor_id": requested_executor_id,
+                    "requested_device_id": requested_executor_id,
                     "candidates": resolved.get("candidates") or [],
                 }
             return {
                 "success": False,
                 "error": f"Executor '{requested_executor_id}' is not registered for this user.",
                 "error_code": "executor_not_registered",
-                "requested_executor_id": requested_executor_id,
+                "requested_device_id": requested_executor_id,
                 "available_device_ids": resolved.get("available_device_ids") or [],
                 "available_device_names": resolved.get("available_device_names") or [],
             }
@@ -6775,7 +6782,7 @@ def _list_workspace_skills_payload(
     if not active_device_id:
         return {
             "success": False,
-            "error": "No target executor: pass executor_id, set session default with select_default_executor_for_current_session, or register exactly one device.",
+            "error": "No target executor: pass device_id, set session default with select_default_executor_for_current_session, or register exactly one device.",
         }
 
     executor_key = f"local_executor:{user_id}:{active_device_id}"
@@ -6864,7 +6871,7 @@ def _save_executor_memory(user_id: str, memory: Dict[str, Any]) -> None:
 def _record_executor_memory_success(
     *,
     user_id: str,
-    executor_id: str,
+    device_id: str,
     tool_name: str,
     required_capabilities: List[str],
 ) -> None:
@@ -6872,9 +6879,9 @@ def _record_executor_memory_success(
     在本地工具成功执行后，写入“偏好记忆”。
     这里用非常轻量的计数模型：某能力/工具在哪台设备成功次数越多，偏好越强。
     """
-    executor_id = (executor_id or "").strip()
+    device_id = (device_id or "").strip()
     tool_name = (tool_name or "").strip()
-    if not executor_id or not tool_name:
+    if not device_id or not tool_name:
         return
     mem = _load_executor_memory(user_id)
     by_cap = mem.get("by_capability")
@@ -6892,10 +6899,10 @@ def _record_executor_memory_success(
     if not isinstance(tool_map, dict):
         tool_map = {}
         by_tool[tool_name] = tool_map
-    tool_stats = tool_map.get(executor_id) if isinstance(tool_map.get(executor_id), dict) else {}
+    tool_stats = tool_map.get(device_id) if isinstance(tool_map.get(device_id), dict) else {}
     tool_stats["count"] = int(tool_stats.get("count") or 0) + 1
     tool_stats["last_used_at"] = now
-    tool_map[executor_id] = tool_stats
+    tool_map[device_id] = tool_stats
 
     # 按能力统计
     if isinstance(required_capabilities, list):
@@ -6907,10 +6914,10 @@ def _record_executor_memory_success(
             if not isinstance(cap_map, dict):
                 cap_map = {}
                 by_cap[cap] = cap_map
-            cap_stats = cap_map.get(executor_id) if isinstance(cap_map.get(executor_id), dict) else {}
+            cap_stats = cap_map.get(device_id) if isinstance(cap_map.get(device_id), dict) else {}
             cap_stats["count"] = int(cap_stats.get("count") or 0) + 1
             cap_stats["last_used_at"] = now
-            cap_map[executor_id] = cap_stats
+            cap_map[device_id] = cap_stats
 
     _save_executor_memory(user_id, mem)
 
@@ -7360,7 +7367,7 @@ def _build_admin_vision_test_full_agent_like_messages_and_tools(
         skill_overlay_packages=skill_overlay,
         user_id=uid,
     )
-    session_default_executor_id = _session_default_executor_id_for_prompt(synthetic_conv, online_executors)
+    session_default_device_id = _session_default_device_id_for_prompt(synthetic_conv, online_executors)
     package_catalog = get_available_domains()
     opened_package_prompts = get_opened_package_prompts(effective_opened)
 
@@ -7391,20 +7398,10 @@ def _build_admin_vision_test_full_agent_like_messages_and_tools(
             }
             for ex in online_executors
         ],
-        session_default_executor_id=session_default_executor_id or None,
+        session_default_device_id=session_default_device_id or None,
         executor_memory=_load_executor_memory(uid),
-        executor_selection_policy={
-            "require_executor_id_when_multiple_online": True,
-            "notes": "If more than one executor is online and the session default is not set, local_* / install_skill_on_executor / invoke_skill_on_executor must include executor_id or call select_default_executor_for_current_session.",
-        },
-        glossary={
-            "executor": "本地执行端/执行器（桌面端或 headless runtime 注册到服务器的设备）",
-            "executer": "同 executor（用户可能拼写为 executer）",
-            "device_id": "执行端ID（也可称 executor_id）",
-            "executor_id": "同 device_id；用于 local_* / install_skill_on_executor / invoke_skill_on_executor 定向到某台执行端",
-            "session_default_executor_id": "当前对话的默认执行端（仅当已调用 select_default_executor_for_current_session 设置且该端仍在线时有值）。未设置时简报为未选择；多机在线且未设置时须在工具参数中传 executor_id。",
-            "executor.cursor.agent": "执行端已安装 Cursor CLI（cursor 在 PATH），可通过 local_cursor_agent 工具在该端运行 Cursor Agent 完成代码级任务。本系统「支持 Cursor」即指有在线执行端具备此能力。",
-        },
+        executor_selection_policy=_LLM_EXECUTOR_SELECTION_POLICY,
+        glossary=_LLM_RUNTIME_GLOSSARY,
         skill_catalog=[],
         skill_tool_package_overlay=skill_overlay,
         active_skill_meta={},
@@ -8507,6 +8504,25 @@ _executor_pending_tasks: Dict[str, asyncio.Queue] = {}
 # request_id -> asyncio.Future（等待 set_device_name_ack）
 _executor_set_name_pending: Dict[str, "asyncio.Future"] = {}
 _executor_ws_lock = asyncio.Lock()
+
+
+# 写给 LLM 看的执行端术语表 + 选择策略：放 module 级避免三处 build_runtime_context_dict 调用点重复定义而漂移。
+# 字段命名规范（统一为 device_*）：
+#   - device_id：执行端的稳定唯一 ID；用户改 device_name 后它仍不变；工具参数、跨轮记忆、内部引用一律用它
+#   - device_name：用户可在 Web 设置 → 可用设备页面随时改的人类可读备注；不稳定，仅在面向用户的措辞里用
+_LLM_RUNTIME_GLOSSARY: Dict[str, str] = {
+    "executor": "本地执行端/执行器（桌面端或 headless runtime 注册到服务器的设备）",
+    "executer": "同 executor（用户可能拼写为 executer）",
+    "device_id": "执行端的稳定唯一 ID。用户改设备名（device_name）后它仍然不变；工具参数、跨轮记忆、内部引用一律用它。",
+    "device_name": "执行端的人类可读备注，用户可在 Web 设置 → 可用设备页面随时改，不稳定；仅在面向用户的措辞里用更友好，跨轮引用与工具参数请始终用 device_id。",
+    "session_default_device_id": "当前对话的默认执行端 device_id（仅当已调用 select_default_executor_for_current_session 设置且该端仍在线时有值）。未设置时简报为未选择；多机在线且未设置时须在工具参数中传 device_id。",
+    "executor.cursor.agent": "执行端已安装 Cursor CLI（cursor 在 PATH），可通过 local_cursor_agent 工具在该端运行 Cursor Agent 完成代码级任务。本系统「支持 Cursor」即指有在线执行端具备此能力。",
+}
+
+_LLM_EXECUTOR_SELECTION_POLICY: Dict[str, Any] = {
+    "require_device_id_when_multiple_online": True,
+    "notes": "If more than one executor is online and the session default is not set, local_* / install_skill_on_executor / invoke_skill_on_executor must include device_id or call select_default_executor_for_current_session.",
+}
 # (user_id, conversation_id) -> [(task_id, device_id), ...] 当前正通过 WS 等待的执行端任务，供 /cancel 下发 cancel_tool
 _executor_inflight_lock = asyncio.Lock()
 _executor_inflight_by_conversation: Dict[Tuple[str, str], List[Tuple[str, str]]] = {}
@@ -9491,7 +9507,7 @@ def _conversation_skill_catalog_upsert_after_install(
     user_id: str,
     conversation_id: str,
     *,
-    executor_id: str,
+    device_id: str,
     skill_slug: str,
     extract_to_relative: str,
 ) -> None:
@@ -9510,19 +9526,19 @@ def _conversation_skill_catalog_upsert_after_install(
     cat = conv.get("skill_catalog")
     if not isinstance(cat, list):
         cat = []
-    ex_id = str(executor_id or "").strip()
+    ex_id = str(device_id or "").strip()
     merged: List[Dict[str, Any]] = []
     for e in cat:
         if not isinstance(e, dict):
             continue
-        if str(e.get("skill_slug") or "") == skill_slug and str(e.get("executor_id") or "") == ex_id:
+        if str(e.get("skill_slug") or "") == skill_slug and str(e.get("device_id") or "") == ex_id:
             continue
         merged.append(e)
     merged.append(
         {
             "skill_slug": skill_slug,
             "skill_md_relative": md_rel,
-            "executor_id": ex_id,
+            "device_id": ex_id,
         }
     )
     conv["skill_catalog"] = merged
@@ -9667,7 +9683,7 @@ def _handle_invoke_skill(
                     conv["active_skill_user_injection"] = f"【技能：{slug}】{source_label}\n\n{inj}"
                     conv["active_skill_meta"] = {
                         "skill_slug": slug,
-                        "executor_id": "",
+                        "device_id": "",
                         "skill_md_relative": "",
                         "is_global": True,
                         "is_native": skill_source == "native",
@@ -9745,7 +9761,7 @@ def _conversation_apply_invoke_skill(
     user_id: str,
     conversation_id: str,
     *,
-    executor_id: str,
+    device_id: str,
     skill_slug: str,
     skill_md_relative: str,
     open_tool_packages: List[str],
@@ -9771,7 +9787,7 @@ def _conversation_apply_invoke_skill(
     conv["active_skill_user_injection"] = f"【技能：{skill_slug}】\n\n{inj}"
     conv["active_skill_meta"] = {
         "skill_slug": skill_slug,
-        "executor_id": str(executor_id or "").strip(),
+        "device_id": str(device_id or "").strip(),
         "skill_md_relative": str(skill_md_relative or "").strip(),
     }
     save_merged_conversation(redis_client_user, key, conv)
@@ -10728,7 +10744,7 @@ async def api_skill_registry_install_to_executor(
 ):
     """
     将技能安装到指定在线执行端（与对话内 install_skill_on_executor / 工具测试页同源）。
-    body: executor_id 必填。ClawHub：registry, skill_slug, version?, …。GitHub：github_url（或 source_github_url）, github_ref?, skill_slug?, skills_relative_path?, overwrite?
+    body: device_id 必填。ClawHub：registry, skill_slug, version?, …。GitHub：github_url（或 source_github_url）, github_ref?, skill_slug?, skills_relative_path?, overwrite?
     """
     if not redis_client_user:
         raise HTTPException(status_code=503, detail="Redis not ready")
@@ -10738,20 +10754,20 @@ async def api_skill_registry_install_to_executor(
         body = {}
     if not isinstance(body, dict):
         raise HTTPException(status_code=400, detail="JSON object body required")
-    executor_id = str(body.get("executor_id") or "").strip()
-    if not executor_id:
-        raise HTTPException(status_code=400, detail="executor_id is required")
-    resolved = _resolve_executor_id(user_id, executor_id)
+    device_id = str(body.get("device_id") or "").strip()
+    if not device_id:
+        raise HTTPException(status_code=400, detail="device_id is required")
+    resolved = _resolve_executor_id(user_id, device_id)
     if not resolved.get("ok"):
         if resolved.get("reason") == "ambiguous":
             raise HTTPException(
                 status_code=400,
-                detail=f"Executor selector '{executor_id}' is ambiguous. Candidates: {resolved.get('candidates') or []}",
+                detail=f"Executor selector '{device_id}' is ambiguous. Candidates: {resolved.get('candidates') or []}",
             )
         raise HTTPException(
             status_code=400,
             detail=(
-                f"Executor '{executor_id}' is not registered. "
+                f"Executor '{device_id}' is not registered. "
                 f"Available ids: {resolved.get('available_device_ids') or []}"
             ),
         )
@@ -10853,7 +10869,7 @@ async def api_skill_registry_uninstall_from_executor(
 ):
     """
     从指定在线执行端工作区卸载技能：删除 .flops/skills/<slug> 或 skills/<slug>（以 SKILL.md 所在目录为准）。
-    body: executor_id, skill_slug 必填；skill_md_relative 建议填写（与「已安装」列表一致），以便多路径时精确定位。
+    body: device_id, skill_slug 必填；skill_md_relative 建议填写（与「已安装」列表一致），以便多路径时精确定位。
     """
     if not redis_client_user:
         raise HTTPException(status_code=503, detail="Redis not ready")
@@ -10863,24 +10879,24 @@ async def api_skill_registry_uninstall_from_executor(
         body = {}
     if not isinstance(body, dict):
         raise HTTPException(status_code=400, detail="JSON object body required")
-    executor_id = str(body.get("executor_id") or "").strip()
+    device_id = str(body.get("device_id") or "").strip()
     skill_slug = str(body.get("skill_slug") or body.get("slug") or "").strip()
     skill_md_relative = str(body.get("skill_md_relative") or "").strip()
-    if not executor_id:
-        raise HTTPException(status_code=400, detail="executor_id is required")
+    if not device_id:
+        raise HTTPException(status_code=400, detail="device_id is required")
     if not skill_slug and not skill_md_relative:
         raise HTTPException(status_code=400, detail="skill_slug or skill_md_relative is required")
-    resolved = _resolve_executor_id(user_id, executor_id)
+    resolved = _resolve_executor_id(user_id, device_id)
     if not resolved.get("ok"):
         if resolved.get("reason") == "ambiguous":
             raise HTTPException(
                 status_code=400,
-                detail=f"Executor selector '{executor_id}' is ambiguous. Candidates: {resolved.get('candidates') or []}",
+                detail=f"Executor selector '{device_id}' is ambiguous. Candidates: {resolved.get('candidates') or []}",
             )
         raise HTTPException(
             status_code=400,
             detail=(
-                f"Executor '{executor_id}' is not registered. "
+                f"Executor '{device_id}' is not registered. "
                 f"Available ids: {resolved.get('available_device_ids') or []}"
             ),
         )
@@ -10982,7 +10998,7 @@ async def api_skill_registry_transfer_to_global(
 ):
     """
     把本地执行端已安装的技能「转移为全局安装」。
-    body: {executor_id（可选，多机时必填）, skill_slug（必填）, skills_relative_path（可选）}
+    body: {device_id（可选，多机时必填）, skill_slug（必填）, skills_relative_path（可选）}
     服务端：向执行端读取 SKILL.md → AI 评估纯提示词 → 若是则写入用户全局 Redis。
     """
     if not redis_client_user:
@@ -11008,7 +11024,7 @@ async def api_skill_registry_transfer_to_global(
         )
 
     # 解析 executor
-    requested_executor_id = str(body.get("executor_id") or "").strip()
+    requested_executor_id = str(body.get("device_id") or "").strip()
     online_executors = _list_online_local_executors(user_id)
     online_ids = _online_executor_device_ids(online_executors)
 
@@ -11024,7 +11040,7 @@ async def api_skill_registry_transfer_to_global(
             raise HTTPException(status_code=400, detail="No online executor available for this user")
         raise HTTPException(
             status_code=400,
-            detail="Multiple executors online. Specify executor_id.",
+            detail="Multiple executors online. Specify device_id.",
             headers={"X-Available-Executor-Ids": ",".join(online_ids[:10])},
         )
 
@@ -11104,7 +11120,7 @@ async def api_skill_registry_transfer_to_global(
         purity_reasoning=str(purity.get("reasoning") or ""),
         purity_confidence=str(purity.get("confidence") or "high"),
         detected_local_dependencies=purity.get("detected_local_dependencies", []),
-        source={"source": "transfer", "executor_id": active_device_id},
+        source={"source": "transfer", "device_id": active_device_id},
         description="",
     )
     if not write_result.get("success"):
@@ -11678,7 +11694,7 @@ def _estimate_chat_primary_system_prompt_chars(
             skill_overlay = []
         effective_opened = _merge_opened_and_skill_overlay(opened_packages, skill_overlay)
         online_executors = _list_online_local_executors(user_id)
-        session_default_executor_id = _session_default_executor_id_for_prompt(conversation, online_executors)
+        session_default_device_id = _session_default_device_id_for_prompt(conversation, online_executors)
         package_catalog = get_available_domains()
         opened_package_prompts = get_opened_package_prompts(effective_opened)
         skill_cat = conversation.get("skill_catalog") if isinstance(conversation.get("skill_catalog"), list) else []
@@ -11706,20 +11722,10 @@ def _estimate_chat_primary_system_prompt_chars(
                 }
                 for ex in online_executors
             ],
-            session_default_executor_id=session_default_executor_id or None,
+            session_default_device_id=session_default_device_id or None,
             executor_memory=_load_executor_memory(user_id),
-            executor_selection_policy={
-                "require_executor_id_when_multiple_online": True,
-                "notes": "If more than one executor is online and the session default is not set, local_* / install_skill_on_executor / invoke_skill_on_executor must include executor_id or call select_default_executor_for_current_session.",
-            },
-            glossary={
-                "executor": "本地执行端/执行器（桌面端或 headless runtime 注册到服务器的设备）",
-                "executer": "同 executor（用户可能拼写为 executer）",
-                "device_id": "执行端ID（也可称 executor_id）",
-                "executor_id": "同 device_id；用于 local_* / install_skill_on_executor / invoke_skill_on_executor 定向到某台执行端",
-                "session_default_executor_id": "当前对话的默认执行端（仅当已调用 select_default_executor_for_current_session 设置且该端仍在线时有值）。未设置时简报为未选择；多机在线且未设置时须在工具参数中传 executor_id。",
-                "executor.cursor.agent": "执行端已安装 Cursor CLI（cursor 在 PATH），可通过 local_cursor_agent 工具在该端运行 Cursor Agent 完成代码级任务。本系统「支持 Cursor」即指有在线执行端具备此能力。",
-            },
+            executor_selection_policy=_LLM_EXECUTOR_SELECTION_POLICY,
+            glossary=_LLM_RUNTIME_GLOSSARY,
             skill_catalog=skill_cat,
             skill_tool_package_overlay=skill_overlay,
             active_skill_meta=active_meta,
@@ -11814,6 +11820,7 @@ def _merge_conv_meta_from_redis_meta_key(conversation: dict, r: Redis, key: str)
         return
     for mk in (
         "opened_tool_packages",
+        "session_default_device_id",
         "session_default_executor_id",
         "active_executor_id",
         "active_device_id",
@@ -12834,7 +12841,7 @@ async def chat_stream(
     
                     # 可用工具 = /tools 导航 + 已打开包内工具（含执行端包；执行端包仅在有在线执行端时加入且按能力过滤）
                     online_executors = _list_online_local_executors(user_id)
-                    session_default_executor_id = _session_default_executor_id_for_prompt(conversation, online_executors)
+                    session_default_device_id = _session_default_device_id_for_prompt(conversation, online_executors)
                     available_tools = build_available_tools_for_chat(
                         opened_packages,
                         online_executors,
@@ -12846,7 +12853,7 @@ async def chat_stream(
                         p.startswith("/tools/on_executor") or p == "/tools/skills" for p in opened_packages
                     ):
                         logger.info(
-                            f"[{request_id}] {get_time_offset(request_start_time)} 已注入执行端/Skills 包内工具，online_executors={len(online_executors)}, session_default_executor_id={session_default_executor_id or 'none'}"
+                            f"[{request_id}] {get_time_offset(request_start_time)} 已注入执行端/Skills 包内工具，online_executors={len(online_executors)}, session_default_device_id={session_default_device_id or 'none'}"
                         )
                     
                     logger.info(
@@ -12949,20 +12956,10 @@ async def chat_stream(
                                 }
                                 for ex in online_executors
                             ],
-                            session_default_executor_id=session_default_executor_id or None,
+                            session_default_device_id=session_default_device_id or None,
                             executor_memory=_load_executor_memory(user_id),
-                            executor_selection_policy={
-                                "require_executor_id_when_multiple_online": True,
-                                "notes": "If more than one executor is online and the session default is not set, local_* / install_skill_on_executor / invoke_skill_on_executor must include executor_id or call select_default_executor_for_current_session.",
-                            },
-                            glossary={
-                                "executor": "本地执行端/执行器（桌面端或 headless runtime 注册到服务器的设备）",
-                                "executer": "同 executor（用户可能拼写为 executer）",
-                                "device_id": "执行端ID（也可称 executor_id）",
-                                "executor_id": "同 device_id；用于 local_* / install_skill_on_executor / invoke_skill_on_executor 定向到某台执行端",
-                                "session_default_executor_id": "当前对话的默认执行端（仅当已调用 select_default_executor_for_current_session 设置且该端仍在线时有值）。未设置时简报为未选择；多机在线且未设置时须在工具参数中传 executor_id。",
-                                "executor.cursor.agent": "执行端已安装 Cursor CLI（cursor 在 PATH），可通过 local_cursor_agent 工具在该端运行 Cursor Agent 完成代码级任务。本系统「支持 Cursor」即指有在线执行端具备此能力。",
-                            },
+                            executor_selection_policy=_LLM_EXECUTOR_SELECTION_POLICY,
+                            glossary=_LLM_RUNTIME_GLOSSARY,
                             skill_catalog=skill_cat,
                             skill_tool_package_overlay=skill_overlay,
                             active_skill_meta=active_meta,

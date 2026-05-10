@@ -110,7 +110,7 @@ PACKAGE_SYSTEM_PROMPTS = {
 - **invoke_skill**：激活**云端全局技能**（native 内置或用户已全局安装的纯提示词技能），把 SKILL.md 正文注入当前对话。不需要执行端。参数：skill_slug（必填）、args（可选，传给技能的参数/原话）。
 - **list_global_skills**：列出当前用户已全局安装的技能（云端虚拟 FS）以及所有 native 内置技能。纯服务端，不需执行端。
 - **install_global_skill**：从 **FlopsHub**（第一方 registry）把一个**纯提示词技能**直接安装到用户云端全局。参数：skill_slug（必填）。若该技能非纯提示词则拒绝，需改用 install_skill_on_executor 安装到本地。
-- **transfer_skill_to_global**：把**已在本地安装的技能**「转移」为用户云端全局技能。流程：服务端向执行端读取 SKILL.md 正文 → AI 评估是否纯提示词 → 若是则写入用户全局云端（不删除本地版本）。需要执行端在线；多机时传 executor_id。
+- **transfer_skill_to_global**：把**已在本地安装的技能**「转移」为用户云端全局技能。流程：服务端向执行端读取 SKILL.md 正文 → AI 评估是否纯提示词 → 若是则写入用户全局云端（不删除本地版本）。需要执行端在线；多机时传 device_id。
 
 ### 本地执行端技能（需要执行端在线）
 - **install_skill_on_executor**：安装技能到执行端 **.flops/skills/**（兼容 skills/）。来源：**ClawHub**（registry=clawhub）、**FlopsHub**（registry=flopshub）、**公开 GitHub**（github_url）。服务端拉 zip → COS 缓存 → 执行端下载解压。须具备 executor.skills.install。
@@ -141,10 +141,10 @@ PACKAGE_SYSTEM_PROMPTS = {
 **何时用（优先对照）**
 - 用户说要把**本机/这台 Mac/办公电脑/执行端**上的**某个文件**「发到对话里」「当附件给你」「变链接给对方」「和点加号发文件一样」「喂给需要 URL 的导入」等 → 先能定位文件路径，再调 **local_file_to_attachment_url** 得到可公网访问的地址（与聊天附件同源）；**不要**在尚未用本包工具前，答复称「我没法从执行端把文件发成附件/分享链接」。
 - 用户要把**已给出的云存储直链或聊天里附件的 URL** 存到**本机**某文件夹（如桌面、项目目录）→ 调 **local_url_to_workspace_file**；仅允许常见腾讯云公网直链，其它来源不在本工具范围内。
-- 多机时先 **select_default_executor_for_current_session** 或带 **executor_id**，确保操作落在用户指的那台设备上。
+- 多机时先 **select_default_executor_for_current_session** 或带 **device_id**，确保操作落在用户指的那台设备上。
 
 - 若本轮刚 **invoke** 了技能、且主文/可见性里出现 **references/、scripts/** 等，**别急着用自然语收尾**；**优先**用 **local_list_files** 扫技能根（见可见性/简报里的相对路径），再 **local_read_file** 1～多份；不必读全库。
-- local_list_files、local_powershell_help、local_read_file、local_write_file、local_edit_file、local_delete、local_exec_command、local_file_to_attachment_url（本地文件→COS 可分享 URL，与聊天附件同源）、local_url_to_workspace_file（*.myqcloud.com 直链→落本地目录）、local_detect_run_summary、local_typer_test、local_progress_test 均在当前对话默认或参数指定的执行端上执行；多机在线且未设置会话默认时须在调用中传 executor_id（或先 select_default_executor_for_current_session）。
+- local_list_files、local_powershell_help、local_read_file、local_write_file、local_edit_file、local_delete、local_exec_command、local_file_to_attachment_url（本地文件→COS 可分享 URL，与聊天附件同源）、local_url_to_workspace_file（*.myqcloud.com 直链→落本地目录）、local_detect_run_summary、local_typer_test、local_progress_test 均在当前对话默认或参数指定的执行端上执行；多机在线且未设置会话默认时须在调用中传 device_id（或先 select_default_executor_for_current_session）。
 - 路径参数为相对 workspace_root 或绝对路径；文件类工具支持 path 或 file_path（二选一）。local_read_file 支持 offset/limit 分页续读；local_edit_file 为精确替换（old_string→new_string，可空表示删除）。不确定项目在何路径时可先用 local_list_files 在 workspace_root 下列一层再传。
 - **Windows 与 local_exec_command（必读）**：执行端把 command **整段写入 PowerShell 脚本**后用 `pwsh`/`powershell -File` 执行，**不是**先启动 `cmd.exe`。因此必须使用 **PowerShell 语法**；**禁止**使用 `cmd /c`、`cmd /k`（云端或执行端会拒绝并返回原因）。**不要**用命令行删文件或删目录（如 `Remove-Item`、`del`、`rmdir`、`rm` 等）——易误伤且会命中**云端**敏感初筛并触发安全检察；**删除文件/目录请用 local_delete**（会先统计体积与文件数等，再走云端小检察员）。需要**系统化温习 PowerShell 写法与 Flops 策略**时，优先调用 **`local_powershell_help`**（返回 JSON，含 `powershell_syntax_guide` 与整段 `prompt_block`），再写 `local_exec_command`。
 - **常用 PowerShell（非删除）**：`Set-Location`（或 `cd`）、`Get-ChildItem`（或 `dir`/`ls`）、`Copy-Item`、`Move-Item`、`New-Item`、`Test-Path`、`Get-Content`（读小文本）、`Join-Path` 等；路径含特殊字符时优先 **`-LiteralPath`** 与**单引号**字符串。更全的说明见 **`local_powershell_help`** 的返回内容。
