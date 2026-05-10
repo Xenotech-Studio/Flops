@@ -19,7 +19,7 @@
 - 连接 Redis 后会在解析前调用 ensure_user_has_at_least_one_agentf_soul：用户没有任何 agent 记录时，
   会 reconcile 旧 agentf: 键或写入 default agent（JSON + user_agents SET，与线上一致）。
 - **在线执行端**：只要连接了用户 Redis，会把 `server.redis_client_user` 指向同一连接，并调用
-  `server._list_online_local_executors`、`server._load_executor_memory`、`server._session_default_executor_id_for_prompt`、
+  `server._list_online_local_executors`、`server._load_executor_memory`、`server._session_default_device_id_for_prompt`、
   `server.build_available_tools_for_chat`（含 `skill_overlay_packages`），与流式 chat 循环对齐。
 - **默认不指定 `--conversation` = 模拟一条「刚开局」的对话**：用户只有那一句示例问句；会话级字段为空（无 skill 索引、无 overlay、无已选默认执行端），
   已打开工具包仅由下方 `MOCK_OPENED_PACKAGES` 决定（默认含 `/tools/flowdoc` 与 `/tools/web_search`）。在线执行端列表仍从 Redis 读真值（与「新对话第一步」时服务器能看到哪些机器在线一致）。
@@ -76,18 +76,18 @@ from tool_system.registry import (
 )
 from user_system.user_apis import REDIS_HOST, REDIS_PORT, REDIS_USER_DB
 
-# 与 server.py 流式 chat 中 build_runtime_context_dict 传入的 glossary / policy 保持一致
+# 与 server.py 的 _LLM_RUNTIME_GLOSSARY / _LLM_EXECUTOR_SELECTION_POLICY 保持同步（dev script，避免 import server.py 触发 FastAPI 启动副作用）
 _CHAT_RUNTIME_GLOSSARY = {
     "executor": "本地执行端/执行器（桌面端或 headless runtime 注册到服务器的设备）",
     "executer": "同 executor（用户可能拼写为 executer）",
-    "device_id": "执行端ID（也可称 executor_id）",
-    "executor_id": "同 device_id；用于 local_* / install_skill_on_executor / invoke_skill_on_executor 定向到某台执行端",
-    "session_default_executor_id": "当前对话的默认执行端（仅当已调用 select_default_executor_for_current_session 设置且该端仍在线时有值）。未设置时简报为未选择；多机在线且未设置时须在工具参数中传 executor_id。",
+    "device_id": "执行端的稳定唯一 ID。用户改设备名（device_name）后它仍然不变；工具参数、跨轮记忆、内部引用一律用它。",
+    "device_name": "执行端的人类可读备注，用户可在 Web 设置 → 可用设备页面随时改，不稳定；仅在面向用户的措辞里用更友好，跨轮引用与工具参数请始终用 device_id。",
+    "session_default_device_id": "当前对话的默认执行端 device_id（仅当已调用 select_default_executor_for_current_session 设置且该端仍在线时有值）。未设置时简报为未选择；多机在线且未设置时须在工具参数中传 device_id。",
     "executor.cursor.agent": "执行端已安装 Cursor CLI（cursor 在 PATH），可通过 local_cursor_agent 工具在该端运行 Cursor Agent 完成代码级任务。本系统「支持 Cursor」即指有在线执行端具备此能力。",
 }
 _CHAT_EXECUTOR_SELECTION_POLICY = {
-    "require_executor_id_when_multiple_online": True,
-    "notes": "If more than one executor is online and the session default is not set, local_* / install_skill_on_executor / invoke_skill_on_executor must include executor_id or call select_default_executor_for_current_session.",
+    "require_device_id_when_multiple_online": True,
+    "notes": "If more than one executor is online and the session default is not set, local_* / install_skill_on_executor / invoke_skill_on_executor must include device_id or call select_default_executor_for_current_session.",
 }
 
 
@@ -130,7 +130,7 @@ def _example_runtime_dict_no_redis(opened_packages: list):
         opened_tool_packages=opened_packages,
         tool_catalog=tool_catalog,
         online_executors=online_executors,
-        session_default_executor_id="dev_demo_001",
+        session_default_device_id="dev_demo_001",
         executor_memory=None,
         executor_selection_policy=_CHAT_EXECUTOR_SELECTION_POLICY,
         glossary=_CHAT_RUNTIME_GLOSSARY,
@@ -141,7 +141,7 @@ def _runtime_dict_like_chat(
     *,
     opened_packages: List[str],
     online_executors_full: List[Dict[str, Any]],
-    session_default_executor_id: str,
+    session_default_device_id: str,
     executor_memory: Optional[Dict[str, Any]],
     skill_catalog: List[Dict[str, Any]],
     skill_tool_package_overlay: List[str],
@@ -165,7 +165,7 @@ def _runtime_dict_like_chat(
         opened_tool_packages=opened_packages,
         tool_catalog=tool_catalog,
         online_executors=slim,
-        session_default_executor_id=session_default_executor_id or None,
+        session_default_device_id=session_default_device_id or None,
         executor_memory=executor_memory,
         executor_selection_policy=_CHAT_EXECUTOR_SELECTION_POLICY,
         glossary=_CHAT_RUNTIME_GLOSSARY,
@@ -402,11 +402,11 @@ def main():
     if r and user_id:
         online_executors_full = server._list_online_local_executors(user_id)
         executor_memory = server._load_executor_memory(user_id)
-        session_default = server._session_default_executor_id_for_prompt(conv_data, online_executors_full)
+        session_default = server._session_default_device_id_for_prompt(conv_data, online_executors_full)
         runtime_dict = _runtime_dict_like_chat(
             opened_packages=opened_packages,
             online_executors_full=online_executors_full,
-            session_default_executor_id=session_default,
+            session_default_device_id=session_default,
             executor_memory=executor_memory,
             skill_catalog=list(skill_cat),
             skill_tool_package_overlay=list(skill_overlay),
@@ -505,7 +505,7 @@ def main():
         print(f"# conversation_id: {conversation_id!r}{_conv_note}")
         _raw_msgs = conv_data.get("messages") if isinstance(conv_data.get("messages"), list) else []
         print(
-            f"# Redis 会话字段摘录: session_default_executor_id(raw)={conv_data.get('session_default_executor_id')!r} "
+            f"# Redis 会话字段摘录: session_default_device_id(raw)={conv_data.get('session_default_device_id')!r} "
             f"active_executor_id(raw)={conv_data.get('active_executor_id')!r} "
             f"opened_tool_packages(raw)={conv_data.get('opened_tool_packages')!r}"
         )
@@ -520,7 +520,7 @@ def main():
             dname = ex.get("device_name")
             caps = ex.get("capabilities") if isinstance(ex.get("capabilities"), list) else []
             print(f"#   - {did!r} ({dname!r}) capabilities={caps!r}")
-    print(f"# session_default_executor_id（简报用，含 active_executor_id 回退）: {session_default or '（空）'}")
+    print(f"# session_default_device_id（简报用，含 active_executor_id 回退）: {session_default or '（空）'}")
     print(f"# 示例用户问题（追加在投影历史后，模拟下一轮 user）: {example_user_question}")
     _uid_disp = repr(user_id) if user_id else "（未设置，未连 Redis）"
     print(f"# user_id: {_uid_disp}")

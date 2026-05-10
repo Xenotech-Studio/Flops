@@ -349,7 +349,7 @@ export default function SettingsSkillsSection({ getAuthHeaders }) {
     if (!ex) { setInstallMsg({ ok: false, text: '请选择在线执行端' }); return; }
     setInstallLoading(true);
     try {
-      const body = { executor_id: ex, registry: detailRegistry, skill_slug: slug };
+      const body = { device_id: ex, registry: detailRegistry, skill_slug: slug };
       const r = await fetch(API_INSTALL, {
         method: 'POST',
         headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
@@ -408,7 +408,7 @@ export default function SettingsSkillsSection({ getAuthHeaders }) {
     setInstalledActionMsg(null);
     setUninstallingKey(k);
     try {
-      const body = { executor_id: did };
+      const body = { device_id: did };
       if (slug) body.skill_slug = slug;
       if (mdRel) body.skill_md_relative = mdRel;
       const r = await fetch(API_UNINSTALL, {
@@ -439,7 +439,7 @@ export default function SettingsSkillsSection({ getAuthHeaders }) {
     setTransferringKey(k);
     setTransferMsgs((prev) => ({ ...prev, [k]: null }));
     try {
-      const body = { executor_id: did, skill_slug: slug };
+      const body = { device_id: did, skill_slug: slug };
       if (en.skill_md_relative) body.skills_relative_path = en.skill_md_relative;
       const r = await fetch(API_TRANSFER_GLOBAL, {
         method: 'POST',
@@ -495,7 +495,7 @@ export default function SettingsSkillsSection({ getAuthHeaders }) {
     if (!ex) { setGithubInstallMsg({ ok: false, text: '请选择在线执行端' }); return; }
     setGithubInstallLoading(true);
     try {
-      const body = { executor_id: ex, github_url: gh };
+      const body = { device_id: ex, github_url: gh };
       if (githubRef.trim()) body.github_ref = githubRef.trim();
       if (githubSkillSlug.trim()) body.skill_slug = githubSkillSlug.trim();
       if (githubOverwrite) body.overwrite = true;

@@ -144,17 +144,17 @@ async def close_tool_packages_handler(package_paths, user_id: str, conversation_
 
 
 async def select_default_executor_for_current_session_handler(
-    executor_id: str,
+    device_id: str,
     user_id: str,
     conversation_id: str,
 ):
     """
     将「当前对话的默认执行端」设为指定 device_id（须为该用户已注册的执行端）。
-    之后在本对话中调用 local_* / install_skill_on_executor / invoke_skill_on_executor 时可省略 executor_id（多机在线时仍建议显式传参）。
+    之后在本对话中调用 local_* / install_skill_on_executor / invoke_skill_on_executor 时可省略 device_id（多机在线时仍建议显式传参）。
     """
-    ex_id = str(executor_id or "").strip()
+    ex_id = str(device_id or "").strip()
     if not ex_id:
-        return {"success": False, "error": "executor_id 不能为空"}
+        return {"success": False, "error": "device_id 不能为空"}
 
     key = f"conversation:{user_id}:{conversation_id}"
     if not (redis_client_user and redis_client_user.exists(key)):
@@ -185,15 +185,17 @@ async def select_default_executor_for_current_session_handler(
     if not conversation:
         return {"success": False, "error": "Conversation not found"}
 
+    # 同时写新 key (session_default_device_id) 与两个旧 key 兼容旧读路径与历史数据：
+    # _bound_executor_id_from_conversation / _session_default_device_id_for_prompt 都在 fallback list 里覆盖了三者。
+    conversation["session_default_device_id"] = ex_id
     conversation["session_default_executor_id"] = ex_id
-    # 兼容仍读取 active_executor_id 的旧路径
     conversation["active_executor_id"] = ex_id
     save_merged_conversation(redis_client_user, key, conversation)
 
     return truncate_tool_output(
         {
             "success": True,
-            "session_default_executor_id": ex_id,
+            "session_default_device_id": ex_id,
             "message": f"已设置当前对话的默认执行端为 {ex_id}",
         }
     )
