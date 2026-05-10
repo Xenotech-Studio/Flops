@@ -8504,6 +8504,8 @@ async def admin_context_compress_detail(
 _executor_ws_connections: Dict[tuple, WebSocket] = {}
 # task_id -> asyncio.Queue of messages from executor (stream_chunk / result / failed)
 _executor_pending_tasks: Dict[str, asyncio.Queue] = {}
+# request_id -> asyncio.Future（等待 set_device_name_ack）
+_executor_set_name_pending: Dict[str, "asyncio.Future"] = {}
 _executor_ws_lock = asyncio.Lock()
 # (user_id, conversation_id) -> [(task_id, device_id), ...] 当前正通过 WS 等待的执行端任务，供 /cancel 下发 cancel_tool
 _executor_inflight_lock = asyncio.Lock()
@@ -9282,6 +9284,13 @@ async def ws_executor(websocket: WebSocket):
         while True:
             raw = await websocket.receive_text()
             data = json.loads(raw) if isinstance(raw, str) else {}
+            if data.get("type") == "set_device_name_ack":
+                req_id = (data.get("request_id") or "").strip()
+                if req_id:
+                    fut = _executor_set_name_pending.get(req_id)
+                    if fut and not fut.done():
+                        fut.set_result(dict(data))
+                continue
             if data.get("type") == "update_capabilities":
                 caps = data.get("capabilities")
                 if isinstance(caps, list) and user_id and device_id and redis_client_user:
@@ -10419,6 +10428,35 @@ async def _executor_ws_send_cancel_tool(user_id: str, device_id: str, task_id: s
         return False
 
 
+async def _executor_ws_send_set_device_name_and_wait_ack(
+    user_id: str, device_id: str, new_name: str, timeout_seconds: float = 8.0
+) -> Dict[str, Any]:
+    """下发 set_device_name 并等待 executor ack；离线/超时/executor 失败均返回 ok=False + error。"""
+    if not device_id:
+        return {"ok": False, "error": "missing device_id"}
+    async with _executor_ws_lock:
+        ws = _executor_ws_connections.get((user_id, device_id))
+    if not ws:
+        return {"ok": False, "error": "executor offline"}
+    req_id = uuid.uuid4().hex
+    loop = asyncio.get_event_loop()
+    fut: "asyncio.Future" = loop.create_future()
+    _executor_set_name_pending[req_id] = fut
+    try:
+        await ws.send_json(
+            {"type": "set_device_name", "request_id": req_id, "device_name": new_name}
+        )
+        try:
+            ack = await asyncio.wait_for(fut, timeout=timeout_seconds)
+            return ack if isinstance(ack, dict) else {"ok": False, "error": "invalid ack"}
+        except asyncio.TimeoutError:
+            return {"ok": False, "error": "executor ack timeout"}
+    except Exception as e:
+        return {"ok": False, "error": f"send failed: {e}"}
+    finally:
+        _executor_set_name_pending.pop(req_id, None)
+
+
 async def _executor_cancel_inflight_for_conversation(user_id: str, conversation_id: str) -> int:
     """对会话内所有进行中的执行端任务发送 cancel_tool（执行端应 terminate 对应子进程）。"""
     if not conversation_id or not str(conversation_id).strip():
@@ -10547,6 +10585,58 @@ async def list_local_executors(user_id: str = Depends(get_current_user_id)):
         reverse=True,
     )
     return {"devices": executors}
+
+
+@app.patch("/api/local_executor/devices/{device_id}")
+async def rename_local_executor(
+    device_id: str,
+    payload: Dict[str, Any] = Body(...),
+    user_id: str = Depends(get_current_user_id),
+):
+    """改设备名：通过 WS 让本地 core 落本地 JSON 配置；ack 成功后服务端 Redis 也同步更新。
+
+    设计选择：
+    - **离线设备不能改名**：避免 Web 写了 server 但 core 不知道、core 重连上报旧名又把别名冲掉的幽灵态。
+    - **core 本地配置即唯一源**：服务端不维护额外别名表；core 收到指令写本地 JSON，下次 auth 上报新名。
+    """
+    new_name = str((payload or {}).get("device_name") or "").strip()
+    if not new_name:
+        raise HTTPException(status_code=400, detail="device_name cannot be empty")
+    if len(new_name) > 128:
+        raise HTTPException(status_code=400, detail="device_name too long (max 128)")
+
+    devices_key = f"local_executors:{user_id}"
+    if not redis_client_user.sismember(devices_key, device_id):
+        raise HTTPException(status_code=404, detail="device not found")
+
+    executor_key = f"local_executor:{user_id}:{device_id}"
+    if not redis_client_user.exists(executor_key):
+        raise HTTPException(status_code=404, detail="device not found")
+
+    try:
+        payload_obj = json.loads(redis_client_user.get(executor_key))
+    except Exception:
+        raise HTTPException(status_code=500, detail="device payload corrupted")
+    if not isinstance(payload_obj, dict):
+        raise HTTPException(status_code=500, detail="device payload corrupted")
+
+    state = _executor_online_state(payload_obj)
+    if not state.get("online"):
+        raise HTTPException(status_code=409, detail="device offline; cannot rename")
+
+    ack = await _executor_ws_send_set_device_name_and_wait_ack(user_id, device_id, new_name)
+    if not ack.get("ok"):
+        raise HTTPException(status_code=502, detail=str(ack.get("error") or "executor failed to rename"))
+
+    saved_name = str(ack.get("device_name") or new_name)
+    try:
+        payload_obj["device_name"] = saved_name
+        payload_obj["updated_at"] = datetime.now().isoformat()
+        redis_client_user.set(executor_key, json.dumps(payload_obj))
+    except Exception:
+        pass
+
+    return {"ok": True, "device_id": device_id, "device_name": saved_name}
 
 
 def _skill_registry_http_token_proxy() -> Tuple[Optional[str], Optional[str]]:
