@@ -2550,6 +2550,13 @@ function Admin() {
             >
               FlopsHub
             </button>
+            <button
+              type="button"
+              className={`tab-button ${activeTab === 'server' ? 'active' : ''}`}
+              onClick={() => handleTabChange('server')}
+            >
+              服务器管理
+            </button>
           </nav>
         </aside>
         <div className="admin-main">
@@ -4466,6 +4473,13 @@ function Admin() {
                 </div>
               </div>
             )}
+
+            {/* 服务器管理（区别于按数据表分页的标签页：纯运维操作 + 状态卡）。
+                 放在 .admin-content-body 内部——通用规则 `.admin-content-body > * { flex:1 }`
+                 给它列方向高度，内容从上往下排；放在 body 外面会被 body 的 flex:1 挤到底。 */}
+            {activeTab === 'server' && (
+              <ServerManagementPanel getAuthHeaders={getAuthHeaders} />
+            )}
           </div>
         )}
 
@@ -5180,6 +5194,238 @@ function FlopsHubAdminPanel({ getAuthHeaders }) {
                   )}
                 </>
               )}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ═══════════════════════════ Server Management Panel ═══════════════════════════ */
+
+function humanizeUptimeFromIso(iso) {
+  if (!iso) return '—';
+  const t = Date.parse(iso);
+  if (Number.isNaN(t)) return '—';
+  const sec = Math.max(0, Math.floor((Date.now() - t) / 1000));
+  if (sec < 60) return `${sec} 秒前上线`;
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `${min} 分钟前上线`;
+  const hr = Math.floor(min / 60);
+  const remMin = min % 60;
+  if (hr < 24) return `${hr} 小时 ${remMin} 分前上线`;
+  const day = Math.floor(hr / 24);
+  const remHr = hr % 24;
+  return `${day} 天 ${remHr} 小时前上线`;
+}
+
+function formatIsoLocal(iso) {
+  if (!iso) return '—';
+  const t = Date.parse(iso);
+  if (Number.isNaN(t)) return iso;
+  const d = new Date(t);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+function ServerManagementPanel({ getAuthHeaders }) {
+  const [info, setInfo] = useState(null);
+  const [infoErr, setInfoErr] = useState(null);
+  const [loading, setLoading] = useState(false);
+  const [nowTick, setNowTick] = useState(Date.now());
+
+  const [confirmOpen, setConfirmOpen] = useState(false);
+  const [reloadStatus, setReloadStatus] = useState(null); // {kind: 'idle'|'triggering'|'waiting'|'done'|'error', detail?}
+
+  const startedAtBeforeReloadRef = useRef(null);
+  const waitPollRef = useRef(null);
+
+  const fetchInfo = useCallback(async () => {
+    setLoading(true);
+    setInfoErr(null);
+    try {
+      const r = await fetch('/api/server-info', { headers: getAuthHeaders() });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(d?.detail || `HTTP ${r.status}`);
+      setInfo(d);
+      return d;
+    } catch (e) {
+      setInfoErr(e?.message || String(e));
+      return null;
+    } finally {
+      setLoading(false);
+    }
+  }, [getAuthHeaders]);
+
+  useEffect(() => { void fetchInfo(); }, [fetchInfo]);
+
+  // 让 "上线 X 前" 自动滴答（每 15s 更新一次显示）；不重新请求 server-info。
+  useEffect(() => {
+    const t = setInterval(() => setNowTick(Date.now()), 15000);
+    return () => clearInterval(t);
+  }, []);
+
+  useEffect(() => () => {
+    if (waitPollRef.current) {
+      clearInterval(waitPollRef.current);
+      waitPollRef.current = null;
+    }
+  }, []);
+
+  const handleReloadConfirm = async () => {
+    setConfirmOpen(false);
+    startedAtBeforeReloadRef.current = info?.started_at || null;
+    setReloadStatus({ kind: 'triggering' });
+    try {
+      const r = await fetch('/api/admin/reload-server', {
+        method: 'POST',
+        headers: { ...getAuthHeaders() },
+      });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(d?.detail || d?.error || `HTTP ${r.status}`);
+      setReloadStatus({ kind: 'waiting', detail: d });
+      // 轮询 /api/server-info：started_at 变了即视为新 worker 已上线。
+      let elapsed = 0;
+      waitPollRef.current = setInterval(async () => {
+        elapsed += 1;
+        const fresh = await fetchInfo();
+        if (fresh && fresh.started_at && fresh.started_at !== startedAtBeforeReloadRef.current) {
+          clearInterval(waitPollRef.current);
+          waitPollRef.current = null;
+          setReloadStatus({ kind: 'done', detail: { newStartedAt: fresh.started_at } });
+        } else if (elapsed > 30) {
+          clearInterval(waitPollRef.current);
+          waitPollRef.current = null;
+          setReloadStatus({ kind: 'error', detail: '30 秒内未检测到新 worker 上线；可能 reload 未生效' });
+        }
+      }, 1000);
+    } catch (e) {
+      setReloadStatus({ kind: 'error', detail: e?.message || String(e) });
+    }
+  };
+
+  const reloadRunning = reloadStatus && (reloadStatus.kind === 'triggering' || reloadStatus.kind === 'waiting');
+  const topChangelog = Array.isArray(info?.changelog) && info.changelog[0] ? info.changelog[0] : null;
+  const lastTrig = info?.last_reload_trigger;
+  // nowTick 仅为重新计算"上线 X 前"
+  const uptimeStr = useMemo(() => humanizeUptimeFromIso(info?.started_at), [info?.started_at, nowTick]);
+
+  return (
+    <div className="admin-sm-panel">
+      <h2 className="admin-sm-title">服务器管理</h2>
+      <p className="admin-sm-lead">
+        整体的运维入口（不是按数据表分类的那种）。这里展示当前 worker 状态、内置技能清单，并可手动触发热加载——
+        让 server 重新读 <code>version.txt</code> 与 <code>backend/changelog.json</code> 并重启 worker。
+      </p>
+
+      {infoErr && (
+        <div className="admin-sm-error">读取服务器信息失败：{infoErr}</div>
+      )}
+
+      <section className="admin-sm-section">
+        <div className="admin-sm-section-head">
+          <h3 className="admin-sm-section-title">运行状态</h3>
+          <button
+            type="button"
+            className="admin-sm-refresh-btn"
+            onClick={() => void fetchInfo()}
+            disabled={loading}
+          >
+            {loading ? '刷新中…' : '刷新'}
+          </button>
+        </div>
+        <div className="admin-sm-status-grid">
+          <div className="admin-sm-status-cell">
+            <div className="admin-sm-status-label">版本</div>
+            <div className="admin-sm-status-value">{info?.server_version || '—'}</div>
+          </div>
+          <div className="admin-sm-status-cell">
+            <div className="admin-sm-status-label">本 worker 启动于</div>
+            <div className="admin-sm-status-value">{formatIsoLocal(info?.started_at)}</div>
+            <div className="admin-sm-status-sub">{uptimeStr}</div>
+          </div>
+          <div className="admin-sm-status-cell">
+            <div className="admin-sm-status-label">Native 内置技能</div>
+            <div className="admin-sm-status-value">{(info?.native_skills || []).length} 个</div>
+            <div className="admin-sm-status-sub">
+              {(info?.native_skills || []).map((s) => s.slug).join('、') || '—'}
+            </div>
+          </div>
+          <div className="admin-sm-status-cell">
+            <div className="admin-sm-status-label">最近一次手动热加载</div>
+            {lastTrig ? (
+              <>
+                <div className="admin-sm-status-value">{formatIsoLocal(lastTrig.triggered_at)}</div>
+                <div className="admin-sm-status-sub">by {lastTrig.triggered_by}</div>
+              </>
+            ) : (
+              <div className="admin-sm-status-value">—</div>
+            )}
+          </div>
+        </div>
+      </section>
+
+      {topChangelog && (
+        <section className="admin-sm-section">
+          <div className="admin-sm-section-head">
+            <h3 className="admin-sm-section-title">最新 changelog 顶条</h3>
+            <span className="admin-sm-tag">{topChangelog.version} · {topChangelog.date}</span>
+          </div>
+          <ul className="admin-sm-changelog-list">
+            {(topChangelog.changes || []).map((c, i) => (
+              <li key={i}>{c}</li>
+            ))}
+          </ul>
+        </section>
+      )}
+
+      <section className="admin-sm-section admin-sm-section--reload">
+        <div className="admin-sm-section-head">
+          <h3 className="admin-sm-section-title">手动热加载</h3>
+        </div>
+        <p className="admin-sm-reload-hint">
+          uvicorn <code>--reload</code> 默认只监听 <code>*.py</code>；单独改 <code>changelog.json</code> 或 <code>version.txt</code>{' '}
+          不会触发重启。此按钮通过 touch 哨兵文件强制 worker 重启，新 worker 上线后会自然重新读这两份文件。
+          <strong> 进行中的 SSE / WebSocket 连接会断开（前端有自动重连）。</strong>
+        </p>
+        <div className="admin-sm-reload-actions">
+          <button
+            type="button"
+            className="admin-sm-reload-btn"
+            disabled={reloadRunning}
+            onClick={() => setConfirmOpen(true)}
+          >
+            {reloadStatus?.kind === 'triggering' ? '提交触发请求…' :
+             reloadStatus?.kind === 'waiting' ? '等待新 worker 上线…' :
+             '触发热加载'}
+          </button>
+          {reloadStatus?.kind === 'done' && (
+            <span className="admin-sm-reload-ok">
+              ✓ 新 worker 已上线（{formatIsoLocal(reloadStatus.detail?.newStartedAt)}）
+            </span>
+          )}
+          {reloadStatus?.kind === 'error' && (
+            <span className="admin-sm-reload-err">✗ {String(reloadStatus.detail)}</span>
+          )}
+        </div>
+      </section>
+
+      {confirmOpen && (
+        <div className="modal-overlay" onClick={() => setConfirmOpen(false)}>
+          <div className="modal-content admin-sm-confirm-modal" onClick={(e) => e.stopPropagation()}>
+            <h3>确认触发热加载？</h3>
+            <p>
+              所有进行中的 SSE / WebSocket 连接会断开。Worker 进程会被 kill 后由 uvicorn 重新派生，
+              一般 1–3 秒内恢复对外服务。
+            </p>
+            <div className="admin-sm-confirm-actions">
+              <button type="button" className="admin-sm-confirm-cancel" onClick={() => setConfirmOpen(false)}>
+                取消
+              </button>
+              <button type="button" className="admin-sm-confirm-ok" onClick={handleReloadConfirm}>
+                确认热加载
+              </button>
             </div>
           </div>
         </div>

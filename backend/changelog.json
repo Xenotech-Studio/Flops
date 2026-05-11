@@ -3,7 +3,8 @@
     "version": "0.1.3",
     "date": "2026-05-11",
     "changes": [
-      "禁止在执行端安装与 native 同名技能，避免 /slug 误投到本地旧版"
+      "禁止在执行端安装与 native 同名技能，避免 /slug 误投到本地旧版",
+      "超管 API 手动触发热加载（POST /api/admin/reload-server）+ /api/server-info 加运行时状态字段"
     ]
   },
   {

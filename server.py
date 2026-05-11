@@ -4,7 +4,7 @@ import os as _os
 # Root-level submodules (user_system, flow_upload, wechat_auto) are still found via root.
 _sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "backend"))
 
-from fastapi import FastAPI, HTTPException, UploadFile, File, Form, Path, Header, Depends, Request, WebSocket, WebSocketDisconnect, Query, Body
+from fastapi import FastAPI, HTTPException, UploadFile, File, Form, Path, Header, Depends, Request, WebSocket, WebSocketDisconnect, Query, Body, BackgroundTasks
 from fastapi.responses import PlainTextResponse, StreamingResponse, JSONResponse, Response
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from fastapi.middleware.cors import CORSMiddleware
@@ -2968,13 +2968,44 @@ def _read_server_version_and_changelog() -> Tuple[str, list]:
 
 SERVER_VERSION, SERVER_CHANGELOG = _read_server_version_and_changelog()
 
+# 模块导入时刻——uvicorn --reload 每次 kill+respawn 都会重置这个时间戳，
+# 因此可以用作 worker 的"上线时间"，给 admin 服务器管理面板显示 uptime。
+SERVER_STARTED_AT = datetime.now(timezone.utc)
+
+
+def _read_last_reload_trigger() -> Optional[Dict[str, Any]]:
+    """从 Redis 读取最近一次 /api/admin/reload-server 的触发记录。
+    跨 worker 重启保留——重启后 admin 面板仍能显示是谁、什么时候触发的本次重启。"""
+    if not redis_client_user:
+        return None
+    try:
+        raw = redis_client_user.get("server:last_reload_trigger")
+    except Exception:
+        return None
+    if not raw:
+        return None
+    try:
+        d = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
+        return d if isinstance(d, dict) else None
+    except Exception:
+        return None
+
 
 @app.get("/api/server-info")
 async def get_server_info():
-    """前端可调取展示版本号与 changelog；客户端兼容性追踪也可读这里。"""
+    """前端可调取展示版本号与 changelog；客户端兼容性追踪也可读这里。
+    admin 服务器管理面板额外用 started_at / native_skills / last_reload_trigger
+    渲染状态卡。"""
+    try:
+        native_skills = skill_system.native.list_native_skills()
+    except Exception:
+        native_skills = []
     return {
         "server_version": SERVER_VERSION,
         "changelog": SERVER_CHANGELOG,
+        "started_at": SERVER_STARTED_AT.isoformat(),
+        "native_skills": native_skills,
+        "last_reload_trigger": _read_last_reload_trigger(),
     }
 
 # 配置 CORS
@@ -7007,6 +7038,54 @@ def _admin_paginated_response(items: List[Any], page: int, page_size: int) -> Di
         "page_size": page_size,
         "total": total,
         "total_pages": total_pages,
+    }
+
+
+def _touch_reload_trigger_file() -> None:
+    """bump backend/_reload_trigger.py 的 mtime；
+    uvicorn --reload 看到 .py 变更后 kill 当前 worker，新 worker import 时
+    server.py 顶层 _read_server_version_and_changelog() 再跑一次。
+    放在 BackgroundTasks 里执行，确保 HTTP 200 先回发再触发重启。"""
+    trigger = Path(__file__).resolve().parent / "backend" / "_reload_trigger.py"
+    trigger.touch(exist_ok=True)
+
+
+@app.post("/api/admin/reload-server")
+async def admin_reload_server(
+    background_tasks: BackgroundTasks,
+    user_id: str = Depends(get_current_user_id),
+):
+    """超管接口：手动触发服务器热加载。
+    用途：单独改 backend/changelog.json / backend/version.txt 不会被 uvicorn 的
+    *.py 白名单识别为 reload 触发源；此端点 touch 一个哨兵 .py 强制重启，
+    新进程会自然重新读这两份文件。
+    校验：仅 ADMIN_USER_IDS 允许；其它一律 403。"""
+    if not redis_client_user:
+        raise HTTPException(status_code=503, detail="Redis not ready")
+    key = f"user:{user_id}"
+    if not redis_client_user.exists(key):
+        raise HTTPException(status_code=404, detail="User not found")
+    try:
+        user = json.loads(redis_client_user.get(key))
+    except Exception:
+        raise HTTPException(status_code=500, detail="User record corrupted")
+    if user.get("id") not in ADMIN_USER_IDS:
+        raise HTTPException(status_code=403, detail="Access denied. Admin only.")
+
+    triggered_at = datetime.now(timezone.utc).isoformat()
+    trigger_record = {"triggered_by": user_id, "triggered_at": triggered_at}
+    try:
+        redis_client_user.set("server:last_reload_trigger", json.dumps(trigger_record, ensure_ascii=False))
+    except Exception as _e:
+        logger.warning("failed to persist server:last_reload_trigger: %s", _e)
+
+    background_tasks.add_task(_touch_reload_trigger_file)
+    logger.info("admin_reload_server triggered by user_id=%s", user_id)
+    return {
+        "success": True,
+        "message": "Reload triggered. Worker will restart momentarily; the next /api/server-info will reflect updated version.txt and changelog.json.",
+        "triggered_by": user_id,
+        "triggered_at": triggered_at,
     }
 
 
