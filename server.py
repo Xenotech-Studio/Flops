@@ -212,6 +212,8 @@ from conversation_system.store import (
     load_flowtask_folder,
     load_merged_conversation,
     pop_root_meta_skill_user_injection,
+    push_pending_task_event,
+    drain_pending_task_events,
     read_message_count_only,
     remove_conversation_from_flowtask_folder,
     remove_conversation_from_flowtask_project,
@@ -5659,14 +5661,15 @@ LOCAL_EXECUTOR_TOOLS = [
         "type": "function",
         "function": {
             "name": "local_exec_command",
-            "description": "在本地执行端上执行命令行命令。适合 git clone、安装依赖、运行构建/测试命令。返回 exit_code/stdout/stderr。调用时请先输出 description（目的描述），再输出 command 等其余字段，便于界面流式展示。可选传 device_id 指定在哪台设备执行。**只要命令需要在某个 conda 环境里跑，就必须传 `conda_env`（或 `conda_prefix` / `venv` 三选一），不要把 `conda run` / `conda activate` 写进 command 字符串**——服务端会包装；Linux/macOS 下会对 conda 环境补齐 `LD_LIBRARY_PATH`（含常见 torch 的 lib），避免 C++/CUDA 扩展依赖 `libc10` 等时必须先 `import torch` 才能加载。**`tmp/` 免审核**：若 `cwd` 设为工作区相对路径 `tmp/` 或 `tmp/子路径`，则 `rm`、`mv` 等敏感操作自动放行，无需等待用户确认弹窗——适合构建产物清理、临时文件操作等。",
+            "description": "在本地执行端上执行命令行命令。适合 git clone、安装依赖、运行构建/测试命令。返回 exit_code/stdout/stderr。调用时请先输出 description（目的描述），再输出 command 等其余字段，便于界面流式展示。可选传 device_id 指定在哪台设备执行。**只要命令需要在某个 conda 环境里跑，就必须传 `conda_env`（或 `conda_prefix` / `venv` 三选一），不要把 `conda run` / `conda activate` 写进 command 字符串**——服务端会包装；Linux/macOS 下会对 conda 环境补齐 `LD_LIBRARY_PATH`（含常见 torch 的 lib），避免 C++/CUDA 扩展依赖 `libc10` 等时必须先 `import torch` 才能加载。**`tmp/` 免审核**：若 `cwd` 设为工作区相对路径 `tmp/` 或 `tmp/子路径`，则 `rm`、`mv` 等敏感操作自动放行，无需等待用户确认弹窗——适合构建产物清理、临时文件操作等。**后台模式**：传 `background=true` 时立即返回 `{task_id, pid, log_path}`，进程脱离父对话独立跑（stdout/stderr 合并到 log 文件）；适合可视化进程、dev server、watcher 等不会自然结束的长跑任务，**不要**对短时一次性命令开后台。后台任务进程结束时会以 isMeta 消息把状态自动告诉你；想中途查看输出用 `local_read_file` 读 log_path；想中止用 `local_task_stop(task_id)`；想看本机当前所有后台任务用 `local_task_list`。后台模式下 timeout_seconds 不生效。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "description": {"type": "string", "description": "该命令的极简短目的描述（几个字），用于界面展示，例如：列出目录、安装依赖、运行测试。请优先输出此字段。不填则界面显示为「终端命令」。"},
                     "command": {"type": "string", "description": "命令字符串，例如 git clone https://..."},
                     "cwd": {"type": "string", "description": "可选。工作目录（相对本地工作区根目录或绝对路径）"},
-                    "timeout_seconds": {"type": "integer", "description": "可选。命令最长运行秒数，上限86400（24h）。短时任务建议180；较久构建/下载建议3600。若模型不填此字段，系统会默认3600。"},
+                    "timeout_seconds": {"type": "integer", "description": "可选。命令最长运行秒数，上限86400（24h）。短时任务建议180；较久构建/下载建议3600。若模型不填此字段，系统会默认3600。background=true 时本参数被忽略。"},
+                    "background": {"type": "boolean", "description": "可选。true 表示开后台模式：进程脱离对话独立跑，工具立即返回 {task_id, pid, log_path}，结束时自动 isMeta 通知。仅对**预期长跑且不需要立即拿 stdout 的命令**使用（dev server、可视化进程、watcher 等）。短命令、需要看输出立即决策的命令，不要开。"},
                     "device_id": {"type": "string", "description": "可选。目标执行端ID（device_id）。不填则使用当前会话绑定的设备。"},
                     "conda_env": {"type": "string", "description": "【优先使用】conda 环境名（如 `torch2`）。凡 `pip install`、`python …`、编译扩展等需在该环境中执行的命令都应填此字段；服务端包装为 `conda run`；在 Linux/macOS 下会在执行 command 前注入与 `conda activate` 一致的 `LD_LIBRARY_PATH`（含 `$CONDA_PREFIX/lib` 及 `site-packages/torch/lib`）。前提：执行端可找到 conda。与 conda_prefix/venv 互斥；command 里勿再写 conda activate。"},
                     "conda_prefix": {"type": "string", "description": "可选。conda 环境目录的绝对路径（prefix）。语义同 conda_env，使用 `conda run -p`；Linux/macOS 同样会注入 `LD_LIBRARY_PATH`。与 conda_env/venv 互斥。"},
@@ -6083,6 +6086,37 @@ LOCAL_EXECUTOR_TOOLS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "local_task_list",
+            "description": "列出本机执行端当前内存中所有后台任务（local_exec_command 以 background=true 启动的进程），含 running / exited / killed 状态。**注册表在执行端本机内存里维护，执行端进程重启会清空**（不代表进程没了，只代表 Flops 看不到了）。可选 running_only 只看仍在跑的。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "device_id": {"type": "string", "description": "可选。目标执行端ID。不填则使用当前会话绑定的设备。"},
+                    "running_only": {"type": "boolean", "description": "可选。true 表示只返回 status=running 的任务，默认 false 全部返回。"}
+                },
+                "required": []
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "local_task_stop",
+            "description": "中止本机执行端上的一个后台任务。先 SIGTERM 整个进程组、等 grace_seconds 仍活就 SIGKILL（Windows 走 taskkill /F /T）。**优先使用本工具**而非自己写 `kill <pid>`——后者杀不掉孙进程。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "device_id": {"type": "string", "description": "可选。目标执行端ID。不填则使用当前会话绑定的设备。"},
+                    "task_id": {"type": "string", "description": "要中止的后台任务 ID（local_exec_command background 返回的 task_id；也可由 local_task_list 拿到）。"},
+                    "grace_seconds": {"type": "number", "description": "可选。SIGTERM 后等待秒数，默认 3。0 表示立即强杀。"}
+                },
+                "required": ["task_id"]
+            }
+        }
+    },
 ]
 
 # 每个本地工具所需能力（由执行端上报 capabilities）
@@ -6104,6 +6138,8 @@ LOCAL_TOOL_CAPABILITY_REQUIREMENTS = {
     "get_skill_detail_from_registry": [],
     "local_cursor_agent": ["executor.cursor.agent"],
     "local_cursor_agent_list_sessions": ["executor.cursor.agent"],
+    "local_task_list": ["executor.task.list"],
+    "local_task_stop": ["executor.task.stop"],
     "local_typer_test": [],
     "local_progress_test": [],
     # 云端全局技能工具（纯服务端，无 executor 需求）
@@ -6125,6 +6161,8 @@ LOCAL_EXECUTOR_TOOLS_BY_DOMAIN = {
         "local_file_to_attachment_url",
         "local_url_to_workspace_file",
         "local_detect_run_summary",
+        "local_task_list",
+        "local_task_stop",
         "local_typer_test",
         "local_progress_test",
     ],
@@ -8547,6 +8585,73 @@ def _pending_tool_calls_key(run_id: str) -> str:
     return f"pending_tool_calls:{run_id}"
 
 
+def _format_task_event_as_meta_user_content(event: Dict[str, Any]) -> str:
+    """把执行端送过来的 task_finished payload 渲染成 isMeta user 消息正文。
+    用 Flops 现有 prompt 习惯的【】块 + 缩进键值，不用 XML tag。"""
+    status = str(event.get("status") or "exited")
+    exit_code = event.get("exit_code")
+    runtime = event.get("runtime_seconds")
+    command = (event.get("command") or "").strip()
+    cwd = (event.get("cwd") or "").strip()
+    log_path = (event.get("log_path") or "").strip()
+    log_size = event.get("log_size_bytes")
+    task_id = (event.get("task_id") or "").strip()
+    device_id = (event.get("device_id") or "").strip()
+    ended_at = (event.get("ended_at") or "").strip()
+
+    lines: List[str] = ["【后台任务完成】"]
+    if task_id:
+        lines.append(f"- task_id: {task_id}")
+    lines.append(f"- status: {status}" + (f" (exit_code={exit_code})" if exit_code is not None else ""))
+    if runtime is not None:
+        lines.append(f"- runtime: {runtime}s")
+    if command:
+        # 命令可能很长——保留首 240 字符即可，后续完整内容已经体现在 log 里
+        cmd_display = command if len(command) <= 240 else command[:237] + "..."
+        lines.append(f"- command: {cmd_display}")
+    if cwd:
+        lines.append(f"- cwd: {cwd}")
+    if log_path:
+        size_hint = f"  ({log_size} bytes)" if isinstance(log_size, int) and log_size > 0 else ""
+        lines.append(f"- log: {log_path}{size_hint}")
+    if device_id:
+        lines.append(f"- device_id: {device_id}")
+    if ended_at:
+        lines.append(f"- ended_at: {ended_at}")
+    lines.append("")
+    lines.append("如需查看输出，用 local_read_file 读取上面 log 路径（支持 offset/limit 做 tail）。")
+    return "\n".join(lines)
+
+
+def _drain_pending_task_events_into_messages(
+    user_id: str,
+    conversation_id: str,
+    messages: List[Dict[str, Any]],
+    llm_messages: Optional[List[Dict[str, Any]]] = None,
+) -> List[Dict[str, Any]]:
+    """从 Redis 队列拿完所有 task_finished，渲染为 isMeta user 消息追加到 messages。
+    可选同时追加进 llm_messages（tool-loop 边界用得到，避免再 rebuild）。
+    返回追加的事件列表，便于调用方记日志。"""
+    if not redis_client_user:
+        return []
+    events = drain_pending_task_events(redis_client_user, user_id, conversation_id) or []
+    if not events:
+        return []
+    for ev in events:
+        content = _format_task_event_as_meta_user_content(ev)
+        meta_msg = {
+            "role": "user",
+            "content": content,
+            "isMeta": True,
+            "kind": "task_event",
+            "task_event": ev,  # 完整 payload，UI 可以拿来做轻量样式
+        }
+        messages.append(meta_msg)
+        if llm_messages is not None:
+            llm_messages.append(meta_msg)
+    return events
+
+
 def _executor_result_dedup_already_seen(task_id: str) -> bool:
     if not redis_client_user or not task_id:
         return False
@@ -9334,6 +9439,36 @@ async def ws_executor(websocket: WebSocket):
                             redis_client_user.set(executor_key, json.dumps(payload))
                         except Exception:
                             pass
+                continue
+            if data.get("type") == "task_finished":
+                # 执行端后台任务完成的异步推送：脱离当前 run_tool，不走 _executor_pending_tasks。
+                # 直接用 payload 自带的 conversation_id 路由到 pending_task_events 队列。
+                bg_tid = (data.get("task_id") or "").strip()
+                conv_id_from_event = (data.get("conversation_id") or "").strip()
+                if not bg_tid or not conv_id_from_event or not redis_client_user:
+                    if bg_tid:
+                        logger.warning(f"task_finished missing routing fields, dropped: task_id={bg_tid}")
+                    continue
+                try:
+                    push_pending_task_event(
+                        redis_client_user,
+                        user_id,
+                        conv_id_from_event,
+                        {
+                            "task_id": bg_tid,
+                            "status": data.get("status"),
+                            "exit_code": data.get("exit_code"),
+                            "runtime_seconds": data.get("runtime_seconds"),
+                            "log_path": data.get("log_path"),
+                            "log_size_bytes": data.get("log_size_bytes"),
+                            "command": data.get("command"),
+                            "cwd": data.get("cwd"),
+                            "device_id": device_id,
+                            "ended_at": data.get("ended_at"),
+                        },
+                    )
+                except Exception as _e:
+                    logger.warning(f"push_pending_task_event failed task={bg_tid}: {_e}")
                 continue
             task_id = (data.get("task_id") or "").strip()
             if data.get("type") == "stream_chunk" and task_id:
@@ -12600,6 +12735,25 @@ async def chat_stream(
         )
         messages = conversation.get("messages", messages)
 
+        # Drain 后台任务完成事件：从上一回合到现在，这台执行端 / 这个会话累积的所有 task_finished
+        # 都按发生顺序变为 isMeta user 消息追加到 messages。模型在下一次 LLM call 即可看到。
+        try:
+            _drained_at_entry = _drain_pending_task_events_into_messages(
+                user_id, conversation_id, messages
+            )
+            if _drained_at_entry:
+                conversation["messages"] = messages
+                conversation["updated_at"] = datetime.now().isoformat()
+                save_merged_conversation(redis_client_user, key, conversation)
+                logger.info(
+                    f"[{request_id}] {get_time_offset(request_start_time)} "
+                    f"drained {len(_drained_at_entry)} task_event(s) at chat entry"
+                )
+        except Exception as _drain_err:
+            logger.warning(
+                f"[{request_id}] drain task_events at chat entry failed: {_drain_err}"
+            )
+
         # 准备发送给 LLM 的消息
         # 用户消息的 metadata（发送时间等）通过紧挨在其前的 system 消息传递，不写入用户 content，避免模型误判、前端误展示
         def _format_message_metadata(meta: dict) -> str:
@@ -13930,7 +14084,23 @@ async def chat_stream(
                                         f"skill isMeta user 注入失败: {_skill_inj_err}"
                                     )
                             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 工具结果已添加到消息列表")
-                        
+
+                        # Drain 工具回合期间累积的后台任务完成事件（执行端推过来的 task_finished），
+                        # 与 skill 注入用同一种 isMeta user 形态，下一轮 LLM 调用就能看到。
+                        try:
+                            _drained_at_loop = _drain_pending_task_events_into_messages(
+                                user_id, conversation_id, messages, llm_messages=llm_messages
+                            )
+                            if _drained_at_loop:
+                                logger.info(
+                                    f"[{request_id}] {get_time_offset(request_start_time)} "
+                                    f"drained {len(_drained_at_loop)} task_event(s) at tool-loop boundary"
+                                )
+                        except Exception as _drain_loop_err:
+                            logger.warning(
+                                f"[{request_id}] drain task_events at tool-loop failed: {_drain_loop_err}"
+                            )
+
                         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 所有工具执行完成，继续下一轮循环")
                         # 保存当前步骤到 Redis（包含工具调用和工具结果）；canonical 使用 messages
                         _history_revision_sse: Optional[Dict[str, Any]] = None
