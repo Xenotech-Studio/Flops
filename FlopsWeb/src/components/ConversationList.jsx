@@ -1,5 +1,5 @@
 import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
-import { useNavigate, useParams } from 'react-router-dom';
+import { useNavigate } from 'react-router-dom';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { Archive, ArchiveRestore, ChevronRight, Folder, FolderPlus, Pencil, Plus, Trash2, X } from 'lucide-react';
 import { useAuthContext } from '../userSystem/app/index.js';
@@ -237,9 +237,12 @@ export default function ConversationList({
   onOpenConversationInfo,
   expandArchivedSignal,
   activeFlowtaskProjectId,
+  activeConversationId,
 }) {
   const navigate = useNavigate();
-  const { conversationId } = useParams();
+  // 由 Chat 透传：进入 /settings/* 时也保持稳定，避免侧栏 active 高亮闪一下、
+  // 依赖会话 id 的 effect 误以为切了会话。
+  const conversationId = activeConversationId;
   const { token, getAuthHeaders } = useAuthContext();
   const [conversations, setConversations] = useState([]);
   /** 仅 Web 端 localStorage：会话级归档状态 */

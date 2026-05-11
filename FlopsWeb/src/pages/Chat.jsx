@@ -4024,6 +4024,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
           onNewChat={handleNewChat}
           expandArchivedSignal={expandArchivedSeq}
           activeFlowtaskProjectId={routeFlowtaskProjectId}
+          activeConversationId={conversationId}
         />
         <AccountMenu
           user={user}
