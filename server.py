@@ -6117,6 +6117,22 @@ LOCAL_EXECUTOR_TOOLS = [
             }
         }
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "local_task_wait",
+            "description": "**显式阻塞**等指定后台任务完成（最多 timeout_seconds 秒，上限 180）。已经退出的会立即返回。完成时返回 final_status / exit_code / log_tail，省一次 local_read_file。**仅当你确实需要在等结果再决定下一步**才用，否则继续 isMeta 通知模式。每个 wait 会占用执行端一个工作线程槽位，**并行 wait 数量请控制在 1~2 个**，避免阻塞其它本地工具。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "device_id": {"type": "string", "description": "可选。目标执行端ID。不填则使用当前会话绑定的设备。"},
+                    "task_id": {"type": "string", "description": "要等待的后台任务 ID（local_exec_command background 返回的 task_id；也可由 local_task_list 拿到）。"},
+                    "timeout_seconds": {"type": "number", "description": "可选。最长等待秒数，默认 30；执行端硬上限 180（超过被 clamp）。"}
+                },
+                "required": ["task_id"]
+            }
+        }
+    },
 ]
 
 # 每个本地工具所需能力（由执行端上报 capabilities）
@@ -6140,6 +6156,7 @@ LOCAL_TOOL_CAPABILITY_REQUIREMENTS = {
     "local_cursor_agent_list_sessions": ["executor.cursor.agent"],
     "local_task_list": ["executor.task.list"],
     "local_task_stop": ["executor.task.stop"],
+    "local_task_wait": ["executor.task.wait"],
     "local_typer_test": [],
     "local_progress_test": [],
     # 云端全局技能工具（纯服务端，无 executor 需求）
@@ -6163,6 +6180,7 @@ LOCAL_EXECUTOR_TOOLS_BY_DOMAIN = {
         "local_detect_run_summary",
         "local_task_list",
         "local_task_stop",
+        "local_task_wait",
         "local_typer_test",
         "local_progress_test",
     ],
@@ -8587,26 +8605,31 @@ def _pending_tool_calls_key(run_id: str) -> str:
 
 def _format_task_event_as_meta_user_content(event: Dict[str, Any]) -> str:
     """把执行端送过来的 task_finished payload 渲染成 isMeta user 消息正文。
-    用 Flops 现有 prompt 习惯的【】块 + 缩进键值，不用 XML tag。"""
+    用 Flops 现有 prompt 习惯的【】块 + 缩进键值，不用 XML tag。
+    带 log_tail 的就直接把尾部输出片段附进来，省一次 local_read_file。"""
     status = str(event.get("status") or "exited")
     exit_code = event.get("exit_code")
     runtime = event.get("runtime_seconds")
+    description = (event.get("description") or "").strip()
     command = (event.get("command") or "").strip()
     cwd = (event.get("cwd") or "").strip()
     log_path = (event.get("log_path") or "").strip()
     log_size = event.get("log_size_bytes")
+    log_tail = event.get("log_tail") or ""
+    log_tail_truncated = bool(event.get("log_tail_truncated"))
     task_id = (event.get("task_id") or "").strip()
     device_id = (event.get("device_id") or "").strip()
     ended_at = (event.get("ended_at") or "").strip()
 
     lines: List[str] = ["【后台任务完成】"]
+    if description:
+        lines.append(f"- description: {description}")
     if task_id:
         lines.append(f"- task_id: {task_id}")
     lines.append(f"- status: {status}" + (f" (exit_code={exit_code})" if exit_code is not None else ""))
     if runtime is not None:
         lines.append(f"- runtime: {runtime}s")
     if command:
-        # 命令可能很长——保留首 240 字符即可，后续完整内容已经体现在 log 里
         cmd_display = command if len(command) <= 240 else command[:237] + "..."
         lines.append(f"- command: {cmd_display}")
     if cwd:
@@ -8618,8 +8641,17 @@ def _format_task_event_as_meta_user_content(event: Dict[str, Any]) -> str:
         lines.append(f"- device_id: {device_id}")
     if ended_at:
         lines.append(f"- ended_at: {ended_at}")
+
+    # 输出片段：log_tail 已经在执行端按 ~2KB 截过；exit_code==0 也保留（成本低、模型偶尔仍想看）。
+    tail_text = log_tail.strip()
+    if tail_text:
+        lines.append("")
+        header = "【输出片段（log 尾部）】" + ("  …前略" if log_tail_truncated else "")
+        lines.append(header)
+        lines.append(tail_text)
+
     lines.append("")
-    lines.append("如需查看输出，用 local_read_file 读取上面 log 路径（支持 offset/limit 做 tail）。")
+    lines.append("完整输出用 local_read_file 读 log 路径（支持 offset/limit 分页）。")
     return "\n".join(lines)
 
 
@@ -9442,13 +9474,20 @@ async def ws_executor(websocket: WebSocket):
                 continue
             if data.get("type") == "task_finished":
                 # 执行端后台任务完成的异步推送：脱离当前 run_tool，不走 _executor_pending_tasks。
-                # 直接用 payload 自带的 conversation_id 路由到 pending_task_events 队列。
+                # 重连重发可能让同一 task_id 多次出现——用 Redis SETNX 做幂等。
                 bg_tid = (data.get("task_id") or "").strip()
                 conv_id_from_event = (data.get("conversation_id") or "").strip()
                 if not bg_tid or not conv_id_from_event or not redis_client_user:
                     if bg_tid:
                         logger.warning(f"task_finished missing routing fields, dropped: task_id={bg_tid}")
                     continue
+                dedup_key = f"task_finished_dedup:{bg_tid}"
+                try:
+                    if not redis_client_user.set(dedup_key, "1", nx=True, ex=604800):
+                        # 已处理过——重连重发的情况，直接丢
+                        continue
+                except Exception as _e:
+                    logger.warning(f"task_finished dedup setnx failed task={bg_tid}: {_e}")
                 try:
                     push_pending_task_event(
                         redis_client_user,
@@ -9461,7 +9500,10 @@ async def ws_executor(websocket: WebSocket):
                             "runtime_seconds": data.get("runtime_seconds"),
                             "log_path": data.get("log_path"),
                             "log_size_bytes": data.get("log_size_bytes"),
+                            "log_tail": data.get("log_tail") or "",
+                            "log_tail_truncated": bool(data.get("log_tail_truncated")),
                             "command": data.get("command"),
+                            "description": data.get("description") or "",
                             "cwd": data.get("cwd"),
                             "device_id": device_id,
                             "ended_at": data.get("ended_at"),
@@ -9546,6 +9588,10 @@ def _apply_llm_default_timeouts_for_local_tools(tool_name: str, args: Dict[str, 
     elif tool_name == "local_cursor_agent":
         if out.get("stream_idle_timeout_seconds") is None:
             out["stream_idle_timeout_seconds"] = TOOL_TIMEOUT_LLM_DEFAULT_SECONDS
+    elif tool_name == "local_task_wait":
+        # 等待短任务用：缺省 30s 比 1h 合理得多；执行端硬上限 180s 会再 clamp。
+        if out.get("timeout_seconds") is None:
+            out["timeout_seconds"] = 30
     return out
 
 
