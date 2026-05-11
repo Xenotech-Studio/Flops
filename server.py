@@ -5861,7 +5861,7 @@ LOCAL_EXECUTOR_TOOLS = [
         "type": "function",
         "function": {
             "name": "install_skill_on_executor",
-            "description": "在指定执行端安装技能（Skill），解压到 workspace 下 .flops/skills/（兼容 skills/）。**二选一**：(A) **ClawHub**：registry=clawhub + skill_slug；(B) **公开 GitHub**：github_url（https://github.com/owner/repo 或 …/tree/ref）。两种路径均为：服务端拉 zip → 上传 COS、Redis 缓存 URL → 执行端从 COS HTTPS 下载并解压；需 Redis 与 COS（与 file_to_url 同凭证）。GitHub 源 zip 在执行端仍剥单层根目录并校验 SKILL.md。与 GitHub 互斥时不要传 registry/skill_slug；目录名默认取仓库名，可显式 skill_slug 自定义。须先 open_tool_packages(/tools/skills)；多机在线时传 device_id 或先 select_default_executor_for_current_session。",
+            "description": "在指定执行端安装技能（Skill），解压到 workspace 下 .flops/skills/（兼容 skills/）。**二选一**：(A) **ClawHub**：registry=clawhub + skill_slug；(B) **公开 GitHub**：github_url（https://github.com/owner/repo 或 …/tree/ref）。两种路径均为：服务端拉 zip → 上传 COS、Redis 缓存 URL → 执行端从 COS HTTPS 下载并解压；需 Redis 与 COS（与 file_to_url 同凭证）。GitHub 源 zip 在执行端仍剥单层根目录并校验 SKILL.md。与 GitHub 互斥时不要传 registry/skill_slug；目录名默认取仓库名，可显式 skill_slug 自定义。**不允许**与 native 内置技能同名（slug 或落盘目录基名命中均会被拒，error_code=native_slug_conflict）。须先 open_tool_packages(/tools/skills)；多机在线时传 device_id 或先 select_default_executor_for_current_session。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -10001,6 +10001,34 @@ def _flops_default_skill_install_relative(slug: str) -> str:
     return f".flops/skills/{s}" if s else ".flops/skills"
 
 
+def _native_slug_install_conflict_response(name: str) -> Optional[Dict[str, Any]]:
+    s = str(name or "").strip()
+    if s and skill_system.native.is_native_slug(s):
+        return {
+            "success": False,
+            "error": (
+                f"Cannot install skill named '{s}' on executor: it collides with a native built-in skill. "
+                f"Native slugs are reserved so that '/{s}' (and invoke_skill) always resolve to the platform version. "
+                "Choose a different skill_slug, or override skills_relative_path so the install folder basename differs."
+            ),
+            "error_code": "native_slug_conflict",
+            "slug": s,
+        }
+    return None
+
+
+def _check_native_slug_conflict_for_install(
+    *, slug: str, extract_rel: str
+) -> Optional[Dict[str, Any]]:
+    if (resp := _native_slug_install_conflict_response(slug)) is not None:
+        return resp
+    folder = str(extract_rel or "").replace("\\", "/").strip("/").split("/")[-1]
+    if folder and folder != slug:
+        if (resp2 := _native_slug_install_conflict_response(folder)) is not None:
+            return resp2
+    return None
+
+
 _GH_SKILL_OWNER_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38}[A-Za-z0-9])?$")
 _GH_SKILL_REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
 
@@ -10138,6 +10166,9 @@ async def _flops_prepare_github_skill_install(*, user_id: str, arguments: Dict[s
             }
     else:
         extract_rel = _flops_default_skill_install_relative(slug)
+
+    if (conflict_gh := _check_native_slug_conflict_for_install(slug=slug, extract_rel=extract_rel)) is not None:
+        return conflict_gh
 
     resolved_ref = try_refs[0] if len(try_refs) == 1 else ""
     cache_key = _flops_skill_cos_cache_key_github(owner, repo, resolved_ref or "main")
@@ -10291,6 +10322,8 @@ async def _flops_prepare_local_install_skill(*, user_id: str, arguments: Dict[st
                 return {"success": False, "error": "skills_relative_path must be under .flops/skills/ or skills/."}
         else:
             extract_rel_fh = _flops_default_skill_install_relative(slug_fh)
+        if (conflict_fh := _check_native_slug_conflict_for_install(slug=slug_fh, extract_rel=extract_rel_fh)) is not None:
+            return conflict_fh
         return {
             "success": True,
             "inner_arguments": {
@@ -10334,6 +10367,9 @@ async def _flops_prepare_local_install_skill(*, user_id: str, arguments: Dict[st
             }
     else:
         extract_rel = _flops_default_skill_install_relative(slug)
+
+    if (conflict_ch := _check_native_slug_conflict_for_install(slug=slug, extract_rel=extract_rel)) is not None:
+        return conflict_ch
 
     site = str(arguments.get("clawhub_site") or skill_system.clawhub.client.DEFAULT_CLAWHUB_SITE).strip()
     if not site:
