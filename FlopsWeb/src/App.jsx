@@ -71,6 +71,10 @@ function ChatPersistentLayout() {
   const location = useLocation();
   const navigate = useNavigate();
   const prevNonSettingsPathRef = useRef('/');
+  // 设置遮罩打开期间，Chat 的 routeConversationId / routeFlowtaskProjectId 仍返回上一次的值，
+  // 否则 Chat 那边会 setMessages([]) + 取消正在跑的 GET，背后对话被清空。
+  const lastConversationIdRef = useRef(undefined);
+  const lastFlowtaskProjectIdRef = useRef(undefined);
 
   useEffect(() => {
     const p = location.pathname || '';
@@ -79,7 +83,10 @@ function ChatPersistentLayout() {
     }
   }, [location.pathname, location.search, location.hash]);
 
+  const isSettingsPath = (location.pathname || '').startsWith('/settings');
+
   const routeConversationId = useMemo(() => {
+    if (isSettingsPath) return lastConversationIdRef.current;
     const m = /^\/c\/([^/]+)\/?$/.exec(location.pathname || '');
     if (!m) return undefined;
     try {
@@ -87,15 +94,10 @@ function ChatPersistentLayout() {
     } catch {
       return m[1];
     }
-  }, [location.pathname]);
-
-  const showSettingsModal = (location.pathname || '').startsWith('/settings');
-  const closeSettingsModal = useCallback(() => {
-    const to = prevNonSettingsPathRef.current || '/';
-    navigate(to, { replace: true });
-  }, [navigate]);
+  }, [location.pathname, isSettingsPath]);
 
   const routeFlowtaskProjectId = useMemo(() => {
+    if (isSettingsPath) return lastFlowtaskProjectIdRef.current;
     const m = /^\/project\/([^/]+)\/?$/.exec(location.pathname || '');
     if (!m) return undefined;
     try {
@@ -103,7 +105,20 @@ function ChatPersistentLayout() {
     } catch {
       return m[1];
     }
-  }, [location.pathname]);
+  }, [location.pathname, isSettingsPath]);
+
+  useEffect(() => {
+    if (!isSettingsPath) {
+      lastConversationIdRef.current = routeConversationId;
+      lastFlowtaskProjectIdRef.current = routeFlowtaskProjectId;
+    }
+  }, [isSettingsPath, routeConversationId, routeFlowtaskProjectId]);
+
+  const showSettingsModal = isSettingsPath;
+  const closeSettingsModal = useCallback(() => {
+    const to = prevNonSettingsPathRef.current || '/';
+    navigate(to, { replace: true });
+  }, [navigate]);
 
   return (
     <>
