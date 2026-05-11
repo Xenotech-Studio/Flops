@@ -415,6 +415,56 @@ def _write_compactions(
         exe.rpush(order_k, cid)
 
 
+def pending_task_events_key(user_id: str, conversation_id: str) -> str:
+    """后台任务完成事件的 isMeta user 注入队列。
+    LIST，元素为 JSON 字符串（task_finished payload）。每次 LLM 回合开始前 drain 并追加为 isMeta user。
+    """
+    return f"pending_task_events:{user_id}:{conversation_id}"
+
+
+def push_pending_task_event(r: Any, user_id: str, conversation_id: str, payload: Dict[str, Any]) -> None:
+    """把一个 task_finished payload 排进会话的 pending 队列。"""
+    if r is None or not user_id or not conversation_id or not isinstance(payload, dict):
+        return
+    try:
+        r.rpush(
+            pending_task_events_key(user_id, conversation_id),
+            json.dumps(payload, ensure_ascii=False),
+        )
+        # 防止僵尸会话堆积太久（24h），实际命中 drain 时会清掉
+        r.expire(pending_task_events_key(user_id, conversation_id), 86400)
+    except Exception:
+        pass
+
+
+def drain_pending_task_events(r: Any, user_id: str, conversation_id: str) -> List[Dict[str, Any]]:
+    """一次性取出并清空队列。drain 后不留尾巴。"""
+    if r is None or not user_id or not conversation_id:
+        return []
+    key = pending_task_events_key(user_id, conversation_id)
+    try:
+        # LRANGE + DELETE 不是原子；用 pipeline 让两步紧贴
+        pipe = r.pipeline(transaction=True)
+        pipe.lrange(key, 0, -1)
+        pipe.delete(key)
+        results = pipe.execute()
+        raw_list = results[0] if results else []
+    except Exception:
+        return []
+    out: List[Dict[str, Any]] = []
+    for raw in raw_list or []:
+        s = _decode_redis(raw)
+        if not s:
+            continue
+        try:
+            d = json.loads(s)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(d, dict):
+            out.append(d)
+    return out
+
+
 def pop_root_meta_skill_user_injection(r: Any, conv_key: str) -> Optional[str]:
     """
     从会话根 meta JSON 读出并移除 active_skill_user_injection，同时清空 active_skill_prompt。
