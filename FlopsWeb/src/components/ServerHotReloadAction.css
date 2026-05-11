@@ -1,0 +1,186 @@
+/* ═══════════════════ Server Hot Reload Action (shared) ═══════════════════ */
+
+.server-hot-reload-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  vertical-align: middle;
+}
+
+/* ── 触发按钮基本样式 ───────────────────────────────────────────── */
+
+.server-hot-reload-trigger {
+  cursor: pointer;
+  font-weight: 600;
+  transition: background-color 0.15s, color 0.15s, border-color 0.15s;
+}
+.server-hot-reload-trigger:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+/* variant=button：admin 服务器管理面板用的深灰块按钮 */
+.server-hot-reload-trigger--button {
+  background: #18181b;
+  color: #fff;
+  border: 1px solid #18181b;
+  padding: 8px 16px;
+  border-radius: 8px;
+  font-size: 13px;
+}
+.server-hot-reload-trigger--button:hover:not(:disabled) { background: #27272a; border-color: #27272a; }
+.server-hot-reload-trigger--button:disabled { background: #18181b; }
+
+/* variant=link：版本历史 modal 顶条用的紧凑链接按钮 */
+.server-hot-reload-trigger--link {
+  background: transparent;
+  color: #3f3f46;
+  border: none;
+  padding: 0;
+  font-size: 12.5px;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  text-decoration-thickness: 1px;
+  text-decoration-color: rgba(63, 63, 70, 0.45);
+  font-weight: 500;
+}
+.server-hot-reload-trigger--link:hover:not(:disabled) {
+  color: #18181b;
+  text-decoration-color: #18181b;
+}
+
+/* ── 状态提示 ─────────────────────────────────────────────────── */
+
+.server-hot-reload-status {
+  font-size: 12.5px;
+  font-weight: 500;
+}
+.server-hot-reload-status--ok { color: #047857; }
+.server-hot-reload-status--err { color: #b91c1c; }
+
+/* ── 问号 hover 提示卡（自绘，非系统 title tooltip） ───────────── */
+
+/* 问号本身：默认光标（不变 pointer）——它不是"可点击操作"，只是悬浮看说明 */
+.server-hot-reload-help {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 1;
+  color: #9ca3af;
+  background: transparent;
+  border: 1px solid #cbd5e1;
+  border-radius: 50%;
+  cursor: default;
+  position: relative;
+  user-select: none;
+  vertical-align: middle;
+}
+.server-hot-reload-help:hover { color: #64748b; border-color: #94a3b8; }
+
+/* 提示卡：position:absolute 到问号下方，hover 才出现；
+   pointer-events:none 避免卡片自身夺取 hover；问号本身保持 hover 状态即可。 */
+.server-hot-reload-help-card {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  width: 280px;
+  background: var(--color-bg, #fff);
+  color: var(--color-text, #3f3f46);
+  font-size: 12px;
+  line-height: 1.6;
+  font-weight: 400;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--color-border, #e5e7eb);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.12);
+  opacity: 0;
+  visibility: hidden;
+  transform: translateY(-2px);
+  transition: opacity 0.12s, transform 0.12s, visibility 0.12s;
+  pointer-events: none;
+  z-index: 11050;
+  text-align: left;
+}
+.server-hot-reload-help-card code {
+  background: var(--color-bg-muted, #f4f4f5);
+  padding: 0 4px;
+  border-radius: 3px;
+  font-size: 11.5px;
+}
+.server-hot-reload-help:hover .server-hot-reload-help-card,
+.server-hot-reload-help:focus-within .server-hot-reload-help-card {
+  opacity: 1;
+  visibility: visible;
+  transform: translateY(0);
+}
+
+/* ── 确认弹窗（portal 到 document.body；z-index 11000 高于 Settings 10020 / 10050）── */
+
+.server-hot-reload-confirm-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 11000;
+  background: rgba(15, 23, 42, 0.55);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  box-sizing: border-box;
+}
+
+.server-hot-reload-confirm {
+  background: var(--color-bg, #fff);
+  border: 1px solid var(--color-border, #e5e7eb);
+  border-radius: 12px;
+  padding: 22px 24px;
+  max-width: 460px;
+  width: 100%;
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.2);
+}
+
+.server-hot-reload-confirm h3 {
+  margin: 0 0 10px;
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--color-text-strong, #18181b);
+}
+.server-hot-reload-confirm p {
+  margin: 0 0 18px;
+  color: var(--color-text, #3f3f46);
+  font-size: 13.5px;
+  line-height: 1.6;
+}
+
+.server-hot-reload-confirm-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+}
+
+.server-hot-reload-confirm-cancel {
+  padding: 7px 14px;
+  border-radius: 6px;
+  border: 1px solid var(--color-border, #d4d4d8);
+  background: var(--color-bg, #fff);
+  cursor: pointer;
+  font-size: 13px;
+  color: var(--color-text, #3f3f46);
+}
+.server-hot-reload-confirm-cancel:hover { background: var(--color-bg-muted, #f4f4f5); }
+
+.server-hot-reload-confirm-ok {
+  padding: 7px 14px;
+  border-radius: 6px;
+  border: 1px solid #18181b;
+  background: #18181b;
+  color: #fff;
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 600;
+}
+.server-hot-reload-confirm-ok:hover { background: #27272a; border-color: #27272a; }

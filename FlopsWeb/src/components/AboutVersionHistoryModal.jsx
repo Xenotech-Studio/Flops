@@ -19,14 +19,14 @@ function compareSemver(a, b) {
   return 0;
 }
 
-function ChangelogTimeline({ entries, emptyText, currentVersion }) {
+function ChangelogTimeline({ entries, emptyText, currentVersion, topRightSlot }) {
   const list = Array.isArray(entries) ? entries : [];
   if (!list.length) {
     return <div className="about-version-history-modal__empty">{emptyText}</div>;
   }
   return (
     <ul className="about-version-history-modal__entries">
-      {list.map((entry) => {
+      {list.map((entry, idx) => {
         // currentVersion 仅 web/server tab 提供（语义为"上次 tag 的版本"）；
         // 该条目版本 > currentVersion → 处于"未打 tag"的迭代中状态，标注 (迭代中)。
         // desktop/cli/core 不提供 currentVersion，永远不显示该标注（它们的 version 始终跟 tag 同步）。
@@ -34,6 +34,8 @@ function ChangelogTimeline({ entries, emptyText, currentVersion }) {
           currentVersion && entry?.version
             ? compareSemver(entry.version, currentVersion) > 0
             : false;
+        // topRightSlot 只挂在第一条（顶部最新版本）的 entry-head 右侧——比如
+        // server tab 的"热重载服务器"按钮就借此跟版本号/日期同行右对齐。
         return (
           <li key={entry.version} className="about-version-history-modal__entry">
             <div className="about-version-history-modal__entry-head">
@@ -44,6 +46,9 @@ function ChangelogTimeline({ entries, emptyText, currentVersion }) {
                 ) : null}
               </span>
               <span className="about-version-history-modal__entry-date">{entry.date || ''}</span>
+              {idx === 0 && topRightSlot ? (
+                <span className="about-version-history-modal__entry-top-right">{topRightSlot}</span>
+              ) : null}
             </div>
             <ul className="about-version-history-modal__entry-changes">
               {(entry.changes || []).map((c, i) => (
@@ -72,8 +77,9 @@ function ChangelogTimeline({ entries, emptyText, currentVersion }) {
  *   error?: string,
  *   emptyText?: string,         // 自定义空状态文案（覆盖默认"暂无更新记录"）
  *   note?: React.ReactNode,     // 列表上方附加说明（例如"Mobile v0.x.y · 暂无 changelog"）
- *   currentVersion?: string     // 仅 web/server 等"changelog 可领先 tag"的端提供：上次 tag 的版本号；
+ *   currentVersion?: string,    // 仅 web/server 等"changelog 可领先 tag"的端提供：上次 tag 的版本号；
  *                               // 大于此值的 entries 会被标注为"（迭代中）"
+ *   topRightSlot?: React.ReactNode,  // 顶条 entry-head 右侧的可选挂载点（例：server tab 的"热重载服务器"按钮）
  * }>} props.tabs
  */
 export default function AboutVersionHistoryModal({ open, onClose, initialTab, tabs }) {
@@ -158,6 +164,7 @@ export default function AboutVersionHistoryModal({ open, onClose, initialTab, ta
                     active.emptyText || (active.loading ? '加载中…' : '暂无更新记录')
                   }
                   currentVersion={active.currentVersion}
+                  topRightSlot={active.topRightSlot}
                 />
               </>
             )

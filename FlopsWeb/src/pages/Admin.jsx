@@ -3,6 +3,7 @@ import { useNavigate, useSearchParams } from 'react-router-dom';
 import { Check, X, Trash2, Download, FileText, Copy, Image, ScanText, ChevronDown } from 'lucide-react';
 import { useAuthContext, EditProfileModal } from '../userSystem/app/index.js';
 import AccountMenu from '../components/AccountMenu';
+import ServerHotReloadAction from '../components/ServerHotReloadAction.jsx';
 import { ADMIN_USER_IDS } from '../constants.js';
 import './Admin.css';
 
@@ -5235,12 +5236,6 @@ function ServerManagementPanel({ getAuthHeaders }) {
   const [loading, setLoading] = useState(false);
   const [nowTick, setNowTick] = useState(Date.now());
 
-  const [confirmOpen, setConfirmOpen] = useState(false);
-  const [reloadStatus, setReloadStatus] = useState(null); // {kind: 'idle'|'triggering'|'waiting'|'done'|'error', detail?}
-
-  const startedAtBeforeReloadRef = useRef(null);
-  const waitPollRef = useRef(null);
-
   const fetchInfo = useCallback(async () => {
     setLoading(true);
     setInfoErr(null);
@@ -5266,46 +5261,6 @@ function ServerManagementPanel({ getAuthHeaders }) {
     return () => clearInterval(t);
   }, []);
 
-  useEffect(() => () => {
-    if (waitPollRef.current) {
-      clearInterval(waitPollRef.current);
-      waitPollRef.current = null;
-    }
-  }, []);
-
-  const handleReloadConfirm = async () => {
-    setConfirmOpen(false);
-    startedAtBeforeReloadRef.current = info?.started_at || null;
-    setReloadStatus({ kind: 'triggering' });
-    try {
-      const r = await fetch('/api/admin/reload-server', {
-        method: 'POST',
-        headers: { ...getAuthHeaders() },
-      });
-      const d = await r.json().catch(() => ({}));
-      if (!r.ok) throw new Error(d?.detail || d?.error || `HTTP ${r.status}`);
-      setReloadStatus({ kind: 'waiting', detail: d });
-      // 轮询 /api/server-info：started_at 变了即视为新 worker 已上线。
-      let elapsed = 0;
-      waitPollRef.current = setInterval(async () => {
-        elapsed += 1;
-        const fresh = await fetchInfo();
-        if (fresh && fresh.started_at && fresh.started_at !== startedAtBeforeReloadRef.current) {
-          clearInterval(waitPollRef.current);
-          waitPollRef.current = null;
-          setReloadStatus({ kind: 'done', detail: { newStartedAt: fresh.started_at } });
-        } else if (elapsed > 30) {
-          clearInterval(waitPollRef.current);
-          waitPollRef.current = null;
-          setReloadStatus({ kind: 'error', detail: '30 秒内未检测到新 worker 上线；可能 reload 未生效' });
-        }
-      }, 1000);
-    } catch (e) {
-      setReloadStatus({ kind: 'error', detail: e?.message || String(e) });
-    }
-  };
-
-  const reloadRunning = reloadStatus && (reloadStatus.kind === 'triggering' || reloadStatus.kind === 'waiting');
   const topChangelog = Array.isArray(info?.changelog) && info.changelog[0] ? info.changelog[0] : null;
   const lastTrig = info?.last_reload_trigger;
   // nowTick 仅为重新计算"上线 X 前"
@@ -5390,46 +5345,13 @@ function ServerManagementPanel({ getAuthHeaders }) {
           <strong> 进行中的 SSE / WebSocket 连接会断开（前端有自动重连）。</strong>
         </p>
         <div className="admin-sm-reload-actions">
-          <button
-            type="button"
-            className="admin-sm-reload-btn"
-            disabled={reloadRunning}
-            onClick={() => setConfirmOpen(true)}
-          >
-            {reloadStatus?.kind === 'triggering' ? '提交触发请求…' :
-             reloadStatus?.kind === 'waiting' ? '等待新 worker 上线…' :
-             '触发热加载'}
-          </button>
-          {reloadStatus?.kind === 'done' && (
-            <span className="admin-sm-reload-ok">
-              ✓ 新 worker 已上线（{formatIsoLocal(reloadStatus.detail?.newStartedAt)}）
-            </span>
-          )}
-          {reloadStatus?.kind === 'error' && (
-            <span className="admin-sm-reload-err">✗ {String(reloadStatus.detail)}</span>
-          )}
+          <ServerHotReloadAction
+            variant="button"
+            getAuthHeaders={getAuthHeaders}
+            onReloaded={() => { void fetchInfo(); }}
+          />
         </div>
       </section>
-
-      {confirmOpen && (
-        <div className="modal-overlay" onClick={() => setConfirmOpen(false)}>
-          <div className="modal-content admin-sm-confirm-modal" onClick={(e) => e.stopPropagation()}>
-            <h3>确认触发热加载？</h3>
-            <p>
-              所有进行中的 SSE / WebSocket 连接会断开。Worker 进程会被 kill 后由 uvicorn 重新派生，
-              一般 1–3 秒内恢复对外服务。
-            </p>
-            <div className="admin-sm-confirm-actions">
-              <button type="button" className="admin-sm-confirm-cancel" onClick={() => setConfirmOpen(false)}>
-                取消
-              </button>
-              <button type="button" className="admin-sm-confirm-ok" onClick={handleReloadConfirm}>
-                确认热加载
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
     </div>
   );
 }
