@@ -2836,9 +2836,10 @@ body:has(.resizer:active) {
   margin-bottom: 18px;
 }
 
+/* 手动热加载 section：黑白主题——跟其它 section 共用 .admin-sm-section 的边框 / 背景，
+   不再用琥珀色警告色。需要 emphasize 时靠内容（hint 里的 <strong>）而不是块底色。 */
 .admin-sm-section--reload {
-  border-color: #fcd34d;
-  background: #fffbeb;
+  /* 不再覆盖底色与边框；保持 .admin-sm-section 默认。 */
 }
 
 .admin-sm-section-head {
@@ -2939,17 +2940,17 @@ body:has(.resizer:active) {
 
 .admin-sm-reload-hint {
   font-size: 13px;
-  color: #78350f;
+  color: var(--color-text, #3f3f46);
   line-height: 1.6;
   margin: 0 0 14px;
 }
 .admin-sm-reload-hint code {
-  background: #fef3c7;
+  background: var(--color-bg-muted, #f4f4f5);
   padding: 1px 5px;
   border-radius: 3px;
   font-size: 12.5px;
 }
-.admin-sm-reload-hint strong { color: #92400e; }
+.admin-sm-reload-hint strong { color: var(--color-text-strong, #18181b); font-weight: 600; }
 
 .admin-sm-reload-actions {
   display: flex;
@@ -2958,64 +2959,4 @@ body:has(.resizer:active) {
   flex-wrap: wrap;
 }
 
-.admin-sm-reload-btn {
-  background: #d97706;
-  color: #fff;
-  border: 1px solid #b45309;
-  padding: 8px 16px;
-  border-radius: 8px;
-  font-size: 13px;
-  font-weight: 600;
-  cursor: pointer;
-  transition: background-color 0.15s;
-}
-.admin-sm-reload-btn:hover:not(:disabled) { background: #b45309; }
-.admin-sm-reload-btn:disabled { opacity: 0.6; cursor: not-allowed; background: #d97706; }
-
-.admin-sm-reload-ok { color: #047857; font-size: 13px; font-weight: 500; }
-.admin-sm-reload-err { color: #b91c1c; font-size: 13px; font-weight: 500; }
-
-.admin-sm-confirm-modal {
-  max-width: 460px;
-  padding: 22px 24px;
-}
-.admin-sm-confirm-modal h3 {
-  margin: 0 0 10px;
-  font-size: 16px;
-  font-weight: 600;
-}
-.admin-sm-confirm-modal p {
-  margin: 0 0 18px;
-  color: var(--color-text, #3f3f46);
-  font-size: 13.5px;
-  line-height: 1.6;
-}
-
-.admin-sm-confirm-actions {
-  display: flex;
-  justify-content: flex-end;
-  gap: 10px;
-}
-
-.admin-sm-confirm-cancel {
-  padding: 7px 14px;
-  border-radius: 6px;
-  border: 1px solid var(--color-border, #d4d4d8);
-  background: var(--color-bg, #fff);
-  cursor: pointer;
-  font-size: 13px;
-  color: var(--color-text, #3f3f46);
-}
-.admin-sm-confirm-cancel:hover { background: var(--color-bg-muted, #f4f4f5); }
-
-.admin-sm-confirm-ok {
-  padding: 7px 14px;
-  border-radius: 6px;
-  border: 1px solid #b45309;
-  background: #d97706;
-  color: #fff;
-  cursor: pointer;
-  font-size: 13px;
-  font-weight: 600;
-}
-.admin-sm-confirm-ok:hover { background: #b45309; }
+/* 触发按钮 + 状态 + 确认弹窗的样式集中在 ServerHotReloadAction.css；这里只保留容器布局。 */

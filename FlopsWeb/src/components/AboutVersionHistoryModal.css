@@ -185,6 +185,17 @@
   font-variant-numeric: tabular-nums;
 }
 
+/* 顶条 entry-head 右侧挂件（如 server tab 的"热重载服务器"按钮）：
+   margin-left: auto 把它推到 flex 行尾；align-self: center 让按钮跟版本号视觉对齐
+   （而非 baseline 跟随，避免按钮文字基线诡异下挫）。 */
+.about-version-history-modal__entry-top-right {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  align-self: center;
+  gap: 8px;
+}
+
 /* bullet 用 disc inside（而非 outside + padding-left）：marker 与文字一同从 ul 内容起点开始；
    再给一个 4px 左 padding，让圆点稍微离开 16px 基线、视觉上不顶到 version 文本的字根上 */
 .about-version-history-modal__entry-changes {

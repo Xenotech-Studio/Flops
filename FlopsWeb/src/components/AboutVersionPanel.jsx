@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 // FlopsWeb 顶层 changelog.json：与 vite.config.js / package.json 一起，跟前端代码（src/）保持一层目录区分
 import webChangelog from '../../changelog.json';
 import AboutVersionHistoryModal from './AboutVersionHistoryModal.jsx';
+import ServerHotReloadAction from './ServerHotReloadAction.jsx';
 import './AboutVersionPanel.css';
 
 /* vite 在 vite.config.js 通过 define: { __WEB_VERSION__: ... } 注入；运行时直接读字符串。 */
@@ -258,6 +259,9 @@ export default function AboutVersionPanel() {
         loading: serverLoading,
         error: serverError,
         currentVersion: serverInfo?.server_version || '',
+        // 仅超管渲染（组件内部判定 ADMIN_USER_IDS，非超管自动 null）。
+        // variant=link 让按钮跟版本号同行右对齐时不喧宾夺主。
+        topRightSlot: <ServerHotReloadAction variant="link" />,
       },
       {
         id: 'desktop',
