@@ -341,6 +341,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
    * 值为 conversation_id 字符串时表示对该 id 跳过 loadConversation。
    */
   const deferConversationGetUntilStreamDoneRef = useRef(null);
+  /** 已经 GET 加载完成的会话 id；用于跳过同一会话的重复全量拉取（如 effect 因别的依赖抖动 re-fire） */
+  const loadedConversationIdRef = useRef(null);
   /** 由 handleNewChat({ flowtaskProjectId, flowtaskFolderId }) 设置；落地页发送首条消息时随 POST /api/conversations 一并提交后清空 */
   const pendingNewChatFlowtaskProjectIdRef = useRef(null);
   const pendingNewChatFlowtaskFolderIdRef = useRef(null);
@@ -1657,14 +1659,21 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
 
     const loadConversation = async () => {
       if (!rid) {
+        loadedConversationIdRef.current = null;
         setConversationFetchLoading(false);
         setConversation(null);
         setMessages([]);
         setMessageWindowMeta(null);
         return;
       }
+      // 同一会话已经加载过：effect 因别的 dep 抖动 re-fire 时不重抓、不清空（如打开设置遮罩切 tab 等场景）
+      if (loadedConversationIdRef.current === rid) {
+        setConversationFetchLoading(false);
+        return;
+      }
       // 首条消息创建会话后的路由切换：保留本地乐观状态，不阻塞在 GET（见 deferConversationGetUntilStreamDoneRef 注释）
       if (deferConversationGetUntilStreamDoneRef.current === rid) {
+        loadedConversationIdRef.current = rid;
         setConversationFetchLoading(false);
         return;
       }
@@ -1681,6 +1690,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         const data = await response.json();
         if (conversationIdRef.current !== rid) return;
         setConversation(data);
+        loadedConversationIdRef.current = rid;
         applyMessageWindowFromApiPayload(setMessageWindowMeta, data);
         let localMsgs = rawMessagesToLocal(data.messages || []);
         if (data.active_chat_v2_run_id) {
