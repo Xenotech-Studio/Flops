@@ -1996,15 +1996,13 @@ body:has(.resizer:active) {
 .admin-vision-cap-icon-wrap--struck::after {
   content: '';
   position: absolute;
-  top: 0;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  margin: auto;
-  width: 1.1rem;
-  height: 1.1px;
+  top: 50%;
+  left: 50%;
+  width: 1rem;
+  height: 1.5px;
   background: #94a3b8;
-  transform: rotate(-45deg);
+  transform: translate(-50%, -50%) rotate(-45deg);
+  transform-origin: center;
   border-radius: 1px;
   pointer-events: none;
 }
