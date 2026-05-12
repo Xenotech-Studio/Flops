@@ -115,10 +115,31 @@ function VisionCapabilityIcon({ supported, tested, Icon, label }) {
 }
 
 /** 用于摘要行配色：合格绿、失败/错误红、其余灰 */
+/** 该分支是否「跑通了」——后端返回 persisted=false 即代表调用失败 / 上游空回包，不应作为能力评判。 */
+function visionTestOutcomeIsSkipped(st) {
+  if (!st || st.status !== 'done') return false;
+  const d = st.data || {};
+  for (const k of [
+    'model_basic_text',
+    'model_image_understanding',
+    'model_text_reading',
+    'model_thinking_adaptive',
+    'model_thinking_effort',
+    'model_thinking_disabled',
+  ]) {
+    const sub = d[k];
+    if (sub && sub.persisted === false && sub.skip_reason) return true;
+  }
+  return false;
+}
+
 function visionTestOutcomeSummaryTone(st) {
   if (!st) return 'muted';
   if (st.status === 'loading') return 'loading';
-  if (st.status === 'error' || st.data?.ok === false) return 'fail';
+  // 跑没跑通的失败用 muted，不要红色 fail（避免误读为「模型不行」）
+  if (st.status === 'error') return 'muted';
+  if (visionTestOutcomeIsSkipped(st)) return 'muted';
+  if (st.data?.ok === false) return 'fail';
   const d = st.data || {};
   if (d.pass === true) return 'pass';
   if (d.pass === false) return 'fail';
@@ -147,9 +168,10 @@ function VisionTestOutcomeSummaryColored({ st }) {
 function visionTestOutcomeSummaryLine(st) {
   if (!st) return '—';
   if (st.status === 'loading') return '运行中…';
-  // 上游 HTTP 报错 / 后端 ok:false：调用本身没跑通 → 视为该能力不支持
-  if (st.status === 'error') return '不支持';
-  if (st.data?.ok === false) return '不支持';
+  // HTTP 报错 / 上游空回包：调用本身没跑通，不是能力问题
+  if (st.status === 'error') return '调用失败';
+  if (visionTestOutcomeIsSkipped(st)) return '调用失败';
+  if (st.data?.ok === false) return '调用失败';
   const d = st.data || {};
   if (d.pass === true) return '合格';
   if (d.pass === false) return '未通过';
