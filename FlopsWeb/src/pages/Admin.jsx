@@ -1,6 +1,18 @@
 import { useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
-import { Check, X, Trash2, Download, FileText, Copy, Image, ScanText, Brain, ChevronDown } from 'lucide-react';
+import {
+  Check,
+  X,
+  Trash2,
+  Download,
+  FileText,
+  Copy,
+  Image,
+  ScanText,
+  Brain,
+  MessageSquare,
+  ChevronDown,
+} from 'lucide-react';
 import { useAuthContext, EditProfileModal } from '../userSystem/app/index.js';
 import AccountMenu from '../components/AccountMenu';
 import ServerHotReloadAction from '../components/ServerHotReloadAction.jsx';
@@ -246,13 +258,14 @@ function VisionTestOutcomeExpanded({ st }) {
 
 function visionTestModelCombinedTitle(st) {
   if (!st || st.status !== 'done') return '';
+  const basic = visionTestOutcomeSummaryLine(st.basic ?? null);
   const img = visionTestOutcomeSummaryLine(st.image ?? null);
   const txt = visionTestOutcomeSummaryLine(st.text ?? null);
   const thk = visionTestOutcomeSummaryLine(st.thinking ?? null);
-  return `读图：${img}\n字读：${txt}\n思考：${thk}\n\n展开查看三项完整回复、评委说明与 run_id 等`;
+  return `基本：${basic}\n读图：${img}\n字读：${txt}\n思考：${thk}\n\n展开查看各分项完整回复、评委说明与 run_id 等`;
 }
 
-/** 每个模型一行：折叠为读图+字读+思考合并摘要；展开内分块展示详情 */
+/** 每个模型一行：折叠为合并摘要；展开内分块展示详情 */
 function AdminVisionTestModelOutcome({ st }) {
   if (!st) {
     return <span className="admin-vision-test-muted admin-vision-test-result-one-line">—</span>;
@@ -260,7 +273,7 @@ function AdminVisionTestModelOutcome({ st }) {
   if (st.status === 'loading') {
     return (
       <span className="admin-vision-test-muted admin-vision-test-result-one-line">
-        读图 / 字读 / 思考 并行测试中…
+        基本 / 读图 / 字读 / 思考 并行测试中…
       </span>
     );
   }
@@ -283,6 +296,9 @@ function AdminVisionTestModelOutcome({ st }) {
           title={visionTestModelCombinedTitle(st)}
         >
           <span className="admin-vision-test-result-summary-text">
+            <span className="admin-vision-test-sum-label">基本：</span>
+            <VisionTestOutcomeSummaryColored st={st.basic} />
+            <span className="admin-vision-test-sum-sep"> · </span>
             <span className="admin-vision-test-sum-label">读图：</span>
             <VisionTestOutcomeSummaryColored st={st.image} />
             <span className="admin-vision-test-sum-sep"> · </span>
@@ -296,6 +312,14 @@ function AdminVisionTestModelOutcome({ st }) {
         </summary>
         <div className="admin-vision-test-result-expanded">
           <div className="admin-vision-test-model-branches">
+            <div className="admin-vision-test-model-branch">
+              <div
+                className={`admin-vision-test-model-branch-h admin-vision-test-model-branch-h--${visionTestOutcomeSummaryTone(st.basic)}`}
+              >
+                基本
+              </div>
+              <VisionTestOutcomeExpanded st={st.basic} />
+            </div>
             <div className="admin-vision-test-model-branch">
               <div
                 className={`admin-vision-test-model-branch-h admin-vision-test-model-branch-h--${visionTestOutcomeSummaryTone(st.image)}`}
@@ -333,7 +357,8 @@ function mergeVisionCatalogCapabilityRow(row, data) {
   const mi = data.model_image_understanding;
   const mt = data.model_text_reading;
   const mh = data.model_thinking;
-  if (!(mi?.persisted || mt?.persisted || mh?.persisted)) return row;
+  const mb = data.model_basic_text;
+  if (!(mi?.persisted || mt?.persisted || mh?.persisted || mb?.persisted)) return row;
   const next = { ...row };
   if (mi?.persisted) {
     next.supports_image_understanding = !!mi.supports_image_understanding;
@@ -349,6 +374,11 @@ function mergeVisionCatalogCapabilityRow(row, data) {
     next.supports_thinking = !!mh.supports_thinking;
     next.thinking_updated_at = mh.updated_at ?? null;
     next.thinking_last_run_id = mh.last_vision_test_run_id ?? null;
+  }
+  if (mb?.persisted) {
+    next.supports_basic_text = !!mb.supports_basic_text;
+    next.basic_text_updated_at = mb.updated_at ?? null;
+    next.basic_text_last_run_id = mb.last_vision_test_run_id ?? null;
   }
   return next;
 }
@@ -1929,12 +1959,14 @@ function Admin() {
         return { testKind, resOk: res.ok, data };
       };
       try {
-        const [img, txt, thk] = await Promise.all([
+        const [basic, img, txt, thk] = await Promise.all([
+          runOne('basic_text'),
           runOne('image_understanding'),
           runOne('text_reading'),
           runOne('thinking'),
         ]);
         const labelByKind = {
+          basic_text: '基本',
           image_understanding: '读图',
           text_reading: '字读',
           thinking: '思考',
@@ -1953,6 +1985,7 @@ function Admin() {
           ...p,
           [id]: {
             status: 'done',
+            basic: toBranch(basic),
             image: toBranch(img),
             text: toBranch(txt),
             thinking: toBranch(thk),
@@ -1965,6 +1998,7 @@ function Admin() {
             models: prev.models.map((r) => {
               if (r.model_id !== id) return r;
               let next = r;
+              if (basic.resOk) next = mergeVisionCatalogCapabilityRow(next, basic.data);
               if (img.resOk) next = mergeVisionCatalogCapabilityRow(next, img.data);
               if (txt.resOk) next = mergeVisionCatalogCapabilityRow(next, txt.data);
               if (thk.resOk) next = mergeVisionCatalogCapabilityRow(next, thk.data);
@@ -3405,6 +3439,12 @@ function Admin() {
                             {visionCatalog.thinking_user_prompt || ''}
                           </pre>
                         </div>
+                        <div className="admin-vision-test-prompt-preview">
+                          <span className="admin-vision-test-meta-k">基本文字输出（无图；仅判回复非空，作为「已测过」证明）</span>
+                          <pre className="admin-vision-test-prompt-pre">
+                            {visionCatalog.basic_text_user_prompt || ''}
+                          </pre>
+                        </div>
                         {visionCatalog.image_understanding_note ? (
                           <p className="admin-vision-test-filter-hint">{visionCatalog.image_understanding_note}</p>
                         ) : null}
@@ -3424,10 +3464,10 @@ function Admin() {
                           <th className="admin-vision-test-data-table-fit">model_id</th>
                           <th
                             className="admin-vision-test-data-table-fit admin-vision-test-cap-col"
-                            title="左起：读图（场景理解）、图中文字认读、思考（reasoning_content）"
+                            title="左起：基本文字输出（证明测过）、读图（场景理解）、图中文字认读、思考（reasoning_content）"
                           >
                             <span className="admin-vision-test-cap-col-title">后端能力</span>
-                            <span className="admin-vision-test-cap-col-hint">读图 · 图中认读 · 思考</span>
+                            <span className="admin-vision-test-cap-col-hint">基本 · 读图 · 图中认读 · 思考</span>
                           </th>
                           <th className="admin-vision-test-data-table-fit">操作</th>
                           <th className="admin-vision-test-data-table-result">结果</th>
@@ -3453,6 +3493,11 @@ function Admin() {
                                   {mid}
                                 </td>
                                 <td className="admin-vision-test-data-table-fit admin-vision-test-cap-icons-cell">
+                                  <VisionCapabilityIcon
+                                    supported={!!row.supports_basic_text}
+                                    Icon={MessageSquare}
+                                    label="基本文字输出（证明已测过）"
+                                  />
                                   <VisionCapabilityIcon
                                     supported={!!row.supports_image_understanding}
                                     Icon={Image}
