@@ -180,6 +180,47 @@ def _detect_thinking_profile(model_id: str) -> str:
     return "effort_default"
 
 
+def thinking_kwargs_force(model_id: str, mode: str) -> Dict[str, Any]:
+    """
+    管理端能力测试用：**强制**按指定 mode 构造 thinking 参数（无视 effort_default fallback）。
+
+    - ``mode == "adaptive"``：尽量给出该供应商的"模型自决"信号。
+      没有原生 adaptive 信号的供应商（OpenAI o-系、Mistral 等）返回 ``{}``——本测试本来就只测原生支持。
+    - ``mode == "effort"``：强制发 ``reasoning_effort=high`` + ``drop_params=True``，
+      让 litellm 翻译成各家的固定预算配置（``thinking.enabled + budget_tokens=N`` 等）。
+    """
+    mid = str(model_id or "").strip().lower()
+    norm = mid.replace("_", ".").replace("-", ".")
+    if not mid:
+        return {}
+
+    if mode == "effort":
+        # 强制固定档位；不识别 reasoning_effort 的供应商会被 drop_params 静默丢弃
+        return {"reasoning_effort": "high", "drop_params": True}
+
+    if mode != "adaptive":
+        return {}
+
+    # adaptive：按供应商挑出最贴近"模型自决"的开关
+    profile = _detect_thinking_profile(model_id)
+
+    if profile == "claude_adaptive":
+        return {"extra_body": {"thinking": {"type": "adaptive"}}, "drop_params": True}
+    if profile == "gemini_dynamic":
+        return {"extra_body": {"thinkingConfig": {"thinkingBudget": -1}}, "drop_params": True}
+    if profile == "dashscope_qwen3_on":
+        # 不设 budget = 默认上限 = 模型自决
+        return {"extra_body": {"enable_thinking": True}}
+    if profile == "thinking_enabled_block":
+        # 开 thinking、不设 budget = 模型自决（DeepSeek / GLM 等）
+        return {"extra_body": {"thinking": {"type": "enabled"}}, "drop_params": True}
+    if profile == "always_on_no_knob":
+        # 模型本就永远思考，等同于"自决"
+        return {}
+    # 其余（effort_default / no_thinking_support）：没有"自决"信号可发
+    return {}
+
+
 def thinking_kwargs_for_model(model_id: str) -> Dict[str, Any]:
     """
     返回应合并进 ``litellm.acompletion(**kw)`` 的思考参数。

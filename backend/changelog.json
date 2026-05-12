@@ -3,6 +3,7 @@
     "version": "0.1.3",
     "date": "2026-05-12",
     "changes": [
+      "能力测试 thinking 拆分为自适应思考（强制原生 adaptive）与指定强度思考（强制 reasoning_effort=high）两个子项",
       "能力测试加 basic_text 分支：仅判回复非空，作为「这个模型我测过」的最低证明",
       "思考开关按供应商映射到原生 adaptive：Claude 4.6+ thinking.adaptive / Gemini 2.5 budget=-1 / DeepSeek+GLM thinking.enabled / Qwen3 enable_thinking 等",
       "能力测试加 thinking 分支：纯检测 reasoning_content 是否非空，无图、无 LLM 裁判",
