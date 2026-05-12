@@ -31,3 +31,64 @@ def get_playwright_proxy(engine: str | None = None) -> dict | None:
     """Playwright 的 proxy 参数：None 表示直连，否则 {\"server\": url}。百度/B 站时强制直连。"""
     url = get_proxy_url(engine=engine)
     return {"server": url} if url else None
+
+
+# 以下供应商走直连，不注入 HTTP(S)_PROXY 给 litellm —— 直连这些国内/亚太厂商更快且不会被
+# 国际网关误判。OpenRouter / 等公共网关需要走代理才能不被区域锁。
+LLM_DIRECT_PREFIXES = (
+    "minimax/",
+    "dashscope/",
+    "deepseek/",
+    "boundlessai/",
+    "aiprimetech/",
+)
+
+
+def llm_model_needs_proxy(model_id: str) -> bool:
+    """该 logical model_id 是否需要把 HTTP(S)_PROXY 注入进程环境。"""
+    mid = str(model_id or "").strip()
+    if not mid:
+        return False
+    return not any(mid.startswith(p) for p in LLM_DIRECT_PREFIXES)
+
+
+class llm_proxy_env_for_model:
+    """
+    Context manager：在 ``with`` 块内为指定 logical model 配置 HTTP(S)_PROXY 环境变量，
+    退出时还原。需要代理的供应商（OpenRouter 等）才注入；直连供应商不动环境。
+
+    主对话路径与管理端能力测试**共用**此入口——proxy 分配规则集中在一处维护。
+
+    用法::
+
+        with llm_proxy_env_for_model("openrouter/anthropic/claude-haiku-4.5"):
+            await litellm.acompletion(...)
+    """
+
+    _KEYS = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy")
+
+    def __init__(self, model_id: str):
+        self._model_id = model_id
+        self._saved: dict[str, str | None] = {}
+        self._applied = False
+
+    def __enter__(self) -> "llm_proxy_env_for_model":
+        import os
+        proxy_url = get_proxy_url()
+        if proxy_url and llm_model_needs_proxy(self._model_id):
+            for k in self._KEYS:
+                self._saved[k] = os.environ.get(k)
+                os.environ[k] = proxy_url
+            self._applied = True
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        if not self._applied:
+            return
+        import os
+        for k, v in self._saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        self._applied = False
