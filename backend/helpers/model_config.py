@@ -375,6 +375,27 @@ def build_all_models_catalog_map() -> dict:
     return out
 
 
+# UI 上隐藏的供应商前缀（不在用户 allowlist 页 / 能力测试页等列表中显示）；
+# 后端仍能路由——已经被存在 Redis 里 / API 直传的 model_id 不会被砍掉，
+# 只是「列表不再列出，新选择不了」。
+_UI_HIDDEN_MODEL_PREFIXES: tuple[str, ...] = ("boundlessai/",)
+
+
+def filter_ui_hidden_models(catalog: dict) -> dict:
+    """从 label→id 映射中剔除属于 UI 隐藏供应商的条目。"""
+    if not _UI_HIDDEN_MODEL_PREFIXES:
+        return dict(catalog)
+    return {
+        lab: mid
+        for lab, mid in catalog.items()
+        if not any(str(mid).startswith(p) for p in _UI_HIDDEN_MODEL_PREFIXES)
+    }
+
+
+def is_ui_hidden_model_id(model_id: str) -> bool:
+    return any(str(model_id or "").startswith(p) for p in _UI_HIDDEN_MODEL_PREFIXES)
+
+
 def _label_for_model_id_in_catalog(model_id: str, catalog: dict) -> str:
     for lab, m in catalog.items():
         if m == model_id:
@@ -638,6 +659,10 @@ def get_model_config_payload(user_id: str) -> dict:
     provider_allowlist = get_user_provider_allowlist(user_id)
     selected = get_user_selected_model(user_id)
     selected_label = _label_for_model_id_in_catalog(selected, catalog)
+    # UI 隐藏供应商（BoundlessAI 等）：不在打勾列表 / 下拉里出现；后端仍可路由历史选择。
+    catalog = filter_ui_hidden_models(catalog)
+    enabled_map = filter_ui_hidden_models(enabled_map)
+    allowlist_ids = [mid for mid in allowlist_ids if not is_ui_hidden_model_id(mid)]
     return {
         "available_models": enabled_map,
         "all_models": catalog,
