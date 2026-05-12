@@ -10,7 +10,7 @@ import {
   Image,
   ScanText,
   Brain,
-  MessageSquare,
+  Type,
   ChevronDown,
 } from 'lucide-react';
 import { useAuthContext, EditProfileModal } from '../userSystem/app/index.js';
@@ -3495,7 +3495,7 @@ function Admin() {
                                 <td className="admin-vision-test-data-table-fit admin-vision-test-cap-icons-cell">
                                   <VisionCapabilityIcon
                                     supported={!!row.supports_basic_text}
-                                    Icon={MessageSquare}
+                                    Icon={Type}
                                     label="基本文字输出（证明已测过）"
                                   />
                                   <VisionCapabilityIcon
