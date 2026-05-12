@@ -3,6 +3,7 @@
     "version": "0.1.3",
     "date": "2026-05-12",
     "changes": [
+      "思考开关按供应商映射到原生 adaptive：Claude 4.6+ thinking.adaptive / Gemini 2.5 budget=-1 / DeepSeek+GLM thinking.enabled / Qwen3 enable_thinking 等",
       "能力测试加 thinking 分支：纯检测 reasoning_content 是否非空，无图、无 LLM 裁判",
       "思考开关对 dashscope / deepseek 等不识别 reasoning_effort 的供应商兼容（drop_params 兜底）",
       "全模型默认开思考，推理过程作为 thinking_delta 实时流给前端",
