@@ -1158,9 +1158,16 @@ FLOPS_VISION_TEST_THINKING_USER_PROMPT = (
     or "今天是周一。1000 天之后是周几？只需给出一个答案（如「周三」），并简单说明计算过程。"
 )
 
-# 管理端视觉测试：各 model_id 的图片理解 / 文字阅读 / 思考（Redis Hash，JSON；未记录的分项视为不支持）
+# 管理端「基本文字输出测试」：最低限度的可达性检测，用于证明这个模型我已经测过。
+# 判定标准：流式响应是否产出任何非空文本 — 不需要 LLM 裁判；几乎所有模型都会通过。
+FLOPS_VISION_TEST_BASIC_TEXT_USER_PROMPT = (
+    (os.getenv("FLOPS_VISION_TEST_BASIC_TEXT_USER_PROMPT") or "").strip()
+    or "你好，请用一句简短的中文回应即可。"
+)
+
+# 管理端能力测试：各 model_id 的多项能力（Redis Hash，JSON；未记录的分项视为不支持）
 FLOPS_MODEL_IMAGE_UNDERSTANDING_HASH = "flops:model_image_understanding"
-_VISION_TEST_KINDS = frozenset({"image_understanding", "text_reading", "thinking"})
+_VISION_TEST_KINDS = frozenset({"image_understanding", "text_reading", "thinking", "basic_text"})
 
 
 def _redis_str(v: Any) -> str:
@@ -1171,16 +1178,23 @@ def _redis_str(v: Any) -> str:
     return str(v)
 
 
-_VISION_CAP_BRANCHES: Tuple[str, ...] = ("image_understanding", "text_reading", "thinking")
+_VISION_CAP_BRANCHES: Tuple[str, ...] = (
+    "image_understanding",
+    "text_reading",
+    "thinking",
+    "basic_text",
+)
 _VISION_CAP_RESPONSE_KEY = {
     "image_understanding": "model_image_understanding",
     "text_reading": "model_text_reading",
     "thinking": "model_thinking",
+    "basic_text": "model_basic_text",
 }
 _VISION_CAP_SUPPORTS_KEY = {
     "image_understanding": "supports_image_understanding",
     "text_reading": "supports_text_reading",
     "thinking": "supports_thinking",
+    "basic_text": "supports_basic_text",
 }
 
 
@@ -8180,6 +8194,7 @@ async def admin_vision_test_catalog(user_id: str = Depends(get_current_user_id))
         iu = caps["image_understanding"]
         tr = caps["text_reading"]
         th = caps["thinking"]
+        bt = caps["basic_text"]
         models.append(
             {
                 "label": lab,
@@ -8193,6 +8208,9 @@ async def admin_vision_test_catalog(user_id: str = Depends(get_current_user_id))
                 "supports_thinking": bool(th.get("supports")),
                 "thinking_updated_at": th.get("updated_at"),
                 "thinking_last_run_id": th.get("last_run_id"),
+                "supports_basic_text": bool(bt.get("supports")),
+                "basic_text_updated_at": bt.get("updated_at"),
+                "basic_text_last_run_id": bt.get("last_run_id"),
             }
         )
     return {
@@ -8203,9 +8221,10 @@ async def admin_vision_test_catalog(user_id: str = Depends(get_current_user_id))
         "user_prompt": FLOPS_VISION_TEST_USER_PROMPT,
         "text_reading_user_prompt": FLOPS_VISION_TEST_TEXT_READING_USER_PROMPT,
         "thinking_user_prompt": FLOPS_VISION_TEST_THINKING_USER_PROMPT,
-        "image_understanding_note": "未在 Redis 中记录过的分项视为不支持。完成对应测试（且未 skip_judge）后写入 flops:model_image_understanding（JSON：image_understanding / text_reading / thinking）。",
+        "basic_text_user_prompt": FLOPS_VISION_TEST_BASIC_TEXT_USER_PROMPT,
+        "image_understanding_note": "未在 Redis 中记录过的分项视为不支持。完成对应测试（且未 skip_judge）后写入 flops:model_image_understanding（JSON：image_understanding / text_reading / thinking / basic_text）。",
         "run_body_options": {
-            "test_kind": "image_understanding | text_reading | thinking（thinking 检测被测回复是否产出非空 reasoning_content，无图、无 LLM 裁判）",
+            "test_kind": "image_understanding | text_reading | thinking | basic_text（basic_text 仅检测被测回复非空，作为「已测过」的最低证明；thinking 检测被测回复是否产出非空 reasoning_content；两者均无图、无 LLM 裁判）",
             "simulate_full_agent_context": "bool，true 时注入与主对话相同的长 system + 当前管理员记忆/SOUL，并附带全量「已打开」工具包对应的 tools（用于复现 vision+tools 问题）",
             "save_llm_logs": "bool，默认 true；false 时不写入 logs/llm_logs_raw/admin_vision_test_*（仍返回 vision_test_run_id）",
         },
@@ -8238,7 +8257,7 @@ async def admin_vision_test_run(
     if test_kind not in _VISION_TEST_KINDS:
         raise HTTPException(
             status_code=400,
-            detail="test_kind must be image_understanding / text_reading / thinking",
+            detail="test_kind must be image_understanding / text_reading / thinking / basic_text",
         )
     skip_judge = bool(b.get("skip_judge"))
     simulate_full = bool(b.get("simulate_full_agent_context") or b.get("simulate_agent_context"))
@@ -8258,6 +8277,13 @@ async def admin_vision_test_run(
         user_prompt = FLOPS_VISION_TEST_THINKING_USER_PROMPT
         rubric = ""
         cap_branch = "thinking"
+        judge_goal = ""
+    elif test_kind == "basic_text":
+        # 基本文字输出：无图、无裁判；判定 = subject_reply 非空。仅证明「测过」。
+        image_url = ""
+        user_prompt = FLOPS_VISION_TEST_BASIC_TEXT_USER_PROMPT
+        rubric = ""
+        cap_branch = "basic_text"
         judge_goal = ""
     else:
         image_url = FLOPS_ADMIN_VISION_TEST_IMAGE_URL
@@ -8380,6 +8406,25 @@ async def admin_vision_test_run(
         }
         _flat = _persist_vision_capability(
             model_logical, cap_branch, has_thinking, vision_test_run_id=vt_run_id
+        )
+        out.update(_vision_capability_ok_response(test_kind, _flat))
+        return out
+
+    # basic_text 分支不走 LLM 裁判：纯检测 subject_reply 是否非空（证明「测过」）
+    if test_kind == "basic_text":
+        has_text = bool((subject_reply or "").strip())
+        out["pass"] = has_text
+        out["judge"] = {
+            "pass": has_text,
+            "reason": (
+                f"模型产出了 {len(subject_reply or '')} 字符的文本"
+                if has_text
+                else "模型未产出任何文本"
+            ),
+            "judge_litellm_model": "built-in (no judge)",
+        }
+        _flat = _persist_vision_capability(
+            model_logical, cap_branch, has_text, vision_test_run_id=vt_run_id
         )
         out.update(_vision_capability_ok_response(test_kind, _flat))
         return out
