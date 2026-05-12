@@ -180,155 +180,127 @@ def _detect_thinking_profile(model_id: str) -> str:
     return "effort_default"
 
 
-def thinking_kwargs_force(model_id: str, mode: str) -> Dict[str, Any]:
-    """
-    管理端能力测试用：**强制**按指定 mode 构造 thinking 参数（无视 effort_default fallback）。
+_EFFORT_LEVELS = ("low", "medium", "high")
+# 各家"档位 → token budget"映射（仅对原生支持 budget 控制的供应商有意义）
+_GEMINI_BUDGET = {"low": 2048, "medium": 8192, "high": 24576}
+_DASHSCOPE_BUDGET = {"low": 2048, "medium": 8192, "high": 16384}
 
-    OpenRouter 走它自己的 ``reasoning`` schema（{enabled, effort, max_tokens, exclude}）—— OR 把
-    各上游（Anthropic / Google / OpenAI 等）的思考语义统一到这一套。不能直接把 Anthropic-native
-    的 ``thinking.adaptive`` 等通过 ``extra_body`` 发给 OR，会出现「被接受但 reasoning 不分流」的
-    假阴性（content 里写满推理、但 reasoning_content 为空）。
 
-    aiprimetech 直连 Anthropic API → 用 Anthropic-native ``thinking`` 块。
-    其他直连家（DashScope / DeepSeek / GLM / 等）也用各家原生写法。
+def _thinking_kwargs(model_id: str, intent: str) -> Dict[str, Any]:
     """
+    主对话路径与管理端能力测试路径共用——按供应商把统一的"思考意图"翻译为该家的原生 kwargs。
+
+    ``intent`` 取值：
+      - ``"adaptive"``：纯自适应（不暗示档位，让模型完全自决）。能力测试 adaptive 列用。
+      - ``"effort:low"`` / ``"effort:medium"`` / ``"effort:high"``：偏向某一档（自适应模型仍可自决，
+        非自适应模型按档下发预算）。主对话按 config 走 ``effort:<config 档位>``；能力测试 effort 列
+        固定走 ``effort:high``。
+      - ``"off"``：强制关思考。能力测试 disabled 列用。
+
+    映射规则：
+      - ``openrouter/*``：用 OR 的 ``reasoning`` schema（{enabled, effort}），OR 会把上游 thinking 分
+        流到 ``reasoning_content`` ——不能用 Anthropic-native 的 ``thinking`` 块（会被吞）。
+      - ``aiprimetech/*`` 等直连 Anthropic：用 Anthropic-native ``thinking`` 块。
+      - DashScope / DeepSeek / GLM / Gemini-direct：用各家原生 schema。
+      - ``effort_default``（OpenAI o-/GPT-5、Mistral Small、Grok 4.3、Ollama 等）：``reasoning_effort``。
+    """
+    if intent in (None, "", "skip"):
+        return {}
+
+    profile = _detect_thinking_profile(model_id)
     mid = str(model_id or "").strip().lower()
-    norm = mid.replace("_", ".").replace("-", ".")
-    if not mid:
-        return {}
 
-    profile = _detect_thinking_profile(model_id)
-    # ------------ OpenRouter 路由：统一用 OR 的 reasoning schema ------------
+    # ---- OpenRouter：用 OR 的 reasoning schema，让 reasoning_content 正确分流 ----
     if mid.startswith("openrouter/"):
-        if profile == "no_thinking_support":
+        if profile in ("no_thinking_support", "always_on_no_knob"):
             return {}
-        if profile == "always_on_no_knob":
-            # 永远思考，且不接受 reasoning 显式开关；不传任何参数
-            return {}
-        if mode == "adaptive":
-            return {"extra_body": {"reasoning": {"enabled": True}}}
-        if mode == "effort":
-            return {"extra_body": {"reasoning": {"effort": "high"}}}
-        if mode == "disabled":
+        if intent == "off":
             return {"extra_body": {"reasoning": {"enabled": False}}}
-        return {}
+        if intent == "adaptive":
+            return {"extra_body": {"reasoning": {"enabled": True}}}
+        # effort:LEVEL
+        level = intent.split(":", 1)[1] if ":" in intent else "medium"
+        if level not in _EFFORT_LEVELS:
+            level = "medium"
+        return {"extra_body": {"reasoning": {"effort": level}}}
 
-    if mode == "effort":
-        # 按供应商挑「强制高强度思考」的原生写法——不能一刀切 reasoning_effort，因为：
-        #   - Claude 4.6+：OR / litellm 已不接受 reasoning_effort，需用 output_config.effort=high
-        #   - Gemini 2.5+：用 thinkingConfig.thinkingBudget 调高（24k）
-        #   - DashScope Qwen3：enable_thinking + 高 thinking_budget
-        #   - DeepSeek / GLM：thinking.type=enabled（无 budget 控制粒度）
-        #   - always_on / no_thinking_support：发空（前者本就过，后者本就失败）
-        #   - 其余 effort_default（OpenAI GPT-5 / o-系、Mistral Small、Grok 4.3、Ollama）才发 reasoning_effort
-        # **不加 drop_params**：让不识别原生写法的供应商直接返回 4xx，保留二元信号属性。
-        profile = _detect_thinking_profile(model_id)
-        if profile == "claude_adaptive":
-            return {"extra_body": {"thinking": {"type": "adaptive"}, "output_config": {"effort": "high"}}}
-        if profile == "gemini_dynamic":
-            return {"extra_body": {"thinkingConfig": {"thinkingBudget": 24576}}}
-        if profile == "dashscope_qwen3_on":
-            return {"extra_body": {"enable_thinking": True, "thinking_budget": 16384}}
-        if profile == "thinking_enabled_block":
-            return {"extra_body": {"thinking": {"type": "enabled"}}}
-        if profile == "always_on_no_knob":
-            # 永远思考，没有"强制更高"的概念；发空即可，测试自然过（thinking 非空）
-            return {}
-        if profile == "no_thinking_support":
-            # 不支持思考，发啥都过不了；发空避免无意义的 4xx
-            return {}
-        # OpenAI o-系 / GPT-5、Mistral Small/Medium、Grok 4.3+、Ollama
-        return {"reasoning_effort": "high"}
-
-    if mode == "disabled":
-        # 强制下发该供应商的"关思考"信号
-        profile = _detect_thinking_profile(model_id)
-        if profile == "claude_adaptive":
+    # ---- aiprimetech 等直连 Anthropic：用原生 thinking 块 ----
+    if profile == "claude_adaptive":
+        if intent == "off":
             return {"extra_body": {"thinking": {"type": "disabled"}}}
-        if profile == "gemini_dynamic":
+        if intent == "adaptive":
+            return {"extra_body": {"thinking": {"type": "adaptive"}}}
+        level = intent.split(":", 1)[1] if ":" in intent else "medium"
+        return {
+            "extra_body": {"thinking": {"type": "adaptive"}, "output_config": {"effort": level}}
+        }
+
+    # ---- Gemini 直连（非 OR）：thinkingConfig ----
+    if profile == "gemini_dynamic":
+        if intent == "off":
             return {"extra_body": {"thinkingConfig": {"thinkingBudget": 0}}}
-        if profile == "dashscope_qwen3_on":
+        if intent == "adaptive":
+            return {"extra_body": {"thinkingConfig": {"thinkingBudget": -1}}}
+        level = intent.split(":", 1)[1] if ":" in intent else "medium"
+        return {
+            "extra_body": {"thinkingConfig": {"thinkingBudget": _GEMINI_BUDGET.get(level, 8192)}}
+        }
+
+    # ---- DashScope 直连 Qwen3：enable_thinking ----
+    if profile == "dashscope_qwen3_on":
+        if intent == "off":
             return {"extra_body": {"enable_thinking": False}}
-        if profile == "thinking_enabled_block":
-            # DeepSeek / GLM 等也用 thinking.type=disabled
-            return {"extra_body": {"thinking": {"type": "disabled"}}}
-        if profile == "always_on_no_knob":
-            # 永远思考的模型：故意送 disabled 试探——上游接受就关了；不接受 4xx → 测试失败（符合预期）
-            return {"extra_body": {"thinking": {"type": "disabled"}}}
-        if profile == "no_thinking_support":
-            # 本就不思考，不发参数；测试自然 pass（reasoning_content 天然为空）
-            return {}
-        # effort_default：OpenAI / Mistral / 老 Claude / Grok 4.3 / Ollama
-        return {"reasoning_effort": "none"}
+        if intent == "adaptive":
+            return {"extra_body": {"enable_thinking": True}}
+        level = intent.split(":", 1)[1] if ":" in intent else "medium"
+        return {
+            "extra_body": {
+                "enable_thinking": True,
+                "thinking_budget": _DASHSCOPE_BUDGET.get(level, 8192),
+            }
+        }
 
-    if mode != "adaptive":
-        return {}
-
-    # adaptive：按供应商挑出最贴近"模型自决"的开关
-    profile = _detect_thinking_profile(model_id)
-
-    if profile == "claude_adaptive":
-        return {"extra_body": {"thinking": {"type": "adaptive"}}, "drop_params": True}
-    if profile == "gemini_dynamic":
-        return {"extra_body": {"thinkingConfig": {"thinkingBudget": -1}}, "drop_params": True}
-    if profile == "dashscope_qwen3_on":
-        # 不设 budget = 默认上限 = 模型自决
-        return {"extra_body": {"enable_thinking": True}}
+    # ---- DeepSeek / GLM 等：thinking.type=enabled，无 budget 粒度 ----
     if profile == "thinking_enabled_block":
-        # 开 thinking、不设 budget = 模型自决（DeepSeek / GLM 等）
-        return {"extra_body": {"thinking": {"type": "enabled"}}, "drop_params": True}
+        if intent == "off":
+            return {"extra_body": {"thinking": {"type": "disabled"}}}
+        # adaptive / effort:* 都映射到 enabled（这些家不支持 budget 调整）
+        return {"extra_body": {"thinking": {"type": "enabled"}}}
+
+    # ---- 永远思考的模型（MiniMax M2 / Kimi K2.6 / Magistral 等） ----
     if profile == "always_on_no_knob":
-        # 模型本就永远思考，等同于"自决"
-        return {}
-    # 其余（effort_default / no_thinking_support）：没有"自决"信号可发
-    return {}
-
-
-def thinking_kwargs_for_model(model_id: str) -> Dict[str, Any]:
-    """
-    返回应合并进 ``litellm.acompletion(**kw)`` 的思考参数。
-
-    ``drop_params=True`` 让 litellm 在目标供应商不识别 OpenAI 风格 ``reasoning_effort`` 时静默丢弃，
-    避免 dashscope / deepseek 等原生 API 报 ``UnsupportedParamsError``。
-    """
-    eff = effort_for_model(model_id)
-    if eff == "none":
-        return {}
-
-    profile = _detect_thinking_profile(model_id)
-
-    if profile == "claude_adaptive":
-        # Claude 4.6+ 原生 adaptive；不传 budget，让模型按 turn 难度自决
-        return {
-            "extra_body": {"thinking": {"type": "adaptive"}},
-            "drop_params": True,
-        }
-
-    if profile == "gemini_dynamic":
-        # Gemini 2.5+ dynamic thinking
-        return {
-            "extra_body": {"thinkingConfig": {"thinkingBudget": -1}},
-            "drop_params": True,
-        }
-
-    if profile == "dashscope_qwen3_on":
-        # 开 thinking、不指定 thinking_budget = 模型自决
-        return {"extra_body": {"enable_thinking": True}}
-
-    if profile == "thinking_enabled_block":
-        # DeepSeek / GLM 等：原生 thinking.type=enabled，无 budget
-        return {
-            "extra_body": {"thinking": {"type": "enabled"}},
-            "drop_params": True,
-        }
-
-    if profile == "always_on_no_knob":
-        # 模型永远思考；任何 thinking 参数都可能被供应商拒；干脆不传
+        if intent == "off":
+            # 探测：给一个 disabled 信号，上游接受则成立；不接受 4xx → 测试失败（符合"关不掉"）
+            return {"extra_body": {"thinking": {"type": "disabled"}}}
         return {}
 
     if profile == "no_thinking_support":
-        # 模型完全不支持思考；传 reasoning_effort 会 422 / 400
         return {}
 
-    # effort_default：OpenAI o-系 / Mistral Small / Grok 4.3 / 老 Claude / Ollama 等
-    return {"reasoning_effort": eff, "drop_params": True}
+    # ---- effort_default：OpenAI o-/GPT-5 / Mistral Small / Grok 4.3 / 老 Claude / Ollama 等 ----
+    if intent == "off":
+        return {"reasoning_effort": "none"}
+    if intent == "adaptive":
+        # 这些家没有"自决"开关，用 medium 当折中
+        return {"reasoning_effort": "medium", "drop_params": True}
+    level = intent.split(":", 1)[1] if ":" in intent else "medium"
+    return {"reasoning_effort": level, "drop_params": True}
+
+
+def thinking_kwargs_for_model(model_id: str) -> Dict[str, Any]:
+    """主对话路径：按 config 的 effort 档位走 ``effort:<eff>``。"""
+    eff = effort_for_model(model_id)
+    if eff == "none":
+        return {}
+    return _thinking_kwargs(model_id, f"effort:{eff}")
+
+
+def thinking_kwargs_force(model_id: str, mode: str) -> Dict[str, Any]:
+    """管理端能力测试路径：把 3 个测试 mode 映射到共享 helper 的 intent。"""
+    if mode == "adaptive":
+        return _thinking_kwargs(model_id, "adaptive")
+    if mode == "effort":
+        return _thinking_kwargs(model_id, "effort:high")
+    if mode == "disabled":
+        return _thinking_kwargs(model_id, "off")
+    return {}
