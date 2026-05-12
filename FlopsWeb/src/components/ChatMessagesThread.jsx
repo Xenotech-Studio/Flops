@@ -1,6 +1,7 @@
 import { memo } from 'react';
 import { MarkdownContent, ToolBlockRenderer, ToolPackageNavLineContent } from '../flops-chat-ui';
 import VirtualMessageList from './VirtualMessageList.jsx';
+import ThinkingBlock from './ThinkingBlock.jsx';
 import { isToolPackageNav } from '../utils/chatToolPackageNav.js';
 
 function areChatMessagesThreadPropsEqual(prev, next) {
@@ -127,6 +128,9 @@ function ChatMessagesThreadInner({
           />
         </div>
       );
+    }
+    if (block.type === 'thinking') {
+      return <ThinkingBlock key={`${keyPrefix}-thinking-${blockIdx}`} block={block} />;
     }
     if (block.type === 'document_block') {
       return (
