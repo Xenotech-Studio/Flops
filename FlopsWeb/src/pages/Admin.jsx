@@ -97,13 +97,12 @@ function adminMessageContentToPlainString(content) {
 function VisionCapabilityIcon({ supported, tested, Icon, label }) {
   // 三态：具备 / 已测且确认不具备 / 未测
   const state = supported ? 'on' : tested ? 'struck' : 'off';
-  const titleSuffix =
-    state === 'on' ? '：后端记录为具备' : state === 'struck' ? '：已测过，确认不具备' : '：未测';
+  const stateLabel = state === 'on' ? '已具备' : state === 'struck' ? '已测、不具备' : '未测';
   return (
     <span
       className={`admin-vision-cap-icon-wrap admin-vision-cap-icon-wrap--${state}`}
-      title={`${label}${titleSuffix}`}
-      aria-label={label}
+      data-tooltip={`${label} · ${stateLabel}`}
+      aria-label={`${label}：${stateLabel}`}
     >
       <Icon
         className="admin-vision-cap-icon"
@@ -3616,37 +3615,37 @@ function Admin() {
                                     supported={!!row.supports_basic_text}
                                     tested={!!row.basic_text_last_run_id}
                                     Icon={Type}
-                                    label="基本文字输出（证明已测过）"
+                                    label="基本文字输出"
                                   />
                                   <VisionCapabilityIcon
                                     supported={!!row.supports_image_understanding}
                                     tested={!!row.image_understanding_last_run_id}
                                     Icon={Image}
-                                    label="读图（场景理解）"
+                                    label="读图"
                                   />
                                   <VisionCapabilityIcon
                                     supported={!!row.supports_text_reading}
                                     tested={!!row.text_reading_last_run_id}
                                     Icon={ScanText}
-                                    label="图中文字认读（如账单数字）"
+                                    label="图中文字认读"
                                   />
                                   <VisionCapabilityIcon
                                     supported={!!row.supports_thinking_adaptive}
                                     tested={!!row.thinking_adaptive_last_run_id}
                                     Icon={Brain}
-                                    label="自适应思考（thinking.adaptive / thinkingBudget=-1 / enable_thinking 等）"
+                                    label="自适应思考"
                                   />
                                   <VisionCapabilityIcon
                                     supported={!!row.supports_thinking_effort}
                                     tested={!!row.thinking_effort_last_run_id}
                                     Icon={BrainCog}
-                                    label="指定强度思考（reasoning_effort=high）"
+                                    label="指定强度思考"
                                   />
                                   <VisionCapabilityIcon
                                     supported={!!row.supports_thinking_disabled}
                                     tested={!!row.thinking_disabled_last_run_id}
                                     Icon={Zap}
-                                    label="强制不思考（thinking.disabled / enable_thinking=false 等；判定反转）"
+                                    label="强制不思考"
                                   />
                                 </td>
                                 <td className="admin-vision-test-data-table-fit">
