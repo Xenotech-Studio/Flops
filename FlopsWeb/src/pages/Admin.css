@@ -2560,6 +2560,45 @@ body:has(.resizer:active) {
   max-height: min(40vh, 16rem);
 }
 
+/* 自适应思考子调用：易题 / 难题 各一张独立卡 */
+.admin-vision-test-subcalls {
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+}
+
+.admin-vision-test-subcall {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  padding: 0.5rem 0.6rem;
+  border: 1px solid var(--color-border, #e2e6ec);
+  border-radius: 6px;
+  background: var(--color-bg-muted, #fafbfc);
+}
+
+.admin-vision-test-subcall-h {
+  display: flex;
+  align-items: baseline;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.admin-vision-test-subcall-label {
+  font-weight: 700;
+  font-size: 0.82rem;
+  color: var(--color-text-body, #1a1a1a);
+}
+
+.admin-vision-test-subcall-prompt {
+  font-size: 0.72rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+  flex: 1;
+}
+
 .admin-vision-test-empty {
   text-align: center;
   color: var(--color-text-subtle, #666);

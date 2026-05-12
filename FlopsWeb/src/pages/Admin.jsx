@@ -244,6 +244,7 @@ function VisionTestOutcomeExpanded({ st }) {
   const replyText =
     replyRaw == null || replyRaw === '' ? '' : String(replyRaw).trim() || String(replyRaw);
   const thinkingText = visionTestFormatThinking(d.thinking);
+  const subcalls = Array.isArray(d.adaptive_subcalls) ? d.adaptive_subcalls : null;
   return (
     <div className="admin-vision-test-result-block">
       <div className="admin-vision-test-pass-row">
@@ -270,7 +271,7 @@ function VisionTestOutcomeExpanded({ st }) {
           </span>
         ) : null}
       </div>
-      {d.vision_test_run_id ? (
+      {!subcalls && d.vision_test_run_id ? (
         <div
           className="admin-vision-test-log-id"
           title={
@@ -295,20 +296,78 @@ function VisionTestOutcomeExpanded({ st }) {
           在线执行端 {d.agent_context_meta.online_executors_count ?? '—'}
         </div>
       ) : null}
-      {replyText ? (
-        <div className="admin-vision-test-reply-section">
-          <div className="admin-vision-test-reply-section-title">被测模型回复（全文）</div>
-          <pre className="admin-vision-test-reply-pre admin-vision-test-reply-pre--main">{replyText}</pre>
+      {subcalls ? (
+        <div className="admin-vision-test-subcalls">
+          {subcalls.map((sc, i) => (
+            <VisionTestAdaptiveSubcall
+              key={sc.vision_test_run_id || i}
+              subcall={sc}
+              llmLogsSaved={d.llm_logs_saved}
+            />
+          ))}
         </div>
       ) : (
-        <div className="admin-vision-test-muted admin-vision-test-reply-missing">（无 subject_reply）</div>
+        <>
+          {replyText ? (
+            <div className="admin-vision-test-reply-section">
+              <div className="admin-vision-test-reply-section-title">被测模型回复（全文）</div>
+              <pre className="admin-vision-test-reply-pre admin-vision-test-reply-pre--main">{replyText}</pre>
+            </div>
+          ) : (
+            <div className="admin-vision-test-muted admin-vision-test-reply-missing">（无 subject_reply）</div>
+          )}
+          {thinkingText ? (
+            <details className="admin-vision-test-details admin-vision-test-thinking-details">
+              <summary>思考过程 / reasoning（若有）</summary>
+              <pre className="admin-vision-test-reply-pre admin-vision-test-reply-pre--thinking">{thinkingText}</pre>
+            </details>
+          ) : null}
+        </>
       )}
-      {thinkingText ? (
-        <details className="admin-vision-test-details admin-vision-test-thinking-details">
-          <summary>思考过程 / reasoning（若有）</summary>
-          <pre className="admin-vision-test-reply-pre admin-vision-test-reply-pre--thinking">{thinkingText}</pre>
-        </details>
+    </div>
+  );
+}
+
+/** 自适应思考的子调用卡片：易题 / 难题 各一张，独立 run_id + reply + thinking */
+function VisionTestAdaptiveSubcall({ subcall, llmLogsSaved }) {
+  const reply = String(subcall.reply || '').trim();
+  const thinking = visionTestFormatThinking(subcall.thinking);
+  const thinkingLen = (subcall.thinking || '').length;
+  return (
+    <div className="admin-vision-test-subcall">
+      <div className="admin-vision-test-subcall-h">
+        <span className="admin-vision-test-subcall-label">{subcall.label}</span>
+        <span className="admin-vision-test-muted admin-vision-test-subcall-prompt" title={subcall.prompt}>
+          {subcall.prompt}
+        </span>
+      </div>
+      {subcall.vision_test_run_id ? (
+        <div
+          className="admin-vision-test-log-id"
+          title={llmLogsSaved === false ? '本次未写入 llm_logs' : 'llm_logs 目录下文件名含此 id'}
+        >
+          run_id：{subcall.vision_test_run_id}
+          {llmLogsSaved === false ? (
+            <span className="admin-vision-test-muted">（未落盘）</span>
+          ) : null}
+        </div>
       ) : null}
+      {reply ? (
+        <div className="admin-vision-test-reply-section">
+          <div className="admin-vision-test-reply-section-title">被测模型回复</div>
+          <pre className="admin-vision-test-reply-pre admin-vision-test-reply-pre--main">{reply}</pre>
+        </div>
+      ) : (
+        <div className="admin-vision-test-muted admin-vision-test-reply-missing">（无回复）</div>
+      )}
+      {thinking ? (
+        <details className="admin-vision-test-details admin-vision-test-thinking-details">
+          <summary>思考过程 / reasoning（{thinkingLen} 字）</summary>
+          <pre className="admin-vision-test-reply-pre admin-vision-test-reply-pre--thinking">{thinking}</pre>
+        </details>
+      ) : (
+        <div className="admin-vision-test-muted admin-vision-test-reply-missing">（无 reasoning）</div>
+      )}
     </div>
   );
 }

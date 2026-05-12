@@ -8420,11 +8420,13 @@ async def admin_vision_test_run(
         force_thinking_mode = "disabled"
 
     # 主对话与能力测试共用同一份 proxy 分配规则（详见 common.proxy_config）。
-    # thinking_adaptive 走双题模式（易题 + 难题），其他 test_kind 单题一次调用。
+    # thinking_adaptive 走双题模式（易题 + 难题）——两次 API call 并行发起，各自有独立 run_id。
     adaptive_easy_reply = ""
     adaptive_easy_thinking = ""
     adaptive_hard_reply = ""
     adaptive_hard_thinking = ""
+    adaptive_easy_run_id = ""
+    adaptive_hard_run_id = ""
     try:
         with llm_proxy_env_for_model(model_logical):
             if test_kind == "thinking_adaptive":
@@ -8432,8 +8434,11 @@ async def admin_vision_test_run(
                 hard_msgs = _build_msgs_for_prompt(FLOPS_VISION_TEST_THINKING_HARD_USER_PROMPT)
                 if easy_msgs is None or hard_msgs is None:
                     raise RuntimeError("组装双题上下文失败")
-                adaptive_easy_reply, adaptive_easy_thinking = await _admin_vision_test_subject_litellm_with_llm_logs(
-                    vt_run_id=vt_run_id + "_easy",
+                adaptive_easy_run_id = vt_run_id + "_easy"
+                adaptive_hard_run_id = vt_run_id + "_hard"
+                # 并行：两次独立调用同时发起，避免串行翻倍等待时间
+                easy_task = _admin_vision_test_subject_litellm_with_llm_logs(
+                    vt_run_id=adaptive_easy_run_id,
                     vision_test_kind="thinking_adaptive_easy",
                     admin_user_id=admin_uid,
                     model_logical=model_logical,
@@ -8445,8 +8450,8 @@ async def admin_vision_test_run(
                     save_llm_logs=save_llm_logs,
                     force_thinking_mode="adaptive",
                 )
-                adaptive_hard_reply, adaptive_hard_thinking = await _admin_vision_test_subject_litellm_with_llm_logs(
-                    vt_run_id=vt_run_id + "_hard",
+                hard_task = _admin_vision_test_subject_litellm_with_llm_logs(
+                    vt_run_id=adaptive_hard_run_id,
                     vision_test_kind="thinking_adaptive_hard",
                     admin_user_id=admin_uid,
                     model_logical=model_logical,
@@ -8458,7 +8463,11 @@ async def admin_vision_test_run(
                     save_llm_logs=save_llm_logs,
                     force_thinking_mode="adaptive",
                 )
-                # 拼成单一 subject_reply / thinking_trace 给前端展示
+                (adaptive_easy_reply, adaptive_easy_thinking), (
+                    adaptive_hard_reply,
+                    adaptive_hard_thinking,
+                ) = await asyncio.gather(easy_task, hard_task)
+                # 仍拼一份 subject_reply / thinking 摘要（兼容旧字段），但前端会优先用 subcalls 结构展示
                 subject_reply = (
                     f"【易题 · {FLOPS_VISION_TEST_THINKING_EASY_USER_PROMPT}】\n{adaptive_easy_reply or '(空)'}\n\n"
                     f"【难题 · 见任务说明】\n{adaptive_hard_reply or '(空)'}"
@@ -8522,6 +8531,23 @@ async def admin_vision_test_run(
             else "litellm.acompletion vision (stream=True, no tools)"
         ),
     }
+    if test_kind == "thinking_adaptive":
+        out["adaptive_subcalls"] = [
+            {
+                "label": "易题",
+                "prompt": FLOPS_VISION_TEST_THINKING_EASY_USER_PROMPT,
+                "vision_test_run_id": adaptive_easy_run_id,
+                "reply": adaptive_easy_reply or "",
+                "thinking": adaptive_easy_thinking or "",
+            },
+            {
+                "label": "难题",
+                "prompt": FLOPS_VISION_TEST_THINKING_HARD_USER_PROMPT,
+                "vision_test_run_id": adaptive_hard_run_id,
+                "reply": adaptive_hard_reply or "",
+                "thinking": adaptive_hard_thinking or "",
+            },
+        ]
 
     if skip_judge:
         out["pass"] = None
