@@ -2182,13 +2182,16 @@ body:has(.resizer:active) {
 
 .admin-vision-test-prompt-pre {
   margin: 0;
-  padding: 0.5rem 0.6rem;
+  padding: 0.35rem 0.6rem;
   background: var(--admin-code-bg, rgba(0, 0, 0, 0.06));
   border-radius: 6px;
   font-size: 0.78rem;
   line-height: 1.45;
-  white-space: pre-wrap;
-  word-break: break-word;
+  /* 单行 + 超出省略；原生 title hover 看完整 */
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: help;
 }
 
 .admin-vision-test-table-wrap {
