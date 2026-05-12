@@ -331,6 +331,65 @@ function visionTestModelCombinedTitle(st) {
   return `基本：${basic}\n读图：${img}\n字读：${txt}\n自适应思考：${thkA}\n指定强度思考：${thkE}\n强制不思考：${thkD}\n\n展开查看各分项完整回复、评委说明与 run_id 等`;
 }
 
+const VISION_TEST_BRANCH_DEFS = [
+  { key: 'basic', label: '基本' },
+  { key: 'image', label: '读图' },
+  { key: 'text', label: '字读' },
+  { key: 'thinkingAdaptive', label: '自适应思考' },
+  { key: 'thinkingEffort', label: '指定强度思考' },
+  { key: 'thinkingDisabled', label: '强制不思考' },
+];
+
+/** 展开后的分项详情：Tab 切换查看每个测试 */
+function VisionTestModelBranchTabs({ st }) {
+  const branches = VISION_TEST_BRANCH_DEFS.map((def) => ({
+    ...def,
+    sub: st?.[def.key] ?? null,
+    tone: visionTestOutcomeSummaryTone(st?.[def.key] ?? null),
+  }));
+  const firstFail = branches.find((b) => b.tone === 'fail');
+  const defaultKey = firstFail?.key ?? branches[0].key;
+  const [activeKey, setActiveKey] = useState(defaultKey);
+  // 同一行展开多次（不同模型）时，st 变更要把默认 tab 落到当前模型的第一个 fail
+  useEffect(() => {
+    setActiveKey(defaultKey);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [st]);
+  const active = branches.find((b) => b.key === activeKey) ?? branches[0];
+  return (
+    <div className="admin-vision-test-branch-tabs">
+      <div className="admin-vision-test-branch-tabnav" role="tablist">
+        {branches.map((b) => {
+          const isActive = b.key === active.key;
+          const summary = visionTestOutcomeSummaryLine(b.sub);
+          return (
+            <button
+              key={b.key}
+              type="button"
+              role="tab"
+              aria-selected={isActive}
+              className={`admin-vision-test-branch-tab admin-vision-test-branch-tab--${b.tone}${isActive ? ' is-active' : ''}`}
+              onClick={() => setActiveKey(b.key)}
+              title={`${b.label}：${summary}`}
+            >
+              <span className={`admin-vision-test-branch-tab-dot admin-vision-test-branch-tab-dot--${b.tone}`} />
+              <span className="admin-vision-test-branch-tab-label">{b.label}</span>
+            </button>
+          );
+        })}
+      </div>
+      <div className="admin-vision-test-branch-tabpane" role="tabpanel">
+        <div
+          className={`admin-vision-test-model-branch-h admin-vision-test-model-branch-h--${active.tone}`}
+        >
+          {active.label}
+        </div>
+        <VisionTestOutcomeExpanded st={active.sub} />
+      </div>
+    </div>
+  );
+}
+
 /** 每个模型一行：折叠为合并摘要；展开内分块展示详情 */
 function AdminVisionTestModelOutcome({ st }) {
   if (!st) {
@@ -383,56 +442,7 @@ function AdminVisionTestModelOutcome({ st }) {
           <span className="admin-vision-test-result-summary-hint">展开</span>
         </summary>
         <div className="admin-vision-test-result-expanded">
-          <div className="admin-vision-test-model-branches">
-            <div className="admin-vision-test-model-branch">
-              <div
-                className={`admin-vision-test-model-branch-h admin-vision-test-model-branch-h--${visionTestOutcomeSummaryTone(st.basic)}`}
-              >
-                基本
-              </div>
-              <VisionTestOutcomeExpanded st={st.basic} />
-            </div>
-            <div className="admin-vision-test-model-branch">
-              <div
-                className={`admin-vision-test-model-branch-h admin-vision-test-model-branch-h--${visionTestOutcomeSummaryTone(st.image)}`}
-              >
-                读图
-              </div>
-              <VisionTestOutcomeExpanded st={st.image} />
-            </div>
-            <div className="admin-vision-test-model-branch">
-              <div
-                className={`admin-vision-test-model-branch-h admin-vision-test-model-branch-h--${visionTestOutcomeSummaryTone(st.text)}`}
-              >
-                字读
-              </div>
-              <VisionTestOutcomeExpanded st={st.text} />
-            </div>
-            <div className="admin-vision-test-model-branch">
-              <div
-                className={`admin-vision-test-model-branch-h admin-vision-test-model-branch-h--${visionTestOutcomeSummaryTone(st.thinkingAdaptive)}`}
-              >
-                自适应思考
-              </div>
-              <VisionTestOutcomeExpanded st={st.thinkingAdaptive} />
-            </div>
-            <div className="admin-vision-test-model-branch">
-              <div
-                className={`admin-vision-test-model-branch-h admin-vision-test-model-branch-h--${visionTestOutcomeSummaryTone(st.thinkingEffort)}`}
-              >
-                指定强度思考
-              </div>
-              <VisionTestOutcomeExpanded st={st.thinkingEffort} />
-            </div>
-            <div className="admin-vision-test-model-branch">
-              <div
-                className={`admin-vision-test-model-branch-h admin-vision-test-model-branch-h--${visionTestOutcomeSummaryTone(st.thinkingDisabled)}`}
-              >
-                强制不思考
-              </div>
-              <VisionTestOutcomeExpanded st={st.thinkingDisabled} />
-            </div>
-          </div>
+          <VisionTestModelBranchTabs st={st} />
         </div>
       </details>
     );
