@@ -184,23 +184,60 @@ def thinking_kwargs_force(model_id: str, mode: str) -> Dict[str, Any]:
     """
     管理端能力测试用：**强制**按指定 mode 构造 thinking 参数（无视 effort_default fallback）。
 
-    - ``mode == "adaptive"``：尽量给出该供应商的"模型自决"信号。
-      没有原生 adaptive 信号的供应商（OpenAI o-系、Mistral 等）返回 ``{}``——本测试本来就只测原生支持。
-    - ``mode == "effort"``：强制发 ``reasoning_effort=high``（不加 drop_params，让不识别此参数的
-      供应商直接返回 4xx，从而把"上游接不接受 reasoning_effort"变成真正的二元信号）。
-    - ``mode == "disabled"``：强制下发该供应商的"关思考"信号；judge 反转——pass = 模型确实没思考
-      （reasoning_content 为空且 subject_reply 非空）。
+    OpenRouter 走它自己的 ``reasoning`` schema（{enabled, effort, max_tokens, exclude}）—— OR 把
+    各上游（Anthropic / Google / OpenAI 等）的思考语义统一到这一套。不能直接把 Anthropic-native
+    的 ``thinking.adaptive`` 等通过 ``extra_body`` 发给 OR，会出现「被接受但 reasoning 不分流」的
+    假阴性（content 里写满推理、但 reasoning_content 为空）。
+
+    aiprimetech 直连 Anthropic API → 用 Anthropic-native ``thinking`` 块。
+    其他直连家（DashScope / DeepSeek / GLM / 等）也用各家原生写法。
     """
     mid = str(model_id or "").strip().lower()
     norm = mid.replace("_", ".").replace("-", ".")
     if not mid:
         return {}
 
+    profile = _detect_thinking_profile(model_id)
+    # ------------ OpenRouter 路由：统一用 OR 的 reasoning schema ------------
+    if mid.startswith("openrouter/"):
+        if profile == "no_thinking_support":
+            return {}
+        if profile == "always_on_no_knob":
+            # 永远思考，且不接受 reasoning 显式开关；不传任何参数
+            return {}
+        if mode == "adaptive":
+            return {"extra_body": {"reasoning": {"enabled": True}}}
+        if mode == "effort":
+            return {"extra_body": {"reasoning": {"effort": "high"}}}
+        if mode == "disabled":
+            return {"extra_body": {"reasoning": {"enabled": False}}}
+        return {}
+
     if mode == "effort":
-        # 强制固定档位；**不加 drop_params**：让不识别 reasoning_effort 的供应商
-        # 直接返回 4xx，从而把"上游接不接受 reasoning_effort"变成真正的二元信号。
-        # 若加了 drop_params=True，会出现「参数被悄悄丢掉、但模型默认就会思考」的假阳性
-        # （例如 DashScope 上的 Qwen3.6-plus、永远思考的 MiniMax M2 等）。
+        # 按供应商挑「强制高强度思考」的原生写法——不能一刀切 reasoning_effort，因为：
+        #   - Claude 4.6+：OR / litellm 已不接受 reasoning_effort，需用 output_config.effort=high
+        #   - Gemini 2.5+：用 thinkingConfig.thinkingBudget 调高（24k）
+        #   - DashScope Qwen3：enable_thinking + 高 thinking_budget
+        #   - DeepSeek / GLM：thinking.type=enabled（无 budget 控制粒度）
+        #   - always_on / no_thinking_support：发空（前者本就过，后者本就失败）
+        #   - 其余 effort_default（OpenAI GPT-5 / o-系、Mistral Small、Grok 4.3、Ollama）才发 reasoning_effort
+        # **不加 drop_params**：让不识别原生写法的供应商直接返回 4xx，保留二元信号属性。
+        profile = _detect_thinking_profile(model_id)
+        if profile == "claude_adaptive":
+            return {"extra_body": {"thinking": {"type": "adaptive"}, "output_config": {"effort": "high"}}}
+        if profile == "gemini_dynamic":
+            return {"extra_body": {"thinkingConfig": {"thinkingBudget": 24576}}}
+        if profile == "dashscope_qwen3_on":
+            return {"extra_body": {"enable_thinking": True, "thinking_budget": 16384}}
+        if profile == "thinking_enabled_block":
+            return {"extra_body": {"thinking": {"type": "enabled"}}}
+        if profile == "always_on_no_knob":
+            # 永远思考，没有"强制更高"的概念；发空即可，测试自然过（thinking 非空）
+            return {}
+        if profile == "no_thinking_support":
+            # 不支持思考，发啥都过不了；发空避免无意义的 4xx
+            return {}
+        # OpenAI o-系 / GPT-5、Mistral Small/Medium、Grok 4.3+、Ollama
         return {"reasoning_effort": "high"}
 
     if mode == "disabled":

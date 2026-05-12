@@ -8553,24 +8553,44 @@ async def admin_vision_test_run(
         out.update(_vision_capability_skip_response(test_kind, "empty_response"))
         return out
 
-    # thinking_adaptive：双题判定——易题不想 AND 难题想了 = 真自适应
+    # thinking_adaptive：双题比例判定——难题 reasoning 字符数 ≥ 500 且至少是易题的 3 倍 = 真自适应。
+    # 用比例而不是 strict「易题=0」是因为 OpenRouter 的 reasoning.enabled=true 在易题上也会有
+    # 极短推理（几十~一百字），但仍属于"模型按需自决"行为；只有易难近似才是 always-on。
     if test_kind == "thinking_adaptive":
-        easy_thought = bool((adaptive_easy_thinking or "").strip())
-        hard_thought = bool((adaptive_hard_thinking or "").strip())
-        ok = (not easy_thought) and hard_thought
+        easy_len = len((adaptive_easy_thinking or "").strip())
+        hard_len = len((adaptive_hard_thinking or "").strip())
+        _HARD_MIN_CHARS = 500
+        _RATIO = 3.0
+        ratio = (hard_len / easy_len) if easy_len > 0 else float("inf")
+        ok = hard_len >= _HARD_MIN_CHARS and (easy_len == 0 or ratio >= _RATIO)
         if ok:
-            reason = "[adaptive] 易题未想（✓判断不必）· 难题想了（✓判断需要）→ 真自适应"
-        elif easy_thought and hard_thought:
-            reason = "[adaptive] 两题都想了 → 模型不自适应（疑似 always-on）"
-        elif (not easy_thought) and (not hard_thought):
-            reason = "[adaptive] 两题都没想 → 难题应该想却没想，未表现自适应"
+            if easy_len == 0:
+                reason = f"[adaptive] 易题未想（0 字）· 难题想了（{hard_len} 字）→ 真自适应"
+            else:
+                reason = (
+                    f"[adaptive] 易题轻量推理（{easy_len} 字）· 难题大幅推理（{hard_len} 字）· "
+                    f"比例 {ratio:.1f}x → 真自适应"
+                )
+        elif hard_len < _HARD_MIN_CHARS and easy_len < _HARD_MIN_CHARS:
+            reason = (
+                f"[adaptive] 难题只想了 {hard_len} 字（< {_HARD_MIN_CHARS}）→ 没有触发实质思考，"
+                "未表现自适应"
+            )
+        elif easy_len >= _HARD_MIN_CHARS:
+            reason = (
+                f"[adaptive] 易题想了 {easy_len} 字、难题 {hard_len} 字、比例仅 {ratio:.1f}x → "
+                "疑似 always-on，不是真自适应"
+            )
         else:
-            reason = "[adaptive] 易题想了、难题没想 → 行为反常，不是真自适应"
+            reason = (
+                f"[adaptive] 易题 {easy_len} 字、难题 {hard_len} 字、比例 {ratio:.1f}x（< {_RATIO}）"
+                " → 难题相对易题没有明显增加思考量，不像自适应"
+            )
         out["pass"] = ok
         out["judge"] = {
             "pass": ok,
             "reason": reason,
-            "judge_litellm_model": "built-in (no judge, 2-prompt)",
+            "judge_litellm_model": "built-in (no judge, 2-prompt ratio)",
         }
         _flat = _persist_vision_capability(
             model_logical, cap_branch, ok, vision_test_run_id=vt_run_id
