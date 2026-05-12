@@ -3543,25 +3543,39 @@ function Admin() {
                         </div>
                         <div className="admin-vision-test-prompt-preview">
                           <span className="admin-vision-test-meta-k">读图任务（场景理解）</span>
-                          <pre className="admin-vision-test-prompt-pre">{visionCatalog.user_prompt || ''}</pre>
+                          <div
+                            className="admin-vision-test-prompt-pre"
+                            title={visionCatalog.user_prompt || ''}
+                          >
+                            {visionCatalog.user_prompt || ''}
+                          </div>
                         </div>
                         <div className="admin-vision-test-prompt-preview">
                           <span className="admin-vision-test-meta-k">字读任务（账单截图逐条数字）</span>
-                          <pre className="admin-vision-test-prompt-pre">
-                            {visionCatalog.text_reading_user_prompt || ''}
-                          </pre>
+                          <div
+                            className="admin-vision-test-prompt-pre"
+                            title={visionCatalog.text_reading_user_prompt || ''}
+                          >
+                            {(visionCatalog.text_reading_user_prompt || '').replace(/\s+/g, ' ').trim()}
+                          </div>
                         </div>
                         <div className="admin-vision-test-prompt-preview">
                           <span className="admin-vision-test-meta-k">思考任务（无图；分两轮跑：自适应 = 供应商原生 adaptive 配置；指定强度 = reasoning_effort=high；判 reasoning_content 是否非空）</span>
-                          <pre className="admin-vision-test-prompt-pre">
+                          <div
+                            className="admin-vision-test-prompt-pre"
+                            title={visionCatalog.thinking_user_prompt || ''}
+                          >
                             {visionCatalog.thinking_user_prompt || ''}
-                          </pre>
+                          </div>
                         </div>
                         <div className="admin-vision-test-prompt-preview">
                           <span className="admin-vision-test-meta-k">基本文字输出（无图；仅判回复非空，作为「已测过」证明）</span>
-                          <pre className="admin-vision-test-prompt-pre">
+                          <div
+                            className="admin-vision-test-prompt-pre"
+                            title={visionCatalog.basic_text_user_prompt || ''}
+                          >
                             {visionCatalog.basic_text_user_prompt || ''}
-                          </pre>
+                          </div>
                         </div>
                         {visionCatalog.image_understanding_note ? (
                           <p className="admin-vision-test-filter-hint">{visionCatalog.image_understanding_note}</p>
