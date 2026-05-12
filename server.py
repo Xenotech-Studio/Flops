@@ -296,9 +296,18 @@ from memory_system.steward import (
     run_memory_steward_after_turn_sync,
 )
 try:
-    from common.proxy_config import get_proxy_url as get_llm_proxy_url
+    from common.proxy_config import (
+        get_proxy_url as get_llm_proxy_url,
+        llm_proxy_env_for_model,
+    )
 except Exception:
     get_llm_proxy_url = lambda: None  # 无 proxy_config 时主对话不走代理
+
+    class llm_proxy_env_for_model:  # type: ignore[no-redef]
+        """proxy_config 不可用时的 no-op 兜底。"""
+        def __init__(self, _model_id: str): ...
+        def __enter__(self): return self
+        def __exit__(self, *_a): return None
 
 # 配置日志
 logging.basicConfig(
@@ -8389,20 +8398,22 @@ async def admin_vision_test_run(
     elif test_kind == "thinking_disabled":
         force_thinking_mode = "disabled"
 
+    # 主对话与能力测试共用同一份 proxy 分配规则（详见 common.proxy_config）。
     try:
-        subject_reply, thinking_trace = await _admin_vision_test_subject_litellm_with_llm_logs(
-            vt_run_id=vt_run_id,
-            vision_test_kind=test_kind,
-            admin_user_id=admin_uid,
-            model_logical=model_logical,
-            lm_model=lm_model,
-            lm_kw=lm_kw,
-            messages=msgs,
-            tools=tools_for_llm,
-            simulate_full_agent_context=simulate_full,
-            save_llm_logs=save_llm_logs,
-            force_thinking_mode=force_thinking_mode,
-        )
+        with llm_proxy_env_for_model(model_logical):
+            subject_reply, thinking_trace = await _admin_vision_test_subject_litellm_with_llm_logs(
+                vt_run_id=vt_run_id,
+                vision_test_kind=test_kind,
+                admin_user_id=admin_uid,
+                model_logical=model_logical,
+                lm_model=lm_model,
+                lm_kw=lm_kw,
+                messages=msgs,
+                tools=tools_for_llm,
+                simulate_full_agent_context=simulate_full,
+                save_llm_logs=save_llm_logs,
+                force_thinking_mode=force_thinking_mode,
+            )
     except Exception as exc:
         # 基础设施级失败（403 region-locked / 5xx / 网络错误 / litellm.UnsupportedParamsError 等）：
         # 不更新 Redis 中的能力画像——「能不能调通」与「具不具备能力」是两回事。
@@ -13170,19 +13181,11 @@ async def chat_stream(
             model_for_user = get_user_selected_model(user_id)
             usage_session = ConversationUsageTracker(MODEL_PRICE_REFERENCE)
             _usage_ctx_token = set_conversation_usage_tracker(usage_session)
-            # 仅 OpenRouter（等）走代理；MiniMax / DashScope / DeepSeek 官方 / BoundlessAI / AIPrime Tech 直连，不注入 HTTP(S)_PROXY
-            _llm_proxy_saved = {}
+            # 主对话与管理端能力测试共用 common.proxy_config.llm_proxy_env_for_model：
+            # OpenRouter 等走代理避区域锁；MiniMax / DashScope / DeepSeek / BoundlessAI / AIPrime Tech 直连。
+            _llm_proxy_ctx = llm_proxy_env_for_model(model_for_user)
+            _llm_proxy_ctx.__enter__()
             try:
-                _proxy_url = get_llm_proxy_url()
-                _mid_for_proxy = str(model_for_user or "").strip()
-                _llm_direct_prefixes = ("minimax/", "dashscope/", "deepseek/", "boundlessai/", "aiprimetech/")
-                _use_proxy = _proxy_url and not any(
-                    _mid_for_proxy.startswith(p) for p in _llm_direct_prefixes
-                )
-                if _use_proxy:
-                    for _k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
-                        _llm_proxy_saved[_k] = os.environ.get(_k)
-                        os.environ[_k] = _proxy_url
                 logger.info(f"[{request_id}] {get_time_offset(request_start_time)} ========== 开始生成响应 ==========")
                 logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 使用模型: {model_for_user}")
                 
@@ -14868,11 +14871,7 @@ async def chat_stream(
                         session_log_file.close()
                     except Exception:
                         pass
-                for _k, _v in _llm_proxy_saved.items():
-                    if _v is None:
-                        os.environ.pop(_k, None)
-                    else:
-                        os.environ[_k] = _v
+                _llm_proxy_ctx.__exit__(None, None, None)
         
         if is_chat_v2:
             run_id = chat_run_id
