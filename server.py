@@ -1170,6 +1170,10 @@ FLOPS_VISION_TEST_BASIC_TEXT_USER_PROMPT = (
     or "你好，请用一句简短的中文回应即可。"
 )
 
+# 管理端「强制关思考能力测试」：检测能否对该模型下发该供应商的「关 thinking」开关。
+# 用同一道思考题，但强制下发 disable 信号；判定**反转** —— pass = reasoning_content 为空且 subject_reply 非空。
+# 永远思考的模型（MiniMax M2 / Magistral）会失败，符合预期。
+
 # 管理端能力测试：各 model_id 的多项能力（Redis Hash，JSON；未记录的分项视为不支持）
 FLOPS_MODEL_IMAGE_UNDERSTANDING_HASH = "flops:model_image_understanding"
 _VISION_TEST_KINDS = frozenset(
@@ -1178,6 +1182,7 @@ _VISION_TEST_KINDS = frozenset(
         "text_reading",
         "thinking_adaptive",
         "thinking_effort",
+        "thinking_disabled",
         "basic_text",
     }
 )
@@ -1196,6 +1201,7 @@ _VISION_CAP_BRANCHES: Tuple[str, ...] = (
     "text_reading",
     "thinking_adaptive",
     "thinking_effort",
+    "thinking_disabled",
     "basic_text",
 )
 _VISION_CAP_RESPONSE_KEY = {
@@ -1203,6 +1209,7 @@ _VISION_CAP_RESPONSE_KEY = {
     "text_reading": "model_text_reading",
     "thinking_adaptive": "model_thinking_adaptive",
     "thinking_effort": "model_thinking_effort",
+    "thinking_disabled": "model_thinking_disabled",
     "basic_text": "model_basic_text",
 }
 _VISION_CAP_SUPPORTS_KEY = {
@@ -1210,6 +1217,7 @@ _VISION_CAP_SUPPORTS_KEY = {
     "text_reading": "supports_text_reading",
     "thinking_adaptive": "supports_thinking_adaptive",
     "thinking_effort": "supports_thinking_effort",
+    "thinking_disabled": "supports_thinking_disabled",
     "basic_text": "supports_basic_text",
 }
 
@@ -8215,6 +8223,7 @@ async def admin_vision_test_catalog(user_id: str = Depends(get_current_user_id))
         tr = caps["text_reading"]
         ta = caps["thinking_adaptive"]
         te = caps["thinking_effort"]
+        td = caps["thinking_disabled"]
         bt = caps["basic_text"]
         models.append(
             {
@@ -8232,6 +8241,9 @@ async def admin_vision_test_catalog(user_id: str = Depends(get_current_user_id))
                 "supports_thinking_effort": bool(te.get("supports")),
                 "thinking_effort_updated_at": te.get("updated_at"),
                 "thinking_effort_last_run_id": te.get("last_run_id"),
+                "supports_thinking_disabled": bool(td.get("supports")),
+                "thinking_disabled_updated_at": td.get("updated_at"),
+                "thinking_disabled_last_run_id": td.get("last_run_id"),
                 "supports_basic_text": bool(bt.get("supports")),
                 "basic_text_updated_at": bt.get("updated_at"),
                 "basic_text_last_run_id": bt.get("last_run_id"),
@@ -8246,9 +8258,9 @@ async def admin_vision_test_catalog(user_id: str = Depends(get_current_user_id))
         "text_reading_user_prompt": FLOPS_VISION_TEST_TEXT_READING_USER_PROMPT,
         "thinking_user_prompt": FLOPS_VISION_TEST_THINKING_USER_PROMPT,
         "basic_text_user_prompt": FLOPS_VISION_TEST_BASIC_TEXT_USER_PROMPT,
-        "image_understanding_note": "未在 Redis 中记录过的分项视为不支持。完成对应测试（且未 skip_judge）后写入 flops:model_image_understanding（JSON：image_understanding / text_reading / thinking_adaptive / thinking_effort / basic_text）。",
+        "image_understanding_note": "未在 Redis 中记录过的分项视为不支持。完成对应测试（且未 skip_judge）后写入 flops:model_image_understanding（JSON：image_understanding / text_reading / thinking_adaptive / thinking_effort / thinking_disabled / basic_text）。",
         "run_body_options": {
-            "test_kind": "image_understanding | text_reading | thinking_adaptive | thinking_effort | basic_text（thinking_adaptive 强制下发供应商的自适应 thinking 配置；thinking_effort 强制下发 reasoning_effort=high；两者均纯检测 reasoning_content 非空；basic_text 检测 subject_reply 非空作为「已测过」证明）",
+            "test_kind": "image_understanding | text_reading | thinking_adaptive | thinking_effort | thinking_disabled | basic_text（thinking_adaptive/effort 检测 reasoning_content 非空；thinking_disabled 反转：要求 reasoning_content 为空且 subject_reply 非空——证明能关掉思考；basic_text 检测 subject_reply 非空作为「已测过」证明）",
             "simulate_full_agent_context": "bool，true 时注入与主对话相同的长 system + 当前管理员记忆/SOUL，并附带全量「已打开」工具包对应的 tools（用于复现 vision+tools 问题）",
             "save_llm_logs": "bool，默认 true；false 时不写入 logs/llm_logs_raw/admin_vision_test_*（仍返回 vision_test_run_id）",
         },
@@ -8281,7 +8293,7 @@ async def admin_vision_test_run(
     if test_kind not in _VISION_TEST_KINDS:
         raise HTTPException(
             status_code=400,
-            detail="test_kind must be image_understanding / text_reading / thinking_adaptive / thinking_effort / basic_text",
+            detail="test_kind must be image_understanding / text_reading / thinking_adaptive / thinking_effort / thinking_disabled / basic_text",
         )
     skip_judge = bool(b.get("skip_judge"))
     simulate_full = bool(b.get("simulate_full_agent_context") or b.get("simulate_agent_context"))
@@ -8309,6 +8321,13 @@ async def admin_vision_test_run(
         user_prompt = FLOPS_VISION_TEST_THINKING_USER_PROMPT
         rubric = ""
         cap_branch = "thinking_effort"
+        judge_goal = ""
+    elif test_kind == "thinking_disabled":
+        # 强制下发该供应商的「关思考」信号；判定反转 = reasoning_content 为空且 subject_reply 非空
+        image_url = ""
+        user_prompt = FLOPS_VISION_TEST_THINKING_USER_PROMPT
+        rubric = ""
+        cap_branch = "thinking_disabled"
         judge_goal = ""
     elif test_kind == "basic_text":
         # 基本文字输出：无图、无裁判；判定 = subject_reply 非空。仅证明「测过」。
@@ -8367,6 +8386,8 @@ async def admin_vision_test_run(
         force_thinking_mode = "adaptive"
     elif test_kind == "thinking_effort":
         force_thinking_mode = "effort"
+    elif test_kind == "thinking_disabled":
+        force_thinking_mode = "disabled"
 
     try:
         subject_reply, thinking_trace = await _admin_vision_test_subject_litellm_with_llm_logs(
@@ -8447,6 +8468,29 @@ async def admin_vision_test_run(
         }
         _flat = _persist_vision_capability(
             model_logical, cap_branch, has_thinking, vision_test_run_id=vt_run_id
+        )
+        out.update(_vision_capability_ok_response(test_kind, _flat))
+        return out
+
+    # thinking_disabled：判定反转—reasoning_content 为空 AND subject_reply 非空 = pass
+    if test_kind == "thinking_disabled":
+        has_thinking = bool((thinking_trace or "").strip())
+        has_reply = bool((subject_reply or "").strip())
+        ok = (not has_thinking) and has_reply
+        if not has_reply:
+            reason = "[disabled] subject_reply 为空，关思考请求可能被供应商拒绝"
+        elif has_thinking:
+            reason = f"[disabled] 仍输出了 {len(thinking_trace or '')} 字符的 reasoning_content，未真正关闭"
+        else:
+            reason = f"[disabled] 已成功关闭思考，仅输出 {len(subject_reply or '')} 字符正文"
+        out["pass"] = ok
+        out["judge"] = {
+            "pass": ok,
+            "reason": reason,
+            "judge_litellm_model": "built-in (no judge)",
+        }
+        _flat = _persist_vision_capability(
+            model_logical, cap_branch, ok, vision_test_run_id=vt_run_id
         )
         out.update(_vision_capability_ok_response(test_kind, _flat))
         return out

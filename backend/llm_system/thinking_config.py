@@ -186,8 +186,10 @@ def thinking_kwargs_force(model_id: str, mode: str) -> Dict[str, Any]:
 
     - ``mode == "adaptive"``：尽量给出该供应商的"模型自决"信号。
       没有原生 adaptive 信号的供应商（OpenAI o-系、Mistral 等）返回 ``{}``——本测试本来就只测原生支持。
-    - ``mode == "effort"``：强制发 ``reasoning_effort=high`` + ``drop_params=True``，
-      让 litellm 翻译成各家的固定预算配置（``thinking.enabled + budget_tokens=N`` 等）。
+    - ``mode == "effort"``：强制发 ``reasoning_effort=high``（不加 drop_params，让不识别此参数的
+      供应商直接返回 4xx，从而把"上游接不接受 reasoning_effort"变成真正的二元信号）。
+    - ``mode == "disabled"``：强制下发该供应商的"关思考"信号；judge 反转——pass = 模型确实没思考
+      （reasoning_content 为空且 subject_reply 非空）。
     """
     mid = str(model_id or "").strip().lower()
     norm = mid.replace("_", ".").replace("-", ".")
@@ -200,6 +202,27 @@ def thinking_kwargs_force(model_id: str, mode: str) -> Dict[str, Any]:
         # 若加了 drop_params=True，会出现「参数被悄悄丢掉、但模型默认就会思考」的假阳性
         # （例如 DashScope 上的 Qwen3.6-plus、永远思考的 MiniMax M2 等）。
         return {"reasoning_effort": "high"}
+
+    if mode == "disabled":
+        # 强制下发该供应商的"关思考"信号
+        profile = _detect_thinking_profile(model_id)
+        if profile == "claude_adaptive":
+            return {"extra_body": {"thinking": {"type": "disabled"}}}
+        if profile == "gemini_dynamic":
+            return {"extra_body": {"thinkingConfig": {"thinkingBudget": 0}}}
+        if profile == "dashscope_qwen3_on":
+            return {"extra_body": {"enable_thinking": False}}
+        if profile == "thinking_enabled_block":
+            # DeepSeek / GLM 等也用 thinking.type=disabled
+            return {"extra_body": {"thinking": {"type": "disabled"}}}
+        if profile == "always_on_no_knob":
+            # 永远思考的模型：故意送 disabled 试探——上游接受就关了；不接受 4xx → 测试失败（符合预期）
+            return {"extra_body": {"thinking": {"type": "disabled"}}}
+        if profile == "no_thinking_support":
+            # 本就不思考，不发参数；测试自然 pass（reasoning_content 天然为空）
+            return {}
+        # effort_default：OpenAI / Mistral / 老 Claude / Grok 4.3 / Ollama
+        return {"reasoning_effort": "none"}
 
     if mode != "adaptive":
         return {}

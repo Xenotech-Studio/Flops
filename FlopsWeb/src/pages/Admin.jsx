@@ -11,6 +11,7 @@ import {
   ScanText,
   Brain,
   BrainCog,
+  Zap,
   Type,
   ChevronDown,
 } from 'lucide-react';
@@ -269,6 +270,35 @@ function VisionTestOutcomeExpanded({ st }) {
   );
 }
 
+/** 测试按钮 hover：列出各分项的最后测试时间，未测过的标注「未测」 */
+function visionTestModelLastTestedTitle(row) {
+  if (!row) return '';
+  const branches = [
+    ['基本', row.basic_text_updated_at],
+    ['读图', row.image_understanding_updated_at],
+    ['字读', row.text_reading_updated_at],
+    ['自适应思考', row.thinking_adaptive_updated_at],
+    ['指定强度思考', row.thinking_effort_updated_at],
+    ['强制不思考', row.thinking_disabled_updated_at],
+  ];
+  const fmt = (iso) => {
+    if (!iso) return '未测';
+    try {
+      const d = new Date(iso);
+      if (Number.isNaN(d.getTime())) return iso;
+      const pad = (n) => String(n).padStart(2, '0');
+      return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    } catch {
+      return iso;
+    }
+  };
+  const lines = branches.map(([label, iso]) => `${label}：${fmt(iso)}`);
+  const anyTested = branches.some(([, iso]) => !!iso);
+  return anyTested
+    ? `各分项最后测试时间：\n${lines.join('\n')}`
+    : '该模型尚未跑过任何能力测试，点击触发';
+}
+
 function visionTestModelCombinedTitle(st) {
   if (!st || st.status !== 'done') return '';
   const basic = visionTestOutcomeSummaryLine(st.basic ?? null);
@@ -276,7 +306,8 @@ function visionTestModelCombinedTitle(st) {
   const txt = visionTestOutcomeSummaryLine(st.text ?? null);
   const thkA = visionTestOutcomeSummaryLine(st.thinkingAdaptive ?? null);
   const thkE = visionTestOutcomeSummaryLine(st.thinkingEffort ?? null);
-  return `基本：${basic}\n读图：${img}\n字读：${txt}\n自适应思考：${thkA}\n指定强度思考：${thkE}\n\n展开查看各分项完整回复、评委说明与 run_id 等`;
+  const thkD = visionTestOutcomeSummaryLine(st.thinkingDisabled ?? null);
+  return `基本：${basic}\n读图：${img}\n字读：${txt}\n自适应思考：${thkA}\n指定强度思考：${thkE}\n强制不思考：${thkD}\n\n展开查看各分项完整回复、评委说明与 run_id 等`;
 }
 
 /** 每个模型一行：折叠为合并摘要；展开内分块展示详情 */
@@ -287,7 +318,7 @@ function AdminVisionTestModelOutcome({ st }) {
   if (st.status === 'loading') {
     return (
       <span className="admin-vision-test-muted admin-vision-test-result-one-line">
-        基本 / 读图 / 字读 / 自适应思考 / 指定强度思考 并行测试中…
+        基本 / 读图 / 字读 / 自适应思考 / 指定强度思考 / 强制不思考 并行测试中…
       </span>
     );
   }
@@ -324,6 +355,9 @@ function AdminVisionTestModelOutcome({ st }) {
             <span className="admin-vision-test-sum-sep"> · </span>
             <span className="admin-vision-test-sum-label">指定强度思考：</span>
             <VisionTestOutcomeSummaryColored st={st.thinkingEffort} />
+            <span className="admin-vision-test-sum-sep"> · </span>
+            <span className="admin-vision-test-sum-label">强制不思考：</span>
+            <VisionTestOutcomeSummaryColored st={st.thinkingDisabled} />
           </span>
           <span className="admin-vision-test-result-summary-hint">展开</span>
         </summary>
@@ -369,6 +403,14 @@ function AdminVisionTestModelOutcome({ st }) {
               </div>
               <VisionTestOutcomeExpanded st={st.thinkingEffort} />
             </div>
+            <div className="admin-vision-test-model-branch">
+              <div
+                className={`admin-vision-test-model-branch-h admin-vision-test-model-branch-h--${visionTestOutcomeSummaryTone(st.thinkingDisabled)}`}
+              >
+                强制不思考
+              </div>
+              <VisionTestOutcomeExpanded st={st.thinkingDisabled} />
+            </div>
           </div>
         </div>
       </details>
@@ -383,8 +425,19 @@ function mergeVisionCatalogCapabilityRow(row, data) {
   const mt = data.model_text_reading;
   const mta = data.model_thinking_adaptive;
   const mte = data.model_thinking_effort;
+  const mtd = data.model_thinking_disabled;
   const mb = data.model_basic_text;
-  if (!(mi?.persisted || mt?.persisted || mta?.persisted || mte?.persisted || mb?.persisted)) return row;
+  if (
+    !(
+      mi?.persisted ||
+      mt?.persisted ||
+      mta?.persisted ||
+      mte?.persisted ||
+      mtd?.persisted ||
+      mb?.persisted
+    )
+  )
+    return row;
   const next = { ...row };
   if (mi?.persisted) {
     next.supports_image_understanding = !!mi.supports_image_understanding;
@@ -405,6 +458,11 @@ function mergeVisionCatalogCapabilityRow(row, data) {
     next.supports_thinking_effort = !!mte.supports_thinking_effort;
     next.thinking_effort_updated_at = mte.updated_at ?? null;
     next.thinking_effort_last_run_id = mte.last_vision_test_run_id ?? null;
+  }
+  if (mtd?.persisted) {
+    next.supports_thinking_disabled = !!mtd.supports_thinking_disabled;
+    next.thinking_disabled_updated_at = mtd.updated_at ?? null;
+    next.thinking_disabled_last_run_id = mtd.last_vision_test_run_id ?? null;
   }
   if (mb?.persisted) {
     next.supports_basic_text = !!mb.supports_basic_text;
@@ -1990,12 +2048,13 @@ function Admin() {
         return { testKind, resOk: res.ok, data };
       };
       try {
-        const [basic, img, txt, thkA, thkE] = await Promise.all([
+        const [basic, img, txt, thkA, thkE, thkD] = await Promise.all([
           runOne('basic_text'),
           runOne('image_understanding'),
           runOne('text_reading'),
           runOne('thinking_adaptive'),
           runOne('thinking_effort'),
+          runOne('thinking_disabled'),
         ]);
         const labelByKind = {
           basic_text: '基本',
@@ -2003,6 +2062,7 @@ function Admin() {
           text_reading: '字读',
           thinking_adaptive: '自适应思考',
           thinking_effort: '指定强度思考',
+          thinking_disabled: '强制不思考',
         };
         const toBranch = (r) => {
           if (!r.resOk) {
@@ -2023,6 +2083,7 @@ function Admin() {
             text: toBranch(txt),
             thinkingAdaptive: toBranch(thkA),
             thinkingEffort: toBranch(thkE),
+            thinkingDisabled: toBranch(thkD),
           },
         }));
         setVisionCatalog((prev) => {
@@ -2037,6 +2098,7 @@ function Admin() {
               if (txt.resOk) next = mergeVisionCatalogCapabilityRow(next, txt.data);
               if (thkA.resOk) next = mergeVisionCatalogCapabilityRow(next, thkA.data);
               if (thkE.resOk) next = mergeVisionCatalogCapabilityRow(next, thkE.data);
+              if (thkD.resOk) next = mergeVisionCatalogCapabilityRow(next, thkD.data);
               return next;
             }),
           };
@@ -3499,10 +3561,10 @@ function Admin() {
                           <th className="admin-vision-test-data-table-fit">model_id</th>
                           <th
                             className="admin-vision-test-data-table-fit admin-vision-test-cap-col"
-                            title="左起：基本文字输出（证明测过）、读图（场景理解）、图中文字认读、自适应思考（thinking.adaptive 等）、指定强度思考（reasoning_effort=high）"
+                            title="左起：基本文字输出（证明测过）、读图（场景理解）、图中文字认读、自适应思考（thinking.adaptive 等）、指定强度思考（reasoning_effort=high）、强制不思考（thinking.disabled / enable_thinking=false 等）"
                           >
                             <span className="admin-vision-test-cap-col-title">后端能力</span>
-                            <span className="admin-vision-test-cap-col-hint">基本 · 读图 · 图中认读 · 自适应思考 · 指定强度思考</span>
+                            <span className="admin-vision-test-cap-col-hint">基本 · 读图 · 图中认读 · 自适应思考 · 指定强度思考 · 强制不思考</span>
                           </th>
                           <th className="admin-vision-test-data-table-fit">操作</th>
                           <th className="admin-vision-test-data-table-result">结果</th>
@@ -3558,6 +3620,12 @@ function Admin() {
                                     Icon={BrainCog}
                                     label="指定强度思考（reasoning_effort=high）"
                                   />
+                                  <VisionCapabilityIcon
+                                    supported={!!row.supports_thinking_disabled}
+                                    tested={!!row.thinking_disabled_last_run_id}
+                                    Icon={Zap}
+                                    label="强制不思考（thinking.disabled / enable_thinking=false 等；判定反转）"
+                                  />
                                 </td>
                                 <td className="admin-vision-test-data-table-fit">
                                   <button
@@ -3565,6 +3633,7 @@ function Admin() {
                                     className="admin-vision-test-run-btn"
                                     onClick={() => runVisionTestsParallelForModel(mid)}
                                     disabled={st?.status === 'loading'}
+                                    title={visionTestModelLastTestedTitle(row)}
                                   >
                                     {st?.status === 'loading' ? '测试中…' : '测试'}
                                   </button>
