@@ -1999,11 +1999,11 @@ body:has(.resizer:active) {
   top: 50%;
   left: 50%;
   width: 1rem;
-  height: 1.5px;
+  height: 1px;
   background: #94a3b8;
+  opacity: 0.65;
   transform: translate(-50%, -50%) rotate(-45deg);
   transform-origin: center;
-  border-radius: 1px;
   pointer-events: none;
 }
 
@@ -2012,7 +2012,8 @@ body:has(.resizer:active) {
     color: #64748b;
   }
   .admin-vision-cap-icon-wrap--struck::after {
-    background: #64748b;
+    background: #94a3b8;
+    opacity: 0.7;
   }
 }
 
