@@ -2135,6 +2135,29 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         syncBlocks();
       };
 
+      const appendThinkingChunk = (chunk) => {
+        if (!chunk) return;
+        const last = localAssistantBlocks[localAssistantBlocks.length - 1];
+        if (last && last.type === 'thinking' && !last.closed) {
+          last.content += chunk;
+        } else {
+          localAssistantBlocks = [
+            ...localAssistantBlocks,
+            { type: 'thinking', content: chunk, closed: false, startedAt: Date.now() },
+          ];
+        }
+        syncBlocks();
+      };
+
+      const closeOpenThinking = () => {
+        const last = localAssistantBlocks[localAssistantBlocks.length - 1];
+        if (last && last.type === 'thinking' && !last.closed) {
+          last.closed = true;
+          last.endedAt = Date.now();
+          syncBlocks();
+        }
+      };
+
       const findLastToolByIndex = (index) => {
         for (let i = localAssistantBlocks.length - 1; i >= 0; i--) {
           if (localAssistantBlocks[i].type === 'tool' && localAssistantBlocks[i].index === index) return i;
@@ -2212,9 +2235,17 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
 
               if (data.type === 'thinking') {
                 if (isRestoreActive()) flushSync(() => setThinkingStatus('thinking'));
+              } else if (data.type === 'thinking_delta') {
+                if (isRestoreActive()) flushSync(() => setThinkingStatus('thinking'));
+                if (isNewStep) {
+                  assistantMessageContent = '';
+                  isNewStep = false;
+                }
+                appendThinkingChunk(typeof data.content === 'string' ? data.content : '');
               } else if (data.type === 'checking_tools') {
                 if (isRestoreActive()) flushSync(() => setThinkingStatus('checking_tools'));
               } else if (data.type === 'tool_call_start') {
+                closeOpenThinking();
                 const idx = data.index ?? 0;
                 flushSync(() => {
                   upsertToolByIndex(idx, data.name, {
@@ -2383,6 +2414,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                 void refetchConversationCanonical(data.conversation_id);
               } else if (data.type === 'step_complete') {
                 if (isRestoreActive()) flushSync(() => setThinkingStatus('thinking'));
+                closeOpenThinking();
                 isNewStep = true;
                 stepStartBlocksIdx = localAssistantBlocks.length;
               } else if (data.type === 'v2_step_rollback') {
@@ -2405,6 +2437,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                 return;
               } else if (data.content) {
                 if (isRestoreActive()) flushSync(() => setThinkingStatus(''));
+                closeOpenThinking();
                 if (isNewStep) {
                   assistantMessageContent = '';
                   isNewStep = false;
@@ -2805,6 +2838,29 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         syncBlocks();
       };
 
+      const appendThinkingChunk = (chunk) => {
+        if (!chunk) return;
+        const last = localAssistantBlocks[localAssistantBlocks.length - 1];
+        if (last && last.type === 'thinking' && !last.closed) {
+          last.content += chunk;
+        } else {
+          localAssistantBlocks = [
+            ...localAssistantBlocks,
+            { type: 'thinking', content: chunk, closed: false, startedAt: Date.now() },
+          ];
+        }
+        syncBlocks();
+      };
+
+      const closeOpenThinking = () => {
+        const last = localAssistantBlocks[localAssistantBlocks.length - 1];
+        if (last && last.type === 'thinking' && !last.closed) {
+          last.closed = true;
+          last.endedAt = Date.now();
+          syncBlocks();
+        }
+      };
+
       const findLastToolByIndex = (index) => {
         for (let i = localAssistantBlocks.length - 1; i >= 0; i--) {
           if (localAssistantBlocks[i].type === 'tool' && localAssistantBlocks[i].index === index) return i;
@@ -2879,9 +2935,17 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
 
               if (data.type === 'thinking') {
                 if (streamAlive()) flushSync(() => setThinkingStatus('thinking'));
+              } else if (data.type === 'thinking_delta') {
+                if (streamAlive()) flushSync(() => setThinkingStatus('thinking'));
+                if (isNewStep) {
+                  assistantMessageContent = '';
+                  isNewStep = false;
+                }
+                appendThinkingChunk(typeof data.content === 'string' ? data.content : '');
               } else if (data.type === 'checking_tools') {
                 if (streamAlive()) flushSync(() => setThinkingStatus('checking_tools'));
               } else if (data.type === 'tool_call_start') {
+                closeOpenThinking();
                 const idx = data.index ?? 0;
                 flushSync(() => {
                   upsertToolByIndex(idx, data.name, {
@@ -3049,6 +3113,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                 void refetchConversationCanonical(data.conversation_id);
               } else if (data.type === 'step_complete') {
                 if (streamAlive()) flushSync(() => setThinkingStatus('thinking'));
+                closeOpenThinking();
                 isNewStep = true;
                 stepStartBlocksIdx = localAssistantBlocks.length;
               } else if (data.type === 'v2_step_rollback') {
@@ -3071,6 +3136,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                 return;
               } else if (data.content) {
                 if (streamAlive()) flushSync(() => setThinkingStatus(''));
+                closeOpenThinking();
                 if (isNewStep) {
                   assistantMessageContent = '';
                   isNewStep = false;
@@ -3465,6 +3531,29 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       syncBlocks();
     };
 
+    const appendThinkingChunk = (chunk) => {
+      if (!chunk) return;
+      const last = localAssistantBlocks[localAssistantBlocks.length - 1];
+      if (last && last.type === 'thinking' && !last.closed) {
+        last.content += chunk;
+      } else {
+        localAssistantBlocks = [
+          ...localAssistantBlocks,
+          { type: 'thinking', content: chunk, closed: false, startedAt: Date.now() },
+        ];
+      }
+      syncBlocks();
+    };
+
+    const closeOpenThinking = () => {
+      const last = localAssistantBlocks[localAssistantBlocks.length - 1];
+      if (last && last.type === 'thinking' && !last.closed) {
+        last.closed = true;
+        last.endedAt = Date.now();
+        syncBlocks();
+      }
+    };
+
     const findLastToolByIndex = (index) => {
       for (let i = localAssistantBlocks.length - 1; i >= 0; i--) {
         if (localAssistantBlocks[i].type === 'tool' && localAssistantBlocks[i].index === index) return i;
@@ -3536,9 +3625,17 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                   if (data.error) throw new Error(data.error);
                   if (data.type === 'thinking') {
                     if (streamAlive()) flushSync(() => setThinkingStatus('thinking'));
+                  } else if (data.type === 'thinking_delta') {
+                    if (streamAlive()) flushSync(() => setThinkingStatus('thinking'));
+                    if (isNewStep) {
+                      assistantMessageContent = '';
+                      isNewStep = false;
+                    }
+                    appendThinkingChunk(typeof data.content === 'string' ? data.content : '');
                   } else if (data.type === 'checking_tools') {
                     if (streamAlive()) flushSync(() => setThinkingStatus('checking_tools'));
                   } else if (data.type === 'tool_call_start') {
+                    closeOpenThinking();
                     const idx = data.index ?? 0;
                     flushSync(() =>
                       upsertToolByIndex(idx, data.name, {
@@ -3699,6 +3796,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                     void refetchConversationCanonical(data.conversation_id);
                   } else if (data.type === 'step_complete') {
                     if (streamAlive()) flushSync(() => setThinkingStatus('thinking'));
+                    closeOpenThinking();
                     isNewStep = true;
                     stepStartBlocksIdx = localAssistantBlocks.length;
                   } else if (data.type === 'v2_step_rollback') {
@@ -3721,6 +3819,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                     return;
                   } else if (data.content) {
                     if (streamAlive()) flushSync(() => setThinkingStatus(''));
+                    closeOpenThinking();
                     if (isNewStep) {
                       assistantMessageContent = '';
                       isNewStep = false;

@@ -173,6 +173,7 @@ from resource_node_system.api import (
 from resource_node_system.manager import iter_chat_completion_sse_via_resource_node, resource_node_hub
 from llm_system.dashscope_cache import maybe_apply_dashscope_context_cache as _maybe_apply_dashscope_context_cache
 from llm_system.reasoning_wire import extract_canonical_reasoning_text, wire_assistant_messages_for_model
+from llm_system.thinking_config import thinking_kwargs_for_model
 from usage_system.metering import (
     ConversationUsageTracker,
     context_cache_effect_label,
@@ -13346,15 +13347,18 @@ async def chat_stream(
                         _lm_model, _lm_kw = _get_litellm_model_and_kwargs(model_for_user)
                         _stream_kw = dict(_lm_kw)
                         _stream_kw.update(stream_extra_kwargs_for_usage(model_for_user))
+                        _thinking_kw = thinking_kwargs_for_model(model_for_user)
                         logger.info(
                             f"[{request_id}] {get_time_offset(request_start_time)} "
-                            f"请求 LLM acompletion stream=True（tools={'omit' if _omit_tools_for_vision else len(available_tools)}）"
+                            f"请求 LLM acompletion stream=True（tools={'omit' if _omit_tools_for_vision else len(available_tools)}，"
+                            f"thinking={_thinking_kw.get('reasoning_effort') or 'off'}）"
                         )
                         _completion_kw: Dict[str, Any] = {
                             "model": _lm_model,
                             "messages": call_messages,
                             "stream": True,
                             **_stream_kw,
+                            **_thinking_kw,
                         }
                         if not _omit_tools_for_vision:
                             _completion_kw["tools"] = available_tools
@@ -13535,6 +13539,9 @@ async def chat_stream(
                                             _rchunk = getattr(delta, _rattr, None)
                                             if isinstance(_rchunk, str) and _rchunk:
                                                 reasoning_message_content += _rchunk
+                                                # 实时把思考片段推给前端，与正文 / 工具调用 delta 同等待遇
+                                                yield f"data: {json.dumps({'type': 'thinking_delta', 'content': _rchunk, 'done': False})}\n\n"
+                                                await asyncio.sleep(0)
                                                 break
                                 
                                     # 流式累积 tool_calls（OpenAI/LiteLLM：delta.tool_calls 每项可有 index, id, type, function.name, function.arguments 分片）

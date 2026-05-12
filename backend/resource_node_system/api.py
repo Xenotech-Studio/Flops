@@ -69,8 +69,11 @@ def _sanitize_body_for_ollama_proxy(body: Any) -> Any:
     另：LiteLLM/OpenAI 新参数（max_completion_tokens、stream_options 等）Ollama 兼容层常不支持或行为不一，
     始终在转发前规范化/剥离，与是否保留 tools 无关。
 
-    Thinking 模型（Qwen3 等）在 Ollama API 上默认会先做 reasoning，再出正文；Flops 聊天侧未展示 thinking 时会表现为长时间无输出。
-    默认注入 ``think: false`` 与 ``reasoning_effort: "none"``（设 ``FLOPS_RESOURCE_LLM_DISABLE_THINKING=0`` 则不改写，交给 Ollama 默认）。
+    Thinking 模型（Qwen3 等）：把 OpenAI 风格的 ``reasoning_effort`` 翻译为 Ollama 的 ``think: bool``。
+    - ``reasoning_effort`` 为 low/medium/high 时 → ``think: true``
+    - ``reasoning_effort == "none"`` 时 → ``think: false``
+    - 未传 ``reasoning_effort`` 时不改写，交给 Ollama 默认
+    可设 ``FLOPS_RESOURCE_LLM_DISABLE_THINKING=1`` 强制关闭（不论上游传什么）。
     """
     if not isinstance(body, dict):
         return body
@@ -120,11 +123,21 @@ def _sanitize_body_for_ollama_proxy(body: Any) -> Any:
     if removed:
         logger.info("[resource-node-llm] Ollama 代理已剥离字段: %s（设 FLOPS_RESOURCE_LLM_STRIP_TOOLS=0 可保留）", removed)
 
-    # 关闭 thinking：默认开启，避免「只跑 reasoning、正文迟迟不出」；勿再从 body 里 strip reasoning_effort，以便用户显式传入
-    _d_raw = (os.getenv("FLOPS_RESOURCE_LLM_DISABLE_THINKING") or "1").strip().lower()
-    if _d_raw not in ("0", "false", "no", "off"):
+    # 全局强制关闭（默认不强制）：仅当显式置 1/true 时，强行 think:false
+    _force_off = (os.getenv("FLOPS_RESOURCE_LLM_DISABLE_THINKING") or "0").strip().lower()
+    if _force_off in ("1", "true", "yes", "on"):
         out["think"] = False
-        out["reasoning_effort"] = "none"
+        out.pop("reasoning_effort", None)
+        return out
+
+    # 把 OpenAI 风格的 reasoning_effort 翻译为 Ollama 的 think 字段；Ollama 不识别 reasoning_effort，需 pop
+    _eff = str(out.get("reasoning_effort") or "").strip().lower()
+    if _eff in ("low", "medium", "high"):
+        out["think"] = True
+        out.pop("reasoning_effort", None)
+    elif _eff == "none":
+        out["think"] = False
+        out.pop("reasoning_effort", None)
 
     return out
 

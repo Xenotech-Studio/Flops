@@ -104,6 +104,21 @@ FLOPS_CONTEXT_COMPRESS_VERBATIM_MIN_TAIL_MESSAGES = 20
 # FILE_TO_URL_MAX_BYTES = 2 * 1024 * 1024 * 1024
 # FILE_TO_URL_MAX_CONCURRENT = 8
 
+# --------------------
+# 思考 / Reasoning：让模型在出正文前先做一段链式推理；后端把过程实时流给前端展示
+# --------------------
+# 全局默认档位（litellm 统一 reasoning_effort，按供应商自动翻译为各自的 thinking 配置）：
+# - "low" / "medium" / "high"：开启对应档位
+# - "none"：关闭
+# 不支持思考的模型（如 GPT-4o-mini）会被供应商忽略此参数，无副作用。
+# FLOPS_THINKING_DEFAULT_EFFORT = "medium"
+
+# 按模型 id 单独覆盖；键为 AVAILABLE_LITELLM_MODEL_MAP 的值（如 "openrouter/anthropic/claude-opus-4.5"）
+# FLOPS_THINKING_PER_MODEL = {
+#     "openrouter/openai/gpt-4o-mini": "none",
+#     "openrouter/anthropic/claude-opus-4.5": "high",
+# }
+
 # 工具结果软裁剪（L1）：仅改写发给主模型与压缩摘要模型的 tool 文本；Redis/UI 仍为全文
 # FLOPS_TOOL_SOFT_TRIM_ENABLED = True
 # FLOPS_TOOL_SOFT_TRIM_MAX_CHARS = 4000   # 超过此长度才裁剪；总输出约在此量级内

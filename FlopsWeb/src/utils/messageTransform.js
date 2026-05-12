@@ -62,6 +62,15 @@ export function coalesceAssistantTurn(messages) {
   while (i < messages.length) {
     const msg = messages[i];
     if (msg.role === 'assistant') {
+      // 推理 / 思考字段（多别名兼容，与 server reasoning_wire 对齐）：先于正文渲染为可折叠思考块
+      const reasoningRaw =
+        (typeof msg.reasoning_content === 'string' && msg.reasoning_content) ||
+        (typeof msg.thinking === 'string' && msg.thinking) ||
+        (typeof msg.reasoning === 'string' && msg.reasoning) ||
+        '';
+      if (reasoningRaw && reasoningRaw.trim()) {
+        blocks.push({ type: 'thinking', content: reasoningRaw, closed: true });
+      }
       const raw = (msg.content != null ? String(msg.content) : '').trim();
       const text = raw || '';
       if (text) {
