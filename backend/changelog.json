@@ -3,6 +3,7 @@
     "version": "0.1.3",
     "date": "2026-05-12",
     "changes": [
+      "思考开关对 dashscope / deepseek 等不识别 reasoning_effort 的供应商兼容（drop_params 兜底）",
       "全模型默认开思考，推理过程作为 thinking_delta 实时流给前端",
       "禁止在执行端安装与 native 同名技能，避免 /slug 误投到本地旧版",
       "超管面板手动触发服务器热加载",

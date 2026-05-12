@@ -57,14 +57,18 @@ def thinking_kwargs_for_model(model_id: str) -> Dict[str, Any]:
     """
     返回应合并进 ``litellm.acompletion(**kw)`` 的思考参数。
     "none" 或空返回 ``{}``。
+
+    ``drop_params=True`` 让 litellm 在目标供应商不识别 ``reasoning_effort`` 时静默丢弃，
+    避免 dashscope / deepseek / minimax 等原生 API 报 ``UnsupportedParamsError``。
     """
     eff = effort_for_model(model_id)
     if eff == "none":
         return {}
-    out: Dict[str, Any] = {"reasoning_effort": eff}
 
     mid = str(model_id or "").strip()
-    # Qwen 直连 DashScope：reasoning_effort 不被识别，需要 extra_body 显式打开
+    # Qwen 直连 DashScope：原生 API 不识别 OpenAI 的 reasoning_effort，传了会 422；
+    # 只通过 extra_body.enable_thinking 打开
     if mid.startswith("dashscope/"):
-        out["extra_body"] = {"enable_thinking": True}
-    return out
+        return {"extra_body": {"enable_thinking": True}}
+
+    return {"reasoning_effort": eff, "drop_params": True}
