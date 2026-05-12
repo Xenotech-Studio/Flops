@@ -195,8 +195,11 @@ def thinking_kwargs_force(model_id: str, mode: str) -> Dict[str, Any]:
         return {}
 
     if mode == "effort":
-        # 强制固定档位；不识别 reasoning_effort 的供应商会被 drop_params 静默丢弃
-        return {"reasoning_effort": "high", "drop_params": True}
+        # 强制固定档位；**不加 drop_params**：让不识别 reasoning_effort 的供应商
+        # 直接返回 4xx，从而把"上游接不接受 reasoning_effort"变成真正的二元信号。
+        # 若加了 drop_params=True，会出现「参数被悄悄丢掉、但模型默认就会思考」的假阳性
+        # （例如 DashScope 上的 Qwen3.6-plus、永远思考的 MiniMax M2 等）。
+        return {"reasoning_effort": "high"}
 
     if mode != "adaptive":
         return {}
