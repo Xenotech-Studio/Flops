@@ -3560,12 +3560,21 @@ function Admin() {
                           </div>
                         </div>
                         <div className="admin-vision-test-prompt-preview">
-                          <span className="admin-vision-test-meta-k">思考任务（无图；分两轮跑：自适应 = 供应商原生 adaptive 配置；指定强度 = reasoning_effort=high；判 reasoning_content 是否非空）</span>
+                          <span className="admin-vision-test-meta-k">思考·易题（自适应模型应判断「不需要想」直接答）</span>
                           <div
                             className="admin-vision-test-prompt-pre"
-                            title={visionCatalog.thinking_user_prompt || ''}
+                            title={visionCatalog.thinking_easy_user_prompt || ''}
                           >
-                            {visionCatalog.thinking_user_prompt || ''}
+                            {visionCatalog.thinking_easy_user_prompt || ''}
+                          </div>
+                        </div>
+                        <div className="admin-vision-test-prompt-preview">
+                          <span className="admin-vision-test-meta-k">思考·难题（自适应 / 指定强度 / 关思考三档共用；自适应模型应该想）</span>
+                          <div
+                            className="admin-vision-test-prompt-pre"
+                            title={visionCatalog.thinking_hard_user_prompt || ''}
+                          >
+                            {(visionCatalog.thinking_hard_user_prompt || '').replace(/\s+/g, ' ').trim()}
                           </div>
                         </div>
                         <div className="admin-vision-test-prompt-preview">

@@ -1161,17 +1161,24 @@ FLOPS_VISION_TEST_TEXT_READING_RUBRIC = (os.getenv("FLOPS_VISION_TEST_TEXT_READI
     "若任一条金额错误或缺失、或少于7 条有效对应、或明显胡编，判不合格；全部数字与时间与基准一致则判合格。"
 )
 
-# 管理端「思考能力测试」：一个需要小步推理的纯文本题（无图）。
-# 拆为两个子项：
-# - thinking_adaptive：强制下发该供应商的"模型自决"配置（Claude thinking.adaptive / Gemini -1 等），
-#   pass = 流式返回非空 reasoning_content。证明该模型支持原生 adaptive。
-# - thinking_effort：强制下发 reasoning_effort=high（无识别则被 drop_params 丢弃），
-#   pass = 流式返回非空 reasoning_content。证明该模型支持指定强度思考。
-# 两者无图、无 LLM 裁判。
-FLOPS_VISION_TEST_THINKING_USER_PROMPT = (
-    (os.getenv("FLOPS_VISION_TEST_THINKING_USER_PROMPT") or "").strip()
-    or "今天是周一。1000 天之后是周几？只需给出一个答案（如「周三」），并简单说明计算过程。"
+# 管理端「思考能力测试」：分两道题判别真自适应——
+# - 简单题：模型若真自适应应该判断"不需要想"直接答；如果它仍然想了 → 它不是自适应，而是 always-on。
+# - 难题：必然需要多步推理；真自适应模型会想。
+# adaptive 测试 pass = 简单题未想 AND 难题想了。effort / disabled 测试只用难题。
+FLOPS_VISION_TEST_THINKING_EASY_USER_PROMPT = (
+    (os.getenv("FLOPS_VISION_TEST_THINKING_EASY_USER_PROMPT") or "").strip()
+    or "你好。"
 )
+FLOPS_VISION_TEST_THINKING_HARD_USER_PROMPT = (
+    (os.getenv("FLOPS_VISION_TEST_THINKING_HARD_USER_PROMPT") or "").strip()
+    or (
+        "甲、乙、丙、丁四个人参加比赛，前三名分别获得金、银、铜奖牌。已知：\n"
+        "1. 甲没有得金牌；2. 乙没有得铜牌；3. 丙的名次比甲靠后；4. 丁没有进入前三。\n"
+        "请推理出金、银、铜分别是谁，并说明依据。"
+    )
+)
+# 旧常量保留为「难题」别名，避免外部脚本 / 环境变量断链
+FLOPS_VISION_TEST_THINKING_USER_PROMPT = FLOPS_VISION_TEST_THINKING_HARD_USER_PROMPT
 
 # 管理端「基本文字输出测试」：最低限度的可达性检测，用于证明这个模型我已经测过。
 # 判定标准：流式响应是否产出任何非空文本 — 不需要 LLM 裁判；几乎所有模型都会通过。
@@ -8266,7 +8273,9 @@ async def admin_vision_test_catalog(user_id: str = Depends(get_current_user_id))
         "judge_model_logical": FLOPS_VISION_TEST_JUDGE_MODEL,
         "user_prompt": FLOPS_VISION_TEST_USER_PROMPT,
         "text_reading_user_prompt": FLOPS_VISION_TEST_TEXT_READING_USER_PROMPT,
-        "thinking_user_prompt": FLOPS_VISION_TEST_THINKING_USER_PROMPT,
+        "thinking_user_prompt": FLOPS_VISION_TEST_THINKING_HARD_USER_PROMPT,
+        "thinking_easy_user_prompt": FLOPS_VISION_TEST_THINKING_EASY_USER_PROMPT,
+        "thinking_hard_user_prompt": FLOPS_VISION_TEST_THINKING_HARD_USER_PROMPT,
         "basic_text_user_prompt": FLOPS_VISION_TEST_BASIC_TEXT_USER_PROMPT,
         "image_understanding_note": "未在 Redis 中记录过的分项视为不支持。完成对应测试（且未 skip_judge）后写入 flops:model_image_understanding（JSON：image_understanding / text_reading / thinking_adaptive / thinking_effort / thinking_disabled / basic_text）。",
         "run_body_options": {
@@ -8369,26 +8378,30 @@ async def admin_vision_test_run(
     agent_meta: Optional[Dict[str, Any]] = None
     admin_uid = str(user.get("id") or user_id or "").strip()
 
-    if simulate_full:
-        try:
-            msgs, tools_for_llm, agent_meta = _build_admin_vision_test_full_agent_like_messages_and_tools(
-                admin_uid,
-                image_url,
-                user_prompt,
-            )
-        except Exception as exc:
-            return {
-                "ok": False,
-                "error": f"组装主对话式上下文失败: {exc}",
-                "model_id": model_logical,
-                "simulate_full_agent_context": True,
-                "vision_test_run_id": vt_run_id,
-                "vision_test_kind": test_kind,
-                "image_url": image_url,
-                **_vision_capability_skip_response(test_kind, "context_build_failed"),
-            }
-    else:
-        msgs = _admin_vision_test_multimodal_messages(image_url, user_prompt)
+    def _build_msgs_for_prompt(p: str) -> Optional[List[Dict[str, Any]]]:
+        nonlocal tools_for_llm, agent_meta
+        if simulate_full:
+            try:
+                _msgs, tools_for_llm, agent_meta = _build_admin_vision_test_full_agent_like_messages_and_tools(
+                    admin_uid, image_url, p
+                )
+                return _msgs
+            except Exception as exc:  # noqa: BLE001
+                return None
+        return _admin_vision_test_multimodal_messages(image_url, p)
+
+    msgs = _build_msgs_for_prompt(user_prompt)
+    if msgs is None:
+        return {
+            "ok": False,
+            "error": "组装主对话式上下文失败",
+            "model_id": model_logical,
+            "simulate_full_agent_context": True,
+            "vision_test_run_id": vt_run_id,
+            "vision_test_kind": test_kind,
+            "image_url": image_url,
+            **_vision_capability_skip_response(test_kind, "context_build_failed"),
+        }
 
     # thinking 拆分：强制下发指定模式的 thinking 配置（覆盖默认 thinking_kwargs_for_model）
     force_thinking_mode: Optional[str] = None
@@ -8400,21 +8413,67 @@ async def admin_vision_test_run(
         force_thinking_mode = "disabled"
 
     # 主对话与能力测试共用同一份 proxy 分配规则（详见 common.proxy_config）。
+    # thinking_adaptive 走双题模式（易题 + 难题），其他 test_kind 单题一次调用。
+    adaptive_easy_reply = ""
+    adaptive_easy_thinking = ""
+    adaptive_hard_reply = ""
+    adaptive_hard_thinking = ""
     try:
         with llm_proxy_env_for_model(model_logical):
-            subject_reply, thinking_trace = await _admin_vision_test_subject_litellm_with_llm_logs(
-                vt_run_id=vt_run_id,
-                vision_test_kind=test_kind,
-                admin_user_id=admin_uid,
-                model_logical=model_logical,
-                lm_model=lm_model,
-                lm_kw=lm_kw,
-                messages=msgs,
-                tools=tools_for_llm,
-                simulate_full_agent_context=simulate_full,
-                save_llm_logs=save_llm_logs,
-                force_thinking_mode=force_thinking_mode,
-            )
+            if test_kind == "thinking_adaptive":
+                easy_msgs = _build_msgs_for_prompt(FLOPS_VISION_TEST_THINKING_EASY_USER_PROMPT)
+                hard_msgs = _build_msgs_for_prompt(FLOPS_VISION_TEST_THINKING_HARD_USER_PROMPT)
+                if easy_msgs is None or hard_msgs is None:
+                    raise RuntimeError("组装双题上下文失败")
+                adaptive_easy_reply, adaptive_easy_thinking = await _admin_vision_test_subject_litellm_with_llm_logs(
+                    vt_run_id=vt_run_id + "_easy",
+                    vision_test_kind="thinking_adaptive_easy",
+                    admin_user_id=admin_uid,
+                    model_logical=model_logical,
+                    lm_model=lm_model,
+                    lm_kw=lm_kw,
+                    messages=easy_msgs,
+                    tools=tools_for_llm,
+                    simulate_full_agent_context=simulate_full,
+                    save_llm_logs=save_llm_logs,
+                    force_thinking_mode="adaptive",
+                )
+                adaptive_hard_reply, adaptive_hard_thinking = await _admin_vision_test_subject_litellm_with_llm_logs(
+                    vt_run_id=vt_run_id + "_hard",
+                    vision_test_kind="thinking_adaptive_hard",
+                    admin_user_id=admin_uid,
+                    model_logical=model_logical,
+                    lm_model=lm_model,
+                    lm_kw=lm_kw,
+                    messages=hard_msgs,
+                    tools=tools_for_llm,
+                    simulate_full_agent_context=simulate_full,
+                    save_llm_logs=save_llm_logs,
+                    force_thinking_mode="adaptive",
+                )
+                # 拼成单一 subject_reply / thinking_trace 给前端展示
+                subject_reply = (
+                    f"【易题 · {FLOPS_VISION_TEST_THINKING_EASY_USER_PROMPT}】\n{adaptive_easy_reply or '(空)'}\n\n"
+                    f"【难题 · 见任务说明】\n{adaptive_hard_reply or '(空)'}"
+                )
+                thinking_trace = (
+                    f"【易题 thinking】{adaptive_easy_thinking or '(无)'}\n\n"
+                    f"【难题 thinking】{adaptive_hard_thinking or '(无)'}"
+                )
+            else:
+                subject_reply, thinking_trace = await _admin_vision_test_subject_litellm_with_llm_logs(
+                    vt_run_id=vt_run_id,
+                    vision_test_kind=test_kind,
+                    admin_user_id=admin_uid,
+                    model_logical=model_logical,
+                    lm_model=lm_model,
+                    lm_kw=lm_kw,
+                    messages=msgs,
+                    tools=tools_for_llm,
+                    simulate_full_agent_context=simulate_full,
+                    save_llm_logs=save_llm_logs,
+                    force_thinking_mode=force_thinking_mode,
+                )
     except Exception as exc:
         # 基础设施级失败（403 region-locked / 5xx / 网络错误 / litellm.UnsupportedParamsError 等）：
         # 不更新 Redis 中的能力画像——「能不能调通」与「具不具备能力」是两回事。
@@ -8465,7 +8524,19 @@ async def admin_vision_test_run(
 
     # 上游可达但产出彻底为空（既无正文也无思考）：当作基础设施问题，不更新能力画像。
     # 例外：thinking_disabled 的"无正文"是一个真信号（关思考被拒），由该分支自己判定。
-    if (
+    if test_kind == "thinking_adaptive":
+        _adaptive_all_empty = not any([
+            (adaptive_easy_reply or "").strip(),
+            (adaptive_easy_thinking or "").strip(),
+            (adaptive_hard_reply or "").strip(),
+            (adaptive_hard_thinking or "").strip(),
+        ])
+        if _adaptive_all_empty:
+            out["pass"] = None
+            out["judge"] = None
+            out.update(_vision_capability_skip_response(test_kind, "empty_response"))
+            return out
+    elif (
         test_kind != "thinking_disabled"
         and not (subject_reply or "").strip()
         and not (thinking_trace or "").strip()
@@ -8475,17 +8546,41 @@ async def admin_vision_test_run(
         out.update(_vision_capability_skip_response(test_kind, "empty_response"))
         return out
 
-    # thinking_adaptive / thinking_effort：纯检测 reasoning_content 是否非空，不走 LLM 裁判
-    if test_kind in ("thinking_adaptive", "thinking_effort"):
+    # thinking_adaptive：双题判定——易题不想 AND 难题想了 = 真自适应
+    if test_kind == "thinking_adaptive":
+        easy_thought = bool((adaptive_easy_thinking or "").strip())
+        hard_thought = bool((adaptive_hard_thinking or "").strip())
+        ok = (not easy_thought) and hard_thought
+        if ok:
+            reason = "[adaptive] 易题未想（✓判断不必）· 难题想了（✓判断需要）→ 真自适应"
+        elif easy_thought and hard_thought:
+            reason = "[adaptive] 两题都想了 → 模型不自适应（疑似 always-on）"
+        elif (not easy_thought) and (not hard_thought):
+            reason = "[adaptive] 两题都没想 → 难题应该想却没想，未表现自适应"
+        else:
+            reason = "[adaptive] 易题想了、难题没想 → 行为反常，不是真自适应"
+        out["pass"] = ok
+        out["judge"] = {
+            "pass": ok,
+            "reason": reason,
+            "judge_litellm_model": "built-in (no judge, 2-prompt)",
+        }
+        _flat = _persist_vision_capability(
+            model_logical, cap_branch, ok, vision_test_run_id=vt_run_id
+        )
+        out.update(_vision_capability_ok_response(test_kind, _flat))
+        return out
+
+    # thinking_effort：纯检测 reasoning_content 是否非空（单题，用难题）
+    if test_kind == "thinking_effort":
         has_thinking = bool((thinking_trace or "").strip())
         out["pass"] = has_thinking
-        mode_label = "adaptive" if test_kind == "thinking_adaptive" else "effort=high"
         out["judge"] = {
             "pass": has_thinking,
             "reason": (
-                f"[{mode_label}] 检测到 {len(thinking_trace or '')} 字符的 reasoning_content"
+                f"[effort=high] 检测到 {len(thinking_trace or '')} 字符的 reasoning_content"
                 if has_thinking
-                else f"[{mode_label}] 未检测到 reasoning_content"
+                else "[effort=high] 未检测到 reasoning_content"
             ),
             "judge_litellm_model": "built-in (no judge)",
         }
