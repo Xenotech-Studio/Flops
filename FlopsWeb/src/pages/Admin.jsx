@@ -126,34 +126,38 @@ function visionTestSummaryToneClass(tone) {
 function VisionTestOutcomeSummaryColored({ st }) {
   const tone = visionTestOutcomeSummaryTone(st);
   const cls = visionTestSummaryToneClass(tone);
-  return <span className={cls}>{visionTestOutcomeSummaryLine(st)}</span>;
+  const detail = visionTestOutcomeDetail(st);
+  return (
+    <span className={cls} title={detail || undefined}>
+      {visionTestOutcomeSummaryLine(st)}
+    </span>
+  );
 }
 
+/** 折叠摘要的一行短文案：只显示结论，不带长报错；详情见 title 与展开块。 */
 function visionTestOutcomeSummaryLine(st) {
   if (!st) return '—';
   if (st.status === 'loading') return '运行中…';
-  if (st.status === 'error') {
-    const m = String(st.message || '').trim();
-    return m.length > 72 ? `错误：${m.slice(0, 70)}…` : `错误：${m || '请求失败'}`;
-  }
-  if (st.data?.ok === false) {
-    const e = String(st.data?.error || '未知').trim();
-    return e.length > 64 ? `失败：${e.slice(0, 62)}…` : `失败：${e}`;
-  }
+  // 上游 HTTP 报错 / 后端 ok:false：调用本身没跑通 → 视为该能力不支持
+  if (st.status === 'error') return '不支持';
+  if (st.data?.ok === false) return '不支持';
   const d = st.data || {};
-  if (d.pass === true) {
-    return '合格';
-  }
-  if (d.pass === false) {
-    const r = d.judge?.reason ? String(d.judge.reason).trim() : '';
-    const tail = r ? ` · ${r.length > 36 ? `${r.slice(0, 34)}…` : r}` : '';
-    return `不合格${tail}`;
-  }
-  if (d.judge_error) {
-    const j = String(d.judge_error).trim();
-    return j.length > 56 ? `评委异常：${j.slice(0, 54)}…` : `评委异常：${j}`;
-  }
+  if (d.pass === true) return '合格';
+  if (d.pass === false) return '未通过';
+  if (d.judge_error) return '评委异常';
   return '未评分';
+}
+
+/** 折叠摘要 hover 时显示的完整详情，例如长报错或评委说明。 */
+function visionTestOutcomeDetail(st) {
+  if (!st) return '';
+  if (st.status === 'loading') return '';
+  if (st.status === 'error') return String(st.message || '请求失败');
+  if (st.data?.ok === false) return String(st.data?.error || '未知错误');
+  const d = st.data || {};
+  if (d.judge?.reason) return String(d.judge.reason);
+  if (d.judge_error) return String(d.judge_error);
+  return '';
 }
 
 function visionTestFormatThinking(thinking) {
