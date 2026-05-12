@@ -93,6 +93,28 @@ function adminMessageContentToPlainString(content) {
   }
 }
 
+/** 把竖向滚轮 deltaY 转成横向 scrollLeft，让窄列里的单行内容用滚轮就能横向滚动。 */
+function useHorizontalWheelScroll() {
+  const ref = useRef(null);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return undefined;
+    const onWheel = (e) => {
+      // 只有当存在横向可滚动距离时才接管，避免锁死整个页面的纵向滚动
+      if (el.scrollWidth <= el.clientWidth) return;
+      const dy = e.deltaY;
+      const dx = e.deltaX;
+      // 已经是横向手势就保持原行为；纯纵向滚轮才转成横向
+      if (Math.abs(dx) > Math.abs(dy)) return;
+      e.preventDefault();
+      el.scrollLeft += dy;
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, []);
+  return ref;
+}
+
 /** 能力图标：深色=后端记录具备；浅色=未具备或未测（同列内左读图、右图中认读） */
 function VisionCapabilityIcon({ supported, tested, Icon, label }) {
   // 三态：具备 / 已测且确认不具备 / 未测
@@ -356,9 +378,10 @@ function VisionTestModelBranchTabs({ st }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [st]);
   const active = branches.find((b) => b.key === activeKey) ?? branches[0];
+  const tabnavRef = useHorizontalWheelScroll();
   return (
     <div className="admin-vision-test-branch-tabs">
-      <div className="admin-vision-test-branch-tabnav" role="tablist">
+      <div className="admin-vision-test-branch-tabnav" role="tablist" ref={tabnavRef}>
         {branches.map((b) => {
           const isActive = b.key === active.key;
           const summary = visionTestOutcomeSummaryLine(b.sub);
@@ -392,13 +415,17 @@ function VisionTestModelBranchTabs({ st }) {
 
 /** 每个模型一行：折叠为合并摘要；展开内分块展示详情 */
 function AdminVisionTestModelOutcome({ st }) {
+  const summaryTextRef = useHorizontalWheelScroll();
   if (!st) {
     return <span className="admin-vision-test-muted admin-vision-test-result-one-line">—</span>;
   }
   if (st.status === 'loading') {
     return (
-      <span className="admin-vision-test-muted admin-vision-test-result-one-line">
-        基本 / 读图 / 字读 / 自适应思考 / 指定强度思考 / 强制不思考 并行测试中…
+      <span
+        className="admin-vision-test-muted admin-vision-test-result-one-line"
+        title="基本 / 读图 / 字读 / 自适应思考 / 指定强度思考 / 强制不思考 并行测试中…"
+      >
+        并行测试中…
       </span>
     );
   }
@@ -420,7 +447,7 @@ function AdminVisionTestModelOutcome({ st }) {
           className="admin-vision-test-result-summary"
           title={visionTestModelCombinedTitle(st)}
         >
-          <span className="admin-vision-test-result-summary-text">
+          <span className="admin-vision-test-result-summary-text" ref={summaryTextRef}>
             <span className="admin-vision-test-sum-label">基本：</span>
             <VisionTestOutcomeSummaryColored st={st.basic} />
             <span className="admin-vision-test-sum-sep"> · </span>
@@ -3618,7 +3645,6 @@ function Admin() {
                             title="左起：基本文字输出（证明测过）、读图（场景理解）、图中文字认读、自适应思考（thinking.adaptive 等）、指定强度思考（reasoning_effort=high）、强制不思考（thinking.disabled / enable_thinking=false 等）"
                           >
                             <span className="admin-vision-test-cap-col-title">后端能力</span>
-                            <span className="admin-vision-test-cap-col-hint">基本 · 读图 · 图中认读 · 自适应思考 · 指定强度思考 · 强制不思考</span>
                           </th>
                           <th className="admin-vision-test-data-table-fit">操作</th>
                           <th className="admin-vision-test-data-table-result">结果</th>

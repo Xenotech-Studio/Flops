@@ -1917,34 +1917,11 @@ body:has(.resizer:active) {
 }
 
 .admin-vision-test-cap-col-title {
-  display: block;
   font-weight: 600;
 }
 
-.admin-vision-test-cap-col-hint {
-  display: block;
-  font-size: 0.68rem;
-  font-weight: 500;
-  color: var(--color-text-subtle, #64748b);
-  margin-top: 0.12rem;
-}
-
-/* 表头只占一行，避免双行副标题把整表头行撑高 */
 .admin-vision-test-data-table th.admin-vision-test-cap-col {
   line-height: 1.2;
-}
-
-.admin-vision-test-data-table th.admin-vision-test-cap-col .admin-vision-test-cap-col-title {
-  display: inline;
-  font-weight: 600;
-}
-
-.admin-vision-test-data-table th.admin-vision-test-cap-col .admin-vision-test-cap-col-hint {
-  display: inline;
-  margin-top: 0;
-  margin-left: 0.25rem;
-  font-size: 0.65rem;
-  font-weight: 500;
 }
 
 .admin-vision-test-cap-icons-cell {
@@ -2198,7 +2175,7 @@ body:has(.resizer:active) {
   margin-top: 0.25rem;
 }
 
-/* 语义 table + border-collapse：列竖线天然对齐；auto 布局避免此前 fixed+百分比 塌缩 */
+/* 语义 table + border-collapse：列竖线天然对齐；结果列吃掉所有剩余宽度 */
 .admin-vision-test-data-table {
   width: 100%;
   max-width: 100%;
@@ -2233,9 +2210,13 @@ body:has(.resizer:active) {
   vertical-align: middle;
 }
 
+/* 结果列吃掉表格剩余宽度：窗口收窄时这列也跟着收窄，再窄就触发内部横滚。
+   max-width: 0 是 table-layout:auto 下"让单元格不被内容 max-content 撑开"的标准 trick——
+   单元格按表格剩余空间分配实际宽度（width:100%），但 max-content 偏好被钳为 0。 */
 .admin-vision-test-data-table th.admin-vision-test-data-table-result,
 .admin-vision-test-data-table td.admin-vision-test-result-cell {
   width: 100%;
+  max-width: 0;
   min-width: 0;
   vertical-align: top;
   white-space: normal;
@@ -2275,11 +2256,23 @@ body:has(.resizer:active) {
 
 .admin-vision-test-branch-tabnav {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 0.25rem;
   border-bottom: 1px solid var(--color-border, #e8e8e8);
   padding-bottom: 0;
   margin-bottom: 0.1rem;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.admin-vision-test-branch-tabnav::-webkit-scrollbar {
+  display: none;
+}
+
+.admin-vision-test-branch-tab {
+  flex-shrink: 0;
 }
 
 .admin-vision-test-branch-tab {
@@ -2397,9 +2390,15 @@ body:has(.resizer:active) {
 .admin-vision-test-result-summary-text {
   flex: 1;
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
   white-space: nowrap;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.admin-vision-test-result-summary-text::-webkit-scrollbar {
+  display: none;
 }
 
 .admin-vision-test-sum-label {
