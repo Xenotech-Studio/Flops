@@ -10,7 +10,7 @@ import {
   Image,
   ScanText,
   Brain,
-  Gauge,
+  BrainCog,
   Type,
   ChevronDown,
 } from 'lucide-react';
@@ -3542,7 +3542,7 @@ function Admin() {
                                   />
                                   <VisionCapabilityIcon
                                     supported={!!row.supports_thinking_effort}
-                                    Icon={Gauge}
+                                    Icon={BrainCog}
                                     label="指定强度思考（reasoning_effort=high）"
                                   />
                                 </td>
