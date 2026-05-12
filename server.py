@@ -8404,9 +8404,8 @@ async def admin_vision_test_run(
             force_thinking_mode=force_thinking_mode,
         )
     except Exception as exc:
-        _flat = _persist_vision_capability(
-            model_logical, cap_branch, False, vision_test_run_id=vt_run_id
-        )
+        # 基础设施级失败（403 region-locked / 5xx / 网络错误 / litellm.UnsupportedParamsError 等）：
+        # 不更新 Redis 中的能力画像——「能不能调通」与「具不具备能力」是两回事。
         return {
             "ok": False,
             "model_id": model_logical,
@@ -8421,7 +8420,7 @@ async def admin_vision_test_run(
             "vision_test_kind": test_kind,
             "image_url": image_url,
             "llm_logs_saved": save_llm_logs,
-            **_vision_capability_ok_response(test_kind, _flat),
+            **_vision_capability_skip_response(test_kind, f"call_failed: {str(exc)[:160]}"),
         }
 
     _n_tools = len(tools_for_llm) if tools_for_llm else 0
@@ -8450,6 +8449,18 @@ async def admin_vision_test_run(
         out["pass"] = None
         out["judge"] = None
         out.update(_vision_capability_skip_response(test_kind, "skip_judge"))
+        return out
+
+    # 上游可达但产出彻底为空（既无正文也无思考）：当作基础设施问题，不更新能力画像。
+    # 例外：thinking_disabled 的"无正文"是一个真信号（关思考被拒），由该分支自己判定。
+    if (
+        test_kind != "thinking_disabled"
+        and not (subject_reply or "").strip()
+        and not (thinking_trace or "").strip()
+    ):
+        out["pass"] = None
+        out["judge"] = None
+        out.update(_vision_capability_skip_response(test_kind, "empty_response"))
         return out
 
     # thinking_adaptive / thinking_effort：纯检测 reasoning_content 是否非空，不走 LLM 裁判
