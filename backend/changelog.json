@@ -3,6 +3,7 @@
     "version": "0.1.3",
     "date": "2026-05-12",
     "changes": [
+      "OpenRouter 路由新增 Claude Opus 4.6 / 4.6 Fast / 4.7（OR 已经上架），自动落入 claude_adaptive 档下发 thinking.adaptive",
       "自适应思考的难题升级为 5×5 七约束逻辑题 + 明确「请深入推理」指令，降低真自适应模型「觉得不必想」的概率",
       "自适应思考改为双题判定：易题（你好）应不想 + 难题（逻辑推理）应想，才算真自适应；always-on 模型与不自适应模型都能被准确识别",
       "BoundlessAI 供应商整体从用户 allowlist 页与管理端能力测试页隐藏（仅 UI 不显示，后端仍能路由已有选择）",
