@@ -34,6 +34,7 @@ export default defineConfig({
     },
   },
   server: {
+    host: true,
     proxy: {
       // 子路径必须写在 `/api` 之前，否则泛匹配先命中、部分环境下 WS 升级不稳定
       '/api/flowdoc/ws': {
