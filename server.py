@@ -97,6 +97,7 @@ from helpers.model_config import (  # noqa: E402
     PROVIDER_ALLOWLIST_CATALOG,
     get_flops_online_model_ids,
     build_all_models_catalog_map,
+    filter_ui_hidden_models,
     get_user_allowlist,
     get_user_provider_allowlist,
     get_user_selected_model,
@@ -8220,7 +8221,7 @@ async def admin_vision_test_catalog(user_id: str = Depends(get_current_user_id))
     user = json.loads(redis_client_user.get(key))
     if user.get("id") not in ADMIN_USER_IDS:
         raise HTTPException(status_code=403, detail="Access denied. Admin only.")
-    catalog = build_all_models_catalog_map()
+    catalog = filter_ui_hidden_models(build_all_models_catalog_map())
     models: List[Dict[str, Any]] = []
     # 按 model_id 排序，使同一供应商（id 前缀）在列表中相邻；次键 label 仅作稳定排序
     for lab, mid in sorted(
