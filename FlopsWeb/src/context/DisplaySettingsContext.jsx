@@ -15,6 +15,7 @@ const API_PREFS = '/api/user/layout-preferences';
 export function DisplaySettingsProvider({ children }) {
   const { token, getAuthHeaders } = useAuthContext();
   const [showTokenUsageInChat, setShowTokenUsageInChatState] = useState(true);
+  const [hideShortThinking, setHideShortThinkingState] = useState(true);
   const [usageCurrencyDisplay, setUsageCurrencyDisplayState] = useState(() => normalizeUsageCurrencyMode());
   const [colorThemeMode, setColorThemeModeState] = useState(() => readStoredColorThemeMode());
   const [prefsLoaded, setPrefsLoaded] = useState(false);
@@ -22,6 +23,7 @@ export function DisplaySettingsProvider({ children }) {
   useEffect(() => {
     if (!token) {
       setShowTokenUsageInChatState(true);
+      setHideShortThinkingState(true);
       setUsageCurrencyDisplayState(normalizeUsageCurrencyMode());
       setColorThemeModeState(readStoredColorThemeMode());
       setPrefsLoaded(true);
@@ -37,6 +39,9 @@ export function DisplaySettingsProvider({ children }) {
         if (!cancelled && typeof prefs === 'object' && prefs !== null) {
           if (typeof prefs.show_token_usage_in_chat === 'boolean') {
             setShowTokenUsageInChatState(prefs.show_token_usage_in_chat);
+          }
+          if (typeof prefs.hide_short_thinking === 'boolean') {
+            setHideShortThinkingState(prefs.hide_short_thinking);
           }
           if (prefs.usage_currency_display != null) {
             setUsageCurrencyDisplayState(normalizeUsageCurrencyMode(prefs.usage_currency_display));
@@ -68,6 +73,24 @@ export function DisplaySettingsProvider({ children }) {
           method: 'POST',
           headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
           body: JSON.stringify({ show_token_usage_in_chat: next }),
+        });
+      } catch {
+        /* ignore */
+      }
+    },
+    [token, getAuthHeaders],
+  );
+
+  const setHideShortThinking = useCallback(
+    async (value) => {
+      const next = !!value;
+      setHideShortThinkingState(next);
+      if (!token) return;
+      try {
+        await fetch(API_PREFS, {
+          method: 'POST',
+          headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+          body: JSON.stringify({ hide_short_thinking: next }),
         });
       } catch {
         /* ignore */
@@ -121,6 +144,8 @@ export function DisplaySettingsProvider({ children }) {
     () => ({
       showTokenUsageInChat,
       setShowTokenUsageInChat,
+      hideShortThinking,
+      setHideShortThinking,
       usageCurrencyDisplay,
       setUsageCurrencyDisplay,
       colorThemeMode,
@@ -131,6 +156,8 @@ export function DisplaySettingsProvider({ children }) {
     [
       showTokenUsageInChat,
       setShowTokenUsageInChat,
+      hideShortThinking,
+      setHideShortThinking,
       usageCurrencyDisplay,
       setUsageCurrencyDisplay,
       colorThemeMode,
