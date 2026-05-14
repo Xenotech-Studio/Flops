@@ -22,6 +22,13 @@ try:
 except Exception:
     _get_provider_from_model = lambda m: "other"  # type: ignore
 
+try:
+    from llm_system.thinking_config import (
+        supported_strengths_for_model as _supported_thinking_strengths,
+    )
+except Exception:
+    _supported_thinking_strengths = lambda m: []  # type: ignore
+
 
 # 生成文章测试用迷你模型（小模型、流式生成短文，可覆盖为 config.ARTICLE_GEN_TEST_MODEL）
 try:
@@ -166,11 +173,9 @@ AVAILABLE_LITELLM_MODEL_MAP = {
     "BoundlessAI Pro GLM-4 9B Chat": "boundlessai/Pro/THUDM/glm-4-9b-chat",
     # --- OpenRouter 免费档（报价以 OpenRouter 为准；以下 id 带 :free 多为 $0/M）---
     "OpenRouter Free": "openrouter/free",
-    "Qwen3 Coder Free": "openrouter/qwen/qwen3-coder:free",
     "Gemma 3 27B Free": "openrouter/google/gemma-3-27b-it:free",
     "Llama 3.3 70B Free": "openrouter/meta-llama/llama-3.3-70b-instruct:free",
     "GLM 4.5 Air Free": "openrouter/z-ai/glm-4.5-air:free",
-    "Hy3 Preview Free": "openrouter/tencent/hy3-preview:free",
     # --- 本地 flops/<ollama> 由 Resource Node 上报并集动态注入 catalog，不在此写死 ---
 }
 
@@ -179,11 +184,9 @@ AVAILABLE_LITELLM_MODEL_MAP = {
 MODEL_PRICE_REFERENCE = {
     # 免费 / 名义免费（0 = 免费；:free 模型）
     "openrouter/free": 0,
-    "openrouter/qwen/qwen3-coder:free": 0,
     "openrouter/google/gemma-3-27b-it:free": 0,
     "openrouter/meta-llama/llama-3.3-70b-instruct:free": 0,
     "openrouter/z-ai/glm-4.5-air:free": 0,
-    "openrouter/tencent/hy3-preview:free": 0,
     # flops/*、flopslocal/* 本地穿透：未单独列出的键在计价时按 0 处理（见 estimate_reference_cost_usd）
     "flopslocal/llama3.2": 0,
     # 按量计费（$/M input, $/M output，来自 OpenRouter 公开报价，仅供参考）
@@ -315,9 +318,7 @@ DEFAULT_MODEL_ALLOWLIST_IDS = [
     "openrouter/google/gemini-2.5-flash",
     "openrouter/free",
     "openrouter/deepseek/deepseek-r1-0528",
-    "openrouter/qwen/qwen3-coder:free",
     "openrouter/google/gemma-3-27b-it:free",
-    "openrouter/tencent/hy3-preview:free",
     "deepseek/deepseek-v4-pro",
     "deepseek/deepseek-v4-flash",
     "deepseek/deepseek-chat",
@@ -666,6 +667,16 @@ def get_model_config_payload(user_id: str) -> dict:
     catalog = filter_ui_hidden_models(catalog)
     enabled_map = filter_ui_hidden_models(enabled_map)
     allowlist_ids = [mid for mid in allowlist_ids if not is_ui_hidden_model_id(mid)]
+    # 每个可见模型暴露 thinking 维度可下发的"强度档"集合，给前端搭建强度选择器。
+    # 同时映射全部 catalog 模型，方便切换历史选择时也能即时拿到强度档（无需再次请求）。
+    # catalog 形如 {display_label: model_id}；前端按 selected_model（model_id）查这张表，
+    # 所以本映射必须以 **model_id** 为键。
+    thinking_strengths_map: Dict[str, list] = {}
+    for _mid in set(catalog.values()):
+        try:
+            thinking_strengths_map[_mid] = _supported_thinking_strengths(_mid)
+        except Exception:
+            thinking_strengths_map[_mid] = []
     return {
         "available_models": enabled_map,
         "all_models": catalog,
@@ -674,6 +685,7 @@ def get_model_config_payload(user_id: str) -> dict:
         "allowlist_provider_catalog": PROVIDER_ALLOWLIST_CATALOG,
         "flops_online_model_ids": get_flops_online_model_ids(),
         "model_price_reference": MODEL_PRICE_REFERENCE,
+        "model_thinking_strengths": thinking_strengths_map,
         "selected_model": selected,
         "selected_model_label": selected_label,
         "default_model": LITELLM_MODEL,

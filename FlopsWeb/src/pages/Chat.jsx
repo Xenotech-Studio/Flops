@@ -40,6 +40,7 @@ import { DocTreeManager } from '../tree/DocTreeManager.js';
 import ConversationInfoModal from '../components/ConversationInfoModal';
 import AccountMenu from '../components/AccountMenu';
 import ModelPicker from '../components/ModelPicker';
+import ThinkingStrengthPicker from '../components/ThinkingStrengthPicker';
 import AgentPicker from '../components/AgentPicker';
 import { useDisplaySettings } from '../context/DisplaySettingsContext.jsx';
 import { ADMIN_USER_IDS, FLOPS_MODELS_CONFIG_REFRESH_EVENT } from '../constants.js';
@@ -179,11 +180,18 @@ function modelConfigSnapshotFromApiData(data) {
     data.available_models && typeof data.available_models === 'object' && !Array.isArray(data.available_models)
       ? data.available_models
       : {};
+  // /api/models/config 新返回字段：每个 model_id → 该模型在 thinking 维度可下发的强度档列表。
+  // 老服务器没这个字段时设为空对象，前端逻辑会回退到"不显示强度选择器"。
+  const tsMap =
+    data.model_thinking_strengths && typeof data.model_thinking_strengths === 'object' && !Array.isArray(data.model_thinking_strengths)
+      ? data.model_thinking_strengths
+      : {};
   return {
     model_price_reference: ref,
     selected_model: sel,
     selected_model_label: label,
     available_models: am,
+    model_thinking_strengths: tsMap,
   };
 }
 /* server reload 实测：3s shutdown 优雅期 + ~1-3s startup hooks + recovery sweep dispatch ≈ 5-8s。
@@ -405,9 +413,14 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     selected_model: null,
     selected_model_label: null,
     available_models: {},
+    model_thinking_strengths: {},
   });
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const modelMenuRef = useRef(null);
+  /** 用户为本次发送显式选择的思考强度（adaptive / low / medium / high / disabled）。
+   *  null 表示让 server 走 auto（按模型 profile + 实测能力挑最贴近 auto 的档）。
+   *  切换模型时由下方 effect 重置为该模型的"closest-to-auto"默认值。 */
+  const [thinkingStrength, setThinkingStrength] = useState(null);
   const [agentIds, setAgentIds] = useState([]);
   /** 对话信息弹窗：null 关闭；有值时展示该摘要并联拉记忆 */
   const [conversationInfoSummary, setConversationInfoSummary] = useState(null);
@@ -1955,6 +1968,31 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     return modelConfigSnapshot.selected_model_label || sel;
   }, [modelConfigSnapshot, modelOptions]);
 
+  /** 当前选中模型在 thinking 维度可下发的强度档（由 server /models/config 返回）。 */
+  const currentThinkingStrengths = useMemo(() => {
+    const sel = modelConfigSnapshot.selected_model;
+    if (!sel) return [];
+    const m = modelConfigSnapshot.model_thinking_strengths || {};
+    const arr = m[sel];
+    return Array.isArray(arr) ? arr : [];
+  }, [modelConfigSnapshot]);
+
+  /** 该模型的"最贴近 auto"默认强度：adaptive > medium > high > low > enabled。
+   *  挑不出的（如纯 always-on / 不支持 thinking）返回 null。 */
+  const defaultThinkingStrength = useMemo(() => {
+    const arr = currentThinkingStrengths;
+    for (const s of ['adaptive', 'medium', 'high', 'low', 'enabled']) {
+      if (arr.includes(s)) return s;
+    }
+    return null;
+  }, [currentThinkingStrengths]);
+
+  /** 切模型时，把强度复位到该模型的默认档（除非用户没有显式覆盖过）。
+   *  这避免"在 Claude 上选了 high，切到 Gemini 后还显示 high 但其实是 effort=high"的歧义。 */
+  useEffect(() => {
+    setThinkingStrength(defaultThinkingStrength);
+  }, [modelConfigSnapshot.selected_model, defaultThinkingStrength]);
+
   const handleSelectModel = useCallback(
     async (modelId) => {
       const model = String(modelId || '').trim();
@@ -3229,10 +3267,14 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         const requestPayload = isReconnect
           ? { subscribe_only: true, run_id: v2RunId, replay_from: replayFrom }
           : isContinueAgent
-            ? { continue_agent: true }
+            ? {
+                continue_agent: true,
+                ...(thinkingStrength ? { thinking_strength: thinkingStrength } : {}),
+              }
             : {
                 message: userMessage,
                 ...(hasRefs ? { flops_refs: refsSnapshot } : {}),
+                ...(thinkingStrength ? { thinking_strength: thinkingStrength } : {}),
               };
         let response;
         try {
@@ -3908,6 +3950,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
               ...(Array.isArray(editedFlopsRefs) && editedFlopsRefs.length > 0
                 ? { flops_refs: editedFlopsRefs }
                 : {}),
+              ...(thinkingStrength ? { thinking_strength: thinkingStrength } : {}),
             };
         let response;
         try {
@@ -4591,6 +4634,11 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                               onSelect={handleSelectModel}
                             />
                           ) : null}
+                          <ThinkingStrengthPicker
+                            options={currentThinkingStrengths}
+                            value={thinkingStrength}
+                            onChange={setThinkingStrength}
+                          />
                           {token ? (
                             <AgentPicker
                               menuRef={agentMenuRef}
