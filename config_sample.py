@@ -56,11 +56,23 @@ ADMIN_USER_IDS = ("steven",)
 # PROXY_URL = "http://127.0.0.1:7890"
 
 # --------------------
-# 腾讯云 API 密钥（与 COS 上传、联网搜索 search_mode=tencent-api 共用）
+# 腾讯云 API 密钥（与 COS 上传、联网搜索 search_mode=tencent-api、SES 邮件验证码共用）
 # --------------------
 # 不配置时，COS 与联网搜索会使用 user_system/cos_upload 中的默认密钥。若需单独配置可在此填写。
 # TENCENT_SECRET_ID = "your-secret-id"
 # TENCENT_SECRET_KEY = "your-secret-key"
+
+# --------------------
+# 腾讯云 SES（邮件推送）— 自助注册的邮箱验证码通道
+# --------------------
+# 上面 TENCENT_SECRET_* 复用即可（主账号密钥默认有全产品权限；若用子账号需挂 QcloudSESFullAccess）。
+# 步骤：开通"邮件推送" → 验证域名（加 DKIM/SPF DNS 记录）→ 控制台建发信地址 → 建模板并提交审核。
+# 模板审过拿到 TEMPLATE_ID（纯数字）后回填这里；FROM_EMAIL 是已验证域下的发信地址。
+# 任一缺失 → 自动回退到 DummyNotifier，验证码会打到 server 日志，不实际发送，便于本地联调。
+# FLOPS_SES_REGION = "ap-guangzhou"          # 仅支持 ap-guangzhou / ap-hongkong
+# FLOPS_SES_FROM_EMAIL = "noreply@your-domain.com"
+# FLOPS_SES_TEMPLATE_ID = 0                   # 审过的模板 ID
+# FLOPS_SES_SUBJECT = "Flops 验证码"
 
 # --------------------
 # SerpAPI Key（search_mode=serpapi 时使用，支持 Google/Bing/DuckDuckGo 等）

@@ -1,0 +1,133 @@
+"""自助注册的三段式路由：发码 / 验码 / 落库。"""
+
+import datetime
+import json
+import logging
+import re
+
+from fastapi import HTTPException
+
+from . import code_store
+
+log = logging.getLogger(__name__)
+
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+def _is_valid_email(email: str) -> bool:
+    return bool(email and len(email) < 256 and EMAIL_RE.match(email))
+
+
+def register_auth_verify_routes(app, *, notifier):
+    """
+    注册自助注册相关 API 路由。
+
+    依赖：register_user_apis 已经被调用过（app.state.redis_user 可用）。
+
+    参数:
+      notifier: 实现 send_email_code(to, code) 的对象。
+    """
+
+    def _redis():
+        r = getattr(app.state, "redis_user", None)
+        if r is None:
+            raise HTTPException(status_code=500, detail="redis_user 未初始化")
+        return r
+
+    @app.post("/api/auth/send_email_code")
+    async def send_email_code(payload: dict):
+        email = (payload.get("email") or "").strip().lower()
+        if not _is_valid_email(email):
+            raise HTTPException(status_code=400, detail="邮箱格式不正确")
+
+        r = _redis()
+        if code_store.email_taken(r, email):
+            raise HTTPException(status_code=400, detail="该邮箱已被注册")
+        if code_store.cooldown_active(r, email):
+            raise HTTPException(status_code=429, detail="发送过于频繁，请稍后再试")
+        if code_store.incr_daily(r, email) > code_store.DAILY_SEND_LIMIT:
+            raise HTTPException(status_code=429, detail="该邮箱今日发送次数已达上限")
+
+        code = code_store.gen_code()
+        code_store.store_code(r, email, code)
+        code_store.set_cooldown(r, email)
+        try:
+            notifier.send_email_code(email, code)
+        except Exception:
+            log.exception("send_email_code: notifier failed for %s", email)
+            raise HTTPException(status_code=502, detail="验证码发送失败，请稍后重试")
+
+        return {"ok": True, "cooldown": code_store.RESEND_COOLDOWN, "code_ttl": code_store.CODE_TTL}
+
+    @app.post("/api/auth/verify_email_code")
+    async def verify_email_code(payload: dict):
+        email = (payload.get("email") or "").strip().lower()
+        code = (payload.get("code") or "").strip()
+        if not _is_valid_email(email):
+            raise HTTPException(status_code=400, detail="邮箱格式不正确")
+        if not code:
+            raise HTTPException(status_code=400, detail="验证码不能为空")
+
+        r = _redis()
+        data = code_store.get_code(r, email)
+        if not data:
+            raise HTTPException(status_code=400, detail="验证码已过期或未发送")
+        if int(data.get("attempts", 0)) >= code_store.MAX_ATTEMPTS:
+            code_store.consume_code(r, email)
+            raise HTTPException(status_code=429, detail="尝试次数过多，请重新获取")
+        if str(data.get("code")) != code:
+            code_store.bump_attempts(r, email)
+            raise HTTPException(status_code=400, detail="验证码不正确")
+
+        code_store.consume_code(r, email)
+        token = code_store.store_token(r, email)
+        return {"ok": True, "verify_token": token, "token_ttl": code_store.TOKEN_TTL}
+
+    @app.post("/api/auth/register")
+    async def register(payload: dict):
+        user_id = (payload.get("id") or "").strip()
+        password = payload.get("password") or ""
+        email_in = (payload.get("email") or "").strip().lower()
+        token = payload.get("verify_token") or ""
+
+        if not user_id:
+            raise HTTPException(status_code=400, detail="用户ID 不能为空")
+        if ":" in user_id:
+            raise HTTPException(status_code=400, detail="用户ID 不能包含冒号")
+        if len(password) < 6:
+            raise HTTPException(status_code=400, detail="密码至少 6 位")
+        if not _is_valid_email(email_in):
+            raise HTTPException(status_code=400, detail="邮箱格式不正确")
+        if not token:
+            raise HTTPException(status_code=400, detail="缺少邮箱验证 token")
+
+        r = _redis()
+        if r.exists(f"user:{user_id}"):
+            raise HTTPException(status_code=400, detail="该用户ID 已被占用")
+        if code_store.email_taken(r, email_in):
+            raise HTTPException(status_code=400, detail="该邮箱已被注册")
+
+        bound_email = code_store.consume_token(r, token)
+        if not bound_email or bound_email != email_in:
+            raise HTTPException(status_code=400, detail="邮箱未通过验证或验证已过期")
+
+        # 落库 —— 字段形态与 user_system 的 /api/user POST 一致
+        user_data = {
+            "id": user_id,
+            "password": password,
+            "email": email_in,
+            "created_at": datetime.datetime.utcnow().isoformat() + "Z",
+        }
+        # 再次防 race：登记前最后再核一次 key 与邮箱索引
+        if r.exists(f"user:{user_id}"):
+            raise HTTPException(status_code=400, detail="该用户ID 已被占用")
+        if code_store.email_taken(r, email_in):
+            raise HTTPException(status_code=400, detail="该邮箱已被注册")
+
+        r.set(f"user:{user_id}", json.dumps(user_data).encode("utf-8"))
+        code_store.set_email_index(r, email_in, user_id)
+
+        return {
+            "message": "User registered successfully",
+            "user": {k: v for k, v in user_data.items() if k != "password"},
+        }
