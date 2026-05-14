@@ -7,15 +7,12 @@ import {
   Download,
   FileText,
   Copy,
-  Image,
-  ScanText,
-  Brain,
-  Type,
   ChevronDown,
 } from 'lucide-react';
 import { useAuthContext, EditProfileModal } from '../userSystem/app/index.js';
 import AccountMenu from '../components/AccountMenu';
 import ServerHotReloadAction from '../components/ServerHotReloadAction.jsx';
+import ModelCapabilityIcons from '../components/ModelCapabilityIcons.jsx';
 import { ADMIN_USER_IDS } from '../constants.js';
 import './Admin.css';
 
@@ -113,109 +110,8 @@ function useHorizontalWheelScroll() {
   return ref;
 }
 
-/** BrainCog 的脑形轮廓抽出来 + 把中间齿轮去掉 = "空心大脑"，本身作为"不思考"图标。
- *  paths 取自 lucide-react v0.562 brain-cog.js 的 6 条 brain outline，删了 8 条齿 + 中心 circle。 */
-const BRAIN_HOLLOW_OUTLINE_PATHS = [
-  'M17.598 6.5A3 3 0 1 0 12 5a3 3 0 0 0-5.63-1.446 3 3 0 0 0-.368 1.571 4 4 0 0 0-2.525 5.771',
-  'M17.998 5.125a4 4 0 0 1 2.525 5.771',
-  'M19.505 10.294a4 4 0 0 1-1.5 7.706',
-  'M4.032 17.483A4 4 0 0 0 11.464 20c.18-.311.892-.311 1.072 0a4 4 0 0 0 7.432-2.516',
-  'M4.5 10.291A4 4 0 0 0 6 18',
-  'M6.002 5.125a3 3 0 0 0 .4 1.375',
-];
-
-function BrainHollow({ size = 24, strokeWidth = 2, className, ...rest }) {
-  return (
-    <svg
-      xmlns="http://www.w3.org/2000/svg"
-      width={size}
-      height={size}
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={strokeWidth}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      className={className}
-      {...rest}
-    >
-      {BRAIN_HOLLOW_OUTLINE_PATHS.map((d, i) => (
-        <path key={i} d={d} />
-      ))}
-    </svg>
-  );
-}
-
-/** 空心大脑里塞一个闪电 = "自适应思考"：脑子在但只在需要时点火。
- *  闪电直接用 lucide Zap 的官方 path，按 0.45 缩放居中到脑内 (12, 12)，filled，不描边——
- *  小尺寸下 outlined 闪电细节糊在一起认不出，solid 形状识别度高很多。 */
-const ZAP_PATH =
-  'M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z';
-
-function BrainSpark({ size = 24, strokeWidth = 2, className, ...rest }) {
-  return (
-    <svg
-      xmlns="http://www.w3.org/2000/svg"
-      width={size}
-      height={size}
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={strokeWidth}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      className={className}
-      {...rest}
-    >
-      {BRAIN_HOLLOW_OUTLINE_PATHS.map((d, i) => (
-        <path key={i} d={d} />
-      ))}
-      <g className="brain-spark-bolt" transform="translate(5.4 5.4) scale(0.55)">
-        <path d={ZAP_PATH} fill="currentColor" stroke="none" />
-      </g>
-    </svg>
-  );
-}
-
-/** 能力图标：深色=后端记录具备；浅色=未具备或未测；hover 可附加额外信息（如此模型支持的思考强度档）。
- *
- * 四态：
- *  - on：实测合格 + 该参数模型原生支持，深近黑色
- *  - inferred：实测合格但模型不原生接受该参数（如 OpenAI o-系列 adaptive 兜底为 medium 时仍表现自适应）
- *    —— 视觉上介于 on 与 struck 之间的中灰，无斜线
- *  - struck：实测确认不具备，浅灰 + 斜线划掉
- *  - off：未测，极浅灰
- *
- * 传 `nativelySupported={false}` 触发 inferred；不传或传 true 时按旧三态行为。
- */
-function VisionCapabilityIcon({ supported, tested, nativelySupported, Icon, label, extraTooltip, onContextMenu }) {
-  let state;
-  if (supported) state = nativelySupported === false ? 'inferred' : 'on';
-  else if (tested) state = 'struck';
-  else state = 'off';
-  const stateLabel =
-    state === 'on' ? '已具备'
-    : state === 'inferred' ? '实测合格（非原生支持）'
-    : state === 'struck' ? '已测、不具备'
-    : '未测';
-  const tipParts = [`${label} · ${stateLabel}`];
-  if (extraTooltip) tipParts.push(extraTooltip);
-  if (onContextMenu) tipParts.push('（右键可单独测试此项）');
-  return (
-    <span
-      className={`admin-vision-cap-icon-wrap admin-vision-cap-icon-wrap--${state}`}
-      data-tooltip={tipParts.join('\n')}
-      aria-label={`${label}：${stateLabel}`}
-      onContextMenu={onContextMenu}
-    >
-      <Icon
-        className="admin-vision-cap-icon"
-        strokeWidth={state === 'on' ? 2.25 : state === 'inferred' ? 2.0 : 1.65}
-        aria-hidden
-      />
-    </span>
-  );
-}
+// 能力图标（BrainHollow / BrainSpark / VisionCapabilityIcon）已抽到
+// components/ModelCapabilityIcons.jsx，被 Admin / 聊天 ModelPicker / Allowlist 编辑共用。
 
 /** 单分项右键浮层菜单。同时只渲染一个；点击空白 / Esc / 触发后自关闭。 */
 function VisionCapContextMenu({ state, onClose, onConfirm }) {
@@ -4174,72 +4070,22 @@ function Admin() {
                                   {mid}
                                 </td>
                                 <td className="admin-vision-test-data-table-fit admin-vision-test-cap-icons-cell">
-                                  <VisionCapabilityIcon
-                                    supported={!!row.supports_basic_text}
-                                    tested={!!row.basic_text_last_run_id}
-                                    Icon={Type}
-                                    label="基本文字输出"
-                                    onContextMenu={(e) => openMenu(e, 'basic_text', '基本文字输出')}
-                                  />
-                                  <VisionCapabilityIcon
-                                    supported={!!row.supports_image_understanding}
-                                    tested={!!row.image_understanding_last_run_id}
-                                    Icon={Image}
-                                    label="读图"
-                                    onContextMenu={(e) => openMenu(e, 'image_understanding', '读图')}
-                                  />
-                                  <VisionCapabilityIcon
-                                    supported={!!row.supports_text_reading}
-                                    tested={!!row.text_reading_last_run_id}
-                                    Icon={ScanText}
-                                    label="图中文字认读"
-                                    onContextMenu={(e) => openMenu(e, 'text_reading', '图中文字认读')}
-                                  />
-                                  <VisionCapabilityIcon
-                                    supported={!!row.supports_thinking}
-                                    tested={!!row.thinking_last_run_id}
-                                    Icon={Brain}
-                                    label="思考"
-                                    extraTooltip={
-                                      Array.isArray(row.supported_thinking_strengths) &&
-                                      row.supported_thinking_strengths.length
-                                        ? `可下发强度档：${row.supported_thinking_strengths.join(' / ')}`
-                                        : '此模型在 thinking 维度不接受任何参数'
-                                    }
-                                    onContextMenu={(e) => openMenu(e, 'thinking_adaptive', '思考 / 自适应')}
-                                  />
-                                  <VisionCapabilityIcon
-                                    supported={!!row.supports_thinking_adaptive}
-                                    tested={!!row.thinking_adaptive_last_run_id}
-                                    nativelySupported={
-                                      Array.isArray(row.supported_thinking_strengths)
-                                        ? row.supported_thinking_strengths.includes('adaptive')
-                                        : undefined
-                                    }
-                                    Icon={BrainSpark}
-                                    label="自适应思考"
-                                    extraTooltip={(() => {
-                                      const strengths = Array.isArray(row.supported_thinking_strengths)
-                                        ? row.supported_thinking_strengths
-                                        : [];
-                                      const paramOK = strengths.includes('adaptive');
-                                      const tested = !!row.thinking_adaptive_last_run_id;
-                                      const supported = !!row.supports_thinking_adaptive;
-                                      if (paramOK && supported) return '此模型可下发 adaptive 参数，实测也合格';
-                                      if (paramOK && tested && !supported) return '此模型可下发 adaptive 参数，但实测未通过';
-                                      if (paramOK) return '此模型可下发 adaptive 参数（让模型自决），未实测';
-                                      if (supported) return '此模型不接受 adaptive 参数，但实测行为上确实自适应';
-                                      if (tested) return '此模型不接受 adaptive 参数，实测也未表现自适应';
-                                      return '此模型不接受 adaptive 参数，能否真自适应须实测';
-                                    })()}
-                                    onContextMenu={(e) => openMenu(e, 'thinking_adaptive', '思考 / 自适应')}
-                                  />
-                                  <VisionCapabilityIcon
-                                    supported={!!row.supports_thinking_disabled}
-                                    tested={!!row.thinking_disabled_last_run_id}
-                                    Icon={BrainHollow}
-                                    label="不思考"
-                                    onContextMenu={(e) => openMenu(e, 'thinking_disabled', '不思考')}
+                                  <ModelCapabilityIcons
+                                    adminRow={row}
+                                    supportedThinkingStrengths={row.supported_thinking_strengths}
+                                    onContextMenuForKey={(branchKey) => {
+                                      // 思考与自适应两个图标都触发同一个 thinking_adaptive 测试
+                                      const menuKind =
+                                        branchKey === 'thinking' ? 'thinking_adaptive' : branchKey;
+                                      const labelMap = {
+                                        basic_text: '基本文字输出',
+                                        image_understanding: '读图',
+                                        text_reading: '图中文字认读',
+                                        thinking_adaptive: '思考 / 自适应',
+                                        thinking_disabled: '不思考',
+                                      };
+                                      return (e) => openMenu(e, menuKind, labelMap[menuKind] || branchKey);
+                                    }}
                                   />
                                 </td>
                                 <td className="admin-vision-test-data-table-fit">

@@ -2992,7 +2992,8 @@ textarea.composer-field:focus-visible {
   border-radius: 10px;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.12);
   padding: 0;
-  z-index: 30;
+  /* attach-button 容器是 z-index:210，菜单要在它之上才不会透出加号 */
+  z-index: 220;
   overflow-x: auto;
   overflow-y: hidden;
 }
@@ -3002,7 +3003,12 @@ textarea.composer-field:focus-visible {
 }
 
 .chat-composer-wrap .model-option {
-  width: 100%;
+  /* 不用 width:100%——那会让 option 受 menu 容器 max-width 限制，caps 多了被截断。
+     用 min-width:100% 保证选中条至少撑满，但允许自然撑大让 menu(overflow-x:auto) 滚动条上场。 */
+  min-width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
   text-align: left;
   border: none;
   background: transparent;
@@ -3012,6 +3018,7 @@ textarea.composer-field:focus-visible {
   padding: 7px 10px;
   border-radius: 0;
   cursor: pointer;
+  white-space: nowrap;
 }
 
 .chat-composer-wrap .model-option:hover {
@@ -3023,25 +3030,30 @@ textarea.composer-field:focus-visible {
   color: var(--color-text-strong);
 }
 
-.chat-composer-wrap .model-option.has-price {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.chat-composer-wrap .model-option.has-price .model-option-label {
+.chat-composer-wrap .model-option-label {
   flex: 0 0 auto;
-  min-width: max-content;
   white-space: nowrap;
 }
 
-.chat-composer-wrap .model-option:not(.has-price) .model-option-label {
-  white-space: nowrap;
+/* 能力图标紧跟模型名右侧，整体靠左；价格用 margin-left:auto 推到行末。 */
+.chat-composer-wrap .model-option-caps {
+  flex-shrink: 0;
+}
+
+/* 上拉框里图标整体调灰：默认 #0f172a 近黑色在这一行的语境里太重，
+   下拉是选模型的轻量场景，弱化到中灰即可。 */
+.chat-composer-wrap .model-option-caps .cap-icon-wrap--on .cap-icon {
+  color: #94a3b8;
+  opacity: 0.95;
+}
+
+html[data-theme="dark"] .chat-composer-wrap .model-option-caps .cap-icon-wrap--on .cap-icon {
+  color: #64748b;
 }
 
 .chat-composer-wrap .model-option-price {
   flex-shrink: 0;
+  margin-left: auto;
   font-size: 11px;
   color: var(--color-text-muted);
 }

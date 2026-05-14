@@ -1,3 +1,5 @@
+import ModelCapabilityIcons from './ModelCapabilityIcons.jsx';
+
 export default function ModelPicker({
   menuRef,
   isOpen,
@@ -7,6 +9,9 @@ export default function ModelPicker({
   options,
   modelPriceReference,
   showModelPriceInDropdown,
+  // 每个 model_id → 测出来的能力画像（嵌套形态）+ 可下发的思考强度档。两个 map 都由 /models/config 返回。
+  modelCapabilitiesMap,
+  modelThinkingStrengthsMap,
   onSelect,
   extraClassName = '',
 }) {
@@ -42,6 +47,14 @@ export default function ModelPicker({
                       ? `入 $${priceRef.input} · 出 $${priceRef.output} /M`
                       : null
                   : null;
+              const caps =
+                modelCapabilitiesMap && typeof modelCapabilitiesMap === 'object'
+                  ? modelCapabilitiesMap[model.value]
+                  : null;
+              const strengths =
+                modelThinkingStrengthsMap && typeof modelThinkingStrengthsMap === 'object'
+                  ? modelThinkingStrengthsMap[model.value]
+                  : undefined;
               return (
                 <button
                   key={model.value}
@@ -50,6 +63,13 @@ export default function ModelPicker({
                   onClick={() => onSelect(model.value)}
                 >
                   <span className="model-option-label">{model.label}</span>
+                  <ModelCapabilityIcons
+                    capabilities={caps}
+                    supportedThinkingStrengths={strengths}
+                    size={12}
+                    className="model-option-caps"
+                    compact
+                  />
                   {priceLine ? <span className="model-option-price">{priceLine}</span> : null}
                 </button>
               );

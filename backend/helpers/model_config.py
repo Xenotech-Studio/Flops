@@ -677,6 +677,26 @@ def get_model_config_payload(user_id: str) -> dict:
             thinking_strengths_map[_mid] = _supported_thinking_strengths(_mid)
         except Exception:
             thinking_strengths_map[_mid] = []
+    # 模型能力画像：把 admin 能力测试持久化的 flops:model_image_understanding 整张 hash
+    # 暴露给所有用户的 /models/config，前端 ModelPicker / Allowlist 行用同一套 icon 展示
+    # "测出来的支持情况"。形态：{ <model_id>: { basic_text:{supports,...}, ... } }。
+    capabilities_map: Dict[str, Any] = {}
+    try:
+        if app_state.redis_client_user:
+            raw = app_state.redis_client_user.hgetall(
+                "flops:model_image_understanding"
+            ) or {}
+            for k, v in raw.items():
+                mid = k.decode("utf-8", errors="replace") if isinstance(k, bytes) else str(k)
+                text = v.decode("utf-8", errors="replace") if isinstance(v, bytes) else str(v)
+                try:
+                    parsed = json.loads(text)
+                except Exception:
+                    continue
+                if isinstance(parsed, dict):
+                    capabilities_map[mid] = parsed
+    except Exception:
+        capabilities_map = {}
     return {
         "available_models": enabled_map,
         "all_models": catalog,
@@ -686,6 +706,7 @@ def get_model_config_payload(user_id: str) -> dict:
         "flops_online_model_ids": get_flops_online_model_ids(),
         "model_price_reference": MODEL_PRICE_REFERENCE,
         "model_thinking_strengths": thinking_strengths_map,
+        "model_capabilities": capabilities_map,
         "selected_model": selected,
         "selected_model_label": selected_label,
         "default_model": LITELLM_MODEL,

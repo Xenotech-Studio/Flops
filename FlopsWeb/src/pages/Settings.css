@@ -1768,6 +1768,10 @@ body:has(.settings-page) {
   line-height: 1;
 }
 
+.allowlist-row-caps {
+  flex-shrink: 0;
+}
+
 .allowlist-price-wrap {
   flex-shrink: 0;
 }

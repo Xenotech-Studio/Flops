@@ -186,12 +186,20 @@ function modelConfigSnapshotFromApiData(data) {
     data.model_thinking_strengths && typeof data.model_thinking_strengths === 'object' && !Array.isArray(data.model_thinking_strengths)
       ? data.model_thinking_strengths
       : {};
+  // 每个 model_id → admin 能力测试持久化的画像（basic_text / image_understanding /
+  // text_reading / thinking / thinking_adaptive / thinking_disabled 各 supports + last_run_id）。
+  // ModelPicker 与 allowlist 编辑用同一份数据展示能力 icon。
+  const capsMap =
+    data.model_capabilities && typeof data.model_capabilities === 'object' && !Array.isArray(data.model_capabilities)
+      ? data.model_capabilities
+      : {};
   return {
     model_price_reference: ref,
     selected_model: sel,
     selected_model_label: label,
     available_models: am,
     model_thinking_strengths: tsMap,
+    model_capabilities: capsMap,
   };
 }
 /* server reload 实测：3s shutdown 优雅期 + ~1-3s startup hooks + recovery sweep dispatch ≈ 5-8s。
@@ -414,6 +422,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     selected_model_label: null,
     available_models: {},
     model_thinking_strengths: {},
+    model_capabilities: {},
   });
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const modelMenuRef = useRef(null);
@@ -2031,11 +2040,25 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
             data?.available_models && typeof data.available_models === 'object' && !Array.isArray(data.available_models)
               ? data.available_models
               : s.available_models;
+          // model_capabilities / model_thinking_strengths 跟着切换模型而变的概率近 0
+          // （它们是 model_id → 能力 / 强度档的全局映射）。/models/select 不返回这俩字段时
+          // 沿用之前 snapshot 的，不能整体替换对象时把它们丢光（之前的 bug：切完模型上拉框 caps 全没了）。
+          const capsMap =
+            data?.model_capabilities && typeof data.model_capabilities === 'object' && !Array.isArray(data.model_capabilities)
+              ? data.model_capabilities
+              : s.model_capabilities;
+          const tsMap =
+            data?.model_thinking_strengths && typeof data.model_thinking_strengths === 'object' && !Array.isArray(data.model_thinking_strengths)
+              ? data.model_thinking_strengths
+              : s.model_thinking_strengths;
           return {
+            ...s,
             model_price_reference: ref,
             selected_model: sel,
             selected_model_label: label,
             available_models: am,
+            model_capabilities: capsMap,
+            model_thinking_strengths: tsMap,
           };
         });
       } catch (e) {
@@ -4631,6 +4654,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                               options={modelOptions}
                               modelPriceReference={modelConfigSnapshot.model_price_reference}
                               showModelPriceInDropdown={showTokenUsageInChat}
+                              modelCapabilitiesMap={modelConfigSnapshot.model_capabilities}
+                              modelThinkingStrengthsMap={modelConfigSnapshot.model_thinking_strengths}
                               onSelect={handleSelectModel}
                             />
                           ) : null}
