@@ -1,23 +1,19 @@
+/* 折叠态视觉对齐工具卡的 collapsed 行：11px 小灰字 + 一枚 Brain icon。 */
 .thinking-block {
-  margin: 4px 0 8px;
-  border-left: 2px solid var(--color-border, #d0d7de);
-  padding: 2px 0 2px 10px;
-  font-size: 0.92em;
-  color: var(--color-text-secondary, #6e7781);
-  line-height: 1.55;
+  margin: 2px 0 0;
+  font-size: 11px;
+  color: #5f5f6a;
+  line-height: 1.5;
 }
 
-.thinking-block.live {
-  border-left-color: var(--color-accent, #6e7781);
-}
 
 .thinking-block-toggle {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   background: transparent;
   border: 0;
-  padding: 2px 4px;
+  padding: 1px 4px;
   margin: 0 0 0 -4px;
   font-size: inherit;
   color: inherit;
@@ -26,18 +22,21 @@
 }
 
 .thinking-block-toggle:hover {
-  background: var(--color-bg-subtle, rgba(0, 0, 0, 0.04));
+  background: var(--color-bg-subtle, rgba(0, 0, 0, 0.05));
 }
 
 .thinking-block-icon {
-  font-size: 0.95em;
-  line-height: 1;
+  display: inline-block;
+  vertical-align: middle;
+  opacity: 0.85;
+  flex: 0 0 auto;
 }
 
 .thinking-block-label {
-  font-weight: 500;
+  font-weight: 400;
 }
 
+/* 流式状态：标签后挂一个脉动小圆点，含义 "still thinking" */
 .thinking-block.live .thinking-block-label::after {
   content: '';
   display: inline-block;
@@ -52,30 +51,76 @@
 
 @keyframes thinking-block-pulse {
   0%, 100% { opacity: 0.25; }
-  50% { opacity: 0.85; }
-}
-
-.thinking-block-caret {
-  margin-left: 2px;
-  font-size: 0.85em;
-  opacity: 0.7;
+  50%      { opacity: 0.85; }
 }
 
 .thinking-block-body {
   margin-top: 4px;
+  padding: 6px 10px;
+  border-left: 2px solid var(--color-border, #d0d7de);
+  background: rgba(0, 0, 0, 0.025);
+  border-radius: 0 4px 4px 0;
   white-space: pre-wrap;
   word-break: break-word;
   font-family: inherit;
   font-style: italic;
   opacity: 0.92;
+  font-size: 11px;
+  color: #3a3a42;
+}
+
+/* 流式：限高约 2 行 + 自动滚到底，刚好让用户瞄一眼"正在想啥"，不会霸占屏幕。
+   顶端用 mask 渐变淡出，提示上方还有内容。 */
+.thinking-block-body.streaming {
+  max-height: 3.4em;
+  overflow-y: auto;
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0, black 30%, black 100%);
+          mask-image: linear-gradient(to bottom, transparent 0, black 30%, black 100%);
+}
+
+/* 思考块下方间距收紧：目标无论 next 是工具卡还是正文都视觉一致、紧凑。
+   - 工具卡 next：默认是 wrap gap 8px → 用 thinking-block margin-bottom:-4 收成 4px
+   - 正文 next：默认是 wrap gap 8px + markdown 标题 / 段落自身 margin-top(13~24px)
+     → 同样 -4 收 gap，再把 markdown 第一个子的 margin-top 砍到 0，最终也是 4px */
+.tool-cards-wrap > .thinking-block {
+  margin-bottom: -4px;
+}
+.tool-cards-wrap > .thinking-block + .assistant-text-block .markdown-content > :first-child,
+.tool-cards-wrap > .thinking-block + .assistant-text-block .markdown-content-wrap > .markdown-content > :first-child {
+  margin-top: 0;
+}
+
+/* 流式中隐藏滚动条样式（仍可滚动），避免 2 行容器里塞滚动条很丑 */
+.thinking-block-body.streaming::-webkit-scrollbar {
+  width: 0;
+  height: 0;
+}
+.thinking-block-body.streaming {
+  scrollbar-width: none;
 }
 
 @media (prefers-color-scheme: dark) {
   .thinking-block {
-    color: var(--color-text-secondary, #8b949e);
-    border-left-color: var(--color-border, #30363d);
+    color: #8b949e;
   }
   .thinking-block-toggle:hover {
-    background: rgba(255, 255, 255, 0.05);
+    background: rgba(255, 255, 255, 0.06);
   }
+  .thinking-block-body {
+    border-left-color: #30363d;
+    background: rgba(255, 255, 255, 0.04);
+    color: #c9d1d9;
+  }
+}
+
+html[data-theme="dark"] .thinking-block {
+  color: #8b949e;
+}
+html[data-theme="dark"] .thinking-block-toggle:hover {
+  background: rgba(255, 255, 255, 0.06);
+}
+html[data-theme="dark"] .thinking-block-body {
+  border-left-color: #30363d;
+  background: rgba(255, 255, 255, 0.04);
+  color: #c9d1d9;
 }

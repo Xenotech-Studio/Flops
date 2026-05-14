@@ -69,7 +69,17 @@ export function coalesceAssistantTurn(messages) {
         (typeof msg.reasoning === 'string' && msg.reasoning) ||
         '';
       if (reasoningRaw && reasoningRaw.trim()) {
-        blocks.push({ type: 'thinking', content: reasoningRaw, closed: true });
+        // server 把"思考耗时"写到 ass 消息的 reasoning_seconds（首个 reasoning chunk → 首个
+        // content chunk / 流结束），反序列化时塞到 block.seconds，ThinkingBlock 摘要里显示。
+        // 没有这个字段时（老消息 / 非主对话）就显示"思考完成"不带秒数。
+        const rsRaw =
+          typeof msg.reasoning_seconds === 'number'
+            ? msg.reasoning_seconds
+            : Number(msg.reasoning_seconds);
+        const seconds = Number.isFinite(rsRaw) && rsRaw > 0 ? rsRaw : null;
+        const block = { type: 'thinking', content: reasoningRaw, closed: true };
+        if (seconds != null) block.seconds = seconds;
+        blocks.push(block);
       }
       const raw = (msg.content != null ? String(msg.content) : '').trim();
       const text = raw || '';
