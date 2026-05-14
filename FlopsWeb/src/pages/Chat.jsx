@@ -16,6 +16,8 @@ import {
   resolveContextCompressDividerPlacement,
   FlowDocItemMetaProvider,
   ChatScrollRootContext,
+  ConversationAttachmentsContext,
+  ConversationAgentLabelContext,
 } from '../flops-chat-ui';
 import '../flops-chat-ui/chat-ui.css';
 import {
@@ -2074,6 +2076,19 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     [agentIds],
   );
 
+  const conversationAttachmentsMap = useMemo(() => {
+    const list = Array.isArray(conversation?.attachments) ? conversation.attachments : [];
+    if (list.length === 0) return null;
+    const m = new Map();
+    for (const att of list) {
+      if (!att || typeof att !== 'object') continue;
+      const url = String(att.url || '').trim();
+      if (!url) continue;
+      if (!m.has(url)) m.set(url, att);
+    }
+    return m.size > 0 ? m : null;
+  }, [conversation?.attachments]);
+
   const openConversationInfoFromHeader = useCallback(() => {
     if (!conversationId || conversationFetchLoading || !conversation) return;
     setConversationInfoSummary({
@@ -2085,6 +2100,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       bound_agent_id: conversation.bound_agent_id,
       agent_profile: conversation.agent_profile,
       memory_impressions: conversation.memory_impressions,
+      attachments: Array.isArray(conversation.attachments) ? conversation.attachments : [],
     });
   }, [conversationId, conversationFetchLoading, conversation]);
 
@@ -4378,6 +4394,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
             >
               <div className="chat-body-main__stack">
               <ChatScrollRootContext.Provider value={chatMessagesScrollRef}>
+              <ConversationAttachmentsContext.Provider value={conversationAttachmentsMap}>
+              <ConversationAgentLabelContext.Provider value={composerAgentLabel}>
               <div className="chat-messages" ref={chatMessagesScrollRef}>
                 <div className="chat-messages-inner">
                   {messageWindowMeta?.hasOlder ? (
@@ -4434,6 +4452,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                   ) : null}
                 </div>
               </div>
+              </ConversationAgentLabelContext.Provider>
+              </ConversationAttachmentsContext.Provider>
               </ChatScrollRootContext.Provider>
               <div className="chat-composer-wrap">
                 <div className="chat-composer-backdrop" aria-hidden="true" />

@@ -1,12 +1,49 @@
 import { useEffect, useMemo } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { SETTINGS_AGENT_MEMORY_HASH } from '../constants/settingsNavigation.js';
+import { AttachmentIcon } from '../flops-chat-ui/attachmentIcon.jsx';
 import './ConversationInfoModal.css';
 
 function formatAgentDisplayLabel(agentId) {
   const s = String(agentId || '').trim();
   if (!s || s === 'default') return 'FLOPS';
   return s;
+}
+
+function formatAttachmentSize(bytes) {
+  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes < 0) return '';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+  return `${(bytes / 1024 / 1024 / 1024).toFixed(2)} GB`;
+}
+
+function classifyAttachment(att) {
+  const mt = String(att?.mime_type || '').toLowerCase();
+  if (mt.startsWith('image/')) return 'image';
+  if (mt.startsWith('video/')) return 'video';
+  if (mt.startsWith('audio/')) return 'audio';
+  const fn = String(att?.filename || att?.url || '').toLowerCase();
+  if (/\.(png|jpe?g|gif|webp|bmp|svg|heic|avif)$/.test(fn)) return 'image';
+  if (/\.(mp4|mov|webm|mkv|avi|m4v)$/.test(fn)) return 'video';
+  if (/\.(mp3|wav|flac|ogg|m4a|aac)$/.test(fn)) return 'audio';
+  return 'other';
+}
+
+const ATTACHMENT_GROUP_ORDER = [
+  ['image', '图片'],
+  ['video', '视频'],
+  ['audio', '音频'],
+  ['other', '文件'],
+];
+
+function formatAttachmentTime(iso) {
+  if (!iso) return '';
+  try {
+    return new Date(iso).toLocaleString('zh-CN');
+  } catch {
+    return '';
+  }
 }
 
 /**
@@ -34,6 +71,26 @@ export default function ConversationInfoModal({ open, onClose, summary, agentIds
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
   }, [open, onClose]);
+
+  const attachmentGroups = useMemo(() => {
+    const list = Array.isArray(summary?.attachments) ? summary.attachments : [];
+    const buckets = new Map();
+    for (const att of list) {
+      if (!att || typeof att !== 'object') continue;
+      const url = String(att.url || '').trim();
+      if (!url) continue;
+      const kind = classifyAttachment(att);
+      if (!buckets.has(kind)) buckets.set(kind, []);
+      buckets.get(kind).push(att);
+    }
+    const ordered = [];
+    for (const [kind, label] of ATTACHMENT_GROUP_ORDER) {
+      const items = buckets.get(kind);
+      if (items && items.length > 0) ordered.push({ kind, label, items });
+    }
+    return ordered;
+  }, [summary?.attachments]);
+  const attachmentTotal = attachmentGroups.reduce((acc, g) => acc + g.items.length, 0);
 
   if (!open || !summary) return null;
 
@@ -91,6 +148,60 @@ export default function ConversationInfoModal({ open, onClose, summary, agentIds
             ) : null}
             <dt>逻辑 agent</dt>
             <dd>{agentLine}</dd>
+            <dt>本对话的文件</dt>
+            <dd>
+              {attachmentTotal > 0 ? (
+                <div className="conversation-info-attachments">
+                  {attachmentGroups.map((g) => (
+                    <div key={g.kind} className="conversation-info-attachment-group">
+                      <div className="conversation-info-attachment-group-title">
+                        {g.label}（{g.items.length}）
+                      </div>
+                      <ul className="conversation-info-attachment-list">
+                        {g.items.map((att) => {
+                          const size = formatAttachmentSize(att.size_bytes);
+                          const ts = formatAttachmentTime(att.created_at);
+                          const sourceLabel = att.source === 'agent'
+                            ? `由${agentDn || formatAgentDisplayLabel(aid)}上传`
+                            : '用户上传';
+                          return (
+                            <li key={att.url} className="conversation-info-attachment-item">
+                              <div className="conversation-info-attachment-row">
+                                <span className="conversation-info-attachment-icon" aria-hidden="true">
+                                  <AttachmentIcon
+                                    filename={att.filename}
+                                    mimeType={att.mime_type}
+                                    size={18}
+                                  />
+                                </span>
+                                <div className="conversation-info-attachment-text">
+                                  <a
+                                    href={att.url}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="conversation-info-attachment-link"
+                                    title={att.url}
+                                  >
+                                    {att.filename || 'attachment'}
+                                  </a>
+                                  <div className="conversation-info-attachment-meta">
+                                    <span className="conversation-info-attachment-source">{sourceLabel}</span>
+                                    {size ? <span>{size}</span> : null}
+                                    {ts ? <span>{ts}</span> : null}
+                                  </div>
+                                </div>
+                              </div>
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <span className="conversation-info-attachment-empty">暂无</span>
+              )}
+            </dd>
             <dt>本对话的对话印象</dt>
             <dd className="conversation-info-conv-impression">
               {impressions.length > 0 ? (
