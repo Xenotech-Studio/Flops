@@ -158,6 +158,12 @@ def _detect_thinking_profile(model_id: str) -> str:
             return "always_on_no_knob"
         return "effort_default"
 
+    # DeepSeek via OpenRouter：r1 / reasoner / v3.x thinking 都是 always-on
+    if "openrouter/deepseek/" in mid:
+        if "r1" in mid or "reasoner" in mid or "v3.2" in mid or "v3.1" in mid:
+            return "always_on_no_knob"
+        return "no_thinking_support"
+
     # xAI Grok：只有 4.3+ 接受 reasoning_effort；4 / 4.1-fast 传了会 400
     if "x-ai/grok" in mid:
         if "grok.4.3" in norm or "grok.4.5" in norm or "grok.5" in norm:
@@ -189,6 +195,8 @@ _EFFORT_LEVELS = ("low", "medium", "high")
 # 各家"档位 → token budget"映射（仅对原生支持 budget 控制的供应商有意义）
 _GEMINI_BUDGET = {"low": 2048, "medium": 8192, "high": 24576}
 _DASHSCOPE_BUDGET = {"low": 2048, "medium": 8192, "high": 16384}
+# OR 上 reasoning.max_tokens 通用映射（Claude on OR、Gemini on OR 都吃 max_tokens）
+_OR_BUDGET = {"low": 2048, "medium": 8192, "high": 24576}
 
 
 def _thinking_kwargs(model_id: str, intent: str) -> Dict[str, Any]:
@@ -215,19 +223,79 @@ def _thinking_kwargs(model_id: str, intent: str) -> Dict[str, Any]:
     profile = _detect_thinking_profile(model_id)
     mid = str(model_id or "").strip().lower()
 
-    # ---- OpenRouter：用 OR 的 reasoning schema，让 reasoning_content 正确分流 ----
+    # ---- OpenRouter：按上游模型分别用最贴合的 reasoning 字段 ----
+    # OR 文档上 reasoning 抽象层有 effort/max_tokens/enabled 三种表达，但实际"哪种被上游 honor"
+    # 因家而异：
+    #   - Claude 4.6+：effort 被 OR 忽略（要用 max_tokens + verbosity）；adaptive 是原生模式
+    #   - 老 Claude（4.5 / 3.7）：max_tokens 映射 budget_tokens
+    #   - Gemini 2.5+：max_tokens 映射 thinkingBudget；budget=-1 是 dynamic
+    #   - OpenAI o-/GPT-5、Grok 4.3+：effort 是真原生参数
+    #   - GLM 4.5+：只有 enabled / disabled
+    #   - Qwen 非 thinking variants：上游不真的思考，传啥都被静默忽略——不发就好
+    # 未知 / 新模型走 fallback：reasoning.enabled=true（OR 默认 medium effort），最贴近"自适应"
+    # 又不偏激，且对各家上游都"能接住、不踩雷"。
     if mid.startswith("openrouter/"):
+        inner = mid[len("openrouter/"):]
         if profile in ("no_thinking_support", "always_on_no_knob"):
             return {}
         if intent == "off":
             return {"extra_body": {"reasoning": {"enabled": False}}}
-        if intent == "adaptive":
+        # 现代 Claude on OR（4.6+ / Mythos）—— effort 已被忽略，改用 max_tokens
+        if profile == "claude_adaptive":
+            if intent == "adaptive":
+                # 不限上限会被 max_tokens 字段缺省替代；给一个"够 adaptive 自决"的上限
+                return {"extra_body": {"reasoning": {"max_tokens": 16384}}}
+            level = intent.split(":", 1)[1] if ":" in intent else "medium"
+            if level not in _EFFORT_LEVELS:
+                level = "medium"
+            return {"extra_body": {"reasoning": {"max_tokens": _OR_BUDGET.get(level, 8192)}}}
+        # Gemini on OR —— max_tokens 直接映射 thinkingBudget
+        if profile == "gemini_dynamic":
+            if intent == "adaptive":
+                return {"extra_body": {"reasoning": {"max_tokens": 24576}}}
+            level = intent.split(":", 1)[1] if ":" in intent else "medium"
+            if level not in _EFFORT_LEVELS:
+                level = "medium"
+            return {"extra_body": {"reasoning": {"max_tokens": _GEMINI_BUDGET.get(level, 8192)}}}
+        # GLM 4.5+ on OR —— 只有 enabled / disabled，无 budget 粒度
+        if profile == "thinking_enabled_block":
             return {"extra_body": {"reasoning": {"enabled": True}}}
-        # effort:LEVEL
-        level = intent.split(":", 1)[1] if ":" in intent else "medium"
-        if level not in _EFFORT_LEVELS:
-            level = "medium"
-        return {"extra_body": {"reasoning": {"effort": level}}}
+        # effort_default 再细分上游
+        if profile == "effort_default":
+            # 老 Claude（4.5 / 3.7 等 manual budget 时代）on OR：用 max_tokens
+            if "anthropic/" in inner or "claude" in inner:
+                if intent == "adaptive":
+                    return {"extra_body": {"reasoning": {"max_tokens": 16384}}}
+                level = intent.split(":", 1)[1] if ":" in intent else "medium"
+                if level not in _EFFORT_LEVELS:
+                    level = "medium"
+                return {"extra_body": {"reasoning": {"max_tokens": _OR_BUDGET.get(level, 8192)}}}
+            # OpenAI o-/GPT-5 / Grok 4.3+ on OR：用 effort（原生）
+            if (
+                "openai/o" in inner
+                or "openai/gpt-5" in inner
+                or "x-ai/grok" in inner
+                or "mistralai/mistral-small" in inner
+                or "mistralai/mistral-medium" in inner
+            ):
+                if intent == "adaptive":
+                    return {"extra_body": {"reasoning": {"effort": "medium"}}}
+                level = intent.split(":", 1)[1] if ":" in intent else "medium"
+                if level not in _EFFORT_LEVELS:
+                    level = "medium"
+                return {"extra_body": {"reasoning": {"effort": level}}}
+            # Qwen 非 thinking variants：上游不真的思考，不下发任何字段
+            if "qwen/" in inner:
+                return {}
+            # 未知 / 新模型 fallback：reasoning.enabled=true 让 OR 走默认 medium effort，
+            # 大概率"接近自适应"——支持思考的家会跑、不支持的家会静默忽略。
+            if intent == "adaptive":
+                return {"extra_body": {"reasoning": {"enabled": True}}}
+            level = intent.split(":", 1)[1] if ":" in intent else "medium"
+            if level not in _EFFORT_LEVELS:
+                level = "medium"
+            return {"extra_body": {"reasoning": {"effort": level}}}
+        return {}
 
     # ---- aiprimetech 等直连 Anthropic：用原生 thinking 块 ----
     # 注意：litellm 的 Anthropic provider 不会把 extra_body 展开到请求体顶层——而是把 extra_body
@@ -421,11 +489,37 @@ def supported_strengths_for_model(model_id: str) -> list[str]:
     mid = str(model_id or "").strip().lower()
     profile = _detect_thinking_profile(model_id)
     if mid.startswith("openrouter/"):
+        inner = mid[len("openrouter/"):]
         if profile == "no_thinking_support":
             return []
         if profile == "always_on_no_knob":
             return ["always-on (不可关)"]
-        return ["adaptive", "low", "medium", "high", "disabled"]
+        # 现代 Claude / Gemini on OR：有真原生 adaptive
+        if profile in ("claude_adaptive", "gemini_dynamic"):
+            return ["adaptive", "low", "medium", "high", "disabled"]
+        # GLM on OR：只有 enabled / disabled
+        if profile == "thinking_enabled_block":
+            return ["enabled", "disabled"]
+        if profile == "effort_default":
+            # 老 Claude：max_tokens 能控 budget，等价 effort 4 档（无 adaptive）
+            if "anthropic/" in inner or "claude" in inner:
+                return ["low", "medium", "high", "disabled"]
+            # OpenAI o-/GPT-5、Grok 4.3+：reasoning model，关不掉，三档
+            if (
+                "openai/o" in inner
+                or "openai/gpt-5" in inner
+                or "x-ai/grok" in inner
+                or "mistralai/mistral-small" in inner
+                or "mistralai/mistral-medium" in inner
+            ):
+                return ["low", "medium", "high"]
+            # Qwen 非 thinking variants：上游不真的思考，picker 不显示
+            if "qwen/" in inner:
+                return []
+            # 未知 / 新模型：默认显示一个 adaptive 档，配合 _thinking_kwargs 的 fallback
+            # 走 OR 的 reasoning.enabled=true（medium effort），大概率"接近自适应"。
+            return ["adaptive"]
+        return []
     if profile == "claude_adaptive":
         return ["adaptive", "low", "medium", "high", "disabled"]
     if profile == "gemini_dynamic":

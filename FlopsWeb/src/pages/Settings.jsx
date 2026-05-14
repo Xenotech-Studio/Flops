@@ -29,6 +29,7 @@ import { useAuthContext } from '../userSystem/app/index.js';
 import { useDisplaySettings } from '../context/DisplaySettingsContext.jsx';
 import AccountMenu from '../components/AccountMenu';
 import AboutVersionPanel from '../components/AboutVersionPanel.jsx';
+import ModelCapabilityIcons from '../components/ModelCapabilityIcons.jsx';
 import { DevicesSettingsPanel } from './Devices.jsx';
 import FieldTemplateBar from '../components/FieldTemplateBar';
 import UsageStatsPanel from '../components/UsageStatsPanel';
@@ -731,6 +732,15 @@ export default function Settings({ onClose }) {
             ? res.allowlist_provider_catalog
             : [],
           model_price_reference: res?.model_price_reference || {},
+          // /models/config 新返回字段：能力画像 + 思考强度档（用于 allowlist 行右侧能力 icon）
+          model_capabilities:
+            res?.model_capabilities && typeof res.model_capabilities === 'object'
+              ? res.model_capabilities
+              : {},
+          model_thinking_strengths:
+            res?.model_thinking_strengths && typeof res.model_thinking_strengths === 'object'
+              ? res.model_thinking_strengths
+              : {},
         });
         setAllowlistSelectedIds(ids);
       } catch (e) {
@@ -1883,6 +1893,9 @@ export default function Settings({ onClose }) {
                           ? catalog.map((e) => e && e.key).filter(Boolean)
                           : [...new Set(Object.keys(groups))].sort();
                       const priceRefMap = modelConfigForSettings.model_price_reference || {};
+                      const capsMap = modelConfigForSettings.model_capabilities || {};
+                      const strengthsMap =
+                        modelConfigForSettings.model_thinking_strengths || {};
                       const renderRow = (label, mid) => {
                         const checked = allowlistSelectedIds.includes(mid);
                         const vendorAllowed = (allowlistProviderKeys || []).includes(
@@ -1914,6 +1927,12 @@ export default function Settings({ onClose }) {
                                 </span>
                               ) : null}
                             </span>
+                            <ModelCapabilityIcons
+                              capabilities={capsMap[mid]}
+                              supportedThinkingStrengths={strengthsMap[mid]}
+                              size={13}
+                              className="allowlist-row-caps"
+                            />
                           </label>
                         );
                       };

@@ -1,0 +1,119 @@
+/* 一整行能力图标的容器：让图标紧凑横排，与文本基线对齐 */
+.cap-icon-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.2rem;
+  vertical-align: middle;
+  flex: 0 0 auto;
+}
+
+.cap-icon-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  vertical-align: middle;
+}
+
+/* 自定义 tooltip：portal 渲染到 document.body 后再做 fixed 定位，脱离任何祖先
+   overflow 容器，所以再也不会触发上拉框 / allowlist 行的横向 / 纵向滚动条。
+   white-space: pre 让 \n 真的换行、但行内空格不再成为 wrap 点（pre-line 把
+   "adaptive / low / medium / high / disabled" 这种带空格的行强制竖排，很丑）。 */
+.cap-icon-tooltip {
+  position: fixed;
+  transform: translate(-50%, -100%);
+  padding: 4px 8px;
+  background: rgba(15, 23, 42, 0.92);
+  color: #fff;
+  font-size: 0.72rem;
+  line-height: 1.4;
+  white-space: pre;
+  border-radius: 4px;
+  pointer-events: none;
+  z-index: 100000;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.18);
+  max-width: min(420px, calc(100vw - 16px));
+  width: max-content;
+}
+
+@media (prefers-color-scheme: dark) {
+  .cap-icon-tooltip {
+    background: rgba(226, 232, 240, 0.95);
+    color: #0f172a;
+  }
+}
+
+html[data-theme="dark"] .cap-icon-tooltip {
+  background: rgba(226, 232, 240, 0.95);
+  color: #0f172a;
+}
+
+/* 四态颜色：on 近黑实色 · inferred 中灰 · struck 浅灰 + 斜线 · off 极浅灰 */
+.cap-icon-wrap--on .cap-icon {
+  color: #0f172a;
+  opacity: 1;
+}
+
+.cap-icon-wrap--off .cap-icon {
+  color: #cbd5e1;
+  opacity: 0.95;
+}
+
+/* 实测合格但非原生支持（adaptive 兜底到 effort:medium 仍表现自适应等场景）：
+   介于 on 与 struck 之间的中灰，无斜线 —— 表达"算用得了，但不是供应商原生暴露的旋钮" */
+.cap-icon-wrap--inferred .cap-icon {
+  color: #475569;
+  opacity: 0.95;
+}
+
+.cap-icon-wrap--inferred .brain-spark-bolt {
+  opacity: 0.55;
+}
+
+.cap-icon-wrap--struck {
+  position: relative;
+}
+
+.cap-icon-wrap--struck .cap-icon {
+  color: #94a3b8;
+  opacity: 0.85;
+}
+
+.cap-icon-wrap--struck::after {
+  content: '';
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: var(--cap-icon-size, 14px);
+  height: 1px;
+  background: #94a3b8;
+  opacity: 0.65;
+  transform: translate(-50%, -50%) rotate(-45deg);
+  transform-origin: center;
+  pointer-events: none;
+}
+
+@media (prefers-color-scheme: dark) {
+  .cap-icon-wrap--inferred .cap-icon {
+    color: #94a3b8;
+  }
+  .cap-icon-wrap--struck .cap-icon {
+    color: #64748b;
+  }
+  .cap-icon-wrap--struck::after {
+    background: #94a3b8;
+    opacity: 0.7;
+  }
+}
+
+html[data-theme="dark"] .cap-icon-wrap--inferred .cap-icon {
+  color: #94a3b8;
+}
+html[data-theme="dark"] .cap-icon-wrap--struck .cap-icon {
+  color: #64748b;
+}
+html[data-theme="dark"] .cap-icon-wrap--struck::after {
+  background: #94a3b8;
+  opacity: 0.7;
+}
