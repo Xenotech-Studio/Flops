@@ -1,74 +1,144 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useAuthContext } from '../userSystem/app/index.js';
-import { upsertUser } from '../userSystem/index.js';
 import { getConfig } from '../userSystem/config.js';
 import './Login.css';
 
-function checkUserIdAvailable(userId) {
+const EMAIL_RE = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
+
+async function postJSON(path, body) {
   const cfg = getConfig();
-  return fetch(`${cfg.apiBase}/user/${encodeURIComponent(userId)}`)
-    .then((res) => {
-      if (res.status === 404) return true;
-      if (res.ok) return false;
-      return res.text().then((t) => {
-        throw new Error(t || `HTTP ${res.status}`);
-      });
-    });
+  const res = await fetch(`${cfg.apiBase}${path}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  let data = null;
+  try { data = await res.json(); } catch { /* ignore */ }
+  if (!res.ok) {
+    const msg = data?.detail || data?.message || `HTTP ${res.status}`;
+    throw new Error(msg);
+  }
+  return data;
 }
 
-function createUser(userData) {
-  return new Promise((resolve, reject) => {
-    upsertUser(userData, resolve, reject);
-  });
+async function checkUserIdAvailable(userId) {
+  const cfg = getConfig();
+  const res = await fetch(`${cfg.apiBase}/user/${encodeURIComponent(userId)}`);
+  if (res.status === 404) return true;
+  if (res.ok) return false;
+  const t = await res.text();
+  throw new Error(t || `HTTP ${res.status}`);
 }
 
 export default function Register() {
   const [userId, setUserId] = useState('');
+  const [email, setEmail] = useState('');
+  const [code, setCode] = useState('');
   const [password, setPassword] = useState('');
   const [confirm, setConfirm] = useState('');
   const [error, setError] = useState('');
+  const [info, setInfo] = useState('');
   const [loading, setLoading] = useState(false);
+  const [sending, setSending] = useState(false);
+  const [cooldown, setCooldown] = useState(0);
+  const [verifyToken, setVerifyToken] = useState('');
+  const [verifiedEmail, setVerifiedEmail] = useState('');
+  const cooldownTimer = useRef(null);
   const { login } = useAuthContext();
   const navigate = useNavigate();
+
+  useEffect(() => () => {
+    if (cooldownTimer.current) clearInterval(cooldownTimer.current);
+  }, []);
+
+  const startCooldown = (seconds) => {
+    setCooldown(seconds);
+    if (cooldownTimer.current) clearInterval(cooldownTimer.current);
+    cooldownTimer.current = setInterval(() => {
+      setCooldown((s) => {
+        if (s <= 1) {
+          clearInterval(cooldownTimer.current);
+          cooldownTimer.current = null;
+          return 0;
+        }
+        return s - 1;
+      });
+    }, 1000);
+  };
+
+  // 验过的邮箱被改动后，token 立即失效
+  useEffect(() => {
+    if (verifyToken && email.trim().toLowerCase() !== verifiedEmail) {
+      setVerifyToken('');
+      setVerifiedEmail('');
+    }
+  }, [email, verifyToken, verifiedEmail]);
+
+  const handleSendCode = async () => {
+    setError('');
+    setInfo('');
+    const target = email.trim().toLowerCase();
+    if (!EMAIL_RE.test(target)) {
+      setError('请输入正确的邮箱');
+      return;
+    }
+    setSending(true);
+    try {
+      const data = await postJSON('/auth/send_email_code', { email: target });
+      startCooldown(data?.cooldown || 60);
+      setInfo('验证码已发送，请查收邮箱（含垃圾箱）');
+    } catch (err) {
+      setError(err?.message || '验证码发送失败');
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const ensureVerifyToken = async () => {
+    if (verifyToken && verifiedEmail === email.trim().toLowerCase()) {
+      return verifyToken;
+    }
+    const target = email.trim().toLowerCase();
+    const data = await postJSON('/auth/verify_email_code', {
+      email: target,
+      code: code.trim(),
+    });
+    const tok = data?.verify_token;
+    if (!tok) throw new Error('验证码校验失败');
+    setVerifyToken(tok);
+    setVerifiedEmail(target);
+    return tok;
+  };
 
   const handleSubmit = async (e) => {
     e.preventDefault();
     setError('');
+    setInfo('');
 
     const id = userId.trim();
-    if (!id) {
-      setError('用户ID 不能为空');
-      return;
-    }
-    if (id.includes(':')) {
-      setError('用户ID 不能包含冒号');
-      return;
-    }
-    if (password.length < 6) {
-      setError('密码至少 6 个字符');
-      return;
-    }
-    if (password !== confirm) {
-      setError('两次输入的密码不一致');
-      return;
-    }
+    const target = email.trim().toLowerCase();
+    if (!id) return setError('用户ID 不能为空');
+    if (id.includes(':')) return setError('用户ID 不能包含冒号');
+    if (!EMAIL_RE.test(target)) return setError('请输入正确的邮箱');
+    if (!code.trim()) return setError('请填写邮箱验证码');
+    if (password.length < 6) return setError('密码至少 6 个字符');
+    if (password !== confirm) return setError('两次输入的密码不一致');
 
     setLoading(true);
     try {
       const available = await checkUserIdAvailable(id);
       if (!available) {
         setError('该用户ID 已被占用，请换一个');
-        setLoading(false);
         return;
       }
-
-      await createUser({
+      const token = await ensureVerifyToken();
+      await postJSON('/auth/register', {
         id,
         password,
-        created_at: new Date().toISOString(),
+        email: target,
+        verify_token: token,
       });
-
       await login(id, password);
       navigate('/');
     } catch (err) {
@@ -96,6 +166,43 @@ export default function Register() {
             />
           </div>
           <div className="form-group">
+            <label htmlFor="reg-email">邮箱</label>
+            <input
+              id="reg-email"
+              type="email"
+              autoComplete="email"
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              required
+              disabled={loading}
+            />
+          </div>
+          <div className="form-group">
+            <label htmlFor="reg-code">邮箱验证码</label>
+            <div className="reg-code-row">
+              <input
+                id="reg-code"
+                type="text"
+                inputMode="numeric"
+                pattern="\d*"
+                maxLength={6}
+                autoComplete="one-time-code"
+                value={code}
+                onChange={(e) => setCode(e.target.value.replace(/\D/g, ''))}
+                required
+                disabled={loading}
+              />
+              <button
+                type="button"
+                className="reg-send-code"
+                onClick={handleSendCode}
+                disabled={sending || loading || cooldown > 0 || !EMAIL_RE.test(email.trim())}
+              >
+                {sending ? '发送中…' : cooldown > 0 ? `${cooldown}s 后重发` : '获取验证码'}
+              </button>
+            </div>
+          </div>
+          <div className="form-group">
             <label htmlFor="reg-password">密码</label>
             <input
               id="reg-password"
@@ -120,6 +227,7 @@ export default function Register() {
             />
           </div>
           {error && <div className="error-message">{error}</div>}
+          {!error && info && <div className="info-message">{info}</div>}
           <button type="submit" disabled={loading} className="login-button">
             {loading ? '注册中...' : '注册'}
           </button>

@@ -3,6 +3,7 @@
     "version": "0.1.3",
     "date": "2026-05-14",
     "changes": [
+      "新增自助注册接口 /api/auth/*：邮箱验证码 5 分钟有效、60s 防刷、邮箱唯一",
       "未先 read 就 edit/write/patch doc 时，从流式中途就拦掉模型，不再等它写完整段 markdown",
       "edit_doc_as_md 不再因 read_doc 把 _ 转成 \\_ 而 old_string not found",
       "自适应思考：全模型默认开思考，按各模型实际能力调整可用强度，推理过程实时流回前端",
