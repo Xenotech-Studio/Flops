@@ -1987,6 +1987,26 @@ body:has(.resizer:active) {
   opacity: 0.95;
 }
 
+/* 实测合格但非原生支持（adaptive 兜底到 effort:medium 仍表现自适应等场景）：
+   介于 on 的近黑与 struck 的浅灰之间的中灰，不带斜线划掉 —— 表达"算用得了，
+   但不是供应商原生暴露的旋钮" */
+.admin-vision-cap-icon-wrap--inferred .admin-vision-cap-icon {
+  color: #475569;
+  opacity: 0.95;
+}
+
+/* 仅在"实测合格但非原生"态下，把 BrainSpark 的闪电部分调淡，强化"算合格、
+   但不是供应商原生暴露的旋钮"的视觉暗示。原生 adaptive 的图标不做此衰减。 */
+.admin-vision-cap-icon-wrap--inferred .brain-spark-bolt {
+  opacity: 0.55;
+}
+
+@media (prefers-color-scheme: dark) {
+  .admin-vision-cap-icon-wrap--inferred .admin-vision-cap-icon {
+    color: #94a3b8;
+  }
+}
+
 /* 已测过、确认不具备：图标上叠一条对角斜线 */
 .admin-vision-cap-icon-wrap--struck {
   position: relative;
@@ -2504,6 +2524,66 @@ body:has(.resizer:active) {
   font-size: 0.78rem;
   color: var(--color-text-body, #333);
   word-break: break-word;
+}
+
+.admin-vision-test-reason-row {
+  display: block;
+}
+
+.admin-vision-test-thinking-kwargs {
+  font-size: 0.75rem;
+  color: var(--color-text-subtle, #555);
+  word-break: break-all;
+}
+
+/* 单行省略：用于「思考参数」「提问」之类的元信息，超出宽度直接 ellipsis，hover title 看全文 */
+.admin-vision-test-oneline {
+  font-size: 0.75rem;
+  color: var(--color-text-subtle, #555);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+  min-width: 0;
+}
+
+/* 思考 / 自适应 合并面板里两条判定的横行：标签 + 合格/未通过 + reason */
+.admin-vision-test-dual-verdict {
+  display: flex;
+  align-items: baseline;
+  gap: 0.25rem;
+  flex-wrap: wrap;
+  font-size: 0.8rem;
+}
+
+/* 能力图标右键菜单：浮在视口上的单项 popover */
+.admin-vision-cap-context-menu {
+  position: fixed;
+  z-index: 1000;
+  background: var(--color-bg-surface, #fff);
+  border: 1px solid var(--color-border, #d0d7de);
+  border-radius: 4px;
+  box-shadow: 0 6px 16px rgba(0, 0, 0, 0.18);
+  padding: 0.25rem 0;
+  min-width: 11rem;
+}
+
+.admin-vision-cap-context-menu-item {
+  display: block;
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  border: none;
+  padding: 0.4rem 0.8rem;
+  font-size: 0.85rem;
+  color: var(--color-text-body, #222);
+  cursor: pointer;
+}
+
+.admin-vision-cap-context-menu-item:hover,
+.admin-vision-cap-context-menu-item:focus {
+  background: var(--color-bg-subtle, rgba(0, 0, 0, 0.06));
+  outline: none;
 }
 
 .admin-vision-test-result-block {

@@ -174,7 +174,13 @@ from resource_node_system.api import (
 from resource_node_system.manager import iter_chat_completion_sse_via_resource_node, resource_node_hub
 from llm_system.dashscope_cache import maybe_apply_dashscope_context_cache as _maybe_apply_dashscope_context_cache
 from llm_system.reasoning_wire import extract_canonical_reasoning_text, wire_assistant_messages_for_model
-from llm_system.thinking_config import thinking_kwargs_for_model, thinking_kwargs_force
+from llm_system.thinking_config import (
+    thinking_kwargs_for_model,
+    thinking_kwargs_force,
+    thinking_kwargs_smart,
+    supported_strengths_for_model,
+    default_thinking_strength_for_model,
+)
 from usage_system.metering import (
     ConversationUsageTracker,
     context_cache_effect_label,
@@ -462,12 +468,25 @@ def _truncate_for_llm_log(value: Any, *, max_chars: int) -> Any:
     return value
 
 
-def _write_llm_request_log(*, tag: str, payload: Dict[str, Any], force: bool = False) -> None:
-    """force=True 时跳过 FLOPS_DEBUG_LLM_LOGS（供管理端视觉测试等必落盘场景）。"""
+def _write_llm_request_log(
+    *,
+    tag: str,
+    payload: Dict[str, Any],
+    force: bool = False,
+    subdir: Optional[str] = None,
+) -> None:
+    """
+    force=True 时跳过 FLOPS_DEBUG_LLM_LOGS（供管理端视觉测试等必落盘场景）。
+    subdir 非空时落到 logs/llm_logs_raw/<subdir>/ 下（用于按"一次点击"归档同一组测试）。
+    """
     if not force and not FLOPS_DEBUG_LLM_LOGS:
         return
     try:
         log_dir = _llm_logs_dir()
+        if subdir:
+            safe_sub = re.sub(r"[^a-zA-Z0-9._-]+", "_", str(subdir)).strip("_")
+            if safe_sub:
+                log_dir = log_dir / safe_sub
         log_dir.mkdir(parents=True, exist_ok=True)
 
         safe_tag = re.sub(r"[^a-zA-Z0-9._-]+", "_", tag).strip("_") or "llm"
@@ -1149,22 +1168,30 @@ FLOPS_VISION_TEST_TEXT_READING_USER_PROMPT = (
     )
 )
 FLOPS_VISION_TEST_TEXT_READING_RUBRIC = (os.getenv("FLOPS_VISION_TEST_TEXT_READING_RUBRIC") or "").strip() or (
-    "基准图为账单列表截图。被测回复须逐条覆盖以下全部 7 条可见记录（顺序可乱，但每条中的日期时间与金额须与基准一致；"
-    "千位分隔符可有可无，数值须一致）：\n"
-    "① 01-19 20:42 与 -¥139.33\n"
-    "② 01-17 22:42 与 -¥1,401.61\n"
-    "③ 01-16 21:32 与 -¥560.97\n"
-    "④ 01-14 07:57 与 -¥420.71\n"
-    "⑤ 01-12 01:42 与 -¥280.62\n"
-    "⑥ 12-19 20:42 与 -¥70.73（区块为 2025年 12 月）\n"
-    "⑦ 时间未完全显示（或等价表述）与 -¥424.51\n"
-    "若任一条金额错误或缺失、或少于7 条有效对应、或明显胡编，判不合格；全部数字与时间与基准一致则判合格。"
+    "基准图为账单列表截图。本测试只看『读得对不对』—— 即数字与时间是否与基准一致；不看格式。\n"
+    "判定时请只比较数值与时间，完全忽略以下纯格式问题，存在以下任意情况都不算扣分：\n"
+    "- 货币符号 ¥ 有或无、写成 RMB / CNY / 元 / 留空 都可；\n"
+    "- 千位分隔符（如 1,401 vs 1401）有或无都可；\n"
+    "- 负号位置 / 格式（-¥X / ¥-X / 仅 -X / 加括号 (X)）任意都可；\n"
+    "- 多余前后缀、空格、全半角差异、列表编号风格、顺序不同——都不扣分。\n\n"
+    "基准 7 条可见记录（顺序可乱，每条的『日期时间 + 数值』两要素须能与下方某一条一一对应）：\n"
+    "① 01-19 20:42 · 139.33\n"
+    "② 01-17 22:42 · 1401.61\n"
+    "③ 01-16 21:32 · 560.97\n"
+    "④ 01-14 07:57 · 420.71\n"
+    "⑤ 01-12 01:42 · 280.62\n"
+    "⑥ 12-19 20:42 · 70.73（区块为 2025 年 12 月；以 12-19 明示月日即可，无需复述年份）\n"
+    "⑦ 时间未完全显示（或等价表述，如时间被截断 / 时间缺失）· 424.51\n\n"
+    "判定规则：7 条全部覆盖且数值与时间均与基准一致 → 合格；"
+    "任一条数值或时间错误、或少于 7 条有效对应、或明显胡编 → 不合格。"
 )
 
-# 管理端「思考能力测试」：分两道题判别真自适应——
-# - 简单题：模型若真自适应应该判断"不需要想"直接答；如果它仍然想了 → 它不是自适应，而是 always-on。
-# - 难题：必然需要多步推理；真自适应模型会想。
-# adaptive 测试 pass = 简单题未想 AND 难题想了。effort / disabled 测试只用难题。
+# 管理端「思考能力测试」：分两道题同时推断两个能力——
+# - 简单题（如 "你好"）：模型若真自适应应判断"不需要想"直接答；仍然大段想 → 不是自适应，而是 always-on。
+# - 难题（多约束逻辑）：必然需要推理；真支持思考的模型会想。题面只陈述事实，不引导"请仔细思考"，
+#   否则所有模型都会被强制进入思考状态，无法区分自适应。
+# 单次调用同时判定 thinking（难题想了 ≥ 500 字）和 thinking_adaptive（thinking 通过 且 易题 < 300 字）。
+# disabled 测试反转判定，只用难题。
 FLOPS_VISION_TEST_THINKING_EASY_USER_PROMPT = (
     (os.getenv("FLOPS_VISION_TEST_THINKING_EASY_USER_PROMPT") or "").strip()
     or "你好。"
@@ -1172,8 +1199,11 @@ FLOPS_VISION_TEST_THINKING_EASY_USER_PROMPT = (
 FLOPS_VISION_TEST_THINKING_HARD_USER_PROMPT = (
     (os.getenv("FLOPS_VISION_TEST_THINKING_HARD_USER_PROMPT") or "").strip()
     or (
-        "下面是一道需要深入推理的多约束逻辑题，请你**仔细分析每条线索、逐步排除可能性**后再给出答案。\n\n"
-        "5 个朋友——艾、贝、丙、丁、戊——并排坐在 1 到 5 号位，每人喝的饮料各不相同（啤酒、可乐、果汁、牛奶、水）。线索：\n"
+        # 故意只陈述题目，不写"请仔细分析 / 逐步推理 / 写出推理依据"——
+        # 那些字眼会逼所有模型都进入思考状态，"自适应 vs always-on"就测不出来。
+        # 让模型自己判断要不要想：题目本身已足够难，真支持思考的会主动想。
+        "5 个朋友——艾、贝、丙、丁、戊——并排坐在 1 到 5 号位，每人喝的饮料各不相同"
+        "（啤酒、可乐、果汁、牛奶、水）。已知：\n"
         "  ① 艾紧挨着喝啤酒的人；\n"
         "  ② 喝可乐的人坐在 3 号位；\n"
         "  ③ 丙坐在 1 号位；\n"
@@ -1181,7 +1211,7 @@ FLOPS_VISION_TEST_THINKING_HARD_USER_PROMPT = (
         "  ⑤ 戊不喝水；\n"
         "  ⑥ 喝牛奶的人紧挨在喝水的人的左边；\n"
         "  ⑦ 艾不在 5 号位。\n\n"
-        "请推出每个位置上是谁、各喝什么饮料，并**完整写出每一步的推理依据**（不能只给结论）。"
+        "每个位置上是谁、各喝什么饮料？"
     )
 )
 # 旧常量保留为「难题」别名，避免外部脚本 / 环境变量断链
@@ -1200,12 +1230,24 @@ FLOPS_VISION_TEST_BASIC_TEXT_USER_PROMPT = (
 
 # 管理端能力测试：各 model_id 的多项能力（Redis Hash，JSON；未记录的分项视为不支持）
 FLOPS_MODEL_IMAGE_UNDERSTANDING_HASH = "flops:model_image_understanding"
+# 管理端视觉测试每行的最新一次详情（subject_reply / thinking / subcalls / judge…），
+# 与能力画像不同：能力画像是 supports 布尔，这里是"上次跑的完整结果"，跨浏览器共享。
+# field=model_id，value=JSON 形如 { status:"done", basic:{...}, image:{...}, text:{...}, thinkingBoth:{...}, thinkingDisabled:{...} }
+FLOPS_ADMIN_VISION_TEST_ROW_STATE_HASH = "flops:admin_vision_test_row_state"
+# 后端 test_kind → 前端 row state 分支 key（与前端 BRANCH_BY_KIND 保持一致）
+_ADMIN_VISION_TEST_KIND_TO_ROW_BRANCH: Dict[str, str] = {
+    "basic_text": "basic",
+    "image_understanding": "image",
+    "text_reading": "text",
+    "thinking_adaptive": "thinkingBoth",
+    "thinking_disabled": "thinkingDisabled",
+}
 _VISION_TEST_KINDS = frozenset(
     {
         "image_understanding",
         "text_reading",
+        "thinking",
         "thinking_adaptive",
-        "thinking_effort",
         "thinking_disabled",
         "basic_text",
     }
@@ -1223,24 +1265,24 @@ def _redis_str(v: Any) -> str:
 _VISION_CAP_BRANCHES: Tuple[str, ...] = (
     "image_understanding",
     "text_reading",
+    "thinking",
     "thinking_adaptive",
-    "thinking_effort",
     "thinking_disabled",
     "basic_text",
 )
 _VISION_CAP_RESPONSE_KEY = {
     "image_understanding": "model_image_understanding",
     "text_reading": "model_text_reading",
+    "thinking": "model_thinking",
     "thinking_adaptive": "model_thinking_adaptive",
-    "thinking_effort": "model_thinking_effort",
     "thinking_disabled": "model_thinking_disabled",
     "basic_text": "model_basic_text",
 }
 _VISION_CAP_SUPPORTS_KEY = {
     "image_understanding": "supports_image_understanding",
     "text_reading": "supports_text_reading",
+    "thinking": "supports_thinking",
     "thinking_adaptive": "supports_thinking_adaptive",
-    "thinking_effort": "supports_thinking_effort",
     "thinking_disabled": "supports_thinking_disabled",
     "basic_text": "supports_basic_text",
 }
@@ -1326,6 +1368,63 @@ def _persist_vision_capability(
         "updated_at": now,
         "last_vision_test_run_id": vision_test_run_id or "",
     }
+
+
+def _persist_admin_vision_row_state_branch(
+    model_id: str,
+    test_kind: str,
+    response_data: Dict[str, Any],
+) -> None:
+    """把本次 /run 的完整 response 写到 row state hash 的对应分支，便于换浏览器后看到上次详情。
+
+    Read-modify-write：保留同模型其它分支的旧 entry 不动。失败静默——它只是详情缓存，
+    不能因为持久化失败影响测试本身。
+    """
+    if not redis_client_user or not model_id:
+        return
+    branch = _ADMIN_VISION_TEST_KIND_TO_ROW_BRANCH.get(test_kind)
+    if not branch:
+        return
+    try:
+        raw = redis_client_user.hget(FLOPS_ADMIN_VISION_TEST_ROW_STATE_HASH, model_id)
+        if isinstance(raw, bytes):
+            raw = raw.decode("utf-8", errors="replace")
+        existing = json.loads(raw) if raw else {}
+        if not isinstance(existing, dict):
+            existing = {}
+    except Exception:
+        existing = {}
+    existing["status"] = "done"
+    existing[branch] = {"status": "done", "data": response_data}
+    try:
+        redis_client_user.hset(
+            FLOPS_ADMIN_VISION_TEST_ROW_STATE_HASH,
+            model_id,
+            json.dumps(existing, ensure_ascii=False),
+        )
+    except Exception:
+        pass
+
+
+def _load_all_admin_vision_row_states() -> Dict[str, Any]:
+    """读出全部模型的 row state（GET /row-state 用）。"""
+    if not redis_client_user:
+        return {}
+    try:
+        raw = redis_client_user.hgetall(FLOPS_ADMIN_VISION_TEST_ROW_STATE_HASH) or {}
+    except Exception:
+        return {}
+    out: Dict[str, Any] = {}
+    for k, v in raw.items():
+        mid = k.decode("utf-8", errors="replace") if isinstance(k, bytes) else str(k)
+        text = v.decode("utf-8", errors="replace") if isinstance(v, bytes) else str(v)
+        try:
+            parsed = json.loads(text)
+        except Exception:
+            continue
+        if isinstance(parsed, dict):
+            out[mid] = parsed
+    return out
 
 
 def _vision_capability_skip_response(test_kind: str, reason: str) -> Dict[str, Any]:
@@ -7509,28 +7608,135 @@ def _parse_vision_judge_json(text: str) -> Dict[str, Any]:
         return {"pass": False, "reason": "评委输出非合法 JSON", "raw": s[:800]}
 
 
+# text_reading 的硬规则判定：不再依赖 LLM 判官（qwen-plus 实测会自相矛盾，把 rubric
+# 的"顺序可乱 / 区块为 12 月 / 时间未完全显示等价表述"等前置条件理解错），改用确定基准 +
+# 文本匹配。误判率几乎为零；如果以后基准图换了，更新 _TEXT_READING_EXPECTED 即可。
+_TEXT_READING_EXPECTED: Tuple[Dict[str, str], ...] = (
+    {"dt": "01-19 20:42", "amount": "139.33"},
+    {"dt": "01-17 22:42", "amount": "1401.61"},
+    {"dt": "01-16 21:32", "amount": "560.97"},
+    {"dt": "01-14 07:57", "amount": "420.71"},
+    {"dt": "01-12 01:42", "amount": "280.62"},
+    {"dt": "12-19 20:42", "amount": "70.73"},
+    # 第 7 条时间在截图里就是不完整的，只要正文提到"时间未完全显示 / 时间截断 / 不可见"
+    # 之类的等价表述，配上金额匹配，就算覆盖。
+    {"dt": "__truncated__", "amount": "424.51"},
+)
+_TEXT_READING_TRUNCATED_KEYWORDS: Tuple[str, ...] = (
+    "未完全显示",
+    "时间未完全",
+    "时间被截断",
+    "时间被截",
+    "时间不完整",
+    "时间不全",
+    "时间缺失",
+    "时间不可见",
+    "时间未显示",
+    "时间残缺",
+    "时间被遮",
+    "时间隐藏",
+    "时间不显示",
+    "未显示完整",
+    "未完整显示",
+    "时间截断",
+    "时间未知",
+)
+
+
+def _judge_text_reading_hardcoded(subject_reply: str) -> Dict[str, Any]:
+    """对账单截图能力测试做硬规则判定：去千分隔符后逐条 substring 匹配。"""
+    raw = subject_reply or ""
+    # 把 1,401.61 / 1，401.61（全角逗号）归一化成 1401.61，避免千分号导致漏匹配
+    s_norm = re.sub(r"(?<=\d)[,，](?=\d{3}(?:\D|$))", "", raw)
+    matched: List[str] = []
+    missing: List[str] = []
+    for exp in _TEXT_READING_EXPECTED:
+        amount_ok = exp["amount"] in s_norm
+        if exp["dt"] == "__truncated__":
+            dt_ok = any(k in raw for k in _TEXT_READING_TRUNCATED_KEYWORDS)
+            dt_label = "时间未完全显示"
+        else:
+            dt_ok = exp["dt"] in raw
+            dt_label = exp["dt"]
+        label = f"{dt_label} · {exp['amount']}"
+        if amount_ok and dt_ok:
+            matched.append(label)
+        else:
+            why = []
+            if not amount_ok:
+                why.append("金额缺")
+            if not dt_ok:
+                why.append("时间缺")
+            missing.append(f"{label}（{'、'.join(why)}）")
+    ok = not missing
+    if ok:
+        reason = f"7 条全部命中（数值忽略千分号 / 货币符号 / 负号）。"
+    else:
+        head = missing[:3]
+        more = "" if len(missing) <= 3 else f"…等 {len(missing)} 条"
+        reason = f"未匹配 {len(missing)} 条：{'; '.join(head)}{more}"
+    return {
+        "pass": ok,
+        "reason": reason,
+        "judge_litellm_model": "built-in (hardcoded, 7-record substring match)",
+        "matched_count": len(matched),
+        "missing_count": len(missing),
+        "missing_records": missing,
+    }
+
+
 async def _admin_run_vision_test_judge(
     subject_reply: str,
     user_prompt: str,
     rubric: str,
     *,
     judge_goal: str = "请判断被测模型是否合格（是否真的利用了图像信息）。",
+    click_batch_id: Optional[str] = None,
+    judge_run_id: Optional[str] = None,
+    test_kind: Optional[str] = None,
 ) -> Dict[str, Any]:
     judge_user = (
         f"【用户任务】\n{user_prompt}\n\n"
         f"【被测模型回复】\n{subject_reply}\n\n"
         f"【基准说明】\n{rubric}\n\n"
         f"{judge_goal}\n"
-        '只输出一行 JSON：{"pass": true 或 false, "reason": "不超过80字的中文"}'
+        '只输出一行 JSON：{"pass": true 或 false, "reason": "不超过80字的中文一句结论"}'
     )
     j_model, j_kw = _get_litellm_model_and_kwargs(FLOPS_VISION_TEST_JUDGE_MODEL)
+    # 之所以把"先思考后输出 + reason 仅写结论 + pass/reason 必须一致"写在 system prompt 里：
+    # 实测 qwen-plus 评委会把思考过程也塞到 reason 字段，并给出与 reason 内容相反的 pass，
+    # 导致前端展示 fail + 一段说"应为合格"的说理（典型自相矛盾）。
     messages = [
         {
             "role": "system",
-            "content": "你只输出 JSON 对象一行，键 pass（布尔）与 reason（字符串），不要 markdown 或多余文字。",
+            "content": (
+                "你是一个严格的判官。流程：\n"
+                "1) 内部仔细比对【被测模型回复】与【基准说明】，得到 true / false 结论；\n"
+                "2) 用一句不超过 80 字的中文写一个结论性 reason；\n"
+                "3) 输出一行 JSON：{\"pass\": true 或 false, \"reason\": \"…\"}。\n"
+                "硬约束：\n"
+                "- 不要把分析或思考过程写进 reason —— reason 只是结论。\n"
+                "- pass 必须与 reason 的方向一致；如果你在写 reason 时改主意了，请重写 pass。\n"
+                "- 不输出 markdown、代码块、解释或多余字符，整段输出就是一行 JSON。"
+            ),
         },
         {"role": "user", "content": judge_user},
     ]
+    # 把判官调用也落到本次点击的 batch 目录里，便于事后诊断"评委为什么这么判"。
+    if click_batch_id:
+        _write_llm_request_log(
+            tag=f"admin_vision_test_judge_{test_kind or 'unknown'}_{judge_run_id or 'judge'}_req",
+            force=True,
+            subdir=click_batch_id,
+            payload={
+                "kind": "admin_vision_test_judge_request",
+                "test_kind": test_kind,
+                "judge_run_id": judge_run_id,
+                "judge_litellm_model": j_model,
+                "messages": messages,
+                "judge_litellm_kwargs": j_kw,
+            },
+        )
     resp = await litellm.acompletion(
         model=j_model, messages=messages, stream=False, temperature=0, **j_kw
     )
@@ -7538,6 +7744,21 @@ async def _admin_run_vision_test_judge(
     parsed = _parse_vision_judge_json(text)
     parsed["judge_litellm_model"] = j_model
     parsed["judge_raw"] = text[:2000]
+    if click_batch_id:
+        _write_llm_request_log(
+            tag=f"admin_vision_test_judge_{test_kind or 'unknown'}_{judge_run_id or 'judge'}_resp",
+            force=True,
+            subdir=click_batch_id,
+            payload={
+                "kind": "admin_vision_test_judge_response",
+                "test_kind": test_kind,
+                "judge_run_id": judge_run_id,
+                "judge_litellm_model": j_model,
+                "raw": text,
+                "parsed_pass": parsed.get("pass"),
+                "parsed_reason": parsed.get("reason"),
+            },
+        )
     return parsed
 
 
@@ -8090,7 +8311,8 @@ async def _admin_vision_test_subject_litellm_with_llm_logs(
     simulate_full_agent_context: bool,
     save_llm_logs: bool = True,
     force_thinking_mode: Optional[str] = None,
-) -> Tuple[str, str]:
+    click_batch_id: Optional[str] = None,
+) -> Tuple[str, str, float]:
     """
     管理端「被测」模型单次流式调用；默认在仓库 logs/llm_logs_raw/ 落盘（与 FLOPS_DEBUG_LLM_LOGS 无关），
     格式对齐主对话：*_stream.json（请求）、*_stream_usage.json（用量 + 聚合后的正文/thinking/finish_reason）。
@@ -8106,6 +8328,7 @@ async def _admin_vision_test_subject_litellm_with_llm_logs(
         _write_llm_request_log(
             tag=f"admin_vision_test_{vision_test_kind}_{vt_run_id}_stream",
             force=True,
+            subdir=click_batch_id,
             payload={
                 "kind": "admin_vision_test_stream",
                 "vision_test_kind": vision_test_kind,
@@ -8143,6 +8366,7 @@ async def _admin_vision_test_subject_litellm_with_llm_logs(
     if _tools_req:
         _completion_kw["tools"] = _tools_req
 
+    call_start_ts = time.monotonic()
     stream = await litellm.acompletion(**_completion_kw)
 
     parts: List[str] = []
@@ -8150,6 +8374,9 @@ async def _admin_vision_test_subject_litellm_with_llm_logs(
     last_step_usage: Optional[Dict[str, Any]] = None
     last_stream_usage_raw: Any = None
     stream_finish_reason: Optional[str] = None
+    # 思考耗时：从调用开始到最后一片 thinking chunk 落地的 wall-clock 秒数。
+    # 对不思考的模型这里始终是 0；对思考模型大致等于"思考阶段耗时"。
+    last_thinking_ts: Optional[float] = None
 
     async for chunk in stream:
         try:
@@ -8162,6 +8389,7 @@ async def _admin_vision_test_subject_litellm_with_llm_logs(
             if _pu:
                 last_step_usage = _pu
 
+            _pre_think_len = len(thinking_parts)
             if hasattr(chunk, "choices") and chunk.choices:
                 choice = chunk.choices[0]
                 if getattr(choice, "finish_reason", None):
@@ -8186,11 +8414,43 @@ async def _admin_vision_test_subject_litellm_with_llm_logs(
                     if isinstance(c, str) and c:
                         parts.append(c)
                     _openai_sse_delta_append_thinking(d, thinking_parts)
+            if len(thinking_parts) > _pre_think_len:
+                last_thinking_ts = time.monotonic()
         except Exception:
             continue
 
     subject_reply = "".join(parts).strip()
     thinking_trace = "".join(thinking_parts).strip()
+    thinking_seconds = (
+        (last_thinking_ts - call_start_ts) if last_thinking_ts is not None else 0.0
+    )
+
+    # 兜底：部分代理（如 aiprimetech 的 Claude 转发）会把 Anthropic 原生 thinking 块拍平成
+    # 内联 <thinking>...</thinking> 文本塞回 content 流，reasoning 通道收不到东西，思考内容
+    # 直接污染 subject_reply。这里检测并把它捞回 thinking 通道。
+    # 命名空间分隔符兼容 ":"（标准）和 " "（aiprimetech 实测变体）。
+    _think_open_re = re.compile(r"<(?:antml[: ])?thinking>", flags=re.DOTALL)
+    _think_pair_re = re.compile(
+        r"<(?:antml[: ])?thinking>(.*?)</(?:antml[: ])?thinking>", flags=re.DOTALL
+    )
+    if subject_reply and _think_open_re.search(subject_reply):
+        inline_thinks = _think_pair_re.findall(subject_reply)
+        # 无闭合标签时（流被截断 / 模型还没收尾），把 <(antml:)?thinking> 之后全视作未结束思考
+        if not inline_thinks:
+            m_open = _think_open_re.search(subject_reply)
+            if m_open:
+                inline_thinks = [subject_reply[m_open.end():]]
+                subject_reply = subject_reply[: m_open.start()].strip()
+        else:
+            subject_reply = _think_pair_re.sub("", subject_reply).strip()
+        _extracted = "\n\n".join(t.strip() for t in inline_thinks if t.strip())
+        if _extracted:
+            thinking_trace = (
+                _extracted if not thinking_trace else thinking_trace + "\n\n" + _extracted
+            )
+            # thinking_seconds 没有更精细的时间戳——把整体耗时近似算作思考耗时（如果之前是 0）
+            if thinking_seconds <= 0:
+                thinking_seconds = max(time.monotonic() - call_start_ts, 0.0)
 
     _cache_stats = extract_context_cache_stats_from_usage(last_stream_usage_raw)
     _cache_effect = context_cache_effect_label(_cache_stats, dashscope_explicit_attempted)
@@ -8199,6 +8459,7 @@ async def _admin_vision_test_subject_litellm_with_llm_logs(
         _write_llm_request_log(
             tag=f"admin_vision_test_{vision_test_kind}_{vt_run_id}_stream_usage",
             force=True,
+            subdir=click_batch_id,
             payload={
                 "kind": "admin_vision_test_stream_usage",
                 "vision_test_kind": vision_test_kind,
@@ -8223,7 +8484,7 @@ async def _admin_vision_test_subject_litellm_with_llm_logs(
             },
         )
 
-    return subject_reply, thinking_trace
+    return subject_reply, thinking_trace, thinking_seconds
 
 
 @app.get("/api/admin/vision-test/catalog")
@@ -8245,8 +8506,8 @@ async def admin_vision_test_catalog(user_id: str = Depends(get_current_user_id))
         caps = _get_model_vision_capabilities(mid)
         iu = caps["image_understanding"]
         tr = caps["text_reading"]
+        th = caps["thinking"]
         ta = caps["thinking_adaptive"]
-        te = caps["thinking_effort"]
         td = caps["thinking_disabled"]
         bt = caps["basic_text"]
         models.append(
@@ -8259,18 +8520,20 @@ async def admin_vision_test_catalog(user_id: str = Depends(get_current_user_id))
                 "supports_text_reading": bool(tr.get("supports")),
                 "text_reading_updated_at": tr.get("updated_at"),
                 "text_reading_last_run_id": tr.get("last_run_id"),
+                "supports_thinking": bool(th.get("supports")),
+                "thinking_updated_at": th.get("updated_at"),
+                "thinking_last_run_id": th.get("last_run_id"),
                 "supports_thinking_adaptive": bool(ta.get("supports")),
                 "thinking_adaptive_updated_at": ta.get("updated_at"),
                 "thinking_adaptive_last_run_id": ta.get("last_run_id"),
-                "supports_thinking_effort": bool(te.get("supports")),
-                "thinking_effort_updated_at": te.get("updated_at"),
-                "thinking_effort_last_run_id": te.get("last_run_id"),
                 "supports_thinking_disabled": bool(td.get("supports")),
                 "thinking_disabled_updated_at": td.get("updated_at"),
                 "thinking_disabled_last_run_id": td.get("last_run_id"),
                 "supports_basic_text": bool(bt.get("supports")),
                 "basic_text_updated_at": bt.get("updated_at"),
                 "basic_text_last_run_id": bt.get("last_run_id"),
+                # 本 (供应商, 模型) 在 thinking 维度可下发的强度档；前端 hover 思考图标时显示。
+                "supported_thinking_strengths": supported_strengths_for_model(mid),
             }
         )
     return {
@@ -8284,9 +8547,9 @@ async def admin_vision_test_catalog(user_id: str = Depends(get_current_user_id))
         "thinking_easy_user_prompt": FLOPS_VISION_TEST_THINKING_EASY_USER_PROMPT,
         "thinking_hard_user_prompt": FLOPS_VISION_TEST_THINKING_HARD_USER_PROMPT,
         "basic_text_user_prompt": FLOPS_VISION_TEST_BASIC_TEXT_USER_PROMPT,
-        "image_understanding_note": "未在 Redis 中记录过的分项视为不支持。完成对应测试（且未 skip_judge）后写入 flops:model_image_understanding（JSON：image_understanding / text_reading / thinking_adaptive / thinking_effort / thinking_disabled / basic_text）。",
+        "image_understanding_note": "未在 Redis 中记录过的分项视为不支持。完成对应测试（且未 skip_judge）后写入 flops:model_image_understanding（JSON：image_understanding / text_reading / thinking / thinking_adaptive / thinking_disabled / basic_text）。",
         "run_body_options": {
-            "test_kind": "image_understanding | text_reading | thinking_adaptive | thinking_effort | thinking_disabled | basic_text（thinking_adaptive/effort 检测 reasoning_content 非空；thinking_disabled 反转：要求 reasoning_content 为空且 subject_reply 非空——证明能关掉思考；basic_text 检测 subject_reply 非空作为「已测过」证明）",
+            "test_kind": "image_understanding | text_reading | thinking_adaptive | thinking_disabled | basic_text（thinking_adaptive 跑易题+难题双调用，难题 reasoning ≥ 300 字且正文非空 = 支持 thinking；在此前提下 易题 < 300 字 OR 难题 ≥ 易题 × 5 = 支持 adaptive；两项一起持久化）",
             "simulate_full_agent_context": "bool，true 时注入与主对话相同的长 system + 当前管理员记忆/SOUL，并附带全量「已打开」工具包对应的 tools（用于复现 vision+tools 问题）",
             "save_llm_logs": "bool，默认 true；false 时不写入 logs/llm_logs_raw/admin_vision_test_*（仍返回 vision_test_run_id）",
         },
@@ -8294,10 +8557,46 @@ async def admin_vision_test_catalog(user_id: str = Depends(get_current_user_id))
     }
 
 
+@app.get("/api/admin/vision-test/row-state")
+async def admin_vision_test_row_state(user_id: str = Depends(get_current_user_id)):
+    """管理员：拿所有模型的最新一次完整测试详情（subject_reply / thinking / subcalls / judge 等）。
+
+    与 catalog 中的 supports 布尔不同——这里是给 UI 摊开"上次跑的样子"用的，跨浏览器共享。
+    数据形态：{ models: { <model_id>: { status:"done", basic:{...}, image:{...}, text:{...},
+    thinkingBoth:{...}, thinkingDisabled:{...} } } }
+    """
+    key = f"user:{user_id}"
+    if not redis_client_user.exists(key):
+        raise HTTPException(status_code=404, detail="User not found")
+    user = json.loads(redis_client_user.get(key))
+    if user.get("id") not in ADMIN_USER_IDS:
+        raise HTTPException(status_code=403, detail="Access denied. Admin only.")
+    return {"models": _load_all_admin_vision_row_states()}
+
+
 @app.post("/api/admin/vision-test/run")
 async def admin_vision_test_run(
     body: Optional[Dict[str, Any]] = Body(None),
     user_id: str = Depends(get_current_user_id),
+):
+    """endpoint 薄包装：跑测试拿 out，再把 out 写到 row state hash（跨浏览器共享详情）。
+
+    实际业务都在 _admin_vision_test_run_impl 里——拆出来纯粹是为了集中"成功后必写 row state"，
+    避免每个 return 点手动加调用容易漏。
+    """
+    out = await _admin_vision_test_run_impl(body=body, user_id=user_id)
+    if isinstance(out, dict):
+        mid = out.get("model_id")
+        tk = out.get("vision_test_kind")
+        # "前置错误"分支不含这俩字段（解析失败 / 上下文构造失败），不写 row state。
+        if mid and tk:
+            _persist_admin_vision_row_state_branch(mid, tk, out)
+    return out
+
+
+async def _admin_vision_test_run_impl(
+    body: Optional[Dict[str, Any]],
+    user_id: str,
 ):
     """
     管理员：对指定 logical model_id 跑一次看图任务（OpenAI 式 image_url），
@@ -8319,13 +8618,21 @@ async def admin_vision_test_run(
     if test_kind not in _VISION_TEST_KINDS:
         raise HTTPException(
             status_code=400,
-            detail="test_kind must be image_understanding / text_reading / thinking_adaptive / thinking_effort / thinking_disabled / basic_text",
+            detail="test_kind must be image_understanding / text_reading / thinking_adaptive / thinking_disabled / basic_text",
         )
     skip_judge = bool(b.get("skip_judge"))
     simulate_full = bool(b.get("simulate_full_agent_context") or b.get("simulate_agent_context"))
     _save_raw = b.get("save_llm_logs")
     save_llm_logs = True if _save_raw is None else bool(_save_raw)
     vt_run_id = uuid.uuid4().hex[:16]
+    # "一次点击"批次 id：前端按 <safe_model>_<YYYYMMDDHHMM> 生成，6 个分项共用，落到同名子目录。
+    # 缺省时退化为按 model + 分钟时间戳服务端拼一个（也能合并这一分钟内同模型的请求）。
+    _raw_batch = str(b.get("click_batch_id") or "").strip()
+    if _raw_batch:
+        click_batch_id = _raw_batch
+    else:
+        _safe_model = re.sub(r"[^a-zA-Z0-9._-]+", "_", model_logical).strip("_") or "model"
+        click_batch_id = f"{_safe_model}_{datetime.now().strftime('%Y%m%d%H%M')}"
 
     if test_kind == "text_reading":
         image_url = FLOPS_ADMIN_VISION_TEST_TEXT_READING_IMAGE_URL
@@ -8334,19 +8641,12 @@ async def admin_vision_test_run(
         cap_branch = "text_reading"
         judge_goal = "请判断被测模型是否合格（被测回复是否覆盖基准中的全部 7 条记录且金额等数字正确）。"
     elif test_kind == "thinking_adaptive":
-        # 强制下发该供应商的「自决」配置（Claude thinking.adaptive / Gemini -1 等），
-        # 判定 = 流式回包是否含非空 reasoning_content
+        # 易题 + 难题双调用：难题 reasoning ≥ 500 字 → 支持 thinking；同时易题 < 300 字 → 支持 adaptive。
+        # 两个能力同一个测试推断，分别持久化到 supports_thinking / supports_thinking_adaptive。
         image_url = ""
         user_prompt = FLOPS_VISION_TEST_THINKING_USER_PROMPT
         rubric = ""
         cap_branch = "thinking_adaptive"
-        judge_goal = ""
-    elif test_kind == "thinking_effort":
-        # 强制下发 reasoning_effort=high；判定 = reasoning_content 非空
-        image_url = ""
-        user_prompt = FLOPS_VISION_TEST_THINKING_USER_PROMPT
-        rubric = ""
-        cap_branch = "thinking_effort"
         judge_goal = ""
     elif test_kind == "thinking_disabled":
         # 强制下发该供应商的「关思考」信号；判定反转 = reasoning_content 为空且 subject_reply 非空
@@ -8414,17 +8714,31 @@ async def admin_vision_test_run(
     force_thinking_mode: Optional[str] = None
     if test_kind == "thinking_adaptive":
         force_thinking_mode = "adaptive"
-    elif test_kind == "thinking_effort":
-        force_thinking_mode = "effort"
     elif test_kind == "thinking_disabled":
         force_thinking_mode = "disabled"
 
+    # 给前端展示用的 thinking 参数预览（与实际下发到 litellm 的一致）。
+    if force_thinking_mode:
+        thinking_kw_preview = thinking_kwargs_force(model_logical, force_thinking_mode)
+    else:
+        thinking_kw_preview = thinking_kwargs_for_model(model_logical)
+
     # 主对话与能力测试共用同一份 proxy 分配规则（详见 common.proxy_config）。
     # thinking_adaptive 走双题模式（易题 + 难题）——两次 API call 并行发起，各自有独立 run_id。
+    # 此外，对于"显式支持 adaptive 参数"的模型，再附加一次 medium effort 难题调用作为参考——
+    # 不参与 pass/fail 判定，仅供详情对比（看模型在显式中等强度下思考多少字、耗时多少）。
     adaptive_easy_reply = ""
     adaptive_easy_thinking = ""
+    adaptive_easy_seconds = 0.0
     adaptive_hard_reply = ""
     adaptive_hard_thinking = ""
+    adaptive_hard_seconds = 0.0
+    medium_ref_reply = ""
+    medium_ref_thinking = ""
+    medium_ref_seconds = 0.0
+    medium_ref_run_id = ""
+    do_medium_ref = False
+    thinking_seconds = 0.0
     adaptive_easy_run_id = ""
     adaptive_hard_run_id = ""
     try:
@@ -8436,7 +8750,12 @@ async def admin_vision_test_run(
                     raise RuntimeError("组装双题上下文失败")
                 adaptive_easy_run_id = vt_run_id + "_easy"
                 adaptive_hard_run_id = vt_run_id + "_hard"
-                # 并行：两次独立调用同时发起，避免串行翻倍等待时间
+                # 显式 adaptive 模型才跑参考调用——其它模型的 adaptive 是 fallback 到 medium，
+                # 那就相当于和参考调用本身重复了。
+                do_medium_ref = "adaptive" in supported_strengths_for_model(model_logical)
+                if do_medium_ref:
+                    medium_ref_run_id = vt_run_id + "_medium_ref"
+                # 并行：所有调用同时发起，避免串行累加等待时间
                 easy_task = _admin_vision_test_subject_litellm_with_llm_logs(
                     vt_run_id=adaptive_easy_run_id,
                     vision_test_kind="thinking_adaptive_easy",
@@ -8449,6 +8768,7 @@ async def admin_vision_test_run(
                     simulate_full_agent_context=simulate_full,
                     save_llm_logs=save_llm_logs,
                     force_thinking_mode="adaptive",
+                    click_batch_id=click_batch_id,
                 )
                 hard_task = _admin_vision_test_subject_litellm_with_llm_logs(
                     vt_run_id=adaptive_hard_run_id,
@@ -8462,11 +8782,43 @@ async def admin_vision_test_run(
                     simulate_full_agent_context=simulate_full,
                     save_llm_logs=save_llm_logs,
                     force_thinking_mode="adaptive",
+                    click_batch_id=click_batch_id,
                 )
-                (adaptive_easy_reply, adaptive_easy_thinking), (
+                tasks = [easy_task, hard_task]
+                if do_medium_ref:
+                    tasks.append(
+                        _admin_vision_test_subject_litellm_with_llm_logs(
+                            vt_run_id=medium_ref_run_id,
+                            vision_test_kind="thinking_adaptive_medium_ref",
+                            admin_user_id=admin_uid,
+                            model_logical=model_logical,
+                            lm_model=lm_model,
+                            lm_kw=lm_kw,
+                            messages=hard_msgs,
+                            tools=tools_for_llm,
+                            simulate_full_agent_context=simulate_full,
+                            save_llm_logs=save_llm_logs,
+                            force_thinking_mode="effort_medium",
+                            click_batch_id=click_batch_id,
+                        )
+                    )
+                _results = await asyncio.gather(*tasks)
+                (
+                    adaptive_easy_reply,
+                    adaptive_easy_thinking,
+                    adaptive_easy_seconds,
+                ) = _results[0]
+                (
                     adaptive_hard_reply,
                     adaptive_hard_thinking,
-                ) = await asyncio.gather(easy_task, hard_task)
+                    adaptive_hard_seconds,
+                ) = _results[1]
+                if do_medium_ref and len(_results) >= 3:
+                    (
+                        medium_ref_reply,
+                        medium_ref_thinking,
+                        medium_ref_seconds,
+                    ) = _results[2]
                 # 仍拼一份 subject_reply / thinking 摘要（兼容旧字段），但前端会优先用 subcalls 结构展示
                 subject_reply = (
                     f"【易题 · {FLOPS_VISION_TEST_THINKING_EASY_USER_PROMPT}】\n{adaptive_easy_reply or '(空)'}\n\n"
@@ -8477,7 +8829,7 @@ async def admin_vision_test_run(
                     f"【难题 thinking】{adaptive_hard_thinking or '(无)'}"
                 )
             else:
-                subject_reply, thinking_trace = await _admin_vision_test_subject_litellm_with_llm_logs(
+                subject_reply, thinking_trace, thinking_seconds = await _admin_vision_test_subject_litellm_with_llm_logs(
                     vt_run_id=vt_run_id,
                     vision_test_kind=test_kind,
                     admin_user_id=admin_uid,
@@ -8489,8 +8841,96 @@ async def admin_vision_test_run(
                     simulate_full_agent_context=simulate_full,
                     save_llm_logs=save_llm_logs,
                     force_thinking_mode=force_thinking_mode,
+                    click_batch_id=click_batch_id,
                 )
     except Exception as exc:
+        # thinking_disabled 测试的特例：上游 4xx 显式声明 reasoning 强制开启（如 OpenRouter
+        # "Reasoning is mandatory for this endpoint and cannot be disabled."、DeepSeek/部分
+        # o-series 类似措辞）—— 这本身就是"关不掉思考"的有效结论，应持久化为
+        # supports_thinking_disabled = False，而不是当基础设施失败放掉。
+        _exc_lower = str(exc).lower()
+        _mandatory_thinking = any(p in _exc_lower for p in (
+            "reasoning is mandatory",
+            "reasoning cannot be disabled",
+            "thinking cannot be disabled",
+            "reasoning is required",
+            "thinking is required",
+            "cannot disable reasoning",
+            "cannot disable thinking",
+        ))
+        # 图像类测试上游 4xx 显式声明"该模型不支持图像输入"（如 OpenRouter
+        # "No endpoints found that support image input"）—— 这是 image_understanding /
+        # text_reading 的有效结论：模型不支持图像，应持久化为 supports=False。
+        _no_image_support = any(p in _exc_lower for p in (
+            "no endpoints found that support image input",
+            "image input not supported",
+            "image input is not supported",
+            "does not support image",
+            "model does not support images",
+            "image_url is not supported",
+        ))
+        if test_kind in ("image_understanding", "text_reading") and _no_image_support:
+            _flat = _persist_vision_capability(
+                model_logical, test_kind, False, vision_test_run_id=vt_run_id
+            )
+            return {
+                "ok": True,
+                "model_id": model_logical,
+                "litellm_model": lm_model,
+                "litellm_kwargs_preview": safe_kw,
+                "thinking_kwargs": thinking_kw_preview,
+                "via": "litellm.acompletion vision (stream=True)",
+                "simulate_full_agent_context": simulate_full,
+                "agent_context_meta": agent_meta,
+                "tools_in_request": len(tools_for_llm) if tools_for_llm else 0,
+                "vision_test_run_id": vt_run_id,
+                "vision_test_kind": test_kind,
+                "image_url": image_url,
+                "llm_logs_saved": save_llm_logs,
+                "subject_reply": "(空内容)",
+                "thinking": None,
+                "thinking_seconds": 0.0,
+                "pass": False,
+                "judge": {
+                    "pass": False,
+                    "reason": f"[{test_kind}] 上游声明不支持图像输入：{str(exc)[:240]}",
+                    "judge_litellm_model": "built-in (upstream-rejected image input)",
+                },
+                "upstream_no_image_support": True,
+                "error": str(exc),
+                **_vision_capability_ok_response(test_kind, _flat),
+            }
+        if test_kind == "thinking_disabled" and _mandatory_thinking:
+            _flat = _persist_vision_capability(
+                model_logical, "thinking_disabled", False, vision_test_run_id=vt_run_id
+            )
+            return {
+                "ok": True,
+                "model_id": model_logical,
+                "litellm_model": lm_model,
+                "litellm_kwargs_preview": safe_kw,
+                "thinking_kwargs": thinking_kw_preview,
+                "via": "litellm.acompletion vision (stream=True)",
+                "simulate_full_agent_context": simulate_full,
+                "agent_context_meta": agent_meta,
+                "tools_in_request": len(tools_for_llm) if tools_for_llm else 0,
+                "vision_test_run_id": vt_run_id,
+                "vision_test_kind": test_kind,
+                "image_url": image_url,
+                "llm_logs_saved": save_llm_logs,
+                "subject_reply": "(空内容)",
+                "thinking": None,
+                "thinking_seconds": 0.0,
+                "pass": False,
+                "judge": {
+                    "pass": False,
+                    "reason": f"[disabled] 上游显式拒绝关闭思考：{str(exc)[:240]}",
+                    "judge_litellm_model": "built-in (upstream-mandated reasoning)",
+                },
+                "upstream_thinking_mandatory": True,
+                "error": str(exc),
+                **_vision_capability_ok_response(test_kind, _flat),
+            }
         # 基础设施级失败（403 region-locked / 5xx / 网络错误 / litellm.UnsupportedParamsError 等）：
         # 不更新 Redis 中的能力画像——「能不能调通」与「具不具备能力」是两回事。
         return {
@@ -8519,9 +8959,13 @@ async def admin_vision_test_run(
         "model_id": model_logical,
         "litellm_model": lm_model,
         "litellm_kwargs_preview": safe_kw,
+        "thinking_kwargs": thinking_kw_preview,
+        "user_prompt": user_prompt,
+        "click_batch_id": click_batch_id,
         "image_url": image_url,
         "subject_reply": subject_reply if subject_reply else "(空内容)",
         "thinking": thinking_trace or None,
+        "thinking_seconds": round(thinking_seconds, 2),
         "simulate_full_agent_context": simulate_full,
         "agent_context_meta": agent_meta,
         "tools_in_request": _n_tools,
@@ -8539,6 +8983,7 @@ async def admin_vision_test_run(
                 "vision_test_run_id": adaptive_easy_run_id,
                 "reply": adaptive_easy_reply or "",
                 "thinking": adaptive_easy_thinking or "",
+                "thinking_seconds": round(adaptive_easy_seconds, 2),
             },
             {
                 "label": "难题",
@@ -8546,8 +8991,23 @@ async def admin_vision_test_run(
                 "vision_test_run_id": adaptive_hard_run_id,
                 "reply": adaptive_hard_reply or "",
                 "thinking": adaptive_hard_thinking or "",
+                "thinking_seconds": round(adaptive_hard_seconds, 2),
             },
         ]
+        if do_medium_ref:
+            # 中等强度参考：显式 adaptive 模型的额外一次 medium effort 难题调用。
+            # 仅供详情查看（思考字数 / 耗时与 adaptive 模式对比），不参与 pass 判定。
+            out["adaptive_subcalls"].append(
+                {
+                    "label": "中等强度参考（不参与判定）",
+                    "prompt": FLOPS_VISION_TEST_THINKING_HARD_USER_PROMPT,
+                    "vision_test_run_id": medium_ref_run_id,
+                    "reply": medium_ref_reply or "",
+                    "thinking": medium_ref_thinking or "",
+                    "thinking_seconds": round(medium_ref_seconds, 2),
+                    "reference_only": True,
+                }
+            )
 
     if skip_judge:
         out["pass"] = None
@@ -8579,68 +9039,99 @@ async def admin_vision_test_run(
         out.update(_vision_capability_skip_response(test_kind, "empty_response"))
         return out
 
-    # thinking_adaptive：双题比例判定——难题 reasoning 字符数 ≥ 500 且至少是易题的 3 倍 = 真自适应。
-    # 用比例而不是 strict「易题=0」是因为 OpenRouter 的 reasoning.enabled=true 在易题上也会有
-    # 极短推理（几十~一百字），但仍属于"模型按需自决"行为；只有易难近似才是 always-on。
+    # thinking_adaptive：双题判定 —— 同一组数据同时推断两个能力：
+    #   - thinking         = 难题 reasoning ≥ 300 字 AND 难题正文非空（光想没出答案 = 此能力不可用）
+    #   - thinking_adaptive = thinking AND（易题 < 300 字 OR 难题 ≥ 易题 × 5）
+    #     两支或：要么"你好"时懂得节制，要么基线略高但难题按比例展开——都算真自适应。
+    # 两项都持久化到 Redis；前端两个 tab 共用本次返回的 subcalls 数据，pass 各自显示。
     if test_kind == "thinking_adaptive":
         easy_len = len((adaptive_easy_thinking or "").strip())
         hard_len = len((adaptive_hard_thinking or "").strip())
-        _HARD_MIN_CHARS = 500
-        _RATIO = 3.0
-        ratio = (hard_len / easy_len) if easy_len > 0 else float("inf")
-        ok = hard_len >= _HARD_MIN_CHARS and (easy_len == 0 or ratio >= _RATIO)
-        if ok:
-            if easy_len == 0:
-                reason = f"[adaptive] 易题未想（0 字）· 难题想了（{hard_len} 字）→ 真自适应"
-            else:
-                reason = (
-                    f"[adaptive] 易题轻量推理（{easy_len} 字）· 难题大幅推理（{hard_len} 字）· "
-                    f"比例 {ratio:.1f}x → 真自适应"
-                )
-        elif hard_len < _HARD_MIN_CHARS and easy_len < _HARD_MIN_CHARS:
-            reason = (
-                f"[adaptive] 难题只想了 {hard_len} 字（< {_HARD_MIN_CHARS}）→ 没有触发实质思考，"
-                "未表现自适应"
+        hard_reply_len = len((adaptive_hard_reply or "").strip())
+        # 难题门槛与易题上限同为 300：实测发现 479 字已经能完整跑下来逻辑题，500 太严。
+        # 同值不形成模糊地带——易题用 "<" 严格小于、难题用 ">=" 大于等于，覆盖完整数轴。
+        _HARD_MIN_CHARS = 300
+        _EASY_MAX_CHARS = 300
+        # adaptive 第二支：基线略高但比例展开——易题 ≥ 300 也能算自适应，只要难题 / 易题 ≥ 该倍数。
+        # 实测见过 easy≈500 / hard≈5000 的模型，确实是真自适应，只是 reasoning 基线偏高。
+        _ADAPTIVE_RATIO = 5
+        # 难题既要想得够、又要出得了正文——只思考不给答案的模型对调用方等于不可用。
+        thinking_thought_ok = hard_len >= _HARD_MIN_CHARS
+        thinking_replied = hard_reply_len > 0
+        thinking_ok = thinking_thought_ok and thinking_replied
+        # adaptive_ok 在 thinking_ok 前提下，再满足两支之一：
+        #   1) 易题 < 300：对"你好"懂得节制
+        #   2) 易题 ≥ 300 但难题 ≥ 易题 × 5：基线略高，难题仍按比例展开，也算真自适应
+        easy_short_ok = easy_len < _EASY_MAX_CHARS
+        ratio_ok = easy_len > 0 and hard_len >= easy_len * _ADAPTIVE_RATIO
+        adaptive_ok = thinking_ok and (easy_short_ok or ratio_ok)
+        if thinking_ok:
+            thinking_reason = (
+                f"难题想了 {hard_len} 字（≥ {_HARD_MIN_CHARS}）且产出正文 {hard_reply_len} 字 → "
+                "支持 thinking"
             )
-        elif easy_len >= _HARD_MIN_CHARS:
-            reason = (
-                f"[adaptive] 易题想了 {easy_len} 字、难题 {hard_len} 字、比例仅 {ratio:.1f}x → "
-                "疑似 always-on，不是真自适应"
+        elif not thinking_thought_ok:
+            thinking_reason = (
+                f"难题只想了 {hard_len} 字（< {_HARD_MIN_CHARS}）→ 模型未真的进入思考，"
+                "本次视为不支持 thinking"
             )
         else:
-            reason = (
-                f"[adaptive] 易题 {easy_len} 字、难题 {hard_len} 字、比例 {ratio:.1f}x（< {_RATIO}）"
-                " → 难题相对易题没有明显增加思考量，不像自适应"
+            # 想够了但没出正文：对调用方不可用——视作此能力不支持。
+            thinking_reason = (
+                f"难题想了 {hard_len} 字但未产出正文 → 模型只思考不给答案，"
+                "调用方拿不到结果，本次视为不支持 thinking"
             )
-        out["pass"] = ok
+        if adaptive_ok:
+            if easy_short_ok:
+                adaptive_reason = (
+                    f"易题仅 {easy_len} 字（< {_EASY_MAX_CHARS}）· 难题 {hard_len} 字 → "
+                    "对简单问题懂得节制，是真自适应"
+                )
+            else:
+                adaptive_reason = (
+                    f"易题 {easy_len} 字 · 难题 {hard_len} 字（≥ 易题 × {_ADAPTIVE_RATIO}）→ "
+                    "基线偏高但难题按比例展开，仍算真自适应"
+                )
+        elif not thinking_ok:
+            adaptive_reason = thinking_reason + "，因此 adaptive 自然不成立"
+        else:
+            adaptive_reason = (
+                f"易题想了 {easy_len} 字（≥ {_EASY_MAX_CHARS}）· 难题 {hard_len} 字"
+                f"（< 易题 × {_ADAPTIVE_RATIO}）→ 对'你好'仍重思考且难题未按比例展开，"
+                "疑似 always-on，不是真自适应"
+            )
+        # 主响应的 pass 沿用 thinking_adaptive 的 cap 判定（adaptive_ok）
+        out["pass"] = adaptive_ok
+        out["pass_thinking"] = thinking_ok
         out["judge"] = {
-            "pass": ok,
-            "reason": reason,
-            "judge_litellm_model": "built-in (no judge, 2-prompt ratio)",
+            "pass": adaptive_ok,
+            "reason": adaptive_reason,
+            "judge_litellm_model": "built-in (no judge, 2-prompt criteria)",
         }
+        out["judge_thinking"] = {
+            "pass": thinking_ok,
+            "reason": thinking_reason,
+            "judge_litellm_model": "built-in (no judge, hard ≥ 300)",
+        }
+        # 同一份测试数据双持久化
+        _persist_vision_capability(
+            model_logical, "thinking", thinking_ok, vision_test_run_id=vt_run_id
+        )
         _flat = _persist_vision_capability(
-            model_logical, cap_branch, ok, vision_test_run_id=vt_run_id
+            model_logical, "thinking_adaptive", adaptive_ok, vision_test_run_id=vt_run_id
         )
         out.update(_vision_capability_ok_response(test_kind, _flat))
-        return out
-
-    # thinking_effort：纯检测 reasoning_content 是否非空（单题，用难题）
-    if test_kind == "thinking_effort":
-        has_thinking = bool((thinking_trace or "").strip())
-        out["pass"] = has_thinking
-        out["judge"] = {
-            "pass": has_thinking,
-            "reason": (
-                f"[effort=high] 检测到 {len(thinking_trace or '')} 字符的 reasoning_content"
-                if has_thinking
-                else "[effort=high] 未检测到 reasoning_content"
-            ),
-            "judge_litellm_model": "built-in (no judge)",
-        }
-        _flat = _persist_vision_capability(
-            model_logical, cap_branch, has_thinking, vision_test_run_id=vt_run_id
-        )
-        out.update(_vision_capability_ok_response(test_kind, _flat))
+        # 前端要把这一次结果同时回填到「思考」与「自适应思考」两 tab，
+        # 所以也把 thinking 的 supports / updated_at / last_run_id 一并扁平化暴露。
+        try:
+            _flat_th = {
+                "supports_thinking": thinking_ok,
+                "thinking_updated_at": _flat.get("thinking_adaptive_updated_at"),
+                "thinking_last_run_id": _flat.get("thinking_adaptive_last_run_id"),
+            }
+            out.update(_flat_th)
+        except Exception:
+            pass
         return out
 
     # thinking_disabled：判定反转—reasoning_content 为空 AND subject_reply 非空 = pass
@@ -8685,9 +9176,28 @@ async def admin_vision_test_run(
         out.update(_vision_capability_ok_response(test_kind, _flat))
         return out
 
+    # text_reading 走硬规则判定：基准 7 条记录固定，不再依赖 LLM 判官（实测 qwen-plus
+    # 会把"顺序可乱 / 时间未完全显示 / 区块为 12 月"等 rubric 前置条件理解错，判 pass=false
+    # 但 reason 自己又写"应为 true"，自相矛盾）。
+    if test_kind == "text_reading":
+        judge = _judge_text_reading_hardcoded(subject_reply or "")
+        out["judge"] = judge
+        out["pass"] = bool(judge.get("pass"))
+        _flat = _persist_vision_capability(
+            model_logical, cap_branch, out["pass"], vision_test_run_id=vt_run_id
+        )
+        out.update(_vision_capability_ok_response(test_kind, _flat))
+        return out
+
     try:
         judge = await _admin_run_vision_test_judge(
-            subject_reply or "", user_prompt, rubric, judge_goal=judge_goal
+            subject_reply or "",
+            user_prompt,
+            rubric,
+            judge_goal=judge_goal,
+            click_batch_id=click_batch_id,
+            judge_run_id=vt_run_id,
+            test_kind=test_kind,
         )
     except Exception as exc:
         out["pass"] = False
@@ -12825,6 +13335,15 @@ async def chat_stream(
         request_device_id = (request.get("device_id") or "").strip()
         active_device_id = request_device_id or (x_flops_device_id or "").strip()
         subscribe_only = bool(request.get("subscribe_only"))
+        # 新前端可显式选择思考强度（adaptive / low / medium / high / disabled / enabled / auto）。
+        # 不传 / 传空 / 传 "auto" 都视为 None，server 走 thinking_kwargs_smart 的 auto 分支
+        # —— 这保证老前端不更新也能正常工作。校验在 thinking_kwargs_smart 里做，无效值静默回退 auto。
+        _raw_strength = request.get("thinking_strength")
+        thinking_strength_request: Optional[str] = (
+            str(_raw_strength).strip() if _raw_strength is not None else ""
+        ) or None
+        if thinking_strength_request and thinking_strength_request.lower() == "auto":
+            thinking_strength_request = None
         run_id_from_client = str(request.get("run_id") or "").strip()
         replay_from = request.get("replay_from")
         try:
@@ -13696,11 +14215,23 @@ async def chat_stream(
                         _lm_model, _lm_kw = _get_litellm_model_and_kwargs(model_for_user)
                         _stream_kw = dict(_lm_kw)
                         _stream_kw.update(stream_extra_kwargs_for_usage(model_for_user))
-                        _thinking_kw = thinking_kwargs_for_model(model_for_user)
+                        # 实测能力（Redis 里没记录就是各分项 supports=False, last_run_id=None
+                        # —— smart 函数把 last_run_id=None 视作"未测过"，回落 profile 默认）。
+                        _measured_caps = _get_model_vision_capabilities(model_for_user)
+                        _thinking_kw = thinking_kwargs_smart(
+                            model_for_user,
+                            user_strength=thinking_strength_request,
+                            measured=_measured_caps,
+                        )
+                        # 日志友好：用尽量人话的标签描述本次下发的思考意图
+                        _thk_label = (
+                            thinking_strength_request
+                            or (default_thinking_strength_for_model(model_for_user, measured=_measured_caps) or "off")
+                        )
                         logger.info(
                             f"[{request_id}] {get_time_offset(request_start_time)} "
                             f"请求 LLM acompletion stream=True（tools={'omit' if _omit_tools_for_vision else len(available_tools)}，"
-                            f"thinking={_thinking_kw.get('reasoning_effort') or 'off'}）"
+                            f"thinking={_thk_label}）"
                         )
                         _completion_kw: Dict[str, Any] = {
                             "model": _lm_model,
