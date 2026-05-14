@@ -4698,6 +4698,43 @@ def _format_flops_attachment_is_meta_content(items: List[Dict[str, Any]]) -> str
     return "\n".join(lines)
 
 
+# ────────────────────────── conversation.attachments：对话级统一文件清单 ──────────────────────────
+# 与 flops_attachment（活在 user 消息 multimodal 里）不同，这里是会话**根 meta** 的一个 list，
+# 把双向产生的文件（用户上传 / agent 通过 local_file_to_attachment_url 上传）汇总到一处，
+# 供"对话详情"弹窗等场景一次性渲染。按 url 去重，append-only，不维护删除。
+def _append_conversation_attachment(
+    conversation: Dict[str, Any],
+    *,
+    url: str,
+    filename: str,
+    source: str,
+    mime_type: Optional[str] = None,
+    size_bytes: Optional[int] = None,
+    created_at: Optional[str] = None,
+) -> None:
+    u = (url or "").strip()
+    if not u:
+        return
+    items = conversation.get("attachments")
+    if not isinstance(items, list):
+        items = []
+    for it in items:
+        if isinstance(it, dict) and str(it.get("url") or "") == u:
+            return  # dedup by url
+    row: Dict[str, Any] = {
+        "url": u,
+        "filename": (filename or "attachment").strip() or "attachment",
+        "source": source if source in ("user", "agent") else "user",
+        "created_at": created_at or datetime.now().isoformat(),
+    }
+    if isinstance(mime_type, str) and mime_type.strip():
+        row["mime_type"] = mime_type.strip()
+    if isinstance(size_bytes, int) and size_bytes >= 0:
+        row["size_bytes"] = size_bytes
+    items.append(row)
+    conversation["attachments"] = items
+
+
 # ────────────────────────── flops_refs：统一的"资源引用" sidecar ──────────────────────────
 # 与 flops_attachment（伪 multimodal part）不同，flops_refs 走请求体顶层独立字段，
 # 模型不会通过 multimodal content[] 看到它；后端解析后写入 user metadata，并在其后
@@ -13658,6 +13695,15 @@ async def chat_stream(
             }
             if flops_attachment_meta:
                 _umeta["flops_attachments"] = flops_attachment_meta
+                for _att in flops_attachment_meta:
+                    _append_conversation_attachment(
+                        conversation,
+                        url=str(_att.get("url") or ""),
+                        filename=str(_att.get("filename") or ""),
+                        mime_type=_att.get("mime_type") if isinstance(_att.get("mime_type"), str) else None,
+                        source="user",
+                        created_at=current_timestamp,
+                    )
             if flops_refs_meta:
                 _umeta["flops_refs"] = flops_refs_meta
             user_message = {
@@ -15208,6 +15254,22 @@ async def chat_stream(
                             }
                             messages.append(_tool_msg)
                             llm_messages.append(_tool_msg)
+                            if (
+                                tool_name == "local_file_to_attachment_url"
+                                and isinstance(result, dict)
+                                and (result.get("ok") is True or result.get("success") is True)
+                            ):
+                                _att_url = str(result.get("url") or "").strip()
+                                if _att_url:
+                                    _sz = result.get("size_bytes")
+                                    _append_conversation_attachment(
+                                        conversation,
+                                        url=_att_url,
+                                        filename=str(result.get("filename") or "attachment"),
+                                        mime_type=result.get("mime_type") if isinstance(result.get("mime_type"), str) else None,
+                                        size_bytes=int(_sz) if isinstance(_sz, int) else None,
+                                        source="agent",
+                                    )
                             _cowriter_layout_evt = apply_cowriter_layout_after_flowdoc_tool(
                                 conversation,
                                 conversation_id,
