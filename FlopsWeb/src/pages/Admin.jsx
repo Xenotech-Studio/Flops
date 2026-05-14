@@ -10,8 +10,6 @@ import {
   Image,
   ScanText,
   Brain,
-  BrainCog,
-  Zap,
   Type,
   ChevronDown,
 } from 'lucide-react';
@@ -115,23 +113,143 @@ function useHorizontalWheelScroll() {
   return ref;
 }
 
-/** 能力图标：深色=后端记录具备；浅色=未具备或未测（同列内左读图、右图中认读） */
-function VisionCapabilityIcon({ supported, tested, Icon, label }) {
-  // 三态：具备 / 已测且确认不具备 / 未测
-  const state = supported ? 'on' : tested ? 'struck' : 'off';
-  const stateLabel = state === 'on' ? '已具备' : state === 'struck' ? '已测、不具备' : '未测';
+/** BrainCog 的脑形轮廓抽出来 + 把中间齿轮去掉 = "空心大脑"，本身作为"不思考"图标。
+ *  paths 取自 lucide-react v0.562 brain-cog.js 的 6 条 brain outline，删了 8 条齿 + 中心 circle。 */
+const BRAIN_HOLLOW_OUTLINE_PATHS = [
+  'M17.598 6.5A3 3 0 1 0 12 5a3 3 0 0 0-5.63-1.446 3 3 0 0 0-.368 1.571 4 4 0 0 0-2.525 5.771',
+  'M17.998 5.125a4 4 0 0 1 2.525 5.771',
+  'M19.505 10.294a4 4 0 0 1-1.5 7.706',
+  'M4.032 17.483A4 4 0 0 0 11.464 20c.18-.311.892-.311 1.072 0a4 4 0 0 0 7.432-2.516',
+  'M4.5 10.291A4 4 0 0 0 6 18',
+  'M6.002 5.125a3 3 0 0 0 .4 1.375',
+];
+
+function BrainHollow({ size = 24, strokeWidth = 2, className, ...rest }) {
+  return (
+    <svg
+      xmlns="http://www.w3.org/2000/svg"
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={strokeWidth}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={className}
+      {...rest}
+    >
+      {BRAIN_HOLLOW_OUTLINE_PATHS.map((d, i) => (
+        <path key={i} d={d} />
+      ))}
+    </svg>
+  );
+}
+
+/** 空心大脑里塞一个闪电 = "自适应思考"：脑子在但只在需要时点火。
+ *  闪电直接用 lucide Zap 的官方 path，按 0.45 缩放居中到脑内 (12, 12)，filled，不描边——
+ *  小尺寸下 outlined 闪电细节糊在一起认不出，solid 形状识别度高很多。 */
+const ZAP_PATH =
+  'M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z';
+
+function BrainSpark({ size = 24, strokeWidth = 2, className, ...rest }) {
+  return (
+    <svg
+      xmlns="http://www.w3.org/2000/svg"
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={strokeWidth}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={className}
+      {...rest}
+    >
+      {BRAIN_HOLLOW_OUTLINE_PATHS.map((d, i) => (
+        <path key={i} d={d} />
+      ))}
+      <g className="brain-spark-bolt" transform="translate(5.4 5.4) scale(0.55)">
+        <path d={ZAP_PATH} fill="currentColor" stroke="none" />
+      </g>
+    </svg>
+  );
+}
+
+/** 能力图标：深色=后端记录具备；浅色=未具备或未测；hover 可附加额外信息（如此模型支持的思考强度档）。
+ *
+ * 四态：
+ *  - on：实测合格 + 该参数模型原生支持，深近黑色
+ *  - inferred：实测合格但模型不原生接受该参数（如 OpenAI o-系列 adaptive 兜底为 medium 时仍表现自适应）
+ *    —— 视觉上介于 on 与 struck 之间的中灰，无斜线
+ *  - struck：实测确认不具备，浅灰 + 斜线划掉
+ *  - off：未测，极浅灰
+ *
+ * 传 `nativelySupported={false}` 触发 inferred；不传或传 true 时按旧三态行为。
+ */
+function VisionCapabilityIcon({ supported, tested, nativelySupported, Icon, label, extraTooltip, onContextMenu }) {
+  let state;
+  if (supported) state = nativelySupported === false ? 'inferred' : 'on';
+  else if (tested) state = 'struck';
+  else state = 'off';
+  const stateLabel =
+    state === 'on' ? '已具备'
+    : state === 'inferred' ? '实测合格（非原生支持）'
+    : state === 'struck' ? '已测、不具备'
+    : '未测';
+  const tipParts = [`${label} · ${stateLabel}`];
+  if (extraTooltip) tipParts.push(extraTooltip);
+  if (onContextMenu) tipParts.push('（右键可单独测试此项）');
   return (
     <span
       className={`admin-vision-cap-icon-wrap admin-vision-cap-icon-wrap--${state}`}
-      data-tooltip={`${label} · ${stateLabel}`}
+      data-tooltip={tipParts.join('\n')}
       aria-label={`${label}：${stateLabel}`}
+      onContextMenu={onContextMenu}
     >
       <Icon
         className="admin-vision-cap-icon"
-        strokeWidth={state === 'on' ? 2.25 : 1.65}
+        strokeWidth={state === 'on' ? 2.25 : state === 'inferred' ? 2.0 : 1.65}
         aria-hidden
       />
     </span>
+  );
+}
+
+/** 单分项右键浮层菜单。同时只渲染一个；点击空白 / Esc / 触发后自关闭。 */
+function VisionCapContextMenu({ state, onClose, onConfirm }) {
+  useEffect(() => {
+    if (!state?.open) return undefined;
+    const onDocMouseDown = (e) => {
+      if (e.target && e.target.closest && e.target.closest('.admin-vision-cap-context-menu')) return;
+      onClose();
+    };
+    const onKey = (e) => {
+      if (e.key === 'Escape') onClose();
+    };
+    document.addEventListener('mousedown', onDocMouseDown);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDocMouseDown);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [state?.open, onClose]);
+  if (!state?.open) return null;
+  const style = { left: `${state.x}px`, top: `${state.y}px` };
+  return (
+    <div className="admin-vision-cap-context-menu" style={style} role="menu">
+      <button
+        type="button"
+        className="admin-vision-cap-context-menu-item"
+        onClick={() => {
+          onConfirm();
+          onClose();
+        }}
+      >
+        单独测试：{state.label}
+      </button>
+    </div>
   );
 }
 
@@ -144,8 +262,8 @@ function visionTestOutcomeIsSkipped(st) {
     'model_basic_text',
     'model_image_understanding',
     'model_text_reading',
+    'model_thinking',
     'model_thinking_adaptive',
-    'model_thinking_effort',
     'model_thinking_disabled',
   ]) {
     const sub = d[k];
@@ -182,6 +300,25 @@ function VisionTestOutcomeSummaryColored({ st }) {
     <span className={cls} title={detail || undefined}>
       {visionTestOutcomeSummaryLine(st)}
     </span>
+  );
+}
+
+/** "思考：X · 自适应：Y" 两段；每段独立配色，但两段同属于一个 tab。 */
+function VisionThinkingBothSummary({ st }) {
+  const { thk, thkA } = visionTestThinkingBothSummaryLines(st);
+  const toneOf = (text) => {
+    if (text === '合格') return 'admin-vision-test-sum-pass';
+    if (text === '未通过' || text === '评委异常') return 'admin-vision-test-sum-fail';
+    return 'admin-vision-test-sum-muted';
+  };
+  return (
+    <>
+      <span className="admin-vision-test-sum-label">思考：</span>
+      <span className={toneOf(thk)}>{thk}</span>
+      <span className="admin-vision-test-sum-sep"> · </span>
+      <span className="admin-vision-test-sum-label">自适应：</span>
+      <span className={toneOf(thkA)}>{thkA}</span>
+    </>
   );
 }
 
@@ -245,55 +382,39 @@ function VisionTestOutcomeExpanded({ st }) {
     replyRaw == null || replyRaw === '' ? '' : String(replyRaw).trim() || String(replyRaw);
   const thinkingText = visionTestFormatThinking(d.thinking);
   const subcalls = Array.isArray(d.adaptive_subcalls) ? d.adaptive_subcalls : null;
+  const thinkingKwargsText = formatThinkingKwargsPreview(d.thinking_kwargs);
+  // 测试项名和「合格 / 不合格」由 tab 按钮的文本 + 颜色已经表达，这里不再重复。
+  // 评委 reason（未通过时为什么没过）依然有用，单独一行。
+  const judgeReason = d.judge?.reason && d.pass !== true ? String(d.judge.reason) : '';
   return (
     <div className="admin-vision-test-result-block">
-      <div className="admin-vision-test-pass-row">
-        {d.simulate_full_agent_context ? (
-          <span className="admin-vision-test-badge" title="本次请求含主对话式 system + tools">
-            主对话模拟
-          </span>
-        ) : null}
-        {d.pass === true ? (
-          <span className="admin-vision-test-pass admin-vision-test-pass--emph">合格</span>
-        ) : d.pass === false ? (
-          <span className="admin-vision-test-fail admin-vision-test-fail--emph">不合格</span>
-        ) : (
-          <span className="admin-vision-test-muted">未评分</span>
-        )}
-        {d.judge?.reason && d.pass !== true ? (
-          <span className="admin-vision-test-reason" title={d.judge.reason}>
-            {d.judge.reason}
-          </span>
-        ) : null}
-        {d.judge_error ? (
-          <span className="admin-vision-test-fail admin-vision-test-fail--emph" title={d.judge_error}>
-            评委异常：{d.judge_error}
-          </span>
-        ) : null}
-      </div>
-      {!subcalls && d.vision_test_run_id ? (
+      {judgeReason ? (
+        <div className="admin-vision-test-reason admin-vision-test-reason-row">{judgeReason}</div>
+      ) : null}
+      {d.judge_error ? (
+        <div className="admin-vision-test-fail admin-vision-test-fail--emph" title={d.judge_error}>
+          评委异常：{d.judge_error}
+        </div>
+      ) : null}
+      {d.simulate_full_agent_context ? (
+        <div className="admin-vision-test-badge" title="本次请求含主对话式 system + tools">
+          主对话模拟（tools={String(d.tools_in_request ?? '—')}）
+        </div>
+      ) : null}
+      {thinkingKwargsText ? (
         <div
-          className="admin-vision-test-log-id"
-          title={
-            d.llm_logs_saved === false ? '本次未写入 llm_logs' : 'llm_logs 目录下文件名含此 id'
-          }
+          className="admin-vision-test-oneline"
+          title={`思考参数：${thinkingKwargsText}`}
         >
-          run_id：{d.vision_test_run_id}
-          {d.llm_logs_saved === false ? (
-            <span className="admin-vision-test-muted">（未落盘）</span>
-          ) : null}
+          思考参数：{thinkingKwargsText}
         </div>
       ) : null}
-      {d.litellm_model ? (
-        <div className="admin-vision-test-agent-meta" title="本次请求使用的 litellm 模型名">
-          模型：<code className="admin-vision-test-meta-code">{d.litellm_model}</code>
-          {d.via ? <span className="admin-vision-test-muted"> · {d.via}</span> : null}
-        </div>
-      ) : null}
-      {d.simulate_full_agent_context && d.agent_context_meta ? (
-        <div className="admin-vision-test-agent-meta">
-          tools={String(d.tools_in_request ?? '—')} · 已打开包 {d.agent_context_meta.opened_tool_packages_count ?? '—'} ·
-          在线执行端 {d.agent_context_meta.online_executors_count ?? '—'}
+      {!subcalls && d.user_prompt ? (
+        <div
+          className="admin-vision-test-oneline"
+          title={`提问：${d.user_prompt}`}
+        >
+          提问：{d.user_prompt}
         </div>
       ) : null}
       {subcalls ? (
@@ -302,7 +423,6 @@ function VisionTestOutcomeExpanded({ st }) {
             <VisionTestAdaptiveSubcall
               key={sc.vision_test_run_id || i}
               subcall={sc}
-              llmLogsSaved={d.llm_logs_saved}
             />
           ))}
         </div>
@@ -318,7 +438,9 @@ function VisionTestOutcomeExpanded({ st }) {
           )}
           {thinkingText ? (
             <details className="admin-vision-test-details admin-vision-test-thinking-details">
-              <summary>思考过程 / reasoning（若有）</summary>
+              <summary>
+                思考过程 / reasoning（{thinkingText.length} 字{formatThinkingSecondsSuffix(d.thinking_seconds)}）
+              </summary>
               <pre className="admin-vision-test-reply-pre admin-vision-test-reply-pre--thinking">{thinkingText}</pre>
             </details>
           ) : null}
@@ -328,8 +450,28 @@ function VisionTestOutcomeExpanded({ st }) {
   );
 }
 
+/** "· 12.34 秒"；秒数缺失或 ≤ 0 时返回空串，summary 只保留字数。 */
+function formatThinkingSecondsSuffix(seconds) {
+  const n = Number(seconds);
+  if (!Number.isFinite(n) || n <= 0) return '';
+  // < 10 秒保留两位小数，否则一位（避免长尾数字挤占）
+  const formatted = n < 10 ? n.toFixed(2) : n.toFixed(1);
+  return ` · ${formatted} 秒`;
+}
+
+/** 把 thinking_kwargs（如 {extra_body:{reasoning:{enabled:true}}}）压成一行 JSON 显示。 */
+function formatThinkingKwargsPreview(kw) {
+  if (!kw || typeof kw !== 'object') return '';
+  try {
+    const s = JSON.stringify(kw);
+    return s === '{}' ? '（空 — 此模型不下发思考参数）' : s;
+  } catch {
+    return String(kw);
+  }
+}
+
 /** 自适应思考的子调用卡片：易题 / 难题 各一张，独立 run_id + reply + thinking */
-function VisionTestAdaptiveSubcall({ subcall, llmLogsSaved }) {
+function VisionTestAdaptiveSubcall({ subcall }) {
   const reply = String(subcall.reply || '').trim();
   const thinking = visionTestFormatThinking(subcall.thinking);
   const thinkingLen = (subcall.thinking || '').length;
@@ -341,17 +483,6 @@ function VisionTestAdaptiveSubcall({ subcall, llmLogsSaved }) {
           {subcall.prompt}
         </span>
       </div>
-      {subcall.vision_test_run_id ? (
-        <div
-          className="admin-vision-test-log-id"
-          title={llmLogsSaved === false ? '本次未写入 llm_logs' : 'llm_logs 目录下文件名含此 id'}
-        >
-          run_id：{subcall.vision_test_run_id}
-          {llmLogsSaved === false ? (
-            <span className="admin-vision-test-muted">（未落盘）</span>
-          ) : null}
-        </div>
-      ) : null}
       {reply ? (
         <div className="admin-vision-test-reply-section">
           <div className="admin-vision-test-reply-section-title">被测模型回复</div>
@@ -362,7 +493,9 @@ function VisionTestAdaptiveSubcall({ subcall, llmLogsSaved }) {
       )}
       {thinking ? (
         <details className="admin-vision-test-details admin-vision-test-thinking-details">
-          <summary>思考过程 / reasoning（{thinkingLen} 字）</summary>
+          <summary>
+            思考过程 / reasoning（{thinkingLen} 字{formatThinkingSecondsSuffix(subcall.thinking_seconds)}）
+          </summary>
           <pre className="admin-vision-test-reply-pre admin-vision-test-reply-pre--thinking">{thinking}</pre>
         </details>
       ) : (
@@ -379,9 +512,9 @@ function visionTestModelLastTestedTitle(row) {
     ['基本', row.basic_text_updated_at],
     ['读图', row.image_understanding_updated_at],
     ['字读', row.text_reading_updated_at],
+    ['思考', row.thinking_updated_at],
     ['自适应思考', row.thinking_adaptive_updated_at],
-    ['指定强度思考', row.thinking_effort_updated_at],
-    ['强制不思考', row.thinking_disabled_updated_at],
+    ['不思考', row.thinking_disabled_updated_at],
   ];
   const fmt = (iso) => {
     if (!iso) return '未测';
@@ -406,28 +539,130 @@ function visionTestModelCombinedTitle(st) {
   const basic = visionTestOutcomeSummaryLine(st.basic ?? null);
   const img = visionTestOutcomeSummaryLine(st.image ?? null);
   const txt = visionTestOutcomeSummaryLine(st.text ?? null);
-  const thkA = visionTestOutcomeSummaryLine(st.thinkingAdaptive ?? null);
-  const thkE = visionTestOutcomeSummaryLine(st.thinkingEffort ?? null);
+  const { thk, thkA } = visionTestThinkingBothSummaryLines(st.thinkingBoth ?? null);
   const thkD = visionTestOutcomeSummaryLine(st.thinkingDisabled ?? null);
-  return `基本：${basic}\n读图：${img}\n字读：${txt}\n自适应思考：${thkA}\n指定强度思考：${thkE}\n强制不思考：${thkD}\n\n展开查看各分项完整回复、评委说明与 run_id 等`;
+  return `基本：${basic}\n读图：${img}\n字读：${txt}\n思考：${thk}\n自适应：${thkA}\n不思考：${thkD}\n\n展开查看各分项完整回复、评委说明与 run_id 等`;
+}
+
+/** 从合并状态里抽出两条独立的摘要文本（思考 / 自适应），与单分项 summary 风格一致。 */
+function visionTestThinkingBothSummaryLines(st) {
+  if (!st) return { thk: '—', thkA: '—' };
+  if (st.status === 'loading') return { thk: '运行中…', thkA: '运行中…' };
+  if (st.status === 'error') return { thk: '调用失败', thkA: '调用失败' };
+  if (visionTestOutcomeIsSkipped(st)) return { thk: '调用失败', thkA: '调用失败' };
+  if (st.data?.ok === false) return { thk: '调用失败', thkA: '调用失败' };
+  const d = st.data || {};
+  const toLine = (passVal, judgeErr) => {
+    if (passVal === true) return '合格';
+    if (passVal === false) return '未通过';
+    if (judgeErr) return '评委异常';
+    return '未评分';
+  };
+  return {
+    thk: toLine(d.pass_thinking, d.judge_thinking?.judge_error),
+    thkA: toLine(d.pass, d.judge_error),
+  };
 }
 
 const VISION_TEST_BRANCH_DEFS = [
   { key: 'basic', label: '基本' },
   { key: 'image', label: '读图' },
   { key: 'text', label: '字读' },
-  { key: 'thinkingAdaptive', label: '自适应思考' },
-  { key: 'thinkingEffort', label: '指定强度思考' },
-  { key: 'thinkingDisabled', label: '强制不思考' },
+  // 思考 + 自适应思考共用一次 thinking_adaptive 调用，前端合并到同一个 tab（dual pane）展示两条判定。
+  { key: 'thinkingBoth', label: '思考 / 自适应' },
+  { key: 'thinkingDisabled', label: '不思考' },
 ];
+
+const LABEL_BY_KIND = {
+  basic_text: '基本',
+  image_understanding: '读图',
+  text_reading: '字读',
+  thinking_adaptive: '思考 / 自适应',
+  thinking_disabled: '不思考',
+};
+
+/** test_kind → 写入 visionRowState 的 branch key（单分项重测时定向更新用）。 */
+const BRANCH_BY_KIND = {
+  basic_text: 'basic',
+  image_understanding: 'image',
+  text_reading: 'text',
+  thinking_adaptive: 'thinkingBoth',
+  thinking_disabled: 'thinkingDisabled',
+};
+
+/** visionRowState 持久化：写到 localStorage，刷新页面后还能看到上次的测试详情。
+ *  key 带 v1 版本号；字段不兼容时直接 bump 版本号丢弃旧数据即可。 */
+const VISION_ROW_STATE_LS_KEY = 'flops_admin_vision_row_state_v1';
+const VISION_ROW_BRANCH_KEYS = ['basic', 'image', 'text', 'thinkingBoth', 'thinkingDisabled'];
+
+function loadVisionRowStateFromStorage() {
+  if (typeof window === 'undefined' || !window.localStorage) return {};
+  try {
+    const raw = window.localStorage.getItem(VISION_ROW_STATE_LS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return {};
+    // 丢掉瞬态的 loading（刷新后不应该卡在"运行中"），error 保留供用户回看。
+    const out = {};
+    for (const [mid, row] of Object.entries(parsed)) {
+      if (!row || typeof row !== 'object' || row.status === 'loading') continue;
+      const cleaned = { ...row };
+      for (const k of VISION_ROW_BRANCH_KEYS) {
+        if (cleaned[k] && cleaned[k].status === 'loading') delete cleaned[k];
+      }
+      out[mid] = cleaned;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function persistVisionRowStateToStorage(state) {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    const sanitized = {};
+    for (const [mid, row] of Object.entries(state || {})) {
+      if (!row || typeof row !== 'object' || row.status === 'loading') continue;
+      const cleaned = { ...row };
+      for (const k of VISION_ROW_BRANCH_KEYS) {
+        if (cleaned[k] && cleaned[k].status === 'loading') delete cleaned[k];
+      }
+      sanitized[mid] = cleaned;
+    }
+    window.localStorage.setItem(VISION_ROW_STATE_LS_KEY, JSON.stringify(sanitized));
+  } catch (err) {
+    // 配额超限 / 序列化异常：不影响测试本身，记一行就好
+    // eslint-disable-next-line no-console
+    console.warn('persist visionRowState failed', err);
+  }
+}
+
+/** thinkingBoth 分支专用 tone：两个能力中"任一 fail = fail；两个 pass = pass；其余 muted"。 */
+function visionTestThinkingBothTone(st) {
+  if (!st) return 'muted';
+  if (st.status === 'loading') return 'loading';
+  if (st.status === 'error') return 'muted';
+  if (visionTestOutcomeIsSkipped(st)) return 'muted';
+  if (st.data?.ok === false) return 'fail';
+  const d = st.data || {};
+  const t = d.pass_thinking;
+  const a = d.pass;
+  if (t === false || a === false) return 'fail';
+  if (t === true && a === true) return 'pass';
+  return 'muted';
+}
 
 /** 展开后的分项详情：Tab 切换查看每个测试 */
 function VisionTestModelBranchTabs({ st }) {
-  const branches = VISION_TEST_BRANCH_DEFS.map((def) => ({
-    ...def,
-    sub: st?.[def.key] ?? null,
-    tone: visionTestOutcomeSummaryTone(st?.[def.key] ?? null),
-  }));
+  const branches = VISION_TEST_BRANCH_DEFS.map((def) => {
+    const sub = st?.[def.key] ?? null;
+    const tone =
+      def.key === 'thinkingBoth'
+        ? visionTestThinkingBothTone(sub)
+        : visionTestOutcomeSummaryTone(sub);
+    return { ...def, sub, tone };
+  });
   const firstFail = branches.find((b) => b.tone === 'fail');
   const defaultKey = firstFail?.key ?? branches[0].key;
   const [activeKey, setActiveKey] = useState(defaultKey);
@@ -461,13 +696,108 @@ function VisionTestModelBranchTabs({ st }) {
         })}
       </div>
       <div className="admin-vision-test-branch-tabpane" role="tabpanel">
-        <div
-          className={`admin-vision-test-model-branch-h admin-vision-test-model-branch-h--${active.tone}`}
-        >
-          {active.label}
-        </div>
-        <VisionTestOutcomeExpanded st={active.sub} />
+        {active.key === 'thinkingBoth' ? (
+          <VisionTestThinkingBothExpanded st={active.sub} />
+        ) : (
+          <VisionTestOutcomeExpanded st={active.sub} />
+        )}
       </div>
+    </div>
+  );
+}
+
+/** 思考 / 自适应思考的合并展开：上方一条"思考"判定 + 一条"自适应"判定，下方是共享的双题 subcalls。 */
+function VisionTestThinkingBothExpanded({ st }) {
+  if (!st || st.status === 'loading') {
+    return (
+      <div className="admin-vision-test-muted admin-vision-test-result-one-line">运行中…</div>
+    );
+  }
+  if (st.status === 'error') {
+    return (
+      <span className="admin-vision-test-fail admin-vision-test-fail--emph" title={st.message}>
+        错误：{st.message}
+      </span>
+    );
+  }
+  if (st.data?.ok === false) {
+    return (
+      <span className="admin-vision-test-fail admin-vision-test-fail--emph" title={st.data?.error}>
+        失败：{st.data?.error || '未知'}
+      </span>
+    );
+  }
+  const d = st.data || {};
+  const subcalls = Array.isArray(d.adaptive_subcalls) ? d.adaptive_subcalls : null;
+  const thinkingKwargsText = formatThinkingKwargsPreview(d.thinking_kwargs);
+  return (
+    <div className="admin-vision-test-result-block">
+      <VisionThinkingDualVerdict
+        label="思考"
+        pass={d.pass_thinking}
+        reason={d.judge_thinking?.reason}
+        judgeError={d.judge_thinking?.judge_error}
+      />
+      <VisionThinkingDualVerdict
+        label="自适应"
+        pass={d.pass}
+        reason={d.judge?.reason}
+        judgeError={d.judge_error || d.judge?.judge_error}
+      />
+      {d.simulate_full_agent_context ? (
+        <div className="admin-vision-test-badge" title="本次请求含主对话式 system + tools">
+          主对话模拟（tools={String(d.tools_in_request ?? '—')}）
+        </div>
+      ) : null}
+      {thinkingKwargsText ? (
+        <div
+          className="admin-vision-test-oneline"
+          title={`思考参数：${thinkingKwargsText}`}
+        >
+          思考参数：{thinkingKwargsText}
+        </div>
+      ) : null}
+      {subcalls ? (
+        <div className="admin-vision-test-subcalls">
+          {subcalls.map((sc, i) => (
+            <VisionTestAdaptiveSubcall
+              key={sc.vision_test_run_id || i}
+              subcall={sc}
+            />
+          ))}
+        </div>
+      ) : (
+        <div className="admin-vision-test-muted admin-vision-test-reply-missing">
+          （此次测试未返回 subcalls 数据，可能是单分项调用前的旧结果）
+        </div>
+      )}
+    </div>
+  );
+}
+
+function VisionThinkingDualVerdict({ label, pass, reason, judgeError }) {
+  let tone = 'admin-vision-test-sum-muted';
+  let text = '未评分';
+  if (pass === true) {
+    tone = 'admin-vision-test-sum-pass';
+    text = '合格';
+  } else if (pass === false) {
+    tone = 'admin-vision-test-sum-fail';
+    text = '未通过';
+  } else if (judgeError) {
+    tone = 'admin-vision-test-sum-fail';
+    text = '评委异常';
+  }
+  return (
+    <div className="admin-vision-test-dual-verdict">
+      <span className="admin-vision-test-sum-label">{label}：</span>
+      <span className={tone}>{text}</span>
+      {reason ? (
+        <span className="admin-vision-test-reason" title={reason}>
+          {' '}
+          · {reason}
+        </span>
+      ) : null}
     </div>
   );
 }
@@ -482,7 +812,7 @@ function AdminVisionTestModelOutcome({ st }) {
     return (
       <span
         className="admin-vision-test-muted admin-vision-test-result-one-line"
-        title="基本 / 读图 / 字读 / 自适应思考 / 指定强度思考 / 强制不思考 并行测试中…"
+        title="基本 / 读图 / 字读 / 思考 / 自适应思考 / 不思考 并行测试中…"
       >
         并行测试中…
       </span>
@@ -516,13 +846,9 @@ function AdminVisionTestModelOutcome({ st }) {
             <span className="admin-vision-test-sum-label">字读：</span>
             <VisionTestOutcomeSummaryColored st={st.text} />
             <span className="admin-vision-test-sum-sep"> · </span>
-            <span className="admin-vision-test-sum-label">自适应思考：</span>
-            <VisionTestOutcomeSummaryColored st={st.thinkingAdaptive} />
+            <VisionThinkingBothSummary st={st.thinkingBoth} />
             <span className="admin-vision-test-sum-sep"> · </span>
-            <span className="admin-vision-test-sum-label">指定强度思考：</span>
-            <VisionTestOutcomeSummaryColored st={st.thinkingEffort} />
-            <span className="admin-vision-test-sum-sep"> · </span>
-            <span className="admin-vision-test-sum-label">强制不思考：</span>
+            <span className="admin-vision-test-sum-label">不思考：</span>
             <VisionTestOutcomeSummaryColored st={st.thinkingDisabled} />
           </span>
           <span className="admin-vision-test-result-summary-hint">展开</span>
@@ -540,8 +866,8 @@ function mergeVisionCatalogCapabilityRow(row, data) {
   if (!row || !data) return row;
   const mi = data.model_image_understanding;
   const mt = data.model_text_reading;
+  // 同一次 thinking_adaptive 测试会同时持久化 thinking 与 thinking_adaptive 两个能力
   const mta = data.model_thinking_adaptive;
-  const mte = data.model_thinking_effort;
   const mtd = data.model_thinking_disabled;
   const mb = data.model_basic_text;
   if (
@@ -549,7 +875,6 @@ function mergeVisionCatalogCapabilityRow(row, data) {
       mi?.persisted ||
       mt?.persisted ||
       mta?.persisted ||
-      mte?.persisted ||
       mtd?.persisted ||
       mb?.persisted
     )
@@ -570,11 +895,12 @@ function mergeVisionCatalogCapabilityRow(row, data) {
     next.supports_thinking_adaptive = !!mta.supports_thinking_adaptive;
     next.thinking_adaptive_updated_at = mta.updated_at ?? null;
     next.thinking_adaptive_last_run_id = mta.last_vision_test_run_id ?? null;
-  }
-  if (mte?.persisted) {
-    next.supports_thinking_effort = !!mte.supports_thinking_effort;
-    next.thinking_effort_updated_at = mte.updated_at ?? null;
-    next.thinking_effort_last_run_id = mte.last_vision_test_run_id ?? null;
+    // thinking 一项从顶层扁平字段读（同一次测试推断的）
+    if (typeof data.supports_thinking === 'boolean') {
+      next.supports_thinking = data.supports_thinking;
+      next.thinking_updated_at = data.thinking_updated_at ?? mta.updated_at ?? null;
+      next.thinking_last_run_id = data.thinking_last_run_id ?? mta.last_vision_test_run_id ?? null;
+    }
   }
   if (mtd?.persisted) {
     next.supports_thinking_disabled = !!mtd.supports_thinking_disabled;
@@ -930,11 +1256,17 @@ function Admin() {
   const [visionCatalog, setVisionCatalog] = useState(null);
   const [visionCatalogLoading, setVisionCatalogLoading] = useState(false);
   const [visionCatalogError, setVisionCatalogError] = useState('');
-  const [visionRowState, setVisionRowState] = useState({});
+  const [visionRowState, setVisionRowState] = useState(loadVisionRowStateFromStorage);
+  // visionRowState 改了就写一次 localStorage（去掉瞬态 loading），刷新页面后能恢复。
+  useEffect(() => {
+    persistVisionRowStateToStorage(visionRowState);
+  }, [visionRowState]);
   /** 视觉测试：是否注入与主对话相同的长 system + tools（用于复现 vision+tools） */
   const [visionSimulateFullAgent, setVisionSimulateFullAgent] = useState(false);
   /** 视觉测试：是否在服务器 llm_logs/ 写入 admin_vision_test_*（默认开，与 FLOPS_DEBUG_LLM_LOGS 无关） */
   const [visionSaveLlmLogs, setVisionSaveLlmLogs] = useState(true);
+  /** 视觉测试：能力图标右键菜单 —— { open, x, y, modelId, testKind, label }。同时只显示一个。 */
+  const [visionCapMenu, setVisionCapMenu] = useState({ open: false });
   /** ClawHub 热榜 Redis 缓存（管理端） */
   const [clawhubHotCache, setClawhubHotCache] = useState({
     loading: false,
@@ -2111,23 +2443,41 @@ function Admin() {
     setVisionCatalogLoading(true);
     setVisionCatalogError('');
     try {
-      const res = await fetch(`${API_BASE}/admin/vision-test/catalog`, {
-        headers: getAuthHeaders(),
-      });
+      const [catalogRes, rowStateRes] = await Promise.all([
+        fetch(`${API_BASE}/admin/vision-test/catalog`, { headers: getAuthHeaders() }),
+        // 跨浏览器共享的"上次测试详情"——服务端权威，覆盖 localStorage 缓存。
+        // 失败不致命，下面 try/catch 兜住，仍能看到 catalog。
+        fetch(`${API_BASE}/admin/vision-test/row-state`, { headers: getAuthHeaders() }).catch(
+          () => null,
+        ),
+      ]);
       let data = {};
       try {
-        data = await res.json();
+        data = await catalogRes.json();
       } catch {
         data = {};
       }
-      if (!res.ok) {
+      if (!catalogRes.ok) {
         setVisionCatalog(null);
         setVisionCatalogError(
-          typeof data.detail === 'string' ? data.detail : `请求失败 (${res.status})`,
+          typeof data.detail === 'string' ? data.detail : `请求失败 (${catalogRes.status})`,
         );
         return;
       }
       setVisionCatalog(data);
+      if (rowStateRes && rowStateRes.ok) {
+        try {
+          const rowData = await rowStateRes.json();
+          const models = rowData && typeof rowData === 'object' ? rowData.models : null;
+          if (models && typeof models === 'object') {
+            // 服务端为权威：直接用 server 数据替换。loading 态服务端不存（_persist 只在 done 时写），
+            // 所以这里也不会卡住任何测试。
+            setVisionRowState(models);
+          }
+        } catch {
+          // ignore — 解析失败就保留 localStorage 的兜底数据
+        }
+      }
     } catch (err) {
       setVisionCatalog(null);
       setVisionCatalogError(err?.message || String(err));
@@ -2145,10 +2495,17 @@ function Admin() {
         ...getAuthHeaders(),
         'Content-Type': 'application/json',
       };
+      // 同一次点击 = 同一个 click_batch_id；后端用它当 llm_logs 子目录名，把这一次的 6 个分项归档到一起。
+      const now = new Date();
+      const pad2 = (n) => String(n).padStart(2, '0');
+      const stamp = `${now.getFullYear()}${pad2(now.getMonth() + 1)}${pad2(now.getDate())}${pad2(now.getHours())}${pad2(now.getMinutes())}`;
+      const safeModelId = id.replace(/[^a-zA-Z0-9._-]/g, '_').replace(/^_+|_+$/g, '');
+      const clickBatchId = `${safeModelId}_${stamp}`;
       const baseBody = {
         model_id: id,
         simulate_full_agent_context: visionSimulateFullAgent,
         save_llm_logs: visionSaveLlmLogs,
+        click_batch_id: clickBatchId,
       };
       const runOne = async (testKind) => {
         const res = await fetch(`${API_BASE}/admin/vision-test/run`, {
@@ -2165,28 +2522,21 @@ function Admin() {
         return { testKind, resOk: res.ok, data };
       };
       try {
-        const [basic, img, txt, thkA, thkE, thkD] = await Promise.all([
+        // 思考 / 自适应思考 共用同一次 thinking_adaptive 调用：response 里既有 pass（adaptive）
+        // 也有 pass_thinking + judge_thinking 用于推断 thinking 是否支持。
+        const [basic, img, txt, thkA, thkD] = await Promise.all([
           runOne('basic_text'),
           runOne('image_understanding'),
           runOne('text_reading'),
           runOne('thinking_adaptive'),
-          runOne('thinking_effort'),
           runOne('thinking_disabled'),
         ]);
-        const labelByKind = {
-          basic_text: '基本',
-          image_understanding: '读图',
-          text_reading: '字读',
-          thinking_adaptive: '自适应思考',
-          thinking_effort: '指定强度思考',
-          thinking_disabled: '强制不思考',
-        };
         const toBranch = (r) => {
           if (!r.resOk) {
             const msg =
               typeof r.data?.detail === 'string'
                 ? r.data.detail
-                : `请求失败（${labelByKind[r.testKind] || r.testKind}）`;
+                : `请求失败（${LABEL_BY_KIND[r.testKind] || r.testKind}）`;
             return { status: 'error', message: msg };
           }
           return { status: 'done', data: r.data };
@@ -2198,8 +2548,8 @@ function Admin() {
             basic: toBranch(basic),
             image: toBranch(img),
             text: toBranch(txt),
-            thinkingAdaptive: toBranch(thkA),
-            thinkingEffort: toBranch(thkE),
+            // 思考 + 自适应同一次调用：data 同时含 pass / pass_thinking / judge / judge_thinking
+            thinkingBoth: toBranch(thkA),
             thinkingDisabled: toBranch(thkD),
           },
         }));
@@ -2214,7 +2564,6 @@ function Admin() {
               if (img.resOk) next = mergeVisionCatalogCapabilityRow(next, img.data);
               if (txt.resOk) next = mergeVisionCatalogCapabilityRow(next, txt.data);
               if (thkA.resOk) next = mergeVisionCatalogCapabilityRow(next, thkA.data);
-              if (thkE.resOk) next = mergeVisionCatalogCapabilityRow(next, thkE.data);
               if (thkD.resOk) next = mergeVisionCatalogCapabilityRow(next, thkD.data);
               return next;
             }),
@@ -2224,6 +2573,90 @@ function Admin() {
         setVisionRowState((p) => ({
           ...p,
           [id]: { status: 'error', message: err?.message || String(err) },
+        }));
+      }
+    },
+    [getAuthHeaders, visionSimulateFullAgent, visionSaveLlmLogs],
+  );
+
+  /** 单分项重测：只把该分支改成 loading，其它分支保留；测完只写回该分支 + 同步 catalog 行。 */
+  const runVisionTestSingleForModel = useCallback(
+    async (modelId, testKind) => {
+      const id = String(modelId || '').trim();
+      const branchKey = BRANCH_BY_KIND[testKind];
+      if (!id || !branchKey) return;
+      const headers = {
+        ...getAuthHeaders(),
+        'Content-Type': 'application/json',
+      };
+      const now = new Date();
+      const pad2 = (n) => String(n).padStart(2, '0');
+      const stamp = `${now.getFullYear()}${pad2(now.getMonth() + 1)}${pad2(now.getDate())}${pad2(now.getHours())}${pad2(now.getMinutes())}`;
+      const safeModelId = id.replace(/[^a-zA-Z0-9._-]/g, '_').replace(/^_+|_+$/g, '');
+      const clickBatchId = `${safeModelId}_${stamp}_${testKind}`;
+      // 只把该分支变 loading，其它分支保留旧值；整行 status 也维持 done（如果之前是 done）。
+      setVisionRowState((p) => {
+        const prevRow = p[id];
+        const baseRow = prevRow && prevRow.status === 'done' ? prevRow : { status: 'done' };
+        return {
+          ...p,
+          [id]: {
+            ...baseRow,
+            status: 'done',
+            [branchKey]: { status: 'loading' },
+          },
+        };
+      });
+      try {
+        const res = await fetch(`${API_BASE}/admin/vision-test/run`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            model_id: id,
+            test_kind: testKind,
+            simulate_full_agent_context: visionSimulateFullAgent,
+            save_llm_logs: visionSaveLlmLogs,
+            click_batch_id: clickBatchId,
+          }),
+        });
+        let data = {};
+        try {
+          data = await res.json();
+        } catch {
+          data = {};
+        }
+        const branchVal = res.ok
+          ? { status: 'done', data }
+          : {
+              status: 'error',
+              message:
+                typeof data?.detail === 'string'
+                  ? data.detail
+                  : `请求失败（${LABEL_BY_KIND[testKind] || testKind}）`,
+            };
+        setVisionRowState((p) => ({
+          ...p,
+          [id]: { ...(p[id] || { status: 'done' }), status: 'done', [branchKey]: branchVal },
+        }));
+        if (res.ok) {
+          setVisionCatalog((prev) => {
+            if (!prev?.models) return prev;
+            return {
+              ...prev,
+              models: prev.models.map((r) =>
+                r.model_id === id ? mergeVisionCatalogCapabilityRow(r, data) : r,
+              ),
+            };
+          });
+        }
+      } catch (err) {
+        setVisionRowState((p) => ({
+          ...p,
+          [id]: {
+            ...(p[id] || { status: 'done' }),
+            status: 'done',
+            [branchKey]: { status: 'error', message: err?.message || String(err) },
+          },
         }));
       }
     },
@@ -3701,7 +4134,7 @@ function Admin() {
                           <th className="admin-vision-test-data-table-fit">model_id</th>
                           <th
                             className="admin-vision-test-data-table-fit admin-vision-test-cap-col"
-                            title="左起：基本文字输出（证明测过）、读图（场景理解）、图中文字认读、自适应思考（thinking.adaptive 等）、指定强度思考（reasoning_effort=high）、强制不思考（thinking.disabled / enable_thinking=false 等）"
+                            title="左起：基本文字输出（证明测过）、读图（场景理解）、图中文字认读、思考（难题确实想了 ≥500 字）、自适应思考（同上 且 易题 < 300 字，模型懂得节制）、不思考（thinking.disabled / enable_thinking=false 等可以真关掉）"
                           >
                             <span className="admin-vision-test-cap-col-title">后端能力</span>
                           </th>
@@ -3720,6 +4153,18 @@ function Admin() {
                           visionCatalog.models.map((row) => {
                             const mid = row.model_id;
                             const st = visionRowState[mid];
+                            const openMenu = (e, testKind, label) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              setVisionCapMenu({
+                                open: true,
+                                x: e.clientX,
+                                y: e.clientY,
+                                modelId: mid,
+                                testKind,
+                                label,
+                              });
+                            };
                             return (
                               <tr key={mid}>
                                 <td className="admin-vision-test-data-table-fit admin-vision-test-label">
@@ -3734,36 +4179,67 @@ function Admin() {
                                     tested={!!row.basic_text_last_run_id}
                                     Icon={Type}
                                     label="基本文字输出"
+                                    onContextMenu={(e) => openMenu(e, 'basic_text', '基本文字输出')}
                                   />
                                   <VisionCapabilityIcon
                                     supported={!!row.supports_image_understanding}
                                     tested={!!row.image_understanding_last_run_id}
                                     Icon={Image}
                                     label="读图"
+                                    onContextMenu={(e) => openMenu(e, 'image_understanding', '读图')}
                                   />
                                   <VisionCapabilityIcon
                                     supported={!!row.supports_text_reading}
                                     tested={!!row.text_reading_last_run_id}
                                     Icon={ScanText}
                                     label="图中文字认读"
+                                    onContextMenu={(e) => openMenu(e, 'text_reading', '图中文字认读')}
+                                  />
+                                  <VisionCapabilityIcon
+                                    supported={!!row.supports_thinking}
+                                    tested={!!row.thinking_last_run_id}
+                                    Icon={Brain}
+                                    label="思考"
+                                    extraTooltip={
+                                      Array.isArray(row.supported_thinking_strengths) &&
+                                      row.supported_thinking_strengths.length
+                                        ? `可下发强度档：${row.supported_thinking_strengths.join(' / ')}`
+                                        : '此模型在 thinking 维度不接受任何参数'
+                                    }
+                                    onContextMenu={(e) => openMenu(e, 'thinking_adaptive', '思考 / 自适应')}
                                   />
                                   <VisionCapabilityIcon
                                     supported={!!row.supports_thinking_adaptive}
                                     tested={!!row.thinking_adaptive_last_run_id}
-                                    Icon={Brain}
+                                    nativelySupported={
+                                      Array.isArray(row.supported_thinking_strengths)
+                                        ? row.supported_thinking_strengths.includes('adaptive')
+                                        : undefined
+                                    }
+                                    Icon={BrainSpark}
                                     label="自适应思考"
-                                  />
-                                  <VisionCapabilityIcon
-                                    supported={!!row.supports_thinking_effort}
-                                    tested={!!row.thinking_effort_last_run_id}
-                                    Icon={BrainCog}
-                                    label="指定强度思考"
+                                    extraTooltip={(() => {
+                                      const strengths = Array.isArray(row.supported_thinking_strengths)
+                                        ? row.supported_thinking_strengths
+                                        : [];
+                                      const paramOK = strengths.includes('adaptive');
+                                      const tested = !!row.thinking_adaptive_last_run_id;
+                                      const supported = !!row.supports_thinking_adaptive;
+                                      if (paramOK && supported) return '此模型可下发 adaptive 参数，实测也合格';
+                                      if (paramOK && tested && !supported) return '此模型可下发 adaptive 参数，但实测未通过';
+                                      if (paramOK) return '此模型可下发 adaptive 参数（让模型自决），未实测';
+                                      if (supported) return '此模型不接受 adaptive 参数，但实测行为上确实自适应';
+                                      if (tested) return '此模型不接受 adaptive 参数，实测也未表现自适应';
+                                      return '此模型不接受 adaptive 参数，能否真自适应须实测';
+                                    })()}
+                                    onContextMenu={(e) => openMenu(e, 'thinking_adaptive', '思考 / 自适应')}
                                   />
                                   <VisionCapabilityIcon
                                     supported={!!row.supports_thinking_disabled}
                                     tested={!!row.thinking_disabled_last_run_id}
-                                    Icon={Zap}
-                                    label="强制不思考"
+                                    Icon={BrainHollow}
+                                    label="不思考"
+                                    onContextMenu={(e) => openMenu(e, 'thinking_disabled', '不思考')}
                                   />
                                 </td>
                                 <td className="admin-vision-test-data-table-fit">
@@ -3788,6 +4264,15 @@ function Admin() {
                     </table>
                   </div>
                 </div>
+                <VisionCapContextMenu
+                  state={visionCapMenu}
+                  onClose={() => setVisionCapMenu({ open: false })}
+                  onConfirm={() => {
+                    if (visionCapMenu.modelId && visionCapMenu.testKind) {
+                      runVisionTestSingleForModel(visionCapMenu.modelId, visionCapMenu.testKind);
+                    }
+                  }}
+                />
               </div>
             )}
             {activeTab === 'users' && (

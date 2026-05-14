@@ -15,8 +15,13 @@
 - 完全不支持思考的（gpt-4 系、mistral large、grok 4.1-fast、gemini 1.5/2.0）：返回 {}，避免 422
 - Ollama (`flops/...`)：``reasoning_effort`` 经 Resource Node 代理层翻译为 Ollama 的 ``think: bool``
 
-注意：``extra_body`` 内容会被 litellm 原样透传给目标 API，所以模型不支持就会 4xx。
-因此 adaptive 仅在确定支持的模型 id 上开启，其他走 reasoning_effort + drop_params 兜底。
+注意：``extra_body`` 在 litellm 的 OpenAI-compat 链路（openrouter/openai/dashscope/deepseek/glm 等）
+会被原样展开到请求体顶层；但 **Anthropic provider 不会展开 extra_body**——它把 extra_body 整个当
+一个字面字段塞进请求体，上游收到不认的 key 就丢，等价于参数没生效。所以 Anthropic-native 路径
+（claude_adaptive / aiprimetech / 直连 anthropic/）必须把 ``thinking`` / ``output_config`` 作为
+**顶层 litellm kwarg** 下发，让 litellm Anthropic 把它们放到 Messages API 请求体顶层。
+模型不支持时 Anthropic API 返回 4xx，因此 adaptive 仅在确定支持的模型 id 上开启，其他走
+reasoning_effort + drop_params 兜底。
 """
 from __future__ import annotations
 
@@ -225,15 +230,17 @@ def _thinking_kwargs(model_id: str, intent: str) -> Dict[str, Any]:
         return {"extra_body": {"reasoning": {"effort": level}}}
 
     # ---- aiprimetech 等直连 Anthropic：用原生 thinking 块 ----
+    # 注意：litellm 的 Anthropic provider 不会把 extra_body 展开到请求体顶层——而是把 extra_body
+    # 整个当成一个字面字段塞进去（实测请求体里出现 {"extra_body": {"thinking": ...}}），上游收
+    # 到不认的 key 直接丢，模型按默认行为继续 think。所以 thinking / output_config 必须作为
+    # **顶层 litellm kwarg** 下发，litellm Anthropic 才会把它们放到 Anthropic Messages API 顶层。
     if profile == "claude_adaptive":
         if intent == "off":
-            return {"extra_body": {"thinking": {"type": "disabled"}}}
+            return {"thinking": {"type": "disabled"}}
         if intent == "adaptive":
-            return {"extra_body": {"thinking": {"type": "adaptive"}}}
+            return {"thinking": {"type": "adaptive"}}
         level = intent.split(":", 1)[1] if ":" in intent else "medium"
-        return {
-            "extra_body": {"thinking": {"type": "adaptive"}, "output_config": {"effort": level}}
-        }
+        return {"thinking": {"type": "adaptive"}, "output_config": {"effort": level}}
 
     # ---- Gemini 直连（非 OR）：thinkingConfig ----
     if profile == "gemini_dynamic":
@@ -279,6 +286,18 @@ def _thinking_kwargs(model_id: str, intent: str) -> Dict[str, Any]:
 
     # ---- effort_default：OpenAI o-/GPT-5 / Mistral Small / Grok 4.3 / 老 Claude / Ollama 等 ----
     if intent == "off":
+        # Claude 路由（含 anthropic/* / aiprimetech/* / claude-*）走 effort_default 的 4.5 / 3.7：
+        # 给 litellm 发 reasoning_effort="none" 会触发 AttributeError —— AnthropicConfig
+        # 在 map_openai_params 里把 optional_params["thinking"] 置 None，再被 is_thinking_enabled
+        # 用 .get("type") 调用导致崩。改发 Anthropic 原生 thinking.disabled 绕开。
+        # 同 claude_adaptive 分支：必须顶层 kwarg 下发，extra_body 在 Anthropic provider 不展开。
+        mid_lower = str(model_id or "").strip().lower()
+        if (
+            "anthropic/" in mid_lower
+            or mid_lower.startswith("aiprimetech/")
+            or "claude-" in mid_lower
+        ):
+            return {"thinking": {"type": "disabled"}}
         return {"reasoning_effort": "none"}
     if intent == "adaptive":
         # 这些家没有"自决"开关，用 medium 当折中
@@ -287,20 +306,154 @@ def _thinking_kwargs(model_id: str, intent: str) -> Dict[str, Any]:
     return {"reasoning_effort": level, "drop_params": True}
 
 
-def thinking_kwargs_for_model(model_id: str) -> Dict[str, Any]:
-    """主对话路径：按 config 的 effort 档位走 ``effort:<eff>``。"""
-    eff = effort_for_model(model_id)
-    if eff == "none":
+def default_thinking_strength_for_model(
+    model_id: str,
+    measured: Optional[Dict[str, Any]] = None,
+) -> Optional[str]:
+    """挑该模型最贴近"auto"的默认强度标签（UI 预选用，也是 server 自动决策的依据）。
+
+    返回值是给 UI 用的强度标签：``"adaptive"`` / ``"enabled"`` / ``"low"`` / ``"medium"`` /
+    ``"high"`` / ``None``。``None`` 表示"不发任何思考参数"——可能因为模型不会思考、
+    供应商总思考无旋钮、或实测确认这模型不具备 thinking 能力。
+
+    ``measured`` 是 Redis hash ``flops:model_image_understanding`` 里该模型的扁平 entry，
+    形如 ``{"thinking": {"supports": bool, "last_run_id": str, ...}, ...}``。``None`` 表示
+    没读到（未测过）。
+
+    决策树（保守、尊重实测）：
+      - profile == no_thinking_support → None
+      - profile == always_on_no_knob → None（模型必思考，传任何参数都多余）
+      - 实测 thinking.supports == False（last_run_id 非空且 supports=False）→ None
+      - profile ∈ {claude_adaptive, gemini_dynamic} → "adaptive"（原生 auto 档）
+      - profile ∈ {thinking_enabled_block, dashscope_qwen3_on} → "enabled"（无 effort 粒度，开就完事）
+      - profile == effort_default → "medium"（仅有 low/med/high 三档，medium 最像 auto）
+      - 未识别 → None
+    """
+    profile = _detect_thinking_profile(model_id)
+    if profile in ("no_thinking_support", "always_on_no_knob"):
+        return None
+    if isinstance(measured, dict):
+        _th = measured.get("thinking")
+        if isinstance(_th, dict) and _th.get("last_run_id") and not _th.get("supports"):
+            return None
+    if profile in ("claude_adaptive", "gemini_dynamic"):
+        return "adaptive"
+    if profile in ("thinking_enabled_block", "dashscope_qwen3_on"):
+        return "enabled"
+    if profile == "effort_default":
+        return "medium"
+    return None
+
+
+def _strength_to_intent(strength: Optional[str]) -> Optional[str]:
+    """把 UI 暴露的强度标签翻成 :func:`_thinking_kwargs` 的 intent。``None`` 表示走 auto。"""
+    if strength is None:
+        return None
+    s = str(strength).strip().lower()
+    if s in ("", "auto"):
+        return None
+    if s == "adaptive":
+        return "adaptive"
+    if s == "enabled":
+        # 对只有 enabled/disabled 的供应商（DeepSeek/GLM/Qwen3），"enabled" 与
+        # adaptive 在 _thinking_kwargs 里走同一路径
+        return "adaptive"
+    if s == "disabled":
+        return "off"
+    if s in ("low", "medium", "high"):
+        return f"effort:{s}"
+    return None
+
+
+def thinking_kwargs_smart(
+    model_id: str,
+    user_strength: Optional[str] = None,
+    measured: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """主对话/通用路径的入口：
+
+    优先级：
+      1. ``user_strength`` 由 UI 显式指定且在该模型 supported_strengths 里 → 按它下发
+      2. 否则按 :func:`default_thinking_strength_for_model` 选 auto 默认
+      3. 默认是 ``None`` → 返回 ``{}``，不发任何思考参数
+
+    旧前端不带 ``thinking_strength`` 字段时走 (2)，行为与"auto"一致。
+    """
+    strength = user_strength
+    if strength is not None and str(strength).strip().lower() not in ("", "auto"):
+        # 用户显式选择：要校验，不在 supported_strengths 里就视作 auto
+        sup = set(supported_strengths_for_model(model_id))
+        if str(strength).strip().lower() not in {s.lower() for s in sup}:
+            strength = None
+    if strength is None or str(strength).strip().lower() in ("", "auto"):
+        strength = default_thinking_strength_for_model(model_id, measured=measured)
+    intent = _strength_to_intent(strength)
+    if intent is None:
         return {}
-    return _thinking_kwargs(model_id, f"effort:{eff}")
+    return _thinking_kwargs(model_id, intent)
+
+
+def thinking_kwargs_for_model(
+    model_id: str,
+    measured: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """主对话路径：自动选最贴近 auto 的档位。
+
+    保留旧名以兼容现有调用点；行为已升级为 :func:`thinking_kwargs_smart` 的 auto 分支
+    （读 ``measured`` 实测数据 + profile 决策）。如调用方想接 UI 显式选择，请直接调
+    :func:`thinking_kwargs_smart`。
+    """
+    return thinking_kwargs_smart(model_id, user_strength=None, measured=measured)
+
+
+def supported_strengths_for_model(model_id: str) -> list[str]:
+    """
+    返回此 (供应商, 模型) 在 thinking 维度可以下发的"强度档"集合。展示用，不影响调度。
+
+    映射逻辑与 :func:`_thinking_kwargs` 一致：
+      - claude_adaptive / gemini_dynamic / openrouter/* → 支持 adaptive + low/medium/high + disabled
+      - dashscope_qwen3_on → enabled + disabled（DashScope 没有 auto 模式；thinking_budget 仅是上限）
+      - thinking_enabled_block（DeepSeek / GLM）→ enabled + disabled
+      - always_on_no_knob（MiniMax M2 / Kimi K2-thinking / Magistral）→ ["always-on (不可关)"]
+      - no_thinking_support → []
+      - effort_default（OpenAI o-/GPT-5 / Mistral Small / Grok 4.3 / 老 Claude / Ollama）→ low/medium/high + disabled
+    """
+    mid = str(model_id or "").strip().lower()
+    profile = _detect_thinking_profile(model_id)
+    if mid.startswith("openrouter/"):
+        if profile == "no_thinking_support":
+            return []
+        if profile == "always_on_no_knob":
+            return ["always-on (不可关)"]
+        return ["adaptive", "low", "medium", "high", "disabled"]
+    if profile == "claude_adaptive":
+        return ["adaptive", "low", "medium", "high", "disabled"]
+    if profile == "gemini_dynamic":
+        return ["adaptive", "low", "medium", "high", "disabled"]
+    if profile == "dashscope_qwen3_on":
+        return ["enabled", "disabled"]
+    if profile == "thinking_enabled_block":
+        return ["enabled", "disabled"]
+    if profile == "always_on_no_knob":
+        return ["always-on (不可关)"]
+    if profile == "no_thinking_support":
+        return []
+    # effort_default
+    return ["low", "medium", "high", "disabled"]
 
 
 def thinking_kwargs_force(model_id: str, mode: str) -> Dict[str, Any]:
-    """管理端能力测试路径：把 3 个测试 mode 映射到共享 helper 的 intent。"""
+    """管理端能力测试路径：把 4 个测试 mode 映射到共享 helper 的 intent。
+
+    ``effort_medium`` 用于"显式 adaptive 模型"的参考调用——用确定的 medium effort
+    跑一遍难题，仅供详情对比、不参与 pass/fail 判定。
+    """
     if mode == "adaptive":
         return _thinking_kwargs(model_id, "adaptive")
     if mode == "effort":
         return _thinking_kwargs(model_id, "effort:high")
+    if mode == "effort_medium":
+        return _thinking_kwargs(model_id, "effort:medium")
     if mode == "disabled":
         return _thinking_kwargs(model_id, "off")
     return {}
