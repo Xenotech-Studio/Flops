@@ -13825,6 +13825,11 @@ async def chat_stream(
             assistant_message = ""
             # DeepSeek 等「思考模式」：下一轮请求须原样带回 assistant 的 reasoning_content
             reasoning_message_content = ""
+            # 思考耗时：首个 reasoning chunk 到 start，首个 content chunk 到 / 流结束到 end。
+            # 跟 reasoning_message_content 同一 scope，下面的内层 LLM 调用循环每轮重置。
+            # 持久化进 ass 消息 reasoning_seconds，前端反序列化后 ThinkingBlock 显示秒数。
+            reasoning_started_ts: Optional[float] = None
+            reasoning_ended_ts: Optional[float] = None
             # 与前端手动停止文案一致：须写入 Redis，刷新后仍可见
             _CHAT_INTERRUPT_MARK = "[用户手动打断回复]"
 
@@ -13833,6 +13838,14 @@ async def chat_stream(
                 r = (reasoning_message_content or "").strip()
                 if r:
                     d["reasoning_content"] = reasoning_message_content
+                    if (
+                        reasoning_started_ts is not None
+                        and reasoning_ended_ts is not None
+                        and reasoning_ended_ts >= reasoning_started_ts
+                    ):
+                        d["reasoning_seconds"] = round(
+                            reasoning_ended_ts - reasoning_started_ts, 2
+                        )
                 return d
 
             def _persist_messages_after_interrupt() -> None:
@@ -14246,6 +14259,9 @@ async def chat_stream(
                         # 用于收集完整响应信息（须在 acompletion 之前初始化，供 CancelledError 收尾）
                         tool_message_content = ""
                         reasoning_message_content = ""
+                        # 每轮 LLM 调用都重置（外层 generate_response scope 内）
+                        reasoning_started_ts = None
+                        reasoning_ended_ts = None
                         tool_calls = None
                         final_choice = None
                         stream_finish_reason = None  # 流式最后一个 chunk 的 finish_reason，用于判断是否可跳过「检查工具」的非流式调用
@@ -14302,6 +14318,14 @@ async def chat_stream(
                                 }
                                 if (reasoning_message_content or "").strip():
                                     _am["reasoning_content"] = reasoning_message_content
+                                    if (
+                                        reasoning_started_ts is not None
+                                        and reasoning_ended_ts is not None
+                                        and reasoning_ended_ts >= reasoning_started_ts
+                                    ):
+                                        _am["reasoning_seconds"] = round(
+                                            reasoning_ended_ts - reasoning_started_ts, 2
+                                        )
                                 messages.append(_am)
                                 llm_messages.append(_am)
                                 for _tc in _tcd:
@@ -14409,15 +14433,20 @@ async def chat_stream(
                                             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 收到首个流式文本 chunk（确认为流式响应）")
                                         _chunk_for_log = (content_chunk or "").replace("\r", "\\r").replace("\n", "\\n")
                                         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} [TEXT流式] {_chunk_for_log}")
+                                        # 思考已经收尾：首个正文 chunk 到达即视为 reasoning 段结束
+                                        if reasoning_started_ts is not None and reasoning_ended_ts is None:
+                                            reasoning_ended_ts = time.monotonic()
                                         # 立即发送到前端
                                         data = f"data: {json.dumps({'content': content_chunk, 'done': False})}\n\n"
                                         yield data
                                         await asyncio.sleep(0)  # 让出控制权，确保立即发送
-                                
+
                                     if delta:
                                         for _rattr in ("reasoning_content", "thinking", "reasoning"):
                                             _rchunk = getattr(delta, _rattr, None)
                                             if isinstance(_rchunk, str) and _rchunk:
+                                                if reasoning_started_ts is None:
+                                                    reasoning_started_ts = time.monotonic()
                                                 reasoning_message_content += _rchunk
                                                 # 实时把思考片段推给前端，与正文 / 工具调用 delta 同等待遇
                                                 yield f"data: {json.dumps({'type': 'thinking_delta', 'content': _rchunk, 'done': False})}\n\n"
@@ -14474,6 +14503,11 @@ async def chat_stream(
                                 logger.warning(f"[{request_id}] {get_time_offset(request_start_time)} 流式处理chunk时出错: {e}")
                                 continue
                     
+                        # 兜底：流跑完了但 reasoning 段还没 ended（模型思考完直接 finish_reason=stop
+                        # 没出正文 / 用 tool_calls 收尾 / 流被截断等），用流结束时刻当 ended。
+                        if reasoning_started_ts is not None and reasoning_ended_ts is None:
+                            reasoning_ended_ts = time.monotonic()
+
                         if final_choice and hasattr(final_choice, "message") and final_choice.message:
                             _fmsg = final_choice.message
                             _full_rc = getattr(_fmsg, "reasoning_content", None) or getattr(
@@ -14572,7 +14606,17 @@ async def chat_stream(
                             }
                             if (reasoning_message_content or "").strip():
                                 assistant_msg["reasoning_content"] = reasoning_message_content
-                        
+                                # 思考耗时：跟随 reasoning_content 一起持久化，前端反序列化时填回
+                                # ThinkingBlock 显示"思考完成 · X.Xs"，避免一刷新就只剩"思考完成"。
+                                if (
+                                    reasoning_started_ts is not None
+                                    and reasoning_ended_ts is not None
+                                    and reasoning_ended_ts >= reasoning_started_ts
+                                ):
+                                    assistant_msg["reasoning_seconds"] = round(
+                                        reasoning_ended_ts - reasoning_started_ts, 2
+                                    )
+
                             # 转换tool_calls为字典格式
                             tool_calls_dict = []
                             for tc in tool_calls:
