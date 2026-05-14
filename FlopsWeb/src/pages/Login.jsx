@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import { useAuthContext } from '../userSystem/app/index.js';
 import './Login.css';
 
@@ -58,6 +58,9 @@ export default function Login() {
             {loading ? '登录中...' : '登录'}
           </button>
         </form>
+        <div className="login-alt-action">
+          还没有账号？<Link to="/register">注册一个</Link>
+        </div>
       </div>
     </div>
   );

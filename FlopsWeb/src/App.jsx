@@ -3,6 +3,7 @@ import { BrowserRouter, Routes, Route, Navigate, Outlet, useLocation, useNavigat
 import { AuthProvider, useAuthContext } from './userSystem/app/index.js';
 import { ADMIN_USER_IDS } from './constants.js';
 import Login from './pages/Login';
+import Register from './pages/Register';
 import Chat from './pages/Chat';
 import Admin from './pages/Admin';
 import ToolTest from './pages/ToolTest';
@@ -137,6 +138,14 @@ function AppRoutes() {
         element={
           <PublicRoute>
             <Login />
+          </PublicRoute>
+        }
+      />
+      <Route
+        path="/register"
+        element={
+          <PublicRoute>
+            <Register />
           </PublicRoute>
         }
       />
