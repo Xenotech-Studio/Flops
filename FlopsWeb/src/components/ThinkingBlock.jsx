@@ -2,10 +2,16 @@ import { useState, useEffect, useRef } from 'react';
 import { Brain } from 'lucide-react';
 
 import './ThinkingBlock.css';
+import { useDisplaySettings } from '../context/DisplaySettingsContext.jsx';
+
+// 「短思考」阈值：闭合后耗时低于该值且用户开启了隐藏选项，则整块不渲染。
+// 经验值——3 秒以内的思考通常对回答理解没什么增益，主要是干扰阅读。
+const SHORT_THINKING_HIDE_SEC = 3;
 
 export default function ThinkingBlock({ block }) {
   const content = typeof block?.content === 'string' ? block.content : '';
   const closed = !!block?.closed;
+  const { hideShortThinking } = useDisplaySettings();
   // 流式时默认展开（但 body 限高滚动）；结束后默认折叠为一行小字
   const [open, setOpen] = useState(!closed);
   const prevClosedRef = useRef(closed);
@@ -43,6 +49,11 @@ export default function ThinkingBlock({ block }) {
   // 老数据没有 reasoning_seconds、也没有 startedAt/endedAt（早期持久化没存时长）：
   // 这时只剩"思考过程文本"而无任何时长信息，干脆整块不渲染（避免出现孤零零的"Thought"行）。
   if (closed && seconds == null) {
+    return null;
+  }
+  // 隐藏短思考：用户偏好开启时，闭合且耗时 < 阈值的整块不显示。流式（!closed）始终保留，
+  // 让用户在等模型时仍能看到「Thinking...」进度，等真正闭合后再决定是否藏起来。
+  if (closed && hideShortThinking && typeof seconds === 'number' && seconds < SHORT_THINKING_HIDE_SEC) {
     return null;
   }
 

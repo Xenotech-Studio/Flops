@@ -269,6 +269,8 @@ export default function Settings({ onClose }) {
   const {
     showTokenUsageInChat,
     setShowTokenUsageInChat,
+    hideShortThinking,
+    setHideShortThinking,
     usageCurrencyDisplay,
     setUsageCurrencyDisplay,
     colorThemeMode,
@@ -1758,6 +1760,15 @@ export default function Settings({ onClose }) {
                     disabled={!prefsLoaded}
                   />
                   <span>在对话中显示 token 用量</span>
+                </label>
+                <label className="settings-toggle-row">
+                  <input
+                    type="checkbox"
+                    checked={hideShortThinking}
+                    onChange={(e) => setHideShortThinking(e.target.checked)}
+                    disabled={!prefsLoaded}
+                  />
+                  <span>隐藏 3 秒以内的短思考</span>
                 </label>
               </section>
 
