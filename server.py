@@ -113,6 +113,7 @@ from helpers.flowdoc_gate import (  # noqa: E402
     _flowdoc_clear_read_ok,
     _flowdoc_require_recent_read,
     _flowdoc_coerce_write_to_read_if_gate_blocked,
+    _extract_doc_id_from_partial_json,
     _FLOWDOC_MUTATING_TOOLS,
 )
 from helpers.flowtask_helpers import (  # noqa: E402
@@ -14268,6 +14269,11 @@ async def chat_stream(
                         # 流式累积 tool_calls：按 index 合并 delta，避免末尾非流式二次请求
                         accumulated_tool_calls = []  # list of {"id": "", "type": "function", "function": {"name": "", "arguments": ""}}
                         tool_call_start_emitted = set()  # 已向前端发送 tool_call_start 的 index，避免重复
+                        # FlowDoc 早期门禁：当流式累积出 tool_name ∈ MUTATING + 可解析 doc_id 后立即判定
+                        # 是否要被拦截改写为 read_doc；判定一次就标记，避免每个 delta 重复查 Redis。
+                        _flowdoc_gate_checked_idx: Set[int] = set()
+                        # 早期拦截命中时设为 True，外层 chunk 循环看到就 break，提早释放 LLM 上游连接。
+                        _flowdoc_gate_early_intercepted = False
 
                         def _persist_llm_stream_cancelled_snapshot() -> None:
                             """chat_v2 对 worker 调用 task.cancel() 时走 CancelledError，须与 is_conversation_cancelled 分支一致写 Redis。
@@ -14483,6 +14489,58 @@ async def chat_stream(
                                                     # 流式推送参数片段，前端可实时展示或拼接
                                                     yield f"data: {json.dumps({'type': 'tool_call_delta', 'index': idx, 'arguments_delta': _args_delta})}\n\n"
                                                     await asyncio.sleep(0)
+                                                    # FlowDoc 早期门禁：tool_name + doc_id 一旦齐了就判，命中则截流。
+                                                    # 拒绝时把 args 改写成只含 doc_id 的清洁 JSON，让 post-stream
+                                                    # 的 _flowdoc_coerce_write_to_read_if_gate_blocked 顺利接管：
+                                                    # 它会把 slot 改写成 read_doc 并代执行，最终 Redis 历史里仅
+                                                    # 留 read_doc——与原有 post-stream 路径产物一致。
+                                                    if (
+                                                        idx not in _flowdoc_gate_checked_idx
+                                                        and accumulated_tool_calls[idx]["function"]["name"] in _FLOWDOC_MUTATING_TOOLS
+                                                    ):
+                                                        _cur_args = accumulated_tool_calls[idx]["function"]["arguments"]
+                                                        _early_doc_id = _extract_doc_id_from_partial_json(_cur_args)
+                                                        if _early_doc_id:
+                                                            _flowdoc_gate_checked_idx.add(idx)
+                                                            # 防误拦：同轮 batch 里若已有先发的 read_doc(同 doc_id)，
+                                                            # 当下 Redis gate 还没 mark（read_doc 要执行后才 mark），但
+                                                            # post-stream 时 read_doc 已跑过、gate 已开，coerce 不会再拦——
+                                                            # 这里也应该让步给 post-stream，不要把合法 edit 改写掉。
+                                                            _has_earlier_read_doc_same_id = False
+                                                            for _earlier in accumulated_tool_calls[:idx]:
+                                                                _ef = (_earlier or {}).get("function") or {}
+                                                                if _ef.get("name") != "read_doc":
+                                                                    continue
+                                                                _earlier_did = _extract_doc_id_from_partial_json(_ef.get("arguments") or "")
+                                                                if _earlier_did == _early_doc_id:
+                                                                    _has_earlier_read_doc_same_id = True
+                                                                    break
+                                                            if _has_earlier_read_doc_same_id:
+                                                                logger.info(
+                                                                    f"[{request_id}] {get_time_offset(request_start_time)} "
+                                                                    f"FlowDoc 门禁(流式早期)：tool="
+                                                                    f"{accumulated_tool_calls[idx]['function']['name']} "
+                                                                    f"doc_id={_early_doc_id} 之前已 batch 一条 read_doc(同 doc_id)，"
+                                                                    f"跳过早期拦截、交给 post-stream"
+                                                                )
+                                                            else:
+                                                                _early_gate_err = _flowdoc_require_recent_read(
+                                                                    user_id, conversation_id, _early_doc_id
+                                                                )
+                                                                if _early_gate_err:
+                                                                    accumulated_tool_calls[idx]["function"]["arguments"] = json.dumps(
+                                                                        {"doc_id": _early_doc_id}, ensure_ascii=False
+                                                                    )
+                                                                    _flowdoc_gate_early_intercepted = True
+                                                                    logger.info(
+                                                                        f"[{request_id}] {get_time_offset(request_start_time)} "
+                                                                        f"FlowDoc 门禁(流式早期)：tool="
+                                                                        f"{accumulated_tool_calls[idx]['function']['name']} "
+                                                                        f"doc_id={_early_doc_id} 命中"
+                                                                        f"，args 已重置为仅含 doc_id，"
+                                                                        f"准备中断 LLM 流以省 token"
+                                                                    )
+                                                                    break  # 跳出 for tc in delta.tool_calls
                                             # 工具调用增量日志：每次收到 delta 打一条（name/arguments 片段，避免过长）
                                             _tc_name = getattr(tc.function, "name", None) if hasattr(tc, "function") and tc.function else None
                                             _tc_args_chunk = getattr(tc.function, "arguments", None) if hasattr(tc, "function") and tc.function else None
@@ -14502,7 +14560,14 @@ async def chat_stream(
                             except Exception as e:
                                 logger.warning(f"[{request_id}] {get_time_offset(request_start_time)} 流式处理chunk时出错: {e}")
                                 continue
-                    
+                            # FlowDoc 早期门禁命中：剩余 args / 后续 chunk 都注定被丢，提前 break 节省 token
+                            if _flowdoc_gate_early_intercepted:
+                                logger.info(
+                                    f"[{request_id}] {get_time_offset(request_start_time)} "
+                                    "FlowDoc 门禁(流式早期)：截断 LLM 上游流，post-stream coerce 接管改写为 read_doc"
+                                )
+                                break
+
                         # 兜底：流跑完了但 reasoning 段还没 ended（模型思考完直接 finish_reason=stop
                         # 没出正文 / 用 tool_calls 收尾 / 流被截断等），用流结束时刻当 ended。
                         if reasoning_started_ts is not None and reasoning_ended_ts is None:
