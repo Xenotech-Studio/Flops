@@ -5,10 +5,26 @@ Extracted from server.py.  Functions that touch Redis use app_state.redis_client
 """
 import json
 import os
+import re
 import uuid
 from typing import Optional, Dict, Any, List, Tuple
 
 import app_state
+
+# FlowDoc 节点 id 实际是 12 位 hex；为不锁死格式也兼容了横杠 / 大写。
+# 用于在「仍在流式中、JSON 可能没收完」时尽早取出 doc_id 做门禁判定。
+_DOC_ID_IN_PARTIAL_JSON_RE = re.compile(r'"doc_id"\s*:\s*"([0-9a-fA-F\-]+)"')
+
+
+def _extract_doc_id_from_partial_json(s: str) -> Optional[str]:
+    """从可能不完整的 JSON 字符串中取 doc_id 值；只接受 hex+横杠 字符以避免误中。
+
+    返回 None 表示当前累积里还没出现可识别的 doc_id；后续 delta 到了再调即可。
+    """
+    if not s:
+        return None
+    m = _DOC_ID_IN_PARTIAL_JSON_RE.search(s)
+    return m.group(1) if m else None
 
 try:
     from tools.flowdoc.tools import read_doc_handler
