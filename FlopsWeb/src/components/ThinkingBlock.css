@@ -54,12 +54,15 @@
   50%      { opacity: 0.85; }
 }
 
+/* margin-left: 5px 让 2px 竖线的中点(x=6)对齐上方 12px Brain 图标的水平中点：
+   toggle 的 margin-left:-4 + padding-left:4 = 图标 left 处于父容器 x=0，图标中点 x=6。
+   margin-top: -3px 抵掉 toggle 行盒(line-height 1.5 * 11px) 在 12px 图标下方的视觉空隙
+   (约 2.25px) + toggle 自身 padding-bottom:1px，让竖线顶端紧贴图标底部。 */
 .thinking-block-body {
-  margin-top: 4px;
-  padding: 6px 10px;
+  margin-top: -3px;
+  margin-left: 5px;
+  padding: 6px 10px 0;
   border-left: 2px solid var(--color-border, #d0d7de);
-  background: rgba(0, 0, 0, 0.025);
-  border-radius: 0 4px 4px 0;
   white-space: pre-wrap;
   word-break: break-word;
   font-family: inherit;
@@ -69,25 +72,27 @@
   color: #3a3a42;
 }
 
-/* 流式：限高约 2 行 + 自动滚到底，刚好让用户瞄一眼"正在想啥"，不会霸占屏幕。
-   顶端用 mask 渐变淡出，提示上方还有内容。 */
+/* 流式：限高约 2 行 + 自动滚到底，刚好让用户瞄一眼"正在想啥"，不会霸占屏幕。 */
 .thinking-block-body.streaming {
   max-height: 3.4em;
   overflow-y: auto;
-  -webkit-mask-image: linear-gradient(to bottom, transparent 0, black 30%, black 100%);
-          mask-image: linear-gradient(to bottom, transparent 0, black 30%, black 100%);
 }
 
-/* 思考块下方间距收紧：目标无论 next 是工具卡还是正文都视觉一致、紧凑。
+/* 折叠态下方间距收紧：目标无论 next 是工具卡还是正文都视觉一致、紧凑。
    - 工具卡 next：默认是 wrap gap 8px → 用 thinking-block margin-bottom:-4 收成 4px
    - 正文 next：默认是 wrap gap 8px + markdown 标题 / 段落自身 margin-top(13~24px)
-     → 同样 -4 收 gap，再把 markdown 第一个子的 margin-top 砍到 0，最终也是 4px */
-.tool-cards-wrap > .thinking-block {
+     → 同样 -4 收 gap，再把 markdown 第一个子的 margin-top 砍到 0，最终也是 4px
+   展开态保留 wrap 自身 gap，给"块底 ↔ 下文"更多呼吸空间。 */
+.tool-cards-wrap > .thinking-block.closed {
   margin-bottom: -4px;
 }
-.tool-cards-wrap > .thinking-block + .assistant-text-block .markdown-content > :first-child,
-.tool-cards-wrap > .thinking-block + .assistant-text-block .markdown-content-wrap > .markdown-content > :first-child {
+.tool-cards-wrap > .thinking-block.closed + .assistant-text-block .markdown-content > :first-child,
+.tool-cards-wrap > .thinking-block.closed + .assistant-text-block .markdown-content-wrap > .markdown-content > :first-child {
   margin-top: 0;
+}
+/* 展开态：在 wrap 自身 gap 之上再加 8px，让块底到下文有更明显的呼吸距离 */
+.tool-cards-wrap > .thinking-block.open {
+  margin-bottom: 8px;
 }
 
 /* 流式中隐藏滚动条样式（仍可滚动），避免 2 行容器里塞滚动条很丑 */
@@ -108,7 +113,6 @@
   }
   .thinking-block-body {
     border-left-color: #30363d;
-    background: rgba(255, 255, 255, 0.04);
     color: #c9d1d9;
   }
 }
@@ -121,6 +125,5 @@ html[data-theme="dark"] .thinking-block-toggle:hover {
 }
 html[data-theme="dark"] .thinking-block-body {
   border-left-color: #30363d;
-  background: rgba(255, 255, 255, 0.04);
   color: #c9d1d9;
 }
