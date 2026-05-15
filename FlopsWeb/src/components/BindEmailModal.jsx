@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { getConfig } from '../userSystem/config.js';
 import { getAuthHeaders } from '../userSystem/app/utils.js';
 import { obtainCaptcha, isCaptchaCanceled } from '../utils/captcha.js';
+import { setCooldown as persistCooldown, remainingCooldown } from '../utils/cooldownStorage.js';
 import './BindEmailModal.css';
 
 const EMAIL_RE = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
@@ -97,6 +98,22 @@ export default function BindEmailModal({ open, onClose, user, onSaved }) {
     }, 1000);
   };
 
+  // 打开 modal / 换邮箱 时根据 localStorage 恢复剩余冷却
+  useEffect(() => {
+    if (!open) return;
+    const t = email.trim().toLowerCase();
+    const left = remainingCooldown('bind', t);
+    if (left > 0) startCooldown(left);
+    else {
+      setCooldown(0);
+      if (cooldownTimer.current) {
+        clearInterval(cooldownTimer.current);
+        cooldownTimer.current = null;
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, email]);
+
   const target = email.trim().toLowerCase();
   const targetValid = EMAIL_RE.test(target);
   const sameAsCurrent = isRebind && target && target === currentEmail;
@@ -120,7 +137,9 @@ export default function BindEmailModal({ open, onClose, user, onSaved }) {
         captcha_ticket: captchaCreds.ticket,
         captcha_randstr: captchaCreds.randstr,
       });
-      startCooldown(data?.cooldown || 60);
+      const secs = data?.cooldown || 60;
+      persistCooldown('bind', target, secs);
+      startCooldown(secs);
       setInfo('验证码已发送，请查收邮箱（含垃圾箱）');
     } catch (err) {
       setError(err?.message || '验证码发送失败');

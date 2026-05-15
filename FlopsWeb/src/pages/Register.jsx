@@ -3,6 +3,7 @@ import { Link, useNavigate } from 'react-router-dom';
 import { useAuthContext } from '../userSystem/app/index.js';
 import { getConfig } from '../userSystem/config.js';
 import { obtainCaptcha, isCaptchaCanceled } from '../utils/captcha.js';
+import { setCooldown as persistCooldown, remainingCooldown } from '../utils/cooldownStorage.js';
 import './Login.css';
 
 const EMAIL_RE = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
@@ -68,6 +69,21 @@ export default function Register() {
     }, 1000);
   };
 
+  // 刷新后还原冷却（与服务端 Redis cooldown 同口径）；当前邮箱有未过期记录就恢复倒计时。
+  useEffect(() => {
+    const target = email.trim().toLowerCase();
+    const left = remainingCooldown('register', target);
+    if (left > 0) startCooldown(left);
+    else {
+      setCooldown(0);
+      if (cooldownTimer.current) {
+        clearInterval(cooldownTimer.current);
+        cooldownTimer.current = null;
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [email]);
+
   // 验过的邮箱被改动后，token 立即失效
   useEffect(() => {
     if (verifyToken && email.trim().toLowerCase() !== verifiedEmail) {
@@ -98,7 +114,9 @@ export default function Register() {
         captcha_ticket: captchaCreds.ticket,
         captcha_randstr: captchaCreds.randstr,
       });
-      startCooldown(data?.cooldown || 60);
+      const secs = data?.cooldown || 60;
+      persistCooldown('register', target, secs);
+      startCooldown(secs);
       setInfo('验证码已发送，请查收邮箱（含垃圾箱）');
     } catch (err) {
       setError(err?.message || '验证码发送失败');
