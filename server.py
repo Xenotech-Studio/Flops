@@ -4702,6 +4702,31 @@ def _format_flops_attachment_is_meta_content(items: List[Dict[str, Any]]) -> str
 # 与 flops_attachment（活在 user 消息 multimodal 里）不同，这里是会话**根 meta** 的一个 list，
 # 把双向产生的文件（用户上传 / agent 通过 local_file_to_attachment_url 上传）汇总到一处，
 # 供"对话详情"弹窗等场景一次性渲染。按 url 去重，append-only，不维护删除。
+def _touch_conversation_mentioned_device(
+    conversation: Dict[str, Any],
+    *,
+    device_id: str,
+    at: Optional[str] = None,
+) -> bool:
+    """登记本对话曾经使用过哪些执行端（任意 local_* 工具的 active_device_id，或用户消息所携带的 device_id）。
+    按 device_id 去重；首次出现写 first_seen_at，每次重现更新 last_seen_at。返回 True 表示有变更需要落库。"""
+    did = (device_id or "").strip()
+    if not did:
+        return False
+    now = at or datetime.now().isoformat()
+    items = conversation.get("mentioned_devices")
+    if not isinstance(items, list):
+        items = []
+    for it in items:
+        if isinstance(it, dict) and str(it.get("device_id") or "").strip() == did:
+            it["last_seen_at"] = now
+            conversation["mentioned_devices"] = items
+            return True
+    items.append({"device_id": did, "first_seen_at": now, "last_seen_at": now})
+    conversation["mentioned_devices"] = items
+    return True
+
+
 def _append_conversation_attachment(
     conversation: Dict[str, Any],
     *,
@@ -11857,6 +11882,72 @@ async def rename_local_executor(
     return {"ok": True, "device_id": device_id, "device_name": saved_name}
 
 
+@app.get("/api/local_executor/{device_id}/bg_tasks")
+async def list_local_executor_bg_tasks(
+    device_id: str,
+    running_only: bool = True,
+    user_id: str = Depends(get_current_user_id),
+):
+    """查询某台执行端当前内存中的后台任务（local_task_list 工具的 HTTP 包装）。
+
+    供前端"对话默认执行端"hover 卡片实时显示该执行端正在跑哪些 bg task。
+    设备必须归属当前用户；离线则返回 online=false 且 tasks=[]，不抛 500。
+    """
+    devices_key = f"local_executors:{user_id}"
+    if not redis_client_user.sismember(devices_key, device_id):
+        raise HTTPException(status_code=404, detail="device not found")
+    executor_key = f"local_executor:{user_id}:{device_id}"
+    if not redis_client_user.exists(executor_key):
+        raise HTTPException(status_code=404, detail="device not found")
+    try:
+        payload_obj = json.loads(redis_client_user.get(executor_key))
+    except Exception:
+        payload_obj = {}
+    if not isinstance(payload_obj, dict):
+        payload_obj = {}
+    state = _executor_online_state(payload_obj)
+    device_name = str(payload_obj.get("device_name") or "").strip() or device_id
+    online = bool(state.get("online"))
+    out: Dict[str, Any] = {
+        "ok": True,
+        "device_id": device_id,
+        "device_name": device_name,
+        "online": online,
+        "last_heartbeat_at": state.get("last_heartbeat_at") or payload_obj.get("last_heartbeat_at"),
+        "fetched_at": datetime.now().isoformat(),
+        "tasks": [],
+        "count": 0,
+    }
+    if not online:
+        return out
+    task_id = f"web_bg_tasks_{uuid.uuid4().hex[:12]}"
+    try:
+        result = await _send_run_tool_and_wait_stream(
+            user_id=user_id,
+            device_id=device_id,
+            task_id=task_id,
+            tool_name="local_task_list",
+            arguments={"running_only": bool(running_only)},
+            stream_sink=None,
+            timeout_seconds=6.0,
+            conversation_id=None,
+        )
+    except Exception as exc:
+        out["ok"] = False
+        out["error"] = f"rpc failed: {exc}"
+        return out
+    if isinstance(result, dict):
+        if result.get("success") is False or result.get("ok") is False:
+            out["ok"] = False
+            out["error"] = str(result.get("error") or "executor reported failure")
+        else:
+            raw_tasks = result.get("tasks")
+            tasks = raw_tasks if isinstance(raw_tasks, list) else []
+            out["tasks"] = tasks
+            out["count"] = int(result.get("count") or len(tasks))
+    return out
+
+
 def _skill_registry_http_token_proxy() -> Tuple[Optional[str], Optional[str]]:
     token = None
     try:
@@ -13659,6 +13750,9 @@ async def chat_stream(
                 if not conversation.get("bound_device_id"):
                     conversation["bound_device_id"] = active_device_id
                 conversation["active_device_id"] = active_device_id
+                _touch_conversation_mentioned_device(
+                    conversation, device_id=active_device_id, at=current_timestamp,
+                )
             save_merged_conversation(redis_client_user, key, conversation)
             logger.info(
                 f"[{request_id}] {get_time_offset(request_start_time)} continue_agent: last={last_role}, "
@@ -13749,7 +13843,10 @@ async def chat_stream(
                 if not conversation.get("bound_device_id"):
                     conversation["bound_device_id"] = active_device_id
                 conversation["active_device_id"] = active_device_id
-            
+                _touch_conversation_mentioned_device(
+                    conversation, device_id=active_device_id, at=current_timestamp,
+                )
+
             # 先保存用户消息到 Redis
             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 保存用户消息到Redis")
             conversation["messages"] = messages
@@ -15254,6 +15351,12 @@ async def chat_stream(
                             }
                             messages.append(_tool_msg)
                             llm_messages.append(_tool_msg)
+                            if isinstance(result, dict):
+                                _tool_dev = str(result.get("device_id") or "").strip()
+                                if _tool_dev:
+                                    _touch_conversation_mentioned_device(
+                                        conversation, device_id=_tool_dev,
+                                    )
                             if (
                                 tool_name == "local_file_to_attachment_url"
                                 and isinstance(result, dict)
