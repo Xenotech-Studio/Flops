@@ -2841,6 +2841,32 @@ textarea.composer-field:focus-visible {
   flex: 1 1 auto;
 }
 
+/* 本对话附件计数（与模型/agent 同 13px 文本风格，无 pill 背景） */
+.chat-composer-attachments-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--color-text-muted, #6b7280);
+  font-size: 13px;
+  line-height: 1.25;
+  cursor: pointer;
+  flex-shrink: 0;
+  font-family: inherit;
+}
+
+.chat-composer-attachments-pill:hover {
+  color: var(--color-text-strong, #111827);
+}
+
+.chat-composer-attachments-pill:focus-visible {
+  outline: 2px solid var(--color-focus-ring, #3b82f6);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
 /* 会话上下文环形进度（与约 12–13px 工具行对齐） */
 .chat-composer-wrap .usage-hover-tooltip-trigger.chat-composer-context-ring-tooltip {
   display: inline-flex;

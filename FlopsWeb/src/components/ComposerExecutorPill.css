@@ -1,0 +1,254 @@
+.composer-executor-pill-wrap {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.composer-executor-pill {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--color-text-muted, #6b7280);
+  cursor: default;
+  font-size: 13px;
+  line-height: 1;
+}
+
+.composer-executor-pill:hover {
+  color: var(--color-text-strong, #111827);
+}
+
+.composer-executor-pill-count {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  margin-left: 2px;
+}
+
+.composer-executor-pill-running-dot {
+  position: absolute;
+  top: -2px;
+  right: -2px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #10b981;
+  box-shadow: 0 0 0 1px var(--color-bg, #fff);
+  animation: composer-executor-pulse 1.6s ease-in-out infinite;
+}
+
+@keyframes composer-executor-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.45; }
+}
+
+/* hover 卡片 */
+.executor-pill-tooltip-panel {
+  /* 覆盖 UsageHoverTooltip 默认的紧凑文字样式 */
+  max-width: none;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+}
+
+.executor-pill-panel {
+  width: 320px;
+  padding: 12px 14px;
+  background: var(--color-bg, #fff);
+  border: 1px solid var(--color-border, #d1d5db);
+  border-radius: 10px;
+  box-shadow: 0 12px 28px rgba(15, 23, 42, 0.18);
+  color: var(--color-text-strong, #111827);
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+.executor-pill-panel-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.executor-pill-online-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex: 0 0 auto;
+}
+
+.executor-pill-online-dot.is-online {
+  background: #10b981;
+}
+
+.executor-pill-online-dot.is-offline {
+  background: #9ca3af;
+}
+
+.executor-pill-online-dot.is-unknown {
+  background: #d1d5db;
+}
+
+/* 多设备 tab 行 */
+.executor-pill-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin: -2px -2px 8px;
+}
+
+.executor-pill-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--color-text-muted, #6b7280);
+  font-size: 12px;
+  cursor: pointer;
+  font-family: inherit;
+  max-width: 160px;
+}
+
+.executor-pill-tab:hover:not(.is-active) {
+  background: var(--color-bg-muted, #f3f4f6);
+  color: var(--color-text-strong, #111827);
+}
+
+.executor-pill-tab.is-active {
+  background: var(--color-bg-muted, #f3f4f6);
+  color: var(--color-text-strong, #111827);
+}
+
+.executor-pill-tab-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.executor-pill-device-name {
+  font-weight: 500;
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.executor-pill-online-text {
+  color: var(--color-text-muted, #6b7280);
+  font-size: 12px;
+  flex: 0 0 auto;
+}
+
+.executor-pill-error {
+  margin-bottom: 8px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: #fef2f2;
+  color: #b91c1c;
+  font-size: 12px;
+}
+
+.executor-pill-tasks-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 6px;
+  font-size: 12px;
+  color: var(--color-text-muted, #6b7280);
+}
+
+.executor-pill-tasks-count {
+  font-variant-numeric: tabular-nums;
+  font-weight: 500;
+  color: var(--color-text-strong, #111827);
+}
+
+.executor-pill-task-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 260px;
+  overflow-y: auto;
+}
+
+.executor-pill-task-item {
+  padding: 6px 8px;
+  border: 1px solid var(--color-border, #d1d5db);
+  border-radius: 6px;
+  background: var(--color-bg-muted, #f9fafb);
+}
+
+.executor-pill-task-desc {
+  font-size: 12px;
+  color: var(--color-text-strong, #111827);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  margin-bottom: 2px;
+}
+
+.executor-pill-task-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  font-size: 11px;
+  color: var(--color-text-muted, #6b7280);
+  align-items: center;
+}
+
+.executor-pill-task-id {
+  font-family: ui-monospace, monospace;
+  opacity: 0.7;
+}
+
+.executor-pill-task-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.executor-pill-task-status--running {
+  color: #059669;
+}
+
+.executor-pill-task-status--done {
+  color: var(--color-text-muted, #6b7280);
+}
+
+.executor-pill-task-status--failed {
+  color: #b91c1c;
+}
+
+.executor-pill-spin {
+  animation: composer-executor-spin 0.9s linear infinite;
+}
+
+@keyframes composer-executor-spin {
+  to { transform: rotate(360deg); }
+}
+
+.executor-pill-tasks-empty {
+  font-size: 12px;
+  color: var(--color-text-muted, #6b7280);
+  padding: 8px 0;
+  text-align: center;
+}
+
+.executor-pill-footer {
+  margin-top: 8px;
+  font-size: 11px;
+  color: var(--color-text-subtle, #9ca3af);
+  text-align: right;
+}

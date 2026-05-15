@@ -35,6 +35,9 @@ import ConversationList from '../components/ConversationList';
 import FlowtaskProjectDetailPage from '../components/FlowtaskProjectDetailPage.jsx';
 import ChatMessagesThread from '../components/ChatMessagesThread.jsx';
 import ComposerContextRing from '../components/ComposerContextRing.jsx';
+import AttachmentPreviewModal from '../flops-chat-ui/AttachmentPreviewModal.jsx';
+import ComposerExecutorPill from '../components/ComposerExecutorPill.jsx';
+import { Paperclip } from 'lucide-react';
 import MiniSlateComposer from '../components/MiniSlateComposer.jsx';
 import CowriterDocPane from '../components/CowriterDocPane.jsx';
 import CowriterFlowDocTreeSidebar from '../components/CowriterFlowDocTreeSidebar.jsx';
@@ -435,6 +438,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   const [agentIds, setAgentIds] = useState([]);
   /** 对话信息弹窗：null 关闭；有值时展示该摘要并联拉记忆 */
   const [conversationInfoSummary, setConversationInfoSummary] = useState(null);
+  const [attachmentsPreviewOpen, setAttachmentsPreviewOpen] = useState(false);
   const [draftAgentId, setDraftAgentId] = useState(null);
   const [draftAgentProfile, setDraftAgentProfile] = useState({ display_name: '', call_name: '' });
   const [agentMenuOpen, setAgentMenuOpen] = useState(false);
@@ -2100,9 +2104,13 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       bound_agent_id: conversation.bound_agent_id,
       agent_profile: conversation.agent_profile,
       memory_impressions: conversation.memory_impressions,
-      attachments: Array.isArray(conversation.attachments) ? conversation.attachments : [],
     });
   }, [conversationId, conversationFetchLoading, conversation]);
+
+  const conversationAttachmentsList = useMemo(
+    () => (conversationAttachmentsMap ? Array.from(conversationAttachmentsMap.values()) : []),
+    [conversationAttachmentsMap],
+  );
 
   const composerAgentLabel = useMemo(() => {
     const fromProf = (conversation?.agent_profile?.display_name || '').trim();
@@ -4239,6 +4247,13 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         summary={conversationInfoSummary}
         agentIds={agentIds}
       />
+      <AttachmentPreviewModal
+        open={attachmentsPreviewOpen}
+        onClose={() => setAttachmentsPreviewOpen(false)}
+        attachments={conversationAttachmentsList}
+        initialIndex={0}
+        agentLabel={composerAgentLabel}
+      />
       <div className="chat-main">
         {routeFlowtaskProjectId ? (
           <FlowtaskProjectDetailPage
@@ -4701,6 +4716,29 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                             />
                           ) : null}
                         </div>
+                        {(() => {
+                          const md = Array.isArray(conversation?.mentioned_devices)
+                            ? conversation.mentioned_devices
+                            : [];
+                          const ids = md
+                            .map((r) => String(r?.device_id || '').trim())
+                            .filter(Boolean);
+                          return ids.length > 0 ? (
+                            <ComposerExecutorPill deviceIds={ids} getAuthHeaders={getAuthHeaders} />
+                          ) : null;
+                        })()}
+                        {conversationAttachmentsMap && conversationAttachmentsMap.size > 0 ? (
+                          <button
+                            type="button"
+                            className="chat-composer-attachments-pill"
+                            onClick={() => setAttachmentsPreviewOpen(true)}
+                            title={`本对话共 ${conversationAttachmentsMap.size} 个附件，点击查看`}
+                            aria-label={`本对话附件 ${conversationAttachmentsMap.size} 个`}
+                          >
+                            <Paperclip size={13} aria-hidden="true" />
+                            <span>{conversationAttachmentsMap.size}</span>
+                          </button>
+                        ) : null}
                         {composerContextMeter ? (
                           <UsageHoverTooltip
                             content={composerContextMeter.hoverDetail}
