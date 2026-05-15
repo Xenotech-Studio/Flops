@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useAuthContext } from '../userSystem/app/index.js';
 import { getConfig } from '../userSystem/config.js';
+import { obtainCaptcha, isCaptchaCanceled } from '../utils/captcha.js';
 import './Login.css';
 
 const EMAIL_RE = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
@@ -85,7 +86,18 @@ export default function Register() {
     }
     setSending(true);
     try {
-      const data = await postJSON('/auth/send_email_code', { email: target });
+      let captchaCreds;
+      try {
+        captchaCreds = await obtainCaptcha();
+      } catch (err) {
+        if (isCaptchaCanceled(err)) return;
+        throw err;
+      }
+      const data = await postJSON('/auth/send_email_code', {
+        email: target,
+        captcha_ticket: captchaCreds.ticket,
+        captcha_randstr: captchaCreds.randstr,
+      });
       startCooldown(data?.cooldown || 60);
       setInfo('验证码已发送，请查收邮箱（含垃圾箱）');
     } catch (err) {

@@ -5,7 +5,7 @@ import json
 import logging
 import re
 
-from fastapi import Depends, HTTPException
+from fastapi import Depends, HTTPException, Request
 
 from . import code_store
 
@@ -18,7 +18,25 @@ def _is_valid_email(email: str) -> bool:
     return bool(email and len(email) < 256 and EMAIL_RE.match(email))
 
 
-def register_auth_verify_routes(app, *, notifier, get_current_user_id):
+def _client_ip(req: Request) -> str:
+    """Flops 部署在 Nginx 反代后；FastAPI 直接读 request.client.host 会是 127.0.0.1。
+    优先 X-Forwarded-For 第一段（链路最前端的真实客户端）。"""
+    forwarded = req.headers.get("x-forwarded-for") if req else None
+    if forwarded:
+        ip = forwarded.split(",")[0].strip()
+        if ip:
+            return ip
+    return req.client.host if (req and req.client) else ""
+
+
+def register_auth_verify_routes(
+    app,
+    *,
+    notifier,
+    get_current_user_id,
+    captcha_verifier=None,
+    captcha_app_id=None,
+):
     """
     注册自助注册相关 API 路由。
 
@@ -27,6 +45,8 @@ def register_auth_verify_routes(app, *, notifier, get_current_user_id):
     参数:
       notifier: 实现 send_email_code(to, code) 的对象。
       get_current_user_id: FastAPI 依赖项，bind_email 用它解析 Bearer token。
+      captcha_verifier: 实现 verify(ticket, randstr, user_ip)->bool 的对象；None = 跳过 captcha。
+      captcha_app_id: 公开给前端的 captcha 业务 ID（纯数字）；None 表示前端跳过 captcha。
     """
 
     def _redis():
@@ -35,11 +55,31 @@ def register_auth_verify_routes(app, *, notifier, get_current_user_id):
             raise HTTPException(status_code=500, detail="redis_user 未初始化")
         return r
 
+    @app.get("/api/auth/config")
+    async def auth_config():
+        """前端启动时拉一次：知不知道要弹 captcha + 用哪个 AppId。"""
+        return {
+            "captcha_enabled": captcha_verifier is not None and captcha_app_id is not None,
+            "captcha_app_id": captcha_app_id,
+        }
+
     @app.post("/api/auth/send_email_code")
-    async def send_email_code(payload: dict):
+    async def send_email_code(payload: dict, request: Request):
         email = (payload.get("email") or "").strip().lower()
         if not _is_valid_email(email):
             raise HTTPException(status_code=400, detail="邮箱格式不正确")
+
+        # 人机验证（captcha 未配置时直接放行；防滥用仍靠下面的频次限速兜底）
+        if captcha_verifier is not None:
+            ticket = (payload.get("captcha_ticket") or "").strip()
+            randstr = (payload.get("captcha_randstr") or "").strip()
+            if not ticket or not randstr:
+                raise HTTPException(status_code=400, detail="缺少人机验证凭据")
+            ok = captcha_verifier.verify(
+                ticket=ticket, randstr=randstr, user_ip=_client_ip(request)
+            )
+            if not ok:
+                raise HTTPException(status_code=400, detail="人机验证未通过，请重试")
 
         r = _redis()
         if code_store.email_taken(r, email):
