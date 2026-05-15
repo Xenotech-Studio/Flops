@@ -69,7 +69,16 @@ def register_auth_verify_routes(
         if not _is_valid_email(email):
             raise HTTPException(status_code=400, detail="邮箱格式不正确")
 
-        # 人机验证（captcha 未配置时直接放行；防滥用仍靠下面的频次限速兜底）
+        # 先做 Redis 侧的廉价检查 —— 别让用户解了 captcha 才发现冷却中或邮箱已占。
+        # captcha 校验放在最后，且仅在所有 Redis 检查通过后执行；daily 计数也在 captcha 通过后才加，
+        # 这样匿名脚本无法仅靠重复打 API 就把某个邮箱的日上限刷爆来锁人。
+        r = _redis()
+        if code_store.email_taken(r, email):
+            raise HTTPException(status_code=400, detail="该邮箱已被注册")
+        if code_store.cooldown_active(r, email):
+            raise HTTPException(status_code=429, detail="发送过于频繁，请稍后再试")
+
+        # 人机验证（captcha 未配置时直接放行；防滥用仍靠 cooldown / daily limit 兜底）
         if captcha_verifier is not None:
             ticket = (payload.get("captcha_ticket") or "").strip()
             randstr = (payload.get("captcha_randstr") or "").strip()
@@ -81,11 +90,6 @@ def register_auth_verify_routes(
             if not ok:
                 raise HTTPException(status_code=400, detail="人机验证未通过，请重试")
 
-        r = _redis()
-        if code_store.email_taken(r, email):
-            raise HTTPException(status_code=400, detail="该邮箱已被注册")
-        if code_store.cooldown_active(r, email):
-            raise HTTPException(status_code=429, detail="发送过于频繁，请稍后再试")
         if code_store.incr_daily(r, email) > code_store.DAILY_SEND_LIMIT:
             raise HTTPException(status_code=429, detail="该邮箱今日发送次数已达上限")
 
