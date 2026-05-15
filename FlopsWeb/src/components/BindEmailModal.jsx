@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { getConfig } from '../userSystem/config.js';
 import { getAuthHeaders } from '../userSystem/app/utils.js';
+import { obtainCaptcha, isCaptchaCanceled } from '../utils/captcha.js';
 import './BindEmailModal.css';
 
 const EMAIL_RE = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
@@ -107,7 +108,18 @@ export default function BindEmailModal({ open, onClose, user, onSaved }) {
     if (sameAsCurrent) return setError('新邮箱与当前邮箱相同');
     setSending(true);
     try {
-      const data = await postJSON('/auth/send_email_code', { email: target });
+      let captchaCreds;
+      try {
+        captchaCreds = await obtainCaptcha();
+      } catch (err) {
+        if (isCaptchaCanceled(err)) return;
+        throw err;
+      }
+      const data = await postJSON('/auth/send_email_code', {
+        email: target,
+        captcha_ticket: captchaCreds.ticket,
+        captcha_randstr: captchaCreds.randstr,
+      });
       startCooldown(data?.cooldown || 60);
       setInfo('验证码已发送，请查收邮箱（含垃圾箱）');
     } catch (err) {

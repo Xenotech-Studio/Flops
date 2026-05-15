@@ -7,7 +7,7 @@
       "会话根 meta 新增 mentioned_devices 清单，记录对话用过的全部执行端；老对话已回填",
       "新增 /api/local_executor/{id}/bg_tasks，把执行端当前后台任务实时透传给前端 hover 卡片",
       "会话根 meta 新增对话附件清单，用户上传 / agent 工具上传双向接入；老对话已回填",
-      "邮箱接口 /api/auth/*：自助注册 + 老用户补绑/改绑（bind_email），共享验证码流",
+      "邮箱接口 /api/auth/*：注册 + 补绑/改绑邮箱，发码前接腾讯云 CAPTCHA 人机验证",
       "未先 read 就 edit/write/patch doc 时，从流式中途就拦掉模型，不再等它写完整段 markdown",
       "edit_doc_as_md 不再因 read_doc 把 _ 转成 \\_ 而 old_string not found",
       "自适应思考：全模型默认开思考，按各模型实际能力调整可用强度，推理过程实时流回前端",

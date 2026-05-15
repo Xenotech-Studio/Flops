@@ -15984,10 +15984,17 @@ register_user_apis(app, register_redis_init=False, file_to_url=file_to_url)
 # 必须在 register_user_apis 之后，借用其 app.state.redis_user。
 from auth_verify import register_auth_verify_routes
 from auth_verify.notifier import build_default_notifier
+from auth_verify.captcha import build_default_verifier as _build_captcha_verifier
+try:
+    from config import FLOPS_CAPTCHA_APP_ID as _CAPTCHA_APP_ID  # type: ignore
+except Exception:
+    _CAPTCHA_APP_ID = None
 register_auth_verify_routes(
     app,
     notifier=build_default_notifier(),
     get_current_user_id=get_current_user_id,
+    captcha_verifier=_build_captcha_verifier(),
+    captcha_app_id=_CAPTCHA_APP_ID,
 )
 
 

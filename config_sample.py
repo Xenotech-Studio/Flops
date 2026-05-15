@@ -75,6 +75,16 @@ ADMIN_USER_IDS = ("steven",)
 # FLOPS_SES_SUBJECT = "Flops 验证码"
 
 # --------------------
+# 腾讯云 CAPTCHA — 注册/补绑邮箱前的人机验证
+# --------------------
+# 控制台「我的验证」开通后拿 CaptchaAppId（纯数字）+ AppSecretKey。
+# 前端用 turing.captcha.qcloud.com/TJCaptcha.js 弹窗拿 ticket/randstr，
+# 后端用 DescribeCaptchaResult 验证票据。共用上方 TENCENT_SECRET_* 做 HTTP 签名。
+# 任一缺失 → 后端自动跳过 captcha 校验，仅靠 send_email_code 的频次限速兜底。
+# FLOPS_CAPTCHA_APP_ID = 0                   # 控制台拿到的纯数字 ID
+# FLOPS_CAPTCHA_APP_SECRET = "your-app-secret"
+
+# --------------------
 # SerpAPI Key（search_mode=serpapi 时使用，支持 Google/Bing/DuckDuckGo 等）
 # --------------------
 # SERPAPI_API_KEY = "your-serpapi-key"
