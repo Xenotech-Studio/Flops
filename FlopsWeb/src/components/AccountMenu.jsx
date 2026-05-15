@@ -6,6 +6,7 @@ import {
   Info,
   KeyRound,
   LogOut,
+  Mail,
   Monitor,
   Shield,
   Settings,
@@ -17,6 +18,7 @@ import {
   ChangePasswordModal,
   AccountSecurityModal,
 } from '../userSystem/app/index.js';
+import BindEmailModal from './BindEmailModal.jsx';
 import { settingsSectionHref } from '../constants/settingsNavigation.js';
 import './AccountMenu.css';
 
@@ -50,6 +52,7 @@ export default function AccountMenu({
   const [profileOpen, setProfileOpen] = useState(false);
   const [passwordOpen, setPasswordOpen] = useState(false);
   const [securityOpen, setSecurityOpen] = useState(false);
+  const [bindEmailOpen, setBindEmailOpen] = useState(false);
   const menuRef = useRef(null);
 
   useEffect(() => {
@@ -226,6 +229,22 @@ export default function AccountMenu({
               className="account-menu-profile-button"
               onClick={() => {
                 setOpen(false);
+                setBindEmailOpen(true);
+              }}
+            >
+              <span className="account-menu-dropdown-icon" aria-hidden>
+                <Mail size={18} strokeWidth={2} />
+              </span>
+              <span className="account-menu-dropdown-label">
+                {user?.email ? '改绑邮箱' : '绑定邮箱'}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              className="account-menu-profile-button"
+              onClick={() => {
+                setOpen(false);
                 setPasswordOpen(true);
               }}
             >
@@ -284,6 +303,13 @@ export default function AccountMenu({
         onClose={() => setSecurityOpen(false)}
         userId={user?.id != null ? String(user.id) : ''}
         onRevokedCurrentSession={checkAuth}
+      />
+
+      <BindEmailModal
+        open={bindEmailOpen}
+        onClose={() => setBindEmailOpen(false)}
+        user={user}
+        onSaved={async () => { await checkAuth(); }}
       />
     </div>
   );
