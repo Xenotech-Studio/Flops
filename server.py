@@ -15980,11 +15980,15 @@ async def delete_conversation(conversation_id: str, user_id: str = Depends(get_c
 # 注入 file_to_url（来自 flow_upload）让头像上传不再走 user_system 内置 cos_upload 兼容回退。
 register_user_apis(app, register_redis_init=False, file_to_url=file_to_url)
 
-# 自助注册（邮箱验证码）：/api/auth/send_email_code、verify_email_code、register。
+# 自助注册（邮箱验证码）：/api/auth/send_email_code、verify_email_code、register、bind_email。
 # 必须在 register_user_apis 之后，借用其 app.state.redis_user。
 from auth_verify import register_auth_verify_routes
 from auth_verify.notifier import build_default_notifier
-register_auth_verify_routes(app, notifier=build_default_notifier())
+register_auth_verify_routes(
+    app,
+    notifier=build_default_notifier(),
+    get_current_user_id=get_current_user_id,
+)
 
 
 def _apply_uvicorn_default_graceful_shutdown() -> None:

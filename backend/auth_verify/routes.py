@@ -1,11 +1,11 @@
-"""自助注册的三段式路由：发码 / 验码 / 落库。"""
+"""自助注册的三段式路由：发码 / 验码 / 落库；以及老用户补绑/改绑邮箱。"""
 
 import datetime
 import json
 import logging
 import re
 
-from fastapi import HTTPException
+from fastapi import Depends, HTTPException
 
 from . import code_store
 
@@ -18,7 +18,7 @@ def _is_valid_email(email: str) -> bool:
     return bool(email and len(email) < 256 and EMAIL_RE.match(email))
 
 
-def register_auth_verify_routes(app, *, notifier):
+def register_auth_verify_routes(app, *, notifier, get_current_user_id):
     """
     注册自助注册相关 API 路由。
 
@@ -26,6 +26,7 @@ def register_auth_verify_routes(app, *, notifier):
 
     参数:
       notifier: 实现 send_email_code(to, code) 的对象。
+      get_current_user_id: FastAPI 依赖项，bind_email 用它解析 Bearer token。
     """
 
     def _redis():
@@ -130,4 +131,51 @@ def register_auth_verify_routes(app, *, notifier):
         return {
             "message": "User registered successfully",
             "user": {k: v for k, v in user_data.items() if k != "password"},
+        }
+
+    @app.post("/api/auth/bind_email")
+    async def bind_email(payload: dict, user_id: str = Depends(get_current_user_id)):
+        """老用户补绑（user 无 email）/ 改绑邮箱。
+
+        前置：前端先走 send_email_code → verify_email_code 拿到 verify_token。
+        本端只负责消费 token，把 user.email 写新值并切换 email_index。
+        """
+        email_in = (payload.get("email") or "").strip().lower()
+        token = payload.get("verify_token") or ""
+        if not _is_valid_email(email_in):
+            raise HTTPException(status_code=400, detail="邮箱格式不正确")
+        if not token:
+            raise HTTPException(status_code=400, detail="缺少邮箱验证 token")
+
+        r = _redis()
+        key = f"user:{user_id}"
+        raw = r.get(key)
+        if not raw:
+            raise HTTPException(status_code=404, detail="用户不存在")
+        user = json.loads(raw)
+        old_email = (user.get("email") or "").strip().lower()
+
+        # 消费 token —— 一次性
+        bound_email = code_store.consume_token(r, token)
+        if not bound_email or bound_email != email_in:
+            raise HTTPException(status_code=400, detail="邮箱未通过验证或验证已过期")
+
+        # 抢 race：再核一次新邮箱是否被别人拿走（自己持有则继续）
+        owner_raw = r.get(code_store.EMAIL_INDEX_PREFIX + email_in)
+        if owner_raw is not None:
+            owner = owner_raw.decode("utf-8") if isinstance(owner_raw, bytes) else owner_raw
+            if owner != user_id:
+                raise HTTPException(status_code=400, detail="该邮箱已被注册")
+
+        # 落库 + 切索引
+        user["email"] = email_in
+        r.set(key, json.dumps(user).encode("utf-8"))
+        if old_email and old_email != email_in:
+            r.delete(code_store.EMAIL_INDEX_PREFIX + old_email)
+        code_store.set_email_index(r, email_in, user_id)
+
+        return {
+            "ok": True,
+            "email": email_in,
+            "previous_email": old_email or None,
         }
