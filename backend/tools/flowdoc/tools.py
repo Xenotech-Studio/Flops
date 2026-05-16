@@ -9,6 +9,11 @@ from collections import defaultdict
 from datetime import datetime, timezone
 from typing import Dict, List, Optional, Set, Tuple
 
+import os
+import re
+import uuid
+from urllib.parse import unquote, urlparse
+
 from tools.flowdoc.client import (
     create_document,
     create_tree_item,
@@ -21,6 +26,7 @@ from tools.flowdoc.client import (
 )
 from tools.flowdoc.crawler import crawl_export_doc, crawl_import_to_doc
 from common.output_truncate import truncate_tool_output
+from flow_upload import copy_object_to_cos_url, DEFAULT_BUCKET, DEFAULT_REGION
 
 logger = logging.getLogger(__name__)
 
@@ -374,6 +380,7 @@ TOOL_EDIT_DOC_AS_MD = {
             "可加长上下文或 replace_all=true。new_string 可为空表示删除。"
             "成功时返回 change_digest（替换点前后 Markdown 文摘与被删/被插预览，便于理解纯删除等改动）；"
             "affected_blocks 含 top_level_index（0-based 顶层块序号）供客户端在 blockId 漂移时滚动到大致位置。"
+            "若要在 new_string 里插入文件附件，先用 doc_attach_file_from_url 把源 URL 转存到该文档，直接复用对话域 URL 会让资源跟着对话一起消失。"
         ),
         "parameters": {
             "type": "object",
@@ -438,6 +445,37 @@ TOOL_PATCH_DOC_AS_MD = {
                 },
             },
             "required": ["doc_id", "edits"],
+        },
+    },
+}
+
+TOOL_DOC_ATTACH_FILE_FROM_URL = {
+    "type": "function",
+    "function": {
+        "name": "doc_attach_file_from_url",
+        "description": (
+            "把一个 COS HTTPS 直链（含本对话用户/Agent 已上传的附件链接）转存为该文档名下的附件，"
+            "返回**文档域**新 URL 与可直接复制进 markdown 的卡片 / 内联两种片段。"
+            "**插入文档前必须先经本工具**：直接复用对话域链接（CHAT_FILES/）会让资源跟着对话生命周期，文档侧拿到的就成了悬挂链接。"
+            "得到的 markdown_card / markdown_inline 字段可原样塞进 edit_doc_as_md 的 new_string。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "doc_id": {
+                    "type": "string",
+                    "description": "要把附件挂到的文档 ID（document 节点）。",
+                },
+                "source_url": {
+                    "type": "string",
+                    "description": "源文件的 COS 直链（*.myqcloud.com），可以是对话里现有的附件、之前工具上传过的文件等。",
+                },
+                "filename": {
+                    "type": "string",
+                    "description": "可选。新文件在文档下的显示文件名；不填则从 source_url 末段推断。",
+                },
+            },
+            "required": ["doc_id", "source_url"],
         },
     },
 }
@@ -1162,3 +1200,138 @@ async def doc_manage_subdoc_handler(
             "message": "已删除该内嵌文档。",
         }
     )
+
+
+def _cos_url_to_source_key(url: str) -> Optional[Tuple[str, str, str]]:
+    """
+    解析 *.cos.<region>.myqcloud.com 直链 → (bucket, region, key)。
+    非 myqcloud 主机或路径为空返回 None。
+    """
+    if not isinstance(url, str) or not url.strip():
+        return None
+    try:
+        u = urlparse(url.strip())
+    except Exception:
+        return None
+    host = (u.hostname or "").lower()
+    if not host.endswith(".myqcloud.com"):
+        return None
+    # 形如 <bucket>.cos.<region>.myqcloud.com
+    m = re.match(r"^([a-z0-9\-]+)\.cos\.([a-z0-9\-]+)\.myqcloud\.com$", host)
+    if not m:
+        return None
+    bucket = m.group(1)
+    region = m.group(2)
+    key = unquote((u.path or "").lstrip("/"))
+    if not key:
+        return None
+    return bucket, region, key
+
+
+_SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._\-一-鿿()\[\]]")
+
+
+def _safe_attachment_basename(raw: str, fallback_from_key: str = "") -> str:
+    base = (raw or "").rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+    base = base.strip() or fallback_from_key.rsplit("/", 1)[-1] or "file.bin"
+    base = _SAFE_NAME_RE.sub("_", base)
+    if not base or base in (".", ".."):
+        base = "file.bin"
+    if len(base) > 120:
+        # 保留扩展名再截断主体
+        stem, _, ext = base.rpartition(".")
+        if stem and ext and len(ext) <= 12:
+            base = stem[: 120 - len(ext) - 1] + "." + ext
+        else:
+            base = base[:120]
+    return base
+
+
+def _flopsfile_title(display: str, mime_type: Optional[str], size_bytes: Optional[int]) -> str:
+    mt = (mime_type or "").strip()
+    sz = str(size_bytes) if isinstance(size_bytes, int) and size_bytes >= 0 else ""
+    title = f"flopsfile:{display}:{mt}:{sz}"
+    # 末尾连续 ':' 去掉，跟前端 fileAttachmentToMarkdown 保持一致
+    return re.sub(r":+$", "", title)
+
+
+def _md_link(label: str, url: str, title: str) -> str:
+    safe_label = (label or "attachment").replace("]", r"\]")
+    return f"[{safe_label}]({url} \"{title}\")"
+
+
+async def doc_attach_file_from_url_handler(
+    doc_id: str,
+    source_url: str,
+    *,
+    base_url: str,
+    auth_header: str,
+    filename: Optional[str] = None,
+) -> dict:
+    """
+    把一个 *.myqcloud.com 上的对象复制到 DOC_ATTACHMENTS/<doc_id>/ 下，
+    返回文档域新 URL 与可直接复制进 markdown 的卡片 / 内联两种片段。
+    要求调用者对该 doc 有访问权（通过 FlowDoc API 校验）。
+    """
+    did = (doc_id or "").strip()
+    src = (source_url or "").strip()
+    if not did:
+        return {"success": False, "error": "doc_id is required"}
+    if not src:
+        return {"success": False, "error": "source_url is required"}
+
+    parsed = _cos_url_to_source_key(src)
+    if not parsed:
+        return {"success": False, "error": "source_url must be a *.myqcloud.com COS direct link"}
+    src_bucket, src_region, src_key = parsed
+
+    # 用 get_item 校验：能取到说明当前 user 有该节点的读权限
+    try:
+        item = await get_item(base_url, auth_header, did)
+    except Exception as e:
+        return {"success": False, "error": f"无法访问文档 {did}: {e}"}
+    item_type = str((item or {}).get("type") or "").lower()
+    if item_type and item_type not in ("document", "paper"):
+        return {"success": False, "error": f"doc_id 指向的不是文档（type={item_type}）"}
+
+    fn_input = (filename or "").strip()
+    base_name = _safe_attachment_basename(fn_input or src_key.rsplit("/", 1)[-1])
+    ts = datetime.now(timezone.utc).astimezone().strftime("%y%m%d%H%M")
+    prefix = uuid.uuid4().hex[:8]
+    object_name = f"{prefix}_{ts}_{base_name}"
+    folder_name = f"DOC_ATTACHMENTS/{did}"
+
+    try:
+        cp = copy_object_to_cos_url(
+            src_key,
+            folder_name=folder_name,
+            object_name=object_name,
+            bucket=DEFAULT_BUCKET,
+            source_bucket=src_bucket,
+            source_region=src_region,
+        )
+    except Exception as e:
+        logger.exception("doc_attach_file_from_url: copy failed")
+        return {"success": False, "error": f"COS copy 失败: {e}"}
+
+    new_url = str(cp.get("url") or "")
+    if not new_url:
+        return {"success": False, "error": "COS copy 未返回新 URL"}
+    size_bytes = cp.get("size_bytes") if isinstance(cp.get("size_bytes"), int) else None
+    mime_type = cp.get("mime_type") if isinstance(cp.get("mime_type"), str) else None
+
+    title_card = _flopsfile_title("card", mime_type, size_bytes)
+    title_inline = _flopsfile_title("inline", mime_type, size_bytes)
+    return {
+        "success": True,
+        "url": new_url,
+        "filename": base_name,
+        "mime_type": mime_type,
+        "size_bytes": size_bytes,
+        "markdown_card": _md_link(base_name, new_url, title_card),
+        "markdown_inline": _md_link(base_name, new_url, title_inline),
+        "message": (
+            "已转存到文档命名空间（DOC_ATTACHMENTS/）。"
+            "把 markdown_card 或 markdown_inline 整段塞进 edit_doc_as_md 的 new_string 即可。"
+        ),
+    }

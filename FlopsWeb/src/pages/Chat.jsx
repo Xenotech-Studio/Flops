@@ -35,7 +35,7 @@ import ConversationList from '../components/ConversationList';
 import FlowtaskProjectDetailPage from '../components/FlowtaskProjectDetailPage.jsx';
 import ChatMessagesThread from '../components/ChatMessagesThread.jsx';
 import ComposerContextRing from '../components/ComposerContextRing.jsx';
-import AttachmentPreviewModal from '../flops-chat-ui/AttachmentPreviewModal.jsx';
+import AttachmentPreviewModal from '../flowdoc-editor-core/AttachmentPreviewModal.jsx';
 import ComposerExecutorPill from '../components/ComposerExecutorPill.jsx';
 import { Paperclip } from 'lucide-react';
 import MiniSlateComposer from '../components/MiniSlateComposer.jsx';
