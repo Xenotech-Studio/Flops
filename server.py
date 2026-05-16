@@ -252,6 +252,7 @@ from tools.flowdoc.tools import (
     TOOL_CREATE_DOC_FROM_MD,
     TOOL_CREATE_FOLDER,
     TOOL_DELETE_DOC,
+    TOOL_DOC_ATTACH_FILE_FROM_URL,
     TOOL_DOC_CREATE_SUBDOC,
     TOOL_DOC_MANAGE_SUBDOC,
     TOOL_EDIT_DOC_AS_MD,
@@ -265,6 +266,7 @@ from tools.flowdoc.tools import (
     create_doc_from_md_handler,
     create_folder_handler,
     delete_doc_handler,
+    doc_attach_file_from_url_handler,
     doc_create_subdoc_handler,
     doc_manage_subdoc_handler,
     edit_doc_as_md_handler,
@@ -1004,6 +1006,7 @@ def init_tool_registry():
     register_tool("/tools/flowdoc", "write_doc_as_md", TOOL_WRITE_DOC_AS_MD, write_doc_as_md_handler)
     register_tool("/tools/flowdoc", "edit_doc_as_md", TOOL_EDIT_DOC_AS_MD, edit_doc_as_md_handler)
     register_tool("/tools/flowdoc", "patch_doc_as_md", TOOL_PATCH_DOC_AS_MD, patch_doc_as_md_handler)
+    register_tool("/tools/flowdoc", "doc_attach_file_from_url", TOOL_DOC_ATTACH_FILE_FROM_URL, doc_attach_file_from_url_handler)
     register_tool(
         "/tools/flowdoc",
         "doc_paper_get_sections",
@@ -2856,6 +2859,26 @@ async def execute_tool(
                         )
                         if isinstance(result, dict) and result.get("success"):
                             _flowdoc_clear_read_ok(user_id, conversation_id, doc_id)
+            elif function_name == "doc_attach_file_from_url":
+                base_url, auth_header = _get_flowdoc_config(
+                    user_id, conversation_id, flops_authorization=flops_authorization
+                )
+                if not base_url:
+                    result = {"success": False, "error": "未配置 FLOWDOC_API_BASE_URL"}
+                elif not auth_header:
+                    result = {"success": False, "error": "未配置 FlowDoc 认证"}
+                else:
+                    args = arguments if isinstance(arguments, dict) else {}
+                    doc_id = (args.get("doc_id") or "") or ""
+                    source_url = (args.get("source_url") or "") or ""
+                    fn = args.get("filename") if isinstance(args.get("filename"), str) else None
+                    result = await handler(
+                        doc_id=doc_id,
+                        source_url=source_url,
+                        base_url=base_url,
+                        auth_header=auth_header,
+                        filename=fn,
+                    )
             elif function_name == "doc_paper_get_sections":
                 base_url, auth_header = _get_flowdoc_config(
                     user_id, conversation_id, flops_authorization=flops_authorization
