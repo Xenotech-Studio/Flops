@@ -161,6 +161,7 @@ FlopsDesktop/upload-config.json
 # Secrets and credentials
 backend/secrets/*
 !backend/secrets/README.md
+!backend/secrets/steven.pub
 *.pem
 *.key
 *.crt
