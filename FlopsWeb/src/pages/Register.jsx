@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useAuthContext } from '../userSystem/app/index.js';
 import { getConfig } from '../userSystem/config.js';
+import { prepareSRPCredentials } from '../userSystem/index.js';
 import { obtainCaptcha, isCaptchaCanceled } from '../utils/captcha.js';
 import { setCooldown as persistCooldown, remainingCooldown } from '../utils/cooldownStorage.js';
 import './Login.css';
@@ -163,9 +164,13 @@ export default function Register() {
         return;
       }
       const token = await ensureVerifyToken();
+      // 客户端就把明文 → SRP 三件套；服务端不接触明文
+      const { salt, verifier, envelope } = await prepareSRPCredentials(id, password);
       await postJSON('/auth/register', {
         id,
-        password,
+        srp_salt: salt,
+        srp_verifier: verifier,
+        password_envelope: envelope,
         email: target,
         verify_token: token,
       });

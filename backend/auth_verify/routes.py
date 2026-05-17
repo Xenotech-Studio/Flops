@@ -131,15 +131,25 @@ def register_auth_verify_routes(
     @app.post("/api/auth/register")
     async def register(payload: dict):
         user_id = (payload.get("id") or "").strip()
-        password = payload.get("password") or ""
         email_in = (payload.get("email") or "").strip().lower()
         token = payload.get("verify_token") or ""
+
+        # 新前端走 SRP 三件套；老前端可能只发 password 明文（迁移期兼容）
+        srp_salt = (payload.get("srp_salt") or "").strip()
+        srp_verifier = (payload.get("srp_verifier") or "").strip()
+        password_envelope = (payload.get("password_envelope") or "").strip()
+        password = payload.get("password") or ""
+
+        srp_complete = bool(srp_salt and srp_verifier and password_envelope)
+        if not srp_complete and not password:
+            raise HTTPException(status_code=400, detail="缺少密码（srp 三件套或明文 password）")
 
         if not user_id:
             raise HTTPException(status_code=400, detail="用户ID 不能为空")
         if ":" in user_id:
             raise HTTPException(status_code=400, detail="用户ID 不能包含冒号")
-        if len(password) < 6:
+        if password and len(password) < 6:
+            # 明文兜底路径仍保留 6 位下限；SRP 路径下密码强度由前端自己把关
             raise HTTPException(status_code=400, detail="密码至少 6 位")
         if not _is_valid_email(email_in):
             raise HTTPException(status_code=400, detail="邮箱格式不正确")
@@ -156,13 +166,19 @@ def register_auth_verify_routes(
         if not bound_email or bound_email != email_in:
             raise HTTPException(status_code=400, detail="邮箱未通过验证或验证已过期")
 
-        # 落库 —— 字段形态与 user_system 的 /api/user POST 一致
         user_data = {
             "id": user_id,
-            "password": password,
             "email": email_in,
             "created_at": datetime.datetime.utcnow().isoformat() + "Z",
         }
+        if srp_complete:
+            user_data["srp_salt"] = srp_salt
+            user_data["srp_verifier"] = srp_verifier
+            user_data["password_envelope"] = password_envelope
+        else:
+            # 老路径：留明文 password，等 migrate_plaintext_to_srp 脚本去转
+            user_data["password"] = password
+
         # 再次防 race：登记前最后再核一次 key 与邮箱索引
         if r.exists(f"user:{user_id}"):
             raise HTTPException(status_code=400, detail="该用户ID 已被占用")
@@ -172,9 +188,11 @@ def register_auth_verify_routes(
         r.set(f"user:{user_id}", json.dumps(user_data).encode("utf-8"))
         code_store.set_email_index(r, email_in, user_id)
 
+        # 出参隐藏所有敏感字段（password / verifier / envelope）
+        sensitive = {"password", "srp_verifier", "password_envelope"}
         return {
             "message": "User registered successfully",
-            "user": {k: v for k, v in user_data.items() if k != "password"},
+            "user": {k: v for k, v in user_data.items() if k not in sensitive},
         }
 
     @app.post("/api/auth/bind_email")
