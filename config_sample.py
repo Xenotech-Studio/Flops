@@ -4,6 +4,14 @@
 # OpenRouter API Key
 LITELLM_OPENROUTER_API_KEY = "sk-xxx"
 
+# --------------------
+# Boss recovery 密钥（FlowUserSystem SRP + envelope）
+# --------------------
+# 私钥绝对路径（仅本地解密 envelope 时用；服务端运行不需要）。
+# 真实值放在本地 config.py，**绝不进仓库**，避免泄露服务器目录结构。
+# 公钥 (steven.pub) 可入仓库（公开无害），各 server 默认从 backend/secrets/steven.pub 读。
+# BOSS_RECOVERY_PRIVATE_KEY_PATH = "/path/to/your/local/steven.key"
+
 # MiniMax API Key（可选，用于可选模型列表中的 MiniMax M2 / M2.1 / M2.5 等）
 # MINIMAX_API_KEY = "sk-xxx"
 
