@@ -1,9 +1,17 @@
-/* 折叠态视觉对齐工具卡的 collapsed 行：11px 小灰字 + 一枚 Brain icon。 */
+/* 折叠态视觉对齐工具卡的 collapsed 行：11px 小灰字 + 一枚 Brain icon。
+   颜色与「工具包行」(.tool-package-nav-line) 统一：light 用 #9ca3af，dark 用同一变量。
+   margin-top: -4 与「工具包行」的 -4 对称，让两者在 wrap (gap:8) 里距上方间距都为 4px。
+   首块（紧跟 .bubble-role）由下面 :first-child 规则 reset 为 0，配合 chat-ui.css 里
+   wrap.margin-top:6 → 距 Flops 角色名 6px，避免贴顶。 */
 .thinking-block {
-  margin: 2px 0 0;
+  margin: -4px 0 0;
   font-size: 11px;
-  color: #5f5f6a;
+  color: #9ca3af;
   line-height: 1.5;
+}
+
+.tool-cards-wrap > .thinking-block:first-child {
+  margin-top: 0;
 }
 
 
@@ -106,7 +114,7 @@
 
 @media (prefers-color-scheme: dark) {
   .thinking-block {
-    color: #8b949e;
+    color: var(--color-text-muted, #8b949e);
   }
   .thinking-block-toggle:hover {
     background: rgba(255, 255, 255, 0.06);
@@ -118,7 +126,7 @@
 }
 
 html[data-theme="dark"] .thinking-block {
-  color: #8b949e;
+  color: var(--color-text-muted);
 }
 html[data-theme="dark"] .thinking-block-toggle:hover {
   background: rgba(255, 255, 255, 0.06);
