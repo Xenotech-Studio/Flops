@@ -1,5 +1,12 @@
 [
   {
+    "version": "0.1.4",
+    "date": "2026-05-17",
+    "changes": [
+      "用户密码改 SRP-6a + boss 公钥 envelope：传输 / 存储均无明文，仅私钥可恢复原文"
+    ]
+  },
+  {
     "version": "0.1.3",
     "date": "2026-05-17",
     "changes": [
