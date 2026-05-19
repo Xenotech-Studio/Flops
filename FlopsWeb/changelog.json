@@ -3,6 +3,7 @@
     "version": "0.1.4",
     "date": "2026-05-19",
     "changes": [
+      "所有 API 自带 X-Client-Platform/Version，服务器判定过旧版本时全屏弹强制升级遮罩",
       "助手 markdown 图片限宽圆角，命中对话附件时右上角浮按钮可开预览",
       "登录 / 注册 / 改密走 SRP-6a，密码明文不出本地；只有 boss 私钥能恢复原文"
     ]
