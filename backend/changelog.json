@@ -3,6 +3,7 @@
     "version": "0.1.4",
     "date": "2026-05-18",
     "changes": [
+      "新增客户端最低支持版本网关：低于 min_supported_versions.json 阈值的请求返回 426，引导各端走自己的升级路径",
       "系统提示词补 conda_env / venv 参数用法引导，agent 不再手拼 conda run / activate",
       "用户密码改 SRP-6a + boss 公钥 envelope：传输 / 存储均无明文，仅私钥可恢复原文"
     ]

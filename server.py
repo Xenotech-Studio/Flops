@@ -3213,6 +3213,56 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+
+# -------------------- 客户端最低支持版本网关 --------------------
+# 任何请求若带 X-Client-Platform + X-Client-Version 头、且低于
+# backend/min_supported_versions.json 中该 platform 的阈值，直接返回 426。
+# 客户端在网络层拦截 426 → 弹强制升级遮罩，避免旧端继续打老 schema。
+from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.responses import JSONResponse
+from common.client_compat import is_client_version_supported, get_min_supported_versions
+
+# 兜底接口（即便客户端被网关锁住，这些路径仍要能访问）
+_CLIENT_COMPAT_BYPASS_PREFIXES = (
+    "/api/server-info",
+    "/api/client/compatibility",
+    "/api/executor/compatibility",
+    "/api/about/components",
+    "/api/releases/",
+)
+
+
+class _ClientVersionGate(BaseHTTPMiddleware):
+    async def dispatch(self, request, call_next):
+        path = request.url.path or ""
+        if any(path.startswith(p) for p in _CLIENT_COMPAT_BYPASS_PREFIXES):
+            return await call_next(request)
+        platform = request.headers.get("x-client-platform")
+        version = request.headers.get("x-client-version")
+        if platform:
+            ok, minimum, msg = is_client_version_supported(platform, version)
+            if not ok:
+                return JSONResponse(
+                    status_code=426,
+                    content={
+                        "detail": msg,
+                        "platform": platform,
+                        "min_supported_version": minimum,
+                        "reported_version": (version or "").strip(),
+                    },
+                )
+        return await call_next(request)
+
+
+app.add_middleware(_ClientVersionGate)
+
+
+@app.get("/api/client/compatibility")
+async def api_client_compatibility():
+    """公开：返回各前端平台的最低支持版本表，供客户端自检 / 关于面板展示。"""
+    return {"min_supported_versions": get_min_supported_versions()}
+
+
 app.include_router(resource_node_api_router)
 
 # ── Extracted routers ─────────────────────────────────────────────────────────
