@@ -416,6 +416,12 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   const [loading, setLoading] = useState(false);
   /** 切换侧边栏会话时拉取 GET /conversations/:id 的过渡态，避免先高亮侧栏仍显示上一会话内容 */
   const [conversationFetchLoading, setConversationFetchLoading] = useState(false);
+  /**
+   * 加密对话本机无法解密时的状态机：null=正常；'no_kuser'=本机没 K_user 需重登；
+   * 'derive_failed'=K_user 存在但派 K_conv 失败（密文坏 / K_user 不匹配）；
+   * 'no_kconv_blob'=server 没回 k_conv_blob（数据异常）。
+   */
+  const [encryptedConvLockedReason, setEncryptedConvLockedReason] = useState(null);
   /** 上滚分页：全量条数、当前视窗首条在全量 messages 中的下标、是否还有更早 */
   const [messageWindowMeta, setMessageWindowMeta] = useState(null);
   const [loadingOlderMessages, setLoadingOlderMessages] = useState(false);
@@ -798,6 +804,11 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
 
   useEffect(() => {
     setStreamingContinuesLastAssistant(false);
+  }, [conversationId]);
+
+  // 换 conv 时把"本机无 K_user / 加密锁定"状态清掉，避免遗留到下一条对话
+  useEffect(() => {
+    setEncryptedConvLockedReason(null);
   }, [conversationId]);
 
   useEffect(() => {
@@ -1661,15 +1672,27 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       let kConv = getCachedKConv(convData.id);
       if (!kConv && convData.k_conv_blob) {
         const kUserStr = window.localStorage?.getItem('flops_kUser');
-        if (kUserStr) {
+        if (!kUserStr) {
+          // 本机无 K_user → 弹模态引导重登。继续保持 messages 是 sentinel 状态
+          setEncryptedConvLockedReason('no_kuser');
+          return convData;
+        }
+        try {
           const kUserBytes = base64ToBytes(kUserStr);
           kConv = deriveKConvFromBlob(convData.k_conv_blob, kUserBytes);
           setCachedKConv(convData.id, kConv);
+        } catch (e) {
+          // K_user 在但派不出 K_conv（密文坏 / K_user 错） —— 同样弹模态
+          setEncryptedConvLockedReason('derive_failed');
+          console.error('[encrypted conv] K_conv 派生失败:', e?.message || e);
+          return convData;
         }
       }
       if (kConv) {
         convData.messages = convData.messages.map((m) => decryptMessageLocal(m, kConv));
-      } else {
+      } else if (!convData.k_conv_blob) {
+        // server 没回 k_conv_blob 也无 cache —— 这条 conv 数据有问题
+        setEncryptedConvLockedReason('no_kconv_blob');
         console.warn('[encrypted conv] no K_conv available (cache empty + no k_conv_blob in payload)');
       }
     } catch (e) {
@@ -4921,6 +4944,73 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         </>
         )}
       </div>
+      {encryptedConvLockedReason ? (
+        <div
+          role="presentation"
+          onClick={() => setEncryptedConvLockedReason(null)}
+          style={{
+            position: 'fixed', inset: 0, zIndex: 9999,
+            background: 'rgba(0,0,0,0.45)',
+            display: 'flex', alignItems: 'center', justifyContent: 'center',
+          }}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              width: 'min(440px, 92vw)',
+              background: 'var(--color-surface, #fff)',
+              color: 'var(--color-text-primary, #222)',
+              borderRadius: 12,
+              padding: '24px 28px',
+              boxShadow: '0 12px 36px rgba(0,0,0,0.25)',
+            }}
+          >
+            <h2 style={{ margin: '0 0 12px', fontSize: '1.05rem' }}>此对话已加密</h2>
+            <p style={{ margin: '0 0 16px', fontSize: '0.9rem', lineHeight: 1.55, color: 'var(--color-text-muted, #555)' }}>
+              {encryptedConvLockedReason === 'no_kuser' && (
+                <>本机暂未持有加密主密钥（K_user）。请重新登录以解锁加密对话。</>
+              )}
+              {encryptedConvLockedReason === 'derive_failed' && (
+                <>本机 K_user 与此对话的密钥不匹配（可能是不同账号登录或本地数据损坏）。请重新登录。</>
+              )}
+              {encryptedConvLockedReason === 'no_kconv_blob' && (
+                <>服务端未返回对话密钥包（k_conv_blob）。该对话数据可能异常，请联系管理员。</>
+              )}
+            </p>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+              <button
+                type="button"
+                onClick={() => setEncryptedConvLockedReason(null)}
+                style={{
+                  padding: '6px 16px', borderRadius: 6, border: '1px solid var(--color-border-secondary, #ddd)',
+                  background: 'transparent', cursor: 'pointer', fontSize: '0.875rem',
+                }}
+              >
+                先关闭
+              </button>
+              {encryptedConvLockedReason !== 'no_kconv_blob' && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    // 清本地凭据 + 跳登录页（authStorage.clear 会顺手清 K_user / K_conv 缓存）
+                    try { authStorage.clear(); } catch {}
+                    window.location.href = '/login';
+                  }}
+                  style={{
+                    padding: '6px 16px', borderRadius: 6, border: 'none',
+                    background: 'var(--color-primary, #2b6cff)', color: 'var(--color-white, #fff)',
+                    cursor: 'pointer', fontSize: '0.875rem',
+                  }}
+                >
+                  重新登录
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }
