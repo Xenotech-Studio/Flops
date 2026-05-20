@@ -168,13 +168,15 @@ export default function Register() {
       // k_user_blob：KDK 包的 K_user，server 只存不解
       // k_user_b64：本机 K_user 明文（base64），login 后会再次走 K_user materialize
       //             逻辑落盘到 localStorage，这里不重复落盘以避免顺序问题
-      const { salt, verifier, envelope, k_user_blob } = await prepareSRPCredentials(id, password);
+      const { salt, verifier, envelope, k_user_blob, k_user_envelope } = await prepareSRPCredentials(id, password);
       await postJSON('/auth/register', {
         id,
         srp_salt: salt,
         srp_verifier: verifier,
         password_envelope: envelope,
         k_user_blob,
+        // Tier 3 recovery：K_user 用 steven.pub 包的 envelope。server 只存不解
+        k_user_envelope,
         email: target,
         verify_token: token,
       });
