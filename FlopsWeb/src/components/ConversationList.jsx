@@ -1921,7 +1921,7 @@ export default function ConversationList({
               role="menuitem"
               onClick={() => {
                 setNewChatMenuOpen(false);
-                onNewChat?.({ encrypted: true });
+                onNewChat?.({ encrypted: false });
               }}
               style={{
                 display: 'flex', alignItems: 'center', gap: 8, width: '100%',
@@ -1932,11 +1932,11 @@ export default function ConversationList({
               onMouseEnter={(e) => { e.currentTarget.style.background = 'var(--color-hover, #f4f4f6)'; }}
               onMouseLeave={(e) => { e.currentTarget.style.background = 'transparent'; }}
             >
-              <span aria-hidden style={{ fontSize: '0.95rem' }}>🔒</span>
-              <span>新建加密对话</span>
+              <span aria-hidden style={{ fontSize: '0.95rem' }}>📝</span>
+              <span>新建明文对话（legacy）</span>
             </button>
             <div style={{ padding: '4px 12px 8px', fontSize: '0.72rem', color: 'var(--color-text-muted, #888)', lineHeight: 1.4 }}>
-              消息 / 工具调用 / 思考全部端到端加密，server 即便被拖库也看不到原文。
+              默认新对话已是端到端加密。明文对话仅用于公开分享 / 调试等场景：消息会以明文存 server。
             </div>
           </div>
         ) : null}
