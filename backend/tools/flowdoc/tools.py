@@ -373,13 +373,14 @@ TOOL_EDIT_DOC_AS_MD = {
     "function": {
         "name": "edit_doc_as_md",
         "description": (
-            "对文档 Markdown 做一次精确字符串替换（read-modify-write：先导出再写回）。**改已有文档时的默认手段**；勿改用 write_doc_as_md 除非符合该工具的少数例外。"
-            "**本调用前必须刚 read_doc 过同一 doc_id**；"
-            "历史里的 read_doc 不算，正文可能已变。old_string 从**最近一次** read_doc 的 markdown 原样复制。**read 成功后应直接调本工具**，中间不要长篇复述文档或向用户解释计划。服务端会做**有界**容错：弯/直引号、尾部换行差异、NBSP 与空格、"
-            "零宽字符剥离、常见全角/半角标点（如 ！与 !）。默认 replace_all=false：匹配须在文中**唯一**，否则失败；"
-            "可加长上下文或 replace_all=true。new_string 可为空表示删除。"
-            "成功时返回 change_digest（替换点前后 Markdown 文摘与被删/被插预览，便于理解纯删除等改动）；"
-            "affected_blocks 含 top_level_index（0-based 顶层块序号）供客户端在 blockId 漂移时滚动到大致位置。"
+            "对文档 Markdown 做一次精确替换（read-modify-write：先导出再写回）。**改已有文档时的默认手段**；勿改用 write_doc_as_md 除非符合其少数例外。"
+            "**本调用前必须刚 read_doc 过同一 doc_id**；历史里的 read_doc 不算（正文可能已变）。**read 成功后应直接调本工具**，中间不要长篇复述文档或向用户解释计划。"
+            "\n两种模式二选一（互斥）：\n"
+            "• **精确模式**：传 old_string，必须**逐字符**从最近一次 read_doc 的 markdown 复制（含每一处空行、缩进、列表项之间的空白），适合小幅、定位明确的修改。\n"
+            "• **锚点模式**：传 prefix + suffix，服务端在 read_doc 正文里唯一锁定 [prefix..suffix] **含两端**的整段并整体替换为 new_string。适合大段重写——只需对齐两端字面，中间不用 1:1 复述。每端尽量 ≥30 字 / 跨 ≥1 个换行以保证唯一。\n"
+            "服务端对 old_string / prefix / suffix 都做**有界**归一化：弯/直引号、尾部换行、NBSP 与空格、零宽字符剥离、常见全角/半角标点（如 ！与 !）。\n"
+            "默认 replace_all=false：精确模式要求 old_string 唯一；锚点模式要求 (prefix→最近 suffix) 配对**只产生 1 段不同区间**，多匹配则拒绝并回报候选位置，让你重选更具区分度的锚。\n"
+            "new_string 可为空表示删除。成功时返回 change_digest（替换点前后 Markdown 文摘与被删/被插预览）、edit_mode、matched_old_string、affected_blocks（含 top_level_index 供客户端 blockId 漂移时滚动定位）。"
             "若要在 new_string 里插入文件附件，先用 doc_attach_file_from_url 把源 URL 转存到该文档，直接复用对话域 URL 会让资源跟着对话一起消失。"
         ),
         "parameters": {
@@ -388,19 +389,27 @@ TOOL_EDIT_DOC_AS_MD = {
                 "doc_id": {"type": "string", "description": "要编辑的文档 ID。"},
                 "old_string": {
                     "type": "string",
-                    "description": "要被替换的原文片段；默认须在文中唯一出现一次（除非 replace_all=true）。尽量用能唯一锚定的最短连续片段（通常 2～4 行上下文即可）。",
+                    "description": "【精确模式】要被替换的原文片段，须逐字符从最近 read_doc 的 markdown 复制；默认须在文中唯一（除非 replace_all=true）。与 prefix/suffix 互斥。",
+                },
+                "prefix": {
+                    "type": "string",
+                    "description": "【锚点模式】要替换区间的**开头锚**，须从 read_doc 正文逐字符复制。与 suffix 同时给出，整段 [prefix..suffix] 含两端会被 new_string 替换。建议 ≥30 字 / 跨 ≥1 换行。",
+                },
+                "suffix": {
+                    "type": "string",
+                    "description": "【锚点模式】要替换区间的**结尾锚**，须从 read_doc 正文逐字符复制；服务端会为每个 prefix 起点配最近的 suffix。建议 ≥30 字 / 跨 ≥1 换行。",
                 },
                 "new_string": {
                     "type": "string",
-                    "description": "替换后的文本；空字符串表示删除 old_string 匹配段。须与 old_string 不同。",
+                    "description": "替换后的文本；空字符串表示删除整段匹配。须与匹配文本不同。锚点模式下 **整段包含 prefix/suffix 都会被替换**——如需保留任一锚字面，在 new_string 里写回。",
                 },
                 "replace_all": {
                     "type": "boolean",
-                    "description": "为 true 时替换所有 old_string 出现；为 false（默认）时要求 old_string 在文中恰好出现一次。",
+                    "description": "为 true 时替换所有出现（精确模式：所有 old_string；锚点模式：所有不同的配对区间）；为 false（默认）要求恰好 1 处匹配。",
                     "default": False,
                 },
             },
-            "required": ["doc_id", "old_string", "new_string"],
+            "required": ["doc_id", "new_string"],
         },
     },
 }
@@ -412,9 +421,10 @@ TOOL_PATCH_DOC_AS_MD = {
         "description": (
             "多处局部替换时优先用本工具，**勿**为图方便改用 write_doc_as_md 整篇覆盖。"
             "**本调用前必须刚 read_doc 过同一 doc_id**（历史 read 可能过时）。read 成功后**直接调本工具**，勿先输出大段自然语言。按顺序在同一文档上应用多处替换；任一步失败则**整次不写回**。"
-            "每项默认 replace_all=false：old_string 须在**当前步骤**剩余正文中唯一出现（与 edit_doc_as_md 相同的有界归一）；"
-            "也可对单项设 replace_all=true。勿让后一步的 old 仅落在此前某步 new 插入的文本中（会失败）。"
-            "成功时返回 change_digests（与 edits 顺序对应的文摘，含每项替换点前后片段与预览）。"
+            "每项二选一：要么传 old_string（精确模式），要么传 prefix + suffix（锚点模式，唯一锁定 [prefix..suffix] 含两端的整段后替换）。"
+            "每项默认 replace_all=false：精确模式要求 old_string 在当步剩余正文中唯一；锚点模式要求配对区间在当步剩余正文中恰好 1 段。"
+            "也可对单项设 replace_all=true。勿让后一步的匹配段仅落在此前某步 new 插入的文本中（会失败）。"
+            "成功时返回 change_digests（与 edits 顺序对应的文摘，含每项替换点前后片段、预览与 edit_mode）。"
         ),
         "parameters": {
             "type": "object",
@@ -428,19 +438,27 @@ TOOL_PATCH_DOC_AS_MD = {
                         "properties": {
                             "old_string": {
                                 "type": "string",
-                                "description": "要被替换的原文片段；默认须在当步正文中唯一（除非该项 replace_all=true）。",
+                                "description": "【精确模式】要被替换的原文片段，须从最近 read_doc 逐字符复制。与 prefix/suffix 互斥。",
+                            },
+                            "prefix": {
+                                "type": "string",
+                                "description": "【锚点模式】要替换区间的开头锚（与 suffix 同时给出，整段含两端会被替换）；逐字符复制自 read_doc。",
+                            },
+                            "suffix": {
+                                "type": "string",
+                                "description": "【锚点模式】要替换区间的结尾锚；逐字符复制自 read_doc。",
                             },
                             "new_string": {
                                 "type": "string",
-                                "description": "替换后的文本；可为空表示删除。须与 old_string 不同。",
+                                "description": "替换后的文本；可为空表示删除。须与匹配文本不同。",
                             },
                             "replace_all": {
                                 "type": "boolean",
-                                "description": "为 true 时该项替换所有出现；默认 false。",
+                                "description": "为 true 时该项替换所有匹配段；默认 false（要求恰好 1 段）。",
                                 "default": False,
                             },
                         },
-                        "required": ["old_string", "new_string"],
+                        "required": ["new_string"],
                     },
                 },
             },
@@ -761,6 +779,103 @@ def _resolve_old_string_in_document(haystack: str, needle: str, *, replace_all: 
     return None
 
 
+def _resolve_anchor_range_in_document(
+    haystack: str, prefix: str, suffix: str, *, replace_all: bool
+) -> Tuple[Optional[List[Tuple[int, int]]], Optional[str]]:
+    """
+    锚点模式：用 prefix + suffix 唯一锁定区间 [prefix..suffix]（含两端）。
+    返回 (ranges, error)。ranges 中每项是 (start, end) 在 haystack 中的字节范围；
+    replace_all=false 时仅在唯一配对成功才返回 1 段，否则错误信息中带候选预览。
+    复用 _old_string_search_candidates 的有界容错。
+    """
+    if not (isinstance(prefix, str) and isinstance(suffix, str)) or prefix == "" or suffix == "":
+        return None, "anchor mode requires non-empty prefix and suffix"
+
+    p_cands = sorted(dict.fromkeys(_old_string_search_candidates(prefix)), key=len, reverse=True)
+    s_cands = sorted(dict.fromkeys(_old_string_search_candidates(suffix)), key=len, reverse=True)
+
+    def _all_positions(pat: str) -> List[int]:
+        out: List[int] = []
+        if not pat:
+            return out
+        i = haystack.find(pat)
+        while i >= 0:
+            out.append(i)
+            i = haystack.find(pat, i + 1)
+        return out
+
+    # 按 (前缀+后缀) 综合长度优先，命中即停（更长候选 = 更贴近原文）
+    chosen_ranges: Optional[List[Tuple[int, int]]] = None
+    chosen_p: Optional[str] = None
+    chosen_s: Optional[str] = None
+    pair_order: List[Tuple[int, str, str]] = []
+    for p_cand in p_cands:
+        for s_cand in s_cands:
+            pair_order.append((len(p_cand) + len(s_cand), p_cand, s_cand))
+    pair_order.sort(key=lambda t: t[0], reverse=True)
+
+    for _w, p_cand, s_cand in pair_order:
+        p_positions = _all_positions(p_cand)
+        if not p_positions:
+            continue
+        s_positions = _all_positions(s_cand)
+        if not s_positions:
+            continue
+        regions: List[Tuple[int, int]] = []
+        si = 0
+        for pp in p_positions:
+            pend = pp + len(p_cand)
+            while si < len(s_positions) and s_positions[si] < pend:
+                si += 1
+            if si >= len(s_positions):
+                break
+            sp = s_positions[si]
+            regions.append((pp, sp + len(s_cand)))
+        uniq = sorted(set(regions))
+        if uniq:
+            chosen_ranges = uniq
+            chosen_p = p_cand
+            chosen_s = s_cand
+            break
+
+    if not chosen_ranges:
+        return None, (
+            "anchor pair not found: prefix and/or suffix missing from document, or no suffix "
+            "occurs after a prefix. Server applied same bounded fixes as old_string mode "
+            "(quotes, NBSP, zero-width, full/half-width punctuation). "
+            "Copy the exact text — including leading/trailing spaces and newlines — from the latest read_doc markdown."
+        )
+
+    if not replace_all and len(chosen_ranges) > 1:
+        previews = []
+        for s, e in chosen_ranges[:5]:
+            head = haystack[s : s + 60].replace("\n", " ⏎ ")
+            line = haystack.count("\n", 0, s) + 1
+            previews.append(f"  - line {line} (chars {s}..{e}): '{head}...'")
+        more = "" if len(chosen_ranges) <= 5 else f"\n  (and {len(chosen_ranges) - 5} more)"
+        return None, (
+            f"anchor pair matches {len(chosen_ranges)} distinct regions; refusing to edit. "
+            "Use a longer/more specific prefix or suffix, or set replace_all=true.\n"
+            + "\n".join(previews) + more
+        )
+
+    return chosen_ranges, None
+
+
+def _splice_replacements(haystack: str, ranges: List[Tuple[int, int]], new_s: str) -> str:
+    """按字节范围把 ranges 内的内容整体替换为 new_s（一次性 build，避免 .replace 二次定位的歧义）。"""
+    pieces: List[str] = []
+    last = 0
+    for s, e in sorted(ranges):
+        if s < last:
+            raise ValueError(f"overlapping ranges: prev_end={last}, next_start={s}")
+        pieces.append(haystack[last:s])
+        pieces.append(new_s)
+        last = e
+    pieces.append(haystack[last:])
+    return "".join(pieces)
+
+
 def _occurrence_count(haystack: str, needle: str) -> int:
     if not needle:
         return 0
@@ -804,23 +919,94 @@ async def read_doc_handler(
     return await crawl_export_doc(base_url, doc_id, access_token, timeout_ms=timeout_ms, headless=headless)
 
 
-def _pair_old_new_from_payload(payload: dict, field_prefix: str = "") -> Tuple[Optional[str], Optional[str], Optional[str]]:
-    """从工具参数解析 old_string / new_string，兼容 oldText / newText。返回 (old, new, error_msg)。"""
-    old_s = payload.get("old_string") if payload.get("old_string") is not None else payload.get("oldText")
-    if old_s is None:
-        return None, None, f"Missing {field_prefix or 'old_string'}"
-    old_s = str(old_s)
-    if old_s == "":
-        return None, None, (f"{field_prefix}: " if field_prefix else "") + "old_string must be non-empty"
+def _parse_edit_spec_from_payload(
+    payload: dict, field_prefix: str = ""
+) -> Tuple[Optional[dict], Optional[str]]:
+    """
+    从工具参数解析编辑规格。两种互斥模式：
+      - exact：必填 old_string（兼容 oldText），整段精确替换。
+      - anchor：必填 prefix + suffix，服务端在 read_doc 正文里唯一锁定 [prefix..suffix]（含两端）。
+    new_string（兼容 newText）可为空表示删除。返回 (spec, error)。
+    spec 形如 {"mode": "exact"|"anchor", "new_string": str, ...mode-specific...}。
+    """
+    pp = f"{field_prefix}: " if field_prefix else ""
+
+    raw_old = payload.get("old_string")
+    if raw_old is None:
+        raw_old = payload.get("oldText")
+    raw_prefix = payload.get("prefix")
+    raw_suffix = payload.get("suffix")
+
+    has_old = raw_old is not None and str(raw_old) != ""
+    has_pref = raw_prefix is not None and str(raw_prefix) != ""
+    has_suff = raw_suffix is not None and str(raw_suffix) != ""
+    has_anchor = has_pref or has_suff
+
+    if has_old and has_anchor:
+        return None, f"{pp}provide either old_string OR (prefix + suffix), not both"
+    if not has_old and not has_anchor:
+        return None, f"{pp}missing old_string (exact mode) or prefix+suffix (anchor mode)"
+    if has_anchor and not (has_pref and has_suff):
+        return None, f"{pp}anchor mode requires BOTH prefix and suffix (non-empty)"
+
     if "new_string" in payload:
-        new_s = payload["new_string"]
+        raw_new = payload["new_string"]
     elif "newText" in payload:
-        new_s = payload["newText"]
+        raw_new = payload["newText"]
     else:
-        return None, None, f"Missing {field_prefix or 'new_string'}"
-    if new_s is None:
-        new_s = ""
-    return old_s, str(new_s), None
+        return None, f"{pp}missing new_string"
+    if raw_new is None:
+        raw_new = ""
+    new_s = str(raw_new)
+
+    if has_old:
+        return {"mode": "exact", "old_string": str(raw_old), "new_string": new_s}, None
+    return {
+        "mode": "anchor",
+        "prefix": str(raw_prefix),
+        "suffix": str(raw_suffix),
+        "new_string": new_s,
+    }, None
+
+
+def _resolve_edit_spec_in_document(
+    haystack: str, spec: dict, *, replace_all: bool
+) -> Tuple[Optional[List[Tuple[int, int]]], Optional[str]]:
+    """
+    根据 spec.mode 返回 haystack 中要被替换的 (start, end) 范围列表（与 _splice_replacements 配套使用）。
+    exact 模式下与现有 _resolve_old_string_in_document 等价（含有界容错），单段返回一个范围；
+    若 replace_all=true 且 exact 模式命中多次，会逐个出现位置返回。
+    """
+    mode = spec.get("mode")
+    if mode == "exact":
+        actual = _resolve_old_string_in_document(haystack, spec["old_string"], replace_all=replace_all)
+        if actual is None:
+            return None, (
+                "old_string not found, or matched more than once while replace_all is false. "
+                "Server tries bounded fixes: curly vs straight quotes, trailing newlines, NBSP vs space, "
+                "stripping zero-width chars, common full/half-width punctuation (e.g. ！ vs !). "
+                "Prefer copying the exact substring from the latest read_doc markdown, "
+                "use a longer unique anchor / replace_all=true, "
+                "or switch to anchor mode (prefix + suffix) to skip the verbatim middle."
+            )
+        # 收集 actual 在 haystack 中的所有出现位置
+        ranges: List[Tuple[int, int]] = []
+        start = 0
+        L = len(actual)
+        while True:
+            i = haystack.find(actual, start)
+            if i < 0:
+                break
+            ranges.append((i, i + L))
+            start = i + L
+            if not replace_all:
+                break
+        return ranges, None
+    if mode == "anchor":
+        return _resolve_anchor_range_in_document(
+            haystack, spec["prefix"], spec["suffix"], replace_all=replace_all
+        )
+    return None, f"unknown edit spec mode: {mode!r}"
 
 
 async def write_doc_as_md_handler(
@@ -837,16 +1023,33 @@ async def write_doc_as_md_handler(
 
 async def edit_doc_as_md_handler(
     doc_id: str,
-    old_string: str,
     new_string: str,
     *,
     base_url: str,
     auth_header: str,
+    old_string: Optional[str] = None,
+    prefix: Optional[str] = None,
+    suffix: Optional[str] = None,
     replace_all: bool = False,
     export_timeout_ms: int = 30000,
     import_timeout_ms: int = 45000,
 ) -> dict:
-    """导出 Markdown → 按 old_string 精确替换 → 再整篇写回（默认要求 old_string 唯一）。"""
+    """
+    导出 Markdown → 按 spec（old_string 精确 / prefix+suffix 锚点）唯一定位 → 整篇写回。
+    两种模式互斥；anchor 模式下匹配区间含两端。默认要求唯一匹配。
+    """
+    spec, spec_err = _parse_edit_spec_from_payload(
+        {
+            "old_string": old_string,
+            "prefix": prefix,
+            "suffix": suffix,
+            "new_string": new_string,
+        }
+    )
+    if spec_err:
+        return {"success": False, "error": spec_err}
+    assert spec is not None
+
     access_token = _extract_access_token(auth_header)
     exported = await crawl_export_doc(
         base_url, doc_id, access_token, timeout_ms=export_timeout_ms, headless=True
@@ -856,31 +1059,22 @@ async def edit_doc_as_md_handler(
     content = exported.get("markdown")
     if not isinstance(content, str):
         return {"success": False, "error": "导出结果缺少 markdown 字段"}
-    if old_string == "":
-        return {"success": False, "error": "old_string must be non-empty"}
-    if old_string == new_string:
-        return {"success": False, "error": "No changes: old_string and new_string are identical."}
-    actual_old = _resolve_old_string_in_document(content, old_string, replace_all=replace_all)
-    if actual_old is None:
-        return {
-            "success": False,
-            "error": (
-                "old_string not found, or matched more than once while replace_all is false. "
-                "Server tries bounded fixes: curly vs straight quotes, trailing newlines, NBSP vs space, "
-                "stripping zero-width chars, common full/half-width punctuation (e.g. ！ vs !). "
-                "Prefer copying the exact substring from the latest read_doc markdown, "
-                "or use a longer unique anchor / replace_all=true."
-            ),
-        }
-    if actual_old == new_string:
+
+    ranges, resolve_err = _resolve_edit_spec_in_document(content, spec, replace_all=replace_all)
+    if ranges is None:
+        return {"success": False, "error": resolve_err}
+
+    matched_olds = [content[s:e] for s, e in ranges]
+    if all(m == spec["new_string"] for m in matched_olds):
         return {"success": False, "error": "No changes: new_string equals the matched text."}
-    occ = _occurrence_count(content, actual_old)
-    new_content = content.replace(actual_old, new_string) if replace_all else content.replace(actual_old, new_string, 1)
-    if replace_all:
-        imp = await crawl_import_to_doc(
-            base_url, doc_id, new_content, access_token, timeout_ms=import_timeout_ms
-        )
-    else:
+
+    new_content = _splice_replacements(content, ranges, spec["new_string"])
+    # 单段且匹配子串在全文中唯一 → 走带 edit_old_string 的快路径让 import 端做精准定位
+    actual_old = matched_olds[0]
+    single_region_unique = (
+        len(ranges) == 1 and content.count(actual_old) == 1
+    )
+    if single_region_unique and not replace_all:
         imp = await crawl_import_to_doc(
             base_url,
             doc_id,
@@ -888,26 +1082,33 @@ async def edit_doc_as_md_handler(
             access_token,
             timeout_ms=import_timeout_ms,
             edit_old_string=actual_old,
-            edit_new_string=new_string,
+            edit_new_string=spec["new_string"],
+        )
+    else:
+        imp = await crawl_import_to_doc(
+            base_url, doc_id, new_content, access_token, timeout_ms=import_timeout_ms
         )
     if not imp.get("success"):
         return imp
-    replaced_n = occ if replace_all else 1
+
+    replaced_n = len(ranges)
     out = {
         "success": True,
         "message": (
             f"Edit applied ({replaced_n} occurrence(s) replaced)."
-            if replace_all
+            if replaced_n > 1
             else "Edit applied (single occurrence replaced)."
         ),
+        "edit_mode": spec["mode"],
         "replace_all": replace_all,
         "occurrences_replaced": replaced_n,
+        "matched_old_string": actual_old,
     }
     ab = imp.get("affected_block_ids")
     out["affected_block_ids"] = ab if isinstance(ab, list) else []
     abx = imp.get("affected_blocks")
     out["affected_blocks"] = abx if isinstance(abx, list) else []
-    out["change_digest"] = _markdown_change_digest(content, actual_old, new_string)
+    out["change_digest"] = _markdown_change_digest(content, actual_old, spec["new_string"])
     return out
 
 
@@ -938,33 +1139,30 @@ async def patch_doc_as_md_handler(
     for i, ed in enumerate(edits):
         if not isinstance(ed, dict):
             return {"success": False, "error": f"edits[{i}] must be an object"}
-        old_s, new_s, err = _pair_old_new_from_payload(ed, field_prefix=f"edits[{i}]")
+        spec, err = _parse_edit_spec_from_payload(ed, field_prefix=f"edits[{i}]")
         if err:
             return {"success": False, "error": err}
-        if old_s == new_s:
-            return {"success": False, "error": f"edits[{i}]: old_string and new_string are identical."}
+        assert spec is not None
+        new_s = spec["new_string"]
         replace_all_i = _parse_replace_all_flag(ed.get("replace_all"))
-        actual_old = _resolve_old_string_in_document(current, old_s, replace_all=replace_all_i)
-        if actual_old is None:
-            return {
-                "success": False,
-                "error": (
-                    f"edits[{i}]: old_string not found in current document, or not unique while replace_all is false "
-                    "(same bounded normalization as edit_doc_as_md: quotes, trailing newlines, NBSP, "
-                    "zero-width chars, common full/half-width punctuation)."
-                ),
-            }
-        if actual_old == new_s:
+        ranges, r_err = _resolve_edit_spec_in_document(current, spec, replace_all=replace_all_i)
+        if ranges is None:
+            return {"success": False, "error": f"edits[{i}]: {r_err}"}
+        matched_olds = [current[s:e] for s, e in ranges]
+        if all(m == new_s for m in matched_olds):
             return {"success": False, "error": f"edits[{i}]: new_string equals matched text (no change)."}
-        conflict = _patch_old_conflicts_with_previous_new_strings(actual_old, applied_new_strings, i)
-        if conflict:
-            return {"success": False, "error": conflict}
+        # 每个匹配段都不得落在此前某次 new 插入的文本里
+        for m in matched_olds:
+            conflict = _patch_old_conflicts_with_previous_new_strings(m, applied_new_strings, i)
+            if conflict:
+                return {"success": False, "error": conflict}
+        actual_old = matched_olds[0]
         d = _markdown_change_digest(current, actual_old, new_s)
         d["edit_index"] = i
+        d["edit_mode"] = spec["mode"]
+        d["matched_old_string"] = actual_old
         change_digests.append(d)
-        current = (
-            current.replace(actual_old, new_s) if replace_all_i else current.replace(actual_old, new_s, 1)
-        )
+        current = _splice_replacements(current, ranges, new_s)
         applied_new_strings.append(new_s)
     imp = await crawl_import_to_doc(
         base_url, doc_id, current, access_token, timeout_ms=import_timeout_ms
