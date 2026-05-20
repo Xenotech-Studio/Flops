@@ -1666,6 +1666,62 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     setCowriterPaneWidth((w) => clampCowriterPaneWidthPx(w, chatBodyRowWidthPx, cowriterChromeTextPreset));
   }, [cowriterChromeTextPreset, cowriterVisible, chatBodyRowWidthPx]);
 
+  /** Phase 5：把当前明文对话升级为加密。客户端现场：
+   *   1) 生成 K_conv + K_user 包成 k_conv_blob
+   *   2) 把所有 messages 的 content / tool_calls / reasoning_* 全部 AES-GCM(K_conv) 加密
+   *   3) POST /api/conversations/{id}/upgrade_to_encrypted { k_conv_blob, messages }
+   *   4) 成功后 setCachedKConv + refetchConversationCanonical 重载
+   */
+  const upgradeCurrentConvToEncrypted = useCallback(async () => {
+    if (!conversation || !conversation.id) return;
+    if (conversation.encrypted) return;
+    if (!window.confirm('把当前对话升级为端到端加密？\n\n升级后历史消息会重新以密文存 server；加密后无法回退到明文。')) return;
+    const cid = conversation.id;
+    try {
+      const kUserStr = window.localStorage?.getItem('flops_kUser');
+      if (!kUserStr) throw new Error('本机无 K_user，请先重新登录');
+      const sdk = await import('../userSystem/index.js');
+      const kUserBytes = sdk.base64ToBytes(kUserStr);
+      const { kConvBytes, kConvBlobB64 } = sdk.generateKConvAndBlob(kUserBytes);
+      // 加密每条 message 的 content / tool_calls / reasoning_*
+      const FIELDS = [
+        ['content', 'content_ciphertext'],
+        ['tool_calls', 'tool_calls_ciphertext'],
+        ['reasoning_content', 'reasoning_content_ciphertext'],
+        ['reasoning_seconds', 'reasoning_seconds_ciphertext'],
+      ];
+      const encMessages = (conversation.messages || []).map((m) => {
+        if (!m || typeof m !== 'object') return m;
+        const out = { ...m };
+        for (const [pk, ck] of FIELDS) {
+          if (!(pk in out)) continue;
+          const value = out[pk];
+          delete out[pk];
+          const ptBytes = new TextEncoder().encode(JSON.stringify(value));
+          const blob = sdk.aesGcmEncrypt(ptBytes, kConvBytes);
+          out[ck] = sdk.bytesToBase64(blob);
+        }
+        return out;
+      });
+      const res = await fetch(`${API_BASE}/conversations/${cid}/upgrade_to_encrypted`, {
+        method: 'POST',
+        headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ k_conv_blob: kConvBlobB64, messages: encMessages }),
+      });
+      if (!res.ok) {
+        const errBody = await res.json().catch(() => ({}));
+        throw new Error(errBody.detail || `升级失败 ${res.status}`);
+      }
+      setCachedKConv(cid, kConvBytes);
+      // 强制 reload 这条 conv 让 UI 走加密路径渲染
+      loadedConversationIdRef.current = null;
+      await refetchConversationCanonical(cid);
+      alert('升级成功。当前对话已端到端加密。');
+    } catch (e) {
+      alert(`升级失败：${e?.message || e}`);
+    }
+  }, [conversation, getAuthHeaders, refetchConversationCanonical]);
+
   /**
    * 加密对话：把 server 给的 messages（带 content_ciphertext + sentinel content）在本地
    * 用缓存 K_conv 解密成 plaintext content；如果 K_conv 缓存还没有就用 conv.k_conv_blob +
@@ -4492,6 +4548,22 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
               >
                 {conversationFetchLoading && conversationId ? '加载中…' : conversation?.title || '新对话'}
               </button>
+              {/* 明文对话升级为加密的小按钮（Phase 5 lazy migration）。仅当 conv 已加载、
+                 非加密、本机有 K_user 时显示。 */}
+              {conversation && !conversation.encrypted && conversationId && !conversationFetchLoading && (
+                <button
+                  type="button"
+                  onClick={upgradeCurrentConvToEncrypted}
+                  title="把此对话升级为端到端加密（不可逆）"
+                  style={{
+                    background: 'transparent', border: '1px solid var(--color-border-secondary, #ddd)',
+                    color: 'var(--color-text-muted, #777)', padding: '2px 8px', borderRadius: 12,
+                    fontSize: '0.7rem', cursor: 'pointer', marginLeft: 6,
+                  }}
+                >
+                  🔓→🔒 升级加密
+                </button>
+              )}
               {showTokenUsageInChat &&
               conversation?.usage_stats &&
               !conversationFetchLoading &&
