@@ -4273,8 +4273,21 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       : null;
     pendingNewChatFlowtaskProjectIdRef.current = pid;
     pendingNewChatFlowtaskFolderIdRef.current = pid ? fid : null;
-    // 加密意图：右键 / 长按 "+ 新对话" → "新建加密对话" 才会带 encrypted:true
-    pendingNewChatEncryptedRef.current = Boolean(opts && opts.encrypted === true);
+    // Phase 4 默认加密：本机有 K_user → 默认 encrypted=true；用户显式选 "新建明文对话"
+    // 时 opts.encrypted === false 直接尊重；本机没 K_user → fallback 明文（避免无声崩）
+    let useEncrypted;
+    if (opts && opts.encrypted === false) {
+      useEncrypted = false;
+    } else if (opts && opts.encrypted === true) {
+      useEncrypted = true;
+    } else {
+      // 缺省：看本机有没有 K_user
+      const hasKUser = (() => {
+        try { return Boolean(window.localStorage?.getItem('flops_kUser')); } catch { return false; }
+      })();
+      useEncrypted = hasKUser;
+    }
+    pendingNewChatEncryptedRef.current = useEncrypted;
     navigate('/');
     setConversation(null);
     setMessages([]);
