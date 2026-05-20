@@ -314,11 +314,13 @@ def _assemble_from_child_keys(r: Any, user_id: str, conversation_id: str, meta: 
             if encrypted_conv and kconv is not None:
                 one = decrypt_message_for_use(one, kconv)
             elif encrypted_conv:
-                # 没有 K_conv 但 conv 是加密的 → 透出来一个能识别的 sentinel
+                # 没有 K_conv 但 conv 是加密的：
+                # - 保留 content_ciphertext / tool_calls_ciphertext 原文 → Phase 1+ 前端
+                #   用本机 K_user → K_conv 在 client 侧解（GET 路径不发 k_conv_wire）
+                # - 同时设个 sentinel `content` 让加密体系不感知的老前端不崩
                 if "content_ciphertext" in one and "content" not in one:
                     one = {**one}
-                    one.pop("content_ciphertext", None)
-                    one["content"] = "[encrypted content — K_conv not available]"
+                    one["content"] = "[encrypted content — needs decryption client-side]"
             messages.append(_strip_internal_msg_fields(one))
     out["messages"] = messages
 
