@@ -261,7 +261,7 @@ from tools.flowdoc.tools import (
     TOOL_PATCH_DOC_AS_MD,
     TOOL_READ_DOC,
     TOOL_WRITE_DOC_AS_MD,
-    _pair_old_new_from_payload,
+    _parse_edit_spec_from_payload,
     _parse_replace_all_flag,
     create_doc_from_md_handler,
     create_folder_handler,
@@ -2813,9 +2813,9 @@ async def execute_tool(
                 else:
                     doc_id = (arguments.get("doc_id") if isinstance(arguments, dict) else None) or ""
                     payload = arguments if isinstance(arguments, dict) else {}
-                    old_s, new_s, pair_err = _pair_old_new_from_payload(payload)
-                    if pair_err:
-                        result = {"success": False, "error": pair_err}
+                    spec, spec_err = _parse_edit_spec_from_payload(payload)
+                    if spec_err:
+                        result = {"success": False, "error": spec_err}
                     else:
                         _gate_e = _flowdoc_require_recent_read(user_id, conversation_id, doc_id)
                         if _gate_e:
@@ -2826,14 +2826,19 @@ async def execute_tool(
                                 if isinstance(arguments, dict)
                                 else False
                             )
-                            result = await handler(
-                                doc_id=doc_id,
-                                old_string=old_s or "",
-                                new_string=new_s or "",
-                                replace_all=replace_all_ed,
-                                base_url=base_url,
-                                auth_header=auth_header,
-                            )
+                            handler_kwargs = {
+                                "doc_id": doc_id,
+                                "new_string": spec["new_string"],
+                                "replace_all": replace_all_ed,
+                                "base_url": base_url,
+                                "auth_header": auth_header,
+                            }
+                            if spec["mode"] == "exact":
+                                handler_kwargs["old_string"] = spec["old_string"]
+                            else:
+                                handler_kwargs["prefix"] = spec["prefix"]
+                                handler_kwargs["suffix"] = spec["suffix"]
+                            result = await handler(**handler_kwargs)
                             if isinstance(result, dict) and result.get("success"):
                                 _flowdoc_clear_read_ok(user_id, conversation_id, doc_id)
             elif function_name == "patch_doc_as_md":

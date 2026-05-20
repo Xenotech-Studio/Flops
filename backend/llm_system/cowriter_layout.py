@@ -74,6 +74,9 @@ def _focus_from_edit(parsed_args: Dict[str, Any], result: Dict[str, Any]) -> Opt
     old_s = parsed_args.get("old_string")
     if old_s is None:
         old_s = parsed_args.get("oldText")
+    # 锚点模式下 parsed_args 没有 old_string；handler 会在 result.matched_old_string 里回带解析后的整段
+    if old_s is None or str(old_s) == "":
+        old_s = result.get("matched_old_string")
     new_s = parsed_args.get("new_string")
     if new_s is None:
         new_s = parsed_args.get("newText")
@@ -112,6 +115,13 @@ def _focus_from_patch(parsed_args: Dict[str, Any], result: Dict[str, Any]) -> Op
                 ns = e0.get("newText")
             old_s = "" if o is None else str(o)
             new_s = "" if ns is None else str(ns)
+    # 锚点模式第一项的 args.old_string 为空，从 change_digests[0] 回带的整段补上
+    if not old_s:
+        digests = result.get("change_digests")
+        if isinstance(digests, list) and digests and isinstance(digests[0], dict):
+            mo = digests[0].get("matched_old_string")
+            if mo:
+                old_s = str(mo)
     ab = result.get("affected_block_ids")
     ids: List[str] = []
     if isinstance(ab, list):
