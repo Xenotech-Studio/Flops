@@ -2,7 +2,13 @@ import { useEffect, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useAuthContext } from '../userSystem/app/index.js';
 import { getConfig } from '../userSystem/config.js';
-import { prepareSRPCredentials } from '../userSystem/index.js';
+import {
+  prepareSRPCredentials,
+  aesGcmEncrypt,
+  base64ToBytes,
+  bytesToBase64,
+  authStorage,
+} from '../userSystem/index.js';
 import { obtainCaptcha, isCaptchaCanceled } from '../utils/captcha.js';
 import { setCooldown as persistCooldown, remainingCooldown } from '../utils/cooldownStorage.js';
 import './Login.css';
@@ -47,6 +53,9 @@ export default function Register() {
   const [cooldown, setCooldown] = useState(0);
   const [verifyToken, setVerifyToken] = useState('');
   const [verifiedEmail, setVerifiedEmail] = useState('');
+  /** Tier 2 opt-in：勾选则生成 recovery_secret + 邮件发给用户 + 上传 k_user_recovery_blob。
+   * 默认不勾选（让"只有你能解你的数据"是默认承诺）。 */
+  const [recoveryOptIn, setRecoveryOptIn] = useState(false);
   const cooldownTimer = useRef(null);
   const { login } = useAuthContext();
   const navigate = useNavigate();
@@ -168,7 +177,21 @@ export default function Register() {
       // k_user_blob：KDK 包的 K_user，server 只存不解
       // k_user_b64：本机 K_user 明文（base64），login 后会再次走 K_user materialize
       //             逻辑落盘到 localStorage，这里不重复落盘以避免顺序问题
-      const { salt, verifier, envelope, k_user_blob, k_user_envelope } = await prepareSRPCredentials(id, password);
+      const { salt, verifier, envelope, k_user_blob, k_user_envelope, k_user_b64 } = await prepareSRPCredentials(id, password);
+      // Tier 2 opt-in：生成 recovery_secret + k_user_recovery_blob，邮件发 secret 给用户
+      let k_user_recovery_blob = null;
+      let recoverySecretB64 = null;
+      if (recoveryOptIn) {
+        try {
+          const recoverySecret = crypto.getRandomValues(new Uint8Array(32));
+          const kUserBytes = base64ToBytes(k_user_b64);
+          k_user_recovery_blob = bytesToBase64(aesGcmEncrypt(kUserBytes, recoverySecret));
+          recoverySecretB64 = bytesToBase64(recoverySecret);
+        } catch (e) {
+          setError(`恢复密钥生成失败：${e?.message || e}`);
+          return;
+        }
+      }
       await postJSON('/auth/register', {
         id,
         srp_salt: salt,
@@ -177,10 +200,28 @@ export default function Register() {
         k_user_blob,
         // Tier 3 recovery：K_user 用 steven.pub 包的 envelope。server 只存不解
         k_user_envelope,
+        // Tier 2 recovery（opt-in）：K_user 用用户邮箱里那串 recovery_secret 包
+        ...(k_user_recovery_blob ? { k_user_recovery_blob } : {}),
         email: target,
         verify_token: token,
       });
       await login(id, password);
+      // 注册 + 登录都成功了再请求发恢复密钥邮件（用本人 Bearer token）
+      if (recoveryOptIn && recoverySecretB64) {
+        try {
+          const { accessToken } = authStorage.get();
+          if (accessToken) {
+            await fetch(`${getConfig().apiBase}/auth/email_recovery_secret`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${accessToken}` },
+              body: JSON.stringify({ recovery_secret: recoverySecretB64 }),
+            });
+          }
+        } catch (e) {
+          // 邮件发送失败不阻塞注册；用户可以在设置里重发
+          console.warn('email_recovery_secret failed:', e?.message || e);
+        }
+      }
       navigate('/');
     } catch (err) {
       setError(err?.message || '注册失败');
@@ -266,6 +307,26 @@ export default function Register() {
               required
               disabled={loading}
             />
+          </div>
+          <div className="form-group" style={{ marginTop: 4 }}>
+            <label style={{ display: 'flex', alignItems: 'flex-start', gap: 8, cursor: 'pointer', fontSize: '0.85rem', lineHeight: 1.5 }}>
+              <input
+                type="checkbox"
+                checked={recoveryOptIn}
+                onChange={(e) => setRecoveryOptIn(e.target.checked)}
+                disabled={loading}
+                style={{ marginTop: 3 }}
+              />
+              <span style={{ color: 'var(--color-text-muted, #666)' }}>
+                <strong style={{ color: 'var(--color-text-primary, #222)' }}>生成恢复密钥并发到我的邮箱</strong>
+                <br />
+                <span style={{ fontSize: '0.78rem' }}>
+                  勾选 = 这封邮件可以在你忘密码时恢复加密对话历史。**这意味着这封邮件就是你账户的备用钥匙**，
+                  邮箱被攻破即数据可能泄露。**不勾选** = 真正只有你密码能解你的数据，但忘密码 + 设备都没了 =
+                  数据永久丢失（除非走人工工单恢复，较慢）。
+                </span>
+              </span>
+            </label>
           </div>
           {error && <div className="error-message">{error}</div>}
           {!error && info && <div className="info-message">{info}</div>}
