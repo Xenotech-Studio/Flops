@@ -13536,6 +13536,7 @@ async def chat_stream(
     # 加密对话用 contextvar 透传 K_conv 给 store.py；这里先 None 占位，让外层 except
     # 能无脑 reference 而不撞 NameError（异常可能发生在 K_conv 初始化之前的任何点）
     _kconv_token = None
+    _kagent_token = None  # 同理，K_agent contextvar 透传给 agent storage / memory steward
     try:
         base_dir = Path(__file__).resolve().parent / "logs" / "llm_logs"
         user_dir = base_dir / _sanitize_log_path(user_id)
@@ -13591,11 +13592,13 @@ async def chat_stream(
         # 注意 contextvar 不会跨 asyncio task；agent 跑 LLM / 工具用 run_in_executor 起子任务时
         # 用 contextvars.copy_context() 包一下（要看具体哪几个 await 跨 task）。
         _conv_encrypted_flag = False
+        _bound_agent_id_for_crypto = None
         try:
             _root_meta_raw = redis_client_user.get(key)
             if _root_meta_raw:
                 _root_meta_check = json.loads(_root_meta_raw)
                 _conv_encrypted_flag = bool(_root_meta_check.get("encrypted"))
+                _bound_agent_id_for_crypto = str(_root_meta_check.get("bound_agent_id") or "").strip() or None
         except Exception:
             pass
         if _conv_encrypted_flag:
@@ -13616,6 +13619,32 @@ async def chat_stream(
                 raise
             except Exception as e:
                 raise HTTPException(status_code=400, detail=f"K_conv decrypt failed: {e}")
+
+        # 加密 agent 同理：bound agent encrypted=True 时 body 必须带 k_agent_wire。
+        # 跟 K_conv 独立的一把（K_agent 是 per-agent 长期密钥；多个 conv 共享同一 K_agent）。
+        if _bound_agent_id_for_crypto:
+            try:
+                from agentf_system.storage import _agent_record_key
+                _agent_raw = redis_client_user.get(_agent_record_key(user_id, _bound_agent_id_for_crypto))
+                if _agent_raw:
+                    _agent_meta_check = json.loads(_agent_raw)
+                    if bool(_agent_meta_check.get("encrypted")):
+                        k_agent_wire_b64 = (request.get("k_agent_wire") or "").strip() if isinstance(request.get("k_agent_wire"), str) else ""
+                        if not k_agent_wire_b64:
+                            raise HTTPException(
+                                status_code=400,
+                                detail="encrypted bound agent requires k_agent_wire in chat_v2 body",
+                            )
+                        from data_crypto.transport import decrypt_with_transport_priv
+                        from conversation_system.crypto_context import set_active_kagent
+                        _kagent_bytes = decrypt_with_transport_priv(base64.b64decode(k_agent_wire_b64))
+                        if len(_kagent_bytes) != 32:
+                            raise ValueError(f"K_agent must be 32 bytes (got {len(_kagent_bytes)})")
+                        _kagent_token = set_active_kagent(_kagent_bytes)
+            except HTTPException:
+                raise
+            except Exception as e:
+                raise HTTPException(status_code=400, detail=f"K_agent decrypt failed: {e}")
 
         _msg_nonempty = (
             _client_chat_message_nonempty(message)
@@ -16063,12 +16092,18 @@ async def chat_stream(
                 session_log_file.close()
             except Exception:
                 pass
-        # 加密对话异常出口：把 contextvar 里残留的 K_conv 主动 reset 掉，避免泄到
-        # 同一 task 后续的别的请求（理论上 FastAPI 每个请求独立 context，但保险起见）
+        # 加密对话异常出口：把 contextvar 里残留的 K_conv / K_agent 主动 reset，
+        # 避免泄到同一 task 后续的别的请求（理论上 FastAPI 每个请求独立 context，但保险起见）
         if _kconv_token is not None:
             try:
                 from conversation_system.crypto_context import clear_active_kconv
                 clear_active_kconv(_kconv_token)
+            except Exception:
+                pass
+        if _kagent_token is not None:
+            try:
+                from conversation_system.crypto_context import clear_active_kagent
+                clear_active_kagent(_kagent_token)
             except Exception:
                 pass
         raise

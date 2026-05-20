@@ -15,7 +15,7 @@ import base64
 import json
 from typing import Any, Dict, List, Tuple
 
-from backend.data_crypto.aes import aes_gcm_decrypt, aes_gcm_encrypt
+from data_crypto.aes import aes_gcm_decrypt, aes_gcm_encrypt
 
 
 # (plaintext_field, ciphertext_field) 对。加密时 pop plaintext → 写 ciphertext；
