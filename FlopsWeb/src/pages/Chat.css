@@ -1060,6 +1060,48 @@ html[data-theme='dark'] .cowriter-flowdoc-tree-panel-close:hover {
   color: var(--color-danger, #b91c1c);
 }
 
+.cowriter-flowdoc-tree-paste {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0 12px 8px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--color-border-subtle, rgba(0, 0, 0, 0.08));
+}
+
+.cowriter-flowdoc-tree-paste input[type="text"] {
+  flex: 1;
+  min-width: 0;
+  height: 26px;
+  padding: 0 8px;
+  font-size: 12px;
+  border: 1px solid var(--color-border, rgba(0, 0, 0, 0.18));
+  border-radius: 4px;
+  background: var(--color-surface, #fff);
+  color: var(--color-text, inherit);
+}
+
+.cowriter-flowdoc-tree-paste button {
+  height: 26px;
+  padding: 0 10px;
+  font-size: 12px;
+  border: 1px solid var(--color-border, rgba(0, 0, 0, 0.18));
+  border-radius: 4px;
+  background: var(--color-surface, #fff);
+  color: var(--color-text, inherit);
+  cursor: pointer;
+}
+
+.cowriter-flowdoc-tree-paste button:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.cowriter-flowdoc-tree-paste .cowriter-flowdoc-tree-error {
+  flex-basis: 100%;
+  margin: 2px 0 0;
+}
+
 .cowriter-flowdoc-tree-list {
   font-size: 12px;
   line-height: 1.35;

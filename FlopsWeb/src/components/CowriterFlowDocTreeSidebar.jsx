@@ -259,6 +259,51 @@ export default function CowriterFlowDocTreeSidebar({
   const [error, setError] = useState(null);
   const [expanded, setExpanded] = useState(() => new Set());
   const treeListRef = useRef(null);
+  const [pasteValue, setPasteValue] = useState("");
+  const [pasteError, setPasteError] = useState(null);
+  const [pasteBusy, setPasteBusy] = useState(false);
+
+  const handlePasteShareLink = useCallback(async () => {
+    const raw = String(pasteValue || "").trim();
+    if (!raw) return;
+    setPasteBusy(true);
+    setPasteError(null);
+    try {
+      let docId = raw;
+      try {
+        const u = new URL(raw, window.location.origin);
+        const seg = u.pathname.split("/").filter(Boolean).pop();
+        if (seg) docId = seg;
+      } catch {
+        // 不是 URL：把 raw 当作裸 doc_id 用
+      }
+      docId = docId.replace(/[^0-9a-fA-F-]/g, "");
+      if (!docId) {
+        setPasteError("链接里没识别到 doc id");
+        return;
+      }
+      const { item, accessRole } = await treeManager.getItemWithAccess(docId);
+      if (!item) {
+        setPasteError("找不到文档，或未公开分享");
+        return;
+      }
+      const anchorId = item.meta?.subdocOf ? String(item.meta.subdocOf).trim() : "";
+      const targetId = anchorId && anchorId !== item.id ? anchorId : item.id;
+      let label = item.name;
+      if (targetId !== item.id) {
+        try {
+          const anchor = await treeManager.getItem(targetId);
+          if (anchor?.name) label = anchor.name;
+        } catch {}
+      }
+      onPickDocument?.(targetId, { label: label || "FlowDoc", accessRole });
+      setPasteValue("");
+    } catch (e) {
+      setPasteError(e?.message || "无法解析链接");
+    } finally {
+      setPasteBusy(false);
+    }
+  }, [pasteValue, treeManager, onPickDocument]);
 
   const load = useCallback(async () => {
     if (!treeManager) return;
@@ -384,6 +429,34 @@ export default function CowriterFlowDocTreeSidebar({
           </button>
         </div>
         <div className="cowriter-flowdoc-tree-panel-body">
+          {onPickDocument ? (
+            <div className="cowriter-flowdoc-tree-paste">
+              <input
+                type="text"
+                value={pasteValue}
+                onChange={(e) => {
+                  setPasteValue(e.target.value);
+                  if (pasteError) setPasteError(null);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !pasteBusy) handlePasteShareLink();
+                }}
+                placeholder="粘贴 FlowDoc 公开分享链接或 doc id"
+                aria-label="粘贴公开分享链接"
+                disabled={pasteBusy}
+              />
+              <button
+                type="button"
+                onClick={handlePasteShareLink}
+                disabled={pasteBusy || !pasteValue.trim()}
+              >
+                {pasteBusy ? "解析中…" : "引用"}
+              </button>
+              {pasteError ? (
+                <p className="cowriter-flowdoc-tree-error" role="alert">{pasteError}</p>
+              ) : null}
+            </div>
+          ) : null}
           {loading ? <p className="cowriter-flowdoc-tree-hint">加载中…</p> : null}
           {!loading && error ? <p className="cowriter-flowdoc-tree-error">{error}</p> : null}
           {!loading && !error && rootId && flat.length ? (
