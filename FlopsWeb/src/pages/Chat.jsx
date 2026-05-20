@@ -4580,6 +4580,23 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
               >
                 {conversationFetchLoading && conversationId ? '加载中…' : conversation?.title || '新对话'}
               </button>
+              {/* 加密对话标识：title 右边一个小绿锁，hover 看提示 */}
+              {conversation && conversation.encrypted && conversationId && !conversationFetchLoading && (
+                <span
+                  title="此对话已端到端加密：消息 / 工具调用 / 思考全部密文落库，server 看不到原文。"
+                  aria-label="端到端加密对话"
+                  style={{
+                    display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
+                    marginLeft: 6, color: 'var(--color-success, #2e8b57)',
+                    cursor: 'help', opacity: 0.85,
+                  }}
+                >
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+                    <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
+                    <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+                  </svg>
+                </span>
+              )}
               {/* 明文对话升级为加密的小按钮（Phase 5 lazy migration）。仅当 conv 已加载、
                  非加密、本机有 K_user 时显示。 */}
               {conversation && !conversation.encrypted && conversationId && !conversationFetchLoading && (
