@@ -1,5 +1,6 @@
 import sys as _sys
 import os as _os
+import base64
 # All backend modules live in backend/; add it to sys.path so imports resolve unchanged.
 # Root-level submodules (user_system, flow_upload, wechat_auto) are still found via root.
 _sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "backend"))
