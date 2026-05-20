@@ -20,6 +20,9 @@ from __future__ import annotations
 import json
 from typing import Any, Dict, List, Optional, Tuple
 
+from .crypto_context import get_active_kconv
+from .message_crypto import decrypt_message_for_use, encrypt_message_for_storage
+
 INTERNAL_MSG_KEYS = frozenset({"_msg_id", "_msg_index"})
 
 
@@ -288,6 +291,10 @@ def _assemble_from_child_keys(r: Any, user_id: str, conversation_id: str, meta: 
     out = dict(base)
     order_k = message_order_key(user_id, conversation_id)
     msg_ids = r.lrange(order_k, 0, -1) or []
+    # 加密对话：读消息时用 K_conv 把 content_ciphertext 反解出 content
+    # K_conv 不在 contextvar 里 = 调用方没解开加密对话权限，回的 content 是 sentinel 字符串
+    encrypted_conv = bool(meta.get("encrypted"))
+    kconv = get_active_kconv() if encrypted_conv else None
     messages: List[dict] = []
     for i, mid_raw in enumerate(msg_ids):
         mid = _decode_redis(mid_raw) or ""
@@ -304,6 +311,14 @@ def _assemble_from_child_keys(r: Any, user_id: str, conversation_id: str, meta: 
         if isinstance(one, dict):
             if "_msg_index" not in one:
                 one = {**one, "_msg_index": i}
+            if encrypted_conv and kconv is not None:
+                one = decrypt_message_for_use(one, kconv)
+            elif encrypted_conv:
+                # 没有 K_conv 但 conv 是加密的 → 透出来一个能识别的 sentinel
+                if "content_ciphertext" in one and "content" not in one:
+                    one = {**one}
+                    one.pop("content_ciphertext", None)
+                    one["content"] = "[encrypted content — K_conv not available]"
             messages.append(_strip_internal_msg_fields(one))
     out["messages"] = messages
 
@@ -344,10 +359,21 @@ def _write_messages(
     messages: List[Any],
     *,
     pipe: Any = None,
+    encrypted: bool = False,
 ) -> None:
-    """覆盖写入 message keys 与 message_order。"""
+    """覆盖写入 message keys 与 message_order。
+
+    encrypted=True 时每条 message 落盘前用 active K_conv 加密 content → 转
+    content_ciphertext。K_conv 拿不到的话 fail-loud，避免明文意外写进加密 conv。
+    """
     exe = pipe or r
     order_k = message_order_key(user_id, conversation_id)
+    kconv = get_active_kconv() if encrypted else None
+    if encrypted and kconv is None:
+        raise RuntimeError(
+            "write to encrypted conversation requires active K_conv in contextvar "
+            "(set via set_active_kconv() before save_merged_conversation)"
+        )
     if pipe is None:
         old_ids = r.lrange(order_k, 0, -1) or []
         for mid_raw in old_ids:
@@ -372,6 +398,9 @@ def _write_messages(
         stored = dict(msg)
         stored["_msg_id"] = msg_id
         stored["_msg_index"] = idx
+        if encrypted and kconv is not None:
+            stored = encrypt_message_for_storage(stored, kconv)
+            # 保留 _msg_id / _msg_index 路由字段（encrypt_message_for_storage 已经做了）
         mk = message_data_key(user_id, conversation_id, msg_id)
         exe.set(mk, json.dumps(stored, ensure_ascii=False))
         exe.rpush(order_k, msg_id)
@@ -505,8 +534,9 @@ def save_merged_conversation(r: Any, conv_key: str, merged: dict) -> None:
 
     meta = _meta_for_persistence(merged)
     meta["message_count"] = len([m for m in messages if isinstance(m, dict)])
+    encrypted = bool(meta.get("encrypted"))
     pipe = r.pipeline(transaction=True)
-    _write_messages(r, user_id, conversation_id, messages, pipe=pipe)
+    _write_messages(r, user_id, conversation_id, messages, pipe=pipe, encrypted=encrypted)
     _write_compactions(r, user_id, conversation_id, summaries, pipe=pipe)
     pipe.set(conv_key, json.dumps(meta, ensure_ascii=False))
     pipe.execute()
