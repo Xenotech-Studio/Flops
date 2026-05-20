@@ -981,9 +981,20 @@ html[data-theme='dark'] .cowriter-flowdoc-tree-panel--open {
   max-height: min(72vh, 560px);
   transform: translate(-50%, -50%);
   z-index: 10050;
-  border-radius: 14px;
+  border-radius: 18px;
   border-right: 1px solid var(--color-border);
   box-shadow: 0 16px 48px color-mix(in srgb, var(--color-text) 22%, transparent);
+}
+
+/* 关闭按钮保留绝对定位，与圆角不严格同心（视觉可接受） */
+.cowriter-flowdoc-tree-panel--dialog .cowriter-flowdoc-tree-panel-header {
+  position: relative;
+}
+
+.cowriter-flowdoc-tree-panel--dialog .cowriter-flowdoc-tree-panel-close {
+  position: absolute;
+  top: 10px;
+  right: 10px;
 }
 
 html[data-theme='dark'] .cowriter-flowdoc-tree-panel--dialog.cowriter-flowdoc-tree-panel--open {
@@ -996,8 +1007,7 @@ html[data-theme='dark'] .cowriter-flowdoc-tree-panel--dialog.cowriter-flowdoc-tr
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 14px 12px 10px;
-  border-bottom: 1px solid color-mix(in srgb, var(--color-border) 65%, transparent);
+  padding: 14px 12px 10px 20px;
 }
 
 .cowriter-flowdoc-tree-panel-title {
@@ -1035,10 +1045,11 @@ html[data-theme='dark'] .cowriter-flowdoc-tree-panel-close:hover {
 }
 
 .cowriter-flowdoc-tree-panel-body {
+  position: relative;
   flex: 1;
   min-height: 0;
   overflow: auto;
-  padding: 8px 0 12px;
+  padding: 0 0 12px;
   -webkit-overflow-scrolling: touch;
   scrollbar-width: none;
   -ms-overflow-style: none;
@@ -1060,19 +1071,126 @@ html[data-theme='dark'] .cowriter-flowdoc-tree-panel-close:hover {
   color: var(--color-danger, #b91c1c);
 }
 
-.cowriter-flowdoc-tree-paste {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin: 0 12px 8px;
-  padding-bottom: 8px;
-  border-bottom: 1px solid var(--color-border-subtle, rgba(0, 0, 0, 0.08));
+.cowriter-flowdoc-tree-search-sticky {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  margin: 0 0 6px;
+  padding: 4px 12px 8px;
+  background: var(--color-surface, #fff);
 }
 
-.cowriter-flowdoc-tree-paste input[type="text"] {
+.cowriter-flowdoc-tree-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 14px;
+  height: 34px;
+  border: 1px solid var(--color-border, rgba(0, 0, 0, 0.18));
+  border-radius: 999px;
+  background: var(--color-surface, #fff);
+}
+
+.cowriter-flowdoc-tree-search:focus-within {
+  border-color: var(--color-border-strong, rgba(0, 0, 0, 0.35));
+}
+
+.cowriter-flowdoc-tree-search-icon {
+  flex: 0 0 auto;
+  color: var(--color-text-muted, rgba(0, 0, 0, 0.5));
+}
+
+.cowriter-flowdoc-tree-search input[type="text"] {
   flex: 1;
   min-width: 0;
-  height: 26px;
+  height: 100%;
+  padding: 0;
+  font-size: 12px;
+  background: transparent;
+  border: 0;
+  outline: 0;
+  color: var(--color-text, inherit);
+}
+
+.cowriter-flowdoc-tree-search input[type="text"]::placeholder {
+  color: var(--color-text-muted, rgba(0, 0, 0, 0.45));
+}
+
+.cowriter-flowdoc-tree-search-clear,
+.cowriter-flowdoc-tree-search-link {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  border-radius: 3px;
+  color: var(--color-text-muted, rgba(0, 0, 0, 0.55));
+  cursor: pointer;
+}
+
+.cowriter-flowdoc-tree-search-clear:hover,
+.cowriter-flowdoc-tree-search-link:hover {
+  background: var(--color-surface-muted, rgba(0, 0, 0, 0.06));
+  color: var(--color-text, inherit);
+}
+
+.cowriter-flowdoc-tree-paste-overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding-top: 40px;
+  background: rgba(0, 0, 0, 0.32);
+  z-index: 5;
+}
+
+.cowriter-flowdoc-tree-paste-card {
+  width: min(320px, calc(100% - 32px));
+  background: var(--color-surface, #fff);
+  color: var(--color-text, inherit);
+  border-radius: 6px;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.18);
+  padding: 10px 12px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cowriter-flowdoc-tree-paste-card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--color-text, inherit);
+}
+
+.cowriter-flowdoc-tree-paste-card-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  border-radius: 3px;
+  color: var(--color-text-muted, rgba(0, 0, 0, 0.55));
+  cursor: pointer;
+}
+
+.cowriter-flowdoc-tree-paste-card-close:hover {
+  background: var(--color-surface-muted, rgba(0, 0, 0, 0.06));
+  color: var(--color-text, inherit);
+}
+
+.cowriter-flowdoc-tree-paste-card input[type="text"] {
+  height: 28px;
   padding: 0 8px;
   font-size: 12px;
   border: 1px solid var(--color-border, rgba(0, 0, 0, 0.18));
@@ -1081,9 +1199,14 @@ html[data-theme='dark'] .cowriter-flowdoc-tree-panel-close:hover {
   color: var(--color-text, inherit);
 }
 
-.cowriter-flowdoc-tree-paste button {
+.cowriter-flowdoc-tree-paste-card-actions {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.cowriter-flowdoc-tree-paste-card-actions button {
   height: 26px;
-  padding: 0 10px;
+  padding: 0 12px;
   font-size: 12px;
   border: 1px solid var(--color-border, rgba(0, 0, 0, 0.18));
   border-radius: 4px;
@@ -1092,14 +1215,13 @@ html[data-theme='dark'] .cowriter-flowdoc-tree-panel-close:hover {
   cursor: pointer;
 }
 
-.cowriter-flowdoc-tree-paste button:disabled {
+.cowriter-flowdoc-tree-paste-card-actions button:disabled {
   opacity: 0.55;
   cursor: not-allowed;
 }
 
-.cowriter-flowdoc-tree-paste .cowriter-flowdoc-tree-error {
-  flex-basis: 100%;
-  margin: 2px 0 0;
+.cowriter-flowdoc-tree-paste-card .cowriter-flowdoc-tree-error {
+  margin: 0;
 }
 
 .cowriter-flowdoc-tree-list {
