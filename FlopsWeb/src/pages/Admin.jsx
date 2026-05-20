@@ -10,7 +10,6 @@ import {
   ChevronDown,
 } from 'lucide-react';
 import { useAuthContext, EditProfileModal } from '../userSystem/app/index.js';
-import forge from 'node-forge';
 import AccountMenu from '../components/AccountMenu';
 import ServerHotReloadAction from '../components/ServerHotReloadAction.jsx';
 import ModelCapabilityIcons from '../components/ModelCapabilityIcons.jsx';
@@ -1183,14 +1182,11 @@ function Admin() {
   const [pipelineRunAllLoading, setPipelineRunAllLoading] = useState(false);
   const [modalOpen, setModalOpen] = useState(false);
   const [modalContent, setModalContent] = useState('');
-  // 源码弹窗解码 envelope 用：sourceEnvelope 在 handleShowSource 时从 data.password_envelope 抽出。
-  // 仅 user_id === 'steven' 才看得见解码按钮（UI 整洁；真安全靠"只有他有私钥"）
+  // 源码弹窗 envelope 导出用：sourceEnvelope 在 handleShowSource 时从 data.password_envelope 抽出。
+  // 仅 user_id === 'steven' 才看得见导出按钮（导出 = 把 base64 envelope 复制到剪贴板，
+  // 拿到隔离设备上用 steven.key 手工解，不在浏览器里解，符合 Q10「steven.key 不进业务代码」）。
   const [sourceEnvelope, setSourceEnvelope] = useState(null);
-  const [decodeOpen, setDecodeOpen] = useState(false);
-  const [decodeResult, setDecodeResult] = useState('');
-  const [decodeError, setDecodeError] = useState('');
-  // 私钥用 ref 不用 state：避免出现在 React DevTools 组件树里
-  const decodeKeyRef = useRef(null);
+  const [envelopeCopied, setEnvelopeCopied] = useState(false);
   const [desktopDeletePending, setDesktopDeletePending] = useState(null); // { version, platform, platformLabel }
   const [androidDeletePending, setAndroidDeletePending] = useState(null); // { version }
   const [cliDeletePending, setCliDeletePending] = useState(null); // { version, variant }
@@ -2670,44 +2666,18 @@ function Admin() {
       ? data.password_envelope : null);
   };
 
-  // 关闭解码弹窗时立刻擦掉私钥 + 结果（mitigation：缩短暴露窗口）
-  const closeDecodeModal = useCallback(() => {
-    setDecodeOpen(false);
-    setDecodeResult('');
-    setDecodeError('');
-    if (decodeKeyRef.current) decodeKeyRef.current.value = '';
-  }, []);
-
-  const handleDecodeEnvelope = useCallback(() => {
-    setDecodeError('');
-    setDecodeResult('');
-    const pem = decodeKeyRef.current && decodeKeyRef.current.value
-      ? String(decodeKeyRef.current.value).trim() : '';
-    if (!pem) { setDecodeError('请粘贴 steven.key 内容'); return; }
-    if (!sourceEnvelope) { setDecodeError('当前 source 里没有 password_envelope'); return; }
+  const handleExportEnvelope = useCallback(async () => {
+    if (!sourceEnvelope) return;
     try {
-      const priv = forge.pki.privateKeyFromPem(pem);
-      const ct = forge.util.decode64(sourceEnvelope);
-      const plain = priv.decrypt(ct, 'RSA-OAEP', {
-        md: forge.md.sha256.create(),
-        mgf1: { md: forge.md.sha256.create() },
-      });
-      const utf8 = forge.util.decodeUtf8(plain);
-      setDecodeResult(utf8);
+      await navigator.clipboard.writeText(sourceEnvelope);
+      setEnvelopeCopied(true);
+      setTimeout(() => setEnvelopeCopied(false), 2000);
     } catch (e) {
-      setDecodeError(`解码失败：${e && e.message ? e.message : String(e)}`);
-    } finally {
-      // 立刻擦 DOM 里那份私钥（无论解码成功或失败）
-      if (decodeKeyRef.current) decodeKeyRef.current.value = '';
+      // 极少出现（如非 secure context）；用户可以从源码弹窗里手动复制 password_envelope 字段
+      alert(`复制失败：${e && e.message ? e.message : String(e)}`);
     }
   }, [sourceEnvelope]);
 
-  // 解码结果自动 30 秒清空（给用户复制窗口，超时主动 forget）
-  useEffect(() => {
-    if (!decodeResult) return undefined;
-    const t = setTimeout(() => setDecodeResult(''), 30000);
-    return () => clearTimeout(t);
-  }, [decodeResult]);
 
   const [llmHistoryExportLoading, setLlmHistoryExportLoading] = useState(false);
 
@@ -5553,10 +5523,10 @@ function Admin() {
                 <button
                   className="modal-copy-button"
                   style={{ background: '#7a3' }}
-                  onClick={() => { setDecodeOpen(true); setDecodeResult(''); setDecodeError(''); }}
-                  title="用 steven.key 解出原密码"
+                  onClick={handleExportEnvelope}
+                  title="复制 envelope base64，到隔离设备上用 steven.key 手工解码"
                 >
-                  解码 envelope
+                  {envelopeCopied ? 'envelope 已复制 ✓' : '复制 envelope (隔离设备解码用)'}
                 </button>
               )}
               <button className="modal-copy-button" onClick={() => {
@@ -5573,77 +5543,8 @@ function Admin() {
         </div>
       )}
 
-      {/* envelope 解码弹窗 —— 只 steven 才能开起来（按钮就这一条件触发） */}
-      {decodeOpen && (
-        <div className="modal-overlay" onClick={closeDecodeModal}>
-          <div className="modal-content" onClick={(e) => e.stopPropagation()} style={{ maxWidth: 560 }}>
-            <div className="modal-header">
-              <h2>envelope 解码</h2>
-              <button className="modal-close-button" onClick={closeDecodeModal}>×</button>
-            </div>
-            <div className="modal-body">
-              <p style={{ margin: '0 0 0.5rem', color: '#c66', fontSize: '0.85rem', lineHeight: 1.5 }}>
-                ⚠ 粘贴的私钥会短暂进入浏览器内存（≤几秒，clear 后等待 GC）。完成后**关掉整个 tab**
-                以彻底回收内存。本机如果装了剪贴板历史工具（Pasture / Maccy / Win ClipboardHistory）
-                PEM 仍会留在那里，请自行清理。
-              </p>
-              <label style={{ fontSize: '0.85rem', display: 'block', marginBottom: '0.25rem' }}>
-                粘贴 steven.key 全文（含 BEGIN/END PRIVATE KEY 头尾）
-              </label>
-              {/*
-                安全细节：
-                  - type=password 让浏览器不做 form-recovery / 不让 spellcheck 暴露
-                  - autocomplete=off + data-1p-ignore 阻拦 password manager
-                  - 用 ref 不用 state → React DevTools 看不到这个值
-              */}
-              <input
-                ref={decodeKeyRef}
-                type="password"
-                autoComplete="off"
-                spellCheck={false}
-                data-1p-ignore
-                data-lpignore="true"
-                placeholder="-----BEGIN PRIVATE KEY-----  ...  -----END PRIVATE KEY-----"
-                style={{
-                  width: '100%', padding: '0.5rem', fontFamily: 'monospace',
-                  fontSize: '0.8rem', boxSizing: 'border-box',
-                }}
-                onKeyDown={(e) => { if (e.key === 'Enter') handleDecodeEnvelope(); }}
-              />
-              {decodeError && (
-                <p style={{ color: '#c33', fontSize: '0.85rem', marginTop: '0.5rem' }}>
-                  {decodeError}
-                </p>
-              )}
-              {decodeResult && (
-                <div style={{ marginTop: '0.75rem' }}>
-                  <div style={{ fontSize: '0.85rem', marginBottom: '0.25rem' }}>解出的原密码（30 秒后自动清空）：</div>
-                  <pre style={{
-                    background: '#222', color: '#ffe', padding: '0.5rem',
-                    fontFamily: 'monospace', whiteSpace: 'pre-wrap', wordBreak: 'break-all',
-                    margin: 0,
-                  }}>{decodeResult}</pre>
-                  <button
-                    type="button"
-                    onClick={() => { navigator.clipboard.writeText(decodeResult); }}
-                    style={{ marginTop: '0.5rem', fontSize: '0.85rem' }}
-                  >
-                    复制原密码
-                  </button>
-                </div>
-              )}
-            </div>
-            <div className="modal-footer">
-              <button className="modal-copy-button" onClick={handleDecodeEnvelope}>
-                解码
-              </button>
-              <button className="modal-close-button-footer" onClick={closeDecodeModal}>
-                关闭（建议随后关整个 tab）
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      {/* envelope 解码弹窗 —— 已撤掉。Q10 决议：steven.key 不进生产代码 / 浏览器。
+         「复制 envelope」按钮把 base64 envelope 放进剪贴板，到隔离本地设备上手工解。 */}
     </div>
   );
 }
