@@ -13533,6 +13533,9 @@ async def chat_stream(
     request_start_time = time.time()
     client_ip = _get_client_ip_from_request(http_request)
     session_log_file = None
+    # 加密对话用 contextvar 透传 K_conv 给 store.py；这里先 None 占位，让外层 except
+    # 能无脑 reference 而不撞 NameError（异常可能发生在 K_conv 初始化之前的任何点）
+    _kconv_token = None
     try:
         base_dir = Path(__file__).resolve().parent / "logs" / "llm_logs"
         user_dir = base_dir / _sanitize_log_path(user_id)
@@ -13582,24 +13585,37 @@ async def chat_stream(
             logger.error(f"[{request_id}] {get_time_offset(request_start_time)} 对话不存在: {conversation_id}")
             raise HTTPException(status_code=404, detail="Conversation not found")
 
-        # Phase 0 stub：识别加密对话但还没实现 agent runtime 双轨。提前 501，
-        # 让 Phase 2 客户端能 detect 这条对话需要等加密链路上线（同时挡住老客户
-        # 端误入加密对话产生脏数据）。Phase 2 时这里换成真正的 K_conv 加解密
-        # + 流式加密路径。
+        # 加密对话：从 request body 拿 k_conv_wire（RSA-OAEP(K_conv, transport.pub)），
+        # 解出 K_conv 后用 contextvar 在本请求生命周期内透传给 store.py 的读 / 写。
+        # 任何错误（缺 wire / RSA decrypt 失败 / 不是 32B）→ 400，挡住明文写进加密 conv。
+        # 注意 contextvar 不会跨 asyncio task；agent 跑 LLM / 工具用 run_in_executor 起子任务时
+        # 用 contextvars.copy_context() 包一下（要看具体哪几个 await 跨 task）。
+        _conv_encrypted_flag = False
         try:
             _root_meta_raw = redis_client_user.get(key)
             if _root_meta_raw:
-                _root_meta = json.loads(_root_meta_raw)
-                if _root_meta.get("encrypted"):
-                    raise HTTPException(
-                        status_code=501,
-                        detail="Encrypted conversation chat not yet implemented (Phase 0 stub; full agent runtime arrives in Phase 2)",
-                    )
-        except HTTPException:
-            raise
+                _root_meta_check = json.loads(_root_meta_raw)
+                _conv_encrypted_flag = bool(_root_meta_check.get("encrypted"))
         except Exception:
-            # meta 解析失败时让下方正常路径接管，不在这里乱抛
             pass
+        if _conv_encrypted_flag:
+            k_conv_wire_b64 = (request.get("k_conv_wire") or "").strip() if isinstance(request.get("k_conv_wire"), str) else ""
+            if not k_conv_wire_b64:
+                raise HTTPException(
+                    status_code=400,
+                    detail="encrypted conversation requires k_conv_wire in chat_v2 body",
+                )
+            try:
+                from data_crypto.transport import decrypt_with_transport_priv
+                from conversation_system.crypto_context import set_active_kconv
+                _kconv_bytes = decrypt_with_transport_priv(base64.b64decode(k_conv_wire_b64))
+                if len(_kconv_bytes) != 32:
+                    raise ValueError(f"K_conv must be 32 bytes (got {len(_kconv_bytes)})")
+                _kconv_token = set_active_kconv(_kconv_bytes)
+            except HTTPException:
+                raise
+            except Exception as e:
+                raise HTTPException(status_code=400, detail=f"K_conv decrypt failed: {e}")
 
         _msg_nonempty = (
             _client_chat_message_nonempty(message)
@@ -16021,6 +16037,14 @@ async def chat_stream(
         if session_log_file is not None:
             try:
                 session_log_file.close()
+            except Exception:
+                pass
+        # 加密对话异常出口：把 contextvar 里残留的 K_conv 主动 reset 掉，避免泄到
+        # 同一 task 后续的别的请求（理论上 FastAPI 每个请求独立 context，但保险起见）
+        if _kconv_token is not None:
+            try:
+                from conversation_system.crypto_context import clear_active_kconv
+                clear_active_kconv(_kconv_token)
             except Exception:
                 pass
         raise
