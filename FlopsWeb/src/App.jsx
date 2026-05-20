@@ -4,6 +4,7 @@ import { AuthProvider, useAuthContext } from './userSystem/app/index.js';
 import { ADMIN_USER_IDS } from './constants.js';
 import Login from './pages/Login';
 import Register from './pages/Register';
+import ForgotPassword from './pages/ForgotPassword';
 import Chat from './pages/Chat';
 import Admin from './pages/Admin';
 import ToolTest from './pages/ToolTest';
@@ -146,6 +147,14 @@ function AppRoutes() {
         element={
           <PublicRoute>
             <Register />
+          </PublicRoute>
+        }
+      />
+      <Route
+        path="/forgot-password"
+        element={
+          <PublicRoute>
+            <ForgotPassword />
           </PublicRoute>
         }
       />

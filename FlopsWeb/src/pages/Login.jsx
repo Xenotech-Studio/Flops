@@ -60,6 +60,9 @@ export default function Login() {
         </form>
         <div className="login-alt-action">
           还没有账号？<Link to="/register">注册一个</Link>
+          <span style={{ marginLeft: 12 }}>
+            忘密码？<Link to="/forgot-password">恢复</Link>
+          </span>
         </div>
       </div>
     </div>

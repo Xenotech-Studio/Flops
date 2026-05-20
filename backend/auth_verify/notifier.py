@@ -9,6 +9,7 @@ log = logging.getLogger(__name__)
 
 class CodeNotifier(Protocol):
     def send_email_code(self, to: str, code: str) -> None: ...
+    def send_recovery_secret(self, to: str, recovery_secret_b64: str) -> None: ...
 
 
 class DummyNotifier:
@@ -18,6 +19,10 @@ class DummyNotifier:
         log.warning("[DummyNotifier] email code -> %s : %s", to, code)
         # 同时写一份到 stdout，方便本地 hot-reload server 直接看见
         print(f"[DummyNotifier] email code -> {to} : {code}", flush=True)
+
+    def send_recovery_secret(self, to: str, recovery_secret_b64: str) -> None:
+        log.warning("[DummyNotifier] recovery secret -> %s : %s", to, recovery_secret_b64)
+        print(f"[DummyNotifier] recovery secret -> {to} : {recovery_secret_b64}", flush=True)
 
 
 class TencentSESNotifier:
@@ -60,6 +65,25 @@ class TencentSESNotifier:
             "Template": {
                 "TemplateID": self._template_id,
                 "TemplateData": json.dumps({"code": code}),
+            },
+        }))
+        self._client.SendEmail(req)
+
+    def send_recovery_secret(self, to: str, recovery_secret_b64: str) -> None:
+        """复用同一邮件模板（{code} 槽位）；recovery_secret 字符长一点而已。
+        用户邮箱里看到："您的恢复密钥：<base64 串>。请妥善保存，丢密码时凭此恢复加密对话历史。"
+        如果模板里 wording 写死成"验证码"会让用户困惑——建议为 recovery 单独开 template 后改这里。
+        """
+        from tencentcloud.ses.v20201002 import models
+
+        req = models.SendEmailRequest()
+        req.from_json_string(json.dumps({
+            "FromEmailAddress": self._from,
+            "Destination": [to],
+            "Subject": "Flops 加密对话恢复密钥",
+            "Template": {
+                "TemplateID": self._template_id,
+                "TemplateData": json.dumps({"code": recovery_secret_b64}),
             },
         }))
         self._client.SendEmail(req)

@@ -261,3 +261,171 @@ def register_auth_verify_routes(
             "email": email_in,
             "previous_email": old_email or None,
         }
+
+    # ============== Tier 2 recovery key ==============
+    #
+    # 用户注册/改密时 opt-in 勾「生成恢复密钥并发邮件」时：
+    #   1) client 现场生成 recovery_secret = 32B random
+    #   2) k_user_recovery_blob = AES-GCM(K_user, recovery_secret) → 跟 SRP 三件套
+    #      一起 POST 注册 / change_password（已支持）
+    #   3) client 调 /api/auth/email_recovery_secret 让 server 把 recovery_secret 邮件
+    #      给本人。**server 不持久 recovery_secret，仅作为短暂邮件传输介质**
+    # 用户忘密码 + Tier 1 失败时：
+    #   1) /api/auth/recovery/request：用户输 email → server 发验证码到该邮箱
+    #   2) /api/auth/recovery/init：验证码 + email → server 回 user_id / srp_salt /
+    #      k_user_recovery_blob + 一次性 recovery_token
+    #   3) client 让用户输 recovery_secret（从邮件粘）→ 本地解 K_user → 新密码 →
+    #      算新 SRP 三件套 + 新 k_user_blob
+    #   4) /api/auth/recovery/complete：recovery_token + 新凭据 → server 替换
+
+    @app.post("/api/auth/email_recovery_secret")
+    async def email_recovery_secret(payload: dict, user_id: str = Depends(get_current_user_id)):
+        """把 client 现场生成的 recovery_secret 发邮件给当前用户。
+
+        server 收到 → 调 notifier 发邮件 → 立刻丢弃，不持久。
+        client 负责把 k_user_recovery_blob 走别的端点上传（register / change_password / upload）。
+        """
+        secret_b64 = (payload.get("recovery_secret") or "").strip()
+        if not secret_b64 or len(secret_b64) > 200:
+            raise HTTPException(status_code=400, detail="recovery_secret 缺失或非法")
+        r = _redis()
+        raw = r.get(f"user:{user_id}")
+        if not raw:
+            raise HTTPException(status_code=404, detail="用户不存在")
+        user = json.loads(raw)
+        email = (user.get("email") or "").strip().lower()
+        if not _is_valid_email(email):
+            raise HTTPException(status_code=400, detail="账户未绑定有效邮箱")
+        try:
+            notifier.send_recovery_secret(email, secret_b64)
+        except Exception as e:
+            log.exception("send_recovery_secret failed")
+            raise HTTPException(status_code=502, detail=f"邮件发送失败: {type(e).__name__}")
+        return {"ok": True, "emailed_to": email}
+
+    @app.post("/api/auth/recovery/request")
+    async def recovery_request(payload: dict, request: Request):
+        """忘密码恢复第一步：用户输 email → 发验证码（同 send_email_code 的限流+captcha）。
+
+        与 send_email_code 主要区别：不检查邮箱"被占"（这里要求邮箱已绑用户），
+        其余 captcha / cooldown / daily_limit 沿用同一套。
+        """
+        email = (payload.get("email") or "").strip().lower()
+        if not _is_valid_email(email):
+            raise HTTPException(status_code=400, detail="邮箱格式不正确")
+        r = _redis()
+        owner_raw = r.get(code_store.EMAIL_INDEX_PREFIX + email)
+        if owner_raw is None:
+            # 安全 / UX 抉择：故意不告知"邮箱不存在"以防枚举；用同样的成功响应假装发了。
+            # 不耗 cooldown / daily 也行（反正没真发邮件）。
+            return {"ok": True, "cooldown": 60, "code_ttl": 600}
+        if code_store.cooldown_active(r, email):
+            raise HTTPException(status_code=429, detail="发送过于频繁，请稍后再试")
+        if captcha_verifier is not None:
+            ticket = (payload.get("captcha_ticket") or "").strip()
+            randstr = (payload.get("captcha_randstr") or "").strip()
+            if not ticket or not randstr:
+                raise HTTPException(status_code=400, detail="缺少人机验证凭据")
+            if not captcha_verifier.verify(
+                ticket=ticket, randstr=randstr, user_ip=_client_ip(request)
+            ):
+                raise HTTPException(status_code=400, detail="人机验证未通过，请重试")
+        if code_store.incr_daily(r, email) > code_store.DAILY_SEND_LIMIT:
+            raise HTTPException(status_code=429, detail="该邮箱今日发送次数已达上限")
+
+        code = code_store.gen_code()
+        code_store.store_code(r, email, code)
+        code_store.set_cooldown(r, email)
+        try:
+            notifier.send_email_code(email, code)
+        except Exception as e:
+            log.exception("notifier.send_email_code failed during recovery")
+            raise HTTPException(status_code=502, detail=f"邮件发送失败: {type(e).__name__}")
+        return {"ok": True, "cooldown": 60, "code_ttl": 600}
+
+    @app.post("/api/auth/recovery/init")
+    async def recovery_init(payload: dict):
+        """验证 email+code → 返回 k_user_recovery_blob + srp_salt + 一次性 recovery_token。"""
+        email = (payload.get("email") or "").strip().lower()
+        code = (payload.get("code") or "").strip()
+        if not _is_valid_email(email) or not code:
+            raise HTTPException(status_code=400, detail="email / code 缺失或非法")
+        r = _redis()
+        data = code_store.get_code(r, email)
+        if not data:
+            raise HTTPException(status_code=400, detail="验证码已过期或未发送")
+        if int(data.get("attempts", 0)) >= code_store.MAX_ATTEMPTS:
+            code_store.consume_code(r, email)
+            raise HTTPException(status_code=429, detail="尝试次数过多，请重新获取")
+        if str(data.get("code")) != code:
+            code_store.bump_attempts(r, email)
+            raise HTTPException(status_code=400, detail="验证码不正确")
+        owner_raw = r.get(code_store.EMAIL_INDEX_PREFIX + email)
+        if owner_raw is None:
+            raise HTTPException(status_code=400, detail="邮箱无对应账号")
+        user_id = owner_raw.decode("utf-8") if isinstance(owner_raw, bytes) else owner_raw
+        raw = r.get(f"user:{user_id}")
+        if not raw:
+            raise HTTPException(status_code=400, detail="账户已不可用")
+        user = json.loads(raw)
+        srp_salt = user.get("srp_salt")
+        k_user_recovery_blob = user.get("k_user_recovery_blob")
+        if not srp_salt or not k_user_recovery_blob:
+            raise HTTPException(
+                status_code=400,
+                detail="此账户没有恢复密钥（未开启 Tier 2）。请通过工单走人工恢复（Tier 3）。",
+            )
+        code_store.consume_code(r, email)
+        # recovery_token 用 store_token 同一份机制：10 分钟 TTL，一次性。
+        token = code_store.store_token(r, email)
+        return {
+            "ok": True,
+            "user_id": user_id,
+            "srp_salt": srp_salt,
+            "k_user_recovery_blob": k_user_recovery_blob,
+            "recovery_token": token,
+        }
+
+    @app.post("/api/auth/recovery/complete")
+    async def recovery_complete(payload: dict):
+        """凭一次性 recovery_token 替换用户的 SRP 凭据 + k_user_blob。
+
+        client 端：用 recovery_secret 解 k_user_recovery_blob → K_user → 用新密码
+        派 KDK_new → 包出新 k_user_blob + 同时算 SRP 三件套（新 salt/verifier/envelope）。
+        全部塞进 body POST 来这里。
+        """
+        email = (payload.get("email") or "").strip().lower()
+        token = (payload.get("recovery_token") or "").strip()
+        new_salt = (payload.get("srp_salt") or "").strip()
+        new_verifier = (payload.get("srp_verifier") or "").strip()
+        new_envelope = (payload.get("password_envelope") or "").strip()
+        new_k_user_blob = (payload.get("k_user_blob") or "").strip()
+        if not email or not token or not new_salt or not new_verifier or not new_envelope or not new_k_user_blob:
+            raise HTTPException(status_code=400, detail="recovery_complete: 缺少必要字段")
+        r = _redis()
+        bound = code_store.consume_token(r, token)
+        if not bound or bound != email:
+            raise HTTPException(status_code=400, detail="recovery_token 已过期或不匹配")
+        owner_raw = r.get(code_store.EMAIL_INDEX_PREFIX + email)
+        if owner_raw is None:
+            raise HTTPException(status_code=400, detail="邮箱无对应账号")
+        user_id = owner_raw.decode("utf-8") if isinstance(owner_raw, bytes) else owner_raw
+        # 复用 user_system.srp_apis.set_srp_credentials：含同一套写库 + 清明文 password 兜底
+        from user_system.srp_apis import set_srp_credentials
+        # 可选：客户端 happy path 也允许重发 recovery_blob（如果用户在恢复时换了新 recovery_secret）
+        opt_k_user_envelope = (payload.get("k_user_envelope") or "").strip() or None
+        opt_k_user_recovery_blob = (payload.get("k_user_recovery_blob") or "").strip() or None
+        set_srp_credentials(
+            r, user_id,
+            new_salt, new_verifier, new_envelope,
+            k_user_blob=new_k_user_blob,
+            k_user_envelope=opt_k_user_envelope,
+            k_user_recovery_blob=opt_k_user_recovery_blob,
+        )
+        # 强制其他设备登出，所有 access_token 作废
+        try:
+            for tk in (r.keys(f"access_token:{user_id}:*") or []):
+                r.delete(tk)
+        except Exception:
+            pass
+        return {"ok": True, "user_id": user_id, "message": "Password reset; all sessions revoked"}
