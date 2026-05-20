@@ -140,6 +140,13 @@ def register_auth_verify_routes(
         password_envelope = (payload.get("password_envelope") or "").strip()
         password = payload.get("password") or ""
 
+        # Phase 1+ 可选：把 K_user 体系字段也带上（KDK 包的 K_user / boss envelope /
+        # opt-in recovery）。不传也行 —— 老登录侧 Phase 1 客户端登录后会通过
+        # /api/srp/upload_k_user 补一次。这里全是 additive。
+        k_user_blob_in = (payload.get("k_user_blob") or "").strip()
+        k_user_envelope_in = (payload.get("k_user_envelope") or "").strip()
+        k_user_recovery_blob_in = (payload.get("k_user_recovery_blob") or "").strip()
+
         srp_complete = bool(srp_salt and srp_verifier and password_envelope)
         if not srp_complete and not password:
             raise HTTPException(status_code=400, detail="缺少密码（srp 三件套或明文 password）")
@@ -175,6 +182,12 @@ def register_auth_verify_routes(
             user_data["srp_salt"] = srp_salt
             user_data["srp_verifier"] = srp_verifier
             user_data["password_envelope"] = password_envelope
+            if k_user_blob_in:
+                user_data["k_user_blob"] = k_user_blob_in
+            if k_user_envelope_in:
+                user_data["k_user_envelope"] = k_user_envelope_in
+            if k_user_recovery_blob_in:
+                user_data["k_user_recovery_blob"] = k_user_recovery_blob_in
         else:
             # 老路径：留明文 password，等 migrate_plaintext_to_srp 脚本去转
             user_data["password"] = password
@@ -188,8 +201,15 @@ def register_auth_verify_routes(
         r.set(f"user:{user_id}", json.dumps(user_data).encode("utf-8"))
         code_store.set_email_index(r, email_in, user_id)
 
-        # 出参隐藏所有敏感字段（password / verifier / envelope）
-        sensitive = {"password", "srp_verifier", "password_envelope"}
+        # 出参隐藏所有敏感字段（password / verifier / envelope / K_user 包/envelope/recovery）
+        sensitive = {
+            "password",
+            "srp_verifier",
+            "password_envelope",
+            "k_user_blob",
+            "k_user_envelope",
+            "k_user_recovery_blob",
+        }
         return {
             "message": "User registered successfully",
             "user": {k: v for k, v in user_data.items() if k not in sensitive},
