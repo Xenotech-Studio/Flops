@@ -903,7 +903,11 @@ def _normalize_agent_profile_field(raw: Any, max_len: int, field_label: str) -> 
 
 
 def get_agent_profile(r: "Redis | None", user_id: str, agent_id: str) -> Dict[str, str]:
-    """读取 agent JSON 中的显示名与称呼名；无记录或缺字段时返回空串。"""
+    """读取 agent JSON 中的显示名与称呼名；无记录或缺字段时返回空串。
+
+    encrypted agent 会附带 k_agent_blob，client 可派 K_agent 用于本地解密
+    agent record 字段 / chat_v2 k_agent_wire 包。
+    """
     uid = (user_id or "").strip()
     aid = (agent_id or "").strip()
     if not r or not uid or not aid:
@@ -913,11 +917,16 @@ def get_agent_profile(r: "Redis | None", user_id: str, agent_id: str) -> Dict[st
         return {"agent_id": aid, "display_name": "", "call_name": ""}
     dn = rec.get("display_name")
     cn = rec.get("call_name")
-    return {
+    out: Dict[str, Any] = {
         "agent_id": aid,
         "display_name": dn.strip() if isinstance(dn, str) else "",
         "call_name": cn.strip() if isinstance(cn, str) else "",
     }
+    if rec.get("encrypted"):
+        out["encrypted"] = True
+        if isinstance(rec.get("k_agent_blob"), str):
+            out["k_agent_blob"] = rec["k_agent_blob"]
+    return out
 
 
 def set_agent_profile(
