@@ -26,6 +26,15 @@ _active_kconv: contextvars.ContextVar[Optional[bytes]] = contextvars.ContextVar(
     default=None,
 )
 
+# K_agent：per-agent 长期 key。chat_v2 进来时若 bound agent 是 encrypted，
+# 客户端要同时上送 k_agent_wire；本 contextvar 在请求生命周期内透传，
+# agent record / memory steward 读写时拿来加解。
+# 跟 K_conv 完全平行的形态。
+_active_kagent: contextvars.ContextVar[Optional[bytes]] = contextvars.ContextVar(
+    "flops_active_kagent",
+    default=None,
+)
+
 
 def set_active_kconv(kconv_bytes: bytes) -> contextvars.Token:
     """把 K_conv 放进当前 context。返回 token，结束时用 clear_active_kconv(token) 还原。"""
@@ -52,8 +61,31 @@ def clear_active_kconv(token: Optional[contextvars.Token] = None) -> None:
     _active_kconv.set(None)
 
 
+def set_active_kagent(kagent_bytes: bytes) -> contextvars.Token:
+    if not isinstance(kagent_bytes, (bytes, bytearray)) or len(kagent_bytes) != 32:
+        raise ValueError("K_agent must be 32 bytes")
+    return _active_kagent.set(bytes(kagent_bytes))
+
+
+def get_active_kagent() -> Optional[bytes]:
+    return _active_kagent.get()
+
+
+def clear_active_kagent(token: Optional[contextvars.Token] = None) -> None:
+    if token is not None:
+        try:
+            _active_kagent.reset(token)
+            return
+        except ValueError:
+            pass
+    _active_kagent.set(None)
+
+
 __all__ = [
     "set_active_kconv",
     "get_active_kconv",
     "clear_active_kconv",
+    "set_active_kagent",
+    "get_active_kagent",
+    "clear_active_kagent",
 ]

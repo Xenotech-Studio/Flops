@@ -31,7 +31,7 @@ import base64
 import json
 from typing import AsyncIterator, Optional
 
-from backend.data_crypto.aes import aes_gcm_encrypt
+from data_crypto.aes import aes_gcm_encrypt
 
 from .crypto_context import get_active_kconv
 

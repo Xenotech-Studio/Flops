@@ -157,6 +157,19 @@ def _parse_agent_record(raw: Any) -> Optional[Dict[str, Any]]:
         return None
     if not isinstance(d, dict):
         return None
+    # 加密 agent record（encrypted=True）：用 contextvar 里的 K_agent 解出
+    # soul/memory/memory_recent/memory_days/conversation_impressions 等敏感字段。
+    # K_agent 不在 = 调用方不持有该 agent 权限 → 字段保持密文状态（上层 sentinel）。
+    if d.get("encrypted"):
+        try:
+            from conversation_system.crypto_context import get_active_kagent
+            from agentf_system.crypto import decrypt_agent_record_for_use
+            k_agent = get_active_kagent()
+            if k_agent is not None:
+                d = decrypt_agent_record_for_use(d, k_agent)
+        except Exception:
+            # 任何 import / 解密异常都不让上层路径挂掉；密文字段透传，上层照旧 _strip
+            pass
     return d
 
 
@@ -509,6 +522,19 @@ def _save_agent_record(r: "Redis", user_id: str, agent_id: str, rec: Dict[str, A
     now = datetime.now().isoformat()
     rec.setdefault("created_at", now)
     rec["updated_at"] = now
+    # 加密 agent record（encrypted=True）：用 contextvar 里的 K_agent 把
+    # soul/memory/memory_recent/memory_days/conversation_impressions 加密成 ciphertext。
+    # K_agent 不在 → fail-loud（避免明文意外写进加密 agent）。
+    if rec.get("encrypted"):
+        from conversation_system.crypto_context import get_active_kagent
+        from agentf_system.crypto import encrypt_agent_record_for_storage
+        k_agent = get_active_kagent()
+        if k_agent is None:
+            raise RuntimeError(
+                "write to encrypted agent requires active K_agent in contextvar "
+                "(set via set_active_kagent() before _save_agent_record)"
+            )
+        rec = encrypt_agent_record_for_storage(rec, k_agent)
     key = _agent_record_key(uid, aid)
     r.set(key, json.dumps(rec, ensure_ascii=False))
     r.sadd(_user_agents_set_key(uid), aid)
