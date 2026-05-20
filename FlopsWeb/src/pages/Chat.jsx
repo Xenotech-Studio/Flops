@@ -1677,17 +1677,44 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     // 长期 key，独立于对话）。先派 K_agent 进缓存，然后 conv 加密的话再走下面 K_conv 分支。
     try {
       const prof = convData?.agent_profile;
-      if (prof && prof.encrypted && prof.k_agent_blob && prof.agent_id) {
-        if (!getCachedKAgent(prof.agent_id)) {
-          const kUserStr = window.localStorage?.getItem('flops_kUser');
-          if (kUserStr) {
-            try {
-              const kUserBytes = base64ToBytes(kUserStr);
-              const kAgent = deriveKAgentFromBlob(prof.k_agent_blob, kUserBytes);
-              setCachedKAgent(prof.agent_id, kAgent);
-            } catch (e) {
-              console.warn('[encrypted agent] K_agent 派生失败:', e?.message || e);
+      if (prof && prof.agent_id) {
+        const aid = prof.agent_id;
+        if (prof.encrypted && prof.k_agent_blob) {
+          if (!getCachedKAgent(aid)) {
+            const kUserStr = window.localStorage?.getItem('flops_kUser');
+            if (kUserStr) {
+              try {
+                const kUserBytes = base64ToBytes(kUserStr);
+                const kAgent = deriveKAgentFromBlob(prof.k_agent_blob, kUserBytes);
+                setCachedKAgent(aid, kAgent);
+              } catch (e) {
+                console.warn('[encrypted agent] K_agent 派生失败:', e?.message || e);
+              }
             }
+          }
+        } else if (!prof.encrypted) {
+          // 老 plaintext agent: 后台静默升级为 encrypted。一次到位，避免下次 chat 再降级体验。
+          // 失败不影响当前 chat（仍走明文 agent 路径）。
+          const kUserStr = window.localStorage?.getItem('flops_kUser');
+          if (kUserStr && !getCachedKAgent(aid)) {
+            (async () => {
+              try {
+                const sdk = await import('../userSystem/index.js');
+                const kUserBytes = sdk.base64ToBytes(kUserStr);
+                const { kAgentBytes, kAgentBlobB64 } = sdk.generateKAgentAndBlob(kUserBytes);
+                const res = await fetch(`${API_BASE}/agentf/encrypt`, {
+                  method: 'POST',
+                  headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ agent_id: aid, k_agent_blob: kAgentBlobB64 }),
+                });
+                if (res.ok) {
+                  sdk.setCachedKAgent(aid, kAgentBytes);
+                  console.info(`[encrypted agent] auto-upgraded "${aid}" to encrypted`);
+                }
+              } catch (e) {
+                console.warn('[encrypted agent] auto-upgrade failed:', e?.message || e);
+              }
+            })();
           }
         }
       }
@@ -3052,6 +3079,19 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         if (_pendingKConvForCache && newConv && newConv.id) {
           try { setCachedKConv(newConv.id, _pendingKConvForCache); } catch {}
         }
+        // bound 加密 agent：从 newConv.agent_profile 派 K_agent 缓存
+        // （这条 conv 没经过 loadConversation 就直接 chat_v2，否则会漏 K_agent 致 server 400）
+        try {
+          const prof = newConv && newConv.agent_profile;
+          if (prof && prof.encrypted && prof.k_agent_blob && prof.agent_id) {
+            const kUserStr = window.localStorage?.getItem('flops_kUser');
+            if (kUserStr) {
+              const kUserBytes = base64ToBytes(kUserStr);
+              const kAgent = deriveKAgentFromBlob(prof.k_agent_blob, kUserBytes);
+              setCachedKAgent(prof.agent_id, kAgent);
+            }
+          }
+        } catch (e) { console.warn('[encrypted agent new-conv cache]', e); }
         currentConversationId = newConv.id;
         setConversation(newConv);
         // 须在 navigate 之前设置：Router 可能同步提交路由，若 defer 晚于 navigate，loadConversation 会先发起阻塞 GET
@@ -4327,21 +4367,15 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       : null;
     pendingNewChatFlowtaskProjectIdRef.current = pid;
     pendingNewChatFlowtaskFolderIdRef.current = pid ? fid : null;
-    // Phase 4 默认加密：本机有 K_user → 默认 encrypted=true；用户显式选 "新建明文对话"
-    // 时 opts.encrypted === false 直接尊重；本机没 K_user → fallback 明文（避免无声崩）
-    let useEncrypted;
-    if (opts && opts.encrypted === false) {
-      useEncrypted = false;
-    } else if (opts && opts.encrypted === true) {
-      useEncrypted = true;
-    } else {
-      // 缺省：看本机有没有 K_user
-      const hasKUser = (() => {
-        try { return Boolean(window.localStorage?.getItem('flops_kUser')); } catch { return false; }
-      })();
-      useEncrypted = hasKUser;
+    // 新对话 **始终加密**（不再提供创建明文对话的路径）；本机无 K_user 时弹模态引导重登
+    const hasKUser = (() => {
+      try { return Boolean(window.localStorage?.getItem('flops_kUser')); } catch { return false; }
+    })();
+    if (!hasKUser) {
+      setEncryptedConvLockedReason('no_kuser');
+      return;
     }
-    pendingNewChatEncryptedRef.current = useEncrypted;
+    pendingNewChatEncryptedRef.current = true;
     navigate('/');
     setConversation(null);
     setMessages([]);

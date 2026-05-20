@@ -264,15 +264,6 @@ export default function ConversationList({
   /** 刚从归档恢复到列表、待播放入场动画的对话 id */
   const [unarchiveInIds, setUnarchiveInIds] = useState(() => new Set());
   const listScrollLayoutIdleTimerRef = useRef(null);
-  /** "+ 新对话" 右键 / 长按菜单状态 */
-  const [newChatMenuOpen, setNewChatMenuOpen] = useState(false);
-  const newChatLongPressTimerRef = useRef(null);
-  useEffect(() => {
-    if (!newChatMenuOpen) return undefined;
-    const onDoc = () => setNewChatMenuOpen(false);
-    document.addEventListener('mousedown', onDoc);
-    return () => document.removeEventListener('mousedown', onDoc);
-  }, [newChatMenuOpen]);
 
   /** FlowTask 项目（来自 GET /api/flowtask/projects，含个人项目） */
   const [projects, setProjects] = useState([]);
@@ -1874,72 +1865,10 @@ export default function ConversationList({
 
   return (
     <div className="conversation-list">
-      <div className="conversation-list-header" style={{ position: 'relative' }}>
-        <button
-          className="new-chat-button"
-          onClick={onNewChat}
-          onContextMenu={(e) => {
-            e.preventDefault();
-            setNewChatMenuOpen(true);
-          }}
-          onTouchStart={() => {
-            if (newChatLongPressTimerRef.current) clearTimeout(newChatLongPressTimerRef.current);
-            newChatLongPressTimerRef.current = setTimeout(() => setNewChatMenuOpen(true), 500);
-          }}
-          onTouchEnd={() => {
-            if (newChatLongPressTimerRef.current) {
-              clearTimeout(newChatLongPressTimerRef.current);
-              newChatLongPressTimerRef.current = null;
-            }
-          }}
-          onTouchMove={() => {
-            if (newChatLongPressTimerRef.current) {
-              clearTimeout(newChatLongPressTimerRef.current);
-              newChatLongPressTimerRef.current = null;
-            }
-          }}
-          title="左键：新对话；右键/长按：菜单（新建加密对话）"
-        >
+      <div className="conversation-list-header">
+        <button className="new-chat-button" onClick={onNewChat}>
           + 新对话
         </button>
-        {newChatMenuOpen ? (
-          <div
-            role="menu"
-            onClick={(e) => e.stopPropagation()}
-            style={{
-              position: 'absolute', left: 8, top: '100%', marginTop: 4, zIndex: 50,
-              minWidth: 200,
-              background: 'var(--color-surface, #fff)',
-              border: '1px solid var(--color-border-secondary, #ddd)',
-              borderRadius: 8,
-              boxShadow: '0 8px 24px rgba(0,0,0,0.18)',
-              padding: 4,
-            }}
-          >
-            <button
-              type="button"
-              role="menuitem"
-              onClick={() => {
-                setNewChatMenuOpen(false);
-                onNewChat?.({ encrypted: false });
-              }}
-              style={{
-                display: 'flex', alignItems: 'center', gap: 8, width: '100%',
-                padding: '8px 12px', border: 'none', background: 'transparent',
-                textAlign: 'left', cursor: 'pointer', fontSize: '0.875rem',
-                borderRadius: 6,
-              }}
-              onMouseEnter={(e) => { e.currentTarget.style.background = 'var(--color-hover, #f4f4f6)'; }}
-              onMouseLeave={(e) => { e.currentTarget.style.background = 'transparent'; }}
-            >
-              <span aria-hidden style={{ fontSize: '0.95rem' }}>📝</span>
-              <span>新建明文对话（legacy）</span>
-            </button>
-            <div style={{ padding: '4px 12px 8px', fontSize: '0.72rem', color: 'var(--color-text-muted, #888)', lineHeight: 1.4 }}>
-              默认新对话已是端到端加密。明文对话仅用于公开分享 / 调试等场景：消息会以明文存 server。
-            </div>
-          </div>
-        ) : null}
       </div>
         {listView === 'archived' ? (
           <div className="conversation-list-archived-bar" role="toolbar" aria-label="已归档">
