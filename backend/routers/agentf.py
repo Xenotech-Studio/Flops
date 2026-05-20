@@ -147,6 +147,53 @@ async def get_agent_profile_api(
     return get_agent_profile(app_state.redis_client_user, user_id, aid)
 
 
+@router.post("/api/agentf/encrypt")
+async def upgrade_agent_to_encrypted(
+    request: dict, user_id: str = Depends(get_current_user_id)
+):
+    """把已有 agent 升级成 encrypted=True 并写入 k_agent_blob。
+    body: { agent_id: string, k_agent_blob: string(base64) [, k_agent_envelope: string] }
+
+    - k_agent_blob 是 client 用本机 K_user AES-GCM 包好的 K_agent（base64）
+    - k_agent_envelope 可选，用 steven.pub 包 K_agent 的 boss-recovery 后门（Tier 3）
+    - 服务端从不持有 K_agent 明文；只透传这两个 blob
+
+    幂等：已经 encrypted=True 的 agent 再调一次 = 重新设置 blob（适合换 K_user 后重封）。
+    需要 contextvar 里有 K_agent 才能写（同 chat_v2 一样的 fail-loud 保护）—— 实际
+    实现：临时清 encrypted 标志、写完字段、重新 encrypted=True，避免 _save_agent_record
+    走加密路径。
+    """
+    if not app_state.redis_client_user:
+        raise HTTPException(status_code=503, detail="Redis not ready")
+    raw_id = request.get("agent_id")
+    if not isinstance(raw_id, str) or not is_valid_bound_agent_id(raw_id.strip()):
+        raise HTTPException(status_code=400, detail="invalid or missing agent_id")
+    aid = raw_id.strip()
+    k_agent_blob = (request.get("k_agent_blob") or "").strip()
+    if not k_agent_blob:
+        raise HTTPException(status_code=400, detail="k_agent_blob is required")
+    k_agent_envelope = (request.get("k_agent_envelope") or "").strip() or None
+
+    # 直接走 raw Redis 路径写：避免 _save_agent_record 的加密分支需要 K_agent contextvar。
+    # 这是 "agent record upgrade to encrypted" 的特殊 one-time 路径，不走加密滤镜。
+    import json as _json
+    from agentf_system.storage import _agent_record_key, _user_agents_set_key, _parse_agent_record
+    key = _agent_record_key(user_id, aid)
+    raw = app_state.redis_client_user.get(key)
+    rec = _parse_agent_record(raw) if raw else None
+    if not rec:
+        raise HTTPException(status_code=404, detail="agent not found")
+    # 如果原来 encrypted=True 而 contextvar 没 K_agent，_parse_agent_record 已经把
+    # ciphertext 字段透传留下；我们 in-place 覆盖标志 + blob 并照样落地
+    rec["encrypted"] = True
+    rec["k_agent_blob"] = k_agent_blob
+    if k_agent_envelope:
+        rec["k_agent_envelope"] = k_agent_envelope
+    app_state.redis_client_user.set(key, _json.dumps(rec, ensure_ascii=False))
+    app_state.redis_client_user.sadd(_user_agents_set_key(user_id), aid)
+    return {"ok": True, "agent_id": aid, "encrypted": True}
+
+
 @router.put("/api/agent/profile")
 async def put_agent_profile_api(request: dict, user_id: str = Depends(get_current_user_id)):
     """更新 agent 显示名 / 称呼名。body: { agent_id, display_name?, call_name? }；缺省字段表示不修改，空字符串表示清除。"""

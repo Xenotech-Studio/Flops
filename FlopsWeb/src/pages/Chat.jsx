@@ -18,6 +18,10 @@ import {
   decryptSseChunkLocal,
   setCachedKConv,
   getCachedKConv,
+  deriveKAgentFromBlob,
+  wrapKAgentForWire,
+  setCachedKAgent,
+  getCachedKAgent,
   base64ToBytes,
 } from '../userSystem/index.js';
 import {
@@ -1667,6 +1671,26 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
    * 在所有从 server 拿 conv data 的 site 调用一次。
    */
   const decryptIncomingMessagesIfNeeded = useCallback((convData) => {
+    // 即便 conv 本身不加密，agent_profile.encrypted 也可能是 true（K_agent 是 per-agent
+    // 长期 key，独立于对话）。先派 K_agent 进缓存，然后 conv 加密的话再走下面 K_conv 分支。
+    try {
+      const prof = convData?.agent_profile;
+      if (prof && prof.encrypted && prof.k_agent_blob && prof.agent_id) {
+        if (!getCachedKAgent(prof.agent_id)) {
+          const kUserStr = window.localStorage?.getItem('flops_kUser');
+          if (kUserStr) {
+            try {
+              const kUserBytes = base64ToBytes(kUserStr);
+              const kAgent = deriveKAgentFromBlob(prof.k_agent_blob, kUserBytes);
+              setCachedKAgent(prof.agent_id, kAgent);
+            } catch (e) {
+              console.warn('[encrypted agent] K_agent 派生失败:', e?.message || e);
+            }
+          }
+        }
+      }
+    } catch (e) { console.warn('[encrypted agent] profile parse:', e); }
+
     if (!convData || !convData.encrypted || !Array.isArray(convData.messages)) return convData;
     try {
       let kConv = getCachedKConv(convData.id);
@@ -2693,13 +2717,16 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
           };
           {
             const _kcSend = getCachedKConv(effectConvId);
-            if (_kcSend) {
+            const _boundAgentId = String(conversation?.bound_agent_id || '').trim();
+            const _kaSend = _boundAgentId ? getCachedKAgent(_boundAgentId) : null;
+            if (_kcSend || _kaSend) {
               try {
                 const _pub = await getTransportPubkey();
-                requestPayload.k_conv_wire = wrapKConvForWire(_kcSend, _pub);
+                if (_kcSend) requestPayload.k_conv_wire = wrapKConvForWire(_kcSend, _pub);
+                if (_kaSend) requestPayload.k_agent_wire = wrapKAgentForWire(_kaSend, _pub);
               } catch (e) {
-                console.error('[encrypted chat_v2 restore] wrap K_conv for wire failed:', e?.message || e);
-                throw new Error('加密对话恢复失败：本机无法包装 K_conv');
+                console.error('[encrypted chat_v2 restore] wrap K_conv/K_agent for wire failed:', e?.message || e);
+                throw new Error('加密对话恢复失败：本机无法包装密钥');
               }
             }
           }
@@ -3434,13 +3461,16 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         // 加密 conv：用缓存 K_conv 算 k_conv_wire 附在 body 里（每次重发 / 重连都重算 nonce）
         {
           const _kcSend = getCachedKConv(streamConvId);
-          if (_kcSend) {
+          const _boundAgentId = String(conversation?.bound_agent_id || '').trim();
+          const _kaSend = _boundAgentId ? getCachedKAgent(_boundAgentId) : null;
+          if (_kcSend || _kaSend) {
             try {
               const _pub = await getTransportPubkey();
-              requestPayload.k_conv_wire = wrapKConvForWire(_kcSend, _pub);
+              if (_kcSend) requestPayload.k_conv_wire = wrapKConvForWire(_kcSend, _pub);
+              if (_kaSend) requestPayload.k_agent_wire = wrapKAgentForWire(_kaSend, _pub);
             } catch (e) {
-              console.error('[encrypted chat_v2 send] wrap K_conv for wire failed:', e?.message || e);
-              throw new Error('加密对话发送失败：本机无法包装 K_conv');
+              console.error('[encrypted chat_v2 send] wrap K_conv/K_agent for wire failed:', e?.message || e);
+              throw new Error('加密对话发送失败：本机无法包装密钥');
             }
           }
         }
