@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Check, ChevronRight, Folder, X } from "lucide-react";
+import { Check, ChevronRight, Folder, Link2, Search, X } from "lucide-react";
 import {
   FileText as FlowDocFileTextIcon,
   FileTextWithChildren,
@@ -139,13 +139,15 @@ function FlowDocTreeRows({
   subtreeContainsOpenDoc,
   onOpenDocument,
   onPickDocument,
+  visibleIds,
 }) {
   const children = useMemo(
     () => {
       const parentNode = tree.find((n) => String(n.id) === String(parentId));
-      return sortSiblings(tree.filter((n) => n.parentId == parentId), parentNode);
+      const all = sortSiblings(tree.filter((n) => n.parentId == parentId), parentNode);
+      return visibleIds ? all.filter((n) => visibleIds.has(String(n.id))) : all;
     },
-    [tree, parentId],
+    [tree, parentId, visibleIds],
   );
 
   return (
@@ -227,6 +229,7 @@ function FlowDocTreeRows({
                 subtreeContainsOpenDoc={subtreeContainsOpenDoc}
                 onOpenDocument={onOpenDocument}
                 onPickDocument={onPickDocument}
+                visibleIds={visibleIds}
               />
             ) : null}
           </React.Fragment>
@@ -259,9 +262,22 @@ export default function CowriterFlowDocTreeSidebar({
   const [error, setError] = useState(null);
   const [expanded, setExpanded] = useState(() => new Set());
   const treeListRef = useRef(null);
+  const [query, setQuery] = useState("");
+  const [pasteOpen, setPasteOpen] = useState(false);
   const [pasteValue, setPasteValue] = useState("");
   const [pasteError, setPasteError] = useState(null);
   const [pasteBusy, setPasteBusy] = useState(false);
+
+  const openPasteDialog = useCallback(() => {
+    setPasteOpen(true);
+    setPasteError(null);
+  }, []);
+  const closePasteDialog = useCallback(() => {
+    setPasteOpen(false);
+    setPasteValue("");
+    setPasteError(null);
+    setPasteBusy(false);
+  }, []);
 
   const handlePasteShareLink = useCallback(async () => {
     const raw = String(pasteValue || "").trim();
@@ -298,6 +314,7 @@ export default function CowriterFlowDocTreeSidebar({
       }
       onPickDocument?.(targetId, { label: label || "FlowDoc", accessRole });
       setPasteValue("");
+      setPasteOpen(false);
     } catch (e) {
       setPasteError(e?.message || "无法解析链接");
     } finally {
@@ -335,11 +352,55 @@ export default function CowriterFlowDocTreeSidebar({
 
   const openDocIdsFingerprint = useMemo(() => [...normalizedOpenDocIds].sort().join("\u001e"), [normalizedOpenDocIds]);
 
+  /** 搜索：实时按节点名称过滤树；匹配命中后保留祖先路径，自动展开。 */
+  const filterSets = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q || !flat.length) return null;
+    const byId = new Map();
+    for (const n of flat) if (n?.id != null) byId.set(String(n.id), n);
+    const matched = new Set();
+    for (const n of flat) {
+      const name = itemLabel(n).toLowerCase();
+      if (name && name.includes(q)) matched.add(String(n.id));
+    }
+    const visible = new Set(matched);
+    for (const mid of matched) {
+      let cur = byId.get(mid);
+      while (cur && cur.parentId != null) {
+        const pid = String(cur.parentId);
+        if (visible.has(pid)) break;
+        visible.add(pid);
+        cur = byId.get(pid);
+      }
+    }
+    if (rootId != null) visible.add(String(rootId));
+    return { matched, visible };
+  }, [query, flat, rootId]);
+
+  useEffect(() => {
+    if (!filterSets) return;
+    setExpanded((prev) => {
+      const next = new Set([...prev].map((x) => String(x)));
+      for (const id of filterSets.visible) next.add(id);
+      return next;
+    });
+  }, [filterSets]);
+
   /** 侧边栏打开时：初次加载；已打开标签集合变化时重新拉树，否则 flat 可能不含新文档节点，路径 · 会不准 */
   useEffect(() => {
     if (!open) return;
     void load();
   }, [open, load, openDocIdsFingerprint]);
+
+  /** 关闭时复位搜索/弹窗状态 */
+  useEffect(() => {
+    if (open) return;
+    setQuery("");
+    setPasteOpen(false);
+    setPasteValue("");
+    setPasteError(null);
+    setPasteBusy(false);
+  }, [open]);
 
   useEffect(() => {
     if (!open) return undefined;
@@ -429,54 +490,121 @@ export default function CowriterFlowDocTreeSidebar({
           </button>
         </div>
         <div className="cowriter-flowdoc-tree-panel-body">
-          {onPickDocument ? (
-            <div className="cowriter-flowdoc-tree-paste">
+          <div className="cowriter-flowdoc-tree-search-sticky">
+            <div className="cowriter-flowdoc-tree-search">
+              <Search className="cowriter-flowdoc-tree-search-icon" size={14} strokeWidth={2} aria-hidden />
               <input
                 type="text"
-                value={pasteValue}
-                onChange={(e) => {
-                  setPasteValue(e.target.value);
-                  if (pasteError) setPasteError(null);
-                }}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && !pasteBusy) handlePasteShareLink();
-                }}
-                placeholder="粘贴 FlowDoc 公开分享链接或 doc id"
-                aria-label="粘贴公开分享链接"
-                disabled={pasteBusy}
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                placeholder="搜索文档"
+                aria-label="搜索文档"
               />
-              <button
-                type="button"
-                onClick={handlePasteShareLink}
-                disabled={pasteBusy || !pasteValue.trim()}
-              >
-                {pasteBusy ? "解析中…" : "引用"}
-              </button>
-              {pasteError ? (
-                <p className="cowriter-flowdoc-tree-error" role="alert">{pasteError}</p>
+              {query ? (
+                <button
+                  type="button"
+                  className="cowriter-flowdoc-tree-search-clear"
+                  onClick={() => setQuery("")}
+                  aria-label="清空搜索"
+                  title="清空"
+                >
+                  <X size={12} strokeWidth={2} aria-hidden />
+                </button>
+              ) : null}
+              {onPickDocument ? (
+                <button
+                  type="button"
+                  className="cowriter-flowdoc-tree-search-link"
+                  onClick={openPasteDialog}
+                  aria-label="粘贴公开分享链接"
+                  aria-haspopup="dialog"
+                  aria-expanded={pasteOpen}
+                  title="粘贴公开分享链接"
+                >
+                  <Link2 size={14} strokeWidth={2} aria-hidden />
+                </button>
               ) : null}
             </div>
-          ) : null}
+          </div>
           {loading ? <p className="cowriter-flowdoc-tree-hint">加载中…</p> : null}
           {!loading && error ? <p className="cowriter-flowdoc-tree-error">{error}</p> : null}
           {!loading && !error && rootId && flat.length ? (
-            <div className="cowriter-flowdoc-tree-list" ref={treeListRef}>
-              <FlowDocTreeRows
-                tree={flat}
-                parentId={rootId}
-                depth={0}
-                expanded={expanded}
-                toggle={toggle}
-                activeDocId={activeDocId}
-                openDocIdSet={openDocIdSet}
-                subtreeContainsOpenDoc={subtreeContainsOpenDoc}
-                onOpenDocument={onOpenDocument}
-                onPickDocument={onPickDocument}
-              />
-            </div>
+            filterSets && filterSets.matched.size === 0 ? (
+              <p className="cowriter-flowdoc-tree-hint">无匹配文档</p>
+            ) : (
+              <div className="cowriter-flowdoc-tree-list" ref={treeListRef}>
+                <FlowDocTreeRows
+                  tree={flat}
+                  parentId={rootId}
+                  depth={0}
+                  expanded={expanded}
+                  toggle={toggle}
+                  activeDocId={activeDocId}
+                  openDocIdSet={openDocIdSet}
+                  subtreeContainsOpenDoc={subtreeContainsOpenDoc}
+                  onOpenDocument={onOpenDocument}
+                  onPickDocument={onPickDocument}
+                  visibleIds={filterSets?.visible || null}
+                />
+              </div>
+            )
           ) : null}
           {!loading && !error && (!rootId || flat.length === 0) ? (
             <p className="cowriter-flowdoc-tree-hint">暂无文档</p>
+          ) : null}
+          {pasteOpen ? (
+            <div
+              className="cowriter-flowdoc-tree-paste-overlay"
+              role="presentation"
+              onClick={closePasteDialog}
+            >
+              <div
+                className="cowriter-flowdoc-tree-paste-card"
+                role="dialog"
+                aria-modal="true"
+                aria-label="粘贴公开分享链接"
+                onClick={(e) => e.stopPropagation()}
+              >
+                <div className="cowriter-flowdoc-tree-paste-card-header">
+                  <span>粘贴公开分享链接</span>
+                  <button
+                    type="button"
+                    className="cowriter-flowdoc-tree-paste-card-close"
+                    onClick={closePasteDialog}
+                    aria-label="关闭"
+                    title="关闭"
+                  >
+                    <X size={14} strokeWidth={2} aria-hidden />
+                  </button>
+                </div>
+                <input
+                  type="text"
+                  value={pasteValue}
+                  onChange={(e) => {
+                    setPasteValue(e.target.value);
+                    if (pasteError) setPasteError(null);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && !pasteBusy) handlePasteShareLink();
+                  }}
+                  placeholder="粘贴链接或 doc id"
+                  autoFocus
+                  disabled={pasteBusy}
+                />
+                <div className="cowriter-flowdoc-tree-paste-card-actions">
+                  <button
+                    type="button"
+                    onClick={handlePasteShareLink}
+                    disabled={pasteBusy || !pasteValue.trim()}
+                  >
+                    {pasteBusy ? "解析中…" : "引用"}
+                  </button>
+                </div>
+                {pasteError ? (
+                  <p className="cowriter-flowdoc-tree-error" role="alert">{pasteError}</p>
+                ) : null}
+              </div>
+            </div>
           ) : null}
         </div>
       </div>
