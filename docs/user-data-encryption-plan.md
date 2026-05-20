@@ -456,3 +456,103 @@ server: evict K_conv
 > - 您在他人电脑登录后没有登出
 > - 运行中的服务器进程被实时攻破——攻击者可能拿到当时活跃用户活跃对话的密钥；历史对话和不活跃用户的数据仍然安全"
 
+---
+
+## 13. 落地计划（分阶段 rollout）
+
+核心抓手：**所有客户端先吃下"能识别加密对话 + 不会崩"的那一版，再开放任何加密入口**。min-version gate 是这套迁移的安全阀。
+
+### Phase 0 — server 端打地基（用户完全无感）
+
+后端纯加法，不动任何现有路径：
+- `backend/data_crypto/`：AES-GCM、KDK 派生、K_user wrap/unwrap、K_conv wrap/unwrap 工具函数
+- `backend/transport/`：生成 `transport.priv`（mode 600，从不进 git）+ commit `transport.pub`；启动加载
+- 新端点 `GET /api/transport/pubkey`（公开，client 一次缓存）
+- Redis schema 扩字段（全 nullable）：
+  - user 表加 `k_user_blob` / `k_user_envelope` / `k_user_recovery_blob`
+  - conversation 表加 `encrypted: bool` / `k_conv_blob`
+  - message 表加 `content_ciphertext` 字段，与现有 `content` 并存
+- agent runtime 改造：识别 `conv.encrypted == true` 走 K_conv 内存 dict 路径，否则走老明文路径（**双轨容错是关键**，要靠测试不让老对话回归）
+- conv list / metadata 接口照常返回，metadata 始终明文
+
+### Phase 1 — 客户端"识别加密对话 + 不崩"版本（关键防御版本）
+
+所有客户端（Flops Web / FlowDoc / FlowTask / FlowDrive / Mobile / Desktop GUI / Desktop CLI）一起发一版，内含：
+- 遇到 `conv.encrypted == true` 但本地无 K_user → 弹模态："此对话已加密，请重新登录以解锁"（不崩，不空请求）
+- 遇到 `conv.encrypted == true` + 本地有 K_user → 走完整加密流程（能力先就绪，UI 入口本阶段不开）
+- 登录 / 改密 / 注册 流程升级：
+  - 登录后额外查 `k_user_blob`；没有则生成 K_user + 上传，有则用 KDK 解出来写 localStorage
+  - 改密重 wrap `k_user_blob`
+  - 注册时直接生成 K_user + 上传 `k_user_blob`（recovery 字段视 Phase 3 进度同步）
+- `transport.pub` lazy fetch + localStorage 缓存
+
+**这一阶段不暴露任何"创建加密对话"入口**。目的：让全网客户端先具备"看到加密对话不崩 + 重新登录后能进入"的兜底能力。
+
+完事后**把 `backend/min_supported_versions.json` 阈值拉到这一版**，强制所有人升级。此步必须早于 Phase 2，否则老客户端会撞到 `encrypted: true` 集体炸。拉闸前要核对每个产品 package.json / bundle 真的发到目标版本（参考 [[flops-min-version-gate]] 里的边界 bug）。
+
+### Phase 2 — opt-in 创建加密对话（灰度小白鼠）
+
+- 右键 / 长按 "+ 新建对话" 按钮 → 菜单出 "新建加密对话"
+- 点击时本地预检：
+  - 有 K_user？没有 → 弹 "请重新登录以启用加密功能" + 跳登录页
+  - 有 transport.pub？没有 → 拉一次
+  - 都齐 → 生成 K_conv → 上传 `k_conv_blob` → 进入对话
+- 加密对话内：发消息走 ciphertext + RSA(K_conv, transport.pub)；接消息本地解
+- 普通的 "+ 新建对话" 按钮行为不变，仍创建明文对话
+
+灰度策略：自己当唯一小白鼠至少一周，再开给少数信任用户。重点收 argon2 时延、agent loop K_conv 取用频率、streaming 加密延迟、wire payload 体积。
+
+### Phase 3 — recovery 三层落地
+
+默认加密之前**必须**先把 recovery 跑通，否则一次忘密码 = 数据全失 = 心理事故。
+
+| Tier | 工作量 | 建议时机 |
+|---|---|---|
+| **Tier 3**（工单 + 隔离设备 steven.key 手工恢复）| 写 SOP 文档 + 一个只在离线机器跑的 helper 脚本，不进生产代码 | 即刻可建，**最早就位** |
+| **Tier 2**（opt-in recovery key 邮件）| 注册 / 改密弹窗加默认不勾的复选框 + 邮件模板 + 忘密码流程多一步 "粘贴 recovery secret" | Phase 3 主要工作 |
+| **Tier 1**（可信设备协助）| 需要设备 push 通道（FCM / APNs / Web Push / Electron 内嵌通道）+ 老设备本地有 K_user 时的 "帮新设备重封" UI 流程 | 最复杂，独立排期，不阻塞 Phase 4 |
+
+Tier 2 是 Phase 4 的硬前置。Tier 1 可以后补。
+
+### Phase 4 — 加密变默认
+
+- "+ 新建对话" 默认加密
+- 右键菜单留 "新建明文对话（legacy）" 给特殊场景（公开分享 / 调试 / 用户主动选择）
+- 老明文对话继续可读
+- 可选：顶上一条提示 "您还有 N 个旧明文对话，点击此处了解迁移"（不强制）
+
+切换前必须确认：Tier 2 已上 + 至少几个内测用户走过完整 "忘密码 → recovery → 重新进入" 演练。
+
+### Phase 5 — 收尾
+
+- 老明文对话迁移工具（用户登录态浏览器侧逐个加密 + 上传）
+- 完成度到一定比例后，考虑去掉 "新建明文对话" 入口
+- Server 端可以删除明文对话**写入**路径（保留**读**，给历史数据用）
+
+### 横切关注点（贯穿所有阶段）
+
+| 项 | 何时拍 |
+|---|---|
+| streaming 响应加密格式（一次整加密 / chunked AES-GCM） | Phase 0 末尾 |
+| agent 长期记忆的 key shape（K_agent wrap 在 K_user 下，还是 per-conv K_conv 蔓延到 memory） | Phase 0 末尾 |
+| GCM nonce 管理（避免复用 → 灾难） | Phase 0 编码时 |
+| LLM provider 透传问题（OpenAI / Anthropic 仍要 plaintext prompt → 那一跳必然落地明文，须写进隐私政策） | Phase 2 上线前 |
+| 跨池适用性：E-Store / Kiri4D 没有 conversation 概念，加密只对 Flops 有意义；K_user 基建是否要同步铺到另两个池 | Phase 1 前 |
+| 客户端用户引导文案（"为什么有时要重新登录"） | Phase 1 |
+| 撤掉当前 Admin envelope 解码按钮（Q10） | Phase 0 即可 |
+
+### 高风险时刻 checklist
+
+1. **Phase 1 推 min-version 拉闸前**：核对每个产品的 package.json / bundle 真的发到目标版本，别再撞 "changelog 顶 ≠ 实际发布" 的坑
+2. **Phase 2 灰度首批**：第一个加密对话出 bug = 用户内容打不开 = 心理事故；自己当 sole guinea pig 至少一周
+3. **Phase 4 默认开关切换前**：Tier 2 必须先上，且有真实用户演练过 recovery
+4. **任何阶段加 GCM 加密点**：cross-check nonce 来源 = 单调或随机，绝不复用
+
+---
+
+## 修订记录
+
+- 2026-05-20：初稿，整理自一晚思维实验
+- 2026-05-20：§6 Recovery 拍定三层兜底（Tier 1 可信设备 / Tier 2 opt-in recovery key 默认不勾 / Tier 3 工单 + 隔离设备 steven.key 手工恢复）；明确 steven.key 在业务代码里"不自动支持"原则；Q1 + Q5 关闭；新增 Q10：撤掉 / 重做当前 Admin envelope 解码按钮
+- 2026-05-20：§12 安全承诺改成"我们负责的 / 我们无法防御的"两段式；新增 §13 落地计划（6 个 phase + 横切关注点 + 高风险时刻 checklist）
+
