@@ -1,7 +1,7 @@
 {
   "_doc": "客户端最低支持版本表。请求头 X-Client-Platform / X-Client-Version 低于此处阈值时服务器返回 426 Upgrade Required。0.0.0 表示不强制。cli 比较特殊——它不直连 server，由 CLI 启动时主动拉本接口自检。",
   "platforms": {
-    "web": "0.1.4",
+    "web": "0.1.3",
     "desktop": "0.0.22",
     "mobile": "0.1.0",
     "cli": "0.0.22"
