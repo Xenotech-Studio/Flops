@@ -10,6 +10,17 @@ import { flushSync } from 'react-dom';
 import { useParams, useNavigate, Link } from 'react-router-dom';
 import { useAuthContext } from '../userSystem/app/index.js';
 import {
+  authStorage,
+  getTransportPubkey,
+  deriveKConvFromBlob,
+  wrapKConvForWire,
+  decryptMessageLocal,
+  decryptSseChunkLocal,
+  setCachedKConv,
+  getCachedKConv,
+  base64ToBytes,
+} from '../userSystem/index.js';
+import {
   mergeDocumentBlocks,
   UsageHoverTooltip,
   USAGE_HINT_INLINE_ELLIPSIS_CLASS,
@@ -1717,6 +1728,29 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         if (!response.ok) throw new Error('对话不存在');
         const data = await response.json();
         if (conversationIdRef.current !== rid) return;
+        // 加密对话：用本机 K_user 派生 K_conv（缓存到 sdk module-level dict），
+        // 然后把 server 透传过来的密文消息在本地解出来。本机没 K_user → 不解，
+        // 用户看到的是 server 给的 sentinel "[encrypted content — needs decryption client-side]"
+        // 该情况只在用户刚换设备 / 清过 localStorage 才发生；引导重新登录解锁。
+        if (data && data.encrypted && data.k_conv_blob) {
+          try {
+            const kUserB64 = authStorage.get && typeof authStorage.get === 'function' ? null : null;
+            const kUserStr = (typeof window !== 'undefined' && window.localStorage)
+              ? window.localStorage.getItem('flops_kUser') : null;
+            if (!kUserStr) {
+              console.warn('[encrypted conv] 本机无 K_user，加密对话无法解密 —— 请重新登录');
+            } else {
+              const kUserBytes = base64ToBytes(kUserStr);
+              const kConvBytes = deriveKConvFromBlob(data.k_conv_blob, kUserBytes);
+              setCachedKConv(rid, kConvBytes);
+              if (Array.isArray(data.messages)) {
+                data.messages = data.messages.map((m) => decryptMessageLocal(m, kConvBytes));
+              }
+            }
+          } catch (e) {
+            console.error('[encrypted conv] K_conv 派生 / 消息解密失败:', e);
+          }
+        }
         setConversation(data);
         loadedConversationIdRef.current = rid;
         applyMessageWindowFromApiPayload(setMessageWindowMeta, data);
@@ -2300,7 +2334,18 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
             try {
               const jsonStr = line.slice(6).trim();
               if (!jsonStr) continue;
-              const data = JSON.parse(jsonStr);
+              let data = JSON.parse(jsonStr);
+              if (data && data.type === 'encrypted_chunk' && data.ciphertext) {
+                const _kc = getCachedKConv(effectConvId);
+                if (_kc) {
+                  try {
+                    const innerStr = decryptSseChunkLocal(`data: ${jsonStr}\n\n`, _kc);
+                    if (innerStr && innerStr.startsWith('data: ')) {
+                      data = JSON.parse(innerStr.slice(6).replace(/\n\n$/, '').trim());
+                    }
+                  } catch (e) { console.warn('[encrypted_chunk restore] decrypt failed:', e?.message || e); continue; }
+                } else { console.warn('[encrypted_chunk restore] no cached K_conv'); continue; }
+              }
               if (typeof data._replay_from === 'number' && Number.isFinite(data._replay_from)) {
                 replayFrom = data._replay_from;
               } else if (
@@ -2607,6 +2652,18 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
             run_id: v2RunId,
             replay_from: isReconnect ? replayFrom : 0,
           };
+          {
+            const _kcSend = getCachedKConv(effectConvId);
+            if (_kcSend) {
+              try {
+                const _pub = await getTransportPubkey();
+                requestPayload.k_conv_wire = wrapKConvForWire(_kcSend, _pub);
+              } catch (e) {
+                console.error('[encrypted chat_v2 restore] wrap K_conv for wire failed:', e?.message || e);
+                throw new Error('加密对话恢复失败：本机无法包装 K_conv');
+              }
+            }
+          }
           let response;
           try {
             response = await fetch(`${API_BASE}/conversations/${effectConvId}/chat_v2`, {
@@ -3000,7 +3057,19 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
             try {
               const jsonStr = line.slice(6).trim();
               if (!jsonStr) continue;
-              const data = JSON.parse(jsonStr);
+              let data = JSON.parse(jsonStr);
+              // 加密 conv：把 {type:'encrypted_chunk',ciphertext} 用 K_conv 解出 inner JSON 再分发
+              if (data && data.type === 'encrypted_chunk' && data.ciphertext) {
+                const _kc = getCachedKConv(streamConvId);
+                if (_kc) {
+                  try {
+                    const innerStr = decryptSseChunkLocal(`data: ${jsonStr}\n\n`, _kc);
+                    if (innerStr && innerStr.startsWith('data: ')) {
+                      data = JSON.parse(innerStr.slice(6).replace(/\n\n$/, '').trim());
+                    }
+                  } catch (e) { console.warn('[encrypted_chunk send] decrypt failed:', e?.message || e); continue; }
+                } else { console.warn('[encrypted_chunk send] no cached K_conv'); continue; }
+              }
               if (typeof data._replay_from === 'number' && Number.isFinite(data._replay_from)) {
                 replayFrom = data._replay_from;
               } else if (
@@ -3323,6 +3392,19 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                 ...(hasRefs ? { flops_refs: refsSnapshot } : {}),
                 ...(thinkingStrength ? { thinking_strength: thinkingStrength } : {}),
               };
+        // 加密 conv：用缓存 K_conv 算 k_conv_wire 附在 body 里（每次重发 / 重连都重算 nonce）
+        {
+          const _kcSend = getCachedKConv(streamConvId);
+          if (_kcSend) {
+            try {
+              const _pub = await getTransportPubkey();
+              requestPayload.k_conv_wire = wrapKConvForWire(_kcSend, _pub);
+            } catch (e) {
+              console.error('[encrypted chat_v2 send] wrap K_conv for wire failed:', e?.message || e);
+              throw new Error('加密对话发送失败：本机无法包装 K_conv');
+            }
+          }
+        }
         let response;
         try {
           response = await fetch(`${API_BASE}/conversations/${streamConvId}/chat_v2`, {
@@ -3695,7 +3777,18 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                 try {
                   const jsonStr = line.slice(6).trim();
                   if (!jsonStr) continue;
-                  const data = JSON.parse(jsonStr);
+                  let data = JSON.parse(jsonStr);
+                  if (data && data.type === 'encrypted_chunk' && data.ciphertext) {
+                    const _kc = getCachedKConv(conversationId);
+                    if (_kc) {
+                      try {
+                        const innerStr = decryptSseChunkLocal(`data: ${jsonStr}\n\n`, _kc);
+                        if (innerStr && innerStr.startsWith('data: ')) {
+                          data = JSON.parse(innerStr.slice(6).replace(/\n\n$/, '').trim());
+                        }
+                      } catch (e) { console.warn('[encrypted_chunk regen] decrypt failed:', e?.message || e); continue; }
+                    } else { console.warn('[encrypted_chunk regen] no cached K_conv'); continue; }
+                  }
                   if (typeof data._replay_from === 'number' && Number.isFinite(data._replay_from)) {
                     replayFrom = data._replay_from;
                   } else if (
@@ -3999,6 +4092,18 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                 : {}),
               ...(thinkingStrength ? { thinking_strength: thinkingStrength } : {}),
             };
+        {
+          const _kcSend = getCachedKConv(streamConvId);
+          if (_kcSend) {
+            try {
+              const _pub = await getTransportPubkey();
+              requestPayload.k_conv_wire = wrapKConvForWire(_kcSend, _pub);
+            } catch (e) {
+              console.error('[encrypted chat_v2 regen] wrap K_conv for wire failed:', e?.message || e);
+              throw new Error('加密对话发送失败：本机无法包装 K_conv');
+            }
+          }
+        }
         let response;
         try {
           response = await fetch(`${API_BASE}/conversations/${streamConvId}/chat_v2`, {
