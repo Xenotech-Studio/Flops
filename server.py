@@ -16058,6 +16058,12 @@ async def delete_conversation(conversation_id: str, user_id: str = Depends(get_c
 # 注入 file_to_url（来自 flow_upload）让头像上传不再走 user_system 内置 cos_upload 兼容回退。
 register_user_apis(app, register_redis_init=False, file_to_url=file_to_url)
 
+# transport pubkey 端点（Phase 0 加密体系地基）：客户端拉一次 forever 缓存，
+# 用于把 K_conv 加密后发到服务器。priv 在 /home/ubuntu/secrets/transport.priv，
+# 启动时 lru_cache 加载一次。无业务依赖，放哪都行。
+from data_crypto.transport_apis import register_transport_apis
+register_transport_apis(app)
+
 # 自助注册（邮箱验证码）：/api/auth/send_email_code、verify_email_code、register、bind_email。
 # 必须在 register_user_apis 之后，借用其 app.state.redis_user。
 from auth_verify import register_auth_verify_routes
