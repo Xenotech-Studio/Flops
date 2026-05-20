@@ -12744,6 +12744,25 @@ async def create_conversation(
         "active_device_id": x_flops_device_id or None,
     }
 
+    # Phase 0 加密对话字段（additive）：client 把 K_conv 用 K_user 包好的 base64 blob
+    # 传上来；server 不解，只是落地 + 透传给 client。enc 标志位决定后续 chat 路径走
+    # 加密路径还是老明文路径。两个字段必须同时给或同时不给。
+    enc_flag = bool(body.get("encrypted"))
+    k_conv_blob_in = (body.get("k_conv_blob") or "").strip() if isinstance(body.get("k_conv_blob"), str) else ""
+    if enc_flag:
+        if not k_conv_blob_in:
+            raise HTTPException(
+                status_code=400,
+                detail="encrypted=true requires k_conv_blob (AES-GCM(K_conv, K_user) base64)",
+            )
+        meta["encrypted"] = True
+        meta["k_conv_blob"] = k_conv_blob_in
+    elif k_conv_blob_in:
+        raise HTTPException(
+            status_code=400,
+            detail="k_conv_blob provided without encrypted=true",
+        )
+
     raw_bound = body.get("bound_agent_id")
     if raw_bound is not None:
         aid = str(raw_bound).strip()
@@ -13562,6 +13581,25 @@ async def chat_stream(
         if not redis_client_user.exists(key):
             logger.error(f"[{request_id}] {get_time_offset(request_start_time)} 对话不存在: {conversation_id}")
             raise HTTPException(status_code=404, detail="Conversation not found")
+
+        # Phase 0 stub：识别加密对话但还没实现 agent runtime 双轨。提前 501，
+        # 让 Phase 2 客户端能 detect 这条对话需要等加密链路上线（同时挡住老客户
+        # 端误入加密对话产生脏数据）。Phase 2 时这里换成真正的 K_conv 加解密
+        # + 流式加密路径。
+        try:
+            _root_meta_raw = redis_client_user.get(key)
+            if _root_meta_raw:
+                _root_meta = json.loads(_root_meta_raw)
+                if _root_meta.get("encrypted"):
+                    raise HTTPException(
+                        status_code=501,
+                        detail="Encrypted conversation chat not yet implemented (Phase 0 stub; full agent runtime arrives in Phase 2)",
+                    )
+        except HTTPException:
+            raise
+        except Exception:
+            # meta 解析失败时让下方正常路径接管，不在这里乱抛
+            pass
 
         _msg_nonempty = (
             _client_chat_message_nonempty(message)
