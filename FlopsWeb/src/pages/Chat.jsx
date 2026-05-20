@@ -1649,6 +1649,35 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     setCowriterPaneWidth((w) => clampCowriterPaneWidthPx(w, chatBodyRowWidthPx, cowriterChromeTextPreset));
   }, [cowriterChromeTextPreset, cowriterVisible, chatBodyRowWidthPx]);
 
+  /**
+   * 加密对话：把 server 给的 messages（带 content_ciphertext + sentinel content）在本地
+   * 用缓存 K_conv 解密成 plaintext content；如果 K_conv 缓存还没有就用 conv.k_conv_blob +
+   * 本机 K_user 现派一把存进缓存。失败时 messages 保持原样（UI 显示 sentinel，至少不崩）。
+   * 在所有从 server 拿 conv data 的 site 调用一次。
+   */
+  const decryptIncomingMessagesIfNeeded = useCallback((convData) => {
+    if (!convData || !convData.encrypted || !Array.isArray(convData.messages)) return convData;
+    try {
+      let kConv = getCachedKConv(convData.id);
+      if (!kConv && convData.k_conv_blob) {
+        const kUserStr = window.localStorage?.getItem('flops_kUser');
+        if (kUserStr) {
+          const kUserBytes = base64ToBytes(kUserStr);
+          kConv = deriveKConvFromBlob(convData.k_conv_blob, kUserBytes);
+          setCachedKConv(convData.id, kConv);
+        }
+      }
+      if (kConv) {
+        convData.messages = convData.messages.map((m) => decryptMessageLocal(m, kConv));
+      } else {
+        console.warn('[encrypted conv] no K_conv available (cache empty + no k_conv_blob in payload)');
+      }
+    } catch (e) {
+      console.error('[encrypted conv] decryptIncomingMessagesIfNeeded failed:', e?.message || e);
+    }
+    return convData;
+  }, []);
+
   /** SSE history_revision：服务端修订了持久化消息（流式中未单独推送），与 GET /conversations/:id 对齐 */
   const refetchConversationCanonical = useCallback(
     async (cid, options) => {
@@ -1661,6 +1690,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         });
         if (!reloadResponse.ok || conversationIdRef.current !== rid) return;
         const updatedConv = await reloadResponse.json();
+        decryptIncomingMessagesIfNeeded(updatedConv);
         setConversation(updatedConv);
         applyMessageWindowFromApiPayload(setMessageWindowMeta, updatedConv);
         let lm = rawMessagesToLocal(updatedConv.messages || []);
@@ -1728,29 +1758,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         if (!response.ok) throw new Error('对话不存在');
         const data = await response.json();
         if (conversationIdRef.current !== rid) return;
-        // 加密对话：用本机 K_user 派生 K_conv（缓存到 sdk module-level dict），
-        // 然后把 server 透传过来的密文消息在本地解出来。本机没 K_user → 不解，
-        // 用户看到的是 server 给的 sentinel "[encrypted content — needs decryption client-side]"
-        // 该情况只在用户刚换设备 / 清过 localStorage 才发生；引导重新登录解锁。
-        if (data && data.encrypted && data.k_conv_blob) {
-          try {
-            const kUserB64 = authStorage.get && typeof authStorage.get === 'function' ? null : null;
-            const kUserStr = (typeof window !== 'undefined' && window.localStorage)
-              ? window.localStorage.getItem('flops_kUser') : null;
-            if (!kUserStr) {
-              console.warn('[encrypted conv] 本机无 K_user，加密对话无法解密 —— 请重新登录');
-            } else {
-              const kUserBytes = base64ToBytes(kUserStr);
-              const kConvBytes = deriveKConvFromBlob(data.k_conv_blob, kUserBytes);
-              setCachedKConv(rid, kConvBytes);
-              if (Array.isArray(data.messages)) {
-                data.messages = data.messages.map((m) => decryptMessageLocal(m, kConvBytes));
-              }
-            }
-          } catch (e) {
-            console.error('[encrypted conv] K_conv 派生 / 消息解密失败:', e);
-          }
-        }
+        // 加密对话：把 messages 在本地解开（K_conv 缓存命中或从 k_conv_blob 现派）
+        decryptIncomingMessagesIfNeeded(data);
         setConversation(data);
         loadedConversationIdRef.current = rid;
         applyMessageWindowFromApiPayload(setMessageWindowMeta, data);
@@ -1832,9 +1841,16 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       const res = await fetch(u, { headers: getAuthHeaders() });
       if (!res.ok) return;
       const data = await res.json();
-      const older = Array.isArray(data.messages) ? data.messages : [];
+      let older = Array.isArray(data.messages) ? data.messages : [];
       const w = data.window;
       if (!w || typeof w.total !== 'number') return;
+
+      // 加密 conv：先把 older 的密文解开（用同 conv 的 K_conv 缓存）
+      if (conversation && conversation.encrypted) {
+        const fake = { id: conversationId, encrypted: true, messages: older, k_conv_blob: conversation.k_conv_blob };
+        decryptIncomingMessagesIfNeeded(fake);
+        older = fake.messages;
+      }
 
       const combined = [...older, ...curRaw];
       setConversation((c) => (c ? { ...c, messages: combined } : c));
@@ -2607,7 +2623,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                   const updatedConv = await reloadResponse.json();
                   setConversation(updatedConv);
                   applyMessageWindowFromApiPayload(setMessageWindowMeta, updatedConv);
-                  setMessages(rawMessagesToLocal(updatedConv.messages || []));
+                  setMessages(rawMessagesToLocal(decryptIncomingMessagesIfNeeded(updatedConv).messages || []));
                   window.dispatchEvent(new Event('conversation-updated'));
                 }
                 return;
@@ -2629,7 +2645,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                   if (conversationIdRef.current === effectConvId) {
                     setConversation(updatedConv);
                     applyMessageWindowFromApiPayload(setMessageWindowMeta, updatedConv);
-                    setMessages(rawMessagesToLocal(updatedConv.messages || []));
+                    setMessages(rawMessagesToLocal(decryptIncomingMessagesIfNeeded(updatedConv).messages || []));
                     window.dispatchEvent(new Event('conversation-updated'));
                   }
                 }
@@ -2689,7 +2705,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                 const updatedConv = await again.json();
                 setConversation(updatedConv);
                 applyMessageWindowFromApiPayload(setMessageWindowMeta, updatedConv);
-                setMessages(rawMessagesToLocal(updatedConv.messages || []));
+                setMessages(rawMessagesToLocal(decryptIncomingMessagesIfNeeded(updatedConv).messages || []));
               }
             }
             if (!isReconnect) throw new Error(`恢复流失败(${response.status})`);
@@ -2716,7 +2732,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
           const updatedConv = await again.json();
           setConversation(updatedConv);
           applyMessageWindowFromApiPayload(setMessageWindowMeta, updatedConv);
-          setMessages(rawMessagesToLocal(updatedConv.messages || []));
+          setMessages(rawMessagesToLocal(decryptIncomingMessagesIfNeeded(updatedConv).messages || []));
         }
       } finally {
         if (!cancelled && conversationIdRef.current === effectConvId) {
@@ -3332,7 +3348,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                   const updatedConv = await reloadResponse.json();
                   setConversation(updatedConv);
                   applyMessageWindowFromApiPayload(setMessageWindowMeta, updatedConv);
-                  setMessages(rawMessagesToLocal(updatedConv.messages || []));
+                  setMessages(rawMessagesToLocal(decryptIncomingMessagesIfNeeded(updatedConv).messages || []));
                   window.dispatchEvent(new Event('conversation-updated'));
                 }
                 return;
@@ -3365,7 +3381,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                   if (conversationIdRef.current === streamConvId) {
                     setConversation(updatedConv);
                     applyMessageWindowFromApiPayload(setMessageWindowMeta, updatedConv);
-                    setMessages(rawMessagesToLocal(updatedConv.messages || []));
+                    setMessages(rawMessagesToLocal(decryptIncomingMessagesIfNeeded(updatedConv).messages || []));
                     window.dispatchEvent(new Event('conversation-updated'));
                   }
                 }
@@ -4043,7 +4059,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                       const updatedConv = await reloadResponse.json();
                       setConversation(updatedConv);
                       applyMessageWindowFromApiPayload(setMessageWindowMeta, updatedConv);
-                      setMessages(rawMessagesToLocal(updatedConv.messages || []));
+                      setMessages(rawMessagesToLocal(decryptIncomingMessagesIfNeeded(updatedConv).messages || []));
                       window.dispatchEvent(new Event('conversation-updated'));
                     }
                     return;
@@ -4064,7 +4080,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                       if (conversationIdRef.current === streamConvId) {
                         setConversation(updatedConv);
                         applyMessageWindowFromApiPayload(setMessageWindowMeta, updatedConv);
-                        setMessages(rawMessagesToLocal(updatedConv.messages || []));
+                        setMessages(rawMessagesToLocal(decryptIncomingMessagesIfNeeded(updatedConv).messages || []));
                         window.dispatchEvent(new Event('conversation-updated'));
                       }
                     }

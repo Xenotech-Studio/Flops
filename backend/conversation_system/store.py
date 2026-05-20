@@ -365,17 +365,14 @@ def _write_messages(
 ) -> None:
     """覆盖写入 message keys 与 message_order。
 
-    encrypted=True 时每条 message 落盘前用 active K_conv 加密 content → 转
-    content_ciphertext。K_conv 拿不到的话 fail-loud，避免明文意外写进加密 conv。
+    encrypted=True 时每条 message 落盘前用 active K_conv 加密待加密字段；
+    K_conv 不在也照样能落 —— 那些已经是 ciphertext 形态 / "明文+密文同在(GET 回环)"
+    的消息不需要 K_conv。只有 "明文-无密文" 才需要，由 encrypt_message_for_storage
+    抛错。这样 GET conv 路径里的 server 内部回环 save（如 active_skill 清理）也能跑。
     """
     exe = pipe or r
     order_k = message_order_key(user_id, conversation_id)
     kconv = get_active_kconv() if encrypted else None
-    if encrypted and kconv is None:
-        raise RuntimeError(
-            "write to encrypted conversation requires active K_conv in contextvar "
-            "(set via set_active_kconv() before save_merged_conversation)"
-        )
     if pipe is None:
         old_ids = r.lrange(order_k, 0, -1) or []
         for mid_raw in old_ids:
@@ -400,9 +397,10 @@ def _write_messages(
         stored = dict(msg)
         stored["_msg_id"] = msg_id
         stored["_msg_index"] = idx
-        if encrypted and kconv is not None:
+        if encrypted:
+            # kconv 可能为 None：encrypt_message_for_storage 会智能跳过 "已加密 / 双在"
+            # 的字段；仅当某字段是 "明文待加密" 才需要 kconv，否则才会抛 RuntimeError
             stored = encrypt_message_for_storage(stored, kconv)
-            # 保留 _msg_id / _msg_index 路由字段（encrypt_message_for_storage 已经做了）
         mk = message_data_key(user_id, conversation_id, msg_id)
         exe.set(mk, json.dumps(stored, ensure_ascii=False))
         exe.rpush(order_k, msg_id)
