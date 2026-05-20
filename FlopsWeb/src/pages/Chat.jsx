@@ -4605,12 +4605,26 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                   onClick={upgradeCurrentConvToEncrypted}
                   title="把此对话升级为端到端加密（不可逆）"
                   style={{
-                    background: 'transparent', border: '1px solid var(--color-border-secondary, #ddd)',
-                    color: 'var(--color-text-muted, #777)', padding: '2px 8px', borderRadius: 12,
-                    fontSize: '0.7rem', cursor: 'pointer', marginLeft: 6,
+                    background: 'var(--color-success, #2e8b57)',
+                    border: 'none',
+                    color: '#fff',
+                    padding: '4px 10px',
+                    borderRadius: 14,
+                    fontSize: '0.72rem',
+                    fontWeight: 500,
+                    cursor: 'pointer',
+                    marginLeft: 8,
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 4,
+                    boxShadow: '0 1px 3px rgba(0,0,0,0.12)',
+                    transition: 'filter 0.15s ease',
                   }}
+                  onMouseEnter={(e) => { e.currentTarget.style.filter = 'brightness(1.1)'; }}
+                  onMouseLeave={(e) => { e.currentTarget.style.filter = 'none'; }}
                 >
-                  🔓→🔒 升级加密
+                  <span aria-hidden>🔓→🔒</span>
+                  <span>升级加密</span>
                 </button>
               )}
               {showTokenUsageInChat &&
