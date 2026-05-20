@@ -13639,8 +13639,16 @@ async def chat_stream(
                     except Exception:
                         pass
                 raise HTTPException(status_code=404, detail="chat_v2 run not found")
+            from conversation_system.sse_crypto import maybe_encrypt_sse_stream as _maybe_enc_sse_sub
+            _force_kconv_sub = None
+            if _kconv_token is not None:
+                from conversation_system.crypto_context import get_active_kconv as _gk_sub
+                _force_kconv_sub = _gk_sub()
             return StreamingResponse(
-                _chat_v2_subscribe_stream(run, replay_from=max(0, replay_from)),
+                _maybe_enc_sse_sub(
+                    _chat_v2_subscribe_stream(run, replay_from=max(0, replay_from)),
+                    force_kconv=_force_kconv_sub,
+                ),
                 media_type="text/event-stream",
                 headers={
                     "Cache-Control": "no-cache, no-transform",
@@ -16009,8 +16017,19 @@ async def chat_stream(
                     await _chat_v2_clear_redis_active_run(user_id, conversation_id, run_id)
 
             run.worker_task = asyncio.create_task(_v2_worker())
+            # 加密对话：SSE 出口包一层 —— 每个 chunk 整体加密成 encrypted_chunk；
+            # 客户端用 K_conv 解开后还原内层 JSON 分发。明文 conv 时是 pass-through。
+            from conversation_system.sse_crypto import maybe_encrypt_sse_stream
+            # contextvar 在 worker_task 里可能丢；显式抓本请求的 K_conv 兜底
+            _force_kconv = None
+            if _kconv_token is not None:
+                from conversation_system.crypto_context import get_active_kconv as _gk
+                _force_kconv = _gk()
             return StreamingResponse(
-                _chat_v2_subscribe_stream(run, replay_from=max(0, replay_from)),
+                maybe_encrypt_sse_stream(
+                    _chat_v2_subscribe_stream(run, replay_from=max(0, replay_from)),
+                    force_kconv=_force_kconv,
+                ),
                 media_type="text/event-stream",
                 headers={
                     "Cache-Control": "no-cache, no-transform",
@@ -16021,8 +16040,13 @@ async def chat_stream(
                 },
             )
 
+        from conversation_system.sse_crypto import maybe_encrypt_sse_stream as _maybe_enc_sse
+        _force_kconv_legacy = None
+        if _kconv_token is not None:
+            from conversation_system.crypto_context import get_active_kconv as _gk2
+            _force_kconv_legacy = _gk2()
         return StreamingResponse(
-            generate_response(),
+            _maybe_enc_sse(generate_response(), force_kconv=_force_kconv_legacy),
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache, no-transform",
