@@ -382,6 +382,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   /** 由 handleNewChat({ flowtaskProjectId, flowtaskFolderId }) 设置；落地页发送首条消息时随 POST /api/conversations 一并提交后清空 */
   const pendingNewChatFlowtaskProjectIdRef = useRef(null);
   const pendingNewChatFlowtaskFolderIdRef = useRef(null);
+  /** 由 handleNewChat({ encrypted: true }) 设置；POST /api/conversations 时一并提交 encrypted+k_conv_blob */
+  const pendingNewChatEncryptedRef = useRef(false);
   const [conversation, setConversation] = useState(null);
   const [messages, setMessages] = useState([]); // 本地格式：role, content, blocks?, metadata?
   /** 同时仅允许一条用户消息处于编辑态：值为该条的 afterUserIndex（0-based），null 表示无 */
@@ -2959,6 +2961,27 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
             createBodyObj.flowtask_folder_id = pendingFid;
           }
         }
+        // 加密对话意图：菜单 "新建加密对话" → pendingNewChatEncryptedRef=true。
+        // 这里现场生成 K_conv，用本机 K_user 包成 k_conv_blob 一起 POST，
+        // server 落 meta.encrypted=true + meta.k_conv_blob，从此对话端到端加密。
+        let _pendingKConvForCache = null;
+        if (pendingNewChatEncryptedRef.current) {
+          try {
+            const kUserStr = window.localStorage?.getItem('flops_kUser');
+            if (!kUserStr) throw new Error('本机无 K_user，请先重新登录');
+            const { generateKConvAndBlob, base64ToBytes } = await import('../userSystem/index.js');
+            const kUserBytes = base64ToBytes(kUserStr);
+            const { kConvBytes, kConvBlobB64 } = generateKConvAndBlob(kUserBytes);
+            createBodyObj.encrypted = true;
+            createBodyObj.k_conv_blob = kConvBlobB64;
+            _pendingKConvForCache = kConvBytes;
+          } catch (e) {
+            pendingNewChatEncryptedRef.current = false;
+            alert(`加密对话创建失败：${e?.message || e}`);
+            setLoading(false);
+            return;
+          }
+        }
         const createBody = JSON.stringify(createBodyObj);
         const createResponse = await fetch(`${API_BASE}/conversations`, {
           method: 'POST',
@@ -2967,9 +2990,14 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         });
         if (!createResponse.ok) throw new Error('创建对话失败');
         const newConv = await createResponse.json();
-        // 创建成功后清掉 pending 项目 / 文件夹意图，避免影响后续无项目的新建
+        // 创建成功后清掉 pending 项目 / 文件夹 / 加密意图，避免影响后续创建
         pendingNewChatFlowtaskProjectIdRef.current = null;
         pendingNewChatFlowtaskFolderIdRef.current = null;
+        pendingNewChatEncryptedRef.current = false;
+        // 加密 conv 现场缓存 K_conv，下一步 chat_v2 立刻能用
+        if (_pendingKConvForCache && newConv && newConv.id) {
+          try { setCachedKConv(newConv.id, _pendingKConvForCache); } catch {}
+        }
         currentConversationId = newConv.id;
         setConversation(newConv);
         // 须在 navigate 之前设置：Router 可能同步提交路由，若 defer 晚于 navigate，loadConversation 会先发起阻塞 GET
@@ -4245,6 +4273,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       : null;
     pendingNewChatFlowtaskProjectIdRef.current = pid;
     pendingNewChatFlowtaskFolderIdRef.current = pid ? fid : null;
+    // 加密意图：右键 / 长按 "+ 新对话" → "新建加密对话" 才会带 encrypted:true
+    pendingNewChatEncryptedRef.current = Boolean(opts && opts.encrypted === true);
     navigate('/');
     setConversation(null);
     setMessages([]);
