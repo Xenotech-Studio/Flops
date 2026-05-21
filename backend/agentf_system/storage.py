@@ -1031,6 +1031,13 @@ def ensure_agent_soul_file_exists(r: "Redis | None", user_id: str, agent_id: str
         return False
     if (cur or "").strip():
         return True
+    # 加密 agent 在 K_agent 不在 contextvar 时 get_agentf_text 拿不到 plain soul
+    # （只剩 soul_ciphertext）。直接看 rec 有没有 soul_ciphertext —— 有就说明 soul
+    # 已经在了，别盲目写 seed（会触发 _save_agent_record 在 K_agent 不在时 fail-loud
+    # 引发 500，而且会用 seed 把真实 soul 覆盖掉）。参 [[feedback-encryption-field-read-audit]]。
+    rec = _load_agent_record(r, uid, aid)
+    if rec and (rec.get("soul_ciphertext") or "").strip():
+        return True
     from llm_system.prompts import DEFAULT_SOUL_SEED_FOR_NEW_USER
 
     set_agentf_text(r, uid, f"{aid}/SOUL.md", DEFAULT_SOUL_SEED_FOR_NEW_USER)
