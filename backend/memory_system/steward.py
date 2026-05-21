@@ -960,6 +960,33 @@ def _execute_memory_steward_tool(
     if name == "memory_steward_done":
         return json.dumps({"ok": True, "message": "已结束"}, ensure_ascii=False)
 
+    # 加密 agent + K_agent 不在 contextvar 时，对该 agent 的任何 memory tool
+    # 读写都必须拒绝：read 会返回空（因 _load_agent_record 跳过解密，rec 里
+    # 只剩 _ciphertext 字段），LLM 看到空字符串会用 old_string="" 走"首次写入"
+    # 把真实加密 memory 顶掉（已在 2026-05-21 把 steven 的 28KB long memory 干掉过一次）。
+    # 这里在 tool 入口就拒，配合 chat_v2 入口已有的 k_agent_wire 强制要求形成纵深防御。
+    # 参 [[feedback-encryption-field-read-audit]]。
+    def _refuse_if_encrypted_no_kagent() -> Optional[str]:
+        try:
+            from agentf_system.storage import _load_agent_record  # noqa: PLC0415
+            from conversation_system.crypto_context import get_active_kagent  # noqa: PLC0415
+            _rec = _load_agent_record(r, uid, aid)
+            if _rec and bool(_rec.get("encrypted")) and get_active_kagent() is None:
+                return json.dumps(
+                    {
+                        "ok": False,
+                        "error": (
+                            f"encrypted agent {aid!r} 的 memory 读写拒绝：本请求 K_agent 不在 "
+                            "contextvar（client 没传 k_agent_wire 或派生失败），强写会用首次写入"
+                            "模式顶掉真实加密 memory。请确认 chat_v2 body 带 k_agent_wire 后重试。"
+                        ),
+                    },
+                    ensure_ascii=False,
+                )
+        except Exception:
+            pass
+        return None
+
     if name == "memory_read_file":
         if phase == "conversation":
             return json.dumps(
@@ -979,6 +1006,9 @@ def _execute_memory_steward_tool(
                 },
                 ensure_ascii=False,
             )
+        refusal = _refuse_if_encrypted_no_kagent()
+        if refusal is not None:
+            return refusal
         path, _, _ = _resolve_memory_path(aid, today_iso, tgt)
         if not path:
             return json.dumps({"ok": False, "error": "未知 target"}, ensure_ascii=False)
@@ -1009,6 +1039,9 @@ def _execute_memory_steward_tool(
                 },
                 ensure_ascii=False,
             )
+        refusal = _refuse_if_encrypted_no_kagent()
+        if refusal is not None:
+            return refusal
         path, max_c, label = _resolve_memory_path(aid, today_iso, tgt)
         if not path:
             return json.dumps({"ok": False, "error": "未知 target"}, ensure_ascii=False)
