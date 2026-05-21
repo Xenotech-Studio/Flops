@@ -59,6 +59,8 @@ import CowriterDocPane from '../components/CowriterDocPane.jsx';
 import CowriterFlowDocTreeSidebar from '../components/CowriterFlowDocTreeSidebar.jsx';
 import { DocTreeManager } from '../tree/DocTreeManager.js';
 import ConversationInfoModal from '../components/ConversationInfoModal';
+import ConversationDiagModal from '../components/ConversationDiagModal';
+import ConversationHeaderMenu from '../components/ConversationHeaderMenu';
 import AccountMenu from '../components/AccountMenu';
 import ModelPicker from '../components/ModelPicker';
 import ThinkingStrengthPicker from '../components/ThinkingStrengthPicker';
@@ -462,6 +464,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   const [agentIds, setAgentIds] = useState([]);
   /** 对话信息弹窗：null 关闭；有值时展示该摘要并联拉记忆 */
   const [conversationInfoSummary, setConversationInfoSummary] = useState(null);
+  /** 复制诊断资料弹窗（K_conv [+ K_agent] → flops-diag:v1 blob → clipboard） */
+  const [diagModalOpen, setDiagModalOpen] = useState(false);
   const [attachmentsPreviewOpen, setAttachmentsPreviewOpen] = useState(false);
   const [draftAgentId, setDraftAgentId] = useState(null);
   const [draftAgentProfile, setDraftAgentProfile] = useState({ display_name: '', call_name: '' });
@@ -2295,6 +2299,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       bound_agent_id: conversation.bound_agent_id,
       agent_profile: conversation.agent_profile,
       memory_impressions: conversation.memory_impressions,
+      encrypted: Boolean(conversation.encrypted),
     });
   }, [conversationId, conversationFetchLoading, conversation]);
 
@@ -4566,6 +4571,11 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         summary={conversationInfoSummary}
         agentIds={agentIds}
       />
+      <ConversationDiagModal
+        open={diagModalOpen}
+        onClose={() => setDiagModalOpen(false)}
+        conversation={conversation}
+      />
       <AttachmentPreviewModal
         open={attachmentsPreviewOpen}
         onClose={() => setAttachmentsPreviewOpen(false)}
@@ -4611,36 +4621,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                   </svg>
                 </span>
               )}
-              {/* 明文对话升级为加密的小按钮（Phase 5 lazy migration）。仅当 conv 已加载、
-                 非加密、本机有 K_user 时显示。 */}
-              {conversation && !conversation.encrypted && conversationId && !conversationFetchLoading && (
-                <button
-                  type="button"
-                  onClick={upgradeCurrentConvToEncrypted}
-                  title="把此对话升级为端到端加密（不可逆）"
-                  style={{
-                    background: 'var(--color-success, #2e8b57)',
-                    border: 'none',
-                    color: '#fff',
-                    padding: '4px 10px',
-                    borderRadius: 14,
-                    fontSize: '0.72rem',
-                    fontWeight: 500,
-                    cursor: 'pointer',
-                    marginLeft: 8,
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    gap: 4,
-                    boxShadow: '0 1px 3px rgba(0,0,0,0.12)',
-                    transition: 'filter 0.15s ease',
-                  }}
-                  onMouseEnter={(e) => { e.currentTarget.style.filter = 'brightness(1.1)'; }}
-                  onMouseLeave={(e) => { e.currentTarget.style.filter = 'none'; }}
-                >
-                  <span aria-hidden>🔓→🔒</span>
-                  <span>升级加密</span>
-                </button>
-              )}
+              {/* 明文对话升级为加密的入口现在挪到右上角 ⋯ 菜单里。 */}
               {showTokenUsageInChat &&
               conversation?.usage_stats &&
               !conversationFetchLoading &&
@@ -4664,18 +4645,15 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
             </div>
           </div>
           <div className="header-actions">
-            <Link to="/download" className="admin-button">
-              下载
-            </Link>
-            <Link to="/settings/devices" className="admin-button">
-              可用设备
-            </Link>
-            <Link to="/settings" className="admin-button">
-              设置
-            </Link>
-            <Link to="/tools-test" className="admin-button">
-              工具测试
-            </Link>
+            <ConversationHeaderMenu
+              conversation={conversation}
+              hasKUser={(() => {
+                try { return Boolean(window.localStorage?.getItem('flops_kUser')); } catch { return false; }
+              })()}
+              onOpenInfo={openConversationInfoFromHeader}
+              onOpenDiag={() => setDiagModalOpen(true)}
+              onUpgrade={upgradeCurrentConvToEncrypted}
+            />
             {ADMIN_USER_IDS.includes(user?.id) && (
               <Link to="/admin" className="admin-button">
                 进入后台

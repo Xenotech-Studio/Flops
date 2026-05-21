@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom';
 import {
   Archive,
   ChartColumn,
+  Download,
   Info,
   KeyRound,
   LogOut,
@@ -36,7 +37,7 @@ function avatarInitial(u) {
 }
 
 /**
- * 账户下拉菜单：设置 / 用量统计 / 可用设备 / 关于 Flops；这几项均走设置弹窗对应分区；退出登录带确认。
+ * 账户下拉菜单：设置 / 用量统计 / 可用设备 / 关于 Flops / 下载；这几项走设置弹窗对应分区或下载页；退出登录带确认。
  * @param {'header'|'sidebar'} [props.variant] — sidebar：左下角头像行 + 菜单向上展开（对齐 FlowDoc 侧栏底栏）
  * @param {() => void} [props.onOpenArchivedConversations] — 仅聊天侧栏：切换到「仅已归档对话」筛选列表
  */
@@ -183,6 +184,17 @@ export default function AccountMenu({
                 <Info size={18} strokeWidth={2} />
               </span>
               <span className="account-menu-dropdown-label">关于 Flops</span>
+            </Link>
+
+            <Link
+              to="/download"
+              className="account-menu-settings-link"
+              onClick={() => setOpen(false)}
+            >
+              <span className="account-menu-dropdown-icon" aria-hidden>
+                <Download size={18} strokeWidth={2} />
+              </span>
+              <span className="account-menu-dropdown-label">下载</span>
             </Link>
           </div>
 

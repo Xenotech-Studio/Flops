@@ -1,0 +1,111 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import './ConversationHeaderMenu.css';
+
+/**
+ * 对话 header 右上角的 ⋯ 菜单：当前对话的本地操作（区别于 page 级 nav）。
+ *
+ * Items（按需可见）：
+ *  - 对话信息（always）→ 调 onOpenInfo
+ *  - 复制诊断资料发给开发者（always）→ 调 onOpenDiag
+ *    （明文对话 blob 不带钥匙，只是 conv_id / user_id 指针；加密对话才带 K_conv / K_agent）
+ *  - 升级为端到端加密（仅明文对话且本机有 K_user）→ 调 onUpgrade
+ *
+ * @param {object} props
+ * @param {object} props.conversation
+ * @param {boolean} props.hasKUser — 本机是否有 K_user（决定 "升级加密" 是否可点）
+ * @param {() => void} props.onOpenInfo
+ * @param {() => void} props.onOpenDiag
+ * @param {() => void} props.onUpgrade
+ */
+export default function ConversationHeaderMenu({
+  conversation,
+  hasKUser,
+  onOpenInfo,
+  onOpenDiag,
+  onUpgrade,
+}) {
+  const [open, setOpen] = useState(false);
+  const triggerRef = useRef(null);
+  const menuRef = useRef(null);
+
+  const close = useCallback(() => setOpen(false), []);
+
+  useEffect(() => {
+    if (!open) return undefined;
+    function onDown(e) {
+      const t = e.target;
+      if (menuRef.current?.contains(t) || triggerRef.current?.contains(t)) return;
+      close();
+    }
+    function onKey(e) {
+      if (e.key === 'Escape') close();
+    }
+    document.addEventListener('mousedown', onDown);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDown);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [open, close]);
+
+  const isEncrypted = Boolean(conversation?.encrypted);
+  const canShowUpgrade = Boolean(conversation && !isEncrypted && hasKUser);
+  const ready = Boolean(conversation);
+
+  const handleItem = (fn) => () => {
+    close();
+    try { fn?.(); } catch (e) { console.error('[conv-header-menu] item handler error:', e); }
+  };
+
+  return (
+    <div className="conv-header-menu-wrap">
+      <button
+        ref={triggerRef}
+        type="button"
+        className={`conv-header-menu-trigger${open ? ' is-open' : ''}`}
+        onClick={() => setOpen((o) => !o)}
+        disabled={!ready}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        aria-label="当前对话选项"
+        title="当前对话选项"
+      >
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden>
+          <circle cx="5" cy="12" r="1.6" fill="currentColor" />
+          <circle cx="12" cy="12" r="1.6" fill="currentColor" />
+          <circle cx="19" cy="12" r="1.6" fill="currentColor" />
+        </svg>
+      </button>
+      {open ? (
+        <div ref={menuRef} className="conv-header-menu-dropdown" role="menu">
+          <button
+            type="button"
+            role="menuitem"
+            className="conv-header-menu-item"
+            onClick={handleItem(onOpenInfo)}
+          >
+            对话信息
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="conv-header-menu-item"
+            onClick={handleItem(onOpenDiag)}
+          >
+            复制诊断资料发给开发者
+          </button>
+          {canShowUpgrade ? (
+            <button
+              type="button"
+              role="menuitem"
+              className="conv-header-menu-item"
+              onClick={handleItem(onUpgrade)}
+            >
+              升级为端到端加密
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+    </div>
+  );
+}
