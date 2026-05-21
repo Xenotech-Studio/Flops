@@ -378,9 +378,11 @@ TOOL_EDIT_DOC_AS_MD = {
             "\n两种模式二选一（互斥）：\n"
             "• **精确模式**：传 old_string，必须**逐字符**从最近一次 read_doc 的 markdown 复制（含每一处空行、缩进、列表项之间的空白），适合小幅、定位明确的修改。\n"
             "• **锚点模式**：传 prefix + suffix，服务端在 read_doc 正文里唯一锁定 [prefix..suffix] **含两端**的整段并整体替换为 new_string。适合大段重写——只需对齐两端字面，中间不用 1:1 复述。每端尽量 ≥30 字 / 跨 ≥1 个换行以保证唯一。\n"
+            "  锚点关键约束：**prefix 必须严格出现在 suffix 之前**，二者不得重叠。把 suffix 字面塞到 prefix 末尾 = 自我撞死（suffix 没法再在 prefix-end 之后出现）；这种写法会被识别并退化为按 prefix 整段替换 + 在结果里返回 warnings，但属于失误姿势，下次请避免。\n"
+            "  **open-ended 哨兵**（无需出现在文档中）：`prefix: \"<<BOF>>\"` = 从文档开头开始；`suffix: \"<<EOF>>\"` = 一直替换到文档末尾。两者只能取一边——同时用就是整篇覆盖，应改用 write_doc_as_md。需要从某行起改写到 EOF 时**首选** `suffix: \"<<EOF>>\"`，别把 suffix 塞进 prefix 尾巴。\n"
             "服务端对 old_string / prefix / suffix 都做**有界**归一化：弯/直引号、尾部换行、NBSP 与空格、零宽字符剥离、常见全角/半角标点（如 ！与 !）。\n"
             "默认 replace_all=false：精确模式要求 old_string 唯一；锚点模式要求 (prefix→最近 suffix) 配对**只产生 1 段不同区间**，多匹配则拒绝并回报候选位置，让你重选更具区分度的锚。\n"
-            "new_string 可为空表示删除。成功时返回 change_digest（替换点前后 Markdown 文摘与被删/被插预览）、edit_mode、matched_old_string、affected_blocks（含 top_level_index 供客户端 blockId 漂移时滚动定位）。"
+            "new_string 可为空表示删除。成功时返回 change_digest（替换点前后 Markdown 文摘与被删/被插预览）、edit_mode、matched_old_string、affected_blocks（含 top_level_index 供客户端 blockId 漂移时滚动定位）；若服务端触发了 robustness 兜底（例如把误写的重叠 anchor 退化处理），会附带 warnings 字段提示正确姿势，请读到后调整下一次调用。"
             "若要在 new_string 里插入文件附件，先用 doc_attach_file_from_url 把源 URL 转存到该文档，直接复用对话域 URL 会让资源跟着对话一起消失。"
         ),
         "parameters": {
@@ -393,11 +395,11 @@ TOOL_EDIT_DOC_AS_MD = {
                 },
                 "prefix": {
                     "type": "string",
-                    "description": "【锚点模式】要替换区间的**开头锚**，须从 read_doc 正文逐字符复制。与 suffix 同时给出，整段 [prefix..suffix] 含两端会被 new_string 替换。建议 ≥30 字 / 跨 ≥1 换行。",
+                    "description": "【锚点模式】要替换区间的**开头锚**，须从 read_doc 正文逐字符复制。与 suffix 同时给出，整段 [prefix..suffix] 含两端会被 new_string 替换。建议 ≥30 字 / 跨 ≥1 换行。**必须严格出现在 suffix 之前且不与 suffix 重叠**。特殊值 `\"<<BOF>>\"` = 区间从文档开头开始。",
                 },
                 "suffix": {
                     "type": "string",
-                    "description": "【锚点模式】要替换区间的**结尾锚**，须从 read_doc 正文逐字符复制；服务端会为每个 prefix 起点配最近的 suffix。建议 ≥30 字 / 跨 ≥1 换行。",
+                    "description": "【锚点模式】要替换区间的**结尾锚**，须从 read_doc 正文逐字符复制；服务端会为每个 prefix 起点配最近的 suffix。建议 ≥30 字 / 跨 ≥1 换行。**不要**把 suffix 字面塞进 prefix 尾部——锚点是围出一段而非标记一段的末尾，错写会触发兜底警告。特殊值 `\"<<EOF>>\"` = 区间一直延伸到文档末尾（从某处改写到 EOF 时首选）。",
                 },
                 "new_string": {
                     "type": "string",
@@ -422,9 +424,10 @@ TOOL_PATCH_DOC_AS_MD = {
             "多处局部替换时优先用本工具，**勿**为图方便改用 write_doc_as_md 整篇覆盖。"
             "**本调用前必须刚 read_doc 过同一 doc_id**（历史 read 可能过时）。read 成功后**直接调本工具**，勿先输出大段自然语言。按顺序在同一文档上应用多处替换；任一步失败则**整次不写回**。"
             "每项二选一：要么传 old_string（精确模式），要么传 prefix + suffix（锚点模式，唯一锁定 [prefix..suffix] 含两端的整段后替换）。"
+            "锚点模式同 edit_doc_as_md：**prefix 必须出现在 suffix 之前且无重叠**；需要从某处替换到 EOF 用 `suffix: \"<<EOF>>\"`，从开头替换到某处用 `prefix: \"<<BOF>>\"`（两者不可同时使用）。若误把 suffix 塞进 prefix 尾部会触发兜底退化并在返回里附 warnings。"
             "每项默认 replace_all=false：精确模式要求 old_string 在当步剩余正文中唯一；锚点模式要求配对区间在当步剩余正文中恰好 1 段。"
             "也可对单项设 replace_all=true。勿让后一步的匹配段仅落在此前某步 new 插入的文本中（会失败）。"
-            "成功时返回 change_digests（与 edits 顺序对应的文摘，含每项替换点前后片段、预览与 edit_mode）。"
+            "成功时返回 change_digests（与 edits 顺序对应的文摘，含每项替换点前后片段、预览与 edit_mode）；若任一项触发兜底，会带 warnings 字段（含项序号），请阅后修正姿势。"
         ),
         "parameters": {
             "type": "object",
@@ -442,11 +445,11 @@ TOOL_PATCH_DOC_AS_MD = {
                             },
                             "prefix": {
                                 "type": "string",
-                                "description": "【锚点模式】要替换区间的开头锚（与 suffix 同时给出，整段含两端会被替换）；逐字符复制自 read_doc。",
+                                "description": "【锚点模式】要替换区间的开头锚（与 suffix 同时给出，整段含两端会被替换）；逐字符复制自 read_doc。**必须出现在 suffix 之前且不重叠**。特殊值 `\"<<BOF>>\"` = 从文档开头开始。",
                             },
                             "suffix": {
                                 "type": "string",
-                                "description": "【锚点模式】要替换区间的结尾锚；逐字符复制自 read_doc。",
+                                "description": "【锚点模式】要替换区间的结尾锚；逐字符复制自 read_doc。**不要**把它塞进 prefix 尾部。特殊值 `\"<<EOF>>\"` = 一直延伸到文档末尾。",
                             },
                             "new_string": {
                                 "type": "string",
@@ -779,18 +782,115 @@ def _resolve_old_string_in_document(haystack: str, needle: str, *, replace_all: 
     return None
 
 
+ANCHOR_BOF_TOKEN = "<<BOF>>"
+ANCHOR_EOF_TOKEN = "<<EOF>>"
+
+
 def _resolve_anchor_range_in_document(
     haystack: str, prefix: str, suffix: str, *, replace_all: bool
-) -> Tuple[Optional[List[Tuple[int, int]]], Optional[str]]:
+) -> Tuple[Optional[List[Tuple[int, int]]], Optional[str], Optional[str]]:
     """
     锚点模式：用 prefix + suffix 唯一锁定区间 [prefix..suffix]（含两端）。
-    返回 (ranges, error)。ranges 中每项是 (start, end) 在 haystack 中的字节范围；
+    返回 (ranges, error, advisory)。advisory 为 None 表示"姿势标准"；非 None 表示成功但触发了
+    robustness 兜底（如 suffix 与 prefix 尾部重叠时自动退化为 prefix-as-old_string），调用方应
+    把它原样回传给 agent 作为 warning，使其学到正确姿势。
+
+    特殊哨兵（无需在文中存在）：
+      - prefix == "<<BOF>>" 表示"从文档开头开始"
+      - suffix == "<<EOF>>" 表示"延伸到文档末尾"
+      二者不可同时使用（等价于整篇覆盖，应改用 write_doc_as_md）。
+
     replace_all=false 时仅在唯一配对成功才返回 1 段，否则错误信息中带候选预览。
     复用 _old_string_search_candidates 的有界容错。
     """
     if not (isinstance(prefix, str) and isinstance(suffix, str)) or prefix == "" or suffix == "":
-        return None, "anchor mode requires non-empty prefix and suffix"
+        return None, "anchor mode requires non-empty prefix and suffix", None
 
+    bof = prefix == ANCHOR_BOF_TOKEN
+    eof = suffix == ANCHOR_EOF_TOKEN
+
+    if bof and eof:
+        return None, (
+            "anchor sentinels <<BOF>> and <<EOF>> together mean 'replace the entire document'; "
+            "use write_doc_as_md for full overwrites instead."
+        ), None
+
+    # === A：suffix 出现在 prefix 内部（非末尾），属于无意义重叠，硬拒。 ===
+    if not bof and not eof and suffix in prefix and not prefix.endswith(suffix):
+        return None, (
+            "anchor misuse: your `suffix` appears INSIDE `prefix` (not at its tail). "
+            "Anchor mode replaces the region BETWEEN prefix-end and suffix-start, so they must "
+            "not overlap. Pick a `suffix` that appears in the document AFTER `prefix` ends, "
+            "or switch to old_string mode."
+        ), None
+
+    # === A.2：prefix 与 suffix 完全相等，无意义。 ===
+    if not bof and not eof and prefix == suffix:
+        return None, (
+            "anchor misuse: `prefix` equals `suffix`. Anchor mode needs two distinct anchors "
+            "framing a region; if you just want to replace one occurrence of this text, use "
+            "old_string mode."
+        ), None
+
+    # ---- C：哨兵路径（<<BOF>> / <<EOF>>） ----
+    if bof or eof:
+        if bof:
+            # 只匹配 suffix，region = [0, suffix_end]
+            s_cands = sorted(dict.fromkeys(_old_string_search_candidates(suffix)), key=len, reverse=True)
+            chosen_ranges: Optional[List[Tuple[int, int]]] = None
+            for s_cand in s_cands:
+                positions: List[int] = []
+                i = haystack.find(s_cand)
+                while i >= 0:
+                    positions.append(i)
+                    i = haystack.find(s_cand, i + 1)
+                if positions:
+                    chosen_ranges = sorted({(0, p + len(s_cand)) for p in positions})
+                    break
+            if not chosen_ranges:
+                return None, (
+                    "anchor <<BOF>> mode: `suffix` not found in document. "
+                    "Copy the exact closing-anchor text from the latest read_doc markdown."
+                ), None
+        else:
+            # eof: 只匹配 prefix，region = [prefix_start, len(haystack)]
+            p_cands = sorted(dict.fromkeys(_old_string_search_candidates(prefix)), key=len, reverse=True)
+            chosen_ranges = None
+            doc_end = len(haystack)
+            for p_cand in p_cands:
+                positions = []
+                i = haystack.find(p_cand)
+                while i >= 0:
+                    positions.append(i)
+                    i = haystack.find(p_cand, i + 1)
+                if positions:
+                    chosen_ranges = sorted({(p, doc_end) for p in positions})
+                    break
+            if not chosen_ranges:
+                return None, (
+                    "anchor <<EOF>> mode: `prefix` not found in document. "
+                    "Copy the exact opening-anchor text from the latest read_doc markdown."
+                ), None
+
+        # sentinel 模式下所有 region 共享同一端点（BOF→0 或 EOF→len(haystack)）。
+        # 多 region 必定重叠，replace_all 也救不了——直接拒绝，提示收紧另一端锚。
+        if len(chosen_ranges) > 1:
+            previews = []
+            for s, e in chosen_ranges[:5]:
+                head = haystack[s : s + 60].replace("\n", " ⏎ ")
+                line = haystack.count("\n", 0, s) + 1
+                previews.append(f"  - line {line} (chars {s}..{e}): '{head}...'")
+            more = "" if len(chosen_ranges) <= 5 else f"\n  (and {len(chosen_ranges) - 5} more)"
+            anchor_label = "<<BOF>> + suffix" if bof else "prefix + <<EOF>>"
+            return None, (
+                f"{anchor_label} matches {len(chosen_ranges)} candidate regions but they all share "
+                "the same sentinel endpoint, so any pair would overlap. "
+                "Pick a more specific non-sentinel anchor (longer / more unique text).\n"
+                + "\n".join(previews) + more
+            ), None
+        return chosen_ranges, None, None
+
+    # ---- 常规双锚路径 ----
     p_cands = sorted(dict.fromkeys(_old_string_search_candidates(prefix)), key=len, reverse=True)
     s_cands = sorted(dict.fromkeys(_old_string_search_candidates(suffix)), key=len, reverse=True)
 
@@ -805,9 +905,7 @@ def _resolve_anchor_range_in_document(
         return out
 
     # 按 (前缀+后缀) 综合长度优先，命中即停（更长候选 = 更贴近原文）
-    chosen_ranges: Optional[List[Tuple[int, int]]] = None
-    chosen_p: Optional[str] = None
-    chosen_s: Optional[str] = None
+    chosen_ranges = None
     pair_order: List[Tuple[int, str, str]] = []
     for p_cand in p_cands:
         for s_cand in s_cands:
@@ -834,17 +932,44 @@ def _resolve_anchor_range_in_document(
         uniq = sorted(set(regions))
         if uniq:
             chosen_ranges = uniq
-            chosen_p = p_cand
-            chosen_s = s_cand
             break
+
+    # === B：常规路径无果，但 prefix 以 suffix 收尾 → 退化为 old_string=prefix 整段替换。 ===
+    advisory: Optional[str] = None
+    if not chosen_ranges and prefix.endswith(suffix):
+        actual = _resolve_old_string_in_document(haystack, prefix, replace_all=replace_all)
+        if actual is not None:
+            L = len(actual)
+            fb_ranges: List[Tuple[int, int]] = []
+            start = 0
+            while True:
+                i = haystack.find(actual, start)
+                if i < 0:
+                    break
+                fb_ranges.append((i, i + L))
+                start = i + L
+                if not replace_all:
+                    break
+            if fb_ranges:
+                chosen_ranges = fb_ranges
+                advisory = (
+                    "anchor robustness fallback: your `suffix` was the literal tail of `prefix`, "
+                    "so anchor pairing was impossible (suffix can't occur after prefix-end). "
+                    "Server fell back to treating your `prefix` as an exact `old_string` and "
+                    "replacing that whole region. Next time, pick a `suffix` that appears AFTER "
+                    "`prefix` in the doc, or — if your intent was 'replace from here to end of "
+                    "document' — pass `suffix: \"<<EOF>>\"` explicitly."
+                )
 
     if not chosen_ranges:
         return None, (
             "anchor pair not found: prefix and/or suffix missing from document, or no suffix "
             "occurs after a prefix. Server applied same bounded fixes as old_string mode "
             "(quotes, NBSP, zero-width, full/half-width punctuation). "
-            "Copy the exact text — including leading/trailing spaces and newlines — from the latest read_doc markdown."
-        )
+            "Copy the exact text — including leading/trailing spaces and newlines — from the "
+            "latest read_doc markdown. For open-ended edits use sentinels: "
+            "`prefix: \"<<BOF>>\"` (replace from start) or `suffix: \"<<EOF>>\"` (replace to end)."
+        ), None
 
     if not replace_all and len(chosen_ranges) > 1:
         previews = []
@@ -857,9 +982,9 @@ def _resolve_anchor_range_in_document(
             f"anchor pair matches {len(chosen_ranges)} distinct regions; refusing to edit. "
             "Use a longer/more specific prefix or suffix, or set replace_all=true.\n"
             + "\n".join(previews) + more
-        )
+        ), None
 
-    return chosen_ranges, None
+    return chosen_ranges, None, advisory
 
 
 def _splice_replacements(haystack: str, ranges: List[Tuple[int, int]], new_s: str) -> str:
@@ -971,11 +1096,11 @@ def _parse_edit_spec_from_payload(
 
 def _resolve_edit_spec_in_document(
     haystack: str, spec: dict, *, replace_all: bool
-) -> Tuple[Optional[List[Tuple[int, int]]], Optional[str]]:
+) -> Tuple[Optional[List[Tuple[int, int]]], Optional[str], Optional[str]]:
     """
     根据 spec.mode 返回 haystack 中要被替换的 (start, end) 范围列表（与 _splice_replacements 配套使用）。
-    exact 模式下与现有 _resolve_old_string_in_document 等价（含有界容错），单段返回一个范围；
-    若 replace_all=true 且 exact 模式命中多次，会逐个出现位置返回。
+    返回 (ranges, error, advisory)：advisory 仅在 anchor 模式触发兜底/降级时出现，调用方应把它
+    作为 warning 回传给 agent。
     """
     mode = spec.get("mode")
     if mode == "exact":
@@ -988,7 +1113,7 @@ def _resolve_edit_spec_in_document(
                 "Prefer copying the exact substring from the latest read_doc markdown, "
                 "use a longer unique anchor / replace_all=true, "
                 "or switch to anchor mode (prefix + suffix) to skip the verbatim middle."
-            )
+            ), None
         # 收集 actual 在 haystack 中的所有出现位置
         ranges: List[Tuple[int, int]] = []
         start = 0
@@ -1001,12 +1126,12 @@ def _resolve_edit_spec_in_document(
             start = i + L
             if not replace_all:
                 break
-        return ranges, None
+        return ranges, None, None
     if mode == "anchor":
         return _resolve_anchor_range_in_document(
             haystack, spec["prefix"], spec["suffix"], replace_all=replace_all
         )
-    return None, f"unknown edit spec mode: {mode!r}"
+    return None, f"unknown edit spec mode: {mode!r}", None
 
 
 async def write_doc_as_md_handler(
@@ -1060,7 +1185,7 @@ async def edit_doc_as_md_handler(
     if not isinstance(content, str):
         return {"success": False, "error": "导出结果缺少 markdown 字段"}
 
-    ranges, resolve_err = _resolve_edit_spec_in_document(content, spec, replace_all=replace_all)
+    ranges, resolve_err, advisory = _resolve_edit_spec_in_document(content, spec, replace_all=replace_all)
     if ranges is None:
         return {"success": False, "error": resolve_err}
 
@@ -1109,6 +1234,8 @@ async def edit_doc_as_md_handler(
     abx = imp.get("affected_blocks")
     out["affected_blocks"] = abx if isinstance(abx, list) else []
     out["change_digest"] = _markdown_change_digest(content, actual_old, spec["new_string"])
+    if advisory:
+        out["warnings"] = [advisory]
     return out
 
 
@@ -1136,6 +1263,7 @@ async def patch_doc_as_md_handler(
     current = content
     applied_new_strings: List[str] = []
     change_digests: List[dict] = []
+    warnings: List[str] = []
     for i, ed in enumerate(edits):
         if not isinstance(ed, dict):
             return {"success": False, "error": f"edits[{i}] must be an object"}
@@ -1145,9 +1273,11 @@ async def patch_doc_as_md_handler(
         assert spec is not None
         new_s = spec["new_string"]
         replace_all_i = _parse_replace_all_flag(ed.get("replace_all"))
-        ranges, r_err = _resolve_edit_spec_in_document(current, spec, replace_all=replace_all_i)
+        ranges, r_err, advisory_i = _resolve_edit_spec_in_document(current, spec, replace_all=replace_all_i)
         if ranges is None:
             return {"success": False, "error": f"edits[{i}]: {r_err}"}
+        if advisory_i:
+            warnings.append(f"edits[{i}]: {advisory_i}")
         matched_olds = [current[s:e] for s, e in ranges]
         if all(m == new_s for m in matched_olds):
             return {"success": False, "error": f"edits[{i}]: new_string equals matched text (no change)."}
@@ -1179,6 +1309,8 @@ async def patch_doc_as_md_handler(
     abx = imp.get("affected_blocks")
     out["affected_blocks"] = abx if isinstance(abx, list) else []
     out["change_digests"] = change_digests
+    if warnings:
+        out["warnings"] = warnings
     return out
 
 
