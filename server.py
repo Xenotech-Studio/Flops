@@ -12952,6 +12952,12 @@ async def get_conversations(
                 "id": conv_data["id"],
                 "user_id": conv_data["user_id"],
                 "title": conv_data["title"],
+                # 客户端列表本地解密 title 用：encrypted flag + title_ciphertext + k_conv_blob
+                # 三件套缺一不可，否则 ConversationList.jsx _decryptConvListTitles 直接跳过、
+                # title 留 sentinel [encrypted title]
+                "encrypted": bool(conv_data.get("encrypted")),
+                "title_ciphertext": conv_data.get("title_ciphertext"),
+                "k_conv_blob": conv_data.get("k_conv_blob"),
                 "created_at": conv_data["created_at"],
                 "updated_at": conv_data["updated_at"],
                 "message_count": read_message_count_only(redis_client_user, key),
