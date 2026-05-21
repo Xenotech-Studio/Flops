@@ -4296,13 +4296,16 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
             };
         {
           const _kcSend = getCachedKConv(streamConvId);
-          if (_kcSend) {
+          const _boundAgentId = String(conversation?.bound_agent_id || '').trim();
+          const _kaSend = _boundAgentId ? getCachedKAgent(_boundAgentId) : null;
+          if (_kcSend || _kaSend) {
             try {
               const _pub = await getTransportPubkey();
-              requestPayload.k_conv_wire = wrapKConvForWire(_kcSend, _pub);
+              if (_kcSend) requestPayload.k_conv_wire = wrapKConvForWire(_kcSend, _pub);
+              if (_kaSend) requestPayload.k_agent_wire = wrapKAgentForWire(_kaSend, _pub);
             } catch (e) {
-              console.error('[encrypted chat_v2 regen] wrap K_conv for wire failed:', e?.message || e);
-              throw new Error('加密对话发送失败：本机无法包装 K_conv');
+              console.error('[encrypted chat_v2 regen] wrap K_conv/K_agent for wire failed:', e?.message || e);
+              throw new Error('加密对话发送失败：本机无法包装密钥');
             }
           }
         }
