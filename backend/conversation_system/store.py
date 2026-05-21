@@ -535,11 +535,41 @@ def save_merged_conversation(r: Any, conv_key: str, merged: dict) -> None:
     meta = _meta_for_persistence(merged)
     meta["message_count"] = len([m for m in messages if isinstance(m, dict)])
     encrypted = bool(meta.get("encrypted"))
+    # 加密对话的 title 也走 K_conv 加密：跟 message 字段同形态（plain → ct + sentinel；
+    # GET 回环 plain+ct 都在则丢 plain；K_conv 缺 + plain-only 则保持原状不抛）
+    if encrypted:
+        _encrypt_conv_meta_string_field(meta, "title")
     pipe = r.pipeline(transaction=True)
     _write_messages(r, user_id, conversation_id, messages, pipe=pipe, encrypted=encrypted)
     _write_compactions(r, user_id, conversation_id, summaries, pipe=pipe)
     pipe.set(conv_key, json.dumps(meta, ensure_ascii=False))
     pipe.execute()
+
+
+def _encrypt_conv_meta_string_field(meta: dict, field: str) -> None:
+    """加密对话 meta 里的 string 字段：plain → field_ciphertext (base64) + plain=sentinel。
+    幂等；K_conv 缺时只在已有 ct 时收尾（drop plain sentinel 留 ct），别的状态原样。"""
+    import base64
+    from data_crypto.aes import aes_gcm_encrypt
+    ct_key = f"{field}_ciphertext"
+    sentinel = f"[encrypted {field}]"
+    has_plain = field in meta and meta[field] not in (None, "", sentinel)
+    has_ct = ct_key in meta and meta[ct_key]
+    if has_plain and has_ct:
+        meta[field] = sentinel  # GET 回环 save：drop plain，保留密文
+        return
+    if has_ct and not has_plain:
+        meta[field] = sentinel  # 已加密：plain 字段 always sentinel
+        return
+    if not has_plain:
+        return
+    kconv = get_active_kconv()
+    if kconv is None:
+        return  # 老数据 / 无 K_conv 时：不强加密；保持明文（避免 GET 路径 save 失败）
+    plain = meta[field]
+    blob = aes_gcm_encrypt(json.dumps(plain, ensure_ascii=False).encode("utf-8"), kconv)
+    meta[ct_key] = base64.b64encode(blob).decode("ascii")
+    meta[field] = sentinel
 
 
 def create_empty_conversation(
