@@ -3,6 +3,40 @@ import { useNavigate } from 'react-router-dom';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { Archive, ArchiveRestore, ChevronRight, Folder, FolderPlus, Pencil, Plus, Trash2, X } from 'lucide-react';
 import { useAuthContext } from '../userSystem/app/index.js';
+import {
+  deriveKConvFromBlob,
+  getCachedKConv,
+  setCachedKConv,
+  base64ToBytes,
+  aesGcmDecrypt,
+} from '../userSystem/index.js';
+
+/** 加密 conv 列表项：用本机 K_user 派 K_conv 解 title_ciphertext，写回 c.title。
+ * 失败时保持原 sentinel；K_user 缺时直接 noop。 */
+function _decryptConvListTitles(list) {
+  if (!Array.isArray(list) || list.length === 0) return list;
+  let kUserBytes = null;
+  try {
+    const kUserStr = window.localStorage?.getItem('flops_kUser');
+    if (kUserStr) kUserBytes = base64ToBytes(kUserStr);
+  } catch { /* noop */ }
+  if (!kUserBytes) return list;
+  return list.map((c) => {
+    if (!c || !c.encrypted || !c.title_ciphertext) return c;
+    let kConv = getCachedKConv(c.id);
+    if (!kConv && c.k_conv_blob) {
+      try {
+        kConv = deriveKConvFromBlob(c.k_conv_blob, kUserBytes);
+        setCachedKConv(c.id, kConv);
+      } catch { return c; }
+    }
+    if (!kConv) return c;
+    try {
+      const pt = aesGcmDecrypt(base64ToBytes(c.title_ciphertext), kConv);
+      return { ...c, title: JSON.parse(new TextDecoder().decode(pt)) };
+    } catch { return c; }
+  });
+}
 import { getArchivedConversationIds, setArchivedConversationIds } from '../utils/conversationArchiveStorage.js';
 import {
   getExpandedFlowtaskProjectIds,
@@ -581,7 +615,8 @@ export default function ConversationList({
         headers: getAuthHeaders(),
       });
       if (response.ok) {
-        const data = await response.json();
+        const dataRaw = await response.json();
+        const data = _decryptConvListTitles(dataRaw);
         setConversations(data);
         setChatV2RunningByConv((prev) => {
           const next = { ...prev };

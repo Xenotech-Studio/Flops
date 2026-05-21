@@ -23,6 +23,7 @@ import {
   setCachedKAgent,
   getCachedKAgent,
   base64ToBytes,
+  aesGcmDecrypt,
 } from '../userSystem/index.js';
 import {
   mergeDocumentBlocks,
@@ -1743,6 +1744,16 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       }
       if (kConv) {
         convData.messages = convData.messages.map((m) => decryptMessageLocal(m, kConv));
+        // 解 title_ciphertext → title（meta 级别字段，独立 nonce）
+        if (typeof convData.title_ciphertext === 'string' && convData.title_ciphertext) {
+          try {
+            const blob = base64ToBytes(convData.title_ciphertext);
+            const pt = aesGcmDecrypt(blob, kConv);
+            convData.title = JSON.parse(new TextDecoder().decode(pt));
+          } catch (e) {
+            console.warn('[encrypted conv] title decrypt failed:', e?.message || e);
+          }
+        }
       } else if (!convData.k_conv_blob) {
         // server 没回 k_conv_blob 也无 cache —— 这条 conv 数据有问题
         setEncryptedConvLockedReason('no_kconv_blob');
