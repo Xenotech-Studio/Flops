@@ -3,6 +3,7 @@
     "version": "0.1.5",
     "date": "2026-05-21",
     "changes": [
+      "对话压缩升级：换主模型 + 重头生成 + 保留 raw 尾 + 质量门 + tool 结果回注",
       "修：设置页加密 agent 的查看 / 编辑（/api/agentf 接 X-Flops-K-Agent-Wire header）",
       "修：FlowTask 项目详情页对话列表 title 本地解密（与侧栏一致）",
       "修：legacy reconcile 路径同款 ciphertext 防御（dormant 但同班 bug）",
@@ -10,7 +11,7 @@
       "修：ensure_agent_soul_file_exists 把加密 soul 误判为空触发 seed 写入 → 500（create-conv 阻塞）",
       "修：对话列表漏传 encrypted / title_ciphertext / k_conv_blob，客户端解不开 title",
       "修：listing 路径误删加密 agent（K_agent 不在 → 把 soul_ciphertext 当空 soul GC）",
-      "FlowDoc 编辑工具加锚点模式：prefix+suffix 唯一锁段替换，大段重写不用 1:1 复述中间"
+      "FlowDoc 锚点编辑：prefix+suffix 唯一锁段替换；重叠/到 EOF 错姿势自动救并 warn"
     ]
   },
   {

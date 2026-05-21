@@ -32,7 +32,10 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import litellm
 
-from llm_system.auxiliary_model import auxiliary_task_litellm_bundle
+from llm_system.auxiliary_model import (
+    auxiliary_task_litellm_bundle,
+    get_litellm_model_and_kwargs,
+)
 from conversation_system.store import (
     append_compaction_record_and_set_active,
     load_merged_conversation,
@@ -84,52 +87,42 @@ SUMMARY_SYSTEM_TAG = (
     "The UI and database retain full verbatim messages; only this summary is injected for context economy.\n\n"
 )
 
-_MERGE_PROMPT = """The first block is an EXISTING summary of earlier conversation. The second block is NEW transcript messages to fold in.
+REINJECT_SYSTEM_TAG = (
+    "Restored context — these tool-call outputs from earlier in this conversation are "
+    "reproduced verbatim (after L1 soft-trim) for continuity. Their surrounding turns are "
+    "compressed into the summary above; this block keeps the actual results addressable.\n\n"
+)
 
-Update into ONE structured summary (same language as the new messages when possible). Preserve:
-- user goals, constraints, decisions, open questions
-- exact file paths, IDs, URLs, errors when present
+# 单一 prompt：每次都从 messages[0..new_until) 的完整 transcript 重新生成，不再喂上一代摘要做 merge —
+# 因此不会发生「上一代跳针/退化被 merge 进下一代」的代际衰减。
+_FROM_SCRATCH_PROMPT = """You compress a conversation transcript so another assistant can continue working seamlessly from this checkpoint.
 
-Use this exact outline:
+LANGUAGE: Write the summary in the SAME LANGUAGE as the bulk of the transcript. If the transcript is predominantly Chinese (Han characters), the summary MUST be in Chinese — do NOT switch to English bullet style. If mixed, follow the primary language; only use the other language inside verbatim quotes.
+
+LENGTH: Aim for a substantial summary — typically 4000–10000 characters for a long transcript. Do not abbreviate aggressively; preserve specificity over brevity. The downstream assistant relies entirely on this summary for everything older than the verbatim tail.
+
+PRESERVE VERBATIM where they appear:
+- File paths, document IDs, URLs, model names, error strings, numeric metrics (PSNR / SSIM / sizes / counts / timestamps)
+- Every user-stated rule, convention, or agreement — quote the user's own wording (e.g. `用户原话: "..."` / `the user said: "..."`). These are load-bearing for future behavior.
+- The user's intent and goal across the most recent turns (do not paraphrase it away)
+- Key tool-call results the user later referenced (file reads, command outputs, document reads)
+
+OUTLINE (use these section headings, in this order; keep a heading even if its body is short):
 
 ## Goals
-## Constraints / preferences
+## Constraints / preferences  (← include all user-stated rules / conventions / "from now on …" agreements; quote the user)
 ## Progress (done / in progress / blocked)
 ## Key decisions
 ## Open questions / TODOs
-## Critical references (paths, IDs, links)
-
-Existing summary:
----
-{previous}
----
-
-New messages (transcript excerpt):
----
-{transcript}
----
-
-Output ONLY the updated structured summary, no preamble."""
-
-_INITIAL_PROMPT = """Summarize the following conversation transcript into a structured checkpoint another assistant will use to continue.
-
-Preserve: goals, constraints, decisions, open questions, exact paths/IDs/URLs/errors when present.
-
-Use this exact outline:
-
-## Goals
-## Constraints / preferences
-## Progress (done / in progress / blocked)
-## Key decisions
-## Open questions / TODOs
-## Critical references (paths, IDs, links)
+## Critical references (paths, IDs, links, key tool-call results — paste enough of each result that the next assistant can use it without re-running the tool)
+## Recent context (turn-by-turn summary of the last ~10 user/assistant turns so continuity is preserved)
 
 Transcript:
 ---
 {transcript}
 ---
 
-Output ONLY the structured summary, no preamble."""
+Output ONLY the structured summary. No preamble. No closing remarks. Match the transcript's language."""
 
 
 def context_compress_enabled() -> bool:
@@ -192,6 +185,116 @@ def verbatim_min_tail_chars() -> int:
 def verbatim_min_tail_messages() -> int:
     """verbatim 尾部至少保留的 canonical 消息条数（任意 role）；0 表示不启用。"""
     return max(0, _cfg_int_nonneg("FLOPS_CONTEXT_COMPRESS_VERBATIM_MIN_TAIL_MESSAGES", 0))
+
+
+def reserved_tail_messages() -> int:
+    """
+    强制保留为 raw 不被压缩的最近 N 条消息（硬地板）：选 covers_exclusive_end 时 clamp 到
+    `len(messages) - N`。与 verbatim_min_tail_messages（按 L1 字符约束尾部）正交：这一条按
+    *条数* 兜底，避免大消息把尾部硬塞满后压缩边界仍越界。
+    """
+    return max(0, _cfg_int_nonneg("FLOPS_CONTEXT_COMPRESS_RESERVED_TAIL_MSGS", 20))
+
+
+def reinject_tool_results_count() -> int:
+    """build LLM messages 时从已压缩区追加注入的最近 tool 结果条数；0 关闭。"""
+    return max(0, _cfg_int_nonneg("FLOPS_CONTEXT_COMPRESS_REINJECT_TOOL_READS", 6))
+
+
+def reinject_budget_chars() -> int:
+    """re-inject 块的字符预算（系统消息）。"""
+    return max(0, _cfg_int_nonneg("FLOPS_CONTEXT_COMPRESS_REINJECT_BUDGET_CHARS", 24_000))
+
+
+def quality_gate_enabled() -> bool:
+    """生成的新摘要要不要过质量门（语言/长度/跳针）才允许 set active。"""
+    return _cfg_bool("FLOPS_CONTEXT_COMPRESS_QUALITY_GATE_ENABLED", True)
+
+
+def max_output_tokens() -> int:
+    """压缩调用的 max_tokens；默认 16384（主模型可承受）。"""
+    return max(512, _cfg_int("FLOPS_CONTEXT_COMPRESS_MAX_OUTPUT_TOKENS", 16_384))
+
+
+def max_transcript_chars_for_summary() -> int:
+    """
+    feed 给压缩 LLM 的 transcript L1 字符上限。新策略「每次从 msg[0] 重头生成」时，长会话
+    transcript 可能极大，超过此值则从最早一端做硬截断（前置截断标记）。
+    """
+    return max(20_000, _cfg_int("FLOPS_CONTEXT_COMPRESS_MAX_TRANSCRIPT_CHARS", 80_000))
+
+
+# --- 摘要质量检测（gates） ---
+
+def _cjk_char_ratio(s: str) -> float:
+    """CJK 统一汉字 + 平假 + 片假 占比，用于检测压缩模型是否擅自把语言切走。"""
+    if not s:
+        return 0.0
+    total = len(s)
+    cnt = 0
+    for ch in s:
+        cp = ord(ch)
+        if 0x4E00 <= cp <= 0x9FFF:
+            cnt += 1
+        elif 0x3040 <= cp <= 0x309F:
+            cnt += 1
+        elif 0x30A0 <= cp <= 0x30FF:
+            cnt += 1
+    return cnt / max(1, total)
+
+
+def _detect_repeated_lines(s: str, *, threshold: int = 3, min_line_len: int = 30) -> Optional[str]:
+    """
+    返回首条出现 ≥threshold 次的"非短"行（去除两端空白后），表征压缩模型生成时陷入了
+    复读机（如 cs[1] 尾部 `…实验路径：` 连续重复）。无重复则返回 None。
+    """
+    if not s:
+        return None
+    counts: Dict[str, int] = {}
+    for line in s.split("\n"):
+        l = line.strip()
+        if len(l) < min_line_len:
+            continue
+        counts[l] = counts.get(l, 0) + 1
+        if counts[l] >= threshold:
+            return l
+    return None
+
+
+def _quality_gate_check(
+    summary_text: str,
+    transcript: str,
+    *,
+    prev_text: str = "",
+) -> Optional[str]:
+    """
+    返回 None 表示通过；否则返回失败原因字符串（写日志用）。检测：
+    1) 长度地板：summary < max(800, 0.4 × prev_text 长度)
+    2) 语言突变：transcript CJK 占比 > 30% 但 summary CJK 占比掉 25+ 点
+    3) 复读机：≥3 次重复的长行
+    """
+    if not quality_gate_enabled():
+        return None
+    if not summary_text:
+        return "empty_summary"
+
+    floor = 800
+    if prev_text:
+        floor = max(floor, int(0.4 * len(prev_text)))
+    if len(summary_text) < floor:
+        return f"too_short(len={len(summary_text)}, floor={floor})"
+
+    tr_cjk = _cjk_char_ratio(transcript)
+    sm_cjk = _cjk_char_ratio(summary_text)
+    if tr_cjk > 0.30 and sm_cjk + 0.25 < tr_cjk:
+        return f"language_shift(transcript_cjk={tr_cjk:.2f}, summary_cjk={sm_cjk:.2f})"
+
+    rep = _detect_repeated_lines(summary_text)
+    if rep is not None:
+        rep_preview = rep[:80] + ("..." if len(rep) > 80 else "")
+        return f"repetition_detected: {rep_preview!r}"
+
+    return None
 
 
 def context_compress_verbatim_bounds() -> Dict[str, int]:
@@ -553,6 +656,45 @@ def serialize_messages_for_summary(
     return "\n\n".join(lines)
 
 
+def _build_from_scratch_transcript(messages: List[dict], new_until: int) -> str:
+    """
+    构造从 messages[0:new_until) 的完整 transcript，作为 _FROM_SCRATCH_PROMPT 的输入。
+    若超过 max_transcript_chars_for_summary()，从最早一端做硬截断（保留最近端 + 前置截断
+    标记），换取 cs[N] 不再依赖 cs[N-1]（断代际衰减）。
+    """
+    cap = max_transcript_chars_for_summary()
+    end = max(0, min(int(new_until), len(messages)))
+    if end <= 0:
+        return ""
+
+    # 反向累加字符直到接近 cap，记 start_index
+    suffix = _suffix_l1_totals(messages, _default_format_metadata)
+    full_size = suffix[0] - suffix[end] if end <= len(suffix) - 1 else suffix[0]
+    if full_size <= cap:
+        return serialize_messages_for_summary(messages, 0, end)
+
+    # 二分 / 线性扫描找最大 start 使得 messages[start:end) 字符 <= cap
+    start = 0
+    for i in range(0, end):
+        size_from_i = suffix[i] - suffix[end] if end <= len(suffix) - 1 else (suffix[i] - 0)
+        if size_from_i <= cap:
+            start = i
+            break
+
+    # 截断标记 + serialize
+    body = serialize_messages_for_summary(messages, start, end)
+    if start > 0:
+        prelude = (
+            f"[Earlier {start} message(s) truncated due to transcript cap "
+            f"({full_size} chars > {cap}); their content is NOT included in this compaction "
+            f"run. The downstream agent only sees the summary derived from messages[{start}:{end}). "
+            f"Use the existing 'Critical references' / 'Recent context' sections to mention "
+            f"anything in those earlier messages you still know about from prior context.]\n\n"
+        )
+        return prelude + body
+    return body
+
+
 def _get_active_summary(conversation: dict) -> Optional[dict]:
     aid = conversation.get("active_context_summary_id")
     if not aid or not isinstance(aid, str):
@@ -731,24 +873,52 @@ def _call_summary_llm(
     user_prompt: str,
     main_model_id: str,
 ) -> str:
-    bundle = auxiliary_task_litellm_bundle(main_model_id or "", "title")
-    if not bundle.api_key:
-        raise RuntimeError("No API key for context compress auxiliary model")
-    kwargs: Dict[str, Any] = dict(api_key=bundle.api_key)
-    if bundle.api_base:
-        kwargs["api_base"] = bundle.api_base
+    """
+    压缩调用走 **主模型**（与用户日常对话同模型），不再用 auxiliary "title" 小快模型。
+    小模型在长中文 transcript → 摘要这一对里历史上会犯三件事：（1）整段切到英文 bullet；
+    （2）尾部跳针重复；（3）4096 max_tokens 强行截断把信息抹光。主模型 + 16384 max_tokens
+    一次性挡住前两件，第三件配合更大输出窗口。
+    """
+    mid = (main_model_id or "").strip()
+    if not mid:
+        # 极少数路径上层没传 main_model_id 时回退到 title 辅助；同时记 warning。
+        bundle = auxiliary_task_litellm_bundle("", "title")
+        logger.warning(
+            "context_compress: no main_model_id supplied; falling back to auxiliary 'title' model "
+            "(quality will degrade — caller should pass conversation's main_model_id)"
+        )
+        litellm_model = bundle.litellm_model
+        kwargs: Dict[str, Any] = dict(api_key=bundle.api_key)
+        if bundle.api_base:
+            kwargs["api_base"] = bundle.api_base
+        if not bundle.api_key:
+            raise RuntimeError("No API key for context compress fallback model")
+    else:
+        litellm_model, kw = get_litellm_model_and_kwargs(mid)
+        kwargs = {}
+        api_key = (kw.get("api_key") or "").strip()
+        if not api_key:
+            raise RuntimeError(f"No API key for compress main model {mid!r}")
+        kwargs["api_key"] = api_key
+        if kw.get("api_base"):
+            kwargs["api_base"] = kw["api_base"]
+
     resp = litellm.completion(
-        model=bundle.litellm_model,
+        model=litellm_model,
         messages=[
             {
                 "role": "system",
-                "content": "You compress conversation transcripts into factual structured notes. "
-                "Do not role-play; output only the requested sections.",
+                "content": (
+                    "You compress conversation transcripts into faithful, language-preserving "
+                    "structured notes. Output only the requested sections. NEVER switch the output "
+                    "language away from the transcript's primary language (in particular, do not "
+                    "translate Chinese conversations into English summaries)."
+                ),
             },
             {"role": "user", "content": user_prompt},
         ],
         temperature=0.2,
-        max_tokens=4096,
+        max_tokens=max_output_tokens(),
         **kwargs,
     )
     choice = resp.choices[0].message
@@ -768,8 +938,12 @@ def _plan_new_compaction(
     """
     只读：判断是否需要触发新的压缩 + 计算切分点。返回 None 表示不需要；否则返回:
         {"prev_end": int, "prev_text": str, "new_until": int}
-    其中 messages[prev_end:new_until) 为本次要被吞进摘要的段；
-    messages[new_until:] 仍以 verbatim 进主模型。
+
+    `prev_text` 仅用于质量门做长度地板比较；新策略不再喂上一代摘要做 merge，而是每次都从
+    messages[0..new_until) 的完整 transcript 重头生成摘要（详见 _run_compaction_worker_sync），
+    从而避免代际衰减（cs[N-1] 的跳针/退化被原样污染进 cs[N]）。
+
+    `prev_end` 仍然导出，供同步入口校验"新 new_until 必须严格大于上一代覆盖范围"。
     """
     if not context_compress_enabled():
         return None
@@ -1105,19 +1279,12 @@ def _run_compaction_worker_sync(
         return "skip:not_needed"
 
     msgs = conv.get("messages") or []
-    transcript = serialize_messages_for_summary(
-        msgs, plan["prev_end"], plan["new_until"]
-    )
+    transcript = _build_from_scratch_transcript(msgs, plan["new_until"])
     if len(transcript.strip()) < 200:
         return "skip:short_transcript"
 
     try:
-        if plan["prev_text"]:
-            user_prompt = _MERGE_PROMPT.format(
-                previous=plan["prev_text"], transcript=transcript
-            )
-        else:
-            user_prompt = _INITIAL_PROMPT.format(transcript=transcript)
+        user_prompt = _FROM_SCRATCH_PROMPT.format(transcript=transcript)
         summary_text = _call_summary_llm(user_prompt, main_model_id)
     except Exception as e:
         logger.warning(
@@ -1130,6 +1297,21 @@ def _run_compaction_worker_sync(
 
     if not summary_text or len(summary_text) < 80:
         return "skip:empty_summary"
+
+    gate_fail = _quality_gate_check(
+        summary_text, transcript, prev_text=plan["prev_text"]
+    )
+    if gate_fail:
+        logger.warning(
+            "[%s] context_compress quality gate REJECTED new summary: %s "
+            "(transcript_len=%s summary_len=%s prev_len=%s) — keeping current active",
+            request_id,
+            gate_fail,
+            len(transcript),
+            len(summary_text),
+            len(plan["prev_text"]),
+        )
+        return f"skip:quality_gate:{gate_fail}"
 
     new_id = f"cs-{uuid.uuid4().hex[:12]}"
     old_active_id = conv.get("active_context_summary_id")
@@ -1195,19 +1377,12 @@ def maybe_compress_and_update_conversation(
         return conversation, False
     msgs = conversation.get("messages") or []
 
-    transcript = serialize_messages_for_summary(
-        msgs, plan["prev_end"], plan["new_until"]
-    )
+    transcript = _build_from_scratch_transcript(msgs, plan["new_until"])
     if len(transcript.strip()) < 200:
         return conversation, False
 
     try:
-        if plan["prev_text"]:
-            user_prompt = _MERGE_PROMPT.format(
-                previous=plan["prev_text"], transcript=transcript
-            )
-        else:
-            user_prompt = _INITIAL_PROMPT.format(transcript=transcript)
+        user_prompt = _FROM_SCRATCH_PROMPT.format(transcript=transcript)
         summary_text = _call_summary_llm(user_prompt, main_model_id)
     except Exception as e:
         logger.warning(
@@ -1220,6 +1395,21 @@ def maybe_compress_and_update_conversation(
 
     if not summary_text or len(summary_text) < 80:
         logger.warning("[%s] context_compress: empty/short summary, skip", request_id)
+        return conversation, False
+
+    gate_fail = _quality_gate_check(
+        summary_text, transcript, prev_text=plan["prev_text"]
+    )
+    if gate_fail:
+        logger.warning(
+            "[%s] context_compress quality gate REJECTED new summary: %s "
+            "(transcript_len=%s summary_len=%s prev_len=%s)",
+            request_id,
+            gate_fail,
+            len(transcript),
+            len(summary_text),
+            len(plan["prev_text"]),
+        )
         return conversation, False
 
     summaries = conversation.get("context_summaries")
@@ -1333,6 +1523,9 @@ def _compute_ideal_covers_exclusive_end(
     overhead：主 system + tools + 当前摘要注入（压缩过程中对 n 不变的部分）。
     若无 [min_c,max_c] 内切分：先尽量压到 <= max_c，再退化为 >= min_c 的最大 n（均须满足尾部下限）。
     返回值经 tool 协议对齐（与历史行为一致）。
+
+    **Reserved tail floor**（防失忆地板）：候选 n 不允许超过 `L - reserved_tail_messages()`，
+    保证最近 N 条 raw 消息永远不会被压缩进摘要。Claude Code 的 partial compaction 同思路。
     """
     L = len(messages)
     if L <= 0:
@@ -1341,6 +1534,10 @@ def _compute_ideal_covers_exclusive_end(
     mc = max(0, min_c)
     xc = max(mc + 1, max_c)
 
+    reserved_n = reserved_tail_messages()
+    # 候选上界：既要 < L，又要为最近 reserved_n 条留位；会话整体很短时退化到 L-1 即可
+    upper_n_inclusive = max(0, L - 1 - reserved_n) if L > reserved_n else max(0, L - 1)
+
     suffix = _suffix_l1_totals(messages, format_metadata)
 
     def _tot_and_tail(n: int) -> Tuple[int, int]:
@@ -1348,7 +1545,7 @@ def _compute_ideal_covers_exclusive_end(
         return oh + suffix[ts], ts
 
     raw = -1
-    for n in range(L - 1, -1, -1):
+    for n in range(upper_n_inclusive, -1, -1):
         tot, ts = _tot_and_tail(n)
         if not _tail_verbatim_constraints_met(messages, ts, format_metadata, suffix=suffix):
             continue
@@ -1357,7 +1554,7 @@ def _compute_ideal_covers_exclusive_end(
             break
 
     if raw < 0:
-        for n in range(L - 1, -1, -1):
+        for n in range(upper_n_inclusive, -1, -1):
             tot, ts = _tot_and_tail(n)
             if not _tail_verbatim_constraints_met(messages, ts, format_metadata, suffix=suffix):
                 continue
@@ -1365,7 +1562,7 @@ def _compute_ideal_covers_exclusive_end(
                 raw = n
                 break
     if raw < 0:
-        for n in range(L - 1, -1, -1):
+        for n in range(upper_n_inclusive, -1, -1):
             tot, ts = _tot_and_tail(n)
             if not _tail_verbatim_constraints_met(messages, ts, format_metadata, suffix=suffix):
                 continue
@@ -1417,6 +1614,87 @@ def expand_canonical_to_llm_messages(
     return out
 
 
+def _gather_recent_tool_results_for_reinject(
+    messages: List[dict],
+    covers_exclusive_end: int,
+    *,
+    k: int,
+    budget_chars: int,
+) -> List[Tuple[int, str, str]]:
+    """
+    从 messages[0:covers_exclusive_end) 的"已压缩区"反向扫，挑最近 k 条 role=tool 的
+    工具结果，配以其 parent assistant 的 tool_call 名称/参数作 label。预算总 char 数。
+    返回按原会话时序升序的 [(msg_idx, label, trimmed_text), ...]。
+    """
+    if k <= 0 or budget_chars <= 0 or covers_exclusive_end <= 0:
+        return []
+    upper = min(int(covers_exclusive_end), len(messages))
+    # 建一次 tool_call_id -> (assistant_idx, tc dict) 索引
+    tc_lookup: Dict[str, Tuple[int, dict]] = {}
+    for i in range(upper):
+        m = messages[i]
+        if not isinstance(m, dict) or m.get("role") != "assistant":
+            continue
+        tcs = m.get("tool_calls")
+        if not isinstance(tcs, list):
+            continue
+        for tc in tcs:
+            if not isinstance(tc, dict):
+                continue
+            tcid = tc.get("id")
+            if isinstance(tcid, str) and tcid:
+                tc_lookup[tcid] = (i, tc)
+
+    picked: List[Tuple[int, str, str]] = []
+    used = 0
+    for i in range(upper - 1, -1, -1):
+        m = messages[i]
+        if not isinstance(m, dict) or m.get("role") != "tool":
+            continue
+        text = tool_content_to_trimmed_str(m.get("content"))
+        if len(text.strip()) < 200:
+            continue
+        tcid = m.get("tool_call_id")
+        tc_info = tc_lookup.get(tcid) if isinstance(tcid, str) else None
+        if tc_info is not None:
+            _, tc = tc_info
+            fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+            name = (fn.get("name") or "?") if isinstance(fn, dict) else "?"
+            args_raw = (fn.get("arguments") or "") if isinstance(fn, dict) else ""
+            if not isinstance(args_raw, str):
+                try:
+                    args_raw = json.dumps(args_raw, ensure_ascii=False)
+                except (TypeError, ValueError):
+                    args_raw = str(args_raw)
+            if len(args_raw) > 240:
+                args_raw = args_raw[:240] + "..."
+            label = f"{name}({args_raw})"
+        else:
+            label = f"tool_call_id={tcid or '?'}"
+
+        item_size = len(label) + len(text) + 64
+        if used + item_size > budget_chars:
+            break
+        picked.append((i, label, text))
+        used += item_size
+        if len(picked) >= k:
+            break
+
+    picked.sort(key=lambda t: t[0])
+    return picked
+
+
+def _format_reinject_system_content(items: List[Tuple[int, str, str]]) -> Optional[str]:
+    if not items:
+        return None
+    parts: List[str] = [REINJECT_SYSTEM_TAG]
+    for idx, label, text in items:
+        parts.append(f"## [msg #{idx}] {label}")
+        parts.append(text)
+        parts.append("")
+    return "\n".join(parts).rstrip() + "\n"
+
+
 def build_llm_messages_with_context_projection(
     messages: List[dict],
     conversation: dict,
@@ -1426,8 +1704,12 @@ def build_llm_messages_with_context_projection(
     tools_schema_l1_chars: int = 0,
 ) -> List[dict]:
     """
-    根据 active 摘要构造发给 LLM 的 messages：1 条 system（摘要）+ 尾部逐条展开。
-    无 active 或无效时与全量展开等价。
+    根据 active 摘要构造发给 LLM 的 messages：1 条 system（摘要）+ 可选 1 条 system
+    （重新注入最近 K 条已压缩区的 tool 结果）+ 尾部逐条展开。无 active 或无效时与全量展开等价。
+
+    Tool 结果重注入：摘要会把工具调用的产物压成抽象 bullet（"Done: read avengers log"），
+    而对话延续往往需要那些产物的实际内容。这里把已压缩区里最近 K 条 role=tool 结果以系统消息
+    形式补回——不破坏 tool-call 协议（不伪造 tool_calls 配对），明示是"restored context"。
     """
     repair_stale_context_summary(
         conversation,
@@ -1451,8 +1733,18 @@ def build_llm_messages_with_context_projection(
         start_idx=tail_start,
         format_metadata=format_metadata,
     )
-    prefix = {
-        "role": "system",
-        "content": SUMMARY_SYSTEM_TAG + summary_text,
-    }
-    return [prefix] + tail
+    prefix_msgs: List[dict] = [
+        {"role": "system", "content": SUMMARY_SYSTEM_TAG + summary_text},
+    ]
+
+    k = reinject_tool_results_count()
+    budget = reinject_budget_chars()
+    if k > 0 and budget > 0:
+        picks = _gather_recent_tool_results_for_reinject(
+            messages, end_exc, k=k, budget_chars=budget
+        )
+        content = _format_reinject_system_content(picks)
+        if content:
+            prefix_msgs.append({"role": "system", "content": content})
+
+    return prefix_msgs + tail
