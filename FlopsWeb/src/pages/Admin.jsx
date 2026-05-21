@@ -1,5 +1,5 @@
 import { useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo } from 'react';
-import { useNavigate, useSearchParams } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import {
   Check,
   X,
@@ -3077,6 +3077,7 @@ function Admin() {
         <h1>管理员面板</h1>
         <div className="admin-header-actions">
           <button onClick={handleBackToHome} className="back-button">返回首页</button>
+          <Link to="/tools-test" className="back-button">工具测试</Link>
           <AccountMenu user={user} onLogout={logout} className="admin-account-menu" />
         </div>
       </div>

@@ -1,0 +1,125 @@
+.conv-diag-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1250;
+  background: rgba(15, 23, 42, 0.45);
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: 64px 16px 24px;
+  overflow-y: auto;
+}
+
+.conv-diag-modal {
+  width: min(520px, 100%);
+  background: var(--color-bg);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-lg, 12px);
+  box-shadow: 0 20px 50px rgba(15, 23, 42, 0.18);
+  display: flex;
+  flex-direction: column;
+}
+
+.conv-diag-modal-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--color-border);
+}
+
+.conv-diag-modal-header h2 {
+  margin: 0;
+  font-size: var(--text-lg);
+  font-weight: var(--font-weight-semibold);
+  color: var(--color-text-strong);
+}
+
+.conv-diag-modal-close {
+  border: none;
+  background: transparent;
+  font-size: 1.5rem;
+  line-height: 1;
+  color: var(--color-text-muted);
+  cursor: pointer;
+  padding: 4px 8px;
+  border-radius: var(--radius-md);
+}
+
+.conv-diag-modal-close:hover {
+  background: var(--color-bg-muted);
+  color: var(--color-text);
+}
+
+.conv-diag-modal-body {
+  padding: 14px 16px 18px;
+}
+
+.conv-diag-modal-hint {
+  margin: 0 0 8px;
+  font-size: var(--text-sm);
+  line-height: 1.55;
+  color: var(--color-text);
+}
+
+.conv-diag-modal-warn {
+  margin: 0 0 14px;
+  font-size: var(--text-sm);
+  line-height: 1.55;
+  color: var(--color-text-strong);
+}
+
+.conv-diag-modal-checkbox {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 0 0 14px;
+  font-size: var(--text-sm);
+  line-height: 1.5;
+  color: var(--color-text);
+  cursor: pointer;
+}
+
+.conv-diag-modal-checkbox.is-disabled {
+  color: var(--color-text-subtle);
+  cursor: not-allowed;
+}
+
+.conv-diag-modal-checkbox input {
+  margin-top: 3px;
+}
+
+.conv-diag-modal-checkbox small {
+  display: block;
+  margin-top: 2px;
+  color: var(--color-text-subtle);
+  font-size: 0.74rem;
+  line-height: 1.45;
+}
+
+.conv-diag-modal-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.conv-diag-modal-copy-btn {
+  padding: 7px 16px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: var(--color-bg-muted);
+  color: var(--color-text-strong);
+  font-size: var(--text-sm);
+  font-weight: var(--font-weight-medium);
+  cursor: pointer;
+}
+
+.conv-diag-modal-copy-btn:hover {
+  border-color: var(--color-text-subtle);
+}
+
+.conv-diag-modal-flash {
+  font-size: var(--text-xs);
+  color: var(--color-text-subtle);
+}
