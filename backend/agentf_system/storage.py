@@ -701,7 +701,16 @@ def _list_agent_ids_from_set(r: "Redis", user_id: str) -> list[str]:
             r.srem(set_key, m)
             continue
         rec = _load_agent_record(r, uid, aid)
-        if not rec or not _soul_from_record(rec).strip():
+        if not rec:
+            r.delete(_agent_record_key(uid, aid))
+            r.srem(set_key, m)
+            continue
+        # 加密 agent 在 K_agent 不在 contextvar 的 listing 调用里，_load_agent_record
+        # 会跳过解密，rec 里只有 soul_ciphertext 没有 plain soul —— 这种情况不能当成
+        # "空 soul agent" 误 GC（之前因此把 steven 的 default agent 干掉过一次）。
+        has_plain_soul = bool(_soul_from_record(rec).strip())
+        has_soul_ct = bool((rec.get("soul_ciphertext") or "").strip())
+        if not (has_plain_soul or has_soul_ct):
             r.delete(_agent_record_key(uid, aid))
             r.srem(set_key, m)
             continue

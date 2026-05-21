@@ -1,8 +1,9 @@
 [
   {
     "version": "0.1.5",
-    "date": "2026-05-20",
+    "date": "2026-05-21",
     "changes": [
+      "修：listing 路径误删加密 agent（K_agent 不在 → 把 soul_ciphertext 当空 soul GC）",
       "FlowDoc 编辑工具加锚点模式：prefix+suffix 唯一锁段替换，大段重写不用 1:1 复述中间"
     ]
   },
