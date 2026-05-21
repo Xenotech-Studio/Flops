@@ -3071,6 +3071,13 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     const userMessage = isContinueAgent ? null : buildChatOutboundMessage(textPart, readyItems);
 
     let currentConversationId = conversationId;
+    // 首条消息走 POST /api/conversations 创建会话后，setConversation(newConv) 的 React state
+    // 更新是异步的；本函数闭包里的 conversation 仍指向 null/旧值。下面 chat_v2 发送时计算
+    // _boundAgentId / _resolveKAgentForSend 都要从对话对象取，所以这里 hoist 一个本地 ref
+    // 在 create 分支里立刻指向 newConv，发送侧用 (currentConversationObj || conversation) 兜底。
+    // 不修这条会导致首条消息的 chat_v2 漏发 k_agent_wire → server 400（第二次发送 state 更上
+    // 才成功）。
+    let currentConversationObj = null;
 
     if (!isContinueAgent && !currentConversationId) {
       try {
@@ -3143,6 +3150,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
           }
         } catch (e) { console.warn('[encrypted agent new-conv cache]', e); }
         currentConversationId = newConv.id;
+        currentConversationObj = newConv;
         setConversation(newConv);
         // 须在 navigate 之前设置：Router 可能同步提交路由，若 defer 晚于 navigate，loadConversation 会先发起阻塞 GET
         conversationIdRef.current = currentConversationId;
@@ -3633,8 +3641,11 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         // 加密 conv：用缓存 K_conv 算 k_conv_wire 附在 body 里（每次重发 / 重连都重算 nonce）
         {
           const _kcSend = getCachedKConv(streamConvId);
-          const _boundAgentId = String(conversation?.bound_agent_id || '').trim();
-          const _kaSend = _boundAgentId ? _resolveKAgentForSend(conversation, _boundAgentId) : null;
+          // 首条消息分支用 currentConversationObj（=newConv）兜 conversation state 未更新的窗口；
+          // 老对话路径 currentConversationObj=null，自然 fallback 到 conversation。
+          const _convForCrypto = currentConversationObj || conversation;
+          const _boundAgentId = String(_convForCrypto?.bound_agent_id || '').trim();
+          const _kaSend = _boundAgentId ? _resolveKAgentForSend(_convForCrypto, _boundAgentId) : null;
           if (_kcSend || _kaSend) {
             try {
               const _pub = await getTransportPubkey();
