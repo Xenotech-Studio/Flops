@@ -275,6 +275,40 @@ def _trim_impression_segments_by_count(segs: List[Dict[str, Any]], max_n: int) -
     return [x[2] for x in kept]
 
 
+def _encrypt_impression_segments_inplace(segs: List[Dict[str, Any]]) -> None:
+    """
+    对话印象段：把每段 `summary` 用 K_agent（contextvar）加密为 `summary_ciphertext`。
+    - K_agent 不在 contextvar → 留明文（兼容老 agent / 还没启用加密的 user）
+    - 段里同时存在 summary 和 summary_ciphertext → 重新加密 summary，丢掉旧密文
+    - 仅有 summary_ciphertext → 视为已加密形态，跳过
+    幂等；老明文段在下次触发时自动被升级为密文（懒迁移）。
+    """
+    try:
+        from conversation_system.crypto_context import get_active_kagent
+        from data_crypto.aes import aes_gcm_encrypt
+    except Exception:
+        return
+    k_agent = get_active_kagent()
+    if k_agent is None:
+        return
+    import base64
+    for seg in segs:
+        if not isinstance(seg, dict):
+            continue
+        if "summary" not in seg:
+            continue
+        plain = seg.get("summary")
+        if not isinstance(plain, str):
+            continue
+        try:
+            blob = aes_gcm_encrypt(json.dumps(plain, ensure_ascii=False).encode("utf-8"), k_agent)
+            seg["summary_ciphertext"] = base64.b64encode(blob).decode("ascii")
+            del seg["summary"]
+        except Exception:
+            # 单段失败不阻挡其他段；明文留着，下次再试
+            continue
+
+
 def apply_conversation_impression_segment(
     r: "Redis",
     user_id: str,
@@ -345,6 +379,7 @@ def apply_conversation_impression_segment(
             if not (isinstance(lcd, str) and lcd.strip()):
                 last["calendar_day"] = cday
     segs = _trim_impression_segments_by_count(segs, CONVERSATION_MEMORY_IMPRESSION_SEGMENTS_MAX)
+    _encrypt_impression_segments_inplace(segs)
     conv["memory_impressions"] = segs
     r.set(key, json.dumps(conv, ensure_ascii=False))
     return True
