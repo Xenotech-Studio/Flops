@@ -47,7 +47,60 @@ import {
   COLOR_THEME_SYSTEM,
 } from '../utils/colorTheme.js';
 import SettingsSkillsSection from './SettingsSkillsSection.jsx';
+import {
+  base64ToBytes,
+  deriveKAgentFromBlob,
+  getCachedKAgent,
+  setCachedKAgent,
+  wrapKAgentForWire,
+  getTransportPubkey,
+} from '../userSystem/index.js';
 import './Settings.css';
+
+/**
+ * encrypted agent 在 /api/agentf GET/PUT 上需要带 X-Flops-K-Agent-Wire header，
+ * server 端拿到后用 transport.priv 解出 K_agent 进 contextvar 才能解/加密
+ * soul/memory/memory_recent/memory_days 等字段。
+ *
+ * 没缓存时优先 fetch /api/agent/profile 拿 k_agent_blob 再用本地 K_user 派生。
+ * 不是 encrypted agent / 没 K_user / fetch 失败 → 返 null（不影响明文 agent 走老路径）。
+ */
+async function _buildKAgentWireHeader(agentId, baseHeaders) {
+  const aid = String(agentId || '').trim();
+  if (!aid) return null;
+  let kAgent = getCachedKAgent(aid);
+  if (!kAgent) {
+    try {
+      const profRes = await fetch(
+        `/api/agent/profile?agent_id=${encodeURIComponent(aid)}`,
+        { headers: baseHeaders },
+      );
+      if (!profRes.ok) return null;
+      const prof = await profRes.json();
+      if (!prof?.encrypted || !prof?.k_agent_blob) return null;
+      const kUserStr = window.localStorage?.getItem('flops_kUser');
+      if (!kUserStr) return null;
+      const kUserBytes = base64ToBytes(kUserStr);
+      kAgent = deriveKAgentFromBlob(prof.k_agent_blob, kUserBytes);
+      setCachedKAgent(aid, kAgent);
+    } catch {
+      return null;
+    }
+  }
+  if (!kAgent) return null;
+  try {
+    const pub = await getTransportPubkey();
+    return wrapKAgentForWire(kAgent, pub);
+  } catch {
+    return null;
+  }
+}
+
+async function _headersWithKAgent(baseHeaders, agentId) {
+  const wire = await _buildKAgentWireHeader(agentId, baseHeaders);
+  if (!wire) return baseHeaders;
+  return { ...baseHeaders, 'X-Flops-K-Agent-Wire': wire };
+}
 
 const API_USAGE = '/api/user/usage-summary';
 const API_AGENT_IDS = '/api/agentf/agent-ids';
@@ -896,11 +949,15 @@ export default function Settings({ onClose }) {
       setMemoryRecentErr(null);
       setMemoryDayErr(null);
       const today = localCalendarToday();
-      const headers = getAuthHeaders();
+      const baseHeaders = getAuthHeaders();
+      // encrypted agent 必须带 X-Flops-K-Agent-Wire 才能解 soul/memory 等密文字段；
+      // _headersWithKAgent 内部按需 fetch agent_profile 拿 k_agent_blob 并派生 K_agent。
+      // 明文 agent / 没 K_user 时直接返 baseHeaders，0 侵入。
+      const headers = await _headersWithKAgent(baseHeaders, agentId);
       try {
         const [r, pr, ml, mr, md] = await Promise.all([
           fetch(soulAgentfUrl(agentId, false), { headers }),
-          fetch(`${API_AGENT_PROFILE}?agent_id=${encodeURIComponent(agentId)}`, { headers }),
+          fetch(`${API_AGENT_PROFILE}?agent_id=${encodeURIComponent(agentId)}`, { headers: baseHeaders }),
           fetch(agentfFileUrl(`${agentId}/MEMORY.md`), { headers }),
           fetch(agentfFileUrl(`${agentId}/MEMORY_RECENT.md`), { headers }),
           fetch(agentfFileUrl(`${agentId}/memory/${today}.md`), { headers }),
@@ -1192,12 +1249,17 @@ export default function Settings({ onClose }) {
       }, 1800);
     };
 
+    // 一次拿好 encrypted agent 的 K_agent header（_save_agent_record 写 encrypted=true
+    // 时必须 K_agent 在 contextvar，否则 fail-loud → 500）。明文 agent 时返回 baseHeaders。
+    const _baseHeaders = { ...getAuthHeaders(), 'Content-Type': 'application/json' };
+    const writeHeaders = await _headersWithKAgent(_baseHeaders, sid);
+
     try {
       if (dirtySoul) {
         try {
           const r = await fetch(soulAgentfUrl(sid, true), {
             method: 'POST',
-            headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+            headers: writeHeaders,
             body: JSON.stringify({ content: soulText }),
           });
           if (!r.ok) {
@@ -1227,7 +1289,7 @@ export default function Settings({ onClose }) {
         try {
           const r = await fetch(agentfFileUrl(`${sid}/MEMORY.md`, true), {
             method: 'POST',
-            headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+            headers: writeHeaders,
             body: JSON.stringify({ content: memoryLongText }),
           });
           if (!r.ok) {
@@ -1252,7 +1314,7 @@ export default function Settings({ onClose }) {
         try {
           const r = await fetch(agentfFileUrl(`${sid}/MEMORY_RECENT.md`, true), {
             method: 'POST',
-            headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+            headers: writeHeaders,
             body: JSON.stringify({ content: memoryRecentText }),
           });
           if (!r.ok) {
@@ -1277,7 +1339,7 @@ export default function Settings({ onClose }) {
         try {
           const r = await fetch(agentfFileUrl(`${sid}/memory/${memoryDayDate}.md`, true), {
             method: 'POST',
-            headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+            headers: writeHeaders,
             body: JSON.stringify({ content: memoryDayText }),
           });
           if (!r.ok) {
@@ -1510,9 +1572,12 @@ export default function Settings({ onClose }) {
     setOtherOpsOk(null);
     setAgentDeleteLoading(true);
     try {
+      // 删 encrypted agent 写空 soul 也是 _save_agent_record 路径，需 K_agent header
+      const _baseHeaders = { ...getAuthHeaders(), 'Content-Type': 'application/json' };
+      const writeHeaders = await _headersWithKAgent(_baseHeaders, sid);
       const r = await fetch(soulAgentfUrl(sid, true), {
         method: 'POST',
-        headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+        headers: writeHeaders,
         body: JSON.stringify({ content: '' }),
       });
       if (!r.ok) {
@@ -1552,8 +1617,10 @@ export default function Settings({ onClose }) {
       setMemoryDayErr(null);
       setMemoryDayOk(false);
       try {
+        // encrypted agent 切换日期需带 K_agent header，否则 server 端解不出 memory_days
+        const headers = await _headersWithKAgent(getAuthHeaders(), aid);
         const rr = await fetch(agentfFileUrl(`${aid}/memory/${nextDate}.md`), {
-          headers: getAuthHeaders(),
+          headers,
         });
         let content = '';
         let max = 8000;

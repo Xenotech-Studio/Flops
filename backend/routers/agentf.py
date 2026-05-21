@@ -8,8 +8,10 @@ GET          /api/agent/field-templates
 GET          /api/agent/profile
 PUT          /api/agent/profile
 """
+import base64
+import contextlib
 import json
-from typing import Optional
+from typing import Iterator, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import PlainTextResponse
@@ -32,8 +34,47 @@ router = APIRouter()
 get_current_user_id = app_state.get_current_user_id
 
 
+@contextlib.contextmanager
+def _request_kagent_context(request: Request) -> Iterator[None]:
+    """
+    /api/agentf 系列的 read / write 需要 K_agent 在 contextvar 才能解 / 加密对应字段。
+    chat_v2 之外的 HTTP 入口（设置页等）通过 X-Flops-K-Agent-Wire header 携带：
+      base64(RSA-OAEP(K_agent, transport.pub))，与 chat_v2 body 的 k_agent_wire 同形态。
+
+    header 不在 → 不设 contextvar（plain agent 走老路径；encrypted agent 字段返回空 /
+    上层走 sentinel）；header 在但解密失败 → 400，不掩盖错误。
+    """
+    wire_b64 = (request.headers.get("X-Flops-K-Agent-Wire", "") or "").strip()
+    token = None
+    if wire_b64:
+        try:
+            from data_crypto.transport import decrypt_with_transport_priv
+            from conversation_system.crypto_context import set_active_kagent
+            kagent_bytes = decrypt_with_transport_priv(base64.b64decode(wire_b64))
+            if len(kagent_bytes) != 32:
+                raise ValueError(f"K_agent must be 32 bytes (got {len(kagent_bytes)})")
+            token = set_active_kagent(kagent_bytes)
+        except HTTPException:
+            raise
+        except Exception as e:
+            raise HTTPException(
+                status_code=400,
+                detail=f"X-Flops-K-Agent-Wire decrypt failed: {e}",
+            )
+    try:
+        yield
+    finally:
+        if token is not None:
+            try:
+                from conversation_system.crypto_context import clear_active_kagent
+                clear_active_kagent(token)
+            except Exception:
+                pass
+
+
 @router.get("/api/agentf")
 async def get_agentf(
+    request: Request,
     file: str = Query(..., description="逻辑路径，如 default/SOUL.md、default/MEMORY.md"),
     meta: Optional[str] = Query(None, description="传 1/true 时返回 JSON（含 max_chars）；否则仅返回文件正文 text/plain"),
     user_id: str = Depends(get_current_user_id),
@@ -42,15 +83,19 @@ async def get_agentf(
     读取当前用户的逻辑 agent 文件。允许：
     <agent_id>/SOUL.md、MEMORY.md、MEMORY_RECENT.md、memory/YYYY-MM-DD.md。
     例：GET /api/agentf?file=default/SOUL.md&meta=1
+
+    encrypted agent 需在 header 里带 X-Flops-K-Agent-Wire（base64(RSA-OAEP(K_agent, transport.pub))），
+    否则返回的 content 为空（因 _load_agent_record 跳过解密）。
     """
     if not app_state.redis_client_user:
         raise HTTPException(status_code=503, detail="Redis not ready")
-    try:
-        rel = normalize_agentf_file_param(file)
-        text = get_agentf_text(app_state.redis_client_user, user_id, rel)
-        max_c = max_chars_for_path(rel)
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+    with _request_kagent_context(request):
+        try:
+            rel = normalize_agentf_file_param(file)
+            text = get_agentf_text(app_state.redis_client_user, user_id, rel)
+            max_c = max_chars_for_path(rel)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
     want_meta = str(meta or "").strip().lower() in ("1", "true", "yes", "on")
     if want_meta:
         return {"content": text, "file": rel, "max_chars": max_c}
@@ -67,6 +112,9 @@ async def put_agentf(
     """
     写入逻辑 agent 文件。Body 可为 text/plain（全文）或 JSON {"content":"..."}。
     例：POST /api/agentf?file=default/SOUL.md
+
+    encrypted agent 必须在 header 里带 X-Flops-K-Agent-Wire（base64(RSA-OAEP(K_agent, transport.pub))），
+    否则 _save_agent_record 会 fail-loud 抛 500。
     """
     if not app_state.redis_client_user:
         raise HTTPException(status_code=503, detail="Redis not ready")
@@ -89,10 +137,11 @@ async def put_agentf(
         payload_text = c if isinstance(c, str) else ""
     else:
         payload_text = raw.decode("utf-8", errors="replace")
-    try:
-        saved = set_agentf_text(app_state.redis_client_user, user_id, rel, payload_text)
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+    with _request_kagent_context(request):
+        try:
+            saved = set_agentf_text(app_state.redis_client_user, user_id, rel, payload_text)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
     max_c = max_chars_for_path(rel)
     return {"message": "ok", "content": saved, "file": rel, "max_chars": max_c}
 

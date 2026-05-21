@@ -671,7 +671,13 @@ def _maybe_reconcile_legacy_to_agent_records(r: "Redis", user_id: str) -> None:
             keys_to_delete.append(k)
             continue
         existing = _load_agent_record(r, uid, agent_id)
-        if existing and _soul_from_record(existing).strip():
+        # 加密 agent 在 K_agent 不在 contextvar 时 _soul_from_record 返空（rec 只剩
+        # soul_ciphertext）。这种情况视为 "soul 已存在"，不覆盖；否则会触发
+        # _write_agent_soul → _save_agent_record fail-loud 抛 RuntimeError。
+        # 参 [[feedback-encryption-field-read-audit]]。
+        _has_plain_soul = bool(existing and _soul_from_record(existing).strip())
+        _has_soul_ct = bool(existing and (existing.get("soul_ciphertext") or "").strip())
+        if existing and (_has_plain_soul or _has_soul_ct):
             keys_to_delete.append(k)
             r.sadd(set_key, agent_id)
             continue
@@ -684,7 +690,9 @@ def _maybe_reconcile_legacy_to_agent_records(r: "Redis", user_id: str) -> None:
     legacy = _read_legacy_root_soul_raw(r, uid).strip()
     if legacy:
         existing = _load_agent_record(r, uid, "default")
-        if not existing or not _soul_from_record(existing).strip():
+        _has_plain_soul = bool(existing and _soul_from_record(existing).strip())
+        _has_soul_ct = bool(existing and (existing.get("soul_ciphertext") or "").strip())
+        if not existing or not (_has_plain_soul or _has_soul_ct):
             _write_agent_soul(r, uid, "default", legacy)
         r.delete(f"agentf:{uid}/{_LEGACY_SOUL_REDIS_SUFFIX}")
 
