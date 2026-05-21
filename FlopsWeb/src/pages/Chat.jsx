@@ -293,6 +293,40 @@ function formatAgentDisplayLabel(agentId) {
   return s;
 }
 
+/**
+ * chat_v2 发送 / regenerate / restore 三路统一拿 K_agent 的姿势：
+ *   1. 先走缓存（getCachedKAgent(agentId)）
+ *   2. miss → 从 conversation.agent_profile.k_agent_blob + localStorage K_user 派生 + 写缓存
+ *   3. 仍拿不到 → 返回 null（明文 agent / 没 K_user / 没 k_agent_blob 都正常落到这）
+ *
+ * 关键：chat_v2 给加密 agent 不带 k_agent_wire 时 server 会 400；同时即便绕过 server 校验，
+ * 内层 memstew tool 也会在 _refuse_if_encrypted_no_kagent 上拒绝读写 —— 避免发生
+ * "memory_read_file 看到空 → memory_apply_edit 用 old_string='' 首次写入覆盖真实加密 memory"
+ * 的数据破坏链。参 [[feedback-encryption-field-read-audit]]。
+ */
+function _resolveKAgentForSend(conversation, agentId) {
+  const aid = String(agentId || '').trim();
+  if (!aid) return null;
+  const cached = getCachedKAgent(aid);
+  if (cached) return cached;
+  const blob = String(conversation?.agent_profile?.k_agent_blob || '').trim();
+  if (!blob) return null;
+  let kUserBytes = null;
+  try {
+    const kUserStr = window.localStorage?.getItem('flops_kUser');
+    if (kUserStr) kUserBytes = base64ToBytes(kUserStr);
+  } catch { /* noop */ }
+  if (!kUserBytes) return null;
+  try {
+    const kAgent = deriveKAgentFromBlob(blob, kUserBytes);
+    setCachedKAgent(aid, kAgent);
+    return kAgent;
+  } catch (e) {
+    console.warn('[chat_v2] K_agent 派生失败:', e?.message || e);
+    return null;
+  }
+}
+
 /** v2 刷新恢复：去掉「最后一条 user 之后」的未完成回复，避免与 buffer 回放重复展示 */
 function truncateMessagesAfterLastUser(messages) {
   let lastUserIdx = -1;
@@ -2817,7 +2851,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
           {
             const _kcSend = getCachedKConv(effectConvId);
             const _boundAgentId = String(conversation?.bound_agent_id || '').trim();
-            const _kaSend = _boundAgentId ? getCachedKAgent(_boundAgentId) : null;
+            const _kaSend = _boundAgentId ? _resolveKAgentForSend(conversation, _boundAgentId) : null;
             if (_kcSend || _kaSend) {
               try {
                 const _pub = await getTransportPubkey();
@@ -3600,7 +3634,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         {
           const _kcSend = getCachedKConv(streamConvId);
           const _boundAgentId = String(conversation?.bound_agent_id || '').trim();
-          const _kaSend = _boundAgentId ? getCachedKAgent(_boundAgentId) : null;
+          const _kaSend = _boundAgentId ? _resolveKAgentForSend(conversation, _boundAgentId) : null;
           if (_kcSend || _kaSend) {
             try {
               const _pub = await getTransportPubkey();
@@ -4302,7 +4336,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         {
           const _kcSend = getCachedKConv(streamConvId);
           const _boundAgentId = String(conversation?.bound_agent_id || '').trim();
-          const _kaSend = _boundAgentId ? getCachedKAgent(_boundAgentId) : null;
+          const _kaSend = _boundAgentId ? _resolveKAgentForSend(conversation, _boundAgentId) : null;
           if (_kcSend || _kaSend) {
             try {
               const _pub = await getTransportPubkey();

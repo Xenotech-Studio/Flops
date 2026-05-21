@@ -3,6 +3,8 @@
     "version": "0.1.5",
     "date": "2026-05-21",
     "changes": [
+      "修：memstew 在 K_agent 缺失时把加密 memory 当空，用首次写入模式顶掉真实数据；memory tools 现在拒绝该情况",
+      "修：ensure_agent_soul_file_exists 把加密 soul 误判为空触发 seed 写入 → 500（create-conv 阻塞）",
       "修：对话列表漏传 encrypted / title_ciphertext / k_conv_blob，客户端解不开 title",
       "修：listing 路径误删加密 agent（K_agent 不在 → 把 soul_ciphertext 当空 soul GC）",
       "FlowDoc 编辑工具加锚点模式：prefix+suffix 唯一锁段替换，大段重写不用 1:1 复述中间"
