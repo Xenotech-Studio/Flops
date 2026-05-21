@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Folder, FolderPlus, MessageSquare, Plus, Search } from 'lucide-react';
 import { getArchivedConversationIds } from '../utils/conversationArchiveStorage.js';
+import { decryptConvListTitles } from '../utils/convTitleDecrypt.js';
 import FlowtaskCreateFolderModal from './FlowtaskCreateFolderModal.jsx';
 import './FlowtaskProjectDetailPage.css';
 
@@ -98,7 +99,8 @@ export default function FlowtaskProjectDetailPage({ projectId, getAuthHeaders, o
         }
       }
       setProject(pJson.project || null);
-      setConversations(Array.isArray(cJson) ? cJson : []);
+      // 加密对话本地解 title（同 ConversationList 路径）。明文对话原样返回。
+      setConversations(decryptConvListTitles(Array.isArray(cJson) ? cJson : []));
       setFolders(fList);
     } catch (e) {
       setError(e?.message || String(e));
