@@ -145,6 +145,36 @@ def _conversation_message_and_text_chars(conv: Dict[str, Any]) -> Tuple[int, int
     return n, ch
 
 
+def _segment_plain_summary(seg: Dict[str, Any]) -> str:
+    """
+    返回 segment 的明文 summary。
+    - 有 plain `summary` 直接返回（含未加密老段 / 当轮新写的段）
+    - 仅有 `summary_ciphertext` → 用 contextvar K_agent 解；K_agent 不在 / 解失败 → 空串
+    """
+    sm = seg.get("summary")
+    if isinstance(sm, str):
+        return sm
+    ct = seg.get("summary_ciphertext")
+    if not isinstance(ct, str) or not ct.strip():
+        return ""
+    try:
+        from conversation_system.crypto_context import get_active_kagent
+        from data_crypto.aes import aes_gcm_decrypt
+        import base64 as _b64
+    except Exception:
+        return ""
+    k_agent = get_active_kagent()
+    if k_agent is None:
+        return ""
+    try:
+        blob = _b64.b64decode(ct)
+        pt = aes_gcm_decrypt(blob, k_agent)
+        val = json.loads(pt.decode("utf-8"))
+        return val if isinstance(val, str) else ""
+    except Exception:
+        return ""
+
+
 def _format_conversation_impressions_block(conv: Dict[str, Any], *, conversation_id: str) -> Optional[Dict[str, Any]]:
     raw = conv.get("memory_impressions")
     if not isinstance(raw, list) or not raw:
@@ -154,8 +184,8 @@ def _format_conversation_impressions_block(conv: Dict[str, Any], *, conversation
         if not isinstance(seg, dict):
             continue
         cd = seg.get("calendar_day")
-        sm = seg.get("summary")
-        if not isinstance(sm, str) or not sm.strip():
+        sm = _segment_plain_summary(seg)
+        if not sm.strip():
             continue
         cdl = (cd if isinstance(cd, str) else "").strip() or "?"
         lines.append(f"[{cdl}] {sm.strip()}")
@@ -424,8 +454,8 @@ def _segments_matching_calendar_day(segs: Any, day_iso: str) -> List[Dict[str, A
         cds = (cd if isinstance(cd, str) else "").strip()[:10]
         if cds != d10:
             continue
-        sm = seg.get("summary")
-        if not isinstance(sm, str) or not sm.strip():
+        sm = _segment_plain_summary(seg)
+        if not sm.strip():
             continue
         matched.append(seg)
     return matched
@@ -457,7 +487,7 @@ def _collect_impressions_for_calendar_day(
             continue
         lines: List[str] = []
         for seg in segs:
-            sm = str(seg.get("summary") or "").strip()
+            sm = _segment_plain_summary(seg).strip()
             if not sm:
                 continue
             cdl = seg.get("calendar_day")

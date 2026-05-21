@@ -1,12 +1,61 @@
 import { useEffect, useMemo } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { SETTINGS_AGENT_MEMORY_HASH } from '../constants/settingsNavigation.js';
+import {
+  aesGcmDecrypt,
+  base64ToBytes,
+  deriveKAgentFromBlob,
+  getCachedKAgent,
+  setCachedKAgent,
+} from '../userSystem/index.js';
 import './ConversationInfoModal.css';
 
 function formatAgentDisplayLabel(agentId) {
   const s = String(agentId || '').trim();
   if (!s || s === 'default') return 'FLOPS';
   return s;
+}
+
+function _resolveKAgentForAgent(agentId, agentProfile) {
+  const aid = String(agentId || '').trim();
+  if (!aid) return null;
+  let kAgent = getCachedKAgent(aid);
+  if (kAgent) return kAgent;
+  const blob = String(agentProfile?.k_agent_blob || '').trim();
+  if (!blob) return null;
+  let kUserBytes = null;
+  try {
+    const kUserB64 = window.localStorage?.getItem('flops_kUser');
+    if (kUserB64) kUserBytes = base64ToBytes(kUserB64);
+  } catch { /* noop */ }
+  if (!kUserBytes) return null;
+  try {
+    kAgent = deriveKAgentFromBlob(blob, kUserBytes);
+    setCachedKAgent(aid, kAgent);
+    return kAgent;
+  } catch {
+    return null;
+  }
+}
+
+function _decryptImpressionSegments(segs, kAgent) {
+  if (!Array.isArray(segs) || segs.length === 0) return [];
+  return segs.map((seg) => {
+    if (!seg || typeof seg !== 'object') return seg;
+    if (typeof seg.summary === 'string') return seg;
+    const ct = typeof seg.summary_ciphertext === 'string' ? seg.summary_ciphertext.trim() : '';
+    if (!ct) return seg;
+    if (!kAgent) {
+      return { ...seg, summary: '[encrypted impression — K_agent unavailable]' };
+    }
+    try {
+      const pt = aesGcmDecrypt(base64ToBytes(ct), kAgent);
+      const val = JSON.parse(new TextDecoder().decode(pt));
+      return { ...seg, summary: typeof val === 'string' ? val : '' };
+    } catch (e) {
+      return { ...seg, summary: `[encrypted impression — decrypt failed: ${e?.message || e}]` };
+    }
+  });
 }
 
 /**
@@ -35,9 +84,19 @@ export default function ConversationInfoModal({ open, onClose, summary, agentIds
     return () => document.removeEventListener('keydown', onKey);
   }, [open, onClose]);
 
-  if (!open || !summary) return null;
+  const _kAgent = useMemo(
+    () => _resolveKAgentForAgent(resolvedAgentId, summary?.agent_profile),
+    [resolvedAgentId, summary?.agent_profile],
+  );
+  const impressions = useMemo(
+    () => _decryptImpressionSegments(
+      Array.isArray(summary?.memory_impressions) ? summary.memory_impressions : [],
+      _kAgent,
+    ),
+    [summary?.memory_impressions, _kAgent],
+  );
 
-  const impressions = Array.isArray(summary.memory_impressions) ? summary.memory_impressions : [];
+  if (!open || !summary) return null;
 
   const aid = resolvedAgentId;
   const agentDn = String(summary.agent_profile?.display_name || '').trim();
