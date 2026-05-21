@@ -40,6 +40,8 @@ except ImportError:
 
 try:
     from conversation_system.message_crypto import decrypt_message_for_use
+    from conversation_system.store import load_merged_conversation
+    from conversation_system.crypto_context import set_active_kconv
     from agentf_system.crypto import decrypt_agent_record_for_use
     from data_crypto.aes import aes_gcm_decrypt
 except ImportError as e:
@@ -156,8 +158,26 @@ def _dump_human(conv: Dict[str, Any], agent_rec: Optional[Dict[str, Any]]) -> No
             for j, tc in enumerate(tcs):
                 if not isinstance(tc, dict):
                     continue
-                fn = (tc.get("function") or {}).get("name") if isinstance(tc.get("function"), dict) else tc.get("name")
+                func = tc.get("function") if isinstance(tc.get("function"), dict) else None
+                fn = func.get("name") if func else tc.get("name")
+                args = func.get("arguments") if func else tc.get("arguments")
                 print(f"  [tool_call #{j}] {fn}")
+                if args is not None:
+                    # arguments 通常是 JSON 字符串；尝试解析后 pretty 印，超长省略
+                    parsed = None
+                    if isinstance(args, str):
+                        try:
+                            parsed = json.loads(args)
+                        except Exception:
+                            parsed = args
+                    else:
+                        parsed = args
+                    if isinstance(parsed, (dict, list)):
+                        pretty = json.dumps(parsed, ensure_ascii=False, indent=2)
+                    else:
+                        pretty = str(parsed)
+                    for line in pretty.splitlines():
+                        print(f"      {line}")
         print()
     segs = conv.get("memory_impressions") or []
     if segs:
@@ -222,17 +242,17 @@ def main() -> int:
 
     r = redis.from_url(args.redis_url, decode_responses=False)
     key = f"conversation:{user_id}:{conv_id}"
-    raw_conv = r.get(key)
-    if not raw_conv:
+    if not r.exists(key):
         sys.stderr.write(f"!! conversation key 不存在：{key}\n")
         return 1
-    try:
-        conv = json.loads(raw_conv.decode("utf-8") if isinstance(raw_conv, bytes) else raw_conv)
-    except Exception as e:
-        sys.stderr.write(f"!! JSON 解析失败：{e}\n")
-        return 1
+    # chat_v2 之后消息分桶存在 message_order + per-message child key，必须走
+    # load_merged_conversation 才能拼回完整 messages[]。加密对话需要 K_conv 在
+    # contextvar 里 才能反解 content_ciphertext。
+    if k_conv is not None:
+        set_active_kconv(k_conv)
+    conv = load_merged_conversation(r, key)
     if not isinstance(conv, dict):
-        sys.stderr.write("!! conversation 不是 JSON object\n")
+        sys.stderr.write("!! load_merged_conversation 返回非 dict\n")
         return 1
 
     conv = _decrypt_conv(conv, k_conv, k_agent)
