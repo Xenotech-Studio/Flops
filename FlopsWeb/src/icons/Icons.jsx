@@ -315,6 +315,16 @@ export const Quote = ({ size = 14, className }) => (
   </Icon>
 )
 
+// Table 图标（lucide-style：外框 + 横线 + 一条纵线）
+export const Table = ({ size = 14, className }) => (
+  <Icon size={size} className={className}>
+    <rect x="3" y="3" width="18" height="18" rx="2" />
+    <path d="M3 9h18" />
+    <path d="M3 15h18" />
+    <path d="M12 3v18" />
+  </Icon>
+)
+
 // Image图标
 export const Image = ({ size = 14, className }) => (
   <Icon size={size} className={className}>
