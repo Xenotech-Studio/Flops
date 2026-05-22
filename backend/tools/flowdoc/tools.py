@@ -326,7 +326,7 @@ TOOL_READ_DOC = {
     "type": "function",
     "function": {
         "name": "read_doc",
-        "description": "读取 FlowDoc 中指定文档的完整 Markdown 正文。须先用 get_doc_tree 取 doc_id。要改已有正文时**默认**用 edit_doc_as_md / patch_doc_as_md；准备它们时**每次都要再调本工具**。对话里更早的 read_doc **可能已过时**，不得凭记忆拼 old_string。本工具成功后：**不要**先用长篇 assistant 文字复述或铺垫，应**立即**在同一轮或下一轮直接发出**编辑类**工具调用（勿为省事改用 write_doc_as_md 整篇覆盖）。",
+        "description": "读取 FlowDoc 中指定文档的完整 Markdown 正文。须先用 get_doc_tree 取 doc_id。要改已有正文时**默认**用 edit_doc_as_md；准备它时**每次都要再调本工具**。对话里更早的 read_doc **可能已过时**，不得凭记忆拼 old_string。本工具成功后：**不要**先用长篇 assistant 文字复述或铺垫，应**立即**在同一轮或下一轮直接发出**编辑类**工具调用（勿为省事改用 write_doc_as_md 整篇覆盖）。",
         "parameters": {
             "type": "object",
             "properties": {
@@ -346,7 +346,7 @@ TOOL_WRITE_DOC_AS_MD = {
         "name": "write_doc_as_md",
         "description": (
             "将 Markdown **整篇覆盖**写入指定文档（**破坏性**：未出现在参数里的旧正文全部丢失）。"
-            "**默认禁止**用本工具改已有文档：只要是在改「现成一篇」里的局部内容，必须用 edit_doc_as_md 或 patch_doc_as_md，**禁止**为省事、怕麻烦或「一次写完」而整篇覆盖。"
+            "**默认禁止**用本工具改已有文档：只要是在改「现成一篇」里的局部内容，必须用 edit_doc_as_md（多处就连发多次），**禁止**为省事、怕麻烦或「一次写完」而整篇覆盖。"
             "**仅**在下列情况之一才可用本工具：（1）**新建**文档后首次写入、或目标文档**实质为空**需一次性灌入；（2）用户**明确要求**整篇重写/清空重写；（3）正文已**损坏**、无法可靠用替换修复（先简要说明为何不能 edit/patch）。"
             "新建带初稿的文档请优先用 **create_doc_from_md**（一次完成创建 + initial_content_from_md）。"
             "若只是润色、增删段落、改几处措辞，**一律 edit/patch**。若需参考当前正文再决定怎么写，**先 read_doc**（历史 read 可能过时）。"
@@ -360,7 +360,7 @@ TOOL_WRITE_DOC_AS_MD = {
                 },
                 "markdown": {
                     "type": "string",
-                    "description": "将**完全替换**文档现有内容的 Markdown；调用前须确认符合工具描述中的例外情形，否则应改用 edit_doc_as_md / patch_doc_as_md。",
+                    "description": "将**完全替换**文档现有内容的 Markdown；调用前须确认符合工具描述中的例外情形，否则应改用 edit_doc_as_md。",
                 },
             },
             "required": ["doc_id", "markdown"],
@@ -541,7 +541,7 @@ async def get_doc_tree_handler(
             "message": (
             f"共 {meta['node_count']} 个节点，{meta['root_count']} 个根；"
             "括号内为完整节点 id（可直接用于 read_doc、create_doc_from_md、create_folder、doc_create_subdoc、doc_manage_subdoc、"
-            "doc_paper_create_note_subdoc、doc_paper_create_exp_subdoc、write_doc_as_md、edit_doc_as_md、patch_doc_as_md、delete_doc、move_doc、parent_id）。"
+            "doc_paper_create_note_subdoc、doc_paper_create_exp_subdoc、write_doc_as_md、edit_doc_as_md、delete_doc、move_doc、parent_id）。"
             "**重要**：create_doc_from_md / move_doc 的 parent_id 不限于文件夹——文档类节点（document/transcription/webpage/paper）也可以直接作为父节点，新文档将在侧栏树中以缩进子项形式显示；只有 create_folder 的 parent 必须是文件夹。"
         ),
     }

@@ -1006,7 +1006,11 @@ def init_tool_registry():
     register_tool("/tools/flowdoc", "read_doc", TOOL_READ_DOC, read_doc_handler)
     register_tool("/tools/flowdoc", "write_doc_as_md", TOOL_WRITE_DOC_AS_MD, write_doc_as_md_handler)
     register_tool("/tools/flowdoc", "edit_doc_as_md", TOOL_EDIT_DOC_AS_MD, edit_doc_as_md_handler)
-    register_tool("/tools/flowdoc", "patch_doc_as_md", TOOL_PATCH_DOC_AS_MD, patch_doc_as_md_handler)
+    # patch_doc_as_md 暂时下线给 agent 用：批量替换走的 full-markdown import 路径曾出现「server
+    # 返回 success + affected_block_ids: [] 但 yjs 状态未持久化」的静默失败，
+    # 已修前端 snapshot 同步落库；待回归稳定后再恢复注册。
+    # register_tool("/tools/flowdoc", "patch_doc_as_md", TOOL_PATCH_DOC_AS_MD, patch_doc_as_md_handler)
+    _ = TOOL_PATCH_DOC_AS_MD, patch_doc_as_md_handler  # 保留导入以便快速回插
     register_tool("/tools/flowdoc", "doc_attach_file_from_url", TOOL_DOC_ATTACH_FILE_FROM_URL, doc_attach_file_from_url_handler)
     register_tool(
         "/tools/flowdoc",

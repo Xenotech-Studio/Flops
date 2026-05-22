@@ -1,8 +1,9 @@
 [
   {
     "version": "0.1.5",
-    "date": "2026-05-21",
+    "date": "2026-05-22",
     "changes": [
+      "FlowDoc 编辑写回强制 snapshot 落库（修服务端谎报 success 的静默失败），暂停 patch_doc_as_md",
       "对话压缩升级：换主模型 + 重头生成 + 保留 raw 尾 + 质量门 + tool 结果回注",
       "修：设置页加密 agent 的查看 / 编辑（/api/agentf 接 X-Flops-K-Agent-Wire header）",
       "修：FlowTask 项目详情页对话列表 title 本地解密（与侧栏一致）",
