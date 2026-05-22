@@ -380,7 +380,7 @@ TOOL_EDIT_DOC_AS_MD = {
             "• **锚点模式**：传 prefix + suffix，服务端在 read_doc 正文里唯一锁定 [prefix..suffix] **含两端**的整段并整体替换为 new_string。适合大段重写——只需对齐两端字面，中间不用 1:1 复述。每端尽量 ≥30 字 / 跨 ≥1 个换行以保证唯一。\n"
             "  锚点关键约束：**prefix 必须严格出现在 suffix 之前**，二者不得重叠。把 suffix 字面塞到 prefix 末尾 = 自我撞死（suffix 没法再在 prefix-end 之后出现）；这种写法会被识别并退化为按 prefix 整段替换 + 在结果里返回 warnings，但属于失误姿势，下次请避免。\n"
             "  **open-ended 哨兵**（无需出现在文档中）：`prefix: \"<<BOF>>\"` = 从文档开头开始；`suffix: \"<<EOF>>\"` = 一直替换到文档末尾。两者只能取一边——同时用就是整篇覆盖，应改用 write_doc_as_md。需要从某行起改写到 EOF 时**首选** `suffix: \"<<EOF>>\"`，别把 suffix 塞进 prefix 尾巴。\n"
-            "服务端对 old_string / prefix / suffix 都做**有界**归一化：弯/直引号、尾部换行、NBSP 与空格、零宽字符剥离、常见全角/半角标点（如 ！与 !）。\n"
+            "服务端对 old_string / prefix / suffix 都做**有界**归一化：弯/直引号、尾部换行、NBSP 与空格、零宽字符剥离、常见全角/半角标点（如 ！与 !）、JSON-leak 多余反斜杠转义（如 `\\\"` → `\"`）。\n"
             "默认 replace_all=false：精确模式要求 old_string 唯一；锚点模式要求 (prefix→最近 suffix) 配对**只产生 1 段不同区间**，多匹配则拒绝并回报候选位置，让你重选更具区分度的锚。\n"
             "new_string 可为空表示删除。成功时返回 change_digest（替换点前后 Markdown 文摘与被删/被插预览）、edit_mode、matched_old_string、affected_blocks（含 top_level_index 供客户端 blockId 漂移时滚动定位）；若服务端触发了 robustness 兜底（例如把误写的重叠 anchor 退化处理），会附带 warnings 字段提示正确姿势，请读到后调整下一次调用。"
             "若要在 new_string 里插入文件附件，先用 doc_attach_file_from_url 把源 URL 转存到该文档，直接复用对话域 URL 会让资源跟着对话一起消失。"
@@ -725,6 +725,29 @@ def _strip_invisible_chars(s: str) -> str:
     return t
 
 
+# JSON-escape-leak \u7c7b\u7684\u53cd\u659c\u6760\u8f6c\u4e49\uff1aagent \u770b read_doc \u5de5\u5177\u7ed3\u679c\u7684 JSON \u5b57\u7b26\u4e32\uff0c
+# \u9519\u628a JSON \u534f\u8bae\u5c42\u7684 `\"` \u5f53\u6210 markdown \u5185\u5bb9\u91cc\u7684\u53cd\u659c\u6760\u8f6c\u4e49\u7167\u642c\uff0c\u5bfc\u81f4 old_string
+# \u6bd4\u771f\u5b9e\u6587\u6863\u591a\u51fa\u53cd\u659c\u6760\u3002CommonMark \u5141\u8bb8\u7ed9\u4efb\u610f ASCII \u6807\u70b9\u52a0\u53cd\u659c\u6760\uff08\u8bed\u4e49\u4e0d\u53d8\uff09\uff0c
+# \u4f46\u6211\u4eec\u53ea\u6562\u5265\u90a3\u4e9b markdown **\u6c38\u8fdc\u4e0d\u7528\u4f5c\u8bed\u4e49\u6807\u8bb0**\u7684\u5b57\u7b26\u2014\u2014\u5265 `\*` \u4f1a\u8bef\u4f24
+# \u771f\u5b9e\u6587\u6863\u91cc\u9632 bold \u7684\u8f6c\u4e49\uff08\u5982 read_doc \u5e8f\u5217\u5316 literal `**` \u65f6\u5199\u6210 `\*\*`\uff09\u3002
+#
+# \u5b89\u5168\u7b56\u7565\uff1a\u4ec5\u4f5c\u4e3a\u989d\u5916\u5019\u9009\uff0c**\u4e0d\u66ff\u6362**\u539f needle \u2014\u2014 \u539f\u59cb\u5b57\u7b26\u4e32\u4ecd\u662f\u9996\u8981\u5019\u9009\u3002
+# \u53ea\u6709\u5f53\u539f\u59cb\u5339\u914d\u5931\u8d25\u65f6\u8fd9\u4e2a\u5019\u9009\u624d\u6709\u673a\u4f1a\u3002\u8fd9\u6837\u4fdd\u8bc1\uff1a\u6587\u6863\u82e5\u771f\u7684\u5b58\u4e86 `\"` \u5b57\u9762\uff0c
+# \u539f\u59cb needle \u76f4\u63a5\u547d\u4e2d\uff1b\u6587\u6863\u82e5\u53ea\u662f `"`\uff0c\u5265\u6389\u53cd\u659c\u6760\u540e\u7684\u5019\u9009\u4ecd\u80fd\u547d\u4e2d\u3002
+_REDUNDANT_ESCAPE_CHARS = "\"',;:?@$%^{}/="
+_BACKSLASH_ESCAPE_RE = re.compile(
+    r"\\([" + re.escape(_REDUNDANT_ESCAPE_CHARS) + r"])"
+)
+
+
+def _strip_redundant_backslash_escapes(s: str) -> str:
+    """\u5265\u6389 needle \u91cc markdown \u6c38\u8fdc\u4e0d\u9700\u8981\u7684\u53cd\u659c\u6760\u8f6c\u4e49\uff08JSON-leak \u515c\u5e95\uff09\u3002
+    \u4fdd\u7559 `\\*` `\\_` `\\#` `\\[ \\]` `\\(\\)` `\\!` `\\|` `\\<>\\&` `\\~` `\\\\` \u7b49
+    markdown \u771f\u7528\u5f97\u5230\u7684\u8f6c\u4e49\u4e0d\u52a8\uff0c\u907f\u514d\u8bef\u4f24\u9632 bold / \u9632 link \u4e4b\u7c7b\u7684\u771f\u5b9e\u6587\u6863\u5185\u5bb9\u3002
+    """
+    return _BACKSLASH_ESCAPE_RE.sub(r"\1", s)
+
+
 def _old_string_search_candidates(needle: str) -> List[str]:
     """
     在「仍以 read_doc 正文为准」的前提下，对模型传入的 old_string 做有界变体，
@@ -750,6 +773,14 @@ def _old_string_search_candidates(needle: str) -> List[str]:
         add(needle[:-1])
     if needle.endswith("\n") and len(needle) >= 1:
         add(needle + "\n")
+
+    # JSON-escape-leak \u515c\u5e95\uff1a\u628a needle \u91cc\u591a\u4f59\u7684\u53cd\u659c\u6760\u8f6c\u4e49\u5265\u6389\u4f5c\u4e3a\u5019\u9009
+    # \uff08\u6587\u6863\u771f\u7684\u5b58\u4e86 `\X` \u5b57\u9762\u7684\u8bdd\uff0c\u539f\u59cb needle \u4ecd\u662f\u9996\u8981\u5019\u9009\uff1b\u53ea\u5728\u539f\u59cb\u5339\u914d\u5931\u8d25\u65f6\u8fd9\u4e2a\u5019\u9009\u624d\u7528\u4e0a\uff09
+    stripped = _strip_redundant_backslash_escapes(needle)
+    if stripped != needle:
+        add(stripped)
+        add(stripped.rstrip("\n"))
+        add(stripped.rstrip())
 
     wave = list(out)
     for s in wave:
@@ -965,7 +996,7 @@ def _resolve_anchor_range_in_document(
         return None, (
             "anchor pair not found: prefix and/or suffix missing from document, or no suffix "
             "occurs after a prefix. Server applied same bounded fixes as old_string mode "
-            "(quotes, NBSP, zero-width, full/half-width punctuation). "
+            "(quotes, NBSP, zero-width, full/half-width punctuation, JSON-leak backslash escapes like `\\\"`). "
             "Copy the exact text — including leading/trailing spaces and newlines — from the "
             "latest read_doc markdown. For open-ended edits use sentinels: "
             "`prefix: \"<<BOF>>\"` (replace from start) or `suffix: \"<<EOF>>\"` (replace to end)."
@@ -1109,9 +1140,12 @@ def _resolve_edit_spec_in_document(
             return None, (
                 "old_string not found, or matched more than once while replace_all is false. "
                 "Server tries bounded fixes: curly vs straight quotes, trailing newlines, NBSP vs space, "
-                "stripping zero-width chars, common full/half-width punctuation (e.g. ！ vs !). "
-                "Prefer copying the exact substring from the latest read_doc markdown, "
-                "use a longer unique anchor / replace_all=true, "
+                "stripping zero-width chars, common full/half-width punctuation (e.g. ！ vs !), "
+                "and stripping JSON-leak backslash escapes (e.g. `\\\"` → `\"`). "
+                "Prefer copying the exact substring from the latest read_doc markdown — "
+                "remember read_doc returns the markdown as a JSON-encoded string, so a literal `\"` in the doc "
+                "appears as `\\\"` in the JSON; don't carry that protocol-layer escape into old_string. "
+                "Use a longer unique anchor / replace_all=true, "
                 "or switch to anchor mode (prefix + suffix) to skip the verbatim middle."
             ), None
         # 收集 actual 在 haystack 中的所有出现位置
