@@ -3,6 +3,7 @@
     "version": "0.1.5",
     "date": "2026-05-22",
     "changes": [
+      "FlowDoc edit_doc_as_md 兜底：剥掉 agent 把 JSON 协议层 `\\\"` 错带进 old_string 的多余反斜杠（不动 markdown 真用得到的 `\\*` `\\_` 等转义），同时提示词补 JSON-escape vs Markdown-escape 的辨析 + 并发编辑姿势",
       "FlowDoc 工具系统提示词扩 Markdown 协议章：块分隔、不过度转义下划线、表格 ID 注释（`<!-- flowdoc-table-id:... -->` 是元数据要保留）等硬性约定",
       "FlowDoc 编辑写回强制 snapshot 落库（修服务端谎报 success 的静默失败），暂停 patch_doc_as_md",
       "对话压缩升级：换主模型 + 重头生成 + 保留 raw 尾 + 质量门 + tool 结果回注",
