@@ -3,6 +3,7 @@
     "version": "0.1.6",
     "date": "2026-05-22",
     "changes": [
+      "修：FlowDoc 拖块时蓝色落点指示线在 Cowriter 多文档场景下偶尔丢失",
       "FlowDoc 表格：cell 把手 hover 跨行选条/列宽窄带不丢；首列加影子把手",
       "FlowDoc 表格：列宽可拉超出视口，整表横滚 + 顶部 chrome 跟随横滚",
       "FlowDoc 表格编辑器：cell 直接编辑 + 外挂行/列把手与 insert dot + 列宽拖拽 + 跨格选区 + 单元格背景色 + 粘 Excel/HTML 自动建结构",
