@@ -3,7 +3,7 @@
     "version": "0.1.6",
     "date": "2026-05-22",
     "changes": [
-      "FlowDoc 表格：cell 解锁为 mini-doc，可装 heading / list / quote / 图片 / 嵌套段落等任意块；+ 菜单可原地转表 / 在下方插入空表；hover 子块只点亮该块自己的把手；复杂 cell 表 md 互转走 HTML fallback；老 cell 自动升级（旧版 Enter 留下的内部 \\n 拆回独立段）",
+      "FlowDoc 表格：cell 解锁为 mini-doc，可装 heading / list / quote / 图片 / 嵌套段落等任意块；+ 菜单可原地转表 / 在下方插入空表；块可拖入 cell（指示线落到精确位置）；hover 子块只点亮该块自己的把手；复杂 cell 表 md 互转走 HTML fallback；老 cell 自动升级（旧版 Enter 留下的内部 \\n 拆回独立段）",
       "修：FlowDoc 拖块时蓝色落点指示线在 Cowriter 多文档场景下偶尔丢失",
       "FlowDoc 表格：cell 把手 hover 跨行选条/列宽窄带不丢；首列加影子把手",
       "FlowDoc 表格：列宽可拉超出视口，整表横滚 + 顶部 chrome 跟随横滚",
