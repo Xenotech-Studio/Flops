@@ -13534,6 +13534,74 @@ async def post_conversation_cowriter_layout(
     return {"ok": True, "cowriter_layout_seq": seq, "cowriter_layout": conv.get("cowriter_layout")}
 
 
+@app.post("/api/conversations/{conversation_id}/title")
+async def post_conversation_title(
+    conversation_id: str,
+    body: Dict[str, Any] = Body(...),
+    user_id: str = Depends(get_current_user_id),
+):
+    """用户在 chat 顶栏手动改名后写入：覆盖 title 并打上 title_user_set 标记，从此自动起名 agent 不再覆盖。
+    加密对话需带 k_conv_wire（与 chat_v2 同款 transport-encrypted K_conv），server 用它把新明文 title 重加密。
+    """
+    if not redis_client_user:
+        raise HTTPException(status_code=503, detail="Redis not available")
+    key = f"conversation:{user_id}:{conversation_id}"
+    if not redis_client_user.exists(key):
+        raise HTTPException(status_code=404, detail="Conversation not found")
+
+    raw_title = body.get("title")
+    if not isinstance(raw_title, str):
+        raise HTTPException(status_code=400, detail="title must be a string")
+    new_title = raw_title.strip()
+    if not new_title:
+        raise HTTPException(status_code=400, detail="title cannot be empty")
+    if len(new_title) > 200:
+        new_title = new_title[:200]
+
+    conv = load_merged_conversation(redis_client_user, key)
+    if not conv:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+
+    _kconv_token = None
+    if bool(conv.get("encrypted")):
+        k_conv_wire_b64 = (body.get("k_conv_wire") or "").strip() if isinstance(body.get("k_conv_wire"), str) else ""
+        if not k_conv_wire_b64:
+            raise HTTPException(
+                status_code=400,
+                detail="encrypted conversation requires k_conv_wire to set title",
+            )
+        try:
+            from data_crypto.transport import decrypt_with_transport_priv
+            from conversation_system.crypto_context import set_active_kconv
+            _kconv_bytes = decrypt_with_transport_priv(base64.b64decode(k_conv_wire_b64))
+            if len(_kconv_bytes) != 32:
+                raise ValueError(f"K_conv must be 32 bytes (got {len(_kconv_bytes)})")
+            _kconv_token = set_active_kconv(_kconv_bytes)
+        except HTTPException:
+            raise
+        except Exception as e:
+            raise HTTPException(status_code=400, detail=f"K_conv decrypt failed: {e}")
+
+    try:
+        # 新 plain title 覆盖；同时 drop 老 ciphertext 让 save 走"明文→重新加密"分支
+        # （否则 _encrypt_conv_meta_string_field 看到 plain+ct 共存会判定为 GET 回环 save，保留老 ct）
+        conv["title"] = new_title
+        conv.pop("title_ciphertext", None)
+        conv["title_user_set"] = True
+        # 故意不更新 updated_at：改名属于元数据整理动作，不算对话本体活动，
+        # 避免侧栏列表（按 updated_at 倒序）把"刚被你改名的老对话"重新拽到顶部。
+        save_merged_conversation(redis_client_user, key, conv)
+    finally:
+        if _kconv_token is not None:
+            try:
+                from conversation_system.crypto_context import clear_active_kconv
+                clear_active_kconv(_kconv_token)
+            except Exception:
+                pass
+
+    return {"ok": True, "title": new_title, "title_user_set": True}
+
+
 @app.post("/api/conversations/{conversation_id}/cancel")
 async def cancel_conversation(
     conversation_id: str,
@@ -15924,13 +15992,17 @@ async def chat_stream(
                 logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 最终消息数量: {len(final_messages)}")
                 
                 # 标题 mini-agent：根据完整对话历史决定是否更新标题，通过 function call 输出
+                # title_user_set=True 时用户已手动改名 —— 不再触发自动起名，避免 agent 覆盖
+                # 用户的明确意图（POST /api/conversations/{id}/title 写入该标记）。
                 suggested_title = None
                 messages_for_title = [
                     {"role": m["role"], "content": _extract_text_from_message_content(m.get("content") or "")}
                     for m in final_messages
                     if m.get("role") in ("user", "assistant")
                 ]
-                if messages_for_title:
+                if final_conversation.get("title_user_set"):
+                    logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 标题已被用户手动设置，跳过自动起名")
+                elif messages_for_title:
                     current_title = (final_conversation.get("title") or "").strip() or "新对话"
                     need_update, new_title, title_usage = await asyncio.to_thread(
                         _suggest_conversation_title_sync,
