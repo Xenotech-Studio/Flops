@@ -1,13 +1,14 @@
 import { useEffect, useMemo } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { SETTINGS_AGENT_MEMORY_HASH } from '../constants/settingsNavigation.js';
+// 客户端消息加密原语全来自 chat-ui;本文件不再涉及 userSystem。
 import {
   aesGcmDecrypt,
   base64ToBytes,
   deriveKAgentFromBlob,
   getCachedKAgent,
   setCachedKAgent,
-} from '../userSystem/index.js';
+} from '../flops-chat-ui';
 import './ConversationInfoModal.css';
 
 function formatAgentDisplayLabel(agentId) {

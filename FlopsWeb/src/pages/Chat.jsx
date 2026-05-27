@@ -12,18 +12,6 @@ import { useAuthContext } from '../userSystem/app/index.js';
 import {
   authStorage,
   getTransportPubkey,
-  deriveKConvFromBlob,
-  wrapKConvForWire,
-  decryptMessageLocal,
-  decryptSseChunkLocal,
-  setCachedKConv,
-  getCachedKConv,
-  deriveKAgentFromBlob,
-  wrapKAgentForWire,
-  setCachedKAgent,
-  getCachedKAgent,
-  base64ToBytes,
-  aesGcmDecrypt,
 } from '../userSystem/index.js';
 import {
   mergeDocumentBlocks,
@@ -34,6 +22,21 @@ import {
   ChatScrollRootContext,
   ConversationAttachmentsContext,
   ConversationAgentLabelContext,
+  // 客户端消息加密层 —— 从 userSystem 搬出来后由 chat-ui 维护(K_conv / K_agent / 消息字段解密 / SSE encrypted_chunk)
+  deriveKConvFromBlob,
+  wrapKConvForWire,
+  decryptMessageLocal,
+  decryptSseChunkLocal,
+  setCachedKConv,
+  getCachedKConv,
+  clearCachedKConv,
+  deriveKAgentFromBlob,
+  wrapKAgentForWire,
+  setCachedKAgent,
+  getCachedKAgent,
+  clearCachedKAgent,
+  base64ToBytes,
+  aesGcmDecrypt,
 } from '../flops-chat-ui';
 import '../flops-chat-ui/chat-ui.css';
 import {
@@ -5239,8 +5242,11 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                 <button
                   type="button"
                   onClick={() => {
-                    // 清本地凭据 + 跳登录页（authStorage.clear 会顺手清 K_user / K_conv 缓存）
+                    // 清本地凭据 + chat-ui 模块级 K_conv/K_agent cache + 跳登录页。
+                    // 加密原语从 userSystem 搬到 chat-ui 后,storage.clear() 不再级联清这俩 cache,
+                    // 切换账号时手动清一下,避免新用户读出 sentinel("用错钥匙解密失败")。
                     try { authStorage.clear(); } catch {}
+                    try { clearCachedKConv(); clearCachedKAgent(); } catch {}
                     window.location.href = '/login';
                   }}
                   style={{
