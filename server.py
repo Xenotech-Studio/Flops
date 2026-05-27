@@ -16463,8 +16463,10 @@ async def delete_conversation(conversation_id: str, user_id: str = Depends(get_c
         prev_ftpid = None
         prev_ftfid = None
 
-    # 删除对话
-    redis_client_user.delete(key)
+    # 彻底删除：根 meta + message_order + compaction_order + 全部 message:* / compaction:* 子键
+    # （含 regenerate 截断后留下的 orphan 分支；只有这里才会真删）。
+    from conversation_system.store import delete_conversation_completely
+    delete_conversation_completely(redis_client_user, key)
 
     # 从用户对话列表中移除
     conversations_key = f"conversations:{user_id}"

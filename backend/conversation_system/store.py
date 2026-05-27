@@ -18,12 +18,28 @@
 from __future__ import annotations
 
 import json
+import secrets
 from typing import Any, Dict, List, Optional, Tuple
 
 from .crypto_context import get_active_kconv
 from .message_crypto import decrypt_message_for_use, encrypt_message_for_storage
 
-INTERNAL_MSG_KEYS = frozenset({"_msg_id", "_msg_index"})
+# _msg_id：每条消息的唯一 redis key 标识，写一次定终生（一旦 _write_messages 给它分配，
+#   后续重写不再改；保证不同分支不会共享同一 redis key）。**不能在 load 出口剥掉**——
+#   否则 round-trip save 时会被当成新消息分配新 id，原 redis key 立刻 orphan。
+# _parent_msg_id：在自己所属分支里的前驱 msg_id；首条为 None。同理 round-trip 需要保留。
+# _msg_index：当前 active branch 里的位置；rewrite-on-save，跨分支复用同一数字（无害），
+#   可以在 API 出口剥掉。
+INTERNAL_MSG_KEYS = frozenset({"_msg_index"})
+
+
+def _generate_msg_id() -> str:
+    """生成一个 conv 内唯一的 msg_id。
+
+    格式 m_<16 hex>，64 bits 随机熵；在单 conv 的生命周期里碰撞概率 ~ 2^-32（即便累计
+    10 万条消息），实际可忽略。需要严格无碰撞可以改 uuid4 或 ulid。
+    """
+    return f"m_{secrets.token_hex(8)}"
 
 
 def _decode_redis(raw: Any) -> Optional[str]:
@@ -363,7 +379,14 @@ def _write_messages(
     pipe: Any = None,
     encrypted: bool = False,
 ) -> None:
-    """覆盖写入 message keys 与 message_order。
+    """覆盖 message_order，按需写入 message:* 子 key。
+
+    与早期版本不同：**不再删除 message_order 之外的 message:* 子键**——历史分支保留为
+    orphan（_parent_msg_id 仍能链回），仅在 conv 级删除（delete_conversation_completely）
+    时才会真删。这是 regenerate 截断后能"硬找回"老消息的兜底。
+
+    每条消息的 _msg_id 一次定终生（已有保留；缺则用 _generate_msg_id 生成唯一 id），
+    _parent_msg_id 默认按 active branch 的 messages[i-1] 推；已显式赋值则保留。
 
     encrypted=True 时每条 message 落盘前用 active K_conv 加密待加密字段；
     K_conv 不在也照样能落 —— 那些已经是 ciphertext 形态 / "明文+密文同在(GET 回环)"
@@ -373,30 +396,24 @@ def _write_messages(
     exe = pipe or r
     order_k = message_order_key(user_id, conversation_id)
     kconv = get_active_kconv() if encrypted else None
-    if pipe is None:
-        old_ids = r.lrange(order_k, 0, -1) or []
-        for mid_raw in old_ids:
-            mid = _decode_redis(mid_raw) or ""
-            if mid:
-                r.delete(message_data_key(user_id, conversation_id, mid))
-        r.delete(order_k)
-    else:
-        old_ids = r.lrange(order_k, 0, -1) or []
-        for mid_raw in old_ids:
-            mid = _decode_redis(mid_raw) or ""
-            if mid:
-                pipe.delete(message_data_key(user_id, conversation_id, mid))
-        pipe.delete(order_k)
+    # 只清空 message_order；老 message:* 子键留着，作为 orphan
+    exe.delete(order_k)
 
+    prev_id: Optional[str] = None
     for idx, msg in enumerate(messages):
         if not isinstance(msg, dict):
             continue
         msg_id = msg.get("_msg_id")
         if not isinstance(msg_id, str) or not msg_id:
-            msg_id = f"m{idx:09d}"
+            msg_id = _generate_msg_id()
+        # parent：已显式提供则尊重；否则按 active branch 上一条算
+        parent_id = msg.get("_parent_msg_id")
+        if parent_id is None and idx > 0:
+            parent_id = prev_id
         stored = dict(msg)
         stored["_msg_id"] = msg_id
         stored["_msg_index"] = idx
+        stored["_parent_msg_id"] = parent_id  # 首条为 None
         if encrypted:
             # kconv 可能为 None：encrypt_message_for_storage 会智能跳过 "已加密 / 双在"
             # 的字段；仅当某字段是 "明文待加密" 才需要 kconv，否则才会抛 RuntimeError
@@ -404,6 +421,62 @@ def _write_messages(
         mk = message_data_key(user_id, conversation_id, msg_id)
         exe.set(mk, json.dumps(stored, ensure_ascii=False))
         exe.rpush(order_k, msg_id)
+        prev_id = msg_id
+
+
+def delete_conversation_completely(r: Any, conv_key: str) -> int:
+    """彻底删除一个 conv：根 meta + 顺序 list + 全部 message:* / compaction:* 子键
+    （含 orphan 分支）。返回删除的 redis key 数。
+
+    用于会话级删除路径。日常 regenerate / save 不应调这个——那条路径只重写 message_order，
+    orphan 子键保留，从而提供"硬找回老消息"的兜底。
+    """
+    parsed = parse_conversation_key(conv_key)
+    if not parsed:
+        return 0
+    user_id, conversation_id = parsed
+    deleted = 0
+    msg_prefix = f"message:{user_id}:{conversation_id}:"
+    comp_prefix = f"compaction:{user_id}:{conversation_id}:"
+    for k in r.scan_iter(match=f"{msg_prefix}*"):
+        try:
+            if r.delete(k):
+                deleted += 1
+        except Exception:
+            pass
+    for k in r.scan_iter(match=f"{comp_prefix}*"):
+        try:
+            if r.delete(k):
+                deleted += 1
+        except Exception:
+            pass
+    for k in (
+        message_order_key(user_id, conversation_id),
+        compaction_order_key(user_id, conversation_id),
+        conv_key,
+    ):
+        try:
+            if r.delete(k):
+                deleted += 1
+        except Exception:
+            pass
+    return deleted
+
+
+def list_all_message_ids_including_orphans(
+    r: Any, user_id: str, conversation_id: str
+) -> List[str]:
+    """扫描某 conv 下所有 message:* 子键（含已不在 message_order 里的 orphan）的 msg_id 列表。
+
+    供 admin / debug / 找回老消息的脚本使用；O(n) scan，请勿在热路径调。
+    """
+    prefix = f"message:{user_id}:{conversation_id}:"
+    out: List[str] = []
+    for k in r.scan_iter(match=f"{prefix}*"):
+        ks = k.decode("utf-8") if isinstance(k, bytes) else str(k)
+        if ks.startswith(prefix):
+            out.append(ks[len(prefix):])
+    return out
 
 
 def _write_compactions(
