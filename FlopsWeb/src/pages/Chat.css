@@ -1772,16 +1772,22 @@ html[data-theme="dark"] .cowriter-doc-pane-close:hover {
   overflow: hidden;
   text-overflow: ellipsis;
   border-radius: var(--radius-sm);
-  cursor: text;
   outline: none;
+}
+
+/* hover / focus / 文本光标只针对真正可编辑的实例（EditableTitle 渲染的 h1
+   带 contenteditable="true"）；--loading / --placeholder 的纯 div 不会命中，
+   保持静态外观、不响应鼠标。 */
+.chat-header-title-display[contenteditable="true"] {
+  cursor: text;
   transition: background-color 0.12s ease;
 }
 
-.chat-header-title-display:hover {
+.chat-header-title-display[contenteditable="true"]:hover {
   background-color: rgba(0, 0, 0, 0.04);
 }
 
-.chat-header-title-display:focus {
+.chat-header-title-display[contenteditable="true"]:focus {
   background-color: rgba(0, 0, 0, 0.06);
   /* focus 时取消 ellipsis 让用户能看到完整内容；overflow 仍 hidden，浏览器会随光标自动横滚 */
   text-overflow: clip;
