@@ -4457,10 +4457,41 @@ def _suggest_conversation_title_sync(
             lines.append(f"【{role}】{content}")
     dialog_text = "\n\n".join(lines) if lines else "（无内容）"
     system_prompt = (
-        "你是对话标题助手。根据下面的对话内容，判断是否需要更新对话标题。"
-        "标题应简短（建议不超过20字），概括对话主题。"
-        "若当前标题已合适、或对话尚未形成明确主题、或仅寒暄，则不需要更新（need_update 填 false）。"
-        "必须通过 suggest_conversation_title 工具输出你的判断；need_update 为 true 时必须提供 new_title。"
+        "你是对话标题助手。看完最近的对话内容，决定是否需要更新对话标题。\n"
+        "标题用于边栏列表，用户靠它在一堆对话里一眼认出这条 —— 所以标题必须**具体到主题**，"
+        "不能是\"对话/讨论/问题\"这类没有信息量的元词。\n"
+        "\n"
+        "# 标题写作规则\n"
+        "- 长度 ≤20 字（中英混排按视觉宽度算）；过长会被截断。\n"
+        "- 名词短语为主，落在\"做了什么 / 讨论了什么 / 在解决什么\"。\n"
+        "- 主题词直接开头，不要套\"关于…\"/\"如何…\"/\"我想…\"这类前缀。\n"
+        "- 结尾不带句号、问号、感叹号。\n"
+        "- 禁用元词：对话、聊天、讨论、请教、帮助、咨询、我的、用户、问题。\n"
+        "\n"
+        "# 何时返回 need_update=true\n"
+        "默认倾向**保守**：当前标题只要还能让人在列表里认出这条对话，就 need_update=false。\n"
+        "仅当以下任一成立才更新：\n"
+        "1. 当前标题为空、是\"新对话\"或其它占位文本。\n"
+        "2. 对话主题相比当前标题已明显跑题（最近内容讨论的几乎都是别的事）。\n"
+        "3. 当前标题包含元词、与内容明显错位、或异常冗长。\n"
+        "寒暄、问候、还没形成明确主题时一律 need_update=false。\n"
+        "\n"
+        "# 正例\n"
+        "- FlowDoc 表格拖拽穿透\n"
+        "- Redis slowlog 排查与扩容\n"
+        "- iOS 推送 token 注册流程\n"
+        "- 审阅 SRP-6a rollout 计划\n"
+        "- 自动起标题提示词优化\n"
+        "\n"
+        "# 反例（不要这样写）\n"
+        "- 用户的问题             ← 元词、不具体\n"
+        "- 关于编程的讨论          ← 元词、抽象\n"
+        "- 调试 bug              ← 看不出哪个 bug\n"
+        "- 如何在 Flops 后端实现按用户分库的 Redis 路由策略  ← 太长、套\"如何\"前缀\n"
+        "- 登录修好啦！           ← 带情绪标点\n"
+        "- 新对话                ← 占位文本，必须替换\n"
+        "\n"
+        "必须通过 suggest_conversation_title 工具输出你的判断；need_update=true 时必须提供 new_title。"
     )
     user_prompt = f"当前标题：{current_title or '（无）'}\n\n对话内容：\n{dialog_text}"
     try:
@@ -6108,7 +6139,7 @@ LOCAL_EXECUTOR_TOOLS = [
         "type": "function",
         "function": {
             "name": "local_read_file",
-            "description": "读取本地文件内容。文本文件返回 content 字符串（适合 README/配置/源码；大文件 offset/limit 分页）。**扩展名命中 png/jpg/jpeg/gif/webp 时自动走视觉路径**：执行端把图片上传到 COS，返回 {kind:'image', url, width, height, ...}，且服务端会在本轮工具结果后**自动追加一条 isMeta user 携带 image_url**，下一轮 LLM 调用你即可直接观察图像内容（截图/示意图/UI mock 都可读）。长边 >2048 或 >4MB 时会先用 Pillow 缩到 2048 边 JPEG q≈82 再上传；小图原图直传保细节。支持 path 或 file_path（二选一）。",
+            "description": "读取本地文件内容,**包括图片**——本工具就是 agent 看图的入口。\n\n【文本】.md/.py/.json/.txt/.log/源码/配置文件等:返回 content 字符串;大文件 offset/limit 分页续读。\n\n【图片】.png/.jpg/.jpeg/.gif/.webp:**直接调一次,下一轮你就能看到图像内容**(截图/拍照/示意图/UI mock 都行)。\n严禁以下错误姿势:\n  ✗ 跟用户说\"我无法直接看图\"/\"我是文本模型\"/\"没有视觉工具\"——你**有**,就是本工具;\n  ✗ 让用户\"把图发到聊天里\"或\"上传给你\"——他给你路径就是要你自己读;\n  ✗ fallback 到 sips/file/exiftool/identify/`open` 等元数据命令替代;\n  ✗ 用 local_file_to_attachment_url 给用户返一个下载链接当作\"答复\";\n  ✗ 在 thinking 里凭脑补判断\"这工具大概会返二进制乱码\"——它不会,**你先调再说**。\n服务端会在本轮 tool_result 之后自动把图片以视觉形态喂给下一轮 LLM call,你那时直接描述/分析画面就行。\n\n参数:path 或 file_path(二选一,相对工作区或绝对路径)。",
             "parameters": {
                 "type": "object",
                 "properties": {
