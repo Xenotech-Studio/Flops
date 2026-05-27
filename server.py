@@ -3398,9 +3398,46 @@ def _build_internal_request(method: str, path: str) -> Request:
 async def _chatv2_self_call_resume(meta: ChatV2RunMeta) -> None:
     """对自身 chat_v2 endpoint 直接发起 in-process 调用，触发 internal_resume 分支。
     返回的 StreamingResponse 不消费——_v2_worker 已在 endpoint 内通过 asyncio.create_task spawn。
+
+    加密对话恢复：在 await chat_stream 之前先从 kernel keystash 取回上一进程暂存的
+    K_conv / K_agent，set 进当前 task 的 contextvar；chat_stream 的加密分支会识别
+    出 contextvar 已有 K_conv 走 internal_resume bypass，无需 k_conv_wire。
+    非加密对话：take 返回 None，contextvar 不动，chat_stream 走正常非加密路径。
     """
     rid = meta.run_id
     log = logging.getLogger(__name__)
+
+    # 从 keystash 取回 K_conv / K_agent（仅加密对话有；非加密 take 返回 None）。
+    # 取走即 unlink；下游 chat_v2 endpoint 在 _ChatV2Run 创建处会重新 put（resumed
+    # run 自身也可能再被 reload）。
+    _kconv_recovered: Optional[bytes] = None
+    _kagent_recovered: Optional[bytes] = None
+    try:
+        from data_crypto import keystash as _keystash
+        _kconv_recovered = _keystash.take(f"kconv:{rid}")
+        _kagent_recovered = _keystash.take(f"kagent:{rid}")
+    except Exception:
+        log.exception("chatv2 self-call: keystash take failed run_id=%s", rid)
+
+    _kconv_token = None
+    _kagent_token = None
+    if _kconv_recovered is not None:
+        try:
+            from conversation_system.crypto_context import set_active_kconv
+            _kconv_token = set_active_kconv(_kconv_recovered)
+            log.info(
+                "chatv2 self-call: K_conv recovered from keystash run_id=%s (%dB)",
+                rid, len(_kconv_recovered),
+            )
+        except Exception:
+            log.exception("chatv2 self-call: set_active_kconv failed run_id=%s", rid)
+    if _kagent_recovered is not None:
+        try:
+            from conversation_system.crypto_context import set_active_kagent
+            _kagent_token = set_active_kagent(_kagent_recovered)
+        except Exception:
+            log.exception("chatv2 self-call: set_active_kagent failed run_id=%s", rid)
+
     fake_req = _build_internal_request(
         "POST", f"/api/conversations/{meta.conversation_id}/chat_v2"
     )
@@ -5202,6 +5239,7 @@ def _continue_agent_strip_trailing_user_interrupt(
     if u2 is not None:
         return u2[0], u2[1], u2[2]
     return out, changed, None
+
 
 
 def _apply_regenerate_user_message_replace(
@@ -13762,6 +13800,10 @@ async def chat_stream(
     # 能无脑 reference 而不撞 NameError（异常可能发生在 K_conv 初始化之前的任何点）
     _kconv_token = None
     _kagent_token = None  # 同理，K_agent contextvar 透传给 agent storage / memory steward
+    # 实际密钥字节：用于跨 hot-reload 的 keystash 暂存（见 _ChatV2Run 创建处）。
+    # 加密对话才会赋值；非加密保持 None。
+    _kconv_bytes: Optional[bytes] = None
+    _kagent_bytes: Optional[bytes] = None
     try:
         base_dir = Path(__file__).resolve().parent / "logs" / "llm_logs"
         user_dir = base_dir / _sanitize_log_path(user_id)
@@ -13827,23 +13869,31 @@ async def chat_stream(
         except Exception:
             pass
         if _conv_encrypted_flag:
-            k_conv_wire_b64 = (request.get("k_conv_wire") or "").strip() if isinstance(request.get("k_conv_wire"), str) else ""
-            if not k_conv_wire_b64:
-                raise HTTPException(
-                    status_code=400,
-                    detail="encrypted conversation requires k_conv_wire in chat_v2 body",
-                )
-            try:
-                from data_crypto.transport import decrypt_with_transport_priv
-                from conversation_system.crypto_context import set_active_kconv
-                _kconv_bytes = decrypt_with_transport_priv(base64.b64decode(k_conv_wire_b64))
-                if len(_kconv_bytes) != 32:
-                    raise ValueError(f"K_conv must be 32 bytes (got {len(_kconv_bytes)})")
-                _kconv_token = set_active_kconv(_kconv_bytes)
-            except HTTPException:
-                raise
-            except Exception as e:
-                raise HTTPException(status_code=400, detail=f"K_conv decrypt failed: {e}")
+            # internal_resume 路径（recovery sweep self-call）没带 k_conv_wire ——
+            # 上一进程已把 K_conv 暂存到 kernel keystash，recovery sweep 已 take 出来
+            # 并 set 进 contextvar。这里识别出"已有 K_conv"就走 bypass，不再要求 wire。
+            from conversation_system.crypto_context import get_active_kconv, set_active_kconv
+            _existing_kconv = get_active_kconv() if internal_resume else None
+            if _existing_kconv is not None:
+                _kconv_bytes = _existing_kconv
+                _kconv_token = set_active_kconv(_existing_kconv)  # 同值 re-set 拿一个 token 便于 finally 还原
+            else:
+                k_conv_wire_b64 = (request.get("k_conv_wire") or "").strip() if isinstance(request.get("k_conv_wire"), str) else ""
+                if not k_conv_wire_b64:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="encrypted conversation requires k_conv_wire in chat_v2 body",
+                    )
+                try:
+                    from data_crypto.transport import decrypt_with_transport_priv
+                    _kconv_bytes = decrypt_with_transport_priv(base64.b64decode(k_conv_wire_b64))
+                    if len(_kconv_bytes) != 32:
+                        raise ValueError(f"K_conv must be 32 bytes (got {len(_kconv_bytes)})")
+                    _kconv_token = set_active_kconv(_kconv_bytes)
+                except HTTPException:
+                    raise
+                except Exception as e:
+                    raise HTTPException(status_code=400, detail=f"K_conv decrypt failed: {e}")
 
         # 加密 agent 同理：bound agent encrypted=True 时 body 必须带 k_agent_wire。
         # 跟 K_conv 独立的一把（K_agent 是 per-agent 长期密钥；多个 conv 共享同一 K_agent）。
@@ -13854,18 +13904,24 @@ async def chat_stream(
                 if _agent_raw:
                     _agent_meta_check = json.loads(_agent_raw)
                     if bool(_agent_meta_check.get("encrypted")):
-                        k_agent_wire_b64 = (request.get("k_agent_wire") or "").strip() if isinstance(request.get("k_agent_wire"), str) else ""
-                        if not k_agent_wire_b64:
-                            raise HTTPException(
-                                status_code=400,
-                                detail="encrypted bound agent requires k_agent_wire in chat_v2 body",
-                            )
-                        from data_crypto.transport import decrypt_with_transport_priv
-                        from conversation_system.crypto_context import set_active_kagent
-                        _kagent_bytes = decrypt_with_transport_priv(base64.b64decode(k_agent_wire_b64))
-                        if len(_kagent_bytes) != 32:
-                            raise ValueError(f"K_agent must be 32 bytes (got {len(_kagent_bytes)})")
-                        _kagent_token = set_active_kagent(_kagent_bytes)
+                        # internal_resume 同 K_conv：从 contextvar 拿恢复的 K_agent。
+                        from conversation_system.crypto_context import get_active_kagent, set_active_kagent
+                        _existing_kagent = get_active_kagent() if internal_resume else None
+                        if _existing_kagent is not None:
+                            _kagent_bytes = _existing_kagent
+                            _kagent_token = set_active_kagent(_existing_kagent)
+                        else:
+                            k_agent_wire_b64 = (request.get("k_agent_wire") or "").strip() if isinstance(request.get("k_agent_wire"), str) else ""
+                            if not k_agent_wire_b64:
+                                raise HTTPException(
+                                    status_code=400,
+                                    detail="encrypted bound agent requires k_agent_wire in chat_v2 body",
+                                )
+                            from data_crypto.transport import decrypt_with_transport_priv
+                            _kagent_bytes = decrypt_with_transport_priv(base64.b64decode(k_agent_wire_b64))
+                            if len(_kagent_bytes) != 32:
+                                raise ValueError(f"K_agent must be 32 bytes (got {len(_kagent_bytes)})")
+                            _kagent_token = set_active_kagent(_kagent_bytes)
             except HTTPException:
                 raise
             except Exception as e:
@@ -16333,6 +16389,24 @@ async def chat_stream(
                 _chat_v2_latest_run[(user_id, conversation_id)] = run_id
                 await _chat_v2_cleanup_locked(user_id, conversation_id)
 
+            # 把 K_conv / K_agent 暂存到 kernel keystash（per-UID 用户 keyring）。
+            # SIGTERM 时本进程的 contextvar 跟着请求 task 死掉，但 keystash 里的密钥
+            # 跨 reload 存活 → 新进程 startup recovery sweep 通过 keystash.take 拿回，
+            # 在 self-call 里 set 进 contextvar 后续跑。
+            # 详见 docs/ENCRYPTION.md §"Hot-reload keystash" 与 backend/data_crypto/keystash.py。
+            if _kconv_bytes is not None or _kagent_bytes is not None:
+                try:
+                    from data_crypto import keystash as _keystash
+                    if _kconv_bytes is not None:
+                        _keystash.put(f"kconv:{run_id}", _kconv_bytes)
+                    if _kagent_bytes is not None:
+                        _keystash.put(f"kagent:{run_id}", _kagent_bytes)
+                except Exception:
+                    logger.exception(
+                        "[%s] chatv2 keystash put failed run_id=%s (hot-reload resume will fail for this run)",
+                        request_id, run_id,
+                    )
+
             if not internal_resume:
                 # 普通新 run / regenerate / continue_agent：写 conversation 上的 active_chat_v2_run_id 与时间戳。
                 # internal_resume 时这两个字段已由前一进程写过，重复写不会出错但会改 started_at；为语义清晰跳过。
@@ -16373,6 +16447,20 @@ async def chat_stream(
                 finally:
                     await run.finish()
                     await _chat_v2_clear_redis_active_run(user_id, conversation_id, run_id)
+                    # 正常完成 / LLM 异常：清掉 keystash 暂存的 K_conv / K_agent。
+                    # 关键：SIGTERM reload 路径下 task 被 cancel，上面的 `await run.finish()`
+                    # 重抛 CancelledError → 这里以下代码 *不会执行* → keystash 条目保留给
+                    # 新进程的 startup recovery sweep 取走。这是设计——不要在 finally 里
+                    # 用 try/except BaseException 强行兜底，否则 reload 时会误删 key。
+                    if _kconv_bytes is not None or _kagent_bytes is not None:
+                        try:
+                            from data_crypto import keystash as _keystash
+                            if _kconv_bytes is not None:
+                                _keystash.evict(f"kconv:{run_id}")
+                            if _kagent_bytes is not None:
+                                _keystash.evict(f"kagent:{run_id}")
+                        except Exception:
+                            pass
 
             run.worker_task = asyncio.create_task(_v2_worker())
             # 加密对话：SSE 出口包一层 —— 每个 chunk 整体加密成 encrypted_chunk；

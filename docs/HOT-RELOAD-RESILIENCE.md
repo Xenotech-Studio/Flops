@@ -337,6 +337,14 @@ FlopsMobile / FlopsDesktop / 微信终端：
 
 照搬 FlopsWeb 的 consumeReader / fetch 模式 + UI banner 即可，每端约 2-3 小时。
 
+### 加密对话 K_conv 续命（已实现：kernel keystash）
+
+历史问题：加密 conv 的 K_conv 只在请求 contextvar 里，SIGTERM 一断就丢——recovery sweep 自调 chat_stream 时没 k_conv_wire，命中 HTTP 400 → 100% `resume_failed`。
+
+解法：chat_v2 进来时把 K_conv 同步暂存到 Linux kernel user keyring (@u)，新进程 recovery sweep 在 self-call 之前 `keystash.take(kconv:{run_id})` 取回并 set 进 contextvar，chat_stream 的加密分支识别"已有 K_conv"走 bypass，正常续跑。
+
+绝不落磁盘，threat model 跟运行进程 contextvar 同一档（同 UID 可读）。完整设计 + threat model 表 + 代码索引见 [docs/ENCRYPTION.md §7.1 Hot-reload keystash](./ENCRYPTION.md)。模块：[backend/data_crypto/keystash.py](../backend/data_crypto/keystash.py)。
+
 ---
 
 ## Phase 5：本地长工具不被打断（Executor outbox + step-resumable）
