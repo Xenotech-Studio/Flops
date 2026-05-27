@@ -18,6 +18,7 @@ import {
   UsageHoverTooltip,
   USAGE_HINT_INLINE_ELLIPSIS_CLASS,
   resolveContextCompressDividerPlacement,
+  RegenerateConfirmModal,
   FlowDocItemMetaProvider,
   ChatScrollRootContext,
   ConversationAttachmentsContext,
@@ -4682,74 +4683,22 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         initialIndex={0}
         agentLabel={composerAgentLabel}
       />
-      {regenConfirmRequest ? (
-        <div
-          className="regen-confirm-backdrop"
-          role="presentation"
-          onMouseDown={(e) => { if (e.target === e.currentTarget) setRegenConfirmRequest(null); }}
-        >
-          <div
-            className="regen-confirm-card"
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="regen-confirm-title"
-          >
-            <h3 id="regen-confirm-title" className="regen-confirm-title">
-              重新回复的不是最新一条消息
-            </h3>
-            <p className="regen-confirm-lead">
-              继续会丢掉中间的{' '}
-              <strong>
-                {regenConfirmRequest.detail.messages_to_drop != null
-                  ? regenConfirmRequest.detail.messages_to_drop
-                  : '?'}
-              </strong>{' '}
-              条消息。
-            </p>
-            <div className="regen-confirm-rows">
-              <div className="regen-confirm-row">
-                <span className="regen-confirm-row-label">要重新回复的</span>
-                <span className="regen-confirm-row-text">
-                  {regenConfirmRequest.detail.target_preview || '(无预览)'}
-                </span>
-              </div>
-              <div className="regen-confirm-row">
-                <span className="regen-confirm-row-label">当前最新 user</span>
-                <span className="regen-confirm-row-text">
-                  {regenConfirmRequest.detail.latest_preview || '(无预览)'}
-                </span>
-              </div>
-            </div>
-            <p className="regen-confirm-hint">
-              被丢的消息仍以 orphan 形式留在服务器（不会真删），但 UI 不再展示，恢复需走单独的运维流程。
-            </p>
-            <div className="regen-confirm-actions">
-              <button
-                type="button"
-                className="regen-confirm-btn regen-confirm-btn--cancel"
-                onClick={() => setRegenConfirmRequest(null)}
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                className="regen-confirm-btn regen-confirm-btn--proceed"
-                onClick={() => {
-                  const payload = regenConfirmRequest;
-                  setRegenConfirmRequest(null);
-                  void handleRegenerateRef.current?.(
-                    payload.afterUserIndex,
-                    payload.editedPayload,
-                    { confirmNonLatestRegenerate: true },
-                  );
-                }}
-              >
-                确认丢弃并重新回复
-              </button>
-            </div>
-          </div>
-        </div>
-      ) : null}
+      <RegenerateConfirmModal
+        open={Boolean(regenConfirmRequest)}
+        detail={regenConfirmRequest?.detail}
+        onCancel={() => setRegenConfirmRequest(null)}
+        onConfirm={() => {
+          const payload = regenConfirmRequest;
+          setRegenConfirmRequest(null);
+          if (payload) {
+            void handleRegenerateRef.current?.(
+              payload.afterUserIndex,
+              payload.editedPayload,
+              { confirmNonLatestRegenerate: true },
+            );
+          }
+        }}
+      />
       <div className="chat-main">
         {routeFlowtaskProjectId ? (
           <FlowtaskProjectDetailPage
