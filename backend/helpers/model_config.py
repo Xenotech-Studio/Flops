@@ -88,6 +88,7 @@ AVAILABLE_LITELLM_MODEL_MAP = {
     # --- Qwen 直连 DashScope（需配置 DASHSCOPE_API_KEY）；模型 id 见上方「阿里云百炼模型名称」链接 ---
     "Qwen Plus 直连": "dashscope/qwen-plus",
     "Qwen 3.6 Plus 直连": "dashscope/qwen3.6-plus",
+    "Qwen 3.7 Max 直连": "dashscope/qwen3.7-max",
     "Qwen Turbo 直连": "dashscope/qwen-turbo",
     "Qwen Max 直连": "dashscope/qwen-max",
     "Qwen3.5 27B 直连": "dashscope/qwen3.5-27b",
@@ -225,6 +226,9 @@ MODEL_PRICE_REFERENCE = {
     "dashscope/qwen3.6-plus": {"input": 0.20, "output": 0.60},
     "dashscope/qwen-turbo": {"input": 0.08, "output": 0.20},
     "dashscope/qwen-max": {"input": 0.80, "output": 2.40},
+    # qwen3.7-max：2026-05-21 上线，旗舰（万亿参数 MoE / 1M 输入 + 64K 输出 / thinking 默认开 / function calling）。
+    # 标牌价 $2.50/$7.50 per 1M（国际口径），国内挂牌后付费现行 5 折促销约 6/18 元/M ≈ $0.85/$2.55；以账单为准。
+    "dashscope/qwen3.7-max": {"input": 2.50, "output": 7.50},
     # qwen3.5-27b：官方为阶梯计价且分地域；下列 $/M 非账单依据，仅为 Flops 用量估算占位。
     # 未从控制台逐档抄表；曾按网传约 0.8/4.8 元每百万 Token、≈7 人民币/美元粗算。国际线路常见口径约 0.30/2.40 $/M，请以模型列表为准自行改数：
     # https://help.aliyun.com/zh/model-studio/getting-started/models
