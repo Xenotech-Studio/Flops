@@ -14,6 +14,7 @@ from typing import Any, List, Mapping, MutableMapping, Union
 # 与阿里云文档「显式缓存 → 支持的模型」对齐（dashscope/ 后的 API 模型名前缀）
 # https://help.aliyun.com/zh/model-studio/context-cache
 _SUPPORTED_MODEL_ROOTS: tuple[str, ...] = (
+    "qwen3.7-max",
     "qwen3-max",
     "qwen3.6-plus",
     "qwen3.5-plus",
