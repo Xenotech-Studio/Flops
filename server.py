@@ -14036,6 +14036,67 @@ async def chat_stream(
                     after_user_index = int(after_user_index)
                 except (TypeError, ValueError):
                     after_user_index = None
+            # 防误删兜底：当 target 不是当前最新一条非 meta user 时，要求 client 显式确认。
+            # 触发原因通常是前端 messages state stale / isMeta 计数口径与后端不一致；
+            # 一旦放行就会把中间所有消息真删掉，所以宁可让 client 弹个确认再 retry。
+            # client retry 时带 confirm_non_latest_regenerate=true（或 force_truncate=true）就绕过这道闸。
+            confirm_non_latest = bool(
+                request.get("confirm_non_latest_regenerate")
+                or request.get("force_truncate")
+            )
+            if (
+                after_user_index is not None
+                and after_user_index >= 0
+                and not confirm_non_latest
+            ):
+                non_meta_user_count = 0
+                latest_user_msg_idx_in_array = None
+                for i, m in enumerate(messages):
+                    if m.get("role") == "user" and not m.get("isMeta"):
+                        non_meta_user_count += 1
+                        latest_user_msg_idx_in_array = i
+                latest_user_index_0based = non_meta_user_count - 1
+                if after_user_index < latest_user_index_0based:
+                    # 找到 target user 消息位置 + 算落差
+                    idx_target = None
+                    target_text = None
+                    running = 0
+                    for i, m in enumerate(messages):
+                        if m.get("role") == "user" and not m.get("isMeta"):
+                            if running == after_user_index:
+                                idx_target = i
+                                target_text = _extract_text_from_message_content(m.get("content") or "")
+                                break
+                            running += 1
+                    latest_text = None
+                    if latest_user_msg_idx_in_array is not None:
+                        latest_text = _extract_text_from_message_content(
+                            messages[latest_user_msg_idx_in_array].get("content") or ""
+                        )
+                    msgs_to_drop = (
+                        len(messages) - (idx_target + 1) if idx_target is not None else None
+                    )
+                    logger.warning(
+                        f"[{request_id}] {get_time_offset(request_start_time)} regenerate 非最新 user 命中安全闸: "
+                        f"after_user_index={after_user_index} latest={latest_user_index_0based} "
+                        f"would_drop={msgs_to_drop} target_preview={(target_text or '')[:60]!r}"
+                    )
+                    raise HTTPException(
+                        status_code=409,
+                        detail={
+                            "error": "non_latest_regenerate_requires_confirm",
+                            "message": (
+                                "Regenerate target 不是当前最新非 meta user 消息；"
+                                "继续会丢掉中间所有消息。客户端确认后请带 confirm_non_latest_regenerate=true 重试。"
+                            ),
+                            "after_user_index": after_user_index,
+                            "latest_user_index": latest_user_index_0based,
+                            "target_preview": (target_text or "")[:120],
+                            "latest_preview": (latest_text or "")[:120],
+                            "messages_to_drop": msgs_to_drop,
+                            "total_messages": len(messages),
+                        },
+                    )
             keep_through_idx = None
             if after_user_index is not None and after_user_index >= 0:
                 # 找到第 (after_user_index+1) 条 user 消息在 messages 中的下标
