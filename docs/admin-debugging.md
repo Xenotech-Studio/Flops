@@ -32,7 +32,7 @@
 > - agent 字段：[`backend/agentf_system/crypto.py`](../backend/agentf_system/crypto.py)
 > - title：[`backend/conversation_system/store.py`](../backend/conversation_system/store.py) `_encrypt_conv_meta_string_field`
 > - 印象段：[`backend/agentf_system/storage.py`](../backend/agentf_system/storage.py) `_encrypt_impression_segments_inplace`
-> - K_user / K_conv / K_agent 的派生与包装：[`docs/user-data-encryption-plan.md`](user-data-encryption-plan.md)
+> - K_user / K_conv / K_agent 的派生与包装：[`docs/ENCRYPTION.md`](ENCRYPTION.md)
 
 ---
 
@@ -124,7 +124,7 @@ redis-cli -n 7 SMEMBERS "user_agents:{uid}"
 
 ## 跟其他文档的关系
 
-- [`docs/user-data-encryption-plan.md`](user-data-encryption-plan.md) — 加密体系实施计划，schema / key 派生权威源
+- [`docs/ENCRYPTION.md`](ENCRYPTION.md) — 加密体系整体说明，schema / key 派生权威源
 - [`docs/tier3-recovery-sop.md`](tier3-recovery-sop.md) — 用户忘密码 / 没有 trusted device 时的 boss 私钥应急恢复（**与本 doc 正交**：那个是把 K_user 解出来给用户用，不是把数据解出来给开发者看）
 - [`docs/MEMORY_SYSTEM_TECH.md`](MEMORY_SYSTEM_TECH.md) — agent 记忆模型（哪些字段、什么时候写）
 - [`backend/min_supported_versions.json`](../backend/min_supported_versions.json) — 客户端最低版本网关；charset 越来越窄、bug 越来越多发的源

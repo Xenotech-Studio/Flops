@@ -2,7 +2,7 @@
 
 **Status：内部流程文档。仅在 Tier 1（可信设备协助）+ Tier 2（opt-in 邮件 recovery key）都不可用时启用。**
 
-参见 [`user-data-encryption-plan.md` §6](user-data-encryption-plan.md)。
+参见 [`ENCRYPTION.md` §6](ENCRYPTION.md)。
 
 ---
 
