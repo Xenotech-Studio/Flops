@@ -958,6 +958,54 @@
   width: 28px;
 }
 
+.conversation-item-action-slot--continue {
+  right: 56px;
+  width: 28px;
+}
+
+.conversation-item-action-slot .continue-button {
+  position: static;
+  right: auto;
+  top: auto;
+  min-width: 0;
+  width: 100%;
+  height: 100%;
+  padding: 0 3px;
+  background: transparent;
+  border: none;
+  color: var(--color-text-muted);
+  cursor: pointer;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.15s, color 0.15s, background 0.15s;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 4px;
+}
+
+.conversation-item:hover .continue-button {
+  opacity: 1;
+  pointer-events: auto;
+  background: color-mix(in srgb, var(--sidebar-list-hover) 80%, var(--color-bg));
+}
+
+.conversation-item.active:hover .continue-button {
+  background: color-mix(in srgb, var(--sidebar-list-active) 80%, var(--color-bg));
+}
+
+.continue-button:hover {
+  color: var(--color-text-body);
+}
+
+.conversation-item:hover .continue-button:hover {
+  background: color-mix(in srgb, var(--sidebar-list-hover) 88%, black) !important;
+}
+
+.conversation-item.active:hover .continue-button:hover {
+  background: color-mix(in srgb, var(--sidebar-list-active) 88%, black) !important;
+}
+
 .conversation-item:hover .conversation-item-action-slot {
   pointer-events: auto;
 }

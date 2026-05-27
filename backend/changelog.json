@@ -1,8 +1,9 @@
 [
   {
     "version": "0.1.5",
-    "date": "2026-05-27",
+    "date": "2026-05-28",
     "changes": [
+      "对话续聊：POST /api/conversations/:cid/continue 整段 fork 出新对话，独立 K_conv（child meta 存 wrapped_parent_kconv 兜底），tool_call 孤儿 / 空消息 / error 标记 trim；Title agent 在 forked 后 user 续 <3 条时跳过",
       "加密对话 hot-reload 续命：K_conv 经内核 keystash 跨进程取回，无需 client",
       "regenerate 加固：非最新 user 触发 409 二次确认 + 消息存储改 parent-pointer 树（不再硬删，留 orphan，conv 级删除才真清；老对话首次保存静默补 _parent_msg_id；_write_messages 把 _msg_id 回写到 in-memory dict，避免一次响应内多次 save 给同一条消息反复发新 id 留 orphan）",
       "对话标题：新增 POST /title API + title_user_set 标记，用户手动改名后自动起名 agent 不再覆盖",

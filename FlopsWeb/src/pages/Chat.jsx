@@ -2343,6 +2343,119 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     [conversationId, conversation, getAuthHeaders],
   );
 
+  /**
+   * 从一个已存在的对话整段 fork 出一个新对话 (续聊)。
+   *
+   * 加密对话: 客户端现场生成 K_child, 用 transport.pub 包好 K_parent + K_child
+   * 上送; server 解出来在内存里把消息密文从 K_parent 重加密到 K_child 后落库
+   * (lifecycle 同 chat_v2)。明文对话: 不带 wire 参数, 只发新 plain title。
+   *
+   * convOverride 用于"从列表行而非当前 conv"触发: 调用方传一个最小 conv 对象
+   * { id, title, encrypted, k_conv_blob } 即可; 当前 conv 触发时传 undefined。
+   *
+   * 成功后: 缓存 K_child / navigate 到新 cid。
+   */
+  const handleContinueConversation = useCallback(
+    async (convOverride) => {
+      const src = convOverride || conversation;
+      const srcId = src?.id || (convOverride ? null : conversationId);
+      if (!srcId) {
+        alert('对话未就绪，无法续聊');
+        return null;
+      }
+      const srcTitle = (src?.title || '').trim() || '新对话';
+      const newTitle = `${srcTitle}（续）`;
+      const srcEncrypted = Boolean(src?.encrypted);
+
+      const body = {};
+      let _kChildBytesForCache = null;
+      if (srcEncrypted) {
+        // 加密路径: 需要 K_parent (本机缓存或从 k_conv_blob 派生) + 现场生成 K_child
+        let kParent = getCachedKConv(srcId);
+        if (!kParent) {
+          const blob = src?.k_conv_blob;
+          if (!blob) {
+            alert('加密对话续聊失败：本机缺少 K_conv 且 conv 无 k_conv_blob');
+            return null;
+          }
+          try {
+            const kUserStr = window.localStorage?.getItem('flops_kUser');
+            if (!kUserStr) throw new Error('本机无 K_user，请重新登录');
+            const sdk = await import('../flops-chat-ui');
+            kParent = sdk.deriveKConvFromBlob(blob, sdk.base64ToBytes(kUserStr));
+            setCachedKConv(srcId, kParent);
+          } catch (e) {
+            alert(`加密对话续聊失败：派生 K_parent 失败：${e?.message || e}`);
+            return null;
+          }
+        }
+
+        try {
+          const kUserStr = window.localStorage?.getItem('flops_kUser');
+          if (!kUserStr) throw new Error('本机无 K_user，请重新登录');
+          const sdk = await import('../flops-chat-ui');
+          const kUserBytes = sdk.base64ToBytes(kUserStr);
+          const { kConvBytes, kConvBlobB64 } = sdk.generateKConvAndBlob(kUserBytes);
+          _kChildBytesForCache = kConvBytes;
+          const pub = await getTransportPubkey();
+          body.k_parent_wire = wrapKConvForWire(kParent, pub);
+          body.k_child_wire = wrapKConvForWire(kConvBytes, pub);
+          body.k_child_blob = kConvBlobB64;
+          body.wrapped_parent_kconv = sdk.wrapParentKConv(kParent, kConvBytes);
+          body.new_title_ciphertext = sdk.encryptTitleWithKConv(newTitle, kConvBytes);
+          // 源 title 在 K_child 下重加密的快照，给 child UI 渲染"来自 X" tag 用
+          // （源后改名不跟随；缺这个字段则 UI 退化为"由其它对话续聊而来"占位）
+          if (srcTitle) {
+            try {
+              body.source_title_ciphertext = sdk.encryptTitleWithKConv(srcTitle, kConvBytes);
+            } catch { /* ignore — UI 退化为占位 */ }
+          }
+        } catch (e) {
+          alert(`加密对话续聊失败：${e?.message || e}`);
+          return null;
+        }
+      } else {
+        body.new_title = newTitle;
+      }
+
+      let newConv = null;
+      try {
+        const res = await fetch(
+          `${API_BASE}/conversations/${encodeURIComponent(srcId)}/continue`,
+          {
+            method: 'POST',
+            headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+          },
+        );
+        if (!res.ok) {
+          let detail = '';
+          try { detail = (await res.json()).detail || ''; } catch { /* ignore */ }
+          throw new Error(detail || `续聊失败 (${res.status})`);
+        }
+        newConv = await res.json();
+      } catch (e) {
+        alert(`续聊失败：${e?.message || e}`);
+        return null;
+      }
+
+      // 加密 child: K_child 立刻缓存, 跳转后无需重派
+      if (srcEncrypted && _kChildBytesForCache && newConv?.id) {
+        try { setCachedKConv(newConv.id, _kChildBytesForCache); } catch { /* ignore */ }
+      }
+
+      // 触发侧栏列表刷新
+      try { window.dispatchEvent(new Event('conversation-updated')); } catch { /* ignore */ }
+
+      // 跳到新对话
+      if (newConv?.id) {
+        navigate(`/c/${newConv.id}`);
+      }
+      return newConv;
+    },
+    [conversation, conversationId, getAuthHeaders, navigate],
+  );
+
   const conversationAttachmentsList = useMemo(
     () => (conversationAttachmentsMap ? Array.from(conversationAttachmentsMap.values()) : []),
     [conversationAttachmentsMap],
@@ -4650,6 +4763,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       >
         <ConversationList
           onNewChat={handleNewChat}
+          onContinueConversation={handleContinueConversation}
           expandArchivedSignal={expandArchivedSeq}
           activeFlowtaskProjectId={routeFlowtaskProjectId}
           activeConversationId={conversationId}
@@ -4749,6 +4863,39 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                   </svg>
                 </span>
               )}
+              {/* 续聊标识：fork 出来的对话, 标题右边一个 GitBranch 图标 + 来自 X tag。
+                  点 tag 跳到源对话; source_title_snapshot 是 fork 那一刻的快照,
+                  源后改名不跟随(正文消息也都是快照)。 */}
+              {conversation && conversation.forked_from && conversation.forked_from.conv_id && conversationId && !conversationFetchLoading && (() => {
+                const ff = conversation.forked_from;
+                const srcId = ff.conv_id;
+                const srcTitle = (ff.source_title_snapshot || '').trim();
+                const labelText = srcTitle ? `来自 ${srcTitle}` : '由其它对话续聊而来';
+                return (
+                  <button
+                    type="button"
+                    className="chat-header-forked-from-tag"
+                    onClick={() => { try { navigate(`/c/${srcId}`); } catch { /* ignore */ } }}
+                    title={`点击跳到源对话 (fork 时间: ${ff.forked_at || '未知'})`}
+                    style={{
+                      display: 'inline-flex', alignItems: 'center', gap: 4,
+                      marginLeft: 8, padding: '2px 6px', borderRadius: 4,
+                      border: '1px solid var(--color-border, #d8d8d8)',
+                      background: 'transparent', color: 'var(--color-text-muted)',
+                      fontSize: 12, cursor: 'pointer', maxWidth: 240,
+                      overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
+                    }}
+                  >
+                    <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+                      <line x1="6" y1="3" x2="6" y2="15" />
+                      <circle cx="18" cy="6" r="3" />
+                      <circle cx="6" cy="18" r="3" />
+                      <path d="M18 9a9 9 0 0 1-9 9" />
+                    </svg>
+                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{labelText}</span>
+                  </button>
+                );
+              })()}
               {/* 明文对话升级为加密的入口现在挪到右上角 ⋯ 菜单里。 */}
               {showTokenUsageInChat &&
               conversation?.usage_stats &&
@@ -4781,6 +4928,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
               onOpenInfo={openConversationInfoFromHeader}
               onOpenDiag={() => setDiagModalOpen(true)}
               onUpgrade={upgradeCurrentConvToEncrypted}
+              onContinue={conversation ? () => handleContinueConversation() : undefined}
             />
             {ADMIN_USER_IDS.includes(user?.id) && (
               <Link to="/admin" className="admin-button">
