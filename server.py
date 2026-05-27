@@ -4781,6 +4781,66 @@ def _format_flops_attachment_is_meta_content(items: List[Dict[str, Any]]) -> str
     return "\n".join(lines)
 
 
+# ────────────────────────── agent vision：本轮工具读到的图片回灌成 isMeta user ──────────────────────────
+# local_read_file 命中图片扩展时,executor 已上传 COS 并返回 {kind:"image", url, ...}。
+# tool_result 自身只是文字摘要——LLM 真要"看到"图,必须把 image_url part 塞进 user content。
+# 同轮多次读图时,延后到工具循环结束再一次性注入一条 user(content=[text, image_url, image_url, ...]),
+# 而不是逐 tool 后插入,以免违反"assistant.tool_calls 后必须紧跟所有 tool_result,中间不得有 user"的协议。
+def _build_agent_vision_inject_user_message(items: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """把 agent 本轮通过 local_read_file 读到的图片打包成一条 isMeta user,携带 image_url part。"""
+    header = "[系统元信息 · 非用户原话] agent 上一步通过 local_read_file 读取了以下图片,以下是图像内容(下条 image_url 由系统直传 LLM 视觉通道,非用户上传):"
+    summary_lines = [header]
+    for i, it in enumerate(items, 1):
+        fn = it.get("filename") or it.get("path") or "image"
+        dims = ""
+        if it.get("width") and it.get("height"):
+            dims = f"{int(it['width'])}x{int(it['height'])}"
+            if it.get("resized") and it.get("original_width") and it.get("original_height"):
+                dims = f"{int(it['original_width'])}x{int(it['original_height'])} → {dims}(已缩)"
+        size_kb = ""
+        if isinstance(it.get("displayed_bytes"), int):
+            size_kb = f"{it['displayed_bytes'] // 1024}KB"
+        extras = " ".join(s for s in [dims, size_kb] if s)
+        line = f"{i}. {fn}"
+        if extras:
+            line += f" ({extras})"
+        summary_lines.append(line)
+    parts: List[Dict[str, Any]] = [
+        {"type": "text", "text": "\n".join(summary_lines)},
+    ]
+    for it in items:
+        url = str(it.get("url") or "").strip()
+        if not url:
+            continue
+        parts.append({"type": "image_url", "image_url": {"url": url}})
+    return {"role": "user", "content": parts, "isMeta": True}
+
+
+def _extract_agent_vision_attachment_from_local_read_file_result(
+    result: Any,
+) -> Optional[Dict[str, Any]]:
+    """识别 local_read_file 的图片形态结果。仅当 kind=='image' 且 url 非空时返回归一化字段,否则 None。"""
+    if not isinstance(result, dict):
+        return None
+    if result.get("kind") != "image":
+        return None
+    url = str(result.get("url") or "").strip()
+    if not url:
+        return None
+    return {
+        "url": url,
+        "path": result.get("path") or "",
+        "filename": result.get("filename") or "",
+        "mime_type": result.get("mime_type") or "",
+        "width": result.get("width"),
+        "height": result.get("height"),
+        "displayed_bytes": result.get("displayed_bytes"),
+        "resized": bool(result.get("resized")),
+        "original_width": result.get("original_width"),
+        "original_height": result.get("original_height"),
+    }
+
+
 # ────────────────────────── conversation.attachments：对话级统一文件清单 ──────────────────────────
 # 与 flops_attachment（活在 user 消息 multimodal 里）不同，这里是会话**根 meta** 的一个 list，
 # 把双向产生的文件（用户上传 / agent 通过 local_file_to_attachment_url 上传）汇总到一处，
@@ -6048,7 +6108,7 @@ LOCAL_EXECUTOR_TOOLS = [
         "type": "function",
         "function": {
             "name": "local_read_file",
-            "description": "读取本地文本文件内容，适合读取 README 或配置文件来分析如何运行项目。支持 path 或 file_path（二选一）；大文件可用 offset/limit 分页续读。",
+            "description": "读取本地文件内容。文本文件返回 content 字符串（适合 README/配置/源码；大文件 offset/limit 分页）。**扩展名命中 png/jpg/jpeg/gif/webp 时自动走视觉路径**：执行端把图片上传到 COS，返回 {kind:'image', url, width, height, ...}，且服务端会在本轮工具结果后**自动追加一条 isMeta user 携带 image_url**，下一轮 LLM 调用你即可直接观察图像内容（截图/示意图/UI mock 都可读）。长边 >2048 或 >4MB 时会先用 Pillow 缩到 2048 边 JPEG q≈82 再上传；小图原图直传保细节。支持 path 或 file_path（二选一）。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -15186,6 +15246,10 @@ async def chat_stream(
                             llm_messages.append({"role": "assistant", "content": _CHAT_INTERRUPT_MARK})
                             _persist_messages_after_interrupt()
 
+                        # 本轮所有 tool_result 处理完后再合并注入一条 isMeta user(image_url part),
+                        # 以免在多个 tool_result 之间插 user 违反 OpenAI 顺序协议。
+                        pending_agent_vision_attachments: List[Dict[str, Any]] = []
+
                         # 执行每个tool_call（含可能前置插入的 open_tool_packages）
                         for i in range(len(tool_calls_dict)):
                             if is_conversation_cancelled(user_id, conversation_id):
@@ -15608,6 +15672,21 @@ async def chat_stream(
                                         size_bytes=int(_sz) if isinstance(_sz, int) else None,
                                         source="agent",
                                     )
+                            # local_read_file 命中图片:同时把 URL 登记到会话附件、累积到 vision 注入清单。
+                            # 实际 image_url 注入延迟到本轮 tool 循环结束(见下方),避免破坏 tool message 连续性。
+                            if tool_name == "local_read_file":
+                                _vision_att = _extract_agent_vision_attachment_from_local_read_file_result(result)
+                                if _vision_att is not None:
+                                    pending_agent_vision_attachments.append(_vision_att)
+                                    _sz = _vision_att.get("displayed_bytes")
+                                    _append_conversation_attachment(
+                                        conversation,
+                                        url=_vision_att["url"],
+                                        filename=str(_vision_att.get("filename") or "image"),
+                                        mime_type=_vision_att.get("mime_type") if isinstance(_vision_att.get("mime_type"), str) else None,
+                                        size_bytes=int(_sz) if isinstance(_sz, int) else None,
+                                        source="agent",
+                                    )
                             _cowriter_layout_evt = apply_cowriter_layout_after_flowdoc_tool(
                                 conversation,
                                 conversation_id,
@@ -15641,6 +15720,26 @@ async def chat_stream(
                                         f"skill isMeta user 注入失败: {_skill_inj_err}"
                                     )
                             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 工具结果已添加到消息列表")
+
+                        # 本轮 tool 循环结束:若有图片读取,合并成一条 isMeta user 注入(text 摘要 + 各张 image_url)。
+                        # 必须等 for 循环出来再插,否则中间的 tool message 会被 user 切断。
+                        if pending_agent_vision_attachments:
+                            try:
+                                _vision_user_msg = _build_agent_vision_inject_user_message(
+                                    pending_agent_vision_attachments
+                                )
+                                messages.append(_vision_user_msg)
+                                llm_messages.append(_vision_user_msg)
+                                logger.info(
+                                    f"[{request_id}] {get_time_offset(request_start_time)} "
+                                    f"agent_vision injected {len(pending_agent_vision_attachments)} image(s) "
+                                    f"as isMeta user (image_url parts)"
+                                )
+                            except Exception as _vision_inj_err:
+                                logger.warning(
+                                    f"[{request_id}] {get_time_offset(request_start_time)} "
+                                    f"agent_vision isMeta user 注入失败: {_vision_inj_err}"
+                                )
 
                         # Drain 工具回合期间累积的后台任务完成事件（执行端推过来的 task_finished），
                         # 与 skill 注入用同一种 isMeta user 形态，下一轮 LLM 调用就能看到。
