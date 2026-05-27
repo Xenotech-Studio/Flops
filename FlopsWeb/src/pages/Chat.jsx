@@ -614,9 +614,13 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     if (!list) return;
     const prev = messagesScrollBeforeComposerLayoutRef.current;
     if (prev) {
-      const threshold = 100;
-      const distFromBottom = prev.scrollHeight - prev.scrollTop - prev.clientHeight;
-      if (distFromBottom < threshold) {
+      // 只在 **严格贴底** 才 pin 到新底；否则 preserve scrollTop。
+      // 早期 100px 阈值会让"差几十像素到底"的用户被 effect 主动推到底：composer 长高时
+      // chat-messages clientHeight 变小、maxScroll 反而变大、浏览器并不 clamp，结果是
+      // effect 自己白白多滚一段（用户看到打字时列表瞬间下滑）。
+      const wasAtExactBottom =
+        prev.scrollHeight - prev.scrollTop - prev.clientHeight < 4;
+      if (wasAtExactBottom) {
         list.scrollTop = list.scrollHeight - list.clientHeight;
       } else {
         list.scrollTop = prev.scrollTop;
@@ -3893,10 +3897,11 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     // 闭包里 loading 还是 true（state 异步未刷新），不豁免就被这行直接 return。
     if (editedMessage === undefined && (loading || streaming) && !confirmNonLatestRegenerate) return;
 
+    // afterUserIndex 数的是非 isMeta user（跟 server / VirtualMessageList 口径一致）
     let userCount = 0;
     let truncateIdx = -1;
     for (let i = 0; i < messages.length; i++) {
-      if (messages[i].role === 'user') {
+      if (messages[i].role === 'user' && !messages[i].isMeta) {
         userCount++;
         if (userCount === afterUserIndex + 1) {
           truncateIdx = i;

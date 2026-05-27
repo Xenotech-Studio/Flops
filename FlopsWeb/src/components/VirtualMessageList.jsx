@@ -84,12 +84,16 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
   },
   ref,
 ) {
+  // 只数非 isMeta 的 user：跟 server 的 after_user_index 解释口径对齐
+  // （server 算 after_user_index 时跳 isMeta；前端要是把 @引用 / 附件等 isMeta
+  //  也算进去，发出去的 K 会偏移，可能丢中间消息）。
   const userCountBefore = useMemo(() => {
     const n = messages.length;
     const acc = new Array(n + 1);
     acc[0] = 0;
     for (let i = 0; i < n; i += 1) {
-      acc[i + 1] = acc[i] + (messages[i]?.role === 'user' ? 1 : 0);
+      const m = messages[i];
+      acc[i + 1] = acc[i] + (m?.role === 'user' && !m?.isMeta ? 1 : 0);
     }
     return acc;
   }, [messages]);

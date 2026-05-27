@@ -3,6 +3,8 @@
     "version": "0.1.6",
     "date": "2026-05-27",
     "changes": [
+      "修：打字时消息列表瞬间下滑（composer 长高 pin-to-bottom 阈值 100px→4px，只在严格贴底才 pin）",
+      "重新回复 user 索引：前端按非 isMeta 计数，与 server 对齐（之前算上 @引用 等 isMeta，导致 after_user_index 解读偏移）",
       "重新回复非最新 user 触发二次确认弹窗（接 server 409；取消则回滚 UI，确认则带 confirm 标志重试），避免静默丢失中间消息",
       "对话顶栏标题原地编辑（点开 / Enter / 失焦保存），手动改名后 AI 不再自动覆盖；详情弹窗挪到右上角 ⋯ 菜单",
       "重构：拉对话解密的 50 行 orchestration 也下沉到 chat-ui（decryptIncomingConvIfNeeded），FlowDoc 之类外部 chat panel 一行就能接上加密对话",
