@@ -12975,6 +12975,143 @@ async def create_conversation(
     return conversation
 
 
+@app.post("/api/conversations/{conversation_id}/continue")
+async def continue_conversation(
+    conversation_id: str,
+    body: Dict[str, Any] = Body(...),
+    user_id: str = Depends(get_current_user_id),
+):
+    """从一个已存在的对话整段 fork 出一个新对话（"续聊"）。
+
+    新对话从一开始就带着源对话的完整历史（trim 黑名单过滤后），agent 视角下就是
+    "我们之前聊到 X，现在继续"。源对话本身不动；新对话有独立的 K_conv（per-conv
+    密钥），消息全部从 K_parent 重加密到 K_child。
+
+    Body 字段（加密对话）：
+      - k_parent_wire: base64 RSA-OAEP(K_parent, transport.pub)
+      - k_child_wire:  base64 RSA-OAEP(K_child,  transport.pub)
+      - k_child_blob:  base64 AES-GCM(K_child, K_user)  # 同 POST /api/conversations 的 k_conv_blob
+      - new_title_ciphertext: base64 AES-GCM(plain_title + "（续）", K_child)
+      - wrapped_parent_kconv: base64 AES-GCM(K_parent_bytes, K_child)  # child 自包含父对话 key 兜底
+    Body 字段（明文对话）：
+      - new_title: 字符串
+
+    返回：新对话的完整 dict（与 POST /api/conversations 同形态）。
+
+    crypto lifecycle：跟 chat_v2 / POST title 一档，K_parent 走 contextvar 让
+    decrypt_message_for_use 能拿到，请求结束 finally 清掉。
+    """
+    if not redis_client_user:
+        raise HTTPException(status_code=503, detail="Redis not available")
+    src_key = f"conversation:{user_id}:{conversation_id}"
+    if not redis_client_user.exists(src_key):
+        raise HTTPException(status_code=404, detail="Source conversation not found")
+
+    raw_src = redis_client_user.get(src_key)
+    src_meta: Dict[str, Any] = {}
+    try:
+        if raw_src:
+            blob = raw_src.decode("utf-8") if isinstance(raw_src, bytes) else str(raw_src)
+            src_meta = json.loads(blob) if blob else {}
+    except Exception:
+        src_meta = {}
+    if not isinstance(src_meta, dict):
+        src_meta = {}
+    src_encrypted = bool(src_meta.get("encrypted"))
+
+    k_parent_bytes: Optional[bytes] = None
+    k_child_bytes: Optional[bytes] = None
+    k_child_blob_b64: Optional[str] = None
+    new_title_ciphertext: Optional[str] = None
+    wrapped_parent_kconv_b64: Optional[str] = None
+    new_title_plain: Optional[str] = None
+
+    if src_encrypted:
+        from data_crypto.transport import decrypt_with_transport_priv
+
+        def _decode_wire(field: str) -> bytes:
+            raw = body.get(field)
+            if not isinstance(raw, str) or not raw.strip():
+                raise HTTPException(status_code=400, detail=f"missing {field}")
+            try:
+                kb = decrypt_with_transport_priv(base64.b64decode(raw))
+            except Exception as e:
+                raise HTTPException(status_code=400, detail=f"{field} decrypt failed: {e}")
+            if len(kb) != 32:
+                raise HTTPException(
+                    status_code=400, detail=f"{field}: K must be 32 bytes (got {len(kb)})"
+                )
+            return kb
+
+        k_parent_bytes = _decode_wire("k_parent_wire")
+        k_child_bytes = _decode_wire("k_child_wire")
+        k_child_blob_b64 = (body.get("k_child_blob") or "").strip() if isinstance(body.get("k_child_blob"), str) else ""
+        new_title_ciphertext = (body.get("new_title_ciphertext") or "").strip() if isinstance(body.get("new_title_ciphertext"), str) else ""
+        wrapped_parent_kconv_b64 = (body.get("wrapped_parent_kconv") or "").strip() if isinstance(body.get("wrapped_parent_kconv"), str) else ""
+        # 源 title 在 K_child 下重加密的快照，可选；缺则 UI 用占位
+        source_title_ciphertext = (body.get("source_title_ciphertext") or "").strip() if isinstance(body.get("source_title_ciphertext"), str) else None
+        if not k_child_blob_b64:
+            raise HTTPException(status_code=400, detail="missing k_child_blob")
+        if not new_title_ciphertext:
+            raise HTTPException(status_code=400, detail="missing new_title_ciphertext")
+        if not wrapped_parent_kconv_b64:
+            raise HTTPException(status_code=400, detail="missing wrapped_parent_kconv")
+    else:
+        source_title_ciphertext = None
+        raw_title = body.get("new_title")
+        if not isinstance(raw_title, str) or not raw_title.strip():
+            raise HTTPException(status_code=400, detail="missing new_title")
+        new_title_plain = raw_title.strip()[:200]
+
+    # K_parent 走 contextvar 让 fork 内部解密拿到（虽然 fork 函数直接收 k_parent 字节
+    # 已能完成解密，但保持跟 chat_v2 同款 lifecycle 习惯 + 兜底任何子调用读 contextvar）。
+    _kconv_token = None
+    try:
+        if k_parent_bytes is not None:
+            from conversation_system.crypto_context import set_active_kconv
+            _kconv_token = set_active_kconv(k_parent_bytes)
+
+        from conversation_system.fork import fork_conversation
+        try:
+            result = fork_conversation(
+                redis_client_user,
+                user_id,
+                conversation_id,
+                k_parent=k_parent_bytes,
+                k_child=k_child_bytes,
+                k_child_blob_b64=k_child_blob_b64,
+                new_title_ciphertext=new_title_ciphertext,
+                new_title_plain=new_title_plain,
+                wrapped_parent_kconv_b64=wrapped_parent_kconv_b64,
+                source_title_ciphertext=source_title_ciphertext,
+            )
+        except ValueError as ve:
+            raise HTTPException(status_code=400, detail=str(ve))
+    finally:
+        if _kconv_token is not None:
+            try:
+                from conversation_system.crypto_context import clear_active_kconv
+                clear_active_kconv(_kconv_token)
+            except Exception:
+                pass
+
+    # 装配返回：跟 POST /api/conversations 的返回形态对齐
+    new_cid = result["id"]
+    new_key = f"conversation:{user_id}:{new_cid}"
+    conversation = load_merged_conversation(redis_client_user, new_key)
+    if conversation is None:
+        # 理论不可能；fork_conversation 成功 = 刚写入
+        raise HTTPException(status_code=500, detail="fork succeeded but conversation reload failed")
+
+    ba = str(conversation.get("bound_agent_id") or "").strip()
+    if ba and is_valid_bound_agent_id(ba):
+        conversation["agent_profile"] = get_agent_profile(redis_client_user, user_id, ba)
+    else:
+        conversation["agent_profile"] = {"agent_id": "", "display_name": "", "call_name": ""}
+
+    return conversation
+
+
 def _slim_client_context_for_conversation_list(cc: Any) -> Optional[Dict[str, Any]]:
     """列表接口附带轻量 client_context（无 hints），供 FlowDoc 等按文档过滤会话。"""
     if not isinstance(cc, dict):
@@ -16111,14 +16248,31 @@ async def chat_stream(
                 # 标题 mini-agent：根据完整对话历史决定是否更新标题，通过 function call 输出
                 # title_user_set=True 时用户已手动改名 —— 不再触发自动起名，避免 agent 覆盖
                 # 用户的明确意图（POST /api/conversations/{id}/title 写入该标记）。
+                #
+                # forked conv 护栏：fork 出来的对话开头就背着源对话历史 + "源 title（续）"，
+                # 这时立刻让 title-agent 改名会撕裂"我刚 fork 完它怎么改名了"的体感。
+                # 等 user 在新对话里真聊了 ≥3 轮再让 title-agent 接管。
                 suggested_title = None
                 messages_for_title = [
                     {"role": m["role"], "content": _extract_text_from_message_content(m.get("content") or "")}
                     for m in final_messages
                     if m.get("role") in ("user", "assistant")
                 ]
+                _fork_meta = final_conversation.get("forked_from")
+                _fork_user_msg_skip = False
+                if isinstance(_fork_meta, dict):
+                    _base_user_count = int(_fork_meta.get("user_msg_count_at_fork") or 0)
+                    _current_user_count = sum(
+                        1 for m in final_messages if m.get("role") == "user"
+                    )
+                    if _current_user_count - _base_user_count < 3:
+                        _fork_user_msg_skip = True
                 if final_conversation.get("title_user_set"):
                     logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 标题已被用户手动设置，跳过自动起名")
+                elif _fork_user_msg_skip:
+                    logger.info(
+                        f"[{request_id}] {get_time_offset(request_start_time)} forked 对话续聊未满 3 条 user 消息，跳过自动起名"
+                    )
                 elif messages_for_title:
                     current_title = (final_conversation.get("title") or "").strip() or "新对话"
                     need_update, new_title, title_usage = await asyncio.to_thread(

@@ -6,6 +6,7 @@ import './ConversationHeaderMenu.css';
  *
  * Items（按需可见）：
  *  - 对话信息（always）→ 调 onOpenInfo
+ *  - 在新对话续聊（仅在对话已就绪）→ 调 onContinue
  *  - 复制诊断资料发给开发者（always）→ 调 onOpenDiag
  *    （明文对话 blob 不带钥匙，只是 conv_id / user_id 指针；加密对话才带 K_conv / K_agent）
  *  - 升级为端到端加密（仅明文对话且本机有 K_user）→ 调 onUpgrade
@@ -16,6 +17,7 @@ import './ConversationHeaderMenu.css';
  * @param {() => void} props.onOpenInfo
  * @param {() => void} props.onOpenDiag
  * @param {() => void} props.onUpgrade
+ * @param {() => void} props.onContinue — 在新对话续聊
  */
 export default function ConversationHeaderMenu({
   conversation,
@@ -23,6 +25,7 @@ export default function ConversationHeaderMenu({
   onOpenInfo,
   onOpenDiag,
   onUpgrade,
+  onContinue,
 }) {
   const [open, setOpen] = useState(false);
   const triggerRef = useRef(null);
@@ -86,6 +89,16 @@ export default function ConversationHeaderMenu({
           >
             对话信息
           </button>
+          {onContinue ? (
+            <button
+              type="button"
+              role="menuitem"
+              className="conv-header-menu-item"
+              onClick={handleItem(onContinue)}
+            >
+              在新对话续聊
+            </button>
+          ) : null}
           <button
             type="button"
             role="menuitem"

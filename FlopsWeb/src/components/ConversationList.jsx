@@ -1,7 +1,7 @@
 import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useVirtualizer } from '@tanstack/react-virtual';
-import { Archive, ArchiveRestore, ChevronRight, Folder, FolderPlus, Pencil, Plus, Trash2, X } from 'lucide-react';
+import { Archive, ArchiveRestore, ChevronRight, Folder, FolderPlus, GitBranch, Pencil, Plus, Trash2, X } from 'lucide-react';
 import { useAuthContext } from '../userSystem/app/index.js';
 import { decryptConvListTitles } from '../utils/convTitleDecrypt.js';
 import { getArchivedConversationIds, setArchivedConversationIds } from '../utils/conversationArchiveStorage.js';
@@ -236,6 +236,7 @@ function estimateRowSize(row) {
 export default function ConversationList({
   onNewChat,
   onOpenConversationInfo,
+  onContinueConversation,
   expandArchivedSignal,
   activeFlowtaskProjectId,
   activeConversationId,
@@ -1363,6 +1364,32 @@ export default function ConversationList({
         </span>
       ) : (
         <>
+          {onContinueConversation ? (
+            <span className="conversation-item-action-slot conversation-item-action-slot--continue">
+              <UsageHoverTooltip
+                content="在新对话续聊"
+                placement="below"
+                align="end"
+                showDelayMs={CONVERSATION_ACTION_TOOLTIP_DELAY_MS}
+                className="conversation-item-action-tooltip-trigger"
+                panelClassName="conversation-list-icon-tooltip-panel"
+              >
+                <button
+                  type="button"
+                  className="continue-button"
+                  aria-label="在新对话续聊"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    try { onContinueConversation(conv); } catch (err) {
+                      console.error('[continue conv]', err);
+                    }
+                  }}
+                >
+                  <GitBranch size={15} strokeWidth={2} />
+                </button>
+              </UsageHoverTooltip>
+            </span>
+          ) : null}
           <span className="conversation-item-action-slot conversation-item-action-slot--archive">
             <UsageHoverTooltip
               content="归档"
