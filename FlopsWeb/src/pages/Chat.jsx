@@ -22,21 +22,22 @@ import {
   ChatScrollRootContext,
   ConversationAttachmentsContext,
   ConversationAgentLabelContext,
-  // 客户端消息加密层 —— 从 userSystem 搬出来后由 chat-ui 维护(K_conv / K_agent / 消息字段解密 / SSE encrypted_chunk)
-  deriveKConvFromBlob,
+  // 客户端消息加密层 —— 从 userSystem 搬出来后由 chat-ui 维护
+  // (K_conv / K_agent 派生、缓存、消息字段解密、SSE encrypted_chunk 透传解密、
+  //  以及拉对话后的 orchestration helper decryptIncomingConvIfNeeded)
+  decryptIncomingConvIfNeeded,
   wrapKConvForWire,
-  decryptMessageLocal,
   decryptSseChunkLocal,
   setCachedKConv,
   getCachedKConv,
   clearCachedKConv,
   deriveKAgentFromBlob,
+  generateKAgentAndBlob,
   wrapKAgentForWire,
   setCachedKAgent,
   getCachedKAgent,
   clearCachedKAgent,
   base64ToBytes,
-  aesGcmDecrypt,
 } from '../flops-chat-ui';
 import '../flops-chat-ui/chat-ui.css';
 import {
@@ -1709,100 +1710,51 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   }, [cowriterChromeTextPreset, cowriterVisible, chatBodyRowWidthPx]);
 
   /**
-   * 加密对话：把 server 给的 messages（带 content_ciphertext + sentinel content）在本地
-   * 用缓存 K_conv 解密成 plaintext content；如果 K_conv 缓存还没有就用 conv.k_conv_blob +
-   * 本机 K_user 现派一把存进缓存。失败时 messages 保持原样（UI 显示 sentinel，至少不崩）。
-   * 在所有从 server 拿 conv data 的 site 调用一次。
+   * 加密对话:server 给的 messages 带 *_ciphertext 形态,本地用 K_conv 解明文回填。
+   * 派 K_conv / 解 messages / 解 title 这套 orchestration 已下沉到 chat-ui;
+   * 这里只剩 host 三件事:
+   *   1) 给 helper 传"从本 app localStorage 取 K_user"的取值函数(key 名各 app 不同)
+   *   2) 看 lockedReason 决定弹"重登" UI 与否
+   *   3) FlopsWeb 独有的"老 plaintext agent 后台静默升级为 encrypted"业务策略
    */
   const decryptIncomingMessagesIfNeeded = useCallback((convData) => {
-    // 即便 conv 本身不加密，agent_profile.encrypted 也可能是 true（K_agent 是 per-agent
-    // 长期 key，独立于对话）。先派 K_agent 进缓存，然后 conv 加密的话再走下面 K_conv 分支。
+    // FlopsWeb 独有:看到老 plaintext bound agent 时后台升级为 encrypted。
+    // 失败不影响当前 chat(仍走明文 agent 路径)。helper 只管"已加密"分支的 K_agent 派生。
     try {
       const prof = convData?.agent_profile;
-      if (prof && prof.agent_id) {
+      if (prof && prof.agent_id && !prof.encrypted) {
         const aid = prof.agent_id;
-        if (prof.encrypted && prof.k_agent_blob) {
-          if (!getCachedKAgent(aid)) {
-            const kUserStr = window.localStorage?.getItem('flops_kUser');
-            if (kUserStr) {
-              try {
-                const kUserBytes = base64ToBytes(kUserStr);
-                const kAgent = deriveKAgentFromBlob(prof.k_agent_blob, kUserBytes);
-                setCachedKAgent(aid, kAgent);
-              } catch (e) {
-                console.warn('[encrypted agent] K_agent 派生失败:', e?.message || e);
-              }
-            }
-          }
-        } else if (!prof.encrypted) {
-          // 老 plaintext agent: 后台静默升级为 encrypted。一次到位，避免下次 chat 再降级体验。
-          // 失败不影响当前 chat（仍走明文 agent 路径）。
-          const kUserStr = window.localStorage?.getItem('flops_kUser');
-          if (kUserStr && !getCachedKAgent(aid)) {
-            (async () => {
-              try {
-                const sdk = await import('../userSystem/index.js');
-                const kUserBytes = sdk.base64ToBytes(kUserStr);
-                const { kAgentBytes, kAgentBlobB64 } = sdk.generateKAgentAndBlob(kUserBytes);
-                const res = await fetch(`${API_BASE}/agentf/encrypt`, {
-                  method: 'POST',
-                  headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
-                  body: JSON.stringify({ agent_id: aid, k_agent_blob: kAgentBlobB64 }),
-                });
-                if (res.ok) {
-                  sdk.setCachedKAgent(aid, kAgentBytes);
-                  console.info(`[encrypted agent] auto-upgraded "${aid}" to encrypted`);
-                }
-              } catch (e) {
-                console.warn('[encrypted agent] auto-upgrade failed:', e?.message || e);
-              }
-            })();
-          }
-        }
-      }
-    } catch (e) { console.warn('[encrypted agent] profile parse:', e); }
-
-    if (!convData || !convData.encrypted || !Array.isArray(convData.messages)) return convData;
-    try {
-      let kConv = getCachedKConv(convData.id);
-      if (!kConv && convData.k_conv_blob) {
         const kUserStr = window.localStorage?.getItem('flops_kUser');
-        if (!kUserStr) {
-          // 本机无 K_user → 弹模态引导重登。继续保持 messages 是 sentinel 状态
-          setEncryptedConvLockedReason('no_kuser');
-          return convData;
-        }
-        try {
-          const kUserBytes = base64ToBytes(kUserStr);
-          kConv = deriveKConvFromBlob(convData.k_conv_blob, kUserBytes);
-          setCachedKConv(convData.id, kConv);
-        } catch (e) {
-          // K_user 在但派不出 K_conv（密文坏 / K_user 错） —— 同样弹模态
-          setEncryptedConvLockedReason('derive_failed');
-          console.error('[encrypted conv] K_conv 派生失败:', e?.message || e);
-          return convData;
+        if (kUserStr && !getCachedKAgent(aid)) {
+          (async () => {
+            try {
+              const kUserBytes = base64ToBytes(kUserStr);
+              const { kAgentBytes, kAgentBlobB64 } = generateKAgentAndBlob(kUserBytes);
+              const res = await fetch(`${API_BASE}/agentf/encrypt`, {
+                method: 'POST',
+                headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+                body: JSON.stringify({ agent_id: aid, k_agent_blob: kAgentBlobB64 }),
+              });
+              if (res.ok) {
+                setCachedKAgent(aid, kAgentBytes);
+                console.info(`[encrypted agent] auto-upgraded "${aid}" to encrypted`);
+              }
+            } catch (e) {
+              console.warn('[encrypted agent] auto-upgrade failed:', e?.message || e);
+            }
+          })();
         }
       }
-      if (kConv) {
-        convData.messages = convData.messages.map((m) => decryptMessageLocal(m, kConv));
-        // 解 title_ciphertext → title（meta 级别字段，独立 nonce）
-        if (typeof convData.title_ciphertext === 'string' && convData.title_ciphertext) {
-          try {
-            const blob = base64ToBytes(convData.title_ciphertext);
-            const pt = aesGcmDecrypt(blob, kConv);
-            convData.title = JSON.parse(new TextDecoder().decode(pt));
-          } catch (e) {
-            console.warn('[encrypted conv] title decrypt failed:', e?.message || e);
-          }
-        }
-      } else if (!convData.k_conv_blob) {
-        // server 没回 k_conv_blob 也无 cache —— 这条 conv 数据有问题
-        setEncryptedConvLockedReason('no_kconv_blob');
-        console.warn('[encrypted conv] no K_conv available (cache empty + no k_conv_blob in payload)');
-      }
-    } catch (e) {
-      console.error('[encrypted conv] decryptIncomingMessagesIfNeeded failed:', e?.message || e);
-    }
+    } catch (e) { console.warn('[encrypted agent] plaintext upgrade probe:', e); }
+
+    const { lockedReason } = decryptIncomingConvIfNeeded(convData, {
+      getKUserBytes: () => {
+        const kUserStr = window.localStorage?.getItem('flops_kUser');
+        if (!kUserStr) return null;
+        try { return base64ToBytes(kUserStr); } catch { return null; }
+      },
+    });
+    if (lockedReason) setEncryptedConvLockedReason(lockedReason);
     return convData;
   }, []);
 
