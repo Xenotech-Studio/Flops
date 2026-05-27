@@ -3744,3 +3744,144 @@ html[data-theme="dark"] .slash-skill-menu {
   background: color-mix(in srgb, var(--color-text) 12%, transparent);
   color: var(--color-text);
 }
+
+/* ---------- regen 非最新 user 二次确认 modal ----------
+ * 不用原生 window.confirm；全屏暗背景 + 居中卡片，按一般 modal 形态走。
+ * 配色用 Chat 主题里通用的 --color-* CSS vars。 */
+.regen-confirm-backdrop {
+  position: fixed;
+  inset: 0;
+  background: color-mix(in srgb, #000 50%, transparent);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 1000;
+  padding: 24px;
+  animation: regen-confirm-fade-in 120ms ease-out;
+}
+
+@keyframes regen-confirm-fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+.regen-confirm-card {
+  background: var(--color-bg);
+  color: var(--color-text);
+  border-radius: 12px;
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--color-border) 60%, transparent),
+    0 16px 56px color-mix(in srgb, #000 28%, transparent);
+  width: min(480px, 100%);
+  padding: 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  animation: regen-confirm-card-in 140ms ease-out;
+}
+
+@keyframes regen-confirm-card-in {
+  from { opacity: 0; transform: translateY(6px) scale(0.985); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+.regen-confirm-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--color-text);
+}
+
+.regen-confirm-lead {
+  margin: 0;
+  font-size: 14px;
+  color: var(--color-text);
+  line-height: 1.5;
+}
+
+.regen-confirm-lead strong {
+  color: #d97757;
+  font-weight: 600;
+}
+
+.regen-confirm-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  background: color-mix(in srgb, var(--color-border) 22%, transparent);
+  border-radius: 8px;
+  padding: 12px 14px;
+}
+
+.regen-confirm-row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.regen-confirm-row-label {
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  color: var(--color-text-muted, #777);
+  text-transform: uppercase;
+}
+
+.regen-confirm-row-text {
+  color: var(--color-text);
+  word-break: break-word;
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+}
+
+.regen-confirm-hint {
+  margin: 0;
+  font-size: 12px;
+  color: var(--color-text-muted, #777);
+  line-height: 1.5;
+}
+
+.regen-confirm-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: 4px;
+}
+
+.regen-confirm-btn {
+  border: 0;
+  padding: 8px 18px;
+  border-radius: 8px;
+  font-size: 14px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease, box-shadow 120ms ease;
+  line-height: 1;
+}
+
+.regen-confirm-btn--cancel {
+  background: transparent;
+  color: var(--color-text);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--color-border) 80%, transparent);
+}
+
+.regen-confirm-btn--cancel:hover {
+  background: color-mix(in srgb, var(--color-text) 6%, transparent);
+}
+
+.regen-confirm-btn--proceed {
+  background: #d97757;
+  color: #fff;
+}
+
+.regen-confirm-btn--proceed:hover {
+  background: #c8633f;
+}
+
+.regen-confirm-btn:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--color-text) 40%, transparent);
+  outline-offset: 2px;
+}
