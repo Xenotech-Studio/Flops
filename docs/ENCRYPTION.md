@@ -306,11 +306,14 @@ transport.priv 解出 K_conv (+ K_agent if applicable)
    ↓
 set_active_kconv() → contextvar
    ↓
+keystash.put(kconv:{run_id}, K_conv)  ← 同步暂存到 kernel keyring（跨 reload）
+   ↓
 agent loop: 解消息 → 跑 LLM / 工具 → 加密响应 → 落库
    ↓
 请求结束 / 异常 / streaming 终止
    ↓
-clear_active_kconv()  ← finally 兜底，避免残留
+keystash.evict(kconv:{run_id})  + clear_active_kconv()  ← finally 兜底
+                                                          （SIGTERM 路径 skip evict）
 ```
 
 设计要点：
@@ -318,6 +321,63 @@ clear_active_kconv()  ← finally 兜底，避免残留
 - **contextvar 而不是全局 dict**：天然作用域到当前 asyncio task / 同步调用栈；evict 时机跟请求生命周期；不需要手动管 TTL
 - **跨 task 不会泄漏**：agent 内部用 `asyncio.create_task` / `run_in_executor` 启新 context 时 K_conv 不会自动跟过去；需要的话调用方显式 `copy_context` 包一下
 - **GET 路径的回环 save 兼容 K_conv 缺失**：见 [message_crypto.py](../backend/conversation_system/message_crypto.py) 头部 docstring 的"幂等 / 回环 save 容错"四态表
+
+### 7.1 Hot-reload keystash —— 跨进程的 K_conv 续命
+
+**问题**：contextvar 跟 asyncio task 同生死。uvicorn `--reload` 发 SIGTERM 后 task 被 cancel，K_conv 立刻消失；新进程的 [startup recovery sweep](./HOT-RELOAD-RESILIENCE.md) 无法续跑加密对话——历史上加密 conv 的 hot-reload resume 100% 失败 (`resume_failed`)。
+
+**方案**：把 K_conv / K_agent 短暂暂存到 **Linux kernel user keyring (`@u`)**，per-UID 内存索引，跨进程跨 reload 存活。绝不落磁盘。
+
+```
+旧进程 chat_v2 进来：
+  - decrypt_with_transport_priv(k_conv_wire) → K_conv 字节
+  - set_active_kconv(K_conv) → 进 contextvar（本请求生命周期）
+  - keystash.put(f"kconv:{run_id}", K_conv, ttl=3600)  ← 跨 reload 留底
+
+旧进程正常完成 / LLM 异常：
+  - _v2_worker.finally → run.finish() OK → keystash.evict(...)
+
+旧进程 SIGTERM (reload)：
+  - asyncio task cancel → _v2_worker.finally 跑到 `await run.finish()` 重抛
+    CancelledError → 后面的 keystash.evict 不会执行 → key 保留
+
+新进程 startup recovery sweep：
+  - _chatv2_self_call_resume(meta):
+      K_conv = keystash.take(f"kconv:{run_id}")  ← 原子 search+read+unlink
+      set_active_kconv(K_conv)
+      await chat_stream(internal_resume_run_id=rid)
+  - chat_stream 的加密分支识别 contextvar 已有 K_conv → 跳过 k_conv_wire 必填检查
+  - _ChatV2Run 创建处再次 keystash.put → resumed run 也能扛二次 reload
+```
+
+**钥匙体系细节**：
+
+| 维度 | 选择 |
+|---|---|
+| 存储位置 | `@u` (KEY_SPEC_USER_KEYRING)，per-UID kernel 内存 |
+| 权限取得 | 启动时 join 一个 throwaway 命名 session keyring 后 `keyctl_link(@u, @s)` —— 把 @u 拉进 possessed tree，否则 add_key 出来的 key 同 UID 也只能 VIEW 不能 READ |
+| 索引 description | `flops:keystash:kconv:{run_id}` / `flops:keystash:kagent:{run_id}` |
+| TTL | 3600s（覆盖最长对话；evict-on-success 让常驻集合保持极小） |
+| Payload | 32B K_conv / K_agent 明文 |
+| Fallback | libkeyutils 不在 / 失败 → keystash 整体降级 no-op，加密对话回到"reload 即 resume_failed"的历史现状，不影响非加密路径 |
+
+**Threat model**：跟运行进程 contextvar 一档。同 UID 攻击者 `keyctl_print` 能拿到 == 同 UID 攻击者 `gdb attach` uvicorn 进程能拿到。**不引入** ENCRYPTION.md §1 threat model #6 之外的新攻击面：
+
+| # | 攻击者能力 | 今天 | 加 keystash 后 |
+|---|---|---|---|
+| 1 | 拖 Redis dump | 全密文 | **不变** |
+| 2 | admin / API 凭证泄露 | 看不到原文 | **不变** |
+| 3 | ssh 但读不到 secrets | 看不到原文 | **不变** |
+| 4 | ssh + 拿 transport.priv | 能解历史 wire | **不变** |
+| 5 | steven.key | Tier 3 全恢复 | **不变** |
+| 6 | 攻破运行进程 | 当时活跃 K_conv | 当时活跃 K_conv + 1h 内 reload 命中的活跃 K_conv（仍只活在内核 keyring 内存，不落磁盘） |
+
+代码：
+
+- 模块：[backend/data_crypto/keystash.py](../backend/data_crypto/keystash.py)（ctypes 绑 libkeyutils）
+- chat_v2 push：[server.py](../server.py) `chat_stream` 在 `_ChatV2Run` 创建处
+- chat_v2 evict：[server.py](../server.py) `_v2_worker.finally`（SIGTERM 路径自动 skip 见上文）
+- recovery sweep take：[server.py](../server.py) `_chatv2_self_call_resume`
 
 ---
 
