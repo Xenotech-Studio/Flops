@@ -3870,8 +3870,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     [slashMenuOpen, loadSlashSkills],
   );
 
-  /** 重新回答：从第 afterUserIndex 条 user 消息之后重新生成 assistant 回复；editedPayload 若传入则先替换该条 user 再生成（可为 string 或 { message, flops_refs }） */
-  const handleRegenerate = async (afterUserIndex, editedPayload) => {
+  /** 重新回答：从第 afterUserIndex 条 user 消息之后重新生成 assistant 回复；editedPayload 若传入则先替换该条 user 再生成（可为 string 或 { message, flops_refs }）；opts.confirmNonLatestRegenerate 由 409 兜底弹窗确认后内部递归调用使用 */
+  const handleRegenerate = async (afterUserIndex, editedPayload, opts) => {
     const cid = conversationId;
     if (!cid) return;
     let editedMessage = undefined;
@@ -3884,7 +3884,10 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         editedFlopsRefs = editedPayload.flops_refs;
       }
     }
-    if (editedMessage === undefined && (loading || streaming)) return;
+    const confirmNonLatestRegenerate = Boolean(opts && opts.confirmNonLatestRegenerate);
+    // 内部 confirm-retry 路径豁免 loading/streaming bail：catch 里把 loading 清掉了但
+    // 闭包里 loading 还是 true（state 异步未刷新），不豁免就被这行直接 return。
+    if (editedMessage === undefined && (loading || streaming) && !confirmNonLatestRegenerate) return;
 
     let userCount = 0;
     let truncateIdx = -1;
@@ -4341,6 +4344,9 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                 ? { flops_refs: editedFlopsRefs }
                 : {}),
               ...(thinkingStrength ? { thinking_strength: thinkingStrength } : {}),
+              ...(confirmNonLatestRegenerate
+                ? { confirm_non_latest_regenerate: true }
+                : {}),
             };
         {
           const _kcSend = getCachedKConv(streamConvId);
@@ -4376,6 +4382,24 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         }
         if (!response.ok) {
           if (isReconnect) throw new Error(`重新回答流重连失败(${response.status})`);
+          // server 409 安全闸：detail 带结构化数据。整包带回 catch，让弹窗 + 重试逻辑处理。
+          if (response.status === 409) {
+            let structured = null;
+            try {
+              const errBody = await response.json();
+              if (errBody && errBody.detail && typeof errBody.detail === 'object') {
+                structured = errBody.detail;
+              }
+            } catch (_e) { /* ignore */ }
+            const e = new Error(
+              (structured && (structured.message || structured.error)) || '重新回答请求失败'
+            );
+            if (structured) {
+              e.httpStatus = 409;
+              e.detail = structured;
+            }
+            throw e;
+          }
           throw new Error('重新回答请求失败');
         }
         if (!response.body) throw new Error('流响应缺少 body');
@@ -4394,6 +4418,52 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     } catch (error) {
       if (error?.name === 'AbortError' || streamAc.signal.aborted || conversationIdRef.current !== streamConvId) {
         /* 切换对话等 */
+      } else if (
+        error &&
+        error.detail &&
+        error.detail.error === 'non_latest_regenerate_requires_confirm' &&
+        !confirmNonLatestRegenerate
+      ) {
+        // server 安全闸命中：本次 regenerate target 不是最新 user，会丢中间消息。
+        // 先把 UI 从乐观截断态拉回真实状态再问用户。
+        try {
+          const reloadResponse = await fetch(buildConversationGetUrl(streamConvId), {
+            headers: getAuthHeaders(),
+          });
+          if (reloadResponse.ok) {
+            const updatedConv = await reloadResponse.json();
+            if (conversationIdRef.current === streamConvId) {
+              setConversation(updatedConv);
+              applyMessageWindowFromApiPayload(setMessageWindowMeta, updatedConv);
+              setMessages(rawMessagesToLocal(decryptIncomingMessagesIfNeeded(updatedConv).messages || []));
+            }
+          }
+        } catch (_e) { /* ignore reload errors */ }
+        const d = error.detail;
+        const lines = [
+          '这次重新回复的不是最新一条 user 消息，会丢掉中间所有消息。',
+          '',
+          `要重新回复的：${d.target_preview || '(无预览)'}`,
+          `当前最新 user：${d.latest_preview || '(无预览)'}`,
+          `会丢掉 ${d.messages_to_drop != null ? d.messages_to_drop : '?'} 条消息。`,
+          '',
+          '确定继续吗？',
+        ];
+        const ok = typeof window !== 'undefined' && window.confirm(lines.join('\n'));
+        if (ok && conversationIdRef.current === streamConvId) {
+          // 兜底解除当前轮的 loading/streaming（finally 也会做，但 finally 在 await 之后），
+          // 让递归调用通过 loading bail（虽然我们也给了 confirmNonLatestRegenerate 豁免）
+          if (outboundStreamAbortRef.current === streamAc) outboundStreamAbortRef.current = null;
+          setLoading(false);
+          setStreaming(false);
+          setStreamingFromResume(false);
+          setCurrentAssistantBlocks([]);
+          setThinkingStatus('');
+          await handleRegenerateRef.current?.(afterUserIndex, editedPayload, {
+            confirmNonLatestRegenerate: true,
+          });
+          return;
+        }
       } else {
         console.error('重新回答失败:', error);
         setMessages((prev) => [...prev, { role: 'assistant', content: `错误: ${error.message}`, blocks: [{ type: 'text', content: `错误: ${error.message}` }] }]);

@@ -3,6 +3,7 @@
     "version": "0.1.6",
     "date": "2026-05-27",
     "changes": [
+      "重新回复非最新 user 触发二次确认弹窗（接 server 409；取消则回滚 UI，确认则带 confirm 标志重试），避免静默丢失中间消息",
       "对话顶栏标题原地编辑（点开 / Enter / 失焦保存），手动改名后 AI 不再自动覆盖；详情弹窗挪到右上角 ⋯ 菜单",
       "重构：拉对话解密的 50 行 orchestration 也下沉到 chat-ui（decryptIncomingConvIfNeeded），FlowDoc 之类外部 chat panel 一行就能接上加密对话",
       "重构：客户端消息加密层从 userSystem 搬到 chat-ui（K_conv / K_agent / 消息字段解密 / SSE encrypted_chunk）；userSystem 回归只管 SRP 登录 + K_user",
