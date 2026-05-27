@@ -410,10 +410,14 @@ def _write_messages(
         parent_id = msg.get("_parent_msg_id")
         if parent_id is None and idx > 0:
             parent_id = prev_id
+        # 把身份字段**回写到 in-memory msg dict**，让 caller 后续在同一 messages list 上
+        # 再触发的 save 也认得出这条消息（不会因 _msg_id 缺失而被 _generate_msg_id 重新发牌、
+        # 老 key 沦为 orphan）。chat_stream 一次响应内会多次 save（每个 tool step 一次），
+        # 早期版本没回写就每次刷新 id，每条新消息都会留下一串等长的中间 orphan。
+        msg["_msg_id"] = msg_id
+        msg["_msg_index"] = idx
+        msg["_parent_msg_id"] = parent_id  # 首条为 None
         stored = dict(msg)
-        stored["_msg_id"] = msg_id
-        stored["_msg_index"] = idx
-        stored["_parent_msg_id"] = parent_id  # 首条为 None
         if encrypted:
             # kconv 可能为 None：encrypt_message_for_storage 会智能跳过 "已加密 / 双在"
             # 的字段；仅当某字段是 "明文待加密" 才需要 kconv，否则才会抛 RuntimeError
