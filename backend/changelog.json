@@ -3,7 +3,7 @@
     "version": "0.1.5",
     "date": "2026-05-27",
     "changes": [
-      "regenerate 加固：非最新 user 触发 409 二次确认 + 消息存储改 parent-pointer 树（不再硬删，留 orphan，conv 级删除才真清；老对话首次保存静默补 _parent_msg_id）",
+      "regenerate 加固：非最新 user 触发 409 二次确认 + 消息存储改 parent-pointer 树（不再硬删，留 orphan，conv 级删除才真清；老对话首次保存静默补 _parent_msg_id；_write_messages 把 _msg_id 回写到 in-memory dict，避免一次响应内多次 save 给同一条消息反复发新 id 留 orphan）",
       "对话标题：新增 POST /title API + title_user_set 标记，用户手动改名后自动起名 agent 不再覆盖",
       "改名 / 移动归属（FlowTask 项目 / 文件夹）不再 bump updated_at：元数据整理动作不影响侧栏按时间排序",
       "模型清单加 Qwen 3.7 Max（dashscope/qwen3.7-max，1M 上下文 + thinking + 显式 Context Cache）",
