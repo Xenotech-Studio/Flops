@@ -479,6 +479,9 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   const [streamingContinuesLastAssistant, setStreamingContinuesLastAssistant] = useState(false);
   /** 当前流式是否来自「恢复未完成 chat_v2」（刷新/重连 subscribe_only），用于占位与角标 copy */
   const [streamingFromResume, setStreamingFromResume] = useState(false);
+  /** 重新回复非最新 user 命中 server 409 安全闸时，弹出确认对话框；null = 关闭。
+   *  shape: { detail: {...}, afterUserIndex, editedPayload, convId } */
+  const [regenConfirmRequest, setRegenConfirmRequest] = useState(null);
   /** server SIGTERM 期间 push 的 v2_reload_pending 事件触发：消息流末尾显示「服务器热更新中」banner，
    *  reconnect fetch 200 OK 后自动清除。 */
   const [reloadPending, setReloadPending] = useState(false);
@@ -4425,7 +4428,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         !confirmNonLatestRegenerate
       ) {
         // server 安全闸命中：本次 regenerate target 不是最新 user，会丢中间消息。
-        // 先把 UI 从乐观截断态拉回真实状态再问用户。
+        // 先把 UI 从乐观截断态拉回真实状态，再开自定义全屏 modal 等用户确认（不用原生 window.confirm）。
         try {
           const reloadResponse = await fetch(buildConversationGetUrl(streamConvId), {
             headers: getAuthHeaders(),
@@ -4439,30 +4442,13 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
             }
           }
         } catch (_e) { /* ignore reload errors */ }
-        const d = error.detail;
-        const lines = [
-          '这次重新回复的不是最新一条 user 消息，会丢掉中间所有消息。',
-          '',
-          `要重新回复的：${d.target_preview || '(无预览)'}`,
-          `当前最新 user：${d.latest_preview || '(无预览)'}`,
-          `会丢掉 ${d.messages_to_drop != null ? d.messages_to_drop : '?'} 条消息。`,
-          '',
-          '确定继续吗？',
-        ];
-        const ok = typeof window !== 'undefined' && window.confirm(lines.join('\n'));
-        if (ok && conversationIdRef.current === streamConvId) {
-          // 兜底解除当前轮的 loading/streaming（finally 也会做，但 finally 在 await 之后），
-          // 让递归调用通过 loading bail（虽然我们也给了 confirmNonLatestRegenerate 豁免）
-          if (outboundStreamAbortRef.current === streamAc) outboundStreamAbortRef.current = null;
-          setLoading(false);
-          setStreaming(false);
-          setStreamingFromResume(false);
-          setCurrentAssistantBlocks([]);
-          setThinkingStatus('');
-          await handleRegenerateRef.current?.(afterUserIndex, editedPayload, {
-            confirmNonLatestRegenerate: true,
+        if (conversationIdRef.current === streamConvId) {
+          setRegenConfirmRequest({
+            detail: error.detail,
+            afterUserIndex,
+            editedPayload,
+            convId: streamConvId,
           });
-          return;
         }
       } else {
         console.error('重新回答失败:', error);
@@ -4696,6 +4682,74 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         initialIndex={0}
         agentLabel={composerAgentLabel}
       />
+      {regenConfirmRequest ? (
+        <div
+          className="regen-confirm-backdrop"
+          role="presentation"
+          onMouseDown={(e) => { if (e.target === e.currentTarget) setRegenConfirmRequest(null); }}
+        >
+          <div
+            className="regen-confirm-card"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="regen-confirm-title"
+          >
+            <h3 id="regen-confirm-title" className="regen-confirm-title">
+              重新回复的不是最新一条消息
+            </h3>
+            <p className="regen-confirm-lead">
+              继续会丢掉中间的{' '}
+              <strong>
+                {regenConfirmRequest.detail.messages_to_drop != null
+                  ? regenConfirmRequest.detail.messages_to_drop
+                  : '?'}
+              </strong>{' '}
+              条消息。
+            </p>
+            <div className="regen-confirm-rows">
+              <div className="regen-confirm-row">
+                <span className="regen-confirm-row-label">要重新回复的</span>
+                <span className="regen-confirm-row-text">
+                  {regenConfirmRequest.detail.target_preview || '(无预览)'}
+                </span>
+              </div>
+              <div className="regen-confirm-row">
+                <span className="regen-confirm-row-label">当前最新 user</span>
+                <span className="regen-confirm-row-text">
+                  {regenConfirmRequest.detail.latest_preview || '(无预览)'}
+                </span>
+              </div>
+            </div>
+            <p className="regen-confirm-hint">
+              被丢的消息仍以 orphan 形式留在服务器（不会真删），但 UI 不再展示，恢复需走单独的运维流程。
+            </p>
+            <div className="regen-confirm-actions">
+              <button
+                type="button"
+                className="regen-confirm-btn regen-confirm-btn--cancel"
+                onClick={() => setRegenConfirmRequest(null)}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="regen-confirm-btn regen-confirm-btn--proceed"
+                onClick={() => {
+                  const payload = regenConfirmRequest;
+                  setRegenConfirmRequest(null);
+                  void handleRegenerateRef.current?.(
+                    payload.afterUserIndex,
+                    payload.editedPayload,
+                    { confirmNonLatestRegenerate: true },
+                  );
+                }}
+              >
+                确认丢弃并重新回复
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
       <div className="chat-main">
         {routeFlowtaskProjectId ? (
           <FlowtaskProjectDetailPage
