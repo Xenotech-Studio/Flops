@@ -1738,11 +1738,14 @@ html[data-theme="dark"] .cowriter-doc-pane-close:hover {
 }
 
 .chat-header-title-row h2,
-.chat-header-title-button {
+.chat-header-title-container {
   margin: 0;
   flex: 0 1 auto;
   min-width: 0;
   max-width: min(100%, 28rem);
+}
+
+.chat-header-title-row h2 {
   font-size: var(--text-lg);
   font-weight: var(--font-weight-semibold);
   color: var(--color-text-strong);
@@ -1751,27 +1754,64 @@ html[data-theme="dark"] .cowriter-doc-pane-close:hover {
   white-space: nowrap;
 }
 
-.chat-header-title-button {
+/* 原地编辑标题：复用 EditableTitle 组件，CSS 与 FlowDoc 编辑器 chrome 解耦，
+   按 chat-header 尺寸单独定义；不能直接套 .doc-title-display（那是 40px 大标题）。 */
+.chat-header-title-container {
   display: block;
-  text-align: left;
+}
+
+.chat-header-title-display {
+  margin: 0;
+  padding: 2px 6px;
   font-family: inherit;
-  line-height: inherit;
-  background: none;
-  border: none;
-  padding: 0;
-  cursor: pointer;
+  font-size: var(--text-lg);
+  font-weight: var(--font-weight-semibold);
+  color: var(--color-text-strong);
+  line-height: 1.4;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   border-radius: var(--radius-sm);
+  cursor: text;
+  outline: none;
+  transition: background-color 0.12s ease;
 }
 
-.chat-header-title-button:hover:not(:disabled) {
-  color: var(--color-text);
-  text-decoration: underline;
-  text-underline-offset: 3px;
+.chat-header-title-display:hover {
+  background-color: rgba(0, 0, 0, 0.04);
 }
 
-.chat-header-title-button:disabled {
-  cursor: default;
-  opacity: 0.85;
+.chat-header-title-display:focus {
+  background-color: rgba(0, 0, 0, 0.06);
+  /* focus 时取消 ellipsis 让用户能看到完整内容；overflow 仍 hidden，浏览器会随光标自动横滚 */
+  text-overflow: clip;
+}
+
+.chat-header-title-display.empty:not(:focus)::before {
+  content: attr(data-placeholder);
+  color: var(--color-text-muted);
+  pointer-events: none;
+}
+
+/* loading / 落地页 placeholder：与编辑态视觉对齐但不可交互 */
+.chat-header-title-display--loading,
+.chat-header-title-display--placeholder {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: min(100%, 28rem);
+  margin: 0;
+  padding: 2px 6px;
+  font-size: var(--text-lg);
+  font-weight: var(--font-weight-semibold);
+  color: var(--color-text-strong);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  opacity: 0.7;
+}
+
+.chat-header-title-display--loading {
+  font-style: italic;
 }
 
 .header-actions {

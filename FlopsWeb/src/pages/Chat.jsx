@@ -65,6 +65,7 @@ import { DocTreeManager } from '../tree/DocTreeManager.js';
 import ConversationInfoModal from '../components/ConversationInfoModal';
 import ConversationDiagModal from '../components/ConversationDiagModal';
 import ConversationHeaderMenu from '../components/ConversationHeaderMenu';
+import EditableTitle from '../components/EditableTitle.jsx';
 import AccountMenu from '../components/AccountMenu';
 import ModelPicker from '../components/ModelPicker';
 import ThinkingStrengthPicker from '../components/ThinkingStrengthPicker';
@@ -2291,6 +2292,48 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       encrypted: Boolean(conversation.encrypted),
     });
   }, [conversationId, conversationFetchLoading, conversation]);
+
+  /**
+   * 顶栏标题原地编辑后保存：POST /api/conversations/{id}/title。
+   * 成功后 server 会在 conv meta 上打 title_user_set=true，自动起名 agent 从此跳过此对话。
+   * EditableTitle 约定：throw 即触发回滚到上一次保存值（见 EditableTitle.jsx handleSave catch）。
+   */
+  const handleSaveConvTitle = useCallback(
+    async (newTitle) => {
+      const cid = conversationId;
+      if (!cid || !conversation) throw new Error('对话未就绪');
+      const trimmed = String(newTitle || '').trim();
+      if (!trimmed) throw new Error('标题不能为空');
+
+      const body = { title: trimmed };
+      if (conversation.encrypted) {
+        const kc = getCachedKConv(cid);
+        if (!kc) throw new Error('加密对话需要本机 K_conv 才能改名');
+        try {
+          const pub = await getTransportPubkey();
+          body.k_conv_wire = wrapKConvForWire(kc, pub);
+        } catch {
+          throw new Error('加密对话改名失败：本机无法包装密钥');
+        }
+      }
+      const res = await fetch(`${API_BASE}/conversations/${encodeURIComponent(cid)}/title`, {
+        method: 'POST',
+        headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      if (!res.ok) {
+        let detail = '';
+        try { detail = (await res.json()).detail || ''; } catch { /* ignore */ }
+        throw new Error(detail || `保存标题失败 (${res.status})`);
+      }
+      setConversation((prev) => (prev ? { ...prev, title: trimmed, title_user_set: true } : prev));
+      // 侧栏 ConversationList 监听这俩事件刷新列表（详见 ConversationList.jsx useEffect）
+      try {
+        window.dispatchEvent(new CustomEvent('conversation-updated', { detail: { id: cid } }));
+      } catch { /* ignore */ }
+    },
+    [conversationId, conversation, getAuthHeaders],
+  );
 
   const conversationAttachmentsList = useMemo(
     () => (conversationAttachmentsMap ? Array.from(conversationAttachmentsMap.values()) : []),
@@ -4595,15 +4638,22 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         <div className="chat-header">
           <div className="chat-header-title-block">
             <div className="chat-header-title-row">
-              <button
-                type="button"
-                className="chat-header-title-button"
-                onClick={openConversationInfoFromHeader}
-                disabled={!conversationId || conversationFetchLoading || !conversation}
-                title={conversationId ? '查看对话信息' : undefined}
-              >
-                {conversationFetchLoading && conversationId ? '加载中…' : conversation?.title || '新对话'}
-              </button>
+              {/* 原地编辑标题：失焦保存。详情弹窗已挪到右上角 ⋯ 菜单 onOpenInfo。
+                  encrypted 对话保存时会把 K_conv 包成 k_conv_wire 一起发，让 server 重加密 title。
+                  保存成功后 server 打 title_user_set 标记，自动起名 agent 不再覆盖。 */}
+              {conversationFetchLoading && conversationId ? (
+                <div className="chat-header-title-display chat-header-title-display--loading">加载中…</div>
+              ) : conversationId && conversation ? (
+                <EditableTitle
+                  title={conversation.title || ''}
+                  onSave={handleSaveConvTitle}
+                  placeholder="新对话"
+                  className="chat-header-title-container"
+                  titleClassName="chat-header-title-display"
+                />
+              ) : (
+                <div className="chat-header-title-display chat-header-title-display--placeholder">新对话</div>
+              )}
               {/* 加密对话标识：title 右边一个小绿锁，hover 看提示 */}
               {conversation && conversation.encrypted && conversationId && !conversationFetchLoading && (
                 <span

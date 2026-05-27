@@ -3,6 +3,8 @@
     "version": "0.1.5",
     "date": "2026-05-27",
     "changes": [
+      "对话标题：新增 POST /title API + title_user_set 标记，用户手动改名后自动起名 agent 不再覆盖",
+      "改名 / 移动归属（FlowTask 项目 / 文件夹）不再 bump updated_at：元数据整理动作不影响侧栏按时间排序",
       "模型清单加 Qwen 3.7 Max（dashscope/qwen3.7-max，1M 上下文 + thinking + 显式 Context Cache）",
       "对话标题自动起名：提示词加正反例 + 元词黑名单，更新门槛抬高，不爱乱改名",
       "agent 自己看本地图:local_read_file 命中 png/jpg/gif/webp 自动转 COS + isMeta image_url 注入",

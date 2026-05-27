@@ -261,7 +261,8 @@ async def assign_conversation_flowtask_project(
     # 改 project（含移出）一律清空 folder 归属，避免悬挂。
     if prev_pid != target_pid:
         meta_obj.pop("flowtask_folder_id", None)
-    meta_obj["updated_at"] = datetime.now().isoformat()
+    # 故意不更新 updated_at：改归属属于元数据整理，不算对话本体活动，
+    # 避免侧栏（按 updated_at 倒序）把刚移动的老对话拽到顶部。
     app_state.redis_client_user.set(key, json.dumps(meta_obj, ensure_ascii=False))
 
     # 维护反向索引
@@ -614,7 +615,8 @@ async def place_conversation_in_project_and_folder(
         meta_obj.pop("flowtask_folder_id", None)
     else:
         meta_obj["flowtask_folder_id"] = new_fid
-    meta_obj["updated_at"] = datetime.now().isoformat()
+    # 故意不更新 updated_at：改归属属于元数据整理，不算对话本体活动，
+    # 避免侧栏（按 updated_at 倒序）把刚移动的老对话拽到顶部。
     app_state.redis_client_user.set(key, json.dumps(meta_obj, ensure_ascii=False))
 
     # 维护反向索引
