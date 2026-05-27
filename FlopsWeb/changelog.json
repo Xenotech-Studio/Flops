@@ -1,8 +1,10 @@
 [
   {
     "version": "0.1.6",
-    "date": "2026-05-22",
+    "date": "2026-05-27",
     "changes": [
+      "重构：客户端消息加密层从 userSystem 搬到 chat-ui（K_conv / K_agent / 消息字段解密 / SSE encrypted_chunk）；userSystem 回归只管 SRP 登录 + K_user",
+      "修：加密对话流完后思考过程渲染不出来（前端解密名单漏 reasoning_*）",
       "FlowDoc 表格：cell 升级为 mini-doc（任意块 + 嵌套）；块可拖入；+ 菜单建表 / 转表；把手按块 hover；老 cell 自动升级；复杂表 md 走 HTML round-trip",
       "修：FlowDoc 拖块时蓝色落点指示线在 Cowriter 多文档场景偶尔丢失",
       "FlowDoc 表格：列宽可拉超出视口，整表横滚 + 顶部 chrome 跟随横滚",

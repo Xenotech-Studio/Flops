@@ -47,14 +47,15 @@ import {
   COLOR_THEME_SYSTEM,
 } from '../utils/colorTheme.js';
 import SettingsSkillsSection from './SettingsSkillsSection.jsx';
+import { getTransportPubkey } from '../userSystem/index.js';
+// 客户端消息加密原语已从 userSystem 搬到 chat-ui(K_agent / AES primitive)。
 import {
   base64ToBytes,
   deriveKAgentFromBlob,
   getCachedKAgent,
   setCachedKAgent,
   wrapKAgentForWire,
-  getTransportPubkey,
-} from '../userSystem/index.js';
+} from '../flops-chat-ui';
 import './Settings.css';
 
 /**

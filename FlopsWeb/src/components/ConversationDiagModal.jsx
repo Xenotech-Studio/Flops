@@ -1,13 +1,14 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { authStorage } from '../userSystem/index.js';
+// 客户端消息加密原语 → chat-ui(K_conv/K_agent cache、AES primitive、derive helpers)。
 import {
-  authStorage,
   base64ToBytes,
   bytesToBase64,
   deriveKAgentFromBlob,
   getCachedKAgent,
   getCachedKConv,
   setCachedKAgent,
-} from '../userSystem/index.js';
+} from '../flops-chat-ui';
 import './ConversationDiagModal.css';
 
 const DIAG_BLOB_PREFIX = 'flops-diag:v1:';

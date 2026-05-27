@@ -12,13 +12,14 @@
  * 复用 module-level K_conv cache，多次刷新不重派。
  */
 
+// K_conv 派生 / cache / AES primitive 已搬到 chat-ui;userSystem 只剩 K_user 域。
 import {
   deriveKConvFromBlob,
   getCachedKConv,
   setCachedKConv,
   base64ToBytes,
   aesGcmDecrypt,
-} from '../userSystem/index.js';
+} from '../flops-chat-ui';
 
 export function decryptConvListTitles(list) {
   if (!Array.isArray(list) || list.length === 0) return list;
