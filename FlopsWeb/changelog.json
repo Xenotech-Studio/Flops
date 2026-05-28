@@ -7,7 +7,7 @@
       "浏览器标签页标题随当前对话标题更新（/c/xxx 页面）",
       "修：对话末尾有未结对 tool_call 时，整页渲染崩 (group[i+1+j].rawIndex on undefined)",
       "助手 markdown 支持 LaTeX 公式（KaTeX 渲染 $ / $$ 与 \\( \\) / \\[ \\]）",
-      "聊天页整片区域接收文件拖拽作为附件（拖入时才浮出落区遮罩，松开自动入队上传）",
+      "聊天页接收文件拖拽 / 粘贴作为附件（拖入浮出落区遮罩；剪贴板含图片 / 文件粘贴即入队上传）",
       "对话续聊：header ⋯ 菜单 + 列表 hover 图标新建续聊对话，整段克隆 + 独立 K_conv，顶栏带来自 X tag 一跳回源",
       "修：打字时消息列表瞬间下滑（composer 长高 pin-to-bottom 阈值 100px→4px，只在严格贴底才 pin）",
       "重新回复 user 索引：前端按非 isMeta 计数，与 server 对齐（之前算上 @引用 等 isMeta，导致 after_user_index 解读偏移）",
