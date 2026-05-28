@@ -67,6 +67,7 @@ import MiniSlateComposer from '../components/MiniSlateComposer.jsx';
 import CowriterDocPane from '../components/CowriterDocPane.jsx';
 import CowriterFlowDocTreeSidebar from '../components/CowriterFlowDocTreeSidebar.jsx';
 import { DocTreeManager } from '../tree/DocTreeManager.js';
+import { peekFlowdocTxItemName } from '../flowdoc/txItemSharedFetch.js';
 import ConversationInfoModal from '../components/ConversationInfoModal';
 import ConversationDiagModal from '../components/ConversationDiagModal';
 import ConversationHeaderMenu from '../components/ConversationHeaderMenu';
@@ -5080,7 +5081,11 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
             )}
           </div>
         </div>
-        <FlowDocItemMetaProvider conversationId={conversationId} getAuthHeaders={getAuthHeaders}>
+        <FlowDocItemMetaProvider
+          conversationId={conversationId}
+          getAuthHeaders={getAuthHeaders}
+          peekItemName={peekFlowdocTxItemName}
+        >
           <>
           <div
             ref={chatBodyRef}

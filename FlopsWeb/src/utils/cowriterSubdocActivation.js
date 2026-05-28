@@ -1,4 +1,5 @@
 import { fetchFlowdocTxItemGetJson, purgeFlowdocTxItem } from '../flowdoc/txItemSharedFetch.js';
+import { purgeCowriterDocItemSnapshot } from '../flowdoc/cowriterDocItemSnapshot.js';
 import { purgeFlowDocItemTitleCache } from '../flops-chat-ui/ToolBlock/useFlowDocItemTitle.js';
 
 /** Agent 创建/删除/promote subdoc 后刷新 Paper 顶栏胶囊（与 FlowDoc FlopsFullChatPanel 一致） */
@@ -72,6 +73,7 @@ export function dispatchDocTitleUpdatedForToolResult(toolName, rawResult) {
   if (!docId) return;
   purgeFlowdocTxItem(docId);
   purgeFlowDocItemTitleCache(docId);
+  purgeCowriterDocItemSnapshot(docId);
   window.dispatchEvent(new CustomEvent('docTitleUpdated', { detail: { docId } }));
 }
 
