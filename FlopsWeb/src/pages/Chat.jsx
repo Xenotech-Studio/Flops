@@ -4829,30 +4829,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   }, [contextCompressPlacement]);
 
   return (
-    <div
-      className={`chat-container${isFileDragging && !routeFlowtaskProjectId ? ' chat-container--file-dragging' : ''}`}
-      onDragEnter={onChatPageDragEnter}
-      onDragOver={onChatPageDragOver}
-      onDragLeave={onChatPageDragLeave}
-      onDrop={onChatPageDrop}
-    >
-      {isFileDragging && !routeFlowtaskProjectId ? (
-        <div className="chat-file-drop-overlay" aria-hidden="true">
-          <div className="chat-file-drop-overlay__card">
-            <div className="chat-file-drop-overlay__icon" aria-hidden="true">
-              <svg viewBox="0 0 24 24" width="32" height="32" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
-                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-                <polyline points="17 8 12 3 7 8" />
-                <line x1="12" y1="3" x2="12" y2="15" />
-              </svg>
-            </div>
-            <div className="chat-file-drop-overlay__title">松开以添加为附件</div>
-            <div className="chat-file-drop-overlay__hint">
-              图片走多模态；其它文件上传后以 URL 形式附带
-            </div>
-          </div>
-        </div>
-      ) : null}
+    <div className="chat-container">
       <div
         className={`conversation-list-shell${
           conversationSidebarResizing ? ' conversation-list-shell--resizing' : ''
@@ -4916,7 +4893,30 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
           }
         }}
       />
-      <div className="chat-main">
+      <div
+        className={`chat-main${isFileDragging && !routeFlowtaskProjectId ? ' chat-main--file-dragging' : ''}`}
+        onDragEnter={onChatPageDragEnter}
+        onDragOver={onChatPageDragOver}
+        onDragLeave={onChatPageDragLeave}
+        onDrop={onChatPageDrop}
+      >
+        {isFileDragging && !routeFlowtaskProjectId ? (
+          <div className="chat-file-drop-overlay" aria-hidden="true">
+            <div className="chat-file-drop-overlay__card">
+              <div className="chat-file-drop-overlay__icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="32" height="32" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                  <polyline points="17 8 12 3 7 8" />
+                  <line x1="12" y1="3" x2="12" y2="15" />
+                </svg>
+              </div>
+              <div className="chat-file-drop-overlay__title">松开以添加为附件</div>
+              <div className="chat-file-drop-overlay__hint">
+                图片走多模态；其它文件上传后以 URL 形式附带
+              </div>
+            </div>
+          </div>
+        ) : null}
         {routeFlowtaskProjectId ? (
           <FlowtaskProjectDetailPage
             projectId={routeFlowtaskProjectId}
