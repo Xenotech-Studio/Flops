@@ -1,31 +1,34 @@
 [
   {
-    "version": "0.1.5",
+    "version": "0.1.7",
     "date": "2026-05-28",
     "changes": [
-      "FlowDoc 工具收敛到 doc_* 命名前缀；新增 doc_update_meta 改标题（patch 风格，留 icon / cover 等扩展位）",
-      "flops_refs 选区携 host_doc_id/host_title，paper 内嵌 doc 引用给模型附宿主上下文提示",
-      "非视觉模型接手含 image_url 历史时,请求 sanitize 替换为文字占位 (切回视觉模型仍可见原图)",
-      "对话续聊：POST /api/conversations/:cid/continue 整段 fork 出新对话，独立 K_conv（child meta 存 wrapped_parent_kconv 兜底），tool_call 孤儿 / 空消息 / error 标记 trim；Title agent 在 forked 后 user 续 <3 条时跳过",
-      "加密对话 hot-reload 续命：K_conv 经内核 keystash 跨进程取回，无需 client",
-      "regenerate 加固：非最新 user 触发 409 二次确认 + 消息存储改 parent-pointer 树（不再硬删，留 orphan，conv 级删除才真清；老对话首次保存静默补 _parent_msg_id；_write_messages 把 _msg_id 回写到 in-memory dict，避免一次响应内多次 save 给同一条消息反复发新 id 留 orphan）",
-      "对话标题：新增 POST /title API + title_user_set 标记，用户手动改名后自动起名 agent 不再覆盖",
-      "改名 / 移动归属（FlowTask 项目 / 文件夹）不再 bump updated_at：元数据整理动作不影响侧栏按时间排序",
-      "模型清单加 Qwen 3.7 Max（dashscope/qwen3.7-max，1M 上下文 + thinking + 显式 Context Cache）",
-      "对话标题自动起名：提示词加正反例 + 元词黑名单，更新门槛抬高，不爱乱改名",
-      "agent 自己看本地图:local_read_file 命中 png/jpg/gif/webp 自动转 COS + isMeta image_url 注入",
-      "FlowDoc edit_doc_as_md 兜底：剥掉 agent 把 JSON 协议层 `\\\"` 错带进 old_string 的多余反斜杠（不动 markdown 真用得到的 `\\*` `\\_` 等转义），同时提示词补 JSON-escape vs Markdown-escape 的辨析 + 并发编辑姿势",
-      "FlowDoc 工具系统提示词扩 Markdown 协议章：块分隔、不过度转义下划线、表格 ID 注释（`<!-- flowdoc-table-id:... -->` 是元数据要保留）等硬性约定",
-      "FlowDoc 编辑写回强制 snapshot 落库（修服务端谎报 success 的静默失败），暂停 patch_doc_as_md",
-      "对话压缩升级：换主模型 + 重头生成 + 保留 raw 尾 + 质量门 + tool 结果回注",
-      "修：设置页加密 agent 的查看 / 编辑（/api/agentf 接 X-Flops-K-Agent-Wire header）",
-      "修：FlowTask 项目详情页对话列表 title 本地解密（与侧栏一致）",
-      "修：legacy reconcile 路径同款 ciphertext 防御（dormant 但同班 bug）",
-      "修：memstew 在 K_agent 缺失时把加密 memory 当空，用首次写入模式顶掉真实数据；memory tools 现在拒绝该情况",
-      "修：ensure_agent_soul_file_exists 把加密 soul 误判为空触发 seed 写入 → 500（create-conv 阻塞）",
-      "修：对话列表漏传 encrypted / title_ciphertext / k_conv_blob，客户端解不开 title",
-      "修：listing 路径误删加密 agent（K_agent 不在 → 把 soul_ciphertext 当空 soul GC）",
-      "FlowDoc 锚点编辑：prefix+suffix 唯一锁段替换；重叠/到 EOF 错姿势自动救并 warn"
+      "对话续聊：整段 fork 出新对话，独立 K_conv，孤儿 / error 标记 trim",
+      "FlowDoc 工具命名收敛到 doc_* 前缀；新增 doc_update_meta 改标题",
+      "非视觉模型 sanitize 含图历史",
+      "Cowriter 选区引用携宿主 paper 上下文（host_doc_id / host_title）"
+    ]
+  },
+  {
+    "version": "0.1.6",
+    "date": "2026-05-27",
+    "changes": [
+      "Regenerate 加固：非最新 user 触发 409 二次确认 + 消息存储改 parent-pointer 树",
+      "对话标题：用户改名后 AI 不再覆盖；起名提示词更保守；元数据动作不抖侧栏排序",
+      "加密对话 hot-reload 续命：K_conv 经内核 keystash 跨进程取回",
+      "模型清单加 Qwen 3.7 Max（1M + thinking + Context Cache）",
+      "agent 看本地图"
+    ]
+  },
+  {
+    "version": "0.1.5",
+    "date": "2026-05-22",
+    "changes": [
+      "FlowDoc 新增 anchor 锚点锁段编辑；写回不再静默失败",
+      "FlowDoc 系统提示词扩 Markdown 协议章 + JSON-leak 转义兜底",
+      "加密 wire 补全：agentf 接 K_agent-Wire；对话列表传 ciphertext；FlowTask title 本地解密",
+      "加密 read 路径修：memstew 拒空写、soul seed 误写阻塞、listing GC 不误删加密 agent",
+      "对话压缩升级：换主模型 + 重头生成 + 保留 raw 尾 + 质量门 + tool 结果回注"
     ]
   },
   {
