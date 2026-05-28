@@ -1447,6 +1447,64 @@ def _vision_capability_ok_response(test_kind: str, flat: Dict[str, Any]) -> Dict
 
 
 # ---------------------------------------------------------------------------
+# 非视觉模型接手含 image_url 的历史时:替换为文字占位,避免供应商对未声明视觉
+# 能力的模型直接 400 / 500。视觉判定 = image_understanding 或 text_reading 任一
+# supports=True(看图、读图中文字任一具备即可)。仅作请求时 sanitize,不写回持久化
+# messages —— 之后再切回视觉模型,原 image_url 还在,模型仍能看。
+_NONVISION_IMAGE_PLACEHOLDER_TEXT = (
+    "[图片已隐藏 — 当前模型不支持视觉,无法显示原图;切回支持视觉的模型后可重新查看]"
+)
+
+
+def _strip_image_url_parts_for_nonvision_model(
+    messages: List[Any], model_id: str
+) -> List[Any]:
+    """非视觉模型时把所有 message.content 里的 image_url part 替换成文字占位。
+
+    视觉判定走 _get_model_vision_capabilities;任一分支 supports=True 即视觉,
+    本函数 no-op 原样返回输入 list(零拷贝)。无 image_url 的消息亦原样返回。
+    """
+    caps = _get_model_vision_capabilities(model_id)
+    if caps.get("image_understanding", {}).get("supports") or caps.get("text_reading", {}).get("supports"):
+        return messages
+
+    def _is_image_part(p: Any) -> bool:
+        return isinstance(p, dict) and p.get("type") == "image_url"
+
+    # quick scan 先决定要不要拷
+    has_any = False
+    for m in messages:
+        if not isinstance(m, dict):
+            continue
+        c = m.get("content")
+        if isinstance(c, list) and any(_is_image_part(p) for p in c):
+            has_any = True
+            break
+    if not has_any:
+        return messages
+
+    out: List[Any] = []
+    for m in messages:
+        if not isinstance(m, dict):
+            out.append(m)
+            continue
+        c = m.get("content")
+        if not isinstance(c, list) or not any(_is_image_part(p) for p in c):
+            out.append(m)
+            continue
+        new_parts: List[Any] = []
+        for p in c:
+            if _is_image_part(p):
+                new_parts.append({"type": "text", "text": _NONVISION_IMAGE_PLACEHOLDER_TEXT})
+            else:
+                new_parts.append(p)
+        new_msg = dict(m)
+        new_msg["content"] = new_parts
+        out.append(new_msg)
+    return out
+
+
+# ---------------------------------------------------------------------------
 # 工具流式：封装边界（给后续维护者）
 #
 # 【框架统一负责】聊天 / test/stream 对前端的协议：每条工具调用固定先发 tool_result_chunk
@@ -14987,6 +15045,9 @@ async def chat_stream(
                         )
                         dashscope_explicit_cache_attempted = _cm_after_dash is not msgs_before_context_cache
                         call_messages = wire_assistant_messages_for_model(model_for_user, _cm_after_dash)
+                        # 非视觉模型接手含 image_url 的历史 → 把图片 part 全换成文字占位,
+                        # 否则部分供应商对未声明视觉能力的模型直接 400/500;视觉模型 no-op。
+                        call_messages = _strip_image_url_parts_for_nonvision_model(call_messages, model_for_user)
 
                         _omit_tools_for_vision = _vision_multimodal_step0_should_omit_tools(step, call_messages)
                         _tools_for_request = [] if _omit_tools_for_vision else available_tools
