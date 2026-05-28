@@ -20,6 +20,19 @@ function pruneRecentJson(now) {
  * @param {{ baseUrl: string, itemId: string, conversationQuery: string, getAuthHeaders?: () => Record<string, string> }} opts
  * conversationQuery：'' 或 '?conversation_id=...'
  */
+/**
+ * 清掉某 itemId 的 8s TTL 缓存（所有 base/conversation 维度），让下一次 fetch 真打网络。
+ * 用于 doc_update_meta 等服务端改 meta 后的强制刷新。
+ */
+export function purgeFlowdocTxItem(itemId) {
+  const iid = String(itemId ?? '').trim()
+  if (!iid) return
+  for (const key of [...recentJsonByKey.keys()]) {
+    const parts = key.split('\0')
+    if (parts[1] === iid) recentJsonByKey.delete(key)
+  }
+}
+
 export async function fetchFlowdocTxItemGetJson({ baseUrl, itemId, conversationQuery, getAuthHeaders }) {
   const iid = String(itemId ?? '').trim()
   if (!iid) throw new Error('item id required')

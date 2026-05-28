@@ -8,7 +8,7 @@ import WebPageEditor from '../flowdoc-editor-core/WebPageEditor.jsx';
 import DocumentBlockEditor from '../flowdoc-editor-core/DocumentBlockEditor.jsx';
 import { FastapiWSProvider } from '../flowdoc-editor-core/SyncProvider.js';
 import { DocTreeManager } from '../tree/DocTreeManager.js';
-import { formatFlowDocCardHeaderTitle, useFlowDocItemTitle } from '../flops-chat-ui';
+import { useFlowDocItemTitle } from '../flops-chat-ui';
 import CowriterFlowDocTreeSidebar from './CowriterFlowDocTreeSidebar.jsx';
 import FlowDocToast from './FlowDocToast.jsx';
 import { normalizeCowriterChromeTextPreset } from '../utils/cowriterEditorChromePreset.js';
@@ -79,7 +79,8 @@ function CowriterDocTabSegment({ docId, conversationId, isActive, onSelect, onCl
   const label = useMemo(() => {
     const o = typeof labelOverride === 'string' ? labelOverride.trim() : '';
     if (o) return o;
-    return formatFlowDocCardHeaderTitle(resolvedName, docId) || docId || '—';
+    const trimmed = resolvedName && String(resolvedName).trim() ? String(resolvedName).trim() : '';
+    return trimmed || docId || '—';
   }, [labelOverride, resolvedName, docId]);
 
   return (
