@@ -33,6 +33,31 @@ export function purgeFlowdocTxItem(itemId) {
   }
 }
 
+/**
+ * 同会话内 Cowriter 刚 GET 过 tx/item，聊天工具卡可以直接拿 item.name 当 seed，不必另打 tree/item。
+ * 不区分 base/conversation：跨维度只要拿到任意一条已知 name 就好。
+ * @returns {string | null}
+ */
+export function peekFlowdocTxItemName(itemId) {
+  const iid = String(itemId ?? '').trim()
+  if (!iid) return null
+  let bestName = null
+  let bestT = 0
+  for (const [key, value] of recentJsonByKey) {
+    const parts = key.split('\0')
+    if (parts[1] !== iid) continue
+    const t = Number(value?.t) || 0
+    if (t <= bestT) continue
+    const nm = value?.data?.item?.name
+    if (nm == null) continue
+    const s = String(nm).trim()
+    if (!s) continue
+    bestName = s
+    bestT = t
+  }
+  return bestName
+}
+
 export async function fetchFlowdocTxItemGetJson({ baseUrl, itemId, conversationQuery, getAuthHeaders }) {
   const iid = String(itemId ?? '').trim()
   if (!iid) throw new Error('item id required')

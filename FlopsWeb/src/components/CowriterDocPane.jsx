@@ -14,6 +14,10 @@ import FlowDocToast from './FlowDocToast.jsx';
 import { normalizeCowriterChromeTextPreset } from '../utils/cowriterEditorChromePreset.js';
 import { isCowriterCreateDraftDocId } from '../utils/cowriterCreateDocDraft.js';
 import { normalizeSubdocRefs } from '../utils/subdocsMeta.js';
+import {
+  readCowriterDocItemSnapshot,
+  writeCowriterDocItemSnapshot,
+} from '../flowdoc/cowriterDocItemSnapshot.js';
 
 const FLOWDOC_ORIGIN =
   typeof import.meta !== 'undefined' && import.meta.env?.VITE_FLOWDOC_WEB_ORIGIN
@@ -177,16 +181,50 @@ function CowriterConnectedDocSession({
     [getAuthHeaders, conversationId, treeBase],
   );
 
-  const [docKind, setDocKind] = useState('loading');
-  const [paperPdfUrl, setPaperPdfUrl] = useState('');
-  const [paperMeta, setPaperMeta] = useState(null);
+  /**
+   * 上次见过的 item type / name / meta，按 docId 维度落 localStorage（cowriterDocItemSnapshot）。
+   * key={docId} 时 useState 初始化只跑一次；同一文档重开走 seed，跳过"正在加载文档…"占位，
+   * 背景 getItem 回来再对账 / 写回快照。
+   */
+  const seedSnapshot = useMemo(() => {
+    if (!id) return null;
+    const snap = readCowriterDocItemSnapshot(id);
+    if (!snap) return null;
+    if (snap.type === 'paper' || snap.type === 'document') return snap;
+    return null;
+  }, [id]);
+
+  const [docKind, setDocKind] = useState(() => {
+    if (!seedSnapshot) return 'loading';
+    return seedSnapshot.type === 'paper' ? 'paper' : 'rich';
+  });
+  const [paperPdfUrl, setPaperPdfUrl] = useState(() => {
+    if (seedSnapshot?.type !== 'paper') return '';
+    const m = seedSnapshot.meta || {};
+    return typeof m.pdf_url === 'string' ? m.pdf_url : '';
+  });
+  const [paperMeta, setPaperMeta] = useState(() => {
+    if (seedSnapshot?.type !== 'paper') return null;
+    return seedSnapshot.meta && typeof seedSnapshot.meta === 'object' ? { ...seedSnapshot.meta } : {};
+  });
   const [docLoadError, setDocLoadError] = useState('');
   /** 树 API 已解析的富文本书名，传入 RichEditor 避免与 getItem(id) 重复请求 */
-  const [richDocTreeTitle, setRichDocTreeTitle] = useState(null);
+  const [richDocTreeTitle, setRichDocTreeTitle] = useState(() => {
+    if (seedSnapshot?.type !== 'document') return null;
+    const n = seedSnapshot.name;
+    return n != null && String(n).trim() ? String(n).trim() : null;
+  });
   /** Paper 主文档自身在树里的名字；用于内嵌 doc 选区引用时给出宿主标题 */
-  const [paperHostTitle, setPaperHostTitle] = useState(null);
+  const [paperHostTitle, setPaperHostTitle] = useState(() => {
+    if (seedSnapshot?.type !== 'paper') return null;
+    const n = seedSnapshot.name;
+    return n != null && String(n).trim() ? String(n).trim() : null;
+  });
   /** Paper 锚点 meta.subdocs（与 FlowDoc 一致；Cowriter 侧栏不列出 subdoc，但在 Paper 顶栏胶囊展示） */
-  const [anchorSubdocs, setAnchorSubdocs] = useState([]);
+  const [anchorSubdocs, setAnchorSubdocs] = useState(() => {
+    if (seedSnapshot?.type !== 'paper') return [];
+    return normalizeSubdocRefs(seedSnapshot.meta || {});
+  });
   const [subdocActiveTab, setSubdocActiveTab] = useState('main');
   const [subdocNamesById, setSubdocNamesById] = useState({});
   const [nestedPaperPdfUrl, setNestedPaperPdfUrl] = useState('');
@@ -217,51 +255,69 @@ function CowriterConnectedDocSession({
       return undefined;
     }
     let cancelled = false;
-    setDocKind('loading');
+    /*
+     * 有 seedSnapshot 时不重置为 'loading'：让 seeded paper/rich 首帧保持，背景 getItem 回来再对账。
+     * 没 seed 时按老路径走，避免首次打开闪烁。
+     */
+    const hasSeed = !!seedSnapshot;
     setDocLoadError('');
-    setRichDocTreeTitle(null);
-    setPaperHostTitle(null);
     (async () => {
       try {
         const item = await treeManager.getItem(id);
         if (cancelled) return;
+        writeCowriterDocItemSnapshot(id, item);
         const t = item?.type;
         if (t === 'paper') {
           setRichDocTreeTitle(null);
           const nm = item?.name;
-          setPaperHostTitle(nm != null && String(nm).trim() ? String(nm).trim() : null);
+          const nextHost = nm != null && String(nm).trim() ? String(nm).trim() : null;
+          setPaperHostTitle((prev) => (prev === nextHost ? prev : nextHost));
           const meta = item.meta && typeof item.meta === 'object' ? item.meta : {};
-          setPaperPdfUrl(typeof meta.pdf_url === 'string' ? meta.pdf_url : '');
+          const nextPdf = typeof meta.pdf_url === 'string' ? meta.pdf_url : '';
+          setPaperPdfUrl((prev) => (prev === nextPdf ? prev : nextPdf));
           setPaperMeta({ ...meta });
-          setAnchorSubdocs(normalizeSubdocRefs(meta));
-          setDocKind('paper');
+          const nextSubs = normalizeSubdocRefs(meta);
+          setAnchorSubdocs((prev) => {
+            if (
+              prev.length === nextSubs.length &&
+              prev.every((p, i) => p.id === nextSubs[i].id && p.type === nextSubs[i].type)
+            ) {
+              return prev;
+            }
+            return nextSubs;
+          });
+          setDocKind((prev) => (prev === 'paper' ? prev : 'paper'));
         } else if (t === 'document') {
           const nm = item?.name;
-          setRichDocTreeTitle(nm != null && String(nm).trim() ? String(nm).trim() : null);
+          const nextTitle = nm != null && String(nm).trim() ? String(nm).trim() : null;
+          setRichDocTreeTitle((prev) => (prev === nextTitle ? prev : nextTitle));
           setPaperMeta(null);
           setPaperPdfUrl('');
-          setAnchorSubdocs([]);
-          setDocKind('rich');
+          setAnchorSubdocs((prev) => (prev.length === 0 ? prev : []));
+          setPaperHostTitle(null);
+          setDocKind((prev) => (prev === 'rich' ? prev : 'rich'));
         } else {
           setRichDocTreeTitle(null);
           setPaperMeta(null);
           setPaperPdfUrl('');
           setAnchorSubdocs([]);
+          setPaperHostTitle(null);
           setDocKind('unsupported');
         }
       } catch (e) {
-        if (!cancelled) {
-          setRichDocTreeTitle(null);
-          setDocLoadError(e?.message || '加载文档信息失败');
-          setAnchorSubdocs([]);
-          setDocKind('error');
-        }
+        if (cancelled) return;
+        // 有 seed 时保留首帧（用户已能看 / 编辑），背景失败静默；无 seed 才走错误占位
+        if (hasSeed) return;
+        setRichDocTreeTitle(null);
+        setDocLoadError(e?.message || '加载文档信息失败');
+        setAnchorSubdocs([]);
+        setDocKind('error');
       }
     })();
     return () => {
       cancelled = true;
     };
-  }, [id, treeManager, authReady, tokenOk]);
+  }, [id, treeManager, authReady, tokenOk, seedSnapshot]);
 
   useEffect(() => {
     setSubdocActiveTab('main');
@@ -278,16 +334,22 @@ function CowriterConnectedDocSession({
     }
     let cancelled = false;
     (async () => {
+      const entries = await Promise.all(
+        anchorSubdocs.map(async (e) => {
+          try {
+            const it = await treeManager.getItem(e.id);
+            return it ? [e.id, it.name || '无标题'] : null;
+          } catch {
+            return null;
+          }
+        }),
+      );
+      if (cancelled) return;
       const next = {};
-      for (const e of anchorSubdocs) {
-        try {
-          const it = await treeManager.getItem(e.id);
-          if (it) next[e.id] = it.name || '无标题';
-        } catch {
-          /* ignore */
-        }
+      for (const ent of entries) {
+        if (ent) next[ent[0]] = ent[1];
       }
-      if (!cancelled) setSubdocNamesById(next);
+      setSubdocNamesById(next);
     })();
     return () => {
       cancelled = true;
