@@ -66,6 +66,17 @@ flops_open_tool_packages: ["/tools/flowdoc", "/tools/web_search"]
 
 若返回内容被截断（`truncated=true`），再按 1-E 的章节列表，依次补读 Introduction、Method/Approach、Experiments、Conclusion（每次调 `doc_paper_read` 时传对应 `section_id` 或 `outline_index`）。
 
+### 2-B' 把 paper 节点标题改成代号
+
+读完正文后**立刻**调用 `doc_update_meta`，参数 `item_id` = 第一步 `doc_id`、`title` = **作者起的 method/system 代号**，把导入时残留的 arxiv ID（如 `2605.15178`）替换成可读名字，**再进入 2-C**。代号挑选规则：
+
+- 论文标题写成 `X: Some Long Description` / `X — ...` / `X (副标题)` 时 **取 X**（典型：`SANA-1.5`、`Lyra 2.0`、`SHARP`、`7DGS`、`Ex4DGS`、`VGGT-Omega`、`SANA-WM`）。
+- 没有显式代号时，从 abstract / 第一段抓 `we propose / introduce / present **X**` 中的 X。
+- 上面两条都拿不到才把全标题（裁到 ~30 字内）当 title；arxiv 裸 ID 是兜底之兜底。
+- 改前**先看一眼 1-C 拿到的同目录 paper 列表**：若该目录现有 paper 节点已统一是代号风格，则**必须**沿用，避免一个文件夹里混用代号 / arxiv ID / 全标题三种风格。
+
+不要把全标题（如 `Fully Explicit Dynamic Gaussian Splatting`）硬塞进节点名——全标题留在 NOTE 正文里足够了，节点名作用只是侧栏速识别。
+
 ### 2-C 写入 NOTE
 
 调用 `write_doc_content`，参数 `doc_id` = 2-A 拿到的 NOTE subdoc id，内容为填写完整的以下**结构**（结构本身见下方代码块，仅用于技能内排版；**写入 subdoc 时**按标题与列表**展开**为正文，**勿**把 Markdown 代码围栏或「模板」二字写进笔记）。
