@@ -10618,10 +10618,18 @@ async def _inbox_sse_notify_conversation_unread(user_id: str, conversation_id: s
     await _inbox_sse_broadcast_line(user_id, line)
 
 
-async def _inbox_sse_notify_sidebar_refresh(user_id: str, reason: str = "structure") -> None:
+async def _inbox_sse_notify_sidebar_refresh(
+    user_id: str,
+    reason: str = "structure",
+    origin_client_instance_id: Optional[str] = None,
+) -> None:
     """通用结构刷新信号：本用户其他标签页收到后 silent 拉一次 conversations / projects / folders。
-    reason 仅作日志 / 调试提示用，前端可不读。"""
-    payload = {"type": "sidebar_refresh", "reason": reason}
+    reason 仅作日志 / 调试提示用，前端可不读。
+    origin_client_instance_id：发起这次写的标签页 id（从 X-Client-Instance-Id 取），客户端比对自家 cid
+    后会 skip 自回显。None 时不带，前端无法 skip（兼容旧客户端 / 服务端内部触发）。"""
+    payload: Dict[str, Any] = {"type": "sidebar_refresh", "reason": reason}
+    if origin_client_instance_id:
+        payload["origin_client_instance_id"] = origin_client_instance_id
     line = f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
     await _inbox_sse_broadcast_line(user_id, line)
 
@@ -12964,7 +12972,8 @@ async def api_admin_flopshub_delete(
 async def create_conversation(
     request: Request,
     user_id: str = Depends(get_current_user_id),
-    x_flops_device_id: str = Header(None, alias="X-Flops-Device-Id")
+    x_flops_device_id: str = Header(None, alias="X-Flops-Device-Id"),
+    x_client_instance_id: Optional[str] = Header(None, alias="X-Client-Instance-Id"),
 ):
     """
     创建新对话。可选 JSON 体：
@@ -13088,9 +13097,11 @@ async def create_conversation(
     else:
         conversation["agent_profile"] = {"agent_id": "", "display_name": "", "call_name": ""}
 
-    # 通知本用户其他标签页：列表里多了一条
+    # 通知本用户其他标签页：列表里多了一条；带上发起方 cid 让自家 SSE 跳过
     try:
-        await _inbox_sse_notify_sidebar_refresh(user_id, "conversation_create")
+        await _inbox_sse_notify_sidebar_refresh(
+            user_id, "conversation_create", x_client_instance_id,
+        )
     except Exception:
         pass
     return conversation
@@ -13835,6 +13846,7 @@ async def post_conversation_title(
     conversation_id: str,
     body: Dict[str, Any] = Body(...),
     user_id: str = Depends(get_current_user_id),
+    x_client_instance_id: Optional[str] = Header(None, alias="X-Client-Instance-Id"),
 ):
     """用户在 chat 顶栏手动改名后写入：覆盖 title 并打上 title_user_set 标记，从此自动起名 agent 不再覆盖。
     加密对话需带 k_conv_wire（与 chat_v2 同款 transport-encrypted K_conv），server 用它把新明文 title 重加密。
@@ -13896,7 +13908,9 @@ async def post_conversation_title(
                 pass
 
     try:
-        await _inbox_sse_notify_sidebar_refresh(user_id, "conversation_title")
+        await _inbox_sse_notify_sidebar_refresh(
+            user_id, "conversation_title", x_client_instance_id,
+        )
     except Exception:
         pass
     return {"ok": True, "title": new_title, "title_user_set": True}
@@ -16808,7 +16822,11 @@ async def chat_stream(
         raise
 
 @app.delete("/api/conversations/{conversation_id}")
-async def delete_conversation(conversation_id: str, user_id: str = Depends(get_current_user_id)):
+async def delete_conversation(
+    conversation_id: str,
+    user_id: str = Depends(get_current_user_id),
+    x_client_instance_id: Optional[str] = Header(None, alias="X-Client-Instance-Id"),
+):
     """删除对话"""
     key = f"conversation:{user_id}:{conversation_id}"
     if not redis_client_user.exists(key):
@@ -16865,7 +16883,9 @@ async def delete_conversation(conversation_id: str, user_id: str = Depends(get_c
             )
 
     try:
-        await _inbox_sse_notify_sidebar_refresh(user_id, "conversation_delete")
+        await _inbox_sse_notify_sidebar_refresh(
+            user_id, "conversation_delete", x_client_instance_id,
+        )
     except Exception:
         pass
     return {"message": "Conversation deleted successfully"}

@@ -18,7 +18,7 @@ import uuid
 from datetime import datetime
 from typing import Optional, Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 
 import app_state
 from helpers.user_helpers import get_user_access_token
@@ -46,15 +46,19 @@ router = APIRouter()
 get_current_user_id = app_state.get_current_user_id
 
 
-async def _notify_sidebar_refresh(user_id: str, reason: str = "structure") -> None:
+async def _notify_sidebar_refresh(
+    user_id: str,
+    reason: str = "structure",
+    origin_client_instance_id: Optional[str] = None,
+) -> None:
     """触发同用户全部侧栏长连发出 sidebar_refresh，让其他标签页 silent-refresh 列表。
     server.py 启动时把真正的 SSE 推送函数注入 app_state.inbox_sidebar_refresh_emitter；
-    没注入时静默 no-op。"""
+    没注入时静默 no-op。origin_client_instance_id 用于让发起标签自己 skip 自回显。"""
     emit = getattr(app_state, "inbox_sidebar_refresh_emitter", None)
     if emit is None:
         return
     try:
-        await emit(user_id, reason)
+        await emit(user_id, reason, origin_client_instance_id)
     except Exception:
         logging.getLogger(__name__).warning(
             "sidebar_refresh emit failed: uid=%s reason=%s", user_id, reason
@@ -146,6 +150,7 @@ async def get_flowtask_project_detail(
 async def create_flowtask_project_from_flops(
     request: Request,
     user_id: str = Depends(get_current_user_id),
+    x_client_instance_id: Optional[str] = Header(None, alias="X-Client-Instance-Id"),
 ):
     """
     在 FlowTask 创建项目（由 Flops 后端代为生成 id 并调 FlowTaskServer）。
@@ -185,7 +190,7 @@ async def create_flowtask_project_from_flops(
 
     # 兜底也走一遍可见性过滤的字段映射（保持响应字段与 GET 接口一致）
     visible = _filter_visible_flowtask_projects(user_id, [project])
-    await _notify_sidebar_refresh(user_id, "project_create")
+    await _notify_sidebar_refresh(user_id, "project_create", x_client_instance_id)
     if visible:
         return {"project": visible[0]}
     # 极端情况：返回原 project（例如 FlowTask 返回结构异常导致过滤为空）
@@ -197,6 +202,7 @@ async def assign_conversation_flowtask_project(
     conversation_id: str,
     request: Request,
     user_id: str = Depends(get_current_user_id),
+    x_client_instance_id: Optional[str] = Header(None, alias="X-Client-Instance-Id"),
 ):
     """
     把会话移入某 FlowTask 项目，或移出（flowtask_project_id 传 null/空字符串）。
@@ -297,7 +303,9 @@ async def assign_conversation_flowtask_project(
         )
 
     if prev_pid != target_pid or prev_fid is not None:
-        await _notify_sidebar_refresh(user_id, "conversation_project")
+        await _notify_sidebar_refresh(
+            user_id, "conversation_project", x_client_instance_id,
+        )
     return {"flowtask_project_id": target_pid}
 
 
@@ -346,6 +354,7 @@ async def create_flowtask_folder_in_project(
     project_id: str,
     request: Request,
     user_id: str = Depends(get_current_user_id),
+    x_client_instance_id: Optional[str] = Header(None, alias="X-Client-Instance-Id"),
 ):
     """
     在 FlowTask 项目下新建文件夹。
@@ -388,7 +397,7 @@ async def create_flowtask_folder_in_project(
     save_flowtask_folder(app_state.redis_client_user, user_id, folder)
     out = dict(folder)
     out["conversation_count"] = 0
-    await _notify_sidebar_refresh(user_id, "folder_create")
+    await _notify_sidebar_refresh(user_id, "folder_create", x_client_instance_id)
     return {"folder": _serialize_folder_for_api(out)}
 
 
@@ -397,6 +406,7 @@ async def reorder_flowtask_folders(
     project_id: str,
     request: Request,
     user_id: str = Depends(get_current_user_id),
+    x_client_instance_id: Optional[str] = Header(None, alias="X-Client-Instance-Id"),
 ):
     """
     项目内文件夹拖拽重排。
@@ -447,7 +457,7 @@ async def reorder_flowtask_folders(
     folders = list_flowtask_folders_for_project(
         app_state.redis_client_user, user_id, project_id
     )
-    await _notify_sidebar_refresh(user_id, "folder_reorder")
+    await _notify_sidebar_refresh(user_id, "folder_reorder", x_client_instance_id)
     return {"folders": [_serialize_folder_for_api(f) for f in folders]}
 
 
@@ -456,6 +466,7 @@ async def patch_flowtask_folder(
     folder_id: str,
     request: Request,
     user_id: str = Depends(get_current_user_id),
+    x_client_instance_id: Optional[str] = Header(None, alias="X-Client-Instance-Id"),
 ):
     """
     修改文件夹。Body 任一字段：
@@ -498,7 +509,7 @@ async def patch_flowtask_folder(
     if changed:
         folder["updated_at"] = datetime.now().isoformat()
         save_flowtask_folder(app_state.redis_client_user, user_id, folder)
-        await _notify_sidebar_refresh(user_id, "folder_patch")
+        await _notify_sidebar_refresh(user_id, "folder_patch", x_client_instance_id)
 
     out = dict(folder)
     out["conversation_count"] = count_conversations_in_flowtask_folder(
@@ -512,6 +523,7 @@ async def delete_flowtask_folder_endpoint(
     folder_id: str,
     hard: Optional[str] = Query(default=None, description="为 1/true 时同时删除文件夹内的会话；默认仅解绑"),
     user_id: str = Depends(get_current_user_id),
+    x_client_instance_id: Optional[str] = Header(None, alias="X-Client-Instance-Id"),
 ):
     """
     删除文件夹。默认 soft：成员会话保留，仅清空 flowtask_folder_id。
@@ -573,7 +585,7 @@ async def delete_flowtask_folder_endpoint(
                 )
 
     delete_flowtask_folder(app_state.redis_client_user, user_id, folder_id)
-    await _notify_sidebar_refresh(user_id, "folder_delete")
+    await _notify_sidebar_refresh(user_id, "folder_delete", x_client_instance_id)
     return {
         "deleted_folder_id": folder_id,
         "hard": do_hard,
@@ -587,6 +599,7 @@ async def place_conversation_in_project_and_folder(
     conversation_id: str,
     request: Request,
     user_id: str = Depends(get_current_user_id),
+    x_client_instance_id: Optional[str] = Header(None, alias="X-Client-Instance-Id"),
 ):
     """
     原子设置会话的「项目 + 文件夹」归属。
@@ -719,7 +732,9 @@ async def place_conversation_in_project_and_folder(
         )
 
     if prev_pid != new_pid or prev_fid != new_fid:
-        await _notify_sidebar_refresh(user_id, "conversation_placement")
+        await _notify_sidebar_refresh(
+            user_id, "conversation_placement", x_client_instance_id,
+        )
     return {
         "flowtask_project_id": new_pid,
         "flowtask_folder_id": new_fid,

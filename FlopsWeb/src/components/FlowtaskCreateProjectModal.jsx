@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { withClientInstanceHeader } from '../utils/clientInstance.js';
 import './FlowtaskCreateProjectModal.css';
 
 /**
@@ -54,7 +55,10 @@ export default function FlowtaskCreateProjectModal({ open, onClose, onCreated, g
       setError(null);
       const res = await fetch('/api/flowtask/projects', {
         method: 'POST',
-        headers: { ...(getAuthHeaders ? getAuthHeaders() : {}), 'Content-Type': 'application/json' },
+        headers: withClientInstanceHeader({
+          ...(getAuthHeaders ? getAuthHeaders() : {}),
+          'Content-Type': 'application/json',
+        }),
         body: JSON.stringify({ name: trimmed, description: description.trim() }),
       });
       if (!res.ok) {
