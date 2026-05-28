@@ -118,10 +118,10 @@ export function useChatImageAttachments({ getServerBaseUrl, getUploadHeaders }) 
     attachmentInputRef.current?.click();
   }, []);
 
-  const handleAttachmentSelected = useCallback(
-    (event) => {
-      const raw = Array.from(event.target.files || []);
-      event.target.value = "";
+  /** 把任意来源（input 选择 / 拖拽 drop）的 File 列表入队上传。 */
+  const handleAttachmentFiles = useCallback(
+    (files) => {
+      const raw = Array.from(files || []);
       if (!raw.length) return;
 
       for (const file of raw) {
@@ -173,6 +173,15 @@ export function useChatImageAttachments({ getServerBaseUrl, getUploadHeaders }) 
     [uploadOne],
   );
 
+  const handleAttachmentSelected = useCallback(
+    (event) => {
+      const files = event.target.files;
+      event.target.value = "";
+      handleAttachmentFiles(files);
+    },
+    [handleAttachmentFiles],
+  );
+
   const handleRemoveAttachment = useCallback((indexToRemove) => {
     setPendingAttachments((prev) => {
       const item = prev[indexToRemove];
@@ -195,6 +204,7 @@ export function useChatImageAttachments({ getServerBaseUrl, getUploadHeaders }) 
     attachmentInputRef,
     handlePickAttachments,
     handleAttachmentSelected,
+    handleAttachmentFiles,
     handleRemoveAttachment,
     clearPendingAttachments,
   };

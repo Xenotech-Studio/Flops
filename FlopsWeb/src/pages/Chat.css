@@ -76,6 +76,69 @@
   display: flex;
   flex-direction: column;
   background: var(--color-bg);
+  /* drop overlay 用绝对定位铺满主区域（不含左侧会话列表） */
+  position: relative;
+}
+
+/*
+ * 文件拖拽落区遮罩：覆盖整个 .chat-container；只有沿四边的灰色虚线框，
+ * 内部完全透明（看得到原页面），保持整站黑白基调。
+ * pointer-events: none 让 drop 事件穿透到 chat-container 自身的处理。
+ */
+.chat-file-drop-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 60;
+  pointer-events: none;
+  background: color-mix(in srgb, var(--color-bg) 65%, transparent);
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  animation: chat-file-drop-overlay-fade-in 90ms ease-out;
+}
+
+/* 虚线框作为半透明遮罩内的独立内嵌框，blur 仍铺满整页 */
+.chat-file-drop-overlay::before {
+  content: '';
+  position: absolute;
+  inset: 28px;
+  border: 2px dashed var(--color-text-body, #262626);
+  border-radius: 10px;
+  pointer-events: none;
+}
+
+@keyframes chat-file-drop-overlay-fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+.chat-file-drop-overlay__card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  color: var(--color-text-strong);
+}
+
+.chat-file-drop-overlay__icon {
+  color: var(--color-text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.chat-file-drop-overlay__title {
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+
+.chat-file-drop-overlay__hint {
+  font-size: 12px;
+  color: var(--color-text-muted);
+  text-align: center;
 }
 
 /* Cowriter：侧栏会话列表右侧为「文档区 | 聊天列」，默认仅聊天列（等同原单列） */
