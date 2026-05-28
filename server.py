@@ -10618,6 +10618,18 @@ async def _inbox_sse_notify_conversation_unread(user_id: str, conversation_id: s
     await _inbox_sse_broadcast_line(user_id, line)
 
 
+async def _inbox_sse_notify_sidebar_refresh(user_id: str, reason: str = "structure") -> None:
+    """通用结构刷新信号：本用户其他标签页收到后 silent 拉一次 conversations / projects / folders。
+    reason 仅作日志 / 调试提示用，前端可不读。"""
+    payload = {"type": "sidebar_refresh", "reason": reason}
+    line = f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+    await _inbox_sse_broadcast_line(user_id, line)
+
+
+# 给 backend/routers/*（按职责拆分的子路由）一个统一入口触发上面这条
+app_state.inbox_sidebar_refresh_emitter = _inbox_sse_notify_sidebar_refresh
+
+
 def _inbox_running_snapshot_for_user(user_id: str) -> Dict[str, bool]:
     """Redis 中标记了 active_chat_v2_run_id 的对话 -> True（与列表 chat_v2_running 一致）。"""
     out: Dict[str, bool] = {}
@@ -13076,6 +13088,11 @@ async def create_conversation(
     else:
         conversation["agent_profile"] = {"agent_id": "", "display_name": "", "call_name": ""}
 
+    # 通知本用户其他标签页：列表里多了一条
+    try:
+        await _inbox_sse_notify_sidebar_refresh(user_id, "conversation_create")
+    except Exception:
+        pass
     return conversation
 
 
@@ -13878,6 +13895,10 @@ async def post_conversation_title(
             except Exception:
                 pass
 
+    try:
+        await _inbox_sse_notify_sidebar_refresh(user_id, "conversation_title")
+    except Exception:
+        pass
     return {"ok": True, "title": new_title, "title_user_set": True}
 
 
@@ -16843,6 +16864,10 @@ async def delete_conversation(conversation_id: str, user_id: str = Depends(get_c
                 user_id, prev_ftfid, conversation_id,
             )
 
+    try:
+        await _inbox_sse_notify_sidebar_refresh(user_id, "conversation_delete")
+    except Exception:
+        pass
     return {"message": "Conversation deleted successfully"}
 
 
