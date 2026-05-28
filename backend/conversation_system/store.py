@@ -217,12 +217,15 @@ def list_flowtask_folder_ids_for_project(
 def list_flowtask_folders_for_project(
     r: Any, user_id: str, project_id: str
 ) -> List[dict]:
-    """读取项目下所有文件夹（带 conversation_count，按 created_at 升序）。"""
+    """读取项目下所有文件夹（带 conversation_count）。
+
+    排序：先按 sort_key 数值升序（用户拖拽指定）；sort_key 为 None 的历史
+    folder 落在 sort 段之后，内部仍按 created_at + name 兜底。
+    """
     folders: List[dict] = []
     for fid in list_flowtask_folder_ids_for_project(r, user_id, project_id):
         f = load_flowtask_folder(r, user_id, fid)
         if not isinstance(f, dict):
-            # 反向索引存在但 meta 已被删除：自动清理悬挂索引
             try:
                 r.srem(flowtask_folders_by_project_key(user_id, project_id), fid)
             except Exception:
@@ -231,7 +234,23 @@ def list_flowtask_folders_for_project(
         f = dict(f)
         f["conversation_count"] = count_conversations_in_flowtask_folder(r, user_id, fid)
         folders.append(f)
-    folders.sort(key=lambda x: (x.get("created_at") or "", x.get("name") or ""))
+
+    def _sort_key(x: dict):
+        sk = x.get("sort_key")
+        try:
+            sk_num = float(sk)
+            has_sk = True
+        except (TypeError, ValueError):
+            sk_num = 0.0
+            has_sk = False
+        return (
+            0 if has_sk else 1,
+            sk_num,
+            x.get("created_at") or "",
+            x.get("name") or "",
+        )
+
+    folders.sort(key=_sort_key)
     return folders
 
 
