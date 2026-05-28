@@ -666,6 +666,26 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     },
     [routeFlowtaskProjectId, conversationFetchLoading, handleAttachmentFiles],
   );
+  /*
+   * 粘贴图片 / 文件作为附件：Slate 自己的 onPaste 跑在 target 上（先），我们挂在
+   * chat-main 上是 bubble 阶段。剪贴板里只有 Files（截图、Copy Image）时阻止默认，
+   * 防止 Slate 把空 fragment 塞进去；混合（图片 + 文本/HTML）则放行让 Slate 处理文字。
+   */
+  const onChatPagePaste = useCallback(
+    (e) => {
+      if (routeFlowtaskProjectId) return;
+      if (conversationFetchLoading) return;
+      const cd = e.clipboardData;
+      if (!cd) return;
+      const files = cd.files;
+      if (!files || files.length === 0) return;
+      const hasText = (cd.getData?.('text/plain') || '').length > 0;
+      const hasHtml = (cd.getData?.('text/html') || '').length > 0;
+      if (!hasText && !hasHtml) e.preventDefault();
+      handleAttachmentFiles(files);
+    },
+    [routeFlowtaskProjectId, conversationFetchLoading, handleAttachmentFiles],
+  );
   /* 离开窗口 / 拖拽中断时也清掉 overlay，避免 dragleave 计数残留导致遮罩卡住 */
   useEffect(() => {
     if (!isFileDragging) return undefined;
@@ -4908,6 +4928,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         onDragOver={onChatPageDragOver}
         onDragLeave={onChatPageDragLeave}
         onDrop={onChatPageDrop}
+        onPaste={onChatPagePaste}
       >
         {isFileDragging && !routeFlowtaskProjectId ? (
           <div className="chat-file-drop-overlay" aria-hidden="true">
