@@ -947,6 +947,16 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   }, [conversationId]);
 
   useEffect(() => {
+    if (!conversationId) return;
+    const prev = document.title;
+    const title = String(conversation?.title || '').trim();
+    document.title = title ? `${title} · flops` : 'flops';
+    return () => {
+      document.title = prev;
+    };
+  }, [conversationId, conversation?.title]);
+
+  useEffect(() => {
     cowriterLayoutSyncRef.current =
       chatLayoutMode === 'cowriter' && cowriterOpenDocIds.length > 0;
   }, [chatLayoutMode, cowriterOpenDocIds.length]);
