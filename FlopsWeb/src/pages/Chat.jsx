@@ -3311,7 +3311,6 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
           try {
             const kUserStr = window.localStorage?.getItem('flops_kUser');
             if (!kUserStr) throw new Error('本机无 K_user，请先重新登录');
-            const { generateKConvAndBlob, base64ToBytes } = await import('../userSystem/index.js');
             const kUserBytes = base64ToBytes(kUserStr);
             const { kConvBytes, kConvBlobB64 } = generateKConvAndBlob(kUserBytes);
             createBodyObj.encrypted = true;
