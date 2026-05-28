@@ -5166,7 +5166,7 @@ def _flops_ref_host_note(kind: str, source: Dict[str, Any]) -> str:
     return (
         f"（注：该 doc 是 paper{title_part} 的内嵌文档，"
         f"不在 FlowDoc 侧栏树独立显示；如需宿主 paper 上下文用 "
-        f'read_doc(doc_id="{host_id}")）'
+        f'doc_read(doc_id="{host_id}")）'
     )
 
 
