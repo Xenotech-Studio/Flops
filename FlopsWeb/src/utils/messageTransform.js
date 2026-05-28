@@ -386,7 +386,11 @@ function buildPreMergeBlocksWithRawStarts(group) {
               : JSON.stringify(fn.arguments != null ? fn.arguments : {});
           const toolMsg = messages[i + 1 + j];
           const result = toolMsg && toolMsg.role === 'tool' ? parseToolMessageResult(toolMsg) : null;
-          const toolRawIdx = group[i + 1 + j].rawIndex;
+          // 未结对的 tool_call（assistant 声明了 N 个但 < N 个 tool result 跟着，比如对话
+          // 在中途崩 / 还没收到尾部 result）：group[i+1+j] 为 undefined。回落到 assistant
+          // 本身的 rawIdx 让 starts 数组长度一致，不抛
+          const groupEntry = group[i + 1 + j];
+          const toolRawIdx = groupEntry ? groupEntry.rawIndex : rawIdx;
           blocks.push({
             type: 'tool',
             tool_name: name,
