@@ -51,6 +51,7 @@
 .conv-header-menu-item {
   display: flex;
   align-items: center;
+  gap: 8px;
   padding: 8px 10px;
   border: none;
   background: transparent;
@@ -60,6 +61,15 @@
   cursor: pointer;
   border-radius: var(--radius-sm, 4px);
   white-space: nowrap;
+}
+
+.conv-header-menu-item-icon {
+  flex-shrink: 0;
+  color: var(--color-text-muted);
+}
+
+.conv-header-menu-item:hover .conv-header-menu-item-icon {
+  color: var(--color-text-strong);
 }
 
 .conv-header-menu-item:hover {
