@@ -502,9 +502,11 @@ def fork_conversation(
         child_meta["k_conv_blob"] = k_child_blob_b64
         child_meta["title_ciphertext"] = new_title_ciphertext
         child_meta["wrapped_parent_kconv"] = wrapped_parent_kconv_b64
-        # 给 hooks 一个明文 title 兜底：旧 client 不解 ciphertext 时看不到名字会很憋
-        # —— 跟正文消息密文化策略一致，这里**不**留明文 title。客户端会按
-        # title_ciphertext 解；解不出来回退到 "新对话" 占位。
+        # title 字段同时给个占位 —— server 端列表 endpoint / 老 client 都按 bracket
+        # 访问 conv["title"]，缺字段会 KeyError → 500。客户端拿到后用 title_ciphertext
+        # 解出真正 title 覆盖；解不出来就显示这个占位。跟新建加密 conv 的占位 "新对话"
+        # 是同款策略。
+        child_meta["title"] = "新对话"
     else:
         child_meta["title"] = (new_title_plain or "").strip() or "新对话"
 
