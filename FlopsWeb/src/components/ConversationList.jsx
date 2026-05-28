@@ -6,6 +6,15 @@ import { useAuthContext } from '../userSystem/app/index.js';
 import { decryptConvListTitles } from '../utils/convTitleDecrypt.js';
 import { getArchivedConversationIds, setArchivedConversationIds } from '../utils/conversationArchiveStorage.js';
 import {
+  readSidebarSnapshot,
+  writeSidebarConversations,
+  writeSidebarProjects,
+  writeSidebarFoldersByProject,
+  conversationListFingerprint,
+  projectListFingerprint,
+  foldersByProjectFingerprint,
+} from '../utils/sidebarSnapshotCache.js';
+import {
   getExpandedFlowtaskProjectIds,
   setExpandedFlowtaskProjectIds,
   getProjectArchivedExpandedIds,
@@ -245,8 +254,25 @@ export default function ConversationList({
   // 由 Chat 透传：进入 /settings/* 时也保持稳定，避免侧栏 active 高亮闪一下、
   // 依赖会话 id 的 effect 误以为切了会话。
   const conversationId = activeConversationId;
-  const { token, getAuthHeaders } = useAuthContext();
-  const [conversations, setConversations] = useState([]);
+  const { token, getAuthHeaders, user } = useAuthContext();
+  const userIdForCache = user?.id ? String(user.id) : null;
+  /**
+   * SWR seed：上次拉到的 conversations / projects / foldersByProject 在 localStorage 里有一份镜像，
+   * 挂载时立刻拿来渲染，本轮 fetch 回来后再按内容指纹决定是否真 setState。
+   * conversations 列表中的 title 仍是 ciphertext，需要走 decryptConvListTitles 才能展示中文标题。
+   */
+  const initialSidebarSnapshot = useMemo(
+    () => (userIdForCache ? readSidebarSnapshot(userIdForCache) : null),
+    [userIdForCache],
+  );
+  const [conversations, setConversations] = useState(() => {
+    const cached = initialSidebarSnapshot?.conversations;
+    if (!Array.isArray(cached) || cached.length === 0) return [];
+    return decryptConvListTitles(cached);
+  });
+  const conversationsFingerprintRef = useRef(
+    conversationListFingerprint(initialSidebarSnapshot?.conversations || []),
+  );
   /** 仅 Web 端 localStorage：会话级归档状态 */
   const [archivedIds, setArchivedIds] = useState(() => getArchivedConversationIds());
   /**
@@ -258,7 +284,14 @@ export default function ConversationList({
   const [chatV2RunningByConv, setChatV2RunningByConv] = useState({});
   /** chat_v2 刚结束未打开：列表对勾（打开会话 GET 后清除） */
   const [chatV2UnreadByConv, setChatV2UnreadByConv] = useState({});
-  const [loading, setLoading] = useState(true);
+  /**
+   * 有 cache seed 时立刻渲染，不进 spinner；后台 fetch 仍走，回填同前。
+   * 没 seed 时走老路径（loading=true 直到第一份 fetch 回来）。
+   */
+  const [loading, setLoading] = useState(() => {
+    const cached = initialSidebarSnapshot?.conversations;
+    return !(Array.isArray(cached) && cached.length > 0);
+  });
   const scrollParentRef = useRef(null);
   /** 正在播放「收进归档」动画的对话 id；真正写入 archivedIds 在动画结束后 */
   const [archivingOutId, setArchivingOutId] = useState(null);
@@ -268,7 +301,13 @@ export default function ConversationList({
   const listScrollLayoutIdleTimerRef = useRef(null);
 
   /** FlowTask 项目（来自 GET /api/flowtask/projects，含个人项目） */
-  const [projects, setProjects] = useState([]);
+  const [projects, setProjects] = useState(() => {
+    const cached = initialSidebarSnapshot?.projects;
+    return Array.isArray(cached) ? cached : [];
+  });
+  const projectsFingerprintRef = useRef(
+    projectListFingerprint(initialSidebarSnapshot?.projects || []),
+  );
   const [, setProjectsLoading] = useState(false);
   const [projectsError, setProjectsError] = useState(null);
 
@@ -283,7 +322,13 @@ export default function ConversationList({
   const [expandedFolderIds, setExpandedFolderIdsState] = useState(() => getExpandedFlowtaskFolderIds());
 
   /** Flops 项目内子文件夹（按 project_id 索引） */
-  const [foldersByProject, setFoldersByProject] = useState({});
+  const [foldersByProject, setFoldersByProject] = useState(() => {
+    const cached = initialSidebarSnapshot?.foldersByProject;
+    return cached && typeof cached === 'object' ? cached : {};
+  });
+  const foldersFingerprintRef = useRef(
+    foldersByProjectFingerprint(initialSidebarSnapshot?.foldersByProject || {}),
+  );
 
   /** 新建项目弹窗 */
   const [createProjectDialogOpen, setCreateProjectDialogOpen] = useState(false);
@@ -357,7 +402,12 @@ export default function ConversationList({
         const data = await res.json();
         if (cancelled) return;
         const list = Array.isArray(data?.projects) ? data.projects : [];
-        setProjects(list);
+        if (userIdForCache) writeSidebarProjects(userIdForCache, list);
+        const nextFp = projectListFingerprint(list);
+        if (nextFp !== projectsFingerprintRef.current) {
+          projectsFingerprintRef.current = nextFp;
+          setProjects(list);
+        }
       } catch (e) {
         if (!cancelled) {
           setProjectsError(e?.message || String(e));
@@ -427,7 +477,12 @@ export default function ConversationList({
       if (cancelled) return;
       const next = {};
       for (const [pid, list] of entries) next[pid] = list;
-      setFoldersByProject(next);
+      if (userIdForCache) writeSidebarFoldersByProject(userIdForCache, next);
+      const nextFp = foldersByProjectFingerprint(next);
+      if (nextFp !== foldersFingerprintRef.current) {
+        foldersFingerprintRef.current = nextFp;
+        setFoldersByProject(next);
+      }
     })();
 
     const handleChanged = (ev) => {
@@ -585,7 +640,16 @@ export default function ConversationList({
       if (response.ok) {
         const dataRaw = await response.json();
         const data = decryptConvListTitles(dataRaw);
-        setConversations(data);
+        // SWR：缓存写服务端 raw（仍是 ciphertext，与 zero-plaintext 约定一致）
+        if (userIdForCache && Array.isArray(dataRaw)) {
+          writeSidebarConversations(userIdForCache, dataRaw);
+        }
+        // 内容指纹相同就不真 setState，避免列表 / 虚拟器多余 rerender
+        const nextFp = conversationListFingerprint(dataRaw);
+        if (nextFp !== conversationsFingerprintRef.current) {
+          conversationsFingerprintRef.current = nextFp;
+          setConversations(data);
+        }
         setChatV2RunningByConv((prev) => {
           const next = { ...prev };
           data.forEach((c) => {
