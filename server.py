@@ -250,32 +250,34 @@ from tools.flowdoc.paper_tools import (
     doc_paper_read_handler,
 )
 from tools.flowdoc.tools import (
-    TOOL_CREATE_DOC_FROM_MD,
-    TOOL_CREATE_FOLDER,
-    TOOL_DELETE_DOC,
+    TOOL_DOC_CREATE_FROM_MD,
+    TOOL_DOC_CREATE_FOLDER,
+    TOOL_DOC_DELETE,
     TOOL_DOC_ATTACH_FILE_FROM_URL,
     TOOL_DOC_CREATE_SUBDOC,
     TOOL_DOC_MANAGE_SUBDOC,
-    TOOL_EDIT_DOC_AS_MD,
-    TOOL_GET_DOC_TREE,
-    TOOL_MOVE_DOC,
-    TOOL_PATCH_DOC_AS_MD,
-    TOOL_READ_DOC,
-    TOOL_WRITE_DOC_AS_MD,
+    TOOL_DOC_EDIT_AS_MD,
+    TOOL_DOC_GET_TREE,
+    TOOL_DOC_MOVE,
+    TOOL_DOC_PATCH_AS_MD,
+    TOOL_DOC_READ,
+    TOOL_DOC_UPDATE_META,
+    TOOL_DOC_WRITE_AS_MD,
     _parse_edit_spec_from_payload,
     _parse_replace_all_flag,
-    create_doc_from_md_handler,
-    create_folder_handler,
-    delete_doc_handler,
+    doc_create_from_md_handler,
+    doc_create_folder_handler,
+    doc_delete_handler,
     doc_attach_file_from_url_handler,
     doc_create_subdoc_handler,
     doc_manage_subdoc_handler,
-    edit_doc_as_md_handler,
-    get_doc_tree_handler,
-    move_doc_handler,
-    patch_doc_as_md_handler,
-    read_doc_handler,
-    write_doc_as_md_handler,
+    doc_edit_as_md_handler,
+    doc_get_tree_handler,
+    doc_move_handler,
+    doc_patch_as_md_handler,
+    doc_read_handler,
+    doc_update_meta_handler,
+    doc_write_as_md_handler,
 )
 from tools.stream_test import typer_test_handler, progress_test_handler, generate_article_test_handler
 from llm_system.prompts import (
@@ -948,7 +950,7 @@ def init_tool_registry():
             "type": "function",
             "function": {
                 "name": "read_page_raw",
-                "description": "批量并行抓取网页「原文」纯文本：与 read_page_subagent 使用相同的无头浏览器/HTTP 抓取与阅读向瘦身（slim），但不调用概括模型；瘦身后再用纯代码去掉残留 HTML 标签。返回 pages：每页含 original_char_count（瘦身后正文字符数）、text_plain（按 oversize_policy 处理后的可见正文）、truncated、policy_applied 等。超长策略 oversize_policy 默认 flowdoc：超长时上下文内仅首尾摘要，完整原文写入 FlowDoc（返回 flowdoc_doc_id，可用 read_doc 慢慢读；用后请 delete_doc 或整理）；head_tail=仅保留开头+结尾、不写 FlowDoc；full=不截断直至单次硬上限。若只需快速了解大意请用 read_page_subagent。",
+                "description": "批量并行抓取网页「原文」纯文本：与 read_page_subagent 使用相同的无头浏览器/HTTP 抓取与阅读向瘦身（slim），但不调用概括模型；瘦身后再用纯代码去掉残留 HTML 标签。返回 pages：每页含 original_char_count（瘦身后正文字符数）、text_plain（按 oversize_policy 处理后的可见正文）、truncated、policy_applied 等。超长策略 oversize_policy 默认 flowdoc：超长时上下文内仅首尾摘要，完整原文写入 FlowDoc（返回 flowdoc_doc_id，可用 doc_read 慢慢读；用后请 doc_delete 或整理）；head_tail=仅保留开头+结尾、不写 FlowDoc；full=不截断直至单次硬上限。若只需快速了解大意请用 read_page_subagent。",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -967,7 +969,7 @@ def init_tool_registry():
                             "type": "string",
                             "enum": ["head_tail", "flowdoc", "full"],
                             "default": "flowdoc",
-                            "description": "瘦身后正文超过 max_text_chars 阈值时的处理方式；默认 flowdoc（上下文内首尾摘要 + 全文写入 FlowDoc 供 read_doc 慢读）。head_tail：仅保留开头 head_keep_chars + 结尾 tail_keep_chars（中间省略），不写 FlowDoc；flowdoc：同上展示首尾，全文写入 FlowDoc（需已配置文档服务；返回 doc_id）；full：尽量不截断，直至 max_full_chars 硬上限。未超阈值时一般直接返回全文于 text_plain。",
+                            "description": "瘦身后正文超过 max_text_chars 阈值时的处理方式；默认 flowdoc（上下文内首尾摘要 + 全文写入 FlowDoc 供 doc_read 慢读）。head_tail：仅保留开头 head_keep_chars + 结尾 tail_keep_chars（中间省略），不写 FlowDoc；flowdoc：同上展示首尾，全文写入 FlowDoc（需已配置文档服务；返回 doc_id）；full：尽量不截断，直至 max_full_chars 硬上限。未超阈值时一般直接返回全文于 text_plain。",
                         },
                         "max_text_chars": {
                             "type": "integer",
@@ -987,7 +989,7 @@ def init_tool_registry():
                         },
                         "flowdoc_parent_id": {
                             "type": "string",
-                            "description": "oversize_policy=flowdoc 且需新建文档时，文档父节点 id（空字符串表示根下，与 create_doc_from_md 一致）。",
+                            "description": "oversize_policy=flowdoc 且需新建文档时，文档父节点 id（空字符串表示根下，与 doc_create_from_md 一致）。",
                         },
                     },
                     "required": ["items"],
@@ -998,19 +1000,20 @@ def init_tool_registry():
     )
 
     # FlowDoc 文档工具包
-    register_tool("/tools/flowdoc", "get_doc_tree", TOOL_GET_DOC_TREE, get_doc_tree_handler)
-    register_tool("/tools/flowdoc", "create_doc_from_md", TOOL_CREATE_DOC_FROM_MD, create_doc_from_md_handler)
-    register_tool("/tools/flowdoc", "create_folder", TOOL_CREATE_FOLDER, create_folder_handler)
-    register_tool("/tools/flowdoc", "delete_doc", TOOL_DELETE_DOC, delete_doc_handler)
-    register_tool("/tools/flowdoc", "move_doc", TOOL_MOVE_DOC, move_doc_handler)
-    register_tool("/tools/flowdoc", "read_doc", TOOL_READ_DOC, read_doc_handler)
-    register_tool("/tools/flowdoc", "write_doc_as_md", TOOL_WRITE_DOC_AS_MD, write_doc_as_md_handler)
-    register_tool("/tools/flowdoc", "edit_doc_as_md", TOOL_EDIT_DOC_AS_MD, edit_doc_as_md_handler)
-    # patch_doc_as_md 暂时下线给 agent 用：批量替换走的 full-markdown import 路径曾出现「server
+    register_tool("/tools/flowdoc", "doc_get_tree", TOOL_DOC_GET_TREE, doc_get_tree_handler)
+    register_tool("/tools/flowdoc", "doc_create_from_md", TOOL_DOC_CREATE_FROM_MD, doc_create_from_md_handler)
+    register_tool("/tools/flowdoc", "doc_create_folder", TOOL_DOC_CREATE_FOLDER, doc_create_folder_handler)
+    register_tool("/tools/flowdoc", "doc_delete", TOOL_DOC_DELETE, doc_delete_handler)
+    register_tool("/tools/flowdoc", "doc_move", TOOL_DOC_MOVE, doc_move_handler)
+    register_tool("/tools/flowdoc", "doc_update_meta", TOOL_DOC_UPDATE_META, doc_update_meta_handler)
+    register_tool("/tools/flowdoc", "doc_read", TOOL_DOC_READ, doc_read_handler)
+    register_tool("/tools/flowdoc", "doc_write_as_md", TOOL_DOC_WRITE_AS_MD, doc_write_as_md_handler)
+    register_tool("/tools/flowdoc", "doc_edit_as_md", TOOL_DOC_EDIT_AS_MD, doc_edit_as_md_handler)
+    # doc_patch_as_md 暂时下线给 agent 用：批量替换走的 full-markdown import 路径曾出现「server
     # 返回 success + affected_block_ids: [] 但 yjs 状态未持久化」的静默失败，
     # 已修前端 snapshot 同步落库；待回归稳定后再恢复注册。
-    # register_tool("/tools/flowdoc", "patch_doc_as_md", TOOL_PATCH_DOC_AS_MD, patch_doc_as_md_handler)
-    _ = TOOL_PATCH_DOC_AS_MD, patch_doc_as_md_handler  # 保留导入以便快速回插
+    # register_tool("/tools/flowdoc", "doc_patch_as_md", TOOL_DOC_PATCH_AS_MD, doc_patch_as_md_handler)
+    _ = TOOL_DOC_PATCH_AS_MD, doc_patch_as_md_handler  # 保留导入以便快速回插
     register_tool("/tools/flowdoc", "doc_attach_file_from_url", TOOL_DOC_ATTACH_FILE_FROM_URL, doc_attach_file_from_url_handler)
     register_tool(
         "/tools/flowdoc",
@@ -2730,7 +2733,7 @@ async def execute_tool(
                     result = await handler(**args)
                 else:
                     result = await handler(arguments)
-            elif function_name == "get_doc_tree":
+            elif function_name == "doc_get_tree":
                 base_url, auth_header = _get_flowdoc_config(
                     user_id, conversation_id, flops_authorization=flops_authorization
                 )
@@ -2745,7 +2748,7 @@ async def execute_tool(
                         base_url=base_url,
                         auth_header=auth_header,
                     )
-            elif function_name == "create_doc_from_md":
+            elif function_name == "doc_create_from_md":
                 base_url, auth_header = _get_flowdoc_config(
                     user_id, conversation_id, flops_authorization=flops_authorization
                 )
@@ -2769,7 +2772,7 @@ async def execute_tool(
                         base_url=base_url,
                         auth_header=auth_header,
                     )
-            elif function_name == "create_folder":
+            elif function_name == "doc_create_folder":
                 base_url, auth_header = _get_flowdoc_config(
                     user_id, conversation_id, flops_authorization=flops_authorization
                 )
@@ -2795,7 +2798,7 @@ async def execute_tool(
                         base_url=base_url,
                         auth_header=auth_header,
                     )
-            elif function_name == "delete_doc":
+            elif function_name == "doc_delete":
                 base_url, auth_header = _get_flowdoc_config(
                     user_id, conversation_id, flops_authorization=flops_authorization
                 )
@@ -2808,7 +2811,7 @@ async def execute_tool(
                     if not isinstance(item_ids, list):
                         item_ids = [item_ids] if item_ids else []
                     result = await handler(item_ids=item_ids, base_url=base_url, auth_header=auth_header)
-            elif function_name == "move_doc":
+            elif function_name == "doc_move":
                 base_url, auth_header = _get_flowdoc_config(
                     user_id, conversation_id, flops_authorization=flops_authorization
                 )
@@ -2825,7 +2828,25 @@ async def execute_tool(
                         base_url=base_url,
                         auth_header=auth_header,
                     )
-            elif function_name == "read_doc":
+            elif function_name == "doc_update_meta":
+                base_url, auth_header = _get_flowdoc_config(
+                    user_id, conversation_id, flops_authorization=flops_authorization
+                )
+                if not base_url:
+                    result = {"success": False, "error": "未配置 FLOWDOC_API_BASE_URL，无法更新 meta"}
+                elif not auth_header:
+                    result = {"success": False, "error": "未配置 FlowDoc 认证"}
+                else:
+                    args = arguments if isinstance(arguments, dict) else {}
+                    item_id = (args.get("item_id") or "") or ""
+                    title = args.get("title") if isinstance(args.get("title"), str) else None
+                    result = await handler(
+                        item_id=item_id,
+                        title=title,
+                        base_url=base_url,
+                        auth_header=auth_header,
+                    )
+            elif function_name == "doc_read":
                 base_url, auth_header = _get_flowdoc_config(
                     user_id, conversation_id, flops_authorization=flops_authorization
                 )
@@ -2842,7 +2863,7 @@ async def execute_tool(
                         and isinstance(result.get("markdown"), str)
                     ):
                         _flowdoc_mark_read_ok(user_id, conversation_id, doc_id)
-            elif function_name == "write_doc_as_md":
+            elif function_name == "doc_write_as_md":
                 base_url, auth_header = _get_flowdoc_config(
                     user_id, conversation_id, flops_authorization=flops_authorization
                 )
@@ -2865,7 +2886,7 @@ async def execute_tool(
                         )
                         if isinstance(result, dict) and result.get("success"):
                             _flowdoc_clear_read_ok(user_id, conversation_id, doc_id)
-            elif function_name == "edit_doc_as_md":
+            elif function_name == "doc_edit_as_md":
                 base_url, auth_header = _get_flowdoc_config(
                     user_id, conversation_id, flops_authorization=flops_authorization
                 )
@@ -2904,7 +2925,7 @@ async def execute_tool(
                             result = await handler(**handler_kwargs)
                             if isinstance(result, dict) and result.get("success"):
                                 _flowdoc_clear_read_ok(user_id, conversation_id, doc_id)
-            elif function_name == "patch_doc_as_md":
+            elif function_name == "doc_patch_as_md":
                 base_url, auth_header = _get_flowdoc_config(
                     user_id, conversation_id, flops_authorization=flops_authorization
                 )
@@ -3950,13 +3971,14 @@ TOOLS_TESTABLE = frozenset({
     "typer_test", "progress_test", "generate_article_test",
     "local_list_files", "local_read_file", "local_write_file", "local_edit_file", "local_exec_command", "local_file_to_attachment_url", "local_url_to_workspace_file", "local_detect_run_summary", "install_skill_on_executor", "invoke_skill_on_executor", "list_workspace_skills_on_executor", "local_cursor_agent", "local_cursor_agent_list_sessions",
     "invoke_skill", "list_global_skills", "install_global_skill", "transfer_skill_to_global",
-    "get_doc_tree",
-    "delete_doc",
-    "move_doc",
-    "read_doc",
-    "write_doc_as_md",
-    "edit_doc_as_md",
-    "patch_doc_as_md",
+    "doc_get_tree",
+    "doc_delete",
+    "doc_move",
+    "doc_update_meta",
+    "doc_read",
+    "doc_write_as_md",
+    "doc_edit_as_md",
+    "doc_patch_as_md",
     "doc_paper_get_sections",
     "doc_paper_read",
     "doc_paper_bake_html",
@@ -4107,15 +4129,16 @@ async def test_tool(
         return _list_workspace_skills_payload(user_id, {}, arguments)
 
     if tool_name in (
-        "get_doc_tree",
-        "create_doc_from_md",
-        "create_folder",
-        "delete_doc",
-        "move_doc",
-        "read_doc",
-        "write_doc_as_md",
-        "edit_doc_as_md",
-        "patch_doc_as_md",
+        "doc_get_tree",
+        "doc_create_from_md",
+        "doc_create_folder",
+        "doc_delete",
+        "doc_move",
+        "doc_update_meta",
+        "doc_read",
+        "doc_write_as_md",
+        "doc_edit_as_md",
+        "doc_patch_as_md",
         "doc_paper_get_sections",
         "doc_paper_read",
         "doc_paper_bake_html",
@@ -5098,7 +5121,7 @@ def _flops_ref_refetch_hint(kind: str, source: Dict[str, Any]) -> str:
     if kind in ("flowdoc_full", "flowdoc_selection"):
         doc_id = str(source.get("doc_id") or "").strip()
         if doc_id:
-            return f'read_doc(doc_id="{doc_id}")'
+            return f'doc_read(doc_id="{doc_id}")'
         return ""
     if kind in ("local_file_full", "local_file_lines"):
         path = str(source.get("path") or "").strip()
@@ -5128,6 +5151,25 @@ def _flops_ref_kind_label(kind: str) -> str:
     return "资源"
 
 
+def _flops_ref_host_note(kind: str, source: Dict[str, Any]) -> str:
+    """内嵌 doc 的选区引用提示：当 source 带 host_doc_id 时附一行，说明该 doc 实际是某 paper 的内嵌
+    文档（不在文档树独立显示），并给出读取宿主的工具提示。无 host_doc_id 返回空串。"""
+    if not isinstance(source, dict):
+        return ""
+    if kind not in ("flowdoc_full", "flowdoc_selection"):
+        return ""
+    host_id = str(source.get("host_doc_id") or "").strip()
+    if not host_id:
+        return ""
+    host_title = str(source.get("host_title") or "").strip()
+    title_part = f"「{host_title}」" if host_title else ""
+    return (
+        f"（注：该 doc 是 paper{title_part} 的内嵌文档，"
+        f"不在 FlowDoc 侧栏树独立显示；如需宿主 paper 上下文用 "
+        f'read_doc(doc_id="{host_id}")）'
+    )
+
+
 def _flops_ref_excerpt_attrs(r: Dict[str, Any]) -> str:
     """渲染摘录段 <flops_ref ...> 标签的属性串。"""
     kind = str(r.get("kind") or "")
@@ -5144,7 +5186,7 @@ def _flops_ref_excerpt_attrs(r: Dict[str, Any]) -> str:
     mention = str(r.get("mention_text") or "").strip()
     if mention:
         attrs.append(f'mention="{mention}"')
-    for sk in ("doc_id", "path", "line_start", "line_end", "device_id", "url"):
+    for sk in ("doc_id", "host_doc_id", "host_title", "path", "line_start", "line_end", "device_id", "url"):
         sv = source.get(sk) if isinstance(source, dict) else None
         if sv is None or sv == "":
             continue
@@ -5171,7 +5213,8 @@ def _format_flops_refs_is_meta_content(refs: List[Dict[str, Any]]) -> str:
             mention = str(r.get("mention_text") or "").strip()
             mention_part = f"（用户在正文中以 `{mention}` 提及）" if mention else ""
             tail = f" — 如需阅读用 {hint}" if hint else ""
-            lines.append(f"{i}. {label}「{title}」{mention_part}{tail}")
+            host_note = _flops_ref_host_note(kind, source)
+            lines.append(f"{i}. {label}「{title}」{mention_part}{tail}{host_note}")
     if excerpts:
         lines.append("")
         lines.append("【附带片段（用户已截取；如需周边上下文请用对应工具继续读取）】")
@@ -5185,6 +5228,9 @@ def _format_flops_refs_is_meta_content(refs: List[Dict[str, Any]]) -> str:
             hint = _flops_ref_refetch_hint(kind, source)
             if hint:
                 lines.append(f"（如需最新版/扩展上下文：{hint}）")
+            host_note = _flops_ref_host_note(kind, source)
+            if host_note:
+                lines.append(host_note.lstrip())
     return "\n".join(lines).rstrip() + "\n"
 
 
@@ -15122,7 +15168,7 @@ async def chat_stream(
                         accumulated_tool_calls = []  # list of {"id": "", "type": "function", "function": {"name": "", "arguments": ""}}
                         tool_call_start_emitted = set()  # 已向前端发送 tool_call_start 的 index，避免重复
                         # FlowDoc 早期门禁：当流式累积出 tool_name ∈ MUTATING + 可解析 doc_id 后立即判定
-                        # 是否要被拦截改写为 read_doc；判定一次就标记，避免每个 delta 重复查 Redis。
+                        # 是否要被拦截改写为 doc_read；判定一次就标记，避免每个 delta 重复查 Redis。
                         _flowdoc_gate_checked_idx: Set[int] = set()
                         # 早期拦截命中时设为 True，外层 chunk 循环看到就 break，提早释放 LLM 上游连接。
                         _flowdoc_gate_early_intercepted = False
@@ -15344,8 +15390,8 @@ async def chat_stream(
                                                     # FlowDoc 早期门禁：tool_name + doc_id 一旦齐了就判，命中则截流。
                                                     # 拒绝时把 args 改写成只含 doc_id 的清洁 JSON，让 post-stream
                                                     # 的 _flowdoc_coerce_write_to_read_if_gate_blocked 顺利接管：
-                                                    # 它会把 slot 改写成 read_doc 并代执行，最终 Redis 历史里仅
-                                                    # 留 read_doc——与原有 post-stream 路径产物一致。
+                                                    # 它会把 slot 改写成 doc_read 并代执行，最终 Redis 历史里仅
+                                                    # 留 doc_read——与原有 post-stream 路径产物一致。
                                                     if (
                                                         idx not in _flowdoc_gate_checked_idx
                                                         and accumulated_tool_calls[idx]["function"]["name"] in _FLOWDOC_MUTATING_TOOLS
@@ -15354,14 +15400,14 @@ async def chat_stream(
                                                         _early_doc_id = _extract_doc_id_from_partial_json(_cur_args)
                                                         if _early_doc_id:
                                                             _flowdoc_gate_checked_idx.add(idx)
-                                                            # 防误拦：同轮 batch 里若已有先发的 read_doc(同 doc_id)，
-                                                            # 当下 Redis gate 还没 mark（read_doc 要执行后才 mark），但
-                                                            # post-stream 时 read_doc 已跑过、gate 已开，coerce 不会再拦——
+                                                            # 防误拦：同轮 batch 里若已有先发的 doc_read(同 doc_id)，
+                                                            # 当下 Redis gate 还没 mark（doc_read 要执行后才 mark），但
+                                                            # post-stream 时 doc_read 已跑过、gate 已开，coerce 不会再拦——
                                                             # 这里也应该让步给 post-stream，不要把合法 edit 改写掉。
                                                             _has_earlier_read_doc_same_id = False
                                                             for _earlier in accumulated_tool_calls[:idx]:
                                                                 _ef = (_earlier or {}).get("function") or {}
-                                                                if _ef.get("name") != "read_doc":
+                                                                if _ef.get("name") != "doc_read":
                                                                     continue
                                                                 _earlier_did = _extract_doc_id_from_partial_json(_ef.get("arguments") or "")
                                                                 if _earlier_did == _early_doc_id:
@@ -15372,7 +15418,7 @@ async def chat_stream(
                                                                     f"[{request_id}] {get_time_offset(request_start_time)} "
                                                                     f"FlowDoc 门禁(流式早期)：tool="
                                                                     f"{accumulated_tool_calls[idx]['function']['name']} "
-                                                                    f"doc_id={_early_doc_id} 之前已 batch 一条 read_doc(同 doc_id)，"
+                                                                    f"doc_id={_early_doc_id} 之前已 batch 一条 doc_read(同 doc_id)，"
                                                                     f"跳过早期拦截、交给 post-stream"
                                                                 )
                                                             else:
@@ -15416,7 +15462,7 @@ async def chat_stream(
                             if _flowdoc_gate_early_intercepted:
                                 logger.info(
                                     f"[{request_id}] {get_time_offset(request_start_time)} "
-                                    "FlowDoc 门禁(流式早期)：截断 LLM 上游流，post-stream coerce 接管改写为 read_doc"
+                                    "FlowDoc 门禁(流式早期)：截断 LLM 上游流，post-stream coerce 接管改写为 doc_read"
                                 )
                                 break
 
@@ -15729,7 +15775,7 @@ async def chat_stream(
                                 await asyncio.sleep(0)
                                 logger.info(
                                     f"[{request_id}] {get_time_offset(request_start_time)} "
-                                    f"FlowDoc 门禁：已将槽位 {i} 改写为 read_doc 并代执行"
+                                    f"FlowDoc 门禁：已将槽位 {i} 改写为 doc_read 并代执行"
                                 )
 
                             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 执行工具 {i+1}/{len(tool_calls_dict)}: {tool_name}")

@@ -31,7 +31,7 @@ flops_open_tool_packages: ["/tools/flowdoc", "/tools/web_search"]
 
 ### 1-C 找到论文存放目录
 
-调用 `get_doc_tree`（工具包 `/tools/flowdoc`），浏览用户文档树，寻找惯用论文文件夹（名称含「论文」「papers」「阅读」等，或已有其他 paper 节点的父目录）。记录该文件夹的 `id`（后面作为 `parent_id`）；找不到则 `parent_id` 不传。
+调用 `doc_get_tree`（工具包 `/tools/flowdoc`），浏览用户文档树，寻找惯用论文文件夹（名称含「论文」「papers」「阅读」等，或已有其他 paper 节点的父目录）。记录该文件夹的 `id`（后面作为 `parent_id`）；找不到则 `parent_id` 不传。
 
 ### 1-D 导入论文
 

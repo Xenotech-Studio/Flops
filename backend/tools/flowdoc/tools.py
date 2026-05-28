@@ -89,7 +89,7 @@ def _markdown_change_digest(
 
 
 def _format_item_id(raw_id: object) -> str:
-    """FlowDoc 节点 id 通常为 12 位 hex，直接完整展示，便于复制到 read_doc / delete_doc 等。"""
+    """FlowDoc 节点 id 通常为 12 位 hex，直接完整展示，便于复制到 doc_read / doc_delete 等。"""
     if raw_id is None or raw_id == "":
         return "?"
     return str(raw_id).strip()
@@ -207,11 +207,11 @@ def build_doc_tree_lines(nodes: List[dict]) -> Tuple[List[str], Dict[str, object
     return lines, meta
 
 # 工具定义（litellm 风格）
-TOOL_GET_DOC_TREE = {
+TOOL_DOC_GET_TREE = {
     "type": "function",
     "function": {
-        "name": "get_doc_tree",
-        "description": "获取当前用户在 FlowDoc 中的文档树，返回**类似 Linux tree 的文本**（与 Planning 包任务树风格一致：├── / └── / │），便于浏览层级。每行含节点类型（文件夹/文档/论文/转写/网页）、名称、**完整节点 id**（FlowDoc 一般为 12 位十六进制；**论文 paper** 用 doc_paper_get_sections / doc_paper_read / doc_paper_bake_html，其余类型 read_doc 等）、以及文档「空」标记与最近更新时间等摘要。**不再返回整棵树的原始 JSON**。",
+        "name": "doc_get_tree",
+        "description": "获取当前用户在 FlowDoc 中的文档树，返回**类似 Linux tree 的文本**（与 Planning 包任务树风格一致：├── / └── / │），便于浏览层级。每行含节点类型（文件夹/文档/论文/转写/网页）、名称、**完整节点 id**（FlowDoc 一般为 12 位十六进制；**论文 paper** 用 doc_paper_get_sections / doc_paper_read / doc_paper_bake_html，其余类型 doc_read 等）、以及文档「空」标记与最近更新时间等摘要。**不再返回整棵树的原始 JSON**。",
         "parameters": {
             "type": "object",
             "properties": {
@@ -225,14 +225,14 @@ TOOL_GET_DOC_TREE = {
     },
 }
 
-TOOL_CREATE_DOC_FROM_MD = {
+TOOL_DOC_CREATE_FROM_MD = {
     "type": "function",
     "function": {
-        "name": "create_doc_from_md",
+        "name": "doc_create_from_md",
         "description": (
             "在 FlowDoc 中**新建一篇文档**（document），可选在创建时一次性写入 **initial_content_from_md**（Markdown）。"
-            "正文在服务端经与 write_doc_as_md 相同的导入链路写入，无需再调 start/stop 或把 Markdown 当作聊天流输出。"
-            "若只需空文档，传空的 initial_content_from_md 或省略该参数，之后用 read_doc / edit_doc_as_md 等继续。"
+            "正文在服务端经与 doc_write_as_md 相同的导入链路写入，无需再调 start/stop 或把 Markdown 当作聊天流输出。"
+            "若只需空文档，传空的 initial_content_from_md 或省略该参数，之后用 doc_read / doc_edit_as_md 等继续。"
         ),
         "parameters": {
             "type": "object",
@@ -256,13 +256,13 @@ TOOL_CREATE_DOC_FROM_MD = {
     },
 }
 
-TOOL_CREATE_FOLDER = {
+TOOL_DOC_CREATE_FOLDER = {
     "type": "function",
     "function": {
-        "name": "create_folder",
+        "name": "doc_create_folder",
         "description": (
             "在 FlowDoc 文档树中**新建一个空文件夹**（folder）。"
-            "新建文档时把 **`create_doc_from_md` 的 `parent_id`** 设为该文件夹的 id，即可建在文件夹内。"
+            "新建文档时把 **`doc_create_from_md` 的 `parent_id`** 设为该文件夹的 id，即可建在文件夹内。"
         ),
         "parameters": {
             "type": "object",
@@ -281,10 +281,10 @@ TOOL_CREATE_FOLDER = {
     },
 }
 
-TOOL_DELETE_DOC = {
+TOOL_DOC_DELETE = {
     "type": "function",
     "function": {
-        "name": "delete_doc",
+        "name": "doc_delete",
         "description": "删除 FlowDoc 中的文档或文件夹。可单篇删除（item_ids 传一个 id）或批量删除（传多个 id）。删除文件夹会递归删除其下所有子项。根文件夹不可删除。",
         "parameters": {
             "type": "object",
@@ -292,7 +292,7 @@ TOOL_DELETE_DOC = {
                 "item_ids": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "要删除的文档或文件夹 ID 列表。可从 get_doc_tree 获取。",
+                    "description": "要删除的文档或文件夹 ID 列表。可从 doc_get_tree 获取。",
                 },
             },
             "required": ["item_ids"],
@@ -300,10 +300,10 @@ TOOL_DELETE_DOC = {
     },
 }
 
-TOOL_MOVE_DOC = {
+TOOL_DOC_MOVE = {
     "type": "function",
     "function": {
-        "name": "move_doc",
+        "name": "doc_move",
         "description": "将 FlowDoc 中的文档或文件夹移动到新的父节点下。",
         "parameters": {
             "type": "object",
@@ -322,11 +322,38 @@ TOOL_MOVE_DOC = {
     },
 }
 
-TOOL_READ_DOC = {
+TOOL_DOC_UPDATE_META = {
     "type": "function",
     "function": {
-        "name": "read_doc",
-        "description": "读取 FlowDoc 中指定文档的完整 Markdown 正文。须先用 get_doc_tree 取 doc_id。要改已有正文时**默认**用 edit_doc_as_md；准备它时**每次都要再调本工具**。对话里更早的 read_doc **可能已过时**，不得凭记忆拼 old_string。本工具成功后：**不要**先用长篇 assistant 文字复述或铺垫，应**立即**在同一轮或下一轮直接发出**编辑类**工具调用（勿为省事改用 write_doc_as_md 整篇覆盖）。",
+        "name": "doc_update_meta",
+        "description": (
+            "更新文档 / 文件夹 / paper / subdoc 节点的**元信息**（**不动正文**）。"
+            "当前唯一支持的字段是 `title`（标题/名称）；未来扩展 icon / cover / description / color 等其他 meta 字段时，会在本工具新增可选参数。"
+            "改正文请用 doc_edit_as_md / doc_patch_as_md / doc_write_as_md，本工具不接受正文相关参数。"
+            "参数采用 patch 风格：除 `item_id` 外的字段都是可选；**至少传一个** meta 字段才会真正调用服务端，否则报错。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "item_id": {
+                    "type": "string",
+                    "description": "要更新的节点 id（folder / document / transcription / webpage / paper / subdoc 均可）。",
+                },
+                "title": {
+                    "type": "string",
+                    "description": "新标题 / 名称。trim 后必须非空；文件夹与文档共用此字段（服务端字段名为 name）。不想改标题就**省略**此参数，不要传空串。",
+                },
+            },
+            "required": ["item_id"],
+        },
+    },
+}
+
+TOOL_DOC_READ = {
+    "type": "function",
+    "function": {
+        "name": "doc_read",
+        "description": "读取 FlowDoc 中指定文档的完整 Markdown 正文。须先用 doc_get_tree 取 doc_id。要改已有正文时**默认**用 doc_edit_as_md；准备它时**每次都要再调本工具**。对话里更早的 doc_read **可能已过时**，不得凭记忆拼 old_string。本工具成功后：**不要**先用长篇 assistant 文字复述或铺垫，应**立即**在同一轮或下一轮直接发出**编辑类**工具调用（勿为省事改用 doc_write_as_md 整篇覆盖）。",
         "parameters": {
             "type": "object",
             "properties": {
@@ -340,16 +367,16 @@ TOOL_READ_DOC = {
     },
 }
 
-TOOL_WRITE_DOC_AS_MD = {
+TOOL_DOC_WRITE_AS_MD = {
     "type": "function",
     "function": {
-        "name": "write_doc_as_md",
+        "name": "doc_write_as_md",
         "description": (
             "将 Markdown **整篇覆盖**写入指定文档（**破坏性**：未出现在参数里的旧正文全部丢失）。"
-            "**默认禁止**用本工具改已有文档：只要是在改「现成一篇」里的局部内容，必须用 edit_doc_as_md（多处就连发多次），**禁止**为省事、怕麻烦或「一次写完」而整篇覆盖。"
+            "**默认禁止**用本工具改已有文档：只要是在改「现成一篇」里的局部内容，必须用 doc_edit_as_md（多处就连发多次），**禁止**为省事、怕麻烦或「一次写完」而整篇覆盖。"
             "**仅**在下列情况之一才可用本工具：（1）**新建**文档后首次写入、或目标文档**实质为空**需一次性灌入；（2）用户**明确要求**整篇重写/清空重写；（3）正文已**损坏**、无法可靠用替换修复（先简要说明为何不能 edit/patch）。"
-            "新建带初稿的文档请优先用 **create_doc_from_md**（一次完成创建 + initial_content_from_md）。"
-            "若只是润色、增删段落、改几处措辞，**一律 edit/patch**。若需参考当前正文再决定怎么写，**先 read_doc**（历史 read 可能过时）。"
+            "新建带初稿的文档请优先用 **doc_create_from_md**（一次完成创建 + initial_content_from_md）。"
+            "若只是润色、增删段落、改几处措辞，**一律 edit/patch**。若需参考当前正文再决定怎么写，**先 doc_read**（历史 read 可能过时）。"
         ),
         "parameters": {
             "type": "object",
@@ -360,7 +387,7 @@ TOOL_WRITE_DOC_AS_MD = {
                 },
                 "markdown": {
                     "type": "string",
-                    "description": "将**完全替换**文档现有内容的 Markdown；调用前须确认符合工具描述中的例外情形，否则应改用 edit_doc_as_md。",
+                    "description": "将**完全替换**文档现有内容的 Markdown；调用前须确认符合工具描述中的例外情形，否则应改用 doc_edit_as_md。",
                 },
             },
             "required": ["doc_id", "markdown"],
@@ -368,18 +395,18 @@ TOOL_WRITE_DOC_AS_MD = {
     },
 }
 
-TOOL_EDIT_DOC_AS_MD = {
+TOOL_DOC_EDIT_AS_MD = {
     "type": "function",
     "function": {
-        "name": "edit_doc_as_md",
+        "name": "doc_edit_as_md",
         "description": (
-            "对文档 Markdown 做一次精确替换（read-modify-write：先导出再写回）。**改已有文档时的默认手段**；勿改用 write_doc_as_md 除非符合其少数例外。"
-            "**本调用前必须刚 read_doc 过同一 doc_id**；历史里的 read_doc 不算（正文可能已变）。**read 成功后应直接调本工具**，中间不要长篇复述文档或向用户解释计划。"
+            "对文档 Markdown 做一次精确替换（read-modify-write：先导出再写回）。**改已有文档时的默认手段**；勿改用 doc_write_as_md 除非符合其少数例外。"
+            "**本调用前必须刚 doc_read 过同一 doc_id**；历史里的 doc_read 不算（正文可能已变）。**read 成功后应直接调本工具**，中间不要长篇复述文档或向用户解释计划。"
             "\n两种模式二选一（互斥）：\n"
-            "• **精确模式**：传 old_string，必须**逐字符**从最近一次 read_doc 的 markdown 复制（含每一处空行、缩进、列表项之间的空白），适合小幅、定位明确的修改。\n"
-            "• **锚点模式**：传 prefix + suffix，服务端在 read_doc 正文里唯一锁定 [prefix..suffix] **含两端**的整段并整体替换为 new_string。适合大段重写——只需对齐两端字面，中间不用 1:1 复述。每端尽量 ≥30 字 / 跨 ≥1 个换行以保证唯一。\n"
+            "• **精确模式**：传 old_string，必须**逐字符**从最近一次 doc_read 的 markdown 复制（含每一处空行、缩进、列表项之间的空白），适合小幅、定位明确的修改。\n"
+            "• **锚点模式**：传 prefix + suffix，服务端在 doc_read 正文里唯一锁定 [prefix..suffix] **含两端**的整段并整体替换为 new_string。适合大段重写——只需对齐两端字面，中间不用 1:1 复述。每端尽量 ≥30 字 / 跨 ≥1 个换行以保证唯一。\n"
             "  锚点关键约束：**prefix 必须严格出现在 suffix 之前**，二者不得重叠。把 suffix 字面塞到 prefix 末尾 = 自我撞死（suffix 没法再在 prefix-end 之后出现）；这种写法会被识别并退化为按 prefix 整段替换 + 在结果里返回 warnings，但属于失误姿势，下次请避免。\n"
-            "  **open-ended 哨兵**（无需出现在文档中）：`prefix: \"<<BOF>>\"` = 从文档开头开始；`suffix: \"<<EOF>>\"` = 一直替换到文档末尾。两者只能取一边——同时用就是整篇覆盖，应改用 write_doc_as_md。需要从某行起改写到 EOF 时**首选** `suffix: \"<<EOF>>\"`，别把 suffix 塞进 prefix 尾巴。\n"
+            "  **open-ended 哨兵**（无需出现在文档中）：`prefix: \"<<BOF>>\"` = 从文档开头开始；`suffix: \"<<EOF>>\"` = 一直替换到文档末尾。两者只能取一边——同时用就是整篇覆盖，应改用 doc_write_as_md。需要从某行起改写到 EOF 时**首选** `suffix: \"<<EOF>>\"`，别把 suffix 塞进 prefix 尾巴。\n"
             "服务端对 old_string / prefix / suffix 都做**有界**归一化：弯/直引号、尾部换行、NBSP 与空格、零宽字符剥离、常见全角/半角标点（如 ！与 !）、JSON-leak 多余反斜杠转义（如 `\\\"` → `\"`）。\n"
             "默认 replace_all=false：精确模式要求 old_string 唯一；锚点模式要求 (prefix→最近 suffix) 配对**只产生 1 段不同区间**，多匹配则拒绝并回报候选位置，让你重选更具区分度的锚。\n"
             "new_string 可为空表示删除。成功时返回 change_digest（替换点前后 Markdown 文摘与被删/被插预览）、edit_mode、matched_old_string、affected_blocks（含 top_level_index 供客户端 blockId 漂移时滚动定位）；若服务端触发了 robustness 兜底（例如把误写的重叠 anchor 退化处理），会附带 warnings 字段提示正确姿势，请读到后调整下一次调用。"
@@ -391,15 +418,15 @@ TOOL_EDIT_DOC_AS_MD = {
                 "doc_id": {"type": "string", "description": "要编辑的文档 ID。"},
                 "old_string": {
                     "type": "string",
-                    "description": "【精确模式】要被替换的原文片段，须逐字符从最近 read_doc 的 markdown 复制；默认须在文中唯一（除非 replace_all=true）。与 prefix/suffix 互斥。",
+                    "description": "【精确模式】要被替换的原文片段，须逐字符从最近 doc_read 的 markdown 复制；默认须在文中唯一（除非 replace_all=true）。与 prefix/suffix 互斥。",
                 },
                 "prefix": {
                     "type": "string",
-                    "description": "【锚点模式】要替换区间的**开头锚**，须从 read_doc 正文逐字符复制。与 suffix 同时给出，整段 [prefix..suffix] 含两端会被 new_string 替换。建议 ≥30 字 / 跨 ≥1 换行。**必须严格出现在 suffix 之前且不与 suffix 重叠**。特殊值 `\"<<BOF>>\"` = 区间从文档开头开始。",
+                    "description": "【锚点模式】要替换区间的**开头锚**，须从 doc_read 正文逐字符复制。与 suffix 同时给出，整段 [prefix..suffix] 含两端会被 new_string 替换。建议 ≥30 字 / 跨 ≥1 换行。**必须严格出现在 suffix 之前且不与 suffix 重叠**。特殊值 `\"<<BOF>>\"` = 区间从文档开头开始。",
                 },
                 "suffix": {
                     "type": "string",
-                    "description": "【锚点模式】要替换区间的**结尾锚**，须从 read_doc 正文逐字符复制；服务端会为每个 prefix 起点配最近的 suffix。建议 ≥30 字 / 跨 ≥1 换行。**不要**把 suffix 字面塞进 prefix 尾部——锚点是围出一段而非标记一段的末尾，错写会触发兜底警告。特殊值 `\"<<EOF>>\"` = 区间一直延伸到文档末尾（从某处改写到 EOF 时首选）。",
+                    "description": "【锚点模式】要替换区间的**结尾锚**，须从 doc_read 正文逐字符复制；服务端会为每个 prefix 起点配最近的 suffix。建议 ≥30 字 / 跨 ≥1 换行。**不要**把 suffix 字面塞进 prefix 尾部——锚点是围出一段而非标记一段的末尾，错写会触发兜底警告。特殊值 `\"<<EOF>>\"` = 区间一直延伸到文档末尾（从某处改写到 EOF 时首选）。",
                 },
                 "new_string": {
                     "type": "string",
@@ -416,15 +443,15 @@ TOOL_EDIT_DOC_AS_MD = {
     },
 }
 
-TOOL_PATCH_DOC_AS_MD = {
+TOOL_DOC_PATCH_AS_MD = {
     "type": "function",
     "function": {
-        "name": "patch_doc_as_md",
+        "name": "doc_patch_as_md",
         "description": (
-            "多处局部替换时优先用本工具，**勿**为图方便改用 write_doc_as_md 整篇覆盖。"
-            "**本调用前必须刚 read_doc 过同一 doc_id**（历史 read 可能过时）。read 成功后**直接调本工具**，勿先输出大段自然语言。按顺序在同一文档上应用多处替换；任一步失败则**整次不写回**。"
+            "多处局部替换时优先用本工具，**勿**为图方便改用 doc_write_as_md 整篇覆盖。"
+            "**本调用前必须刚 doc_read 过同一 doc_id**（历史 read 可能过时）。read 成功后**直接调本工具**，勿先输出大段自然语言。按顺序在同一文档上应用多处替换；任一步失败则**整次不写回**。"
             "每项二选一：要么传 old_string（精确模式），要么传 prefix + suffix（锚点模式，唯一锁定 [prefix..suffix] 含两端的整段后替换）。"
-            "锚点模式同 edit_doc_as_md：**prefix 必须出现在 suffix 之前且无重叠**；需要从某处替换到 EOF 用 `suffix: \"<<EOF>>\"`，从开头替换到某处用 `prefix: \"<<BOF>>\"`（两者不可同时使用）。若误把 suffix 塞进 prefix 尾部会触发兜底退化并在返回里附 warnings。"
+            "锚点模式同 doc_edit_as_md：**prefix 必须出现在 suffix 之前且无重叠**；需要从某处替换到 EOF 用 `suffix: \"<<EOF>>\"`，从开头替换到某处用 `prefix: \"<<BOF>>\"`（两者不可同时使用）。若误把 suffix 塞进 prefix 尾部会触发兜底退化并在返回里附 warnings。"
             "每项默认 replace_all=false：精确模式要求 old_string 在当步剩余正文中唯一；锚点模式要求配对区间在当步剩余正文中恰好 1 段。"
             "也可对单项设 replace_all=true。勿让后一步的匹配段仅落在此前某步 new 插入的文本中（会失败）。"
             "成功时返回 change_digests（与 edits 顺序对应的文摘，含每项替换点前后片段、预览与 edit_mode）；若任一项触发兜底，会带 warnings 字段（含项序号），请阅后修正姿势。"
@@ -441,15 +468,15 @@ TOOL_PATCH_DOC_AS_MD = {
                         "properties": {
                             "old_string": {
                                 "type": "string",
-                                "description": "【精确模式】要被替换的原文片段，须从最近 read_doc 逐字符复制。与 prefix/suffix 互斥。",
+                                "description": "【精确模式】要被替换的原文片段，须从最近 doc_read 逐字符复制。与 prefix/suffix 互斥。",
                             },
                             "prefix": {
                                 "type": "string",
-                                "description": "【锚点模式】要替换区间的开头锚（与 suffix 同时给出，整段含两端会被替换）；逐字符复制自 read_doc。**必须出现在 suffix 之前且不重叠**。特殊值 `\"<<BOF>>\"` = 从文档开头开始。",
+                                "description": "【锚点模式】要替换区间的开头锚（与 suffix 同时给出，整段含两端会被替换）；逐字符复制自 doc_read。**必须出现在 suffix 之前且不重叠**。特殊值 `\"<<BOF>>\"` = 从文档开头开始。",
                             },
                             "suffix": {
                                 "type": "string",
-                                "description": "【锚点模式】要替换区间的结尾锚；逐字符复制自 read_doc。**不要**把它塞进 prefix 尾部。特殊值 `\"<<EOF>>\"` = 一直延伸到文档末尾。",
+                                "description": "【锚点模式】要替换区间的结尾锚；逐字符复制自 doc_read。**不要**把它塞进 prefix 尾部。特殊值 `\"<<EOF>>\"` = 一直延伸到文档末尾。",
                             },
                             "new_string": {
                                 "type": "string",
@@ -478,7 +505,7 @@ TOOL_DOC_ATTACH_FILE_FROM_URL = {
             "把一个 COS HTTPS 直链（含本对话用户/Agent 已上传的附件链接）转存为该文档名下的附件，"
             "返回**文档域**新 URL 与可直接复制进 markdown 的卡片 / 内联两种片段。"
             "**插入文档前必须先经本工具**：直接复用对话域链接（CHAT_FILES/）会让资源跟着对话生命周期，文档侧拿到的就成了悬挂链接。"
-            "得到的 markdown_card / markdown_inline 字段可原样塞进 edit_doc_as_md 的 new_string。"
+            "得到的 markdown_card / markdown_inline 字段可原样塞进 doc_edit_as_md 的 new_string。"
         ),
         "parameters": {
             "type": "object",
@@ -502,7 +529,7 @@ TOOL_DOC_ATTACH_FILE_FROM_URL = {
 }
 
 
-async def get_doc_tree_handler(
+async def doc_get_tree_handler(
     root_id: Optional[str] = None,
     *,
     base_url: str,
@@ -540,15 +567,15 @@ async def get_doc_tree_handler(
         "meta": meta,
             "message": (
             f"共 {meta['node_count']} 个节点，{meta['root_count']} 个根；"
-            "括号内为完整节点 id（可直接用于 read_doc、create_doc_from_md、create_folder、doc_create_subdoc、doc_manage_subdoc、"
-            "doc_paper_create_note_subdoc、doc_paper_create_exp_subdoc、write_doc_as_md、edit_doc_as_md、delete_doc、move_doc、parent_id）。"
-            "**重要**：create_doc_from_md / move_doc 的 parent_id 不限于文件夹——文档类节点（document/transcription/webpage/paper）也可以直接作为父节点，新文档将在侧栏树中以缩进子项形式显示；只有 create_folder 的 parent 必须是文件夹。"
+            "括号内为完整节点 id（可直接用于 doc_read、doc_create_from_md、doc_create_folder、doc_create_subdoc、doc_manage_subdoc、"
+            "doc_paper_create_note_subdoc、doc_paper_create_exp_subdoc、doc_write_as_md、doc_edit_as_md、doc_delete、doc_move、parent_id）。"
+            "**重要**：doc_create_from_md / doc_move 的 parent_id 不限于文件夹——文档类节点（document/transcription/webpage/paper）也可以直接作为父节点，新文档将在侧栏树中以缩进子项形式显示；只有 doc_create_folder 的 parent 必须是文件夹。"
         ),
     }
     return truncate_tool_output(result)
 
 
-async def create_doc_from_md_handler(
+async def doc_create_from_md_handler(
     parent_id: str,
     title: str,
     initial_content_from_md: str = "",
@@ -556,7 +583,7 @@ async def create_doc_from_md_handler(
     base_url: str,
     auth_header: str,
 ) -> dict:
-    """创建文档；若提供 Markdown 则立即整篇导入（与 write_doc_as_md 同源）。"""
+    """创建文档；若提供 Markdown 则立即整篇导入（与 doc_write_as_md 同源）。"""
     item = await create_document(base_url, auth_header, title=title, parent_id=parent_id or None)
     doc_id = item.get("id")
     if not doc_id:
@@ -567,7 +594,7 @@ async def create_doc_from_md_handler(
             {
                 "success": True,
                 "doc_id": doc_id,
-                "message": "已创建空文档。可随后用 read_doc、write_doc_as_md、edit_doc_as_md 等继续编辑。",
+                "message": "已创建空文档。可随后用 doc_read、doc_write_as_md、doc_edit_as_md 等继续编辑。",
             }
         )
     access_token = _extract_access_token(auth_header)
@@ -589,7 +616,7 @@ async def create_doc_from_md_handler(
     return truncate_tool_output(out)
 
 
-async def create_folder_handler(
+async def doc_create_folder_handler(
     name: str,
     parent_id: Optional[str] = None,
     *,
@@ -614,12 +641,12 @@ async def create_folder_handler(
         {
             "success": True,
             "folder_id": fid,
-            "message": f"已创建文件夹「{nm}」；folder_id={fid}，可作为 create_doc_from_md 等的 parent_id。",
+            "message": f"已创建文件夹「{nm}」；folder_id={fid}，可作为 doc_create_from_md 等的 parent_id。",
         }
     )
 
 
-async def delete_doc_handler(
+async def doc_delete_handler(
     item_ids: List[str],
     *,
     base_url: str,
@@ -646,7 +673,7 @@ async def delete_doc_handler(
     }
 
 
-async def move_doc_handler(
+async def doc_move_handler(
     item_id: str,
     parent_id: str,
     *,
@@ -659,6 +686,42 @@ async def move_doc_handler(
         "success": True,
         "item": item,
         "message": f"已移动到 {parent_id} 下。",
+    }
+
+
+async def doc_update_meta_handler(
+    item_id: str,
+    *,
+    title: Optional[str] = None,
+    base_url: str,
+    auth_header: str,
+) -> dict:
+    """更新节点元信息（patch 风格，目前只接受 title）。"""
+    iid = (item_id or "").strip()
+    if not iid:
+        return {"success": False, "error": "item_id 不能为空"}
+
+    update_kwargs: dict = {}
+    if title is not None:
+        new_title = title.strip()
+        if not new_title:
+            return {"success": False, "error": "title 去除首尾空白后为空；不想改标题请省略此参数。"}
+        update_kwargs["name"] = new_title
+
+    if not update_kwargs:
+        return {"success": False, "error": "至少传一个 meta 字段（当前仅支持 title）才能调用 doc_update_meta。"}
+
+    try:
+        item = await update_tree_item(base_url, auth_header, iid, **update_kwargs)
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
+    changed = sorted(update_kwargs.keys())
+    return {
+        "success": True,
+        "item": item,
+        "changed_fields": changed,
+        "message": f"已更新 meta 字段：{', '.join(changed)}",
     }
 
 
@@ -725,11 +788,11 @@ def _strip_invisible_chars(s: str) -> str:
     return t
 
 
-# JSON-escape-leak \u7c7b\u7684\u53cd\u659c\u6760\u8f6c\u4e49\uff1aagent \u770b read_doc \u5de5\u5177\u7ed3\u679c\u7684 JSON \u5b57\u7b26\u4e32\uff0c
+# JSON-escape-leak \u7c7b\u7684\u53cd\u659c\u6760\u8f6c\u4e49\uff1aagent \u770b doc_read \u5de5\u5177\u7ed3\u679c\u7684 JSON \u5b57\u7b26\u4e32\uff0c
 # \u9519\u628a JSON \u534f\u8bae\u5c42\u7684 `\"` \u5f53\u6210 markdown \u5185\u5bb9\u91cc\u7684\u53cd\u659c\u6760\u8f6c\u4e49\u7167\u642c\uff0c\u5bfc\u81f4 old_string
 # \u6bd4\u771f\u5b9e\u6587\u6863\u591a\u51fa\u53cd\u659c\u6760\u3002CommonMark \u5141\u8bb8\u7ed9\u4efb\u610f ASCII \u6807\u70b9\u52a0\u53cd\u659c\u6760\uff08\u8bed\u4e49\u4e0d\u53d8\uff09\uff0c
 # \u4f46\u6211\u4eec\u53ea\u6562\u5265\u90a3\u4e9b markdown **\u6c38\u8fdc\u4e0d\u7528\u4f5c\u8bed\u4e49\u6807\u8bb0**\u7684\u5b57\u7b26\u2014\u2014\u5265 `\*` \u4f1a\u8bef\u4f24
-# \u771f\u5b9e\u6587\u6863\u91cc\u9632 bold \u7684\u8f6c\u4e49\uff08\u5982 read_doc \u5e8f\u5217\u5316 literal `**` \u65f6\u5199\u6210 `\*\*`\uff09\u3002
+# \u771f\u5b9e\u6587\u6863\u91cc\u9632 bold \u7684\u8f6c\u4e49\uff08\u5982 doc_read \u5e8f\u5217\u5316 literal `**` \u65f6\u5199\u6210 `\*\*`\uff09\u3002
 #
 # \u5b89\u5168\u7b56\u7565\uff1a\u4ec5\u4f5c\u4e3a\u989d\u5916\u5019\u9009\uff0c**\u4e0d\u66ff\u6362**\u539f needle \u2014\u2014 \u539f\u59cb\u5b57\u7b26\u4e32\u4ecd\u662f\u9996\u8981\u5019\u9009\u3002
 # \u53ea\u6709\u5f53\u539f\u59cb\u5339\u914d\u5931\u8d25\u65f6\u8fd9\u4e2a\u5019\u9009\u624d\u6709\u673a\u4f1a\u3002\u8fd9\u6837\u4fdd\u8bc1\uff1a\u6587\u6863\u82e5\u771f\u7684\u5b58\u4e86 `\"` \u5b57\u9762\uff0c
@@ -750,7 +813,7 @@ def _strip_redundant_backslash_escapes(s: str) -> str:
 
 def _old_string_search_candidates(needle: str) -> List[str]:
     """
-    在「仍以 read_doc 正文为准」的前提下，对模型传入的 old_string 做有界变体，
+    在「仍以 doc_read 正文为准」的前提下，对模型传入的 old_string 做有界变体，
     缓解尾部换行、NBSP、零宽字符、常见全半角标点不一致导致的伪失败。
     变体数量有上限，避免组合爆炸。
     """
@@ -829,7 +892,7 @@ def _resolve_anchor_range_in_document(
     特殊哨兵（无需在文中存在）：
       - prefix == "<<BOF>>" 表示"从文档开头开始"
       - suffix == "<<EOF>>" 表示"延伸到文档末尾"
-      二者不可同时使用（等价于整篇覆盖，应改用 write_doc_as_md）。
+      二者不可同时使用（等价于整篇覆盖，应改用 doc_write_as_md）。
 
     replace_all=false 时仅在唯一配对成功才返回 1 段，否则错误信息中带候选预览。
     复用 _old_string_search_candidates 的有界容错。
@@ -843,7 +906,7 @@ def _resolve_anchor_range_in_document(
     if bof and eof:
         return None, (
             "anchor sentinels <<BOF>> and <<EOF>> together mean 'replace the entire document'; "
-            "use write_doc_as_md for full overwrites instead."
+            "use doc_write_as_md for full overwrites instead."
         ), None
 
     # === A：suffix 出现在 prefix 内部（非末尾），属于无意义重叠，硬拒。 ===
@@ -881,7 +944,7 @@ def _resolve_anchor_range_in_document(
             if not chosen_ranges:
                 return None, (
                     "anchor <<BOF>> mode: `suffix` not found in document. "
-                    "Copy the exact closing-anchor text from the latest read_doc markdown."
+                    "Copy the exact closing-anchor text from the latest doc_read markdown."
                 ), None
         else:
             # eof: 只匹配 prefix，region = [prefix_start, len(haystack)]
@@ -900,7 +963,7 @@ def _resolve_anchor_range_in_document(
             if not chosen_ranges:
                 return None, (
                     "anchor <<EOF>> mode: `prefix` not found in document. "
-                    "Copy the exact opening-anchor text from the latest read_doc markdown."
+                    "Copy the exact opening-anchor text from the latest doc_read markdown."
                 ), None
 
         # sentinel 模式下所有 region 共享同一端点（BOF→0 或 EOF→len(haystack)）。
@@ -998,7 +1061,7 @@ def _resolve_anchor_range_in_document(
             "occurs after a prefix. Server applied same bounded fixes as old_string mode "
             "(quotes, NBSP, zero-width, full/half-width punctuation, JSON-leak backslash escapes like `\\\"`). "
             "Copy the exact text — including leading/trailing spaces and newlines — from the "
-            "latest read_doc markdown. For open-ended edits use sentinels: "
+            "latest doc_read markdown. For open-ended edits use sentinels: "
             "`prefix: \"<<BOF>>\"` (replace from start) or `suffix: \"<<EOF>>\"` (replace to end)."
         ), None
 
@@ -1062,7 +1125,7 @@ def _patch_old_conflicts_with_previous_new_strings(
     return None
 
 
-async def read_doc_handler(
+async def doc_read_handler(
     doc_id: str,
     *,
     base_url: str,
@@ -1081,7 +1144,7 @@ def _parse_edit_spec_from_payload(
     """
     从工具参数解析编辑规格。两种互斥模式：
       - exact：必填 old_string（兼容 oldText），整段精确替换。
-      - anchor：必填 prefix + suffix，服务端在 read_doc 正文里唯一锁定 [prefix..suffix]（含两端）。
+      - anchor：必填 prefix + suffix，服务端在 doc_read 正文里唯一锁定 [prefix..suffix]（含两端）。
     new_string（兼容 newText）可为空表示删除。返回 (spec, error)。
     spec 形如 {"mode": "exact"|"anchor", "new_string": str, ...mode-specific...}。
     """
@@ -1142,8 +1205,8 @@ def _resolve_edit_spec_in_document(
                 "Server tries bounded fixes: curly vs straight quotes, trailing newlines, NBSP vs space, "
                 "stripping zero-width chars, common full/half-width punctuation (e.g. ！ vs !), "
                 "and stripping JSON-leak backslash escapes (e.g. `\\\"` → `\"`). "
-                "Prefer copying the exact substring from the latest read_doc markdown — "
-                "remember read_doc returns the markdown as a JSON-encoded string, so a literal `\"` in the doc "
+                "Prefer copying the exact substring from the latest doc_read markdown — "
+                "remember doc_read returns the markdown as a JSON-encoded string, so a literal `\"` in the doc "
                 "appears as `\\\"` in the JSON; don't carry that protocol-layer escape into old_string. "
                 "Use a longer unique anchor / replace_all=true, "
                 "or switch to anchor mode (prefix + suffix) to skip the verbatim middle."
@@ -1168,7 +1231,7 @@ def _resolve_edit_spec_in_document(
     return None, f"unknown edit spec mode: {mode!r}", None
 
 
-async def write_doc_as_md_handler(
+async def doc_write_as_md_handler(
     doc_id: str,
     markdown: str,
     *,
@@ -1180,7 +1243,7 @@ async def write_doc_as_md_handler(
     return await crawl_import_to_doc(base_url, doc_id, markdown, access_token)
 
 
-async def edit_doc_as_md_handler(
+async def doc_edit_as_md_handler(
     doc_id: str,
     new_string: str,
     *,
@@ -1273,7 +1336,7 @@ async def edit_doc_as_md_handler(
     return out
 
 
-async def patch_doc_as_md_handler(
+async def doc_patch_as_md_handler(
     doc_id: str,
     edits: List[object],
     *,
@@ -1410,7 +1473,7 @@ TOOL_DOC_MANAGE_SUBDOC = {
         "name": "doc_manage_subdoc",
         "description": (
             "对内嵌文档（subdoc）做**罕见**操作：**delete** 永久删除；**promote_to_tree** 转为侧栏普通节点（与锚点同级、紧挨其后）。"
-            "subdoc_id 为内嵌文档自己的节点 id（read_doc / get_doc_tree 可见；subdoc 亦可能有独立 id）。"
+            "subdoc_id 为内嵌文档自己的节点 id（doc_read / doc_get_tree 可见；subdoc 亦可能有独立 id）。"
             "须该条目 meta.subdocOf 指向宿主；否则报错。"
         ),
         "parameters": {
@@ -1696,6 +1759,6 @@ async def doc_attach_file_from_url_handler(
         "markdown_inline": _md_link(base_name, new_url, title_inline),
         "message": (
             "已转存到文档命名空间（DOC_ATTACHMENTS/）。"
-            "把 markdown_card 或 markdown_inline 整段塞进 edit_doc_as_md 的 new_string 即可。"
+            "把 markdown_card 或 markdown_inline 整段塞进 doc_edit_as_md 的 new_string 即可。"
         ),
     }

@@ -44,7 +44,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 # 无 --conversation 时模拟已打开的工具包（改这里即可换一组包做测试）
 MOCK_OPENED_PACKAGES = [
     # "/tools/general",
-    "/tools/flowdoc",  # FlowDoc：编辑前须再 read_doc（历史 read 可能过时）、write/edit/patch_doc_as_md 等
+    "/tools/flowdoc",  # FlowDoc：编辑前须再 doc_read（历史 read 可能过时）、doc_write/edit/patch_as_md 等
     # "/tools/web_search",  # Web search：search_engine、read_page_subagent、read_page_raw
     "/tools/skills",  # Skills：install_skill_on_executor、invoke_skill_on_executor、list_workspace_skills_on_executor
 ]

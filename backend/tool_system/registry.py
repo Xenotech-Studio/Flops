@@ -39,7 +39,7 @@ DOMAIN_INFO = {
     },
     "/tools/flowdoc": {
         "name": "FlowDoc 文档工具包",
-        "description": "与 FlowDoc 协作：文档树、录音式写文、读全文；**内嵌文档**用 **doc_create_subdoc**（webpage 等锚点；paper 下富文本须 **doc_paper_create_note_subdoc** / **doc_paper_create_exp_subdoc**）、**doc_manage_subdoc**（删除或 promote 转普通节点）；**paper** 节点用 doc_paper_get_sections / doc_paper_read / doc_paper_bake_html（arxiv HTML 缓存）；从 **PDF URL** 导入为 paper 用 **doc_paper_import_from_pdf_url**（下载后重传 COS，与聊天附件 URL 隔离）。改已有正文以 edit/patch 为主，write 整篇覆盖仅少数例外。写/编前须先 read_doc 同一篇；写成功后下一笔编辑须再读。读完后少铺垫、尽快调工具。需 FlowDoc 与 Redis。",
+        "description": "与 FlowDoc 协作：文档树、录音式写文、读全文；**内嵌文档**用 **doc_create_subdoc**（webpage 等锚点；paper 下富文本须 **doc_paper_create_note_subdoc** / **doc_paper_create_exp_subdoc**）、**doc_manage_subdoc**（删除或 promote 转普通节点）；**paper** 节点用 doc_paper_get_sections / doc_paper_read / doc_paper_bake_html（arxiv HTML 缓存）；从 **PDF URL** 导入为 paper 用 **doc_paper_import_from_pdf_url**（下载后重传 COS，与聊天附件 URL 隔离）。改已有正文以 edit/patch 为主，write 整篇覆盖仅少数例外。写/编前须先 doc_read 同一篇；写成功后下一笔编辑须再读。读完后少铺垫、尽快调工具。需 FlowDoc 与 Redis。",
     },
     "/tools/skills": {
         "name": "Skills 工具包",
@@ -95,14 +95,15 @@ PACKAGE_SYSTEM_PROMPTS = {
 - 永远不可以只调用 search_engine 就结束；搜到链接后必须做后续操作，再基于阅读结果回答。""",
     "/tools/flowdoc": """
 ## FlowDoc 文档工具包（已打开）
-**树**：`get_doc_tree` 返回树状文本（非整棵 JSON），含类型、名称、**完整节点 id**（约 12 位 hex）、更新时间等；id 用于 read / write / edit / patch / delete / move / `create_folder` 的 parent_id。
-**先读后改**：对某 `doc_id` 调用 `write_doc_as_md` / `edit_doc_as_md` 前，须**本对话内已成功 `read_doc` 同一篇**（`write` 的少数例外见下）。历史里更早的 read **可能已过时**（他端已改、上一轮已写回等），**禁止凭记忆拼 `old_string`**，须以**最近一次** read 的正文为准（含缩进换行）；锚点尽量短且默认全文唯一。`read_doc` 成功后**少写铺垫**，同一轮 `tool_calls` 里尽快接写/编；要给用户交代放在**写类工具成功之后**，简短即可。任一写类工具成功后，**下一笔编辑前必须再 `read_doc`**。
-**改已有文档（重要）**：只要是在**已有正文**上做增删改，**默认** `edit_doc_as_md`（一处一次；多处就连发多次，每次之间记得再 `read_doc`）。**不要轻易** `write_doc_as_md`：整篇覆盖会丢掉未写入参数中的全部旧内容。**仅当**（1）已用 `create_doc_from_md` 建好空文档后首次灌入、或目标**实质为空**；（2）用户**明确**要求整篇重写或清空重写；（3）正文已损坏、无法用替换可靠修复——才用 `write_doc_as_md`。不要因「一次生成全文更省事」而整篇覆盖。
-**新建文档**：用 **`create_doc_from_md`**（`parent_id`、`title`、可选 **`initial_content_from_md`**）一次完成创建与初稿；需要空文档则省略初稿或传空字符串，再按需 `read_doc` / `edit_doc_as_md`。
-**新建文件夹**：用 **`create_folder`**（`name`、可选 **`parent_id`**；根下可省略 parent_id）。
-**编辑**：`edit_doc_as_md` 单次替换；多处改动**连发多次** `edit_doc_as_md`（不再提供批量工具）。两种模式二选一：**精确模式** 传 `old_string`（短小局部编辑首选，必须**逐字符**复自最近 read_doc）；**锚点模式** 传 `prefix` + `suffix`（大段重写首选，服务端唯一锁定 `[prefix..suffix]` **含两端**整段后替换，中间不用 1:1 复述；每端建议 ≥30 字 / 跨 ≥1 换行；多匹配会拒绝并回报候选位置）。服务端对 `old_string` / `prefix` / `suffix` 都做有界容错（弯直引号、换行、NBSP、零宽与常见全半角标点等），仍以 read 正文为准。
+**树**：`doc_get_tree` 返回树状文本（非整棵 JSON），含类型、名称、**完整节点 id**（约 12 位 hex）、更新时间等；id 用于 read / write / edit / patch / delete / move / `doc_create_folder` 的 parent_id。
+**先读后改**：对某 `doc_id` 调用 `doc_write_as_md` / `doc_edit_as_md` 前，须**本对话内已成功 `doc_read` 同一篇**（`write` 的少数例外见下）。历史里更早的 read **可能已过时**（他端已改、上一轮已写回等），**禁止凭记忆拼 `old_string`**，须以**最近一次** read 的正文为准（含缩进换行）；锚点尽量短且默认全文唯一。`doc_read` 成功后**少写铺垫**，同一轮 `tool_calls` 里尽快接写/编；要给用户交代放在**写类工具成功之后**，简短即可。任一写类工具成功后，**下一笔编辑前必须再 `doc_read`**。
+**改已有文档（重要）**：只要是在**已有正文**上做增删改，**默认** `doc_edit_as_md`（一处一次；多处就连发多次，每次之间记得再 `doc_read`）。**不要轻易** `doc_write_as_md`：整篇覆盖会丢掉未写入参数中的全部旧内容。**仅当**（1）已用 `doc_create_from_md` 建好空文档后首次灌入、或目标**实质为空**；（2）用户**明确**要求整篇重写或清空重写；（3）正文已损坏、无法用替换可靠修复——才用 `doc_write_as_md`。不要因「一次生成全文更省事」而整篇覆盖。
+**新建文档**：用 **`doc_create_from_md`**（`parent_id`、`title`、可选 **`initial_content_from_md`**）一次完成创建与初稿；需要空文档则省略初稿或传空字符串，再按需 `doc_read` / `doc_edit_as_md`。
+**新建文件夹**：用 **`doc_create_folder`**（`name`、可选 **`parent_id`**；根下可省略 parent_id）。
+**改 meta（标题等，不动正文）**：用 **`doc_update_meta`**（`item_id` + 至少一个 meta 字段；当前只支持 `title`）。改文档名 / 文件夹名都走这把；正文相关动作仍走 read / edit / write / patch。
+**编辑**：`doc_edit_as_md` 单次替换；多处改动**连发多次** `doc_edit_as_md`（不再提供批量工具）。两种模式二选一：**精确模式** 传 `old_string`（短小局部编辑首选，必须**逐字符**复自最近 doc_read）；**锚点模式** 传 `prefix` + `suffix`（大段重写首选，服务端唯一锁定 `[prefix..suffix]` **含两端**整段后替换，中间不用 1:1 复述；每端建议 ≥30 字 / 跨 ≥1 换行；多匹配会拒绝并回报候选位置）。服务端对 `old_string` / `prefix` / `suffix` 都做有界容错（弯直引号、换行、NBSP、零宽与常见全半角标点等），仍以 read 正文为准。
 **内嵌文档（subdoc）**：挂在锚点 `meta.subdocs`，侧栏不单独列出。**新建**：普通锚点（如 **webpage**）用 **`doc_create_subdoc`**（`parent_id`、`subdoc_type`：document/webpage/transcription/paper，可选 `name`）。**paper 下富文本**必须用 **`doc_paper_create_note_subdoc`** / **`doc_paper_create_exp_subdoc`**（固定 NOTE / EXP 稿，与客户端一致；勿对 paper 用 `doc_create_subdoc` 建 document）。**删除或转为树中普通文档**（少见）：**`doc_manage_subdoc`**（`subdoc_id`、`action`：`delete` | `promote_to_tree`）。
-**Paper（论文）**：树中类型为 paper 的节点**不要**用 `read_doc`（那是富文本 Markdown）。须 `doc_paper_get_sections` 取章节结构（仅已缓存 HTML）；若 `error_code=html_not_cached` 则 `doc_paper_bake_html` 抓取后再读。无 HTML 版时 `no_html_available`。读正文用 `doc_paper_read`（可 `section_id` / `outline_index` / `section_path` 如 [\"3\",\"2\"]）。**从 PDF URL（含聊天 COS 附件）新建 paper**：`doc_paper_import_from_pdf_url`（服务端重新上传 COS 后再绑定 pdf_url，勿把附件 URL 当最终论文 URL）。
+**Paper（论文）**：树中类型为 paper 的节点**不要**用 `doc_read`（那是富文本 Markdown）。须 `doc_paper_get_sections` 取章节结构（仅已缓存 HTML）；若 `error_code=html_not_cached` 则 `doc_paper_bake_html` 抓取后再读。无 HTML 版时 `no_html_available`。读正文用 `doc_paper_read`（可 `section_id` / `outline_index` / `section_path` 如 [\"3\",\"2\"]）。**从 PDF URL（含聊天 COS 附件）新建 paper**：`doc_paper_import_from_pdf_url`（服务端重新上传 COS 后再绑定 pdf_url，勿把附件 URL 当最终论文 URL）。
 
 ---
 
@@ -111,20 +112,20 @@ PACKAGE_SYSTEM_PROMPTS = {
 
 - **块分隔**：顶层块之间**必须**用空行（`\\n\\n`）分隔。两个相邻段落只用单换行会被并成一段。
 - **缩进表层级**：列表 / quote 内嵌的子段落用 4 空格缩进；制表符**不要**用，会被当成代码块。
-- **下划线不转义**：标识符（如 `vis_3d_ff_holo`、`demo_data`）里的 `_` **不要**写成 `\\_`。服务端不识别 `_` 作为强调起止；过度转义会让 `edit_doc_as_md` 的 `old_string` 匹配失败。
-- **JSON-escape vs Markdown-escape，别混淆**：`read_doc` 返回的 markdown 是**通过 JSON 字符串载荷**给你的；JSON 协议要求 `"` 编码为 `\\"`、`\\` 编码为 `\\\\`、换行编码为 `\\n`。你看到的 `\\"` 是 **JSON 协议层**的转义，**不是 markdown 内容里有反斜杠**。拼 `old_string` 时只复制**解码后的 markdown 内容本身**（普通双引号就写 `"`、换行写真换行）；不要把 JSON 层转义照搬进 old_string。同理 `'`、`,`、`:`、`?`、`@`、`$` 这些字符在 markdown 里**永远不需要**反斜杠转义，请直接写字面值。**例外**：`\\*` `\\_` `\\#` `\\[ \\]` `\\(\\)` `\\!` `\\|` `\\<>\\&` `\\~` 这些是 markdown **真正**的转义（防 bold、防 link、防表格 pipe 等），文档里看到时**要原样保留**，不要剥。
+- **下划线不转义**：标识符（如 `vis_3d_ff_holo`、`demo_data`）里的 `_` **不要**写成 `\\_`。服务端不识别 `_` 作为强调起止；过度转义会让 `doc_edit_as_md` 的 `old_string` 匹配失败。
+- **JSON-escape vs Markdown-escape，别混淆**：`doc_read` 返回的 markdown 是**通过 JSON 字符串载荷**给你的；JSON 协议要求 `"` 编码为 `\\"`、`\\` 编码为 `\\\\`、换行编码为 `\\n`。你看到的 `\\"` 是 **JSON 协议层**的转义，**不是 markdown 内容里有反斜杠**。拼 `old_string` 时只复制**解码后的 markdown 内容本身**（普通双引号就写 `"`、换行写真换行）；不要把 JSON 层转义照搬进 old_string。同理 `'`、`,`、`:`、`?`、`@`、`$` 这些字符在 markdown 里**永远不需要**反斜杠转义，请直接写字面值。**例外**：`\\*` `\\_` `\\#` `\\[ \\]` `\\(\\)` `\\!` `\\|` `\\<>\\&` `\\~` 这些是 markdown **真正**的转义（防 bold、防 link、防表格 pipe 等），文档里看到时**要原样保留**，不要剥。
 - **行内强调**：用 `**bold**` / `*italic*` / `` `code` `` / `[文字](url)`。不要混用 HTML `<b>` / `<i>`（虽然能解析但会被标准化）。
 - **文件附件**：表达形态 `[name](url "flopsfile:DISPLAY:MIME:SIZE")`，**只能**通过 `doc_attach_file_from_url` 转存生成；**禁止**手写或猜测 URL/title slot，**禁止**直接复用聊天附件 URL（资源跟着对话生命周期，doc 会变成死链）。
 - **表格**：标准 pipe 表，**第一行**视为表头，**第二行**必须是对齐分隔行（`|---|`、`|:---|`、`|---:|`、`|:---:|`）。表格在 FlowDoc 内是结构化节点（cell 可编辑、支持列宽 / 对齐 / 跨格选区）。
   - **重要：表格 ID 注释**：每张持久化的表格在 markdown 里前面**必有**一行 `<!-- flowdoc-table-id:blk_xxxxxx -->`，紧贴下一张表（中间允许空行，但不能夹其他内容块）。这是 FlowDoc 协议元数据，**承载列宽、未来扩展字段（合并单元格 / 列类型等）的稳定身份**。
     - **编辑表格时**：注释**保留原样**不动。改 cell 内容、加减行列都不会影响 ID。
     - **删表格时**：表和它的 ID 注释**一起删**（一并放进 `old_string` 或锚点范围）。
-    - **新建表格时**：你**不需要**自己生成 ID，直接写表即可，服务端首次保存时会自动补 ID 注释；下次 `read_doc` 你就会看到。
+    - **新建表格时**：你**不需要**自己生成 ID，直接写表即可，服务端首次保存时会自动补 ID 注释；下次 `doc_read` 你就会看到。
     - 误删 ID 注释不影响表的内容显示，只是列宽等视觉状态会丢；不要"贴心"地帮用户清掉这些注释。
 - **HTML 注释一般保留**：`<!-- ... -->` 在 FlowDoc 里被当作 markdown 节点保留。除了上面 `flowdoc-*` 系列是协议元数据**严禁删改**外，普通用户注释可以正常增删。
 - **代码块**：用 ``` 围栏，**不要**用 4 空格缩进的代码块（会和列表嵌套混淆）。
 - **分割线**：用 `---`（单独一行）。
-- **多处改动的并发姿势**：在同一个 `tool_calls` 数组里**串行连发多个 `edit_doc_as_md`** 是可以的（gate 在同一 turn 内已 read_doc 过即视为新鲜），但**不要混着 `read_doc` 一起并发**（如 `[edit, read, edit]`），那样第二个 edit 会被 gate 拦截到 fresh-read 之前的状态。原则：要么"一轮 read + 多 edit"连发，要么每个 edit 单独一轮跟 read。""",
+- **多处改动的并发姿势**：在同一个 `tool_calls` 数组里**串行连发多个 `doc_edit_as_md`** 是可以的（gate 在同一 turn 内已 doc_read 过即视为新鲜），但**不要混着 `doc_read` 一起并发**（如 `[edit, read, edit]`），那样第二个 edit 会被 gate 拦截到 fresh-read 之前的状态。原则：要么"一轮 read + 多 edit"连发，要么每个 edit 单独一轮跟 read。""",
     "/tools/skills": """
 ## Skills 工具包（已打开）
 
