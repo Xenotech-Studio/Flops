@@ -1259,12 +1259,20 @@ export default function CowriterDocPane({
         <div className="cowriter-doc-tabs" role="tablist" aria-label="已打开的文档">
           {tabsScrollOverflowing ? (
             <div className="cowriter-doc-tabs-scroll-shell">
-              <div className="cowriter-doc-tabs-scroll cowriter-doc-tabs-scroll--overflowing" ref={tabsScrollRef}>
+              <div
+                className="cowriter-doc-tabs-scroll cowriter-doc-tabs-scroll--overflowing"
+                ref={tabsScrollRef}
+                style={{ '--tab-count': ids.length }}
+              >
                 {docTabsTrack}
               </div>
             </div>
           ) : (
-            <div className="cowriter-doc-tabs-scroll" ref={tabsScrollRef}>
+            <div
+              className="cowriter-doc-tabs-scroll"
+              ref={tabsScrollRef}
+              style={{ '--tab-count': ids.length }}
+            >
               {docTabsTrack}
             </div>
           )}
