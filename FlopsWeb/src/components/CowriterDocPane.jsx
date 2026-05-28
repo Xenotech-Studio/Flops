@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { ListTree, X } from 'lucide-react';
+import { Link2, ListTree, Quote, X } from 'lucide-react';
 import * as Y from 'yjs';
 import RichEditor from '../flowdoc-editor-core/Editor.jsx';
 import PaperEditor from '../flowdoc-editor-core/PaperEditor.jsx';
@@ -22,7 +22,7 @@ import {
 const FLOWDOC_ORIGIN =
   typeof import.meta !== 'undefined' && import.meta.env?.VITE_FLOWDOC_WEB_ORIGIN
     ? String(import.meta.env.VITE_FLOWDOC_WEB_ORIGIN).replace(/\/$/, '')
-    : '';
+    : 'https://doc.xenotech.studio';
 
 const PROMOTE_SUBDOC_CONFIRM_MSG =
   '将把此内嵌文档移入侧栏文档树，与当前宿主文档同级，并紧挨在宿主之后。该操作目前不可恢复（无法自动变回内嵌关系）。确定继续吗？';
@@ -78,7 +78,7 @@ function flowDocTreeClickKeepsSidebarOpen(e) {
 }
 
 /** 与 FlowTask ProjectViewToggle 一致：灰色轨道 + 选中项白色浮片；多文档时可关单页 */
-function CowriterDocTabSegment({ docId, conversationId, isActive, onSelect, onCloseTab, allowClose, labelOverride }) {
+function CowriterDocTabSegment({ docId, conversationId, isActive, onSelect, onCloseTab, allowClose, labelOverride, onContextMenu }) {
   const resolvedName = useFlowDocItemTitle(docId, conversationId);
   const label = useMemo(() => {
     const o = typeof labelOverride === 'string' ? labelOverride.trim() : '';
@@ -87,10 +87,22 @@ function CowriterDocTabSegment({ docId, conversationId, isActive, onSelect, onCl
     return trimmed || docId || '—';
   }, [labelOverride, resolvedName, docId]);
 
+  const handleContextMenu = useCallback(
+    (e) => {
+      if (typeof onContextMenu !== 'function') return;
+      e.preventDefault();
+      e.stopPropagation();
+      const rect = e.currentTarget.getBoundingClientRect();
+      onContextMenu(docId, { rect, label });
+    },
+    [onContextMenu, docId, label],
+  );
+
   return (
     <div
       className={`cowriter-doc-tab-segment${isActive ? ' cowriter-doc-tab-segment--active' : ''}`}
       role="none"
+      onContextMenu={handleContextMenu}
     >
       <button
         type="button"
@@ -958,7 +970,7 @@ function CowriterConnectedDocSession({
             onPaperMetaChange={setPaperMeta}
             getAuthHeaders={getAuthHeaders}
             serverBaseUrl={serverBaseUrl}
-            viewModeTogglePlacement={paperViewModeTogglePlacement}
+            viewModeTogglePlacement={hidden ? 'bottom' : paperViewModeTogglePlacement}
             paperHeaderSlotId={paperHeaderSlotId}
             paperSubdocEmbed={paperSubdocEmbed}
             flowdocAnchorSubdocs={anchorSubdocs}
@@ -1018,16 +1030,34 @@ function CowriterConnectedDocSession({
           body
         )}
         {externalHref ? (
-          <div className="cowriter-doc-pane-footer">
-            <a
-              href={externalHref}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="cowriter-doc-pane-external-link"
+          <a
+            href={externalHref}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="cowriter-doc-open-in-flowdoc"
+            aria-label="在 FlowDoc 里打开此文档"
+          >
+            <svg
+              className="cowriter-doc-open-in-flowdoc-icon"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden
             >
-              在 FlowDoc 全屏打开
-            </a>
-          </div>
+              <path d="M12 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7" />
+              <path d="M8 13h5" />
+              <path d="M8 17h3" />
+              <path d="M16 8l6-6" />
+              <path d="M16 2h6v6" />
+            </svg>
+            <span className="cowriter-doc-open-in-flowdoc-tip" role="tooltip">
+              <span className="cowriter-doc-open-in-flowdoc-tip-label">FlowDoc</span>
+              <span className="cowriter-doc-open-in-flowdoc-tip-text">在新标签页用 FlowDoc 打开此文档</span>
+            </span>
+          </a>
         ) : null}
       </div>
       {subdocTabMenuOpenId && subdocTabMenuPlacement
@@ -1122,20 +1152,167 @@ export default function CowriterDocPane({
   hideInlineTreeUI = false,
   /** 选区→聊天引用：可选回调；签名 ({ docId, title, selectionMd }) => void */
   onPickSelectionAsChatRef = null,
+  /** 全文→聊天引用：可选回调；签名 (docId, { label }) => void。tab 右键菜单"引用全文到对话"启用条件 */
+  onPickDocAsChatRef = null,
 }) {
   const ids = useMemo(() => (Array.isArray(openDocIds) ? openDocIds : []), [openDocIds]);
   const cowriterPaperHeaderSlotId = useMemo(
     () => `cowriter-paper-header-${String(conversationId || '').replace(/[^a-zA-Z0-9_-]/g, '_')}`,
     [conversationId],
   );
-  const paperViewModeTogglePlacement = ids.length === 1 ? 'header' : 'bottom';
+  /** PDF/HTML 切换胶囊：始终走顶栏 portal；多文档时由 CSS 把胶囊下移到 tab 行下方，避开文档切换 */
+  const paperViewModeTogglePlacement = 'header';
   const tabsScrollRef = useRef(null);
   const tabsTrackRef = useRef(null);
+  const paneRef = useRef(null);
   const [treeSidebarOpen, setTreeSidebarOpen] = useState(false);
   const [tabsScrollOverflowing, setTabsScrollOverflowing] = useState(false);
+  /** 文档区内向下滚 → tab 收矮；向上滚 → 还原。切会话/换文档时回正常状态。 */
+  const [tabsCollapsed, setTabsCollapsed] = useState(false);
+  /** collapsed 状态下 paper 胶囊左对齐 active tab 左边的像素偏移；null = 未测量/不适用 */
+  const [paperHeaderLeftPx, setPaperHeaderLeftPx] = useState(null);
   const [flowdocToast, setFlowdocToast] = useState({ isOpen: false, message: '', type: 'info' });
   const [textPresetMenuPos, setTextPresetMenuPos] = useState(null);
   const textPresetMenuRef = useRef(null);
+  /** 顶部 tab 右键菜单：null 或 {docId, x, y}（视口坐标，已 clamp） */
+  const [tabCtxMenu, setTabCtxMenu] = useState(null);
+  const tabCtxMenuRef = useRef(null);
+
+  useEffect(() => {
+    setTabsCollapsed(false);
+  }, [conversationId, activeDocId]);
+
+  useEffect(() => {
+    const el = paneRef.current;
+    if (!el) return undefined;
+    // 粘滞：同向累计到阈值才切换；方向反转 / 500ms 无事件 → 清零
+    const THRESHOLD = 200;
+    const IDLE_MS = 500;
+    let acc = 0;
+    let lastDir = 0;
+    let idleTimer = null;
+    const reset = () => {
+      acc = 0;
+      lastDir = 0;
+    };
+    const onWheel = (e) => {
+      const d = e.deltaY;
+      if (Math.abs(d) < 1) return;
+      const dir = d > 0 ? 1 : -1;
+      if (dir !== lastDir) {
+        acc = 0;
+        lastDir = dir;
+      }
+      acc += d;
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(reset, IDLE_MS);
+      if (acc >= THRESHOLD) {
+        setTabsCollapsed(true);
+        acc = 0;
+      } else if (acc <= -THRESHOLD) {
+        setTabsCollapsed(false);
+        acc = 0;
+      }
+    };
+    el.addEventListener('wheel', onWheel, { passive: true });
+    return () => {
+      el.removeEventListener('wheel', onWheel);
+      if (idleTimer) clearTimeout(idleTimer);
+    };
+  }, []);
+
+  /**
+   * collapsed 时 paper 胶囊固定 150px：内容窄→CSS 居中；溢出→横向滚。
+   * 滚动条隐藏，wheel 仅在 pill 实际溢出时拦截转横向并 stopPropagation，
+   * 避免在 pill 上滚动误触发 pane 的 collapse/expand。
+   */
+  useEffect(() => {
+    if (!tabsCollapsed) return undefined;
+    const paneEl = paneRef.current;
+    if (!paneEl) return undefined;
+    const slot = paneEl.querySelector(`#${CSS.escape(cowriterPaperHeaderSlotId)}`);
+    if (!slot) return undefined;
+    let pill = null;
+    const onWheel = (e) => {
+      if (!pill) return;
+      if (pill.scrollWidth <= pill.clientWidth + 1) return;
+      const dx = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+      if (!dx) return;
+      e.preventDefault();
+      e.stopPropagation();
+      pill.scrollLeft += dx;
+    };
+    const attach = () => {
+      const next = slot.querySelector('.paper-view-mode-pill');
+      if (next === pill) return;
+      if (pill) pill.removeEventListener('wheel', onWheel);
+      pill = next;
+      if (pill) pill.addEventListener('wheel', onWheel, { passive: false });
+    };
+    attach();
+    const mo = new MutationObserver(attach);
+    mo.observe(slot, { childList: true, subtree: true });
+    return () => {
+      mo.disconnect();
+      if (pill) pill.removeEventListener('wheel', onWheel);
+    };
+  }, [tabsCollapsed, cowriterPaperHeaderSlotId]);
+
+  /**
+   * collapsed + 多文档时，把 paper 胶囊水平左端对齐到 active tab 按钮左边。
+   * 监听 tab 横向滚动 / 窗口尺寸 / active 切换；以 CSS 变量下发，CSS 负责定位与过渡。
+   *
+   * 关键：paper-header-center 是 .cowriter-doc-floating-bar 的子（absolute），它的 left
+   * 是相对 floating-bar 的 padding edge 算，不是相对 pane；所以测量必须减 floating-bar.left。
+   */
+  useLayoutEffect(() => {
+    if (!tabsCollapsed || ids.length <= 1) {
+      setPaperHeaderLeftPx(null);
+      return undefined;
+    }
+    const paneEl = paneRef.current;
+    if (!paneEl) return undefined;
+    const aid = String(activeDocId || '').trim();
+    if (!aid) {
+      setPaperHeaderLeftPx(null);
+      return undefined;
+    }
+    let raf = 0;
+    const measure = () => {
+      const floatingBar = paneEl.querySelector('.cowriter-doc-floating-bar');
+      const tabBtn = paneEl.querySelector(`#cowriter-tab-${CSS.escape(aid)}`);
+      const seg = tabBtn?.closest('.cowriter-doc-tab-segment');
+      if (!floatingBar || !seg) {
+        setPaperHeaderLeftPx(null);
+        return;
+      }
+      const a = seg.getBoundingClientRect();
+      const f = floatingBar.getBoundingClientRect();
+      const next = Math.max(0, Math.round(a.left - f.left));
+      setPaperHeaderLeftPx((prev) => (prev === next ? prev : next));
+    };
+    const schedule = () => {
+      cancelAnimationFrame(raf);
+      raf = requestAnimationFrame(measure);
+    };
+    // 先同步测一次；再 rAF 复测，覆盖 collapse transition 引起的子树尺寸变化
+    measure();
+    schedule();
+    const scrollEl = tabsScrollRef.current;
+    scrollEl?.addEventListener('scroll', schedule, { passive: true });
+    window.addEventListener('resize', schedule);
+    let ro;
+    if (typeof ResizeObserver !== 'undefined' && tabsTrackRef.current) {
+      ro = new ResizeObserver(schedule);
+      ro.observe(tabsTrackRef.current);
+    }
+    return () => {
+      cancelAnimationFrame(raf);
+      scrollEl?.removeEventListener('scroll', schedule);
+      window.removeEventListener('resize', schedule);
+      ro?.disconnect();
+    };
+  }, [tabsCollapsed, activeDocId, ids, tabsScrollOverflowing]);
 
   useEffect(() => {
     if (!textPresetMenuPos) return undefined;
@@ -1158,11 +1335,47 @@ export default function CowriterDocPane({
   }, [textPresetMenuPos]);
 
   const handleDocStackContextMenu = useCallback((e) => {
-    if (e.target.closest('.cowriter-doc-pane-footer')) return;
+    if (e.target.closest('.cowriter-doc-open-in-flowdoc')) return;
     e.preventDefault();
     const { x, y } = clampCowriterTextPresetMenuPos(e.clientX, e.clientY);
     setTextPresetMenuPos({ x, y });
   }, []);
+
+  const handleTabContextMenu = useCallback((docId, payload) => {
+    if (!docId) return;
+    const rect = payload?.rect;
+    if (!rect) return;
+    const label = String(payload?.label || '').trim() || docId;
+    const pad = 8;
+    const menuW = 200;
+    const menuH = 132;
+    const vw = typeof window !== 'undefined' ? window.innerWidth : 800;
+    const vh = typeof window !== 'undefined' ? window.innerHeight : 600;
+    /** 菜单贴着 tab 左缘向右错开 18px、底缘下方 4px 开口；溢出视口时往里 clamp */
+    const x = Math.min(Math.max(pad, rect.left + 18), vw - menuW - pad);
+    const y = Math.min(Math.max(pad, rect.bottom + 4), vh - menuH - pad);
+    setTabCtxMenu({ docId, label, x, y });
+  }, []);
+
+  useEffect(() => {
+    if (!tabCtxMenu) return undefined;
+    const onEsc = (ev) => {
+      if (ev.key === 'Escape') setTabCtxMenu(null);
+    };
+    const onPointerDown = (ev) => {
+      if (tabCtxMenuRef.current?.contains(ev.target)) return;
+      setTabCtxMenu(null);
+    };
+    const t = window.setTimeout(() => {
+      document.addEventListener('pointerdown', onPointerDown, true);
+    }, 0);
+    window.addEventListener('keydown', onEsc);
+    return () => {
+      window.clearTimeout(t);
+      document.removeEventListener('pointerdown', onPointerDown, true);
+      window.removeEventListener('keydown', onEsc);
+    };
+  }, [tabCtxMenu]);
 
   useEffect(() => {
     const handleFlowdocToast = (event) => {
@@ -1289,6 +1502,7 @@ export default function CowriterDocPane({
               onCloseTab={onCloseDoc}
               allowClose
               labelOverride={tabTitleOverrides[docId]}
+              onContextMenu={handleTabContextMenu}
             />
           ))
         : null}
@@ -1297,9 +1511,19 @@ export default function CowriterDocPane({
 
   return (
     <aside
+      ref={paneRef}
       className={`cowriter-doc-pane${
         !hideInlineTreeUI && treeSidebarOpen ? ' cowriter-doc-pane--flowdoc-tree-open' : ''
+      }${tabsCollapsed ? ' cowriter-doc-pane--scroll-collapsed' : ''}${
+        tabsCollapsed && paperHeaderLeftPx != null
+          ? ' cowriter-doc-pane--paper-header-left-known'
+          : ''
       }`}
+      style={
+        paperHeaderLeftPx != null
+          ? { '--cowriter-paper-header-left': `${paperHeaderLeftPx}px` }
+          : undefined
+      }
       aria-label="文档区"
     >
       {!hideInlineTreeUI ? (
@@ -1313,11 +1537,14 @@ export default function CowriterDocPane({
         />
       ) : null}
       <div className="cowriter-doc-floating-bar">
-        {ids.length === 1 ? (
-          <div className="cowriter-doc-paper-header-center" aria-hidden="true">
-            <div id={cowriterPaperHeaderSlotId} className="flowdoc-paper-header-slot" />
-          </div>
-        ) : null}
+        <div
+          className={`cowriter-doc-paper-header-center${
+            ids.length > 1 ? ' cowriter-doc-paper-header-center--with-tabs' : ''
+          }`}
+          aria-hidden="true"
+        >
+          <div id={cowriterPaperHeaderSlotId} className="flowdoc-paper-header-slot" />
+        </div>
         <div className="cowriter-doc-tabs" role="tablist" aria-label="已打开的文档">
           {tabsScrollOverflowing ? (
             <div className="cowriter-doc-tabs-scroll-shell">
@@ -1421,6 +1648,93 @@ export default function CowriterDocPane({
           ))}
         </div>
       ) : null}
+      {tabCtxMenu
+        ? createPortal(
+            <div
+              ref={tabCtxMenuRef}
+              className="webpage-header-subtab-dropdown cowriter-doc-tab-context-menu"
+              style={{ top: tabCtxMenu.y, left: tabCtxMenu.x }}
+              role="menu"
+              aria-label="文档标签操作"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <button
+                type="button"
+                role="menuitem"
+                className="webpage-header-subtab-dropdown__item"
+                disabled={!FLOWDOC_ORIGIN}
+                onClick={() => {
+                  const did = tabCtxMenu.docId;
+                  setTabCtxMenu(null);
+                  if (!did || !FLOWDOC_ORIGIN) return;
+                  window.open(`${FLOWDOC_ORIGIN}/${did}`, '_blank', 'noopener,noreferrer');
+                }}
+              >
+                <svg
+                  className="cowriter-doc-tab-context-menu__item-icon"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden
+                >
+                  <path d="M12 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7" />
+                  <path d="M8 13h5" />
+                  <path d="M8 17h3" />
+                  <path d="M16 8l6-6" />
+                  <path d="M16 2h6v6" />
+                </svg>
+                <span>在 FlowDoc 里打开原文</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="webpage-header-subtab-dropdown__item"
+                disabled={!FLOWDOC_ORIGIN}
+                onClick={() => {
+                  const did = tabCtxMenu.docId;
+                  setTabCtxMenu(null);
+                  if (!did || !FLOWDOC_ORIGIN) return;
+                  const url = `${FLOWDOC_ORIGIN}/${did}`;
+                  const ok = (msg) =>
+                    setFlowdocToast({ isOpen: true, message: msg, type: 'success' });
+                  const fail = () =>
+                    setFlowdocToast({ isOpen: true, message: '复制失败', type: 'error' });
+                  if (navigator.clipboard?.writeText) {
+                    navigator.clipboard.writeText(url).then(
+                      () => ok('已复制 FlowDoc 链接'),
+                      fail,
+                    );
+                  } else {
+                    fail();
+                  }
+                }}
+              >
+                <Link2 className="cowriter-doc-tab-context-menu__item-icon" size={14} strokeWidth={2} aria-hidden />
+                <span>复制文档链接</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="webpage-header-subtab-dropdown__item"
+                disabled={typeof onPickDocAsChatRef !== 'function'}
+                onClick={() => {
+                  const did = tabCtxMenu.docId;
+                  const lbl = tabCtxMenu.label;
+                  setTabCtxMenu(null);
+                  if (!did || typeof onPickDocAsChatRef !== 'function') return;
+                  onPickDocAsChatRef(did, { label: lbl });
+                }}
+              >
+                <Quote className="cowriter-doc-tab-context-menu__item-icon" size={14} strokeWidth={2} aria-hidden />
+                <span>引用全文到对话</span>
+              </button>
+            </div>,
+            document.body,
+          )
+        : null}
     </aside>
   );
 }

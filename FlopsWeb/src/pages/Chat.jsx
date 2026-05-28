@@ -5160,6 +5160,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                   localDraftMarkdownByDocId={cowriterDraftMarkdownByDocId}
                   hideInlineTreeUI={cowriterWideTreeActive}
                   onPickSelectionAsChatRef={handlePickSelectionAsChatRef}
+                  onPickDocAsChatRef={(id, detail) => insertFlowDocReferenceInComposer(id, detail?.label)}
                 />
                 <div
                   className="cowriter-doc-pane-resize-handle"
