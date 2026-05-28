@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-测试 read_doc 工具：直接调用项目内的 read_doc_handler，获取文档 Markdown。
+测试 doc_read 工具：直接调用项目内的 doc_read_handler，获取文档 Markdown。
 
 用法:
   python scripts/test_read_doc.py [doc_id]
@@ -20,7 +20,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
 async def main():
-    parser = argparse.ArgumentParser(description="测试 read_doc：获取文档 Markdown")
+    parser = argparse.ArgumentParser(description="测试 doc_read：获取文档 Markdown")
     parser.add_argument("doc_id", nargs="?", default=os.getenv("DOC_ID", "b61184279820"))
     parser.add_argument("-u", "--user", metavar="USER", help="从 Redis 取该用户的 token（user_id 或 nickname，如 steven）")
     parser.add_argument("--headless", action="store_true", default=True, help="无头模式")
@@ -72,11 +72,11 @@ async def main():
         print("错误: 请设置 FLOWDOC_API_BASE_URL（config.py 或环境变量）", file=sys.stderr)
         sys.exit(1)
 
-    # 直接调用项目内的 read_doc_handler
-    from tools.flowdoc.tools import read_doc_handler
+    # 直接调用项目内的 doc_read_handler
+    from tools.flowdoc.tools import doc_read_handler
 
     print(f"请求 doc_id={args.doc_id}", file=sys.stderr)
-    result = await read_doc_handler(
+    result = await doc_read_handler(
         doc_id=args.doc_id,
         base_url=base_url,
         auth_header=auth_header,

@@ -14,7 +14,7 @@ from typing import Any
 from .engine_crawler import web_search, pick_top_n_results_via_llm_mask
 from .tencent_search import tencent_web_search
 from .serpapi_search import serpapi_web_search
-from tools.flowdoc.tools import create_doc_from_md_handler
+from tools.flowdoc.tools import doc_create_from_md_handler
 from tools.web_reading.goal_reading import (
     _PLAIN_FULL_ABSOLUTE_MAX_CHARS,
     _PLAIN_HEAD_TAIL_DEFAULT_HEAD,
@@ -295,7 +295,7 @@ async def _fetch_pages_write_flowdoc_for_page(
     title_doc = f"[网页原文] {(page.get('title') or url)[:100]}"
     md = f"<!-- source: {url} -->\n\n{text_full}"
     try:
-        doc_res = await create_doc_from_md_handler(
+        doc_res = await doc_create_from_md_handler(
             parent_id=parent_id,
             title=title_doc,
             initial_content_from_md=md,
@@ -306,7 +306,7 @@ async def _fetch_pages_write_flowdoc_for_page(
             page["flowdoc_doc_id"] = doc_res.get("doc_id")
             page["flowdoc_message"] = doc_res.get("message", "")
             page["flowdoc_hint"] = (
-                "全文已写入 FlowDoc，可用 read_doc(doc_id) 按块阅读。用完后请 delete_doc 删除或 move_doc 整理到文件夹，避免长期堆积。"
+                "全文已写入 FlowDoc，可用 doc_read(doc_id) 按块阅读。用完后请 doc_delete 删除或 doc_move 整理到文件夹，避免长期堆积。"
             )
         else:
             page["flowdoc_error"] = doc_res.get("error") or "创建 FlowDoc 失败"

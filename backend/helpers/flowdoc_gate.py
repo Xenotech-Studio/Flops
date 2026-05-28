@@ -27,9 +27,9 @@ def _extract_doc_id_from_partial_json(s: str) -> Optional[str]:
     return m.group(1) if m else None
 
 try:
-    from tools.flowdoc.tools import read_doc_handler
+    from tools.flowdoc.tools import doc_read_handler
 except Exception:
-    read_doc_handler = None  # type: ignore
+    doc_read_handler = None  # type: ignore
 
 
 def _get_flowdoc_config(
@@ -115,13 +115,13 @@ def _flowdoc_require_recent_read(user_id: str, conversation_id: str, doc_id: str
     except Exception:
         return None
     return (
-        "尚未对本 doc_id 在本对话中成功执行 read_doc，或上一轮 write/edit 后需要重新读取。"
-        "请先调用 read_doc，再执行 write_doc_as_md / edit_doc_as_md。"
+        "尚未对本 doc_id 在本对话中成功执行 doc_read，或上一轮 write/edit 后需要重新读取。"
+        "请先调用 doc_read，再执行 doc_write_as_md / doc_edit_as_md。"
     )
 
 
-# patch_doc_as_md 暂时不暴露给 agent（见 server.py 注释），保留在 set 里以便回插时无需改这里
-_FLOWDOC_MUTATING_TOOLS = frozenset({"write_doc_as_md", "edit_doc_as_md", "patch_doc_as_md"})
+# doc_patch_as_md 暂时不暴露给 agent（见 server.py 注释），保留在 set 里以便回插时无需改这里
+_FLOWDOC_MUTATING_TOOLS = frozenset({"doc_write_as_md", "doc_edit_as_md", "doc_patch_as_md"})
 
 
 async def _flowdoc_coerce_write_to_read_if_gate_blocked(
@@ -136,7 +136,7 @@ async def _flowdoc_coerce_write_to_read_if_gate_blocked(
     slot_index: int,
 ) -> Tuple[bool, Optional[Dict[str, Any]]]:
     """
-    聊天主循环专用：若写类工具因 read 门禁被拒，则把该槽位改写为 read_doc 并代执行读取，
+    聊天主循环专用：若写类工具因 read 门禁被拒，则把该槽位改写为 doc_read 并代执行读取，
     使 Redis 历史中不出现「未先读就写」的 tool 记录（与 claudecode 强制 Read 思路一致，但更温和）。
     返回 (True, result) 时调用方应跳过 execute_tool，直接使用 result。
     """
@@ -153,7 +153,7 @@ async def _flowdoc_coerce_write_to_read_if_gate_blocked(
     )
     if not base_url or not auth_header:
         return False, None
-    read_res = await read_doc_handler(
+    read_res = await doc_read_handler(
         doc_id=doc_id,
         base_url=base_url,
         auth_header=auth_header,
@@ -169,7 +169,7 @@ async def _flowdoc_coerce_write_to_read_if_gate_blocked(
     rewritten = {
         "id": tc_id,
         "type": "function",
-        "function": {"name": "read_doc", "arguments": syn_args},
+        "function": {"name": "doc_read", "arguments": syn_args},
     }
     tool_calls_dict[slot_index] = rewritten
     _atc = assistant_msg.get("tool_calls")
@@ -179,14 +179,14 @@ async def _flowdoc_coerce_write_to_read_if_gate_blocked(
     out = dict(read_res)
     if out.get("success"):
         _note = (
-            "[服务端：本次未先 read_doc，已拦截原编辑/写入工具并代你执行 read_doc；"
-            "请基于返回的 markdown 再调用 write_doc_as_md / edit_doc_as_md。]"
+            "[服务端：本次未先 doc_read，已拦截原编辑/写入工具并代你执行 doc_read；"
+            "请基于返回的 markdown 再调用 doc_write_as_md / doc_edit_as_md。]"
         )
         out["message"] = f"{(out.get('message') or '').strip()} {_note}".strip()
         out["_flowdoc_coerced_from_gate"] = True
     else:
         out["error"] = (
-            f"{gate_err} 已代执行 read_doc 仍失败: {out.get('error') or 'unknown'}"
+            f"{gate_err} 已代执行 doc_read 仍失败: {out.get('error') or 'unknown'}"
         )
         out["_flowdoc_coerced_from_gate"] = True
     return True, out

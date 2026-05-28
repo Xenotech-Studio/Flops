@@ -8,11 +8,11 @@ from typing import Any, Dict, List, Optional, Set
 
 FLOWDOC_COWRITER_TOOLS = frozenset(
     {
-        "create_doc_from_md",
-        "read_doc",
-        "write_doc_as_md",
-        "edit_doc_as_md",
-        "patch_doc_as_md",
+        "doc_create_from_md",
+        "doc_read",
+        "doc_write_as_md",
+        "doc_edit_as_md",
+        "doc_patch_as_md",
         "doc_paper_get_sections",
         "doc_paper_read",
         "doc_paper_bake_html",
@@ -162,7 +162,7 @@ def apply_cowriter_layout_after_flowdoc_tool(
         result = {}
     if tool_name in (
         "doc_paper_import_from_pdf_url",
-        "create_doc_from_md",
+        "doc_create_from_md",
         "doc_create_subdoc",
         "doc_paper_create_note_subdoc",
         "doc_paper_create_exp_subdoc",
@@ -182,9 +182,9 @@ def apply_cowriter_layout_after_flowdoc_tool(
 
     new_ids = _merge_doc_ids(prev_ids, doc_id)
     focus: Optional[Dict[str, Any]] = None
-    if tool_name == "edit_doc_as_md":
+    if tool_name == "doc_edit_as_md":
         focus = _focus_from_edit(parsed_args, result)
-    elif tool_name == "patch_doc_as_md":
+    elif tool_name == "doc_patch_as_md":
         focus = _focus_from_patch(parsed_args, result)
 
     seq = int(conversation.get("cowriter_layout_seq") or 0) + 1

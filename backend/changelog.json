@@ -3,6 +3,8 @@
     "version": "0.1.5",
     "date": "2026-05-28",
     "changes": [
+      "FlowDoc 工具收敛到 doc_* 命名前缀；新增 doc_update_meta 改标题（patch 风格，留 icon / cover 等扩展位）",
+      "flops_refs 选区携 host_doc_id/host_title，paper 内嵌 doc 引用给模型附宿主上下文提示",
       "非视觉模型接手含 image_url 历史时,请求 sanitize 替换为文字占位 (切回视觉模型仍可见原图)",
       "对话续聊：POST /api/conversations/:cid/continue 整段 fork 出新对话，独立 K_conv（child meta 存 wrapped_parent_kconv 兜底），tool_call 孤儿 / 空消息 / error 标记 trim；Title agent 在 forked 后 user 续 <3 条时跳过",
       "加密对话 hot-reload 续命：K_conv 经内核 keystash 跨进程取回，无需 client",
