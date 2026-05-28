@@ -32,6 +32,10 @@ import {
   setCachedKConv,
   getCachedKConv,
   clearCachedKConv,
+  deriveKConvFromBlob,
+  generateKConvAndBlob,
+  wrapParentKConv,
+  encryptTitleWithKConv,
   deriveKAgentFromBlob,
   generateKAgentAndBlob,
   wrapKAgentForWire,
@@ -592,6 +596,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     pendingAttachments,
     attachmentInputRef,
     handleAttachmentSelected,
+    handleAttachmentFiles,
     handleRemoveAttachment,
     clearPendingAttachments,
   } = useChatImageAttachments({
@@ -603,6 +608,78 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       return headers;
     }, [getAuthHeaders]),
   });
+
+  /**
+   * 整个 chat-main 接受拖拽文件落下（不止 + 号）。dragenter/leave 会冒泡到嵌套子树，
+   * 用 depth 计数避免子元素切换时 overlay 闪烁。只对真正包含 Files 的拖拽做响应，
+   * 浏览器内拖图链接等只携带 text/uri-list 的不弹 overlay。
+   */
+  const fileDragDepthRef = useRef(0);
+  const [isFileDragging, setIsFileDragging] = useState(false);
+  const dragHasFiles = (e) => {
+    const types = e?.dataTransfer?.types;
+    if (!types) return false;
+    for (let i = 0; i < types.length; i += 1) {
+      const t = typeof types.item === 'function' ? types.item(i) : types[i];
+      if (t === 'Files') return true;
+    }
+    return false;
+  };
+  const onChatPageDragEnter = useCallback(
+    (e) => {
+      if (routeFlowtaskProjectId) return;
+      if (!dragHasFiles(e)) return;
+      e.preventDefault();
+      fileDragDepthRef.current += 1;
+      setIsFileDragging(true);
+    },
+    [routeFlowtaskProjectId],
+  );
+  const onChatPageDragOver = useCallback(
+    (e) => {
+      if (routeFlowtaskProjectId) return;
+      if (!dragHasFiles(e)) return;
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+    },
+    [routeFlowtaskProjectId],
+  );
+  const onChatPageDragLeave = useCallback(
+    (e) => {
+      if (routeFlowtaskProjectId) return;
+      if (!dragHasFiles(e)) return;
+      fileDragDepthRef.current = Math.max(0, fileDragDepthRef.current - 1);
+      if (fileDragDepthRef.current === 0) setIsFileDragging(false);
+    },
+    [routeFlowtaskProjectId],
+  );
+  const onChatPageDrop = useCallback(
+    (e) => {
+      if (routeFlowtaskProjectId) return;
+      if (!dragHasFiles(e)) return;
+      e.preventDefault();
+      fileDragDepthRef.current = 0;
+      setIsFileDragging(false);
+      if (conversationFetchLoading) return;
+      const dropped = e.dataTransfer?.files;
+      if (dropped && dropped.length > 0) handleAttachmentFiles(dropped);
+    },
+    [routeFlowtaskProjectId, conversationFetchLoading, handleAttachmentFiles],
+  );
+  /* 离开窗口 / 拖拽中断时也清掉 overlay，避免 dragleave 计数残留导致遮罩卡住 */
+  useEffect(() => {
+    if (!isFileDragging) return undefined;
+    const reset = () => {
+      fileDragDepthRef.current = 0;
+      setIsFileDragging(false);
+    };
+    window.addEventListener('blur', reset);
+    window.addEventListener('dragend', reset);
+    return () => {
+      window.removeEventListener('blur', reset);
+      window.removeEventListener('dragend', reset);
+    };
+  }, [isFileDragging]);
 
   /**
    * 输入区增高/换行时 .chat-messages 可视高度会变；接近底部时浏览器会钳制 scrollTop，表现为「打字/空格消息列表会跳」。
@@ -2381,8 +2458,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
           try {
             const kUserStr = window.localStorage?.getItem('flops_kUser');
             if (!kUserStr) throw new Error('本机无 K_user，请重新登录');
-            const sdk = await import('../flops-chat-ui');
-            kParent = sdk.deriveKConvFromBlob(blob, sdk.base64ToBytes(kUserStr));
+            kParent = deriveKConvFromBlob(blob, base64ToBytes(kUserStr));
             setCachedKConv(srcId, kParent);
           } catch (e) {
             alert(`加密对话续聊失败：派生 K_parent 失败：${e?.message || e}`);
@@ -2393,21 +2469,20 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         try {
           const kUserStr = window.localStorage?.getItem('flops_kUser');
           if (!kUserStr) throw new Error('本机无 K_user，请重新登录');
-          const sdk = await import('../flops-chat-ui');
-          const kUserBytes = sdk.base64ToBytes(kUserStr);
-          const { kConvBytes, kConvBlobB64 } = sdk.generateKConvAndBlob(kUserBytes);
+          const kUserBytes = base64ToBytes(kUserStr);
+          const { kConvBytes, kConvBlobB64 } = generateKConvAndBlob(kUserBytes);
           _kChildBytesForCache = kConvBytes;
           const pub = await getTransportPubkey();
           body.k_parent_wire = wrapKConvForWire(kParent, pub);
           body.k_child_wire = wrapKConvForWire(kConvBytes, pub);
           body.k_child_blob = kConvBlobB64;
-          body.wrapped_parent_kconv = sdk.wrapParentKConv(kParent, kConvBytes);
-          body.new_title_ciphertext = sdk.encryptTitleWithKConv(newTitle, kConvBytes);
+          body.wrapped_parent_kconv = wrapParentKConv(kParent, kConvBytes);
+          body.new_title_ciphertext = encryptTitleWithKConv(newTitle, kConvBytes);
           // 源 title 在 K_child 下重加密的快照，给 child UI 渲染"来自 X" tag 用
           // （源后改名不跟随；缺这个字段则 UI 退化为"由其它对话续聊而来"占位）
           if (srcTitle) {
             try {
-              body.source_title_ciphertext = sdk.encryptTitleWithKConv(srcTitle, kConvBytes);
+              body.source_title_ciphertext = encryptTitleWithKConv(srcTitle, kConvBytes);
             } catch { /* ignore — UI 退化为占位 */ }
           }
         } catch (e) {
@@ -4754,7 +4829,30 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   }, [contextCompressPlacement]);
 
   return (
-    <div className="chat-container">
+    <div
+      className={`chat-container${isFileDragging && !routeFlowtaskProjectId ? ' chat-container--file-dragging' : ''}`}
+      onDragEnter={onChatPageDragEnter}
+      onDragOver={onChatPageDragOver}
+      onDragLeave={onChatPageDragLeave}
+      onDrop={onChatPageDrop}
+    >
+      {isFileDragging && !routeFlowtaskProjectId ? (
+        <div className="chat-file-drop-overlay" aria-hidden="true">
+          <div className="chat-file-drop-overlay__card">
+            <div className="chat-file-drop-overlay__icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="32" height="32" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                <polyline points="17 8 12 3 7 8" />
+                <line x1="12" y1="3" x2="12" y2="15" />
+              </svg>
+            </div>
+            <div className="chat-file-drop-overlay__title">松开以添加为附件</div>
+            <div className="chat-file-drop-overlay__hint">
+              图片走多模态；其它文件上传后以 URL 形式附带
+            </div>
+          </div>
+        </div>
+      ) : null}
       <div
         className={`conversation-list-shell${
           conversationSidebarResizing ? ' conversation-list-shell--resizing' : ''
