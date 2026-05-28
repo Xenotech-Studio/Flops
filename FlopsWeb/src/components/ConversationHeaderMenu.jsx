@@ -1,5 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { Bug, GitBranch, Info, Lock } from 'lucide-react';
 import './ConversationHeaderMenu.css';
+
+const ITEM_ICON_PX = 15;
 
 /**
  * 对话 header 右上角的 ⋯ 菜单：当前对话的本地操作（区别于 page 级 nav）。
@@ -87,7 +90,8 @@ export default function ConversationHeaderMenu({
             className="conv-header-menu-item"
             onClick={handleItem(onOpenInfo)}
           >
-            对话信息
+            <Info size={ITEM_ICON_PX} strokeWidth={2} aria-hidden className="conv-header-menu-item-icon" />
+            <span>对话信息</span>
           </button>
           {onContinue ? (
             <button
@@ -96,7 +100,8 @@ export default function ConversationHeaderMenu({
               className="conv-header-menu-item"
               onClick={handleItem(onContinue)}
             >
-              在新对话续聊
+              <GitBranch size={ITEM_ICON_PX} strokeWidth={2} aria-hidden className="conv-header-menu-item-icon" />
+              <span>在新对话续聊</span>
             </button>
           ) : null}
           <button
@@ -105,7 +110,8 @@ export default function ConversationHeaderMenu({
             className="conv-header-menu-item"
             onClick={handleItem(onOpenDiag)}
           >
-            复制诊断资料发给开发者
+            <Bug size={ITEM_ICON_PX} strokeWidth={2} aria-hidden className="conv-header-menu-item-icon" />
+            <span>复制诊断资料发给开发者</span>
           </button>
           {canShowUpgrade ? (
             <button
@@ -114,7 +120,8 @@ export default function ConversationHeaderMenu({
               className="conv-header-menu-item"
               onClick={handleItem(onUpgrade)}
             >
-              升级为端到端加密
+              <Lock size={ITEM_ICON_PX} strokeWidth={2} aria-hidden className="conv-header-menu-item-icon" />
+              <span>升级为端到端加密</span>
             </button>
           ) : null}
         </div>
