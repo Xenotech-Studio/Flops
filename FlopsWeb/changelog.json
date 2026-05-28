@@ -3,6 +3,7 @@
     "version": "0.1.6",
     "date": "2026-05-28",
     "changes": [
+      "修：对话末尾有未结对 tool_call 时，整页渲染崩 (group[i+1+j].rawIndex on undefined)",
       "助手 markdown 支持 LaTeX 公式（KaTeX 渲染 $ / $$ 与 \\( \\) / \\[ \\]）",
       "聊天页整片区域接收文件拖拽作为附件（拖入时才浮出落区遮罩，松开自动入队上传）",
       "对话续聊：header ⋯ 菜单 + 列表 hover 图标新建续聊对话，整段克隆 + 独立 K_conv，顶栏带来自 X tag 一跳回源",
