@@ -68,6 +68,7 @@ import CowriterDocPane from '../components/CowriterDocPane.jsx';
 import CowriterFlowDocTreeSidebar from '../components/CowriterFlowDocTreeSidebar.jsx';
 import { DocTreeManager } from '../tree/DocTreeManager.js';
 import { peekFlowdocTxItemName } from '../flowdoc/txItemSharedFetch.js';
+import { withClientInstanceHeader } from '../utils/clientInstance.js';
 import ConversationInfoModal from '../components/ConversationInfoModal';
 import ConversationDiagModal from '../components/ConversationDiagModal';
 import ConversationHeaderMenu from '../components/ConversationHeaderMenu';
@@ -2438,7 +2439,10 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       }
       const res = await fetch(`${API_BASE}/conversations/${encodeURIComponent(cid)}/title`, {
         method: 'POST',
-        headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+        headers: withClientInstanceHeader({
+          ...getAuthHeaders(),
+          'Content-Type': 'application/json',
+        }),
         body: JSON.stringify(body),
       });
       if (!res.ok) {
@@ -3358,7 +3362,10 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         const createBody = JSON.stringify(createBodyObj);
         const createResponse = await fetch(`${API_BASE}/conversations`, {
           method: 'POST',
-          headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+          headers: withClientInstanceHeader({
+            ...getAuthHeaders(),
+            'Content-Type': 'application/json',
+          }),
           body: createBody,
         });
         if (!createResponse.ok) throw new Error('创建对话失败');

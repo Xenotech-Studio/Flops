@@ -15,6 +15,10 @@ import {
   foldersByProjectFingerprint,
 } from '../utils/sidebarSnapshotCache.js';
 import {
+  getFlopsClientInstanceId,
+  withClientInstanceHeader,
+} from '../utils/clientInstance.js';
+import {
   getExpandedFlowtaskProjectIds,
   setExpandedFlowtaskProjectIds,
   getProjectArchivedExpandedIds,
@@ -603,7 +607,15 @@ export default function ConversationList({
                   return next;
                 });
               } else if (msg.type === 'sidebar_refresh') {
-                handleSidebarRefresh();
+                // 自己刚写的回声：服务端把发起方 X-Client-Instance-Id 当 origin_client_instance_id
+                // 回带，本标签匹配就 skip，免去无用的 silent fetch（同思路：FlowTask App.jsx 用
+                // origin_client_instance_id 过滤多设备协作回声）
+                const origin = msg.origin_client_instance_id;
+                if (origin && String(origin) === getFlopsClientInstanceId()) {
+                  // self-originated, skip
+                } else {
+                  handleSidebarRefresh();
+                }
               }
             } catch {
               /* ignore bad JSON */
@@ -754,7 +766,7 @@ export default function ConversationList({
     try {
       const response = await fetch(`${API_BASE}/conversations/${id}`, {
         method: 'DELETE',
-        headers: getAuthHeaders(),
+        headers: withClientInstanceHeader(getAuthHeaders()),
       });
       if (response.ok) {
         setConversations((prev) => prev.filter((c) => c.id !== id));
@@ -1024,7 +1036,10 @@ export default function ConversationList({
           `${API_BASE}/conversations/${encodeURIComponent(sid)}/placement`,
           {
             method: 'POST',
-            headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+            headers: withClientInstanceHeader({
+              ...getAuthHeaders(),
+              'Content-Type': 'application/json',
+            }),
             body: JSON.stringify(body),
           },
         );
@@ -1158,7 +1173,10 @@ export default function ConversationList({
       try {
         const res = await fetch(`${API_BASE}/flowtask/folders/${encodeURIComponent(fid)}`, {
           method: 'PATCH',
-          headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+          headers: withClientInstanceHeader({
+            ...getAuthHeaders(),
+            'Content-Type': 'application/json',
+          }),
           body: JSON.stringify({ name: trimmed }),
         });
         if (!res.ok) {
@@ -1222,7 +1240,7 @@ export default function ConversationList({
       try {
         const res = await fetch(`${API_BASE}/flowtask/folders/${encodeURIComponent(fid)}`, {
           method: 'DELETE',
-          headers: getAuthHeaders(),
+          headers: withClientInstanceHeader(getAuthHeaders()),
         });
         if (!res.ok) {
           let detail = '';
@@ -1378,7 +1396,10 @@ export default function ConversationList({
           `${API_BASE}/flowtask/projects/${encodeURIComponent(pid)}/folders/reorder`,
           {
             method: 'POST',
-            headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+            headers: withClientInstanceHeader({
+              ...getAuthHeaders(),
+              'Content-Type': 'application/json',
+            }),
             body: JSON.stringify({ folder_ids: folderIds }),
           },
         );

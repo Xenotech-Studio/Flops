@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { withClientInstanceHeader } from '../utils/clientInstance.js';
 import './FlowtaskCreateProjectModal.css';
 
 /**
@@ -63,10 +64,10 @@ export default function FlowtaskCreateFolderModal({
         `/api/flowtask/projects/${encodeURIComponent(projectId)}/folders`,
         {
           method: 'POST',
-          headers: {
+          headers: withClientInstanceHeader({
             ...(getAuthHeaders ? getAuthHeaders() : {}),
             'Content-Type': 'application/json',
-          },
+          }),
           body: JSON.stringify({ name: trimmed }),
         },
       );
