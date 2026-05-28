@@ -1,40 +1,34 @@
 [
   {
-    "version": "0.1.6",
+    "version": "0.1.7",
     "date": "2026-05-28",
     "changes": [
-      "Cowriter: paper 内嵌 doc 也能选区引用到聊天 (pill 带宿主 paper 上下文)",
-      "修：新建加密对话失败 (zn is not a function)",
-      "浏览器标签页标题随当前对话标题更新（/c/xxx 页面）",
-      "修：对话末尾有未结对 tool_call 时，整页渲染崩 (group[i+1+j].rawIndex on undefined)",
-      "助手 markdown 支持 LaTeX 公式（KaTeX 渲染 $ / $$ 与 \\( \\) / \\[ \\]）",
-      "聊天页接收文件拖拽 / 粘贴作为附件（拖入浮出落区遮罩；剪贴板含图片 / 文件粘贴即入队上传）",
-      "对话续聊：header ⋯ 菜单 + 列表 hover 图标新建续聊对话，整段克隆 + 独立 K_conv，顶栏带来自 X tag 一跳回源",
-      "修：打字时消息列表瞬间下滑（composer 长高 pin-to-bottom 阈值 100px→4px，只在严格贴底才 pin）",
-      "重新回复 user 索引：前端按非 isMeta 计数，与 server 对齐（之前算上 @引用 等 isMeta，导致 after_user_index 解读偏移）",
-      "重新回复非最新 user 触发二次确认弹窗（接 server 409；取消则回滚 UI，确认则带 confirm 标志重试），避免静默丢失中间消息",
-      "对话顶栏标题原地编辑（点开 / Enter / 失焦保存），手动改名后 AI 不再自动覆盖；详情弹窗挪到右上角 ⋯ 菜单",
-      "重构：拉对话解密的 50 行 orchestration 也下沉到 chat-ui（decryptIncomingConvIfNeeded），FlowDoc 之类外部 chat panel 一行就能接上加密对话",
-      "重构：客户端消息加密层从 userSystem 搬到 chat-ui（K_conv / K_agent / 消息字段解密 / SSE encrypted_chunk）；userSystem 回归只管 SRP 登录 + K_user",
-      "修：加密对话流完后思考过程渲染不出来（前端解密名单漏 reasoning_*）",
-      "FlowDoc 表格：cell 升级为 mini-doc（任意块 + 嵌套）；块可拖入；+ 菜单建表 / 转表；把手按块 hover；老 cell 自动升级；复杂表 md 走 HTML round-trip",
-      "修：FlowDoc 拖块时蓝色落点指示线在 Cowriter 多文档场景偶尔丢失",
-      "FlowDoc 表格：列宽可拉超出视口，整表横滚 + 顶部 chrome 跟随横滚",
-      "FlowDoc 表格编辑器：cell 直接编辑 + 外挂行/列把手与 insert dot + 列宽拖拽 + 跨格选区 + 单元格背景色 + 粘 Excel/HTML 自动建结构",
-      "FlowDoc 编辑器：支持渲染 pipe 表格（点编辑可在 modal 改 markdown）+ 修写回静默失败",
-      "修：升级长对话为端到端加密时栈溢出",
-      "对话右上角 ⋯ 菜单：本对话信息 / 复制诊断给开发者 / 升级加密",
-      "修：加密对话下重新回复 / 编辑后重发失败"
+      "支持对话续聊",
+      "聊天附件支持拖拽 / 粘贴插入",
+      "助手回复支持 LaTeX 公式渲染",
+      "浏览器标签页标题随对话更新",
+      "修：Cowriter 中 paper 内嵌 doc 的选区不能引用到聊天"
+    ]
+  },
+  {
+    "version": "0.1.6",
+    "date": "2026-05-27",
+    "changes": [
+      "FlowDoc 支持表格（cell 可嵌套块、粘 Excel/HTML 建结构、拖行/列/列宽、跨格选区）",
+      "支持手动编辑对话标题",
+      "重做防护：较远的历史对话上重做会弹窗二次确认",
+      "修：加密对话上线带来的若干 bug"
     ]
   },
   {
     "version": "0.1.5",
     "date": "2026-05-21",
     "changes": [
-      "对话印象（agent 对会话的记忆段落）也补上加密",
-      "用户数据加密体系全栈上线：新对话强制端到端加密（消息/工具/思考全密文落库）；agent 记忆首次访问时自动升级为加密；账号安全弹窗加密能力小锁；老明文对话头部「🔓→🔒 升级加密」一键升级；忘密码恢复（邮箱验证码 + 注册时邮件里的恢复钥匙）",
-      "Admin 用户表源码弹窗 envelope 改为复制到剪贴板（解码改隔离设备手工跑，避免 steven.key 进浏览器）",
-      "FlowDoc 文档选择面板顶部改搜索框（按名称过滤、自动展开命中路径）；粘贴公开分享链接挪入二级弹窗"
+      "端到端加密全栈上线：新对话全字段密文落库（含 agent 记忆 / 对话印象）",
+      "账号安全弹窗加上加密能力小锁",
+      "加密升级路径：老明文对话头部 \"🔓→🔒\" 一键升级；忘密码走邮箱验证码 + 注册邮件里的恢复钥匙",
+      "Admin 用户表源码弹窗 envelope 改为复制到剪贴板（避免 steven.key 进浏览器）",
+      "FlowDoc 文档选择面板顶部改搜索框；粘贴公开分享链接挪入二级弹窗"
     ]
   },
   {
