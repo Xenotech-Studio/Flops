@@ -5,7 +5,7 @@ server.py creates the Redis clients and assigns them here during @app.on_event("
 All helper modules and routers import this module and read `app_state.redis_client_user`
 (and `app_state.redis_client`) at call time, so they always see the live value.
 """
-from typing import Optional
+from typing import Any, Callable, Optional
 
 from fastapi import Header, HTTPException
 
@@ -19,6 +19,11 @@ redis_client: Optional["Redis"] = None
 
 # db=7: user data (users, conversations, tokens, etc.)
 redis_client_user: Optional["Redis"] = None
+
+# server.py 启动时把 _inbox_sse_notify_sidebar_refresh 注入这里；routers/* 调用时通过此 slot
+# 触发同 user 的所有侧栏长连发出一条 sidebar_refresh，让其他标签页 silent-refresh 列表 /
+# 项目 / 文件夹。signature: async (user_id: str, reason: str = "structure") -> None
+inbox_sidebar_refresh_emitter: Optional[Callable[..., Any]] = None
 
 
 def get_current_user_id(authorization: str = Header(None)) -> str:

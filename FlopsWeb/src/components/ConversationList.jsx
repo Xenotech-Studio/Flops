@@ -146,7 +146,8 @@ function buildSidebarRows({
         }
       }
 
-      for (const f of folders) {
+      for (let fi = 0; fi < folders.length; fi += 1) {
+        const f = folders[fi];
         const fid = String(f.id);
         const fExpanded = expandedFolderIds.has(fid);
         const folderConvs = (convsByFolder.get(fid) || []).slice();
@@ -158,6 +159,7 @@ function buildSidebarRows({
           expanded: fExpanded,
           count: folderConvs.length,
           canExpandTree: folderConvs.length > 0,
+          isLastFolder: fi === folders.length - 1,
         });
         if (fExpanded) {
           for (const c of folderConvs) {
@@ -349,6 +351,10 @@ export default function ConversationList({
    */
   const [dropTarget, setDropTarget] = useState(null);
   const dragSourceConvIdRef = useRef(null);
+  /** 文件夹拖拽重排：源 { fid, pid } */
+  const dragSourceFolderRef = useRef(null);
+  /** 文件夹插入位置指示线：{ pid, beforeFid } —— beforeFid=null 表示插到末尾 */
+  const [folderDropIndicator, setFolderDropIndicator] = useState(null);
 
   const handleConversationListScroll = useCallback(() => {
     const el = scrollParentRef.current;
@@ -501,20 +507,57 @@ export default function ConversationList({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [projects, token]);
 
+  /**
+   * 侧栏 inbox SSE：常驻长连推送 running / unread / 结构变化（sidebar_refresh）。
+   * 网络抖动或服务端重启会让 reader.read() 返回 done:true 或 throw；外层用 connect/scheduleReconnect
+   * 做指数退避自愈（1s, 2s, 4s, 8s, 16s, 30s cap），重连后立刻 silent 拉一次列表 / 项目 / 文件夹，
+   * 补齐断开期间漏掉的状态。组件卸载 / token 变化时 cancelled=true + abort 当前 AC，定时器一并清掉。
+   */
   useEffect(() => {
     if (!token) return undefined;
-    const ac = new AbortController();
-    const readLoop = async () => {
+    let cancelled = false;
+    let attempt = 0;
+    let activeAc = null;
+    let backoffTimer = null;
+
+    const scheduleReconnect = () => {
+      if (cancelled || backoffTimer != null) return;
+      attempt += 1;
+      const delay = Math.min(30_000, 1000 * Math.pow(2, Math.min(5, attempt - 1)));
+      backoffTimer = window.setTimeout(() => {
+        backoffTimer = null;
+        if (cancelled) return;
+        // 断线期间漏掉的会话 / 项目 / folders 用 silent 拉一次校正；事件触发各自的 reload
+        try { loadConversations({ silent: true }); } catch { /* ignore */ }
+        try { window.dispatchEvent(new Event('flowtask-projects-changed')); } catch { /* ignore */ }
+        try { window.dispatchEvent(new CustomEvent('flowtask-folders-changed', { detail: {} })); } catch { /* ignore */ }
+        connect();
+      }, delay);
+    };
+
+    const handleSidebarRefresh = () => {
+      try { loadConversations({ silent: true }); } catch { /* ignore */ }
+      try { window.dispatchEvent(new Event('flowtask-projects-changed')); } catch { /* ignore */ }
+      try { window.dispatchEvent(new CustomEvent('flowtask-folders-changed', { detail: {} })); } catch { /* ignore */ }
+    };
+
+    const connect = async () => {
+      if (cancelled) return;
+      const ac = new AbortController();
+      activeAc = ac;
       try {
         const res = await fetch(`${API_BASE}/conversations/inbox/stream`, {
           headers: getAuthHeaders(),
           signal: ac.signal,
         });
-        if (!res.ok || !res.body) return;
+        if (!res.ok || !res.body) {
+          throw new Error(`inbox stream HTTP ${res.status}`);
+        }
+        attempt = 0; // 成功握上就重置 backoff
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
         let buffer = '';
-        while (true) {
+        while (!cancelled) {
           const { done, value } = await reader.read();
           if (done) break;
           buffer += decoder.decode(value, { stream: true });
@@ -559,6 +602,8 @@ export default function ConversationList({
                   else delete next[id];
                   return next;
                 });
+              } else if (msg.type === 'sidebar_refresh') {
+                handleSidebarRefresh();
               }
             } catch {
               /* ignore bad JSON */
@@ -566,13 +611,28 @@ export default function ConversationList({
           }
         }
       } catch (e) {
+        if (cancelled) return;
         if (e?.name !== 'AbortError') {
           console.warn('inbox stream:', e);
         }
+      } finally {
+        if (activeAc === ac) activeAc = null;
+      }
+      if (!cancelled) scheduleReconnect();
+    };
+
+    connect();
+    return () => {
+      cancelled = true;
+      if (activeAc) {
+        try { activeAc.abort(); } catch { /* ignore */ }
+      }
+      if (backoffTimer != null) {
+        clearTimeout(backoffTimer);
+        backoffTimer = null;
       }
     };
-    readLoop();
-    return () => ac.abort();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [token]);
 
   const persistArchived = useCallback((nextSet) => {
@@ -1280,24 +1340,152 @@ export default function ConversationList({
     [isDragInProgress, readDraggedConversationId, reassignConversationPlacement],
   );
 
-  const handleFolderRowDragOver = useCallback(
-    (e, folderId) => {
-      if (!isDragInProgress()) return;
-      e.preventDefault();
-      e.dataTransfer.dropEffect = 'move';
-      const key = `folder:${String(folderId)}`;
-      setDropTarget((prev) => (prev === key ? prev : key));
+  /**
+   * 计算文件夹拖拽插入位置。返回 beforeFid（null = 拖到该 project 末尾），
+   * 或 null 表示"无变化"（拖到自身相邻位置 / 拖到自身）。
+   */
+  const computeFolderInsertPos = useCallback(
+    (e, targetFolder, srcFid, list) => {
+      const targetFid = String(targetFolder.id);
+      const idx = list.findIndex((x) => String(x.id) === targetFid);
+      const srcIdx = list.findIndex((x) => String(x.id) === srcFid);
+      if (idx < 0 || srcIdx < 0) return { changed: false, beforeFid: null };
+      if (targetFid === srcFid) return { changed: false, beforeFid: null };
+      const rect = e.currentTarget.getBoundingClientRect();
+      const upper = e.clientY - rect.top < rect.height / 2;
+      let beforeFid;
+      if (upper) {
+        beforeFid = targetFid;
+      } else {
+        const nextIdx = idx + 1;
+        beforeFid = nextIdx < list.length ? String(list[nextIdx].id) : null;
+      }
+      // 相邻 no-op：拖到自身上沿 / 下沿
+      if (beforeFid === srcFid) return { changed: false, beforeFid: null };
+      if (idx === srcIdx - 1 && !upper) return { changed: false, beforeFid: null };
+      if (idx === srcIdx + 1 && upper) return { changed: false, beforeFid: null };
+      if (beforeFid === null && srcIdx === list.length - 1)
+        return { changed: false, beforeFid: null };
+      return { changed: true, beforeFid };
     },
-    [isDragInProgress],
+    [],
+  );
+
+  const persistFolderReorder = useCallback(
+    async (pid, folderIds) => {
+      try {
+        const res = await fetch(
+          `${API_BASE}/flowtask/projects/${encodeURIComponent(pid)}/folders/reorder`,
+          {
+            method: 'POST',
+            headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+            body: JSON.stringify({ folder_ids: folderIds }),
+          },
+        );
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json().catch(() => ({}));
+        const list = Array.isArray(data?.folders) ? data.folders : null;
+        if (list) {
+          setFoldersByProject((prev) => ({ ...prev, [pid]: list }));
+        }
+      } catch (err) {
+        console.warn('folder reorder failed:', err);
+        loadFoldersForProject(pid);
+      }
+    },
+    [getAuthHeaders, loadFoldersForProject],
+  );
+
+  const handleFolderDragStart = useCallback((e, folder) => {
+    e.stopPropagation();
+    const fid = String(folder.id);
+    const pid = String(folder.project_id || '');
+    dragSourceFolderRef.current = { fid, pid };
+    try {
+      e.dataTransfer.effectAllowed = 'move';
+      e.dataTransfer.setData('application/x-flops-folder-id', fid);
+      e.dataTransfer.setData('text/plain', fid);
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
+  const handleFolderDragEnd = useCallback(() => {
+    dragSourceFolderRef.current = null;
+    setFolderDropIndicator(null);
+  }, []);
+
+  const handleFolderRowDragOver = useCallback(
+    (e, folder) => {
+      const fid = String(folder.id);
+      const pid = String(folder.project_id || '');
+      // 1) 拖会话进入：保持原行为（整行高亮 = drop into folder）
+      if (isDragInProgress()) {
+        e.preventDefault();
+        e.dataTransfer.dropEffect = 'move';
+        const key = `folder:${fid}`;
+        setDropTarget((prev) => (prev === key ? prev : key));
+        return;
+      }
+      // 2) 拖文件夹：仅同 project 内允许
+      const src = dragSourceFolderRef.current;
+      if (src && src.pid === pid) {
+        e.preventDefault();
+        e.dataTransfer.dropEffect = 'move';
+        const list = Array.isArray(foldersByProject?.[pid]) ? foldersByProject[pid] : [];
+        const { changed, beforeFid } = computeFolderInsertPos(e, folder, src.fid, list);
+        if (changed) {
+          setFolderDropIndicator((prev) =>
+            prev && prev.pid === pid && prev.beforeFid === beforeFid
+              ? prev
+              : { pid, beforeFid },
+          );
+        } else {
+          setFolderDropIndicator((prev) => (prev ? null : prev));
+        }
+      }
+    },
+    [isDragInProgress, foldersByProject, computeFolderInsertPos],
   );
 
   const handleFolderRowDragLeave = useCallback((e, folderId) => {
     const key = `folder:${String(folderId)}`;
     setDropTarget((prev) => (prev === key ? null : prev));
+    // folderDropIndicator 不在这里清：dragover 会持续重算，dragend / drop 会清
   }, []);
 
   const handleFolderRowDrop = useCallback(
     async (e, folder) => {
+      // 优先识别文件夹拖拽（重排）
+      const src = dragSourceFolderRef.current;
+      const pid = String(folder.project_id || '');
+      if (src && src.pid === pid) {
+        e.preventDefault();
+        const list = Array.isArray(foldersByProject?.[pid]) ? foldersByProject[pid] : [];
+        const { changed, beforeFid } = computeFolderInsertPos(e, folder, src.fid, list);
+        dragSourceFolderRef.current = null;
+        setFolderDropIndicator(null);
+        if (!changed) return;
+        const srcIdx = list.findIndex((x) => String(x.id) === src.fid);
+        if (srcIdx < 0) return;
+        const moved = list[srcIdx];
+        const rest = list.filter((_, i) => i !== srcIdx);
+        let insertIdx;
+        if (beforeFid === null) {
+          insertIdx = rest.length;
+        } else {
+          insertIdx = rest.findIndex((x) => String(x.id) === beforeFid);
+          if (insertIdx < 0) insertIdx = rest.length;
+        }
+        const next = [...rest.slice(0, insertIdx), moved, ...rest.slice(insertIdx)];
+        setFoldersByProject((prev) => ({ ...prev, [pid]: next }));
+        await persistFolderReorder(
+          pid,
+          next.map((x) => String(x.id)),
+        );
+        return;
+      }
+      // 否则按会话拖拽落入处理
       if (!isDragInProgress()) return;
       e.preventDefault();
       const sid = readDraggedConversationId(e);
@@ -1305,7 +1493,14 @@ export default function ConversationList({
       dragSourceConvIdRef.current = null;
       if (sid && folder) await reassignConversationToFolder(sid, folder);
     },
-    [isDragInProgress, readDraggedConversationId, reassignConversationToFolder],
+    [
+      isDragInProgress,
+      readDraggedConversationId,
+      reassignConversationToFolder,
+      foldersByProject,
+      computeFolderInsertPos,
+      persistFolderReorder,
+    ],
   );
 
   const handleRecentSectionDragOver = useCallback(
@@ -1701,17 +1896,35 @@ export default function ConversationList({
       case 'folder-row': {
         const f = row.folder;
         const fid = String(f.id);
+        const pid = String(row.projectId || f.project_id || '');
         const expanded = row.expanded;
         const canExpandTree = Boolean(row.canExpandTree);
         const isDropTarget = dropTarget === `folder:${fid}`;
         const renaming = renamingFolderId === fid;
         const showExpandSwap = canExpandTree && !renaming;
+        const indicator = folderDropIndicator;
+        const showIndicatorTop =
+          !!indicator && indicator.pid === pid && indicator.beforeFid === fid;
+        const showIndicatorBottom =
+          !!indicator &&
+          indicator.pid === pid &&
+          indicator.beforeFid === null &&
+          row.isLastFolder;
+        const isDragSource =
+          dragSourceFolderRef.current && dragSourceFolderRef.current.fid === fid;
         return (
           <div
             className={`sidebar-folder-row-wrap${
               isDropTarget ? ' sidebar-folder-row-wrap--drop-active' : ''
-            }${renaming ? ' sidebar-folder-row-wrap--renaming' : ''}`}
-            onDragOver={(e) => handleFolderRowDragOver(e, fid)}
+            }${renaming ? ' sidebar-folder-row-wrap--renaming' : ''}${
+              showIndicatorTop ? ' sidebar-folder-row-wrap--indicator-top' : ''
+            }${showIndicatorBottom ? ' sidebar-folder-row-wrap--indicator-bottom' : ''}${
+              isDragSource ? ' sidebar-folder-row-wrap--dragging' : ''
+            }`}
+            draggable={!renaming}
+            onDragStart={(e) => handleFolderDragStart(e, f)}
+            onDragEnd={handleFolderDragEnd}
+            onDragOver={(e) => handleFolderRowDragOver(e, f)}
             onDragLeave={(e) => handleFolderRowDragLeave(e, fid)}
             onDrop={(e) => handleFolderRowDrop(e, f)}
           >

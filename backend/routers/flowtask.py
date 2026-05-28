@@ -7,6 +7,7 @@ POST   /api/flowtask/projects
 POST   /api/conversations/{conversation_id}/flowtask_project
 GET    /api/flowtask/projects/{project_id}/folders
 POST   /api/flowtask/projects/{project_id}/folders
+POST   /api/flowtask/projects/{project_id}/folders/reorder
 PATCH  /api/flowtask/folders/{folder_id}
 DELETE /api/flowtask/folders/{folder_id}
 POST   /api/conversations/{conversation_id}/placement
@@ -43,6 +44,21 @@ from conversation_system.store import (
 
 router = APIRouter()
 get_current_user_id = app_state.get_current_user_id
+
+
+async def _notify_sidebar_refresh(user_id: str, reason: str = "structure") -> None:
+    """触发同用户全部侧栏长连发出 sidebar_refresh，让其他标签页 silent-refresh 列表。
+    server.py 启动时把真正的 SSE 推送函数注入 app_state.inbox_sidebar_refresh_emitter；
+    没注入时静默 no-op。"""
+    emit = getattr(app_state, "inbox_sidebar_refresh_emitter", None)
+    if emit is None:
+        return
+    try:
+        await emit(user_id, reason)
+    except Exception:
+        logging.getLogger(__name__).warning(
+            "sidebar_refresh emit failed: uid=%s reason=%s", user_id, reason
+        )
 
 
 def _filter_visible_flowtask_projects(user_id: str, projects: list) -> list:
@@ -169,6 +185,7 @@ async def create_flowtask_project_from_flops(
 
     # 兜底也走一遍可见性过滤的字段映射（保持响应字段与 GET 接口一致）
     visible = _filter_visible_flowtask_projects(user_id, [project])
+    await _notify_sidebar_refresh(user_id, "project_create")
     if visible:
         return {"project": visible[0]}
     # 极端情况：返回原 project（例如 FlowTask 返回结构异常导致过滤为空）
@@ -279,6 +296,8 @@ async def assign_conversation_flowtask_project(
             app_state.redis_client_user, user_id, prev_fid, conversation_id
         )
 
+    if prev_pid != target_pid or prev_fid is not None:
+        await _notify_sidebar_refresh(user_id, "conversation_project")
     return {"flowtask_project_id": target_pid}
 
 
@@ -369,7 +388,67 @@ async def create_flowtask_folder_in_project(
     save_flowtask_folder(app_state.redis_client_user, user_id, folder)
     out = dict(folder)
     out["conversation_count"] = 0
+    await _notify_sidebar_refresh(user_id, "folder_create")
     return {"folder": _serialize_folder_for_api(out)}
+
+
+@router.post("/api/flowtask/projects/{project_id}/folders/reorder")
+async def reorder_flowtask_folders(
+    project_id: str,
+    request: Request,
+    user_id: str = Depends(get_current_user_id),
+):
+    """
+    项目内文件夹拖拽重排。
+    Body: {"folder_ids": [fid1, fid2, ...]}  数组下标即新顺序。
+    重写每个 folder 的 sort_key = i * 1000.0（步长留给将来不重写直接插入用）。
+    入参须为该项目下所有现存 folder 的完整集合（前端发本地最新顺序前先 reload）。
+    """
+    await _assert_user_owns_flowtask_project_async(user_id, project_id)
+    body: dict = {}
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    raw = body.get("folder_ids")
+    if not isinstance(raw, list):
+        raise HTTPException(status_code=400, detail="folder_ids 必须为数组")
+    folder_ids: list[str] = []
+    seen: set[str] = set()
+    for x in raw:
+        s = str(x or "").strip()
+        if not s:
+            continue
+        if s in seen:
+            raise HTTPException(status_code=400, detail="folder_ids 含重复项")
+        seen.add(s)
+        folder_ids.append(s)
+
+    existing_ids = set(
+        list_flowtask_folder_ids_for_project(app_state.redis_client_user, user_id, project_id)
+    )
+    if set(folder_ids) != existing_ids:
+        raise HTTPException(
+            status_code=400,
+            detail="folder_ids 必须与该项目下现存文件夹完全一致",
+        )
+
+    now = datetime.now().isoformat()
+    for i, fid in enumerate(folder_ids):
+        f = load_flowtask_folder(app_state.redis_client_user, user_id, fid)
+        if not isinstance(f, dict):
+            continue
+        f["sort_key"] = float(i) * 1000.0
+        f["updated_at"] = now
+        save_flowtask_folder(app_state.redis_client_user, user_id, f)
+
+    folders = list_flowtask_folders_for_project(
+        app_state.redis_client_user, user_id, project_id
+    )
+    await _notify_sidebar_refresh(user_id, "folder_reorder")
+    return {"folders": [_serialize_folder_for_api(f) for f in folders]}
 
 
 @router.patch("/api/flowtask/folders/{folder_id}")
@@ -419,6 +498,7 @@ async def patch_flowtask_folder(
     if changed:
         folder["updated_at"] = datetime.now().isoformat()
         save_flowtask_folder(app_state.redis_client_user, user_id, folder)
+        await _notify_sidebar_refresh(user_id, "folder_patch")
 
     out = dict(folder)
     out["conversation_count"] = count_conversations_in_flowtask_folder(
@@ -493,6 +573,7 @@ async def delete_flowtask_folder_endpoint(
                 )
 
     delete_flowtask_folder(app_state.redis_client_user, user_id, folder_id)
+    await _notify_sidebar_refresh(user_id, "folder_delete")
     return {
         "deleted_folder_id": folder_id,
         "hard": do_hard,
@@ -637,6 +718,8 @@ async def place_conversation_in_project_and_folder(
             app_state.redis_client_user, user_id, new_fid, conversation_id
         )
 
+    if prev_pid != new_pid or prev_fid != new_fid:
+        await _notify_sidebar_refresh(user_id, "conversation_placement")
     return {
         "flowtask_project_id": new_pid,
         "flowtask_folder_id": new_fid,
