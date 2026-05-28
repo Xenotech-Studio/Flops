@@ -3,6 +3,7 @@
     "version": "0.1.6",
     "date": "2026-05-28",
     "changes": [
+      "Cowriter: paper 内嵌 doc 也能选区引用到聊天 (pill 带宿主 paper 上下文)",
       "修：新建加密对话失败 (zn is not a function)",
       "浏览器标签页标题随当前对话标题更新（/c/xxx 页面）",
       "修：对话末尾有未结对 tool_call 时，整页渲染崩 (group[i+1+j].rawIndex on undefined)",

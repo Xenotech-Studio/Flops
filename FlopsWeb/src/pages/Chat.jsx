@@ -1737,13 +1737,15 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
    * key 用 doc_id + 选区前缀哈希以避免同一段重复添加；不同选区可并存。
    */
   const handlePickSelectionAsChatRef = useCallback(
-    ({ docId, title, selectionMd, lineStart, lineEnd }) => {
+    ({ docId, title, selectionMd, lineStart, lineEnd, hostDocId, hostTitle }) => {
       const id = typeof docId === 'string' ? docId.trim() : '';
       const md = typeof selectionMd === 'string' ? selectionMd : '';
       if (!id || !md.trim()) return;
       const titleStr = String(title || id);
       const titleShort = truncateMentionTitle(titleStr);
       const lineSuffix = formatMentionLineRange(lineStart, lineEnd);
+      const hostId = typeof hostDocId === 'string' ? hostDocId.trim() : '';
+      const hostTitleStr = typeof hostTitle === 'string' ? hostTitle.trim() : '';
       /*
        * 同一篇文档的多段引用 mention 必须在「显示与文本去重」上都唯一。
        * - 优先方案：mention = "@{titleShort} (12-34)"，跟 Cursor 风格一致
@@ -1753,10 +1755,12 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       const mention = lineSuffix
         ? `@${titleShort} ${lineSuffix}`
         : `@${titleShort}·摘录`;
-      // 稳定 key：doc_id + 行范围 + 选区头 24 字符 + 长度；选区相同则 dedupe，选区不同则各自一份
+      // 稳定 key：doc_id + (host_doc_id?) + 行范围 + 选区头 24 字符 + 长度。
+      // 加 host 段以避免同一 subdoc 被嵌进不同 paper 时键碰撞（场景少见但廉价）。
       const head = md.slice(0, 24).replace(/\s+/g, ' ');
       const lineKey = lineSuffix ? lineSuffix.slice(1, -1) : 'noLine';
-      const key = `flowdoc_selection:${id}:${lineKey}:${md.length}:${head}`;
+      const hostKey = hostId ? `@${hostId}` : '';
+      const key = `flowdoc_selection:${id}${hostKey}:${lineKey}:${md.length}:${head}`;
       const refPayload = {
         key,
         kind: 'flowdoc_selection',
@@ -1767,6 +1771,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
           doc_id: id,
           ...(Number.isInteger(lineStart) && lineStart > 0 ? { line_start: lineStart } : {}),
           ...(Number.isInteger(lineEnd) && lineEnd > 0 ? { line_end: lineEnd } : {}),
+          ...(hostId ? { host_doc_id: hostId } : {}),
+          ...(hostId && hostTitleStr ? { host_title: hostTitleStr } : {}),
         },
         mention_text: mention,
       };

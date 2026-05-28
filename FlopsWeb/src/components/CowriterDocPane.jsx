@@ -182,6 +182,8 @@ function CowriterConnectedDocSession({
   const [docLoadError, setDocLoadError] = useState('');
   /** 树 API 已解析的富文本书名，传入 RichEditor 避免与 getItem(id) 重复请求 */
   const [richDocTreeTitle, setRichDocTreeTitle] = useState(null);
+  /** Paper 主文档自身在树里的名字；用于内嵌 doc 选区引用时给出宿主标题 */
+  const [paperHostTitle, setPaperHostTitle] = useState(null);
   /** Paper 锚点 meta.subdocs（与 FlowDoc 一致；Cowriter 侧栏不列出 subdoc，但在 Paper 顶栏胶囊展示） */
   const [anchorSubdocs, setAnchorSubdocs] = useState([]);
   const [subdocActiveTab, setSubdocActiveTab] = useState('main');
@@ -210,12 +212,14 @@ function CowriterConnectedDocSession({
       setDocLoadError('');
       setAnchorSubdocs([]);
       setRichDocTreeTitle(null);
+      setPaperHostTitle(null);
       return undefined;
     }
     let cancelled = false;
     setDocKind('loading');
     setDocLoadError('');
     setRichDocTreeTitle(null);
+    setPaperHostTitle(null);
     (async () => {
       try {
         const item = await treeManager.getItem(id);
@@ -223,6 +227,8 @@ function CowriterConnectedDocSession({
         const t = item?.type;
         if (t === 'paper') {
           setRichDocTreeTitle(null);
+          const nm = item?.name;
+          setPaperHostTitle(nm != null && String(nm).trim() ? String(nm).trim() : null);
           const meta = item.meta && typeof item.meta === 'object' ? item.meta : {};
           setPaperPdfUrl(typeof meta.pdf_url === 'string' ? meta.pdf_url : '');
           setPaperMeta({ ...meta });
@@ -770,15 +776,33 @@ function CowriterConnectedDocSession({
     }
     if (paperSubdocEffectiveType === 'document') {
       if (!paperSubdocYjsData) return loading;
+      /*
+       * 内嵌 doc 的选区引用：在转发给 Chat 之前注入宿主 paper 的 id 与标题。
+       * 内嵌 doc 不在 Cowriter 侧栏树里，单凭 subdoc id 让 agent 回溯宿主 paper 是查不到的，
+       * 也就读不到宿主 paper 的 PDF/相邻章节；带上 host_doc_id 后 agent 既能 read 选区原文走
+       * subdoc id，又能从 host_doc_id 拉宿主上下文。
+       */
+      const subdocTitleHint = subdocNamesById[paperSubdocEffectiveId] || '';
+      const wrappedPickSelectionForEmbed =
+        typeof onPickSelectionAsChatRef === 'function'
+          ? (payload) =>
+              onPickSelectionAsChatRef({
+                ...payload,
+                hostDocId: id,
+                hostTitle: paperHostTitle || '',
+              })
+          : null;
       return (
         <RichEditor
           ydoc={paperSubdocYjsData.ydoc}
           provider={paperSubdocYjsData.provider}
           docId={paperSubdocEffectiveId}
+          initialDocTitle={subdocTitleHint || undefined}
           focusAnchorRequest={paperEmbedRichFocusRequest}
           onFocusAnchorHandled={onFocusAnchorHandled}
           chromeTextPreset={chromeTextPreset}
           viewerUserId={collabUser?.id ? String(collabUser.id) : null}
+          onPickSelectionAsChatRef={wrappedPickSelectionForEmbed}
         />
       );
     }
@@ -831,6 +855,9 @@ function CowriterConnectedDocSession({
     id,
     paperEmbedRichFocusRequest,
     onFocusAnchorHandled,
+    subdocNamesById,
+    paperHostTitle,
+    onPickSelectionAsChatRef,
   ]);
 
   const externalHref = FLOWDOC_ORIGIN && id ? `${FLOWDOC_ORIGIN}/${id}` : '';
