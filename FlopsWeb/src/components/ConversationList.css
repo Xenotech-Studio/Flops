@@ -564,6 +564,33 @@
   box-shadow: inset 0 0 0 1.5px var(--color-border-strong);
 }
 
+/* 文件夹拖拽重排：源行半透明 */
+.sidebar-folder-row-wrap--dragging {
+  opacity: 0.4;
+}
+
+/* 文件夹拖拽重排：插入位置指示线 */
+.sidebar-folder-row-wrap--indicator-top::before,
+.sidebar-folder-row-wrap--indicator-bottom::after {
+  content: '';
+  position: absolute;
+  left: var(--sidebar-flowtask-wrap-pl);
+  right: 4px;
+  height: 2px;
+  background: var(--color-accent, var(--color-border-strong));
+  border-radius: 2px;
+  pointer-events: none;
+  z-index: 1;
+}
+
+.sidebar-folder-row-wrap--indicator-top::before {
+  top: -1px;
+}
+
+.sidebar-folder-row-wrap--indicator-bottom::after {
+  bottom: -1px;
+}
+
 /* hover 时悬浮覆盖在 count 之上的操作按钮组（重命名 / 删除 / 新建对话）。
  * 与对话行 .conversation-item-action-slot 同套思路：position:absolute 不占行宽，
  * 仅在 hover 时通过覆盖按钮自身的背景遮住计数。 */
