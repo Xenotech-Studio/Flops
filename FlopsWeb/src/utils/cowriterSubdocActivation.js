@@ -1,4 +1,5 @@
-import { fetchFlowdocTxItemGetJson } from '../flowdoc/txItemSharedFetch.js';
+import { fetchFlowdocTxItemGetJson, purgeFlowdocTxItem } from '../flowdoc/txItemSharedFetch.js';
+import { purgeFlowDocItemTitleCache } from '../flops-chat-ui/ToolBlock/useFlowDocItemTitle.js';
 
 /** Agent 创建/删除/promote subdoc 后刷新 Paper 顶栏胶囊（与 FlowDoc FlopsFullChatPanel 一致） */
 const FLOPS_SUBDOC_MUTATION_TOOLS = new Set([
@@ -48,6 +49,30 @@ export function dispatchCowriterAnchorSubdocsRefreshForToolResult(toolName, rawR
     if (!aid) continue;
     window.dispatchEvent(new CustomEvent('flowdocAnchorSubdocsRefresh', { detail: { anchorDocId: aid } }));
   }
+}
+
+/** doc_update_meta 等改标题工具：成功后清掉 tx/item 与 title 缓存 + 派发 docTitleUpdated。 */
+const FLOPS_DOC_META_MUTATION_TOOLS = new Set(['doc_update_meta']);
+
+/**
+ * 工具改 meta（目前 title）成功后通知开着的 Cowriter / 聊天卡片更新标题。
+ * 与 [[selectionInteraction]] 里人手改名走同一个 docTitleUpdated 事件，复用所有现成 listener。
+ * @param {string} toolName
+ * @param {unknown} rawResult tool_result 里的 result（可能为 JSON 字符串）
+ */
+export function dispatchDocTitleUpdatedForToolResult(toolName, rawResult) {
+  const t = String(toolName || '').trim();
+  if (!FLOPS_DOC_META_MUTATION_TOOLS.has(t)) return;
+  const result = parseToolResultObject(rawResult);
+  if (!result || result.success !== true) return;
+  const changed = Array.isArray(result.changed_fields) ? result.changed_fields : [];
+  if (!changed.includes('name')) return;
+  const item = result.item && typeof result.item === 'object' ? result.item : null;
+  const docId = item && item.id != null ? String(item.id).trim() : '';
+  if (!docId) return;
+  purgeFlowdocTxItem(docId);
+  purgeFlowDocItemTitleCache(docId);
+  window.dispatchEvent(new CustomEvent('docTitleUpdated', { detail: { docId } }));
 }
 
 export function flowdocTxItemBase(serverBaseUrl) {

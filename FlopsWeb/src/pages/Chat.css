@@ -486,7 +486,9 @@
   --cowriter-doc-catalog-fade-past-edge: 28px;
   /* 选中 tab 大半径阴影：内边距供 scrollport 内绘制；等量负 margin 抵消布局位移，顶距仍由 --cowriter-doc-bar-inset 决定 */
   --cowriter-doc-tab-shadow-pad: 22px;
-  /* 多标签等分变窄；窄到此后轨道变宽触发横向滚动 */
+  /* 软目标：有空间时每个 tab 想要 150（短标题居中、看着舒服） */
+  --cowriter-doc-tab-preferred-width: 150px;
+  /* 硬地板：屏挤时可以一路压到 72 再触发横向滚动，避免少量挤压就强行滚 */
   --cowriter-doc-tab-min-width: 72px;
   position: relative;
   display: flex;
@@ -805,7 +807,10 @@ html[data-theme='dark'] .cowriter-doc-text-preset-menu-item--active {
   flex-wrap: nowrap;
   align-items: stretch;
   box-sizing: border-box;
-  width: 100%;
+  /* 不设 width:100%：旧版本与外层 scroll 的 fit-content 形成双向引用，
+     浏览器只能用 min-content（即每个 tab 的文字本身宽度）兜底，
+     basis 150 拿不到机会。去掉后 track 自然按子项总宽撑开，
+     scroll 的 fit-content 才能正确读到 sum(basis) + catalog。 */
   min-width: 0;
   min-height: var(--cowriter-doc-tab-capsule-height);
   background: transparent;
@@ -819,7 +824,10 @@ html[data-theme='dark'] .cowriter-doc-text-preset-menu-item--active {
   display: flex;
   flex-direction: row;
   align-items: stretch;
-  flex: 1 1 0;
+  /* basis = preferred-width（150）→ 各 tab 默认就想要 150；
+     shrink: 1 → 屏挤时可以一路压到 min-width（72）；
+     grow: 0 → 屏更宽也不会超过 max-width 200。 */
+  flex: 0 1 var(--cowriter-doc-tab-preferred-width);
   min-width: var(--cowriter-doc-tab-min-width);
   max-width: min(200px, 34vw);
   min-height: var(--cowriter-doc-tab-capsule-height);

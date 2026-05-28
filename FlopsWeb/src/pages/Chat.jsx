@@ -102,6 +102,7 @@ import {
   resolveCowriterActivationTarget,
   resolveCowriterLayoutFromServerIds,
   dispatchCowriterAnchorSubdocsRefreshForToolResult,
+  dispatchDocTitleUpdatedForToolResult,
 } from '../utils/cowriterSubdocActivation.js';
 import {
   COWRITER_CHROME_TEXT_PRESET_STORAGE_KEY,
@@ -524,6 +525,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   /** 主聊天滚动容器（.chat-messages），供消息列表虚拟化 */
   const chatMessagesScrollRef = useRef(null);
   const messagesScrollBeforeComposerLayoutRef = useRef(null);
+  /** sendMessage 一次性信号：下次 layout effect 强制 snap 到底，跳过 near-bottom 判定 */
+  const pendingSnapToEndRef = useRef(false);
 
   /**
    * Stacked（多行）布局：基于编辑器内容是否多行决定。沿用旧的「粘滞」语义——一旦多行，
@@ -703,24 +706,19 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
 
   /**
    * 输入区增高/换行时 .chat-messages 可视高度会变；接近底部时浏览器会钳制 scrollTop，表现为「打字/空格消息列表会跳」。
-   * 在 composer 自适应高度变化之后恢复贴底或保持原 scrollTop。
-   * 依赖 composerSnapshot.text 与 composerStacked，覆盖了「打字 / 切到多行」两种触发布局变化的源头。
+   * 只在 clientHeight 真的变了（composer 撑高/缩矮）才介入：贴底时 pin 到新底，否则不动。
+   * 不能拿 prev.scrollTop 无脑回写——两次按键之间用户/流式 effect 都可能改过 scrollTop，
+   * 用 stale 快照覆盖会把人弹到上次 effect 收尾时的位置。
    */
   useLayoutEffect(() => {
     const list = getChatMessagesScrollEl(messagesEndRef);
     if (!list) return;
     const prev = messagesScrollBeforeComposerLayoutRef.current;
-    if (prev) {
-      // 只在 **严格贴底** 才 pin 到新底；否则 preserve scrollTop。
-      // 早期 100px 阈值会让"差几十像素到底"的用户被 effect 主动推到底：composer 长高时
-      // chat-messages clientHeight 变小、maxScroll 反而变大、浏览器并不 clamp，结果是
-      // effect 自己白白多滚一段（用户看到打字时列表瞬间下滑）。
+    if (prev && prev.clientHeight !== list.clientHeight) {
       const wasAtExactBottom =
         prev.scrollHeight - prev.scrollTop - prev.clientHeight < 4;
       if (wasAtExactBottom) {
         list.scrollTop = list.scrollHeight - list.clientHeight;
-      } else {
-        list.scrollTop = prev.scrollTop;
       }
     }
     messagesScrollBeforeComposerLayoutRef.current = {
@@ -2963,6 +2961,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                 }
                 if (isRestoreActive()) setThinkingStatus('tool_result');
                 dispatchCowriterAnchorSubdocsRefreshForToolResult(data.tool_name, data.result);
+                dispatchDocTitleUpdatedForToolResult(data.tool_name, data.result);
                 syncBlocks();
               } else if (data.type === 'cowriter_layout') {
                 applyCowriterLayoutFromServerPayload(data);
@@ -3174,6 +3173,12 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
    */
   useLayoutEffect(() => {
     if (!getChatMessagesScrollEl(messagesEndRef)) return;
+    // sendMessage 刚追加乐观 user 气泡：无视当前是否近底，强制贴底
+    if (pendingSnapToEndRef.current) {
+      pendingSnapToEndRef.current = false;
+      snapChatThreadToEnd(messagesEndRef, virtualMessageListRef);
+      return;
+    }
     // 恢复流刷新后 scrollTop 常为 0，near-bottom 不成立，需与加载完成一样瞬贴底。
     if (conversationFetchLoading || !streaming || streamingFromResume) {
       snapChatThreadToEnd(messagesEndRef, virtualMessageListRef);
@@ -3411,6 +3416,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     const streamAlive = () =>
       conversationIdRef.current === streamConvId && !streamAc.signal.aborted;
 
+    /* 发送即贴底：不管原来滚到哪都把视图带到最新一条。layout effect 消费一次后自清 */
+    pendingSnapToEndRef.current = true;
     if (!isContinueAgent) {
       /* 乐观追加：sidecar 字段（flops_refs）需要透到 metadata，否则气泡 chip 要等流结束拉 canonical 才出现 */
       const optimisticMeta = hasRefs ? { flops_refs: refsSnapshot } : null;
@@ -3735,6 +3742,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                 }
                 if (streamAlive()) setThinkingStatus('tool_result');
                 dispatchCowriterAnchorSubdocsRefreshForToolResult(data.tool_name, data.result);
+                dispatchDocTitleUpdatedForToolResult(data.tool_name, data.result);
                 syncBlocks();
               } else if (data.type === 'cowriter_layout') {
                 applyCowriterLayoutFromServerPayload(data);
@@ -4456,6 +4464,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                     }
                     if (streamAlive()) setThinkingStatus('tool_result');
                     dispatchCowriterAnchorSubdocsRefreshForToolResult(data.tool_name, data.result);
+                    dispatchDocTitleUpdatedForToolResult(data.tool_name, data.result);
                     syncBlocks();
                   } else if (data.type === 'cowriter_layout') {
                     applyCowriterLayoutFromServerPayload(data);
