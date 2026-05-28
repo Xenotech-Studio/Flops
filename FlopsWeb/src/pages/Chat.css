@@ -615,11 +615,156 @@ html[data-theme="dark"] .cowriter-doc-pane {
   display: flex;
   align-items: center;
   justify-content: center;
+  transition:
+    top 180ms ease,
+    left 180ms ease,
+    transform 180ms ease;
 }
 
 .cowriter-doc-paper-header-center .flowdoc-paper-header-slot {
   pointer-events: auto;
   min-height: 1px;
+}
+
+/* 多文档：胶囊从 floating-bar 中线居中改为落到 tab 行下方一点，避开文档切换 */
+.cowriter-doc-paper-header-center.cowriter-doc-paper-header-center--with-tabs {
+  top: 100%;
+  transform: translate(-50%, 16px);
+}
+
+/*
+ * cowriter 文档区向下滚 → paper 视图切换胶囊（PDF/HTML/NOTE/EXP）整体收矮；向上滚还原。
+ * 选择器加 .cowriter-doc-pane 前缀，确保只影响 portal 到 cowriter 顶栏的胶囊；
+ * FlowDoc 本体顶栏与底部胶囊不受影响。
+ */
+.cowriter-doc-pane .paper-view-mode-row-inner,
+.cowriter-doc-pane .paper-view-mode-pill,
+.cowriter-doc-pane .paper-view-mode-pill .paper-view-mode-seg,
+.cowriter-doc-pane .paper-view-mode-seg--subdoc-more {
+  transition:
+    height 180ms ease,
+    padding 180ms ease,
+    width 180ms ease,
+    min-width 180ms ease,
+    max-width 180ms ease,
+    font-size 180ms ease,
+    gap 180ms ease,
+    color 0.15s ease,
+    background 0.15s ease,
+    box-shadow 0.15s ease;
+}
+
+.cowriter-doc-pane--scroll-collapsed .paper-view-mode-row-inner {
+  --paper-pill-outer-h: 28px;
+  gap: 6px;
+}
+
+/* pill 强制 150px：内容窄于 150 时由 ::before/::after flex:1 撑开两端实现居中；
+   超过 150 时 ::before/::after 被压成 0，正常横向滚动；滚动条隐藏，wheel 由 JS 横向化 */
+.cowriter-doc-pane--scroll-collapsed .paper-view-mode-pill {
+  padding: 2px;
+  width: 150px;
+  min-width: 150px;
+  max-width: 150px;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+  justify-content: flex-start;
+}
+
+.cowriter-doc-pane--scroll-collapsed .paper-view-mode-pill::-webkit-scrollbar {
+  display: none;
+}
+
+.cowriter-doc-pane--scroll-collapsed .paper-view-mode-pill::before,
+.cowriter-doc-pane--scroll-collapsed .paper-view-mode-pill::after {
+  content: '';
+  flex: 1 1 0%;
+  min-width: 0;
+  align-self: stretch;
+}
+
+/* active 在首/末：让对应一侧的 flex 撑空消失，整体贴向对应边缘。
+   注意：subdoc seg（NOTE/EXP 等）被包在 .paper-flowdoc-subdoc-entry 内，active class
+   不在 pill 的 direct child 上，所以需要两套：direct + nested。 */
+.cowriter-doc-pane--scroll-collapsed
+  .paper-view-mode-pill:has(> .paper-view-mode-seg--active:first-child)::before,
+.cowriter-doc-pane--scroll-collapsed
+  .paper-view-mode-pill:has(> :first-child .paper-view-mode-seg--active)::before {
+  flex: 0 0 0;
+}
+
+.cowriter-doc-pane--scroll-collapsed
+  .paper-view-mode-pill:has(> .paper-view-mode-seg--active:last-child)::after,
+.cowriter-doc-pane--scroll-collapsed
+  .paper-view-mode-pill:has(> :last-child .paper-view-mode-seg--active)::after {
+  flex: 0 0 0;
+}
+
+/* 基础尺寸：仅设字号 + 不收缩；具体宽度由 active/non-active 分别覆盖 */
+.cowriter-doc-pane--scroll-collapsed .paper-view-mode-pill .paper-view-mode-seg {
+  font-size: 11px;
+  flex-shrink: 0;
+}
+
+/* active：保持完整文字（PDF/HTML/NOTE/EXP），56px */
+.cowriter-doc-pane--scroll-collapsed
+  .paper-view-mode-pill
+  .paper-view-mode-seg.paper-view-mode-seg--active {
+  width: 56px;
+  min-width: 56px;
+  max-width: 56px;
+  padding: 0 8px;
+}
+
+/* 非 active：折叠为 20px 三横线 icon */
+.cowriter-doc-pane--scroll-collapsed
+  .paper-view-mode-pill
+  .paper-view-mode-seg:not(.paper-view-mode-seg--active) {
+  font-size: 0;
+  width: 20px;
+  min-width: 20px;
+  max-width: 20px;
+  padding: 0;
+  position: relative;
+}
+
+.cowriter-doc-pane--scroll-collapsed
+  .paper-view-mode-pill
+  .paper-view-mode-seg:not(.paper-view-mode-seg--active)::before {
+  content: '';
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 9px;
+  height: 1px;
+  background: currentColor;
+  border-radius: 1px;
+  transform: translate(-50%, -50%);
+  box-shadow:
+    0 -3px 0 currentColor,
+    0 3px 0 currentColor;
+}
+
+.cowriter-doc-pane--scroll-collapsed .paper-view-mode-seg--subdoc-more {
+  width: 20px;
+  min-width: 20px;
+  max-width: 20px;
+  flex-shrink: 0;
+}
+
+/*
+ * 收矮时：胶囊回到 floating-bar 中线（与 tab 同一行），不再下移；
+ * 横向左端对齐到 active tab 按钮的左边（由 JS 测量后写入 --cowriter-paper-header-left）。
+ * 未测到时 fallback 保持居中（视觉上略压缩，但不至于错位）。
+ */
+.cowriter-doc-pane--scroll-collapsed.cowriter-doc-pane--paper-header-left-known
+  .cowriter-doc-paper-header-center.cowriter-doc-paper-header-center--with-tabs {
+  top: 100%;
+  left: var(--cowriter-paper-header-left);
+  transform: translate(0, 0);
 }
 
 /* tab 列：灰色圆角在 scroll 视口上固定，横向滚动只带动内部透明轨道（与 Desktop cowriter-desktop.css 一致） */
@@ -846,6 +991,8 @@ html[data-theme='dark'] .cowriter-doc-text-preset-menu-item--active {
   box-sizing: border-box;
   /* 与选中态同宽占位，避免 1px 描边导致标题左右跳 */
   border: 1px solid transparent;
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 /* 仅一个标签：按内容宽度，不拉满整行 */
@@ -1545,6 +1692,7 @@ html[data-theme="dark"] .cowriter-doc-tab-segment--active .cowriter-doc-tab-segm
 }
 
 .cowriter-doc-session-layer {
+  position: relative;
   flex: 1;
   min-height: 0;
   display: flex;
@@ -1730,16 +1878,127 @@ html[data-theme="dark"] .cowriter-doc-pane-close:hover {
   color: var(--color-text-muted);
 }
 
-.cowriter-doc-pane-footer {
-  flex-shrink: 0;
-  padding: 6px 10px;
-  border-top: 1px solid color-mix(in srgb, var(--color-border) 38%, transparent);
-  background: var(--color-bg);
-}
-
 .cowriter-doc-pane-external-link {
   font-size: 12px;
   color: var(--color-text);
+}
+
+/* tab 右键菜单：与 cowriter-paper-subdoc-tab-dropdown 同层级，盖住 Paper 顶栏胶囊（PDF/HTML/NOTE/EXP）等浮层 */
+.webpage-header-subtab-dropdown.cowriter-doc-tab-context-menu {
+  z-index: 10050;
+}
+
+/* 菜单项左侧图标布局：基础 .webpage-header-subtab-dropdown__item 是 display:block，这里改成 flex+gap，icon 在文本左边 */
+.cowriter-doc-tab-context-menu .webpage-header-subtab-dropdown__item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.cowriter-doc-tab-context-menu__item-icon {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  display: block;
+}
+
+/* 视觉上对齐 PaperEditor 的 .paper-html-dock-icon-btn：30×30 圆钮、Notion 风格白底+细深灰边+双层阴影 */
+.cowriter-doc-open-in-flowdoc {
+  position: absolute;
+  right: 14px;
+  bottom: 14px;
+  z-index: 22;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  color: rgba(55, 53, 47, 0.72);
+  background: rgba(255, 255, 255, 0.94);
+  border: 1px solid rgba(55, 53, 47, 0.1);
+  border-radius: 50%;
+  box-shadow:
+    0 1px 2px rgba(15, 15, 15, 0.05),
+    0 4px 14px rgba(15, 15, 15, 0.07);
+  cursor: pointer;
+  text-decoration: none;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.cowriter-doc-open-in-flowdoc:hover {
+  background: #fff;
+  border-color: rgba(55, 53, 47, 0.14);
+  color: #37352f;
+}
+
+.cowriter-doc-open-in-flowdoc:focus-visible {
+  outline: 2px solid rgba(11, 107, 203, 0.4);
+  outline-offset: 3px;
+}
+
+.cowriter-doc-open-in-flowdoc-icon {
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+  display: block;
+}
+
+/* hover 卡片：复刻 PaperEditor 的 .paper-pdfjs-float-tip（右下变体）—— 右对齐展开 */
+.cowriter-doc-open-in-flowdoc-tip {
+  position: absolute;
+  bottom: calc(100% + 10px);
+  right: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: max-content;
+  max-width: min(288px, calc(100vw - 32px));
+  padding: 10px 12px;
+  text-align: left;
+  pointer-events: none;
+  visibility: hidden;
+  opacity: 0;
+  transform: translateY(6px);
+  transition:
+    opacity 0.16s ease,
+    transform 0.16s ease,
+    visibility 0.16s;
+  background: #ffffff;
+  border: 1px solid rgba(55, 53, 47, 0.12);
+  border-radius: 10px;
+  box-shadow:
+    0 2px 6px rgba(15, 15, 15, 0.06),
+    0 12px 28px rgba(15, 15, 15, 0.12);
+  z-index: 23;
+}
+
+.cowriter-doc-open-in-flowdoc:hover .cowriter-doc-open-in-flowdoc-tip,
+.cowriter-doc-open-in-flowdoc:focus-visible .cowriter-doc-open-in-flowdoc-tip {
+  visibility: visible;
+  opacity: 1;
+  transform: translateY(0);
+}
+
+.cowriter-doc-open-in-flowdoc-tip-label {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: rgba(55, 53, 47, 0.48);
+}
+
+.cowriter-doc-open-in-flowdoc-tip-text {
+  font-size: 12px;
+  line-height: 1.45;
+  color: rgba(55, 53, 47, 0.82);
+}
+
+/* 在 cowriter 文档区内，Paper 编辑器自带的右下浮层（HTML 视图的"在 arXiv 打开"、PDF 视图的页码/缩放）需要向左让位，给 FlowDoc 圆钮腾出右下角空间 */
+.cowriter-doc-pane .paper-html-external-dock,
+.cowriter-doc-pane .paper-pdfjs-float-wrap--right {
+  right: 58px;
 }
 
 .cowriter-doc-pane-placeholder {
