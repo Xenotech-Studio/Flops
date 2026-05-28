@@ -1185,19 +1185,66 @@ export default function CowriterDocPane({
   useEffect(() => {
     const el = paneRef.current;
     if (!el) return undefined;
-    // 粘滞：同向累计到阈值才切换；方向反转 / 500ms 无事件 → 清零
-    const THRESHOLD = 200;
-    const IDLE_MS = 500;
+    // 粘滞：仅在文档真实滚动（scroll 事件）后才把 wheel 的 deltaY 计入累加器；
+    // 同向累计到阈值才切换；方向反转 / IDLE 无事件 → 清零。
+    // 双阈值：向下收起更敏感，向上展开更迟钝；额外：滚到顶时向上 wheel 立即展开。
+    const COLLAPSE_THRESHOLD = 120;
+    const EXPAND_THRESHOLD = 700;
+    const IDLE_MS = 800;
+    const PENDING_MS = 150;
     let acc = 0;
     let lastDir = 0;
     let idleTimer = null;
+    let pending = 0;
+    let pendingTimer = null;
     const reset = () => {
       acc = 0;
       lastDir = 0;
     };
+    const findScrollAncestor = (start) => {
+      let n = start;
+      while (n && n !== el && n.nodeType === 1) {
+        if (n.scrollHeight > n.clientHeight) {
+          const cs = window.getComputedStyle(n);
+          if (cs.overflowY === 'auto' || cs.overflowY === 'scroll') return n;
+        }
+        n = n.parentElement;
+      }
+      return null;
+    };
     const onWheel = (e) => {
       const d = e.deltaY;
       if (Math.abs(d) < 1) return;
+      // 向上 wheel 且文档已到顶：立刻展开（不走累计、也不依赖 scroll 事件）
+      if (d < 0) {
+        const sc = findScrollAncestor(e.target);
+        if (sc && sc.scrollTop <= 0) {
+          setTabsCollapsed(false);
+          acc = 0;
+          lastDir = 0;
+          pending = 0;
+          if (pendingTimer) {
+            clearTimeout(pendingTimer);
+            pendingTimer = null;
+          }
+          return;
+        }
+      }
+      pending += d;
+      if (pendingTimer) clearTimeout(pendingTimer);
+      pendingTimer = setTimeout(() => {
+        pending = 0;
+        pendingTimer = null;
+      }, PENDING_MS);
+    };
+    const onScrollCapture = () => {
+      const d = pending;
+      if (d === 0) return;
+      pending = 0;
+      if (pendingTimer) {
+        clearTimeout(pendingTimer);
+        pendingTimer = null;
+      }
       const dir = d > 0 ? 1 : -1;
       if (dir !== lastDir) {
         acc = 0;
@@ -1206,18 +1253,22 @@ export default function CowriterDocPane({
       acc += d;
       if (idleTimer) clearTimeout(idleTimer);
       idleTimer = setTimeout(reset, IDLE_MS);
-      if (acc >= THRESHOLD) {
+      if (acc >= COLLAPSE_THRESHOLD) {
         setTabsCollapsed(true);
         acc = 0;
-      } else if (acc <= -THRESHOLD) {
+      } else if (acc <= -EXPAND_THRESHOLD) {
         setTabsCollapsed(false);
         acc = 0;
       }
     };
     el.addEventListener('wheel', onWheel, { passive: true });
+    // scroll 不冒泡，用 capture 捕获子树任意元素的 scroll
+    el.addEventListener('scroll', onScrollCapture, true);
     return () => {
       el.removeEventListener('wheel', onWheel);
+      el.removeEventListener('scroll', onScrollCapture, true);
       if (idleTimer) clearTimeout(idleTimer);
+      if (pendingTimer) clearTimeout(pendingTimer);
     };
   }, []);
 

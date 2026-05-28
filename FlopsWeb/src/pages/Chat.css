@@ -662,7 +662,7 @@ html[data-theme="dark"] .cowriter-doc-pane {
 /* pill 强制 150px：内容窄于 150 时由 ::before/::after flex:1 撑开两端实现居中；
    超过 150 时 ::before/::after 被压成 0，正常横向滚动；滚动条隐藏，wheel 由 JS 横向化 */
 .cowriter-doc-pane--scroll-collapsed .paper-view-mode-pill {
-  padding: 2px;
+  padding: 2px 1px;
   width: 150px;
   min-width: 150px;
   max-width: 150px;
@@ -716,7 +716,7 @@ html[data-theme="dark"] .cowriter-doc-pane {
   width: 56px;
   min-width: 56px;
   max-width: 56px;
-  padding: 0 8px;
+  padding: 0 4px;
 }
 
 /* 非 active：折叠为 20px 三横线 icon */
