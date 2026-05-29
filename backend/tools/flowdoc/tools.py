@@ -233,6 +233,7 @@ TOOL_DOC_CREATE_FROM_MD = {
             "在 FlowDoc 中**新建一篇文档**（document），可选在创建时一次性写入 **initial_content_from_md**（Markdown）。"
             "正文在服务端经与 doc_write_as_md 相同的导入链路写入，无需再调 start/stop 或把 Markdown 当作聊天流输出。"
             "若只需空文档，传空的 initial_content_from_md 或省略该参数，之后用 doc_read / doc_edit_as_md 等继续。"
+            "**写入正文必须遵守 `/tools/flowdoc` 包描述的「FlowDoc Markdown 协议约定（必读）」**——尤其段落之间用 `\\n\\n` 分隔（单 `\\n` 是 soft break 会被渲染成空格）。"
         ),
         "parameters": {
             "type": "object",
@@ -247,7 +248,7 @@ TOOL_DOC_CREATE_FROM_MD = {
                 },
                 "initial_content_from_md": {
                     "type": "string",
-                    "description": "可选。创建后立即写入的完整 Markdown 正文；省略或空字符串则创建空文档。",
+                    "description": "可选。创建后立即写入的完整 Markdown 正文；省略或空字符串则创建空文档。**段落用 `\\n\\n` 分隔**——单 `\\n` 是 soft line break，渲染时会被并成一段用空格拼接（用户说「N 行」时几乎都是要 N 段、不是同段多软换行）。其余写入约定见 `/tools/flowdoc` 包描述「FlowDoc Markdown 协议约定（必读）」。",
                     "default": "",
                 },
             },
@@ -377,6 +378,7 @@ TOOL_DOC_WRITE_AS_MD = {
             "**仅**在下列情况之一才可用本工具：（1）**新建**文档后首次写入、或目标文档**实质为空**需一次性灌入；（2）用户**明确要求**整篇重写/清空重写；（3）正文已**损坏**、无法可靠用替换修复（先简要说明为何不能 edit/patch）。"
             "新建带初稿的文档请优先用 **doc_create_from_md**（一次完成创建 + initial_content_from_md）。"
             "若只是润色、增删段落、改几处措辞，**一律 edit/patch**。若需参考当前正文再决定怎么写，**先 doc_read**（历史 read 可能过时）。"
+            "**写入正文必须遵守 `/tools/flowdoc` 包描述的「FlowDoc Markdown 协议约定（必读）」**——尤其段落之间用 `\\n\\n` 分隔（单 `\\n` 是 soft break 会被渲染成空格）。"
         ),
         "parameters": {
             "type": "object",
@@ -387,7 +389,7 @@ TOOL_DOC_WRITE_AS_MD = {
                 },
                 "markdown": {
                     "type": "string",
-                    "description": "将**完全替换**文档现有内容的 Markdown；调用前须确认符合工具描述中的例外情形，否则应改用 doc_edit_as_md。",
+                    "description": "将**完全替换**文档现有内容的 Markdown；调用前须确认符合工具描述中的例外情形，否则应改用 doc_edit_as_md。**段落用 `\\n\\n` 分隔**——单 `\\n` 是 soft line break，渲染时会被并成一段用空格拼接（用户说「N 行」时几乎都是要 N 段、不是同段多软换行）。",
                 },
             },
             "required": ["doc_id", "markdown"],

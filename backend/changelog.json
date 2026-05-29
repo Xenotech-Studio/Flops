@@ -5,7 +5,7 @@
     "changes": [
       "doc_read 等豁免 tool soft-trim：长文档不再被截头尾，agent 拼 old_string 不再脑补中段",
       "regenerate 长对话防误回退：FE 窗口局部 user 序号在 send 边界补全成全局",
-      "FlowDoc 编辑约定上 system prompt 必读：新增空段保留 / 锚点 prefix-before-suffix + BOF/EOF 哨兵 / new_string JSON-leak / inline code span verbatim 四条；工具 description 顺势瘦身（doc_edit/patch_as_md 描述 -70%）",
+      "FlowDoc 编辑必读节扩到 6 条 agent 易踩坑（空段保留 / 锚点排序 / new_string JSON-leak / code span verbatim / 用户「N 行」意图翻译 / JSON 参数里换行字符的写法）+ 强化措辞防 LLM off-by-one（必须数 `\\n` / 反 rationalize），工具 description 减负 -70%",
       "FlowDoc 内嵌图片：聊天图片经 doc_attach_file_from_url(as_image=true) 转存为真 image 节点，URL 经 isMeta 暴露给 agent",
       "视频附件后台异步转 H.264 旁路镜像，URL 维度共享；doc_attach 从聊天复制视频时继承镜像",
       "项目内文件夹排序新增 sort_key 与 reorder 接口（供前端拖拽重排）",
