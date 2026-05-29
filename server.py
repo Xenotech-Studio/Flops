@@ -54,6 +54,12 @@ from flow_upload import (
     multipart_upload_from_chunk_queue,
 )
 from flow_upload.http import register_upload_routes
+from video_preview import (
+    enqueue_preview_job as _enqueue_video_preview_job,
+    read_preview_state as _read_video_preview_state,
+    recover_pending_on_boot as _video_preview_recover_pending_on_boot,
+)
+from video_preview.worker import set_redis_client as _video_preview_set_redis_client
 try:
     # config.py 被 gitignore，真实管理员列表应只放这里
     from config import ADMIN_USER_IDS as _ADMIN_USER_IDS  # type: ignore
@@ -2961,12 +2967,28 @@ async def execute_tool(
                     doc_id = (args.get("doc_id") or "") or ""
                     source_url = (args.get("source_url") or "") or ""
                     fn = args.get("filename") if isinstance(args.get("filename"), str) else None
+                    as_image = bool(args.get("as_image"))
+                    alt = args.get("alt") if isinstance(args.get("alt"), str) else None
+                    width_raw = args.get("width")
+                    if isinstance(width_raw, bool):  # 防 True/False 被当 int
+                        width_val = None
+                    elif isinstance(width_raw, int):
+                        width_val = width_raw
+                    elif isinstance(width_raw, str) and width_raw.strip().isdigit():
+                        width_val = int(width_raw.strip())
+                    else:
+                        width_val = None
+                    caption = args.get("caption") if isinstance(args.get("caption"), str) else None
                     result = await handler(
                         doc_id=doc_id,
                         source_url=source_url,
                         base_url=base_url,
                         auth_header=auth_header,
                         filename=fn,
+                        as_image=as_image,
+                        alt=alt,
+                        width=width_val,
+                        caption=caption,
                     )
             elif function_name == "doc_paper_get_sections":
                 base_url, auth_header = _get_flowdoc_config(
@@ -3419,6 +3441,13 @@ def startup_event():
     app_state.redis_client_user = redis_client_user
     # 设置导航工具模块使用的 Redis 客户端
     set_redis_client(redis_client_user)
+    # 视频预览镜像 worker 用同一个 db=7 客户端，patch conv root meta.attachments[*].preview
+    _video_preview_set_redis_client(redis_client_user)
+    # 上一次进程崩溃可能让 attachment.preview.state 卡在 pending，启动时重新 enqueue
+    try:
+        _video_preview_recover_pending_on_boot(redis_client_user)
+    except Exception:
+        logger.exception("video_preview recover_pending_on_boot failed")
     # chat_v2 run 的 Redis 持久化（buffer / meta / active_runs 集合）：
     # 让 SSE 事件历史跨进程存活，使 reload 后前端 subscribe_only 能拿到完整内容。
     _chatv2_store = ChatV2RunStore(redis_client_user)
@@ -5048,8 +5077,43 @@ def _append_conversation_attachment(
         row["mime_type"] = mime_type.strip()
     if isinstance(size_bytes, int) and size_bytes >= 0:
         row["size_bytes"] = size_bytes
+    # 视频附件：先标 preview=pending，由调用方在持有 conv_key 时调
+    # video_preview.enqueue_preview_job 投递后台 ffmpeg 任务。这里只占位不发任务，
+    # 避免在 helper 内组装 conv_key（user_id 不一定在 conversation dict 里）。
+    _mt = (row.get("mime_type") or "").lower()
+    if _mt.startswith("video/"):
+        row["preview"] = {
+            "state": "pending",
+            "updated_at": row["created_at"],
+        }
     items.append(row)
     conversation["attachments"] = items
+
+
+def _maybe_enqueue_video_preview(
+    *,
+    user_id: str,
+    conversation_id: str,
+    url: str,
+    filename: str = "",
+    mime_type: Optional[str] = None,
+) -> None:
+    """video/* 附件刚 append 到 conversation dict 后调一次，投递后台 ffmpeg 转 H.264 镜像任务。
+
+    非 video mime 静默跳过；同 (conv_key, url) 在飞行不重复 enqueue（worker 内部 dedup）。
+    实际镜像 URL / state 会在任务结束后通过 store_patch 写回 conv root meta 的 attachments[*].preview。
+    """
+    mt = (mime_type or "").strip().lower()
+    if not mt.startswith("video/"):
+        return
+    u = (url or "").strip()
+    if not u or not user_id or not conversation_id:
+        return
+    conv_key = f"conversation:{user_id}:{conversation_id}"
+    try:
+        _enqueue_video_preview_job(conv_key, u, filename=filename, mime_type=mt)
+    except Exception:
+        logger.exception("enqueue video preview job failed: %s %s", conv_key, u)
 
 
 # ────────────────────────── flops_refs：统一的"资源引用" sidecar ──────────────────────────
@@ -13736,6 +13800,26 @@ async def get_conversation_messages_before(
     }
 
 
+@app.get("/api/conversations/{conversation_id}/attachment-preview")
+async def get_conversation_attachment_preview(
+    conversation_id: str,
+    url: str = Query(..., min_length=1, description="附件 URL（与 conv root meta attachments[*].url 完全相同）"),
+    user_id: str = Depends(get_current_user_id),
+):
+    """轻量轮询端点：返回 conv root meta `attachments` 里 url 匹配的那条的 `preview` 字段。
+
+    前端在 pending 状态下轮询此端点而非拉整个 conv，避免每次重读全部消息。
+    - 找到附件且有 preview： {"preview": {...}}
+    - 找到附件但没 preview（如非视频）： {"preview": {}}
+    - 附件不存在： 404
+    """
+    conv_key = f"conversation:{user_id}:{conversation_id}"
+    preview = await asyncio.to_thread(_read_video_preview_state, redis_client_user, conv_key, url)
+    if preview is None:
+        raise HTTPException(status_code=404, detail="Attachment not found in conversation")
+    return {"preview": preview}
+
+
 @app.post("/api/conversations/{conversation_id}/upgrade_to_encrypted")
 async def upgrade_conversation_to_encrypted(
     conversation_id: str,
@@ -14577,13 +14661,23 @@ async def chat_stream(
             if flops_attachment_meta:
                 _umeta["flops_attachments"] = flops_attachment_meta
                 for _att in flops_attachment_meta:
+                    _att_url = str(_att.get("url") or "")
+                    _att_mime = _att.get("mime_type") if isinstance(_att.get("mime_type"), str) else None
+                    _att_name = str(_att.get("filename") or "")
                     _append_conversation_attachment(
                         conversation,
-                        url=str(_att.get("url") or ""),
-                        filename=str(_att.get("filename") or ""),
-                        mime_type=_att.get("mime_type") if isinstance(_att.get("mime_type"), str) else None,
+                        url=_att_url,
+                        filename=_att_name,
+                        mime_type=_att_mime,
                         source="user",
                         created_at=current_timestamp,
+                    )
+                    _maybe_enqueue_video_preview(
+                        user_id=user_id,
+                        conversation_id=conversation_id,
+                        url=_att_url,
+                        filename=_att_name,
+                        mime_type=_att_mime,
                     )
             if flops_refs_meta:
                 _umeta["flops_refs"] = flops_refs_meta
@@ -16159,13 +16253,22 @@ async def chat_stream(
                                 _att_url = str(result.get("url") or "").strip()
                                 if _att_url:
                                     _sz = result.get("size_bytes")
+                                    _att_mime = result.get("mime_type") if isinstance(result.get("mime_type"), str) else None
+                                    _att_name = str(result.get("filename") or "attachment")
                                     _append_conversation_attachment(
                                         conversation,
                                         url=_att_url,
-                                        filename=str(result.get("filename") or "attachment"),
-                                        mime_type=result.get("mime_type") if isinstance(result.get("mime_type"), str) else None,
+                                        filename=_att_name,
+                                        mime_type=_att_mime,
                                         size_bytes=int(_sz) if isinstance(_sz, int) else None,
                                         source="agent",
+                                    )
+                                    _maybe_enqueue_video_preview(
+                                        user_id=user_id,
+                                        conversation_id=conversation_id,
+                                        url=_att_url,
+                                        filename=_att_name,
+                                        mime_type=_att_mime,
                                     )
                             # local_read_file 命中图片:同时把 URL 登记到会话附件、累积到 vision 注入清单。
                             # 实际 image_url 注入延迟到本轮 tool 循环结束(见下方),避免破坏 tool message 连续性。
@@ -16174,13 +16277,23 @@ async def chat_stream(
                                 if _vision_att is not None:
                                     pending_agent_vision_attachments.append(_vision_att)
                                     _sz = _vision_att.get("displayed_bytes")
+                                    _va_mime = _vision_att.get("mime_type") if isinstance(_vision_att.get("mime_type"), str) else None
+                                    _va_name = str(_vision_att.get("filename") or "image")
                                     _append_conversation_attachment(
                                         conversation,
                                         url=_vision_att["url"],
-                                        filename=str(_vision_att.get("filename") or "image"),
-                                        mime_type=_vision_att.get("mime_type") if isinstance(_vision_att.get("mime_type"), str) else None,
+                                        filename=_va_name,
+                                        mime_type=_va_mime,
                                         size_bytes=int(_sz) if isinstance(_sz, int) else None,
                                         source="agent",
+                                    )
+                                    # 当前 local_read_file 视觉抽取只针对图片；保留 enqueue 让未来扩展（如视频抽帧）能直接受益
+                                    _maybe_enqueue_video_preview(
+                                        user_id=user_id,
+                                        conversation_id=conversation_id,
+                                        url=str(_vision_att.get("url") or ""),
+                                        filename=_va_name,
+                                        mime_type=_va_mime,
                                     )
                             _cowriter_layout_evt = apply_cowriter_layout_after_flowdoc_tool(
                                 conversation,
