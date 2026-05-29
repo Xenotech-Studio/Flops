@@ -544,6 +544,13 @@ TOOL_DOC_ATTACH_FILE_FROM_URL = {
                     "type": "string",
                     "description": "仅 as_image=true 时使用。**可选**——只在用户明确要求加图注时再传，平时不要自作主张写。图片下方显示的图注文本；会通过 title 槽 `flowdoc-image:caption=...`（URL-encoded）承载。",
                 },
+                "crop": {
+                    "type": "array",
+                    "description": "仅 as_image=true 时使用。**可选**——非破坏裁剪矩形，4 个 [0,1] 浮点 `[x, y, width, height]`（分数 of 自然尺寸，**不影响 COS 上的源像素**，只改 image 节点的渲染裁剪）。**绝大多数情况不要传**——只在用户明确要求“裁剪显示某区域”时给。等价于全图（0,0,1,1）会被丢弃；任一分量越界 / 不合法也会被丢弃。",
+                    "items": {"type": "number"},
+                    "minItems": 4,
+                    "maxItems": 4,
+                },
             },
             "required": ["doc_id", "source_url"],
         },
@@ -1709,17 +1716,43 @@ def _md_link(label: str, url: str, title: str) -> str:
     return f"[{safe_label}]({url} \"{title}\")"
 
 
-def _flowdoc_image_title(width: Optional[int], caption: Optional[str]) -> str:
+def _flowdoc_image_title(
+    width: Optional[int],
+    caption: Optional[str],
+    crop: Optional[Tuple[float, float, float, float]] = None,
+) -> str:
     """构造 image 节点的 markdown title 槽（与 FlowDoc markdown.js imageToMarkdown 对齐）。
 
-    形态：`flowdoc-image:w=300|caption=<url-encoded>`；只 emit 有值的 KV；都没有则返回空串。
+    形态：`flowdoc-image:w=300|caption=<url-encoded>|crop=x,y,w,h`；只 emit 有值的 KV；都没有则返回空串。
+    crop：传 (x, y, w, h) 4 元组，4 个 [0,1] 浮点，分数 of 自然尺寸；任一分量越界或矩形等价于全图则丢弃。
     """
+    def _fmt_frac(v: float) -> str:
+        s = f"{v:.3f}".rstrip("0").rstrip(".")
+        return s if s else "0"
+
     kvs: List[str] = []
     if isinstance(width, int) and width > 0:
         kvs.append(f"w={width}")
     cap = (caption or "").strip("﻿").strip()
     if cap:
         kvs.append("caption=" + quote(cap, safe=""))
+    if crop is not None:
+        try:
+            cx, cy, cw, ch = (float(crop[0]), float(crop[1]), float(crop[2]), float(crop[3]))
+            valid = (
+                cw > 0 and ch > 0 and cx >= 0 and cy >= 0
+                and cx + cw <= 1.0001 and cy + ch <= 1.0001
+            )
+            is_full = (
+                valid and abs(cx) < 0.001 and abs(cy) < 0.001
+                and abs(cw - 1) < 0.001 and abs(ch - 1) < 0.001
+            )
+            if valid and not is_full:
+                kvs.append(
+                    f"crop={_fmt_frac(cx)},{_fmt_frac(cy)},{_fmt_frac(cw)},{_fmt_frac(ch)}"
+                )
+        except (TypeError, ValueError, IndexError):
+            pass
     if not kvs:
         return ""
     return "flowdoc-image:" + "|".join(kvs)
@@ -1827,6 +1860,7 @@ async def doc_attach_file_from_url_handler(
     alt: Optional[str] = None,
     width: Optional[int] = None,
     caption: Optional[str] = None,
+    crop: Optional[List[float]] = None,
 ) -> dict:
     """
     把一个 *.myqcloud.com 上的对象复制到 DOC_ATTACHMENTS/<doc_id>/ 下。
@@ -1836,7 +1870,8 @@ async def doc_attach_file_from_url_handler(
       两种 `flopsfile:` 形态，渲染为文件胶囊（icon + 文件名 + 点开预览）。
     - **as_image=True**：作为内嵌图片，返回单个 `markdown` 字段（`![alt](url ...)`），
       渲染为真正的 `<img>`。要求源 MIME 为 `image/*`；不是时硬拒绝。可选传
-      `alt` / `width`（像素）/ `caption` 以走 `flowdoc-image:` title 槽。
+      `alt` / `width`（像素）/ `caption` / `crop`（4 个 [0,1] 浮点 [x,y,w,h]，
+      非破坏裁剪 of 自然尺寸）以走 `flowdoc-image:` title 槽。
     要求调用者对该 doc 有访问权（通过 FlowDoc API 校验）。
     """
     copied = await _copy_url_to_doc_attachments(
@@ -1870,7 +1905,15 @@ async def doc_attach_file_from_url_handler(
             stem = base_name.rsplit(".", 1)[0] if "." in base_name else base_name
             alt_text = stem
         w = width if isinstance(width, int) and width > 0 else None
-        title = _flowdoc_image_title(w, caption)
+        crop_tuple = None
+        if crop is not None:
+            try:
+                vs = [float(v) for v in crop]
+                if len(vs) == 4:
+                    crop_tuple = (vs[0], vs[1], vs[2], vs[3])
+            except (TypeError, ValueError):
+                crop_tuple = None
+        title = _flowdoc_image_title(w, caption, crop_tuple)
         return {
             "success": True,
             "url": new_url,
