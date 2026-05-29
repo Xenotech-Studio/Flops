@@ -4,12 +4,19 @@
 临时测试脚本：打印「用户问了某问题」时 AI 看到的完整请求：system、用户消息、以及发给 LLM 的工具列表。
 
 用法（在项目根目录 Flops 下）：
-  python print_system_prompt.py
-  python print_system_prompt.py --user steven
-  python print_system_prompt.py --user steven --agent default
-  python print_system_prompt.py --user steven --conversation <conversation_id>
-  python print_system_prompt.py --user steven --conversation latest
-  python print_system_prompt.py --user steven --list-agents
+  python scripts/print_system_prompt.py
+  python scripts/print_system_prompt.py --user steven
+  python scripts/print_system_prompt.py --user steven --agent default
+  python scripts/print_system_prompt.py --user steven --conversation <conversation_id>
+  python scripts/print_system_prompt.py --user steven --conversation latest
+  python scripts/print_system_prompt.py --user steven --list-agents
+
+输出行为：
+- **默认**自动写入 `logs/system_prompt_tests/<scenario>.md`，文件名按 (user, agent, conv) 三维度生成：
+  `mock__no-conv.md` / `steven__conv-90a9a404.md` / `steven__agent-default__conv-latest.md` 等。
+  不需要手动 `> /tmp/xxx.txt`，跑完末尾会在 stderr 打印实际写入路径。
+- `--stdout` 跳过文件写入、照旧打到 stdout（用于管道）。
+- `--list-agents` 也不写文件（短列表查询，留在 stdout 直观）。
 
 说明：
 - **默认用户为 steven**：不传 --user 时，若环境变量 FLOPS_PRINT_SYSTEM_USER 也未设置，则 user_id=steven 并连接 Redis。
@@ -38,8 +45,12 @@ import os
 import sys
 from typing import Any, Dict, List, Optional
 
-# 保证从 backend/ 可导入（脚本本身在 backend/scripts/ 下，需向上一级）
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+# 脚本现在位于 Flops/scripts/print_system_prompt.py。
+# 需要把 Flops/（server.py 等顶层模块）和 Flops/backend/（agentf_system / conversation_system 等）
+# 都加到 sys.path，跟生产环境 uvicorn 起在 Flops/ 时的 import 形态对齐。
+_FLOPS_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(_FLOPS_ROOT, "backend"))
+sys.path.insert(0, _FLOPS_ROOT)
 
 # 无 --conversation 时模拟已打开的工具包（改这里即可换一组包做测试）
 MOCK_OPENED_PACKAGES = [
@@ -284,6 +295,24 @@ def _resolve_soul(
     return chosen, text, ids, "自动（ensure 后字母序第一个 agent，与主对话未绑定会话一致）"
 
 
+def _resolve_default_output_path(
+    *, user_id: str, agent: Optional[str], conversation: Optional[str]
+) -> str:
+    """生成 logs/system_prompt_tests/<scenario>.md 路径——按 (user, agent, conv) 三个维度描述场景。
+    `--user ""` → mock；不传 --conversation → no-conv；conversation=latest → conv-latest；
+    conversation=UUID → conv-<前 8 位>。`--agent` 显式给定时附加 agent-<id>。"""
+    # __file__ = .../Flops/scripts/print_system_prompt.py → 上溯到 Flops/
+    out_dir = os.path.join(_FLOPS_ROOT, "logs", "system_prompt_tests")
+    parts = [user_id if user_id else "mock"]
+    if agent:
+        parts.append(f"agent-{agent}")
+    if conversation:
+        parts.append("conv-latest" if conversation == "latest" else f"conv-{conversation[:8]}")
+    else:
+        parts.append("no-conv")
+    return os.path.join(out_dir, "__".join(parts) + ".md")
+
+
 def main():
     parser = argparse.ArgumentParser(description="打印 Flops 发给 LLM 的 system / 用户消息 / tools 示例")
     parser.add_argument(
@@ -312,6 +341,11 @@ def main():
         action="store_true",
         help="仅列出该用户下存在 SOUL 键的 agent_id，然后退出",
     )
+    parser.add_argument(
+        "--stdout",
+        action="store_true",
+        help="不写入 logs/system_prompt_tests/，照旧打到 stdout（默认按场景自动写到 .md 文件）",
+    )
     args = parser.parse_args()
 
     if args.user is None:
@@ -319,6 +353,34 @@ def main():
     else:
         user_id = (args.user or "").strip()
     r = _connect_user_redis() if user_id else None
+
+    # 默认把所有 print() 输出重定向到 logs/system_prompt_tests/<场景>.md；--stdout 跳过、
+    # --list-agents 也跳过（那是个简短列表查询，留在 stdout 直观）。
+    _out_path: Optional[str] = None
+    _out_file = None
+    _real_stdout = sys.stdout
+    if not args.stdout and not args.list_agents:
+        _out_path = _resolve_default_output_path(
+            user_id=user_id,
+            agent=args.agent,
+            conversation=(args.conversation or "").strip() or None,
+        )
+        os.makedirs(os.path.dirname(_out_path), exist_ok=True)
+        _out_file = open(_out_path, "w", encoding="utf-8")
+        sys.stdout = _out_file
+        import atexit as _atexit
+        def _finalize_output():
+            try:
+                sys.stdout.flush()
+            except Exception:
+                pass
+            sys.stdout = _real_stdout
+            try:
+                _out_file.close()
+            except Exception:
+                pass
+            print(f"✔ 已写入 {_out_path}", file=_real_stdout)
+        _atexit.register(_finalize_output)
 
     if args.list_agents:
         if not user_id:
@@ -496,55 +558,22 @@ def main():
         user_id=user_id if (r and user_id) else None,
     )
 
-    sep = "=" * 60
-    print("# Flops 发给 LLM 的完整请求示例（system + 非 system 消息列 + tools）")
-    _src = "Redis 真值（执行端/会话字段与 server 同源函数）" if r and user_id else 'mock 执行端（--user ""）'
-    print(f"# 数据源: {_src}")
-    if conversation_id:
-        _conv_note = "（--conversation latest → 按 updated_at 选中的最近会话）" if used_conversation_latest else "（来自 load_merged_conversation）"
-        print(f"# conversation_id: {conversation_id!r}{_conv_note}")
-        _raw_msgs = conv_data.get("messages") if isinstance(conv_data.get("messages"), list) else []
-        print(
-            f"# Redis 会话字段摘录: session_default_device_id(raw)={conv_data.get('session_default_device_id')!r} "
-            f"active_executor_id(raw)={conv_data.get('active_executor_id')!r} "
-            f"opened_tool_packages(raw)={conv_data.get('opened_tool_packages')!r}"
-        )
-        print(f"# 历史消息条数（投影前，Redis 合并后）: {len(_raw_msgs)}")
-    print(f"# 已打开工具包（脚本选用的列表）: {opened_packages}")
-    if skill_overlay:
-        print(f"# 技能 overlay 工具包（skill_tool_package_overlay）: {skill_overlay}")
-    print(f"# 在线执行端数: {len(online_executors_full) if (r and user_id) else len(runtime_dict.get('online_executors') or [])}")
-    if r and user_id and online_executors_full:
-        for ex in online_executors_full:
-            did = ex.get("device_id")
-            dname = ex.get("device_name")
-            caps = ex.get("capabilities") if isinstance(ex.get("capabilities"), list) else []
-            print(f"#   - {did!r} ({dname!r}) capabilities={caps!r}")
-    print(f"# session_default_device_id（简报用，含 active_executor_id 回退）: {session_default or '（空）'}")
-    print(f"# 示例用户问题（追加在投影历史后，模拟下一轮 user）: {example_user_question}")
-    _uid_disp = repr(user_id) if user_id else "（未设置，未连 Redis）"
-    print(f"# user_id: {_uid_disp}")
-    if _agent_profile is not None:
-        _dn_disp = repr(_agent_profile.get("display_name") or "")
-        _cn_disp = repr(_agent_profile.get("call_name") or "")
-    else:
-        _dn_disp = _cn_disp = "（未连 Redis 或未读）"
-    print(f"# agent: {agent_label!r} ｜ SOUL 解析: {resolve_note}")
-    print(f"# agent profile: display_name={_dn_disp} call_name={_cn_disp}")
-    if all_agent_ids:
-        print(f"# 该用户全部 agent_id（SOUL 键）: {', '.join(all_agent_ids)}")
-    print(f"# SOUL 段非空: {bool((soul_raw or '').strip())}（平台 core 固定为「上文 SOUL」衔接，无无-SOUL 分支）")
-    print(sep)
-    print("\n【system】\n")
+    # 输出按 markdown 语法成型：标题用 `# /## `，结构边界用 `---`，JSON 段全包在 ```json 围栏里
+    # （否则 markdown preview 会把整块 JSON 揉成一长段，而且 `========` 会被当成 heading 标记）
+    print("# system\n")
     print(system_content)
-    print(sep)
-    print("\n【发给 LLM 的非 system 消息（context 投影后；末条为脚本追加的示例 user）】\n")
+    print("\n---\n")
+    print("# 非 system 消息（context 投影后；末条为脚本追加的示例 user）\n")
+    print("```json")
     print(json.dumps(llm_messages, ensure_ascii=False, indent=2))
-    print(sep)
-    print("\n【发给 LLM 的工具列表】\n")
+    print("```")
+    print("\n---\n")
+    print("# 工具列表（发给 LLM 的 tools 数组）\n")
+    print("```json")
     print(json.dumps(available_tools, ensure_ascii=False, indent=2))
-    print(sep)
-    print("\n# 以上即本轮请求：messages = [system] + llm_messages；tools 见「发给 LLM 的工具列表」。")
+    print("```")
+    print("\n---\n")
+    print("> 以上即本轮请求：`messages = [system] + 非system消息`；`tools` 见上一节。")
 
 
 if __name__ == "__main__":
