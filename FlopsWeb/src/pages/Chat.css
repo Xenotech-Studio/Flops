@@ -626,6 +626,18 @@ html[data-theme="dark"] .cowriter-doc-pane {
   min-height: 1px;
 }
 
+/*
+ * 两个 tab（文档切换灰胶囊、paper 顶栏胶囊）周围投下与文档背景同色的"光晕"，
+ * 让 tab 边缘不与同色文档内容粘连。drop-shadow 跟随圆角形状渲染，半径较小，
+ * 即使两 tab 上下贴在一起也只在彼此边缘有柔和过渡，主体清晰可见。
+ */
+.cowriter-doc-tabs-scroll,
+.cowriter-doc-paper-header-center .paper-view-mode-pill {
+  filter:
+    drop-shadow(0 0 6px var(--color-bg))
+    drop-shadow(0 0 14px var(--color-bg));
+}
+
 /* 多文档：胶囊从 floating-bar 中线居中改为落到 tab 行下方一点，避开文档切换 */
 .cowriter-doc-paper-header-center.cowriter-doc-paper-header-center--with-tabs {
   top: 100%;
