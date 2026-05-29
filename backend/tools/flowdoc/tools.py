@@ -408,7 +408,9 @@ TOOL_DOC_EDIT_AS_MD = {
             "  锚点关键约束：**prefix 必须严格出现在 suffix 之前**，二者不得重叠。把 suffix 字面塞到 prefix 末尾 = 自我撞死（suffix 没法再在 prefix-end 之后出现）；这种写法会被识别并退化为按 prefix 整段替换 + 在结果里返回 warnings，但属于失误姿势，下次请避免。\n"
             "  **open-ended 哨兵**（无需出现在文档中）：`prefix: \"<<BOF>>\"` = 从文档开头开始；`suffix: \"<<EOF>>\"` = 一直替换到文档末尾。两者只能取一边——同时用就是整篇覆盖，应改用 doc_write_as_md。需要从某行起改写到 EOF 时**首选** `suffix: \"<<EOF>>\"`，别把 suffix 塞进 prefix 尾巴。\n"
             "服务端对 old_string / prefix / suffix 都做**有界**归一化：弯/直引号、尾部换行、NBSP 与空格、零宽字符剥离、常见全角/半角标点（如 ！与 !）、JSON-leak 多余反斜杠转义（如 `\\\"` → `\"`）。\n"
+            "**JSON-leak 在 new_string 一侧也要自己注意——这层归一化只作用于匹配端**：doc_read 输出是 JSON 字符串，原文一个 `\\` 在 JSON view 里显示成 `\\\\`，复制写回前必须**在脑子里 JSON-decode 一遍**，别把 protocol-layer 的 `\\` 当字面值带进 new_string，否则每轮编辑都翻倍累积。**inline code span（反引号包）内容是 verbatim，markdown 元字符（`*` `_` `[` `]` `(` `)` 等）永远不需要 `\\` 转义**——`` `name_*` `` 永远是 `` `name_*` ``，不要写成 `` `name_\\*` ``；发现某段 code span 反斜杠越积越长，就是上一轮没 JSON-decode。\n"
             "默认 replace_all=false：精确模式要求 old_string 唯一；锚点模式要求 (prefix→最近 suffix) 配对**只产生 1 段不同区间**，多匹配则拒绝并回报候选位置，让你重选更具区分度的锚。\n"
+            "**插入空行（空段落）**：FlowDoc import 走严格 `split(/\\n\\n/)` 分段，每两段间恒为 `\\n\\n`。要在 A、B 之间塞 1 个**可见空行** = 多 1 个空 segment，new_string 写 `A\\n\\n\\n\\nB`（**两组 `\\n\\n` 夹一个空段**）；写 `A\\n\\n\\nB`（只 3 个 `\\n`）不够——多出的 `\\n` 会被吸进 B 段首部然后被渲染吃掉，看起来没变化。每多 1 空段再加 1 个 `\\n\\n`。CommonMark 直觉是「多少空行都塌成一格」，FlowDoc 不一样，每个空段都计数。\n"
             "new_string 可为空表示删除。成功时返回 change_digest（替换点前后 Markdown 文摘与被删/被插预览）、edit_mode、matched_old_string、affected_blocks（含 top_level_index 供客户端 blockId 漂移时滚动定位）；若服务端触发了 robustness 兜底（例如把误写的重叠 anchor 退化处理），会附带 warnings 字段提示正确姿势，请读到后调整下一次调用。"
             "若要在 new_string 里插入**文件附件**或**内嵌图片**，先用 doc_attach_file_from_url 把源 URL 转存到该文档：默认 as_image=false 拿 markdown_card/markdown_inline（文件胶囊）；要插入真正行内渲染的图片则 as_image=true 拿 markdown（`![alt](url)`）。直接复用对话域 URL 会让资源跟着对话一起消失。"
         ),
@@ -454,6 +456,8 @@ TOOL_DOC_PATCH_AS_MD = {
             "锚点模式同 doc_edit_as_md：**prefix 必须出现在 suffix 之前且无重叠**；需要从某处替换到 EOF 用 `suffix: \"<<EOF>>\"`，从开头替换到某处用 `prefix: \"<<BOF>>\"`（两者不可同时使用）。若误把 suffix 塞进 prefix 尾部会触发兜底退化并在返回里附 warnings。"
             "每项默认 replace_all=false：精确模式要求 old_string 在当步剩余正文中唯一；锚点模式要求配对区间在当步剩余正文中恰好 1 段。"
             "也可对单项设 replace_all=true。勿让后一步的匹配段仅落在此前某步 new 插入的文本中（会失败）。"
+            "**插入空行（空段落）** 同 doc_edit_as_md：每个 `\\n\\n` 是固定段分隔符，要在两段之间塞 1 个可见空行需用 `\\n\\n\\n\\n`（两组 `\\n\\n` 夹一个空段）；写 `\\n\\n\\n` 不够——多出的 `\\n` 会粘进下一段首被渲染吃掉。"
+            "**JSON-leak 在 new_string 一侧也要自己注意** 同 doc_edit_as_md：doc_read 输出是 JSON 串，原文 `\\` 在 JSON view 显示成 `\\\\`，复制写回前要先 JSON-decode，别带 protocol-layer 的 `\\` 进 new_string；尤其 inline code span 内 markdown 元字符（`*` `_` `[` 等）永远不用 `\\` 转义，否则反斜杠每轮翻倍。"
             "成功时返回 change_digests（与 edits 顺序对应的文摘，含每项替换点前后片段、预览与 edit_mode）；若任一项触发兜底，会带 warnings 字段（含项序号），请阅后修正姿势。"
         ),
         "parameters": {
