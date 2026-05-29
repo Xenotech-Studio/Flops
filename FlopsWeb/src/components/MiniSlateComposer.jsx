@@ -411,6 +411,12 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
     onChange,
     onSend,
     onKeyDown: onKeyDownProp,
+    /**
+     * 粘贴拦截器：拿到剪贴板纯文本前置过滤。返回真值（含 Promise）则视为已吃掉这条 paste，
+     * MiniSlateComposer 调 preventDefault 让 Slate 跳过；返回假值则放行 Slate 处理。
+     * 当前用法：FlowDoc URL → 转 ref-pill；不命中则正常贴文本。
+     */
+    onPasteText,
   },
   ref,
 ) {
@@ -497,6 +503,23 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
     reportChange();
   }, [reportChange]);
 
+  const handlePaste = useCallback(
+    (e) => {
+      if (typeof onPasteText !== 'function') return;
+      // 只看纯文本：剪贴板里若有图片/文件，交给 Chat 页 chat-main onPaste 处理附件流程；
+      // 同时也避免把图文混合的 HTML paste 误吞为 URL。
+      const cd = e.clipboardData;
+      if (!cd) return;
+      const files = cd.files;
+      if (files && files.length > 0) return;
+      const text = cd.getData?.('text/plain') || '';
+      if (!text) return;
+      const consumed = onPasteText(text, e);
+      if (consumed) e.preventDefault();
+    },
+    [onPasteText],
+  );
+
   const handleKeyDown = useCallback(
     (e) => {
       if (typeof onKeyDownProp === 'function') {
@@ -537,6 +560,7 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
             imeComposingRef.current = false;
           }}
           onKeyDown={handleKeyDown}
+          onPaste={handlePaste}
           spellCheck={false}
           autoCorrect="off"
           // 禁掉浏览器原生的拖拽 placeholder，避免 Slate 报警

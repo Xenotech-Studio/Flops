@@ -121,6 +121,49 @@ const COWRITER_EXTERNAL_TREE_DEFAULT_WIDTH_PX = 240;
 const COWRITER_EXTERNAL_TREE_OFFSET_MAX_DIFF_PX = 100;
 
 const API_BASE = '/api';
+
+/**
+ * FlowDoc Web 前端域名：与 CowriterDocPane 同款，决定「聊天框粘贴 → 文档 pill」的来源识别白名单。
+ * 自定义部署可通过 VITE_FLOWDOC_WEB_ORIGIN 指定；不配则默认主站。
+ */
+const FLOWDOC_WEB_ORIGIN =
+  typeof import.meta !== 'undefined' && import.meta.env?.VITE_FLOWDOC_WEB_ORIGIN
+    ? String(import.meta.env.VITE_FLOWDOC_WEB_ORIGIN).replace(/\/$/, '')
+    : 'https://doc.xenotech.studio';
+
+/**
+ * 解析 FlowDoc 访问链接为 docId。
+ * 支持 `<origin>/<id>`、`<origin>/r_<root>`、`<origin>/r_<root>/<id>` 三种 App.jsx 在用的 URL 形态；
+ * id 必须是 12 位 hex（与 flowdoc-server uuid4().hex[:12] 对齐），origin 必须等于 FLOWDOC_WEB_ORIGIN。
+ * 不命中（含跨域、子路径、查询串）返回 null，让 Slate 走默认贴文本流。
+ */
+function parseFlowDocUrl(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return null;
+  let u;
+  try {
+    u = new URL(s);
+  } catch {
+    return null;
+  }
+  if (`${u.protocol}//${u.host}`.toLowerCase() !== FLOWDOC_WEB_ORIGIN.toLowerCase()) return null;
+  if (u.search || u.hash) return null;
+  const parts = u.pathname.replace(/^\/+/, '').replace(/\/+$/, '').split('/');
+  if (parts.length === 0) return null;
+  const HEX12 = /^[0-9a-f]{12}$/i;
+  if (parts.length === 1) {
+    const p = parts[0];
+    if (HEX12.test(p)) return p.toLowerCase();
+    if (p.startsWith('r_') && HEX12.test(p.slice(2))) return p.slice(2).toLowerCase();
+    return null;
+  }
+  if (parts.length === 2 && parts[0].startsWith('r_') && HEX12.test(parts[0].slice(2)) && HEX12.test(parts[1])) {
+    // r_<root>/<itemId>：当前实际查看的是 itemId，与 App.jsx getItemIdFromUrl 的 currentItemId 一致
+    return parts[1].toLowerCase();
+  }
+  return null;
+}
+
 /** 与 server `FLOPS_API_MESSAGES_MAX_LIMIT` 及 GET `messages_limit` 一致：首屏只拉尾部，减轻下行与解析 */
 const CHAT_MESSAGES_INITIAL_LIMIT = 400;
 /** 上滚加载更早消息时每批条数（GET …/messages/before 的 limit） */
@@ -1806,6 +1849,34 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     setComposerAttachMenuOpen(false);
     setComposerFlowdocPickOpen(true);
   }, []);
+
+  /**
+   * 聊天框粘贴 FlowDoc 访问链接 → 自动转 ref-pill，与「加号 → FlowDoc 文档…」picker 选中等价。
+   * 同步判定 URL 是否命中：命中就 preventDefault 让 Slate 跳过纯文本粘贴；title 异步去 tx 拉，
+   * pill 先用 docId 作为占位（拉到名字后 ref-pill 已经在编辑器里，title 不会再改 —— 这里换成 await：
+   *   缓存命中（同会话之前请求过）几乎瞬返；冷起最坏一次 RTT。
+   * 失败回退到 docId-as-title，至少 pill 能插进去。
+   */
+  const onComposerPasteText = useCallback(
+    (text) => {
+      const docId = parseFlowDocUrl(text);
+      if (!docId) return false;
+      // cowriter 立开走同步路径：不等 title 拉回，匹配 picker 体验
+      onActivateCowriterFromDoc(docId);
+      (async () => {
+        let label = '';
+        try {
+          const item = await flowdocPickTreeManager.getItem(docId);
+          label = String(item?.name || '').trim();
+        } catch {
+          /* 离线 / 无权限：用 docId 兜底，仍能插入 pill */
+        }
+        insertFlowDocReferenceInComposer(docId, label);
+      })();
+      return true;
+    },
+    [flowdocPickTreeManager, insertFlowDocReferenceInComposer, onActivateCowriterFromDoc],
+  );
 
   useEffect(() => {
     if (!composerAttachMenuOpen) return;
@@ -5440,6 +5511,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                             onChange={handleComposerSnapshotChange}
                             onKeyDown={handleComposerKeyDown}
                             onSend={handleComposerSend}
+                            onPasteText={onComposerPasteText}
                           />
                         </div>
                         <button
@@ -5578,6 +5650,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
               onPickDocument={(id, detail) => {
                 setComposerFlowdocPickOpen(false);
                 insertFlowDocReferenceInComposer(id, detail?.label);
+                onActivateCowriterFromDoc(id);
               }}
             />
           ) : null}
