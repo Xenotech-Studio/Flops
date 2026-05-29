@@ -12,7 +12,7 @@ from typing import Dict, List, Optional, Set, Tuple
 import os
 import re
 import uuid
-from urllib.parse import unquote, urlparse
+from urllib.parse import quote, unquote, urlparse
 
 from tools.flowdoc.client import (
     create_document,
@@ -410,7 +410,7 @@ TOOL_DOC_EDIT_AS_MD = {
             "服务端对 old_string / prefix / suffix 都做**有界**归一化：弯/直引号、尾部换行、NBSP 与空格、零宽字符剥离、常见全角/半角标点（如 ！与 !）、JSON-leak 多余反斜杠转义（如 `\\\"` → `\"`）。\n"
             "默认 replace_all=false：精确模式要求 old_string 唯一；锚点模式要求 (prefix→最近 suffix) 配对**只产生 1 段不同区间**，多匹配则拒绝并回报候选位置，让你重选更具区分度的锚。\n"
             "new_string 可为空表示删除。成功时返回 change_digest（替换点前后 Markdown 文摘与被删/被插预览）、edit_mode、matched_old_string、affected_blocks（含 top_level_index 供客户端 blockId 漂移时滚动定位）；若服务端触发了 robustness 兜底（例如把误写的重叠 anchor 退化处理），会附带 warnings 字段提示正确姿势，请读到后调整下一次调用。"
-            "若要在 new_string 里插入文件附件，先用 doc_attach_file_from_url 把源 URL 转存到该文档，直接复用对话域 URL 会让资源跟着对话一起消失。"
+            "若要在 new_string 里插入**文件附件**或**内嵌图片**，先用 doc_attach_file_from_url 把源 URL 转存到该文档：默认 as_image=false 拿 markdown_card/markdown_inline（文件胶囊）；要插入真正行内渲染的图片则 as_image=true 拿 markdown（`![alt](url)`）。直接复用对话域 URL 会让资源跟着对话一起消失。"
         ),
         "parameters": {
             "type": "object",
@@ -502,17 +502,21 @@ TOOL_DOC_ATTACH_FILE_FROM_URL = {
     "function": {
         "name": "doc_attach_file_from_url",
         "description": (
-            "把一个 COS HTTPS 直链（含本对话用户/Agent 已上传的附件链接）转存为该文档名下的附件，"
-            "返回**文档域**新 URL 与可直接复制进 markdown 的卡片 / 内联两种片段。"
+            "把一个 COS HTTPS 直链（含本对话用户/Agent 已上传的附件链接）转存到该文档命名空间下，"
+            "返回**文档域**新 URL 与可直接塞进 doc_edit_as_md 的 markdown 片段。"
             "**插入文档前必须先经本工具**：直接复用对话域链接（CHAT_FILES/）会让资源跟着对话生命周期，文档侧拿到的就成了悬挂链接。"
-            "得到的 markdown_card / markdown_inline 字段可原样塞进 doc_edit_as_md 的 new_string。"
+            "\n两种用法（按 `as_image` 分支，互斥）：\n"
+            "• **默认（as_image=false）：作为文件附件挂载**。返回 `markdown_card` / `markdown_inline` "
+            "两种 `flopsfile:` 形态，渲染为文件胶囊（icon + 文件名 + 点开预览）。任意 MIME 都可。\n"
+            "• **as_image=true：作为内嵌图片插入**。返回单个 `markdown` 字段（标准 `![alt](url)` 形态，"
+            "可带 `flowdoc-image:` title 槽承载 width/caption），渲染为真正的行内 `<img>`。要求源 MIME 为 `image/*`；不是就硬拒绝。"
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "doc_id": {
                     "type": "string",
-                    "description": "要把附件挂到的文档 ID（document 节点）。",
+                    "description": "要把附件/图片挂到的文档 ID（document 或 paper 节点）。",
                 },
                 "source_url": {
                     "type": "string",
@@ -520,7 +524,25 @@ TOOL_DOC_ATTACH_FILE_FROM_URL = {
                 },
                 "filename": {
                     "type": "string",
-                    "description": "可选。新文件在文档下的显示文件名；不填则从 source_url 末段推断。",
+                    "description": "可选。新文件在文档下的存储文件名；不填则从 source_url 末段推断。",
+                },
+                "as_image": {
+                    "type": "boolean",
+                    "description": "为 true 时走内嵌图片分支，返回 `![alt](url)` markdown，编辑器渲染为行内 `<img>`；要求源为 image/* MIME。默认 false（文件附件胶囊）。",
+                    "default": False,
+                },
+                "alt": {
+                    "type": "string",
+                    "description": "仅 as_image=true 时使用。图片的 alt 文本（`![alt](url)` 里方括号内的内容）；不填默认取文件名 stem。",
+                },
+                "width": {
+                    "type": "integer",
+                    "description": "仅 as_image=true 时使用。**可选**——多数场景不要传，让图片按容器自适应。**只在用户明确要求某像素宽度时**才传；填正整数像素值（如 480）。会通过 title 槽 `flowdoc-image:w=...` 承载。",
+                    "minimum": 1,
+                },
+                "caption": {
+                    "type": "string",
+                    "description": "仅 as_image=true 时使用。**可选**——只在用户明确要求加图注时再传，平时不要自作主张写。图片下方显示的图注文本；会通过 title 槽 `flowdoc-image:caption=...`（URL-encoded）承载。",
                 },
             },
             "required": ["doc_id", "source_url"],
@@ -1687,18 +1709,42 @@ def _md_link(label: str, url: str, title: str) -> str:
     return f"[{safe_label}]({url} \"{title}\")"
 
 
-async def doc_attach_file_from_url_handler(
+def _flowdoc_image_title(width: Optional[int], caption: Optional[str]) -> str:
+    """构造 image 节点的 markdown title 槽（与 FlowDoc markdown.js imageToMarkdown 对齐）。
+
+    形态：`flowdoc-image:w=300|caption=<url-encoded>`；只 emit 有值的 KV；都没有则返回空串。
+    """
+    kvs: List[str] = []
+    if isinstance(width, int) and width > 0:
+        kvs.append(f"w={width}")
+    cap = (caption or "").strip("﻿").strip()
+    if cap:
+        kvs.append("caption=" + quote(cap, safe=""))
+    if not kvs:
+        return ""
+    return "flowdoc-image:" + "|".join(kvs)
+
+
+def _md_image(alt: str, url: str, title: str) -> str:
+    safe_alt = (alt or "").replace("]", r"\]")
+    if title:
+        return f"![{safe_alt}]({url} \"{title}\")"
+    return f"![{safe_alt}]({url})"
+
+
+async def _copy_url_to_doc_attachments(
+    *,
     doc_id: str,
     source_url: str,
-    *,
     base_url: str,
     auth_header: str,
     filename: Optional[str] = None,
 ) -> dict:
-    """
-    把一个 *.myqcloud.com 上的对象复制到 DOC_ATTACHMENTS/<doc_id>/ 下，
-    返回文档域新 URL 与可直接复制进 markdown 的卡片 / 内联两种片段。
-    要求调用者对该 doc 有访问权（通过 FlowDoc API 校验）。
+    """共享底层：把 *.myqcloud.com 对象转存到 DOC_ATTACHMENTS/<doc_id>/ 下。
+
+    校验 doc_id 可访问 + 源 URL 合法 → 计算文件名 → COS copy。成功返回
+    `{success: True, url, filename, mime_type, size_bytes}`；失败返回 `{success: False, error}`。
+    上层（attach_file / 内嵌图片）按 mime 自行决定后续 markdown 形态。
     """
     did = (doc_id or "").strip()
     src = (source_url or "").strip()
@@ -1738,7 +1784,7 @@ async def doc_attach_file_from_url_handler(
             source_region=src_region,
         )
     except Exception as e:
-        logger.exception("doc_attach_file_from_url: copy failed")
+        logger.exception("_copy_url_to_doc_attachments: copy failed")
         return {"success": False, "error": f"COS copy 失败: {e}"}
 
     new_url = str(cp.get("url") or "")
@@ -1746,6 +1792,97 @@ async def doc_attach_file_from_url_handler(
         return {"success": False, "error": "COS copy 未返回新 URL"}
     size_bytes = cp.get("size_bytes") if isinstance(cp.get("size_bytes"), int) else None
     mime_type = cp.get("mime_type") if isinstance(cp.get("mime_type"), str) else None
+
+    # 视频附件被搬进 doc 时，preview 镜像不能丢：源端已有 ready 镜像 → COS-copy 那份
+    # 到 doc 路径；没有 → 走正常 worker enqueue。这样 FlowDoc 里点开视频也能直接预览。
+    if isinstance(mime_type, str) and mime_type.lower().startswith("video/"):
+        try:
+            from video_preview import inherit_or_enqueue_preview_for_copied_video
+            inherit_or_enqueue_preview_for_copied_video(
+                source_url=src,
+                new_url=new_url,
+                new_filename=base_name,
+                mime_type=mime_type,
+            )
+        except Exception:
+            logger.exception("inherit_or_enqueue_preview_for_copied_video failed: %s -> %s", src, new_url)
+
+    return {
+        "success": True,
+        "url": new_url,
+        "filename": base_name,
+        "mime_type": mime_type,
+        "size_bytes": size_bytes,
+    }
+
+
+async def doc_attach_file_from_url_handler(
+    doc_id: str,
+    source_url: str,
+    *,
+    base_url: str,
+    auth_header: str,
+    filename: Optional[str] = None,
+    as_image: bool = False,
+    alt: Optional[str] = None,
+    width: Optional[int] = None,
+    caption: Optional[str] = None,
+) -> dict:
+    """
+    把一个 *.myqcloud.com 上的对象复制到 DOC_ATTACHMENTS/<doc_id>/ 下。
+
+    两种返回形态（按 `as_image` 分支）：
+    - **默认（as_image=False）**：作为文件附件，返回 `markdown_card` / `markdown_inline`
+      两种 `flopsfile:` 形态，渲染为文件胶囊（icon + 文件名 + 点开预览）。
+    - **as_image=True**：作为内嵌图片，返回单个 `markdown` 字段（`![alt](url ...)`），
+      渲染为真正的 `<img>`。要求源 MIME 为 `image/*`；不是时硬拒绝。可选传
+      `alt` / `width`（像素）/ `caption` 以走 `flowdoc-image:` title 槽。
+    要求调用者对该 doc 有访问权（通过 FlowDoc API 校验）。
+    """
+    copied = await _copy_url_to_doc_attachments(
+        doc_id=doc_id,
+        source_url=source_url,
+        base_url=base_url,
+        auth_header=auth_header,
+        filename=filename,
+    )
+    if not copied.get("success"):
+        return copied
+
+    new_url = copied["url"]
+    base_name = copied["filename"]
+    mime_type = copied.get("mime_type")
+    size_bytes = copied.get("size_bytes")
+
+    if as_image:
+        mt = (mime_type or "").strip().lower()
+        if not mt.startswith("image/"):
+            return {
+                "success": False,
+                "error": (
+                    f"as_image=True 要求源为图片 MIME（image/*），当前为 {mime_type!r}。"
+                    "非图片请改用 as_image=False 走文件附件路径。"
+                ),
+            }
+        # alt 默认为文件名 stem，便于失败回退时仍可读
+        alt_text = (alt if isinstance(alt, str) else "").strip()
+        if not alt_text:
+            stem = base_name.rsplit(".", 1)[0] if "." in base_name else base_name
+            alt_text = stem
+        w = width if isinstance(width, int) and width > 0 else None
+        title = _flowdoc_image_title(w, caption)
+        return {
+            "success": True,
+            "url": new_url,
+            "filename": base_name,
+            "mime_type": mime_type,
+            "size_bytes": size_bytes,
+            "markdown": _md_image(alt_text, new_url, title),
+            "message": (
+                "已作为内嵌图片转存到文档命名空间（DOC_ATTACHMENTS/）。"
+                "把 markdown 整段塞进 doc_edit_as_md 的 new_string 即可，渲染为行内 <img>。"
+            ),
+        }
 
     title_card = _flopsfile_title("card", mime_type, size_bytes)
     title_inline = _flopsfile_title("inline", mime_type, size_bytes)

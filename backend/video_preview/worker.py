@@ -30,8 +30,12 @@ from datetime import datetime
 from typing import Any, Dict, Optional, Tuple
 
 from .codec import needs_browser_transcode, probe_video_codec
-from .store_patch import patch_attachment_preview
+from .store_patch import patch_attachment_preview, patch_url_preview_sidecar
 from .transcode import transcode_to_h264_mp4
+
+
+# 当前接受的 COS 顶层目录 —— 想接更多上下文（如 FlowDrive）时往这里加
+_ACCEPTED_COS_TOP_PREFIXES = ("CHAT_FILES/", "DOC_ATTACHMENTS/")
 
 
 logger = logging.getLogger(__name__)
@@ -79,11 +83,13 @@ def _get_executor() -> ThreadPoolExecutor:
 # ──────────────────────────── COS key / URL ────────────────────────────
 
 
-def _parse_chat_files_cos_url(url: str) -> Optional[Tuple[str, str]]:
-    """把 CHAT_FILES 下的 COS URL 拆成 (folder_name, basename)。
+def _parse_supported_cos_url(url: str) -> Optional[Tuple[str, str]]:
+    """把接受的 COS URL 拆成 (folder_name, basename)。
 
-    认可的 host 形如 `<bucket>.cos.<region>.myqcloud.com`；与 flow_upload.cos_upload
-    的默认 (flowtask-1302933783 / ap-guangzhou) 对齐。host 不匹配视为不归我们管，返回 None。
+    接受 host：`<bucket>.cos.<region>.myqcloud.com`，与 flow_upload.cos_upload
+    的默认 (flowtask-1302933783 / ap-guangzhou) 对齐。
+    接受顶层目录：CHAT_FILES/ 或 DOC_ATTACHMENTS/（_ACCEPTED_COS_TOP_PREFIXES）。
+    host 不匹配 / 目录不在白名单 → 返回 None。
     """
     from flow_upload.cos_upload import DEFAULT_BUCKET, DEFAULT_REGION
 
@@ -99,8 +105,7 @@ def _parse_chat_files_cos_url(url: str) -> Optional[Tuple[str, str]]:
     key = (u.path or "").lstrip("/")
     if not key:
         return None
-    # 必须落在 CHAT_FILES/ 目录下，避免误触 AVATARS / DESKTOP_UPDATES 等
-    if not key.startswith("CHAT_FILES/"):
+    if not any(key.startswith(p) for p in _ACCEPTED_COS_TOP_PREFIXES):
         return None
     if "/" not in key:
         return None
@@ -108,6 +113,10 @@ def _parse_chat_files_cos_url(url: str) -> Optional[Tuple[str, str]]:
     if not basename:
         return None
     return folder, basename
+
+
+# 向后兼容：老名字 _parse_chat_files_cos_url 仍可用
+_parse_chat_files_cos_url = _parse_supported_cos_url
 
 
 def _derive_mirror_basename(src_basename: str) -> str:
@@ -163,8 +172,15 @@ def _now_iso() -> str:
 
 
 def _patch(conv_key: str, url: str, patch: Dict[str, Any]) -> None:
+    """两边都写：conv 内嵌（如果 conv_key 给了）+ URL sidecar（永远写）。
+
+    URL sidecar 是跨上下文（chat / doc / ...）的真源；conv 内嵌只是为了 GET conv 时
+    一并返回，避免前端首屏要再发一个请求。conv_key 为空（如 doc 路径）就只写 sidecar。
+    """
     rc = _get_redis()
-    patch_attachment_preview(rc, conv_key, url, patch)
+    if conv_key:
+        patch_attachment_preview(rc, conv_key, url, patch)
+    patch_url_preview_sidecar(rc, url, patch)
 
 
 def run_preview_job_sync(
@@ -182,7 +198,7 @@ def run_preview_job_sync(
     final: Dict[str, Any] = {}
     try:
         # 0. 解析 COS URL → folder + basename
-        parsed = _parse_chat_files_cos_url(attachment_url)
+        parsed = _parse_supported_cos_url(attachment_url)
         if not parsed:
             final = {
                 "state": "failed",
@@ -308,11 +324,12 @@ def enqueue_preview_job(
 ) -> bool:
     """把一条任务丢到后台线程池跑。返回 True 表示入队成功，False 表示已在飞行。
 
-    调用方应已经把 attachment.preview = {state: pending} 写入 conversation dict。
+    调用方应已经把 attachment.preview = {state: pending} 写入 conversation dict（chat 场景），
+    或调用方负责事先把 sidecar 占位 pending（doc 场景）。conv_key 可为空（doc 场景）。
     """
-    if not conv_key or not attachment_url:
+    if not attachment_url:
         return False
-    k = _job_key(conv_key, attachment_url)
+    k = _job_key(conv_key or "", attachment_url)
     with _inflight_lock:
         if k in _inflight_keys:
             return False
