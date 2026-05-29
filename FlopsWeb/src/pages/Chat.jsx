@@ -23,6 +23,7 @@ import {
   ChatScrollRootContext,
   ConversationAttachmentsContext,
   ConversationAgentLabelContext,
+  ConversationIdContext,
   // 客户端消息加密层 —— 从 userSystem 搬出来后由 chat-ui 维护
   // (K_conv / K_agent 派生、缓存、消息字段解密、SSE encrypted_chunk 透传解密、
   //  以及拉对话后的 orchestration helper decryptIncomingConvIfNeeded)
@@ -4928,6 +4929,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         attachments={conversationAttachmentsList}
         initialIndex={0}
         agentLabel={composerAgentLabel}
+        conversationId={conversationId}
       />
       <RegenerateConfirmModal
         open={Boolean(regenConfirmRequest)}
@@ -5187,6 +5189,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
               <ChatScrollRootContext.Provider value={chatMessagesScrollRef}>
               <ConversationAttachmentsContext.Provider value={conversationAttachmentsMap}>
               <ConversationAgentLabelContext.Provider value={composerAgentLabel}>
+              <ConversationIdContext.Provider value={conversationId || ""}>
               <div className="chat-messages" ref={chatMessagesScrollRef}>
                 <div className="chat-messages-inner">
                   {messageWindowMeta?.hasOlder ? (
@@ -5243,6 +5246,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                   ) : null}
                 </div>
               </div>
+              </ConversationIdContext.Provider>
               </ConversationAgentLabelContext.Provider>
               </ConversationAttachmentsContext.Provider>
               </ChatScrollRootContext.Provider>
