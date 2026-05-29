@@ -13522,6 +13522,18 @@ def _redis_set_conversation_json_for_api(r: Redis, key: str, conversation: dict)
 FLOPS_API_MESSAGES_MAX_LIMIT = 500
 
 
+def _count_non_meta_users(raw: list, end_exclusive: int) -> int:
+    """raw[0:end_exclusive] 中非 isMeta user 的条数。
+    供 messages_window 暴露给 client，client 用它把 windowed user 序号转成全局序号
+    （regenerate 的 after_user_index 是按全局序号定位的）。"""
+    n = 0
+    for i in range(min(end_exclusive, len(raw))):
+        m = raw[i]
+        if isinstance(m, dict) and m.get("role") == "user" and not m.get("isMeta"):
+            n += 1
+    return n
+
+
 def _flops_apply_messages_window(out: dict, messages_limit: Optional[int]) -> None:
     """在 out 上原地设置 messages 与 messages_window；messages_limit 为 None 或 <=0 表示不裁剪。"""
     raw = out.get("messages")
@@ -13532,6 +13544,7 @@ def _flops_apply_messages_window(out: dict, messages_limit: Optional[int]) -> No
             "returned_start": 0,
             "returned_end": -1,
             "has_older": False,
+            "user_count_before": 0,
         }
         return
     total = len(raw)
@@ -13542,6 +13555,7 @@ def _flops_apply_messages_window(out: dict, messages_limit: Optional[int]) -> No
             "returned_start": 0,
             "returned_end": total - 1 if total else -1,
             "has_older": False,
+            "user_count_before": 0,
         }
         return
     start = total - messages_limit
@@ -13551,6 +13565,7 @@ def _flops_apply_messages_window(out: dict, messages_limit: Optional[int]) -> No
         "returned_start": start,
         "returned_end": total - 1,
         "has_older": start > 0,
+        "user_count_before": _count_non_meta_users(raw, start),
     }
 
 
@@ -13820,6 +13835,7 @@ async def get_conversation_messages_before(
             "returned_start": start,
             "returned_end": n - 1 if n else -1,
             "has_older": start > 0,
+            "user_count_before": _count_non_meta_users(raw, start),
         },
     }
 

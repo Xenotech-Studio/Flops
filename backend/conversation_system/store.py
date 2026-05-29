@@ -404,6 +404,12 @@ def _write_messages(
     orphan（_parent_msg_id 仍能链回），仅在 conv 级删除（delete_conversation_completely）
     时才会真删。这是 regenerate 截断后能"硬找回"老消息的兜底。
 
+    TODO(orphan-gc): 目前 orphan 永久驻留 Redis，长期会缓慢累积冷数据。下一步在这里
+    把"本次 save 之前 message_order 里被淘汰的 msg_id（含其上游断裂段）"显式登记到
+    conversation:{...}:archived_branches（zset，score=丢弃时间），让将来加冷数据 GC
+    时只清这个集合里超过 N 天的成员；同时把保留期写进 UI 兜底文案（让用户知道
+    "误丢的 N 天内可联系开发者还原"）。
+
     每条消息的 _msg_id 一次定终生（已有保留；缺则用 _generate_msg_id 生成唯一 id），
     _parent_msg_id 默认按 active branch 的 messages[i-1] 推；已显式赋值则保留。
 
