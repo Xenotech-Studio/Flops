@@ -213,6 +213,14 @@ export const Trash2 = ({ size = 14, className }) => (
   </Icon>
 )
 
+// Crop 图标（左上 + 右下两个直角 L 框）
+export const Crop = ({ size = 14, className }) => (
+  <Icon size={size} className={className}>
+    <path d="M6 2v14a2 2 0 0 0 2 2h14" />
+    <path d="M18 22V8a2 2 0 0 0-2-2H2" />
+  </Icon>
+)
+
 // MoreVertical图标（三个点垂直）
 export const MoreVertical = ({ size = 14, className }) => (
   <Icon size={size} className={className}>
