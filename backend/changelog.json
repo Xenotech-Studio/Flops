@@ -3,6 +3,7 @@
     "version": "0.1.8",
     "date": "2026-05-29",
     "changes": [
+      "regenerate 长对话防误回退：FE 窗口局部 user 序号在 send 边界补全成全局",
       "FlowDoc 编辑工具描述补 agent 常见坑：插空行需 \\n\\n\\n\\n；new_string 别带 JSON-leak 反斜杠（code span 内尤其）",
       "FlowDoc 内嵌图片：聊天图片经 doc_attach_file_from_url(as_image=true) 转存为真 image 节点，URL 经 isMeta 暴露给 agent",
       "视频附件后台异步转 H.264 旁路镜像，URL 维度共享；doc_attach 从聊天复制视频时继承镜像",

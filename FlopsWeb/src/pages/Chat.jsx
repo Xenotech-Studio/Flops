@@ -180,6 +180,9 @@ function applyMessageWindowFromApiPayload(setter, data) {
       total: mw.total,
       viewStart: mw.returned_start,
       hasOlder: !!mw.has_older,
+      // raw[0..viewStart-1] 中非 isMeta user 条数：把 windowed 局部序号转成 server 端全局序号。
+      // 老 server 没这字段时 fallback 到 viewStart（保守上界）会偏大；缺省 0 比偏大更安全（顶多再触发 409 让 server 告诉真值）。
+      userCountBefore: typeof mw.user_count_before === 'number' ? mw.user_count_before : 0,
     });
   } else {
     setter(null);
@@ -2120,6 +2123,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         total: w.total,
         viewStart: w.returned_start,
         hasOlder: !!w.has_older,
+        userCountBefore: typeof w.user_count_before === 'number' ? w.user_count_before : 0,
       });
       if (prev && scrollEl) {
         olderScrollRestoreRef.current = { el: scrollEl, prevH: prev.h, prevT: prev.t };
@@ -4588,7 +4592,10 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
           ? { subscribe_only: true, run_id: v2RunId, replay_from: replayFrom }
           : {
               regenerate: true,
-              after_user_index: afterUserIndex,
+              // server 端 after_user_index 按 conv 全量算非 isMeta user 序号；
+              // 本地 afterUserIndex 是 windowed messages 上数的，所以要把窗口前缀里的非-meta user 数补回去。
+              // 没窗口（老 server / 全量返回）时 userCountBefore=0，等价于旧行为。
+              after_user_index: afterUserIndex + (messageWindowMeta?.userCountBefore || 0),
               ...(editedMessage !== undefined ? { message: editedMessage } : {}),
               ...(Array.isArray(editedFlopsRefs) && editedFlopsRefs.length > 0
                 ? { flops_refs: editedFlopsRefs }

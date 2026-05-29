@@ -84,9 +84,10 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
   },
   ref,
 ) {
-  // 只数非 isMeta 的 user：跟 server 的 after_user_index 解释口径对齐
-  // （server 算 after_user_index 时跳 isMeta；前端要是把 @引用 / 附件等 isMeta
-  //  也算进去，发出去的 K 会偏移，可能丢中间消息）。
+  // 只数非 isMeta 的 user：跟 server 跳 isMeta 的口径对齐。
+  // 注意这是 windowed messages 上的「局部」序号；发 server 时由 Chat.jsx 在 send 边界
+  // 加上 messageWindowMeta.userCountBefore（窗口之前那段的非-meta user 数）转成 server 期望的全局序号。
+  // 直接把局部序号当全局发会落到错位的 user 上 → 触发"丢中间 N 条"安全闸。
   const userCountBefore = useMemo(() => {
     const n = messages.length;
     const acc = new Array(n + 1);
