@@ -400,19 +400,10 @@ TOOL_DOC_EDIT_AS_MD = {
     "function": {
         "name": "doc_edit_as_md",
         "description": (
-            "对文档 Markdown 做一次精确替换（read-modify-write：先导出再写回）。**改已有文档时的默认手段**；勿改用 doc_write_as_md 除非符合其少数例外。"
-            "**本调用前必须刚 doc_read 过同一 doc_id**；历史里的 doc_read 不算（正文可能已变）。**read 成功后应直接调本工具**，中间不要长篇复述文档或向用户解释计划。"
-            "\n两种模式二选一（互斥）：\n"
-            "• **精确模式**：传 old_string，必须**逐字符**从最近一次 doc_read 的 markdown 复制（含每一处空行、缩进、列表项之间的空白），适合小幅、定位明确的修改。\n"
-            "• **锚点模式**：传 prefix + suffix，服务端在 doc_read 正文里唯一锁定 [prefix..suffix] **含两端**的整段并整体替换为 new_string。适合大段重写——只需对齐两端字面，中间不用 1:1 复述。每端尽量 ≥30 字 / 跨 ≥1 个换行以保证唯一。\n"
-            "  锚点关键约束：**prefix 必须严格出现在 suffix 之前**，二者不得重叠。把 suffix 字面塞到 prefix 末尾 = 自我撞死（suffix 没法再在 prefix-end 之后出现）；这种写法会被识别并退化为按 prefix 整段替换 + 在结果里返回 warnings，但属于失误姿势，下次请避免。\n"
-            "  **open-ended 哨兵**（无需出现在文档中）：`prefix: \"<<BOF>>\"` = 从文档开头开始；`suffix: \"<<EOF>>\"` = 一直替换到文档末尾。两者只能取一边——同时用就是整篇覆盖，应改用 doc_write_as_md。需要从某行起改写到 EOF 时**首选** `suffix: \"<<EOF>>\"`，别把 suffix 塞进 prefix 尾巴。\n"
-            "服务端对 old_string / prefix / suffix 都做**有界**归一化：弯/直引号、尾部换行、NBSP 与空格、零宽字符剥离、常见全角/半角标点（如 ！与 !）、JSON-leak 多余反斜杠转义（如 `\\\"` → `\"`）。\n"
-            "**JSON-leak 在 new_string 一侧也要自己注意——这层归一化只作用于匹配端**：doc_read 输出是 JSON 字符串，原文一个 `\\` 在 JSON view 里显示成 `\\\\`，复制写回前必须**在脑子里 JSON-decode 一遍**，别把 protocol-layer 的 `\\` 当字面值带进 new_string，否则每轮编辑都翻倍累积。**inline code span（反引号包）内容是 verbatim，markdown 元字符（`*` `_` `[` `]` `(` `)` 等）永远不需要 `\\` 转义**——`` `name_*` `` 永远是 `` `name_*` ``，不要写成 `` `name_\\*` ``；发现某段 code span 反斜杠越积越长，就是上一轮没 JSON-decode。\n"
-            "默认 replace_all=false：精确模式要求 old_string 唯一；锚点模式要求 (prefix→最近 suffix) 配对**只产生 1 段不同区间**，多匹配则拒绝并回报候选位置，让你重选更具区分度的锚。\n"
-            "**插入空行（空段落）**：FlowDoc import 走严格 `split(/\\n\\n/)` 分段，每两段间恒为 `\\n\\n`。要在 A、B 之间塞 1 个**可见空行** = 多 1 个空 segment，new_string 写 `A\\n\\n\\n\\nB`（**两组 `\\n\\n` 夹一个空段**）；写 `A\\n\\n\\nB`（只 3 个 `\\n`）不够——多出的 `\\n` 会被吸进 B 段首部然后被渲染吃掉，看起来没变化。每多 1 空段再加 1 个 `\\n\\n`。CommonMark 直觉是「多少空行都塌成一格」，FlowDoc 不一样，每个空段都计数。\n"
-            "new_string 可为空表示删除。成功时返回 change_digest（替换点前后 Markdown 文摘与被删/被插预览）、edit_mode、matched_old_string、affected_blocks（含 top_level_index 供客户端 blockId 漂移时滚动定位）；若服务端触发了 robustness 兜底（例如把误写的重叠 anchor 退化处理），会附带 warnings 字段提示正确姿势，请读到后调整下一次调用。"
-            "若要在 new_string 里插入**文件附件**或**内嵌图片**，先用 doc_attach_file_from_url 把源 URL 转存到该文档：默认 as_image=false 拿 markdown_card/markdown_inline（文件胶囊）；要插入真正行内渲染的图片则 as_image=true 拿 markdown（`![alt](url)`）。直接复用对话域 URL 会让资源跟着对话一起消失。"
+            "对文档 Markdown 做一次精确替换（read-modify-write）。**改已有文档时的默认手段**。"
+            "两种模式：传 `old_string`（精确）或 `prefix + suffix`（锚点，整段 `[prefix..suffix]` 含两端被 new_string 替换）。"
+            "**编辑约定（先读后改、锚点排序与 BOF/EOF 哨兵、`\\n` 换行规则、JSON-escape、code span verbatim 等）全部见 `/tools/flowdoc` 包描述的「编辑」段与「FlowDoc Markdown 协议约定（必读）」**，本工具不重复。"
+            "本工具返回：`change_digest`（替换点前后片段 + 被删/被插预览）、`edit_mode`、`matched_old_string`、`affected_blocks`（含 `top_level_index` 供 blockId 漂移时滚动定位）；服务端触发兜底（如重叠 anchor 退化）时附 `warnings` 字段。"
         ),
         "parameters": {
             "type": "object",
@@ -450,15 +441,10 @@ TOOL_DOC_PATCH_AS_MD = {
     "function": {
         "name": "doc_patch_as_md",
         "description": (
-            "多处局部替换时优先用本工具，**勿**为图方便改用 doc_write_as_md 整篇覆盖。"
-            "**本调用前必须刚 doc_read 过同一 doc_id**（历史 read 可能过时）。read 成功后**直接调本工具**，勿先输出大段自然语言。按顺序在同一文档上应用多处替换；任一步失败则**整次不写回**。"
-            "每项二选一：要么传 old_string（精确模式），要么传 prefix + suffix（锚点模式，唯一锁定 [prefix..suffix] 含两端的整段后替换）。"
-            "锚点模式同 doc_edit_as_md：**prefix 必须出现在 suffix 之前且无重叠**；需要从某处替换到 EOF 用 `suffix: \"<<EOF>>\"`，从开头替换到某处用 `prefix: \"<<BOF>>\"`（两者不可同时使用）。若误把 suffix 塞进 prefix 尾部会触发兜底退化并在返回里附 warnings。"
-            "每项默认 replace_all=false：精确模式要求 old_string 在当步剩余正文中唯一；锚点模式要求配对区间在当步剩余正文中恰好 1 段。"
-            "也可对单项设 replace_all=true。勿让后一步的匹配段仅落在此前某步 new 插入的文本中（会失败）。"
-            "**插入空行（空段落）** 同 doc_edit_as_md：每个 `\\n\\n` 是固定段分隔符，要在两段之间塞 1 个可见空行需用 `\\n\\n\\n\\n`（两组 `\\n\\n` 夹一个空段）；写 `\\n\\n\\n` 不够——多出的 `\\n` 会粘进下一段首被渲染吃掉。"
-            "**JSON-leak 在 new_string 一侧也要自己注意** 同 doc_edit_as_md：doc_read 输出是 JSON 串，原文 `\\` 在 JSON view 显示成 `\\\\`，复制写回前要先 JSON-decode，别带 protocol-layer 的 `\\` 进 new_string；尤其 inline code span 内 markdown 元字符（`*` `_` `[` 等）永远不用 `\\` 转义，否则反斜杠每轮翻倍。"
-            "成功时返回 change_digests（与 edits 顺序对应的文摘，含每项替换点前后片段、预览与 edit_mode）；若任一项触发兜底，会带 warnings 字段（含项序号），请阅后修正姿势。"
+            "**多处局部替换**的批量版 doc_edit_as_md：按顺序对同一 doc 应用多笔替换；**任一步失败则整次不写回**（事务性）。"
+            "每笔 edit 项的字段 / 模式 / 约定与 doc_edit_as_md **完全相同**，详情见 `/tools/flowdoc` 包描述的「编辑」段与「FlowDoc Markdown 协议约定（必读）」。"
+            "本工具特有的批量约束：每项默认 `replace_all=false`，匹配是在**当步剩余正文**中要求唯一；后一步的匹配段**不能仅落在此前某步 new 插入的文本中**（会失败）。"
+            "本工具返回：`change_digests`（与 `edits` 顺序对应的文摘数组，每项含替换点前后片段、预览、`edit_mode`）；任一项触发兜底时附 `warnings` 字段（含项序号）。"
         ),
         "parameters": {
             "type": "object",

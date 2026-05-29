@@ -25,6 +25,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import threading
 import uuid
 from datetime import datetime, timezone
@@ -417,11 +418,25 @@ def tool_soft_trim_tail_chars() -> int:
     return max(0, _cfg_int("FLOPS_TOOL_SOFT_TRIM_TAIL_CHARS", 1500))
 
 
-def soft_trim_tool_text(s: str) -> str:
+def tool_soft_trim_exempt_names() -> set:
+    """豁免集合里的 tool 结果**不做**软裁剪——典型 doc_read：其全文是 agent 后续 doc_edit_as_md
+    拼 old_string / prefix / suffix 的唯一可信源；中间被省略后 agent 只能凭头尾「脑补」中段，
+    给出的 old_string 跟实际文档对不上，整条编辑链路断在 server 端 not-found。
+    覆盖：`FLOPS_TOOL_SOFT_TRIM_EXEMPT_TOOLS=doc_read,doc_paper_read,...`（逗号分隔）。"""
+    raw = os.environ.get(
+        "FLOPS_TOOL_SOFT_TRIM_EXEMPT_TOOLS",
+        "doc_read,doc_paper_read",
+    )
+    return {n.strip() for n in raw.split(",") if n.strip()}
+
+
+def soft_trim_tool_text(s: str, *, tool_name: Optional[str] = None) -> str:
     """
     超过 max 字符时保留头、尾各一段，中间用省略标记（与 OpenClaw context-pruning 软裁剪同思路）。
-    未超长则原样返回。
+    未超长则原样返回。tool_name 在豁免集合里时直接原样返回（如 doc_read）。
     """
+    if tool_name and tool_name in tool_soft_trim_exempt_names():
+        return s or ""
     if not tool_soft_trim_enabled() or not s:
         return s
     max_c = tool_soft_trim_max_chars()
@@ -443,8 +458,8 @@ def soft_trim_tool_text(s: str) -> str:
     return s[:h] + mid + s[len(s) - t :]
 
 
-def tool_content_to_trimmed_str(content: Any) -> str:
-    """将 tool 消息的 content 规范为字符串再软裁剪。"""
+def tool_content_to_trimmed_str(content: Any, *, tool_name: Optional[str] = None) -> str:
+    """将 tool 消息的 content 规范为字符串再软裁剪。tool_name 用于豁免判定（见 soft_trim_tool_text）。"""
     if content is None:
         return ""
     if isinstance(content, str):
@@ -454,7 +469,7 @@ def tool_content_to_trimmed_str(content: Any) -> str:
             raw = json.dumps(content, ensure_ascii=False)
         except (TypeError, ValueError):
             raw = str(content)
-    return soft_trim_tool_text(raw)
+    return soft_trim_tool_text(raw, tool_name=tool_name)
 
 
 def _utc_iso() -> str:
@@ -1586,6 +1601,23 @@ def expand_canonical_to_llm_messages(
     """与 server.py chat_stream 中逐条展开逻辑保持一致（user metadata -> 前置 system）。"""
     fmt = format_metadata or _default_format_metadata
     end = len(messages) if end_idx is None else min(end_idx, len(messages))
+    # tool_call_id → tool name 索引：soft-trim 时按 tool 名走豁免（如 doc_read 不裁）。
+    # 必须扫全 messages，不能只扫窗口——本轮的 tool 结果可能引用更早的 assistant tool_call。
+    tc_id_to_name: Dict[str, str] = {}
+    for _m in messages:
+        if not isinstance(_m, dict) or _m.get("role") != "assistant":
+            continue
+        _tcs = _m.get("tool_calls")
+        if not isinstance(_tcs, list):
+            continue
+        for _tc in _tcs:
+            if not isinstance(_tc, dict):
+                continue
+            _tcid = _tc.get("id")
+            _fn = _tc.get("function") if isinstance(_tc.get("function"), dict) else {}
+            _name = _fn.get("name") if isinstance(_fn, dict) else None
+            if isinstance(_tcid, str) and isinstance(_name, str):
+                tc_id_to_name[_tcid] = _name
     out: List[dict] = []
     for msg in messages[start_idx:end]:
         if not isinstance(msg, dict):
@@ -1604,7 +1636,9 @@ def expand_canonical_to_llm_messages(
             role = msg.get("role")
             content: Any = msg.get("content")
             if role == "tool":
-                content = tool_content_to_trimmed_str(content)
+                _tcid = msg.get("tool_call_id")
+                _tname = tc_id_to_name.get(_tcid) if isinstance(_tcid, str) else None
+                content = tool_content_to_trimmed_str(content, tool_name=_tname)
             out.append({"role": role, "content": content})
             llm_msg = out[-1]
             if "tool_calls" in msg:
