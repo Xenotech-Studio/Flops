@@ -11,6 +11,10 @@ initSync({
   storageUserIdKey: 'flops_userId',
   storageTokenKey: 'flops_accessToken',
 })
+// 给 flowdoc-editor-core 注入鉴权（AttachmentPreviewModal 调 /api/preview/* 需要 Bearer）
+import { getAuthHeaders } from './userSystem/app/utils.js'
+import { setPreviewApiAuthHeadersFn } from './flowdoc-editor-core/previewApi.js'
+setPreviewApiAuthHeadersFn(() => getAuthHeaders({ includeContentType: false }))
 import App from './App.jsx'
 
 // 禁用 StrictMode，避免开发态 effect 双跑导致重复请求与长连接被 abort 再连。
