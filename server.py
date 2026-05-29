@@ -57,9 +57,10 @@ from flow_upload.http import register_upload_routes
 from video_preview import (
     enqueue_preview_job as _enqueue_video_preview_job,
     read_url_preview_sidecar as _read_url_video_preview,
+    patch_url_preview_sidecar as _patch_url_video_preview,
     recover_pending_on_boot as _video_preview_recover_pending_on_boot,
 )
-from video_preview.worker import set_redis_client as _video_preview_set_redis_client
+from video_preview.worker import set_redis_client as _video_preview_set_redis_client, _parse_supported_cos_url as _video_preview_parse_url
 try:
     # config.py 被 gitignore，真实管理员列表应只放这里
     from config import ADMIN_USER_IDS as _ADMIN_USER_IDS  # type: ignore
@@ -2979,6 +2980,13 @@ async def execute_tool(
                     else:
                         width_val = None
                     caption = args.get("caption") if isinstance(args.get("caption"), str) else None
+                    crop_raw = args.get("crop")
+                    crop_val = None
+                    if isinstance(crop_raw, list) and len(crop_raw) == 4:
+                        try:
+                            crop_val = [float(v) for v in crop_raw]
+                        except (TypeError, ValueError):
+                            crop_val = None
                     result = await handler(
                         doc_id=doc_id,
                         source_url=source_url,
@@ -2989,6 +2997,7 @@ async def execute_tool(
                         alt=alt,
                         width=width_val,
                         caption=caption,
+                        crop=crop_val,
                     )
             elif function_name == "doc_paper_get_sections":
                 base_url, auth_header = _get_flowdoc_config(
@@ -13831,6 +13840,54 @@ async def get_preview_state_by_url(
     """
     preview = await asyncio.to_thread(_read_url_video_preview, redis_client_user, url) or {}
     return {"preview": preview}
+
+
+@app.post("/api/preview/trigger")
+async def trigger_video_preview(
+    body: Dict[str, Any] = Body(...),
+    user_id: str = Depends(get_current_user_id),
+):
+    """前端按钮触发：对一个 COS 视频 URL 立即起后台 H.264 镜像任务。
+
+    场景：浏览器在前端报 onError（编码不被支持 / 容器损坏 / 老视频从未走过 worker）→
+    用户手动点"立即生成预览镜像"。
+
+    幂等：
+    - 已 ready / skipped / pending → 直接返回当前 sidecar 状态，不重复入队
+    - failed / 无 sidecar → 标 pending + enqueue；返回 pending（前端切到占位 + 轮询）
+
+    校验：URL 必须落在支持的 COS 桶 / 顶层目录（CHAT_FILES / DOC_ATTACHMENTS）内，
+    避免任意 URL 触发后台下载。
+    """
+    url = str(body.get("url") or "").strip()
+    if not url:
+        raise HTTPException(status_code=400, detail="url is required")
+    if not _video_preview_parse_url(url):
+        raise HTTPException(
+            status_code=400,
+            detail="url 不在支持的 COS 路径（CHAT_FILES / DOC_ATTACHMENTS）下；拒绝触发",
+        )
+
+    existing = await asyncio.to_thread(_read_url_video_preview, redis_client_user, url)
+    if isinstance(existing, dict) and existing.get("state") in ("ready", "skipped", "pending"):
+        return {"preview": existing}
+
+    pending_state = {"state": "pending", "updated_at": datetime.now().isoformat()}
+    filename = str(body.get("filename") or "").strip()
+    mime_type = str(body.get("mime_type") or "video/mp4").strip().lower()
+
+    def _mark_pending_and_enqueue() -> dict:
+        _patch_url_video_preview(redis_client_user, url, pending_state)
+        _enqueue_video_preview_job(
+            "",  # 没有 conv 上下文：只写 URL sidecar
+            url,
+            filename=filename,
+            mime_type=mime_type,
+        )
+        return pending_state
+
+    state = await asyncio.to_thread(_mark_pending_and_enqueue)
+    return {"preview": state}
 
 
 @app.post("/api/conversations/{conversation_id}/upgrade_to_encrypted")
