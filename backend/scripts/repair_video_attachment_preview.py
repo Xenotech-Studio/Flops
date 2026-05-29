@@ -63,6 +63,9 @@ def _iter_target_conv_keys(r, user_id: Optional[str], conv_id: Optional[str], al
     pattern = f"conversation:{user_id}:*" if user_id else "conversation:*:*"
     for k in r.scan_iter(match=pattern, count=500):
         key = k.decode("utf-8") if isinstance(k, bytes) else str(k)
+        # 只要根 key（3 段），跳过 message_order / message:xxx / compaction:xxx 等子键
+        if key.count(":") != 2:
+            continue
         keys.append(key)
     return keys
 
