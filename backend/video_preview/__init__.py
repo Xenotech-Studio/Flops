@@ -11,12 +11,22 @@
 """
 
 from .worker import enqueue_preview_job, run_preview_job_sync
-from .store_patch import read_preview_state
+from .store_patch import (
+    read_preview_state,
+    read_url_preview_sidecar,
+    patch_url_preview_sidecar,
+    url_sidecar_key,
+)
 from .boot_recover import recover_pending_on_boot
+from .doc_inherit import inherit_or_enqueue_preview_for_copied_video
 
 __all__ = [
     "enqueue_preview_job",
     "run_preview_job_sync",
     "read_preview_state",
+    "read_url_preview_sidecar",
+    "patch_url_preview_sidecar",
+    "url_sidecar_key",
     "recover_pending_on_boot",
+    "inherit_or_enqueue_preview_for_copied_video",
 ]

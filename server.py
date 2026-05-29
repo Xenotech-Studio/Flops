@@ -56,7 +56,7 @@ from flow_upload import (
 from flow_upload.http import register_upload_routes
 from video_preview import (
     enqueue_preview_job as _enqueue_video_preview_job,
-    read_preview_state as _read_video_preview_state,
+    read_url_preview_sidecar as _read_url_video_preview,
     recover_pending_on_boot as _video_preview_recover_pending_on_boot,
 )
 from video_preview.worker import set_redis_client as _video_preview_set_redis_client
@@ -4946,10 +4946,25 @@ def _extract_flops_attachments_from_raw_message(raw: Any) -> List[Dict[str, Any]
 
 
 def _format_flops_attachment_is_meta_content(items: List[Dict[str, Any]]) -> str:
-    """紧挨用户正式消息之后注入的 isMeta user，供 LLM 读取附件 URL/文件名（非用户口吻）。"""
-    lines = [
-        "[系统元信息 · 非用户原话] 本轮用户在聊天中附带以下文件附件（已通过 COS 托管；若需阅读内容请使用可访问 URL 的工具拉取）：",
-    ]
+    """紧挨用户正式消息之后注入的 isMeta user，供 LLM 读取附件 URL/文件名（非用户口吻）。
+
+    含图片时：图片同时也走视觉通道 image_url，此处的 URL 是给工具调用用的（如
+    `doc_attach_file_from_url(as_image=true, source_url=...)` 把图转存进 FlowDoc）。
+    """
+    has_image = any(str(it.get("mime_type") or "").lower().startswith("image/") for it in items)
+    if has_image:
+        header = (
+            "[系统元信息 · 非用户原话] 本轮用户在聊天中附带以下图片 / 文件附件"
+            "（已通过 COS 托管；图片同时也走视觉通道，下方 URL 主要供工具调用用，"
+            "如 `doc_attach_file_from_url(as_image=true, source_url=...)` 转存进 FlowDoc；"
+            "若需阅读非图片正文请用可访问 URL 的工具拉取）："
+        )
+    else:
+        header = (
+            "[系统元信息 · 非用户原话] 本轮用户在聊天中附带以下文件附件"
+            "（已通过 COS 托管；若需阅读内容请使用可访问 URL 的工具拉取）："
+        )
+    lines = [header]
     for i, it in enumerate(items, 1):
         fn = it.get("filename") or "attachment"
         url = it.get("url") or ""
@@ -13800,23 +13815,21 @@ async def get_conversation_messages_before(
     }
 
 
-@app.get("/api/conversations/{conversation_id}/attachment-preview")
-async def get_conversation_attachment_preview(
-    conversation_id: str,
-    url: str = Query(..., min_length=1, description="附件 URL（与 conv root meta attachments[*].url 完全相同）"),
+@app.get("/api/preview/by-url")
+async def get_preview_state_by_url(
+    url: str = Query(..., min_length=1, description="附件 URL（任意上下文：chat / doc / 未来 flowdrive）"),
     user_id: str = Depends(get_current_user_id),
 ):
-    """轻量轮询端点：返回 conv root meta `attachments` 里 url 匹配的那条的 `preview` 字段。
+    """URL 维度的预览状态读取（轻量轮询用）。
 
-    前端在 pending 状态下轮询此端点而非拉整个 conv，避免每次重读全部消息。
-    - 找到附件且有 preview： {"preview": {...}}
-    - 找到附件但没 preview（如非视频）： {"preview": {}}
-    - 附件不存在： 404
+    sidecar 写入由 `video_preview` worker 维护；任何上下文只要拿到 URL 就能查。
+    - sidecar 命中 → `{"preview": {...}}`
+    - 未命中 → `{"preview": {}}`（语义：还没人为这个 URL 起过 preview 任务）
+
+    不强校验 URL 与 user 的归属：sidecar 内容只是"这个 COS 对象浏览器能不能直接放"
+    的元数据，不算敏感。校验需要登录态，但拿到的 URL 通常是来自页面里已经能看到的链接。
     """
-    conv_key = f"conversation:{user_id}:{conversation_id}"
-    preview = await asyncio.to_thread(_read_video_preview_state, redis_client_user, conv_key, url)
-    if preview is None:
-        raise HTTPException(status_code=404, detail="Attachment not found in conversation")
+    preview = await asyncio.to_thread(_read_url_video_preview, redis_client_user, url) or {}
     return {"preview": preview}
 
 

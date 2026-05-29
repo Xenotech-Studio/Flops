@@ -4929,7 +4929,6 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         attachments={conversationAttachmentsList}
         initialIndex={0}
         agentLabel={composerAgentLabel}
-        conversationId={conversationId}
       />
       <RegenerateConfirmModal
         open={Boolean(regenConfirmRequest)}
