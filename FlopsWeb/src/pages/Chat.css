@@ -828,14 +828,13 @@ html[data-theme='dark'] .cowriter-doc-tabs-scroll:not(.cowriter-doc-tabs-scroll-
 .cowriter-doc-tabs-scroll {
   box-sizing: border-box;
   position: relative;
-  /* 显式告诉 scroll 它的目标宽度 = N × tab-preferred + catalog（catalog 宽 = capsule 高度，圆角胶囊）；
-     上限 100% 父级，超出走横向滚动。
-     这条比 fit-content 可靠：Chrome 的 fit-content 不会从 flex 子项的 basis 读最大宽（只读内容自然宽），
-     calc 直接给出明确目标，绕过 cascade 灰色地带。N 由 JSX inline style --tab-count 传入。 */
+  /* 显式告诉 scroll 它的目标宽度 = N × tab-preferred + catalog（catalog 宽 = capsule 高度）；
+     上限 100% 父级，超出走横向滚动。N 由 JSX --tab-count 传入；catalog 宽走 --tab-catalog-w，
+     fallback 为 capsule height；外挂树场景（hideInlineTreeUI）JSX 显式覆盖为 0，避免空预留。 */
   width: min(
     100%,
     calc(
-      var(--cowriter-doc-tab-capsule-height) +
+      var(--tab-catalog-w, var(--cowriter-doc-tab-capsule-height)) +
       var(--tab-count, 1) * var(--cowriter-doc-tab-preferred-width)
     )
   );

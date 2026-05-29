@@ -1602,7 +1602,10 @@ export default function CowriterDocPane({
               <div
                 className="cowriter-doc-tabs-scroll cowriter-doc-tabs-scroll--overflowing"
                 ref={tabsScrollRef}
-                style={{ '--tab-count': ids.length }}
+                style={{
+                  '--tab-count': ids.length > 1 ? ids.length : 0,
+                  ...(hideInlineTreeUI ? { '--tab-catalog-w': '0px' } : {}),
+                }}
               >
                 {docTabsTrack}
               </div>
@@ -1611,7 +1614,10 @@ export default function CowriterDocPane({
             <div
               className="cowriter-doc-tabs-scroll"
               ref={tabsScrollRef}
-              style={{ '--tab-count': ids.length }}
+              style={{
+                '--tab-count': ids.length > 1 ? ids.length : 0,
+                ...(hideInlineTreeUI ? { '--tab-catalog-w': '0px' } : {}),
+              }}
             >
               {docTabsTrack}
             </div>
