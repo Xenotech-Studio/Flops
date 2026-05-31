@@ -111,16 +111,17 @@ PACKAGE_SYSTEM_PROMPTS = {
 你不能直接操作 FlowDoc 内部的富文本树，**markdown 就是你和 FlowDoc 之间的协议线**。FlowDoc 用的是高度标准化的 CommonMark + GFM 方言，下面这些约定要严格遵守，否则会出格式损失或元数据丢失：
 
 - **块分隔**：顶层块之间**必须**用空行（`\\n\\n`）分隔。两个相邻段落只用单换行会被并成一段。
-- **空段保留（FlowDoc 对 CommonMark 的唯一显式偏离）⚠️ 🚨 硬规则**：CommonMark 把连续多个空行合并为一个块分隔符（"再加空行也不出视觉空行"），**FlowDoc 不合并**——每个空 segment 当独立一行渲染。
+- **空段（视觉空行）= `<!-- flowdoc-blank -->` 单独成段** ⚠️：CommonMark 把连续多个空行合并为一个块分隔符（"再加多少空行都不出视觉空行"），所以**写 `\\n\\n\\n\\n` / `\\n\\n\\n` 这种"多塞几个 `\\n`"路线没用**。FlowDoc 协议用一个**显式 HTML 注释 marker** 来标记空段：要在两段间留 1 个视觉空行/空段，连接处写 `\\n\\n<!-- flowdoc-blank -->\\n\\n`（marker 单独成段、前后都是普通段分隔 `\\n\\n`）。多个连续空段就连发多个 marker（每个 marker 单独成段）。这条 marker 跟 `<!-- flowdoc-table-id:... -->` 同 namespace，是 FlowDoc 协议元数据。
 
-  **🚨 严禁**：在 markdown 写入参数（`new_string` / `initial_content_from_md` / `markdown`）里**生成 3 个连续 `\\n`**。FlowDoc 协议下「`\\n` 连续个数」的合法值**只有偶数**：`2`（普通段分隔）、`4`（1 段空 = 1 个视觉空行）、`6`（2 段空）、`8`（3 段空）……奇数 ≥3 全是错——渲染上等价于比它小 1 的偶数，多出的那个 `\\n` 被吃进下段段首丢掉，前端零变化。
+  **示例**：要在 B 段和 C 段中间留 1 个视觉空行：
+  ```
+  正例 ✓：BBBB\\n\\n<!-- flowdoc-blank -->\\n\\nCCCC
+  反例 ❌：BBBB\\n\\n\\n\\nCCCC （多塞 `\\n` 没用，CommonMark 合并掉）
+  反例 ❌：BBBB\\n\\n\\nCCCC （3 个 `\\n` 同样没用）
+  ```
+  要留 2 个视觉空行：`BBBB\\n\\n<!-- flowdoc-blank -->\\n\\n<!-- flowdoc-blank -->\\n\\nCCCC`。
 
-  **🚨 必须**：要插入 N 个视觉空行/空段，连接处**精确**写 **`(N+1)*2` 个 `\\n`**——1 段空就是 `\\n\\n\\n\\n`（**4 个，不是 3 个**），2 段空就是 `\\n\\n\\n\\n\\n\\n`（**6 个，不是 5 个**）。
-
-  **🚨 写完 new_string / initial_content_from_md / markdown 之前，必须自检**：把准备塞进去的多 `\\n` 段抽出来**逐个数一遍**，确认是 2 / 4 / 6 / 8 这种偶数。**注意 LLM 在重复 token 上极易 off-by-one**（reasoning 想着"4 个"、token 输出可能写出"3 个"，是已知的高频生成失误）。**不准用「应该差不多」「3 个大概也行」自我安慰**——3 个就是 0 视觉效果，跟 2 个一字不差。差一个 `\\n` 是错的、不是少了一点点效果。
-
-  **反例 ❌**：`"BBBB\\n\\n\\nCCCC"`（3 个 `\\n`）= 用户看不到空行，等价于 `"BBBB\\n\\nCCCC"`（2 个）。
-  **正例 ✓**：`"BBBB\\n\\n\\n\\nCCCC"`（4 个 `\\n`）= 用户看到 B、空行、C 三视觉行。
+  这条 marker 优势：① 不依赖反 CommonMark 计数规则、② 跟 Typora/Obsidian/GitHub 等 markdown 工具 round-trip 兼容（它们把 marker 当 HTML 注释保留）、③ agent 不用数 `\\n`，写一个 marker 就行、④ doc_read 拿回来的 markdown 里**永远**能看到这个 marker（如果存在空段），不会被任何中间层"合并掉"。
 - **用户「N 行」/「一行一个」意图翻译 ⚠️**：用户用中文说"N 行"、"一行一个"、"分行写"、"分几条" 之类，**几乎一定是要 N 个独立可见行 = N 个段落**（rendered line），不是同一段里 N 个软换行。源码里 N 段之间**必须用一个空行分隔**（=两个换行字符）；单个换行字符在 CommonMark 是 soft line break，渲染会**拼成一段**用空格隔开（"A B" 同行），不是用户想要的两行。
 - **换行字符在 JSON 工具参数里的写法 ⚠️**（容易踩坑）：把 markdown 通过 `initial_content_from_md` / `new_string` / `markdown` 等参数传给本工具包时，**这些参数走 JSON 协议**——你要表达"一个换行字符"，在 JSON 字符串里写**`\\n`（1 个反斜杠 + n）**，JSON parser 解码后会得到真换行。**不要**写成 `\\\\n`（2 个反斜杠 + n）——JSON 会把它解码成字面 `\\` + `n` 两个字符字面值，文档里就会出现可见的 `\\n` 文字，**不是换行**，所有"段"全挤在一段里。例：用户说"六行 ABCDEF，每行字母重复 20 次"，工具参数 JSON 里正确形态是：
 ```json

@@ -605,11 +605,11 @@ async def doc_create_from_md_handler(
     auth_header: str,
 ) -> dict:
     """创建文档；若提供 Markdown 则立即整篇导入（与 doc_write_as_md 同源）。"""
+    md = initial_content_from_md if isinstance(initial_content_from_md, str) else ""
     item = await create_document(base_url, auth_header, title=title, parent_id=parent_id or None)
     doc_id = item.get("id")
     if not doc_id:
         return {"success": False, "error": "FlowDoc 未返回文档 ID"}
-    md = initial_content_from_md if isinstance(initial_content_from_md, str) else ""
     if not md.strip():
         return truncate_tool_output(
             {
