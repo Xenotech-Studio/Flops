@@ -337,6 +337,31 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+# ---------------------------------------------------------------------------
+# 卡死诊断探针：收到 SIGUSR1 时把"所有线程"的 Python 栈 dump 到日志。
+# 用途：事件循环被同步 CPU 任务/死循环钉满 100% CPU 时（症状=nginx connect()
+# failed 111 + worker 进程 R 状态满核），执行 `kill -USR1 <worker_pid>` 即可
+# 抓到当时究竟卡在哪个函数。零运行开销（仅注册一个信号处理器，平时不采样）。
+# dump 同时写持久文件 logs/stall_traceback.log（追加，避免 screen 回滚缓冲丢栈）。
+# worker_pid 用监听 9994 的那个 python（uvicorn --reload 下是子进程），
+# 可 `ss -ltnp | grep 9994` 或 `pgrep -af 'port 9994'` 找。
+try:
+    import faulthandler as _faulthandler
+    import signal as _signal_for_dump
+
+    _STALL_DUMP_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs", "stall_traceback.log")
+    try:
+        os.makedirs(os.path.dirname(_STALL_DUMP_PATH), exist_ok=True)
+        # 进程生命周期内常开的追加句柄；faulthandler 每次收到信号往这里写一份全线程栈
+        _stall_dump_fp = open(_STALL_DUMP_PATH, "a", buffering=1)
+        _faulthandler.register(_signal_for_dump.SIGUSR1, file=_stall_dump_fp, all_threads=True)
+    except Exception:
+        # 文件不可写时退化为只往 stderr（screen）dump，至少不让注册失败
+        _faulthandler.register(_signal_for_dump.SIGUSR1, all_threads=True)
+    logger.info("faulthandler SIGUSR1 栈转储已注册（卡死时 kill -USR1 <worker_pid> 抓栈 → %s）", _STALL_DUMP_PATH)
+except Exception as _fh_err:  # 任何环境不支持都不影响主流程
+    logger.warning("faulthandler SIGUSR1 注册失败（不影响服务）: %s", _fh_err)
+
 # 会话日志：聊天请求期间将 log 写入 logs/llm_logs/<user_id>/<conversation_id>.log，不打到 stdout；
 # 记忆 steward 另写 logs/llm_logs/<user_id>/<conversation_id>_memstew.log（FLOPS_MEMORY_STEWARD_LOG=0 可关）
 _session_log_file: contextvars.ContextVar[Optional[Any]] = contextvars.ContextVar("session_log_file", default=None)
@@ -10733,52 +10758,40 @@ async def _inbox_sse_notify_sidebar_refresh(
 app_state.inbox_sidebar_refresh_emitter = _inbox_sse_notify_sidebar_refresh
 
 
-def _inbox_running_snapshot_for_user(user_id: str) -> Dict[str, bool]:
-    """Redis 中标记了 active_chat_v2_run_id 的对话 -> True（与列表 chat_v2_running 一致）。"""
-    out: Dict[str, bool] = {}
+def _inbox_snapshot_conv_pairs(user_id: str) -> List[tuple]:
+    """一次 MGET 批量取出该用户全部对话 JSON，返回 [(conv_id, conv_data_dict), ...]。
+
+    取代过去"对每个对话顺序 exists()+get() 两次同步 RTT"的写法——用户对话攒多了
+    会在调用线程上打出几百次串行 Redis 往返；这里收敛成一次 MGET。
+    注意：本函数仍是同步 Redis，调用方必须在线程池里跑（asyncio.to_thread），
+    不能直接在事件循环上调，否则照样阻塞 loop。"""
+    pairs: List[tuple] = []
     if not redis_client_user:
-        return out
+        return pairs
     conversations_key = f"conversations:{user_id}"
     try:
         conversation_ids = redis_client_user.smembers(conversations_key)
     except Exception:
-        return out
-    for raw_id in conversation_ids or []:
-        conv_id = raw_id.decode("utf-8") if isinstance(raw_id, bytes) else str(raw_id)
-        key = f"conversation:{user_id}:{conv_id}"
-        if not redis_client_user.exists(key):
-            continue
-        try:
-            conv_data = json.loads(redis_client_user.get(key))
-            if str(conv_data.get("active_chat_v2_run_id") or "").strip():
-                out[conv_id] = True
-        except Exception:
-            continue
-    return out
-
-
-def _inbox_unread_snapshot_for_user(user_id: str) -> Dict[str, bool]:
-    """Redis 中 chat_v2_unread 为真的对话（与列表 chat_v2_unread 一致）。"""
-    out: Dict[str, bool] = {}
-    if not redis_client_user:
-        return out
-    conversations_key = f"conversations:{user_id}"
+        return pairs
+    conv_ids = [
+        (raw.decode("utf-8") if isinstance(raw, bytes) else str(raw))
+        for raw in (conversation_ids or [])
+    ]
+    if not conv_ids:
+        return pairs
+    keys = [f"conversation:{user_id}:{cid}" for cid in conv_ids]
     try:
-        conversation_ids = redis_client_user.smembers(conversations_key)
+        values = redis_client_user.mget(keys)
     except Exception:
-        return out
-    for raw_id in conversation_ids or []:
-        conv_id = raw_id.decode("utf-8") if isinstance(raw_id, bytes) else str(raw_id)
-        key = f"conversation:{user_id}:{conv_id}"
-        if not redis_client_user.exists(key):
+        return pairs
+    for cid, val in zip(conv_ids, values):
+        if not val:  # key 不存在 -> None，等价于旧逻辑的 exists() 为假，跳过
             continue
         try:
-            conv_data = json.loads(redis_client_user.get(key))
-            if conv_data.get("chat_v2_unread"):
-                out[conv_id] = True
+            pairs.append((cid, json.loads(val)))
         except Exception:
             continue
-    return out
+    return pairs
 
 
 @app.websocket("/api/ws/executor")
@@ -13487,8 +13500,21 @@ async def conversations_inbox_stream(user_id: str = Depends(get_current_user_id)
     使用 GET + 标准 SSE，前端可用 fetch + ReadableStream 携带 Bearer（EventSource 无法自定义头）。
     未连接本条流的客户端仍可仅用 GET /api/conversations 的 chat_v2_running 字段（轮询/事件刷新）。"""
     async def event_stream():
-        snap_run = _inbox_running_snapshot_for_user(user_id)
-        snap_unread = _inbox_unread_snapshot_for_user(user_id)
+        # 同步 Redis 快照走线程池，避免在事件循环上对该用户全部对话做批量读时阻塞 loop
+        # （否则对话多的用户每开一个标签页/SSE 重连都会把整个 worker 卡住，表现为 nginx
+        # connect() failed 111 + 进程满核）。与 _redis_get_conversation_json_for_api 同款处理。
+        # 一次 MGET 同时算出 running / unread 两份，避免重复取数。
+        def _both_snapshots() -> tuple:
+            run_out: Dict[str, bool] = {}
+            unread_out: Dict[str, bool] = {}
+            for conv_id, conv_data in _inbox_snapshot_conv_pairs(user_id):
+                if str(conv_data.get("active_chat_v2_run_id") or "").strip():
+                    run_out[conv_id] = True
+                if conv_data.get("chat_v2_unread"):
+                    unread_out[conv_id] = True
+            return run_out, unread_out
+
+        snap_run, snap_unread = await asyncio.to_thread(_both_snapshots)
         yield f"data: {json.dumps({'type': 'inbox_snapshot', 'running': snap_run, 'unread': snap_unread}, ensure_ascii=False)}\n\n"
         q = await _inbox_sse_register(user_id)
         try:
