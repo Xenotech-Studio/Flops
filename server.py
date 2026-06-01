@@ -2892,7 +2892,10 @@ async def execute_tool(
                             auth_header=auth_header,
                         )
                         if isinstance(result, dict) and result.get("success"):
-                            _flowdoc_clear_read_ok(user_id, conversation_id, doc_id)
+                            # 门禁有效期 = 一次 agent 循环，而非一次编辑：写成功后刷新（而非清除）read-ok，
+                            # 让同一循环里后续顺序/批量的编辑不再被 coerce 成 doc_read。anti-hallucination
+                            # 仍由"首次写入前 gate 不存在即拦截、强制先 doc_read"保证。
+                            _flowdoc_mark_read_ok(user_id, conversation_id, doc_id)
             elif function_name == "doc_edit_as_md":
                 base_url, auth_header = _get_flowdoc_config(
                     user_id, conversation_id, flops_authorization=flops_authorization
@@ -2931,7 +2934,8 @@ async def execute_tool(
                                 handler_kwargs["suffix"] = spec["suffix"]
                             result = await handler(**handler_kwargs)
                             if isinstance(result, dict) and result.get("success"):
-                                _flowdoc_clear_read_ok(user_id, conversation_id, doc_id)
+                                # 见 doc_write_as_md 处说明：编辑成功刷新门禁，有效期跨整个 agent 循环
+                                _flowdoc_mark_read_ok(user_id, conversation_id, doc_id)
             elif function_name == "doc_patch_as_md":
                 base_url, auth_header = _get_flowdoc_config(
                     user_id, conversation_id, flops_authorization=flops_authorization
@@ -2954,7 +2958,8 @@ async def execute_tool(
                             auth_header=auth_header,
                         )
                         if isinstance(result, dict) and result.get("success"):
-                            _flowdoc_clear_read_ok(user_id, conversation_id, doc_id)
+                            # 见 doc_write_as_md 处说明：编辑成功刷新门禁，有效期跨整个 agent 循环
+                            _flowdoc_mark_read_ok(user_id, conversation_id, doc_id)
             elif function_name == "doc_attach_file_from_url":
                 base_url, auth_header = _get_flowdoc_config(
                     user_id, conversation_id, flops_authorization=flops_authorization

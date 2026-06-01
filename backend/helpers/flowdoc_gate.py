@@ -115,8 +115,8 @@ def _flowdoc_require_recent_read(user_id: str, conversation_id: str, doc_id: str
     except Exception:
         return None
     return (
-        "尚未对本 doc_id 在本对话中成功执行 doc_read，或上一轮 write/edit 后需要重新读取。"
-        "请先调用 doc_read，再执行 doc_write_as_md / doc_edit_as_md。"
+        "尚未对本 doc_id 在本对话中成功执行 doc_read。请先调用 doc_read，再执行 "
+        "doc_write_as_md / doc_edit_as_md。（读一次即可，同一编辑过程里后续的连续/批量编辑无需重复 doc_read。）"
     )
 
 
