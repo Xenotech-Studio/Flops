@@ -3,6 +3,8 @@
     "version": "0.1.8",
     "date": "2026-06-01",
     "changes": [
+      "FlowDoc 编辑健壮性：行内 code / 表格 cell 的反引号·反斜杠 round-trip 不再随每次编辑增殖塌缩（导出转义+导入不卸的不对称根因）",
+      "FlowDoc 编辑门禁有效期从一次编辑放宽到一次 agent 循环（批量/连续编辑不再被吞成 doc_read）；old_string 反斜杠过度转义加折半兜底",
       "新增供应商 百炼订阅（Token Plan 团队版）：11 个文本模型，专属 maas 口直连不走代理",
       "doc_read 等豁免 tool soft-trim：长文档不再被截头尾，agent 拼 old_string 不再脑补中段",
       "regenerate 长对话防误回退：FE 窗口局部 user 序号在 send 边界补全成全局",
