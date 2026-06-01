@@ -19,6 +19,7 @@ import {
   USAGE_HINT_INLINE_ELLIPSIS_CLASS,
   resolveContextCompressDividerPlacement,
   RegenerateConfirmModal,
+  BranchConfirmModal,
   FlowDocItemMetaProvider,
   ChatScrollRootContext,
   ConversationAttachmentsContext,
@@ -537,6 +538,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   /** 重新回复非最新 user 命中 server 409 安全闸时，弹出确认对话框；null = 关闭。
    *  shape: { detail: {...}, afterUserIndex, editedPayload, convId } */
   const [regenConfirmRequest, setRegenConfirmRequest] = useState(null);
+  /** 分支续聊前的二次确认；null = 关闭。shape: { convOverride, title, messageCount } */
+  const [branchConfirmRequest, setBranchConfirmRequest] = useState(null);
   /** server SIGTERM 期间 push 的 v2_reload_pending 事件触发：消息流末尾显示「服务器热更新中」banner，
    *  reconnect fetch 200 OK 后自动清除。 */
   const [reloadPending, setReloadPending] = useState(false);
@@ -2548,11 +2551,15 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
    * 成功后: 缓存 K_child / navigate 到新 cid。
    */
   const handleContinueConversation = useCallback(
-    async (convOverride) => {
+    async (convOverride, targetWin) => {
+      // targetWin：调用方（确认弹窗）在用户手势内预开的空白标签页，规避 await 后 window.open
+      // 被弹窗拦截；任一失败路径都要把它关掉，成功则把它导航到新对话。
+      const failWin = () => { try { targetWin?.close(); } catch { /* ignore */ } };
       const src = convOverride || conversation;
       const srcId = src?.id || (convOverride ? null : conversationId);
       if (!srcId) {
         alert('对话未就绪，无法续聊');
+        failWin();
         return null;
       }
       const srcTitle = (src?.title || '').trim() || '新对话';
@@ -2568,6 +2575,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
           const blob = src?.k_conv_blob;
           if (!blob) {
             alert('加密对话续聊失败：本机缺少 K_conv 且 conv 无 k_conv_blob');
+            failWin();
             return null;
           }
           try {
@@ -2577,6 +2585,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
             setCachedKConv(srcId, kParent);
           } catch (e) {
             alert(`加密对话续聊失败：派生 K_parent 失败：${e?.message || e}`);
+            failWin();
             return null;
           }
         }
@@ -2602,6 +2611,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
           }
         } catch (e) {
           alert(`加密对话续聊失败：${e?.message || e}`);
+          failWin();
           return null;
         }
       } else {
@@ -2626,6 +2636,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         newConv = await res.json();
       } catch (e) {
         alert(`续聊失败：${e?.message || e}`);
+        failWin();
         return null;
       }
 
@@ -2637,13 +2648,45 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       // 触发侧栏列表刷新
       try { window.dispatchEvent(new Event('conversation-updated')); } catch { /* ignore */ }
 
-      // 跳到新对话
+      // 在新标签页打开新分支对话（原页不跳转）。加密 child 的 K_conv 新标签会从
+      // 持久化的 k_child_blob 现场派生，不依赖本页内存缓存。
       if (newConv?.id) {
-        navigate(`/c/${newConv.id}`);
+        const url = `/c/${encodeURIComponent(newConv.id)}`;
+        if (targetWin) {
+          try { targetWin.location.replace(url); } catch { window.open(url, '_blank', 'noopener,noreferrer'); }
+        } else {
+          window.open(url, '_blank', 'noopener,noreferrer');
+        }
+      } else {
+        failWin();
       }
       return newConv;
     },
-    [conversation, conversationId, getAuthHeaders, navigate],
+    [conversation, conversationId, getAuthHeaders],
+  );
+
+  /**
+   * 续聊入口（侧栏行 / header ⋯ 菜单）统一先弹二次确认，避免误点 —— 该按钮紧挨
+   * "复制诊断资料"等，容易点错。确认后才真正 fork（见 handleContinueConversation）。
+   */
+  const requestContinueConversation = useCallback(
+    (convOverride) => {
+      const src = convOverride || conversation;
+      const srcId = src?.id || (convOverride ? null : conversationId);
+      if (!srcId) {
+        alert('对话未就绪，无法续聊');
+        return;
+      }
+      const messageCount = typeof src?.message_count === 'number'
+        ? src.message_count
+        : (Array.isArray(src?.messages) ? src.messages.length : null);
+      setBranchConfirmRequest({
+        convOverride: convOverride || null,
+        title: (src?.title || '').trim(),
+        messageCount,
+      });
+    },
+    [conversation, conversationId],
   );
 
   const conversationAttachmentsList = useMemo(
@@ -4969,7 +5012,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       >
         <ConversationList
           onNewChat={handleNewChat}
-          onContinueConversation={handleContinueConversation}
+          onContinueConversation={requestContinueConversation}
           expandArchivedSignal={expandArchivedSeq}
           activeFlowtaskProjectId={routeFlowtaskProjectId}
           activeConversationId={conversationId}
@@ -5022,6 +5065,22 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
               { confirmNonLatestRegenerate: true },
             );
           }
+        }}
+      />
+      <BranchConfirmModal
+        open={Boolean(branchConfirmRequest)}
+        title={branchConfirmRequest?.title}
+        messageCount={branchConfirmRequest?.messageCount}
+        onCancel={() => setBranchConfirmRequest(null)}
+        onConfirm={() => {
+          const req = branchConfirmRequest;
+          setBranchConfirmRequest(null);
+          if (!req) return;
+          // 在用户手势内预开空白标签，规避 fetch 之后 window.open 被弹窗拦截；
+          // 续聊成功 → 导航到新对话，失败 → handleContinueConversation 内部关掉它。
+          let win = null;
+          try { win = window.open('about:blank', '_blank'); } catch { /* ignore */ }
+          void handleContinueConversation(req.convOverride, win);
         }}
       />
       <div
@@ -5158,7 +5217,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
               onOpenInfo={openConversationInfoFromHeader}
               onOpenDiag={() => setDiagModalOpen(true)}
               onUpgrade={upgradeCurrentConvToEncrypted}
-              onContinue={conversation ? () => handleContinueConversation() : undefined}
+              onContinue={conversation ? () => requestContinueConversation() : undefined}
             />
             {ADMIN_USER_IDS.includes(user?.id) && (
               <Link to="/admin" className="admin-button">
