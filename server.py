@@ -10671,9 +10671,13 @@ async def _chat_v2_abort_active_run(
 
     if task and not task.done():
         task.cancel()
-        try:
-            await asyncio.wait_for(task, timeout=60.0)
-        except asyncio.TimeoutError:
+        # 用 asyncio.wait（而非 wait_for + await task）等 worker 收尾：被 cancel 的 worker
+        # 经 _v2_worker 的 finally 抛出 CancelledError 结束，wait 不会去 result() 它、也就不会
+        # 把这个 CancelledError 重新抛出来。早先 `await asyncio.wait_for(task)` 会把 worker 的
+        # CancelledError 冒泡成本 handler 的异常，被 Starlette 当 500 —— 表现为"打断对话偶发 500"。
+        # 真正属于本请求的取消（客户端断开）仍会让 asyncio.wait 抛 CancelledError，正常向上传播。
+        _done, pending = await asyncio.wait({task}, timeout=60.0)
+        if pending:
             logger.error(
                 "[chat_v2_abort] worker 未在 60s 内结束 user=%s conv=%s run=%s",
                 user_id,
@@ -10685,11 +10689,6 @@ async def _chat_v2_abort_active_run(
             out["stopped"] = False
             out["error"] = "worker_did_not_finish_in_time"
             return out
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            # worker 内未捕获异常：仍收尾 run，避免 409
-            pass
 
     if not run.done:
         await run.finish()
