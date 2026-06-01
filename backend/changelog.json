@@ -1,8 +1,9 @@
 [
   {
     "version": "0.1.8",
-    "date": "2026-05-29",
+    "date": "2026-06-01",
     "changes": [
+      "新增供应商 百炼订阅（Token Plan 团队版）：11 个文本模型，专属 maas 口直连不走代理",
       "doc_read 等豁免 tool soft-trim：长文档不再被截头尾，agent 拼 old_string 不再脑补中段",
       "regenerate 长对话防误回退：FE 窗口局部 user 序号在 send 边界补全成全局",
       "FlowDoc 空段协议改 `<!-- flowdoc-blank -->` marker：放弃 `\\n` 计数路线（LLM off-by-one 死亡通道），改 HTML 注释 marker；跟 Typora/Obsidian/GitHub round-trip 兼容，已有文档下次 edit 自动迁移",

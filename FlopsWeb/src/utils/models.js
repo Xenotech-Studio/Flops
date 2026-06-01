@@ -9,6 +9,7 @@ export function getAllowlistProviderKeyFromModelId(modelId) {
   if (id.startsWith('deepseek/')) return 'deepseek';
   if (id.startsWith('boundlessai/')) return 'boundlessai';
   if (id.startsWith('aiprimetech/')) return 'aiprimetech';
+  if (id.startsWith('bailianplan/')) return 'bailianplan';
   return 'other';
 }
 

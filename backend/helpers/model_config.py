@@ -44,6 +44,7 @@ ARTICLE_GEN_MINI_MODEL_BY_PROVIDER = {
     "qwen": "dashscope/qwen-turbo",
     "boundlessai": "boundlessai/Pro/MiniMaxAI/MiniMax-M2.5",
     "deepseek": "deepseek/deepseek-v4-flash",
+    "bailianplan": "bailianplan/qwen3.6-flash",
     # flops：与主模型相同（见 _get_article_gen_model_for_user）
 }
 
@@ -97,6 +98,20 @@ AVAILABLE_LITELLM_MODEL_MAP = {
     "DeepSeek V4 Flash 直连": "deepseek/deepseek-v4-flash",
     "DeepSeek Chat 直连": "deepseek/deepseek-chat",
     "DeepSeek Reasoner 直连": "deepseek/deepseek-reasoner",
+    # --- 百炼订阅 Token Plan 团队版（需配置 BAILIANPLAN_API_KEY，sk-sp-* 席位密钥；按 Credits 计费）---
+    # 专属 OpenAI 兼容口 token-plan.cn-beijing.maas.aliyuncs.com；仅文本生成类（图像生成模型走独立接口，不在此列）。
+    # 模型 id 为精确字符串白名单，逐字符匹配，版本号差一个字符即不支持。
+    "百炼订阅 Qwen3.7 Max": "bailianplan/qwen3.7-max",
+    "百炼订阅 Qwen3.6 Plus": "bailianplan/qwen3.6-plus",
+    "百炼订阅 Qwen3.6 Flash": "bailianplan/qwen3.6-flash",
+    "百炼订阅 DeepSeek V4 Pro": "bailianplan/deepseek-v4-pro",
+    "百炼订阅 DeepSeek V4 Flash": "bailianplan/deepseek-v4-flash",
+    "百炼订阅 DeepSeek V3.2": "bailianplan/deepseek-v3.2",
+    "百炼订阅 Kimi K2.6": "bailianplan/kimi-k2.6",
+    "百炼订阅 Kimi K2.5": "bailianplan/kimi-k2.5",
+    "百炼订阅 GLM-5.1": "bailianplan/glm-5.1",
+    "百炼订阅 GLM-5": "bailianplan/glm-5",
+    "百炼订阅 MiniMax-M2.5": "bailianplan/MiniMax-M2.5",
     # --- BoundlessAI 政府公益（需配置 BOUNDLESSAI_API_KEY，见 docs/boundlessai-api.md）---
     "BoundlessAI MiniMax M2.5": "boundlessai/Pro/MiniMaxAI/MiniMax-M2.5",
     "BoundlessAI GLM-5": "boundlessai/Pro/zai-org/GLM-5",
@@ -238,6 +253,19 @@ MODEL_PRICE_REFERENCE = {
     "deepseek/deepseek-v4-pro": {"input": 1.74, "output": 3.48},
     "deepseek/deepseek-chat": {"input": 0.14, "output": 0.28},
     "deepseek/deepseek-reasoner": {"input": 0.14, "output": 0.28},
+    # 百炼订阅 Token Plan：实际按 Credits 从套餐额度抵扣（非按 token $ 计费），
+    # 下列 $/M 仅借各模型公开口径做用量估算占位，账单以阿里云 Credits 为准。
+    "bailianplan/qwen3.7-max": {"input": 2.50, "output": 7.50},
+    "bailianplan/qwen3.6-plus": {"input": 0.20, "output": 0.60},
+    "bailianplan/qwen3.6-flash": {"input": 0.08, "output": 0.20},
+    "bailianplan/deepseek-v4-pro": {"input": 1.74, "output": 3.48},
+    "bailianplan/deepseek-v4-flash": {"input": 0.14, "output": 0.28},
+    "bailianplan/deepseek-v3.2": {"input": 0.26, "output": 0.38},
+    "bailianplan/kimi-k2.6": {"input": 0.80, "output": 3.50},
+    "bailianplan/kimi-k2.5": {"input": 0.60, "output": 2.50},
+    "bailianplan/glm-5.1": {"input": 1.05, "output": 3.50},
+    "bailianplan/glm-5": {"input": 0.60, "output": 2.20},
+    "bailianplan/MiniMax-M2.5": {"input": 0.30, "output": 1.20},
     # BoundlessAI 政府公益项目，所有模型免费
     "boundlessai/Pro/MiniMaxAI/MiniMax-M2.5": 0,
     "boundlessai/Pro/zai-org/GLM-5": 0,
@@ -436,6 +464,7 @@ _ALLOWLIST_PROVIDER_CATALOG_RAW = (
     ("deepseek", "DeepSeek 官方 API"),
     ("boundlessai", "BoundlessAI"),
     ("aiprimetech", "aiprime"),
+    ("bailianplan", "百炼订阅"),
     ("flops", "Flops Resource Node"),
     ("other", "其他"),
 )
@@ -480,6 +509,8 @@ def _get_allowlist_provider_key(model_id: str) -> str:
         return "boundlessai"
     if mid.startswith("aiprimetech/"):
         return "aiprimetech"
+    if mid.startswith("bailianplan/"):
+        return "bailianplan"
     return "other"
 
 
