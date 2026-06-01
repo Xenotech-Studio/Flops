@@ -1389,7 +1389,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     let latest = null;
     for (let i = currentAssistantBlocks.length - 1; i >= 0; i--) {
       const b = currentAssistantBlocks[i];
-      if (b.type !== 'tool' || b.tool_name !== 'create_doc_from_md') continue;
+      if (b.type !== 'tool' || b.tool_name !== 'doc_create_from_md') continue;
       if (b.status === 'completed') continue;
       const idx = typeof b.index === 'number' ? b.index : 0;
       const pendingId = makeCowriterCreateDraftDocId(cid, idx);
@@ -1545,7 +1545,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     const cid = String(conversationId || '').trim();
     if (!cid) return;
     for (const b of currentAssistantBlocks) {
-      if (b.type !== 'tool' || b.tool_name !== 'create_doc_from_md' || b.status !== 'completed') continue;
+      if (b.type !== 'tool' || b.tool_name !== 'doc_create_from_md' || b.status !== 'completed') continue;
       const idx = typeof b.index === 'number' ? b.index : -1;
       if (idx < 0) continue;
       const pendingId = makeCowriterCreateDraftDocId(cid, idx);
@@ -1599,14 +1599,14 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     const cid = String(conversationId || '').trim();
     if (!cid) return;
     for (const b of currentAssistantBlocks) {
-      if (b.type !== 'tool' || b.tool_name !== 'delete_doc' || b.status !== 'completed') continue;
+      if (b.type !== 'tool' || b.tool_name !== 'doc_delete' || b.status !== 'completed') continue;
       const r = b.result;
       if (!r || typeof r !== 'object') continue;
       const deletedRaw = r.deleted;
       if (!Array.isArray(deletedRaw) || deletedRaw.length === 0) continue;
       const idx = typeof b.index === 'number' ? b.index : -1;
       const settleKey =
-        idx >= 0 ? `${cid}:${idx}:delete_doc` : `${cid}:delete_doc:${JSON.stringify(deletedRaw)}`;
+        idx >= 0 ? `${cid}:${idx}:doc_delete` : `${cid}:doc_delete:${JSON.stringify(deletedRaw)}`;
       if (deleteDocCowriterSettledRef.current.has(settleKey)) continue;
       deleteDocCowriterSettledRef.current.add(settleKey);
       const ids = [...new Set(deletedRaw.map((x) => String(x || '').trim()).filter(Boolean))];
@@ -1753,7 +1753,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
 
   /**
    * 用户从 FlowDoc 文档树挑了一篇 → 创建一条 flowdoc_full 指针引用。
-   * 不在前端拉文档正文：模型若需要读会自己调 read_doc(doc_id)，避免炸上下文。
+   * 不在前端拉文档正文：模型若需要读会自己调 doc_read(doc_id)，避免炸上下文。
    */
   const insertFlowDocReferenceInComposer = useCallback((docId, label) => {
     const id = typeof docId === 'string' ? docId.trim() : '';
