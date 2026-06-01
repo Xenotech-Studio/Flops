@@ -3233,6 +3233,7 @@ try:
     BOUNDLESSAI_API_KEY = getattr(_config, "BOUNDLESSAI_API_KEY", os.getenv("BOUNDLESSAI_API_KEY", ""))
     AIPRIMETECH_API_KEY = getattr(_config, "AIPRIMETECH_API_KEY", os.getenv("AIPRIMETECH_API_KEY", ""))
     DEEPSEEK_API_KEY = getattr(_config, "DEEPSEEK_API_KEY", os.getenv("DEEPSEEK_API_KEY", ""))
+    BAILIANPLAN_API_KEY = getattr(_config, "BAILIANPLAN_API_KEY", os.getenv("BAILIANPLAN_API_KEY", ""))
 
     # LLM 调用落盘日志：只读 config.py，不读环境变量（debug 用）
     FLOPS_DEBUG_LLM_LOGS = bool(getattr(_config, "FLOPS_DEBUG_LLM_LOGS", False))
@@ -3249,6 +3250,7 @@ except ImportError:
     BOUNDLESSAI_API_KEY = os.getenv("BOUNDLESSAI_API_KEY", "")
     AIPRIMETECH_API_KEY = os.getenv("AIPRIMETECH_API_KEY", "")
     DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY", "")
+    BAILIANPLAN_API_KEY = os.getenv("BAILIANPLAN_API_KEY", "")
 
 
 # 开发: uvicorn server:app --host 0.0.0.0 --port 8300 --reload
