@@ -105,6 +105,7 @@ export function coalesceAssistantTurn(messages) {
             status: 'completed',
             arguments: args,
             result,
+            tool_call_id: (tc && tc.id) || null,
           });
         }
         i += 1 + toolCalls.length;
@@ -397,6 +398,7 @@ function buildPreMergeBlocksWithRawStarts(group) {
             status: 'completed',
             arguments: args,
             result,
+            tool_call_id: (tc && tc.id) || null,
           });
           starts.push(toolRawIdx);
         }

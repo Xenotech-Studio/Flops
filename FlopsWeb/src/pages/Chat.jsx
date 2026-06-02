@@ -25,6 +25,7 @@ import {
   ConversationAttachmentsContext,
   ConversationAgentLabelContext,
   ConversationIdContext,
+  ToolCardDiagContext,
   // 客户端消息加密层 —— 从 userSystem 搬出来后由 chat-ui 维护
   // (K_conv / K_agent 派生、缓存、消息字段解密、SSE encrypted_chunk 透传解密、
   //  以及拉对话后的 orchestration helper decryptIncomingConvIfNeeded)
@@ -45,7 +46,9 @@ import {
   getCachedKAgent,
   clearCachedKAgent,
   base64ToBytes,
+  bytesToBase64,
 } from '../flops-chat-ui';
+import { encodeDiagBlob } from '../utils/diagBlob.js';
 import '../flops-chat-ui/chat-ui.css';
 import {
   rawMessagesToLocal,
@@ -2517,6 +2520,54 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     }
     return m.size > 0 ? m : null;
   }, [conversation?.attachments]);
+
+  // 工具卡片右键「复制诊断信息」：与对话级诊断同格式的 blob，额外带定位字段（消息 index、
+  // block index、tool_call_id、tool_name、status…）。cardKey 形如 msg-tool-<msgIdx>-<blockIdx>。
+  const buildToolDiag = useCallback(({ block, cardKey } = {}) => {
+    try {
+      const convId = String(conversation?.id || conversationId || '').trim();
+      // cardKey 两种形态：持久化 msg-<msgIdx>-tool-<blockIdx>；直播中 stream-tool-<blockIdx>
+      // 或 stream-cont-tool-<blockIdx>。解析出 index；原始 card_key 始终带上作为兜底定位
+      //（tool_call_id 才是最可靠的锚）。
+      const mk = String(cardKey || '');
+      let messageIndex = null;
+      let blockIndex = null;
+      let liveStreaming = false;
+      let mm;
+      if ((mm = mk.match(/^msg-(\d+)-tool-(\d+)$/))) {
+        messageIndex = Number(mm[1]);
+        blockIndex = Number(mm[2]);
+      } else if ((mm = mk.match(/^stream(?:-cont)?-tool-(\d+)$/))) {
+        blockIndex = Number(mm[1]);
+        liveStreaming = true;
+      }
+      const { userId } = authStorage.get() || {};
+      const payload = {
+        schema_version: 1,
+        kind: 'tool_call',
+        conv_id: convId || null,
+        user_id: userId || null,
+        bound_agent_id: String(conversation?.bound_agent_id || '').trim() || null,
+        exported_at: new Date().toISOString(),
+        card_key: mk || null,
+        message_index: messageIndex,
+        block_index: blockIndex,
+        tool_name: block?.tool_name || null,
+        tool_status: block?.status || null,
+        tool_call_id: block?.tool_call_id || null,
+      };
+      if (liveStreaming) payload.live_streaming = true;
+      if (Number.isInteger(block?.index)) payload.tool_block_index = block.index;
+      if (conversation?.encrypted && convId) {
+        const kConv = getCachedKConv(convId);
+        if (kConv) payload.k_conv_b64 = bytesToBase64(kConv);
+      }
+      return encodeDiagBlob(payload);
+    } catch (e) {
+      console.error('[diag] build tool diag failed:', e);
+      return null;
+    }
+  }, [conversation, conversationId]);
 
   const openConversationInfoFromHeader = useCallback(() => {
     if (!conversationId || conversationFetchLoading || !conversation) return;
@@ -5366,6 +5417,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
               <ConversationAttachmentsContext.Provider value={conversationAttachmentsMap}>
               <ConversationAgentLabelContext.Provider value={composerAgentLabel}>
               <ConversationIdContext.Provider value={conversationId || ""}>
+              <ToolCardDiagContext.Provider value={buildToolDiag}>
               <div className="chat-messages" ref={chatMessagesScrollRef}>
                 <div className="chat-messages-inner">
                   {messageWindowMeta?.hasOlder ? (
@@ -5422,6 +5474,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                   ) : null}
                 </div>
               </div>
+              </ToolCardDiagContext.Provider>
               </ConversationIdContext.Provider>
               </ConversationAgentLabelContext.Provider>
               </ConversationAttachmentsContext.Provider>
