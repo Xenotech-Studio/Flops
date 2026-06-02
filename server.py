@@ -6549,17 +6549,18 @@ LOCAL_EXECUTOR_TOOLS = [
         "type": "function",
         "function": {
             "name": "local_edit_file",
-            "description": "对本地文件做精确替换：在文件中找到与 old_string/oldText 完全一致的一段文本，替换为 new_string/newText。用于小范围修改。路径用 path 或 file_path；old 与 new 可用 old_string/new_string 或 oldText/newText。new 可为空表示删除该段。",
+            "description": "对本地文件做精确替换：在文件中找到与 old_string/oldText 完全一致的一段文本，替换为 new_string/newText。用于小范围修改。路径用 path 或 file_path；old 与 new 可用 old_string/new_string 或 oldText/newText。new 可为空表示删除该段。**old_string 必须在文件内唯一**——若出现多次会直接报错（回报命中次数），此时应在 old_string 里加上更多周边上下文使其唯一，或传 replace_all=true 替换全部。new_string 不得与 old_string 完全相同。成功返回里带 replaced_count / match_lines（命中行号）/ diff（unified diff），据此确认改动是否落在预期位置。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "device_id": {"type": "string", "description": "可选。目标执行端ID（device_id）。不填则使用当前会话绑定的设备。"},
                     "path": {"type": "string", "description": "文件路径（相对工作区根目录或绝对路径）"},
                     "file_path": {"type": "string", "description": "与 path 同义，二选一即可"},
-                    "old_string": {"type": "string", "description": "要替换的精确原文（必须与文件内连续片段完全一致）"},
+                    "old_string": {"type": "string", "description": "要替换的精确原文（必须与文件内连续片段完全一致，且在文件内唯一；不唯一会报错）"},
                     "oldText": {"type": "string", "description": "与 old_string 同义，二选一即可"},
-                    "new_string": {"type": "string", "description": "替换后的内容，可为空表示删除该段"},
-                    "newText": {"type": "string", "description": "与 new_string 同义，二选一即可"}
+                    "new_string": {"type": "string", "description": "替换后的内容，可为空表示删除该段；不得与 old_string 完全相同"},
+                    "newText": {"type": "string", "description": "与 new_string 同义，二选一即可"},
+                    "replace_all": {"type": "boolean", "description": "默认 false。为 true 时替换文件内 old_string 的全部出现；用于批量改名等场景。false 时若 old_string 不唯一会报错。"}
                 },
                 "required": []
             }
