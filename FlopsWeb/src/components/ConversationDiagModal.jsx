@@ -9,9 +9,8 @@ import {
   getCachedKConv,
   setCachedKAgent,
 } from '../flops-chat-ui';
+import { encodeDiagBlob } from '../utils/diagBlob.js';
 import './ConversationDiagModal.css';
-
-const DIAG_BLOB_PREFIX = 'flops-diag:v1:';
 
 function _buildDiagBlob({ convId, userId, boundAgentId, kConvBytes, kAgentBytes }) {
   const payload = {
@@ -23,8 +22,7 @@ function _buildDiagBlob({ convId, userId, boundAgentId, kConvBytes, kAgentBytes 
   };
   if (kConvBytes) payload.k_conv_b64 = bytesToBase64(kConvBytes);
   if (kAgentBytes) payload.k_agent_b64 = bytesToBase64(kAgentBytes);
-  const jsonBytes = new TextEncoder().encode(JSON.stringify(payload));
-  return DIAG_BLOB_PREFIX + bytesToBase64(jsonBytes);
+  return encodeDiagBlob(payload);
 }
 
 function _resolveKAgentForAgent(agentId, agentProfile) {
