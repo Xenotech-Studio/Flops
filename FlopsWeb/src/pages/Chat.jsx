@@ -2360,22 +2360,32 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     return [];
   }, [modelConfigSnapshot]);
 
+  /** 当前生效的模型（对话级）：开了对话用该对话的 model；草稿（无对话）用用户默认模型。
+   *  对话的 model 已不在可切换列表（如供应商被移出 allowlist）时回退用户默认——与后端 get_conversation_model 一致。 */
+  const effectiveSelectedModel = useMemo(() => {
+    const userDefault = modelConfigSnapshot.selected_model || '';
+    if (!conversationId) return userDefault;
+    const convModel = String(conversation?.model || '').trim();
+    if (convModel && modelOptions.some((o) => o.value === convModel)) return convModel;
+    return userDefault;
+  }, [conversationId, conversation, modelConfigSnapshot.selected_model, modelOptions]);
+
   const selectedModelLabel = useMemo(() => {
-    const sel = modelConfigSnapshot.selected_model;
+    const sel = effectiveSelectedModel;
     if (!sel) return '模型';
     const found = modelOptions.find((o) => o.value === sel);
     if (found) return found.label;
     return modelConfigSnapshot.selected_model_label || sel;
-  }, [modelConfigSnapshot, modelOptions]);
+  }, [effectiveSelectedModel, modelConfigSnapshot, modelOptions]);
 
-  /** 当前选中模型在 thinking 维度可下发的强度档（由 server /models/config 返回）。 */
+  /** 当前生效模型在 thinking 维度可下发的强度档（由 server /models/config 返回）。 */
   const currentThinkingStrengths = useMemo(() => {
-    const sel = modelConfigSnapshot.selected_model;
+    const sel = effectiveSelectedModel;
     if (!sel) return [];
     const m = modelConfigSnapshot.model_thinking_strengths || {};
     const arr = m[sel];
     return Array.isArray(arr) ? arr : [];
-  }, [modelConfigSnapshot]);
+  }, [effectiveSelectedModel, modelConfigSnapshot]);
 
   /** 该模型的"最贴近 auto"默认强度：adaptive > medium > high > low > enabled。
    *  挑不出的（如纯 always-on / 不支持 thinking）返回 null。 */
@@ -2391,13 +2401,43 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
    *  这避免"在 Claude 上选了 high，切到 Gemini 后还显示 high 但其实是 effort=high"的歧义。 */
   useEffect(() => {
     setThinkingStrength(defaultThinkingStrength);
-  }, [modelConfigSnapshot.selected_model, defaultThinkingStrength]);
+  }, [effectiveSelectedModel, defaultThinkingStrength]);
 
   const handleSelectModel = useCallback(
     async (modelId) => {
       const model = String(modelId || '').trim();
       if (!model) return;
       setModelMenuOpen(false);
+      const cid = String(conversationId || '').trim();
+      // 开了对话：只改这个对话的模型（对话级覆盖，可中途切换），不动用户默认
+      if (cid) {
+        const prevModel = String(conversation?.model || '').trim();
+        if (model === prevModel) return;
+        setConversation((c) => (c ? { ...c, model } : c));
+        try {
+          const res = await fetch(`${API_BASE}/models/select`, {
+            method: 'POST',
+            headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+            body: JSON.stringify({ model, conversation_id: cid }),
+          });
+          if (!res.ok) {
+            const errText = await res.text().catch(() => '');
+            throw new Error(errText || `HTTP ${res.status}`);
+          }
+          const data = await res.json();
+          const sel = typeof data?.conversation_model === 'string' ? data.conversation_model : model;
+          setConversation((c) => (c ? { ...c, model: sel } : c));
+          // 价格表等全局映射顺带刷新（若返回），其余对话级状态不动
+          if (data?.model_price_reference && typeof data.model_price_reference === 'object') {
+            setModelConfigSnapshot((s) => ({ ...s, model_price_reference: data.model_price_reference }));
+          }
+        } catch (e) {
+          console.error(e);
+          setConversation((c) => (c ? { ...c, model: prevModel } : c));
+        }
+        return;
+      }
+      // 草稿（无对话）：改用户默认模型——它会成为新对话创建时的种子
       if (model === modelConfigSnapshot.selected_model) return;
       const snapshotBefore = modelConfigSnapshot;
       const opt = modelOptions.find((o) => o.value === model);
@@ -2457,7 +2497,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         setModelConfigSnapshot(snapshotBefore);
       }
     },
-    [modelConfigSnapshot, modelOptions, getAuthHeaders],
+    [conversationId, conversation, modelConfigSnapshot, modelOptions, getAuthHeaders],
   );
 
   const agentPickerOptions = useMemo(
@@ -5195,7 +5235,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                   content={formatUsageHoverDetail(conversation.usage_stats, {
                     currencyMode: usageCurrencyDisplay,
                     modelPriceReference: modelConfigSnapshot.model_price_reference,
-                    selectedModelId: modelConfigSnapshot.selected_model,
+                    selectedModelId: effectiveSelectedModel,
                     scope: 'conversation',
                   })}
                   placement="below"
@@ -5601,7 +5641,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                               menuRef={modelMenuRef}
                               isOpen={modelMenuOpen}
                               onOpenChange={setModelMenuOpen}
-                              selectedModel={modelConfigSnapshot.selected_model || ''}
+                              selectedModel={effectiveSelectedModel || ''}
                               selectedModelLabel={selectedModelLabel}
                               options={modelOptions}
                               modelPriceReference={modelConfigSnapshot.model_price_reference}

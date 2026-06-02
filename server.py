@@ -109,6 +109,7 @@ from helpers.model_config import (  # noqa: E402
     get_user_allowlist,
     get_user_provider_allowlist,
     get_user_selected_model,
+    get_conversation_model,
     _get_article_gen_model_for_user,
     get_model_config_payload,
     _get_enabled_models_for_user,
@@ -2619,7 +2620,7 @@ async def execute_tool(
                 if isinstance(arguments, dict):
                     q = str(arguments.get("query") or "").strip()
                     u = str(arguments.get("url") or "").strip()
-                main_model_id = get_user_selected_model(user_id)
+                main_model_id = get_conversation_model(user_id, conversation_id=conversation_id)
                 result = await memory_recall_handler(
                     query=q,
                     url=u,
@@ -2710,7 +2711,7 @@ async def execute_tool(
                 )
             elif function_name in ("search_engine", "read_page_subagent"):
                 # 读页/搜索筛选用「与主模型同供应商」的小快模型 + 对应 Key（勿用主模型 ID + OpenRouter Key）
-                _b = auxiliary_task_litellm_bundle(get_user_selected_model(user_id) or "", "web_read")
+                _b = auxiliary_task_litellm_bundle(get_conversation_model(user_id, conversation_id=conversation_id) or "", "web_read")
                 if isinstance(arguments, dict):
                     args = dict(arguments)
                     if function_name == "search_engine" and "queries" not in args and "query" in args:
@@ -13108,6 +13109,8 @@ async def create_conversation(
         "opened_tool_packages": [],
         "bound_device_id": x_flops_device_id or None,
         "active_device_id": x_flops_device_id or None,
+        # 对话级模型：用「用户默认模型」做种子；此后本对话可在 picker 里各自切换（对话级覆盖）
+        "model": get_user_selected_model(user_id),
     }
 
     # Phase 0 加密对话字段（additive）：client 把 K_conv 用 K_user 包好的 base64 blob
@@ -13769,6 +13772,7 @@ def _merge_conv_meta_from_redis_meta_key(conversation: dict, r: Redis, key: str)
         "active_skill_meta",
         "active_skill_prompt",
         "flowtask_project_id",
+        "model",
     ):
         if mk in meta:
             conversation[mk] = meta[mk]
@@ -14865,7 +14869,7 @@ async def chat_stream(
 
         # 对话内上下文压缩（可选）：与逐条 messages 共存，仅影响下方 LLM 投影。
         # 软上限：超过则异步派发压缩（已有任务则跳过）；硬上限：须排空压缩后再调主模型。
-        main_model_for_compress = get_user_selected_model(user_id)
+        main_model_for_compress = get_conversation_model(user_id, conversation)
         _primary_cc = _estimate_chat_primary_system_prompt_chars(redis_client_user, user_id, conversation)
         if _primary_cc is None:
             _primary_cc = 0
@@ -15002,7 +15006,7 @@ async def chat_stream(
                         f"[{request_id}] {get_time_offset(request_start_time)} 中断后保存对话到 Redis 失败: {e}"
                     )
 
-            model_for_user = get_user_selected_model(user_id)
+            model_for_user = get_conversation_model(user_id, conversation)
             usage_session = ConversationUsageTracker(MODEL_PRICE_REFERENCE)
             _usage_ctx_token = set_conversation_usage_tracker(usage_session)
             # 主对话与管理端能力测试共用 common.proxy_config.llm_proxy_env_for_model：
@@ -15142,8 +15146,8 @@ async def chat_stream(
                             f"[{request_id}] {get_time_offset(request_start_time)} 已达到最大步数 {MAX_STEPS}，结束工具调用循环"
                         )
                         break
-                    # 每步刷新选用模型：多轮对话间用户可能切换模型；同 run 内多步也按当前 Redis 偏好累计到 by_model
-                    model_for_user = get_user_selected_model(user_id)
+                    # 每步刷新选用模型：对话级模型可在多轮间切换；同 run 内多步也按当前对话模型累计到 by_model
+                    model_for_user = get_conversation_model(user_id, conversation)
                     if is_conversation_cancelled(user_id, conversation_id):
                         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 对话被取消，结束当前响应")
                         messages.append({"role": "assistant", "content": _CHAT_INTERRUPT_MARK})
