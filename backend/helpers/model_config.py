@@ -61,6 +61,9 @@ AVAILABLE_LITELLM_MODEL_MAP = {
     "Claude Haiku 4.5": "openrouter/anthropic/claude-haiku-4.5",
     "Claude Opus 4.5": "openrouter/anthropic/claude-opus-4.5",
     # --- AI Prime Tech 文本模型（查表与维护见上方「AI Prime Tech」说明）---
+    # 4.7 / 4.8 的模型 id 按 4.6 同款连字符规律盲猜（claude-opus-4-7 / -4-8），首次调用若 404 需照 AIPrimeTech 实际清单订正
+    "AIPrime Claude Opus 4.8": "aiprimetech/claude-opus-4-8",
+    "AIPrime Claude Opus 4.7": "aiprimetech/claude-opus-4-7",
     "AIPrime Claude Opus 4.6": "aiprimetech/claude-opus-4-6",
     "AIPrime Claude Sonnet 4.6": "aiprimetech/claude-sonnet-4-6",
     "AIPrime Claude Haiku 4.5": "aiprimetech/claude-haiku-4-5-20251001",
@@ -266,6 +269,11 @@ MODEL_PRICE_REFERENCE = {
     "bailianplan/glm-5.1": {"input": 1.05, "output": 3.50},
     "bailianplan/glm-5": {"input": 0.60, "output": 2.20},
     "bailianplan/MiniMax-M2.5": {"input": 0.30, "output": 1.20},
+    # AIPrimeTech 直连 Anthropic（$/M；input/output 由账单实测反推，约为 Anthropic 标牌价 ~14.67%，以账单为准）
+    # 4.7 / 4.8 同属 Opus 档，沿用 4.6 实测单价占位，待各自账单实测后订正
+    "aiprimetech/claude-opus-4-8": {"input": 2.20, "output": 11.00},
+    "aiprimetech/claude-opus-4-7": {"input": 2.20, "output": 11.00},
+    "aiprimetech/claude-opus-4-6": {"input": 2.20, "output": 11.00},
     # BoundlessAI 政府公益项目，所有模型免费
     "boundlessai/Pro/MiniMaxAI/MiniMax-M2.5": 0,
     "boundlessai/Pro/zai-org/GLM-5": 0,

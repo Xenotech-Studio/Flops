@@ -3,6 +3,7 @@
     "version": "0.1.8",
     "date": "2026-06-01",
     "changes": [
+      "AIPrimeTech 直连补 Opus 4.7 / 4.8 模型与计价参考",
       "修复打断对话偶发 500：取消进行中的生成 worker 时其 CancelledError 不再冒泡成请求异常",
       "修复后端偶发卡死：inbox SSE 快照的同步 Redis 不再阻塞事件循环（移线程池 + 逐条 exists/get 改一次 MGET），并加 SIGUSR1 全线程栈转储探针便于复现定位",
       "FlowDoc 编辑健壮性：行内 code / 表格 cell 的反引号·反斜杠 round-trip 不再随每次编辑增殖塌缩（导出转义+导入不卸的不对称根因）",
