@@ -774,3 +774,73 @@ def set_user_selected_model(user_id: str, model_name: str) -> str:
 
     app_state.redis_client_user.set(_get_model_pref_key(user_id), model)
     return model
+
+
+def _conversation_root_key(user_id: str, conversation_id: str) -> str:
+    return f"conversation:{user_id}:{conversation_id}"
+
+
+def get_conversation_model(
+    user_id: str,
+    conversation: dict | None = None,
+    conversation_id: str | None = None,
+) -> str:
+    """对话级所选模型：取对话 meta 的 model 字段，校验仍在该用户「可切换列表」内；
+    缺失 / 失效（如该供应商已被移出 allowlist）则回退用户级默认 get_user_selected_model
+    （其再回退全局默认）。conversation 给 dict 则直接读，否则按 conversation_id 轻量 GET 一次。
+    """
+    _, enabled_list = _get_enabled_models_for_user(user_id)
+    model = ""
+    if isinstance(conversation, dict):
+        model = str(conversation.get("model") or "").strip()
+    elif conversation_id and app_state.redis_client_user:
+        try:
+            raw = app_state.redis_client_user.get(
+                _conversation_root_key(user_id, conversation_id)
+            )
+            if raw is not None:
+                s = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
+                meta = json.loads(s)
+                if isinstance(meta, dict):
+                    model = str(meta.get("model") or "").strip()
+        except Exception:
+            model = ""
+    if model and model in enabled_list:
+        return model
+    return get_user_selected_model(user_id)
+
+
+def set_conversation_model(user_id: str, conversation_id: str, model_name: str) -> str:
+    """把某个对话的所选模型写到它的根 meta key（轻量 patch，不重写 messages，不动加密字段）。
+    model 须在该用户当前可切换列表内。"""
+    model = (model_name or "").strip()
+    if not model:
+        raise HTTPException(status_code=400, detail="model is required")
+    cid = (conversation_id or "").strip()
+    if not cid:
+        raise HTTPException(status_code=400, detail="conversation_id is required")
+    _, enabled_list = _get_enabled_models_for_user(user_id)
+    if model not in enabled_list:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"model '{model}' is not in your current switcher list "
+                "(model allowlist ∩ provider allowlist ∩ online for flops)"
+            ),
+        )
+    if not app_state.redis_client_user:
+        raise HTTPException(status_code=500, detail="Redis user client not ready")
+    key = _conversation_root_key(user_id, cid)
+    raw = app_state.redis_client_user.get(key)
+    if raw is None:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    try:
+        s = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
+        meta = json.loads(s)
+    except Exception:
+        raise HTTPException(status_code=500, detail="conversation meta corrupted")
+    if not isinstance(meta, dict):
+        raise HTTPException(status_code=500, detail="conversation meta corrupted")
+    meta["model"] = model
+    app_state.redis_client_user.set(key, json.dumps(meta, ensure_ascii=False))
+    return model
