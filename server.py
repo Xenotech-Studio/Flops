@@ -1591,6 +1591,117 @@ def _sse_tool_result_chunk_payload(index: int, delta: dict) -> dict:
     return payload
 
 
+def _merge_tool_result_chunk_delta(acc: Dict[str, Any], delta: dict) -> Dict[str, Any]:
+    """把一条流式 delta 合并进累计结果 acc（镜像前端 mergeToolResultChunk，原地修改并返回 acc）。
+    用于打断时把进行中工具的已流式产出（stdout / executor_elapsed_seconds 等）落库，供卡片回看
+    输出与已运行时长。仅做根浅合并：stdout_append 追加、set 浅覆盖、readings/pages 逐键合并；
+    patches 等复杂增量忽略（打断回看价值低）。"""
+    if not isinstance(acc, dict):
+        acc = {}
+    if not isinstance(delta, dict):
+        return acc
+    sa = delta.get("stdout_append")
+    if isinstance(sa, str) and sa:
+        _new = (acc.get("stdout") or "") + sa
+        # 滚动封顶：只留末尾，避免长命令把整段 stdout 堆进服务器内存 / 把超大串喂给折叠器。
+        # 256KB 远大于任何终端屏宽，折叠后的「最终态」不受影响。
+        if len(_new) > _EXEC_STREAM_RAW_ACCUM_CAP:
+            _new = _new[-_EXEC_STREAM_RAW_ACCUM_CAP:]
+        acc["stdout"] = _new
+    s = delta.get("set")
+    if isinstance(s, dict):
+        for k, v in s.items():
+            acc[k] = v
+    for _key, _field in (("readings_by_url", "readings"), ("pages_by_url", "pages")):
+        d = delta.get(_key)
+        if isinstance(d, dict) and d:
+            base = acc.get(_field)
+            base = dict(base) if isinstance(base, dict) else {}
+            base.update(d)
+            acc[_field] = base
+    return acc
+
+
+# 流式累积原始 stdout 的滚动封顶（仅折叠前的内存/性能护栏，非语义截断；折叠后另按下方上限）。
+_EXEC_STREAM_RAW_ACCUM_CAP = 262144
+# exec 类工具结果的「折叠最终态」末尾上限：与执行端 stdout[-12000:] 同口径，但作用在折叠之后。
+_EXEC_TERMINAL_FOLDED_TAIL_CAP = 12000
+
+
+def _finalize_exec_terminal_result(
+    result: Any,
+    *,
+    raw_stream_stdout: Optional[str] = None,
+    cap: int = _EXEC_TERMINAL_FOLDED_TAIL_CAP,
+) -> Any:
+    """把 exec 类工具结果归一为「折叠后的最终态」——agent 读取、token 统计、是否需要截断均以此版本为准。
+    1) 若提供完整流式原始 stdout（raw_stream_stdout，未被执行端 [-12000:] 截断过），用它覆盖 result.stdout，
+       使折叠发生在「完整原始输出」上，而非已被截断的尾段；
+    2) 折叠 stdout/stderr 的终端控制符（\\r 回车覆盖 / \\b / CSI 光标擦除等，keep_sgr 保留颜色供前端着色）；
+    3) 折叠后仍超 cap，才在「折叠版」基础上按末尾截断——即先折叠再按最终态计数/截断，不对未折叠版下手。
+    非 dict 原样返回。"""
+    if not isinstance(result, dict):
+        return result
+    out = dict(result)
+    if isinstance(raw_stream_stdout, str) and raw_stream_stdout:
+        out["stdout"] = raw_stream_stdout
+    out = normalize_tool_result_terminal_fields(out, keep_sgr=True)
+    if isinstance(out, dict):
+        for _k in ("stdout", "stderr"):
+            _v = out.get(_k)
+            if isinstance(_v, str) and len(_v) > cap:
+                out[_k] = _v[-cap:]
+    return out
+
+
+# 发往 LLM 前的兜底：OpenAI/DeepSeek 强校验「assistant.tool_calls 必须紧跟每个 tool_call_id 的 tool 响应」。
+# 历史里可能因打断竞态留下悬空 tool_calls（assistant 已落、tool 响应未落，如 LLM 刚生成完 tool_calls 即被
+# task.cancel）。这里就地为缺失的 tool_call_id 补一条合成 tool 行，避免 400 invalid_request_error。
+# 只作用于发往模型的副本，不改 canonical 存储（前端 coalesce 仍按原样显示）。
+_DANGLING_TOOL_CALL_FILLER = json.dumps(
+    {"cancelled": True, "error": "[工具调用未完成：历史打断残留，已补占位]"}, ensure_ascii=False
+)
+
+
+def _balance_tool_calls_for_wire(messages: Any) -> Any:
+    """为每个 assistant.tool_calls 补齐缺失的后继 tool 响应（紧跟其后的连续 tool 块内未出现的 id）。"""
+    if not isinstance(messages, list) or not messages:
+        return messages
+    out: List[Dict[str, Any]] = []
+    n = len(messages)
+    i = 0
+    while i < n:
+        m = messages[i]
+        out.append(m)
+        if (
+            isinstance(m, dict)
+            and m.get("role") == "assistant"
+            and isinstance(m.get("tool_calls"), list)
+            and m.get("tool_calls")
+        ):
+            want_ids: List[str] = []
+            for tc in m["tool_calls"]:
+                if isinstance(tc, dict):
+                    _tid = str(tc.get("id") or "").strip()
+                    if _tid:
+                        want_ids.append(_tid)
+            responded: Set[str] = set()
+            j = i + 1
+            while j < n and isinstance(messages[j], dict) and messages[j].get("role") == "tool":
+                out.append(messages[j])
+                responded.add(str(messages[j].get("tool_call_id") or "").strip())
+                j += 1
+            for _tid in want_ids:
+                if _tid not in responded:
+                    out.append(
+                        {"role": "tool", "tool_call_id": _tid, "content": _DANGLING_TOOL_CALL_FILLER}
+                    )
+            i = j
+            continue
+        i += 1
+    return out
+
+
 def _prepare_history_revision_sse_after_tool_step_save(
     conversation_id: str,
     conversation: Dict[str, Any],
@@ -15345,6 +15456,8 @@ async def chat_stream(
                         # 非视觉模型接手含 image_url 的历史 → 把图片 part 全换成文字占位,
                         # 否则部分供应商对未声明视觉能力的模型直接 400/500;视觉模型 no-op。
                         call_messages = _strip_image_url_parts_for_nonvision_model(call_messages, model_for_user)
+                        # 兜底：补齐历史里因打断竞态悬空的 assistant.tool_calls（缺失的 tool 响应），避免供应商 400
+                        call_messages = _balance_tool_calls_for_wire(call_messages)
 
                         _omit_tools_for_vision = _vision_multimodal_step0_should_omit_tools(step, call_messages)
                         _tools_for_request = [] if _omit_tools_for_vision else available_tools
@@ -15940,16 +16053,21 @@ async def chat_stream(
                                 yield f"data: {json.dumps({'type': 'tool_call_ready', 'index': _i, 'name': _name, 'arguments': _args})}\n\n"
                                 await asyncio.sleep(0)
                         
-                        def _persist_tool_execution_cancelled_from_slot(slot_index: int) -> None:
-                            """从第 slot_index 个工具起尚未执行：补 synthetic tool 行 + 尾注（避免与已完成 tool 重复）。"""
-                            for _td in tool_calls_dict[slot_index:]:
+                        def _persist_tool_execution_cancelled_from_slot(
+                            slot_index: int, first_slot_partial: Optional[Dict[str, Any]] = None
+                        ) -> None:
+                            """从第 slot_index 个工具起尚未执行：补 synthetic tool 行 + 尾注（避免与已完成 tool 重复）。
+                            first_slot_partial：第 slot_index 个工具若正在流式执行被打断，把它已产出的 partial
+                            result（stdout / executor_elapsed_seconds / executor_timeout_seconds 等）并入该工具的
+                            cancelled 记录——cancelled/error 覆盖在最外层，让卡片显示 已打断（X秒/Y秒）+ 已有输出。"""
+                            for _off, _td in enumerate(tool_calls_dict[slot_index:]):
                                 _tid = str((_td.get("id") or "")).strip()
                                 if not _tid:
                                     continue
-                                _tcj = json.dumps(
-                                    {"cancelled": True, "error": _CHAT_INTERRUPT_MARK},
-                                    ensure_ascii=False,
-                                )
+                                _payload: Dict[str, Any] = {"cancelled": True, "error": _CHAT_INTERRUPT_MARK}
+                                if _off == 0 and isinstance(first_slot_partial, dict) and first_slot_partial:
+                                    _payload = {**first_slot_partial, **_payload}
+                                _tcj = json.dumps(_payload, ensure_ascii=False)
                                 _tm = {"role": "tool", "tool_call_id": _tid, "content": _tcj}
                                 messages.append(_tm)
                                 llm_messages.append(_tm)
@@ -16054,6 +16172,9 @@ async def chat_stream(
                             })()
 
                             tool_start_time = time.time()
+                            # 累计本工具流式产出的完整原始 stdout：① 打断时落库回看；② 完成时作为折叠的原始来源
+                            # （执行端返回的 result.stdout 已被 [-12000:] 截断，流里才是未截断的完整输出）。
+                            _acc_partial: Dict[str, Any] = {}
                             if flowdoc_skip_execute:
                                 result = flowdoc_prebuilt_result or {"success": False, "error": "flowdoc coerce internal"}
                                 yield f"data: {json.dumps(_sse_tool_result_chunk_payload(i, {'set': {}}), ensure_ascii=False)}\n\n"
@@ -16061,6 +16182,18 @@ async def chat_stream(
                             else:
                                 # 统一传输层（见「工具流式：封装边界」）；中间 chunk 仅当 handler 调用 stream_sink
                                 stream_queue = asyncio.Queue()
+
+                                def _partial_for_interrupt() -> Dict[str, Any]:
+                                    # 折叠最终态 + 折叠版超量再末尾截断（与完成态同口径），再补已运行时长
+                                    p = _finalize_exec_terminal_result(dict(_acc_partial))
+                                    if not isinstance(p, dict):
+                                        p = {}
+                                    if "executor_elapsed_seconds" not in p:
+                                        try:
+                                            p["executor_elapsed_seconds"] = max(0, int(time.time() - tool_start_time))
+                                        except Exception:
+                                            pass
+                                    return p
 
                                 def _stream_sink(delta: dict) -> None:
                                     stream_queue.put_nowait(delta)
@@ -16089,11 +16222,12 @@ async def chat_stream(
                                                 f"[{request_id}] {get_time_offset(request_start_time)} "
                                                 "工具流式队列等待中被取消（chat_v2 worker cancel）"
                                             )
-                                            _persist_tool_execution_cancelled_from_slot(i)
+                                            _persist_tool_execution_cancelled_from_slot(i, _partial_for_interrupt())
                                             yield f"data: {json.dumps({'type': 'cancelled', 'done': True})}\n\n"
                                         raise
                                     if delta is None:
                                         break
+                                    _merge_tool_result_chunk_delta(_acc_partial, delta)
                                     yield f"data: {json.dumps(_sse_tool_result_chunk_payload(i, delta), ensure_ascii=False)}\n\n"
                                     await asyncio.sleep(0)
                                 try:
@@ -16104,7 +16238,7 @@ async def chat_stream(
                                             f"[{request_id}] {get_time_offset(request_start_time)} "
                                             "工具执行任务 await 中被取消（chat_v2 worker cancel）"
                                         )
-                                        _persist_tool_execution_cancelled_from_slot(i)
+                                        _persist_tool_execution_cancelled_from_slot(i, _partial_for_interrupt())
                                         yield f"data: {json.dumps({'type': 'cancelled', 'done': True})}\n\n"
                                     raise
                                 except Exception as e:
@@ -16336,7 +16470,12 @@ async def chat_stream(
                                 "local_exec_command",
                                 "local_cursor_agent",
                             ):
-                                result = normalize_tool_result_terminal_fields(result, keep_sgr=True)
+                                # 折叠在「完整原始 stdout」上进行（流里未被执行端 [-12000:] 截断），
+                                # 折叠后仍超量再按折叠版末尾截断——agent/存储/计数统一看这个最终态。
+                                _raw_stream_stdout = _acc_partial.get("stdout") if isinstance(_acc_partial, dict) else None
+                                result = _finalize_exec_terminal_result(
+                                    result, raw_stream_stdout=_raw_stream_stdout
+                                )
                             
                             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 工具执行完成，耗时: {tool_duration:.3f}秒")
                             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 工具执行结果: {json.dumps(result)[:200]}{'...' if len(json.dumps(result)) > 200 else ''}")
