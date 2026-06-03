@@ -832,6 +832,26 @@ def _strip_redundant_backslash_escapes(s: str) -> str:
     return _BACKSLASH_ESCAPE_RE.sub(r"\1", s)
 
 
+_BACKSLASH_RUN_RE = re.compile(r"\\+")
+
+
+def _halve_even_backslash_runs(s: str) -> str:
+    """\u628a needle \u91cc\u300c\u5076\u6570\u957f\u5ea6\u300d\u7684\u53cd\u659c\u6760\u8fde\u6bb5\u6298\u534a\uff08`\\\\`\u2192`\\`\u3001`\\\\\\\\`\u2192`\\\\`\uff09\uff0c\u5947\u6570\u957f\u5ea6\u6bb5\u539f\u6837\u4e0d\u52a8\u3002
+
+    \u4e13\u6cbb\uff1adoc_read \u628a\u6587\u6863\u539f\u6587\u5e8f\u5217\u5316\u6210 JSON \u5de5\u5177\u7ed3\u679c\u65f6\uff0c1 \u4e2a\u5b57\u9762\u53cd\u659c\u6760\uff08\u5982\u4ee3\u7801\u5757\u884c\u5c3e\u7eed\u884c\u7b26 `\\`\uff09
+    \u663e\u793a\u4e3a `\\\\`\uff1bagent \u8bef\u628a\u8fd9\u4e2a\u534f\u8bae\u5c42\u7684 `\\\\` \u5f53\u6210\u5185\u5bb9\u3001\u6784\u9020 old_string \u65f6\u53c8 JSON-escape \u4e00\u5c42\uff0c
+    \u6700\u7ec8\u4f20\u8fdb\u6765\u7684 needle \u6bd4\u771f\u5b9e\u6587\u6863\u591a\u7ffb\u4e00\u500d\u53cd\u659c\u6760 \u2192 exact \u5339\u914d\u5931\u8d25\uff08\u5178\u578b\u89c1 ``--world \\`` \u8fd9\u7c7b\u884c\uff09\u3002
+
+    \u5b89\u5168\uff1a\u5076\u6570\u6bb5\u6298\u534a\u6b63\u662f\u300c\u53cc\u91cd\u8f6c\u4e49\u300d\u7684\u9006\u8fd0\u7b97\uff1b\u5947\u6570\u6bb5\uff08\u542b\u6b63\u786e\u7684\u5355\u4e2a `\\`\uff09\u4fdd\u6301\u4e0d\u53d8\uff0c\u4e0d\u4f1a\u8bef\u5220\u5408\u6cd5\u53cd\u659c\u6760\u3002
+    \u4ec5\u4f5c\u515c\u5e95\u5019\u9009\uff0c\u539f needle \u4ecd\u4e3a\u9996\u8981\u5019\u9009\uff1b\u4e14 replace_all=false \u65f6\u8981\u6c42\u552f\u4e00\u547d\u4e2d\uff0c\u8fdb\u4e00\u6b65\u9650\u5236\u8bef\u4f24\u3002
+    """
+    def _repl(m: "re.Match[str]") -> str:
+        n = len(m.group(0))
+        return "\\" * (n // 2) if n % 2 == 0 else m.group(0)
+
+    return _BACKSLASH_RUN_RE.sub(_repl, s)
+
+
 def _old_string_search_candidates(needle: str) -> List[str]:
     """
     在「仍以 doc_read 正文为准」的前提下，对模型传入的 old_string 做有界变体，
@@ -865,6 +885,13 @@ def _old_string_search_candidates(needle: str) -> List[str]:
         add(stripped)
         add(stripped.rstrip("\n"))
         add(stripped.rstrip())
+
+    # 代码块续行符等被 agent 过度转义（`\` → `\\`）时，把偶数反斜杠连段折半作为兜底候选
+    halved = _halve_even_backslash_runs(needle)
+    if halved != needle:
+        add(halved)
+        add(halved.rstrip("\n"))
+        add(halved.rstrip())
 
     wave = list(out)
     for s in wave:

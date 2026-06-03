@@ -12,6 +12,7 @@ import app_state
 from helpers.model_config import (
     get_model_config_payload,
     set_user_selected_model,
+    set_conversation_model,
     set_user_allowlist,
     set_user_provider_allowlist,
 )
@@ -28,10 +29,21 @@ async def get_model_config(user_id: str = Depends(get_current_user_id)):
 
 @router.post("/api/models/select")
 async def set_model_config(request: dict, user_id: str = Depends(get_current_user_id)):
-    """设置当前用户使用的模型（云端持久化）"""
+    """设置模型（云端持久化）。
+    body 带 conversation_id → 仅改该对话的模型（对话级，可中途切换）；
+    不带 → 改用户级默认模型（新对话的种子）。"""
+    raw_cid = request.get("conversation_id")
+    conversation_id = raw_cid.strip() if isinstance(raw_cid, str) else ""
+    if conversation_id:
+        selected = set_conversation_model(user_id, conversation_id, request.get("model"))
+        payload = get_model_config_payload(user_id)
+        payload["message"] = f"Conversation model updated to {selected}"
+        payload["conversation_id"] = conversation_id
+        payload["conversation_model"] = selected
+        return payload
     selected = set_user_selected_model(user_id, request.get("model"))
     payload = get_model_config_payload(user_id)
-    payload["message"] = f"Model updated to {selected}"
+    payload["message"] = f"Default model updated to {selected}"
     return payload
 
 

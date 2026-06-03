@@ -42,6 +42,11 @@ function openConversationInNewBrowserTab(conversationId) {
   window.open(`/c/${id}`, '_blank', 'noopener,noreferrer');
 }
 
+/** 在新标签页打开「新对话」预创建落地页；路径与首页 / 一致 */
+function openNewChatInNewBrowserTab() {
+  window.open('/', '_blank', 'noopener,noreferrer');
+}
+
 /** 异构虚拟行的粗略高度估算（measureElement 会矫正）*/
 const ROW_ESTIMATE_PX = {
   conversation: 52,
@@ -2193,7 +2198,17 @@ export default function ConversationList({
   return (
     <div className="conversation-list">
       <div className="conversation-list-header">
-        <button className="new-chat-button" onClick={onNewChat}>
+        <button
+          className="new-chat-button"
+          onClick={(e) => {
+            if (e.metaKey || e.ctrlKey) {
+              e.preventDefault();
+              openNewChatInNewBrowserTab();
+              return;
+            }
+            onNewChat?.(e);
+          }}
+        >
           + 新对话
         </button>
       </div>

@@ -10,6 +10,8 @@
   python scripts/print_system_prompt.py --user steven --conversation <conversation_id>
   python scripts/print_system_prompt.py --user steven --conversation latest
   python scripts/print_system_prompt.py --user steven --list-agents
+  # 加密用户：贴 web 端"复制对话诊断信息"导出的 blob，自动解出真实 SOUL/记忆并复现 blob 里那条对话
+  python scripts/print_system_prompt.py --diag-blob 'flops-diag:v1:...'
 
 输出行为：
 - **默认**自动写入 `logs/system_prompt_tests/<scenario>.md`，文件名按 (user, agent, conv) 三维度生成：
@@ -19,10 +21,10 @@
 - `--list-agents` 也不写文件（短列表查询，留在 stdout 直观）。
 
 说明：
-- **默认用户为 steven**：不传 --user 时，若环境变量 FLOPS_PRINT_SYSTEM_USER 也未设置，则 user_id=steven 并连接 Redis。
-  显式 `--user ""` 时不连 Redis；SOUL 段使用与新建用户相同的种子正文（`DEFAULT_SOUL_SEED_FOR_NEW_USER`），便于本地看结构；
-  在线执行端、执行端记忆等为纯 mock（与线上一致需连 Redis）。
-- 也可通过 FLOPS_PRINT_SYSTEM_USER 覆盖默认用户（在未传 --user 时生效）。
+- **默认为 mock（不连 Redis）**：不传 --user（且未设环境变量 FLOPS_PRINT_SYSTEM_USER）时 user_id="" → 不连 Redis，
+  落盘 `mock__no-conv.md`。SOUL 段使用与新建用户相同的种子正文（`DEFAULT_SOUL_SEED_FOR_NEW_USER`），便于本地看结构；
+  在线执行端、执行端记忆等为纯 mock（与线上一致需 `--user <真实用户>` 连 Redis）。显式 `--user ""` 等价于默认 mock。
+- 想默认指向某真实用户，设环境变量 FLOPS_PRINT_SYSTEM_USER（在未传 --user 时生效）；或每次显式 `--user steven`。
 - 连接 Redis 后会在解析前调用 ensure_user_has_at_least_one_agentf_soul：用户没有任何 agent 记录时，
   会 reconcile 旧 agentf: 键或写入 default agent（JSON + user_agents SET，与线上一致）。
 - **在线执行端**：只要连接了用户 Redis，会把 `server.redis_client_user` 指向同一连接，并调用
@@ -35,11 +37,19 @@
 - **`--conversation latest`**：不手写 UUID，自动选该用户在 Redis 里**最近更新**的一条会话（与 `GET /api/conversations` 列表排序规则一致：`conversations:{user_id}` 集合 + 根键 `updated_at` 倒序）。
 - 未指定 `--agent` 且无 `--conversation` 时：在 ensure 之后取 list_agentf_soul_agent_ids 的**第一个**（与线上一致：用户可保存自定义顺序，否则为字母序）。
 
+- **加密 agent / 会话**：真实用户的 agent record 多为 encrypted=True（soul 等以 *_ciphertext 落地），
+  离线脚本默认不持有 K_agent → 读出空 SOUL。不提供密钥时 SOUL 段填占位文案、系统提示其余部分照常构建
+  （stderr 给警告）；要看真实 SOUL / 记忆 / 会话历史，传 `--diag-blob 'flops-diag:v1:...'`——web 端
+  "复制对话诊断信息"导出的 blob，自带 user_id / bound_agent_id / conv_id 与 K_agent / K_conv，贴一个即可
+  复现那条对话的完整请求（--user / --agent / --conversation 显式给定时优先）。裸 K_conv / K_agent 用户拿不到，
+  故不提供单独 key 参数。形态同 scripts/dev_decrypt_diag.py。
+
 修改下方 MOCK_OPENED_PACKAGES 可改变「无 --conversation」时的模拟已打开工具包。
 """
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
 import sys
@@ -252,6 +262,110 @@ def _bound_agent_preview_readonly(r: redis.Redis, user_id: str, conv_data: Dict[
     return ids[0]
 
 
+# ── 加密 agent / 会话支持 ────────────────────────────────────────────────────
+# 真实用户的 agent record 多为 encrypted=True：soul/memory 等以 *_ciphertext 落地，
+# 只有 K_agent 在 contextvar 里时 _parse_agent_record 才解得出。离线脚本默认不持有
+# K_agent → soul 读出来是空，旧逻辑会直接 RuntimeError 退出（就是"输出为空 / 崩"的成因）。
+# 这里给两条出路：
+#   1) 传 --diag-blob → 装入其中的 K_agent / K_conv，照常解出真实 SOUL / 会话历史；
+#   2) 不提供 → 不再崩，SOUL 段填占位文案，系统提示其余部分照常构建。
+# blob 由 web 端"复制对话诊断信息"按钮导出，是加密用户唯一可用的密钥来源——裸 K_conv / K_agent
+# 用户拿不到，所以脚本不提供单独的 key 参数。形态与 scripts/dev_decrypt_diag.py 对齐。
+_DIAG_BLOB_PREFIX = "flops-diag:v1:"
+
+_ENCRYPTED_SOUL_PLACEHOLDER = (
+    "（此 agent 为加密 agent，本离线脚本未持有可解出的 K_agent —— SOUL 正文无法显示。\n"
+    "若要预览真实 SOUL，请传 --diag-blob 'flops-diag:v1:...'"
+    "（web 端\"复制对话诊断信息\"导出）。\n"
+    "下方系统提示其余部分照常构建，仅此 SOUL 段为占位。）"
+)
+
+
+def _parse_diag_blob(raw: str) -> Dict[str, Any]:
+    s = (raw or "").strip()
+    if not s.startswith(_DIAG_BLOB_PREFIX):
+        raise SystemExit(f"--diag-blob 缺少前缀 {_DIAG_BLOB_PREFIX!r}")
+    try:
+        payload = json.loads(base64.b64decode(s[len(_DIAG_BLOB_PREFIX):]).decode("utf-8"))
+    except Exception as e:  # noqa: BLE001 — dev 脚本，原样回报解析失败
+        raise SystemExit(f"--diag-blob 解析失败：{type(e).__name__}: {e}")
+    if not isinstance(payload, dict):
+        raise SystemExit("--diag-blob 解出的不是 JSON object")
+    return payload
+
+
+def _decode_key_b64(label: str, value: str) -> bytes:
+    try:
+        kb = base64.b64decode((value or "").strip())
+    except Exception as e:  # noqa: BLE001
+        raise SystemExit(f"{label} base64 解码失败：{type(e).__name__}: {e}")
+    if len(kb) != 32:
+        raise SystemExit(f"{label} 长度异常：{len(kb)} 字节（应为 32）")
+    return kb
+
+
+def _install_keys_from_diag(payload: Dict[str, Any]) -> str:
+    """把 diag blob 里的 K_agent / K_conv 装入 contextvar，返回一行说明（供 stderr）。
+
+    blob 是加密用户唯一可用的密钥来源。缺某把 key（明文对话 / 明文 agent）正常跳过；
+    key base64 / 长度错则 fail-loud。
+    """
+    notes: List[str] = []
+    k_agent_b64 = str(payload.get("k_agent_b64") or "").strip()
+    k_conv_b64 = str(payload.get("k_conv_b64") or "").strip()
+    if k_agent_b64:
+        from conversation_system.crypto_context import set_active_kagent
+
+        set_active_kagent(_decode_key_b64("K_agent", k_agent_b64))
+        notes.append("K_agent 已装入")
+    if k_conv_b64:
+        from conversation_system.crypto_context import set_active_kconv
+
+        set_active_kconv(_decode_key_b64("K_conv", k_conv_b64))
+        notes.append("K_conv 已装入")
+    return "；".join(notes) if notes else "blob 未含 K_agent / K_conv（明文对话 / agent）"
+
+
+def _peek_raw_agent_record(
+    r: "redis.Redis | None", user_id: str, agent_id: str
+) -> Optional[Dict[str, Any]]:
+    """读「未解密」的原始 agent record JSON，用于判断是否处于加密锁定态。"""
+    if not r or not user_id or not agent_id:
+        return None
+    try:
+        from agentf_system.storage import _agent_record_key
+
+        raw = r.get(_agent_record_key(user_id, agent_id))
+    except Exception:
+        return None
+    if not raw:
+        return None
+    try:
+        d = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
+    except Exception:
+        return None
+    return d if isinstance(d, dict) else None
+
+
+def _encrypted_soul_locked(r: "redis.Redis | None", user_id: str, agent_id: str) -> bool:
+    """该 agent 是加密记录且当前 K_agent 解不出 soul（soul_ciphertext 在、明文 soul 不在）。"""
+    rec = _peek_raw_agent_record(r, user_id, agent_id)
+    if not rec:
+        return False
+    return bool(rec.get("encrypted")) and bool((rec.get("soul_ciphertext") or "").strip())
+
+
+def _soul_or_encrypted_placeholder(
+    r: "redis.Redis | None", user_id: str, agent_id: str, soul_text: str
+) -> Optional[str]:
+    """soul 非空→原样返回；空但加密锁定→返回占位文案；否则 None（让调用方按原逻辑报错）。"""
+    if (soul_text or "").strip():
+        return soul_text
+    if _encrypted_soul_locked(r, user_id, agent_id):
+        return _ENCRYPTED_SOUL_PLACEHOLDER
+    return None
+
+
 def _resolve_soul(
     r: redis.Redis | None,
     user_id: str,
@@ -283,16 +397,21 @@ def _resolve_soul(
             ids = list_agentf_soul_agent_ids(r, uid)
         ensure_agent_soul_file_exists(r, uid, aid)
         text = get_agentf_text(r, uid, f"{aid}/SOUL.md")
-        if not (text or "").strip():
+        resolved = _soul_or_encrypted_placeholder(r, uid, aid, text)
+        if resolved is None:
             raise RuntimeError(f"agent {aid!r} 的 SOUL.md 在 ensure 后仍为空。")
-        return aid, text, ids, "显式 --agent"
+        locked = resolved is _ENCRYPTED_SOUL_PLACEHOLDER
+        return aid, resolved, ids, "显式 --agent" + ("（加密锁定，SOUL 为占位）" if locked else "")
 
     chosen = ids[0]
     ensure_agent_soul_file_exists(r, uid, chosen)
     text = get_agentf_text(r, uid, f"{chosen}/SOUL.md")
-    if not (text or "").strip():
+    resolved = _soul_or_encrypted_placeholder(r, uid, chosen, text)
+    if resolved is None:
         raise RuntimeError(f"agent {chosen!r} 的 SOUL.md 在 ensure 后仍为空。")
-    return chosen, text, ids, "自动（ensure 后字母序第一个 agent，与主对话未绑定会话一致）"
+    locked = resolved is _ENCRYPTED_SOUL_PLACEHOLDER
+    note = "自动（ensure 后字母序第一个 agent，与主对话未绑定会话一致）"
+    return chosen, resolved, ids, note + ("；加密锁定，SOUL 为占位" if locked else "")
 
 
 def _resolve_default_output_path(
@@ -320,7 +439,7 @@ def main():
         "-u",
         default=None,
         metavar="USER_ID",
-        help='Redis 中的 user_id。不传则先用环境变量 FLOPS_PRINT_SYSTEM_USER，仍为空则用 steven。传空字符串则不连 Redis（纯平台 mock）。',
+        help='Redis 中的 user_id。不传则用环境变量 FLOPS_PRINT_SYSTEM_USER，仍为空则走 mock（不连 Redis，纯平台种子）。传空字符串等价于 mock。',
     )
     parser.add_argument(
         "--agent",
@@ -342,17 +461,55 @@ def main():
         help="仅列出该用户下存在 SOUL 键的 agent_id，然后退出",
     )
     parser.add_argument(
+        "--diag-blob",
+        default=None,
+        metavar="BLOB",
+        help="web 端\"复制对话诊断信息\"导出的 flops-diag:v1:... blob —— 加密用户唯一可用的密钥入口。"
+        "自带 user_id / bound_agent_id / conv_id 与 K_agent / K_conv：贴一个 blob 即可复现那条对话的完整请求"
+        "（--user / --agent / --conversation 显式给定时优先，缺省则用 blob 里的）。形态同 scripts/dev_decrypt_diag.py。",
+    )
+    parser.add_argument(
         "--stdout",
         action="store_true",
         help="不写入 logs/system_prompt_tests/，照旧打到 stdout（默认按场景自动写到 .md 文件）",
     )
     args = parser.parse_args()
 
-    if args.user is None:
-        user_id = (os.environ.get("FLOPS_PRINT_SYSTEM_USER") or "").strip() or "steven"
-    else:
+    # diag blob 自包含：user_id / bound_agent_id / conv_id + K_agent / K_conv 全在里面。
+    # 它是加密用户唯一可用的密钥/身份来源；下面 user / agent / conversation 一律"显式参数优先，blob 兜底"。
+    diag = _parse_diag_blob(args.diag_blob) if (args.diag_blob or "").strip() else None
+
+    if args.user is not None:
         user_id = (args.user or "").strip()
+    elif (os.environ.get("FLOPS_PRINT_SYSTEM_USER") or "").strip():
+        # 想默认某真实用户可设环境变量 FLOPS_PRINT_SYSTEM_USER。
+        user_id = os.environ["FLOPS_PRINT_SYSTEM_USER"].strip()
+    elif diag:
+        user_id = str(diag.get("user_id") or "").strip()
+    else:
+        # 不传 --user、无环境变量、无 blob：默认走 mock（user_id="" → 不连 Redis，纯平台种子）。
+        user_id = ""
     r = _connect_user_redis() if user_id else None
+
+    # agent / conversation：显式参数优先，缺省时用 blob 里的，让单贴一个 blob 即可复现那条对话。
+    agent_arg = args.agent if args.agent is not None else (
+        str(diag.get("bound_agent_id") or "").strip() or None if diag else None
+    )
+    conv_arg = args.conversation if args.conversation is not None else (
+        str(diag.get("conv_id") or "").strip() or None if diag else None
+    )
+    # blob 带来的 conv（用户没显式 --conversation）：若加载不到就软降级成 no-conv，不硬退出。
+    conv_from_blob = args.conversation is None and bool(conv_arg)
+
+    # 装入 blob 里的 K_agent / K_conv——必须在任何 get_agentf_text / load_merged_conversation
+    # 之前，加密字段才解得出。key 格式错会在这里 fail-loud。
+    if diag:
+        _key_note = _install_keys_from_diag(diag)
+        print(
+            f"# diag-blob(user={diag.get('user_id')!r}, conv={diag.get('conv_id')!r}, "
+            f"agent={diag.get('bound_agent_id')!r}) → {_key_note}",
+            file=sys.stderr,
+        )
 
     # 默认把所有 print() 输出重定向到 logs/system_prompt_tests/<场景>.md；--stdout 跳过、
     # --list-agents 也跳过（那是个简短列表查询，留在 stdout 直观）。
@@ -362,8 +519,8 @@ def main():
     if not args.stdout and not args.list_agents:
         _out_path = _resolve_default_output_path(
             user_id=user_id,
-            agent=args.agent,
-            conversation=(args.conversation or "").strip() or None,
+            agent=agent_arg,
+            conversation=(conv_arg or "").strip() or None,
         )
         os.makedirs(os.path.dirname(_out_path), exist_ok=True)
         _out_file = open(_out_path, "w", encoding="utf-8")
@@ -396,7 +553,7 @@ def main():
             print("  （无）")
         sys.exit(0)
 
-    conv_input = (args.conversation or "").strip() or None
+    conv_input = (conv_arg or "").strip() or None
     if conv_input and not user_id:
         print("错误：--conversation 需要有效 user_id（不要传 --user \"\")", file=sys.stderr)
         sys.exit(2)
@@ -425,9 +582,18 @@ def main():
         conv_redis_key = conversation_meta_key(user_id, conversation_id)
         loaded = load_merged_conversation(r, conv_redis_key)
         if not isinstance(loaded, dict):
-            print(f"错误：找不到会话或无法解析 Redis key {conv_redis_key!r}", file=sys.stderr)
-            sys.exit(2)
-        conv_data = loaded
+            if conv_from_blob:
+                # blob 里那条会话已不在 Redis（被 GC / 不同库）：降级成"该 agent 的新对话"，照常出 SOUL。
+                print(
+                    f"# 提示：blob 里的会话 {conversation_id!r} 在 Redis 找不到，降级为 no-conv（SOUL 仍照常解出）。",
+                    file=sys.stderr,
+                )
+                conversation_id = None
+            else:
+                print(f"错误：找不到会话或无法解析 Redis key {conv_redis_key!r}", file=sys.stderr)
+                sys.exit(2)
+        else:
+            conv_data = loaded
 
     import server  # 触发 init_tool_registry；工具列表与 chat 请求使用同一构建函数
 
@@ -481,21 +647,31 @@ def main():
     effective_opened = server._merge_opened_and_skill_overlay(opened_packages, skill_overlay)
     opened_package_prompts = get_opened_package_prompts(effective_opened)
 
-    if args.agent is not None and str(args.agent).strip():
-        agent_label, soul_raw, all_agent_ids, resolve_note = _resolve_soul(r, user_id, args.agent)
+    if agent_arg is not None and str(agent_arg).strip():
+        agent_label, soul_raw, all_agent_ids, resolve_note = _resolve_soul(r, user_id, agent_arg)
     elif conversation_id and r and user_id:
         ensure_user_has_at_least_one_agentf_soul(r, user_id)
         all_agent_ids = list_agentf_soul_agent_ids(r, user_id)
         agent_label = _bound_agent_preview_readonly(r, user_id, conv_data)
         ensure_agent_soul_file_exists(r, user_id, agent_label)
-        soul_raw = get_agentf_text(r, user_id, f"{agent_label}/SOUL.md")
-        if not (soul_raw or "").strip():
+        _soul_text = get_agentf_text(r, user_id, f"{agent_label}/SOUL.md")
+        soul_raw = _soul_or_encrypted_placeholder(r, user_id, agent_label, _soul_text)
+        if soul_raw is None:
             raise RuntimeError(f"agent {agent_label!r} 的 SOUL.md 为空。")
+        _locked = soul_raw is _ENCRYPTED_SOUL_PLACEHOLDER
         resolve_note = (
             f"对话 {conversation_id!r} 绑定预览 → agent_id={agent_label!r}（只读，不写回会话；显式传 --agent 可覆盖）"
+            + ("；加密锁定，SOUL 为占位" if _locked else "")
         )
     else:
         agent_label, soul_raw, all_agent_ids, resolve_note = _resolve_soul(r, user_id, None)
+
+    if soul_raw is _ENCRYPTED_SOUL_PLACEHOLDER:
+        print(
+            f"# 警告：agent {agent_label!r} 为加密 agent 且未提供 diag blob —— "
+            "SOUL 段为占位文案。传 --diag-blob 'flops-diag:v1:...' 可预览真实 SOUL。",
+            file=sys.stderr,
+        )
 
     _agent_profile = None
     if r and user_id and agent_label:

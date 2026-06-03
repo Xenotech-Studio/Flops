@@ -25,6 +25,7 @@ try:
     _BOUNDLESSAI_API_KEY = getattr(_config, "BOUNDLESSAI_API_KEY", os.getenv("BOUNDLESSAI_API_KEY", ""))
     _AIPRIMETECH_API_KEY = getattr(_config, "AIPRIMETECH_API_KEY", os.getenv("AIPRIMETECH_API_KEY", ""))
     _DEEPSEEK_API_KEY = getattr(_config, "DEEPSEEK_API_KEY", os.getenv("DEEPSEEK_API_KEY", ""))
+    _BAILIANPLAN_API_KEY = getattr(_config, "BAILIANPLAN_API_KEY", os.getenv("BAILIANPLAN_API_KEY", ""))
 except ImportError:
     _LITELLM_OPENROUTER_API_KEY = os.getenv("LITELLM_OPENROUTER_API_KEY", "")
     _MINIMAX_API_KEY = os.getenv("MINIMAX_API_KEY", "")
@@ -32,9 +33,13 @@ except ImportError:
     _BOUNDLESSAI_API_KEY = os.getenv("BOUNDLESSAI_API_KEY", "")
     _AIPRIMETECH_API_KEY = os.getenv("AIPRIMETECH_API_KEY", "")
     _DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY", "")
+    _BAILIANPLAN_API_KEY = os.getenv("BAILIANPLAN_API_KEY", "")
 
 BOUNDLESSAI_API_BASE = "http://tokenapi.boundlessai.tech/v1"
 AIPRIMETECH_API_BASE = "https://aiprimetech.io"
+# 百炼订阅（Token Plan 团队版）：专属 OpenAI 兼容口（cn-beijing maas，区别于普通 DashScope）；
+# key 为 sk-sp-* 席位密钥，按 Credits 计费。可用 BAILIANPLAN_API_BASE 环境变量覆盖。
+BAILIANPLAN_API_BASE = (os.getenv("BAILIANPLAN_API_BASE") or "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1").strip().rstrip("/")
 
 # 与主模型同供应商时的「小快」模型（title / sensitive / web_read 共用 minimax、qwen、boundless、deepseek 等）
 MINIMAX_AUXILIARY_MODEL = "minimax/MiniMax-M2.1-highspeed"
@@ -42,6 +47,8 @@ QWEN_AUXILIARY_MODEL = "dashscope/qwen-turbo"
 BOUNDLESSAI_AUXILIARY_MODEL = "boundlessai/Qwen/Qwen2.5-7B-Instruct"
 # DeepSeek 官方：V4-Flash 适合低延迟辅助（与主模型同 key）
 DEEPSEEK_AUXILIARY_MODEL = "deepseek/deepseek-v4-flash"
+# 百炼订阅：用白名单里的 flash 档做小快辅助
+BAILIANPLAN_AUXILIARY_MODEL = "bailianplan/qwen3.6-flash"
 
 _SENSITIVE_REVIEW_MODEL = os.getenv("LITELLM_SAFETY_REVIEW_MODEL", "openrouter/qwen/qwen-plus")
 _TITLE_AGENT_MODEL = os.getenv("LITELLM_TITLE_AGENT_MODEL", _SENSITIVE_REVIEW_MODEL)
@@ -106,6 +113,8 @@ def get_litellm_api_key(model_id: str) -> str:
         return _AIPRIMETECH_API_KEY or ""
     if mid.startswith("deepseek/"):
         return _DEEPSEEK_API_KEY or ""
+    if mid.startswith("bailianplan/"):
+        return _BAILIANPLAN_API_KEY or ""
     return _LITELLM_OPENROUTER_API_KEY or ""
 
 
@@ -126,6 +135,8 @@ def get_provider_from_model(model_id: str) -> str:
         return "aiprimetech"
     if mid.startswith("deepseek/"):
         return "deepseek"
+    if mid.startswith("bailianplan/"):
+        return "bailianplan"
     if _is_flops_resource_model(mid):
         return "flops"
     return "other"
@@ -147,6 +158,12 @@ def get_litellm_model_and_kwargs(model_id: str) -> tuple[str, dict]:
         return (
             litellm_model,
             {"api_key": _AIPRIMETECH_API_KEY or "", "api_base": AIPRIMETECH_API_BASE},
+        )
+    if mid.startswith("bailianplan/"):
+        litellm_model = "openai/" + mid[len("bailianplan/") :]
+        return (
+            litellm_model,
+            {"api_key": _BAILIANPLAN_API_KEY or "", "api_base": BAILIANPLAN_API_BASE},
         )
     if _is_flops_resource_model(mid):
         rest = _flops_resource_ollama_name(mid)
@@ -175,6 +192,8 @@ def get_auxiliary_model_id(main_model_id: str, purpose: AuxiliaryPurpose) -> str
             return BOUNDLESSAI_AUXILIARY_MODEL
         if provider == "deepseek":
             return DEEPSEEK_AUXILIARY_MODEL
+        if provider == "bailianplan":
+            return BAILIANPLAN_AUXILIARY_MODEL
         return _WEB_READ_OPENROUTER_MODEL
     if purpose == "recall":
         # 与 title 一致：轻量补全模型，用于从问句产出 JSON 关键词列表
@@ -186,6 +205,8 @@ def get_auxiliary_model_id(main_model_id: str, purpose: AuxiliaryPurpose) -> str
             return BOUNDLESSAI_AUXILIARY_MODEL
         if provider == "deepseek":
             return DEEPSEEK_AUXILIARY_MODEL
+        if provider == "bailianplan":
+            return BAILIANPLAN_AUXILIARY_MODEL
         if provider == "openrouter":
             return _TITLE_AGENT_MODEL
         return _TITLE_AGENT_MODEL
@@ -197,6 +218,8 @@ def get_auxiliary_model_id(main_model_id: str, purpose: AuxiliaryPurpose) -> str
         return BOUNDLESSAI_AUXILIARY_MODEL
     if provider == "deepseek":
         return DEEPSEEK_AUXILIARY_MODEL
+    if provider == "bailianplan":
+        return BAILIANPLAN_AUXILIARY_MODEL
     if provider == "openrouter":
         return _TITLE_AGENT_MODEL if purpose == "title" else _SENSITIVE_REVIEW_MODEL
     return _TITLE_AGENT_MODEL if purpose == "title" else _SENSITIVE_REVIEW_MODEL
@@ -222,6 +245,8 @@ def auxiliary_task_litellm_bundle(
 __all__ = [
     "AuxiliaryPurpose",
     "AuxiliaryTaskLitellmBundle",
+    "BAILIANPLAN_API_BASE",
+    "BAILIANPLAN_AUXILIARY_MODEL",
     "BOUNDLESSAI_API_BASE",
     "BOUNDLESSAI_AUXILIARY_MODEL",
     "DEEPSEEK_AUXILIARY_MODEL",

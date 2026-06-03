@@ -41,6 +41,7 @@ LLM_DIRECT_PREFIXES = (
     "deepseek/",
     "boundlessai/",
     "aiprimetech/",
+    "bailianplan/",  # 百炼订阅 Token Plan：国内 maas 域名，走代理会被劫持断连，必须直连
 )
 
 

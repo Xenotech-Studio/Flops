@@ -152,13 +152,13 @@ const TESTABLE_TOOLS = new Set([
   'local_list_files', 'local_read_file', 'local_write_file', 'local_edit_file', 'local_exec_command', 'local_delete', 'local_powershell_help', 'local_detect_run_summary', 'local_cursor_agent',
   'local_file_to_attachment_url', 'local_url_to_workspace_file',
   'install_skill_on_executor', 'invoke_skill_on_executor',
-  'get_doc_tree',
-  'delete_doc',
-  'move_doc',
-  'read_doc',
-  'write_doc_as_md',
-  'edit_doc_as_md',
-  'patch_doc_as_md',
+  'doc_get_tree',
+  'doc_delete',
+  'doc_move',
+  'doc_read',
+  'doc_write_as_md',
+  'doc_edit_as_md',
+  'doc_patch_as_md',
   'typer_test', 'progress_test', 'generate_article_test',
   'get_tasks', 'list_flowtask_projects', 'show_task_tree_in_project',
 ]);
@@ -767,7 +767,7 @@ function ToolResultNiceView({ toolName, result }) {
     }
   }
 
-  if (toolName === 'get_doc_tree') {
+  if (toolName === 'doc_get_tree') {
     const treeStr =
       typeof res?.tree === 'string'
         ? res.tree
@@ -826,7 +826,7 @@ function ToolResultNiceView({ toolName, result }) {
     }
   }
 
-  if (toolName === 'read_doc') {
+  if (toolName === 'doc_read') {
     const md = typeof result?.markdown === 'string' ? result.markdown : '';
     if (result?.success === false || result?.error) {
       return (
@@ -855,7 +855,7 @@ function ToolResultNiceView({ toolName, result }) {
   }
 
   if (
-    ['delete_doc', 'move_doc', 'write_doc_as_md', 'edit_doc_as_md', 'patch_doc_as_md'].includes(toolName)
+    ['doc_delete', 'doc_move', 'doc_write_as_md', 'doc_edit_as_md', 'doc_patch_as_md'].includes(toolName)
   ) {
     return (
       <div className="tool-result-nice tool-result-flowdoc">
@@ -2069,34 +2069,34 @@ function FlowDocTestPanel({ domainPath, toolName, getAuthHeaders, paramsSidebarW
 
   const handleSubmit = (e) => {
     e.preventDefault();
-    if (toolName === 'get_doc_tree') {
+    if (toolName === 'doc_get_tree') {
       runTest(rootId.trim() ? { root_id: rootId.trim() } : {});
-    } else if (toolName === 'delete_doc') {
+    } else if (toolName === 'doc_delete') {
       const ids = itemIdsText.split(/[\s,]+/).map((s) => s.trim()).filter(Boolean);
       if (!ids.length) {
         setError('请填写至少一个 item_id');
         return;
       }
       runTest({ item_ids: ids });
-    } else if (toolName === 'move_doc') {
+    } else if (toolName === 'doc_move') {
       if (!itemId.trim() || !parentId.trim()) {
         setError('请填写 item_id 与 parent_id');
         return;
       }
       runTest({ item_id: itemId.trim(), parent_id: parentId.trim() });
-    } else if (toolName === 'read_doc') {
+    } else if (toolName === 'doc_read') {
       if (!docId.trim()) {
         setError('请填写 doc_id');
         return;
       }
       runTest({ doc_id: docId.trim() });
-    } else if (toolName === 'write_doc_as_md') {
+    } else if (toolName === 'doc_write_as_md') {
       if (!docId.trim()) {
         setError('请填写 doc_id');
         return;
       }
       runTest({ doc_id: docId.trim(), markdown: markdown || '' });
-    } else if (toolName === 'edit_doc_as_md') {
+    } else if (toolName === 'doc_edit_as_md') {
       if (!docId.trim()) {
         setError('请填写 doc_id');
         return;
@@ -2111,7 +2111,7 @@ function FlowDocTestPanel({ domainPath, toolName, getAuthHeaders, paramsSidebarW
         new_string: editNewString ?? '',
         ...(editReplaceAll ? { replace_all: true } : {}),
       });
-    } else if (toolName === 'patch_doc_as_md') {
+    } else if (toolName === 'doc_patch_as_md') {
       if (!docId.trim()) {
         setError('请填写 doc_id');
         return;
@@ -2132,13 +2132,13 @@ function FlowDocTestPanel({ domainPath, toolName, getAuthHeaders, paramsSidebarW
   };
 
   const flowdocTestable = [
-    'get_doc_tree',
-    'delete_doc',
-    'move_doc',
-    'read_doc',
-    'write_doc_as_md',
-    'edit_doc_as_md',
-    'patch_doc_as_md',
+    'doc_get_tree',
+    'doc_delete',
+    'doc_move',
+    'doc_read',
+    'doc_write_as_md',
+    'doc_edit_as_md',
+    'doc_patch_as_md',
   ].includes(toolName);
   if (!flowdocTestable) {
     return (
@@ -2157,31 +2157,31 @@ function FlowDocTestPanel({ domainPath, toolName, getAuthHeaders, paramsSidebarW
           <>
             <div className="tool-test-params-title">FlowDoc：{toolName}</div>
             <form onSubmit={handleSubmit} className="tool-test-form">
-            {toolName === 'get_doc_tree' && (
+            {toolName === 'doc_get_tree' && (
               <label><span>root_id（可选，只返回该节点为根的子树）</span><input type="text" value={rootId} onChange={(e) => setRootId(e.target.value)} placeholder="不填则返回完整树" /></label>
             )}
-            {toolName === 'delete_doc' && (
+            {toolName === 'doc_delete' && (
               <label><span>item_ids（多个用逗号或空格分隔）</span><input type="text" value={itemIdsText} onChange={(e) => setItemIdsText(e.target.value)} placeholder="id1, id2" /></label>
             )}
-            {toolName === 'move_doc' && (
+            {toolName === 'doc_move' && (
               <>
                 <label><span>item_id</span><input type="text" value={itemId} onChange={(e) => setItemId(e.target.value)} placeholder="要移动的文档/文件夹 ID" /></label>
                 <label><span>parent_id</span><input type="text" value={parentId} onChange={(e) => setParentId(e.target.value)} placeholder="目标父节点 ID" /></label>
               </>
             )}
-            {toolName === 'read_doc' && (
+            {toolName === 'doc_read' && (
               <label><span>doc_id</span><input type="text" value={docId} onChange={(e) => setDocId(e.target.value)} placeholder="文档 ID" /></label>
             )}
-            {toolName === 'write_doc_as_md' && (
+            {toolName === 'doc_write_as_md' && (
               <>
                 <label><span>doc_id</span><input type="text" value={docId} onChange={(e) => setDocId(e.target.value)} placeholder="目标文档 ID" /></label>
                 <label><span>markdown（将完全替换文档内容）</span><textarea value={markdown} onChange={(e) => setMarkdown(e.target.value)} rows={6} placeholder="# 标题&#10;段落..." /></label>
               </>
             )}
-            {toolName === 'edit_doc_as_md' && (
+            {toolName === 'doc_edit_as_md' && (
               <>
                 <label><span>doc_id</span><input type="text" value={docId} onChange={(e) => setDocId(e.target.value)} placeholder="文档 ID" /></label>
-                <label><span>old_string（须与 read_doc 正文一致；默认要求全文唯一出现）</span><textarea value={editOldString} onChange={(e) => setEditOldString(e.target.value)} rows={4} /></label>
+                <label><span>old_string（须与 doc_read 正文一致；默认要求全文唯一出现）</span><textarea value={editOldString} onChange={(e) => setEditOldString(e.target.value)} rows={4} /></label>
                 <label><span>new_string（可为空表示删除）</span><textarea value={editNewString} onChange={(e) => setEditNewString(e.target.value)} rows={4} /></label>
                 <label className="tool-test-form-checkbox">
                   <input type="checkbox" checked={editReplaceAll} onChange={(e) => setEditReplaceAll(e.target.checked)} />
@@ -2189,7 +2189,7 @@ function FlowDocTestPanel({ domainPath, toolName, getAuthHeaders, paramsSidebarW
                 </label>
               </>
             )}
-            {toolName === 'patch_doc_as_md' && (
+            {toolName === 'doc_patch_as_md' && (
               <>
                 <label><span>doc_id</span><input type="text" value={docId} onChange={(e) => setDocId(e.target.value)} placeholder="文档 ID" /></label>
                 <label>

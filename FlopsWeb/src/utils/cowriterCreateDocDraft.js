@@ -1,4 +1,4 @@
-/** CoWriter 本地草稿 tab：模型流式调用 create_doc_from_md 时尚无真实 doc_id */
+/** CoWriter 本地草稿 tab：模型流式调用 doc_create_from_md 时尚无真实 doc_id */
 
 export const FLOPS_COWRITER_CREATE_DRAFT_PREFIX = "__flops_create_draft__:";
 
@@ -89,7 +89,7 @@ function extractQuotedField(partialArgs, fieldName) {
   return scanJsonStringValue(s, start);
 }
 
-/** 从流式累积的 tool arguments JSON 片段解析 create_doc_from_md 字段（未完成字符串也可渐进解码）。 */
+/** 从流式累积的 tool arguments JSON 片段解析 doc_create_from_md 字段（未完成字符串也可渐进解码）。 */
 export function extractCreateDocFromMdStreamFields(partialArgs) {
   return {
     title: extractQuotedField(partialArgs, "title"),

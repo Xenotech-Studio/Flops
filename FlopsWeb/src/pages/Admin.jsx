@@ -1129,6 +1129,8 @@ function Admin() {
   const [rnCliPublicApiBase, setRnCliPublicApiBase] = useState('');
   const [rnCliInstallCmdCopyKey, setRnCliInstallCmdCopyKey] = useState('');
   const [copyUploadConfigFeedback, setCopyUploadConfigFeedback] = useState('');
+  /** 版本管理各 tab（desktop/android/cli/rnDesktop/rnCli）手动刷新中标志 */
+  const [releasesRefreshing, setReleasesRefreshing] = useState(false);
   /** 弹窗查看构建说明：{ kind, title, meta } */
   const [releaseChangelogModal, setReleaseChangelogModal] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -1580,6 +1582,32 @@ function Admin() {
       console.error('加载 Resource Node CLI 版本失败:', e);
     }
   }, [getAuthHeaders]);
+
+  /** 版本管理页面「刷新」按钮：按当前 tab 重新拉取对应版本列表，带「刷新中」反馈。 */
+  const refreshActiveReleases = useCallback(async () => {
+    const loaderByTab = {
+      desktop: loadDesktopReleases,
+      android: loadAndroidReleases,
+      cli: loadCliReleases,
+      rnDesktop: loadRnDesktopReleases,
+      rnCli: loadRnCliReleases,
+    };
+    const loader = loaderByTab[activeTab];
+    if (!loader) return;
+    setReleasesRefreshing(true);
+    try {
+      await loader();
+    } finally {
+      setReleasesRefreshing(false);
+    }
+  }, [
+    activeTab,
+    loadDesktopReleases,
+    loadAndroidReleases,
+    loadCliReleases,
+    loadRnDesktopReleases,
+    loadRnCliReleases,
+  ]);
 
   const copyRnCliInstallCommand = useCallback(async (key, text) => {
     const cmd = String(text || '').trim();
@@ -2603,6 +2631,11 @@ function Admin() {
     const filterColumn = (currentFilter && currentFilter.column) || '';
     const filterValue = (currentFilter && currentFilter.value) || '';
 
+    // 整页 spinner 默认关掉：只有 loadData / loadContextCompress / loadResourceNodes 会在自身开头
+    // 同步置回 true（React 18 在本 effect 内批处理，数据表 tab 无空表闪烁）。否则直接刷新进
+    // visionTest / clawhubHot / 各 release tab 时，loading 初值 true 永不被清，整页卡在「加载中…」。
+    setLoading(false);
+
     if (activeTab === 'desktop') {
       loadDesktopReleases();
     } else if (activeTab === 'android') {
@@ -2622,6 +2655,9 @@ function Admin() {
       loadContextCompress(filterColumn, filterValue);
     } else if (activeTab === 'visionTest') {
       loadVisionCatalog();
+    } else if (activeTab === 'flopsHub' || activeTab === 'server') {
+      // 自管面板（FlopsHubAdminPanel / 服务器管理）各自在面板内拉数据，不走 loadData，
+      // 也就保持上面默认的 setLoading(false)，避免触发 4 个无关的 users/conversations 查询。
     } else {
       loadData(activeTab, filterColumn, filterValue);
     }
@@ -3186,7 +3222,9 @@ function Admin() {
           </nav>
         </aside>
         <div className="admin-main">
-      {/* 筛选UI */}
+      {/* 筛选UI（flopsHub / server 为纯自定义面板，无数据表，不渲染筛选工具栏；
+          否则会读未在 DEFAULT_ADMIN_FILTERS 注册的 filters[activeTab] 而崩溃） */}
+      {activeTab !== 'flopsHub' && activeTab !== 'server' && (
       <div className="admin-filters">
         <div className="filter-row">
           <div className="filter-row-left filter-row-left--with-actions">
@@ -3255,6 +3293,21 @@ function Admin() {
                   </button>
                 )}
               </div>
+            )}
+            {(activeTab === 'desktop' ||
+              activeTab === 'android' ||
+              activeTab === 'cli' ||
+              activeTab === 'rnDesktop' ||
+              activeTab === 'rnCli') && (
+              <button
+                type="button"
+                className="filter-toggle-button admin-releases-refresh-button"
+                onClick={refreshActiveReleases}
+                disabled={releasesRefreshing}
+                title="重新拉取当前版本列表"
+              >
+                {releasesRefreshing ? '刷新中…' : '刷新'}
+              </button>
             )}
             {activeTab === 'users' && (
               <button
@@ -3343,6 +3396,7 @@ function Admin() {
           </div>
         )}
       </div>
+      )}
 
       <div className="admin-content">
         {loading ? (
