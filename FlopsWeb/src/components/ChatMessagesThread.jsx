@@ -2,6 +2,7 @@ import { memo } from 'react';
 import { MarkdownContent, ToolBlockRenderer, ToolPackageNavLineContent } from '../flops-chat-ui';
 import VirtualMessageList from './VirtualMessageList.jsx';
 import ThinkingBlock from './ThinkingBlock.jsx';
+import TaskEventCard from './TaskEventCard.jsx';
 import { isToolPackageNav } from '../utils/chatToolPackageNav.js';
 
 function areChatMessagesThreadPropsEqual(prev, next) {
@@ -28,6 +29,7 @@ function areChatMessagesThreadPropsEqual(prev, next) {
     prev.contextCompressPlacement === next.contextCompressPlacement &&
     prev.toolCardViewMode === next.toolCardViewMode &&
     prev.requestRegenerate === next.requestRegenerate &&
+    prev.requestReprocess === next.requestReprocess &&
     prev.requestContinueAgent === next.requestContinueAgent &&
     prev.streamingContinuesLastAssistant === next.streamingContinuesLastAssistant &&
     prev.setToolCardMode === next.setToolCardMode &&
@@ -59,6 +61,7 @@ function ChatMessagesThreadInner({
   editingUserAfterIndex,
   setEditingUserAfterIndex,
   requestRegenerate,
+  requestReprocess,
   requestContinueAgent,
   streamingContinuesLastAssistant,
   showTokenUsageInChat,
@@ -132,6 +135,14 @@ function ChatMessagesThreadInner({
     if (block.type === 'thinking') {
       return <ThinkingBlock key={`${keyPrefix}-thinking-${blockIdx}`} block={block} />;
     }
+    if (block.type === 'task_event') {
+      // 穿插进当前 turn 的后台任务事件：inline 灰条，与独立触发卡同款外观
+      return (
+        <div key={`${keyPrefix}-taskevent-${blockIdx}`} className="task-event-inline">
+          <TaskEventCard taskEvent={block.task_event} content={block.content} variant="injection" />
+        </div>
+      );
+    }
     if (block.type === 'document_block') {
       return (
         <div key={`${keyPrefix}-doc-${blockIdx}`} className="assistant-doc-block">
@@ -195,6 +206,7 @@ function ChatMessagesThreadInner({
           usageCurrencyDisplay={usageCurrencyDisplay}
           onActivateCowriterFromDoc={onActivateCowriterFromDoc}
           requestRegenerate={requestRegenerate}
+          requestReprocess={requestReprocess}
           requestContinueAgent={requestContinueAgent}
           loading={loading}
           streaming={streaming}

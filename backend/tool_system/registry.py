@@ -7,7 +7,7 @@
 /tools/general - 通用工具包（时间等）
 /tools/astro - 天文工具包（月相等）
 /tools/web_search - Web search 工具包（search_engine 得链接；read_page_subagent 概括；read_page_raw 瘦身后原文）
-/tools/on_executor/basic - 执行端基础工具包（列目录、读文件、执行命令、探测运行方式）
+/tools/on_executor/basic - 执行端基础工具包（列目录、读文件、执行命令含长时/后台模式、探测运行方式）
 /tools/on_executor/coding - 执行端编程工具包（Cursor Agent）
 /tools/skills - Skills 工具包（install_skill_on_executor 安装；invoke_skill_on_executor 激活；list_workspace_skills_on_executor 查询某执行端已记录技能列表）
 """
@@ -47,7 +47,7 @@ DOMAIN_INFO = {
     },
     "/tools/on_executor/basic": {
         "name": "执行端基础工具包",
-        "description": "在已连接执行端上读/写/改文件、列目录、跑命令、安全删除、查运行方式等；并支持**把本机上的文件变成与聊天里文件附件同类的可分享链接**，以及**把可下载的托管直链存到本机指定目录**（如桌面）。需有在线执行端且打开本包后可用。",
+        "description": "在已连接执行端上读/写/改文件、列目录、跑命令、安全删除、查运行方式等；跑命令含**长时/后台模式**（dev server、watcher、可视化等不会自然结束的进程，用执行命令工具的 background 参数开，进程结束会回一条【后台任务完成】消息——**没有独立的 background 工具**）；并支持**把本机上的文件变成与聊天里文件附件同类的可分享链接**，以及**把可下载的托管直链存到本机指定目录**（如桌面）。需有在线执行端且打开本包后可用。",
     },
     "/tools/on_executor/coding": {
         "name": "执行端编程工具包",
