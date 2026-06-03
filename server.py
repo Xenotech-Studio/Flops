@@ -231,6 +231,7 @@ from conversation_system.store import (
     load_merged_conversation,
     pop_root_meta_skill_user_injection,
     push_pending_task_event,
+    pending_task_events_key,
     drain_pending_task_events,
     read_message_count_only,
     remove_conversation_from_flowtask_folder,
@@ -337,6 +338,27 @@ logging.basicConfig(
     datefmt='%Y-%m-%d %H:%M:%S'
 )
 logger = logging.getLogger(__name__)
+
+
+def _make_bg_trigger_logger() -> "logging.Logger":
+    """自主触发(executor 后台任务→空闲起 run)专用文件日志。
+    这条路跑在 executor WS 任务里，没有 session log 上下文，普通 logger 只到 stdout/终端、
+    排查不便；单独落 logs/bg_trigger.log，决策每步都记。"""
+    lg = logging.getLogger("flops.bg_trigger")
+    lg.setLevel(logging.INFO)
+    lg.propagate = False
+    if not lg.handlers:
+        try:
+            os.makedirs("logs", exist_ok=True)
+            h = logging.FileHandler(os.path.join("logs", "bg_trigger.log"), encoding="utf-8")
+            h.setFormatter(logging.Formatter("%(asctime)s %(message)s", datefmt="%Y-%m-%d %H:%M:%S"))
+            lg.addHandler(h)
+        except Exception:
+            pass
+    return lg
+
+
+_bg_trigger_log = _make_bg_trigger_logger()
 
 # ---------------------------------------------------------------------------
 # 卡死诊断探针：收到 SIGUSR1 时把"所有线程"的 Python 栈 dump 到日志。
@@ -2573,6 +2595,12 @@ async def execute_tool(
                 except Exception:
                     pass
             timeout_seconds = _tool_wait_timeout_seconds(function_name, args)
+            # 后台命令：随 run_tool 下发本会话/agent 的 K_user-包裹密钥 blob，供 executor 在
+            # 任务完成时算 k_conv_wire/k_agent_wire，让服务端能为加密对话自主起 run。
+            _bg_kcb = None
+            _bg_kab = None
+            if function_name == "local_exec_command" and bool(args.get("background")) and conversation_id:
+                _bg_kcb, _bg_kab = _bg_task_key_blobs(user_id, conversation_id)
             result = await _send_run_tool_and_wait_stream(
                 user_id=user_id,
                 device_id=active_device_id,
@@ -2582,6 +2610,8 @@ async def execute_tool(
                 stream_sink=stream_sink,
                 timeout_seconds=timeout_seconds,
                 conversation_id=conversation_id,
+                k_conv_blob=_bg_kcb,
+                k_agent_blob=_bg_kab,
             )
         if function_name == "install_skill_on_executor":
             ex_err = _skill_install_executor_raw_error(result)
@@ -3755,6 +3785,86 @@ async def _chatv2_self_call_resume(meta: ChatV2RunMeta) -> None:
                 await _chat_v2_clear_redis_active_run(meta.user_id, meta.conversation_id, rid)
             except Exception:
                 log.exception("chatv2 self-call resume cleanup failed run_id=%s", rid)
+
+
+async def _maybe_spawn_background_run_for_task(
+    user_id: str,
+    conversation_id: str,
+    k_conv_wire: Optional[str] = None,
+    k_agent_wire: Optional[str] = None,
+) -> None:
+    """executor 的 task_finished 到达且会话**空闲**时，自主 self-call chat_v2 起一个 run
+    （background_trigger 模式），让 agent 立刻处理这条后台事件——即"触发"。
+    若已有活跃 run，则什么都不做：现有 tool-loop 边界 drain 会把事件当"穿插"喂进去。
+
+    复用 _chatv2_self_call_resume 同款 in-process self-call。加密对话靠 executor 随
+    task_finished 带上来的 k_conv_wire（/ k_agent_wire）现场提供 K_conv——直接塞进
+    self-call body，由 chat_stream 既有解密路径处理，服务端不持久持有 K_conv。
+    """
+    log = logging.getLogger(__name__)
+    if not redis_client_user or not user_id or not conversation_id:
+        return
+    key = f"conversation:{user_id}:{conversation_id}"
+    try:
+        conv = load_merged_conversation(redis_client_user, key)
+        if not conv:
+            return
+        # 已有活跃 run → 交给穿插路径，不自主起。
+        active_rid = str(conv.get("active_chat_v2_run_id") or "").strip()
+        if active_rid:
+            run = await _chat_v2_get_run(user_id, conversation_id, active_rid)
+            if run is not None and await run.is_active():
+                _bg_trigger_log.info(
+                    "SKIP(active run, 交给穿插) conv=%s run=%s", conversation_id, active_rid
+                )
+                return
+        # 队列已空（被别的路径抢先 drain）→ 别空跑。best-effort，drain 本身是原子的。
+        try:
+            if int(redis_client_user.llen(pending_task_events_key(user_id, conversation_id)) or 0) <= 0:
+                _bg_trigger_log.info("SKIP(pending 队列空) conv=%s", conversation_id)
+                return
+        except Exception:
+            pass
+        # 加密对话但没带 k_conv_wire → 服务端拿不到 K_conv，起不来，记一笔等下次。
+        if bool(conv.get("encrypted")) and not (k_conv_wire and k_conv_wire.strip()):
+            _bg_trigger_log.warning(
+                "SKIP(加密对话缺 k_conv_wire；executor 可能是旧版) conv=%s", conversation_id
+            )
+            return
+    except Exception:
+        log.exception("background trigger precheck failed conv=%s", conversation_id)
+        _bg_trigger_log.exception("ERROR precheck conv=%s", conversation_id)
+        return
+
+    body: Dict[str, Any] = {"background_trigger": True}
+    if k_conv_wire and k_conv_wire.strip():
+        body["k_conv_wire"] = k_conv_wire.strip()
+    if k_agent_wire and k_agent_wire.strip():
+        body["k_agent_wire"] = k_agent_wire.strip()
+    fake_req = _build_internal_request(
+        "POST", f"/api/conversations/{conversation_id}/chat_v2"
+    )
+    _bg_trigger_log.info(
+        "SPAWN background_trigger run conv=%s (k_conv_wire=%s k_agent_wire=%s)",
+        conversation_id, bool(k_conv_wire), bool(k_agent_wire),
+    )
+    try:
+        # endpoint 内部 asyncio.create_task spawn _v2_worker；返回的 StreamingResponse 不消费。
+        await chat_stream(
+            conversation_id=conversation_id,
+            request=body,
+            http_request=fake_req,
+            user_id=user_id,
+            x_flops_device_id=None,
+        )
+    except HTTPException as he:
+        # 409 = 期间已有 run 起来了（穿插会处理）；400 = 缺 key 等。都只记日志。
+        log.info(
+            "background trigger self-call HTTP %s conv=%s detail=%s",
+            he.status_code, conversation_id, he.detail,
+        )
+    except Exception:
+        log.exception("background trigger self-call failed conv=%s", conversation_id)
 
 
 @app.on_event("startup")
@@ -10219,9 +10329,12 @@ def _drain_pending_task_events_into_messages(
     conversation_id: str,
     messages: List[Dict[str, Any]],
     llm_messages: Optional[List[Dict[str, Any]]] = None,
+    arrival: str = "injection",
 ) -> List[Dict[str, Any]]:
     """从 Redis 队列拿完所有 task_finished，渲染为 isMeta user 消息追加到 messages。
     可选同时追加进 llm_messages（tool-loop 边界用得到，避免再 rebuild）。
+    arrival：这些事件落进对话时是被卷进一个活跃 run（'injection'，默认）还是它们自己
+    起了一个新 run（'trigger'，自主 run 路径传入）。纯 UI/路由字段，不进 LLM 内容。
     返回追加的事件列表，便于调用方记日志。"""
     if not redis_client_user:
         return []
@@ -10236,6 +10349,7 @@ def _drain_pending_task_events_into_messages(
             "isMeta": True,
             "kind": "task_event",
             "task_event": ev,  # 完整 payload，UI 可以拿来做轻量样式
+            "arrival": arrival,
         }
         messages.append(meta_msg)
         if llm_messages is not None:
@@ -11077,6 +11191,24 @@ async def ws_executor(websocket: WebSocket):
                     )
                 except Exception as _e:
                     logger.warning(f"push_pending_task_event failed task={bg_tid}: {_e}")
+                # 自主触发：会话空闲就起一个 background_trigger run 让 agent 立刻处理；
+                # 有活跃 run 则不起（tool-loop drain 当穿插）。executor 随事件带来的
+                # k_conv_wire / k_agent_wire 用于加密对话现场提供 K_conv。
+                try:
+                    _kcw = data.get("k_conv_wire") if isinstance(data.get("k_conv_wire"), str) else None
+                    _kaw = data.get("k_agent_wire") if isinstance(data.get("k_agent_wire"), str) else None
+                    _bg_trigger_log.info(
+                        "RECV task_finished conv=%s task=%s status=%s exit=%s k_conv_wire=%s k_agent_wire=%s",
+                        conv_id_from_event, bg_tid, data.get("status"), data.get("exit_code"),
+                        bool(_kcw), bool(_kaw),
+                    )
+                    asyncio.create_task(
+                        _maybe_spawn_background_run_for_task(
+                            user_id, conv_id_from_event, _kcw, _kaw
+                        )
+                    )
+                except Exception as _e:
+                    logger.warning(f"schedule background run failed task={bg_tid}: {_e}")
                 continue
             task_id = (data.get("task_id") or "").strip()
             if data.get("type") == "stream_chunk" and task_id:
@@ -12270,6 +12402,36 @@ async def _executor_cancel_inflight_for_conversation(user_id: str, conversation_
     return n
 
 
+def _bg_task_key_blobs(user_id: str, conversation_id: str) -> tuple:
+    """读会话 root meta 的 k_conv_blob（加密对话）与绑定 agent 的 k_agent_blob（加密 agent），
+    随后台任务 run_tool 下发给 executor，供其在 task_finished 时算 wire（自主起 run 用）。
+    非加密 / 读不到 → 返回 (None, None)。服务端只是转发这些 K_user-包裹的 blob，不解它们。"""
+    if not redis_client_user or not user_id or not conversation_id:
+        return None, None
+    kcb = None
+    kab = None
+    try:
+        raw = redis_client_user.get(f"conversation:{user_id}:{conversation_id}")
+        if raw:
+            meta = json.loads(raw)
+            if bool(meta.get("encrypted")):
+                kcb = str(meta.get("k_conv_blob") or "").strip() or None
+            bound_aid = str(meta.get("bound_agent_id") or "").strip()
+            if bound_aid:
+                try:
+                    from agentf_system.storage import _agent_record_key
+                    araw = redis_client_user.get(_agent_record_key(user_id, bound_aid))
+                    if araw:
+                        ameta = json.loads(araw)
+                        if bool(ameta.get("encrypted")):
+                            kab = str(ameta.get("k_agent_blob") or "").strip() or None
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    return kcb, kab
+
+
 async def _send_run_tool_and_wait_stream(
     user_id: str,
     device_id: str,
@@ -12279,6 +12441,8 @@ async def _send_run_tool_and_wait_stream(
     stream_sink: Optional[Callable[[dict], None]],
     timeout_seconds: float,
     conversation_id: Optional[str] = None,
+    k_conv_blob: Optional[str] = None,
+    k_agent_blob: Optional[str] = None,
 ) -> Dict[str, Any]:
     """通过 WebSocket 发送 run_tool 并等待 stream_chunk + result。
 
@@ -12318,6 +12482,12 @@ async def _send_run_tool_and_wait_stream(
             }
             if conversation_id:
                 payload_run["conversation_id"] = str(conversation_id).strip()
+            # 加密对话的后台任务：随 run_tool 下发 K_user-包裹的 k_conv_blob / k_agent_blob，
+            # executor 据此在 task_finished 时算出 k_conv_wire 供服务端自主起 run（服务端零持有 K_conv）。
+            if k_conv_blob:
+                payload_run["k_conv_blob"] = str(k_conv_blob).strip()
+            if k_agent_blob:
+                payload_run["k_agent_blob"] = str(k_agent_blob).strip()
             await ws.send_json(payload_run)
         else:
             # resume：不发 run_tool，等 executor outbox replay 推 result 进 queue（由 ws_executor handler 推）。
@@ -14423,6 +14593,11 @@ async def chat_stream(
         # 设置时表示「以该 run_id 为身份，从 Redis 当前 messages 状态接着跑 step 循环」。
         internal_resume_run_id = str(request.get("internal_resume_run_id") or "").strip()
         internal_resume = bool(internal_resume_run_id) and is_chat_v2
+        # background_trigger：executor 后台任务在 agent 空闲时由 _spawn_background_run 自主 self-call
+        # 触发（不在外部 HTTP 出现）。无新用户消息——触发物是 chat-entry drain 出来的 task_event
+        # （盖 arrival='trigger'）。语义介于 internal_resume 与新消息之间：从 Redis 当前 messages 跑，
+        # 但是一个全新 run（要写 active_chat_v2_run_id + inbox notify，故 != internal_resume）。
+        background_trigger = (request.get("background_trigger") is True) and is_chat_v2
         request_device_id = (request.get("device_id") or "").strip()
         active_device_id = request_device_id or (x_flops_device_id or "").strip()
         subscribe_only = bool(request.get("subscribe_only"))
@@ -14526,7 +14701,7 @@ async def chat_stream(
             or bool(flops_attachment_meta)
             or bool(flops_refs_meta)
         )
-        if is_chat_v2 and not internal_resume and (subscribe_only or (not _msg_nonempty and not regenerate and not continue_agent)):
+        if is_chat_v2 and not internal_resume and not background_trigger and (subscribe_only or (not _msg_nonempty and not regenerate and not continue_agent)):
             run = await _chat_v2_get_run(user_id, conversation_id, run_id_from_client)
             if run is None:
                 if run_id_from_client:
@@ -14563,9 +14738,15 @@ async def chat_stream(
                 },
             )
 
-        if not regenerate and not continue_agent and not internal_resume and not _msg_nonempty:
+        if not regenerate and not continue_agent and not internal_resume and not background_trigger and not _msg_nonempty:
             logger.warning(f"[{request_id}] {get_time_offset(request_start_time)} 消息为空，返回400错误")
             raise HTTPException(status_code=400, detail="Message is required")
+
+        if background_trigger and (regenerate or continue_agent or internal_resume or _msg_nonempty or bool(flops_attachment_meta) or bool(flops_refs_meta) or subscribe_only):
+            raise HTTPException(
+                status_code=400,
+                detail="background_trigger cannot combine with message, attachments, regenerate, continue_agent, internal_resume, or subscribe_only",
+            )
 
         if internal_resume and (regenerate or continue_agent or _msg_nonempty or bool(flops_attachment_meta) or bool(flops_refs_meta) or subscribe_only):
             raise HTTPException(
@@ -14678,7 +14859,61 @@ async def chat_stream(
                     f"[{request_id}] {get_time_offset(request_start_time)} continue_agent: 已剥除[用户手动打断回复] 后缀或空占位"
                 )
         stream_initial_title = None  # 若本条请求刚设置了标题，在流开头下发一次供前端更新
-        if regenerate:
+        # P1d：trigger task_event 的"重新处理"——按 task_event.task_id 锚定截断
+        # （trigger 不是 user，无 after_user_index；task_id 在 payload 里、前端必有、不被剥离）。
+        regen_task_id = (
+            str(request.get("regenerate_after_task_id") or "").strip()
+            if isinstance(request, dict)
+            else ""
+        )
+        if regenerate and regen_task_id:
+            anchor_idx = None
+            for _i, _m in enumerate(messages):
+                if (
+                    isinstance(_m, dict)
+                    and _m.get("kind") == "task_event"
+                    and isinstance(_m.get("task_event"), dict)
+                    and str(_m["task_event"].get("task_id") or "") == regen_task_id
+                ):
+                    anchor_idx = _i
+                    break
+            if anchor_idx is None:
+                raise HTTPException(status_code=404, detail="regenerate_after_task_id not found")
+            keep_idx = _extend_slice_include_following_is_meta_user(messages, anchor_idx)
+            # 安全闸：锚点之后若还有非-meta user（= 后面还有真人发言会被删）→ 要求 client 确认
+            drop_users = sum(
+                1
+                for _m in messages[keep_idx + 1:]
+                if isinstance(_m, dict) and _m.get("role") == "user" and not _m.get("isMeta")
+            )
+            confirm_non_latest = bool(
+                request.get("confirm_non_latest_regenerate") or request.get("force_truncate")
+            )
+            if drop_users > 0 and not confirm_non_latest:
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "error": "non_latest_regenerate_requires_confirm",
+                        "message": (
+                            "重新处理的锚点之后还有用户消息，继续会丢掉它们。"
+                            "客户端确认后带 confirm_non_latest_regenerate=true 重试。"
+                        ),
+                        "regenerate_after_task_id": regen_task_id,
+                        "messages_to_drop": len(messages) - (keep_idx + 1),
+                        "user_messages_to_drop": drop_users,
+                        "total_messages": len(messages),
+                    },
+                )
+            messages = messages[: keep_idx + 1]
+            conversation["messages"] = messages
+            conversation["opened_tool_packages"] = _replay_opened_tool_packages_from_messages(messages)
+            conversation["updated_at"] = datetime.now().isoformat()
+            save_merged_conversation(redis_client_user, key, conversation)
+            logger.info(
+                f"[{request_id}] {get_time_offset(request_start_time)} "
+                f"regenerate_after_task_id 截断至 {len(messages)} 条（drop_users={drop_users}）"
+            )
+        if regenerate and not regen_task_id:
             # 重新回答：截断到指定 user 消息（含）之后，再重新生成。after_user_index 为 0-based 的第几条 user 消息（0=第1条）
             after_user_index = request.get("after_user_index")
             if after_user_index is not None:
@@ -14883,6 +15118,14 @@ async def chat_stream(
                 f"run_id={internal_resume_run_id}, last_role={last_role}, "
                 f"llm_only_synthetic_user={bool(inject_zwsp_user_for_llm)}"
             )
+        elif background_trigger:
+            # executor 后台任务在 agent 空闲时自主起的 run：不写任何新用户消息。
+            # 触发物是下面 chat-entry drain 出来的 task_event（盖 arrival='trigger'），
+            # drain 后 messages 末尾即该 isMeta user 消息，LLM 下一轮就看到。
+            messages = list(messages)
+            logger.info(
+                f"[{request_id}] {get_time_offset(request_start_time)} background_trigger run starting"
+            )
         else:
             # 获取当前时间戳
             current_timestamp = datetime.now().isoformat()
@@ -14919,6 +15162,9 @@ async def chat_stream(
                 "role": "user",
                 "content": message,
                 "metadata": _umeta,
+                # P1：用户从 composer 发起的消息一律是触发（agent 据此渲染为独立 turn 头 + 结尾按钮）。
+                # 队列/穿插（P2）会在那时改盖 'injection'。
+                "arrival": "trigger",
             }
             messages.append(user_message)
             if flops_attachment_meta:
@@ -15036,7 +15282,10 @@ async def chat_stream(
         # 都按发生顺序变为 isMeta user 消息追加到 messages。模型在下一次 LLM call 即可看到。
         try:
             _drained_at_entry = _drain_pending_task_events_into_messages(
-                user_id, conversation_id, messages
+                user_id, conversation_id, messages,
+                # 自主 run：这些 task_event 自己起了 run → 触发；普通请求里它们被卷进
+                # 用户/续跑的 run → 穿插（默认）。
+                arrival="trigger" if background_trigger else "injection",
             )
             if _drained_at_entry:
                 conversation["messages"] = messages
