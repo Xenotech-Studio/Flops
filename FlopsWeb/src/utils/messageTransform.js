@@ -18,6 +18,38 @@ export function rawUserMessageIsMetaOnly(msg) {
   return msg.isMeta === true || (msg.metadata && msg.metadata.isMeta === true);
 }
 
+/** 后台任务完成事件（isMeta user + kind=task_event）：不进 LLM 视角，但要在对话流里渲染成一条全宽灰条 */
+export function rawUserMessageIsTaskEvent(msg) {
+  if (!msg || msg.role !== 'user') return false;
+  if (msg.kind !== 'task_event') return false;
+  return msg.isMeta === true || (msg.metadata && msg.metadata.isMeta === true);
+}
+
+/** task_event 原始消息 → 独立气泡（触发：自成一个 turn 头） */
+function taskEventToLocal(msg) {
+  return {
+    role: 'task_event',
+    content: typeof msg.content === 'string' ? msg.content : '',
+    task_event: msg.task_event || null,
+    arrival: msg.arrival || 'trigger',
+  };
+}
+
+/** task_event 原始消息 → assistant turn 内的 inline block（穿插：并入当前工作块，不另起 turn） */
+function taskEventToBlock(msg) {
+  return {
+    type: 'task_event',
+    content: typeof msg.content === 'string' ? msg.content : '',
+    task_event: msg.task_event || null,
+    arrival: msg.arrival || 'injection',
+  };
+}
+
+/** 穿插判定：arrival==='injection' 的 task_event 要并入当前 assistant turn 渲染 */
+function rawTaskEventIsInjection(msg) {
+  return rawUserMessageIsTaskEvent(msg) && msg.arrival === 'injection';
+}
+
 export function serverMessageToLocal(msg, inheritedMetadata) {
   if (!msg || typeof msg.role !== 'string') return null;
   const role = msg.role;
@@ -30,6 +62,7 @@ export function serverMessageToLocal(msg, inheritedMetadata) {
         : '';
   if (role === 'system') return null;
   if (role === 'user') {
+    if (rawUserMessageIsTaskEvent(msg)) return taskEventToLocal(msg);
     if (rawUserMessageIsMetaOnly(msg)) return null;
     const metadata = inheritedMetadata || msg.metadata || null;
     return { role: 'user', content, metadata };
@@ -114,6 +147,10 @@ export function coalesceAssistantTurn(messages) {
       i++;
     } else if (msg.role === 'tool') {
       i++;
+    } else if (msg.role === 'user' && msg.kind === 'task_event') {
+      // 穿插进当前 turn 的后台任务事件：作为 inline block 嵌在工作流里
+      blocks.push(taskEventToBlock(msg));
+      i++;
     } else {
       i++;
     }
@@ -145,6 +182,19 @@ export function rawMessagesToLocal(rawMessages) {
       continue;
     }
     if (msg.role === 'user') {
+      if (rawUserMessageIsTaskEvent(msg)) {
+        // 穿插：有正在进行的 turn 就并入它（coalesce 成 inline block），不另起 turn 头
+        if (rawTaskEventIsInjection(msg) && assistantGroup.length > 0) {
+          assistantGroup.push(msg);
+          pendingMetadata = null;
+          continue;
+        }
+        // 触发（或无活跃 turn 的穿插兜底）：独立 turn 头
+        flushAssistantGroup();
+        pendingMetadata = null;
+        out.push(taskEventToLocal(msg));
+        continue;
+      }
       if (rawUserMessageIsMetaOnly(msg)) {
         pendingMetadata = null;
         continue;
@@ -200,6 +250,17 @@ export function mapRawMessageIndexToLocalAssistantIndex(rawMessages) {
       continue;
     }
     if (msg.role === 'user') {
+      if (rawUserMessageIsTaskEvent(msg)) {
+        if (rawTaskEventIsInjection(msg) && assistantGroup.length > 0) {
+          assistantGroup.push({ msg, rawIndex: i });
+          pendingMetadata = null;
+          continue;
+        }
+        flushAssistantGroup();
+        pendingMetadata = null;
+        out.push(taskEventToLocal(msg));
+        continue;
+      }
       if (rawUserMessageIsMetaOnly(msg)) {
         pendingMetadata = null;
         continue;
@@ -254,6 +315,19 @@ export function mapRawMessageIndexToLocalBubbleIndex(rawMessages) {
       continue;
     }
     if (msg.role === 'user') {
+      if (rawUserMessageIsTaskEvent(msg)) {
+        if (rawTaskEventIsInjection(msg) && assistantGroup.length > 0) {
+          // 穿插并入当前 assistant 气泡：映射到该气泡下标（flush 时由组内统一 set）
+          assistantGroup.push({ msg, rawIndex: i });
+          pendingMetadata = null;
+          continue;
+        }
+        flushAssistantGroup();
+        pendingMetadata = null;
+        out.push(taskEventToLocal(msg));
+        rawToLocal.set(i, out.length - 1);
+        continue;
+      }
       if (rawUserMessageIsMetaOnly(msg)) {
         pendingMetadata = null;
         continue;
@@ -343,6 +417,11 @@ function extractAssistantGroupContainingRawIndex(arr, e) {
       continue;
     }
     if (msg.role === 'user') {
+      // 穿插 task_event 并入当前组，不作边界（与 rawMessagesToLocal 一致）
+      if (rawTaskEventIsInjection(msg) && assistantGroup.length > 0) {
+        assistantGroup.push({ msg, rawIndex: i });
+        continue;
+      }
       if (assistantGroup.some((x) => x.rawIndex === e)) return assistantGroup;
       assistantGroup = [];
       pendingMetadata = null;
@@ -407,6 +486,11 @@ function buildPreMergeBlocksWithRawStarts(group) {
       }
       i++;
     } else if (msg.role === 'tool') {
+      i++;
+    } else if (msg.role === 'user' && msg.kind === 'task_event') {
+      // 与 coalesceAssistantTurn 对齐：穿插事件也产出一个 inline block
+      blocks.push(taskEventToBlock(msg));
+      starts.push(rawIdx);
       i++;
     } else {
       i++;

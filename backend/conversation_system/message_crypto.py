@@ -2,7 +2,8 @@
 
 加密字段：content（对话文本 / 多模态 list）+ tool_calls（工具名 + arguments）+
 reasoning_content（思考文本，往往复述用户问题）+ reasoning_seconds（思考耗时）。
-路由 / 操作字段保留明文：role / metadata / tool_call_id / name / _msg_id / _msg_index / isMeta。
+路由 / 操作字段保留明文：role / metadata / tool_call_id / name / _msg_id / _msg_index / isMeta / arrival。
+（arrival='trigger'|'injection'：消息落进对话时是否有活跃 run；纯 UI/路由字段，顶层透传不加密。）
 
 每个字段独立 nonce/tag：单字段坏不牵连别的字段。
 

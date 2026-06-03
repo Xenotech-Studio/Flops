@@ -47,6 +47,7 @@ import {
   clearCachedKAgent,
   base64ToBytes,
   bytesToBase64,
+  aesGcmEncrypt,
 } from '../flops-chat-ui';
 import { encodeDiagBlob } from '../utils/diagBlob.js';
 import '../flops-chat-ui/chat-ui.css';
@@ -395,7 +396,8 @@ function _resolveKAgentForSend(conversation, agentId) {
 function truncateMessagesAfterLastUser(messages) {
   let lastUserIdx = -1;
   for (let i = 0; i < messages.length; i++) {
-    if (messages[i].role === 'user') lastUserIdx = i;
+    // task_event（后台任务完成灰条）不是未完成回复，按边界保留，避免刷新时被截掉
+    if (messages[i].role === 'user' || messages[i].role === 'task_event') lastUserIdx = i;
   }
   if (lastUserIdx < 0) return messages;
   return messages.slice(0, lastUserIdx + 1);
@@ -486,6 +488,9 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   /** 由 handleNewChat({ encrypted: true }) 设置；POST /api/conversations 时一并提交 encrypted+k_conv_blob */
   const pendingNewChatEncryptedRef = useRef(false);
   const [conversation, setConversation] = useState(null);
+  // 同步镜像，供 inbox SSE 回调等无依赖闭包里读最新值
+  const conversationRef = useRef(null);
+  conversationRef.current = conversation;
   const [messages, setMessages] = useState([]); // 本地格式：role, content, blocks?, metadata?
   /** 同时仅允许一条用户消息处于编辑态：值为该条的 afterUserIndex（0-based），null 表示无 */
   const [editingUserAfterIndex, setEditingUserAfterIndex] = useState(null);
@@ -534,6 +539,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   const [loadingOlderMessages, setLoadingOlderMessages] = useState(false);
   const olderScrollRestoreRef = useRef(null);
   const [streaming, setStreaming] = useState(false);
+  const streamingRef = useRef(false);
+  streamingRef.current = streaming;
   /** 当前为「继续生成」请求：将 SSE 并到最后一条助手气泡，不另起 FLOPS(状态) 抬头 */
   const [streamingContinuesLastAssistant, setStreamingContinuesLastAssistant] = useState(false);
   /** 当前流式是否来自「恢复未完成 chat_v2」（刷新/重连 subscribe_only），用于占位与角标 copy */
@@ -2000,6 +2007,24 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     [token, getAuthHeaders, applyCowriterLayoutFromServerPayload],
   );
 
+  /**
+   * 侧栏 inbox SSE 报告某会话 run 状态变化时回调（ConversationList 透传）。
+   * 若是「当前打开的对话」由空闲变为运行中、且本端没在流式（不是自己发起的 run）——
+   * 多半是后台事件自主触发的 run。拉取一次 conversation 元数据，active_chat_v2_run_id
+   * 出现后，已有的 restore effect 会自动订阅并实时回放/续播（不需要刷新页面）。
+   */
+  const handleInboxConversationRun = useCallback(
+    (convId, running) => {
+      if (!running) return;
+      const cid = String(convId || '').trim();
+      if (!cid || cid !== conversationIdRef.current) return;
+      if (streamingRef.current) return; // 已在流（含自己发起的 run）→ 不重复
+      if (conversationRef.current?.active_chat_v2_run_id) return; // 已知有 active run → restore effect 已会接手
+      refetchConversationCanonical(cid);
+    },
+    [refetchConversationCanonical],
+  );
+
   /** Phase 5：把当前明文对话升级为加密。客户端现场：
    *   1) 生成 K_conv + K_user 包成 k_conv_blob
    *   2) 把所有 messages 的 content / tool_calls / reasoning_* 全部 AES-GCM(K_conv) 加密
@@ -2014,9 +2039,10 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     try {
       const kUserStr = window.localStorage?.getItem('flops_kUser');
       if (!kUserStr) throw new Error('本机无 K_user，请先重新登录');
-      const sdk = await import('../userSystem/index.js');
-      const kUserBytes = sdk.base64ToBytes(kUserStr);
-      const { kConvBytes, kConvBlobB64 } = sdk.generateKConvAndBlob(kUserBytes);
+      // crypto 统一走 flops-chat-ui（generateKConvAndBlob 已从 userSystem 迁出，
+      // 且 userSystem 被 rewind 到加密前；其它调用点早已直接 import，这处补齐）
+      const kUserBytes = base64ToBytes(kUserStr);
+      const { kConvBytes, kConvBlobB64 } = generateKConvAndBlob(kUserBytes);
       const FIELDS = [
         ['content', 'content_ciphertext'],
         ['tool_calls', 'tool_calls_ciphertext'],
@@ -2031,8 +2057,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
           const value = out[pk];
           delete out[pk];
           const ptBytes = new TextEncoder().encode(JSON.stringify(value));
-          const blob = sdk.aesGcmEncrypt(ptBytes, kConvBytes);
-          out[ck] = sdk.bytesToBase64(blob);
+          const blob = aesGcmEncrypt(ptBytes, kConvBytes);
+          out[ck] = bytesToBase64(blob);
         }
         return out;
       });
@@ -4342,19 +4368,33 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       }
     }
     const confirmNonLatestRegenerate = Boolean(opts && opts.confirmNonLatestRegenerate);
+    // P1d：trigger task_event 的"重新处理"——按 task_event.task_id 锚定，不走 after_user_index。
+    const reprocessTaskId =
+      opts && typeof opts.reprocessTaskId === 'string' ? opts.reprocessTaskId.trim() : '';
     // 内部 confirm-retry 路径豁免 loading/streaming bail：catch 里把 loading 清掉了但
     // 闭包里 loading 还是 true（state 异步未刷新），不豁免就被这行直接 return。
     if (editedMessage === undefined && (loading || streaming) && !confirmNonLatestRegenerate) return;
 
-    // afterUserIndex 数的是非 isMeta user（跟 server / VirtualMessageList 口径一致）
-    let userCount = 0;
     let truncateIdx = -1;
-    for (let i = 0; i < messages.length; i++) {
-      if (messages[i].role === 'user' && !messages[i].isMeta) {
-        userCount++;
-        if (userCount === afterUserIndex + 1) {
+    if (reprocessTaskId) {
+      // 锚到该 task_event 气泡（含），截断其后，重跑让 agent 重新处理这条后台事件
+      for (let i = 0; i < messages.length; i++) {
+        const m = messages[i];
+        if (m?.role === 'task_event' && m?.task_event && m.task_event.task_id === reprocessTaskId) {
           truncateIdx = i;
           break;
+        }
+      }
+    } else {
+      // afterUserIndex 数的是非 isMeta user（跟 server / VirtualMessageList 口径一致）
+      let userCount = 0;
+      for (let i = 0; i < messages.length; i++) {
+        if (messages[i].role === 'user' && !messages[i].isMeta) {
+          userCount++;
+          if (userCount === afterUserIndex + 1) {
+            truncateIdx = i;
+            break;
+          }
         }
       }
     }
@@ -4800,7 +4840,10 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
               // server 端 after_user_index 按 conv 全量算非 isMeta user 序号；
               // 本地 afterUserIndex 是 windowed messages 上数的，所以要把窗口前缀里的非-meta user 数补回去。
               // 没窗口（老 server / 全量返回）时 userCountBefore=0，等价于旧行为。
-              after_user_index: afterUserIndex + (messageWindowMeta?.userCountBefore || 0),
+              // reprocess 模式改用 task_id 锚点（与 user 序号无关，不受窗口影响）。
+              ...(reprocessTaskId
+                ? { regenerate_after_task_id: reprocessTaskId }
+                : { after_user_index: afterUserIndex + (messageWindowMeta?.userCountBefore || 0) }),
               ...(editedMessage !== undefined ? { message: editedMessage } : {}),
               ...(Array.isArray(editedFlopsRefs) && editedFlopsRefs.length > 0
                 ? { flops_refs: editedFlopsRefs }
@@ -4929,6 +4972,12 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   handleRegenerateRef.current = handleRegenerate;
   const requestRegenerate = useCallback((afterUserIndex, editedMessage) => {
     void handleRegenerateRef.current(afterUserIndex, editedMessage);
+  }, []);
+  /** trigger task_event 卡的"重新处理"：按 task_id 截断其后并让 agent 重新处理该后台事件 */
+  const requestReprocess = useCallback((taskId) => {
+    const tid = typeof taskId === 'string' ? taskId.trim() : '';
+    if (!tid) return;
+    void handleRegenerateRef.current(null, undefined, { reprocessTaskId: tid });
   }, []);
 
   /**
@@ -5107,6 +5156,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
           expandArchivedSignal={expandArchivedSeq}
           activeFlowtaskProjectId={routeFlowtaskProjectId}
           activeConversationId={conversationId}
+          onConversationRun={handleInboxConversationRun}
         />
         <AccountMenu
           user={user}
@@ -5446,6 +5496,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                     editingUserAfterIndex={editingUserAfterIndex}
                     setEditingUserAfterIndex={setEditingUserAfterIndex}
                     requestRegenerate={requestRegenerate}
+                    requestReprocess={requestReprocess}
                     requestContinueAgent={requestContinueAgent}
                     streamingContinuesLastAssistant={streamingContinuesLastAssistant}
                     showTokenUsageInChat={showTokenUsageInChat}
