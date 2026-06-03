@@ -4096,3 +4096,199 @@ html[data-theme="dark"] .slash-skill-menu {
   color: var(--color-text);
 }
 
+/* 后台任务完成事件：横跨整条对话宽度的灰条，单行折叠，点击展开详情 */
+.task-event-row {
+  width: 100%;
+  display: block;
+}
+.task-event-head {
+  width: 100%;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 12px;
+  border: 1px solid color-mix(in srgb, var(--color-border, #d4d4d4) 70%, transparent);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--color-text, #171717) 5%, var(--color-bg, #ffffff));
+  color: var(--color-text-muted, #737373);
+  font-size: 13px;
+  line-height: 1.4;
+  text-align: left;
+  cursor: pointer;
+}
+.task-event-head:hover {
+  background: color-mix(in srgb, var(--color-text, #171717) 8%, var(--color-bg, #ffffff));
+}
+.task-event-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: color-mix(in srgb, #16a34a 75%, transparent);
+}
+.task-event-row--failed .task-event-dot {
+  background: color-mix(in srgb, #dc2626 85%, transparent);
+}
+.task-event-title {
+  flex-shrink: 0;
+  font-weight: 600;
+  color: var(--color-text, #171717);
+}
+.task-event-desc {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.task-event-status {
+  flex-shrink: 0;
+  opacity: 0.85;
+}
+.task-event-row--failed .task-event-status {
+  color: color-mix(in srgb, #dc2626 85%, var(--color-text, #171717));
+  opacity: 1;
+}
+.task-event-caret {
+  flex-shrink: 0;
+  opacity: 0.6;
+  transition: transform 0.15s ease;
+}
+.task-event-caret--open {
+  transform: rotate(180deg);
+}
+.task-event-body {
+  width: 100%;
+  box-sizing: border-box;
+  margin-top: 4px;
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--color-border, #d4d4d4) 60%, transparent);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--color-text, #171717) 3%, var(--color-bg, #ffffff));
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12.5px;
+  color: var(--color-text-muted, #737373);
+}
+.task-event-field {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+}
+.task-event-key {
+  flex-shrink: 0;
+  min-width: 76px;
+  opacity: 0.8;
+}
+.task-event-val {
+  flex: 1 1 auto;
+  min-width: 0;
+  word-break: break-word;
+  color: var(--color-text, #171717);
+}
+.task-event-val--mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+}
+.task-event-tailwrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.task-event-tail {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--color-text, #171717) 6%, var(--color-bg, #ffffff));
+  color: var(--color-text, #171717);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 240px;
+  overflow: auto;
+}
+.task-event-hint {
+  opacity: 0.7;
+  font-size: 12px;
+  margin-top: 2px;
+}
+/* 穿插：assistant turn 内的 inline 灰条，与工具卡同列间距 */
+.task-event-inline {
+  margin: 2px 0;
+}
+.task-event-actions {
+  margin-top: 2px;
+}
+.task-event-reprocess {
+  font-size: 12px;
+  padding: 4px 10px;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--color-border, #d4d4d4) 80%, transparent);
+  background: var(--color-bg, #ffffff);
+  color: var(--color-text, #171717);
+  cursor: pointer;
+}
+.task-event-reprocess:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--color-text, #171717) 6%, var(--color-bg, #ffffff));
+}
+.task-event-reprocess:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* 触发卡：复用 .user-bubble 黑底 + 78% max-width + 右对齐；内部 head/body 透明白字 */
+.task-event-trigger-bubble {
+  display: block;
+  cursor: default;
+  padding: 8px 12px;
+}
+.task-event-head--trigger {
+  width: 100%;
+  background: transparent;
+  border: none;
+  padding: 0;
+  color: #ffffff;
+}
+.task-event-head--trigger:hover {
+  background: transparent;
+}
+.task-event-head--trigger .task-event-title {
+  color: #ffffff;
+}
+.task-event-head--trigger .task-event-desc {
+  color: rgba(255, 255, 255, 0.8);
+}
+.task-event-head--trigger .task-event-status {
+  color: rgba(255, 255, 255, 0.82);
+  opacity: 1;
+}
+.task-event-head--trigger .task-event-caret {
+  color: rgba(255, 255, 255, 0.7);
+  opacity: 1;
+}
+.task-event-trigger-bubble--failed .task-event-head--trigger .task-event-status {
+  color: #ff8a80;
+}
+.task-event-body--trigger {
+  background: rgba(255, 255, 255, 0.08);
+  border: none;
+  margin-top: 8px;
+  color: rgba(255, 255, 255, 0.85);
+}
+.task-event-body--trigger .task-event-key {
+  color: rgba(255, 255, 255, 0.6);
+}
+.task-event-body--trigger .task-event-val {
+  color: #ffffff;
+}
+.task-event-body--trigger .task-event-tail {
+  background: rgba(0, 0, 0, 0.35);
+  color: #eeeeee;
+}
+.task-event-body--trigger .task-event-hint {
+  color: rgba(255, 255, 255, 0.6);
+}
+

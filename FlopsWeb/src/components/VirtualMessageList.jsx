@@ -2,6 +2,7 @@ import { Fragment, useMemo, forwardRef, useImperativeHandle } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { defaultRangeExtractor } from '@tanstack/virtual-core';
 import { MarkdownContent, ContextCompressDivider, UserMessageBubbleRow } from '../flops-chat-ui';
+import TaskEventCard from './TaskEventCard.jsx';
 import { formatUsageHoverDetail, formatUsageTiny } from '../utils/formatUsage.js';
 
 /**
@@ -66,6 +67,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
   usageCurrencyDisplay,
   onActivateCowriterFromDoc,
   requestRegenerate,
+  requestReprocess,
   requestContinueAgent,
   loading,
   streaming,
@@ -113,6 +115,8 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
         rows.push({ k: 'user', i: idx });
       } else if (msg?.role === 'assistant') {
         rows.push({ k: 'asst', i: idx });
+      } else if (msg?.role === 'task_event') {
+        rows.push({ k: 'task-event', i: idx });
       }
     }
     if (ccPl?.kind === 'afterLastVisible' && n > 0) {
@@ -167,7 +171,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
     getItemKey: (index) => {
       const r = virtualRows[index];
       if (!r) return `row-${String(index)}`;
-      if (r.k === 'user' || r.k === 'asst') {
+      if (r.k === 'user' || r.k === 'asst' || r.k === 'task-event') {
         return `${r.k}-${r.i}`;
       }
       if (r.k === 'no-reply') {
@@ -235,6 +239,24 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
         onDismissEdit={() => setEditingUserAfterIndex(null)}
         onEditComposerBridgeReady={onEditComposerBridgeReady}
         onEditComposerBridgeClear={onEditComposerBridgeClear}
+      />
+    );
+  }
+
+  function renderTaskEventAtIdx(idx) {
+    const msg = messages[idx];
+    if (!msg || msg.role !== 'task_event') return null;
+    // trigger 卡（独立 turn 头）才给"重新处理"；穿插 inline block 不给（它在 assistant turn 内）
+    const tid = msg.task_event && msg.task_event.task_id ? String(msg.task_event.task_id) : '';
+    const onReprocess =
+      tid && typeof requestReprocess === 'function' ? () => requestReprocess(tid) : undefined;
+    return (
+      <TaskEventCard
+        taskEvent={msg.task_event}
+        content={msg.content}
+        variant="trigger"
+        onReprocess={onReprocess}
+        reprocessDisabled={!conversationId || loading || streaming || conversationFetchLoading}
       />
     );
   }
@@ -513,6 +535,8 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
         return renderUserAtIdx(row.i);
       case 'asst':
         return renderAssistantAtIdx(row.i);
+      case 'task-event':
+        return renderTaskEventAtIdx(row.i);
       case 'no-reply': {
         const noReplyJ = row.noReplyJ;
         const regenDisabled = !conversationId || loading || streaming || conversationFetchLoading;

@@ -260,11 +260,15 @@ export default function ConversationList({
   expandArchivedSignal,
   activeFlowtaskProjectId,
   activeConversationId,
+  onConversationRun,
 }) {
   const navigate = useNavigate();
   // 由 Chat 透传：进入 /settings/* 时也保持稳定，避免侧栏 active 高亮闪一下、
   // 依赖会话 id 的 effect 误以为切了会话。
   const conversationId = activeConversationId;
+  // 用 ref 持有，避免回调身份变化导致 inbox SSE effect 重订阅
+  const onConversationRunRef = useRef(onConversationRun);
+  onConversationRunRef.current = onConversationRun;
   const { token, getAuthHeaders, user } = useAuthContext();
   const userIdForCache = user?.id ? String(user.id) : null;
   /**
@@ -603,6 +607,12 @@ export default function ConversationList({
                   else delete next[id];
                   return next;
                 });
+                // 透传给 Chat：当前打开的对话由空闲变运行（多为后台自主触发）→ Chat 自动订阅实时流
+                try {
+                  onConversationRunRef.current?.(id, !!msg.running);
+                } catch {
+                  /* ignore */
+                }
               } else if (msg.type === 'conversation_unread' && msg.conversation_id != null) {
                 const id = String(msg.conversation_id);
                 setChatV2UnreadByConv((prev) => {
