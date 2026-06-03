@@ -109,6 +109,7 @@ from helpers.model_config import (  # noqa: E402
     get_user_allowlist,
     get_user_provider_allowlist,
     get_user_selected_model,
+    get_conversation_model,
     _get_article_gen_model_for_user,
     get_model_config_payload,
     _get_enabled_models_for_user,
@@ -336,6 +337,31 @@ logging.basicConfig(
     datefmt='%Y-%m-%d %H:%M:%S'
 )
 logger = logging.getLogger(__name__)
+
+# ---------------------------------------------------------------------------
+# 卡死诊断探针：收到 SIGUSR1 时把"所有线程"的 Python 栈 dump 到日志。
+# 用途：事件循环被同步 CPU 任务/死循环钉满 100% CPU 时（症状=nginx connect()
+# failed 111 + worker 进程 R 状态满核），执行 `kill -USR1 <worker_pid>` 即可
+# 抓到当时究竟卡在哪个函数。零运行开销（仅注册一个信号处理器，平时不采样）。
+# dump 同时写持久文件 logs/stall_traceback.log（追加，避免 screen 回滚缓冲丢栈）。
+# worker_pid 用监听 9994 的那个 python（uvicorn --reload 下是子进程），
+# 可 `ss -ltnp | grep 9994` 或 `pgrep -af 'port 9994'` 找。
+try:
+    import faulthandler as _faulthandler
+    import signal as _signal_for_dump
+
+    _STALL_DUMP_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs", "stall_traceback.log")
+    try:
+        os.makedirs(os.path.dirname(_STALL_DUMP_PATH), exist_ok=True)
+        # 进程生命周期内常开的追加句柄；faulthandler 每次收到信号往这里写一份全线程栈
+        _stall_dump_fp = open(_STALL_DUMP_PATH, "a", buffering=1)
+        _faulthandler.register(_signal_for_dump.SIGUSR1, file=_stall_dump_fp, all_threads=True)
+    except Exception:
+        # 文件不可写时退化为只往 stderr（screen）dump，至少不让注册失败
+        _faulthandler.register(_signal_for_dump.SIGUSR1, all_threads=True)
+    logger.info("faulthandler SIGUSR1 栈转储已注册（卡死时 kill -USR1 <worker_pid> 抓栈 → %s）", _STALL_DUMP_PATH)
+except Exception as _fh_err:  # 任何环境不支持都不影响主流程
+    logger.warning("faulthandler SIGUSR1 注册失败（不影响服务）: %s", _fh_err)
 
 # 会话日志：聊天请求期间将 log 写入 logs/llm_logs/<user_id>/<conversation_id>.log，不打到 stdout；
 # 记忆 steward 另写 logs/llm_logs/<user_id>/<conversation_id>_memstew.log（FLOPS_MEMORY_STEWARD_LOG=0 可关）
@@ -1565,6 +1591,117 @@ def _sse_tool_result_chunk_payload(index: int, delta: dict) -> dict:
     return payload
 
 
+def _merge_tool_result_chunk_delta(acc: Dict[str, Any], delta: dict) -> Dict[str, Any]:
+    """把一条流式 delta 合并进累计结果 acc（镜像前端 mergeToolResultChunk，原地修改并返回 acc）。
+    用于打断时把进行中工具的已流式产出（stdout / executor_elapsed_seconds 等）落库，供卡片回看
+    输出与已运行时长。仅做根浅合并：stdout_append 追加、set 浅覆盖、readings/pages 逐键合并；
+    patches 等复杂增量忽略（打断回看价值低）。"""
+    if not isinstance(acc, dict):
+        acc = {}
+    if not isinstance(delta, dict):
+        return acc
+    sa = delta.get("stdout_append")
+    if isinstance(sa, str) and sa:
+        _new = (acc.get("stdout") or "") + sa
+        # 滚动封顶：只留末尾，避免长命令把整段 stdout 堆进服务器内存 / 把超大串喂给折叠器。
+        # 256KB 远大于任何终端屏宽，折叠后的「最终态」不受影响。
+        if len(_new) > _EXEC_STREAM_RAW_ACCUM_CAP:
+            _new = _new[-_EXEC_STREAM_RAW_ACCUM_CAP:]
+        acc["stdout"] = _new
+    s = delta.get("set")
+    if isinstance(s, dict):
+        for k, v in s.items():
+            acc[k] = v
+    for _key, _field in (("readings_by_url", "readings"), ("pages_by_url", "pages")):
+        d = delta.get(_key)
+        if isinstance(d, dict) and d:
+            base = acc.get(_field)
+            base = dict(base) if isinstance(base, dict) else {}
+            base.update(d)
+            acc[_field] = base
+    return acc
+
+
+# 流式累积原始 stdout 的滚动封顶（仅折叠前的内存/性能护栏，非语义截断；折叠后另按下方上限）。
+_EXEC_STREAM_RAW_ACCUM_CAP = 262144
+# exec 类工具结果的「折叠最终态」末尾上限：与执行端 stdout[-12000:] 同口径，但作用在折叠之后。
+_EXEC_TERMINAL_FOLDED_TAIL_CAP = 12000
+
+
+def _finalize_exec_terminal_result(
+    result: Any,
+    *,
+    raw_stream_stdout: Optional[str] = None,
+    cap: int = _EXEC_TERMINAL_FOLDED_TAIL_CAP,
+) -> Any:
+    """把 exec 类工具结果归一为「折叠后的最终态」——agent 读取、token 统计、是否需要截断均以此版本为准。
+    1) 若提供完整流式原始 stdout（raw_stream_stdout，未被执行端 [-12000:] 截断过），用它覆盖 result.stdout，
+       使折叠发生在「完整原始输出」上，而非已被截断的尾段；
+    2) 折叠 stdout/stderr 的终端控制符（\\r 回车覆盖 / \\b / CSI 光标擦除等，keep_sgr 保留颜色供前端着色）；
+    3) 折叠后仍超 cap，才在「折叠版」基础上按末尾截断——即先折叠再按最终态计数/截断，不对未折叠版下手。
+    非 dict 原样返回。"""
+    if not isinstance(result, dict):
+        return result
+    out = dict(result)
+    if isinstance(raw_stream_stdout, str) and raw_stream_stdout:
+        out["stdout"] = raw_stream_stdout
+    out = normalize_tool_result_terminal_fields(out, keep_sgr=True)
+    if isinstance(out, dict):
+        for _k in ("stdout", "stderr"):
+            _v = out.get(_k)
+            if isinstance(_v, str) and len(_v) > cap:
+                out[_k] = _v[-cap:]
+    return out
+
+
+# 发往 LLM 前的兜底：OpenAI/DeepSeek 强校验「assistant.tool_calls 必须紧跟每个 tool_call_id 的 tool 响应」。
+# 历史里可能因打断竞态留下悬空 tool_calls（assistant 已落、tool 响应未落，如 LLM 刚生成完 tool_calls 即被
+# task.cancel）。这里就地为缺失的 tool_call_id 补一条合成 tool 行，避免 400 invalid_request_error。
+# 只作用于发往模型的副本，不改 canonical 存储（前端 coalesce 仍按原样显示）。
+_DANGLING_TOOL_CALL_FILLER = json.dumps(
+    {"cancelled": True, "error": "[工具调用未完成：历史打断残留，已补占位]"}, ensure_ascii=False
+)
+
+
+def _balance_tool_calls_for_wire(messages: Any) -> Any:
+    """为每个 assistant.tool_calls 补齐缺失的后继 tool 响应（紧跟其后的连续 tool 块内未出现的 id）。"""
+    if not isinstance(messages, list) or not messages:
+        return messages
+    out: List[Dict[str, Any]] = []
+    n = len(messages)
+    i = 0
+    while i < n:
+        m = messages[i]
+        out.append(m)
+        if (
+            isinstance(m, dict)
+            and m.get("role") == "assistant"
+            and isinstance(m.get("tool_calls"), list)
+            and m.get("tool_calls")
+        ):
+            want_ids: List[str] = []
+            for tc in m["tool_calls"]:
+                if isinstance(tc, dict):
+                    _tid = str(tc.get("id") or "").strip()
+                    if _tid:
+                        want_ids.append(_tid)
+            responded: Set[str] = set()
+            j = i + 1
+            while j < n and isinstance(messages[j], dict) and messages[j].get("role") == "tool":
+                out.append(messages[j])
+                responded.add(str(messages[j].get("tool_call_id") or "").strip())
+                j += 1
+            for _tid in want_ids:
+                if _tid not in responded:
+                    out.append(
+                        {"role": "tool", "tool_call_id": _tid, "content": _DANGLING_TOOL_CALL_FILLER}
+                    )
+            i = j
+            continue
+        i += 1
+    return out
+
+
 def _prepare_history_revision_sse_after_tool_step_save(
     conversation_id: str,
     conversation: Dict[str, Any],
@@ -2594,7 +2731,7 @@ async def execute_tool(
                 if isinstance(arguments, dict):
                     q = str(arguments.get("query") or "").strip()
                     u = str(arguments.get("url") or "").strip()
-                main_model_id = get_user_selected_model(user_id)
+                main_model_id = get_conversation_model(user_id, conversation_id=conversation_id)
                 result = await memory_recall_handler(
                     query=q,
                     url=u,
@@ -2685,7 +2822,7 @@ async def execute_tool(
                 )
             elif function_name in ("search_engine", "read_page_subagent"):
                 # 读页/搜索筛选用「与主模型同供应商」的小快模型 + 对应 Key（勿用主模型 ID + OpenRouter Key）
-                _b = auxiliary_task_litellm_bundle(get_user_selected_model(user_id) or "", "web_read")
+                _b = auxiliary_task_litellm_bundle(get_conversation_model(user_id, conversation_id=conversation_id) or "", "web_read")
                 if isinstance(arguments, dict):
                     args = dict(arguments)
                     if function_name == "search_engine" and "queries" not in args and "query" in args:
@@ -2892,7 +3029,10 @@ async def execute_tool(
                             auth_header=auth_header,
                         )
                         if isinstance(result, dict) and result.get("success"):
-                            _flowdoc_clear_read_ok(user_id, conversation_id, doc_id)
+                            # 门禁有效期 = 一次 agent 循环，而非一次编辑：写成功后刷新（而非清除）read-ok，
+                            # 让同一循环里后续顺序/批量的编辑不再被 coerce 成 doc_read。anti-hallucination
+                            # 仍由"首次写入前 gate 不存在即拦截、强制先 doc_read"保证。
+                            _flowdoc_mark_read_ok(user_id, conversation_id, doc_id)
             elif function_name == "doc_edit_as_md":
                 base_url, auth_header = _get_flowdoc_config(
                     user_id, conversation_id, flops_authorization=flops_authorization
@@ -2931,7 +3071,8 @@ async def execute_tool(
                                 handler_kwargs["suffix"] = spec["suffix"]
                             result = await handler(**handler_kwargs)
                             if isinstance(result, dict) and result.get("success"):
-                                _flowdoc_clear_read_ok(user_id, conversation_id, doc_id)
+                                # 见 doc_write_as_md 处说明：编辑成功刷新门禁，有效期跨整个 agent 循环
+                                _flowdoc_mark_read_ok(user_id, conversation_id, doc_id)
             elif function_name == "doc_patch_as_md":
                 base_url, auth_header = _get_flowdoc_config(
                     user_id, conversation_id, flops_authorization=flops_authorization
@@ -2954,7 +3095,8 @@ async def execute_tool(
                             auth_header=auth_header,
                         )
                         if isinstance(result, dict) and result.get("success"):
-                            _flowdoc_clear_read_ok(user_id, conversation_id, doc_id)
+                            # 见 doc_write_as_md 处说明：编辑成功刷新门禁，有效期跨整个 agent 循环
+                            _flowdoc_mark_read_ok(user_id, conversation_id, doc_id)
             elif function_name == "doc_attach_file_from_url":
                 base_url, auth_header = _get_flowdoc_config(
                     user_id, conversation_id, flops_authorization=flops_authorization
@@ -3233,6 +3375,7 @@ try:
     BOUNDLESSAI_API_KEY = getattr(_config, "BOUNDLESSAI_API_KEY", os.getenv("BOUNDLESSAI_API_KEY", ""))
     AIPRIMETECH_API_KEY = getattr(_config, "AIPRIMETECH_API_KEY", os.getenv("AIPRIMETECH_API_KEY", ""))
     DEEPSEEK_API_KEY = getattr(_config, "DEEPSEEK_API_KEY", os.getenv("DEEPSEEK_API_KEY", ""))
+    BAILIANPLAN_API_KEY = getattr(_config, "BAILIANPLAN_API_KEY", os.getenv("BAILIANPLAN_API_KEY", ""))
 
     # LLM 调用落盘日志：只读 config.py，不读环境变量（debug 用）
     FLOPS_DEBUG_LLM_LOGS = bool(getattr(_config, "FLOPS_DEBUG_LLM_LOGS", False))
@@ -3249,6 +3392,7 @@ except ImportError:
     BOUNDLESSAI_API_KEY = os.getenv("BOUNDLESSAI_API_KEY", "")
     AIPRIMETECH_API_KEY = os.getenv("AIPRIMETECH_API_KEY", "")
     DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY", "")
+    BAILIANPLAN_API_KEY = os.getenv("BAILIANPLAN_API_KEY", "")
 
 
 # 开发: uvicorn server:app --host 0.0.0.0 --port 8300 --reload
@@ -6405,17 +6549,18 @@ LOCAL_EXECUTOR_TOOLS = [
         "type": "function",
         "function": {
             "name": "local_edit_file",
-            "description": "对本地文件做精确替换：在文件中找到与 old_string/oldText 完全一致的一段文本，替换为 new_string/newText。用于小范围修改。路径用 path 或 file_path；old 与 new 可用 old_string/new_string 或 oldText/newText。new 可为空表示删除该段。",
+            "description": "对本地文件做精确替换：在文件中找到与 old_string/oldText 完全一致的一段文本，替换为 new_string/newText。用于小范围修改。路径用 path 或 file_path；old 与 new 可用 old_string/new_string 或 oldText/newText。new 可为空表示删除该段。**old_string 必须在文件内唯一**——若出现多次会直接报错（回报命中次数），此时应在 old_string 里加上更多周边上下文使其唯一，或传 replace_all=true 替换全部。new_string 不得与 old_string 完全相同。成功返回里带 replaced_count / match_lines（命中行号）/ diff（unified diff），据此确认改动是否落在预期位置。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "device_id": {"type": "string", "description": "可选。目标执行端ID（device_id）。不填则使用当前会话绑定的设备。"},
                     "path": {"type": "string", "description": "文件路径（相对工作区根目录或绝对路径）"},
                     "file_path": {"type": "string", "description": "与 path 同义，二选一即可"},
-                    "old_string": {"type": "string", "description": "要替换的精确原文（必须与文件内连续片段完全一致）"},
+                    "old_string": {"type": "string", "description": "要替换的精确原文（必须与文件内连续片段完全一致，且在文件内唯一；不唯一会报错）"},
                     "oldText": {"type": "string", "description": "与 old_string 同义，二选一即可"},
-                    "new_string": {"type": "string", "description": "替换后的内容，可为空表示删除该段"},
-                    "newText": {"type": "string", "description": "与 new_string 同义，二选一即可"}
+                    "new_string": {"type": "string", "description": "替换后的内容，可为空表示删除该段；不得与 old_string 完全相同"},
+                    "newText": {"type": "string", "description": "与 new_string 同义，二选一即可"},
+                    "replace_all": {"type": "boolean", "description": "默认 false。为 true 时替换文件内 old_string 的全部出现；用于批量改名等场景。false 时若 old_string 不唯一会报错。"}
                 },
                 "required": []
             }
@@ -10639,9 +10784,13 @@ async def _chat_v2_abort_active_run(
 
     if task and not task.done():
         task.cancel()
-        try:
-            await asyncio.wait_for(task, timeout=60.0)
-        except asyncio.TimeoutError:
+        # 用 asyncio.wait（而非 wait_for + await task）等 worker 收尾：被 cancel 的 worker
+        # 经 _v2_worker 的 finally 抛出 CancelledError 结束，wait 不会去 result() 它、也就不会
+        # 把这个 CancelledError 重新抛出来。早先 `await asyncio.wait_for(task)` 会把 worker 的
+        # CancelledError 冒泡成本 handler 的异常，被 Starlette 当 500 —— 表现为"打断对话偶发 500"。
+        # 真正属于本请求的取消（客户端断开）仍会让 asyncio.wait 抛 CancelledError，正常向上传播。
+        _done, pending = await asyncio.wait({task}, timeout=60.0)
+        if pending:
             logger.error(
                 "[chat_v2_abort] worker 未在 60s 内结束 user=%s conv=%s run=%s",
                 user_id,
@@ -10653,11 +10802,6 @@ async def _chat_v2_abort_active_run(
             out["stopped"] = False
             out["error"] = "worker_did_not_finish_in_time"
             return out
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            # worker 内未捕获异常：仍收尾 run，避免 409
-            pass
 
     if not run.done:
         await run.finish()
@@ -10726,52 +10870,40 @@ async def _inbox_sse_notify_sidebar_refresh(
 app_state.inbox_sidebar_refresh_emitter = _inbox_sse_notify_sidebar_refresh
 
 
-def _inbox_running_snapshot_for_user(user_id: str) -> Dict[str, bool]:
-    """Redis 中标记了 active_chat_v2_run_id 的对话 -> True（与列表 chat_v2_running 一致）。"""
-    out: Dict[str, bool] = {}
+def _inbox_snapshot_conv_pairs(user_id: str) -> List[tuple]:
+    """一次 MGET 批量取出该用户全部对话 JSON，返回 [(conv_id, conv_data_dict), ...]。
+
+    取代过去"对每个对话顺序 exists()+get() 两次同步 RTT"的写法——用户对话攒多了
+    会在调用线程上打出几百次串行 Redis 往返；这里收敛成一次 MGET。
+    注意：本函数仍是同步 Redis，调用方必须在线程池里跑（asyncio.to_thread），
+    不能直接在事件循环上调，否则照样阻塞 loop。"""
+    pairs: List[tuple] = []
     if not redis_client_user:
-        return out
+        return pairs
     conversations_key = f"conversations:{user_id}"
     try:
         conversation_ids = redis_client_user.smembers(conversations_key)
     except Exception:
-        return out
-    for raw_id in conversation_ids or []:
-        conv_id = raw_id.decode("utf-8") if isinstance(raw_id, bytes) else str(raw_id)
-        key = f"conversation:{user_id}:{conv_id}"
-        if not redis_client_user.exists(key):
-            continue
-        try:
-            conv_data = json.loads(redis_client_user.get(key))
-            if str(conv_data.get("active_chat_v2_run_id") or "").strip():
-                out[conv_id] = True
-        except Exception:
-            continue
-    return out
-
-
-def _inbox_unread_snapshot_for_user(user_id: str) -> Dict[str, bool]:
-    """Redis 中 chat_v2_unread 为真的对话（与列表 chat_v2_unread 一致）。"""
-    out: Dict[str, bool] = {}
-    if not redis_client_user:
-        return out
-    conversations_key = f"conversations:{user_id}"
+        return pairs
+    conv_ids = [
+        (raw.decode("utf-8") if isinstance(raw, bytes) else str(raw))
+        for raw in (conversation_ids or [])
+    ]
+    if not conv_ids:
+        return pairs
+    keys = [f"conversation:{user_id}:{cid}" for cid in conv_ids]
     try:
-        conversation_ids = redis_client_user.smembers(conversations_key)
+        values = redis_client_user.mget(keys)
     except Exception:
-        return out
-    for raw_id in conversation_ids or []:
-        conv_id = raw_id.decode("utf-8") if isinstance(raw_id, bytes) else str(raw_id)
-        key = f"conversation:{user_id}:{conv_id}"
-        if not redis_client_user.exists(key):
+        return pairs
+    for cid, val in zip(conv_ids, values):
+        if not val:  # key 不存在 -> None，等价于旧逻辑的 exists() 为假，跳过
             continue
         try:
-            conv_data = json.loads(redis_client_user.get(key))
-            if conv_data.get("chat_v2_unread"):
-                out[conv_id] = True
+            pairs.append((cid, json.loads(val)))
         except Exception:
             continue
-    return out
+    return pairs
 
 
 @app.websocket("/api/ws/executor")
@@ -13089,6 +13221,8 @@ async def create_conversation(
         "opened_tool_packages": [],
         "bound_device_id": x_flops_device_id or None,
         "active_device_id": x_flops_device_id or None,
+        # 对话级模型：用「用户默认模型」做种子；此后本对话可在 picker 里各自切换（对话级覆盖）
+        "model": get_user_selected_model(user_id),
     }
 
     # Phase 0 加密对话字段（additive）：client 把 K_conv 用 K_user 包好的 base64 blob
@@ -13480,8 +13614,21 @@ async def conversations_inbox_stream(user_id: str = Depends(get_current_user_id)
     使用 GET + 标准 SSE，前端可用 fetch + ReadableStream 携带 Bearer（EventSource 无法自定义头）。
     未连接本条流的客户端仍可仅用 GET /api/conversations 的 chat_v2_running 字段（轮询/事件刷新）。"""
     async def event_stream():
-        snap_run = _inbox_running_snapshot_for_user(user_id)
-        snap_unread = _inbox_unread_snapshot_for_user(user_id)
+        # 同步 Redis 快照走线程池，避免在事件循环上对该用户全部对话做批量读时阻塞 loop
+        # （否则对话多的用户每开一个标签页/SSE 重连都会把整个 worker 卡住，表现为 nginx
+        # connect() failed 111 + 进程满核）。与 _redis_get_conversation_json_for_api 同款处理。
+        # 一次 MGET 同时算出 running / unread 两份，避免重复取数。
+        def _both_snapshots() -> tuple:
+            run_out: Dict[str, bool] = {}
+            unread_out: Dict[str, bool] = {}
+            for conv_id, conv_data in _inbox_snapshot_conv_pairs(user_id):
+                if str(conv_data.get("active_chat_v2_run_id") or "").strip():
+                    run_out[conv_id] = True
+                if conv_data.get("chat_v2_unread"):
+                    unread_out[conv_id] = True
+            return run_out, unread_out
+
+        snap_run, snap_unread = await asyncio.to_thread(_both_snapshots)
         yield f"data: {json.dumps({'type': 'inbox_snapshot', 'running': snap_run, 'unread': snap_unread}, ensure_ascii=False)}\n\n"
         q = await _inbox_sse_register(user_id)
         try:
@@ -13737,6 +13884,7 @@ def _merge_conv_meta_from_redis_meta_key(conversation: dict, r: Redis, key: str)
         "active_skill_meta",
         "active_skill_prompt",
         "flowtask_project_id",
+        "model",
     ):
         if mk in meta:
             conversation[mk] = meta[mk]
@@ -14833,7 +14981,7 @@ async def chat_stream(
 
         # 对话内上下文压缩（可选）：与逐条 messages 共存，仅影响下方 LLM 投影。
         # 软上限：超过则异步派发压缩（已有任务则跳过）；硬上限：须排空压缩后再调主模型。
-        main_model_for_compress = get_user_selected_model(user_id)
+        main_model_for_compress = get_conversation_model(user_id, conversation)
         _primary_cc = _estimate_chat_primary_system_prompt_chars(redis_client_user, user_id, conversation)
         if _primary_cc is None:
             _primary_cc = 0
@@ -14970,7 +15118,7 @@ async def chat_stream(
                         f"[{request_id}] {get_time_offset(request_start_time)} 中断后保存对话到 Redis 失败: {e}"
                     )
 
-            model_for_user = get_user_selected_model(user_id)
+            model_for_user = get_conversation_model(user_id, conversation)
             usage_session = ConversationUsageTracker(MODEL_PRICE_REFERENCE)
             _usage_ctx_token = set_conversation_usage_tracker(usage_session)
             # 主对话与管理端能力测试共用 common.proxy_config.llm_proxy_env_for_model：
@@ -15110,8 +15258,8 @@ async def chat_stream(
                             f"[{request_id}] {get_time_offset(request_start_time)} 已达到最大步数 {MAX_STEPS}，结束工具调用循环"
                         )
                         break
-                    # 每步刷新选用模型：多轮对话间用户可能切换模型；同 run 内多步也按当前 Redis 偏好累计到 by_model
-                    model_for_user = get_user_selected_model(user_id)
+                    # 每步刷新选用模型：对话级模型可在多轮间切换；同 run 内多步也按当前对话模型累计到 by_model
+                    model_for_user = get_conversation_model(user_id, conversation)
                     if is_conversation_cancelled(user_id, conversation_id):
                         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 对话被取消，结束当前响应")
                         messages.append({"role": "assistant", "content": _CHAT_INTERRUPT_MARK})
@@ -15309,6 +15457,8 @@ async def chat_stream(
                         # 非视觉模型接手含 image_url 的历史 → 把图片 part 全换成文字占位,
                         # 否则部分供应商对未声明视觉能力的模型直接 400/500;视觉模型 no-op。
                         call_messages = _strip_image_url_parts_for_nonvision_model(call_messages, model_for_user)
+                        # 兜底：补齐历史里因打断竞态悬空的 assistant.tool_calls（缺失的 tool 响应），避免供应商 400
+                        call_messages = _balance_tool_calls_for_wire(call_messages)
 
                         _omit_tools_for_vision = _vision_multimodal_step0_should_omit_tools(step, call_messages)
                         _tools_for_request = [] if _omit_tools_for_vision else available_tools
@@ -15904,16 +16054,21 @@ async def chat_stream(
                                 yield f"data: {json.dumps({'type': 'tool_call_ready', 'index': _i, 'name': _name, 'arguments': _args})}\n\n"
                                 await asyncio.sleep(0)
                         
-                        def _persist_tool_execution_cancelled_from_slot(slot_index: int) -> None:
-                            """从第 slot_index 个工具起尚未执行：补 synthetic tool 行 + 尾注（避免与已完成 tool 重复）。"""
-                            for _td in tool_calls_dict[slot_index:]:
+                        def _persist_tool_execution_cancelled_from_slot(
+                            slot_index: int, first_slot_partial: Optional[Dict[str, Any]] = None
+                        ) -> None:
+                            """从第 slot_index 个工具起尚未执行：补 synthetic tool 行 + 尾注（避免与已完成 tool 重复）。
+                            first_slot_partial：第 slot_index 个工具若正在流式执行被打断，把它已产出的 partial
+                            result（stdout / executor_elapsed_seconds / executor_timeout_seconds 等）并入该工具的
+                            cancelled 记录——cancelled/error 覆盖在最外层，让卡片显示 已打断（X秒/Y秒）+ 已有输出。"""
+                            for _off, _td in enumerate(tool_calls_dict[slot_index:]):
                                 _tid = str((_td.get("id") or "")).strip()
                                 if not _tid:
                                     continue
-                                _tcj = json.dumps(
-                                    {"cancelled": True, "error": _CHAT_INTERRUPT_MARK},
-                                    ensure_ascii=False,
-                                )
+                                _payload: Dict[str, Any] = {"cancelled": True, "error": _CHAT_INTERRUPT_MARK}
+                                if _off == 0 and isinstance(first_slot_partial, dict) and first_slot_partial:
+                                    _payload = {**first_slot_partial, **_payload}
+                                _tcj = json.dumps(_payload, ensure_ascii=False)
                                 _tm = {"role": "tool", "tool_call_id": _tid, "content": _tcj}
                                 messages.append(_tm)
                                 llm_messages.append(_tm)
@@ -16018,6 +16173,9 @@ async def chat_stream(
                             })()
 
                             tool_start_time = time.time()
+                            # 累计本工具流式产出的完整原始 stdout：① 打断时落库回看；② 完成时作为折叠的原始来源
+                            # （执行端返回的 result.stdout 已被 [-12000:] 截断，流里才是未截断的完整输出）。
+                            _acc_partial: Dict[str, Any] = {}
                             if flowdoc_skip_execute:
                                 result = flowdoc_prebuilt_result or {"success": False, "error": "flowdoc coerce internal"}
                                 yield f"data: {json.dumps(_sse_tool_result_chunk_payload(i, {'set': {}}), ensure_ascii=False)}\n\n"
@@ -16025,6 +16183,18 @@ async def chat_stream(
                             else:
                                 # 统一传输层（见「工具流式：封装边界」）；中间 chunk 仅当 handler 调用 stream_sink
                                 stream_queue = asyncio.Queue()
+
+                                def _partial_for_interrupt() -> Dict[str, Any]:
+                                    # 折叠最终态 + 折叠版超量再末尾截断（与完成态同口径），再补已运行时长
+                                    p = _finalize_exec_terminal_result(dict(_acc_partial))
+                                    if not isinstance(p, dict):
+                                        p = {}
+                                    if "executor_elapsed_seconds" not in p:
+                                        try:
+                                            p["executor_elapsed_seconds"] = max(0, int(time.time() - tool_start_time))
+                                        except Exception:
+                                            pass
+                                    return p
 
                                 def _stream_sink(delta: dict) -> None:
                                     stream_queue.put_nowait(delta)
@@ -16053,11 +16223,12 @@ async def chat_stream(
                                                 f"[{request_id}] {get_time_offset(request_start_time)} "
                                                 "工具流式队列等待中被取消（chat_v2 worker cancel）"
                                             )
-                                            _persist_tool_execution_cancelled_from_slot(i)
+                                            _persist_tool_execution_cancelled_from_slot(i, _partial_for_interrupt())
                                             yield f"data: {json.dumps({'type': 'cancelled', 'done': True})}\n\n"
                                         raise
                                     if delta is None:
                                         break
+                                    _merge_tool_result_chunk_delta(_acc_partial, delta)
                                     yield f"data: {json.dumps(_sse_tool_result_chunk_payload(i, delta), ensure_ascii=False)}\n\n"
                                     await asyncio.sleep(0)
                                 try:
@@ -16068,7 +16239,7 @@ async def chat_stream(
                                             f"[{request_id}] {get_time_offset(request_start_time)} "
                                             "工具执行任务 await 中被取消（chat_v2 worker cancel）"
                                         )
-                                        _persist_tool_execution_cancelled_from_slot(i)
+                                        _persist_tool_execution_cancelled_from_slot(i, _partial_for_interrupt())
                                         yield f"data: {json.dumps({'type': 'cancelled', 'done': True})}\n\n"
                                     raise
                                 except Exception as e:
@@ -16300,7 +16471,12 @@ async def chat_stream(
                                 "local_exec_command",
                                 "local_cursor_agent",
                             ):
-                                result = normalize_tool_result_terminal_fields(result, keep_sgr=True)
+                                # 折叠在「完整原始 stdout」上进行（流里未被执行端 [-12000:] 截断），
+                                # 折叠后仍超量再按折叠版末尾截断——agent/存储/计数统一看这个最终态。
+                                _raw_stream_stdout = _acc_partial.get("stdout") if isinstance(_acc_partial, dict) else None
+                                result = _finalize_exec_terminal_result(
+                                    result, raw_stream_stdout=_raw_stream_stdout
+                                )
                             
                             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 工具执行完成，耗时: {tool_duration:.3f}秒")
                             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 工具执行结果: {json.dumps(result)[:200]}{'...' if len(json.dumps(result)) > 200 else ''}")

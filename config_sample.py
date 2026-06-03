@@ -33,6 +33,12 @@ LITELLM_OPENROUTER_API_KEY = "sk-xxx"
 # AI Prime Tech API Key
 # AIPRIMETECH_API_KEY = "sk-xxx"
 
+# 百炼订阅 Token Plan 团队版 API Key（sk-sp-* 席位密钥，按 Credits 计费）
+# 专属 OpenAI 兼容口 https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1
+# 仅文本生成类模型；可用 BAILIANPLAN_API_BASE 环境变量覆盖 base url。
+# 注意：套餐条款限定 AI 编程/Agent 工具交互式使用，后端程序化调用属违规、可能被封 key（自担风险）。
+# BAILIANPLAN_API_KEY = "sk-sp-xxx"
+
 # FlowTaskServer 的 base URL（可选，默认 https://task.xenotech.studio）
 # FLOWTASK_SERVER_URL = "https://task.xenotech.studio"
 

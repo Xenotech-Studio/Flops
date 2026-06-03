@@ -44,6 +44,7 @@ ARTICLE_GEN_MINI_MODEL_BY_PROVIDER = {
     "qwen": "dashscope/qwen-turbo",
     "boundlessai": "boundlessai/Pro/MiniMaxAI/MiniMax-M2.5",
     "deepseek": "deepseek/deepseek-v4-flash",
+    "bailianplan": "bailianplan/qwen3.6-flash",
     # flops：与主模型相同（见 _get_article_gen_model_for_user）
 }
 
@@ -60,6 +61,9 @@ AVAILABLE_LITELLM_MODEL_MAP = {
     "Claude Haiku 4.5": "openrouter/anthropic/claude-haiku-4.5",
     "Claude Opus 4.5": "openrouter/anthropic/claude-opus-4.5",
     # --- AI Prime Tech 文本模型（查表与维护见上方「AI Prime Tech」说明）---
+    # 4.7 / 4.8 的模型 id 按 4.6 同款连字符规律盲猜（claude-opus-4-7 / -4-8），首次调用若 404 需照 AIPrimeTech 实际清单订正
+    "AIPrime Claude Opus 4.8": "aiprimetech/claude-opus-4-8",
+    "AIPrime Claude Opus 4.7": "aiprimetech/claude-opus-4-7",
     "AIPrime Claude Opus 4.6": "aiprimetech/claude-opus-4-6",
     "AIPrime Claude Sonnet 4.6": "aiprimetech/claude-sonnet-4-6",
     "AIPrime Claude Haiku 4.5": "aiprimetech/claude-haiku-4-5-20251001",
@@ -97,6 +101,20 @@ AVAILABLE_LITELLM_MODEL_MAP = {
     "DeepSeek V4 Flash 直连": "deepseek/deepseek-v4-flash",
     "DeepSeek Chat 直连": "deepseek/deepseek-chat",
     "DeepSeek Reasoner 直连": "deepseek/deepseek-reasoner",
+    # --- 百炼订阅 Token Plan 团队版（需配置 BAILIANPLAN_API_KEY，sk-sp-* 席位密钥；按 Credits 计费）---
+    # 专属 OpenAI 兼容口 token-plan.cn-beijing.maas.aliyuncs.com；仅文本生成类（图像生成模型走独立接口，不在此列）。
+    # 模型 id 为精确字符串白名单，逐字符匹配，版本号差一个字符即不支持。
+    "百炼订阅 Qwen3.7 Max": "bailianplan/qwen3.7-max",
+    "百炼订阅 Qwen3.6 Plus": "bailianplan/qwen3.6-plus",
+    "百炼订阅 Qwen3.6 Flash": "bailianplan/qwen3.6-flash",
+    "百炼订阅 DeepSeek V4 Pro": "bailianplan/deepseek-v4-pro",
+    "百炼订阅 DeepSeek V4 Flash": "bailianplan/deepseek-v4-flash",
+    "百炼订阅 DeepSeek V3.2": "bailianplan/deepseek-v3.2",
+    "百炼订阅 Kimi K2.6": "bailianplan/kimi-k2.6",
+    "百炼订阅 Kimi K2.5": "bailianplan/kimi-k2.5",
+    "百炼订阅 GLM-5.1": "bailianplan/glm-5.1",
+    "百炼订阅 GLM-5": "bailianplan/glm-5",
+    "百炼订阅 MiniMax-M2.5": "bailianplan/MiniMax-M2.5",
     # --- BoundlessAI 政府公益（需配置 BOUNDLESSAI_API_KEY，见 docs/boundlessai-api.md）---
     "BoundlessAI MiniMax M2.5": "boundlessai/Pro/MiniMaxAI/MiniMax-M2.5",
     "BoundlessAI GLM-5": "boundlessai/Pro/zai-org/GLM-5",
@@ -238,6 +256,24 @@ MODEL_PRICE_REFERENCE = {
     "deepseek/deepseek-v4-pro": {"input": 1.74, "output": 3.48},
     "deepseek/deepseek-chat": {"input": 0.14, "output": 0.28},
     "deepseek/deepseek-reasoner": {"input": 0.14, "output": 0.28},
+    # 百炼订阅 Token Plan：实际按 Credits 从套餐额度抵扣（非按 token $ 计费），
+    # 下列 $/M 仅借各模型公开口径做用量估算占位，账单以阿里云 Credits 为准。
+    "bailianplan/qwen3.7-max": {"input": 2.50, "output": 7.50},
+    "bailianplan/qwen3.6-plus": {"input": 0.20, "output": 0.60},
+    "bailianplan/qwen3.6-flash": {"input": 0.08, "output": 0.20},
+    "bailianplan/deepseek-v4-pro": {"input": 1.74, "output": 3.48},
+    "bailianplan/deepseek-v4-flash": {"input": 0.14, "output": 0.28},
+    "bailianplan/deepseek-v3.2": {"input": 0.26, "output": 0.38},
+    "bailianplan/kimi-k2.6": {"input": 0.80, "output": 3.50},
+    "bailianplan/kimi-k2.5": {"input": 0.60, "output": 2.50},
+    "bailianplan/glm-5.1": {"input": 1.05, "output": 3.50},
+    "bailianplan/glm-5": {"input": 0.60, "output": 2.20},
+    "bailianplan/MiniMax-M2.5": {"input": 0.30, "output": 1.20},
+    # AIPrimeTech 直连 Anthropic（$/M；input/output 由账单实测反推，约为 Anthropic 标牌价 ~14.67%，以账单为准）
+    # 4.7 / 4.8 同属 Opus 档，沿用 4.6 实测单价占位，待各自账单实测后订正
+    "aiprimetech/claude-opus-4-8": {"input": 2.20, "output": 11.00},
+    "aiprimetech/claude-opus-4-7": {"input": 2.20, "output": 11.00},
+    "aiprimetech/claude-opus-4-6": {"input": 2.20, "output": 11.00},
     # BoundlessAI 政府公益项目，所有模型免费
     "boundlessai/Pro/MiniMaxAI/MiniMax-M2.5": 0,
     "boundlessai/Pro/zai-org/GLM-5": 0,
@@ -436,6 +472,7 @@ _ALLOWLIST_PROVIDER_CATALOG_RAW = (
     ("deepseek", "DeepSeek 官方 API"),
     ("boundlessai", "BoundlessAI"),
     ("aiprimetech", "aiprime"),
+    ("bailianplan", "百炼订阅"),
     ("flops", "Flops Resource Node"),
     ("other", "其他"),
 )
@@ -480,6 +517,8 @@ def _get_allowlist_provider_key(model_id: str) -> str:
         return "boundlessai"
     if mid.startswith("aiprimetech/"):
         return "aiprimetech"
+    if mid.startswith("bailianplan/"):
+        return "bailianplan"
     return "other"
 
 
@@ -734,4 +773,74 @@ def set_user_selected_model(user_id: str, model_name: str) -> str:
         raise HTTPException(status_code=500, detail="Redis user client not ready")
 
     app_state.redis_client_user.set(_get_model_pref_key(user_id), model)
+    return model
+
+
+def _conversation_root_key(user_id: str, conversation_id: str) -> str:
+    return f"conversation:{user_id}:{conversation_id}"
+
+
+def get_conversation_model(
+    user_id: str,
+    conversation: dict | None = None,
+    conversation_id: str | None = None,
+) -> str:
+    """对话级所选模型：取对话 meta 的 model 字段，校验仍在该用户「可切换列表」内；
+    缺失 / 失效（如该供应商已被移出 allowlist）则回退用户级默认 get_user_selected_model
+    （其再回退全局默认）。conversation 给 dict 则直接读，否则按 conversation_id 轻量 GET 一次。
+    """
+    _, enabled_list = _get_enabled_models_for_user(user_id)
+    model = ""
+    if isinstance(conversation, dict):
+        model = str(conversation.get("model") or "").strip()
+    elif conversation_id and app_state.redis_client_user:
+        try:
+            raw = app_state.redis_client_user.get(
+                _conversation_root_key(user_id, conversation_id)
+            )
+            if raw is not None:
+                s = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
+                meta = json.loads(s)
+                if isinstance(meta, dict):
+                    model = str(meta.get("model") or "").strip()
+        except Exception:
+            model = ""
+    if model and model in enabled_list:
+        return model
+    return get_user_selected_model(user_id)
+
+
+def set_conversation_model(user_id: str, conversation_id: str, model_name: str) -> str:
+    """把某个对话的所选模型写到它的根 meta key（轻量 patch，不重写 messages，不动加密字段）。
+    model 须在该用户当前可切换列表内。"""
+    model = (model_name or "").strip()
+    if not model:
+        raise HTTPException(status_code=400, detail="model is required")
+    cid = (conversation_id or "").strip()
+    if not cid:
+        raise HTTPException(status_code=400, detail="conversation_id is required")
+    _, enabled_list = _get_enabled_models_for_user(user_id)
+    if model not in enabled_list:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"model '{model}' is not in your current switcher list "
+                "(model allowlist ∩ provider allowlist ∩ online for flops)"
+            ),
+        )
+    if not app_state.redis_client_user:
+        raise HTTPException(status_code=500, detail="Redis user client not ready")
+    key = _conversation_root_key(user_id, cid)
+    raw = app_state.redis_client_user.get(key)
+    if raw is None:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    try:
+        s = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
+        meta = json.loads(s)
+    except Exception:
+        raise HTTPException(status_code=500, detail="conversation meta corrupted")
+    if not isinstance(meta, dict):
+        raise HTTPException(status_code=500, detail="conversation meta corrupted")
+    meta["model"] = model
+    app_state.redis_client_user.set(key, json.dumps(meta, ensure_ascii=False))
     return model

@@ -19,11 +19,13 @@ import {
   USAGE_HINT_INLINE_ELLIPSIS_CLASS,
   resolveContextCompressDividerPlacement,
   RegenerateConfirmModal,
+  BranchConfirmModal,
   FlowDocItemMetaProvider,
   ChatScrollRootContext,
   ConversationAttachmentsContext,
   ConversationAgentLabelContext,
   ConversationIdContext,
+  ToolCardDiagContext,
   // 客户端消息加密层 —— 从 userSystem 搬出来后由 chat-ui 维护
   // (K_conv / K_agent 派生、缓存、消息字段解密、SSE encrypted_chunk 透传解密、
   //  以及拉对话后的 orchestration helper decryptIncomingConvIfNeeded)
@@ -44,7 +46,9 @@ import {
   getCachedKAgent,
   clearCachedKAgent,
   base64ToBytes,
+  bytesToBase64,
 } from '../flops-chat-ui';
+import { encodeDiagBlob } from '../utils/diagBlob.js';
 import '../flops-chat-ui/chat-ui.css';
 import {
   rawMessagesToLocal,
@@ -537,6 +541,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   /** 重新回复非最新 user 命中 server 409 安全闸时，弹出确认对话框；null = 关闭。
    *  shape: { detail: {...}, afterUserIndex, editedPayload, convId } */
   const [regenConfirmRequest, setRegenConfirmRequest] = useState(null);
+  /** 分支续聊前的二次确认；null = 关闭。shape: { convOverride, title, messageCount } */
+  const [branchConfirmRequest, setBranchConfirmRequest] = useState(null);
   /** server SIGTERM 期间 push 的 v2_reload_pending 事件触发：消息流末尾显示「服务器热更新中」banner，
    *  reconnect fetch 200 OK 后自动清除。 */
   const [reloadPending, setReloadPending] = useState(false);
@@ -1389,7 +1395,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     let latest = null;
     for (let i = currentAssistantBlocks.length - 1; i >= 0; i--) {
       const b = currentAssistantBlocks[i];
-      if (b.type !== 'tool' || b.tool_name !== 'create_doc_from_md') continue;
+      if (b.type !== 'tool' || b.tool_name !== 'doc_create_from_md') continue;
       if (b.status === 'completed') continue;
       const idx = typeof b.index === 'number' ? b.index : 0;
       const pendingId = makeCowriterCreateDraftDocId(cid, idx);
@@ -1545,7 +1551,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     const cid = String(conversationId || '').trim();
     if (!cid) return;
     for (const b of currentAssistantBlocks) {
-      if (b.type !== 'tool' || b.tool_name !== 'create_doc_from_md' || b.status !== 'completed') continue;
+      if (b.type !== 'tool' || b.tool_name !== 'doc_create_from_md' || b.status !== 'completed') continue;
       const idx = typeof b.index === 'number' ? b.index : -1;
       if (idx < 0) continue;
       const pendingId = makeCowriterCreateDraftDocId(cid, idx);
@@ -1599,14 +1605,14 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     const cid = String(conversationId || '').trim();
     if (!cid) return;
     for (const b of currentAssistantBlocks) {
-      if (b.type !== 'tool' || b.tool_name !== 'delete_doc' || b.status !== 'completed') continue;
+      if (b.type !== 'tool' || b.tool_name !== 'doc_delete' || b.status !== 'completed') continue;
       const r = b.result;
       if (!r || typeof r !== 'object') continue;
       const deletedRaw = r.deleted;
       if (!Array.isArray(deletedRaw) || deletedRaw.length === 0) continue;
       const idx = typeof b.index === 'number' ? b.index : -1;
       const settleKey =
-        idx >= 0 ? `${cid}:${idx}:delete_doc` : `${cid}:delete_doc:${JSON.stringify(deletedRaw)}`;
+        idx >= 0 ? `${cid}:${idx}:doc_delete` : `${cid}:doc_delete:${JSON.stringify(deletedRaw)}`;
       if (deleteDocCowriterSettledRef.current.has(settleKey)) continue;
       deleteDocCowriterSettledRef.current.add(settleKey);
       const ids = [...new Set(deletedRaw.map((x) => String(x || '').trim()).filter(Boolean))];
@@ -1753,7 +1759,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
 
   /**
    * 用户从 FlowDoc 文档树挑了一篇 → 创建一条 flowdoc_full 指针引用。
-   * 不在前端拉文档正文：模型若需要读会自己调 read_doc(doc_id)，避免炸上下文。
+   * 不在前端拉文档正文：模型若需要读会自己调 doc_read(doc_id)，避免炸上下文。
    */
   const insertFlowDocReferenceInComposer = useCallback((docId, label) => {
     const id = typeof docId === 'string' ? docId.trim() : '';
@@ -2357,22 +2363,32 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     return [];
   }, [modelConfigSnapshot]);
 
+  /** 当前生效的模型（对话级）：开了对话用该对话的 model；草稿（无对话）用用户默认模型。
+   *  对话的 model 已不在可切换列表（如供应商被移出 allowlist）时回退用户默认——与后端 get_conversation_model 一致。 */
+  const effectiveSelectedModel = useMemo(() => {
+    const userDefault = modelConfigSnapshot.selected_model || '';
+    if (!conversationId) return userDefault;
+    const convModel = String(conversation?.model || '').trim();
+    if (convModel && modelOptions.some((o) => o.value === convModel)) return convModel;
+    return userDefault;
+  }, [conversationId, conversation, modelConfigSnapshot.selected_model, modelOptions]);
+
   const selectedModelLabel = useMemo(() => {
-    const sel = modelConfigSnapshot.selected_model;
+    const sel = effectiveSelectedModel;
     if (!sel) return '模型';
     const found = modelOptions.find((o) => o.value === sel);
     if (found) return found.label;
     return modelConfigSnapshot.selected_model_label || sel;
-  }, [modelConfigSnapshot, modelOptions]);
+  }, [effectiveSelectedModel, modelConfigSnapshot, modelOptions]);
 
-  /** 当前选中模型在 thinking 维度可下发的强度档（由 server /models/config 返回）。 */
+  /** 当前生效模型在 thinking 维度可下发的强度档（由 server /models/config 返回）。 */
   const currentThinkingStrengths = useMemo(() => {
-    const sel = modelConfigSnapshot.selected_model;
+    const sel = effectiveSelectedModel;
     if (!sel) return [];
     const m = modelConfigSnapshot.model_thinking_strengths || {};
     const arr = m[sel];
     return Array.isArray(arr) ? arr : [];
-  }, [modelConfigSnapshot]);
+  }, [effectiveSelectedModel, modelConfigSnapshot]);
 
   /** 该模型的"最贴近 auto"默认强度：adaptive > medium > high > low > enabled。
    *  挑不出的（如纯 always-on / 不支持 thinking）返回 null。 */
@@ -2388,13 +2404,43 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
    *  这避免"在 Claude 上选了 high，切到 Gemini 后还显示 high 但其实是 effort=high"的歧义。 */
   useEffect(() => {
     setThinkingStrength(defaultThinkingStrength);
-  }, [modelConfigSnapshot.selected_model, defaultThinkingStrength]);
+  }, [effectiveSelectedModel, defaultThinkingStrength]);
 
   const handleSelectModel = useCallback(
     async (modelId) => {
       const model = String(modelId || '').trim();
       if (!model) return;
       setModelMenuOpen(false);
+      const cid = String(conversationId || '').trim();
+      // 开了对话：只改这个对话的模型（对话级覆盖，可中途切换），不动用户默认
+      if (cid) {
+        const prevModel = String(conversation?.model || '').trim();
+        if (model === prevModel) return;
+        setConversation((c) => (c ? { ...c, model } : c));
+        try {
+          const res = await fetch(`${API_BASE}/models/select`, {
+            method: 'POST',
+            headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+            body: JSON.stringify({ model, conversation_id: cid }),
+          });
+          if (!res.ok) {
+            const errText = await res.text().catch(() => '');
+            throw new Error(errText || `HTTP ${res.status}`);
+          }
+          const data = await res.json();
+          const sel = typeof data?.conversation_model === 'string' ? data.conversation_model : model;
+          setConversation((c) => (c ? { ...c, model: sel } : c));
+          // 价格表等全局映射顺带刷新（若返回），其余对话级状态不动
+          if (data?.model_price_reference && typeof data.model_price_reference === 'object') {
+            setModelConfigSnapshot((s) => ({ ...s, model_price_reference: data.model_price_reference }));
+          }
+        } catch (e) {
+          console.error(e);
+          setConversation((c) => (c ? { ...c, model: prevModel } : c));
+        }
+        return;
+      }
+      // 草稿（无对话）：改用户默认模型——它会成为新对话创建时的种子
       if (model === modelConfigSnapshot.selected_model) return;
       const snapshotBefore = modelConfigSnapshot;
       const opt = modelOptions.find((o) => o.value === model);
@@ -2454,7 +2500,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         setModelConfigSnapshot(snapshotBefore);
       }
     },
-    [modelConfigSnapshot, modelOptions, getAuthHeaders],
+    [conversationId, conversation, modelConfigSnapshot, modelOptions, getAuthHeaders],
   );
 
   const agentPickerOptions = useMemo(
@@ -2474,6 +2520,54 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     }
     return m.size > 0 ? m : null;
   }, [conversation?.attachments]);
+
+  // 工具卡片右键「复制诊断信息」：与对话级诊断同格式的 blob，额外带定位字段（消息 index、
+  // block index、tool_call_id、tool_name、status…）。cardKey 形如 msg-tool-<msgIdx>-<blockIdx>。
+  const buildToolDiag = useCallback(({ block, cardKey } = {}) => {
+    try {
+      const convId = String(conversation?.id || conversationId || '').trim();
+      // cardKey 两种形态：持久化 msg-<msgIdx>-tool-<blockIdx>；直播中 stream-tool-<blockIdx>
+      // 或 stream-cont-tool-<blockIdx>。解析出 index；原始 card_key 始终带上作为兜底定位
+      //（tool_call_id 才是最可靠的锚）。
+      const mk = String(cardKey || '');
+      let messageIndex = null;
+      let blockIndex = null;
+      let liveStreaming = false;
+      let mm;
+      if ((mm = mk.match(/^msg-(\d+)-tool-(\d+)$/))) {
+        messageIndex = Number(mm[1]);
+        blockIndex = Number(mm[2]);
+      } else if ((mm = mk.match(/^stream(?:-cont)?-tool-(\d+)$/))) {
+        blockIndex = Number(mm[1]);
+        liveStreaming = true;
+      }
+      const { userId } = authStorage.get() || {};
+      const payload = {
+        schema_version: 1,
+        kind: 'tool_call',
+        conv_id: convId || null,
+        user_id: userId || null,
+        bound_agent_id: String(conversation?.bound_agent_id || '').trim() || null,
+        exported_at: new Date().toISOString(),
+        card_key: mk || null,
+        message_index: messageIndex,
+        block_index: blockIndex,
+        tool_name: block?.tool_name || null,
+        tool_status: block?.status || null,
+        tool_call_id: block?.tool_call_id || null,
+      };
+      if (liveStreaming) payload.live_streaming = true;
+      if (Number.isInteger(block?.index)) payload.tool_block_index = block.index;
+      if (conversation?.encrypted && convId) {
+        const kConv = getCachedKConv(convId);
+        if (kConv) payload.k_conv_b64 = bytesToBase64(kConv);
+      }
+      return encodeDiagBlob(payload);
+    } catch (e) {
+      console.error('[diag] build tool diag failed:', e);
+      return null;
+    }
+  }, [conversation, conversationId]);
 
   const openConversationInfoFromHeader = useCallback(() => {
     if (!conversationId || conversationFetchLoading || !conversation) return;
@@ -2548,11 +2642,15 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
    * 成功后: 缓存 K_child / navigate 到新 cid。
    */
   const handleContinueConversation = useCallback(
-    async (convOverride) => {
+    async (convOverride, targetWin) => {
+      // targetWin：调用方（确认弹窗）在用户手势内预开的空白标签页，规避 await 后 window.open
+      // 被弹窗拦截；任一失败路径都要把它关掉，成功则把它导航到新对话。
+      const failWin = () => { try { targetWin?.close(); } catch { /* ignore */ } };
       const src = convOverride || conversation;
       const srcId = src?.id || (convOverride ? null : conversationId);
       if (!srcId) {
         alert('对话未就绪，无法续聊');
+        failWin();
         return null;
       }
       const srcTitle = (src?.title || '').trim() || '新对话';
@@ -2568,6 +2666,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
           const blob = src?.k_conv_blob;
           if (!blob) {
             alert('加密对话续聊失败：本机缺少 K_conv 且 conv 无 k_conv_blob');
+            failWin();
             return null;
           }
           try {
@@ -2577,6 +2676,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
             setCachedKConv(srcId, kParent);
           } catch (e) {
             alert(`加密对话续聊失败：派生 K_parent 失败：${e?.message || e}`);
+            failWin();
             return null;
           }
         }
@@ -2602,6 +2702,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
           }
         } catch (e) {
           alert(`加密对话续聊失败：${e?.message || e}`);
+          failWin();
           return null;
         }
       } else {
@@ -2626,6 +2727,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         newConv = await res.json();
       } catch (e) {
         alert(`续聊失败：${e?.message || e}`);
+        failWin();
         return null;
       }
 
@@ -2637,13 +2739,45 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       // 触发侧栏列表刷新
       try { window.dispatchEvent(new Event('conversation-updated')); } catch { /* ignore */ }
 
-      // 跳到新对话
+      // 在新标签页打开新分支对话（原页不跳转）。加密 child 的 K_conv 新标签会从
+      // 持久化的 k_child_blob 现场派生，不依赖本页内存缓存。
       if (newConv?.id) {
-        navigate(`/c/${newConv.id}`);
+        const url = `/c/${encodeURIComponent(newConv.id)}`;
+        if (targetWin) {
+          try { targetWin.location.replace(url); } catch { window.open(url, '_blank', 'noopener,noreferrer'); }
+        } else {
+          window.open(url, '_blank', 'noopener,noreferrer');
+        }
+      } else {
+        failWin();
       }
       return newConv;
     },
-    [conversation, conversationId, getAuthHeaders, navigate],
+    [conversation, conversationId, getAuthHeaders],
+  );
+
+  /**
+   * 续聊入口（侧栏行 / header ⋯ 菜单）统一先弹二次确认，避免误点 —— 该按钮紧挨
+   * "复制诊断资料"等，容易点错。确认后才真正 fork（见 handleContinueConversation）。
+   */
+  const requestContinueConversation = useCallback(
+    (convOverride) => {
+      const src = convOverride || conversation;
+      const srcId = src?.id || (convOverride ? null : conversationId);
+      if (!srcId) {
+        alert('对话未就绪，无法续聊');
+        return;
+      }
+      const messageCount = typeof src?.message_count === 'number'
+        ? src.message_count
+        : (Array.isArray(src?.messages) ? src.messages.length : null);
+      setBranchConfirmRequest({
+        convOverride: convOverride || null,
+        title: (src?.title || '').trim(),
+        messageCount,
+      });
+    },
+    [conversation, conversationId],
   );
 
   const conversationAttachmentsList = useMemo(
@@ -4969,7 +5103,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       >
         <ConversationList
           onNewChat={handleNewChat}
-          onContinueConversation={handleContinueConversation}
+          onContinueConversation={requestContinueConversation}
           expandArchivedSignal={expandArchivedSeq}
           activeFlowtaskProjectId={routeFlowtaskProjectId}
           activeConversationId={conversationId}
@@ -5022,6 +5156,22 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
               { confirmNonLatestRegenerate: true },
             );
           }
+        }}
+      />
+      <BranchConfirmModal
+        open={Boolean(branchConfirmRequest)}
+        title={branchConfirmRequest?.title}
+        messageCount={branchConfirmRequest?.messageCount}
+        onCancel={() => setBranchConfirmRequest(null)}
+        onConfirm={() => {
+          const req = branchConfirmRequest;
+          setBranchConfirmRequest(null);
+          if (!req) return;
+          // 在用户手势内预开空白标签，规避 fetch 之后 window.open 被弹窗拦截；
+          // 续聊成功 → 导航到新对话，失败 → handleContinueConversation 内部关掉它。
+          let win = null;
+          try { win = window.open('about:blank', '_blank'); } catch { /* ignore */ }
+          void handleContinueConversation(req.convOverride, win);
         }}
       />
       <div
@@ -5136,7 +5286,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                   content={formatUsageHoverDetail(conversation.usage_stats, {
                     currencyMode: usageCurrencyDisplay,
                     modelPriceReference: modelConfigSnapshot.model_price_reference,
-                    selectedModelId: modelConfigSnapshot.selected_model,
+                    selectedModelId: effectiveSelectedModel,
                     scope: 'conversation',
                   })}
                   placement="below"
@@ -5158,7 +5308,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
               onOpenInfo={openConversationInfoFromHeader}
               onOpenDiag={() => setDiagModalOpen(true)}
               onUpgrade={upgradeCurrentConvToEncrypted}
-              onContinue={conversation ? () => handleContinueConversation() : undefined}
+              onContinue={conversation ? () => requestContinueConversation() : undefined}
             />
             {ADMIN_USER_IDS.includes(user?.id) && (
               <Link to="/admin" className="admin-button">
@@ -5267,6 +5417,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
               <ConversationAttachmentsContext.Provider value={conversationAttachmentsMap}>
               <ConversationAgentLabelContext.Provider value={composerAgentLabel}>
               <ConversationIdContext.Provider value={conversationId || ""}>
+              <ToolCardDiagContext.Provider value={buildToolDiag}>
               <div className="chat-messages" ref={chatMessagesScrollRef}>
                 <div className="chat-messages-inner">
                   {messageWindowMeta?.hasOlder ? (
@@ -5323,6 +5474,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                   ) : null}
                 </div>
               </div>
+              </ToolCardDiagContext.Provider>
               </ConversationIdContext.Provider>
               </ConversationAgentLabelContext.Provider>
               </ConversationAttachmentsContext.Provider>
@@ -5542,7 +5694,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                               menuRef={modelMenuRef}
                               isOpen={modelMenuOpen}
                               onOpenChange={setModelMenuOpen}
-                              selectedModel={modelConfigSnapshot.selected_model || ''}
+                              selectedModel={effectiveSelectedModel || ''}
                               selectedModelLabel={selectedModelLabel}
                               options={modelOptions}
                               modelPriceReference={modelConfigSnapshot.model_price_reference}
