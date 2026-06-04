@@ -37,6 +37,7 @@ from llm_system.auxiliary_model import (
     auxiliary_task_litellm_bundle,
     get_litellm_model_and_kwargs,
 )
+from common.proxy_config import llm_proxy_env_for_model
 from conversation_system.store import (
     append_compaction_record_and_set_active,
     load_merged_conversation,
@@ -918,24 +919,26 @@ def _call_summary_llm(
         if kw.get("api_base"):
             kwargs["api_base"] = kw["api_base"]
 
-    resp = litellm.completion(
-        model=litellm_model,
-        messages=[
-            {
-                "role": "system",
-                "content": (
-                    "You compress conversation transcripts into faithful, language-preserving "
-                    "structured notes. Output only the requested sections. NEVER switch the output "
-                    "language away from the transcript's primary language (in particular, do not "
-                    "translate Chinese conversations into English summaries)."
-                ),
-            },
-            {"role": "user", "content": user_prompt},
-        ],
-        temperature=0.2,
-        max_tokens=max_output_tokens(),
-        **kwargs,
-    )
+    # 压缩在主对话 proxy context 之前跑：按模型 scoped 设/还原 proxy env
+    with llm_proxy_env_for_model(mid):
+        resp = litellm.completion(
+            model=litellm_model,
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "You compress conversation transcripts into faithful, language-preserving "
+                        "structured notes. Output only the requested sections. NEVER switch the output "
+                        "language away from the transcript's primary language (in particular, do not "
+                        "translate Chinese conversations into English summaries)."
+                    ),
+                },
+                {"role": "user", "content": user_prompt},
+            ],
+            temperature=0.2,
+            max_tokens=max_output_tokens(),
+            **kwargs,
+        )
     choice = resp.choices[0].message
     text = getattr(choice, "content", None) or ""
     if isinstance(text, list):

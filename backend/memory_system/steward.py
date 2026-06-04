@@ -39,6 +39,7 @@ from agentf_system.storage import (
     set_agentf_text,
 )
 from llm_system.auxiliary_model import get_litellm_model_and_kwargs
+from common.proxy_config import llm_proxy_env_for_model
 from llm_system.dashscope_cache import maybe_apply_dashscope_context_cache
 from usage_system.metering import parse_usage_from_chunk_or_response
 
@@ -443,15 +444,17 @@ def resolve_memory_steward_requested_phases_sync(
             "尤其用户是否**托付**某条事实供日后会话使用；只输出一个 JSON，键 deepest，无其它文字。"
         )
         user_msg = _memory_steward_phase_router_user_message(dialog_text)
-        response = litellm.completion(
-            model=_lm_model,
-            messages=[
-                {"role": "system", "content": sys_msg},
-                {"role": "user", "content": user_msg},
-            ],
-            temperature=0,
-            **_lm_kw,
-        )
+        # steward 在主对话 proxy context 之外的后台跑：按模型 scoped 设/还原 proxy env
+        with llm_proxy_env_for_model(router_model):
+            response = litellm.completion(
+                model=_lm_model,
+                messages=[
+                    {"role": "system", "content": sys_msg},
+                    {"role": "user", "content": user_msg},
+                ],
+                temperature=0,
+                **_lm_kw,
+            )
         usage = parse_usage_from_chunk_or_response(response)
         raw_content = ""
         if hasattr(response, "choices") and response.choices:
@@ -1244,14 +1247,16 @@ def run_memory_steward_after_turn_sync(
             for turn_i in range(max_turns):
                 _memstew_log_line(log_f, f"--- turn {turn_i + 1}/{max_turns} [{phase}]")
                 _msgs_for_api = maybe_apply_dashscope_context_cache(msg_list, logical_model)
-                response = litellm.completion(
-                    model=_lm_model,
-                    messages=_msgs_for_api,
-                    tools=tools,
-                    tool_choice="auto",
-                    temperature=0,
-                    **_lm_kw,
-                )
+                # 后台 steward agent loop：按模型 scoped 设/还原 proxy env（同模型贯穿全循环）
+                with llm_proxy_env_for_model(logical_model):
+                    response = litellm.completion(
+                        model=_lm_model,
+                        messages=_msgs_for_api,
+                        tools=tools,
+                        tool_choice="auto",
+                        temperature=0,
+                        **_lm_kw,
+                    )
                 step_u = parse_usage_from_chunk_or_response(response)
                 usage_acc = _merge_usage(usage_acc, step_u)
                 if step_u:
