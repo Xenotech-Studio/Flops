@@ -56,11 +56,11 @@ def create_clawhub_httpx_client(*, proxy: Optional[str] = None) -> httpx.AsyncCl
         "headers": {"User-Agent": clawhub_cli_user_agent()},
         "timeout": httpx.Timeout(CLAWHUB_ZIP_TIMEOUT_SEC),
     }
+    # 意图由显式 proxy 决定：传了就走、没传就直连（clawhub 直连可达）。
+    # 一律 trust_env=False，绝不读进程 proxy env（免被 Clash 泄漏污染成"碰运气"）。
     if proxy_s:
         kwargs["proxy"] = proxy_s
-        kwargs["trust_env"] = False
-    else:
-        kwargs["trust_env"] = True
+    kwargs["trust_env"] = False
     return httpx.AsyncClient(**kwargs)
 
 

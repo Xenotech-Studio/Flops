@@ -125,6 +125,7 @@ def _fetch_search_page_http(engine: str, query: str, pageno: int) -> tuple[str, 
             follow_redirects=True,
             headers={"User-Agent": _HTTP_SEARCH_USER_AGENT},
             proxy=proxy,
+            trust_env=False,  # 只认按 engine 决定的显式 proxy；百度/B站 proxy=None 即强制直连，不被泄漏 env 误代理
         )
         r.raise_for_status()
         return r.text, url

@@ -47,12 +47,12 @@ async def _resolve_redirect(url: str, timeout: float = _RESOLVE_TIMEOUT, engine:
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0.0.0"}
     proxy = _get_proxy_url(engine=engine)
     try:
-        async with httpx.AsyncClient(follow_redirects=True, proxy=proxy) as client:
+        async with httpx.AsyncClient(follow_redirects=True, proxy=proxy, trust_env=False) as client:
             r = await client.head(url, timeout=timeout, headers=headers)
             return str(r.url)
     except Exception:
         try:
-            async with httpx.AsyncClient(follow_redirects=True, proxy=proxy) as client:
+            async with httpx.AsyncClient(follow_redirects=True, proxy=proxy, trust_env=False) as client:
                 r = await client.get(url, timeout=timeout, headers=headers)
                 return str(r.url)
         except Exception:

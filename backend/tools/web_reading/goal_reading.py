@@ -79,6 +79,7 @@ def _fetch_page(url: str) -> tuple[str, str | None]:
             follow_redirects=True,
             headers={"User-Agent": _USER_AGENT},
             proxy=proxy,
+            trust_env=False,  # 只认显式 proxy，不叠加进程 env
         )
         r.raise_for_status()
         return r.text, None
