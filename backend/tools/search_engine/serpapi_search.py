@@ -8,6 +8,8 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from common.proxy_config import get_proxy_url
+
 logger = logging.getLogger(__name__)
 
 # 摘要截断
@@ -71,7 +73,8 @@ def serpapi_web_search(
             "num": min(results_per_query, 100),
         }
         try:
-            r = httpx.get(base, params=params, timeout=30)
+            # 强制走代理，且不读 env（确定行为，不靠泄漏的 env 碰运气）
+            r = httpx.get(base, params=params, timeout=30, proxy=get_proxy_url(), trust_env=False)
             r.raise_for_status()
             data = r.json()
         except httpx.HTTPStatusError as e:

@@ -52,7 +52,7 @@ async def test_flowtask_server_connection():
     print(f"FlowTaskServer URL: {FLOWTASK_SERVER_URL}")
     
     try:
-        async with httpx.AsyncClient() as client:
+        async with httpx.AsyncClient(trust_env=False) as client:
             # 尝试连接根路径或健康检查端点
             response = await client.get(
                 f"{FLOWTASK_SERVER_URL}/api/users",

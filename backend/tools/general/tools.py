@@ -10,6 +10,9 @@ from typing import Optional, Tuple
 
 from common.output_truncate import truncate_tool_output
 
+# ip-api / open-meteo 等地理天气 API 直连可达：显式空 ProxyHandler 强制不走代理，免被进程 proxy env 污染
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
 # 农历库（可选依赖）：pip install zhdate
 try:
     from zhdate import ZhDate
@@ -60,7 +63,7 @@ def _geo_by_ip(client_ip: str) -> Optional[dict]:
     """通过 ip-api.com 根据公网 IP 获取经纬度与城市（免费、无需 key）。"""
     url = f"http://ip-api.com/json/{urllib.parse.quote(client_ip)}?fields=status,lat,lon,city,regionName,country"
     try:
-        with urllib.request.urlopen(url, timeout=5) as resp:
+        with _NO_PROXY_OPENER.open(url, timeout=5) as resp:
             data = json.loads(resp.read().decode())
             if data.get("status") != "success":
                 return None
@@ -79,7 +82,7 @@ def _geo_by_city(city: str) -> Optional[Tuple[float, float]]:
     """通过 Open-Meteo 地理编码根据城市名解析经纬度。"""
     url = "https://geocoding-api.open-meteo.com/v1/search?" + urllib.parse.urlencode({"name": city, "count": 1})
     try:
-        with urllib.request.urlopen(url, timeout=5) as resp:
+        with _NO_PROXY_OPENER.open(url, timeout=5) as resp:
             data = json.loads(resp.read().decode())
             results = data.get("results") or []
             if not results:
@@ -135,7 +138,7 @@ def _fetch_current(lat: float, lon: float) -> Optional[dict]:
     }
     url = "https://api.open-meteo.com/v1/forecast?" + urllib.parse.urlencode(params)
     try:
-        with urllib.request.urlopen(url, timeout=10) as resp:
+        with _NO_PROXY_OPENER.open(url, timeout=10) as resp:
             data = json.loads(resp.read().decode())
             cur = data.get("current") or {}
             code = cur.get("weather_code", 0)
@@ -184,7 +187,7 @@ def _fetch_forecast_range(
         params["hourly"] = hourly_vars
     url = "https://api.open-meteo.com/v1/forecast?" + urllib.parse.urlencode(params)
     try:
-        with urllib.request.urlopen(url, timeout=12) as resp:
+        with _NO_PROXY_OPENER.open(url, timeout=12) as resp:
             return json.loads(resp.read().decode())
     except Exception:
         return None
@@ -215,7 +218,7 @@ def _fetch_archive(
         params["hourly"] = hourly_vars
     url = "https://archive-api.open-meteo.com/v1/archive?" + urllib.parse.urlencode(params)
     try:
-        with urllib.request.urlopen(url, timeout=15) as resp:
+        with _NO_PROXY_OPENER.open(url, timeout=15) as resp:
             return json.loads(resp.read().decode())
     except Exception:
         return None

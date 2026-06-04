@@ -174,6 +174,7 @@ def _get_async_client() -> httpx.AsyncClient:
                 _async_client = httpx.AsyncClient(
                     http2=True,
                     timeout=httpx.Timeout(connect=5.0, read=10.0, write=5.0, pool=5.0),
+                    trust_env=False,  # APNs 直连可达；不读进程 proxy env，免被 Clash 泄漏污染
                 )
     return _async_client
 

@@ -59,7 +59,7 @@ async def check_flowtask_server():
         "/",
     ]
     
-    async with httpx.AsyncClient() as client:
+    async with httpx.AsyncClient(trust_env=False) as client:
         for endpoint in endpoints:
             try:
                 url = f"{FLOWTASK_SERVER_URL}{endpoint}"

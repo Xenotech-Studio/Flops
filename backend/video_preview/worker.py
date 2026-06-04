@@ -133,13 +133,17 @@ def _derive_mirror_basename(src_basename: str) -> str:
 # ──────────────────────────── 下载源 + 上传镜像 ────────────────────────────
 
 
+# 下载源是腾讯 COS（国内直连）：显式空 ProxyHandler 强制不走代理，免被进程 proxy env 污染
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 def _download_to_tmp(url: str, *, timeout_s: float = 120.0) -> Tuple[str, int]:
     """下载源文件到临时路径；返回 (local_path, size_bytes)。失败抛异常。"""
     req = urllib.request.Request(url, method="GET")
     fd, local_path = tempfile.mkstemp(prefix="video_preview_src_", suffix=".bin")
     os.close(fd)
     size = 0
-    with urllib.request.urlopen(req, timeout=timeout_s) as resp, open(local_path, "wb") as f:
+    with _NO_PROXY_OPENER.open(req, timeout=timeout_s) as resp, open(local_path, "wb") as f:
         while True:
             chunk = resp.read(64 * 1024)
             if not chunk:

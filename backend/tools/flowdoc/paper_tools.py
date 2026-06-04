@@ -15,6 +15,7 @@ import httpx
 
 from tools.flowdoc.client import create_tree_item, get_item, update_tree_item
 from common.output_truncate import truncate_tool_output
+from common.proxy_config import get_proxy_url
 from flow_upload import bytes_to_cos_url
 
 logger = logging.getLogger(__name__)
@@ -359,7 +360,8 @@ async def _paper_agent_post(
 ) -> Any:
     url = f"{base_url.rstrip('/')}/api/paper/agent/{path_suffix}"
     headers = {"Authorization": auth_header.strip(), "Content-Type": "application/json"}
-    async with httpx.AsyncClient(timeout=timeout) as client:
+    # FlowDoc 内部兄弟调用：强制直连，不读进程 proxy env（否则重演 502）
+    async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
         r = await client.post(url, headers=headers, json=json_body)
     try:
         return r.json()
@@ -457,7 +459,10 @@ async def _download_pdf_bytes_bounded(url: str, max_bytes: int) -> bytes:
     u = (url or "").strip()
     if not u.startswith(("http://", "https://")):
         raise ValueError("source_pdf_url 须为 http(s) 链接")
-    async with httpx.AsyncClient(follow_redirects=True, timeout=httpx.Timeout(180.0)) as client:
+    # 外部 PDF（arXiv 等）：强制走代理，且不读 env（确定行为，不靠泄漏的 env 碰运气）
+    async with httpx.AsyncClient(
+        follow_redirects=True, timeout=httpx.Timeout(180.0), proxy=get_proxy_url(), trust_env=False
+    ) as client:
         async with client.stream("GET", u) as r:
             r.raise_for_status()
             chunks: List[bytes] = []

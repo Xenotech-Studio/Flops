@@ -51,6 +51,7 @@ def main():
             follow_redirects=True,
             headers={"User-Agent": ua},
             proxy=proxy,
+            trust_env=False,  # 只认显式 proxy，不叠加进程 env
         )
     except Exception as e:
         print("请求异常:", e, file=sys.stderr)
