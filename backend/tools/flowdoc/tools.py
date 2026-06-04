@@ -818,7 +818,10 @@ def _strip_invisible_chars(s: str) -> str:
 # \u5b89\u5168\u7b56\u7565\uff1a\u4ec5\u4f5c\u4e3a\u989d\u5916\u5019\u9009\uff0c**\u4e0d\u66ff\u6362**\u539f needle \u2014\u2014 \u539f\u59cb\u5b57\u7b26\u4e32\u4ecd\u662f\u9996\u8981\u5019\u9009\u3002
 # \u53ea\u6709\u5f53\u539f\u59cb\u5339\u914d\u5931\u8d25\u65f6\u8fd9\u4e2a\u5019\u9009\u624d\u6709\u673a\u4f1a\u3002\u8fd9\u6837\u4fdd\u8bc1\uff1a\u6587\u6863\u82e5\u771f\u7684\u5b58\u4e86 `\"` \u5b57\u9762\uff0c
 # \u539f\u59cb needle \u76f4\u63a5\u547d\u4e2d\uff1b\u6587\u6863\u82e5\u53ea\u662f `"`\uff0c\u5265\u6389\u53cd\u659c\u6760\u540e\u7684\u5019\u9009\u4ecd\u80fd\u547d\u4e2d\u3002
-_REDUNDANT_ESCAPE_CHARS = "\"',;:?@$%^{}/="
+# 注意：`$` 自 inline 公式上线后**不再**是"永远无语义"——`\$` 在 plain text 里是真转义
+# （让本应被 eqRe 吃掉的 `$x$` 留作字面），脱掉它会把字面文本变成被识别的公式。所以从这条
+# fallback 候选集合里摘掉 `$`，让 needle 里的 `\$` 保持原样匹配文档的 `\$`。
+_REDUNDANT_ESCAPE_CHARS = "\"',;:?@%^{}/="
 _BACKSLASH_ESCAPE_RE = re.compile(
     r"\\([" + re.escape(_REDUNDANT_ESCAPE_CHARS) + r"])"
 )
