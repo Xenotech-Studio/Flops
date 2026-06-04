@@ -50,7 +50,7 @@ async def flowdoc_proxy_snapshot(
     url = f"{base_url.rstrip('/')}/api/doc/{did}/snapshot"
     headers = {"Content-Type": "application/octet-stream", "Authorization": auth_header}
     try:
-        async with httpx.AsyncClient(timeout=30.0) as client:
+        async with httpx.AsyncClient(timeout=30.0, trust_env=False) as client:
             r = await client.post(url, content=body, headers=headers)
             if r.status_code != 200:
                 return JSONResponse(
@@ -88,7 +88,7 @@ async def flowdoc_proxy_get_snapshot(
     if auth_header:
         headers["Authorization"] = auth_header
     try:
-        async with httpx.AsyncClient(timeout=45.0) as client:
+        async with httpx.AsyncClient(timeout=45.0, trust_env=False) as client:
             r = await client.get(url, headers=headers)
             if r.status_code != 200:
                 return Response(
@@ -174,7 +174,7 @@ async def flowdoc_tree_api_proxy(
         if ct:
             headers["Content-Type"] = ct
     try:
-        async with httpx.AsyncClient(timeout=60.0) as client:
+        async with httpx.AsyncClient(timeout=60.0, trust_env=False) as client:
             r = await client.request(request.method, upstream, headers=headers, content=body)
         media = (r.headers.get("content-type") or "").strip() or "application/json; charset=utf-8"
         return Response(content=r.content, status_code=r.status_code, media_type=media)
@@ -219,7 +219,7 @@ async def flowdoc_paper_api_proxy(
     # 抓取/重处理 arXiv HTML 可能较慢，长于文档树代理
     timeout = 300.0 if ("fetch-arxiv" in sub or "reprocess-arxiv" in sub) else 90.0
     try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
+        async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
             r = await client.request(request.method, upstream, headers=headers, content=body)
         media = (r.headers.get("content-type") or "").strip() or "application/json; charset=utf-8"
         return Response(content=r.content, status_code=r.status_code, media_type=media)

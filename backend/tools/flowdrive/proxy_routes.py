@@ -23,7 +23,7 @@ def flowdrive_api_base() -> str:
         str(_CONFIG_FLOWDRIVE_API_BASE or "").strip()
         or (os.getenv("FLOWDRIVE_API_BASE") or "").strip()
     )
-    return (raw or "https://drive.xenotech.studio/api").rstrip("/")
+    return (raw or "http://127.0.0.1:9995/api").rstrip("/")
 
 
 def _bearer_from_request(request: Request) -> str:
@@ -45,7 +45,7 @@ def register_flowdrive_proxy_routes(app, get_current_user_id) -> None:
         _ = user_id  # 已由依赖校验 token；转发时用请求内原 Bearer
         auth = _bearer_from_request(request)
         base = flowdrive_api_base()
-        async with httpx.AsyncClient() as client:
+        async with httpx.AsyncClient(trust_env=False) as client:
             resolved = (parent_id or "").strip() or None
             if not resolved:
                 r = await client.get(f"{base}/my_root", headers={"Authorization": auth}, timeout=30.0)
@@ -90,7 +90,7 @@ def register_flowdrive_proxy_routes(app, get_current_user_id) -> None:
         auth = _bearer_from_request(request)
         base = flowdrive_api_base()
         fid = quote(str(file_id).strip(), safe="")
-        async with httpx.AsyncClient() as client:
+        async with httpx.AsyncClient(trust_env=False) as client:
             r = await client.get(f"{base}/files/{fid}", headers={"Authorization": auth}, timeout=60.0)
             if r.status_code >= 400:
                 raise HTTPException(status_code=r.status_code, detail=r.text)
