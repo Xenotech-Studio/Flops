@@ -544,6 +544,10 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   /** P2 待发队列：agent 跑时发的消息排这里（服务端存），本段结束后自动作触发发；每条可「立刻穿插」。
    *  每项 { id, text, pending? }。 */
   const [sendQueue, setSendQueue] = useState([]);
+  /** sendQueue 的最新镜像：injectQueueItem 要同步取被点项的文本（不能靠 setSendQueue updater 副作用，
+   *  那是异步的，会导致乐观钉拿不到文本而不显示）。 */
+  const sendQueueRef = useRef([]);
+  sendQueueRef.current = sendQueue;
   /** P2 点「立刻穿插」后，乐观钉在当前流式消息末尾的消息；持久化版到达 messages 后移除。每项 { id, text }。 */
   const [liveInjections, setLiveInjections] = useState([]);
   /** 当前为「继续生成」请求：将 SSE 并到最后一条助手气泡，不另起 FLOPS(状态) 抬头 */
@@ -5203,12 +5207,10 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     async (itemId) => {
       const id = conversationIdRef.current;
       if (!id || !itemId || String(itemId).startsWith('tmp-')) return;
-      let injText = '';
-      setSendQueue((q) => {
-        const found = q.find((it) => it.id === itemId);
-        if (found) injText = found.text || '';
-        return q.filter((it) => it.id !== itemId);
-      });
+      // 同步从 ref 取文本（不能靠 setSendQueue updater 副作用，那是异步的，乐观钉会拿不到文本）
+      const found = sendQueueRef.current.find((it) => it.id === itemId);
+      const injText = found ? found.text || '' : '';
+      setSendQueue((q) => q.filter((it) => it.id !== itemId));
       // 乐观钉在当前流式消息末尾（持久化版到达 messages 后由 effect 移除，避免重复）
       if (injText) setLiveInjections((p) => [...p, { id: itemId, text: injText }]);
       try {
