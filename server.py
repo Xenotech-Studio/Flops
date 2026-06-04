@@ -6592,7 +6592,7 @@ LOCAL_EXECUTOR_TOOLS = [
         "type": "function",
         "function": {
             "name": "local_exec_command",
-            "description": "在本地执行端上执行命令行命令。适合 git clone、安装依赖、运行构建/测试命令。返回 exit_code/stdout/stderr。调用时请先输出 description（目的描述），再输出 command 等其余字段，便于界面流式展示。可选传 device_id 指定在哪台设备执行。**只要命令需要在某个 conda 环境里跑，就必须传 `conda_env`（或 `conda_prefix` / `venv` 三选一），不要把 `conda run` / `conda activate` 写进 command 字符串**——服务端会包装；Linux/macOS 下会对 conda 环境补齐 `LD_LIBRARY_PATH`（含常见 torch 的 lib），避免 C++/CUDA 扩展依赖 `libc10` 等时必须先 `import torch` 才能加载。**`tmp/` 免审核**：若 `cwd` 设为工作区相对路径 `tmp/` 或 `tmp/子路径`，则 `rm`、`mv` 等敏感操作自动放行，无需等待用户确认弹窗——适合构建产物清理、临时文件操作等。**后台模式**：传 `background=true` 时立即返回 `{task_id, pid, log_path}`，进程脱离父对话独立跑（stdout/stderr 合并到 log 文件）；适合可视化进程、dev server、watcher 等不会自然结束的长跑任务，**不要**对短时一次性命令开后台。后台任务进程结束时会以 isMeta 消息把状态自动告诉你；想中途查看输出用 `local_read_file` 读 log_path；想中止用 `local_task_stop(task_id)`；想看本机当前所有后台任务用 `local_task_list`。后台模式下 timeout_seconds 不生效。",
+            "description": "在本地执行端上执行命令行命令。适合 git clone、安装依赖、运行构建/测试命令。返回 exit_code/stdout/stderr。调用时请先输出 description（目的描述），再输出 command 等其余字段，便于界面流式展示。可选传 device_id 指定在哪台设备执行。**要在 conda/venv 环境里跑命令，就传 `conda_env`/`conda_prefix`/`venv` 三选一，别把 `conda run` / `conda activate` 写进 command**——服务端会包装（三者如何取舍、`LD_LIBRARY_PATH` 注入等详见基础工具包说明）。**`tmp/` 免审核**：若 `cwd` 设为工作区相对路径 `tmp/` 或 `tmp/子路径`，则 `rm`、`mv` 等敏感操作自动放行，无需等待用户确认弹窗——适合构建产物清理、临时文件操作等。**后台模式**：传 `background=true` 时立即返回 `{task_id, pid, log_path}`，进程脱离父对话独立跑（stdout/stderr 合并到 log 文件）；适合可视化进程、dev server、watcher 等不会自然结束的长跑任务，**不要**对短时一次性命令开后台。后台任务进程结束时会以 isMeta 消息把状态自动告诉你；想中途查看输出用 `local_read_file` 读 log_path；想中止用 `local_task_stop(task_id)`；想看本机当前所有后台任务用 `local_task_list`。后台模式下 timeout_seconds 不生效。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -6602,9 +6602,9 @@ LOCAL_EXECUTOR_TOOLS = [
                     "timeout_seconds": {"type": "integer", "description": "可选。命令最长运行秒数，上限86400（24h）。短时任务建议180；较久构建/下载建议3600。若模型不填此字段，系统会默认3600。background=true 时本参数被忽略。"},
                     "background": {"type": "boolean", "description": "可选。true 表示开后台模式：进程脱离对话独立跑，工具立即返回 {task_id, pid, log_path}，结束时自动 isMeta 通知。仅对**预期长跑且不需要立即拿 stdout 的命令**使用（dev server、可视化进程、watcher 等）。短命令、需要看输出立即决策的命令，不要开。"},
                     "device_id": {"type": "string", "description": "可选。目标执行端ID（device_id）。不填则使用当前会话绑定的设备。"},
-                    "conda_env": {"type": "string", "description": "【优先使用】conda 环境名（如 `torch2`）。凡 `pip install`、`python …`、编译扩展等需在该环境中执行的命令都应填此字段；服务端包装为 `conda run`；在 Linux/macOS 下会在执行 command 前注入与 `conda activate` 一致的 `LD_LIBRARY_PATH`（含 `$CONDA_PREFIX/lib` 及 `site-packages/torch/lib`）。前提：执行端可找到 conda。与 conda_prefix/venv 互斥；command 里勿再写 conda activate。"},
-                    "conda_prefix": {"type": "string", "description": "可选。conda 环境目录的绝对路径（prefix）。语义同 conda_env，使用 `conda run -p`；Linux/macOS 同样会注入 `LD_LIBRARY_PATH`。与 conda_env/venv 互斥。"},
-                    "venv": {"type": "string", "description": "可选。Python venv 目录路径。Unix 上包装为 `. <venv>/bin/activate && <cmd>`；Windows 上包装为 `& <venv>\\Scripts\\Activate.ps1; if ($?) { <cmd> }`。OS 通过执行端 device_name 前缀（Windows-/Darwin-/Linux-）识别；默认 Unix。与 conda_env/conda_prefix 互斥。"}
+                    "conda_env": {"type": "string", "description": "conda 环境**名**（如 `torch2`，须在 conda 默认 envs_dirs 里）。与 conda_prefix/venv 互斥；用法详见基础工具包说明。"},
+                    "conda_prefix": {"type": "string", "description": "conda 环境目录的**绝对路径**（环境不在默认 envs_dirs、按名找不到时用它）。与 conda_env/venv 互斥；用法详见基础工具包说明。"},
+                    "venv": {"type": "string", "description": "Python venv 目录路径。与 conda_env/conda_prefix 互斥；用法详见基础工具包说明。"}
                 },
                 "required": ["command"]
             }
