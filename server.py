@@ -5583,6 +5583,21 @@ def _format_flops_refs_is_meta_content(refs: List[Dict[str, Any]]) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
+def _is_standalone_user_turn(m: Any) -> bool:
+    """regenerate / edit 锚点计数口径：真正独立的用户回合。
+    排除 isMeta（附件 / 资源引用 / task_event 等）和 arrival=='injection'（立刻穿插——前端把它折叠进
+    某条 assistant 回合、不另起独立气泡，故不计入 after_user_index）。arrival=='trigger'（待发队列
+    自动发 / 后台事件触发的新一轮）是独立气泡、照常计入。
+    必须与前端 VirtualMessageList.userCountBefore 的口径一致，否则 regenerate 安全闸会误判"非最新"。"""
+    if not isinstance(m, dict):
+        return False
+    if m.get("role") != "user" or m.get("isMeta"):
+        return False
+    if m.get("arrival") == "injection":
+        return False
+    return True
+
+
 def _extend_slice_include_following_is_meta_user(messages: List[Any], end_idx: int) -> int:
     """截断历史时保留紧跟在某条 user 之后的 isMeta user（如聊天附件元信息）。"""
     if end_idx < 0 or end_idx >= len(messages):
@@ -5626,7 +5641,7 @@ def _continue_agent_strip_trailing_user_interrupt(
     def _after_user_index_at_message_index(j: int) -> int:
         u = 0
         for k, m in enumerate(out):
-            if not isinstance(m, dict) or m.get("role") != "user" or m.get("isMeta"):
+            if not _is_standalone_user_turn(m):
                 continue
             if k == j:
                 return u
@@ -5707,7 +5722,7 @@ def _apply_regenerate_user_message_replace(
     last_real: Optional[int] = None
     for i in range(len(messages) - 1, -1, -1):
         m = messages[i]
-        if isinstance(m, dict) and m.get("role") == "user" and not m.get("isMeta"):
+        if _is_standalone_user_turn(m):
             last_real = i
             break
     if last_real is None:
@@ -13895,8 +13910,7 @@ def _count_non_meta_users(raw: list, end_exclusive: int) -> int:
     （regenerate 的 after_user_index 是按全局序号定位的）。"""
     n = 0
     for i in range(min(end_exclusive, len(raw))):
-        m = raw[i]
-        if isinstance(m, dict) and m.get("role") == "user" and not m.get("isMeta"):
+        if _is_standalone_user_turn(raw[i]):
             n += 1
     return n
 
@@ -15034,7 +15048,7 @@ async def chat_stream(
             drop_users = sum(
                 1
                 for _m in messages[keep_idx + 1:]
-                if isinstance(_m, dict) and _m.get("role") == "user" and not _m.get("isMeta")
+                if _is_standalone_user_turn(_m)
             )
             confirm_non_latest = bool(
                 request.get("confirm_non_latest_regenerate") or request.get("force_truncate")
@@ -15087,7 +15101,7 @@ async def chat_stream(
                 non_meta_user_count = 0
                 latest_user_msg_idx_in_array = None
                 for i, m in enumerate(messages):
-                    if m.get("role") == "user" and not m.get("isMeta"):
+                    if _is_standalone_user_turn(m):
                         non_meta_user_count += 1
                         latest_user_msg_idx_in_array = i
                 latest_user_index_0based = non_meta_user_count - 1
@@ -15097,7 +15111,7 @@ async def chat_stream(
                     target_text = None
                     running = 0
                     for i, m in enumerate(messages):
-                        if m.get("role") == "user" and not m.get("isMeta"):
+                        if _is_standalone_user_turn(m):
                             if running == after_user_index:
                                 idx_target = i
                                 target_text = _extract_text_from_message_content(m.get("content") or "")
@@ -15137,9 +15151,7 @@ async def chat_stream(
                 # 找到第 (after_user_index+1) 条 user 消息在 messages 中的下标
                 user_count = 0
                 for i, msg in enumerate(messages):
-                    if msg.get("role") == "user":
-                        if msg.get("isMeta"):
-                            continue
+                    if _is_standalone_user_turn(msg):
                         if user_count == after_user_index:
                             keep_through_idx = i
                             break
@@ -15710,6 +15722,58 @@ async def chat_stream(
                         )
                         + "\n\n"
                     )
+
+                def _task_event_injection_sse(te):
+                    """把（穿插 / 收尾 drain 的）后台任务事件实时推给订阅端，内联卡片显示。"""
+                    return (
+                        "data: "
+                        + json.dumps(
+                            {
+                                "type": "task_event",
+                                "content": _format_task_event_as_meta_user_content(te),
+                                "task_event": te,
+                                "arrival": "injection",
+                            },
+                            ensure_ascii=False,
+                        )
+                        + "\n\n"
+                    )
+
+                def _try_drain_task_events_at_turn_end(assistant_text, reasoning_text):
+                    """P1 修缝：回合收尾时若 pending_task_events 非空（典型场景：瞬退后台任务的
+                    task_finished 恰在"起它的 run 收尾"那一刻到达 → spawn 被 SKIP[run 还活着]、
+                    injection drain 又因 run 已结束不再触发 → 事件被孤儿化，agent 一直等不到唤醒），
+                    就把它们 drain 进来当穿插 + 续跑同 run（复用活跃 K_conv，不结束 run、不重新供钥）。
+                    返回 drain 的事件列表让调用点 yield task_event SSE + continue；空返回 None。"""
+                    if not redis_client_user:
+                        return None
+                    try:
+                        if int(redis_client_user.llen(pending_task_events_key(user_id, conversation_id)) or 0) <= 0:
+                            return None
+                    except Exception:
+                        return None
+                    # 收尾路径可能还没把当前 assistant 回合 append 进历史，先补上（与 send_queue 续跑一致）
+                    _last = messages[-1] if messages else None
+                    if not (isinstance(_last, dict) and _last.get("role") == "assistant" and not _last.get("tool_calls")):
+                        _amsg = _assistant_with_reasoning(assistant_text or "")
+                        messages.append(_amsg)
+                        llm_messages.append(_amsg)
+                    drained = _drain_pending_task_events_into_messages(
+                        user_id, conversation_id, messages, llm_messages=llm_messages
+                    )
+                    if not drained:
+                        return None
+                    try:
+                        conversation["messages"] = messages
+                        conversation["updated_at"] = datetime.now().isoformat()
+                        save_merged_conversation(redis_client_user, key, conversation)
+                    except Exception as _e:
+                        logger.warning(f"[{request_id}] drain task_events at turn-end save failed: {_e}")
+                    logger.info(
+                        f"[{request_id}] {get_time_offset(request_start_time)} "
+                        f"回合收尾 drain {len(drained)} 条 task_event → 续跑同 run（复用 K_conv）"
+                    )
+                    return drained
 
                 # 工具调用循环（见 README How the system works）
                 _max_steps_label = "无限制" if MAX_STEPS < 0 else str(MAX_STEPS)
@@ -16374,6 +16438,14 @@ async def chat_stream(
                         if tool_calls is None and stream_finish_reason == "stop":
                             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 流式已返回 finish_reason=stop，确认为纯文本响应，跳过非流式检查")
                             assistant_message = tool_message_content
+                            _te_turnend = _try_drain_task_events_at_turn_end(assistant_message, reasoning_message_content)
+                            if _te_turnend:
+                                for _te in _te_turnend:
+                                    try:
+                                        yield _task_event_injection_sse(_te)
+                                    except Exception:
+                                        pass
+                                continue
                             _consumed_trigger = _try_continue_with_send_queue(assistant_message, reasoning_message_content)
                             if _consumed_trigger:
                                 try:
@@ -16387,6 +16459,14 @@ async def chat_stream(
                         if tool_calls is None:
                             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 流式未检测到工具调用，按纯文本响应结束")
                             assistant_message = tool_message_content or ""
+                            _te_turnend = _try_drain_task_events_at_turn_end(assistant_message, reasoning_message_content)
+                            if _te_turnend:
+                                for _te in _te_turnend:
+                                    try:
+                                        yield _task_event_injection_sse(_te)
+                                    except Exception:
+                                        pass
+                                continue
                             _consumed_trigger = _try_continue_with_send_queue(assistant_message, reasoning_message_content)
                             if _consumed_trigger:
                                 try:
@@ -17238,6 +17318,14 @@ async def chat_stream(
                         await asyncio.sleep(0)
                         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 当前步骤已流式输出，长度: {len(assistant_message)} 字符")
                         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 工具调用循环结束，总步数: {step + 1}")
+                        _te_turnend = _try_drain_task_events_at_turn_end(assistant_message, reasoning_message_content)
+                        if _te_turnend:
+                            for _te in _te_turnend:
+                                try:
+                                    yield _task_event_injection_sse(_te)
+                                except Exception:
+                                    pass
+                            continue
                         _consumed_trigger = _try_continue_with_send_queue(assistant_message, reasoning_message_content)
                         if _consumed_trigger:
                             try:

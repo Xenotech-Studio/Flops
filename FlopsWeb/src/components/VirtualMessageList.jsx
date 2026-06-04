@@ -97,7 +97,9 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
     acc[0] = 0;
     for (let i = 0; i < n; i += 1) {
       const m = messages[i];
-      acc[i + 1] = acc[i] + (m?.role === 'user' && !m?.isMeta ? 1 : 0);
+      // 与服务端 _is_standalone_user_turn 同口径：injection（立刻穿插）折叠进回合、不算独立轮
+      const isStandaloneUser = m?.role === 'user' && !m?.isMeta && m?.arrival !== 'injection';
+      acc[i + 1] = acc[i] + (isStandaloneUser ? 1 : 0);
     }
     return acc;
   }, [messages]);
