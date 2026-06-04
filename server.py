@@ -15648,15 +15648,15 @@ async def chat_stream(
                 def _try_continue_with_send_queue(assistant_text, reasoning_text):
                     """P2 回合收尾：用户待发队列非空时，把当前 assistant 回合补进历史（早 break 路径还没
                     append），再弹队首作为新 user 回合（arrival=trigger）续跑——复用当前 run 还活着的
-                    K_conv（contextvar），不结束 run、不重新提供密钥。返回 True 让循环 continue；
-                    队列空返回 False（正常结束）。"""
+                    K_conv（contextvar），不结束 run、不重新提供密钥。返回消费的 user 消息 dict 让循环
+                    continue（调用点据此往 SSE 推 send_queue_trigger）；队列空返回 None（正常结束）。"""
                     if not redis_client_user:
-                        return False
+                        return None
                     try:
                         if int(redis_client_user.llen(pending_send_queue_key(user_id, conversation_id)) or 0) <= 0:
-                            return False
+                            return None
                     except Exception:
-                        return False
+                        return None
                     _last = messages[-1] if messages else None
                     if not (isinstance(_last, dict) and _last.get("role") == "assistant" and not _last.get("tool_calls")):
                         _amsg = _assistant_with_reasoning(assistant_text or "")
@@ -15664,7 +15664,7 @@ async def chat_stream(
                         llm_messages.append(_amsg)
                     item = pop_send_queue_head(redis_client_user, user_id, conversation_id)
                     if not item:
-                        return False
+                        return None
                     _msg = item
                     try:
                         from conversation_system.crypto_context import get_active_kconv as _gk
@@ -15691,7 +15691,25 @@ async def chat_stream(
                     logger.info(
                         f"[{request_id}] {get_time_offset(request_start_time)} 待发队列消费一条 → 续跑同 run（复用 K_conv）"
                     )
-                    return True
+                    return _umsg
+
+                def _send_queue_trigger_sse(umsg):
+                    """把消费的待发队首作为 trigger 用户回合推给客户端：流式期间客户端据此定格当前
+                    assistant 回合 + 加 user 气泡 + 重置流式累积块 + 移除待发条（done 再 re-fetch 纠正）。
+                    content 随同 SSE 走加密包裹（同 user_injection），明文不出传输层。"""
+                    return (
+                        "data: "
+                        + json.dumps(
+                            {
+                                "type": "send_queue_trigger",
+                                "content": umsg.get("content"),
+                                "arrival": "trigger",
+                                "metadata": umsg.get("metadata"),
+                            },
+                            ensure_ascii=False,
+                        )
+                        + "\n\n"
+                    )
 
                 # 工具调用循环（见 README How the system works）
                 _max_steps_label = "无限制" if MAX_STEPS < 0 else str(MAX_STEPS)
@@ -16356,7 +16374,12 @@ async def chat_stream(
                         if tool_calls is None and stream_finish_reason == "stop":
                             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 流式已返回 finish_reason=stop，确认为纯文本响应，跳过非流式检查")
                             assistant_message = tool_message_content
-                            if _try_continue_with_send_queue(assistant_message, reasoning_message_content):
+                            _consumed_trigger = _try_continue_with_send_queue(assistant_message, reasoning_message_content)
+                            if _consumed_trigger:
+                                try:
+                                    yield _send_queue_trigger_sse(_consumed_trigger)
+                                except Exception:
+                                    pass
                                 continue
                             break
                     
@@ -16364,7 +16387,12 @@ async def chat_stream(
                         if tool_calls is None:
                             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 流式未检测到工具调用，按纯文本响应结束")
                             assistant_message = tool_message_content or ""
-                            if _try_continue_with_send_queue(assistant_message, reasoning_message_content):
+                            _consumed_trigger = _try_continue_with_send_queue(assistant_message, reasoning_message_content)
+                            if _consumed_trigger:
+                                try:
+                                    yield _send_queue_trigger_sse(_consumed_trigger)
+                                except Exception:
+                                    pass
                                 continue
                             break
                     
@@ -17190,7 +17218,12 @@ async def chat_stream(
                         await asyncio.sleep(0)
                         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 当前步骤已流式输出，长度: {len(assistant_message)} 字符")
                         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 工具调用循环结束，总步数: {step + 1}")
-                        if _try_continue_with_send_queue(assistant_message, reasoning_message_content):
+                        _consumed_trigger = _try_continue_with_send_queue(assistant_message, reasoning_message_content)
+                        if _consumed_trigger:
+                            try:
+                                yield _send_queue_trigger_sse(_consumed_trigger)
+                            except Exception:
+                                pass
                             continue
                         break
                 
