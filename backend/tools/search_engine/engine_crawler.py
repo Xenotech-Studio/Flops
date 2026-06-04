@@ -18,7 +18,7 @@ import urllib.parse
 from collections import defaultdict
 from typing import Any
 
-from common.proxy_config import get_playwright_proxy, get_proxy_url
+from common.proxy_config import get_playwright_proxy, get_proxy_url, llm_proxy_env_for_model
 from usage_system.metering import parse_usage_from_chunk_or_response, report_llm_usage, stream_extra_kwargs_for_usage
 
 logger = logging.getLogger(__name__)
@@ -555,12 +555,11 @@ def _truncate_title(s: str, max_len: int = 20) -> str:
     return s[:head] + "…" + s[-tail:]
 
 
-def _ensure_litellm_proxy() -> None:
-    """让本进程内 litellm 请求走 proxy_config 的代理（仅当前进程，不改系统环境）。"""
-    proxy_url = get_proxy_url(engine=None)
-    if proxy_url:
-        os.environ["HTTPS_PROXY"] = proxy_url
-        os.environ["HTTP_PROXY"] = proxy_url
+def _ensure_litellm_aiohttp_trust_env() -> None:
+    """让 litellm 的 aiohttp handler 读取进程 proxy env（HTTP(S)_PROXY）。
+    注意：本函数【不再】写 os.environ —— 代理 env 的设置/还原改由 llm_proxy_env_for_model
+    context manager 在每次 litellm 调用（或并行批次）外层 scoped 管理：用完即还原，
+    既不再永久泄漏污染同进程其它客户端，又会按 LLM_DIRECT_PREFIXES 让国内模型正确直连。"""
     try:
         import litellm as _lm
         _lm.aiohttp_trust_env = True
@@ -701,8 +700,10 @@ HTML：
     t_first: float | None = None
     t_end: float | None = None
 
-    _ensure_litellm_proxy()
+    _ensure_litellm_aiohttp_trust_env()
     _lid = (logical_model_id or model or "").strip()
+    _proxy_ctx = llm_proxy_env_for_model(_lid)  # scoped 设/还原 proxy env，按模型决定走不走代理
+    _proxy_ctx.__enter__()
     try:
         import litellm
         if return_timing:
@@ -752,6 +753,8 @@ HTML：
     except Exception as e:
         logger.warning("LLM 抽取搜索结果失败: %s", e)
         return [] if not return_timing else ([], 0.0, 0.0)
+    finally:
+        _proxy_ctx.__exit__(None, None, None)
 
     arr = _parse_first_json_array(content)
     if not isinstance(arr, list):
@@ -845,7 +848,8 @@ HTML：
 
     _lid = (logical_model_id or model or "").strip()
     last_u = None
-    _ensure_litellm_proxy()
+    # 代理 env 由外层 _run_all_topics_async 的 llm_proxy_env_for_model 批次统一管理：
+    # 并行任务都用同一 model，若各自 set/restore 会抢 os.environ，故此处不再单独处理。
     try:
         import litellm
         _kw = dict(stream_extra_kwargs_for_usage(_lid))
@@ -979,8 +983,10 @@ def pick_top_n_results_via_llm(
 
 请选出综合最相关的 {n} 条，只输出编号（逗号分隔），如：1,4,7,2,9"""
 
-    _ensure_litellm_proxy()
+    _ensure_litellm_aiohttp_trust_env()
     _lid = (logical_model_id or model or "").strip()
+    _proxy_ctx = llm_proxy_env_for_model(_lid)  # scoped 设/还原 proxy env，按模型决定走不走代理
+    _proxy_ctx.__enter__()
     try:
         import litellm
         response = litellm.completion(
@@ -996,6 +1002,8 @@ def pick_top_n_results_via_llm(
     except Exception as e:
         logger.warning("LLM 挑选 top_n 失败: %s，返回前 top_n 条", e)
         return results[:top_n]
+    finally:
+        _proxy_ctx.__exit__(None, None, None)
 
     if _lid:
         _u = parse_usage_from_chunk_or_response(response)
@@ -1072,8 +1080,10 @@ def pick_top_n_results_via_llm_mask(
 
 请输出一个长度为 {L} 的 0/1 串，恰好包含 {n} 个 1，表示保留哪些条。"""
 
-    _ensure_litellm_proxy()
+    _ensure_litellm_aiohttp_trust_env()
     _lid = (logical_model_id or model or "").strip()
+    _proxy_ctx = llm_proxy_env_for_model(_lid)  # scoped 设/还原 proxy env，按模型决定走不走代理
+    _proxy_ctx.__enter__()
     try:
         import litellm
         _kw: dict[str, Any] = {"api_key": api_key}
@@ -1092,6 +1102,8 @@ def pick_top_n_results_via_llm_mask(
     except Exception as e:
         logger.warning("LLM 挑选 top_n（掩码）失败: %s，返回前 top_n 条", e)
         return results[:n]
+    finally:
+        _proxy_ctx.__exit__(None, None, None)
 
     if _lid:
         _u = parse_usage_from_chunk_or_response(response)
@@ -1490,7 +1502,7 @@ def web_search_multi_queries(
         _saved: list[list[tuple[int, str, str, list[dict[str, Any]], float, float]]] = []  # 供 tear down 报错时取结果
 
         async def _run_all_topics_async() -> list[tuple[int, str, str, list[dict[str, Any]], float, float]]:
-            _ensure_litellm_proxy()
+            _ensure_litellm_aiohttp_trust_env()
             loop = asyncio.get_running_loop()
             def _swallow_loop_closed(loop: asyncio.AbstractEventLoop, ctx: dict) -> None:
                 exc = ctx.get("exception")
@@ -1507,6 +1519,10 @@ def web_search_multi_queries(
                 trust_env=True,
             )
             _litellm.base_llm_aiohttp_handler = BaseLLMAIOHTTPHandler(client_session=session)
+            # 整批并行任务用同一 model：在外层统一 scoped 设/还原 proxy env，
+            # 避免各任务各自 set/restore 抢 os.environ；用完即还原，不污染同进程其它客户端。
+            _proxy_ctx = llm_proxy_env_for_model((logical_model_id or _model or "").strip())
+            _proxy_ctx.__enter__()
             try:
                 tasks = [
                     _extract_one_topic_streaming_async(
@@ -1518,6 +1534,7 @@ def web_search_multi_queries(
                 _saved.append(out)  # 先存一份，asyncio.run() tear down 时若报 Event loop is closed 仍可用
                 return out
             finally:
+                _proxy_ctx.__exit__(None, None, None)
                 await session.close()
 
         _asyncio_logger = logging.getLogger("asyncio")
