@@ -32,7 +32,7 @@ async def get_item(base_url: str, auth_header: str, item_id: str) -> dict:
     iid = str(item_id or "").strip()
     if not iid:
         raise ValueError("item_id is required")
-    async with httpx.AsyncClient() as client:
+    async with httpx.AsyncClient(trust_env=False) as client:
         r = await client.get(
             f"{base_url.rstrip('/')}/api/tree/item/{iid}",
             headers=_headers(auth_header),
@@ -52,7 +52,7 @@ async def get_tree(base_url: str, auth_header: str) -> list:
     """获取当前用户的完整文档树（扁平）。"""
     if not base_url:
         raise ValueError("FLOWDOC_API_BASE_URL is not set")
-    async with httpx.AsyncClient() as client:
+    async with httpx.AsyncClient(trust_env=False) as client:
         r = await client.get(
             f"{base_url.rstrip('/')}/api/tree/tree",
             headers=_headers(auth_header),
@@ -89,7 +89,7 @@ async def create_tree_item(
     body: dict = {"name": str(name or "").strip() or "未命名", "type": t, "parentId": pid}
     if skip_tree_attach:
         body["skipTreeAttach"] = True
-    async with httpx.AsyncClient() as client:
+    async with httpx.AsyncClient(trust_env=False) as client:
         r = await client.post(
             f"{base_url.rstrip('/')}/api/tree/item",
             headers=_headers(auth_header),
@@ -130,7 +130,7 @@ async def update_tree_item(
         body["parentId"] = parent_id
     if not body:
         raise ValueError("no fields to update")
-    async with httpx.AsyncClient() as client:
+    async with httpx.AsyncClient(trust_env=False) as client:
         r = await client.put(
             f"{base_url.rstrip('/')}/api/tree/item/{iid}",
             headers=_headers(auth_header),
@@ -151,7 +151,7 @@ async def create_document(base_url: str, auth_header: str, title: str, parent_id
     """在 FlowDoc 中创建一篇空文档，返回 item（含 id）。"""
     if not base_url:
         raise ValueError("FLOWDOC_API_BASE_URL is not set")
-    async with httpx.AsyncClient() as client:
+    async with httpx.AsyncClient(trust_env=False) as client:
         r = await client.post(
             f"{base_url.rstrip('/')}/api/tree/item",
             headers=_headers(auth_header),
@@ -169,7 +169,7 @@ async def delete_item(base_url: str, auth_header: str, item_id: str) -> dict:
     """删除 FlowDoc 中的单个文档或文件夹（递归删除子项）。"""
     if not base_url:
         raise ValueError("FLOWDOC_API_BASE_URL is not set")
-    async with httpx.AsyncClient() as client:
+    async with httpx.AsyncClient(trust_env=False) as client:
         r = await client.delete(
             f"{base_url.rstrip('/')}/api/tree/item/{item_id}",
             headers=_headers(auth_header),
@@ -186,7 +186,7 @@ async def move_item(base_url: str, auth_header: str, item_id: str, parent_id: st
     """将 FlowDoc 中的文档或文件夹移动到新父节点下。"""
     if not base_url:
         raise ValueError("FLOWDOC_API_BASE_URL is not set")
-    async with httpx.AsyncClient() as client:
+    async with httpx.AsyncClient(trust_env=False) as client:
         r = await client.put(
             f"{base_url.rstrip('/')}/api/tree/item/{item_id}",
             headers=_headers(auth_header),
@@ -207,7 +207,7 @@ async def promote_subdoc_to_tree(base_url: str, auth_header: str, item_id: str) 
     iid = str(item_id or "").strip()
     if not iid:
         raise ValueError("item_id is required")
-    async with httpx.AsyncClient() as client:
+    async with httpx.AsyncClient(trust_env=False) as client:
         r = await client.post(
             f"{base_url.rstrip('/')}/api/tree/item/{iid}/promote-subdoc",
             headers=_headers(auth_header),

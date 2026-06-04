@@ -13,7 +13,7 @@ logger = logging.getLogger(__name__)
 try:
     from config import FLOWTASK_SERVER_URL
 except ImportError:
-    FLOWTASK_SERVER_URL = os.getenv("FLOWTASK_SERVER_URL", "https://task.xenotech.studio")
+    FLOWTASK_SERVER_URL = os.getenv("FLOWTASK_SERVER_URL", "http://127.0.0.1:9999")
 
 async def get_tasks_from_flowtask(user_id: str, access_token: str, project_id: str = None):
     """
@@ -27,7 +27,7 @@ async def get_tasks_from_flowtask(user_id: str, access_token: str, project_id: s
     Returns:
         list: 任务列表
     """
-    async with httpx.AsyncClient() as client:
+    async with httpx.AsyncClient(trust_env=False) as client:
         params = {
             "user_id": user_id,
             "access_token": access_token
@@ -63,7 +63,7 @@ async def get_projects_from_flowtask(
     Returns:
         list: 项目列表
     """
-    async with httpx.AsyncClient() as client:
+    async with httpx.AsyncClient(trust_env=False) as client:
         params = {
             "user_id": user_id,
             "access_token": access_token,
@@ -95,7 +95,7 @@ async def get_project_from_flowtask(project_id: str):
     if not pid:
         raise ValueError("project_id 不能为空")
 
-    async with httpx.AsyncClient() as client:
+    async with httpx.AsyncClient(trust_env=False) as client:
         try:
             response = await client.get(
                 f"{FLOWTASK_SERVER_URL}/api/projects/{pid}",
@@ -165,7 +165,7 @@ async def create_project_in_flowtask(
         "users": [user_id],
     }
 
-    async with httpx.AsyncClient() as client:
+    async with httpx.AsyncClient(trust_env=False) as client:
         try:
             response = await client.post(
                 f"{FLOWTASK_SERVER_URL}/api/project",
