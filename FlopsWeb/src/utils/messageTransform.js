@@ -50,6 +50,27 @@ function rawTaskEventIsInjection(msg) {
   return rawUserMessageIsTaskEvent(msg) && msg.arrival === 'injection';
 }
 
+/** P2 真实用户消息的「立刻穿插」：role=user、arrival=injection、非 task_event、非纯 meta */
+function rawUserMessageIsInjection(msg) {
+  return (
+    !!msg &&
+    msg.role === 'user' &&
+    msg.kind !== 'task_event' &&
+    msg.arrival === 'injection' &&
+    !rawUserMessageIsMetaOnly(msg)
+  );
+}
+
+/** 穿插用户消息 → assistant turn 内 inline block（不另起独立用户气泡） */
+function userInjectionToBlock(msg) {
+  return {
+    type: 'user_injection',
+    content: msg.content,
+    metadata: msg.metadata && typeof msg.metadata === 'object' ? msg.metadata : null,
+    arrival: 'injection',
+  };
+}
+
 export function serverMessageToLocal(msg, inheritedMetadata) {
   if (!msg || typeof msg.role !== 'string') return null;
   const role = msg.role;
@@ -151,6 +172,10 @@ export function coalesceAssistantTurn(messages) {
       // 穿插进当前 turn 的后台任务事件：作为 inline block 嵌在工作流里
       blocks.push(taskEventToBlock(msg));
       i++;
+    } else if (msg.role === 'user' && msg.arrival === 'injection') {
+      // P2 用户「立刻穿插」：作为 inline block 嵌在当前 assistant 工作块里
+      blocks.push(userInjectionToBlock(msg));
+      i++;
     } else {
       i++;
     }
@@ -182,6 +207,12 @@ export function rawMessagesToLocal(rawMessages) {
       continue;
     }
     if (msg.role === 'user') {
+      if (rawUserMessageIsInjection(msg) && assistantGroup.length > 0) {
+        // P2 用户穿插：并入当前 assistant turn（coalesce 成 inline block），不另起独立气泡
+        assistantGroup.push(msg);
+        pendingMetadata = null;
+        continue;
+      }
       if (rawUserMessageIsTaskEvent(msg)) {
         // 穿插：有正在进行的 turn 就并入它（coalesce 成 inline block），不另起 turn 头
         if (rawTaskEventIsInjection(msg) && assistantGroup.length > 0) {
@@ -250,6 +281,11 @@ export function mapRawMessageIndexToLocalAssistantIndex(rawMessages) {
       continue;
     }
     if (msg.role === 'user') {
+      if (rawUserMessageIsInjection(msg) && assistantGroup.length > 0) {
+        assistantGroup.push({ msg, rawIndex: i });
+        pendingMetadata = null;
+        continue;
+      }
       if (rawUserMessageIsTaskEvent(msg)) {
         if (rawTaskEventIsInjection(msg) && assistantGroup.length > 0) {
           assistantGroup.push({ msg, rawIndex: i });
@@ -417,8 +453,11 @@ function extractAssistantGroupContainingRawIndex(arr, e) {
       continue;
     }
     if (msg.role === 'user') {
-      // 穿插 task_event 并入当前组，不作边界（与 rawMessagesToLocal 一致）
-      if (rawTaskEventIsInjection(msg) && assistantGroup.length > 0) {
+      // 穿插（task_event / 用户）并入当前组，不作边界（与 rawMessagesToLocal 一致）
+      if (
+        (rawTaskEventIsInjection(msg) || rawUserMessageIsInjection(msg)) &&
+        assistantGroup.length > 0
+      ) {
         assistantGroup.push({ msg, rawIndex: i });
         continue;
       }
@@ -490,6 +529,10 @@ function buildPreMergeBlocksWithRawStarts(group) {
     } else if (msg.role === 'user' && msg.kind === 'task_event') {
       // 与 coalesceAssistantTurn 对齐：穿插事件也产出一个 inline block
       blocks.push(taskEventToBlock(msg));
+      starts.push(rawIdx);
+      i++;
+    } else if (msg.role === 'user' && msg.arrival === 'injection') {
+      blocks.push(userInjectionToBlock(msg));
       starts.push(rawIdx);
       i++;
     } else {

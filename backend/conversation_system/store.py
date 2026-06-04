@@ -596,6 +596,151 @@ def drain_pending_task_events(r: Any, user_id: str, conversation_id: str) -> Lis
     return out
 
 
+# ── P2：用户待发队列（Cursor 式）+ 用户穿插队列 ──────────────────────────────
+# 待发队列：agent 在跑时用户发的消息先排这里（服务端存，多端可见），本段 run 结束后按序
+# 自动作为「触发」起新 run（一次一条）。每项含 content（K_conv 加密后的密文，明文不落盘）+
+# k_conv_wire（transport.pub 包的 K_conv，供自动发时服务端解出 K_conv 起 run）。
+
+
+def pending_send_queue_key(user_id: str, conversation_id: str) -> str:
+    return f"pending_send_queue:{user_id}:{conversation_id}"
+
+
+def push_send_queue_item(
+    r: Any, user_id: str, conversation_id: str, item: Dict[str, Any]
+) -> Optional[str]:
+    """把一条待发消息排进队尾。item 缺 id 则补一个。返回 item id。"""
+    if r is None or not user_id or not conversation_id or not isinstance(item, dict):
+        return None
+    if not item.get("id"):
+        item = {**item, "id": _generate_msg_id()}
+    try:
+        r.rpush(
+            pending_send_queue_key(user_id, conversation_id),
+            json.dumps(item, ensure_ascii=False),
+        )
+        r.expire(pending_send_queue_key(user_id, conversation_id), 7 * 86400)
+    except Exception:
+        return None
+    return str(item.get("id"))
+
+
+def list_send_queue_items(r: Any, user_id: str, conversation_id: str) -> List[Dict[str, Any]]:
+    """列出待发队列（保持 FIFO 顺序）。"""
+    if r is None or not user_id or not conversation_id:
+        return []
+    try:
+        raws = r.lrange(pending_send_queue_key(user_id, conversation_id), 0, -1) or []
+    except Exception:
+        return []
+    out: List[Dict[str, Any]] = []
+    for raw in raws:
+        s = _decode_redis(raw)
+        if not s:
+            continue
+        try:
+            d = json.loads(s)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(d, dict):
+            out.append(d)
+    return out
+
+
+def remove_send_queue_item(
+    r: Any, user_id: str, conversation_id: str, item_id: str
+) -> Optional[Dict[str, Any]]:
+    """按 id 移除一条待发消息并返回它；找不到返回 None。"""
+    if r is None or not user_id or not conversation_id or not item_id:
+        return None
+    key = pending_send_queue_key(user_id, conversation_id)
+    try:
+        raws = r.lrange(key, 0, -1) or []
+    except Exception:
+        return None
+    for raw in raws:
+        s = _decode_redis(raw)
+        if not s:
+            continue
+        try:
+            d = json.loads(s)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(d, dict) and str(d.get("id")) == str(item_id):
+            try:
+                r.lrem(key, 1, raw)
+            except Exception:
+                pass
+            return d
+    return None
+
+
+def pop_send_queue_head(r: Any, user_id: str, conversation_id: str) -> Optional[Dict[str, Any]]:
+    """弹出队首一条（自动发用）。空返回 None。"""
+    if r is None or not user_id or not conversation_id:
+        return None
+    try:
+        raw = r.lpop(pending_send_queue_key(user_id, conversation_id))
+    except Exception:
+        return None
+    if not raw:
+        return None
+    s = _decode_redis(raw)
+    if not s:
+        return None
+    try:
+        d = json.loads(s)
+    except json.JSONDecodeError:
+        return None
+    return d if isinstance(d, dict) else None
+
+
+def pending_user_injection_key(user_id: str, conversation_id: str) -> str:
+    """用户穿插队列：点「立刻穿插」后排这里，活跃 run 的 tool-loop 边界 drain 成 role=user /
+    arrival=injection 的真实消息喂进当前 run。元素 JSON 含 content（密文/明文）+ flops_refs 等。"""
+    return f"pending_user_injection:{user_id}:{conversation_id}"
+
+
+def push_user_injection(r: Any, user_id: str, conversation_id: str, payload: Dict[str, Any]) -> None:
+    if r is None or not user_id or not conversation_id or not isinstance(payload, dict):
+        return
+    try:
+        r.rpush(
+            pending_user_injection_key(user_id, conversation_id),
+            json.dumps(payload, ensure_ascii=False),
+        )
+        r.expire(pending_user_injection_key(user_id, conversation_id), 86400)
+    except Exception:
+        pass
+
+
+def drain_user_injections(r: Any, user_id: str, conversation_id: str) -> List[Dict[str, Any]]:
+    """一次性取出并清空用户穿插队列。"""
+    if r is None or not user_id or not conversation_id:
+        return []
+    key = pending_user_injection_key(user_id, conversation_id)
+    try:
+        pipe = r.pipeline(transaction=True)
+        pipe.lrange(key, 0, -1)
+        pipe.delete(key)
+        results = pipe.execute()
+        raw_list = results[0] if results else []
+    except Exception:
+        return []
+    out: List[Dict[str, Any]] = []
+    for raw in raw_list or []:
+        s = _decode_redis(raw)
+        if not s:
+            continue
+        try:
+            d = json.loads(s)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(d, dict):
+            out.append(d)
+    return out
+
+
 def pop_root_meta_skill_user_injection(r: Any, conv_key: str) -> Optional[str]:
     """
     从会话根 meta JSON 读出并移除 active_skill_user_injection，同时清空 active_skill_prompt。
