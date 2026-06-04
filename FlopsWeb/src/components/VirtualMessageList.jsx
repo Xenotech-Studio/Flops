@@ -74,6 +74,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
   streamingFromResume,
   currentAssistantBlocks,
   streamBlocks,
+  liveInjections,
   streamStatusLabel,
   assistantBubbleName,
   editingUserAfterIndex,
@@ -508,9 +509,26 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
                   />
                 </div>
               )}
+              {renderLiveInjections('stream-cont')}
             </div>
           ) : null}
         </div>
+      </div>
+    );
+  }
+
+  // P2：流式进行中，用户点「立刻穿插」后乐观钉在当前流式消息末尾的消息（持久化版到达后由父层移除）
+  function renderLiveInjections(keyPrefix) {
+    if (!Array.isArray(liveInjections) || liveInjections.length === 0) return null;
+    return (
+      <div className="stream-live-injections">
+        {liveInjections.map((inj, i) =>
+          renderBlock(
+            { type: 'user_injection', content: inj.text, arrival: 'injection' },
+            i,
+            `${keyPrefix}-inj`,
+          ),
+        )}
       </div>
     );
   }
@@ -597,6 +615,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
                   />
                 </div>
               )}
+              {renderLiveInjections('stream')}
             </div>
           </div>
         );
