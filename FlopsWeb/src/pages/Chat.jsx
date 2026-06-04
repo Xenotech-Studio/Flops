@@ -3229,6 +3229,15 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                   const _t = typeof data.content === 'string' ? data.content : '';
                   setLiveInjections((p) => p.filter((it) => it.text !== _t));
                 }
+              } else if (data.type === 'task_event') {
+                // 活跃 run 期间穿插进来的后台任务事件（成功/失败一视同仁）→ 实时内联卡片
+                localAssistantBlocks.push({
+                  type: 'task_event',
+                  task_event: data.task_event,
+                  content: data.content,
+                  arrival: data.arrival || 'injection',
+                });
+                syncBlocks();
               } else if (data.type === 'send_queue_trigger') {
                 // P2：流式中途消费了待发队首作为新 trigger 用户回合 → 定格当前 assistant 回合
                 //      + 加 user 气泡 + 重置流式累积块（done 再 re-fetch 纠正）+ 移除已消费待发条
@@ -4048,6 +4057,15 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                   const _t = typeof data.content === 'string' ? data.content : '';
                   setLiveInjections((p) => p.filter((it) => it.text !== _t));
                 }
+              } else if (data.type === 'task_event') {
+                // 活跃 run 期间穿插进来的后台任务事件（成功/失败一视同仁）→ 实时内联卡片
+                localAssistantBlocks.push({
+                  type: 'task_event',
+                  task_event: data.task_event,
+                  content: data.content,
+                  arrival: data.arrival || 'injection',
+                });
+                syncBlocks();
               } else if (data.type === 'send_queue_trigger') {
                 // P2：流式中途消费了待发队首作为新 trigger 用户回合 → 定格当前 assistant 回合
                 //      + 加 user 气泡 + 重置流式累积块（done 再 re-fetch 纠正）+ 移除已消费待发条
@@ -4825,6 +4843,15 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                       const _t = typeof data.content === 'string' ? data.content : '';
                       setLiveInjections((p) => p.filter((it) => it.text !== _t));
                     }
+                  } else if (data.type === 'task_event') {
+                    // 活跃 run 期间穿插进来的后台任务事件（成功/失败一视同仁）→ 实时内联卡片
+                    localAssistantBlocks.push({
+                      type: 'task_event',
+                      task_event: data.task_event,
+                      content: data.content,
+                      arrival: data.arrival || 'injection',
+                    });
+                    syncBlocks();
                   } else if (data.type === 'send_queue_trigger') {
                     // P2：流式中途消费待发队首作为 trigger 用户回合 → 定格 assistant 回合 + 加 user 气泡
                     //      + 重置流式累积块（done 再 re-fetch 纠正）+ 移除已消费待发条
