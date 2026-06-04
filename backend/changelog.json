@@ -3,7 +3,7 @@
     "version": "0.1.8",
     "date": "2026-06-04",
     "changes": [
-      "联网请求代理逐客户端显式声明 + 根治搜索 litellm 永久写 proxy env 的泄漏源头：该直连的直连、读页/SerpAPI/外部下载走代理，不再随进程 env 漂移误走，国内模型在搜索也不再被误代理",
+      "联网请求代理逐客户端显式声明 + 根治搜索 litellm 永久写 proxy env 的泄漏源头：该直连的直连、读页/SerpAPI/外部下载走代理，不再随进程 env 漂移误走；国内 / flops 资源节点模型不再被误代理走 Clash",
       "agent 现在懂得在 FlowDoc 文档里插 inline LaTeX 公式：协议说明里教了 $tex$ 写法、$ 转义规则、边界条件",
       "FlowDoc/Drive/Task 对接改本机直连，httpx 忽略进程代理，不再被 VPN proxy 污染致 502",
       "用户待发队列：agent 工作时发的消息排队，本段收尾复用活 run 的 K_conv 串行自动发（零知识不破）；立刻穿插经 SSE 实时推送多端可见",
