@@ -17105,6 +17105,26 @@ async def chat_stream(
                             logger.warning(
                                 f"[{request_id}] drain task_events at tool-loop failed: {_drain_loop_err}"
                             )
+                            _drained_at_loop = []
+                        # 把穿插进来的后台任务事件实时 SSE 推给订阅端，内联显示卡片（不必等下次 reload）。
+                        # 与 user_injection 同形态；arrival=injection。失败/成功一视同仁。
+                        for _te in _drained_at_loop or []:
+                            try:
+                                yield (
+                                    "data: "
+                                    + json.dumps(
+                                        {
+                                            "type": "task_event",
+                                            "content": _format_task_event_as_meta_user_content(_te),
+                                            "task_event": _te,
+                                            "arrival": "injection",
+                                        },
+                                        ensure_ascii=False,
+                                    )
+                                    + "\n\n"
+                                )
+                            except Exception:
+                                pass
                         # P2：drain 用户「立刻穿插」消息（同 tool-loop 边界），arrival=injection；
                         # 并把每条作为 SSE 事件推给所有订阅端，实时内联显示（本端据此撤掉乐观钉）。
                         try:
