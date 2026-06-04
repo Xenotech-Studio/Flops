@@ -541,6 +541,11 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   const [streaming, setStreaming] = useState(false);
   const streamingRef = useRef(false);
   streamingRef.current = streaming;
+  /** P2 待发队列：agent 跑时发的消息排这里（服务端存），本段结束后自动作触发发；每条可「立刻穿插」。
+   *  每项 { id, text, pending? }。 */
+  const [sendQueue, setSendQueue] = useState([]);
+  /** P2 点「立刻穿插」后，乐观钉在当前流式消息末尾的消息；持久化版到达 messages 后移除。每项 { id, text }。 */
+  const [liveInjections, setLiveInjections] = useState([]);
   /** 当前为「继续生成」请求：将 SSE 并到最后一条助手气泡，不另起 FLOPS(状态) 抬头 */
   const [streamingContinuesLastAssistant, setStreamingContinuesLastAssistant] = useState(false);
   /** 当前流式是否来自「恢复未完成 chat_v2」（刷新/重连 subscribe_only），用于占位与角标 copy */
@@ -3208,6 +3213,18 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                 applyCowriterLayoutFromServerPayload(data);
               } else if (data.type === 'history_revision') {
                 void refetchConversationCanonical(data.conversation_id);
+              } else if (data.type === 'user_injection') {
+                // P2：服务端把「立刻穿插」消息流式推来 → 内联进当前流式工作块；撤掉本地乐观钉
+                localAssistantBlocks.push({
+                  type: 'user_injection',
+                  content: data.content,
+                  arrival: 'injection',
+                });
+                syncBlocks();
+                {
+                  const _t = typeof data.content === 'string' ? data.content : '';
+                  setLiveInjections((p) => p.filter((it) => it.text !== _t));
+                }
               } else if (data.type === 'step_complete') {
                 if (isRestoreActive()) flushSync(() => setThinkingStatus('thinking'));
                 closeOpenThinking();
@@ -3992,6 +4009,18 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                 applyCowriterLayoutFromServerPayload(data);
               } else if (data.type === 'history_revision') {
                 void refetchConversationCanonical(data.conversation_id);
+              } else if (data.type === 'user_injection') {
+                // P2：服务端把「立刻穿插」消息流式推来 → 内联进当前流式工作块；撤掉本地乐观钉
+                localAssistantBlocks.push({
+                  type: 'user_injection',
+                  content: data.content,
+                  arrival: 'injection',
+                });
+                syncBlocks();
+                {
+                  const _t = typeof data.content === 'string' ? data.content : '';
+                  setLiveInjections((p) => p.filter((it) => it.text !== _t));
+                }
               } else if (data.type === 'step_complete') {
                 if (streamAlive()) flushSync(() => setThinkingStatus('thinking'));
                 closeOpenThinking();
@@ -4309,6 +4338,12 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
    * disabled 校验复用 sendMessage 内部的判定，这里只挡住「明显不该发」的状态以防误触。
    */
   const handleComposerSend = useCallback(() => {
+    // P2：agent 在跑时（loading 或 streaming 都算运行中）按 Enter —— 有字则入待发队列
+    // （默认攒队），空则不动（停止走按钮）。仅在已有对话上排队。
+    if ((streaming || loading) && conversationIdRef.current) {
+      if (!composerSnapshot.isEmpty) void enqueueMessage();
+      return;
+    }
     if (loading || streaming) return;
     if (pendingAttachments.some((a) => a.status === 'uploading')) return;
     if (pendingAttachments.some((a) => a.status === 'error')) return;
@@ -4322,6 +4357,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     }
     /* sendMessage 是组件内 async 函数，未 useCallback；用 sendMessageRef 拿到最新闭包，避免依赖踩坑 */
     void sendMessageRef.current?.();
+    // 注：enqueueMessage 在本函数之后定义，故不入 deps（body 在调用时解析；它本身只读 ref，无陈旧）
   }, [loading, streaming, pendingAttachments, composerSnapshot.isEmpty]);
 
   /**
@@ -4728,6 +4764,17 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                     applyCowriterLayoutFromServerPayload(data);
                   } else if (data.type === 'history_revision') {
                     void refetchConversationCanonical(data.conversation_id);
+                  } else if (data.type === 'user_injection') {
+                    localAssistantBlocks.push({
+                      type: 'user_injection',
+                      content: data.content,
+                      arrival: 'injection',
+                    });
+                    syncBlocks();
+                    {
+                      const _t = typeof data.content === 'string' ? data.content : '';
+                      setLiveInjections((p) => p.filter((it) => it.text !== _t));
+                    }
                   } else if (data.type === 'step_complete') {
                     if (streamAlive()) flushSync(() => setThinkingStatus('thinking'));
                     closeOpenThinking();
@@ -4979,6 +5026,157 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     if (!tid) return;
     void handleRegenerateRef.current(null, undefined, { reprocessTaskId: tid });
   }, []);
+
+  // ── P2 待发队列 ───────────────────────────────────────────────────────
+  const _extractQueueText = (content) => {
+    if (typeof content === 'string') return content;
+    if (Array.isArray(content)) {
+      return content
+        .filter((p) => p && p.type === 'text' && typeof p.text === 'string')
+        .map((p) => p.text)
+        .join('');
+    }
+    return '';
+  };
+  /** 拉服务端待发队列并解密 content 显示（多端/刷新场景）。 */
+  const fetchSendQueue = useCallback(
+    async (cid) => {
+      const id = String(cid || conversationIdRef.current || '');
+      if (!id || !token) return;
+      try {
+        const res = await fetch(`${API_BASE}/conversations/${id}/send_queue`, {
+          headers: getAuthHeaders(),
+        });
+        if (!res.ok || conversationIdRef.current !== id) return;
+        const data = await res.json();
+        const items = Array.isArray(data.items) ? data.items : [];
+        let decItems = items;
+        try {
+          const fake = {
+            id,
+            encrypted: Boolean(conversationRef.current?.encrypted),
+            k_conv_blob: conversationRef.current?.k_conv_blob,
+            messages: items.map((x) => ({ ...x })),
+          };
+          decryptIncomingMessagesIfNeeded(fake);
+          decItems = fake.messages || items;
+        } catch {
+          /* 解密失败则原样（密文）显示兜底 */
+        }
+        setSendQueue(
+          decItems.map((m, idx) => ({ id: items[idx]?.id, text: _extractQueueText(m.content) })),
+        );
+      } catch {
+        /* ignore */
+      }
+    },
+    [token, getAuthHeaders],
+  );
+  /** 入队一条（agent 跑时发送走这里）。乐观显示 + 失败回滚。 */
+  const enqueueMessage = useCallback(async () => {
+    const id = conversationIdRef.current;
+    if (!id) return;
+    const editorText = (composerRef.current?.getText() || '').trim();
+    const editorRefKeys = composerRef.current?.getRefKeys() || [];
+    const refsSnapshot = editorRefKeys
+      .map((k) => refDataByKeyRef.current.get(k))
+      .filter((r) => r && typeof r === 'object');
+    if (!editorText && refsSnapshot.length === 0) return;
+    const tempId = `tmp-${Date.now()}`;
+    setSendQueue((q) => [...q, { id: tempId, text: editorText, pending: true }]);
+    composerRef.current?.clear?.();
+    refDataByKeyRef.current = new Map();
+    const body = {
+      message: editorText,
+      ...(refsSnapshot.length > 0 ? { flops_refs: refsSnapshot } : {}),
+    };
+    try {
+      const kc = getCachedKConv(id);
+      if (kc) {
+        const pub = await getTransportPubkey();
+        body.k_conv_wire = wrapKConvForWire(kc, pub);
+      }
+    } catch (e) {
+      console.warn('[send_queue] wrap K_conv failed:', e?.message || e);
+    }
+    try {
+      const res = await fetch(`${API_BASE}/conversations/${id}/send_queue`, {
+        method: 'POST',
+        headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      if (!res.ok) throw new Error(`enqueue ${res.status}`);
+      const data = await res.json();
+      setSendQueue((q) => q.map((it) => (it.id === tempId ? { id: data.id, text: editorText } : it)));
+    } catch (e) {
+      setSendQueue((q) => q.filter((it) => it.id !== tempId));
+      console.warn('[send_queue] enqueue failed:', e?.message || e);
+    }
+  }, [getAuthHeaders, getTransportPubkey]);
+  const deleteQueueItem = useCallback(
+    async (itemId) => {
+      const id = conversationIdRef.current;
+      setSendQueue((q) => q.filter((it) => it.id !== itemId));
+      if (!id || !itemId || String(itemId).startsWith('tmp-')) return;
+      try {
+        await fetch(`${API_BASE}/conversations/${id}/send_queue/${itemId}`, {
+          method: 'DELETE',
+          headers: getAuthHeaders(),
+        });
+      } catch {
+        /* ignore */
+      }
+    },
+    [getAuthHeaders],
+  );
+  /** 把某条待发改为「立刻穿插」：移出队列 → 注入当前活跃 run。 */
+  const injectQueueItem = useCallback(
+    async (itemId) => {
+      const id = conversationIdRef.current;
+      if (!id || !itemId || String(itemId).startsWith('tmp-')) return;
+      let injText = '';
+      setSendQueue((q) => {
+        const found = q.find((it) => it.id === itemId);
+        if (found) injText = found.text || '';
+        return q.filter((it) => it.id !== itemId);
+      });
+      // 乐观钉在当前流式消息末尾（持久化版到达 messages 后由 effect 移除，避免重复）
+      if (injText) setLiveInjections((p) => [...p, { id: itemId, text: injText }]);
+      try {
+        await fetch(`${API_BASE}/conversations/${id}/send_queue/${itemId}/inject`, {
+          method: 'POST',
+          headers: getAuthHeaders(),
+        });
+      } catch {
+        /* ignore */
+      }
+    },
+    [getAuthHeaders],
+  );
+  // 打开对话 / 流式起止时同步待发队列（消费由服务端在回合收尾做，这里拉最新态）
+  useEffect(() => {
+    if (conversationId) fetchSendQueue(conversationId);
+    else setSendQueue([]);
+    if (!streaming) setLiveInjections([]); // 流结束清掉乐观穿插（持久化版已在 messages 里）
+  }, [conversationId, streaming, fetchSendQueue]);
+  // 持久化的穿插用户消息（user_injection block）到达 messages 后，移除对应的乐观钉，避免重复
+  useEffect(() => {
+    setLiveInjections((prev) => {
+      if (prev.length === 0) return prev;
+      const persisted = new Set();
+      for (const m of messages) {
+        if (m && m.role === 'assistant' && Array.isArray(m.blocks)) {
+          for (const b of m.blocks) {
+            if (b && b.type === 'user_injection') {
+              persisted.add(typeof b.content === 'string' ? b.content : '');
+            }
+          }
+        }
+      }
+      const next = prev.filter((it) => !persisted.has(it.text));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [messages]);
 
   /**
    * 新对话入口；可选携带 FlowTask 项目 / 文件夹归属，落地页发送首条消息时一并 POST 给 /api/conversations。
@@ -5491,6 +5689,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                     loading={loading}
                     currentAssistantBlocks={currentAssistantBlocks}
                     streamBlocks={streamBlocks}
+                    liveInjections={liveInjections}
                     streamStatusLabel={streamStatusLabel}
                     assistantBubbleName={assistantBubbleName}
                     editingUserAfterIndex={editingUserAfterIndex}
@@ -5644,6 +5843,40 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                         </div>
                       )}
 
+                      {sendQueue.length > 0 ? (
+                        <div className="send-queue" aria-label="待发消息队列">
+                          {sendQueue.map((it) => (
+                            <div
+                              key={it.id}
+                              className={`send-queue-item${it.pending ? ' send-queue-item--pending' : ''}`}
+                            >
+                              <span className="send-queue-text">{it.text || '（空）'}</span>
+                              <div className="send-queue-actions">
+                                {streaming ? (
+                                  <button
+                                    type="button"
+                                    className="send-queue-btn"
+                                    onClick={() => injectQueueItem(it.id)}
+                                    title="立刻穿插：注入当前回复，agent 马上看到"
+                                  >
+                                    穿插
+                                  </button>
+                                ) : null}
+                                <button
+                                  type="button"
+                                  className="send-queue-btn send-queue-btn--del"
+                                  onClick={() => deleteQueueItem(it.id)}
+                                  title="移除"
+                                  aria-label="移除待发消息"
+                                >
+                                  ✕
+                                </button>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      ) : null}
+
                       <div className={`composer-pill${composerStacked ? ' composer-pill--stacked' : ''}`}>
                         <input
                           ref={attachmentInputRef}
@@ -5719,8 +5952,14 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                         </div>
                         <button
                           type="button"
-                          className={`send-button${loading || streaming ? ' is-stop' : ''}`}
-                          onClick={loading || streaming ? handleStopCurrentRun : sendMessage}
+                          className={`send-button${(loading || streaming) && composerSnapshot.isEmpty ? ' is-stop' : ''}`}
+                          onClick={
+                            loading || streaming
+                              ? composerSnapshot.isEmpty
+                                ? handleStopCurrentRun
+                                : enqueueMessage
+                              : sendMessage
+                          }
                           disabled={
                             loading || streaming
                               ? false
@@ -5731,9 +5970,15 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                                 (composerSnapshot.isEmpty &&
                                   !pendingAttachments.some((a) => a.status === 'ready' && a.cosUrl))
                           }
-                          aria-label={loading || streaming ? '停止' : '发送'}
+                          aria-label={
+                            (loading || streaming) && composerSnapshot.isEmpty
+                              ? '停止'
+                              : loading || streaming
+                                ? '加入待发队列'
+                                : '发送'
+                          }
                         >
-                          {loading || streaming ? '■' : '↑'}
+                          {(loading || streaming) && composerSnapshot.isEmpty ? '■' : '↑'}
                         </button>
                       </div>
                     </div>

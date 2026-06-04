@@ -17,6 +17,7 @@ function areChatMessagesThreadPropsEqual(prev, next) {
     prev.loading === next.loading &&
     prev.currentAssistantBlocks === next.currentAssistantBlocks &&
     prev.streamBlocks === next.streamBlocks &&
+    prev.liveInjections === next.liveInjections &&
     prev.streamStatusLabel === next.streamStatusLabel &&
     prev.assistantBubbleName === next.assistantBubbleName &&
     prev.editingUserAfterIndex === next.editingUserAfterIndex &&
@@ -56,6 +57,7 @@ function ChatMessagesThreadInner({
   loading,
   currentAssistantBlocks,
   streamBlocks,
+  liveInjections,
   streamStatusLabel,
   assistantBubbleName,
   editingUserAfterIndex,
@@ -143,6 +145,24 @@ function ChatMessagesThreadInner({
         </div>
       );
     }
+    if (block.type === 'user_injection') {
+      // P2 用户「立刻穿插」：工作块内的内联用户消息条（区别于独立 user 气泡）
+      const _uiText =
+        typeof block.content === 'string'
+          ? block.content
+          : Array.isArray(block.content)
+            ? block.content
+                .filter((p) => p && p.type === 'text' && typeof p.text === 'string')
+                .map((p) => p.text)
+                .join('')
+            : '';
+      return (
+        <div key={`${keyPrefix}-userinj-${blockIdx}`} className="user-injection-inline">
+          <span className="user-injection-tag">穿插</span>
+          <span className="user-injection-text">{_uiText}</span>
+        </div>
+      );
+    }
     if (block.type === 'document_block') {
       return (
         <div key={`${keyPrefix}-doc-${blockIdx}`} className="assistant-doc-block">
@@ -213,6 +233,7 @@ function ChatMessagesThreadInner({
           streamingFromResume={streamingFromResume}
           currentAssistantBlocks={currentAssistantBlocks}
           streamBlocks={streamBlocks}
+          liveInjections={liveInjections}
           streamStatusLabel={streamStatusLabel}
           assistantBubbleName={assistantBubbleName}
           editingUserAfterIndex={editingUserAfterIndex}

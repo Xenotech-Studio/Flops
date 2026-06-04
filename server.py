@@ -233,6 +233,13 @@ from conversation_system.store import (
     push_pending_task_event,
     pending_task_events_key,
     drain_pending_task_events,
+    pending_send_queue_key,
+    push_send_queue_item,
+    list_send_queue_items,
+    remove_send_queue_item,
+    pop_send_queue_head,
+    push_user_injection,
+    drain_user_injections,
     read_message_count_only,
     remove_conversation_from_flowtask_folder,
     remove_conversation_from_flowtask_project,
@@ -10357,6 +10364,49 @@ def _drain_pending_task_events_into_messages(
     return events
 
 
+def _drain_pending_user_injections_into_messages(
+    user_id: str,
+    conversation_id: str,
+    messages: List[Dict[str, Any]],
+    llm_messages: Optional[List[Dict[str, Any]]] = None,
+) -> List[Any]:
+    """P2「立刻穿插」：drain 用户穿插队列 → 用当前活 run 的 K_conv 解密 → 作为 role=user /
+    arrival=injection 的真实消息追加（内联进当前 assistant 工作块渲染），agent 下一轮即见。
+    与 task_event injection 同形态（同在 tool-loop 边界 drain），区别是真实用户消息、需解密。"""
+    if not redis_client_user:
+        return []
+    items = drain_user_injections(redis_client_user, user_id, conversation_id) or []
+    if not items:
+        return []
+    kconv = None
+    try:
+        from conversation_system.crypto_context import get_active_kconv
+        kconv = get_active_kconv()
+    except Exception:
+        kconv = None
+    appended: List[Dict[str, Any]] = []
+    for it in items:
+        msg = it
+        if kconv is not None and isinstance(it, dict) and "content_ciphertext" in it:
+            try:
+                from conversation_system.message_crypto import decrypt_message_for_use
+                msg = decrypt_message_for_use(it, kconv)
+            except Exception:
+                msg = it
+        umsg: Dict[str, Any] = {
+            "role": "user",
+            "content": msg.get("content"),
+            "arrival": "injection",
+        }
+        if isinstance(msg.get("metadata"), dict):
+            umsg["metadata"] = msg["metadata"]
+        messages.append(umsg)
+        if llm_messages is not None:
+            llm_messages.append(umsg)
+        appended.append(umsg)
+    return appended
+
+
 def _executor_result_dedup_already_seen(task_id: str) -> bool:
     if not redis_client_user or not task_id:
         return False
@@ -14547,6 +14597,106 @@ def _replay_opened_tool_packages_from_messages(messages: List[dict]) -> List[str
 
 
 @app.post("/api/conversations/{conversation_id}/chat")
+def _resolve_kconv_for_queue(request: Any, user_id: str, conversation_id: str) -> Optional[bytes]:
+    """加密对话：从请求 k_conv_wire 解出 K_conv（用于入队时加密 content 落盘）；非加密返回 None。失败 400。"""
+    try:
+        raw = redis_client_user.get(f"conversation:{user_id}:{conversation_id}") if redis_client_user else None
+        meta = json.loads(raw) if raw else {}
+    except Exception:
+        meta = {}
+    if not bool(meta.get("encrypted")):
+        return None
+    wire = ""
+    if isinstance(request, dict) and isinstance(request.get("k_conv_wire"), str):
+        wire = request.get("k_conv_wire").strip()
+    if not wire:
+        raise HTTPException(status_code=400, detail="encrypted conversation requires k_conv_wire")
+    try:
+        from data_crypto.transport import decrypt_with_transport_priv
+        kcb = decrypt_with_transport_priv(base64.b64decode(wire))
+        if len(kcb) != 32:
+            raise ValueError("K_conv must be 32 bytes")
+        return kcb
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"K_conv decrypt failed: {e}")
+
+
+@app.post("/api/conversations/{conversation_id}/send_queue")
+async def enqueue_send_message(
+    conversation_id: str,
+    request: dict,
+    user_id: str = Depends(get_current_user_id),
+    x_flops_device_id: str = Header(None, alias="X-Flops-Device-Id"),
+):
+    """P2 待发队列入队：agent 在跑时用户发的消息先排这里（服务端存，多端可见），本段 run 收尾时
+    自动作为触发按序发（一条处理完再发下一条）。content 用 K_conv 加密后落盘（明文不存）。"""
+    if not redis_client_user:
+        raise HTTPException(status_code=503, detail="storage unavailable")
+    message = _normalize_client_chat_message(request.get("message"))
+    flops_refs = _extract_flops_refs_from_request_body(request)
+    if not _client_chat_message_nonempty(message) and not flops_refs:
+        raise HTTPException(status_code=400, detail="message is required")
+    kconv = _resolve_kconv_for_queue(request, user_id, conversation_id)
+    meta: Dict[str, Any] = {
+        "timestamp": datetime.now().isoformat(),
+        "device_id": (request.get("device_id") or x_flops_device_id or "").strip() or None,
+    }
+    if flops_refs:
+        meta["flops_refs"] = flops_refs
+    item_msg = {"role": "user", "content": message, "metadata": meta, "arrival": "trigger"}
+    try:
+        from conversation_system.message_crypto import encrypt_message_for_storage
+        stored = encrypt_message_for_storage(item_msg, kconv)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"encrypt failed: {e}")
+    item_id = push_send_queue_item(redis_client_user, user_id, conversation_id, stored)
+    if not item_id:
+        raise HTTPException(status_code=500, detail="enqueue failed")
+    return {"ok": True, "id": item_id, "item": {**stored, "id": item_id}}
+
+
+@app.get("/api/conversations/{conversation_id}/send_queue")
+async def get_send_queue(conversation_id: str, user_id: str = Depends(get_current_user_id)):
+    """列出待发队列（content_ciphertext，由客户端用自己的 K_conv 解密显示）。"""
+    if not redis_client_user:
+        return {"ok": True, "items": []}
+    return {"ok": True, "items": list_send_queue_items(redis_client_user, user_id, conversation_id)}
+
+
+@app.delete("/api/conversations/{conversation_id}/send_queue/{item_id}")
+async def delete_send_queue_item_endpoint(
+    conversation_id: str, item_id: str, user_id: str = Depends(get_current_user_id)
+):
+    if not redis_client_user:
+        raise HTTPException(status_code=503, detail="storage unavailable")
+    removed = remove_send_queue_item(redis_client_user, user_id, conversation_id, item_id)
+    return {"ok": bool(removed), "removed": bool(removed)}
+
+
+@app.post("/api/conversations/{conversation_id}/send_queue/{item_id}/inject")
+async def inject_send_queue_item_endpoint(
+    conversation_id: str, item_id: str, user_id: str = Depends(get_current_user_id)
+):
+    """「立刻穿插」：把某条待发消息移出待发队列 → 进穿插队列，活跃 run 的 tool-loop 边界 drain
+    成 arrival=injection 喂进当前 run（下一轮可见）。无活跃 run → 409（前端仅在跑时显示该按钮）。"""
+    if not redis_client_user:
+        raise HTTPException(status_code=503, detail="storage unavailable")
+    key = f"conversation:{user_id}:{conversation_id}"
+    try:
+        conv = load_merged_conversation(redis_client_user, key) or {}
+    except Exception:
+        conv = {}
+    if not str(conv.get("active_chat_v2_run_id") or "").strip():
+        raise HTTPException(status_code=409, detail="no active run to inject into")
+    item = remove_send_queue_item(redis_client_user, user_id, conversation_id, item_id)
+    if not item:
+        raise HTTPException(status_code=404, detail="queue item not found")
+    push_user_injection(redis_client_user, user_id, conversation_id, item)
+    return {"ok": True, "injected": item_id}
+
+
 @app.post("/api/conversations/{conversation_id}/chat_v2")
 async def chat_stream(
     conversation_id: str,
@@ -15495,6 +15645,54 @@ async def chat_stream(
                         out.append(_strip_to_llm_wire_message(m))
                     return out
 
+                def _try_continue_with_send_queue(assistant_text, reasoning_text):
+                    """P2 回合收尾：用户待发队列非空时，把当前 assistant 回合补进历史（早 break 路径还没
+                    append），再弹队首作为新 user 回合（arrival=trigger）续跑——复用当前 run 还活着的
+                    K_conv（contextvar），不结束 run、不重新提供密钥。返回 True 让循环 continue；
+                    队列空返回 False（正常结束）。"""
+                    if not redis_client_user:
+                        return False
+                    try:
+                        if int(redis_client_user.llen(pending_send_queue_key(user_id, conversation_id)) or 0) <= 0:
+                            return False
+                    except Exception:
+                        return False
+                    _last = messages[-1] if messages else None
+                    if not (isinstance(_last, dict) and _last.get("role") == "assistant" and not _last.get("tool_calls")):
+                        _amsg = _assistant_with_reasoning(assistant_text or "")
+                        messages.append(_amsg)
+                        llm_messages.append(_amsg)
+                    item = pop_send_queue_head(redis_client_user, user_id, conversation_id)
+                    if not item:
+                        return False
+                    _msg = item
+                    try:
+                        from conversation_system.crypto_context import get_active_kconv as _gk
+                        _kconv = _gk()
+                    except Exception:
+                        _kconv = None
+                    if _kconv is not None and "content_ciphertext" in item:
+                        try:
+                            from conversation_system.message_crypto import decrypt_message_for_use as _dec
+                            _msg = _dec(item, _kconv)
+                        except Exception:
+                            _msg = item
+                    _umsg = {"role": "user", "content": _msg.get("content"), "arrival": "trigger"}
+                    if isinstance(_msg.get("metadata"), dict):
+                        _umsg["metadata"] = _msg["metadata"]
+                    messages.append(_umsg)
+                    llm_messages.append(_umsg)
+                    try:
+                        conversation["messages"] = messages
+                        conversation["updated_at"] = datetime.now().isoformat()
+                        save_merged_conversation(redis_client_user, key, conversation)
+                    except Exception as _e:
+                        logger.warning(f"[{request_id}] consume send_queue save failed: {_e}")
+                    logger.info(
+                        f"[{request_id}] {get_time_offset(request_start_time)} 待发队列消费一条 → 续跑同 run（复用 K_conv）"
+                    )
+                    return True
+
                 # 工具调用循环（见 README How the system works）
                 _max_steps_label = "无限制" if MAX_STEPS < 0 else str(MAX_STEPS)
                 logger.info(
@@ -16158,12 +16356,16 @@ async def chat_stream(
                         if tool_calls is None and stream_finish_reason == "stop":
                             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 流式已返回 finish_reason=stop，确认为纯文本响应，跳过非流式检查")
                             assistant_message = tool_message_content
+                            if _try_continue_with_send_queue(assistant_message, reasoning_message_content):
+                                continue
                             break
                     
                         # 流式未返回工具调用且非 stop 时，按纯文本结束处理，不再发起非流式确认
                         if tool_calls is None:
                             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 流式未检测到工具调用，按纯文本响应结束")
                             assistant_message = tool_message_content or ""
+                            if _try_continue_with_send_queue(assistant_message, reasoning_message_content):
+                                continue
                             break
                     
                     # 如果LLM返回了tool_calls，执行工具并继续循环
@@ -16875,6 +17077,39 @@ async def chat_stream(
                             logger.warning(
                                 f"[{request_id}] drain task_events at tool-loop failed: {_drain_loop_err}"
                             )
+                        # P2：drain 用户「立刻穿插」消息（同 tool-loop 边界），arrival=injection；
+                        # 并把每条作为 SSE 事件推给所有订阅端，实时内联显示（本端据此撤掉乐观钉）。
+                        try:
+                            _drained_inj = _drain_pending_user_injections_into_messages(
+                                user_id, conversation_id, messages, llm_messages=llm_messages
+                            )
+                        except Exception as _inj_err:
+                            logger.warning(
+                                f"[{request_id}] drain user injections at tool-loop failed: {_inj_err}"
+                            )
+                            _drained_inj = []
+                        for _inj in _drained_inj or []:
+                            try:
+                                yield (
+                                    "data: "
+                                    + json.dumps(
+                                        {
+                                            "type": "user_injection",
+                                            "content": _inj.get("content"),
+                                            "arrival": "injection",
+                                            "metadata": _inj.get("metadata"),
+                                        },
+                                        ensure_ascii=False,
+                                    )
+                                    + "\n\n"
+                                )
+                            except Exception:
+                                pass
+                        if _drained_inj:
+                            logger.info(
+                                f"[{request_id}] {get_time_offset(request_start_time)} "
+                                f"pushed {len(_drained_inj)} user injection(s) via SSE at tool-loop boundary"
+                            )
 
                         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 所有工具执行完成，继续下一轮循环")
                         # 保存当前步骤到 Redis（包含工具调用和工具结果）；canonical 使用 messages
@@ -16955,6 +17190,8 @@ async def chat_stream(
                         await asyncio.sleep(0)
                         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 当前步骤已流式输出，长度: {len(assistant_message)} 字符")
                         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 工具调用循环结束，总步数: {step + 1}")
+                        if _try_continue_with_send_queue(assistant_message, reasoning_message_content):
+                            continue
                         break
                 
                 # 先保存完整对话到 Redis，再跑标题 agent，最后再发 done
