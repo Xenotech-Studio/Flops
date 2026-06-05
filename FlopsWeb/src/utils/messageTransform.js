@@ -351,6 +351,13 @@ export function mapRawMessageIndexToLocalBubbleIndex(rawMessages) {
       continue;
     }
     if (msg.role === 'user') {
+      if (rawUserMessageIsInjection(msg) && assistantGroup.length > 0) {
+        // P2 用户穿插：并入当前 assistant 气泡（flush 时由组内统一 set），与 rawMessagesToLocal 一致；
+        // 漏了这条分支会让 injection 被当独立气泡 + 打断合并，气泡下标整体上漂，分界线被错算到末尾。
+        assistantGroup.push({ msg, rawIndex: i });
+        pendingMetadata = null;
+        continue;
+      }
       if (rawUserMessageIsTaskEvent(msg)) {
         if (rawTaskEventIsInjection(msg) && assistantGroup.length > 0) {
           // 穿插并入当前 assistant 气泡：映射到该气泡下标（flush 时由组内统一 set）
