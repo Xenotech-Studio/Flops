@@ -2200,7 +2200,7 @@ async def execute_tool(
 
         online_executors = _list_online_local_executors(user_id)
         online_ids = _online_executor_device_ids(online_executors)
-        required_caps = LOCAL_TOOL_CAPABILITY_REQUIREMENTS.get(function_name) or []
+        required_caps = _subagent_required_caps(function_name, arguments)
 
         if len(online_executors) > 1 and not _has_local_tool_default_target(
             conv_data=conv_data,
@@ -2514,6 +2514,50 @@ async def execute_tool(
                 "installed_at": write_result.get("installed_at"),
                 "message": f"技能「{slug_tr}」已成功转移为全局安装。现在可以用 invoke_skill(skill_slug=\"{slug_tr}\") 在任何设备上激活它。",
             }
+        elif function_name in SUBAGENT_TOOL_NAMES:
+            # 统一 subagent → 翻译成执行端真实工具(run_*_agent / *_list_sessions)，复用全部
+            # 流式/安全门/agent_blocks/结果处理机制。get/stop 或未知类型在 Phase 1a 未落地。
+            exec_tool, exec_args = _subagent_translate_to_executor(function_name, args)
+            if not exec_tool:
+                _at = _subagent_agent_type(args)
+                if function_name in ("subagent_get_session", "subagent_stop"):
+                    return {
+                        "success": False,
+                        "error": f"{function_name} 尚未在该执行端落地（需升级到支持的 core beta 后可用）。",
+                        "agent_type": _at,
+                    }
+                return {
+                    "success": False,
+                    "error": f"未知或不支持的 subagent agent_type: {_at!r}。当前支持: {sorted(SUBAGENT_TYPES.keys())}。",
+                    "agent_type": _at,
+                    "supported_agent_types": sorted(SUBAGENT_TYPES.keys()),
+                }
+            exec_args = _apply_llm_default_timeouts_for_local_tools(exec_tool, exec_args)
+            _sub_timeout = _tool_wait_timeout_seconds(exec_tool, exec_args)
+            result = await _send_run_tool_and_wait_stream(
+                user_id=user_id,
+                device_id=active_device_id,
+                task_id=task_id,
+                tool_name=exec_tool,
+                arguments=exec_args,
+                stream_sink=stream_sink,
+                timeout_seconds=_sub_timeout,
+                conversation_id=conversation_id,
+            )
+            if isinstance(result, dict):
+                result.setdefault("agent_type", _subagent_agent_type(args))
+            if not (isinstance(result, dict) and result.get("success") is False and result.get("error")):
+                try:
+                    _record_executor_memory_success(
+                        user_id=user_id,
+                        device_id=active_device_id,
+                        tool_name=function_name,
+                        required_capabilities=required_caps,
+                    )
+                except Exception:
+                    pass
+            _augment_local_result_with_executor(result, function_name, user_id, active_device_id)
+            return result
         else:
             if function_name == "local_exec_command":
                 # env profile（conda_env / conda_prefix / venv）：先做**统一的输入校验**，两条路径都过一遍；
@@ -4268,7 +4312,7 @@ TOOLS_TESTABLE = frozenset({
     "search_engine", "read_page_subagent", "read_page_raw",
     "get_current_time", "get_weather", "get_lunar_calendar", "get_moon_phase",
     "typer_test", "progress_test", "generate_article_test",
-    "local_list_files", "local_read_file", "local_write_file", "local_edit_file", "local_exec_command", "local_file_to_attachment_url", "local_url_to_workspace_file", "local_detect_run_summary", "install_skill_on_executor", "invoke_skill_on_executor", "list_workspace_skills_on_executor", "local_cursor_agent", "local_cursor_agent_list_sessions",
+    "local_list_files", "local_read_file", "local_write_file", "local_edit_file", "local_exec_command", "local_file_to_attachment_url", "local_url_to_workspace_file", "local_detect_run_summary", "install_skill_on_executor", "invoke_skill_on_executor", "list_workspace_skills_on_executor", "local_cursor_agent", "local_cursor_agent_list_sessions", "local_claude_agent", "local_claude_agent_list_sessions",
     "invoke_skill", "list_global_skills", "install_global_skill", "transfer_skill_to_global",
     "doc_get_tree",
     "doc_delete",
@@ -4351,7 +4395,7 @@ async def test_tool(
         executor_state = _executor_online_state(executor_data)
         if not executor_state.get("online"):
             raise HTTPException(status_code=400, detail=f"Executor {active_device_id} is offline")
-        required_caps = LOCAL_TOOL_CAPABILITY_REQUIREMENTS.get(tool_name) or []
+        required_caps = _subagent_required_caps(tool_name, arguments)
         executor_caps = executor_data.get("capabilities") if isinstance(executor_data, dict) else []
         if not isinstance(executor_caps, list):
             executor_caps = []
@@ -4673,7 +4717,7 @@ async def test_tool_stream(
                     executor_data = json.loads(redis_client_user.get(executor_key))
                 except Exception:
                     executor_data = {}
-                required_caps = LOCAL_TOOL_CAPABILITY_REQUIREMENTS.get(tool_name) or []
+                required_caps = _subagent_required_caps(tool_name, arguments)
                 executor_caps = executor_data.get("capabilities") if isinstance(executor_data, dict) else []
                 if not isinstance(executor_caps, list):
                     executor_caps = []
@@ -5833,7 +5877,7 @@ _SAFETY_REVIEW_TOOL_PROJECTION_SKIPPED = frozenset({
     "local_detect_run_summary", "local_file_to_attachment_url",
     "generate_article_test", "progress_test", "local_progress_test",
     "typer_test", "local_typer_test",
-    "local_cursor_agent_list_sessions",
+    "local_cursor_agent_list_sessions", "local_claude_agent_list_sessions", "subagent_find_sessions", "subagent_get_session",
     # 注：local_read_file / read_page_raw / read_page_subagent 故意保留——
     # 用户在消息里 "按 X 文档执行" 时，审核员需要能在 transcript 里看到 agent 真的读了 X，
     # 才能把后续动作识别为「用户清单」内项目（用户意图规则 #8）。
@@ -5890,6 +5934,13 @@ def _safety_review_tool_projection(name, raw_args):
         }
     if name == "local_cursor_agent":
         return {"op": "cursor_agent", "prompt": _short(args.get("prompt") or args.get("instruction"), 200)}
+    if name == "local_claude_agent":
+        return {"op": "claude_agent", "prompt": _short(args.get("prompt") or args.get("instruction"), 200)}
+    if name in ("subagent_start", "subagent_continue"):
+        return {
+            "op": f"subagent_{str(args.get('agent_type') or '').strip().lower() or 'unknown'}",
+            "prompt": _short(args.get("prompt") or args.get("instruction"), 200),
+        }
     if name == "local_read_file":
         return {"op": "read_file", "path": _short(args.get("path") or args.get("file_path"), 200)}
     if name in ("read_page_raw", "read_page_subagent"):
@@ -6807,6 +6858,121 @@ LOCAL_EXECUTOR_TOOLS = [
     {
         "type": "function",
         "function": {
+            "name": "local_claude_agent",
+            "description": "在本地执行端上运行 Claude Code CLI Agent，完成代码级/项目级任务。支持多轮：不传 resume_session_id 表示新开一轮对话；传上一轮返回的 session_id 表示接着该会话继续。适用场景：项目或代码深度分析、架构/工作原理梳理、多文件关联理解、生成结构化技术报告、修 bug、按说明改代码等。仅当执行端上报 executor.claude.agent 时可用。cwd 必须为相对 workspace_root 的路径（如 FlowSeries/Flops）；不确定项目路径时先用 local_list_files 确认。返回中含 session_id，下一轮继续时传入 resume_session_id。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "device_id": {"type": "string", "description": "可选。目标执行端ID（device_id）。不填则使用当前会话绑定的设备。"},
+                    "prompt": {"type": "string", "description": "发给 Claude Code Agent 的任务描述或追问内容。"},
+                    "cwd": {"type": "string", "description": "可选。工作目录，必须为相对 workspace_root 的相对路径（如 FlowSeries/Flops）。"},
+                    "resume_session_id": {"type": "string", "description": "可选。上一轮 local_claude_agent 返回的 session_id。传入则在该 Claude 会话中继续对话；不传则新开一轮会话。用户说「继续」「接着改」「在刚才那个对话里」时应传此参数。"},
+                    "stream_idle_timeout_seconds": {"type": "integer", "description": "可选。流式输出连续无新 chunk 超过该秒数则结束子进程，上限86400。短时建议180；长任务建议3600。若模型不填，系统默认3600。"},
+                    "timeout_seconds": {"type": "integer", "description": "可选。Claude Agent 总运行时长上限（秒），0 表示不按总时长截断；上限86400。需要硬上限时可设 3600 等。"},
+                    "model": {"type": "string", "description": "可选。Claude 使用的模型，如 sonnet、opus、haiku 或完整模型名（claude-sonnet-4-6 等）。不填则用执行端 Claude 默认模型。"}
+                },
+                "required": ["prompt"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "local_claude_agent_list_sessions",
+            "description": "列出本执行端上、指定项目目录下已进行过的 Claude Code 会话（含 session_id、首条 prompt 摘要、创建时间）。用于用户说「找一下之前讨论过 xxx 的那次」「上次改 Flops 的那个会话」时：先调本工具按 cwd 列出会话，根据 prompt_preview 或时间帮用户定位，再对选中的 session_id 调用 local_claude_agent(..., resume_session_id=该 id) 继续。仅当执行端上报 executor.claude.agent 时可用。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "device_id": {"type": "string", "description": "可选。目标执行端ID。不填则使用当前会话绑定的设备。"},
+                    "cwd": {"type": "string", "description": "可选。工作目录（相对 workspace_root），如 FlowSeries/Flops。不填则列出工作区根目录下的会话。"},
+                    "limit": {"type": "integer", "description": "可选。最多返回条数，默认 20，最大 100。"}
+                },
+                "required": []
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "subagent_start",
+            "description": "新开一个 subagent 会话去完成任务/答疑。subagent 是一类「子 agent」：由 agent_type 指定用哪种（目前 claude=Claude Code CLI、cursor=Cursor CLI，均在执行端本地运行，适合代码级/项目级任务）。返回中含 session_id，下一轮在同一会话继续要把它传给 subagent_continue。需先 open_tool_packages 打开 /tools/subagent；executor 类型还需对应执行端在线并具备能力（claude→executor.claude.agent、cursor→executor.cursor.agent）。cwd 必须为相对 workspace_root 的路径（如 FlowSeries/Flops）；不确定先用 local_list_files 确认。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "agent_type": {"type": "string", "enum": ["claude", "cursor"], "description": "子 agent 类型：claude=Claude Code CLI，cursor=Cursor CLI。用户点名哪个就用哪个；没点名默认 claude。"},
+                    "prompt": {"type": "string", "description": "发给子 agent 的任务描述。"},
+                    "device_id": {"type": "string", "description": "可选。executor 类型的目标执行端 ID；多机在线时必填或先 select_default_executor_for_current_session。"},
+                    "cwd": {"type": "string", "description": "可选。工作目录，相对 workspace_root（如 FlowSeries/Flops）。"},
+                    "model": {"type": "string", "description": "可选。子 agent 使用的模型（claude：sonnet/opus/haiku 或完整名；cursor：auto/claude-4/gpt-5 等）。不填用其默认。"},
+                    "stream_idle_timeout_seconds": {"type": "integer", "description": "可选。流式连续无新输出超过该秒数则结束，上限86400；不填默认3600。"},
+                    "timeout_seconds": {"type": "integer", "description": "可选。总运行时长上限（秒），0=不按总时长截断，上限86400。"}
+                },
+                "required": ["agent_type", "prompt"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "subagent_continue",
+            "description": "在已有 subagent 会话里继续对话/追加任务。把上一轮 subagent_start/subagent_continue 返回的 session_id 与同一 agent_type 传入即可。用户说「继续」「接着改」「在刚才那个会话里」时用本工具。需已打开 /tools/subagent;executor 类型同 subagent_start 的设备/能力要求。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "agent_type": {"type": "string", "enum": ["claude", "cursor"], "description": "与被续接会话相同的子 agent 类型。"},
+                    "session_id": {"type": "string", "description": "要续接的会话 ID（上一轮返回的 session_id）。"},
+                    "prompt": {"type": "string", "description": "本轮追问/追加任务内容。"},
+                    "device_id": {"type": "string", "description": "可选。executor 类型的目标执行端 ID;应与该会话所在执行端一致。"},
+                    "cwd": {"type": "string", "description": "可选。工作目录，相对 workspace_root。"},
+                    "model": {"type": "string", "description": "可选。模型，同 subagent_start。"},
+                    "stream_idle_timeout_seconds": {"type": "integer", "description": "可选。同 subagent_start。"},
+                    "timeout_seconds": {"type": "integer", "description": "可选。同 subagent_start。"}
+                },
+                "required": ["agent_type", "session_id", "prompt"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "subagent_find_sessions",
+            "description": "查找已有的 subagent 会话（用于用户说「找一下之前讨论过 xxx 的那次」「上次改 Flops 的那个会话」「还在跑的有哪些」时定位）。按 agent_type 去对应后端实时查（claude→读执行端 ~/.claude 原生会话），返回 session_id、标题、首条 prompt 摘要、更新时间、消息数、是否运行中；据此对选中的 session_id 调 subagent_get_session 看内容或 subagent_continue 续接。支持多字段组合筛选。需已打开 /tools/subagent。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "agent_type": {"type": "string", "enum": ["claude", "cursor"], "description": "要查的子 agent 类型。"},
+                    "device_id": {"type": "string", "description": "可选。executor 类型的目标执行端 ID;不填则用当前会话默认执行端。"},
+                    "cwd": {"type": "string", "description": "可选。工作目录（相对 workspace_root）;限定在该项目下查，不填则跨所有项目。"},
+                    "keyword": {"type": "string", "description": "可选。关键词;在会话内容里全文匹配（不分大小写）。"},
+                    "running": {"type": "boolean", "description": "可选。为 true 时只返回当前正在运行中的会话。"},
+                    "updated_after": {"type": "string", "description": "可选。只返回该时间之后更新的会话;ISO8601 或 YYYY-MM-DD。"},
+                    "updated_before": {"type": "string", "description": "可选。只返回该时间之前更新的会话;ISO8601 或 YYYY-MM-DD。"},
+                    "limit": {"type": "integer", "description": "可选。最多返回条数，默认 20，最大 100。"}
+                },
+                "required": ["agent_type"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "subagent_get_session",
+            "description": "查看某个 subagent 会话的内容（完整对话/工具调用记录）。按 agent_type 去对应后端读（claude→读执行端原生 transcript，返回结构化消息可在界面按工具卡渲染）。先用 subagent_find_sessions 定位 session_id 再调本工具。需已打开 /tools/subagent。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "agent_type": {"type": "string", "enum": ["claude", "cursor"], "description": "会话所属的子 agent 类型。"},
+                    "session_id": {"type": "string", "description": "要查看的会话 ID（来自 subagent_find_sessions / subagent_start 返回）。"},
+                    "device_id": {"type": "string", "description": "可选。executor 类型的目标执行端 ID。"},
+                    "cwd": {"type": "string", "description": "可选。该会话所在工作目录（相对 workspace_root）;给定可加速定位。"}
+                },
+                "required": ["agent_type", "session_id"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "install_skill_on_executor",
             "description": "在指定执行端安装技能（Skill），解压到 workspace 下 .flops/skills/（兼容 skills/）。**二选一**：(A) **ClawHub**：registry=clawhub + skill_slug；(B) **公开 GitHub**：github_url（https://github.com/owner/repo 或 …/tree/ref）。两种路径均为：服务端拉 zip → 上传 COS、Redis 缓存 URL → 执行端从 COS HTTPS 下载并解压；需 Redis 与 COS（与 file_to_url 同凭证）。GitHub 源 zip 在执行端仍剥单层根目录并校验 SKILL.md。与 GitHub 互斥时不要传 registry/skill_slug；目录名默认取仓库名，可显式 skill_slug 自定义。**不允许**与 native 内置技能同名（slug 或落盘目录基名命中均会被拒，error_code=native_slug_conflict）。须先 open_tool_packages(/tools/skills)；多机在线时传 device_id 或先 select_default_executor_for_current_session。",
             "parameters": {
@@ -7101,6 +7267,8 @@ LOCAL_TOOL_CAPABILITY_REQUIREMENTS = {
     "get_skill_detail_from_registry": [],
     "local_cursor_agent": ["executor.cursor.agent"],
     "local_cursor_agent_list_sessions": ["executor.cursor.agent"],
+    "local_claude_agent": ["executor.claude.agent"],
+    "local_claude_agent_list_sessions": ["executor.claude.agent"],
     "local_task_list": ["executor.task.list"],
     "local_task_stop": ["executor.task.stop"],
     "local_task_wait": ["executor.task.wait"],
@@ -7131,16 +7299,100 @@ LOCAL_EXECUTOR_TOOLS_BY_DOMAIN = {
         "local_typer_test",
         "local_progress_test",
     ],
-    "/tools/on_executor/coding": ["local_cursor_agent", "local_cursor_agent_list_sessions"],
+    # 统一 subagent 工具包（与 executor 解耦：有些 agent 类型才需要 executor）
+    "/tools/subagent": [
+        "subagent_start",
+        "subagent_continue",
+        "subagent_find_sessions",
+        "subagent_get_session",
+        "subagent_stop",
+    ],
     "/tools/flowdrive": ["local_flowdrive_download"],
 }
 
+# ── 统一 subagent：agent-type 注册表 ───────────────────────────────────────
+# 每项声明该类型如何被 subagent_* 工具落地。claude/cursor 走 executor 路由（复用已发
+# core 的 run_*_agent / *_list_sessions）；未来 grok / flops 对话类不需 executor，find/get
+# 走数据库（DB），届时新增条目即可。统一工具只认本注册表。
+SUBAGENT_TYPES: Dict[str, Dict[str, Any]] = {
+    "claude": {
+        "label": "Claude Code",
+        "requires_executor": True,
+        "capability": "executor.claude.agent",
+        "executor_run_tool": "local_claude_agent",
+        "executor_list_tool": "local_claude_agent_list_sessions",
+        "executor_get_tool": "local_claude_agent_get_session",
+    },
+    "cursor": {
+        "label": "Cursor",
+        "requires_executor": True,
+        "capability": "executor.cursor.agent",
+        "executor_run_tool": "local_cursor_agent",
+        "executor_list_tool": "local_cursor_agent_list_sessions",
+        "executor_get_tool": "local_cursor_agent_get_session",
+    },
+}
+SUBAGENT_TOOL_NAMES = frozenset(
+    {"subagent_start", "subagent_continue", "subagent_find_sessions", "subagent_get_session", "subagent_stop"}
+)
+
+
+def _subagent_agent_type(arguments: Any) -> str:
+    if isinstance(arguments, dict):
+        return str(arguments.get("agent_type") or "").strip().lower()
+    return ""
+
+
+def _subagent_required_caps(function_name: str, arguments: Any) -> List[str]:
+    """subagent_* 的能力门是动态的：按 arguments.agent_type 解析；其它工具仍走静态表。"""
+    if function_name in SUBAGENT_TOOL_NAMES:
+        spec = SUBAGENT_TYPES.get(_subagent_agent_type(arguments))
+        if spec and spec.get("capability"):
+            return [spec["capability"]]
+        return []
+    return LOCAL_TOOL_CAPABILITY_REQUIREMENTS.get(function_name) or []
+
+
+def _subagent_translate_to_executor(function_name: str, args: Dict[str, Any]) -> Tuple[Optional[str], Dict[str, Any]]:
+    """把 subagent_*(executor 类型) 翻译成执行端真实工具名 + 参数。
+
+    返回 (executor_tool_name, executor_args)；无法翻译（未知类型 / Phase 1b 未实现）返回 (None, {})。
+    start/continue → run_*_agent；find → *_list_sessions；get/stop 暂未在执行端落地（Phase 1b）。
+    """
+    a = args if isinstance(args, dict) else {}
+    spec = SUBAGENT_TYPES.get(_subagent_agent_type(a)) or {}
+    passthrough = ("prompt", "cwd", "model", "timeout_seconds", "stream_idle_timeout_seconds", "device_id")
+    if function_name == "subagent_start":
+        ea = {k: a[k] for k in passthrough if a.get(k) is not None}
+        return spec.get("executor_run_tool"), ea
+    if function_name == "subagent_continue":
+        ea = {k: a[k] for k in passthrough if a.get(k) is not None}
+        sid = str(a.get("session_id") or "").strip()
+        if sid:
+            ea["resume_session_id"] = sid
+        return spec.get("executor_run_tool"), ea
+    if function_name == "subagent_find_sessions":
+        ea = {
+            k: a[k]
+            for k in ("cwd", "limit", "device_id", "keyword", "updated_after", "updated_before", "running")
+            if a.get(k) is not None
+        }
+        return spec.get("executor_list_tool"), ea
+    if function_name == "subagent_get_session":
+        ea = {k: a[k] for k in ("session_id", "cwd", "device_id", "limit") if a.get(k) is not None}
+        return spec.get("executor_get_tool"), ea
+    return None, {}
+
 
 def _is_local_executor_routed_tool(function_name: str) -> bool:
-    return bool(function_name and function_name.startswith("local_")) or function_name in (
-        "install_skill_on_executor",
-        "invoke_skill_on_executor",
-        "transfer_skill_to_global",
+    return (
+        bool(function_name and function_name.startswith("local_"))
+        or function_name in SUBAGENT_TOOL_NAMES
+        or function_name in (
+            "install_skill_on_executor",
+            "invoke_skill_on_executor",
+            "transfer_skill_to_global",
+        )
     )
 
 
@@ -7318,10 +7570,12 @@ def _executor_display_name(user_id: str, device_id: str) -> str:
 def _augment_local_result_with_executor(
     result: Any, function_name: str, user_id: str, active_device_id: str
 ) -> None:
-    """仅 local_* 工具：把 device_id / device_name 注入返回 dict（前端卡片图标用，不覆盖已有字段）。"""
+    """local_* 与 executor 型 subagent_* 工具：把 device_id / device_name 注入返回 dict（前端卡片图标用，不覆盖已有字段）。"""
     if not isinstance(result, dict):
         return
-    if not isinstance(function_name, str) or not function_name.startswith("local_"):
+    if not isinstance(function_name, str) or not (
+        function_name.startswith("local_") or function_name in SUBAGENT_TOOL_NAMES
+    ):
         return
     if not active_device_id:
         return
@@ -10264,6 +10518,7 @@ _LLM_RUNTIME_GLOSSARY: Dict[str, str] = {
     "device_name": "执行端的人类可读备注，用户可在 Web 设置 → 可用设备页面随时改，不稳定；仅在面向用户的措辞里用更友好，跨轮引用与工具参数请始终用 device_id。",
     "session_default_device_id": "当前对话的默认执行端 device_id（仅当已调用 select_default_executor_for_current_session 设置且该端仍在线时有值）。未设置时简报为未选择；多机在线且未设置时须在工具参数中传 device_id。",
     "executor.cursor.agent": "执行端已安装 Cursor CLI（cursor 在 PATH），可通过 local_cursor_agent 工具在该端运行 Cursor Agent 完成代码级任务。本系统「支持 Cursor」即指有在线执行端具备此能力。",
+    "executor.claude.agent": "执行端已安装 Claude Code CLI（claude 在 PATH），可通过 local_claude_agent 工具在该端运行 Claude Code Agent 完成代码级任务。本系统「支持 Claude Code」即指有在线执行端具备此能力。",
 }
 
 _LLM_EXECUTOR_SELECTION_POLICY: Dict[str, Any] = {
@@ -11348,7 +11603,7 @@ def _apply_llm_default_timeouts_for_local_tools(tool_name: str, args: Dict[str, 
     if tool_name == "local_exec_command":
         if out.get("timeout_seconds") is None:
             out["timeout_seconds"] = TOOL_TIMEOUT_LLM_DEFAULT_SECONDS
-    elif tool_name == "local_cursor_agent":
+    elif tool_name in ("local_cursor_agent", "local_claude_agent", "subagent_start", "subagent_continue"):
         if out.get("stream_idle_timeout_seconds") is None:
             out["stream_idle_timeout_seconds"] = TOOL_TIMEOUT_LLM_DEFAULT_SECONDS
     elif tool_name == "local_task_wait":
@@ -12264,7 +12519,7 @@ async def _flops_prepare_local_install_skill(*, user_id: str, arguments: Dict[st
 def _tool_wait_timeout_seconds(tool_name: str, arguments: Dict[str, Any]) -> float:
     """服务端等待执行端 WebSocket 回包时长；以工具 arguments 为准，缺省字段按一天计。"""
     cap = float(TOOL_TIMEOUT_CAP_SECONDS)
-    if tool_name == "local_cursor_agent":
+    if tool_name in ("local_cursor_agent", "local_claude_agent", "subagent_start", "subagent_continue"):
         raw_t = arguments.get("timeout_seconds")
         if raw_t is None or (isinstance(raw_t, str) and not str(raw_t).strip()):
             total = 0
@@ -15641,7 +15896,7 @@ async def chat_stream(
                             except Exception:
                                 out.append(_strip_to_llm_wire_message(m))
                             continue
-                        if tool_name in ("local_exec_command", "local_cursor_agent"):
+                        if tool_name in ("local_exec_command", "local_cursor_agent", "local_claude_agent", "subagent_start", "subagent_continue"):
                             try:
                                 parsed = json.loads(raw_content)
                                 if isinstance(parsed, dict):
@@ -17029,6 +17284,9 @@ async def chat_stream(
                             if isinstance(result, dict) and tool_name in (
                                 "local_exec_command",
                                 "local_cursor_agent",
+                                "local_claude_agent",
+                                "subagent_start",
+                                "subagent_continue",
                             ):
                                 # 折叠在「完整原始 stdout」上进行（流里未被执行端 [-12000:] 截断），
                                 # 折叠后仍超量再按折叠版末尾截断——agent/存储/计数统一看这个最终态。
@@ -17036,7 +17294,18 @@ async def chat_stream(
                                 result = _finalize_exec_terminal_result(
                                     result, raw_stream_stdout=_raw_stream_stdout
                                 )
-                            
+                                # subagent：把流式经 set 累积进 _acc_partial 的 agent_blocks 兜底落入最终结果，
+                                # 与 exec 回灌 stdout 同理——确保结构化子 agent 工作进存储、刷新后可重放。
+                                if (
+                                    tool_name in ("subagent_start", "subagent_continue")
+                                    and isinstance(result, dict)
+                                    and not result.get("agent_blocks")
+                                    and isinstance(_acc_partial, dict)
+                                ):
+                                    _ab = _acc_partial.get("agent_blocks")
+                                    if isinstance(_ab, list) and _ab:
+                                        result["agent_blocks"] = _ab
+
                             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 工具执行完成，耗时: {tool_duration:.3f}秒")
                             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 工具执行结果: {json.dumps(result)[:200]}{'...' if len(json.dumps(result)) > 200 else ''}")
                             

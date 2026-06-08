@@ -49,9 +49,9 @@ DOMAIN_INFO = {
         "name": "执行端基础工具包",
         "description": "在已连接执行端上读/写/改文件、列目录、跑命令、安全删除、查运行方式等；跑命令含**长时/后台模式**（dev server、watcher、可视化等不会自然结束的进程，用执行命令工具的 background 参数开，进程结束会回一条【后台任务完成】消息——**没有独立的 background 工具**）；并支持**把本机上的文件变成与聊天里文件附件同类的可分享链接**，以及**把可下载的托管直链存到本机指定目录**（如桌面）。需有在线执行端且打开本包后可用。",
     },
-    "/tools/on_executor/coding": {
-        "name": "执行端编程工具包",
-        "description": "在已连接执行端上运行 Cursor Agent 完成代码/项目级任务；支持多轮会话（新开/继续/按描述查找旧会话）。需执行端具备 executor.cursor.agent 且打开本包后可用。",
+    "/tools/subagent": {
+        "name": "Subagent 工具包",
+        "description": "统一的「子 agent」能力：用 subagent_start 新开会话、subagent_continue 续接、subagent_find_sessions 查找会话、subagent_get_session 看内容，去让一个子 agent 完成任务/答疑。agent_type 选具体类型——目前 claude=Claude Code CLI、cursor=Cursor CLI（在执行端本地跑，适合代码级/项目级任务，需对应执行端在线并具备 executor.claude.agent / executor.cursor.agent）。与 executor 解耦：未来会加入不需执行端的云端类型。打开本包后可用。",
     },
     "/tools/flowdrive": {
         "name": "FlowDrive 网盘工具包",
@@ -205,14 +205,14 @@ PACKAGE_SYSTEM_PROMPTS = {
   - Linux/macOS 下两种 conda 形式都会在 command 前注入与 `conda activate` 一致的 `LD_LIBRARY_PATH`（含 `$CONDA_PREFIX/lib` 及 torch 的 lib），`.so` / CUDA 扩展依赖 `libc10` 等不必先 `import torch`；前提是执行端能找到 conda（找不到则静默退回默认环境）。
   - **例外**：创建环境的命令本身（`conda create` / `conda env create -f`）不传这些参数。
 - **后台模式（long-running 进程必读）**：dev server、可视化进程、watcher、tail -f 这类**不会自然结束**的命令，必须用 `local_exec_command(command=..., background=true, description="一句话标识")`，**不要**直接同步跑——会卡住对话直到 timeout。后台调用立即返回 `{task_id, pid, log_path}`，进程脱离对话独立跑；进程结束时你会收到一条【后台任务完成】isMeta 消息，**已自动附 log 尾部 ~2KB 片段**，多数情况下不必再 Read。中途想看完整输出用 `local_read_file` 读 `log_path`（支持 offset/limit 做 tail）；想停掉用 `local_task_stop(task_id=...)`（杀整个进程组，**别**自己写 `kill <pid>`，杀不掉孙进程）；想看本机当前都有什么后台任务用 `local_task_list`——返回里的 description 是你 spawn 时传的标识，看着选 task_id 即可。**显式等结果**（"要等这个跑完再决策"）用 `local_task_wait(task_id, timeout_seconds≤180)`：完成就返回 final_status / exit_code / log_tail，未完成就给 still_running 让你决定继续等还是放弃；它**会卡住一个 LLM 回合**，不要并行开多个 wait（每个占执行端一个工作线程槽）。**反例**：`npm test`、`python script.py`、`git pull`、`ls` 这种短时一次性命令**禁开**后台——你拿不到 stdout 又得多读一次 log，纯属浪费。""",
-    "/tools/on_executor/coding": """## 执行端编程工具包（已打开）— Cursor 会话语义
-- **会话即线程**：local_cursor_agent 每次调用要么新开一轮 Cursor 会话，要么接着已有会话继续。返回结果中的 session_id 即该轮会话标识；下一轮若要在同一会话中追问，必须把该 session_id 作为 resume_session_id 传入。
-- **何时新开会话**：用户明确新话题（如「分析一下 Flops 项目」「新开一个，帮我看看 auth 模块」）、或没有可继续的上一轮 session_id 时，不传 resume_session_id。
-- **何时继续会话**：用户说「继续」「接着改」「在刚才那个对话里加一个 xxx」「接着上次的改」时，必须传 resume_session_id，且值为上一轮 local_cursor_agent 返回的 session_id（从本对话历史中取）。
-- **如何按描述找旧会话**：用户说「找一下之前讨论过 xxx 的那次」「上次改 Flops 的那个会话」时，先调用 local_cursor_agent_list_sessions(cwd=项目相对路径, limit=20)，根据返回的 sessions 里的 prompt_preview、created_at 帮用户定位是哪一条，再对选中的 session_id 调用 local_cursor_agent(prompt=用户的追问, cwd=同一路径, resume_session_id=该 session_id) 继续。
-- local_cursor_agent 的 cwd 必须为相对 workspace_root 的路径（如 FlowSeries/Flops）；用户只说项目名时先用 local_list_files 在 workspace_root 下找实际子路径再传 cwd。
-- 代码理解、架构分析、技术报告等优先交给 local_cursor_agent 在 prompt 中写明要求；只读分析类任务在 prompt 中要求 Cursor 只读不写。
-- 执行完成后用户界面已展示 Cursor 输出，本 Agent 简短收尾即可，不要复述长篇。""",
+    "/tools/subagent": """## Subagent 工具包（已打开）— 统一子 agent 语义
+- **一套工具、多种 agent_type**：用 subagent_start 新开、subagent_continue 续接、subagent_find_sessions 查找。每次都用 agent_type 选类型——目前 `claude`（Claude Code CLI）/ `cursor`（Cursor CLI），二者在执行端本地跑、适合代码级/项目级任务，用法对称。用户点名（「用 Claude Code / claude」「用 Cursor」）就用对应类型；没点名默认 claude，仅当执行端只上报 executor.cursor.agent 而无 executor.claude.agent 时用 cursor。
+- **会话即线程**：subagent_start 返回 session_id 即该会话标识；下一轮在同一会话追问，用 subagent_continue(agent_type=同一个, session_id=该 id, prompt=...)。**不同 agent_type 的 session_id 不互通**——续接务必带回它自己那个类型与 session_id。
+- **何时新开**：新话题或没有可续接的 session_id 时用 subagent_start。**何时继续**：用户说「继续」「接着改」「在刚才那个会话里加 xxx」时用 subagent_continue（session_id/agent_type 从本对话历史里上一轮返回取）。
+- **如何按描述找旧会话**：用户说「找一下之前讨论过 xxx 的那次」「上次改 Flops 的那个会话」时，先 subagent_find_sessions(agent_type=..., cwd=项目相对路径)，按返回的 prompt 摘要/时间定位，再对选中的 session_id 调 subagent_continue 续接。
+- cwd 必须为相对 workspace_root 的路径（如 FlowSeries/Flops）；用户只说项目名时先用 local_list_files 找实际子路径。多机在线时 executor 类型要传 device_id 或先 select_default_executor_for_current_session。
+- 代码理解、架构分析、技术报告等在 prompt 里写清要求；只读分析类要求子 agent 只读不写。
+- 执行完成后界面已展示子 agent 输出，本 agent 简短收尾即可，不要复述长篇。""",
     "/tools/flowdrive": """## FlowDrive 网盘工具包（已打开）
 
 **何时用**：用户要把 FlowDrive 网盘上的某个文件**固定**到这台执行端本机（如桌面、项目目录），无论这文件是用户自己的、还是别人公开分享给他的、还是聊天里给到的腾讯云 COS 直链——都用 **`local_flowdrive_download`**。要先 open 本包，且执行端在线并具备 `executor.files.write`。
