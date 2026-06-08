@@ -1,8 +1,9 @@
 [
   {
     "version": "0.1.8",
-    "date": "2026-06-04",
+    "date": "2026-06-06",
     "changes": [
+      "新增 Claude Code Agent 工具卡片：local_claude_agent 与 Cursor Agent 卡片同款（提问/回答/会话徽章/流式）",
       "修复发过穿插消息的对话里上下文压缩分界线错位到末尾",
       "修复 FlowDoc 编辑器内含公式（或其他 inline 节点）的行中间按回车导致公式 / 附件被整段吞掉的老 bug",
       "修复 FlowDoc 公式 round-trip：$\\int...\\,dx$ 这种 KaTeX 命令里的 \\, 不再被吞掉，散文里 \\$x\\$ 转义不再被识别为公式",
