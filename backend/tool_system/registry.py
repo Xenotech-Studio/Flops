@@ -189,7 +189,8 @@ PACKAGE_SYSTEM_PROMPTS = {
 
 **何时用（优先对照）**
 - 用户说要把**本机/这台 Mac/办公电脑/执行端**上的**某个文件**「发到对话里」「当附件给你」「变链接给对方」「和点加号发文件一样」「喂给需要 URL 的导入」等 → 先能定位文件路径，再调 **local_file_to_attachment_url** 得到可公网访问的地址（与聊天附件同源）；**不要**在尚未用本包工具前，答复称「我没法从执行端把文件发成附件/分享链接」。
-- 用户要把**已给出的云存储直链或聊天里附件的 URL** 存到**本机**某文件夹（如桌面、项目目录）→ 调 **local_url_to_workspace_file**；仅允许常见腾讯云公网直链，其它来源不在本工具范围内。
+- 用户要把**聊天里的附件**存到**本机**某文件夹（如桌面、项目目录）→ 调 **local_url_to_workspace_file**。**本工具只为"下载对话附件"而设，不是通用下载器。**
+- **要下载公网/任意网址的文件**（arXiv PDF、GitHub release、任意 https 资源等，非对话附件）→ **不要**喂给 local_url_to_workspace_file（会被拒），改用 **local_exec_command** 自己用命令行实现：Linux/macOS 走 `curl -L -o <file> <url>` 或 `wget -O <file> <url>`；Windows(PowerShell) 走 `Invoke-WebRequest -Uri <url> -OutFile <file>`。下完再按需读取/解析。
 - 多机时先 **select_default_executor_for_current_session** 或带 **device_id**，确保操作落在用户指的那台设备上。
 
 - 若本轮刚 **invoke** 了技能、且主文/可见性里出现 **references/、scripts/** 等，**别急着用自然语收尾**；**优先**用 **local_list_files** 扫技能根（见可见性/简报里的相对路径），再 **local_read_file** 1～多份；不必读全库。
@@ -208,7 +209,9 @@ PACKAGE_SYSTEM_PROMPTS = {
     "/tools/subagent": """## Subagent 工具包（已打开）— 统一子 agent 语义
 - **一套工具、多种 agent_type**：用 subagent_start 新开、subagent_continue 续接、subagent_find_sessions 查找。每次都用 agent_type 选类型——目前 `claude`（Claude Code CLI）/ `cursor`（Cursor CLI），二者在执行端本地跑、适合代码级/项目级任务，用法对称。用户点名（「用 Claude Code / claude」「用 Cursor」）就用对应类型；没点名默认 claude，仅当执行端只上报 executor.cursor.agent 而无 executor.claude.agent 时用 cursor。
 - **会话即线程**：subagent_start 返回 session_id 即该会话标识；下一轮在同一会话追问，用 subagent_continue(agent_type=同一个, session_id=该 id, prompt=...)。**不同 agent_type 的 session_id 不互通**——续接务必带回它自己那个类型与 session_id。
-- **何时新开**：新话题或没有可续接的 session_id 时用 subagent_start。**何时继续**：用户说「继续」「接着改」「在刚才那个会话里加 xxx」时用 subagent_continue（session_id/agent_type 从本对话历史里上一轮返回取）。
+- **何时新开**：确属新话题、或确实没有可复用的会话时才 subagent_start。**优先续接复用上下文**：只要是延续之前那件事（追问、调参、看进度、改上次的东西），就用 subagent_continue 接着原会话跑——子 agent 里已有的代码阅读/分析/上下文不必重来。
+- **session_id 必须逐字准确**：从「上一轮工具返回的 session_id」或「subagent_find_sessions 的结果」里**复制**，**别凭记忆敲**（差一个字符就 No conversation found）。
+- **continue 报 session_not_found 时**：返回里若带 `suggested_session_ids`（近似匹配，通常就是你记错一两字符的那个）→ **用最接近的那个重试 subagent_continue**；没有则先 subagent_find_sessions 拿准确 id 再 continue。**不要一失败就改用 subagent_start 新开**——那会丢掉原会话已有的全部上下文。
 - **如何按描述找旧会话**：用户说「找一下之前讨论过 xxx 的那次」「上次改 Flops 的那个会话」时，先 subagent_find_sessions(agent_type=..., cwd=项目相对路径)，按返回的 prompt 摘要/时间定位，再对选中的 session_id 调 subagent_continue 续接。
 - **查看会话内容（subagent_get_session）—— 务必"先大纲、再钻取"，别一上来全量**：会话可能上百步、上 MB。① 先 `mode=outline` 看每步一行的大纲 + 总步数 total_blocks，判断要找的内容大概在哪；② 再针对性取：知道大致位置用 `mode=range`(offset/limit 或 tail=N)取那一段完整步骤；只知关键词用 `mode=grep`(keyword, context=2~5)定位命中段。返回里 total_blocks/matched/returned 告诉你总量与覆盖，别只看一截就当看全了——必要时翻页(调大 offset)或换关键词再取。`mode=full` 仅在会话不大且确需全量时用。
 - **grep 是字面子串、不分词**：keyword 用**单个有区分度的词/标识**（如 `e-store-08`、`config.py`、`nginx`、某函数名），**不要用带空格的多词短语**（如「部署 新店」会命中 0）；要多词请分多次 grep。
