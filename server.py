@@ -6902,7 +6902,7 @@ LOCAL_EXECUTOR_TOOLS = [
                     "agent_type": {"type": "string", "enum": ["claude", "cursor"], "description": "子 agent 类型：claude=Claude Code CLI，cursor=Cursor CLI。用户点名哪个就用哪个；没点名默认 claude。"},
                     "prompt": {"type": "string", "description": "发给子 agent 的任务描述。"},
                     "device_id": {"type": "string", "description": "可选。executor 类型的目标执行端 ID；多机在线时必填或先 select_default_executor_for_current_session。"},
-                    "cwd": {"type": "string", "description": "可选。工作目录，相对 workspace_root（如 FlowSeries/Flops）。"},
+                    "cwd": {"type": "string", "description": "可选。工作目录，**建议绝对路径**（如 /home/ubuntu/e-store-servers），避免相对路径被拼到 workspace_root 后出错；也可相对 workspace_root。"},
                     "model": {"type": "string", "description": "可选。子 agent 使用的模型（claude：sonnet/opus/haiku 或完整名；cursor：auto/claude-4/gpt-5 等）。不填用其默认。"},
                     "stream_idle_timeout_seconds": {"type": "integer", "description": "可选。流式连续无新输出超过该秒数则结束，上限86400；不填默认3600。"},
                     "timeout_seconds": {"type": "integer", "description": "可选。总运行时长上限（秒），0=不按总时长截断，上限86400。"}
@@ -6923,7 +6923,7 @@ LOCAL_EXECUTOR_TOOLS = [
                     "session_id": {"type": "string", "description": "要续接的会话 ID（上一轮返回的 session_id）。"},
                     "prompt": {"type": "string", "description": "本轮追问/追加任务内容。"},
                     "device_id": {"type": "string", "description": "可选。executor 类型的目标执行端 ID;应与该会话所在执行端一致。"},
-                    "cwd": {"type": "string", "description": "可选。工作目录，相对 workspace_root。"},
+                    "cwd": {"type": "string", "description": "可选。工作目录，建议绝对路径；续接通常可不传，执行端会按 session 自动定位原始 cwd。"},
                     "model": {"type": "string", "description": "可选。模型，同 subagent_start。"},
                     "stream_idle_timeout_seconds": {"type": "integer", "description": "可选。同 subagent_start。"},
                     "timeout_seconds": {"type": "integer", "description": "可选。同 subagent_start。"}
@@ -6942,7 +6942,7 @@ LOCAL_EXECUTOR_TOOLS = [
                 "properties": {
                     "agent_type": {"type": "string", "enum": ["claude", "cursor"], "description": "要查的子 agent 类型。"},
                     "device_id": {"type": "string", "description": "可选。executor 类型的目标执行端 ID;不填则用当前会话默认执行端。"},
-                    "cwd": {"type": "string", "description": "可选。工作目录（相对 workspace_root）;限定在该项目下查，不填则跨所有项目。"},
+                    "cwd": {"type": "string", "description": "可选。限定在该项目下查，建议绝对路径；不填则跨所有项目。"},
                     "keyword": {"type": "string", "description": "可选。关键词;在会话内容里全文匹配（不分大小写）。"},
                     "running": {"type": "boolean", "description": "可选。为 true 时只返回当前正在运行中的会话。"},
                     "updated_after": {"type": "string", "description": "可选。只返回该时间之后更新的会话;ISO8601 或 YYYY-MM-DD。"},
@@ -6964,7 +6964,7 @@ LOCAL_EXECUTOR_TOOLS = [
                     "agent_type": {"type": "string", "enum": ["claude", "cursor"], "description": "会话所属的子 agent 类型。"},
                     "session_id": {"type": "string", "description": "要查看的会话 ID（来自 subagent_find_sessions / subagent_start 返回）。"},
                     "device_id": {"type": "string", "description": "可选。executor 类型的目标执行端 ID。"},
-                    "cwd": {"type": "string", "description": "可选。该会话所在工作目录（相对 workspace_root）;给定可加速定位。"},
+                    "cwd": {"type": "string", "description": "可选。该会话所在工作目录，建议绝对路径；给定可加速定位。"},
                     "mode": {"type": "string", "enum": ["outline", "range", "grep", "full"], "description": "取数方式：outline=每步一行大纲+总数(默认，最省)；range=按区间取完整步(配 offset/limit 或 tail)；grep=按 keyword 在会话内检索(配 context)；full=全量(有上限)。"},
                     "offset": {"type": "integer", "description": "range 模式起始步序号(从 0 起)。"},
                     "limit": {"type": "integer", "description": "range 模式返回步数(默认 30)。"},
