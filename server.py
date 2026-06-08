@@ -569,6 +569,71 @@ def _write_llm_request_log(
         # debug 日志失败不影响主流程
         return
 
+def _format_ask_answers_for_subagent(answers: Any) -> str:
+    """把 ask_user_question 的用户选择(answers=[{header,question,answer}])拼成喂回子 agent 的 prompt。
+
+    单题：直接就是选项结果本身（如 "川菜"），不加任何前缀——子 agent 刚问完，自然能对应。
+    多题（一个 AskUserQuestion 里问了多个）：逐题列出 "题目：答案"，让子 agent 一一对上。
+    """
+    items: List[Dict[str, Any]] = []
+    if isinstance(answers, list):
+        for a in answers:
+            if isinstance(a, dict) and str(a.get("answer") or "").strip():
+                items.append(a)
+    if not items:
+        return "用户已做出选择。"
+    if len(items) == 1:
+        return str(items[0].get("answer") or "").strip()
+    lines: List[str] = []
+    for a in items:
+        v = str(a.get("answer") or "").strip()
+        label = str(a.get("header") or a.get("question") or "").strip()
+        lines.append(f"{label}：{v}" if label else v)
+    return "\n".join(lines)
+
+
+def ask_user_question_handler(arguments):
+    """主 agent 向用户提结构化问题（单选/多选）。本 handler 只规整并返回 presented；
+    真正的等待在工具循环里：发 presented 后**阻塞等用户点选**（SSE 心跳保活、不结束本轮），
+    用户的选择经 /ask/answer 写回 → 该工具的 result 被替换为 answered → 作为 tool_result
+    回灌给 LLM，在**同一轮**继续。即对 LLM 而言这就是一个返回用户答案的普通工具。"""
+    qs = []
+    raw = arguments.get("questions") if isinstance(arguments, dict) else None
+    if isinstance(raw, list):
+        for q in raw[:4]:
+            if not isinstance(q, dict):
+                continue
+            qtext = str(q.get("question") or "").strip()
+            if not qtext:
+                continue
+            opts = []
+            for o in (q.get("options") or [])[:6]:
+                if isinstance(o, dict) and str(o.get("label") or "").strip():
+                    opts.append({
+                        "label": str(o["label"]).strip(),
+                        "description": str(o.get("description") or "").strip(),
+                    })
+                elif isinstance(o, str) and o.strip():
+                    opts.append({"label": o.strip(), "description": ""})
+            qs.append({
+                "question": qtext,
+                "header": str(q.get("header") or "").strip()[:16],
+                "multiSelect": bool(q.get("multiSelect")),
+                "options": opts,
+            })
+    if not qs:
+        return {
+            "success": False,
+            "error": "ask_user_question 需要 questions:[{question, options:[{label, description}], multiSelect}]（1~4 个问题，每题 2~4 个选项）",
+        }
+    return {
+        "success": True,
+        "status": "presented",
+        "questions": qs,
+        "message": "已向用户展示选项；本轮会暂停等待其选择，选择结果将作为本工具的返回值（answers）回来。",
+    }
+
+
 # 初始化工具注册表
 def init_tool_registry():
     """初始化工具注册表，注册所有工具"""
@@ -676,6 +741,50 @@ def init_tool_registry():
             },
         },
         memory_recall_handler,
+    )
+
+    register_tool(
+        "/tools",
+        "ask_user_question",
+        {
+            "type": "function",
+            "function": {
+                "name": "ask_user_question",
+                "description": "向用户提一个或多个**带明确选项**的问题，让用户单选/多选做决定（前端会渲染成可点击的选项按钮）。当你确实需要用户在若干清楚的备选项里拍板、且自己不宜替他决定时使用（如方案 A/B/C、是否继续某破坏性操作的几种处理、在多个候选会话/文件里选一个）。**这是一个会阻塞、返回用户答案的普通工具**：调用后本轮会暂停等用户点选（不结束本轮），用户选完后其选择作为本工具的返回值 answers 回到你这里，你随即在**同一轮**据此继续——无需也不要新开轮次或重复提问。能合理自行假设推进的就别问；问就一次性把该问的都问清。属根级工具，无需先打开工具包。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "questions": {
+                            "type": "array",
+                            "description": "1~4 个问题。每个问题含 question(问题文本)、header(≤12 字短标签)、multiSelect(是否多选)、options(2~4 个备选，每个 {label, description})。",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "question": {"type": "string", "description": "问题文本。"},
+                                    "header": {"type": "string", "description": "很短的标签（≤12 字），如「部署方案」。"},
+                                    "multiSelect": {"type": "boolean", "description": "是否允许多选。默认单选。"},
+                                    "options": {
+                                        "type": "array",
+                                        "description": "2~4 个备选项。",
+                                        "items": {
+                                            "type": "object",
+                                            "properties": {
+                                                "label": {"type": "string", "description": "选项简短文字（用户会看到并点选）。"},
+                                                "description": {"type": "string", "description": "该选项的简要说明/含义/取舍。"},
+                                            },
+                                            "required": ["label"],
+                                        },
+                                    },
+                                },
+                                "required": ["question", "options"],
+                            },
+                        }
+                    },
+                    "required": ["questions"],
+                },
+            },
+        },
+        ask_user_question_handler,
     )
 
     # 注册通用工具（/tools/general 路径）
@@ -2202,6 +2311,33 @@ async def execute_tool(
         online_ids = _online_executor_device_ids(online_executors)
         required_caps = _subagent_required_caps(function_name, arguments)
 
+        # subagent_continue / subagent_get_session：未显式给 device_id 时，按 session_id 反查其所属执行端。
+        # claude/cursor 的 session 只存在于建它的那台机——自动路由过去，避免多执行端在线时白白报 requires_device_id，
+        # 也避免被路由到没有该 session 的别的机器上失败。
+        if (
+            not requested_executor_id
+            and function_name in ("subagent_continue", "subagent_get_session")
+            and isinstance(arguments, dict)
+        ):
+            _sid = str(arguments.get("session_id") or "").strip()
+            if _sid:
+                _owner = _subagent_session_device(user_id, _sid)
+                if _owner and _owner in online_ids:
+                    requested_executor_id = _owner
+                    arguments["device_id"] = _owner  # 写回，保证后续 translate/执行端拿到一致 device_id
+                    logger.info(
+                        f"[subagent] {function_name} 按 session {_sid[:8]} 反查到执行端 {_owner}，自动路由（无需指定 device_id）"
+                    )
+                elif _owner and _owner not in online_ids:
+                    return {
+                        "success": False,
+                        "error": f"会话 {_sid} 所属执行端 {_owner} 当前离线，无法续接/查看；请等它上线，或换用其它会话。",
+                        "error_code": "subagent_session_executor_offline",
+                        "session_id": _sid,
+                        "owner_device_id": _owner,
+                        "tool_name": function_name,
+                    }
+
         if len(online_executors) > 1 and not _has_local_tool_default_target(
             conv_data=conv_data,
             online_executors=online_executors,
@@ -2821,6 +2957,8 @@ async def execute_tool(
                     main_model_id=main_model_id,
                     redis_client=redis_client_user,
                 )
+            elif function_name == "ask_user_question":
+                result = ask_user_question_handler(arguments)
             elif function_name == "get_tasks":
                 # FlowTask 工具需要 user_id 和 access_token
                 access_token = get_user_access_token(user_id)
@@ -4866,8 +5004,12 @@ visitor_userinfo_keys = ["id", "nickname", "avatarUrl"]
 self_userinfo_keys_mask = ["password"]
 LOCAL_EXECUTOR_TTL_SECONDS = 90
 LOCAL_EXECUTOR_ONLINE_WINDOW_SECONDS = 10
+SUBAGENT_SESSION_DEVICE_TTL_SECONDS = 2592000  # 30 天：subagent 会话 → 所属执行端记录
 SENSITIVE_REVIEW_WAIT_SECONDS = 180
 SENSITIVE_REVIEW_TTL_SECONDS = 600
+# ask_user_question：本轮在工具循环里阻塞等用户点选（带心跳保活 SSE），不结束本轮
+ASK_USER_QUESTION_WAIT_SECONDS = 1800
+ASK_USER_QUESTION_TTL_SECONDS = 2400
 
 # 标题 agent 使用的 function：是否需要更新标题、新标题（可选）
 TITLE_AGENT_TOOLS = [
@@ -6378,6 +6520,11 @@ def _get_sensitive_review_key(user_id: str, conversation_id: str, review_id: str
     return f"sensitive_review:{user_id}:{conversation_id}:{review_id}"
 
 
+def _get_ask_user_question_key(user_id: str, conversation_id: str) -> str:
+    # 每会话至多一个待回应提问（run 在工具循环里阻塞），故按会话定位即可，无需 question_id
+    return f"ask_user_question:{user_id}:{conversation_id}"
+
+
 def _parse_first_json_object(raw_text: str):
     text = (raw_text or "").strip()
     if not text:
@@ -7594,6 +7741,33 @@ def _augment_local_result_with_executor(
         nm = _executor_display_name(user_id, active_device_id)
         if nm:
             result["device_name"] = nm
+
+    # 记录 subagent 会话 → 所属执行端：claude/cursor 的 session 只存在于建它的那台机，
+    # 后续 subagent_continue / subagent_get_session 据此自动路由，无需主 agent 再指定 device_id。
+    if function_name in SUBAGENT_TOOL_NAMES and redis_client_user:
+        _sid = str(result.get("session_id") or "").strip()
+        if _sid:
+            try:
+                redis_client_user.set(
+                    f"subagent_session_device:{user_id}:{_sid}",
+                    active_device_id,
+                    ex=SUBAGENT_SESSION_DEVICE_TTL_SECONDS,
+                )
+            except Exception:
+                pass
+
+
+def _subagent_session_device(user_id: str, session_id: str) -> str:
+    """按 session_id 反查它所属的执行端 device_id（subagent_start/continue 成功时记录）；查无返回空串。"""
+    if not (redis_client_user and user_id and session_id):
+        return ""
+    try:
+        v = redis_client_user.get(f"subagent_session_device:{user_id}:{session_id}")
+    except Exception:
+        return ""
+    if v is None:
+        return ""
+    return (v.decode("utf-8") if isinstance(v, (bytes, bytearray)) else str(v)).strip()
 
 
 def _list_registered_local_executors(user_id: str) -> List[Dict[str, Any]]:
@@ -14821,6 +14995,42 @@ async def submit_sensitive_review_decision(
     }
 
 
+@app.post("/api/conversations/{conversation_id}/ask/answer")
+async def submit_ask_user_question_answer(
+    conversation_id: str,
+    request: dict,
+    user_id: str = Depends(get_current_user_id),
+    x_flops_device_id: str = Header(None, alias="X-Flops-Device-Id")
+):
+    """提交 ask_user_question 的用户选择（answers）。写 redis 解阻塞当前正阻塞等待的本轮 run。
+
+    answers: [{header, question, answer}]（answer 为所选 label 拼接或自由文本）。
+    每会话至多一个待回应提问，故按会话定位，无需 question_id。"""
+    answers = request.get("answers")
+    if not isinstance(answers, list) or not answers:
+        raise HTTPException(status_code=400, detail="answers (non-empty list) required")
+
+    conv_key = f"conversation:{user_id}:{conversation_id}"
+    if not redis_client_user.exists(conv_key):
+        raise HTTPException(status_code=404, detail="Conversation not found")
+
+    aq_key = _get_ask_user_question_key(user_id, conversation_id)
+    if not redis_client_user.exists(aq_key):
+        raise HTTPException(status_code=404, detail="No pending question (expired or already answered)")
+
+    payload = json.loads(redis_client_user.get(aq_key))
+    if payload.get("status") != "pending":
+        return {"ok": True, "status": payload.get("status"), "message": "already resolved"}
+
+    payload["status"] = "answered"
+    payload["answers"] = answers
+    payload["resolved_at"] = datetime.now().isoformat()
+    payload["resolved_by_device_id"] = (x_flops_device_id or "").strip() or None
+    redis_client_user.set(aq_key, json.dumps(payload), ex=ASK_USER_QUESTION_TTL_SECONDS)
+
+    return {"ok": True, "status": "answered"}
+
+
 def _get_client_ip_from_request(req: Request) -> Optional[str]:
     """从请求中解析客户端 IP（用于天气等按 IP 定位）。优先 X-Forwarded-For，否则 request.client.host。"""
     forwarded = req.headers.get("x-forwarded-for") if req else None
@@ -16052,6 +16262,14 @@ async def chat_stream(
                     f"[{request_id}] {get_time_offset(request_start_time)} 开始工具调用循环，最大步数: {_max_steps_label}"
                 )
 
+                # 自动桥接队列：上一步 subagent 抛回 pending_question 时置入其 questions，
+                # 下一步开头不经 LLM、直接替 agent 注入一轮 ask_user_question（见 step 循环顶部的桥接钩子）。
+                _auto_ask_pending_questions = None
+                # 桥接关联的子 agent 会话(agent_type/session_id)：从抛出 pending_question 到 ask_user_question 答完之间保持。
+                _bridge_subagent_ctx = None
+                # ask_user_question 答完后置入(含 answers)：下一步不经 LLM 直接替 agent 注入 subagent_continue 把答案喂回。
+                _auto_continue_subagent = None
+
                 for step in itertools.count():
                     if MAX_STEPS >= 0 and step >= MAX_STEPS:
                         logger.info(
@@ -16174,6 +16392,93 @@ async def chat_stream(
                                     )
                             except Exception as _resume_e:
                                 logger.warning(f"resume detection failed: {_resume_e}")
+
+                    # === 自动桥接 pending_question ===
+                    # 上一步 subagent 抛回 pending_question（claude 被打断的提问）→ 不经 LLM，
+                    # 替 agent 注入一轮"啥也不说、直接调 ask_user_question"的工作（与"替 agent 静默开包"同源）：
+                    # 本步跳过 LLM，直接 dispatch 合成的 tool_call → 走既有 tool_call_ready/执行/阻塞等待机制
+                    # 渲染选项卡并阻塞等用户选；选完答案回灌后，下一步 LLM 看到答案再决定 subagent_continue。
+                    if _auto_ask_pending_questions and not _resume_dispatch_only_this_step:
+                        _bridge_qs = _auto_ask_pending_questions
+                        _auto_ask_pending_questions = None
+                        _bridge_id = f"call_{uuid.uuid4().hex[:12]}_flops_auto_ask"
+                        _bridge_tc = {
+                            "id": _bridge_id,
+                            "type": "function",
+                            "function": {
+                                "name": "ask_user_question",
+                                "arguments": json.dumps({"questions": _bridge_qs}, ensure_ascii=False),
+                            },
+                        }
+                        _bridge_asst = {"role": "assistant", "content": "", "tool_calls": [_bridge_tc]}
+                        # 思考模式对话（如 DeepSeek）：历史里每条 assistant 轮都带 reasoning_content，
+                        # 下一轮请求要原样回传。合成轮若"空 content + 无 reasoning"会与其它轮不一致、打乱模型行为，
+                        # 故按观测到的历史判断——近期 assistant 轮有 reasoning 就给合成轮也补一段简短思考（content 仍为空=不叙述）；
+                        # 非思考模型的历史本就无 reasoning，则不加，避免给它塞意外字段。
+                        if any(
+                            isinstance(_m, dict)
+                            and _m.get("role") == "assistant"
+                            and (_m.get("reasoning_content") or "").strip()
+                            for _m in messages[-12:]
+                        ):
+                            _bridge_asst["reasoning_content"] = (
+                                "子 agent 需要用户在几个选项里拍板。我直接把这个问题原样转呈给用户选择，不替他猜。"
+                            )
+                        messages.append(_bridge_asst)
+                        llm_messages.append(_bridge_asst)
+                        tool_calls_dict = [_bridge_tc]
+                        tool_calls = tool_calls_dict
+                        assistant_msg = _bridge_asst
+                        tool_message_content = ""
+                        _resume_dispatch_only_this_step = True  # 跳过本步 LLM，直接 dispatch 合成 tool_call
+                        logger.info(
+                            f"[{request_id}] {get_time_offset(request_start_time)} "
+                            f"自动桥接 pending_question → 注入 ask_user_question（无叙述），跳过 LLM 直接 dispatch"
+                        )
+
+                    # === 自动续接 subagent ===
+                    # 上一步 ask_user_question 已拿到用户选择 → 不经 LLM，替 agent 注入一轮 subagent_continue
+                    # 把答案喂回原会话（device_id 由 session 自动反查）。续接结果回来后，下一步 LLM 才介入收尾。
+                    if _auto_continue_subagent and not _resume_dispatch_only_this_step:
+                        _cont_ctx = _auto_continue_subagent
+                        _auto_continue_subagent = None
+                        _cont_prompt = _format_ask_answers_for_subagent(_cont_ctx.get("answers"))
+                        _cont_args = {
+                            "agent_type": _cont_ctx.get("agent_type") or "claude",
+                            "session_id": _cont_ctx.get("session_id") or "",
+                            "prompt": _cont_prompt,
+                        }
+                        _cont_id = f"call_{uuid.uuid4().hex[:12]}_flops_auto_continue"
+                        _cont_tc = {
+                            "id": _cont_id,
+                            "type": "function",
+                            "function": {
+                                "name": "subagent_continue",
+                                "arguments": json.dumps(_cont_args, ensure_ascii=False),
+                            },
+                        }
+                        _cont_asst = {"role": "assistant", "content": "", "tool_calls": [_cont_tc]}
+                        if any(
+                            isinstance(_m, dict)
+                            and _m.get("role") == "assistant"
+                            and (_m.get("reasoning_content") or "").strip()
+                            for _m in messages[-12:]
+                        ):
+                            _cont_asst["reasoning_content"] = (
+                                "用户已做出选择。我把结果原样喂回子 agent 让它继续，不另外发挥。"
+                            )
+                        messages.append(_cont_asst)
+                        llm_messages.append(_cont_asst)
+                        tool_calls_dict = [_cont_tc]
+                        tool_calls = tool_calls_dict
+                        assistant_msg = _cont_asst
+                        tool_message_content = ""
+                        _resume_dispatch_only_this_step = True
+                        logger.info(
+                            f"[{request_id}] {get_time_offset(request_start_time)} "
+                            f"自动续接 subagent（无叙述）→ 注入 subagent_continue 把用户选择喂回 session "
+                            f"{str(_cont_args['session_id'])[:8]}，跳过 LLM 直接 dispatch"
+                        )
 
                     if not _resume_dispatch_only_this_step:
                         # 在开始调用 LLM API 之前，立即发送"思考中"事件，让前端显示加载状态
@@ -17294,7 +17599,108 @@ async def chat_stream(
                                                 "error": "Local executor requested repeated double-check; command blocked.",
                                                 "safety_review": safety_review,
                                             }
-    
+
+                            # ask_user_question：阻塞等用户在前端点选（不结束本轮）。
+                            # 用户的选择经 /ask/answer 写 redis → 这里解阻塞 → 替换 result 为 answered
+                            # → 工具结果回灌 LLM、同一轮继续。期间 SSE 连接保持（每 ~15s 一次心跳保活）。
+                            if (
+                                tool_name == "ask_user_question"
+                                and isinstance(result, dict)
+                                and result.get("status") == "presented"
+                                and isinstance(result.get("questions"), list)
+                                and result.get("questions")
+                            ):
+                                _aq_questions = result.get("questions")
+                                aq_key = _get_ask_user_question_key(user_id, conversation_id)
+                                redis_client_user.set(aq_key, json.dumps({
+                                    "status": "pending",
+                                    "questions": _aq_questions,
+                                    "tool_index": i,
+                                    "created_at": datetime.now().isoformat(),
+                                }), ex=ASK_USER_QUESTION_TTL_SECONDS)
+
+                                yield f"data: {json.dumps({'type': 'ask_user_question_required', 'tool_name': tool_name, 'index': i, 'questions': _aq_questions}, ensure_ascii=False)}\n\n"
+                                await asyncio.sleep(0)
+
+                                # 离线/锁屏时推到手机；前台或偏好关闭会自动跳过
+                                _spawn_apns_push(_apns_push_event(
+                                    redis_client_user,
+                                    user_id,
+                                    kind="need_confirm",
+                                    title="Flops 等你选择",
+                                    body="有一个选择题待你回应",
+                                    conversation_id=conversation_id,
+                                    extra={"tool_name": tool_name},
+                                    dedup_ttl=30,
+                                ))
+
+                                _aq_waited = 0.0
+                                _aq_tick = 0
+                                _aq_status = None
+                                _aq_payload = {}
+                                while _aq_waited < ASK_USER_QUESTION_WAIT_SECONDS:
+                                    if is_conversation_cancelled(user_id, conversation_id):
+                                        _aq_status = "cancelled"
+                                        break
+                                    if not redis_client_user.exists(aq_key):
+                                        _aq_status = "expired"
+                                        break
+                                    try:
+                                        _aq_payload = json.loads(redis_client_user.get(aq_key))
+                                    except Exception:
+                                        _aq_payload = {}
+                                    if _aq_payload.get("status") == "answered":
+                                        _aq_status = "answered"
+                                        break
+                                    _aq_tick += 1
+                                    if _aq_tick % 38 == 0:  # ~每 15s 一次 SSE 心跳，防长等待被代理判 idle 掐断
+                                        yield ": ask-keepalive\n\n"
+                                        await asyncio.sleep(0)
+                                    await asyncio.sleep(0.4)
+                                    _aq_waited += 0.4
+                                if _aq_status is None:
+                                    _aq_status = "timeout"
+                                try:
+                                    redis_client_user.delete(aq_key)
+                                except Exception:
+                                    pass
+
+                                if _aq_status == "answered":
+                                    result = {
+                                        "success": True,
+                                        "status": "answered",
+                                        "questions": _aq_questions,
+                                        "answers": _aq_payload.get("answers"),
+                                        "message": "用户已做出选择（见 answers）。请据此在本轮继续，不要重复提问。",
+                                    }
+                                elif _aq_status == "timeout":
+                                    result = {
+                                        "success": False,
+                                        "status": "timeout",
+                                        "questions": _aq_questions,
+                                        "error": "用户未在规定时间内做出选择",
+                                        "agent_hint": "提问超时：用户未点选，**不代表拒绝**。可向用户说明并询问是否继续；不要替用户猜答案。",
+                                    }
+                                else:  # cancelled / expired
+                                    result = {
+                                        "success": False,
+                                        "status": _aq_status,
+                                        "questions": _aq_questions,
+                                        "error": "提问已取消或失效",
+                                        "agent_hint": "提问未得到回应（取消/失效）。不要替用户猜答案；可重新发起或改用文本询问。",
+                                    }
+
+                            # 桥接收尾：若这条 ask_user_question 是替某子 agent 转呈的（_bridge_subagent_ctx 在），
+                            # 答完后触发下一步自动 subagent_continue 把答案喂回——同样不消耗 LLM。
+                            # 超时/取消则不自动续接，清掉上下文，让 LLM 介入处理。
+                            if tool_name == "ask_user_question" and _bridge_subagent_ctx:
+                                if isinstance(result, dict) and result.get("status") == "answered":
+                                    _auto_continue_subagent = {
+                                        **_bridge_subagent_ctx,
+                                        "answers": result.get("answers"),
+                                    }
+                                _bridge_subagent_ctx = None
+
                             tool_duration = time.time() - tool_start_time
 
                             if isinstance(result, dict) and tool_name in (
@@ -17321,6 +17727,38 @@ async def chat_stream(
                                     _ab = _acc_partial.get("agent_blocks")
                                     if isinstance(_ab, list) and _ab:
                                         result["agent_blocks"] = _ab
+                                # pending_question：子 agent 的 AskUserQuestion 是被我们主动打断的"提问"，不是失败。
+                                # 抹平该工具块的失败态，内层只显示一行中性的工具调用卡（不显示红「失败」）。
+                                if (
+                                    tool_name in ("subagent_start", "subagent_continue")
+                                    and isinstance(result, dict)
+                                    and result.get("pending_question")
+                                    and isinstance(result.get("agent_blocks"), list)
+                                ):
+                                    for _b in result["agent_blocks"]:
+                                        if (
+                                            isinstance(_b, dict)
+                                            and _b.get("type") == "tool"
+                                            and str(_b.get("tool_name") or "") == "AskUserQuestion"
+                                        ):
+                                            _b["result"] = {"stdout": "", "success": True}
+                                            _b["status"] = "completed"
+                                    # 触发下一步自动桥接：不经 LLM 直接替 agent 注入 ask_user_question
+                                    _pq_obj = result.get("pending_question")
+                                    _pq_qs = _pq_obj.get("questions") if isinstance(_pq_obj, dict) else None
+                                    _pq_sid = str(result.get("session_id") or "").strip()
+                                    if isinstance(_pq_qs, list) and _pq_qs and _pq_sid:
+                                        _auto_ask_pending_questions = _pq_qs
+                                        # 记住是哪个子 agent 会话在等答案，供答完后自动 subagent_continue 回传
+                                        _bridge_subagent_ctx = {
+                                            "agent_type": str(
+                                                (parsed_tool_args or {}).get("agent_type")
+                                                or result.get("agent_type")
+                                                or "claude"
+                                            ).strip()
+                                            or "claude",
+                                            "session_id": _pq_sid,
+                                        }
 
                             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 工具执行完成，耗时: {tool_duration:.3f}秒")
                             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 工具执行结果: {json.dumps(result)[:200]}{'...' if len(json.dumps(result)) > 200 else ''}")
@@ -17574,7 +18012,9 @@ async def chat_stream(
                         # 发送步骤完成信号，告知前端可以保存这一步了
                         yield f"data: {json.dumps({'type': 'step_complete'})}\n\n"
                         await asyncio.sleep(0)  # 让出控制权，确保信号立即发送
-                        
+
+                        # 注：ask_user_question 不再是终结工具。它在工具循环里阻塞等用户点选，
+                        # 答案作为 tool_result 续跑同一轮（见上方 ASK_USER_QUESTION 阻塞块）。
                         # 继续下一轮循环
                         continue
                     else:
