@@ -3561,14 +3561,20 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
      * 不再有「先组合 input + activeSkillToken + pendingRefs」这一路径。
      * continue_agent 走服务端静默续写，不增可见 user。
      */
-    const editorText = isContinueAgent ? '' : (composerRef.current?.getText() || '');
-    const editorRefKeys = isContinueAgent ? [] : (composerRef.current?.getRefKeys() || []);
+    // overrideText：程序化发一条纯文本消息（如 ask_user_question 选项点选的答案），不读 composer、不带附件/引用，也不清空用户草稿。
+    const isOverride = !isContinueAgent && Boolean(opts) && typeof opts.overrideText === 'string';
+    const editorText = isContinueAgent
+      ? ''
+      : isOverride
+        ? opts.overrideText
+        : (composerRef.current?.getText() || '');
+    const editorRefKeys = (isContinueAgent || isOverride) ? [] : (composerRef.current?.getRefKeys() || []);
     const textPart = editorText.trim();
-    const filesSnapshot = isContinueAgent ? [] : [...pendingAttachments];
-    const readyItems = isContinueAgent ? [] : getReadyAttachmentsForSend(filesSnapshot);
+    const filesSnapshot = (isContinueAgent || isOverride) ? [] : [...pendingAttachments];
+    const readyItems = (isContinueAgent || isOverride) ? [] : getReadyAttachmentsForSend(filesSnapshot);
     const hasReadyAttachments = readyItems.length > 0;
     /* 按编辑器节点顺序回填完整 RefData；map 里查不到的（不应发生）跳过 */
-    const refsSnapshot = isContinueAgent
+    const refsSnapshot = (isContinueAgent || isOverride)
       ? []
       : editorRefKeys
           .map((k) => refDataByKeyRef.current.get(k))
@@ -3696,7 +3702,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       }
     }
 
-    if (!isContinueAgent) {
+    if (!isContinueAgent && !isOverride) {
       for (const a of filesSnapshot) {
         if (a.previewUrl) URL.revokeObjectURL(a.previewUrl);
       }
@@ -4311,6 +4317,36 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
 
   const sendMessageRef = useRef(sendMessage);
   sendMessageRef.current = sendMessage;
+
+  // ask_user_question 点选：卡片派发 flopsAskUserAnswer(detail.answers) → POST /ask/answer
+  // 写 redis 解阻塞当前正阻塞等待的本轮 run；答案作为该工具的返回值回到主 agent，同一轮续跑（不结束本轮）。
+  useEffect(() => {
+    const onAnswer = async (e) => {
+      const answers = e?.detail?.answers;
+      if (!Array.isArray(answers) || !answers.length) return;
+      const cid = String(conversationIdRef.current || '').trim();
+      if (!cid) return;
+      try {
+        const res = await fetch(`${API_BASE}/conversations/${encodeURIComponent(cid)}/ask/answer`, {
+          method: 'POST',
+          headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+          body: JSON.stringify({ answers }),
+        });
+        if (!res.ok) {
+          let detail = res.statusText;
+          try {
+            const j = await res.json();
+            if (j?.detail) detail = typeof j.detail === 'string' ? j.detail : JSON.stringify(j.detail);
+          } catch (_) { /* ignore */ }
+          console.error('[ask/answer]', detail || `HTTP ${res.status}`);
+        }
+      } catch (err) {
+        console.error('[ask/answer]', err);
+      }
+    };
+    window.addEventListener('flopsAskUserAnswer', onAnswer);
+    return () => window.removeEventListener('flopsAskUserAnswer', onAnswer);
+  }, [getAuthHeaders]);
   const requestContinueAgent = useCallback(() => {
     void sendMessageRef.current({ continueAgent: true });
   }, []);
