@@ -6957,14 +6957,20 @@ LOCAL_EXECUTOR_TOOLS = [
         "type": "function",
         "function": {
             "name": "subagent_get_session",
-            "description": "查看某个 subagent 会话的内容（完整对话/工具调用记录）。按 agent_type 去对应后端读（claude→读执行端原生 transcript，返回结构化消息可在界面按工具卡渲染）。先用 subagent_find_sessions 定位 session_id 再调本工具。需已打开 /tools/subagent。",
+            "description": "查看某个 subagent 会话的内容（对话/工具调用记录）。会话可能很长，**按需取**而非全量：mode=outline 先看每步一行的大纲(默认)，再用 mode=range(offset/limit 或 tail) 取某区间、或 mode=grep(keyword) 在会话内检索命中段(可带 context 上下文)。claude→读执行端原生 transcript。先用 subagent_find_sessions 定位 session_id 再调本工具。需已打开 /tools/subagent。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "agent_type": {"type": "string", "enum": ["claude", "cursor"], "description": "会话所属的子 agent 类型。"},
                     "session_id": {"type": "string", "description": "要查看的会话 ID（来自 subagent_find_sessions / subagent_start 返回）。"},
                     "device_id": {"type": "string", "description": "可选。executor 类型的目标执行端 ID。"},
-                    "cwd": {"type": "string", "description": "可选。该会话所在工作目录（相对 workspace_root）;给定可加速定位。"}
+                    "cwd": {"type": "string", "description": "可选。该会话所在工作目录（相对 workspace_root）;给定可加速定位。"},
+                    "mode": {"type": "string", "enum": ["outline", "range", "grep", "full"], "description": "取数方式：outline=每步一行大纲+总数(默认，最省)；range=按区间取完整步(配 offset/limit 或 tail)；grep=按 keyword 在会话内检索(配 context)；full=全量(有上限)。"},
+                    "offset": {"type": "integer", "description": "range 模式起始步序号(从 0 起)。"},
+                    "limit": {"type": "integer", "description": "range 模式返回步数(默认 30)。"},
+                    "tail": {"type": "integer", "description": "range 模式取最后 N 步(与 offset/limit 二选一)。"},
+                    "keyword": {"type": "string", "description": "grep 模式的检索词(不分大小写，匹配文本/工具入参/输出)。"},
+                    "context": {"type": "integer", "description": "grep 模式每个命中前后附带的相邻步数(默认 0，上限 10)。"}
                 },
                 "required": ["agent_type", "session_id"]
             }
@@ -7379,7 +7385,11 @@ def _subagent_translate_to_executor(function_name: str, args: Dict[str, Any]) ->
         }
         return spec.get("executor_list_tool"), ea
     if function_name == "subagent_get_session":
-        ea = {k: a[k] for k in ("session_id", "cwd", "device_id", "limit") if a.get(k) is not None}
+        ea = {
+            k: a[k]
+            for k in ("session_id", "cwd", "device_id", "mode", "offset", "limit", "tail", "keyword", "context")
+            if a.get(k) is not None
+        }
         return spec.get("executor_get_tool"), ea
     return None, {}
 
@@ -15901,6 +15911,12 @@ async def chat_stream(
                                 parsed = json.loads(raw_content)
                                 if isinstance(parsed, dict):
                                     sanitized = normalize_tool_result_terminal_fields(parsed, keep_sgr=True)
+                                    # 结构化 agent_blocks 体量大、仅供前端卡渲染与 subagent_get_session 回看；
+                                    # 主 agent 上下文只需 stdout 摘要——从 LLM-wire 剥掉（存储/前端仍保留全量）。
+                                    if isinstance(sanitized, dict) and isinstance(sanitized.get("agent_blocks"), list):
+                                        _n_ab = len(sanitized["agent_blocks"])
+                                        sanitized = {k: v for k, v in sanitized.items() if k != "agent_blocks"}
+                                        sanitized["agent_blocks_omitted"] = _n_ab
                                     mm = _strip_to_llm_wire_message(dict(m))
                                     mm["content"] = json.dumps(sanitized, ensure_ascii=False)
                                     out.append(mm)

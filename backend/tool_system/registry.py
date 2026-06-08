@@ -51,7 +51,7 @@ DOMAIN_INFO = {
     },
     "/tools/subagent": {
         "name": "Subagent 工具包",
-        "description": "统一的「子 agent」能力：用 subagent_start 新开会话、subagent_continue 续接、subagent_find_sessions 查找会话、subagent_get_session 看内容，去让一个子 agent 完成任务/答疑。agent_type 选具体类型——目前 claude=Claude Code CLI、cursor=Cursor CLI（在执行端本地跑，适合代码级/项目级任务，需对应执行端在线并具备 executor.claude.agent / executor.cursor.agent）。与 executor 解耦：未来会加入不需执行端的云端类型。打开本包后可用。",
+        "description": "子 agent（claude / cursor / claude code / cursor agent 都属于此）能力包。【何时打开本包】只要用户的话涉及这些子 agent，就该打开：① 让它干活——「让 claude/cursor/claude code 去看看/分析/改 X」「用 claude code 跑个任务」；② 查会话——「是不是有个 claude/cursor 对话(会话)在处理 X」「claude code 那边有没有在做 Y」「上次让 claude 做的那个会话」；③ 看进度/内容——「那个(子)会话进行到哪了/在干嘛」「看看它做了什么」；④ 续接——「继续/接着那个会话改」。注意：用户说的「claude/cursor/claude code 对话」就是指这里的 subagent 会话，不是当前这个 Flops 对话——遇到上述意图先 open 本包再用对应工具，不要等用户明说「用 subagent 工具」。提供：subagent_start 新开 / subagent_continue 续接 / subagent_find_sessions 查找(按 agent类型/关键词/是否运行中/更新时间) / subagent_get_session 看内容(支持大纲/区间/grep)。agent_type：claude=Claude Code CLI、cursor=Cursor CLI（执行端本地跑，需对应执行端在线并具备 executor.claude.agent / executor.cursor.agent）。",
     },
     "/tools/flowdrive": {
         "name": "FlowDrive 网盘工具包",
@@ -210,6 +210,8 @@ PACKAGE_SYSTEM_PROMPTS = {
 - **会话即线程**：subagent_start 返回 session_id 即该会话标识；下一轮在同一会话追问，用 subagent_continue(agent_type=同一个, session_id=该 id, prompt=...)。**不同 agent_type 的 session_id 不互通**——续接务必带回它自己那个类型与 session_id。
 - **何时新开**：新话题或没有可续接的 session_id 时用 subagent_start。**何时继续**：用户说「继续」「接着改」「在刚才那个会话里加 xxx」时用 subagent_continue（session_id/agent_type 从本对话历史里上一轮返回取）。
 - **如何按描述找旧会话**：用户说「找一下之前讨论过 xxx 的那次」「上次改 Flops 的那个会话」时，先 subagent_find_sessions(agent_type=..., cwd=项目相对路径)，按返回的 prompt 摘要/时间定位，再对选中的 session_id 调 subagent_continue 续接。
+- **查看会话内容（subagent_get_session）—— 务必"先大纲、再钻取"，别一上来全量**：会话可能上百步、上 MB。① 先 `mode=outline` 看每步一行的大纲 + 总步数 total_blocks，判断要找的内容大概在哪；② 再针对性取：知道大致位置用 `mode=range`(offset/limit 或 tail=N)取那一段完整步骤；只知关键词用 `mode=grep`(keyword, context=2~5)定位命中段。返回里 total_blocks/matched/returned 告诉你总量与覆盖，别只看一截就当看全了——必要时翻页(调大 offset)或换关键词再取。`mode=full` 仅在会话不大且确需全量时用。
+- **grep 是字面子串、不分词**：keyword 用**单个有区分度的词/标识**（如 `e-store-08`、`config.py`、`nginx`、某函数名），**不要用带空格的多词短语**（如「部署 新店」会命中 0）；要多词请分多次 grep。
 - cwd 必须为相对 workspace_root 的路径（如 FlowSeries/Flops）；用户只说项目名时先用 local_list_files 找实际子路径。多机在线时 executor 类型要传 device_id 或先 select_default_executor_for_current_session。
 - 代码理解、架构分析、技术报告等在 prompt 里写清要求；只读分析类要求子 agent 只读不写。
 - 执行完成后界面已展示子 agent 输出，本 agent 简短收尾即可，不要复述长篇。""",
