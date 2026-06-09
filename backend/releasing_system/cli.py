@@ -23,7 +23,7 @@ from releasing_system.desktop import require_admin
 
 CLI_COS_FOLDER = "flops-cli"
 # 与 FlopsDesktop/scripts/build-headless.js 中 packageDirName = flops-headless-{platform}-{arch} 对齐
-CLI_VARIANTS = frozenset({"linux-x64", "linux-arm64", "darwin-x64", "darwin-arm64"})
+CLI_VARIANTS = frozenset({"linux-x64", "linux-arm64", "darwin-x64", "darwin-arm64", "windows-x64"})
 CLI_RELEASES_SET = "cli_releases"
 
 
