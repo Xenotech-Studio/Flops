@@ -17762,7 +17762,14 @@ async def chat_stream(
 
                             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 工具执行完成，耗时: {tool_duration:.3f}秒")
                             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 工具执行结果: {json.dumps(result)[:200]}{'...' if len(json.dumps(result)) > 200 else ''}")
-                            
+
+                            # subagent 卡用：记录本次子 agent 运行时长（步骤数由前端数 agent_blocks）
+                            if (
+                                tool_name in ("subagent_start", "subagent_continue", "local_claude_agent", "local_cursor_agent")
+                                and isinstance(result, dict)
+                            ):
+                                result.setdefault("duration_seconds", round(tool_duration, 1))
+
                             # 发送工具调用结果事件（保留原格式供老前端使用）
                             yield f"data: {json.dumps({'type': 'tool_result', 'tool_name': tool_name, 'result': result, 'index': i})}\n\n"
                             await asyncio.sleep(0)  # 让出控制权，确保事件立即发送
