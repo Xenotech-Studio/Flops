@@ -1,9 +1,12 @@
 """
 Flops 命令行（Headless 压缩包）分发：COS + Redis，流程对齐桌面端发版（上传 → 后台发布 → 用户侧安装指令）。
 - 按 variant 维度存储（如 linux-x64），与 build-headless 产物名 flops-headless-{os}-{arch} 一致。
-- 在线安装脚本：GET /api/cli/install（bash），仅当包为 .tar.gz / .tgz 时自动解压并软链 ~/.local/bin/flops；zip 仅支持手动下载。
-  - 默认装 stable（最新已发布）；脚本接受 `--beta` 参数装 beta（最大 unpublished 且 > max(published)）。
+- 在线安装脚本：GET /api/cli/install。
+  - 无参数：bash 脚本，按 uname 检测 linux/darwin，仅支持 .tar.gz/.tgz；脚本接 `--beta` 装 beta。
+  - `?variant=windows-x64`（无 version）：PowerShell 脚本，运行时查 /api/cli/meta/windows-x64 装最新 stable zip。
+    用法：`powershell -c "irm <url> | iex"`，装到 %LOCALAPPDATA%\\flops-cli\\、写 flops.bat shim、加用户 PATH。
 - 固定版本安装：GET /api/cli/install?version=…&variant=…，**published 与未发布皆可**（版本号+variant 即记录锚点；未发布版即 beta / 过期 beta 候选）。
+  variant=windows-x64 时返回 PowerShell；其余 variant 返回 bash。
 - Beta 通道：GET /api/cli/meta-beta/{variant}, GET /api/cli/latest-beta/{variant}（无 beta 时 404）。
 """
 
@@ -247,6 +250,122 @@ fi
 """
 
 
+def _ps_single_quote(s: str) -> str:
+    """Escape for use inside PowerShell single-quoted string (caller adds outer quotes)."""
+    return str(s or "").replace("'", "''")
+
+
+# 共用安装段:download zip → 解压到 %LOCALAPPDATA%\flops-cli\versions\<ver>\ →
+# 写 bin\flops.bat shim 指向解压后的 flops-cli.exe → 把 bin 加入用户 PATH。
+# 用 throw（而非 exit）以免在 `irm | iex` 长会话里把用户的 PS 整个杀掉。
+# flops.bat 用系统 ANSI 写入,兼容 cmd.exe 在中文 Windows 上读路径。
+_PS_INSTALL_COMMON = r"""
+$InstallRoot = Join-Path $env:LOCALAPPDATA 'flops-cli'
+$VersionDir = Join-Path $InstallRoot ('versions\' + $Version)
+$BinDir = Join-Path $InstallRoot 'bin'
+if (Test-Path $VersionDir) { Remove-Item -Recurse -Force $VersionDir }
+New-Item -ItemType Directory -Force -Path $VersionDir | Out-Null
+New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
+$Tmp = [System.IO.Path]::Combine($env:TEMP, [System.IO.Path]::GetRandomFileName() + '.zip')
+try {
+  Invoke-WebRequest -Uri $DownloadUrl -OutFile $Tmp -UseBasicParsing
+  Expand-Archive -LiteralPath $Tmp -DestinationPath $VersionDir -Force
+} finally {
+  if (Test-Path $Tmp) { Remove-Item -Force $Tmp -ErrorAction SilentlyContinue }
+}
+$Bundle = Get-ChildItem -Directory $VersionDir | Select-Object -First 1
+if (-not $Bundle) { throw "Extraction produced no top-level directory in $VersionDir" }
+$CliExe = Join-Path $Bundle.FullName 'bin\flops-cli\flops-cli.exe'
+if (-not (Test-Path $CliExe)) { throw "flops-cli.exe not found at $CliExe" }
+$FlopsBat = Join-Path $BinDir 'flops.bat'
+$BatContent = '@"' + $CliExe + '" %*'
+[System.IO.File]::WriteAllText($FlopsBat, $BatContent, [System.Text.Encoding]::Default)
+$UserPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+if ($null -eq $UserPath) { $UserPath = '' }
+$BinNorm = $BinDir.TrimEnd('\').ToLower()
+$Has = $false
+foreach ($p in $UserPath.Split(';')) {
+  if ($p -and $p.TrimEnd('\').ToLower() -eq $BinNorm) { $Has = $true; break }
+}
+if (-not $Has) {
+  if ($UserPath -and -not $UserPath.EndsWith(';')) {
+    $NewPath = $UserPath + ';' + $BinDir
+  } else {
+    $NewPath = $UserPath + $BinDir
+  }
+  [Environment]::SetEnvironmentVariable('Path', $NewPath, 'User')
+  Write-Host "Added to user PATH: $BinDir"
+  Write-Host "Open a new terminal for PATH to take effect."
+} else {
+  Write-Host "PATH already contains $BinDir"
+}
+Write-Host "Installed Flops CLI $Version to $($Bundle.FullName)"
+Write-Host "Shim: $FlopsBat"
+Write-Host "Run: flops --help"
+"""
+
+
+def _install_powershell_latest(api_base: str, variant: str) -> str:
+    """variant 最新已发布版本的 PS 安装脚本：脚本内查 /api/cli/meta/{variant} 拿 version+filename，再装。"""
+    base = api_base.rstrip("/")
+    sq_base = _ps_single_quote(base)
+    sq_vrt = _ps_single_quote(variant)
+    head = (
+        "$ErrorActionPreference = 'Stop'\n"
+        f"$ApiBase = '{sq_base}'\n"
+        f"$Variant = '{sq_vrt}'\n"
+        "Write-Host \"Flops CLI installer (Windows / $Variant, latest stable)\"\n"
+        "try {\n"
+        "  $Meta = Invoke-RestMethod -Uri \"$ApiBase/api/cli/meta/$Variant\" -UseBasicParsing\n"
+        "} catch {\n"
+        "  throw \"$Variant 没有已发布的 stable 版本。\"\n"
+        "}\n"
+        "$Version = [string]$Meta.version\n"
+        "$ArchiveExt = [string]$Meta.archive_ext\n"
+        "$Filename = [string]$Meta.filename\n"
+        "if ($ArchiveExt -ne 'zip') { throw \"$Variant 最新包 archive_ext=$ArchiveExt（仅支持 zip）。\" }\n"
+        "$DownloadUrl = \"$ApiBase/api/cli/download/\" + [Uri]::EscapeDataString($Filename)\n"
+    )
+    return head + _PS_INSTALL_COMMON
+
+
+def _install_powershell_pinned(
+    api_base: str,
+    version: str,
+    variant: str,
+    filename: str,
+    archive_ext: str,
+) -> str:
+    """指定版本的 PS 安装脚本（windows-x64 / zip）。非 zip 时返回 throw 兜底。"""
+    ext = (archive_ext or "").strip().lower()
+    fn = (filename or "").strip()
+    base = api_base.rstrip("/")
+    if not fn or ext != "zip":
+        sq_msg = _ps_single_quote(
+            f"Flops CLI {version} ({variant}): archive_ext={ext or 'unknown'} — windows-x64 仅支持 zip。"
+        )
+        return (
+            "$ErrorActionPreference = 'Stop'\n"
+            f"throw '{sq_msg}'\n"
+        )
+    sq_base = _ps_single_quote(base)
+    sq_ver = _ps_single_quote(version)
+    sq_vrt = _ps_single_quote(variant)
+    sq_fn = _ps_single_quote(fn)
+    dl_url = f"{base}/api/cli/download/{quote(fn, safe='')}"
+    sq_url = _ps_single_quote(dl_url)
+    head = (
+        "$ErrorActionPreference = 'Stop'\n"
+        f"$ApiBase = '{sq_base}'\n"
+        f"$Version = '{sq_ver}'\n"
+        f"$Variant = '{sq_vrt}'\n"
+        f"$DownloadUrl = '{sq_url}'\n"
+        f"$Filename = '{sq_fn}'\n"
+        "Write-Host \"Flops CLI installer (Windows / $Variant, pinned $Version)\"\n"
+    )
+    return head + _PS_INSTALL_COMMON
+
+
 def _decorate_cli_release_row(redis_client, data: dict) -> dict:
     from releasing_system.catalog import enrich_record_with_core_meta
 
@@ -398,7 +517,7 @@ def register_cli_release_routes(
             "install_shell_one_liner_beta": install_one_liner_beta if has_any_beta else "",
             "has_beta": has_any_beta,
             "published": published_rows,
-            "note": "安装脚本仅对已发布且为 .tar.gz/.tgz 的包自动解压；.zip 请下载后手动解压。",
+            "note": "linux/darwin 走 bash + .tar.gz/.tgz；windows-x64 走 PowerShell + .zip（`irm ?variant=windows-x64 | iex`）。",
         }
 
     @app.get("/api/cli/install")
@@ -408,16 +527,29 @@ def register_cli_release_routes(
         variant: Optional[str] = None,
         redis_client=redis_dep,
     ):
-        """Bash 安装脚本（macOS / Linux），匿名可访问。
+        """安装脚本（匿名可访问）。Linux/macOS 走 bash；windows-x64 走 PowerShell。
 
-        无参数：按本机 OS/ARCH 拉取最新 stable（脚本内可加 `--beta` 改装 beta）。
-        带 version + variant：安装该条具体记录（published 与未发布皆可——版本号+variant 即记录锚点；
-        未发布版本就是 beta 或过期 beta 候选，由调用者自行确认）。zip 则脚本内提示手动下载 URL。
+        无参数：bash，按 uname 拉最新 stable（脚本内可加 `--beta`）。
+        `?variant=windows-x64`（无 version）：PS 脚本，运行时查 /api/cli/meta/windows-x64 装最新 stable。
+        带 version + variant：装该条具体记录（published 与未发布皆可——版本号+variant 即记录锚点）；
+        variant=windows-x64 返回 PS，其余返回 bash。
         """
         base = _public_api_base(request)
         v_raw = (version or "").strip()
         vrt_in = (variant or "").strip()
         if v_raw or vrt_in:
+            if vrt_in and not v_raw:
+                # 仅 windows-x64 支持「变体级 latest stable」。其余 variant 维持旧契约要求 version+variant 同时给。
+                vrt = _normalize_variant(vrt_in)
+                if not vrt:
+                    raise HTTPException(status_code=400, detail="invalid variant")
+                if vrt != "windows-x64":
+                    raise HTTPException(
+                        status_code=400,
+                        detail="Pinned install requires both query parameters: version and variant.",
+                    )
+                body = _install_powershell_latest(base, vrt)
+                return PlainTextResponse(body, media_type="text/plain; charset=utf-8")
             if not v_raw or not vrt_in:
                 raise HTTPException(
                     status_code=400,
@@ -430,6 +562,15 @@ def register_cli_release_routes(
             if not redis_client.exists(key):
                 raise HTTPException(status_code=404, detail="CLI release not found")
             data = json.loads(redis_client.get(key))
+            if vrt == "windows-x64":
+                body = _install_powershell_pinned(
+                    base,
+                    v_raw,
+                    vrt,
+                    str(data.get("filename") or ""),
+                    str(data.get("archive_ext") or ""),
+                )
+                return PlainTextResponse(body, media_type="text/plain; charset=utf-8")
             body = _install_bash_script_pinned(
                 base,
                 v_raw,
