@@ -515,16 +515,27 @@ def register_cli_release_routes(
             )
         install_one_liner = f"curl -fsSL '{base}/api/cli/install' | bash"
         install_one_liner_beta = f"curl -fsSL '{base}/api/cli/install' | bash -s -- --beta"
-        # 探测是否存在任意 variant 的 beta，决定是否对外暴露 Beta 一行命令。
+        # Windows PS 一行安装。URL 内 & 必须靠 PS 内层 '...' 单引号保住。
+        install_pwsh_one_liner = (
+            f"powershell -c \"irm '{base}/api/cli/install?variant=windows-x64' | iex\""
+        )
+        install_pwsh_one_liner_beta = (
+            f"powershell -c \"irm '{base}/api/cli/install?variant=windows-x64&channel=beta' | iex\""
+        )
+        # 探测是否存在任意 variant 的 beta，决定是否对外暴露 bash Beta 一行命令；
+        # PS Beta 单独按 windows-x64 是否有 beta 精确探测,避免 Windows 用户点了按钮才发现 throw。
         has_any_beta = False
         for vrt_name in CLI_VARIANTS:
             if get_latest_beta_record(redis_client, vrt_name) is not None:
                 has_any_beta = True
                 break
+        has_windows_beta = get_latest_beta_record(redis_client, "windows-x64") is not None
         return {
             "api_base": base,
             "install_shell_one_liner": install_one_liner,
             "install_shell_one_liner_beta": install_one_liner_beta if has_any_beta else "",
+            "install_pwsh_one_liner": install_pwsh_one_liner,
+            "install_pwsh_one_liner_beta": install_pwsh_one_liner_beta if has_windows_beta else "",
             "has_beta": has_any_beta,
             "published": published_rows,
             "note": "linux/darwin 走 bash + .tar.gz/.tgz；windows-x64 走 PowerShell + .zip（`irm ?variant=windows-x64 | iex`）。",

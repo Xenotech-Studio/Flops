@@ -39,6 +39,11 @@ export default function Downloads() {
   const [androidLatest, setAndroidLatest] = useState(null);
   const [cliInfo, setCliInfo] = useState(null);
   const [cliChannel, setCliChannel] = useState('stable');
+  // 按 UA 推默认 OS:Windows 显示 PS 命令,其余（Linux/macOS/未知）显示 bash 命令。
+  const [cliOs, setCliOs] = useState(() => {
+    if (typeof navigator === 'undefined') return 'unix';
+    return String(navigator.userAgent || '').toLowerCase().includes('windows') ? 'windows' : 'unix';
+  });
 
   const [copiedKey, setCopiedKey] = useState('');
   const [toast, setToast] = useState({ open: false, text: '' });
@@ -128,10 +133,14 @@ export default function Downloads() {
 
   const cliInstallOneLiner = cliInfo?.install_shell_one_liner || '';
   const cliInstallOneLinerBeta = cliInfo?.install_shell_one_liner_beta || '';
-  // 用户选 beta 但服务端不再有 beta（晋升或撤回）时，UI 实际回退到 stable。
-  const effectiveChannel = cliChannel === 'beta' && !cliInstallOneLinerBeta ? 'stable' : cliChannel;
-  const cliCurrentSnippet =
-    effectiveChannel === 'beta' ? cliInstallOneLinerBeta : cliInstallOneLiner;
+  const cliPwshOneLiner = cliInfo?.install_pwsh_one_liner || '';
+  const cliPwshOneLinerBeta = cliInfo?.install_pwsh_one_liner_beta || '';
+  // 按当前 OS 选 stable / beta 文案;空字符串表示当前 OS+channel 不可用（前端禁用按钮）。
+  const cliCurrentStable = cliOs === 'windows' ? cliPwshOneLiner : cliInstallOneLiner;
+  const cliCurrentBeta = cliOs === 'windows' ? cliPwshOneLinerBeta : cliInstallOneLinerBeta;
+  // 用户选 beta 但当前 OS 没 beta（windows 没 windows-x64 beta、unix 没任意 beta）时,UI 回退 stable。
+  const effectiveChannel = cliChannel === 'beta' && !cliCurrentBeta ? 'stable' : cliChannel;
+  const cliCurrentSnippet = effectiveChannel === 'beta' ? cliCurrentBeta : cliCurrentStable;
 
   return (
     <div className="downloads-page">
@@ -268,37 +277,69 @@ export default function Downloads() {
 
             <div className="downloads-block">
               <div className="downloads-block-head">
-                <div className="downloads-block-title">一键安装（Linux / macOS）</div>
-                <div
-                  className="downloads-channel-toggle"
-                  role="tablist"
-                  aria-label="选择安装通道"
-                >
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={effectiveChannel === 'stable'}
-                    className={`downloads-channel-btn ${effectiveChannel === 'stable' ? 'is-active' : ''}`}
-                    onClick={() => setCliChannel('stable')}
-                    title="最新已发布版本"
+                <div className="downloads-block-title">
+                  {cliOs === 'windows' ? '一键安装（Windows）' : '一键安装（Linux / macOS）'}
+                </div>
+                <div style={{ display: 'flex', gap: '12px', flexWrap: 'wrap' }}>
+                  <div
+                    className="downloads-channel-toggle"
+                    role="tablist"
+                    aria-label="选择操作系统"
                   >
-                    稳定版
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={effectiveChannel === 'beta'}
-                    className={`downloads-channel-btn ${effectiveChannel === 'beta' ? 'is-active' : ''}`}
-                    onClick={() => setCliChannel('beta')}
-                    disabled={!cliInstallOneLinerBeta}
-                    title={
-                      cliInstallOneLinerBeta
-                        ? '已上传但未发布的最新版本（超前体验）'
-                        : '当前没有 Beta 版本'
-                    }
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={cliOs === 'windows'}
+                      className={`downloads-channel-btn ${cliOs === 'windows' ? 'is-active' : ''}`}
+                      onClick={() => setCliOs('windows')}
+                      title="Windows（PowerShell 安装）"
+                    >
+                      Windows
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={cliOs === 'unix'}
+                      className={`downloads-channel-btn ${cliOs === 'unix' ? 'is-active' : ''}`}
+                      onClick={() => setCliOs('unix')}
+                      title="Linux / macOS（bash 安装）"
+                    >
+                      Linux / macOS
+                    </button>
+                  </div>
+                  <div
+                    className="downloads-channel-toggle"
+                    role="tablist"
+                    aria-label="选择安装通道"
                   >
-                    Beta
-                  </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={effectiveChannel === 'stable'}
+                      className={`downloads-channel-btn ${effectiveChannel === 'stable' ? 'is-active' : ''}`}
+                      onClick={() => setCliChannel('stable')}
+                      title="最新已发布版本"
+                    >
+                      稳定版
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={effectiveChannel === 'beta'}
+                      className={`downloads-channel-btn ${effectiveChannel === 'beta' ? 'is-active' : ''}`}
+                      onClick={() => setCliChannel('beta')}
+                      disabled={!cliCurrentBeta}
+                      title={
+                        cliCurrentBeta
+                          ? '已上传但未发布的最新版本（超前体验）'
+                          : cliOs === 'windows'
+                            ? '当前没有 windows-x64 Beta 版本'
+                            : '当前没有 Beta 版本'
+                      }
+                    >
+                      Beta
+                    </button>
+                  </div>
                 </div>
               </div>
               {cliCurrentSnippet ? (
@@ -307,9 +348,9 @@ export default function Downloads() {
                   <button
                     type="button"
                     className="downloads-snippet-copy"
-                    onClick={() => copyText(`cli-install-${effectiveChannel}`, cliCurrentSnippet)}
+                    onClick={() => copyText(`cli-install-${cliOs}-${effectiveChannel}`, cliCurrentSnippet)}
                     aria-label="复制安装命令"
-                    title={copiedKey === `cli-install-${effectiveChannel}` ? '已复制' : '复制命令'}
+                    title={copiedKey === `cli-install-${cliOs}-${effectiveChannel}` ? '已复制' : '复制命令'}
                   >
                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
                       <path
