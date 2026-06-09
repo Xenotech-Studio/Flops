@@ -101,20 +101,20 @@ AVAILABLE_LITELLM_MODEL_MAP = {
     "DeepSeek V4 Flash 直连": "deepseek/deepseek-v4-flash",
     "DeepSeek Chat 直连": "deepseek/deepseek-chat",
     "DeepSeek Reasoner 直连": "deepseek/deepseek-reasoner",
-    # --- 百炼订阅 Token Plan 团队版（需配置 BAILIANPLAN_API_KEY，sk-sp-* 席位密钥；按 Credits 计费）---
+    # --- 百炼订阅 Token Plan 团队版（已停用，改用 Qwen 直连 DashScope）---
     # 专属 OpenAI 兼容口 token-plan.cn-beijing.maas.aliyuncs.com；仅文本生成类（图像生成模型走独立接口，不在此列）。
     # 模型 id 为精确字符串白名单，逐字符匹配，版本号差一个字符即不支持。
-    "百炼订阅 Qwen3.7 Max": "bailianplan/qwen3.7-max",
-    "百炼订阅 Qwen3.6 Plus": "bailianplan/qwen3.6-plus",
-    "百炼订阅 Qwen3.6 Flash": "bailianplan/qwen3.6-flash",
-    "百炼订阅 DeepSeek V4 Pro": "bailianplan/deepseek-v4-pro",
-    "百炼订阅 DeepSeek V4 Flash": "bailianplan/deepseek-v4-flash",
-    "百炼订阅 DeepSeek V3.2": "bailianplan/deepseek-v3.2",
-    "百炼订阅 Kimi K2.6": "bailianplan/kimi-k2.6",
-    "百炼订阅 Kimi K2.5": "bailianplan/kimi-k2.5",
-    "百炼订阅 GLM-5.1": "bailianplan/glm-5.1",
-    "百炼订阅 GLM-5": "bailianplan/glm-5",
-    "百炼订阅 MiniMax-M2.5": "bailianplan/MiniMax-M2.5",
+    # "百炼订阅 Qwen3.7 Max": "bailianplan/qwen3.7-max",
+    # "百炼订阅 Qwen3.6 Plus": "bailianplan/qwen3.6-plus",
+    # "百炼订阅 Qwen3.6 Flash": "bailianplan/qwen3.6-flash",
+    # "百炼订阅 DeepSeek V4 Pro": "bailianplan/deepseek-v4-pro",
+    # "百炼订阅 DeepSeek V4 Flash": "bailianplan/deepseek-v4-flash",
+    # "百炼订阅 DeepSeek V3.2": "bailianplan/deepseek-v3.2",
+    # "百炼订阅 Kimi K2.6": "bailianplan/kimi-k2.6",
+    # "百炼订阅 Kimi K2.5": "bailianplan/kimi-k2.5",
+    # "百炼订阅 GLM-5.1": "bailianplan/glm-5.1",
+    # "百炼订阅 GLM-5": "bailianplan/glm-5",
+    # "百炼订阅 MiniMax-M2.5": "bailianplan/MiniMax-M2.5",
     # --- BoundlessAI 政府公益（需配置 BOUNDLESSAI_API_KEY，见 docs/boundlessai-api.md）---
     "BoundlessAI MiniMax M2.5": "boundlessai/Pro/MiniMaxAI/MiniMax-M2.5",
     "BoundlessAI GLM-5": "boundlessai/Pro/zai-org/GLM-5",
@@ -472,7 +472,7 @@ _ALLOWLIST_PROVIDER_CATALOG_RAW = (
     ("deepseek", "DeepSeek 官方 API"),
     ("boundlessai", "BoundlessAI"),
     ("aiprimetech", "aiprime"),
-    ("bailianplan", "百炼订阅"),
+    # ("bailianplan", "百炼订阅"),  # 已停用 Token Plan，改用 Qwen 直连 DashScope
     ("flops", "Flops Resource Node"),
     ("other", "其他"),
 )
