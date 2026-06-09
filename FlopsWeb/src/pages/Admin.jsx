@@ -19,15 +19,23 @@ import './Admin.css';
 const API_BASE = '/api';
 const DEFAULT_COLUMN_WIDTH = 150;
 
-/** 终端一行安装：与 GET /api/cli/install?version=&variant= 配套（published / 未发布皆可——版本号+variant 即记录锚点）。 */
-function buildCliPinnedInstallCommand(apiBase, version, variant) {
+/** Linux/macOS 终端一行安装（tar.gz/tgz variant）：与 GET /api/cli/install?version=&variant= 配套。 */
+function buildCliBashPinnedInstallCommand(apiBase, version, variant) {
   const b = String(apiBase || '').trim().replace(/\/$/, '');
   if (!b || version == null || variant == null) return '';
   const q = new URLSearchParams({ version: String(version), variant: String(variant) });
   return `curl -fsSL '${b}/api/cli/install?${q.toString()}' | bash`;
 }
 
-/** .zip 等：仅复制下载 URL 的 curl 示例 */
+/** Windows PowerShell 一行安装（windows-x64 zip）：URL 内 & 必须靠 PS 内层 '...' 单引号保住。 */
+function buildCliPwshPinnedInstallCommand(apiBase, version, variant) {
+  const b = String(apiBase || '').trim().replace(/\/$/, '');
+  if (!b || version == null || variant == null) return '';
+  const q = new URLSearchParams({ version: String(version), variant: String(variant) });
+  return `powershell -c "irm '${b}/api/cli/install?${q.toString()}' | iex"`;
+}
+
+/** .zip 等：仅复制下载 URL 的 curl 示例（备用直链） */
 function buildCliDownloadCurlCommand(apiBase, filename) {
   const b = String(apiBase || '').trim().replace(/\/$/, '');
   const fn = String(filename || '').trim();
@@ -4664,10 +4672,15 @@ function Admin() {
                           const cMeta = cliRowBuildChangelogMeta(r);
                           const ext = String(r.archive_ext || '').toLowerCase();
                           const isTarGz = ext === 'tar.gz' || ext === 'tgz';
+                          const isZip = ext === 'zip';
+                          // zip = windows-x64 → PS 一键安装,并把备用直链作为 `#` 注释附在首行,
+                          // PS 把 # 视为注释,用户复制双行进 PowerShell 不会执行注释。
                           const installCmd = cliInstallCommandBase
                             ? isTarGz
-                              ? buildCliPinnedInstallCommand(cliInstallCommandBase, r.version, r.variant)
-                              : buildCliDownloadCurlCommand(cliInstallCommandBase, r.filename)
+                              ? buildCliBashPinnedInstallCommand(cliInstallCommandBase, r.version, r.variant)
+                              : isZip
+                                ? `# 备用直链: ${buildCliDownloadCurlCommand(cliInstallCommandBase, r.filename)}\n${buildCliPwshPinnedInstallCommand(cliInstallCommandBase, r.version, r.variant)}`
+                                : buildCliDownloadCurlCommand(cliInstallCommandBase, r.filename)
                             : '';
                           const copyKey = `${r.version}-${r.variant}-install`;
                           return (
@@ -4716,7 +4729,7 @@ function Admin() {
                                     <button
                                       type="button"
                                       className="admin-desktop-icon-btn admin-cli-install-copy-btn"
-                                      title={`${isTarGz ? '复制安装命令（Linux/macOS）' : '复制下载命令'}${r.published ? '' : '（未发布版本，仅供测试）'}\n${installCmd}`}
+                                      title={`${isTarGz ? '复制安装命令（Linux/macOS）' : isZip ? '复制安装命令（Windows / PowerShell）' : '复制下载命令'}${r.published ? '' : '（未发布版本，仅供测试）'}\n${installCmd}`}
                                       aria-label="复制安装或下载命令"
                                       onClick={() => copyCliInstallCommand(copyKey, installCmd)}
                                     >
