@@ -4,6 +4,7 @@ Flops 命令行（Headless 压缩包）分发：COS + Redis，流程对齐桌面
 - 在线安装脚本：GET /api/cli/install。
   - 无参数：bash 脚本，按 uname 检测 linux/darwin，仅支持 .tar.gz/.tgz；脚本接 `--beta` 装 beta。
   - `?variant=windows-x64`（无 version）：PowerShell 脚本，运行时查 /api/cli/meta/windows-x64 装最新 stable zip。
+    加 `&channel=beta` 改查 /api/cli/meta-beta/windows-x64 装最新 beta（与 bash --beta 同语义）。
     用法：`powershell -c "irm <url> | iex"`，装到 %LOCALAPPDATA%\\flops-cli\\、写 flops.bat shim、加用户 PATH。
 - 固定版本安装：GET /api/cli/install?version=…&variant=…，**published 与未发布皆可**（版本号+variant 即记录锚点；未发布版即 beta / 过期 beta 候选）。
   variant=windows-x64 时返回 PowerShell；其余 variant 返回 bash。
@@ -305,20 +306,29 @@ Write-Host "Run: flops --help"
 """
 
 
-def _install_powershell_latest(api_base: str, variant: str) -> str:
-    """variant 最新已发布版本的 PS 安装脚本：脚本内查 /api/cli/meta/{variant} 拿 version+filename，再装。"""
+def _install_powershell_latest(api_base: str, variant: str, channel: str = "stable") -> str:
+    """variant 最新版本的 PS 安装脚本。channel=stable 查 /api/cli/meta/{variant}；
+    channel=beta 查 /api/cli/meta-beta/{variant}（无 beta 时脚本端 throw,与 bash --beta 同语义）。"""
     base = api_base.rstrip("/")
     sq_base = _ps_single_quote(base)
     sq_vrt = _ps_single_quote(variant)
+    is_beta = channel.lower() == "beta"
+    meta_endpoint = "meta-beta" if is_beta else "meta"
+    label = "latest beta" if is_beta else "latest stable"
+    miss_msg = (
+        "$Variant 当前没有可用的 beta 版本（尚未上传,或最新 beta 已发布为 stable;去掉 channel=beta 装 stable）。"
+        if is_beta
+        else "$Variant 没有已发布的 stable 版本。"
+    )
     head = (
         "$ErrorActionPreference = 'Stop'\n"
         f"$ApiBase = '{sq_base}'\n"
         f"$Variant = '{sq_vrt}'\n"
-        "Write-Host \"Flops CLI installer (Windows / $Variant, latest stable)\"\n"
+        f"Write-Host \"Flops CLI installer (Windows / $Variant, {label})\"\n"
         "try {\n"
-        "  $Meta = Invoke-RestMethod -Uri \"$ApiBase/api/cli/meta/$Variant\" -UseBasicParsing\n"
+        f"  $Meta = Invoke-RestMethod -Uri \"$ApiBase/api/cli/{meta_endpoint}/$Variant\" -UseBasicParsing\n"
         "} catch {\n"
-        "  throw \"$Variant 没有已发布的 stable 版本。\"\n"
+        f"  throw \"{miss_msg}\"\n"
         "}\n"
         "$Version = [string]$Meta.version\n"
         "$ArchiveExt = [string]$Meta.archive_ext\n"
@@ -525,21 +535,26 @@ def register_cli_release_routes(
         request: Request,
         version: Optional[str] = None,
         variant: Optional[str] = None,
+        channel: Optional[str] = None,
         redis_client=redis_dep,
     ):
         """安装脚本（匿名可访问）。Linux/macOS 走 bash；windows-x64 走 PowerShell。
 
         无参数：bash，按 uname 拉最新 stable（脚本内可加 `--beta`）。
-        `?variant=windows-x64`（无 version）：PS 脚本，运行时查 /api/cli/meta/windows-x64 装最新 stable。
-        带 version + variant：装该条具体记录（published 与未发布皆可——版本号+variant 即记录锚点）；
-        variant=windows-x64 返回 PS，其余返回 bash。
+        `?variant=windows-x64`（无 version）：PS 装最新 stable;
+            加 `&channel=beta` 装最新 beta（查 /api/cli/meta-beta/windows-x64）。
+        带 version + variant：装该条具体记录（channel 忽略——版本号+variant 即锚点）;
+            variant=windows-x64 返回 PS，其余返回 bash。
         """
         base = _public_api_base(request)
         v_raw = (version or "").strip()
         vrt_in = (variant or "").strip()
+        ch_in = (channel or "").strip().lower()
+        if ch_in and ch_in not in ("stable", "beta"):
+            raise HTTPException(status_code=400, detail="channel must be 'stable' or 'beta'")
         if v_raw or vrt_in:
             if vrt_in and not v_raw:
-                # 仅 windows-x64 支持「变体级 latest stable」。其余 variant 维持旧契约要求 version+variant 同时给。
+                # 仅 windows-x64 支持「变体级 latest」。其余 variant 维持旧契约要求 version+variant 同时给。
                 vrt = _normalize_variant(vrt_in)
                 if not vrt:
                     raise HTTPException(status_code=400, detail="invalid variant")
@@ -548,7 +563,7 @@ def register_cli_release_routes(
                         status_code=400,
                         detail="Pinned install requires both query parameters: version and variant.",
                     )
-                body = _install_powershell_latest(base, vrt)
+                body = _install_powershell_latest(base, vrt, channel=(ch_in or "stable"))
                 return PlainTextResponse(body, media_type="text/plain; charset=utf-8")
             if not v_raw or not vrt_in:
                 raise HTTPException(
