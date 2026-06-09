@@ -264,7 +264,16 @@ _PS_INSTALL_COMMON = r"""
 $InstallRoot = Join-Path $env:LOCALAPPDATA 'flops-cli'
 $VersionDir = Join-Path $InstallRoot ('versions\' + $Version)
 $BinDir = Join-Path $InstallRoot 'bin'
-if (Test-Path $VersionDir) { Remove-Item -Recurse -Force $VersionDir }
+# 旧版进程可能还活着锁住文件，先尝试删，失败就改名让位
+if (Test-Path $VersionDir) {
+  try {
+    Remove-Item -Recurse -Force $VersionDir -ErrorAction Stop
+  } catch {
+    $BackupDir = $VersionDir + '.old.' + [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    Rename-Item $VersionDir $BackupDir -ErrorAction Stop
+    Write-Host "旧版目录被进程占用，已移到: $BackupDir"
+  }
+}
 New-Item -ItemType Directory -Force -Path $VersionDir | Out-Null
 New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
 $Tmp = [System.IO.Path]::Combine($env:TEMP, [System.IO.Path]::GetRandomFileName() + '.zip')
