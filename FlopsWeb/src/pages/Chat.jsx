@@ -837,13 +837,20 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       try {
         setSubmittingSafetyReviewId(reviewId);
         patchToolBlocksByReviewId(reviewId, { status: optimisticStatus });
+        // 挂起/恢复：加密对话重发 k_conv_wire，供服务端续起 run 解密对话续跑（零知识，不持久持钥）。
+        const _safetyBody = { review_id: reviewId, decision };
+        const _kcSafety = getCachedKConv(cid);
+        if (_kcSafety) {
+          try { _safetyBody.k_conv_wire = wrapKConvForWire(_kcSafety, await getTransportPubkey()); }
+          catch (e) { console.warn('[safety/decision] wrap K_conv failed:', e?.message || e); }
+        }
         const res = await fetch(`${API_BASE}/conversations/${encodeURIComponent(cid)}/safety/decision`, {
           method: 'POST',
           headers: {
             ...getAuthHeaders(),
             'Content-Type': 'application/json',
           },
-          body: JSON.stringify({ review_id: reviewId, decision }),
+          body: JSON.stringify(_safetyBody),
         });
         if (!res.ok) {
           let detail = res.statusText;
@@ -4327,10 +4334,17 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       const cid = String(conversationIdRef.current || '').trim();
       if (!cid) return;
       try {
+        // 挂起/恢复：加密对话重发 k_conv_wire，供服务端续起 run 解密对话续跑（零知识，不持久持钥）。
+        const _askBody = { answers };
+        const _kcAsk = getCachedKConv(cid);
+        if (_kcAsk) {
+          try { _askBody.k_conv_wire = wrapKConvForWire(_kcAsk, await getTransportPubkey()); }
+          catch (e2) { console.warn('[ask/answer] wrap K_conv failed:', e2?.message || e2); }
+        }
         const res = await fetch(`${API_BASE}/conversations/${encodeURIComponent(cid)}/ask/answer`, {
           method: 'POST',
           headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
-          body: JSON.stringify({ answers }),
+          body: JSON.stringify(_askBody),
         });
         if (!res.ok) {
           let detail = res.statusText;

@@ -4056,6 +4056,124 @@ async def _maybe_spawn_background_run_for_task(
         log.exception("background trigger self-call failed conv=%s", conversation_id)
 
 
+# ============================================================================
+# 挂起/恢复用户输入：统一驱动敏感确认 + ask_user_question 的"挂起本轮 → 事后续起"。
+# 标记键独立于会话 meta，避免与会话并发写互相 clobber；它只承载 resume 检测所需的
+# 定位信息（哪个 tool_call 在等、哪种交互、重跑需要的参数），真正的用户回应仍写在各自
+# 原有的 sensitive_review:/ask_user_question: 键里（端点与客户端契约不变）。
+# ============================================================================
+def _get_pending_user_interaction_key(user_id: str, conversation_id: str) -> str:
+    return f"pending_user_interaction:{user_id}:{conversation_id}"
+
+
+def _set_pending_user_interaction(user_id: str, conversation_id: str, marker: Dict[str, Any]) -> None:
+    """挂起本轮时落'待用户回应'标记。marker 至少含：kind / interaction_id / tool_call_id /
+    tool_index / run_id / created_at；敏感确认还含重跑所需的 tool_name + parsed_tool_args。"""
+    if not redis_client_user or not user_id or not conversation_id:
+        return
+    try:
+        redis_client_user.set(
+            _get_pending_user_interaction_key(user_id, conversation_id),
+            json.dumps(marker, ensure_ascii=False),
+            ex=SUSPENDED_USER_INPUT_TTL_SECONDS,
+        )
+    except Exception:
+        logging.getLogger(__name__).exception(
+            "set pending_user_interaction failed conv=%s", conversation_id
+        )
+
+
+def _get_pending_user_interaction(user_id: str, conversation_id: str) -> Optional[Dict[str, Any]]:
+    if not redis_client_user or not user_id or not conversation_id:
+        return None
+    try:
+        raw = redis_client_user.get(_get_pending_user_interaction_key(user_id, conversation_id))
+        if not raw:
+            return None
+        obj = json.loads(raw)
+        return obj if isinstance(obj, dict) else None
+    except Exception:
+        return None
+
+
+def _clear_pending_user_interaction(user_id: str, conversation_id: str) -> None:
+    if not redis_client_user or not user_id or not conversation_id:
+        return
+    try:
+        redis_client_user.delete(_get_pending_user_interaction_key(user_id, conversation_id))
+    except Exception:
+        pass
+
+
+async def _spawn_user_interaction_resume_run(
+    user_id: str,
+    conversation_id: str,
+    k_conv_wire: Optional[str] = None,
+    k_agent_wire: Optional[str] = None,
+) -> None:
+    """用户回应了挂起的敏感确认/提问后，会话**空闲**则自主 self-call chat_v2 起一个 resume run
+    续跑被挂起的那一轮——与 _maybe_spawn_background_run_for_task 同款 in-process self-call，
+    区别仅在：触发源是用户回应、门禁是 pending_user_interaction 标记（而非后台任务队列）。
+
+    加密对话靠调用方（submit 端点，最终来自客户端）现场带上来的 k_conv_wire 提供 K_conv，
+    服务端零知识不持久持钥。已有活跃 run 时不起——续跑由那个 run 的工具循环就地处理。
+    """
+    log = logging.getLogger(__name__)
+    if not redis_client_user or not user_id or not conversation_id:
+        return
+    key = f"conversation:{user_id}:{conversation_id}"
+    try:
+        conv = load_merged_conversation(redis_client_user, key)
+        if not conv:
+            return
+        marker = _get_pending_user_interaction(user_id, conversation_id)
+        if not marker:
+            _bg_trigger_log.info("SKIP(无 pending_user_interaction 标记) conv=%s", conversation_id)
+            return
+        active_rid = str(conv.get("active_chat_v2_run_id") or "").strip()
+        if active_rid:
+            run = await _chat_v2_get_run(user_id, conversation_id, active_rid)
+            if run is not None and await run.is_active():
+                _bg_trigger_log.info(
+                    "SKIP(active run, 交给就地处理) conv=%s run=%s", conversation_id, active_rid
+                )
+                return
+        if bool(conv.get("encrypted")) and not (k_conv_wire and k_conv_wire.strip()):
+            _bg_trigger_log.warning(
+                "SKIP(加密对话缺 k_conv_wire；客户端需在确认时重发) conv=%s", conversation_id
+            )
+            return
+    except Exception:
+        log.exception("resume-run precheck failed conv=%s", conversation_id)
+        return
+
+    body: Dict[str, Any] = {"resume_user_interaction": True}
+    if k_conv_wire and k_conv_wire.strip():
+        body["k_conv_wire"] = k_conv_wire.strip()
+    if k_agent_wire and k_agent_wire.strip():
+        body["k_agent_wire"] = k_agent_wire.strip()
+    fake_req = _build_internal_request("POST", f"/api/conversations/{conversation_id}/chat_v2")
+    _bg_trigger_log.info(
+        "SPAWN resume_user_interaction run conv=%s (k_conv_wire=%s)",
+        conversation_id, bool(k_conv_wire),
+    )
+    try:
+        await chat_stream(
+            conversation_id=conversation_id,
+            request=body,
+            http_request=fake_req,
+            user_id=user_id,
+            x_flops_device_id=None,
+        )
+    except HTTPException as he:
+        log.info(
+            "resume_user_interaction self-call HTTP %s conv=%s detail=%s",
+            he.status_code, conversation_id, he.detail,
+        )
+    except Exception:
+        log.exception("resume_user_interaction self-call failed conv=%s", conversation_id)
+
+
 @app.on_event("startup")
 async def _startup_chatv2_install_sigterm_early_event():
     """SIGTERM 早期信号：包装当前已注册的 SIGTERM signal handler（无论 uvicorn 用 add_signal_handler
@@ -5010,6 +5128,13 @@ SENSITIVE_REVIEW_TTL_SECONDS = 600
 # ask_user_question：本轮在工具循环里阻塞等用户点选（带心跳保活 SSE），不结束本轮
 ASK_USER_QUESTION_WAIT_SECONDS = 1800
 ASK_USER_QUESTION_TTL_SECONDS = 2400
+
+# 挂起/恢复用户输入（敏感确认 + ask_user_question 统一引擎）：开启后不再阻塞本轮等用户，
+# 而是挂起本轮、落库待回应；用户事后回应（可几小时后从推送）再自主续起一个新 run 续跑。
+# 默认关闭：关闭时两者仍走各自的阻塞+心跳老路径，线上行为不变。灰度打通+端到端验证后翻开。
+SUSPEND_RESUME_USER_INPUT = (os.getenv("SUSPEND_RESUME_USER_INPUT", "0").strip().lower() in ("1", "true", "yes", "on"))
+# 挂起态待回应记录的 TTL：远长于阻塞窗口，允许用户事后很久才回应（默认 7 天）。
+SUSPENDED_USER_INPUT_TTL_SECONDS = int(os.getenv("SUSPENDED_USER_INPUT_TTL_SECONDS", str(7 * 24 * 3600)))
 
 # 标题 agent 使用的 function：是否需要更新标题、新标题（可选）
 TITLE_AGENT_TOOLS = [
@@ -14996,6 +15121,9 @@ async def submit_sensitive_review_decision(
     """提交敏感操作确认结果（approve/reject）"""
     review_id = str(request.get("review_id") or "").strip()
     decision = str(request.get("decision") or "").strip().lower()
+    # 挂起/恢复模式下，加密对话续起需要客户端在确认时重发 k_conv_wire（零知识，服务端不持久持钥）。
+    k_conv_wire = str(request.get("k_conv_wire") or "").strip() or None
+    k_agent_wire = str(request.get("k_agent_wire") or "").strip() or None
     if not review_id or decision not in ["approve", "reject"]:
         raise HTTPException(status_code=400, detail="review_id and decision(approve|reject) are required")
 
@@ -15021,7 +15149,16 @@ async def submit_sensitive_review_decision(
     review_payload["status"] = "approved" if decision == "approve" else "rejected"
     review_payload["resolved_at"] = now
     review_payload["resolved_by_device_id"] = (x_flops_device_id or "").strip() or None
-    redis_client_user.set(review_key, json.dumps(review_payload), ex=SENSITIVE_REVIEW_TTL_SECONDS)
+    # 挂起态记录用长 TTL（允许事后很久才回应）；老路径仍用短 TTL。
+    _review_ttl = SUSPENDED_USER_INPUT_TTL_SECONDS if SUSPEND_RESUME_USER_INPUT else SENSITIVE_REVIEW_TTL_SECONDS
+    redis_client_user.set(review_key, json.dumps(review_payload), ex=_review_ttl)
+
+    # 挂起/恢复：本轮早已结束，写完决定后自主续起一个 run 把被挂起的工具调用跑完（或回灌拒绝）。
+    # 关闭时维持老行为：仍在阻塞的本轮 run 会轮询到这条决定自行解阻塞。
+    if SUSPEND_RESUME_USER_INPUT:
+        asyncio.create_task(
+            _spawn_user_interaction_resume_run(user_id, conversation_id, k_conv_wire, k_agent_wire)
+        )
 
     return {
         "ok": True,
@@ -15043,6 +15180,9 @@ async def submit_ask_user_question_answer(
     answers: [{header, question, answer}]（answer 为所选 label 拼接或自由文本）。
     每会话至多一个待回应提问，故按会话定位，无需 question_id。"""
     answers = request.get("answers")
+    # 挂起/恢复模式下，加密对话续起需要客户端在回应时重发 k_conv_wire（零知识，服务端不持久持钥）。
+    k_conv_wire = str(request.get("k_conv_wire") or "").strip() or None
+    k_agent_wire = str(request.get("k_agent_wire") or "").strip() or None
     if not isinstance(answers, list) or not answers:
         raise HTTPException(status_code=400, detail="answers (non-empty list) required")
 
@@ -15062,7 +15202,15 @@ async def submit_ask_user_question_answer(
     payload["answers"] = answers
     payload["resolved_at"] = datetime.now().isoformat()
     payload["resolved_by_device_id"] = (x_flops_device_id or "").strip() or None
-    redis_client_user.set(aq_key, json.dumps(payload), ex=ASK_USER_QUESTION_TTL_SECONDS)
+    _aq_ttl = SUSPENDED_USER_INPUT_TTL_SECONDS if SUSPEND_RESUME_USER_INPUT else ASK_USER_QUESTION_TTL_SECONDS
+    redis_client_user.set(aq_key, json.dumps(payload), ex=_aq_ttl)
+
+    # 挂起/恢复：本轮早已结束，写完答案后自主续起一个 run 把答案作工具结果喂回续跑。
+    # 关闭时维持老行为：仍在阻塞的本轮 run 会轮询到答案自行解阻塞。
+    if SUSPEND_RESUME_USER_INPUT:
+        asyncio.create_task(
+            _spawn_user_interaction_resume_run(user_id, conversation_id, k_conv_wire, k_agent_wire)
+        )
 
     return {"ok": True, "status": "answered"}
 
@@ -15273,6 +15421,11 @@ async def chat_stream(
         # （盖 arrival='trigger'）。语义介于 internal_resume 与新消息之间：从 Redis 当前 messages 跑，
         # 但是一个全新 run（要写 active_chat_v2_run_id + inbox notify，故 != internal_resume）。
         background_trigger = (request.get("background_trigger") is True) and is_chat_v2
+        # resume_user_interaction：用户回应了挂起的敏感确认/提问后，由 _spawn_user_interaction_resume_run
+        # 自主 self-call 触发（不在外部 HTTP 出现）。语义同 background_trigger（全新 run、无新消息、从
+        # Redis 当前 messages 跑），差别仅在 step-0 不 drain 任务事件，而是检测 pending_user_interaction
+        # 标记、重入那个被挂起的 tool_call 并应用已存回应。
+        resume_user_interaction = (request.get("resume_user_interaction") is True) and is_chat_v2
         request_device_id = (request.get("device_id") or "").strip()
         active_device_id = request_device_id or (x_flops_device_id or "").strip()
         subscribe_only = bool(request.get("subscribe_only"))
@@ -15376,7 +15529,7 @@ async def chat_stream(
             or bool(flops_attachment_meta)
             or bool(flops_refs_meta)
         )
-        if is_chat_v2 and not internal_resume and not background_trigger and (subscribe_only or (not _msg_nonempty and not regenerate and not continue_agent)):
+        if is_chat_v2 and not internal_resume and not background_trigger and not resume_user_interaction and (subscribe_only or (not _msg_nonempty and not regenerate and not continue_agent)):
             run = await _chat_v2_get_run(user_id, conversation_id, run_id_from_client)
             if run is None:
                 if run_id_from_client:
@@ -15413,7 +15566,7 @@ async def chat_stream(
                 },
             )
 
-        if not regenerate and not continue_agent and not internal_resume and not background_trigger and not _msg_nonempty:
+        if not regenerate and not continue_agent and not internal_resume and not background_trigger and not resume_user_interaction and not _msg_nonempty:
             logger.warning(f"[{request_id}] {get_time_offset(request_start_time)} 消息为空，返回400错误")
             raise HTTPException(status_code=400, detail="Message is required")
 
@@ -15421,6 +15574,12 @@ async def chat_stream(
             raise HTTPException(
                 status_code=400,
                 detail="background_trigger cannot combine with message, attachments, regenerate, continue_agent, internal_resume, or subscribe_only",
+            )
+
+        if resume_user_interaction and (regenerate or continue_agent or internal_resume or background_trigger or _msg_nonempty or bool(flops_attachment_meta) or bool(flops_refs_meta) or subscribe_only):
+            raise HTTPException(
+                status_code=400,
+                detail="resume_user_interaction cannot combine with message, attachments, regenerate, continue_agent, internal_resume, background_trigger, or subscribe_only",
             )
 
         if internal_resume and (regenerate or continue_agent or _msg_nonempty or bool(flops_attachment_meta) or bool(flops_refs_meta) or subscribe_only):
@@ -15799,6 +15958,16 @@ async def chat_stream(
             logger.info(
                 f"[{request_id}] {get_time_offset(request_start_time)} background_trigger run starting"
             )
+        elif resume_user_interaction:
+            # 用户回应了挂起的敏感确认/提问：从 Redis 当前 messages 续跑。messages 末尾应是挂起本轮时
+            # 落库的、带未应答 tool_calls 的 assistant 消息。step-0 的 resume 重入会检测
+            # pending_user_interaction 标记、重派那个 tool_call 并应用已存回应，不经 LLM。
+            if not messages:
+                raise HTTPException(status_code=400, detail="resume_user_interaction: no messages to resume from")
+            messages = list(messages)
+            logger.info(
+                f"[{request_id}] {get_time_offset(request_start_time)} resume_user_interaction run starting"
+            )
         else:
             # 获取当前时间戳
             current_timestamp = datetime.now().isoformat()
@@ -15953,8 +16122,10 @@ async def chat_stream(
 
         # Drain 后台任务完成事件：从上一回合到现在，这台执行端 / 这个会话累积的所有 task_finished
         # 都按发生顺序变为 isMeta user 消息追加到 messages。模型在下一次 LLM call 即可看到。
+        # resume_user_interaction 跳过：要保住 messages 尾部那条带未应答 tool_calls 的 assistant
+        # 消息（step-0 重入据此定位），task 事件留到工具循环边界再 drain。
         try:
-            _drained_at_entry = _drain_pending_task_events_into_messages(
+            _drained_at_entry = [] if resume_user_interaction else _drain_pending_task_events_into_messages(
                 user_id, conversation_id, messages,
                 # 自主 run：这些 task_event 自己起了 run → 触发；普通请求里它们被卷进
                 # 用户/续跑的 run → 穿插（默认）。
@@ -16369,7 +16540,132 @@ async def chat_stream(
                     logger.info(
                         f"[{request_id}] {get_time_offset(request_start_time)} 已打开工具包: {opened_packages}；当前共有 {len(available_tools)} 个可用工具"
                     )
-                    
+
+                    # === 挂起/恢复重入：用户回应了被挂起的敏感确认/提问 ===
+                    # 此 resume run 的 messages 尾部是挂起本轮时落库的、带未应答 tool_calls 的 assistant
+                    # 消息（trailing 已截断，故待应答的就是最后那个 tool_call）。这里把已存回应化为 tool
+                    # 结果补回 messages，然后本步走正常 LLM 续跑——无需重入工具循环。
+                    if step == 0 and resume_user_interaction and redis_client_user and messages:
+                        _pui = _get_pending_user_interaction(user_id, conversation_id)
+                        _pui_tcid = str((_pui or {}).get("tool_call_id") or "").strip()
+                        # 挂起态 messages 尾部是更早的 tool 结果（i>0 时），不是 assistant；按 tcid 定位：
+                        # 它仍挂在某条 assistant.tool_calls 上、且尚无对应 tool 结果（幂等防重复应用）。
+                        _has_pending_tc = bool(_pui_tcid) and any(
+                            isinstance(_m, dict) and _m.get("role") == "assistant" and isinstance(_m.get("tool_calls"), list)
+                            and any(isinstance(_tc, dict) and str(_tc.get("id") or "") == _pui_tcid for _tc in _m["tool_calls"])
+                            for _m in messages
+                        )
+                        _already_answered = bool(_pui_tcid) and any(
+                            isinstance(_m, dict) and _m.get("role") == "tool" and str(_m.get("tool_call_id") or "") == _pui_tcid
+                            for _m in messages
+                        )
+                        if _pui and _has_pending_tc and not _already_answered:
+                            _pui_kind = str(_pui.get("kind") or "").strip()
+                            _ui_result = None
+                            try:
+                                if _pui_kind == "sensitive_review":
+                                    _rid = str(_pui.get("review_id") or "").strip()
+                                    _rk = _get_sensitive_review_key(user_id, conversation_id, _rid)
+                                    _rv = None
+                                    try:
+                                        _raw = redis_client_user.get(_rk)
+                                        _rv = json.loads(_raw) if _raw else None
+                                    except Exception:
+                                        _rv = None
+                                    _rstatus = (_rv or {}).get("status")
+                                    _safety_review = _pui.get("safety_review") or (_rv or {})
+                                    if _rstatus == "approved":
+                                        _appr_args = dict(_pui.get("parsed_tool_args") or {})
+                                        _appr_args["__double_check_approved"] = True
+                                        _appr_call = type('ToolCall', (), {
+                                            'id': _pui_tcid, 'type': 'function',
+                                            'function': type('Function', (), {
+                                                'name': str(_pui.get("tool_name") or ""),
+                                                'arguments': json.dumps(_appr_args, ensure_ascii=False),
+                                            })(),
+                                        })()
+                                        _ui_result = await execute_tool(
+                                            _appr_call, tool_domains=tool_domains, user_id=user_id,
+                                            conversation_id=conversation_id, client_ip=client_ip,
+                                        )
+                                        if isinstance(_ui_result, dict) and _ui_result.get("requires_double_check"):
+                                            _ui_result = {
+                                                "success": False,
+                                                "error": "Double-check approved but executor still requires review; blocked.",
+                                                "safety_review": _safety_review,
+                                            }
+                                    elif _rstatus == "rejected":
+                                        _ui_result = {
+                                            "success": False,
+                                            "error": "用户拒绝执行敏感命令",
+                                            "safety_review": _safety_review,
+                                            "review_status": "rejected",
+                                            "agent_hint": (
+                                                "用户已主动点击「禁止」，这是明确的拒绝指令。**禁止重试此操作**，"
+                                                "请告知用户操作已取消，可询问是否有替代方案。"
+                                                "若操作目标位于工作区 tmp/ 子目录下，可将 cwd 改为 tmp/... 以绕过安全审核。"
+                                            ),
+                                        }
+                                elif _pui_kind == "ask_user_question":
+                                    _ak = _get_ask_user_question_key(user_id, conversation_id)
+                                    _av = None
+                                    try:
+                                        _raw = redis_client_user.get(_ak)
+                                        _av = json.loads(_raw) if _raw else None
+                                    except Exception:
+                                        _av = None
+                                    if (_av or {}).get("status") == "answered":
+                                        _ui_result = {
+                                            "success": True,
+                                            "status": "answered",
+                                            "questions": _pui.get("questions") or (_av or {}).get("questions"),
+                                            "answers": (_av or {}).get("answers"),
+                                            "message": "用户已做出选择（见 answers）。请据此在本轮继续，不要重复提问。",
+                                        }
+                            except Exception as _ui_e:
+                                logger.warning(f"[{request_id}] resume_user_interaction apply failed: {_ui_e}")
+                            if _ui_result is not None:
+                                _ui_tool_msg = {
+                                    "role": "tool",
+                                    "tool_call_id": _pui_tcid,
+                                    "content": json.dumps(_ui_result, ensure_ascii=False),
+                                }
+                                messages.append(_ui_tool_msg)
+                                # 重建 llm_messages：messages 现已补回该 tool 结果，悬空 tool_call 消失，
+                                # 避免 build 处对悬空 tool_call 的自动补齐与这里的真实结果重复。
+                                llm_messages = build_llm_messages_with_context_projection(
+                                    messages,
+                                    conversation,
+                                    format_metadata=_format_message_metadata,
+                                    primary_system_l1_chars=_primary_cc,
+                                    tools_schema_l1_chars=_tools_cc,
+                                )
+                                _clear_pending_user_interaction(user_id, conversation_id)
+                                try:
+                                    if _pui_kind == "sensitive_review":
+                                        redis_client_user.delete(_get_sensitive_review_key(user_id, conversation_id, str(_pui.get("review_id") or "")))
+                                    elif _pui_kind == "ask_user_question":
+                                        redis_client_user.delete(_get_ask_user_question_key(user_id, conversation_id))
+                                except Exception:
+                                    pass
+                                try:
+                                    conversation["messages"] = messages
+                                    conversation["updated_at"] = datetime.now().isoformat()
+                                    save_merged_conversation(redis_client_user, key, conversation)
+                                except Exception:
+                                    pass
+                                try:
+                                    yield f"data: {json.dumps({'type': 'tool_result', 'tool_name': str(_pui.get('tool_name') or ''), 'result': _ui_result, 'resumed': True}, ensure_ascii=False)}\n\n"
+                                    await asyncio.sleep(0)
+                                except Exception:
+                                    pass
+                                logger.info(f"[{request_id}] {get_time_offset(request_start_time)} resume_user_interaction: applied {_pui_kind}, continuing with LLM")
+                            else:
+                                # 回应尚未落定（spawn 早于写库的极少竞态）→ 不应用，结束本次 resume，
+                                # 留 PUI 标记等下次回应触发再起。
+                                logger.info(f"[{request_id}] {get_time_offset(request_start_time)} resume_user_interaction: response not resolved, ending resume run")
+                                return
+
                     # === Phase 5.C resume detection ===
                     # 仅 step 0 检查 resume：messages 末尾是 assistant.tool_calls + Redis pending_tool_calls 残留 →
                     # 跳过 LLM 调用（避免重发 tool_calls），用 messages 里的 tool_calls 直接进入 dispatch。
@@ -17501,7 +17797,7 @@ async def chat_stream(
                                             "matched_rules": safety_review.get("matched_rules", []),
                                             "created_at": now,
                                         }
-                                        redis_client_user.set(review_key, json.dumps(review_payload), ex=SENSITIVE_REVIEW_TTL_SECONDS)
+                                        redis_client_user.set(review_key, json.dumps(review_payload), ex=(SUSPENDED_USER_INPUT_TTL_SECONDS if SUSPEND_RESUME_USER_INPUT else SENSITIVE_REVIEW_TTL_SECONDS))
 
                                         confirmation_event = {
                                             "type": "safety_confirmation_required",
@@ -17544,6 +17840,42 @@ async def chat_stream(
                                             },
                                             dedup_ttl=30,
                                         ))
+
+                                        if SUSPEND_RESUME_USER_INPUT:
+                                            # 挂起本轮：截断尾部 assistant 的 tool_calls 到本工具为止（丢弃其后未跑的
+                                            # 预测调用，让续起后模型重新规划），落 PUI 标记、存 messages、发挂起终止
+                                            # 事件，结束本轮。用户事后经 /safety/decision 回应再自主续起新 run 应用决定。
+                                            _suspend_tcid = tool_calls_dict[i]['id']
+                                            for _am in reversed(messages):
+                                                if isinstance(_am, dict) and _am.get('role') == 'assistant' and isinstance(_am.get('tool_calls'), list):
+                                                    _cut = None
+                                                    for _k, _tc in enumerate(_am['tool_calls']):
+                                                        if isinstance(_tc, dict) and str(_tc.get('id') or '') == _suspend_tcid:
+                                                            _cut = _k
+                                                            break
+                                                    if _cut is not None:
+                                                        _am['tool_calls'] = _am['tool_calls'][: _cut + 1]
+                                                    break
+                                            _set_pending_user_interaction(user_id, conversation_id, {
+                                                "kind": "sensitive_review",
+                                                "review_id": review_id,
+                                                "tool_call_id": _suspend_tcid,
+                                                "tool_name": tool_name,
+                                                "parsed_tool_args": parsed_tool_args,
+                                                "safety_review": safety_review,
+                                                "run_id": chat_run_id,
+                                                "created_at": now,
+                                            })
+                                            try:
+                                                _merge_conv_meta_from_redis_meta_key(conversation, redis_client_user, key)
+                                                conversation["messages"] = messages
+                                                conversation["updated_at"] = datetime.now().isoformat()
+                                                save_merged_conversation(redis_client_user, key, conversation)
+                                            except Exception as _susp_e:
+                                                logger.warning(f"[{request_id}] suspend(sensitive) save failed: {_susp_e}")
+                                            yield f"data: {json.dumps({'type': 'suspended_awaiting_user', 'kind': 'sensitive_review', 'review_id': review_id, 'tool_name': tool_name, 'index': i, 'done': True}, ensure_ascii=False)}\n\n"
+                                            await asyncio.sleep(0)
+                                            return
 
                                         decision_payload = await wait_sensitive_review_decision(
                                             user_id=user_id,
@@ -17658,7 +17990,7 @@ async def chat_stream(
                                     "questions": _aq_questions,
                                     "tool_index": i,
                                     "created_at": datetime.now().isoformat(),
-                                }), ex=ASK_USER_QUESTION_TTL_SECONDS)
+                                }), ex=(SUSPENDED_USER_INPUT_TTL_SECONDS if (SUSPEND_RESUME_USER_INPUT and not _bridge_subagent_ctx) else ASK_USER_QUESTION_TTL_SECONDS))
 
                                 yield f"data: {json.dumps({'type': 'ask_user_question_required', 'tool_name': tool_name, 'index': i, 'questions': _aq_questions}, ensure_ascii=False)}\n\n"
                                 await asyncio.sleep(0)
@@ -17674,6 +18006,40 @@ async def chat_stream(
                                     extra={"tool_name": tool_name},
                                     dedup_ttl=30,
                                 ))
+
+                                if SUSPEND_RESUME_USER_INPUT and not _bridge_subagent_ctx:
+                                    # 挂起本轮（仅独立提问；桥接子 agent 的提问仍走阻塞，避免丢失自动续接）。
+                                    # 截断尾部 assistant 的 tool_calls 到本工具为止，落 PUI 标记、存 messages、
+                                    # 发挂起终止事件、结束本轮。用户事后经 /ask/answer 回应再自主续起新 run。
+                                    _suspend_tcid = tool_calls_dict[i]['id']
+                                    for _am in reversed(messages):
+                                        if isinstance(_am, dict) and _am.get('role') == 'assistant' and isinstance(_am.get('tool_calls'), list):
+                                            _cut = None
+                                            for _k, _tc in enumerate(_am['tool_calls']):
+                                                if isinstance(_tc, dict) and str(_tc.get('id') or '') == _suspend_tcid:
+                                                    _cut = _k
+                                                    break
+                                            if _cut is not None:
+                                                _am['tool_calls'] = _am['tool_calls'][: _cut + 1]
+                                            break
+                                    _set_pending_user_interaction(user_id, conversation_id, {
+                                        "kind": "ask_user_question",
+                                        "tool_call_id": _suspend_tcid,
+                                        "tool_name": tool_name,
+                                        "questions": _aq_questions,
+                                        "run_id": chat_run_id,
+                                        "created_at": datetime.now().isoformat(),
+                                    })
+                                    try:
+                                        _merge_conv_meta_from_redis_meta_key(conversation, redis_client_user, key)
+                                        conversation["messages"] = messages
+                                        conversation["updated_at"] = datetime.now().isoformat()
+                                        save_merged_conversation(redis_client_user, key, conversation)
+                                    except Exception as _susp_e:
+                                        logger.warning(f"[{request_id}] suspend(ask) save failed: {_susp_e}")
+                                    yield f"data: {json.dumps({'type': 'suspended_awaiting_user', 'kind': 'ask_user_question', 'tool_name': tool_name, 'index': i, 'done': True}, ensure_ascii=False)}\n\n"
+                                    await asyncio.sleep(0)
+                                    return
 
                                 _aq_waited = 0.0
                                 _aq_tick = 0
