@@ -5104,17 +5104,23 @@ def _suggest_conversation_title_sync(
             {"role": "user", "content": user_prompt},
         ]
         _title_msgs = _maybe_apply_dashscope_context_cache(_title_msgs, auxiliary_model)
-        response = litellm.completion(
-            model=_lm_model,
-            messages=_title_msgs,
-            tools=TITLE_AGENT_TOOLS,
-            tool_choice={"type": "function", "function": {"name": "suggest_conversation_title"}},
-            temperature=0,
-            **_lm_kw,
-        )
-        title_usage = parse_usage_from_chunk_or_response(response)
+        # 不强制 tool_choice 指名函数——deepseek 等思考模式会因此 400。标题 agent 只有
+        # suggest_conversation_title 一个工具，改 tool_choice="auto" + 循环：没调用工具就顶回去
+        # 再要一次，直到拿到判断或试满。常态首轮即调用，无额外开销；供应商无关。
+        title_usage = None
         parsed = None
-        if hasattr(response, "choices") and response.choices:
+        for _attempt in range(3):
+            response = litellm.completion(
+                model=_lm_model,
+                messages=_title_msgs,
+                tools=TITLE_AGENT_TOOLS,
+                tool_choice="auto",
+                temperature=0,
+                **_lm_kw,
+            )
+            title_usage = parse_usage_from_chunk_or_response(response)
+            if not (hasattr(response, "choices") and response.choices):
+                break
             message = response.choices[0].message
             tool_calls = getattr(message, "tool_calls", None)
             if tool_calls and len(tool_calls) > 0:
@@ -5128,8 +5134,14 @@ def _suggest_conversation_title_sync(
                             parsed = _parse_first_json_object(raw_args)
                     elif isinstance(raw_args, dict):
                         parsed = raw_args
-            if parsed is None and getattr(message, "content", None):
+            if not isinstance(parsed, dict) and getattr(message, "content", None):
                 parsed = _parse_first_json_object(str(message.content))
+            if isinstance(parsed, dict):
+                break
+            _title_msgs = _title_msgs + [
+                {"role": "user", "content": "你必须调用 suggest_conversation_title 工具返回判断，不要只输出普通文本，现在就调用它。"}
+            ]
+            parsed = None
         if not isinstance(parsed, dict):
             return (False, None, title_usage)
         need_update = bool(parsed.get("need_update") is True)

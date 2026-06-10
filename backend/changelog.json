@@ -3,7 +3,7 @@
     "version": "0.1.8",
     "date": "2026-06-04",
     "changes": [
-      "敏感操作安全审核重构为三档（allow 直接放行 / withdraw_and_rethink 退回 agent 自行纠正 / need_confirm_after_warning 警告后用户确认），按对用户打扰程度能停就停、系统兜不住才弹卡；并修复 deepseek 等思考模式下检察员因强制 tool_choice 被噎成 100% 失败（改 tool_choice=auto + 循环到模型真正调用工具），三档判定不再被无脑降级成人工确认",
+      "敏感操作安全审核重构为三档（allow 直接放行 / withdraw_and_rethink 退回 agent 自行纠正 / need_confirm_after_warning 警告后用户确认），按对用户打扰程度能停就停、系统兜不住才弹卡；并修复 deepseek 等思考模式下检察员因强制 tool_choice 被噎成 100% 失败（改 tool_choice=auto + 循环到模型真正调用工具），三档判定不再被无脑降级成人工确认；对话标题 agent 同款 tool_choice 修复，deepseek 下标题不再永远失败留\"新对话\"",
       "新增 ask_user_question：agent 提问即阻塞本轮等用户点选(SSE 心跳保活)、答案作工具返回值续跑而不结束轮次；子 agent(Claude Code)触发 AskUserQuestion 时执行端就地打断并结构化抛出，主对话自动桥接(无 LLM 叙述)呈现选项、答完自动把结果回传子 agent 续接，全程不额外耗 LLM；subagent 续接/查看按 session 自动定位所属执行端，免再指定 device_id",
       "联网请求代理逐客户端显式声明 + 根治搜索 litellm 永久写 proxy env 的泄漏源头：该直连的直连、读页/SerpAPI/外部下载走代理，不再随进程 env 漂移误走；国内 / flops 资源节点模型不再被误代理走 Clash",
       "agent 现在懂得在 FlowDoc 文档里插 inline LaTeX 公式：协议说明里教了 $tex$ 写法、$ 转义规则、边界条件",
