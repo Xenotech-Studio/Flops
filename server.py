@@ -16173,7 +16173,7 @@ async def chat_stream(
         chat_run_id = internal_resume_run_id if internal_resume else uuid.uuid4().hex
         
         async def generate_response():
-            nonlocal conversation, messages
+            nonlocal conversation, messages, llm_messages
             assistant_message = ""
             # DeepSeek 等「思考模式」：下一轮请求须原样带回 assistant 的 reasoning_content
             reasoning_message_content = ""
