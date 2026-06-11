@@ -3337,6 +3337,17 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                   window.dispatchEvent(new Event('conversation-updated'));
                 }
                 return;
+              } else if (data.type === 'suspended_awaiting_user') {
+                // 本轮因等待用户确认/回答而挂起结束：结束流，但**保留 awaiting 卡**（不 reload 替换，
+                // 否则冲掉 review_id/awaiting 态、卡片失去可操作性）。用户回应后服务端自主续起新 run。
+                if (!isRestoreActive()) return;
+                streamCompleted = true;
+                setStreaming(false);
+                setStreamingFromResume(false);
+                setThinkingStatus('');
+                setMessages((prev) => [...prev, { role: 'assistant', content: assistantMessageContent, blocks: mergeDocumentBlocks(localAssistantBlocks) }]);
+                setCurrentAssistantBlocks([]);
+                return;
               } else if (data.done) {
                 if (!isRestoreActive()) return;
                 streamCompleted = true;
@@ -4173,6 +4184,25 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                   window.dispatchEvent(new Event('conversation-updated'));
                 }
                 return;
+              } else if (data.type === 'suspended_awaiting_user') {
+                // 挂起结束：结束流但保留 awaiting 卡（不 reload 替换）。详见 restore 分支注释。
+                if (!streamAlive()) return;
+                streamCompleted = true;
+                setStreaming(false);
+                setStreamingFromResume(false);
+                setThinkingStatus('');
+                if (!isContinueAgent) {
+                  setMessages((prev) => [
+                    ...prev,
+                    {
+                      role: 'assistant',
+                      content: assistantMessageContent,
+                      blocks: mergeDocumentBlocks(localAssistantBlocks),
+                    },
+                  ]);
+                }
+                setCurrentAssistantBlocks([]);
+                return;
               } else if (data.done) {
                 if (!streamAlive()) return;
                 streamCompleted = true;
@@ -4995,6 +5025,16 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                       setMessages(rawMessagesToLocal(decryptIncomingMessagesIfNeeded(updatedConv).messages || []));
                       window.dispatchEvent(new Event('conversation-updated'));
                     }
+                    return;
+                  } else if (data.type === 'suspended_awaiting_user') {
+                    // 挂起结束：结束流但保留 awaiting 卡（不 reload 替换）。详见 restore 分支注释。
+                    if (!streamAlive()) return;
+                    streamCompleted = true;
+                    setStreaming(false);
+                    setStreamingFromResume(false);
+                    setThinkingStatus('');
+                    setMessages((prev) => [...prev, { role: 'assistant', content: assistantMessageContent, blocks: mergeDocumentBlocks(localAssistantBlocks) }]);
+                    setCurrentAssistantBlocks([]);
                     return;
                   } else if (data.done) {
                     if (!streamAlive()) return;
