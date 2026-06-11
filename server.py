@@ -1802,7 +1802,14 @@ _DANGLING_TOOL_CALL_FILLER = json.dumps(
 
 
 def _balance_tool_calls_for_wire(messages: Any) -> Any:
-    """为每个 assistant.tool_calls 补齐缺失的后继 tool 响应（紧跟其后的连续 tool 块内未出现的 id）。"""
+    """为每个 assistant.tool_calls 补齐/归位后继 tool 响应。
+
+    两类历史损伤都在这里就地修复（只改发往模型的副本，不改 canonical 存储）：
+    1. 悬空 tool_calls：响应缺失的 id 补合成 tool 行；
+    2. tool 响应被非 tool 消息切断（如旧版 skill 注入在并行 tool_calls 循环内插了
+       isMeta user）：把本段（到下一条 assistant 为止）内 id 匹配的 tool 消息提前到
+       紧跟 assistant 之后，被夹的其他消息按原相对顺序后移。
+    """
     if not isinstance(messages, list) or not messages:
         return messages
     out: List[Dict[str, Any]] = []
@@ -1823,18 +1830,35 @@ def _balance_tool_calls_for_wire(messages: Any) -> Any:
                     _tid = str(tc.get("id") or "").strip()
                     if _tid:
                         want_ids.append(_tid)
+            # 段边界：到下一条 assistant（或末尾）为止
+            seg_end = i + 1
+            while seg_end < n and not (
+                isinstance(messages[seg_end], dict) and messages[seg_end].get("role") == "assistant"
+            ):
+                seg_end += 1
+            matched: List[Dict[str, Any]] = []
+            rest: List[Any] = []
             responded: Set[str] = set()
-            j = i + 1
-            while j < n and isinstance(messages[j], dict) and messages[j].get("role") == "tool":
-                out.append(messages[j])
-                responded.add(str(messages[j].get("tool_call_id") or "").strip())
-                j += 1
+            for j in range(i + 1, seg_end):
+                mj = messages[j]
+                _tid = (
+                    str(mj.get("tool_call_id") or "").strip()
+                    if isinstance(mj, dict) and mj.get("role") == "tool"
+                    else ""
+                )
+                if _tid and _tid in want_ids and _tid not in responded:
+                    matched.append(mj)
+                    responded.add(_tid)
+                else:
+                    rest.append(mj)
+            out.extend(matched)
             for _tid in want_ids:
                 if _tid not in responded:
                     out.append(
                         {"role": "tool", "tool_call_id": _tid, "content": _DANGLING_TOOL_CALL_FILLER}
                     )
-            i = j
+            out.extend(rest)
+            i = seg_end
             continue
         i += 1
     return out
@@ -17584,6 +17608,10 @@ async def chat_stream(
                         # 本轮所有 tool_result 处理完后再合并注入一条 isMeta user(image_url part),
                         # 以免在多个 tool_result 之间插 user 违反 OpenAI 顺序协议。
                         pending_agent_vision_attachments: List[Dict[str, Any]] = []
+                        # skill 正文注入同理：并行 tool_calls 时（如 invoke_skill + doc_get_tree 同发）
+                        # 在循环内立刻 append user 会把后一条 tool message 与 assistant.tool_calls 切断，
+                        # 该对话此后每次发送都被上游 400 拒掉。先攒着，出循环再插。
+                        pending_skill_user_injections: List[str] = []
 
                         # 执行每个tool_call（含可能前置插入的 open_tool_packages）
                         for i in range(len(tool_calls_dict)):
@@ -18315,9 +18343,9 @@ async def chat_stream(
                                     conversation.pop("active_skill_user_injection", None)
                                     conversation["active_skill_prompt"] = ""
                                     if inj:
-                                        _meta_user = {"role": "user", "content": inj, "isMeta": True}
-                                        messages.append(_meta_user)
-                                        llm_messages.append(_meta_user)
+                                        # 不能在 tool 循环内直接 append user（会切断并行 tool_calls 的
+                                        # 后续 tool message），出循环后统一插入。
+                                        pending_skill_user_injections.append(inj)
                                 except Exception as _skill_inj_err:
                                     logger.warning(
                                         f"[{request_id}] {get_time_offset(request_start_time)} "
@@ -18325,7 +18353,13 @@ async def chat_stream(
                                     )
                             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 工具结果已添加到消息列表")
 
-                        # 本轮 tool 循环结束:若有图片读取,合并成一条 isMeta user 注入(text 摘要 + 各张 image_url)。
+                        # 本轮 tool 循环结束:先插 skill 正文 isMeta user(必须在所有 tool message 之后,
+                        # 否则并行 tool_calls 的后一条 tool 会被 user 切断,上游 400)。
+                        for _skill_inj in pending_skill_user_injections:
+                            _meta_user = {"role": "user", "content": _skill_inj, "isMeta": True}
+                            messages.append(_meta_user)
+                            llm_messages.append(_meta_user)
+                        # 若有图片读取,合并成一条 isMeta user 注入(text 摘要 + 各张 image_url)。
                         # 必须等 for 循环出来再插,否则中间的 tool message 会被 user 切断。
                         if pending_agent_vision_attachments:
                             try:
