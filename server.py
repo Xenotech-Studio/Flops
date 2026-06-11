@@ -2717,6 +2717,13 @@ async def execute_tool(
                         args = dict(args)
                         args.pop("conda_env", None)
                         args.pop("conda_prefix", None)
+                # 同样防御：执行端没声明 wsl cap 就丢弃 use_wsl=true（旧 executor 不识别会忽略，
+                # 但 schema 漂移 / 历史 args 重放等场景仍可能带进来；执行端侧也会按 sys.platform 兜底）。
+                if _LOCAL_EXEC_WSL_CAPABILITY not in (executor_caps or []):
+                    if args.get("use_wsl") or args.get("wsl"):
+                        args = dict(args)
+                        args.pop("use_wsl", None)
+                        args.pop("wsl", None)
                 if not _executor_supports_env_profile(executor_caps):
                     args, _env_profile_err = _wrap_local_exec_command_with_env_profile(args, executor_data)
                     if _env_profile_err:
@@ -6420,6 +6427,10 @@ _LOCAL_EXEC_ENV_PROFILE_CAPABILITY = "executor.command.env_profile"
 # build_available_tools_for_chat 据此决定是否把 `conda_env` / `conda_prefix` 暴露给 LLM 工具 schema —
 # 没这个 cap 就不让 agent 用 conda 字段（venv 始终可用，不依赖 conda）。
 _LOCAL_EXEC_CONDA_CAPABILITY = "executor.command.conda"
+# 「本机是否能跑 WSL2」能力，仅 Windows 执行端可能声明；探测 `wsl.exe -l -q` + 至少一个真实发行版。
+# build_available_tools_for_chat 据此决定是否把 `use_wsl` 暴露给 LLM 工具 schema —
+# 没这个 cap 的并集就不让 agent 看到 use_wsl 字段（Unix 执行端无需此字段，本就原生）。
+_LOCAL_EXEC_WSL_CAPABILITY = "executor.command.wsl"
 _LOCAL_EXEC_ENV_PROFILE_CONDA_NAME_RE = re.compile(r"^[A-Za-z0-9._\-]+$")
 _LOCAL_EXEC_ENV_PROFILE_PATH_FORBIDDEN_RE = re.compile(r'[`$"\n\r\x00]')
 
@@ -6966,7 +6977,7 @@ LOCAL_EXECUTOR_TOOLS = [
         "type": "function",
         "function": {
             "name": "local_exec_command",
-            "description": "在本地执行端上执行命令行命令。适合 git clone、安装依赖、运行构建/测试命令。返回 exit_code/stdout/stderr。调用时请先输出 description（目的描述），再输出 command 等其余字段，便于界面流式展示。可选传 device_id 指定在哪台设备执行。**要在 conda/venv 环境里跑命令，就传 `conda_env`/`conda_prefix`/`venv` 三选一，别把 `conda run` / `conda activate` 写进 command**——服务端会包装（三者如何取舍、`LD_LIBRARY_PATH` 注入等详见基础工具包说明）。**`tmp/` 免审核**：若 `cwd` 设为工作区相对路径 `tmp/` 或 `tmp/子路径`，则 `rm`、`mv` 等敏感操作自动放行，无需等待用户确认弹窗——适合构建产物清理、临时文件操作等。**后台模式**：传 `background=true` 时立即返回 `{task_id, pid, log_path}`，进程脱离父对话独立跑（stdout/stderr 合并到 log 文件）；适合可视化进程、dev server、watcher 等不会自然结束的长跑任务，**不要**对短时一次性命令开后台。后台任务进程结束时会以 isMeta 消息把状态自动告诉你；想中途查看输出用 `local_read_file` 读 log_path；想中止用 `local_task_stop(task_id)`；想看本机当前所有后台任务用 `local_task_list`。后台模式下 timeout_seconds 不生效。",
+            "description": "在本地执行端上执行命令行命令。适合 git clone、安装依赖、运行构建/测试命令。返回 exit_code/stdout/stderr。调用时请先输出 description（目的描述），再输出 command 等其余字段，便于界面流式展示。可选传 device_id 指定在哪台设备执行。**要在 conda/venv 环境里跑命令，就传 `conda_env`/`conda_prefix`/`venv` 三选一，别把 `conda run` / `conda activate` 写进 command**——服务端会包装（三者如何取舍、`LD_LIBRARY_PATH` 注入等详见基础工具包说明）。**`tmp/` 免审核**：若 `cwd` 设为工作区相对路径 `tmp/` 或 `tmp/子路径`，则 `rm`、`mv` 等敏感操作自动放行，无需等待用户确认弹窗——适合构建产物清理、临时文件操作等。**WSL2 透明执行**：当执行端具备 `executor.command.wsl` 能力（仅 Windows + 已装 WSL 发行版）时，可传 `use_wsl=true` 把命令送入 WSL2 默认发行版的 bash 执行，而非原生 PowerShell；适合 grep/sed/awk/curl 等 Linux 工具更顺手的场景；Unix 执行端忽略此字段。**后台模式**：传 `background=true` 时立即返回 `{task_id, pid, log_path}`，进程脱离父对话独立跑（stdout/stderr 合并到 log 文件）；适合可视化进程、dev server、watcher 等不会自然结束的长跑任务，**不要**对短时一次性命令开后台。后台任务进程结束时会以 isMeta 消息把状态自动告诉你；想中途查看输出用 `local_read_file` 读 log_path；想中止用 `local_task_stop(task_id)`；想看本机当前所有后台任务用 `local_task_list`。后台模式下 timeout_seconds 不生效。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -6975,6 +6986,7 @@ LOCAL_EXECUTOR_TOOLS = [
                     "cwd": {"type": "string", "description": "可选。工作目录（相对本地工作区根目录或绝对路径）"},
                     "timeout_seconds": {"type": "integer", "description": "可选。命令最长运行秒数，上限86400（24h）。短时任务建议180；较久构建/下载建议3600。若模型不填此字段，系统会默认3600。background=true 时本参数被忽略。"},
                     "background": {"type": "boolean", "description": "可选。true 表示开后台模式：进程脱离对话独立跑，工具立即返回 {task_id, pid, log_path}，结束时自动 isMeta 通知。仅对**预期长跑且不需要立即拿 stdout 的命令**使用（dev server、可视化进程、watcher 等）。短命令、需要看输出立即决策的命令，不要开。"},
+                    "use_wsl": {"type": "boolean", "description": "可选，默认 false。仅当目标执行端具备 `executor.command.wsl` 能力时有效（Windows + 已装 WSL2 发行版）：true 时把命令透明送入 WSL2 默认发行版的 bash 执行，而非原生 PowerShell；适合 grep/sed/awk/curl/find 等在 Linux 下更顺手的命令、需 Linux 子系统的脚本/工具链等。Unix 执行端忽略此字段。注意：use_wsl=true 时命令应使用 bash 语法、路径用 Linux 风格（PowerShell 语法不会生效）。"},
                     "device_id": {"type": "string", "description": "可选。目标执行端ID（device_id）。不填则使用当前会话绑定的设备。"},
                     "conda_env": {"type": "string", "description": "conda 环境**名**（如 `torch2`，须在 conda 默认 envs_dirs 里）。与 conda_prefix/venv 互斥；用法详见基础工具包说明。"},
                     "conda_prefix": {"type": "string", "description": "conda 环境目录的**绝对路径**（环境不在默认 envs_dirs、按名找不到时用它）。与 conda_env/venv 互斥；用法详见基础工具包说明。"},
@@ -7732,12 +7744,12 @@ def _project_local_exec_command_tool_for_caps(
 ) -> Dict[str, Any]:
     """根据执行端能力并集，裁剪 local_exec_command 的工具 schema。
 
-    当前只裁 `conda_env` / `conda_prefix` 两个字段：只有任一在线执行端声明
-    capability `executor.command.conda` 时才把这两个参数暴露给 LLM，
-    否则对应字段和描述里的 conda 片段都移除，避免 agent 在没 conda 的机器上调用。
-    venv 永远保留（不依赖 conda）。
+    多 cap 投影（按需移除字段）：
+    - `executor.command.conda` 缺失 → 移除 `conda_env` / `conda_prefix`，描述里的 conda 段一并裁掉。
+      venv 永远保留（不依赖 conda）。
+    - `executor.command.wsl` 缺失 → 移除 `use_wsl`，描述里的 WSL 段一并裁掉。
 
-    不会改动输入对象：返回一份浅/深拷贝（仅当需要裁剪时）。
+    不会改动输入对象：仅当需要裁剪时返回 deepcopy。
     """
     try:
         fn = tool.get("function") or {}
@@ -7745,25 +7757,51 @@ def _project_local_exec_command_tool_for_caps(
             return tool
     except Exception:
         return tool
-    if _LOCAL_EXEC_CONDA_CAPABILITY in (union_caps or []):
+    caps = union_caps or []
+    has_conda = _LOCAL_EXEC_CONDA_CAPABILITY in caps
+    has_wsl = _LOCAL_EXEC_WSL_CAPABILITY in caps
+    if has_conda and has_wsl:
         return tool
     import copy as _copy
 
     cloned = _copy.deepcopy(tool)
     params = ((cloned.get("function") or {}).get("parameters") or {})
     props = params.get("properties") or {}
-    for k in ("conda_env", "conda_prefix"):
-        props.pop(k, None)
+    if not has_conda:
+        for k in ("conda_env", "conda_prefix"):
+            props.pop(k, None)
+    if not has_wsl:
+        props.pop("use_wsl", None)
     params["properties"] = props
-    # 描述里去掉 conda 相关段，保留 venv 提示
+
+    # 重新拼描述：按缺失能力拼对应说明
     fn2 = cloned.get("function") or {}
-    fn2["description"] = (
-        "在本地执行端上执行命令行命令。适合 git clone、安装依赖、运行构建/测试命令。"
-        "返回 exit_code/stdout/stderr。调用时请先输出 description（目的描述），再输出 command 等其余字段。"
-        "可选传 device_id 指定在哪台设备执行。"
-        "可选 venv：传入 Python venv 目录路径，系统会自动在该虚拟环境内执行命令，无需在 command 里写 `source activate`。"
-        "（注：当前执行端未检测到 conda，因此不暴露 conda_env / conda_prefix 参数；如需 conda 隔离请先在该设备上安装 conda 并重启执行端。）"
-    )
+    desc_parts = [
+        "在本地执行端上执行命令行命令。适合 git clone、安装依赖、运行构建/测试命令。",
+        "返回 exit_code/stdout/stderr。调用时请先输出 description（目的描述），再输出 command 等其余字段。",
+        "可选传 device_id 指定在哪台设备执行。",
+    ]
+    if has_conda:
+        desc_parts.append(
+            "**要在 conda/venv 环境里跑命令，就传 `conda_env`/`conda_prefix`/`venv` 三选一，"
+            "别把 `conda run` / `conda activate` 写进 command**——服务端会包装。"
+        )
+    else:
+        desc_parts.append(
+            "可选 venv：传入 Python venv 目录路径，系统会自动在该虚拟环境内执行命令，无需在 command 里写 `source activate`。"
+            "（注：当前执行端未检测到 conda，因此不暴露 conda_env / conda_prefix 参数；如需 conda 隔离请先在该设备上安装 conda 并重启执行端。）"
+        )
+    if has_wsl:
+        desc_parts.append(
+            "**WSL2 透明执行**：当前在线执行端中至少一台具备 `executor.command.wsl` 能力（Windows + 已装 WSL2 发行版），"
+            "可传 `use_wsl=true` 把命令送入 WSL2 默认发行版的 bash 执行，而非原生 PowerShell；适合 grep/sed/awk 等 Linux 命令更顺手的场景；"
+            "Unix 执行端忽略此字段。"
+        )
+    else:
+        desc_parts.append(
+            "（注：当前在线执行端均未声明 WSL 能力，不暴露 use_wsl 字段；Windows 执行端如需透明 WSL2 执行请先安装 WSL 发行版并重启执行端。）"
+        )
+    fn2["description"] = "".join(desc_parts)
     return cloned
 
 
