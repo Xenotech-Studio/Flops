@@ -8,7 +8,14 @@ chat_v2 服务端：对同一 run 的 SSE 在写入 buffer 时做与前端等价
 from __future__ import annotations
 
 import json
+import time
 from typing import Any, Dict, List, Optional
+
+# 合并中的 tool_result_chunk 每隔这么久向 buffer 落一条「累计快照」：
+# 否则长跑工具（如 subagent 几分钟全是 trc）期间 pending 一直不落 buffer，
+# 中途 reload/重连的订阅者重放不到任何已发生的工具直播（卡片只剩"正在输出…"）。
+# 快照是 set 整键覆盖语义（stdout/agent_blocks 均为 pending 起点以来的累计），重放逐条覆盖等价于终态。
+_TRC_SNAPSHOT_INTERVAL_SECONDS = 2.0
 
 
 def _get_at_path(root: Any, path_str: str) -> Any:
@@ -207,6 +214,8 @@ class ChatV2StreamCoalescer:
         # trc: _pending is merged result dict + index; we store in _trc_index, _trc_merged
         self._trc_index: int = 0
         self._trc_merged: Dict[str, Any] = {}
+        # 周期快照计时：pending trc 起点 / 上次快照时间（见 _TRC_SNAPSHOT_INTERVAL_SECONDS）
+        self._trc_last_snapshot_ts: float = 0.0
         # tcd: _tcd_index, _tcd_args
         self._tcd_index: int = 0
         self._tcd_args: str = ""
@@ -245,6 +254,7 @@ class ChatV2StreamCoalescer:
         self._pending = None
         self._trc_merged = {}
         self._trc_index = 0
+        self._trc_last_snapshot_ts = 0.0
         self._tcd_args = ""
         self._tcd_index = 0
 
@@ -291,6 +301,19 @@ class ChatV2StreamCoalescer:
 
         if k == "trc" and self.can_merge_trc(self._kind, d):
             self._trc_merged = merge_tool_result_chunk(self._trc_merged, d)
+            # 长跑工具期间周期性把累计快照落 buffer（不清空、继续累计），让中途重连者重放得到已发生的直播
+            now = time.time()
+            if now - self._trc_last_snapshot_ts >= _TRC_SNAPSHOT_INTERVAL_SECONDS:
+                self._trc_last_snapshot_ts = now
+                out.append(
+                    _format_sse(
+                        {
+                            "type": "tool_result_chunk",
+                            "index": int(self._trc_index),
+                            "set": self._trc_merged,
+                        }
+                    )
+                )
             return out
 
         if k == "tcd" and self._kind == "tcd" and d.get("type") == "tool_call_delta":
@@ -313,6 +336,7 @@ class ChatV2StreamCoalescer:
             self._kind = "trc"
             self._trc_index = int(d.get("index", 0))
             self._trc_merged = merge_tool_result_chunk({}, d)
+            self._trc_last_snapshot_ts = time.time()
             return out
         if k2 == "tcd":
             self._kind = "tcd"
