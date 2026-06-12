@@ -3,6 +3,7 @@
     "version": "0.1.8",
     "date": "2026-06-04",
     "changes": [
+      "拦截后台命令 nohup/& 自我脱管写法并退回 agent 改写：任务面板、停止与完成通知不再失真",
       "修复长跑工具(subagent/命令行)中途刷新或重连后看不到已发生的工作直播：重放 buffer 每 2 秒落一条累计快照，重连即重现",
       "修复 /技能 遇并行工具调用把对话永久写坏致无法继续回复：技能正文注入挪出工具循环，已坏历史发送前自动归位",
       "敏感操作安全审核重构为三档（allow 直接放行 / withdraw_and_rethink 退回 agent 自行纠正 / need_confirm_after_warning 警告后用户确认），按对用户打扰程度能停就停、系统兜不住才弹卡；并修复 deepseek 等思考模式下检察员因强制 tool_choice 被噎成 100% 失败（改 tool_choice=auto + 循环到模型真正调用工具），三档判定不再被无脑降级成人工确认；对话标题 agent 同款 tool_choice 修复，deepseek 下标题不再永远失败留\"新对话\"",

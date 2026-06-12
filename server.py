@@ -2775,6 +2775,32 @@ async def execute_tool(
                         "command": _cmd_line,
                         "cwd": str(args.get("cwd") or "").strip(),
                     }
+                # 自我后台化拦截：Windows PowerShell 的 `&` 是调用运算符，仅 Unix 语义
+                # （非 Windows 执行端，或 Windows 上走 WSL/bash）时检查。
+                _unix_shell_semantics = (
+                    _detect_executor_os_kind(executor_data) != "windows"
+                    or bool(args.get("use_wsl") or args.get("wsl"))
+                )
+                if _unix_shell_semantics and _server_local_exec_self_daemonizes(
+                    _cmd_line, bool(args.get("background"))
+                ):
+                    return {
+                        "ok": False,
+                        "success": False,
+                        "error": (
+                            "命令把真实工作进程甩到了后台自我脱管（`nohup ... &` / `setsid` / 末尾 `&`）："
+                            "被跟踪的外层 shell 会立刻退出（任务卡 0 秒显示完成），真正的工作进程脱离任务注册表——"
+                            "后台任务面板看不到、local_task_stop 停不掉、结束时也不会有【后台任务完成】通知。请改写后重试。"
+                        ),
+                        "blocked_reason": "self_daemonizing_command_untracked",
+                        "policy_hint": (
+                            "长时命令请用 background=true 并**去掉** nohup/`&`/setsid——执行端会自动脱离对话托管进程、"
+                            "单独落日志、结束时回【后台任务完成】消息。需要自定义日志路径直接 `> /path/to/xx.log 2>&1` "
+                            "重定向即可（不加 `&`）。若是想并行多个子命令后统一收口，保留 `wait` 收尾即不会被拦。"
+                        ),
+                        "command": _cmd_line,
+                        "cwd": str(args.get("cwd") or "").strip(),
+                    }
                 _cwd_line = str(args.get("cwd") or "").strip()
                 _wr_for_sandbox = str(executor_data.get("workspace_root") or "").strip()
                 # 工作区 tmp/temp 下或 command 内仅含 WR/tmp|WR/temp 绝对路径时预先放行；对 agent 的文案只提 tmp/
@@ -6385,6 +6411,33 @@ _SERVER_SENSITIVE_LOCAL_EXEC_RULES: List[Dict[str, str]] = [
 def _server_local_exec_invokes_cmd_exe(command: str) -> bool:
     """执行端在 Windows 上以 PowerShell 承载；cmd /c|/k 易引号错位。与执行端策略一致，在云端先拦。"""
     return bool(_LOCAL_EXEC_CMD_EXE_SWITCH_RE.search(command or ""))
+
+
+# 自我后台化检测：剥掉引号内文本后找 shell 控制符 `&`（排除 &&、2>&1、&>、|&、<& 等形态）
+_LOCAL_EXEC_QUOTED_SPAN_RE = re.compile(r"'[^']*'|\"[^\"]*\"")
+_LOCAL_EXEC_AMP_CONTROL_RE = re.compile(r"(?<![&|<>])&(?![&>])")
+
+
+def _server_local_exec_self_daemonizes(command: str, background: bool) -> bool:
+    """检测命令把真实工作进程甩到后台自我脱管（`nohup ... &` / `setsid` / 裸 `&`）。
+
+    这种写法下被跟踪的外层 shell 立刻退出（任务卡 0 秒"完成"），真进程脱离
+    bg_task_registry——任务面板看不到、local_task_stop 停不掉、结束也无通知。
+    仅适用 Unix shell 语义（Windows PowerShell 的 `&` 是调用运算符，调用方需先排除）。
+
+    - 引号内的 `&`（如 curl URL 参数）已剥除，不误伤；
+    - `a & b & wait` 是"并行后收口"，外层 shell 会等到全部结束、跟踪正确，放行；
+    - background=true：任何脱管形态都拦（执行端已托管，二次后台化纯粹有害）；
+    - 同步调用：仅拦 nohup/setsid/disown 配合的强后台化意图（应改用 background=true）。
+    """
+    c = _LOCAL_EXEC_QUOTED_SPAN_RE.sub("", command or "")
+    if re.search(r"\bwait\b", c):
+        return False
+    has_amp = bool(_LOCAL_EXEC_AMP_CONTROL_RE.search(c))
+    has_daemon_tool = bool(re.search(r"\bsetsid\b|\bdisown\b", c))
+    if background:
+        return has_amp or has_daemon_tool
+    return has_daemon_tool or (bool(re.search(r"\bnohup\b", c)) and has_amp)
 
 def _detect_executor_os_kind(executor_data: Optional[Dict[str, Any]]) -> str:
     """从 executor_data.device_name 的默认前缀粗略识别 OS：'windows' / 'unix' / ''（未知）。
