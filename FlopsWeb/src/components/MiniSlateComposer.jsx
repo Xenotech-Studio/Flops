@@ -279,6 +279,41 @@ function removeRefByKey(editor, key) {
   }
 }
 
+/**
+ * 用 text 替换听写锚点区间 [startRef, endRef]，并把 endRef 重新锚定到新文本末尾。
+ * pending=true 时给文本打 asrPending 标记（renderLeaf 灰显）；定稿时落普通文本。
+ * 锚点用 Editor.pointRef 表达，用户在区间外的并发编辑会被 Slate 自动位移吸收。
+ */
+function replaceDictationRange(editor, anchor, text, pending) {
+  const start = anchor.startRef.current;
+  const end = anchor.endRef.current;
+  if (!start || !end) return;
+  Editor.withoutNormalizing(editor, () => {
+    const range = { anchor: start, focus: end };
+    Transforms.select(editor, range);
+    if (Range.isExpanded(range)) Transforms.delete(editor);
+    if (text) {
+      Transforms.insertNodes(editor, pending ? { text, asrPending: true } : { text });
+    }
+    anchor.endRef.unref();
+    const sel = editor.selection;
+    const newEnd = sel ? Range.end(sel) : anchor.startRef.current;
+    anchor.endRef = Editor.pointRef(editor, newEnd, { affinity: 'forward' });
+  });
+}
+
+function releaseDictationAnchor(anchorRef) {
+  const a = anchorRef.current;
+  if (!a) return;
+  try {
+    a.startRef.unref();
+    a.endRef.unref();
+  } catch {
+    /* 已释放 */
+  }
+  anchorRef.current = null;
+}
+
 /** 深拷贝后替换整篇文档（用于从历史消息还原编辑态） */
 function replaceEditorChildren(editor, paragraphNodes) {
   const frag =
@@ -390,7 +425,15 @@ function renderElement(props) {
   }
 }
 
-function renderLeaf({ attributes, children }) {
+function renderLeaf({ attributes, children, leaf }) {
+  if (leaf.asrPending) {
+    // 语音听写中尚未定稿的文本:灰显,定稿(commit)后转为普通文本
+    return (
+      <span {...attributes} style={{ opacity: 0.5 }}>
+        {children}
+      </span>
+    );
+  }
   return <span {...attributes}>{children}</span>;
 }
 
@@ -423,6 +466,8 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
   const editor = useMemo(() => withInlinesAndVoids(withReact(withHistory(createEditor()))), []);
   const editableContainerRef = useRef(null);
   const imeComposingRef = useRef(false);
+  /** 听写会话锚点:{ startRef, endRef }(Editor.pointRef,随编辑自动位移);null = 无会话 */
+  const dictationAnchorRef = useRef(null);
   // Slate 0.115：Slate 组件的 value 仅作为 initial value；后续状态由 editor 内部维护。
   const [initialValue] = useState(() => EMPTY_VALUE);
 
@@ -483,6 +528,44 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
       },
       clearSkillPill: () => {
         clearSkillPill(editor);
+        reportChange();
+      },
+      /** 开始一段语音听写:在当前光标处建立锚点(选区展开时先收拢到末端) */
+      dictationBegin: () => {
+        try {
+          ReactEditor.focus(editor);
+        } catch {
+          /* ignore */
+        }
+        if (!editor.selection) {
+          Transforms.select(editor, Editor.end(editor, []));
+        } else if (Range.isExpanded(editor.selection)) {
+          Transforms.collapse(editor, { edge: 'end' });
+        }
+        releaseDictationAnchor(dictationAnchorRef);
+        const pt = Range.start(editor.selection);
+        dictationAnchorRef.current = {
+          startRef: Editor.pointRef(editor, pt, { affinity: 'backward' }),
+          endRef: Editor.pointRef(editor, pt, { affinity: 'forward' }),
+        };
+      },
+      /** 听写增量:用最新全量文本替换锚点区间(灰显待定态) */
+      dictationUpdate: (text) => {
+        if (!dictationAnchorRef.current) return;
+        replaceDictationRange(editor, dictationAnchorRef.current, String(text || ''), true);
+      },
+      /** 听写定稿:落普通文本并释放锚点 */
+      dictationCommit: (text) => {
+        if (!dictationAnchorRef.current) return;
+        replaceDictationRange(editor, dictationAnchorRef.current, String(text || ''), false);
+        releaseDictationAnchor(dictationAnchorRef);
+        reportChange();
+      },
+      /** 听写取消:清掉待定文本并释放锚点 */
+      dictationCancel: () => {
+        if (!dictationAnchorRef.current) return;
+        replaceDictationRange(editor, dictationAnchorRef.current, '', false);
+        releaseDictationAnchor(dictationAnchorRef);
         reportChange();
       },
       hydrateWithUserMessageContent: (content, flopsRefs) => {

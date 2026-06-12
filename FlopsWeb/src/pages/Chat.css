@@ -3013,6 +3013,7 @@ html[data-theme="dark"] .chat-messages .tool-package-nav-line {
   grid-template-columns: auto 1fr auto;
   grid-template-rows: auto;
   align-items: center;
+  position: relative;
   column-gap: 4px;
   border: 1px solid color-mix(in srgb, var(--color-border) 72%, transparent);
   border-radius: var(--composer-pill-radius);
@@ -3310,6 +3311,61 @@ textarea.composer-field:focus-visible {
  */
 .composer-pill.composer-pill--stacked {
   border-radius: 26px;
+}
+
+/* 发送键的麦克风/听写多态(空输入时整键化身语音按钮) */
+.composer-pill > .send-button .mic-icon {
+  width: 17px;
+  height: 17px;
+  display: block;
+}
+
+.composer-pill > .send-button.is-dictation {
+  border-color: #dc2626;
+  background: #dc2626;
+  color: #ffffff;
+  animation: mic-recording-pulse 1.6s ease-in-out infinite;
+}
+
+.composer-pill > .send-button.is-dictation:hover:not(:disabled) {
+  border-color: #b91c1c;
+  background: #b91c1c;
+}
+
+.composer-pill > .send-button.is-finalizing {
+  animation: mic-recording-pulse 0.8s ease-in-out infinite;
+  opacity: 0.75;
+}
+
+@keyframes mic-recording-pulse {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, #dc2626 32%, transparent);
+  }
+  50% {
+    box-shadow: 0 0 0 5px color-mix(in srgb, #dc2626 0%, transparent);
+  }
+}
+
+/* 听写错误气泡：浮在胶囊上方,4s 自动消失 */
+.composer-dictation-error {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  right: 12px;
+  max-width: 320px;
+  padding: 6px 12px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: #b91c1c;
+  background: var(--color-bg-card, #fff);
+  border: 1px solid color-mix(in srgb, #dc2626 35%, transparent);
+  border-radius: 10px;
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.12), 0 2px 8px rgba(0, 0, 0, 0.06);
+  z-index: 220;
+}
+
+html[data-theme="dark"] .composer-dictation-error {
+  color: #fca5a5;
 }
 
 /* FlopsDesktop `.send-button`：置于胶囊内右侧 */
