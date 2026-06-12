@@ -171,6 +171,21 @@ FLOPS_CONTEXT_COMPRESS_VERBATIM_MIN_TAIL_MESSAGES = 20
 # FLOPS_TOOL_SOFT_TRIM_TAIL_CHARS = 1500  # 保留结尾字符数
 
 # --------------------
+# 火山引擎 豆包流式语音识别 2.0 — 实时听写中转（WS /api/ws/asr）
+# --------------------
+# 控制台 https://console.volcengine.com/speech/app 创建应用并开通「豆包流式语音识别」，
+# 拿 APP ID 与 Access Token 填到下面两项。计费：小时版按量 1 元/小时（资源包 0.8~0.9）。
+# VOLC_ASR_APP_KEY = "你的APP ID"
+# VOLC_ASR_ACCESS_KEY = "你的Access Token"
+# 资源 ID（默认 2.0 小时版；1.0 为 volc.bigasr.sauc.duration，并发版 .concurrent）
+# VOLC_ASR_RESOURCE_ID = "volc.seedasr.sauc.duration"
+# 端点（默认双向流式优化版，支持二遍识别 enable_nonstream，准确率更高；
+#       换 .../bigmodel 为逐包回包的低延迟版）
+# VOLC_ASR_WS_URL = "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async"
+# 热词（可选，列表或逗号分隔字符串；双向流式上限 100 tokens）
+# VOLC_ASR_HOTWORDS = ["Flops", "FlowDoc", "FlowTask"]
+
+# --------------------
 # APNs（Apple Push Notification service）— iOS 后台/锁屏推送
 # --------------------
 # 私钥（.p8，从 Apple Developer 「Keys」生成的 APNs Auth Key），与 firebase JSON 同放 backend/secrets/。
