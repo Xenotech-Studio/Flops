@@ -50,6 +50,7 @@ import {
   aesGcmEncrypt,
 } from '../flops-chat-ui';
 import { encodeDiagBlob } from '../utils/diagBlob.js';
+import { VoiceDictationSession } from '../utils/voiceDictation.js';
 import '../flops-chat-ui/chat-ui.css';
 import {
   rawMessagesToLocal,
@@ -1878,6 +1879,92 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     setComposerAttachMenuOpen(false);
     setComposerFlowdocPickOpen(true);
   }, []);
+
+  // -------------------- 语音听写（composer 内实时上屏） --------------------
+  // idle | starting | recording | finalizing
+  const [dictationState, setDictationState] = useState('idle');
+  const [dictationError, setDictationError] = useState('');
+  const dictationSessionRef = useRef(null);
+  const dictationErrorTimerRef = useRef(null);
+
+  const flashDictationError = useCallback((message) => {
+    setDictationError(message);
+    if (dictationErrorTimerRef.current) clearTimeout(dictationErrorTimerRef.current);
+    dictationErrorTimerRef.current = setTimeout(() => setDictationError(''), 4000);
+  }, []);
+
+  const stopDictationSession = useCallback((commit) => {
+    const session = dictationSessionRef.current;
+    if (!session) return;
+    if (commit) {
+      session.stop();
+      setDictationState('finalizing');
+    } else {
+      session.cancel();
+      dictationSessionRef.current = null;
+      composerRef.current?.dictationCancel();
+      setDictationState('idle');
+    }
+  }, []);
+
+  const onComposerMicClick = useCallback(async () => {
+    if (dictationState === 'finalizing') return;
+    if (dictationState === 'recording' || dictationState === 'starting') {
+      stopDictationSession(true);
+      return;
+    }
+    setDictationState('starting');
+    composerRef.current?.dictationBegin();
+    const session = new VoiceDictationSession({
+      token,
+      onResult: (text) => {
+        composerRef.current?.dictationUpdate(text);
+      },
+      onDone: (finalText) => {
+        if (dictationSessionRef.current === session) dictationSessionRef.current = null;
+        composerRef.current?.dictationCommit(finalText || '');
+        setDictationState('idle');
+        requestAnimationFrame(() => composerRef.current?.focus());
+      },
+      onError: (message) => {
+        if (dictationSessionRef.current === session) dictationSessionRef.current = null;
+        // 网络/服务故障时已有的增量文本保留为定稿，别让用户白说
+        composerRef.current?.dictationCommit(session.lastText || '');
+        setDictationState('idle');
+        flashDictationError(message);
+      },
+    });
+    dictationSessionRef.current = session;
+    await session.start();
+    if (dictationSessionRef.current === session && session.state === 'recording') {
+      setDictationState('recording');
+    }
+  }, [dictationState, stopDictationSession, token, flashDictationError]);
+
+  // 卸载 / 切换对话:放弃进行中的听写
+  useEffect(() => {
+    return () => {
+      if (dictationSessionRef.current) {
+        dictationSessionRef.current.cancel();
+        dictationSessionRef.current = null;
+        setDictationState('idle');
+      }
+      if (dictationErrorTimerRef.current) clearTimeout(dictationErrorTimerRef.current);
+    };
+  }, [conversationId]);
+
+  /** 听写进行中:发送键化身「结束听写」 */
+  const dictationActive = dictationState !== 'idle';
+  /**
+   * 麦克风模式:原本发送键灰着没事干的那个状态(没在跑、没字、没附件)。
+   * 有附件在传/已就绪时保持发送语义,避免按钮含义在上传过程中跳变。
+   */
+  const composerMicMode =
+    !dictationActive &&
+    !loading &&
+    !streaming &&
+    composerSnapshot.isEmpty &&
+    pendingAttachments.length === 0;
 
   /**
    * 聊天框粘贴 FlowDoc 访问链接 → 自动转 ref-pill，与「加号 → FlowDoc 文档…」picker 选中等价。
@@ -6138,35 +6225,81 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                             onPasteText={onComposerPasteText}
                           />
                         </div>
+                        {dictationError ? (
+                          <div className="composer-dictation-error" role="alert">
+                            {dictationError}
+                          </div>
+                        ) : null}
+                        {/* 一键多态:听写中=结束听写;空闲且没内容=麦克风;其余=发送/停止/入队 */}
                         <button
                           type="button"
-                          className={`send-button${(loading || streaming) && composerSnapshot.isEmpty ? ' is-stop' : ''}`}
+                          className={`send-button${
+                            !dictationActive && (loading || streaming) && composerSnapshot.isEmpty
+                              ? ' is-stop'
+                              : ''
+                          }${dictationActive ? ' is-dictation' : ''}${
+                            dictationState === 'finalizing' ? ' is-finalizing' : ''
+                          }${composerMicMode ? ' is-mic' : ''}`}
                           onClick={
-                            loading || streaming
-                              ? composerSnapshot.isEmpty
-                                ? handleStopCurrentRun
-                                : enqueueMessage
-                              : sendMessage
+                            dictationActive || composerMicMode
+                              ? onComposerMicClick
+                              : loading || streaming
+                                ? composerSnapshot.isEmpty
+                                  ? handleStopCurrentRun
+                                  : enqueueMessage
+                                : sendMessage
                           }
                           disabled={
-                            loading || streaming
-                              ? false
-                              : conversationFetchLoading ||
-                                pendingAttachments.some((a) => a.status === 'uploading') ||
-                                pendingAttachments.some((a) => a.status === 'error') ||
-                                /* 编辑器空 + 没有可发的附件 = 禁用 */
-                                (composerSnapshot.isEmpty &&
-                                  !pendingAttachments.some((a) => a.status === 'ready' && a.cosUrl))
+                            dictationActive
+                              ? dictationState === 'finalizing'
+                              : composerMicMode
+                                ? conversationFetchLoading
+                                : loading || streaming
+                                  ? false
+                                  : conversationFetchLoading ||
+                                    pendingAttachments.some((a) => a.status === 'uploading') ||
+                                    pendingAttachments.some((a) => a.status === 'error') ||
+                                    /* 编辑器空 + 没有可发的附件 = 禁用 */
+                                    (composerSnapshot.isEmpty &&
+                                      !pendingAttachments.some((a) => a.status === 'ready' && a.cosUrl))
                           }
                           aria-label={
-                            (loading || streaming) && composerSnapshot.isEmpty
-                              ? '停止'
-                              : loading || streaming
-                                ? '加入待发队列'
-                                : '发送'
+                            dictationActive
+                              ? dictationState === 'finalizing'
+                                ? '正在定稿…'
+                                : '结束语音输入'
+                              : composerMicMode
+                                ? '语音输入'
+                                : (loading || streaming) && composerSnapshot.isEmpty
+                                  ? '停止'
+                                  : loading || streaming
+                                    ? '加入待发队列'
+                                    : '发送'
+                          }
+                          title={
+                            dictationActive
+                              ? '结束语音输入'
+                              : composerMicMode
+                                ? '语音输入'
+                                : undefined
                           }
                         >
-                          {(loading || streaming) && composerSnapshot.isEmpty ? '■' : '↑'}
+                          {dictationActive || composerMicMode ? (
+                            <svg viewBox="0 0 24 24" fill="none" className="mic-icon" aria-hidden="true">
+                              <rect x="9" y="3" width="6" height="11" rx="3" stroke="currentColor" strokeWidth="1.5" />
+                              <path
+                                d="M5.5 11.5a6.5 6.5 0 0 0 13 0"
+                                stroke="currentColor"
+                                strokeWidth="1.5"
+                                strokeLinecap="round"
+                              />
+                              <path d="M12 18v3" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+                            </svg>
+                          ) : (loading || streaming) && composerSnapshot.isEmpty ? (
+                            '■'
+                          ) : (
+                            '↑'
+                          )}
                         </button>
                       </div>
                     </div>
