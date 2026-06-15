@@ -25,7 +25,9 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
+import re
 import threading
 import uuid
 from datetime import datetime, timezone
@@ -81,6 +83,16 @@ def _cfg_int_nonneg(name: str, default: int = 0) -> int:
     v = getattr(_flops_config, name, default)
     try:
         return max(0, int(v))
+    except (TypeError, ValueError):
+        return default
+
+
+def _cfg_num(name: str, default: float) -> float:
+    if _flops_config is None:
+        return default
+    v = getattr(_flops_config, name, default)
+    try:
+        return float(v)
     except (TypeError, ValueError):
         return default
 
@@ -311,7 +323,38 @@ def context_compress_verbatim_bounds() -> Dict[str, int]:
     }
 
 
-def combined_projection_l1_chars(
+def context_compress_ignore_system_overhead() -> bool:
+    """压缩策略判定是否忽略每请求固定系统开销（主 system + tools schema）。
+
+    默认 True：band 选档 / 切分点 / 排空触发都只对『摘要注入 + verbatim 尾』这个
+    会话内在量衡量，不把随『打开的工具包』动态变化的固定开销算进去——否则边界随工具包
+    抖动，且固定开销 + min-tail 地板一旦逼近 soft 上限会让 repair 永远选不出 active 摘要
+    （= 永久全量 verbatim → 同步摘要打满 → 卡死）。阈值因此应理解为『会话历史投影预算』。
+    仅影响**判定**；真实发给 LLM 的 messages 内容不受影响。
+    """
+    return _cfg_bool("FLOPS_CONTEXT_COMPRESS_IGNORE_SYSTEM_OVERHEAD", True)
+
+
+def _approx_tokens_from_chars(chars: int) -> int:
+    """把『只有字符估值』的固定开销（主 system / tools schema，偏英文+JSON）粗折成 token。"""
+    c = max(0, int(chars))
+    if c == 0:
+        return 0
+    return int(math.ceil(c / _tok_latin_chars_per_token() * _tok_safety_margin() * _tok_global_calibration()))
+
+
+def _decision_overhead_tokens(primary_system_l1_chars: int, tools_schema_l1_chars: int) -> int:
+    """压缩判定用的固定开销（token 口径）：忽略开关打开时为 0（见 context_compress_ignore_system_overhead）。"""
+    if context_compress_ignore_system_overhead():
+        return 0
+    return _approx_tokens_from_chars(int(primary_system_l1_chars) + int(tools_schema_l1_chars))
+
+
+def _summary_injection_tokens(summary_text: str) -> int:
+    return estimate_tokens(SUMMARY_SYSTEM_TAG + (summary_text or ""))
+
+
+def combined_projection_decision_tokens(
     conversation: dict,
     primary_system_l1_chars: int,
     tools_schema_l1_chars: int,
@@ -319,16 +362,15 @@ def combined_projection_l1_chars(
     format_metadata: Optional[Callable[[dict], str]] = None,
 ) -> int:
     """
-    与 chat_stream 压缩判定同口径的 L1 合计：主 system + tools + 摘要注入 + verbatim 尾。
-    （不含 inject_zwsp 等仅 LLM 侧的补丁。）
+    压缩判定口径的 token 合计：摘要注入 + verbatim 尾（默认不含固定系统开销，
+    见 context_compress_ignore_system_overhead）。取代旧的字符合计。
     """
     fmt = format_metadata or _default_format_metadata
-    prim = max(0, int(primary_system_l1_chars))
-    tools = max(0, int(tools_schema_l1_chars))
+    overhead = _decision_overhead_tokens(primary_system_l1_chars, tools_schema_l1_chars)
     msgs_raw = conversation.get("messages")
     msgs: List[dict] = msgs_raw if isinstance(msgs_raw, list) else []
     if not msgs:
-        return prim + tools
+        return overhead
 
     tail_start = 0
     inj = 0
@@ -338,10 +380,10 @@ def combined_projection_l1_chars(
         summary_text = (active.get("summary_text") or "").strip()
         if isinstance(e, int) and e >= 0 and e <= len(msgs) and summary_text:
             tail_start = _adjust_tail_start_for_tool_protocol(msgs, e)
-            inj = len(SUMMARY_SYSTEM_TAG) + len(summary_text)
+            inj = _summary_injection_tokens(summary_text)
 
-    tail_c = _verbatim_slice_char_count(msgs, tail_start, len(msgs), fmt)
-    return prim + tools + inj + tail_c
+    tail_c = _verbatim_slice_char_count(msgs, tail_start, len(msgs), fmt, unit="token")
+    return overhead + inj + tail_c
 
 
 def refresh_compaction_state_from_redis(
@@ -389,6 +431,13 @@ def build_context_projection_l1_for_api(conversation: dict) -> Dict[str, Any]:
     tail_chars = _verbatim_slice_char_count(msgs, tail_start, len(msgs), fmt)
     total_projection = summary_injection + tail_chars
 
+    # token 口径（与现在的压缩判定同口径；char 字段保留供旧展示）
+    tail_tokens = _verbatim_slice_char_count(msgs, tail_start, len(msgs), fmt, unit="token")
+    summary_injection_tok = _summary_injection_tokens(
+        (active.get("summary_text") or "").strip()
+    ) if (active and summary_injection) else 0
+    total_projection_tok = summary_injection_tok + tail_tokens
+
     return {
         "compress_enabled": enabled,
         "verbatim_tail_l1_chars": tail_chars,
@@ -399,6 +448,14 @@ def build_context_projection_l1_for_api(conversation: dict) -> Dict[str, Any]:
         "verbatim_min_tail_messages": bounds["verbatim_min_tail_messages"],
         "summary_injection_l1_chars": summary_injection,
         "total_projection_l1_chars": total_projection,
+        # —— token 口径（判定真正依据）——
+        "decision_unit": "token",
+        "verbatim_tail_tokens": tail_tokens,
+        "verbatim_max_tokens": verbatim_max_tokens_limit(),
+        "verbatim_hard_max_tokens": verbatim_hard_max_tokens(),
+        "verbatim_min_tail_tokens": verbatim_min_tail_tokens(),
+        "summary_injection_tokens": summary_injection_tok,
+        "total_projection_tokens": total_projection_tok,
     }
 
 
@@ -431,46 +488,327 @@ def tool_soft_trim_exempt_names() -> set:
     return {n.strip() for n in raw.split(",") if n.strip()}
 
 
-def soft_trim_tool_text(s: str, *, tool_name: Optional[str] = None) -> str:
+def soft_trim_tool_text(
+    s: str,
+    *,
+    tool_name: Optional[str] = None,
+    max_chars_override: Optional[int] = None,
+) -> str:
     """
     超过 max 字符时保留头、尾各一段，中间用省略标记（与 OpenClaw context-pruning 软裁剪同思路）。
     未超长则原样返回。tool_name 在豁免集合里时直接原样返回（如 doc_read）。
+
+    max_chars_override：分级裁剪用——「最近 N 条」tool 结果给更大预算（见 _tool_text_for_tier）。
+    给定 override 时头/尾按预算自适应填满（而非固定 1500/1500），尽量多保留近端工具产物。
+
+    省略标记里写明「重跑该工具可取回原文」：模型据此知道中段是可恢复的，不必凭头尾脑补中段。
     """
     if tool_name and tool_name in tool_soft_trim_exempt_names():
         return s or ""
     if not tool_soft_trim_enabled() or not s:
         return s
-    max_c = tool_soft_trim_max_chars()
+    if max_chars_override is not None and max_chars_override > 0:
+        max_c = max_chars_override
+        # 大预算档：头尾各占预算的一半，下面 budget 再统一钳
+        head_n = tail_n = max_c
+    else:
+        max_c = tool_soft_trim_max_chars()
+        head_n = tool_soft_trim_head_chars()
+        tail_n = tool_soft_trim_tail_chars()
     if len(s) <= max_c:
         return s
-    head_n = tool_soft_trim_head_chars()
-    tail_n = tool_soft_trim_tail_chars()
-    marker = "\n...[middle omitted {n} chars]...\n"
+    marker = "\n...[middle omitted {n} chars — re-run the tool for the full result]...\n"
     marker_room = len(marker.format(n=0)) + 32
     budget = max_c - marker_room
     if budget < 64:
-        return s[:max_c] + f"\n...[truncated {len(s) - max_c} chars]"
+        return s[:max_c] + f"\n...[truncated {len(s) - max_c} chars — re-run the tool for full output]"
     h = min(head_n, budget // 2)
     t = min(tail_n, budget - h)
     if h + t == 0 or h + t >= len(s):
-        return s[:max_c] + f"\n...[truncated {len(s) - max_c} chars]"
+        return s[:max_c] + f"\n...[truncated {len(s) - max_c} chars — re-run the tool for full output]"
     omitted = len(s) - h - t
     mid = marker.format(n=omitted)
     return s[:h] + mid + s[len(s) - t :]
 
 
-def tool_content_to_trimmed_str(content: Any, *, tool_name: Optional[str] = None) -> str:
-    """将 tool 消息的 content 规范为字符串再软裁剪。tool_name 用于豁免判定（见 soft_trim_tool_text）。"""
+def _tool_content_to_raw_str(content: Any) -> str:
+    """把 tool 消息 content 规范成字符串（不裁剪）。分级渲染与 stub 计数共用。"""
     if content is None:
         return ""
     if isinstance(content, str):
-        raw = content
-    else:
-        try:
-            raw = json.dumps(content, ensure_ascii=False)
-        except (TypeError, ValueError):
-            raw = str(content)
-    return soft_trim_tool_text(raw, tool_name=tool_name)
+        return content
+    try:
+        return json.dumps(content, ensure_ascii=False)
+    except (TypeError, ValueError):
+        return str(content)
+
+
+def tool_content_to_trimmed_str(content: Any, *, tool_name: Optional[str] = None) -> str:
+    """将 tool 消息的 content 规范为字符串再软裁剪。tool_name 用于豁免判定（见 soft_trim_tool_text）。"""
+    return soft_trim_tool_text(_tool_content_to_raw_str(content), tool_name=tool_name)
+
+
+# ============================================================================
+# 读时分级裁剪（按 tool 结果新旧分档）+ 图片读时策略
+#
+# 设计：tool 结果的「档位」是**全局属性**——按它距整段 messages 尾部的 tool 结果条数定档，
+# 与切分起点无关。因此 counter（_projection_char_weight 口径）与 builder（expand）共用同一
+# 张 tier 映射即可永远对齐；下游计数函数在未显式传入时**惰性**自算同一张表，老调用点零改动。
+#
+#   full（最近 N 条）   → 大预算软裁剪（默认 16000），近端工具产物尽量保真
+#   std （中段）        → 标准软裁剪（默认 4000，沿用原行为）
+#   stub（足够老）      → 整段降为一行占位（带「重跑可取回」恢复提示）
+#
+# 图片：只保留投影里最近 K 张图，更早的 image 块替换为文本占位（builder-only；图片在 L1 字符
+# 口径里本就按 0 计，stub 只会让真实 payload 变小，方向安全）。
+# ============================================================================
+
+_TOOL_STUB_TEMPLATE = (
+    "[old tool result elided · ~{n} chars · re-run the tool to retrieve the full output]"
+)
+_IMAGE_STUB_TEXT = (
+    "[old image elided to save context · only the most recent images are kept inline]"
+)
+
+
+def proj_recency_grading_enabled() -> bool:
+    return _cfg_bool("FLOPS_CONTEXT_PROJ_RECENCY_GRADING", True)
+
+
+def proj_recent_tool_full_count() -> int:
+    """尾部最近 N 条 tool 结果走大预算档；0 关闭 full 档。"""
+    return max(0, _cfg_int_nonneg("FLOPS_CONTEXT_PROJ_RECENT_TOOL_FULL_COUNT", 3))
+
+
+def proj_recent_tool_full_max_chars() -> int:
+    """full 档软裁剪预算（须 ≥ 标准档，否则退回标准档）。"""
+    return max(
+        tool_soft_trim_max_chars(),
+        _cfg_int("FLOPS_CONTEXT_PROJ_RECENT_TOOL_MAX_CHARS", 16_000),
+    )
+
+
+def proj_tool_stub_after_count() -> int:
+    """从尾部数，第 N 条之后的 tool 结果降为一行占位；0 关闭 stub 档。"""
+    return max(0, _cfg_int_nonneg("FLOPS_CONTEXT_PROJ_TOOL_STUB_AFTER_COUNT", 24))
+
+
+def proj_tool_stub_min_chars() -> int:
+    """原文短于此值的 tool 结果即便落在 stub 档也原样保留（占位比正文还长没意义）。"""
+    return max(0, _cfg_int_nonneg("FLOPS_CONTEXT_PROJ_TOOL_STUB_MIN_CHARS", 400))
+
+
+def proj_recent_image_keep() -> int:
+    """投影里保留为活图的最近图片张数；其余替换为文本占位。负值=不处理。"""
+    return _cfg_int("FLOPS_CONTEXT_PROJ_RECENT_IMAGE_KEEP", 2)
+
+
+def _compute_tool_tiers(messages: List[dict]) -> Dict[int, str]:
+    """
+    全局给每条 role=tool 消息定档（full/std/stub），key=msg_idx；非 tool 不入表。
+    从尾部往前数 tool 结果条数 seen：seen<full_n → full；seen≥stub_after → stub；其余 std。
+    grading 关闭时返回空表（全部按 std 走，等价原行为）。
+    """
+    if not proj_recency_grading_enabled():
+        return {}
+    full_n = proj_recent_tool_full_count()
+    stub_after = proj_tool_stub_after_count()
+    tiers: Dict[int, str] = {}
+    seen = 0
+    for i in range(len(messages) - 1, -1, -1):
+        m = messages[i]
+        if not isinstance(m, dict) or m.get("role") != "tool":
+            continue
+        if seen < full_n:
+            tiers[i] = "full"
+        elif stub_after > 0 and seen >= stub_after:
+            tiers[i] = "stub"
+        else:
+            tiers[i] = "std"
+        seen += 1
+    return tiers
+
+
+def _tool_text_for_tier(
+    content: Any, tier: Optional[str], *, tool_name: Optional[str] = None
+) -> str:
+    """按档渲染 tool 结果文本。豁免工具（doc_read 等）永不 stub、永不裁（锚点编辑需全文）。"""
+    if tool_name and tool_name in tool_soft_trim_exempt_names():
+        return _tool_content_to_raw_str(content)
+    if tier == "stub":
+        raw = _tool_content_to_raw_str(content)
+        if len(raw) <= proj_tool_stub_min_chars():
+            return tool_content_to_trimmed_str(content, tool_name=tool_name)
+        return _TOOL_STUB_TEMPLATE.format(n=len(raw))
+    if tier == "full":
+        return soft_trim_tool_text(
+            _tool_content_to_raw_str(content),
+            tool_name=tool_name,
+            max_chars_override=proj_recent_tool_full_max_chars(),
+        )
+    return tool_content_to_trimmed_str(content, tool_name=tool_name)
+
+
+def _is_image_block(b: Any) -> bool:
+    if not isinstance(b, dict):
+        return False
+    return b.get("type") in ("image", "image_url") or "image_url" in b
+
+
+def _apply_image_recency_policy(llm_msgs: List[dict], keep: int) -> List[dict]:
+    """
+    只保留 llm_msgs 里最近 keep 张图为活图，更早的 image 块替换成文本占位。
+    keep<0 关闭；图片总数 ≤ keep 时原样返回。仅作用于 list 形态的 content。
+    """
+    if keep < 0:
+        return llm_msgs
+    positions: List[Tuple[int, int]] = []
+    for mi, m in enumerate(llm_msgs):
+        c = m.get("content")
+        if isinstance(c, list):
+            for bj, b in enumerate(c):
+                if _is_image_block(b):
+                    positions.append((mi, bj))
+    if len(positions) <= keep:
+        return llm_msgs
+    drop = set(positions[: len(positions) - keep] if keep > 0 else positions)
+    out: List[dict] = []
+    for mi, m in enumerate(llm_msgs):
+        c = m.get("content")
+        if not isinstance(c, list):
+            out.append(m)
+            continue
+        touched = False
+        new_c: List[Any] = []
+        for bj, b in enumerate(c):
+            if (mi, bj) in drop:
+                new_c.append({"type": "text", "text": _IMAGE_STUB_TEXT})
+                touched = True
+            else:
+                new_c.append(b)
+        out.append({**m, "content": new_c} if touched else m)
+    return out
+
+
+# ============================================================================
+# Token 计量（取代字符计量做压缩判定）
+#
+# 取证：claudecode / openclaw 两套成熟系统在压缩**判定热路径**上都不跑真 tokenizer，
+# 而是 chars/ratio 粗估 + 图片 flat 常数 + 保守系数（CC 还用上一轮真实 usage 锚定前缀、
+# 只估增量）。我们照搬这套，并补上两家都缺、而中文场景最要命的 **CJK 感知**——
+# 中文用 len/4 会把 token 低估近 2 倍。
+#
+#   tokens ≈ ceil( (CJK字符/CJK_RATIO + 其余字符/LATIN_RATIO) × 安全系数 × 全局校准 )
+#   图片块按 flat 常数计（base64 真长度无意义，见 CC 注释）。
+#
+# 全局校准 FLOPS_TOK_GLOBAL_CALIBRATION：先留一个手调旋钮纠系统性偏差；按对话真实
+# usage_stats.prompt_tokens 自动反推的 per-conversation 校准是后续增量（需 server 侧写回）。
+# ============================================================================
+
+# CJK / 全角标点 / 假名 / 谚文等「一字≈一 token 量级」的码段
+_CJK_RE = re.compile(
+    r"[　-〿぀-ヿ㐀-䶿一-鿿"
+    r"豈-﫿＀-￯가-힯]"
+)
+
+
+def _tok_cjk_chars_per_token() -> float:
+    return max(0.5, float(_cfg_num("FLOPS_TOK_CJK_CHARS_PER_TOKEN", 1.7)))
+
+
+def _tok_latin_chars_per_token() -> float:
+    return max(1.0, float(_cfg_num("FLOPS_TOK_LATIN_CHARS_PER_TOKEN", 4.0)))
+
+
+def _tok_image_tokens() -> int:
+    return max(0, _cfg_int_nonneg("FLOPS_TOK_IMAGE_TOKENS", 1500))
+
+
+def _tok_safety_margin() -> float:
+    return max(1.0, float(_cfg_num("FLOPS_TOK_SAFETY_MARGIN", 1.15)))
+
+
+def _tok_global_calibration() -> float:
+    return max(0.1, float(_cfg_num("FLOPS_TOK_GLOBAL_CALIBRATION", 1.0)))
+
+
+def estimate_tokens(text: str) -> int:
+    """CJK 感知的 token 估算（× 安全系数 × 全局校准）。空串 → 0。"""
+    if not text:
+        return 0
+    n = len(text)
+    # sub 在 C 层一次扫完，比逐字符快得多
+    other = len(_CJK_RE.sub("", text))
+    cjk = n - other
+    raw = cjk / _tok_cjk_chars_per_token() + other / _tok_latin_chars_per_token()
+    return int(math.ceil(raw * _tok_safety_margin() * _tok_global_calibration()))
+
+
+def _weigh_text(s: str, unit: str) -> int:
+    """unit='token' → estimate_tokens；否则字符数。"""
+    if not s:
+        return 0
+    return estimate_tokens(s) if unit == "token" else len(s)
+
+
+def _content_text_and_image_count(content: Any) -> Tuple[str, int]:
+    """把 user/assistant 的 content 拆成 (拼接文本, 图片块数)。"""
+    if content is None:
+        return "", 0
+    if isinstance(content, str):
+        return content, 0
+    if isinstance(content, list):
+        parts: List[str] = []
+        imgs = 0
+        for b in content:
+            if isinstance(b, dict):
+                if _is_image_block(b):
+                    imgs += 1
+                else:
+                    t = b.get("text")
+                    if isinstance(t, str):
+                        parts.append(t)
+            elif isinstance(b, str):
+                parts.append(b)
+        return "\n".join(parts), imgs
+    return str(content), 0
+
+
+def _image_weight(img_count: int, unit: str) -> int:
+    """图片块权重：token 口径按 flat 常数计；char 口径维持历史（0，不进字符预算）。"""
+    if unit != "token" or img_count <= 0:
+        return 0
+    return img_count * _tok_image_tokens()
+
+
+# 判定阈值：token 口径（默认值由现行字符阈值 ÷ 代表性 blended ratio 折算，尽量保持现节奏）。
+# verbatim_bounds() / verbatim_hard_max_chars() / verbatim_min_tail_chars() 仍是字符口径，
+# 供展示端点与 transcript 估长用；判定一律走下面的 *_tok。
+def verbatim_max_tokens_limit() -> int:
+    # 现行字符 soft=200K ÷ 实测 blended ratio ≈3.1 → ~64K，尽量保持现压缩节奏
+    return max(1, _cfg_int("FLOPS_CONTEXT_COMPRESS_VERBATIM_MAX_TOKENS", 64_000))
+
+
+def verbatim_min_tokens() -> int:
+    return max(0, _cfg_int_nonneg("FLOPS_CONTEXT_COMPRESS_VERBATIM_MIN_TOKENS", 0))
+
+
+def verbatim_hard_max_tokens() -> int:
+    soft = verbatim_max_tokens_limit()
+    v = _cfg_int("FLOPS_CONTEXT_COMPRESS_VERBATIM_HARD_MAX_TOKENS", 80_000)  # 250K字符÷3.1
+    return max(soft + 1, v)
+
+
+def verbatim_min_tail_tokens() -> int:
+    return max(0, _cfg_int_nonneg("FLOPS_CONTEXT_COMPRESS_VERBATIM_MIN_TAIL_TOKENS", 20_000))
+
+
+def verbatim_bounds_tok() -> Tuple[int, int]:
+    mn = verbatim_min_tokens()
+    mx = verbatim_max_tokens_limit()
+    if mx <= mn:
+        mx = mn + 1
+    return mn, mx
 
 
 def _utc_iso() -> str:
@@ -500,9 +838,10 @@ def _text_from_content(content: Any, max_chars: int = 8000) -> str:
 _METADATA_LINE_PREFIX = "Message metadata (not user speech): "
 
 
-def _assistant_projection_char_weight(m: dict) -> int:
-    """与 expand 一致：正文 + tool_calls 的 arguments 字符串长度（未再截断）。"""
-    w = len(_text_from_content(m.get("content"), 10**9))
+def _assistant_projection_char_weight(m: dict, *, unit: str = "char") -> int:
+    """与 expand 一致：正文 + tool_calls 的 arguments（未再截断）。unit 决定字符/ token 口径。"""
+    text, imgs = _content_text_and_image_count(m.get("content"))
+    w = _weigh_text(text, unit) + _image_weight(imgs, unit)
     tcs = m.get("tool_calls")
     if not isinstance(tcs, list):
         return w
@@ -520,7 +859,7 @@ def _assistant_projection_char_weight(m: dict) -> int:
                 arg_s = json.dumps(args, ensure_ascii=False)
             except (TypeError, ValueError):
                 arg_s = str(args)
-        w += len(arg_s)
+        w += _weigh_text(arg_s, unit)
     return w
 
 
@@ -529,26 +868,41 @@ def _verbatim_slice_char_count(
     start: int,
     end: int,
     format_metadata: Callable[[dict], str],
+    *,
+    tool_tiers: Optional[Dict[int, str]] = None,
+    unit: str = "char",
 ) -> int:
-    """messages[start:end) 在进主模型口径下的累计字符（与 _projection_char_weight 一致）。"""
+    """messages[start:end) 在进主模型口径下的累计权重（unit='token' 走 token 估算，否则字符）。
+    tool_tiers 未传时惰性自算同一张分级表，保证与 builder 同口径。"""
+    if tool_tiers is None:
+        tool_tiers = _compute_tool_tiers(messages)
     total = 0
     for i in range(max(0, start), min(end, len(messages))):
         m = messages[i]
         if isinstance(m, dict):
-            total += _projection_char_weight(m, format_metadata)
+            total += _projection_char_weight(m, format_metadata, tier=tool_tiers.get(i), unit=unit)
     return total
 
 
 def _suffix_l1_totals(
     messages: List[dict],
     format_metadata: Callable[[dict], str],
+    *,
+    tool_tiers: Optional[Dict[int, str]] = None,
+    unit: str = "char",
 ) -> List[int]:
-    """suffix[i] = messages[i:] 的 L1 累计字符；suffix[len]=0。"""
+    """suffix[i] = messages[i:] 的累计权重；suffix[len]=0。unit 决定字符/ token 口径。"""
+    if tool_tiers is None:
+        tool_tiers = _compute_tool_tiers(messages)
     L = len(messages)
     suffix = [0] * (L + 1)
     for i in range(L - 1, -1, -1):
         m = messages[i]
-        w = _projection_char_weight(m, format_metadata) if isinstance(m, dict) else 0
+        w = (
+            _projection_char_weight(m, format_metadata, tier=tool_tiers.get(i), unit=unit)
+            if isinstance(m, dict)
+            else 0
+        )
         suffix[i] = suffix[i + 1] + w
     return suffix
 
@@ -559,19 +913,25 @@ def _tail_verbatim_constraints_met(
     format_metadata: Callable[[dict], str],
     *,
     suffix: Optional[List[int]] = None,
+    tool_tiers: Optional[Dict[int, str]] = None,
+    unit: str = "char",
 ) -> bool:
     """
-    tool 对齐后的尾起点 tail_start：检查是否满足 MIN_TAIL_CHARS / MIN_TAIL_MESSAGES。
-    会话不足时按「能保留的全文」放宽（条数取 min(配置, L)；字数取 min(配置, 全文尾 L1)）。
+    tool 对齐后的尾起点 tail_start：检查是否满足 MIN_TAIL（字符或 token，按 unit）/ MIN_TAIL_MESSAGES。
+    会话不足时按「能保留的全文」放宽（条数取 min(配置, L)；量取 min(配置, 全文尾累计)）。
     """
     L = len(messages)
     if tail_start < 0 or tail_start > L:
         return False
-    cfg_c = verbatim_min_tail_chars()
+    cfg_c = verbatim_min_tail_tokens() if unit == "token" else verbatim_min_tail_chars()
     cfg_m = verbatim_min_tail_messages()
     if cfg_c <= 0 and cfg_m <= 0:
         return True
-    suf = suffix if suffix is not None else _suffix_l1_totals(messages, format_metadata)
+    suf = (
+        suffix
+        if suffix is not None
+        else _suffix_l1_totals(messages, format_metadata, tool_tiers=tool_tiers, unit=unit)
+    )
     tail_msgs = L - tail_start
     if cfg_m > 0:
         need_m = min(cfg_m, L)
@@ -610,27 +970,36 @@ def _prune_context_summaries_above_exclusive_end(conversation: dict, cap_exclusi
     return True
 
 
-def _projection_char_weight(msg: dict, format_metadata: Callable[[dict], str]) -> int:
+def _projection_char_weight(
+    msg: dict,
+    format_metadata: Callable[[dict], str],
+    *,
+    tier: Optional[str] = None,
+    unit: str = "char",
+) -> int:
     """
-    单条 canonical 消息在「进主模型」口径下的字符权重：tool 用 L1 后长度；
-    user 含 metadata 前置 system 等价长度；assistant 含 tool_calls 参数。
+    单条 canonical 消息在「进主模型」口径下的权重：unit='token' 走 CJK 感知 token 估算
+    （图片块按 flat 常数计），否则字符。tool 用分级后文本；user 含 metadata 前置 system
+    等价长度；assistant 含 tool_calls 参数。tier 与 builder 共用 _tool_text_for_tier 保持同口径。
     """
     if not isinstance(msg, dict):
         return 0
     role = msg.get("role") or ""
     if role == "user":
-        w = len(_text_from_content(msg.get("content"), 10**9))
+        text, imgs = _content_text_and_image_count(msg.get("content"))
+        w = _weigh_text(text, unit) + _image_weight(imgs, unit)
         meta = msg.get("metadata")
         if isinstance(meta, dict):
             ms = format_metadata(meta).strip()
             if ms:
-                w += len(_METADATA_LINE_PREFIX) + len(ms)
+                w += _weigh_text(_METADATA_LINE_PREFIX + ms, unit)
         return w
     if role == "assistant":
-        return _assistant_projection_char_weight(msg)
+        return _assistant_projection_char_weight(msg, unit=unit)
     if role == "tool":
-        return len(tool_content_to_trimmed_str(msg.get("content")))
-    return len(_text_from_content(msg.get("content"), 10**9))
+        return _weigh_text(_tool_text_for_tier(msg.get("content"), tier), unit)
+    text, imgs = _content_text_and_image_count(msg.get("content"))
+    return _weigh_text(text, unit) + _image_weight(imgs, unit)
 
 
 def serialize_messages_for_summary(
@@ -754,10 +1123,9 @@ def _try_rehome_context_summary_from_archive(
     msgs_raw = conversation.get("messages")
     msgs: List[dict] = msgs_raw if isinstance(msgs_raw, list) else []
     fmt = _default_format_metadata
-    lo_c, hi_c = verbatim_bounds()
-    prim = max(0, int(primary_system_l1_chars))
-    tools = max(0, int(tools_schema_l1_chars))
-    suffix = _suffix_l1_totals(msgs, fmt)
+    lo_c, hi_c = verbatim_bounds_tok()
+    overhead = _decision_overhead_tokens(primary_system_l1_chars, tools_schema_l1_chars)
+    suffix = _suffix_l1_totals(msgs, fmt, unit="token")
 
     best_e: int = -1
     best_id: Optional[str] = None
@@ -775,12 +1143,12 @@ def _try_rehome_context_summary_from_archive(
         sid = s.get("id")
         if not isinstance(sid, str) or not sid:
             continue
-        inj = len(SUMMARY_SYSTEM_TAG) + len(st)
+        inj = _summary_injection_tokens(st)
         ts = _adjust_tail_start_for_tool_protocol(msgs, e)
-        if not _tail_verbatim_constraints_met(msgs, ts, fmt, suffix=suffix):
+        if not _tail_verbatim_constraints_met(msgs, ts, fmt, suffix=suffix, unit="token"):
             continue
-        tail_chars = _verbatim_slice_char_count(msgs, ts, msg_len, fmt)
-        combined = prim + tools + inj + tail_chars
+        tail_chars = _verbatim_slice_char_count(msgs, ts, msg_len, fmt, unit="token")
+        combined = overhead + inj + tail_chars
         if combined < lo_c or combined > hi_c:
             continue
         if e > best_e:
@@ -795,13 +1163,13 @@ def _try_rehome_context_summary_from_archive(
     _prune_context_summaries_above_exclusive_end(conversation, best_e)
     logger.info(
         "context_compress: rehomed active to summary id=%s covers_exclusive_end=%s "
-        "(len=%s tail_chars=%s combined=%s tools=%s char_bounds=[%s,%s])",
+        "(len=%s tail_tok=%s combined_tok=%s overhead_tok=%s token_bounds=[%s,%s])",
         best_id,
         best_e,
         msg_len,
         best_tail_chars,
         best_combined,
-        tools,
+        overhead,
         lo_c,
         hi_c,
     )
@@ -826,13 +1194,23 @@ def repair_stale_context_summary(
         msgs = []
     L = len(msgs)
     fmt = _default_format_metadata
-    lo_c, hi_c = verbatim_bounds()
-    prim = max(0, int(primary_system_l1_chars))
-    tools = max(0, int(tools_schema_l1_chars))
+    lo_c, hi_c = verbatim_bounds_tok()
+    overhead = _decision_overhead_tokens(primary_system_l1_chars, tools_schema_l1_chars)
 
     active = _get_active_summary(conversation)
     if not active:
-        if conversation.get("active_context_summary_id"):
+        # active 丢失（id 为空或指向已被 prune 的记录）：归档里若有合规摘要，直接选一条
+        # 免 LLM 的廉价恢复。否则一旦 active 丢了就只能干等下一次 worker 重新摘要，期间整段
+        # 退化为全量 verbatim（正是这条 6499 对话卡死的直接原因）。
+        had_stale_id = bool(conversation.get("active_context_summary_id"))
+        if _try_rehome_context_summary_from_archive(
+            conversation,
+            L,
+            primary_system_l1_chars=primary_system_l1_chars,
+            tools_schema_l1_chars=tools_schema_l1_chars,
+        ):
+            return True
+        if had_stale_id:
             conversation["active_context_summary_id"] = None
             return True
         return False
@@ -845,25 +1223,26 @@ def repair_stale_context_summary(
         or end_exc == L
     )
     if not stale_len:
-        inj = _summary_injection_char_len_for_active(msgs, active)
+        inj = _summary_injection_tokens((active.get("summary_text") or "").strip())
         tail_start = _adjust_tail_start_for_tool_protocol(msgs, end_exc)
-        tail_c = _verbatim_slice_char_count(msgs, tail_start, L, fmt)
-        combined = prim + tools + inj + tail_c
-        tail_ok = _tail_verbatim_constraints_met(msgs, tail_start, fmt)
+        tail_c = _verbatim_slice_char_count(msgs, tail_start, L, fmt, unit="token")
+        combined = overhead + inj + tail_c
+        tail_ok = _tail_verbatim_constraints_met(msgs, tail_start, fmt, unit="token")
         if lo_c <= combined <= hi_c and tail_ok:
             return False
         logger.info(
-            "context_compress: active combined=%s (primary=%s tools=%s inj=%s tail=%s) outside [%s,%s], trying archive rehome",
+            "context_compress: active combined_tok=%s (overhead=%s inj=%s tail=%s) outside [%s,%s], trying archive rehome",
             combined,
-            prim,
-            tools,
+            overhead,
             inj,
             tail_c,
             lo_c,
             hi_c,
         )
         if _try_rehome_context_summary_from_archive(
-            conversation, L, primary_system_l1_chars=prim, tools_schema_l1_chars=tools
+            conversation, L,
+            primary_system_l1_chars=primary_system_l1_chars,
+            tools_schema_l1_chars=tools_schema_l1_chars,
         ):
             return True
         logger.info("context_compress: no rehome candidate for out-of-band tail, clearing active")
@@ -876,7 +1255,9 @@ def repair_stale_context_summary(
         L,
     )
     if _try_rehome_context_summary_from_archive(
-        conversation, L, primary_system_l1_chars=prim, tools_schema_l1_chars=tools
+        conversation, L,
+        primary_system_l1_chars=primary_system_l1_chars,
+        tools_schema_l1_chars=tools_schema_l1_chars,
     ):
         return True
 
@@ -970,9 +1351,8 @@ def _plan_new_compaction(
         return None
 
     fmt = _default_format_metadata
-    lo_c, hi_c = verbatim_bounds()
-    prim = max(0, int(primary_system_l1_chars))
-    tools = max(0, int(tools_schema_l1_chars))
+    lo_c, hi_c = verbatim_bounds_tok()
+    overhead_fixed = _decision_overhead_tokens(primary_system_l1_chars, tools_schema_l1_chars)
 
     active = _get_active_summary(conversation)
     prev_end = 0
@@ -981,9 +1361,9 @@ def _plan_new_compaction(
         prev_end = max(0, int(active["covers_exclusive_end"]))
         prev_text = (active.get("summary_text") or "").strip()
 
-    prev_inj = len(SUMMARY_SYSTEM_TAG) + len(prev_text) if prev_text else 0
-    overhead = prim + tools + prev_inj
-    tail_now = _verbatim_slice_char_count(msgs, prev_end, len(msgs), fmt)
+    prev_inj = _summary_injection_tokens(prev_text) if prev_text else 0
+    overhead = overhead_fixed + prev_inj
+    tail_now = _verbatim_slice_char_count(msgs, prev_end, len(msgs), fmt, unit="token")
     if overhead + tail_now <= hi_c:
         return None
 
@@ -1049,13 +1429,13 @@ async def await_context_compaction_if_past_hard_limit(
     """
     if not context_compress_enabled():
         return
-    hard = verbatim_hard_max_chars()
+    hard = verbatim_hard_max_tokens()
     prim = max(0, int(primary_system_l1_chars))
     tools = max(0, int(tools_schema_l1_chars))
     fmt = _default_format_metadata
 
     def _combined() -> int:
-        return combined_projection_l1_chars(
+        return combined_projection_decision_tokens(
             conversation, prim, tools, format_metadata=fmt
         )
 
@@ -1063,7 +1443,7 @@ async def await_context_compaction_if_past_hard_limit(
         return
 
     logger.info(
-        "[%s] context_compress: L1 combined=%s > hard_max=%s, draining before LLM",
+        "[%s] context_compress: combined_tok=%s > hard_max_tok=%s, draining before LLM",
         request_id,
         _combined(),
         hard,
@@ -1556,7 +1936,8 @@ def _compute_ideal_covers_exclusive_end(
     # 候选上界：既要 < L，又要为最近 reserved_n 条留位；会话整体很短时退化到 L-1 即可
     upper_n_inclusive = max(0, L - 1 - reserved_n) if L > reserved_n else max(0, L - 1)
 
-    suffix = _suffix_l1_totals(messages, format_metadata)
+    # 切分点判定走 token 口径（与 plan 传入的 token 边界/overhead 一致）
+    suffix = _suffix_l1_totals(messages, format_metadata, unit="token")
 
     def _tot_and_tail(n: int) -> Tuple[int, int]:
         ts = _adjust_tail_start_for_tool_protocol(messages, n)
@@ -1565,7 +1946,7 @@ def _compute_ideal_covers_exclusive_end(
     raw = -1
     for n in range(upper_n_inclusive, -1, -1):
         tot, ts = _tot_and_tail(n)
-        if not _tail_verbatim_constraints_met(messages, ts, format_metadata, suffix=suffix):
+        if not _tail_verbatim_constraints_met(messages, ts, format_metadata, suffix=suffix, unit="token"):
             continue
         if mc <= tot <= xc:
             raw = n
@@ -1574,7 +1955,7 @@ def _compute_ideal_covers_exclusive_end(
     if raw < 0:
         for n in range(upper_n_inclusive, -1, -1):
             tot, ts = _tot_and_tail(n)
-            if not _tail_verbatim_constraints_met(messages, ts, format_metadata, suffix=suffix):
+            if not _tail_verbatim_constraints_met(messages, ts, format_metadata, suffix=suffix, unit="token"):
                 continue
             if tot <= xc:
                 raw = n
@@ -1582,7 +1963,7 @@ def _compute_ideal_covers_exclusive_end(
     if raw < 0:
         for n in range(upper_n_inclusive, -1, -1):
             tot, ts = _tot_and_tail(n)
-            if not _tail_verbatim_constraints_met(messages, ts, format_metadata, suffix=suffix):
+            if not _tail_verbatim_constraints_met(messages, ts, format_metadata, suffix=suffix, unit="token"):
                 continue
             if tot >= mc:
                 raw = n
@@ -1600,9 +1981,20 @@ def expand_canonical_to_llm_messages(
     start_idx: int = 0,
     end_idx: Optional[int] = None,
     format_metadata: Optional[Callable[[dict], str]] = None,
+    tool_tiers: Optional[Dict[int, str]] = None,
+    grade: bool = True,
 ) -> List[dict]:
-    """与 server.py chat_stream 中逐条展开逻辑保持一致（user metadata -> 前置 system）。"""
+    """与 server.py chat_stream 中逐条展开逻辑保持一致（user metadata -> 前置 system）。
+    tool 结果按分级（full/std/stub）裁剪；最后对整段做图片读时策略（只留最近 K 张图）。
+    tool_tiers 未传时惰性自算（与 counter 同口径）。
+
+    grade=False：关闭分级与图片策略（tool 一律标准 4000 软裁、图片原样）——用于「expanded」
+    全量导出口径，保持其历史「最大保真、不做投影压缩」的契约。"""
     fmt = format_metadata or _default_format_metadata
+    if not grade:
+        tool_tiers = {}
+    elif tool_tiers is None:
+        tool_tiers = _compute_tool_tiers(messages)
     end = len(messages) if end_idx is None else min(end_idx, len(messages))
     # tool_call_id → tool name 索引：soft-trim 时按 tool 名走豁免（如 doc_read 不裁）。
     # 必须扫全 messages，不能只扫窗口——本轮的 tool 结果可能引用更早的 assistant tool_call。
@@ -1622,7 +2014,8 @@ def expand_canonical_to_llm_messages(
             if isinstance(_tcid, str) and isinstance(_name, str):
                 tc_id_to_name[_tcid] = _name
     out: List[dict] = []
-    for msg in messages[start_idx:end]:
+    for idx in range(max(0, start_idx), end):
+        msg = messages[idx]
         if not isinstance(msg, dict):
             continue
         if msg.get("role") == "user" and "metadata" in msg and isinstance(msg["metadata"], dict):
@@ -1641,14 +2034,18 @@ def expand_canonical_to_llm_messages(
             if role == "tool":
                 _tcid = msg.get("tool_call_id")
                 _tname = tc_id_to_name.get(_tcid) if isinstance(_tcid, str) else None
-                content = tool_content_to_trimmed_str(content, tool_name=_tname)
+                content = _tool_text_for_tier(
+                    content, tool_tiers.get(idx), tool_name=_tname
+                )
             out.append({"role": role, "content": content})
             llm_msg = out[-1]
             if "tool_calls" in msg:
                 llm_msg["tool_calls"] = msg["tool_calls"]
             if "tool_call_id" in msg:
                 llm_msg["tool_call_id"] = msg["tool_call_id"]
-    return out
+    if not grade:
+        return out
+    return _apply_image_recency_policy(out, proj_recent_image_keep())
 
 
 def _gather_recent_tool_results_for_reinject(
@@ -1753,22 +2150,31 @@ def build_llm_messages_with_context_projection(
         primary_system_l1_chars=primary_system_l1_chars,
         tools_schema_l1_chars=tools_schema_l1_chars,
     )
+    # 全局分级表算一次，counter（repair 内）与 builder 共用，确保口径一致。
+    tool_tiers = _compute_tool_tiers(messages)
     active = _get_active_summary(conversation)
     if not active:
-        return expand_canonical_to_llm_messages(messages, format_metadata=format_metadata)
+        return expand_canonical_to_llm_messages(
+            messages, format_metadata=format_metadata, tool_tiers=tool_tiers
+        )
 
     end_exc = active.get("covers_exclusive_end")
     summary_text = (active.get("summary_text") or "").strip()
     if not isinstance(end_exc, int) or end_exc < 0 or not summary_text:
-        return expand_canonical_to_llm_messages(messages, format_metadata=format_metadata)
+        return expand_canonical_to_llm_messages(
+            messages, format_metadata=format_metadata, tool_tiers=tool_tiers
+        )
     if end_exc > len(messages):
-        return expand_canonical_to_llm_messages(messages, format_metadata=format_metadata)
+        return expand_canonical_to_llm_messages(
+            messages, format_metadata=format_metadata, tool_tiers=tool_tiers
+        )
 
     tail_start = _adjust_tail_start_for_tool_protocol(messages, end_exc)
     tail = expand_canonical_to_llm_messages(
         messages,
         start_idx=tail_start,
         format_metadata=format_metadata,
+        tool_tiers=tool_tiers,
     )
     prefix_msgs: List[dict] = [
         {"role": "system", "content": SUMMARY_SYSTEM_TAG + summary_text},
