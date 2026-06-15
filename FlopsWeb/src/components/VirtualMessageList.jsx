@@ -193,8 +193,12 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
       const r = virtualRows[index];
       if (!r) return `row-${String(index)}`;
       if (r.k === 'user' || r.k === 'asst' || r.k === 'task-event') {
-        // 用绝对索引 offset+i 作 key，跨上滚 prepend 稳定（避免整列改 key 触发重测、滚动跳动）
-        return `${r.k}-${messageKeyOffset + r.i}`;
+        // 稳定全局 key：viewStart + 该消息的起始 raw 下标 _key = 不随 prepend/append 漂移的绝对位置，
+        // 已存在行 key 不变 → 虚拟器保留实测高度 → 滚动锚点保住（取经 FlopsMobile）。
+        // 流式/乐观插入的消息无 _key（在末尾、不受 prepend 影响），退回本地下标且加前缀避免与 raw key 撞。
+        const m = messages[r.i];
+        const kk = m && typeof m._key === 'number' ? messageKeyOffset + m._key : `l${r.i}`;
+        return `${r.k}-${kk}`;
       }
       if (r.k === 'no-reply') {
         return `no-reply-${r.noReplyJ}`;
