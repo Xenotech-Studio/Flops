@@ -558,6 +558,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   const olderScrollRestoreRef = useRef(null);
   /** 上滚加载更早消息 prepend 那一次：抑制随后的自动滚底 effect，保住锚点恢复位置 */
   const suppressAutoScrollOnceRef = useRef(false);
+  /** 同步加载闸：防并发/重复触发上滚分页（loadingOlderMessages 状态异步来不及挡） */
+  const loadingOlderRef = useRef(false);
   const [streaming, setStreaming] = useState(false);
   const streamingRef = useRef(false);
   // B 挂起恢复：确认/回答后接续起 run 的轮询器（真正赋值在 refetchConversationCanonical 定义之后，避免 TDZ）
@@ -2403,7 +2405,9 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
 
   const loadOlderMessages = useCallback(async () => {
     if (!conversationId || !token) return;
-    if (loadingOlderMessages) return;
+    // 同步 ref 闸：React 的 loadingOlderMessages 状态异步，上滚时多个 scroll 事件会在状态翻 true 前
+    // 都穿过守卫 → 并发重复加载同一批（闭包里 vs/messages 还是旧值）。用 ref 同步挡住。
+    if (loadingOlderRef.current) return;
     if (!messageWindowMeta?.hasOlder) return;
     const vs = messageWindowMeta.viewStart;
     if (vs == null || vs <= 0) return;
@@ -2417,6 +2421,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         ? { h: scrollEl.scrollHeight, t: scrollEl.scrollTop }
         : null;
 
+    loadingOlderRef.current = true;
     setLoadingOlderMessages(true);
     try {
       const u = `${API_BASE}/conversations/${encodeURIComponent(
@@ -2457,13 +2462,13 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     } catch {
       /* 上滚分页失败保持当前视窗 */
     } finally {
+      loadingOlderRef.current = false;
       setLoadingOlderMessages(false);
     }
   }, [
     conversationId,
     token,
     getAuthHeaders,
-    loadingOlderMessages,
     messageWindowMeta,
     conversation?.messages,
     conversation?.active_chat_v2_run_id,
@@ -2484,7 +2489,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     if (!el || !conversationId) return;
     const onScroll = () => {
       if (el.scrollTop > 160) return;
-      if (loadingOlderMessages) return;
+      if (loadingOlderRef.current) return;
       if (!messageWindowMeta?.hasOlder) return;
       void loadOlderMessages();
     };
