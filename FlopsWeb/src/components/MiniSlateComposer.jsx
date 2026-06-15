@@ -645,7 +645,8 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
           onKeyDown={handleKeyDown}
           onPaste={handlePaste}
           spellCheck={false}
-          autoCorrect="off"
+          // 不要加 autoCorrect="off"：较新 Chrome 的 autocorrect 处理会与中文 IME 冲突，
+          // 吞掉中文标点这类"一次成字"单发组合的首次按键（表现为标点要打两次）。详见排查结论。
           // 禁掉浏览器原生的拖拽 placeholder，避免 Slate 报警
           suppressContentEditableWarning
           style={{ outline: 'none', minHeight: 24, lineHeight: '22px' }}
