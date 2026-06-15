@@ -10856,6 +10856,7 @@ async def admin_conversation_llm_history_export(
         llm_messages = expand_canonical_to_llm_messages(
             messages,
             format_metadata=_format_message_metadata_for_llm_export,
+            grade=False,
         )
         export_note = (
             "expand_canonical_to_llm_messages 全量展开 + 与 chat 相同的读页/搜索/终端工具条处理；"

@@ -144,6 +144,20 @@ FLOPS_CONTEXT_COMPRESS_VERBATIM_MAX_CHARS = 200_000
 FLOPS_CONTEXT_COMPRESS_VERBATIM_HARD_MAX_CHARS = 250_000
 FLOPS_CONTEXT_COMPRESS_VERBATIM_MIN_TAIL_CHARS = 40_000
 FLOPS_CONTEXT_COMPRESS_VERBATIM_MIN_TAIL_MESSAGES = 20
+# 压缩策略判定忽略每请求固定系统开销（主 system + tools schema）；阈值只衡量摘要+verbatim尾。
+# 关掉会让固定开销 + min-tail 逼近 soft 时 repair 选不出 active 摘要→永久全量→卡死。仅影响判定。
+FLOPS_CONTEXT_COMPRESS_IGNORE_SYSTEM_OVERHEAD = True
+# 压缩判定计量单位 = token（取代字符）。CJK 感知 chars→token 估算 + 图片 flat 常数 + 安全系数，
+# 不在热路径跑真 tokenizer（同 claudecode/openclaw）。token 阈值由原字符阈值÷blended ratio≈3.1 折算保持节奏。
+FLOPS_CONTEXT_COMPRESS_VERBATIM_MAX_TOKENS = 64_000
+FLOPS_CONTEXT_COMPRESS_VERBATIM_HARD_MAX_TOKENS = 80_000
+FLOPS_CONTEXT_COMPRESS_VERBATIM_MIN_TAIL_TOKENS = 20_000
+FLOPS_CONTEXT_COMPRESS_VERBATIM_MIN_TOKENS = 0
+FLOPS_TOK_CJK_CHARS_PER_TOKEN = 1.7
+FLOPS_TOK_LATIN_CHARS_PER_TOKEN = 4.0
+FLOPS_TOK_IMAGE_TOKENS = 1500
+FLOPS_TOK_SAFETY_MARGIN = 1.15
+FLOPS_TOK_GLOBAL_CALIBRATION = 1.0   # 手调纠偏；按对话真实 usage 自动校准为后续增量
 
 # POST /api/file_to_url：单文件最大字节数；并发上传同时进入 COS 线程池的最大协程数（见 server.py）
 # FILE_TO_URL_MAX_BYTES = 2 * 1024 * 1024 * 1024
@@ -169,6 +183,16 @@ FLOPS_CONTEXT_COMPRESS_VERBATIM_MIN_TAIL_MESSAGES = 20
 # FLOPS_TOOL_SOFT_TRIM_MAX_CHARS = 4000   # 超过此长度才裁剪；总输出约在此量级内
 # FLOPS_TOOL_SOFT_TRIM_HEAD_CHARS = 1500  # 保留开头字符数
 # FLOPS_TOOL_SOFT_TRIM_TAIL_CHARS = 1500  # 保留结尾字符数
+
+# 读时投影分级（进 LLM 那一刻才生效；存储不动）。counter 与 builder 共用同一张 tier 表对齐。
+# tool 结果按距尾部的 tool 条数分档：full（最近 N 条，大预算）/ std（标准 4000）/ stub（够老→一行占位）。
+# 图片只保留投影里最近 K 张为活图，更早的换文本占位。关闭分级把 GRADING 设 False（退回统一 4000）。
+# FLOPS_CONTEXT_PROJ_RECENCY_GRADING = True
+# FLOPS_CONTEXT_PROJ_RECENT_TOOL_FULL_COUNT = 3       # 最近 N 条 tool 结果走大预算档
+# FLOPS_CONTEXT_PROJ_RECENT_TOOL_MAX_CHARS = 16000    # full 档软裁预算（须 ≥ 标准 4000）
+# FLOPS_CONTEXT_PROJ_TOOL_STUB_AFTER_COUNT = 24       # 尾部第 N 条之后的 tool 结果降为占位；0 关闭 stub
+# FLOPS_CONTEXT_PROJ_TOOL_STUB_MIN_CHARS = 400        # 原文短于此值不占位、原样保留
+# FLOPS_CONTEXT_PROJ_RECENT_IMAGE_KEEP = 2            # 保留为活图的最近图片张数；负值=不处理
 
 # --------------------
 # 火山引擎 豆包流式语音识别 2.0 — 实时听写中转（WS /api/ws/asr）
