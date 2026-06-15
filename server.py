@@ -19053,7 +19053,19 @@ async def chat_stream(
                 logger.info(f"[{request_id}] {get_time_offset(request_start_time)} ========== 请求处理完成 ==========")
                 logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 总耗时: {total_duration:.2f}秒")
                 logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 流式传输完成，发送done信号")
-                yield f"data: {json.dumps({'content': '', 'done': True})}\n\n"
+                # 末刻补检待发队列：本 run 收尾后到客户端收到 done 之间（落库 + 网络）若用户又入队，
+                # 这些条目错过了 _try_continue_with_send_queue 的最后一次回合边界检查 → 不会被本 run 自动续发。
+                # 把队列长度随 done 带给客户端，由客户端兜底起一条新 run 消费队首（其余条目再由新 run 的
+                # 回合边界 drain 依序续发）。只有"干净收尾"的 done 带这个标记；取消/挂起/报错路径不带，
+                # 队列保持原样供用户手动处理（挂起本就不该自动续）。
+                try:
+                    _sq_pending = (
+                        int(redis_client_user.llen(pending_send_queue_key(user_id, conversation_id)) or 0)
+                        if redis_client_user else 0
+                    )
+                except Exception:
+                    _sq_pending = 0
+                yield f"data: {json.dumps({'content': '', 'done': True, 'send_queue_pending': _sq_pending})}\n\n"
 
                 # 长任务结束推送：耗时 ≥ 60s 才考虑；前台/偏好/节流由 push_event 内部判断
                 if total_duration >= 60.0:
