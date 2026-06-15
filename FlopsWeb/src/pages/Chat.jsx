@@ -556,6 +556,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   const [messageWindowMeta, setMessageWindowMeta] = useState(null);
   const [loadingOlderMessages, setLoadingOlderMessages] = useState(false);
   const olderScrollRestoreRef = useRef(null);
+  /** 上滚加载更早消息 prepend 那一次：抑制随后的自动滚底 effect，保住锚点恢复位置 */
+  const suppressAutoScrollOnceRef = useRef(false);
   const [streaming, setStreaming] = useState(false);
   const streamingRef = useRef(false);
   // B 挂起恢复：确认/回答后接续起 run 的轮询器（真正赋值在 refetchConversationCanonical 定义之后，避免 TDZ）
@@ -2435,6 +2437,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       if (conversation?.active_chat_v2_run_id) {
         lm = truncateMessagesAfterLastUser(lm, conversation.active_chat_v2_run_id);
       }
+      // prepend 不是「新内容到底部」，抑制本次 messages 变化触发的自动滚底，由下方锚点恢复定位
+      suppressAutoScrollOnceRef.current = true;
       setMessages(lm);
       setMessageWindowMeta({
         total: w.total,
@@ -3683,6 +3687,11 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
    */
   useLayoutEffect(() => {
     if (!getChatMessagesScrollEl(messagesEndRef)) return;
+    // 上滚加载更早消息的 prepend：不滚底，位置交给 olderScrollRestoreRef 的锚点恢复
+    if (suppressAutoScrollOnceRef.current) {
+      suppressAutoScrollOnceRef.current = false;
+      return;
+    }
     // sendMessage 刚追加乐观 user 气泡：无视当前是否近底，强制贴底
     if (pendingSnapToEndRef.current) {
       pendingSnapToEndRef.current = false;
