@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Monitor, Loader2, CheckCircle2, AlertCircle } from "lucide-react";
 import { UsageHoverTooltip } from "../flops-chat-ui";
+import ExecutorTaskDetailModal from "./ExecutorTaskDetailModal.jsx";
 import "./ComposerExecutorPill.css";
 
 const REFRESH_INTERVAL_MS = 4000;
@@ -74,7 +75,7 @@ function taskStatusBadge(t) {
   return <span className="executor-pill-task-status">{s || "—"}</span>;
 }
 
-function DevicePanelContent({ data, error, loading, deviceIdFallback }) {
+function DevicePanelContent({ data, error, loading, deviceIdFallback, onOpenTask }) {
   const runningCount = useMemo(() => {
     const tasks = Array.isArray(data?.tasks) ? data.tasks : [];
     return tasks.filter((t) => String(t?.status || "").toLowerCase() === "running").length;
@@ -111,10 +112,21 @@ function DevicePanelContent({ data, error, loading, deviceIdFallback }) {
             const rt = formatRuntime(computeRuntimeSeconds(t));
             const started = formatRel(t?.started_at);
             return (
-              <li key={t?.task_id || desc} className="executor-pill-task-item">
-                <div className="executor-pill-task-desc" title={String(t?.command || desc)}>
-                  {desc}
-                </div>
+              <li
+                key={t?.task_id || desc}
+                className="executor-pill-task-item executor-pill-task-item--clickable"
+                role="button"
+                tabIndex={0}
+                title="点击查看任务详情与最近输出"
+                onClick={() => onOpenTask?.(t)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    onOpenTask?.(t);
+                  }
+                }}
+              >
+                <div className="executor-pill-task-desc">{desc}</div>
                 <div className="executor-pill-task-meta">
                   {taskStatusBadge(t)}
                   {rt ? <span>已跑 {rt}</span> : null}
@@ -151,6 +163,7 @@ export default function ComposerExecutorPill({ deviceIds, getAuthHeaders }) {
   const [hovering, setHovering] = useState(false);
   const [activeIdx, setActiveIdx] = useState(0);
   const [stateByDev, setStateByDev] = useState({}); // device_id → { data, error, loading }
+  const [detailTask, setDetailTask] = useState(null); // { deviceId, deviceName, task }
   const abortByDevRef = useRef({});
   const refreshTimerRef = useRef(null);
 
@@ -264,8 +277,28 @@ export default function ComposerExecutorPill({ deviceIds, getAuthHeaders }) {
         error={activeState.error}
         loading={!!activeState.loading}
         deviceIdFallback={activeDevice}
+        onOpenTask={(t) =>
+          setDetailTask({
+            deviceId: activeDevice,
+            deviceName: activeData?.device_name || activeDevice,
+            task: t,
+          })
+        }
       />
     </div>
+  );
+
+  const fetchTaskDetail = useCallback(
+    async (devId, taskId) => {
+      const auth = typeof getAuthHeaders === "function" ? getAuthHeaders() : {};
+      const resp = await fetch(
+        `/api/local_executor/${encodeURIComponent(devId)}/bg_tasks/${encodeURIComponent(taskId)}?tail_bytes=16384`,
+        { headers: auth },
+      );
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      return resp.json();
+    },
+    [getAuthHeaders],
   );
 
   return (
@@ -297,6 +330,14 @@ export default function ComposerExecutorPill({ deviceIds, getAuthHeaders }) {
           ) : null}
         </span>
       </UsageHoverTooltip>
+      <ExecutorTaskDetailModal
+        open={!!detailTask}
+        deviceId={detailTask?.deviceId || ""}
+        deviceName={detailTask?.deviceName || ""}
+        task={detailTask?.task || null}
+        fetchDetail={fetchTaskDetail}
+        onClose={() => setDetailTask(null)}
+      />
     </span>
   );
 }

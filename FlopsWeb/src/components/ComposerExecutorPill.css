@@ -188,6 +188,18 @@
   background: var(--color-bg-muted, #f9fafb);
 }
 
+.executor-pill-task-item--clickable {
+  cursor: pointer;
+  transition: border-color 0.12s ease, background 0.12s ease;
+}
+
+.executor-pill-task-item--clickable:hover,
+.executor-pill-task-item--clickable:focus-visible {
+  border-color: var(--color-text-muted, #9ca3af);
+  background: var(--color-bg, #fff);
+  outline: none;
+}
+
 .executor-pill-task-desc {
   font-size: 12px;
   color: var(--color-text-strong, #111827);
