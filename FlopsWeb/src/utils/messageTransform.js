@@ -199,12 +199,21 @@ export function rawMessagesToLocal(rawMessages) {
   let pendingMetadata = null;
   const out = [];
   let assistantGroup = [];
+  // 每条本地消息的「起始 raw 下标」（窗口内）。配合 messageWindowMeta.viewStart 得到
+  // 不随上滚 prepend / 追加 append 漂移的全局稳定 key，供虚拟列表保住滚动锚点（取经 FlopsMobile）。
+  let groupStartRawIndex = -1;
   function flushAssistantGroup() {
     const one = coalesceAssistantTurn(assistantGroup);
-    if (one) out.push(one);
+    if (one) {
+      if (groupStartRawIndex >= 0) one._key = groupStartRawIndex;
+      out.push(one);
+    }
     assistantGroup = [];
+    groupStartRawIndex = -1;
   }
-  for (const msg of rawMessages || []) {
+  const arr = rawMessages || [];
+  for (let i = 0; i < arr.length; i++) {
+    const msg = arr[i];
     if (!msg || typeof msg.role !== 'string') continue;
     if (msg.role === 'system') {
       const parsed = parseMessageMetadataFromSystemContent(msg.content);
@@ -228,7 +237,7 @@ export function rawMessagesToLocal(rawMessages) {
         // 触发（或无活跃 turn 的穿插兜底）：独立 turn 头
         flushAssistantGroup();
         pendingMetadata = null;
-        out.push(taskEventToLocal(msg));
+        out.push({ ...taskEventToLocal(msg), _key: i });
         continue;
       }
       if (rawUserMessageIsMetaOnly(msg)) {
@@ -239,7 +248,10 @@ export function rawMessagesToLocal(rawMessages) {
       const inherited = pendingMetadata;
       pendingMetadata = null;
       const local = serverMessageToLocal(msg, inherited);
-      if (local) out.push(local);
+      if (local) {
+        local._key = i;
+        out.push(local);
+      }
       continue;
     }
     if (msg.role === 'assistant' || msg.role === 'tool') {
@@ -253,6 +265,7 @@ export function rawMessagesToLocal(rawMessages) {
           flushAssistantGroup();
         }
       }
+      if (assistantGroup.length === 0) groupStartRawIndex = i;
       assistantGroup.push(msg);
       continue;
     }
