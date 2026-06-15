@@ -1345,6 +1345,22 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       const rawIds = Array.isArray(layout.doc_ids) ? layout.doc_ids : [];
       const activeRaw = String(layout.active_doc_id || '').trim();
       const cid = String(conversationIdRef.current || '').trim();
+
+      // 先用 raw doc_ids 同步铺出文档区骨架：拿到会话 meta 就知道左边要显示 cowriter、几个文档，
+      // 立刻把文档区（宽度/tab 数）渲染出来，内容再加载，避免「聊天先居中、文档区后弹」的布局跳动。
+      // 下面 resolve 仅在含内嵌 subdoc 时精修锚点/active，常见情况 raw ids 即锚点、结果一致。
+      if (hydrate) {
+        const provIds = [...new Set(rawIds.map((x) => String(x || '').trim()).filter(Boolean))];
+        if (provIds.length) {
+          const provActive = activeRaw && provIds.includes(activeRaw) ? activeRaw : provIds[0];
+          setChatLayoutMode('cowriter');
+          setCowriterOpenDocIds((prev) =>
+            prev.length === provIds.length && prev.every((v, i) => v === provIds[i]) ? prev : provIds,
+          );
+          setCowriterActiveDocId((prev) => prev || provActive);
+        }
+      }
+
       const resolved = await resolveCowriterLayoutFromServerIds(rawIds, activeRaw, {
         getAuthHeaders: () => getAuthHeadersRef.current(),
         conversationId: cid,
@@ -2321,6 +2337,11 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
           localMsgs = truncateMessagesAfterLastUser(localMsgs, data.active_chat_v2_run_id);
         }
         setMessages(localMsgs);
+        // 消息已就绪即可显示，不再等 CoWriter 布局水合（那是又一次远程往返）。提前清 loading：
+        // 聊天先出来；下方 hydrate 会同步铺出文档区骨架，文档内容随后加载，布局一步到位不跳动。
+        if (conversationIdRef.current === rid) {
+          setConversationFetchLoading(false);
+        }
         if (data.cowriter_layout != null && typeof data.cowriter_layout === 'object') {
           const sq = Math.floor(Number(data.cowriter_layout_seq ?? 0));
           cowriterLayoutSeqRef.current = Number.isFinite(sq) ? sq : 0;
