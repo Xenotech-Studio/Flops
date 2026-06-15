@@ -4066,6 +4066,12 @@ async def _maybe_spawn_background_run_for_task(
                     "SKIP(active run, 交给穿插) conv=%s run=%s", conversation_id, active_rid
                 )
                 return
+        # B 挂起态：对话有待用户确认的挂起交互时，**别自主起 background_trigger run**——会和挂起/
+        # 续起 run 并发抢 messages 落库（导致悬空 tool_call / 丢消息，正是重并发场景下的根因）。
+        # 后台任务事件留在队列，等用户确认后由续起 run 续跑时的 drain 处理，不丢。
+        if SUSPEND_RESUME_USER_INPUT and _get_pending_user_interaction(user_id, conversation_id):
+            _bg_trigger_log.info("SKIP(对话挂起待用户确认中，后台任务延后到续起) conv=%s", conversation_id)
+            return
         # 队列已空（被别的路径抢先 drain）→ 别空跑。best-effort，drain 本身是原子的。
         try:
             if int(redis_client_user.llen(pending_task_events_key(user_id, conversation_id)) or 0) <= 0:
@@ -5191,7 +5197,12 @@ ASK_USER_QUESTION_TTL_SECONDS = 2400
 # 挂起/恢复用户输入（敏感确认 + ask_user_question 统一引擎）：开启后不再阻塞本轮等用户，
 # 而是挂起本轮、落库待回应；用户事后回应（可几小时后从推送）再自主续起一个新 run 续跑。
 # 默认关闭：关闭时两者仍走各自的阻塞+心跳老路径，线上行为不变。灰度打通+端到端验证后翻开。
-SUSPEND_RESUME_USER_INPUT = (os.getenv("SUSPEND_RESUME_USER_INPUT", "0").strip().lower() in ("1", "true", "yes", "on"))
+try:
+    import config as _cfg_sr  # type: ignore
+    # 从 config.py 读：config.py 是 --reload 监测的文件，改它即触发 worker 重启重读 → 热切换开关。
+    SUSPEND_RESUME_USER_INPUT = bool(getattr(_cfg_sr, "SUSPEND_RESUME_USER_INPUT", False))
+except Exception:
+    SUSPEND_RESUME_USER_INPUT = (os.getenv("SUSPEND_RESUME_USER_INPUT", "0").strip().lower() in ("1", "true", "yes", "on"))
 # 挂起态待回应记录的 TTL：远长于阻塞窗口，允许用户事后很久才回应（默认 7 天）。
 SUSPENDED_USER_INPUT_TTL_SECONDS = int(os.getenv("SUSPENDED_USER_INPUT_TTL_SECONDS", str(7 * 24 * 3600)))
 
@@ -7677,6 +7688,8 @@ LOCAL_TOOL_CAPABILITY_REQUIREMENTS = {
     "local_task_list": ["executor.task.list"],
     "local_task_stop": ["executor.task.stop"],
     "local_task_wait": ["executor.task.wait"],
+    # 仅供 bg_tasks 详情 HTTP 端点内部使用，不进 agent 工具包
+    "local_task_detail": ["executor.task.detail"],
     "local_typer_test": [],
     "local_progress_test": [],
     # 云端全局技能工具（纯服务端，无 executor 需求）
@@ -11603,18 +11616,22 @@ async def _chat_v2_clear_redis_active_run(
     if not redis_client_user.exists(rkey):
         return
     try:
-        conv = load_merged_conversation(redis_client_user, rkey)
-        if (
-            conv
-            and str(conv.get("active_chat_v2_run_id") or "").strip() == str(run_id).strip()
-        ):
-            conv.pop("active_chat_v2_run_id", None)
-            conv.pop("active_chat_v2_run_started_at", None)
-            # 本轮 v2 已结束：标记「有未读完成」，打开会话（GET）后清除
-            conv["chat_v2_unread"] = True
-            save_merged_conversation(redis_client_user, rkey, conv)
-            await _inbox_sse_notify_conversation_run(user_id, conversation_id, False)
-            await _inbox_sse_notify_conversation_unread(user_id, conversation_id, True)
+        # 只改根 meta（清 active run id + 标 unread），**不用 save_merged_conversation**——避免用 stale
+        # messages snapshot 重写 message_order、覆盖并发 run 刚 append 的消息（与设置点同款坑）。
+        _raw_meta = redis_client_user.get(rkey)
+        if _raw_meta:
+            _meta = json.loads(_raw_meta.decode("utf-8") if isinstance(_raw_meta, bytes) else _raw_meta)
+            if (
+                isinstance(_meta, dict)
+                and str(_meta.get("active_chat_v2_run_id") or "").strip() == str(run_id).strip()
+            ):
+                _meta.pop("active_chat_v2_run_id", None)
+                _meta.pop("active_chat_v2_run_started_at", None)
+                # 本轮 v2 已结束：标记「有未读完成」，打开会话（GET）后清除
+                _meta["chat_v2_unread"] = True
+                redis_client_user.set(rkey, json.dumps(_meta, ensure_ascii=False))
+                await _inbox_sse_notify_conversation_run(user_id, conversation_id, False)
+                await _inbox_sse_notify_conversation_unread(user_id, conversation_id, True)
     except Exception:
         pass
 
@@ -13456,6 +13473,103 @@ async def list_local_executor_bg_tasks(
     return out
 
 
+@app.get("/api/local_executor/{device_id}/bg_tasks/{task_id}")
+async def get_local_executor_bg_task_detail(
+    device_id: str,
+    task_id: str,
+    tail_bytes: int = 16384,
+    user_id: str = Depends(get_current_user_id),
+):
+    """单个后台任务详情 + 日志尾部（前端"任务详情"弹窗用）。
+
+    新 core（声明 executor.task.detail 能力）走 local_task_detail 一次 RPC 拿快照+实时日志尾；
+    旧 core 回落 local_task_list 找快照，无日志尾部，log_tail_supported=False 让前端提示升级。
+    任务不存在/已被 GC 时返回 ok=False 软错误，不抛 500。
+    """
+    devices_key = f"local_executors:{user_id}"
+    if not redis_client_user.sismember(devices_key, device_id):
+        raise HTTPException(status_code=404, detail="device not found")
+    executor_key = f"local_executor:{user_id}:{device_id}"
+    if not redis_client_user.exists(executor_key):
+        raise HTTPException(status_code=404, detail="device not found")
+    try:
+        payload_obj = json.loads(redis_client_user.get(executor_key))
+    except Exception:
+        payload_obj = {}
+    if not isinstance(payload_obj, dict):
+        payload_obj = {}
+    state = _executor_online_state(payload_obj)
+    device_name = str(payload_obj.get("device_name") or "").strip() or device_id
+    online = bool(state.get("online"))
+    caps = payload_obj.get("capabilities")
+    caps = caps if isinstance(caps, list) else []
+    supports_detail = "executor.task.detail" in caps
+    out: Dict[str, Any] = {
+        "ok": True,
+        "device_id": device_id,
+        "device_name": device_name,
+        "online": online,
+        "fetched_at": datetime.now().isoformat(),
+        "log_tail_supported": supports_detail,
+        "task": None,
+    }
+    if not online:
+        out["ok"] = False
+        out["error"] = "executor offline"
+        return out
+    tail_bytes = max(256, min(int(tail_bytes or 16384), 65536))
+    rpc_task_id = f"web_bg_task_detail_{uuid.uuid4().hex[:12]}"
+    try:
+        if supports_detail:
+            result = await _send_run_tool_and_wait_stream(
+                user_id=user_id,
+                device_id=device_id,
+                task_id=rpc_task_id,
+                tool_name="local_task_detail",
+                arguments={"task_id": task_id, "tail_bytes": tail_bytes},
+                stream_sink=None,
+                timeout_seconds=6.0,
+                conversation_id=None,
+            )
+        else:
+            result = await _send_run_tool_and_wait_stream(
+                user_id=user_id,
+                device_id=device_id,
+                task_id=rpc_task_id,
+                tool_name="local_task_list",
+                arguments={"running_only": False},
+                stream_sink=None,
+                timeout_seconds=6.0,
+                conversation_id=None,
+            )
+    except Exception as exc:
+        out["ok"] = False
+        out["error"] = f"rpc failed: {exc}"
+        return out
+    if not isinstance(result, dict):
+        out["ok"] = False
+        out["error"] = "executor returned unexpected payload"
+        return out
+    if result.get("success") is False or result.get("ok") is False:
+        out["ok"] = False
+        out["error"] = str(result.get("error") or "executor reported failure")
+        return out
+    if supports_detail:
+        task = result.get("task")
+        out["task"] = task if isinstance(task, dict) else None
+    else:
+        raw_tasks = result.get("tasks")
+        tasks = raw_tasks if isinstance(raw_tasks, list) else []
+        out["task"] = next(
+            (t for t in tasks if isinstance(t, dict) and str(t.get("task_id") or "") == task_id),
+            None,
+        )
+    if out["task"] is None:
+        out["ok"] = False
+        out["error"] = "task not found"
+    return out
+
+
 def _skill_registry_http_token_proxy() -> Tuple[Optional[str], Optional[str]]:
     token = None
     try:
@@ -14891,6 +15005,31 @@ async def get_conversation(
         proj["primary_system_l1_chars"] = _primary_chars
     out["context_projection_l1"] = proj
     _flops_apply_messages_window(out, messages_limit)
+    # 挂起/恢复：附带当前"待确认"的敏感审核，供客户端刷新后重建可点的确认卡——awaiting 态只活在
+    # SSE 内存里、没落库；刷新从历史 messages 渲染会丢失 review_id，那个 tool_call 就变成普通"成功"卡。
+    try:
+        if SUSPEND_RESUME_USER_INPUT:
+            _mk = _get_pending_user_interaction(user_id, conversation_id)
+            if _mk and str(_mk.get("kind") or "") == "sensitive_review":
+                _rid = str(_mk.get("review_id") or "").strip()
+                _rraw = redis_client_user.get(_get_sensitive_review_key(user_id, conversation_id, _rid))
+                _rv = json.loads(_rraw) if _rraw else None
+                if isinstance(_rv, dict) and _rv.get("status") == "pending":
+                    out["pending_safety_review"] = {
+                        "review_id": _rid,
+                        "tool_call_id": str(_mk.get("tool_call_id") or ""),
+                        "tool_name": str(_mk.get("tool_name") or ""),
+                        "command": _rv.get("command"),
+                        "cwd": _rv.get("cwd"),
+                        "review": {
+                            "decision": _rv.get("decision"),
+                            "reason": _rv.get("reason"),
+                            "advice": _rv.get("advice"),
+                            "matched_rules": _rv.get("matched_rules"),
+                        },
+                    }
+    except Exception:
+        pass
     return out
 
 
@@ -15772,7 +15911,12 @@ async def chat_stream(
                     f"[{request_id}] {get_time_offset(request_start_time)} client_context 类型无效，已忽略"
                 )
 
-        if is_chat_v2:
+        # 内部自起 run（background_trigger / resume_user_interaction）：body 不带 run_id → 空 run_id 回退到
+        # latest run，若它恰好 is_active 会被下面的 409 挡死（resume 续起一直不执行的真凶；background_trigger
+        # 触发时通常无 active run 才没暴露）。这俩本就要新起 run（spawner 已基于 active_chat_v2_run_id precheck、
+        # 挂起轮的 run 也已 return→finish），故只对「普通外部请求」做 active-run 检查，internal self-call 不进
+        # 此分支、自动跳过 latest-run 409。
+        if is_chat_v2 and not background_trigger and not resume_user_interaction:
             existing_run = await _chat_v2_get_run(user_id, conversation_id, run_id_from_client)
             if existing_run is not None and await existing_run.is_active():
                 raise HTTPException(status_code=409, detail="A chat_v2 run is already active for this conversation")
@@ -16303,7 +16447,10 @@ async def chat_stream(
             _CHAT_INTERRUPT_MARK = "[用户手动打断回复]"
 
             def _assistant_with_reasoning(content: str) -> dict:
-                d: Dict[str, Any] = {"role": "assistant", "content": content or ""}
+                # run_id 边界：标记这条 assistant 属于哪个 run（= chat_run_id = 前端 active_chat_v2_run_id）。
+                # 前端据此在恢复时只 truncate「当前 active run 的未完成输出」、保留其它 run 的已落库内容
+                # （如挂起轮的 assistant），解决续起后刷新/接流时本轮挂起前消息丢失的问题。
+                d: Dict[str, Any] = {"role": "assistant", "content": content or "", "run_id": chat_run_id}
                 r = (reasoning_message_content or "").strip()
                 if r:
                     d["reasoning_content"] = reasoning_message_content
@@ -16658,6 +16805,7 @@ async def chat_stream(
                         f"[{request_id}] {get_time_offset(request_start_time)} 已打开工具包: {opened_packages}；当前共有 {len(available_tools)} 个可用工具"
                     )
 
+                    # 全链路落文件诊断：续起 run 到 step 0 时记录 resume_ui / messages / redis 状态，
                     # === 挂起/恢复重入：用户回应了被挂起的敏感确认/提问 ===
                     # 此 resume run 的 messages 尾部是挂起本轮时落库的、带未应答 tool_calls 的 assistant
                     # 消息（trailing 已截断，故待应答的就是最后那个 tool_call）。这里把已存回应化为 tool
@@ -16676,6 +16824,12 @@ async def chat_stream(
                             isinstance(_m, dict) and _m.get("role") == "tool" and str(_m.get("tool_call_id") or "") == _pui_tcid
                             for _m in messages
                         )
+                        # resume run 只该把挂起工具的回应补回；无可应用的挂起交互就**直接结束本 run**，
+                        # 绝不 fall-through 跑正常 LLM——否则会在悬空 tool_call 上(被 build 自动补假响应)
+                        # 产出新的畸形 tool_call，导致反复挂起、对话尾部累积悬空 tool_calls。
+                        if not (_pui and _has_pending_tc and not _already_answered):
+                            logger.info(f"[{request_id}] {get_time_offset(request_start_time)} resume_user_interaction: no actionable pending (marker={bool(_pui)} has_pending={_has_pending_tc} answered={_already_answered}), ending resume run")
+                            return
                         if _pui and _has_pending_tc and not _already_answered:
                             _pui_kind = str(_pui.get("kind") or "").strip()
                             _ui_result = None
@@ -16711,6 +16865,16 @@ async def chat_stream(
                                                 "error": "Double-check approved but executor still requires review; blocked.",
                                                 "safety_review": _safety_review,
                                             }
+                                        elif isinstance(_ui_result, dict):
+                                            # 让 agent 知道这步是经 need_confirm 安全审核、用户点「确认执行」批准后才跑的，
+                                            # 不是「未审核直接通过」。否则 agent 会误判没触发审核、继续找别的方式逼出审核
+                                            # （正是 mv 续起后又想转 local_delete 的原因）。
+                                            _ui_result.setdefault("review_status", "approved")
+                                            _ui_result["agent_hint"] = (
+                                                "此操作已触发安全审核，并由用户主动点击「确认执行」批准后才执行——"
+                                                "审核流程已正常完成（不是未经审核直接通过）。请直接基于该结果继续，"
+                                                "不要再用其它方式重新触发审核或重复此操作。"
+                                            )
                                     elif _rstatus == "rejected":
                                         _ui_result = {
                                             "success": False,
@@ -16741,6 +16905,12 @@ async def chat_stream(
                                         }
                             except Exception as _ui_e:
                                 logger.warning(f"[{request_id}] resume_user_interaction apply failed: {_ui_e}")
+                                # 执行/构造出错也要给悬空 tool_call 补一个结果，绝不留 None→悬空。
+                                _ui_result = {
+                                    "success": False,
+                                    "error": f"续起执行时出错：{_ui_e}",
+                                    "agent_hint": "确认后续起执行出错，请向用户说明，不要静默重试。",
+                                }
                             if _ui_result is not None:
                                 _ui_tool_msg = {
                                     "role": "tool",
@@ -17592,6 +17762,11 @@ async def chat_stream(
                             # Phase 5.C: resume mode skips messages.append + pre-dispatch save (already done in prior process).
                             if not _resume_dispatch_only_this_step:
                                 assistant_msg["tool_calls"] = tool_calls_dict
+                                # run_id 边界：带 tool_calls 的 assistant（ask_user_question / 普通工具调用）走的是这条
+                                # 直接构造路径、不经 _assistant_with_reasoning，需在此补 run_id。否则挂起轮这条无 run_id，
+                                # 前端 coalesce 会把它并进续起段、truncate 按 active 整条砍掉 → 挂起前内容全消失。
+                                if chat_run_id and assistant_msg.get("run_id") is None:
+                                    assistant_msg["run_id"] = chat_run_id
                                 messages.append(assistant_msg)
                                 llm_messages.append(assistant_msg)
                                 logger.info(f"[{request_id}] {get_time_offset(request_start_time)} [工具调用JSON]\n{json.dumps(tool_calls_dict, ensure_ascii=False, indent=2)}")
@@ -18977,19 +19152,23 @@ async def chat_stream(
                     )
 
             if not internal_resume:
-                # 普通新 run / regenerate / continue_agent：写 conversation 上的 active_chat_v2_run_id 与时间戳。
-                # internal_resume 时这两个字段已由前一进程写过，重复写不会出错但会改 started_at；为语义清晰跳过。
+                # 普通新 run / regenerate / continue_agent：写 active_chat_v2_run_id 与时间戳。
+                # **只改根 meta 字段，绝不用 save_merged_conversation**——后者会用此刻 load 的 messages
+                # snapshot 重写整个 message_order，可能覆盖掉并发 run 刚 append 的消息（这正是同一对话多
+                # run 并发时丢消息 / 悬空 tool_call 的一个直接来源；与 pop_root_meta_skill_user_injection
+                # 同款 meta-only 模式，那里的注释已点破此坑）。key 即会话根 meta key。
                 try:
-                    conv_now = load_merged_conversation(redis_client_user, key)
-                    if not conv_now:
-                        raise ValueError("missing conversation")
-                    had_unread = bool(conv_now.pop("chat_v2_unread", None))
-                    conv_now["active_chat_v2_run_id"] = run_id
-                    conv_now["active_chat_v2_run_started_at"] = datetime.now().isoformat()
-                    save_merged_conversation(redis_client_user, key, conv_now)
-                    await _inbox_sse_notify_conversation_run(user_id, conversation_id, True)
-                    if had_unread:
-                        await _inbox_sse_notify_conversation_unread(user_id, conversation_id, False)
+                    _raw_meta = redis_client_user.get(key)
+                    if _raw_meta:
+                        _meta = json.loads(_raw_meta.decode("utf-8") if isinstance(_raw_meta, bytes) else _raw_meta)
+                        if isinstance(_meta, dict):
+                            _had_unread = bool(_meta.pop("chat_v2_unread", None))
+                            _meta["active_chat_v2_run_id"] = run_id
+                            _meta["active_chat_v2_run_started_at"] = datetime.now().isoformat()
+                            redis_client_user.set(key, json.dumps(_meta, ensure_ascii=False))
+                            await _inbox_sse_notify_conversation_run(user_id, conversation_id, True)
+                            if _had_unread:
+                                await _inbox_sse_notify_conversation_unread(user_id, conversation_id, False)
                 except Exception:
                     pass
 

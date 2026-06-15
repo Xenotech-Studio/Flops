@@ -90,7 +90,7 @@ export function serverMessageToLocal(msg, inheritedMetadata) {
   }
   if (role === 'assistant') {
     const text = typeof rawContent === 'string' ? rawContent : '';
-    return { role: 'assistant', content: text, blocks: [{ type: 'text', content: text }] };
+    return { role: 'assistant', content: text, blocks: [{ type: 'text', content: text }], run_id: msg.run_id ?? null };
   }
   return null;
 }
@@ -112,10 +112,14 @@ export function coalesceAssistantTurn(messages) {
   if (!messages || messages.length === 0) return null;
   const blocks = [];
   let fullContent = '';
+  let groupRunId = null;
   let i = 0;
   while (i < messages.length) {
     const msg = messages[i];
     if (msg.role === 'assistant') {
+      // run 边界标记：这条气泡归属哪个 run（取本组 assistant 的 run_id）。供前端恢复时按 run 粒度
+      // 决定 truncate（只砍 active run 的未完成输出，保留其它 run 的已落库内容）。
+      if (msg.run_id != null) groupRunId = msg.run_id;
       // 推理 / 思考字段（多别名兼容，与 server reasoning_wire 对齐）：先于正文渲染为可折叠思考块
       const reasoningRaw =
         (typeof msg.reasoning_content === 'string' && msg.reasoning_content) ||
@@ -186,6 +190,7 @@ export function coalesceAssistantTurn(messages) {
     role: 'assistant',
     content: fullContent || '(empty)',
     blocks: mergedBlocks,
+    run_id: groupRunId,
   };
 }
 
@@ -238,6 +243,16 @@ export function rawMessagesToLocal(rawMessages) {
       continue;
     }
     if (msg.role === 'assistant' || msg.role === 'tool') {
+      // run 边界：不同 run 的 assistant 不并入同一气泡 —— 让恢复时的 truncate 能按 run 粒度精确
+      // 保留挂起轮、砍除续起轮的未完成输出。视觉上的「一轮」由 VirtualMessageList 的
+      // isContinuationAssistant（相邻 assistant 无 user/task_event 分隔）归并，互不影响。
+      // 正常单 run 多 step 的 assistant 共享同一 run_id，仍合并成一条，行为不变。
+      if (msg.role === 'assistant' && assistantGroup.length > 0 && msg.run_id != null) {
+        const _gr = assistantGroup.find((m) => m.role === 'assistant' && m.run_id != null);
+        if (_gr && String(_gr.run_id) !== String(msg.run_id)) {
+          flushAssistantGroup();
+        }
+      }
       assistantGroup.push(msg);
       continue;
     }

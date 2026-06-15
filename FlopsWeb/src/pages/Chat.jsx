@@ -394,14 +394,28 @@ function _resolveKAgentForSend(conversation, agentId) {
 }
 
 /** v2 刷新恢复：去掉「最后一条 user 之后」的未完成回复，避免与 buffer 回放重复展示 */
-function truncateMessagesAfterLastUser(messages) {
+function truncateMessagesAfterLastUser(messages, activeRunId) {
   let lastUserIdx = -1;
   for (let i = 0; i < messages.length; i++) {
     // task_event（后台任务完成灰条）不是未完成回复，按边界保留，避免刷新时被截掉
     if (messages[i].role === 'user' || messages[i].role === 'task_event') lastUserIdx = i;
   }
   if (lastUserIdx < 0) return messages;
-  return messages.slice(0, lastUserIdx + 1);
+  const head = messages.slice(0, lastUserIdx + 1);
+  const tail = messages.slice(lastUserIdx + 1);
+  // run 边界（治本）：只砍「最后 user 之后、且属于当前 active run」的消息——它们是 active run 的未完成
+  // 输出，会被 SSE replay 从头重填。其它 run 的已落库内容（典型：挂起轮的 assistant A，run_id≠active）
+  // 必须保留——它不在 active run 的 replay buffer 里，砍了要等整轮结束 reload 才回来（这正是续起后
+  // 刷新只剩续起段、点确认后本轮消息消失的根因）。无 run_id 的尾部消息视为 active run 的 partial 一并砍。
+  // activeRunId 缺失时退化为旧的「最后 user 之后全砍」一刀切（向后兼容老逻辑/老消息）。
+  if (!activeRunId) return head;
+  const keptTail = tail.filter((m) => {
+    const rid = m && m.run_id != null ? String(m.run_id) : null;
+    // 只砍明确属于 active run 的（其未完成输出会被 SSE replay 从头重填）；无 run_id 或属于其它 run 的
+    // 一律保留——宁可保留也不误砍（重复显示比内容丢失轻得多，且治本后 active 的 partial 都会带 run_id）。
+    return rid !== String(activeRunId);
+  });
+  return [...head, ...keptTail];
 }
 
 /** 与 FlopsDesktop `.chat-area-scroll` 一致：滚动容器为 `.chat-messages`（消息在 `.chat-messages-inner` 内） */
@@ -541,6 +555,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   const olderScrollRestoreRef = useRef(null);
   const [streaming, setStreaming] = useState(false);
   const streamingRef = useRef(false);
+  // B 挂起恢复：确认/回答后接续起 run 的轮询器（真正赋值在 refetchConversationCanonical 定义之后，避免 TDZ）
+  const pollResumeRunRef = useRef(null);
   streamingRef.current = streaming;
   /** P2 待发队列：agent 跑时发的消息排这里（服务端存），本段结束后自动作触发发；每条可「立刻穿插」。
    *  每项 { id, text, pending? }。 */
@@ -841,9 +857,16 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         // 挂起/恢复：加密对话重发 k_conv_wire，供服务端续起 run 解密对话续跑（零知识，不持久持钥）。
         const _safetyBody = { review_id: reviewId, decision };
         const _kcSafety = getCachedKConv(cid);
-        if (_kcSafety) {
-          try { _safetyBody.k_conv_wire = wrapKConvForWire(_kcSafety, await getTransportPubkey()); }
-          catch (e) { console.warn('[safety/decision] wrap K_conv failed:', e?.message || e); }
+        // 加密 bound agent：续起 run 在 server 端入口(15759-15787)要求 k_agent_wire，缺则 400 被 spawner 吞、续起永不执行。与发消息同款重发。
+        const _boundAgentIdSafety = String(conversation?.bound_agent_id || '').trim();
+        const _kaSafety = _boundAgentIdSafety ? _resolveKAgentForSend(conversation, _boundAgentIdSafety) : null;
+        if (_kcSafety || _kaSafety) {
+          try {
+            const _pubSafety = await getTransportPubkey();
+            if (_kcSafety) _safetyBody.k_conv_wire = wrapKConvForWire(_kcSafety, _pubSafety);
+            if (_kaSafety) _safetyBody.k_agent_wire = wrapKAgentForWire(_kaSafety, _pubSafety);
+          }
+          catch (e) { console.warn('[safety/decision] wrap K_conv/K_agent failed:', e?.message || e); }
         }
         const res = await fetch(`${API_BASE}/conversations/${encodeURIComponent(cid)}/safety/decision`, {
           method: 'POST',
@@ -867,6 +890,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
           }
           throw new Error(detail || `HTTP ${res.status}`);
         }
+        // B 挂起恢复：确认成功，续起是新 run，主动把续跑结果接回来
+        pollResumeRunRef.current?.(cid);
       } catch (e) {
         console.error('[safety/decision]', e);
         // 回滚乐观更新，让安全卡片再出现一次让用户重试
@@ -875,7 +900,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         setSubmittingSafetyReviewId('');
       }
     },
-    [getAuthHeaders, patchToolBlocksByReviewId],
+    [getAuthHeaders, patchToolBlocksByReviewId, conversation],
   );
 
   /** 每会话布局：default 居中单列；cowriter 左侧文档区 + 右侧聊天 */
@@ -2087,10 +2112,15 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         setConversation(updatedConv);
         applyMessageWindowFromApiPayload(setMessageWindowMeta, updatedConv);
         let lm = rawMessagesToLocal(updatedConv.messages || []);
+        // 治本后按 run 边界 truncate：active run 的 partial 砍掉等 replay 重填、其它 run 已落库内容保留。
+        // skipActiveRunTruncate 仅作向后兼容开关（默认不跳过；by-run_id 已不会误删挂起轮内容）。
         if (updatedConv.active_chat_v2_run_id && !skipActiveRunTruncate) {
-          lm = truncateMessagesAfterLastUser(lm);
+          lm = truncateMessagesAfterLastUser(lm, updatedConv.active_chat_v2_run_id);
         }
-        setMessages(lm);
+        // 防御：续起/后台 run 正在 save_merged_conversation（message_order = delete+rpush 非原子）的瞬间，
+        // GET 可能读到空 message_order → 空 messages 覆盖本地 → "全部消息瞬间消失再 resume"。
+        // 本地已有内容、这次却拉到空时，判定为撞上写空窗，保留本地，等下次 refetch / SSE 续播补齐。
+        setMessages((prev) => (lm.length === 0 && Array.isArray(prev) && prev.length > 0 ? prev : lm));
         if (updatedConv.cowriter_layout != null && typeof updatedConv.cowriter_layout === 'object') {
           const sq = Math.floor(Number(updatedConv.cowriter_layout_seq ?? 0));
           cowriterLayoutSeqRef.current = Number.isFinite(sq) ? sq : 0;
@@ -2127,6 +2157,63 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     },
     [refetchConversationCanonical],
   );
+
+  // B 挂起恢复：确认/回答 POST 成功后，续起是个新 run。主动轮询拉 conversation 把续跑结果接回来
+  // （绕过 inbox 通知的时序/抑制门）。一旦 restore effect 订阅上活跃 run / 已在流 / 拉到最终态即停。
+  const pollResumeRunAfterDecision = useCallback(
+    (cid) => {
+      const id = String(cid || '').trim();
+      if (!id) return;
+      let tries = 0;
+      const timer = setInterval(async () => {
+        tries += 1;
+        if (
+          id !== conversationIdRef.current ||
+          streamingRef.current ||
+          conversationRef.current?.active_chat_v2_run_id ||
+          tries >= 25
+        ) {
+          clearInterval(timer);
+          return;
+        }
+        // 治本后按 run 边界 truncate：refetch 会保留挂起轮 A（run_id≠active）、只砍 active(续起) run 的
+        // partial 让 SSE replay 重填，故无需再跳过 truncate（旧的 skip 方案是 by-run_id 之前的权宜）。
+        try { await refetchConversationCanonical(id); } catch { /* ignore */ }
+      }, 600);
+    },
+    [refetchConversationCanonical],
+  );
+  pollResumeRunRef.current = pollResumeRunAfterDecision;
+
+  // B 挂起恢复：刷新后从历史渲染，会把"待确认"的敏感 tool_call 显示成普通"成功"卡、且丢了确认按钮。
+  // GET 对话时服务端附带 pending_safety_review；这里据它把对应 tool block 重建成可点的确认卡。
+  useEffect(() => {
+    const psr = conversation?.pending_safety_review;
+    if (!psr?.review_id || !psr?.tool_call_id) return;
+    const tcid = String(psr.tool_call_id);
+    setMessages((prev) =>
+      prev.map((msg) => {
+        if (!Array.isArray(msg?.blocks)) return msg;
+        let changed = false;
+        const blocks = msg.blocks.map((b) => {
+          if (b?.type === 'tool' && String(b.tool_call_id || '') === tcid && b.status !== 'awaiting_confirmation') {
+            changed = true;
+            return {
+              ...b,
+              status: 'awaiting_confirmation',
+              review_id: psr.review_id,
+              conversation_id: conversationIdRef.current,
+              review: psr.review,
+              command: psr.command ?? b.command,
+              cwd: psr.cwd ?? b.cwd,
+            };
+          }
+          return b;
+        });
+        return changed ? { ...msg, blocks } : msg;
+      }),
+    );
+  }, [conversation?.pending_safety_review?.review_id, conversation?.pending_safety_review?.tool_call_id]);
 
   /** Phase 5：把当前明文对话升级为加密。客户端现场：
    *   1) 生成 K_conv + K_user 包成 k_conv_blob
@@ -2231,7 +2318,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         applyMessageWindowFromApiPayload(setMessageWindowMeta, data);
         let localMsgs = rawMessagesToLocal(data.messages || []);
         if (data.active_chat_v2_run_id) {
-          localMsgs = truncateMessagesAfterLastUser(localMsgs);
+          localMsgs = truncateMessagesAfterLastUser(localMsgs, data.active_chat_v2_run_id);
         }
         setMessages(localMsgs);
         if (data.cowriter_layout != null && typeof data.cowriter_layout === 'object') {
@@ -2322,7 +2409,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       setConversation((c) => (c ? { ...c, messages: combined } : c));
       let lm = rawMessagesToLocal(combined);
       if (conversation?.active_chat_v2_run_id) {
-        lm = truncateMessagesAfterLastUser(lm);
+        lm = truncateMessagesAfterLastUser(lm, conversation.active_chat_v2_run_id);
       }
       setMessages(lm);
       setMessageWindowMeta({
@@ -4454,9 +4541,16 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         // 挂起/恢复：加密对话重发 k_conv_wire，供服务端续起 run 解密对话续跑（零知识，不持久持钥）。
         const _askBody = { answers };
         const _kcAsk = getCachedKConv(cid);
-        if (_kcAsk) {
-          try { _askBody.k_conv_wire = wrapKConvForWire(_kcAsk, await getTransportPubkey()); }
-          catch (e2) { console.warn('[ask/answer] wrap K_conv failed:', e2?.message || e2); }
+        // 加密 bound agent：续起 run 在 server 端入口(15759-15787)要求 k_agent_wire，缺则 400 被 spawner 吞、续起永不执行。与发消息同款重发。
+        const _boundAgentIdAsk = String(conversation?.bound_agent_id || '').trim();
+        const _kaAsk = _boundAgentIdAsk ? _resolveKAgentForSend(conversation, _boundAgentIdAsk) : null;
+        if (_kcAsk || _kaAsk) {
+          try {
+            const _pubAsk = await getTransportPubkey();
+            if (_kcAsk) _askBody.k_conv_wire = wrapKConvForWire(_kcAsk, _pubAsk);
+            if (_kaAsk) _askBody.k_agent_wire = wrapKAgentForWire(_kaAsk, _pubAsk);
+          }
+          catch (e2) { console.warn('[ask/answer] wrap K_conv/K_agent failed:', e2?.message || e2); }
         }
         const res = await fetch(`${API_BASE}/conversations/${encodeURIComponent(cid)}/ask/answer`, {
           method: 'POST',
@@ -4470,6 +4564,9 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
             if (j?.detail) detail = typeof j.detail === 'string' ? j.detail : JSON.stringify(j.detail);
           } catch (_) { /* ignore */ }
           console.error('[ask/answer]', detail || `HTTP ${res.status}`);
+        } else {
+          // B 挂起恢复：回答成功，续起是新 run，主动把续跑结果接回来
+          pollResumeRunRef.current?.(cid);
         }
       } catch (err) {
         console.error('[ask/answer]', err);
@@ -4477,7 +4574,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     };
     window.addEventListener('flopsAskUserAnswer', onAnswer);
     return () => window.removeEventListener('flopsAskUserAnswer', onAnswer);
-  }, [getAuthHeaders]);
+  }, [getAuthHeaders, conversation]);
   const requestContinueAgent = useCallback(() => {
     void sendMessageRef.current({ continueAgent: true });
   }, []);
