@@ -18662,7 +18662,6 @@ async def chat_stream(
                 # forked conv 护栏：fork 出来的对话开头就背着源对话历史 + "源 title（续）"，
                 # 这时立刻让 title-agent 改名会撕裂"我刚 fork 完它怎么改名了"的体感。
                 # 等 user 在新对话里真聊了 ≥3 轮再让 title-agent 接管。
-                suggested_title = None
                 messages_for_title = [
                     {"role": m["role"], "content": _extract_text_from_message_content(m.get("content") or "")}
                     for m in final_messages
@@ -18684,35 +18683,44 @@ async def chat_stream(
                         f"[{request_id}] {get_time_offset(request_start_time)} forked 对话续聊未满 3 条 user 消息，跳过自动起名"
                     )
                 elif messages_for_title:
-                    current_title = (final_conversation.get("title") or "").strip() or "新对话"
-                    need_update, new_title, title_usage = await asyncio.to_thread(
-                        _suggest_conversation_title_sync,
-                        current_title,
-                        messages_for_title,
-                        request_id,
-                        request_start_time,
-                        model_for_user,
-                    )
-                    if title_usage:
-                        usage_session.add_step(_get_auxiliary_model_id(model_for_user, "title"), title_usage)
+                    # 标题判断是一次 LLM 调用——原先在这里同步 await，会让主回复输出完后干等几秒才结束流式
+                    # （done 被它阻塞）。改为后台 create_task：主回复一完即 yield done 结束流式；标题真更新时
+                    # 再 save 并通过 inbox sidebar_refresh 通知前端拉新标题。标题不变的轮（多轮对话常态）
+                    # 不 save、不通知，无副作用。create_task 继承当前 context（K_conv），加密 title 照常加密。
+                    _cur_title_for_bg = (final_conversation.get("title") or "").strip() or "新对话"
+
+                    async def _title_agent_bg(_msgs, _cur):
                         try:
-                            final_conversation["usage_stats"] = merge_usage_stats(
-                                usage_stats_at_request_start,
-                                usage_session.to_dict(),
-                                MODEL_PRICE_REFERENCE,
+                            _nu, _nt, _tu = await asyncio.to_thread(
+                                _suggest_conversation_title_sync,
+                                _cur,
+                                _msgs,
+                                request_id,
+                                request_start_time,
+                                model_for_user,
                             )
-                        except Exception as _ue2:
+                            if _nu and _nt:
+                                final_conversation["title"] = _nt
+                                if _tu:
+                                    try:
+                                        usage_session.add_step(_get_auxiliary_model_id(model_for_user, "title"), _tu)
+                                        final_conversation["usage_stats"] = merge_usage_stats(
+                                            usage_stats_at_request_start,
+                                            usage_session.to_dict(),
+                                            MODEL_PRICE_REFERENCE,
+                                        )
+                                    except Exception:
+                                        pass
+                                save_merged_conversation(redis_client_user, key, final_conversation)
+                                await _inbox_sse_notify_sidebar_refresh(user_id, reason="title")
+                                logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 标题 agent（后台）更新为: {_nt}")
+                        except Exception as _te:
                             logger.warning(
-                                f"[{request_id}] {get_time_offset(request_start_time)} 合并标题 agent usage 失败: {_ue2}",
+                                f"[{request_id}] {get_time_offset(request_start_time)} 标题 agent 后台执行失败: {_te}",
                                 exc_info=False,
                             )
-                    if need_update and new_title:
-                        final_conversation["title"] = new_title
-                        save_merged_conversation(redis_client_user, key, final_conversation)
-                        suggested_title = new_title
-                        logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 标题 agent 建议更新为: {new_title}")
-                    elif title_usage:
-                        save_merged_conversation(redis_client_user, key, final_conversation)
+
+                    asyncio.create_task(_title_agent_bg(messages_for_title, _cur_title_for_bg))
 
                 # 记忆管理员 mini-agent：后台异步执行，不阻塞 SSE 结束（FLOPS_MEMORY_STEWARD=0 关闭）
                 if (os.getenv("FLOPS_MEMORY_STEWARD") or "1").strip().lower() not in (
@@ -18801,9 +18809,6 @@ async def chat_stream(
                         f"[{request_id}] {get_time_offset(request_start_time)} 写入 usage_runs 失败: {_ue3}",
                         exc_info=False,
                     )
-                
-                if suggested_title:
-                    yield f"data: {json.dumps({'type': 'conversation_title', 'title': suggested_title, 'conversation_id': conversation_id})}\n\n"
                 
                 try:
                     _us = final_conversation.get("usage_stats")
