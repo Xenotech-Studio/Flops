@@ -12,6 +12,7 @@ function areChatMessagesThreadPropsEqual(prev, next) {
     prev.conversationId === next.conversationId &&
     prev.conversation === next.conversation &&
     prev.messages === next.messages &&
+    prev.messageKeyOffset === next.messageKeyOffset &&
     prev.streaming === next.streaming &&
     prev.streamingFromResume === next.streamingFromResume &&
     prev.loading === next.loading &&
@@ -45,6 +46,7 @@ function areChatMessagesThreadPropsEqual(prev, next) {
 }
 
 function ChatMessagesThreadInner({
+  messageKeyOffset,
   messagesEndRef,
   chatMessagesScrollRef,
   virtualMessageListRef,
@@ -215,6 +217,7 @@ function ChatMessagesThreadInner({
           ref={virtualMessageListRef}
           chatMessagesScrollRef={chatMessagesScrollRef}
           messages={messages}
+          messageKeyOffset={messageKeyOffset}
           conversation={conversation}
           conversationId={conversationId}
           conversationFetchLoading={conversationFetchLoading}

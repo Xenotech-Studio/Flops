@@ -56,6 +56,10 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
   {
   chatMessagesScrollRef,
   messages,
+  /** 当前窗口首条消息的服务端绝对索引（messageWindowMeta.viewStart）。
+   *  上滚 prepend 后 viewStart 减、本地 idx 加，offset+idx 恒定 → item key 跨 prepend 稳定，
+   *  虚拟器保留已测高度、不整列重排，滚动锚点才能保住。 */
+  messageKeyOffset = 0,
   conversation,
   conversationId,
   conversationFetchLoading,
@@ -189,7 +193,8 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
       const r = virtualRows[index];
       if (!r) return `row-${String(index)}`;
       if (r.k === 'user' || r.k === 'asst' || r.k === 'task-event') {
-        return `${r.k}-${r.i}`;
+        // 用绝对索引 offset+i 作 key，跨上滚 prepend 稳定（避免整列改 key 触发重测、滚动跳动）
+        return `${r.k}-${messageKeyOffset + r.i}`;
       }
       if (r.k === 'no-reply') {
         return `no-reply-${r.noReplyJ}`;
