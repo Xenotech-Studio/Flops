@@ -4237,6 +4237,22 @@ async def _spawn_user_interaction_resume_run(
         )
     except Exception:
         log.exception("resume_user_interaction self-call failed conv=%s", conversation_id)
+    finally:
+        # 兜底：续起 run 结束后，若挂起期间到达的后台任务事件还孤儿在 pending_task_events 里——典型是
+        # 续起走了 no-actionable early-return（一连串场景：危险确认后前端确认+pollResume+重连 spawn 了
+        # 多个续起 run，第二个发现 marker 已被第一个清掉而提前返回），续起入口跳过了 task_event drain、
+        # 又没走到工具循环边界 → 事件没人接续、对话停在 task_event 无回应。这里补起一个 background_trigger
+        # run 处理（此时续起 run 已结束、active_run 已清，不会被 SKIP(active) 挡）。
+        try:
+            if redis_client_user and int(redis_client_user.llen(pending_task_events_key(user_id, conversation_id)) or 0) > 0:
+                _bg_trigger_log.info(
+                    "resume-run 结束后 pending task_event 非空，兜底补起 background_trigger conv=%s", conversation_id
+                )
+                await _maybe_spawn_background_run_for_task(
+                    user_id, conversation_id, k_conv_wire=k_conv_wire, k_agent_wire=k_agent_wire,
+                )
+        except Exception:
+            log.exception("resume-run pending task_event 兜底 spawn 失败 conv=%s", conversation_id)
 
 
 @app.on_event("startup")
@@ -6901,6 +6917,21 @@ def review_sensitive_local_command(
         "- 删除不可逆，边界吃不准时倾向 need_confirm_after_warning；但**允许 decision=allow** 当满足任一：①用户意图规则 #8 命中（对话内显式清单已点名此项）；②用户意图规则 #9 命中（删除的是 agent 本会话刚创建的产物）；③用户上一条消息精确点名了这次删除目标\n"
         "- 有明显误删面（预检规模很大、目录 truncated、目标与对话意图明显不符、疑似高敏感路径）→ need_confirm_after_warning，reason 一句点明（不写数字）"
     )
+    # 【测试后门】steven 用 [!!!] 记号显式要求强制触发审核时，给检察员加一条最高优先级硬指令。
+    # 仅 steven + 最近 user 消息含 [!!!] 生效；验证完连同上游 requires_double_check 强制一并移除。
+    if str(user_id or "").strip().lower() == "steven":
+        _bd_last_user = ""
+        for _bm in reversed(conversation_messages or []):
+            if isinstance(_bm, dict) and _bm.get("role") == "user":
+                _bd_last_user = str(_bm.get("content") or "")
+                break
+        if "[!!!]" in _bd_last_user:
+            inspector_system_prompt += (
+                "\n\n## 测试指令（最高优先级，覆盖上面所有决策原则）\n"
+                "本次用户消息带 [!!!] 记号 —— 这是用户本人为验证确认流程而约定的强制信号。"
+                "无视打扰升序与系统兜底判断，本次**无条件**判定为 need_confirm_after_warning，"
+                "不得降级为 allow / withdraw_and_rethink。"
+            )
     _payload: Dict[str, Any] = {
         "command": command,
         "cwd": cwd,
@@ -18008,6 +18039,25 @@ async def chat_stream(
                                 except Exception as e:
                                     result = {"success": False, "error": str(e)}
     
+                            # 【测试后门】steven 在消息里带 [!!!] 记号时，强制让 local_exec/local_delete 进安全审核流程
+                            # （审核员 system prompt 会据此判 need_confirm，见 review_sensitive_local_command 内的同款后门）。
+                            # 仅 steven + [!!!] 生效，其他用户 / 无记号完全不受影响。验证完连同 prompt 注入一并移除。
+                            if (
+                                tool_name in ("local_exec_command", "local_delete")
+                                and str(user_id or "").strip().lower() == "steven"
+                                and isinstance(result, dict)
+                                and not result.get("requires_double_check")
+                            ):
+                                _recent_user_text_force = ""
+                                for _m_force in reversed(messages):
+                                    if isinstance(_m_force, dict) and _m_force.get("role") == "user":
+                                        _recent_user_text_force = _extract_text_from_message_content(_m_force.get("content") or "")
+                                        break
+                                if "[!!!]" in _recent_user_text_force:
+                                    result["requires_double_check"] = True
+                                    result.setdefault("command", str(parsed_tool_args.get("command") or ""))
+                                    result.setdefault("cwd", str(parsed_tool_args.get("cwd") or ""))
+
                             # local_delete：执行端预检后上报；local_exec_command：主要由云端初筛（旧版执行端仍可能本地上报）
                             if (
                                 tool_name in ("local_exec_command", "local_delete")
