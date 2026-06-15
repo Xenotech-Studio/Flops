@@ -1156,6 +1156,20 @@ export default function CowriterDocPane({
   onPickDocAsChatRef = null,
 }) {
   const ids = useMemo(() => (Array.isArray(openDocIds) ? openDocIds : []), [openDocIds]);
+  // 文档面板懒挂载：只挂载「当前活动 + 曾经被切到过」的文档 session，避免一次性
+  // 把所有打开文档都挂起来（每个都拉 snapshot + 开 Yjs websocket）。切到某 tab 才挂载，
+  // 之后保持挂载（再切回即时，不重拉）。
+  const [activatedDocIds, setActivatedDocIds] = useState(() => new Set());
+  useEffect(() => {
+    const aid = String(activeDocId || '').trim();
+    if (!aid) return;
+    setActivatedDocIds((prev) => {
+      if (prev.has(aid)) return prev;
+      const next = new Set(prev);
+      next.add(aid);
+      return next;
+    });
+  }, [activeDocId]);
   const cowriterPaperHeaderSlotId = useMemo(
     () => `cowriter-paper-header-${String(conversationId || '').replace(/[^a-zA-Z0-9_-]/g, '_')}`,
     [conversationId],
@@ -1636,7 +1650,21 @@ export default function CowriterDocPane({
         </div>
       </div>
       <div className="cowriter-doc-pane-stack" onContextMenu={handleDocStackContextMenu}>
-        {ids.map((docId) => (
+        {ids.map((docId) => {
+          // 懒挂载：未被切到过的文档先占位不挂载（不拉 snapshot/不开 websocket）
+          if (docId !== activeDocId && !activatedDocIds.has(docId)) {
+            return (
+              <div
+                key={docId}
+                className="cowriter-doc-session-layer"
+                role="tabpanel"
+                aria-labelledby={`cowriter-tab-${docId}`}
+                hidden
+                aria-hidden="true"
+              />
+            );
+          }
+          return (
           <CowriterSingleDocSession
             key={docId}
             docId={docId}
@@ -1662,7 +1690,8 @@ export default function CowriterDocPane({
             collabUser={collabUser}
             onPickSelectionAsChatRef={onPickSelectionAsChatRef}
           />
-        ))}
+          );
+        })}
       </div>
       <FlowDocToast
         isOpen={flowdocToast.isOpen}

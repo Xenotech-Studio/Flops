@@ -170,8 +170,11 @@ function parseFlowDocUrl(raw) {
   return null;
 }
 
-/** 与 server `FLOPS_API_MESSAGES_MAX_LIMIT` 及 GET `messages_limit` 一致：首屏只拉尾部，减轻下行与解析 */
-const CHAT_MESSAGES_INITIAL_LIMIT = 400;
+/**
+ * 首屏消息窗口：只拉尾部一小段（够铺满一屏 + 一点余量），其余上滚按需加载。
+ * 400 条会让 fetch+解密+解析明显变慢，对首屏没必要 → 收窄到 60。
+ */
+const CHAT_MESSAGES_INITIAL_LIMIT = 60;
 /** 上滚加载更早消息时每批条数（GET …/messages/before 的 limit） */
 const CHAT_MESSAGES_LOAD_OLDER = 200;
 
