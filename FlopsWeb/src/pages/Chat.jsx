@@ -570,6 +570,11 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
    *  那是异步的，会导致乐观钉拿不到文本而不显示）。 */
   const sendQueueRef = useRef([]);
   sendQueueRef.current = sendQueue;
+  /** done 带 send_queue_pending>0（本 run 收尾窗口里又入队、没被服务端自动续发的）时置位，
+   *  由 streaming 落定后的 effect 兜底起新 run 消费队首。仅"干净收尾"的 done 会置位（取消/挂起不置）。 */
+  const pendingAutoFireQueueRef = useRef(false);
+  /** 兜底续发进行中守卫，避免多个 reader / effect 重入并发起多条。 */
+  const autoFiringQueueRef = useRef(false);
   /** P2 点「立刻穿插」后，乐观钉在当前流式消息末尾的消息；持久化版到达 messages 后移除。每项 { id, text }。 */
   const [liveInjections, setLiveInjections] = useState([]);
   /** 当前为「继续生成」请求：将 SSE 并到最后一条助手气泡，不另起 FLOPS(状态) 抬头 */
@@ -3557,6 +3562,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                 setStreaming(false);
                 setStreamingFromResume(false);
                 setThinkingStatus('');
+                if (data.send_queue_pending > 0) pendingAutoFireQueueRef.current = true;
 
                 setMessages((prev) => [...prev, { role: 'assistant', content: assistantMessageContent, blocks: mergeDocumentBlocks(localAssistantBlocks) }]);
 
@@ -3799,11 +3805,15 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     const readyItems = (isContinueAgent || isOverride) ? [] : getReadyAttachmentsForSend(filesSnapshot);
     const hasReadyAttachments = readyItems.length > 0;
     /* 按编辑器节点顺序回填完整 RefData；map 里查不到的（不应发生）跳过 */
-    const refsSnapshot = (isContinueAgent || isOverride)
+    const refsSnapshot = isContinueAgent
       ? []
-      : editorRefKeys
-          .map((k) => refDataByKeyRef.current.get(k))
-          .filter((r) => r && typeof r === 'object');
+      : isOverride
+        ? (Array.isArray(opts.overrideRefs)
+            ? opts.overrideRefs.filter((r) => r && typeof r === 'object')
+            : [])
+        : editorRefKeys
+            .map((k) => refDataByKeyRef.current.get(k))
+            .filter((r) => r && typeof r === 'object');
     const hasRefs = refsSnapshot.length > 0;
 
     if (isContinueAgent) {
@@ -4417,6 +4427,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                 setStreaming(false);
                 setStreamingFromResume(false);
                 setThinkingStatus('');
+                if (data.send_queue_pending > 0) pendingAutoFireQueueRef.current = true;
 
                 /* 继续生成时流已并入最后一条 assistant，勿再追一条，避免与拉全量重复 */
                 if (!isContinueAgent) {
@@ -5260,6 +5271,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                     setStreaming(false);
                     setStreamingFromResume(false);
                     setThinkingStatus('');
+                    if (data.send_queue_pending > 0) pendingAutoFireQueueRef.current = true;
                     setMessages((prev) => [...prev, { role: 'assistant', content: assistantMessageContent, blocks: mergeDocumentBlocks(localAssistantBlocks) }]);
                     const reloadResponse = await fetch(buildConversationGetUrl(streamConvId), {
                       headers: getAuthHeaders(),
@@ -5479,6 +5491,53 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     },
     [token, getAuthHeaders],
   );
+  /** 兜底续发：原子地认领待发队首（GET 取队首 → DELETE 该 id；DELETE 仅胜者返回 removed=true，
+   *  天然多端互斥）。返回 { id, text, refs } 供调用方用 sendMessage override 起新 run 发出；
+   *  队列空 / 认领失败（被别端抢先）/ 无 id 返回 null。content 用本机 K_conv 解密成明文，
+   *  refs 取自明文 metadata.flops_refs（metadata 不在加密字段集，落盘即明文）。 */
+  const claimSendQueueHead = useCallback(
+    async (cid) => {
+      const id = String(cid || conversationIdRef.current || '');
+      if (!id || !token) return null;
+      try {
+        const res = await fetch(`${API_BASE}/conversations/${id}/send_queue`, {
+          headers: getAuthHeaders(),
+        });
+        if (!res.ok || conversationIdRef.current !== id) return null;
+        const data = await res.json();
+        const items = Array.isArray(data.items) ? data.items : [];
+        if (items.length === 0) return null;
+        const raw = items[0];
+        const headId = raw?.id;
+        if (!headId) return null;
+        const del = await fetch(`${API_BASE}/conversations/${id}/send_queue/${headId}`, {
+          method: 'DELETE',
+          headers: getAuthHeaders(),
+        });
+        const dj = await del.json().catch(() => ({}));
+        if (!dj.removed) return null; // 被别端 / 别路径抢先认领
+        setSendQueue((q) => q.filter((it) => it.id !== headId)); // 乐观移除待发条
+        let text = '';
+        try {
+          const fake = {
+            id,
+            encrypted: Boolean(conversationRef.current?.encrypted),
+            k_conv_blob: conversationRef.current?.k_conv_blob,
+            messages: [{ ...raw }],
+          };
+          decryptIncomingMessagesIfNeeded(fake);
+          text = _extractQueueText((fake.messages?.[0] || raw).content);
+        } catch {
+          text = _extractQueueText(raw.content);
+        }
+        const refs = Array.isArray(raw?.metadata?.flops_refs) ? raw.metadata.flops_refs : undefined;
+        return { id: headId, text, refs };
+      } catch {
+        return null;
+      }
+    },
+    [token, getAuthHeaders],
+  );
   /** 入队一条（agent 跑时发送走这里）。乐观显示 + 失败回滚。 */
   const enqueueMessage = useCallback(async () => {
     const id = conversationIdRef.current;
@@ -5564,6 +5623,37 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     else setSendQueue([]);
     if (!streaming) setLiveInjections([]); // 流结束清掉乐观穿插（持久化版已在 messages 里）
   }, [conversationId, streaming, fetchSendQueue]);
+  // 兜底续发：干净收尾的 done 报 send_queue_pending>0（即本 run 收尾窗口里又入队、没被服务端自动
+  // 续发的条目）时，待 streaming 落定后认领队首、用 sendMessage override 起一条新 run 发出；其余条目
+  // 由新 run 的回合边界 _try_continue_with_send_queue 依序续发。取消/挂起/报错路径不置位（队列保持）。
+  useEffect(() => {
+    if (streaming) return;
+    if (!pendingAutoFireQueueRef.current) return;
+    pendingAutoFireQueueRef.current = false;
+    const cid = conversationIdRef.current;
+    if (!cid) return;
+    let alive = true;
+    (async () => {
+      if (autoFiringQueueRef.current) return;
+      autoFiringQueueRef.current = true;
+      try {
+        const head = await claimSendQueueHead(cid);
+        if (
+          alive &&
+          conversationIdRef.current === cid &&
+          head &&
+          (head.text || (Array.isArray(head.refs) && head.refs.length > 0))
+        ) {
+          await sendMessageRef.current?.({ overrideText: head.text || '', overrideRefs: head.refs });
+        }
+      } finally {
+        autoFiringQueueRef.current = false;
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, [streaming, claimSendQueueHead]);
   // 持久化的穿插用户消息（user_injection block）到达 messages 后，移除对应的乐观钉，避免重复
   useEffect(() => {
     setLiveInjections((prev) => {
