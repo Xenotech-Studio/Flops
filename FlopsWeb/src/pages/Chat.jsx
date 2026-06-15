@@ -6179,6 +6179,11 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                     conversationId={conversationId}
                     conversation={conversation}
                     messages={messages}
+                    messageKeyOffset={
+                      messageWindowMeta && Number.isFinite(messageWindowMeta.viewStart)
+                        ? messageWindowMeta.viewStart
+                        : 0
+                    }
                     streaming={streaming}
                     streamingFromResume={streamingFromResume}
                     loading={loading}
