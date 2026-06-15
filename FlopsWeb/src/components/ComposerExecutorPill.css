@@ -53,6 +53,13 @@
   box-shadow: none;
 }
 
+/* 双类提高优先级，覆盖 .usage-hover-tooltip-panel 默认 z-index:3000；
+   消息区里 trigger 卡（黑底气泡）所在层会盖住 3000，这里提到工具卡之下、
+   全局右键菜单(100050)/压缩弹窗(60000)之下，但高于聊天内容。 */
+.usage-hover-tooltip-panel.executor-pill-tooltip-panel {
+  z-index: 10055;
+}
+
 .executor-pill-panel {
   width: 320px;
   padding: 12px 14px;

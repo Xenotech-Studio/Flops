@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { Loader2, CheckCircle2, AlertCircle, Monitor } from "lucide-react";
 import "./ExecutorTaskDetailModal.css";
 
@@ -100,6 +101,14 @@ export default function ExecutorTaskDetailModal({
   const logTail = typeof task?.log_tail === "string" ? task.log_tail : null;
   const logSupported = data ? data.log_tail_supported !== false : true;
 
+  // 只显示最后 3 行；前面还有内容时首行用 … 表示已截断（共最多 4 行）。
+  const logDisplay = (() => {
+    if (logTail == null || logTail === "") return logTail;
+    const lines = logTail.replace(/\s+$/, "").split("\n");
+    const lastThree = lines.slice(-3);
+    return lines.length > 3 ? ["…", ...lastThree].join("\n") : lastThree.join("\n");
+  })();
+
   const refresh = useCallback(async () => {
     if (typeof fetchDetail !== "function" || !deviceId || !initialTask?.task_id) return;
     setLoading(true);
@@ -175,7 +184,8 @@ export default function ExecutorTaskDetailModal({
     stickBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24;
   };
 
-  return (
+  // 经 portal 渲染到 body：避免被 composer / UsageHoverTooltip 的 stacking context 困住而盖不住对话 tab 栏。
+  return createPortal(
     <div className="exec-task-detail-backdrop" role="presentation" onClick={() => onClose?.()}>
       <div
         className="exec-task-detail-modal"
@@ -209,7 +219,9 @@ export default function ExecutorTaskDetailModal({
           </button>
         </header>
         <div className="exec-task-detail-body">
-          {error ? <div className="exec-task-detail-error">读取失败：{error}</div> : null}
+          {error && logSupported ? (
+            <div className="exec-task-detail-error">读取失败：{error}</div>
+          ) : null}
           <dl className="exec-task-detail-fields">
             <dt>指令</dt>
             <dd>
@@ -237,13 +249,12 @@ export default function ExecutorTaskDetailModal({
             <span className="exec-task-detail-log-meta">
               {task?.log_size_bytes != null ? `日志 ${formatBytes(task.log_size_bytes)}` : ""}
               {task?.log_tail_truncated ? "（仅显示尾部）" : ""}
-              {loading ? " · 刷新中…" : ""}
             </span>
           </div>
           {logSupported ? (
             <pre className="exec-task-detail-log" ref={logRef} onScroll={onLogScroll}>
               {logTail != null && logTail !== ""
-                ? logTail
+                ? logDisplay
                 : data
                   ? "（暂无输出）"
                   : "加载中…"}
@@ -255,6 +266,7 @@ export default function ExecutorTaskDetailModal({
           )}
         </div>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }
