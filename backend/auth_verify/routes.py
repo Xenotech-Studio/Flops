@@ -199,6 +199,7 @@ def register_auth_verify_routes(
             raise HTTPException(status_code=400, detail="该邮箱已被注册")
 
         r.set(f"user:{user_id}", json.dumps(user_data).encode("utf-8"))
+        r.sadd("users:index", user_id)
         code_store.set_email_index(r, email_in, user_id)
 
         # 出参隐藏所有敏感字段（password / verifier / envelope / K_user 包/envelope/recovery）
@@ -422,10 +423,13 @@ def register_auth_verify_routes(
             k_user_envelope=opt_k_user_envelope,
             k_user_recovery_blob=opt_k_user_recovery_blob,
         )
-        # 强制其他设备登出，所有 access_token 作废
+        # 强制其他设备登出，所有 access_token 作废（连带清理 lookup 反向索引）
         try:
             for tk in (r.keys(f"access_token:{user_id}:*") or []):
+                tk_s = tk.decode("utf-8") if isinstance(tk, (bytes, bytearray)) else str(tk)
+                tok = tk_s.split(":")[-1]
                 r.delete(tk)
+                r.delete(f"access_token_lookup:{tok}")
         except Exception:
             pass
         return {"ok": True, "user_id": user_id, "message": "Password reset; all sessions revoked"}

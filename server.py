@@ -8774,29 +8774,40 @@ async def get_all_users(
     user_id: str = Depends(get_current_user_id)
 ):
     """管理员接口：获取所有用户列表（仅限管理员），支持筛选"""
-    # 检查用户是否是管理员
-    key = f"user:{user_id}"
-    if not redis_client_user.exists(key):
-        raise HTTPException(status_code=404, detail="User not found")
-    user = json.loads(redis_client_user.get(key))
-    if user.get("id") not in ADMIN_USER_IDS:
+    # 鉴权依赖已保证 user_id 来自有效 token；ADMIN_USER_IDS 是进程内常量，直接判断无需读 Redis
+    if user_id not in ADMIN_USER_IDS:
         raise HTTPException(status_code=403, detail="Access denied. Admin only.")
-    
-    # 返回所有用户信息（隐藏密码）
-    users = []
-    for key in redis_client_user.keys("user:*"):
-        user_info = json.loads(redis_client_user.get(key))
-        # 隐藏密码字段
-        user_info_hidden = {k: v for k, v in user_info.items() if k not in self_userinfo_keys_mask}
-        users.append(user_info_hidden)
-    
-    # 应用筛选
-    if filter_column and filter_value:
-        users = [
-            u for u in users
-            if str(u.get(filter_column, "")).lower().find(str(filter_value).lower()) != -1
+
+    # 快路径：users:index SET → MGET，把两次 KEYS 全扫 + N 次串行 GET 收敛成 2 次 Redis 命令
+    raw_ids = redis_client_user.smembers("users:index")
+    ids = [m.decode("utf-8") if isinstance(m, (bytes, bytearray)) else str(m) for m in (raw_ids or [])]
+
+    # 兜底：索引为空（首次启用 或 旧库未回填）就回退到 KEYS 扫一次，顺手 backfill
+    if not ids:
+        key_blobs = redis_client_user.keys("user:*")
+        ids = [
+            (k.decode("utf-8") if isinstance(k, (bytes, bytearray)) else str(k)).split(":", 1)[1]
+            for k in (key_blobs or [])
         ]
-    
+        if ids:
+            redis_client_user.sadd("users:index", *ids)
+
+    if not ids:
+        return []
+
+    raws = redis_client_user.mget([f"user:{i}" for i in ids]) or []
+    users = []
+    for raw in raws:
+        if not raw:
+            continue
+        user_info = json.loads(raw)
+        users.append({k: v for k, v in user_info.items() if k not in self_userinfo_keys_mask})
+
+    # 应用筛选（数量小，Python 内存过滤足够；后续要支持大用户量再下推到 Redis 端）
+    if filter_column and filter_value:
+        needle = str(filter_value).lower()
+        users = [u for u in users if str(u.get(filter_column, "")).lower().find(needle) != -1]
+
     return users
 
 
@@ -8851,6 +8862,7 @@ async def admin_create_user(
         "password_envelope": pwd_envelope,
     }
     redis_client_user.set(ukey, json.dumps(user_data).encode("utf-8"))
+    redis_client_user.sadd("users:index", new_id)
     safe = {k: v for k, v in user_data.items() if k not in self_userinfo_keys_mask}
     return {"message": "User created successfully", "user": safe}
 
