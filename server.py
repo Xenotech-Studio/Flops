@@ -44,6 +44,8 @@ from user_system import (
     create_get_current_user_id_dependency,
     check_access_token,
     get_user_id_from_token,
+    srp_helper,
+    envelope,
 )
 # 文件上传 / COS / 流式 multipart / 进度 SSE 已抽离到独立 submodule flow_upload
 # （github.com/Xenotech-Studio/FlowUploadModule）。user_system 内仍保留 cos_upload.py
@@ -8829,11 +8831,24 @@ async def admin_create_user(
     if redis_client_user.exists(ukey):
         raise HTTPException(status_code=409, detail="User already exists")
 
+    # 服务端从明文派生 SRP 凭据（salt + verifier + envelope），不落明文 password。
+    # 与 backend/user_system/migrate_plaintext_to_srp.py 同一套口径；admin 本就明文输入，
+    # 服务端算 verifier 可接受。漏了这步会造出无 SRP 凭据、登不进去的用户（见 marvin）。
+    try:
+        srp_salt = srp_helper.generate_salt_hex()
+        srp_pw = srp_helper.derive_srp_password(pwd_str, srp_salt)
+        srp_verifier = srp_helper.compute_verifier(new_id, srp_pw, srp_salt)
+        pwd_envelope = envelope.encrypt_envelope(pwd_str)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to derive SRP credentials: {e}")
+
     user_data: Dict[str, Any] = {
         "id": new_id,
-        "password": pwd_str,
         "nickname": nickname or new_id,
         "avatarUrl": str(avatar_url).strip() if avatar_url else "",
+        "srp_salt": srp_salt,
+        "srp_verifier": srp_verifier,
+        "password_envelope": pwd_envelope,
     }
     redis_client_user.set(ukey, json.dumps(user_data).encode("utf-8"))
     safe = {k: v for k, v in user_data.items() if k not in self_userinfo_keys_mask}
