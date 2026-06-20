@@ -16121,6 +16121,15 @@ async def chat_stream(
                             "target_preview": (target_text or "")[:120],
                             "latest_preview": (latest_text or "")[:120],
                             "messages_to_drop": msgs_to_drop,
+                            "user_messages_to_drop": (
+                                sum(
+                                    1
+                                    for _m in messages[idx_target + 1:]
+                                    if _is_standalone_user_turn(_m)
+                                )
+                                if idx_target is not None
+                                else None
+                            ),
                             "total_messages": len(messages),
                         },
                     )
