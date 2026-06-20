@@ -15154,7 +15154,9 @@ async def trigger_video_preview(
     用户手动点"立即生成预览镜像"。
 
     幂等：
-    - 已 ready / skipped / pending → 直接返回当前 sidecar 状态，不重复入队
+    - 已 ready / pending → 直接返回当前 sidecar 状态，不重复入队
+    - skipped 且按「通用兼容」(=H.264) 跳过 → 直接返回（两端都能播，确实无需镜像）
+    - skipped 但按旧「浏览器友好」跳过（可能是 VP9/AV1，移动端原生播不了）→ 重新入队转 H.264
     - failed / 无 sidecar → 标 pending + enqueue；返回 pending（前端切到占位 + 轮询）
 
     校验：URL 必须落在支持的 COS 桶 / 顶层目录（CHAT_FILES / DOC_ATTACHMENTS）内，
@@ -15170,8 +15172,14 @@ async def trigger_video_preview(
         )
 
     existing = await asyncio.to_thread(_read_url_video_preview, redis_client_user, url)
-    if isinstance(existing, dict) and existing.get("state") in ("ready", "skipped", "pending"):
-        return {"preview": existing}
+    if isinstance(existing, dict):
+        _st = existing.get("state")
+        if _st in ("ready", "pending"):
+            return {"preview": existing}
+        # 只有按新策略「通用兼容」(=H.264) skip 的才真正无需镜像；旧「浏览器友好」skip
+        # 可能是 VP9/AV1 这类移动端原生播不了的编码，落到下面重新入队转 H.264。
+        if _st == "skipped" and existing.get("reason") == "codec_already_universally_compatible":
+            return {"preview": existing}
 
     pending_state = {"state": "pending", "updated_at": datetime.now().isoformat()}
     filename = str(body.get("filename") or "").strip()

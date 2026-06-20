@@ -7,9 +7,11 @@
 - 不依赖 worker 进程；与 server.py 同进程内共享 redis 连接。
 
 数据流：
-  pending → 下载源到 tmp → ffprobe codec → 浏览器友好? → patch skipped
+  pending → 下载源到 tmp → ffprobe codec → 通用兼容(=H.264)? → patch skipped
                                             └→ ffmpeg 转 H.264 → 上传 COS 同目录 .preview.h264.mp4 → patch ready
   任一步异常 → patch failed
+  「通用兼容」= 浏览器 + 移动端原生都能播，只有 H.264 满足；VP9 / AV1（浏览器能播但
+  iOS AVPlayer 不能）也会转 H.264，保证移动端可播。判据见 codec.needs_transcode。
 
 镜像 key 规则（与用户确认）：
   原 key = CHAT_FILES/{user}/8b37ebcd_2605291038_train_render.mp4
@@ -29,7 +31,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from typing import Any, Dict, Optional, Tuple
 
-from .codec import needs_browser_transcode, probe_video_codec
+from .codec import needs_browser_transcode, needs_transcode, probe_video_codec
 from .store_patch import patch_attachment_preview, patch_url_preview_sidecar
 from .transcode import transcode_to_h264_mp4
 
@@ -237,11 +239,13 @@ def run_preview_job_sync(
             _patch(conv_key, attachment_url, final)
             return final
 
-        if not needs_browser_transcode(codec):
+        if not needs_transcode(codec):
+            # 只有 H.264 两端通吃 → skip。VP9 / AV1（浏览器能播但移动端原生不能）
+            # 不再 skip，落到下面转 H.264，保证移动端也有可播镜像。
             final = {
                 "state": "skipped",
                 "source_codec": codec,
-                "reason": "codec_already_browser_compatible",
+                "reason": "codec_already_universally_compatible",
                 "updated_at": _now_iso(),
             }
             if profile:
@@ -287,7 +291,11 @@ def run_preview_job_sync(
             "kind": "h264_mp4",
             "source_codec": codec,
             "size_bytes": mirror_size,
-            "reason": "browser_incompatible_codec",
+            "reason": (
+                "browser_incompatible_codec"
+                if needs_browser_transcode(codec)
+                else "native_incompatible_codec"
+            ),
             "updated_at": _now_iso(),
         }
         if profile:
