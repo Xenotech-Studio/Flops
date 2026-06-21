@@ -1,15 +1,37 @@
-/** 与服务器 _get_allowlist_provider_key、model_id 路由首段一致（算法非展示字典） */
+export const OFFICIAL_OWNER = 'flops_official';
+
+/** 模型 id 为 `<owner>:<market_id>`；按「首个冒号且左侧无斜杠」切分 owner（与后端一致）。 */
+export function ownerOf(modelId) {
+  const s = String(modelId || '').trim();
+  if (!s) return '';
+  const i = s.indexOf(':');
+  if (i > 0 && s.slice(0, i).indexOf('/') === -1) return s.slice(0, i);
+  return '';
+}
+
+/** 取 market_id 部分（剥 owner）；价格 / thinking / 能力等表均以 market_id 为键。 */
+export function marketIdOf(modelId) {
+  const s = String(modelId || '').trim();
+  if (!s) return '';
+  const i = s.indexOf(':');
+  if (i > 0 && s.slice(0, i).indexOf('/') === -1) return s.slice(i + 1);
+  return s;
+}
+
+/** 与服务器 _get_allowlist_provider_key 一致：资源节点 flops/→flops；官方 owner→official；其余按 market 路由首段。 */
 export function getAllowlistProviderKeyFromModelId(modelId) {
   if (!modelId || typeof modelId !== 'string') return 'other';
-  const id = String(modelId).trim();
-  if (id.startsWith('openrouter/')) return 'openrouter';
-  if (id.startsWith('flops/')) return 'flops';
-  if (id.startsWith('minimax/')) return 'minimax';
-  if (id.startsWith('dashscope/')) return 'dashscope';
-  if (id.startsWith('deepseek/')) return 'deepseek';
-  if (id.startsWith('boundlessai/')) return 'boundlessai';
-  if (id.startsWith('aiprimetech/')) return 'aiprimetech';
-  if (id.startsWith('bailianplan/')) return 'bailianplan';
+  const owner = ownerOf(modelId);
+  const market = marketIdOf(modelId);
+  if (market.startsWith('flops/')) return 'flops';
+  if (owner === OFFICIAL_OWNER) return 'official';
+  if (market.startsWith('openrouter/')) return 'openrouter';
+  if (market.startsWith('minimax/')) return 'minimax';
+  if (market.startsWith('dashscope/')) return 'dashscope';
+  if (market.startsWith('deepseek/')) return 'deepseek';
+  if (market.startsWith('boundlessai/')) return 'boundlessai';
+  if (market.startsWith('aiprimetech/')) return 'aiprimetech';
+  if (market.startsWith('bailianplan/')) return 'bailianplan';
   return 'other';
 }
 

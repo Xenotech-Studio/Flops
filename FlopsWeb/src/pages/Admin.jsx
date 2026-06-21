@@ -3037,11 +3037,54 @@ function Admin() {
   };
 
   // 用户列表列配置
+  const handleSetSubscriptionTier = useCallback(
+    async (targetUser, nextTier) => {
+      const prevTier = targetUser.subscription_tier || 'none';
+      // 乐观更新
+      setUsers((prev) =>
+        prev.map((x) =>
+          x.id === targetUser.id
+            ? { ...x, subscription_tier: nextTier, official_subscription: nextTier !== 'none' }
+            : x,
+        ),
+      );
+      try {
+        const res = await fetch(`${API_BASE}/admin/official-subscription`, {
+          method: 'POST',
+          headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+          body: JSON.stringify({ user_id: targetUser.id, tier: nextTier }),
+        });
+        if (!res.ok) throw new Error(await res.text());
+        const data = await res.json();
+        const t = data.subscription_tier || 'none';
+        setUsers((prev) =>
+          prev.map((x) =>
+            x.id === targetUser.id
+              ? { ...x, subscription_tier: t, official_subscription: t !== 'none' }
+              : x,
+          ),
+        );
+      } catch (e) {
+        // 回滚
+        setUsers((prev) =>
+          prev.map((x) =>
+            x.id === targetUser.id
+              ? { ...x, subscription_tier: prevTier, official_subscription: prevTier !== 'none' }
+              : x,
+          ),
+        );
+        alert(`设置订阅档位失败：${e?.message || e}`);
+      }
+    },
+    [getAuthHeaders],
+  );
+
   const userColumns = [
     { key: 'checkbox', label: '' },
     { key: 'id', label: 'ID' },
     { key: 'nickname', label: '昵称' },
     { key: 'avatar', label: '头像' },
+    { key: 'official_subscription', label: '股东订阅' },
     { key: 'editProfile', label: '资料' },
     { key: 'source', label: '源码' },
   ];
@@ -4268,6 +4311,17 @@ function Admin() {
                                 ) : (
                                   '-'
                                 )
+                              )}
+                              {col.key === 'official_subscription' && (
+                                <select
+                                  title="订阅档位：无 / 股东（早期用户免费）/ 创始人（追加 Opus 4.6/4.8）"
+                                  value={u.subscription_tier || 'none'}
+                                  onChange={(e) => void handleSetSubscriptionTier(u, e.target.value)}
+                                >
+                                  <option value="none">无</option>
+                                  <option value="shareholder">股东</option>
+                                  <option value="founder">创始人</option>
+                                </select>
                               )}
                               {col.key === 'editProfile' && (
                                 <button

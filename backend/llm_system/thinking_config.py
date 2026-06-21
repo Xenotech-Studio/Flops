@@ -72,7 +72,10 @@ def _detect_thinking_profile(model_id: str) -> str:
       - ``no_thinking_support``：模型不支持思考，传任何相关参数会 4xx，返回 {}
       - ``effort_default``：发 reasoning_effort + drop_params，让 litellm 自处理
     """
-    mid = str(model_id or "").strip().lower()
+    from llm_system.model_identity import market_id_of
+
+    # 先剥 owner（<user_id>: / flops_official:），thinking 能力只看市面模型本身
+    mid = market_id_of(str(model_id or "").strip()).lower()
     if not mid:
         return "effort_default"
     # 用 "." 统一 "-" "_" 以便简单匹配 4.6 / 4.7 等版本号

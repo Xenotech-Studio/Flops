@@ -185,6 +185,7 @@ from resource_node_system.api import (
 )
 from resource_node_system.manager import iter_chat_completion_sse_via_resource_node, resource_node_hub
 from llm_system.dashscope_cache import maybe_apply_dashscope_context_cache as _maybe_apply_dashscope_context_cache
+from llm_system import official_subscription as _official_subscription
 from llm_system.reasoning_wire import extract_canonical_reasoning_text, wire_assistant_messages_for_model
 from llm_system.thinking_config import (
     thinking_kwargs_for_model,
@@ -8801,7 +8802,15 @@ async def get_all_users(
         if not raw:
             continue
         user_info = json.loads(raw)
-        users.append({k: v for k, v in user_info.items() if k not in self_userinfo_keys_mask})
+        u = {k: v for k, v in user_info.items() if k not in self_userinfo_keys_mask}
+        # 订阅档位（admin 可见可编辑）：none / shareholder / founder
+        try:
+            _t = _official_subscription.get_user_tier(str(user_info.get("id") or ""))
+        except Exception:
+            _t = _official_subscription.TIER_NONE
+        u["subscription_tier"] = _t
+        u["official_subscription"] = _t != _official_subscription.TIER_NONE
+        users.append(u)
 
     # 应用筛选（数量小，Python 内存过滤足够；后续要支持大用户量再下推到 Redis 端）
     if filter_column and filter_value:
@@ -8809,6 +8818,67 @@ async def get_all_users(
         users = [u for u in users if str(u.get(filter_column, "")).lower().find(needle) != -1]
 
     return users
+
+
+@app.post("/api/admin/official-subscription")
+async def admin_set_official_subscription(
+    request: dict,
+    user_id: str = Depends(get_current_user_id),
+):
+    """管理员接口：设置某用户的订阅档位。
+    body: {"user_id": "...", "tier": "none"|"shareholder"|"founder"}（兼容旧版 {"active": bool}）
+    当前为手动设档；未来可改为按订单/付费自动管理（记录已对象化预留扩展）。"""
+    if user_id not in ADMIN_USER_IDS:
+        raise HTTPException(status_code=403, detail="Access denied. Admin only.")
+    target = str(request.get("user_id") or "").strip()
+    if not target:
+        raise HTTPException(status_code=400, detail="user_id is required")
+    if not redis_client_user.sismember("users:index", target) and not redis_client_user.exists(f"user:{target}"):
+        raise HTTPException(status_code=404, detail="user not found")
+    if "tier" in request:
+        tier = str(request.get("tier") or "").strip() or _official_subscription.TIER_NONE
+        rec = _official_subscription.set_subscription_tier(target, tier, source="admin")
+    else:
+        rec = _official_subscription.set_subscribed(target, bool(request.get("active")), source="admin")
+    return {
+        "user_id": target,
+        "subscription_tier": rec.get("tier", _official_subscription.TIER_NONE),
+        "official_subscription": bool(rec.get("active")),
+        "record": rec,
+    }
+
+
+@app.get("/api/validate_login")
+async def validate_login_get(user_id: str = "", access_token: str = ""):
+    """GET 版登录校验（query: user_id + access_token），对齐 FlopsWeb userSystem 前端
+    （core/api.js validateLogin 用 GET）。与 user_system 子模块的 POST(cookie/SSO) 版并存——
+    POST 与 GET 是同路径不同方法，FastAPI 各自路由，互不影响。"""
+    uid = (user_id or "").strip()
+    tok = (access_token or "").strip()
+    if not uid or not tok:
+        raise HTTPException(status_code=401, detail="user_id and access_token are required")
+    if redis_client_user is None:
+        raise HTTPException(status_code=503, detail="user store not ready")
+    try:
+        authed, device_name = check_access_token(tok, uid, redis_client_user)
+    except Exception:
+        authed, device_name = False, ""
+    if not authed:
+        raise HTTPException(status_code=403, detail="Token validation failed")
+    raw = redis_client_user.get(f"user:{uid}")
+    if not raw:
+        raise HTTPException(status_code=404, detail="User not found")
+    user = json.loads(raw)
+    _sensitive = {
+        "password",
+        "srp_salt",
+        "srp_verifier",
+        "password_envelope",
+        "k_user_envelope",
+        "k_user_recovery_blob",
+    }
+    public_user = {k: v for k, v in user.items() if k not in _sensitive}
+    return {"message": "Login validated successfully", "user": public_user, "device_name": device_name}
 
 
 @app.post("/api/admin/users")
@@ -16562,11 +16632,18 @@ async def chat_stream(
                 logger.info(f"[{request_id}] {get_time_offset(request_start_time)} ========== 开始生成响应 ==========")
                 logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 使用模型: {model_for_user}")
                 
-                # 检查当前模型对应供应商的 API Key 是否已设置
+                # 无可用模型：用户没在 allowlist 页配置任何供应商 key，也不在官方套餐订阅组
+                if not model_for_user or not str(model_for_user).strip():
+                    logger.error(f"[{request_id}] {get_time_offset(request_start_time)} 无可用模型（用户未配 key 且非订阅）")
+                    error_msg = "当前没有可用模型。请到「设置 → 模型」为某个供应商配置你自己的 API Key，或联系管理员加入股东订阅。"
+                    yield f"data: {json.dumps({'content': '', 'error': error_msg, 'done': True})}\n\n"
+                    return
+
+                # 检查当前模型对应供应商的 API Key 是否已设置（BYOK：用户自配；官方套餐：后台订阅 key）
                 _api_key = _get_litellm_api_key(model_for_user)
                 if not _api_key or not str(_api_key).strip():
                     logger.error(f"[{request_id}] {get_time_offset(request_start_time)} API Key 未设置（模型: {model_for_user}）")
-                    error_msg = "当前模型所需 API Key 未设置。请检查 config.py（OpenRouter / MINIMAX_API_KEY / DASHSCOPE_API_KEY / DEEPSEEK_API_KEY / BOUNDLESSAI_API_KEY / AIPRIMETECH_API_KEY）并配置对应 Key。"
+                    error_msg = "当前模型所需 API Key 未配置。若是你自己的供应商，请到「设置 → 模型」填入该供应商的 API Key；若是股东订阅，请联系管理员。"
                     yield f"data: {json.dumps({'content': '', 'error': error_msg, 'done': True})}\n\n"
                     return
                 

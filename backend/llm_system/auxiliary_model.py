@@ -14,6 +14,9 @@ from __future__ import annotations
 import os
 from typing import Literal, NamedTuple
 
+from llm_system.model_identity import OFFICIAL_OWNER, market_id_of, split_owner, with_same_owner
+from llm_system import user_provider_keys
+
 try:
     import config as _config  # type: ignore
 
@@ -96,11 +99,17 @@ def _flops_resource_ollama_name(mid: str) -> str:
     return rest or "llama3.2"
 
 
-def get_litellm_api_key(model_id: str) -> str:
-    """按模型 ID 返回对应供应商 API Key；其余走 OpenRouter。"""
-    if not model_id or not str(model_id).strip():
-        return _LITELLM_OPENROUTER_API_KEY or ""
-    mid = str(model_id).strip()
+def _route_segment(market_id: str) -> str:
+    """market_id 的路由首段（``deepseek/x`` → ``deepseek``）；与 allowlist provider key 口径一致。"""
+    m = (market_id or "").strip()
+    if not m:
+        return ""
+    return m.split("/", 1)[0]
+
+
+def _server_config_key_for_market(market_id: str) -> str:
+    """后台服务器配置的供应商 key（官方套餐 / 旧 bare id / flops 资源节点走这里）。"""
+    mid = (market_id or "").strip()
     if _is_flops_resource_model(mid):
         return _flops_resource_llm_api_key()
     if mid.startswith("minimax/"):
@@ -118,11 +127,26 @@ def get_litellm_api_key(model_id: str) -> str:
     return _LITELLM_OPENROUTER_API_KEY or ""
 
 
+def get_litellm_api_key(model_id: str) -> str:
+    """按 owner 解析 API Key：``flops_official`` / 旧 bare id → 后台配置 key；``<user_id>`` → 该用户自配 BYOK key。"""
+    if not model_id or not str(model_id).strip():
+        return _LITELLM_OPENROUTER_API_KEY or ""
+    owner, market = split_owner(str(model_id).strip())
+    # flops 资源节点始终走服务器资源 key（不属于 BYOK 范畴）
+    if _is_flops_resource_model(market):
+        return _flops_resource_llm_api_key()
+    if owner and owner != OFFICIAL_OWNER:
+        # BYOK：用户自配 key（按路由首段取）
+        return user_provider_keys.get_user_provider_key(owner, _route_segment(market)) or ""
+    # flops_official 或旧 bare id → 后台配置 key
+    return _server_config_key_for_market(market)
+
+
 def get_provider_from_model(model_id: str) -> str:
-    """openrouter / minimax / qwen(dashscope) / boundlessai / flops / other。"""
+    """openrouter / minimax / qwen(dashscope) / boundlessai / flops / other（先剥 owner 再看 market）。"""
     if not model_id or not str(model_id).strip():
         return "openrouter"
-    mid = str(model_id).strip()
+    _, mid = split_owner(str(model_id).strip())
     if mid.startswith("openrouter/"):
         return "openrouter"
     if mid.startswith("minimax/"):
@@ -143,35 +167,28 @@ def get_provider_from_model(model_id: str) -> str:
 
 
 def get_litellm_model_and_kwargs(model_id: str) -> tuple[str, dict]:
-    """(model_string, kwargs) 供 litellm.completion；BoundlessAI 需 api_base。"""
+    """(model_string, kwargs) 供 litellm.completion。先剥 owner 取 market 做 provider 改写，
+    api_key 由 owner 决定（官方/旧 → 后台 key；用户 → BYOK）。部分供应商需 api_base。"""
     if not model_id or not str(model_id).strip():
         return (model_id or "", {"api_key": _LITELLM_OPENROUTER_API_KEY or ""})
-    mid = str(model_id).strip()
+    owner, mid = split_owner(str(model_id).strip())
+    api_key = get_litellm_api_key(str(model_id).strip())
     if mid.startswith("boundlessai/"):
         litellm_model = "openai/" + mid[len("boundlessai/") :]
-        return (
-            litellm_model,
-            {"api_key": _BOUNDLESSAI_API_KEY or "", "api_base": BOUNDLESSAI_API_BASE},
-        )
+        return (litellm_model, {"api_key": api_key, "api_base": BOUNDLESSAI_API_BASE})
     if mid.startswith("aiprimetech/"):
         litellm_model = "anthropic/" + mid[len("aiprimetech/") :]
-        return (
-            litellm_model,
-            {"api_key": _AIPRIMETECH_API_KEY or "", "api_base": AIPRIMETECH_API_BASE},
-        )
+        return (litellm_model, {"api_key": api_key, "api_base": AIPRIMETECH_API_BASE})
     if mid.startswith("bailianplan/"):
         litellm_model = "openai/" + mid[len("bailianplan/") :]
-        return (
-            litellm_model,
-            {"api_key": _BAILIANPLAN_API_KEY or "", "api_base": BAILIANPLAN_API_BASE},
-        )
+        return (litellm_model, {"api_key": api_key, "api_base": BAILIANPLAN_API_BASE})
     if _is_flops_resource_model(mid):
         rest = _flops_resource_ollama_name(mid)
         return (
             f"openai/{rest}",
             {"api_key": _flops_resource_llm_api_key(), "api_base": _flops_resource_llm_api_base()},
         )
-    return (mid, {"api_key": get_litellm_api_key(mid)})
+    return (mid, {"api_key": api_key})
 
 
 def get_auxiliary_model_id(main_model_id: str, purpose: AuxiliaryPurpose) -> str:
@@ -228,8 +245,11 @@ def get_auxiliary_model_id(main_model_id: str, purpose: AuxiliaryPurpose) -> str
 def auxiliary_task_litellm_bundle(
     main_model_id: str, purpose: AuxiliaryPurpose
 ) -> AuxiliaryTaskLitellmBundle:
-    """读页 / 标题 / 安全审核等：一次拿到 litellm 参数 + 逻辑模型名。"""
-    logical = get_auxiliary_model_id(main_model_id or "", purpose)
+    """读页 / 标题 / 安全审核等：一次拿到 litellm 参数 + 逻辑模型名。
+    辅助模型继承主模型的 owner（用同一把 key：BYOK 用户用自己的、官方套餐用后台的）。"""
+    aux = get_auxiliary_model_id(main_model_id or "", purpose)
+    # 不论 get_auxiliary_model_id 返回 bare 还是带 owner，统一重挂主模型 owner，避免 BYOK 主模型却用了后台 key 跑辅助任务
+    logical = with_same_owner(main_model_id or "", market_id_of(aux))
     lm_model, lm_kw = get_litellm_model_and_kwargs(logical)
     key = (lm_kw.get("api_key") or "").strip()
     base = lm_kw.get("api_base")
@@ -240,6 +260,47 @@ def auxiliary_task_litellm_bundle(
         api_base=base_s,
         logical_model_id=logical,
     )
+
+
+# 各 BYOK 供应商的探活模型（便宜/小）：用用户提供的 key 跑一次最小 completion 验证连通性
+_PROVIDER_TEST_MODEL = {
+    "openrouter": "openrouter/qwen/qwen-plus",
+    "minimax": "minimax/MiniMax-M2.1-highspeed",
+    "dashscope": "dashscope/qwen-turbo",
+    "deepseek": "deepseek/deepseek-v4-flash",
+    "aiprimetech": "aiprimetech/claude-haiku-4-5-20251001",
+    "bailianplan": "bailianplan/qwen3.6-flash",
+}
+
+
+def test_provider_api_key(provider: str, api_key: str, timeout: int = 20) -> tuple[bool, str]:
+    """用「用户提供的 key」对该供应商做一次最小 completion 探活（不落库）。返回 (ok, message)。
+    同步阻塞——调用方须在线程池里跑（勿直接 await 进事件循环）。"""
+    p = (provider or "").strip()
+    key = (api_key or "").strip()
+    if p not in _PROVIDER_TEST_MODEL:
+        return (False, f"不支持的供应商: {p}")
+    if not key:
+        return (False, "API Key 为空")
+    market = _PROVIDER_TEST_MODEL[p]
+    litellm_model, kwargs = get_litellm_model_and_kwargs(market)  # bare → 含 api_base / 模型改写
+    kwargs = dict(kwargs)
+    kwargs["api_key"] = key  # 用用户提供的 key 覆盖后台 key
+    try:
+        import litellm  # 延迟导入，避免模块级依赖
+        from common.proxy_config import llm_proxy_env_for_model
+
+        with llm_proxy_env_for_model(market):
+            litellm.completion(
+                model=litellm_model,
+                messages=[{"role": "user", "content": "hi"}],
+                max_tokens=8,
+                timeout=timeout,
+                **kwargs,
+            )
+        return (True, "连接成功")
+    except Exception as e:
+        return (False, str(e)[:300])
 
 
 __all__ = [
@@ -257,4 +318,5 @@ __all__ = [
     "get_litellm_api_key",
     "get_litellm_model_and_kwargs",
     "get_provider_from_model",
+    "test_provider_api_key",
 ]

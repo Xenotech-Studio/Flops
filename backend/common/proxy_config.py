@@ -47,8 +47,10 @@ LLM_DIRECT_PREFIXES = (
 
 
 def llm_model_needs_proxy(model_id: str) -> bool:
-    """该 logical model_id 是否需要把 HTTP(S)_PROXY 注入进程环境。"""
-    mid = str(model_id or "").strip()
+    """该 logical model_id 是否需要把 HTTP(S)_PROXY 注入进程环境。先剥 owner 再看 market 前缀。"""
+    from llm_system.model_identity import market_id_of
+
+    mid = market_id_of(str(model_id or "").strip())
     if not mid:
         return False
     return not any(mid.startswith(p) for p in LLM_DIRECT_PREFIXES)
