@@ -1695,6 +1695,271 @@ body:has(.settings-page) {
   opacity: 0.48;
 }
 
+.allowlist-provider-keyrow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px 10px;
+}
+
+.allowlist-provider-key-input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.allowlist-provider-byok-note {
+  padding: 8px 10px 4px;
+  margin: 0;
+}
+
+.allowlist-provider-help {
+  margin-left: 5px;
+  color: var(--color-text-muted, #9ca3af);
+  cursor: help;
+  flex-shrink: 0;
+}
+
+.allowlist-add-provider {
+  margin-top: 12px;
+}
+
+/* 供应商标题栏右侧「配置」按钮 */
+.allowlist-provider-config-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+  margin-right: 4px;
+  padding: 4px 10px;
+  border: 1px solid var(--color-border, #d1d5db);
+  border-radius: 7px;
+  background: var(--color-bg, #fff);
+  color: var(--color-text-body, #374151);
+  font-size: 12px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.allowlist-provider-config-btn:hover {
+  background: var(--color-bg-muted, #f3f4f6);
+}
+
+/* 弹窗内：已配置状态条 + 危险（删除）按钮 */
+.allowlist-modal-configured code {
+  font-family: ui-monospace, Menlo, Consolas, monospace;
+  font-size: 12px;
+}
+
+.allowlist-modal-danger {
+  color: #b91c1c;
+  border-color: transparent;
+  background: transparent;
+}
+
+.allowlist-modal-danger:hover {
+  background: #fef2f2;
+}
+
+.allowlist-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  background: rgba(0, 0, 0, 0.4);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+
+.allowlist-modal {
+  width: 100%;
+  max-width: 420px;
+  background: var(--color-bg, #fff);
+  border-radius: 12px;
+  padding: 20px;
+  box-shadow: 0 16px 48px rgba(0, 0, 0, 0.24);
+}
+
+.allowlist-modal-title {
+  margin: 0 0 14px;
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.allowlist-modal-label {
+  display: block;
+  margin: 12px 0 5px;
+  font-size: 12px;
+  color: var(--color-text-muted, #6b7280);
+}
+
+.allowlist-modal-input {
+  width: 100%;
+  padding: 9px 11px;
+  border: 1px solid var(--color-border, #d1d5db);
+  border-radius: 8px;
+  background: var(--color-bg-muted, #f9fafb);
+  font-size: 13px;
+  box-sizing: border-box;
+}
+
+/* API Key 输入：用 text + text-security 打码，避免被浏览器/密码管理器当成密码弹"保存密码" */
+.allowlist-key-mask {
+  -webkit-text-security: disc;
+  text-security: disc;
+}
+
+.allowlist-modal-picker {
+  margin-top: 10px;
+  max-height: 320px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.allowlist-modal-picker-item {
+  text-align: left;
+  padding: 10px 12px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--color-text-body, #374151);
+  font-size: 14px;
+  cursor: pointer;
+}
+
+.allowlist-modal-picker-item:hover {
+  background: var(--color-bg-muted, #f3f4f6);
+}
+
+.allowlist-modal-status {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  margin-top: 12px;
+  padding: 11px 13px;
+  border-radius: 9px;
+  font-size: 13px;
+  line-height: 1.45;
+  word-break: break-all;
+}
+
+.allowlist-modal-status.is-testing {
+  background: #eff6ff;
+  color: #1d4ed8;
+}
+
+.allowlist-modal-status.is-ok {
+  background: #f0fdf4;
+  color: #15803d;
+}
+
+.allowlist-modal-status.is-err {
+  background: #fef2f2;
+  color: #b91c1c;
+}
+
+.allowlist-modal-status-icon {
+  flex-shrink: 0;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+  font-weight: 700;
+  color: #fff;
+}
+
+.allowlist-modal-status.is-ok .allowlist-modal-status-icon {
+  background: #16a34a;
+}
+
+.allowlist-modal-status.is-err .allowlist-modal-status-icon {
+  background: #dc2626;
+}
+
+.allowlist-spinner {
+  flex-shrink: 0;
+  width: 16px;
+  height: 16px;
+  border: 2px solid rgba(29, 78, 216, 0.25);
+  border-top-color: #1d4ed8;
+  border-radius: 50%;
+  animation: allowlist-spin 0.7s linear infinite;
+}
+
+@keyframes allowlist-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.allowlist-modal-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 18px;
+}
+
+.allowlist-modal-actions-spacer {
+  flex: 1 1 auto;
+}
+
+.allowlist-add-provider-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 14px;
+  border: 1px dashed var(--color-border, #d1d5db);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--color-text-body, #374151);
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.allowlist-add-provider-btn:hover {
+  background: var(--color-bg-muted, #f9fafb);
+  border-color: var(--color-text-muted, #9ca3af);
+}
+
+.allowlist-add-provider-menu {
+  margin-top: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px;
+  border: 1px solid var(--color-border, #e5e7eb);
+  border-radius: 8px;
+  background: var(--color-bg, #fff);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.08);
+  max-width: 320px;
+}
+
+.allowlist-add-provider-item {
+  text-align: left;
+  padding: 8px 10px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--color-text-body, #374151);
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.allowlist-add-provider-item:hover {
+  background: var(--color-bg-muted, #f3f4f6);
+}
+
+.allowlist-add-provider-empty {
+  padding: 8px 10px;
+  font-size: 12px;
+  color: var(--color-text-muted, #9ca3af);
+}
+
 .allowlist-checkbox-list {
   display: flex;
   flex-direction: column;

@@ -22,6 +22,14 @@ try:
 except Exception:
     _get_provider_from_model = lambda m: "other"  # type: ignore
 
+from llm_system.model_identity import (
+    OFFICIAL_OWNER,
+    make_model_id,
+    market_id_of,
+    split_owner,
+)
+from llm_system import official_subscription, user_provider_keys
+
 try:
     from llm_system.thinking_config import (
         supported_strengths_for_model as _supported_thinking_strengths,
@@ -54,6 +62,7 @@ AVAILABLE_LITELLM_MODEL_MAP = {
     "Qwen3 Max": "openrouter/qwen/qwen3-max",
     "Qwen Max Thinking": "openrouter/qwen/qwen3-max-thinking",
     "Qwen3 Coder Flash": "openrouter/qwen/qwen3-coder-flash",
+    "Claude Opus 4.8": "openrouter/anthropic/claude-opus-4.8",
     "Claude Opus 4.7": "openrouter/anthropic/claude-opus-4.7",
     "Claude Opus 4.6": "openrouter/anthropic/claude-opus-4.6",
     "Claude Opus 4.6 Fast": "openrouter/anthropic/claude-opus-4.6-fast",
@@ -419,6 +428,64 @@ def build_all_models_catalog_map() -> dict:
     return out
 
 
+def _official_package_label(market_id: str) -> str:
+    # 模型名统一前缀「订阅」，不分档位（档位区分留给组标题 / admin）
+    base = MODEL_ID_TO_LABEL.get(market_id, market_id)
+    return f"订阅 · {base}"
+
+
+def build_user_catalog_map(user_id: str) -> dict:
+    """该用户视角的全量可配置 catalog（label -> owner 限定 id）。
+
+    三部分并集：
+    1. BYOK：所有市面静态模型，owner = user_id（需该用户自配对应供应商 key 才可用）；
+    2. 官方精选套餐：owner = flops_official，仅订阅组成员可见；
+    3. Flops 资源节点：在线 flops/<ollama>，owner = flops_official（走服务器资源 key，不按订阅门控）。
+    """
+    out: dict = {}
+    # 1) BYOK 市面模型
+    for label, market in AVAILABLE_LITELLM_MODEL_MAP.items():
+        out[label] = make_model_id(user_id, market)
+    # 2) 官方精选套餐（订阅可见）：模型名统一「订阅 · xxx」
+    for market in official_subscription.get_user_package_market_ids(user_id):
+        out[_official_package_label(market)] = make_model_id(OFFICIAL_OWNER, market)
+    # 3) 在线资源节点（服务器 key）
+    for mid in get_flops_online_model_ids():
+        short = mid[len("flops/") :] if mid.startswith("flops/") else mid
+        label = f"Flops · {short}"
+        base_label = label
+        n = 2
+        while label in out:
+            label = f"{base_label} ({n})"
+            n += 1
+        out[label] = make_model_id(OFFICIAL_OWNER, mid)
+    return out
+
+
+def _is_model_usable_for_user(
+    full_id: str,
+    *,
+    online_flops: set,
+    subscribed: bool,
+    configured_providers: set,
+    package_markets: set,
+) -> bool:
+    """owner 限定 id 对该用户是否「真的能用」（持有 key / 订阅 / 资源在线）。"""
+    owner, market = split_owner(full_id)
+    # 资源节点：在线即可用（不按订阅门控）
+    if market.startswith("flops/"):
+        return market in online_flops
+    if owner == OFFICIAL_OWNER:
+        # 官方套餐：须订阅且在套餐清单内
+        return subscribed and market in package_markets
+    if owner:
+        # BYOK：须该用户为对应供应商配过 key
+        seg = market.split("/", 1)[0] if market else ""
+        return seg in configured_providers
+    # bare/legacy / 他人 owner：不可用
+    return False
+
+
 # UI 上隐藏的供应商前缀（不在用户 allowlist 页 / 能力测试页等列表中显示）；
 # 后端仍能路由——已经被存在 Redis 里 / API 直传的 model_id 不会被砍掉，
 # 只是「列表不再列出，新选择不了」。
@@ -426,18 +493,15 @@ _UI_HIDDEN_MODEL_PREFIXES: tuple[str, ...] = ("boundlessai/",)
 
 
 def filter_ui_hidden_models(catalog: dict) -> dict:
-    """从 label→id 映射中剔除属于 UI 隐藏供应商的条目。"""
+    """从 label→id 映射中剔除属于 UI 隐藏供应商的条目（按 market 判断，剥 owner）。"""
     if not _UI_HIDDEN_MODEL_PREFIXES:
         return dict(catalog)
-    return {
-        lab: mid
-        for lab, mid in catalog.items()
-        if not any(str(mid).startswith(p) for p in _UI_HIDDEN_MODEL_PREFIXES)
-    }
+    return {lab: mid for lab, mid in catalog.items() if not is_ui_hidden_model_id(mid)}
 
 
 def is_ui_hidden_model_id(model_id: str) -> bool:
-    return any(str(model_id or "").startswith(p) for p in _UI_HIDDEN_MODEL_PREFIXES)
+    market = market_id_of(str(model_id or "").strip())
+    return any(market.startswith(p) for p in _UI_HIDDEN_MODEL_PREFIXES)
 
 
 def _label_for_model_id_in_catalog(model_id: str, catalog: dict) -> str:
@@ -466,6 +530,7 @@ def _get_user_allowlist_key(user_id: str) -> str:
 
 # 供应商 allowlist 单一配置：key 与 model_id 前缀（LiteLLM 路由首段）一致；label 供客户端展示（GET /api/models/config）
 _ALLOWLIST_PROVIDER_CATALOG_RAW = (
+    ("official", "订阅"),
     ("openrouter", "OpenRouter"),
     ("minimax", "MiniMax"),
     ("dashscope", "DashScope（Qwen 直连）"),
@@ -499,14 +564,17 @@ def _normalize_provider_allowlist_token(raw: object) -> str | None:
 
 
 def _get_allowlist_provider_key(model_id: str) -> str:
-    """从 model_id 推断供应商 key（与路由前缀一致），用于与用户 allowlist 求交。"""
+    """从 owner 限定 id 推断供应商 allowlist key（与路由前缀一致），用于与用户 allowlist 求交。
+    资源节点 flops/ 归 "flops"；官方套餐（flops_official owner）归 "official"；其余按 market 路由段。"""
     if not model_id or not isinstance(model_id, str):
         return "other"
-    mid = str(model_id).strip()
-    if mid.startswith("openrouter/"):
-        return "openrouter"
+    owner, mid = split_owner(str(model_id).strip())
     if mid.startswith("flops/"):
         return "flops"
+    if owner == OFFICIAL_OWNER:
+        return "official"
+    if mid.startswith("openrouter/"):
+        return "openrouter"
     if mid.startswith("minimax/"):
         return "minimax"
     if mid.startswith("dashscope/"):
@@ -580,42 +648,49 @@ def set_user_provider_allowlist(user_id: str, providers: list) -> list:
     return ordered
 
 
+def _allowlist_id_valid(full_id: str) -> bool:
+    """allowlist 内的 owner 限定 id 是否结构有效（market 在静态 catalog 或为 flops/<name>）。"""
+    m = market_id_of(str(full_id or "").strip())
+    if not m:
+        return False
+    return m in STATIC_CATALOG_MODEL_IDS or (m.startswith("flops/") and len(m) > len("flops/"))
+
+
 def get_user_allowlist(user_id: str) -> list:
-    """返回当前用户的 allowlist（模型 ID 列表）。未设置过则使用 DEFAULT_MODEL_ALLOWLIST_IDS。"""
-    default_ids = DEFAULT_MODEL_ALLOWLIST_IDS.copy()
+    """该用户的模型 allowlist（owner 限定 id 列表，勾选=想在切换器出现）。
+    未设置过则默认勾选其 catalog 全部（最终能否用仍由持有 key / 订阅 / 在线门控）。"""
+    catalog_ids = list(build_user_catalog_map(user_id).values())
     if not app_state.redis_client_user:
-        return default_ids
+        return catalog_ids
     key = _get_user_allowlist_key(user_id)
     if not app_state.redis_client_user.exists(key):
-        return default_ids
+        return catalog_ids
     raw = app_state.redis_client_user.get(key)
     if not raw:
-        return default_ids
+        return catalog_ids
     try:
         ids = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
     except Exception:
-        return default_ids
+        return catalog_ids
     if not isinstance(ids, list) or len(ids) == 0:
-        return default_ids
-    # 静态云端 id 或已保存的 flops/*（勾选可保留，下线后不丢）
-    valid: list = []
-    for x in ids:
-        s = str(x).strip()
-        if not s:
-            continue
-        if s in STATIC_CATALOG_MODEL_IDS:
-            valid.append(s)
-        elif s.startswith("flops/") and len(s) > len("flops/"):
-            valid.append(s)
-    return valid if valid else default_ids
+        return catalog_ids
+    valid = [str(x).strip() for x in ids if str(x).strip() and _allowlist_id_valid(str(x).strip())]
+    if not valid:
+        return catalog_ids
+    # 官方套餐模型由订阅授予，始终视为已勾选——升级档位 / 套餐新增模型时自动纳入，
+    # 不受用户历史保存的 allowlist 影响（否则新模型默认没勾、进不了切换器）。
+    for m in official_subscription.get_user_package_market_ids(user_id):
+        pid = make_model_id(OFFICIAL_OWNER, m)
+        if pid not in valid:
+            valid.append(pid)
+    return valid
 
 
 def set_user_allowlist(user_id: str, model_ids: list) -> list:
-    """设置当前用户的 allowlist。model_ids 须为当前全量 catalog（含在线 flops 并集）中的 ID。返回保存后的列表。"""
+    """设置当前用户的 allowlist。model_ids 须为该用户 catalog（owner 限定）中的 ID。返回保存后的列表。"""
     if not app_state.redis_client_user:
         raise HTTPException(status_code=500, detail="Redis user client not ready")
-    catalog = build_all_models_catalog_map()
-    catalog_values = set(catalog.values())
+    catalog_values = set(build_user_catalog_map(user_id).values())
     ids = [str(x).strip() for x in (model_ids or []) if str(x).strip() in catalog_values]
     if not ids:
         raise HTTPException(status_code=400, detail="allowlist must contain at least one model id from the catalog")
@@ -626,29 +701,35 @@ def set_user_allowlist(user_id: str, model_ids: list) -> list:
 
 def _get_enabled_models_for_user(user_id: str) -> tuple:
     """
-    返回 (enabled_map, enabled_list)。enabled_map 为 label->id，enabled_list 为 id 列表。
-    可见条件（AND）：模型在用户 model allowlist 内；供应商在用户 provider allowlist 内；
-    flops/* 还须当前在线并集中存在。
-    若 strict 交集为空，则放宽「供应商 allowlist」再算一遍，最后仍为空则用原静态回退（避免无模型可选）。
+    返回 (enabled_map, enabled_list)。enabled_map 为 label->owner 限定 id，enabled_list 为 id 列表。
+    可切换条件（AND）：在用户 catalog 内；在用户 model allowlist（勾选）内；**真的能用**
+    （BYOK 已配对应供应商 key / 官方套餐且订阅 / flops 资源在线）；且供应商在 provider allowlist 内。
+    硬切换：不再回退到后台全局 key 模型——没配 key 且非订阅则 enabled 确实为空。
+    若 provider allowlist 把可用项过滤空，则放宽 provider 这一层再算一遍（持有/订阅门控不放宽）。
     """
-    catalog = build_all_models_catalog_map()
-    allowlist_ids = get_user_allowlist(user_id)
-    allowset = set(allowlist_ids)
+    catalog = build_user_catalog_map(user_id)
+    allowset = set(get_user_allowlist(user_id))
     online_flops = set(get_flops_online_model_ids())
     provider_allow = frozenset(get_user_provider_allowlist(user_id))
+    subscribed = official_subscription.is_subscribed(user_id)
+    configured = user_provider_keys.get_configured_providers(user_id)
+    package_markets = set(official_subscription.get_user_package_market_ids(user_id))
 
     def fill_enabled(require_provider_gate: bool) -> dict:
         em: dict = {}
         for label, mid in catalog.items():
             if mid not in allowset:
                 continue
-            if require_provider_gate:
-                pkey = _get_allowlist_provider_key(mid)
-                if pkey not in provider_allow:
-                    continue
-            if str(mid).startswith("flops/"):
-                if mid not in online_flops:
-                    continue
+            if not _is_model_usable_for_user(
+                mid,
+                online_flops=online_flops,
+                subscribed=subscribed,
+                configured_providers=configured,
+                package_markets=package_markets,
+            ):
+                continue
+            if require_provider_gate and _get_allowlist_provider_key(mid) not in provider_allow:
+                continue
             em[label] = mid
         return em
 
@@ -656,25 +737,26 @@ def _get_enabled_models_for_user(user_id: str) -> tuple:
     if not enabled_map:
         enabled_map = fill_enabled(False)
 
-    if not enabled_map:
-        # 交集为空：回退到允许列表中第一个非 flops，否则全局默认（避免前端无任何可选项）
-        fallback = next((x for x in allowlist_ids if not str(x).startswith("flops/")), None) or LITELLM_MODEL
-        if fallback in STATIC_CATALOG_MODEL_IDS:
-            lab = MODEL_ID_TO_LABEL.get(fallback, fallback)
-            enabled_map = {lab: fallback}
-        else:
-            enabled_map = {MODEL_ID_TO_LABEL.get(LITELLM_MODEL, LITELLM_MODEL): LITELLM_MODEL}
-
     vals = list(enabled_map.values())
-    fb = vals[0] if vals else LITELLM_MODEL
-    enabled_list = _normalize_available_models(vals, fb)
+    enabled_list = _normalize_available_models(vals, vals[0]) if vals else []
     return enabled_map, enabled_list
 
 
+def _preferred_default_model(enabled_list: list) -> str:
+    """未显式选过模型时的默认：优先官方套餐 DeepSeek V4 Pro（订阅用户），否则列表首项；空则空串。"""
+    if not enabled_list:
+        return ""
+    preferred = make_model_id(OFFICIAL_OWNER, official_subscription.PREFERRED_DEFAULT_MARKET_ID)
+    if preferred in enabled_list:
+        return preferred
+    return enabled_list[0]
+
+
 def get_user_selected_model(user_id: str) -> str:
-    """返回当前用户所选模型；须在「可切换列表」enabled_list 内，否则回退到默认。"""
+    """返回当前用户所选模型（owner 限定 id）；须在「可切换列表」enabled_list 内，
+    否则回退到默认（订阅用户优先 DeepSeek V4 Pro）；列表为空则返回空串。"""
     _, enabled_list = _get_enabled_models_for_user(user_id)
-    default_model = enabled_list[0] if enabled_list else LITELLM_MODEL
+    default_model = _preferred_default_model(enabled_list)
     if not app_state.redis_client_user:
         return default_model
 
@@ -695,12 +777,14 @@ def _get_article_gen_model_for_user(user_id: str) -> str:
     provider = _get_provider_from_model(selected)
     if provider == "flops":
         return selected
-    return ARTICLE_GEN_MINI_MODEL_BY_PROVIDER.get(provider) or ARTICLE_GEN_TEST_MODEL
+    market = ARTICLE_GEN_MINI_MODEL_BY_PROVIDER.get(provider) or ARTICLE_GEN_TEST_MODEL
+    owner, _ = split_owner(selected)
+    return make_model_id(owner, market) if owner else market
 
 
 def get_model_config_payload(user_id: str) -> dict:
-    """返回模型配置；available_models 为可切换模型（model allow ∩ provider allow ∩ flops 在线）。"""
-    catalog = build_all_models_catalog_map()
+    """返回模型配置；available_models 为可切换模型（catalog ∩ allowlist ∩ 持有key/订阅 ∩ provider allow）。"""
+    catalog = build_user_catalog_map(user_id)
     enabled_map, enabled_list = _get_enabled_models_for_user(user_id)
     allowlist_ids = get_user_allowlist(user_id)
     provider_allowlist = get_user_provider_allowlist(user_id)
@@ -710,16 +794,26 @@ def get_model_config_payload(user_id: str) -> dict:
     catalog = filter_ui_hidden_models(catalog)
     enabled_map = filter_ui_hidden_models(enabled_map)
     allowlist_ids = [mid for mid in allowlist_ids if not is_ui_hidden_model_id(mid)]
-    # 每个可见模型暴露 thinking 维度可下发的"强度档"集合，给前端搭建强度选择器。
-    # 同时映射全部 catalog 模型，方便切换历史选择时也能即时拿到强度档（无需再次请求）。
-    # catalog 形如 {display_label: model_id}；前端按 selected_model（model_id）查这张表，
-    # 所以本映射必须以 **model_id** 为键。
+    # BYOK / 官方套餐状态：前端据此渲染每供应商的 key 输入框 + 套餐区
+    provider_key_status = user_provider_keys.get_provider_key_status(user_id)
+    _tier = official_subscription.get_user_tier(user_id)
+    official_block = {
+        "subscribed": _tier != official_subscription.TIER_NONE,
+        "tier": _tier,
+        "tier_label": official_subscription.tier_label(_tier),
+        "package_market_ids": official_subscription.get_user_package_market_ids(user_id),
+        "owner": OFFICIAL_OWNER,
+    }
+    # thinking 强度 / 价格 / 能力均以 **market_id** 为键（剥 owner）；前端查表前先剥 owner。
     thinking_strengths_map: Dict[str, list] = {}
     for _mid in set(catalog.values()):
+        _m = market_id_of(_mid)
+        if _m in thinking_strengths_map:
+            continue
         try:
-            thinking_strengths_map[_mid] = _supported_thinking_strengths(_mid)
+            thinking_strengths_map[_m] = _supported_thinking_strengths(_m)
         except Exception:
-            thinking_strengths_map[_mid] = []
+            thinking_strengths_map[_m] = []
     # 模型能力画像：把 admin 能力测试持久化的 flops:model_image_understanding 整张 hash
     # 暴露给所有用户的 /models/config，前端 ModelPicker / Allowlist 行用同一套 icon 展示
     # "测出来的支持情况"。形态：{ <model_id>: { basic_text:{supports,...}, ... } }。
@@ -740,19 +834,29 @@ def get_model_config_payload(user_id: str) -> dict:
                     capabilities_map[mid] = parsed
     except Exception:
         capabilities_map = {}
+    # provider 目录：official 那条按用户档位显示档位名（创始人订阅 / 股东订阅），
+    # 这样组标题在任意前端 bundle 上都按档位显示（后端驱动，不依赖前端 tier 覆盖逻辑）；
+    # 模型名仍统一「订阅 · xxx」。未订阅回落「订阅」（其官方组本就为空、不渲染）。
+    _official_group_label = official_subscription.tier_label(_tier) or "订阅"
+    user_provider_catalog = [
+        {"key": e["key"], "label": (_official_group_label if e["key"] == "official" else e["label"])}
+        for e in PROVIDER_ALLOWLIST_CATALOG
+    ]
     return {
         "available_models": enabled_map,
         "all_models": catalog,
         "allowlist_ids": allowlist_ids,
         "allowlist_provider_keys": provider_allowlist,
-        "allowlist_provider_catalog": PROVIDER_ALLOWLIST_CATALOG,
+        "allowlist_provider_catalog": user_provider_catalog,
+        "provider_key_status": provider_key_status,
+        "official_subscription": official_block,
         "flops_online_model_ids": get_flops_online_model_ids(),
         "model_price_reference": MODEL_PRICE_REFERENCE,
         "model_thinking_strengths": thinking_strengths_map,
         "model_capabilities": capabilities_map,
         "selected_model": selected,
         "selected_model_label": selected_label,
-        "default_model": LITELLM_MODEL,
+        "default_model": _preferred_default_model(enabled_list),
     }
 
 

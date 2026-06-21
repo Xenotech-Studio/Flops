@@ -199,8 +199,13 @@ def estimate_reference_cost_usd(
     prompt_tokens: int,
     completion_tokens: int,
 ) -> float:
-    """按本地 MODEL_PRICE_REFERENCE 估算美元成本（input/output 为 $/百万 tokens）。"""
+    """按本地 MODEL_PRICE_REFERENCE 估算美元成本（input/output 为 $/百万 tokens）。
+    价表以 market_id 为键，先剥 owner（``<user>:`` / ``flops_official:``）再查。"""
+    from llm_system.model_identity import market_id_of
+
     ref = model_price_reference.get(logical_model_id)
+    if ref is None:
+        ref = model_price_reference.get(market_id_of(logical_model_id))
     if ref == 0:
         return 0.0
     if not isinstance(ref, dict):
@@ -257,7 +262,9 @@ def stream_extra_kwargs_for_usage(logical_model_id: str) -> dict:
     OpenAI 兼容栈（OpenRouter、Boundless 走 openai/ + 自定义 base）通常支持 stream_options。
     其它供应商若忽略未知字段，由 LiteLLM 处理；若报错可再收窄。
     """
-    mid = (logical_model_id or "").strip()
+    from llm_system.model_identity import market_id_of
+
+    mid = market_id_of((logical_model_id or "").strip())
     if (
         mid.startswith("openrouter/")
         or mid.startswith("boundlessai/")

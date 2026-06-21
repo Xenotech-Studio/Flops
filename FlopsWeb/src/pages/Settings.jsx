@@ -14,6 +14,7 @@ import {
   GripVertical,
   Info,
   Monitor,
+  Plus,
   SlidersHorizontal,
   X,
   Zap,
@@ -24,6 +25,7 @@ import {
   groupModelsByProvider,
   getAllowlistProviderKeyFromModelId,
   providerKeyLabel,
+  marketIdOf,
 } from '../utils/models.js';
 import { useAuthContext } from '../userSystem/app/index.js';
 import { useDisplaySettings } from '../context/DisplaySettingsContext.jsx';
@@ -110,6 +112,10 @@ const API_AGENT_PROFILE = '/api/agent/profile';
 const API_MODELS_CONFIG = '/api/models/config';
 const API_MODELS_ALLOWLIST = '/api/models/allowlist';
 const API_MODELS_PROVIDER_ALLOWLIST = '/api/models/provider_allowlist';
+const API_MODELS_PROVIDER_KEY = '/api/models/provider_key';
+const API_MODELS_PROVIDER_KEY_TEST = '/api/models/provider_key/test';
+// 可 BYOK 配置 key 的供应商（official=官方套餐 / flops=资源节点 / other 不在此列）
+const BYOK_PROVIDER_KEYS = ['openrouter', 'minimax', 'dashscope', 'deepseek', 'aiprimetech', 'bailianplan'];
 const API_PUSH_PREFS = '/api/push/apns/prefs';
 
 /** 与 backend/common/push_apns.py 的 _PREFS_DEFAULTS 同步；服务端默认全开。 */
@@ -400,6 +406,17 @@ export default function Settings({ onClose }) {
   const [allowlistSaveError, setAllowlistSaveError] = useState('');
   const [allowlistProvidersExpanded, setAllowlistProvidersExpanded] = useState(() => ({}));
   const [modelAllowlistLoading, setModelAllowlistLoading] = useState(false);
+  // BYOK：每供应商 API key 输入草稿 + 保存中状态
+  const [providerKeyDrafts, setProviderKeyDrafts] = useState(() => ({}));
+  const [providerKeySaving, setProviderKeySaving] = useState(() => ({}));
+  // BYOK「添加订阅」：两步弹窗。step='pick'(选供应商,带搜索) → 'config'(填 token+测试+创建)；''=关闭
+  const [addProviderStep, setAddProviderStep] = useState('');
+  const [addProviderSearch, setAddProviderSearch] = useState('');
+  const [addProviderType, setAddProviderType] = useState('');
+  const [addProviderToken, setAddProviderToken] = useState('');
+  const [addProviderTesting, setAddProviderTesting] = useState(false);
+  const [addProviderTestResult, setAddProviderTestResult] = useState(null); // {ok, message} | null
+  const [addProviderSaving, setAddProviderSaving] = useState(false);
 
   const selectedAgentIdRef = useRef(null);
   const profileBaselineRef = useRef({ agentId: null, displayName: '', callName: '' });
@@ -797,6 +814,15 @@ export default function Settings({ onClose }) {
             res?.model_thinking_strengths && typeof res.model_thinking_strengths === 'object'
               ? res.model_thinking_strengths
               : {},
+          // BYOK key 状态 + 订阅信息（缺了这俩，刷新后已配置的供应商就不显示了）
+          provider_key_status:
+            res?.provider_key_status && typeof res.provider_key_status === 'object'
+              ? res.provider_key_status
+              : {},
+          official_subscription:
+            res?.official_subscription && typeof res.official_subscription === 'object'
+              ? res.official_subscription
+              : {},
         });
         setAllowlistSelectedIds(ids);
       } catch (e) {
@@ -931,6 +957,111 @@ export default function Settings({ onClose }) {
     },
     [allowlistSelectedIds, getAuthHeaders],
   );
+
+  // BYOK：保存 / 清除某供应商的 API key。apiKey 为空串=清除。
+  const handleSaveProviderKey = useCallback(
+    async (providerKey, apiKey) => {
+      setProviderKeySaving((prev) => ({ ...prev, [providerKey]: true }));
+      setAllowlistSaveError('');
+      try {
+        const r = await fetch(API_MODELS_PROVIDER_KEY, {
+          method: 'POST',
+          headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+          body: JSON.stringify({ provider: providerKey, api_key: apiKey }),
+        });
+        if (!r.ok) {
+          const t = await r.text();
+          throw new Error(t || `HTTP ${r.status}`);
+        }
+        const res = await r.json();
+        // key 变化会影响整张可用性，整体刷新 config
+        setModelConfigForSettings(res);
+        if (Array.isArray(res?.allowlist_ids)) setAllowlistSelectedIds(res.allowlist_ids);
+        const prov = providerKeysFromConfigResponse(res);
+        if (prov) setAllowlistProviderKeys(prov);
+        setProviderKeyDrafts((prev) => ({ ...prev, [providerKey]: '' }));
+        notifyModelsConfigChanged();
+      } catch (e) {
+        const msg = e?.message || String(e);
+        setAllowlistSaveError(
+          msg.includes('Not found') || msg.includes('404')
+            ? '服务器未支持自配 API Key，请更新后再试。'
+            : msg,
+        );
+      } finally {
+        setProviderKeySaving((prev) => ({ ...prev, [providerKey]: false }));
+      }
+    },
+    [getAuthHeaders],
+  );
+
+  // 第一步：打开「选供应商」弹窗
+  const openAddProviderModal = useCallback(() => {
+    setAddProviderSearch('');
+    setAddProviderType('');
+    setAddProviderToken('');
+    setAddProviderTestResult(null);
+    setAddProviderTesting(false);
+    setAddProviderSaving(false);
+    setAddProviderStep('pick');
+  }, []);
+
+  // 选中某供应商 → 进第二步「填 token，新建」
+  const pickAddProvider = useCallback((pk) => {
+    setAddProviderType(pk);
+    setAddProviderToken('');
+    setAddProviderTestResult(null);
+    setAddProviderStep('new');
+  }, []);
+
+  // 点已配置卡片的「配置」→ 打开管理弹窗（更换 Key / 测试 / 删除）
+  const openManageProvider = useCallback((pk) => {
+    setAddProviderType(pk);
+    setAddProviderToken('');
+    setAddProviderTestResult(null);
+    setAddProviderTesting(false);
+    setAddProviderSaving(false);
+    setAddProviderStep('manage');
+  }, []);
+
+  const closeAddProviderModal = useCallback(() => setAddProviderStep(''), []);
+
+  // 测试 key 连通性（不落库）；token 为空时后端用已存的老 key 测
+  const handleTestProviderKey = useCallback(async () => {
+    const provider = addProviderType;
+    const token = addProviderToken.trim();
+    if (!provider) return;
+    setAddProviderTesting(true);
+    setAddProviderTestResult(null);
+    try {
+      const r = await fetch(API_MODELS_PROVIDER_KEY_TEST, {
+        method: 'POST',
+        headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ provider, api_key: token }),
+      });
+      const res = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(res?.detail || `HTTP ${r.status}`);
+      setAddProviderTestResult({ ok: !!res.ok, message: res.message || (res.ok ? '连接成功' : '连接失败') });
+    } catch (e) {
+      setAddProviderTestResult({ ok: false, message: e?.message || String(e) });
+    } finally {
+      setAddProviderTesting(false);
+    }
+  }, [addProviderType, addProviderToken, getAuthHeaders]);
+
+  // 创建：保存 key（即创建该订阅），成功后关闭弹窗
+  const handleCreateProvider = useCallback(async () => {
+    const provider = addProviderType;
+    const token = addProviderToken.trim();
+    if (!provider || !token) return;
+    setAddProviderSaving(true);
+    try {
+      await handleSaveProviderKey(provider, token);
+      setAddProviderStep('');
+    } finally {
+      setAddProviderSaving(false);
+    }
+  }, [addProviderType, addProviderToken, handleSaveProviderKey]);
 
   const loadSoul = useCallback(
     async (agentId) => {
@@ -1944,9 +2075,9 @@ export default function Settings({ onClose }) {
           {activeSection === 'models' ? (
             <div className="settings-sections">
               <section className="settings-card settings-models-allowlist">
-                <h2 className="settings-card-title">模型 allowlist</h2>
+                <h2 className="settings-card-title">模型与供应商</h2>
                 <p className="settings-card-desc">
-                  聊天页模型列表 = 已启用供应商 ∩ 下方勾选模型 ∩（Flops Resource Node 还须在线节点上报该模型）。与桌面端逻辑一致。
+                  订阅由平台后台提供（需管理员开通）。其余供应商点「添加订阅」选择类型后，填入你自己的 API Key 即可使用其全部模型。
                 </p>
                 <p className="settings-card-desc settings-models-allowlist-note">
                   模型下拉中的参考价是否与「偏好设置 → 在对话中显示 token 用量」一致，由该开关控制。
@@ -1975,12 +2106,15 @@ export default function Settings({ onClose }) {
                       const capsMap = modelConfigForSettings.model_capabilities || {};
                       const strengthsMap =
                         modelConfigForSettings.model_thinking_strengths || {};
+                      const providerKeyStatus = modelConfigForSettings.provider_key_status || {};
+                      const officialInfo = modelConfigForSettings.official_subscription || {};
                       const renderRow = (label, mid) => {
+                        const market = marketIdOf(mid);
                         const checked = allowlistSelectedIds.includes(mid);
                         const vendorAllowed = (allowlistProviderKeys || []).includes(
                           getAllowlistProviderKeyFromModelId(mid),
                         );
-                        const priceRef = priceRefMap[mid];
+                        const priceRef = priceRefMap[market];
                         const isFree = priceRef === 0;
                         const priceObj =
                           typeof priceRef === 'object' && priceRef != null ? priceRef : null;
@@ -2007,15 +2141,23 @@ export default function Settings({ onClose }) {
                               ) : null}
                             </span>
                             <ModelCapabilityIcons
-                              capabilities={capsMap[mid]}
-                              supportedThinkingStrengths={strengthsMap[mid]}
+                              capabilities={capsMap[market]}
+                              supportedThinkingStrengths={strengthsMap[market]}
                               size={13}
                               className="allowlist-row-caps"
                             />
                           </label>
                         );
                       };
-                      return orderKeys.map((providerKey) => {
+                      // 用户的 BYOK 列表：已配 key 的供应商（provider_key_status）
+                      const configuredProviders = Object.keys(providerKeyStatus);
+                      const shownByok = BYOK_PROVIDER_KEYS.filter((p) => configuredProviders.includes(p));
+                      // 默认只展示订阅 + 在线资源节点 + 用户已添加（已配 key）的 BYOK 供应商
+                      const visibleKeys = orderKeys.filter(
+                        (pk) => pk === 'official' || pk === 'flops' || shownByok.includes(pk),
+                      );
+                      const addableProviders = BYOK_PROVIDER_KEYS.filter((p) => !shownByok.includes(p));
+                      const renderProviderSection = (providerKey) => {
                         const entries = groups[providerKey];
                         if (!entries || entries.length === 0) return null;
                         const isExpanded = allowlistProvidersExpanded[providerKey] !== false;
@@ -2051,18 +2193,237 @@ export default function Settings({ onClose }) {
                                 onClick={() => handleAllowlistProviderToggle(providerKey)}
                               >
                                 <span className="allowlist-provider-name">{providerTitle}</span>
+                                {providerKey === 'official' ? (
+                                  <CircleHelp
+                                    size={14}
+                                    className="allowlist-provider-help"
+                                    aria-label="订阅说明"
+                                    title="早期用户的免费订阅"
+                                  />
+                                ) : null}
                                 <span className="allowlist-provider-count">{entries.length}</span>
                               </button>
+                              {BYOK_PROVIDER_KEYS.includes(providerKey) ? (
+                                <button
+                                  type="button"
+                                  className="allowlist-provider-config-btn"
+                                  onClick={() => openManageProvider(providerKey)}
+                                  title="配置该供应商的 API Key"
+                                >
+                                  <SlidersHorizontal size={13} /> 配置
+                                </button>
+                              ) : null}
                             </div>
                             {isExpanded ? (
                               <div className="allowlist-checkbox-list allowlist-provider-body">
+                                {providerKey === 'official' ? (
+                                  <p className="settings-card-desc allowlist-provider-byok-note">
+                                    {officialInfo.subscribed
+                                      ? '由平台后台订阅提供，无需自配 Key。'
+                                      : '联系管理员开通订阅后即可使用。'}
+                                  </p>
+                                ) : null}
                                 {entries.map(([lbl, mid]) => renderRow(lbl, mid))}
                               </div>
                             ) : null}
                           </div>
                         );
-                      });
+                      };
+                      return (
+                        <>
+                          {visibleKeys.map((pk) => renderProviderSection(pk))}
+                          <div className="allowlist-add-provider">
+                            <button
+                              type="button"
+                              className="allowlist-add-provider-btn"
+                              disabled={addableProviders.length === 0}
+                              onClick={() => openAddProviderModal()}
+                            >
+                              <Plus size={15} /> 添加订阅
+                            </button>
+                          </div>
+                        </>
+                      );
                     })()}
+                    {/* 第一步：选供应商弹窗（带搜索，为将来大列表准备） */}
+                    {addProviderStep === 'pick'
+                      ? (() => {
+                          const cat = modelConfigForSettings.allowlist_provider_catalog || [];
+                          const configured = Object.keys(
+                            modelConfigForSettings.provider_key_status || {},
+                          );
+                          const q = addProviderSearch.trim().toLowerCase();
+                          const addable = BYOK_PROVIDER_KEYS.filter(
+                            (p) =>
+                              !configured.includes(p) &&
+                              (!q ||
+                                p.toLowerCase().includes(q) ||
+                                providerKeyLabel(cat, p).toLowerCase().includes(q)),
+                          );
+                          return (
+                            <div className="allowlist-modal-backdrop" onClick={closeAddProviderModal}>
+                              <div className="allowlist-modal" onClick={(e) => e.stopPropagation()}>
+                                <h3 className="allowlist-modal-title">选择供应商</h3>
+                                <input
+                                  type="text"
+                                  className="allowlist-modal-input"
+                                  placeholder="搜索供应商…"
+                                  value={addProviderSearch}
+                                  autoFocus
+                                  onChange={(e) => setAddProviderSearch(e.target.value)}
+                                />
+                                <div className="allowlist-modal-picker">
+                                  {addable.length === 0 ? (
+                                    <span className="allowlist-add-provider-empty">
+                                      {addProviderSearch ? '无匹配供应商' : '已添加全部可配置供应商'}
+                                    </span>
+                                  ) : (
+                                    addable.map((pk) => (
+                                      <button
+                                        key={pk}
+                                        type="button"
+                                        className="allowlist-modal-picker-item"
+                                        onClick={() => pickAddProvider(pk)}
+                                      >
+                                        {providerKeyLabel(cat, pk)}
+                                      </button>
+                                    ))
+                                  )}
+                                </div>
+                                <div className="allowlist-modal-actions">
+                                  <span className="allowlist-modal-actions-spacer" />
+                                  <button
+                                    type="button"
+                                    className="settings-agent-editor-btn settings-agent-editor-btn-ghost"
+                                    onClick={closeAddProviderModal}
+                                  >
+                                    取消
+                                  </button>
+                                </div>
+                              </div>
+                            </div>
+                          );
+                        })()
+                      : null}
+                    {/* 第二步 / 管理：填 token + 测试 + 创建/保存（manage 额外有删除 + 已配置状态） */}
+                    {addProviderStep === 'new' || addProviderStep === 'manage'
+                      ? (() => {
+                          const cat = modelConfigForSettings.allowlist_provider_catalog || [];
+                          const isManage = addProviderStep === 'manage';
+                          const st = (modelConfigForSettings.provider_key_status || {})[addProviderType];
+                          const label = providerKeyLabel(cat, addProviderType);
+                          const tokenTrim = addProviderToken.trim();
+                          return (
+                            <div className="allowlist-modal-backdrop" onClick={closeAddProviderModal}>
+                              <div className="allowlist-modal" onClick={(e) => e.stopPropagation()}>
+                                <h3 className="allowlist-modal-title">
+                                  {isManage ? `配置 ${label} 订阅` : `添加 ${label} 订阅`}
+                                </h3>
+                                {isManage && st ? (
+                                  <div className="allowlist-modal-status is-ok allowlist-modal-configured">
+                                    <span className="allowlist-modal-status-icon">✓</span>
+                                    <span>
+                                      已配置 <code>{st.hint}</code>
+                                    </span>
+                                  </div>
+                                ) : null}
+                                <label className="allowlist-modal-label">
+                                  {isManage ? '更换 Key（留空则不修改）' : 'API Key'}
+                                </label>
+                                <input
+                                  type="text"
+                                  className="allowlist-modal-input allowlist-key-mask"
+                                  placeholder={
+                                    isManage ? '输入新的 API Key 以替换' : `填入你的 ${label} API Key`
+                                  }
+                                  value={addProviderToken}
+                                  autoFocus
+                                  autoComplete="off"
+                                  autoCorrect="off"
+                                  autoCapitalize="off"
+                                  spellCheck={false}
+                                  name="flops-provider-key"
+                                  data-lpignore="true"
+                                  data-1p-ignore=""
+                                  data-form-type="other"
+                                  onChange={(e) => {
+                                    setAddProviderToken(e.target.value);
+                                    setAddProviderTestResult(null);
+                                  }}
+                                />
+                                {addProviderTesting ? (
+                                  <div className="allowlist-modal-status is-testing">
+                                    <span className="allowlist-spinner" />
+                                    <span>正在测试连接，请稍候…</span>
+                                  </div>
+                                ) : addProviderTestResult ? (
+                                  <div
+                                    className={`allowlist-modal-status ${addProviderTestResult.ok ? 'is-ok' : 'is-err'}`}
+                                  >
+                                    <span className="allowlist-modal-status-icon">
+                                      {addProviderTestResult.ok ? '✓' : '✗'}
+                                    </span>
+                                    <span>
+                                      {addProviderTestResult.ok
+                                        ? '测试成功，可以使用'
+                                        : addProviderTestResult.message}
+                                    </span>
+                                  </div>
+                                ) : null}
+                                <div className="allowlist-modal-actions">
+                                  {isManage ? (
+                                    <button
+                                      type="button"
+                                      className="settings-agent-editor-btn allowlist-modal-danger"
+                                      disabled={addProviderSaving}
+                                      onClick={() => {
+                                        if (window.confirm(`删除 ${label} 订阅（清除已保存的 API Key）？`)) {
+                                          void handleSaveProviderKey(addProviderType, '');
+                                          setAddProviderStep('');
+                                        }
+                                      }}
+                                    >
+                                      删除订阅
+                                    </button>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      className="settings-agent-editor-btn settings-agent-editor-btn-ghost"
+                                      onClick={() => setAddProviderStep('pick')}
+                                    >
+                                      返回
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    className="settings-agent-editor-btn settings-agent-editor-btn-ghost"
+                                    disabled={addProviderTesting || (!isManage && !tokenTrim)}
+                                    onClick={() => void handleTestProviderKey()}
+                                  >
+                                    {addProviderTesting ? '测试中…' : tokenTrim ? '测试' : '测试当前 Key'}
+                                  </button>
+                                  <span className="allowlist-modal-actions-spacer" />
+                                  <button
+                                    type="button"
+                                    className="settings-agent-editor-btn settings-agent-editor-btn-ghost"
+                                    onClick={closeAddProviderModal}
+                                  >
+                                    {isManage ? '关闭' : '取消'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="settings-agent-editor-btn settings-agent-editor-btn-primary"
+                                    disabled={!tokenTrim || addProviderSaving || addProviderTesting}
+                                    onClick={() => void handleCreateProvider()}
+                                  >
+                                    {addProviderSaving ? '保存中…' : isManage ? '保存' : '创建'}
+                                  </button>
+                                </div>
+                              </div>
+                            </div>
+                          );
+                        })()
+                      : null}
                   </>
                 ) : null}
               </section>

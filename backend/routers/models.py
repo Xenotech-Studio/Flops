@@ -5,20 +5,31 @@ GET  /api/models/config
 POST /api/models/select
 POST /api/models/allowlist
 POST /api/models/provider_allowlist
+POST /api/models/provider_key      （配置/清除自己的某供应商 API key，BYOK）
 """
+import asyncio
+
 from fastapi import APIRouter, Depends, HTTPException
 
 import app_state
 from helpers.model_config import (
+    KNOWN_ALLOWLIST_PROVIDER_KEYS,
     get_model_config_payload,
     set_user_selected_model,
     set_conversation_model,
     set_user_allowlist,
     set_user_provider_allowlist,
 )
+from llm_system import user_provider_keys
+from llm_system.auxiliary_model import test_provider_api_key
 
 router = APIRouter()
 get_current_user_id = app_state.get_current_user_id
+
+# 可 BYOK 配置 key 的供应商（排除系统内部的 official / flops / other）
+_BYOK_PROVIDERS = frozenset(
+    k for k in KNOWN_ALLOWLIST_PROVIDER_KEYS if k not in ("official", "flops", "other")
+)
 
 
 @router.get("/api/models/config")
@@ -69,3 +80,43 @@ async def set_provider_allowlist(request: dict, user_id: str = Depends(get_curre
     payload = get_model_config_payload(user_id)
     payload["message"] = f"Provider allowlist updated ({len(saved)} providers)"
     return payload
+
+
+@router.post("/api/models/provider_key")
+async def set_provider_key(request: dict, user_id: str = Depends(get_current_user_id)):
+    """配置/清除当前用户某供应商的 API key（BYOK）。
+    body: {"provider": "openrouter", "api_key": "sk-..."}；api_key 为空串视为清除。
+    安全：明文 key 不回传，载荷里只给掩码状态（provider_key_status）。"""
+    provider = str(request.get("provider") or "").strip()
+    if provider not in _BYOK_PROVIDERS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"provider must be one of {sorted(_BYOK_PROVIDERS)}",
+        )
+    api_key = request.get("api_key")
+    if not isinstance(api_key, str):
+        raise HTTPException(status_code=400, detail="api_key must be a string")
+    user_provider_keys.set_user_provider_key(user_id, provider, api_key)
+    payload = get_model_config_payload(user_id)
+    payload["message"] = (
+        f"Cleared API key for {provider}" if not api_key.strip() else f"Saved API key for {provider}"
+    )
+    return payload
+
+
+@router.post("/api/models/provider_key/test")
+async def test_provider_key(request: dict, user_id: str = Depends(get_current_user_id)):
+    """测试某供应商的 API key 是否可用（用提供的 key 跑一次最小 completion，不落库）。
+    body: {"provider": "openrouter", "api_key": "sk-..."}。返回 {ok, message}。"""
+    provider = str(request.get("provider") or "").strip()
+    if provider not in _BYOK_PROVIDERS:
+        raise HTTPException(status_code=400, detail=f"provider must be one of {sorted(_BYOK_PROVIDERS)}")
+    raw = request.get("api_key")
+    key = (raw if isinstance(raw, str) else "").strip()
+    # 没填新 key → 用已存的老 key 测（重新配置弹窗里直接点测试）
+    if not key:
+        key = user_provider_keys.get_user_provider_key(user_id, provider) or ""
+    if not key:
+        raise HTTPException(status_code=400, detail="没有可测试的 API Key（请先填入）")
+    ok, message = await asyncio.to_thread(test_provider_api_key, provider, key)
+    return {"ok": ok, "message": message}
