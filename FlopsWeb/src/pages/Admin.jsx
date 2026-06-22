@@ -18,6 +18,9 @@ import './Admin.css';
 
 const API_BASE = '/api';
 const DEFAULT_COLUMN_WIDTH = 150;
+// 这几个 tab 走"骨架行 + 慢加载提示"路径，不再被全局 loading 整页替换成"加载中..."（白屏）
+const ADMIN_SKELETON_TABS = ['users', 'conversations', 'messages', 'contextCompress'];
+const ADMIN_SLOW_LOAD_HINT_MS = 3000;
 
 /** Linux/macOS 终端一行安装（tar.gz/tgz variant）：与 GET /api/cli/install?version=&variant= 配套。 */
 function buildCliBashPinnedInstallCommand(apiBase, version, variant) {
@@ -1238,6 +1241,44 @@ function Admin() {
   });
   const saveTimeoutRef = useRef(null);
 
+  // 各 admin tab 上次成功 fetch 的签名（过滤条件 + 翻页）。loadData 通过此签名做"切回已加载过
+  // 的 tab 不重发请求"的懒加载缓存。columnWidths 用 boolean，一旦加载就视为长期有效。
+  const loadedSignaturesRef = useRef({
+    users: null,
+    conversations: null,
+    messages: null,
+    columnWidths: false,
+  });
+
+  // 每个 admin tab 独立的 loading 状态（仅 ADMIN_SKELETON_TABS 用）；表头始终渲染、表体走骨架行，
+  // 不再让全局 loading 把整个 admin 内容区替换成"加载中..."白屏。
+  const [loadingByTab, setLoadingByTab] = useState({});
+  // 超过 ADMIN_SLOW_LOAD_HINT_MS 还没回来时显示"数据量较大请耐心等待…"提示
+  const [slowLoadByTab, setSlowLoadByTab] = useState({});
+  const slowLoadTimersRef = useRef({});
+
+  const startTabLoading = useCallback((tab) => {
+    if (!tab) return;
+    setLoadingByTab((prev) => ({ ...prev, [tab]: true }));
+    setSlowLoadByTab((prev) => (prev[tab] ? { ...prev, [tab]: false } : prev));
+    const existing = slowLoadTimersRef.current[tab];
+    if (existing) clearTimeout(existing);
+    slowLoadTimersRef.current[tab] = setTimeout(() => {
+      setSlowLoadByTab((prev) => ({ ...prev, [tab]: true }));
+    }, ADMIN_SLOW_LOAD_HINT_MS);
+  }, []);
+
+  const endTabLoading = useCallback((tab) => {
+    if (!tab) return;
+    const t = slowLoadTimersRef.current[tab];
+    if (t) {
+      clearTimeout(t);
+      delete slowLoadTimersRef.current[tab];
+    }
+    setLoadingByTab((prev) => ({ ...prev, [tab]: false }));
+    setSlowLoadByTab((prev) => (prev[tab] ? { ...prev, [tab]: false } : prev));
+  }, []);
+
   // 保存列宽到服务器
   const saveColumnWidths = useCallback(async (widths) => {
     try {
@@ -1781,6 +1822,7 @@ function Admin() {
     async (filterColumn, filterValue) => {
       try {
         setLoading(true);
+        startTabLoading('contextCompress');
         const requestedCcPage = parsePositiveInt(searchParams.get('cc_page'), 1);
         const requestedCcPageSize = parsePositiveInt(searchParams.get('cc_page_size'), 20);
         const p = new URLSearchParams();
@@ -1812,9 +1854,10 @@ function Admin() {
         console.error('加载上下文压缩列表失败:', error);
       } finally {
         setLoading(false);
+        endTabLoading('contextCompress');
       }
     },
-    [getAuthHeaders, searchParams, setSearchParams],
+    [getAuthHeaders, searchParams, setSearchParams, startTabLoading, endTabLoading],
   );
 
   const openContextCompressDetail = useCallback(
@@ -2270,110 +2313,159 @@ function Admin() {
     resourceNodeRouteIdFor12,
   ]);
 
-  // 加载数据的函数
+  // 加载数据的函数：按 tab 懒加载，命中签名缓存直接跳过；columnWidths 仅在首次需要时拉一次。
+  // 调用方需要强制刷新（如批量删除后）时传 { force: true }。
   const loadData = useCallback(
-    async (tab, filterColumn, filterValue) => {
+    async (tab, filterColumn, filterValue, { force = false } = {}) => {
       try {
-        setLoading(true);
         const filterParams = new URLSearchParams();
         if (filterColumn) filterParams.set('filter_column', filterColumn);
         if (filterValue) filterParams.set('filter_value', filterValue);
         const filterQs = filterParams.toString();
-        const usersSuffix = filterQs ? `?${filterQs}` : '';
 
+        // 计算本次目标 tab 的签名（过滤 + 当前 tab 自己的翻页参数）。
         const requestedConvPage = parsePositiveInt(searchParams.get('conv_page'), 1);
         const requestedConvPageSize = parsePositiveInt(searchParams.get('conv_page_size'), 20);
         const requestedMsgPage = parsePositiveInt(searchParams.get('msg_page'), 1);
         const requestedMsgPageSize = parsePositiveInt(searchParams.get('msg_page_size'), 50);
 
-        const convParams = new URLSearchParams(filterParams);
-        convParams.set('page', String(requestedConvPage));
-        convParams.set('page_size', String(requestedConvPageSize));
-        const msgParams = new URLSearchParams(filterParams);
-        msgParams.set('page', String(requestedMsgPage));
-        msgParams.set('page_size', String(requestedMsgPageSize));
-
-        const [usersResponse, conversationsResponse, messagesResponse, columnWidthsResponse] = await Promise.all([
-          fetch(`${API_BASE}/admin/users${usersSuffix}`, {
-            headers: getAuthHeaders(),
-          }),
-          fetch(`${API_BASE}/admin/conversations?${convParams.toString()}`, {
-            headers: getAuthHeaders(),
-          }),
-          fetch(`${API_BASE}/admin/messages?${msgParams.toString()}`, {
-            headers: getAuthHeaders(),
-          }),
-          fetch(`${API_BASE}/admin/column-widths`, {
-            headers: getAuthHeaders(),
-          }),
-        ]);
-
-        if (usersResponse.ok) {
-          const usersData = await usersResponse.json();
-          setUsers(usersData);
+        let signature = null;
+        if (tab === 'users') {
+          signature = `u:${filterColumn || ''}:${filterValue || ''}`;
+        } else if (tab === 'conversations') {
+          signature = `c:${filterColumn || ''}:${filterValue || ''}:${requestedConvPage}:${requestedConvPageSize}`;
+        } else if (tab === 'messages') {
+          signature = `m:${filterColumn || ''}:${filterValue || ''}:${requestedMsgPage}:${requestedMsgPageSize}`;
         }
 
-        if (conversationsResponse.ok) {
-          const conversationsData = await conversationsResponse.json();
-          if (Array.isArray(conversationsData)) {
-            setConversations([]);
-            setConversationsTotal(0);
-            setConversationsPageMeta({ page: 1, totalPages: 0 });
-          } else {
-            setConversations(conversationsData.items ?? []);
-            setConversationsTotal(conversationsData.total ?? 0);
-            setConversationsPageMeta({
-              page: conversationsData.page ?? 1,
-              totalPages: conversationsData.total_pages ?? 0,
-            });
-            const eff = conversationsData.page;
-            if (eff != null && eff !== requestedConvPage) {
-              setSearchParams((prev) => {
-                const params = new URLSearchParams(prev);
-                params.set('conv_page', String(eff));
-                return params;
+        const needsTabFetch =
+          !!signature && (force || loadedSignaturesRef.current[tab] !== signature);
+        const needsColumnWidthsFetch = !loadedSignaturesRef.current.columnWidths;
+
+        if (!needsTabFetch && !needsColumnWidthsFetch) {
+          // 全部命中缓存，直接返回（loading 不动）
+          return;
+        }
+
+        setLoading(true);
+        // 同步在当前 tab 上点起骨架行（如果是 ADMIN_SKELETON_TABS 之一），3s 后追加"耐心等待…"提示
+        if (needsTabFetch && ADMIN_SKELETON_TABS.includes(tab)) {
+          startTabLoading(tab);
+        }
+
+        const fetchPromises = [];
+        const tasks = [];
+
+        if (needsTabFetch && tab === 'users') {
+          const usersSuffix = filterQs ? `?${filterQs}` : '';
+          fetchPromises.push(
+            fetch(`${API_BASE}/admin/users${usersSuffix}`, { headers: getAuthHeaders() }),
+          );
+          tasks.push('users');
+        } else if (needsTabFetch && tab === 'conversations') {
+          const convParams = new URLSearchParams(filterParams);
+          convParams.set('page', String(requestedConvPage));
+          convParams.set('page_size', String(requestedConvPageSize));
+          fetchPromises.push(
+            fetch(`${API_BASE}/admin/conversations?${convParams.toString()}`, {
+              headers: getAuthHeaders(),
+            }),
+          );
+          tasks.push('conversations');
+        } else if (needsTabFetch && tab === 'messages') {
+          const msgParams = new URLSearchParams(filterParams);
+          msgParams.set('page', String(requestedMsgPage));
+          msgParams.set('page_size', String(requestedMsgPageSize));
+          fetchPromises.push(
+            fetch(`${API_BASE}/admin/messages?${msgParams.toString()}`, {
+              headers: getAuthHeaders(),
+            }),
+          );
+          tasks.push('messages');
+        }
+
+        if (needsColumnWidthsFetch) {
+          fetchPromises.push(
+            fetch(`${API_BASE}/admin/column-widths`, { headers: getAuthHeaders() }),
+          );
+          tasks.push('columnWidths');
+        }
+
+        const responses = await Promise.all(fetchPromises);
+
+        for (let i = 0; i < responses.length; i++) {
+          const resp = responses[i];
+          const task = tasks[i];
+          if (!resp.ok) continue;
+
+          if (task === 'users') {
+            const usersData = await resp.json();
+            setUsers(usersData);
+            loadedSignaturesRef.current.users = signature;
+          } else if (task === 'conversations') {
+            const conversationsData = await resp.json();
+            if (Array.isArray(conversationsData)) {
+              setConversations([]);
+              setConversationsTotal(0);
+              setConversationsPageMeta({ page: 1, totalPages: 0 });
+            } else {
+              setConversations(conversationsData.items ?? []);
+              setConversationsTotal(conversationsData.total ?? 0);
+              setConversationsPageMeta({
+                page: conversationsData.page ?? 1,
+                totalPages: conversationsData.total_pages ?? 0,
               });
+              const eff = conversationsData.page;
+              if (eff != null && eff !== requestedConvPage) {
+                setSearchParams((prev) => {
+                  const params = new URLSearchParams(prev);
+                  params.set('conv_page', String(eff));
+                  return params;
+                });
+              }
             }
-          }
-        }
-
-        if (messagesResponse.ok) {
-          const messagesData = await messagesResponse.json();
-          if (Array.isArray(messagesData)) {
-            setMessages([]);
-            setMessagesTotal(0);
-            setMessagesPageMeta({ page: 1, totalPages: 0 });
-          } else {
-            setMessages(messagesData.items ?? []);
-            setMessagesTotal(messagesData.total ?? 0);
-            setMessagesPageMeta({
-              page: messagesData.page ?? 1,
-              totalPages: messagesData.total_pages ?? 0,
-            });
-            const eff = messagesData.page;
-            if (eff != null && eff !== requestedMsgPage) {
-              setSearchParams((prev) => {
-                const params = new URLSearchParams(prev);
-                params.set('msg_page', String(eff));
-                return params;
+            loadedSignaturesRef.current.conversations = signature;
+          } else if (task === 'messages') {
+            const messagesData = await resp.json();
+            if (Array.isArray(messagesData)) {
+              setMessages([]);
+              setMessagesTotal(0);
+              setMessagesPageMeta({ page: 1, totalPages: 0 });
+            } else {
+              setMessages(messagesData.items ?? []);
+              setMessagesTotal(messagesData.total ?? 0);
+              setMessagesPageMeta({
+                page: messagesData.page ?? 1,
+                totalPages: messagesData.total_pages ?? 0,
               });
+              const eff = messagesData.page;
+              if (eff != null && eff !== requestedMsgPage) {
+                setSearchParams((prev) => {
+                  const params = new URLSearchParams(prev);
+                  params.set('msg_page', String(eff));
+                  return params;
+                });
+              }
             }
-          }
-        }
-
-        if (columnWidthsResponse.ok) {
-          const columnWidthsData = await columnWidthsResponse.json();
-          if (Object.keys(columnWidthsData).length > 0) {
-            setColumnWidths(columnWidthsData);
+            loadedSignaturesRef.current.messages = signature;
+          } else if (task === 'columnWidths') {
+            const columnWidthsData = await resp.json();
+            if (Object.keys(columnWidthsData).length > 0) {
+              setColumnWidths(columnWidthsData);
+            }
+            loadedSignaturesRef.current.columnWidths = true;
           }
         }
       } catch (error) {
         console.error('加载数据失败:', error);
       } finally {
         setLoading(false);
+        if (ADMIN_SKELETON_TABS.includes(tab)) {
+          endTabLoading(tab);
+        }
       }
     },
-    [getAuthHeaders, searchParams, setSearchParams],
+    [getAuthHeaders, searchParams, setSearchParams, startTabLoading, endTabLoading],
   );
 
   const loadVisionCatalog = useCallback(async () => {
@@ -2969,9 +3061,9 @@ function Admin() {
         });
       }
 
-      // 重新加载数据
+      // 重新加载数据（force 跳过 loadData 的签名缓存，确保删除后看到最新结果）
       const currentFilter = filters[activeTab];
-      await loadData(activeTab, currentFilter.column, currentFilter.value);
+      await loadData(activeTab, currentFilter.column, currentFilter.value, { force: true });
     } catch (error) {
       console.error('批量删除失败:', error);
       // 出错时也隐藏进度条
@@ -3126,6 +3218,33 @@ function Admin() {
     { key: 'updated_at', label: '更新时间' },
     { key: 'detail', label: '归档详情' },
   ];
+
+  // 表格骨架行：tab 处于加载态时铺到 flex-table-body 顶部；列名/列宽与真实表头一致，避免布局抖动。
+  // styleFn(index) 决定每个单元格的宽度，用对应 tab 现成的 getSelectionTableCellStyle / getContextCompressCellStyle。
+  const renderSkeletonRows = (columns, styleFn, tab, rowCount = 8) => (
+    <>
+      {slowLoadByTab[tab] && (
+        <div className="flex-table-row admin-skel-banner">
+          <div className="flex-table-cell" style={{ width: '100%' }}>
+            正在加载中，数据量较大请耐心等待…
+          </div>
+        </div>
+      )}
+      {Array.from({ length: rowCount }).map((_, ri) => (
+        <div key={`skel-${tab}-${ri}`} className="flex-table-row admin-skel-row">
+          {columns.map((col, ci) => (
+            <div
+              key={col.key}
+              className={`flex-table-cell${col.key === 'checkbox' ? ' flex-table-cell--checkbox' : ''}`}
+              style={styleFn(col, ci)}
+            >
+              <div className="admin-skel-bar" />
+            </div>
+          ))}
+        </div>
+      ))}
+    </>
+  );
 
   // 获取可筛选的列
   const getFilterableColumns = (tab) => {
@@ -3450,7 +3569,8 @@ function Admin() {
       )}
 
       <div className="admin-content">
-        {loading ? (
+        {/* users/conversations/messages/contextCompress 走骨架行路径，不被全局 loading 替换为整页"加载中..." */}
+        {loading && !ADMIN_SKELETON_TABS.includes(activeTab) ? (
           <div className="loading">加载中...</div>
         ) : (
           <div className="admin-content-body">
@@ -4281,7 +4401,13 @@ function Admin() {
                   </div>
                   {/* 表体 */}
                   <div className="flex-table-body">
-                    {users.length === 0 ? (
+                    {loadingByTab.users ? (
+                      renderSkeletonRows(
+                        userColumns,
+                        (col, index) => getSelectionTableCellStyle('users', col, index),
+                        'users',
+                      )
+                    ) : users.length === 0 ? (
                       <div className="flex-table-row empty-row">
                         <div className="flex-table-cell empty-cell" style={{ width: '100%' }}>
                           暂无用户
@@ -4386,7 +4512,13 @@ function Admin() {
                   </div>
                   {/* 表体 */}
                   <div className="flex-table-body">
-                    {conversations.length === 0 ? (
+                    {loadingByTab.conversations ? (
+                      renderSkeletonRows(
+                        conversationColumns,
+                        (col, index) => getSelectionTableCellStyle('conversations', col, index),
+                        'conversations',
+                      )
+                    ) : conversations.length === 0 ? (
                       <div className="flex-table-row empty-row">
                         <div className="flex-table-cell empty-cell" style={{ width: '100%' }}>
                           暂无对话
@@ -5100,7 +5232,13 @@ function Admin() {
                   </div>
                   {/* 表体 */}
                   <div className="flex-table-body">
-                    {messages.length === 0 ? (
+                    {loadingByTab.messages ? (
+                      renderSkeletonRows(
+                        messageColumns,
+                        (col, index) => getSelectionTableCellStyle('messages', col, index),
+                        'messages',
+                      )
+                    ) : messages.length === 0 ? (
                       <div className="flex-table-row empty-row">
                         <div className="flex-table-cell empty-cell" style={{ width: '100%' }}>
                           暂无消息
@@ -5208,7 +5346,13 @@ function Admin() {
                       ))}
                     </div>
                     <div className="flex-table-body">
-                      {contextCompressItems.length === 0 ? (
+                      {loadingByTab.contextCompress ? (
+                        renderSkeletonRows(
+                          contextCompressColumns,
+                          (col, index) => getContextCompressCellStyle(index),
+                          'contextCompress',
+                        )
+                      ) : contextCompressItems.length === 0 ? (
                         <div className="flex-table-row empty-row">
                           <div className="flex-table-cell empty-cell" style={{ width: '100%' }}>
                             暂无带压缩归档的对话（或当前页为空）
