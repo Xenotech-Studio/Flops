@@ -14528,7 +14528,9 @@ async def create_conversation(
 
     key = f"conversation:{user_id}:{conversation_id}"
     create_empty_conversation(redis_client_user, user_id, conversation_id, meta)
-    conversation = load_merged_conversation(redis_client_user, key) or {**meta, "messages": []}
+    conversation = hybrid_store.load_merged_conversation(
+        redis_client_user, user_id, conversation_id
+    ) or {**meta, "messages": []}
     
     # 添加到用户对话列表
     conversations_key = f"conversations:{user_id}"
@@ -14682,7 +14684,9 @@ async def continue_conversation(
     # 装配返回：跟 POST /api/conversations 的返回形态对齐
     new_cid = result["id"]
     new_key = f"conversation:{user_id}:{new_cid}"
-    conversation = load_merged_conversation(redis_client_user, new_key)
+    conversation = hybrid_store.load_merged_conversation(
+        redis_client_user, user_id, new_cid
+    )
     if conversation is None:
         # 理论不可能；fork_conversation 成功 = 刚写入
         raise HTTPException(status_code=500, detail="fork succeeded but conversation reload failed")
@@ -15396,7 +15400,7 @@ async def post_conversation_cowriter_layout(
     key = f"conversation:{user_id}:{conversation_id}"
     if not redis_client_user.exists(key):
         raise HTTPException(status_code=404, detail="Conversation not found")
-    conv = load_merged_conversation(redis_client_user, key)
+    conv = hybrid_store.load_merged_conversation(redis_client_user, user_id, conversation_id)
     if not conv:
         raise HTTPException(status_code=404, detail="Conversation not found")
     layout_mode = str(body.get("layout_mode") or body.get("layoutMode") or "default").strip().lower()
@@ -15459,7 +15463,7 @@ async def post_conversation_title(
     if len(new_title) > 200:
         new_title = new_title[:200]
 
-    conv = load_merged_conversation(redis_client_user, key)
+    conv = hybrid_store.load_merged_conversation(redis_client_user, user_id, conversation_id)
     if not conv:
         raise HTTPException(status_code=404, detail="Conversation not found")
 
@@ -15531,7 +15535,11 @@ async def cancel_conversation(
             detail="Interrupt timed out; the server could not stop the run in time. Try again in a few seconds.",
         )
 
-    conv_data = load_merged_conversation(redis_client_user, key)
+    # Step 13c contract: 走 hybrid_store load（SQLite 为源 + Redis cache）；
+    # save_merged_conversation 仍走 legacy（已有 dual-write 钩子）。
+    conv_data = hybrid_store.load_merged_conversation(
+        redis_client_user, user_id, conversation_id
+    )
     if not conv_data:
         raise HTTPException(status_code=404, detail="Conversation not found")
     conv_data["cancelled_at"] = datetime.now().isoformat()
@@ -15799,7 +15807,7 @@ async def inject_send_queue_item_endpoint(
         raise HTTPException(status_code=503, detail="storage unavailable")
     key = f"conversation:{user_id}:{conversation_id}"
     try:
-        conv = load_merged_conversation(redis_client_user, key) or {}
+        conv = hybrid_store.load_merged_conversation(redis_client_user, user_id, conversation_id) or {}
     except Exception:
         conv = {}
     if not str(conv.get("active_chat_v2_run_id") or "").strip():
