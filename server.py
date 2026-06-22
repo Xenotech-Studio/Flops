@@ -19535,6 +19535,103 @@ async def delete_conversation(
 
 
 
+# ── dad2026 父亲节网站：RSA 非对称加密密码验证 ──────────────────────────
+# 流程：前端 GET /api/dad2026/pubkey 获取公钥 → 用公钥加密生日 → POST 密文
+# → 后端私钥解密 → SHA256 比对。后端不存明文，传输不泄露明文。
+import hashlib as _hashlib
+from cryptography.hazmat.primitives import serialization as _serialization
+from cryptography.hazmat.primitives.asymmetric import padding as _padding
+from cryptography.hazmat.primitives import hashes as _hashes
+
+_DAD2026_PW_HASH = "d6f2c05aa03eff073a2d17604b23e0b1687a04a9c0dc66837d1a8142f72e56dd"
+
+_DAD2026_PRIV_KEY = _serialization.load_pem_private_key(
+    open("/home/ubuntu/dad2026/private/dad2026_priv.pem", "rb").read(),
+    password=None,
+)
+_DAD2026_PUB_KEY_PEM = open("/home/ubuntu/dad2026/private/dad2026_pub.pem", "rb").read()
+
+import time as _dad2026_time
+_DAD2026_RATE_LIMIT: dict[str, list[float]] = {}
+_DAD2026_RATE_WINDOW = 60.0
+_DAD2026_RATE_MAX = 5
+
+_DAD2026_PHOTOS = [
+    {
+        "filename": "IMG_7601.jpeg",
+        "url": "https://flowtask-1302933783.cos.ap-guangzhou.myqcloud.com/CHAT_FILES/steven/dad2026/0c84bda5_2606211553_IMG_7601.jpeg",
+        "aspect": "4/3",
+    },
+    {
+        "filename": "IMG_7617.jpeg",
+        "url": "https://flowtask-1302933783.cos.ap-guangzhou.myqcloud.com/CHAT_FILES/steven/dad2026/44f7dd42_2606211553_IMG_7617.jpeg",
+        "aspect": "4/3",
+    },
+    {
+        "filename": "IMG20190731105743.JPG",
+        "url": "https://flowtask-1302933783.cos.ap-guangzhou.myqcloud.com/CHAT_FILES/steven/dad2026/5ff1b1ab_2606211553_IMG20190731105743.JPG",
+        "aspect": "16/9",
+    },
+    {
+        "filename": "20190731_120539.JPG",
+        "url": "https://flowtask-1302933783.cos.ap-guangzhou.myqcloud.com/CHAT_FILES/steven/dad2026/82b2859f_2606211553_20190731_120539.JPG",
+        "aspect": "16/9",
+    },
+]
+
+
+@app.get("/api/dad2026/pubkey")
+async def dad2026_get_pubkey():
+    """返回 RSA 公钥（PEM），前端用 Web Crypto 加密密码。"""
+    return Response(content=_DAD2026_PUB_KEY_PEM, media_type="text/plain")
+
+
+@app.post("/api/dad2026/verify")
+async def dad2026_verify_password(request: Request):
+    """RSA 解密前端密文 → SHA256 → 与预计算哈希比对。"""
+    client_ip = request.client.host if request.client else "unknown"
+    now = _dad2026_time.time()
+    window = _DAD2026_RATE_LIMIT.setdefault(client_ip, [])
+    window[:] = [t for t in window if now - t < _DAD2026_RATE_WINDOW]
+    if len(window) >= _DAD2026_RATE_MAX:
+        return JSONResponse(
+            {"success": False, "error": "尝试次数过多，请稍后再试"},
+            status_code=429,
+        )
+    window.append(now)
+    try:
+        body = await request.json()
+        encrypted_b64 = str(body.get("encrypted") or "").strip()
+    except Exception:
+        return JSONResponse(
+            {"success": False, "error": "请提供加密后的密码"},
+            status_code=400,
+        )
+    try:
+        import base64 as _b64
+        ciphertext = _b64.b64decode(encrypted_b64)
+        plaintext = _DAD2026_PRIV_KEY.decrypt(
+            ciphertext,
+            _padding.OAEP(
+                mgf=_padding.MGF1(algorithm=_hashes.SHA256()),
+                algorithm=_hashes.SHA256(),
+                label=None,
+            ),
+        )
+        pw_hash = _hashlib.sha256(plaintext).hexdigest()
+    except Exception:
+        return JSONResponse(
+            {"success": False, "error": "解密失败"},
+            status_code=400,
+        )
+    if pw_hash == _DAD2026_PW_HASH:
+        return {"success": True, "photos": _DAD2026_PHOTOS}
+    return JSONResponse(
+        {"success": False, "error": "密码不正确"},
+        status_code=403,
+    )
+
+
 # 注册用户系统 API（Redis 初始化已由上文 init_user_redis 完成）。
 # 必须在本文件所有 @app 路由之后注册，否则 /api/user/{user_id} 会吞掉 /api/user/usage-summary 等路径。
 # 注入 file_to_url（来自 flow_upload）让头像上传不再走 user_system 内置 cos_upload 兼容回退。
