@@ -1,0 +1,73 @@
+"""SQLite foundation for Flops persistence.
+
+Single DB file at /home/ubuntu/database/flops.sqlite, source of truth for
+conversation / message / compaction entities. Redis (db=7) keeps hot reads
+and ZSET indexes; SQLite owns the full schema with foreign keys.
+
+Entity tables are added in follow-up modules under this package. This file
+only owns connection lifecycle, the schema bootstrap list, and the shared
+transaction context manager.
+"""
+from __future__ import annotations
+
+import sqlite3
+import threading
+from contextlib import contextmanager
+from datetime import datetime
+from pathlib import Path
+from typing import Iterator, Optional
+
+DB_PATH = Path("/home/ubuntu/database/flops.sqlite")
+DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+
+_local = threading.local()
+_schema_lock = threading.Lock()
+
+# All DDL applied on first connection (idempotent — CREATE IF NOT EXISTS).
+# Entity tables (conversations, messages, compactions, ...) are appended
+# in follow-up steps; kept empty here so this file ships isolated.
+_SCHEMA: list[str] = []
+
+
+def _ensure_columns(conn: sqlite3.Connection, table: str, columns: dict[str, str]) -> None:
+    existing = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    for col, decl in columns.items():
+        if col not in existing:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
+
+
+def _connect() -> sqlite3.Connection:
+    conn = sqlite3.connect(str(DB_PATH), check_same_thread=False, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA synchronous = NORMAL")
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA busy_timeout = 5000")
+    with _schema_lock:
+        for stmt in _SCHEMA:
+            conn.execute(stmt)
+    return conn
+
+
+def get_conn() -> sqlite3.Connection:
+    conn: Optional[sqlite3.Connection] = getattr(_local, "conn", None)
+    if conn is None:
+        conn = _connect()
+        _local.conn = conn
+    return conn
+
+
+@contextmanager
+def transaction() -> Iterator[sqlite3.Connection]:
+    conn = get_conn()
+    conn.execute("BEGIN")
+    try:
+        yield conn
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+
+def _now_ts() -> float:
+    return datetime.now().timestamp()

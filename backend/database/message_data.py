@@ -1,0 +1,408 @@
+"""Message DAO — SQLite-backed.
+
+Owns the ``messages`` table. Foreign key on ``conversation_id`` references
+``conversations(id)`` with ON DELETE CASCADE — deleting a conversation row
+removes all its messages atomically (PRAGMA foreign_keys=ON is set in
+``_sqlite._connect``).
+
+PK is composite (conversation_id, msg_id) because msg_id is only unique
+within its conversation. (conv_id, msg_id) lookups hit the PK index;
+``WHERE conversation_id = ? ORDER BY msg_index`` hits ``idx_msg_conv_idx``.
+
+Init-order dependency: ``conversations`` table must exist before any
+INSERT here, or the FK check fails at insert time. The migration script /
+app bootstrap is responsible for calling ``conversation_data.init_schema()``
+before this module's ``init_schema()``. CREATE TABLE itself does not
+require the parent table.
+
+In-memory dict shape preserves the Redis-era leading-underscore identifiers
+(``_msg_id``, ``_msg_index``, ``_parent_msg_id``) so callers don't have to
+rename keys when migrating reads off Redis.
+"""
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+from typing import Any
+
+from database._sqlite import _ensure_columns, _now_ts, get_conn, transaction
+
+TABLE_NAME = "messages"
+
+_SCHEMA: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS messages (
+        msg_id                          TEXT NOT NULL,
+        conversation_id                 TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        user_id                         TEXT NOT NULL,
+        role                            TEXT NOT NULL,
+        content                         TEXT,
+        content_ciphertext              TEXT,
+        tool_calls_json                 TEXT,
+        tool_calls_ciphertext           TEXT,
+        tool_call_id                    TEXT,
+        reasoning_content               TEXT,
+        reasoning_content_ciphertext    TEXT,
+        reasoning_seconds               REAL,
+        reasoning_seconds_ciphertext    TEXT,
+        run_id                          TEXT,
+        arrival                         TEXT,
+        metadata_json                   TEXT,
+        msg_index                       INTEGER NOT NULL,
+        parent_msg_id                   TEXT,
+        created_at                      REAL NOT NULL,
+        PRIMARY KEY (conversation_id, msg_id)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_msg_conv_idx ON messages(conversation_id, msg_index)",
+    "CREATE INDEX IF NOT EXISTS idx_msg_created  ON messages(created_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_msg_run      ON messages(run_id)",
+)
+
+# Higher ceiling than conversations — a single conv routinely holds hundreds
+# of messages, and admin tools may want longer pages.
+_LIST_MAX = 1000
+
+_schema_ready = False
+_schema_lock = threading.Lock()
+
+
+def init_schema() -> None:
+    """Idempotent table + index bootstrap; safe under concurrent callers."""
+    global _schema_ready
+    if _schema_ready:
+        return
+    with _schema_lock:
+        if _schema_ready:
+            return
+        conn = get_conn()
+        for stmt in _SCHEMA:
+            conn.execute(stmt)
+        # Forward-compat: encrypted-conv ciphertext columns added after v1.
+        # ALTER ADD COLUMN here so old DB files (post-migration before this
+        # release) pick them up without manual reset.
+        _ensure_columns(conn, TABLE_NAME, {
+            "tool_calls_ciphertext":        "TEXT",
+            "reasoning_content_ciphertext": "TEXT",
+            "reasoning_seconds_ciphertext": "TEXT",
+        })
+        _schema_ready = True
+
+
+# ---------------------------------------------------------------------------
+# Internal helpers
+# ---------------------------------------------------------------------------
+
+def _require_nonempty_str(value: Any, field: str) -> str:
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"{field} must be a non-empty string")
+    return value
+
+
+def _is_real_number(v: Any) -> bool:
+    """Numeric but not bool — bool is an int subclass in Python."""
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def _dumps_or_none(v: Any) -> str | None:
+    if v is None:
+        return None
+    return json.dumps(v, ensure_ascii=False)
+
+
+def _loads_or_none(raw: Any) -> Any:
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+
+
+def _row_get(row: sqlite3.Row, col: str) -> Any:
+    """SQLite Row 不支持 .get() — 缺列会 IndexError。封装一下让缺列返回 None
+    （兼容尚未跑过 ALTER ADD COLUMN 的旧 DB 文件）。"""
+    try:
+        return row[col]
+    except (IndexError, KeyError):
+        return None
+
+
+def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+    """sqlite3.Row → message dict matching the Redis-era in-memory shape.
+
+    - Leading-underscore keys (`_msg_id`, `_msg_index`, `_parent_msg_id`)
+      restored.
+    - `tool_calls`: list / None (preserves the "never set" vs "explicitly
+      empty" distinction).
+    - `metadata`: always a dict (`{}` when missing or unparseable), to
+      match the conversation `meta` convention.
+    - 加密字段 (content/tool_calls/reasoning_content/reasoning_seconds 的
+      `_ciphertext` 对应列) 原样透传给 API 出口，让客户端用 K_conv 解。
+      列缺失（旧 DB）时返回 None。
+    """
+    tool_calls = _loads_or_none(row["tool_calls_json"])
+    metadata = _loads_or_none(row["metadata_json"])
+    out: dict[str, Any] = {
+        "_msg_id": row["msg_id"],
+        "_msg_index": int(row["msg_index"]),
+        "_parent_msg_id": row["parent_msg_id"],
+        "conversation_id": row["conversation_id"],
+        "user_id": row["user_id"],
+        "role": row["role"],
+        "content": row["content"],
+        "content_ciphertext": row["content_ciphertext"],
+        "tool_calls": tool_calls if (tool_calls is None or isinstance(tool_calls, list)) else None,
+        "tool_call_id": row["tool_call_id"],
+        "reasoning_content": row["reasoning_content"],
+        "reasoning_seconds": row["reasoning_seconds"],
+        "run_id": row["run_id"],
+        "arrival": row["arrival"],
+        "metadata": metadata if isinstance(metadata, dict) else {},
+        "created_at": float(row["created_at"]),
+    }
+    # 加密字段：列缺失时跳过，存在时只在非空时出现在输出（跟 legacy Redis blob 一致）
+    for ct_col in ("tool_calls_ciphertext", "reasoning_content_ciphertext", "reasoning_seconds_ciphertext"):
+        val = _row_get(row, ct_col)
+        if val:
+            out[ct_col] = val
+    return out
+
+
+def _clamp_page(page: int, page_size: int) -> tuple[int, int]:
+    if not isinstance(page, int) or page < 1:
+        page = 1
+    if not isinstance(page_size, int) or page_size <= 0:
+        return 0, 0
+    limit = min(page_size, _LIST_MAX)
+    return limit, (page - 1) * limit
+
+
+# ---------------------------------------------------------------------------
+# Public API
+# ---------------------------------------------------------------------------
+
+def save_message(msg: dict[str, Any]) -> None:
+    """Full-row upsert. ``msg`` must include:
+
+      - ``_msg_id`` (non-empty str)
+      - ``conversation_id`` (non-empty str) — not present in the Redis blob;
+        caller injects from the parsed conversation key.
+      - ``user_id`` (non-empty str) — same.
+      - ``role`` (non-empty str) — NOT NULL column.
+      - ``_msg_index`` (int)
+
+    Optional:
+      - ``_parent_msg_id``, ``content``, ``content_ciphertext``,
+        ``tool_call_id``, ``reasoning_content``, ``run_id``, ``arrival``
+      - ``tool_calls`` (list or None) — serialized to ``tool_calls_json``
+      - ``metadata`` (dict or None) — serialized to ``metadata_json``
+      - ``reasoning_seconds`` (numeric or None)
+      - ``created_at`` (numeric) — defaults to now if absent/non-numeric
+
+    Raises TypeError / ValueError on bad input — never silently swallows.
+    """
+    if not isinstance(msg, dict):
+        raise TypeError(f"msg must be dict, got {type(msg).__name__}")
+    cid = _require_nonempty_str(msg.get("conversation_id"), "msg['conversation_id']")
+    uid = _require_nonempty_str(msg.get("user_id"), "msg['user_id']")
+    mid = _require_nonempty_str(msg.get("_msg_id"), "msg['_msg_id']")
+    role = _require_nonempty_str(msg.get("role"), "msg['role']")
+
+    msg_index_raw = msg.get("_msg_index")
+    if not isinstance(msg_index_raw, int) or isinstance(msg_index_raw, bool):
+        raise TypeError(
+            f"msg['_msg_index'] must be int, got {type(msg_index_raw).__name__}"
+        )
+
+    tool_calls = msg.get("tool_calls")
+    if tool_calls is not None and not isinstance(tool_calls, list):
+        raise TypeError(
+            f"msg['tool_calls'] must be list or None, got {type(tool_calls).__name__}"
+        )
+
+    metadata = msg.get("metadata")
+    if metadata is not None and not isinstance(metadata, dict):
+        raise TypeError(
+            f"msg['metadata'] must be dict or None, got {type(metadata).__name__}"
+        )
+
+    rs_raw = msg.get("reasoning_seconds")
+    if rs_raw is None:
+        reasoning_seconds: float | None = None
+    elif _is_real_number(rs_raw):
+        reasoning_seconds = float(rs_raw)
+    else:
+        raise TypeError(
+            f"msg['reasoning_seconds'] must be numeric or None, "
+            f"got {type(rs_raw).__name__}"
+        )
+
+    created_at_raw = msg.get("created_at")
+    created_at = float(created_at_raw) if _is_real_number(created_at_raw) else _now_ts()
+
+    parent_id = msg.get("_parent_msg_id")
+    if parent_id is not None and not isinstance(parent_id, str):
+        raise TypeError(
+            f"msg['_parent_msg_id'] must be str or None, "
+            f"got {type(parent_id).__name__}"
+        )
+
+    # Encrypted-conv ciphertext fields (None-safe; only assistant msgs of
+    # encrypted convs have these). Pass-through — no decode/validate, since
+    # the server may not have K_conv to verify.
+    def _coerce_ct(v: Any) -> Any:
+        if v is None:
+            return None
+        if isinstance(v, str):
+            return v if v else None
+        # 容错：偶尔 caller 可能把 bytes 传进来
+        if isinstance(v, (bytes, bytearray)):
+            return v.decode("utf-8", errors="replace")
+        return None
+
+    tool_calls_ct = _coerce_ct(msg.get("tool_calls_ciphertext"))
+    reasoning_content_ct = _coerce_ct(msg.get("reasoning_content_ciphertext"))
+    reasoning_seconds_ct = _coerce_ct(msg.get("reasoning_seconds_ciphertext"))
+
+    with transaction() as conn:
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO messages (
+                msg_id, conversation_id, user_id, role,
+                content, content_ciphertext,
+                tool_calls_json, tool_calls_ciphertext, tool_call_id,
+                reasoning_content, reasoning_content_ciphertext,
+                reasoning_seconds, reasoning_seconds_ciphertext,
+                run_id, arrival, metadata_json,
+                msg_index, parent_msg_id, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                mid,
+                cid,
+                uid,
+                role,
+                msg.get("content"),
+                msg.get("content_ciphertext"),
+                _dumps_or_none(tool_calls),
+                tool_calls_ct,
+                msg.get("tool_call_id"),
+                msg.get("reasoning_content"),
+                reasoning_content_ct,
+                reasoning_seconds,
+                reasoning_seconds_ct,
+                msg.get("run_id"),
+                msg.get("arrival"),
+                _dumps_or_none(metadata),
+                msg_index_raw,
+                parent_id,
+                created_at,
+            ),
+        )
+
+
+def get_message(conv_id: str, msg_id: str) -> dict[str, Any] | None:
+    _require_nonempty_str(conv_id, "conv_id")
+    _require_nonempty_str(msg_id, "msg_id")
+    row = get_conn().execute(
+        "SELECT * FROM messages WHERE conversation_id = ? AND msg_id = ?",
+        (conv_id, msg_id),
+    ).fetchone()
+    return _row_to_dict(row) if row is not None else None
+
+
+def get_messages_batch(conv_id: str, msg_ids: list[str]) -> list[dict[str, Any]]:
+    """Fetch many messages by id within one conversation.
+
+    Returns rows in natural ``msg_index ASC`` order (not caller-supplied
+    order — re-sort client-side if you need that). Empty / all-invalid
+    input → ``[]``.
+    """
+    _require_nonempty_str(conv_id, "conv_id")
+    if not isinstance(msg_ids, list):
+        raise TypeError(f"msg_ids must be list, got {type(msg_ids).__name__}")
+    ids = [m for m in msg_ids if isinstance(m, str) and m]
+    if not ids:
+        return []
+    placeholders = ",".join("?" * len(ids))
+    rows = get_conn().execute(
+        f"""
+        SELECT * FROM messages
+        WHERE conversation_id = ? AND msg_id IN ({placeholders})
+        ORDER BY msg_index ASC
+        """,
+        (conv_id, *ids),
+    ).fetchall()
+    return [_row_to_dict(r) for r in rows]
+
+
+def list_conv_messages(
+    conv_id: str, page: int = 1, page_size: int = 50
+) -> list[dict[str, Any]]:
+    """Oldest-first page within a conversation (``msg_index ASC``)."""
+    _require_nonempty_str(conv_id, "conv_id")
+    limit, offset = _clamp_page(page, page_size)
+    if limit == 0:
+        return []
+    rows = get_conn().execute(
+        """
+        SELECT * FROM messages
+        WHERE conversation_id = ?
+        ORDER BY msg_index ASC
+        LIMIT ? OFFSET ?
+        """,
+        (conv_id, limit, offset),
+    ).fetchall()
+    return [_row_to_dict(r) for r in rows]
+
+
+def list_all_messages(page: int = 1, page_size: int = 50) -> list[dict[str, Any]]:
+    """Newest-first page across all conversations — admin / debug surface."""
+    limit, offset = _clamp_page(page, page_size)
+    if limit == 0:
+        return []
+    rows = get_conn().execute(
+        """
+        SELECT * FROM messages
+        ORDER BY created_at DESC
+        LIMIT ? OFFSET ?
+        """,
+        (limit, offset),
+    ).fetchall()
+    return [_row_to_dict(r) for r in rows]
+
+
+def delete_conversation_messages(conv_id: str) -> int:
+    """Bulk-delete every message in a conversation. Returns row count.
+
+    Largely redundant with the FK CASCADE that fires when the parent
+    conversation row is deleted; useful when clearing messages while
+    keeping the conversation row.
+    """
+    _require_nonempty_str(conv_id, "conv_id")
+    with transaction() as conn:
+        cur = conn.execute(
+            "DELETE FROM messages WHERE conversation_id = ?", (conv_id,)
+        )
+        return cur.rowcount
+
+
+def count_conv_messages(conv_id: str) -> int:
+    _require_nonempty_str(conv_id, "conv_id")
+    row = get_conn().execute(
+        "SELECT COUNT(*) AS n FROM messages WHERE conversation_id = ?",
+        (conv_id,),
+    ).fetchone()
+    return int(row["n"]) if row is not None else 0
+
+
+def count_all_messages() -> int:
+    row = get_conn().execute(
+        "SELECT COUNT(*) AS n FROM messages"
+    ).fetchone()
+    return int(row["n"]) if row is not None else 0
+
+
+init_schema()
