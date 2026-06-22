@@ -539,6 +539,45 @@
   font-size: 1.1rem;
 }
 
+/* admin tab 表格懒加载骨架行：列宽来自真实表头同款 styleFn，避免布局抖动；脉动呼吸用 opacity 不用 background-position */
+.admin-skel-row {
+  pointer-events: none;
+}
+.admin-skel-bar {
+  height: 14px;
+  width: 70%;
+  border-radius: 3px;
+  background-color: rgba(0, 0, 0, 0.08);
+  animation: admin-skel-pulse 1.4s ease-in-out infinite;
+}
+.admin-skel-row:nth-child(odd) .admin-skel-bar {
+  width: 55%;
+}
+.admin-skel-row:nth-child(3n) .admin-skel-bar {
+  width: 80%;
+}
+@keyframes admin-skel-pulse {
+  0%, 100% { opacity: 0.45; }
+  50% { opacity: 0.95; }
+}
+/* 超过 3s 还在加载时铺一条横幅，告诉用户后端还在跑 */
+.flex-table-row.admin-skel-banner {
+  background-color: rgba(255, 193, 7, 0.08);
+  border-left: 3px solid #f0b400;
+  color: #7a5a00;
+  font-size: 0.9rem;
+  padding: 0.3rem 0.6rem;
+}
+@media (prefers-color-scheme: dark) {
+  .admin-skel-bar {
+    background-color: rgba(255, 255, 255, 0.12);
+  }
+  .flex-table-row.admin-skel-banner {
+    background-color: rgba(255, 193, 7, 0.16);
+    color: #ffd97a;
+  }
+}
+
 /* Flex 表格容器 */
 .flex-table-container {
   background-color: var(--color-bg);
