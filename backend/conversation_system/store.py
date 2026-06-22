@@ -18,11 +18,160 @@
 from __future__ import annotations
 
 import json
+import logging
 import secrets
+from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
 from .crypto_context import get_active_kconv
-from .message_crypto import decrypt_message_for_use, encrypt_message_for_storage
+from .message_crypto import (
+    decrypt_message_for_use,
+    encrypt_message_for_storage,
+    merge_preexisting_ciphertext,
+)
+
+# ── SQLite dual-write (Expand 阶段) ───────────────────────────────────────────
+# 所有 Redis 写完之后追加一次 SQLite 写。失败只打 warning，绝不抛——
+# Redis 路径是主，SQLite 落地是副。后续 contract 阶段才会反过来。
+from database import hybrid_store as _hs
+
+_hs_logger = logging.getLogger("flops.store.dualwrite")
+
+# 跟 hybrid_store / migration script 同口径的 conv promoted columns
+_CONV_PROMOTED = frozenset({
+    "id", "user_id", "title", "title_ciphertext", "encrypted", "k_conv_blob",
+    "model", "message_count", "active_context_summary_id",
+    "forked_from_conv_id", "forked_from_msg_id", "lineage_root_id",
+    "created_at", "updated_at",
+})
+_CONV_DROP = frozenset({"messages", "context_summaries", "storage_layout"})
+
+
+def _parse_iso_or_pass(v: Any) -> Optional[float]:
+    """ISO 8601 naive 字符串 → float epoch；数字 pass through；其他 None。"""
+    if v is None or isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float)):
+        return float(v)
+    if isinstance(v, str):
+        try:
+            s = v.replace("Z", "+00:00") if v.endswith("Z") else v
+            return datetime.fromisoformat(s).timestamp()
+        except (ValueError, TypeError):
+            return None
+    return None
+
+
+def _coerce_text_for_sqlite(v: Any) -> Any:
+    """复杂类型（list/dict，如多模态 content）→ JSON 字符串；str/None 透传。"""
+    if v is None or isinstance(v, str):
+        return v
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, (int, float)):
+        return str(v)
+    return json.dumps(v, ensure_ascii=False)
+
+
+def _hs_double_write_conv(user_id: str, conv_id: str, meta_flat: Dict[str, Any]) -> None:
+    """Redis r.set(conv_key, meta) 之后调用：把 flat meta 转 hybrid_store shape 写 SQLite。"""
+    try:
+        promoted: Dict[str, Any] = {}
+        extras: Dict[str, Any] = {}
+        for k, v in meta_flat.items():
+            if k in _CONV_DROP:
+                continue
+            if k in _CONV_PROMOTED:
+                promoted[k] = v
+            else:
+                extras[k] = v
+        promoted["id"] = conv_id
+        promoted["user_id"] = user_id
+        # 时间戳：legacy 存 ISO 字符串，SQLite 要 float epoch
+        for ts in ("created_at", "updated_at"):
+            v = promoted.get(ts)
+            if isinstance(v, str):
+                parsed = _parse_iso_or_pass(v)
+                if parsed is not None:
+                    promoted[ts] = parsed
+                else:
+                    promoted.pop(ts, None)  # DAO 会用 now() 兜底
+            elif isinstance(v, bool):
+                promoted.pop(ts, None)
+        if extras:
+            promoted["meta"] = extras
+        _hs.save_conversation(promoted)
+    except Exception as e:
+        _hs_logger.warning("dual-write conv failed uid=%s cid=%s: %s",
+                           user_id, conv_id, e)
+
+
+def _hs_double_write_msg(user_id: str, conv_id: str, stored: Dict[str, Any], msg_index: int) -> None:
+    """_write_messages 循环里每条 exe.set/rpush 之后调用。
+    传 `stored`（已加密形态，与 Redis SET 内容一致）而非原始 msg。"""
+    try:
+        m = dict(stored)
+        m["conversation_id"] = conv_id
+        m["user_id"] = user_id
+        if not isinstance(m.get("_msg_id"), str) or not m["_msg_id"]:
+            return  # 没 id 无法落 SQLite
+        if "_msg_index" not in m or not isinstance(m["_msg_index"], int):
+            m["_msg_index"] = msg_index
+        if not isinstance(m.get("role"), str) or not m["role"]:
+            return  # role NOT NULL
+        # content / reasoning_content 多模态扁平化
+        for fld in ("content", "reasoning_content"):
+            m[fld] = _coerce_text_for_sqlite(m.get(fld))
+        # created_at：legacy 通常没这字段；ISO 字符串解析；其他原样
+        ca = m.get("created_at")
+        if isinstance(ca, str):
+            parsed = _parse_iso_or_pass(ca)
+            if parsed is not None:
+                m["created_at"] = parsed
+            else:
+                m.pop("created_at", None)
+        elif isinstance(ca, bool):
+            m.pop("created_at", None)
+        _hs.save_message(m)
+    except Exception as e:
+        _hs_logger.warning("dual-write msg failed uid=%s cid=%s mid=%s: %s",
+                           user_id, conv_id, stored.get("_msg_id"), e)
+
+
+def _hs_double_write_comp(conv_id: str, summary: Dict[str, Any]) -> None:
+    """_write_compactions 循环里每条 exe.set/rpush 之后调用。"""
+    try:
+        c = dict(summary)
+        c["conversation_id"] = conv_id
+        if not isinstance(c.get("id"), str) or not c["id"]:
+            return
+        if not isinstance(c.get("summary_text"), str) or not c["summary_text"]:
+            return
+        cee = c.get("covers_exclusive_end")
+        if not isinstance(cee, int) or isinstance(cee, bool) or cee < 0:
+            return
+        ca = c.get("created_at")
+        if isinstance(ca, str):
+            parsed = _parse_iso_or_pass(ca)
+            if parsed is not None:
+                c["created_at"] = parsed
+            else:
+                c.pop("created_at", None)
+        elif isinstance(ca, bool):
+            c.pop("created_at", None)
+        _hs.save_compaction(c)
+    except Exception as e:
+        _hs_logger.warning("dual-write comp failed cid=%s comp_id=%s: %s",
+                           conv_id, summary.get("id"), e)
+
+
+def _hs_double_write_delete_conv(conv_id: str) -> None:
+    """delete_conversation_completely 全 Redis 清完后调用：SQLite FK CASCADE 自动清子表。"""
+    try:
+        _hs.delete_conversation(conv_id)
+    except Exception as e:
+        _hs_logger.warning("dual-write delete conv failed cid=%s: %s", conv_id, e)
+# ── end dual-write helpers ───────────────────────────────────────────────────
 
 # _msg_id：每条消息的唯一 redis key 标识，写一次定终生（一旦 _write_messages 给它分配，
 #   后续重写不再改；保证不同分支不会共享同一 redis key）。**不能在 load 出口剥掉**——
@@ -348,6 +497,25 @@ def _assemble_from_child_keys(r: Any, user_id: str, conversation_id: str, meta: 
                 one = {**one, "_msg_index": i}
             if encrypted_conv and kconv is not None:
                 one = decrypt_message_for_use(one, kconv)
+                # ── zombie assistant 修复 ─────────────────────────────────
+                # 解密后如果 assistant msg 既无 content 又无 tool_calls，给
+                # 它注入一段 sentinel content。这种 "两空 assistant" 是 2026-06-22
+                # 服务端 SQLite schema 缺失 ciphertext 列 bug 的产物（不可恢复），
+                # 直接喂给 LLM 会触发 "Invalid assistant message: content or
+                # tool_calls must be set" → 整 chat run 卡死。
+                # 注入 sentinel 后 LLM wire 合法（content 不为空）。
+                if isinstance(one, dict) and one.get("role") == "assistant":
+                    _c = one.get("content")
+                    _tc = one.get("tool_calls")
+                    _has_content = isinstance(_c, str) and _c.strip() != ""
+                    _has_tc = isinstance(_tc, list) and len(_tc) > 0
+                    if not _has_content and not _has_tc:
+                        one["content"] = (
+                            "[此条助手消息于 2026-06-22 服务端数据库迁移期间因 "
+                            "SQLite schema 缺失加密字段列 bug 损坏，原 content "
+                            "与 tool_calls 均不可恢复。请基于前后文继续，如果"
+                            "缺失上下文影响判断请向用户确认。]"
+                        )
             elif encrypted_conv:
                 # 没有 K_conv 但 conv 是加密的：
                 # - 保留 content_ciphertext / tool_calls_ciphertext 原文 → Phase 1+ 前端
@@ -357,6 +525,49 @@ def _assemble_from_child_keys(r: Any, user_id: str, conversation_id: str, meta: 
                     one = {**one}
                     one["content"] = "[encrypted content — needs decryption client-side]"
             messages.append(_strip_internal_msg_fields(one))
+
+    # ── orphan tool 修复 ─────────────────────────────────────────────────
+    # 上面给 zombie assistant 注入 sentinel content 后，tool_calls 仍是 None。
+    # 跟在它们后面的 role=tool 消息（with tool_call_id 指向已丢失的 call）
+    # 进 DeepSeek wire 时会被拒：
+    #   "Messages with role 'tool' must be a response to a preceding message
+    #    with 'tool_calls'"
+    # 扫所有 assistant 的 tool_calls 收集合法 call_id 集合；任何 tool 消息
+    # 的 tool_call_id 不在这个集合 → 改成 assistant role + sentinel content。
+    # 这样 wire 把它当 assistant 文本处理，不再触发 tool/call 配对校验。
+    if encrypted_conv and kconv is not None:
+        _valid_call_ids: set = set()
+        for _m in messages:
+            if _m.get("role") != "assistant":
+                continue
+            _calls = _m.get("tool_calls")
+            if not isinstance(_calls, list):
+                continue
+            for _c in _calls:
+                if isinstance(_c, dict):
+                    _id = _c.get("id")
+                    if isinstance(_id, str) and _id:
+                        _valid_call_ids.add(_id)
+        for _m in messages:
+            if _m.get("role") != "tool":
+                continue
+            _tcid = _m.get("tool_call_id")
+            if isinstance(_tcid, str) and _tcid and _tcid in _valid_call_ids:
+                continue  # 正常配对
+            # 孤儿：原 assistant 的 tool_calls 丢了。把它降级成 assistant 文本，
+            # 让前端/LLM 知道这里有过工具结果但工具调用的请求已经丢失。
+            _orig = _m.get("content")
+            _orig_preview = ""
+            if isinstance(_orig, str) and _orig.strip():
+                _orig_preview = _orig[:200] + ("..." if len(_orig) > 200 else "")
+            _m["role"] = "assistant"
+            _m["content"] = (
+                "[孤儿工具结果：原 assistant 的 tool_calls 在 2026-06-22 数据迁移"
+                f"中丢失，配对调用 id={_tcid!r} 已无 anchor。原 tool 结果片段: "
+                f"{_orig_preview!r}]" if _orig_preview else
+                "[孤儿工具结果：原 assistant 的 tool_calls 已丢失]"
+            )
+            _m["tool_call_id"] = None  # 防 wire builder 仍按 tool 角色处理
     out["messages"] = messages
 
     comp_k = compaction_order_key(user_id, conversation_id)
@@ -442,14 +653,67 @@ def _write_messages(
         msg["_msg_id"] = msg_id
         msg["_msg_index"] = idx
         msg["_parent_msg_id"] = parent_id  # 首条为 None
+        # ── Bug B 观察性 ───────────────────────────────────────────────
+        # 抓 "加密 conv 的 assistant msg 在 save 时既无 plain tool_calls 也无
+        # tool_calls_ciphertext" 的现场。这种 in-memory 状态会让 encrypt 走
+        # 错分支：plain_in=False, ct_in=False → 整字段消失（产生 absent 形态）；
+        # 或 plain=None+ K_conv → encrypt(null) 44 字符 ct（短 ct 形态）。
+        # ratchet 拦覆盖，但拦不住 "本来就该有 tool_calls 的内存 msg 莫名为空"
+        # 这个上游问题——只能靠 caller 栈定位。
+        if encrypted and msg.get("role") == "assistant":
+            _plain_tc = msg.get("tool_calls")
+            _has_real_plain = isinstance(_plain_tc, list) and len(_plain_tc) > 0
+            _has_ct = bool(msg.get("tool_calls_ciphertext"))
+            if not _has_real_plain and not _has_ct:
+                # 这条 msg 进 encrypt 后会丢/null-encrypt。打 stack 看是谁喂的。
+                import logging as _logging
+                import traceback as _tb
+                _log = _logging.getLogger("flops.store.bug_b_watch")
+                _log.warning(
+                    "Bug B candidate: assistant msg in encrypted conv with no "
+                    "real tool_calls and no ciphertext at save time. "
+                    "conv=%s msg_id=%s msg_index=%d run_id=%s arrival=%s "
+                    "kconv_present=%s msg_keys=%s\nCall stack:\n%s",
+                    conversation_id,
+                    msg_id,
+                    idx,
+                    msg.get("run_id"),
+                    msg.get("arrival"),
+                    kconv is not None,
+                    sorted(msg.keys()),
+                    "".join(_tb.format_stack(limit=12)),
+                )
+        # ── end Bug B watcher ─────────────────────────────────────────
         stored = dict(msg)
         if encrypted:
             # kconv 可能为 None：encrypt_message_for_storage 会智能跳过 "已加密 / 双在"
             # 的字段；仅当某字段是 "明文待加密" 才需要 kconv，否则才会抛 RuntimeError
             stored = encrypt_message_for_storage(stored, kconv)
         mk = message_data_key(user_id, conversation_id, msg_id)
+        if encrypted:
+            # Ratchet 防御：在覆盖写之前先看一眼 Redis 现有这条 msg 的状态。
+            # 如果 chat 路径 in-memory msg 里某个加密字段被清成了 None / [] 而
+            # Redis 已有 ciphertext，把 ciphertext 拷回 stored，防止覆盖丢失。
+            # 一次 GET 的同步往返不进 pipe，是为了在 exe.set 之前拿到旧值。
+            # 经济性：只在加密 conv 触发；明文 conv 完全 bypass。
+            try:
+                old_blob = r.get(mk)
+            except Exception:
+                old_blob = None
+            if old_blob:
+                try:
+                    old_existing = json.loads(
+                        old_blob.decode("utf-8") if isinstance(old_blob, bytes) else old_blob
+                    )
+                except json.JSONDecodeError:
+                    old_existing = None
+                if isinstance(old_existing, dict):
+                    stored = merge_preexisting_ciphertext(stored, old_existing)
         exe.set(mk, json.dumps(stored, ensure_ascii=False))
         exe.rpush(order_k, msg_id)
+        # SQLite dual-write per message (best-effort). 用 `stored` 是为了让
+        # SQLite 的 content/content_ciphertext 跟 Redis SET 的字节内容一致。
+        _hs_double_write_msg(user_id, conversation_id, stored, idx)
         prev_id = msg_id
 
 
@@ -489,6 +753,8 @@ def delete_conversation_completely(r: Any, conv_key: str) -> int:
                 deleted += 1
         except Exception:
             pass
+    # SQLite cascade-delete (best-effort). FK ON DELETE CASCADE removes msgs + comps.
+    _hs_double_write_delete_conv(conversation_id)
     return deleted
 
 
@@ -544,6 +810,8 @@ def _write_compactions(
             json.dumps(rec, ensure_ascii=False),
         )
         exe.rpush(order_k, cid)
+        # SQLite dual-write per compaction (best-effort).
+        _hs_double_write_comp(conversation_id, rec)
 
 
 def pending_task_events_key(user_id: str, conversation_id: str) -> str:
@@ -760,6 +1028,11 @@ def pop_root_meta_skill_user_injection(r: Any, conv_key: str) -> Optional[str]:
     inj = meta.pop("active_skill_user_injection", None)
     meta["active_skill_prompt"] = ""
     r.set(conv_key, json.dumps(meta, ensure_ascii=False))
+    # SQLite dual-write of updated meta (the popped field + cleared prompt
+    # both live in meta_json on the SQLite side).
+    parsed_uc = parse_conversation_key(conv_key)
+    if parsed_uc:
+        _hs_double_write_conv(parsed_uc[0], parsed_uc[1], meta)
     if inj is None:
         return None
     s = str(inj).strip()
@@ -791,6 +1064,9 @@ def save_merged_conversation(r: Any, conv_key: str, merged: dict) -> None:
     _write_compactions(r, user_id, conversation_id, summaries, pipe=pipe)
     pipe.set(conv_key, json.dumps(meta, ensure_ascii=False))
     pipe.execute()
+    # SQLite dual-write of conv meta. Messages/compactions were already
+    # SQLite-written inside _write_messages / _write_compactions per-iteration.
+    _hs_double_write_conv(user_id, conversation_id, meta)
 
 
 def _encrypt_conv_meta_string_field(meta: dict, field: str) -> None:
@@ -836,6 +1112,8 @@ def create_empty_conversation(
     pipe.delete(comp_k)
     pipe.set(conv_key, json.dumps(meta, ensure_ascii=False))
     pipe.execute()
+    # SQLite dual-write of the new conv meta.
+    _hs_double_write_conv(user_id, conversation_id, meta)
 
 
 def read_message_count_only(r: Any, conv_key: str) -> int:
@@ -902,6 +1180,8 @@ def update_root_meta_active_summary_id(
         return False
     meta["active_context_summary_id"] = new_active_id
     r.set(conv_key, json.dumps(meta, ensure_ascii=False))
+    # SQLite dual-write: active_context_summary_id is a promoted column.
+    _hs_double_write_conv(parsed[0], parsed[1], meta)
     return True
 
 
@@ -971,4 +1251,9 @@ def append_compaction_record_and_set_active(
     meta["active_context_summary_id"] = new_active_id
     pipe.set(conv_key, json.dumps(meta, ensure_ascii=False))
     pipe.execute()
+    # SQLite dual-write: new compaction + updated conv meta. Prunes are
+    # NOT mirrored to SQLite this round — old comps stay as harmless
+    # historical rows (covered by FK CASCADE when the conv is deleted).
+    _hs_double_write_comp(conversation_id, record)
+    _hs_double_write_conv(user_id, conversation_id, meta)
     return True
