@@ -52,6 +52,9 @@ _SCHEMA: tuple[str, ...] = (
         msg_index                       INTEGER NOT NULL,
         parent_msg_id                   TEXT,
         created_at                      REAL NOT NULL,
+        is_meta                         INTEGER DEFAULT 0,
+        kind                            TEXT,
+        task_event_json                 TEXT,
         PRIMARY KEY (conversation_id, msg_id)
     )
     """,
@@ -86,6 +89,13 @@ def init_schema() -> None:
             "tool_calls_ciphertext":        "TEXT",
             "reasoning_content_ciphertext": "TEXT",
             "reasoning_seconds_ciphertext": "TEXT",
+            # 2026-06-23：补 isMeta / kind / task_event 三个字段。
+            # Redis blob 顶层带这三个 key，但旧 schema 没列，dual-write 一直
+            # 静默丢——导致 task_event 卡渲染不出来、compaction 把元消息当
+            # 真消息算进去。
+            "is_meta":                      "INTEGER DEFAULT 0",
+            "kind":                         "TEXT",
+            "task_event_json":              "TEXT",
         })
         _schema_ready = True
 
@@ -167,6 +177,20 @@ def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
         val = _row_get(row, ct_col)
         if val:
             out[ct_col] = val
+    # task_event 系字段：is_meta / kind / task_event_json 列出现时提到 top-level，
+    # 保持跟 legacy Redis blob 同名（isMeta / kind / task_event）。
+    # 空/默认值不输出，跟其他字段一样按需出现。
+    is_meta_val = _row_get(row, "is_meta")
+    if is_meta_val:
+        out["isMeta"] = True
+    kind_val = _row_get(row, "kind")
+    if kind_val:
+        out["kind"] = kind_val
+    te_raw = _row_get(row, "task_event_json")
+    if te_raw:
+        te = _loads_or_none(te_raw)
+        if isinstance(te, dict):
+            out["task_event"] = te
     return out
 
 
@@ -266,6 +290,16 @@ def save_message(msg: dict[str, Any]) -> None:
     reasoning_content_ct = _coerce_ct(msg.get("reasoning_content_ciphertext"))
     reasoning_seconds_ct = _coerce_ct(msg.get("reasoning_seconds_ciphertext"))
 
+    # task_event 系字段：legacy Redis blob 是顶层 `isMeta` / `kind` / `task_event`。
+    # is_meta 用 INTEGER 落（True/1/"true" → 1，否则 0）；task_event 是 dict，序列化到
+    # task_event_json。三者由 server.py:11260 写入 task_event 消息时产生。
+    is_meta_val = msg.get("isMeta")
+    is_meta_int = 1 if (is_meta_val is True or is_meta_val == 1 or is_meta_val == "true") else 0
+    kind_raw = msg.get("kind")
+    kind_val = kind_raw if (isinstance(kind_raw, str) and kind_raw) else None
+    te_raw = msg.get("task_event")
+    task_event_json_val = _dumps_or_none(te_raw) if isinstance(te_raw, dict) else None
+
     with transaction() as conn:
         conn.execute(
             """
@@ -276,8 +310,9 @@ def save_message(msg: dict[str, Any]) -> None:
                 reasoning_content, reasoning_content_ciphertext,
                 reasoning_seconds, reasoning_seconds_ciphertext,
                 run_id, arrival, metadata_json,
-                msg_index, parent_msg_id, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                msg_index, parent_msg_id, created_at,
+                is_meta, kind, task_event_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 mid,
@@ -299,6 +334,9 @@ def save_message(msg: dict[str, Any]) -> None:
                 msg_index_raw,
                 parent_id,
                 created_at,
+                is_meta_int,
+                kind_val,
+                task_event_json_val,
             ),
         )
 
