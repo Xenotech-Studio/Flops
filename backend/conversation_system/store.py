@@ -653,37 +653,6 @@ def _write_messages(
         msg["_msg_id"] = msg_id
         msg["_msg_index"] = idx
         msg["_parent_msg_id"] = parent_id  # 首条为 None
-        # ── Bug B 观察性 ───────────────────────────────────────────────
-        # 抓 "加密 conv 的 assistant msg 在 save 时既无 plain tool_calls 也无
-        # tool_calls_ciphertext" 的现场。这种 in-memory 状态会让 encrypt 走
-        # 错分支：plain_in=False, ct_in=False → 整字段消失（产生 absent 形态）；
-        # 或 plain=None+ K_conv → encrypt(null) 44 字符 ct（短 ct 形态）。
-        # ratchet 拦覆盖，但拦不住 "本来就该有 tool_calls 的内存 msg 莫名为空"
-        # 这个上游问题——只能靠 caller 栈定位。
-        if encrypted and msg.get("role") == "assistant":
-            _plain_tc = msg.get("tool_calls")
-            _has_real_plain = isinstance(_plain_tc, list) and len(_plain_tc) > 0
-            _has_ct = bool(msg.get("tool_calls_ciphertext"))
-            if not _has_real_plain and not _has_ct:
-                # 这条 msg 进 encrypt 后会丢/null-encrypt。打 stack 看是谁喂的。
-                import logging as _logging
-                import traceback as _tb
-                _log = _logging.getLogger("flops.store.bug_b_watch")
-                _log.warning(
-                    "Bug B candidate: assistant msg in encrypted conv with no "
-                    "real tool_calls and no ciphertext at save time. "
-                    "conv=%s msg_id=%s msg_index=%d run_id=%s arrival=%s "
-                    "kconv_present=%s msg_keys=%s\nCall stack:\n%s",
-                    conversation_id,
-                    msg_id,
-                    idx,
-                    msg.get("run_id"),
-                    msg.get("arrival"),
-                    kconv is not None,
-                    sorted(msg.keys()),
-                    "".join(_tb.format_stack(limit=12)),
-                )
-        # ── end Bug B watcher ─────────────────────────────────────────
         stored = dict(msg)
         if encrypted:
             # kconv 可能为 None：encrypt_message_for_storage 会智能跳过 "已加密 / 双在"
