@@ -17541,6 +17541,122 @@ async def chat_stream(
                                 llm_messages.append(_m_cancel)
                                 _persist_messages_after_interrupt()
 
+                        # ── wire sanitize：按 DeepSeek 位置规则强清洗 ──
+                        # 规则：tool 消息的 tool_call_id 必须匹配"紧邻前一条非 tool
+                        # 消息（即 assistant）"的 tool_calls 列表中某项的 id。
+                        # 不符合 → 把这条 tool 转成 assistant + sentinel 文本。
+                        # 触发场景：interrupt 占位（"Local executor offline"
+                        # / "历史打断残留"等），或加密 ct 历史损坏导致 assistant
+                        # 的 tool_calls 丢失但 tool 消息侥幸还在。
+                        try:
+                            _wire = _completion_kw.get("messages")
+                            if isinstance(_wire, list):
+                                _sanitized: list = []
+                                _active_tcids: set = set()
+                                _converted = 0
+                                for _wm in _wire:
+                                    if not isinstance(_wm, dict):
+                                        _sanitized.append(_wm)
+                                        continue
+                                    _r = _wm.get("role")
+                                    if _r == "assistant":
+                                        _tcs = _wm.get("tool_calls")
+                                        if isinstance(_tcs, list) and _tcs:
+                                            _active_tcids = {
+                                                _t.get("id") for _t in _tcs
+                                                if isinstance(_t, dict) and isinstance(_t.get("id"), str)
+                                            }
+                                        else:
+                                            _active_tcids = set()
+                                        _sanitized.append(_wm)
+                                    elif _r == "tool":
+                                        _wtcid = _wm.get("tool_call_id")
+                                        if isinstance(_wtcid, str) and _wtcid in _active_tcids:
+                                            _sanitized.append(_wm)
+                                        else:
+                                            # 转 assistant 文本；保留原内容片段
+                                            _orig_c = _wm.get("content")
+                                            _orig_str = (
+                                                _orig_c if isinstance(_orig_c, str)
+                                                else json.dumps(_orig_c, ensure_ascii=False) if _orig_c is not None
+                                                else ""
+                                            )
+                                            _preview = _orig_str[:200] + ("..." if len(_orig_str) > 200 else "")
+                                            _sanitized.append({
+                                                "role": "assistant",
+                                                "content": (
+                                                    f"[wire sanitize: 此处原是 tool result "
+                                                    f"(tool_call_id={_wtcid!r})，但 LLM 上下文中"
+                                                    f"找不到匹配的 assistant.tool_calls 锚点。"
+                                                    f"原内容片段: {_preview!r}]"
+                                                ),
+                                            })
+                                            _converted += 1
+                                        _active_tcids = set()  # tool 之后再来 tool 必须新 assistant
+                                    else:
+                                        _sanitized.append(_wm)
+                                        _active_tcids = set()
+                                if _converted > 0:
+                                    _completion_kw["messages"] = _sanitized
+                                    import logging as _san_log
+                                    _san_log.getLogger("flops.wire.sanitize").warning(
+                                        "WIRE SANITIZE: conv=%s run_id=%s converted %d positionally-orphan tool msgs",
+                                        conversation_id, chat_run_id, _converted,
+                                    )
+                        except Exception as _e:
+                            import logging as _san_log
+                            _san_log.getLogger("flops.wire.sanitize").warning(
+                                "WIRE SANITIZE failed: %s", _e,
+                            )
+                        # ── end sanitize ─────────────────────────────────
+
+                        # ── 临时诊断：把 wire dump 到文件，定位 orphan tool 错误 ──
+                        try:
+                            import os as _diag_os
+                            import time as _diag_time
+                            _wire = _completion_kw.get("messages")
+                            if isinstance(_wire, list):
+                                _diag_dir = "/tmp/flops_wire_dumps"
+                                _diag_os.makedirs(_diag_dir, exist_ok=True)
+                                _diag_path = (
+                                    f"{_diag_dir}/wire_{conversation_id[:12]}_{chat_run_id[:8]}_{int(_diag_time.time())}.json"
+                                )
+                                # 只保留 role / tool_call_id / tool_calls / content_preview
+                                _snap = []
+                                for _wi, _wm in enumerate(_wire):
+                                    if not isinstance(_wm, dict):
+                                        continue
+                                    _r = _wm.get("role")
+                                    _c = _wm.get("content")
+                                    _cprev = (
+                                        _c[:120] if isinstance(_c, str)
+                                        else (json.dumps(_c, ensure_ascii=False)[:120] if _c is not None else None)
+                                    )
+                                    _tcs = _wm.get("tool_calls")
+                                    _tcids = [
+                                        _t.get("id") for _t in (_tcs or [])
+                                        if isinstance(_t, dict)
+                                    ] if isinstance(_tcs, list) else None
+                                    _snap.append({
+                                        "i": _wi,
+                                        "role": _r,
+                                        "tool_call_id": _wm.get("tool_call_id"),
+                                        "assistant_tool_call_ids": _tcids,
+                                        "content_preview": _cprev,
+                                    })
+                                with open(_diag_path, "w") as _f:
+                                    json.dump(_snap, _f, ensure_ascii=False, indent=2)
+                                import logging as _diag_log
+                                _diag_log.getLogger("flops.wire.dump").warning(
+                                    "WIRE DUMP: conv=%s run_id=%s wire_len=%d → %s",
+                                    conversation_id, chat_run_id, len(_wire), _diag_path,
+                                )
+                        except Exception as _e:
+                            import logging as _diag_log
+                            _diag_log.getLogger("flops.wire.dump").warning(
+                                "WIRE DUMP failed: %s", _e,
+                            )
+                        # ── end diag ─────────────────────────────────────
                         try:
                             stream_response = await litellm.acompletion(**_completion_kw)
                         except asyncio.CancelledError:

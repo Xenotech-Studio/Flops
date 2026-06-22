@@ -81,6 +81,72 @@ def encrypt_message_for_storage(msg: Dict[str, Any], k_conv: Optional[bytes]) ->
     return out
 
 
+# Ciphertext length threshold for "null/empty payload" detection.
+# AES-GCM-256 of json.dumps(None) = "null" (4B) → 4 + 16 tag + 12 nonce
+#   = 32B raw → 44 char base64.
+# AES-GCM-256 of json.dumps([]) / "" / {} → similar (≤ 44 chars).
+# Real content like a tool_calls array or reasoning paragraph encrypts to
+# > 100 chars after base64. 60 is a safe threshold between "null-encrypt"
+# and "meaningful".
+_NULL_LIKE_CT_MAX_LEN = 60
+
+
+def _looks_like_null_encrypt(ct: Any) -> bool:
+    """Heuristic: a ciphertext under 60 base64 chars is almost certainly an
+    encryption of one of the JSON empty values (null / [] / "" / {} / 0).
+    Real tool_calls / reasoning_content encrypts to much more."""
+    return isinstance(ct, str) and len(ct) <= _NULL_LIKE_CT_MAX_LEN
+
+
+def merge_preexisting_ciphertext(
+    stored: Dict[str, Any],
+    existing: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Ratchet 防御：永不让 Redis 里的 *实质* ciphertext 被覆盖丢失。
+
+    保护两种 chat 路径 bug:
+    1. ``stored`` 没 ct 也没 plain (或 plain=None) → 老路径，直接 carry
+       forward existing ct。
+    2. ``stored`` 有 ct 但短到看起来像 encrypt(null/[]/"")，而 existing 有
+       明显更长的 ct → 视为本次 save 把真 ct 覆盖成了 null-encrypt，preserve
+       existing。这条把 "chat 路径手里 msg.tool_calls=None 但 K_conv 仍跑
+       encrypt(None)" 这种 silent 数据损坏挡住。
+
+    "caller 主动赋了非空 plain" 仍然是 ratchet 放行的信号——那是真的内容更新。
+    """
+    if not isinstance(stored, dict) or not isinstance(existing, dict):
+        return stored
+    out = dict(stored)
+    for plain_key, ct_key in _ENCRYPTED_FIELDS:
+        old_ct = existing.get(ct_key)
+        if not old_ct:
+            continue
+        plain_val = out.get(plain_key)
+        plain_has_value = (
+            plain_val is not None
+            and plain_val != ""
+            and plain_val != []
+            and plain_val != {}
+        )
+        if plain_has_value:
+            # caller is providing fresh content; let encrypt produce a new ct.
+            continue
+        new_ct = out.get(ct_key)
+        if new_ct:
+            # 已有 stored ct——决定是否被 ratchet 覆盖
+            # 只有当 new 短得像 null-encrypt **且** old 实质上更长时 preserve old
+            if _looks_like_null_encrypt(new_ct) and not _looks_like_null_encrypt(old_ct):
+                # 防御：明显的真 ct 被 null-encrypt 短 ct 覆盖
+                out[ct_key] = old_ct
+                out.pop(plain_key, None)
+            # 否则 new ct 看起来跟 old 等量级，让 caller 的写入生效
+            continue
+        # 既无 new ct 也无实质 plain：carry forward existing
+        out[ct_key] = old_ct
+        out.pop(plain_key, None)
+    return out
+
+
 def decrypt_message_for_use(msg: Dict[str, Any], k_conv: bytes) -> Dict[str, Any]:
     """ciphertext 字段解出明文写回原字段名。单字段失败 sentinel，不牵连其他。"""
     if not isinstance(msg, dict):
@@ -100,4 +166,5 @@ def decrypt_message_for_use(msg: Dict[str, Any], k_conv: bytes) -> Dict[str, Any
 __all__ = [
     "encrypt_message_for_storage",
     "decrypt_message_for_use",
+    "merge_preexisting_ciphertext",
 ]
