@@ -232,7 +232,6 @@ from conversation_system.store import (
     list_flowtask_folder_ids_for_project,
     list_flowtask_folders_for_project,
     load_flowtask_folder,
-    load_merged_conversation,
     parse_conversation_key,
     pop_root_meta_skill_user_injection,
     push_pending_task_event,
@@ -1980,7 +1979,7 @@ def _try_persist_auto_open_tool_package(user_id: str, conversation_id: str, pack
     if not redis_client_user.exists(key):
         return False
     try:
-        conv = load_merged_conversation(redis_client_user, key)
+        conv = hybrid_store.load_merged_conversation(redis_client_user, user_id, conversation_id)
         if not isinstance(conv, dict):
             return False
         opened = conv.get("opened_tool_packages") or []
@@ -4059,7 +4058,7 @@ async def _maybe_spawn_background_run_for_task(
         return
     key = f"conversation:{user_id}:{conversation_id}"
     try:
-        conv = load_merged_conversation(redis_client_user, key)
+        conv = hybrid_store.load_merged_conversation(redis_client_user, user_id, conversation_id)
         if not conv:
             return
         # 已有活跃 run → 交给穿插路径，不自主起。
@@ -4193,7 +4192,7 @@ async def _spawn_user_interaction_resume_run(
         return
     key = f"conversation:{user_id}:{conversation_id}"
     try:
-        conv = load_merged_conversation(redis_client_user, key)
+        conv = hybrid_store.load_merged_conversation(redis_client_user, user_id, conversation_id)
         if not conv:
             return
         marker = _get_pending_user_interaction(user_id, conversation_id)
@@ -11395,7 +11394,7 @@ def _pending_tool_calls_record_dispatch(
     try:
         if not redis_client_user.exists(rkey):
             return
-        conv = load_merged_conversation(redis_client_user, rkey)
+        conv = hybrid_store.load_merged_conversation(redis_client_user, user_id, conversation_id)
         if not conv:
             return
         chat_run_id = str(conv.get("active_chat_v2_run_id") or "").strip()
@@ -11438,7 +11437,7 @@ def _pending_tool_calls_lookup_for_resume(
     try:
         if not redis_client_user.exists(rkey):
             return None
-        conv = load_merged_conversation(redis_client_user, rkey)
+        conv = hybrid_store.load_merged_conversation(redis_client_user, user_id, conversation_id)
         if not conv:
             return None
         chat_run_id = str(conv.get("active_chat_v2_run_id") or "").strip()
@@ -11832,7 +11831,7 @@ async def _chat_v2_abort_active_run(
         try:
             rkey = f"conversation:{user_id}:{conversation_id}"
             if redis_client_user and redis_client_user.exists(rkey):
-                conv = load_merged_conversation(redis_client_user, rkey)
+                conv = hybrid_store.load_merged_conversation(redis_client_user, user_id, conversation_id)
                 rid = str(conv.get("active_chat_v2_run_id") or "").strip() if conv else ""
                 if rid:
                     await _chat_v2_clear_redis_active_run(user_id, conversation_id, rid)
@@ -12358,7 +12357,7 @@ def _conversation_skill_catalog_upsert_after_install(
     key = f"conversation:{user_id}:{conversation_id}"
     if not redis_client_user.exists(key):
         return
-    conv = load_merged_conversation(redis_client_user, key)
+    conv = hybrid_store.load_merged_conversation(redis_client_user, user_id, conversation_id)
     if not isinstance(conv, dict):
         return
     rel = str(extract_to_relative or "").strip().replace("\\", "/").strip("/")
@@ -12517,7 +12516,7 @@ def _handle_invoke_skill(
         try:
             conv_key = f"conversation:{user_id}:{conversation_id}"
             if redis_client_user.exists(conv_key):
-                conv = load_merged_conversation(redis_client_user, conv_key)
+                conv = hybrid_store.load_merged_conversation(redis_client_user, user_id, conversation_id)
                 if isinstance(conv, dict):
                     # 云端技能：纯提示词，无 executor tool packages overlay
                     conv["skill_tool_package_overlay"] = []
@@ -12615,7 +12614,7 @@ def _conversation_apply_invoke_skill(
     key = f"conversation:{user_id}:{conversation_id}"
     if not redis_client_user.exists(key):
         return
-    conv = load_merged_conversation(redis_client_user, key)
+    conv = hybrid_store.load_merged_conversation(redis_client_user, user_id, conversation_id)
     if not isinstance(conv, dict):
         return
     validated = [p.strip() for p in open_tool_packages if isinstance(p, str) and _valid_skill_overlay_package_path(p)]
@@ -15983,7 +15982,7 @@ async def chat_stream(
             if run is None:
                 if run_id_from_client:
                     try:
-                        conv_stale = load_merged_conversation(redis_client_user, key)
+                        conv_stale = hybrid_store.load_merged_conversation(redis_client_user, user_id, conversation_id)
                         if (
                             conv_stale
                             and str(conv_stale.get("active_chat_v2_run_id") or "").strip() == run_id_from_client
@@ -16072,8 +16071,8 @@ async def chat_stream(
                     f"[{request_id}] {get_time_offset(request_start_time)} [用户消息 multimodal 共 {len(message)} 段]"
                 )
         
-        logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 从Redis加载对话数据")
-        conversation = load_merged_conversation(redis_client_user, key)
+        logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 从 hybrid_store 加载对话数据（SQLite source-of-truth）")
+        conversation = hybrid_store.load_merged_conversation(redis_client_user, user_id, conversation_id)
         if not conversation:
             raise HTTPException(status_code=404, detail="Conversation not found")
         # 本条请求开始前的累计 token（本请求结束后会与 usage_session 合并写入 usage_stats）
@@ -19046,7 +19045,7 @@ async def chat_stream(
                         except Exception as e:
                             logger.error(f"[{request_id}] {get_time_offset(request_start_time)} 保存步骤到 Redis 失败: {e}")
                             try:
-                                recovered = load_merged_conversation(redis_client_user, key) or {}
+                                recovered = hybrid_store.load_merged_conversation(redis_client_user, user_id, conversation_id) or {}
                                 recovered["messages"] = messages
                                 recovered["updated_at"] = datetime.now().isoformat()
                                 if "history_revision_seq" in conversation:
@@ -19092,7 +19091,7 @@ async def chat_stream(
                         except Exception as e:
                             logger.error(f"[{request_id}] {get_time_offset(request_start_time)} 保存步骤到 Redis 失败: {e}")
                             try:
-                                recovered = load_merged_conversation(redis_client_user, key) or {}
+                                recovered = hybrid_store.load_merged_conversation(redis_client_user, user_id, conversation_id) or {}
                                 recovered["messages"] = messages
                                 recovered["updated_at"] = datetime.now().isoformat()
                                 save_merged_conversation(redis_client_user, key, recovered)
@@ -19123,7 +19122,7 @@ async def chat_stream(
                 # 先保存完整对话到 Redis，再跑标题 agent，最后再发 done
                 logger.info(f"[{request_id}] {get_time_offset(request_start_time)} ========== 开始保存对话到Redis ==========")
                 try:
-                    merged_reload = load_merged_conversation(redis_client_user, key)
+                    merged_reload = hybrid_store.load_merged_conversation(redis_client_user, user_id, conversation_id)
                     if merged_reload:
                         for _k, _v in merged_reload.items():
                             if _k not in ("messages", "context_summaries"):
