@@ -201,6 +201,15 @@ def register_auth_verify_routes(
         r.set(f"user:{user_id}", json.dumps(user_data).encode("utf-8"))
         r.sadd("users:index", user_id)
         code_store.set_email_index(r, email_in, user_id)
+        # SQLite dual-write of new user (best-effort)
+        try:
+            from user_system.user_apis import _hs_dual_save_user
+            _hs_dual_save_user(user_data)
+        except Exception as _e:  # noqa: BLE001
+            import logging as _logging
+            _logging.getLogger("flops.user.dualwrite").warning(
+                "auth_verify register dual-write failed uid=%s: %s", user_id, _e,
+            )
 
         # 出参隐藏所有敏感字段（password / verifier / envelope / K_user 包/envelope/recovery）
         sensitive = {
@@ -256,6 +265,15 @@ def register_auth_verify_routes(
         if old_email and old_email != email_in:
             r.delete(code_store.EMAIL_INDEX_PREFIX + old_email)
         code_store.set_email_index(r, email_in, user_id)
+        # SQLite dual-write
+        try:
+            from user_system.user_apis import _hs_dual_save_user
+            _hs_dual_save_user(user)
+        except Exception as _e:  # noqa: BLE001
+            import logging as _logging
+            _logging.getLogger("flops.user.dualwrite").warning(
+                "auth_verify bind_email dual-write failed uid=%s: %s", user_id, _e,
+            )
 
         return {
             "ok": True,
@@ -425,11 +443,17 @@ def register_auth_verify_routes(
         )
         # 强制其他设备登出，所有 access_token 作废（连带清理 lookup 反向索引）
         try:
+            from user_system.user_apis import _hs_dual_delete_token
+        except Exception:
+            _hs_dual_delete_token = None  # noqa
+        try:
             for tk in (r.keys(f"access_token:{user_id}:*") or []):
                 tk_s = tk.decode("utf-8") if isinstance(tk, (bytes, bytearray)) else str(tk)
                 tok = tk_s.split(":")[-1]
                 r.delete(tk)
                 r.delete(f"access_token_lookup:{tok}")
+                if _hs_dual_delete_token is not None:
+                    _hs_dual_delete_token(tok)
         except Exception:
             pass
         return {"ok": True, "user_id": user_id, "message": "Password reset; all sessions revoked"}
