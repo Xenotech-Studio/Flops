@@ -17600,7 +17600,7 @@ async def chat_stream(
                                                 ),
                                             })
                                             _converted += 1
-                                        _active_tcids = set()  # tool 之后再来 tool 必须新 assistant
+                                        _active_tcids.discard(_wtcid)  # 同一 assistant 可能有多个 tool_call，只消耗当前 id
                                     else:
                                         _sanitized.append(_wm)
                                         _active_tcids = set()
