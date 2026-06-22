@@ -220,6 +220,7 @@ from conversation_system.history_export import (
     build_llm_messages_with_read_pages_stripped,
     tool_calls_name_first_in_messages,
 )
+from database import hybrid_store  # noqa: E402  (Redis-cache + SQLite source-of-truth for conv/msg/comp)
 from conversation_system.store import (
     add_conversation_to_flowtask_folder,
     add_conversation_to_flowtask_project,
@@ -232,6 +233,7 @@ from conversation_system.store import (
     list_flowtask_folders_for_project,
     load_flowtask_folder,
     load_merged_conversation,
+    parse_conversation_key,
     pop_root_meta_skill_user_injection,
     push_pending_task_event,
     pending_task_events_key,
@@ -8693,6 +8695,34 @@ def _record_executor_memory_success(
 # 见下方 startup 之后 register_desktop_update_routes 调用
 
 # -------------------- Admin APIs --------------------
+def _iso_str(v: Any) -> Any:
+    """SQLite stores timestamps as REAL (float epoch); legacy Redis blobs
+    held them as naive ISO 8601 strings, which is what existing admin
+    frontends expect. Convert float→ISO; pass strings through untouched."""
+    if isinstance(v, str):
+        return v
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        return datetime.fromtimestamp(float(v)).isoformat()
+    return v
+
+
+def _flatten_conv_meta_for_api(conv: Dict[str, Any]) -> Dict[str, Any]:
+    """hybrid_store SQLite-shape (promoted columns + `meta` sub-dict) →
+    legacy Redis-flat shape (all fields at top level) + ISO timestamps +
+    None drop. Used by user-facing read endpoints that switched from
+    Redis-direct to HybridStore. Matches hybrid_store._flatten_conv_meta."""
+    out = dict(conv)
+    extras = out.pop("meta", None)
+    if isinstance(extras, dict):
+        for k, v in extras.items():
+            out.setdefault(k, v)
+    if "created_at" in out:
+        out["created_at"] = _iso_str(out["created_at"])
+    if "updated_at" in out:
+        out["updated_at"] = _iso_str(out["updated_at"])
+    return {k: v for k, v in out.items() if v is not None}
+
+
 def _admin_paginated_response(items: List[Any], page: int, page_size: int) -> Dict[str, Any]:
     """Slice a list for admin JSON; always returns a single page (never the full list as top-level array)."""
     if page_size < 1:
@@ -8779,45 +8809,44 @@ async def get_all_users(
     if user_id not in ADMIN_USER_IDS:
         raise HTTPException(status_code=403, detail="Access denied. Admin only.")
 
-    # 快路径：users:index SET → MGET，把两次 KEYS 全扫 + N 次串行 GET 收敛成 2 次 Redis 命令
-    raw_ids = redis_client_user.smembers("users:index")
-    ids = [m.decode("utf-8") if isinstance(m, (bytes, bytearray)) else str(m) for m in (raw_ids or [])]
+    def _sync_load_users():
+        # HybridStore: SQLite-direct (users not yet dual-written; SQLite reflects
+        # the migration snapshot — refresh by re-running scripts/migrate_redis_to_sqlite.py).
+        out = []
+        page_cursor = 1
+        while True:
+            batch = hybrid_store.list_users(page=page_cursor, page_size=500)
+            if not batch:
+                break
+            for user_info in batch:
+                # Mask sensitive fields (same as legacy) + drop SQLite-only
+                # timestamps that legacy Redis blob didn't carry (admin UI
+                # never displayed them).
+                u = {
+                    k: v for k, v in user_info.items()
+                    if k not in self_userinfo_keys_mask
+                    and k not in ("created_at", "updated_at")
+                }
+                # 订阅档位（admin 可见可编辑）：none / shareholder / founder
+                try:
+                    _t = _official_subscription.get_user_tier(str(user_info.get("id") or ""))
+                except Exception:
+                    _t = _official_subscription.TIER_NONE
+                u["subscription_tier"] = _t
+                u["official_subscription"] = _t != _official_subscription.TIER_NONE
+                out.append(u)
+            if len(batch) < 500:
+                break
+            page_cursor += 1
 
-    # 兜底：索引为空（首次启用 或 旧库未回填）就回退到 KEYS 扫一次，顺手 backfill
-    if not ids:
-        key_blobs = redis_client_user.keys("user:*")
-        ids = [
-            (k.decode("utf-8") if isinstance(k, (bytes, bytearray)) else str(k)).split(":", 1)[1]
-            for k in (key_blobs or [])
-        ]
-        if ids:
-            redis_client_user.sadd("users:index", *ids)
+        # 应用筛选（数量小，Python 内存过滤足够；后续要支持大用户量再下推到 SQL 端）
+        if filter_column and filter_value:
+            needle = str(filter_value).lower()
+            out = [u for u in out if str(u.get(filter_column, "")).lower().find(needle) != -1]
+        return out
 
-    if not ids:
-        return []
-
-    raws = redis_client_user.mget([f"user:{i}" for i in ids]) or []
-    users = []
-    for raw in raws:
-        if not raw:
-            continue
-        user_info = json.loads(raw)
-        u = {k: v for k, v in user_info.items() if k not in self_userinfo_keys_mask}
-        # 订阅档位（admin 可见可编辑）：none / shareholder / founder
-        try:
-            _t = _official_subscription.get_user_tier(str(user_info.get("id") or ""))
-        except Exception:
-            _t = _official_subscription.TIER_NONE
-        u["subscription_tier"] = _t
-        u["official_subscription"] = _t != _official_subscription.TIER_NONE
-        users.append(u)
-
-    # 应用筛选（数量小，Python 内存过滤足够；后续要支持大用户量再下推到 Redis 端）
-    if filter_column and filter_value:
-        needle = str(filter_value).lower()
-        users = [u for u in users if str(u.get(filter_column, "")).lower().find(needle) != -1]
-
-    return users
+    # 同步 SQLite 读跑线程池，与其他 admin 端点口径一致
+    return await asyncio.to_thread(_sync_load_users)
 
 
 @app.post("/api/admin/official-subscription")
@@ -8946,45 +8975,49 @@ async def get_all_conversations(
     user_id: str = Depends(get_current_user_id)
 ):
     """管理员接口：分页获取对话摘要（仅限管理员），支持筛选。响应恒为分页对象，不会返回整表数组。"""
-    # 检查用户是否是管理员
-    key = f"user:{user_id}"
-    if not redis_client_user.exists(key):
-        raise HTTPException(status_code=404, detail="User not found")
-    user = json.loads(redis_client_user.get(key))
-    if user.get("id") not in ADMIN_USER_IDS:
-        raise HTTPException(status_code=403, detail="Access denied. Admin only.")
-    
-    # 获取所有对话
-    all_conversations = []
-    # 遍历所有 conversation 键
-    for key in redis_client_user.keys("conversation:*"):
-        if not _is_root_conversation_redis_key(key):
-            continue
-        if redis_client_user.exists(key):
-            ks = key.decode("utf-8") if isinstance(key, bytes) else str(key)
-            conv_data = json.loads(redis_client_user.get(key))
-            if not isinstance(conv_data, dict):
-                continue
-            # 只返回对话基本信息，不包括完整消息列表
-            all_conversations.append({
-                "id": conv_data["id"],
-                "user_id": conv_data["user_id"],
-                "title": conv_data["title"],
-                "created_at": conv_data["created_at"],
-                "updated_at": conv_data["updated_at"],
-                "message_count": read_message_count_only(redis_client_user, ks),
-            })
-    
-    # 应用筛选
-    if filter_column and filter_value:
-        all_conversations = [
-            conv for conv in all_conversations
-            if str(conv.get(filter_column, "")).lower().find(str(filter_value).lower()) != -1
-        ]
-    
-    # 按更新时间倒序排序
-    all_conversations.sort(key=lambda x: x["updated_at"], reverse=True)
-    return _admin_paginated_response(all_conversations, page, page_size)
+    def _sync_load_conversations():
+        # 检查用户是否是管理员（user entity 仍在 Redis，未迁移到 SQLite DAO，保持原状）
+        ukey = f"user:{user_id}"
+        if not redis_client_user.exists(ukey):
+            raise HTTPException(status_code=404, detail="User not found")
+        user = json.loads(redis_client_user.get(ukey))
+        if user.get("id") not in ADMIN_USER_IDS:
+            raise HTTPException(status_code=403, detail="Access denied. Admin only.")
+
+        # 走 SQLite via HybridStore；按 500/页内部分页累积（DAO 硬截 500 上限），
+        # 因为 admin 视图要先全量过滤再排序再分页
+        all_conversations: List[Dict[str, Any]] = []
+        page_cursor = 1
+        while True:
+            batch = hybrid_store.list_all_conversations(page=page_cursor, page_size=500)
+            if not batch:
+                break
+            for c in batch:
+                all_conversations.append({
+                    "id": c["id"],
+                    "user_id": c["user_id"],
+                    "title": c.get("title"),
+                    "created_at": _iso_str(c.get("created_at")),
+                    "updated_at": _iso_str(c.get("updated_at")),
+                    "message_count": int(c.get("message_count") or 0),
+                })
+            if len(batch) < 500:
+                break
+            page_cursor += 1
+
+        # 应用筛选
+        if filter_column and filter_value:
+            all_conversations = [
+                conv for conv in all_conversations
+                if str(conv.get(filter_column, "")).lower().find(str(filter_value).lower()) != -1
+            ]
+
+        # 按更新时间倒序排序（ISO 字符串字典序 == 时间序）
+        all_conversations.sort(key=lambda x: x["updated_at"] or "", reverse=True)
+        return _admin_paginated_response(all_conversations, page, page_size)
+
+    # SQLite scan + Python 处理仍丢线程池，与其他 admin 端点口径一致
+    return await asyncio.to_thread(_sync_load_conversations)
 
 @app.get("/api/admin/column-widths")
 async def get_column_widths(user_id: str = Depends(get_current_user_id)):
@@ -10828,68 +10861,53 @@ async def get_all_messages(
     user_id: str = Depends(get_current_user_id)
 ):
     """管理员接口：分页获取消息列表（仅限管理员），支持筛选。响应恒为分页对象，不会返回整表数组。"""
-    # 检查用户是否是管理员
-    key = f"user:{user_id}"
-    if not redis_client_user.exists(key):
-        raise HTTPException(status_code=404, detail="User not found")
-    user = json.loads(redis_client_user.get(key))
-    if user.get("id") not in ADMIN_USER_IDS:
-        raise HTTPException(status_code=403, detail="Access denied. Admin only.")
-    
-    # 获取所有消息
-    all_messages = []
-    # 遍历所有 conversation 键
-    for key in redis_client_user.keys("conversation:*"):
-        if not _is_root_conversation_redis_key(key):
-            continue
-        if redis_client_user.exists(key):
-            ks = key.decode("utf-8") if isinstance(key, bytes) else str(key)
-            conv_data = load_merged_conversation(redis_client_user, ks)
-            if not conv_data:
-                continue
-            conversation_id = conv_data.get("id")
-            user_id_conv = conv_data.get("user_id")
-            messages = conv_data.get("messages", [])
-            
-            # 为每条消息添加对话ID和用户ID
-            for index, msg in enumerate(messages):
-                message_item = {
-                    "id": f"{conversation_id}-{index}",
-                    "conversation_id": conversation_id,
-                    "user_id": user_id_conv,
-                    "index": index,
-                    "role": msg.get("role", ""),
-                    "content": msg.get("content", ""),
-                    "tool_calls": msg.get("tool_calls"),
-                }
-                all_messages.append(message_item)
-    
-    # 应用筛选
-    if filter_column and filter_value:
-        all_messages = [
-            msg for msg in all_messages
-            if str(msg.get(filter_column, "")).lower().find(str(filter_value).lower()) != -1
-        ]
-    
-    # 按对话ID和索引排序
-    all_messages.sort(key=lambda x: (x["conversation_id"], x["index"]))
-    return _admin_paginated_response(all_messages, page, page_size)
+    def _sync_load_messages():
+        # 检查用户是否是管理员（user entity 仍在 Redis）
+        ukey = f"user:{user_id}"
+        if not redis_client_user.exists(ukey):
+            raise HTTPException(status_code=404, detail="User not found")
+        user = json.loads(redis_client_user.get(ukey))
+        if user.get("id") not in ADMIN_USER_IDS:
+            raise HTTPException(status_code=403, detail="Access denied. Admin only.")
 
+        # 走 SQLite via HybridStore：迭代 conv 列表 → 每条 conv 拉消息 → 拍扁
+        all_messages: List[Dict[str, Any]] = []
+        page_cursor = 1
+        while True:
+            batch = hybrid_store.list_all_conversations(page=page_cursor, page_size=500)
+            if not batch:
+                break
+            for conv in batch:
+                cid = conv["id"]
+                uid_conv = conv["user_id"]
+                messages = hybrid_store.get_conv_messages(cid)
+                for index, msg in enumerate(messages):
+                    all_messages.append({
+                        "id": f"{cid}-{index}",
+                        "conversation_id": cid,
+                        "user_id": uid_conv,
+                        "index": index,
+                        "role": msg.get("role", ""),
+                        "content": msg.get("content", ""),
+                        "tool_calls": msg.get("tool_calls"),
+                    })
+            if len(batch) < 500:
+                break
+            page_cursor += 1
 
-def _admin_find_conversation_root_key_by_id(target_conversation_id: str) -> Optional[str]:
-    for key in redis_client_user.keys("conversation:*"):
-        if not _is_root_conversation_redis_key(key):
-            continue
-        if not redis_client_user.exists(key):
-            continue
-        ks = key.decode("utf-8") if isinstance(key, bytes) else str(key)
-        try:
-            conv_data = load_merged_conversation(redis_client_user, ks)
-        except Exception:
-            continue
-        if conv_data and conv_data.get("id") == target_conversation_id:
-            return ks
-    return None
+        # 应用筛选
+        if filter_column and filter_value:
+            all_messages = [
+                msg for msg in all_messages
+                if str(msg.get(filter_column, "")).lower().find(str(filter_value).lower()) != -1
+            ]
+
+        # 按对话ID和索引排序（与原 admin 视图口径一致）
+        all_messages.sort(key=lambda x: (x["conversation_id"], x["index"]))
+        return _admin_paginated_response(all_messages, page, page_size)
+
+    # 最重的 admin 端点：~100k 条消息全量拉到内存再过滤排序，必须线程池跑
+    return await asyncio.to_thread(_sync_load_messages)
 
 
 def _format_message_metadata_for_llm_export(meta: dict) -> str:
@@ -10923,70 +10941,80 @@ async def admin_conversation_llm_history_export(
 
     主 system（技能包、执行端、记忆、导航等）在每次请求中动态计算，不写入本 JSON，见 export_note。
     """
+    # 纯输入校验先做：404 优先于线程切换，避免无谓 thread roundtrip
     if export_mode not in ("expanded", "llm_projection"):
         raise HTTPException(
             status_code=400,
             detail="export_mode must be 'expanded' or 'llm_projection'",
         )
-    ukey = f"user:{user_id}"
-    if not redis_client_user.exists(ukey):
-        raise HTTPException(status_code=404, detail="User not found")
-    user = json.loads(redis_client_user.get(ukey))
-    if user.get("id") not in ADMIN_USER_IDS:
-        raise HTTPException(status_code=403, detail="Access denied. Admin only.")
 
-    cid = str(conversation_id).strip()
-    conv_key = _admin_find_conversation_root_key_by_id(cid)
-    if not conv_key:
-        raise HTTPException(status_code=404, detail="Conversation not found")
+    def _sync_export():
+        ukey = f"user:{user_id}"
+        if not redis_client_user.exists(ukey):
+            raise HTTPException(status_code=404, detail="User not found")
+        user = json.loads(redis_client_user.get(ukey))
+        if user.get("id") not in ADMIN_USER_IDS:
+            raise HTTPException(status_code=403, detail="Access denied. Admin only.")
 
-    conversation = load_merged_conversation(redis_client_user, conv_key)
-    if not conversation:
-        raise HTTPException(status_code=404, detail="Conversation not found")
+        cid = str(conversation_id).strip()
+        # SQLite is canonical for conv→user mapping; O(1) PK lookup replaces
+        # the legacy KEYS conversation:* + N×load_merged_conversation scan.
+        # (Conv must already exist in SQLite — admins can re-run migration
+        # if exporting a very recently-created conv.)
+        conv_meta = hybrid_store.get_conversation(cid)
+        if conv_meta is None:
+            raise HTTPException(status_code=404, detail="Conversation not found")
+        owner_uid = str(conv_meta.get("user_id") or "").strip()
+        if not owner_uid:
+            raise HTTPException(status_code=500, detail="Conversation missing user_id")
 
-    owner_uid = str(conversation.get("user_id") or "").strip()
-    if not owner_uid:
-        raise HTTPException(status_code=500, detail="Conversation missing user_id")
-
-    if export_mode == "expanded":
-        messages = list(conversation.get("messages") or [])
-        llm_messages = expand_canonical_to_llm_messages(
-            messages,
-            format_metadata=_format_message_metadata_for_llm_export,
-            grade=False,
+        conversation = hybrid_store.load_merged_conversation(
+            redis_client_user, owner_uid, cid
         )
-        export_note = (
-            "expand_canonical_to_llm_messages 全量展开 + 与 chat 相同的读页/搜索/终端工具条处理；"
-            "无上下文压缩摘要。不含每步 acompletion 前由 build_chat_system_prompt_content 拼出的主 system。"
-        )
-    else:
-        conv_work = copy.deepcopy(conversation)
-        messages = list(conv_work.get("messages") or [])
-        _primary_cc = _estimate_chat_primary_system_prompt_chars(redis_client_user, owner_uid, conv_work) or 0
-        _tools_cc = _estimate_chat_tools_schema_l1_chars(redis_client_user, owner_uid, conv_work) or 0
-        llm_messages = build_llm_messages_with_context_projection(
-            messages,
-            conv_work,
-            format_metadata=_format_message_metadata_for_llm_export,
-            primary_system_l1_chars=_primary_cc,
-            tools_schema_l1_chars=_tools_cc,
-        )
-        export_note = (
-            "与主对话中 build_llm_messages_with_context_projection + 读页/搜索/终端工具条处理一致（含 active 摘要时含摘要 system）；"
-            "不含每步 acompletion 前由 build_chat_system_prompt_content 拼出的主 system（随模型/工具/会话而变）。"
-        )
+        if not conversation:
+            raise HTTPException(status_code=404, detail="Conversation not found")
 
-    wire_messages = build_llm_messages_with_read_pages_stripped(llm_messages)
-    wire_messages = tool_calls_name_first_in_messages(wire_messages)
+        if export_mode == "expanded":
+            messages = list(conversation.get("messages") or [])
+            llm_messages = expand_canonical_to_llm_messages(
+                messages,
+                format_metadata=_format_message_metadata_for_llm_export,
+                grade=False,
+            )
+            export_note = (
+                "expand_canonical_to_llm_messages 全量展开 + 与 chat 相同的读页/搜索/终端工具条处理；"
+                "无上下文压缩摘要。不含每步 acompletion 前由 build_chat_system_prompt_content 拼出的主 system。"
+            )
+        else:
+            conv_work = copy.deepcopy(conversation)
+            messages = list(conv_work.get("messages") or [])
+            _primary_cc = _estimate_chat_primary_system_prompt_chars(redis_client_user, owner_uid, conv_work) or 0
+            _tools_cc = _estimate_chat_tools_schema_l1_chars(redis_client_user, owner_uid, conv_work) or 0
+            llm_messages = build_llm_messages_with_context_projection(
+                messages,
+                conv_work,
+                format_metadata=_format_message_metadata_for_llm_export,
+                primary_system_l1_chars=_primary_cc,
+                tools_schema_l1_chars=_tools_cc,
+            )
+            export_note = (
+                "与主对话中 build_llm_messages_with_context_projection + 读页/搜索/终端工具条处理一致（含 active 摘要时含摘要 system）；"
+                "不含每步 acompletion 前由 build_chat_system_prompt_content 拼出的主 system（随模型/工具/会话而变）。"
+            )
 
-    return {
-        "conversation_id": conversation.get("id") or cid,
-        "user_id": owner_uid,
-        "export_mode": export_mode,
-        "export_how": build_admin_llm_export_how(export_mode),
-        "messages": wire_messages,
-        "export_note": export_note,
-    }
+        wire_messages = build_llm_messages_with_read_pages_stripped(llm_messages)
+        wire_messages = tool_calls_name_first_in_messages(wire_messages)
+
+        return {
+            "conversation_id": conversation.get("id") or cid,
+            "user_id": owner_uid,
+            "export_mode": export_mode,
+            "export_how": build_admin_llm_export_how(export_mode),
+            "messages": wire_messages,
+            "export_note": export_note,
+        }
+
+    return await asyncio.to_thread(_sync_export)
 
 
 @app.get("/api/admin/context-compress")
@@ -10998,60 +11026,59 @@ async def admin_list_context_compress(
     user_id: str = Depends(get_current_user_id),
 ):
     """管理员：列出存在上下文压缩归档或 active 指针的对话（分页、可筛选）。"""
-    key = f"user:{user_id}"
-    if not redis_client_user.exists(key):
-        raise HTTPException(status_code=404, detail="User not found")
-    user = json.loads(redis_client_user.get(key))
-    if user.get("id") not in ADMIN_USER_IDS:
-        raise HTTPException(status_code=403, detail="Access denied. Admin only.")
+    def _sync_load_cc_list():
+        ukey = f"user:{user_id}"
+        if not redis_client_user.exists(ukey):
+            raise HTTPException(status_code=404, detail="User not found")
+        user = json.loads(redis_client_user.get(ukey))
+        if user.get("id") not in ADMIN_USER_IDS:
+            raise HTTPException(status_code=403, detail="Access denied. Admin only.")
 
-    rows: List[Dict[str, Any]] = []
-    for rkey in redis_client_user.keys("conversation:*"):
-        if not _is_root_conversation_redis_key(rkey):
-            continue
-        if not redis_client_user.exists(rkey):
-            continue
-        ks = rkey.decode("utf-8") if isinstance(rkey, bytes) else str(rkey)
-        try:
-            conv_data = load_merged_conversation(redis_client_user, ks)
-        except Exception:
-            continue
-        if not conv_data:
-            continue
-        summaries = conv_data.get("context_summaries") or []
-        if not isinstance(summaries, list):
-            summaries = []
-        active_id = conv_data.get("active_context_summary_id")
-        if not summaries and not active_id:
-            continue
-        active: Optional[Dict[str, Any]] = None
-        if isinstance(active_id, str):
-            for s in summaries:
-                if isinstance(s, dict) and s.get("id") == active_id:
-                    active = s
-                    break
-        row = {
-            "id": conv_data.get("id"),
-            "user_id": conv_data.get("user_id"),
-            "title": conv_data.get("title") or "",
-            "updated_at": conv_data.get("updated_at"),
-            "message_count": read_message_count_only(redis_client_user, ks),
-            "active_context_summary_id": active_id,
-            "covers_exclusive_end": active.get("covers_exclusive_end") if active else None,
-            "active_created_at": active.get("created_at") if active else None,
-            "archive_count": len(summaries),
-        }
-        rows.append(row)
+        rows: List[Dict[str, Any]] = []
+        page_cursor = 1
+        while True:
+            batch = hybrid_store.list_all_conversations(page=page_cursor, page_size=500)
+            if not batch:
+                break
+            for conv in batch:
+                cid = conv["id"]
+                summaries = hybrid_store.list_conv_compactions(cid)
+                active_id = conv.get("active_context_summary_id")
+                if not summaries and not active_id:
+                    continue
+                active: Optional[Dict[str, Any]] = None
+                if isinstance(active_id, str):
+                    for s in summaries:
+                        if isinstance(s, dict) and s.get("id") == active_id:
+                            active = s
+                            break
+                rows.append({
+                    "id": cid,
+                    "user_id": conv["user_id"],
+                    "title": conv.get("title") or "",
+                    "updated_at": _iso_str(conv.get("updated_at")),
+                    "message_count": int(conv.get("message_count") or 0),
+                    "active_context_summary_id": active_id,
+                    "covers_exclusive_end": active.get("covers_exclusive_end") if active else None,
+                    "active_created_at": _iso_str(active.get("created_at")) if active else None,
+                    "archive_count": len(summaries),
+                })
+            if len(batch) < 500:
+                break
+            page_cursor += 1
 
-    if filter_column and filter_value:
-        fv = str(filter_value).lower()
-        rows = [
-            r
-            for r in rows
-            if str(r.get(filter_column, "")).lower().find(fv) != -1
-        ]
-    rows.sort(key=lambda x: x.get("updated_at") or "", reverse=True)
-    return _admin_paginated_response(rows, page, page_size)
+        if filter_column and filter_value:
+            fv = str(filter_value).lower()
+            rows = [
+                r
+                for r in rows
+                if str(r.get(filter_column, "")).lower().find(fv) != -1
+            ]
+        rows.sort(key=lambda x: x.get("updated_at") or "", reverse=True)
+        return _admin_paginated_response(rows, page, page_size)
+
+    # SQLite scan + N×list_conv_compactions 仍丢线程池
+    return await asyncio.to_thread(_sync_load_cc_list)
 
 
 @app.get("/api/admin/context-compress/detail")
@@ -11061,35 +11088,43 @@ async def admin_context_compress_detail(
     user_id: str = Depends(get_current_user_id),
 ):
     """管理员：返回指定对话的完整 context_summaries（含正文）与当前 active。"""
-    key = f"user:{user_id}"
-    if not redis_client_user.exists(key):
-        raise HTTPException(status_code=404, detail="User not found")
-    user = json.loads(redis_client_user.get(key))
-    if user.get("id") not in ADMIN_USER_IDS:
-        raise HTTPException(status_code=403, detail="Access denied. Admin only.")
+    def _sync_load_cc_detail():
+        ukey = f"user:{user_id}"
+        if not redis_client_user.exists(ukey):
+            raise HTTPException(status_code=404, detail="User not found")
+        user = json.loads(redis_client_user.get(ukey))
+        if user.get("id") not in ADMIN_USER_IDS:
+            raise HTTPException(status_code=403, detail="Access denied. Admin only.")
 
-    ckey = f"conversation:{conv_user_id}:{conversation_id}"
-    if not redis_client_user.exists(ckey):
-        raise HTTPException(status_code=404, detail="Conversation not found")
-    try:
-        conv_data = load_merged_conversation(redis_client_user, ckey)
-    except Exception:
-        conv_data = None
-    if not conv_data:
-        raise HTTPException(status_code=500, detail="Invalid conversation data")
+        try:
+            conv_data = hybrid_store.load_merged_conversation(
+                redis_client_user, conv_user_id, conversation_id
+            )
+        except Exception:
+            conv_data = None
+        if not conv_data:
+            raise HTTPException(status_code=404, detail="Conversation not found")
 
-    summaries = conv_data.get("context_summaries") or []
-    if not isinstance(summaries, list):
-        summaries = []
+        summaries = conv_data.get("context_summaries") or []
+        if not isinstance(summaries, list):
+            summaries = []
+        # compaction.created_at 仍是 float epoch；为兼容旧前端转成 ISO 字符串
+        summaries = [
+            {**s, "created_at": _iso_str(s.get("created_at"))}
+            if isinstance(s, dict) else s
+            for s in summaries
+        ]
 
-    return {
-        "conversation_id": conv_data.get("id"),
-        "user_id": conv_data.get("user_id"),
-        "title": conv_data.get("title") or "",
-        "active_context_summary_id": conv_data.get("active_context_summary_id"),
-        "context_summaries": summaries,
-        "compress_enabled_runtime": context_compress_enabled(),
-    }
+        return {
+            "conversation_id": conv_data.get("id"),
+            "user_id": conv_data.get("user_id"),
+            "title": conv_data.get("title") or "",
+            "active_context_summary_id": conv_data.get("active_context_summary_id"),
+            "context_summaries": summaries,
+            "compress_enabled_runtime": context_compress_enabled(),
+        }
+
+    return await asyncio.to_thread(_sync_load_cc_detail)
 
 
 # -------------------- Chatbot APIs --------------------
@@ -14712,10 +14747,7 @@ async def get_conversations(
         ),
     ),
 ):
-    """获取用户的所有对话列表"""
-    conversations_key = f"conversations:{user_id}"
-    conversation_ids = redis_client_user.smembers(conversations_key)
-
+    """获取用户的所有对话列表（HybridStore：SQLite 为源，Redis 缓存兜底）。"""
     # 解析过滤参数：None = 不过滤；"" / "null" = 未归项目；其它 = 指定项目 id
     filter_mode: Optional[str] = None  # None / "unassigned" / "project"
     filter_project_id: Optional[str] = None
@@ -14737,69 +14769,79 @@ async def get_conversations(
             folder_filter_mode = "folder"
             folder_filter_id = s
 
-    conversations = []
-    for conv_id in conversation_ids:
-        conv_id = conv_id.decode('utf-8') if isinstance(conv_id, bytes) else conv_id
-        key = f"conversation:{user_id}:{conv_id}"
-        if redis_client_user.exists(key):
-            raw_meta = redis_client_user.get(key)
-            conv_data = json.loads(
-                raw_meta.decode("utf-8") if isinstance(raw_meta, bytes) else (raw_meta or "{}")
+    def _sync_load() -> List[Dict[str, Any]]:
+        # HybridStore: SQLite-indexed via user_id；内部分页累积。845/18 个用户的 conv 数
+        # 远低于单页上限，但为防御写一个 loop。
+        conversations: List[Dict[str, Any]] = []
+        page_cursor = 1
+        while True:
+            batch = hybrid_store.list_user_conversations(
+                user_id, page=page_cursor, page_size=500
             )
-            if not isinstance(conv_data, dict):
-                continue
-            ftpid = conv_data.get("flowtask_project_id")
-            ftpid_norm = str(ftpid).strip() if isinstance(ftpid, str) and ftpid.strip() else None
-            ftfid = conv_data.get("flowtask_folder_id")
-            ftfid_norm = str(ftfid).strip() if isinstance(ftfid, str) and ftfid.strip() else None
-            if filter_mode == "unassigned" and ftpid_norm is not None:
-                continue
-            if filter_mode == "project" and ftpid_norm != filter_project_id:
-                continue
-            if folder_filter_mode == "unassigned" and ftfid_norm is not None:
-                continue
-            if folder_filter_mode == "folder" and ftfid_norm != folder_filter_id:
-                continue
-            # 只返回对话基本信息，不包括完整消息列表
-            _mi = conv_data.get("memory_impressions")
-            if isinstance(_mi, list) and len(_mi) > 12:
-                _mi = _mi[-12:]
-            _cl = conv_data.get("cowriter_layout")
-            _cc_slim = _slim_client_context_for_conversation_list(conv_data.get("client_context"))
-            # 对话级印象（多段）；列表仅附最近若干段，完整 GET 返回全部
-            conversations.append({
-                "id": conv_data["id"],
-                "user_id": conv_data["user_id"],
-                "title": conv_data.get("title") or "新对话",
-                # 客户端列表本地解密 title 用：encrypted flag + title_ciphertext + k_conv_blob
-                # 三件套缺一不可，否则 ConversationList.jsx _decryptConvListTitles 直接跳过、
-                # title 留 sentinel [encrypted title]
-                "encrypted": bool(conv_data.get("encrypted")),
-                "title_ciphertext": conv_data.get("title_ciphertext"),
-                "k_conv_blob": conv_data.get("k_conv_blob"),
-                "created_at": conv_data["created_at"],
-                "updated_at": conv_data["updated_at"],
-                "message_count": read_message_count_only(redis_client_user, key),
-                "bound_agent_id": conv_data.get("bound_agent_id"),
-                "bound_device_id": conv_data.get("bound_device_id"),
-                "active_device_id": conv_data.get("active_device_id"),
-                "memory_impressions": _mi if isinstance(_mi, list) else conv_data.get("memory_impressions"),
-                # 可选：chat_v2 是否有进行中的 run（旧版客户端可忽略）
-                "chat_v2_running": bool(str(conv_data.get("active_chat_v2_run_id") or "").strip()),
-                # 可选：chat_v2 刚结束一轮后未打开会话读过（旧版可忽略）
-                "chat_v2_unread": bool(conv_data.get("chat_v2_unread")),
-                # CoWriter 布局与轻量宿主上下文（FlowDoc 侧栏按文档筛选历史）
-                "cowriter_layout": _cl if isinstance(_cl, dict) else None,
-                "client_context": _cc_slim,
-                # FlowTask 项目归属（侧栏分组用）；未归属为 null
-                "flowtask_project_id": ftpid_norm,
-                # 项目内文件夹归属（Flops 自有，不与 FlowTask 同步）；未归属为 null
-                "flowtask_folder_id": ftfid_norm,
-            })
-    
-    # 按更新时间倒序排序
-    conversations.sort(key=lambda x: x["updated_at"], reverse=True)
-    return conversations
+            if not batch:
+                break
+            for raw_conv in batch:
+                # 把 SQLite shape (meta 子 dict) 摊平回 legacy flat shape + ISO 时间戳
+                conv_data = _flatten_conv_meta_for_api(raw_conv)
+                ftpid = conv_data.get("flowtask_project_id")
+                ftpid_norm = str(ftpid).strip() if isinstance(ftpid, str) and ftpid.strip() else None
+                ftfid = conv_data.get("flowtask_folder_id")
+                ftfid_norm = str(ftfid).strip() if isinstance(ftfid, str) and ftfid.strip() else None
+                if filter_mode == "unassigned" and ftpid_norm is not None:
+                    continue
+                if filter_mode == "project" and ftpid_norm != filter_project_id:
+                    continue
+                if folder_filter_mode == "unassigned" and ftfid_norm is not None:
+                    continue
+                if folder_filter_mode == "folder" and ftfid_norm != folder_filter_id:
+                    continue
+                # 只返回对话基本信息，不包括完整消息列表
+                _mi = conv_data.get("memory_impressions")
+                if isinstance(_mi, list) and len(_mi) > 12:
+                    _mi = _mi[-12:]
+                _cl = conv_data.get("cowriter_layout")
+                _cc_slim = _slim_client_context_for_conversation_list(conv_data.get("client_context"))
+                conversations.append({
+                    "id": conv_data["id"],
+                    "user_id": conv_data["user_id"],
+                    "title": conv_data.get("title") or "新对话",
+                    # 客户端列表本地解密 title 用：encrypted flag + title_ciphertext + k_conv_blob
+                    # 三件套缺一不可，否则 ConversationList.jsx _decryptConvListTitles 直接跳过、
+                    # title 留 sentinel [encrypted title]
+                    "encrypted": bool(conv_data.get("encrypted")),
+                    "title_ciphertext": conv_data.get("title_ciphertext"),
+                    "k_conv_blob": conv_data.get("k_conv_blob"),
+                    "created_at": conv_data.get("created_at"),
+                    "updated_at": conv_data.get("updated_at"),
+                    # message_count 直接来自 SQLite 列（dual-write 维护中），
+                    # 避免每条 conv 多一次 Redis LLEN 往返
+                    "message_count": int(conv_data.get("message_count") or 0),
+                    "bound_agent_id": conv_data.get("bound_agent_id"),
+                    "bound_device_id": conv_data.get("bound_device_id"),
+                    "active_device_id": conv_data.get("active_device_id"),
+                    "memory_impressions": _mi if isinstance(_mi, list) else conv_data.get("memory_impressions"),
+                    # 可选：chat_v2 是否有进行中的 run（旧版客户端可忽略）
+                    "chat_v2_running": bool(str(conv_data.get("active_chat_v2_run_id") or "").strip()),
+                    # 可选：chat_v2 刚结束一轮后未打开会话读过（旧版可忽略）
+                    "chat_v2_unread": bool(conv_data.get("chat_v2_unread")),
+                    # CoWriter 布局与轻量宿主上下文（FlowDoc 侧栏按文档筛选历史）
+                    "cowriter_layout": _cl if isinstance(_cl, dict) else None,
+                    "client_context": _cc_slim,
+                    # FlowTask 项目归属（侧栏分组用）；未归属为 null
+                    "flowtask_project_id": ftpid_norm,
+                    # 项目内文件夹归属（Flops 自有，不与 FlowTask 同步）；未归属为 null
+                    "flowtask_folder_id": ftfid_norm,
+                })
+            if len(batch) < 500:
+                break
+            page_cursor += 1
+
+        # 按更新时间倒序排序（ISO 字符串字典序 == 时间序）
+        conversations.sort(key=lambda x: x.get("updated_at") or "", reverse=True)
+        return conversations
+
+    # SQLite scan + ISO 转换 + 字段拼装 跑线程池
+    return await asyncio.to_thread(_sync_load)
 
 
 @app.get("/api/conversations/inbox/stream")
@@ -14850,10 +14892,16 @@ async def conversations_inbox_stream(user_id: str = Depends(get_current_user_id)
 
 
 def _redis_get_conversation_json_for_api(r: Redis, key: str) -> Optional[dict]:
-    """在默认线程池执行，避免同步 Redis 阻塞 asyncio 事件循环（Web 与长连接 chat_v2 同域并发时 GET 会长时间不返回）。"""
-    if not r.exists(key):
+    """在默认线程池执行，避免同步 Redis/SQLite 阻塞 asyncio 事件循环。
+
+    现走 HybridStore：cache-aside conv meta + SQLite messages + SQLite compactions。
+    返回 shape 与 legacy store.load_merged_conversation 兼容（flat meta + ISO 时间戳）。
+    `r` 参数保留是为了签名向后兼容；hybrid_store 内部用 app_state.redis_client_user。"""
+    parsed = parse_conversation_key(key)
+    if not parsed:
         return None
-    return load_merged_conversation(r, key)
+    uid, cid = parsed
+    return hybrid_store.load_merged_conversation(r, uid, cid)
 
 
 def _redis_set_conversation_json_for_api(r: Redis, key: str, conversation: dict) -> None:
