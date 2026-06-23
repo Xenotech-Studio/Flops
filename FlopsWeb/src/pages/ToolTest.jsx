@@ -161,6 +161,7 @@ const TESTABLE_TOOLS = new Set([
   'doc_patch_as_md',
   'typer_test', 'progress_test', 'generate_article_test',
   'get_tasks', 'list_flowtask_projects', 'show_task_tree_in_project',
+  'memory_recall',
 ]);
 
 function isTestable(toolName) {
@@ -1177,7 +1178,15 @@ export default function ToolTest() {
           {!selected ? (
             <div className="tool-test-placeholder">请在左侧选择要测试的工具</div>
           ) : isTestable(selected.tool_name) ? (
-            selected.tool_name === 'search_engine' ? (
+            selected.tool_name === 'memory_recall' ? (
+              <MemoryRecallTestPanel
+                domainPath={selected.domain_path}
+                toolName={selected.tool_name}
+                getAuthHeaders={getAuthHeaders}
+                paramsSidebarWidth={paramsSidebarWidth}
+                onParamsResize={handleParamsWidthChange}
+              />
+            ) : selected.tool_name === 'search_engine' ? (
               <SearchTestPanel
                 domainPath={selected.domain_path}
                 toolName={selected.tool_name}
@@ -1411,6 +1420,127 @@ function SearchTestPanel({ domainPath, toolName, getAuthHeaders, paramsSidebarWi
           <ToolTestResultPanel
             domainPath={domainPath}
             toolName="search_engine"
+            result={result}
+            error={error}
+            requestPayload={lastRequest}
+            liveBlock={liveBlock}
+            streamedRequestJson={streamedRequestJson}
+          />
+        }
+      />
+    </div>
+  );
+}
+
+function MemoryRecallTestPanel({ domainPath, toolName, getAuthHeaders, paramsSidebarWidth, onParamsResize }) {
+  const stored = getStoredParams('memory_recall');
+  const [query, setQuery] = useState(stored.query ?? '');
+  const [url, setUrl] = useState(stored.url ?? '');
+  const [loading, setLoading] = useState(false);
+  const [result, setResult] = useState(null);
+  const [error, setError] = useState(null);
+  const [lastRequest, setLastRequest] = useState(null);
+  const [liveBlock, setLiveBlock] = useState(null);
+  const streamedRequestJson = useStreamRequestJson(lastRequest, loading);
+  const streamAcRef = useRef(null);
+
+  useEffect(() => {
+    setStoredParams('memory_recall', { query, url });
+  }, [query, url]);
+
+  const handleSubmit = async (e) => {
+    e.preventDefault();
+    const q = query.trim();
+    const u = url.trim();
+    if (q && u) {
+      setError('query 与 url 互斥，请只填一个');
+      return;
+    }
+    if (!q && !u) {
+      setError('请填写 query 或 url 其一');
+      return;
+    }
+    const args = {};
+    if (q) args.query = q;
+    if (u) args.url = u;
+    setError(null);
+    setResult(null);
+    setLastRequest({ domain_path: domainPath, tool_name: toolName, arguments: args });
+    setLiveBlock(null);
+    setLoading(true);
+    streamAcRef.current = new AbortController();
+    const onAborted = createToolTestOnAborted(toolName, setLoading, setLiveBlock, setResult, setError);
+    await runToolTestStream({
+      domainPath,
+      toolName,
+      arguments: args,
+      getAuthHeaders,
+      signal: streamAcRef.current.signal,
+      onAborted,
+      onChunk: setLiveBlock,
+      onResult: (res, payload) => {
+        setResult(res);
+        setLastRequest(payload);
+        setLiveBlock((prev) => mergeToolTestStreamFinalBlock(prev, toolName, payload, res));
+        setLoading(false);
+      },
+      onError: (msg) => {
+        setError(msg);
+        setLoading(false);
+      },
+    });
+  };
+
+  return (
+    <div className="tool-test-panel">
+      <ResizablePanelLayout
+        leftWidth={paramsSidebarWidth ?? DEFAULT_PARAMS_WIDTH}
+        onLeftWidthChange={onParamsResize}
+        left={
+          <>
+            <div className="tool-test-params-title">memory_recall</div>
+            <form onSubmit={handleSubmit} className="tool-test-form">
+              <p className="tool-test-form-hint">
+                query 与 url 二选一。query：自然语言问句（小模型抽关键词 + 跨记忆 grep）。
+                url：直接读某记忆文件全文，路径与命中 source 一致（例如
+                <code>{'flops-memory://{agent}/MEMORY.md'}</code> 或 <code>conversation:{'{cid}'}/memory_impressions</code>）。
+              </p>
+              <label>
+                <span>query（与 url 互斥）</span>
+                <textarea
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  rows={3}
+                  placeholder="例如：何英钒"
+                  disabled={!!url.trim()}
+                />
+              </label>
+              <label>
+                <span>url（与 query 互斥）</span>
+                <input
+                  type="text"
+                  value={url}
+                  onChange={(e) => setUrl(e.target.value)}
+                  placeholder="flops-memory://default/MEMORY.md"
+                  disabled={!!query.trim()}
+                />
+              </label>
+              <p className="tool-test-form-hint">
+                测试入口绑定 agent = 当前用户的首个 agent（用户分组下的字母序首条）；与正式对话用 conv.bound_agent_id 解析不同。
+              </p>
+              <ToolTestSubmitRow
+                loading={loading}
+                loadingLabel="检索中…"
+                idleLabel="执行"
+                onStop={() => interruptToolTestStream(getAuthHeaders, streamAcRef)}
+              />
+            </form>
+          </>
+        }
+        right={
+          <ToolTestResultPanel
+            domainPath={domainPath}
+            toolName={toolName}
             result={result}
             error={error}
             requestPayload={lastRequest}

@@ -673,13 +673,20 @@ async def memory_recall_handler(
     conversation_id: str,
     main_model_id: str,
     redis_client: Any,
+    bound_agent_id_override: str = "",
 ) -> Dict[str, Any]:
+    """bound_agent_id_override：测试页用的虚拟 conv（如 "tool-test"）走这条路绕开
+    resolve_conversation_bound_agent_id 的"找不到 bound 就把 chosen 写回 conv"
+    副作用——否则会在 Redis 留一个 conversation:{uid}:tool-test 假根。
+    生产 chat 路径 caller 不传此参数，保持原行为。"""
     q = (query or "").strip()
     u = (url or "").strip()
     if q and u:
         return truncate_tool_output({"success": False, "error": "query 与 url 互斥，请勿同时传入"})
     if not q and not u:
         return truncate_tool_output({"success": False, "error": "请提供 query 或 url 其一"})
+
+    override_aid = (bound_agent_id_override or "").strip()
 
     if u:
         if not redis_client:
@@ -689,9 +696,12 @@ async def memory_recall_handler(
         if redis_client.exists(conv_key):
             merged = load_merged_conversation(redis_client, conv_key)
             conv_data = merged if isinstance(merged, dict) else {}
-        agent_id, _changed = resolve_conversation_bound_agent_id(
-            redis_client, user_id, conversation_id, conv_data, redis_key=conv_key
-        )
+        if override_aid and is_valid_bound_agent_id(override_aid):
+            agent_id = override_aid
+        else:
+            agent_id, _changed = resolve_conversation_bound_agent_id(
+                redis_client, user_id, conversation_id, conv_data, redis_key=conv_key
+            )
         norm = _normalize_memory_url(u)
         src, body, err = _resolve_direct_memory_by_source(
             redis_client, user_id, agent_id, norm
@@ -768,9 +778,12 @@ async def memory_recall_handler(
         merged = load_merged_conversation(redis_client, conv_key)
         conv_data = merged if isinstance(merged, dict) else {}
 
-    agent_id, _changed = resolve_conversation_bound_agent_id(
-        redis_client, user_id, conversation_id, conv_data, redis_key=conv_key
-    )
+    if override_aid and is_valid_bound_agent_id(override_aid):
+        agent_id = override_aid
+    else:
+        agent_id, _changed = resolve_conversation_bound_agent_id(
+            redis_client, user_id, conversation_id, conv_data, redis_key=conv_key
+        )
 
     blocks = get_agent_memory_recall_corpus_blocks(redis_client, user_id, agent_id)
     imp = _format_conversation_impressions_block(conv_data, conversation_id=conversation_id)

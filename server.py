@@ -3010,6 +3010,21 @@ async def execute_tool(
                     q = str(arguments.get("query") or "").strip()
                     u = str(arguments.get("url") or "").strip()
                 main_model_id = get_conversation_model(user_id, conversation_id=conversation_id)
+                # 工具测试页用虚拟 conv（"tool-test" / "tool-test-inflight"），
+                # 拿不到真实 bound_agent_id。预解析该用户首个 agent 作为 override，
+                # 避免 resolve_conversation_bound_agent_id 把虚拟 conv 写回 Redis。
+                _bound_override = ""
+                if conversation_id in ("tool-test", FLOPS_TOOL_TEST_INFLIGHT_CONVERSATION_ID):
+                    try:
+                        from agentf_system.storage import (
+                            ensure_user_has_at_least_one_agentf_soul,
+                            list_agentf_soul_agent_ids,
+                        )
+                        ensure_user_has_at_least_one_agentf_soul(redis_client_user, user_id)
+                        _ids = list_agentf_soul_agent_ids(redis_client_user, user_id) or []
+                        _bound_override = _ids[0] if _ids else "default"
+                    except Exception:
+                        _bound_override = "default"
                 result = await memory_recall_handler(
                     query=q,
                     url=u,
@@ -3017,6 +3032,7 @@ async def execute_tool(
                     conversation_id=conversation_id,
                     main_model_id=main_model_id,
                     redis_client=redis_client_user,
+                    bound_agent_id_override=_bound_override,
                 )
             elif function_name == "ask_user_question":
                 result = ask_user_question_handler(arguments)
@@ -3816,12 +3832,14 @@ from routers import models as _r_models
 from routers import flowdoc as _r_flowdoc
 from routers import flowtask as _r_flowtask
 from routers import asr as _r_asr
+from routers import dev_recorder as _r_dev_recorder
 app.include_router(_r_user_prefs.router)
 app.include_router(_r_agentf.router)
 app.include_router(_r_models.router)
 app.include_router(_r_flowdoc.router)
 app.include_router(_r_flowtask.router)
 app.include_router(_r_asr.router)
+app.include_router(_r_dev_recorder.router)
 # ─────────────────────────────────────────────────────────────────────────────
 
 # 配置 litellm
@@ -4673,6 +4691,7 @@ TOOLS_TESTABLE = frozenset({
     "doc_paper_create_note_subdoc",
     "doc_paper_create_exp_subdoc",
     "get_tasks", "list_flowtask_projects", "show_task_tree_in_project",
+    "memory_recall",
 })
 
 # 工具测试页经 WS 执行的 local_* / skill 任务登记到此虚拟会话，便于 /api/tools/test/cancel 下发 cancel_tool（与对话内 cancel 同一套执行端中断）。
