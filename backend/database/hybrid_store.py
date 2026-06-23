@@ -415,10 +415,28 @@ def _apply_encryption_view(msg: dict[str, Any], *, encrypted: bool, kconv) -> di
     if kconv is not None:
         try:
             from conversation_system.message_crypto import decrypt_message_for_use
-            return decrypt_message_for_use(msg, kconv)
+            decrypted = decrypt_message_for_use(msg, kconv)
         except Exception as e:  # noqa: BLE001 — fail-safe: return ciphertext form
             logger.warning("decrypt_message_for_use failed: %s", e)
             return msg
+        # ── zombie assistant 修复 ─────────────────────────────────────────
+        # 解密后如果 assistant msg 既无 content 又无 tool_calls，注入一段
+        # sentinel content。"两空 assistant" 是 2026-06-22 SQLite schema 缺
+        # ciphertext 列 bug 的历史残留（不可恢复），直喂 LLM 会触发
+        # "Invalid assistant message: content or tool_calls must be set" 400。
+        # 与 conversation_system/store.py:500-518 保持同款修复。
+        if isinstance(decrypted, dict) and decrypted.get("role") == "assistant":
+            _c = decrypted.get("content")
+            _tc = decrypted.get("tool_calls")
+            _has_content = isinstance(_c, str) and _c.strip() != ""
+            _has_tc = isinstance(_tc, list) and len(_tc) > 0
+            if not _has_content and not _has_tc:
+                decrypted["content"] = (
+                    "[此条助手消息于 2026-06-22 服务端数据库迁移期间因 "
+                    "SQLite schema 缺失加密列被永久损坏，原内容不可恢复。"
+                    "该消息留作上下文锚点。]"
+                )
+        return decrypted
     # No kconv: legacy clients expect a plaintext sentinel for ciphertext-only messages.
     if "content_ciphertext" in msg and "content" not in msg:
         msg = {**msg}
