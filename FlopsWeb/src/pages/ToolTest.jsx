@@ -1605,15 +1605,15 @@ function MemoryRecallTestPanel({ domainPath, toolName, getAuthHeaders, paramsSid
                   {agentProfileLoading
                     ? '加载 agent profile…'
                     : isEncryptedAgent
-                      ? <span><span style={{ color: '#b06b00' }}>● 加密 agent</span>（需要 K_user 才能解记忆）</span>
-                      : <span><span style={{ color: '#7a7' }}>● 明文 agent</span></span>
+                      ? <span style={{ color: '#4a7bb8' }}>● 加密 agent</span>
+                      : <span style={{ color: '#7a7' }}>● 明文 agent</span>
                   }
                 </p>
               )}
 
               {kUserMissing && (
-                <p className="tool-test-form-hint" style={{ color: '#c33' }}>
-                  未登录加密，无法查询加密 agent 记忆——请先在 FlopsWeb 完成 Phase 1 加密登录（把 K_user 写进本机 localStorage）后再回来。
+                <p className="tool-test-form-hint" style={{ color: '#888' }}>
+                  未登录加密，无法查询加密 agent 的记忆——请先在 FlopsWeb 完成 Phase 1 加密登录（K_user 写进本机 localStorage）后再回来。
                 </p>
               )}
 
