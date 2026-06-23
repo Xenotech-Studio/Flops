@@ -11,23 +11,51 @@ POST   /api/flowtask/projects/{project_id}/folders/reorder
 PATCH  /api/flowtask/folders/{folder_id}
 DELETE /api/flowtask/folders/{folder_id}
 POST   /api/conversations/{conversation_id}/placement
+GET    /api/flowtask/tasks
+POST   /api/flowtask/add_task
+POST   /api/flowtask/update_tasks
+POST   /api/flowtask/delete_task
+POST   /api/flowtask/move_task_to_project
+GET    /api/flowtask/allocate_task_ids
+WS     /api/flowtask/ws/project/{project_id}
 """
+import asyncio
 import json
 import logging
+import os
 import uuid
 from datetime import datetime
-from typing import Optional, Any
+from typing import Optional, Any, Dict
+from urllib.parse import unquote, urlencode
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
+from fastapi import (
+    APIRouter,
+    Depends,
+    Header,
+    HTTPException,
+    Query,
+    Request,
+    WebSocket,
+    WebSocketDisconnect,
+)
 
 import app_state
 from helpers.user_helpers import get_user_access_token
 from helpers.flowtask_helpers import _fetch_user_flowtask_project_id_set
 from tools.flowtask.client import (
+    FLOWTASK_SERVER_URL,
+    add_task_in_flowtask,
+    allocate_task_ids_from_flowtask,
     create_project_in_flowtask,
+    delete_task_in_flowtask,
     get_project_from_flowtask,
     get_projects_from_flowtask,
+    get_task_by_id_from_flowtask,
+    get_tasks_from_flowtask,
+    move_task_to_project_in_flowtask,
+    update_task_in_flowtask,
 )
+from user_system import get_user_id_from_token
 from conversation_system.store import (
     add_conversation_to_flowtask_folder,
     add_conversation_to_flowtask_project,
@@ -739,3 +767,377 @@ async def place_conversation_in_project_and_folder(
         "flowtask_project_id": new_pid,
         "flowtask_folder_id": new_fid,
     }
+
+
+# ---- FlowTask Task 代理（CRUD + WS） ----------------------------------------
+# 上游 FlowTaskServer 的写接口零鉴权，Flops 网关是唯一安全闸门：
+#   1) 所有写路径都先做 owner 校验（_assert_user_owns_flowtask_project_async）
+#   2) add_task 强制 users=[user_id]、creator=user_id（防止前端伪造）
+#   3) update_tasks 拒收 project_id 字段（跨项目移动须走 move_task_to_project）；
+#      creator 锁回原值；users 必须仍含 user_id（防止自我除名）
+#   4) 透传 Authorization / X-Client-Instance-Id 给上游，使其 _extract_origin_from_request
+#      能解析 origin_user_id / origin_device_name / origin_token_hash / origin_client_instance_id
+#      并写进 WS 广播 payload，前端按 origin_client_instance_id 自跳过自回显
+
+
+def _collect_origin_headers(request: Request) -> Dict[str, str]:
+    """抓取要透传给 FlowTaskServer 写接口的请求头：Authorization + X-Client-Instance-Id。
+    上游 _extract_origin_from_request 仅看这两个；其余 X-Origin-* 头按需也透传。"""
+    out: Dict[str, str] = {}
+    auth = (request.headers.get("Authorization") or "").strip()
+    if auth:
+        out["Authorization"] = auth
+    cid = (request.headers.get("X-Client-Instance-Id") or "").strip()
+    if cid:
+        out["X-Client-Instance-Id"] = cid
+    for k, v in request.headers.items():
+        if isinstance(k, str) and k.lower().startswith("x-origin-"):
+            sv = (v or "").strip()
+            if sv:
+                out[k] = sv
+    return out
+
+
+def _get_flowtask_ws_url(base_url: str, project_id: str) -> str:
+    """把 http(s)://host/... 改成 ws(s)://host/api/ws/project/{pid}。"""
+    base = (base_url or "").rstrip("/")
+    if base.startswith("https://"):
+        ws_base = "wss://" + base[len("https://"):]
+    elif base.startswith("http://"):
+        ws_base = "ws://" + base[len("http://"):]
+    else:
+        ws_base = base
+    return f"{ws_base}/api/ws/project/{project_id}"
+
+
+@router.get("/api/flowtask/tasks")
+async def list_flowtask_tasks(
+    project_id: Optional[str] = Query(default=None),
+    include_archived: Optional[str] = Query(default=None),
+    user_id: str = Depends(get_current_user_id),
+):
+    """拉取任务列表：仅支持按 project_id 拉取（owner 校验）。"""
+    pid = (project_id or "").strip()
+    if not pid:
+        raise HTTPException(status_code=400, detail="project_id 不能为空")
+    await _assert_user_owns_flowtask_project_async(user_id, pid)
+    token = get_user_access_token(user_id)
+    if not token:
+        raise HTTPException(status_code=401, detail="无法获取用户的访问令牌")
+    inc = bool(include_archived) and str(include_archived).strip().lower() in {"1", "true", "yes"}
+    try:
+        tasks = await get_tasks_from_flowtask(
+            user_id, token, pid, include_archived=inc
+        )
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"FlowTask 服务暂不可用: {e}")
+    return {"tasks": tasks if isinstance(tasks, list) else []}
+
+
+@router.get("/api/flowtask/allocate_task_ids")
+async def allocate_flowtask_task_ids(
+    count: int = Query(default=1, ge=1, le=50),
+    user_id: str = Depends(get_current_user_id),
+):
+    """透传上游 GET /api/allocate_task_ids；只校验登录，不读项目。"""
+    try:
+        ids = await allocate_task_ids_from_flowtask(count=count)
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"FlowTask 服务暂不可用: {e}")
+    return {"ids": ids}
+
+
+@router.post("/api/flowtask/add_task")
+async def add_flowtask_task(
+    request: Request,
+    user_id: str = Depends(get_current_user_id),
+):
+    """新建任务：body 是上游 add_task 期望的 task dict（须含 project_id）。
+    代理层强制 users=[user_id]、creator=user_id。"""
+    body: dict = {}
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="body 必须为 JSON 对象")
+    pid = str(body.get("project_id") or "").strip()
+    if not pid:
+        raise HTTPException(status_code=400, detail="project_id 不能为空")
+    await _assert_user_owns_flowtask_project_async(user_id, pid)
+
+    body["project_id"] = pid
+    body["users"] = [user_id]
+    body["creator"] = user_id
+
+    try:
+        result = await add_task_in_flowtask(body, origin=_collect_origin_headers(request))
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"FlowTask add_task 失败: {e}")
+    return result
+
+
+@router.post("/api/flowtask/update_tasks")
+async def update_flowtask_task(
+    request: Request,
+    user_id: str = Depends(get_current_user_id),
+):
+    """更新任务：body 是 update_tasks dict（须含 id）。
+    - 反查原 task → owner 校验其 project；
+    - 拒收 project_id 字段（跨项目要走 move_task_to_project）；
+    - creator 锁回原值；users 必须含 user_id（否则 400）。"""
+    body: dict = {}
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="body 必须为 JSON 对象")
+    tid = str(body.get("id") or "").strip()
+    if not tid:
+        raise HTTPException(status_code=400, detail="id 不能为空")
+    if "project_id" in body:
+        raise HTTPException(
+            status_code=400,
+            detail="update_tasks 不允许携带 project_id，跨项目移动请用 /api/flowtask/move_task_to_project",
+        )
+
+    try:
+        original = await get_task_by_id_from_flowtask(tid)
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"FlowTask 服务暂不可用: {e}")
+    if not isinstance(original, dict):
+        raise HTTPException(status_code=404, detail="任务不存在")
+    src_pid = str(original.get("project_id") or "").strip()
+    if not src_pid:
+        raise HTTPException(status_code=500, detail="upstream task 缺少 project_id")
+    await _assert_user_owns_flowtask_project_async(user_id, src_pid)
+
+    # creator 锁回原值（防止伪造）
+    body["creator"] = original.get("creator") or user_id
+    # users 改写约束：若 body 含 users，必须仍包含 user_id
+    if "users" in body:
+        u = body.get("users")
+        if not isinstance(u, list):
+            raise HTTPException(status_code=400, detail="users 必须为数组")
+        norm = [str(x) for x in u if x is not None and str(x).strip()]
+        if user_id not in norm:
+            raise HTTPException(
+                status_code=400,
+                detail="不能从 users 中移除自己（会导致 task 对当前用户不可见）",
+            )
+        body["users"] = norm
+
+    # 不要让前端跨项目移动从 update_tasks 偷过去
+    body["project_id"] = src_pid
+
+    try:
+        result = await update_task_in_flowtask(body, origin=_collect_origin_headers(request))
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"FlowTask update_tasks 失败: {e}")
+    return result
+
+
+@router.post("/api/flowtask/delete_task")
+async def delete_flowtask_task(
+    request: Request,
+    user_id: str = Depends(get_current_user_id),
+):
+    """删除任务：body {"task_id": "..."}；owner 校验 task 所在项目。"""
+    body: dict = {}
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="body 必须为 JSON 对象")
+    tid = str(body.get("task_id") or "").strip()
+    if not tid:
+        raise HTTPException(status_code=400, detail="task_id 不能为空")
+
+    try:
+        original = await get_task_by_id_from_flowtask(tid)
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"FlowTask 服务暂不可用: {e}")
+    if not isinstance(original, dict):
+        raise HTTPException(status_code=404, detail="任务不存在")
+    src_pid = str(original.get("project_id") or "").strip()
+    if src_pid:
+        await _assert_user_owns_flowtask_project_async(user_id, src_pid)
+
+    try:
+        result = await delete_task_in_flowtask(tid, origin=_collect_origin_headers(request))
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"FlowTask delete_task 失败: {e}")
+    return result
+
+
+@router.post("/api/flowtask/move_task_to_project")
+async def move_flowtask_task(
+    request: Request,
+    user_id: str = Depends(get_current_user_id),
+):
+    """跨项目移动子树：body {"task_id","target_project_id","global_position"?}；
+    源 + 目标项目均做 owner 校验。"""
+    body: dict = {}
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="body 必须为 JSON 对象")
+    tid = str(body.get("task_id") or "").strip()
+    tpid = str(body.get("target_project_id") or "").strip()
+    if not tid:
+        raise HTTPException(status_code=400, detail="task_id 不能为空")
+    if not tpid:
+        raise HTTPException(status_code=400, detail="target_project_id 不能为空")
+    gp = body.get("global_position")
+    if gp is not None and not isinstance(gp, dict):
+        raise HTTPException(status_code=400, detail="global_position 必须为对象")
+
+    try:
+        original = await get_task_by_id_from_flowtask(tid)
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"FlowTask 服务暂不可用: {e}")
+    if not isinstance(original, dict):
+        raise HTTPException(status_code=404, detail="任务不存在")
+    src_pid = str(original.get("project_id") or "").strip()
+    if src_pid:
+        await _assert_user_owns_flowtask_project_async(user_id, src_pid)
+    await _assert_user_owns_flowtask_project_async(user_id, tpid)
+
+    try:
+        result = await move_task_to_project_in_flowtask(
+            tid, tpid, global_position=gp, origin=_collect_origin_headers(request)
+        )
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"FlowTask move_task_to_project 失败: {e}")
+    return result
+
+
+@router.websocket("/api/flowtask/ws/project/{project_id}")
+async def flowtask_proxy_websocket(websocket: WebSocket, project_id: str):
+    """把浏览器 WebSocket 双向转发到 FlowTaskServer 的 /api/ws/project/{pid}。
+    照抄 flowdoc_proxy_websocket 结构：query 取 access_token → 解析 user_id → owner 校验 → connect 上游。"""
+    query_string = (websocket.scope.get("query_string") or b"").decode("utf-8")
+    qs_pairs = []
+    token: Optional[str] = None
+    for part in query_string.split("&"):
+        if not part:
+            continue
+        if "=" in part:
+            k, v = part.split("=", 1)
+            v_dec = unquote(v)
+            if k == "access_token":
+                token = v_dec
+            qs_pairs.append((k, v_dec))
+        else:
+            qs_pairs.append((part, ""))
+
+    user_id: Optional[str] = None
+    if token and app_state.redis_client_user is not None:
+        try:
+            user_id = get_user_id_from_token(token, app_state.redis_client_user)
+        except Exception:
+            user_id = None
+    if not user_id:
+        await websocket.close(code=4401, reason="Missing or invalid access_token (query)")
+        return
+
+    pid = str(project_id or "").strip()
+    if not pid:
+        await websocket.close(code=4400, reason="missing project_id")
+        return
+    try:
+        owned = await _fetch_user_flowtask_project_id_set(user_id)
+    except Exception:
+        owned = None
+    if owned is None:
+        await websocket.close(code=1011, reason="FlowTask unavailable")
+        return
+    if pid not in owned:
+        await websocket.close(code=4403, reason="Project not found or access denied")
+        return
+
+    base_url = FLOWTASK_SERVER_URL
+    if not base_url:
+        await websocket.close(code=1011, reason="FLOWTASK_SERVER_URL not configured")
+        return
+    upstream_url = _get_flowtask_ws_url(base_url, pid)
+    if qs_pairs:
+        upstream_url = upstream_url + "?" + urlencode(qs_pairs)
+
+    try:
+        import websockets
+    except ImportError:
+        await websocket.close(code=1011, reason="websockets package required for FlowTask proxy")
+        return
+
+    extra_headers: Dict[str, str] = {}
+    if token and token.strip():
+        extra_headers["Authorization"] = f"Bearer {token.strip()}"
+
+    await websocket.accept()
+
+    async def run_proxy():
+        remote = None
+        try:
+            remote = await websockets.connect(
+                upstream_url,
+                extra_headers=extra_headers if extra_headers else None,
+            )
+            closed = asyncio.Event()
+
+            async def from_client():
+                try:
+                    while not closed.is_set():
+                        msg = await websocket.receive()
+                        if msg.get("type") == "websocket.disconnect":
+                            break
+                        if msg.get("type") == "websocket.receive":
+                            if "bytes" in msg:
+                                await remote.send(msg["bytes"])
+                            elif "text" in msg:
+                                await remote.send(msg["text"])
+                except WebSocketDisconnect:
+                    pass
+                except Exception:
+                    pass
+                finally:
+                    closed.set()
+                    if remote and not remote.closed:
+                        await remote.close()
+
+            async def from_remote():
+                try:
+                    while not closed.is_set() and remote and not remote.closed:
+                        try:
+                            message = await asyncio.wait_for(remote.recv(), timeout=1.0)
+                            if isinstance(message, bytes):
+                                await websocket.send_bytes(message)
+                            else:
+                                await websocket.send_text(message)
+                        except asyncio.TimeoutError:
+                            continue
+                except Exception:
+                    pass
+                finally:
+                    closed.set()
+
+            await asyncio.gather(from_client(), from_remote())
+        except WebSocketDisconnect:
+            pass
+        except Exception as e:
+            logging.getLogger(__name__).exception(
+                "flowtask ws proxy error (check FLOWTASK_SERVER_URL, shared Redis): %s", e,
+            )
+        finally:
+            if remote and not remote.closed:
+                await remote.close()
+            try:
+                await websocket.close()
+            except Exception:
+                pass
+
+    await run_proxy()

@@ -167,6 +167,23 @@
   min-height: 0;
 }
 
+/* 任务规划 Tab：FlowChart 需要确定的宽高，所以这个 panel 占满 body */
+.flowtask-project-detail-panel--graph {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--color-bg);
+}
+.flowtask-project-detail-panel--graph[hidden] {
+  display: none;
+}
+.flowtask-project-detail-body:has(> .flowtask-project-detail-panel--graph:not([hidden])) {
+  /* graph 模式下 body 不再 scroll / 不再 padding；让 panel 自己占满 */
+  padding: 0;
+  overflow: hidden;
+}
+
 .flowtask-project-detail-section--panel {
   margin-bottom: 0;
 }
@@ -175,6 +192,7 @@
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  position: relative;
   /* Tab 与正文之间也拉开一档，整体「离顶」更明显 */
   padding: calc(var(--space-content, 2rem) + 1.5rem) 18px 28px;
 }

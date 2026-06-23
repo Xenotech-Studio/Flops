@@ -5,6 +5,7 @@ FlowTask HTTP 客户端
 import httpx
 import logging
 import os
+from typing import Optional
 
 logger = logging.getLogger(__name__)
 
@@ -15,26 +16,59 @@ try:
 except ImportError:
     FLOWTASK_SERVER_URL = os.getenv("FLOWTASK_SERVER_URL", "http://127.0.0.1:9999")
 
-async def get_tasks_from_flowtask(user_id: str, access_token: str, project_id: str = None):
+
+def _origin_headers_from(origin: Optional[dict]) -> dict:
+    """把 caller 抓到的 X-Origin-* 透传头打包，便于上游把 WS 广播 origin 还原。
+    origin 可来自 Flops 请求头（X-Client-Instance-Id / Authorization 等转译），nil 时返回空 dict。"""
+    if not isinstance(origin, dict):
+        return {}
+    out: dict = {}
+    for k, v in origin.items():
+        if not isinstance(k, str):
+            continue
+        if not (k.lower().startswith("x-origin-") or k.lower() in {"x-client-instance-id", "authorization"}):
+            continue
+        if v is None:
+            continue
+        sv = str(v).strip()
+        if sv:
+            out[k] = sv
+    return out
+
+
+async def get_tasks_from_flowtask(
+    user_id: str,
+    access_token: str,
+    project_id: Optional[str] = None,
+    *,
+    task_id: Optional[str] = None,
+    include_archived: bool = False,
+):
     """
     从 FlowTaskServer 获取任务列表
-    
+
     Args:
         user_id: 用户ID
         access_token: 访问令牌
         project_id: 项目ID（可选）
-    
+        task_id: 仅获取该任务（可选；命中时返回长度为 0/1 的列表）
+        include_archived: 为 True 时包含已归档项目内任务
+
     Returns:
         list: 任务列表
     """
     async with httpx.AsyncClient(trust_env=False) as client:
         params = {
             "user_id": user_id,
-            "access_token": access_token
+            "access_token": access_token,
         }
         if project_id:
             params["project_id"] = project_id
-        
+        if task_id:
+            params["task_id"] = task_id
+        if include_archived:
+            params["include_archived"] = "1"
+
         try:
             response = await client.get(
                 f"{FLOWTASK_SERVER_URL}/api/tasks",
@@ -47,6 +81,221 @@ async def get_tasks_from_flowtask(user_id: str, access_token: str, project_id: s
             return tasks
         except httpx.HTTPError as e:
             logger.error(f"调用 FlowTaskServer API 失败: {e}")
+            raise Exception(f"无法连接到 FlowTaskServer: {str(e)}")
+
+
+async def get_task_by_id_from_flowtask(task_id: str) -> Optional[dict]:
+    """
+    仅按 task_id 查单任务（GET /api/tasks?task_id=...）。
+    不传 user_id/access_token：上游 user_id 过滤会把 task.users 不含调用者的协作任务误杀，
+    故在 Flops 端归属校验完成（owner of task.project_id）后再调；与 get_project_from_flowtask 同思路。
+    """
+    tid = str(task_id or "").strip()
+    if not tid:
+        raise ValueError("task_id 不能为空")
+    async with httpx.AsyncClient(trust_env=False) as client:
+        try:
+            response = await client.get(
+                f"{FLOWTASK_SERVER_URL}/api/tasks",
+                params={"task_id": tid, "include_archived": "1"},
+                timeout=10.0,
+            )
+            response.raise_for_status()
+            data = response.json()
+            if isinstance(data, list) and data:
+                first = data[0]
+                if isinstance(first, dict):
+                    return first
+            return None
+        except httpx.HTTPError as e:
+            logger.error(f"调用 FlowTaskServer GET /api/tasks 失败: {e}")
+            raise Exception(f"无法连接到 FlowTaskServer: {str(e)}")
+
+
+async def add_task_in_flowtask(task: dict, *, origin: Optional[dict] = None) -> dict:
+    """
+    在 FlowTaskServer 新建任务（POST /api/add_task）。
+    上游零鉴权，调用方需在 Flops 路由层完成项目归属校验并补好 users/creator。
+    origin: 由上层从 Flops 请求头抽取的 Authorization/X-Client-Instance-Id 等，转传给上游
+    用于 WS 广播 origin 字段（origin_user_id/origin_device_name/origin_token_hash/origin_client_instance_id）。
+    """
+    if not isinstance(task, dict):
+        raise ValueError("task 必须为 dict")
+    async with httpx.AsyncClient(trust_env=False) as client:
+        try:
+            response = await client.post(
+                f"{FLOWTASK_SERVER_URL}/api/add_task",
+                json=task,
+                headers=_origin_headers_from(origin),
+                timeout=10.0,
+            )
+            response.raise_for_status()
+            data = response.json() or {}
+            if not isinstance(data, dict):
+                raise Exception(f"FlowTaskServer 返回格式异常: {data!r}")
+            return data
+        except httpx.HTTPStatusError as e:
+            detail = ""
+            try:
+                detail = e.response.text
+            except Exception:
+                detail = ""
+            logger.error(
+                f"调用 FlowTaskServer add_task 失败: status={e.response.status_code} detail={detail}"
+            )
+            raise Exception(
+                f"FlowTaskServer add_task 失败 (HTTP {e.response.status_code}): {detail}"
+            )
+        except httpx.HTTPError as e:
+            logger.error(f"调用 FlowTaskServer API 失败: {e}")
+            raise Exception(f"无法连接到 FlowTaskServer: {str(e)}")
+
+
+async def update_task_in_flowtask(task_patch: dict, *, origin: Optional[dict] = None) -> dict:
+    """
+    更新任务（POST /api/update_tasks）。
+    注意：上游虽以 dict.update 合并入旧 task，但语义上 task_patch 仍按整体覆盖处理；
+    它会把传入的所有字段写到 task 上（除了上游强制忽略的 lastedited* 等时间戳）。
+    调用方须保证已做归属校验和 users/creator 约束。
+    """
+    if not isinstance(task_patch, dict):
+        raise ValueError("task_patch 必须为 dict")
+    if not str(task_patch.get("id") or "").strip():
+        raise ValueError("task_patch.id 必填")
+    async with httpx.AsyncClient(trust_env=False) as client:
+        try:
+            response = await client.post(
+                f"{FLOWTASK_SERVER_URL}/api/update_tasks",
+                json=task_patch,
+                headers=_origin_headers_from(origin),
+                timeout=10.0,
+            )
+            response.raise_for_status()
+            data = response.json() or {}
+            if not isinstance(data, dict):
+                raise Exception(f"FlowTaskServer 返回格式异常: {data!r}")
+            return data
+        except httpx.HTTPStatusError as e:
+            detail = ""
+            try:
+                detail = e.response.text
+            except Exception:
+                detail = ""
+            logger.error(
+                f"调用 FlowTaskServer update_tasks 失败: status={e.response.status_code} detail={detail}"
+            )
+            raise Exception(
+                f"FlowTaskServer update_tasks 失败 (HTTP {e.response.status_code}): {detail}"
+            )
+        except httpx.HTTPError as e:
+            logger.error(f"调用 FlowTaskServer API 失败: {e}")
+            raise Exception(f"无法连接到 FlowTaskServer: {str(e)}")
+
+
+async def delete_task_in_flowtask(task_id: str, *, origin: Optional[dict] = None) -> dict:
+    """软删除任务（POST /api/delete_task）。"""
+    tid = str(task_id or "").strip()
+    if not tid:
+        raise ValueError("task_id 不能为空")
+    async with httpx.AsyncClient(trust_env=False) as client:
+        try:
+            response = await client.post(
+                f"{FLOWTASK_SERVER_URL}/api/delete_task",
+                json={"task_id": tid},
+                headers=_origin_headers_from(origin),
+                timeout=10.0,
+            )
+            response.raise_for_status()
+            data = response.json() or {}
+            if not isinstance(data, dict):
+                raise Exception(f"FlowTaskServer 返回格式异常: {data!r}")
+            return data
+        except httpx.HTTPStatusError as e:
+            detail = ""
+            try:
+                detail = e.response.text
+            except Exception:
+                detail = ""
+            logger.error(
+                f"调用 FlowTaskServer delete_task 失败: status={e.response.status_code} detail={detail}"
+            )
+            raise Exception(
+                f"FlowTaskServer delete_task 失败 (HTTP {e.response.status_code}): {detail}"
+            )
+        except httpx.HTTPError as e:
+            logger.error(f"调用 FlowTaskServer API 失败: {e}")
+            raise Exception(f"无法连接到 FlowTaskServer: {str(e)}")
+
+
+async def move_task_to_project_in_flowtask(
+    task_id: str,
+    target_project_id: str,
+    *,
+    global_position: Optional[dict] = None,
+    origin: Optional[dict] = None,
+) -> dict:
+    """跨项目移动任务子树（POST /api/move_task_to_project）。"""
+    tid = str(task_id or "").strip()
+    tpid = str(target_project_id or "").strip()
+    if not tid:
+        raise ValueError("task_id 不能为空")
+    if not tpid:
+        raise ValueError("target_project_id 不能为空")
+    body: dict = {"task_id": tid, "target_project_id": tpid}
+    if isinstance(global_position, dict):
+        body["global_position"] = global_position
+    async with httpx.AsyncClient(trust_env=False) as client:
+        try:
+            response = await client.post(
+                f"{FLOWTASK_SERVER_URL}/api/move_task_to_project",
+                json=body,
+                headers=_origin_headers_from(origin),
+                timeout=15.0,
+            )
+            response.raise_for_status()
+            data = response.json() or {}
+            if not isinstance(data, dict):
+                raise Exception(f"FlowTaskServer 返回格式异常: {data!r}")
+            return data
+        except httpx.HTTPStatusError as e:
+            detail = ""
+            try:
+                detail = e.response.text
+            except Exception:
+                detail = ""
+            logger.error(
+                f"调用 FlowTaskServer move_task_to_project 失败: status={e.response.status_code} detail={detail}"
+            )
+            raise Exception(
+                f"FlowTaskServer move_task_to_project 失败 (HTTP {e.response.status_code}): {detail}"
+            )
+        except httpx.HTTPError as e:
+            logger.error(f"调用 FlowTaskServer API 失败: {e}")
+            raise Exception(f"无法连接到 FlowTaskServer: {str(e)}")
+
+
+async def allocate_task_ids_from_flowtask(count: int = 1) -> list:
+    """从 FlowTaskServer 预分配若干 UUID v4 任务 ID（GET /api/allocate_task_ids?count=N），1–50。"""
+    n = int(count or 1)
+    if n < 1:
+        n = 1
+    if n > 50:
+        n = 50
+    async with httpx.AsyncClient(trust_env=False) as client:
+        try:
+            response = await client.get(
+                f"{FLOWTASK_SERVER_URL}/api/allocate_task_ids",
+                params={"count": n},
+                timeout=10.0,
+            )
+            response.raise_for_status()
+            data = response.json() or {}
+            ids = data.get("ids") if isinstance(data, dict) else None
+            if not isinstance(ids, list):
+                raise Exception(f"FlowTaskServer 返回格式异常: {data!r}")
+            return [str(x) for x in ids if x]
+        except httpx.HTTPError as e:
+            logger.error(f"调用 FlowTaskServer allocate_task_ids 失败: {e}")
             raise Exception(f"无法连接到 FlowTaskServer: {str(e)}")
 
 async def get_projects_from_flowtask(
