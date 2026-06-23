@@ -16452,8 +16452,10 @@ async def chat_stream(
                     status_code=400, detail="continue_agent only applies when the last turn is assistant or tool"
                 )
             messages = list(messages)
-            if last_role == "assistant":
+            if last_role == "assistant" and not messages[i].get("tool_calls"):
                 # 不写入 Redis isMeta+ZWSP；只在对 LLM 的 wire 中追加（见下方 build_llm_messages 之后）
+                # 排除 assistant.tool_calls：那条之后正常会跟 tool result，再注 ZWSP 会被夹到
+                # tool 段尾巴，DeepSeek 字面读成"用户发空消息"。
                 inject_zwsp_user_for_llm = True
             current_timestamp = datetime.now().isoformat()
             conversation["messages"] = messages
@@ -16483,7 +16485,8 @@ async def chat_stream(
                 raise HTTPException(status_code=400, detail="internal_resume: no resumable message")
             last_role = messages[i].get("role")
             messages = list(messages)
-            if last_role == "assistant":
+            if last_role == "assistant" and not messages[i].get("tool_calls"):
+                # 同 continue_agent：assistant.tool_calls 后还要走 tool 回合，不能注 ZWSP
                 inject_zwsp_user_for_llm = True
             logger.info(
                 f"[{request_id}] {get_time_offset(request_start_time)} internal_resume: "
