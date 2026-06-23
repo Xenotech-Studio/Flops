@@ -1,7 +1,8 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { useAuthContext } from '../userSystem/app/index.js';
-import { ToolBlockRenderer, ReadPagesNiceResult, FlowDocItemMetaProvider } from '../flops-chat-ui';
+import { ToolBlockRenderer, ReadPagesNiceResult, FlowDocItemMetaProvider, deriveKAgentFromBlob, wrapKAgentForWire, base64ToBytes } from '../flops-chat-ui';
+import { getTransportPubkey } from '../userSystem/index.js';
 import '../flops-chat-ui/chat-ui.css';
 import './ToolTest.css';
 import { mergeToolResultChunk } from '../flops-chat-ui/utils/toolResultPatch.js';
@@ -220,13 +221,24 @@ async function runToolTestStream({
   onError,
   signal,
   onAborted,
+  extraBody = null,   // 合并进 POST body 的额外顶层字段（如 bound_agent_id）
+  extraHeaders = null, // 合并进 HTTP headers 的字段（如 X-Flops-K-Agent-Wire）
 }) {
-  const requestPayload = { domain_path: domainPath, tool_name: toolName, arguments: args ?? {} };
+  const requestPayload = {
+    domain_path: domainPath,
+    tool_name: toolName,
+    arguments: args ?? {},
+    ...(extraBody && typeof extraBody === 'object' ? extraBody : {}),
+  };
   let res;
   try {
     res = await fetch(`${API_BASE}/tools/test/stream`, {
       method: 'POST',
-      headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+      headers: {
+        ...getAuthHeaders(),
+        'Content-Type': 'application/json',
+        ...(extraHeaders && typeof extraHeaders === 'object' ? extraHeaders : {}),
+      },
       body: JSON.stringify(requestPayload),
       signal,
     });
@@ -1439,6 +1451,13 @@ function MemoryRecallTestPanel({ domainPath, toolName, getAuthHeaders, paramsSid
   const stored = getStoredParams('memory_recall');
   const [query, setQuery] = useState(stored.query ?? '');
   const [url, setUrl] = useState(stored.url ?? '');
+  const [agentIds, setAgentIds] = useState([]);
+  const [selectedAgent, setSelectedAgent] = useState(stored.agentId ?? '');
+  const [agentProfile, setAgentProfile] = useState(null); // { agent_id, encrypted, k_agent_blob, ... }
+  const [agentProfileLoading, setAgentProfileLoading] = useState(false);
+  const [kUserB64, setKUserB64] = useState(() => {
+    try { return window.localStorage?.getItem('flops_kUser') || ''; } catch { return ''; }
+  });
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState(null);
   const [error, setError] = useState(null);
@@ -1447,25 +1466,82 @@ function MemoryRecallTestPanel({ domainPath, toolName, getAuthHeaders, paramsSid
   const streamedRequestJson = useStreamRequestJson(lastRequest, loading);
   const streamAcRef = useRef(null);
 
+  // 拉 agent 列表
   useEffect(() => {
-    setStoredParams('memory_recall', { query, url });
-  }, [query, url]);
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await fetch(`${API_BASE}/agentf/agent-ids`, { headers: getAuthHeaders() });
+        if (!res.ok || cancelled) return;
+        const data = await res.json();
+        const ids = Array.isArray(data?.agent_ids) ? data.agent_ids : [];
+        setAgentIds(ids);
+        // 默认选中：localStorage 里存的（如有），否则首个
+        if (!selectedAgent && ids.length > 0) setSelectedAgent(ids[0]);
+      } catch {
+        /* ignore */
+      }
+    })();
+    return () => { cancelled = true; };
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // 选中 agent 后拉 profile（拿 encrypted 标记 + k_agent_blob）
+  useEffect(() => {
+    if (!selectedAgent) { setAgentProfile(null); return; }
+    let cancelled = false;
+    setAgentProfileLoading(true);
+    (async () => {
+      try {
+        const res = await fetch(`${API_BASE}/agent/profile?agent_id=${encodeURIComponent(selectedAgent)}`, { headers: getAuthHeaders() });
+        if (!res.ok || cancelled) { setAgentProfile(null); return; }
+        const data = await res.json();
+        if (!cancelled) setAgentProfile(data || null);
+      } catch {
+        if (!cancelled) setAgentProfile(null);
+      } finally {
+        if (!cancelled) setAgentProfileLoading(false);
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [selectedAgent, getAuthHeaders]);
+
+  useEffect(() => {
+    setStoredParams('memory_recall', { query, url, agentId: selectedAgent });
+  }, [query, url, selectedAgent]);
+
+  const isEncryptedAgent = !!(agentProfile && agentProfile.encrypted);
+  const hasKAgentBlob = !!(agentProfile && agentProfile.k_agent_blob);
+  const kUserMissing = isEncryptedAgent && !kUserB64.trim();
+  const submitDisabled = !selectedAgent || kUserMissing;
 
   const handleSubmit = async (e) => {
     e.preventDefault();
     const q = query.trim();
     const u = url.trim();
-    if (q && u) {
-      setError('query 与 url 互斥，请只填一个');
-      return;
+    if (q && u) { setError('query 与 url 互斥，请只填一个'); return; }
+    if (!q && !u) { setError('请填写 query 或 url 其一'); return; }
+    if (!selectedAgent) { setError('请选择一个 agent'); return; }
+
+    let extraHeaders = null;
+    if (isEncryptedAgent && hasKAgentBlob) {
+      try {
+        const kUserBytes = base64ToBytes(kUserB64.trim());
+        if (!kUserBytes || kUserBytes.length !== 32) throw new Error('K_user 不是 32 字节');
+        const kAgentBytes = deriveKAgentFromBlob(agentProfile.k_agent_blob, kUserBytes);
+        const pubPem = await getTransportPubkey();
+        if (!pubPem) throw new Error('拿不到 transport pubkey');
+        const wireB64 = wrapKAgentForWire(kAgentBytes, pubPem);
+        extraHeaders = { 'X-Flops-K-Agent-Wire': wireB64 };
+      } catch (cryptoErr) {
+        setError(`K_agent 派生 / 打包失败：${cryptoErr?.message || cryptoErr}`);
+        return;
+      }
     }
-    if (!q && !u) {
-      setError('请填写 query 或 url 其一');
-      return;
-    }
+
     const args = {};
     if (q) args.query = q;
     if (u) args.url = u;
+
     setError(null);
     setResult(null);
     setLastRequest({ domain_path: domainPath, tool_name: toolName, arguments: args });
@@ -1491,6 +1567,8 @@ function MemoryRecallTestPanel({ domainPath, toolName, getAuthHeaders, paramsSid
         setError(msg);
         setLoading(false);
       },
+      extraBody: { bound_agent_id: selectedAgent },
+      extraHeaders,
     });
   };
 
@@ -1504,10 +1582,49 @@ function MemoryRecallTestPanel({ domainPath, toolName, getAuthHeaders, paramsSid
             <div className="tool-test-params-title">memory_recall</div>
             <form onSubmit={handleSubmit} className="tool-test-form">
               <p className="tool-test-form-hint">
-                query 与 url 二选一。query：自然语言问句（小模型抽关键词 + 跨记忆 grep）。
-                url：直接读某记忆文件全文，路径与命中 source 一致（例如
-                <code>{'flops-memory://{agent}/MEMORY.md'}</code> 或 <code>conversation:{'{cid}'}/memory_impressions</code>）。
+                从当前 user 的某个 agent 的可检索记忆里 grep。query：自然语言问句（小模型抽关键词 + 跨记忆 grep）。
+                url：直接读某记忆文件全文（与命中 source 同款路径）。
               </p>
+
+              <label>
+                <span>Agent</span>
+                <select
+                  value={selectedAgent}
+                  onChange={(e) => setSelectedAgent(e.target.value)}
+                >
+                  {agentIds.length === 0 && <option value="">（加载中…）</option>}
+                  {agentIds.map((aid) => (
+                    <option key={aid} value={aid}>{aid}</option>
+                  ))}
+                </select>
+              </label>
+              {selectedAgent && (
+                <p className="tool-test-form-hint" style={{ marginTop: '-6px' }}>
+                  {agentProfileLoading
+                    ? '加载 agent profile…'
+                    : isEncryptedAgent
+                      ? <span><span style={{ color: '#b06b00' }}>● 加密 agent</span>（需要 K_user 才能解记忆）</span>
+                      : <span><span style={{ color: '#7a7' }}>● 明文 agent</span></span>
+                  }
+                </p>
+              )}
+
+              <label>
+                <span>K_user (base64, 32 字节解码后)</span>
+                <input
+                  type="password"
+                  value={kUserB64}
+                  onChange={(e) => setKUserB64(e.target.value)}
+                  placeholder="登录本机时自动填；加密 agent 必填"
+                  autoComplete="off"
+                />
+              </label>
+              {kUserMissing && (
+                <p className="tool-test-form-hint" style={{ color: '#c33' }}>
+                  当前选中是加密 agent，必须提供 K_user 才能跑 memory_recall（否则记忆字段解不出来，命中空集）。
+                </p>
+              )}
+
               <label>
                 <span>query（与 url 互斥）</span>
                 <textarea
@@ -1524,17 +1641,15 @@ function MemoryRecallTestPanel({ domainPath, toolName, getAuthHeaders, paramsSid
                   type="text"
                   value={url}
                   onChange={(e) => setUrl(e.target.value)}
-                  placeholder="flops-memory://default/MEMORY.md"
+                  placeholder={selectedAgent ? `flops-memory://${selectedAgent}/MEMORY.md` : 'flops-memory://default/MEMORY.md'}
                   disabled={!!query.trim()}
                 />
               </label>
-              <p className="tool-test-form-hint">
-                测试入口绑定 agent = 当前用户的首个 agent（用户分组下的字母序首条）；与正式对话用 conv.bound_agent_id 解析不同。
-              </p>
+
               <ToolTestSubmitRow
                 loading={loading}
                 loadingLabel="检索中…"
-                idleLabel="执行"
+                idleLabel={submitDisabled ? '需选 agent / 填 K_user' : '执行'}
                 onStop={() => interruptToolTestStream(getAuthHeaders, streamAcRef)}
               />
             </form>
