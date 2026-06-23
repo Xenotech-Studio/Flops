@@ -2,7 +2,7 @@ import { useState, useEffect, useRef, useCallback } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { useAuthContext } from '../userSystem/app/index.js';
 import { ToolBlockRenderer, ReadPagesNiceResult, FlowDocItemMetaProvider, deriveKAgentFromBlob, wrapKAgentForWire, base64ToBytes } from '../flops-chat-ui';
-import { getTransportPubkey } from '../userSystem/index.js';
+import { getTransportPubkey, getStorage } from '../userSystem/index.js';
 import '../flops-chat-ui/chat-ui.css';
 import './ToolTest.css';
 import { mergeToolResultChunk } from '../flops-chat-ui/utils/toolResultPatch.js';
@@ -1455,9 +1455,11 @@ function MemoryRecallTestPanel({ domainPath, toolName, getAuthHeaders, paramsSid
   const [selectedAgent, setSelectedAgent] = useState(stored.agentId ?? '');
   const [agentProfile, setAgentProfile] = useState(null); // { agent_id, encrypted, k_agent_blob, ... }
   const [agentProfileLoading, setAgentProfileLoading] = useState(false);
-  const [kUserB64, setKUserB64] = useState(() => {
-    try { return window.localStorage?.getItem('flops_kUser') || ''; } catch { return ''; }
-  });
+  // K_user 从本机 user storage 静默读，不暴露给用户编辑——加密 agent 必须先在
+  // FlopsWeb 完成 Phase 1 加密登录把 K_user 持久化才能解记忆。
+  const kUserB64 = (() => {
+    try { return getStorage().getKUser() || ''; } catch { return ''; }
+  })();
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState(null);
   const [error, setError] = useState(null);
@@ -1609,19 +1611,9 @@ function MemoryRecallTestPanel({ domainPath, toolName, getAuthHeaders, paramsSid
                 </p>
               )}
 
-              <label>
-                <span>K_user (base64, 32 字节解码后)</span>
-                <input
-                  type="password"
-                  value={kUserB64}
-                  onChange={(e) => setKUserB64(e.target.value)}
-                  placeholder="登录本机时自动填；加密 agent 必填"
-                  autoComplete="off"
-                />
-              </label>
               {kUserMissing && (
                 <p className="tool-test-form-hint" style={{ color: '#c33' }}>
-                  当前选中是加密 agent，必须提供 K_user 才能跑 memory_recall（否则记忆字段解不出来，命中空集）。
+                  未登录加密，无法查询加密 agent 记忆——请先在 FlopsWeb 完成 Phase 1 加密登录（把 K_user 写进本机 localStorage）后再回来。
                 </p>
               )}
 
@@ -1649,7 +1641,13 @@ function MemoryRecallTestPanel({ domainPath, toolName, getAuthHeaders, paramsSid
               <ToolTestSubmitRow
                 loading={loading}
                 loadingLabel="检索中…"
-                idleLabel={submitDisabled ? '需选 agent / 填 K_user' : '执行'}
+                idleLabel={
+                  !selectedAgent
+                    ? '需选 agent'
+                    : kUserMissing
+                      ? '未登录加密'
+                      : '执行'
+                }
                 onStop={() => interruptToolTestStream(getAuthHeaders, streamAcRef)}
               />
             </form>
