@@ -4661,8 +4661,9 @@ async def api_executor_compatibility():
 
 @app.get("/api/tools/catalog")
 async def get_tools_catalog(user_id: str = Depends(get_current_user_id)):
-    """获取工具包目录（树状列表用），不包含根路径、含各工具名与描述。"""
-    catalog = get_tool_catalog_json(include_root=False, include_parameters=False)
+    """获取工具包目录（树状列表用），含 /tools 根包（memory_recall / ask_user_question
+    等根级工具住这），含各工具名与描述。"""
+    catalog = get_tool_catalog_json(include_root=True, include_parameters=False)
     return catalog
 
 
