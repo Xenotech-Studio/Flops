@@ -1653,6 +1653,18 @@ def _run_compaction_worker_sync(
     if not conv:
         return "skip:no_conversation"
 
+    # contextvar fence: 加密 conv 在 worker 线程里必须能拿到 K_conv，否则 load_merged
+    # 已经把 messages 留成 ciphertext sentinel 形态，喂给 LLM 出来的会是"对没法识别的
+    # 文本做总结"——错误摘要静默落库。
+    # asyncio.to_thread 用 contextvars.copy_context() 透传上下文是当前 Python（3.9+）
+    # 的契约，但没文档保证未来不变；这里硬 assert 让破坏者立即 crash 而不是静默劣化。
+    if conv.get("encrypted"):
+        from .crypto_context import get_active_kconv
+        assert get_active_kconv() is not None, (
+            "K_conv missing in compaction worker — contextvars broken "
+            "(asyncio.to_thread should copy_context); refusing to summarize ciphertext"
+        )
+
     prim = max(0, int(primary_system_l1_chars))
     tools = max(0, int(tools_schema_l1_chars))
 
