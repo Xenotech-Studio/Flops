@@ -3006,25 +3006,33 @@ async def execute_tool(
             elif function_name == "memory_recall":
                 q = ""
                 u = ""
+                _explicit_aid = ""
                 if isinstance(arguments, dict):
                     q = str(arguments.get("query") or "").strip()
                     u = str(arguments.get("url") or "").strip()
+                    # 工具测试页透传的 bound_agent_id（test endpoint 写进来）；
+                    # pop 掉避免泄漏到 handler 实参
+                    _explicit_aid = str(arguments.pop("_test_bound_agent_id", "") or "").strip()
                 main_model_id = get_conversation_model(user_id, conversation_id=conversation_id)
                 # 工具测试页用虚拟 conv（"tool-test" / "tool-test-inflight"），
-                # 拿不到真实 bound_agent_id。预解析该用户首个 agent 作为 override，
-                # 避免 resolve_conversation_bound_agent_id 把虚拟 conv 写回 Redis。
+                # 拿不到真实 bound_agent_id。优先用 test endpoint 透传的 _test_bound_agent_id；
+                # 没传则 fallback 用户首个 agent，避免 resolve_conversation_bound_agent_id
+                # 把虚拟 conv 写回 Redis。
                 _bound_override = ""
                 if conversation_id in ("tool-test", FLOPS_TOOL_TEST_INFLIGHT_CONVERSATION_ID):
-                    try:
-                        from agentf_system.storage import (
-                            ensure_user_has_at_least_one_agentf_soul,
-                            list_agentf_soul_agent_ids,
-                        )
-                        ensure_user_has_at_least_one_agentf_soul(redis_client_user, user_id)
-                        _ids = list_agentf_soul_agent_ids(redis_client_user, user_id) or []
-                        _bound_override = _ids[0] if _ids else "default"
-                    except Exception:
-                        _bound_override = "default"
+                    if _explicit_aid:
+                        _bound_override = _explicit_aid
+                    else:
+                        try:
+                            from agentf_system.storage import (
+                                ensure_user_has_at_least_one_agentf_soul,
+                                list_agentf_soul_agent_ids,
+                            )
+                            ensure_user_has_at_least_one_agentf_soul(redis_client_user, user_id)
+                            _ids = list_agentf_soul_agent_ids(redis_client_user, user_id) or []
+                            _bound_override = _ids[0] if _ids else "default"
+                        except Exception:
+                            _bound_override = "default"
                 result = await memory_recall_handler(
                     query=q,
                     url=u,
@@ -4699,6 +4707,36 @@ TOOLS_TESTABLE = frozenset({
 FLOPS_TOOL_TEST_INFLIGHT_CONVERSATION_ID = "tool-test-inflight"
 
 
+def _tool_test_setup_kagent_from_header(http_request: Request):
+    """读 X-Flops-K-Agent-Wire header → 解出 K_agent → set_active_kagent。
+    返回 contextvar token（None = header 没传）；caller 在 finally 里 clear。
+    形态跟 routers/agentf.py:_request_kagent_context 一致。"""
+    wire_b64 = (http_request.headers.get("X-Flops-K-Agent-Wire", "") or "").strip()
+    if not wire_b64:
+        return None
+    try:
+        from data_crypto.transport import decrypt_with_transport_priv
+        from conversation_system.crypto_context import set_active_kagent
+        kagent_bytes = decrypt_with_transport_priv(base64.b64decode(wire_b64))
+        if len(kagent_bytes) != 32:
+            raise ValueError(f"K_agent must be 32 bytes (got {len(kagent_bytes)})")
+        return set_active_kagent(kagent_bytes)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"X-Flops-K-Agent-Wire decrypt failed: {e}")
+
+
+def _tool_test_clear_kagent(token) -> None:
+    if token is None:
+        return
+    try:
+        from conversation_system.crypto_context import clear_active_kagent
+        clear_active_kagent(token)
+    except Exception:
+        pass
+
+
 @app.post("/api/tools/test")
 async def test_tool(
     body: dict,
@@ -4707,8 +4745,10 @@ async def test_tool(
 ):
     """
     执行单个工具调用（仅用于 Web 工具测试页）。
-    body: { "domain_path": "/tools/web_search", "tool_name": "search_engine", "arguments": {...} }
+    body: { "domain_path": "/tools/web_search", "tool_name": "search_engine",
+            "arguments": {...}, "bound_agent_id"?: str }
     仅允许 TOOLS_TESTABLE 中的工具。
+    可选 header: X-Flops-K-Agent-Wire（加密 agent 测试 memory_recall 时需要）。
     """
     domain_path = (body.get("domain_path") or "").strip()
     tool_name = (body.get("tool_name") or "").strip()
@@ -4719,11 +4759,19 @@ async def test_tool(
     arguments = body.get("arguments")
     if not isinstance(arguments, dict):
         arguments = {}
+    # 把 body.bound_agent_id 透传给 execute_tool 的 memory_recall 分支
+    _test_aid = (body.get("bound_agent_id") or "").strip()
+    if _test_aid:
+        arguments = {**arguments, "_test_bound_agent_id": _test_aid}
 
     if not domain_path or not tool_name:
         raise HTTPException(status_code=400, detail="domain_path and tool_name are required")
     if tool_name not in TOOLS_TESTABLE:
         raise HTTPException(status_code=400, detail=f"Tool {tool_name} is not testable via this API")
+
+    # 注：K_agent contextvar 在 FastAPI 每个请求独立 task 里活；task 结束自然消散，
+    # 这里多分支早 return 没显式 clear。stream 端点有统一的 event_stream 入口走 try/finally。
+    _tool_test_setup_kagent_from_header(http_request)
 
     # local_* 与 install/invoke skill 走 WebSocket 下发 run_tool，与对话/流式测试一致
     if tool_name.startswith("local_") or tool_name in ("install_skill_on_executor", "invoke_skill_on_executor"):
@@ -4996,11 +5044,19 @@ async def test_tool_stream(
     arguments = body.get("arguments")
     if not isinstance(arguments, dict):
         arguments = {}
+    # 把 body.bound_agent_id 透传给 execute_tool 的 memory_recall 分支
+    _test_aid = (body.get("bound_agent_id") or "").strip()
+    if _test_aid:
+        arguments = {**arguments, "_test_bound_agent_id": _test_aid}
 
     if not domain_path or not tool_name:
         raise HTTPException(status_code=400, detail="domain_path and tool_name are required")
     if tool_name not in TOOLS_TESTABLE:
         raise HTTPException(status_code=400, detail=f"Tool {tool_name} is not testable via this API")
+
+    # X-Flops-K-Agent-Wire header → 解 K_agent → 设 contextvar；event_stream 内
+    # finally 块兜底 clear（task 结束本来就会消散，这里求 hygiene）
+    _kagent_token = _tool_test_setup_kagent_from_header(http_request)
 
     # 与聊天一致：用当前请求的 Flops 登录凭证调 FlowDoc（工具测试使用虚拟 conversation_id，Redis 中无 flowdoc_auth_header）
     flops_auth_for_tool_test = (http_request.headers.get("Authorization") or "").strip() or None
@@ -5204,6 +5260,8 @@ async def test_tool_stream(
         except Exception as e:
             logger.exception("tools/test/stream %s.%s failed", domain_path, tool_name)
             yield f"data: {json.dumps({'type': 'tool_result', 'index': INDEX, 'tool_name': tool_name, 'result': {'success': False, 'error': str(e)}}, ensure_ascii=False)}\n\n"
+        finally:
+            _tool_test_clear_kagent(_kagent_token)
 
     return StreamingResponse(
         event_stream(),
