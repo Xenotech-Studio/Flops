@@ -72,9 +72,11 @@ const MIN_PARAMS_WIDTH = 240;
 const STORAGE_KEY_SELECTION = 'flops_tool_test_selection';
 const STORAGE_KEY_COLLAPSED = 'flops_tool_test_collapsed';
 
-/** 将 domain_path 转为 URL 段（去掉 /tools/ 前缀） */
+/** 将 domain_path 转为 URL 段（去掉 /tools/ 前缀）。根 "/tools" → "_root" 哨兵，
+ * 否则 URL 会出现双斜杠 /tools-test//memory_recall 而 react-router 无法匹配。 */
 function domainPathToSegment(domainPath) {
   if (!domainPath || typeof domainPath !== 'string') return '';
+  if (domainPath === '/tools') return '_root';
   const p = domainPath.replace(/^\/tools\/?/, '').replace(/^\/+/, '') || '';
   return p;
 }
@@ -82,6 +84,7 @@ function domainPathToSegment(domainPath) {
 /** 将 URL 段还原为 domain_path */
 function segmentToDomainPath(segment) {
   if (!segment || typeof segment !== 'string') return '';
+  if (segment === '_root') return '/tools';
   const decoded = decodeURIComponent(segment).replace(/^\/+/, '');
   return decoded ? `/tools/${decoded}` : '';
 }
