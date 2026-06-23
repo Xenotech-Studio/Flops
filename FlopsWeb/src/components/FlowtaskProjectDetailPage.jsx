@@ -4,6 +4,7 @@ import { Folder, FolderPlus, MessageSquare, Plus, Search } from 'lucide-react';
 import { getArchivedConversationIds } from '../utils/conversationArchiveStorage.js';
 import { decryptConvListTitles } from '../utils/convTitleDecrypt.js';
 import FlowtaskCreateFolderModal from './FlowtaskCreateFolderModal.jsx';
+import FlowtaskProjectGraphPanel from './FlowtaskProjectGraphPanel.jsx';
 import './FlowtaskProjectDetailPage.css';
 
 const API_BASE = '/api';
@@ -55,7 +56,7 @@ export default function FlowtaskProjectDetailPage({ projectId, getAuthHeaders, o
   const [folders, setFolders] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
-  /** @type {'conversations' | 'info'} */
+  /** @type {'conversations' | 'graph' | 'info'} */
   const [activeTab, setActiveTab] = useState('conversations');
   const [convSearch, setConvSearch] = useState('');
   const [createFolderOpen, setCreateFolderOpen] = useState(false);
@@ -266,6 +267,17 @@ export default function FlowtaskProjectDetailPage({ projectId, getAuthHeaders, o
               <button
                 type="button"
                 role="tab"
+                id="ft-proj-tab-graph"
+                aria-selected={activeTab === 'graph'}
+                aria-controls="ft-proj-panel-graph"
+                className={`flowtask-project-detail-tab${activeTab === 'graph' ? ' flowtask-project-detail-tab--active' : ''}`}
+                onClick={() => setActiveTab('graph')}
+              >
+                任务规划
+              </button>
+              <button
+                type="button"
+                role="tab"
                 id="ft-proj-tab-info"
                 aria-selected={activeTab === 'info'}
                 aria-controls="ft-proj-panel-info"
@@ -288,6 +300,18 @@ export default function FlowtaskProjectDetailPage({ projectId, getAuthHeaders, o
 
         {!loading && !error && project ? (
           <>
+            <div
+              id="ft-proj-panel-graph"
+              role="tabpanel"
+              aria-labelledby="ft-proj-tab-graph"
+              hidden={activeTab !== 'graph'}
+              className="flowtask-project-detail-panel flowtask-project-detail-panel--graph"
+            >
+              {activeTab === 'graph' ? (
+                <FlowtaskProjectGraphPanel projectId={String(projectId || '')} />
+              ) : null}
+            </div>
+
             <div
               id="ft-proj-panel-info"
               role="tabpanel"

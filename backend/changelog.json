@@ -3,6 +3,7 @@
     "version": "0.1.8",
     "date": "2026-06-04",
     "changes": [
+      "FlowTask 任务代理：FlopsWeb 项目详情页任务规划 tab 所需的任务 CRUD / WebSocket 透传 FlowTaskServer，owner 校验在网关",
       "LLM 路由改为每用户自配 key + 官方订阅：模型 id 引入 owner 命名空间(用户自己 / flops_official)做隔离、按 owner 解析对应供应商 key；新增供应商 key 增删改 + 连通性测试端点，admin 可设用户订阅档位(无 / 股东 / 创始人)，订阅模型由后台 key 支撑",
       "修复 admin 后台创建的用户登不进去：建用户时漏生成 SRP 凭据，改为服务端派生 salt/verifier/envelope 落库、不再存明文密码",
       "超长对话卡死无回复根治：上下文压缩改 token 计量、工具结果按新旧分级保真(老结果占位/图片只留最近几张)、压缩判定忽略随工具包抖动的系统开销，活跃摘要丢失时自动从归档恢复不再退化为全量",
