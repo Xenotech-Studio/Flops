@@ -36,6 +36,13 @@ except Exception:
     _get_proxy_url = lambda: None
     get_playwright_proxy = lambda: None
 
+# 进程外浏览器服务：Playwright 不再在本（多线程）进程内启动，改由独立 worker 子进程渲染，
+# 避免 fork 多线程进程导致的死锁（见 backend/tools/browser_service）。
+try:
+    from tools.browser_service.client import get_client as _get_browser_client
+except Exception:
+    _get_browser_client = None
+
 # 与搜索抽取共用同一模型与 Key 配置
 try:
     from tools.search_engine.engine_crawler import (
@@ -92,37 +99,26 @@ def _fetch_page(url: str) -> tuple[str, str | None]:
 
 
 def _fetch_page_via_browser(url: str, headless: bool = True) -> tuple[str, str | None]:
-    """用 Playwright 打开浏览器单页抓取 URL，返回 (html, error)。headless=True 时无需显示器，适合 Linux 服务器。"""
-    try:
-        from playwright.sync_api import sync_playwright
-    except ImportError:
-        return "", "未安装 playwright，请 pip install playwright && playwright install chromium"
-    try:
-        proxy = get_playwright_proxy()
-        with sync_playwright() as p:
-            try:
-                browser = p.chromium.launch(headless=headless, channel="chrome")
-            except Exception:
-                browser = p.chromium.launch(headless=headless)
-            try:
-                context = browser.new_context(
-                    user_agent=_USER_AGENT,
-                    viewport={"width": 1280, "height": 720},
-                    locale="zh-CN",
-                    proxy=proxy,
-                )
-                page = context.new_page()
-                page.goto(url, wait_until="domcontentloaded", timeout=_FETCH_TIMEOUT_SEC * 1000)
-                try:
-                    page.wait_for_load_state("load", timeout=_FETCH_TIMEOUT_SEC * 1000)
-                except Exception:
-                    pass
-                html = page.content()
-                return html, None
-            finally:
-                browser.close()
-    except Exception as e:
-        return "", str(e)
+    """经进程外浏览器服务渲染单页，返回 (html, error)。服务不可用时降级 HTTP。
+
+    同步接口（仅被同步的 read_page_with_goal 使用）：通过 client.render_sync 把渲染调度到
+    API 主事件循环执行，因此不可在事件循环线程内调用。不再在本进程内启动 Playwright。"""
+    client = _get_browser_client() if _get_browser_client else None
+    if client is not None:
+        try:
+            pages = client.render_sync(
+                [{"url": url}],
+                opts={"headless": headless, "proxy": get_playwright_proxy(),
+                      "want_preview": False, "timeout_ms": _FETCH_TIMEOUT_SEC * 1000},
+            )
+            page = pages[0] if pages else {}
+            if page.get("error"):
+                return "", page["error"]
+            return page.get("html") or "", None
+        except Exception as e:
+            logger.warning("browser service 渲染失败（sync），降级 HTTP: %s", e)
+    return _fetch_page(url)
+
 
 
 def _fetch_failed_reading(url: str, title: str, err: str) -> dict[str, Any]:
@@ -644,158 +640,103 @@ async def _read_pages_browser_per_tab(
     stream_sink: Callable[[dict], None] | None = None,
 ) -> list[tuple[str, dict[str, Any]]]:
     """
-    每 tab 一条协程：该 tab goto 完成后立刻跑该页的 LLM，不等待其它 tab 加载。
-    valid 每项为 (readings 结果键, url, title)。返回 [(result_key, 该项 readings 字典), ...]。
+    每 URL 一条协程：经进程外浏览器服务渲染，拿到 HTML 后立刻跑该页 LLM，不等待其它 URL。
+    valid 每项为 (readings 结果键, url, title)。浏览器服务不可用/异常时降级为 HTTP 抓取
+    （_fetch_page），保证可用性；不再在本进程内启动 Playwright（避免 fork 死锁）。
     """
-    try:
-        from playwright.async_api import async_playwright
-    except ImportError:
-        pairs = []
-        for rk, url, title in valid:
-            if stream_sink:
-                _emit_reading_entry(
-                    stream_sink,
-                    rk,
-                    _reading_placeholder(url, title, phase="opening"),
-                )
-            d = _fetch_failed_reading(url, title, "未安装 playwright")
-            d["loading"] = False
-            d["phase"] = "done"
-            pairs.append((rk, d))
-            _emit_reading_entry(stream_sink, rk, d)
-        return pairs
     if not valid:
         return []
+    client = _get_browser_client() if _get_browser_client else None
     proxy = get_playwright_proxy()
-    async with async_playwright() as p:
-        try:
-            browser = await p.chromium.launch(headless=headless, channel="chrome")
-        except Exception:
-            browser = await p.chromium.launch(headless=headless)
-        context = await browser.new_context(
-            user_agent=_USER_AGENT,
-            viewport={"width": 1280, "height": 720},
-            locale="zh-CN",
-            proxy=proxy,
-        )
-        try:
-            pages = [await context.new_page() for _ in valid]
+    want_preview = stream_sink is not None
 
-            async def tab_pipeline(slot: int) -> tuple[str, dict[str, Any]]:
-                result_key, url, title = valid[slot][0], valid[slot][1], valid[slot][2]
-                if stream_sink:
-                    _emit_reading_entry(
-                        stream_sink,
-                        result_key,
-                        _reading_placeholder(url, title, phase="opening"),
-                    )
-                page = pages[slot]
-                try:
-                    await page.goto(url, wait_until="domcontentloaded", timeout=_FETCH_TIMEOUT_SEC * 1000)
-                    early_preview: str | None = None
-                    if stream_sink:
-                        try:
-                            early_preview = await _playwright_page_preview_jpeg_data_url(page)
-                        except Exception:
-                            logger.debug("early page preview screenshot failed", exc_info=True)
-                        if early_preview:
-                            _emit_reading_entry(
-                                stream_sink,
-                                result_key,
-                                {
-                                    "url": url,
-                                    "title": title,
-                                    "page_preview_data_url": early_preview,
-                                    "loading": True,
-                                    "phase": "page_preview",
-                                    "summary": {},
-                                    "takeaway": {"answers": [], "quotes": []},
-                                    "links": [],
-                                    "error": "",
-                                },
-                            )
-                    try:
-                        await page.wait_for_load_state("load", timeout=_FETCH_TIMEOUT_SEC * 1000)
-                    except Exception:
-                        pass
-                    html = await page.content()
-                    final_preview: str | None = None
-                    try:
-                        final_preview = await _playwright_page_preview_jpeg_data_url(page)
-                    except Exception:
-                        logger.debug("final page preview screenshot failed", exc_info=True)
-                    preview_data_url = final_preview or early_preview
-                    if stream_sink and final_preview and (
-                        not early_preview or final_preview != early_preview
-                    ):
-                        _emit_reading_entry(
-                            stream_sink,
-                            result_key,
-                            {
-                                "url": url,
-                                "title": title,
-                                "page_preview_data_url": final_preview,
-                                "loading": True,
-                                "phase": "page_preview",
-                                "summary": {},
-                                "takeaway": {"answers": [], "quotes": []},
-                                "links": [],
-                                "error": "",
-                            },
-                        )
-                except Exception as e:
-                    failed = _fetch_failed_reading(url, title, str(e))
-                    failed["loading"] = False
-                    failed["phase"] = "done"
-                    _emit_reading_entry(stream_sink, result_key, failed)
-                    return (result_key, failed)
-                merged, streamed = await _async_read_and_links_merge(
-                    html,
-                    url,
-                    title,
-                    goal,
-                    max_text_chars=max_text_chars,
-                    api_key=api_key,
-                    model=model,
-                    litellm_api_base=litellm_api_base,
-                    summarizer_model_id=summarizer_model_id,
-                    stream_sink=stream_sink,
-                    result_key=result_key if stream_sink else None,
-                    page_preview_data_url=preview_data_url,
-                )
-                if preview_data_url:
-                    merged["page_preview_data_url"] = preview_data_url
-                if stream_sink:
-                    _emit_reading_entry(stream_sink, result_key, merged)
-                return (result_key, merged)
-
-            results = await asyncio.gather(
-                *[tab_pipeline(i) for i in range(len(valid))],
-                return_exceptions=True,
+    async def tab_pipeline(slot: int) -> tuple[str, dict[str, Any]]:
+        result_key, url, title = valid[slot][0], valid[slot][1], valid[slot][2]
+        if stream_sink:
+            _emit_reading_entry(
+                stream_sink, result_key,
+                _reading_placeholder(url, title, phase="opening"),
             )
-            out_pairs: list[tuple[str, dict[str, Any]]] = []
-            for i, r in enumerate(results):
-                result_key, url, title = valid[i][0], valid[i][1], valid[i][2]
-                if isinstance(r, BaseException):
-                    err_d = {
-                        "url": url,
-                        "title": title,
-                        "error": _read_err_prefix(summarizer_model_id, model) + str(r),
-                        "summarizer_model": _summarizer_label(summarizer_model_id, model),
-                        "summary": {},
-                        "takeaway": {"answers": [], "quotes": []},
-                        "links": [],
-                        "loading": False,
-                        "phase": "done",
-                    }
-                    _emit_reading_entry(stream_sink, result_key, err_d)
-                    out_pairs.append((result_key, err_d))
-                else:
-                    out_pairs.append(r)
-            return out_pairs
-        finally:
-            await context.close()
-            await browser.close()
+
+        preview_holder: dict[str, Any] = {"preview": None}
+
+        def _on_event(ev: dict[str, Any]) -> None:
+            if ev.get("kind") == "preview" and ev.get("data_url"):
+                preview_holder["preview"] = ev["data_url"]
+                if stream_sink:
+                    _emit_reading_entry(stream_sink, result_key, {
+                        "url": url, "title": title,
+                        "page_preview_data_url": ev["data_url"],
+                        "loading": True, "phase": "page_preview",
+                        "summary": {}, "takeaway": {"answers": [], "quotes": []},
+                        "links": [], "error": "",
+                    })
+
+        html: str | None = None
+        err: str | None = None
+        if client is not None:
+            try:
+                pages = await client.render(
+                    [{"url": url}],
+                    opts={"headless": headless, "proxy": proxy,
+                          "want_preview": want_preview,
+                          "timeout_ms": _FETCH_TIMEOUT_SEC * 1000},
+                    on_event=_on_event,
+                )
+                page = pages[0] if pages else {}
+                err = page.get("error") or None
+                html = page.get("html") or None
+                if page.get("preview"):
+                    preview_holder["preview"] = page["preview"]
+            except Exception as e:
+                logger.warning("browser service 渲染失败，降级 HTTP: %s", e)
+                html, err = None, None  # 触发下方 HTTP 兜底
+        if html is None and not err:
+            raw = await asyncio.to_thread(_fetch_page, url)
+            html, err = raw if isinstance(raw, tuple) else ("", str(raw))
+
+        preview_data_url = preview_holder["preview"]
+        if err or not html:
+            failed = _fetch_failed_reading(url, title, err or "抓取失败")
+            failed["loading"] = False
+            failed["phase"] = "done"
+            _emit_reading_entry(stream_sink, result_key, failed)
+            return (result_key, failed)
+
+        merged, streamed = await _async_read_and_links_merge(
+            html, url, title, goal,
+            max_text_chars=max_text_chars, api_key=api_key, model=model,
+            litellm_api_base=litellm_api_base, summarizer_model_id=summarizer_model_id,
+            stream_sink=stream_sink, result_key=result_key if stream_sink else None,
+            page_preview_data_url=preview_data_url,
+        )
+        if preview_data_url:
+            merged["page_preview_data_url"] = preview_data_url
+        if stream_sink:
+            _emit_reading_entry(stream_sink, result_key, merged)
+        return (result_key, merged)
+
+    results = await asyncio.gather(
+        *[tab_pipeline(i) for i in range(len(valid))],
+        return_exceptions=True,
+    )
+    out_pairs: list[tuple[str, dict[str, Any]]] = []
+    for i, r in enumerate(results):
+        result_key, url, title = valid[i][0], valid[i][1], valid[i][2]
+        if isinstance(r, BaseException):
+            err_d = {
+                "url": url, "title": title,
+                "error": _read_err_prefix(summarizer_model_id, model) + str(r),
+                "summarizer_model": _summarizer_label(summarizer_model_id, model),
+                "summary": {}, "takeaway": {"answers": [], "quotes": []},
+                "links": [], "loading": False, "phase": "done",
+            }
+            _emit_reading_entry(stream_sink, result_key, err_d)
+            out_pairs.append((result_key, err_d))
+        else:
+            out_pairs.append(r)
+    return out_pairs
+
 
 
 def slim_page_for_reading(html: str, url: str = "") -> dict[str, Any]:
@@ -1067,83 +1008,71 @@ async def _plain_pages_browser_per_tab(
     full_abs_max: int,
     stream_sink: Callable[[dict], None] | None = None,
 ) -> list[tuple[str, dict[str, Any]]]:
-    """与 _read_pages_browser_per_tab 同浏览器并行模型，仅产出纯文本页结果。"""
-    try:
-        from playwright.async_api import async_playwright
-    except ImportError:
-        pairs: list[tuple[str, dict[str, Any]]] = []
-        for rk, url, title in valid:
-            d = _plain_row_failed(url, title, "未安装 playwright")
-            if stream_sink:
-                _emit_plain_page(stream_sink, rk, d)
-            pairs.append((rk, d))
-        return pairs
+    """与 _read_pages_browser_per_tab 同模型，仅产出纯文本页结果；经进程外浏览器服务渲染，
+    服务不可用时降级 HTTP。"""
     if not valid:
         return []
+    client = _get_browser_client() if _get_browser_client else None
     proxy = get_playwright_proxy()
-    async with async_playwright() as p:
-        try:
-            browser = await p.chromium.launch(headless=headless, channel="chrome")
-        except Exception:
-            browser = await p.chromium.launch(headless=headless)
-        context = await browser.new_context(
-            user_agent=_USER_AGENT,
-            viewport={"width": 1280, "height": 720},
-            locale="zh-CN",
-            proxy=proxy,
-        )
-        try:
-            pages = [await context.new_page() for _ in valid]
 
-            async def tab_pipeline(slot: int) -> tuple[str, dict[str, Any]]:
-                result_key, url, title = valid[slot][0], valid[slot][1], valid[slot][2]
-                if stream_sink:
-                    _emit_plain_page(
-                        stream_sink,
-                        result_key,
-                        _plain_row_streaming_placeholder(url, title, phase="opening"),
-                    )
-                page = pages[slot]
-                html, err = await _playwright_tab_get_html_after_load(page, url)
-                if err or html is None:
-                    failed = _plain_row_failed(url, title, err or "抓取失败")
-                    _emit_plain_page(stream_sink, result_key, failed)
-                    return (result_key, failed)
-                if stream_sink:
-                    _emit_plain_page(
-                        stream_sink,
-                        result_key,
-                        _plain_row_streaming_placeholder(url, title, phase="extracting"),
-                    )
-                merged = slim_html_to_plain_text_page(html, url, title)
-                merged = apply_plain_text_delivery_policy(
-                    merged,
-                    oversize_policy=oversize_policy,
-                    threshold=threshold,
-                    head_keep=head_keep,
-                    tail_keep=tail_keep,
-                    full_abs_max=full_abs_max,
-                )
-                _emit_plain_page(stream_sink, result_key, merged)
-                return (result_key, merged)
-
-            results = await asyncio.gather(
-                *[tab_pipeline(i) for i in range(len(valid))],
-                return_exceptions=True,
+    async def tab_pipeline(slot: int) -> tuple[str, dict[str, Any]]:
+        result_key, url, title = valid[slot][0], valid[slot][1], valid[slot][2]
+        if stream_sink:
+            _emit_plain_page(
+                stream_sink, result_key,
+                _plain_row_streaming_placeholder(url, title, phase="opening"),
             )
-            out_pairs: list[tuple[str, dict[str, Any]]] = []
-            for i, r in enumerate(results):
-                result_key, url, title = valid[i][0], valid[i][1], valid[i][2]
-                if isinstance(r, BaseException):
-                    err_d = _plain_row_failed(url, title, str(r))
-                    _emit_plain_page(stream_sink, result_key, err_d)
-                    out_pairs.append((result_key, err_d))
-                else:
-                    out_pairs.append(r)
-            return out_pairs
-        finally:
-            await context.close()
-            await browser.close()
+        html: str | None = None
+        err: str | None = None
+        if client is not None:
+            try:
+                pages = await client.render(
+                    [{"url": url}],
+                    opts={"headless": headless, "proxy": proxy,
+                          "want_preview": False,
+                          "timeout_ms": _FETCH_TIMEOUT_SEC * 1000},
+                )
+                page = pages[0] if pages else {}
+                err = page.get("error") or None
+                html = page.get("html") or None
+            except Exception as e:
+                logger.warning("browser service 渲染失败（plain），降级 HTTP: %s", e)
+                html, err = None, None
+        if html is None and not err:
+            raw = await asyncio.to_thread(_fetch_page, url)
+            html, err = raw if isinstance(raw, tuple) else ("", str(raw))
+        if err or not html:
+            failed = _plain_row_failed(url, title, err or "抓取失败")
+            _emit_plain_page(stream_sink, result_key, failed)
+            return (result_key, failed)
+        if stream_sink:
+            _emit_plain_page(
+                stream_sink, result_key,
+                _plain_row_streaming_placeholder(url, title, phase="extracting"),
+            )
+        merged = slim_html_to_plain_text_page(html, url, title)
+        merged = apply_plain_text_delivery_policy(
+            merged, oversize_policy=oversize_policy, threshold=threshold,
+            head_keep=head_keep, tail_keep=tail_keep, full_abs_max=full_abs_max,
+        )
+        _emit_plain_page(stream_sink, result_key, merged)
+        return (result_key, merged)
+
+    results = await asyncio.gather(
+        *[tab_pipeline(i) for i in range(len(valid))],
+        return_exceptions=True,
+    )
+    out_pairs: list[tuple[str, dict[str, Any]]] = []
+    for i, r in enumerate(results):
+        result_key, url, title = valid[i][0], valid[i][1], valid[i][2]
+        if isinstance(r, BaseException):
+            err_d = _plain_row_failed(url, title, str(r))
+            _emit_plain_page(stream_sink, result_key, err_d)
+            out_pairs.append((result_key, err_d))
+        else:
+            out_pairs.append(r)
+    return out_pairs
+
 
 
 async def fetch_pages_plain_text_parallel(
