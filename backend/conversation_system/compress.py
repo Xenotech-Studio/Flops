@@ -354,6 +354,51 @@ def _summary_injection_tokens(summary_text: str) -> int:
     return estimate_tokens(SUMMARY_SYSTEM_TAG + (summary_text or ""))
 
 
+def _latest_user_regime_b_override(
+    messages: List[dict],
+    tail_start: int,
+    end: int,
+    format_metadata: Callable[[dict], str],
+    *,
+    tool_tiers: Optional[Dict[int, str]] = None,
+    inj_chars: int = 0,
+    overhead_chars: int = 0,
+) -> Optional[Tuple[int, int]]:
+    """regime B：最新一条 user 消息默认保全，仅当它把尾部顶过 hard 才按剩余字符预算削中段。
+    返回 (latest_user_idx, max_chars)——全文已 ≤ 预算时 max_chars 给得高于全文（=不裁）；
+    无 user / 未启用 → None。统一走 **char 域**计算，保证 decision(token 计重) 与
+    builder(char 软裁) 取到同一裁剪点。tail 其余消息一律按 regime A 计。"""
+    if not user_msg_soft_trim_enabled():
+        return None
+    n = len(messages)
+    lo = max(0, tail_start)
+    hi = min(end, n)
+    latest: Optional[int] = None
+    for i in range(hi - 1, lo - 1, -1):
+        m = messages[i]
+        if isinstance(m, dict) and m.get("role") == "user":
+            latest = i
+            break
+    if latest is None:
+        return None
+    others_c = 0
+    for i in range(lo, hi):
+        if i == latest:
+            continue
+        m = messages[i]
+        if isinstance(m, dict):
+            tier = tool_tiers.get(i) if tool_tiers else None
+            others_c += _projection_char_weight(m, format_metadata, tier=tier, unit="char")
+    budget = (
+        verbatim_hard_max_chars()
+        - max(0, int(inj_chars))
+        - max(0, int(overhead_chars))
+        - others_c
+        - _USER_REGIME_B_SAFETY_CHARS
+    )
+    return (latest, max(user_latest_msg_min_chars(), budget))
+
+
 def combined_projection_decision_tokens(
     conversation: dict,
     primary_system_l1_chars: int,
@@ -364,6 +409,8 @@ def combined_projection_decision_tokens(
     """
     压缩判定口径的 token 合计：摘要注入 + verbatim 尾（默认不含固定系统开销，
     见 context_compress_ignore_system_overhead）。取代旧的字符合计。
+    user 消息 regime A（历史）/ regime B（最新一条按剩余预算保全）、tool_call 参数软裁
+    均在此体现，确保判定与 builder 同口径。
     """
     fmt = format_metadata or _default_format_metadata
     overhead = _decision_overhead_tokens(primary_system_l1_chars, tools_schema_l1_chars)
@@ -372,17 +419,42 @@ def combined_projection_decision_tokens(
     if not msgs:
         return overhead
 
+    L = len(msgs)
     tail_start = 0
     inj = 0
+    summary_text = ""
     active = _get_active_summary(conversation)
     if active:
         e = active.get("covers_exclusive_end")
         summary_text = (active.get("summary_text") or "").strip()
-        if isinstance(e, int) and e >= 0 and e <= len(msgs) and summary_text:
+        if isinstance(e, int) and e >= 0 and e <= L and summary_text:
             tail_start = _adjust_tail_start_for_tool_protocol(msgs, e)
             inj = _summary_injection_tokens(summary_text)
+        else:
+            summary_text = ""
 
-    tail_c = _verbatim_slice_char_count(msgs, tail_start, len(msgs), fmt, unit="token")
+    tool_tiers = _compute_tool_tiers(msgs)
+    inj_chars = len(SUMMARY_SYSTEM_TAG + summary_text) if (inj and summary_text) else 0
+    overhead_chars = (
+        0
+        if context_compress_ignore_system_overhead()
+        else max(0, int(primary_system_l1_chars)) + max(0, int(tools_schema_l1_chars))
+    )
+    ov = _latest_user_regime_b_override(
+        msgs, tail_start, L, fmt,
+        tool_tiers=tool_tiers, inj_chars=inj_chars, overhead_chars=overhead_chars,
+    )
+    latest_idx, latest_max = ov if ov is not None else (None, None)
+
+    tail_c = 0
+    for i in range(tail_start, L):
+        m = msgs[i]
+        if not isinstance(m, dict):
+            continue
+        umc = latest_max if (latest_idx is not None and i == latest_idx) else None
+        tail_c += _projection_char_weight(
+            m, fmt, tier=tool_tiers.get(i), unit="token", user_max_chars=umc
+        )
     return overhead + inj + tail_c
 
 
@@ -428,11 +500,33 @@ def build_context_projection_l1_for_api(conversation: dict) -> Dict[str, Any]:
             tail_start = _adjust_tail_start_for_tool_protocol(msgs, e)
             summary_injection = len(SUMMARY_SYSTEM_TAG) + len(summary_text)
 
-    tail_chars = _verbatim_slice_char_count(msgs, tail_start, len(msgs), fmt)
+    # 与 decision / builder 同口径：tail 计入 user regime A/B 软裁 + tool_call 软裁，
+    # 否则圆环会把"被 regime B 保全的最新大粘贴"按 regime A 缩小，重蹈误导覆辙。
+    _tool_tiers = _compute_tool_tiers(msgs)
+    # 只读端点不含 system/tools 开销（与历史一致，由 server 在响应里另并入）→ overhead_chars=0
+    _ov = _latest_user_regime_b_override(
+        msgs, tail_start, len(msgs), fmt,
+        tool_tiers=_tool_tiers, inj_chars=summary_injection, overhead_chars=0,
+    )
+    _lidx, _lmax = _ov if _ov is not None else (None, None)
+
+    def _tail_weight(unit: str) -> int:
+        tot = 0
+        for i in range(tail_start, len(msgs)):
+            m = msgs[i]
+            if not isinstance(m, dict):
+                continue
+            umc = _lmax if (_lidx is not None and i == _lidx) else None
+            tot += _projection_char_weight(
+                m, fmt, tier=_tool_tiers.get(i), unit=unit, user_max_chars=umc
+            )
+        return tot
+
+    tail_chars = _tail_weight("char")
     total_projection = summary_injection + tail_chars
 
     # token 口径（与现在的压缩判定同口径；char 字段保留供旧展示）
-    tail_tokens = _verbatim_slice_char_count(msgs, tail_start, len(msgs), fmt, unit="token")
+    tail_tokens = _tail_weight("token")
     summary_injection_tok = _summary_injection_tokens(
         (active.get("summary_text") or "").strip()
     ) if (active and summary_injection) else 0
@@ -569,6 +663,72 @@ _TOOL_STUB_TEMPLATE = (
 _IMAGE_STUB_TEXT = (
     "[old image elided to save context · only the most recent images are kept inline]"
 )
+_MIDDLE_OMIT_MARKER = (
+    "\n...[middle omitted {n} chars · full content retained server-side]...\n"
+)
+# regime B（最新一条 user 消息按剩余预算保全）算预算时留的字符安全垫，避免恰好压线。
+_USER_REGIME_B_SAFETY_CHARS = 4_000
+
+
+def _middle_omit_trim(s: str, max_chars: int) -> str:
+    """通用「留头尾、中段省略」软裁——与 soft_trim_tool_text 同思路，但不挂 tool 豁免/开关，
+    供 user 消息、tool_call 参数复用。未超长原样返回；原文永远只在投影态裁,落库不变。"""
+    if not s or max_chars <= 0 or len(s) <= max_chars:
+        return s
+    marker_room = len(_MIDDLE_OMIT_MARKER.format(n=len(s))) + 8
+    budget = max_chars - marker_room
+    if budget < 64:
+        return s[:max_chars] + f"\n...[truncated {len(s) - max_chars} chars · full content retained server-side]"
+    h = budget // 2
+    t = budget - h
+    omitted = len(s) - h - t
+    return s[:h] + _MIDDLE_OMIT_MARKER.format(n=omitted) + s[len(s) - t :]
+
+
+def _trim_user_content(content: Any, max_chars: int) -> Any:
+    """对 user content 做 regime A/B 软裁：str 直接裁；list 形态只裁 text 块、保留图片块
+    （图片由 _apply_image_recency_policy 另行处理）。max_chars<=0 或未启用时原样返回。"""
+    if not user_msg_soft_trim_enabled() or max_chars <= 0 or content is None:
+        return content
+    if isinstance(content, str):
+        return _middle_omit_trim(content, max_chars)
+    if isinstance(content, list):
+        out: List[Any] = []
+        for b in content:
+            if (
+                isinstance(b, dict)
+                and b.get("type") == "text"
+                and isinstance(b.get("text"), str)
+            ):
+                out.append({**b, "text": _middle_omit_trim(b["text"], max_chars)})
+            else:
+                out.append(b)
+        return out
+    return content
+
+
+def _trim_tool_calls_args(tool_calls: Any, max_chars: int) -> Any:
+    """对 assistant tool_calls 的 function.arguments 做软裁（留头尾、中段省略），
+    id / name / 结构原样保留——不破 tool-call 协议配对。未启用/无超长时原样返回引用。"""
+    if not toolcall_args_soft_trim_enabled() or max_chars <= 0:
+        return tool_calls
+    if not isinstance(tool_calls, list):
+        return tool_calls
+    changed = False
+    out: List[Any] = []
+    for tc in tool_calls:
+        if not isinstance(tc, dict):
+            out.append(tc)
+            continue
+        fn = tc.get("function")
+        args = fn.get("arguments") if isinstance(fn, dict) else None
+        if isinstance(args, str) and len(args) > max_chars:
+            new_fn = {**fn, "arguments": _middle_omit_trim(args, max_chars)}
+            out.append({**tc, "function": new_fn})
+            changed = True
+        else:
+            out.append(tc)
+    return out if changed else tool_calls
 
 
 def proj_recency_grading_enabled() -> bool:
@@ -601,6 +761,33 @@ def proj_tool_stub_min_chars() -> int:
 def proj_recent_image_keep() -> int:
     """投影里保留为活图的最近图片张数；其余替换为文本占位。负值=不处理。"""
     return _cfg_int("FLOPS_CONTEXT_PROJ_RECENT_IMAGE_KEEP", 2)
+
+
+# --- user 消息 / tool_call 参数 读时软裁（与 tool 结果分级同思路，补齐"非 tool 内容无裁剪路径"的洞）---
+
+def user_msg_soft_trim_enabled() -> bool:
+    """是否对 role=user 的文本做"留头尾、中段省略"读时软裁（原文落库不变）。"""
+    return _cfg_bool("FLOPS_USER_MSG_SOFT_TRIM_ENABLED", True)
+
+
+def user_msg_soft_trim_max_chars() -> int:
+    """regime A：历史(非最新)user 消息软裁预算。默认 600——短意图天然不触发，只削大粘贴。"""
+    return max(0, _cfg_int_nonneg("FLOPS_USER_MSG_SOFT_TRIM_MAX_CHARS", 600))
+
+
+def user_latest_msg_min_chars() -> int:
+    """regime B：最新一条 user 消息无论剩余预算多紧也至少保留的字符数（地板）。默认 4000。"""
+    return max(0, _cfg_int_nonneg("FLOPS_USER_LATEST_MSG_MIN_CHARS", 4_000))
+
+
+def toolcall_args_soft_trim_enabled() -> bool:
+    """是否对 assistant tool_call 的 arguments 做读时软裁（id/name/配对保留）。"""
+    return _cfg_bool("FLOPS_TOOLCALL_ARGS_SOFT_TRIM_ENABLED", True)
+
+
+def toolcall_args_soft_trim_max_chars() -> int:
+    """assistant tool_call 参数软裁预算。默认 4000——防 write_file/doc_edit 贴大块占满尾部。"""
+    return max(0, _cfg_int("FLOPS_TOOLCALL_ARGS_SOFT_TRIM_MAX_CHARS", 4_000))
 
 
 def _compute_tool_tiers(messages: List[dict]) -> Dict[int, str]:
@@ -859,6 +1046,9 @@ def _assistant_projection_char_weight(m: dict, *, unit: str = "char") -> int:
                 arg_s = json.dumps(args, ensure_ascii=False)
             except (TypeError, ValueError):
                 arg_s = str(args)
+        # 与 builder 同口径：tool_call 参数读时软裁后再计重。
+        if toolcall_args_soft_trim_enabled():
+            arg_s = _middle_omit_trim(arg_s, toolcall_args_soft_trim_max_chars())
         w += _weigh_text(arg_s, unit)
     return w
 
@@ -976,17 +1166,29 @@ def _projection_char_weight(
     *,
     tier: Optional[str] = None,
     unit: str = "char",
+    user_max_chars: Optional[int] = None,
 ) -> int:
     """
     单条 canonical 消息在「进主模型」口径下的权重：unit='token' 走 CJK 感知 token 估算
     （图片块按 flat 常数计），否则字符。tool 用分级后文本；user 含 metadata 前置 system
     等价长度；assistant 含 tool_calls 参数。tier 与 builder 共用 _tool_text_for_tier 保持同口径。
+
+    user_max_chars：user 文本软裁预算。None → 用 regime A 默认（user_msg_soft_trim_max_chars）；
+    显式传入用于 regime B（最新一条 user 按剩余预算）。与 builder 的 _trim_user_content 同口径。
     """
     if not isinstance(msg, dict):
         return 0
     role = msg.get("role") or ""
     if role == "user":
-        text, imgs = _content_text_and_image_count(msg.get("content"))
+        content = msg.get("content")
+        if user_msg_soft_trim_enabled():
+            budget = (
+                user_max_chars
+                if user_max_chars is not None
+                else user_msg_soft_trim_max_chars()
+            )
+            content = _trim_user_content(content, budget)
+        text, imgs = _content_text_and_image_count(content)
         w = _weigh_text(text, unit) + _image_weight(imgs, unit)
         meta = msg.get("metadata")
         if isinstance(meta, dict):
@@ -1995,18 +2197,30 @@ def expand_canonical_to_llm_messages(
     format_metadata: Optional[Callable[[dict], str]] = None,
     tool_tiers: Optional[Dict[int, str]] = None,
     grade: bool = True,
+    user_trim_overrides: Optional[Dict[int, int]] = None,
 ) -> List[dict]:
     """与 server.py chat_stream 中逐条展开逻辑保持一致（user metadata -> 前置 system）。
-    tool 结果按分级（full/std/stub）裁剪；最后对整段做图片读时策略（只留最近 K 张图）。
-    tool_tiers 未传时惰性自算（与 counter 同口径）。
+    tool 结果按分级（full/std/stub）裁剪；user 文本 / tool_call 参数按读时软裁；最后对整段做
+    图片读时策略（只留最近 K 张图）。tool_tiers 未传时惰性自算（与 counter 同口径）。
 
-    grade=False：关闭分级与图片策略（tool 一律标准 4000 软裁、图片原样）——用于「expanded」
-    全量导出口径，保持其历史「最大保真、不做投影压缩」的契约。"""
+    user_trim_overrides：{msg_idx: max_chars} 覆盖某条 user 的软裁预算（regime B 用最新一条
+    的剩余预算）；未命中的 user 走 regime A 默认。与 counter 的 _trim_user_content 同口径。
+
+    grade=False：关闭分级、user/tool_call 软裁与图片策略——用于「expanded」全量导出口径，
+    保持其历史「最大保真、不做投影压缩」的契约。"""
     fmt = format_metadata or _default_format_metadata
     if not grade:
         tool_tiers = {}
     elif tool_tiers is None:
         tool_tiers = _compute_tool_tiers(messages)
+
+    def _user_budget(i: int) -> Optional[int]:
+        """该 user 消息读时软裁预算；None=不裁（grade=False 或未启用）。"""
+        if not grade or not user_msg_soft_trim_enabled():
+            return None
+        if user_trim_overrides and i in user_trim_overrides:
+            return user_trim_overrides[i]
+        return user_msg_soft_trim_max_chars()
     end = len(messages) if end_idx is None else min(end_idx, len(messages))
     # tool_call_id → tool name 索引：soft-trim 时按 tool 名走豁免（如 doc_read 不裁）。
     # 必须扫全 messages，不能只扫窗口——本轮的 tool 结果可能引用更早的 assistant tool_call。
@@ -2039,7 +2253,11 @@ def expand_canonical_to_llm_messages(
                         "content": _METADATA_LINE_PREFIX + meta_str,
                     }
                 )
-            out.append({"role": "user", "content": msg.get("content")})
+            _ub = _user_budget(idx)
+            _uc = msg.get("content")
+            out.append(
+                {"role": "user", "content": _trim_user_content(_uc, _ub) if _ub is not None else _uc}
+            )
         else:
             role = msg.get("role")
             content: Any = msg.get("content")
@@ -2049,10 +2267,18 @@ def expand_canonical_to_llm_messages(
                 content = _tool_text_for_tier(
                     content, tool_tiers.get(idx), tool_name=_tname
                 )
+            elif role == "user":
+                _ub = _user_budget(idx)
+                if _ub is not None:
+                    content = _trim_user_content(content, _ub)
             out.append({"role": role, "content": content})
             llm_msg = out[-1]
             if "tool_calls" in msg:
-                llm_msg["tool_calls"] = msg["tool_calls"]
+                llm_msg["tool_calls"] = (
+                    _trim_tool_calls_args(msg["tool_calls"], toolcall_args_soft_trim_max_chars())
+                    if grade
+                    else msg["tool_calls"]
+                )
             if "tool_call_id" in msg:
                 llm_msg["tool_call_id"] = msg["tool_call_id"]
     if not grade:
@@ -2163,22 +2389,39 @@ def build_llm_messages_with_context_projection(
         tools_schema_l1_chars=tools_schema_l1_chars,
     )
     # 全局分级表算一次，counter（repair 内）与 builder 共用，确保口径一致。
+    fmt = format_metadata or _default_format_metadata
     tool_tiers = _compute_tool_tiers(messages)
+    _oh_chars = (
+        0
+        if context_compress_ignore_system_overhead()
+        else max(0, int(primary_system_l1_chars)) + max(0, int(tools_schema_l1_chars))
+    )
+
+    def _regime_b_overrides(t_start: int, inj_chars: int) -> Optional[Dict[int, int]]:
+        ov = _latest_user_regime_b_override(
+            messages, t_start, len(messages), fmt,
+            tool_tiers=tool_tiers, inj_chars=inj_chars, overhead_chars=_oh_chars,
+        )
+        return {ov[0]: ov[1]} if ov is not None else None
+
     active = _get_active_summary(conversation)
     if not active:
         return expand_canonical_to_llm_messages(
-            messages, format_metadata=format_metadata, tool_tiers=tool_tiers
+            messages, format_metadata=format_metadata, tool_tiers=tool_tiers,
+            user_trim_overrides=_regime_b_overrides(0, 0),
         )
 
     end_exc = active.get("covers_exclusive_end")
     summary_text = (active.get("summary_text") or "").strip()
     if not isinstance(end_exc, int) or end_exc < 0 or not summary_text:
         return expand_canonical_to_llm_messages(
-            messages, format_metadata=format_metadata, tool_tiers=tool_tiers
+            messages, format_metadata=format_metadata, tool_tiers=tool_tiers,
+            user_trim_overrides=_regime_b_overrides(0, 0),
         )
     if end_exc > len(messages):
         return expand_canonical_to_llm_messages(
-            messages, format_metadata=format_metadata, tool_tiers=tool_tiers
+            messages, format_metadata=format_metadata, tool_tiers=tool_tiers,
+            user_trim_overrides=_regime_b_overrides(0, 0),
         )
 
     tail_start = _adjust_tail_start_for_tool_protocol(messages, end_exc)
@@ -2187,6 +2430,9 @@ def build_llm_messages_with_context_projection(
         start_idx=tail_start,
         format_metadata=format_metadata,
         tool_tiers=tool_tiers,
+        user_trim_overrides=_regime_b_overrides(
+            tail_start, len(SUMMARY_SYSTEM_TAG + summary_text)
+        ),
     )
     prefix_msgs: List[dict] = [
         {"role": "system", "content": SUMMARY_SYSTEM_TAG + summary_text},
