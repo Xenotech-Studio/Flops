@@ -59,6 +59,12 @@ _SCHEMA: tuple[str, ...] = (
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_msg_conv_idx ON messages(conversation_id, msg_index)",
+    # canonical 位置唯一：(conv_id, msg_index) 这对儿在任何时刻只能对应一条 msg。
+    # INSERT OR REPLACE 撞此索引时会先删旧行再插新行——天然让 dual-write 在
+    # regenerate 后碰到 idx 复用时自动清掉 orphan 行（防止两条 msg_id 同 idx
+    # 共存、ORDER BY msg_index 在 tie 时不稳定的 step 13 后遗症）。
+    # 添加前提：旧数据无碰撞（_ensure_no_msg_index_collisions 启动时校验）。
+    "CREATE UNIQUE INDEX IF NOT EXISTS uniq_msg_canonical_pos ON messages(conversation_id, msg_index)",
     "CREATE INDEX IF NOT EXISTS idx_msg_created  ON messages(created_at DESC)",
     "CREATE INDEX IF NOT EXISTS idx_msg_run      ON messages(run_id)",
 )

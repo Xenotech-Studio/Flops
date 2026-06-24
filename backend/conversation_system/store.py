@@ -171,6 +171,46 @@ def _hs_double_write_delete_conv(conv_id: str) -> None:
         _hs.delete_conversation(conv_id)
     except Exception as e:
         _hs_logger.warning("dual-write delete conv failed cid=%s: %s", conv_id, e)
+
+
+def _hs_trim_orphan_msgs(conv_id: str, canonical_msg_ids: List[str]) -> None:
+    """_write_messages 完成一轮 dual-write 之后调用：从 SQLite messages 表删掉
+    所有 msg_id 不在 canonical 列表里的"残留"行。
+
+    背景：step 13 之前 chat 走 Redis 直读，SQLite 这边写得脏不脏没人看；step 13
+    把 chat load 切到 hybrid_store 后，SQLite 必须是 canonical 真理。但
+    `_write_messages` 单条 INSERT OR REPLACE，从不删 trim 掉的旧 msg——regenerate
+    截断后会留 orphan 在 SQLite 里，下次 hybrid load 把它们当 canonical 全捞回来。
+    本函数在每轮 save 末尾按 canonical 列表反向清扫，让 SQLite 严格只剩当前
+    canonical。
+
+    canonical_msg_ids 可空：意味"这个 conv 现在没消息"，全删。caller 必须给完整
+    list（_write_messages 由 save_merged_conversation 单调用、入参 messages 一定
+    是 conv 全量）。
+    """
+    try:
+        from database._sqlite import transaction
+        with transaction() as conn:
+            if not canonical_msg_ids:
+                conn.execute(
+                    "DELETE FROM messages WHERE conversation_id = ?", (conv_id,)
+                )
+                return
+            # 避免 SQLite 表达式数上限（最多 ~999 个 ? 占位）：把 canonical 全集塞
+            # 进临时表再 NOT IN 子查询。一个大 conv 几千条 msg 都能稳。
+            conn.execute("CREATE TEMP TABLE IF NOT EXISTS _trim_canonical (msg_id TEXT PRIMARY KEY)")
+            conn.execute("DELETE FROM _trim_canonical")
+            conn.executemany(
+                "INSERT OR IGNORE INTO _trim_canonical (msg_id) VALUES (?)",
+                [(m,) for m in canonical_msg_ids],
+            )
+            conn.execute(
+                "DELETE FROM messages WHERE conversation_id = ? "
+                "AND msg_id NOT IN (SELECT msg_id FROM _trim_canonical)",
+                (conv_id,),
+            )
+    except Exception as e:
+        _hs_logger.warning("dual-write trim orphan msgs failed cid=%s: %s", conv_id, e)
 # ── end dual-write helpers ───────────────────────────────────────────────────
 
 # _msg_id：每条消息的唯一 redis key 标识，写一次定终生（一旦 _write_messages 给它分配，
@@ -636,6 +676,8 @@ def _write_messages(
     exe.delete(order_k)
 
     prev_id: Optional[str] = None
+    # 收集本轮 canonical 全部 msg_id，循环结束后做 SQLite orphan trim。
+    _canonical_ids: List[str] = []
     for idx, msg in enumerate(messages):
         if not isinstance(msg, dict):
             continue
@@ -683,7 +725,14 @@ def _write_messages(
         # SQLite dual-write per message (best-effort). 用 `stored` 是为了让
         # SQLite 的 content/content_ciphertext 跟 Redis SET 的字节内容一致。
         _hs_double_write_msg(user_id, conversation_id, stored, idx)
+        _canonical_ids.append(msg_id)
         prev_id = msg_id
+
+    # SQLite 反向清扫：删掉所有 msg_id 不在 canonical 列表里的 SQLite 行。
+    # 防止 regenerate 截断后旧 msg 留在 SQLite 里，下次 hybrid_store load 把它们
+    # 当 canonical 全捞回来引发顺序错乱。Redis 这边已经被上面的 exe.delete(order_k)
+    # + rpush 重写，与新 canonical 一致；这一步让 SQLite 也对齐。
+    _hs_trim_orphan_msgs(conversation_id, _canonical_ids)
 
 
 def delete_conversation_completely(r: Any, conv_key: str) -> int:
