@@ -5,12 +5,25 @@
   flex: 1;
   background: var(--color-bg);
   overflow: hidden;
+  /* header 绝对悬挂的定位上下文 */
+  position: relative;
   /* 与 Chat `.chat-body-main` 正文列一致（非 Cowriter） */
   --chat-content-max-width: 768px;
+  /* header(tab bar) 估算高度：上 padding(space-content+0.5rem) + tabs 约 38px + 下 padding 14px。
+     仅作首帧 fallback：组件挂载后用 ResizeObserver 实测 header.offsetHeight 像素精确回填
+     此变量（见 FlowtaskProjectDetailPage.jsx），消除估算与真实行高的 δ 像素差——否则对话 tab
+     的 sticky 吸附点会比 header 底边高 δ，被 header 盖住一截。各 panel 用它换算顶部留白。 */
+  --ft-header-height: calc(var(--space-content, 2rem) + 0.5rem + 38px + 14px);
 }
 
 .flowtask-project-detail-header {
-  flex-shrink: 0;
+  /* 始终绝对悬挂在根容器顶部，不随 tab 切换位移；body 用 --ft-header-height 留白避让。
+     默认实色背景（对话 tab 等普通 panel 下不透画布）；graph 沉浸式单独改透明。 */
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 5;
   display: flex;
   flex-direction: row;
   align-items: center;
@@ -18,6 +31,13 @@
   /* 明显高于窗口上沿的留白，版心感更强 */
   padding: calc(var(--space-content, 2rem) + 0.5rem) 16px 14px;
   background: var(--color-bg);
+}
+
+/* graph 沉浸式：header 透明悬浮在 canvas 上方，让圆点网格延伸到 header 背后。
+   只在 graph tab（根容器带 --graph-immersive class）下生效；tab pills
+   (.flowtask-project-detail-tabs-inner) 自带实色背景保证可读。 */
+.flowtask-project-detail--graph-immersive .flowtask-project-detail-header {
+  background: transparent;
 }
 
 .flowtask-project-detail-header-main {
@@ -79,6 +99,9 @@
 }
 
 .flowtask-project-detail-conv-page-head {
+  /* body padding-top 已收成纯 --ft-header-height，标题行上方那 0.75rem 间距落到这里，
+     使 sticky 用 top:0 贴住 header 底边而无缝；此间距随标题滚走、滚到 header 背后被遮。 */
+  padding-top: 0.75rem;
   margin-bottom: 14px;
 }
 
@@ -167,7 +190,22 @@
   min-height: 0;
 }
 
-/* 任务规划 Tab：FlowChart 需要确定的宽高，所以这个 panel 占满 body */
+/* ---------- 任务规划沉浸式 body ---------- */
+/* header 绝对悬挂在根容器顶部，body 填满整个根容器。
+   graph 模式下 body 去掉内边距，graph panel absolute 填充并自管 padding-top。 */
+.flowtask-project-detail--graph-immersive .flowtask-project-detail-body {
+  /* body 自身（基础规则）带 position: relative，且作为根容器里唯一在流子元素
+     被 flex:1 撑满整个根容器（header 是 absolute 出流），所以 body == 根容器矩形。
+     graph panel 的 inset:0 解析到 body，等价于铺满根容器（含 header 背后）。
+     这里去内边距 + overflow:visible，让 panel/画布满屏透出不被裁。 */
+  padding: 0;
+  overflow: visible;
+}
+
+/* 任务规划 panel：absolute 铺满整个根容器（含 header 背后）。
+   不留 padding-top —— 内部 react-flow 画布（含 dots 背景）满屏 full-bleed，
+   圆点网格延伸到 header 背后；透明 header(z-index:5) 浮在画布上层。
+   这样背景全覆盖，且不依赖 --ft-header-height 估算，避免接缝处露出无圆点的带。 */
 .flowtask-project-detail-panel--graph {
   position: absolute;
   inset: 0;
@@ -177,11 +215,6 @@
 }
 .flowtask-project-detail-panel--graph[hidden] {
   display: none;
-}
-.flowtask-project-detail-body:has(> .flowtask-project-detail-panel--graph:not([hidden])) {
-  /* graph 模式下 body 不再 scroll / 不再 padding；让 panel 自己占满 */
-  padding: 0;
-  overflow: hidden;
 }
 
 .flowtask-project-detail-section--panel {
@@ -193,8 +226,10 @@
   min-height: 0;
   overflow-y: auto;
   position: relative;
-  /* Tab 与正文之间也拉开一档，整体「离顶」更明显 */
-  padding: calc(var(--space-content, 2rem) + 1.5rem) 18px 28px;
+  /* header 绝对悬挂，body 填满整个根容器（含 header 背后）。
+     顶部仅留 header 高度（content-box 上沿 = header 底边），让对话 tab 的 sticky 用 top:0
+     即可贴住 header 底边、不被遮挡；标题上方那 0.75rem 间距由 .conv-page-head 自带。 */
+  padding: var(--ft-header-height) 18px 28px;
 }
 
 .flowtask-project-detail-error {
@@ -331,6 +366,24 @@
   color: var(--color-text-muted);
 }
 
+/* ---------- 对话面板：粘性头（搜索/新建 + 文件夹胶囊 tab）---------- */
+/* 滚动容器是 .flowtask-project-detail-body；header 绝对悬挂在其上方（对话 tab 下实色）。
+   项目标题行（.conv-page-head）在 sticky 之前，随内容自然滚走（滚到 header 背后被实色遮住）。
+   搜索/新建那一行与文件夹胶囊 tab 合成一块 sticky：先在文档流里跟着标题滚，
+   滚到 header 底边时吸住，列表从其下穿过。
+   top 取 0：body 的 padding-top 已收成 --ft-header-height（刚好避让 header），content-box
+   上沿 = header 底边，sticky 用 top:0 即贴住 header 底边、无缝且不被 header 遮挡（header 在
+   content box 之上）。那 0.75rem 的标题上间距改由 .conv-page-head 自己的 padding-top 承担。
+   display:flow-root 建 BFC，把子元素 margin-bottom 收进本块，保证实色背景
+   一直盖到内容底边，列表项不会从 margin 间隙里露出。z-index 低于 header(5)，永不与之重叠。 */
+.flowtask-project-detail-conv-sticky {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  display: flow-root;
+  background: var(--color-bg);
+}
+
 /* ---------- 对话面板：搜索 + 新建对话 / 新建文件夹 ---------- */
 .flowtask-project-detail-conv-toolbar {
   display: flex;
@@ -368,7 +421,7 @@
 
 /* ---------- 子文件夹 Tab（仅本项目存在子文件夹时显示）---------- */
 .flowtask-project-detail-folder-tabs {
-  margin-bottom: 4px;
+  margin-bottom: 10px;
   min-width: 0;
 }
 
@@ -378,10 +431,10 @@
   gap: 6px;
   overflow-x: auto;
   overflow-y: hidden;
-  padding: 2px 2px 12px;
+  padding: 6px 2px 8px;
   margin: 0 -2px;
   -webkit-overflow-scrolling: touch;
-  scrollbar-width: thin;
+  scrollbar-width: auto;
 }
 
 .flowtask-project-detail-folder-tab {

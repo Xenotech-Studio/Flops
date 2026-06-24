@@ -15290,12 +15290,15 @@ async def get_conversation(
         proj["primary_system_l1_chars"] = _primary_chars
     out["context_projection_l1"] = proj
     _flops_apply_messages_window(out, messages_limit)
-    # 挂起/恢复：附带当前"待确认"的敏感审核，供客户端刷新后重建可点的确认卡——awaiting 态只活在
-    # SSE 内存里、没落库；刷新从历史 messages 渲染会丢失 review_id，那个 tool_call 就变成普通"成功"卡。
+    # 挂起/恢复：附带当前"待确认"的交互态，供客户端刷新后重建可点的卡——awaiting 态只活在 SSE
+    # 内存里、没落库；刷新从历史 messages 渲染会丢失定位信息（敏感审核丢 review_id；提问则只能赌
+    # assistant.tool_calls[].arguments.questions 还在持久消息里，那条 tool_call 否则变成普通"成功"卡）。
+    # 故两类挂起都各发一个独立字段，让前端不依赖脆弱的 tool_call arguments 路径就能重建卡片状态。
     try:
         if SUSPEND_RESUME_USER_INPUT:
             _mk = _get_pending_user_interaction(user_id, conversation_id)
-            if _mk and str(_mk.get("kind") or "") == "sensitive_review":
+            _mk_kind = str((_mk or {}).get("kind") or "") if _mk else ""
+            if _mk_kind == "sensitive_review":
                 _rid = str(_mk.get("review_id") or "").strip()
                 _rraw = redis_client_user.get(_get_sensitive_review_key(user_id, conversation_id, _rid))
                 _rv = json.loads(_rraw) if _rraw else None
@@ -15312,6 +15315,21 @@ async def get_conversation(
                             "advice": _rv.get("advice"),
                             "matched_rules": _rv.get("matched_rules"),
                         },
+                    }
+            elif _mk_kind == "ask_user_question":
+                # 与 pending_safety_review 对称：从 ask_user_question:{uid}:{cid} 键取仍 pending 的题目，
+                # 连同挂起 marker 的 tool_call_id / tool_name 一并下发，前端据 tool_call_id 定位那条 tool_call
+                # 并重建可点选的 AskUserQuestionCard，无需依赖持久 messages 里的 tool_call arguments。
+                _araw = redis_client_user.get(_get_ask_user_question_key(user_id, conversation_id))
+                _av = json.loads(_araw) if _araw else None
+                if isinstance(_av, dict) and _av.get("status") == "pending":
+                    _aq = _av.get("questions")
+                    if not (isinstance(_aq, list) and _aq):
+                        _aq = _mk.get("questions")
+                    out["pending_ask_user_question"] = {
+                        "tool_call_id": str(_mk.get("tool_call_id") or ""),
+                        "tool_name": str(_mk.get("tool_name") or "ask_user_question"),
+                        "questions": _aq,
                     }
     except Exception:
         pass
@@ -17126,6 +17144,9 @@ async def chat_stream(
                     # 此 resume run 的 messages 尾部是挂起本轮时落库的、带未应答 tool_calls 的 assistant
                     # 消息（trailing 已截断，故待应答的就是最后那个 tool_call）。这里把已存回应化为 tool
                     # 结果补回 messages，然后本步走正常 LLM 续跑——无需重入工具循环。
+                    # _resume_spec_host：若挂起时存了并行预测 tool_calls，本步把它们接回 host assistant 后用此变量
+                    # 跨过下面的 _resume_dispatch_only_this_step reset，转交给紧随其后的复原-dispatch 块。
+                    _resume_spec_host: Optional[Dict[str, Any]] = None
                     if step == 0 and resume_user_interaction and redis_client_user and messages:
                         _pui = _get_pending_user_interaction(user_id, conversation_id)
                         _pui_tcid = str((_pui or {}).get("tool_call_id") or "").strip()
@@ -17234,8 +17255,39 @@ async def chat_stream(
                                     "content": json.dumps(_ui_result, ensure_ascii=False),
                                 }
                                 messages.append(_ui_tool_msg)
-                                # 重建 llm_messages：messages 现已补回该 tool 结果，悬空 tool_call 消失，
-                                # 避免 build 处对悬空 tool_call 的自动补齐与这里的真实结果重复。
+                                # 续起复原并行预测 tool_calls：挂起时被截断（保留持久 messages 合法）但存进了 PUI 的
+                                # speculative_tool_calls，这里接回 host assistant 的 tool_calls 尾部。被挂起那个 tool_call
+                                # 上面已就地补回结果（_ui_tool_msg），复原后整条 assistant 变 [被挂起, 预测...]；本步随后
+                                # 转入"跳过 LLM 直接 dispatch"执行这些预测调用（被挂起那个已有结果会被循环守卫略过）。
+                                # 必须在下面重建 llm_messages **之前**复原，让重建后的 llm_messages 也带上这些预测 tool_call
+                                # （expand 原样透传 tool_calls、不伪造结果），dispatch 循环随后补回它们的真实 tool 结果即合法。
+                                _spec_restore = _pui.get("speculative_tool_calls") if isinstance(_pui, dict) else None
+                                if isinstance(_spec_restore, list) and _spec_restore:
+                                    _host_asst = None
+                                    for _m in messages:
+                                        if (
+                                            isinstance(_m, dict)
+                                            and _m.get("role") == "assistant"
+                                            and isinstance(_m.get("tool_calls"), list)
+                                            and any(isinstance(_tc, dict) and str(_tc.get("id") or "") == _pui_tcid for _tc in _m["tool_calls"])
+                                        ):
+                                            _host_asst = _m
+                                            break
+                                    if _host_asst is not None:
+                                        _exist_ids = {str(_tc.get("id") or "") for _tc in _host_asst["tool_calls"] if isinstance(_tc, dict)}
+                                        _restored_tcs = [
+                                            dict(_tc)
+                                            for _tc in _spec_restore
+                                            if isinstance(_tc, dict) and str(_tc.get("id") or "") and str(_tc.get("id") or "") not in _exist_ids
+                                        ]
+                                        if _restored_tcs:
+                                            _host_asst["tool_calls"] = list(_host_asst["tool_calls"]) + _restored_tcs
+                                            _resume_spec_host = _host_asst
+                                            logger.info(
+                                                f"[{request_id}] {get_time_offset(request_start_time)} "
+                                                f"resume_user_interaction: 复原 {len(_restored_tcs)} 个并行预测 tool_call 到 host assistant"
+                                            )
+                                # 重建 llm_messages：messages 已补回挂起 tool_call 的结果（+ 可能复原的并行预测 tool_call）。
                                 llm_messages = build_llm_messages_with_context_projection(
                                     messages,
                                     conversation,
@@ -17276,7 +17328,20 @@ async def chat_stream(
                     _executor_resume_tool_call_ids.set(frozenset())
                     _executor_resume_task_ids.set(frozenset())
                     _resume_dispatch_only_this_step = False
-                    if step == 0 and is_chat_v2 and chat_run_id and redis_client_user and messages:
+                    # 续起复原-dispatch：上面 resume_user_interaction 段已把并行预测 tool_calls 接回 host assistant；
+                    # 这些 tool_call 从未派发（无 pending_tool_calls hash、无运行中 task），故走 fresh dispatch——
+                    # 本步跳过 LLM 直接执行它们。被挂起那个 tool_call 已有结果，会被 dispatch 循环顶部的守卫略过。
+                    if _resume_spec_host is not None:
+                        tool_calls_dict = list(_resume_spec_host.get("tool_calls") or [])
+                        tool_calls = tool_calls_dict
+                        assistant_msg = _resume_spec_host
+                        tool_message_content = _resume_spec_host.get("content") or ""
+                        _resume_dispatch_only_this_step = True
+                        logger.info(
+                            f"[{request_id}] {get_time_offset(request_start_time)} "
+                            f"resume_user_interaction: 跳过 LLM，直接 dispatch 复原的 {len(tool_calls_dict)} 个 tool_call（含已结果的被挂起项，将被守卫略过）"
+                        )
+                    if step == 0 and is_chat_v2 and chat_run_id and redis_client_user and messages and not _resume_dispatch_only_this_step:
                         _last_msg = messages[-1] if isinstance(messages[-1], dict) else None
                         if (
                             _last_msg
@@ -18277,6 +18342,17 @@ async def chat_stream(
 
                         # 执行每个tool_call（含可能前置插入的 open_tool_packages）
                         for i in range(len(tool_calls_dict)):
+                            # 续起复原-dispatch 守卫：被挂起那个 tool_call 在 resume 段已就地补回 tool 结果，
+                            # 它仍占着 tool_calls_dict 的槽位（为与 assistant.tool_calls 槽位对齐，见 flowdoc coerce），
+                            # 但绝不能再次执行（尤其敏感命令）。凡 messages 里已有该 id 的 tool 结果即整槽跳过。
+                            # 守卫置于取消检查之前，避免 _persist_..._from_slot 给已结果的槽补出重复的 cancelled 结果。
+                            _slot_tcid = str((tool_calls_dict[i].get('id') if isinstance(tool_calls_dict[i], dict) else None) or '')
+                            if _slot_tcid and any(
+                                isinstance(_m, dict) and _m.get('role') == 'tool' and str(_m.get('tool_call_id') or '') == _slot_tcid
+                                for _m in messages
+                            ):
+                                logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 跳过已就地补回结果的 tool_call 槽位 {i} ({_slot_tcid})")
+                                continue
                             if is_conversation_cancelled(user_id, conversation_id):
                                 logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 工具执行前检测到取消信号")
                                 _persist_tool_execution_cancelled_from_slot(i)
@@ -18589,10 +18665,12 @@ async def chat_stream(
                                         ))
 
                                         if SUSPEND_RESUME_USER_INPUT:
-                                            # 挂起本轮：截断尾部 assistant 的 tool_calls 到本工具为止（丢弃其后未跑的
-                                            # 预测调用，让续起后模型重新规划），落 PUI 标记、存 messages、发挂起终止
-                                            # 事件，结束本轮。用户事后经 /safety/decision 回应再自主续起新 run 应用决定。
+                                            # 挂起本轮：把尾部 assistant 的 tool_calls 截断到本工具为止——其后的并行预测
+                                            # tool_calls 不能留在持久 messages 里（无对应 tool 结果会让历史畸形），但**不丢弃**：
+                                            # 它们存进 PUI 标记的 speculative_tool_calls，续起时复原并就地 dispatch（见 resume 段），
+                                            # 避免续起后模型重新规划、丢失已决定的并行调用。落标记、存 messages、发挂起终止事件，结束本轮。
                                             _suspend_tcid = tool_calls_dict[i]['id']
+                                            _spec_tcs: List[Dict[str, Any]] = []
                                             for _am in reversed(messages):
                                                 if isinstance(_am, dict) and _am.get('role') == 'assistant' and isinstance(_am.get('tool_calls'), list):
                                                     _cut = None
@@ -18601,6 +18679,7 @@ async def chat_stream(
                                                             _cut = _k
                                                             break
                                                     if _cut is not None:
+                                                        _spec_tcs = [dict(_t) for _t in _am['tool_calls'][_cut + 1:] if isinstance(_t, dict)]
                                                         _am['tool_calls'] = _am['tool_calls'][: _cut + 1]
                                                     break
                                             _set_pending_user_interaction(user_id, conversation_id, {
@@ -18610,6 +18689,7 @@ async def chat_stream(
                                                 "tool_name": tool_name,
                                                 "parsed_tool_args": parsed_tool_args,
                                                 "safety_review": safety_review,
+                                                "speculative_tool_calls": _spec_tcs,
                                                 "run_id": chat_run_id,
                                                 "created_at": now,
                                             })
@@ -18756,9 +18836,11 @@ async def chat_stream(
 
                                 if SUSPEND_RESUME_USER_INPUT and not _bridge_subagent_ctx:
                                     # 挂起本轮（仅独立提问；桥接子 agent 的提问仍走阻塞，避免丢失自动续接）。
-                                    # 截断尾部 assistant 的 tool_calls 到本工具为止，落 PUI 标记、存 messages、
-                                    # 发挂起终止事件、结束本轮。用户事后经 /ask/answer 回应再自主续起新 run。
+                                    # 截断尾部 assistant 的 tool_calls 到本工具为止；其后的并行预测 tool_calls 不留在持久
+                                    # messages（无 tool 结果会畸形），但存进 PUI 标记 speculative_tool_calls，续起时复原并就地
+                                    # dispatch（见 resume 段）。落标记、存 messages、发挂起终止事件、结束本轮。用户事后经 /ask/answer 回应再续起。
                                     _suspend_tcid = tool_calls_dict[i]['id']
+                                    _spec_tcs: List[Dict[str, Any]] = []
                                     for _am in reversed(messages):
                                         if isinstance(_am, dict) and _am.get('role') == 'assistant' and isinstance(_am.get('tool_calls'), list):
                                             _cut = None
@@ -18767,6 +18849,7 @@ async def chat_stream(
                                                     _cut = _k
                                                     break
                                             if _cut is not None:
+                                                _spec_tcs = [dict(_t) for _t in _am['tool_calls'][_cut + 1:] if isinstance(_t, dict)]
                                                 _am['tool_calls'] = _am['tool_calls'][: _cut + 1]
                                             break
                                     _set_pending_user_interaction(user_id, conversation_id, {
@@ -18774,6 +18857,7 @@ async def chat_stream(
                                         "tool_call_id": _suspend_tcid,
                                         "tool_name": tool_name,
                                         "questions": _aq_questions,
+                                        "speculative_tool_calls": _spec_tcs,
                                         "run_id": chat_run_id,
                                         "created_at": datetime.now().isoformat(),
                                     })
