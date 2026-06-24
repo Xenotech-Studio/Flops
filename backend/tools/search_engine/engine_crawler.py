@@ -21,6 +21,13 @@ from typing import Any
 from common.proxy_config import get_playwright_proxy, get_proxy_url, llm_proxy_env_for_model
 from usage_system.metering import parse_usage_from_chunk_or_response, report_llm_usage, stream_extra_kwargs_for_usage
 
+# 进程外浏览器服务：搜索结果页改由独立 worker 子进程渲染，不再在本（多线程）进程内启动
+# Playwright（避免 fork 多线程进程导致的死锁）。详见 backend/tools/browser_service。
+try:
+    from tools.browser_service.client import get_client as _get_browser_client
+except Exception:
+    _get_browser_client = None
+
 logger = logging.getLogger(__name__)
 
 
@@ -161,24 +168,6 @@ async def _fetch_multi_queries_http_async(
             out.append((qi, pageno, query, html or "", final_url or url))
     return out
 
-
-def _launch_non_persistent(p, headless: bool, engine: str | None = None):
-    """无持久化目录时的启动方式（每次全新会话）。返回 (browser, context) 便于 finally 里关闭。百度/B 站时不走代理。"""
-    try:
-        browser = p.chromium.launch(headless=headless, channel="chrome")
-    except Exception:
-        browser = p.chromium.launch(headless=headless)
-    proxy = get_playwright_proxy(engine=engine)
-    ctx = browser.new_context(
-        user_agent=(
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-            "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-        ),
-        viewport={"width": 1280, "height": 720},
-        locale="en-US",
-        proxy=proxy,
-    )
-    return browser, ctx
 
 # 压缩参数（仅在 Python 端使用）
 _MAX_DEPTH = 10
@@ -1134,222 +1123,43 @@ def pick_top_n_results_via_llm_mask(
     return out[:n]
 
 
-async def _fetch_pages_parallel_async(
+def _render_search_pages_sync(
+    urls: list[str],
     *,
     engine: str,
-    query: str,
-    num_pages: int,
-    timeout_ms: int,
-    sorry_wait_timeout_sec: int,
     headless: bool,
-    profile_dir: str | None,
-) -> tuple[str, list[tuple[int, str]]]:
-    """
-    多标签页并行加载：同时打开 num_pages 个标签页并 goto，再并行取 content。
-    返回 (final_url, [(pageno, html), ...])，按 pageno 有序。
-    """
-    from playwright.async_api import async_playwright
-
-    urls = [_build_search_url(engine, query, p) for p in range(1, num_pages + 1)]
-    user_agent = (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-        "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-    )
-    viewport = {"width": 1280, "height": 720}
-    proxy = get_playwright_proxy(engine=engine)
-
-    async with async_playwright() as p:
-        browser = None
-        if profile_dir and engine == "google":
-            try:
-                context = await p.chromium.launch_persistent_context(
-                    profile_dir,
-                    headless=headless,
-                    channel="chrome",
-                    viewport=viewport,
-                    locale="en-US",
-                    user_agent=user_agent,
-                    accept_downloads=False,
-                    proxy=proxy,
-                )
-            except Exception:
-                try:
-                    browser = await p.chromium.launch(headless=headless, channel="chrome")
-                except Exception:
-                    browser = await p.chromium.launch(headless=headless)
-                context = await browser.new_context(
-                    user_agent=user_agent, viewport=viewport, locale="en-US", proxy=proxy
-                )
-        else:
-            try:
-                browser = await p.chromium.launch(headless=headless, channel="chrome")
-            except Exception:
-                browser = await p.chromium.launch(headless=headless)
-            context = await browser.new_context(
-                user_agent=user_agent, viewport=viewport, locale="en-US", proxy=proxy
-            )
-
-        try:
-            existing = context.pages
-            if existing:
-                pages = [existing[0]] + [await context.new_page() for _ in range(num_pages - 1)]
-            else:
-                pages = [await context.new_page() for _ in range(num_pages)]
-
-            async def load_one(i: int) -> None:
-                page = pages[i]
-                await page.goto(urls[i], wait_until="domcontentloaded", timeout=timeout_ms)
-                try:
-                    await page.wait_for_load_state("load", timeout=timeout_ms)
-                except Exception:
-                    pass
-
-            # 多标签页并行：同时 goto 所有页，再并行取 content
-            await asyncio.gather(*[load_one(i) for i in range(num_pages)])
-
-            # 仅第一页：Google /sorry 等待与 cookie 接受
-            if engine == "google" and pages:
-                wait_until = time.time() + max(30, sorry_wait_timeout_sec)
-                sorry_prompt_shown = False
-                while time.time() < wait_until:
-                    current_url = pages[0].url or ""
-                    if "/sorry" not in current_url and "google.com/sorry" not in current_url:
-                        break
-                    if not sorry_prompt_shown:
-                        sorry_prompt_shown = True
-                        print("\n[搜索] 检测到 Google 验证页（/sorry），请在浏览器中完成验证，程序将自动继续…\n")
-                    await asyncio.sleep(2)
-                try:
-                    accept_btn = pages[0].locator(
-                        'button:has-text("Accept all"), button:has-text("I agree"), [aria-label*="Accept"]'
-                    ).first
-                    if await accept_btn.is_visible(timeout=2000):
-                        await accept_btn.click()
-                        await asyncio.sleep(0.5)
-                except Exception:
-                    pass
-
-            await asyncio.sleep(0.5)  # 给 DOM 一点稳定时间，避免过长等待
-            contents = await asyncio.gather(*[page.content() for page in pages])
-            final_url = pages[0].url or urls[0]
-            return (final_url, [(i + 1, contents[i]) for i in range(num_pages)])
-        finally:
-            # 关闭会阻塞直到 Chrome 进程退出，常需 1～3+ 秒，是「关浏览器后感觉卡一下」的主因
-            await context.close()
-            if browser:
-                await browser.close()
-
-
-async def _fetch_multi_queries_single_browser_async(
-    *,
-    queries: list[str],
-    num_pages: int,
-    engine: str,
     timeout_ms: int,
-    sorry_wait_timeout_sec: int,
-    headless: bool,
     profile_dir: str | None,
-) -> list[tuple[int, int, str, str, str]]:
-    """
-    单窗口多标签页：同一浏览器下开 (n_queries * num_pages) 个 tab，每条查询的每一页一个 tab，并行 goto 后并行取 content。
-    返回 [(query_idx, pageno, query, html, url), ...]，便于按 query_idx 合并多页。
-    """
-    from playwright.async_api import async_playwright
+) -> list[tuple[str, str, str]]:
+    """经进程外浏览器服务渲染一组搜索结果页 URL，按输入顺序返回 [(html, final_url, error), ...]。
 
-    n = len(queries)
-    if n == 0:
-        return []
-    num_pages = max(1, min(5, int(num_pages)))
-    # 展平：(query_idx, pageno) -> url；共 n * num_pages 个 tab
-    slot_urls: list[tuple[int, int, str]] = []
-    for qi in range(n):
-        for pageno in range(1, num_pages + 1):
-            url = _build_search_url(engine, queries[qi], pageno)
-            slot_urls.append((qi, pageno, url))
-    urls_flat = [u for _qi, _p, u in slot_urls]
-    n_tabs = len(urls_flat)
-    user_agent = (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-        "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+    同步接口：由 web_search / web_search_multi_queries（经 to_thread 在工作线程执行）调用，
+    内部用 client.render_sync 调度到 API 主事件循环。Google 仅做普通渲染（本机不走 Google
+    浏览器搜索，故不再做 /sorry 人机验证轮询与同意点击），profile_dir 仍复用其 cookie 目录。
+    """
+    client = _get_browser_client() if _get_browser_client else None
+    if client is None:
+        raise RuntimeError("browser service 不可用")
+    opts: dict[str, Any] = {
+        "headless": headless,
+        "proxy": get_playwright_proxy(engine=engine),
+        "timeout_ms": int(timeout_ms),
+        "want_preview": False,
+        "locale": "en-US",
+        "wait_until": "domcontentloaded",
+    }
+    if profile_dir and engine == "google":
+        opts["persistent_profile"] = profile_dir
+    pages = client.render_sync(
+        [{"url": u} for u in urls], opts,
+        timeout=max(60.0, int(timeout_ms) / 1000 + 30),
     )
-    viewport = {"width": 1280, "height": 720}
-    proxy = get_playwright_proxy(engine=engine)
-
-    async with async_playwright() as p:
-        browser = None
-        if profile_dir and engine == "google":
-            try:
-                context = await p.chromium.launch_persistent_context(
-                    profile_dir,
-                    headless=headless,
-                    channel="chrome",
-                    viewport=viewport,
-                    locale="en-US",
-                    user_agent=user_agent,
-                    accept_downloads=False,
-                    proxy=proxy,
-                )
-            except Exception:
-                try:
-                    browser = await p.chromium.launch(headless=headless, channel="chrome")
-                except Exception:
-                    browser = await p.chromium.launch(headless=headless)
-                context = await browser.new_context(
-                    user_agent=user_agent, viewport=viewport, locale="en-US", proxy=proxy
-                )
-        else:
-            try:
-                browser = await p.chromium.launch(headless=headless, channel="chrome")
-            except Exception:
-                browser = await p.chromium.launch(headless=headless)
-            context = await browser.new_context(
-                user_agent=user_agent, viewport=viewport, locale="en-US", proxy=proxy
-            )
-
-        try:
-            pages = [await context.new_page() for _ in range(n_tabs)]
-
-            # 多标签页并行：n_tabs 个 tab 同时 goto，再并行取 content
-            async def load_one(i: int) -> None:
-                await pages[i].goto(urls_flat[i], wait_until="domcontentloaded", timeout=timeout_ms)
-                try:
-                    await pages[i].wait_for_load_state("load", timeout=timeout_ms)
-                except Exception:
-                    pass
-
-            await asyncio.gather(*[load_one(i) for i in range(n_tabs)])
-
-            if engine == "google" and pages:
-                wait_until = time.time() + max(30, sorry_wait_timeout_sec)
-                sorry_prompt_shown = False
-                while time.time() < wait_until:
-                    current_url = pages[0].url or ""
-                    if "/sorry" not in current_url and "google.com/sorry" not in current_url:
-                        break
-                    if not sorry_prompt_shown:
-                        sorry_prompt_shown = True
-                        print("\n[搜索] 检测到 Google 验证页（/sorry），请在浏览器中完成验证，程序将自动继续…\n")
-                    await asyncio.sleep(2)
-                try:
-                    accept_btn = pages[0].locator(
-                        'button:has-text("Accept all"), button:has-text("I agree"), [aria-label*="Accept"]'
-                    ).first
-                    if await accept_btn.is_visible(timeout=2000):
-                        await accept_btn.click()
-                        await asyncio.sleep(0.5)
-                except Exception:
-                    pass
-
-            await asyncio.sleep(0.5)  # 给 DOM 一点稳定时间，避免过长等待
-            contents = await asyncio.gather(*[page.content() for page in pages])
-            return [
-                (slot_urls[i][0], slot_urls[i][1], queries[slot_urls[i][0]], contents[i], pages[i].url or urls_flat[i])
-                for i in range(n_tabs)
-            ]
-        finally:
-            await context.close()
-            if browser:
-                await browser.close()
+    by_slot = {p.get("slot", i): p for i, p in enumerate(pages)}
+    out: list[tuple[str, str, str]] = []
+    for i, u in enumerate(urls):
+        p = by_slot.get(i, {})
+        out.append((p.get("html") or "", p.get("final_url") or u, p.get("error") or ""))
+    return out
 
 
 def web_search_multi_queries(
@@ -1390,24 +1200,27 @@ def web_search_multi_queries(
                 os.makedirs(profile_dir, exist_ok=True)
             except OSError:
                 profile_dir = None
-            raw_tuples = asyncio.run(
-                _fetch_multi_queries_single_browser_async(
-                    queries=q_list,
-                    num_pages=num_pages,
-                    engine=engine,
-                    timeout_ms=timeout_ms,
-                    sorry_wait_timeout_sec=sorry_wait_timeout_sec,
-                    headless=headless,
-                    profile_dir=profile_dir,
+            try:
+                slot_urls: list[tuple[int, int, str]] = []
+                for qi in range(len(q_list)):
+                    for pageno in range(1, num_pages + 1):
+                        slot_urls.append((qi, pageno, _build_search_url(engine, q_list[qi], pageno)))
+                rendered = _render_search_pages_sync(
+                    [u for _qi, _pg, u in slot_urls],
+                    engine=engine, headless=headless, timeout_ms=timeout_ms, profile_dir=profile_dir,
                 )
-            )
+                raw_tuples = [
+                    (slot_urls[i][0], slot_urls[i][1], q_list[slot_urls[i][0]], rendered[i][0], rendered[i][1])
+                    for i in range(len(slot_urls))
+                ]
+            except Exception as e:
+                logger.warning("browser service 多查询抓取失败，降级 HTTP: %s", e)
+                raw_tuples = asyncio.run(
+                    _fetch_multi_queries_http_async(queries=q_list, num_pages=num_pages, engine=engine)
+                )
         else:
             raw_tuples = asyncio.run(
-                _fetch_multi_queries_http_async(
-                    queries=q_list,
-                    num_pages=num_pages,
-                    engine=engine,
-                )
+                _fetch_multi_queries_http_async(queries=q_list, num_pages=num_pages, engine=engine)
             )
     except Exception as e:
         logger.exception("多查询抓取失败")
@@ -1640,12 +1453,6 @@ def web_search(
         {"success": True, "query": str, "url": str, "tree": str, "engine": str, "results": list}（extract_results=True 时有 results）
         或 {"success": False, "error": str}
     """
-    try:
-        from playwright.sync_api import sync_playwright
-    except ImportError:
-        logger.error("Playwright 未安装，请执行: pip install playwright && playwright install chromium")
-        return {"success": False, "error": "Playwright 未安装"}
-
     engine = (engine or "google").strip().lower()
     if engine not in _SEARCH_ENGINES:
         return {"success": False, "error": f"不支持的搜索引擎: {engine}，可选: {', '.join(_SEARCH_ENGINES)}"}
@@ -1660,98 +1467,28 @@ def web_search(
     except OSError:
         profile_dir = None
 
-    if num_pages > 1:
-        try:
-            final_url, page_htmls = asyncio.run(
-                _fetch_pages_parallel_async(
-                    engine=engine,
-                    query=query,
-                    num_pages=num_pages,
-                    timeout_ms=timeout_ms,
-                    sorry_wait_timeout_sec=sorry_wait_timeout_sec,
-                    headless=headless,
-                    profile_dir=profile_dir,
-                )
-            )
-        except Exception as e:
-            logger.exception("多页并行抓取失败")
-            return {"success": False, "error": str(e), "engine": engine}
-        for pageno, html in page_htmls:
-            page_nodes = _parse_and_walk_html(html) if html else []
-            page_nodes = _filter_and_dedupe_nodes(page_nodes)
-            if pageno > 1:
-                all_raw.append({"d": 0, "tag": "span", "text": f"--- Page {pageno} ---", "href": ""})
-            all_raw.extend(page_nodes)
-    else:
-        proxy = get_playwright_proxy(engine=engine)
-        with sync_playwright() as p:
-            browser = None
-            if profile_dir and engine == "google":
-                try:
-                    context = p.chromium.launch_persistent_context(
-                        profile_dir,
-                        headless=headless,
-                        channel="chrome",
-                        viewport={"width": 1280, "height": 720},
-                        locale="en-US",
-                        user_agent=(
-                            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                            "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-                        ),
-                        accept_downloads=False,
-                        proxy=proxy,
-                    )
-                except Exception:
-                    browser, context = _launch_non_persistent(p, headless, engine=engine)
-            else:
-                browser, context = _launch_non_persistent(p, headless, engine=engine)
-
-            try:
-                page = context.pages[0] if context.pages else context.new_page()
-                page_url = _build_search_url(engine, query, 1)
-                page.goto(page_url, wait_until="domcontentloaded", timeout=timeout_ms)
-                try:
-                    page.wait_for_load_state("load", timeout=timeout_ms)
-                except Exception:
-                    pass
-
-                if engine == "google":
-                    wait_until = time.time() + max(30, sorry_wait_timeout_sec)
-                    sorry_prompt_shown = False
-                    while time.time() < wait_until:
-                        current_url = page.url or ""
-                        if "/sorry" not in current_url and "google.com/sorry" not in current_url:
-                            break
-                        if not sorry_prompt_shown:
-                            sorry_prompt_shown = True
-                            print("\n[搜索] 检测到 Google 验证页（/sorry），请在浏览器中完成验证，程序将自动继续…\n")
-                        page.wait_for_timeout(2000)
-                    try:
-                        accept_btn = page.locator('button:has-text("Accept all"), button:has-text("I agree"), [aria-label*="Accept"]').first
-                        if accept_btn.is_visible(timeout=2000):
-                            accept_btn.click()
-                            page.wait_for_timeout(500)
-                    except Exception:
-                        pass
-
-                page.wait_for_timeout(2000)
-                final_url = page.url or page_url
-                try:
-                    html = page.content()
-                except Exception as e:
-                    if "navigating" in str(e).lower() or "changing" in str(e).lower():
-                        page.wait_for_timeout(1500)
-                        html = page.content()
-                    else:
-                        raise
-                page_nodes = _parse_and_walk_html(html) if html else []
-                page_nodes = _filter_and_dedupe_nodes(page_nodes)
-                all_raw.extend(page_nodes)
-            finally:
-                # 关闭会阻塞直到 Chrome 进程退出，常需 1～3+ 秒，是「关浏览器后感觉卡一下」的主因
-                context.close()
-                if browser:
-                    browser.close()
+    try:
+        rendered = _render_search_pages_sync(
+            [_build_search_url(engine, query, pg) for pg in range(1, num_pages + 1)],
+            engine=engine, headless=headless, timeout_ms=timeout_ms, profile_dir=profile_dir,
+        )
+        page_htmls = [(pg + 1, rendered[pg][0]) for pg in range(num_pages)]
+        final_url = rendered[0][1] if rendered else _build_search_url(engine, query, 1)
+    except Exception as e:
+        logger.warning("browser service 搜索抓取失败，降级 HTTP: %s", e)
+        page_htmls = []
+        final_url = ""
+        for pageno in range(1, num_pages + 1):
+            html, furl = _fetch_search_page_http(engine, query, pageno)
+            page_htmls.append((pageno, html))
+            if pageno == 1:
+                final_url = furl or _build_search_url(engine, query, 1)
+    for pageno, html in page_htmls:
+        page_nodes = _parse_and_walk_html(html) if html else []
+        page_nodes = _filter_and_dedupe_nodes(page_nodes)
+        if pageno > 1:
+            all_raw.append({"d": 0, "tag": "span", "text": f"--- Page {pageno} ---", "href": ""})
+        all_raw.extend(page_nodes)
 
     if not all_raw:
         return {"success": False, "error": "页面未解析到内容或结构异常"}

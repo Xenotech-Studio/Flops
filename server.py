@@ -3941,6 +3941,33 @@ async def _startup_clawhub_hot_cache_scheduler():
         logging.getLogger(__name__).warning("clawhub hot cache scheduler init failed: %s", e)
 
 
+@app.on_event("startup")
+async def _startup_browser_service():
+    """进程外浏览器服务：启动期（线程尚空闲）就拉起浏览器 worker 子进程。
+
+    必须在 startup 拉起——若拖到请求期才懒启动，又会从繁忙的多线程进程 fork，重蹈
+    2026-06-23 fork 死锁覆辙。worker 用 forkserver/spawn，全新解释器、不继承本进程锁状态。
+    启动失败不阻断服务：读页/搜索调用点会自动降级到 HTTP 抓取。
+    """
+    try:
+        from tools.browser_service.client import get_client
+
+        await get_client().start()
+        logging.getLogger(__name__).info("browser service 已就绪（进程外 Playwright worker）")
+    except Exception as e:
+        logging.getLogger(__name__).warning("browser service 启动失败（将降级 HTTP 抓取）: %s", e)
+
+
+@app.on_event("shutdown")
+async def _shutdown_browser_service():
+    try:
+        from tools.browser_service.client import get_client
+
+        await get_client().stop()
+    except Exception:
+        pass
+
+
 def _build_internal_request(method: str, path: str) -> Request:
     """最小化 Starlette Request：仅用于 startup recovery 内部直接 await chat_stream(...) 时填充
     http_request 参数。FastAPI 的 Depends 注入不会触发（手动 await 的不是 ASGI 路径），所以

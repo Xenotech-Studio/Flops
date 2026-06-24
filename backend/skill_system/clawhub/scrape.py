@@ -2,8 +2,8 @@
 ClawHub 技能目录页（SPA）抓取：当 /api/v1/skills 返回空列表时，用 Playwright 打开
 https://clawhub.ai/skills?sort=… 等待前端渲染后再从 DOM 抽取 slug。
 
-与 tools/web_reading/goal_reading.py 中 read_page_subagent（原 read_pages）的浏览器模式一致：async_playwright、
-get_playwright_proxy、chromium.launch、相同 User-Agent。
+抓取经进程外浏览器服务（backend/tools/browser_service）的 scrape op 完成：worker 子进程里
+goto → 滚动 + 反复 evaluate(JS) 增量抽取，本进程不再启动 Playwright。
 """
 from __future__ import annotations
 
@@ -14,6 +14,13 @@ import os
 from typing import Any, Dict, List, Optional
 
 import skill_system.clawhub.client
+
+# 进程外浏览器服务：clawhub 列表抓取改由独立 worker 子进程做（滚动 + evaluate 抽取），
+# 不再在本（多线程）API 进程内启动 Playwright，避免 fork 死锁。
+try:
+    from tools.browser_service.client import get_client as _get_browser_client
+except Exception:
+    _get_browser_client = None
 
 logger = logging.getLogger(__name__)
 
@@ -136,15 +143,7 @@ async def scrape_clawhub_skills_directory(
     打开 ClawHub 技能目录页，等待列表渲染，抽取技能 slug（可选多次滚动以凑够 limit）。
     需已安装 playwright 且执行过 playwright install chromium。
     """
-    try:
-        from playwright.async_api import async_playwright
-    except ImportError:
-        return {
-            "success": False,
-            "error": "未安装 playwright，请 pip install playwright && playwright install chromium",
-            "items": [],
-            "url": "",
-        }
+    client = _get_browser_client() if _get_browser_client else None
 
     try:
         from common.proxy_config import get_playwright_proxy
@@ -156,78 +155,35 @@ async def scrape_clawhub_skills_directory(
         lim = skill_system.clawhub.client._clamp_explore_limit(limit, 25, 200)
     except ValueError as e:
         return {"success": False, "error": str(e), "items": [], "url": ""}
-    proxy = get_playwright_proxy()
 
-    rows_accum: List[Dict[str, Any]] = []
-    seen_row_keys: set[str] = set()
+    if client is None:
+        return {"success": False, "error": "browser service 不可用（未配置）", "items": [], "url": url}
 
-    def _merge(rows: object) -> None:
-        if not isinstance(rows, list):
-            return
-        for r in rows:
-            if not isinstance(r, dict):
-                continue
-            s = str(r.get("slug") or "").strip()
-            href = str(r.get("href") or "").strip()
-            key = href or s
-            if not s or not key or key in seen_row_keys:
-                continue
-            seen_row_keys.add(key)
-            rows_accum.append(r)
-
+    scroll_rounds = int(os.environ.get("FLOPS_CLAWHUB_SCRAPE_MAX_SCROLL", "24") or "24")
+    scroll_rounds = max(1, min(scroll_rounds, 80))
     try:
-        async with async_playwright() as p:
-            try:
-                browser = await p.chromium.launch(headless=headless, channel="chrome")
-            except Exception:
-                browser = await p.chromium.launch(headless=headless)
-            context = await browser.new_context(
-                user_agent=_USER_AGENT,
-                viewport={"width": 1280, "height": 720},
-                locale="en-US",
-                proxy=proxy,
-            )
-            page = await context.new_page()
-            try:
-                await page.goto(url, wait_until="domcontentloaded", timeout=goto_timeout_ms)
-                try:
-                    await page.wait_for_load_state("load", timeout=min(30_000, goto_timeout_ms))
-                except Exception:
-                    pass
-                try:
-                    await page.wait_for_load_state("networkidle", timeout=15_000)
-                except Exception:
-                    pass
-                try:
-                    await page.wait_for_function(_WAIT_LIST_READY_JS, timeout=render_wait_ms)
-                except Exception:
-                    logger.debug("clawhub scrape: wait_for_function timed out or failed", exc_info=True)
-
-                scroll_rounds = int(os.environ.get("FLOPS_CLAWHUB_SCRAPE_MAX_SCROLL", "24") or "24")
-                scroll_rounds = max(1, min(scroll_rounds, 80))
-                stall = 0
-                for i in range(scroll_rounds):
-                    _merge(await page.evaluate(_EXTRACT_JS))
-                    if len(rows_accum) >= lim:
-                        break
-                    prev = len(rows_accum)
-                    await page.evaluate("window.scrollBy(0, 1600)")
-                    await asyncio.sleep(0.55)
-                    _merge(await page.evaluate(_EXTRACT_JS))
-                    if len(rows_accum) >= lim:
-                        break
-                    if len(rows_accum) == prev:
-                        stall += 1
-                        if stall >= 4:
-                            break
-                    else:
-                        stall = 0
-            finally:
-                await browser.close()
+        res = await client.scrape(url, opts={
+            "headless": headless,
+            "proxy": get_playwright_proxy(),
+            "user_agent": _USER_AGENT,
+            "viewport": {"width": 1280, "height": 720},
+            "locale": "en-US",
+            "goto_timeout_ms": goto_timeout_ms,
+            "render_wait_ms": render_wait_ms,
+            "wait_js": _WAIT_LIST_READY_JS,
+            "extract_js": _EXTRACT_JS,
+            "scroll_rounds": scroll_rounds,
+            "scroll_by": 1600,
+            "scroll_pause_ms": 550,
+            "limit": lim,
+            "dedupe_keys": ["href", "slug"],
+            "stall_max": 4,
+        })
     except Exception as e:
-        logger.warning("clawhub playwright scrape failed: %s", e)
+        logger.warning("clawhub browser service scrape failed: %s", e)
         return {"success": False, "error": str(e), "items": [], "url": url}
 
+    rows_accum = res.get("rows") or []
     items = _rows_to_api_like_items(rows_accum, lim)
     ok = len(items) > 0
     if ok:
