@@ -641,12 +641,34 @@ def _meta_for_persistence(meta: dict) -> dict:
     return m
 
 
-def _incremental_msg_write_enabled() -> bool:
+_INCR_FLAG_KEY = "flops:flags:incremental_msg_write"
+_INCR_FLAG_CACHE = {"val": False, "ts": 0.0}
+_INCR_FLAG_TTL = 5.0  # 秒：Redis flag 读缓存，避免每 save 一次 GET；翻 flag 最多 5s 生效
+
+
+def _incremental_msg_write_enabled(r: Any = None) -> bool:
     """Phase 2 树迁移：纯追加增量写快路径开关。默认关——开前先让 Phase 1 影子读 soak 干净。
+    可即时 live 翻：SET flops:flags:incremental_msg_write 1/0（≤5s 生效，便于异常秒回滚）。
+    env FLOPS_INCREMENTAL_MSG_WRITE 若显式设则覆盖 Redis（永久配置/逃生口）。
     见 MESSAGE_TREE_MIGRATION_DESIGN.md。"""
-    return os.environ.get("FLOPS_INCREMENTAL_MSG_WRITE", "0").strip().lower() in (
-        "1", "true", "yes", "on",
-    )
+    env = os.environ.get("FLOPS_INCREMENTAL_MSG_WRITE")
+    if env is not None and env.strip() != "":
+        return env.strip().lower() in ("1", "true", "yes", "on")
+    if r is None:
+        return False
+    import time
+    now = time.time()
+    if now - _INCR_FLAG_CACHE["ts"] < _INCR_FLAG_TTL:
+        return bool(_INCR_FLAG_CACHE["val"])
+    try:
+        raw = r.get(_INCR_FLAG_KEY)
+        s = (raw.decode("utf-8") if isinstance(raw, bytes) else raw) if raw is not None else ""
+        val = str(s).strip().lower() in ("1", "true", "yes", "on")
+    except Exception:
+        val = False
+    _INCR_FLAG_CACHE["val"] = val
+    _INCR_FLAG_CACHE["ts"] = now
+    return val
 
 
 def _persist_one_message(
@@ -1143,8 +1165,9 @@ def save_merged_conversation(r: Any, conv_key: str, merged: dict) -> None:
     pipe = r.pipeline(transaction=True)
     # Phase 2：纯追加走增量快路径（O(新增)），非纯追加回退全量重写（当前正确行为）。
     # 默认关；开关 + leaf_msg_id 维护一起 gate，关时与改前字节一致。
+    _incr_on = _incremental_msg_write_enabled(r)
     took_fast = False
-    if _incremental_msg_write_enabled():
+    if _incr_on:
         try:
             took_fast = _append_messages_incremental(
                 r, user_id, conversation_id, messages, pipe=pipe, encrypted=encrypted
@@ -1155,7 +1178,7 @@ def save_merged_conversation(r: Any, conv_key: str, merged: dict) -> None:
     if not took_fast:
         _write_messages(r, user_id, conversation_id, messages, pipe=pipe, encrypted=encrypted)
     _write_compactions(r, user_id, conversation_id, summaries, pipe=pipe)
-    if _incremental_msg_write_enabled():
+    if _incr_on:
         # leaf 指针：两路写后 messages 末条都已回写 _msg_id（Phase 3 读模型用）。
         _last = messages[-1] if (messages and isinstance(messages[-1], dict)) else None
         meta["leaf_msg_id"] = _last.get("_msg_id") if _last else None
