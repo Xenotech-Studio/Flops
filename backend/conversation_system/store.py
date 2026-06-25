@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import secrets
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
@@ -640,6 +641,108 @@ def _meta_for_persistence(meta: dict) -> dict:
     return m
 
 
+def _incremental_msg_write_enabled() -> bool:
+    """Phase 2 树迁移：纯追加增量写快路径开关。默认关——开前先让 Phase 1 影子读 soak 干净。
+    见 MESSAGE_TREE_MIGRATION_DESIGN.md。"""
+    return os.environ.get("FLOPS_INCREMENTAL_MSG_WRITE", "0").strip().lower() in (
+        "1", "true", "yes", "on",
+    )
+
+
+def _persist_one_message(
+    r: Any,
+    exe: Any,
+    order_k: str,
+    user_id: str,
+    conversation_id: str,
+    msg: dict,
+    idx: int,
+    prev_id: Optional[str],
+    encrypted: bool,
+    kconv: Any,
+) -> str:
+    """落一条 canonical 消息：发 _msg_id（缺则生成、回写）、定 parent、加密、ratchet 防覆盖、
+    SET message:* + RPUSH order + SQLite dual-write。返回 msg_id。
+
+    **全量重写与增量追加共用此函数**，保证两条路径对单条消息的写字节完全一致（见等价测试）。
+    """
+    msg_id = msg.get("_msg_id")
+    if not isinstance(msg_id, str) or not msg_id:
+        msg_id = _generate_msg_id()
+    # parent：已显式提供则尊重；否则按 active branch 上一条算（首条 idx==0 → None=根）
+    parent_id = msg.get("_parent_msg_id")
+    if parent_id is None and idx > 0:
+        parent_id = prev_id
+    # 身份字段回写 in-memory dict（同一 messages list 后续 save 认得出，不重发 id）
+    msg["_msg_id"] = msg_id
+    msg["_msg_index"] = idx
+    msg["_parent_msg_id"] = parent_id
+    stored = dict(msg)
+    if encrypted:
+        stored = encrypt_message_for_storage(stored, kconv)
+    mk = message_data_key(user_id, conversation_id, msg_id)
+    if encrypted:
+        # Ratchet 防御：覆盖写前看一眼 Redis 旧值，密文字段被清空时拷回，防丢。
+        try:
+            old_blob = r.get(mk)
+        except Exception:
+            old_blob = None
+        if old_blob:
+            try:
+                old_existing = json.loads(
+                    old_blob.decode("utf-8") if isinstance(old_blob, bytes) else old_blob
+                )
+            except json.JSONDecodeError:
+                old_existing = None
+            if isinstance(old_existing, dict):
+                stored = merge_preexisting_ciphertext(stored, old_existing)
+    exe.set(mk, json.dumps(stored, ensure_ascii=False))
+    exe.rpush(order_k, msg_id)
+    _hs_double_write_msg(user_id, conversation_id, stored, idx)
+    return msg_id
+
+
+def _append_messages_incremental(
+    r: Any,
+    user_id: str,
+    conversation_id: str,
+    messages: List[Any],
+    *,
+    pipe: Any = None,
+    encrypted: bool = False,
+) -> bool:
+    """纯追加快路径：当已存 message_order 是 incoming 的严格 id 前缀（incoming 更长）时，
+    只写新增尾巴 [n_stored:]，不 delete、不 trim、不碰前缀 → O(新增条数)。
+
+    返回 True=走了快路径；False=非纯追加（截断/编辑/原地改/中段分叉/含非 dict），
+    调用方据此回退到全量 _write_messages（当前正确行为）。安全性：所有 False 判据都在
+    任何写之前返回，pipe 保持干净；只有判定通过才进写循环。
+    """
+    if any(not isinstance(m, dict) for m in messages):
+        return False  # 非全 dict：下标对齐不可靠，回退全量
+    exe = pipe or r
+    order_k = message_order_key(user_id, conversation_id)
+    try:
+        raw_ids = r.lrange(order_k, 0, -1)  # 一次同步读，拿已存 canonical id 序
+    except Exception:
+        return False
+    stored_ids = [(_decode_redis(x) or "") for x in raw_ids]
+    n_stored = len(stored_ids)
+    n_in = len(messages)
+    if n_in <= n_stored:
+        return False  # 同长/更短 = 可能截断或原地改 → 回退全量（安全）
+    for i in range(n_stored):
+        if messages[i].get("_msg_id") != stored_ids[i]:
+            return False  # 前缀 id 不一致 = 中段变了 → 回退全量
+    kconv = get_active_kconv() if encrypted else None
+    prev_id: Optional[str] = stored_ids[-1] if n_stored > 0 else None
+    for idx in range(n_stored, n_in):
+        prev_id = _persist_one_message(
+            r, exe, order_k, user_id, conversation_id, messages[idx], idx, prev_id, encrypted, kconv
+        )
+    return True
+
+
 def _write_messages(
     r: Any,
     user_id: str,
@@ -681,50 +784,10 @@ def _write_messages(
     for idx, msg in enumerate(messages):
         if not isinstance(msg, dict):
             continue
-        msg_id = msg.get("_msg_id")
-        if not isinstance(msg_id, str) or not msg_id:
-            msg_id = _generate_msg_id()
-        # parent：已显式提供则尊重；否则按 active branch 上一条算
-        parent_id = msg.get("_parent_msg_id")
-        if parent_id is None and idx > 0:
-            parent_id = prev_id
-        # 把身份字段**回写到 in-memory msg dict**，让 caller 后续在同一 messages list 上
-        # 再触发的 save 也认得出这条消息（不会因 _msg_id 缺失而被 _generate_msg_id 重新发牌、
-        # 老 key 沦为 orphan）。chat_stream 一次响应内会多次 save（每个 tool step 一次），
-        # 早期版本没回写就每次刷新 id，每条新消息都会留下一串等长的中间 orphan。
-        msg["_msg_id"] = msg_id
-        msg["_msg_index"] = idx
-        msg["_parent_msg_id"] = parent_id  # 首条为 None
-        stored = dict(msg)
-        if encrypted:
-            # kconv 可能为 None：encrypt_message_for_storage 会智能跳过 "已加密 / 双在"
-            # 的字段；仅当某字段是 "明文待加密" 才需要 kconv，否则才会抛 RuntimeError
-            stored = encrypt_message_for_storage(stored, kconv)
-        mk = message_data_key(user_id, conversation_id, msg_id)
-        if encrypted:
-            # Ratchet 防御：在覆盖写之前先看一眼 Redis 现有这条 msg 的状态。
-            # 如果 chat 路径 in-memory msg 里某个加密字段被清成了 None / [] 而
-            # Redis 已有 ciphertext，把 ciphertext 拷回 stored，防止覆盖丢失。
-            # 一次 GET 的同步往返不进 pipe，是为了在 exe.set 之前拿到旧值。
-            # 经济性：只在加密 conv 触发；明文 conv 完全 bypass。
-            try:
-                old_blob = r.get(mk)
-            except Exception:
-                old_blob = None
-            if old_blob:
-                try:
-                    old_existing = json.loads(
-                        old_blob.decode("utf-8") if isinstance(old_blob, bytes) else old_blob
-                    )
-                except json.JSONDecodeError:
-                    old_existing = None
-                if isinstance(old_existing, dict):
-                    stored = merge_preexisting_ciphertext(stored, old_existing)
-        exe.set(mk, json.dumps(stored, ensure_ascii=False))
-        exe.rpush(order_k, msg_id)
-        # SQLite dual-write per message (best-effort). 用 `stored` 是为了让
-        # SQLite 的 content/content_ciphertext 跟 Redis SET 的字节内容一致。
-        _hs_double_write_msg(user_id, conversation_id, stored, idx)
+        # 单条写逻辑与增量追加快路径共用 _persist_one_message，保证两路字节一致。
+        msg_id = _persist_one_message(
+            r, exe, order_k, user_id, conversation_id, msg, idx, prev_id, encrypted, kconv
+        )
         _canonical_ids.append(msg_id)
         prev_id = msg_id
 
@@ -1078,8 +1141,24 @@ def save_merged_conversation(r: Any, conv_key: str, merged: dict) -> None:
     if encrypted:
         _encrypt_conv_meta_string_field(meta, "title")
     pipe = r.pipeline(transaction=True)
-    _write_messages(r, user_id, conversation_id, messages, pipe=pipe, encrypted=encrypted)
+    # Phase 2：纯追加走增量快路径（O(新增)），非纯追加回退全量重写（当前正确行为）。
+    # 默认关；开关 + leaf_msg_id 维护一起 gate，关时与改前字节一致。
+    took_fast = False
+    if _incremental_msg_write_enabled():
+        try:
+            took_fast = _append_messages_incremental(
+                r, user_id, conversation_id, messages, pipe=pipe, encrypted=encrypted
+            )
+        except Exception:
+            logger.warning("incremental append failed, falling back to full rewrite", exc_info=False)
+            took_fast = False
+    if not took_fast:
+        _write_messages(r, user_id, conversation_id, messages, pipe=pipe, encrypted=encrypted)
     _write_compactions(r, user_id, conversation_id, summaries, pipe=pipe)
+    if _incremental_msg_write_enabled():
+        # leaf 指针：两路写后 messages 末条都已回写 _msg_id（Phase 3 读模型用）。
+        _last = messages[-1] if (messages and isinstance(messages[-1], dict)) else None
+        meta["leaf_msg_id"] = _last.get("_msg_id") if _last else None
     pipe.set(conv_key, json.dumps(meta, ensure_ascii=False))
     pipe.execute()
     # SQLite dual-write of conv meta. Messages/compactions were already
