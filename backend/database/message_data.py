@@ -102,7 +102,18 @@ def init_schema() -> None:
             "is_meta":                      "INTEGER DEFAULT 0",
             "kind":                         "TEXT",
             "task_event_json":              "TEXT",
+            # Phase 0 树迁移：单调创建序。当前镜像 msg_index（见 save_message），
+            # 后续阶段切真·每对话单调计数器，用于尾读 + 兄弟分支按时序定序。
+            "seq":                          "INTEGER",
         })
+        # Phase 0 树迁移索引：parent_msg_id 回溯（读时从 leaf 沿 parent 重建活跃路径）+
+        # seq 尾读。须在 seq 列 ADD 之后建，故放 _ensure_columns 之后而非 _SCHEMA 里。
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_msg_conv_parent ON messages(conversation_id, parent_msg_id)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_msg_conv_seq ON messages(conversation_id, seq)"
+        )
         _schema_ready = True
 
 
@@ -317,8 +328,8 @@ def save_message(msg: dict[str, Any]) -> None:
                 reasoning_seconds, reasoning_seconds_ciphertext,
                 run_id, arrival, metadata_json,
                 msg_index, parent_msg_id, created_at,
-                is_meta, kind, task_event_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                is_meta, kind, task_event_json, seq
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 mid,
@@ -343,6 +354,9 @@ def save_message(msg: dict[str, Any]) -> None:
                 is_meta_int,
                 kind_val,
                 task_event_json_val,
+                # Phase 0：seq 暂镜像 msg_index（追加场景与位置同序、可比较）。
+                # 后续阶段引入每对话单调计数器后改为真正的创建序。
+                msg_index_raw,
             ),
         )
 
