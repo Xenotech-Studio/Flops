@@ -5,10 +5,60 @@
 
 from __future__ import annotations
 
+import os
+import re
 from typing import Any, Dict, List, Optional, Tuple
 
 
 Token = Dict[str, str]  # {"t": "s", "raw": "..."} | {"t": "c", "ch": "..."}
+
+
+# ── 护栏：有状态终端模拟器(_normalize_terminal_output_core)是按列定位的，单行 O(行长²)。
+# 一条不带换行/大量 \r 覆盖的超大输出会把它打成 O(n²) 钉死事件循环（线上全站超时）。
+# 故：只在「输入够小且无超长行」时跑模拟器；否则退化为 O(n) 的线性兜底（同 Claude Code
+# stripAnsi 思路——笨但安全：\r 取每行最后一段近似覆盖语义、剥 CSI/OSC/控制符，颜色丢弃）。
+_TERMNORM_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+_TERMNORM_CSI_RE = re.compile(r"\x1b\[[0-9;:?]*[ -/]*[@-~]")
+_TERMNORM_OTHER_ESC_RE = re.compile(r"\x1b[@-Z\\-_]|\x1b[ -/]*[0-9A-Za-z]")
+_TERMNORM_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")  # 含 0x1b：剥残留 ESC
+
+
+def _termnorm_emulator_max_chars() -> int:
+    try:
+        return max(4096, int(os.environ.get("FLOPS_TERMNORM_EMULATOR_MAX_CHARS", "32768")))
+    except (TypeError, ValueError):
+        return 32768
+
+
+def _termnorm_emulator_max_line() -> int:
+    try:
+        return max(512, int(os.environ.get("FLOPS_TERMNORM_EMULATOR_MAX_LINE", "4096")))
+    except (TypeError, ValueError):
+        return 4096
+
+
+def _termnorm_has_overlong_line(s: str, limit: int) -> bool:
+    last = -1
+    for i, ch in enumerate(s):
+        if ch == "\n":
+            if i - last - 1 > limit:
+                return True
+            last = i
+    return (len(s) - last - 1) > limit
+
+
+def _cheap_linear_normalize(input_s: str) -> str:
+    """O(n) 线性兜底：跳过按列定位的模拟器，只做控制符清理。用于超大/超长行输入。"""
+    s = _TERMNORM_OSC_RE.sub("", input_s)
+    out: List[str] = []
+    for line in s.split("\n"):
+        if "\r" in line:
+            line = line.rsplit("\r", 1)[-1]
+        line = _TERMNORM_CSI_RE.sub("", line)
+        line = _TERMNORM_OTHER_ESC_RE.sub("", line)
+        line = _TERMNORM_CTRL_RE.sub("", line)
+        out.append(line)
+    return "\n".join(out)
 
 
 def _join_tokens(tokens: List[Token]) -> str:
@@ -170,6 +220,11 @@ def _split_incomplete_escape_suffix(s: str) -> Tuple[str, str]:
 def normalize_terminal_output(input_s: str, *, keep_sgr: bool = True) -> str:
     if not isinstance(input_s, str) or not input_s:
         return ""
+    # 护栏：大输入或超长行 → 走 O(n) 线性兜底，绝不让 O(行长²) 的模拟器钉死事件循环。
+    if len(input_s) > _termnorm_emulator_max_chars() or _termnorm_has_overlong_line(
+        input_s, _termnorm_emulator_max_line()
+    ):
+        return _cheap_linear_normalize(input_s)
     body, suffix = _split_incomplete_escape_suffix(input_s)
     return _normalize_terminal_output_core(body, keep_sgr=keep_sgr) + suffix
 
