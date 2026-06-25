@@ -35,7 +35,8 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import Any
+import os
+from typing import Any, Callable
 
 import app_state
 from database import compaction_data, conversation_data, message_data, token_data, user_data
@@ -283,6 +284,75 @@ def save_message(msg: dict[str, Any]) -> None:
         logger.warning("save_message cache write-back failed for %s/%s: %s", cid, mid, e)
 
 
+# ── Phase 1 树迁移：影子读校验 ──────────────────────────────────────────────
+# 在每次 chat 读后，用同一批已 fetch 的行，额外按「从 max-seq 叶子沿 parent_msg_id 回溯」
+# 重建活跃路径，断言它 == 现行 ORDER BY msg_index 序。不一致只**记日志**，绝不改返回值/抛错。
+# 目的：在 Phase 3 把读切到树之前，用线上真实流量证明 tree≡linear。默认开，可 env 关。
+_TREE_SHADOW_MISMATCH_LOGGED = 0
+_TREE_SHADOW_MISMATCH_CAP = 1000
+
+
+def _tree_shadow_enabled() -> bool:
+    return os.environ.get("FLOPS_TREE_SHADOW_READ", "1").strip().lower() not in (
+        "0", "false", "no", "off", "",
+    )
+
+
+def _tree_order_ids(rows: list) -> list[str] | None:
+    """从 max-seq 叶子沿 parent_msg_id 回溯重建活跃路径 id 序。断链/损坏 → None。"""
+    if not rows:
+        return []
+    by_id: dict[str, Any] = {}
+    children: set[str] = set()
+    for r in rows:
+        by_id[r["msg_id"]] = r
+        p = r["parent_msg_id"]
+        if p:
+            children.add(p)
+    tips = [r for r in rows if r["msg_id"] not in children]
+    pool = tips or list(rows)
+
+    def _key(r: Any):
+        s = r["seq"]
+        return s if s is not None else r["msg_index"]
+
+    leaf = max(pool, key=_key)
+    chain: list[str] = []
+    seen: set[str] = set()
+    cur: str | None = leaf["msg_id"]
+    while cur is not None and cur not in seen:
+        seen.add(cur)
+        r = by_id.get(cur)
+        if r is None:
+            return None  # dangling parent
+        chain.append(cur)
+        cur = r["parent_msg_id"]
+    chain.reverse()
+    return chain
+
+
+def _tree_shadow_validate(conv_id: str, rows: list, linear_ids: list[str]) -> None:
+    global _TREE_SHADOW_MISMATCH_LOGGED
+    try:
+        tree_ids = _tree_order_ids(rows)
+        if tree_ids == linear_ids:
+            return
+        if _TREE_SHADOW_MISMATCH_LOGGED >= _TREE_SHADOW_MISMATCH_CAP:
+            return
+        _TREE_SHADOW_MISMATCH_LOGGED += 1
+        first_diff = next(
+            (i for i, (a, b) in enumerate(zip(tree_ids or [], linear_ids)) if a != b),
+            min(len(tree_ids) if tree_ids is not None else 0, len(linear_ids)),
+        )
+        logger.warning(
+            "TREE_SHADOW_MISMATCH conv=%s linear_len=%d tree_len=%s first_diff=%d",
+            conv_id, len(linear_ids),
+            "dangling" if tree_ids is None else len(tree_ids), first_diff,
+        )
+    except Exception:
+        pass  # 影子永不影响真实读
+
+
 def get_conv_messages(conv_id: str) -> list[dict[str, Any]]:
     """Full ordered message list for a conversation (no pagination).
 
@@ -300,6 +370,8 @@ def get_conv_messages(conv_id: str) -> list[dict[str, Any]]:
         """,
         (conv_id,),
     ).fetchall()
+    if rows and _tree_shadow_enabled():
+        _tree_shadow_validate(conv_id, rows, [r["msg_id"] for r in rows])
     return [message_data._row_to_dict(r) for r in rows]
 
 
@@ -490,6 +562,58 @@ def load_merged_conversation(
     out = _flatten_conv_meta(conv)
     out["messages"] = messages
     out["context_summaries"] = summaries
+    return out
+
+
+def load_conversation_meta(
+    redis_client: Any,
+    user_id: str,
+    conv_id: str,
+    *,
+    include_summaries: bool = True,
+    perf: Callable[[str], None] | None = None,
+) -> dict[str, Any] | None:
+    """Meta-only view of a conversation: same conv-level top-level fields as
+    ``load_merged_conversation`` (``encrypted`` / ``k_conv_blob`` /
+    ``bound_agent_id`` / ``cowriter_layout`` / ``title`` …) but **without** the
+    ``messages`` list — and crucially without the heavy per-conversation
+    SQLite message scan (``get_conv_messages``) and per-message decryption.
+
+    For paths that only need conv-level meta (Desktop Core resume, subscribe's
+    encryption setup): loading 100+ messages + decrypting each just to read
+    ``k_conv_blob`` is the ~3s cost this skips.
+
+    ``context_summaries`` (compactions) are small and conv-level, so they're
+    included by default for shape parity with the merged view; pass
+    ``include_summaries=False`` to skip that one extra SQLite query.
+
+    ``redis_client`` is accepted for signature symmetry with
+    ``load_merged_conversation``; the implementation uses
+    ``app_state.redis_client_user`` internally via the cache-aside helpers.
+    Owner mismatch → None, matching the legacy per-user keyspace partitioning.
+    """
+    if not isinstance(conv_id, str) or not conv_id:
+        return None
+
+    # 临时埋点（仅 /meta 端点会传 perf；其它 caller perf=None 全程 no-op）：
+    # 把 load 拆成 get_conversation(redis get/sqlite) vs flatten vs list_compactions(sqlite)。
+    conv = get_conversation(conv_id)
+    if perf:
+        perf("load.get_conversation")
+    if conv is None:
+        return None
+    if user_id and conv.get("user_id") != user_id:
+        return None
+
+    out = _flatten_conv_meta(conv)
+    if perf:
+        perf("load.flatten")
+    # Deliberately no ``messages`` key — callers asking for meta must not pay
+    # for (nor accidentally persist) a messages snapshot. See server-side
+    # /meta endpoint: it never writes this payload back.
+    out["context_summaries"] = list_conv_compactions(conv_id) if include_summaries else []
+    if perf:
+        perf("load.list_compactions")
     return out
 
 
