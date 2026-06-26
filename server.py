@@ -19,8 +19,6 @@ import os
 import asyncio
 import queue
 import threading
-import functools
-import concurrent.futures
 import contextvars
 import copy
 import logging
@@ -165,10 +163,6 @@ from tools.flowtask.tools import (
     get_tasks_handler,
     list_flowtask_projects_handler,
     show_task_tree_in_project_handler,
-    create_task_handler,
-    update_task_handler,
-    move_task_to_project_handler,
-    delete_task_handler,
 )
 from tools.search_engine import (
     read_page_raw_handler,
@@ -857,7 +851,7 @@ def init_tool_registry():
             "type": "function",
             "function": {
                 "name": "get_tasks",
-                "description": "拉取当前用户的任务平铺列表（跨所有项目，每条含完整 UUID）。可按日期和完成状态过滤。",
+                "description": "获取当前用户的任务列表。默认返回当前用户的所有任务（包括所有项目中的任务）。支持按日期和完成状态过滤。返回的每条任务中 id 为完整 UUID；若在 show_task_tree_in_project 树文本中只看到 8 位十六进制，那是同一 id 的缩写（无连字符十六进制前 8 位），FlowTask 服务端对多数「指向已有任务」的接口也接受这种前缀形式（全库唯一时）。",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -879,7 +873,7 @@ def init_tool_registry():
                         },
                         "date_field": {
                             "type": "string",
-                            "description": "按哪个日期字段过滤（可选，默认 createddatetime）。查 DDL 用 enddatetime。",
+                            "description": "用于过滤的日期字段（可选，默认 'createddatetime'）。FlowTask 中 startdatetime=时段开始，enddatetime=截止/DDL（二者不可混用；查 DDL 必须用 enddatetime，勿用 startdatetime 代替）。创建时间用 createddatetime；最后编辑用 lastediteddatetime。可选值：createddatetime、startdatetime、enddatetime、lastediteddatetime。",
                             "enum": ["createddatetime", "startdatetime", "enddatetime", "lastediteddatetime"]
                         }
                     },
@@ -897,7 +891,7 @@ def init_tool_registry():
             "type": "function",
             "function": {
                 "name": "list_flowtask_projects",
-                "description": "列出当前用户的全部项目（id、名称、是否归档）。",
+                "description": "列出当前用户在 FlowTask 中的全部项目（id、名称、是否已归档）。列表中始终含默认个人项目：project_id 为「登录用户 id + _personal」（例 steven → steven_personal）；无需创建、不可删除，适合个人规划与杂务。查看任务树时先取 project_id 再调用 show_task_tree_in_project。",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -920,7 +914,7 @@ def init_tool_registry():
             "type": "function",
             "function": {
                 "name": "show_task_tree_in_project",
-                "description": "输出某项目的任务层级树（Linux tree 风格文本）；已折叠的里程碑类节点不展开、仅提示子项数。",
+                "description": "展示指定 FlowTask 项目内的任务层次结构，文本格式类似 Linux tree（├── / └── / │）。层级与画布主父（primaryParentId / childrenId）一致。FlowTask 中子相对父的语义是「前置」：子任务应先推进，再收束到父所代表的阶段/目标；读树时可理解为从具体事项逐步走向最终要达成的结果（详见 Planning 包系统说明）。可折叠且已折叠的里程碑类节点（milestone、chore_area、periodic 等）不展开子树，仅一行提示「共 N 条子内容已折叠」；其 childrenId 子图内的节点也不会在树中其它位置重复列出。默认括号里的任务 id **不是完整 id**：仅为完整 UUID 去掉连字符后的**前 8 位十六进制**（省上下文）；完整 id 为 36 字符 UUID。多数 FlowTask「指向已有任务」的接口支持用**任意长度的十六进制前缀**代替完整 id（全库唯一即可）；若前缀冲突服务端会报歧义，此时设 full_task_ids=true 查看完整 UUID 或加长前缀。详见已打开的 Planning 工具包系统说明。",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -930,7 +924,7 @@ def init_tool_registry():
                         },
                         "full_task_ids": {
                             "type": "boolean",
-                            "description": "为 true 显示完整任务 UUID（前缀冲突或要复制整 id 时用）；默认 false 为 8 位缩写。",
+                            "description": "为 true 时在树中显示完整任务 UUID（前缀冲突或必须复制整 id 时用）；默认 false 为 8 位缩写（非完整 id，含义见工具说明与 Planning 包系统提示）。",
                         },
                         "include_task_fields": {
                             "type": "array",
@@ -938,7 +932,7 @@ def init_tool_registry():
                                 "type": "string",
                                 "enum": sorted(TASK_TREE_EXTRA_FIELD_KEYS),
                             },
-                            "description": "可选。每行任务末尾追加展示的字段（多选，顺序即输出顺序）。doing 仅进行中显示；done_quality 已弃用，映射为 acceptance_status。",
+                            "description": "可选。每项任务行末尾追加展示的字段（多选，顺序即输出顺序）。startdatetime 仅=时段/区间开始（非 DDL）；enddatetime=截止/DDL（与 start 不可混用，见 Planning 包系统说明）。还可选：lastediteddatetime、createddatetime、completed_time、priority、note、type、doing（仅进行中显示）、acceptance_status、creator、users。done_quality 已弃用，映射为 acceptance_status。",
                         },
                     },
                     "required": ["project_id"],
@@ -946,206 +940,6 @@ def init_tool_registry():
             },
         },
         show_task_tree_in_project_handler,
-    )
-
-    register_tool(
-        "/tools/planning",
-        "create_task",
-        {
-            "type": "function",
-            "function": {
-                "name": "create_task",
-                "description": "在指定项目内新建一条任务，自动分配 ID；可挂到父任务下，或在父子之间中插。",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "project_id": {
-                            "type": "string",
-                            "description": "目标项目 ID。先调用 list_flowtask_projects 获取。",
-                        },
-                        "title": {
-                            "type": "string",
-                            "description": "任务标题（必填，不能为空）。",
-                        },
-                        "note": {
-                            "type": "string",
-                            "description": "任务备注/描述（可选）。附件请用 files 字段，别把文件链接塞进 note。",
-                        },
-                        "files": {
-                            "type": "array",
-                            "description": "任务附件（可选）。每项 {url, name}：url 支持对话里的附件 COS 直链（会被自动转存为持久链接，脱离对话生命周期），name 为展示文件名。这是放 PDF/图片等附件的专用字段，别塞进 note。",
-                            "items": {
-                                "type": "object",
-                                "properties": {
-                                    "url": {"type": "string", "description": "文件 URL（支持对话附件 COS 直链）"},
-                                    "name": {"type": "string", "description": "展示文件名"},
-                                },
-                                "required": ["url", "name"],
-                            },
-                        },
-                        "parent_task_id": {
-                            "type": "string",
-                            "description": "父任务 ID（可选）。新任务作为它的子挂其下；须同项目。不传则成为游离根节点——仅在确无合适父任务时使用。",
-                        },
-                        "existing_child_id": {
-                            "type": "string",
-                            "description": "已有任务 ID（可选，中插用）。与 parent_task_id 同给时插在二者之间（父→新→原子）；须是 parent 的直接子、且同项目。",
-                        },
-                        "relPos_x": {
-                            "type": "number",
-                            "description": "画布相对父节点的横向偏移（可选）。不传用合理默认（单子直下、多子递增）。",
-                        },
-                        "relPos_y": {
-                            "type": "number",
-                            "description": "画布相对父节点的纵向偏移（可选，默认 70）。",
-                        },
-                        "unorganized": {
-                            "type": "boolean",
-                            "description": "可选。true 且无父无中插时，新任务落进「未整理区」（适合暂未归位的杂务）。",
-                        },
-                        "start_datetime": {
-                            "type": "string",
-                            "description": "时段开始时间（可选，ISO 8601）。非截止时间。",
-                        },
-                        "end_datetime": {
-                            "type": "string",
-                            "description": "截止/DDL 时间（可选，ISO 8601）。",
-                        },
-                        "priority": {
-                            "type": "string",
-                            "description": "优先级标记（可选）。",
-                        },
-                        "type": {
-                            "type": "string",
-                            "description": "任务类型（可选，默认 task）。",
-                            "enum": ["task", "milestone"],
-                        },
-                    },
-                    "required": ["project_id", "title"],
-                },
-            },
-        },
-        create_task_handler,
-    )
-
-    register_tool(
-        "/tools/planning",
-        "update_task",
-        {
-            "type": "function",
-            "function": {
-                "name": "update_task",
-                "description": "修改一条任务的标题/备注/状态/时间/优先级/画布位置等，可一次改多个字段（只改传入的）。",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "task_id": {
-                            "type": "string",
-                            "description": "要修改的任务 ID。",
-                        },
-                        "title": {"type": "string", "description": "新标题（可选）。"},
-                        "note": {"type": "string", "description": "新备注（可选）。附件请用 files 字段。"},
-                        "files": {
-                            "type": "array",
-                            "description": "附件列表（可选）。传入会**整体替换**任务原有附件（传空数组=清空）。每项 {url, name}：url 支持对话附件 COS 直链（自动转存为持久链接）。这是附件专用字段，别把文件链接塞进 note。",
-                            "items": {
-                                "type": "object",
-                                "properties": {
-                                    "url": {"type": "string", "description": "文件 URL（支持对话附件 COS 直链）"},
-                                    "name": {"type": "string", "description": "展示文件名"},
-                                },
-                                "required": ["url", "name"],
-                            },
-                        },
-                        "done": {
-                            "type": "boolean",
-                            "description": "完成状态（可选）。true=已完成（自动记完成时间），false=未完成（清空完成时间）。",
-                        },
-                        "doing": {
-                            "type": "boolean",
-                            "description": "是否进行中（可选）。",
-                        },
-                        "acceptance_status": {
-                            "type": "string",
-                            "description": "验收状态（可选，仅在 done=true 时有意义）。reviewing=待验收、done=完全完成、wasted=浪费。",
-                            "enum": ["reviewing", "done", "wasted"],
-                        },
-                        "priority": {
-                            "type": "string",
-                            "description": "优先级（可选，传 null 清空）。",
-                        },
-                        "start_datetime": {
-                            "type": "string",
-                            "description": "时段开始时间（可选，ISO 8601，传 null 清空）。非截止时间。",
-                        },
-                        "end_datetime": {
-                            "type": "string",
-                            "description": "截止/DDL 时间（可选，ISO 8601，传 null 清空）。",
-                        },
-                        "relPos_x": {
-                            "type": "number",
-                            "description": "画布相对父节点的横向偏移（可选，调整画布位置）。",
-                        },
-                        "relPos_y": {
-                            "type": "number",
-                            "description": "画布相对父节点的纵向偏移（可选，调整画布位置）。",
-                        },
-                    },
-                    "required": ["task_id"],
-                },
-            },
-        },
-        update_task_handler,
-    )
-
-    register_tool(
-        "/tools/planning",
-        "move_task_to_project",
-        {
-            "type": "function",
-            "function": {
-                "name": "move_task_to_project",
-                "description": "把一条任务连同其整棵子树移动到另一个项目。",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "task_id": {
-                            "type": "string",
-                            "description": "要移动的任务 ID（含其子树）。",
-                        },
-                        "target_project_id": {
-                            "type": "string",
-                            "description": "目标项目 ID。先用 list_flowtask_projects 获取。",
-                        },
-                    },
-                    "required": ["task_id", "target_project_id"],
-                },
-            },
-        },
-        move_task_to_project_handler,
-    )
-
-    register_tool(
-        "/tools/planning",
-        "delete_task",
-        {
-            "type": "function",
-            "function": {
-                "name": "delete_task",
-                "description": "删除一条任务，会一并删除其整棵子树（破坏性、不可轻易撤销）。",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "task_id": {
-                            "type": "string",
-                            "description": "要删除的任务 ID（及其子树）。",
-                        },
-                    },
-                    "required": ["task_id"],
-                },
-            },
-        },
-        delete_task_handler,
     )
 
     # 天气查询：覆盖 Open-Meteo 能力（当前、历史、预报；按日/按小时；可指定变量）
@@ -3330,101 +3124,6 @@ async def execute_tool(
                     full_task_ids=full_task_ids,
                     include_task_fields=include_task_fields,
                 )
-            elif function_name == "create_task":
-                access_token = get_user_access_token(user_id)
-                if not access_token:
-                    return {
-                        "success": False,
-                        "error": "无法获取用户的访问令牌，请确保用户已登录 FlowTask",
-                    }
-                args = arguments if isinstance(arguments, dict) else {}
-                kwargs = {
-                    "project_id": str(args.get("project_id") or "").strip(),
-                    "title": args.get("title") or "",
-                }
-                if args.get("note") is not None:
-                    kwargs["note"] = str(args.get("note"))
-                if args.get("files") is not None:
-                    kwargs["files"] = args.get("files")
-                if args.get("parent_task_id") is not None:
-                    kwargs["parent_task_id"] = str(args.get("parent_task_id")).strip()
-                if args.get("existing_child_id") is not None:
-                    kwargs["existing_child_id"] = str(args.get("existing_child_id")).strip()
-                if args.get("start_datetime") is not None:
-                    kwargs["start_datetime"] = args.get("start_datetime")
-                if args.get("end_datetime") is not None:
-                    kwargs["end_datetime"] = args.get("end_datetime")
-                if args.get("priority") is not None:
-                    kwargs["priority"] = args.get("priority")
-                if args.get("type") is not None:
-                    kwargs["task_type"] = str(args.get("type"))
-                if args.get("relPos_x") is not None:
-                    kwargs["relpos_x"] = args.get("relPos_x")
-                if args.get("relPos_y") is not None:
-                    kwargs["relpos_y"] = args.get("relPos_y")
-                if args.get("unorganized") is not None:
-                    kwargs["unorganized"] = bool(args.get("unorganized"))
-                result = await handler(
-                    user_id=user_id, access_token=access_token, **kwargs
-                )
-            elif function_name == "update_task":
-                access_token = get_user_access_token(user_id)
-                if not access_token:
-                    return {
-                        "success": False,
-                        "error": "无法获取用户的访问令牌，请确保用户已登录 FlowTask",
-                    }
-                args = arguments if isinstance(arguments, dict) else {}
-                kwargs = {"task_id": str(args.get("task_id") or "").strip()}
-                # 只转发显式提供的字段（未传 → 不改；传 null → 清空）
-                for k in (
-                    "title",
-                    "note",
-                    "files",
-                    "done",
-                    "doing",
-                    "acceptance_status",
-                    "priority",
-                    "start_datetime",
-                    "end_datetime",
-                ):
-                    if k in args:
-                        kwargs[k] = args.get(k)
-                # 画布位置：schema 用 relPos_x/y，handler 参数为 relpos_x/y
-                if "relPos_x" in args:
-                    kwargs["relpos_x"] = args.get("relPos_x")
-                if "relPos_y" in args:
-                    kwargs["relpos_y"] = args.get("relPos_y")
-                result = await handler(
-                    user_id=user_id, access_token=access_token, **kwargs
-                )
-            elif function_name == "move_task_to_project":
-                access_token = get_user_access_token(user_id)
-                if not access_token:
-                    return {
-                        "success": False,
-                        "error": "无法获取用户的访问令牌，请确保用户已登录 FlowTask",
-                    }
-                args = arguments if isinstance(arguments, dict) else {}
-                result = await handler(
-                    user_id=user_id,
-                    access_token=access_token,
-                    task_id=str(args.get("task_id") or "").strip(),
-                    target_project_id=str(args.get("target_project_id") or "").strip(),
-                )
-            elif function_name == "delete_task":
-                access_token = get_user_access_token(user_id)
-                if not access_token:
-                    return {
-                        "success": False,
-                        "error": "无法获取用户的访问令牌，请确保用户已登录 FlowTask",
-                    }
-                args = arguments if isinstance(arguments, dict) else {}
-                result = await handler(
-                    user_id=user_id,
-                    access_token=access_token,
-                    task_id=str(args.get("task_id") or "").strip(),
-                )
             elif function_name in ("search_engine", "read_page_subagent"):
                 # 读页/搜索筛选用「与主模型同供应商」的小快模型 + 对应 Key（勿用主模型 ID + OpenRouter Key）
                 _b = auxiliary_task_litellm_bundle(get_conversation_model(user_id, conversation_id=conversation_id) or "", "web_read")
@@ -4242,33 +3941,6 @@ async def _startup_clawhub_hot_cache_scheduler():
         logging.getLogger(__name__).warning("clawhub hot cache scheduler init failed: %s", e)
 
 
-@app.on_event("startup")
-async def _startup_browser_service():
-    """进程外浏览器服务：启动期（线程尚空闲）就拉起浏览器 worker 子进程。
-
-    必须在 startup 拉起——若拖到请求期才懒启动，又会从繁忙的多线程进程 fork，重蹈
-    2026-06-23 fork 死锁覆辙。worker 用 forkserver/spawn，全新解释器、不继承本进程锁状态。
-    启动失败不阻断服务：读页/搜索调用点会自动降级到 HTTP 抓取。
-    """
-    try:
-        from tools.browser_service.client import get_client
-
-        await get_client().start()
-        logging.getLogger(__name__).info("browser service 已就绪（进程外 Playwright worker）")
-    except Exception as e:
-        logging.getLogger(__name__).warning("browser service 启动失败（将降级 HTTP 抓取）: %s", e)
-
-
-@app.on_event("shutdown")
-async def _shutdown_browser_service():
-    try:
-        from tools.browser_service.client import get_client
-
-        await get_client().stop()
-    except Exception:
-        pass
-
-
 def _build_internal_request(method: str, path: str) -> Request:
     """最小化 Starlette Request：仅用于 startup recovery 内部直接 await chat_stream(...) 时填充
     http_request 参数。FastAPI 的 Depends 注入不会触发（手动 await 的不是 ASGI 路径），所以
@@ -4412,10 +4084,7 @@ async def _maybe_spawn_background_run_for_task(
         return
     key = f"conversation:{user_id}:{conversation_id}"
     try:
-        # 同步全量加载丢线程池，别钉死事件循环（与 _spawn_user_interaction_resume_run 同理）。
-        conv = await asyncio.to_thread(
-            hybrid_store.load_merged_conversation, redis_client_user, user_id, conversation_id
-        )
+        conv = hybrid_store.load_merged_conversation(redis_client_user, user_id, conversation_id)
         if not conv:
             return
         # 已有活跃 run → 交给穿插路径，不自主起。
@@ -4430,7 +4099,7 @@ async def _maybe_spawn_background_run_for_task(
         # B 挂起态：对话有待用户确认的挂起交互时，**别自主起 background_trigger run**——会和挂起/
         # 续起 run 并发抢 messages 落库（导致悬空 tool_call / 丢消息，正是重并发场景下的根因）。
         # 后台任务事件留在队列，等用户确认后由续起 run 续跑时的 drain 处理，不丢。
-        if SUSPEND_RESUME_USER_INPUT and _get_live_pending_user_interaction(user_id, conversation_id):
+        if SUSPEND_RESUME_USER_INPUT and _get_pending_user_interaction(user_id, conversation_id):
             _bg_trigger_log.info("SKIP(对话挂起待用户确认中，后台任务延后到续起) conv=%s", conversation_id)
             return
         # 队列已空（被别的路径抢先 drain）→ 别空跑。best-effort，drain 本身是原子的。
@@ -4531,108 +4200,6 @@ def _clear_pending_user_interaction(user_id: str, conversation_id: str) -> None:
         pass
 
 
-def _get_live_pending_user_interaction(
-    user_id: str, conversation_id: str
-) -> Optional[Dict[str, Any]]:
-    """同 _get_pending_user_interaction，但**校验底层交互是否仍真的待确认**，否则视同无标记。
-
-    pending_user_interaction 标记只在"挂起→续起 run"重入路径([_clear_pending_user_interaction]
-    在 17807)被清除；若敏感确认/提问经其它路径(旧内联确认、刷新重建后直接 resolve)解决，标记会
-    泄漏留存，使后台任务自动触发([_maybe_spawn_background_run_for_task] 4433 闸门)被这条僵尸标记
-    永久判成"挂起待确认"而拒绝起 run。这里复用 get_conversation 同款"status==pending 才算 live"语义：
-    底层 review/question 已 resolve 或键已不存在 → 标记是僵尸 → **顺手清掉并返回 None**(自愈),
-    任何解决路径都不会再留下挡死自动推进的残留。"""
-    marker = _get_pending_user_interaction(user_id, conversation_id)
-    if not marker:
-        return None
-    kind = str(marker.get("kind") or "")
-    try:
-        if kind == "sensitive_review":
-            rid = str(marker.get("review_id") or "").strip()
-            raw = redis_client_user.get(
-                _get_sensitive_review_key(user_id, conversation_id, rid)
-            ) if rid else None
-            rec = json.loads(raw) if raw else None
-            if isinstance(rec, dict) and rec.get("status") == "pending":
-                return marker
-        elif kind == "ask_user_question":
-            raw = redis_client_user.get(
-                _get_ask_user_question_key(user_id, conversation_id)
-            )
-            rec = json.loads(raw) if raw else None
-            if isinstance(rec, dict) and rec.get("status") == "pending":
-                return marker
-        else:
-            # 未知 kind：保守起见仍当作 live（不擅自清），交给原有路径处理。
-            return marker
-    except Exception:
-        # 读不动底层记录时别误清——当作仍 live，下次再判。
-        return marker
-    # 走到这里 = 底层已 resolve / 记录缺失 → 僵尸标记，自愈清除。
-    _clear_pending_user_interaction(user_id, conversation_id)
-    return None
-
-
-def _sweep_stale_pending_user_interactions_sync() -> int:
-    """全局批量自愈：扫所有 pending_user_interaction 标记，清掉底层交互已 resolve/缺失的僵尸标记。
-
-    [_get_live_pending_user_interaction] 的懒自愈是会话级、且只在该会话**下一个后台任务完成**触发闸门
-    时才轮到；一个「已回应但标记泄漏、之后再没有后台任务」的会话会被它漏掉，标记将一直挡死自动推进直到
-    ~7 天 TTL 过期。本扫描是它的全局批量版,覆盖这些再没有触发点的会话——复用完全相同的「status==pending
-    才算 live」判活语义,只清证实为僵尸的(底层已 resolve / 记录缺失),绝不碰真 pending 的。返回清理条数。
-
-    同步 redis(scan + 逐 key get),必须丢线程池跑,别钉死事件循环（见 [[reference_flops_hang_diagnosis]]）。"""
-    if not redis_client_user:
-        return 0
-    cleared = 0
-    try:
-        for raw_key in redis_client_user.scan_iter(match="pending_user_interaction:*", count=200):
-            try:
-                key = raw_key.decode() if isinstance(raw_key, (bytes, bytearray)) else str(raw_key)
-                # 形如 pending_user_interaction:{uid}:{cid}
-                _, uid, cid = key.split(":", 2)
-            except (ValueError, UnicodeDecodeError):
-                continue
-            if not uid or not cid:
-                continue
-            # 命中即判活；stale 的会被内部 _clear_pending_user_interaction 删掉并返回 None。
-            if _get_pending_user_interaction(uid, cid) and _get_live_pending_user_interaction(uid, cid) is None:
-                cleared += 1
-    except Exception:
-        logging.getLogger(__name__).exception("sweep stale pending_user_interaction failed")
-    return cleared
-
-
-# ── 重量级会话持久化的专用线程池（bulkhead 隔离）────────────────────────────
-# save_merged_conversation 对大会话是 O(n) 全量重写：覆盖 message_order + 逐条 message
-# 子键，加密会话每条还要先做一次同步 r.get(ratchet 防御，未入 pipe)再 AES 重加密 + SQLite
-# 双写。1439 条 ≈ 1439 次串行 Redis 往返(I/O，等待时释放 GIL)，实测 ~1.8s。
-#
-# 若放默认 asyncio 线程池(min(32, cpu+4)=12 槽)，这条长任务会占住一个槽 ~1.8s，与同池的
-# 延迟敏感交互读(/meta 的 load_conversation_meta)抢线程槽 → resume 落库后前端轮询被拖慢
-# (实测每次 poll 240~513ms、6 次才命中 state=new)。隔到专用池后：交互读不再排在重写之后，
-# 重写 I/O 等待窗内 GIL 空着也能服务交互读。bounded=4 既能让多会话写并行，又限住并发
-# SQLite 写者 / 同时持 GIL 的 AES 突发。
-#
-# 注：这只解“占槽/排队”——重写里的 JSON dump / AES 是纯 CPU 持 GIL，任何换池都治不了，
-# 真正根治要把全量重写降为增量 append-only（改 _write_messages 簿记，风险较大，另行评估）。
-_CONV_PERSIST_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
-    max_workers=4, thread_name_prefix="conv-persist"
-)
-
-
-async def _save_merged_conversation_offpool(r: Any, conv_key: str, conversation: dict) -> None:
-    """把重量级全量 save 丢到专用 bulkhead 池（非默认 asyncio 池），避免与 /meta 等
-    交互读争默认池线程槽。显式 copy_context 让 K_conv / K_agent contextvar 进线程
-    （加密会话逐条加密照常；与 asyncio.to_thread 的语义一致）。"""
-    loop = asyncio.get_running_loop()
-    ctx = contextvars.copy_context()
-    await loop.run_in_executor(
-        _CONV_PERSIST_EXECUTOR,
-        functools.partial(ctx.run, save_merged_conversation, r, conv_key, conversation),
-    )
-
-
 async def _spawn_user_interaction_resume_run(
     user_id: str,
     conversation_id: str,
@@ -4645,30 +4212,13 @@ async def _spawn_user_interaction_resume_run(
 
     加密对话靠调用方（submit 端点，最终来自客户端）现场带上来的 k_conv_wire 提供 K_conv，
     服务端零知识不持久持钥。已有活跃 run 时不起——续跑由那个 run 的工具循环就地处理。
-
-    ⚠️ 关键：本协程虽由端点 `asyncio.create_task(...)` 拉起，但它紧接着跑的 `load_merged_conversation`
-    + `await chat_stream(...)` 同步前奏（再 load + compaction check + context projection）是纯 CPU/同步
-    redis，会**钉死事件循环**。若不先让一拍，触发它的 /ask/answer · /safety/decision 那条已写好缓冲、
-    待 flush 的 200 响应排在这段同步前奏之后才能落到 socket → 客户端实测到 ~21s 往返。
-    开头 sleep 一小拍把控制权交还事件循环，让那条 200 先 flush 出去（fire-and-forget 真正脱钩），
-    续起 run 的重活在后台慢慢跑，与端点响应延迟解耦。"""
+    """
     log = logging.getLogger(__name__)
     if not redis_client_user or not user_id or not conversation_id:
         return
-    # 让触发端点的 HTTP 200 先 flush 再开跑同步前奏（见上）。一小拍足够事件循环把 socket 写出去；
-    # 续起本就是后台异步，多这点延迟无感。
-    await asyncio.sleep(0.05)
     key = f"conversation:{user_id}:{conversation_id}"
     try:
-        # precheck 只读 conv 级 meta（存在性 / encrypted / active_chat_v2_run_id / pending marker），
-        # 不碰任何 message——用 meta-only 加载（同 /meta 端点的 load_conversation_meta），跳过
-        # get_conv_messages 的 SQLite 全表扫描 + 逐条解密。全量 load 对大会话 ~185ms 且与紧随其后
-        # chat_stream 自己的全量 load 重复；这里降到 ~5ms。仍丢线程池（同步 redis/SQLite，别钉死 loop）。
-        conv = await asyncio.to_thread(
-            hybrid_store.load_conversation_meta,
-            redis_client_user, user_id, conversation_id,
-            include_summaries=False,
-        )
+        conv = hybrid_store.load_merged_conversation(redis_client_user, user_id, conversation_id)
         if not conv:
             return
         marker = _get_pending_user_interaction(user_id, conversation_id)
@@ -4703,10 +4253,6 @@ async def _spawn_user_interaction_resume_run(
         conversation_id, bool(k_conv_wire),
     )
     try:
-        # 注意：chat_stream 对 resume_user_interaction 走 chat_v2 分支——它跑完同步前奏
-        # （再 load + compaction check + projection build）后把真正的 agent loop 丢给 _v2_worker
-        # 另一个 task，随即 return StreamingResponse（这里丢弃）。故本 await 的耗时 ≈ chat_stream
-        # 的同步前奏，正是钉死事件循环、卡住端点 200 的那段。
         await chat_stream(
             conversation_id=conversation_id,
             request=body,
@@ -4840,35 +4386,6 @@ async def _startup_chatv2_recovery_sweep():
             asyncio.create_task(_chatv2_self_call_resume(meta))
         except Exception:
             log.exception("chatv2 recovery: failed scheduling resume for run_id=%s", rid)
-
-
-@app.on_event("startup")
-async def _startup_pending_interaction_janitor():
-    """挂起标记自愈守护：启动即扫一遍 + 之后周期性扫，清掉「已回应但 pending_user_interaction 标记
-    泄漏」的僵尸数据(见 [_sweep_stale_pending_user_interactions_sync])。
-
-    为何既要 startup 又要 periodic：startup 一遍能借 uvicorn --reload 频繁 respawn 顺手覆盖大多数情况,
-    但稳定不改代码的进程不会 respawn → 需要周期兜底,保证「答了却没自动推进」最长只悬 SWEEP_INTERVAL 而非
-    ~7 天 TTL。flag 关时整套挂起/恢复不生效,标记也不会产生,直接不开守护。"""
-    if redis_client_user is None or not SUSPEND_RESUME_USER_INPUT:
-        return
-    log = logging.getLogger(__name__)
-
-    async def _loop():
-        SWEEP_INTERVAL = 900  # 15 分钟兜底；僵尸标记最多悬这么久（懒自愈/重启通常更早清掉）
-        # 启动后先让一拍，避开 startup 拥塞期；之后每 SWEEP_INTERVAL 扫一次。
-        await asyncio.sleep(30)
-        while True:
-            try:
-                n = await asyncio.to_thread(_sweep_stale_pending_user_interactions_sync)
-                if n:
-                    _bg_trigger_log.info("janitor 清理 %d 条僵尸 pending_user_interaction 标记", n)
-                    log.info("pending_user_interaction janitor cleared %d stale marker(s)", n)
-            except Exception:
-                log.exception("pending_user_interaction janitor sweep failed")
-            await asyncio.sleep(SWEEP_INTERVAL)
-
-    asyncio.create_task(_loop())
 
 
 @app.on_event("shutdown")
@@ -11955,9 +11472,7 @@ def _pending_tool_calls_record_dispatch(
     try:
         if not redis_client_user.exists(rkey):
             return
-        # 只读 active_chat_v2_run_id 这一个 meta 字段——用 load_conversation_meta 跳过全量
-        # messages 扫描 + 逐条解密（加密对话热路径上这步原本要拉 100+ 条只为读一个 run id）。
-        conv = hybrid_store.load_conversation_meta(redis_client_user, user_id, conversation_id)
+        conv = hybrid_store.load_merged_conversation(redis_client_user, user_id, conversation_id)
         if not conv:
             return
         chat_run_id = str(conv.get("active_chat_v2_run_id") or "").strip()
@@ -12000,8 +11515,7 @@ def _pending_tool_calls_lookup_for_resume(
     try:
         if not redis_client_user.exists(rkey):
             return None
-        # 同 _record_pending_tool_call：只取 active_chat_v2_run_id，走 meta-only 读。
-        conv = hybrid_store.load_conversation_meta(redis_client_user, user_id, conversation_id)
+        conv = hybrid_store.load_merged_conversation(redis_client_user, user_id, conversation_id)
         if not conv:
             return None
         chat_run_id = str(conv.get("active_chat_v2_run_id") or "").strip()
@@ -12148,16 +11662,7 @@ class _ChatV2Run:
 
     async def is_active(self) -> bool:
         async with self.lock:
-            if self.done:
-                return False
-            wt = self.worker_task
-        # done 仍为 False，但 worker_task 已结束（异常逃逸 / 被取消却没翻 done / 被 GC）——视为已死。
-        # 不能再算活跃，否则这种「半死」run 会永久占着会话的 active 锁，把后续 regenerate / 继续生成
-        # 全顶成 409（case 2：标志位与真实存活脱节）。worker_task is None 表示 owned run 还在 spawn
-        # 途中（worker_task 在创建后才赋值）/ 或 from_redis 只读实例（那条已 done，上面已 return），按活跃处理。
-        if wt is not None and wt.done():
-            return False
-        return True
+            return not self.done
 
     @classmethod
     async def from_redis(
@@ -12326,18 +11831,6 @@ async def _chat_v2_sanitize_conversation_payload(
         run = _chat_v2_runs.get((user_id, conversation_id, rid))
     if run is not None and await run.is_active():
         return False
-    # owned run 存在但已不活跃：要么已正常 done，要么 worker_task 已结束却没来得及 finish（半死）。
-    # 后者会让下面的 Redis meta 仍停在 status=running、从而不肯清 active 锁 → 这里补一刀 finish 把
-    # meta 落定、并清掉 Redis 上的 active run 记录，让半死 run 不再永久粘锁（case 2 自愈）。
-    # 仅在 worker_task 确已结束时补刀；worker 仍活着的 run 上面 is_active 已 return，不会走到这。
-    if run is not None and not run.done:
-        try:
-            await run.finish()
-            await _chat_v2_clear_redis_active_run(user_id, conversation_id, rid)
-        except Exception:
-            logging.getLogger(__name__).exception(
-                "reconcile 补刀 finish 半死 chat_v2 run 失败 run_id=%s", rid
-            )
     # 进程内已 done 或不存在：再问 Redis
     if _chatv2_store is not None:
         try:
@@ -12416,8 +11909,7 @@ async def _chat_v2_abort_active_run(
         try:
             rkey = f"conversation:{user_id}:{conversation_id}"
             if redis_client_user and redis_client_user.exists(rkey):
-                # 只需 active_chat_v2_run_id：meta-only 读，避免为清一个 stale run id 拉全量消息。
-                conv = hybrid_store.load_conversation_meta(redis_client_user, user_id, conversation_id)
+                conv = hybrid_store.load_merged_conversation(redis_client_user, user_id, conversation_id)
                 rid = str(conv.get("active_chat_v2_run_id") or "").strip() if conv else ""
                 if rid:
                     await _chat_v2_clear_redis_active_run(user_id, conversation_id, rid)
@@ -15362,26 +14854,6 @@ async def get_conversations(
         # HybridStore: SQLite-indexed via user_id；内部分页累积。845/18 个用户的 conv 数
         # 远低于单页上限，但为防御写一个 loop。
         conversations: List[Dict[str, Any]] = []
-        # 按 bound_agent_id 去重的 agent_profile 缓存：agent 记录在 Redis(agent:{uid}:{aid})、
-        # 与 conv 列表的 SQLite 源跨存储，无法 JOIN，只能逐 agent GET。一个用户 agent 数极少、
-        # conv 多共享同一 agent，故 dedup 后 Redis 往返 = O(distinct agents) 而非 O(conv)。
-        # 目的：让 Desktop Core boot 拉列表即可预热 K_agent 缓存（encrypted agent 的 k_agent_blob
-        # 随 agent_profile 下发），之后 resume 零额外 GET。
-        agent_profile_cache: Dict[str, Optional[Dict[str, Any]]] = {}
-
-        def _agent_profile_for(raw_aid: Any) -> Optional[Dict[str, Any]]:
-            aid = str(raw_aid or "").strip()
-            if not aid or not is_valid_bound_agent_id(aid):
-                return None
-            if aid not in agent_profile_cache:
-                try:
-                    agent_profile_cache[aid] = get_agent_profile(
-                        redis_client_user, user_id, aid
-                    )
-                except Exception:
-                    agent_profile_cache[aid] = None
-            return agent_profile_cache[aid]
-
         page_cursor = 1
         while True:
             batch = hybrid_store.list_user_conversations(
@@ -15426,10 +14898,6 @@ async def get_conversations(
                     # 避免每条 conv 多一次 Redis LLEN 往返
                     "message_count": int(conv_data.get("message_count") or 0),
                     "bound_agent_id": conv_data.get("bound_agent_id"),
-                    # 绑定 agent 的 profile（含 encrypted agent 的 k_agent_blob + encrypted 标记）。
-                    # 与单条 GET /api/conversations/{id} 的 agent_profile 同形态，Desktop Core 可直接
-                    # 复用既有解析在 list 阶段预热 K_agent；未绑定/无效 id → None（客户端忽略）。
-                    "agent_profile": _agent_profile_for(conv_data.get("bound_agent_id")),
                     "bound_device_id": conv_data.get("bound_device_id"),
                     "active_device_id": conv_data.get("active_device_id"),
                     "memory_impressions": _mi if isinstance(_mi, list) else conv_data.get("memory_impressions"),
@@ -15795,15 +15263,12 @@ async def get_conversation(
         proj["primary_system_l1_chars"] = _primary_chars
     out["context_projection_l1"] = proj
     _flops_apply_messages_window(out, messages_limit)
-    # 挂起/恢复：附带当前"待确认"的交互态，供客户端刷新后重建可点的卡——awaiting 态只活在 SSE
-    # 内存里、没落库；刷新从历史 messages 渲染会丢失定位信息（敏感审核丢 review_id；提问则只能赌
-    # assistant.tool_calls[].arguments.questions 还在持久消息里，那条 tool_call 否则变成普通"成功"卡）。
-    # 故两类挂起都各发一个独立字段，让前端不依赖脆弱的 tool_call arguments 路径就能重建卡片状态。
+    # 挂起/恢复：附带当前"待确认"的敏感审核，供客户端刷新后重建可点的确认卡——awaiting 态只活在
+    # SSE 内存里、没落库；刷新从历史 messages 渲染会丢失 review_id，那个 tool_call 就变成普通"成功"卡。
     try:
         if SUSPEND_RESUME_USER_INPUT:
             _mk = _get_pending_user_interaction(user_id, conversation_id)
-            _mk_kind = str((_mk or {}).get("kind") or "") if _mk else ""
-            if _mk_kind == "sensitive_review":
+            if _mk and str(_mk.get("kind") or "") == "sensitive_review":
                 _rid = str(_mk.get("review_id") or "").strip()
                 _rraw = redis_client_user.get(_get_sensitive_review_key(user_id, conversation_id, _rid))
                 _rv = json.loads(_rraw) if _rraw else None
@@ -15820,106 +15285,6 @@ async def get_conversation(
                             "advice": _rv.get("advice"),
                             "matched_rules": _rv.get("matched_rules"),
                         },
-                    }
-            elif _mk_kind == "ask_user_question":
-                # 与 pending_safety_review 对称：从 ask_user_question:{uid}:{cid} 键取仍 pending 的题目，
-                # 连同挂起 marker 的 tool_call_id / tool_name 一并下发，前端据 tool_call_id 定位那条 tool_call
-                # 并重建可点选的 AskUserQuestionCard，无需依赖持久 messages 里的 tool_call arguments。
-                _araw = redis_client_user.get(_get_ask_user_question_key(user_id, conversation_id))
-                _av = json.loads(_araw) if _araw else None
-                if isinstance(_av, dict) and _av.get("status") == "pending":
-                    _aq = _av.get("questions")
-                    if not (isinstance(_aq, list) and _aq):
-                        _aq = _mk.get("questions")
-                    out["pending_ask_user_question"] = {
-                        "tool_call_id": str(_mk.get("tool_call_id") or ""),
-                        "tool_name": str(_mk.get("tool_name") or "ask_user_question"),
-                        "questions": _aq,
-                    }
-    except Exception:
-        pass
-    return out
-
-
-@app.get("/api/conversations/{conversation_id}/meta")
-async def get_conversation_meta(
-    conversation_id: str,
-    user_id: str = Depends(get_current_user_id),
-):
-    """轻量获取单条对话的**会话级 meta**（不含 messages）。
-
-    与 ``GET /api/conversations/{id}`` 的返回结构对齐——同样的顶层字段
-    （``encrypted`` / ``k_conv_blob`` / ``bound_agent_id`` / ``agent_profile`` /
-    ``cowriter_layout`` / ``title`` / ``context_summaries`` 等 + 挂起态字段），
-    **唯独不带 messages 与 messages_window**。
-
-    存在意义：Desktop Core resume / subscribe 加密路径只要 meta（拿
-    ``k_conv_blob`` 解 K_conv、拿 ``agent_profile`` 预热 K_agent），却被迫走
-    全量 GET——加载 100+ 条 messages 再逐条解密只为读几个 meta 字段，是那
-    ~3s 延迟的来源。本端点走 ``hybrid_store.load_conversation_meta``，跳过
-    ``get_conv_messages`` 的 SQLite 全表扫描与逐条解密。
-
-    纯读：与全量 GET 不同，**不清 chat_v2_unread、不回写**（meta 探查不等于
-    "打开会话"）。仅对返回 payload 内的 ``active_chat_v2_run_id`` 做一次内存态
-    sanitize（不落库），让客户端看到准确的进行中状态——避免用 stale messages
-    snapshot 回写覆盖 message_order（见 _chat_v2_clear_redis_active_run 注释）。
-    鉴权与全量 GET 一致（同 user_id 归属校验，越权 → 404）。
-    """
-    conversation = await asyncio.to_thread(
-        hybrid_store.load_conversation_meta,
-        redis_client_user,
-        user_id,
-        conversation_id,
-    )
-    if conversation is None:
-        raise HTTPException(status_code=404, detail="Conversation not found")
-
-    # 仅修正返回 payload 的进行中状态，**不回写**（payload 无 messages，save 会
-    # 用空 snapshot 覆盖 message_order）。
-    await _chat_v2_sanitize_conversation_payload(conversation, user_id, conversation_id)
-
-    ba = str(conversation.get("bound_agent_id") or "").strip()
-    if ba and is_valid_bound_agent_id(ba):
-        conversation["agent_profile"] = get_agent_profile(redis_client_user, user_id, ba)
-    else:
-        conversation["agent_profile"] = {"agent_id": "", "display_name": "", "call_name": ""}
-
-    out = dict(conversation)
-    # 挂起/恢复：与全量 GET 对称，附带"待确认"交互态供 resume 重建可点卡片。
-    # 这些是 Redis 轻量读，不依赖 messages。
-    try:
-        if SUSPEND_RESUME_USER_INPUT:
-            _mk = _get_pending_user_interaction(user_id, conversation_id)
-            _mk_kind = str((_mk or {}).get("kind") or "") if _mk else ""
-            if _mk_kind == "sensitive_review":
-                _rid = str(_mk.get("review_id") or "").strip()
-                _rraw = redis_client_user.get(_get_sensitive_review_key(user_id, conversation_id, _rid))
-                _rv = json.loads(_rraw) if _rraw else None
-                if isinstance(_rv, dict) and _rv.get("status") == "pending":
-                    out["pending_safety_review"] = {
-                        "review_id": _rid,
-                        "tool_call_id": str(_mk.get("tool_call_id") or ""),
-                        "tool_name": str(_mk.get("tool_name") or ""),
-                        "command": _rv.get("command"),
-                        "cwd": _rv.get("cwd"),
-                        "review": {
-                            "decision": _rv.get("decision"),
-                            "reason": _rv.get("reason"),
-                            "advice": _rv.get("advice"),
-                            "matched_rules": _rv.get("matched_rules"),
-                        },
-                    }
-            elif _mk_kind == "ask_user_question":
-                _araw = redis_client_user.get(_get_ask_user_question_key(user_id, conversation_id))
-                _av = json.loads(_araw) if _araw else None
-                if isinstance(_av, dict) and _av.get("status") == "pending":
-                    _aq = _av.get("questions")
-                    if not (isinstance(_aq, list) and _aq):
-                        _aq = _mk.get("questions")
-                    out["pending_ask_user_question"] = {
-                        "tool_call_id": str(_mk.get("tool_call_id") or ""),
-                        "tool_name": str(_mk.get("tool_name") or "ask_user_question"),
-                        "questions": _aq,
                     }
     except Exception:
         pass
@@ -16316,7 +15681,6 @@ async def submit_sensitive_review_decision(
 
     # 挂起/恢复：本轮早已结束，写完决定后自主续起一个 run 把被挂起的工具调用跑完（或回灌拒绝）。
     # 关闭时维持老行为：仍在阻塞的本轮 run 会轮询到这条决定自行解阻塞。
-    # create_task 后立即 return：续起 run 的重活脱钩到后台（且它开头会先 yield 让本响应先 flush）。
     if SUSPEND_RESUME_USER_INPUT:
         asyncio.create_task(
             _spawn_user_interaction_resume_run(user_id, conversation_id, k_conv_wire, k_agent_wire)
@@ -16369,7 +15733,6 @@ async def submit_ask_user_question_answer(
 
     # 挂起/恢复：本轮早已结束，写完答案后自主续起一个 run 把答案作工具结果喂回续跑。
     # 关闭时维持老行为：仍在阻塞的本轮 run 会轮询到答案自行解阻塞。
-    # create_task 后立即 return：续起 run 的重活脱钩到后台（且它开头会先 yield 让本响应先 flush）。
     if SUSPEND_RESUME_USER_INPUT:
         asyncio.create_task(
             _spawn_user_interaction_resume_run(user_id, conversation_id, k_conv_wire, k_agent_wire)
@@ -16787,11 +16150,7 @@ async def chat_stream(
                 )
         
         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 从 hybrid_store 加载对话数据（SQLite source-of-truth）")
-        # 全量加载（含 SQLite 全表扫描 + 逐条解密）是纯同步重活，丢线程池别钉死事件循环——
-        # 续起/后台自起 run 走这条同步前奏时，会卡住同一 loop 上的其它请求（见 _spawn 注释）。
-        conversation = await asyncio.to_thread(
-            hybrid_store.load_merged_conversation, redis_client_user, user_id, conversation_id
-        )
+        conversation = hybrid_store.load_merged_conversation(redis_client_user, user_id, conversation_id)
         if not conversation:
             raise HTTPException(status_code=404, detail="Conversation not found")
         # 本条请求开始前的累计 token（本请求结束后会与 usage_session 合并写入 usage_stats）
@@ -16837,9 +16196,6 @@ async def chat_stream(
         messages = conversation.get("messages", [])
         # 仅「继续且尾部为 assistant」时：勿写 Redis 的 isMeta+ZWSP，只在下方 llm 投影中注入一条，避免会话里多一条空 user
         inject_zwsp_user_for_llm = False
-        # 续写目标：尾部那条 plain assistant（被续的「半截」回复）。仅 continue_agent 用它做身份判定——
-        # 命中时写回走 Option B：续写段另起一条独立 assistant（新 run_id），不动这条 partial（见 write-back）。
-        _continue_partial_assistant_msg = None
         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 当前对话已有 {len(messages)} 条消息")
         # 继续生成：若最后一条是「[用户手动打断回复]」或正文后的打断后缀，先剥掉/删空后必要时转 regenerate
         if continue_agent and not regenerate:
@@ -17101,8 +16457,6 @@ async def chat_stream(
                 # 排除 assistant.tool_calls：那条之后正常会跟 tool result，再注 ZWSP 会被夹到
                 # tool 段尾巴，DeepSeek 字面读成"用户发空消息"。
                 inject_zwsp_user_for_llm = True
-                # 记下这条半截 assistant：写回时据此判定「尾条仍是它」→ 续写段另起独立消息，不动它（Option B）。
-                _continue_partial_assistant_msg = messages[i]
             current_timestamp = datetime.now().isoformat()
             conversation["messages"] = messages
             conversation["updated_at"] = current_timestamp
@@ -17134,8 +16488,6 @@ async def chat_stream(
             if last_role == "assistant" and not messages[i].get("tool_calls"):
                 # 同 continue_agent：assistant.tool_calls 后还要走 tool 回合，不能注 ZWSP
                 inject_zwsp_user_for_llm = True
-                # 注：internal_resume 不设 _continue_partial_assistant_msg —— 它走 write-back 的合并(覆盖)分支，
-                # 同一 step 重跑就地补全这条 plain assistant，不像 continue_agent 那样另起独立消息（Option B）。
             logger.info(
                 f"[{request_id}] {get_time_offset(request_start_time)} internal_resume: "
                 f"run_id={internal_resume_run_id}, last_role={last_role}, "
@@ -17349,9 +16701,7 @@ async def chat_stream(
                 parts.append(f"{k}={v}")
             return "; ".join(parts) if parts else ""
 
-        # 读时投影裁剪是 O(n) 纯 CPU，丢线程池别钉死事件循环（与上面的全量 load 同理）。
-        llm_messages = await asyncio.to_thread(
-            build_llm_messages_with_context_projection,
+        llm_messages = build_llm_messages_with_context_projection(
             messages,
             conversation,
             format_metadata=_format_message_metadata,
@@ -17704,7 +17054,7 @@ async def chat_stream(
                             f"[{request_id}] {get_time_offset(request_start_time)} --- 步骤 {step + 1}/{MAX_STEPS} ---"
                         )
                     logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 调用LLM API，消息数量: {len(llm_messages)}")
-
+                    
                     # 从 Redis 刷新会话级字段（已打开工具包、设备绑定等），canonical 消息仍以闭包内 messages 为准
                     try:
                         _merge_conv_meta_from_redis_meta_key(conversation, redis_client_user, key)
@@ -17749,9 +17099,6 @@ async def chat_stream(
                     # 此 resume run 的 messages 尾部是挂起本轮时落库的、带未应答 tool_calls 的 assistant
                     # 消息（trailing 已截断，故待应答的就是最后那个 tool_call）。这里把已存回应化为 tool
                     # 结果补回 messages，然后本步走正常 LLM 续跑——无需重入工具循环。
-                    # _resume_spec_host：若挂起时存了并行预测 tool_calls，本步把它们接回 host assistant 后用此变量
-                    # 跨过下面的 _resume_dispatch_only_this_step reset，转交给紧随其后的复原-dispatch 块。
-                    _resume_spec_host: Optional[Dict[str, Any]] = None
                     if step == 0 and resume_user_interaction and redis_client_user and messages:
                         _pui = _get_pending_user_interaction(user_id, conversation_id)
                         _pui_tcid = str((_pui or {}).get("tool_call_id") or "").strip()
@@ -17860,45 +17207,9 @@ async def chat_stream(
                                     "content": json.dumps(_ui_result, ensure_ascii=False),
                                 }
                                 messages.append(_ui_tool_msg)
-                                # 续起复原并行预测 tool_calls：挂起时被截断（保留持久 messages 合法）但存进了 PUI 的
-                                # speculative_tool_calls，这里接回 host assistant 的 tool_calls 尾部。被挂起那个 tool_call
-                                # 上面已就地补回结果（_ui_tool_msg），复原后整条 assistant 变 [被挂起, 预测...]；本步随后
-                                # 转入"跳过 LLM 直接 dispatch"执行这些预测调用（被挂起那个已有结果会被循环守卫略过）。
-                                # 必须在下面重建 llm_messages **之前**复原，让重建后的 llm_messages 也带上这些预测 tool_call
-                                # （expand 原样透传 tool_calls、不伪造结果），dispatch 循环随后补回它们的真实 tool 结果即合法。
-                                _spec_restore = _pui.get("speculative_tool_calls") if isinstance(_pui, dict) else None
-                                if isinstance(_spec_restore, list) and _spec_restore:
-                                    _host_asst = None
-                                    for _m in messages:
-                                        if (
-                                            isinstance(_m, dict)
-                                            and _m.get("role") == "assistant"
-                                            and isinstance(_m.get("tool_calls"), list)
-                                            and any(isinstance(_tc, dict) and str(_tc.get("id") or "") == _pui_tcid for _tc in _m["tool_calls"])
-                                        ):
-                                            _host_asst = _m
-                                            break
-                                    if _host_asst is not None:
-                                        _exist_ids = {str(_tc.get("id") or "") for _tc in _host_asst["tool_calls"] if isinstance(_tc, dict)}
-                                        _restored_tcs = [
-                                            dict(_tc)
-                                            for _tc in _spec_restore
-                                            if isinstance(_tc, dict) and str(_tc.get("id") or "") and str(_tc.get("id") or "") not in _exist_ids
-                                        ]
-                                        if _restored_tcs:
-                                            _host_asst["tool_calls"] = list(_host_asst["tool_calls"]) + _restored_tcs
-                                            _resume_spec_host = _host_asst
-                                            logger.info(
-                                                f"[{request_id}] {get_time_offset(request_start_time)} "
-                                                f"resume_user_interaction: 复原 {len(_restored_tcs)} 个并行预测 tool_call 到 host assistant"
-                                            )
-                                # 重建 llm_messages：messages 已补回挂起 tool_call 的结果（+ 可能复原的并行预测 tool_call）。
-                                # 读时投影是 O(n) 纯 CPU，与 prelude 的 build_llm_messages 同款丢线程池——这段 resume
-                                # 重入跑在 worker step-0、整段同步压在事件循环上，是 active_run 落库后 meta 轮询卡
-                                # ~1.6s 的两大主因之一（另一为下面的 save_merged_conversation）。to_thread 会 copy
-                                # contextvars（K_conv/K_agent 随之进线程），加密投影照常工作。
-                                llm_messages = await asyncio.to_thread(
-                                    build_llm_messages_with_context_projection,
+                                # 重建 llm_messages：messages 现已补回该 tool 结果，悬空 tool_call 消失，
+                                # 避免 build 处对悬空 tool_call 的自动补齐与这里的真实结果重复。
+                                llm_messages = build_llm_messages_with_context_projection(
                                     messages,
                                     conversation,
                                     format_metadata=_format_message_metadata,
@@ -17916,13 +17227,7 @@ async def chat_stream(
                                 try:
                                     conversation["messages"] = messages
                                     conversation["updated_at"] = datetime.now().isoformat()
-                                    # 全量 save（redis + SQLite dual-write，加密会话逐条加密）是 O(n) 重活，
-                                    # 实测大会话 ~1.8s。走专用 bulkhead 池而非默认 asyncio 池——否则会占住默认
-                                    # 池线程槽，拖慢同池的 /meta 轮询（resume 落库后前端要 6 次 poll 才见 state=new）。
-                                    # 仍 await（保证落库顺序，绝不与后续 step 的全量 save 乱序 → 短列表覆盖长列表）。
-                                    await _save_merged_conversation_offpool(
-                                        redis_client_user, key, conversation
-                                    )
+                                    save_merged_conversation(redis_client_user, key, conversation)
                                 except Exception:
                                     pass
                                 try:
@@ -17944,20 +17249,7 @@ async def chat_stream(
                     _executor_resume_tool_call_ids.set(frozenset())
                     _executor_resume_task_ids.set(frozenset())
                     _resume_dispatch_only_this_step = False
-                    # 续起复原-dispatch：上面 resume_user_interaction 段已把并行预测 tool_calls 接回 host assistant；
-                    # 这些 tool_call 从未派发（无 pending_tool_calls hash、无运行中 task），故走 fresh dispatch——
-                    # 本步跳过 LLM 直接执行它们。被挂起那个 tool_call 已有结果，会被 dispatch 循环顶部的守卫略过。
-                    if _resume_spec_host is not None:
-                        tool_calls_dict = list(_resume_spec_host.get("tool_calls") or [])
-                        tool_calls = tool_calls_dict
-                        assistant_msg = _resume_spec_host
-                        tool_message_content = _resume_spec_host.get("content") or ""
-                        _resume_dispatch_only_this_step = True
-                        logger.info(
-                            f"[{request_id}] {get_time_offset(request_start_time)} "
-                            f"resume_user_interaction: 跳过 LLM，直接 dispatch 复原的 {len(tool_calls_dict)} 个 tool_call（含已结果的被挂起项，将被守卫略过）"
-                        )
-                    if step == 0 and is_chat_v2 and chat_run_id and redis_client_user and messages and not _resume_dispatch_only_this_step:
+                    if step == 0 and is_chat_v2 and chat_run_id and redis_client_user and messages:
                         _last_msg = messages[-1] if isinstance(messages[-1], dict) else None
                         if (
                             _last_msg
@@ -18958,17 +18250,6 @@ async def chat_stream(
 
                         # 执行每个tool_call（含可能前置插入的 open_tool_packages）
                         for i in range(len(tool_calls_dict)):
-                            # 续起复原-dispatch 守卫：被挂起那个 tool_call 在 resume 段已就地补回 tool 结果，
-                            # 它仍占着 tool_calls_dict 的槽位（为与 assistant.tool_calls 槽位对齐，见 flowdoc coerce），
-                            # 但绝不能再次执行（尤其敏感命令）。凡 messages 里已有该 id 的 tool 结果即整槽跳过。
-                            # 守卫置于取消检查之前，避免 _persist_..._from_slot 给已结果的槽补出重复的 cancelled 结果。
-                            _slot_tcid = str((tool_calls_dict[i].get('id') if isinstance(tool_calls_dict[i], dict) else None) or '')
-                            if _slot_tcid and any(
-                                isinstance(_m, dict) and _m.get('role') == 'tool' and str(_m.get('tool_call_id') or '') == _slot_tcid
-                                for _m in messages
-                            ):
-                                logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 跳过已就地补回结果的 tool_call 槽位 {i} ({_slot_tcid})")
-                                continue
                             if is_conversation_cancelled(user_id, conversation_id):
                                 logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 工具执行前检测到取消信号")
                                 _persist_tool_execution_cancelled_from_slot(i)
@@ -18997,29 +18278,14 @@ async def chat_stream(
                             tool_args_text = tool_args if isinstance(tool_args, str) else json.dumps(tool_args, ensure_ascii=False)
 
                             parsed_tool_args = {}
-                            _tool_args_malformed = False
                             if isinstance(tool_args, dict):
                                 parsed_tool_args = dict(tool_args)
-                            elif isinstance(tool_args, str):
-                                _ta_stripped = tool_args.strip()
-                                if not _ta_stripped:
-                                    # 无参工具：空串当作空参对象，正常执行
-                                    parsed_tool_args = {}
-                                else:
-                                    try:
-                                        maybe_obj = json.loads(_ta_stripped)
-                                        if isinstance(maybe_obj, dict):
-                                            parsed_tool_args = maybe_obj
-                                        else:
-                                            # 合法 JSON 但不是对象（裸数组 / 字符串等）：无法当工具参数
-                                            _tool_args_malformed = True
-                                    except Exception:
-                                        # 非法 / 截断 JSON：典型是 LLM 流式响应被中断（idle timeout / partial
-                                        # response），arguments 只收到半截（如 '{"session_id":'）。绝不能拿它去
-                                        # 执行工具——历史上这会让 worker 卡死在工具里、留下永不结束的 active run（case 1）。
-                                        _tool_args_malformed = True
                             else:
-                                parsed_tool_args = {}
+                                try:
+                                    maybe_obj = json.loads(tool_args) if isinstance(tool_args, str) else {}
+                                    parsed_tool_args = maybe_obj if isinstance(maybe_obj, dict) else {}
+                                except Exception:
+                                    parsed_tool_args = {}
 
                             flowdoc_skip_execute = False
                             flowdoc_prebuilt_result: Optional[Dict[str, Any]] = None
@@ -19048,28 +18314,6 @@ async def chat_stream(
                                 logger.info(
                                     f"[{request_id}] {get_time_offset(request_start_time)} "
                                     f"FlowDoc 门禁：已将槽位 {i} 改写为 doc_read 并代执行"
-                                )
-
-                            # 工具调用参数不是合法 JSON 对象（多半是 LLM 流式响应被中断 / 截断）：不执行该工具，
-                            # 直接回一条错误 tool 结果，让模型自行重试或收尾。绝不拿半截参数去调用工具——那正是
-                            # case 1 里 worker 卡死在工具内、留下永不结束 active run 的根因。复用 flowdoc 的
-                            # skip-execute 代执行通道（下方 `if flowdoc_skip_execute:` 分支会把 prebuilt 当 result）。
-                            if _tool_args_malformed and not flowdoc_skip_execute:
-                                flowdoc_skip_execute = True
-                                flowdoc_prebuilt_result = {
-                                    "success": False,
-                                    "error": (
-                                        "工具调用参数不是合法 JSON 对象，疑似流式响应被中断 / 截断，已跳过本次工具执行；"
-                                        "请重新发起该工具调用。"
-                                        f"（原始参数片段：{tool_args_text[:200]}）"
-                                    ),
-                                    "tool_args_malformed": True,
-                                }
-                                yield f"data: {json.dumps({'type': 'tool_call_ready', 'index': i, 'name': tool_name, 'arguments': tool_args_text}, ensure_ascii=False)}\n\n"
-                                await asyncio.sleep(0)
-                                logger.warning(
-                                    f"[{request_id}] {get_time_offset(request_start_time)} "
-                                    f"工具 {tool_name} 参数非法 JSON，跳过执行并回错误结果（防 partial-stream 卡死）"
                                 )
 
                             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 执行工具 {i+1}/{len(tool_calls_dict)}: {tool_name}")
@@ -19318,12 +18562,10 @@ async def chat_stream(
                                         ))
 
                                         if SUSPEND_RESUME_USER_INPUT:
-                                            # 挂起本轮：把尾部 assistant 的 tool_calls 截断到本工具为止——其后的并行预测
-                                            # tool_calls 不能留在持久 messages 里（无对应 tool 结果会让历史畸形），但**不丢弃**：
-                                            # 它们存进 PUI 标记的 speculative_tool_calls，续起时复原并就地 dispatch（见 resume 段），
-                                            # 避免续起后模型重新规划、丢失已决定的并行调用。落标记、存 messages、发挂起终止事件，结束本轮。
+                                            # 挂起本轮：截断尾部 assistant 的 tool_calls 到本工具为止（丢弃其后未跑的
+                                            # 预测调用，让续起后模型重新规划），落 PUI 标记、存 messages、发挂起终止
+                                            # 事件，结束本轮。用户事后经 /safety/decision 回应再自主续起新 run 应用决定。
                                             _suspend_tcid = tool_calls_dict[i]['id']
-                                            _spec_tcs: List[Dict[str, Any]] = []
                                             for _am in reversed(messages):
                                                 if isinstance(_am, dict) and _am.get('role') == 'assistant' and isinstance(_am.get('tool_calls'), list):
                                                     _cut = None
@@ -19332,7 +18574,6 @@ async def chat_stream(
                                                             _cut = _k
                                                             break
                                                     if _cut is not None:
-                                                        _spec_tcs = [dict(_t) for _t in _am['tool_calls'][_cut + 1:] if isinstance(_t, dict)]
                                                         _am['tool_calls'] = _am['tool_calls'][: _cut + 1]
                                                     break
                                             _set_pending_user_interaction(user_id, conversation_id, {
@@ -19342,7 +18583,6 @@ async def chat_stream(
                                                 "tool_name": tool_name,
                                                 "parsed_tool_args": parsed_tool_args,
                                                 "safety_review": safety_review,
-                                                "speculative_tool_calls": _spec_tcs,
                                                 "run_id": chat_run_id,
                                                 "created_at": now,
                                             })
@@ -19489,11 +18729,9 @@ async def chat_stream(
 
                                 if SUSPEND_RESUME_USER_INPUT and not _bridge_subagent_ctx:
                                     # 挂起本轮（仅独立提问；桥接子 agent 的提问仍走阻塞，避免丢失自动续接）。
-                                    # 截断尾部 assistant 的 tool_calls 到本工具为止；其后的并行预测 tool_calls 不留在持久
-                                    # messages（无 tool 结果会畸形），但存进 PUI 标记 speculative_tool_calls，续起时复原并就地
-                                    # dispatch（见 resume 段）。落标记、存 messages、发挂起终止事件、结束本轮。用户事后经 /ask/answer 回应再续起。
+                                    # 截断尾部 assistant 的 tool_calls 到本工具为止，落 PUI 标记、存 messages、
+                                    # 发挂起终止事件、结束本轮。用户事后经 /ask/answer 回应再自主续起新 run。
                                     _suspend_tcid = tool_calls_dict[i]['id']
-                                    _spec_tcs: List[Dict[str, Any]] = []
                                     for _am in reversed(messages):
                                         if isinstance(_am, dict) and _am.get('role') == 'assistant' and isinstance(_am.get('tool_calls'), list):
                                             _cut = None
@@ -19502,7 +18740,6 @@ async def chat_stream(
                                                     _cut = _k
                                                     break
                                             if _cut is not None:
-                                                _spec_tcs = [dict(_t) for _t in _am['tool_calls'][_cut + 1:] if isinstance(_t, dict)]
                                                 _am['tool_calls'] = _am['tool_calls'][: _cut + 1]
                                             break
                                     _set_pending_user_interaction(user_id, conversation_id, {
@@ -19510,7 +18747,6 @@ async def chat_stream(
                                         "tool_call_id": _suspend_tcid,
                                         "tool_name": tool_name,
                                         "questions": _aq_questions,
-                                        "speculative_tool_calls": _spec_tcs,
                                         "run_id": chat_run_id,
                                         "created_at": datetime.now().isoformat(),
                                     })
@@ -19991,21 +19227,22 @@ async def chat_stream(
                     elif not final_messages or final_messages[-1].get("role") != "assistant" or final_messages[-1].get("tool_calls"):
                         final_messages.append(_assistant_with_reasoning(assistant_message or ""))
                     elif final_messages[-1].get("role") == "assistant" and not final_messages[-1].get("tool_calls"):
-                        # continue_agent 续写：产出**独立** assistant 消息，不并入被续的旧 partial。
-                        # _assistant_with_reasoning 会 stamp 本轮新 run_id(=chat_run_id)，≠ 旧 partial 的 run_id，
-                        # 前端据 run_id 边界把两条拆成相邻 assistant 行无缝堆叠；续写自己的 content + reasoning_content
-                        # （思考块）原样落库，不再被「一条消息只有一个 reasoning_content」的扁平模型压掉打断前后的思考交错。
-                        # 仅 continue_agent 走此路；internal_resume（热更新恢复，未设 continue_agent）维持原合并语义，
-                        # 覆盖尾条 plain assistant（它是同一 step 重跑、本就该就地补全，不另起一条）。
-                        if continue_agent and _continue_partial_assistant_msg is not None and final_messages[-1] is _continue_partial_assistant_msg:
-                            final_messages.append(_assistant_with_reasoning(assistant_message or ""))
+                        if continue_agent:
+                            # 继续生成：本轮 assistant_message 只含「续写段」（如 "CCCC"），final_messages[-1]
+                            # 是被停下/打断的上一轮已落库 partial（如 "AAAA BBBB"，纯文本、无 tool_calls）。
+                            # 这里必须把续写「追加」到 partial 之后，而不是整段覆盖——否则 partial 永久丢失，
+                            # 续完只剩续写段（前端表现：流结束后旧消息消失只剩新增）。保留原 run_id：让前端按
+                            # active run 截断时不误删本条；普通 run / regenerate 不走这里（assistant_message
+                            # 本就是整条完整回复，且 final_messages[-1] 是本轮占位，覆盖才正确）。
+                            _prev_content = final_messages[-1].get("content") or ""
+                            final_messages[-1]["content"] = _prev_content + (assistant_message or "")
                         else:
                             final_messages[-1]["content"] = assistant_message
-                            r = (reasoning_message_content or "").strip()
-                            if r:
-                                final_messages[-1]["reasoning_content"] = reasoning_message_content
-                            elif "reasoning_content" in final_messages[-1]:
-                                del final_messages[-1]["reasoning_content"]
+                        r = (reasoning_message_content or "").strip()
+                        if r:
+                            final_messages[-1]["reasoning_content"] = reasoning_message_content
+                        elif "reasoning_content" in final_messages[-1]:
+                            del final_messages[-1]["reasoning_content"]
 
                 conversation["messages"] = final_messages
                 messages[:] = final_messages
