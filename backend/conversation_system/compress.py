@@ -336,11 +336,61 @@ def context_compress_ignore_system_overhead() -> bool:
 
 
 def _approx_tokens_from_chars(chars: int) -> int:
-    """把『只有字符估值』的固定开销（主 system / tools schema，偏英文+JSON）粗折成 token。"""
+    """**回退**口径：只拿得到字符数（无原文）时，把固定开销粗折成 token。
+
+    纯 latin 折算（chars/4.0）对 CJK-heavy 的主 system（中文 memory / 工具中文描述）
+    严重低估（实测 ~0.54）。所以**优先**路径是在拿得到原文处直接跑 estimate_tokens
+    （CJK-aware，中英文分别 1.7 / 4.0 字符/tok），由 server 估算后经
+    build_context_projection_l1_for_api(primary_system_l1_tokens=, tools_schema_l1_tokens=)
+    传入；本函数仅在未传 token 估值时兜底。"""
     c = max(0, int(chars))
     if c == 0:
         return 0
     return int(math.ceil(c / _tok_latin_chars_per_token() * _tok_safety_margin() * _tok_global_calibration()))
+
+
+_MODEL_MAX_INPUT_CACHE: Dict[str, int] = {}
+
+
+def ring_model_max_input_tokens_default() -> int:
+    """环分母兜底：litellm 查不到模型窗口时用。多数现代模型 ≥200K。"""
+    return max(1, _cfg_int("FLOPS_RING_MODEL_MAX_INPUT_TOKENS_DEFAULT", 200_000))
+
+
+def model_max_input_tokens_for(model_id: Optional[str]) -> int:
+    """当前对话所用模型的输入窗口（token）——查 litellm model_info，查不到回退默认。
+
+    环形进度的分母用它：环的语义是『离 LLM 承载力还有多远』，分母应对齐模型上下文
+    窗口而非压缩硬上限（80K 那是另一套压缩预算，与模型承载力无关）。market id 先按
+    原样查，再用 get_litellm_model_and_kwargs 解析出 litellm 真实 id 兜一次。"""
+    default = ring_model_max_input_tokens_default()
+    mid = (model_id or "").strip()
+    if not mid:
+        return default
+    cached = _MODEL_MAX_INPUT_CACHE.get(mid)
+    if cached is not None:
+        return cached
+    candidates = [mid]
+    try:
+        lm, _kw = get_litellm_model_and_kwargs(mid)
+        if lm and lm not in candidates:
+            candidates.append(lm)
+    except Exception:
+        pass
+    resolved = default
+    for cand in candidates:
+        try:
+            info = litellm.get_model_info(cand)
+        except Exception:
+            continue
+        if not isinstance(info, dict):
+            continue
+        v = info.get("max_input_tokens") or info.get("max_tokens")
+        if isinstance(v, (int, float)) and v > 0:
+            resolved = int(v)
+            break
+    _MODEL_MAX_INPUT_CACHE[mid] = resolved
+    return resolved
 
 
 def _decision_overhead_tokens(primary_system_l1_chars: int, tools_schema_l1_chars: int) -> int:
@@ -475,14 +525,24 @@ def refresh_compaction_state_from_redis(
     return True
 
 
-def build_context_projection_l1_for_api(conversation: dict) -> Dict[str, Any]:
+def build_context_projection_l1_for_api(
+    conversation: dict,
+    *,
+    primary_system_l1_chars: Optional[int] = None,
+    tools_schema_l1_chars: Optional[int] = None,
+    primary_system_l1_tokens: Optional[int] = None,
+    tools_schema_l1_tokens: Optional[int] = None,
+    model_id: Optional[str] = None,
+) -> Dict[str, Any]:
     """
     只读：计算当前会话在「进主模型 L1 口径」下的投影规模，供 GET 会话等 JSON 附加字段。
     不参与 Redis 持久化；与 chat_stream 中 build_llm_messages_with_context_projection 的口径一致
     （不调用 repair，避免在只读 API 上改写会话）。
 
-    注：不含 chat_stream 首条主 system、不含 tools JSON；二者由 server 在 GET 响应中
-    估算为 primary_system_l1_chars、tools_schema_l1_chars，并并入 total_projection_l1_chars。
+    chat_stream 首条主 system / tools JSON 的字符数由 server 估算（_estimate_chat_*），经
+    primary_system_l1_chars / tools_schema_l1_chars 传入。两者 char 与 token 双口径**都**并入
+    total（四项求和）—— 此前 token 口径只算 summary+tail，漏了 system+tools，是环显著偏低的回归。
+    传 None 表示该项未能估算，按 0 计且不写对应 char 字段（token 字段恒写 0）。
     """
     msgs_raw = conversation.get("messages")
     msgs: List[dict] = msgs_raw if isinstance(msgs_raw, list) else []
@@ -523,16 +583,36 @@ def build_context_projection_l1_for_api(conversation: dict) -> Dict[str, Any]:
         return tot
 
     tail_chars = _tail_weight("char")
-    total_projection = summary_injection + tail_chars
 
     # token 口径（与现在的压缩判定同口径；char 字段保留供旧展示）
     tail_tokens = _tail_weight("token")
     summary_injection_tok = _summary_injection_tokens(
         (active.get("summary_text") or "").strip()
     ) if (active and summary_injection) else 0
-    total_projection_tok = summary_injection_tok + tail_tokens
 
-    return {
+    # server 侧固定开销（首条主 system + tools JSON）。char 与 token 两路口径都四项求和，
+    # 对齐——否则 token 口径少算 system+tools（实测 ~4.5K~19K tok）使环显著偏低（回归根因）。
+    prim_chars = int(primary_system_l1_chars or 0)
+    tools_chars = int(tools_schema_l1_chars or 0)
+    # 优先用 server 传入的 CJK-aware token 估值（estimate_tokens 跑真原文）；
+    # 未传时回退到 latin 粗折（对中文 system 会低估，见 _approx_tokens_from_chars）。
+    prim_tokens = (
+        int(primary_system_l1_tokens)
+        if primary_system_l1_tokens is not None
+        else _approx_tokens_from_chars(prim_chars)
+    )
+    tools_tokens = (
+        int(tools_schema_l1_tokens)
+        if tools_schema_l1_tokens is not None
+        else _approx_tokens_from_chars(tools_chars)
+    )
+
+    total_projection = summary_injection + tail_chars + prim_chars + tools_chars
+    total_projection_tok = (
+        summary_injection_tok + tail_tokens + prim_tokens + tools_tokens
+    )
+
+    out: Dict[str, Any] = {
         "compress_enabled": enabled,
         "verbatim_tail_l1_chars": tail_chars,
         "verbatim_min_chars": bounds["verbatim_min_chars"],
@@ -541,6 +621,7 @@ def build_context_projection_l1_for_api(conversation: dict) -> Dict[str, Any]:
         "verbatim_min_tail_chars": bounds["verbatim_min_tail_chars"],
         "verbatim_min_tail_messages": bounds["verbatim_min_tail_messages"],
         "summary_injection_l1_chars": summary_injection,
+        "tools_schema_l1_chars": tools_chars,
         "total_projection_l1_chars": total_projection,
         # —— token 口径（判定真正依据）——
         "decision_unit": "token",
@@ -549,8 +630,17 @@ def build_context_projection_l1_for_api(conversation: dict) -> Dict[str, Any]:
         "verbatim_hard_max_tokens": verbatim_hard_max_tokens(),
         "verbatim_min_tail_tokens": verbatim_min_tail_tokens(),
         "summary_injection_tokens": summary_injection_tok,
+        "primary_system_tokens": prim_tokens,
+        "tools_schema_tokens": tools_tokens,
         "total_projection_tokens": total_projection_tok,
+        # 模型上下文窗口（输入侧）。环形进度的分母用它——环 = (system+messages) / 模型承载力。
+        # 与压缩判定用的 verbatim_hard_max_tokens 是两套口径：前者看『还能装多少』，后者决定何时压缩。
+        "model_max_input_tokens": model_max_input_tokens_for(model_id),
     }
+    # primary_system_l1_chars 仅在估出时写（与历史一致；None 表示未估算）。
+    if primary_system_l1_chars is not None:
+        out["primary_system_l1_chars"] = int(primary_system_l1_chars)
+    return out
 
 
 def tool_soft_trim_enabled() -> bool:

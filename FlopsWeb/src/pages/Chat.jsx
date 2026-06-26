@@ -557,6 +557,12 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   // 同步镜像，供 inbox SSE 回调等无依赖闭包里读最新值
   const conversationRef = useRef(null);
   conversationRef.current = conversation;
+  /**
+   * 上下文环真投影缓存（E2E 会话）：server 只读 GET 无 K_conv 解不开密文，返回
+   * {plaintext_available:false}；唯独 chat_stream（有 K_conv，在真明文上算）经 SSE 下发真值。
+   * 缓存它，并在每轮结束 reload GET 拿到「不可用」投影时回填，避免环退回「按条数」兜底。切会话清空。
+   */
+  const lastGoodProjectionRef = useRef(null);
   const [messages, setMessages] = useState([]); // 本地格式：role, content, blocks?, metadata?
   /** 同步镜像，供无依赖闭包（如 ask 回答处理）读最新 messages，避免 stale closure */
   const messagesRef = useRef(messages);
@@ -2211,7 +2217,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         if (!reloadResponse.ok || conversationIdRef.current !== rid) return;
         const updatedConv = await reloadResponse.json();
         decryptIncomingMessagesIfNeeded(updatedConv);
-        setConversation(updatedConv);
+        setConversation(withCachedProjection(updatedConv));
         applyMessageWindowFromApiPayload(setMessageWindowMeta, updatedConv);
         let lm = rawMessagesToLocal(updatedConv.messages || []);
         // 治本后按 run 边界 truncate：active run 的 partial 砍掉等 replay 重填、其它 run 已落库内容保留。
@@ -2327,9 +2333,39 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   }, [messages]);
 
   // 切会话：清掉上个会话归档的 ask 答案，避免问题文本相同时跨会话误覆盖。
+  // 同时清掉上个会话缓存的真投影，避免跨会话把 A 的环显示给 B。
   useEffect(() => {
     answeredAskAnswersRef.current = new Map();
+    lastGoodProjectionRef.current = null;
   }, [conversationId]);
+
+  /** 投影是否「可用」（chat_stream 在真明文上算的真值；非 E2E 占位符兜底）。 */
+  const projectionIsUsable = useCallback((p) => {
+    if (!p || typeof p !== 'object' || p.plaintext_available === false) return false;
+    return (
+      Number.isFinite(Number(p.total_projection_tokens)) ||
+      Number.isFinite(Number(p.verbatim_tail_l1_chars))
+    );
+  }, []);
+
+  /**
+   * reload GET 拿到的 conversation：若其投影可用则记下，否则用缓存的真投影回填。
+   * E2E 会话 GET 总返回 {plaintext_available:false}，靠这层把 chat_stream SSE 的真值续上。
+   */
+  const withCachedProjection = useCallback(
+    (conv) => {
+      if (!conv || typeof conv !== 'object') return conv;
+      if (projectionIsUsable(conv.context_projection_l1)) {
+        lastGoodProjectionRef.current = conv.context_projection_l1;
+        return conv;
+      }
+      if (lastGoodProjectionRef.current) {
+        return { ...conv, context_projection_l1: lastGoodProjectionRef.current };
+      }
+      return conv;
+    },
+    [projectionIsUsable],
+  );
 
   /** Phase 5：把当前明文对话升级为加密。客户端现场：
    *   1) 生成 K_conv + K_user 包成 k_conv_blob
@@ -2429,7 +2465,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         if (conversationIdRef.current !== rid) return;
         // 加密对话：把 messages 在本地解开（K_conv 缓存命中或从 k_conv_blob 现派）
         decryptIncomingMessagesIfNeeded(data);
-        setConversation(data);
+        setConversation(withCachedProjection(data));
         loadedConversationIdRef.current = rid;
         applyMessageWindowFromApiPayload(setMessageWindowMeta, data);
         let localMsgs = rawMessagesToLocal(data.messages || []);
@@ -3600,6 +3636,18 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                 }
                 assistantMessageContent += data.content;
                 appendTextChunk(data.content);
+              } else if (data.type === 'context_projection_l1') {
+                // chat_stream 在真明文上算的上下文环真投影（E2E 会话唯一可信来源）。缓存并覆盖。
+                if (
+                  data.context_projection_l1 &&
+                  conversationIdRef.current === effectConvId &&
+                  data.conversation_id === effectConvId
+                ) {
+                  lastGoodProjectionRef.current = data.context_projection_l1;
+                  setConversation((prev) =>
+                    prev ? { ...prev, context_projection_l1: data.context_projection_l1 } : prev,
+                  );
+                }
               } else if (data.type === 'usage') {
                 if (
                   data.usage_stats &&
@@ -3631,7 +3679,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                 });
                 if (reloadResponse.ok && conversationIdRef.current === effectConvId) {
                   const updatedConv = await reloadResponse.json();
-                  setConversation(updatedConv);
+                  setConversation(withCachedProjection(updatedConv));
                   applyMessageWindowFromApiPayload(setMessageWindowMeta, updatedConv);
                   setMessages(rawMessagesToLocal(decryptIncomingMessagesIfNeeded(updatedConv).messages || []));
                   window.dispatchEvent(new Event('conversation-updated'));
@@ -3665,7 +3713,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                 if (reloadResponse.ok) {
                   const updatedConv = await reloadResponse.json();
                   if (conversationIdRef.current === effectConvId) {
-                    setConversation(updatedConv);
+                    setConversation(withCachedProjection(updatedConv));
                     applyMessageWindowFromApiPayload(setMessageWindowMeta, updatedConv);
                     setMessages(rawMessagesToLocal(decryptIncomingMessagesIfNeeded(updatedConv).messages || []));
                     window.dispatchEvent(new Event('conversation-updated'));
@@ -3728,7 +3776,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
               const again = await fetch(buildConversationGetUrl(effectConvId), { headers: getAuthHeaders() });
               if (again.ok && conversationIdRef.current === effectConvId) {
                 const updatedConv = await again.json();
-                setConversation(updatedConv);
+                setConversation(withCachedProjection(updatedConv));
                 applyMessageWindowFromApiPayload(setMessageWindowMeta, updatedConv);
                 setMessages(rawMessagesToLocal(decryptIncomingMessagesIfNeeded(updatedConv).messages || []));
               }
@@ -3755,7 +3803,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         const again = await fetch(buildConversationGetUrl(effectConvId), { headers: getAuthHeaders() });
         if (again.ok && conversationIdRef.current === effectConvId) {
           const updatedConv = await again.json();
-          setConversation(updatedConv);
+          setConversation(withCachedProjection(updatedConv));
           applyMessageWindowFromApiPayload(setMessageWindowMeta, updatedConv);
           setMessages(rawMessagesToLocal(decryptIncomingMessagesIfNeeded(updatedConv).messages || []));
         }
@@ -4455,6 +4503,19 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                 }
                 assistantMessageContent += data.content;
                 appendTextChunk(data.content);
+              } else if (data.type === 'context_projection_l1') {
+                // chat_stream 在真明文上算的上下文环真投影（E2E 会话唯一可信来源）。缓存并覆盖。
+                if (
+                  data.context_projection_l1 &&
+                  streamAlive() &&
+                  conversationIdRef.current === streamConvId &&
+                  data.conversation_id === streamConvId
+                ) {
+                  lastGoodProjectionRef.current = data.context_projection_l1;
+                  setConversation((prev) =>
+                    prev ? { ...prev, context_projection_l1: data.context_projection_l1 } : prev,
+                  );
+                }
               } else if (data.type === 'usage') {
                 if (
                   data.usage_stats &&
@@ -4488,7 +4549,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                 });
                 if (reloadResponse.ok && conversationIdRef.current === streamConvId) {
                   const updatedConv = await reloadResponse.json();
-                  setConversation(updatedConv);
+                  setConversation(withCachedProjection(updatedConv));
                   applyMessageWindowFromApiPayload(setMessageWindowMeta, updatedConv);
                   setMessages(rawMessagesToLocal(decryptIncomingMessagesIfNeeded(updatedConv).messages || []));
                   window.dispatchEvent(new Event('conversation-updated'));
@@ -4541,7 +4602,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                 if (reloadResponse.ok) {
                   const updatedConv = await reloadResponse.json();
                   if (conversationIdRef.current === streamConvId) {
-                    setConversation(updatedConv);
+                    setConversation(withCachedProjection(updatedConv));
                     applyMessageWindowFromApiPayload(setMessageWindowMeta, updatedConv);
                     setMessages(rawMessagesToLocal(decryptIncomingMessagesIfNeeded(updatedConv).messages || []));
                     window.dispatchEvent(new Event('conversation-updated'));
@@ -5333,6 +5394,19 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                     }
                     assistantMessageContent += data.content;
                     appendTextChunk(data.content);
+                  } else if (data.type === 'context_projection_l1') {
+                    // chat_stream 在真明文上算的上下文环真投影（E2E 会话唯一可信来源）。缓存并覆盖。
+                    if (
+                      data.context_projection_l1 &&
+                      streamAlive() &&
+                      conversationIdRef.current === streamConvId &&
+                      data.conversation_id === streamConvId
+                    ) {
+                      lastGoodProjectionRef.current = data.context_projection_l1;
+                      setConversation((prev) =>
+                        prev ? { ...prev, context_projection_l1: data.context_projection_l1 } : prev,
+                      );
+                    }
                   } else if (data.type === 'usage') {
                     if (
                       data.usage_stats &&
@@ -5366,7 +5440,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                     });
                     if (reloadResponse.ok && conversationIdRef.current === streamConvId) {
                       const updatedConv = await reloadResponse.json();
-                      setConversation(updatedConv);
+                      setConversation(withCachedProjection(updatedConv));
                       applyMessageWindowFromApiPayload(setMessageWindowMeta, updatedConv);
                       setMessages(rawMessagesToLocal(decryptIncomingMessagesIfNeeded(updatedConv).messages || []));
                       window.dispatchEvent(new Event('conversation-updated'));
@@ -5398,7 +5472,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                     if (reloadResponse.ok) {
                       const updatedConv = await reloadResponse.json();
                       if (conversationIdRef.current === streamConvId) {
-                        setConversation(updatedConv);
+                        setConversation(withCachedProjection(updatedConv));
                         applyMessageWindowFromApiPayload(setMessageWindowMeta, updatedConv);
                         setMessages(rawMessagesToLocal(decryptIncomingMessagesIfNeeded(updatedConv).messages || []));
                         window.dispatchEvent(new Event('conversation-updated'));
@@ -5522,7 +5596,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
           if (reloadResponse.ok) {
             const updatedConv = await reloadResponse.json();
             if (conversationIdRef.current === streamConvId) {
-              setConversation(updatedConv);
+              setConversation(withCachedProjection(updatedConv));
               applyMessageWindowFromApiPayload(setMessageWindowMeta, updatedConv);
               setMessages(rawMessagesToLocal(decryptIncomingMessagesIfNeeded(updatedConv).messages || []));
             }

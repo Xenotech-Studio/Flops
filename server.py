@@ -210,6 +210,7 @@ from conversation_system.compress import (
     build_context_projection_l1_for_api,
     build_llm_messages_with_context_projection,
     context_compress_enabled,
+    estimate_tokens,
     expand_canonical_to_llm_messages,
     maybe_compress_and_update_conversation,
     repair_stale_context_summary,
@@ -11065,8 +11066,10 @@ async def admin_conversation_llm_history_export(
         else:
             conv_work = copy.deepcopy(conversation)
             messages = list(conv_work.get("messages") or [])
-            _primary_cc = _estimate_chat_primary_system_prompt_chars(redis_client_user, owner_uid, conv_work) or 0
-            _tools_cc = _estimate_chat_tools_schema_l1_chars(redis_client_user, owner_uid, conv_work) or 0
+            _primary_sizes = _estimate_chat_primary_system_prompt_sizes(redis_client_user, owner_uid, conv_work)
+            _primary_cc = _primary_sizes[0] if _primary_sizes else 0
+            _tools_sizes = _estimate_chat_tools_schema_l1_sizes(redis_client_user, owner_uid, conv_work)
+            _tools_cc = _tools_sizes[0] if _tools_sizes else 0
             llm_messages = build_llm_messages_with_context_projection(
                 messages,
                 conv_work,
@@ -14989,6 +14992,20 @@ def _redis_set_conversation_json_for_api(r: Redis, key: str, conversation: dict)
     save_merged_conversation(r, key, conversation)
 
 
+def _conversation_messages_are_ciphertext_only(messages: Any) -> bool:
+    """只读 GET 路径无 K_conv 时，E2E 会话每条 content 是定长占位符
+    `[encrypted content — needs decryption client-side]`，真正文在 content_ciphertext。
+    任一条仍带 content_ciphertext 即说明此快照未解密 → 不能在占位符上算上下文投影
+    （那等于数"尾部有多少条消息"，与真实正文大小完全脱钩）。
+    chat_stream 走 decrypt_message_for_use（pop 掉 ciphertext）→ 解密后不再带该字段。"""
+    if not isinstance(messages, list):
+        return False
+    for m in messages:
+        if isinstance(m, dict) and m.get("content_ciphertext"):
+            return True
+    return False
+
+
 # GET 会话 messages 分页：省略 messages_limit 时保持全量（旧客户端）；仍从 Redis 读整段 JSON，主要减少下行与浏览器解析。
 FLOPS_API_MESSAGES_MAX_LIMIT = 500
 
@@ -15039,16 +15056,18 @@ def _flops_apply_messages_window(out: dict, messages_limit: Optional[int]) -> No
     }
 
 
-def _estimate_chat_primary_system_prompt_chars(
+def _estimate_chat_primary_system_prompt_sizes(
     r: Optional[Redis],
     user_id: str,
     conversation: dict,
-) -> Optional[int]:
+) -> Optional[Tuple[int, int]]:
     """
-    与 chat_stream 每步首条 system（build_chat_system_prompt_content）同口径的字符数，
-    供 context_projection_l1 与「逐字消息尾」合并展示，贴近真实进模型的静态文本规模。
-    不含 tools schema（见 _estimate_chat_tools_schema_l1_chars）；tool 消息软裁剪与 read_page_subagent/search_engine 等剥离仅在最终 llm_messages 上发生，
-    本估算与构造 system_msg 时一致。
+    与 chat_stream 每步首条 system（build_chat_system_prompt_content）同口径，返回
+    (字符数, CJK-aware token 估值)。token 走 estimate_tokens 在真原文上算（中英文分别
+    1.7 / 4.0 字符/tok ×1.15）——比 latin 粗折准得多，环形 system 段不再低估。
+    不含 tools schema（见 _estimate_chat_tools_schema_l1_sizes）；tool 消息软裁剪与
+    read_page_subagent/search_engine 等剥离仅在最终 llm_messages 上发生，本估算与构造
+    system_msg 时一致。失败 → None。
     """
     if not r or not user_id or not isinstance(conversation, dict):
         return None
@@ -15130,20 +15149,22 @@ def _estimate_chat_primary_system_prompt_chars(
             runtime_dict,
             opened_package_prompts,
         )
-        return len(system_content)
+        return len(system_content), estimate_tokens(system_content)
     except Exception as exc:
-        logger.debug("context_projection_l1 primary system char estimate failed: %s", exc)
+        logger.debug("context_projection_l1 primary system size estimate failed: %s", exc)
         return None
 
 
-def _estimate_chat_tools_schema_l1_chars(
+def _estimate_chat_tools_schema_l1_sizes(
     r: Optional[Redis],
     user_id: str,
     conversation: dict,
-) -> Optional[int]:
+) -> Optional[Tuple[int, int]]:
     """
-    与 chat_stream 每步传入 litellm 的 tools 列表同口径：build_available_tools_for_chat 结果的 JSON 字符数。
-    多模态首轮省略 tools 时实际请求会更小，此处按「带工具」估算偏保守。
+    与 chat_stream 每步传入 litellm 的 tools 列表同口径：build_available_tools_for_chat 结果
+    的 JSON。返回 (字符数, CJK-aware token 估值)。工具中文描述 + JSON 密度都让 latin 粗折
+    低估，token 走 estimate_tokens 在真 JSON 上算。多模态首轮省略 tools 时实际请求会更小，
+    此处按「带工具」估算偏保守。失败 → None。
     """
     if not r or not user_id or not isinstance(conversation, dict):
         return None
@@ -15166,9 +15187,10 @@ def _estimate_chat_tools_schema_l1_chars(
             skill_overlay,
             user_id=user_id,
         )
-        return len(json.dumps(available_tools, ensure_ascii=False))
+        tools_json = json.dumps(available_tools, ensure_ascii=False)
+        return len(tools_json), estimate_tokens(tools_json)
     except Exception as exc:
-        logger.debug("context_projection_l1 tools schema char estimate failed: %s", exc)
+        logger.debug("context_projection_l1 tools schema size estimate failed: %s", exc)
         return None
 
 
@@ -15250,18 +15272,26 @@ async def get_conversation(
     else:
         conversation["agent_profile"] = {"agent_id": "", "display_name": "", "call_name": ""}
     out = dict(conversation)
-    proj = build_context_projection_l1_for_api(conversation)
-    _base_total = int(proj.get("total_projection_l1_chars") or 0)
-    _primary_chars = _estimate_chat_primary_system_prompt_chars(redis_client_user, user_id, conversation)
-    _tools_chars = _estimate_chat_tools_schema_l1_chars(redis_client_user, user_id, conversation)
-    proj = {
-        **proj,
-        "tools_schema_l1_chars": int(_tools_chars) if _tools_chars is not None else 0,
-        "total_projection_l1_chars": _base_total + (_primary_chars or 0) + (int(_tools_chars) if _tools_chars is not None else 0),
-    }
-    if _primary_chars is not None:
-        proj["primary_system_l1_chars"] = _primary_chars
-    out["context_projection_l1"] = proj
+    if _conversation_messages_are_ciphertext_only(conversation.get("messages")):
+        # E2E 会话只读快照无 K_conv：content 全是定长占位符，server 解不开密文 → 绝不在占位符
+        # 上算 verbatim tail 冒充正文 token 数。标记不可用，客户端改用 chat_stream（有 K_conv，
+        # 在真明文上算）经 SSE 下发并缓存的 context_projection_l1。
+        out["context_projection_l1"] = {"plaintext_available": False}
+    else:
+        _primary_sizes = _estimate_chat_primary_system_prompt_sizes(redis_client_user, user_id, conversation)
+        _tools_sizes = _estimate_chat_tools_schema_l1_sizes(redis_client_user, user_id, conversation)
+        proj = build_context_projection_l1_for_api(
+            conversation,
+            primary_system_l1_chars=_primary_sizes[0] if _primary_sizes else None,
+            tools_schema_l1_chars=_tools_sizes[0] if _tools_sizes else 0,
+            primary_system_l1_tokens=_primary_sizes[1] if _primary_sizes else None,
+            tools_schema_l1_tokens=_tools_sizes[1] if _tools_sizes else None,
+            # 环分母对齐模型窗口：优先 canonical 解析（实际要跑的模型），解析不出时退回会话
+            # meta 里存的 model 字段，再不行由 compress 兜底默认。
+            model_id=get_conversation_model(user_id, conversation) or str(conversation.get("model") or ""),
+        )
+        proj["plaintext_available"] = True
+        out["context_projection_l1"] = proj
     _flops_apply_messages_window(out, messages_limit)
     # 挂起/恢复：附带当前"待确认"的敏感审核，供客户端刷新后重建可点的确认卡——awaiting 态只活在
     # SSE 内存里、没落库；刷新从历史 messages 渲染会丢失 review_id，那个 tool_call 就变成普通"成功"卡。
@@ -16613,12 +16643,12 @@ async def chat_stream(
         # 对话内上下文压缩（可选）：与逐条 messages 共存，仅影响下方 LLM 投影。
         # 软上限：超过则异步派发压缩（已有任务则跳过）；硬上限：须排空压缩后再调主模型。
         main_model_for_compress = get_conversation_model(user_id, conversation)
-        _primary_cc = _estimate_chat_primary_system_prompt_chars(redis_client_user, user_id, conversation)
-        if _primary_cc is None:
-            _primary_cc = 0
-        _tools_cc = _estimate_chat_tools_schema_l1_chars(redis_client_user, user_id, conversation)
-        if _tools_cc is None:
-            _tools_cc = 0
+        _primary_sizes = _estimate_chat_primary_system_prompt_sizes(redis_client_user, user_id, conversation)
+        _primary_cc = _primary_sizes[0] if _primary_sizes else 0
+        _primary_tok = _primary_sizes[1] if _primary_sizes else None
+        _tools_sizes = _estimate_chat_tools_schema_l1_sizes(redis_client_user, user_id, conversation)
+        _tools_cc = _tools_sizes[0] if _tools_sizes else 0
+        _tools_tok = _tools_sizes[1] if _tools_sizes else None
         _cc_dirty = repair_stale_context_summary(
             conversation,
             primary_system_l1_chars=_primary_cc,
@@ -16785,7 +16815,29 @@ async def chat_stream(
                 
                 if stream_initial_title is not None:
                     yield f"data: {json.dumps({'type': 'conversation_title', 'title': stream_initial_title, 'conversation_id': conversation_id})}\n\n"
-                
+
+                # 上下文环：此处 messages 已用 K_conv 解成真明文（chat_stream 加密分支 set_active_kconv
+                # → load_merged_conversation 解密），是算投影的**唯一正确时机**。GET 只读路径无钥匙、
+                # content 是占位符，那条已不再产出投影（见 _conversation_messages_are_ciphertext_only）。
+                # 客户端缓存此真投影并覆盖，reload 时回填。
+                try:
+                    _proj_conv = dict(conversation)
+                    _proj_conv["messages"] = messages
+                    _proj_l1 = build_context_projection_l1_for_api(
+                        _proj_conv,
+                        primary_system_l1_chars=_primary_cc,
+                        tools_schema_l1_chars=_tools_cc,
+                        primary_system_l1_tokens=_primary_tok,
+                        tools_schema_l1_tokens=_tools_tok,
+                        model_id=main_model_for_compress or str(conversation.get("model") or ""),
+                    )
+                    _proj_l1["plaintext_available"] = True
+                    yield f"data: {json.dumps({'type': 'context_projection_l1', 'conversation_id': conversation_id, 'context_projection_l1': _proj_l1}, ensure_ascii=False)}\n\n"
+                except Exception as _proj_emit_err:
+                    logger.debug(
+                        f"[{request_id}] context_projection_l1 SSE emit failed: {_proj_emit_err}"
+                    )
+
                 # read_page_subagent 的 page_preview_data_url（data:image/... base64）仅用于前端缩略图，
                 # 不应进入发送给 LLM 的上下文，避免上下文膨胀。
                 def stripReadPagesDisplayOnlyForLLM(input_obj):
