@@ -4430,7 +4430,7 @@ async def _maybe_spawn_background_run_for_task(
         # B 挂起态：对话有待用户确认的挂起交互时，**别自主起 background_trigger run**——会和挂起/
         # 续起 run 并发抢 messages 落库（导致悬空 tool_call / 丢消息，正是重并发场景下的根因）。
         # 后台任务事件留在队列，等用户确认后由续起 run 续跑时的 drain 处理，不丢。
-        if SUSPEND_RESUME_USER_INPUT and _get_pending_user_interaction(user_id, conversation_id):
+        if SUSPEND_RESUME_USER_INPUT and _get_live_pending_user_interaction(user_id, conversation_id):
             _bg_trigger_log.info("SKIP(对话挂起待用户确认中，后台任务延后到续起) conv=%s", conversation_id)
             return
         # 队列已空（被别的路径抢先 drain）→ 别空跑。best-effort，drain 本身是原子的。
@@ -4529,6 +4529,48 @@ def _clear_pending_user_interaction(user_id: str, conversation_id: str) -> None:
         redis_client_user.delete(_get_pending_user_interaction_key(user_id, conversation_id))
     except Exception:
         pass
+
+
+def _get_live_pending_user_interaction(
+    user_id: str, conversation_id: str
+) -> Optional[Dict[str, Any]]:
+    """同 _get_pending_user_interaction，但**校验底层交互是否仍真的待确认**，否则视同无标记。
+
+    pending_user_interaction 标记只在"挂起→续起 run"重入路径([_clear_pending_user_interaction]
+    在 17807)被清除；若敏感确认/提问经其它路径(旧内联确认、刷新重建后直接 resolve)解决，标记会
+    泄漏留存，使后台任务自动触发([_maybe_spawn_background_run_for_task] 4433 闸门)被这条僵尸标记
+    永久判成"挂起待确认"而拒绝起 run。这里复用 get_conversation 同款"status==pending 才算 live"语义：
+    底层 review/question 已 resolve 或键已不存在 → 标记是僵尸 → **顺手清掉并返回 None**(自愈),
+    任何解决路径都不会再留下挡死自动推进的残留。"""
+    marker = _get_pending_user_interaction(user_id, conversation_id)
+    if not marker:
+        return None
+    kind = str(marker.get("kind") or "")
+    try:
+        if kind == "sensitive_review":
+            rid = str(marker.get("review_id") or "").strip()
+            raw = redis_client_user.get(
+                _get_sensitive_review_key(user_id, conversation_id, rid)
+            ) if rid else None
+            rec = json.loads(raw) if raw else None
+            if isinstance(rec, dict) and rec.get("status") == "pending":
+                return marker
+        elif kind == "ask_user_question":
+            raw = redis_client_user.get(
+                _get_ask_user_question_key(user_id, conversation_id)
+            )
+            rec = json.loads(raw) if raw else None
+            if isinstance(rec, dict) and rec.get("status") == "pending":
+                return marker
+        else:
+            # 未知 kind：保守起见仍当作 live（不擅自清），交给原有路径处理。
+            return marker
+    except Exception:
+        # 读不动底层记录时别误清——当作仍 live，下次再判。
+        return marker
+    # 走到这里 = 底层已 resolve / 记录缺失 → 僵尸标记，自愈清除。
+    _clear_pending_user_interaction(user_id, conversation_id)
+    return None
 
 
 # ── 重量级会话持久化的专用线程池（bulkhead 隔离）────────────────────────────
