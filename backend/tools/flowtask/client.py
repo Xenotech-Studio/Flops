@@ -102,6 +102,15 @@ async def get_task_by_id_from_flowtask(task_id: str) -> Optional[dict]:
             )
             response.raise_for_status()
             data = response.json()
+            # 上游对 task_id 查询正常返回 list[task]；这里对返回结构做防御：
+            # 兼容 list / 单个 task dict / {"tasks":[...]} 三种形态，避免结构变动时静默丢任务。
+            if isinstance(data, dict):
+                if isinstance(data.get("tasks"), list):
+                    data = data["tasks"]
+                elif data.get("id"):
+                    return data
+                else:
+                    return None
             if isinstance(data, list) and data:
                 first = data[0]
                 if isinstance(first, dict):
