@@ -156,31 +156,27 @@ function approxChineseChars(n) {
 }
 
 /**
- * 上下文占比。**优先 token 口径**：分子 total_projection_tokens = 主 system + tools +
- * 摘要注入 + 逐字尾（system 和 messages 都发给 LLM，都算）；**分母优先对齐模型上下文窗口**
- * model_max_input_tokens——环的语义是「别超出 LLM 承载力、还能装多少」。模型窗口缺省时
- * （旧服务端无该字段）回退压缩硬/软上限；再无 token 字段则回退旧字符口径。
- * denomSource: 'window'=模型窗口 / 'budget'=压缩预算，供展示选词。
+ * 上下文压缩预算占比。**优先 token 口径**（与服务端压缩判定的真正依据一致——
+ * 分子 total_projection_tokens = 摘要注入 + 逐字尾（含 user/tool_call 读时软裁），
+ * 分母 verbatim_hard_max_tokens 是「压缩硬上限」而非模型上下文窗口）。
+ * 老服务端无 token 字段时回退到旧的字符口径。返回 unit 供展示标注。
  */
 function contextProjectionCombinedTotals(projection) {
   if (!projection || typeof projection !== 'object') return null;
 
-  // —— 优先 token 口径——
+  // —— 优先 token 口径（判定真正依据）——
   const totalTok = Number(projection.total_projection_tokens);
-  const modelMaxTok = Number(projection.model_max_input_tokens);
   const hardTok = Number(projection.verbatim_hard_max_tokens);
   const softTok = Number(projection.verbatim_max_tokens);
-  const hasWindow = Number.isFinite(modelMaxTok) && modelMaxTok > 0;
-  const capTok = hasWindow
-    ? modelMaxTok
-    : Number.isFinite(hardTok) && hardTok > 0
+  const capTok =
+    Number.isFinite(hardTok) && hardTok > 0
       ? hardTok
       : Number.isFinite(softTok) && softTok > 0
         ? softTok
         : NaN;
   if (Number.isFinite(totalTok) && totalTok >= 0 && Number.isFinite(capTok) && capTok > 0) {
     const pct = Math.min(100, Math.max(0, Math.round((totalTok / capTok) * 100)));
-    return { total: totalTok, denom: capTok, pct, unit: 'tok', denomSource: hasWindow ? 'window' : 'budget' };
+    return { total: totalTok, denom: capTok, pct, unit: 'tok' };
   }
 
   // —— 回退：字符口径（旧服务端）——
@@ -203,33 +199,33 @@ function contextProjectionCombinedTotals(projection) {
   if (!Number.isFinite(cap) || cap <= 0) return null;
   const total = prim + sumN + tailN + toolsN;
   const pct = Math.min(100, Math.max(0, Math.round((total / cap) * 100)));
-  return { total, denom: cap, pct, unit: 'char', denomSource: 'budget' };
+  return { total, denom: cap, pct, unit: 'char' };
 }
 
 /**
- * 已用总量拆解：系统部分（主 system + 工具定义）vs 对话部分（摘要注入 + 逐字尾）。
- * 与 contextProjectionCombinedTotals 同口径：**优先 token**，老服务端无 token 字段回退字符。
- * 任一口径四字段不齐则返回 null（老服务端 → 只显示总计，不崩）。
+ * 上下文构成拆解：「系统部分」（系统 prompt + 工具定义 schema）与「对话部分」
+ * （压缩摘要注入 + verbatim 逐字尾）。与 contextProjectionCombinedTotals 同口径：
+ * 优先 token，老服务端回退字符。返回 { system, conversation, unit } 或 null。
  */
-function contextProjectionPartTotals(projection) {
+function contextProjectionBreakdown(projection) {
   if (!projection || typeof projection !== 'object') return null;
+  const nz = (v) => {
+    const x = Number(v);
+    return Number.isFinite(x) && x > 0 ? x : 0;
+  };
 
-  // —— token 口径（判定真正依据）——
-  const psT = Number(projection.primary_system_tokens);
-  const tsT = Number(projection.tools_schema_tokens);
-  const siT = Number(projection.summary_injection_tokens);
-  const vtT = Number(projection.verbatim_tail_tokens);
-  if ([psT, tsT, siT, vtT].every((n) => Number.isFinite(n) && n >= 0)) {
-    return { system: psT + tsT, conversation: siT + vtT, unit: 'tok' };
+  // —— 优先 token 口径 ——
+  const sysTok = nz(projection.primary_system_tokens) + nz(projection.tools_schema_tokens);
+  const convTok = nz(projection.summary_injection_tok) + nz(projection.verbatim_tail_tokens);
+  if (sysTok > 0 || convTok > 0) {
+    return { system: sysTok, conversation: convTok, unit: 'tok' };
   }
 
   // —— 回退：字符口径（旧服务端）——
-  const psC = Number(projection.primary_system_l1_chars);
-  const tsC = Number(projection.tools_schema_l1_chars);
-  const siC = Number(projection.summary_injection_l1_chars);
-  const vtC = Number(projection.verbatim_tail_l1_chars);
-  if ([psC, tsC, siC, vtC].every((n) => Number.isFinite(n) && n >= 0)) {
-    return { system: psC + tsC, conversation: siC + vtC, unit: 'char' };
+  const sysChar = nz(projection.primary_system_l1_chars) + nz(projection.tools_schema_l1_chars);
+  const convChar = nz(projection.summary_injection_l1_chars) + nz(projection.verbatim_tail_l1_chars);
+  if (sysChar > 0 || convChar > 0) {
+    return { system: sysChar, conversation: convChar, unit: 'char' };
   }
   return null;
 }
@@ -239,18 +235,13 @@ function _projUnitSuffix(c) {
   return c && c.unit === 'tok' ? ' tok' : '字';
 }
 
-/** 分母名词：对齐模型窗口时说「上下文窗口」，否则说「压缩预算」。 */
-function _denomNoun(c) {
-  return c && c.denomSource === 'window' ? '上下文窗口' : '压缩预算';
-}
-
 /**
  * GET /api/conversations/:id 的 context_projection_l1 紧凑展示。
  */
 export function formatContextProjectionL1Compact(projection) {
   const c = contextProjectionCombinedTotals(projection);
   if (!c) return '';
-  return `${_denomNoun(c)} ${c.pct}%·${approxChineseChars(c.total)}/${approxChineseChars(c.denom)}${_projUnitSuffix(c)}`;
+  return `压缩预算 ${c.pct}%·${approxChineseChars(c.total)}/${approxChineseChars(c.denom)}${_projUnitSuffix(c)}`;
 }
 
 /**
@@ -272,7 +263,7 @@ export function getComposerContextRingPercent(conversation) {
 export function formatContextProjectionL1Aria(projection) {
   const c = contextProjectionCombinedTotals(projection);
   if (!c) return '';
-  return `${_denomNoun(c)}约 ${approxChineseChars(c.total)}/${approxChineseChars(c.denom)}${_projUnitSuffix(c)}，${c.pct}%`;
+  return `压缩预算约 ${approxChineseChars(c.total)}/${approxChineseChars(c.denom)}${_projUnitSuffix(c)}，${c.pct}%`;
 }
 
 /**
@@ -285,14 +276,14 @@ export function formatContextComposerHoverDetail(conversation, options = {}) {
   if (p && typeof p === 'object') {
     const c = contextProjectionCombinedTotals(p);
     if (c && c.denom > 0) {
-      lines.push(`${_denomNoun(c)}约 ${approxChineseChars(c.total)}/${approxChineseChars(c.denom)}${_projUnitSuffix(c)} · ${c.pct}%`);
-      lines.push(c.denomSource === 'window' ? '（占模型上下文窗口）' : '（压缩预算，非模型上下文窗口）');
-      const parts = contextProjectionPartTotals(p);
-      if (parts) {
-        const suf = _projUnitSuffix({ unit: parts.unit });
-        lines.push(`系统 ${approxChineseChars(parts.system)}${suf}`);
-        lines.push(`对话 ${approxChineseChars(parts.conversation)}${suf}`);
+      lines.push(`压缩预算约 ${approxChineseChars(c.total)}/${approxChineseChars(c.denom)}${_projUnitSuffix(c)} · ${c.pct}%`);
+      const b = contextProjectionBreakdown(p);
+      if (b) {
+        const suffix = _projUnitSuffix(b);
+        lines.push(`系统 ${approxChineseChars(b.system)}${suffix}（含工具定义）`);
+        lines.push(`对话 ${approxChineseChars(b.conversation)}${suffix}（摘要+逐字尾）`);
       }
+      lines.push('（压缩预算，非模型上下文窗口）');
     }
   }
   const msgPct = getConversationContextCompressMessagePercent(conversation);
