@@ -165,6 +165,10 @@ from tools.flowtask.tools import (
     get_tasks_handler,
     list_flowtask_projects_handler,
     show_task_tree_in_project_handler,
+    create_task_handler,
+    update_task_handler,
+    move_task_to_project_handler,
+    delete_task_handler,
 )
 from tools.search_engine import (
     read_page_raw_handler,
@@ -853,7 +857,7 @@ def init_tool_registry():
             "type": "function",
             "function": {
                 "name": "get_tasks",
-                "description": "获取当前用户的任务列表。默认返回当前用户的所有任务（包括所有项目中的任务）。支持按日期和完成状态过滤。返回的每条任务中 id 为完整 UUID；若在 show_task_tree_in_project 树文本中只看到 8 位十六进制，那是同一 id 的缩写（无连字符十六进制前 8 位），FlowTask 服务端对多数「指向已有任务」的接口也接受这种前缀形式（全库唯一时）。",
+                "description": "拉取当前用户的任务平铺列表（跨所有项目，每条含完整 UUID）。可按日期和完成状态过滤。",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -875,7 +879,7 @@ def init_tool_registry():
                         },
                         "date_field": {
                             "type": "string",
-                            "description": "用于过滤的日期字段（可选，默认 'createddatetime'）。FlowTask 中 startdatetime=时段开始，enddatetime=截止/DDL（二者不可混用；查 DDL 必须用 enddatetime，勿用 startdatetime 代替）。创建时间用 createddatetime；最后编辑用 lastediteddatetime。可选值：createddatetime、startdatetime、enddatetime、lastediteddatetime。",
+                            "description": "按哪个日期字段过滤（可选，默认 createddatetime）。查 DDL 用 enddatetime。",
                             "enum": ["createddatetime", "startdatetime", "enddatetime", "lastediteddatetime"]
                         }
                     },
@@ -893,7 +897,7 @@ def init_tool_registry():
             "type": "function",
             "function": {
                 "name": "list_flowtask_projects",
-                "description": "列出当前用户在 FlowTask 中的全部项目（id、名称、是否已归档）。列表中始终含默认个人项目：project_id 为「登录用户 id + _personal」（例 steven → steven_personal）；无需创建、不可删除，适合个人规划与杂务。查看任务树时先取 project_id 再调用 show_task_tree_in_project。",
+                "description": "列出当前用户的全部项目（id、名称、是否归档）。",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -916,7 +920,7 @@ def init_tool_registry():
             "type": "function",
             "function": {
                 "name": "show_task_tree_in_project",
-                "description": "展示指定 FlowTask 项目内的任务层次结构，文本格式类似 Linux tree（├── / └── / │）。层级与画布主父（primaryParentId / childrenId）一致。FlowTask 中子相对父的语义是「前置」：子任务应先推进，再收束到父所代表的阶段/目标；读树时可理解为从具体事项逐步走向最终要达成的结果（详见 Planning 包系统说明）。可折叠且已折叠的里程碑类节点（milestone、chore_area、periodic 等）不展开子树，仅一行提示「共 N 条子内容已折叠」；其 childrenId 子图内的节点也不会在树中其它位置重复列出。默认括号里的任务 id **不是完整 id**：仅为完整 UUID 去掉连字符后的**前 8 位十六进制**（省上下文）；完整 id 为 36 字符 UUID。多数 FlowTask「指向已有任务」的接口支持用**任意长度的十六进制前缀**代替完整 id（全库唯一即可）；若前缀冲突服务端会报歧义，此时设 full_task_ids=true 查看完整 UUID 或加长前缀。详见已打开的 Planning 工具包系统说明。",
+                "description": "输出某项目的任务层级树（Linux tree 风格文本）；已折叠的里程碑类节点不展开、仅提示子项数。",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -926,7 +930,7 @@ def init_tool_registry():
                         },
                         "full_task_ids": {
                             "type": "boolean",
-                            "description": "为 true 时在树中显示完整任务 UUID（前缀冲突或必须复制整 id 时用）；默认 false 为 8 位缩写（非完整 id，含义见工具说明与 Planning 包系统提示）。",
+                            "description": "为 true 显示完整任务 UUID（前缀冲突或要复制整 id 时用）；默认 false 为 8 位缩写。",
                         },
                         "include_task_fields": {
                             "type": "array",
@@ -934,7 +938,7 @@ def init_tool_registry():
                                 "type": "string",
                                 "enum": sorted(TASK_TREE_EXTRA_FIELD_KEYS),
                             },
-                            "description": "可选。每项任务行末尾追加展示的字段（多选，顺序即输出顺序）。startdatetime 仅=时段/区间开始（非 DDL）；enddatetime=截止/DDL（与 start 不可混用，见 Planning 包系统说明）。还可选：lastediteddatetime、createddatetime、completed_time、priority、note、type、doing（仅进行中显示）、acceptance_status、creator、users。done_quality 已弃用，映射为 acceptance_status。",
+                            "description": "可选。每行任务末尾追加展示的字段（多选，顺序即输出顺序）。doing 仅进行中显示；done_quality 已弃用，映射为 acceptance_status。",
                         },
                     },
                     "required": ["project_id"],
@@ -942,6 +946,182 @@ def init_tool_registry():
             },
         },
         show_task_tree_in_project_handler,
+    )
+
+    register_tool(
+        "/tools/planning",
+        "create_task",
+        {
+            "type": "function",
+            "function": {
+                "name": "create_task",
+                "description": "在指定项目内新建一条任务，自动分配 ID；可挂到父任务下，或在父子之间中插。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "project_id": {
+                            "type": "string",
+                            "description": "目标项目 ID。先调用 list_flowtask_projects 获取。",
+                        },
+                        "title": {
+                            "type": "string",
+                            "description": "任务标题（必填，不能为空）。",
+                        },
+                        "note": {
+                            "type": "string",
+                            "description": "任务备注/描述（可选）。",
+                        },
+                        "parent_task_id": {
+                            "type": "string",
+                            "description": "父任务 ID（可选）。新任务作为它的子挂其下；须同项目。不传则为根任务。",
+                        },
+                        "existing_child_id": {
+                            "type": "string",
+                            "description": "已有任务 ID（可选，中插用）。与 parent_task_id 同给时插在二者之间（父→新→原子）；须是 parent 的直接子、且同项目。",
+                        },
+                        "relPos_x": {
+                            "type": "number",
+                            "description": "画布相对父节点的横向偏移（可选）。不传用合理默认（单子直下、多子递增）。",
+                        },
+                        "relPos_y": {
+                            "type": "number",
+                            "description": "画布相对父节点的纵向偏移（可选，默认 70）。",
+                        },
+                        "unorganized": {
+                            "type": "boolean",
+                            "description": "可选。true 且无父无中插时，新任务落进「未整理区」（适合暂未归位的杂务）。",
+                        },
+                        "start_datetime": {
+                            "type": "string",
+                            "description": "时段开始时间（可选，ISO 8601）。非截止时间。",
+                        },
+                        "end_datetime": {
+                            "type": "string",
+                            "description": "截止/DDL 时间（可选，ISO 8601）。",
+                        },
+                        "priority": {
+                            "type": "string",
+                            "description": "优先级标记（可选）。",
+                        },
+                        "type": {
+                            "type": "string",
+                            "description": "任务类型（可选，默认 task）。",
+                            "enum": ["task", "milestone"],
+                        },
+                    },
+                    "required": ["project_id", "title"],
+                },
+            },
+        },
+        create_task_handler,
+    )
+
+    register_tool(
+        "/tools/planning",
+        "update_task",
+        {
+            "type": "function",
+            "function": {
+                "name": "update_task",
+                "description": "修改一条任务的标题/备注/状态/时间/优先级/画布位置等，可一次改多个字段（只改传入的）。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "task_id": {
+                            "type": "string",
+                            "description": "要修改的任务 ID。",
+                        },
+                        "title": {"type": "string", "description": "新标题（可选）。"},
+                        "note": {"type": "string", "description": "新备注（可选）。"},
+                        "done": {
+                            "type": "boolean",
+                            "description": "完成状态（可选）。true=已完成（自动记完成时间），false=未完成（清空完成时间）。",
+                        },
+                        "doing": {
+                            "type": "boolean",
+                            "description": "是否进行中（可选）。",
+                        },
+                        "acceptance_status": {
+                            "type": "string",
+                            "description": "验收状态（可选，仅在 done=true 时有意义）。reviewing=待验收、done=完全完成、wasted=浪费。",
+                            "enum": ["reviewing", "done", "wasted"],
+                        },
+                        "priority": {
+                            "type": "string",
+                            "description": "优先级（可选，传 null 清空）。",
+                        },
+                        "start_datetime": {
+                            "type": "string",
+                            "description": "时段开始时间（可选，ISO 8601，传 null 清空）。非截止时间。",
+                        },
+                        "end_datetime": {
+                            "type": "string",
+                            "description": "截止/DDL 时间（可选，ISO 8601，传 null 清空）。",
+                        },
+                        "relPos_x": {
+                            "type": "number",
+                            "description": "画布相对父节点的横向偏移（可选，调整画布位置）。",
+                        },
+                        "relPos_y": {
+                            "type": "number",
+                            "description": "画布相对父节点的纵向偏移（可选，调整画布位置）。",
+                        },
+                    },
+                    "required": ["task_id"],
+                },
+            },
+        },
+        update_task_handler,
+    )
+
+    register_tool(
+        "/tools/planning",
+        "move_task_to_project",
+        {
+            "type": "function",
+            "function": {
+                "name": "move_task_to_project",
+                "description": "把一条任务连同其整棵子树移动到另一个项目。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "task_id": {
+                            "type": "string",
+                            "description": "要移动的任务 ID（含其子树）。",
+                        },
+                        "target_project_id": {
+                            "type": "string",
+                            "description": "目标项目 ID。先用 list_flowtask_projects 获取。",
+                        },
+                    },
+                    "required": ["task_id", "target_project_id"],
+                },
+            },
+        },
+        move_task_to_project_handler,
+    )
+
+    register_tool(
+        "/tools/planning",
+        "delete_task",
+        {
+            "type": "function",
+            "function": {
+                "name": "delete_task",
+                "description": "删除一条任务，会一并删除其整棵子树（破坏性、不可轻易撤销）。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "task_id": {
+                            "type": "string",
+                            "description": "要删除的任务 ID（及其子树）。",
+                        },
+                    },
+                    "required": ["task_id"],
+                },
+            },
+        },
+        delete_task_handler,
     )
 
     # 天气查询：覆盖 Open-Meteo 能力（当前、历史、预报；按日/按小时；可指定变量）
@@ -3125,6 +3305,98 @@ async def execute_tool(
                     project_id=project_id or "",
                     full_task_ids=full_task_ids,
                     include_task_fields=include_task_fields,
+                )
+            elif function_name == "create_task":
+                access_token = get_user_access_token(user_id)
+                if not access_token:
+                    return {
+                        "success": False,
+                        "error": "无法获取用户的访问令牌，请确保用户已登录 FlowTask",
+                    }
+                args = arguments if isinstance(arguments, dict) else {}
+                kwargs = {
+                    "project_id": str(args.get("project_id") or "").strip(),
+                    "title": args.get("title") or "",
+                }
+                if args.get("note") is not None:
+                    kwargs["note"] = str(args.get("note"))
+                if args.get("parent_task_id") is not None:
+                    kwargs["parent_task_id"] = str(args.get("parent_task_id")).strip()
+                if args.get("existing_child_id") is not None:
+                    kwargs["existing_child_id"] = str(args.get("existing_child_id")).strip()
+                if args.get("start_datetime") is not None:
+                    kwargs["start_datetime"] = args.get("start_datetime")
+                if args.get("end_datetime") is not None:
+                    kwargs["end_datetime"] = args.get("end_datetime")
+                if args.get("priority") is not None:
+                    kwargs["priority"] = args.get("priority")
+                if args.get("type") is not None:
+                    kwargs["task_type"] = str(args.get("type"))
+                if args.get("relPos_x") is not None:
+                    kwargs["relpos_x"] = args.get("relPos_x")
+                if args.get("relPos_y") is not None:
+                    kwargs["relpos_y"] = args.get("relPos_y")
+                if args.get("unorganized") is not None:
+                    kwargs["unorganized"] = bool(args.get("unorganized"))
+                result = await handler(
+                    user_id=user_id, access_token=access_token, **kwargs
+                )
+            elif function_name == "update_task":
+                access_token = get_user_access_token(user_id)
+                if not access_token:
+                    return {
+                        "success": False,
+                        "error": "无法获取用户的访问令牌，请确保用户已登录 FlowTask",
+                    }
+                args = arguments if isinstance(arguments, dict) else {}
+                kwargs = {"task_id": str(args.get("task_id") or "").strip()}
+                # 只转发显式提供的字段（未传 → 不改；传 null → 清空）
+                for k in (
+                    "title",
+                    "note",
+                    "done",
+                    "doing",
+                    "acceptance_status",
+                    "priority",
+                    "start_datetime",
+                    "end_datetime",
+                ):
+                    if k in args:
+                        kwargs[k] = args.get(k)
+                # 画布位置：schema 用 relPos_x/y，handler 参数为 relpos_x/y
+                if "relPos_x" in args:
+                    kwargs["relpos_x"] = args.get("relPos_x")
+                if "relPos_y" in args:
+                    kwargs["relpos_y"] = args.get("relPos_y")
+                result = await handler(
+                    user_id=user_id, access_token=access_token, **kwargs
+                )
+            elif function_name == "move_task_to_project":
+                access_token = get_user_access_token(user_id)
+                if not access_token:
+                    return {
+                        "success": False,
+                        "error": "无法获取用户的访问令牌，请确保用户已登录 FlowTask",
+                    }
+                args = arguments if isinstance(arguments, dict) else {}
+                result = await handler(
+                    user_id=user_id,
+                    access_token=access_token,
+                    task_id=str(args.get("task_id") or "").strip(),
+                    target_project_id=str(args.get("target_project_id") or "").strip(),
+                )
+            elif function_name == "delete_task":
+                access_token = get_user_access_token(user_id)
+                if not access_token:
+                    return {
+                        "success": False,
+                        "error": "无法获取用户的访问令牌，请确保用户已登录 FlowTask",
+                    }
+                args = arguments if isinstance(arguments, dict) else {}
+                result = await handler(
+                    user_id=user_id,
+                    access_token=access_token,
+                    task_id=str(args.get("task_id") or "").strip(),
                 )
             elif function_name in ("search_engine", "read_page_subagent"):
                 # 读页/搜索筛选用「与主模型同供应商」的小快模型 + 对应 Key（勿用主模型 ID + OpenRouter Key）
@@ -11555,7 +11827,9 @@ def _pending_tool_calls_record_dispatch(
     try:
         if not redis_client_user.exists(rkey):
             return
-        conv = hybrid_store.load_merged_conversation(redis_client_user, user_id, conversation_id)
+        # 只读 active_chat_v2_run_id 这一个 meta 字段——用 load_conversation_meta 跳过全量
+        # messages 扫描 + 逐条解密（加密对话热路径上这步原本要拉 100+ 条只为读一个 run id）。
+        conv = hybrid_store.load_conversation_meta(redis_client_user, user_id, conversation_id)
         if not conv:
             return
         chat_run_id = str(conv.get("active_chat_v2_run_id") or "").strip()
@@ -11598,7 +11872,8 @@ def _pending_tool_calls_lookup_for_resume(
     try:
         if not redis_client_user.exists(rkey):
             return None
-        conv = hybrid_store.load_merged_conversation(redis_client_user, user_id, conversation_id)
+        # 同 _record_pending_tool_call：只取 active_chat_v2_run_id，走 meta-only 读。
+        conv = hybrid_store.load_conversation_meta(redis_client_user, user_id, conversation_id)
         if not conv:
             return None
         chat_run_id = str(conv.get("active_chat_v2_run_id") or "").strip()
@@ -11992,7 +12267,8 @@ async def _chat_v2_abort_active_run(
         try:
             rkey = f"conversation:{user_id}:{conversation_id}"
             if redis_client_user and redis_client_user.exists(rkey):
-                conv = hybrid_store.load_merged_conversation(redis_client_user, user_id, conversation_id)
+                # 只需 active_chat_v2_run_id：meta-only 读，避免为清一个 stale run id 拉全量消息。
+                conv = hybrid_store.load_conversation_meta(redis_client_user, user_id, conversation_id)
                 rid = str(conv.get("active_chat_v2_run_id") or "").strip() if conv else ""
                 if rid:
                     await _chat_v2_clear_redis_active_run(user_id, conversation_id, rid)
@@ -14937,6 +15213,26 @@ async def get_conversations(
         # HybridStore: SQLite-indexed via user_id；内部分页累积。845/18 个用户的 conv 数
         # 远低于单页上限，但为防御写一个 loop。
         conversations: List[Dict[str, Any]] = []
+        # 按 bound_agent_id 去重的 agent_profile 缓存：agent 记录在 Redis(agent:{uid}:{aid})、
+        # 与 conv 列表的 SQLite 源跨存储，无法 JOIN，只能逐 agent GET。一个用户 agent 数极少、
+        # conv 多共享同一 agent，故 dedup 后 Redis 往返 = O(distinct agents) 而非 O(conv)。
+        # 目的：让 Desktop Core boot 拉列表即可预热 K_agent 缓存（encrypted agent 的 k_agent_blob
+        # 随 agent_profile 下发），之后 resume 零额外 GET。
+        agent_profile_cache: Dict[str, Optional[Dict[str, Any]]] = {}
+
+        def _agent_profile_for(raw_aid: Any) -> Optional[Dict[str, Any]]:
+            aid = str(raw_aid or "").strip()
+            if not aid or not is_valid_bound_agent_id(aid):
+                return None
+            if aid not in agent_profile_cache:
+                try:
+                    agent_profile_cache[aid] = get_agent_profile(
+                        redis_client_user, user_id, aid
+                    )
+                except Exception:
+                    agent_profile_cache[aid] = None
+            return agent_profile_cache[aid]
+
         page_cursor = 1
         while True:
             batch = hybrid_store.list_user_conversations(
@@ -14981,6 +15277,10 @@ async def get_conversations(
                     # 避免每条 conv 多一次 Redis LLEN 往返
                     "message_count": int(conv_data.get("message_count") or 0),
                     "bound_agent_id": conv_data.get("bound_agent_id"),
+                    # 绑定 agent 的 profile（含 encrypted agent 的 k_agent_blob + encrypted 标记）。
+                    # 与单条 GET /api/conversations/{id} 的 agent_profile 同形态，Desktop Core 可直接
+                    # 复用既有解析在 list 阶段预热 K_agent；未绑定/无效 id → None（客户端忽略）。
+                    "agent_profile": _agent_profile_for(conv_data.get("bound_agent_id")),
                     "bound_device_id": conv_data.get("bound_device_id"),
                     "active_device_id": conv_data.get("active_device_id"),
                     "memory_impressions": _mi if isinstance(_mi, list) else conv_data.get("memory_impressions"),
@@ -15376,6 +15676,91 @@ async def get_conversation(
                 # 与 pending_safety_review 对称：从 ask_user_question:{uid}:{cid} 键取仍 pending 的题目，
                 # 连同挂起 marker 的 tool_call_id / tool_name 一并下发，前端据 tool_call_id 定位那条 tool_call
                 # 并重建可点选的 AskUserQuestionCard，无需依赖持久 messages 里的 tool_call arguments。
+                _araw = redis_client_user.get(_get_ask_user_question_key(user_id, conversation_id))
+                _av = json.loads(_araw) if _araw else None
+                if isinstance(_av, dict) and _av.get("status") == "pending":
+                    _aq = _av.get("questions")
+                    if not (isinstance(_aq, list) and _aq):
+                        _aq = _mk.get("questions")
+                    out["pending_ask_user_question"] = {
+                        "tool_call_id": str(_mk.get("tool_call_id") or ""),
+                        "tool_name": str(_mk.get("tool_name") or "ask_user_question"),
+                        "questions": _aq,
+                    }
+    except Exception:
+        pass
+    return out
+
+
+@app.get("/api/conversations/{conversation_id}/meta")
+async def get_conversation_meta(
+    conversation_id: str,
+    user_id: str = Depends(get_current_user_id),
+):
+    """轻量获取单条对话的**会话级 meta**（不含 messages）。
+
+    与 ``GET /api/conversations/{id}`` 的返回结构对齐——同样的顶层字段
+    （``encrypted`` / ``k_conv_blob`` / ``bound_agent_id`` / ``agent_profile`` /
+    ``cowriter_layout`` / ``title`` / ``context_summaries`` 等 + 挂起态字段），
+    **唯独不带 messages 与 messages_window**。
+
+    存在意义：Desktop Core resume / subscribe 加密路径只要 meta（拿
+    ``k_conv_blob`` 解 K_conv、拿 ``agent_profile`` 预热 K_agent），却被迫走
+    全量 GET——加载 100+ 条 messages 再逐条解密只为读几个 meta 字段，是那
+    ~3s 延迟的来源。本端点走 ``hybrid_store.load_conversation_meta``，跳过
+    ``get_conv_messages`` 的 SQLite 全表扫描与逐条解密。
+
+    纯读：与全量 GET 不同，**不清 chat_v2_unread、不回写**（meta 探查不等于
+    "打开会话"）。仅对返回 payload 内的 ``active_chat_v2_run_id`` 做一次内存态
+    sanitize（不落库），让客户端看到准确的进行中状态——避免用 stale messages
+    snapshot 回写覆盖 message_order（见 _chat_v2_clear_redis_active_run 注释）。
+    鉴权与全量 GET 一致（同 user_id 归属校验，越权 → 404）。
+    """
+    conversation = await asyncio.to_thread(
+        hybrid_store.load_conversation_meta,
+        redis_client_user,
+        user_id,
+        conversation_id,
+    )
+    if conversation is None:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+
+    # 仅修正返回 payload 的进行中状态，**不回写**（payload 无 messages，save 会
+    # 用空 snapshot 覆盖 message_order）。
+    await _chat_v2_sanitize_conversation_payload(conversation, user_id, conversation_id)
+
+    ba = str(conversation.get("bound_agent_id") or "").strip()
+    if ba and is_valid_bound_agent_id(ba):
+        conversation["agent_profile"] = get_agent_profile(redis_client_user, user_id, ba)
+    else:
+        conversation["agent_profile"] = {"agent_id": "", "display_name": "", "call_name": ""}
+
+    out = dict(conversation)
+    # 挂起/恢复：与全量 GET 对称，附带"待确认"交互态供 resume 重建可点卡片。
+    # 这些是 Redis 轻量读，不依赖 messages。
+    try:
+        if SUSPEND_RESUME_USER_INPUT:
+            _mk = _get_pending_user_interaction(user_id, conversation_id)
+            _mk_kind = str((_mk or {}).get("kind") or "") if _mk else ""
+            if _mk_kind == "sensitive_review":
+                _rid = str(_mk.get("review_id") or "").strip()
+                _rraw = redis_client_user.get(_get_sensitive_review_key(user_id, conversation_id, _rid))
+                _rv = json.loads(_rraw) if _rraw else None
+                if isinstance(_rv, dict) and _rv.get("status") == "pending":
+                    out["pending_safety_review"] = {
+                        "review_id": _rid,
+                        "tool_call_id": str(_mk.get("tool_call_id") or ""),
+                        "tool_name": str(_mk.get("tool_name") or ""),
+                        "command": _rv.get("command"),
+                        "cwd": _rv.get("cwd"),
+                        "review": {
+                            "decision": _rv.get("decision"),
+                            "reason": _rv.get("reason"),
+                            "advice": _rv.get("advice"),
+                            "matched_rules": _rv.get("matched_rules"),
+                        },
+                    }
+            elif _mk_kind == "ask_user_question":
                 _araw = redis_client_user.get(_get_ask_user_question_key(user_id, conversation_id))
                 _av = json.loads(_araw) if _araw else None
                 if isinstance(_av, dict) and _av.get("status") == "pending":

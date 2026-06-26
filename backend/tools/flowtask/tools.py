@@ -5,11 +5,21 @@ import json
 import unicodedata
 import uuid
 from collections import defaultdict
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Optional, List, Dict, Set, Tuple
 import logging
 
-from tools.flowtask.client import get_tasks_from_flowtask, get_projects_from_flowtask
+from tools.flowtask.client import (
+    get_tasks_from_flowtask,
+    get_projects_from_flowtask,
+    get_task_by_id_from_flowtask,
+    add_task_in_flowtask,
+    update_task_in_flowtask,
+    delete_task_in_flowtask,
+    move_task_to_project_in_flowtask,
+    allocate_task_ids_from_flowtask,
+)
+from helpers.flowtask_helpers import _fetch_user_flowtask_project_id_set
 from common.output_truncate import truncate_tool_output
 
 logger = logging.getLogger(__name__)
@@ -536,6 +546,484 @@ async def show_task_tree_in_project_handler(
     except Exception as e:
         logger.error(f"生成任务树失败: {e}")
         return {"success": False, "error": f"生成任务树失败: {str(e)}"}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# FlowTask 写工具（create / update / move / delete）
+#
+# 上游 FlowTaskServer 写接口零鉴权；这些 handler 直接调 client.py（不经 HTTP 路由），
+# 所以路由层的安全闸门必须在此原样重做：
+#   - owner 校验（_assert_user_owns_project，复用 _fetch_user_flowtask_project_id_set）
+#   - add 强制 users=[user_id]、creator=user_id
+#   - update 不带 project_id、不开放 users、creator 锁回原值
+#   - delete / move 先反查 task 归属再放行
+# ─────────────────────────────────────────────────────────────────────────────
+
+# 区分「未传 → 不改」与「传 null → 清空」用的哨兵；update 工具的可空字段靠它判定。
+_UNSET = object()
+
+# create_task 仅向 AI 开放这两种 type，屏蔽 chore_area / periodic_group / delegation 等带特殊
+# zone 配置的高级类型（AI 误建成本高）。
+_CREATE_ALLOWED_TYPES = ("task", "milestone")
+
+# 画布 relPos 默认值：子相对父的纵向偏移 + 多兄弟的横向步进。
+# 缺了它们新任务会堆在原点 / 盖在父头上（子位置 = 父位置 + relPos）。
+_CHILD_Y_OFFSET = 70
+_SIBLING_X_STEP = 240
+
+
+def _coerce_xy(rx, ry, default_x=0.0, default_y=0.0) -> dict:
+    try:
+        x = float(rx) if rx is not None else float(default_x)
+    except (TypeError, ValueError):
+        x = float(default_x)
+    try:
+        y = float(ry) if ry is not None else float(default_y)
+    except (TypeError, ValueError):
+        y = float(default_y)
+    return {"x": x, "y": y}
+
+
+def _default_new_task_relpos(parent, insert_child, relpos_x, relpos_y) -> dict:
+    """决定新任务的画布相对位置（relPos = 相对主父的偏移）。
+    显式 relpos_* 优先；中插取被插子的旧 relPos（占住它的槽）；末尾加子单子直下、多子递增 x；无父则原点。"""
+    if relpos_x is not None or relpos_y is not None:
+        return _coerce_xy(relpos_x, relpos_y)
+    if isinstance(insert_child, dict):
+        cr = insert_child.get("relPos") or {}
+        return _coerce_xy(cr.get("x"), cr.get("y"), 0.0, _CHILD_Y_OFFSET)
+    if isinstance(parent, dict):
+        n = len([c for c in (parent.get("childrenId") or []) if c is not None])
+        return {"x": float(n * _SIBLING_X_STEP), "y": float(_CHILD_Y_OFFSET)}
+    return {"x": 0.0, "y": 0.0}
+
+
+class _FlowTaskWriteError(Exception):
+    """工具层可直接回显给 AI 的业务错误（owner 校验失败、任务不存在、参数非法等）。"""
+
+
+def _now_iso_z() -> str:
+    """UTC ISO 8601（毫秒 + Z），与前端 new Date().toISOString() 一致。"""
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+async def _assert_user_owns_project(user_id: str, project_id: str) -> str:
+    """校验当前用户拥有该项目；通过则返回规整后的 project_id，否则抛 _FlowTaskWriteError。
+    与 routers.flowtask._assert_user_owns_flowtask_project_async 同口径（含归档项目）。"""
+    pid = str(project_id or "").strip()
+    if not pid:
+        raise _FlowTaskWriteError("project_id 不能为空")
+    owned = await _fetch_user_flowtask_project_id_set(user_id)
+    if owned is None:
+        raise _FlowTaskWriteError("FlowTask 服务暂不可用，无法校验项目归属")
+    if pid not in owned:
+        raise _FlowTaskWriteError("项目不存在或无权访问")
+    return pid
+
+
+async def _safe_get_task_by_id(task_id: str) -> Optional[dict]:
+    """按 id（或十六进制前缀）反查任务；任务不存在（含上游 404）时返回 None，
+    其余（连接失败等）照常抛出，避免把真正的故障误报成「任务不存在」。"""
+    try:
+        return await get_task_by_id_from_flowtask(task_id)
+    except Exception as e:
+        msg = str(e)
+        if "404" in msg or "Not Found" in msg:
+            return None
+        raise
+
+
+def _norm_task_id(s: object) -> str:
+    """规整任务 id 用于比对：小写 + 去连字符。"""
+    return str(s or "").strip().lower().replace("-", "")
+
+
+async def _resolve_task(user_id: str, access_token: str, task_id: str) -> Optional[dict]:
+    """解析任务：先走便宜的 `task_id` 直查；查不到再退回用户全量任务列表做**大小写不敏感**本地匹配。
+    上游 `/api/tasks?task_id=` 对某些任务（如 **大写 UUID**）会 404/返空——其 id 索引按小写键，
+    大写存储的任务在该端点不可达，但项目/用户列表里有它。故失败时拉全量，按规整 id（小写、去连字符）
+    精确匹配；无精确命中再按**唯一**十六进制前缀匹配（与树里 8 位缩写一致，多个命中视为歧义不返回）。"""
+    norm = _norm_task_id(task_id)
+    if not norm:
+        return None
+    direct = await _safe_get_task_by_id(str(task_id).strip())
+    if isinstance(direct, dict):
+        return direct
+    try:
+        tasks = await get_tasks_from_flowtask(user_id, access_token)
+    except Exception:
+        return None
+    if not isinstance(tasks, list):
+        return None
+    exact = [t for t in tasks if isinstance(t, dict) and _norm_task_id(t.get("id")) == norm]
+    if exact:
+        return exact[0]
+    pref = [t for t in tasks if isinstance(t, dict) and _norm_task_id(t.get("id")).startswith(norm)]
+    if len(pref) == 1:
+        return pref[0]
+    return None
+
+
+def _user_owns_task(user_id: str, task: dict) -> bool:
+    """任务级归属：当前用户是该任务的负责人之一或创建者。
+    这是 FlowTask 里「能否操作此任务」的真实信号；项目归属只是它的代理，对 'default'
+    等不在 /api/projects 列表中的桶会漏判（创建路由强制 users=[uid]/creator=uid，
+    update 也禁止自我除名，故 users/creator 可作为可信授权依据）。"""
+    uid = str(user_id or "").strip()
+    if not uid:
+        return False
+    users = task.get("users")
+    if isinstance(users, list) and uid in [str(u).strip() for u in users if u is not None]:
+        return True
+    return str(task.get("creator") or "").strip() == uid
+
+
+async def _load_owned_task(user_id: str, access_token: str, task_id: str) -> dict:
+    """按 id（或十六进制前缀）反查任务并校验归属，返回上游原始 task dict。
+    授权优先用任务级归属（users/creator），否则回退项目归属——覆盖「用户拥有项目但本人
+    不在 users 里」的少见协作情形，同时不再因 task 落在 'default' 等非常规项目而误拒。"""
+    tid = str(task_id or "").strip()
+    if not tid:
+        raise _FlowTaskWriteError("task_id 不能为空")
+    original = await _resolve_task(user_id, access_token, tid)
+    if not isinstance(original, dict):
+        raise _FlowTaskWriteError("任务不存在（请检查 task_id 是否正确）")
+    if _user_owns_task(user_id, original):
+        return original
+    # 回退：项目归属
+    src_pid = str(original.get("project_id") or "").strip()
+    owned = await _fetch_user_flowtask_project_id_set(user_id)
+    if owned is None:
+        raise _FlowTaskWriteError("FlowTask 服务暂不可用，无法校验任务归属")
+    if not src_pid or src_pid not in owned:
+        raise _FlowTaskWriteError("无权操作该任务（你既不是其负责人/创建者，也不拥有它所在的项目）")
+    return original
+
+
+async def create_task_handler(
+    user_id: str,
+    access_token: str,
+    *,
+    project_id: str,
+    title: str,
+    note: str = "",
+    parent_task_id: Optional[str] = None,
+    existing_child_id: Optional[str] = None,
+    start_datetime: Optional[str] = None,
+    end_datetime: Optional[str] = None,
+    priority: Optional[str] = None,
+    task_type: str = "task",
+    relpos_x: Optional[float] = None,
+    relpos_y: Optional[float] = None,
+    unorganized: bool = False,
+):
+    """在指定项目内新建任务（自动分配 ID）；可选挂到父下，或在父子之间中插（子=父的「前置」）。"""
+    try:
+        title = str(title or "").strip()
+        if not title:
+            return {"success": False, "error": "title 不能为空"}
+        pid = await _assert_user_owns_project(user_id, project_id)
+
+        ttype = str(task_type or "task").strip().lower()
+        if ttype not in _CREATE_ALLOWED_TYPES:
+            ttype = "task"
+        is_milestone = ttype == "milestone"
+
+        parent_pid = str(parent_task_id or "").strip()
+        child_pid = str(existing_child_id or "").strip()
+
+        # 解析父（须存在、同项目；拒绝跨项目挂父）
+        parent = None
+        if parent_pid:
+            parent = await _resolve_task(user_id, access_token, parent_pid)
+            if not isinstance(parent, dict):
+                return {"success": False, "error": "parent_task_id 指向的父任务不存在"}
+            if str(parent.get("project_id") or "").strip() != pid:
+                return {"success": False, "error": "父任务必须与新任务在同一项目内"}
+
+        # 解析中插的 existing_child（须存在、同项目）
+        insert_child = None
+        if child_pid:
+            insert_child = await _resolve_task(user_id, access_token, child_pid)
+            if not isinstance(insert_child, dict):
+                return {"success": False, "error": "existing_child_id 指向的任务不存在"}
+            if str(insert_child.get("project_id") or "").strip() != pid:
+                return {"success": False, "error": "existing_child_id 必须与新任务在同一项目内"}
+            child_full_id = str(insert_child.get("id"))
+            if parent is not None:
+                # 给了 parent：existing_child 必须当前就是 parent 的直接子，才能在二者间插（大小写不敏感）
+                pchildren = {_norm_task_id(c) for c in (parent.get("childrenId") or []) if c is not None}
+                if _norm_task_id(child_full_id) not in pchildren:
+                    return {
+                        "success": False,
+                        "error": "existing_child_id 当前不是 parent_task_id 的直接子任务，无法在二者间插入",
+                    }
+            else:
+                # 没给 parent：取 existing_child 现有主父作为插入点（无主父则新任务成根）
+                cpp = str(insert_child.get("primaryParentId") or "").strip()
+                if cpp:
+                    cand = await _resolve_task(user_id, access_token, cpp)
+                    if isinstance(cand, dict) and str(cand.get("project_id") or "").strip() == pid:
+                        parent = cand
+
+        ids = await allocate_task_ids_from_flowtask(count=1)
+        if not ids:
+            return {"success": False, "error": "分配任务 ID 失败"}
+        new_id = ids[0]
+
+        now_iso = _now_iso_z()
+        note_text = str(note or "")
+        parent_full_id = str(parent.get("id")) if parent else None
+        child_full_id = str(insert_child.get("id")) if insert_child else None
+        rel = _default_new_task_relpos(parent, insert_child, relpos_x, relpos_y)
+
+        body: dict = {
+            "id": new_id,
+            "type": ttype,
+            "project_id": pid,
+            "title": title,
+            "description": note_text,
+            "note": note_text,
+            "childrenId": [child_full_id] if child_full_id else [],
+            "done": False,
+            "doing": False,
+            "primaryParentId": parent_full_id,
+            "relPos": rel,
+            "startdatetime": start_datetime,
+            "enddatetime": end_datetime,
+            "completed_time": None,
+            "createddatetime": now_iso,
+            "lastediteddatetime": now_iso,
+            # 闸门：强制写死，不接受 AI 覆盖
+            "users": [user_id],
+            "creator": user_id,
+        }
+        if priority is not None:
+            body["priority"] = priority
+        if unorganized and parent_full_id is None and child_full_id is None:
+            body["unorganized"] = True
+        if is_milestone:
+            body["icon"] = "🎯"
+            body["collapsible"] = False
+            body["collapsed"] = False
+
+        await add_task_in_flowtask(body)
+
+        warnings: List[str] = []
+        # 父 childrenId 回写（双向）：中插用 new 替换 child 的位置（保序），普通挂子则追加
+        if parent is not None:
+            try:
+                children = [str(c) for c in (parent.get("childrenId") or []) if c is not None]
+                if child_full_id is not None:
+                    cn = _norm_task_id(child_full_id)
+                    if any(_norm_task_id(c) == cn for c in children):
+                        children = [new_id if _norm_task_id(c) == cn else c for c in children]
+                    else:
+                        children.append(new_id)
+                elif new_id not in children:
+                    children.append(new_id)
+                # project_id 必须带上：上游对缺失 project_id 的 update 会把任务重置到 'default'
+                await update_task_in_flowtask({"id": parent_full_id, "childrenId": children, "project_id": pid})
+            except Exception as e:
+                em = str(e)
+                logger.warning(f"create_task 父 childrenId 回写失败 (parent={parent_full_id}): {e}")
+                if "404" in em or "not found" in em.lower():
+                    warnings.append(
+                        "父任务 id 为非标准格式（疑似大写 UUID），写接口无法寻址，未能把新任务登记进父的子列表；"
+                        "新任务已记录 primaryParentId，工具树能正确显示其归属，但网页画布可能暂显示为游离节点"
+                    )
+                else:
+                    warnings.append("回写父任务子列表失败，画布层级可能需手动确认")
+        # 中插：existing_child 改挂到新任务下（主父 + 下移避免重叠）
+        if insert_child is not None:
+            try:
+                await update_task_in_flowtask({
+                    "id": child_full_id,
+                    "primaryParentId": new_id,
+                    "relPos": {"x": 0.0, "y": float(_CHILD_Y_OFFSET)},
+                    "project_id": pid,
+                })
+            except Exception as e:
+                logger.warning(f"create_task 中插改挂 existing_child 失败 (child={child_full_id}): {e}")
+                warnings.append("被插子任务改挂失败，画布层级可能需手动确认")
+
+        if child_full_id:
+            msg = f"已在「{_sanitize_one_line(str((parent or {}).get('title') or parent_full_id or '根'), 40)}」与其子任务之间插入「{title}」"
+        elif parent_full_id:
+            msg = f"已在父任务下新建前置任务「{title}」"
+        else:
+            msg = f"已在项目「{pid}」下新建任务「{title}」" + ("（未整理区）" if body.get("unorganized") else "")
+        result = {
+            "success": True,
+            "task_id": new_id,
+            "title": title,
+            "project_id": pid,
+            "message": msg,
+        }
+        if parent_full_id:
+            result["parent_task_id"] = parent_full_id
+        if child_full_id:
+            result["inserted_before_task_id"] = child_full_id
+        if warnings:
+            result["warning"] = "；".join(warnings)
+        return truncate_tool_output(result)
+    except _FlowTaskWriteError as e:
+        return {"success": False, "error": str(e)}
+    except Exception as e:
+        logger.error(f"创建任务失败: {e}")
+        return {"success": False, "error": f"创建任务失败: {str(e)}"}
+
+
+async def update_task_handler(
+    user_id: str,
+    access_token: str,
+    *,
+    task_id: str,
+    title=_UNSET,
+    note=_UNSET,
+    done=_UNSET,
+    doing=_UNSET,
+    acceptance_status=_UNSET,
+    priority=_UNSET,
+    start_datetime=_UNSET,
+    end_datetime=_UNSET,
+    relpos_x=_UNSET,
+    relpos_y=_UNSET,
+):
+    """修改一条任务的标题/备注/状态/时间/优先级/画布位置等（只改传入的字段）。
+    不暴露 project_id（跨项目用 move_task_to_project）、不暴露 users。"""
+    try:
+        original = await _load_owned_task(user_id, access_token, task_id)
+        resolved_id = str(original.get("id") or task_id).strip()
+
+        patch: dict = {"id": resolved_id}
+        updated_fields: List[str] = []
+
+        if title is not _UNSET:
+            t = str(title or "").strip()
+            if not t:
+                return {"success": False, "error": "title 不能为空字符串"}
+            patch["title"] = t
+            updated_fields.append("title")
+        if note is not _UNSET:
+            patch["note"] = str(note or "")
+            updated_fields.append("note")
+        if doing is not _UNSET:
+            patch["doing"] = bool(doing)
+            updated_fields.append("doing")
+        if priority is not _UNSET:
+            patch["priority"] = priority
+            updated_fields.append("priority")
+        if start_datetime is not _UNSET:
+            patch["startdatetime"] = start_datetime
+            updated_fields.append("start_datetime")
+        if end_datetime is not _UNSET:
+            patch["enddatetime"] = end_datetime
+            updated_fields.append("end_datetime")
+        if acceptance_status is not _UNSET:
+            patch["done_quality"] = acceptance_status
+            updated_fields.append("acceptance_status")
+        if relpos_x is not _UNSET or relpos_y is not _UNSET:
+            orig_rel = original.get("relPos") if isinstance(original.get("relPos"), dict) else {}
+            nx = relpos_x if relpos_x is not _UNSET else orig_rel.get("x")
+            ny = relpos_y if relpos_y is not _UNSET else orig_rel.get("y")
+            patch["relPos"] = _coerce_xy(nx, ny)
+            updated_fields.append("relPos")
+        if done is not _UNSET:
+            d = bool(done)
+            patch["done"] = d
+            patch["completed_time"] = _now_iso_z() if d else None
+            updated_fields.append("done")
+
+        if not updated_fields:
+            return {"success": False, "error": "未提供任何可修改的字段"}
+
+        # 闸门：creator 锁回原值；不开放 users。
+        # project_id 必须回填原值——上游 update_tasks 对缺失 project_id 会重置为 'default'
+        # （与 routers.flowtask 同处理）；这里只保留不改，跨项目仍须走 move_task_to_project。
+        patch["creator"] = original.get("creator") or user_id
+        opid = str(original.get("project_id") or "").strip()
+        if opid:
+            patch["project_id"] = opid
+
+        await update_task_in_flowtask(patch)
+
+        title_disp = patch.get("title") or _sanitize_one_line(str(original.get("title") or resolved_id), max_len=60)
+        result = {
+            "success": True,
+            "task_id": resolved_id,
+            "updated_fields": updated_fields,
+            "message": f"已更新任务「{title_disp}」的 {len(updated_fields)} 个字段",
+        }
+        return truncate_tool_output(result)
+    except _FlowTaskWriteError as e:
+        return {"success": False, "error": str(e)}
+    except Exception as e:
+        logger.error(f"更新任务失败: {e}")
+        return {"success": False, "error": f"更新任务失败: {str(e)}"}
+
+
+async def move_task_to_project_handler(
+    user_id: str,
+    access_token: str,
+    *,
+    task_id: str,
+    target_project_id: str,
+):
+    """把一条任务（连同其子树）整体移动到另一个项目。源 + 目标都做 owner 校验。"""
+    try:
+        tpid = await _assert_user_owns_project(user_id, target_project_id)
+        original = await _load_owned_task(user_id, access_token, task_id)
+        resolved_id = str(original.get("id") or task_id).strip()
+        src_pid = str(original.get("project_id") or "").strip()
+        if src_pid == tpid:
+            return {
+                "success": False,
+                "error": "任务已在目标项目中，无需移动",
+            }
+
+        await move_task_to_project_in_flowtask(resolved_id, tpid)
+
+        title_disp = _sanitize_one_line(str(original.get("title") or resolved_id), max_len=60)
+        result = {
+            "success": True,
+            "task_id": resolved_id,
+            "target_project_id": tpid,
+            "message": f"已将任务「{title_disp}」移动到项目「{tpid}」",
+        }
+        return truncate_tool_output(result)
+    except _FlowTaskWriteError as e:
+        return {"success": False, "error": str(e)}
+    except Exception as e:
+        logger.error(f"移动任务失败: {e}")
+        return {"success": False, "error": f"移动任务失败: {str(e)}"}
+
+
+async def delete_task_handler(
+    user_id: str,
+    access_token: str,
+    *,
+    task_id: str,
+):
+    """软删除一条任务（级联其子树）。先反查归属再放行。"""
+    try:
+        original = await _load_owned_task(user_id, access_token, task_id)
+        resolved_id = str(original.get("id") or task_id).strip()
+        title_disp = _sanitize_one_line(str(original.get("title") or resolved_id), max_len=60)
+
+        await delete_task_in_flowtask(resolved_id)
+
+        result = {
+            "success": True,
+            "task_id": resolved_id,
+            "message": f"已删除任务「{title_disp}」（含其子树）",
+        }
+        return truncate_tool_output(result)
+    except _FlowTaskWriteError as e:
+        return {"success": False, "error": str(e)}
+    except Exception as e:
+        logger.error(f"删除任务失败: {e}")
+        return {"success": False, "error": f"删除任务失败: {str(e)}"}
 
 def parse_datetime(dt_str: str) -> Optional[datetime]:
     """解析日期时间字符串"""
