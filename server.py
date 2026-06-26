@@ -11076,6 +11076,7 @@ async def admin_conversation_llm_history_export(
                 format_metadata=_format_message_metadata_for_llm_export,
                 primary_system_l1_chars=_primary_cc,
                 tools_schema_l1_chars=_tools_cc,
+                model_id=get_conversation_model(owner_uid, conv_work),
             )
             export_note = (
                 "与主对话中 build_llm_messages_with_context_projection + 读页/搜索/终端工具条处理一致（含 active 摘要时含摘要 system）；"
@@ -16666,6 +16667,7 @@ async def chat_stream(
             conversation,
             primary_system_l1_chars=_primary_cc,
             tools_schema_l1_chars=_tools_cc,
+            model_id=main_model_for_compress,
         )
         if _cc_dirty:
             try:
@@ -16750,6 +16752,7 @@ async def chat_stream(
             format_metadata=_format_message_metadata,
             primary_system_l1_chars=_primary_cc,
             tools_schema_l1_chars=_tools_cc,
+            model_id=main_model_for_compress,
         )
         if inject_zwsp_user_for_llm:
             llm_messages = list(llm_messages) + [{"role": "user", "content": "\u200b"}]
@@ -17291,6 +17294,7 @@ async def chat_stream(
                                     format_metadata=_format_message_metadata,
                                     primary_system_l1_chars=_primary_cc,
                                     tools_schema_l1_chars=_tools_cc,
+                                    model_id=main_model_for_compress,
                                 )
                                 _clear_pending_user_interaction(user_id, conversation_id)
                                 try:
