@@ -2,11 +2,13 @@
 FlowTask 工具实现
 """
 import json
+import re
 import unicodedata
 import uuid
 from collections import defaultdict
 from datetime import datetime, timezone
 from typing import Optional, List, Dict, Set, Tuple
+from urllib.parse import urlparse, unquote
 import logging
 
 from tools.flowtask.client import (
@@ -21,6 +23,7 @@ from tools.flowtask.client import (
 )
 from helpers.flowtask_helpers import _fetch_user_flowtask_project_id_set
 from common.output_truncate import truncate_tool_output
+from flow_upload import copy_object_to_cos_url, DEFAULT_BUCKET
 
 logger = logging.getLogger(__name__)
 
@@ -700,6 +703,86 @@ async def _load_owned_task(user_id: str, access_token: str, task_id: str) -> dic
     return original
 
 
+# 任务附件文件名安全化：保留中英文数字与少量符号，其余替换为下划线（与 flowdoc 同口径）。
+_TASK_FILE_SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._\-一-鿿()\[\]]")
+
+
+def _parse_cos_direct_url(url: str) -> Optional[Tuple[str, str, str]]:
+    """解析 *.cos.<region>.myqcloud.com 直链 → (bucket, region, key)；非 COS 直链返回 None。
+    与 tools/flowdoc 的同名解析同口径，用于把对话附件等 COS 直链识别出来好转存。"""
+    if not isinstance(url, str) or not url.strip():
+        return None
+    try:
+        u = urlparse(url.strip())
+    except Exception:
+        return None
+    host = (u.hostname or "").lower()
+    if not host.endswith(".myqcloud.com"):
+        return None
+    m = re.match(r"^([a-z0-9\-]+)\.cos\.([a-z0-9\-]+)\.myqcloud\.com$", host)
+    if not m:
+        return None
+    key = unquote((u.path or "").lstrip("/"))
+    if not key:
+        return None
+    return m.group(1), m.group(2), key
+
+
+def _safe_task_file_basename(name: str, fallback: str = "file.bin") -> str:
+    base = str(name or "").strip().rsplit("/", 1)[-1]
+    base = _TASK_FILE_SAFE_NAME_RE.sub("_", base)
+    base = base.strip("._") or fallback
+    return base[:120]
+
+
+def _resolve_task_files(files: object, user_id: str) -> Tuple[List[dict], List[str]]:
+    """把 AI 传入的附件列表规整为可持久化的 [{url, name}]。
+
+    对话附件等 *.myqcloud.com COS 直链会被**转存**到 USER_FILES/<user_id>/（COS 服务端 copy，
+    与 FlowTask 自身上传同桶同路径），脱离对话生命周期，避免链接随对话清理而失效；
+    非 COS 直链原样保留。转存失败时回退原始 URL 并记一条 warning（附件至少可见）。
+    返回 (resolved_files, warnings)。"""
+    if not isinstance(files, list):
+        return [], []
+    resolved: List[dict] = []
+    warnings: List[str] = []
+    for item in files:
+        if not isinstance(item, dict):
+            continue
+        raw_url = str(item.get("url") or "").strip()
+        if not raw_url:
+            continue
+        raw_name = str(item.get("name") or "").strip()
+        parsed = _parse_cos_direct_url(raw_url)
+        if parsed is None:
+            # 非 COS 直链：原样保留（外链/第三方 URL，无从转存）
+            resolved.append({"url": raw_url, "name": raw_name} if raw_name else {"url": raw_url})
+            continue
+        src_bucket, src_region, src_key = parsed
+        base_name = _safe_task_file_basename(raw_name or src_key.rsplit("/", 1)[-1])
+        ts = datetime.now(timezone.utc).strftime("%Y-%m-%d-%H-%M-%S")
+        object_name = f"{user_id}-{ts}-{uuid.uuid4().hex[:6]}-{base_name}"
+        new_url = ""
+        try:
+            cp = copy_object_to_cos_url(
+                src_key,
+                folder_name=f"USER_FILES/{user_id}",
+                object_name=object_name,
+                bucket=DEFAULT_BUCKET,
+                source_bucket=src_bucket,
+                source_region=src_region,
+            )
+            new_url = str((cp or {}).get("url") or "").strip()
+        except Exception as e:
+            logger.warning(f"任务附件转存失败 (url={raw_url}): {e}")
+        if new_url:
+            resolved.append({"url": new_url, "name": base_name})
+        else:
+            resolved.append({"url": raw_url, "name": raw_name} if raw_name else {"url": raw_url})
+            warnings.append(f"附件「{base_name}」转存为持久链接失败，已暂用原始链接（可能随对话清理而失效）")
+    return resolved, warnings
+
+
 async def create_task_handler(
     user_id: str,
     access_token: str,
@@ -707,6 +790,7 @@ async def create_task_handler(
     project_id: str,
     title: str,
     note: str = "",
+    files: Optional[List[dict]] = None,
     parent_task_id: Optional[str] = None,
     existing_child_id: Optional[str] = None,
     start_datetime: Optional[str] = None,
@@ -776,6 +860,7 @@ async def create_task_handler(
         parent_full_id = str(parent.get("id")) if parent else None
         child_full_id = str(insert_child.get("id")) if insert_child else None
         rel = _default_new_task_relpos(parent, insert_child, relpos_x, relpos_y)
+        resolved_files, file_warnings = _resolve_task_files(files, user_id)
 
         body: dict = {
             "id": new_id,
@@ -800,6 +885,8 @@ async def create_task_handler(
         }
         if priority is not None:
             body["priority"] = priority
+        if resolved_files:
+            body["files"] = resolved_files
         if unorganized and parent_full_id is None and child_full_id is None:
             body["unorganized"] = True
         if is_milestone:
@@ -809,7 +896,7 @@ async def create_task_handler(
 
         await add_task_in_flowtask(body)
 
-        warnings: List[str] = []
+        warnings: List[str] = list(file_warnings)
         # 父 childrenId 回写（双向）：中插用 new 替换 child 的位置（保序），普通挂子则追加
         if parent is not None:
             try:
@@ -889,15 +976,18 @@ async def update_task_handler(
     end_datetime=_UNSET,
     relpos_x=_UNSET,
     relpos_y=_UNSET,
+    files=_UNSET,
 ):
-    """修改一条任务的标题/备注/状态/时间/优先级/画布位置等（只改传入的字段）。
-    不暴露 project_id（跨项目用 move_task_to_project）、不暴露 users。"""
+    """修改一条任务的标题/备注/状态/时间/优先级/画布位置/附件等（只改传入的字段）。
+    不暴露 project_id（跨项目用 move_task_to_project）、不暴露 users。
+    传 files 会**整体替换**附件列表（COS 直链自动转存为持久链接）。"""
     try:
         original = await _load_owned_task(user_id, access_token, task_id)
         resolved_id = str(original.get("id") or task_id).strip()
 
         patch: dict = {"id": resolved_id}
         updated_fields: List[str] = []
+        file_warnings: List[str] = []
 
         if title is not _UNSET:
             t = str(title or "").strip()
@@ -908,6 +998,11 @@ async def update_task_handler(
         if note is not _UNSET:
             patch["note"] = str(note or "")
             updated_fields.append("note")
+        if files is not _UNSET:
+            # 整体替换附件列表；COS 直链转存为持久链接（None/空 → 清空附件）
+            resolved_files, file_warnings = _resolve_task_files(files, user_id)
+            patch["files"] = resolved_files
+            updated_fields.append("files")
         if doing is not _UNSET:
             patch["doing"] = bool(doing)
             updated_fields.append("doing")
@@ -955,6 +1050,8 @@ async def update_task_handler(
             "updated_fields": updated_fields,
             "message": f"已更新任务「{title_disp}」的 {len(updated_fields)} 个字段",
         }
+        if file_warnings:
+            result["warning"] = "；".join(file_warnings)
         return truncate_tool_output(result)
     except _FlowTaskWriteError as e:
         return {"success": False, "error": str(e)}
