@@ -16736,6 +16736,9 @@ async def chat_stream(
         messages = conversation.get("messages", [])
         # 仅「继续且尾部为 assistant」时：勿写 Redis 的 isMeta+ZWSP，只在下方 llm 投影中注入一条，避免会话里多一条空 user
         inject_zwsp_user_for_llm = False
+        # 续写目标：尾部那条 plain assistant（被续的「半截」回复）。仅 continue_agent 用它做身份判定——
+        # 命中时写回走 Option B：续写段另起一条独立 assistant（新 run_id），不动这条 partial（见 write-back）。
+        _continue_partial_assistant_msg = None
         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 当前对话已有 {len(messages)} 条消息")
         # 继续生成：若最后一条是「[用户手动打断回复]」或正文后的打断后缀，先剥掉/删空后必要时转 regenerate
         if continue_agent and not regenerate:
@@ -16997,6 +17000,8 @@ async def chat_stream(
                 # 排除 assistant.tool_calls：那条之后正常会跟 tool result，再注 ZWSP 会被夹到
                 # tool 段尾巴，DeepSeek 字面读成"用户发空消息"。
                 inject_zwsp_user_for_llm = True
+                # 记下这条半截 assistant：写回时据此判定「尾条仍是它」→ 续写段另起独立消息，不动它（Option B）。
+                _continue_partial_assistant_msg = messages[i]
             current_timestamp = datetime.now().isoformat()
             conversation["messages"] = messages
             conversation["updated_at"] = current_timestamp
@@ -17028,6 +17033,8 @@ async def chat_stream(
             if last_role == "assistant" and not messages[i].get("tool_calls"):
                 # 同 continue_agent：assistant.tool_calls 后还要走 tool 回合，不能注 ZWSP
                 inject_zwsp_user_for_llm = True
+                # 注：internal_resume 不设 _continue_partial_assistant_msg —— 它走 write-back 的合并(覆盖)分支，
+                # 同一 step 重跑就地补全这条 plain assistant，不像 continue_agent 那样另起独立消息（Option B）。
             logger.info(
                 f"[{request_id}] {get_time_offset(request_start_time)} internal_resume: "
                 f"run_id={internal_resume_run_id}, last_role={last_role}, "
@@ -19883,12 +19890,21 @@ async def chat_stream(
                     elif not final_messages or final_messages[-1].get("role") != "assistant" or final_messages[-1].get("tool_calls"):
                         final_messages.append(_assistant_with_reasoning(assistant_message or ""))
                     elif final_messages[-1].get("role") == "assistant" and not final_messages[-1].get("tool_calls"):
-                        final_messages[-1]["content"] = assistant_message
-                        r = (reasoning_message_content or "").strip()
-                        if r:
-                            final_messages[-1]["reasoning_content"] = reasoning_message_content
-                        elif "reasoning_content" in final_messages[-1]:
-                            del final_messages[-1]["reasoning_content"]
+                        # continue_agent 续写：产出**独立** assistant 消息，不并入被续的旧 partial。
+                        # _assistant_with_reasoning 会 stamp 本轮新 run_id(=chat_run_id)，≠ 旧 partial 的 run_id，
+                        # 前端据 run_id 边界把两条拆成相邻 assistant 行无缝堆叠；续写自己的 content + reasoning_content
+                        # （思考块）原样落库，不再被「一条消息只有一个 reasoning_content」的扁平模型压掉打断前后的思考交错。
+                        # 仅 continue_agent 走此路；internal_resume（热更新恢复，未设 continue_agent）维持原合并语义，
+                        # 覆盖尾条 plain assistant（它是同一 step 重跑、本就该就地补全，不另起一条）。
+                        if continue_agent and _continue_partial_assistant_msg is not None and final_messages[-1] is _continue_partial_assistant_msg:
+                            final_messages.append(_assistant_with_reasoning(assistant_message or ""))
+                        else:
+                            final_messages[-1]["content"] = assistant_message
+                            r = (reasoning_message_content or "").strip()
+                            if r:
+                                final_messages[-1]["reasoning_content"] = reasoning_message_content
+                            elif "reasoning_content" in final_messages[-1]:
+                                del final_messages[-1]["reasoning_content"]
 
                 conversation["messages"] = final_messages
                 messages[:] = final_messages
