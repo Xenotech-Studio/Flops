@@ -20,7 +20,7 @@ export function DisplaySettingsProvider({ children }) {
   const [colorThemeMode, setColorThemeModeState] = useState(() => readStoredColorThemeMode());
   const [prefsLoaded, setPrefsLoaded] = useState(false);
 
-  useEffect(() => {
+  const fetchPrefs = useCallback(async () => {
     if (!token) {
       setShowTokenUsageInChatState(true);
       setHideShortThinkingState(true);
@@ -29,39 +29,37 @@ export function DisplaySettingsProvider({ children }) {
       setPrefsLoaded(true);
       return;
     }
-    let cancelled = false;
     setPrefsLoaded(false);
-    (async () => {
-      try {
-        const r = await fetch(API_PREFS, { headers: getAuthHeaders() });
-        if (!r.ok) return;
-        const prefs = await r.json();
-        if (!cancelled && typeof prefs === 'object' && prefs !== null) {
-          if (typeof prefs.show_token_usage_in_chat === 'boolean') {
-            setShowTokenUsageInChatState(prefs.show_token_usage_in_chat);
-          }
-          if (typeof prefs.hide_short_thinking === 'boolean') {
-            setHideShortThinkingState(prefs.hide_short_thinking);
-          }
-          if (prefs.usage_currency_display != null) {
-            setUsageCurrencyDisplayState(normalizeUsageCurrencyMode(prefs.usage_currency_display));
-          }
-          if (prefs.color_theme != null) {
-            const next = normalizeColorThemeMode(prefs.color_theme);
-            setColorThemeModeState(next);
-            writeStoredColorThemeMode(next);
-          }
+    try {
+      const r = await fetch(API_PREFS, { headers: getAuthHeaders() });
+      if (!r.ok) return;
+      const prefs = await r.json();
+      if (typeof prefs === 'object' && prefs !== null) {
+        if (typeof prefs.show_token_usage_in_chat === 'boolean') {
+          setShowTokenUsageInChatState(prefs.show_token_usage_in_chat);
         }
-      } catch {
-        /* keep default */
-      } finally {
-        if (!cancelled) setPrefsLoaded(true);
+        if (typeof prefs.hide_short_thinking === 'boolean') {
+          setHideShortThinkingState(prefs.hide_short_thinking);
+        }
+        if (prefs.usage_currency_display != null) {
+          setUsageCurrencyDisplayState(normalizeUsageCurrencyMode(prefs.usage_currency_display));
+        }
+        if (prefs.color_theme != null) {
+          const next = normalizeColorThemeMode(prefs.color_theme);
+          setColorThemeModeState(next);
+          writeStoredColorThemeMode(next);
+        }
       }
-    })();
-    return () => {
-      cancelled = true;
-    };
+    } catch {
+      /* keep default */
+    } finally {
+      setPrefsLoaded(true);
+    }
   }, [token, getAuthHeaders]);
+
+  useEffect(() => {
+    fetchPrefs();
+  }, [fetchPrefs]);
 
   const setShowTokenUsageInChat = useCallback(
     async (value) => {
@@ -152,6 +150,7 @@ export function DisplaySettingsProvider({ children }) {
       setColorThemeMode,
       resolvedColorTheme,
       prefsLoaded,
+      refreshPrefs: fetchPrefs,
     }),
     [
       showTokenUsageInChat,

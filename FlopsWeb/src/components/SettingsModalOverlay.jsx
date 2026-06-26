@@ -1,6 +1,7 @@
 import { useEffect, useMemo } from 'react';
 import { useLocation } from 'react-router-dom';
 import Settings from '../pages/Settings.jsx';
+import { useDisplaySettings } from '../context/DisplaySettingsContext.jsx';
 import { parseSettingsRouteSection } from '../constants/settingsNavigation.js';
 import './SettingsModalOverlay.css';
 
@@ -8,6 +9,12 @@ import './SettingsModalOverlay.css';
 export default function SettingsModalOverlay({ onClose }) {
   const location = useLocation();
   const sectionId = useMemo(() => parseSettingsRouteSection(location.pathname), [location.pathname]);
+  const { refreshPrefs } = useDisplaySettings();
+
+  // 每次打开设置弹窗时重新从服务端拉取偏好（以便跨端同步生效）
+  useEffect(() => {
+    if (refreshPrefs) refreshPrefs();
+  }, [refreshPrefs]);
 
   useEffect(() => {
     const onKey = (e) => {
