@@ -6,6 +6,32 @@ import TaskEventCard from './TaskEventCard.jsx';
 import { formatUsageHoverDetail, formatUsageTiny } from '../utils/formatUsage.js';
 
 /**
+ * ask_user_question 卡的「问题内容签名」：从 arguments.questions 取 header+question 文本拼成稳定签名。
+ * resume 时同一张提问卡可能两路同屏：messages（持久化旧 run 的 ask 卡，被 truncate 保留）+ 流式回放
+ *（subscribe_only replay_from=0 把同一张投机 ask 卡又回放一遍）。两路对不上 tool_call_id（流式 block 没有），
+ * 也不能用 result 是否已答做闸（已答卡仍会闪现），只能按问题内容去重。返回 null 表示不是 ask 卡 / 取不到问题。
+ * @param {object} block
+ * @returns {string | null}
+ */
+export function askCardSignature(block) {
+  if (!block || block.type !== 'tool' || String(block.tool_name || '') !== 'ask_user_question') {
+    return null;
+  }
+  let qs = null;
+  try {
+    const raw = block.arguments;
+    const obj = typeof raw === 'string' ? JSON.parse(raw || '{}') : raw || {};
+    if (Array.isArray(obj.questions)) qs = obj.questions;
+  } catch {
+    qs = null;
+  }
+  if (!Array.isArray(qs) || qs.length === 0) return null;
+  return qs
+    .map((q) => `${String(q?.header || '')}${String(q?.question || '')}`)
+    .join('');
+}
+
+/**
  * 与 resolveContextCompressDividerPlacement 结果对应，在 virtualRows 里找到要滚到的那一行（含分界的行）。
  * @param {Array<{ k: string, i?: number, noReplyJ?: number }>} virtualRows
  * @param {object | null} placement
@@ -176,6 +202,32 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
     return false;
   })();
 
+  // Bug1（resume 提问卡重复）：messages（持久化旧 run 的 ask 卡，被 truncateMessagesAfterLastUser 保留）
+  // 与流式回放（subscribe_only replay_from=0 把同一张投机 ask 卡再回放一遍）可能同屏。resume 期间
+  // mergeStreamIntoLastAssistant 为 false → stream 走独立 'stream' 行，与 messages 里的卡并存。
+  // 先收集 messages 里所有 ask 卡的问题内容签名，流式渲染时滤掉签名命中的 ask block（去重只在已有同卡时生效；
+  // 正常 live 提问卡只在流式里、messages 还没这张卡 → 签名不命中、照常显示）。
+  const messageAskSignatures = useMemo(() => {
+    const set = new Set();
+    for (const m of messages) {
+      if (!Array.isArray(m?.blocks)) continue;
+      for (const b of m.blocks) {
+        const sig = askCardSignature(b);
+        if (sig) set.add(sig);
+      }
+    }
+    return set;
+  }, [messages]);
+
+  const streamBlocksForRender = useMemo(() => {
+    if (!Array.isArray(streamBlocks)) return [];
+    if (messageAskSignatures.size === 0) return streamBlocks;
+    return streamBlocks.filter((b) => {
+      const sig = askCardSignature(b);
+      return !(sig && messageAskSignatures.has(sig));
+    });
+  }, [streamBlocks, messageAskSignatures]);
+
   const virtualizer = useVirtualizer({
     count: virtualRows.length,
     getScrollElement: () => (chatMessagesScrollRef ? chatMessagesScrollRef.current : null),
@@ -299,12 +351,10 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
         if (b?.type !== 'tool') return false;
         // sensitive_review 挂起：tool 被标成 awaiting_confirmation
         if (b?.status === 'awaiting_confirmation') return true;
-        // ask_user_question 挂起：是 ask 工具且还没拿到「已回答 / 超时取消过期」的终态 result，
-        // 即正停下等用户选择——本轮并未真正结束，同样不显示回复结束才有的操作栏（复制/重新/继续/用量）。
-        if (String(b?.tool_name || '') === 'ask_user_question') {
-          const rs = b?.result && typeof b.result === 'object' ? String(b.result.status || '') : '';
-          return !(rs === 'answered' || rs === 'timeout' || rs === 'cancelled' || rs === 'expired');
-        }
+        // ask_user_question：只要这条 assistant 含提问卡就一律抑制回复结束才有的操作栏（复制/重新/继续/
+        // 用量）——不因终态放行。已答的 ask 卡（server 落库 result.status='answered'）若放行，工具栏会错位
+        // 落到提问卡上/下方（resume 后尤其明显）。提问卡本就是「本轮被这张卡分段」的标志，整条压住才对齐。
+        if (String(b?.tool_name || '') === 'ask_user_question') return true;
         return false;
       });
     const afterUserIndex = userCountBefore[idx] - 1;
@@ -545,9 +595,9 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
           )}
           {pinContinueStream ? (
             <div className="assistant-continue-stream" aria-live="polite">
-              {streamBlocks.length > 0 ? (
+              {streamBlocksForRender.length > 0 ? (
                 <div className="tool-cards-wrap">
-                  {streamBlocks.map((block, blockIdx) =>
+                  {streamBlocksForRender.map((block, blockIdx) =>
                     renderBlock(
                       block,
                       blockIdx,
@@ -653,9 +703,9 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
                   {assistantBubbleName} ({streamStatusLabel})
                 </span>
               ) : null}
-              {streamBlocks.length > 0 ? (
+              {streamBlocksForRender.length > 0 ? (
                 <div className="tool-cards-wrap">
-                  {streamBlocks.map((block, blockIdx) =>
+                  {streamBlocksForRender.map((block, blockIdx) =>
                     renderBlock(
                       block,
                       blockIdx,

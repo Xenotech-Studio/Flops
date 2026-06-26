@@ -66,6 +66,7 @@ import {
 import ConversationList from '../components/ConversationList';
 import FlowtaskProjectDetailPage from '../components/FlowtaskProjectDetailPage.jsx';
 import ChatMessagesThread from '../components/ChatMessagesThread.jsx';
+import { askCardSignature } from '../components/VirtualMessageList.jsx';
 import ComposerContextRing from '../components/ComposerContextRing.jsx';
 import AttachmentPreviewModal from '../flowdoc-editor-core/AttachmentPreviewModal.jsx';
 import ComposerExecutorPill from '../components/ComposerExecutorPill.jsx';
@@ -223,6 +224,12 @@ function formatMentionLineRange(lineStart, lineEnd) {
 function buildConversationGetUrl(conversationIdStr) {
   const id = encodeURIComponent(String(conversationIdStr || '').trim());
   return `${API_BASE}/conversations/${id}?messages_limit=${CHAT_MESSAGES_INITIAL_LIMIT}`;
+}
+
+/** 只读会话级 meta（不含 messages）的轻量端点，用于只需 active_chat_v2_run_id 等顶层字段的探查。 */
+function buildConversationMetaUrl(conversationIdStr) {
+  const id = encodeURIComponent(String(conversationIdStr || '').trim());
+  return `${API_BASE}/conversations/${id}/meta`;
 }
 
 function applyMessageWindowFromApiPayload(setter, data) {
@@ -421,6 +428,47 @@ function truncateMessagesAfterLastUser(messages, activeRunId) {
   return [...head, ...keptTail];
 }
 
+/**
+ * Bug2（resume 提问卡显示为未选择态）：把本端记下的 ask 答案（按问题内容签名归档）覆盖回 messages 里对应
+ * ask 卡的 result。server 落库的 ask result 只有 {status:'answered'}、没有结构化 answers 数组，hydrate 重建
+ * 出的卡读不到 result.answers[qi].answer → 还原不出选中态；据签名补成 {status:'answered', answers}。
+ * 已带非空 answers 的卡不动；无匹配则原样返回（引用不变，供调用方/effect 判定 no-op 跳过 re-render）。
+ * @param {Array} messages
+ * @param {Map<string, Array>} answeredMap signature -> answers[]
+ * @returns {Array}
+ */
+function applyAnsweredAskAnswers(messages, answeredMap) {
+  if (!Array.isArray(messages) || !answeredMap || answeredMap.size === 0) return messages;
+  let touched = false;
+  const next = messages.map((msg) => {
+    if (!Array.isArray(msg?.blocks)) return msg;
+    let changed = false;
+    const blocks = msg.blocks.map((b) => {
+      if (b?.type !== 'tool' || String(b.tool_name || '') !== 'ask_user_question') return b;
+      const sig = askCardSignature(b);
+      if (!sig || !answeredMap.has(sig)) return b;
+      const existing =
+        b.result && typeof b.result === 'object' && Array.isArray(b.result.answers)
+          ? b.result.answers
+          : null;
+      if (existing && existing.length) return b; // 已有结构化 answers（理论上不会，防御）
+      changed = true;
+      return {
+        ...b,
+        result: {
+          ...(b.result && typeof b.result === 'object' ? b.result : {}),
+          status: 'answered',
+          answers: answeredMap.get(sig),
+        },
+      };
+    });
+    if (!changed) return msg;
+    touched = true;
+    return { ...msg, blocks };
+  });
+  return touched ? next : messages;
+}
+
 /** 与 FlopsDesktop `.chat-area-scroll` 一致：滚动容器为 `.chat-messages`（消息在 `.chat-messages-inner` 内） */
 function getChatMessagesScrollEl(messagesEndRef) {
   const el = messagesEndRef.current;
@@ -510,6 +558,12 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   const conversationRef = useRef(null);
   conversationRef.current = conversation;
   const [messages, setMessages] = useState([]); // 本地格式：role, content, blocks?, metadata?
+  /** 同步镜像，供无依赖闭包（如 ask 回答处理）读最新 messages，避免 stale closure */
+  const messagesRef = useRef(messages);
+  messagesRef.current = messages;
+  /** Bug2(resume 提问卡显示未选择态)：本端提交过的 ask 答案按「问题内容签名」归档；hydrate 重建 messages
+   *  （server 落库 result 只有 {status:'answered'}）后据此覆盖回选中态。切会话时清空。 */
+  const answeredAskAnswersRef = useRef(new Map());
   /** 同时仅允许一条用户消息处于编辑态：值为该条的 afterUserIndex（0-based），null 表示无 */
   const [editingUserAfterIndex, setEditingUserAfterIndex] = useState(null);
   /**
@@ -2128,8 +2182,28 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   const refetchConversationCanonical = useCallback(
     async (cid, options) => {
       const skipActiveRunTruncate = options && options.skipActiveRunTruncate === true;
+      const metaOnly = options && options.metaOnly === true;
       const rid = String(cid || '').trim();
       if (!rid || !token || conversationIdRef.current !== rid) return;
+      // metaOnly：只为读 active_chat_v2_run_id 触发 restore effect（约 3108）的探查路径。
+      // 走轻量 /meta 端点（不返 messages），把 run id 合并进 conversation state 即可——
+      // 不拉/不解密/不合并 messages，避免为读一个顶层字段而全量加载并逐条解密。
+      if (metaOnly) {
+        try {
+          const metaResponse = await fetch(buildConversationMetaUrl(rid), {
+            headers: getAuthHeaders(),
+          });
+          if (!metaResponse.ok || conversationIdRef.current !== rid) return;
+          const meta = await metaResponse.json();
+          const activeRunId = meta?.active_chat_v2_run_id ?? null;
+          setConversation((prev) =>
+            prev ? { ...prev, active_chat_v2_run_id: activeRunId } : prev,
+          );
+        } catch {
+          /* meta 探查失败不阻断流式 */
+        }
+        return;
+      }
       try {
         const reloadResponse = await fetch(buildConversationGetUrl(rid), {
           headers: getAuthHeaders(),
@@ -2181,7 +2255,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       if (!cid || cid !== conversationIdRef.current) return;
       if (streamingRef.current) return; // 已在流（含自己发起的 run）→ 不重复
       if (conversationRef.current?.active_chat_v2_run_id) return; // 已知有 active run → restore effect 已会接手
-      refetchConversationCanonical(cid);
+      // 只需让 active_chat_v2_run_id 出现以触发 restore effect → 走 metaOnly 轻量探查，不拉全量 messages。
+      refetchConversationCanonical(cid, { metaOnly: true });
     },
     [refetchConversationCanonical],
   );
@@ -2204,9 +2279,9 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
           clearInterval(timer);
           return;
         }
-        // 治本后按 run 边界 truncate：refetch 会保留挂起轮 A（run_id≠active）、只砍 active(续起) run 的
-        // partial 让 SSE replay 重填，故无需再跳过 truncate（旧的 skip 方案是 by-run_id 之前的权宜）。
-        try { await refetchConversationCanonical(id); } catch { /* ignore */ }
+        // 只需 active_chat_v2_run_id 出现以让 restore effect 接手续起 run（订阅后 SSE replay 自会重填
+        // 续跑结果），无需为轮询全量拉/解密 messages → 走 metaOnly 轻量探查。
+        try { await refetchConversationCanonical(id, { metaOnly: true }); } catch { /* ignore */ }
       }, 600);
     },
     [refetchConversationCanonical],
@@ -2242,6 +2317,19 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       }),
     );
   }, [conversation?.pending_safety_review?.review_id, conversation?.pending_safety_review?.tool_call_id]);
+
+  // Bug2（resume 提问卡显示未选择态）：续起本轮完成后会 hydrate 重建 messages（server 落库 ask result 只有
+  // {status:'answered'}、无 answers）→ 抹掉刚回答时的选中态。每次 messages 变化都按归档的答案重补：helper 在
+  // 无匹配时原样返回同一引用，setMessages 收到相同引用即 bail-out 不 re-render，故不会自激成环。
+  useEffect(() => {
+    if (answeredAskAnswersRef.current.size === 0) return;
+    setMessages((prev) => applyAnsweredAskAnswers(prev, answeredAskAnswersRef.current));
+  }, [messages]);
+
+  // 切会话：清掉上个会话归档的 ask 答案，避免问题文本相同时跨会话误覆盖。
+  useEffect(() => {
+    answeredAskAnswersRef.current = new Map();
+  }, [conversationId]);
 
   /** Phase 5：把当前明文对话升级为加密。客户端现场：
    *   1) 生成 K_conv + K_user 包成 k_conv_blob
@@ -4586,6 +4674,31 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       if (!Array.isArray(answers) || !answers.length) return;
       const cid = String(conversationIdRef.current || '').trim();
       if (!cid) return;
+      // Bug2（resume 提问卡显示为未选择态）：卡片 remount 后本地选中态丢失，而 server 落库的 ask result
+      // 只是 {status:'answered'}、没有结构化 answers，AskUserQuestionCard 读不到 result.answers[qi].answer
+      // 还原不出选中态。把用户刚提交的 answers 按「问题内容签名」归档（answeredAskAnswersRef），既当场覆盖到
+      // 对应 ask block 的 result 上（立即生效），续起完成 hydrate 重建 messages 后也由 reapply effect 据签名补回。
+      // 只认本轮还在挂起（result 非终态）的那张 ask 卡，已答/超时/取消/过期的历史卡不动。
+      {
+        const curMsgs = Array.isArray(messagesRef.current) ? messagesRef.current : [];
+        let pendingSig = null;
+        for (const msg of curMsgs) {
+          if (pendingSig || !Array.isArray(msg?.blocks)) continue;
+          for (const b of msg.blocks) {
+            if (b?.type !== 'tool' || String(b.tool_name || '') !== 'ask_user_question') continue;
+            const rs = b.result && typeof b.result === 'object' ? String(b.result.status || '') : '';
+            const terminal =
+              rs === 'answered' || rs === 'timeout' || rs === 'cancelled' || rs === 'expired';
+            if (terminal) continue;
+            const sig = askCardSignature(b);
+            if (sig) { pendingSig = sig; break; }
+          }
+        }
+        if (pendingSig) {
+          answeredAskAnswersRef.current.set(pendingSig, answers);
+          setMessages((prev) => applyAnsweredAskAnswers(prev, answeredAskAnswersRef.current));
+        }
+      }
       try {
         // 挂起/恢复：加密对话重发 k_conv_wire，供服务端续起 run 解密对话续跑（零知识，不持久持钥）。
         const _askBody = { answers };
