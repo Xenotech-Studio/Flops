@@ -331,8 +331,12 @@ def context_compress_ignore_system_overhead() -> bool:
     抖动，且固定开销 + min-tail 地板一旦逼近 soft 上限会让 repair 永远选不出 active 摘要
     （= 永久全量 verbatim → 同步摘要打满 → 卡死）。阈值因此应理解为『会话历史投影预算』。
     仅影响**判定**；真实发给 LLM 的 messages 内容不受影响。
+
+    百分比方案下默认 False：阈值是『整 prompt vs 模型窗口上限』占比，system 本就占着窗口
+    不应被排除；且百分比触发线（窗口×0.66）远高于 固定开销+min-tail，旧『逼近 soft 卡死』
+    问题在大窗口下不复存在。
     """
-    return _cfg_bool("FLOPS_CONTEXT_COMPRESS_IGNORE_SYSTEM_OVERHEAD", True)
+    return _cfg_bool("FLOPS_CONTEXT_COMPRESS_IGNORE_SYSTEM_OVERHEAD", False)
 
 
 def _approx_tokens_from_chars(chars: int) -> int:
@@ -626,8 +630,8 @@ def build_context_projection_l1_for_api(
         # —— token 口径（判定真正依据）——
         "decision_unit": "token",
         "verbatim_tail_tokens": tail_tokens,
-        "verbatim_max_tokens": verbatim_max_tokens_limit(),
-        "verbatim_hard_max_tokens": verbatim_hard_max_tokens(),
+        "verbatim_max_tokens": verbatim_max_tokens_limit(model_id),
+        "verbatim_hard_max_tokens": verbatim_hard_max_tokens(model_id),
         "verbatim_min_tail_tokens": verbatim_min_tail_tokens(),
         "summary_injection_tokens": summary_injection_tok,
         "primary_system_tokens": prim_tokens,
@@ -1058,11 +1062,54 @@ def _image_weight(img_count: int, unit: str) -> int:
     return img_count * _tok_image_tokens()
 
 
-# 判定阈值：token 口径（默认值由现行字符阈值 ÷ 代表性 blended ratio 折算，尽量保持现节奏）。
+# 判定阈值：token 口径。**纯百分比驱动**——触发线 = 模型窗口 × max_window_fraction()，
+# 压缩目标 = 模型窗口 × min_window_fraction()，二者天然形成滞后区间（默认 33%→66%）防抖。
+# 绝对值 *_MAX_TOKENS / *_HARD_MAX_TOKENS 退居兜底：仅在拿不到 model_id 或窗口过小
+# （< small_window_floor()）时用，避免小窗口下可行带塌缩死锁。
 # verbatim_bounds() / verbatim_hard_max_chars() / verbatim_min_tail_chars() 仍是字符口径，
 # 供展示端点与 transcript 估长用；判定一律走下面的 *_tok。
-def verbatim_max_tokens_limit() -> int:
-    # 现行字符 soft=200K ÷ 实测 blended ratio ≈3.1 → ~64K，尽量保持现压缩节奏
+def max_window_fraction() -> float:
+    """触发压缩的模型窗口占比；默认 0.66。越界（非 (0,1]）回退默认。"""
+    f = _cfg_num("FLOPS_CONTEXT_MAX_WINDOW_FRACTION", 0.66)
+    if not (0.0 < f <= 1.0):
+        return 0.66
+    return f
+
+
+def min_window_fraction() -> float:
+    """压缩后目标的模型窗口占比；默认 0.33。越界回退默认；并强制 < max_window_fraction()。"""
+    f = _cfg_num("FLOPS_CONTEXT_MIN_WINDOW_FRACTION", 0.33)
+    if not (0.0 < f <= 1.0):
+        f = 0.33
+    mx = max_window_fraction()
+    if f >= mx:
+        # 目标必须严格低于触发线，否则滞后区间塌缩 → 抖动/死循环。clamp 到触发线一半。
+        f = mx * 0.5
+    return f
+
+
+def small_window_floor() -> int:
+    """模型窗口低于此值（token）时百分比方案退回绝对兜底，避免小窗口可行带塌缩死锁。"""
+    return max(1, _cfg_int("FLOPS_CONTEXT_SMALL_WINDOW_FLOOR_TOKENS", 100_000))
+
+
+def _model_window_usable(model_id: Optional[str]) -> int:
+    """可用于百分比方案的模型窗口；0 表示不可用（无 model_id 或窗口 < floor）→ 走绝对兜底。"""
+    if not model_id:
+        return 0
+    window = model_max_input_tokens_for(model_id)
+    if window < small_window_floor():
+        return 0
+    return window
+
+
+def verbatim_max_tokens_limit(model_id: Optional[str] = None) -> int:
+    """软触发线（token）：合计超过即（异步）压缩。
+    有 model_id 且窗口 ≥ small_window_floor() → 模型窗口 × max_window_fraction()；
+    否则回退绝对值（窗口不可查 / 太小时兜底，原 200K 字符 ÷ blended ratio ≈ 64K）。"""
+    window = _model_window_usable(model_id)
+    if window > 0:
+        return max(1, int(window * max_window_fraction()))
     return max(1, _cfg_int("FLOPS_CONTEXT_COMPRESS_VERBATIM_MAX_TOKENS", 64_000))
 
 
@@ -1070,8 +1117,13 @@ def verbatim_min_tokens() -> int:
     return max(0, _cfg_int_nonneg("FLOPS_CONTEXT_COMPRESS_VERBATIM_MIN_TOKENS", 0))
 
 
-def verbatim_hard_max_tokens() -> int:
-    soft = verbatim_max_tokens_limit()
+def verbatim_hard_max_tokens(model_id: Optional[str] = None) -> int:
+    """硬上限（token）：合计超过须排空压缩后再调主模型。由软触发线派生（不暴露第三个旋钮）：
+    百分比方案下 = max(soft+1, 窗口×0.95)；绝对兜底下 = max(soft+1, 配置绝对值)。"""
+    soft = verbatim_max_tokens_limit(model_id)
+    window = _model_window_usable(model_id)
+    if window > 0:
+        return max(soft + 1, int(window * 0.95))
     v = _cfg_int("FLOPS_CONTEXT_COMPRESS_VERBATIM_HARD_MAX_TOKENS", 80_000)  # 250K字符÷3.1
     return max(soft + 1, v)
 
@@ -1080,12 +1132,40 @@ def verbatim_min_tail_tokens() -> int:
     return max(0, _cfg_int_nonneg("FLOPS_CONTEXT_COMPRESS_VERBATIM_MIN_TAIL_TOKENS", 20_000))
 
 
-def verbatim_bounds_tok() -> Tuple[int, int]:
+def verbatim_bounds_tok(model_id: Optional[str] = None) -> Tuple[int, int]:
+    """repair / rehome 判定『active 是否还在可接受区间』用：(下限, 上限)。
+    上限 = 软触发线（百分比或绝对，与 plan 的 trigger 同源），从而落在 [下限, 触发线] 区间内的
+    active 不被重做——这正是 33%→66% 滞后的实现（不在此处用 min_frac 收窄，否则会反复 rehome）。"""
     mn = verbatim_min_tokens()
-    mx = verbatim_max_tokens_limit()
+    mx = verbatim_max_tokens_limit(model_id)
     if mx <= mn:
         mx = mn + 1
     return mn, mx
+
+
+def _compaction_plan_thresholds(model_id: Optional[str]) -> Tuple[int, int, int]:
+    """返回 (trigger, target_lo, target_hi)，token 口径，供 _plan_new_compaction 用。
+
+    - 窗口可用（≥ floor）：百分比方案。trigger=窗口×max_frac；target_hi=窗口×min_frac（切分目标
+      天花板，即 _compute_ideal 的 max_c）；target_lo=max(0, target_hi - slack)（地板，即 min_c）。
+      小窗口护栏：target_hi 必须高出 min-tail 地板足够余量，否则可行带塌缩 → clamp 抬到
+      min_tail + margin（但不超过 trigger-1）。
+    - 窗口不可用：绝对兜底。trigger=target_hi=软触发线(soft)，target_lo=verbatim_min_tokens()
+      —— 退化为旧的单带 [min, soft] + soft 触发，行为与百分比方案上线前完全一致。"""
+    trigger = verbatim_max_tokens_limit(model_id)
+    window = _model_window_usable(model_id)
+    if window <= 0:
+        return trigger, verbatim_min_tokens(), trigger
+    target_hi = max(1, int(window * min_window_fraction()))
+    # 小窗口护栏：min-tail 是绝对值地板，target_hi 必须留出余量容纳它，否则切不出合法点
+    min_tail = verbatim_min_tail_tokens()
+    margin = max(4_000, min_tail // 2)
+    floor_hi = min_tail + margin
+    if target_hi < floor_hi:
+        target_hi = min(trigger - 1, floor_hi) if trigger - 1 > floor_hi else floor_hi
+    slack = max(1, target_hi // 4)
+    target_lo = max(0, target_hi - slack)
+    return trigger, target_lo, target_hi
 
 
 def _utc_iso() -> str:
@@ -1401,10 +1481,11 @@ def _try_rehome_context_summary_from_archive(
     *,
     primary_system_l1_chars: int = 0,
     tools_schema_l1_chars: int = 0,
+    model_id: Optional[str] = None,
 ) -> bool:
     """
-    在归档中寻找 0 <= covers_exclusive_end <= msg_len 且 **合计** L1 字符数在 [MIN,MAX] 内的记录；
-    合计 = primary_system + 该条摘要注入 + 尾部消息。
+    在归档中寻找 0 <= covers_exclusive_end <= msg_len 且 **合计** L1 token 数在 [MIN,触发线] 内的记录；
+    合计 = primary_system + 该条摘要注入 + 尾部消息。区间上限用百分比触发线（见 verbatim_bounds_tok）。
     若有多个，取 covers_exclusive_end 最大者。成功则设 active 并 prune 掉 e 更大的归档。
     """
     if msg_len <= 0:
@@ -1415,7 +1496,7 @@ def _try_rehome_context_summary_from_archive(
     msgs_raw = conversation.get("messages")
     msgs: List[dict] = msgs_raw if isinstance(msgs_raw, list) else []
     fmt = _default_format_metadata
-    lo_c, hi_c = verbatim_bounds_tok()
+    lo_c, hi_c = verbatim_bounds_tok(model_id)
     overhead = _decision_overhead_tokens(primary_system_l1_chars, tools_schema_l1_chars)
     suffix = _suffix_l1_totals(msgs, fmt, unit="token")
 
@@ -1472,9 +1553,12 @@ def repair_stale_context_summary(
     conversation: dict,
     primary_system_l1_chars: int = 0,
     tools_schema_l1_chars: int = 0,
+    *,
+    model_id: Optional[str] = None,
 ) -> bool:
     """
-    修正 active：长度越界时从归档重选；否则若当前 **合计** L1 不在 [MIN,MAX] 也重选。
+    修正 active：长度越界时从归档重选；否则若当前 **合计** L1 不在 [MIN,触发线] 也重选。
+    区间上限取百分比触发线（与 plan 同源），保证 [min_frac,max_frac] 滞后区间内不被反复重做。
     重选成功后 prune 更激进的归档；若无候选则清空 active。
     返回是否改动了会话字段（需写回 Redis）。
     """
@@ -1486,7 +1570,7 @@ def repair_stale_context_summary(
         msgs = []
     L = len(msgs)
     fmt = _default_format_metadata
-    lo_c, hi_c = verbatim_bounds_tok()
+    lo_c, hi_c = verbatim_bounds_tok(model_id)
     overhead = _decision_overhead_tokens(primary_system_l1_chars, tools_schema_l1_chars)
 
     active = _get_active_summary(conversation)
@@ -1500,6 +1584,7 @@ def repair_stale_context_summary(
             L,
             primary_system_l1_chars=primary_system_l1_chars,
             tools_schema_l1_chars=tools_schema_l1_chars,
+            model_id=model_id,
         ):
             return True
         if had_stale_id:
@@ -1535,6 +1620,7 @@ def repair_stale_context_summary(
             conversation, L,
             primary_system_l1_chars=primary_system_l1_chars,
             tools_schema_l1_chars=tools_schema_l1_chars,
+            model_id=model_id,
         ):
             return True
         logger.info("context_compress: no rehome candidate for out-of-band tail, clearing active")
@@ -1550,6 +1636,7 @@ def repair_stale_context_summary(
         conversation, L,
         primary_system_l1_chars=primary_system_l1_chars,
         tools_schema_l1_chars=tools_schema_l1_chars,
+        model_id=model_id,
     ):
         return True
 
@@ -1625,10 +1712,19 @@ def _plan_new_compaction(
     conversation: dict,
     primary_system_l1_chars: int,
     tools_schema_l1_chars: int,
+    *,
+    model_id: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     """
     只读：判断是否需要触发新的压缩 + 计算切分点。返回 None 表示不需要；否则返回:
         {"prev_end": int, "prev_text": str, "new_until": int}
+
+    **纯百分比驱动**（model_id 给得到模型窗口时）：
+      trigger   = 窗口 × max_window_fraction()  —— 触发线（合计超过才压）
+      target_hi = 窗口 × min_window_fraction()  —— 切分目标天花板（_compute_ideal 的 max_c）
+      target_lo = target_hi - slack             —— 切分目标地板（_compute_ideal 的 min_c）
+    天然形成 min_frac→max_frac 滞后区间：压到 ~target_hi 后要重新涨到 trigger 才会再压。
+    拿不到窗口时退回绝对兜底（见 _compaction_plan_thresholds），行为与上线前一致。
 
     `prev_text` 仅用于质量门做长度地板比较；新策略不再喂上一代摘要做 merge，而是每次都从
     messages[0..new_until) 的完整 transcript 重头生成摘要（详见 _run_compaction_worker_sync），
@@ -1643,7 +1739,7 @@ def _plan_new_compaction(
         return None
 
     fmt = _default_format_metadata
-    lo_c, hi_c = verbatim_bounds_tok()
+    trigger, target_lo, target_hi = _compaction_plan_thresholds(model_id)
     overhead_fixed = _decision_overhead_tokens(primary_system_l1_chars, tools_schema_l1_chars)
 
     active = _get_active_summary(conversation)
@@ -1656,11 +1752,11 @@ def _plan_new_compaction(
     prev_inj = _summary_injection_tokens(prev_text) if prev_text else 0
     overhead = overhead_fixed + prev_inj
     tail_now = _verbatim_slice_char_count(msgs, prev_end, len(msgs), fmt, unit="token")
-    if overhead + tail_now <= hi_c:
+    if overhead + tail_now <= trigger:
         return None
 
     new_until = _compute_ideal_covers_exclusive_end(
-        msgs, lo_c, hi_c, fmt, overhead=overhead
+        msgs, target_lo, target_hi, fmt, overhead=overhead
     )
     if new_until <= 0 or new_until >= len(msgs):
         return None
@@ -1721,7 +1817,7 @@ async def await_context_compaction_if_past_hard_limit(
     """
     if not context_compress_enabled():
         return
-    hard = verbatim_hard_max_tokens()
+    hard = verbatim_hard_max_tokens(main_model_id)
     prim = max(0, int(primary_system_l1_chars))
     tools = max(0, int(tools_schema_l1_chars))
     fmt = _default_format_metadata
@@ -1770,7 +1866,8 @@ async def await_context_compaction_if_past_hard_limit(
 
         refresh_compaction_state_from_redis(redis_client, redis_key, conversation)
         dirty = repair_stale_context_summary(
-            conversation, primary_system_l1_chars=prim, tools_schema_l1_chars=tools
+            conversation, primary_system_l1_chars=prim, tools_schema_l1_chars=tools,
+            model_id=main_model_id,
         )
         if dirty:
             try:
@@ -1787,7 +1884,7 @@ async def await_context_compaction_if_past_hard_limit(
         if _combined() <= hard:
             return
 
-        if _plan_new_compaction(conversation, prim, tools) is None:
+        if _plan_new_compaction(conversation, prim, tools, model_id=main_model_id) is None:
             logger.warning(
                 "[%s] context_compress: combined=%s still > hard=%s; no further compaction plan",
                 request_id,
@@ -1836,7 +1933,8 @@ def schedule_async_compaction_if_idle(
 
     if isinstance(conversation_hint, dict):
         plan_hint = _plan_new_compaction(
-            conversation_hint, primary_system_l1_chars, tools_schema_l1_chars
+            conversation_hint, primary_system_l1_chars, tools_schema_l1_chars,
+            model_id=main_model_id,
         )
         if plan_hint is None:
             return "not_needed"
@@ -1961,7 +2059,8 @@ def _run_compaction_worker_sync(
     tools = max(0, int(tools_schema_l1_chars))
 
     repair_dirty = repair_stale_context_summary(
-        conv, primary_system_l1_chars=prim, tools_schema_l1_chars=tools
+        conv, primary_system_l1_chars=prim, tools_schema_l1_chars=tools,
+        model_id=main_model_id,
     )
     if repair_dirty:
         try:
@@ -1976,7 +2075,7 @@ def _run_compaction_worker_sync(
                 exc_info=False,
             )
 
-    plan = _plan_new_compaction(conv, prim, tools)
+    plan = _plan_new_compaction(conv, prim, tools, model_id=main_model_id)
     if plan is None:
         return "skip:not_needed"
 
@@ -2071,10 +2170,11 @@ def maybe_compress_and_update_conversation(
     prim = max(0, int(primary_system_l1_chars))
     tools = max(0, int(tools_schema_l1_chars))
     repair_stale_context_summary(
-        conversation, primary_system_l1_chars=prim, tools_schema_l1_chars=tools
+        conversation, primary_system_l1_chars=prim, tools_schema_l1_chars=tools,
+        model_id=main_model_id,
     )
 
-    plan = _plan_new_compaction(conversation, prim, tools)
+    plan = _plan_new_compaction(conversation, prim, tools, model_id=main_model_id)
     if plan is None:
         return conversation, False
     msgs = conversation.get("messages") or []
@@ -2464,6 +2564,7 @@ def build_llm_messages_with_context_projection(
     format_metadata: Optional[Callable[[dict], str]] = None,
     primary_system_l1_chars: int = 0,
     tools_schema_l1_chars: int = 0,
+    model_id: Optional[str] = None,
 ) -> List[dict]:
     """
     根据 active 摘要构造发给 LLM 的 messages：1 条 system（摘要）+ 可选 1 条 system
@@ -2472,11 +2573,15 @@ def build_llm_messages_with_context_projection(
     Tool 结果重注入：摘要会把工具调用的产物压成抽象 bullet（"Done: read avengers log"），
     而对话延续往往需要那些产物的实际内容。这里把已压缩区里最近 K 条 role=tool 结果以系统消息
     形式补回——不破坏 tool-call 协议（不伪造 tool_calls 配对），明示是"restored context"。
+
+    model_id：传入则 repair 的可接受区间走百分比触发线（与 plan 同源），避免 builder 与 plan
+    用不同上限把 active 反复 rehome。
     """
     repair_stale_context_summary(
         conversation,
         primary_system_l1_chars=primary_system_l1_chars,
         tools_schema_l1_chars=tools_schema_l1_chars,
+        model_id=model_id,
     )
     # 全局分级表算一次，counter（repair 内）与 builder 共用，确保口径一致。
     fmt = format_metadata or _default_format_metadata
