@@ -19,6 +19,8 @@ import os
 import asyncio
 import queue
 import threading
+import functools
+import concurrent.futures
 import contextvars
 import copy
 import logging
@@ -4111,7 +4113,10 @@ async def _maybe_spawn_background_run_for_task(
         return
     key = f"conversation:{user_id}:{conversation_id}"
     try:
-        conv = hybrid_store.load_merged_conversation(redis_client_user, user_id, conversation_id)
+        # 同步全量加载丢线程池，别钉死事件循环（与 _spawn_user_interaction_resume_run 同理）。
+        conv = await asyncio.to_thread(
+            hybrid_store.load_merged_conversation, redis_client_user, user_id, conversation_id
+        )
         if not conv:
             return
         # 已有活跃 run → 交给穿插路径，不自主起。
@@ -4227,6 +4232,36 @@ def _clear_pending_user_interaction(user_id: str, conversation_id: str) -> None:
         pass
 
 
+# ── 重量级会话持久化的专用线程池（bulkhead 隔离）────────────────────────────
+# save_merged_conversation 对大会话是 O(n) 全量重写：覆盖 message_order + 逐条 message
+# 子键，加密会话每条还要先做一次同步 r.get(ratchet 防御，未入 pipe)再 AES 重加密 + SQLite
+# 双写。1439 条 ≈ 1439 次串行 Redis 往返(I/O，等待时释放 GIL)，实测 ~1.8s。
+#
+# 若放默认 asyncio 线程池(min(32, cpu+4)=12 槽)，这条长任务会占住一个槽 ~1.8s，与同池的
+# 延迟敏感交互读(/meta 的 load_conversation_meta)抢线程槽 → resume 落库后前端轮询被拖慢
+# (实测每次 poll 240~513ms、6 次才命中 state=new)。隔到专用池后：交互读不再排在重写之后，
+# 重写 I/O 等待窗内 GIL 空着也能服务交互读。bounded=4 既能让多会话写并行，又限住并发
+# SQLite 写者 / 同时持 GIL 的 AES 突发。
+#
+# 注：这只解“占槽/排队”——重写里的 JSON dump / AES 是纯 CPU 持 GIL，任何换池都治不了，
+# 真正根治要把全量重写降为增量 append-only（改 _write_messages 簿记，风险较大，另行评估）。
+_CONV_PERSIST_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
+    max_workers=4, thread_name_prefix="conv-persist"
+)
+
+
+async def _save_merged_conversation_offpool(r: Any, conv_key: str, conversation: dict) -> None:
+    """把重量级全量 save 丢到专用 bulkhead 池（非默认 asyncio 池），避免与 /meta 等
+    交互读争默认池线程槽。显式 copy_context 让 K_conv / K_agent contextvar 进线程
+    （加密会话逐条加密照常；与 asyncio.to_thread 的语义一致）。"""
+    loop = asyncio.get_running_loop()
+    ctx = contextvars.copy_context()
+    await loop.run_in_executor(
+        _CONV_PERSIST_EXECUTOR,
+        functools.partial(ctx.run, save_merged_conversation, r, conv_key, conversation),
+    )
+
+
 async def _spawn_user_interaction_resume_run(
     user_id: str,
     conversation_id: str,
@@ -4239,13 +4274,30 @@ async def _spawn_user_interaction_resume_run(
 
     加密对话靠调用方（submit 端点，最终来自客户端）现场带上来的 k_conv_wire 提供 K_conv，
     服务端零知识不持久持钥。已有活跃 run 时不起——续跑由那个 run 的工具循环就地处理。
-    """
+
+    ⚠️ 关键：本协程虽由端点 `asyncio.create_task(...)` 拉起，但它紧接着跑的 `load_merged_conversation`
+    + `await chat_stream(...)` 同步前奏（再 load + compaction check + context projection）是纯 CPU/同步
+    redis，会**钉死事件循环**。若不先让一拍，触发它的 /ask/answer · /safety/decision 那条已写好缓冲、
+    待 flush 的 200 响应排在这段同步前奏之后才能落到 socket → 客户端实测到 ~21s 往返。
+    开头 sleep 一小拍把控制权交还事件循环，让那条 200 先 flush 出去（fire-and-forget 真正脱钩），
+    续起 run 的重活在后台慢慢跑，与端点响应延迟解耦。"""
     log = logging.getLogger(__name__)
     if not redis_client_user or not user_id or not conversation_id:
         return
+    # 让触发端点的 HTTP 200 先 flush 再开跑同步前奏（见上）。一小拍足够事件循环把 socket 写出去；
+    # 续起本就是后台异步，多这点延迟无感。
+    await asyncio.sleep(0.05)
     key = f"conversation:{user_id}:{conversation_id}"
     try:
-        conv = hybrid_store.load_merged_conversation(redis_client_user, user_id, conversation_id)
+        # precheck 只读 conv 级 meta（存在性 / encrypted / active_chat_v2_run_id / pending marker），
+        # 不碰任何 message——用 meta-only 加载（同 /meta 端点的 load_conversation_meta），跳过
+        # get_conv_messages 的 SQLite 全表扫描 + 逐条解密。全量 load 对大会话 ~185ms 且与紧随其后
+        # chat_stream 自己的全量 load 重复；这里降到 ~5ms。仍丢线程池（同步 redis/SQLite，别钉死 loop）。
+        conv = await asyncio.to_thread(
+            hybrid_store.load_conversation_meta,
+            redis_client_user, user_id, conversation_id,
+            include_summaries=False,
+        )
         if not conv:
             return
         marker = _get_pending_user_interaction(user_id, conversation_id)
@@ -4280,6 +4332,10 @@ async def _spawn_user_interaction_resume_run(
         conversation_id, bool(k_conv_wire),
     )
     try:
+        # 注意：chat_stream 对 resume_user_interaction 走 chat_v2 分支——它跑完同步前奏
+        # （再 load + compaction check + projection build）后把真正的 agent loop 丢给 _v2_worker
+        # 另一个 task，随即 return StreamingResponse（这里丢弃）。故本 await 的耗时 ≈ chat_stream
+        # 的同步前奏，正是钉死事件循环、卡住端点 200 的那段。
         await chat_stream(
             conversation_id=conversation_id,
             request=body,
@@ -15726,6 +15782,7 @@ async def submit_sensitive_review_decision(
 
     # 挂起/恢复：本轮早已结束，写完决定后自主续起一个 run 把被挂起的工具调用跑完（或回灌拒绝）。
     # 关闭时维持老行为：仍在阻塞的本轮 run 会轮询到这条决定自行解阻塞。
+    # create_task 后立即 return：续起 run 的重活脱钩到后台（且它开头会先 yield 让本响应先 flush）。
     if SUSPEND_RESUME_USER_INPUT:
         asyncio.create_task(
             _spawn_user_interaction_resume_run(user_id, conversation_id, k_conv_wire, k_agent_wire)
@@ -15778,6 +15835,7 @@ async def submit_ask_user_question_answer(
 
     # 挂起/恢复：本轮早已结束，写完答案后自主续起一个 run 把答案作工具结果喂回续跑。
     # 关闭时维持老行为：仍在阻塞的本轮 run 会轮询到答案自行解阻塞。
+    # create_task 后立即 return：续起 run 的重活脱钩到后台（且它开头会先 yield 让本响应先 flush）。
     if SUSPEND_RESUME_USER_INPUT:
         asyncio.create_task(
             _spawn_user_interaction_resume_run(user_id, conversation_id, k_conv_wire, k_agent_wire)
@@ -16195,7 +16253,11 @@ async def chat_stream(
                 )
         
         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 从 hybrid_store 加载对话数据（SQLite source-of-truth）")
-        conversation = hybrid_store.load_merged_conversation(redis_client_user, user_id, conversation_id)
+        # 全量加载（含 SQLite 全表扫描 + 逐条解密）是纯同步重活，丢线程池别钉死事件循环——
+        # 续起/后台自起 run 走这条同步前奏时，会卡住同一 loop 上的其它请求（见 _spawn 注释）。
+        conversation = await asyncio.to_thread(
+            hybrid_store.load_merged_conversation, redis_client_user, user_id, conversation_id
+        )
         if not conversation:
             raise HTTPException(status_code=404, detail="Conversation not found")
         # 本条请求开始前的累计 token（本请求结束后会与 usage_session 合并写入 usage_stats）
@@ -16746,7 +16808,9 @@ async def chat_stream(
                 parts.append(f"{k}={v}")
             return "; ".join(parts) if parts else ""
 
-        llm_messages = build_llm_messages_with_context_projection(
+        # 读时投影裁剪是 O(n) 纯 CPU，丢线程池别钉死事件循环（与上面的全量 load 同理）。
+        llm_messages = await asyncio.to_thread(
+            build_llm_messages_with_context_projection,
             messages,
             conversation,
             format_metadata=_format_message_metadata,
@@ -17099,7 +17163,7 @@ async def chat_stream(
                             f"[{request_id}] {get_time_offset(request_start_time)} --- 步骤 {step + 1}/{MAX_STEPS} ---"
                         )
                     logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 调用LLM API，消息数量: {len(llm_messages)}")
-                    
+
                     # 从 Redis 刷新会话级字段（已打开工具包、设备绑定等），canonical 消息仍以闭包内 messages 为准
                     try:
                         _merge_conv_meta_from_redis_meta_key(conversation, redis_client_user, key)
@@ -17288,7 +17352,12 @@ async def chat_stream(
                                                 f"resume_user_interaction: 复原 {len(_restored_tcs)} 个并行预测 tool_call 到 host assistant"
                                             )
                                 # 重建 llm_messages：messages 已补回挂起 tool_call 的结果（+ 可能复原的并行预测 tool_call）。
-                                llm_messages = build_llm_messages_with_context_projection(
+                                # 读时投影是 O(n) 纯 CPU，与 prelude 的 build_llm_messages 同款丢线程池——这段 resume
+                                # 重入跑在 worker step-0、整段同步压在事件循环上，是 active_run 落库后 meta 轮询卡
+                                # ~1.6s 的两大主因之一（另一为下面的 save_merged_conversation）。to_thread 会 copy
+                                # contextvars（K_conv/K_agent 随之进线程），加密投影照常工作。
+                                llm_messages = await asyncio.to_thread(
+                                    build_llm_messages_with_context_projection,
                                     messages,
                                     conversation,
                                     format_metadata=_format_message_metadata,
@@ -17306,7 +17375,13 @@ async def chat_stream(
                                 try:
                                     conversation["messages"] = messages
                                     conversation["updated_at"] = datetime.now().isoformat()
-                                    save_merged_conversation(redis_client_user, key, conversation)
+                                    # 全量 save（redis + SQLite dual-write，加密会话逐条加密）是 O(n) 重活，
+                                    # 实测大会话 ~1.8s。走专用 bulkhead 池而非默认 asyncio 池——否则会占住默认
+                                    # 池线程槽，拖慢同池的 /meta 轮询（resume 落库后前端要 6 次 poll 才见 state=new）。
+                                    # 仍 await（保证落库顺序，绝不与后续 step 的全量 save 乱序 → 短列表覆盖长列表）。
+                                    await _save_merged_conversation_offpool(
+                                        redis_client_user, key, conversation
+                                    )
                                 except Exception:
                                     pass
                                 try:
