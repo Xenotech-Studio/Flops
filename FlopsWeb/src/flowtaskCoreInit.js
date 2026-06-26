@@ -20,6 +20,7 @@ import {
     peekUserInfo,
 } from './userSystem';
 import { uploadFileToURL } from './apis/file_to_url.js';
+import TaskFileCard from './components/TaskFileCard.jsx';
 
 const FLOWTASK_BASE = '/api/flowtask';
 
@@ -252,6 +253,7 @@ configureFlowTaskCore({
     requestUserInfo,
     fetchUserCandidates,
     fetchUserProjects,
+    FileCard: TaskFileCard,
 });
 
 export { taskApi, getMutationHeaders };
