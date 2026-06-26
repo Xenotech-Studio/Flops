@@ -15274,9 +15274,22 @@ async def get_conversation(
     out = dict(conversation)
     if _conversation_messages_are_ciphertext_only(conversation.get("messages")):
         # E2E 会话只读快照无 K_conv：content 全是定长占位符，server 解不开密文 → 绝不在占位符
-        # 上算 verbatim tail 冒充正文 token 数。标记不可用，客户端改用 chat_stream（有 K_conv，
-        # 在真明文上算）经 SSE 下发并缓存的 context_projection_l1。
-        out["context_projection_l1"] = {"plaintext_available": False}
+        # 上算 verbatim tail 冒充正文 token 数。优先回 chat_stream 上次在真明文上算完、落库的纯数字
+        # 投影快照（context_projection_snapshot，只含 token/char 数字、无任何正文），标 source=snapshot
+        # + as_of 时间戳供客户端展示「截至…」。对话从未发过消息 / 快照还没落地 → 退回 plaintext_available
+        # False，客户端再用 SSE 缓存（lastGoodProjectionRef）兜底。
+        _proj_snap = conversation.get("context_projection_snapshot")
+        if isinstance(_proj_snap, dict) and (
+            _proj_snap.get("total_projection_tokens") is not None
+            or _proj_snap.get("verbatim_tail_l1_chars") is not None
+        ):
+            _proj_out = {k: v for k, v in _proj_snap.items() if k != "as_of"}
+            _proj_out["plaintext_available"] = False
+            _proj_out["source"] = "snapshot"
+            _proj_out["as_of"] = _proj_snap.get("as_of")
+            out["context_projection_l1"] = _proj_out
+        else:
+            out["context_projection_l1"] = {"plaintext_available": False}
     else:
         _primary_sizes = _estimate_chat_primary_system_prompt_sizes(redis_client_user, user_id, conversation)
         _tools_sizes = _estimate_chat_tools_schema_l1_sizes(redis_client_user, user_id, conversation)
@@ -16832,6 +16845,17 @@ async def chat_stream(
                         model_id=main_model_for_compress or str(conversation.get("model") or ""),
                     )
                     _proj_l1["plaintext_available"] = True
+                    # 纯数字投影落库：把本次算出的投影（只含 builder 产出的 token/char 数字字段，
+                    # 绝无任何正文）写进对话 meta 的 context_projection_snapshot。E2E 只读 GET 无
+                    # K_conv、解不开密文，据此快照直接回数字环，不必解密。随本 run 末尾
+                    # save_merged_conversation 一并落 Redis 根 meta + SQLite（见 _meta_for_persistence
+                    # 黑名单只剔 messages/summaries，其余字段透传）。每次发消息都刷新一次。
+                    try:
+                        _proj_snap = {k: v for k, v in _proj_l1.items() if k != "plaintext_available"}
+                        _proj_snap["as_of"] = datetime.now().isoformat()
+                        conversation["context_projection_snapshot"] = _proj_snap
+                    except Exception:
+                        pass
                     yield f"data: {json.dumps({'type': 'context_projection_l1', 'conversation_id': conversation_id, 'context_projection_l1': _proj_l1}, ensure_ascii=False)}\n\n"
                 except Exception as _proj_emit_err:
                     logger.debug(

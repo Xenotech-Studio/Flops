@@ -2339,9 +2339,12 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     lastGoodProjectionRef.current = null;
   }, [conversationId]);
 
-  /** 投影是否「可用」（chat_stream 在真明文上算的真值；非 E2E 占位符兜底）。 */
+  /** 投影是否「可用」（chat_stream 在真明文上算的真值；非 E2E 占位符兜底）。
+   * source==='snapshot'：E2E 会话 GET 回的纯数字投影快照（server 上次发消息时落库），
+   * plaintext_available 为 false 但字段完整，仍视为可用（不必有 K_conv）。 */
   const projectionIsUsable = useCallback((p) => {
-    if (!p || typeof p !== 'object' || p.plaintext_available === false) return false;
+    if (!p || typeof p !== 'object') return false;
+    if (p.source !== 'snapshot' && p.plaintext_available === false) return false;
     return (
       Number.isFinite(Number(p.total_projection_tokens)) ||
       Number.isFinite(Number(p.verbatim_tail_l1_chars))
