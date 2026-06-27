@@ -765,6 +765,73 @@ def _append_messages_incremental(
     return True
 
 
+def _write_messages_prefix_trim(
+    r: Any,
+    user_id: str,
+    conversation_id: str,
+    messages: List[Any],
+    *,
+    unchanged_prefix_len: int,
+    pipe: Any = None,
+    encrypted: bool = False,
+) -> bool:
+    """前缀截断 / 尾段编辑快路径（regenerate 主场景）。
+
+    **调用方语义契约**：``messages[0:K]``（K=unchanged_prefix_len）与当前已存储的前 K 条
+    **内容完全一致**——本轮只截断了尾部、并/或只改动了 ``[K:]`` 段（典型：plain regenerate
+    截断 → K=len(messages)；编辑后 regenerate → K=被改 user 消息的下标，其后是改动正文 +
+    新增 isMeta）。在此前提下，``[0:K]`` 的 Redis body / SQLite 行已经正确，无需 re-encrypt +
+    ratchet GET + upsert，**整段跳过**；只做：
+
+      - 重建 message_order = 全部 incoming id（``[0:K]`` body 不动，仅恢复顺序；``[K:]`` 现写）
+      - 写 ``[K:n_in]`` 这段变更 / 新增消息（_persist_one_message，与全量重写字节一致）
+      - SQLite orphan trim 到 incoming（删掉被截断的尾巴行）
+
+    返回 True=走了快路径；False=前提不满足（含非 dict / K 越界 / ``[0:K]`` id 与已存储前缀
+    不匹配）→ 调用方回退全量 ``_write_messages``。所有 False 判据都在任何写之前返回，pipe
+    保持干净。
+
+    安全性：id 前缀校验只能挡住"K 指向了与已存储不同的消息序列"这类误用；它**挡不住**
+    "调用方谎称某条 in-place 改了正文的消息仍属 unchanged 前缀"——所以 K 必须由调用方按
+    "本轮实际改了哪些"如实计算（见 server.py regenerate 落点）。
+    """
+    if any(not isinstance(m, dict) for m in messages):
+        return False  # 非全 dict：下标对齐不可靠，回退全量
+    n_in = len(messages)
+    K = unchanged_prefix_len
+    if not isinstance(K, int) or isinstance(K, bool) or K < 0 or K > n_in:
+        return False
+    exe = pipe or r
+    order_k = message_order_key(user_id, conversation_id)
+    try:
+        raw_ids = r.lrange(order_k, 0, -1)  # 一次同步读，拿已存 canonical id 序
+    except Exception:
+        return False
+    stored_ids = [(_decode_redis(x) or "") for x in raw_ids]
+    if K > len(stored_ids):
+        return False  # 声称 unchanged 的前缀比已存储还长 → 不可能，回退全量
+    incoming_ids = [m.get("_msg_id") for m in messages]
+    for i in range(K):
+        if not incoming_ids[i] or incoming_ids[i] != stored_ids[i]:
+            return False  # [0:K] 不是已存储严格前缀 → body 不对应，回退全量（安全）
+    kconv = get_active_kconv() if encrypted else None
+    # 重建顺序：先清，再 rpush 不变前缀 id（body 不重写），随后 _persist_one_message 现写尾段
+    exe.delete(order_k)
+    if K > 0:
+        exe.rpush(order_k, *incoming_ids[:K])
+    prev_id: Optional[str] = incoming_ids[K - 1] if K > 0 else None
+    for idx in range(K, n_in):
+        prev_id = _persist_one_message(
+            r, exe, order_k, user_id, conversation_id, messages[idx], idx, prev_id, encrypted, kconv
+        )
+    # [K:] 段 _persist 可能为新消息生成并回写 _msg_id，故循环后再收集 canonical 全集。
+    canonical_ids = [
+        m.get("_msg_id") for m in messages if isinstance(m.get("_msg_id"), str) and m.get("_msg_id")
+    ]
+    _hs_trim_orphan_msgs(conversation_id, canonical_ids)
+    return True
+
+
 def _write_messages(
     r: Any,
     user_id: str,
@@ -1142,8 +1209,17 @@ def pop_root_meta_skill_user_injection(r: Any, conv_key: str) -> Optional[str]:
     return s if s else None
 
 
-def save_merged_conversation(r: Any, conv_key: str, merged: dict) -> None:
-    """将合并态对话写回 Redis（根 meta + 分条 message + compaction）。"""
+def save_merged_conversation(
+    r: Any, conv_key: str, merged: dict, *, unchanged_prefix_len: Optional[int] = None,
+) -> None:
+    """将合并态对话写回 Redis（根 meta + 分条 message + compaction）。
+
+    ``unchanged_prefix_len``：调用方可选断言"``messages[0:K]`` 与已存储前 K 条内容完全一致、
+    本轮只动了 ``[K:]`` 段 / 截断了尾部"。提供且增量开关开时走 ``_write_messages_prefix_trim``
+    前缀截断快路径（跳过不变前缀的 re-encrypt + ratchet + upsert，O(改动+新增)），典型用于
+    regenerate 截断 / 编辑后重生。None=不声明 → 沿用纯追加自动探测 + 非追加全量重写（旧行为）。
+    K 必须如实反映"哪些前缀真没变"——谎报会持久化陈旧正文（见函数内安全性说明）。
+    """
     parsed = parse_conversation_key(conv_key)
     if not parsed:
         raise ValueError(f"invalid conversation key: {conv_key}")
@@ -1167,7 +1243,17 @@ def save_merged_conversation(r: Any, conv_key: str, merged: dict) -> None:
     # 默认关；开关 + leaf_msg_id 维护一起 gate，关时与改前字节一致。
     _incr_on = _incremental_msg_write_enabled(r)
     took_fast = False
-    if _incr_on:
+    if _incr_on and unchanged_prefix_len is not None:
+        # 前缀截断 / 尾段编辑快路径：调用方明确声明不变前缀长度时优先尝试。
+        try:
+            took_fast = _write_messages_prefix_trim(
+                r, user_id, conversation_id, messages,
+                unchanged_prefix_len=unchanged_prefix_len, pipe=pipe, encrypted=encrypted,
+            )
+        except Exception:
+            logger.warning("prefix-trim write failed, falling back to full rewrite", exc_info=False)
+            took_fast = False
+    if _incr_on and not took_fast:
         try:
             took_fast = _append_messages_incremental(
                 r, user_id, conversation_id, messages, pipe=pipe, encrypted=encrypted
