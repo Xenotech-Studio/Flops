@@ -631,7 +631,7 @@ async def doc_create_from_md_handler(
         "doc_id": doc_id,
         "message": "已创建文档并写入初始 Markdown。",
     }
-    for k in ("affected_block_ids", "affected_blocks"):
+    for k in ("affected_block_ids", "affected_blocks", "snapshot_id"):
         if k in imp:
             out[k] = imp[k]
     return truncate_tool_output(out)
@@ -1381,6 +1381,9 @@ async def doc_edit_as_md_handler(
     out["affected_block_ids"] = ab if isinstance(ab, list) else []
     abx = imp.get("affected_blocks")
     out["affected_blocks"] = abx if isinstance(abx, list) else []
+    sid = imp.get("snapshot_id")
+    if isinstance(sid, str) and sid:
+        out["snapshot_id"] = sid
     out["change_digest"] = _markdown_change_digest(content, actual_old, spec["new_string"])
     if advisory:
         out["warnings"] = [advisory]
@@ -1456,6 +1459,9 @@ async def doc_patch_as_md_handler(
     out["affected_block_ids"] = ab if isinstance(ab, list) else []
     abx = imp.get("affected_blocks")
     out["affected_blocks"] = abx if isinstance(abx, list) else []
+    sid = imp.get("snapshot_id")
+    if isinstance(sid, str) and sid:
+        out["snapshot_id"] = sid
     out["change_digests"] = change_digests
     if warnings:
         out["warnings"] = warnings
