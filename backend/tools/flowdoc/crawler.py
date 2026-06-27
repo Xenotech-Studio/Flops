@@ -135,6 +135,7 @@ async def crawl_import_to_doc(
         {"action": "get_attribute", "selector": "#tools-import-status", "name": "data-status", "stop_on_error": False},
         {"action": "get_attribute", "selector": "#tools-import-status", "name": "data-affected-block-ids", "stop_on_error": False},
         {"action": "get_attribute", "selector": "#tools-import-status", "name": "data-affected-blocks", "stop_on_error": False},
+        {"action": "get_attribute", "selector": "#tools-import-status", "name": "data-snapshot-id", "stop_on_error": False},
         {"action": "inner_text", "selector": "#tools-import-status", "stop_on_error": False},
     ]
     try:
@@ -164,9 +165,13 @@ async def crawl_import_to_doc(
                 return parsed if isinstance(parsed, list) else []
             except json.JSONDecodeError:
                 return []
-        return {
+        sid = val(7)
+        out = {
             "success": True,
             "affected_block_ids": _parse_list(val(5)),
             "affected_blocks": _parse_list(val(6)),
         }
-    return {"success": False, "error": (val(7) or "未知错误").replace("错误: ", "").strip()}
+        if isinstance(sid, str) and sid:
+            out["snapshot_id"] = sid
+        return out
+    return {"success": False, "error": (val(8) or "未知错误").replace("错误: ", "").strip()}
