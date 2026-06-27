@@ -15977,10 +15977,7 @@ async def chat_stream(
     # 通过 SSE step_timings / step_timings_final 事件把各步骤相对函数入口的耗时推给客户端，
     # 与 Desktop 端计时器配合定位「首个 SSE 事件 → 首 token」之间的服务器侧黑洞。
     _timing_t0 = time.monotonic()
-    _timing_enabled = bool(
-        isinstance(request, dict)
-        and str(request.get("regenerate_after_task_id") or "").strip()
-    )
+    _timing_enabled = True  # 所有 chat 请求都开启 timing（普通发送/regenerate/internal_resume）
     _step_timings: Dict[str, int] = {}
     def _mark_timing(_label: str) -> None:
         if _timing_enabled:
@@ -17938,53 +17935,6 @@ async def chat_stream(
                             )
                         # ── end sanitize ─────────────────────────────────
 
-                        # ── 临时诊断：把 wire dump 到文件，定位 orphan tool 错误 ──
-                        try:
-                            import os as _diag_os
-                            import time as _diag_time
-                            _wire = _completion_kw.get("messages")
-                            if isinstance(_wire, list):
-                                _diag_dir = "/tmp/flops_wire_dumps"
-                                _diag_os.makedirs(_diag_dir, exist_ok=True)
-                                _diag_path = (
-                                    f"{_diag_dir}/wire_{conversation_id[:12]}_{chat_run_id[:8]}_{int(_diag_time.time())}.json"
-                                )
-                                # 只保留 role / tool_call_id / tool_calls / content_preview
-                                _snap = []
-                                for _wi, _wm in enumerate(_wire):
-                                    if not isinstance(_wm, dict):
-                                        continue
-                                    _r = _wm.get("role")
-                                    _c = _wm.get("content")
-                                    _cprev = (
-                                        _c[:120] if isinstance(_c, str)
-                                        else (json.dumps(_c, ensure_ascii=False)[:120] if _c is not None else None)
-                                    )
-                                    _tcs = _wm.get("tool_calls")
-                                    _tcids = [
-                                        _t.get("id") for _t in (_tcs or [])
-                                        if isinstance(_t, dict)
-                                    ] if isinstance(_tcs, list) else None
-                                    _snap.append({
-                                        "i": _wi,
-                                        "role": _r,
-                                        "tool_call_id": _wm.get("tool_call_id"),
-                                        "assistant_tool_call_ids": _tcids,
-                                        "content_preview": _cprev,
-                                    })
-                                with open(_diag_path, "w") as _f:
-                                    json.dump(_snap, _f, ensure_ascii=False, indent=2)
-                                import logging as _diag_log
-                                _diag_log.getLogger("flops.wire.dump").warning(
-                                    "WIRE DUMP: conv=%s run_id=%s wire_len=%d → %s",
-                                    conversation_id, chat_run_id, len(_wire), _diag_path,
-                                )
-                        except Exception as _e:
-                            import logging as _diag_log
-                            _diag_log.getLogger("flops.wire.dump").warning(
-                                "WIRE DUMP failed: %s", _e,
-                            )
-                        # ── end diag ─────────────────────────────────────
                         if not _timing_step_emitted:
                             _timing_step_emitted = True
                             _mark_timing("llm_call_start")
