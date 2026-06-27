@@ -504,6 +504,20 @@ def get_time_offset(start_time):
     offset = time.time() - start_time
     return f"+{offset:.3f}s"
 
+
+def _is_decrypt_probe_enabled() -> bool:
+    """「投影后解密」实测探针开关。热加载进程不必重启即可切换：
+    - 环境变量 FLOPS_DECRYPT_PROBE truthy，或
+    - backend/.decrypt_probe 哨兵文件存在（每请求实时 stat，便于 touch/rm 即时生效）。
+    关闭时 chat_stream 加密对话走原 load(decrypt=True) 一次性全解，与历史零差异。"""
+    try:
+        _env = (os.getenv("FLOPS_DECRYPT_PROBE", "") or "").strip().lower()
+        if _env not in ("", "0", "false", "no", "off"):
+            return True
+        return (Path(__file__).resolve().parent / "backend" / ".decrypt_probe").exists()
+    except Exception:
+        return False
+
 # -------------------- Tool System --------------------
 # 每轮用户消息内 LLM↔工具循环最大步数。负数（通常为 -1）表示不限制。
 # 可在 config.py 中设置 FLOPS_AGENT_MAX_STEPS 覆盖（例如 10）。
@@ -6209,8 +6223,12 @@ def _apply_regenerate_user_message_replace(
     flops_refs_meta: List[Dict[str, Any]],
     *,
     active_device_id: str,
-) -> None:
-    """重新回答时若请求携带 message：就地替换截断后最后一条非 isMeta user 的正文与 metadata，并重建紧随其后的 isMeta（附件、资源引用）。"""
+) -> int:
+    """重新回答时若请求携带 message：就地替换截断后最后一条非 isMeta user 的正文与 metadata，并重建紧随其后的 isMeta（附件、资源引用）。
+
+    返回 ``last_real``——被就地改正文的那条 user 消息下标。它同时是"本轮未改动前缀"的长度
+    K（``messages[0:last_real]`` 全部原封不动，``[last_real]`` 正文被换、其后是新建 isMeta），
+    供 save 的前缀截断快路径用（见 store._write_messages_prefix_trim）。"""
     last_real: Optional[int] = None
     for i in range(len(messages) - 1, -1, -1):
         m = messages[i]
@@ -6254,6 +6272,7 @@ def _apply_regenerate_user_message_replace(
                 "isMeta": True,
             }
         )
+    return last_real
 
 
 def _client_chat_message_nonempty(message: Any) -> bool:
@@ -15953,6 +15972,20 @@ async def chat_stream(
     request_start_time = time.time()
     client_ip = _get_client_ip_from_request(http_request)
     session_log_file = None
+    # ── regenerate timing 埋点 ────────────────────────────────────────────
+    # 仅 regenerate 请求（带 regenerate_after_task_id）开启，避免生产全量请求带开销。
+    # 通过 SSE step_timings / step_timings_final 事件把各步骤相对函数入口的耗时推给客户端，
+    # 与 Desktop 端计时器配合定位「首个 SSE 事件 → 首 token」之间的服务器侧黑洞。
+    _timing_t0 = time.monotonic()
+    _timing_enabled = bool(
+        isinstance(request, dict)
+        and str(request.get("regenerate_after_task_id") or "").strip()
+    )
+    _step_timings: Dict[str, int] = {}
+    def _mark_timing(_label: str) -> None:
+        if _timing_enabled:
+            _step_timings[_label] = int((time.monotonic() - _timing_t0) * 1000)
+    # ──────────────────────────────────────────────────────────────────────
     # 加密对话用 contextvar 透传 K_conv 给 store.py；这里先 None 占位，让外层 except
     # 能无脑 reference 而不撞 NameError（异常可能发生在 K_conv 初始化之前的任何点）
     _kconv_token = None
@@ -16061,6 +16094,7 @@ async def chat_stream(
                     raise
                 except Exception as e:
                     raise HTTPException(status_code=400, detail=f"K_conv decrypt failed: {e}")
+        _mark_timing("kconv_ready")
 
         # 加密 agent 同理：bound agent encrypted=True 时 body 必须带 k_agent_wire。
         # 跟 K_conv 独立的一把（K_agent 是 per-agent 长期密钥；多个 conv 共享同一 K_agent）。
@@ -16194,16 +16228,70 @@ async def chat_stream(
                 )
         
         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 从 hybrid_store 加载对话数据（SQLite source-of-truth）")
-        conversation = hybrid_store.load_merged_conversation(redis_client_user, user_id, conversation_id)
+        # ── 「投影后解密」实测探针 ────────────────────────────────────────────
+        # 默认关闭 → 生产路径与历史完全一致（load decrypt=True 一次性全解）。
+        # 打开方式（热加载进程无需重启）：在 backend/ 下 `touch .decrypt_probe`，或设
+        # 环境变量 FLOPS_DECRYPT_PROBE=1。打开后对**加密对话**走「先不解密加载 → 量 load
+        # 耗时 → 全量解密 → 量解密耗时」，并保留一份密文快照，待投影定出存活窗后再量
+        # 「只解密存活消息」耗时。三个墙钟数字写日志，用户做一次 regenerate 后即可读出。
+        _decrypt_probe = bool(_conv_encrypted_flag) and _is_decrypt_probe_enabled()
+        _cipher_snapshot = None   # 密文消息快照（仅 probe 命中时非 None）
+        _probe_kconv = _kconv_bytes if _decrypt_probe else None
+        if _decrypt_probe and _probe_kconv is not None:
+            _t_load = time.monotonic()
+            conversation = hybrid_store.load_merged_conversation(
+                redis_client_user, user_id, conversation_id, decrypt=False
+            )
+            _load_ms = (time.monotonic() - _t_load) * 1000.0
+            if conversation is not None:
+                _cipher_snapshot = conversation.get("messages", []) or []
+                _n_total = len(_cipher_snapshot)
+                _t_dec = time.monotonic()
+                conversation["messages"] = hybrid_store.decrypt_loaded_messages(
+                    _cipher_snapshot, encrypted=True, kconv=_probe_kconv
+                )
+                _dec_ms = (time.monotonic() - _t_dec) * 1000.0
+                logger.info(
+                    f"[{request_id}] {get_time_offset(request_start_time)} "
+                    f"[decrypt-probe] load(no-decrypt)={_load_ms:.0f}ms · "
+                    f"full-decrypt={_dec_ms:.0f}ms over {_n_total} msgs"
+                )
+            else:
+                _cipher_snapshot = None
+        else:
+            # to_thread：SQLite 扫描 + 全量解密（2600 条 ~360ms）原本同步阻塞事件循环，
+            # 并发请求时会卡住其它流的 SSE。丢线程池后单请求延迟不变、但不再独占循环。
+            # contextvars（K_conv/K_agent）由 asyncio.to_thread 自动 copy_context → 解密照常；
+            # SQLite 连接是 threading.local + check_same_thread=False + WAL，worker 线程各持己连，安全。
+            conversation = await asyncio.to_thread(
+                hybrid_store.load_merged_conversation, redis_client_user, user_id, conversation_id
+            )
         if not conversation:
             raise HTTPException(status_code=404, detail="Conversation not found")
+        _mark_timing("load_done")
         # 本条请求开始前的累计 token（本请求结束后会与 usage_session 合并写入 usage_stats）
         usage_stats_at_request_start = conversation.get("usage_stats")
-        # Flops 与 FlowDoc 用户系统互通：用当前请求的 Flops 登录凭证作为 FlowDoc 认证，供本流内工具调用使用
+        # Flops 与 FlowDoc 用户系统互通：用当前请求的 Flops 登录凭证作为 FlowDoc 认证，供本流内工具调用使用。
+        # 前台工具调用直接走 live header（_get_flowdoc_config(flops_authorization=...)）；这里落进 meta 仅供
+        # 后台/自主 run 无 live header 时回退读取（flowdoc_gate.py）。每条对话每轮都设、与 FlowDoc 是否被用无关。
         flops_auth = (http_request.headers.get("Authorization") or "").strip()
         if flops_auth:
-            conversation["flowdoc_auth_header"] = flops_auth
-            save_merged_conversation(redis_client_user, key, conversation)
+            conversation["flowdoc_auth_header"] = flops_auth  # in-memory：本请求工具直接用
+            # 仅 meta 字段，**不用 save_merged_conversation**——那条会把全部消息走 _write_messages 全量重写
+            # （meta-only 改动落进 n_in==n_stored 慢路径，2576 条≈3.3s）。照 11878 同款模式直接补丁根 meta key；
+            # token 每轮相同，值未变则整次写跳过 → 普通对话近乎零成本。
+            try:
+                _raw_fd_meta = redis_client_user.get(key)
+                if _raw_fd_meta:
+                    _fd_meta = json.loads(
+                        _raw_fd_meta.decode("utf-8") if isinstance(_raw_fd_meta, bytes) else _raw_fd_meta
+                    )
+                    if isinstance(_fd_meta, dict) and (_fd_meta.get("flowdoc_auth_header") or "") != flops_auth:
+                        _fd_meta["flowdoc_auth_header"] = flops_auth
+                        redis_client_user.set(key, json.dumps(_fd_meta, ensure_ascii=False))
+            except Exception as _fd_err:
+                logger.warning(f"[{request_id}] flowdoc_auth_header meta-only write failed: {_fd_err}")
+        _mark_timing("flowdoc_save_done")
 
         # 可选：宿主上下文（FlowDoc CoWriter / 未来 FlopsWeb 手动 CoWriter），写入会话并进入 system 运行时简报
         _raw_client_ctx = request.get("client_context")
@@ -16317,11 +16405,15 @@ async def chat_stream(
             conversation["messages"] = messages
             conversation["opened_tool_packages"] = _replay_opened_tool_packages_from_messages(messages)
             conversation["updated_at"] = datetime.now().isoformat()
-            save_merged_conversation(redis_client_user, key, conversation)
+            # 纯截断（只 slice、无 in-place 改正文）→ 保留消息全不变 → 前缀截断快路径。
+            save_merged_conversation(
+                redis_client_user, key, conversation, unchanged_prefix_len=len(messages),
+            )
             logger.info(
                 f"[{request_id}] {get_time_offset(request_start_time)} "
                 f"regenerate_after_task_id 截断至 {len(messages)} 条（drop_users={drop_users}）"
             )
+            _mark_timing("regen_truncate_done")
         if regenerate and not regen_task_id:
             # 重新回答：截断到指定 user 消息（含）之后，再重新生成。after_user_index 为 0-based 的第几条 user 消息（0=第1条）
             after_user_index = request.get("after_user_index")
@@ -16431,14 +16523,19 @@ async def chat_stream(
                 last_user_idx = _extend_slice_include_following_is_meta_user(messages, last_user_idx)
                 messages = messages[: last_user_idx + 1]
                 logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 已截断至最后一条 user 消息，当前消息数: {len(messages)}")
+            # 前缀截断快路径用：本轮未改动的前缀长度 K。
+            # plain regenerate（仅截断，无编辑）→ 全部保留消息原封不动 → K=len(messages)。
+            # 编辑后 regenerate → 由 replace 返回被改 user 下标（其前全不动）。
+            _regen_unchanged_prefix_len: Optional[int] = None
             if raw_client_message is not None:
-                _apply_regenerate_user_message_replace(
+                _edited_idx = _apply_regenerate_user_message_replace(
                     messages,
                     message,
                     flops_attachment_meta,
                     flops_refs_meta,
                     active_device_id=active_device_id,
                 )
+                _regen_unchanged_prefix_len = _edited_idx
                 _nu = sum(
                     1
                     for m in messages
@@ -16476,7 +16573,15 @@ async def chat_stream(
                 _last_user_content = _extract_text_from_message_content(messages[-1].get("content") or "")
                 logger.info(f"[{request_id}] {get_time_offset(request_start_time)} [用户消息全文-重新生成]\n{_last_user_content}")
             conversation["updated_at"] = datetime.now().isoformat()
-            save_merged_conversation(redis_client_user, key, conversation)
+            if _regen_unchanged_prefix_len is None:
+                # plain regenerate（无编辑）：只截断尾部，保留消息全部原封不动 → 整段不变前缀。
+                _regen_unchanged_prefix_len = len(messages)
+            # 前缀截断快路径：不变前缀 [0:K] 跳过 re-encrypt + ratchet + upsert，只 trim 尾巴 +
+            # 写改动/新增段 + meta，省掉 2500+ 条全量重写的 ~3.3s（见 store._write_messages_prefix_trim）。
+            save_merged_conversation(
+                redis_client_user, key, conversation,
+                unchanged_prefix_len=_regen_unchanged_prefix_len,
+            )
         elif continue_agent:
             if not is_chat_v2:
                 raise HTTPException(status_code=400, detail="continue_agent is only supported on chat_v2")
@@ -16657,13 +16762,24 @@ async def chat_stream(
         # 对话内上下文压缩（可选）：与逐条 messages 共存，仅影响下方 LLM 投影。
         # 软上限：超过则异步派发压缩（已有任务则跳过）；硬上限：须排空压缩后再调主模型。
         main_model_for_compress = get_conversation_model(user_id, conversation)
-        _primary_sizes = _estimate_chat_primary_system_prompt_sizes(redis_client_user, user_id, conversation)
+        # to_thread：两个估算函数同步构建整套 system prompt + 41 个 tools schema（含若干 Redis 读）
+        # 只为量 char/token 尺寸，是 CPU+IO 阻塞段。丢线程池不卡事件循环；顺序不变（仍先估算后 repair，
+        # repair 依赖估算出的 _primary_cc/_tools_cc）。Redis 客户端连接池线程安全。
+        _primary_sizes = await asyncio.to_thread(
+            _estimate_chat_primary_system_prompt_sizes, redis_client_user, user_id, conversation
+        )
         _primary_cc = _primary_sizes[0] if _primary_sizes else 0
         _primary_tok = _primary_sizes[1] if _primary_sizes else None
-        _tools_sizes = _estimate_chat_tools_schema_l1_sizes(redis_client_user, user_id, conversation)
+        _tools_sizes = await asyncio.to_thread(
+            _estimate_chat_tools_schema_l1_sizes, redis_client_user, user_id, conversation
+        )
         _tools_cc = _tools_sizes[0] if _tools_sizes else 0
         _tools_tok = _tools_sizes[1] if _tools_sizes else None
-        _cc_dirty = repair_stale_context_summary(
+        _mark_timing("estimates_done")
+        # repair 是纯 CPU（_compute_tool_tiers + suffix 计数 over in-memory messages），同步阻塞；
+        # 丢线程池。就地改 conversation（active_context_summary_id），await 期间主协程挂起、无并发改。
+        _cc_dirty = await asyncio.to_thread(
+            repair_stale_context_summary,
             conversation,
             primary_system_l1_chars=_primary_cc,
             tools_schema_l1_chars=_tools_cc,
@@ -16746,7 +16862,11 @@ async def chat_stream(
                 parts.append(f"{k}={v}")
             return "; ".join(parts) if parts else ""
 
-        llm_messages = build_llm_messages_with_context_projection(
+        # to_thread：build_llm_messages 是发 LLM 前最重的同步 CPU 块（内含 repair 第 2 遍 +
+        # _compute_tool_tiers + 全量 expand/读时裁剪 over 投影窗），同步会独占事件循环。丢线程池。
+        # _format_message_metadata 闭包在 worker 线程被调用安全（纯函数、不碰 loop / 不依赖 contextvar）。
+        llm_messages = await asyncio.to_thread(
+            build_llm_messages_with_context_projection,
             messages,
             conversation,
             format_metadata=_format_message_metadata,
@@ -16756,13 +16876,50 @@ async def chat_stream(
         )
         if inject_zwsp_user_for_llm:
             llm_messages = list(llm_messages) + [{"role": "user", "content": "\u200b"}]
+        _mark_timing("llm_messages_done")
         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 准备发送给LLM的消息数量: {len(llm_messages)}")
+        # ── 「投影后解密」实测探针（续）：只解密存活窗 ───────────────────────────
+        # 投影已跑完 → active 摘要的 covers_exclusive_end 即压缩切分点；尾部
+        # [tail_start, L) 才是真正进 LLM 的存活消息（外加 ≤K 条 reinject，量级可忽略）。
+        # 在密文快照上只解这部分，量出墙钟——就是「投影后解密」方案能省到的下限耗时，
+        # 用以判断是否还需并行解密。仅 probe 命中时跑，失败不影响主流程。
+        if _decrypt_probe and _cipher_snapshot is not None and _probe_kconv is not None:
+            try:
+                from conversation_system.compress import (
+                    _get_active_summary as _probe_active_summary,
+                    _adjust_tail_start_for_tool_protocol as _probe_adjust_tail,
+                )
+                from conversation_system.message_crypto import decrypt_message_for_use as _probe_decrypt
+                _snap_n = len(_cipher_snapshot)
+                _active = _probe_active_summary(conversation)
+                _end_exc = _active.get("covers_exclusive_end") if isinstance(_active, dict) else None
+                if isinstance(_end_exc, int) and 0 <= _end_exc <= _snap_n:
+                    _tail_start = _probe_adjust_tail(_cipher_snapshot, _end_exc)
+                else:
+                    _tail_start = 0  # 无有效 active 摘要 → 全量 verbatim，存活 = 全部
+                _survivors = _cipher_snapshot[_tail_start:]
+                _t_sv = time.monotonic()
+                for _sm in _survivors:
+                    _probe_decrypt(_sm, _probe_kconv)
+                _sv_ms = (time.monotonic() - _t_sv) * 1000.0
+                logger.info(
+                    f"[{request_id}] {get_time_offset(request_start_time)} "
+                    f"[decrypt-probe] survivors-only decrypt={_sv_ms:.0f}ms over "
+                    f"{len(_survivors)} msgs (tail_start={_tail_start}/{_snap_n})"
+                )
+            except Exception as _probe_err:
+                logger.warning(f"[{request_id}] [decrypt-probe] survivors decrypt failed: {_probe_err}")
         # 本次用户发送/重新回答对应的单次 run id（与 chat_v2 的 v2_run 一致，并写入 usage_runs）
         # internal_resume：复用上一进程被中断时的旧 run_id，让前端 subscribe_only 能续上原 buffer。
         chat_run_id = internal_resume_run_id if internal_resume else uuid.uuid4().hex
         
         async def generate_response():
             nonlocal conversation, messages, llm_messages
+            # regenerate timing：step 循环跨多轮 LLM call，用 generate_response 作用域的 guard
+            # 保证首个 litellm 调用、首 thinking token、首文字 token 各只埋点 / 推送一次。
+            _timing_step_emitted = False
+            _timing_first_thinking_marked = False
+            _timing_first_text_marked = False
             assistant_message = ""
             # DeepSeek 等「思考模式」：下一轮请求须原样带回 assistant 的 reasoning_content
             reasoning_message_content = ""
@@ -16839,7 +16996,10 @@ async def chat_stream(
                 try:
                     _proj_conv = dict(conversation)
                     _proj_conv["messages"] = messages
-                    _proj_l1 = build_context_projection_l1_for_api(
+                    # to_thread：上下文环 L1 投影（含 repair 第 3 遍 + 计数）是同步 CPU；丢线程池。
+                    # 在 async generator 里、两个 yield 之间 await，安全（函数内无 loop 依赖、不 create_task）。
+                    _proj_l1 = await asyncio.to_thread(
+                        build_context_projection_l1_for_api,
                         _proj_conv,
                         primary_system_l1_chars=_primary_cc,
                         tools_schema_l1_chars=_tools_cc,
@@ -17825,6 +17985,11 @@ async def chat_stream(
                                 "WIRE DUMP failed: %s", _e,
                             )
                         # ── end diag ─────────────────────────────────────
+                        if not _timing_step_emitted:
+                            _timing_step_emitted = True
+                            _mark_timing("llm_call_start")
+                            if _timing_enabled:
+                                yield f"data: {json.dumps({'type': 'step_timings', 'conversation_id': conversation_id, 'run_id': chat_run_id, 'timings': dict(_step_timings)})}\n\n"
                         try:
                             stream_response = await litellm.acompletion(**_completion_kw)
                         except asyncio.CancelledError:
@@ -17914,6 +18079,15 @@ async def chat_stream(
                                         # 思考已经收尾：首个正文 chunk 到达即视为 reasoning 段结束
                                         if reasoning_started_ts is not None and reasoning_ended_ts is None:
                                             reasoning_ended_ts = time.monotonic()
+                                        if not _timing_first_text_marked:
+                                            _timing_first_text_marked = True
+                                            _mark_timing("first_text_ms")
+                                            if _timing_enabled:
+                                                _final_timings = {}
+                                                if "first_thinking_ms" in _step_timings:
+                                                    _final_timings["first_thinking_ms"] = _step_timings["first_thinking_ms"]
+                                                _final_timings["first_text_ms"] = _step_timings["first_text_ms"]
+                                                yield f"data: {json.dumps({'type': 'step_timings_final', 'conversation_id': conversation_id, 'run_id': chat_run_id, 'timings': _final_timings})}\n\n"
                                         # 立即发送到前端
                                         data = f"data: {json.dumps({'content': content_chunk, 'done': False})}\n\n"
                                         yield data
@@ -17925,6 +18099,9 @@ async def chat_stream(
                                             if isinstance(_rchunk, str) and _rchunk:
                                                 if reasoning_started_ts is None:
                                                     reasoning_started_ts = time.monotonic()
+                                                if not _timing_first_thinking_marked:
+                                                    _timing_first_thinking_marked = True
+                                                    _mark_timing("first_thinking_ms")
                                                 reasoning_message_content += _rchunk
                                                 # 实时把思考片段推给前端，与正文 / 工具调用 delta 同等待遇
                                                 yield f"data: {json.dumps({'type': 'thinking_delta', 'content': _rchunk, 'done': False})}\n\n"
