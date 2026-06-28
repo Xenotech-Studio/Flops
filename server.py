@@ -356,7 +356,7 @@ _gettime_probe_logger = logging.getLogger("flops.gettime_probe")
 try:
     if not _gettime_probe_logger.handlers:
         _gp_h = logging.FileHandler(os.path.join("logs", "gettime_probe.log"), encoding="utf-8")
-        _gp_h.setFormatter(logging.Formatter("%(asctime)s %(message)s", datefmt="%H:%M:%S"))
+        _gp_h.setFormatter(logging.Formatter("%(asctime)s pid=%(process)d %(message)s", datefmt="%H:%M:%S"))
         _gettime_probe_logger.addHandler(_gp_h)
         _gettime_probe_logger.setLevel(logging.INFO)
         _gettime_probe_logger.propagate = False
@@ -3830,6 +3830,23 @@ _CLIENT_COMPAT_BYPASS_PREFIXES = (
 class _ClientVersionGate(BaseHTTPMiddleware):
     async def dispatch(self, request, call_next):
         path = request.url.path or ""
+        # 临时埋点（用完即删，勿 commit）：对 GET /api/conversations/{cid}（不含子路径）测
+        # 中间件视角的整请求时长，与 handler 内 [GETTIME] TOTAL 对比 → 差值 = 依赖解析(鉴权)+序列化+排队。
+        _probe_this = (
+            request.method == "GET"
+            and path.startswith("/api/conversations/")
+            and path.count("/") == 3
+            and not path.endswith("/stream")
+        )
+        if _probe_this:
+            _mw_t0 = time.monotonic()
+            try:
+                resp = await call_next(request)
+            finally:
+                _gettime_probe_logger.info(
+                    "[MWTIME] %s server_total=%.3f", path, time.monotonic() - _mw_t0
+                )
+            return resp
         if any(path.startswith(p) for p in _CLIENT_COMPAT_BYPASS_PREFIXES):
             return await call_next(request)
         platform = request.headers.get("x-client-platform")
@@ -3850,6 +3867,34 @@ class _ClientVersionGate(BaseHTTPMiddleware):
 
 
 app.add_middleware(_ClientVersionGate)
+
+
+# ── 临时硬计时中间件（GET /conversations/{id} 全程：调度→handler→JSON序列化；用完即删，勿 commit）──
+class _GetConvProbeMiddleware(BaseHTTPMiddleware):
+    async def dispatch(self, request, call_next):
+        import re as _re
+        path = request.url.path or ""
+        is_target = bool(_re.fullmatch(r"/api/conversations/[A-Za-z0-9_-]{16,}", path))
+        if not is_target:
+            return await call_next(request)
+        _m0 = time.monotonic()
+        response = await call_next(request)
+        _m1 = time.monotonic()
+        try:
+            _clen = response.headers.get("content-length") or "?"
+        except Exception:
+            _clen = "?"
+        try:
+            _gettime_probe_logger.info(
+                "[MWTIME] path=%s | full_in_app=%.3f resp_bytes=%s",
+                path, _m1 - _m0, _clen,
+            )
+        except Exception:
+            pass
+        return response
+
+
+app.add_middleware(_GetConvProbeMiddleware)
 
 
 @app.get("/api/client/compatibility")
@@ -3952,6 +3997,29 @@ def startup_event():
         logger.info("startup: native_skills loaded count=%d", n)
     except Exception as _e:
         logger.warning("startup: native_skills load failed: %s", _e)
+
+
+@app.on_event("startup")
+async def _startup_event_loop_lag_probe():
+    """临时事件循环卡顿探针（用完即删，勿 commit）：每 50ms 醒一次，测实际间隔。
+    若间隔显著 > 50ms 说明事件循环被某个同步块钉住（worker 忙、无法服务新请求/SSE）。
+    把 >250ms 的卡顿带时间戳打到 logs/gettime_probe.log，便于和慢 GET 时刻对齐。"""
+    async def _sampler():
+        import asyncio as _a
+        interval = 0.05
+        while True:
+            t0 = time.monotonic()
+            try:
+                await _a.sleep(interval)
+            except Exception:
+                return
+            lag = (time.monotonic() - t0) - interval
+            if lag > 0.25:
+                _gettime_probe_logger.info("[LOOPLAG] event loop blocked for %.3fs", lag)
+    try:
+        asyncio.create_task(_sampler())
+    except Exception:
+        pass
 
 
 @app.on_event("startup")
@@ -15348,9 +15416,27 @@ async def get_conversation(
         await _inbox_sse_notify_conversation_run(user_id, conversation_id, False)
         dirty = True
     if dirty:
-        await asyncio.to_thread(
-            _redis_set_conversation_json_for_api, redis_client_user, key, conversation
-        )
+        # meta-only write: 只 persist root meta 字段变更（unread flag / stale run id），
+        # 不重写消息列表 —— 避免全量落库 ~数千条消息只为清一个布尔 flag（save_merged 对
+        # 大会话是 O(n) 全量重写，实测 ~2900 条 ≈ 3.2s）。与 _chat_v2_clear_redis_active_run
+        # 的"只改根 meta，不用 save_merged_conversation"同款。
+        try:
+            root = json.loads(redis_client_user.get(key))
+            if isinstance(root, dict):
+                root.pop("chat_v2_unread", None)
+                root.pop("active_chat_v2_run_id", None)
+                root.pop("active_chat_v2_run_started_at", None)
+                redis_client_user.set(key, json.dumps(root, ensure_ascii=False))
+            else:
+                # 退化防御：root 不是 dict（不该发生），走一次全量
+                await asyncio.to_thread(
+                    _redis_set_conversation_json_for_api, redis_client_user, key, conversation
+                )
+        except Exception:
+            # 连 Redis 都读不了，保守走全量
+            await asyncio.to_thread(
+                _redis_set_conversation_json_for_api, redis_client_user, key, conversation
+            )
     _g_sanitize = time.monotonic()
     ba = str(conversation.get("bound_agent_id") or "").strip()
     if ba and is_valid_bound_agent_id(ba):
