@@ -351,6 +351,18 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+# ── 临时硬计时探针专用文件日志（GET /conversations 拆解；用完即删，勿 commit）──
+_gettime_probe_logger = logging.getLogger("flops.gettime_probe")
+try:
+    if not _gettime_probe_logger.handlers:
+        _gp_h = logging.FileHandler(os.path.join("logs", "gettime_probe.log"), encoding="utf-8")
+        _gp_h.setFormatter(logging.Formatter("%(asctime)s %(message)s", datefmt="%H:%M:%S"))
+        _gettime_probe_logger.addHandler(_gp_h)
+        _gettime_probe_logger.setLevel(logging.INFO)
+        _gettime_probe_logger.propagate = False
+except Exception:
+    pass
+
 
 def _make_bg_trigger_logger() -> "logging.Logger":
     """自主触发(executor 后台任务→空闲起 run)专用文件日志。
@@ -4003,6 +4015,12 @@ async def _chatv2_self_call_resume(meta: ChatV2RunMeta) -> None:
     except Exception:
         log.exception("chatv2 self-call: keystash take failed run_id=%s", rid)
 
+    # take 是破坏性的（读即 unlink）：拿到后立刻登记进进程内存表，这样续起即便在前奏里又撞上一次
+    # reload，下一轮 SIGTERM flush 仍能把它写回 keystash 供再下一次 recovery take —— 取走即丢的
+    # 级联就此根治。登记早于下面的 await chat_stream，覆盖「take 到 chat_stream 入口」这段窗口。
+    if _kconv_recovered is not None or _kagent_recovered is not None:
+        _inflight_run_keys[rid] = (_kconv_recovered, _kagent_recovered)
+
     _kconv_token = None
     _kagent_token = None
     if _kconv_recovered is not None:
@@ -4057,6 +4075,14 @@ async def _chatv2_self_call_resume(meta: ChatV2RunMeta) -> None:
                 )
                 _chatv2_store.mark_finished(rid, status="resume_failed")
                 await _chat_v2_clear_redis_active_run(meta.user_id, meta.conversation_id, rid)
+                # 续起判死：清掉内存登记 + keystash 里这把已没用的 key，别给后续 reload flush 一个死 run 的 key
+                _inflight_run_keys.pop(rid, None)
+                try:
+                    from data_crypto import keystash as _keystash
+                    _keystash.evict(f"kconv:{rid}")
+                    _keystash.evict(f"kagent:{rid}")
+                except Exception:
+                    pass
             except Exception:
                 log.exception("chatv2 self-call resume cleanup failed run_id=%s", rid)
     except Exception:
@@ -4076,6 +4102,14 @@ async def _chatv2_self_call_resume(meta: ChatV2RunMeta) -> None:
                 )
                 _chatv2_store.mark_finished(rid, status="resume_failed")
                 await _chat_v2_clear_redis_active_run(meta.user_id, meta.conversation_id, rid)
+                # 续起判死：清掉内存登记 + keystash 里这把已没用的 key，别给后续 reload flush 一个死 run 的 key
+                _inflight_run_keys.pop(rid, None)
+                try:
+                    from data_crypto import keystash as _keystash
+                    _keystash.evict(f"kconv:{rid}")
+                    _keystash.evict(f"kagent:{rid}")
+                except Exception:
+                    pass
             except Exception:
                 log.exception("chatv2 self-call resume cleanup failed run_id=%s", rid)
 
@@ -4333,6 +4367,25 @@ async def _startup_chatv2_install_sigterm_early_event():
                 _chatv2_shutdown_event.set()
         except Exception:
             log.exception("chatv2 SIGTERM wrapper: failed to set shutdown event")
+        # 在任何 ASGI task 被 cancel 之前（此刻所有 run 的内存登记都还在），把进行中 run 的
+        # K_conv / K_agent flush 进 keystash，供新进程 recovery take。这是加密对话密钥进 keystash 的
+        # **唯一**入口（运行期不存）——把 keyring 暴露面压到 reload 握手期。在这里做（而非 lifespan
+        # shutdown hook）是为了赶在 task cancel 之前：hook 跑时 worker task 已被 cancel、contextvar 已失，
+        # 且续起 run 的内存登记也可能被其 finally 清掉，会丢 key。Python 信号在字节码边界同线程执行，
+        # 这里做 keyring 系统调用是安全的。
+        try:
+            if _inflight_run_keys:
+                from data_crypto import keystash as _keystash
+                for _rid, (_kc, _ka) in list(_inflight_run_keys.items()):
+                    try:
+                        if _kc is not None:
+                            _keystash.put(f"kconv:{_rid}", _kc)
+                        if _ka is not None:
+                            _keystash.put(f"kagent:{_rid}", _ka)
+                    except Exception:
+                        log.exception("chatv2 SIGTERM wrapper: keystash flush failed run_id=%s", _rid)
+        except Exception:
+            log.exception("chatv2 SIGTERM wrapper: keystash flush loop failed")
         # 调原 handler 让 uvicorn 走正常 graceful shutdown 流程：
         # asyncio 装的 sigterm handler 内部写 wakeup-fd，事件循环醒来后跑 add_signal_handler 的 callback。
         if callable(prev_handler) and prev_handler not in (_signal_mod.SIG_DFL, _signal_mod.SIG_IGN):
@@ -11734,6 +11787,15 @@ _chat_v2_runs: Dict[Tuple[str, str, str], _ChatV2Run] = {}
 _chat_v2_latest_run: Dict[Tuple[str, str], str] = {}
 _chat_v2_lock = asyncio.Lock()
 
+# 进行中 run 的 K_conv / K_agent 暂存（仅进程内存，run_id -> (kconv_bytes, kagent_bytes)）。
+# 设计：加密对话的密钥**运行期一律不进 keystash**（kernel keyring），只在 SIGTERM 早期 wrapper
+# 里把这张表 flush 进 keystash 供新进程 recovery take —— 把密钥落 keyring 的暴露面压缩到「reload
+# 握手期」这一小段。用模块级 dict 而非 _ChatV2Run 字段：因为续起 run 在前奏（load+解密）阶段
+# 还没创建 _ChatV2Run、不在 _chat_v2_runs 里，且 SIGTERM 时 worker task 的 contextvar 已随 task
+# cancel 而不可达——只有模块内存既能在前奏期被登记、又能被挂起逻辑（异 task）读到。
+# 在 chat_stream 入口（run_id 确定后）登记，在 worker 终态 / 续起失败 / chat_stream 早抛时清理。
+_inflight_run_keys: Dict[str, Tuple[Optional[bytes], Optional[bytes]]] = {}
+
 # user_id -> subscriber queues（对话列表「进行中」等即时状态，进程内推送；多副本需日后接 Redis pubsub）
 _inbox_sse_subscribers: Dict[str, Set[asyncio.Queue]] = {}
 _inbox_sse_lock = asyncio.Lock()
@@ -15267,10 +15329,13 @@ async def get_conversation(
     ),
 ):
     """获取单个对话的完整信息"""
+    # ── 临时硬计时埋点（拆 GET /conversations/{cid} 各阶段；用完即删，勿 commit）──
+    _g0 = time.monotonic()
     key = f"conversation:{user_id}:{conversation_id}"
     conversation = await asyncio.to_thread(
         _redis_get_conversation_json_for_api, redis_client_user, key
     )
+    _g_load = time.monotonic()
     if conversation is None:
         raise HTTPException(status_code=404, detail="Conversation not found")
 
@@ -15286,11 +15351,13 @@ async def get_conversation(
         await asyncio.to_thread(
             _redis_set_conversation_json_for_api, redis_client_user, key, conversation
         )
+    _g_sanitize = time.monotonic()
     ba = str(conversation.get("bound_agent_id") or "").strip()
     if ba and is_valid_bound_agent_id(ba):
         conversation["agent_profile"] = get_agent_profile(redis_client_user, user_id, ba)
     else:
         conversation["agent_profile"] = {"agent_id": "", "display_name": "", "call_name": ""}
+    _g_agentprof = time.monotonic()
     out = dict(conversation)
     if _conversation_messages_are_ciphertext_only(conversation.get("messages")):
         # E2E 会话只读快照无 K_conv：content 全是定长占位符，server 解不开密文 → 绝不在占位符
@@ -15311,8 +15378,11 @@ async def get_conversation(
         else:
             out["context_projection_l1"] = {"plaintext_available": False}
     else:
+        _g_proj_start = time.monotonic()
         _primary_sizes = _estimate_chat_primary_system_prompt_sizes(redis_client_user, user_id, conversation)
+        _g_proj_primary = time.monotonic()
         _tools_sizes = _estimate_chat_tools_schema_l1_sizes(redis_client_user, user_id, conversation)
+        _g_proj_tools = time.monotonic()
         proj = build_context_projection_l1_for_api(
             conversation,
             primary_system_l1_chars=_primary_sizes[0] if _primary_sizes else None,
@@ -15325,6 +15395,14 @@ async def get_conversation(
         )
         proj["plaintext_available"] = True
         out["context_projection_l1"] = proj
+        _gettime_probe_logger.info(
+            "[GETTIME-proj] cid=%s | est_primary=%.3f est_tools=%.3f build_proj=%.3f",
+            conversation_id,
+            _g_proj_primary - _g_proj_start,
+            _g_proj_tools - _g_proj_primary,
+            time.monotonic() - _g_proj_tools,
+        )
+    _g_proj_done = time.monotonic()
     _flops_apply_messages_window(out, messages_limit)
     # 挂起/恢复：附带当前"待确认"的敏感审核，供客户端刷新后重建可点的确认卡——awaiting 态只活在
     # SSE 内存里、没落库；刷新从历史 messages 渲染会丢失 review_id，那个 tool_call 就变成普通"成功"卡。
@@ -15351,6 +15429,18 @@ async def get_conversation(
                     }
     except Exception:
         pass
+    _g_end = time.monotonic()
+    _gettime_probe_logger.info(
+        "[GETTIME] cid=%s n_msg=%d | load=%.3f sanitize=%.3f agentprof=%.3f proj=%.3f tail=%.3f | TOTAL=%.3f",
+        conversation_id,
+        len(out.get("messages") or []) if isinstance(out.get("messages"), list) else -1,
+        _g_load - _g0,
+        _g_sanitize - _g_load,
+        _g_agentprof - _g_sanitize,
+        _g_proj_done - _g_agentprof,
+        _g_end - _g_proj_done,
+        _g_end - _g0,
+    )
     return out
 
 
@@ -15987,10 +16077,13 @@ async def chat_stream(
     # 能无脑 reference 而不撞 NameError（异常可能发生在 K_conv 初始化之前的任何点）
     _kconv_token = None
     _kagent_token = None  # 同理，K_agent contextvar 透传给 agent storage / memory steward
-    # 实际密钥字节：用于跨 hot-reload 的 keystash 暂存（见 _ChatV2Run 创建处）。
-    # 加密对话才会赋值；非加密保持 None。
+    # 实际密钥字节：仅在本请求内存里持有；运行期不进 keystash，只在 SIGTERM flush（见
+    # _inflight_run_keys 与早期 SIGTERM wrapper）。加密对话才会赋值；非加密保持 None。
     _kconv_bytes: Optional[bytes] = None
     _kagent_bytes: Optional[bytes] = None
+    # 本请求登记进 _inflight_run_keys 的 run_id（None=未登记）；供异常早抛时清理，避免泄漏内存登记。
+    # 仅在「未 spawn worker 就出错」时由 except 清；正常 spawn 后由 worker 终态清，故 except 里要判断。
+    _inflight_registered_rid: Optional[str] = None
     try:
         base_dir = Path(__file__).resolve().parent / "logs" / "llm_logs"
         user_dir = base_dir / _sanitize_log_path(user_id)
@@ -16909,7 +17002,14 @@ async def chat_stream(
         # 本次用户发送/重新回答对应的单次 run id（与 chat_v2 的 v2_run 一致，并写入 usage_runs）
         # internal_resume：复用上一进程被中断时的旧 run_id，让前端 subscribe_only 能续上原 buffer。
         chat_run_id = internal_resume_run_id if internal_resume else uuid.uuid4().hex
-        
+
+        # 加密对话：把本 run 的 K_conv/K_agent 登记进进程内存表（不进 keystash）。登记点在前奏
+        # （load+解密+投影）之前，确保「还在驱动中」的 run 也能被 SIGTERM flush 拿到。续起路径
+        # 已在 _chatv2_self_call_resume.take 后登记过，这里对其是同值重申（幂等）；新 run 则首次登记。
+        if is_chat_v2 and (_kconv_bytes is not None or _kagent_bytes is not None):
+            _inflight_run_keys[chat_run_id] = (_kconv_bytes, _kagent_bytes)
+            _inflight_registered_rid = chat_run_id
+
         async def generate_response():
             nonlocal conversation, messages, llm_messages
             # regenerate timing：step 循环跨多轮 LLM call，用 generate_response 作用域的 guard
@@ -16917,6 +17017,12 @@ async def chat_stream(
             _timing_step_emitted = False
             _timing_first_thinking_marked = False
             _timing_first_text_marked = False
+            # litellm 内部耗时拆分（await→首 chunk = 纯供应商侧；call_start→await = 我们这侧 SSE/sanitize 开销）
+            _timing_kw_built_marked = False
+            _timing_await_marked = False
+            _timing_first_stream_chunk_marked = False
+            # 首个「有实质内容」的 chunk（跳过 DeepSeek role-only 空开场帧）→ 真实 TTFT
+            _timing_first_substantive_marked = False
             assistant_message = ""
             # DeepSeek 等「思考模式」：下一轮请求须原样带回 assistant 的 reasoning_content
             reasoning_message_content = ""
@@ -17769,6 +17875,9 @@ async def chat_stream(
                         }
                         if not _omit_tools_for_vision:
                             _completion_kw["tools"] = available_tools
+                        if not _timing_kw_built_marked:
+                            _timing_kw_built_marked = True
+                            _mark_timing("completion_kw_built")
 
                         # 用于收集完整响应信息（须在 acompletion 之前初始化，供 CancelledError 收尾）
                         tool_message_content = ""
@@ -17940,6 +18049,9 @@ async def chat_stream(
                             _mark_timing("llm_call_start")
                             if _timing_enabled:
                                 yield f"data: {json.dumps({'type': 'step_timings', 'conversation_id': conversation_id, 'run_id': chat_run_id, 'timings': dict(_step_timings)})}\n\n"
+                        if not _timing_await_marked:
+                            _timing_await_marked = True
+                            _mark_timing("llm_call_await_start")
                         try:
                             stream_response = await litellm.acompletion(**_completion_kw)
                         except asyncio.CancelledError:
@@ -17989,6 +18101,41 @@ async def chat_stream(
                                     _persist_llm_stream_cancelled_snapshot()
                                     yield f"data: {json.dumps({'type': 'cancelled', 'done': True})}\n\n"
                                 raise
+                            if not _timing_first_stream_chunk_marked:
+                                _timing_first_stream_chunk_marked = True
+                                _mark_timing("first_stream_chunk")
+                                _t_call = _step_timings.get("llm_call_start")
+                                _t_kw = _step_timings.get("completion_kw_built")
+                                _t_await = _step_timings.get("llm_call_await_start")
+                                _t_chunk = _step_timings.get("first_stream_chunk")
+                                # 首个 chunk 的形状：判断它是不是 DeepSeek 的空开场帧（role-only，prefill 未完）
+                                _fc_shape = "?"
+                                try:
+                                    _d0 = chunk.choices[0].delta if (hasattr(chunk, "choices") and chunk.choices) else None
+                                    if _d0 is not None:
+                                        _fc_shape = "role=%s content=%s reasoning=%s tool_calls=%s" % (
+                                            getattr(_d0, "role", None),
+                                            bool(getattr(_d0, "content", None)),
+                                            bool(getattr(_d0, "reasoning_content", None) or getattr(_d0, "thinking", None) or getattr(_d0, "reasoning", None)),
+                                            bool(getattr(_d0, "tool_calls", None)),
+                                        )
+                                except Exception:
+                                    _fc_shape = "inspect_failed"
+                                logger.info(
+                                    f"[{request_id}] {get_time_offset(request_start_time)} "
+                                    f"[litellm-timing] kw_built={_t_kw}ms call_start={_t_call}ms "
+                                    f"await_start={_t_await}ms first_chunk={_t_chunk}ms | "
+                                    f"sanitize/setup(call_start-kw_built)={(_t_call - _t_kw) if (_t_call is not None and _t_kw is not None) else None}ms "
+                                    f"await→first_chunk={(_t_chunk - _t_await) if (_t_chunk is not None and _t_await is not None) else None}ms "
+                                    f"first_chunk_shape[{_fc_shape}]"
+                                )
+                                if _timing_enabled:
+                                    _fsc_timings = {
+                                        _k: _step_timings[_k]
+                                        for _k in ("completion_kw_built", "llm_call_start", "llm_call_await_start", "first_stream_chunk")
+                                        if _k in _step_timings
+                                    }
+                                    yield f"data: {json.dumps({'type': 'step_timings_stream', 'conversation_id': conversation_id, 'run_id': chat_run_id, 'timings': _fsc_timings})}\n\n"
                             if is_conversation_cancelled(user_id, conversation_id):
                                 logger.info(
                                     f"[{request_id}] {get_time_offset(request_start_time)} LLM 流式中检测到取消，结束本步响应"
@@ -18008,7 +18155,30 @@ async def chat_stream(
                                 if hasattr(chunk, 'choices') and chunk.choices:
                                     choice = chunk.choices[0]
                                     delta = choice.delta if hasattr(choice, 'delta') else None
-                                
+
+                                    # 真实 TTFT：跳过 role-only 空开场帧，第一个带 content/reasoning/tool_calls 的 chunk 才打点
+                                    if delta is not None and not _timing_first_substantive_marked:
+                                        _has_content = bool(getattr(delta, "content", None))
+                                        _has_reasoning = bool(
+                                            getattr(delta, "reasoning_content", None)
+                                            or getattr(delta, "thinking", None)
+                                            or getattr(delta, "reasoning", None)
+                                        )
+                                        _has_tool = bool(getattr(delta, "tool_calls", None))
+                                        if _has_content or _has_reasoning or _has_tool:
+                                            _timing_first_substantive_marked = True
+                                            _mark_timing("first_substantive_chunk")
+                                            _t_aw = _step_timings.get("llm_call_await_start")
+                                            _t_sub = _step_timings.get("first_substantive_chunk")
+                                            _t_fc = _step_timings.get("first_stream_chunk")
+                                            logger.info(
+                                                f"[{request_id}] {get_time_offset(request_start_time)} "
+                                                f"[litellm-timing] first_substantive_chunk={_t_sub}ms "
+                                                f"(content={_has_content} reasoning={_has_reasoning} tool={_has_tool}) | "
+                                                f"await→first_token(真实TTFT)={(_t_sub - _t_aw) if (_t_sub is not None and _t_aw is not None) else None}ms "
+                                                f"empty_frame_gap(first_chunk→first_token)={(_t_sub - _t_fc) if (_t_sub is not None and _t_fc is not None) else None}ms"
+                                            )
+
                                     # 记录 finish_reason（最后一个 chunk 通常带 stop/tool_calls 等）
                                     if getattr(choice, 'finish_reason', None):
                                         stream_finish_reason = choice.finish_reason
@@ -18032,10 +18202,18 @@ async def chat_stream(
                                         if not _timing_first_text_marked:
                                             _timing_first_text_marked = True
                                             _mark_timing("first_text_ms")
+                                            _t_fc2 = _step_timings.get("first_stream_chunk")
+                                            _t_fx = _step_timings.get("first_text_ms")
+                                            logger.info(
+                                                f"[{request_id}] {get_time_offset(request_start_time)} "
+                                                f"[litellm-timing] first_text_ms={_t_fx}ms "
+                                                f"first_chunk→first_text={(_t_fx - _t_fc2) if (_t_fx is not None and _t_fc2 is not None) else None}ms"
+                                            )
                                             if _timing_enabled:
                                                 _final_timings = {}
-                                                if "first_thinking_ms" in _step_timings:
-                                                    _final_timings["first_thinking_ms"] = _step_timings["first_thinking_ms"]
+                                                for _k in ("completion_kw_built", "llm_call_start", "llm_call_await_start", "first_stream_chunk", "first_substantive_chunk", "first_thinking_ms"):
+                                                    if _k in _step_timings:
+                                                        _final_timings[_k] = _step_timings[_k]
                                                 _final_timings["first_text_ms"] = _step_timings["first_text_ms"]
                                                 yield f"data: {json.dumps({'type': 'step_timings_final', 'conversation_id': conversation_id, 'run_id': chat_run_id, 'timings': _final_timings})}\n\n"
                                         # 立即发送到前端
@@ -18052,6 +18230,13 @@ async def chat_stream(
                                                 if not _timing_first_thinking_marked:
                                                     _timing_first_thinking_marked = True
                                                     _mark_timing("first_thinking_ms")
+                                                    _t_fc = _step_timings.get("first_stream_chunk")
+                                                    _t_ft = _step_timings.get("first_thinking_ms")
+                                                    logger.info(
+                                                        f"[{request_id}] {get_time_offset(request_start_time)} "
+                                                        f"[litellm-timing] first_thinking_ms={_t_ft}ms "
+                                                        f"first_chunk→first_thinking={(_t_ft - _t_fc) if (_t_ft is not None and _t_fc is not None) else None}ms"
+                                                    )
                                                 reasoning_message_content += _rchunk
                                                 # 实时把思考片段推给前端，与正文 / 工具调用 delta 同等待遇
                                                 yield f"data: {json.dumps({'type': 'thinking_delta', 'content': _rchunk, 'done': False})}\n\n"
@@ -18221,7 +18406,48 @@ async def chat_stream(
                                 f"cache_creation_input_tokens={_cache_stats.get('cache_creation_input_tokens', 0)} "
                                 f"effect={_cache_effect}"
                             )
-                    
+
+                        # [litellm-cache]：每步无条件记录，验证"prompt 抖动 → cache miss"。
+                        # msgs_fp = 全量 messages 指纹；prefix_fp = 去掉最后一条后的指纹（跨轮可缓存前缀是否字节恒定）。
+                        # deepseek_hit/miss 直接取 DeepSeek 原生字段（metering 只读 prompt_tokens_details，可能漏）。
+                        try:
+                            _lc_msgs = _completion_kw.get("messages") or []
+                            _lc_full_fp = _hashlib.sha256(
+                                json.dumps(_lc_msgs, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
+                            ).hexdigest()[:16]
+                            _lc_prefix_fp = (
+                                _hashlib.sha256(
+                                    json.dumps(_lc_msgs[:-1], ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
+                                ).hexdigest()[:16]
+                                if len(_lc_msgs) > 1
+                                else "-"
+                            )
+
+                            def _lc_u(_k):
+                                _u = last_stream_usage_raw
+                                if _u is None:
+                                    return None
+                                if isinstance(_u, dict):
+                                    return _u.get(_k)
+                                if hasattr(_u, _k):
+                                    return getattr(_u, _k, None)
+                                if hasattr(_u, "model_dump"):
+                                    try:
+                                        return _u.model_dump().get(_k)
+                                    except Exception:
+                                        return None
+                                return None
+
+                            logger.info(
+                                f"[{request_id}] {get_time_offset(request_start_time)} [litellm-cache] "
+                                f"step={step + 1} n_msgs={len(_lc_msgs)} prompt_tokens={_lc_u('prompt_tokens')} "
+                                f"deepseek_hit={_lc_u('prompt_cache_hit_tokens')} deepseek_miss={_lc_u('prompt_cache_miss_tokens')} "
+                                f"normalized_cached={_cache_stats.get('cached_tokens', 0)} "
+                                f"msgs_fp={_lc_full_fp} prefix_fp={_lc_prefix_fp}"
+                            )
+                        except Exception as _lc_e:
+                            logger.warning(f"[{request_id}] [litellm-cache] 记录失败: {_lc_e}")
+
                         usage_session.add_step(model_for_user, last_step_usage)
                         step_duration = time.time() - step_start_time
                         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 流式调用完成，耗时: {step_duration:.2f}秒，收到 {chunk_count} 个文本chunks")
@@ -19786,23 +20012,11 @@ async def chat_stream(
                 _chat_v2_latest_run[(user_id, conversation_id)] = run_id
                 await _chat_v2_cleanup_locked(user_id, conversation_id)
 
-            # 把 K_conv / K_agent 暂存到 kernel keystash（per-UID 用户 keyring）。
-            # SIGTERM 时本进程的 contextvar 跟着请求 task 死掉，但 keystash 里的密钥
-            # 跨 reload 存活 → 新进程 startup recovery sweep 通过 keystash.take 拿回，
-            # 在 self-call 里 set 进 contextvar 后续跑。
-            # 详见 docs/ENCRYPTION.md §"Hot-reload keystash" 与 backend/data_crypto/keystash.py。
-            if _kconv_bytes is not None or _kagent_bytes is not None:
-                try:
-                    from data_crypto import keystash as _keystash
-                    if _kconv_bytes is not None:
-                        _keystash.put(f"kconv:{run_id}", _kconv_bytes)
-                    if _kagent_bytes is not None:
-                        _keystash.put(f"kagent:{run_id}", _kagent_bytes)
-                except Exception:
-                    logger.exception(
-                        "[%s] chatv2 keystash put failed run_id=%s (hot-reload resume will fail for this run)",
-                        request_id, run_id,
-                    )
+            # 注意：K_conv / K_agent **不再在此处（run 创建时）写入 keystash** —— 那样密钥整个 run
+            # 期间都躺在 kernel keyring 里，泄露面过大。改为运行期只放进程内存（_inflight_run_keys，
+            # 已在 chat_run_id 赋值处登记），仅在 SIGTERM 早期 wrapper 里 flush 进 keystash 供新进程
+            # recovery take。代价：非优雅死亡（SIGKILL/OOM/崩溃）下密钥没机会落盘 → 该 run 不可恢复，
+            # 这是有意接受的取舍。
 
             if not internal_resume:
                 # 普通新 run / regenerate / continue_agent：写 active_chat_v2_run_id 与时间戳。
@@ -19848,11 +20062,12 @@ async def chat_stream(
                 finally:
                     await run.finish()
                     await _chat_v2_clear_redis_active_run(user_id, conversation_id, run_id)
-                    # 正常完成 / LLM 异常：清掉 keystash 暂存的 K_conv / K_agent。
+                    # 正常完成 / LLM 异常：清掉本 run 的内存密钥登记 + keystash 暂存的 K_conv / K_agent。
                     # 关键：SIGTERM reload 路径下 task 被 cancel，上面的 `await run.finish()`
-                    # 重抛 CancelledError → 这里以下代码 *不会执行* → keystash 条目保留给
-                    # 新进程的 startup recovery sweep 取走。这是设计——不要在 finally 里
-                    # 用 try/except BaseException 强行兜底，否则 reload 时会误删 key。
+                    # 重抛 CancelledError → 这里以下代码 *不会执行* → 内存登记保留（已由早期 wrapper
+                    # flush 进 keystash 供新进程 recovery take）、keystash 条目也不被误删。这是设计——
+                    # 不要在 finally 里用 try/except BaseException 强行兜底，否则 reload 时会误删 key。
+                    _inflight_run_keys.pop(run_id, None)
                     if _kconv_bytes is not None or _kagent_bytes is not None:
                         try:
                             from data_crypto import keystash as _keystash
@@ -19910,6 +20125,11 @@ async def chat_stream(
                 session_log_file.close()
             except Exception:
                 pass
+        # 在 spawn worker 之前就出错（如前奏抛异常 / 加密校验 400）：worker 永远不会跑、也就不会
+        # 由其终态清理内存登记 → 这里补清，否则会泄漏一条死 run 的 K_conv 内存登记，且后续 reload
+        # 会把它误 flush 进 keystash。已 spawn worker 的成功路径是 return（不进本 except），故安全。
+        if _inflight_registered_rid is not None:
+            _inflight_run_keys.pop(_inflight_registered_rid, None)
         # 加密对话异常出口：把 contextvar 里残留的 K_conv / K_agent 主动 reset，
         # 避免泄到同一 task 后续的别的请求（理论上 FastAPI 每个请求独立 context，但保险起见）
         if _kconv_token is not None:
