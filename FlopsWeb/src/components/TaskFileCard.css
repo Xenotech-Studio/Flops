@@ -1,0 +1,32 @@
+/*
+ * 宿主端补丁：修复 AttachmentPreviewModal 里 PDF 控件浮层（共 N 页 / 缩放 % / 横向滚动提示）
+ * 跟随内容滚动、只在滚到底才可见的问题。
+ *
+ * 根因：PDF 浮层在 flowdoc-editor-core/PaperEditor.css 里是 position:absolute，挂在
+ * .paper-pdfjs-root（position:relative）底部。在 PaperEditor 全页场景下 root 被外层 flex 撑
+ * 成视口高度，浮层自然贴在视口底部；但在弹窗里 .attachment-preview-pdf-wrap 是 display:block，
+ * root 的 flex:1 失效、高度退化成「全部页面」的内容高度，于是真正滚动的是外层 body，浮层被定位到
+ * 所有页面的最底部。
+ *
+ * 修法（不动共享子仓 flowdoc-editor-core）：只在「弹窗 + PDF」这一组合下，把 pdf-wrap 变成 flex 列
+ * 并让 root 重新撑满高度，使内层 .paper-pdfjs-scroll 接管滚动——和 PaperEditor 全页一致。
+ * absolute 浮层随之贴回可见视口底部，三个浮层一并修复，且不改任何浮层自身定位逻辑。
+ *
+ * 作用域严格限定 .attachment-preview-body--modal.attachment-preview-body--pdf，不影响 block 变体
+ * 与其它宿主（FlopsWeb / FlowDoc）。
+ */
+.attachment-preview-body--modal.attachment-preview-body--pdf {
+  /* body 不再自己滚，交给内层 .paper-pdfjs-scroll */
+  overflow: hidden;
+}
+
+.attachment-preview-body--modal.attachment-preview-body--pdf .attachment-preview-pdf-wrap {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.attachment-preview-body--modal.attachment-preview-body--pdf .paper-pdfjs-root {
+  flex: 1 1 auto;
+  min-height: 0;
+}
