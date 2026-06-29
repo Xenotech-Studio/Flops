@@ -12163,7 +12163,7 @@ async def _chat_v2_clear_redis_active_run(
                 # 本轮 v2 已结束：标记「有未读完成」，打开会话（GET）后清除
                 _meta["chat_v2_unread"] = True
                 redis_client_user.set(rkey, json.dumps(_meta, ensure_ascii=False))
-                await _inbox_sse_notify_conversation_run(user_id, conversation_id, False)
+                await _inbox_sse_notify_conversation_run(user_id, conversation_id, False, run_id=run_id)
                 await _inbox_sse_notify_conversation_unread(user_id, conversation_id, True)
     except Exception:
         pass
@@ -12284,8 +12284,16 @@ async def _inbox_sse_broadcast_line(user_id: str, line: str) -> None:
             pass
 
 
-async def _inbox_sse_notify_conversation_run(user_id: str, conversation_id: str, running: bool) -> None:
-    payload = {"type": "conversation_run", "conversation_id": conversation_id, "running": running}
+async def _inbox_sse_notify_conversation_run(
+    user_id: str,
+    conversation_id: str,
+    running: bool,
+    run_id: Optional[str] = None,
+) -> None:
+    payload: Dict[str, Any] = {"type": "conversation_run", "conversation_id": conversation_id, "running": running}
+    # 带上本轮 run_id：Desktop 接收端据此走增量跟随路径（无 run_id 时增量无法触发，退化为全量 refetch）。
+    if run_id:
+        payload["run_id"] = str(run_id)
     line = f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
     await _inbox_sse_broadcast_line(user_id, line)
 
@@ -15574,13 +15582,15 @@ async def get_conversation(
     # effect 不订阅实时流（用户消息能显示但 agent 流卡死的直接根因）。补上同款并入，再做 unread/sanitize。
     _merge_conv_meta_from_redis_meta_key(conversation, redis_client_user, key)
 
+    # sanitize 会就地删掉 active_chat_v2_run_id；广播前先抓住它，否则 conversation_run 事件丢 run_id。
+    _sanitize_run_id = str(conversation.get("active_chat_v2_run_id") or "").strip() or None
     dirty = False
     if "chat_v2_unread" in conversation:
         conversation.pop("chat_v2_unread", None)
         dirty = True
         await _inbox_sse_notify_conversation_unread(user_id, conversation_id, False)
     if await _chat_v2_sanitize_conversation_payload(conversation, user_id, conversation_id):
-        await _inbox_sse_notify_conversation_run(user_id, conversation_id, False)
+        await _inbox_sse_notify_conversation_run(user_id, conversation_id, False, run_id=_sanitize_run_id)
         dirty = True
     if dirty:
         # meta-only write: 只 persist root meta 字段变更（unread flag / stale run id），
@@ -16591,7 +16601,7 @@ async def chat_stream(
                                 redis_client_user, key,
                                 remove_fields=["active_chat_v2_run_id", "active_chat_v2_run_started_at"],
                             )
-                            await _inbox_sse_notify_conversation_run(user_id, conversation_id, False)
+                            await _inbox_sse_notify_conversation_run(user_id, conversation_id, False, run_id=run_id_from_client)
                     except Exception:
                         pass
                 raise HTTPException(status_code=404, detail="chat_v2 run not found")
@@ -20414,7 +20424,7 @@ async def chat_stream(
                             _meta["active_chat_v2_run_id"] = run_id
                             _meta["active_chat_v2_run_started_at"] = datetime.now().isoformat()
                             redis_client_user.set(key, json.dumps(_meta, ensure_ascii=False))
-                            await _inbox_sse_notify_conversation_run(user_id, conversation_id, True)
+                            await _inbox_sse_notify_conversation_run(user_id, conversation_id, True, run_id=run_id)
                             if _had_unread:
                                 await _inbox_sse_notify_conversation_unread(user_id, conversation_id, False)
                 except Exception:
