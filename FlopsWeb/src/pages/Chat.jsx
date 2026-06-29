@@ -2270,8 +2270,10 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
           prev ? { ...prev, active_chat_v2_run_id: null } : prev,
         );
       }
-      // 只需让 active_chat_v2_run_id 出现以触发 restore effect → 走 metaOnly 轻量探查，不拉全量 messages。
-      refetchConversationCanonical(cid, { metaOnly: true });
+      // 跨设备 follow：除了让 active_chat_v2_run_id 出现以触发 restore effect，还要把对端刚发的用户消息补进来。
+      // 走非 metaOnly 的常规 refetch（已带 messages_limit=60，只拉尾部一窗，不是全量）——同一路径会按 run 边界
+      // truncate 砍掉 active run partial 等 replay 重填、保留用户消息，避免 done 前列表里只见 agent 输出不见用户消息。
+      refetchConversationCanonical(cid);
     },
     [refetchConversationCanonical],
   );
