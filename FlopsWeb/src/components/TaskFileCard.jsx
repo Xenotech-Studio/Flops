@@ -2,6 +2,9 @@ import React, { useState, useCallback, useMemo } from 'react';
 import { Download } from 'lucide-react';
 import { AttachmentIcon } from '@/flowdoc-editor-core/attachmentIcon.jsx';
 import AttachmentPreviewModal from '@/flowdoc-editor-core/AttachmentPreviewModal.jsx';
+import '@/flowdoc-editor-core/PaperEditor.css';
+// 宿主端补丁：修正弹窗内 PDF 控件浮层的滚动定位（须在 PaperEditor.css 之后加载以覆写）。
+import './TaskFileCard.css';
 
 /**
  * 任务附件卡片（FlopsWeb 壳层注入给 flowtask-core 的 deps.FileCard）。
