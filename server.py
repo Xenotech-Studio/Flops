@@ -15751,7 +15751,16 @@ async def post_conversation_cowriter_layout(
             layout["focus"] = focus
         conv["cowriter_layout"] = layout
     conv["updated_at"] = datetime.now().isoformat()
-    save_merged_conversation(redis_client_user, key, conv)
+    # 布局同步只动 cowriter_layout(+seq+updated_at) 这几个 meta 字段；原 save_merged_conversation
+    # 会把全部消息全量重写（加密大会话约 3s+）。改 meta-only patch（带 change-guard）。
+    patch_conversation_root_meta(
+        redis_client_user, key,
+        {
+            "cowriter_layout": conv["cowriter_layout"],
+            "cowriter_layout_seq": seq,
+            "updated_at": conv["updated_at"],
+        },
+    )
     return {"ok": True, "cowriter_layout_seq": seq, "cowriter_layout": conv.get("cowriter_layout")}
 
 
@@ -19837,6 +19846,7 @@ async def chat_stream(
                             )
                             if _nu and _nt:
                                 final_conversation["title"] = _nt
+                                _title_patch = {"title": _nt}
                                 if _tu:
                                     try:
                                         usage_session.add_step(_get_auxiliary_model_id(model_for_user, "title"), _tu)
@@ -19845,9 +19855,16 @@ async def chat_stream(
                                             usage_session.to_dict(),
                                             MODEL_PRICE_REFERENCE,
                                         )
+                                        _title_patch["usage_stats"] = final_conversation["usage_stats"]
                                     except Exception:
                                         pass
-                                save_merged_conversation(redis_client_user, key, final_conversation)
+                                # 后台起名只改 title(+usage_stats)；原 save_merged_conversation 把全部消息
+                                # 全量重写（加密大会话约 3s+）。改 meta-only patch；title 随 K_conv 重加密
+                                # （helper 会先丢旧 title_ciphertext 再以新明文加密，避免被判 GET 回环留旧密文）。
+                                patch_conversation_root_meta(
+                                    redis_client_user, key, _title_patch,
+                                    encrypt_fields=["title"],
+                                )
                                 await _inbox_sse_notify_sidebar_refresh(user_id, reason="title")
                                 logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 标题 agent（后台）更新为: {_nt}")
                         except Exception as _te:
