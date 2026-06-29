@@ -248,6 +248,7 @@ from conversation_system.store import (
     read_message_count_only,
     remove_conversation_from_flowtask_folder,
     remove_conversation_from_flowtask_project,
+    patch_conversation_root_meta,
     save_flowtask_folder,
     save_merged_conversation,
     update_root_meta_active_summary_id,
@@ -19916,7 +19917,11 @@ async def chat_stream(
                     if len(_ur) > 500:
                         _ur = _ur[-500:]
                     final_conversation["usage_runs"] = _ur
-                    save_merged_conversation(redis_client_user, key, final_conversation)
+                    # 19851 已全量持久化本轮对话；这里只为追加一条 usage_runs 再走全量重写
+                    # （加密大会话逐条 re-encrypt ≈ 3s+，每轮无条件触发）纯属浪费——改 meta-only patch。
+                    patch_conversation_root_meta(
+                        redis_client_user, key, {"usage_runs": _ur}
+                    )
                     try:
                         if _snap and (
                             int(_snap.get("prompt_tokens") or 0) or int(_snap.get("completion_tokens") or 0)

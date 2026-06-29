@@ -1391,6 +1391,68 @@ def update_root_meta_active_summary_id(
     return True
 
 
+def patch_conversation_root_meta(
+    r: Any,
+    conv_key: str,
+    patch: Optional[Dict[str, Any]] = None,
+    *,
+    remove_fields: Optional[List[str]] = None,
+    encrypt_fields: Optional[List[str]] = None,
+) -> bool:
+    """仅 patch 会话根 meta 的若干字段 / 删除若干字段（**不读写 message:* / compaction:* 子键**）。
+
+    用于 usage_runs / title / opened_tool_packages / skill_* / client_context / 设备绑定 等纯 meta
+    更新，避开 ``save_merged_conversation`` 对大会话的全量重写（逐条 re-encrypt + ratchet + SQLite
+    dual-write，数千条 ≈ 3s+；meta-only 改动会落进 n_in==n_stored 慢路径全量重写）。
+
+    流程：读根 meta → 合并 ``patch`` / 删 ``remove_fields``（带 change-guard：值未变则整次跳过写）
+    → ``r.set`` → ``_hs_double_write_conv`` 同步 SQLite。
+
+    ``encrypt_fields``：加密对话里需随 K_conv 加密的 string 字段（如 ``title``）。被 ``patch`` 设到的
+    加密字段会先丢掉旧 ``{field}_ciphertext`` 再以新明文重新加密——否则 plain + 旧 ct 共存会被
+    ``_encrypt_conv_meta_string_field`` 判为"GET 回环 save"而保留旧密文、丢掉新明文。
+
+    返回是否实际写入（key 不存在 / 解析失败 / 无变更 → False）。
+    """
+    parsed = parse_conversation_key(conv_key)
+    if not parsed:
+        return False
+    user_id, conversation_id = parsed
+    if not r.exists(conv_key):
+        return False
+    raw = _decode_redis(r.get(conv_key))
+    if not raw:
+        return False
+    try:
+        meta = json.loads(raw)
+    except json.JSONDecodeError:
+        return False
+    if not isinstance(meta, dict):
+        return False
+    changed = False
+    if patch:
+        for k, v in patch.items():
+            if meta.get(k) != v:
+                meta[k] = v
+                changed = True
+    if remove_fields:
+        for k in remove_fields:
+            if k in meta:
+                meta.pop(k, None)
+                changed = True
+    if not changed:
+        return False
+    if encrypt_fields and bool(meta.get("encrypted")):
+        for f in encrypt_fields:
+            if patch and f in patch:
+                meta.pop(f"{f}_ciphertext", None)  # 丢旧密文，强制对新明文重新加密
+            _encrypt_conv_meta_string_field(meta, f)
+    r.set(conv_key, json.dumps(meta, ensure_ascii=False))
+    # SQLite dual-write of conv meta（与 save_merged_conversation 收尾同款；messages/compactions 不动）。
+    _hs_double_write_conv(user_id, conversation_id, meta)
+    return True
+
+
 def append_compaction_record_and_set_active(
     r: Any,
     conv_key: str,
