@@ -4087,6 +4087,10 @@ async def _chatv2_self_call_resume(meta: ChatV2RunMeta) -> None:
         _kagent_recovered = _keystash.take(f"kagent:{rid}")
     except Exception:
         log.exception("chatv2 self-call: keystash take failed run_id=%s", rid)
+    _keystash_probe(
+        f"take rid={rid[:8]} kconv={'HIT' if _kconv_recovered else 'MISS'} "
+        f"kagent={'HIT' if _kagent_recovered else 'MISS'}"
+    )
 
     # take 是破坏性的（读即 unlink）：拿到后立刻登记进进程内存表，这样续起即便在前奏里又撞上一次
     # reload，下一轮 SIGTERM flush 仍能把它写回 keystash 供再下一次 recovery take —— 取走即丢的
@@ -4512,25 +4516,10 @@ async def _startup_chatv2_install_sigterm_early_event():
                 _chatv2_shutdown_event.set()
         except Exception:
             log.exception("chatv2 SIGTERM wrapper: failed to set shutdown event")
-        # 在任何 ASGI task 被 cancel 之前（此刻所有 run 的内存登记都还在），把进行中 run 的
-        # K_conv / K_agent flush 进 keystash，供新进程 recovery take。这是加密对话密钥进 keystash 的
-        # **唯一**入口（运行期不存）——把 keyring 暴露面压到 reload 握手期。在这里做（而非 lifespan
-        # shutdown hook）是为了赶在 task cancel 之前：hook 跑时 worker task 已被 cancel、contextvar 已失，
-        # 且续起 run 的内存登记也可能被其 finally 清掉，会丢 key。Python 信号在字节码边界同线程执行，
-        # 这里做 keyring 系统调用是安全的。
-        try:
-            if _inflight_run_keys:
-                from data_crypto import keystash as _keystash
-                for _rid, (_kc, _ka) in list(_inflight_run_keys.items()):
-                    try:
-                        if _kc is not None:
-                            _keystash.put(f"kconv:{_rid}", _kc)
-                        if _ka is not None:
-                            _keystash.put(f"kagent:{_rid}", _ka)
-                    except Exception:
-                        log.exception("chatv2 SIGTERM wrapper: keystash flush failed run_id=%s", _rid)
-        except Exception:
-            log.exception("chatv2 SIGTERM wrapper: keystash flush loop failed")
+        # flush#1（尽早）：在任何 ASGI task 被 cancel 之前，把进行中 run 的 K_conv/K_agent flush 进
+        # keystash。这是最早时机；但本 signal wrapper 在当前 uvicorn --reload 下不保证一定跑得到/跑得全，
+        # 故 lifespan shutdown 钩子里还有 flush#2 兜底（实测可靠）。两处都调、内存登记 cancel 时不清，谁先跑都行。
+        _keystash_flush_inflight("sigterm-wrapper")
         # 调原 handler 让 uvicorn 走正常 graceful shutdown 流程：
         # asyncio 装的 sigterm handler 内部写 wakeup-fd，事件循环醒来后跑 add_signal_handler 的 callback。
         if callable(prev_handler) and prev_handler not in (_signal_mod.SIG_DFL, _signal_mod.SIG_IGN):
@@ -4645,6 +4634,10 @@ async def _shutdown_chatv2_mark_interrupted():
     log = logging.getLogger(__name__)
     awakened = 0
     run_ids: List[str] = []
+    # flush#2（可靠兜底）：lifespan shutdown 钩子确定会在 --reload 下执行（它写 interrupted_by_reload
+    # 标记，实测必跑）。即便它在 task cancel 之后才跑也无妨——_inflight_run_keys 是模块内存、worker
+    # finally 在 cancel 路径会跳过 pop，故登记仍在，能在这里 flush 进 keystash 供新进程 recovery take。
+    _keystash_flush_inflight("lifespan-shutdown")
     try:
         if _chatv2_store is None:
             return
@@ -11973,6 +11966,42 @@ _chat_v2_lock = asyncio.Lock()
 # cancel 而不可达——只有模块内存既能在前奏期被登记、又能被挂起逻辑（异 task）读到。
 # 在 chat_stream 入口（run_id 确定后）登记，在 worker 终态 / 续起失败 / chat_stream 早抛时清理。
 _inflight_run_keys: Dict[str, Tuple[Optional[bytes], Optional[bytes]]] = {}
+
+
+def _keystash_probe(event: str) -> None:
+    """临时探针：把 keystash flush / take 的发生写到 logs/keystash_probe.log（带 pid），
+    用来在真实热重载里确认 flush 钩子有没有跑、take 拿到没拿到。定位稳定后可删。"""
+    try:
+        import os as _os
+        line = f"{datetime.now().isoformat()} pid={_os.getpid()} {event}\n"
+        with open(_os.path.join("logs", "keystash_probe.log"), "a", encoding="utf-8") as _f:
+            _f.write(line)
+    except Exception:
+        pass
+
+
+def _keystash_flush_inflight(where: str) -> None:
+    """把进程内存里所有进行中 run 的 K_conv/K_agent flush 进 keystash，供新进程 recovery take。
+    幂等：keystash.put 覆盖写。在两个 shutdown 钩子里都调（signal wrapper + lifespan shutdown），
+    谁先跑都行——不依赖单一钩子可靠性。这是加密对话密钥进 keystash 的唯一入口（运行期不存），
+    把 keyring 暴露面压到 reload 握手期。"""
+    try:
+        items = list(_inflight_run_keys.items())
+        _keystash_probe(f"flush@{where} n={len(items)} rids={[r[:8] for r,_ in items]}")
+        if not items:
+            return
+        from data_crypto import keystash as _keystash
+        for _rid, (_kc, _ka) in items:
+            try:
+                if _kc is not None:
+                    _keystash.put(f"kconv:{_rid}", _kc)
+                if _ka is not None:
+                    _keystash.put(f"kagent:{_rid}", _ka)
+            except Exception:
+                logging.getLogger(__name__).exception("keystash flush failed run_id=%s", _rid)
+                _keystash_probe(f"flush@{where} PUT-FAIL rid={_rid[:8]}")
+    except Exception:
+        logging.getLogger(__name__).exception("keystash flush loop failed (%s)", where)
 
 # user_id -> subscriber queues（对话列表「进行中」等即时状态，进程内推送；多副本需日后接 Redis pubsub）
 _inbox_sse_subscribers: Dict[str, Set[asyncio.Queue]] = {}
