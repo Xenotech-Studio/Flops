@@ -12110,11 +12110,17 @@ async def _chat_v2_sanitize_conversation_payload(
     user_id: str,
     conversation_id: str,
 ) -> bool:
-    """若 active_chat_v2_run_id 指向的 run 已结束或彻底不存在（含 Redis），从 payload 中移除该字段。
+    """active_chat_v2_run_id 指向的 run **有确凿证据已结束**时，从 payload 中移除该字段。
 
-    Redis fallback：进程内查不到时还要看 chatv2:run:{rid}:meta。这覆盖 server reload 后用户首次
-    GET conversation 的场景：上一进程的 owned run 没了，但 Redis 中 meta 仍可能 status=running
-    （SIGTERM 时 hook 还没跑完 / mark_interrupted 失败），此时不应过早清字段，避免破坏后续重连或 recovery。
+    清字段只在拿到「run 确实终结」的权威证据时发生，证据有二：
+    1) 进程内还留着该 run 句柄、但 is_active() 已 False（本进程跑过、已收尾）；
+    2) Redis run meta 存在且 status 是终态（done / interrupted_by_reload / …，非 running）。
+    否则——进程内查不到句柄、Redis 也查不到该 run 的 meta（"实在查不到"）——**不清**：
+    此时 root meta 仍写着 active_chat_v2_run_id（run 启动时在 inbox notify 之前就落库，见
+    _ChatV2Run 起点 / 设置点），多为「run 刚创建、meta 读撞上写」或跨设备 follow 时 /meta 探查
+    与 run 注册存在竞态。误清会让接收端拿不到 run_id → restore effect 不订阅 → 跨设备实时跟随
+    彻底失效（Desktop→Web inbox 不工作的直接根因）。残留 stale id 的代价仅是一次订阅 404，
+    前端可优雅重连，远轻于误清。
     """
     rid = str(conversation.get("active_chat_v2_run_id") or "").strip()
     if not rid:
@@ -12123,7 +12129,10 @@ async def _chat_v2_sanitize_conversation_payload(
         run = _chat_v2_runs.get((user_id, conversation_id, rid))
     if run is not None and await run.is_active():
         return False
-    # 进程内已 done 或不存在：再问 Redis
+    # 进程内句柄在、但已 done → 本进程权威确认该 run 结束。
+    run_known_done = run is not None
+    # 再问 Redis：store 是唯一跨进程权威。区分「明确终态」与「查不到」。
+    store_known_done = False
     if _chatv2_store is not None:
         try:
             meta = _chatv2_store.get_meta(rid)
@@ -12132,9 +12141,13 @@ async def _chat_v2_sanitize_conversation_payload(
         if meta and meta.user_id == user_id and meta.conversation_id == conversation_id:
             if meta.status == "running":
                 return False
-    conversation.pop("active_chat_v2_run_id", None)
-    conversation.pop("active_chat_v2_run_started_at", None)
-    return True
+            store_known_done = True  # store 明确记录此 run 已终结
+    if run_known_done or store_known_done:
+        conversation.pop("active_chat_v2_run_id", None)
+        conversation.pop("active_chat_v2_run_started_at", None)
+        return True
+    # 实在查不到该 run（进程内无句柄 + store 无 meta），但 root meta 有 id → 相信 root，不清。
+    return False
 
 
 async def _chat_v2_clear_redis_active_run(
