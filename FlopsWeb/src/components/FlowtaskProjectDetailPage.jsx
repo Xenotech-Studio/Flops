@@ -59,7 +59,10 @@ export default function FlowtaskProjectDetailPage({ projectId, getAuthHeaders, o
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   /** @type {'conversations' | 'graph' | 'info'} */
-  const [activeTab, setActiveTab] = useState('conversations');
+  const [activeTab, setActiveTab] = useState(() => {
+    try { const v = localStorage.getItem('flops:project-detail-tab'); if (v === 'conversations' || v === 'graph' || v === 'info') return v; } catch {}
+    return 'conversations';
+  });
   const [convSearch, setConvSearch] = useState('');
   const [createFolderOpen, setCreateFolderOpen] = useState(false);
   /**
@@ -136,12 +139,16 @@ export default function FlowtaskProjectDetailPage({ projectId, getAuthHeaders, o
     void load();
   }, [load]);
 
-  /** 切换项目时回到「对话」Tab，避免沿用上一个项目的 Tab 状态 */
+  /** 切换项目时清理搜索状态，Tab 偏好跨项目保留 */
   useEffect(() => {
-    setActiveTab('conversations');
     setConvSearch('');
     setActiveFolderScopeId(null);
   }, [projectId]);
+
+  /** Tab 偏好写入 localStorage，所有 Project 共享 */
+  useEffect(() => {
+    try { localStorage.setItem('flops:project-detail-tab', activeTab); } catch {}
+  }, [activeTab]);
 
   /** 当前选中的文件夹被删或列表变化导致 id 不存在时，回到「默认」 */
   useEffect(() => {
