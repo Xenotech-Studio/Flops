@@ -2260,7 +2260,16 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       const cid = String(convId || '').trim();
       if (!cid || cid !== conversationIdRef.current) return;
       if (streamingRef.current) return; // 已在流（含自己发起的 run）→ 不重复
-      if (conversationRef.current?.active_chat_v2_run_id) return; // 已知有 active run → restore effect 已会接手
+      // 残留旧 run id 的处理：inbox 事件无 run_id（payload 仅 conversation_id + running），无法直接比对。
+      // 但能到这一步说明已过 guard 3（本端未在流）——而 restore effect 真正实时跟随某 run 时会 setStreaming(true)，
+      // 故此处若仍带 active_chat_v2_run_id，这个 id 必不是正在被跟随的 run：要么上一轮结束后没清干净的残留，
+      // 要么即将被新 run 取代。inbox 已权威告知本会话 running=true，先清掉本地残留，让下面 metaOnly 探到的
+      // 服务端真值（新 run id / 已结束则 null）成为一次状态变化、重新触发 restore effect；不再因残留而静默吞掉。
+      if (conversationRef.current?.active_chat_v2_run_id) {
+        setConversation((prev) =>
+          prev ? { ...prev, active_chat_v2_run_id: null } : prev,
+        );
+      }
       // 只需让 active_chat_v2_run_id 出现以触发 restore effect → 走 metaOnly 轻量探查，不拉全量 messages。
       refetchConversationCanonical(cid, { metaOnly: true });
     },
