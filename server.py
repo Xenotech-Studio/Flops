@@ -5680,13 +5680,17 @@ async def _run_memory_steward_background(
         if not raw:
             return
         conv = json.loads(raw)
-        conv["usage_stats"] = merge_usage_stats(conv.get("usage_stats"), delta, MODEL_PRICE_REFERENCE)
+        _patch = {
+            "usage_stats": merge_usage_stats(conv.get("usage_stats"), delta, MODEL_PRICE_REFERENCE),
+        }
         _ur = conv.get("usage_runs")
         if isinstance(_ur, list) and _ur:
             last = _ur[-1]
             if last.get("run_id") == chat_run_id:
                 last["usage"] = merge_usage_stats(last.get("usage") or {}, delta, MODEL_PRICE_REFERENCE)
-        r.set(conv_redis_key, json.dumps(conv))
+                _patch["usage_runs"] = _ur
+        # 原先裸 r.set 漏了 SQLite dual-write（hybrid load 会读回旧 usage）——走 helper 补同步。
+        patch_conversation_root_meta(r, conv_redis_key, _patch)
         try:
             accumulate_user_usage_for_request(r, user_id, MODEL_PRICE_REFERENCE, delta)
         except Exception as _uagg:
