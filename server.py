@@ -15885,17 +15885,13 @@ async def cancel_conversation(
             detail="Interrupt timed out; the server could not stop the run in time. Try again in a few seconds.",
         )
 
-    # Step 13c contract: 走 hybrid_store load（SQLite 为源 + Redis cache）；
-    # save_merged_conversation 仍走 legacy（已有 dual-write 钩子）。
-    conv_data = hybrid_store.load_merged_conversation(
-        redis_client_user, user_id, conversation_id
-    )
-    if not conv_data:
-        raise HTTPException(status_code=404, detail="Conversation not found")
-    conv_data["cancelled_at"] = datetime.now().isoformat()
+    # 只往根 meta 写 cancelled_at（+ device）；原先 load 全量 + save_merged_conversation 全量重写
+    # 所有消息（加密 ~3000 条 ≈ 3.6s），只为写个时间戳——是打断 3.5s 的真凶。改 meta-only patch。
+    # active_chat_v2_run_id / unread 已由上面 _chat_v2_abort_active_run 处理，这里不重复动。
+    _cancel_patch = {"cancelled_at": datetime.now().isoformat()}
     if device_id:
-        conv_data["cancelled_by_device_id"] = device_id
-    save_merged_conversation(redis_client_user, key, conv_data)
+        _cancel_patch["cancelled_by_device_id"] = device_id
+    patch_conversation_root_meta(redis_client_user, key, _cancel_patch)
 
     stopped = bool(abort_result.get("stopped"))
     return {
