@@ -15559,6 +15559,91 @@ async def get_conversation(
     return out
 
 
+@app.get("/api/conversations/{conversation_id}/meta")
+async def get_conversation_meta(
+    conversation_id: str,
+    user_id: str = Depends(get_current_user_id),
+):
+    """轻量获取单条对话的**会话级 meta**（不含 messages）。
+
+    与 ``GET /api/conversations/{id}`` 的返回结构对齐——同样的顶层字段
+    （``encrypted`` / ``k_conv_blob`` / ``bound_agent_id`` / ``agent_profile`` /
+    ``cowriter_layout`` / ``title`` / ``context_summaries`` 等 + 挂起态字段），
+    **唯独不带 messages 与 messages_window**。
+
+    存在意义：Desktop Core resume / subscribe 加密路径只要 meta（拿
+    ``k_conv_blob`` 解 K_conv、拿 ``agent_profile`` 预热 K_agent），却被迫走
+    全量 GET——加载 100+ 条 messages 再逐条解密只为读几个 meta 字段，是那
+    ~3s 延迟的来源。本端点走 ``hybrid_store.load_conversation_meta``，跳过
+    ``get_conv_messages`` 的 SQLite 全表扫描与逐条解密。
+
+    纯读：与全量 GET 不同，**不清 chat_v2_unread、不回写**（meta 探查不等于
+    "打开会话"）。仅对返回 payload 内的 ``active_chat_v2_run_id`` 做一次内存态
+    sanitize（不落库），让客户端看到准确的进行中状态——避免用 stale messages
+    snapshot 回写覆盖 message_order（见 _chat_v2_clear_redis_active_run 注释）。
+    鉴权与全量 GET 一致（同 user_id 归属校验，越权 → 404）。
+    """
+    conversation = await asyncio.to_thread(
+        hybrid_store.load_conversation_meta,
+        redis_client_user,
+        user_id,
+        conversation_id,
+    )
+    if conversation is None:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+
+    # 仅修正返回 payload 的进行中状态，**不回写**（payload 无 messages，save 会
+    # 用空 snapshot 覆盖 message_order）。
+    await _chat_v2_sanitize_conversation_payload(conversation, user_id, conversation_id)
+
+    ba = str(conversation.get("bound_agent_id") or "").strip()
+    if ba and is_valid_bound_agent_id(ba):
+        conversation["agent_profile"] = get_agent_profile(redis_client_user, user_id, ba)
+    else:
+        conversation["agent_profile"] = {"agent_id": "", "display_name": "", "call_name": ""}
+
+    out = dict(conversation)
+    # 挂起/恢复：与全量 GET 对称，附带"待确认"交互态供 resume 重建可点卡片。
+    # 这些是 Redis 轻量读，不依赖 messages。
+    try:
+        if SUSPEND_RESUME_USER_INPUT:
+            _mk = _get_pending_user_interaction(user_id, conversation_id)
+            _mk_kind = str((_mk or {}).get("kind") or "") if _mk else ""
+            if _mk_kind == "sensitive_review":
+                _rid = str(_mk.get("review_id") or "").strip()
+                _rraw = redis_client_user.get(_get_sensitive_review_key(user_id, conversation_id, _rid))
+                _rv = json.loads(_rraw) if _rraw else None
+                if isinstance(_rv, dict) and _rv.get("status") == "pending":
+                    out["pending_safety_review"] = {
+                        "review_id": _rid,
+                        "tool_call_id": str(_mk.get("tool_call_id") or ""),
+                        "tool_name": str(_mk.get("tool_name") or ""),
+                        "command": _rv.get("command"),
+                        "cwd": _rv.get("cwd"),
+                        "review": {
+                            "decision": _rv.get("decision"),
+                            "reason": _rv.get("reason"),
+                            "advice": _rv.get("advice"),
+                            "matched_rules": _rv.get("matched_rules"),
+                        },
+                    }
+            elif _mk_kind == "ask_user_question":
+                _araw = redis_client_user.get(_get_ask_user_question_key(user_id, conversation_id))
+                _av = json.loads(_araw) if _araw else None
+                if isinstance(_av, dict) and _av.get("status") == "pending":
+                    _aq = _av.get("questions")
+                    if not (isinstance(_aq, list) and _aq):
+                        _aq = _mk.get("questions")
+                    out["pending_ask_user_question"] = {
+                        "tool_call_id": str(_mk.get("tool_call_id") or ""),
+                        "tool_name": str(_mk.get("tool_name") or "ask_user_question"),
+                        "questions": _aq,
+                    }
+    except Exception:
+        pass
+    return out
+
+
 @app.get("/api/conversations/{conversation_id}/messages/before")
 async def get_conversation_messages_before(
     conversation_id: str,
