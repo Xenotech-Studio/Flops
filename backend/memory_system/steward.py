@@ -573,7 +573,8 @@ def _memory_day_layout_policy() -> str:
 · 以“当日整体概括”为目标，尽量写成一整段连贯叙述（单段优先）。
 · 可在一段内自然包含：今天发生了什么、用户当前意图/卡点、下一步方向；不要拆成三段标题体。
 · **主对话不注入按日块**；第 1 步对话印象也不注入主对话。本段是 steward 与第 3 步的**事实底稿**：需要写入主线的会话事实应并入本段概括，但勿逐条抄成「会话 id + 流水」体例。
-· 当日概括里出现状态类信息（在线/离线、可用/不可用、临时异常等）时，默认视为易过时：要么省略，要么加“可能过时 + 最后确认时间”标注。"""
+· 当日概括里出现状态类信息（在线/离线、可用/不可用、临时异常等）时，默认视为易过时：要么省略，要么加“可能过时 + 最后确认时间”标注。
+· **容量自管**：day 不会自动截断，写满即拒。当日文本逼近上限时（见 user 中「本层容量」），应**收敛为更高层的概括**——把重复进展、已过时的状态/调试细节合并或删掉，写成一整段稳定结论，而不是逐条堆成流水账撑满 8000。"""
 
 
 def _memory_recent_layout_policy() -> str:
@@ -598,7 +599,8 @@ def _memory_long_layout_policy() -> str:
 · 开篇与主体：仍以「稳定、可复用、可长期成立」的偏好、约定、经验为主；不强制固定标题层级，结构从简。
 · **事速记／事实备忘（可选小节）**：若与既有标题冲突，可用 `### 事速记` 或 `### 事实备忘`（二选一、与全文风格一致即可）。较适合放置：用户**希望日后多轮仍能对上号**的具体信息（设备 id、路径、分流约定等）——这些若只写在 MEMORY_RECENT，**数日后可能被近期层的滚动归纳弱化**；事速记承担**长期可查的短锚点**。**不强制**增设；若全文已有类似板块，可并入而非重复造标题。
 · 事速记每条建议**简短一行一事**，并**温和地标明有效范围**，以免后来的对话误当成永久真理：例如注明「长期有效」「直至用户改口」「可能仅当前项目期有效（最后确认：YYYY-MM-DD）」「易变／临时，以当时对话为准」等——若时效不明，宁可写「时效未确认，需与用户核对」。
-· 默认低频修改主干；若本轮没有值得动主干的增量，但存在**用户托付且尚未在文中落点**的具体条，可**仅**在事速记补一行或改一行；若完全无可记，直接不改并结束本步。"""
+· 默认低频修改主干；若本轮没有值得动主干的增量，但存在**用户托付且尚未在文中落点**的具体条，可**仅**在事速记补一行或改一行；若完全无可记，直接不改并结束本步。
+· **容量自管（重要）**：long 不会自动截断，写满即拒。当本层逼近上限时（见 user 中「本层容量」），事速记应**优先合并同类项、删除已失效条目**——尤其 commit 短哈希、毫秒级耗时、一次性调试细节这类「当时有用、过后即噪声」的内容，不应在长期层无限沉积；宁可把多条旧细节归纳成一句稳定结论，也不要纯追加。长期层的价值在「少而稳」，不在「全而满」。"""
 
 
 def _user_preview_memstew() -> str:
@@ -1012,14 +1014,22 @@ def _execute_memory_steward_tool(
         refusal = _refuse_if_encrypted_no_kagent()
         if refusal is not None:
             return refusal
-        path, _, _ = _resolve_memory_path(aid, today_iso, tgt)
+        path, max_c, _ = _resolve_memory_path(aid, today_iso, tgt)
         if not path:
             return json.dumps({"ok": False, "error": "未知 target"}, ensure_ascii=False)
         raw = get_agentf_text(r, uid, path)
         text = (raw or "").replace("\r\n", "\n").replace("\r", "\n")
         # 不在此截断：否则模型看不到全文，old_string 无法与磁盘一致（写入侧已有 max 字符上限）
+        # 回传用量/上限：让 steward 在读盘时即感知本层是否逼近上限，决定该追加还是先压缩。
         return json.dumps(
-            {"ok": True, "target": tgt, "content": text},
+            {
+                "ok": True,
+                "target": tgt,
+                "content": text,
+                "used_chars": len(text),
+                "max_chars": max_c,
+                "remaining_chars": max(0, max_c - len(text)),
+            },
             ensure_ascii=False,
         )
 
@@ -1060,11 +1070,40 @@ def _execute_memory_steward_tool(
         if err:
             return json.dumps({"ok": False, "error": err}, ensure_ascii=False)
         assert new_full is not None
-        body = _truncate(new_full, max_c)
+        # 容量回压（核心修复）：旧实现 body = _truncate(new_full, max_c) 会在超限时静默砍掉
+        # 尾部内容、却仍回 {"ok": true, "已写入"}，于是 long/day 撑到上限后新写入被悄悄丢弃、
+        # steward 永远学不会该压缩。改为超限直接拒绝并回当前用量/上限，引导先删旧/合并再写。
+        # 注意：纯收缩或等长编辑（new_full <= max_c）不受影响，只挡"净增长导致溢出"的写入。
+        if len(new_full) > max_c:
+            return json.dumps(
+                {
+                    "ok": False,
+                    "error": (
+                        f"写入被拒：本层（{label}）上限 {max_c} 字符，当前已用 {len(current)}，"
+                        f"本次写入后将达 {len(new_full)}（超出 {len(new_full) - max_c}）。"
+                        "本层不再自动截断，超限内容不会被保存。请先在本层删除已过时/重复条目、"
+                        "合并同类项腾出空间，再重试本次写入；不要靠无限追加堆到撑满。"
+                    ),
+                    "used_chars": len(current),
+                    "max_chars": max_c,
+                },
+                ensure_ascii=False,
+            )
+        body = new_full
         try:
             set_agentf_text(r, uid, path, body)
             applied.add(label)
-            return json.dumps({"ok": True, "target": tgt, "message": "已写入"}, ensure_ascii=False)
+            return json.dumps(
+                {
+                    "ok": True,
+                    "target": tgt,
+                    "message": "已写入",
+                    "used_chars": len(body),
+                    "max_chars": max_c,
+                    "remaining_chars": max(0, max_c - len(body)),
+                },
+                ensure_ascii=False,
+            )
         except Exception as e:
             logger.warning(
                 "[%s] %s 记忆 steward 写入失败 (%s): %s",
@@ -1152,20 +1191,29 @@ def run_memory_steward_after_turn_sync(
     if not r or not uid or not aid or not messages:
         return None, []
 
-    preview_long = _truncate(
-        get_agentf_text(r, uid, f"{aid}/MEMORY.md"),
-        6000,
-    )
-    preview_recent = _truncate(
-        get_agentf_text(r, uid, f"{aid}/MEMORY_RECENT.md"),
-        4000,
-    )
+    _full_long = get_agentf_text(r, uid, f"{aid}/MEMORY.md") or ""
+    preview_long = _truncate(_full_long, 6000)
+    _full_recent = get_agentf_text(r, uid, f"{aid}/MEMORY_RECENT.md") or ""
+    preview_recent = _truncate(_full_recent, 4000)
     preview_soul = _truncate(
         get_agentf_text(r, uid, f"{aid}/SOUL.md"),
         2500,
     )
     day_path = f"{aid}/memory/{today_iso}.md"
-    preview_today = _truncate(get_agentf_text(r, uid, day_path), 2000)
+    _full_today = get_agentf_text(r, uid, day_path) or ""
+    preview_today = _truncate(_full_today, 2000)
+    # 各文件层的真实用量 / 上限，注入 phase user 消息，让 steward 在写入前就感知容量压力
+    # （读盘 / 写入 tool 结果里也回传，形成纵深；治理 long/day 撑满后静默砍尾的根因）。
+    _phase_used = {
+        "day": len(_full_today),
+        "recent": len(_full_recent),
+        "long": len(_full_long),
+    }
+    _phase_cap = {
+        "day": AGENTF_MEMORY_DAY_MAX_CHARS,
+        "recent": AGENTF_MEMORY_RECENT_MAX_CHARS,
+        "long": AGENTF_MEMORY_MAX_CHARS,
+    }
 
     dialog_text = _format_dialog_for_steward(messages, max_messages=14, max_content_chars=900)
 
@@ -1237,6 +1285,15 @@ def run_memory_steward_after_turn_sync(
                 preview_soul,
                 preview_last_seven_days=preview_last_seven,
             )
+            if phase in _phase_cap:
+                _cap = _phase_cap[phase]
+                _used = _phase_used.get(phase, 0)
+                phase_user += (
+                    f"\n\n【本层容量（务必遵守）】上限 {_cap} 字符，当前已用约 {_used}，"
+                    f"剩余约 {max(0, _cap - _used)}。本层**不再自动截断**：写入后总长超过上限会被直接拒绝。"
+                    "若已接近或超过上限，必须**先删除已过时/重复条目、合并同类项**腾出空间，"
+                    "再写新内容；宁可让本层稳定收敛，也不要靠无限追加堆到撑满。"
+                )
             msg_list.append({"role": "user", "content": phase_user})
             tools = _tools_for_phase(phase)
             phase_label = _phase_log_label(phase)
