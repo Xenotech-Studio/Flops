@@ -16473,14 +16473,21 @@ async def chat_stream(
         # 可选：宿主上下文（FlowDoc CoWriter / 未来 FlopsWeb 手动 CoWriter），写入会话并进入 system 运行时简报
         _raw_client_ctx = request.get("client_context")
         if _raw_client_ctx is not None:
+            # client_context 是纯 meta 字段，但 CoWriter 每轮都带 → 原先无条件 save_merged_conversation
+            # 把全部消息全量重写（加密大会话 ~3s+）。改 meta-only patch：helper 自带 change-guard，
+            # 值未变（CoWriter 常态）整次跳过写，普通对话近乎零成本。
             if isinstance(_raw_client_ctx, dict) and len(_raw_client_ctx) == 0:
-                if conversation.pop("client_context", None) is not None:
-                    save_merged_conversation(redis_client_user, key, conversation)
+                conversation.pop("client_context", None)  # in-memory：本请求 system 简报用
+                patch_conversation_root_meta(
+                    redis_client_user, key, remove_fields=["client_context"]
+                )
             elif isinstance(_raw_client_ctx, dict):
                 _norm_cc = normalize_client_context_payload(_raw_client_ctx)
                 if _norm_cc:
                     conversation["client_context"] = _norm_cc
-                    save_merged_conversation(redis_client_user, key, conversation)
+                    patch_conversation_root_meta(
+                        redis_client_user, key, {"client_context": _norm_cc}
+                    )
                 else:
                     logger.warning(
                         f"[{request_id}] {get_time_offset(request_start_time)} client_context 无效，已忽略"
