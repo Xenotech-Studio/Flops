@@ -4221,7 +4221,7 @@ async def _maybe_spawn_background_run_for_task(
         # B 挂起态：对话有待用户确认的挂起交互时，**别自主起 background_trigger run**——会和挂起/
         # 续起 run 并发抢 messages 落库（导致悬空 tool_call / 丢消息，正是重并发场景下的根因）。
         # 后台任务事件留在队列，等用户确认后由续起 run 续跑时的 drain 处理，不丢。
-        if SUSPEND_RESUME_USER_INPUT and _get_pending_user_interaction(user_id, conversation_id):
+        if SUSPEND_RESUME_USER_INPUT and _get_live_pending_user_interaction(user_id, conversation_id):
             _bg_trigger_log.info("SKIP(对话挂起待用户确认中，后台任务延后到续起) conv=%s", conversation_id)
             return
         # 队列已空（被别的路径抢先 drain）→ 别空跑。best-effort，drain 本身是原子的。
@@ -4320,6 +4320,78 @@ def _clear_pending_user_interaction(user_id: str, conversation_id: str) -> None:
         redis_client_user.delete(_get_pending_user_interaction_key(user_id, conversation_id))
     except Exception:
         pass
+
+
+def _get_live_pending_user_interaction(
+    user_id: str, conversation_id: str
+) -> Optional[Dict[str, Any]]:
+    """同 _get_pending_user_interaction，但**校验底层交互是否仍真的待确认**，否则视同无标记。
+
+    pending_user_interaction 标记只在"挂起→续起 run"重入路径([_clear_pending_user_interaction])
+    被清除；若敏感确认/提问经其它路径(旧内联确认、刷新重建后直接 resolve)解决，标记会
+    泄漏留存，使后台任务自动触发([_maybe_spawn_background_run_for_task] 闸门)被这条僵尸标记
+    永久判成"挂起待确认"而拒绝起 run。这里复用 get_conversation 同款"status==pending 才算 live"语义：
+    底层 review/question 已 resolve 或键已不存在 → 标记是僵尸 → **顺手清掉并返回 None**(自愈),
+    任何解决路径都不会再留下挡死自动推进的残留。"""
+    marker = _get_pending_user_interaction(user_id, conversation_id)
+    if not marker:
+        return None
+    kind = str(marker.get("kind") or "")
+    try:
+        if kind == "sensitive_review":
+            rid = str(marker.get("review_id") or "").strip()
+            raw = redis_client_user.get(
+                _get_sensitive_review_key(user_id, conversation_id, rid)
+            ) if rid else None
+            rec = json.loads(raw) if raw else None
+            if isinstance(rec, dict) and rec.get("status") == "pending":
+                return marker
+        elif kind == "ask_user_question":
+            raw = redis_client_user.get(
+                _get_ask_user_question_key(user_id, conversation_id)
+            )
+            rec = json.loads(raw) if raw else None
+            if isinstance(rec, dict) and rec.get("status") == "pending":
+                return marker
+        else:
+            # 未知 kind：保守起见仍当作 live（不擅自清），交给原有路径处理。
+            return marker
+    except Exception:
+        # 读不动底层记录时别误清——当作仍 live，下次再判。
+        return marker
+    # 走到这里 = 底层已 resolve / 记录缺失 → 僵尸标记，自愈清除。
+    _clear_pending_user_interaction(user_id, conversation_id)
+    return None
+
+
+def _sweep_stale_pending_user_interactions_sync() -> int:
+    """全局批量自愈：扫所有 pending_user_interaction 标记，清掉底层交互已 resolve/缺失的僵尸标记。
+
+    [_get_live_pending_user_interaction] 的懒自愈是会话级、且只在该会话**下一个后台任务完成**触发闸门
+    时才轮到；一个「已回应但标记泄漏、之后再没有后台任务」的会话会被它漏掉，标记将一直挡死自动推进直到
+    ~7 天 TTL 过期。本扫描是它的全局批量版,覆盖这些再没有触发点的会话——复用完全相同的「status==pending
+    才算 live」判活语义,只清证实为僵尸的(底层已 resolve / 记录缺失),绝不碰真 pending 的。返回清理条数。
+
+    同步 redis(scan + 逐 key get),必须丢线程池跑,别钉死事件循环（见 [[reference_flops_hang_diagnosis]]）。"""
+    if not redis_client_user:
+        return 0
+    cleared = 0
+    try:
+        for raw_key in redis_client_user.scan_iter(match="pending_user_interaction:*", count=200):
+            try:
+                key = raw_key.decode() if isinstance(raw_key, (bytes, bytearray)) else str(raw_key)
+                # 形如 pending_user_interaction:{uid}:{cid}
+                _, uid, cid = key.split(":", 2)
+            except (ValueError, UnicodeDecodeError):
+                continue
+            if not uid or not cid:
+                continue
+            # 命中即判活；stale 的会被内部 _clear_pending_user_interaction 删掉并返回 None。
+            if _get_pending_user_interaction(uid, cid) and _get_live_pending_user_interaction(uid, cid) is None:
+                cleared += 1
+    except Exception:
+        logging.getLogger(__name__).exception("sweep stale pending_user_interaction failed")
+    return cleared
 
 
 async def _spawn_user_interaction_resume_run(
@@ -4527,6 +4599,35 @@ async def _startup_chatv2_recovery_sweep():
             asyncio.create_task(_chatv2_self_call_resume(meta))
         except Exception:
             log.exception("chatv2 recovery: failed scheduling resume for run_id=%s", rid)
+
+
+@app.on_event("startup")
+async def _startup_pending_interaction_janitor():
+    """挂起标记自愈守护：启动即扫一遍 + 之后周期性扫，清掉「已回应但 pending_user_interaction 标记
+    泄漏」的僵尸数据(见 [_sweep_stale_pending_user_interactions_sync])。
+
+    为何既要 startup 又要 periodic：startup 一遍能借 uvicorn --reload 频繁 respawn 顺手覆盖大多数情况,
+    但稳定不改代码的进程不会 respawn → 需要周期兜底,保证「答了却没自动推进」最长只悬 SWEEP_INTERVAL 而非
+    ~7 天 TTL。flag 关时整套挂起/恢复不生效,标记也不会产生,直接不开守护。"""
+    if redis_client_user is None or not SUSPEND_RESUME_USER_INPUT:
+        return
+    log = logging.getLogger(__name__)
+
+    async def _loop():
+        SWEEP_INTERVAL = 900  # 15 分钟兜底；僵尸标记最多悬这么久（懒自愈/重启通常更早清掉）
+        # 启动后先让一拍，避开 startup 拥塞期；之后每 SWEEP_INTERVAL 扫一次。
+        await asyncio.sleep(30)
+        while True:
+            try:
+                n = await asyncio.to_thread(_sweep_stale_pending_user_interactions_sync)
+                if n:
+                    _bg_trigger_log.info("janitor 清理 %d 条僵尸 pending_user_interaction 标记", n)
+                    log.info("pending_user_interaction janitor cleared %d stale marker(s)", n)
+            except Exception:
+                log.exception("pending_user_interaction janitor sweep failed")
+            await asyncio.sleep(SWEEP_INTERVAL)
+
+    asyncio.create_task(_loop())
 
 
 @app.on_event("shutdown")
