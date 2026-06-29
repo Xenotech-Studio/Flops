@@ -15566,6 +15566,14 @@ async def get_conversation(
     if conversation is None:
         raise HTTPException(status_code=404, detail="Conversation not found")
 
+    # hybrid_store.load_merged_conversation 读 conv:{cid} 缓存 / SQLite，**不含**只手术式写进
+    # legacy 根 key conversation:{uid}:{cid} 的会话级字段（如 active_chat_v2_run_id —— run 启动时
+    # 走 raw set 落根 key、刻意不经 save_merged_conversation 以避全量重写税）。/meta 与其它 10+ 读路径
+    # 都靠 _merge_conv_meta_from_redis_meta_key 把根 key meta 并回来，唯独本全量 GET 漏了——导致
+    # active_chat_v2_run_id 读不到，跨设备 follow 改走全量 refetch 后接收端拿不到 run_id、restore
+    # effect 不订阅实时流（用户消息能显示但 agent 流卡死的直接根因）。补上同款并入，再做 unread/sanitize。
+    _merge_conv_meta_from_redis_meta_key(conversation, redis_client_user, key)
+
     dirty = False
     if "chat_v2_unread" in conversation:
         conversation.pop("chat_v2_unread", None)
