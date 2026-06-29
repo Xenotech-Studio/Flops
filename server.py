@@ -2022,7 +2022,11 @@ def _try_persist_auto_open_tool_package(user_id: str, conversation_id: str, pack
             return True
         opened_set.add(p)
         conv["opened_tool_packages"] = sorted(opened_set)
-        save_merged_conversation(redis_client_user, key, conv)
+        # 只动 opened_tool_packages 一个 meta 字段；原 save_merged_conversation 全量重写所有消息
+        # （加密大会话约 3s+）。改 meta-only patch。
+        patch_conversation_root_meta(
+            redis_client_user, key, {"opened_tool_packages": conv["opened_tool_packages"]}
+        )
         logger.info("auto_open_tool_package: %s conversation=%s", p, conversation_id)
         return True
     except Exception as _e:
@@ -12761,7 +12765,17 @@ def _handle_invoke_skill(
                         "is_global": True,
                         "is_native": skill_source == "native",
                     }
-                    save_merged_conversation(redis_client_user, conv_key, conv)
+                    # 只动 skill_* meta 字段；原 save_merged_conversation 全量重写所有消息
+                    # （加密大会话约 3s+）。改 meta-only patch。
+                    patch_conversation_root_meta(
+                        redis_client_user, conv_key,
+                        {
+                            "skill_tool_package_overlay": conv["skill_tool_package_overlay"],
+                            "active_skill_prompt": conv["active_skill_prompt"],
+                            "active_skill_user_injection": conv["active_skill_user_injection"],
+                            "active_skill_meta": conv["active_skill_meta"],
+                        },
+                    )
         except Exception as _e:
             logger.warning("invoke_skill conversation update failed: %s", _e)
 
@@ -12863,7 +12877,17 @@ def _conversation_apply_invoke_skill(
         "device_id": str(device_id or "").strip(),
         "skill_md_relative": str(skill_md_relative or "").strip(),
     }
-    save_merged_conversation(redis_client_user, key, conv)
+    # 只动 skill_* meta 字段；原 save_merged_conversation 全量重写所有消息
+    # （加密大会话约 3s+）。改 meta-only patch。
+    patch_conversation_root_meta(
+        redis_client_user, key,
+        {
+            "skill_tool_package_overlay": conv["skill_tool_package_overlay"],
+            "active_skill_prompt": conv["active_skill_prompt"],
+            "active_skill_user_injection": conv["active_skill_user_injection"],
+            "active_skill_meta": conv["active_skill_meta"],
+        },
+    )
     # 与 chat 内静默开包可能重复，幂等：无轮次前置时（如单测 API）也保证可 local_*
     try:
         _try_persist_auto_open_tool_package(
