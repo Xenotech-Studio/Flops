@@ -16329,9 +16329,12 @@ async def chat_stream(
                             conv_stale
                             and str(conv_stale.get("active_chat_v2_run_id") or "").strip() == run_id_from_client
                         ):
-                            conv_stale.pop("active_chat_v2_run_id", None)
-                            conv_stale.pop("active_chat_v2_run_started_at", None)
-                            save_merged_conversation(redis_client_user, key, conv_stale)
+                            # 清 stale active run 标记是纯 meta 操作；原 save_merged_conversation 会
+                            # 全量重写所有消息（加密大会话约 3s+）。改 meta-only patch（删字段）。
+                            patch_conversation_root_meta(
+                                redis_client_user, key,
+                                remove_fields=["active_chat_v2_run_id", "active_chat_v2_run_started_at"],
+                            )
                             await _inbox_sse_notify_conversation_run(user_id, conversation_id, False)
                     except Exception:
                         pass
@@ -16802,14 +16805,21 @@ async def chat_stream(
             current_timestamp = datetime.now().isoformat()
             conversation["messages"] = messages
             conversation["updated_at"] = current_timestamp
+            # continue_agent 不新增消息（messages 仅是 list() 拷贝、内容与库内一致）——只需更新
+            # updated_at + 设备绑定等 meta；原 save_merged_conversation 会全量重写所有消息
+            # （加密大会话约 3s+）。改 meta-only patch。
+            _ca_patch: Dict[str, Any] = {"updated_at": current_timestamp}
             if active_device_id:
                 if not conversation.get("bound_device_id"):
                     conversation["bound_device_id"] = active_device_id
+                    _ca_patch["bound_device_id"] = active_device_id
                 conversation["active_device_id"] = active_device_id
+                _ca_patch["active_device_id"] = active_device_id
                 _touch_conversation_mentioned_device(
                     conversation, device_id=active_device_id, at=current_timestamp,
                 )
-            save_merged_conversation(redis_client_user, key, conversation)
+                _ca_patch["mentioned_devices"] = conversation["mentioned_devices"]
+            patch_conversation_root_meta(redis_client_user, key, _ca_patch)
             logger.info(
                 f"[{request_id}] {get_time_offset(request_start_time)} continue_agent: last={last_role}, "
                 f"llm_only_synthetic_user={bool(inject_zwsp_user_for_llm)}"
