@@ -2,6 +2,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useState } 
 import { useAuthContext } from '../userSystem/app/index.js';
 import { normalizeUsageCurrencyMode } from '../constants/pricingDisplay.js';
 import {
+  applyColorThemeToDocument,
   normalizeColorThemeMode,
   readStoredColorThemeMode,
   resolveEffectiveTheme,
@@ -118,6 +119,9 @@ export function DisplaySettingsProvider({ children }) {
   const setColorThemeMode = useCallback(
     async (value) => {
       const next = writeStoredColorThemeMode(value);
+      // 在 React 重渲染之前先翻 data-theme，避免 useLayoutEffect
+      // 被 Chat→VirtualMessageList 整树重渲染堵在后面
+      applyColorThemeToDocument(resolveEffectiveTheme(next));
       setColorThemeModeState(next);
       if (!token) return;
       try {
