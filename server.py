@@ -12363,7 +12363,11 @@ async def _chat_v2_sanitize_conversation_payload(
         except Exception:
             meta = None
         if meta and meta.user_id == user_id and meta.conversation_id == conversation_id:
-            if meta.status == "running":
+            # "running" = 正在跑；"interrupted_by_reload" = reload 在途、startup recovery sweep
+            # 即将续跑（mark_resuming 把状态改回 running 有一拍时间差）。这两种都属"活/待恢复"，
+            # 绝不能清字段——否则 reload 窗口内撞进来的 GET 会把指针误删并落库，resume 后前端永远
+            # 拿不到 run_id、挂不上正在续跑的流（internal_resume 分支刻意不回写该字段）。
+            if meta.status in ("running", "interrupted_by_reload"):
                 return False
     conversation.pop("active_chat_v2_run_id", None)
     conversation.pop("active_chat_v2_run_started_at", None)
@@ -20660,6 +20664,24 @@ async def chat_stream(
                             await _inbox_sse_notify_conversation_run(user_id, conversation_id, True, run_id=run_id)
                             if _had_unread:
                                 await _inbox_sse_notify_conversation_unread(user_id, conversation_id, False)
+                except Exception:
+                    pass
+            else:
+                # internal_resume（reload 后 recovery 续跑）：正常不重写会话级字段。但若根 meta 上的
+                # active_chat_v2_run_id 已被剥离（reload 窗口内前端 GET 撞上 interrupted_by_reload
+                # 被 sanitize 误清并落库——见 _chat_v2_sanitize_conversation_payload 的旧判据），这里
+                # 自愈回写，否则前端刷新永远拿不到 run_id、挂不上正在续跑的 SSE 流。仅在缺失/不一致时
+                # 补写，不动 started_at（保留原始起跑时间）。同款 meta-only 写，绝不 save_merged。
+                try:
+                    _raw_meta = redis_client_user.get(key)
+                    if _raw_meta:
+                        _meta = json.loads(_raw_meta.decode("utf-8") if isinstance(_raw_meta, bytes) else _raw_meta)
+                        if isinstance(_meta, dict) and str(_meta.get("active_chat_v2_run_id") or "").strip() != run_id:
+                            _meta["active_chat_v2_run_id"] = run_id
+                            _meta.setdefault("active_chat_v2_run_started_at", datetime.now().isoformat())
+                            _meta.pop("chat_v2_unread", None)
+                            redis_client_user.set(key, json.dumps(_meta, ensure_ascii=False))
+                            await _inbox_sse_notify_conversation_run(user_id, conversation_id, True, run_id=run_id)
                 except Exception:
                     pass
 
