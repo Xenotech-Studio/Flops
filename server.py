@@ -15846,13 +15846,15 @@ async def get_conversation(
         try:
             root = json.loads(redis_client_user.get(key))
             if isinstance(root, dict):
-                # mark_read=False 时 dirty 只可能来自 run_id sanitize（上面已不动 unread），
-                # 故这里也不能 pop chat_v2_unread —— 否则后台刷新仍会把未读落库清掉。
+                # mark_read=False 时 dirty 只来自 sanitize（上面已不动 unread），此处整块不落库：
+                # 既不能 pop chat_v2_unread（否则后台刷新把未读清掉），也不能 pop
+                # active_chat_v2_run_id —— 否则 worker 随后 _chat_v2_clear_redis_active_run 的
+                # "== run_id" 守卫失配，chat_v2_unread 永不落盘 / unread 广播永不发出（竞态）。
                 if mark_read:
                     root.pop("chat_v2_unread", None)
-                root.pop("active_chat_v2_run_id", None)
-                root.pop("active_chat_v2_run_started_at", None)
-                redis_client_user.set(key, json.dumps(root, ensure_ascii=False))
+                    root.pop("active_chat_v2_run_id", None)
+                    root.pop("active_chat_v2_run_started_at", None)
+                    redis_client_user.set(key, json.dumps(root, ensure_ascii=False))
             else:
                 # 退化防御：root 不是 dict（不该发生），走一次全量
                 await asyncio.to_thread(
