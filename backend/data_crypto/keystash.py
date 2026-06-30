@@ -224,6 +224,30 @@ def take(name: str) -> Optional[bytes]:
     return payload
 
 
+def peek(name: str) -> Optional[bytes]:
+    """Search + read WITHOUT unlink (non-destructive). Returns payload bytes or None.
+
+    Unlike take(), the key stays in @u. Use this on hot-reload recovery: if the
+    recovering process is SIGKILL'd mid-resume (e.g. a reload storm whose grace
+    period expires during the heavy resume prelude) before it can re-flush, the key
+    is still in the keyring for the *next* recovery to read — destructive take()
+    would have lost the only copy. The caller is responsible for evicting on the
+    run's terminal (done / resume_failed); the per-key TTL is the backstop otherwise.
+    """
+    lib = _load()
+    if lib is None:
+        return None
+    serial = lib.keyctl_search(_KEY_SPEC_USER_KEYRING, _KEY_TYPE, _desc_bytes(name), 0)
+    if serial < 0:
+        return None
+    buf = ctypes.create_string_buffer(_READ_BUF_SZ)
+    n = lib.keyctl_read(serial, buf, _READ_BUF_SZ)
+    if n < 0 or n > _READ_BUF_SZ:
+        _log.warning("keystash peek %s: read failed n=%d errno=%d", name, n, ctypes.get_errno())
+        return None
+    return bytes(buf.raw[: int(n)])
+
+
 def evict(name: str) -> None:
     """Best-effort unlink by name. Silent no-op if not present or unavailable."""
     lib = _load()
@@ -242,4 +266,4 @@ def _safe_unlink(lib: ctypes.CDLL, serial: int) -> None:
         pass
 
 
-__all__ = ["put", "take", "evict", "available"]
+__all__ = ["put", "take", "peek", "evict", "available"]

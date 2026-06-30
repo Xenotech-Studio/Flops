@@ -4309,25 +4309,26 @@ async def _chatv2_self_call_resume(meta: ChatV2RunMeta) -> None:
     rid = meta.run_id
     log = logging.getLogger(__name__)
 
-    # 从 keystash 取回 K_conv / K_agent（仅加密对话有；非加密 take 返回 None）。
-    # 取走即 unlink；下游 chat_v2 endpoint 在 _ChatV2Run 创建处会重新 put（resumed
-    # run 自身也可能再被 reload）。
+    # 从 keystash **peek** 回 K_conv / K_agent（仅加密对话有；非加密 peek 返回 None）。
+    # 关键：用 peek（读不删）而非 take（读即 unlink）。reload 风暴下，本恢复进程可能在重做
+    # 几十秒的恢复前奏时又撞上一次 reload、grace 到点被 SIGKILL —— 若是 take，被取走 unlink 的
+    # 那把 key（只在本进程内存）就永久丢了，下次 recovery take MISS → resume_failed（实测 HIT→MISS）。
+    # peek 让 key 一直留在 keyring，进程被爆头也不丢，下次 recovery 还能读到。key 在 run 真正终态
+    # （worker finally 正常/异常 / resume_failed）时才 evict；TTL 是兜底。
     _kconv_recovered: Optional[bytes] = None
     _kagent_recovered: Optional[bytes] = None
     try:
         from data_crypto import keystash as _keystash
-        _kconv_recovered = _keystash.take(f"kconv:{rid}")
-        _kagent_recovered = _keystash.take(f"kagent:{rid}")
+        _kconv_recovered = _keystash.peek(f"kconv:{rid}")
+        _kagent_recovered = _keystash.peek(f"kagent:{rid}")
     except Exception:
-        log.exception("chatv2 self-call: keystash take failed run_id=%s", rid)
+        log.exception("chatv2 self-call: keystash peek failed run_id=%s", rid)
     _keystash_probe(
-        f"take rid={rid[:8]} kconv={'HIT' if _kconv_recovered else 'MISS'} "
+        f"peek rid={rid[:8]} kconv={'HIT' if _kconv_recovered else 'MISS'} "
         f"kagent={'HIT' if _kagent_recovered else 'MISS'}"
     )
 
-    # take 是破坏性的（读即 unlink）：拿到后立刻登记进进程内存表，这样续起即便在前奏里又撞上一次
-    # reload，下一轮 SIGTERM flush 仍能把它写回 keystash 供再下一次 recovery take —— 取走即丢的
-    # 级联就此根治。登记早于下面的 await chat_stream，覆盖「take 到 chat_stream 入口」这段窗口。
+    # 登记进进程内存表：供本恢复进程自身后续 reload 时 flush（幂等；key 已在 keyring 也无妨）。
     if _kconv_recovered is not None or _kagent_recovered is not None:
         _inflight_run_keys[rid] = (_kconv_recovered, _kagent_recovered)
 
@@ -15799,6 +15800,12 @@ async def get_conversation(
         le=FLOPS_API_MESSAGES_MAX_LIMIT,
         description="仅返回末尾最多 N 条原始 messages；省略则全量（兼容旧客户端）",
     ),
+    mark_read: bool = Query(
+        default=True,
+        description="是否把本次加载视为'打开会话'：清 chat_v2_unread 并广播 unread=False。"
+        "默认 True 保持旧语义；非前台聚焦的加载（如 Desktop 后台 tab 挂载 / done 回调刷新）"
+        "应传 false，避免误清未读把别端刚点亮的绿点瞬间灭掉。",
+    ),
 ):
     """获取单个对话的完整信息"""
     # ── 临时硬计时埋点（拆 GET /conversations/{cid} 各阶段；用完即删，勿 commit）──
@@ -15822,7 +15829,9 @@ async def get_conversation(
     # sanitize 会就地删掉 active_chat_v2_run_id；广播前先抓住它，否则 conversation_run 事件丢 run_id。
     _sanitize_run_id = str(conversation.get("active_chat_v2_run_id") or "").strip() or None
     dirty = False
-    if "chat_v2_unread" in conversation:
+    # mark_read=False：本次加载不是"用户打开会话"（Desktop 后台 tab 挂载 / done 回调刷内容），
+    # 不清未读、不广播 unread=False —— 否则会把别端 run 结束刚点亮的绿点瞬间清掉（全用户 SSE 广播）。
+    if mark_read and "chat_v2_unread" in conversation:
         conversation.pop("chat_v2_unread", None)
         dirty = True
         await _inbox_sse_notify_conversation_unread(user_id, conversation_id, False)
@@ -15837,7 +15846,10 @@ async def get_conversation(
         try:
             root = json.loads(redis_client_user.get(key))
             if isinstance(root, dict):
-                root.pop("chat_v2_unread", None)
+                # mark_read=False 时 dirty 只可能来自 run_id sanitize（上面已不动 unread），
+                # 故这里也不能 pop chat_v2_unread —— 否则后台刷新仍会把未读落库清掉。
+                if mark_read:
+                    root.pop("chat_v2_unread", None)
                 root.pop("active_chat_v2_run_id", None)
                 root.pop("active_chat_v2_run_started_at", None)
                 redis_client_user.set(key, json.dumps(root, ensure_ascii=False))
