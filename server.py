@@ -160,9 +160,13 @@ from tools.flowtask.client import (
 )
 from tools.flowtask.tools import (
     TASK_TREE_EXTRA_FIELD_KEYS,
+    create_task_handler,
+    delete_task_handler,
     get_tasks_handler,
     list_flowtask_projects_handler,
+    move_task_to_project_handler,
     show_task_tree_in_project_handler,
+    update_task_handler,
 )
 from tools.search_engine import (
     read_page_raw_handler,
@@ -968,6 +972,182 @@ def init_tool_registry():
             },
         },
         show_task_tree_in_project_handler,
+    )
+
+    # FlowTask 写工具 — 创建任务
+    register_tool(
+        "/tools/planning",
+        "create_task",
+        {
+            "type": "function",
+            "function": {
+                "name": "create_task",
+                "description": "在指定 FlowTask 项目下新建一个任务。新任务必须有归属，绝不裸建根节点——优先挂到对应目标/里程碑下；杂物挂到「杂项」「其他琐事」等兜底节点；归属不明时列出候选父节点请用户拍板。支持在父子之间中插（existing_child_id）。颗粒度铁律：单任务 1–4 小时可做完，更大的拆成子任务，更小的琐碎步骤写进 note。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "project_id": {
+                            "type": "string",
+                            "description": "目标项目 ID（必填）。可先调用 list_flowtask_projects 获取。",
+                        },
+                        "title": {
+                            "type": "string",
+                            "description": "任务标题（必填）。简洁、可执行——一眼就知道该干什么。",
+                        },
+                        "parent_task_id": {
+                            "type": "string",
+                            "description": "父任务 ID（可选）。新任务作为它的子挂其下；须同项目。不传则成为游离根节点——仅在确无合适父任务时使用。",
+                        },
+                        "existing_child_id": {
+                            "type": "string",
+                            "description": "已有的子任务 ID（可选）。若传了新任务将插在 parent_task_id 和 existing_child_id 之间（父→新→原子），实现父子间中插。须与 parent_task_id 同项目。",
+                        },
+                        "note": {
+                            "type": "string",
+                            "description": "任务描述/备注（可选）。适合记录小步骤、参考信息、注意事项等，避免为琐碎细节单独建任务节点。",
+                        },
+                        "priority": {
+                            "type": "string",
+                            "description": "优先级（可选）。high / medium / low。",
+                            "enum": ["high", "medium", "low"],
+                        },
+                        "type": {
+                            "type": "string",
+                            "description": "任务类型（可选）。默认 task；milestone 为周~月级阶段目标。",
+                            "enum": ["task", "milestone"],
+                        },
+                        "end_datetime": {
+                            "type": "string",
+                            "description": "截止/DDL（可选）。ISO 格式如 2026-07-01T18:00:00Z。对应 FlowTask 的 enddatetime（勿与 startdatetime 混淆）。",
+                        },
+                        "files": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "url": {"type": "string", "description": "文件 URL（支持对话附件 COS 直链）"},
+                                    "name": {"type": "string", "description": "文件名"},
+                                },
+                                "required": ["url", "name"],
+                            },
+                            "description": "附件列表（可选）。handler 会将 URL 转存为持久链接再写入。",
+                        },
+                        "unorganized": {
+                            "type": "boolean",
+                            "description": "是否放入未整理区（可选）。仅当画布内确实无合适父节点且用户确认后才设 true。",
+                        },
+                    },
+                    "required": ["project_id", "title"],
+                },
+            },
+        },
+        create_task_handler,
+    )
+
+    register_tool(
+        "/tools/planning",
+        "update_task",
+        {
+            "type": "function",
+            "function": {
+                "name": "update_task",
+                "description": "更新一条已有任务的多字段。只改传入的，未传不变。done=true 时自动补 completed_time，done=false 清空。不可改 project_id/users（跨项目用 move_task_to_project）。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "task_id": {
+                            "type": "string",
+                            "description": "要更新的任务 ID（必填）。完整 UUID 或前 8 位十六进制前缀均可（全库唯一时）。",
+                        },
+                        "title": {
+                            "type": "string",
+                            "description": "新标题（可选）。",
+                        },
+                        "note": {
+                            "type": "string",
+                            "description": "新备注（可选）。",
+                        },
+                        "done": {
+                            "type": "boolean",
+                            "description": "完成状态（可选）。true 标记完成并自动记完成时间，false 重开（清空完成时间）。",
+                        },
+                        "priority": {
+                            "type": "string",
+                            "description": "优先级（可选）。high / medium / low。",
+                            "enum": ["high", "medium", "low"],
+                        },
+                        "end_datetime": {
+                            "type": "string",
+                            "description": "截止/DDL（可选）。ISO 格式。",
+                        },
+                        "files": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "url": {"type": "string"},
+                                    "name": {"type": "string"},
+                                },
+                                "required": ["url", "name"],
+                            },
+                            "description": "附件列表（可选）。传 files 整体替换附件列表。",
+                        },
+                    },
+                    "required": ["task_id"],
+                },
+            },
+        },
+        update_task_handler,
+    )
+
+    register_tool(
+        "/tools/planning",
+        "move_task_to_project",
+        {
+            "type": "function",
+            "function": {
+                "name": "move_task_to_project",
+                "description": "把任务（含子树）整体移到另一个项目下。源和目标都需是当前用户有权操作的项目。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "task_id": {
+                            "type": "string",
+                            "description": "要移动的任务 ID（必填）。",
+                        },
+                        "target_project_id": {
+                            "type": "string",
+                            "description": "目标项目 ID（必填）。",
+                        },
+                    },
+                    "required": ["task_id", "target_project_id"],
+                },
+            },
+        },
+        move_task_to_project_handler,
+    )
+
+    register_tool(
+        "/tools/planning",
+        "delete_task",
+        {
+            "type": "function",
+            "function": {
+                "name": "delete_task",
+                "description": "删除一条任务，**级联删除整棵子树**——破坏性操作，务必先确认影响范围。默认软删（可恢复至 Last-deleted area）。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "task_id": {
+                            "type": "string",
+                            "description": "要删除的任务 ID（必填）。",
+                        },
+                    },
+                    "required": ["task_id"],
+                },
+            },
+        },
+        delete_task_handler,
     )
 
     # 天气查询：覆盖 Open-Meteo 能力（当前、历史、预报；按日/按小时；可指定变量）
