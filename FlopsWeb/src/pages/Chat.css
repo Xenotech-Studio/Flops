@@ -2234,8 +2234,6 @@ a.admin-button {
   /* 滚动区止于输入条之上；实色/渐变由下方 .chat-composer-wrap 承担，不再用超大 padding 垫高 */
   padding: var(--space-content);
   display: block;
-  will-change: scroll-position;
-  contain: layout style paint;
   /* 禁止 CSS smooth + 浏览器 scroll anchoring 在内容增高时微调 scroll，减少贴底时的闪动 */
   scroll-behavior: auto;
   overflow-anchor: none;
