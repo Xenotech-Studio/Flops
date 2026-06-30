@@ -20213,6 +20213,13 @@ async def chat_stream(
                         # 发送步骤完成信号，告知前端可以保存这一步了
                         yield f"data: {json.dumps({'type': 'step_complete'})}\n\n"
                         await asyncio.sleep(0)  # 让出控制权，确保信号立即发送
+                        # 真实进展(完成一个 step = 提交了新消息) → 清零 resume_count，避免 legit 长会话
+                        # (反复热更新但一直在推进)被自动 resume 上限误杀。
+                        if is_chat_v2 and chat_run_id and _chatv2_store is not None:
+                            try:
+                                _chatv2_store.note_progress(chat_run_id)
+                            except Exception:
+                                pass
 
                         # 注：ask_user_question 不再是终结工具。它在工具循环里阻塞等用户点选，
                         # 答案作为 tool_result 续跑同一轮（见上方 ASK_USER_QUESTION 阻塞块）。
@@ -20242,6 +20249,11 @@ async def chat_stream(
                                 pass
                         yield f"data: {json.dumps({'type': 'step_complete'})}\n\n"
                         await asyncio.sleep(0)
+                        if is_chat_v2 and chat_run_id and _chatv2_store is not None:
+                            try:
+                                _chatv2_store.note_progress(chat_run_id)
+                            except Exception:
+                                pass
                         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 当前步骤已流式输出，长度: {len(assistant_message)} 字符")
                         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 工具调用循环结束，总步数: {step + 1}")
                         _te_turnend = _try_drain_task_events_at_turn_end(assistant_message, reasoning_message_content)

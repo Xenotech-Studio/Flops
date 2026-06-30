@@ -37,8 +37,12 @@ def _json_dumps(obj: Any) -> str:
 
 _KEY_PREFIX = "chatv2"
 _DONE_TTL_SECONDS = 1800  # 30 分钟，用于完结后历史回放
-_MAX_RESUME_COUNT = 10  # 同一 run 最多被自动 resume 这么多次。超过则视为"reload 风暴"或卡死循环，
-                        # 强制 mark_finished("resume_failed") 写一条 v2_resume_failed 事件给前端，避免无限拖延。
+_MAX_RESUME_COUNT = 10  # 同一 run 连续"无进展"地被自动 resume 这么多次才止损。这是抓"毒丸 run
+                        # (resume 一跑就崩) / 紧致死循环"的断路器，不是限制总重启次数——legit 的长会话
+                        # (agent 边改 server 边被热更新打断) 可能重启远超 10 次。故计数会被"真实进展"和
+                        # "够长的时间间隔"清零(见 note_progress / mark_resuming)，只有真正空转才累加撞顶。
+                        # 撞顶 → mark_finished("resume_failed") + 写 v2_resume_failed 事件给前端体面收尾。
+_RESUME_COUNT_RESET_GAP_SECONDS = 300  # 两次自动 resume 间隔 > 5min → 不是"崩了立刻重拉"的紧致循环，清零计数。
 
 
 def _meta_key(run_id: str) -> str:
@@ -173,7 +177,18 @@ class ChatV2RunStore:
         m = self.get_meta(run_id)
         if not m:
             return 0
-        new_count = m.resume_count + 1
+        now = time.time()
+        # 时间闸：距上次自动 resume 已超过 5min，说明不是"崩了立刻被重拉"的紧致死循环
+        # （毒丸 run 会被 recovery 飞快反复拉起），而是 run 正常跑了一阵才又撞上热更新 → 清零既往计数。
+        prev_at_raw = _decode(self.r.hget(_meta_key(run_id), "last_resume_at"))
+        try:
+            prev_at = float(prev_at_raw) if prev_at_raw else 0.0
+        except (TypeError, ValueError):
+            prev_at = 0.0
+        base = m.resume_count
+        if prev_at and (now - prev_at) > _RESUME_COUNT_RESET_GAP_SECONDS:
+            base = 0
+        new_count = base + 1
         if new_count > _MAX_RESUME_COUNT:
             # 超限：写一条带 done=true 的失败事件给前端 + 标 resume_failed + 不再续跑。
             failed_chunk = (
@@ -196,12 +211,22 @@ class ChatV2RunStore:
             return 0
         self.r.hset(
             _meta_key(run_id),
-            mapping={"status": "running", "resume_count": str(new_count)},
+            mapping={"status": "running", "resume_count": str(new_count), "last_resume_at": str(now)},
         )
         # 清掉上一轮 worker 在 SIGTERM/CancelledError 路径写入的 done=true 残留事件——
         # 否则 resume 后前端 subscribe_only replay 时遇到 done 即 streamCompleted=true 退出 reconnect loop。
         self._trim_trailing_done(run_id)
         return new_count
+
+    def note_progress(self, run_id: str) -> None:
+        """run 完成了一个 step（提交了新消息）= 真实推进 → 清零 resume_count。
+        崩在 step 之前的毒丸 run 走不到这里 → 计数照常累加、最终撞 _MAX_RESUME_COUNT 被止损。
+        幂等、便宜（一次 HSET）；run meta 不存在则 no-op。"""
+        try:
+            if self.r.exists(_meta_key(run_id)):
+                self.r.hset(_meta_key(run_id), "resume_count", "0")
+        except Exception:
+            pass
 
     def _trim_trailing_done(self, run_id: str, max_trim: int = 8) -> int:
         """RPOP 末尾连续 'done: true' / 'cancelled' 事件，最多 max_trim 条。"""
