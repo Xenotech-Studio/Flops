@@ -3336,6 +3336,59 @@ async def execute_tool(
                     full_task_ids=full_task_ids,
                     include_task_fields=include_task_fields,
                 )
+            elif function_name == "create_task":
+                access_token = get_user_access_token(user_id)
+                if not access_token:
+                    return {"success": False, "error": "无法获取用户的访问令牌，请确保用户已登录 FlowTask"}
+                args = arguments if isinstance(arguments, dict) else {}
+                result = await handler(
+                    user_id=user_id,
+                    access_token=access_token,
+                    project_id=str(args.get("project_id", "")).strip(),
+                    title=str(args.get("title", "")).strip(),
+                    note=str(args.get("note", "") or "") if args.get("note") is not None else "",
+                    parent_task_id=str(args.get("parent_task_id") or "").strip() if args.get("parent_task_id") else None,
+                    existing_child_id=str(args.get("existing_child_id") or "").strip() if args.get("existing_child_id") else None,
+                    end_datetime=str(args.get("end_datetime") or "").strip() if args.get("end_datetime") else None,
+                    priority=str(args.get("priority") or "").strip() if args.get("priority") else None,
+                    task_type=str(args.get("type") or "task").strip(),
+                    unorganized=bool(args.get("unorganized", False)),
+                    files=args.get("files") if args.get("files") else None,
+                )
+            elif function_name == "update_task":
+                access_token = get_user_access_token(user_id)
+                if not access_token:
+                    return {"success": False, "error": "无法获取用户的访问令牌，请确保用户已登录 FlowTask"}
+                args = arguments if isinstance(arguments, dict) else {}
+                # 只传已提供的字段；未传的靠 handler 的 _UNSET sentinel 跳过
+                kw: dict = {"user_id": user_id, "access_token": access_token, "task_id": str(args.get("task_id", "")).strip()}
+                for _k in ("title", "note", "done", "priority", "end_datetime"):
+                    if _k in args and args[_k] is not None:
+                        kw[_k] = args[_k]
+                if "files" in args:
+                    kw["files"] = args.get("files")
+                result = await handler(**kw)
+            elif function_name == "move_task_to_project":
+                access_token = get_user_access_token(user_id)
+                if not access_token:
+                    return {"success": False, "error": "无法获取用户的访问令牌，请确保用户已登录 FlowTask"}
+                args = arguments if isinstance(arguments, dict) else {}
+                result = await handler(
+                    user_id=user_id,
+                    access_token=access_token,
+                    task_id=str(args.get("task_id", "")).strip(),
+                    target_project_id=str(args.get("target_project_id", "")).strip(),
+                )
+            elif function_name == "delete_task":
+                access_token = get_user_access_token(user_id)
+                if not access_token:
+                    return {"success": False, "error": "无法获取用户的访问令牌，请确保用户已登录 FlowTask"}
+                args = arguments if isinstance(arguments, dict) else {}
+                result = await handler(
+                    user_id=user_id,
+                    access_token=access_token,
+                    task_id=str(args.get("task_id", "")).strip(),
+                )
             elif function_name in ("search_engine", "read_page_subagent"):
                 # 读页/搜索筛选用「与主模型同供应商」的小快模型 + 对应 Key（勿用主模型 ID + OpenRouter Key）
                 _b = auxiliary_task_litellm_bundle(get_conversation_model(user_id, conversation_id=conversation_id) or "", "web_read")
