@@ -12143,7 +12143,16 @@ class _ChatV2Run:
 
     async def is_active(self) -> bool:
         async with self.lock:
-            return not self.done
+            if self.done:
+                return False
+            wt = self.worker_task
+        # done 仍为 False，但 worker_task 已结束（异常逃逸 / 被取消却没翻 done / 被 GC）——视为已死。
+        # 不能再算活跃，否则这种「半死」run 会永久占着会话的 active 锁，把后续 regenerate / 继续生成
+        # 全顶成 409（case 2：标志位与真实存活脱节）。worker_task is None 表示 owned run 还在 spawn
+        # 途中（worker_task 在创建后才赋值）/ 或 from_redis 只读实例（那条已 done，上面已 return），按活跃处理。
+        if wt is not None and wt.done():
+            return False
+        return True
 
     @classmethod
     async def from_redis(
@@ -12357,6 +12366,18 @@ async def _chat_v2_sanitize_conversation_payload(
         run = _chat_v2_runs.get((user_id, conversation_id, rid))
     if run is not None and await run.is_active():
         return False
+    # owned run 存在但已不活跃：要么已正常 done，要么 worker_task 已结束却没来得及 finish（半死）。
+    # 后者会让下面的 Redis meta 仍停在 status=running、从而不肯清 active 锁 → 这里补一刀 finish 把
+    # meta 落定、并清掉 Redis 上的 active run 记录，让半死 run 不再永久粘锁（case 2 自愈）。
+    # 仅在 worker_task 确已结束时补刀；worker 仍活着的 run 上面 is_active 已 return，不会走到这。
+    if run is not None and not run.done:
+        try:
+            await run.finish()
+            await _chat_v2_clear_redis_active_run(user_id, conversation_id, rid)
+        except Exception:
+            logging.getLogger(__name__).exception(
+                "reconcile 补刀 finish 半死 chat_v2 run 失败 run_id=%s", rid
+            )
     # 进程内已 done 或不存在：再问 Redis
     if _chatv2_store is not None:
         try:
@@ -19341,14 +19362,29 @@ async def chat_stream(
                             tool_args_text = tool_args if isinstance(tool_args, str) else json.dumps(tool_args, ensure_ascii=False)
 
                             parsed_tool_args = {}
+                            _tool_args_malformed = False
                             if isinstance(tool_args, dict):
                                 parsed_tool_args = dict(tool_args)
-                            else:
-                                try:
-                                    maybe_obj = json.loads(tool_args) if isinstance(tool_args, str) else {}
-                                    parsed_tool_args = maybe_obj if isinstance(maybe_obj, dict) else {}
-                                except Exception:
+                            elif isinstance(tool_args, str):
+                                _ta_stripped = tool_args.strip()
+                                if not _ta_stripped:
+                                    # 无参工具：空串当作空参对象，正常执行
                                     parsed_tool_args = {}
+                                else:
+                                    try:
+                                        maybe_obj = json.loads(_ta_stripped)
+                                        if isinstance(maybe_obj, dict):
+                                            parsed_tool_args = maybe_obj
+                                        else:
+                                            # 合法 JSON 但不是对象（裸数组 / 字符串等）：无法当工具参数
+                                            _tool_args_malformed = True
+                                    except Exception:
+                                        # 非法 / 截断 JSON：典型是 LLM 流式响应被中断（idle timeout / partial
+                                        # response），arguments 只收到半截（如 '{"session_id":'）。绝不能拿它去
+                                        # 执行工具——历史上这会让 worker 卡死在工具里、留下永不结束的 active run（case 1）。
+                                        _tool_args_malformed = True
+                            else:
+                                parsed_tool_args = {}
 
                             flowdoc_skip_execute = False
                             flowdoc_prebuilt_result: Optional[Dict[str, Any]] = None
@@ -19377,6 +19413,28 @@ async def chat_stream(
                                 logger.info(
                                     f"[{request_id}] {get_time_offset(request_start_time)} "
                                     f"FlowDoc 门禁：已将槽位 {i} 改写为 doc_read 并代执行"
+                                )
+
+                            # 工具调用参数不是合法 JSON 对象（多半是 LLM 流式响应被中断 / 截断）：不执行该工具，
+                            # 直接回一条错误 tool 结果，让模型自行重试或收尾。绝不拿半截参数去调用工具——那正是
+                            # case 1 里 worker 卡死在工具内、留下永不结束 active run 的根因。复用 flowdoc 的
+                            # skip-execute 代执行通道（下方 `if flowdoc_skip_execute:` 分支会把 prebuilt 当 result）。
+                            if _tool_args_malformed and not flowdoc_skip_execute:
+                                flowdoc_skip_execute = True
+                                flowdoc_prebuilt_result = {
+                                    "success": False,
+                                    "error": (
+                                        "工具调用参数不是合法 JSON 对象，疑似流式响应被中断 / 截断，已跳过本次工具执行；"
+                                        "请重新发起该工具调用。"
+                                        f"（原始参数片段：{tool_args_text[:200]}）"
+                                    ),
+                                    "tool_args_malformed": True,
+                                }
+                                yield f"data: {json.dumps({'type': 'tool_call_ready', 'index': i, 'name': tool_name, 'arguments': tool_args_text}, ensure_ascii=False)}\n\n"
+                                await asyncio.sleep(0)
+                                logger.warning(
+                                    f"[{request_id}] {get_time_offset(request_start_time)} "
+                                    f"工具 {tool_name} 参数非法 JSON，跳过执行并回错误结果（防 partial-stream 卡死）"
                                 )
 
                             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 执行工具 {i+1}/{len(tool_calls_dict)}: {tool_name}")
