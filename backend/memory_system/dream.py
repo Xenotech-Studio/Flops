@@ -182,6 +182,69 @@ def list_dream_snapshots(r: Any, uid: str, aid: str) -> List[str]:
     return sorted(out, reverse=True)
 
 
+def dream_snapshot_meta(r: Any, uid: str, aid: str, ts: str) -> Optional[Dict[str, Any]]:
+    """读某份快照的元信息（各密文字段字符长度），不解密。快照不存在返回 None。"""
+    try:
+        raw = r.get(_dream_snapshot_key(uid, aid, ts))
+    except Exception:
+        return None
+    if not raw:
+        return None
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8", "replace")
+    try:
+        snap = json.loads(raw)
+    except Exception:
+        return None
+    out: Dict[str, Any] = {"ts": ts, "encrypted": snap.get("encrypted")}
+    for f in _DREAM_SNAPSHOT_CIPHERTEXT_FIELDS:
+        if isinstance(snap.get(f), str):
+            out[f + "_len"] = len(snap[f])
+    return out
+
+
+def restore_dream_snapshot(r: Any, uid: str, aid: str, ts: str) -> Dict[str, Any]:
+    """把某份快照的记忆密文字段写回 agent record（**回滚**）。
+
+    直接搬密文、**不需 K_agent、不经 _save_agent_record 的重加密**——快照里就是已加密态，
+    原样写回即可。只覆盖 _DREAM_SNAPSHOT_CIPHERTEXT_FIELDS 中快照实际含有的字段；
+    不动 encrypted / k_agent_blob / 其它元数据（仅刷新 updated_at）。
+
+    返回 {ok, restored: [字段名], note}。
+    """
+    snap_key = _dream_snapshot_key(uid, aid, ts)
+    try:
+        raw_snap = r.get(snap_key)
+    except Exception as e:
+        return {"ok": False, "note": f"读快照失败: {e}"}
+    if not raw_snap:
+        return {"ok": False, "note": f"快照不存在: {snap_key}"}
+    if isinstance(raw_snap, bytes):
+        raw_snap = raw_snap.decode("utf-8", "replace")
+    try:
+        snap = json.loads(raw_snap)
+    except Exception as e:
+        return {"ok": False, "note": f"快照解析失败: {e}"}
+
+    rec = _load_raw_agent_record(r, uid, aid)
+    if not rec:
+        return {"ok": False, "note": "agent record 不存在"}
+
+    restored: List[str] = []
+    for f in _DREAM_SNAPSHOT_CIPHERTEXT_FIELDS:
+        if isinstance(snap.get(f), str):
+            rec[f] = snap[f]
+            restored.append(f)
+    if not restored:
+        return {"ok": False, "note": "快照里没有可回滚的记忆密文字段"}
+    rec["updated_at"] = datetime.now().isoformat()
+    try:
+        r.set(_agent_record_key(uid, aid), json.dumps(rec, ensure_ascii=False))
+    except Exception as e:
+        return {"ok": False, "note": f"写回 record 失败: {e}"}
+    return {"ok": True, "restored": restored, "note": f"已从 {ts} 回滚 {len(restored)} 个字段"}
+
+
 # ---------------------------------------------------------------- 工具定义
 
 DREAM_TOOLS = [
@@ -547,7 +610,9 @@ __all__ = [
     "DREAM_TOOLS",
     "dream_enabled",
     "dream_log_file_path",
+    "dream_snapshot_meta",
     "list_dream_snapshots",
+    "restore_dream_snapshot",
     "run_dream_sync",
     "snapshot_agent_memory",
 ]
