@@ -13,12 +13,30 @@ const DisplaySettingsContext = createContext(null);
 
 const API_PREFS = '/api/user/layout-preferences';
 
+// TTS 语音自动播放开关：后端用户偏好为准，localStorage 仅作离线/首帧缓存。默认关闭。
+const TTS_AUTOPLAY_CACHE_KEY = 'flops_tts_autoplay';
+function readCachedTtsAutoplay() {
+  try {
+    return window.localStorage?.getItem(TTS_AUTOPLAY_CACHE_KEY) === 'on';
+  } catch {
+    return false;
+  }
+}
+function writeCachedTtsAutoplay(enabled) {
+  try {
+    window.localStorage?.setItem(TTS_AUTOPLAY_CACHE_KEY, enabled ? 'on' : 'off');
+  } catch {
+    /* localStorage 不可用：仅本次会话生效 */
+  }
+}
+
 export function DisplaySettingsProvider({ children }) {
   const { token, getAuthHeaders } = useAuthContext();
   const [showTokenUsageInChat, setShowTokenUsageInChatState] = useState(true);
   const [hideShortThinking, setHideShortThinkingState] = useState(true);
   const [usageCurrencyDisplay, setUsageCurrencyDisplayState] = useState(() => normalizeUsageCurrencyMode());
   const [colorThemeMode, setColorThemeModeState] = useState(() => readStoredColorThemeMode());
+  const [ttsAutoplay, setTtsAutoplayState] = useState(() => readCachedTtsAutoplay());
   const [prefsLoaded, setPrefsLoaded] = useState(false);
 
   const fetchPrefs = useCallback(async () => {
@@ -27,6 +45,7 @@ export function DisplaySettingsProvider({ children }) {
       setHideShortThinkingState(true);
       setUsageCurrencyDisplayState(normalizeUsageCurrencyMode());
       setColorThemeModeState(readStoredColorThemeMode());
+      setTtsAutoplayState(readCachedTtsAutoplay());
       setPrefsLoaded(true);
       return;
     }
@@ -49,6 +68,10 @@ export function DisplaySettingsProvider({ children }) {
           const next = normalizeColorThemeMode(prefs.color_theme);
           setColorThemeModeState(next);
           writeStoredColorThemeMode(next);
+        }
+        if (typeof prefs.tts_autoplay === 'boolean') {
+          setTtsAutoplayState(prefs.tts_autoplay);
+          writeCachedTtsAutoplay(prefs.tts_autoplay);
         }
       }
     } catch {
@@ -137,6 +160,25 @@ export function DisplaySettingsProvider({ children }) {
     [token, getAuthHeaders],
   );
 
+  const setTtsAutoplay = useCallback(
+    async (value) => {
+      const next = !!value;
+      setTtsAutoplayState(next);
+      writeCachedTtsAutoplay(next); // 缓存兜底，但后端为准（下次 fetchPrefs 会覆盖）
+      if (!token) return;
+      try {
+        await fetch(API_PREFS, {
+          method: 'POST',
+          headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+          body: JSON.stringify({ tts_autoplay: next }),
+        });
+      } catch {
+        /* ignore：本地已更新，下次进入会从后端对齐 */
+      }
+    },
+    [token, getAuthHeaders],
+  );
+
   const resolvedColorTheme = useMemo(
     () => resolveEffectiveTheme(colorThemeMode),
     [colorThemeMode],
@@ -153,6 +195,8 @@ export function DisplaySettingsProvider({ children }) {
       colorThemeMode,
       setColorThemeMode,
       resolvedColorTheme,
+      ttsAutoplay,
+      setTtsAutoplay,
       prefsLoaded,
       refreshPrefs: fetchPrefs,
     }),
@@ -166,6 +210,8 @@ export function DisplaySettingsProvider({ children }) {
       colorThemeMode,
       setColorThemeMode,
       resolvedColorTheme,
+      ttsAutoplay,
+      setTtsAutoplay,
       prefsLoaded,
     ],
   );

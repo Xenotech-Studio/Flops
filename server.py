@@ -4150,6 +4150,7 @@ from routers import models as _r_models
 from routers import flowdoc as _r_flowdoc
 from routers import flowtask as _r_flowtask
 from routers import asr as _r_asr
+from routers import tts as _r_tts
 from routers import dev_recorder as _r_dev_recorder
 from routers import dream as _r_dream
 app.include_router(_r_user_prefs.router)
@@ -4158,6 +4159,7 @@ app.include_router(_r_models.router)
 app.include_router(_r_flowdoc.router)
 app.include_router(_r_flowtask.router)
 app.include_router(_r_asr.router)
+app.include_router(_r_tts.router)
 app.include_router(_r_dev_recorder.router)
 app.include_router(_r_dream.router)
 # ─────────────────────────────────────────────────────────────────────────────
