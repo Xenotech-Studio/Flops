@@ -210,6 +210,22 @@ FLOPS_TOK_GLOBAL_CALIBRATION = 1.0   # 手调纠偏；按对话真实 usage 自�
 # VOLC_ASR_HOTWORDS = ["Flops", "FlowDoc", "FlowTask"]
 
 # --------------------
+# 火山引擎 豆包 语音合成大模型 — 双向流式 TTS 中转（WS /api/ws/tts）
+# --------------------
+# 复用上面 ASR 的同一个火山账号：不填 VOLC_TTS_APP_KEY / VOLC_TTS_ACCESS_KEY 时回退到 VOLC_ASR_*。
+# 需在控制台为应用开通「语音合成大模型」；speaker 必须是本账号已开通的音色 ID。
+# VOLC_TTS_SPEAKER = "zh_female_wanwanxiaohe_moon_bigtts"
+# 资源 ID（默认大模型双向流式）
+# VOLC_TTS_RESOURCE_ID = "volc.service_type.10029"
+# 端点
+# VOLC_TTS_WS_URL = "wss://openspeech.bytedance.com/api/v3/tts/bidirection"
+# 输出音频（前端按 ready 消息里的 sample_rate/format 播放）
+# VOLC_TTS_FORMAT = "pcm"            # pcm(raw s16le,流式播放最省事) / mp3 / ogg_opus
+# VOLC_TTS_SAMPLE_RATE = 24000
+# VOLC_TTS_SPEECH_RATE = 0          # 语速 [-50,100]
+# VOLC_TTS_LOUDNESS_RATE = 0        # 音量 [-50,100]
+
+# --------------------
 # APNs（Apple Push Notification service）— iOS 后台/锁屏推送
 # --------------------
 # 私钥（.p8，从 Apple Developer 「Keys」生成的 APNs Auth Key），与 firebase JSON 同放 backend/secrets/。

@@ -1,0 +1,31 @@
+/* 语音开关按钮：外观与三点菜单触发器（.conv-header-menu-trigger）完全一致，
+   仅内部图标不同（喇叭 vs 三个点）；开/关状态靠图标区分（Volume2 vs VolumeX）。
+   下列规则逐条对齐 ConversationHeaderMenu.css 的 .conv-header-menu-trigger。 */
+.voice-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: var(--color-bg);
+  color: var(--color-text);
+  cursor: pointer;
+  padding: 0;
+}
+
+.voice-toggle-btn:hover:not(:disabled) {
+  background: var(--color-bg-muted);
+  border-color: var(--color-text-subtle);
+}
+
+.voice-toggle-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* 关闭态：外壳（含边框）与三点按钮完全一致，仅图标转灰以区分开/关 */
+.voice-toggle-btn.is-off {
+  color: var(--color-text-subtle);
+}
