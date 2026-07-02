@@ -30,7 +30,7 @@ from urllib.parse import unquote, urlencode
 
 from common.terminal_normalize import normalize_tool_result_terminal_fields
 from conversation_system.chatv2_state import ChatV2RunMeta, ChatV2RunStore
-from llm_system.stream_coalescer import ChatV2StreamCoalescer, sse_inject_replay_cursor
+from llm_system.stream_coalescer import ChatV2StreamCoalescer, sse_inject_replay_cursor, _parse_data_json
 
 import httpx
 from collections import deque
@@ -12305,9 +12305,53 @@ async def _chat_v2_get_run(user_id: str, conversation_id: str, run_id: str) -> O
     )
 
 
+def _replay_is_full_snapshot_trc(d: Optional[Dict[str, Any]]) -> bool:
+    """判断某 chunk 是否为「整份替换式」tool_result_chunk 快照：即 coalescer 每 2s 落盘的累计
+    快照（`set` 为全量 _trc_merged）。带 patches / stdout_append 的是增量，带 attachment_transfer
+    的走非合并路径 —— 这些都不算整份快照，不能被折叠丢弃。"""
+    if not isinstance(d, dict):
+        return False
+    if d.get("type") != "tool_result_chunk":
+        return False
+    s = d.get("set")
+    if not isinstance(s, dict):
+        return False
+    if d.get("patches") is not None or d.get("stdout_append") is not None:
+        return False
+    if "attachment_transfer" in s:
+        return False
+    return True
+
+
+def _collapse_replay_chunks(chunks: List[str], start_index: int) -> List[str]:
+    """回放前折叠：同一 index 且在 buffer 里相邻的两条整份 tool_result_chunk 快照中，前一条必然被
+    后一条完全覆盖（相邻 = 之间没有任何其它事件入 buffer = 同一累计窗口的连续 2s 快照，后者是前者
+    的超集），故丢弃前一条无损。这把长跑工具（如装环境命令）几百上千份重复的命令行日志快照压成最后一份。
+
+    关键：前端对不带 `_replay_from` 的 chunk 用 `replayFrom += 1` 计数推进重连游标，单纯丢弃会让游标
+    错位。故给每条保留的 chunk 注入其在原 buffer 中的绝对下标（start_index + i + 1），前端据此把游标
+    重置为绝对值，与丢弃了多少条无关。注入在明文域完成，加密封装在下游 maybe_encrypt_sse_stream。"""
+    n = len(chunks)
+    if n == 0:
+        return []
+    parsed = [_parse_data_json(c) for c in chunks]
+    out: List[str] = []
+    for i in range(n):
+        d = parsed[i]
+        if (
+            _replay_is_full_snapshot_trc(d)
+            and i + 1 < n
+            and _replay_is_full_snapshot_trc(parsed[i + 1])
+            and parsed[i + 1].get("index") == d.get("index")  # type: ignore[union-attr]
+        ):
+            continue
+        out.append(sse_inject_replay_cursor(chunks[i], start_index + i + 1))
+    return out
+
+
 async def _chat_v2_subscribe_stream(run: _ChatV2Run, replay_from: int = 0):
     replay, done = await run.snapshot(replay_from=replay_from)
-    for chunk in replay:
+    for chunk in _collapse_replay_chunks(replay, max(0, int(replay_from or 0))):
         yield chunk
     if done:
         return
