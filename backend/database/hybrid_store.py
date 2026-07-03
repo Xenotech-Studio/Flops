@@ -259,6 +259,30 @@ def get_message(conv_id: str, msg_id: str) -> dict[str, Any] | None:
     return msg
 
 
+def attach_message_audio(conv_id: str, run_id: str, audio_meta: dict[str, Any]) -> bool:
+    """把服务端 TTS 生成的音频信息写进本 run 对应 assistant 消息的 ``metadata['audio']``。
+
+    Write-through：SQLite 更新 ``metadata_json`` + 失效该消息的 Redis 缓存（会话列表读走
+    SQLite-direct，故只需失效单条 msg 缓存供 get_message 走对）。找不到该 assistant 消息返回
+    False —— 调用方（audio_persist）据此重试，覆盖「上传比消息落库快」的时序竞态。"""
+    found = message_data.get_assistant_msg_by_run(conv_id, run_id)
+    if found is None:
+        return False
+    msg_id, meta = found
+    if not isinstance(meta, dict):
+        meta = {}
+    meta["audio"] = audio_meta
+    ok = message_data.update_message_metadata(conv_id, msg_id, meta)
+    if ok:
+        r = _redis()
+        if r is not None:
+            try:
+                r.delete(_msg_cache_key(conv_id, msg_id))
+            except Exception as e:
+                logger.warning("attach_message_audio cache invalidate failed %s/%s: %s", conv_id, msg_id, e)
+    return ok
+
+
 def save_message(msg: dict[str, Any]) -> None:
     """Write-through save: SQLite first; Redis cache + ZSET indexes after.
 
