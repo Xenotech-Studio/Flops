@@ -10,8 +10,11 @@
 - UserSpeechScheduler：每用户一把 asyncio.Lock（FIFO 公平）。抢到才「说话」，实现同一用户
   多对话同一时刻只推一路，其余排队。
 - RunTtsSynthesizer：绑一个 run。懒启动：首句到达才检查是否有订阅者在线——无则直接停用，
-  不连火山、不计费。抢到用户说话档 + 火山建连后，边收句边合成、PCM 扇出。同一对话新起 run
-  会抢占旧 run（regen 立刻改口）。
+  不连火山、不计费。占用粒度是「agent 循环」而非整个 run：一段连续文本产出（burst）一抢说话档，
+  只在「建连 → 合成完毕 → 按已发 PCM 时长延时」期间持有（客户端把 PCM 预排到未来时间线，release
+  太早会与下一路叠音；延时 = bytes/(sample_rate*2) 秒）；文本静默超过 grace（进入工具执行等）即
+  收火山、放档让别的对话插入，run 内后续 burst 重新抢档——工具执行期不持锁。同一对话新起 run 会
+  抢占旧 run（regen 立刻改口）。
 
 隔离原则（试点约束的延续）：TTS 任何异常/超时都不得触碰 LLM 生成——独立 asyncio.Task、
 全程 try/except、建连超时降级为静默停用。feed()/finish()/abort() 均为同步非阻塞（只入队 /
@@ -35,6 +38,10 @@ _BOUNDARY_CHARS = frozenset("。！？!?，,；;…\n")
 _CONNECT_TIMEOUT = 12.0
 _QUEUE_MAXSIZE = 512        # 每订阅者音频帧上限（约几秒 PCM）；满则丢最旧帧
 _SENTINEL = object()       # 文本流结束哨兵
+# 说话档占用粒度 = 一个 agent 循环（一段连续文本产出），不是整个 run。文本静默超过此值即判定当前
+# 循环产出结束（进入工具执行等），收火山、播完、放档让别的对话插入。取值需大于正常句间空隙（连续
+# 长回复不断档），小于典型工具执行时长（工具期能及时让位）。这是产品手感参数，可调。
+_BURST_IDLE_GRACE = 1.0    # 秒
 
 ConvKey = Tuple[str, str]  # (user_id, conversation_id)
 
@@ -207,30 +214,65 @@ class RunTtsSynthesizer:
         return -1
 
     async def _run(self) -> None:
-        """独立 drain task：抢档 → 建连 → 边收句边合成 → PCM 扇出。全程与 LLM 隔离。"""
-        session: Optional[VolcTTSSession] = None
-        slot_held = False
+        """独立 drain task：以「agent 循环」为占用粒度，逐个 burst 抢档合成、播完放档。
+
+        一个 run 可能含多个 agent 循环（每次工具调用前后各一段文本产出）。一段连续文本产出 = 一个
+        burst：首句到达才抢说话档 + 建连火山，边收句边合成扇出；文本静默超过 grace（进入工具执行等）
+        即收尾火山、按播放时长压锁后释放，让别的对话插入；本 run 后续 burst 重新抢档。收到 _SENTINEL
+        表示整 run 收尾。抢档推迟到每个 burst 首句，工具执行期不持锁。全程与 LLM 隔离。
+        """
         lock = self._scheduler.slot(self._user_id)
-        speak_started = False
         try:
-            # 无订阅者：直接停用，绝不连火山（按量计费闸门）
+            # 无订阅者：直接停用，绝不连火山（按量计费闸门）。此判断不占锁。
             if not self._hub.has_subscribers(self._user_id, self._conversation_id):
-                self._disabled = True
-                return
-            await lock.acquire()
-            slot_held = True
-            # 抢到档可能已排队很久：再确认订阅者仍在、未被抢占
-            if self._aborted or not self._hub.has_subscribers(self._user_id, self._conversation_id):
                 self._disabled = True
                 return
             settings = VolcTTSSettings.from_config()
             if not settings.configured:
                 self._disabled = True
                 return
+            sr = int(settings.sample_rate)
+
+            while not self._aborted and not self._disabled:
+                # 等本 burst 首句（不占锁；工具执行期 / burst 之间就停在这里，别的对话可抢档）。
+                first = await self._text_q.get()
+                if first is _SENTINEL:      # 整 run 文本流收尾
+                    break
+                if self._aborted:
+                    break
+                run_done = await self._synthesize_burst(lock, settings, sr, first)
+                if run_done:                # burst 内收到 _SENTINEL：run 结束
+                    break
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning(
+                "run tts loop error user=%s conv=%s run=%s: %s",
+                self._user_id, self._conversation_id, self._run_id, e,
+            )
+        finally:
+            self._registry.pop_if(self._key, self)
+
+    async def _synthesize_burst(self, lock, settings, sr: int, first_text: str) -> bool:
+        """跑一个 agent 循环的合成：抢档 → 建连 → 发文本（含 first_text）→ 静默 grace 收尾 → 播放
+        延时 → 放档。返回 True 表示本 burst 末尾收到 _SENTINEL（整 run 结束）。"""
+        session: Optional[VolcTTSSession] = None
+        slot_held = False
+        speak_started = False
+        cancelled = False        # 被 abort（regen 抢占）→ 收尾跳过播放延时，让新 run 立刻接手
+        saw_sentinel = False     # 本 burst 是否读到 _SENTINEL（整 run 收尾）
+        total_bytes = 0          # 本 burst 已扇出的 PCM 总字节数，用于按播放时长延时放档
+        try:
+            # 抢说话档：一个 burst 一抢。首句已在队列、马上建连合成。
+            await lock.acquire()
+            slot_held = True
+            # 抢到档可能已排队很久：再确认订阅者仍在、未被抢占
+            if self._aborted or not self._hub.has_subscribers(self._user_id, self._conversation_id):
+                self._disabled = True
+                return False
             session = VolcTTSSession(settings, uid=self._user_id)
             await asyncio.wait_for(session.connect(), timeout=_CONNECT_TIMEOUT)
 
-            sr = int(settings.sample_rate)
             self._hub.publish(
                 self._user_id, self._conversation_id,
                 AudioFrame(kind="speak_start", run_id=self._run_id, sample_rate=sr),
@@ -238,30 +280,41 @@ class RunTtsSynthesizer:
             speak_started = True
 
             async def _sender() -> None:
+                nonlocal saw_sentinel
+                await session.send_text(first_text)
                 while True:
-                    item = await self._text_q.get()
+                    try:
+                        item = await asyncio.wait_for(self._text_q.get(), timeout=_BURST_IDLE_GRACE)
+                    except asyncio.TimeoutError:
+                        break               # 文本静默超过 grace：本 burst 产出结束（进入工具执行等）
                     if item is _SENTINEL:
+                        saw_sentinel = True
                         break
                     await session.send_text(item)
-                await session.finish()
+                await session.finish()      # 通知火山把积压文本合成完并结束会话
 
             async def _receiver() -> None:
+                nonlocal total_bytes
                 async for ev in session.events():
                     if ev.kind == "audio" and ev.audio:
+                        total_bytes += len(ev.audio)
                         self._hub.publish(
                             self._user_id, self._conversation_id,
                             AudioFrame(kind="audio", run_id=self._run_id, audio=ev.audio, sample_rate=sr),
                         )
 
             await asyncio.gather(_sender(), _receiver())
+            return saw_sentinel
         except asyncio.CancelledError:
-            # abort 抢占：不再往下合成；speak_end 在 finally 补发让客户端收段
+            # abort 抢占：不再往下合成；speak_end 在 finally 补发让客户端收段，且跳过播放延时
+            cancelled = True
             raise
         except Exception as e:
             logger.warning(
                 "run tts synth error user=%s conv=%s run=%s: %s",
                 self._user_id, self._conversation_id, self._run_id, e,
             )
+            return False
         finally:
             if speak_started:
                 try:
@@ -276,12 +329,20 @@ class RunTtsSynthesizer:
                     await session.close()
                 except Exception:
                     pass
+            # 播放延时放档：火山吐完（合成完）远早于客户端播完——客户端把 PCM 按 _playhead 预排到未来
+            # 时间线上。若此刻就 release，另一路会在本段还在播时抢档切入 → 同设备叠音。故按已扇出 PCM
+            # 的总时长再压一会儿锁（raw s16le：bytes/(sample_rate*2) 秒，略高估更安全）。
+            # 被 abort（regen 抢占）不延时；延时期间再被新一轮 abort 则立即让位。
             if slot_held:
+                if total_bytes > 0 and not cancelled:
+                    try:
+                        await asyncio.sleep(total_bytes / (sr * 2))
+                    except asyncio.CancelledError:
+                        pass  # 延时中被同对话新 run abort：吞掉取消，正常收尾放档让其接手
                 try:
                     lock.release()
                 except Exception:
                     pass
-            self._registry.pop_if(self._key, self)
 
 
 # ─────────────────────────── 模块级单例 + 工厂 ───────────────────────────
