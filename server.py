@@ -242,6 +242,10 @@ from conversation_system.store import (
     push_pending_task_event,
     pending_task_events_key,
     drain_pending_task_events,
+    add_running_bg_task,
+    remove_running_bg_task,
+    has_running_bg_tasks,
+    running_bg_task_ids_by_conversation,
     pending_send_queue_key,
     push_send_queue_item,
     list_send_queue_items,
@@ -12567,6 +12571,35 @@ async def _inbox_sse_notify_conversation_unread(user_id: str, conversation_id: s
     await _inbox_sse_broadcast_line(user_id, line)
 
 
+async def _inbox_sse_notify_task_status(
+    user_id: str,
+    conversation_id: str,
+    task_id: str,
+    status: str,
+    device_id: str = "",
+    description: str = "",
+    exit_code: Optional[int] = None,
+) -> None:
+    """后台任务级实时状态：任务启动/完成/失败时推给该用户全部在线端。
+    与 conversation_run 互补——conversation_run 覆盖「agent 在跑」，本事件覆盖「agent 未跑
+    但后台任务还在跑」。接收端据 status 增删会话运行集，驱动 tab ⏳ 与 pill 脉冲/刷新。"""
+    payload: Dict[str, Any] = {
+        "type": "task_status",
+        "conversation_id": conversation_id,
+        "task_id": task_id,
+        "status": status,
+        "device_id": device_id or "",
+        "description": description or "",
+    }
+    if exit_code is not None:
+        try:
+            payload["exit_code"] = int(exit_code)
+        except Exception:
+            payload["exit_code"] = exit_code
+    line = f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+    await _inbox_sse_broadcast_line(user_id, line)
+
+
 async def _inbox_sse_notify_sidebar_refresh(
     user_id: str,
     reason: str = "structure",
@@ -12755,6 +12788,33 @@ async def ws_executor(websocket: WebSocket):
                         except Exception:
                             pass
                 continue
+            if data.get("type") == "task_started":
+                # 执行端后台任务*启动*的异步推送：维护会话级「运行中后台任务」集合 + 实时广播 task_status。
+                # 覆盖「agent 未跑但后台任务在跑」——tab ⏳ / pill 脉冲的数据源。SADD 幂等；执行端重连时
+                # 对全部 running 任务重发本事件，服务端重启后借此重建集合。
+                bg_tid = (data.get("task_id") or "").strip()
+                conv_id_from_event = (data.get("conversation_id") or "").strip()
+                if not bg_tid or not conv_id_from_event or not redis_client_user:
+                    continue
+                try:
+                    add_running_bg_task(redis_client_user, user_id, conv_id_from_event, bg_tid)
+                except Exception as _e:
+                    logger.warning(f"add_running_bg_task failed task={bg_tid}: {_e}")
+                try:
+                    asyncio.create_task(
+                        _inbox_sse_notify_task_status(
+                            user_id,
+                            conversation_id=conv_id_from_event,
+                            task_id=bg_tid,
+                            status="running",
+                            device_id=device_id,
+                            description=data.get("description") or "",
+                            exit_code=None,
+                        )
+                    )
+                except Exception as _e:
+                    logger.warning(f"notify task_status(running) failed task={bg_tid}: {_e}")
+                continue
             if data.get("type") == "task_finished":
                 # 执行端后台任务完成的异步推送：脱离当前 run_tool，不走 _executor_pending_tasks。
                 # 重连重发可能让同一 task_id 多次出现——用 Redis SETNX 做幂等。
@@ -12794,6 +12854,26 @@ async def ws_executor(websocket: WebSocket):
                     )
                 except Exception as _e:
                     logger.warning(f"push_pending_task_event failed task={bg_tid}: {_e}")
+                # 任务结束：从会话运行集移除 + 广播 task_status（final）——让 tab ⏳ / pill 实时熄灯。
+                # 幂等：SETNX dedup 保证重连重发不会重复走到这里，SREM 本身也幂等。
+                try:
+                    remove_running_bg_task(redis_client_user, user_id, conv_id_from_event, bg_tid)
+                except Exception as _e:
+                    logger.warning(f"remove_running_bg_task failed task={bg_tid}: {_e}")
+                try:
+                    asyncio.create_task(
+                        _inbox_sse_notify_task_status(
+                            user_id,
+                            conversation_id=conv_id_from_event,
+                            task_id=bg_tid,
+                            status=(data.get("status") or "exited"),
+                            device_id=device_id,
+                            description=data.get("description") or "",
+                            exit_code=data.get("exit_code"),
+                        )
+                    )
+                except Exception as _e:
+                    logger.warning(f"notify task_status(final) failed task={bg_tid}: {_e}")
                 # 自主触发：会话空闲就起一个 background_trigger run 让 agent 立刻处理；
                 # 有活跃 run 则不起（tool-loop drain 当穿插）。executor 随事件带来的
                 # k_conv_wire / k_agent_wire 用于加密对话现场提供 K_conv。
@@ -15502,6 +15582,16 @@ async def get_conversations(
 
         # 按更新时间倒序排序（ISO 字符串字典序 == 时间序）
         conversations.sort(key=lambda x: x.get("updated_at") or "", reverse=True)
+        # has_running_tasks：会话是否有运行中的后台任务（单次 SMEMBERS pipeline，避免每会话一次 RTT）。
+        # 与 chat_v2_running 正交——后者是 agent 在跑，本字段是「agent 未跑但后台任务在跑」。
+        try:
+            _run_task_map = running_bg_task_ids_by_conversation(
+                redis_client_user, user_id, [c["id"] for c in conversations]
+            )
+        except Exception:
+            _run_task_map = {}
+        for _c in conversations:
+            _c["has_running_tasks"] = _c["id"] in _run_task_map
         return conversations
 
     # SQLite scan + ISO 转换 + 字段拼装 跑线程池
@@ -15522,15 +15612,21 @@ async def conversations_inbox_stream(user_id: str = Depends(get_current_user_id)
         def _both_snapshots() -> tuple:
             run_out: Dict[str, bool] = {}
             unread_out: Dict[str, bool] = {}
-            for conv_id, conv_data in _inbox_snapshot_conv_pairs(user_id):
+            pairs = _inbox_snapshot_conv_pairs(user_id)
+            for conv_id, conv_data in pairs:
                 if str(conv_data.get("active_chat_v2_run_id") or "").strip():
                     run_out[conv_id] = True
                 if conv_data.get("chat_v2_unread"):
                     unread_out[conv_id] = True
-            return run_out, unread_out
+            # 后台任务运行集：cid -> [task_id,...]（单次 SMEMBERS pipeline）。带具体 id 让接收端
+            # 精确按 id 增删，避免粗粒度布尔种子在部分任务结束后残留 ⏳。
+            tasks_out = running_bg_task_ids_by_conversation(
+                redis_client_user, user_id, [cid for cid, _ in pairs]
+            )
+            return run_out, unread_out, tasks_out
 
-        snap_run, snap_unread = await asyncio.to_thread(_both_snapshots)
-        yield f"data: {json.dumps({'type': 'inbox_snapshot', 'running': snap_run, 'unread': snap_unread}, ensure_ascii=False)}\n\n"
+        snap_run, snap_unread, snap_tasks = await asyncio.to_thread(_both_snapshots)
+        yield f"data: {json.dumps({'type': 'inbox_snapshot', 'running': snap_run, 'unread': snap_unread, 'tasks': snap_tasks}, ensure_ascii=False)}\n\n"
         q = await _inbox_sse_register(user_id)
         try:
             while True:
@@ -15898,6 +15994,12 @@ async def get_conversation(
         conversation["agent_profile"] = {"agent_id": "", "display_name": "", "call_name": ""}
     _g_agentprof = time.monotonic()
     out = dict(conversation)
+    # has_running_tasks：本会话是否有运行中的后台任务（单次 SCARD）。与 chat_v2_running 正交——
+    # 前者 agent 在跑，本字段是「agent 未跑但后台任务在跑」。Desktop 打开会话时据此种 tab ⏳。
+    try:
+        out["has_running_tasks"] = has_running_bg_tasks(redis_client_user, user_id, conversation_id)
+    except Exception:
+        out["has_running_tasks"] = False
     if _conversation_messages_are_ciphertext_only(conversation.get("messages")):
         # E2E 会话只读快照无 K_conv：content 全是定长占位符，server 解不开密文 → 绝不在占位符
         # 上算 verbatim tail 冒充正文 token 数。优先回 chat_stream 上次在真明文上算完、落库的纯数字

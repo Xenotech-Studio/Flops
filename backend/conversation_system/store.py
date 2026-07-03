@@ -1034,6 +1034,78 @@ def drain_pending_task_events(r: Any, user_id: str, conversation_id: str) -> Lis
     return out
 
 
+# ── 后台任务「运行中」集合（会话级）──────────────────────────────────────────
+# task_finished 队列（上面）只在任务*结束*时排一条；而 tab ⏳ / pill 脉冲需要「agent 未跑
+# 但后台任务还在跑」这个*进行中*状态。执行端 task_started/task_finished 两个 WS 事件维护本集合：
+# SADD 于 started、SREM 于 finished。SET 元素为 task_id。幂等（SADD/SREM 天然去重），
+# 执行端重连时对全部 running 任务重发 task_started，服务端重启后借此重建集合。TTL 兜底防僵尸。
+def running_bg_tasks_key(user_id: str, conversation_id: str) -> str:
+    return f"running_bg_tasks:{user_id}:{conversation_id}"
+
+
+def add_running_bg_task(r: Any, user_id: str, conversation_id: str, task_id: str) -> None:
+    if r is None or not user_id or not conversation_id or not task_id:
+        return
+    try:
+        key = running_bg_tasks_key(user_id, conversation_id)
+        r.sadd(key, task_id)
+        # 与 pending_task_events 同款 24h 兜底：正常结束时 SREM 清掉，僵尸集合最多留一天
+        r.expire(key, 86400)
+    except Exception:
+        pass
+
+
+def remove_running_bg_task(r: Any, user_id: str, conversation_id: str, task_id: str) -> None:
+    if r is None or not user_id or not conversation_id or not task_id:
+        return
+    try:
+        r.srem(running_bg_tasks_key(user_id, conversation_id), task_id)
+    except Exception:
+        pass
+
+
+def has_running_bg_tasks(r: Any, user_id: str, conversation_id: str) -> bool:
+    """单会话是否有运行中的后台任务（get_conversation 的 has_running_tasks 用）。"""
+    if r is None or not user_id or not conversation_id:
+        return False
+    try:
+        return bool(r.scard(running_bg_tasks_key(user_id, conversation_id)))
+    except Exception:
+        return False
+
+
+def running_bg_task_ids_by_conversation(
+    r: Any, user_id: str, conversation_ids: Any
+) -> Dict[str, List[str]]:
+    """批量取「有运行中后台任务的会话 → [task_id,...]」，单次 SMEMBERS pipeline。
+
+    inbox_snapshot 用它把 tasks 字段种到客户端（带具体 task_id，接收端可精确按 id 增删，
+    不会因粗粒度布尔种子在部分任务结束后残留 ⏳）。会话列表只取 keys 判布尔即可。
+    仅返回非空集合的会话。"""
+    out: Dict[str, List[str]] = {}
+    if r is None or not user_id or not conversation_ids:
+        return out
+    ids = list(conversation_ids)
+    if not ids:
+        return out
+    try:
+        pipe = r.pipeline(transaction=False)
+        for cid in ids:
+            pipe.smembers(running_bg_tasks_key(user_id, cid))
+        results = pipe.execute()
+    except Exception:
+        return out
+    for cid, members in zip(ids, results or []):
+        tids: List[str] = []
+        for m in (members or ()):
+            s = m.decode("utf-8") if isinstance(m, (bytes, bytearray)) else str(m)
+            if s:
+                tids.append(s)
+        if tids:
+            out[cid] = tids
+    return out
+
+
 # ── P2：用户待发队列（Cursor 式）+ 用户穿插队列 ──────────────────────────────
 # 待发队列：agent 在跑时用户发的消息先排这里（服务端存，多端可见），本段 run 结束后按序
 # 自动作为「触发」起新 run（一次一条）。每项含 content（K_conv 加密后的密文，明文不落盘）+
