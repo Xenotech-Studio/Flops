@@ -34,12 +34,17 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
-def _token_from_query(websocket: WebSocket) -> str:
+def _query_param(websocket: WebSocket, name: str) -> str:
     query_string = (websocket.scope.get("query_string") or b"").decode("utf-8")
+    prefix = f"{name}="
     for part in query_string.split("&"):
-        if part.startswith("access_token="):
+        if part.startswith(prefix):
             return unquote(part.split("=", 1)[1])
     return ""
+
+
+def _token_from_query(websocket: WebSocket) -> str:
+    return _query_param(websocket, "access_token")
 
 
 @router.websocket("/api/ws/tts")
@@ -155,6 +160,95 @@ async def ws_tts(websocket: WebSocket):
         await asyncio.gather(from_client(), from_volc())
     finally:
         await session.close()
+        try:
+            await websocket.close()
+        except Exception:
+            pass
+
+
+@router.websocket("/api/ws/audio")
+async def ws_audio(websocket: WebSocket):
+    """服务端驱动 TTS 的音频订阅端点（纯下行）。
+
+    WS /api/ws/audio?conversation_id=...&access_token=...
+
+    连上即成为该对话的音频订阅者：后端在该对话的 chat_v2 run 产出 token 时自己切句合成，
+    把 PCM 扇给所有订阅者。客户端不参与切句/合成，只收 PCM 播放。
+
+    服务端 → 客户端:
+        {"type":"ready","sample_rate":24000,"format":"pcm","channels":1}   订阅就绪
+        {"type":"speak_start","run_id":...,"sample_rate":...}              某 run 的一段语音开始
+        二进制帧                                                            原始音频分片(s16le PCM)
+        {"type":"speak_end","run_id":...}                                  该段语音结束
+
+    run_id 做段级标签：客户端据此在新段开始时清旧排程，避免抢占/改口时叠音。
+    鉴权同 /api/ws/tts：query 传 Flops access_token。默认关闭由客户端控制（开=连，关=断）。
+    """
+    token = _token_from_query(websocket)
+    conversation_id = _query_param(websocket, "conversation_id")
+    user_id = None
+    if token and app_state.redis_client_user is not None:
+        try:
+            user_id = get_user_id_from_token(token, app_state.redis_client_user)
+        except Exception:
+            pass
+    if not user_id:
+        await websocket.close(code=4401, reason="Missing or invalid access_token (query)")
+        return
+    if not conversation_id:
+        await websocket.close(code=4400, reason="Missing conversation_id (query)")
+        return
+
+    from tts_system.audio_broker import audio_hub
+
+    settings = VolcTTSSettings.from_config()
+    await websocket.accept()
+    await websocket.send_json(
+        {
+            "type": "ready",
+            "sample_rate": settings.sample_rate,
+            "format": settings.audio_format,
+            "channels": 1,
+        }
+    )
+
+    q = audio_hub.subscribe(user_id, conversation_id)
+
+    async def pump():
+        """hub → client：把扇出的帧转成 WS 消息。"""
+        while True:
+            frame = await q.get()
+            if frame.kind == "audio":
+                await websocket.send_bytes(frame.audio)
+            elif frame.kind == "speak_start":
+                await websocket.send_json(
+                    {"type": "speak_start", "run_id": frame.run_id, "sample_rate": frame.sample_rate}
+                )
+            elif frame.kind == "speak_end":
+                await websocket.send_json({"type": "speak_end", "run_id": frame.run_id})
+
+    async def reader():
+        """纯订阅端点：客户端一般不发内容，仅靠此感知断连（收到 disconnect 即返回）。"""
+        while True:
+            msg = await websocket.receive()
+            if msg.get("type") == "websocket.disconnect":
+                return
+
+    pump_task = asyncio.create_task(pump())
+    reader_task = asyncio.create_task(reader())
+    try:
+        done, pending = await asyncio.wait(
+            [pump_task, reader_task], return_when=asyncio.FIRST_COMPLETED
+        )
+        for t in pending:
+            t.cancel()
+    except Exception as e:
+        logger.warning("ws_audio error user=%s conv=%s: %s", user_id, conversation_id, e)
+    finally:
+        audio_hub.unsubscribe(user_id, conversation_id, q)
+        for t in (pump_task, reader_task):
+            if not t.done():
+                t.cancel()
         try:
             await websocket.close()
         except Exception:

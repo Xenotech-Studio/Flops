@@ -17665,6 +17665,16 @@ async def chat_stream(
             _inflight_run_keys[chat_run_id] = (_kconv_bytes, _kagent_bytes)
             _inflight_registered_rid = chat_run_id
 
+        # 服务端驱动 TTS：本 run 的合成器（懒启动；无音频订阅者 / 未配置 / 出错则自停用，绝不连火山
+        # 也绝不触碰 LLM 生成）。仅 chat_v2 有音频订阅模型。feed()/finish() 同步非阻塞，不拖慢 token 循环。
+        _tts_synth = None
+        if is_chat_v2:
+            try:
+                from tts_system.audio_broker import make_run_synthesizer
+                _tts_synth = make_run_synthesizer(user_id, conversation_id, chat_run_id)
+            except Exception:
+                _tts_synth = None
+
         async def generate_response():
             nonlocal conversation, messages, llm_messages
             # regenerate timing：step 循环跨多轮 LLM call，用 generate_response 作用域的 guard
@@ -18874,6 +18884,13 @@ async def chat_stream(
                                         # 立即发送到前端
                                         data = f"data: {json.dumps({'content': content_chunk, 'done': False})}\n\n"
                                         yield data
+                                        # 服务端 TTS：把可见正文喂给合成器切句合成（不含 thinking/reasoning，
+                                        # 那是下方 _rchunk 分支）。同步非阻塞、静默容错，绝不影响文字流。
+                                        if _tts_synth is not None:
+                                            try:
+                                                _tts_synth.feed(content_chunk)
+                                            except Exception:
+                                                pass
                                         await asyncio.sleep(0)  # 让出控制权，确保立即发送
 
                                     if delta:
@@ -20794,6 +20811,13 @@ async def chat_stream(
                     fallback = f"data: {json.dumps({'content': '', 'error': str(exc), 'done': True})}\n\n"
                     await run.append(fallback)
                 finally:
+                    # 文本流收尾：通知合成器把残余半句合成完并结束会话（同步非阻塞、幂等）。
+                    # 放在 run.finish() 之前，确保即便 run.finish() 抛（reload cancel）也已通知。
+                    if _tts_synth is not None:
+                        try:
+                            _tts_synth.finish()
+                        except Exception:
+                            pass
                     await run.finish()
                     await _chat_v2_clear_redis_active_run(user_id, conversation_id, run_id)
                     # 正常完成 / LLM 异常：清掉本 run 的内存密钥登记 + keystash 暂存的 K_conv / K_agent。
