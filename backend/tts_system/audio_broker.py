@@ -154,6 +154,12 @@ class RunTtsSynthesizer:
         self._aborted = False                # 被同对话新 run 抢占
         self._task: Optional[asyncio.Task] = None
 
+        # 音频落库（非加密对话）：每 burst 合成完 → mp3 → COS → 挂到 assistant 消息 metadata。
+        self._persist_audio: Optional[bool] = None   # None=未判定；_run 里查一次（非加密才开）
+        self._audio_urls: list[str] = []             # 本 run 已上传的各 burst 音频 URL（累积）
+        self._persist_lock = asyncio.Lock()          # 串行化各 burst 的编码/上传/落库，保证 segment 有序
+        self._persist_tasks: set = set()             # 持有 fire-and-forget 落库任务引用，防 GC
+
     # -------- 供 server.py 调用（同步非阻塞，token 循环里安全）--------
     def feed(self, token: str) -> None:
         """喂一个 LLM 文本 token（可为半句/多句）。凑满整句即入队。"""
@@ -233,6 +239,16 @@ class RunTtsSynthesizer:
                 return
             sr = int(settings.sample_rate)
 
+            # 本对话是否落库音频（非加密 + 功能开）：整 run 判一次，放线程里查（读 conv）。
+            if self._persist_audio is None:
+                try:
+                    from tts_system import audio_persist
+                    self._persist_audio = await asyncio.to_thread(
+                        audio_persist.should_persist, self._conversation_id
+                    )
+                except Exception:
+                    self._persist_audio = False
+
             while not self._aborted and not self._disabled:
                 # 等本 burst 首句（不占锁；工具执行期 / burst 之间就停在这里，别的对话可抢档）。
                 first = await self._text_q.get()
@@ -253,6 +269,28 @@ class RunTtsSynthesizer:
         finally:
             self._registry.pop_if(self._key, self)
 
+    def _spawn_audio_persist(self, pcm: bytes, sr: int) -> None:
+        """后台落库一段 burst 音频（fire-and-forget）。_persist_lock 串行化，保证多 burst 的
+        segment 顺序累积；异常全吞，绝不影响 TTS/LLM。"""
+        async def _job() -> None:
+            try:
+                from tts_system import audio_persist
+                async with self._persist_lock:
+                    url = await audio_persist.persist_burst_audio(
+                        self._user_id, self._conversation_id, self._run_id,
+                        pcm, sr, self._audio_urls,
+                    )
+                    if url:
+                        self._audio_urls.append(url)
+            except Exception as e:
+                logger.warning(
+                    "tts audio persist task error conv=%s run=%s: %s",
+                    self._conversation_id, self._run_id, e,
+                )
+        t = asyncio.create_task(_job())
+        self._persist_tasks.add(t)
+        t.add_done_callback(self._persist_tasks.discard)
+
     async def _synthesize_burst(self, lock, settings, sr: int, first_text: str) -> bool:
         """跑一个 agent 循环的合成：抢档 → 建连 → 发文本（含 first_text）→ 静默 grace 收尾 → 播放
         延时 → 放档。返回 True 表示本 burst 末尾收到 _SENTINEL（整 run 结束）。"""
@@ -262,6 +300,7 @@ class RunTtsSynthesizer:
         cancelled = False        # 被 abort（regen 抢占）→ 收尾跳过播放延时，让新 run 立刻接手
         saw_sentinel = False     # 本 burst 是否读到 _SENTINEL（整 run 收尾）
         total_bytes = 0          # 本 burst 已扇出的 PCM 总字节数，用于按播放时长延时放档
+        burst_pcm: list = []     # 本 burst 扇出的 PCM（仅落库开启时累积），burst 结束后编码上传
         try:
             # 抢说话档：一个 burst 一抢。首句已在队列、马上建连合成。
             await lock.acquire()
@@ -302,8 +341,13 @@ class RunTtsSynthesizer:
                             self._user_id, self._conversation_id,
                             AudioFrame(kind="audio", run_id=self._run_id, audio=ev.audio, sample_rate=sr),
                         )
+                        if self._persist_audio:
+                            burst_pcm.append(ev.audio)  # 落库用：攒本 burst 全部 PCM
 
             await asyncio.gather(_sender(), _receiver())
+            # 本 burst 合成完：非加密对话 → 后台编码 mp3 + 上传 COS + 挂到 assistant 消息（不占说话档）。
+            if self._persist_audio and burst_pcm:
+                self._spawn_audio_persist(b"".join(burst_pcm), sr)
             return saw_sentinel
         except asyncio.CancelledError:
             # abort 抢占：不再往下合成；speak_end 在 finally 补发让客户端收段，且跳过播放延时

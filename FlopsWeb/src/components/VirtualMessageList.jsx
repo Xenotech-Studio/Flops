@@ -3,6 +3,7 @@ import { useVirtualizer } from '@tanstack/react-virtual';
 import { defaultRangeExtractor } from '@tanstack/virtual-core';
 import { MarkdownContent, ContextCompressDivider, UserMessageBubbleRow } from '../flops-chat-ui';
 import TaskEventCard from './TaskEventCard.jsx';
+import MessageAudioButton from './MessageAudioButton.jsx';
 import { formatUsageHoverDetail, formatUsageTiny } from '../utils/formatUsage.js';
 
 /**
@@ -413,6 +414,9 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
         <div className="bubble assistant-bubble">
           {!isContinuationAssistant ? (
             <span className="bubble-role">{assistantBubbleName}</span>
+          ) : null}
+          {Array.isArray(msg.metadata?.audio?.segments) && msg.metadata.audio.segments.length > 0 ? (
+            <MessageAudioButton segments={msg.metadata.audio.segments} />
           ) : null}
           {msg.blocks && msg.blocks.length > 0 ? (
             <>

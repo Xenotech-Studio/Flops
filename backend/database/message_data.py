@@ -371,6 +371,42 @@ def get_message(conv_id: str, msg_id: str) -> dict[str, Any] | None:
     return _row_to_dict(row) if row is not None else None
 
 
+def get_assistant_msg_by_run(conv_id: str, run_id: str) -> tuple[str, dict[str, Any]] | None:
+    """本 run 最新的 assistant 消息 ``(msg_id, metadata_dict)``；找不到返回 None。
+
+    服务端 TTS 用它把生成音频的 COS URL 挂到对应回复上（messages 有 run_id 列 + idx_msg_run）。
+    """
+    _require_nonempty_str(conv_id, "conv_id")
+    _require_nonempty_str(run_id, "run_id")
+    row = get_conn().execute(
+        """
+        SELECT msg_id, metadata_json FROM messages
+        WHERE conversation_id = ? AND run_id = ? AND role = 'assistant'
+        ORDER BY msg_index DESC LIMIT 1
+        """,
+        (conv_id, run_id),
+    ).fetchone()
+    if row is None:
+        return None
+    meta = _loads_or_none(row["metadata_json"])
+    return row["msg_id"], meta if isinstance(meta, dict) else {}
+
+
+def update_message_metadata(conv_id: str, msg_id: str, metadata: dict[str, Any]) -> bool:
+    """只覆盖某条消息的 ``metadata_json``（不碰其它列，避免全字段回写的加密/序列化风险）。
+    命中该行返回 True。PK 是 (conversation_id, msg_id)，故需 conv_id 定位。"""
+    _require_nonempty_str(conv_id, "conv_id")
+    _require_nonempty_str(msg_id, "msg_id")
+    if not isinstance(metadata, dict):
+        raise TypeError(f"metadata must be dict, got {type(metadata).__name__}")
+    with transaction() as conn:
+        cur = conn.execute(
+            "UPDATE messages SET metadata_json = ? WHERE conversation_id = ? AND msg_id = ?",
+            (json.dumps(metadata, ensure_ascii=False), conv_id, msg_id),
+        )
+        return cur.rowcount > 0
+
+
 def get_messages_batch(conv_id: str, msg_ids: list[str]) -> list[dict[str, Any]]:
     """Fetch many messages by id within one conversation.
 
