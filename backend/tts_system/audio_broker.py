@@ -137,6 +137,7 @@ class RunTtsSynthesizer:
         hub: AudioHub,
         scheduler: UserSpeechScheduler,
         registry: SynthRegistry,
+        k_conv: Optional[bytes] = None,
     ) -> None:
         self._user_id = user_id
         self._conversation_id = conversation_id
@@ -145,6 +146,7 @@ class RunTtsSynthesizer:
         self._scheduler = scheduler
         self._registry = registry
         self._key: ConvKey = (user_id, conversation_id)
+        self._k_conv = k_conv                # 加密对话本 run 的 32B K_conv（非加密=None），落库加密 mp3 用
 
         self._buf = ""                       # 未成句的尾巴（切句用）
         self._text_q: asyncio.Queue = asyncio.Queue()  # 已成句文本，喂给火山
@@ -239,12 +241,13 @@ class RunTtsSynthesizer:
                 return
             sr = int(settings.sample_rate)
 
-            # 本对话是否落库音频（非加密 + 功能开）：整 run 判一次，放线程里查（读 conv）。
+            # 本对话是否落库音频（功能开 + 会话存在；加密对话须有 K_conv 才落，落库时加密 mp3）。
+            # 整 run 判一次，放线程里查（读 conv）。
             if self._persist_audio is None:
                 try:
                     from tts_system import audio_persist
                     self._persist_audio = await asyncio.to_thread(
-                        audio_persist.should_persist, self._conversation_id
+                        audio_persist.should_persist, self._conversation_id, self._k_conv is not None,
                     )
                 except Exception:
                     self._persist_audio = False
@@ -278,7 +281,7 @@ class RunTtsSynthesizer:
                 async with self._persist_lock:
                     url = await audio_persist.persist_burst_audio(
                         self._user_id, self._conversation_id, self._run_id,
-                        pcm, sr, self._audio_urls,
+                        pcm, sr, self._audio_urls, self._k_conv,
                     )
                     if url:
                         self._audio_urls.append(url)
@@ -395,10 +398,15 @@ speech_scheduler = UserSpeechScheduler()
 _synth_registry = SynthRegistry()
 
 
-def make_run_synthesizer(user_id: str, conversation_id: str, run_id: str) -> RunTtsSynthesizer:
-    """建一个绑本 run 的合成器并登记（抢占同对话旧 run）。懒启动，无资源占用直到首句。"""
+def make_run_synthesizer(
+    user_id: str, conversation_id: str, run_id: str, k_conv: Optional[bytes] = None,
+) -> RunTtsSynthesizer:
+    """建一个绑本 run 的合成器并登记（抢占同对话旧 run）。懒启动，无资源占用直到首句。
+
+    k_conv：加密对话本 run 的 32B K_conv（非加密对话为 None）；落库时用它加密 mp3。"""
     synth = RunTtsSynthesizer(
         user_id, conversation_id, run_id, audio_hub, speech_scheduler, _synth_registry,
+        k_conv=k_conv,
     )
     _synth_registry.register((user_id, conversation_id), synth)
     return synth

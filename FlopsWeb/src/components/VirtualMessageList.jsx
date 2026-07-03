@@ -416,7 +416,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
             <span className="bubble-role">{assistantBubbleName}</span>
           ) : null}
           {Array.isArray(msg.metadata?.audio?.segments) && msg.metadata.audio.segments.length > 0 ? (
-            <MessageAudioButton segments={msg.metadata.audio.segments} />
+            <MessageAudioButton audio={msg.metadata.audio} conversationId={conversationId} />
           ) : null}
           {msg.blocks && msg.blocks.length > 0 ? (
             <>

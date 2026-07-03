@@ -17773,7 +17773,9 @@ async def chat_stream(
         if is_chat_v2:
             try:
                 from tts_system.audio_broker import make_run_synthesizer
-                _tts_synth = make_run_synthesizer(user_id, conversation_id, chat_run_id)
+                # 加密对话：把本 run 的 K_conv（与上面登记 _inflight_run_keys 的同一 32B 明文密钥，
+                # 非加密对话为 None）交给合成器，落库时用它 AES-GCM 加密 mp3 再传 COS（不新增服务端存储）。
+                _tts_synth = make_run_synthesizer(user_id, conversation_id, chat_run_id, k_conv=_kconv_bytes)
             except Exception:
                 _tts_synth = None
 
