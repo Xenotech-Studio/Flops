@@ -1,120 +1,102 @@
 /**
- * 实时语音合成会话:文本 → WS /api/ws/tts(服务端中转火山)→ 流式 PCM → Web Audio 播放。
+ * 服务端驱动 TTS 的「纯订阅者」:连 WS /api/ws/audio 收 PCM → Web Audio 无缝排程播放。
  *
- * 与 voiceDictation.js 对称,方向相反:那边是麦克风 PCM 上行收文本,这边是文本上行收 PCM。
+ * 架构翻转后,切句与合成都在后端做(见 backend/tts_system/audio_broker.py):后端在该对话的
+ * chat_v2 run 产出 token 时自己切句、调火山合成,把 PCM 扇给所有订阅者。本类只负责:订阅、
+ * 收 PCM、按到达顺序排到播放时间线上。不再上行文本、不参与合成决策。
  *
- * 协议(见 backend/routers/tts.py):
- *   上行  {"type":"text","text"}(可多次)、{"type":"finish"}、{"type":"cancel"}
- *   下行  {"type":"ready","sample_rate","format"} → 二进制 PCM 分片... →
- *         {"type":"sentence_start","text"} / {"type":"sentence_end"} → {"type":"done"}
+ * 协议(见 backend/routers/tts.py 的 ws_audio):
+ *   下行  {"type":"ready","sample_rate","format"} →
+ *         {"type":"speak_start","run_id","sample_rate"} → 二进制 PCM 分片... →
+ *         {"type":"speak_end","run_id"}
+ *   run_id 做段级标签:新段(run_id 变化)开始时清掉旧排程,避免抢占/改口叠音。
  *
  * 用法:
- *   const s = new VoiceSynthesisSession({ token, onSentence, onDone, onError });
- *   await s.start();                 // 建 WS + AudioContext;ready 前发的文本先攒着
- *   s.speak('你好,');               // 流式喂文本(可边收 LLM 边喂)
- *   s.speak('很高兴见到你。');
- *   s.finish();                      // 文本发完,等音频播放完触发 onDone
- *   s.cancel();                      // 放弃:停播放 + 拆连接
+ *   const sub = new VoiceAudioSubscriber({ token, conversationId });
+ *   sub.connect();       // 建 WS + AudioContext(须在用户手势内调用,如开关点击)
+ *   sub.disconnect();    // 断开:停播放 + 拆连接
  *
- * 下行音频默认为 s16le PCM(单声道,采样率取 ready.sample_rate),按到达顺序无缝排程播放。
+ * 下行音频默认 s16le PCM(单声道,采样率取 ready.sample_rate)。
  */
 
-export class VoiceSynthesisSession {
-  constructor({ token, onSentence, onDone, onError, onPlaybackStart } = {}) {
+export class VoiceAudioSubscriber {
+  constructor({ token, conversationId, serverBaseUrl } = {}) {
     this.token = token || '';
-    this.onSentence = onSentence || (() => {}); // (text) => void,一句合成开始(可做字幕)
-    this.onDone = onDone || (() => {});          // () => void,全部音频播放完毕
-    this.onError = onError || (() => {});        // (message) => void
-    this.onPlaybackStart = onPlaybackStart || (() => {}); // 第一帧音频即将出声
-    this.state = 'idle'; // idle | starting | streaming | finishing | closed
+    this.conversationId = conversationId || '';
+    this.serverBaseUrl = serverBaseUrl || ''; // web 同源留空;desktop 传 Flops 根地址
+    this.state = 'idle'; // idle | connecting | open | closed
 
     this._ws = null;
-    this._wsReady = false;
     this._audioCtx = null;
     this._sampleRate = 24000;
-    this._pendingText = [];       // ready 之前攒的文本
-    this._finishQueued = false;
     this._byteCarry = new Uint8Array(0); // 不足一个 int16 的尾字节
-    this._playhead = 0;           // 下一段音频应开始播放的 AudioContext 时间
+    this._playhead = 0;                  // 下一段音频应开始播放的 AudioContext 时间
     this._activeSources = new Set();
-    this._pending = 0;            // 已排程但未播完的段数
-    this._serverDone = false;     // 收到 {"type":"done"}
-    this._firstAudio = false;
-    this._doneTimer = null;
+    this._currentRunId = null;           // 当前正在播放的段
   }
 
-  async start() {
+  connect() {
     if (this.state !== 'idle') return;
-    this.state = 'starting';
+    this.state = 'connecting';
     try {
       this._audioCtx = new (window.AudioContext || window.webkitAudioContext)();
       if (this._audioCtx.state === 'suspended') {
-        // 需在用户手势内调用 start();否则这里可能 resume 失败
-        try { await this._audioCtx.resume(); } catch { /* 后续首帧再试 */ }
+        try { this._audioCtx.resume(); } catch { /* 首帧再试 */ }
       }
     } catch (e) {
+      console.warn('[voiceAudio] AudioContext init failed:', e?.message || e);
       this.state = 'closed';
-      this.onError(`无法初始化音频播放:${e?.message || e}`);
       return;
     }
     this._openWebSocket();
   }
 
-  /** 流式喂一段文本 */
-  speak(text) {
-    if (!text || this.state === 'closed' || this.state === 'finishing') return;
-    if (this._wsReady) {
-      this._wsSendJson({ type: 'text', text });
-    } else {
-      this._pendingText.push(text);
-    }
-  }
-
-  /** 文本发完:等剩余音频播放完毕后触发 onDone */
-  finish() {
-    if (this.state !== 'streaming' && this.state !== 'starting') return;
-    this.state = 'finishing';
-    if (this._wsReady) {
-      this._flushPending();
-      this._wsSendJson({ type: 'finish' });
-    } else {
-      this._finishQueued = true;
-    }
-    // 兜底:15s 内没能自然收尾就强制结束
-    this._doneTimer = setTimeout(() => this._finish(), 15000);
-  }
-
-  cancel() {
+  disconnect() {
     if (this.state === 'closed') return;
-    const ws = this._ws;
-    this._teardown();
     this.state = 'closed';
-    try {
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ type: 'cancel' }));
-        ws.close();
-      }
-    } catch { /* 拆除路径,忽略 */ }
+    this._teardown();
+  }
+
+  /** 用户主动「停止」:静音当前已排程的音频,但保持订阅(后续 run 仍会播)。 */
+  stopPlayback() {
+    if (this.state === 'closed') return;
+    this._stopActiveSources();
+    this._currentRunId = null;
   }
 
   // -------------------- internal --------------------
 
   _openWebSocket() {
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const url = `${proto}//${window.location.host}/api/ws/tts?access_token=${encodeURIComponent(this.token)}`;
-    const ws = new WebSocket(url);
+    let url;
+    if (this.serverBaseUrl) {
+      try {
+        const u = new URL(this.serverBaseUrl);
+        const wsProto = u.protocol === 'https:' ? 'wss:' : 'ws:';
+        url = `${wsProto}//${u.host}/api/ws/audio?conversation_id=${encodeURIComponent(this.conversationId)}&access_token=${encodeURIComponent(this.token)}`;
+      } catch {
+        console.warn('[voiceAudio] bad serverBaseUrl:', this.serverBaseUrl);
+        this.state = 'closed';
+        return;
+      }
+    } else {
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      url = `${proto}//${window.location.host}/api/ws/audio?conversation_id=${encodeURIComponent(this.conversationId)}&access_token=${encodeURIComponent(this.token)}`;
+    }
+    let ws;
+    try {
+      ws = new WebSocket(url);
+    } catch (e) {
+      console.warn('[voiceAudio] WS open failed:', e?.message || e);
+      this.state = 'closed';
+      return;
+    }
     ws.binaryType = 'arraybuffer';
     this._ws = ws;
     ws.onmessage = (ev) => this._onWsMessage(ev);
-    ws.onerror = () => {
-      if (this.state === 'starting' || this.state === 'streaming') {
-        this._fail('语音合成服务连接失败');
-      }
-    };
-    ws.onclose = (ev) => {
-      if (this.state === 'starting' || this.state === 'streaming') {
-        this._fail(ev.code === 4401 ? '登录态失效,请重新登录' : '语音合成连接中断');
-      }
+    ws.onerror = () => { /* 订阅者:连接失败不打扰,静默 */ };
+    ws.onclose = () => {
+      // 服务端关闭(如登录态失效)→ 就地收尾;开关仍开时由上层的重连策略处理(当前不自动重连)
+      if (this.state !== 'closed') { this.state = 'closed'; this._teardown(); }
     };
   }
 
@@ -124,37 +106,24 @@ export class VoiceSynthesisSession {
       return;
     }
     let msg;
-    try {
-      msg = JSON.parse(ev.data);
-    } catch {
-      return;
-    }
+    try { msg = JSON.parse(ev.data); } catch { return; }
     if (msg.type === 'ready') {
-      this._wsReady = true;
+      if (this.state === 'connecting') this.state = 'open';
       if (Number(msg.sample_rate) > 0) this._sampleRate = Number(msg.sample_rate);
-      if (this.state === 'starting') this.state = 'streaming';
-      for (const t of this._pendingText) this._wsSendJson({ type: 'text', text: t });
-      this._pendingText = [];
-      if (this._finishQueued) {
-        this._wsSendJson({ type: 'finish' });
-        this._finishQueued = false;
+      return;
+    }
+    if (msg.type === 'speak_start') {
+      if (Number(msg.sample_rate) > 0) this._sampleRate = Number(msg.sample_rate);
+      // 新段:若 run 变了,清掉旧排程(抢占/改口场景服务端已停旧段,这里保证客户端不叠音)
+      if (this._currentRunId && msg.run_id && msg.run_id !== this._currentRunId) {
+        this._stopActiveSources();
       }
+      this._currentRunId = msg.run_id || null;
       return;
     }
-    if (msg.type === 'sentence_start') {
-      this.onSentence(msg.text || '');
+    if (msg.type === 'speak_end') {
+      // 音频自然播完即可,无需额外处理;仅当 run 对得上时不清(让尾音播完)
       return;
-    }
-    if (msg.type === 'sentence_end') {
-      return;
-    }
-    if (msg.type === 'done') {
-      this._serverDone = true;
-      this._maybeFinish();
-      return;
-    }
-    if (msg.type === 'error') {
-      this._fail(`语音合成服务错误:${msg.message || msg.code || '未知'}`);
     }
   }
 
@@ -183,70 +152,28 @@ export class VoiceSynthesisSession {
     const now = ctx.currentTime;
     if (this._playhead < now + 0.05) this._playhead = now + 0.05; // 首帧留点缓冲,防欠载
     const startAt = this._playhead;
-    if (!this._firstAudio) {
-      this._firstAudio = true;
-      try { this.onPlaybackStart(); } catch { /* ignore */ }
-    }
-    this._pending += 1;
     this._activeSources.add(src);
-    src.onended = () => {
-      this._activeSources.delete(src);
-      this._pending -= 1;
-      this._maybeFinish();
-    };
+    src.onended = () => { this._activeSources.delete(src); };
     try { src.start(startAt); } catch { /* ctx 已关 */ }
     this._playhead = startAt + buffer.duration;
   }
 
-  /** 服务端 done 且所有已排程音频都播完 → 收尾 */
-  _maybeFinish() {
-    if (this._serverDone && this._pending <= 0 && this.state !== 'closed') {
-      this._finish();
-    }
-  }
-
-  _flushPending() {
-    for (const t of this._pendingText) this._wsSendJson({ type: 'text', text: t });
-    this._pendingText = [];
-  }
-
-  _wsSendJson(obj) {
-    try {
-      if (this._ws?.readyState === WebSocket.OPEN) this._ws.send(JSON.stringify(obj));
-    } catch { /* 关闭竞态,忽略 */ }
-  }
-
-  _finish() {
-    if (this.state === 'closed') return;
-    this._teardown();
-    this.state = 'closed';
-    this.onDone();
-  }
-
-  _fail(message) {
-    if (this.state === 'closed') return;
-    this._teardown();
-    this.state = 'closed';
-    this.onError(message);
-  }
-
-  _teardown() {
-    if (this._doneTimer) {
-      clearTimeout(this._doneTimer);
-      this._doneTimer = null;
-    }
+  _stopActiveSources() {
     for (const src of this._activeSources) {
       try { src.onended = null; src.stop(); } catch { /* ignore */ }
     }
     this._activeSources.clear();
-    this._pending = 0;
+    this._byteCarry = new Uint8Array(0);
+    this._playhead = this._audioCtx ? this._audioCtx.currentTime : 0;
+  }
+
+  _teardown() {
+    this._stopActiveSources();
     const ctx = this._audioCtx;
     this._audioCtx = null;
     if (ctx && ctx.state !== 'closed') ctx.close().catch(() => {});
     const ws = this._ws;
     this._ws = null;
-    this._wsReady = false;
-    this._pendingText = [];
     if (ws) {
       ws.onmessage = null;
       ws.onerror = null;

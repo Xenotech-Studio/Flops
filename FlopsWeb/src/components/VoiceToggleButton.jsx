@@ -3,8 +3,9 @@ import './VoiceToggleButton.css';
 
 /**
  * 语音合成开关：对话 header 里三点菜单左侧的功能按钮。
- * 开启时 LLM 回复才自动转语音播放（见 utils/voiceAutoPlay.js）；关闭时只显示文字、不连 TTS。
- * 状态由父层持有（localStorage 记忆，默认开启），此处仅负责展示与点击回调。
+ * 开启时连服务端音频订阅 WS，自动播放后端合成的 LLM 回复语音（见 utils/voiceSynthesis.js）；
+ * 关闭时断开、只显示文字。状态由父层持有（后端偏好跨端同步 + localStorage 兜底，默认关闭），
+ * 此处仅负责展示与点击回调。
  *
  * @param {object} props
  * @param {boolean} props.enabled — 当前是否开启

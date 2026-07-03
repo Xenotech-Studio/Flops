@@ -51,7 +51,7 @@ import {
 } from '../flops-chat-ui';
 import { encodeDiagBlob } from '../utils/diagBlob.js';
 import { VoiceDictationSession } from '../utils/voiceDictation.js';
-import { VoiceAutoPlay } from '../utils/voiceAutoPlay.js';
+import { VoiceAudioSubscriber } from '../utils/voiceSynthesis.js';
 import VoiceToggleButton from '../components/VoiceToggleButton.jsx';
 import '../flops-chat-ui/chat-ui.css';
 import {
@@ -628,61 +628,31 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   const pollResumeRunRef = useRef(null);
   streamingRef.current = streaming;
 
-  /* —— TTS 试点：LLM 流式回复自动转语音朗读（见 utils/voiceAutoPlay.js）——
-   * 只挂在 send / regen 两条「新回复」链路的 token 接收点；restore 回放（重连补全历史 token）不朗读。
-   * 一次回复 = 一个 VoiceAutoPlay 实例：首个 token 懒启动，流结束 flush()，取消/切会话/卸载 dispose()。
-   * 全程静默容错：TTS 任何失败都不得阻塞文字流式显示。 */
-  const voiceAutoPlayRef = useRef(null);
-  // 语音开关：状态存后端用户偏好（DisplaySettings，跨设备同步），localStorage 仅缓存兜底。默认关闭。
-  // feedTtsToken 里用 ref 读最新开关值，避免闭包读到旧值。
-  const ttsAutoplayEnabledRef = useRef(ttsAutoplay);
-  ttsAutoplayEnabledRef.current = ttsAutoplay;
-  const feedTtsToken = useCallback(
-    (text) => {
-      if (!text || !ttsAutoplayEnabledRef.current) return; // 关闭时直接不喂 → 永不建 TTS WS 连接
-      try {
-        let ap = voiceAutoPlayRef.current;
-        if (!ap || !ap.isActive()) {
-          // 上一段已 flush(可能还在放剩余音频)→ 停掉再新建，避免与本段叠音
-          if (ap) ap.dispose();
-          ap = new VoiceAutoPlay({ token });
-          voiceAutoPlayRef.current = ap;
-        }
-        ap.feedToken(text);
-      } catch (e) {
-        console.warn('[tts autoplay] feed failed:', e?.message || e);
-      }
-    },
-    [token],
-  );
-  const finishTtsAutoPlay = useCallback(() => {
-    // flush 后不清空 ref：本段音频仍需播完；下一段开播时 feedTtsToken 会替换/停掉它。
-    try {
-      voiceAutoPlayRef.current?.flush();
-    } catch (e) {
-      console.warn('[tts autoplay] flush failed:', e?.message || e);
-    }
-  }, []);
-  const cancelTtsAutoPlay = useCallback(() => {
-    try {
-      voiceAutoPlayRef.current?.dispose();
-    } catch (e) {
-      console.warn('[tts autoplay] dispose failed:', e?.message || e);
-    }
-    voiceAutoPlayRef.current = null;
-  }, []);
+  /* —— 服务端驱动 TTS：纯订阅者（见 utils/voiceSynthesis.js + backend/tts_system/audio_broker.py）——
+   * 架构翻转：切句/合成都在后端做，本端只在开关开启时连 /api/ws/audio 收 PCM 播放。
+   * 开关状态存后端用户偏好（DisplaySettings，跨设备同步），localStorage 仅缓存兜底，默认关闭。
+   * 开=连 WS（本对话音频订阅者）；关/切会话/卸载=断 WS。全程静默容错，绝不阻塞文字显示。 */
+  const audioSubRef = useRef(null);
   const toggleTtsAutoplay = useCallback(() => {
-    const next = !ttsAutoplayEnabledRef.current;
-    if (!next) cancelTtsAutoPlay(); // 关闭：立刻停掉正在进行的朗读
-    setTtsAutoplay(next); // 乐观更新 + 存后端偏好 + 写本地缓存（见 DisplaySettingsContext）
-  }, [cancelTtsAutoPlay, setTtsAutoplay]);
-  // 流落定（正常完成/挂起/取消后都会把 streaming 置回 false）→ 冲刷尾句收尾。
-  // 用户主动「停止」走 handleStopCurrentRun 里的 dispose（先把 ref 清空，这里便成 no-op）。
+    setTtsAutoplay(!ttsAutoplay); // 乐观更新 + 存后端偏好 + 写本地缓存；下方 effect 据此连/断
+  }, [ttsAutoplay, setTtsAutoplay]);
+  // 连/断由 [ttsAutoplay, conversationId, token] 驱动：开启即订阅本对话音频，切会话带新 id 重连。
+  // connect() 在开关点击引发的 effect 内运行，仍处用户手势的 sticky activation 窗口内，AudioContext 可 resume。
   useEffect(() => {
-    if (!streaming) finishTtsAutoPlay();
-  }, [streaming, finishTtsAutoPlay]);
-  // 切换会话 / 组件卸载：停掉遗留朗读，避免旧会话音频串场或泄漏。
-  useEffect(() => () => cancelTtsAutoPlay(), [conversationId, cancelTtsAutoPlay]);
+    if (audioSubRef.current) { audioSubRef.current.disconnect(); audioSubRef.current = null; }
+    if (ttsAutoplay && conversationId && token) {
+      try {
+        const sub = new VoiceAudioSubscriber({ token, conversationId });
+        audioSubRef.current = sub;
+        sub.connect();
+      } catch (e) {
+        console.warn('[tts audio] connect failed:', e?.message || e);
+      }
+    }
+    return () => {
+      if (audioSubRef.current) { audioSubRef.current.disconnect(); audioSubRef.current = null; }
+    };
+  }, [ttsAutoplay, conversationId, token]);
 
   /** P2 待发队列：agent 跑时发的消息排这里（服务端存），本段结束后自动作触发发；每条可「立刻穿插」。
    *  每项 { id, text, pending? }。 */
@@ -3985,7 +3955,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
 
     outboundStreamAbortRef.current?.abort();
     resumeStreamAbortRef.current?.abort();
-    cancelTtsAutoPlay(); // 用户主动停止：立刻停朗读（在 setStreaming(false) 之前清空 ref，使收尾 effect 成 no-op）
+    audioSubRef.current?.stopPlayback(); // 用户主动停止：静音当前语音，保持订阅
 
     if (cid) {
       await postCancelConversation(cid);
@@ -3998,7 +3968,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     setThinkingStatus('');
     manualStopRef.current = false;
     window.dispatchEvent(new Event('conversation-updated'));
-  }, [loading, streaming, currentAssistantBlocks, postCancelConversation, cancelTtsAutoPlay]);
+  }, [loading, streaming, currentAssistantBlocks, postCancelConversation]);
 
   const sendMessage = async (opts) => {
     const isContinueAgent = Boolean(opts && opts.continueAgent);
@@ -4577,7 +4547,6 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                 }
                 assistantMessageContent += data.content;
                 appendTextChunk(data.content);
-                feedTtsToken(data.content); // TTS 试点：同步喂给自动朗读（静默容错）
               } else if (data.type === 'context_projection_l1') {
                 // chat_stream 在真明文上算的上下文环真投影（E2E 会话唯一可信来源）。缓存并覆盖。
                 if (
@@ -5469,7 +5438,6 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                     }
                     assistantMessageContent += data.content;
                     appendTextChunk(data.content);
-                    feedTtsToken(data.content); // TTS 试点：同步喂给自动朗读（静默容错）
                   } else if (data.type === 'context_projection_l1') {
                     // chat_stream 在真明文上算的上下文环真投影（E2E 会话唯一可信来源）。缓存并覆盖。
                     if (
