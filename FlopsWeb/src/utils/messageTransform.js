@@ -90,7 +90,11 @@ export function serverMessageToLocal(msg, inheritedMetadata) {
   }
   if (role === 'assistant') {
     const text = typeof rawContent === 'string' ? rawContent : '';
-    return { role: 'assistant', content: text, blocks: [{ type: 'text', content: text }], run_id: msg.run_id ?? null };
+    return {
+      role: 'assistant', content: text, blocks: [{ type: 'text', content: text }],
+      run_id: msg.run_id ?? null,
+      ...(msg.metadata && msg.metadata.audio ? { metadata: { audio: msg.metadata.audio } } : null),
+    };
   }
   return null;
 }
@@ -113,6 +117,7 @@ export function coalesceAssistantTurn(messages) {
   const blocks = [];
   let fullContent = '';
   let groupRunId = null;
+  let groupAudio = null;   // 服务端 TTS 落库的音频（metadata.audio），挂在本 run 某条 assistant 上
   let i = 0;
   while (i < messages.length) {
     const msg = messages[i];
@@ -120,6 +125,7 @@ export function coalesceAssistantTurn(messages) {
       // run 边界标记：这条气泡归属哪个 run（取本组 assistant 的 run_id）。供前端恢复时按 run 粒度
       // 决定 truncate（只砍 active run 的未完成输出，保留其它 run 的已落库内容）。
       if (msg.run_id != null) groupRunId = msg.run_id;
+      if (msg.metadata && msg.metadata.audio) groupAudio = msg.metadata.audio;
       // 推理 / 思考字段（多别名兼容，与 server reasoning_wire 对齐）：先于正文渲染为可折叠思考块
       const reasoningRaw =
         (typeof msg.reasoning_content === 'string' && msg.reasoning_content) ||
@@ -191,6 +197,7 @@ export function coalesceAssistantTurn(messages) {
     content: fullContent || '(empty)',
     blocks: mergedBlocks,
     run_id: groupRunId,
+    ...(groupAudio ? { metadata: { audio: groupAudio } } : null),
   };
 }
 
