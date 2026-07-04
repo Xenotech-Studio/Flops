@@ -642,7 +642,20 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     if (audioSubRef.current) { audioSubRef.current.disconnect(); audioSubRef.current = null; }
     if (ttsAutoplay && conversationId && token) {
       try {
-        const sub = new VoiceAudioSubscriber({ token, conversationId });
+        const sub = new VoiceAudioSubscriber({
+          token,
+          conversationId,
+          // 音频落库完成推送：给该 run 的 assistant 消息即时注入 metadata.audio → 播放按钮立刻出现，
+          // 不用等下次刷新（persist 是异步的，晚于流结束的 done-refetch）。
+          onAudioSaved: (runId, audio) => {
+            if (!audio || !Array.isArray(audio.segments) || audio.segments.length === 0) return;
+            setMessages((prev) => prev.map((m) => (
+              m && m.role === 'assistant' && String(m.run_id ?? '') === String(runId)
+                ? { ...m, metadata: { ...(m.metadata || {}), audio } }
+                : m
+            )));
+          },
+        });
         audioSubRef.current = sub;
         sub.connect();
       } catch (e) {

@@ -121,8 +121,9 @@ async def persist_burst_audio(
     sample_rate: int,
     segments_so_far: list[str],
     k_conv: Optional[bytes] = None,
-) -> Optional[str]:
-    """编码→(加密)→上传→落库一段 burst 音频。返回新 URL（成功）或 None。全程 to_thread，绝不阻塞事件循环。
+) -> Optional[dict]:
+    """编码→(加密)→上传→落库一段 burst 音频。返回本 run 至今的 audio 元数据 dict（成功）或 None。
+    全程 to_thread，绝不阻塞事件循环。返回的 dict 供 audio_broker 通过 WS 推 audio_saved 帧给前端。
 
     k_conv 非 None（加密对话）时用它 AES-GCM 加密 mp3 再传 COS（密文落盘），metadata 标 encrypted=true，
     前端下载后用本地 K_conv 解密再播；None（非加密对话）则直接传明文 mp3。
@@ -153,4 +154,4 @@ async def persist_burst_audio(
         "segments": segments, "encrypted": encrypted,
     }
     await asyncio.to_thread(_attach_with_retry, conv_id, run_id, audio_meta)
-    return url
+    return audio_meta
