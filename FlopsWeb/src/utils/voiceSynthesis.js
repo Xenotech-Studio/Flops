@@ -20,10 +20,11 @@
  */
 
 export class VoiceAudioSubscriber {
-  constructor({ token, conversationId, serverBaseUrl } = {}) {
+  constructor({ token, conversationId, serverBaseUrl, onAudioSaved } = {}) {
     this.token = token || '';
     this.conversationId = conversationId || '';
     this.serverBaseUrl = serverBaseUrl || ''; // web 同源留空;desktop 传 Flops 根地址
+    this.onAudioSaved = typeof onAudioSaved === 'function' ? onAudioSaved : null; // (run_id, audio) => void
     this.state = 'idle'; // idle | connecting | open | closed
 
     this._ws = null;
@@ -123,6 +124,11 @@ export class VoiceAudioSubscriber {
     }
     if (msg.type === 'speak_end') {
       // 音频自然播完即可,无需额外处理;仅当 run 对得上时不清(让尾音播完)
+      return;
+    }
+    if (msg.type === 'audio_saved') {
+      // 音频已 mp3+落库:通知上层给该 run 的消息注入 metadata.audio → 播放按钮即刻出现(不用刷新)
+      if (this.onAudioSaved && msg.run_id) this.onAudioSaved(msg.run_id, msg.audio || null);
       return;
     }
   }

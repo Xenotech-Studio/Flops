@@ -226,6 +226,12 @@ async def ws_audio(websocket: WebSocket):
                 )
             elif frame.kind == "speak_end":
                 await websocket.send_json({"type": "speak_end", "run_id": frame.run_id})
+            elif frame.kind == "audio_saved":
+                # 控制帧：音频已落库，把 audio 元数据（segments/encrypted/…）作为文本 JSON 下发，
+                # 前端据 run_id 给对应消息注入 metadata.audio → 播放按钮即刻出现（无需刷新）。
+                await websocket.send_json(
+                    {"type": "audio_saved", "run_id": frame.run_id, "audio": frame.meta or {}}
+                )
 
     async def reader():
         """纯订阅端点：客户端一般不发内容，仅靠此感知断连（收到 disconnect 即返回）。"""

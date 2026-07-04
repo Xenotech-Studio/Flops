@@ -48,12 +48,16 @@ ConvKey = Tuple[str, str]  # (user_id, conversation_id)
 
 @dataclass
 class AudioFrame:
-    """扇给订阅者的一帧。kind: "speak_start" | "audio" | "speak_end"。"""
+    """扇给订阅者的一帧。kind: "speak_start" | "audio" | "speak_end" | "audio_saved"。
+
+    "audio_saved" 是控制帧（非 PCM）：本 run 某段音频已 mp3+落库，meta 携带 audio 元数据
+    （segments/format/sample_rate/encrypted），供前端即时给对应消息注入播放按钮，无需刷新。"""
 
     kind: str
     run_id: str = ""
     audio: bytes = b""
     sample_rate: int = 24000
+    meta: Optional[dict] = None
 
 
 # ────────────────────────────── AudioHub ──────────────────────────────
@@ -279,12 +283,20 @@ class RunTtsSynthesizer:
             try:
                 from tts_system import audio_persist
                 async with self._persist_lock:
-                    url = await audio_persist.persist_burst_audio(
+                    audio_meta = await audio_persist.persist_burst_audio(
                         self._user_id, self._conversation_id, self._run_id,
                         pcm, sr, self._audio_urls, self._k_conv,
                     )
-                    if url:
-                        self._audio_urls.append(url)
+                    if audio_meta:
+                        self._audio_urls = list(audio_meta.get("segments") or [])
+                        # 落库完成 → 推 audio_saved 控制帧给本对话订阅者，前端即时点亮播放按钮（不用刷新）
+                        try:
+                            self._hub.publish(
+                                self._user_id, self._conversation_id,
+                                AudioFrame(kind="audio_saved", run_id=self._run_id, meta=audio_meta),
+                            )
+                        except Exception:
+                            pass
             except Exception as e:
                 logger.warning(
                     "tts audio persist task error conv=%s run=%s: %s",
