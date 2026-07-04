@@ -3,7 +3,6 @@ import { useVirtualizer } from '@tanstack/react-virtual';
 import { defaultRangeExtractor } from '@tanstack/virtual-core';
 import { MarkdownContent, ContextCompressDivider, UserMessageBubbleRow } from '../flops-chat-ui';
 import TaskEventCard from './TaskEventCard.jsx';
-import MessageAudioButton from './MessageAudioButton.jsx';
 import { formatUsageHoverDetail, formatUsageTiny } from '../utils/formatUsage.js';
 
 /**
@@ -415,9 +414,6 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
           {!isContinuationAssistant ? (
             <span className="bubble-role">{assistantBubbleName}</span>
           ) : null}
-          {Array.isArray(msg.metadata?.audio?.segments) && msg.metadata.audio.segments.length > 0 ? (
-            <MessageAudioButton audio={msg.metadata.audio} conversationId={conversationId} />
-          ) : null}
           {msg.blocks && msg.blocks.length > 0 ? (
             <>
               <div className="tool-cards-wrap">
@@ -436,6 +432,12 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
                               ? requestContinueAgent
                               : undefined,
                           continueAgentDisabled: regenDisabled,
+                          // 语音回放：与复制按钮同口径挂在「回复结束」那条的末段文本工具栏上。
+                          // 传整个 audio 对象（含 encrypted 标记），加密对话由按钮内解密后再播。
+                          audio:
+                            !hideStreamToolbar && !msgHasAwaitingTool && !hasFollowingAssistantSameTurn
+                              ? msg.metadata?.audio
+                              : undefined,
                         }
                       : null;
                   const usageHintForBlock =

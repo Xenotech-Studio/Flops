@@ -122,6 +122,8 @@ function ChatMessagesThreadInner({
             showContinueAgentButton={regenOpts?.showContinueAgentButton ?? false}
             onContinueAgent={regenOpts?.onContinueAgent}
             continueAgentDisabled={regenOpts?.continueAgentDisabled}
+            audio={regenOpts?.audio}
+            audioConversationId={conversationId}
             usageHint={usageHint || undefined}
             usageHoverTitle={usageHoverTitle || undefined}
             compressHint={compressHint || undefined}
