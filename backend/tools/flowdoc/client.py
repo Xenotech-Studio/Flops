@@ -81,7 +81,7 @@ async def create_tree_item(
     if not base_url:
         raise ValueError("FLOWDOC_API_BASE_URL is not set")
     t = str(item_type or "").strip()
-    if t not in ("document", "folder", "transcription", "webpage", "paper"):
+    if t not in ("document", "folder", "transcription", "webpage", "paper", "flowbase"):
         raise ValueError(f"unsupported item type: {item_type}")
     pid = str(parent_id).strip() if parent_id else None
     if skip_tree_attach and not pid:

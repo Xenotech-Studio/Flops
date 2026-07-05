@@ -41,6 +41,10 @@ DOMAIN_INFO = {
         "name": "FlowDoc 文档工具包",
         "description": "与 FlowDoc 协作：文档树、录音式写文、读全文；**内嵌文档**用 **doc_create_subdoc**（webpage 等锚点；paper 下富文本须 **doc_paper_create_note_subdoc** / **doc_paper_create_exp_subdoc**）、**doc_manage_subdoc**（删除或 promote 转普通节点）；**paper** 节点用 doc_paper_get_sections / doc_paper_read / doc_paper_bake_html（arxiv HTML 缓存）；从 **PDF URL** 导入为 paper 用 **doc_paper_import_from_pdf_url**（下载后重传 COS，与聊天附件 URL 隔离）。改已有正文以 edit/patch 为主，write 整篇覆盖仅少数例外。写/编前须先 doc_read 同一篇；写成功后下一笔编辑须再读。读完后少铺垫、尽快调工具。需 FlowDoc 与 Redis。",
     },
+    "/tools/flowbase": {
+        "name": "FlowBase 结构化数据工具包",
+        "description": "轻量结构化数据库（Base → Table → 行，字段有类型）。**当用户/任务需要把数据按字段与行组织、并做筛选排序或分组聚合统计时优先打开**：实验记录与对照（如按日期分组统计 PSNR 均值）、结构化清单、可增量插入与查询的表格数据。支持字段类型 text/number/date/select/link 等，link 跨表引用；建 Base 会在 FlowDoc 树挂一个指针节点。数据存独立 flowbase.db，与文档正文/聊天隔离。",
+    },
     "/tools/skills": {
         "name": "Skills 工具包",
         "description": "技能（Skill）管理：云端全局技能（invoke_skill / list_global_skills / install_global_skill / transfer_skill_to_global，不需要执行端）；本地执行端技能（install_skill_on_executor / invoke_skill_on_executor / list_workspace_skills_on_executor，需要执行端在线）；服务端直连 registry（search_skills_on_registry / list_hot_skills_on_registry / get_skill_detail_from_registry，支持 clawhub / flopshub / skillhub）。",
@@ -177,6 +181,18 @@ PACKAGE_SYSTEM_PROMPTS = {
 - **代码块**：用 ``` 围栏，**不要**用 4 空格缩进的代码块（会和列表嵌套混淆）。
 - **分割线**：用 `---`（单独一行）。
 - **多处改动的并发姿势**：在同一个 `tool_calls` 数组里**串行连发多个 `doc_edit_as_md`** 是可以的（gate 在同一 turn 内已 doc_read 过即视为新鲜），但**不要混着 `doc_read` 一起并发**（如 `[edit, read, edit]`），那样第二个 edit 会被 gate 拦截到 fresh-read 之前的状态。原则：要么"一轮 read + 多 edit"连发，要么每个 edit 单独一轮跟 read。""",
+    "/tools/flowbase": """## FlowBase 结构化数据工具包（已打开）
+轻量结构化数据库：**Base（容器）→ Table（有 schema 的数据表）→ 行**。数据存独立 `flowbase.db`，与 FlowDoc 正文 / 聊天隔离。建 Base 时会在 FlowDoc 树里挂一个 flowbase 指针节点。
+
+**何时用**：需要把数据**按字段与行**组织、可增量插入、可筛选/排序/分页、可**分组聚合统计**（sum/avg/count/min/max）时。典型：实验记录与对照（按日期分组统计 PSNR 均值）、结构化清单、多次运行结果的累积表。**别**拿它当自由文本笔记（那用 FlowDoc）。
+
+**字段类型**：text / long_text / number / checkbox / select / multi_select / date / datetime / url / email / **link**。
+- 字段 id 由系统分配（`field_NNN`），**行数据以 field id 为键**，不是显示名——插入/查询/更新都用 field id。建表后先看返回的 schema 拿 field id。
+- **link**：`options.table_id` 指向**同一 Base 内另一张表**，值存被引用行的 `row_id`。被引用行删除时，引用它的 link 格会**自动清空**（级联置空）。
+
+**工具**：`flowbase_create`（建 Base，可带初始表 schema）/ `flowbase_add_table` / `flowbase_list_tables` / `flowbase_insert_rows`（批量，每行 {field_id: value}）/ `flowbase_query`（筛选 filters + 排序 order_by + 分页 + 字段投影 fields；**给 group_by/aggregate 转聚合模式**返回 groups）/ `flowbase_update_row`（{field_id: value}，null 清空该格）/ `flowbase_delete_rows`（row_ids 或 filters，空 filters 拒绝防误删）/ `flowbase_alter_schema`（add/rename/update/delete 字段）/ `flowbase_catalog`（按 owner_agent / purpose / source_task_id 查已建的表，便于发现之前建过什么）。
+
+**配额**：单 Base 最多 50 张表、单表最多 10 万行，超出会明确报错。建表时可带 `owner_agent` / `purpose` / `source_task_id` 写入目录，方便日后用 `flowbase_catalog` 检索。""",
     "/tools/skills": """
 ## Skills 工具包（已打开）
 
