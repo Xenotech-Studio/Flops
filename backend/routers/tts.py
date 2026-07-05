@@ -166,26 +166,49 @@ async def ws_tts(websocket: WebSocket):
             pass
 
 
+async def _send_audio_frame(websocket: WebSocket, conversation_id: str, frame) -> None:
+    """把一帧 AudioFrame 发给客户端。控制帧一律带 conversation_id（Web 忽略未知字段；
+    global 端点客户端据此归属；裸 PCM 无头，归属"最近 speak_start 的 conversation_id"）。"""
+    if frame.kind == "audio":
+        await websocket.send_bytes(frame.audio)
+    elif frame.kind == "speak_start":
+        await websocket.send_json(
+            {"type": "speak_start", "conversation_id": conversation_id,
+             "run_id": frame.run_id, "sample_rate": frame.sample_rate}
+        )
+    elif frame.kind == "speak_end":
+        await websocket.send_json(
+            {"type": "speak_end", "conversation_id": conversation_id, "run_id": frame.run_id}
+        )
+    elif frame.kind == "audio_saved":
+        # 音频已落库：把 audio 元数据下发，前端据 (conversation_id, run_id) 给对应消息注入
+        # metadata.audio → 播放按钮即刻出现（无需刷新）。
+        await websocket.send_json(
+            {"type": "audio_saved", "conversation_id": conversation_id,
+             "run_id": frame.run_id, "audio": frame.meta or {}}
+        )
+
+
 @router.websocket("/api/ws/audio")
 async def ws_audio(websocket: WebSocket):
-    """服务端驱动 TTS 的音频订阅端点（纯下行）。
+    """单对话音频订阅端点（Web 每 tab / Mobile 单对话模式）。
 
-    WS /api/ws/audio?conversation_id=...&access_token=...
+    WS /api/ws/audio?conversation_id=...&access_token=...[&client=mobile]
 
-    连上即成为该对话的音频订阅者：后端在该对话的 chat_v2 run 产出 token 时自己切句合成，
-    把 PCM 扇给所有订阅者。客户端不参与切句/合成，只收 PCM 播放。
+    连上即成为该对话的音频订阅者（一个渠道）。`client=mobile` → 渠道类型 MOBILE_SINGLE（优先级 P2，
+    压制 Desktop/Web）；缺省 / client=web → WEB（P4）。是否真收到语音由 AudioHub 的优先级裁决决定。
 
     服务端 → 客户端:
-        {"type":"ready","sample_rate":24000,"format":"pcm","channels":1}   订阅就绪
-        {"type":"speak_start","run_id":...,"sample_rate":...}              某 run 的一段语音开始
-        二进制帧                                                            原始音频分片(s16le PCM)
-        {"type":"speak_end","run_id":...}                                  该段语音结束
-
-    run_id 做段级标签：客户端据此在新段开始时清旧排程，避免抢占/改口时叠音。
-    鉴权同 /api/ws/tts：query 传 Flops access_token。默认关闭由客户端控制（开=连，关=断）。
+        {"type":"ready","sample_rate":24000,"format":"pcm","channels":1}
+        {"type":"speak_start","conversation_id":...,"run_id":...,"sample_rate":...}
+        二进制帧（s16le PCM）
+        {"type":"speak_end","conversation_id":...,"run_id":...}
+        {"type":"audio_saved","conversation_id":...,"run_id":...,"audio":{...}}
+    鉴权同 /api/ws/tts：query 传 Flops access_token。
     """
     token = _token_from_query(websocket)
     conversation_id = _query_param(websocket, "conversation_id")
+    client = (_query_param(websocket, "client") or "web").lower()
     user_id = None
     if token and app_state.redis_client_user is not None:
         try:
@@ -199,7 +222,7 @@ async def ws_audio(websocket: WebSocket):
         await websocket.close(code=4400, reason="Missing conversation_id (query)")
         return
 
-    from tts_system.audio_broker import audio_hub
+    from tts_system.audio_broker import audio_hub, ChannelType
 
     settings = VolcTTSSettings.from_config()
     await websocket.accept()
@@ -212,26 +235,14 @@ async def ws_audio(websocket: WebSocket):
         }
     )
 
-    q = audio_hub.subscribe(user_id, conversation_id)
+    ctype = ChannelType.MOBILE_SINGLE if client == "mobile" else ChannelType.WEB
+    ch = audio_hub.register(user_id, ctype, {conversation_id})
 
     async def pump():
-        """hub → client：把扇出的帧转成 WS 消息。"""
+        """hub → client：把扇给本渠道的帧转成 WS 消息。"""
         while True:
-            frame = await q.get()
-            if frame.kind == "audio":
-                await websocket.send_bytes(frame.audio)
-            elif frame.kind == "speak_start":
-                await websocket.send_json(
-                    {"type": "speak_start", "run_id": frame.run_id, "sample_rate": frame.sample_rate}
-                )
-            elif frame.kind == "speak_end":
-                await websocket.send_json({"type": "speak_end", "run_id": frame.run_id})
-            elif frame.kind == "audio_saved":
-                # 控制帧：音频已落库，把 audio 元数据（segments/encrypted/…）作为文本 JSON 下发，
-                # 前端据 run_id 给对应消息注入 metadata.audio → 播放按钮即刻出现（无需刷新）。
-                await websocket.send_json(
-                    {"type": "audio_saved", "run_id": frame.run_id, "audio": frame.meta or {}}
-                )
+            conv, frame = await ch.queue.get()
+            await _send_audio_frame(websocket, conv, frame)
 
     async def reader():
         """纯订阅端点：客户端一般不发内容，仅靠此感知断连（收到 disconnect 即返回）。"""
@@ -251,10 +262,100 @@ async def ws_audio(websocket: WebSocket):
     except Exception as e:
         logger.warning("ws_audio error user=%s conv=%s: %s", user_id, conversation_id, e)
     finally:
-        audio_hub.unsubscribe(user_id, conversation_id, q)
+        audio_hub.unregister(user_id, ch)
         for t in (pump_task, reader_task):
             if not t.done():
                 t.cancel()
+        try:
+            await websocket.close()
+        except Exception:
+            pass
+
+
+@router.websocket("/api/ws/audio/global")
+async def ws_audio_global(websocket: WebSocket):
+    """全局音频订阅端点（不绑 conversation_id）：Mobile 播报模式 / Desktop 用。
+
+    WS /api/ws/audio/global?access_token=...
+
+    双向：连上先收 ready，客户端**必须**发一条 register 声明身份，之后可发 interest 更新兴趣集。
+        上行 {"type":"register","client":"mobile","mode":"broadcast"}   → MOBILE_BROADCAST(P1), interest=ALL
+             {"type":"register","client":"desktop","conversation_ids":[...]} → DESKTOP(P3), interest=openTabIds
+             {"type":"interest","conversation_ids":[...]}               → 更新 interest（desktop 随开关 tab）
+        下行同 /api/ws/audio（控制帧带 conversation_id；裸 PCM 归属最近 speak_start 的对话）。
+    是否真收到语音由 AudioHub 优先级裁决决定（Mobile 播报压制 Desktop；Mobile 不在场 Desktop 才收）。
+    """
+    token = _token_from_query(websocket)
+    user_id = None
+    if token and app_state.redis_client_user is not None:
+        try:
+            user_id = get_user_id_from_token(token, app_state.redis_client_user)
+        except Exception:
+            pass
+    if not user_id:
+        await websocket.close(code=4401, reason="Missing or invalid access_token (query)")
+        return
+
+    from tts_system.audio_broker import audio_hub, ChannelType, _ALL
+
+    settings = VolcTTSSettings.from_config()
+    await websocket.accept()
+    await websocket.send_json(
+        {
+            "type": "ready",
+            "sample_rate": settings.sample_rate,
+            "format": settings.audio_format,
+            "channels": 1,
+        }
+    )
+
+    ch = None            # 收到合法 register 前不建渠道
+    pump_task = None
+
+    async def pump(channel):
+        while True:
+            conv, frame = await channel.queue.get()
+            await _send_audio_frame(websocket, conv, frame)
+
+    try:
+        while True:
+            msg = await websocket.receive()
+            if msg.get("type") == "websocket.disconnect":
+                break
+            raw = msg.get("text")
+            if not raw:
+                continue
+            try:
+                data = json.loads(raw)
+            except Exception:
+                continue
+            mtype = data.get("type")
+            if mtype == "register" and ch is None:
+                cli = str(data.get("client") or "").lower()
+                mode = str(data.get("mode") or "").lower()
+                if cli == "mobile" and mode == "broadcast":
+                    ctype, interest = ChannelType.MOBILE_BROADCAST, _ALL
+                elif cli == "desktop":
+                    cids = data.get("conversation_ids")
+                    interest = set(str(c) for c in cids) if isinstance(cids, list) else set()
+                    ctype = ChannelType.DESKTOP
+                else:
+                    continue  # 未知注册：忽略，等合法 register
+                ch = audio_hub.register(user_id, ctype, interest)
+                pump_task = asyncio.create_task(pump(ch))
+            elif mtype == "interest" and ch is not None:
+                cids = data.get("conversation_ids")
+                if isinstance(cids, list):
+                    audio_hub.update_interest(ch, set(str(c) for c in cids))
+    except WebSocketDisconnect:
+        pass
+    except Exception as e:
+        logger.warning("ws_audio_global error user=%s: %s", user_id, e)
+    finally:
+        if pump_task is not None and not pump_task.done():
+            pump_task.cancel()
+        if ch is not None:
+            audio_hub.unregister(user_id, ch)
         try:
             await websocket.close()
         except Exception:
