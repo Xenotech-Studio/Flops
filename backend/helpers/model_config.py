@@ -947,4 +947,13 @@ def set_conversation_model(user_id: str, conversation_id: str, model_name: str) 
         raise HTTPException(status_code=500, detail="conversation meta corrupted")
     meta["model"] = model
     app_state.redis_client_user.set(key, json.dumps(meta, ensure_ascii=False))
+    # SQLite dual-write：与 store.py 其他对话写操作同口径，把完整合并后的 meta
+    # 落到 hybrid_store（SQLite 是 canonical 真理），否则刷新页面会从 SQLite 读回
+    # 旧 model，切换失效。用同一个双写 helper（拆 promoted 列 / 时间戳强转 / 非致命）
+    # 而非只写 {id,user_id,model}——save_conversation 是全行 upsert，缺列会被 NULL 覆盖。
+    try:
+        from conversation_system.store import _hs_double_write_conv
+        _hs_double_write_conv(user_id, cid, meta)
+    except Exception:
+        pass  # dual-write failure is non-fatal（下次 read miss 会从 SQLite 回填）
     return model
