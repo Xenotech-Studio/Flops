@@ -309,6 +309,27 @@ from tools.flowdoc.tools import (
     doc_update_meta_handler,
     doc_write_as_md_handler,
 )
+from tools.flowbase.tools import (
+    TOOL_FB_CREATE,
+    TOOL_FB_LIST_TABLES,
+    TOOL_FB_ADD_TABLE,
+    TOOL_FB_INSERT_ROWS,
+    TOOL_FB_QUERY,
+    TOOL_FB_UPDATE_ROW,
+    TOOL_FB_DELETE_ROWS,
+    TOOL_FB_CATALOG,
+    TOOL_FB_ALTER_SCHEMA,
+    flowbase_create_handler,
+    flowbase_list_tables_handler,
+    flowbase_add_table_handler,
+    flowbase_insert_rows_handler,
+    flowbase_query_handler,
+    flowbase_update_row_handler,
+    flowbase_delete_rows_handler,
+    flowbase_catalog_handler,
+    flowbase_alter_schema_handler,
+    execute_flowbase_tool,
+)
 from tools.stream_test import typer_test_handler, progress_test_handler, generate_article_test_handler
 from llm_system.prompts import (
     build_chat_system_prompt_content,
@@ -1451,6 +1472,17 @@ def init_tool_registry():
         TOOL_DOC_PAPER_CREATE_EXP_SUBDOC,
         doc_paper_create_exp_subdoc_handler,
     )
+
+    # FlowBase 结构化数据工具包（数据存独立 flowbase.db，见 backend/flowbase_system）
+    register_tool("/tools/flowbase", "flowbase_create", TOOL_FB_CREATE, flowbase_create_handler)
+    register_tool("/tools/flowbase", "flowbase_list_tables", TOOL_FB_LIST_TABLES, flowbase_list_tables_handler)
+    register_tool("/tools/flowbase", "flowbase_add_table", TOOL_FB_ADD_TABLE, flowbase_add_table_handler)
+    register_tool("/tools/flowbase", "flowbase_insert_rows", TOOL_FB_INSERT_ROWS, flowbase_insert_rows_handler)
+    register_tool("/tools/flowbase", "flowbase_query", TOOL_FB_QUERY, flowbase_query_handler)
+    register_tool("/tools/flowbase", "flowbase_update_row", TOOL_FB_UPDATE_ROW, flowbase_update_row_handler)
+    register_tool("/tools/flowbase", "flowbase_delete_rows", TOOL_FB_DELETE_ROWS, flowbase_delete_rows_handler)
+    register_tool("/tools/flowbase", "flowbase_catalog", TOOL_FB_CATALOG, flowbase_catalog_handler)
+    register_tool("/tools/flowbase", "flowbase_alter_schema", TOOL_FB_ALTER_SCHEMA, flowbase_alter_schema_handler)
 
     # 临时流式测试工具（需打开「开发/测试工具包」/tools/dev）
     register_tool(
@@ -3920,6 +3952,19 @@ async def execute_tool(
                 result = await generate_article_test_handler(
                     topic=topic, stream_sink=stream_sink, model_id=model_id, api_key=api_key
                 )
+            elif function_name.startswith("flowbase_"):
+                # FlowBase 数据工具：注入 owner_user_id（=user_id）做归属校验；
+                # base_url/auth_header 仅 flowbase_create 用来挂 FlowDoc 指针节点（缺失则跳过）。
+                fb_base_url, fb_auth_header = _get_flowdoc_config(
+                    user_id, conversation_id, flops_authorization=flops_authorization
+                )
+                result = await execute_flowbase_tool(
+                    function_name,
+                    arguments if isinstance(arguments, dict) else {},
+                    owner_user_id=user_id,
+                    base_url=fb_base_url,
+                    auth_header=fb_auth_header,
+                )
             else:
                 # 其他工具：arguments 为 dict 时按需注入 stream_sink
                 if isinstance(arguments, dict):
@@ -4157,6 +4202,7 @@ from routers import asr as _r_asr
 from routers import tts as _r_tts
 from routers import dev_recorder as _r_dev_recorder
 from routers import dream as _r_dream
+from routers import flowbase as _r_flowbase
 app.include_router(_r_user_prefs.router)
 app.include_router(_r_agentf.router)
 app.include_router(_r_models.router)
@@ -4166,6 +4212,7 @@ app.include_router(_r_asr.router)
 app.include_router(_r_tts.router)
 app.include_router(_r_dev_recorder.router)
 app.include_router(_r_dream.router)
+app.include_router(_r_flowbase.router)
 # ─────────────────────────────────────────────────────────────────────────────
 
 # 配置 litellm

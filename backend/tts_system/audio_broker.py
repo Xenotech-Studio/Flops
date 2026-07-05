@@ -23,9 +23,10 @@
 from __future__ import annotations
 
 import asyncio
+import enum
 import logging
 from dataclasses import dataclass, field
-from typing import Dict, Optional, Set, Tuple
+from typing import Dict, FrozenSet, Optional, Set, Tuple, Union
 
 from tts_system.volc_client import VolcTTSSession, VolcTTSSettings
 
@@ -60,38 +61,92 @@ class AudioFrame:
     meta: Optional[dict] = None
 
 
+# ────────────────────────────── 渠道类型 + 优先级 ──────────────────────────────
+class ChannelType(enum.IntEnum):
+    """一条音频 WS 连接的类型；数值即优先级（越小越高）。见 docs/tts-global-ws-design.md §1。"""
+    MOBILE_BROADCAST = 1   # /api/ws/audio/global，播报模式，interest=ALL
+    MOBILE_SINGLE = 2      # /api/ws/audio?conversation_id=X&client=mobile
+    DESKTOP = 3            # /api/ws/audio/global，interest=openTabIds
+    WEB = 4                # /api/ws/audio?conversation_id=X（无 client 或 client=web）
+
+
+# interest 取 _ALL（该 user 全部对话）或一个 conversation_id 集合。
+_ALL = object()
+Interest = Union[object, FrozenSet[str], Set[str]]
+
+
+@dataclass(eq=False)
+class Channel:
+    """一条已连接的音频 WS。eq=False → 按对象身份入 set / 作 key，interest 可原地替换。"""
+    queue: "asyncio.Queue"
+    ctype: ChannelType
+    interest: Interest  # _ALL 或 set/frozenset[conversation_id]
+
+    def wants(self, conversation_id: str) -> bool:
+        return self.interest is _ALL or conversation_id in self.interest  # type: ignore[operator]
+
+
 # ────────────────────────────── AudioHub ──────────────────────────────
 class AudioHub:
-    """按 (user_id, conversation_id) 的音频扇出。订阅者 = /api/ws/audio 上的一个客户端。"""
+    """按 user 维护所有音频 WS 渠道，publish 时按**优先级裁决**只投给获胜渠道类型。
+
+    裁决是每 user 全局的：Mobile 在场（broadcast/single）就整体压制 Desktop/Web；见设计 §3/§4。
+    is_delivered 同时驱动合成闸门（不合成不会被投递的对话）与投递，避免"合成了没人收"。
+
+    队列项统一为 (conversation_id, frame)：per-conv pump 忽略 conv（它自知），global pump 用它给
+    控制帧带上 conversation_id、并让客户端把随后的裸 PCM 归属到该对话。"""
 
     def __init__(self) -> None:
-        self._subs: Dict[ConvKey, Set[asyncio.Queue]] = {}
+        self._channels: Dict[str, Set[Channel]] = {}
 
-    def subscribe(self, user_id: str, conversation_id: str) -> asyncio.Queue:
+    def register(self, user_id: str, ctype: ChannelType, interest: Interest) -> Channel:
         q: asyncio.Queue = asyncio.Queue(maxsize=_QUEUE_MAXSIZE)
-        self._subs.setdefault((user_id, conversation_id), set()).add(q)
-        return q
+        ch = Channel(queue=q, ctype=ctype, interest=interest)
+        self._channels.setdefault(user_id, set()).add(ch)
+        return ch
 
-    def unsubscribe(self, user_id: str, conversation_id: str, q: asyncio.Queue) -> None:
-        key = (user_id, conversation_id)
-        s = self._subs.get(key)
+    def unregister(self, user_id: str, ch: Channel) -> None:
+        s = self._channels.get(user_id)
         if s is not None:
-            s.discard(q)
+            s.discard(ch)
             if not s:
-                self._subs.pop(key, None)
+                self._channels.pop(user_id, None)
 
-    def has_subscribers(self, user_id: str, conversation_id: str) -> bool:
-        return bool(self._subs.get((user_id, conversation_id)))
+    def update_interest(self, ch: Channel, interest: Interest) -> None:
+        ch.interest = interest
+
+    def _winning_ctype(self, user_id: str) -> Optional[ChannelType]:
+        chans = self._channels.get(user_id)
+        if not chans:
+            return None
+        return min(ch.ctype for ch in chans)  # IntEnum：数值最小=优先级最高
+
+    def is_delivered(self, user_id: str, conversation_id: str) -> bool:
+        """本对话此刻是否会被投递（= 该 user 获胜渠道类型里有渠道想听它）。合成闸门与投递共用。"""
+        win = self._winning_ctype(user_id)
+        if win is None:
+            return False
+        for ch in self._channels.get(user_id, ()):  # type: ignore[union-attr]
+            if ch.ctype == win and ch.wants(conversation_id):
+                return True
+        return False
 
     def publish(self, user_id: str, conversation_id: str, frame: AudioFrame) -> None:
-        for q in list(self._subs.get((user_id, conversation_id), ())):
+        chans = self._channels.get(user_id)
+        if not chans:
+            return
+        win = min(ch.ctype for ch in chans)
+        item = (conversation_id, frame)
+        for ch in list(chans):
+            if ch.ctype != win or not ch.wants(conversation_id):
+                continue
             try:
-                q.put_nowait(frame)
+                ch.queue.put_nowait(item)
             except asyncio.QueueFull:
                 # 慢客户端：丢最旧一帧腾位再塞（丢音频而非丢连接/堆内存）
                 try:
-                    q.get_nowait()
-                    q.put_nowait(frame)
+                    ch.queue.get_nowait()
+                    ch.queue.put_nowait(item)
                 except Exception:
                     pass
 
@@ -236,7 +291,7 @@ class RunTtsSynthesizer:
         lock = self._scheduler.slot(self._user_id)
         try:
             # 无订阅者：直接停用，绝不连火山（按量计费闸门）。此判断不占锁。
-            if not self._hub.has_subscribers(self._user_id, self._conversation_id):
+            if not self._hub.is_delivered(self._user_id, self._conversation_id):
                 self._disabled = True
                 return
             settings = VolcTTSSettings.from_config()
@@ -321,7 +376,7 @@ class RunTtsSynthesizer:
             await lock.acquire()
             slot_held = True
             # 抢到档可能已排队很久：再确认订阅者仍在、未被抢占
-            if self._aborted or not self._hub.has_subscribers(self._user_id, self._conversation_id):
+            if self._aborted or not self._hub.is_delivered(self._user_id, self._conversation_id):
                 self._disabled = True
                 return False
             session = VolcTTSSession(settings, uid=self._user_id)
