@@ -17,10 +17,12 @@ from __future__ import annotations
 
 import json
 import threading
+from datetime import date, timedelta
 from typing import Any, Optional
 
 from flowbase_system import formula as _formula
 from flowbase_system import schema as _schema
+from flowbase_system import series as _series
 from flowbase_system.db import (
     get_conn,
     new_id,
@@ -571,7 +573,7 @@ def alter_schema(base_id: str, table_id: str, operations: list[dict]) -> dict:
         )
         # materialize formula columns for the new/changed definitions across the table
         if any(f.get("type") == "formula" for f in sch):
-            _recompute_formulas(conn, table_id, sch, records_table(table_id), touched_row_ids=None)
+            _recompute_formulas(conn, base_id, table_id, sch, records_table(table_id), touched_row_ids=None)
         _log_changeset(conn, base_id, table_id, "alter_schema", {"operations": operations, "schema": sch})
         out = conn.execute("SELECT * FROM flowbase_tables WHERE id = ?", (table_id,)).fetchone()
     return _table_row_to_dict(out)
@@ -631,7 +633,7 @@ def copy_field(base_id: str, table_id: str, field_id: str) -> dict:
                         (json.dumps(data, ensure_ascii=False), ts, r["row_id"]),
                     )
         if any(f.get("type") == "formula" for f in sch):
-            _recompute_formulas(conn, table_id, sch, phys, touched_row_ids=None)
+            _recompute_formulas(conn, base_id, table_id, sch, phys, touched_row_ids=None)
         _log_changeset(conn, base_id, table_id, "copy_field", {"src": field_id, "new": new_fid})
         out = conn.execute("SELECT * FROM flowbase_tables WHERE id = ?", (table_id,)).fetchone()
     return _table_row_to_dict(out)
@@ -986,6 +988,20 @@ def patch_dashboard(
     return _dashboard_row_to_dict(row)
 
 
+def _split_order_by(order_by: Any, default_order: str = "asc") -> tuple[Optional[str], str]:
+    """Parse a component's ``order_by`` — ``"field_001"``, ``"field_001 desc"``, or
+    ``{"field":.., "direction":..}`` — into ``(field, order)``. Returns
+    ``(None, default_order)`` when empty."""
+    if isinstance(order_by, dict):
+        return (order_by.get("field"), str(order_by.get("direction") or order_by.get("order") or default_order))
+    if isinstance(order_by, str) and order_by.strip():
+        parts = order_by.strip().split()
+        if len(parts) == 2 and parts[1].lower() in ("asc", "desc"):
+            return (parts[0], parts[1])
+        return (order_by.strip(), default_order)
+    return (None, default_order)
+
+
 def resolve_component_query(base_id: str, component: dict) -> dict:
     """Resolve one dashboard component's read-only query against its source Table.
 
@@ -1008,27 +1024,40 @@ def resolve_component_query(base_id: str, component: dict) -> dict:
     q = component.get("query") or {}
     if not isinstance(q, dict):
         raise ValueError("component query must be an object")
+    # order_by ("field", "field desc", or {field,direction}) → sort field + dir,
+    # honored in both the aggregated (chart) and raw-row (view) paths so grouped
+    # chart data can read e.g. chronologically by a date group field.
+    sort_field, order_dir = _split_order_by(q.get("order_by"), q.get("order", "asc"))
     group_by = q.get("group_by")
     aggregate = q.get("aggregate")
     if group_by or aggregate:
-        return aggregate_rows(
+        result = aggregate_rows(
             base_id, table_id,
             filters=q.get("filters"),
             group_by=group_by,
             aggregate=aggregate,
             having=q.get("having"),
-            order=q.get("order", "asc"),
+            order=order_dir,
+            sort=sort_field,
             limit=q.get("limit", 1000),
         )
-    return query_rows(
-        base_id, table_id,
-        filters=q.get("filters"),
-        sort=q.get("sort"),
-        order=q.get("order", "asc"),
-        limit=q.get("limit", 100),
-        offset=q.get("offset", 0),
-        fields=q.get("fields"),
-    )
+    else:
+        result = query_rows(
+            base_id, table_id,
+            filters=q.get("filters"),
+            sort=sort_field or q.get("sort"),
+            order=order_dir,
+            limit=q.get("limit", 100),
+            offset=q.get("offset", 0),
+            fields=q.get("fields"),
+        )
+    # optional read-time series transform (streak / growth_rate / …). Computed
+    # here — not materialised — so time-relative folds (STREAK-to-today) use the
+    # server's current date and never go stale. Absent transform → passthrough.
+    transform = component.get("transform")
+    if isinstance(transform, dict) and transform:
+        result = _series.apply_transform(result, transform, today=date.today().isoformat())
+    return result
 
 
 def delete_dashboard(base_id: str, dash_id: str) -> bool:
@@ -1081,8 +1110,86 @@ def _load_live_rows(conn: Any, phys: str, row_ids: Optional[list[str]] = None) -
     return out
 
 
+def _make_lookup_fn(conn: Any, base_id: str):
+    """Build a cross-table ``LOOKUP`` resolver over the other tables in this base.
+
+    Returns a callable ``(table_ref, target_field, matches) -> value|None`` where
+    ``matches`` is a list of ``(match_field, value)`` pairs. Table and field refs
+    resolve by display name *or* id against the live schema; the first matching
+    row (by ``row_order``) supplies the target cell. Table/schema metadata is
+    snapshotted once per build so a whole recompute pass shares it."""
+    from flowbase_system.db import is_field_id
+
+    tables: dict[str, dict] = {}
+    for t in list_tables(base_id):
+        entry = {"table_id": t["id"], "schema": t["schema"]}
+        tables[t["name"]] = entry
+        tables[t["id"]] = entry
+
+    def _field_id(schema: list[dict], ref: str) -> Optional[str]:
+        for f in schema:
+            if f.get("id") == ref or f.get("name") == ref:
+                return f.get("id")
+        return None
+
+    def lookup(table_ref: str, target_field: str, matches: list) -> Any:
+        t = tables.get(table_ref)
+        if not t:
+            return None
+        sch = t["schema"]
+        tgt = _field_id(sch, target_field)
+        if not tgt or not is_field_id(tgt):
+            return None
+        conds: list[str] = []
+        params: list = []
+        for mf, mv in matches:
+            mfid = _field_id(sch, mf)
+            if not mfid or not is_field_id(mfid):
+                return None
+            conds.append(f"json_extract(data, '$.{mfid}') = ?")
+            params.append(mv)
+        phys = records_table(t["table_id"])
+        where = (" AND " + " AND ".join(conds)) if conds else ""
+        r = conn.execute(
+            f"SELECT data FROM {phys} WHERE deleted_at IS NULL{where} ORDER BY row_order ASC LIMIT 1",
+            tuple(params),
+        ).fetchone()
+        if not r:
+            return None
+        try:
+            d = json.loads(r["data"] or "{}")
+        except json.JSONDecodeError:
+            return None
+        v = d.get(tgt)
+        return None if v == "" else v
+
+    return lookup
+
+
+def _recompute_related_tables(conn: Any, base_id: str, changed_table_id: str) -> None:
+    """After writing ``changed_table_id``, refresh formulas in the *other* tables
+    of the same base that ``LOOKUP`` into it — their per-row values may now be
+    stale. A broken/oversized dependent table is tolerated (warnings dropped)."""
+    changed = get_table(base_id, changed_table_id)
+    if not changed:
+        return
+    changed_name = changed["name"]
+    for t in list_tables(base_id):
+        if t["id"] == changed_table_id:
+            continue
+        sch = t["schema"]
+        refs: set[str] = set()
+        for f in sch:
+            if f.get("type") == "formula":
+                for nm in (f.get("options") or {}).get("external_tables") or []:
+                    refs.add(nm)
+        if changed_name in refs or changed_table_id in refs:
+            _recompute_formulas(conn, base_id, t["id"], sch, records_table(t["id"]), touched_row_ids=None)
+
+
 def _recompute_formulas(
-    conn: Any, table_id: str, schema: list[dict], phys: str, touched_row_ids: Optional[list[str]] = None
+    conn: Any, base_id: str, table_id: str, schema: list[dict], phys: str,
+    touched_row_ids: Optional[list[str]] = None,
 ) -> list[str]:
     """Recompute + persist formula cells after a data change.
 
@@ -1137,12 +1244,16 @@ def _recompute_formulas(
     def column_of(fid: str) -> list[Any]:
         return [r["data"].get(fid) for r in rows]
 
+    # only build the (cross-table) LOOKUP resolver if some formula needs it
+    needs_lookup = any(parsed_by_id[f["id"]].get("external_tables") for f in order)
+    lookup_fn = _make_lookup_fn(conn, base_id) if needs_lookup else None
+
     before = {r["row_id"]: {fid: r["data"].get(fid) for fid in formula_ids} for r in rows}
     for f in order:  # topological: a formula's formula-deps are computed first
         parsed = parsed_by_id[f["id"]]
         fid = f["id"]
         for r in rows:
-            val = _formula.evaluate_for_row(parsed, r["data"], column_of)
+            val = _formula.evaluate_for_row(parsed, r["data"], column_of, lookup_fn)
             if val is None:
                 r["data"].pop(fid, None)
             else:
@@ -1273,7 +1384,8 @@ def insert_rows(base_id: str, table_id: str, rows: list[dict]) -> list[str]:
                 (rid, base_id, table_id, json.dumps(cells, ensure_ascii=False), base_order + i + 1, ts, ts),
             )
             ids.append(rid)
-        _recompute_formulas(conn, table_id, sch, phys, touched_row_ids=ids)
+        _recompute_formulas(conn, base_id, table_id, sch, phys, touched_row_ids=ids)
+        _recompute_related_tables(conn, base_id, table_id)
         _bump_row_count(conn, base_id, table_id, phys)
         _log_changeset(conn, base_id, table_id, "insert_rows", {"count": len(ids), "row_ids": ids})
     return ids
@@ -1302,7 +1414,7 @@ def query_rows(
     if group_by or aggregate:
         return aggregate_rows(
             base_id, table_id, filters=filters, group_by=group_by, aggregate=aggregate,
-            having=having, order=order, limit=limit,
+            having=having, order=order, sort=sort, limit=limit,
         )
     tbl = get_table(base_id, table_id)
     if not tbl:
@@ -1380,6 +1492,133 @@ def _agg_expr(spec: dict, schema: list[dict]) -> tuple[str, str]:
     return expr, alias or f"{func}_{field_ref}"
 
 
+# ── time-axis densification (缺日补齐) ────────────────────────────────────────
+# When ``group_by`` is the object form ``{fields, granularity, fill}`` we bucket
+# the single date/datetime group field by day/week/month *in SQL* (so week/month
+# roll-ups aggregate correctly — you cannot average sub-averages in Python) and,
+# with ``fill``, emit a **gap-free** axis: every bucket between the range ends is
+# present, missing ones carrying ``None`` aggregates. This runs inside
+# ``aggregate_rows`` — i.e. *before* the read-time series transform — so folds
+# like STREAK / running_total see a dense series and compute correctly across
+# gaps. ``None`` (never 0) marks "no data"; the renderer decides how to draw it.
+_GRANULARITIES = ("day", "week", "month")
+_DENSIFY_MAX = 5000  # safety cap on generated buckets (e.g. month-grain over centuries)
+
+
+def _normalize_group_by(group_by: Any) -> tuple[list[str], Optional[str], bool, Any]:
+    """Split a ``group_by`` into ``(fields, granularity, fill, range)``.
+
+    Legacy list / scalar form → ``(fields, None, False, None)`` (unchanged).
+    Object form ``{fields, granularity?, fill?, range?}`` → densify params;
+    ``granularity`` defaults to ``day``. Raises ``ValueError`` on a bad shape."""
+    if isinstance(group_by, dict):
+        fields = group_by.get("fields")
+        if fields is None:
+            fields = []
+        if not isinstance(fields, list):
+            fields = [fields]
+        fields = [str(f) for f in fields]
+        gran = str(group_by.get("granularity") or "day").strip().lower()
+        if gran not in _GRANULARITIES:
+            raise ValueError(f"unsupported granularity: {gran!r} (day/week/month)")
+        fill = bool(group_by.get("fill"))
+        return fields, gran, fill, group_by.get("range")
+    if group_by is None:
+        return [], None, False, None
+    if not isinstance(group_by, list):
+        group_by = [group_by]
+    return [str(g) for g in group_by], None, False, None
+
+
+def _bucket_expr(col: str, granularity: str) -> str:
+    """SQL expression that truncates a date/datetime column ``col`` to the start
+    key of its ``granularity`` bucket. Keys: day/week → ``YYYY-MM-DD`` (week =
+    the Monday on/before), month → ``YYYY-MM``. Values are ``YYYY-MM-DD…`` strings
+    (see schema), so ``substr`` / SQLite ``date`` modifiers apply directly."""
+    if granularity == "day":
+        return f"substr({col}, 1, 10)"
+    if granularity == "month":
+        return f"substr({col}, 1, 7)"
+    # week — Monday on/before the date ('-6 days' then snap forward to Monday)
+    return f"date(substr({col}, 1, 10), '-6 days', 'weekday 1')"
+
+
+def _parse_bucket_key(key: str, granularity: str) -> Optional[date]:
+    """Parse a bucket key back into the ``date`` that starts it (month → 1st)."""
+    s = str(key).strip()
+    try:
+        return date.fromisoformat(s if granularity != "month" else f"{s}-01")
+    except ValueError:
+        return None
+
+
+def _bucket_start(d: date, granularity: str) -> date:
+    """Snap a date to the start of its bucket (week → Monday, month → 1st)."""
+    if granularity == "week":
+        return d - timedelta(days=d.weekday())
+    if granularity == "month":
+        return d.replace(day=1)
+    return d
+
+
+def _bucket_key(d: date, granularity: str) -> str:
+    """Format a bucket-start date into its key (mirrors ``_bucket_expr``)."""
+    return d.strftime("%Y-%m") if granularity == "month" else d.isoformat()
+
+
+def _next_bucket(d: date, granularity: str) -> date:
+    """Step to the next bucket start."""
+    if granularity == "day":
+        return d + timedelta(days=1)
+    if granularity == "week":
+        return d + timedelta(days=7)
+    # month — roll over year at December
+    return date(d.year + 1, 1, 1) if d.month == 12 else date(d.year, d.month + 1, 1)
+
+
+def _iter_bucket_keys(start: date, end: date, granularity: str) -> list[str]:
+    """Ordered (ascending) list of bucket keys from ``start`` to ``end`` inclusive,
+    both snapped to bucket starts. Capped at ``_DENSIFY_MAX`` buckets."""
+    cur = _bucket_start(start, granularity)
+    last = _bucket_start(end, granularity)
+    keys: list[str] = []
+    while cur <= last and len(keys) < _DENSIFY_MAX:
+        keys.append(_bucket_key(cur, granularity))
+        cur = _next_bucket(cur, granularity)
+    return keys
+
+
+def _densify_groups(
+    groups: list[dict], ref: str, aliases: list[str], granularity: str,
+    fill_range: Any, order: str,
+) -> list[dict]:
+    """Left-join the sparse ``groups`` onto a gap-free bucket axis for group field
+    ``ref``. Range = explicit ``{from,to}`` (bucket-snapped) else the min/max of
+    present keys. Missing buckets get ``None`` for every aggregate alias. Returns
+    ascending, or descending when ``order`` is ``desc``."""
+    by_key = {str(g["group"].get(ref)): g for g in groups if g["group"].get(ref) is not None}
+    # range endpoints — explicit range wins; else derive from the present keys
+    start = end = None
+    if isinstance(fill_range, dict):
+        start = _parse_bucket_key(fill_range.get("from"), granularity) if fill_range.get("from") else None
+        end = _parse_bucket_key(fill_range.get("to"), granularity) if fill_range.get("to") else None
+    present = [d for d in (_parse_bucket_key(k, granularity) for k in by_key) if d is not None]
+    if start is None:
+        start = min(present) if present else None
+    if end is None:
+        end = max(present) if present else None
+    if start is None or end is None or start > end:
+        return groups  # nothing to fill (non-date keys / empty / bad range)
+    null_aggs = {a: None for a in aliases}
+    dense = [
+        by_key[k] if k in by_key else {"group": {ref: k}, "aggregates": dict(null_aggs)}
+        for k in _iter_bucket_keys(start, end, granularity)
+    ]
+    if str(order).lower() == "desc":
+        dense.reverse()
+    return dense
+
+
 def aggregate_rows(
     base_id: str,
     table_id: str,
@@ -1389,16 +1628,26 @@ def aggregate_rows(
     aggregate: Any = None,
     having: Any = None,
     order: str = "asc",
+    sort: Optional[str] = None,
     limit: int = 1000,
 ) -> dict:
     """Read-only grouped aggregation over live rows.
 
-      * ``group_by``  — list of field ids / built-in cols to GROUP BY.
+      * ``group_by``  — list of field ids / built-in cols to GROUP BY. Also accepts
+                        the object form ``{fields:[...], granularity:day|week|month,
+                        fill:bool, range?:{from,to}}`` to bucket a single date/
+                        datetime group field by day/week/month and (``fill``) emit
+                        a gap-free time axis — missing buckets carry ``None``
+                        aggregates. See :func:`_densify_groups`.
       * ``aggregate`` — list of ``{field, function(sum/avg/count/min/max), alias?}``.
       * ``having``    — list of ``{alias, op, value}`` filtering the grouped rows
                         (ops: eq/ne/gt/gte/lt/lte), applied via SQL HAVING.
-      * ``order``     — orders groups by the first aggregate (or first group key)
-                        when no aggregate. ``limit`` caps returned groups.
+      * ``sort``      — order groups by a specific **group field id** (e.g. a date
+                        column, so a time-series chart reads left→right) or by an
+                        **aggregate alias**. Unknown target is ignored. When absent
+                        the default kicks in (first aggregate, else first group key).
+      * ``order``     — sort direction (asc/desc) for ``sort`` / the default key.
+                        ``limit`` caps returned groups.
 
     Returns ``{"groups": [{group:{...}, aggregates:{...}}], "group_by", "aggregate"}``."""
     tbl = get_table(base_id, table_id)
@@ -1407,11 +1656,17 @@ def aggregate_rows(
     sch = tbl["schema"]
     phys = records_table(table_id)
 
-    group_refs: list[str] = []
-    if group_by:
-        if not isinstance(group_by, list):
-            group_by = [group_by]
-        group_refs = [str(g) for g in group_by]
+    # group_by may be a plain list (legacy) or the densify object form. Normalise
+    # to (fields, granularity, fill, range); granularity/fill only ever set for
+    # the object form, so legacy callers are byte-for-byte unaffected.
+    group_refs, granularity, fill, fill_range = _normalize_group_by(group_by)
+    if (granularity is not None or fill) and len(group_refs) != 1:
+        raise ValueError("granularity/fill requires exactly one group field (the time axis)")
+    if granularity is not None:
+        gf = _schema.field_by_id(sch, group_refs[0])
+        gtype = gf.get("type") if gf else (group_refs[0] if group_refs[0] in _BUILTIN_ROW_COLS else None)
+        if gtype not in ("date", "datetime", "created_at", "updated_at"):
+            raise ValueError("granularity/fill requires a date or datetime group field")
 
     agg_specs = aggregate or []
     if agg_specs and not isinstance(agg_specs, list):
@@ -1424,6 +1679,11 @@ def aggregate_rows(
     group_cols: list[str] = []
     for ref in group_refs:
         col = _col_expr(ref, sch)
+        # object form: truncate the (single) date field to its day/week/month
+        # bucket in SQL, so week/month aggregates roll up correctly and the
+        # returned group key is already the bucket key.
+        if granularity is not None:
+            col = _bucket_expr(col, granularity)
         group_cols.append(col)
         select_parts.append(col)
     agg_aliases: list[str] = []
@@ -1462,12 +1722,25 @@ def aggregate_rows(
         if hav_clauses:
             sql += " HAVING " + " AND ".join(hav_clauses)
 
-    # order groups: by first aggregate if present, else by first group column
+    # order groups: an explicit ``sort`` (a group field id or an aggregate alias)
+    # wins — e.g. a chart grouped by date sorts by that date column so the x-axis
+    # reads chronologically. Else default to first aggregate, else first group col.
     order_sql = "DESC" if str(order).lower() == "desc" else "ASC"
-    if agg_aliases:
-        sql += f" ORDER BY {agg_exprs_by_alias[agg_aliases[0]]} {order_sql}"
-    elif group_cols:
-        sql += f" ORDER BY {group_cols[0]} {order_sql}"
+    sort_expr = None
+    if sort:
+        s = str(sort)
+        if s in agg_exprs_by_alias:
+            sort_expr = agg_exprs_by_alias[s]
+        elif s in group_refs:
+            sort_expr = group_cols[group_refs.index(s)]
+        # unknown sort target → ignore, fall through to the default ordering below
+    if sort_expr is None:
+        if agg_aliases:
+            sort_expr = agg_exprs_by_alias[agg_aliases[0]]
+        elif group_cols:
+            sort_expr = group_cols[0]
+    if sort_expr:
+        sql += f" ORDER BY {sort_expr} {order_sql}"
     try:
         lim = max(1, min(int(limit), _ROWS_MAX))
     except (TypeError, ValueError):
@@ -1482,6 +1755,9 @@ def aggregate_rows(
         group_out = {ref: r[i] for i, ref in enumerate(group_refs)}
         agg_out = {alias: r[len(group_refs) + i] for i, alias in enumerate(agg_aliases)}
         groups.append({"group": group_out, "aggregates": agg_out})
+    # densify: left-join onto a gap-free bucket axis (missing → None aggregates)
+    if fill:
+        groups = _densify_groups(groups, group_refs[0], agg_aliases, granularity, fill_range, order)
     _touch_catalog(base_id, table_id)
     return {"groups": groups, "group_by": group_refs, "aggregate": agg_aliases}
 
@@ -1527,7 +1803,8 @@ def update_row(base_id: str, table_id: str, row_id: str, values: dict) -> dict:
                 f"UPDATE {phys} SET data = ?, updated_at = ? WHERE row_id = ?",
                 (json.dumps(merged, ensure_ascii=False), ts, row_id),
             )
-        warnings = _recompute_formulas(conn, table_id, sch, phys, touched_row_ids=[row_id])
+        warnings = _recompute_formulas(conn, base_id, table_id, sch, phys, touched_row_ids=[row_id])
+        _recompute_related_tables(conn, base_id, table_id)
         # re-read so the returned row reflects freshly materialized formula cells
         fresh = conn.execute(f"SELECT data FROM {phys} WHERE row_id = ?", (row_id,)).fetchone()
         if fresh:
@@ -1594,7 +1871,9 @@ def delete_rows(
         # deleting rows changes any aggregate formula's whole-column result; scalar
         # formulas of surviving rows are unaffected, so only recompute when needed.
         if _has_aggregate_formula(sch):
-            _recompute_formulas(conn, table_id, sch, phys, touched_row_ids=None)
+            _recompute_formulas(conn, base_id, table_id, sch, phys, touched_row_ids=None)
+        # a deleted row may have been the LOOKUP target of another table's formula
+        _recompute_related_tables(conn, base_id, table_id)
         _bump_row_count(conn, base_id, table_id, phys)
         _log_changeset(
             conn, base_id, table_id, "delete_rows", {"count": deleted, "links_cleared": cleared}

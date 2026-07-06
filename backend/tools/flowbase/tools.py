@@ -29,6 +29,7 @@ import asyncio
 import logging
 from typing import Any, Optional
 
+from flowbase_system import series
 from flowbase_system import store
 
 logger = logging.getLogger(__name__)
@@ -119,7 +120,7 @@ _COMPONENT_SIZE = {
     "view": (6, 5),
 }
 _GRID_COLS = 12
-_Q_KEYS = ("group_by", "aggregate", "filters", "having", "sort", "order", "limit", "offset", "fields")
+_Q_KEYS = ("group_by", "aggregate", "filters", "having", "sort", "order", "order_by", "limit", "offset", "fields")
 
 
 def _normalize_component(c: dict, idx: int) -> dict:
@@ -138,6 +139,24 @@ def _normalize_component(c: dict, idx: int) -> dict:
     }
     if c.get("chart_type"):
         out["chart_type"] = str(c["chart_type"])
+    # 空缺数据画法（补齐时间轴后 null 点怎么画）——纯前端渲染选项，透传存储，
+    # 保持 Agent 与前端 UI 配置能力对齐。
+    if c.get("null_connect") in ("zero", "skip", "break"):
+        out["null_connect"] = c["null_connect"]
+    # 折线图是否平滑曲线（line_smooth: true=false=直线，默认平滑曲线）
+    if isinstance(c.get("line_smooth"), bool):
+        out["line_smooth"] = c["line_smooth"]
+    # optional read-time series transform (streak / growth_rate / running_total /
+    # cumulative_goal). Stored verbatim in config; resolve_component_query applies
+    # it after the query. Fail fast on an unknown fn so the Agent gets a clear error.
+    if isinstance(c.get("transform"), dict) and c["transform"]:
+        fn = str(c["transform"].get("fn") or "").strip().lower()
+        if fn not in series.SERIES_TRANSFORMS:
+            raise ValueError(
+                f"unknown transform fn: {c['transform'].get('fn')!r} "
+                f"(supported: {', '.join(sorted(series.SERIES_TRANSFORMS))})"
+            )
+        out["transform"] = c["transform"]
     return out
 
 
@@ -503,8 +522,20 @@ _COMPONENT_DESC = (
     "不用 group_by）；type=chart 图表（chart_type ∈ bar/line/pie，用 group_by 做类目 + aggregate 做值）；"
     "type=pivot 透视表（group_by=[行字段id, 列字段id]，单个 aggregate）；type=view 原始行表"
     "（可选 fields 投影 + filters + limit）。group_by=字段 id 列表；"
-    "aggregate=[{function(sum/avg/count/min/max), field, alias?}]；filters=[{field,op,value}]。"
-    "坐标与尺寸由后端自动排版，无需传 layout。"
+    "aggregate=[{function(sum/avg/count/min/max), field, alias?}]；filters=[{field,op,value}]。\n"
+    "时间轴补齐：把 group_by 写成对象 {fields:[日期字段id], granularity:'day'|'week'|'month', "
+    "fill:true, range?:{from,to}} 即可按日/周/月分桶并补齐空缺日期——没有数据的日期也会留一个"
+    "空位（聚合值为 null，代表「无数据」而非 0，折线图据此可跳过或断开）。折线/柱状按日期看趋势时建议开启。"
+    "order_by=按某分组字段或聚合 alias 排序（如 'field_001' 升序 / 'field_001 desc' 降序，"
+    "折线/柱状按日期字段排序常用）。坐标与尺寸由后端自动排版，无需传 layout。\n"
+    "可选 transform={fn, key, value, predicate?}：对查询结果做读时时序加工（跨行/连续/累计类，"
+    "先用 group_by 出一条按日期排序的序列，再折叠）。fn 取值："
+    "streak=连续达标天数（截至今天的最长连续区间，key=日期分组字段、value=聚合 alias、"
+    "predicate={op,value} 定义达标，默认 value>0）；growth_rate=环比增长率（序列最后两点，默认百分数）；"
+    "running_total=累计（前缀和，出累计序列+总计）；cumulative_goal=累计达标次数（按 predicate 计数）。"
+    "例：连续运动天数 = {type:'metric', group_by:['field_日期'], "
+    "aggregate:[{function:'count',field:'*',alias:'cnt'}], order_by:'field_日期', "
+    "transform:{fn:'streak', key:'field_日期', value:'cnt', predicate:{op:'gt',value:0}}}。"
 )
 
 # base ------------------------------------------------------------------------
@@ -677,7 +708,28 @@ TOOL_FB_ROWS_QUERY = {
                 "limit": {"type": "integer", "description": "返回上限（默认 100）。"},
                 "offset": {"type": "integer", "description": "分页偏移（默认 0）。"},
                 "fields": {"type": "array", "items": {"type": "string"}, "description": "字段投影：只返回这些 field id。"},
-                "group_by": {"type": "array", "items": {"type": "string"}, "description": "分组字段 id 列表（触发聚合模式）。"},
+                "group_by": {
+                    "description": (
+                        "分组字段 id 列表（触发聚合模式）。也支持对象形式做时间轴补齐："
+                        "{fields:[日期字段id], granularity:'day'|'week'|'month', fill:true, "
+                        "range?:{from,to}}——把单个 date/datetime 字段按日/周/月分桶，fill=true 时"
+                        "补齐区间内所有空桶（缺失桶的聚合值为 null，代表「无数据」而非 0）。"
+                        "range 缺省时取数据的最早/最晚桶。granularity/fill 只能用于单个日期分组字段。"
+                    ),
+                    "anyOf": [
+                        {"type": "array", "items": {"type": "string"}},
+                        {
+                            "type": "object",
+                            "properties": {
+                                "fields": {"type": "array", "items": {"type": "string"}},
+                                "granularity": {"type": "string", "enum": ["day", "week", "month"]},
+                                "fill": {"type": "boolean"},
+                                "range": {"type": "object"},
+                            },
+                            "required": ["fields"],
+                        },
+                    ],
+                },
                 "aggregate": {
                     "type": "array",
                     "items": {"type": "object"},
