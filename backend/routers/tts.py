@@ -33,6 +33,12 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
+# 服务端心跳：纯下行订阅端点（/api/ws/audio[/global]）没有其他固定写操作，若客户端半死（进程被杀、
+# 掉网、无 TCP FIN）则 receive() 会永久阻塞、后端察觉不到断开 → 渠道滞留 → 别的端（如 Desktop）被
+# 一直误标"被压制"。故 pump 空闲超过此值就发一个应用层 ping：send 抛错即判定 socket 已死，收网 →
+# unregister → _sync_status 通知其他端。客户端忽略 {"type":"ping"}（Desktop/Mobile/Web 均已确认）。
+_WS_PING_INTERVAL = 20.0
+
 
 def _query_param(websocket: WebSocket, name: str) -> str:
     query_string = (websocket.scope.get("query_string") or b"").decode("utf-8")
@@ -193,6 +199,27 @@ async def _send_audio_frame(websocket: WebSocket, conversation_id: str, frame) -
         await websocket.send_json({"type": "channel_status", **(frame.meta or {})})
 
 
+async def _pump_channel(websocket: WebSocket, channel) -> None:
+    """hub → client：把扇给本渠道的帧发给客户端；空闲 _WS_PING_INTERVAL 秒发一个应用层 ping 探活。
+
+    pump 是本连接对 socket 的唯一写者（reader 只收不发），故心跳并入这里、不另起并发写者（避免与
+    音频帧交错破坏 WS 帧流）。send 抛异常（socket 已死/半死）即 return——调用方据此收网（unregister →
+    _sync_status 通知其他端解除压制）。被 cancel（正常收尾）时 CancelledError 照常向上传播。"""
+    while True:
+        try:
+            conv, frame = await asyncio.wait_for(channel.queue.get(), timeout=_WS_PING_INTERVAL)
+        except asyncio.TimeoutError:
+            try:
+                await websocket.send_json({"type": "ping"})
+            except Exception:
+                return  # 心跳 send 失败：socket 已死
+            continue
+        try:
+            await _send_audio_frame(websocket, conv, frame)
+        except Exception:
+            return  # 投递 send 失败：socket 已死
+
+
 @router.websocket("/api/ws/audio")
 async def ws_audio(websocket: WebSocket):
     """单对话音频订阅端点（Web 每 tab / Mobile 单对话模式）。
@@ -242,12 +269,6 @@ async def ws_audio(websocket: WebSocket):
     ctype = ChannelType.MOBILE_SINGLE if client == "mobile" else ChannelType.WEB
     ch = audio_hub.register(user_id, ctype, {conversation_id})
 
-    async def pump():
-        """hub → client：把扇给本渠道的帧转成 WS 消息。"""
-        while True:
-            conv, frame = await ch.queue.get()
-            await _send_audio_frame(websocket, conv, frame)
-
     async def reader():
         """纯订阅端点：客户端一般不发内容，仅靠此感知断连（收到 disconnect 即返回）。"""
         while True:
@@ -255,7 +276,8 @@ async def ws_audio(websocket: WebSocket):
             if msg.get("type") == "websocket.disconnect":
                 return
 
-    pump_task = asyncio.create_task(pump())
+    # pump 带心跳：socket 死时 _pump_channel 提前返回 → FIRST_COMPLETED 收网。
+    pump_task = asyncio.create_task(_pump_channel(websocket, ch))
     reader_task = asyncio.create_task(reader())
     try:
         done, pending = await asyncio.wait(
@@ -315,17 +337,21 @@ async def ws_audio_global(websocket: WebSocket):
 
     ch = None            # 收到合法 register 前不建渠道
     pump_task = None
+    reader_task = None
 
     async def pump(channel):
-        while True:
-            conv, frame = await channel.queue.get()
-            await _send_audio_frame(websocket, conv, frame)
+        # pump 带心跳：socket 死时 _pump_channel 提前返回 → 取消 reader，让 handler 收网 unregister。
+        await _pump_channel(websocket, channel)
+        if reader_task is not None and not reader_task.done():
+            reader_task.cancel()
 
-    try:
+    async def reader():
+        """收 register / interest 上行；靠 receive() 感知断连。register 后起带心跳的 pump。"""
+        nonlocal ch, pump_task
         while True:
             msg = await websocket.receive()
             if msg.get("type") == "websocket.disconnect":
-                break
+                return
             raw = msg.get("text")
             if not raw:
                 continue
@@ -351,6 +377,12 @@ async def ws_audio_global(websocket: WebSocket):
                 cids = data.get("conversation_ids")
                 if isinstance(cids, list):
                     audio_hub.update_interest(ch, set(str(c) for c in cids))
+
+    reader_task = asyncio.create_task(reader())
+    try:
+        await reader_task
+    except asyncio.CancelledError:
+        pass  # pump 心跳 send 失败取消了 reader（socket 已死）
     except WebSocketDisconnect:
         pass
     except Exception as e:
