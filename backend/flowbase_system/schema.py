@@ -142,6 +142,7 @@ def finalize_formula_fields(schema: list[dict[str, Any]]) -> list[dict[str, Any]
             raise ValueError(f"公式字段「{f['name']}」不能引用自身")
         opts["depends_on"] = parsed["depends_on"]
         opts["is_aggregate"] = parsed["is_aggregate"]
+        opts["external_tables"] = parsed.get("external_tables") or []
         f["options"] = opts
     _formula.topological_order(schema)  # raises FormulaError on a dependency cycle
     return schema
