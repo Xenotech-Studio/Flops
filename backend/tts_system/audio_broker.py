@@ -482,8 +482,15 @@ class RunTtsSynthesizer:
                 self._spawn_audio_persist(b"".join(burst_pcm), sr)
             return saw_sentinel
         except asyncio.CancelledError:
-            # abort 抢占：不再往下合成；speak_end 在 finally 补发让客户端收段，且跳过播放延时
+            # abort（regen 抢占 / 用户点打断）：不再往下合成；speak_end 在 finally 补发让客户端收段，
+            # 且跳过播放延时。本 burst 已扇出的部分 PCM（已发给客户端、已播过）也落库 + 发 audio_saved：
+            # 否则这条被打断的 assistant 消息 metadata.audio 为空 → 前端 segments.length===0 → 播放按钮
+            # 消失（明明有可回放的音频却点不亮）。落库走 fire-and-forget（不阻塞、不占说话档，锁在 finally
+            # 立即释放让排队对话接手），audio_saved 待落库完成后才发。若本 burst 一段 PCM 都没收到
+            # （burst_pcm 空）则不落不推——没有可回放的东西。
             cancelled = True
+            if self._persist_audio and burst_pcm:
+                self._spawn_audio_persist(b"".join(burst_pcm), sr)
             raise
         except Exception as e:
             logger.warning(
