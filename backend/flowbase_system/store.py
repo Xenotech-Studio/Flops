@@ -95,6 +95,20 @@ _SYSTEM_SCHEMA: tuple[str, ...] = (
     """,
     "CREATE INDEX IF NOT EXISTS idx_fbd_base ON flowbase_dashboards(base_id, deleted_at, sort_order)",
     """
+    CREATE TABLE IF NOT EXISTS flowbase_apps (
+        id           TEXT PRIMARY KEY,
+        base_id      TEXT NOT NULL,
+        name         TEXT NOT NULL,
+        config_json  TEXT NOT NULL DEFAULT '{}',
+        sort_order   INTEGER NOT NULL DEFAULT 0,
+        status       TEXT NOT NULL DEFAULT 'active',
+        created_at   TEXT NOT NULL,
+        updated_at   TEXT NOT NULL,
+        deleted_at   TEXT
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_fba_base ON flowbase_apps(base_id, deleted_at, sort_order)",
+    """
     CREATE TABLE IF NOT EXISTS flowbase_changesets (
         id              TEXT PRIMARY KEY,
         base_id         TEXT NOT NULL,
@@ -1073,6 +1087,154 @@ def delete_dashboard(base_id: str, dash_id: str) -> bool:
         if cur.rowcount == 0:
             return False
         _log_changeset(conn, base_id, None, "delete_dashboard", {"dashboard_id": dash_id})
+    return True
+
+
+# ── apps ──────────────────────────────────────────────────────────────────────
+# An app is a per-Base custom mini-application: the Agent authors a self-contained
+# HTML+CSS+JS blob (stored in ``config.source``) that the frontend renders inside a
+# locked-down opaque-origin sandbox iframe. The iframe can't reach the backend
+# itself — all data access goes through a parent-page postMessage RPC bridge that
+# is the sole policy-enforcement point (base_id locked, reads allowed, writes
+# denied by default). ``config`` also carries ``permissions`` / ``tables_declared``
+# / ``runtime`` metadata. Like dashboards, no row data ever lives here.
+_APPS_PER_BASE_MAX = 50
+
+
+def _app_row_to_dict(row: Any) -> dict[str, Any]:
+    try:
+        cfg = json.loads(row["config_json"] or "{}")
+    except json.JSONDecodeError:
+        cfg = {}
+    return {
+        "id": row["id"],
+        "base_id": row["base_id"],
+        "name": row["name"],
+        "config": cfg if isinstance(cfg, dict) else {},
+        "sort_order": int(row["sort_order"]),
+        "status": row["status"],
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+        "deleted_at": row["deleted_at"],
+    }
+
+
+def create_app(base_id: str, name: str = "", config: Optional[dict] = None) -> dict:
+    """Create an app under a Base. Enforces the per-Base cap and assigns the next
+    ``sort_order``. ``config`` holds ``{source, runtime?, permissions?, tables_declared?}``."""
+    if config is not None and not isinstance(config, dict):
+        raise ValueError("config must be an object")
+    nm = (name or "").strip() or "未命名应用"
+    app_id = new_id()
+    ts = now_iso()
+    with transaction() as conn:
+        n = conn.execute(
+            "SELECT COUNT(*) AS c FROM flowbase_apps WHERE base_id = ? AND deleted_at IS NULL",
+            (base_id,),
+        ).fetchone()["c"]
+        if n >= _APPS_PER_BASE_MAX:
+            raise ValueError(
+                f"app quota exceeded: a Base may hold at most {_APPS_PER_BASE_MAX} apps"
+            )
+        mx = conn.execute(
+            "SELECT COALESCE(MAX(sort_order), -1) AS m FROM flowbase_apps WHERE base_id = ?",
+            (base_id,),
+        ).fetchone()["m"]
+        conn.execute(
+            "INSERT INTO flowbase_apps (id, base_id, name, config_json, sort_order, status, "
+            "created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'active', ?, ?)",
+            (app_id, base_id, nm, json.dumps(config or {}, ensure_ascii=False), int(mx) + 1, ts, ts),
+        )
+        _log_changeset(conn, base_id, None, "create_app", {"app_id": app_id, "name": nm})
+        row = conn.execute("SELECT * FROM flowbase_apps WHERE id = ?", (app_id,)).fetchone()
+    return _app_row_to_dict(row)
+
+
+def list_apps(base_id: str, include_deleted: bool = False) -> list[dict]:
+    conn = get_conn()
+    sql = "SELECT * FROM flowbase_apps WHERE base_id = ?"
+    if not include_deleted:
+        sql += " AND deleted_at IS NULL"
+    sql += " ORDER BY sort_order ASC, created_at ASC"
+    return [_app_row_to_dict(r) for r in conn.execute(sql, (base_id,)).fetchall()]
+
+
+def get_app(base_id: str, app_id: str, include_deleted: bool = False) -> Optional[dict]:
+    conn = get_conn()
+    row = conn.execute(
+        "SELECT * FROM flowbase_apps WHERE id = ? AND base_id = ?", (app_id, base_id)
+    ).fetchone()
+    if not row:
+        return None
+    a = _app_row_to_dict(row)
+    if a["deleted_at"] and not include_deleted:
+        return None
+    return a
+
+
+def update_app(
+    base_id: str,
+    app_id: str,
+    *,
+    name: Optional[str] = None,
+    config: Optional[dict] = None,
+    sort_order: Optional[int] = None,
+) -> dict:
+    """Patch an app's name / config / sort_order. ``config`` fully replaces the
+    stored blob (callers send the merged object — same contract as dashboards)."""
+    sets: list[str] = []
+    params: list = []
+    if name is not None:
+        nm = str(name).strip()
+        if not nm:
+            raise ValueError("app name cannot be empty")
+        sets.append("name = ?")
+        params.append(nm)
+    if config is not None:
+        if not isinstance(config, dict):
+            raise ValueError("config must be an object")
+        sets.append("config_json = ?")
+        params.append(json.dumps(config, ensure_ascii=False))
+    if sort_order is not None:
+        try:
+            so = int(sort_order)
+        except (TypeError, ValueError):
+            raise ValueError("sort_order must be an integer")
+        sets.append("sort_order = ?")
+        params.append(so)
+    if not sets:
+        app = get_app(base_id, app_id)
+        if app is None:
+            raise LookupError("app not found")
+        return app
+    sets.append("updated_at = ?")
+    params.append(now_iso())
+    with transaction() as conn:
+        cur = conn.execute(
+            f"UPDATE flowbase_apps SET {', '.join(sets)} "
+            f"WHERE id = ? AND base_id = ? AND deleted_at IS NULL",
+            tuple(params) + (app_id, base_id),
+        )
+        if cur.rowcount == 0:
+            raise LookupError("app not found")
+        _log_changeset(conn, base_id, None, "update_app", {"app_id": app_id})
+        row = conn.execute("SELECT * FROM flowbase_apps WHERE id = ?", (app_id,)).fetchone()
+    return _app_row_to_dict(row)
+
+
+def delete_app(base_id: str, app_id: str) -> bool:
+    """Soft-delete an app (mark ``deleted_at``). Returns False if not found /
+    already deleted."""
+    ts = now_iso()
+    with transaction() as conn:
+        cur = conn.execute(
+            "UPDATE flowbase_apps SET deleted_at = ?, status = 'deleted', updated_at = ? "
+            "WHERE id = ? AND base_id = ? AND deleted_at IS NULL",
+            (ts, ts, app_id, base_id),
+        )
+        if cur.rowcount == 0:
+            return False
+        _log_changeset(conn, base_id, None, "delete_app", {"app_id": app_id})
     return True
 
 

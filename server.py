@@ -324,6 +324,10 @@ from tools.flowbase.tools import (
     TOOL_FB_DASH_READ,
     TOOL_FB_DASH_EDIT,
     TOOL_FB_DASH_DELETE,
+    TOOL_FB_APP_CREATE,
+    TOOL_FB_APP_READ,
+    TOOL_FB_APP_EDIT,
+    TOOL_FB_APP_DELETE,
     flowbase_base_create_handler,
     flowbase_search_handler,
     flowbase_content_list_handler,
@@ -338,6 +342,10 @@ from tools.flowbase.tools import (
     flowbase_dashboard_read_handler,
     flowbase_dashboard_edit_handler,
     flowbase_dashboard_delete_handler,
+    flowbase_app_create_handler,
+    flowbase_app_read_handler,
+    flowbase_app_edit_handler,
+    flowbase_app_delete_handler,
     execute_flowbase_tool,
 )
 from tools.stream_test import typer_test_handler, progress_test_handler, generate_article_test_handler
@@ -1500,6 +1508,10 @@ def init_tool_registry():
     register_tool("/tools/flowbase", "flowbase_dashboard_read", TOOL_FB_DASH_READ, flowbase_dashboard_read_handler)
     register_tool("/tools/flowbase", "flowbase_dashboard_edit", TOOL_FB_DASH_EDIT, flowbase_dashboard_edit_handler)
     register_tool("/tools/flowbase", "flowbase_dashboard_delete", TOOL_FB_DASH_DELETE, flowbase_dashboard_delete_handler)
+    register_tool("/tools/flowbase", "flowbase_app_create", TOOL_FB_APP_CREATE, flowbase_app_create_handler)
+    register_tool("/tools/flowbase", "flowbase_app_read", TOOL_FB_APP_READ, flowbase_app_read_handler)
+    register_tool("/tools/flowbase", "flowbase_app_edit", TOOL_FB_APP_EDIT, flowbase_app_edit_handler)
+    register_tool("/tools/flowbase", "flowbase_app_delete", TOOL_FB_APP_DELETE, flowbase_app_delete_handler)
 
     # 临时流式测试工具（需打开「开发/测试工具包」/tools/dev）
     register_tool(
