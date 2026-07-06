@@ -227,6 +227,24 @@ class SynthRegistry:
         if self._by_conv.get(key) is synth:
             self._by_conv.pop(key, None)
 
+    def abort_conv(self, user_id: str, conversation_id: str) -> bool:
+        """强制停某用户某对话的当前合成器（用户点「停止朗读」）。返回是否命中。"""
+        synth = self._by_conv.get((user_id, conversation_id))
+        if synth is None:
+            return False
+        synth.abort()  # abort 内会 pop_if 自己出表
+        return True
+
+    def abort_user(self, user_id: str) -> int:
+        """强制停某用户所有对话的当前合成器（stop_playback 未带 conversation_id 时的兜底）。
+        遍历快照，abort 期间 pop_if 改表安全。返回命中数。"""
+        hit = 0
+        for (uid, _cid), synth in list(self._by_conv.items()):
+            if uid == user_id:
+                synth.abort()
+                hit += 1
+        return hit
+
 
 # ─────────────────────────── RunTtsSynthesizer ───────────────────────────
 class RunTtsSynthesizer:
@@ -521,3 +539,12 @@ def make_run_synthesizer(
     )
     _synth_registry.register((user_id, conversation_id), synth)
     return synth
+
+
+def abort_playback(user_id: str, conversation_id: Optional[str] = None) -> int:
+    """用户主动「停止朗读」（前端 stop_playback 控制帧）：abort 指定对话（或该用户全部）的当前
+    合成器 → 令其 drain task 收到 CancelledError：跳过播放延时、立即释放说话档，排队里下一个对话
+    立刻开说；burst 的 finally 补发 speak_end，前端据此落播放态。返回被 abort 的合成器数。"""
+    if conversation_id:
+        return 1 if _synth_registry.abort_conv(user_id, str(conversation_id)) else 0
+    return _synth_registry.abort_user(user_id)
