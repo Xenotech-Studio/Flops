@@ -310,24 +310,34 @@ from tools.flowdoc.tools import (
     doc_write_as_md_handler,
 )
 from tools.flowbase.tools import (
-    TOOL_FB_CREATE,
-    TOOL_FB_LIST_TABLES,
-    TOOL_FB_ADD_TABLE,
-    TOOL_FB_INSERT_ROWS,
-    TOOL_FB_QUERY,
-    TOOL_FB_UPDATE_ROW,
-    TOOL_FB_DELETE_ROWS,
-    TOOL_FB_CATALOG,
-    TOOL_FB_ALTER_SCHEMA,
-    flowbase_create_handler,
-    flowbase_list_tables_handler,
-    flowbase_add_table_handler,
-    flowbase_insert_rows_handler,
-    flowbase_query_handler,
-    flowbase_update_row_handler,
-    flowbase_delete_rows_handler,
-    flowbase_catalog_handler,
-    flowbase_alter_schema_handler,
+    TOOL_FB_BASE_CREATE,
+    TOOL_FB_SEARCH,
+    TOOL_FB_CONTENT_LIST,
+    TOOL_FB_TABLE_CREATE,
+    TOOL_FB_TABLE_DELETE,
+    TOOL_FB_TABLE_ALTER_SCHEMA,
+    TOOL_FB_ROWS_INSERT,
+    TOOL_FB_ROWS_UPDATE,
+    TOOL_FB_ROWS_DELETE,
+    TOOL_FB_ROWS_QUERY,
+    TOOL_FB_DASH_CREATE,
+    TOOL_FB_DASH_READ,
+    TOOL_FB_DASH_EDIT,
+    TOOL_FB_DASH_DELETE,
+    flowbase_base_create_handler,
+    flowbase_search_handler,
+    flowbase_content_list_handler,
+    flowbase_table_create_handler,
+    flowbase_table_delete_handler,
+    flowbase_table_alter_schema_handler,
+    flowbase_table_rows_insert_handler,
+    flowbase_table_rows_update_handler,
+    flowbase_table_rows_delete_handler,
+    flowbase_table_rows_query_handler,
+    flowbase_dashboard_create_handler,
+    flowbase_dashboard_read_handler,
+    flowbase_dashboard_edit_handler,
+    flowbase_dashboard_delete_handler,
     execute_flowbase_tool,
 )
 from tools.stream_test import typer_test_handler, progress_test_handler, generate_article_test_handler
@@ -1474,15 +1484,22 @@ def init_tool_registry():
     )
 
     # FlowBase 结构化数据工具包（数据存独立 flowbase.db，见 backend/flowbase_system）
-    register_tool("/tools/flowbase", "flowbase_create", TOOL_FB_CREATE, flowbase_create_handler)
-    register_tool("/tools/flowbase", "flowbase_list_tables", TOOL_FB_LIST_TABLES, flowbase_list_tables_handler)
-    register_tool("/tools/flowbase", "flowbase_add_table", TOOL_FB_ADD_TABLE, flowbase_add_table_handler)
-    register_tool("/tools/flowbase", "flowbase_insert_rows", TOOL_FB_INSERT_ROWS, flowbase_insert_rows_handler)
-    register_tool("/tools/flowbase", "flowbase_query", TOOL_FB_QUERY, flowbase_query_handler)
-    register_tool("/tools/flowbase", "flowbase_update_row", TOOL_FB_UPDATE_ROW, flowbase_update_row_handler)
-    register_tool("/tools/flowbase", "flowbase_delete_rows", TOOL_FB_DELETE_ROWS, flowbase_delete_rows_handler)
-    register_tool("/tools/flowbase", "flowbase_catalog", TOOL_FB_CATALOG, flowbase_catalog_handler)
-    register_tool("/tools/flowbase", "flowbase_alter_schema", TOOL_FB_ALTER_SCHEMA, flowbase_alter_schema_handler)
+    # 命名 flowbase_<entity>_<verb>：base / table / table_rows / dashboard
+    # + 两个发现工具（动词刻意不同）：search=跨库按属性找 / content_list=单库列所有
+    register_tool("/tools/flowbase", "flowbase_base_create", TOOL_FB_BASE_CREATE, flowbase_base_create_handler)
+    register_tool("/tools/flowbase", "flowbase_search", TOOL_FB_SEARCH, flowbase_search_handler)
+    register_tool("/tools/flowbase", "flowbase_content_list", TOOL_FB_CONTENT_LIST, flowbase_content_list_handler)
+    register_tool("/tools/flowbase", "flowbase_table_create", TOOL_FB_TABLE_CREATE, flowbase_table_create_handler)
+    register_tool("/tools/flowbase", "flowbase_table_delete", TOOL_FB_TABLE_DELETE, flowbase_table_delete_handler)
+    register_tool("/tools/flowbase", "flowbase_table_alter_schema", TOOL_FB_TABLE_ALTER_SCHEMA, flowbase_table_alter_schema_handler)
+    register_tool("/tools/flowbase", "flowbase_table_rows_insert", TOOL_FB_ROWS_INSERT, flowbase_table_rows_insert_handler)
+    register_tool("/tools/flowbase", "flowbase_table_rows_update", TOOL_FB_ROWS_UPDATE, flowbase_table_rows_update_handler)
+    register_tool("/tools/flowbase", "flowbase_table_rows_delete", TOOL_FB_ROWS_DELETE, flowbase_table_rows_delete_handler)
+    register_tool("/tools/flowbase", "flowbase_table_rows_query", TOOL_FB_ROWS_QUERY, flowbase_table_rows_query_handler)
+    register_tool("/tools/flowbase", "flowbase_dashboard_create", TOOL_FB_DASH_CREATE, flowbase_dashboard_create_handler)
+    register_tool("/tools/flowbase", "flowbase_dashboard_read", TOOL_FB_DASH_READ, flowbase_dashboard_read_handler)
+    register_tool("/tools/flowbase", "flowbase_dashboard_edit", TOOL_FB_DASH_EDIT, flowbase_dashboard_edit_handler)
+    register_tool("/tools/flowbase", "flowbase_dashboard_delete", TOOL_FB_DASH_DELETE, flowbase_dashboard_delete_handler)
 
     # 临时流式测试工具（需打开「开发/测试工具包」/tools/dev）
     register_tool(
@@ -3954,7 +3971,8 @@ async def execute_tool(
                 )
             elif function_name.startswith("flowbase_"):
                 # FlowBase 数据工具：注入 owner_user_id（=user_id）做归属校验；
-                # base_url/auth_header 仅 flowbase_create 用来挂 FlowDoc 指针节点（缺失则跳过）。
+                # base_url/auth_header 供 flowbase_base_create 挂 FlowDoc 指针节点、
+                # flowbase_content_list 拉 subdoc 名（缺失则跳过/降级）。
                 fb_base_url, fb_auth_header = _get_flowdoc_config(
                     user_id, conversation_id, flops_authorization=flops_authorization
                 )

@@ -4,20 +4,28 @@ Exposes the FlowBase store (isolated ``flowbase.db``) to the LLM tool system as 
 ``/tools/flowbase`` package. Each ``TOOL_FB_*`` dict is a litellm tool schema;
 the matching ``*_handler`` coroutine calls into ``flowbase_system.store``.
 
+Naming: ``flowbase_<entity>_<verb>`` — entity ∈ base / table / table_rows /
+dashboard, plus two discovery tools with deliberately distinct verbs so the LLM
+never confuses them:
+
+  * ``flowbase_search``       — cross-Base：按 owner_agent / purpose / task 找表（无需 base_id）
+  * ``flowbase_content_list`` — single-Base：列出**某个** Base 里的全部条目（需 base_id）
+
 Wiring (mirrors the flowdoc package, see ``Flops/server.py``):
   * import the ``TOOL_FB_*`` dicts + handlers at server top
   * ``register_tool("/tools/flowbase", name, TOOL_FB_X, x_handler)`` in
     ``init_tool_registry()``
   * one ``elif function_name.startswith("flowbase_")`` branch in ``execute_tool``
     that injects request context: ``owner_user_id`` (=user_id), and
-    ``base_url`` / ``auth_header`` (for the FlowDoc pointer node on create).
+    ``base_url`` / ``auth_header`` (FlowDoc pointer node on base create; subdoc
+    name enrichment in content_list).
 
 Every handler shares one signature — ``(*, args, owner_user_id, base_url=None,
 auth_header=None)`` — so the dispatch branch can call any of them uniformly.
-``args`` is the raw LLM argument dict; ``owner_user_id`` scopes all access.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any, Optional
 
@@ -45,6 +53,15 @@ def _require_table(base_id: str, table_id: str) -> dict:
     if not tbl:
         raise ValueError(f"table not found: {table_id!r}")
     return tbl
+
+
+def _require_dashboard(base_id: str, dashboard_id: str) -> dict:
+    if not dashboard_id:
+        raise ValueError("dashboard_id is required")
+    dash = store.get_dashboard(base_id, dashboard_id)
+    if not dash:
+        raise ValueError(f"dashboard not found: {dashboard_id!r}")
+    return dash
 
 
 async def _create_flowdoc_pointer_node(
@@ -88,13 +105,67 @@ def _normalize_order_by(args: dict) -> tuple[Optional[str], str]:
     return (args.get("sort"), order)
 
 
-# ── handlers ────────────────────────────────────────────────────────────────
+# ── dashboard component / layout helpers ─────────────────────────────────────
+# The Agent passes components in a flat, ergonomic shape (group_by/aggregate/…
+# at top level); we normalize to the stored ``{id, type, title, table_id,
+# chart_type, query:{...}}`` shape that resolve_component_query + the frontend
+# expect. Grid coordinates are computed here — the Agent never sends x/y/w/h.
 
-async def flowbase_create_handler(
+# per-type grid footprint on a 12-column grid (w × h)
+_COMPONENT_SIZE = {
+    "metric": (2, 2),
+    "chart": (6, 4),
+    "pivot": (12, 6),
+    "view": (6, 5),
+}
+_GRID_COLS = 12
+_Q_KEYS = ("group_by", "aggregate", "filters", "having", "sort", "order", "limit", "offset", "fields")
+
+
+def _normalize_component(c: dict, idx: int) -> dict:
+    """Coerce one Agent-supplied component into the stored component shape.
+    Accepts either a nested ``query`` object or flat query keys."""
+    cid = str(c.get("id") or f"c{idx + 1}")
+    q = c.get("query")
+    if not isinstance(q, dict):
+        q = {k: c[k] for k in _Q_KEYS if c.get(k) is not None}
+    out = {
+        "id": cid,
+        "type": str(c.get("type") or "chart"),
+        "title": str(c.get("title") or ""),
+        "table_id": c.get("table_id"),
+        "query": q,
+    }
+    if c.get("chart_type"):
+        out["chart_type"] = str(c["chart_type"])
+    return out
+
+
+def _auto_layout(components: list[dict]) -> list[dict]:
+    """Shelf-pack components left→right on a 12-col grid, wrapping to a new row
+    when the next component doesn't fit. Returns ``[{i,x,y,w,h}]``."""
+    layout: list[dict] = []
+    x = y = row_h = 0
+    for c in components:
+        w, h = _COMPONENT_SIZE.get(c.get("type"), (3, 3))
+        w = min(w, _GRID_COLS)
+        if x + w > _GRID_COLS:
+            x = 0
+            y += row_h
+            row_h = 0
+        layout.append({"i": c["id"], "x": x, "y": y, "w": w, "h": h})
+        x += w
+        row_h = max(row_h, h)
+    return layout
+
+
+# ── base handlers ────────────────────────────────────────────────────────────
+
+async def flowbase_base_create_handler(
     *, args: dict, owner_user_id: str, base_url: Optional[str] = None, auth_header: Optional[str] = None
 ) -> dict:
-    """Create a Base (+ best-effort FlowDoc pointer node). If ``schema`` is given,
-    an initial Table is created inside the new Base with those field defs."""
+    """Create a Base + best-effort FlowDoc pointer node. Tables/dashboards are
+    added afterwards via their own tools."""
     title = str(args.get("title") or args.get("name") or "").strip()
     description = str(args.get("description") or "")
     parent_id = args.get("parent_id")
@@ -105,28 +176,120 @@ async def flowbase_create_handler(
     if node_id:
         store.set_base_flowdoc_item(base["id"], node_id)
         base["flowdoc_item_id"] = node_id
-    out = {"success": True, "base_id": base["id"], "flowdoc_node_id": node_id, "base": base}
-    schema = args.get("schema") or args.get("fields")
-    if schema:
-        tbl = store.create_table(
-            base["id"], title or "Table 1", schema,
-            owner_agent=args.get("owner_agent"), purpose=args.get("purpose"),
-            source_task_id=args.get("source_task_id"),
+    return {"success": True, "base_id": base["id"], "flowdoc_node_id": node_id, "base": base}
+
+
+async def flowbase_search_handler(*, args: dict, owner_user_id: str, **_ignored) -> dict:
+    """Cross-Base discovery: find tables the caller owns by owner_agent / purpose /
+    source_task_id (all optional). Scoped to the caller's own bases. Use
+    ``flowbase_content_list`` instead to list one known Base's contents."""
+    base_id = args.get("base_id")
+    if base_id:
+        _require_owned_base(str(base_id), owner_user_id)
+    entries = store.query_catalog(
+        base_id=base_id, owner_agent=args.get("owner_agent"), purpose=args.get("purpose"),
+        source_task_id=args.get("source_task_id"),
+        limit=int(args.get("limit", 200)) if args.get("limit") is not None else 200,
+    )
+    if not base_id:
+        my_bases = {b["id"] for b in store.list_bases(owner_user_id)}
+        entries = [e for e in entries if e["base_id"] in my_bases]
+    return {"success": True, "results": entries}
+
+
+async def flowbase_content_list_handler(
+    *, args: dict, owner_user_id: str, base_url: Optional[str] = None, auth_header: Optional[str] = None
+) -> dict:
+    """List everything inside one Base — tables, dashboards and embedded subdocs —
+    as a single mixed list ordered like the sidebar (``config.entry_order``).
+
+    Each entry carries a ``kind`` whose value is the tool-name infix for its next
+    action: ``table`` → ``flowbase_table_*`` / ``flowbase_table_rows_*`` (entry
+    ships the field schema so rows can be built immediately); ``dashboard`` →
+    ``flowbase_dashboard_*`` (slim overview; deep config via
+    ``flowbase_dashboard_read``); ``subdoc`` → FlowDoc tools (not flowbase)."""
+    base = _require_owned_base(str(args.get("base_id") or ""), owner_user_id)
+    base_id = base["id"]
+
+    table_entries = [
+        {
+            "kind": "table",
+            "id": t["id"],
+            "name": t["name"],
+            "row_count": t["row_count"],
+            "schema": t["schema"],
+        }
+        for t in store.list_tables(base_id)
+    ]
+    dashboard_entries = [
+        {
+            "kind": "dashboard",
+            "id": d["id"],
+            "name": d["name"],
+            "component_count": len((d.get("config") or {}).get("components") or []),
+        }
+        for d in store.list_dashboards(base_id)
+    ]
+
+    entry_order = (base.get("config") or {}).get("entry_order") or []
+    subdoc_ids = [
+        e["id"]
+        for e in entry_order
+        if isinstance(e, dict) and e.get("kind") == "subdoc" and e.get("id")
+    ]
+    subdoc_entries: list[dict] = []
+    subdocs_degraded = False
+    if subdoc_ids:
+        if base_url and auth_header:
+            from tools.flowdoc.client import get_item
+
+            async def _fetch(sid: str) -> dict:
+                try:
+                    it = await get_item(base_url, auth_header, sid)
+                    return {
+                        "kind": "subdoc", "id": sid,
+                        "name": it.get("name") or it.get("title"),
+                        "subtype": it.get("type"),
+                    }
+                except Exception:
+                    return {"kind": "subdoc", "id": sid, "name": None}
+
+            subdoc_entries = list(await asyncio.gather(*[_fetch(s) for s in subdoc_ids]))
+            subdocs_degraded = any(e.get("name") is None for e in subdoc_entries)
+        else:
+            subdoc_entries = [{"kind": "subdoc", "id": s, "name": None} for s in subdoc_ids]
+            subdocs_degraded = True
+
+    # order like the sidebar: by entry_order position, unregistered ones stable-appended
+    order_pos = {
+        (e["kind"], e["id"]): i
+        for i, e in enumerate(entry_order)
+        if isinstance(e, dict) and e.get("kind") and e.get("id")
+    }
+    all_entries = table_entries + dashboard_entries + subdoc_entries
+    ordered = [
+        e for _, e in sorted(
+            enumerate(all_entries),
+            key=lambda ie: (order_pos.get((ie[1]["kind"], ie[1]["id"]), float("inf")), ie[0]),
         )
-        out["table_id"] = tbl["id"]
-        out["table"] = tbl
+    ]
+
+    out = {
+        "success": True,
+        "base": {"id": base_id, "name": base["name"], "description": base["description"]},
+        "entries": ordered,
+    }
+    if subdocs_degraded:
+        out["subdocs_degraded"] = True
     return out
 
 
-async def flowbase_list_tables_handler(*, args: dict, owner_user_id: str, **_ignored) -> dict:
-    base = _require_owned_base(str(args.get("base_id") or ""), owner_user_id)
-    return {"success": True, "base_id": base["id"], "tables": store.list_tables(base["id"])}
+# ── table handlers ────────────────────────────────────────────────────────────
 
-
-async def flowbase_add_table_handler(*, args: dict, owner_user_id: str, **_ignored) -> dict:
+async def flowbase_table_create_handler(*, args: dict, owner_user_id: str, **_ignored) -> dict:
     base = _require_owned_base(str(args.get("base_id") or ""), owner_user_id)
     tbl = store.create_table(
-        base["id"], str(args.get("title") or args.get("name") or ""),
+        base["id"], str(args.get("name") or args.get("title") or ""),
         args.get("schema") or args.get("fields") or [],
         owner_agent=args.get("owner_agent"), purpose=args.get("purpose"),
         source_task_id=args.get("source_task_id"),
@@ -134,7 +297,30 @@ async def flowbase_add_table_handler(*, args: dict, owner_user_id: str, **_ignor
     return {"success": True, "table": tbl, "table_id": tbl["id"]}
 
 
-async def flowbase_insert_rows_handler(*, args: dict, owner_user_id: str, **_ignored) -> dict:
+async def flowbase_table_delete_handler(*, args: dict, owner_user_id: str, **_ignored) -> dict:
+    base = _require_owned_base(str(args.get("base_id") or ""), owner_user_id)
+    table_id = str(args.get("table_id") or "")
+    ok = store.soft_delete_table(base["id"], table_id)
+    if not ok:
+        raise ValueError(f"table not found: {table_id!r}")
+    return {"success": True, "table_id": table_id}
+
+
+async def flowbase_table_alter_schema_handler(*, args: dict, owner_user_id: str, **_ignored) -> dict:
+    """Evolve a table's fields (add/rename/update/delete/reorder). Op-based, not a
+    blind replace: rename keeps the column's row data + rewrites dependent
+    formulas; delete refuses a field a formula still depends on."""
+    base = _require_owned_base(str(args.get("base_id") or ""), owner_user_id)
+    table_id = str(args.get("table_id") or "")
+    _require_table(base["id"], table_id)
+    ops = args.get("operations")
+    tbl = store.alter_schema(base["id"], table_id, ops)
+    return {"success": True, "table": tbl}
+
+
+# ── row handlers ──────────────────────────────────────────────────────────────
+
+async def flowbase_table_rows_insert_handler(*, args: dict, owner_user_id: str, **_ignored) -> dict:
     base = _require_owned_base(str(args.get("base_id") or ""), owner_user_id)
     table_id = str(args.get("table_id") or "")
     _require_table(base["id"], table_id)
@@ -145,12 +331,11 @@ async def flowbase_insert_rows_handler(*, args: dict, owner_user_id: str, **_ign
     return {"success": True, "row_ids": row_ids, "count": len(row_ids)}
 
 
-async def flowbase_query_handler(*, args: dict, owner_user_id: str, **_ignored) -> dict:
+async def flowbase_table_rows_query_handler(*, args: dict, owner_user_id: str, **_ignored) -> dict:
     base = _require_owned_base(str(args.get("base_id") or ""), owner_user_id)
     table_id = str(args.get("table_id") or "")
     _require_table(base["id"], table_id)
     sort, order = _normalize_order_by(args)
-    group_by = args.get("group_by")
     result = store.query_rows(
         base["id"], table_id,
         filters=args.get("filters") if args.get("filters") is not None else args.get("filter"),
@@ -158,12 +343,12 @@ async def flowbase_query_handler(*, args: dict, owner_user_id: str, **_ignored) 
         limit=int(args.get("limit", 100)) if args.get("limit") is not None else 100,
         offset=int(args.get("offset", 0)) if args.get("offset") is not None else 0,
         fields=args.get("fields"),
-        group_by=group_by, aggregate=args.get("aggregate"), having=args.get("having"),
+        group_by=args.get("group_by"), aggregate=args.get("aggregate"), having=args.get("having"),
     )
     return {"success": True, **result}
 
 
-async def flowbase_update_row_handler(*, args: dict, owner_user_id: str, **_ignored) -> dict:
+async def flowbase_table_rows_update_handler(*, args: dict, owner_user_id: str, **_ignored) -> dict:
     base = _require_owned_base(str(args.get("base_id") or ""), owner_user_id)
     table_id = str(args.get("table_id") or "")
     _require_table(base["id"], table_id)
@@ -177,7 +362,7 @@ async def flowbase_update_row_handler(*, args: dict, owner_user_id: str, **_igno
     return {"success": True, **result}
 
 
-async def flowbase_delete_rows_handler(*, args: dict, owner_user_id: str, **_ignored) -> dict:
+async def flowbase_table_rows_delete_handler(*, args: dict, owner_user_id: str, **_ignored) -> dict:
     base = _require_owned_base(str(args.get("base_id") or ""), owner_user_id)
     table_id = str(args.get("table_id") or "")
     _require_table(base["id"], table_id)
@@ -187,43 +372,90 @@ async def flowbase_delete_rows_handler(*, args: dict, owner_user_id: str, **_ign
     return {"success": True, "deleted": n}
 
 
-async def flowbase_catalog_handler(*, args: dict, owner_user_id: str, **_ignored) -> dict:
-    base_id = args.get("base_id")
-    if base_id:
-        _require_owned_base(str(base_id), owner_user_id)
-    entries = store.query_catalog(
-        base_id=base_id, owner_agent=args.get("owner_agent"), purpose=args.get("purpose"),
-        source_task_id=args.get("source_task_id"),
-        limit=int(args.get("limit", 200)) if args.get("limit") is not None else 200,
-    )
-    if not base_id:
-        # scope to the caller's own bases when not narrowed to one base
-        my_bases = {b["id"] for b in store.list_bases(owner_user_id)}
-        entries = [e for e in entries if e["base_id"] in my_bases]
-    return {"success": True, "catalog": entries}
+# ── dashboard handlers ────────────────────────────────────────────────────────
 
-
-async def flowbase_alter_schema_handler(*, args: dict, owner_user_id: str, **_ignored) -> dict:
+async def flowbase_dashboard_create_handler(*, args: dict, owner_user_id: str, **_ignored) -> dict:
+    """Create a dashboard; grid layout is auto-computed from component types."""
     base = _require_owned_base(str(args.get("base_id") or ""), owner_user_id)
-    table_id = str(args.get("table_id") or "")
-    _require_table(base["id"], table_id)
-    ops = args.get("operations")
-    tbl = store.alter_schema(base["id"], table_id, ops)
-    return {"success": True, "table": tbl}
+    name = str(args.get("name") or args.get("title") or "").strip()
+    raw = args.get("components") or []
+    if not isinstance(raw, list):
+        raise ValueError("components must be a list")
+    comps = [_normalize_component(c, i) for i, c in enumerate(raw) if isinstance(c, dict)]
+    layout = _auto_layout(comps)
+    dash = store.create_dashboard(base["id"], name, {"layout": layout, "components": comps})
+    return {"success": True, "dashboard_id": dash["id"], "dashboard": dash}
+
+
+async def flowbase_dashboard_read_handler(*, args: dict, owner_user_id: str, **_ignored) -> dict:
+    """Return the dashboard config + each component's resolved aggregate/rows in
+    one call (components resolved in parallel), so the Agent needn't read the
+    config then query each source table itself."""
+    base = _require_owned_base(str(args.get("base_id") or ""), owner_user_id)
+    dash = _require_dashboard(base["id"], str(args.get("dashboard_id") or ""))
+    comps = [c for c in ((dash.get("config") or {}).get("components") or []) if isinstance(c, dict)]
+
+    async def _resolve(c: dict) -> Any:
+        try:
+            return await asyncio.to_thread(store.resolve_component_query, base["id"], c)
+        except (ValueError, LookupError) as e:
+            return {"error": str(e)}
+
+    resolved = await asyncio.gather(*(_resolve(c) for c in comps))
+    results = {c.get("id"): r for c, r in zip(comps, resolved)}
+    return {"success": True, "dashboard": dash, "results": results}
+
+
+async def flowbase_dashboard_edit_handler(*, args: dict, owner_user_id: str, **_ignored) -> dict:
+    """Rename and/or replace the dashboard's components (whole-config replace —
+    a dashboard's components are self-contained state; layout is re-auto-packed)."""
+    base = _require_owned_base(str(args.get("base_id") or ""), owner_user_id)
+    dash = _require_dashboard(base["id"], str(args.get("dashboard_id") or ""))
+    name = args.get("name")
+    components = args.get("components")
+    kwargs: dict = {}
+    if name is not None and str(name).strip():
+        kwargs["name"] = str(name)
+    if components is not None:
+        if not isinstance(components, list):
+            raise ValueError("components must be a list")
+        comps = [_normalize_component(c, i) for i, c in enumerate(components) if isinstance(c, dict)]
+        cfg = dict(dash.get("config") or {})
+        cfg["components"] = comps
+        cfg["layout"] = _auto_layout(comps)
+        kwargs["config"] = cfg
+    if not kwargs:
+        raise ValueError("provide name and/or components")
+    updated = store.patch_dashboard(base["id"], dash["id"], **kwargs)
+    return {"success": True, "dashboard": updated}
+
+
+async def flowbase_dashboard_delete_handler(*, args: dict, owner_user_id: str, **_ignored) -> dict:
+    base = _require_owned_base(str(args.get("base_id") or ""), owner_user_id)
+    dash_id = str(args.get("dashboard_id") or "")
+    ok = store.delete_dashboard(base["id"], dash_id)
+    if not ok:
+        raise ValueError(f"dashboard not found: {dash_id!r}")
+    return {"success": True, "dashboard_id": dash_id}
 
 
 # ── dispatch ────────────────────────────────────────────────────────────────
 
 _HANDLERS = {
-    "flowbase_create": flowbase_create_handler,
-    "flowbase_list_tables": flowbase_list_tables_handler,
-    "flowbase_add_table": flowbase_add_table_handler,
-    "flowbase_insert_rows": flowbase_insert_rows_handler,
-    "flowbase_query": flowbase_query_handler,
-    "flowbase_update_row": flowbase_update_row_handler,
-    "flowbase_delete_rows": flowbase_delete_rows_handler,
-    "flowbase_catalog": flowbase_catalog_handler,
-    "flowbase_alter_schema": flowbase_alter_schema_handler,
+    "flowbase_base_create": flowbase_base_create_handler,
+    "flowbase_search": flowbase_search_handler,
+    "flowbase_content_list": flowbase_content_list_handler,
+    "flowbase_table_create": flowbase_table_create_handler,
+    "flowbase_table_delete": flowbase_table_delete_handler,
+    "flowbase_table_alter_schema": flowbase_table_alter_schema_handler,
+    "flowbase_table_rows_insert": flowbase_table_rows_insert_handler,
+    "flowbase_table_rows_update": flowbase_table_rows_update_handler,
+    "flowbase_table_rows_delete": flowbase_table_rows_delete_handler,
+    "flowbase_table_rows_query": flowbase_table_rows_query_handler,
+    "flowbase_dashboard_create": flowbase_dashboard_create_handler,
+    "flowbase_dashboard_read": flowbase_dashboard_read_handler,
+    "flowbase_dashboard_edit": flowbase_dashboard_edit_handler,
+    "flowbase_dashboard_delete": flowbase_dashboard_delete_handler,
 }
 
 
@@ -266,24 +498,29 @@ _FILTER_DESC = (
     "startswith/in/is_null/not_null。"
 )
 
-TOOL_FB_CREATE = {
+_COMPONENT_DESC = (
+    "组件列表，每项 {type, table_id, title?, ...}。type=metric 单值指标卡（给单个 aggregate、"
+    "不用 group_by）；type=chart 图表（chart_type ∈ bar/line/pie，用 group_by 做类目 + aggregate 做值）；"
+    "type=pivot 透视表（group_by=[行字段id, 列字段id]，单个 aggregate）；type=view 原始行表"
+    "（可选 fields 投影 + filters + limit）。group_by=字段 id 列表；"
+    "aggregate=[{function(sum/avg/count/min/max), field, alias?}]；filters=[{field,op,value}]。"
+    "坐标与尺寸由后端自动排版，无需传 layout。"
+)
+
+# base ------------------------------------------------------------------------
+TOOL_FB_BASE_CREATE = {
     "type": "function",
     "function": {
-        "name": "flowbase_create",
+        "name": "flowbase_base_create",
         "description": (
             "创建一个 FlowBase（轻量结构化数据库容器），并在 FlowDoc 树里挂一个 flowbase 指针节点。"
-            "可选传 schema 直接建一张初始数据表。返回 base_id 与 flowdoc_node_id。"
-            "适合做实验记录、对照表、结构化清单等需要按字段/行组织并可聚合查询的数据。"
+            "返回 base_id 与 flowdoc_node_id。之后用 flowbase_table_create 建表、flowbase_dashboard_create 建仪表盘。"
         ),
         "parameters": {
             "type": "object",
             "properties": {
-                "title": {"type": "string", "description": "Base 名称（同时作为初始表名）。"},
+                "title": {"type": "string", "description": "Base 名称。"},
                 "description": {"type": "string", "description": "可选说明。"},
-                "schema": {"type": "array", "items": {"type": "object"}, "description": "可选。给定则建初始表。" + _FIELD_DEF_DESC},
-                "owner_agent": {"type": "string", "description": "可选。建初始表时记入目录：所属 agent 标识。"},
-                "purpose": {"type": "string", "description": "可选。建初始表时记入目录：用途描述。"},
-                "source_task_id": {"type": "string", "description": "可选。建初始表时记入目录：来源任务 id。"},
                 "parent_id": {"type": "string", "description": "可选。FlowDoc 树中父节点 id。"},
             },
             "required": ["title"],
@@ -291,11 +528,41 @@ TOOL_FB_CREATE = {
     },
 }
 
-TOOL_FB_LIST_TABLES = {
+TOOL_FB_SEARCH = {
     "type": "function",
     "function": {
-        "name": "flowbase_list_tables",
-        "description": "列出某 Base 下所有数据表（含字段 schema 与行数）。",
+        "name": "flowbase_search",
+        "description": (
+            "【跨 Base 发现】当你**不知道数据在哪个 Base**、想按属性找表时用：按 owner_agent / "
+            "purpose / source_task_id 过滤，返回你自己所有 Base 里匹配的表。"
+            "想列出**某个已知 Base** 里有什么，请改用 flowbase_content_list。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "owner_agent": {"type": "string", "description": "按所属 agent 过滤。"},
+                "purpose": {"type": "string", "description": "按用途模糊匹配。"},
+                "source_task_id": {"type": "string", "description": "按来源任务 id 过滤。"},
+                "base_id": {"type": "string", "description": "可选。限定某个 Base。"},
+                "limit": {"type": "integer", "description": "返回上限（默认 200）。"},
+            },
+        },
+    },
+}
+
+# content list ----------------------------------------------------------------
+TOOL_FB_CONTENT_LIST = {
+    "type": "function",
+    "function": {
+        "name": "flowbase_content_list",
+        "description": (
+            "【单 Base 清单】列出**某个已知 Base** 里的全部条目（表 / 仪表盘 / 内嵌文档），"
+            "按侧栏顺序混排返回。每个条目带 kind 字段，其值即下一步该用的工具前缀："
+            "kind='table' → flowbase_table_* / flowbase_table_rows_*（条目直接带回该表的 field schema）；"
+            "kind='dashboard' → flowbase_dashboard_*（只给 name+组件数概览，深读用 flowbase_dashboard_read）；"
+            "kind='subdoc' → 用 FlowDoc 工具（非 flowbase）。"
+            "想跨 Base 按属性找表请改用 flowbase_search。"
+        ),
         "parameters": {
             "type": "object",
             "properties": {"base_id": {"type": "string", "description": "Base id。"}},
@@ -304,30 +571,76 @@ TOOL_FB_LIST_TABLES = {
     },
 }
 
-TOOL_FB_ADD_TABLE = {
+# table -----------------------------------------------------------------------
+TOOL_FB_TABLE_CREATE = {
     "type": "function",
     "function": {
-        "name": "flowbase_add_table",
-        "description": "在已有 Base 下新增一张数据表。返回 table_id。",
+        "name": "flowbase_table_create",
+        "description": "在已有 Base 下新增一张数据表（含初始字段）。返回 table_id 与带 field id 的 schema。",
         "parameters": {
             "type": "object",
             "properties": {
                 "base_id": {"type": "string", "description": "Base id。"},
-                "title": {"type": "string", "description": "表名。"},
+                "name": {"type": "string", "description": "表名。"},
                 "schema": {"type": "array", "items": {"type": "object"}, "description": _FIELD_DEF_DESC},
                 "owner_agent": {"type": "string", "description": "可选。目录：所属 agent。"},
                 "purpose": {"type": "string", "description": "可选。目录：用途。"},
                 "source_task_id": {"type": "string", "description": "可选。目录：来源任务 id。"},
             },
-            "required": ["base_id", "title", "schema"],
+            "required": ["base_id", "name", "schema"],
         },
     },
 }
 
-TOOL_FB_INSERT_ROWS = {
+TOOL_FB_TABLE_DELETE = {
     "type": "function",
     "function": {
-        "name": "flowbase_insert_rows",
+        "name": "flowbase_table_delete",
+        "description": "软删一张表（物理表 30 天后由 GC 清理）。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "base_id": {"type": "string", "description": "Base id。"},
+                "table_id": {"type": "string", "description": "表 id。"},
+            },
+            "required": ["base_id", "table_id"],
+        },
+    },
+}
+
+TOOL_FB_TABLE_ALTER_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": "flowbase_table_alter_schema",
+        "description": (
+            "增删改表字段（op 粒度，非整块替换）：rename 会保留该列所有行数据并自动改写依赖公式，"
+            "delete 会拦截被公式依赖的字段。operations 为操作列表。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "base_id": {"type": "string", "description": "Base id。"},
+                "table_id": {"type": "string", "description": "表 id。"},
+                "operations": {
+                    "type": "array",
+                    "items": {"type": "object"},
+                    "description": (
+                        "操作列表，每项之一：{op:add, field:{name,type,options?}, index?} / "
+                        "{op:rename, field_id, name} / {op:update, field_id, type?, options?} / "
+                        "{op:delete, field_id} / {op:reorder, field_ids:[...]}。"
+                    ),
+                },
+            },
+            "required": ["base_id", "table_id", "operations"],
+        },
+    },
+}
+
+# rows ------------------------------------------------------------------------
+TOOL_FB_ROWS_INSERT = {
+    "type": "function",
+    "function": {
+        "name": "flowbase_table_rows_insert",
         "description": "向某表批量插入行。每行是 {field_id: value} 字典。返回新行的 row_ids。",
         "parameters": {
             "type": "object",
@@ -345,10 +658,10 @@ TOOL_FB_INSERT_ROWS = {
     },
 }
 
-TOOL_FB_QUERY = {
+TOOL_FB_ROWS_QUERY = {
     "type": "function",
     "function": {
-        "name": "flowbase_query",
+        "name": "flowbase_table_rows_query",
         "description": (
             "查询某表的行，支持筛选/排序/分页/字段投影，以及只读分组聚合。"
             "给定 group_by 或 aggregate 时返回 groups（分组聚合结果），否则返回 rows。"
@@ -381,10 +694,10 @@ TOOL_FB_QUERY = {
     },
 }
 
-TOOL_FB_UPDATE_ROW = {
+TOOL_FB_ROWS_UPDATE = {
     "type": "function",
     "function": {
-        "name": "flowbase_update_row",
+        "name": "flowbase_table_rows_update",
         "description": "更新单行。data 为 {field_id: value}，value=null 清空该格。",
         "parameters": {
             "type": "object",
@@ -399,10 +712,10 @@ TOOL_FB_UPDATE_ROW = {
     },
 }
 
-TOOL_FB_DELETE_ROWS = {
+TOOL_FB_ROWS_DELETE = {
     "type": "function",
     "function": {
-        "name": "flowbase_delete_rows",
+        "name": "flowbase_table_rows_delete",
         "description": (
             "批量软删行：传 row_ids 或 filters（二选一，空 filters 会被拒绝以防误删全表）。"
             "删除会级联清空其他表中指向被删行的 link 字段。"
@@ -420,50 +733,79 @@ TOOL_FB_DELETE_ROWS = {
     },
 }
 
-TOOL_FB_CATALOG = {
+# dashboard -------------------------------------------------------------------
+TOOL_FB_DASH_CREATE = {
     "type": "function",
     "function": {
-        "name": "flowbase_catalog",
+        "name": "flowbase_dashboard_create",
         "description": (
-            "目录查询：按 owner_agent / purpose / source_task_id / base_id 过滤已建的表，"
-            "用于发现之前哪个 agent / 任务建了哪些表。不带 base_id 时只返回当前用户自己的表。"
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "owner_agent": {"type": "string", "description": "按所属 agent 过滤。"},
-                "purpose": {"type": "string", "description": "按用途模糊匹配。"},
-                "source_task_id": {"type": "string", "description": "按来源任务 id 过滤。"},
-                "base_id": {"type": "string", "description": "限定某个 Base。"},
-                "limit": {"type": "integer", "description": "返回上限（默认 200）。"},
-            },
-        },
-    },
-}
-
-TOOL_FB_ALTER_SCHEMA = {
-    "type": "function",
-    "function": {
-        "name": "flowbase_alter_schema",
-        "description": (
-            "增删改表字段（元数据操作，不重排已存数据）。operations 为操作列表。"
+            "在某 Base 下创建仪表盘（图表/指标看板）。只需描述各组件的数据来源与聚合，"
+            "网格坐标由后端自动排版。返回 dashboard_id。"
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "base_id": {"type": "string", "description": "Base id。"},
-                "table_id": {"type": "string", "description": "表 id。"},
-                "operations": {
-                    "type": "array",
-                    "items": {"type": "object"},
-                    "description": (
-                        "操作列表，每项之一：{op:add, field:{name,type,options?}} / "
-                        "{op:rename, field_id, name} / {op:update, field_id, type?, options?} / "
-                        "{op:delete, field_id}。"
-                    ),
-                },
+                "name": {"type": "string", "description": "仪表盘名称。"},
+                "components": {"type": "array", "items": {"type": "object"}, "description": _COMPONENT_DESC},
             },
-            "required": ["base_id", "table_id", "operations"],
+            "required": ["base_id", "name"],
+        },
+    },
+}
+
+TOOL_FB_DASH_READ = {
+    "type": "function",
+    "function": {
+        "name": "flowbase_dashboard_read",
+        "description": (
+            "读取仪表盘：一次返回其配置（components）与每个组件算好的聚合/行数据"
+            "（results 按 component id 索引）。无需先读配置再逐表查数。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "base_id": {"type": "string", "description": "Base id。"},
+                "dashboard_id": {"type": "string", "description": "仪表盘 id。"},
+            },
+            "required": ["base_id", "dashboard_id"],
+        },
+    },
+}
+
+TOOL_FB_DASH_EDIT = {
+    "type": "function",
+    "function": {
+        "name": "flowbase_dashboard_edit",
+        "description": (
+            "编辑仪表盘：改名（name）和/或整块替换组件（components，重发完整数组即增删改）。"
+            "网格坐标由后端重新自动排版。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "base_id": {"type": "string", "description": "Base id。"},
+                "dashboard_id": {"type": "string", "description": "仪表盘 id。"},
+                "name": {"type": "string", "description": "可选。新名称。"},
+                "components": {"type": "array", "items": {"type": "object"}, "description": "可选。" + _COMPONENT_DESC},
+            },
+            "required": ["base_id", "dashboard_id"],
+        },
+    },
+}
+
+TOOL_FB_DASH_DELETE = {
+    "type": "function",
+    "function": {
+        "name": "flowbase_dashboard_delete",
+        "description": "软删一个仪表盘。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "base_id": {"type": "string", "description": "Base id。"},
+                "dashboard_id": {"type": "string", "description": "仪表盘 id。"},
+            },
+            "required": ["base_id", "dashboard_id"],
         },
     },
 }
