@@ -133,6 +133,14 @@ class ChatV2RunStore:
         members = self.r.smembers(_active_runs_key()) or set()
         return sorted(_decode(x) for x in members)
 
+    def is_active_member(self, run_id: str) -> bool:
+        """run_id 是否在 chatv2:active_runs 集合中（= 未完结）。单次 SISMEMBER，供陈旧指针
+        防护做「meta 已过期但集合里仍在」的兜底判活。失败按不活跃处理。"""
+        try:
+            return bool(self.r.sismember(_active_runs_key(), run_id))
+        except Exception:
+            return False
+
     # -------------------- buffer --------------------
     def append_chunks(self, run_id: str, chunks: List[str]) -> int:
         """RPUSH 多个 chunk，返回 push 后 list 长度。空列表时返回当前长度。"""

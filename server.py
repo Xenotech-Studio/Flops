@@ -12421,6 +12421,30 @@ async def _chat_v2_subscribe_stream(run: _ChatV2Run, replay_from: int = 0):
         await run.remove_subscriber(q)
 
 
+def _chat_v2_run_is_live(run_id: Any) -> bool:
+    """陈旧指针防护：仅当 run 在 Redis 中确实处于活/待恢复态时才算「运行中」。
+
+    侧栏/inbox 过去只看 active_chat_v2_run_id 非空就判 running —— 一旦指针指向的 run 已结束却没
+    被清（run_id 分叉、save_merged 把旧指针刷回），就会永久误报 running。这里以 chatv2:run:{rid}:meta
+    的 status 为准，meta 缺失时兜底看 active_runs 集合成员。同步 redis（单次 HGETALL / SISMEMBER），
+    可安全用于 _sync_load 线程池与 inbox 快照。run_id 为空直接返回 False，不触碰 Redis（常见路径零开销）。
+    """
+    rid = str(run_id or "").strip()
+    if not rid or _chatv2_store is None:
+        return False
+    try:
+        meta = _chatv2_store.get_meta(rid)
+    except Exception:
+        meta = None
+    if meta is not None:
+        return meta.status in ("running", "interrupted_by_reload")
+    # meta 不存在（已过期 / 从未建）：退回 active_runs 集合判活。
+    try:
+        return _chatv2_store.is_active_member(rid)
+    except Exception:
+        return False
+
+
 async def _chat_v2_sanitize_conversation_payload(
     conversation: Dict[str, Any],
     user_id: str,
@@ -12466,6 +12490,25 @@ async def _chat_v2_sanitize_conversation_payload(
                 return False
     conversation.pop("active_chat_v2_run_id", None)
     conversation.pop("active_chat_v2_run_started_at", None)
+    # 光从返回 payload 里 pop 不改持久层没用：Redis 根 key 里死掉的 rid 会一直留着，侧栏 / inbox
+    # （直接读根 key 的判定）与跨设备 follow 仍会误判 running。这里把 rid 从根 key 落地清掉。
+    # 只在根 key 仍指向同一个（已判定为陈旧的）rid 时清，避免踩掉这期间新起 run 写入的指针；
+    # 不设 chat_v2_unread —— 用户此刻正打开/读会话，与「结束后未读」语义相反。meta-only 写，绝不
+    # save_merged_conversation（否则会用 stale messages snapshot 重写 message_order，同 20925 坑）。
+    try:
+        if redis_client_user is not None:
+            rkey = f"conversation:{user_id}:{conversation_id}"
+            _raw = redis_client_user.get(rkey)
+            if _raw:
+                _m = json.loads(_raw.decode("utf-8") if isinstance(_raw, bytes) else _raw)
+                if isinstance(_m, dict) and str(_m.get("active_chat_v2_run_id") or "").strip() == rid:
+                    _m.pop("active_chat_v2_run_id", None)
+                    _m.pop("active_chat_v2_run_started_at", None)
+                    redis_client_user.set(rkey, json.dumps(_m, ensure_ascii=False))
+    except Exception:
+        logging.getLogger(__name__).exception(
+            "sanitize 落地清陈旧 active_chat_v2_run_id 失败 conv=%s rid=%s", conversation_id, rid
+        )
     return True
 
 
@@ -12486,9 +12529,17 @@ async def _chat_v2_clear_redis_active_run(
         _raw_meta = redis_client_user.get(rkey)
         if _raw_meta:
             _meta = json.loads(_raw_meta.decode("utf-8") if isinstance(_raw_meta, bytes) else _raw_meta)
-            if (
-                isinstance(_meta, dict)
-                and str(_meta.get("active_chat_v2_run_id") or "").strip() == str(run_id).strip()
+            _stored_rid = (
+                str(_meta.get("active_chat_v2_run_id") or "").strip()
+                if isinstance(_meta, dict) else ""
+            )
+            # 原先严格要求 stored == 正在结束的 run_id 才清。但 regenerate 会换新 run_id、save_merged
+            # 也可能把旧指针刷回，两者一旦分叉这道门就永不匹配 → 陈旧指针永久粘住、前端永显 running。
+            # 放宽为：清「就是本 run」或「指针指向的 run 已不再 live（= 陈旧遗留）」。仍在跑的另一个
+            # run 的指针（并发场景）不动，避免迟到的旧 run 结束时误删并发新 run 的活跃指针。
+            if isinstance(_meta, dict) and _stored_rid and (
+                _stored_rid == str(run_id).strip()
+                or not _chat_v2_run_is_live(_stored_rid)
             ):
                 _meta.pop("active_chat_v2_run_id", None)
                 _meta.pop("active_chat_v2_run_started_at", None)
@@ -15629,8 +15680,9 @@ async def get_conversations(
                     "bound_device_id": conv_data.get("bound_device_id"),
                     "active_device_id": conv_data.get("active_device_id"),
                     "memory_impressions": _mi if isinstance(_mi, list) else conv_data.get("memory_impressions"),
-                    # 可选：chat_v2 是否有进行中的 run（旧版客户端可忽略）
-                    "chat_v2_running": bool(str(conv_data.get("active_chat_v2_run_id") or "").strip()),
+                    # 可选：chat_v2 是否有进行中的 run（旧版客户端可忽略）。
+                    # 用活性判定而非「指针非空」：陈旧/已结束的 run_id 不再误报 running。
+                    "chat_v2_running": _chat_v2_run_is_live(conv_data.get("active_chat_v2_run_id")),
                     # 可选：chat_v2 刚结束一轮后未打开会话读过（旧版可忽略）
                     "chat_v2_unread": bool(conv_data.get("chat_v2_unread")),
                     # CoWriter 布局与轻量宿主上下文（FlowDoc 侧栏按文档筛选历史）
@@ -15679,7 +15731,8 @@ async def conversations_inbox_stream(user_id: str = Depends(get_current_user_id)
             unread_out: Dict[str, bool] = {}
             pairs = _inbox_snapshot_conv_pairs(user_id)
             for conv_id, conv_data in pairs:
-                if str(conv_data.get("active_chat_v2_run_id") or "").strip():
+                # 活性判定（非「指针非空」）：陈旧 run_id 不再让侧栏永久转圈。
+                if _chat_v2_run_is_live(conv_data.get("active_chat_v2_run_id")):
                     run_out[conv_id] = True
                 if conv_data.get("chat_v2_unread"):
                     unread_out[conv_id] = True
