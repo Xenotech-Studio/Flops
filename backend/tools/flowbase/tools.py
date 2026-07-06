@@ -65,6 +65,15 @@ def _require_dashboard(base_id: str, dashboard_id: str) -> dict:
     return dash
 
 
+def _require_app(base_id: str, app_id: str) -> dict:
+    if not app_id:
+        raise ValueError("app_id is required")
+    app = store.get_app(base_id, app_id)
+    if not app:
+        raise ValueError(f"app not found: {app_id!r}")
+    return app
+
+
 async def _create_flowdoc_pointer_node(
     owner_user_id: str, base_id: str, name: str, parent_id: Optional[str],
     base_url: Optional[str], auth_header: Optional[str],
@@ -226,7 +235,9 @@ async def flowbase_content_list_handler(
     action: ``table`` → ``flowbase_table_*`` / ``flowbase_table_rows_*`` (entry
     ships the field schema so rows can be built immediately); ``dashboard`` →
     ``flowbase_dashboard_*`` (slim overview; deep config via
-    ``flowbase_dashboard_read``); ``subdoc`` → FlowDoc tools (not flowbase)."""
+    ``flowbase_dashboard_read``); ``app`` → ``flowbase_app_*`` (custom HTML/JS
+    mini-app; ``source_preview`` is a truncated peek, full via ``flowbase_app_read``);
+    ``subdoc`` → FlowDoc tools (not flowbase)."""
     base = _require_owned_base(str(args.get("base_id") or ""), owner_user_id)
     base_id = base["id"]
 
@@ -248,6 +259,15 @@ async def flowbase_content_list_handler(
             "component_count": len((d.get("config") or {}).get("components") or []),
         }
         for d in store.list_dashboards(base_id)
+    ]
+    app_entries = [
+        {
+            "kind": "app",
+            "id": a["id"],
+            "name": a["name"],
+            "source_preview": ((a.get("config") or {}).get("source") or "")[:200],
+        }
+        for a in store.list_apps(base_id)
     ]
 
     entry_order = (base.get("config") or {}).get("entry_order") or []
@@ -285,7 +305,7 @@ async def flowbase_content_list_handler(
         for i, e in enumerate(entry_order)
         if isinstance(e, dict) and e.get("kind") and e.get("id")
     }
-    all_entries = table_entries + dashboard_entries + subdoc_entries
+    all_entries = table_entries + dashboard_entries + app_entries + subdoc_entries
     ordered = [
         e for _, e in sorted(
             enumerate(all_entries),
@@ -458,6 +478,98 @@ async def flowbase_dashboard_delete_handler(*, args: dict, owner_user_id: str, *
     return {"success": True, "dashboard_id": dash_id}
 
 
+# ── app handlers ──────────────────────────────────────────────────────────────
+# An app = a self-contained HTML+CSS+JS blob the Agent authors; the frontend runs
+# it in a locked-down sandbox iframe and proxies data reads through a postMessage
+# bridge (base-scoped, read-only by default). We store the source + a small policy
+# blob in ``config``; ``_normalize_app`` sanitizes the Agent-supplied pieces.
+_APP_SOURCE_MAX = 200_000  # refuse pathological blobs (~200KB of HTML/JS)
+
+
+def _normalize_app_config(
+    *, source: Any, runtime: Any = None, permissions: Any = None,
+    tables_declared: Any = None, base: Optional[dict] = None,
+) -> dict:
+    """Coerce Agent-supplied app fields into the stored ``config`` shape.
+    ``source`` is the raw HTML document string; ``permissions`` is a small policy
+    blob (MVP: only ``write`` is honored, and the frontend bridge enforces it)."""
+    src = source if isinstance(source, str) else ""
+    if len(src) > _APP_SOURCE_MAX:
+        raise ValueError(f"app source too large (>{_APP_SOURCE_MAX} chars)")
+    cfg: dict = {"source": src, "sdk_version": 1}
+    rt = str(runtime or "html").strip().lower()
+    cfg["runtime"] = rt if rt in ("html",) else "html"
+    perms = permissions if isinstance(permissions, dict) else {}
+    # MVP: writes are never exposed to the SDK. Persist the flag verbatim for
+    # forward-compat, but the frontend bridge hard-denies writes regardless.
+    cfg["permissions"] = {"write": bool(perms.get("write", False))}
+    if isinstance(tables_declared, list):
+        cfg["tables_declared"] = [str(t) for t in tables_declared if t]
+    return cfg
+
+
+async def flowbase_app_create_handler(*, args: dict, owner_user_id: str, **_ignored) -> dict:
+    """Create an app from an HTML+CSS+JS source blob. The source runs in a sandboxed
+    iframe and talks to the data layer only through the read-only FlowBaseSDK bridge."""
+    base = _require_owned_base(str(args.get("base_id") or ""), owner_user_id)
+    name = str(args.get("name") or args.get("title") or "").strip()
+    cfg = _normalize_app_config(
+        source=args.get("source"),
+        runtime=args.get("runtime"),
+        permissions=args.get("permissions"),
+        tables_declared=args.get("tables_declared"),
+        base=base,
+    )
+    app = store.create_app(base["id"], name, cfg)
+    return {"success": True, "app_id": app["id"], "app": app}
+
+
+async def flowbase_app_read_handler(*, args: dict, owner_user_id: str, **_ignored) -> dict:
+    """Read an app's config (source + permissions) plus the schema of every live
+    Table in the Base, so the Agent has the field ids its source code will query."""
+    base = _require_owned_base(str(args.get("base_id") or ""), owner_user_id)
+    app = _require_app(base["id"], str(args.get("app_id") or ""))
+    tables = [
+        {"id": t["id"], "name": t["name"], "schema": t["schema"], "row_count": t["row_count"]}
+        for t in store.list_tables(base["id"])
+    ]
+    return {"success": True, "app": app, "tables": tables}
+
+
+async def flowbase_app_edit_handler(*, args: dict, owner_user_id: str, **_ignored) -> dict:
+    """Rename and/or replace an app's source / permissions. ``source`` fully replaces
+    the stored blob (an app's source is self-contained state)."""
+    base = _require_owned_base(str(args.get("base_id") or ""), owner_user_id)
+    app = _require_app(base["id"], str(args.get("app_id") or ""))
+    name = args.get("name")
+    kwargs: dict = {}
+    if name is not None and str(name).strip():
+        kwargs["name"] = str(name)
+    if args.get("source") is not None or args.get("permissions") is not None:
+        cur = dict(app.get("config") or {})
+        cfg = _normalize_app_config(
+            source=args["source"] if args.get("source") is not None else cur.get("source"),
+            runtime=args.get("runtime") or cur.get("runtime"),
+            permissions=args["permissions"] if args.get("permissions") is not None else cur.get("permissions"),
+            tables_declared=args.get("tables_declared") if args.get("tables_declared") is not None else cur.get("tables_declared"),
+            base=base,
+        )
+        kwargs["config"] = cfg
+    if not kwargs:
+        raise ValueError("provide name and/or source/permissions")
+    updated = store.update_app(base["id"], app["id"], **kwargs)
+    return {"success": True, "app": updated}
+
+
+async def flowbase_app_delete_handler(*, args: dict, owner_user_id: str, **_ignored) -> dict:
+    base = _require_owned_base(str(args.get("base_id") or ""), owner_user_id)
+    app_id = str(args.get("app_id") or "")
+    ok = store.delete_app(base["id"], app_id)
+    if not ok:
+        raise ValueError(f"app not found: {app_id!r}")
+    return {"success": True, "app_id": app_id}
+
+
 # ── dispatch ────────────────────────────────────────────────────────────────
 
 _HANDLERS = {
@@ -475,6 +587,10 @@ _HANDLERS = {
     "flowbase_dashboard_read": flowbase_dashboard_read_handler,
     "flowbase_dashboard_edit": flowbase_dashboard_edit_handler,
     "flowbase_dashboard_delete": flowbase_dashboard_delete_handler,
+    "flowbase_app_create": flowbase_app_create_handler,
+    "flowbase_app_read": flowbase_app_read_handler,
+    "flowbase_app_edit": flowbase_app_edit_handler,
+    "flowbase_app_delete": flowbase_app_delete_handler,
 }
 
 
@@ -858,6 +974,114 @@ TOOL_FB_DASH_DELETE = {
                 "dashboard_id": {"type": "string", "description": "仪表盘 id。"},
             },
             "required": ["base_id", "dashboard_id"],
+        },
+    },
+}
+
+# app -------------------------------------------------------------------------
+_APP_SOURCE_DESC = (
+    "app 的完整源码：一段**自包含的 HTML 文档**（含 <style>/<script>，不引外链、不发网络请求）。"
+    "它运行在一个**opaque-origin 沙箱 iframe**里（sandbox=allow-scripts，无 same-origin，CSP 封死网络），"
+    "**不能自己访问后端**——所有数据读取必须通过父页注入的只读桥 `window.FlowBaseSDK`（版本 1）。\n"
+    "SDK 契约（全部返回 Promise；名字 name 用**表名/仪表盘名**，父页锁定在本 Base 内解析，找不到即报错）：\n"
+    "  FlowBaseSDK.baseId → 本 app 所属 base_id（只读字符串）\n"
+    "  FlowBaseSDK.table(name).list() → {schema, row_count}（拿字段 id）\n"
+    "  FlowBaseSDK.table(name).query({filter, order_by, limit, offset, fields, group_by, aggregate, having}) "
+    "→ {rows,total,...} 或（给了 group_by/aggregate 时）{groups:[{group, aggregates}],...}（同 flowbase_table_rows_query 的语义；"
+    "聚合值在 groups[i].aggregates[alias]；filter 项 {field,op,value}）\n"
+    "  FlowBaseSDK.table(name).getRow(rowId) → 单行 {row_id, ...data}\n"
+    "  FlowBaseSDK.dashboard(name).list() → 本 Base 全部仪表盘概览\n"
+    "  FlowBaseSDK.dashboard(name).results() → 该仪表盘 {config, results}（各组件算好的聚合）\n"
+    "**写操作（insert/update/delete）不暴露**——SDK 只读。查询字段用 field id（先 list() 拿）。"
+    "iframe 高度自动测量，无需手动设。用 SDK.baseId 而非硬编码 id。示例骨架：\n"
+    "  <!doctype html><meta charset=utf-8><body><div id=out>加载中…</div>"
+    "<script>FlowBaseSDK.table('健身记录').query({aggregate:[{function:'sum',field:'field_步数',alias:'s'}]})"
+    ".then(r=>{out.textContent='总步数 '+(r.groups?.[0]?.aggregates?.s ?? r.rows?.[0]?.field_步数)}).catch(e=>out.textContent='err '+e.message)</script>"
+)
+
+TOOL_FB_APP_CREATE = {
+    "type": "function",
+    "function": {
+        "name": "flowbase_app_create",
+        "description": (
+            "在某 Base 下创建一个自定义**应用页面**（app）：你写一段自包含 HTML+CSS+JS，"
+            "前端把它放进一个锁死的沙箱 iframe 渲染，数据经只读桥 FlowBaseSDK 代理读取（不能写、不能联网、只限本 Base）。"
+            "适合仪表盘做不出的定制交互界面。建前先 flowbase_content_list / flowbase_table_rows_query 拿字段 id。返回 app_id。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "base_id": {"type": "string", "description": "Base id。"},
+                "name": {"type": "string", "description": "应用名称。"},
+                "source": {"type": "string", "description": _APP_SOURCE_DESC},
+                "runtime": {"type": "string", "description": "可选，默认 'html'（当前仅支持 html）。"},
+                "permissions": {
+                    "type": "object",
+                    "description": "可选权限位。MVP 阶段写操作一律不暴露，此项保留但 write 恒被前端拒绝。",
+                },
+                "tables_declared": {
+                    "type": "array", "items": {"type": "string"},
+                    "description": "可选，声明该 app 会用到的表名/表 id，便于审计。",
+                },
+            },
+            "required": ["base_id", "name", "source"],
+        },
+    },
+}
+
+TOOL_FB_APP_READ = {
+    "type": "function",
+    "function": {
+        "name": "flowbase_app_read",
+        "description": (
+            "读取一个 app：返回其配置（含 source 源码、permissions）以及本 Base 全部表的 schema"
+            "（tables，含 field id）——方便你据字段 id 修改 app 源码里的查询。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "base_id": {"type": "string", "description": "Base id。"},
+                "app_id": {"type": "string", "description": "app id。"},
+            },
+            "required": ["base_id", "app_id"],
+        },
+    },
+}
+
+TOOL_FB_APP_EDIT = {
+    "type": "function",
+    "function": {
+        "name": "flowbase_app_edit",
+        "description": (
+            "编辑一个 app：改名（name）和/或整块替换源码（source，重发完整 HTML 文档）和/或权限（permissions）。"
+            "source 为完整替换。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "base_id": {"type": "string", "description": "Base id。"},
+                "app_id": {"type": "string", "description": "app id。"},
+                "name": {"type": "string", "description": "可选。新名称。"},
+                "source": {"type": "string", "description": "可选。新的完整 HTML 源码。" + _APP_SOURCE_DESC},
+                "permissions": {"type": "object", "description": "可选权限位（MVP 写恒拒）。"},
+            },
+            "required": ["base_id", "app_id"],
+        },
+    },
+}
+
+TOOL_FB_APP_DELETE = {
+    "type": "function",
+    "function": {
+        "name": "flowbase_app_delete",
+        "description": "软删一个 app。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "base_id": {"type": "string", "description": "Base id。"},
+                "app_id": {"type": "string", "description": "app id。"},
+            },
+            "required": ["base_id", "app_id"],
         },
     },
 }

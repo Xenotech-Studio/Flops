@@ -32,6 +32,11 @@ Endpoints (all under /api/flowbase):
   PATCH  /bases/{base_id}/dashboards/{dash_id}     update dashboard (name/config/order)
   DELETE /bases/{base_id}/dashboards/{dash_id}     soft-delete dashboard
   POST   /bases/{base_id}/dashboards/{dash_id}/query  resolve components (Phase 1)
+  GET    /bases/{base_id}/apps                     list apps
+  POST   /bases/{base_id}/apps                     create app
+  GET    /bases/{base_id}/apps/{app_id}            app detail (+config.source)
+  PUT    /bases/{base_id}/apps/{app_id}            update app (name/config/order)
+  DELETE /bases/{base_id}/apps/{app_id}            soft-delete app
   GET    /catalog                                  catalog lookup
   POST   /hooks/flowdoc-deleted                    cascade from FlowDoc node delete
 """
@@ -599,6 +604,77 @@ async def query_dashboard(base_id: str, dash_id: str, request: Request, user_id:
     )
     results = {r["id"]: r for r in resolved if r.get("id") is not None}
     return {"success": True, "results": results}
+
+
+# ── apps ──────────────────────────────────────────────────────────────────────
+# An app = per-Base custom mini-application. The Agent authors a self-contained
+# HTML+CSS+JS blob (stored in ``config.source``); the frontend renders it inside a
+# locked-down opaque-origin sandbox iframe and proxies all data access through a
+# parent-page postMessage RPC bridge. This router only stores/serves the blob —
+# the runtime policy (read-only, base-scoped) lives in the frontend bridge, which
+# calls the existing row/dashboard endpoints on the iframe's behalf.
+
+def _require_app(base_id: str, app_id: str) -> dict:
+    app = store.get_app(base_id, app_id)
+    if not app:
+        raise HTTPException(status_code=404, detail="app not found")
+    return app
+
+
+@router.get("/bases/{base_id}/apps")
+async def list_apps(base_id: str, user_id: str = Depends(get_current_user_id)):
+    """列出 Base 下所有 app（按 sort_order 排序，不含软删）。"""
+    _require_base(base_id, user_id)
+    return {"success": True, "apps": store.list_apps(base_id)}
+
+
+@router.post("/bases/{base_id}/apps")
+async def create_app(base_id: str, request: Request, user_id: str = Depends(get_current_user_id)):
+    """新建 app。Body: {name?, config?: {source, runtime?, permissions?, tables_declared?}}。"""
+    _require_base(base_id, user_id)
+    body = await _read_json(request)
+    try:
+        app = store.create_app(base_id, str(body.get("name") or ""), body.get("config"))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"success": True, "app": app}
+
+
+@router.get("/bases/{base_id}/apps/{app_id}")
+async def get_app(base_id: str, app_id: str, user_id: str = Depends(get_current_user_id)):
+    """获取 app 详情（含 config：source + permissions 等）。"""
+    _require_base(base_id, user_id)
+    app = _require_app(base_id, app_id)
+    return {"success": True, "app": app}
+
+
+@router.put("/bases/{base_id}/apps/{app_id}")
+async def update_app(base_id: str, app_id: str, request: Request, user_id: str = Depends(get_current_user_id)):
+    """更新 app。Body: {name?, config?: {...}, sort_order?}。config 为完整替换。"""
+    _require_base(base_id, user_id)
+    body = await _read_json(request)
+    try:
+        app = store.update_app(
+            base_id, app_id,
+            name=body.get("name"),
+            config=body.get("config"),
+            sort_order=body.get("sort_order"),
+        )
+    except LookupError:
+        raise HTTPException(status_code=404, detail="app not found")
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"success": True, "app": app}
+
+
+@router.delete("/bases/{base_id}/apps/{app_id}")
+async def delete_app(base_id: str, app_id: str, user_id: str = Depends(get_current_user_id)):
+    """软删 app（标记 deleted_at）。"""
+    _require_base(base_id, user_id)
+    ok = store.delete_app(base_id, app_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="app not found")
+    return {"success": True}
 
 
 # ── catalog ─────────────────────────────────────────────────────────────────

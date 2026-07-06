@@ -191,7 +191,7 @@ PACKAGE_SYSTEM_PROMPTS = {
 - **link**：`options.table_id` 指向**同一 Base 内另一张表**，值存被引用行的 `row_id`。被引用行删除时，引用它的 link 格会**自动清空**（级联置空）。
 - **formula**：`options.formula_expression` 以 `{字段名}` 引用其它字段，支持 + - * / 括号与 SUM/AVG/COUNT/MIN/MAX；值由系统物化、只读。
 
-**工具（14 个，命名即层级 `flowbase_<实体>_<动作>`）**：
+**工具（18 个，命名即层级 `flowbase_<实体>_<动作>`）**：
 - **Base**：`flowbase_base_create`（建 Base，返回 base_id + 挂 FlowDoc 指针节点）
 - **发现（两个动词刻意不同，别混）**：
   - `flowbase_search`：**跨 Base**、你**不知道在哪个 Base** 时，按 owner_agent/purpose/source_task_id 找表
@@ -199,10 +199,19 @@ PACKAGE_SYSTEM_PROMPTS = {
 - **Table**：`flowbase_table_create`（建表含初始 schema）/ `flowbase_table_delete` / `flowbase_table_alter_schema`（add/rename/update/delete/reorder 字段；op 粒度，rename 保数据+改公式、delete 拦截被依赖字段）
 - **行数据**：`flowbase_table_rows_insert`（批量，每行 {field_id: value}）/ `flowbase_table_rows_query`（filters + order_by + 分页 + fields 投影；**给 group_by/aggregate 转聚合**返回 groups）/ `flowbase_table_rows_update`（{field_id: value}，null 清空）/ `flowbase_table_rows_delete`（row_ids 或 filters，空 filters 拒绝防误删）
 - **Dashboard**：`flowbase_dashboard_create`（给 components 即可，后端自动排版网格）/ `flowbase_dashboard_read`（一次返回配置 + 各组件算好的聚合数据）/ `flowbase_dashboard_edit`（改名 / 整块替换 components）/ `flowbase_dashboard_delete`
+- **App（自定义应用页面）**：`flowbase_app_create`（写一段自包含 HTML+CSS+JS，前端放进锁死沙箱 iframe 渲染）/ `flowbase_app_read`（读源码 + 本 Base 全部表 schema）/ `flowbase_app_edit`（改名 / 整块替换 source）/ `flowbase_app_delete`
 
-**典型闭环**：`base_create` → `table_create` → `table_rows_insert` → `table_rows_query`（查/聚合）→ `dashboard_create`（把聚合做成看板）。要知道某 Base 里有什么就 `content_list`；忘了表在哪个 Base 就 `search`。
+**App 是什么、什么时候用**：仪表盘（图表/指标卡）满足不了的**定制交互界面**——自定义布局、表单式浏览、多表拼装的小工具等。你写的是一段普通网页源码；它跑在 **opaque-origin 沙箱 iframe**（`sandbox=allow-scripts`、无 same-origin、CSP 封网），**不能自己碰后端、不能联网**。所有数据读取只能走父页注入的**只读**桥 `window.FlowBaseSDK`（v1）：
+- `FlowBaseSDK.baseId`（本 Base id，别硬编码）
+- `FlowBaseSDK.table(名).list()` → {schema,row_count}（拿 field id）
+- `FlowBaseSDK.table(名).query({filter,order_by,limit,offset,fields,group_by,aggregate,having})` → {rows,...} 或 {groups,...}（语义同 `flowbase_table_rows_query`）
+- `FlowBaseSDK.table(名).getRow(rowId)`
+- `FlowBaseSDK.dashboard(名).list()` / `.results()`（读仪表盘配置 + 算好的聚合）
+表名/仪表盘名由父页锁定在本 Base 内解析，跨 Base 无法访问。**写操作（insert/update/delete）一律不暴露，SDK 只读**。查询用 field id（先 `list()` 或 `flowbase_app_read` 拿）。iframe 高度自动测量。
 
-**配额**：单 Base 最多 50 张表、单表最多 10 万行、单 Base 最多 50 个仪表盘，超出会明确报错。建表时可带 `owner_agent` / `purpose` / `source_task_id` 写入目录，方便日后用 `flowbase_search` 检索。""",
+**典型闭环**：`base_create` → `table_create` → `table_rows_insert` → `table_rows_query`（查/聚合）→ `dashboard_create`（把聚合做成看板）或 `app_create`（做定制界面）。要知道某 Base 里有什么就 `content_list`；忘了表在哪个 Base 就 `search`。
+
+**配额**：单 Base 最多 50 张表、单表最多 10 万行、单 Base 最多 50 个仪表盘、50 个 app，超出会明确报错。建表时可带 `owner_agent` / `purpose` / `source_task_id` 写入目录，方便日后用 `flowbase_search` 检索。""",
     "/tools/skills": """
 ## Skills 工具包（已打开）
 
