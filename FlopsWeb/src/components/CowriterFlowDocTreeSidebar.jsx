@@ -111,7 +111,8 @@ function isOpenableDocType(type) {
     type === "document" ||
     type === "paper" ||
     type === "transcription" ||
-    type === "webpage"
+    type === "webpage" ||
+    type === "flowbase"
   );
 }
 
