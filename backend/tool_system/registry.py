@@ -186,13 +186,23 @@ PACKAGE_SYSTEM_PROMPTS = {
 
 **何时用**：需要把数据**按字段与行**组织、可增量插入、可筛选/排序/分页、可**分组聚合统计**（sum/avg/count/min/max）时。典型：实验记录与对照（按日期分组统计 PSNR 均值）、结构化清单、多次运行结果的累积表。**别**拿它当自由文本笔记（那用 FlowDoc）。
 
-**字段类型**：text / long_text / number / checkbox / select / multi_select / date / datetime / url / email / **link**。
+**字段类型**：text / long_text / number / checkbox / select / multi_select / date / datetime / url / email / **link** / **formula**。
 - 字段 id 由系统分配（`field_NNN`），**行数据以 field id 为键**，不是显示名——插入/查询/更新都用 field id。建表后先看返回的 schema 拿 field id。
 - **link**：`options.table_id` 指向**同一 Base 内另一张表**，值存被引用行的 `row_id`。被引用行删除时，引用它的 link 格会**自动清空**（级联置空）。
+- **formula**：`options.formula_expression` 以 `{字段名}` 引用其它字段，支持 + - * / 括号与 SUM/AVG/COUNT/MIN/MAX；值由系统物化、只读。
 
-**工具**：`flowbase_create`（建 Base，可带初始表 schema）/ `flowbase_add_table` / `flowbase_list_tables` / `flowbase_insert_rows`（批量，每行 {field_id: value}）/ `flowbase_query`（筛选 filters + 排序 order_by + 分页 + 字段投影 fields；**给 group_by/aggregate 转聚合模式**返回 groups）/ `flowbase_update_row`（{field_id: value}，null 清空该格）/ `flowbase_delete_rows`（row_ids 或 filters，空 filters 拒绝防误删）/ `flowbase_alter_schema`（add/rename/update/delete 字段）/ `flowbase_catalog`（按 owner_agent / purpose / source_task_id 查已建的表，便于发现之前建过什么）。
+**工具（14 个，命名即层级 `flowbase_<实体>_<动作>`）**：
+- **Base**：`flowbase_base_create`（建 Base，返回 base_id + 挂 FlowDoc 指针节点）
+- **发现（两个动词刻意不同，别混）**：
+  - `flowbase_search`：**跨 Base**、你**不知道在哪个 Base** 时，按 owner_agent/purpose/source_task_id 找表
+  - `flowbase_content_list(base_id)`：**单个已知 Base** 内列出全部条目（表/仪表盘/内嵌文档混排）。每条带 `kind`，其值即下一步工具前缀：`table`→`flowbase_table_*`（条目直接带回该表 schema）、`dashboard`→`flowbase_dashboard_*`、`subdoc`→FlowDoc 工具
+- **Table**：`flowbase_table_create`（建表含初始 schema）/ `flowbase_table_delete` / `flowbase_table_alter_schema`（add/rename/update/delete/reorder 字段；op 粒度，rename 保数据+改公式、delete 拦截被依赖字段）
+- **行数据**：`flowbase_table_rows_insert`（批量，每行 {field_id: value}）/ `flowbase_table_rows_query`（filters + order_by + 分页 + fields 投影；**给 group_by/aggregate 转聚合**返回 groups）/ `flowbase_table_rows_update`（{field_id: value}，null 清空）/ `flowbase_table_rows_delete`（row_ids 或 filters，空 filters 拒绝防误删）
+- **Dashboard**：`flowbase_dashboard_create`（给 components 即可，后端自动排版网格）/ `flowbase_dashboard_read`（一次返回配置 + 各组件算好的聚合数据）/ `flowbase_dashboard_edit`（改名 / 整块替换 components）/ `flowbase_dashboard_delete`
 
-**配额**：单 Base 最多 50 张表、单表最多 10 万行，超出会明确报错。建表时可带 `owner_agent` / `purpose` / `source_task_id` 写入目录，方便日后用 `flowbase_catalog` 检索。""",
+**典型闭环**：`base_create` → `table_create` → `table_rows_insert` → `table_rows_query`（查/聚合）→ `dashboard_create`（把聚合做成看板）。要知道某 Base 里有什么就 `content_list`；忘了表在哪个 Base 就 `search`。
+
+**配额**：单 Base 最多 50 张表、单表最多 10 万行、单 Base 最多 50 个仪表盘，超出会明确报错。建表时可带 `owner_agent` / `purpose` / `source_task_id` 写入目录，方便日后用 `flowbase_search` 检索。""",
     "/tools/skills": """
 ## Skills 工具包（已打开）
 
