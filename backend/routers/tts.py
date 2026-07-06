@@ -187,6 +187,10 @@ async def _send_audio_frame(websocket: WebSocket, conversation_id: str, frame) -
             {"type": "audio_saved", "conversation_id": conversation_id,
              "run_id": frame.run_id, "audio": frame.meta or {}}
         )
+    elif frame.kind == "channel_status":
+        # 本渠道是否为获胜渠道类型（非 PCM、无 conversation 归属）。被压制时携带 suppressed_by。
+        # 前端据此把语音开关按钮标成"被手机压制"（开着但暂不出声）。
+        await websocket.send_json({"type": "channel_status", **(frame.meta or {})})
 
 
 @router.websocket("/api/ws/audio")

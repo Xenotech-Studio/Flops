@@ -49,10 +49,14 @@ ConvKey = Tuple[str, str]  # (user_id, conversation_id)
 
 @dataclass
 class AudioFrame:
-    """扇给订阅者的一帧。kind: "speak_start" | "audio" | "speak_end" | "audio_saved"。
+    """扇给订阅者的一帧。kind: "speak_start" | "audio" | "speak_end" | "audio_saved" | "channel_status"。
 
     "audio_saved" 是控制帧（非 PCM）：本 run 某段音频已 mp3+落库，meta 携带 audio 元数据
-    （segments/format/sample_rate/encrypted），供前端即时给对应消息注入播放按钮，无需刷新。"""
+    （segments/format/sample_rate/encrypted），供前端即时给对应消息注入播放按钮，无需刷新。
+
+    "channel_status" 是控制帧（非 PCM、无 conversation 归属）：告诉本渠道它此刻是否为获胜渠道类型。
+    meta = {"active": bool, "suppressed_by": <label>?}——被压制时携带压制方的渠道标签（如
+    "mobile_broadcast" / "mobile_single"），前端据此把开关按钮标成"被手机压制"。"""
 
     kind: str
     run_id: str = ""
@@ -70,6 +74,14 @@ class ChannelType(enum.IntEnum):
     WEB = 4                # /api/ws/audio?conversation_id=X（无 client 或 client=web）
 
 
+# 渠道类型 → 前端可读标签（channel_status.suppressed_by 用）。
+_CTYPE_LABEL: Dict[ChannelType, str] = {
+    ChannelType.MOBILE_BROADCAST: "mobile_broadcast",
+    ChannelType.MOBILE_SINGLE: "mobile_single",
+    ChannelType.DESKTOP: "desktop",
+    ChannelType.WEB: "web",
+}
+
 # interest 取 _ALL（该 user 全部对话）或一个 conversation_id 集合。
 _ALL = object()
 Interest = Union[object, FrozenSet[str], Set[str]]
@@ -81,6 +93,7 @@ class Channel:
     queue: "asyncio.Queue"
     ctype: ChannelType
     interest: Interest  # _ALL 或 set/frozenset[conversation_id]
+    active: Optional[bool] = None  # 最近一次已通知本渠道的"是否获胜"状态（None=尚未通知）
 
     def wants(self, conversation_id: str) -> bool:
         return self.interest is _ALL or conversation_id in self.interest  # type: ignore[operator]
@@ -103,6 +116,9 @@ class AudioHub:
         q: asyncio.Queue = asyncio.Queue(maxsize=_QUEUE_MAXSIZE)
         ch = Channel(queue=q, ctype=ctype, interest=interest)
         self._channels.setdefault(user_id, set()).add(ch)
+        # 新渠道加入可能改变本 user 的获胜渠道类型；同步各渠道的 channel_status。新渠道 active=None，
+        # 必得一帧初始状态（即便获胜方未变——如 Mobile 在场时新连的 Desktop 立刻收到 suppressed）。
+        self._sync_status(user_id)
         return ch
 
     def unregister(self, user_id: str, ch: Channel) -> None:
@@ -111,9 +127,44 @@ class AudioHub:
             s.discard(ch)
             if not s:
                 self._channels.pop(user_id, None)
+            else:
+                # 有渠道退出可能让获胜方回落（如 Mobile 断开 → Desktop 变 winner）；通知留存渠道。
+                self._sync_status(user_id)
 
     def update_interest(self, ch: Channel, interest: Interest) -> None:
+        # interest 只影响"投递哪些对话"，不影响获胜渠道类型 → 不触发 channel_status。
         ch.interest = interest
+
+    def _sync_status(self, user_id: str) -> None:
+        """重算本 user 获胜渠道类型（on_winning_change），把状态变化推给受影响的渠道。
+
+        每渠道的 active = 它是否属于获胜渠道类型。仅在与上次已通知值不同时才入队一帧 channel_status，
+        避免重复。被压制时 suppressed_by 携带获胜方标签，供前端区分是被播报还是被单对话手机压制。"""
+        win = self._winning_ctype(user_id)
+        if win is None:
+            return
+        suppressor = _CTYPE_LABEL.get(win)
+        for ch in self._channels.get(user_id, ()):  # type: ignore[union-attr]
+            active = ch.ctype == win
+            if ch.active is active:
+                continue
+            ch.active = active
+            meta: dict = {"active": active}
+            if not active:
+                meta["suppressed_by"] = suppressor
+            self._enqueue(ch, ("", AudioFrame(kind="channel_status", meta=meta)))
+
+    @staticmethod
+    def _enqueue(ch: Channel, item: tuple) -> None:
+        """入队一项到某渠道；满则丢最旧一项再塞（与 publish 的背压策略一致）。"""
+        try:
+            ch.queue.put_nowait(item)
+        except asyncio.QueueFull:
+            try:
+                ch.queue.get_nowait()
+                ch.queue.put_nowait(item)
+            except Exception:
+                pass
 
     def _winning_ctype(self, user_id: str) -> Optional[ChannelType]:
         chans = self._channels.get(user_id)
@@ -140,15 +191,8 @@ class AudioHub:
         for ch in list(chans):
             if ch.ctype != win or not ch.wants(conversation_id):
                 continue
-            try:
-                ch.queue.put_nowait(item)
-            except asyncio.QueueFull:
-                # 慢客户端：丢最旧一帧腾位再塞（丢音频而非丢连接/堆内存）
-                try:
-                    ch.queue.get_nowait()
-                    ch.queue.put_nowait(item)
-                except Exception:
-                    pass
+            # 慢客户端：_enqueue 丢最旧一帧腾位再塞（丢音频而非丢连接/堆内存）
+            self._enqueue(ch, item)
 
 
 # ─────────────────────────── UserSpeechScheduler ───────────────────────────
