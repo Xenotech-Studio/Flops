@@ -377,6 +377,12 @@ async def ws_audio_global(websocket: WebSocket):
                 cids = data.get("conversation_ids")
                 if isinstance(cids, list):
                     audio_hub.update_interest(ch, set(str(c) for c in cids))
+            elif mtype == "stop_playback":
+                # 用户点「停止朗读」：abort 该对话当前合成器 → 立即释放说话档，排队的下一个对话开说。
+                # 不带 conversation_id 则 abort 该用户全部（兜底）。abort 会触发 speak_end 回落前端态。
+                from tts_system.audio_broker import abort_playback
+                cid = data.get("conversation_id")
+                abort_playback(user_id, str(cid) if cid else None)
 
     reader_task = asyncio.create_task(reader())
     try:
