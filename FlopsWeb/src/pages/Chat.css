@@ -429,6 +429,11 @@
   max-width: min(70vw, 820px);
 }
 
+/* 宽版面类型（flowbase 多维表格等）不受文字排版宽上限限制，由 JS 侧 1400px cap 兜底 */
+.chat-body--cowriter .cowriter-doc-pane-shell[data-cowriter-doc-kind='flowbase'] {
+  max-width: min(92vw, 1400px);
+}
+
 .chat-body--cowriter .cowriter-doc-pane-shell > .cowriter-doc-pane {
   flex: 1;
   min-width: 0;
@@ -1770,6 +1775,18 @@ html[data-theme="dark"] .cowriter-doc-pane-close:hover {
   flex: 1;
   min-height: 0;
   overflow: hidden;
+}
+
+/* FlowBase（多维表格）：原生渲染，顶缘让开悬浮顶栏（圆角卡片 + 文档 tab），
+   顶留白与富文本/Paper 用同一变量（单文档 64px；有 tab 92px），子 .flowbase-view 填满其余高度 */
+.cowriter-doc-pane-body--flowbase {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  padding-top: var(--cowriter-rich-editor-content-inset-top, 64px);
 }
 
 .cowriter-doc-pane-body--paper .paper-editor-wrapper {
