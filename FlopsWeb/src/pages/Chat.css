@@ -429,9 +429,9 @@
   max-width: min(70vw, 820px);
 }
 
-/* 宽版面类型（flowbase 多维表格等）不受文字排版宽上限限制，由 JS 侧 1400px cap 兜底 */
+/* 宽版面类型（flowbase 多维表格等）不受文字排版宽上限限制，不限宽 */
 .chat-body--cowriter .cowriter-doc-pane-shell[data-cowriter-doc-kind='flowbase'] {
-  max-width: min(92vw, 1400px);
+  max-width: none;
 }
 
 .chat-body--cowriter .cowriter-doc-pane-shell > .cowriter-doc-pane {
