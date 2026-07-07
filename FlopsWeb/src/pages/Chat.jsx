@@ -1021,6 +1021,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   const [chatLayoutMode, setChatLayoutMode] = useState('default');
   const [cowriterOpenDocIds, setCowriterOpenDocIds] = useState([]);
   const [cowriterActiveDocId, setCowriterActiveDocId] = useState(null);
+  const [cowriterDocKind, setCowriterDocKind] = useState('');
   const [cowriterDraftMarkdownByDocId, setCowriterDraftMarkdownByDocId] = useState({});
   const [cowriterDraftTabTitleByDocId, setCowriterDraftTabTitleByDocId] = useState({});
   const createDocFromMdSettledRef = useRef(new Set());
@@ -1817,8 +1818,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   const cowriterPaneEffectiveWidthPx = useMemo(() => {
     if (!cowriterVisible) return cowriterPaneWidth;
     const row = chatBodyRowWidthPx;
-    return effectiveCowriterPaneWidthPx(cowriterPaneWidth, row, cowriterChromeTextPreset);
-  }, [cowriterVisible, cowriterPaneWidth, chatBodyRowWidthPx, cowriterChromeTextPreset]);
+    return effectiveCowriterPaneWidthPx(cowriterPaneWidth, row, cowriterChromeTextPreset, cowriterDocKind);
+  }, [cowriterVisible, cowriterPaneWidth, chatBodyRowWidthPx, cowriterChromeTextPreset, cowriterDocKind]);
 
   /** CoWriter 下对话「正文」max-width（px），随 `.chat-body-main` 宽度 clamp */
   const effectiveCowriterChatContentMaxPx = useMemo(() => {
@@ -1915,6 +1916,30 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       baseUrl: '/api/flowdoc/tx',
     });
   }, [cowriterVisible, getAuthHeaders, conversationId]);
+
+  /** 跟踪当前活跃 Cowriter 文档的类型（document/paper/flowbase），用于决定 pane 宽度方案 */
+  useEffect(() => {
+    if (!cowriterActiveDocId || !cowriterExternalTreeManager) {
+      setCowriterDocKind('');
+      return undefined;
+    }
+    let cancelled = false;
+    // getItem 是异步（回后端/缓存）；早前同步取 .type 恒为 undefined → docKind 恒 ''，
+    // flowbase 宽度方案永不生效。这里 await 后再落地。
+    (async () => {
+      try {
+        const item = await cowriterExternalTreeManager.getItem(cowriterActiveDocId);
+        if (cancelled) return;
+        const t = String(item?.type || '');
+        setCowriterDocKind((prev) => (prev === t ? prev : t));
+      } catch {
+        if (!cancelled) setCowriterDocKind('');
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [cowriterActiveDocId, cowriterExternalTreeManager]);
 
   /** 输入区「从 FlowDoc 选取」：不依赖 Cowriter 分栏是否打开 */
   const flowdocPickTreeManager = useMemo(
@@ -6354,6 +6379,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                   cowriterPaneResizing ? ' cowriter-doc-pane-shell--resizing' : ''
                 }`}
                 data-cowriter-chrome-text-preset={cowriterChromeTextPreset}
+                data-cowriter-doc-kind={cowriterDocKind}
                 style={{ width: `${cowriterPaneEffectiveWidthPx}px` }}
               >
                 <CowriterDocPane

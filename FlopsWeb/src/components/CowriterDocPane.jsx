@@ -8,7 +8,7 @@ import WebPageEditor from '../flowdoc-editor-core/WebPageEditor.jsx';
 import DocumentBlockEditor from '../flowdoc-editor-core/DocumentBlockEditor.jsx';
 import { FastapiWSProvider } from '../flowdoc-editor-core/SyncProvider.js';
 import { DocTreeManager } from '../tree/DocTreeManager.js';
-import { useFlowDocItemTitle } from '../flops-chat-ui';
+import { useFlowDocItemTitle, FlowBaseView, setFlowBaseAuthProvider } from '../flops-chat-ui';
 import CowriterFlowDocTreeSidebar from './CowriterFlowDocTreeSidebar.jsx';
 import FlowDocToast from './FlowDocToast.jsx';
 import { normalizeCowriterChromeTextPreset } from '../utils/cowriterEditorChromePreset.js';
@@ -222,6 +222,8 @@ function CowriterConnectedDocSession({
     return seedSnapshot.meta && typeof seedSnapshot.meta === 'object' ? { ...seedSnapshot.meta } : {};
   });
   const [docLoadError, setDocLoadError] = useState('');
+  /** flowbase 节点在树 meta 里指向的 base_id（原生渲染多维表格用） */
+  const [flowbaseBaseId, setFlowbaseBaseId] = useState('');
   /** 树 API 已解析的富文本书名，传入 RichEditor 避免与 getItem(id) 重复请求 */
   const [richDocTreeTitle, setRichDocTreeTitle] = useState(() => {
     if (seedSnapshot?.type !== 'document') return null;
@@ -307,6 +309,9 @@ function CowriterConnectedDocSession({
           setPaperPdfUrl('');
           setAnchorSubdocs([]);
           setPaperHostTitle(null);
+          const meta = item?.meta && typeof item.meta === 'object' ? item.meta : {};
+          const baseId = typeof meta.base_id === 'string' ? meta.base_id : '';
+          setFlowbaseBaseId((prev) => (prev === baseId ? prev : baseId));
           setDocKind((prev) => (prev === 'flowbase' ? prev : 'flowbase'));
         } else if (t === 'document') {
           const nm = item?.name;
@@ -993,19 +998,14 @@ function CowriterConnectedDocSession({
         </div>
       );
     } else if (docKind === 'flowbase') {
-      const fbUrl = FLOWDOC_ORIGIN && id ? `${FLOWDOC_ORIGIN}/${id}` : '';
+      // 注入宿主鉴权，供 submodule 内 FlowBaseView 的模块级 apiFetch 使用
+      setFlowBaseAuthProvider(getAuthHeaders);
       body = (
-        <div className="cowriter-doc-pane-body cowriter-doc-pane-body--rich cowriter-doc-session-body" style={{ display: 'flex', flexDirection: 'column' }}>
-          {fbUrl ? (
-            <iframe
-              src={fbUrl}
-              title="多维表格"
-              style={{ width: '100%', flex: 1, border: 'none' }}
-              sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
-            />
-          ) : (
-            <div className="cowriter-doc-pane-placeholder"><p>无法加载多维表格</p></div>
-          )}
+        <div className="cowriter-doc-pane-body cowriter-doc-pane-body--flowbase cowriter-doc-session-body">
+          <FlowBaseView
+            baseId={flowbaseBaseId}
+            docId={id}
+          />
         </div>
       );
     } else if (docKind === 'rich') {
