@@ -165,9 +165,8 @@ export function maxCowriterPaneWidthForRow(rowInnerWidthPx, chromeTextPreset = '
  */
 export function effectiveCowriterPaneWidthPx(userW, rowInnerWidthPx, chromeTextPreset = 'default', docKind = '') {
   const maxAllowed = maxCowriterPaneWidthForRow(rowInnerWidthPx, chromeTextPreset, docKind);
-  // 宽版面（flowbase 等）：不复用文档那份偏窄的拖拽宽度 userW，直接铺到本类型的宽 cap
-  // （仍受行宽兜底，保证右侧对话不被压过 min）。userW 保持不动 → 切回文档即恢复其宽度。
-  if (docKind === 'flowbase') return maxAllowed;
+  // flowbase 与普通文档一样复用拖拽宽度（flowbase 走独立的宽 cap），只受行宽钳制；
+  // 不再钉死为 maxAllowed，从而让分隔条对 flowbase 也可拖拽。
   const u = Math.round(Number(userW));
   if (!Number.isFinite(u)) return maxAllowed;
   return Math.min(u, maxAllowed);
