@@ -4262,6 +4262,33 @@ if DEEPSEEK_API_KEY:
 litellm.suppress_debug_info = True
 logging.getLogger("LiteLLM").setLevel(logging.WARNING)
 
+
+# 首字节前可安全重试的瞬时 LLM 错误判定。
+# 典型：DeepSeek "Server disconnected"（httpx RemoteProtocolError，供应商没发响应就断连，
+# 被 litellm 贴成 status_code=500 的 InternalServerError）、5xx、超时、429 限流。
+# 这些错误在拿到 stream / 发出首个 chunk *之前* 抛出时可幂等重试；流式途断不适用（见调用点注释）。
+_TRANSIENT_LLM_STATUS = frozenset({408, 425, 429, 500, 502, 503, 504})
+_TRANSIENT_LLM_EXC_NAMES = frozenset({
+    "InternalServerError", "ServiceUnavailableError", "APIConnectionError",
+    "APIConnectionError", "Timeout", "APITimeoutError", "RateLimitError",
+})
+_TRANSIENT_LLM_MSG_HINTS = (
+    "server disconnected", "connection error", "connection reset", "connection aborted",
+    "peer closed connection", "temporarily unavailable", "service unavailable",
+    "overloaded", "try again", "read timeout", "timed out",
+)
+
+
+def _is_transient_llm_error(e: BaseException) -> bool:
+    """该 LLM 异常是否属于首字节前可退避重试的瞬时故障。保守：拿不准判 False（立即上抛）。"""
+    status = getattr(e, "status_code", None)
+    if isinstance(status, int) and status in _TRANSIENT_LLM_STATUS:
+        return True
+    if type(e).__name__ in _TRANSIENT_LLM_EXC_NAMES:
+        return True
+    msg = str(e).lower()
+    return any(h in msg for h in _TRANSIENT_LLM_MSG_HINTS)
+
 # 连接到 Redis 数据库
 # redis_client (db=21): 存储云盘文件/文件夹等业务数据
 redis_client = Redis(
@@ -18951,17 +18978,40 @@ async def chat_stream(
                         if not _timing_await_marked:
                             _timing_await_marked = True
                             _mark_timing("llm_call_await_start")
-                        try:
-                            stream_response = await litellm.acompletion(**_completion_kw)
-                        except asyncio.CancelledError:
-                            if is_conversation_cancelled(user_id, conversation_id):
-                                logger.info(
-                                    f"[{request_id}] {get_time_offset(request_start_time)} "
-                                    "LLM acompletion 等待中被取消（chat_v2 worker cancel）"
-                                )
-                                _persist_llm_stream_cancelled_snapshot()
-                                yield f"data: {json.dumps({'type': 'cancelled', 'done': True})}\n\n"
-                            raise
+                        # 首字节前瞬时错误退避重试：DeepSeek "Server disconnected" 等一天几十次的
+                        # 瞬时断连，此处（拿到 stream 对象之前）尚未向客户端发出任何 chunk，重试幂等且安全。
+                        # 途断（下面 __anext__ 抛错）不在此列——那已发出部分内容，不能重放同一 step。
+                        _LLM_SETUP_MAX_ATTEMPTS = 3          # 初始 + 2 次重试
+                        _LLM_SETUP_BACKOFFS = (0.8, 2.0)     # 秒；attempt i 用 min(i-1, len-1)
+                        _llm_setup_attempt = 0
+                        while True:
+                            _llm_setup_attempt += 1
+                            try:
+                                stream_response = await litellm.acompletion(**_completion_kw)
+                                break
+                            except asyncio.CancelledError:
+                                if is_conversation_cancelled(user_id, conversation_id):
+                                    logger.info(
+                                        f"[{request_id}] {get_time_offset(request_start_time)} "
+                                        "LLM acompletion 等待中被取消（chat_v2 worker cancel）"
+                                    )
+                                    _persist_llm_stream_cancelled_snapshot()
+                                    yield f"data: {json.dumps({'type': 'cancelled', 'done': True})}\n\n"
+                                raise
+                            except Exception as _llm_setup_err:
+                                if _is_transient_llm_error(_llm_setup_err) and _llm_setup_attempt < _LLM_SETUP_MAX_ATTEMPTS:
+                                    _bo = _LLM_SETUP_BACKOFFS[min(_llm_setup_attempt - 1, len(_LLM_SETUP_BACKOFFS) - 1)]
+                                    logger.warning(
+                                        f"[{request_id}] {get_time_offset(request_start_time)} "
+                                        f"LLM 首字节前瞬时错误，退避重试 attempt={_llm_setup_attempt}/{_LLM_SETUP_MAX_ATTEMPTS} "
+                                        f"backoff={_bo:.1f}s type={type(_llm_setup_err).__name__} "
+                                        f"status={getattr(_llm_setup_err, 'status_code', None)!r} "
+                                        f"cause={_llm_setup_err.__cause__!r} err={str(_llm_setup_err)[:200]!r}"
+                                    )
+                                    await asyncio.sleep(_bo)
+                                    continue
+                                # 非瞬时 / 重试用尽：上抛给外层 handler（会打印异常链，见那里）。
+                                raise
 
                         # 将累积的 dict 列表转为下游期望的对象格式（.id, .type, .function.name, .function.arguments）
                         def _streamed_tool_calls_to_objects(acc):
@@ -20880,6 +20930,17 @@ async def chat_stream(
                 logger.error(
                     f"[{request_id}] {get_time_offset(request_start_time)} 异常属性: status_code={_status!r} llm_provider={_provider!r} message_attr={_msg_attr!r} body={_body!r} response={type(_response).__name__ if _response is not None else None}"
                 )
+                # 异常链：litellm 常把真实底层错误（httpx RemoteProtocolError / 供应商带 body 的 5xx）
+                # 埋在 __cause__ / __context__。不打就区分不出「纯传输断连(无正文可看)」vs「真 500 带体」
+                # —— 二者在上面都表现成 body=None。
+                _cause = getattr(e, "__cause__", None)
+                _ctx = getattr(e, "__context__", None)
+                if _cause is not None or _ctx is not None:
+                    logger.error(
+                        f"[{request_id}] {get_time_offset(request_start_time)} 异常链: "
+                        f"cause={type(_cause).__name__ if _cause is not None else None}:{str(_cause)[:300]!r} "
+                        f"context={type(_ctx).__name__ if _ctx is not None else None}:{str(_ctx)[:300]!r}"
+                    )
                 if _body is not None:
                     logger.error(f"[{request_id}] {get_time_offset(request_start_time)} 供应商响应 body 原文: {_body!r}")
                 if _response is not None:
