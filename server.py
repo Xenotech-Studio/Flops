@@ -4686,11 +4686,16 @@ def _get_live_pending_user_interaction(
     泄漏留存，使后台任务自动触发([_maybe_spawn_background_run_for_task] 闸门)被这条僵尸标记
     永久判成"挂起待确认"而拒绝起 run。这里复用 get_conversation 同款"status==pending 才算 live"语义：
     底层 review/question 已 resolve 或键已不存在 → 标记是僵尸 → **顺手清掉并返回 None**(自愈),
-    任何解决路径都不会再留下挡死自动推进的残留。"""
+    任何解决路径都不会再留下挡死自动推进的残留。
+
+    此外(2026-07-07)：底层即便仍 pending，只要**挂起之后对话又出现了新消息**(msg_count 增长)，
+    就视同用户已放弃这条确认(没回应、直接继续对话)，同样自愈清标记并返回 None——否则一条被遗忘的
+    敏感确认会把整条对话的后台任务自动触发焊死到 7 天 TTL 过期为止。"""
     marker = _get_pending_user_interaction(user_id, conversation_id)
     if not marker:
         return None
     kind = str(marker.get("kind") or "")
+    still_pending = False
     try:
         if kind == "sensitive_review":
             rid = str(marker.get("review_id") or "").strip()
@@ -4698,24 +4703,46 @@ def _get_live_pending_user_interaction(
                 _get_sensitive_review_key(user_id, conversation_id, rid)
             ) if rid else None
             rec = json.loads(raw) if raw else None
-            if isinstance(rec, dict) and rec.get("status") == "pending":
-                return marker
+            still_pending = isinstance(rec, dict) and rec.get("status") == "pending"
         elif kind == "ask_user_question":
             raw = redis_client_user.get(
                 _get_ask_user_question_key(user_id, conversation_id)
             )
             rec = json.loads(raw) if raw else None
-            if isinstance(rec, dict) and rec.get("status") == "pending":
-                return marker
+            still_pending = isinstance(rec, dict) and rec.get("status") == "pending"
         else:
             # 未知 kind：保守起见仍当作 live（不擅自清），交给原有路径处理。
             return marker
     except Exception:
         # 读不动底层记录时别误清——当作仍 live，下次再判。
         return marker
-    # 走到这里 = 底层已 resolve / 记录缺失 → 僵尸标记，自愈清除。
-    _clear_pending_user_interaction(user_id, conversation_id)
-    return None
+    if not still_pending:
+        # 底层已 resolve / 记录缺失 → 僵尸标记，自愈清除。
+        _clear_pending_user_interaction(user_id, conversation_id)
+        return None
+    # 底层仍 pending，但**挂起之后对话又产生了新消息**（用户没回应这条确认、直接继续对话/发新指令）
+    # → 视同用户已放弃这条待确认，不该再永久挡住后台任务自动触发([_maybe_spawn_background_run_for_task])。
+    # 判据用 message_count：baseline 是挂起落库那一刻的计数（marker.msg_count_at_suspend，与
+    # save_merged_conversation 写入 message_count 完全同口径），live 计数更大即挂起后有新消息。
+    # 用户真回应确认走的是续起路径、会先 _clear_pending_user_interaction 清标记，不会误判。
+    # 没带 baseline 的旧标记(legacy)：跳过此判，保持原挂起语义不回归。
+    try:
+        baseline = marker.get("msg_count_at_suspend")
+        if isinstance(baseline, int) and not isinstance(baseline, bool) and baseline >= 0:
+            live = read_message_count_only(
+                redis_client_user, f"conversation:{user_id}:{conversation_id}"
+            )
+            if isinstance(live, int) and live > baseline:
+                _bg_trigger_log.info(
+                    "PUI 挂起后又有新消息(live=%d > baseline=%d)，视同放弃待确认，自愈清标记 conv=%s",
+                    live, baseline, conversation_id,
+                )
+                _clear_pending_user_interaction(user_id, conversation_id)
+                return None
+    except Exception:
+        # 判定失败别误清——保持原挂起语义，下次再判。
+        pass
+    return marker
 
 
 def _sweep_stale_pending_user_interactions_sync() -> int:
@@ -20015,6 +20042,10 @@ async def chat_stream(
                                                 "safety_review": safety_review,
                                                 "run_id": chat_run_id,
                                                 "created_at": now,
+                                                # 挂起时的消息计数基线（与 save_merged_conversation 写入
+                                                # message_count 同口径）；之后 msg_count 增长 = 用户已继续
+                                                # 对话、放弃这条确认，_get_live_pending_user_interaction 据此自愈。
+                                                "msg_count_at_suspend": len([_m for _m in messages if isinstance(_m, dict)]),
                                             })
                                             try:
                                                 _merge_conv_meta_from_redis_meta_key(conversation, redis_client_user, key)
@@ -20179,6 +20210,8 @@ async def chat_stream(
                                         "questions": _aq_questions,
                                         "run_id": chat_run_id,
                                         "created_at": datetime.now().isoformat(),
+                                        # 见 sensitive_review 分支注释：挂起后 msg_count 增长即视同放弃自愈。
+                                        "msg_count_at_suspend": len([_m for _m in messages if isinstance(_m, dict)]),
                                     })
                                     try:
                                         _merge_conv_meta_from_redis_meta_key(conversation, redis_client_user, key)
