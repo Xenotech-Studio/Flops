@@ -1094,7 +1094,7 @@ def init_tool_registry():
             "type": "function",
             "function": {
                 "name": "update_task",
-                "description": "更新一条已有任务的多字段。只改传入的，未传不变。done=true 时自动补 completed_time，done=false 清空。不可改 project_id/users（跨项目用 move_task_to_project）。",
+                "description": "更新一条已有任务的多字段。只改传入的，未传不变。done=true 时自动补 completed_time，done=false 清空；也可用 completed_time 指定/补记具体完成时间（可单独传，不必同时传 done）。不可改 project_id/users（跨项目用 move_task_to_project）。",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -1113,6 +1113,10 @@ def init_tool_registry():
                         "done": {
                             "type": "boolean",
                             "description": "完成状态（可选）。true 标记完成并自动记完成时间，false 重开（清空完成时间）。",
+                        },
+                        "completed_time": {
+                            "type": "string",
+                            "description": "完成时间（可选）。ISO 格式。用于补记/修正实际完成日期；可单独传（不必同时传 done），与 done=true 同传时以此为准（覆盖当前时间）。",
                         },
                         "priority": {
                             "type": "string",

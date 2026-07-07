@@ -969,6 +969,7 @@ async def update_task_handler(
     title=_UNSET,
     note=_UNSET,
     done=_UNSET,
+    completed_time=_UNSET,
     doing=_UNSET,
     acceptance_status=_UNSET,
     priority=_UNSET,
@@ -1027,8 +1028,17 @@ async def update_task_handler(
         if done is not _UNSET:
             d = bool(done)
             patch["done"] = d
-            patch["completed_time"] = _now_iso_z() if d else None
+            # done=true 且未显式指定 completed_time → 用当前时间；done=false → 清空。
+            # done=true + completed_time 时，交由下方 completed_time 分支覆盖。
+            if d and completed_time is _UNSET:
+                patch["completed_time"] = _now_iso_z()
+            elif not d:
+                patch["completed_time"] = None
             updated_fields.append("done")
+        if completed_time is not _UNSET:
+            # 单独或与 done=true 一起指定具体完成时间（可补记/修正）。
+            patch["completed_time"] = str(completed_time) if completed_time else None
+            updated_fields.append("completed_time")
 
         if not updated_fields:
             return {"success": False, "error": "未提供任何可修改的字段"}
