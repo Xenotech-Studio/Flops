@@ -137,9 +137,9 @@ export const FLOWBASE_PANE_MAX_WIDTH_CAP_PX = 1400;
  */
 export function maxCowriterPaneWidthPx(chromeTextPreset = 'default', docKind = '') {
   const p = normalizeCowriterChromeTextPreset(chromeTextPreset);
-  const cap = docKind === 'flowbase'
-    ? FLOWBASE_PANE_MAX_WIDTH_CAP_PX
-    : (COWRITER_PANE_MAX_WIDTH_CAP_PX[p] ?? COWRITER_PANE_MAX_WIDTH_CAP_PX.default);
+  // flowbase 类型不限宽度，填满可用空间
+  if (docKind === 'flowbase') return 99999;
+  const cap = COWRITER_PANE_MAX_WIDTH_CAP_PX[p] ?? COWRITER_PANE_MAX_WIDTH_CAP_PX.default;
   if (typeof window === 'undefined') return cap;
   return Math.min(cap, Math.floor(window.innerWidth * 0.72));
 }
