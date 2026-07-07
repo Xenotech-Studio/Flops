@@ -3431,7 +3431,7 @@ async def execute_tool(
                 args = arguments if isinstance(arguments, dict) else {}
                 # 只传已提供的字段；未传的靠 handler 的 _UNSET sentinel 跳过
                 kw: dict = {"user_id": user_id, "access_token": access_token, "task_id": str(args.get("task_id", "")).strip()}
-                for _k in ("title", "note", "done", "priority", "end_datetime"):
+                for _k in ("title", "note", "done", "priority", "end_datetime", "completed_time"):
                     if _k in args and args[_k] is not None:
                         kw[_k] = args[_k]
                 if "files" in args:
