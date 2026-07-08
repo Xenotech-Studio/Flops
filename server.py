@@ -16600,6 +16600,112 @@ async def post_conversation_cowriter_layout(
     return {"ok": True, "cowriter_layout_seq": seq, "cowriter_layout": conv.get("cowriter_layout")}
 
 
+@app.post("/api/conversations/{conversation_id}/flowtask_project")
+async def post_conversation_flowtask_project(
+    conversation_id: str,
+    body: Dict[str, Any] = Body(...),
+    user_id: str = Depends(get_current_user_id),
+    x_client_instance_id: Optional[str] = Header(None, alias="X-Client-Instance-Id"),
+):
+    """改绑 / 解绑此对话的 FlowTask 项目（Coplanner 项目选择器）。
+
+    与创建端 (/api/conversations) 的项目校验同契约：非空必须归属当前用户，否则 403；FlowTask 不可
+    达时宁可 503 也不写脏。只 patch 根 meta 的 flowtask_project_id（meta-only，避开全量重写），并同步
+    维护项目反向索引。改项目会清掉 flowtask_folder_id（文件夹属于旧项目，跨项目无意义），一并清反向索引。
+    """
+    if not redis_client_user:
+        raise HTTPException(status_code=503, detail="Redis not available")
+    key = f"conversation:{user_id}:{conversation_id}"
+    if not redis_client_user.exists(key):
+        raise HTTPException(status_code=404, detail="Conversation not found")
+
+    # 读旧归属，便于改绑后清旧项目 / 旧文件夹反向索引
+    prev_ftpid: Optional[str] = None
+    prev_ftfid: Optional[str] = None
+    try:
+        raw_meta = redis_client_user.get(key)
+        if raw_meta:
+            meta_blob = raw_meta.decode("utf-8") if isinstance(raw_meta, bytes) else str(raw_meta)
+            meta_obj = json.loads(meta_blob) if meta_blob else {}
+            if isinstance(meta_obj, dict):
+                v = meta_obj.get("flowtask_project_id")
+                if isinstance(v, str) and v.strip():
+                    prev_ftpid = v.strip()
+                vf = meta_obj.get("flowtask_folder_id")
+                if isinstance(vf, str) and vf.strip():
+                    prev_ftfid = vf.strip()
+    except Exception:
+        prev_ftpid = None
+        prev_ftfid = None
+
+    raw_proj = _normalize_optional_flowtask_project_id_for_assignment(
+        user_id, body.get("flowtask_project_id")
+    )
+    if raw_proj:  # 非空才校验归属；空 = 解绑
+        owned = await _fetch_user_flowtask_project_id_set(user_id)
+        if owned is None:
+            raise HTTPException(
+                status_code=503, detail="FlowTask 服务暂不可用，无法校验项目归属"
+            )
+        if raw_proj not in owned:
+            raise HTTPException(
+                status_code=403, detail="该 FlowTask 项目不属于当前用户或不存在"
+            )
+
+    new_ftpid = raw_proj or None
+    if new_ftpid == prev_ftpid:
+        return {"ok": True, "flowtask_project_id": new_ftpid}
+
+    # meta-only patch：设新项目或清空；改项目一并清掉旧文件夹绑定（文件夹属于旧项目）
+    remove_fields = ["flowtask_folder_id"] if prev_ftfid else None
+    if new_ftpid:
+        patch_conversation_root_meta(
+            redis_client_user, key,
+            {"flowtask_project_id": new_ftpid, "updated_at": datetime.now().isoformat()},
+            remove_fields=remove_fields,
+        )
+    else:
+        patch_conversation_root_meta(
+            redis_client_user, key,
+            {"updated_at": datetime.now().isoformat()},
+            remove_fields=["flowtask_project_id"] + (remove_fields or []),
+        )
+
+    # 同步反向索引：先摘旧项目 / 旧文件夹，再挂新项目
+    if prev_ftpid:
+        try:
+            remove_conversation_from_flowtask_project(
+                redis_client_user, user_id, prev_ftpid, conversation_id
+            )
+        except Exception:
+            logging.getLogger(__name__).warning(
+                "remove flowtask reverse index on reassign failed: uid=%s pid=%s cid=%s",
+                user_id, prev_ftpid, conversation_id,
+            )
+    if prev_ftfid:
+        try:
+            remove_conversation_from_flowtask_folder(
+                redis_client_user, user_id, prev_ftfid, conversation_id
+            )
+        except Exception:
+            logging.getLogger(__name__).warning(
+                "remove flowtask folder reverse index on reassign failed: uid=%s fid=%s cid=%s",
+                user_id, prev_ftfid, conversation_id,
+            )
+    if new_ftpid:
+        add_conversation_to_flowtask_project(
+            redis_client_user, user_id, new_ftpid, conversation_id
+        )
+
+    try:
+        await _inbox_sse_notify_sidebar_refresh(
+            user_id, "conversation_update", x_client_instance_id,
+        )
+    except Exception:
+        pass
+    return {"ok": True, "flowtask_project_id": new_ftpid}
+
+
 @app.post("/api/conversations/{conversation_id}/title")
 async def post_conversation_title(
     conversation_id: str,
