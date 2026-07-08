@@ -1,8 +1,10 @@
 """FlowBase Agent tools.
 
-Exposes the FlowBase store (isolated ``flowbase.db``) to the LLM tool system as a
-``/tools/flowbase`` package. Each ``TOOL_FB_*`` dict is a litellm tool schema;
-the matching ``*_handler`` coroutine calls into ``flowbase_system.store``.
+Exposes FlowBase to the LLM tool system as a ``/tools/flowbase`` package. Each
+``TOOL_FB_*`` dict is a litellm tool schema; the matching ``*_handler`` coroutine
+reaches FlowBase's backend (which lives in flowdoc-server, like paper) over HTTP
+via ``tools.flowbase.client`` — the ``base_url`` / ``auth_header`` for that call
+are injected by the dispatch branch, exactly like the paper tools.
 
 Naming: ``flowbase_<entity>_<verb>`` — entity ∈ base / table / table_rows /
 dashboard, plus two discovery tools with deliberately distinct verbs so the LLM
@@ -29,74 +31,54 @@ import asyncio
 import logging
 from typing import Any, Optional
 
-from flowbase_system import series
-from flowbase_system import store
+from tools.flowbase import client
 
 logger = logging.getLogger(__name__)
+
+# Read-time series transforms a dashboard component may declare. Mirrors the keys
+# of ``flowbase_system.series.SERIES_TRANSFORMS`` (which now lives in flowdoc-server);
+# kept here only for fail-fast validation — the server re-validates authoritatively.
+_SERIES_TRANSFORM_FNS = frozenset({"streak", "growth_rate", "running_total", "cumulative_goal"})
 
 
 # ── shared helpers ──────────────────────────────────────────────────────────
 
-def _require_owned_base(base_id: str, owner_user_id: str) -> dict:
-    """Load a Base the caller owns, else raise a ValueError surfaced to the LLM."""
+async def _require_owned_base(base_id: str, owner_user_id: str, base_url, auth_header) -> dict:
+    """Load a Base the caller owns, else raise a ValueError surfaced to the LLM.
+    (Ownership is enforced server-side; a 404 here means missing or not owned.)"""
     if not base_id:
         raise ValueError("base_id is required")
-    base = store.get_base(base_id, owner_user_id=owner_user_id)
+    base = await client.get_base(base_url, auth_header, base_id)
     if not base:
         raise ValueError(f"base not found or not owned: {base_id!r}")
     return base
 
 
-def _require_table(base_id: str, table_id: str) -> dict:
+async def _require_table(base_id: str, table_id: str, base_url, auth_header) -> dict:
     if not table_id:
         raise ValueError("table_id is required")
-    tbl = store.get_table(base_id, table_id)
+    tbl = await client.get_table(base_url, auth_header, base_id, table_id)
     if not tbl:
         raise ValueError(f"table not found: {table_id!r}")
     return tbl
 
 
-def _require_dashboard(base_id: str, dashboard_id: str) -> dict:
+async def _require_dashboard(base_id: str, dashboard_id: str, base_url, auth_header) -> dict:
     if not dashboard_id:
         raise ValueError("dashboard_id is required")
-    dash = store.get_dashboard(base_id, dashboard_id)
+    dash = await client.get_dashboard(base_url, auth_header, base_id, dashboard_id)
     if not dash:
         raise ValueError(f"dashboard not found: {dashboard_id!r}")
     return dash
 
 
-def _require_app(base_id: str, app_id: str) -> dict:
+async def _require_app(base_id: str, app_id: str, base_url, auth_header) -> dict:
     if not app_id:
         raise ValueError("app_id is required")
-    app = store.get_app(base_id, app_id)
+    app = await client.get_app(base_url, auth_header, base_id, app_id)
     if not app:
         raise ValueError(f"app not found: {app_id!r}")
     return app
-
-
-async def _create_flowdoc_pointer_node(
-    owner_user_id: str, base_id: str, name: str, parent_id: Optional[str],
-    base_url: Optional[str], auth_header: Optional[str],
-) -> Optional[str]:
-    """Best-effort: create a ``flowbase`` node in the user's FlowDoc tree holding
-    the base_id pointer (same behaviour as the HTTP router). Returns the FlowDoc
-    item id, or None — Base creation must not fail because FlowDoc is unavailable."""
-    if not base_url or not auth_header:
-        return None
-    try:
-        from tools.flowdoc.client import create_tree_item, update_tree_item
-
-        item = await create_tree_item(base_url, auth_header, name or "未命名 Base", "flowbase", parent_id)
-        item_id = str(item.get("id") or "").strip() or None
-        if item_id:
-            try:
-                await update_tree_item(base_url, auth_header, item_id, meta={"base_id": base_id})
-            except Exception:
-                logger.warning("flowbase tool: could not set base_id meta on flowdoc node %s", item_id)
-        return item_id
-    except Exception as e:
-        logger.warning("flowbase tool: flowdoc node creation skipped: %s", e)
-        return None
 
 
 def _normalize_order_by(args: dict) -> tuple[Optional[str], str]:
@@ -160,10 +142,10 @@ def _normalize_component(c: dict, idx: int) -> dict:
     # it after the query. Fail fast on an unknown fn so the Agent gets a clear error.
     if isinstance(c.get("transform"), dict) and c["transform"]:
         fn = str(c["transform"].get("fn") or "").strip().lower()
-        if fn not in series.SERIES_TRANSFORMS:
+        if fn not in _SERIES_TRANSFORM_FNS:
             raise ValueError(
                 f"unknown transform fn: {c['transform'].get('fn')!r} "
-                f"(supported: {', '.join(sorted(series.SERIES_TRANSFORMS))})"
+                f"(supported: {', '.join(sorted(_SERIES_TRANSFORM_FNS))})"
             )
         out["transform"] = c["transform"]
     return out
@@ -197,31 +179,29 @@ async def flowbase_base_create_handler(
     title = str(args.get("title") or args.get("name") or "").strip()
     description = str(args.get("description") or "")
     parent_id = args.get("parent_id")
-    base = store.create_base(owner_user_id, title, description)
-    node_id = await _create_flowdoc_pointer_node(
-        owner_user_id, base["id"], title, parent_id, base_url, auth_header
-    )
-    if node_id:
-        store.set_base_flowdoc_item(base["id"], node_id)
-        base["flowdoc_item_id"] = node_id
-    return {"success": True, "base_id": base["id"], "flowdoc_node_id": node_id, "base": base}
+    # The server creates the Base and its flowbase tree node (in-process) in one call.
+    result = await client.create_base(base_url, auth_header, title, description, parent_id)
+    base = result.get("base") or {}
+    node_id = result.get("flowdoc_item_id")
+    return {"success": True, "base_id": base.get("id"), "flowdoc_node_id": node_id, "base": base}
 
 
-async def flowbase_search_handler(*, args: dict, owner_user_id: str, **_ignored) -> dict:
+async def flowbase_search_handler(
+    *, args: dict, owner_user_id: str, base_url: Optional[str] = None, auth_header: Optional[str] = None, **_ignored
+) -> dict:
     """Cross-Base discovery: find tables the caller owns by owner_agent / purpose /
     source_task_id (all optional). Scoped to the caller's own bases. Use
     ``flowbase_content_list`` instead to list one known Base's contents."""
     base_id = args.get("base_id")
     if base_id:
-        _require_owned_base(str(base_id), owner_user_id)
-    entries = store.query_catalog(
+        await _require_owned_base(str(base_id), owner_user_id, base_url, auth_header)
+    # The /catalog endpoint already scopes to the caller's own bases server-side.
+    entries = await client.query_catalog(
+        base_url, auth_header,
         base_id=base_id, owner_agent=args.get("owner_agent"), purpose=args.get("purpose"),
         source_task_id=args.get("source_task_id"),
         limit=int(args.get("limit", 200)) if args.get("limit") is not None else 200,
     )
-    if not base_id:
-        my_bases = {b["id"] for b in store.list_bases(owner_user_id)}
-        entries = [e for e in entries if e["base_id"] in my_bases]
     return {"success": True, "results": entries}
 
 
@@ -238,9 +218,14 @@ async def flowbase_content_list_handler(
     ``flowbase_dashboard_read``); ``app`` → ``flowbase_app_*`` (custom HTML/JS
     mini-app; ``source_preview`` is a truncated peek, full via ``flowbase_app_read``);
     ``subdoc`` → FlowDoc tools (not flowbase)."""
-    base = _require_owned_base(str(args.get("base_id") or ""), owner_user_id)
+    base = await _require_owned_base(str(args.get("base_id") or ""), owner_user_id, base_url, auth_header)
     base_id = base["id"]
 
+    tables, dashboards, apps = await asyncio.gather(
+        client.list_tables(base_url, auth_header, base_id),
+        client.list_dashboards(base_url, auth_header, base_id),
+        client.list_apps(base_url, auth_header, base_id),
+    )
     table_entries = [
         {
             "kind": "table",
@@ -249,7 +234,7 @@ async def flowbase_content_list_handler(
             "row_count": t["row_count"],
             "schema": t["schema"],
         }
-        for t in store.list_tables(base_id)
+        for t in tables
     ]
     dashboard_entries = [
         {
@@ -258,7 +243,7 @@ async def flowbase_content_list_handler(
             "name": d["name"],
             "component_count": len((d.get("config") or {}).get("components") or []),
         }
-        for d in store.list_dashboards(base_id)
+        for d in dashboards
     ]
     app_entries = [
         {
@@ -267,7 +252,7 @@ async def flowbase_content_list_handler(
             "name": a["name"],
             "source_preview": ((a.get("config") or {}).get("source") or "")[:200],
         }
-        for a in store.list_apps(base_id)
+        for a in apps
     ]
 
     entry_order = (base.get("config") or {}).get("entry_order") or []
@@ -325,10 +310,12 @@ async def flowbase_content_list_handler(
 
 # ── table handlers ────────────────────────────────────────────────────────────
 
-async def flowbase_table_create_handler(*, args: dict, owner_user_id: str, **_ignored) -> dict:
-    base = _require_owned_base(str(args.get("base_id") or ""), owner_user_id)
-    tbl = store.create_table(
-        base["id"], str(args.get("name") or args.get("title") or ""),
+async def flowbase_table_create_handler(
+    *, args: dict, owner_user_id: str, base_url: Optional[str] = None, auth_header: Optional[str] = None, **_ignored
+) -> dict:
+    base = await _require_owned_base(str(args.get("base_id") or ""), owner_user_id, base_url, auth_header)
+    tbl = await client.create_table(
+        base_url, auth_header, base["id"], str(args.get("name") or args.get("title") or ""),
         args.get("schema") or args.get("fields") or [],
         owner_agent=args.get("owner_agent"), purpose=args.get("purpose"),
         source_task_id=args.get("source_task_id"),
@@ -336,47 +323,55 @@ async def flowbase_table_create_handler(*, args: dict, owner_user_id: str, **_ig
     return {"success": True, "table": tbl, "table_id": tbl["id"]}
 
 
-async def flowbase_table_delete_handler(*, args: dict, owner_user_id: str, **_ignored) -> dict:
-    base = _require_owned_base(str(args.get("base_id") or ""), owner_user_id)
+async def flowbase_table_delete_handler(
+    *, args: dict, owner_user_id: str, base_url: Optional[str] = None, auth_header: Optional[str] = None, **_ignored
+) -> dict:
+    base = await _require_owned_base(str(args.get("base_id") or ""), owner_user_id, base_url, auth_header)
     table_id = str(args.get("table_id") or "")
-    ok = store.soft_delete_table(base["id"], table_id)
+    ok = await client.soft_delete_table(base_url, auth_header, base["id"], table_id)
     if not ok:
         raise ValueError(f"table not found: {table_id!r}")
     return {"success": True, "table_id": table_id}
 
 
-async def flowbase_table_alter_schema_handler(*, args: dict, owner_user_id: str, **_ignored) -> dict:
+async def flowbase_table_alter_schema_handler(
+    *, args: dict, owner_user_id: str, base_url: Optional[str] = None, auth_header: Optional[str] = None, **_ignored
+) -> dict:
     """Evolve a table's fields (add/rename/update/delete/reorder). Op-based, not a
     blind replace: rename keeps the column's row data + rewrites dependent
     formulas; delete refuses a field a formula still depends on."""
-    base = _require_owned_base(str(args.get("base_id") or ""), owner_user_id)
+    base = await _require_owned_base(str(args.get("base_id") or ""), owner_user_id, base_url, auth_header)
     table_id = str(args.get("table_id") or "")
-    _require_table(base["id"], table_id)
+    await _require_table(base["id"], table_id, base_url, auth_header)
     ops = args.get("operations")
-    tbl = store.alter_schema(base["id"], table_id, ops)
+    tbl = await client.alter_schema(base_url, auth_header, base["id"], table_id, ops)
     return {"success": True, "table": tbl}
 
 
 # ── row handlers ──────────────────────────────────────────────────────────────
 
-async def flowbase_table_rows_insert_handler(*, args: dict, owner_user_id: str, **_ignored) -> dict:
-    base = _require_owned_base(str(args.get("base_id") or ""), owner_user_id)
+async def flowbase_table_rows_insert_handler(
+    *, args: dict, owner_user_id: str, base_url: Optional[str] = None, auth_header: Optional[str] = None, **_ignored
+) -> dict:
+    base = await _require_owned_base(str(args.get("base_id") or ""), owner_user_id, base_url, auth_header)
     table_id = str(args.get("table_id") or "")
-    _require_table(base["id"], table_id)
+    await _require_table(base["id"], table_id, base_url, auth_header)
     rows = args.get("rows")
     if rows is None and isinstance(args.get("row"), dict):
         rows = [args["row"]]
-    row_ids = store.insert_rows(base["id"], table_id, rows)
+    row_ids = await client.insert_rows(base_url, auth_header, base["id"], table_id, rows)
     return {"success": True, "row_ids": row_ids, "count": len(row_ids)}
 
 
-async def flowbase_table_rows_query_handler(*, args: dict, owner_user_id: str, **_ignored) -> dict:
-    base = _require_owned_base(str(args.get("base_id") or ""), owner_user_id)
+async def flowbase_table_rows_query_handler(
+    *, args: dict, owner_user_id: str, base_url: Optional[str] = None, auth_header: Optional[str] = None, **_ignored
+) -> dict:
+    base = await _require_owned_base(str(args.get("base_id") or ""), owner_user_id, base_url, auth_header)
     table_id = str(args.get("table_id") or "")
-    _require_table(base["id"], table_id)
+    await _require_table(base["id"], table_id, base_url, auth_header)
     sort, order = _normalize_order_by(args)
-    result = store.query_rows(
-        base["id"], table_id,
+    result = await client.query_rows(
+        base_url, auth_header, base["id"], table_id,
         filters=args.get("filters") if args.get("filters") is not None else args.get("filter"),
         sort=sort, order=order,
         limit=int(args.get("limit", 100)) if args.get("limit") is not None else 100,
@@ -387,69 +382,70 @@ async def flowbase_table_rows_query_handler(*, args: dict, owner_user_id: str, *
     return {"success": True, **result}
 
 
-async def flowbase_table_rows_update_handler(*, args: dict, owner_user_id: str, **_ignored) -> dict:
-    base = _require_owned_base(str(args.get("base_id") or ""), owner_user_id)
+async def flowbase_table_rows_update_handler(
+    *, args: dict, owner_user_id: str, base_url: Optional[str] = None, auth_header: Optional[str] = None, **_ignored
+) -> dict:
+    base = await _require_owned_base(str(args.get("base_id") or ""), owner_user_id, base_url, auth_header)
     table_id = str(args.get("table_id") or "")
-    _require_table(base["id"], table_id)
+    await _require_table(base["id"], table_id, base_url, auth_header)
     row_id = str(args.get("row_id") or "")
     if not row_id:
         raise ValueError("row_id is required")
     data = args.get("data")
     if data is None:
         data = args.get("values")
-    result = store.update_row(base["id"], table_id, row_id, data or {})
+    result = await client.update_row(base_url, auth_header, base["id"], table_id, row_id, data or {})
     return {"success": True, **result}
 
 
-async def flowbase_table_rows_delete_handler(*, args: dict, owner_user_id: str, **_ignored) -> dict:
-    base = _require_owned_base(str(args.get("base_id") or ""), owner_user_id)
+async def flowbase_table_rows_delete_handler(
+    *, args: dict, owner_user_id: str, base_url: Optional[str] = None, auth_header: Optional[str] = None, **_ignored
+) -> dict:
+    base = await _require_owned_base(str(args.get("base_id") or ""), owner_user_id, base_url, auth_header)
     table_id = str(args.get("table_id") or "")
-    _require_table(base["id"], table_id)
+    await _require_table(base["id"], table_id, base_url, auth_header)
     row_ids = args.get("row_ids")
     filters = args.get("filters") if args.get("filters") is not None else args.get("filter")
-    n = store.delete_rows(base["id"], table_id, row_ids=row_ids, filters=filters)
+    n = await client.delete_rows(base_url, auth_header, base["id"], table_id, row_ids=row_ids, filters=filters)
     return {"success": True, "deleted": n}
 
 
 # ── dashboard handlers ────────────────────────────────────────────────────────
 
-async def flowbase_dashboard_create_handler(*, args: dict, owner_user_id: str, **_ignored) -> dict:
+async def flowbase_dashboard_create_handler(
+    *, args: dict, owner_user_id: str, base_url: Optional[str] = None, auth_header: Optional[str] = None, **_ignored
+) -> dict:
     """Create a dashboard; grid layout is auto-computed from component types."""
-    base = _require_owned_base(str(args.get("base_id") or ""), owner_user_id)
+    base = await _require_owned_base(str(args.get("base_id") or ""), owner_user_id, base_url, auth_header)
     name = str(args.get("name") or args.get("title") or "").strip()
     raw = args.get("components") or []
     if not isinstance(raw, list):
         raise ValueError("components must be a list")
     comps = [_normalize_component(c, i) for i, c in enumerate(raw) if isinstance(c, dict)]
     layout = _auto_layout(comps)
-    dash = store.create_dashboard(base["id"], name, {"layout": layout, "components": comps})
+    dash = await client.create_dashboard(base_url, auth_header, base["id"], name, {"layout": layout, "components": comps})
     return {"success": True, "dashboard_id": dash["id"], "dashboard": dash}
 
 
-async def flowbase_dashboard_read_handler(*, args: dict, owner_user_id: str, **_ignored) -> dict:
+async def flowbase_dashboard_read_handler(
+    *, args: dict, owner_user_id: str, base_url: Optional[str] = None, auth_header: Optional[str] = None, **_ignored
+) -> dict:
     """Return the dashboard config + each component's resolved aggregate/rows in
-    one call (components resolved in parallel), so the Agent needn't read the
-    config then query each source table itself."""
-    base = _require_owned_base(str(args.get("base_id") or ""), owner_user_id)
-    dash = _require_dashboard(base["id"], str(args.get("dashboard_id") or ""))
-    comps = [c for c in ((dash.get("config") or {}).get("components") or []) if isinstance(c, dict)]
-
-    async def _resolve(c: dict) -> Any:
-        try:
-            return await asyncio.to_thread(store.resolve_component_query, base["id"], c)
-        except (ValueError, LookupError) as e:
-            return {"error": str(e)}
-
-    resolved = await asyncio.gather(*(_resolve(c) for c in comps))
-    results = {c.get("id"): r for c, r in zip(comps, resolved)}
+    one call (components resolved server-side in parallel), so the Agent needn't
+    read the config then query each source table itself."""
+    base = await _require_owned_base(str(args.get("base_id") or ""), owner_user_id, base_url, auth_header)
+    dash = await _require_dashboard(base["id"], str(args.get("dashboard_id") or ""), base_url, auth_header)
+    results = await client.query_dashboard(base_url, auth_header, base["id"], dash["id"])
     return {"success": True, "dashboard": dash, "results": results}
 
 
-async def flowbase_dashboard_edit_handler(*, args: dict, owner_user_id: str, **_ignored) -> dict:
+async def flowbase_dashboard_edit_handler(
+    *, args: dict, owner_user_id: str, base_url: Optional[str] = None, auth_header: Optional[str] = None, **_ignored
+) -> dict:
     """Rename and/or replace the dashboard's components (whole-config replace —
     a dashboard's components are self-contained state; layout is re-auto-packed)."""
-    base = _require_owned_base(str(args.get("base_id") or ""), owner_user_id)
-    dash = _require_dashboard(base["id"], str(args.get("dashboard_id") or ""))
+    base = await _require_owned_base(str(args.get("base_id") or ""), owner_user_id, base_url, auth_header)
+    dash = await _require_dashboard(base["id"], str(args.get("dashboard_id") or ""), base_url, auth_header)
     name = args.get("name")
     components = args.get("components")
     kwargs: dict = {}
@@ -465,14 +461,16 @@ async def flowbase_dashboard_edit_handler(*, args: dict, owner_user_id: str, **_
         kwargs["config"] = cfg
     if not kwargs:
         raise ValueError("provide name and/or components")
-    updated = store.patch_dashboard(base["id"], dash["id"], **kwargs)
+    updated = await client.patch_dashboard(base_url, auth_header, base["id"], dash["id"], **kwargs)
     return {"success": True, "dashboard": updated}
 
 
-async def flowbase_dashboard_delete_handler(*, args: dict, owner_user_id: str, **_ignored) -> dict:
-    base = _require_owned_base(str(args.get("base_id") or ""), owner_user_id)
+async def flowbase_dashboard_delete_handler(
+    *, args: dict, owner_user_id: str, base_url: Optional[str] = None, auth_header: Optional[str] = None, **_ignored
+) -> dict:
+    base = await _require_owned_base(str(args.get("base_id") or ""), owner_user_id, base_url, auth_header)
     dash_id = str(args.get("dashboard_id") or "")
-    ok = store.delete_dashboard(base["id"], dash_id)
+    ok = await client.delete_dashboard(base_url, auth_header, base["id"], dash_id)
     if not ok:
         raise ValueError(f"dashboard not found: {dash_id!r}")
     return {"success": True, "dashboard_id": dash_id}
@@ -508,10 +506,12 @@ def _normalize_app_config(
     return cfg
 
 
-async def flowbase_app_create_handler(*, args: dict, owner_user_id: str, **_ignored) -> dict:
+async def flowbase_app_create_handler(
+    *, args: dict, owner_user_id: str, base_url: Optional[str] = None, auth_header: Optional[str] = None, **_ignored
+) -> dict:
     """Create an app from an HTML+CSS+JS source blob. The source runs in a sandboxed
     iframe and talks to the data layer only through the read-only FlowBaseSDK bridge."""
-    base = _require_owned_base(str(args.get("base_id") or ""), owner_user_id)
+    base = await _require_owned_base(str(args.get("base_id") or ""), owner_user_id, base_url, auth_header)
     name = str(args.get("name") or args.get("title") or "").strip()
     cfg = _normalize_app_config(
         source=args.get("source"),
@@ -520,27 +520,31 @@ async def flowbase_app_create_handler(*, args: dict, owner_user_id: str, **_igno
         tables_declared=args.get("tables_declared"),
         base=base,
     )
-    app = store.create_app(base["id"], name, cfg)
+    app = await client.create_app(base_url, auth_header, base["id"], name, cfg)
     return {"success": True, "app_id": app["id"], "app": app}
 
 
-async def flowbase_app_read_handler(*, args: dict, owner_user_id: str, **_ignored) -> dict:
+async def flowbase_app_read_handler(
+    *, args: dict, owner_user_id: str, base_url: Optional[str] = None, auth_header: Optional[str] = None, **_ignored
+) -> dict:
     """Read an app's config (source + permissions) plus the schema of every live
     Table in the Base, so the Agent has the field ids its source code will query."""
-    base = _require_owned_base(str(args.get("base_id") or ""), owner_user_id)
-    app = _require_app(base["id"], str(args.get("app_id") or ""))
+    base = await _require_owned_base(str(args.get("base_id") or ""), owner_user_id, base_url, auth_header)
+    app = await _require_app(base["id"], str(args.get("app_id") or ""), base_url, auth_header)
     tables = [
         {"id": t["id"], "name": t["name"], "schema": t["schema"], "row_count": t["row_count"]}
-        for t in store.list_tables(base["id"])
+        for t in await client.list_tables(base_url, auth_header, base["id"])
     ]
     return {"success": True, "app": app, "tables": tables}
 
 
-async def flowbase_app_edit_handler(*, args: dict, owner_user_id: str, **_ignored) -> dict:
+async def flowbase_app_edit_handler(
+    *, args: dict, owner_user_id: str, base_url: Optional[str] = None, auth_header: Optional[str] = None, **_ignored
+) -> dict:
     """Rename and/or replace an app's source / permissions. ``source`` fully replaces
     the stored blob (an app's source is self-contained state)."""
-    base = _require_owned_base(str(args.get("base_id") or ""), owner_user_id)
-    app = _require_app(base["id"], str(args.get("app_id") or ""))
+    base = await _require_owned_base(str(args.get("base_id") or ""), owner_user_id, base_url, auth_header)
+    app = await _require_app(base["id"], str(args.get("app_id") or ""), base_url, auth_header)
     name = args.get("name")
     kwargs: dict = {}
     if name is not None and str(name).strip():
@@ -557,14 +561,16 @@ async def flowbase_app_edit_handler(*, args: dict, owner_user_id: str, **_ignore
         kwargs["config"] = cfg
     if not kwargs:
         raise ValueError("provide name and/or source/permissions")
-    updated = store.update_app(base["id"], app["id"], **kwargs)
+    updated = await client.update_app(base_url, auth_header, base["id"], app["id"], **kwargs)
     return {"success": True, "app": updated}
 
 
-async def flowbase_app_delete_handler(*, args: dict, owner_user_id: str, **_ignored) -> dict:
-    base = _require_owned_base(str(args.get("base_id") or ""), owner_user_id)
+async def flowbase_app_delete_handler(
+    *, args: dict, owner_user_id: str, base_url: Optional[str] = None, auth_header: Optional[str] = None, **_ignored
+) -> dict:
+    base = await _require_owned_base(str(args.get("base_id") or ""), owner_user_id, base_url, auth_header)
     app_id = str(args.get("app_id") or "")
-    ok = store.delete_app(base["id"], app_id)
+    ok = await client.delete_app(base_url, auth_header, base["id"], app_id)
     if not ok:
         raise ValueError(f"app not found: {app_id!r}")
     return {"success": True, "app_id": app_id}
