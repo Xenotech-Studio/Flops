@@ -190,6 +190,7 @@ from resource_node_system.api import (
 from resource_node_system.manager import iter_chat_completion_sse_via_resource_node, resource_node_hub
 from llm_system.dashscope_cache import maybe_apply_dashscope_context_cache as _maybe_apply_dashscope_context_cache
 from llm_system import official_subscription as _official_subscription
+from llm_system.model_identity import market_id_of
 from llm_system.reasoning_wire import extract_canonical_reasoning_text, wire_assistant_messages_for_model
 from llm_system.thinking_config import (
     thinking_kwargs_for_model,
@@ -1788,9 +1789,13 @@ def _get_model_vision_capabilities(model_id: str) -> Dict[str, Any]:
         br: {"supports": False, "updated_at": None, "last_run_id": None}
         for br in _VISION_CAP_BRANCHES
     }
-    if not redis_client_user or not (model_id or "").strip():
+    # 能力表以 **market_id** 为键（owner 无关：视觉是 market 模型固有属性，跟谁付钱的 key 无关）。
+    # 运行时传进来的多是 owner 命名空间全 id（如 flops_official:dashscope/qwen3.6-plus），
+    # 须先剥 owner 再查，否则精确 hget miss → 误判非视觉 → 剥图。与管理端 catalog / 设置页显示同口径。
+    mid = market_id_of((model_id or "").strip())
+    if not redis_client_user or not mid:
         return empty
-    raw = redis_client_user.hget(FLOPS_MODEL_IMAGE_UNDERSTANDING_HASH, model_id.strip())
+    raw = redis_client_user.hget(FLOPS_MODEL_IMAGE_UNDERSTANDING_HASH, mid)
     if not raw:
         return empty
     try:
@@ -1810,7 +1815,7 @@ def _persist_vision_capability(
     vision_test_run_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """更新 Redis 中一分支；返回供 API 拼入 model_image_understanding / model_text_reading / model_thinking 的扁平字段。"""
-    mid = (model_id or "").strip()
+    mid = market_id_of((model_id or "").strip())  # 与 _get_model_vision_capabilities 同口径，按 market_id 落库
     if branch not in _VISION_CAP_BRANCHES:
         branch = "image_understanding"
     base = _get_model_vision_capabilities(mid)
