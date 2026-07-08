@@ -15,7 +15,7 @@ from typing import Optional, Dict
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
-from urllib.parse import urlencode, unquote
+from urllib.parse import urlencode, unquote, quote
 
 import app_state
 from helpers.flowdoc_gate import _get_flowdoc_config, _get_flowdoc_ws_url
@@ -413,6 +413,14 @@ async def flowdoc_base_proxy_websocket(websocket: WebSocket, table_id: str):
         except Exception:
             pass
     if not user_id:
+        # Pre-accept close surfaces to the client as HTTP 403 during the handshake.
+        # Log it so a 403 is attributable to *Flops-side* token resolution (vs an
+        # upstream flowdoc-server rejection, which happens post-accept below).
+        logging.getLogger(__name__).warning(
+            "flowbase ws proxy: rejecting handshake — access_token did not resolve to a "
+            "Flops user (has_token=%s). Use a Flops session token, not a flowdoc-native token.",
+            bool(token),
+        )
         await websocket.close(code=4401, reason="Missing or invalid access_token (query)")
         return
     try:
@@ -428,12 +436,21 @@ async def flowdoc_base_proxy_websocket(websocket: WebSocket, table_id: str):
         await websocket.close(code=1011, reason="FLOWDOC_API_BASE_URL not configured")
         return
     flowbase_ws_url = _get_flowbase_ws_url(base_url, table_id)
+    # Forward the token in the upstream *query* too — flowdoc-server's _ws_auth_user_id
+    # reads ?access_token= (this is exactly the direct :9993 path the user confirmed
+    # works). Relying only on the Bearer header via extra_headers is fragile across
+    # `websockets` versions (the kwarg has drifted extra_headers→additional_headers);
+    # the query param is version-proof and mirrors the known-good connection.
+    if token and token.strip():
+        sep = "&" if "?" in flowbase_ws_url else "?"
+        flowbase_ws_url = f"{flowbase_ws_url}{sep}access_token={quote(token.strip(), safe='')}"
     try:
         import websockets
     except ImportError:
         await websocket.close(code=1011, reason="websockets package required for FlowBase proxy")
         return
 
+    # Belt-and-suspenders: also send the Bearer header (harmless if the query wins).
     extra_headers = {}
     if token and token.strip():
         extra_headers["Authorization"] = f"Bearer {token.strip()}"
@@ -489,7 +506,15 @@ async def flowdoc_base_proxy_websocket(websocket: WebSocket, table_id: str):
         except WebSocketDisconnect:
             pass
         except Exception as e:
-            logging.getLogger(__name__).exception("flowbase ws proxy error: %s", e)
+            # Post-accept failure — most commonly the upstream flowdoc-server rejecting
+            # the handshake (bad/foreign token → 403, or base not owned by user → 4401),
+            # or FLOWDOC_API_BASE_URL / shared-Redis misconfig. Distinct from the
+            # pre-accept 403 logged above.
+            logging.getLogger(__name__).exception(
+                "flowbase ws proxy error (upstream %s; check flowdoc-server /api/base/ws auth, "
+                "FLOWDOC_API_BASE_URL, shared Redis): %s",
+                flowbase_ws_url.split("?", 1)[0], e,
+            )
         finally:
             if remote and not remote.closed:
                 await remote.close()
