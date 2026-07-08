@@ -1495,8 +1495,8 @@ def init_tool_registry():
         doc_paper_create_exp_subdoc_handler,
     )
 
-    # FlowBase 结构化数据工具包（数据存独立 flowbase.db，见 backend/flowbase_system）
-    # 命名 flowbase_<entity>_<verb>：base / table / table_rows / dashboard
+    # FlowBase 结构化数据工具包（后端在 flowdoc-server，经 HTTP /api/base/* 访问，
+    # 见 tools/flowbase/client.py）。命名 flowbase_<entity>_<verb>：base / table / table_rows / dashboard
     # + 两个发现工具（动词刻意不同）：search=跨库按属性找 / content_list=单库列所有
     register_tool("/tools/flowbase", "flowbase_base_create", TOOL_FB_BASE_CREATE, flowbase_base_create_handler)
     register_tool("/tools/flowbase", "flowbase_search", TOOL_FB_SEARCH, flowbase_search_handler)
@@ -3986,9 +3986,9 @@ async def execute_tool(
                     topic=topic, stream_sink=stream_sink, model_id=model_id, api_key=api_key
                 )
             elif function_name.startswith("flowbase_"):
-                # FlowBase 数据工具：注入 owner_user_id（=user_id）做归属校验；
-                # base_url/auth_header 供 flowbase_base_create 挂 FlowDoc 指针节点、
-                # flowbase_content_list 拉 subdoc 名（缺失则跳过/降级）。
+                # FlowBase 数据工具：owner_user_id（=user_id）做归属校验；base_url/auth_header
+                # 是访问 FlowBase 后端（在 flowdoc-server，/api/base/*）的传输凭证——所有操作都
+                # 经它走 HTTP（见 tools/flowbase/client.py），与 paper 工具同构。
                 fb_base_url, fb_auth_header = _get_flowdoc_config(
                     user_id, conversation_id, flops_authorization=flops_authorization
                 )
@@ -4236,17 +4236,17 @@ from routers import asr as _r_asr
 from routers import tts as _r_tts
 from routers import dev_recorder as _r_dev_recorder
 from routers import dream as _r_dream
-from routers import flowbase as _r_flowbase
 app.include_router(_r_user_prefs.router)
 app.include_router(_r_agentf.router)
 app.include_router(_r_models.router)
-app.include_router(_r_flowdoc.router)
+app.include_router(_r_flowdoc.router)  # incl. FlowBase proxy: /api/base/* + /api/base/ws/{table_id}
 app.include_router(_r_flowtask.router)
 app.include_router(_r_asr.router)
 app.include_router(_r_tts.router)
 app.include_router(_r_dev_recorder.router)
 app.include_router(_r_dream.router)
-app.include_router(_r_flowbase.router)
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 
 # 配置 litellm

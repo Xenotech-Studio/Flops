@@ -336,3 +336,166 @@ async def flowdoc_proxy_websocket(websocket: WebSocket, doc_id: str):
                 pass
 
     await run_proxy()
+
+
+# ── FlowBase (/api/base/*) ────────────────────────────────────────────────────
+# FlowBase is a FlowDoc document type; its backend lives in flowdoc-server (like
+# paper). Flops only proxies — the REST catch-all mirrors flowdoc_paper_api_proxy,
+# the WS proxy mirrors flowdoc_proxy_websocket.
+
+@router.api_route("/api/base/{base_subpath:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH"])
+async def flowdoc_base_api_proxy(
+    base_subpath: str,
+    request: Request,
+    user_id: str = Depends(get_current_user_id),
+    conversation_id: Optional[str] = Query(None),
+):
+    """将 flowdoc-server 的 FlowBase API（/api/base/...）经 Flops 转发。与 FlowDoc 网页
+    同源，Cowriter 内 FlowBaseView 使用相对路径 /api/base/* 时需此代理。"""
+    sub = str(base_subpath or "").strip().lstrip("/")
+    if not sub or ".." in sub.split("/"):
+        raise HTTPException(status_code=400, detail="invalid base path")
+    cid = (conversation_id or "").strip()
+    flops_auth = (request.headers.get("Authorization") or "").strip()
+    base_url, auth_header = _get_flowdoc_config(
+        user_id, cid, flops_authorization=flops_auth or None
+    )
+    if not base_url:
+        raise HTTPException(status_code=502, detail="FLOWDOC_API_BASE_URL not configured")
+    if not auth_header:
+        raise HTTPException(status_code=401, detail="missing FlowDoc auth")
+    qp = [(k, v) for k, v in request.query_params.multi_items() if k != "conversation_id"]
+    qs = urlencode(qp) if qp else ""
+    upstream = f"{base_url.rstrip('/')}/api/base/{sub}" + (f"?{qs}" if qs else "")
+    headers: Dict[str, str] = {"Authorization": auth_header}
+    body: Optional[bytes] = None
+    if request.method in ("POST", "PUT", "PATCH"):
+        body = await request.body()
+        ct = (request.headers.get("content-type") or "").strip()
+        if ct:
+            headers["Content-Type"] = ct
+    try:
+        async with httpx.AsyncClient(timeout=90.0, trust_env=False) as client:
+            r = await client.request(request.method, upstream, headers=headers, content=body)
+        media = (r.headers.get("content-type") or "").strip() or "application/json; charset=utf-8"
+        return Response(content=r.content, status_code=r.status_code, media_type=media)
+    except Exception as e:
+        logging.getLogger(__name__).exception("flowdoc base proxy error: %s", e)
+        raise HTTPException(status_code=502, detail=str(e))
+
+
+def _get_flowbase_ws_url(base_url: str, table_id: str) -> str:
+    """从 FlowDoc HTTP base URL 得到 FlowBase 协作 WS URL（/api/base/ws/{table_id}）。"""
+    base = (base_url or "").strip().rstrip("/")
+    if base.startswith("https://"):
+        base = "wss://" + base[8:]
+    elif base.startswith("http://"):
+        base = "ws://" + base[7:]
+    elif base and not base.startswith("ws"):
+        base = "wss://" + base
+    return f"{base}/api/base/ws/{table_id}"
+
+
+@router.websocket("/api/base/ws/{table_id}")
+async def flowdoc_base_proxy_websocket(websocket: WebSocket, table_id: str):
+    """将浏览器 FlowBase 协作 WS 与 flowdoc-server 的 /api/base/ws/{table_id} 双向转发。
+    鉴权：query 传 access_token（Flops 登录 token），转发到 flowdoc-server 时带 Bearer。"""
+    query_string = (websocket.scope.get("query_string") or b"").decode("utf-8")
+    token = None
+    for part in query_string.split("&"):
+        if part.startswith("access_token="):
+            token = unquote(part.split("=", 1)[1])
+            break
+    user_id = None
+    if token and app_state.redis_client_user is not None:
+        try:
+            user_id = get_user_id_from_token(token, app_state.redis_client_user)
+        except Exception:
+            pass
+    if not user_id:
+        await websocket.close(code=4401, reason="Missing or invalid access_token (query)")
+        return
+    try:
+        base_url = os.getenv("FLOWDOC_API_BASE_URL", "")
+        try:
+            from config import FLOWDOC_API_BASE_URL as _u
+            base_url = _u or base_url
+        except ImportError:
+            pass
+    except Exception:
+        base_url = ""
+    if not base_url:
+        await websocket.close(code=1011, reason="FLOWDOC_API_BASE_URL not configured")
+        return
+    flowbase_ws_url = _get_flowbase_ws_url(base_url, table_id)
+    try:
+        import websockets
+    except ImportError:
+        await websocket.close(code=1011, reason="websockets package required for FlowBase proxy")
+        return
+
+    extra_headers = {}
+    if token and token.strip():
+        extra_headers["Authorization"] = f"Bearer {token.strip()}"
+
+    await websocket.accept()
+
+    async def run_proxy():
+        remote = None
+        try:
+            remote = await websockets.connect(
+                flowbase_ws_url,
+                extra_headers=extra_headers if extra_headers else None,
+            )
+            closed = asyncio.Event()
+
+            async def from_client():
+                try:
+                    while not closed.is_set():
+                        msg = await websocket.receive()
+                        if msg.get("type") == "websocket.disconnect":
+                            break
+                        if msg.get("type") == "websocket.receive":
+                            if "bytes" in msg:
+                                await remote.send(msg["bytes"])
+                            elif "text" in msg:
+                                await remote.send(msg["text"])
+                except WebSocketDisconnect:
+                    pass
+                except Exception:
+                    pass
+                finally:
+                    closed.set()
+                    if remote and not remote.closed:
+                        await remote.close()
+
+            async def from_remote():
+                try:
+                    while not closed.is_set() and remote and not remote.closed:
+                        try:
+                            message = await asyncio.wait_for(remote.recv(), timeout=1.0)
+                            if isinstance(message, bytes):
+                                await websocket.send_bytes(message)
+                            else:
+                                await websocket.send_text(message)
+                        except asyncio.TimeoutError:
+                            continue
+                except Exception:
+                    pass
+                finally:
+                    closed.set()
+
+            await asyncio.gather(from_client(), from_remote())
+        except WebSocketDisconnect:
+            pass
+        except Exception as e:
+            logging.getLogger(__name__).exception("flowbase ws proxy error: %s", e)
+        finally:
+            if remote and not remote.closed:
+                await remote.close()
+            try:
+                await websocket.close()
+            except Exception:
+                pass
+
+    await run_proxy()
