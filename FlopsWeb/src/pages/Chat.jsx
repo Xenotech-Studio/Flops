@@ -1727,6 +1727,29 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     [pushCowriterLayoutToServer],
   );
 
+  /** tab 切换当前文档：本地立即切换，同时把 active_doc_id 落库（刷新后回填不丢）。 */
+  const onSelectCowriterDocTab = useCallback(
+    (docId) => {
+      const d = String(docId || '').trim();
+      if (!d) return;
+      setCowriterActiveDocId(d);
+      if (isCowriterCreateDraftDocId(d)) return;
+      // 用 setter 读取最新 openDocIds（不改内容），避免闭包拿到过期列表。
+      setCowriterOpenDocIds((prev) => {
+        const serverIds = cowriterLayoutDocIdsForServer(prev);
+        if (serverIds.length > 0 && serverIds.includes(d)) {
+          void pushCowriterLayoutToServer({
+            layout_mode: 'cowriter',
+            doc_ids: serverIds,
+            active_doc_id: d,
+          });
+        }
+        return prev;
+      });
+    },
+    [pushCowriterLayoutToServer],
+  );
+
   useEffect(() => {
     const cid = String(conversationId || '').trim();
     if (!cid) return;
@@ -6394,7 +6417,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                       ? { id: String(user.id), nickname: user.nickname || '' }
                       : null
                   }
-                  onSelectDoc={setCowriterActiveDocId}
+                  onSelectDoc={onSelectCowriterDocTab}
                   onOpenDoc={onActivateCowriterFromDoc}
                   onCloseDoc={removeCowriterDoc}
                   onClosePane={exitCowriterLayout}
