@@ -15,7 +15,7 @@ never confuses them:
 
 Wiring (mirrors the flowdoc package, see ``Flops/server.py``):
   * import the ``TOOL_FB_*`` dicts + handlers at server top
-  * ``register_tool("/tools/flowbase", name, TOOL_FB_X, x_handler)`` in
+  * ``register_tool("/tools/flowdoc/base", name, TOOL_FB_X, x_handler)`` in
     ``init_tool_registry()``
   * one ``elif function_name.startswith("flowbase_")`` branch in ``execute_tool``
     that injects request context: ``owner_user_id`` (=user_id), and

@@ -45,7 +45,7 @@ DOMAIN_INFO = {
         "name": "文档同步",
         "description": "将 FlowDoc 同步到第三方平台文档，当前支持飞书云文档。",
     },
-    "/tools/flowbase": {
+    "/tools/flowdoc/base": {
         "name": "FlowBase 结构化数据工具包",
         "description": "轻量结构化数据库（Base → Table → 行，字段有类型）。**当用户/任务需要把数据按字段与行组织、并做筛选排序或分组聚合统计时优先打开**：实验记录与对照（如按日期分组统计 PSNR 均值）、结构化清单、可增量插入与查询的表格数据。支持字段类型 text/number/date/select/link 等，link 跨表引用；建 Base 会在 FlowDoc 树挂一个指针节点。数据存独立 flowbase.db，与文档正文/聊天隔离。",
     },
@@ -184,15 +184,15 @@ PACKAGE_SYSTEM_PROMPTS = {
 - **HTML 注释一般保留**：`<!-- ... -->` 在 FlowDoc 里被当作 markdown 节点保留。除了上面 `flowdoc-*` 系列是协议元数据**严禁删改**外，普通用户注释可以正常增删。
 - **代码块**：用 ``` 围栏，**不要**用 4 空格缩进的代码块（会和列表嵌套混淆）。
 - **分割线**：用 `---`（单独一行）。
-- **多处改动的并发姿势**：在同一个 `tool_calls` 数组里**串行连发多个 `doc_edit_as_md`** 是可以的（gate 在同一 turn 内已 doc_read 过即视为新鲜），但**不要混着 `doc_read` 一起并发**（如 `[edit, read, edit]`），那样第二个 edit 会被 gate 拦截到 fresh-read 之前的状态。原则：要么"一轮 read + 多 edit"连发，要么每个 edit 单独一轮跟 read。\n\n**飞书文档同步**：相关工具在子包 `/tools/flowdoc/sync`（本包打开后自动可用）——feishu_sync_push 推送到某文档配置的全部飞书目标、feishu_sync_list_targets 查目标与状态、feishu_sync_overview 盘点所有配了同步的文档。""",
+- **多处改动的并发姿势**：在同一个 `tool_calls` 数组里**串行连发多个 `doc_edit_as_md`** 是可以的（gate 在同一 turn 内已 doc_read 过即视为新鲜），但**不要混着 `doc_read` 一起并发**（如 `[edit, read, edit]`），那样第二个 edit 会被 gate 拦截到 fresh-read 之前的状态。原则：要么"一轮 read + 多 edit"连发，要么每个 edit 单独一轮跟 read。\n\n**飞书文档同步（在子包里）**：把文档同步/推送到飞书、查看同步状态的工具在**子包 `/tools/flowdoc/sync`**——它会缩进显示在上文「全部可用工具包」列表里本包名下。这些工具**不随本包一起可用**；需要同步或查同步状态时，**先 `open_tool_packages(["/tools/flowdoc/sync"])` 打开该子包**，再调用其中的 `sync_overview`（盘点所有配了同步的文档）、`sync_list_targets`（查某文档的同步目标与状态）、`sync_push`（把某文档推送到它的全部飞书目标，可带 force 强制覆盖）。\n\n**FlowBase 结构化数据（在子包里）**：把数据按字段与行组织、做筛选排序与分组聚合统计（实验记录/对照表、结构化清单、仪表盘等）的工具在**子包 `/tools/flowdoc/base`**——它会缩进显示在上文「全部可用工具包」列表里本包名下。这些工具**不随本包一起可用**；需要建表或增量存查结构化数据时，**先 `open_tool_packages(["/tools/flowdoc/base"])` 打开该子包**，再用其中的 `flowbase_*` 工具（建 Base/表、行的增删改查、仪表盘与 App 等）。""",
     "/tools/flowdoc/sync": """## 文档同步（已打开）
 当前支持飞书云文档，未来可扩展至其他平台。
 把当前 FlowDoc 文档单向同步到飞书云文档（单向 FlowDoc → 飞书，增量优先、必要时全量覆盖）。
-- feishu_sync_list_targets(doc_id)：列出该文档配置的飞书同步目标与状态（推送前先看）。
-- feishu_sync_push(doc_id)：把该文档最新正文推送到它的全部飞书目标；正文由服务端自动导出，无需手动给。
-- feishu_sync_overview()：盘点所有配置了同步的文档。
+- sync_list_targets(doc_id)：列出该文档配置的飞书同步目标与状态（推送前先看）。
+- sync_push(doc_id, force?)：把该文档最新正文推送到它的全部飞书目标；正文由服务端自动导出，无需手动给；飞书端被改过(feishu_drift)时传 force=true 强制覆盖。
+- sync_overview()：盘点所有配置了同步的文档。
 同步目标的添加/授权在 FlowDoc 前端「同步管理」里做，工具侧只做查看与推送。""",
-    "/tools/flowbase": """## FlowBase 结构化数据工具包（已打开）
+    "/tools/flowdoc/base": """## FlowBase 结构化数据工具包（已打开）
 轻量结构化数据库：**Base（容器）→ Table（有 schema 的数据表）→ 行**。数据存独立 `flowbase.db`，与 FlowDoc 正文 / 聊天隔离。建 Base 时会在 FlowDoc 树里挂一个 flowbase 指针节点。
 
 **何时用**：需要把数据**按字段与行**组织、可增量插入、可筛选/排序/分页、可**分组聚合统计**（sum/avg/count/min/max）时。典型：实验记录与对照（按日期分组统计 PSNR 均值）、结构化清单、多次运行结果的累积表。**别**拿它当自由文本笔记（那用 FlowDoc）。
@@ -337,23 +337,17 @@ def register_tool(domain_path: str, tool_name: str, tool_def: dict, handler=None
 
 def get_tools_for_domain(domain_path: str):
     """
-    获取指定路径下的所有工具（litellm 格式）。
+    获取指定路径下的所有工具（litellm 格式）——**精确匹配该 path，不收集子包**。
 
-    嵌套支持：除精确路径外，也收集所有子包（key 以 ``domain_path + "/"`` 为前缀）的工具，
-    这样打开父包 ``/tools/flowdoc`` 即可拿到子包 ``/tools/flowdoc/sync`` 的工具。
-    唯一例外是根导航域 ``/tools``：不做前缀收集，否则会一次性放出全部包的工具、架空按需打开。
+    嵌套约定：子包（如 ``/tools/flowdoc/sync``）的工具只有在该子包路径**被显式打开**后才可用；
+    打开父包 ``/tools/flowdoc`` 只会在「全部可用工具包」列表里露出子包简介，不放出子包工具。
     """
-    dp = (domain_path or "").rstrip("/")
-    prefix = dp + "/"
-    collect_children = dp != "/tools"
     tools = []
-    for path, defs in TOOL_REGISTRY.items():
-        if not isinstance(path, str) or not isinstance(defs, dict):
-            continue
-        if path == domain_path or (collect_children and path.startswith(prefix)):
-            for tool_name, tool_def in defs.items():
-                tool_litellm = {k: v for k, v in tool_def.items() if not k.startswith("_")}
-                tools.append(tool_litellm)
+    defs = TOOL_REGISTRY.get(domain_path)
+    if isinstance(defs, dict):
+        for tool_name, tool_def in defs.items():
+            tool_litellm = {k: v for k, v in tool_def.items() if not k.startswith("_")}
+            tools.append(tool_litellm)
     return tools
 
 def get_tool_handler(domain_path: str, tool_name: str):
