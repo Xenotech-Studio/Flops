@@ -39,15 +39,11 @@ DOMAIN_INFO = {
     },
     "/tools/flowdoc": {
         "name": "FlowDoc 文档工具包",
-        "description": "与 FlowDoc 协作：文档树、录音式写文、读全文；**内嵌文档**用 **doc_create_subdoc**（webpage 等锚点；paper 下富文本须 **doc_paper_create_note_subdoc** / **doc_paper_create_exp_subdoc**）、**doc_manage_subdoc**（删除或 promote 转普通节点）；**paper** 节点用 doc_paper_get_sections / doc_paper_read / doc_paper_bake_html（arxiv HTML 缓存）；从 **PDF URL** 导入为 paper 用 **doc_paper_import_from_pdf_url**（下载后重传 COS，与聊天附件 URL 隔离）。改已有正文以 edit/patch 为主，write 整篇覆盖仅少数例外。写/编前须先 doc_read 同一篇；写成功后下一笔编辑须再读。读完后少铺垫、尽快调工具。需 FlowDoc 与 Redis。",
+        "description": "与 FlowDoc 协作：文档树、录音式写文、读全文；**内嵌文档**用 **doc_create_subdoc**（webpage 等锚点；paper 下富文本须 **doc_paper_create_note_subdoc** / **doc_paper_create_exp_subdoc**）、**doc_manage_subdoc**（删除或 promote 转普通节点）；**paper** 节点用 doc_paper_get_sections / doc_paper_read / doc_paper_bake_html（arxiv HTML 缓存）；从 **PDF URL** 导入为 paper 用 **doc_paper_import_from_pdf_url**（下载后重传 COS，与聊天附件 URL 隔离）。改已有正文以 edit/patch 为主，write 整篇覆盖仅少数例外。写/编前须先 doc_read 同一篇；写成功后下一笔编辑须再读。读完后少铺垫、尽快调工具。**把文档同步/推送到飞书**也在本包：feishu_sync_push 推到某文档配置的全部飞书目标（正文服务端自动导出）、feishu_sync_list_targets 看某文档的同步目标与状态、feishu_sync_overview 盘点所有配了同步的文档；同步目标的添加/授权在 FlowDoc 前端「同步管理」里做。需 FlowDoc 与 Redis。",
     },
     "/tools/flowbase": {
         "name": "FlowBase 结构化数据工具包",
         "description": "轻量结构化数据库（Base → Table → 行，字段有类型）。**当用户/任务需要把数据按字段与行组织、并做筛选排序或分组聚合统计时优先打开**：实验记录与对照（如按日期分组统计 PSNR 均值）、结构化清单、可增量插入与查询的表格数据。支持字段类型 text/number/date/select/link 等，link 跨表引用；建 Base 会在 FlowDoc 树挂一个指针节点。数据存独立 flowbase.db，与文档正文/聊天隔离。",
-    },
-    "/tools/feishu_sync": {
-        "name": "飞书同步工具包",
-        "description": "把 FlowDoc 文档单向同步到飞书云文档（一篇文档可绑多个飞书目标）。**当用户谈到把某篇文档同步/推送到飞书、看同步状态、一键同步时打开**：feishu_sync_list_targets 列出某文档的同步目标与状态；feishu_sync_push 触发把某文档最新正文推送到它的全部飞书目标（正文由服务端从文档导出，无需手动给）；feishu_sync_overview 全局盘点所有配了同步的文档。同步目标的添加/授权在 FlowDoc 前端「同步管理」里做。需 FlowDoc。",
     },
     "/tools/skills": {
         "name": "Skills 工具包",
