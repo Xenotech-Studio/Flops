@@ -312,7 +312,6 @@ from tools.flowdoc.tools import (
 )
 from tools.flowbase.tools import (
     TOOL_FB_BASE_CREATE,
-    TOOL_FB_SEARCH,
     TOOL_FB_CONTENT_LIST,
     TOOL_FB_TABLE_CREATE,
     TOOL_FB_TABLE_DELETE,
@@ -330,7 +329,6 @@ from tools.flowbase.tools import (
     TOOL_FB_APP_EDIT,
     TOOL_FB_APP_DELETE,
     flowbase_base_create_handler,
-    flowbase_search_handler,
     flowbase_content_list_handler,
     flowbase_table_create_handler,
     flowbase_table_delete_handler,
@@ -1509,7 +1507,6 @@ def init_tool_registry():
     # 见 tools/flowbase/client.py）。命名 flowbase_<entity>_<verb>：base / table / table_rows / dashboard
     # + 两个发现工具（动词刻意不同）：search=跨库按属性找 / content_list=单库列所有
     register_tool("/tools/flowdoc/base", "flowbase_base_create", TOOL_FB_BASE_CREATE, flowbase_base_create_handler)
-    register_tool("/tools/flowdoc/base", "flowbase_search", TOOL_FB_SEARCH, flowbase_search_handler)
     register_tool("/tools/flowdoc/base", "flowbase_content_list", TOOL_FB_CONTENT_LIST, flowbase_content_list_handler)
     register_tool("/tools/flowdoc/base", "flowbase_table_create", TOOL_FB_TABLE_CREATE, flowbase_table_create_handler)
     register_tool("/tools/flowdoc/base", "flowbase_table_delete", TOOL_FB_TABLE_DELETE, flowbase_table_delete_handler)

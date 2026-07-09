@@ -7,11 +7,12 @@ via ``tools.flowbase.client`` — the ``base_url`` / ``auth_header`` for that ca
 are injected by the dispatch branch, exactly like the paper tools.
 
 Naming: ``flowbase_<entity>_<verb>`` — entity ∈ base / table / table_rows /
-dashboard, plus two discovery tools with deliberately distinct verbs so the LLM
-never confuses them:
+dashboard. Discovery of a Base is the FlowDoc tree's job (``doc_get_tree``); the
+id an agent gets from the tree (the ``flowbase`` node id) is accepted directly by
+these tools — no separate ``base_id`` lookup needed. To list one Base's contents:
 
-  * ``flowbase_search``       — cross-Base：按 owner_agent / purpose / task 找表（无需 base_id）
-  * ``flowbase_content_list`` — single-Base：列出**某个** Base 里的全部条目（需 base_id）
+  * ``flowbase_content_list`` — list everything inside a Base (accepts its base_id
+    or its FlowDoc tree node id).
 
 Wiring (mirrors the flowdoc package, see ``Flops/server.py``):
   * import the ``TOOL_FB_*`` dicts + handlers at server top
@@ -184,25 +185,6 @@ async def flowbase_base_create_handler(
     base = result.get("base") or {}
     node_id = result.get("flowdoc_item_id")
     return {"success": True, "base_id": base.get("id"), "flowdoc_node_id": node_id, "base": base}
-
-
-async def flowbase_search_handler(
-    *, args: dict, owner_user_id: str, base_url: Optional[str] = None, auth_header: Optional[str] = None, **_ignored
-) -> dict:
-    """Cross-Base discovery: find tables the caller owns by owner_agent / purpose /
-    source_task_id (all optional). Scoped to the caller's own bases. Use
-    ``flowbase_content_list`` instead to list one known Base's contents."""
-    base_id = args.get("base_id")
-    if base_id:
-        await _require_owned_base(str(base_id), owner_user_id, base_url, auth_header)
-    # The /catalog endpoint already scopes to the caller's own bases server-side.
-    entries = await client.query_catalog(
-        base_url, auth_header,
-        base_id=base_id, owner_agent=args.get("owner_agent"), purpose=args.get("purpose"),
-        source_task_id=args.get("source_task_id"),
-        limit=int(args.get("limit", 200)) if args.get("limit") is not None else 200,
-    )
-    return {"success": True, "results": entries}
 
 
 async def flowbase_content_list_handler(
@@ -580,7 +562,6 @@ async def flowbase_app_delete_handler(
 
 _HANDLERS = {
     "flowbase_base_create": flowbase_base_create_handler,
-    "flowbase_search": flowbase_search_handler,
     "flowbase_content_list": flowbase_content_list_handler,
     "flowbase_table_create": flowbase_table_create_handler,
     "flowbase_table_delete": flowbase_table_delete_handler,
@@ -621,6 +602,11 @@ async def execute_flowbase_tool(
 
 
 # ── tool schemas (litellm function defs) ────────────────────────────────────
+
+# Every base_id param also accepts the Base's FlowDoc tree node id (the id an
+# agent gets from doc_get_tree). The server resolves node_id -> base_id via
+# get_base_by_flowdoc_item, so an agent never has to translate it by hand.
+_BASE_ID_DESC = "Base id，或该 Base 在 FlowDoc 树中的节点 id（item_id，来自 doc_get_tree）。"
 
 _FIELD_DEF_DESC = (
     "字段定义列表，每项 {name, type, options?}。type ∈ text/long_text/number/checkbox/"
@@ -681,28 +667,6 @@ TOOL_FB_BASE_CREATE = {
     },
 }
 
-TOOL_FB_SEARCH = {
-    "type": "function",
-    "function": {
-        "name": "flowbase_search",
-        "description": (
-            "【跨 Base 发现】当你**不知道数据在哪个 Base**、想按属性找表时用：按 owner_agent / "
-            "purpose / source_task_id 过滤，返回你自己所有 Base 里匹配的表。"
-            "想列出**某个已知 Base** 里有什么，请改用 flowbase_content_list。"
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "owner_agent": {"type": "string", "description": "按所属 agent 过滤。"},
-                "purpose": {"type": "string", "description": "按用途模糊匹配。"},
-                "source_task_id": {"type": "string", "description": "按来源任务 id 过滤。"},
-                "base_id": {"type": "string", "description": "可选。限定某个 Base。"},
-                "limit": {"type": "integer", "description": "返回上限（默认 200）。"},
-            },
-        },
-    },
-}
-
 # content list ----------------------------------------------------------------
 TOOL_FB_CONTENT_LIST = {
     "type": "function",
@@ -714,11 +678,10 @@ TOOL_FB_CONTENT_LIST = {
             "kind='table' → flowbase_table_* / flowbase_table_rows_*（条目直接带回该表的 field schema）；"
             "kind='dashboard' → flowbase_dashboard_*（只给 name+组件数概览，深读用 flowbase_dashboard_read）；"
             "kind='subdoc' → 用 FlowDoc 工具（非 flowbase）。"
-            "想跨 Base 按属性找表请改用 flowbase_search。"
         ),
         "parameters": {
             "type": "object",
-            "properties": {"base_id": {"type": "string", "description": "Base id。"}},
+            "properties": {"base_id": {"type": "string", "description": _BASE_ID_DESC}},
             "required": ["base_id"],
         },
     },
@@ -733,7 +696,7 @@ TOOL_FB_TABLE_CREATE = {
         "parameters": {
             "type": "object",
             "properties": {
-                "base_id": {"type": "string", "description": "Base id。"},
+                "base_id": {"type": "string", "description": _BASE_ID_DESC},
                 "name": {"type": "string", "description": "表名。"},
                 "schema": {"type": "array", "items": {"type": "object"}, "description": _FIELD_DEF_DESC},
                 "owner_agent": {"type": "string", "description": "可选。目录：所属 agent。"},
@@ -753,7 +716,7 @@ TOOL_FB_TABLE_DELETE = {
         "parameters": {
             "type": "object",
             "properties": {
-                "base_id": {"type": "string", "description": "Base id。"},
+                "base_id": {"type": "string", "description": _BASE_ID_DESC},
                 "table_id": {"type": "string", "description": "表 id。"},
             },
             "required": ["base_id", "table_id"],
@@ -772,7 +735,7 @@ TOOL_FB_TABLE_ALTER_SCHEMA = {
         "parameters": {
             "type": "object",
             "properties": {
-                "base_id": {"type": "string", "description": "Base id。"},
+                "base_id": {"type": "string", "description": _BASE_ID_DESC},
                 "table_id": {"type": "string", "description": "表 id。"},
                 "operations": {
                     "type": "array",
@@ -798,7 +761,7 @@ TOOL_FB_ROWS_INSERT = {
         "parameters": {
             "type": "object",
             "properties": {
-                "base_id": {"type": "string", "description": "Base id。"},
+                "base_id": {"type": "string", "description": _BASE_ID_DESC},
                 "table_id": {"type": "string", "description": "表 id。"},
                 "rows": {
                     "type": "array",
@@ -823,7 +786,7 @@ TOOL_FB_ROWS_QUERY = {
         "parameters": {
             "type": "object",
             "properties": {
-                "base_id": {"type": "string", "description": "Base id。"},
+                "base_id": {"type": "string", "description": _BASE_ID_DESC},
                 "table_id": {"type": "string", "description": "表 id。"},
                 "filters": {"type": "array", "items": {"type": "object"}, "description": _FILTER_DESC},
                 "order_by": {"type": "string", "description": "排序字段 id，可写 \"field desc\"。"},
@@ -876,7 +839,7 @@ TOOL_FB_ROWS_UPDATE = {
         "parameters": {
             "type": "object",
             "properties": {
-                "base_id": {"type": "string", "description": "Base id。"},
+                "base_id": {"type": "string", "description": _BASE_ID_DESC},
                 "table_id": {"type": "string", "description": "表 id。"},
                 "row_id": {"type": "string", "description": "行 id。"},
                 "data": {"type": "object", "description": "要更新的字段 {field_id: value}；null 清空。"},
@@ -897,7 +860,7 @@ TOOL_FB_ROWS_DELETE = {
         "parameters": {
             "type": "object",
             "properties": {
-                "base_id": {"type": "string", "description": "Base id。"},
+                "base_id": {"type": "string", "description": _BASE_ID_DESC},
                 "table_id": {"type": "string", "description": "表 id。"},
                 "row_ids": {"type": "array", "items": {"type": "string"}, "description": "要删的行 id 列表。"},
                 "filters": {"type": "array", "items": {"type": "object"}, "description": _FILTER_DESC},
@@ -919,7 +882,7 @@ TOOL_FB_DASH_CREATE = {
         "parameters": {
             "type": "object",
             "properties": {
-                "base_id": {"type": "string", "description": "Base id。"},
+                "base_id": {"type": "string", "description": _BASE_ID_DESC},
                 "name": {"type": "string", "description": "仪表盘名称。"},
                 "components": {"type": "array", "items": {"type": "object"}, "description": _COMPONENT_DESC},
             },
@@ -939,7 +902,7 @@ TOOL_FB_DASH_READ = {
         "parameters": {
             "type": "object",
             "properties": {
-                "base_id": {"type": "string", "description": "Base id。"},
+                "base_id": {"type": "string", "description": _BASE_ID_DESC},
                 "dashboard_id": {"type": "string", "description": "仪表盘 id。"},
             },
             "required": ["base_id", "dashboard_id"],
@@ -958,7 +921,7 @@ TOOL_FB_DASH_EDIT = {
         "parameters": {
             "type": "object",
             "properties": {
-                "base_id": {"type": "string", "description": "Base id。"},
+                "base_id": {"type": "string", "description": _BASE_ID_DESC},
                 "dashboard_id": {"type": "string", "description": "仪表盘 id。"},
                 "name": {"type": "string", "description": "可选。新名称。"},
                 "components": {"type": "array", "items": {"type": "object"}, "description": "可选。" + _COMPONENT_DESC},
@@ -976,7 +939,7 @@ TOOL_FB_DASH_DELETE = {
         "parameters": {
             "type": "object",
             "properties": {
-                "base_id": {"type": "string", "description": "Base id。"},
+                "base_id": {"type": "string", "description": _BASE_ID_DESC},
                 "dashboard_id": {"type": "string", "description": "仪表盘 id。"},
             },
             "required": ["base_id", "dashboard_id"],
@@ -1017,7 +980,7 @@ TOOL_FB_APP_CREATE = {
         "parameters": {
             "type": "object",
             "properties": {
-                "base_id": {"type": "string", "description": "Base id。"},
+                "base_id": {"type": "string", "description": _BASE_ID_DESC},
                 "name": {"type": "string", "description": "应用名称。"},
                 "source": {"type": "string", "description": _APP_SOURCE_DESC},
                 "runtime": {"type": "string", "description": "可选，默认 'html'（当前仅支持 html）。"},
@@ -1046,7 +1009,7 @@ TOOL_FB_APP_READ = {
         "parameters": {
             "type": "object",
             "properties": {
-                "base_id": {"type": "string", "description": "Base id。"},
+                "base_id": {"type": "string", "description": _BASE_ID_DESC},
                 "app_id": {"type": "string", "description": "app id。"},
             },
             "required": ["base_id", "app_id"],
@@ -1065,7 +1028,7 @@ TOOL_FB_APP_EDIT = {
         "parameters": {
             "type": "object",
             "properties": {
-                "base_id": {"type": "string", "description": "Base id。"},
+                "base_id": {"type": "string", "description": _BASE_ID_DESC},
                 "app_id": {"type": "string", "description": "app id。"},
                 "name": {"type": "string", "description": "可选。新名称。"},
                 "source": {"type": "string", "description": "可选。新的完整 HTML 源码。" + _APP_SOURCE_DESC},
@@ -1084,7 +1047,7 @@ TOOL_FB_APP_DELETE = {
         "parameters": {
             "type": "object",
             "properties": {
-                "base_id": {"type": "string", "description": "Base id。"},
+                "base_id": {"type": "string", "description": _BASE_ID_DESC},
                 "app_id": {"type": "string", "description": "app id。"},
             },
             "required": ["base_id", "app_id"],

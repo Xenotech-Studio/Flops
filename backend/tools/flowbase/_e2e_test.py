@@ -128,13 +128,7 @@ async def main() -> None:
     names = {f["name"] for f in r["table"]["schema"]}
     _assert("已复核" in names and "PSNR(dB)" in names, "field added + renamed")
 
-    print("\n[7] catalog lookup (flowbase_search)")
-    r = await fb("flowbase_search", owner_agent="claude")
-    _assert(any(e["table_id"] == exp_table for e in r["results"]), "search finds table by owner_agent")
-    r = await fb("flowbase_search", source_task_id="task_42")
-    _assert(any(e["table_id"] == exp_table for e in r["results"]), "search finds table by source_task_id")
-
-    print("\n[8] delete rows + guardrail (empty filter rejected)")
+    print("\n[7] delete rows + guardrail (empty filter rejected)")
     d = await fb("flowbase_table_rows_delete", base_id=base_id, table_id=exp_table,
                  filters=[{"field": f_scene, "op": "eq", "value": "garden"}])
     _assert(d["deleted"] == 1, "deleted the single garden row")
