@@ -39,7 +39,7 @@ DOMAIN_INFO = {
     },
     "/tools/flowdoc": {
         "name": "FlowDoc 文档工具包",
-        "description": "与 FlowDoc 协作：文档树、录音式写文、读全文；**内嵌文档**用 **doc_create_subdoc**（webpage 等锚点；paper 下富文本须 **doc_paper_create_note_subdoc** / **doc_paper_create_exp_subdoc**）、**doc_manage_subdoc**（删除或 promote 转普通节点）；**paper** 节点用 doc_paper_get_sections / doc_paper_read / doc_paper_bake_html（arxiv HTML 缓存）；从 **PDF URL** 导入为 paper 用 **doc_paper_import_from_pdf_url**（下载后重传 COS，与聊天附件 URL 隔离）。改已有正文以 edit/patch 为主，write 整篇覆盖仅少数例外。写/编前须先 doc_read 同一篇；写成功后下一笔编辑须再读。读完后少铺垫、尽快调工具。需 FlowDoc 与 Redis。",
+        "description": "与 FlowDoc 协作：文档树、录音式写文、读全文；**内嵌文档**用 **doc_create_subdoc**（webpage 等锚点）、**doc_manage_subdoc**（删除或 promote 转普通节点）。改已有正文以 edit/patch 为主，write 整篇覆盖仅少数例外。写/编前须先 doc_read 同一篇；写成功后下一笔编辑须再读。读完后少铺垫、尽快调工具。需 FlowDoc 与 Redis。",
     },
     "/tools/flowdoc/sync": {
         "name": "文档同步",
@@ -48,6 +48,10 @@ DOMAIN_INFO = {
     "/tools/flowdoc/base": {
         "name": "FlowBase 结构化数据工具包",
         "description": "轻量结构化数据库（Base → Table → 行，字段有类型）。**当用户/任务需要把数据按字段与行组织、并做筛选排序或分组聚合统计时优先打开**：实验记录与对照（如按日期分组统计 PSNR 均值）、结构化清单、可增量插入与查询的表格数据。支持字段类型 text/number/date/select/link 等，link 跨表引用；建 Base 会在 FlowDoc 树挂一个指针节点。数据存独立 flowbase.db，与文档正文/聊天隔离。",
+    },
+    "/tools/flowdoc/paper": {
+        "name": "论文工具",
+        "description": "处理 FlowDoc 里 paper 类型节点：读论文章节与正文、从 PDF URL / arxiv 导入为 paper、在 paper 下建 NOTE/EXP 富文本子文档。",
     },
     "/tools/skills": {
         "name": "Skills 工具包",
@@ -135,8 +139,7 @@ PACKAGE_SYSTEM_PROMPTS = {
 **新建文件夹**：用 **`doc_create_folder`**（`name`、可选 **`parent_id`**；根下可省略 parent_id）。
 **改 meta（标题等，不动正文）**：用 **`doc_update_meta`**（`item_id` + 至少一个 meta 字段；当前只支持 `title`）。改文档名 / 文件夹名都走这把；正文相关动作仍走 read / edit / write / patch。
 **编辑**：`doc_edit_as_md` 单次替换；多处改动**连发多次** `doc_edit_as_md`（不再提供批量工具）。两种模式二选一：**精确模式** 传 `old_string`（短小局部编辑首选，必须**逐字符**复自最近 doc_read）；**锚点模式** 传 `prefix` + `suffix`（大段重写首选，服务端唯一锁定 `[prefix..suffix]` **含两端**整段后替换，中间不用 1:1 复述；每端建议 ≥30 字 / 跨 ≥1 换行；多匹配会拒绝并回报候选位置）。**锚点关键约束**：`prefix` 必须**严格出现在 `suffix` 之前**且不重叠；把 suffix 字面塞到 prefix 末尾 = 自我撞死（服务端识别后退化按 prefix 单段替换 + warnings 提示，属失误姿势）。**Open-ended 哨兵**：`prefix=\"<<BOF>>\"` = 从文档开头开始；`suffix=\"<<EOF>>\"` = 一直替换到文档末尾。两者只能取一边（同时用 = 整篇覆盖，应改用 `doc_write_as_md`）。服务端对 `old_string` / `prefix` / `suffix` 都做有界容错（弯直引号、换行、NBSP、零宽与常见全半角标点等），仍以 read 正文为准。
-**内嵌文档（subdoc）**：挂在锚点 `meta.subdocs`，侧栏不单独列出。**新建**：普通锚点（如 **webpage**）用 **`doc_create_subdoc`**（`parent_id`、`subdoc_type`：document/webpage/transcription/paper，可选 `name`）。**paper 下富文本**必须用 **`doc_paper_create_note_subdoc`** / **`doc_paper_create_exp_subdoc`**（固定 NOTE / EXP 稿，与客户端一致；勿对 paper 用 `doc_create_subdoc` 建 document）。**删除或转为树中普通文档**（少见）：**`doc_manage_subdoc`**（`subdoc_id`、`action`：`delete` | `promote_to_tree`）。
-**Paper（论文）**：树中类型为 paper 的节点**不要**用 `doc_read`（那是富文本 Markdown）。须 `doc_paper_get_sections` 取章节结构（仅已缓存 HTML）；若 `error_code=html_not_cached` 则 `doc_paper_bake_html` 抓取后再读。无 HTML 版时 `no_html_available`。读正文用 `doc_paper_read`（可 `section_id` / `outline_index` / `section_path` 如 [\"3\",\"2\"]）。**从 PDF URL（含聊天 COS 附件）新建 paper**：`doc_paper_import_from_pdf_url`（服务端重新上传 COS 后再绑定 pdf_url，勿把附件 URL 当最终论文 URL）。
+**内嵌文档（subdoc）**：挂在锚点 `meta.subdocs`，侧栏不单独列出。**新建**：普通锚点（如 **webpage**）用 **`doc_create_subdoc`**（`parent_id`、`subdoc_type`：document/webpage/transcription/paper，可选 `name`）。**删除或转为树中普通文档**（少见）：**`doc_manage_subdoc`**（`subdoc_id`、`action`：`delete` | `promote_to_tree`）。
 
 ---
 
@@ -184,7 +187,12 @@ PACKAGE_SYSTEM_PROMPTS = {
 - **HTML 注释一般保留**：`<!-- ... -->` 在 FlowDoc 里被当作 markdown 节点保留。除了上面 `flowdoc-*` 系列是协议元数据**严禁删改**外，普通用户注释可以正常增删。
 - **代码块**：用 ``` 围栏，**不要**用 4 空格缩进的代码块（会和列表嵌套混淆）。
 - **分割线**：用 `---`（单独一行）。
-- **多处改动的并发姿势**：在同一个 `tool_calls` 数组里**串行连发多个 `doc_edit_as_md`** 是可以的（gate 在同一 turn 内已 doc_read 过即视为新鲜），但**不要混着 `doc_read` 一起并发**（如 `[edit, read, edit]`），那样第二个 edit 会被 gate 拦截到 fresh-read 之前的状态。原则：要么"一轮 read + 多 edit"连发，要么每个 edit 单独一轮跟 read。\n\n**飞书文档同步（在子包里）**：把文档同步/推送到飞书、查看同步状态的工具在**子包 `/tools/flowdoc/sync`**——它会缩进显示在上文「全部可用工具包」列表里本包名下。这些工具**不随本包一起可用**；需要同步或查同步状态时，**先 `open_tool_packages(["/tools/flowdoc/sync"])` 打开该子包**，再调用其中的 `sync_overview`（盘点所有配了同步的文档）、`sync_list_targets`（查某文档的同步目标与状态）、`sync_push`（把某文档推送到它的全部飞书目标，可带 force 强制覆盖）。\n\n**FlowBase 结构化数据（在子包里）**：把数据按字段与行组织、做筛选排序与分组聚合统计（实验记录/对照表、结构化清单、仪表盘等）的工具在**子包 `/tools/flowdoc/base`**——它会缩进显示在上文「全部可用工具包」列表里本包名下。这些工具**不随本包一起可用**；需要建表或增量存查结构化数据时，**先 `open_tool_packages(["/tools/flowdoc/base"])` 打开该子包**，再用其中的 `flowbase_*` 工具（建 Base/表、行的增删改查、仪表盘与 App 等）。""",
+- **多处改动的并发姿势**：在同一个 `tool_calls` 数组里**串行连发多个 `doc_edit_as_md`** 是可以的（gate 在同一 turn 内已 doc_read 过即视为新鲜），但**不要混着 `doc_read` 一起并发**（如 `[edit, read, edit]`），那样第二个 edit 会被 gate 拦截到 fresh-read 之前的状态。原则：要么"一轮 read + 多 edit"连发，要么每个 edit 单独一轮跟 read。\n\n**飞书文档同步（在子包里）**：把文档同步/推送到飞书、查看同步状态的工具在**子包 `/tools/flowdoc/sync`**——它会缩进显示在上文「全部可用工具包」列表里本包名下。这些工具**不随本包一起可用**；需要同步或查同步状态时，**先 `open_tool_packages(["/tools/flowdoc/sync"])` 打开该子包**，再调用其中的 `sync_overview`（盘点所有配了同步的文档）、`sync_list_targets`（查某文档的同步目标与状态）、`sync_push`（把某文档推送到它的全部飞书目标，可带 force 强制覆盖）。\n\n**FlowBase 结构化数据（在子包里）**：把数据按字段与行组织、做筛选排序与分组聚合统计（实验记录/对照表、结构化清单、仪表盘等）的工具在**子包 `/tools/flowdoc/base`**——它会缩进显示在上文「全部可用工具包」列表里本包名下。这些工具**不随本包一起可用**；需要建表或增量存查结构化数据时，**先 `open_tool_packages(["/tools/flowdoc/base"])` 打开该子包**，再用其中的 `flowbase_*` 工具（建 Base/表、行的增删改查、仪表盘与 App 等）。\n\n**论文（在子包里）**：处理 FlowDoc 里 paper 类型节点（读论文章节/正文、从 PDF/arxiv 导入、paper 下 NOTE/EXP 富文本子文档）的工具在**子包 `/tools/flowdoc/paper`**——它会缩进显示在上文「全部可用工具包」列表里本包名下。这些工具**不随本包一起可用**；处理论文时**先 `open_tool_packages(["/tools/flowdoc/paper"])` 打开该子包**，再用其中的 `doc_paper_*` 工具。""",
+    "/tools/flowdoc/paper": """## 论文工具（已打开）
+处理 FlowDoc 树里类型为 **paper** 的节点（论文阅读 / 导入 / 富文本批注）。
+**读论文**：paper 节点**不要**用 `doc_read`（那是富文本 Markdown）。须 `doc_paper_get_sections` 取章节结构（仅已缓存 HTML）；若 `error_code=html_not_cached` 则 `doc_paper_bake_html` 抓取后再读；无 HTML 版时 `no_html_available`。读正文用 `doc_paper_read`（可传 `section_id` / `outline_index` / `section_path`）。
+**导入新 paper**：从 PDF URL（含聊天 COS 附件）用 `doc_paper_import_from_pdf_url`（服务端重新上传 COS 后再绑定 pdf_url，勿把附件 URL 当最终论文 URL）；从 arxiv 用 `doc_paper_import_from_arxiv`。
+**paper 下富文本子文档**：必须用 `doc_paper_create_note_subdoc` / `doc_paper_create_exp_subdoc`（固定 NOTE / EXP 稿，与客户端一致；勿对 paper 用父包的 `doc_create_subdoc` 建 document）。""",
     "/tools/flowdoc/sync": """## 文档同步（已打开）
 当前支持飞书云文档，未来可扩展至其他平台。
 把当前 FlowDoc 文档单向同步到飞书云文档（单向 FlowDoc → 飞书，增量优先、必要时全量覆盖）。
