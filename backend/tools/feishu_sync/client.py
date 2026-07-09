@@ -80,7 +80,8 @@ async def list_targets(base_url: Optional[str], auth_header: Optional[str], doc_
 
 
 async def push_all(
-    base_url: Optional[str], auth_header: Optional[str], doc_id: str, *, content: str, title: str = ""
+    base_url: Optional[str], auth_header: Optional[str], doc_id: str, *,
+    content: str, title: str = "", force: bool = False,
 ) -> dict:
     """POST /sync/{doc_id}/push-all —— 把 markdown 正文推送到该文档的全部同步目标。"""
     did = str(doc_id or "").strip()
@@ -90,7 +91,7 @@ async def push_all(
         "format": "markdown",
         "content": content if isinstance(content, str) else "",
         "title": title or "",
-        "force": False,
+        "force": bool(force),
         "incremental": True,
     }
     data = await _call("POST", base_url, auth_header, f"/{did}/push-all", json_body=body)
