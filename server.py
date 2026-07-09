@@ -349,7 +349,7 @@ from tools.flowbase.tools import (
     flowbase_app_delete_handler,
     execute_flowbase_tool,
 )
-from tools.feishu_sync.tools import (
+from tools.flowdoc.tools import (
     TOOL_FEISHU_SYNC_LIST_TARGETS,
     TOOL_FEISHU_SYNC_PUSH,
     TOOL_FEISHU_SYNC_OVERVIEW,
@@ -1528,9 +1528,9 @@ def init_tool_registry():
     register_tool("/tools/flowbase", "flowbase_app_delete", TOOL_FB_APP_DELETE, flowbase_app_delete_handler)
 
     # 飞书同步工具包
-    register_tool("/tools/feishu_sync", "feishu_sync_list_targets", TOOL_FEISHU_SYNC_LIST_TARGETS, feishu_sync_list_targets_handler)
-    register_tool("/tools/feishu_sync", "feishu_sync_push", TOOL_FEISHU_SYNC_PUSH, feishu_sync_push_handler)
-    register_tool("/tools/feishu_sync", "feishu_sync_overview", TOOL_FEISHU_SYNC_OVERVIEW, feishu_sync_overview_handler)
+    register_tool("/tools/flowdoc", "feishu_sync_list_targets", TOOL_FEISHU_SYNC_LIST_TARGETS, feishu_sync_list_targets_handler)
+    register_tool("/tools/flowdoc", "feishu_sync_push", TOOL_FEISHU_SYNC_PUSH, feishu_sync_push_handler)
+    register_tool("/tools/flowdoc", "feishu_sync_overview", TOOL_FEISHU_SYNC_OVERVIEW, feishu_sync_overview_handler)
 
     # 临时流式测试工具（需打开「开发/测试工具包」/tools/dev）
     register_tool(
