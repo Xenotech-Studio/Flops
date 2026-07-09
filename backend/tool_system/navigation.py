@@ -80,6 +80,11 @@ async def open_tool_packages_handler(package_paths, user_id: str, conversation_i
     opened_set = {p.strip() for p in opened if isinstance(p, str) and p.strip()}
     for p in normalized:
         opened_set.add(p)
+        # 嵌套：打开父包时把已注册的全部子包路径一并打开（前缀约定）
+        child_prefix = p.rstrip("/") + "/"
+        for reg_path in TOOL_REGISTRY:
+            if isinstance(reg_path, str) and reg_path.startswith(child_prefix):
+                opened_set.add(reg_path)
 
     opened_sorted = sorted(opened_set)
     conversation["opened_tool_packages"] = opened_sorted
@@ -129,6 +134,9 @@ async def close_tool_packages_handler(package_paths, user_id: str, conversation_
     opened_set = {p for p in opened if isinstance(p, str) and p.strip()}
     for p in normalized:
         opened_set.discard(p)
+        # 嵌套：关父包时按前缀连带关闭其子包
+        child_prefix = p.rstrip("/") + "/"
+        opened_set = {x for x in opened_set if not x.startswith(child_prefix)}
 
     opened_sorted = sorted(opened_set)
     conversation["opened_tool_packages"] = opened_sorted
