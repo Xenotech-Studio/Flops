@@ -210,11 +210,10 @@ PACKAGE_SYSTEM_PROMPTS = {
 - **link**：`options.table_id` 指向**同一 Base 内另一张表**，值存被引用行的 `row_id`。被引用行删除时，引用它的 link 格会**自动清空**（级联置空）。
 - **formula**：`options.formula_expression` 以 `{字段名}` 引用其它字段，支持 + - * / 括号与 SUM/AVG/COUNT/MIN/MAX；值由系统物化、只读。
 
-**工具（18 个，命名即层级 `flowbase_<实体>_<动作>`）**：
+**工具（17 个，命名即层级 `flowbase_<实体>_<动作>`）**：
 - **Base**：`flowbase_base_create`（建 Base，返回 base_id + 挂 FlowDoc 指针节点）
-- **发现（两个动词刻意不同，别混）**：
-  - `flowbase_search`：**跨 Base**、你**不知道在哪个 Base** 时，按 owner_agent/purpose/source_task_id 找表
-  - `flowbase_content_list(base_id)`：**单个已知 Base** 内列出全部条目（表/仪表盘/内嵌文档混排）。每条带 `kind`，其值即下一步工具前缀：`table`→`flowbase_table_*`（条目直接带回该表 schema）、`dashboard`→`flowbase_dashboard_*`、`subdoc`→FlowDoc 工具
+- **发现**：Base 就是 FlowDoc 树上的一种文档节点，用 `doc_get_tree` 找它（按名字/位置）；拿到的树节点 id 可**直接**传给下面任何 `base_id` 参数，无需换算。
+  - `flowbase_content_list(base_id)`：列出**某个 Base** 内全部条目（表/仪表盘/内嵌文档混排；`base_id` 接受 Base id 或其 FlowDoc 树节点 id）。每条带 `kind`，其值即下一步工具前缀：`table`→`flowbase_table_*`（条目直接带回该表 schema）、`dashboard`→`flowbase_dashboard_*`、`subdoc`→FlowDoc 工具
 - **Table**：`flowbase_table_create`（建表含初始 schema）/ `flowbase_table_delete` / `flowbase_table_alter_schema`（add/rename/update/delete/reorder 字段；op 粒度，rename 保数据+改公式、delete 拦截被依赖字段）
 - **行数据**：`flowbase_table_rows_insert`（批量，每行 {field_id: value}）/ `flowbase_table_rows_query`（filters + order_by + 分页 + fields 投影；**给 group_by/aggregate 转聚合**返回 groups）/ `flowbase_table_rows_update`（{field_id: value}，null 清空）/ `flowbase_table_rows_delete`（row_ids 或 filters，空 filters 拒绝防误删）
 - **Dashboard**：`flowbase_dashboard_create`（给 components 即可，后端自动排版网格）/ `flowbase_dashboard_read`（一次返回配置 + 各组件算好的聚合数据）/ `flowbase_dashboard_edit`（改名 / 整块替换 components）/ `flowbase_dashboard_delete`
@@ -228,9 +227,9 @@ PACKAGE_SYSTEM_PROMPTS = {
 - `FlowBaseSDK.dashboard(名).list()` / `.results()`（读仪表盘配置 + 算好的聚合）
 表名/仪表盘名由父页锁定在本 Base 内解析，跨 Base 无法访问。**写操作（insert/update/delete）一律不暴露，SDK 只读**。查询用 field id（先 `list()` 或 `flowbase_app_read` 拿）。iframe 高度自动测量。
 
-**典型闭环**：`base_create` → `table_create` → `table_rows_insert` → `table_rows_query`（查/聚合）→ `dashboard_create`（把聚合做成看板）或 `app_create`（做定制界面）。要知道某 Base 里有什么就 `content_list`；忘了表在哪个 Base 就 `search`。
+**典型闭环**：`base_create` → `table_create` → `table_rows_insert` → `table_rows_query`（查/聚合）→ `dashboard_create`（把聚合做成看板）或 `app_create`（做定制界面）。要知道某 Base 里有什么就 `content_list`；要找是哪个 Base 就用 `doc_get_tree` 在树里按名字找，拿到的节点 id 直接传给 `base_id`。
 
-**配额**：单 Base 最多 50 张表、单表最多 10 万行、单 Base 最多 50 个仪表盘、50 个 app，超出会明确报错。建表时可带 `owner_agent` / `purpose` / `source_task_id` 写入目录，方便日后用 `flowbase_search` 检索。""",
+**配额**：单 Base 最多 50 张表、单表最多 10 万行、单 Base 最多 50 个仪表盘、50 个 app，超出会明确报错。""",
     "/tools/skills": """
 ## Skills 工具包（已打开）
 
