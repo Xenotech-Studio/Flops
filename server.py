@@ -1456,26 +1456,26 @@ def init_tool_registry():
     _ = TOOL_DOC_PATCH_AS_MD, doc_patch_as_md_handler  # 保留导入以便快速回插
     register_tool("/tools/flowdoc", "doc_attach_file_from_url", TOOL_DOC_ATTACH_FILE_FROM_URL, doc_attach_file_from_url_handler)
     register_tool(
-        "/tools/flowdoc",
+        "/tools/flowdoc/paper",
         "doc_paper_get_sections",
         TOOL_DOC_PAPER_GET_SECTIONS,
         doc_paper_get_sections_handler,
     )
-    register_tool("/tools/flowdoc", "doc_paper_read", TOOL_DOC_PAPER_READ, doc_paper_read_handler)
+    register_tool("/tools/flowdoc/paper", "doc_paper_read", TOOL_DOC_PAPER_READ, doc_paper_read_handler)
     register_tool(
-        "/tools/flowdoc",
+        "/tools/flowdoc/paper",
         "doc_paper_bake_html",
         TOOL_DOC_PAPER_BAKE_HTML,
         doc_paper_bake_html_handler,
     )
     register_tool(
-        "/tools/flowdoc",
+        "/tools/flowdoc/paper",
         "doc_paper_import_from_pdf_url",
         TOOL_DOC_PAPER_IMPORT_FROM_PDF_URL,
         doc_paper_import_from_pdf_url_handler,
     )
     register_tool(
-        "/tools/flowdoc",
+        "/tools/flowdoc/paper",
         "doc_paper_import_from_arxiv",
         TOOL_DOC_PAPER_IMPORT_FROM_ARXIV,
         doc_paper_import_from_arxiv_handler,
@@ -1493,13 +1493,13 @@ def init_tool_registry():
         doc_manage_subdoc_handler,
     )
     register_tool(
-        "/tools/flowdoc",
+        "/tools/flowdoc/paper",
         "doc_paper_create_note_subdoc",
         TOOL_DOC_PAPER_CREATE_NOTE_SUBDOC,
         doc_paper_create_note_subdoc_handler,
     )
     register_tool(
-        "/tools/flowdoc",
+        "/tools/flowdoc/paper",
         "doc_paper_create_exp_subdoc",
         TOOL_DOC_PAPER_CREATE_EXP_SUBDOC,
         doc_paper_create_exp_subdoc_handler,
