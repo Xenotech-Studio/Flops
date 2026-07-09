@@ -1778,7 +1778,7 @@ html[data-theme="dark"] .cowriter-doc-pane-close:hover {
 }
 
 /* FlowBase（多维表格）：原生渲染，顶缘让开悬浮顶栏（圆角卡片 + 文档 tab），
-   顶留白与富文本/Paper 用同一变量（单文档 64px；有 tab 92px），子 .flowbase-view 填满其余高度 */
+   子 .flowbase-view 填满其余高度 */
 .cowriter-doc-pane-body--flowbase {
   position: relative;
   display: flex;
@@ -1786,7 +1786,10 @@ html[data-theme="dark"] .cowriter-doc-pane-close:hover {
   flex: 1;
   min-height: 0;
   overflow: hidden;
-  padding-top: var(--cowriter-rich-editor-content-inset-top, 64px);
+  /* 让开绝对定位的文档切换 tab 行：它从 --cowriter-doc-bar-inset(14px) 起排、tab 胶囊约 30px 高
+     （见 .cowriter-doc-tab-segment「30px 高」注释）→ 底缘落在 ~44px；再留 ~12px 呼吸间距 = 56px。
+     flowbase 无富文本 toolbar，故不套用富文本/Paper 的 64/92px 顶留白（对 flowbase 偏大）。 */
+  padding-top: calc(var(--cowriter-doc-bar-inset, 14px) + var(--cowriter-doc-tab-capsule-height, 28px) + 14px);
 }
 
 .cowriter-doc-pane-body--paper .paper-editor-wrapper {
