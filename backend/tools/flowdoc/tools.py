@@ -1988,7 +1988,7 @@ _FEISHU_STATUS_CN = {"ok": "已同步", "syncing": "同步中", "error": "失败
 TOOL_FEISHU_SYNC_LIST_TARGETS = {
     "type": "function",
     "function": {
-        "name": "feishu_sync_list_targets",
+        "name": "sync_list_targets",
         "description": (
             "列出某篇 FlowDoc 文档配置的**飞书同步目标**（一篇文档可绑多个飞书云文档）。"
             "每个目标返回：飞书文档链接、所用飞书账号、最近同步状态（已同步/同步中/失败/未同步）、"
@@ -2010,7 +2010,7 @@ TOOL_FEISHU_SYNC_LIST_TARGETS = {
 TOOL_FEISHU_SYNC_PUSH = {
     "type": "function",
     "function": {
-        "name": "feishu_sync_push",
+        "name": "sync_push",
         "description": (
             "把某篇 FlowDoc 文档的**最新正文推送到它配置的全部飞书同步目标**（单向 FlowDoc → 飞书，"
             "增量优先、必要时全量覆盖）。正文由服务端从该文档导出为 Markdown 后推送，无需手动提供内容。"
@@ -2033,7 +2033,7 @@ TOOL_FEISHU_SYNC_PUSH = {
 TOOL_FEISHU_SYNC_OVERVIEW = {
     "type": "function",
     "function": {
-        "name": "feishu_sync_overview",
+        "name": "sync_overview",
         "description": (
             "查看**同步概览**：列出所有配置了飞书同步目标的 FlowDoc 文档，每篇含标题、同步目标数量、"
             "聚合状态、最近同步时间。用于全局盘点哪些文档设了同步、整体状态如何。无参数。"
@@ -2043,7 +2043,7 @@ TOOL_FEISHU_SYNC_OVERVIEW = {
 }
 
 
-async def feishu_sync_list_targets_handler(
+async def sync_list_targets_handler(
     *, args: dict, base_url=None, auth_header=None, **_ignored
 ) -> dict:
     doc_id = str((args or {}).get("doc_id") or "").strip()
@@ -2075,7 +2075,7 @@ async def feishu_sync_list_targets_handler(
     }
 
 
-async def feishu_sync_push_handler(
+async def sync_push_handler(
     *, args: dict, base_url=None, auth_header=None, **_ignored
 ) -> dict:
     doc_id = str((args or {}).get("doc_id") or "").strip()
@@ -2116,7 +2116,7 @@ async def feishu_sync_push_handler(
     }
 
 
-async def feishu_sync_overview_handler(
+async def sync_overview_handler(
     *, args: dict, base_url=None, auth_header=None, **_ignored
 ) -> dict:
     docs = await _feishu_get_overview(base_url, auth_header)
@@ -2139,14 +2139,14 @@ async def feishu_sync_overview_handler(
 
 
 _FEISHU_HANDLERS = {
-    "feishu_sync_list_targets": feishu_sync_list_targets_handler,
-    "feishu_sync_push": feishu_sync_push_handler,
-    "feishu_sync_overview": feishu_sync_overview_handler,
+    "sync_list_targets": sync_list_targets_handler,
+    "sync_push": sync_push_handler,
+    "sync_overview": sync_overview_handler,
 }
 
 
-async def execute_feishu_sync_tool(function_name, args, *, base_url=None, auth_header=None) -> dict:
-    """分发一次 ``feishu_sync_*`` 工具调用（工具函数名不变，故分发仍按 function_name）。
+async def execute_sync_tool(function_name, args, *, base_url=None, auth_header=None) -> dict:
+    """分发一次 ``sync_*`` 工具调用（工具函数名不变，故分发仍按 function_name）。
     client 抛出的 ValueError（含 ApiError）转成 {"success": False, "error": ...}。"""
     handler = _FEISHU_HANDLERS.get(function_name)
     if handler is None:
