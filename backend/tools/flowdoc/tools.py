@@ -2015,7 +2015,8 @@ TOOL_FEISHU_SYNC_PUSH = {
             "把某篇 FlowDoc 文档的**最新正文推送到它配置的全部飞书同步目标**（单向 FlowDoc → 飞书，"
             "增量优先、必要时全量覆盖）。正文由服务端从该文档导出为 Markdown 后推送，无需手动提供内容。"
             "该文档若尚未配置任何同步目标，会返回提示（先在 FlowDoc 前端「同步管理」里添加目标）。"
-            "返回每个目标的成功/失败情况。"
+            "若某目标在飞书端于上次同步后被改过，会返回 feishu_drift 并拒绝覆盖以防丢失飞书侧改动；"
+            "用户确认要覆盖时传 force=true 强制推送。返回每个目标的成功/失败情况。"
         ),
         "parameters": {
             "type": "object",
@@ -2023,6 +2024,12 @@ TOOL_FEISHU_SYNC_PUSH = {
                 "doc_id": {
                     "type": "string",
                     "description": "要推送的 FlowDoc 文档 id。",
+                },
+                "force": {
+                    "type": "boolean",
+                    "description": "强制覆盖飞书端改动。默认 false：遇到 feishu_drift（飞书端被改过）会拒绝以防丢失。"
+                    "仅在用户明确确认要用 FlowDoc 正文覆盖飞书端改动时置 true。",
+                    "default": False,
                 },
             },
             "required": ["doc_id"],
@@ -2101,7 +2108,8 @@ async def sync_push_handler(
     if not isinstance(markdown, str) or not markdown.strip():
         return {"success": False, "error": "文档正文为空，已跳过（避免用空内容覆盖飞书文档）。"}
 
-    result = await _feishu_push_all(base_url, auth_header, doc_id, content=markdown, title="")
+    force = bool((args or {}).get("force") or False)
+    result = await _feishu_push_all(base_url, auth_header, doc_id, content=markdown, title="", force=force)
     total = result.get("total", len(targets))
     succeeded = result.get("succeeded", 0)
     failed = result.get("failed", 0)
