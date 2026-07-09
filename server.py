@@ -349,6 +349,15 @@ from tools.flowbase.tools import (
     flowbase_app_delete_handler,
     execute_flowbase_tool,
 )
+from tools.feishu_sync.tools import (
+    TOOL_FEISHU_SYNC_LIST_TARGETS,
+    TOOL_FEISHU_SYNC_PUSH,
+    TOOL_FEISHU_SYNC_OVERVIEW,
+    feishu_sync_list_targets_handler,
+    feishu_sync_push_handler,
+    feishu_sync_overview_handler,
+    execute_feishu_sync_tool,
+)
 from tools.stream_test import typer_test_handler, progress_test_handler, generate_article_test_handler
 from llm_system.prompts import (
     build_chat_system_prompt_content,
@@ -1517,6 +1526,11 @@ def init_tool_registry():
     register_tool("/tools/flowbase", "flowbase_app_read", TOOL_FB_APP_READ, flowbase_app_read_handler)
     register_tool("/tools/flowbase", "flowbase_app_edit", TOOL_FB_APP_EDIT, flowbase_app_edit_handler)
     register_tool("/tools/flowbase", "flowbase_app_delete", TOOL_FB_APP_DELETE, flowbase_app_delete_handler)
+
+    # 飞书同步工具包
+    register_tool("/tools/feishu_sync", "feishu_sync_list_targets", TOOL_FEISHU_SYNC_LIST_TARGETS, feishu_sync_list_targets_handler)
+    register_tool("/tools/feishu_sync", "feishu_sync_push", TOOL_FEISHU_SYNC_PUSH, feishu_sync_push_handler)
+    register_tool("/tools/feishu_sync", "feishu_sync_overview", TOOL_FEISHU_SYNC_OVERVIEW, feishu_sync_overview_handler)
 
     # 临时流式测试工具（需打开「开发/测试工具包」/tools/dev）
     register_tool(
@@ -3989,6 +4003,19 @@ async def execute_tool(
                 api_key = _get_litellm_api_key(model_id)
                 result = await generate_article_test_handler(
                     topic=topic, stream_sink=stream_sink, model_id=model_id, api_key=api_key
+                )
+            elif function_name.startswith("feishu_sync_"):
+                # 飞书同步工具：base_url/auth_header 转发到 flowdoc-server 的 /api/feishu/sync/*
+                # （见 tools/feishu_sync/client.py），与 flowbase / paper 工具同构。推送时正文由
+                # 服务端从该文档导出 Markdown（crawl_export_doc），无需手动提供。
+                fs_base_url, fs_auth_header = _get_flowdoc_config(
+                    user_id, conversation_id, flops_authorization=flops_authorization
+                )
+                result = await execute_feishu_sync_tool(
+                    function_name,
+                    arguments if isinstance(arguments, dict) else {},
+                    base_url=fs_base_url,
+                    auth_header=fs_auth_header,
                 )
             elif function_name.startswith("flowbase_"):
                 # FlowBase 数据工具：owner_user_id（=user_id）做归属校验；base_url/auth_header
