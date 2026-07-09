@@ -14,23 +14,61 @@ _MEMORY_DEDUPE_MIN_UNIT_CHARS = 28
 _MEMORY_DEDUPE_MIN_SUBSTRING_CHARS = 36
 
 
-def format_available_packages_block(catalog: List[Dict[str, str]]) -> str:
+def format_available_packages_block(catalog: List[Dict[str, str]], opened_packages=None) -> str:
     """
-    格式化为「全部可用工具包」列表块（【全部可用工具包】+ 每行以 - 开头、项之间空行）。
-    放在简报之前、其余全部内容之后，由 server 拼进单条 system。
+    格式化「全部可用工具包」列表块（动态 + 层级）。
+
+    顶层包始终显示；子包（其父路径也是已注册包）**仅当父包在 opened_packages 中时**才显示，
+    并以每层加 2 空格的缩进挂在父包下方，体现父子层级。父子关系按路径前缀约定：path 去掉最后
+    一个 ``/段`` 即父路径，若父路径也在 catalog 中则为父子。
     """
     if not catalog:
         return ""
-    lines = ["【全部可用工具包】", ""]  # 标题后空一行
+    opened = {str(x).strip() for x in (opened_packages or []) if str(x).strip()}
+    by_path = {}
+    order = []
     for p in catalog:
-        path = p.get("path", "")
+        path = str(p.get("path") or "").strip()
+        if not path:
+            continue
+        by_path[path] = p
+        order.append(path)
+
+    def parent_of(path):
+        if "/" not in path.strip("/"):
+            return None
+        par = path.rsplit("/", 1)[0]
+        return par if par in by_path else None
+
+    children = {}
+    for path in order:
+        par = parent_of(path)
+        if par is not None:
+            children.setdefault(par, []).append(path)
+
+    lines = ["【全部可用工具包】", ""]
+
+    def emit(path, indent):
+        p = by_path[path]
         name = p.get("name", path)
         desc = (p.get("description") or "").strip()
+        pad = " " * indent
         if desc:
-            lines.append(f"    - {path}（{name}）：{desc}")
+            lines.append(f"{pad}- {path}（{name}）：{desc}")
         else:
-            lines.append(f"    - {path}（{name}）")
-        lines.append("")  # 每项后空一行
+            lines.append(f"{pad}- {path}（{name}）")
+        lines.append("")
+
+    def emit_subtree(path, indent):
+        emit(path, indent)
+        if path in opened:  # 父包已打开才展开其子包
+            for c in children.get(path, []):
+                emit_subtree(c, indent + 2)
+
+    for path in order:
+        if parent_of(path) is None:  # 顶层包始终显示
+            emit_subtree(path, 4)
+
     return "\n".join(lines).rstrip()
 
 
@@ -581,7 +619,10 @@ def build_chat_system_platform_tail(
     return (
         build_system_prompt_plain_text(package_catalog=package_catalog, glossary=gl)
         + "\n\n"
-        + format_available_packages_block(package_catalog)
+        + format_available_packages_block(
+            package_catalog,
+            runtime_dict.get("opened_tool_packages") if isinstance(runtime_dict, dict) else None,
+        )
         + ("\n\n" + skill_block if skill_block else "")
         + "\n\n\n\nFlops 当前运行时上下文（只读，供查表使用）：\n\n"
         + format_runtime_context_for_llm(

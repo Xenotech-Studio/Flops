@@ -39,7 +39,11 @@ DOMAIN_INFO = {
     },
     "/tools/flowdoc": {
         "name": "FlowDoc 文档工具包",
-        "description": "与 FlowDoc 协作：文档树、录音式写文、读全文；**内嵌文档**用 **doc_create_subdoc**（webpage 等锚点；paper 下富文本须 **doc_paper_create_note_subdoc** / **doc_paper_create_exp_subdoc**）、**doc_manage_subdoc**（删除或 promote 转普通节点）；**paper** 节点用 doc_paper_get_sections / doc_paper_read / doc_paper_bake_html（arxiv HTML 缓存）；从 **PDF URL** 导入为 paper 用 **doc_paper_import_from_pdf_url**（下载后重传 COS，与聊天附件 URL 隔离）。改已有正文以 edit/patch 为主，write 整篇覆盖仅少数例外。写/编前须先 doc_read 同一篇；写成功后下一笔编辑须再读。读完后少铺垫、尽快调工具。**把文档同步/推送到飞书**也在本包：feishu_sync_push 推到某文档配置的全部飞书目标（正文服务端自动导出）、feishu_sync_list_targets 看某文档的同步目标与状态、feishu_sync_overview 盘点所有配了同步的文档；同步目标的添加/授权在 FlowDoc 前端「同步管理」里做。需 FlowDoc 与 Redis。",
+        "description": "与 FlowDoc 协作：文档树、录音式写文、读全文；**内嵌文档**用 **doc_create_subdoc**（webpage 等锚点；paper 下富文本须 **doc_paper_create_note_subdoc** / **doc_paper_create_exp_subdoc**）、**doc_manage_subdoc**（删除或 promote 转普通节点）；**paper** 节点用 doc_paper_get_sections / doc_paper_read / doc_paper_bake_html（arxiv HTML 缓存）；从 **PDF URL** 导入为 paper 用 **doc_paper_import_from_pdf_url**（下载后重传 COS，与聊天附件 URL 隔离）。改已有正文以 edit/patch 为主，write 整篇覆盖仅少数例外。写/编前须先 doc_read 同一篇；写成功后下一笔编辑须再读。读完后少铺垫、尽快调工具。需 FlowDoc 与 Redis。",
+    },
+    "/tools/flowdoc/feishu_sync": {
+        "name": "飞书同步",
+        "description": "把 FlowDoc 文档单向同步到飞书云文档。feishu_sync_push 推送某文档到它配置的全部飞书目标（正文服务端自动导出）；feishu_sync_list_targets 看某文档的同步目标与状态；feishu_sync_overview 盘点所有配了同步的文档。同步目标的添加/授权在 FlowDoc 前端「同步管理」里做。",
     },
     "/tools/flowbase": {
         "name": "FlowBase 结构化数据工具包",
@@ -180,7 +184,13 @@ PACKAGE_SYSTEM_PROMPTS = {
 - **HTML 注释一般保留**：`<!-- ... -->` 在 FlowDoc 里被当作 markdown 节点保留。除了上面 `flowdoc-*` 系列是协议元数据**严禁删改**外，普通用户注释可以正常增删。
 - **代码块**：用 ``` 围栏，**不要**用 4 空格缩进的代码块（会和列表嵌套混淆）。
 - **分割线**：用 `---`（单独一行）。
-- **多处改动的并发姿势**：在同一个 `tool_calls` 数组里**串行连发多个 `doc_edit_as_md`** 是可以的（gate 在同一 turn 内已 doc_read 过即视为新鲜），但**不要混着 `doc_read` 一起并发**（如 `[edit, read, edit]`），那样第二个 edit 会被 gate 拦截到 fresh-read 之前的状态。原则：要么"一轮 read + 多 edit"连发，要么每个 edit 单独一轮跟 read。""",
+- **多处改动的并发姿势**：在同一个 `tool_calls` 数组里**串行连发多个 `doc_edit_as_md`** 是可以的（gate 在同一 turn 内已 doc_read 过即视为新鲜），但**不要混着 `doc_read` 一起并发**（如 `[edit, read, edit]`），那样第二个 edit 会被 gate 拦截到 fresh-read 之前的状态。原则：要么"一轮 read + 多 edit"连发，要么每个 edit 单独一轮跟 read。\n\n**飞书文档同步**：相关工具在子包 `/tools/flowdoc/feishu_sync`（本包打开后自动可用）——feishu_sync_push 推送到某文档配置的全部飞书目标、feishu_sync_list_targets 查目标与状态、feishu_sync_overview 盘点所有配了同步的文档。""",
+    "/tools/flowdoc/feishu_sync": """## 飞书同步（已打开）
+把当前 FlowDoc 文档单向同步到飞书云文档（单向 FlowDoc → 飞书，增量优先、必要时全量覆盖）。
+- feishu_sync_list_targets(doc_id)：列出该文档配置的飞书同步目标与状态（推送前先看）。
+- feishu_sync_push(doc_id)：把该文档最新正文推送到它的全部飞书目标；正文由服务端自动导出，无需手动给。
+- feishu_sync_overview()：盘点所有配置了同步的文档。
+同步目标的添加/授权在 FlowDoc 前端「同步管理」里做，工具侧只做查看与推送。""",
     "/tools/flowbase": """## FlowBase 结构化数据工具包（已打开）
 轻量结构化数据库：**Base（容器）→ Table（有 schema 的数据表）→ 行**。数据存独立 `flowbase.db`，与 FlowDoc 正文 / 聊天隔离。建 Base 时会在 FlowDoc 树里挂一个 flowbase 指针节点。
 
@@ -326,23 +336,23 @@ def register_tool(domain_path: str, tool_name: str, tool_def: dict, handler=None
 
 def get_tools_for_domain(domain_path: str):
     """
-    获取指定路径下的所有工具（litellm 格式）
-    
-    Args:
-        domain_path: 路径，如 "/tools" 或 "/tools/planning"
-    
-    Returns:
-        list: litellm 工具定义列表
+    获取指定路径下的所有工具（litellm 格式）。
+
+    嵌套支持：除精确路径外，也收集所有子包（key 以 ``domain_path + "/"`` 为前缀）的工具，
+    这样打开父包 ``/tools/flowdoc`` 即可拿到子包 ``/tools/flowdoc/feishu_sync`` 的工具。
+    唯一例外是根导航域 ``/tools``：不做前缀收集，否则会一次性放出全部包的工具、架空按需打开。
     """
+    dp = (domain_path or "").rstrip("/")
+    prefix = dp + "/"
+    collect_children = dp != "/tools"
     tools = []
-    
-    # 获取当前路径下的工具
-    if domain_path in TOOL_REGISTRY:
-        for tool_name, tool_def in TOOL_REGISTRY[domain_path].items():
-            # 移除内部字段，只返回 litellm 需要的格式
-            tool_litellm = {k: v for k, v in tool_def.items() if not k.startswith("_")}
-            tools.append(tool_litellm)
-    
+    for path, defs in TOOL_REGISTRY.items():
+        if not isinstance(path, str) or not isinstance(defs, dict):
+            continue
+        if path == domain_path or (collect_children and path.startswith(prefix)):
+            for tool_name, tool_def in defs.items():
+                tool_litellm = {k: v for k, v in tool_def.items() if not k.startswith("_")}
+                tools.append(tool_litellm)
     return tools
 
 def get_tool_handler(domain_path: str, tool_name: str):
