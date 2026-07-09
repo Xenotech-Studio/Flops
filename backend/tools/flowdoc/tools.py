@@ -36,6 +36,7 @@ _DOC_TYPE_CN = {
     "paper": "论文",
     "transcription": "转写",
     "webpage": "网页",
+    "flowbase": "多维表格",
 }
 
 
@@ -211,7 +212,7 @@ TOOL_DOC_GET_TREE = {
     "type": "function",
     "function": {
         "name": "doc_get_tree",
-        "description": "获取当前用户在 FlowDoc 中的文档树，返回**类似 Linux tree 的文本**（与 Planning 包任务树风格一致：├── / └── / │），便于浏览层级。每行含节点类型（文件夹/文档/论文/转写/网页）、名称、**完整节点 id**（FlowDoc 一般为 12 位十六进制；**论文 paper** 用 doc_paper_get_sections / doc_paper_read / doc_paper_bake_html，其余类型 doc_read 等）、以及文档「空」标记与最近更新时间等摘要。**不再返回整棵树的原始 JSON**。",
+        "description": "获取当前用户在 FlowDoc 中的文档树，返回**类似 Linux tree 的文本**（与 Planning 包任务树风格一致：├── / └── / │），便于浏览层级。每行含节点类型（文件夹/文档/论文/转写/网页/多维表格）、名称、**完整节点 id**（FlowDoc 一般为 12 位十六进制；**论文 paper** 用 doc_paper_get_sections / doc_paper_read / doc_paper_bake_html；**多维表格 flowbase** 用 flowbase_content_list（把节点 id 当 base_id 直接传）查看其表/仪表盘，再用 flowbase_table_rows_query 等读数据，**切勿对多维表格用 doc_read**；其余类型 doc_read 等）、以及文档「空」标记与最近更新时间等摘要。**不再返回整棵树的原始 JSON**。",
         "parameters": {
             "type": "object",
             "properties": {
@@ -1185,6 +1186,23 @@ async def doc_read_handler(
     headless: bool = True,
 ) -> dict:
     """通过爬取前端 export 页面获取文档的 Markdown 内容。"""
+    # 安全网：多维表格(flowbase) 节点没有 Yjs 正文（数据在独立的 flowbase.db），
+    # 爬 export 页只会得到空内容让 agent 空转。命中就直接指路到 flowbase 工具，
+    # 而不是返回一篇空文档。best-effort：取节点类型失败就照常走爬取，不影响普通文档。
+    try:
+        item = await get_item(base_url, auth_header, doc_id)
+    except Exception:
+        item = None
+    if item and str(item.get("type") or "") == "flowbase":
+        return {
+            "ok": False,
+            "type": "flowbase",
+            "message": (
+                "这是一个多维表格（FlowBase），不是普通文档，没有可读的 Markdown 正文。"
+                f"请改用 flowbase_content_list（base_id 直接传本节点 id：{doc_id}）列出它的表/仪表盘，"
+                "再用 flowbase_table_rows_query 读行数据。"
+            ),
+        }
     access_token = _extract_access_token(auth_header)
     return await crawl_export_doc(base_url, doc_id, access_token, timeout_ms=timeout_ms, headless=headless)
 
