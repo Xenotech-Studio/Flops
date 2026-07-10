@@ -1443,7 +1443,27 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     if (!hydrate && (!Number.isFinite(seq) || seq <= cowriterLayoutSeqRef.current)) return hydrateDone();
     const layout = payload?.layout;
     if (!layout || typeof layout !== 'object') return hydrateDone();
-    const mode = String(layout.layout_mode || '').trim();
+    // 服务端 cowriter_layout 已改 per-mode 分桶（无 layout_mode 字段，各 mode 一个子对象）。
+    // Web 仅有 cowriter 一档，故把分桶归一成 cowriter 单槽形态后复用下面既有逻辑；
+    // 旧单槽格式 / 工具驱动 SSE delta 仍带 layout_mode，原样使用（向后兼容）。
+    const rawLayoutMode = typeof layout.layout_mode === 'string' ? layout.layout_mode.trim() : '';
+    let mode;
+    let cwDocIds;
+    let cwActiveDocId;
+    let cwFocus;
+    if (rawLayoutMode) {
+      mode = rawLayoutMode;
+      cwDocIds = layout.doc_ids;
+      cwActiveDocId = layout.active_doc_id;
+      cwFocus = layout.focus;
+    } else {
+      const cw = layout.cowriter && typeof layout.cowriter === 'object' ? layout.cowriter : null;
+      const hasCw = cw && Array.isArray(cw.doc_ids) && cw.doc_ids.length > 0;
+      mode = String(layout.active_mode || '') === 'cowriter' && hasCw ? 'cowriter' : 'default';
+      cwDocIds = cw?.doc_ids;
+      cwActiveDocId = cw?.active_doc_id;
+      cwFocus = cw?.focus;
+    }
     if (mode === 'default') {
       cowriterLayoutApplyGenRef.current += 1;
       if (Number.isFinite(seq)) cowriterLayoutSeqRef.current = seq;
@@ -1457,8 +1477,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
 
     const myGen = ++cowriterLayoutApplyGenRef.current;
     const run = async () => {
-      const rawIds = Array.isArray(layout.doc_ids) ? layout.doc_ids : [];
-      const activeRaw = String(layout.active_doc_id || '').trim();
+      const rawIds = Array.isArray(cwDocIds) ? cwDocIds : [];
+      const activeRaw = String(cwActiveDocId || '').trim();
       const cid = String(conversationIdRef.current || '').trim();
 
       // 先用 raw doc_ids 同步铺出文档区骨架：拿到会话 meta 就知道左边要显示 cowriter、几个文档，
@@ -1500,7 +1520,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       } else {
         setCowriterPendingSubdocTab(null);
       }
-      const fo = focusOptionsFromServerFocus(layout.focus);
+      const fo = focusOptionsFromServerFocus(cwFocus);
       const fd = String(focusDocId || activeDocId || '').trim();
       if (fo && fd) {
         cowriterFocusAnchorSeqRef.current += 1;

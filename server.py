@@ -262,7 +262,7 @@ from conversation_system.store import (
     save_merged_conversation,
     update_root_meta_active_summary_id,
 )
-from llm_system.cowriter_layout import apply_cowriter_layout_after_flowdoc_tool
+from llm_system.cowriter_layout import apply_cowriter_layout_after_flowdoc_tool, bucketize_cowriter_layout
 from tools.flowdoc.client import get_item as flowdoc_client_get_item
 from tools.flowdoc.paper_tools import (
     TOOL_DOC_PAPER_BAKE_HTML,
@@ -16586,17 +16586,19 @@ async def post_conversation_cowriter_layout(
     if not conv:
         raise HTTPException(status_code=404, detail="Conversation not found")
     layout_mode = str(body.get("layout_mode") or body.get("layoutMode") or "default").strip().lower()
-    if layout_mode not in ("default", "cowriter"):
+    if layout_mode not in ("default", "cowriter", "coplanner", "cocoder"):
         layout_mode = "default"
     seq = int(conv.get("cowriter_layout_seq") or 0) + 1
     conv["cowriter_layout_seq"] = seq
+    # per-mode 分桶：各 mode 的布局互不覆盖。旧单槽格式经 bucketize 迁移后再改。
+    bucket = bucketize_cowriter_layout(conv.get("cowriter_layout"))
     if layout_mode == "default":
-        conv["cowriter_layout"] = {
-            "layout_mode": "default",
-            "doc_ids": [],
-            "active_doc_id": None,
-        }
-    else:
+        # 退出布局：只清「当前活跃 mode」的子桶（不动其它 mode 的保存态），active 归 default。
+        prev_active = str(bucket.get("active_mode") or "").strip().lower()
+        if prev_active in ("cowriter", "coplanner", "cocoder"):
+            bucket.pop(prev_active, None)
+        bucket["active_mode"] = "default"
+    elif layout_mode == "cowriter":
         ids_raw = body.get("doc_ids") if isinstance(body.get("doc_ids"), list) else body.get("cowriterDocIds")
         if not isinstance(ids_raw, list):
             ids_raw = []
@@ -16606,15 +16608,35 @@ async def post_conversation_cowriter_layout(
             doc_ids.append(active)
         if not active and doc_ids:
             active = doc_ids[0]
-        layout: Dict[str, Any] = {
-            "layout_mode": "cowriter",
-            "doc_ids": doc_ids,
-            "active_doc_id": active or None,
-        }
-        focus = body.get("focus")
-        if isinstance(focus, dict) and focus:
-            layout["focus"] = focus
-        conv["cowriter_layout"] = layout
+        if not doc_ids:
+            # 空列表 = 关掉了最后一个文档：清 cowriter 子桶并退回 default。
+            bucket.pop("cowriter", None)
+            bucket["active_mode"] = "default"
+        else:
+            slot: Dict[str, Any] = {"doc_ids": doc_ids, "active_doc_id": active or None}
+            focus = body.get("focus")
+            if isinstance(focus, dict) and focus:
+                slot["focus"] = focus
+            bucket["cowriter"] = slot
+            bucket["active_mode"] = "cowriter"
+    else:
+        # coplanner / cocoder：多项目布局（project_ids / active_project_id）。
+        ids_raw = body.get("project_ids") if isinstance(body.get("project_ids"), list) else body.get("projectIds")
+        if not isinstance(ids_raw, list):
+            ids_raw = []
+        proj_ids = list(dict.fromkeys([str(x).strip() for x in ids_raw if str(x).strip()]))
+        active = str(body.get("active_project_id") or body.get("activeProjectId") or "").strip()
+        if active and active not in proj_ids:
+            proj_ids.append(active)
+        if not active and proj_ids:
+            active = proj_ids[0]
+        if not proj_ids:
+            bucket.pop(layout_mode, None)
+            bucket["active_mode"] = "default"
+        else:
+            bucket[layout_mode] = {"project_ids": proj_ids, "active_project_id": active or None}
+            bucket["active_mode"] = layout_mode
+    conv["cowriter_layout"] = bucket
     conv["updated_at"] = datetime.now().isoformat()
     # 布局同步只动 cowriter_layout(+seq+updated_at) 这几个 meta 字段；原 save_merged_conversation
     # 会把全部消息全量重写（加密大会话约 3s+）。改 meta-only patch（带 change-guard）。
