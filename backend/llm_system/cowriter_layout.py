@@ -141,6 +141,39 @@ def _focus_from_patch(parsed_args: Dict[str, Any], result: Dict[str, Any]) -> Op
     return foc if foc else None
 
 
+_LAYOUT_MODES = ("cowriter", "coplanner", "cocoder")
+
+
+def bucketize_cowriter_layout(prev: Any) -> Dict[str, Any]:
+    """把 cowriter_layout 归一成 per-mode 分桶结构（幂等）。
+
+    - 旧单槽格式（带 ``layout_mode`` 字段）：按 layout_mode 迁到对应 mode key；
+      layout_mode=default/未知则整槽视作已退出（空分桶）。
+    - 已是分桶（或缺省）：仅保留已知 mode 子桶 + active_mode，浅拷贝。
+
+    结构：``{"active_mode": "cowriter"|"coplanner"|"cocoder"|"default",
+             "cowriter": {...}, "coplanner": {...}, "cocoder": {...}}``（各 mode 子桶可缺省）。
+    """
+    if not isinstance(prev, dict):
+        return {"active_mode": "default"}
+    # 旧单槽：带 layout_mode
+    if "layout_mode" in prev:
+        mode = str(prev.get("layout_mode") or "").strip().lower()
+        if mode in _LAYOUT_MODES:
+            slot = {k: v for k, v in prev.items() if k != "layout_mode"}
+            return {"active_mode": mode, mode: slot}
+        return {"active_mode": "default"}
+    # 已分桶
+    out: Dict[str, Any] = {}
+    am = str(prev.get("active_mode") or "").strip().lower()
+    out["active_mode"] = am if am in _LAYOUT_MODES else "default"
+    for m in _LAYOUT_MODES:
+        v = prev.get(m)
+        if isinstance(v, dict):
+            out[m] = v
+    return out
+
+
 def apply_cowriter_layout_after_flowdoc_tool(
     conversation: Dict[str, Any],
     conversation_id: str,
@@ -173,10 +206,12 @@ def apply_cowriter_layout_after_flowdoc_tool(
     if not doc_id:
         return None
 
-    prev = conversation.get("cowriter_layout")
+    # 分桶结构：工具驱动只写 cowriter 子桶，保留 coplanner/cocoder 等其它 mode 的数据。
+    bucket = bucketize_cowriter_layout(conversation.get("cowriter_layout"))
     prev_ids: List[str] = []
-    if isinstance(prev, dict) and str(prev.get("layout_mode") or "") == "cowriter":
-        raw = prev.get("doc_ids")
+    prev_cw = bucket.get("cowriter")
+    if isinstance(prev_cw, dict):
+        raw = prev_cw.get("doc_ids")
         if isinstance(raw, list):
             prev_ids = [str(x).strip() for x in raw if str(x).strip()]
 
@@ -189,18 +224,20 @@ def apply_cowriter_layout_after_flowdoc_tool(
 
     seq = int(conversation.get("cowriter_layout_seq") or 0) + 1
     conversation["cowriter_layout_seq"] = seq
-    layout: Dict[str, Any] = {
-        "layout_mode": "cowriter",
+    slot: Dict[str, Any] = {
         "doc_ids": new_ids,
         "active_doc_id": doc_id,
     }
     if focus:
-        layout["focus"] = focus
-    conversation["cowriter_layout"] = layout
+        slot["focus"] = focus
+    bucket["cowriter"] = slot
+    bucket["active_mode"] = "cowriter"
+    conversation["cowriter_layout"] = bucket
 
+    # SSE 事件仍走单模式 delta 形态（带 layout_mode）：前端 SSE 分支不变，只处理 cowriter 一档。
     return {
         "type": "cowriter_layout",
         "conversation_id": conversation_id,
         "seq": seq,
-        "layout": layout,
+        "layout": {"layout_mode": "cowriter", **slot},
     }
