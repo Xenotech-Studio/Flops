@@ -16613,7 +16613,8 @@ async def post_conversation_cowriter_layout(
         prev_active = str(bucket.get("active_mode") or "").strip().lower()
         if prev_active in ("cowriter", "coplanner", "cocoder"):
             bucket.pop(prev_active, None)
-        bucket["active_mode"] = "default"
+        _remaining = [k for k in ("cowriter", "coplanner", "cocoder") if isinstance(bucket.get(k), dict) and bucket.get(k)]
+        bucket["active_mode"] = _remaining[0] if _remaining else "default"
     elif layout_mode == "cowriter":
         ids_raw = body.get("doc_ids") if isinstance(body.get("doc_ids"), list) else body.get("cowriterDocIds")
         if not isinstance(ids_raw, list):
@@ -16627,7 +16628,8 @@ async def post_conversation_cowriter_layout(
         if not doc_ids:
             # 空列表 = 关掉了最后一个文档：清 cowriter 子桶并退回 default。
             bucket.pop("cowriter", None)
-            bucket["active_mode"] = "default"
+            _remaining = [k for k in ("cowriter", "coplanner", "cocoder") if isinstance(bucket.get(k), dict) and bucket.get(k)]
+            bucket["active_mode"] = _remaining[0] if _remaining else "default"
         else:
             slot: Dict[str, Any] = {"doc_ids": doc_ids, "active_doc_id": active or None}
             focus = body.get("focus")
@@ -16648,7 +16650,8 @@ async def post_conversation_cowriter_layout(
             active = proj_ids[0]
         if not proj_ids:
             bucket.pop(layout_mode, None)
-            bucket["active_mode"] = "default"
+            _remaining = [k for k in ("cowriter", "coplanner", "cocoder") if isinstance(bucket.get(k), dict) and bucket.get(k)]
+            bucket["active_mode"] = _remaining[0] if _remaining else "default"
         else:
             bucket[layout_mode] = {"project_ids": proj_ids, "active_project_id": active or None}
             bucket["active_mode"] = layout_mode
