@@ -16592,6 +16592,22 @@ async def post_conversation_cowriter_layout(
     conv["cowriter_layout_seq"] = seq
     # per-mode 分桶：各 mode 的布局互不覆盖。旧单槽格式经 bucketize 迁移后再改。
     bucket = bucketize_cowriter_layout(conv.get("cowriter_layout"))
+    if body.get("mode_only") and layout_mode in ("cowriter", "coplanner", "cocoder"):
+        # 只切 active_mode（胶囊切换），不带 doc_ids/project_ids，不能当成「清空该 mode 桶」。
+        # 目标桶已有内容才切过去；否则保持原样（不误删、不误建空桶）。
+        if isinstance(bucket.get(layout_mode), dict) and bucket.get(layout_mode):
+            bucket["active_mode"] = layout_mode
+        conv["cowriter_layout"] = bucket
+        conv["updated_at"] = datetime.now().isoformat()
+        patch_conversation_root_meta(
+            redis_client_user, key,
+            {
+                "cowriter_layout": conv["cowriter_layout"],
+                "cowriter_layout_seq": seq,
+                "updated_at": conv["updated_at"],
+            },
+        )
+        return {"ok": True, "cowriter_layout_seq": seq, "cowriter_layout": conv.get("cowriter_layout")}
     if layout_mode == "default":
         # 退出布局：只清「当前活跃 mode」的子桶（不动其它 mode 的保存态），active 归 default。
         prev_active = str(bucket.get("active_mode") or "").strip().lower()
