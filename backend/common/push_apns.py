@@ -190,6 +190,7 @@ async def send_apns(
     badge: Optional[int] = None,
     push_type: str = "alert",  # alert | background | voip ...
     priority: int = 10,        # 10 立即送达；5 节能
+    apns_topic: Optional[str] = None,  # 非空时覆盖 cfg.bundle_id 作 apns-topic
 ) -> Dict[str, Any]:
     """单条 APNs 推送。返回 {ok, status, apns_id, reason}。
 
@@ -213,7 +214,7 @@ async def send_apns(
 
     headers = {
         "authorization": f"bearer {_get_apns_jwt(cfg)}",
-        "apns-topic": cfg.bundle_id,
+        "apns-topic": (apns_topic or "").strip() or cfg.bundle_id,
         "apns-push-type": push_type,
         "apns-priority": str(priority),
     }
@@ -282,6 +283,7 @@ def _save_user_token(
     env: str,
     device_name: Optional[str],
     ua: Optional[str],
+    topic: Optional[str] = None,
 ) -> Dict[str, Any]:
     meta: Dict[str, Any] = {
         "env": env,
@@ -291,6 +293,8 @@ def _save_user_token(
         meta["device_name"] = device_name
     if ua:
         meta["ua"] = ua
+    if topic:
+        meta["topic"] = topic
     r.hset(_redis_hash_key(user_id), device_token, json.dumps(meta, ensure_ascii=False))
     return meta
 
@@ -431,6 +435,7 @@ async def push_event(
             title=title,
             body=body,
             payload_extra=payload_extra,
+            apns_topic=meta.get("topic"),
         )
         if r_send.get("status") == 410 or (r_send.get("reason") or "").lower() == "unregistered":
             _delete_user_token(redis_client, user_id, token_hex)
@@ -467,6 +472,7 @@ def register_push_apns_routes(
         env = (body.get("env") or "").strip().lower()
         device_name = body.get("device_name") or None
         ua = body.get("ua") or None
+        topic = (body.get("topic") or "").strip() or None
 
         if not device_token or len(device_token) < 32:
             raise HTTPException(status_code=400, detail="invalid device_token")
@@ -477,7 +483,7 @@ def register_push_apns_routes(
         meta = _save_user_token(
             r, user_id,
             device_token=device_token, env=env,
-            device_name=device_name, ua=ua,
+            device_name=device_name, ua=ua, topic=topic,
         )
         logger.info("[apns] registered user=%s env=%s token=%s...", user_id, env, device_token[:8])
         return {"ok": True, "meta": meta}
@@ -571,6 +577,7 @@ def register_push_apns_routes(
                 env=env,
                 title=title,
                 body=text,
+                apns_topic=meta.get("topic"),
             )
             # 410 Unregistered → 自动清理失效 token，调用方下次登记可以发新 token
             if r_send.get("status") == 410 or (r_send.get("reason") or "").lower() == "unregistered":
