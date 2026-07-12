@@ -227,7 +227,7 @@ PACKAGE_SYSTEM_PROMPTS = {
 - `FlowBaseSDK.dashboard(名).list()` / `.results()`（读仪表盘配置 + 算好的聚合）
 表名/仪表盘名由父页锁定在本 Base 内解析，跨 Base 无法访问。**写操作（insert/update/delete）一律不暴露，SDK 只读**。查询用 field id（先 `list()` 或 `flowbase_app_read` 拿）。iframe 高度自动测量。
 
-**设备与安全区**：沙箱内 `env(safe-area-inset-*)` 恒 0、`window.devicePixelRatio` 不可信，别用；设备/安全区信息已由父页注入——CSS 走 `--fb-*` 变量（如 `var(--fb-safe-area-bottom, 0px)`、`--fb-safe-area-top/left/right`、`--fb-status-bar-height`、`--fb-home-indicator-height`、`--fb-keyboard-height`、`--fb-pixel-ratio`、`--fb-env`），JS 走 `FlowBaseSDK.device`（`.get()` 同步取快照、`.onChange(cb)` 订阅变化）。写全屏/贴边/吸底 app 时**必须适配安全区**（内边距读上述变量，别硬编码像素；`--fb-env` 仅供调试，勿据它分两套布局）。
+**设备与安全区**：沙箱内 `env(safe-area-inset-*)` 恒 0、`window.devicePixelRatio` 不可信，别用。父页分三层投递设备/安全区信息：①CSS 变量 `--fb-*`（`--fb-safe-area-top/right/bottom/left`、`--fb-status-bar-height`、`--fb-home-indicator-height`、`--fb-keyboard-height`、`--fb-pixel-ratio`、`--fb-env`），CSS 里用 `var(--fb-safe-area-bottom, 0px)`；②JS `FlowBaseSDK.device`（`.get()` 同步取快照、`.onChange(cb)` 订阅变化）；③**默认已自动给 `<html>` 贴上下安全区 padding**——状态栏 / home indicator 免手动处理，多数竖屏 app 什么都不用写就已避让，`<body>` 不动、视觉自由。想要全出血 / 自定义留白的 app 一行 CSS 即可解除：`html { padding: 0 !important; }` 或 `:root { --fb-safe-area-top: 0px !important; --fb-safe-area-bottom: 0px !important; }`。**左右安全区、键盘高度不自动处理**，需要时自己读 `--fb-safe-area-left/right`、`--fb-keyboard-height` 适配；一律别硬编码像素；`--fb-env` 仅供调试，勿据它分两套布局。
 
 **典型闭环**：`base_create` → `table_create` → `table_rows_insert` → `table_rows_query`（查/聚合）→ `dashboard_create`（把聚合做成看板）或 `app_create`（做定制界面）。要知道某 Base 里有什么就 `content_list`；要找是哪个 Base 就用 `doc_get_tree` 在树里按名字找，拿到的节点 id 直接传给 `base_id`。
 
