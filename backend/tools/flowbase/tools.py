@@ -468,7 +468,7 @@ _APP_SOURCE_MAX = 200_000  # refuse pathological blobs (~200KB of HTML/JS)
 
 def _normalize_app_config(
     *, source: Any, runtime: Any = None, permissions: Any = None,
-    tables_declared: Any = None, base: Optional[dict] = None,
+    tables_declared: Any = None, platform: Any = None, base: Optional[dict] = None,
 ) -> dict:
     """Coerce Agent-supplied app fields into the stored ``config`` shape.
     ``source`` is the raw HTML document string; ``permissions`` is a small policy
@@ -479,6 +479,9 @@ def _normalize_app_config(
     cfg: dict = {"source": src, "sdk_version": 1}
     rt = str(runtime or "html").strip().lower()
     cfg["runtime"] = rt if rt in ("html",) else "html"
+    # target platform for the rendered app (drives safe-area / device shim). Default web.
+    plat = str(platform or "web").strip().lower()
+    cfg["platform"] = plat if plat in ("web", "mobile") else "web"
     perms = permissions if isinstance(permissions, dict) else {}
     # MVP: writes are never exposed to the SDK. Persist the flag verbatim for
     # forward-compat, but the frontend bridge hard-denies writes regardless.
@@ -500,6 +503,7 @@ async def flowbase_app_create_handler(
         runtime=args.get("runtime"),
         permissions=args.get("permissions"),
         tables_declared=args.get("tables_declared"),
+        platform=args.get("platform"),
         base=base,
     )
     app = await client.create_app(base_url, auth_header, base["id"], name, cfg)
@@ -531,18 +535,19 @@ async def flowbase_app_edit_handler(
     kwargs: dict = {}
     if name is not None and str(name).strip():
         kwargs["name"] = str(name)
-    if args.get("source") is not None or args.get("permissions") is not None:
+    if args.get("source") is not None or args.get("permissions") is not None or args.get("platform") is not None:
         cur = dict(app.get("config") or {})
         cfg = _normalize_app_config(
             source=args["source"] if args.get("source") is not None else cur.get("source"),
             runtime=args.get("runtime") or cur.get("runtime"),
             permissions=args["permissions"] if args.get("permissions") is not None else cur.get("permissions"),
             tables_declared=args.get("tables_declared") if args.get("tables_declared") is not None else cur.get("tables_declared"),
+            platform=args["platform"] if args.get("platform") is not None else cur.get("platform"),
             base=base,
         )
         kwargs["config"] = cfg
     if not kwargs:
-        raise ValueError("provide name and/or source/permissions")
+        raise ValueError("provide name and/or source/permissions/platform")
     updated = await client.update_app(base_url, auth_header, base["id"], app["id"], **kwargs)
     return {"success": True, "app": updated}
 
@@ -968,6 +973,11 @@ _APP_SOURCE_DESC = (
     ".then(r=>{out.textContent='总步数 '+(r.groups?.[0]?.aggregates?.s ?? r.rows?.[0]?.field_步数)}).catch(e=>out.textContent='err '+e.message)</script>"
 )
 
+_APP_PLATFORM_DESC = (
+    "可选，目标平台：'web'（默认）或 'mobile'。决定渲染态的设备/安全区适配"
+    "（mobile 下父页会注入真机安全区并默认给 app 自动内缩）。不确定就省略（按 web）。"
+)
+
 TOOL_FB_APP_CREATE = {
     "type": "function",
     "function": {
@@ -984,6 +994,7 @@ TOOL_FB_APP_CREATE = {
                 "name": {"type": "string", "description": "应用名称。"},
                 "source": {"type": "string", "description": _APP_SOURCE_DESC},
                 "runtime": {"type": "string", "description": "可选，默认 'html'（当前仅支持 html）。"},
+                "platform": {"type": "string", "enum": ["web", "mobile"], "description": _APP_PLATFORM_DESC},
                 "permissions": {
                     "type": "object",
                     "description": "可选权限位。MVP 阶段写操作一律不暴露，此项保留但 write 恒被前端拒绝。",
@@ -1032,6 +1043,7 @@ TOOL_FB_APP_EDIT = {
                 "app_id": {"type": "string", "description": "app id。"},
                 "name": {"type": "string", "description": "可选。新名称。"},
                 "source": {"type": "string", "description": "可选。新的完整 HTML 源码。" + _APP_SOURCE_DESC},
+                "platform": {"type": "string", "enum": ["web", "mobile"], "description": _APP_PLATFORM_DESC},
                 "permissions": {"type": "object", "description": "可选权限位（MVP 写恒拒）。"},
             },
             "required": ["base_id", "app_id"],
