@@ -247,6 +247,12 @@ from conversation_system.store import (
     remove_running_bg_task,
     has_running_bg_tasks,
     running_bg_task_ids_by_conversation,
+    add_running_bg_task_device_index,
+    remove_running_bg_task_device_index,
+    get_running_bg_tasks_for_device,
+    mark_executor_pending_death,
+    clear_executor_pending_death,
+    due_executor_pending_deaths,
     pending_send_queue_key,
     push_send_queue_item,
     list_send_queue_items,
@@ -5020,6 +5026,55 @@ async def _startup_pending_interaction_janitor():
                     log.info("pending_user_interaction janitor cleared %d stale marker(s)", n)
             except Exception:
                 log.exception("pending_user_interaction janitor sweep failed")
+            await asyncio.sleep(SWEEP_INTERVAL)
+
+    asyncio.create_task(_loop())
+
+
+@app.on_event("startup")
+async def _startup_executor_death_sweeper():
+    """执行端掉线对账守护：周期性拉出宽限已到期（executor_pending_death ZSET）仍未重连的执行端，
+    把其名下僵尸后台任务从各会话运行集里剔除，让 tab ⏳ / pill 熄灯。
+
+    覆盖「执行端断电（≠ 干净 SIGTERM，不发 task_finished）后再没回来」——此前这类任务要等会话 SET 的
+    24h TTL 才过期（且被同会话其它任务的 SADD 反复续命，可能远超 24h）。重连的执行端会在宽限内 auth 时
+    clear 标记 + 补发 task_snapshot 差集精确剔除死任务，轮不到本 sweeper。"""
+    if redis_client_user is None:
+        return
+    log = logging.getLogger(__name__)
+
+    def _due_devices_sync() -> List[Tuple[str, str]]:
+        return due_executor_pending_deaths(redis_client_user, time.time())
+
+    def _running_pairs_sync(uid: str, dev: str) -> List[Tuple[str, str]]:
+        return get_running_bg_tasks_for_device(redis_client_user, uid, dev)
+
+    async def _loop():
+        SWEEP_INTERVAL = 30  # 宽限 90s，30s 一扫 → 掉线到熄灯最长约 90~120s
+        await asyncio.sleep(30)  # 让开 startup 拥塞期
+        while True:
+            try:
+                due = await asyncio.to_thread(_due_devices_sync)
+                for uid, dev in due:
+                    # 已重连的设备（宽限内回来）此刻应仍在连接表里——跳过对账，顺手清标记。
+                    async with _executor_ws_lock:
+                        still_connected = (uid, dev) in _executor_ws_connections
+                    if still_connected:
+                        await asyncio.to_thread(
+                            clear_executor_pending_death, redis_client_user, uid, dev
+                        )
+                        continue
+                    pairs = await asyncio.to_thread(_running_pairs_sync, uid, dev)
+                    if pairs:
+                        await _reap_dead_bg_tasks_for_device(
+                            uid, dev, pairs, reason="disconnect_grace_expired"
+                        )
+                    # 对账完成（无论有没有僵尸任务）：清掉待对账标记，避免下一轮重复处理。
+                    await asyncio.to_thread(
+                        clear_executor_pending_death, redis_client_user, uid, dev
+                    )
+            except Exception:
+                log.exception("executor death sweeper sweep failed")
             await asyncio.sleep(SWEEP_INTERVAL)
 
     asyncio.create_task(_loop())
@@ -12815,6 +12870,61 @@ async def _inbox_sse_notify_task_status(
     await _inbox_sse_broadcast_line(user_id, line)
 
 
+# 执行端 WS 掉线后，给多久宽限窗口等它重连（覆盖网抖 / server --reload 重启）。逾期未回
+# 才由 sweeper 对账其僵尸后台任务。断电重启的执行端会在这之前重连并补发 task_snapshot 差集，
+# 通常轮不到宽限逾期就已收敛。
+EXECUTOR_PENDING_DEATH_GRACE_SECONDS = 90
+
+
+def _reap_dead_bg_tasks_for_device_sync(
+    user_id: str, device_id: str, task_pairs: List[Tuple[str, str]]
+) -> None:
+    """把某执行端名下已死的后台任务从会话运行集 + 设备反向索引里剔除（同步 Redis 部分）。
+    task_pairs=[(conv_id, task_id), ...]。仅做 Redis 剔除，SSE 通知由调用方异步发。"""
+    if redis_client_user is None or not user_id or not device_id:
+        return
+    for conv_id, task_id in task_pairs:
+        try:
+            remove_running_bg_task(redis_client_user, user_id, conv_id, task_id)
+        except Exception as _e:
+            logger.warning(f"reap remove_running_bg_task failed task={task_id}: {_e}")
+        try:
+            remove_running_bg_task_device_index(
+                redis_client_user, user_id, device_id, conv_id, task_id
+            )
+        except Exception as _e:
+            logger.warning(f"reap remove device index failed task={task_id}: {_e}")
+
+
+async def _reap_dead_bg_tasks_for_device(
+    user_id: str, device_id: str, task_pairs: List[Tuple[str, str]], *, reason: str
+) -> None:
+    """执行端掉线 / 快照差集判定为已死的后台任务：剔除运行集 + 广播 task_status(disconnected)，
+    让 tab ⏳ / pill 实时熄灯。幂等——SREM 本身幂等，重复剔除无副作用。"""
+    if not task_pairs:
+        return
+    await asyncio.to_thread(
+        _reap_dead_bg_tasks_for_device_sync, user_id, device_id, task_pairs
+    )
+    logger.info(
+        "reaped %d dead bg task(s) for user=%s device=%s reason=%s",
+        len(task_pairs), user_id, device_id, reason,
+    )
+    for conv_id, task_id in task_pairs:
+        try:
+            await _inbox_sse_notify_task_status(
+                user_id,
+                conversation_id=conv_id,
+                task_id=task_id,
+                status="disconnected",
+                device_id=device_id,
+                description="",
+                exit_code=None,
+            )
+        except Exception as _e:
+            logger.warning(f"reap notify task_status(disconnected) failed task={task_id}: {_e}")
+
+
 async def _inbox_sse_notify_sidebar_refresh(
     user_id: str,
     reason: str = "structure",
@@ -12953,6 +13063,12 @@ async def ws_executor(websocket: WebSocket):
         if redis_client_user:
             redis_client_user.set(executor_key, json.dumps(executor_data))
             redis_client_user.sadd(f"local_executors:{user_id}", device_id)
+            # 重连即撤销「掉线待对账」标记：宽限期内回来的设备不该被 sweeper 对账掉。
+            # 死掉的任务由随后补发的 task_snapshot 差集精确剔除，不误杀仍在跑的。
+            try:
+                clear_executor_pending_death(redis_client_user, user_id, device_id)
+            except Exception as _e:
+                logger.warning(f"clear_executor_pending_death failed device={device_id}: {_e}")
         await websocket.send_json({"type": "auth_ok", "device_id": device_id})
         peer = websocket.client
         peer_s = f"{peer[0]}:{peer[1]}" if peer and len(peer) >= 2 else "?"
@@ -13015,6 +13131,13 @@ async def ws_executor(websocket: WebSocket):
                     add_running_bg_task(redis_client_user, user_id, conv_id_from_event, bg_tid)
                 except Exception as _e:
                     logger.warning(f"add_running_bg_task failed task={bg_tid}: {_e}")
+                # 设备反向索引双写：掉线对账 / 快照差集据此反查该设备名下运行任务。
+                try:
+                    add_running_bg_task_device_index(
+                        redis_client_user, user_id, device_id, conv_id_from_event, bg_tid
+                    )
+                except Exception as _e:
+                    logger.warning(f"add device index failed task={bg_tid}: {_e}")
                 try:
                     asyncio.create_task(
                         _inbox_sse_notify_task_status(
@@ -13075,6 +13198,13 @@ async def ws_executor(websocket: WebSocket):
                     remove_running_bg_task(redis_client_user, user_id, conv_id_from_event, bg_tid)
                 except Exception as _e:
                     logger.warning(f"remove_running_bg_task failed task={bg_tid}: {_e}")
+                # 设备反向索引双删（与会话 SET 同步）。
+                try:
+                    remove_running_bg_task_device_index(
+                        redis_client_user, user_id, device_id, conv_id_from_event, bg_tid
+                    )
+                except Exception as _e:
+                    logger.warning(f"remove device index failed task={bg_tid}: {_e}")
                 try:
                     asyncio.create_task(
                         _inbox_sse_notify_task_status(
@@ -13107,6 +13237,32 @@ async def ws_executor(websocket: WebSocket):
                     )
                 except Exception as _e:
                     logger.warning(f"schedule background run failed task={bg_tid}: {_e}")
+                continue
+            if data.get("type") == "task_snapshot":
+                # 执行端重连后补发的「当前 running 全量快照」：与设备反向索引做差集，索引里有而
+                # 快照里没有的 task = 已死（典型：断电重启，内存注册表清空 → 快照为空 → 该设备名下
+                # 全部僵尸被剔除），立即熄灯。比 executor_pending_death 宽限计时更快收敛。
+                if not redis_client_user:
+                    continue
+                try:
+                    raw_ids = data.get("running_task_ids")
+                    live_ids = {
+                        str(t).strip()
+                        for t in (raw_ids if isinstance(raw_ids, list) else [])
+                        if str(t).strip()
+                    }
+                    indexed = get_running_bg_tasks_for_device(
+                        redis_client_user, user_id, device_id
+                    )
+                    dead = [(c, t) for (c, t) in indexed if t not in live_ids]
+                    if dead:
+                        asyncio.create_task(
+                            _reap_dead_bg_tasks_for_device(
+                                user_id, device_id, dead, reason="reconnect_snapshot_diff"
+                            )
+                        )
+                except Exception as _e:
+                    logger.warning(f"task_snapshot diff failed device={device_id}: {_e}")
                 continue
             task_id = (data.get("task_id") or "").strip()
             if data.get("type") == "stream_chunk" and task_id:
@@ -13147,10 +13303,12 @@ async def ws_executor(websocket: WebSocket):
         logger.exception("executor ws: %s", e)
     finally:
         if user_id and device_id:
+            was_current = False
             async with _executor_ws_lock:
                 key = (user_id, device_id)
                 if _executor_ws_connections.get(key) == websocket:
                     del _executor_ws_connections[key]
+                    was_current = True
             executor_key = f"local_executor:{user_id}:{device_id}"
             if redis_client_user and redis_client_user.exists(executor_key):
                 try:
@@ -13161,6 +13319,19 @@ async def ws_executor(websocket: WebSocket):
                     redis_client_user.set(executor_key, json.dumps(payload))
                 except Exception:
                     pass
+            # 掉线登记待对账：宽限期后仍未重连，sweeper 把该设备名下僵尸后台任务熄灯。
+            # 仅当本 ws 仍是当前注册连接时才登记——被新连接顶替的旧连接 finally 不该重置标记
+            # （新连接 auth 时已 clear）。断线 ≠ 任务死，故不立即清，给 90s 覆盖网抖 / server reload。
+            if was_current and redis_client_user:
+                try:
+                    mark_executor_pending_death(
+                        redis_client_user,
+                        user_id,
+                        device_id,
+                        time.time() + EXECUTOR_PENDING_DEATH_GRACE_SECONDS,
+                    )
+                except Exception as _e:
+                    logger.warning(f"mark_executor_pending_death failed device={device_id}: {_e}")
         try:
             await websocket.close()
         except Exception:

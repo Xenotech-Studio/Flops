@@ -1106,6 +1106,136 @@ def running_bg_task_ids_by_conversation(
     return out
 
 
+# ── 设备级「运行中后台任务」反向索引 + 执行端掉线对账 ────────────────────────────
+# 会话 SET（上面）只知道 task_id，不知道任务归属哪台执行端 → 执行端 WS 掉线时无法反查
+# 该设备名下有哪些运行任务去熄灯。这里加一个「设备 → {conv|task}」反向索引，与会话 SET
+# 双写（task_started 时 SADD 两处、task_finished 时 SREM 两处）。执行端断电（≠ 干净 SIGTERM，
+# 不发 task_finished）时，服务端据此把该设备的僵尸任务从各会话运行集里剔除，让 tab ⏳ / pill 熄灭。
+#
+# 断线 ≠ 任务死（可能只是网抖 / server reload）：断线不立即清，而是登记 executor_pending_death
+# ZSET（member=user|device，score=宽限到期时刻）；宽限内重连即撤销，逾期未回才由 sweeper 对账。
+# 断电重启的执行端内存注册表是空的，重连时补发一条 task_snapshot（当前 running 全量），服务端拿它
+# 跟反向索引做差集，索引有而快照无 = 已死 → 立即剔除，比宽限计时更快收敛。
+def running_bg_tasks_by_device_key(user_id: str, device_id: str) -> str:
+    return f"running_bg_tasks_by_device:{user_id}:{device_id}"
+
+
+def _device_index_member(conversation_id: str, task_id: str) -> str:
+    # conv_id / task_id 都是 hex，不含 '|'，用 '|' 作分隔安全
+    return f"{conversation_id}|{task_id}"
+
+
+def _parse_device_index_member(raw: Any) -> Optional[Tuple[str, str]]:
+    s = _decode_redis(raw)
+    if not s or "|" not in s:
+        return None
+    conv_id, _, task_id = s.partition("|")
+    if not conv_id or not task_id:
+        return None
+    return conv_id, task_id
+
+
+def add_running_bg_task_device_index(
+    r: Any, user_id: str, device_id: str, conversation_id: str, task_id: str
+) -> None:
+    """task_started 时与会话 SET 同步双写：把 {conv|task} 记进设备反向索引。"""
+    if r is None or not user_id or not device_id or not conversation_id or not task_id:
+        return
+    try:
+        key = running_bg_tasks_by_device_key(user_id, device_id)
+        r.sadd(key, _device_index_member(conversation_id, task_id))
+        # 与会话 SET 同款 24h 兜底；正常结束 SREM 清掉
+        r.expire(key, 86400)
+    except Exception:
+        pass
+
+
+def remove_running_bg_task_device_index(
+    r: Any, user_id: str, device_id: str, conversation_id: str, task_id: str
+) -> None:
+    """task_finished / 对账剔除时与会话 SET 同步双删。"""
+    if r is None or not user_id or not device_id or not conversation_id or not task_id:
+        return
+    try:
+        r.srem(
+            running_bg_tasks_by_device_key(user_id, device_id),
+            _device_index_member(conversation_id, task_id),
+        )
+    except Exception:
+        pass
+
+
+def get_running_bg_tasks_for_device(
+    r: Any, user_id: str, device_id: str
+) -> List[Tuple[str, str]]:
+    """取该设备名下所有运行中后台任务，返回 [(conv_id, task_id), ...]。"""
+    if r is None or not user_id or not device_id:
+        return []
+    try:
+        members = r.smembers(running_bg_tasks_by_device_key(user_id, device_id))
+    except Exception:
+        return []
+    out: List[Tuple[str, str]] = []
+    for m in members or ():
+        parsed = _parse_device_index_member(m)
+        if parsed is not None:
+            out.append(parsed)
+    return out
+
+
+# 执行端掉线待对账 ZSET：member=f"{user_id}|{device_id}"，score=宽限到期的 epoch 秒。
+# 全局单键（服务端内部控制结构，非用户数据），sweeper 用 ZRANGEBYSCORE 0..now 拉到期项，无需 SCAN。
+EXECUTOR_PENDING_DEATH_ZSET = "executor_pending_death_zset"
+
+
+def _pending_death_member(user_id: str, device_id: str) -> str:
+    return f"{user_id}|{device_id}"
+
+
+def mark_executor_pending_death(
+    r: Any, user_id: str, device_id: str, eligible_at_epoch: float
+) -> None:
+    """执行端 WS 掉线时登记：eligible_at_epoch 之后仍未重连即对账其僵尸任务。"""
+    if r is None or not user_id or not device_id:
+        return
+    try:
+        r.zadd(
+            EXECUTOR_PENDING_DEATH_ZSET,
+            {_pending_death_member(user_id, device_id): float(eligible_at_epoch)},
+        )
+    except Exception:
+        pass
+
+
+def clear_executor_pending_death(r: Any, user_id: str, device_id: str) -> None:
+    """执行端重连（auth_ok）时撤销待对账标记。"""
+    if r is None or not user_id or not device_id:
+        return
+    try:
+        r.zrem(EXECUTOR_PENDING_DEATH_ZSET, _pending_death_member(user_id, device_id))
+    except Exception:
+        pass
+
+
+def due_executor_pending_deaths(r: Any, now_epoch: float) -> List[Tuple[str, str]]:
+    """拉出所有宽限已到期（score <= now）的待对账设备，返回 [(user_id, device_id), ...]。"""
+    if r is None:
+        return []
+    try:
+        members = r.zrangebyscore(EXECUTOR_PENDING_DEATH_ZSET, 0, float(now_epoch))
+    except Exception:
+        return []
+    out: List[Tuple[str, str]] = []
+    for m in members or ():
+        s = _decode_redis(m)
+        if not s or "|" not in s:
+            continue
+        user_id, _, device_id = s.partition("|")
+        if user_id and device_id:
+            out.append((user_id, device_id))
+    return out
+
+
 # ── P2：用户待发队列（Cursor 式）+ 用户穿插队列 ──────────────────────────────
 # 待发队列：agent 在跑时用户发的消息先排这里（服务端存，多端可见），本段 run 结束后按序
 # 自动作为「触发」起新 run（一次一条）。每项含 content（K_conv 加密后的密文，明文不落盘）+
