@@ -42,6 +42,9 @@ from .message_crypto import decrypt_message_for_use, encrypt_message_for_storage
 from .store import (
     _decode_redis,
     _generate_msg_id,
+    _hs_double_write_comp,
+    _hs_double_write_conv,
+    _hs_double_write_msg,
     _meta_for_persistence,
     add_conversation_to_flowtask_folder,
     add_conversation_to_flowtask_project,
@@ -358,9 +361,10 @@ def _write_new_conv_pipeline(
     pipe = r.pipeline(transaction=True)
 
     # 1. meta
+    persist_meta = _meta_for_persistence(meta)
     pipe.set(
         conversation_meta_key(user_id, new_cid),
-        json.dumps(_meta_for_persistence(meta), ensure_ascii=False),
+        json.dumps(persist_meta, ensure_ascii=False),
     )
 
     # 2. messages
@@ -395,6 +399,17 @@ def _write_new_conv_pipeline(
     pipe.sadd(descendants_key(user_id, src_cid), new_cid)
 
     pipe.execute()
+
+    # SQLite dual-write：与 store.py 所有写路径同款纪律。fork 早于 hybrid 迁移，
+    # 此前只写 legacy Redis keyspace（conversation:* / message:*），从不落 SQLite；
+    # 而 fork 后 caller 立刻 hybrid_store.load_merged_conversation() reload 走的是
+    # SQLite canonical，读不到 → "fork succeeded but conversation reload failed" 500。
+    # 这里补齐 conv meta / messages / compactions 三类的 SQLite 镜像，与 Redis 同源。
+    _hs_double_write_conv(user_id, new_cid, persist_meta)
+    for idx, m in enumerate(messages):
+        _hs_double_write_msg(user_id, new_cid, m, idx)
+    for rec in compactions:
+        _hs_double_write_comp(new_cid, rec)
 
 
 def fork_conversation(
