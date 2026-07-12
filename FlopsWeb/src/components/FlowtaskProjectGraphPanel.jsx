@@ -13,6 +13,7 @@ import {
     FlowChart,
     TaskInspectorSidebar,
     useTaskGraph,
+    useTaskViewMode,
 } from '../flowtask-core';
 import { taskApi } from '../flowtaskCoreInit.js';
 import {
@@ -63,6 +64,14 @@ export default function FlowtaskProjectGraphPanel({ projectId }) {
 
     const [sidebarWidth, setSidebarWidth] = useState(0);
     const [centerAfterLoad, setCenterAfterLoad] = useState(null);
+
+    /** 选中任务的视图模式（'sidebar'=右侧详情栏 + 极简工具栏 | 'toolbar'=完整浮动工具栏、无详情栏）
+     *  + 持久化，走 flowtask-core 的 useTaskViewMode（FlopsWeb 默认落浏览器 localStorage）。 */
+    const { taskViewMode, onTaskViewModeChange } = useTaskViewMode({
+        sidebarId: 'project-task-inspector',
+        layout: 'sidebar',
+        selectedTaskId: selectedTask?.id ?? null,
+    });
 
     const userOptions = useMemo(() => [], []);
     const projects = useMemo(() => [], []);
@@ -127,7 +136,9 @@ export default function FlowtaskProjectGraphPanel({ projectId }) {
                         projectId={projectId}
                         tasks={tasks}
                         setTasks={setTasks}
-                        sideBarWidth={sidebarWidth}
+                        sideBarWidth={taskViewMode === 'sidebar' ? sidebarWidth : 0}
+                        taskViewMode={taskViewMode}
+                        onTaskViewModeChange={onTaskViewModeChange}
                         userOptions={userOptions}
                         requestUserInfo={requestUserInfo}
                         onNodeSelect={handleNodeSelect}
@@ -144,7 +155,7 @@ export default function FlowtaskProjectGraphPanel({ projectId }) {
                     />
                 </ReactFlowProvider>
             </div>
-            {selectedTask ? (
+            {selectedTask && taskViewMode === 'sidebar' ? (
                 <TaskInspectorSidebar
                     task={selectedTask}
                     onTaskChange={handleInspectorTaskChange}
