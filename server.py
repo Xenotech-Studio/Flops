@@ -15967,6 +15967,22 @@ async def get_conversations(
                 break
             page_cursor += 1
 
+        # chat_v2_unread / chat_v2_running（active_chat_v2_run_id）的权威源是 Redis legacy 根 key：
+        # Desktop mark_read 清的是根 key，而上面这批字段是从 SQLite meta_json 读的，两处不同源，
+        # SQLite 里的旧 True 会永久残留 → 手机端下拉刷新永远看到未读/转圈。用一次批量 MGET 的根 key
+        # 值覆盖 SQLite 值（与 inbox SSE 快照 _both_snapshots 同源同判定）。根 key 缺失则保留 SQLite 兜底。
+        try:
+            _root_pairs = _inbox_snapshot_conv_pairs(user_id)
+        except Exception:
+            _root_pairs = []
+        _root_by_cid = {cid: cd for cid, cd in _root_pairs if isinstance(cd, dict)}
+        for _c in conversations:
+            _rd = _root_by_cid.get(_c["id"])
+            if _rd is None:
+                continue
+            _c["chat_v2_running"] = _chat_v2_run_is_live(_rd.get("active_chat_v2_run_id"))
+            _c["chat_v2_unread"] = bool(_rd.get("chat_v2_unread"))
+
         # 按更新时间倒序排序（ISO 字符串字典序 == 时间序）
         conversations.sort(key=lambda x: x.get("updated_at") or "", reverse=True)
         # has_running_tasks：会话是否有运行中的后台任务（单次 SMEMBERS pipeline，避免每会话一次 RTT）。
