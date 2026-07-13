@@ -16292,6 +16292,18 @@ def _merge_conv_meta_from_redis_meta_key(conversation: dict, r: Redis, key: str)
         return
     if not isinstance(meta, dict):
         return
+    # 下面这几个 run-scoped 字段的权威源**只有**根 key（chat_v2 worker / cleanup / mark_read 手术式
+    # 直写），必须与根 key 精确镜像——包括"不存在"。仅 copy-if-present 不够：conversation 常从
+    # hybrid/SQLite 载入，而 SQLite meta_json 会残留上一轮结束时的陈旧 chat_v2_unread=True（见
+    # 15970 注释里同源的"SQLite 旧 True 永久残留"）。run 期间根 key 已被 21460 pop 掉 unread，但若这里
+    # 不把 conversation 上的陈旧 unread 一并删掉，紧随其后的 save_merged 会用 conversation 全量 SET 回写
+    # 根 key，把 chat_v2_unread=True 与刚写入的 active_chat_v2_run_id 一起复活 → inbox 快照把 running
+    # 对话误标 unread（本 bug 根因）。active_chat_v2_run_id 反向亦然（run 结束后 conversation 不该再留）。
+    _root_mirror = (
+        "chat_v2_unread",
+        "active_chat_v2_run_id",
+        "active_chat_v2_run_started_at",
+    )
     for mk in (
         "opened_tool_packages",
         "session_default_device_id",
@@ -16313,6 +16325,10 @@ def _merge_conv_meta_from_redis_meta_key(conversation: dict, r: Redis, key: str)
     ):
         if mk in meta:
             conversation[mk] = meta[mk]
+        elif mk in _root_mirror:
+            # 根 key 无此字段 → 权威判定为"未设置"，删掉 conversation 上可能残留的陈旧值，
+            # 避免随后 save_merged 全量 SET 时把它复活回根 key。
+            conversation.pop(mk, None)
 
 
 @app.get("/api/conversations/{conversation_id}")
