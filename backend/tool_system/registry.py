@@ -222,8 +222,8 @@ PACKAGE_SYSTEM_PROMPTS = {
 **App 是什么、什么时候用**：仪表盘（图表/指标卡）满足不了的**定制交互界面**——自定义布局、表单式浏览、多表拼装的小工具等。你写的是一段普通网页源码；它跑在 **opaque-origin 沙箱 iframe**（`sandbox=allow-scripts`、无 same-origin、CSP 封网），**不能自己碰后端、不能联网**。所有数据读取只能走父页注入的**只读**桥 `window.FlowBaseSDK`（v1）：
 - `FlowBaseSDK.baseId`（本 Base id，别硬编码）
 - `FlowBaseSDK.table(名).list()` → {schema,row_count}（拿 field id）
-- `FlowBaseSDK.table(名).query({filter,order_by,limit,offset,fields,group_by,aggregate,having})` → {rows,...} 或 {groups,...}（语义同 `flowbase_table_rows_query`）
-- `FlowBaseSDK.table(名).getRow(rowId)`
+- `FlowBaseSDK.table(名).query({filter,order_by,limit,offset,fields,group_by,aggregate,having})` → {rows,...} 或 {groups,...}（语义同 `flowbase_table_rows_query`）。**注意：行字段在 `.data` 内**——`rows[0].field_002` 是 undefined，须 `rows[0].data.field_002` 取值。
+- `FlowBaseSDK.table(名).getRow(rowId)` — 返回同嵌套格式，取值同样走 `.data.field_id`。
 - `FlowBaseSDK.dashboard(名).list()` / `.results()`（读仪表盘配置 + 算好的聚合）
 表名/仪表盘名由父页锁定在本 Base 内解析，跨 Base 无法访问。**写操作（insert/update/delete）一律不暴露，SDK 只读**。查询用 field id（先 `list()` 或 `flowbase_app_read` 拿）。iframe 高度自动测量。
 
