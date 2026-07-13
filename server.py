@@ -16840,7 +16840,16 @@ async def post_conversation_cowriter_layout(
             _remaining = [k for k in ("cowriter", "coplanner", "cocoder") if isinstance(bucket.get(k), dict) and bucket.get(k)]
             bucket["active_mode"] = _remaining[0] if _remaining else "default"
         else:
-            bucket[layout_mode] = {"project_ids": proj_ids, "active_project_id": active or None}
+            slot = {"project_ids": proj_ids, "active_project_id": active or None}
+            # cocoder：额外记住「已打开文件」列表 + 当前激活文件（file key = deviceId:absPath，与 root id 同构），
+            # 供刷新/重开会话恢复文件 tab。可选字段：仅当客户端显式带 open_files 时才写（coplanner 不带，不受影响）。
+            of_raw = body.get("open_files") if isinstance(body.get("open_files"), list) else body.get("openFiles")
+            if isinstance(of_raw, list):
+                open_files = list(dict.fromkeys([str(x).strip() for x in of_raw if str(x).strip()]))
+                af = str(body.get("active_file") or body.get("activeFile") or "").strip()
+                slot["open_files"] = open_files
+                slot["active_file"] = (af if af in open_files else (open_files[0] if open_files else None)) or None
+            bucket[layout_mode] = slot
             bucket["active_mode"] = layout_mode
     conv["cowriter_layout"] = bucket
     conv["updated_at"] = datetime.now().isoformat()
