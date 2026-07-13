@@ -30,11 +30,17 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import shutil
+from html.parser import HTMLParser
 from typing import Any, Optional
 
 from tools.flowbase import client
 
 logger = logging.getLogger(__name__)
+
+# Optional external JS syntax checker. When ``node`` isn't on PATH (some deploys),
+# JS validation is skipped rather than blocking writes — see ``_validate_app_source``.
+_NODE_BIN = shutil.which("node")
 
 # Read-time series transforms a dashboard component may declare. Mirrors the keys
 # of ``flowbase_system.series.SERIES_TRANSFORMS`` (which now lives in flowdoc-server);
@@ -491,6 +497,126 @@ def _normalize_app_config(
     return cfg
 
 
+# ── app source validation (Tier-2: reject corrupt edits before they persist) ──
+# Two cheap, high-signal, low-false-positive checks run before any app source is
+# written (create / full-replace / incremental edit):
+#   1. HTML: <script>/<style> open-close counts must balance — the dominant
+#      corruption mode of a bad edit is a truncated / cut tag block. Deliberately
+#      narrow (no html/head/body requirement, no void-element bookkeeping) so
+#      valid HTML never trips it.
+#   2. JS: every inline <script> body must parse. We shell out to ``node --check``
+#      (a real JS parser) rather than Python's ``ast.parse`` (that parses *Python*
+#      and would reject almost all valid JS). If ``node`` is unavailable the JS
+#      check is skipped — failing open beats blocking a legitimate write.
+# A failing check raises ValueError, which the dispatcher turns into
+# ``{success: False, error: ...}`` and the write never happens.
+
+# script types we treat as JS (others, e.g. application/json data islands, are skipped)
+_JS_SCRIPT_TYPES = frozenset({
+    "", "module", "text/javascript", "application/javascript",
+    "text/ecmascript", "application/ecmascript", "text/babel", "text/jsx",
+})
+
+
+class _InlineScriptExtractor(HTMLParser):
+    """Pull the bodies of inline (non-``src``, JS-typed) ``<script>`` tags out of an
+    HTML document. HTMLParser handles script CDATA mode, so ``<`` inside JS is not
+    mis-parsed as markup. ``unclosed`` flags a ``<script>`` that never closed."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=False)
+        self.scripts: list[str] = []
+        self._grab = False
+        self._buf: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list) -> None:
+        if tag != "script":
+            return
+        a = {k.lower(): (v or "") for k, v in attrs}
+        typ = a.get("type", "").strip().lower()
+        # external ref (has src) → no inline body; non-JS type → not our concern
+        self._grab = ("src" not in a) and (typ in _JS_SCRIPT_TYPES)
+        self._buf = []
+
+    def handle_data(self, data: str) -> None:
+        if self._grab:
+            self._buf.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "script" and self._grab:
+            self.scripts.append("".join(self._buf))
+            self._grab = False
+
+    @property
+    def unclosed(self) -> bool:
+        return self._grab
+
+
+def _check_html_structure(source: str) -> None:
+    """Balance <script>/<style> open/close tags; raise on mismatch (truncation)."""
+    low = source.lower()
+    for tag in ("script", "style"):
+        opens, closes = low.count(f"<{tag}"), low.count(f"</{tag}")
+        if opens != closes:
+            raise ValueError(
+                f"HTML 结构不完整：<{tag}> 开合标签数量不匹配（{opens} 开 / {closes} 合）——"
+                f"源码疑似被截断或替换破坏了标签，已拒绝写入"
+            )
+
+
+async def _node_syntax_error(code: str, *, as_module: bool) -> Optional[str]:
+    """Return None if ``node`` accepts ``code`` (in the given mode) OR node is
+    unavailable / errored non-syntactically (fail open); else its error text."""
+    if not _NODE_BIN:
+        return None
+    argv = [_NODE_BIN, "--check", "--input-type", "module" if as_module else "commonjs", "-"]
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *argv, stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
+        )
+        _, err = await asyncio.wait_for(proc.communicate(code.encode("utf-8")), timeout=5.0)
+    except (OSError, asyncio.TimeoutError):
+        return None  # never block a write because the checker itself misbehaved
+    if proc.returncode == 0:
+        return None
+    return (err.decode("utf-8", "replace").strip() or "语法错误")[:400]
+
+
+async def _validate_app_source(source: Any) -> None:
+    """Structurally validate an app's HTML source before it is persisted.
+    No-op for empty/non-string source (e.g. an edit that only touches permissions)."""
+    if not isinstance(source, str) or not source.strip():
+        return
+    _check_html_structure(source)
+    extractor = _InlineScriptExtractor()
+    try:
+        extractor.feed(source)
+        extractor.close()
+    except Exception:
+        # HTMLParser is lenient and rarely raises; if it does, don't hard-fail the
+        # write on the extractor — the tag-balance check above already caught the
+        # high-signal corruption. Skip JS validation for this (odd) document.
+        return
+    if extractor.unclosed:
+        raise ValueError("HTML 结构不完整：存在未闭合的 <script> 标签，已拒绝写入")
+    for idx, code in enumerate(extractor.scripts, start=1):
+        if not code.strip():
+            continue
+        # valid if EITHER module or classic(script) parse accepts it — maximizes
+        # acceptance (import/export/top-level-await vs sloppy-mode) so we only
+        # reject genuinely broken syntax, never a valid-but-wrong-mode snippet.
+        err = await _node_syntax_error(code, as_module=True)
+        if err is None:
+            continue
+        err_script = await _node_syntax_error(code, as_module=False)
+        if err_script is None:
+            continue
+        raise ValueError(
+            f"app 源码中第 {idx} 段 <script> 存在 JS 语法错误，已拒绝写入：{err_script}"
+        )
+
+
 async def flowbase_app_create_handler(
     *, args: dict, owner_user_id: str, base_url: Optional[str] = None, auth_header: Optional[str] = None, **_ignored
 ) -> dict:
@@ -506,6 +632,7 @@ async def flowbase_app_create_handler(
         platform=args.get("platform"),
         base=base,
     )
+    await _validate_app_source(cfg["source"])
     app = await client.create_app(base_url, auth_header, base["id"], name, cfg)
     return {"success": True, "app_id": app["id"], "app": app}
 
@@ -527,18 +654,69 @@ async def flowbase_app_read_handler(
 async def flowbase_app_edit_handler(
     *, args: dict, owner_user_id: str, base_url: Optional[str] = None, auth_header: Optional[str] = None, **_ignored
 ) -> dict:
-    """Rename and/or replace an app's source / permissions. ``source`` fully replaces
-    the stored blob (an app's source is self-contained state)."""
+    """Rename and/or update an app's source / permissions.
+
+    Source updates come two ways (pick one):
+      * **full replace** — pass ``source`` (the whole HTML document);
+      * **incremental** — pass ``old_string`` + ``new_string`` to swap one exact,
+        *unique* snippet in the current source without resending the whole blob.
+        ``old_string`` must occur exactly once (char-for-char, whitespace included);
+        0 hits or >1 hits is an error, and ``new_string`` may not equal ``old_string``.
+
+    Whichever path, the resulting document is structurally validated (HTML
+    script/style balance + JS syntax) before it is written; a failure aborts the
+    write and nothing is persisted."""
     base = await _require_owned_base(str(args.get("base_id") or ""), owner_user_id, base_url, auth_header)
     app = await _require_app(base["id"], str(args.get("app_id") or ""), base_url, auth_header)
     name = args.get("name")
     kwargs: dict = {}
     if name is not None and str(name).strip():
         kwargs["name"] = str(name)
-    if args.get("source") is not None or args.get("permissions") is not None or args.get("platform") is not None:
+
+    old_string, new_string = args.get("old_string"), args.get("new_string")
+    incremental = old_string is not None or new_string is not None
+    full_source = args.get("source")
+    touches_config = (
+        incremental
+        or full_source is not None
+        or args.get("permissions") is not None
+        or args.get("platform") is not None
+        or args.get("tables_declared") is not None
+    )
+
+    out_extra: dict = {}
+    if touches_config:
         cur = dict(app.get("config") or {})
+        if incremental:
+            if old_string is None or new_string is None:
+                raise ValueError("增量编辑需同时提供 old_string 与 new_string")
+            if not isinstance(old_string, str) or not isinstance(new_string, str):
+                raise ValueError("old_string / new_string 必须是字符串")
+            if old_string == "":
+                raise ValueError("old_string 不能为空")
+            if old_string == new_string:
+                raise ValueError("new_string 不能与 old_string 相同（那样不会产生任何改动）")
+            # edit on an explicitly passed source if given, else the stored source
+            base_source = full_source if full_source is not None else cur.get("source")
+            if not isinstance(base_source, str) or base_source == "":
+                raise ValueError("当前 app 没有可供增量编辑的源码")
+            hits = base_source.count(old_string)
+            if hits == 0:
+                raise ValueError("old_string 在源码中未找到——需与源码逐字符（含缩进/换行）完全匹配")
+            if hits > 1:
+                raise ValueError(
+                    f"old_string 不唯一：命中 {hits} 处。请在 old_string 中加入更多上下文使其唯一后重试"
+                )
+            new_source = base_source.replace(old_string, new_string)
+            out_extra["replaced_count"] = hits  # == 1 (uniqueness enforced above)
+        else:
+            new_source = full_source if full_source is not None else cur.get("source")
+
+        # Tier-2: validate the resulting document before writing; abort on failure.
+        await _validate_app_source(new_source)
+
         cfg = _normalize_app_config(
-            source=args["source"] if args.get("source") is not None else cur.get("source"),
+            source=new_source,
             runtime=args.get("runtime") or cur.get("runtime"),
             permissions=args["permissions"] if args.get("permissions") is not None else cur.get("permissions"),
             tables_declared=args.get("tables_declared") if args.get("tables_declared") is not None else cur.get("tables_declared"),
@@ -546,10 +724,11 @@ async def flowbase_app_edit_handler(
             base=base,
         )
         kwargs["config"] = cfg
+
     if not kwargs:
-        raise ValueError("provide name and/or source/permissions/platform")
+        raise ValueError("provide name and/or source / old_string+new_string / permissions / platform")
     updated = await client.update_app(base_url, auth_header, base["id"], app["id"], **kwargs)
-    return {"success": True, "app": updated}
+    return {"success": True, "app": updated, **out_extra}
 
 
 async def flowbase_app_delete_handler(
@@ -1033,8 +1212,14 @@ TOOL_FB_APP_EDIT = {
     "function": {
         "name": "flowbase_app_edit",
         "description": (
-            "编辑一个 app：改名（name）和/或整块替换源码（source，重发完整 HTML 文档）和/或权限（permissions）。"
-            "source 为完整替换。"
+            "编辑一个 app：改名（name）、更新源码、和/或改权限（permissions）。源码有两种更新方式，二选一：\n"
+            "① 整块替换——传 source（完整 HTML 文档）；\n"
+            "② 增量编辑（**小改动首选，省 token**）——传 old_string + new_string，把源码中一段"
+            "**唯一且逐字符匹配**的片段替换掉，无需重发整份源码。\n"
+            "old_string 必须在现有源码中恰好出现一次（含缩进/换行完全一致），否则报错并告知命中次数；"
+            "new_string 不能与 old_string 相同。成功时返回 replaced_count。\n"
+            "无论哪种方式，写入前都会做结构校验（HTML <script>/<style> 开合配平 + 每段内联 <script> 的 JS 语法检查），"
+            "校验不通过则拒绝写入、不落库——所以改完保持文档结构完整、JS 语法正确。"
         ),
         "parameters": {
             "type": "object",
@@ -1042,7 +1227,18 @@ TOOL_FB_APP_EDIT = {
                 "base_id": {"type": "string", "description": _BASE_ID_DESC},
                 "app_id": {"type": "string", "description": "app id。"},
                 "name": {"type": "string", "description": "可选。新名称。"},
-                "source": {"type": "string", "description": "可选。新的完整 HTML 源码。" + _APP_SOURCE_DESC},
+                "source": {"type": "string", "description": "可选。整块替换：新的完整 HTML 源码。" + _APP_SOURCE_DESC},
+                "old_string": {
+                    "type": "string",
+                    "description": (
+                        "可选。增量编辑：要被替换的旧片段，必须在当前源码中**唯一**且与源码逐字符匹配"
+                        "（含缩进、换行）。与 new_string 配对使用。"
+                    ),
+                },
+                "new_string": {
+                    "type": "string",
+                    "description": "可选。增量编辑：替换后的新片段。与 old_string 配对使用，且不能与 old_string 相同。",
+                },
                 "platform": {"type": "string", "enum": ["web", "mobile"], "description": _APP_PLATFORM_DESC},
                 "permissions": {"type": "object", "description": "可选权限位（MVP 写恒拒）。"},
             },
