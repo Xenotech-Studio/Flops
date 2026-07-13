@@ -624,6 +624,30 @@ async def _assert_user_owns_project(user_id: str, project_id: str) -> str:
     return pid
 
 
+async def _resolve_project_name(user_id: str, access_token: str, project_id: str) -> str:
+    """按 project_id 反查项目显示名（name/title）；best-effort——查不到 / 上游异常一律回退
+    project_id（与 get_task_tree 的 project_title 同口径）。用于写工具 result 回带 project_name，
+    供前端卡片展示 @项目名（create/update/delete 三处复用）。"""
+    pid = str(project_id or "").strip()
+    if not pid:
+        return ""
+    try:
+        projects = await get_projects_from_flowtask(user_id, access_token)
+        proj = next((p for p in projects if str(p.get("id")) == pid), None)
+        if not proj:
+            projects = await get_projects_from_flowtask(
+                user_id, access_token, include_archived=True
+            )
+            proj = next((p for p in projects if str(p.get("id")) == pid), None)
+        if proj:
+            return _sanitize_one_line(
+                proj.get("name") or proj.get("title") or pid, max_len=120
+            )
+    except Exception as e:
+        logger.warning(f"解析项目名失败 (project_id={pid}): {e}")
+    return pid
+
+
 async def _safe_get_task_by_id(task_id: str) -> Optional[dict]:
     """按 id（或十六进制前缀）反查任务；任务不存在（含上游 404）时返回 None，
     其余（连接失败等）照常抛出，避免把真正的故障误报成「任务不存在」。"""
@@ -945,6 +969,9 @@ async def create_task_handler(
             "task_id": new_id,
             "title": title,
             "project_id": pid,
+            "project_name": await _resolve_project_name(user_id, access_token, pid),
+            "type": ttype,
+            "created_datetime": now_iso,
             "message": msg,
         }
         if parent_full_id:
@@ -1058,6 +1085,10 @@ async def update_task_handler(
             "success": True,
             "task_id": resolved_id,
             "updated_fields": updated_fields,
+            "project_id": opid,
+            "project_name": await _resolve_project_name(user_id, access_token, opid),
+            "type": str(original.get("type") or "task").strip() or "task",
+            "created_datetime": original.get("createddatetime"),
             "message": f"已更新任务「{title_disp}」的 {len(updated_fields)} 个字段",
         }
         if file_warnings:
@@ -1118,11 +1149,17 @@ async def delete_task_handler(
         resolved_id = str(original.get("id") or task_id).strip()
         title_disp = _sanitize_one_line(str(original.get("title") or resolved_id), max_len=60)
 
+        dpid = str(original.get("project_id") or "").strip()
+
         await delete_task_in_flowtask(resolved_id)
 
         result = {
             "success": True,
             "task_id": resolved_id,
+            "project_id": dpid,
+            "project_name": await _resolve_project_name(user_id, access_token, dpid),
+            "type": str(original.get("type") or "task").strip() or "task",
+            "created_datetime": original.get("createddatetime"),
             "message": f"已删除任务「{title_disp}」（含其子树）",
         }
         return truncate_tool_output(result)
