@@ -268,7 +268,7 @@ from conversation_system.store import (
     save_merged_conversation,
     update_root_meta_active_summary_id,
 )
-from llm_system.cowriter_layout import apply_cowriter_layout_after_flowdoc_tool, bucketize_cowriter_layout
+from llm_system.cowriter_layout import apply_cowriter_layout_after_flowdoc_tool, apply_coplanner_layout_after_flowtask_tool, bucketize_cowriter_layout
 from tools.flowdoc.client import get_item as flowdoc_client_get_item
 from tools.flowdoc.paper_tools import (
     TOOL_DOC_PAPER_BAKE_HTML,
@@ -20840,6 +20840,18 @@ async def chat_stream(
                             )
                             if _cowriter_layout_evt:
                                 yield f"data: {json.dumps(_cowriter_layout_evt, ensure_ascii=False)}\n\n"
+                                await asyncio.sleep(0)
+                            # FlowTask 任务读写工具（create/update/delete_task）→ 驱动 CoPlanner 打开对应项目，
+                            # 与上面的 cowriter 共用同一套会话 meta（cowriter_layout 分桶 + seq）与 SSE 事件名。
+                            _coplanner_layout_evt = apply_coplanner_layout_after_flowtask_tool(
+                                conversation,
+                                conversation_id,
+                                tool_name,
+                                parsed_tool_args,
+                                result,
+                            )
+                            if _coplanner_layout_evt:
+                                yield f"data: {json.dumps(_coplanner_layout_evt, ensure_ascii=False)}\n\n"
                                 await asyncio.sleep(0)
                             # 云端 invoke_skill 与执行端 invoke_skill_on_executor 成功时，均从会话根 meta 取出
                             # active_skill_user_injection 并插入 isMeta user（与 prompts 中「新版见元用户消息」一致）；
