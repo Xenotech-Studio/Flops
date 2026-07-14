@@ -1132,6 +1132,11 @@ def init_tool_registry():
                             "type": "string",
                             "description": "完成时间（可选）。ISO 格式。用于补记/修正实际完成日期；可单独传（不必同时传 done），与 done=true 同传时以此为准（覆盖当前时间）。",
                         },
+                        "acceptance_status": {
+                            "type": "string",
+                            "description": "验收状态（可选）。仅对已完成任务有意义：reviewing=待验收、done=完全完成、wasted=浪费/白干。标记任务完成时若已确认成果，可一并传 acceptance_status=done，否则默认停留在待验收。",
+                            "enum": ["reviewing", "done", "wasted"],
+                        },
                         "priority": {
                             "type": "string",
                             "description": "优先级（可选）。high / medium / low。",
