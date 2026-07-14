@@ -964,6 +964,11 @@ async def create_task_handler(
             msg = f"已在父任务下新建前置任务「{title}」"
         else:
             msg = f"已在项目「{pid}」下新建任务「{title}」" + ("（未整理区）" if body.get("unorganized") else "")
+            if not body.get("unorganized"):
+                warnings.append(
+                    "此任务当前无父任务（属无根任务）。建议随后用 show_task_tree_in_project 找到合适的里程碑或下游任务，"
+                    "再用 update_task 或 create_task(existing_child_id=...) 将其挂到正确的父任务下。"
+                )
         result = {
             "success": True,
             "task_id": new_id,

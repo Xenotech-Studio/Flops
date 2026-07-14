@@ -1053,7 +1053,7 @@ def init_tool_registry():
                         },
                         "parent_task_id": {
                             "type": "string",
-                            "description": "父任务 ID（可选）。新任务作为它的子挂其下；须同项目。不传则成为游离根节点——仅在确无合适父任务时使用。",
+                            "description": "此任务所支撑的父任务 ID（必填——任务应有归属）。查 show_task_tree_in_project 找合适的里程碑或下游任务作为父节点。若确实没有合适的父任务，才可省略并接受 warning。",
                         },
                         "existing_child_id": {
                             "type": "string",
