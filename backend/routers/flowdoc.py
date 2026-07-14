@@ -14,7 +14,7 @@ from typing import Optional, Dict
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from urllib.parse import urlencode, unquote, quote
 
 import app_state
@@ -216,6 +216,20 @@ async def flowdoc_paper_api_proxy(
         ct = (request.headers.get("content-type") or "").strip()
         if ct:
             headers["Content-Type"] = ct
+    # translate-arxiv-html/stream 等是 SSE 长流，必须逐块转发，否则代理层缓冲整流会永久 pending
+    if sub.startswith("translate-arxiv-html"):
+        async def _sse_iter():
+            async with httpx.AsyncClient(timeout=None, trust_env=False) as client:
+                async with client.stream(
+                    request.method, upstream, headers=headers, content=body
+                ) as r:
+                    async for chunk in r.aiter_bytes():
+                        yield chunk
+        return StreamingResponse(
+            _sse_iter(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
     # 抓取/重处理 arXiv HTML 可能较慢，长于文档树代理
     timeout = 300.0 if ("fetch-arxiv" in sub or "reprocess-arxiv" in sub) else 90.0
     try:
