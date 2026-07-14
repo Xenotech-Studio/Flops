@@ -23,6 +23,15 @@ FLOWDOC_COWRITER_TOOLS = frozenset(
     }
 )
 
+# FlowTask 任务读写工具 → 驱动 CoPlanner 打开对应项目（对标 FLOWDOC_COWRITER_TOOLS 之于 cowriter）。
+FLOWTASK_COPLANNER_TOOLS = frozenset(
+    {
+        "create_task",
+        "update_task",
+        "delete_task",
+    }
+)
+
 
 def _tool_result_ok(result: Any) -> bool:
     if not isinstance(result, dict):
@@ -240,4 +249,63 @@ def apply_cowriter_layout_after_flowdoc_tool(
         "conversation_id": conversation_id,
         "seq": seq,
         "layout": {"layout_mode": "cowriter", **slot},
+    }
+
+
+def apply_coplanner_layout_after_flowtask_tool(
+    conversation: Dict[str, Any],
+    conversation_id: str,
+    tool_name: str,
+    parsed_args: Dict[str, Any],
+    result: Any,
+) -> Optional[Dict[str, Any]]:
+    """
+    若本次工具应驱动 CoPlanner，则更新 conversation 的 cowriter_layout / cowriter_layout_seq
+    的 coplanner 子桶，并返回可经 SSE 下发的 dict（含 type=cowriter_layout, layout_mode=coplanner）；
+    否则返回 None。与 apply_cowriter_layout_after_flowdoc_tool 共用同一套会话 meta（分桶结构），
+    只写 coplanner 子桶、保留 cowriter/cocoder 等其它 mode 的数据。
+    """
+    if tool_name not in FLOWTASK_COPLANNER_TOOLS:
+        return None
+    if not _tool_result_ok(result):
+        return None
+    if not isinstance(parsed_args, dict):
+        parsed_args = {}
+    if not isinstance(result, dict):
+        result = {}
+    # project_id：create_task 的 args 带 project_id；update/delete 的 args 只带 task_id，
+    # 但三种工具的成功 result 都回带了 project_id → 统一优先取 result，回退 args。
+    project_id = str(result.get("project_id") or parsed_args.get("project_id") or "").strip()
+    if not project_id:
+        return None
+
+    # 分桶结构：工具驱动只写 coplanner 子桶。coplanner 是多项目布局（project_ids 数组 +
+    # active_project_id），对标 cowriter 的 doc_ids / active_doc_id。
+    bucket = bucketize_cowriter_layout(conversation.get("cowriter_layout"))
+    prev_ids: List[str] = []
+    prev_cp = bucket.get("coplanner")
+    if isinstance(prev_cp, dict):
+        raw = prev_cp.get("project_ids")
+        if isinstance(raw, list):
+            prev_ids = [str(x).strip() for x in raw if str(x).strip()]
+
+    new_ids = _merge_doc_ids(prev_ids, project_id)  # 通用「去重列表 + 追加 id」，对 project_id 同样适用
+
+    seq = int(conversation.get("cowriter_layout_seq") or 0) + 1
+    conversation["cowriter_layout_seq"] = seq
+    slot: Dict[str, Any] = {
+        "project_ids": new_ids,
+        "active_project_id": project_id,
+    }
+    bucket["coplanner"] = slot
+    bucket["active_mode"] = "coplanner"
+    conversation["cowriter_layout"] = bucket
+
+    # SSE 单模式 delta（带 layout_mode=coplanner）：前端 applyCowriterLayoutFromServerPayload
+    # 的 coplanner 分支读 project_ids / active_project_id，无需改前端。
+    return {
+        "type": "cowriter_layout",
+        "conversation_id": conversation_id,
+        "seq": seq,
+        "layout": {"layout_mode": "coplanner", **slot},
     }
