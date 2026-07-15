@@ -16874,6 +16874,17 @@ async def post_conversation_cowriter_layout(
                 af = str(body.get("active_file") or body.get("activeFile") or "").strip()
                 slot["open_files"] = open_files
                 slot["active_file"] = (af if af in open_files else (open_files[0] if open_files else None)) or None
+            # cocoder 保护模式（Safe Mode）：开启后前端停自动保存。显式带则写，未带则沿用旧值不丢。
+            if layout_mode == "cocoder":
+                sm = body.get("safe_mode")
+                if sm is None:
+                    sm = body.get("safeMode")
+                if sm is not None:
+                    slot["safe_mode"] = bool(sm)
+                else:
+                    _prev_cocoder = bucket.get("cocoder") if isinstance(bucket.get("cocoder"), dict) else {}
+                    if isinstance(_prev_cocoder.get("safe_mode"), bool):
+                        slot["safe_mode"] = _prev_cocoder["safe_mode"]
             bucket[layout_mode] = slot
             bucket["active_mode"] = layout_mode
     conv["cowriter_layout"] = bucket
