@@ -276,6 +276,52 @@ def _task_type_milestone_like(task: dict) -> bool:
     )
 
 
+# Chore 区 / 周期性任务组子边的默认几何锚点，与 flowtask-core
+# edgeStateUtils.DEFAULT_CHORE_OFFSET 保持一致。
+_DEFAULT_CHORE_OFFSET = {"x": 75, "y": 108}
+
+
+def _task_type_is_chore_like_region(task: dict) -> bool:
+    """与 flowtask-core edgeStateUtils.taskTypeIsChoreLikeRegion 一致：
+    chore_area / periodic_group（含 legacy periodic_area）。这些父节点的子边**必须**为
+    chore，否则前端 sanitizeChoreRelationsInTasks 会判定非法并断开、连带清空子任务的
+    primaryParentId——即写工具挂父后网页仍显示为游离节点的根因。"""
+    t = str(task.get("type") or "").strip()
+    return t in ("chore_area", "periodic_group", "periodic_area")
+
+
+def _chore_children_edge_state_with(parent: dict, child_id: str) -> dict:
+    """为「新挂到 chore 区 / 周期组父下的子任务」构造父任务完整的 childrenEdgeState：
+    在保留既有条目的基础上补上 child_id 的 chore 标记，形状与 flowtask-core
+    edgeStateUtils.buildChoreEdgeStatePayload 对齐（type=chore + order + offset）。
+    order 取现有 chore 子边最大值 +1 使新子排到末尾；offset 复用同区已有子边（无则默认）。
+    上游 update_tasks 会按 childrenId 对 childrenEdgeState 做一次裁剪，故须与 childrenId 同次提交。"""
+    es = dict(parent.get("childrenEdgeState") or {})
+    orders: List[float] = []
+    sample_offset: Optional[dict] = None
+    for v in es.values():
+        if not (isinstance(v, dict) and v.get("type") == "chore"):
+            continue
+        o = v.get("order")
+        if isinstance(o, (int, float)):
+            orders.append(o)
+        off = v.get("offset")
+        if (
+            sample_offset is None
+            and isinstance(off, dict)
+            and isinstance(off.get("x"), (int, float))
+            and isinstance(off.get("y"), (int, float))
+        ):
+            sample_offset = {"x": off["x"], "y": off["y"]}
+    next_order = (max(orders) + 1) if orders else 0
+    es[child_id] = {
+        "type": "chore",
+        "order": next_order,
+        "offset": sample_offset or dict(_DEFAULT_CHORE_OFFSET),
+    }
+    return es
+
+
 def _descendants_set_via_children_id(root_id: str, by_id: Dict[str, dict]) -> Set[str]:
     """
     从 root 沿各任务 childrenId 向下遍历，收集可达子节点 id（不含 root）。
@@ -934,7 +980,12 @@ async def create_task_handler(
                 elif new_id not in children:
                     children.append(new_id)
                 # project_id 必须带上：上游对缺失 project_id 的 update 会把任务重置到 'default'
-                await update_task_in_flowtask({"id": parent_full_id, "childrenId": children, "project_id": pid})
+                parent_update: dict = {"id": parent_full_id, "childrenId": children, "project_id": pid}
+                # chore 区 / 周期性任务组父：子边必须带 chore 标记，否则前端 sanitize 会断开
+                # 该边并清空新子的 primaryParentId。须与 childrenId 同次提交（上游按 childrenId 裁剪）。
+                if _task_type_is_chore_like_region(parent):
+                    parent_update["childrenEdgeState"] = _chore_children_edge_state_with(parent, new_id)
+                await update_task_in_flowtask(parent_update)
             except Exception as e:
                 em = str(e)
                 logger.warning(f"create_task 父 childrenId 回写失败 (parent={parent_full_id}): {e}")
