@@ -6672,11 +6672,13 @@ def _flops_ref_refetch_hint(kind: str, source: Dict[str, Any]) -> str:
         path = str(source.get("path") or "").strip()
         if not path:
             return ""
+        device_id = str(source.get("device_id") or "").strip()
+        dev = f', device_id="{device_id}"' if device_id else ""
         ls = source.get("line_start")
         le = source.get("line_end")
         if kind == "local_file_lines" and ls and le:
-            return f'local_read_file(path="{path}", line_start={ls}, line_end={le})'
-        return f'local_read_file(path="{path}")'
+            return f'local_read_file(path="{path}", line_start={ls}, line_end={le}{dev})'
+        return f'local_read_file(path="{path}"{dev})'
     if kind == "url_full":
         url = str(source.get("url") or "").strip()
         if url:
