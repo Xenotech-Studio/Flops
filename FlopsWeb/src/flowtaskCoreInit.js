@@ -112,10 +112,18 @@ const addTask = async (taskBody) => {
 
 const updateTask = async (taskBody) => {
     try {
+        // 后端 update_tasks 硬拒收 project_id（跨项目移动须走 move_task_to_project），
+        // 而 diff-sync 会把整条 task 对象回传——服务端加载的 task 自带 project_id，
+        // 若不剥掉则任何已存在任务的编辑/拖动都会 400。后端按 id 反查回填 project_id，故此处剥掉无副作用。
+        let body = taskBody;
+        if (body && typeof body === 'object' && 'project_id' in body) {
+            body = { ...body };
+            delete body.project_id;
+        }
         const res = await fetch(url('/update_tasks'), {
             method: 'POST',
             headers: getMutationHeaders(),
-            body: JSON.stringify(taskBody),
+            body: JSON.stringify(body),
         });
         if (!res.ok) {
             console.error('[flowtaskCoreInit] update_tasks failed:', await res.text());
