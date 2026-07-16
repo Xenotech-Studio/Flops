@@ -1023,13 +1023,15 @@ function CowriterConnectedDocSession({
       // 顶层 transcription：只读播放（TranscriptionEditor 无 readOnly prop，播放态由组件内部提供）；
       // 与富文本共用 ydoc / WS provider。内嵌 transcription 子文档仍走上方占位（分栏内无法编辑）。
       body = (
-        <div className="cowriter-doc-pane-body cowriter-doc-pane-body--transcription cowriter-doc-session-body">
+        <div className="cowriter-doc-pane-body cowriter-doc-pane-body--rich cowriter-doc-session-body">
           {!provider ? (
             <div className="cowriter-doc-pane-placeholder" aria-busy="true">
               <p>正在连接协同编辑…</p>
             </div>
           ) : (
-            <TranscriptionEditor ydoc={ydoc} provider={provider} docId={id} />
+            <div className="cowriter-rich-editor-wrap">
+              <TranscriptionEditor ydoc={ydoc} provider={provider} docId={id} treeManager={treeManager} chromeTextPreset={chromeTextPreset} />
+            </div>
           )}
         </div>
       );

@@ -32,8 +32,10 @@ export default function EditableTitle({
       if (currentText !== newTitle) {
         titleRef.current.textContent = newTitle
         lastSavedTitleRef.current = newTitle
-        updateEmptyState()
       }
+      // 挂载/更新时无条件同步 empty 态：标题为空（如未加载到）时也加上 .empty，
+      // 让 data-placeholder（“无标题”）占位符能渲染，而非留一个空白盒子。
+      updateEmptyState()
     }
   }, [title])
 

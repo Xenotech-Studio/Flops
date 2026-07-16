@@ -18,6 +18,21 @@ export function marketIdOf(modelId) {
   return s;
 }
 
+/**
+ * 前端镜像后端 _get_model_vision_capabilities：能力表按 market_id 为键，
+ * image_understanding 或 text_reading 任一 supports=true 即视觉模型（看图/认字任一具备即可）。
+ * capabilitiesMap 为 /models/config 的 model_capabilities（{ <market_id>: { image_understanding:{supports}, ... } }）。
+ * 未测 / 缺条目 → false，与后端「未测即剥图」口径一致。
+ */
+export function modelSupportsVision(capabilitiesMap, modelId) {
+  if (!capabilitiesMap || typeof capabilitiesMap !== 'object') return false;
+  const caps = capabilitiesMap[marketIdOf(modelId)];
+  if (!caps || typeof caps !== 'object') return false;
+  const iu = caps.image_understanding && caps.image_understanding.supports;
+  const tr = caps.text_reading && caps.text_reading.supports;
+  return Boolean(iu || tr);
+}
+
 /** 与服务器 _get_allowlist_provider_key 一致：资源节点 flops/→flops；官方 owner→official；其余按 market 路由首段。 */
 export function getAllowlistProviderKeyFromModelId(modelId) {
   if (!modelId || typeof modelId !== 'string') return 'other';
