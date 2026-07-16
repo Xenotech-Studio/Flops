@@ -25,6 +25,7 @@ import {
   ConversationAttachmentsContext,
   ConversationAgentLabelContext,
   ConversationIdContext,
+  ModelVisionContext,
   ToolCardDiagContext,
   // 客户端消息加密层 —— 从 userSystem 搬出来后由 chat-ui 维护
   // (K_conv / K_agent 派生、缓存、消息字段解密、SSE encrypted_chunk 透传解密、
@@ -79,6 +80,7 @@ import CowriterFlowDocTreeSidebar from '../components/CowriterFlowDocTreeSidebar
 import { DocTreeManager } from '../tree/DocTreeManager.js';
 import { peekFlowdocTxItemName } from '../flowdoc/txItemSharedFetch.js';
 import { withClientInstanceHeader } from '../utils/clientInstance.js';
+import { modelSupportsVision } from '../utils/models.js';
 import ConversationInfoModal from '../components/ConversationInfoModal';
 import ConversationDiagModal from '../components/ConversationDiagModal';
 import ConversationHeaderMenu from '../components/ConversationHeaderMenu';
@@ -2882,6 +2884,15 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     if (found) return found.label;
     return modelConfigSnapshot.selected_model_label || sel;
   }, [effectiveSelectedModel, modelConfigSnapshot, modelOptions]);
+
+  /** 当前模型是否能看图：与后端 _strip_image_url_parts_for_nonvision_model 同口径判定，
+   *  据此决定历史消息里的图片是渲染缩略图还是「图片已隐藏」占位卡片。
+   *  能力表尚未加载（空）时按支持处理，避免首屏把图闪成占位。 */
+  const selectedModelVisionSupported = useMemo(() => {
+    const capsMap = modelConfigSnapshot.model_capabilities;
+    if (!capsMap || typeof capsMap !== 'object' || Object.keys(capsMap).length === 0) return true;
+    return modelSupportsVision(capsMap, effectiveSelectedModel);
+  }, [modelConfigSnapshot.model_capabilities, effectiveSelectedModel]);
 
   /** 当前生效模型在 thinking 维度可下发的强度档（由 server /models/config 返回）。 */
   const currentThinkingStrengths = useMemo(() => {
@@ -6479,6 +6490,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
               <ConversationAttachmentsContext.Provider value={conversationAttachmentsMap}>
               <ConversationAgentLabelContext.Provider value={composerAgentLabel}>
               <ConversationIdContext.Provider value={conversationId || ""}>
+              <ModelVisionContext.Provider value={selectedModelVisionSupported}>
               <ToolCardDiagContext.Provider value={buildToolDiag}>
               <div className="chat-messages" ref={chatMessagesScrollRef}>
                 <div className="chat-messages-inner">
@@ -6544,6 +6556,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                 </div>
               </div>
               </ToolCardDiagContext.Provider>
+              </ModelVisionContext.Provider>
               </ConversationIdContext.Provider>
               </ConversationAgentLabelContext.Provider>
               </ConversationAttachmentsContext.Provider>
