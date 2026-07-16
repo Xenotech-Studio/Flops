@@ -53,6 +53,10 @@ DOMAIN_INFO = {
         "name": "论文工具",
         "description": "处理 FlowDoc 里 paper 类型节点：读论文章节与正文、从 PDF URL / arxiv 导入为 paper、在 paper 下建 NOTE/EXP 富文本子文档。",
     },
+    "/tools/flowdoc/transcription": {
+        "name": "会议记录工具",
+        "description": "读取 FlowDoc 里 transcription（会议记录 / 转写）类型节点的转写正文（transcription-entry 块，含说话人与时间线）；这类节点不能用 doc_read。",
+    },
     "/tools/skills": {
         "name": "Skills 工具包",
         "description": "技能（Skill）管理：云端全局技能（invoke_skill / list_global_skills / install_global_skill / transfer_skill_to_global，不需要执行端）；本地执行端技能（install_skill_on_executor / invoke_skill_on_executor / list_workspace_skills_on_executor，需要执行端在线）；服务端直连 registry（search_skills_on_registry / list_hot_skills_on_registry / get_skill_detail_from_registry，支持 clawhub / flopshub / skillhub）。",
@@ -187,12 +191,15 @@ PACKAGE_SYSTEM_PROMPTS = {
 - **HTML 注释一般保留**：`<!-- ... -->` 在 FlowDoc 里被当作 markdown 节点保留。除了上面 `flowdoc-*` 系列是协议元数据**严禁删改**外，普通用户注释可以正常增删。
 - **代码块**：用 ``` 围栏，**不要**用 4 空格缩进的代码块（会和列表嵌套混淆）。
 - **分割线**：用 `---`（单独一行）。
-- **多处改动的并发姿势**：在同一个 `tool_calls` 数组里**串行连发多个 `doc_edit_as_md`** 是可以的（gate 在同一 turn 内已 doc_read 过即视为新鲜），但**不要混着 `doc_read` 一起并发**（如 `[edit, read, edit]`），那样第二个 edit 会被 gate 拦截到 fresh-read 之前的状态。原则：要么"一轮 read + 多 edit"连发，要么每个 edit 单独一轮跟 read。\n\n**飞书文档同步（在子包里）**：把文档同步/推送到飞书、查看同步状态的工具在**子包 `/tools/flowdoc/sync`**——它会缩进显示在上文「全部可用工具包」列表里本包名下。这些工具**不随本包一起可用**；需要同步或查同步状态时，**先 `open_tool_packages(["/tools/flowdoc/sync"])` 打开该子包**，再调用其中的 `sync_overview`（盘点所有配了同步的文档）、`sync_list_targets`（查某文档的同步目标与状态）、`sync_push`（把某文档推送到它的全部飞书目标，可带 force 强制覆盖）。\n\n**FlowBase 结构化数据（在子包里）**：把数据按字段与行组织、做筛选排序与分组聚合统计（实验记录/对照表、结构化清单、仪表盘等）的工具在**子包 `/tools/flowdoc/base`**——它会缩进显示在上文「全部可用工具包」列表里本包名下。这些工具**不随本包一起可用**；需要建表或增量存查结构化数据时，**先 `open_tool_packages(["/tools/flowdoc/base"])` 打开该子包**，再用其中的 `flowbase_*` 工具（建 Base/表、行的增删改查、仪表盘与 App 等）。\n\n**论文（在子包里）**：处理 FlowDoc 里 paper 类型节点（读论文章节/正文、从 PDF/arxiv 导入、paper 下 NOTE/EXP 富文本子文档）的工具在**子包 `/tools/flowdoc/paper`**——它会缩进显示在上文「全部可用工具包」列表里本包名下。这些工具**不随本包一起可用**；处理论文时**先 `open_tool_packages(["/tools/flowdoc/paper"])` 打开该子包**，再用其中的 `doc_paper_*` 工具。""",
+- **多处改动的并发姿势**：在同一个 `tool_calls` 数组里**串行连发多个 `doc_edit_as_md`** 是可以的（gate 在同一 turn 内已 doc_read 过即视为新鲜），但**不要混着 `doc_read` 一起并发**（如 `[edit, read, edit]`），那样第二个 edit 会被 gate 拦截到 fresh-read 之前的状态。原则：要么"一轮 read + 多 edit"连发，要么每个 edit 单独一轮跟 read。\n\n**飞书文档同步（在子包里）**：把文档同步/推送到飞书、查看同步状态的工具在**子包 `/tools/flowdoc/sync`**——它会缩进显示在上文「全部可用工具包」列表里本包名下。这些工具**不随本包一起可用**；需要同步或查同步状态时，**先 `open_tool_packages(["/tools/flowdoc/sync"])` 打开该子包**，再调用其中的 `sync_overview`（盘点所有配了同步的文档）、`sync_list_targets`（查某文档的同步目标与状态）、`sync_push`（把某文档推送到它的全部飞书目标，可带 force 强制覆盖）。\n\n**FlowBase 结构化数据（在子包里）**：把数据按字段与行组织、做筛选排序与分组聚合统计（实验记录/对照表、结构化清单、仪表盘等）的工具在**子包 `/tools/flowdoc/base`**——它会缩进显示在上文「全部可用工具包」列表里本包名下。这些工具**不随本包一起可用**；需要建表或增量存查结构化数据时，**先 `open_tool_packages(["/tools/flowdoc/base"])` 打开该子包**，再用其中的 `flowbase_*` 工具（建 Base/表、行的增删改查、仪表盘与 App 等）。\n\n**论文（在子包里）**：处理 FlowDoc 里 paper 类型节点（读论文章节/正文、从 PDF/arxiv 导入、paper 下 NOTE/EXP 富文本子文档）的工具在**子包 `/tools/flowdoc/paper`**——它会缩进显示在上文「全部可用工具包」列表里本包名下。这些工具**不随本包一起可用**；处理论文时**先 `open_tool_packages(["/tools/flowdoc/paper"])` 打开该子包**，再用其中的 `doc_paper_*` 工具。\n\n**会议记录 / 转写（在子包里）**：读取 FlowDoc 里 transcription 类型节点转写正文（含说话人与时间线）的工具在**子包 `/tools/flowdoc/transcription`**——它会缩进显示在上文「全部可用工具包」列表里本包名下。这些工具**不随本包一起可用**；transcription 节点**不能用 `doc_read`**，需要读会议记录 / 转写时**先 `open_tool_packages(["/tools/flowdoc/transcription"])` 打开该子包**，再用其中的 `doc_transcription_read`。""",
     "/tools/flowdoc/paper": """## 论文工具（已打开）
 处理 FlowDoc 树里类型为 **paper** 的节点（论文阅读 / 导入 / 富文本批注）。
 **读论文**：paper 节点**不要**用 `doc_read`（那是富文本 Markdown）。须 `doc_paper_get_sections` 取章节结构（仅已缓存 HTML）；若 `error_code=html_not_cached` 则 `doc_paper_bake_html` 抓取后再读；无 HTML 版时 `no_html_available`。读正文用 `doc_paper_read`（可传 `section_id` / `outline_index` / `section_path`）。
 **导入新 paper**：从 PDF URL（含聊天 COS 附件）用 `doc_paper_import_from_pdf_url`（服务端重新上传 COS 后再绑定 pdf_url，勿把附件 URL 当最终论文 URL）；从 arxiv 用 `doc_paper_import_from_arxiv`。
 **paper 下富文本子文档**：必须用 `doc_paper_create_note_subdoc` / `doc_paper_create_exp_subdoc`（固定 NOTE / EXP 稿，与客户端一致；勿对 paper 用父包的 `doc_create_subdoc` 建 document）。""",
+    "/tools/flowdoc/transcription": """## 会议记录工具（已打开）
+处理 FlowDoc 树里类型为 **transcription（会议记录 / 转写）** 的节点。
+**读转写**：transcription 节点**不要**用 `doc_read`（那是富文本 Markdown）。须用 `doc_transcription_read`——默认返回纯文本摘录（有 `max_chars` 截断），`output=json` 返回结构化转写条目（含说话人与时间线）。节点 id 来自 `get_doc_tree`。""",
     "/tools/flowdoc/sync": """## 文档同步（已打开）
 当前支持飞书云文档，未来可扩展至其他平台。
 把当前 FlowDoc 文档单向同步到飞书云文档（单向 FlowDoc → 飞书，增量优先、必要时全量覆盖）。

@@ -286,6 +286,10 @@ from tools.flowdoc.paper_tools import (
     doc_paper_import_from_pdf_url_handler,
     doc_paper_read_handler,
 )
+from tools.flowdoc.transcription_tools import (
+    doc_transcription_read_handler,
+    register_transcription_tools,
+)
 from tools.flowdoc.tools import (
     TOOL_DOC_CREATE_FROM_MD,
     TOOL_DOC_CREATE_FOLDER,
@@ -1513,6 +1517,8 @@ def init_tool_registry():
         TOOL_DOC_PAPER_CREATE_EXP_SUBDOC,
         doc_paper_create_exp_subdoc_handler,
     )
+    # 会议记录 / 转写（后端在 flowdoc-server，经 HTTP /api/transcription/agent/read 访问）
+    register_transcription_tools(register_tool)
 
     # FlowBase 结构化数据工具包（后端在 flowdoc-server，经 HTTP /api/base/* 访问，
     # 见 tools/flowbase/client.py）。命名 flowbase_<entity>_<verb>：base / table / table_rows / dashboard
@@ -3852,6 +3858,30 @@ async def execute_tool(
                         section_id=(args.get("section_id") or None),
                         outline_index=oi,
                         section_path=sp,
+                        max_chars=mc_i,
+                        output=str(outp).strip().lower(),
+                    )
+            elif function_name == "doc_transcription_read":
+                base_url, auth_header = _get_flowdoc_config(
+                    user_id, conversation_id, flops_authorization=flops_authorization
+                )
+                if not base_url:
+                    result = {"success": False, "error": "未配置 FLOWDOC_API_BASE_URL"}
+                elif not auth_header:
+                    result = {"success": False, "error": "未配置 FlowDoc 认证"}
+                else:
+                    args = arguments if isinstance(arguments, dict) else {}
+                    doc_id = (args.get("doc_id") or "") or ""
+                    mc = args.get("max_chars", 24000)
+                    try:
+                        mc_i = int(mc)
+                    except (TypeError, ValueError):
+                        mc_i = 24000
+                    outp = (args.get("output") or "text") or "text"
+                    result = await doc_transcription_read_handler(
+                        doc_id,
+                        base_url=base_url,
+                        auth_header=auth_header,
                         max_chars=mc_i,
                         output=str(outp).strip().lower(),
                     )
