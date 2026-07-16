@@ -78,12 +78,27 @@ class llm_proxy_env_for_model:
 
     def __enter__(self) -> "llm_proxy_env_for_model":
         import os
+        needs_proxy = llm_model_needs_proxy(self._model_id)
         proxy_url = get_proxy_url()
-        if proxy_url and llm_model_needs_proxy(self._model_id):
+        if needs_proxy and proxy_url:
+            # 需代理供应商（OpenRouter 等）：注入 HTTP(S)_PROXY，退出还原。
             for k in self._KEYS:
                 self._saved[k] = os.environ.get(k)
                 os.environ[k] = proxy_url
             self._applied = True
+        elif not needs_proxy:
+            # 直连供应商（DashScope / MiniMax / DeepSeek / flops 等）：主动清掉环境里已有的
+            # HTTP(S)_PROXY，退出还原。用于嵌套在「需代理主模型」proxy 上下文里的直连旁路调用
+            # ——如 read_image 恒走 DashScope 视觉模型：若继承外层 OpenRouter 代理会被 Clash
+            # 劫持导致 SSL eof。正常无外层代理时此分支为空操作，不改变既有直连行为。
+            _stripped = False
+            for k in self._KEYS:
+                if k in os.environ:
+                    self._saved[k] = os.environ.get(k)
+                    del os.environ[k]
+                    _stripped = True
+            if _stripped:
+                self._applied = True
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:

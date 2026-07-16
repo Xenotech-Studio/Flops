@@ -52,12 +52,16 @@ BOUNDLESSAI_AUXILIARY_MODEL = "boundlessai/Qwen/Qwen2.5-7B-Instruct"
 DEEPSEEK_AUXILIARY_MODEL = "deepseek/deepseek-v4-flash"
 # 百炼订阅：用白名单里的 flash 档做小快辅助
 BAILIANPLAN_AUXILIARY_MODEL = "bailianplan/qwen3.6-flash"
+# read_image 工具的视觉旁路模型：非视觉主模型看不到图时，让它调这个视觉模型「代看」。
+# 恒定走 DashScope qwen-vl（后台 DASHSCOPE_API_KEY，与主模型供应商 / BYOK 无关），
+# 因为并非所有供应商都有可靠的视觉档；可用 FLOPS_READ_IMAGE_VISION_MODEL 覆盖。
+QWEN_VISION_MODEL = (os.getenv("FLOPS_READ_IMAGE_VISION_MODEL") or "dashscope/qwen-vl-max").strip()
 
 _SENSITIVE_REVIEW_MODEL = os.getenv("LITELLM_SAFETY_REVIEW_MODEL", "openrouter/qwen/qwen-plus")
 _TITLE_AGENT_MODEL = os.getenv("LITELLM_TITLE_AGENT_MODEL", _SENSITIVE_REVIEW_MODEL)
 _WEB_READ_OPENROUTER_MODEL = os.getenv("LITELLM_WEB_READ_MODEL", "openrouter/google/gemini-2.0-flash-001")
 
-AuxiliaryPurpose = Literal["web_read", "title", "sensitive", "recall"]
+AuxiliaryPurpose = Literal["web_read", "title", "sensitive", "recall", "vision"]
 
 
 class AuxiliaryTaskLitellmBundle(NamedTuple):
@@ -196,6 +200,10 @@ def get_auxiliary_model_id(main_model_id: str, purpose: AuxiliaryPurpose) -> str
     根据用户主模型供应商，返回该场景应使用的逻辑模型 id（非 Boundless 下的 openai/ 改写形式）。
     flops 供应商：读页 / 标题 / 安全审核等均与主模型相同。
     """
+    # vision：与主模型供应商无关，恒定走 DashScope 视觉模型（read_image 工具用）。
+    # 放在 flops 分支之前——即便主模型是 flops 资源节点，也要用真正的视觉模型代看。
+    if purpose == "vision":
+        return QWEN_VISION_MODEL
     mid = str(main_model_id or "").strip()
     if mid and get_provider_from_model(mid) == "flops":
         return mid
@@ -313,6 +321,7 @@ __all__ = [
     "DEEPSEEK_AUXILIARY_MODEL",
     "MINIMAX_AUXILIARY_MODEL",
     "QWEN_AUXILIARY_MODEL",
+    "QWEN_VISION_MODEL",
     "auxiliary_task_litellm_bundle",
     "get_auxiliary_model_id",
     "get_litellm_api_key",
