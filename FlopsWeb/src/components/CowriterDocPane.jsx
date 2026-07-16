@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import { Link2, ListTree, Quote, X } from 'lucide-react';
 import * as Y from 'yjs';
 import RichEditor from '../flowdoc-editor-core/Editor.jsx';
+import TranscriptionEditor from '../flowdoc-editor-core/TranscriptionEditor.jsx';
 import PaperEditor from '../flowdoc-editor-core/PaperEditor.jsx';
 import WebPageEditor from '../flowdoc-editor-core/WebPageEditor.jsx';
 import DocumentBlockEditor from '../flowdoc-editor-core/DocumentBlockEditor.jsx';
@@ -323,6 +324,14 @@ function CowriterConnectedDocSession({
           setAnchorSubdocs((prev) => (prev.length === 0 ? prev : []));
           setPaperHostTitle(null);
           setDocKind((prev) => (prev === 'rich' ? prev : 'rich'));
+        } else if (t === 'transcription') {
+          // 顶层 transcription：与富文本同走 Yjs（snapshot + WS provider），但挂 TranscriptionEditor。
+          setRichDocTreeTitle(null);
+          setPaperMeta(null);
+          setPaperPdfUrl('');
+          setAnchorSubdocs((prev) => (prev.length === 0 ? prev : []));
+          setPaperHostTitle(null);
+          setDocKind((prev) => (prev === 'transcription' ? prev : 'transcription'));
         } else {
           setRichDocTreeTitle(null);
           setPaperMeta(null);
@@ -591,7 +600,8 @@ function CowriterConnectedDocSession({
   const [provider, setProvider] = useState(null);
 
   useEffect(() => {
-    if (docKind !== 'rich' || !id || !authReady || !tokenOk || !httpRoot) return undefined;
+    if ((docKind !== 'rich' && docKind !== 'transcription') || !id || !authReady || !tokenOk || !httpRoot)
+      return undefined;
     const ac = new AbortController();
     const cid = String(conversationId || '').trim();
     const q = cid ? `?conversation_id=${encodeURIComponent(cid)}` : '';
@@ -614,7 +624,7 @@ function CowriterConnectedDocSession({
   }, [docKind, id, conversationId, ydoc, getAuthHeaders, authReady, tokenOk, httpRoot]);
 
   useEffect(() => {
-    if (docKind !== 'rich' || !id || !authReady || !tokenOk || !wsServerUrl) {
+    if ((docKind !== 'rich' && docKind !== 'transcription') || !id || !authReady || !tokenOk || !wsServerUrl) {
       return undefined;
     }
 
@@ -1007,6 +1017,20 @@ function CowriterConnectedDocSession({
             baseId={flowbaseBaseId}
             docId={id}
           />
+        </div>
+      );
+    } else if (docKind === 'transcription') {
+      // 顶层 transcription：只读播放（TranscriptionEditor 无 readOnly prop，播放态由组件内部提供）；
+      // 与富文本共用 ydoc / WS provider。内嵌 transcription 子文档仍走上方占位（分栏内无法编辑）。
+      body = (
+        <div className="cowriter-doc-pane-body cowriter-doc-pane-body--transcription cowriter-doc-session-body">
+          {!provider ? (
+            <div className="cowriter-doc-pane-placeholder" aria-busy="true">
+              <p>正在连接协同编辑…</p>
+            </div>
+          ) : (
+            <TranscriptionEditor ydoc={ydoc} provider={provider} docId={id} />
+          )}
         </div>
       );
     } else if (docKind === 'rich') {
