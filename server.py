@@ -6816,6 +6816,7 @@ def _maybe_enqueue_video_preview(
 # kind 当前枚举（仅决定 re-fetch 提示用哪个工具，不决定模式）：
 #   flowdoc_full / flowdoc_selection: source = { doc_id, anchor?: {head, tail} }
 #   local_file_full / local_file_lines: source = { path, line_start?, line_end?, device_id? }
+#   local_dir: source = { path, device_id? }（恒 pointer；content_md 恒空，投影成列目录提示）
 #   url_full: source = { url, content_type? }
 FLOPS_REFS_FIELD = "flops_refs"
 
@@ -6886,6 +6887,14 @@ def _flops_ref_refetch_hint(kind: str, source: Dict[str, Any]) -> str:
         if kind == "local_file_lines" and ls and le:
             return f'local_read_file(path="{path}", line_start={ls}, line_end={le}{dev})'
         return f'local_read_file(path="{path}"{dev})'
+    if kind == "local_dir":
+        path = str(source.get("path") or "").strip()
+        if not path:
+            return ""
+        device_id = str(source.get("device_id") or "").strip()
+        dev = f', device_id="{device_id}"' if device_id else ""
+        # 目录=列目录，非读文件；需递归/筛选/统计时改用 local_exec_command 跑 ls -R / find / tree 等
+        return f'local_list_files(path="{path}"{dev}) 列目录内容（需递归/筛选可改用 local_exec_command 跑 ls -R / find / tree）'
     if kind == "url_full":
         url = str(source.get("url") or "").strip()
         if url:
@@ -6900,6 +6909,8 @@ def _flops_ref_kind_label(kind: str) -> str:
         return "FlowDoc 文档"
     if kind in ("local_file_full", "local_file_lines"):
         return "本地文件"
+    if kind == "local_dir":
+        return "本地文件夹"
     if kind == "url_full":
         return "网页"
     return "资源"
