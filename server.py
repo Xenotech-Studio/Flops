@@ -6988,92 +6988,6 @@ def _format_flops_refs_is_meta_content(refs: List[Dict[str, Any]]) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
-# ────────── assistant 正文里的 [[ref:path:start-end:deviceId]] 标记 → 可点击 <flops_ref> 引用块 ──────────
-# 模型在回复里写 [[ref:/abs/path.js:40-52:dev_xxx]]，server 在写库前扫描并替换为与用户 Cmd+L 完全同构的
-# <flops_ref kind="local_file_lines" ...>excerpt</flops_ref> 块（excerpt 现读远端执行端文件填入）。前端据此
-# 渲染成可点 pill：点开 Cocoder 对应文件 + 高亮行段。
-_REF_MARKER_RE = re.compile(r"\[\[ref:(.+?)\]\]", re.DOTALL)
-
-
-def _parse_ref_marker_body(body: str):
-    """从 [[ref:...]] 内文解析 (path, start, end, device_id)。路径可含冒号（Windows 盘符），故从右往左切：
-    末段=device_id，倒数第二段=start-end，其余=path。解析/校验失败返回 None（标记原样保留）。"""
-    s = str(body or "").strip()
-    i_dev = s.rfind(":")
-    if i_dev <= 0:
-        return None
-    device_id = s[i_dev + 1:].strip()
-    rest = s[:i_dev]
-    i_rng = rest.rfind(":")
-    if i_rng <= 0:
-        return None
-    rng = rest[i_rng + 1:].strip()
-    path = rest[:i_rng].strip()
-    m = re.match(r"^(\d+)\s*-\s*(\d+)$", rng)
-    if not path or not device_id or not m:
-        return None
-    start, end = int(m.group(1)), int(m.group(2))
-    if start < 1 or end < start:
-        return None
-    return path, start, end, device_id
-
-
-async def _expand_ref_markers_in_assistant(text: str, *, user_id: str, conversation_id: Optional[str], fallback_device_id: str) -> str:
-    """把 assistant 正文里的所有 [[ref:...]] 标记替换成 <flops_ref> 摘录块（读远端文件填 excerpt）。
-    读取失败降级为 [无法读取: err]，pill 仍可渲染。解析失败的标记原样保留。"""
-    if not text or "[[ref:" not in text:
-        return text
-    matches = list(_REF_MARKER_RE.finditer(text))
-    if not matches:
-        return text
-    replacements = []  # (start_idx, end_idx, replacement_str)
-    for mm in matches:
-        parsed = _parse_ref_marker_body(mm.group(1))
-        if not parsed:
-            continue
-        path, ls, le, device_id = parsed
-        dev = device_id or str(fallback_device_id or "").strip()
-        excerpt = ""
-        try:
-            res = await _send_run_tool_and_wait_stream(
-                user_id=user_id,
-                device_id=dev,
-                task_id=uuid.uuid4().hex,
-                tool_name="local_read_file",
-                arguments={"path": path, "line_start": ls, "line_end": le, "device_id": dev},
-                stream_sink=None,
-                timeout_seconds=30.0,
-                conversation_id=conversation_id,
-            )
-            if isinstance(res, dict) and isinstance(res.get("content"), str):
-                excerpt = res["content"]
-            else:
-                err = (res.get("error") if isinstance(res, dict) else None) or "读取失败"
-                excerpt = f"[无法读取: {err}]"
-        except Exception as e:
-            excerpt = f"[无法读取: {e}]"
-        filename = re.split(r"[\\/]", path)[-1] or path
-        r = {
-            "kind": "local_file_lines",
-            "key": f"local_file_lines:{dev}:{path}:{ls}-{le}",
-            "title": f"{filename}:{ls}-{le}",
-            "char_count": len(excerpt),
-            "mention_text": f"@{filename}:{ls}-{le}",
-            "source": {"path": path, "line_start": ls, "line_end": le, "device_id": dev},
-        }
-        block = f"<flops_ref {_flops_ref_excerpt_attrs(r)} begin>\n{excerpt}\n</flops_ref>"
-        replacements.append((mm.start(), mm.end(), block))
-    if not replacements:
-        return text
-    out, cursor = [], 0
-    for s_idx, e_idx, rep in replacements:
-        out.append(text[cursor:s_idx])
-        out.append(rep)
-        cursor = e_idx
-    out.append(text[cursor:])
-    return "".join(out)
-
-
 def _is_standalone_user_turn(m: Any) -> bool:
     """regenerate / edit 锚点计数口径：真正独立的用户回合。
     排除 isMeta（附件 / 资源引用 / task_event 等）和 arrival=='injection'（立刻穿插——前端把它折叠进
@@ -21610,25 +21524,6 @@ async def chat_stream(
                             final_messages[-1]["reasoning_content"] = reasoning_message_content
                         elif "reasoning_content" in final_messages[-1]:
                             del final_messages[-1]["reasoning_content"]
-
-                # [[ref:path:start-end:deviceId]] → 可点击 <flops_ref> 引用块（仅纯文本 assistant 尾条；写库前展开）。
-                try:
-                    _ref_last = final_messages[-1] if final_messages else None
-                    if (
-                        isinstance(_ref_last, dict)
-                        and _ref_last.get("role") == "assistant"
-                        and not _ref_last.get("tool_calls")
-                        and isinstance(_ref_last.get("content"), str)
-                        and "[[ref:" in _ref_last["content"]
-                    ):
-                        _ref_last["content"] = await _expand_ref_markers_in_assistant(
-                            _ref_last["content"],
-                            user_id=user_id,
-                            conversation_id=conversation_id,
-                            fallback_device_id=active_device_id,
-                        )
-                except Exception as _ref_exc:
-                    logger.warning(f"[{request_id}] 展开 [[ref:]] 标记失败: {_ref_exc}", exc_info=False)
 
                 conversation["messages"] = final_messages
                 messages[:] = final_messages
