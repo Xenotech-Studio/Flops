@@ -10,6 +10,7 @@ FLOWDOC_COWRITER_TOOLS = frozenset(
     {
         "doc_create_from_md",
         "doc_read",
+        "doc_transcription_read",
         "doc_write_as_md",
         "doc_edit_as_md",
         "doc_patch_as_md",
