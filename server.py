@@ -13687,6 +13687,113 @@ def _merge_opened_and_skill_overlay(
     return out
 
 
+def _json_brackets_balanced(s: str) -> bool:
+    """粗判 JSON 字符串的 {}/[] 是否配平（忽略字符串字面量内部的括号）。
+
+    配平 => 结构完整，多半不是"传输被截断"，而是语法非法（如某字段值缺引号）；
+    不配平 => 尾部残缺，典型是流式响应被中断 / idle timeout 收到半截。
+    """
+    depth = 0
+    in_str = False
+    esc = False
+    for ch in s:
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch in "{[":
+            depth += 1
+        elif ch in "}]":
+            depth -= 1
+            if depth < 0:
+                return False
+    return depth == 0 and not in_str
+
+
+def _try_repair_unquoted_json_values(s: str) -> Optional[str]:
+    """容错修复：给对象里"冒号后未加引号的裸字符串值"补上引号后重试解析。
+
+    典型畸形（某些模型在 CJK + 全角标点混排时偶发）：
+        {"a": ["x"], "search_goal": 全面调研…信息, "search_mode": "y"}
+    其中 search_goal 的值裸奔无引号。这里逐字符扫描，遇到对象层的 `:` 后若下一个
+    非空白字符不是合法 JSON 值起始（" { [ - 0-9 t/f/n），就把该值一路读到同层的
+    下一个 `,` / `}` / `]`，去掉首尾空白后整体用引号包起来（转义内部 " 与 \\）。
+    修复后能 json.loads 成对象才返回修复串，否则返回 None（交给上层判失败）。
+    """
+    if not s or ":" not in s:
+        return None
+    out: List[str] = []
+    i = 0
+    n = len(s)
+    in_str = False
+    esc = False
+    repaired = False
+    _value_start = set('"{[-0123456789tfn')
+    while i < n:
+        ch = s[i]
+        if in_str:
+            out.append(ch)
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch != ":":
+            out.append(ch)
+            i += 1
+            continue
+        # 命中对象层的冒号：向后跳过空白，看值的起始字符
+        out.append(ch)
+        i += 1
+        j = i
+        while j < n and s[j] in " \t\r\n":
+            out.append(s[j])
+            j += 1
+        if j >= n:
+            i = j
+            break
+        if s[j] in _value_start:
+            # 合法值起始，原样交给下一轮扫描
+            i = j
+            continue
+        # 裸值：读到同层的 , / } / ]（不进字符串内部；此处裸值本就无引号）
+        k = j
+        while k < n and s[k] not in ",}]":
+            k += 1
+        raw = s[j:k].rstrip()
+        trailing_ws = s[j + len(raw):k]  # 被 rstrip 掉的尾随空白，补回以保持位置
+        esc_val = raw.replace("\\", "\\\\").replace('"', '\\"')
+        # 去掉裸值内部可能的裸控制字符换行，避免再次非法
+        esc_val = esc_val.replace("\r", "\\r").replace("\n", "\\n").replace("\t", "\\t")
+        out.append('"' + esc_val + '"' + trailing_ws)
+        repaired = True
+        i = k
+    if not repaired:
+        return None
+    candidate = "".join(out)
+    try:
+        obj = json.loads(candidate)
+    except Exception:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    return candidate
+
+
 def _conversation_skill_catalog_upsert_after_install(
     user_id: str,
     conversation_id: str,
@@ -20338,6 +20445,8 @@ async def chat_stream(
 
                             parsed_tool_args = {}
                             _tool_args_malformed = False
+                            _tool_args_fail_kind = ""  # "" | "truncated" | "invalid_json" | "not_object"
+                            _tool_args_parse_err = ""
                             if isinstance(tool_args, dict):
                                 parsed_tool_args = dict(tool_args)
                             elif isinstance(tool_args, str):
@@ -20353,11 +20462,36 @@ async def chat_stream(
                                         else:
                                             # 合法 JSON 但不是对象（裸数组 / 字符串等）：无法当工具参数
                                             _tool_args_malformed = True
-                                    except Exception:
-                                        # 非法 / 截断 JSON：典型是 LLM 流式响应被中断（idle timeout / partial
-                                        # response），arguments 只收到半截（如 '{"session_id":'）。绝不能拿它去
-                                        # 执行工具——历史上这会让 worker 卡死在工具里、留下永不结束的 active run（case 1）。
-                                        _tool_args_malformed = True
+                                            _tool_args_fail_kind = "not_object"
+                                    except Exception as _je:
+                                        _tool_args_parse_err = str(_je)
+                                        # 先尝试一次容错修复：给"冒号后未加引号的裸字符串值"补引号后重解析。
+                                        # 某些模型（如 deepseek 系）在 CJK + 全角标点混排时偶发这种畸形——
+                                        # 结构完整但某字段值裸奔无引号，本可救回而不必让模型整轮重试。
+                                        _repaired = _try_repair_unquoted_json_values(_ta_stripped)
+                                        if _repaired is not None:
+                                            try:
+                                                parsed_tool_args = json.loads(_repaired)
+                                                logger.warning(
+                                                    f"[{request_id}] {get_time_offset(request_start_time)} "
+                                                    f"工具 {tool_name} 参数非法 JSON 已容错修复（补齐裸值引号）："
+                                                    f"{_tool_args_parse_err}"
+                                                )
+                                            except Exception:
+                                                parsed_tool_args = {}
+                                                _tool_args_malformed = True
+                                        else:
+                                            _tool_args_malformed = True
+                                        if _tool_args_malformed:
+                                            # 区分两类失败：括号配平 => 结构完整但语法非法（如缺引号）；
+                                            # 不配平 => 尾部残缺，典型是 LLM 流式响应被中断（idle timeout /
+                                            # partial response）。绝不能拿半截参数去执行工具——历史上这会让
+                                            # worker 卡死在工具里、留下永不结束的 active run（case 1）。
+                                            _tool_args_fail_kind = (
+                                                "invalid_json"
+                                                if _json_brackets_balanced(_ta_stripped)
+                                                else "truncated"
+                                            )
                             else:
                                 parsed_tool_args = {}
 
@@ -20396,20 +20530,41 @@ async def chat_stream(
                             # skip-execute 代执行通道（下方 `if flowdoc_skip_execute:` 分支会把 prebuilt 当 result）。
                             if _tool_args_malformed and not flowdoc_skip_execute:
                                 flowdoc_skip_execute = True
-                                flowdoc_prebuilt_result = {
-                                    "success": False,
-                                    "error": (
+                                if _tool_args_fail_kind == "invalid_json":
+                                    # 括号配平 => 结构完整、并非截断，是模型生成了语法非法的 JSON
+                                    # （典型：某字段值缺引号）。给出准确原因，让模型改正格式重发。
+                                    _malformed_err = (
+                                        "工具调用参数不是合法 JSON："
+                                        f"模型生成了非法 JSON（{_tool_args_parse_err or '语法错误'}），"
+                                        "已跳过本次工具执行；请修正格式后重新发起该工具调用"
+                                        "（注意所有字符串值都要用双引号包裹）。"
+                                        f"（原始参数片段：{tool_args_text[:200]}）"
+                                    )
+                                elif _tool_args_fail_kind == "not_object":
+                                    _malformed_err = (
+                                        "工具调用参数是合法 JSON 但不是对象（应为 {...} 形式），"
+                                        "已跳过本次工具执行；请重新发起该工具调用。"
+                                        f"（原始参数片段：{tool_args_text[:200]}）"
+                                    )
+                                else:
+                                    # 括号不配平 => 尾部残缺，疑似流式被中断 / 截断
+                                    _malformed_err = (
                                         "工具调用参数不是合法 JSON 对象，疑似流式响应被中断 / 截断，已跳过本次工具执行；"
                                         "请重新发起该工具调用。"
                                         f"（原始参数片段：{tool_args_text[:200]}）"
-                                    ),
+                                    )
+                                flowdoc_prebuilt_result = {
+                                    "success": False,
+                                    "error": _malformed_err,
                                     "tool_args_malformed": True,
+                                    "tool_args_fail_kind": _tool_args_fail_kind or "truncated",
                                 }
                                 yield f"data: {json.dumps({'type': 'tool_call_ready', 'index': i, 'name': tool_name, 'arguments': tool_args_text}, ensure_ascii=False)}\n\n"
                                 await asyncio.sleep(0)
                                 logger.warning(
                                     f"[{request_id}] {get_time_offset(request_start_time)} "
-                                    f"工具 {tool_name} 参数非法 JSON，跳过执行并回错误结果（防 partial-stream 卡死）"
+                                    f"工具 {tool_name} 参数非法 JSON（kind={_tool_args_fail_kind or 'truncated'}），"
+                                    f"跳过执行并回错误结果（防 partial-stream 卡死）"
                                 )
 
                             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 执行工具 {i+1}/{len(tool_calls_dict)}: {tool_name}")
