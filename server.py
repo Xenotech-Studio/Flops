@@ -6974,6 +6974,26 @@ def _flops_ref_excerpt_attrs(r: Dict[str, Any]) -> str:
     return " ".join(attrs)
 
 
+def _flops_ref_assistant_attrs(r: Dict[str, Any]) -> str:
+    """渲染 assistant 正文里可点击引用 <flops_ref/> 标签的精简属性串。
+
+    与用户侧摘录段 `_flops_ref_excerpt_attrs` 刻意分开：assistant 侧的 <flops_ref/> 是纯元信息自闭合标签，
+    唯二消费方是「前端 pill」（读 path/line_start/line_end/device_id + title 显示）与「模型后续轮再读」
+    （据属性照抄 local_read_file 取当前内容）。故只发这最小集，不带 key/char_count/mention——那些是
+    composer / 用户侧 flops_refs 协议的字段（chip 去重、@mention 子串匹配、字数副标），assistant 侧无消费方，
+    嵌进来只是噪声 + token 税。也不再内嵌 excerpt：那是会过期的快照，反而污染模型自己的历史正文。"""
+    kind = str(r.get("kind") or "")
+    title = str(r.get("title") or "")
+    source = r.get("source") if isinstance(r.get("source"), dict) else {}
+    attrs: List[str] = [f'kind="{kind}"', f'title="{title}"']
+    for sk in ("path", "line_start", "line_end", "device_id"):
+        sv = source.get(sk) if isinstance(source, dict) else None
+        if sv is None or sv == "":
+            continue
+        attrs.append(f'{sk}="{sv}"')
+    return " ".join(attrs)
+
+
 def _format_flops_refs_is_meta_content(refs: List[Dict[str, Any]]) -> str:
     """把 flops_refs 渲染为一条 isMeta user 的 content；分"指针"/"摘录"两段，按需省略空段。"""
     if not refs:
@@ -7014,10 +7034,13 @@ def _format_flops_refs_is_meta_content(refs: List[Dict[str, Any]]) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
-# ────────── assistant 正文里的 [[ref:path:start-end:deviceId]] 标记 → 可点击 <flops_ref> 引用块 ──────────
-# 模型在回复里写 [[ref:/abs/path.js:40-52:dev_xxx]]，server 在写库前扫描并替换成与用户 Cmd+L 完全同构的
-# <flops_ref kind="local_file_lines" ...>excerpt</flops_ref> 块（excerpt 现读远端执行端文件填入）。前端据此
-# 渲染成可点 pill：点开 Cocoder 对应文件 + 高亮行段。
+# ────────── assistant 正文里的 [[ref:path:start-end:deviceId]] 标记 → 可点击 <flops_ref/> 引用标签 ──────────
+# 模型在回复里写 [[ref:/abs/path.js:40-52:dev_xxx]]，server 在写库前扫描并替换成一个纯元信息的自闭合
+# <flops_ref kind="local_file_lines" title=".." path=".." line_start=".." line_end=".." device_id=".."/> 标签。
+# 前端据此渲染成可点 pill：点开 Cocoder 对应文件 + 高亮行段（内容点开时按需读，不预取）。
+# 刻意不内嵌文件 excerpt：模型引用的就是它自己选的行，无需回灌；快照会过期、污染历史正文、每轮复读增 token。
+# 也因此不再做写库前的远端 local_read_file（省一次可能 30s 的阻塞往返 + 去掉 executor 离线时把 [无法读取]
+# 烙进模型正文的失败态）。
 _REF_MARKER_RE = re.compile(r"\[\[ref:(.+?)\]\]", re.DOTALL)
 
 
@@ -7044,9 +7067,10 @@ def _parse_ref_marker_body(body: str):
     return path, start, end, device_id
 
 
-async def _expand_ref_markers_in_assistant(text: str, *, user_id: str, conversation_id, fallback_device_id: str) -> str:
-    """把 assistant 正文里所有 [[ref:...]] 标记替换成 <flops_ref> 摘录块（读远端文件填 excerpt）。
-    读取失败降级 [无法读取: err]（pill 仍可渲染）；解析失败的标记原样保留。"""
+async def _expand_ref_markers_in_assistant(text: str, *, fallback_device_id: str) -> str:
+    """把 assistant 正文里所有 [[ref:...]] 标记替换成纯元信息的自闭合 <flops_ref .../> 标签。
+    不读远端文件、不内嵌 excerpt（详见上方段落说明）；解析失败的标记原样保留。
+    保持 async 仅为兼容调用点的 await；现无任何 I/O。"""
     if not text or "[[ref:" not in text:
         return text
     matches = list(_REF_MARKER_RE.finditer(text))
@@ -7059,35 +7083,13 @@ async def _expand_ref_markers_in_assistant(text: str, *, user_id: str, conversat
             continue
         path, ls, le, device_id = parsed
         dev = device_id or str(fallback_device_id or "").strip()
-        excerpt = ""
-        try:
-            res = await _send_run_tool_and_wait_stream(
-                user_id=user_id,
-                device_id=dev,
-                task_id=uuid.uuid4().hex,
-                tool_name="local_read_file",
-                arguments={"path": path, "offset": ls, "limit": le - ls + 1, "device_id": dev},
-                stream_sink=None,
-                timeout_seconds=30.0,
-                conversation_id=conversation_id,
-            )
-            if isinstance(res, dict) and isinstance(res.get("content"), str):
-                excerpt = res["content"]
-            else:
-                err = (res.get("error") if isinstance(res, dict) else None) or "读取失败"
-                excerpt = f"[无法读取: {err}]"
-        except Exception as e:
-            excerpt = f"[无法读取: {e}]"
         filename = re.split(r"[\\/]", path)[-1] or path
         r = {
             "kind": "local_file_lines",
-            "key": f"local_file_lines:{dev}:{path}:{ls}-{le}",
             "title": f"{filename}:{ls}-{le}",
-            "char_count": len(excerpt),
-            "mention_text": f"@{filename}:{ls}-{le}",
             "source": {"path": path, "line_start": ls, "line_end": le, "device_id": dev},
         }
-        block = f"<flops_ref {_flops_ref_excerpt_attrs(r)} begin>\n{excerpt}\n</flops_ref>"
+        block = f"<flops_ref {_flops_ref_assistant_attrs(r)}/>"
         replacements.append((mk.start(), mk.end(), block))
     if not replacements:
         return text
@@ -21649,8 +21651,6 @@ async def chat_stream(
                     ):
                         _ref_last["content"] = await _expand_ref_markers_in_assistant(
                             _ref_last["content"],
-                            user_id=user_id,
-                            conversation_id=conversation_id,
                             fallback_device_id=active_device_id,
                         )
                 except Exception as _ref_exc:
