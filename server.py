@@ -1480,7 +1480,7 @@ def init_tool_registry():
             "type": "function",
             "function": {
                 "name": "search_engine",
-                "description": "使用搜索引擎获取与查询相关的一系列链接。支持并行多查询：queries 为数组，可传多条搜索句（如 [\"A\", \"B\", \"C\"]），一次调用并行执行后合并去重。多条 query 时必须提供 top_n（正整数）和 search_goal；单条 query 时可选。仅产出链接列表，不获取页面正文；须再调用读页工具：read_page_subagent（有目标概括、产出摘要要点）与 read_page_raw（瘦身后原文）为不同工具，按任务选择或混用；结果中的 title、desc 不能作为事实依据。选择搜索引擎时：参数名必须为 search_mode（不要用 search_engine）；选 Google 时值必须为 google_serp_api（不要写 google）。不传 search_mode 时默认 tencent-api。",
+                "description": "使用搜索引擎获取与查询相关的一系列链接。支持并行多查询：queries 为数组，可传多条搜索句（如 [\"A\", \"B\", \"C\"]），一次调用并行执行后合并去重。top_n 和 search_goal 均为可选、默认不传；**默认不做 AI 精选、直接返回全部去重结果（推荐）**，由你自己在后续读页时挑选链接。仅当去重结果过多、且确需 AI 按目标压缩为少数几条时，才传 top_n（正整数）并附带 search_goal。仅产出链接列表，不获取页面正文；须再调用读页工具：read_page_subagent（有目标概括、产出摘要要点）与 read_page_raw（瘦身后原文）为不同工具，按任务选择或混用；结果中的 title、desc 不能作为事实依据。选择搜索引擎时：参数名必须为 search_mode（不要用 search_engine）；选 Google 时值必须为 google_serp_api（不要写 google）。不传 search_mode 时默认 tencent-api。",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -1490,8 +1490,8 @@ def init_tool_registry():
                             "description": "参数名必须为 queries（复数）。搜索句数组：单条传 [\"搜索词\"]，多条传 [\"词1\", \"词2\", ...] 会并行执行，每条取 results_per_query 条后合并去重。多角度查证时优先传多条。",
                         },
                         "results_per_query": {"type": "integer", "description": "每条 query 要的结果数（1～50），默认 10。腾讯 API / SerpAPI 每条请求取前 N 条后合并。"},
-                        "top_n": {"type": "integer", "description": "合并去重后用 LLM 筛出最相关的 top_n 条。当 queries 为多条时必传且须为正整数（如 5、8）；单条 query 时可传 0 或不传表示不筛、返回全部。"},
-                        "search_goal": {"type": "string", "description": "本次批量搜索的总目标/意图（例如：对比 A 与 B、综述某主题、为写报告收集材料）。当 queries 为多条时必传，便于 LLM 按该目标筛选 top_n 条；单条 query 时可选。"},
+                        "top_n": {"type": "integer", "description": "可选高级参数，一般不要传。默认（不传或 0）不做 AI 精选、返回全部去重结果，由你在后续读页时自行挑选。仅当去重结果过多、且确需 AI 按 search_goal 压缩为少数几条时，才传正整数，并同时传 search_goal。"},
+                        "search_goal": {"type": "string", "description": "可选，仅配合 top_n 使用时的筛选目标/意图（例如：对比 A 与 B、综述某主题、为写报告收集材料）；不传 top_n 时无需提供。"},
                         "search_mode": {
                             "type": "string",
                             "enum": ["tencent-api", "google_serp_api", "bing_serp_api", "ddg_serp_api"],
@@ -7066,7 +7066,7 @@ async def _expand_ref_markers_in_assistant(text: str, *, user_id: str, conversat
                 device_id=dev,
                 task_id=uuid.uuid4().hex,
                 tool_name="local_read_file",
-                arguments={"path": path, "line_start": ls, "line_end": le, "device_id": dev},
+                arguments={"path": path, "offset": ls, "limit": le - ls + 1, "device_id": dev},
                 stream_sink=None,
                 timeout_seconds=30.0,
                 conversation_id=conversation_id,

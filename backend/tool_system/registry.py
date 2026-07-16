@@ -127,7 +127,7 @@ PACKAGE_SYSTEM_PROMPTS = {
     "/tools/general": "",
     "/tools/astro": "",
     "/tools/web_search": """## Web search 工具包（已打开）
-- search_engine：支持并行多查询——queries 为数组，可一次传多条搜索句（如 [\"角度1\", \"角度2\"]），并行执行后合并去重。多条 query 时必须同时传 top_n（正整数）和 search_goal，否则工具会报错。单条 query 时 top_n、search_goal 可选。仅产出链接列表，不获取页面正文；要确定实情须对选中链接再调 **read_page_subagent**（概括）与/或 **read_page_raw**（原文）。
+- search_engine：支持并行多查询——queries 为数组，可一次传多条搜索句（如 [\"角度1\", \"角度2\"]），并行执行后合并去重。**默认返回全部去重结果、不做 AI 精选**；top_n、search_goal 均为可选、一般不传，由你自己在后续读页时挑选链接。仅当去重结果过多、且确需 AI 按目标压缩为少数几条时，才传 top_n（正整数）并附 search_goal。仅产出链接列表，不获取页面正文；要确定实情须对选中链接再调 **read_page_subagent**（概括）与/或 **read_page_raw**（原文）。
 - 搜索引擎：参数名必须为 **search_mode**（不要用 search_engine）；选 Google 时值必须为 **google_serp_api**（不要写 google）。(1) tencent-api 默认；(2) google_serp_api 为 Google，质量最佳，需 SERPAPI_API_KEY；(3) bing_serp_api / ddg_serp_api 为备选。
 - **按话题选择搜索引擎**：与开发、技术、学术、关键实时信息相关的话题，用 search_mode=google_serp_api；其他日常、非紧要话题用默认 tencent-api。若先用 tencent-api 搜到结果很少或明显不相关，应再试一次 search_mode=google_serp_api。
 - read_page_subagent：**生成调用参数时先写 goal（阅读目标），再写 items（URL 列表）**，与工具 schema 字段顺序一致。返回 readings 以 URL 为键（见工具说明）。每页 .links 可再作为 items 延伸阅读。要原文用 read_page_raw。
