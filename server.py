@@ -6818,6 +6818,8 @@ def _maybe_enqueue_video_preview(
 #   local_file_full / local_file_lines: source = { path, line_start?, line_end?, device_id? }
 #   local_dir: source = { path, device_id? }（恒 pointer；content_md 恒空，投影成列目录提示）
 #   url_full: source = { url, content_type? }
+#   flowtask_task: source = { task_id, project_id }（恒 pointer；投影成"用 show_task_tree_in_project 定位该任务"提示）
+#   flowtask_subtree: source = { task_id, project_id, task_count? }（excerpt；插入时前端拉「该任务 + 全部后代」文本子树内嵌）
 FLOPS_REFS_FIELD = "flops_refs"
 
 
@@ -6895,6 +6897,15 @@ def _flops_ref_refetch_hint(kind: str, source: Dict[str, Any]) -> str:
         dev = f', device_id="{device_id}"' if device_id else ""
         # 目录=列目录，非读文件；需递归/筛选/统计时改用 local_exec_command 跑 ls -R / find / tree 等
         return f'local_list_files(path="{path}"{dev}) 列目录内容（需递归/筛选可改用 local_exec_command 跑 ls -R / find / tree）'
+    if kind in ("flowtask_task", "flowtask_subtree"):
+        project_id = str(source.get("project_id") or "").strip()
+        if not project_id:
+            return ""
+        task_id = str(source.get("task_id") or "").strip()
+        short = task_id[:8] if task_id else ""
+        loc = f"（在树中找 id 前缀 {short} 的任务）" if short else ""
+        # 单任务/子树都指向整项目树工具；需备注/截止等字段可加 include_task_fields，或 get_tasks 拉全量
+        return f'show_task_tree_in_project(project_id="{project_id}"){loc}'
     if kind == "url_full":
         url = str(source.get("url") or "").strip()
         if url:
@@ -6911,6 +6922,10 @@ def _flops_ref_kind_label(kind: str) -> str:
         return "本地文件"
     if kind == "local_dir":
         return "本地文件夹"
+    if kind == "flowtask_task":
+        return "FlowTask 任务"
+    if kind == "flowtask_subtree":
+        return "FlowTask 任务子树"
     if kind == "url_full":
         return "网页"
     return "资源"
@@ -6951,7 +6966,7 @@ def _flops_ref_excerpt_attrs(r: Dict[str, Any]) -> str:
     mention = str(r.get("mention_text") or "").strip()
     if mention:
         attrs.append(f'mention="{mention}"')
-    for sk in ("doc_id", "host_doc_id", "host_title", "path", "line_start", "line_end", "device_id", "url"):
+    for sk in ("doc_id", "host_doc_id", "host_title", "path", "line_start", "line_end", "device_id", "url", "task_id", "project_id", "task_count"):
         sv = source.get(sk) if isinstance(source, dict) else None
         if sv is None or sv == "":
             continue
