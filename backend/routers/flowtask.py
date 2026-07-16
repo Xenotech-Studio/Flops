@@ -55,6 +55,10 @@ from tools.flowtask.client import (
     move_task_to_project_in_flowtask,
     update_task_in_flowtask,
 )
+from tools.flowtask.tools import (
+    build_task_tree_lines,
+    _descendants_set_via_children_id,
+)
 from user_system import get_user_id_from_token
 from conversation_system.store import (
     add_conversation_to_flowtask_folder,
@@ -832,6 +836,60 @@ async def list_flowtask_tasks(
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"FlowTask 服务暂不可用: {e}")
     return {"tasks": tasks if isinstance(tasks, list) else []}
+
+
+@router.get("/api/flowtask/task_subtree")
+async def get_flowtask_task_subtree(
+    project_id: Optional[str] = Query(default=None),
+    task_id: Optional[str] = Query(default=None),
+    include_archived: Optional[str] = Query(default=None),
+    user_id: str = Depends(get_current_user_id),
+):
+    """给定项目内某任务，返回「该任务 + 其全部后代（沿 childrenId 向下）」的文本子树。
+    复用 build_task_tree_lines（与 agent 的 show_task_tree_in_project 同一渲染），供前端
+    flowtask_subtree 引用在插入时把 content_md 内嵌为 excerpt。"""
+    pid = (project_id or "").strip()
+    tid = (task_id or "").strip()
+    if not pid or not tid:
+        raise HTTPException(status_code=400, detail="project_id 和 task_id 不能为空")
+    await _assert_user_owns_flowtask_project_async(user_id, pid)
+    token = get_user_access_token(user_id)
+    if not token:
+        raise HTTPException(status_code=401, detail="无法获取用户的访问令牌")
+    inc = bool(include_archived) and str(include_archived).strip().lower() in {"1", "true", "yes"}
+    try:
+        tasks = await get_tasks_from_flowtask(
+            user_id, token, pid, include_archived=inc
+        )
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"FlowTask 服务暂不可用: {e}")
+    all_tasks = tasks if isinstance(tasks, list) else []
+    by_id: Dict[str, dict] = {
+        str(t.get("id")): t
+        for t in all_tasks
+        if isinstance(t, dict) and t.get("id") is not None
+    }
+    root = by_id.get(tid)
+    if not root:
+        raise HTTPException(status_code=404, detail="任务不存在或不在该项目")
+    subtree_ids = {tid} | _descendants_set_via_children_id(tid, by_id)
+    subtree_tasks = [by_id[i] for i in subtree_ids if i in by_id]
+    root_title = (str(root.get("title") or "").strip().replace("\n", " ")) or "（无标题任务）"
+    # 附带对 agent 最有用的字段：截止/优先级/备注；短 id（与默认树视图一致，可读优先）
+    include_fields = ["enddatetime", "priority", "note"]
+    lines, _meta = build_task_tree_lines(
+        subtree_tasks,
+        f"任务子树：{root_title}（含该任务及全部后代/前置链）",
+        short_task_ids=True,
+        include_task_fields=include_fields,
+    )
+    return {
+        "project_id": pid,
+        "task_id": tid,
+        "root_title": root_title,
+        "task_count": len(subtree_tasks),
+        "tree": "\n".join(lines),
+    }
 
 
 @router.get("/api/flowtask/allocate_task_ids")
