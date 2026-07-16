@@ -731,6 +731,118 @@ def ask_user_question_handler(arguments):
     }
 
 
+# read_image：非视觉主模型看不到图时，把某张图 + 提问旁路发给视觉模型「代看」，回文字答案。
+# 返回答案的字符上限（防止视觉模型长篇输出撑爆主模型上下文）。
+_READ_IMAGE_ANSWER_MAX_CHARS = 4000
+# SSRF 白名单：只允许本仓库 COS 域（聊天图片直链均为 *.myqcloud.com 永久公链）。
+_READ_IMAGE_ALLOWED_URL_HOST_SUFFIX = ".myqcloud.com"
+
+
+def _read_image_url_is_allowed(url: str) -> bool:
+    """只放行 https 的 *.myqcloud.com 直链，挡掉被诱导访问任意内网/外网地址（SSRF）。"""
+    from urllib.parse import urlparse
+
+    s = (url or "").strip()
+    if not s:
+        return False
+    try:
+        u = urlparse(s)
+    except Exception:
+        return False
+    if u.scheme != "https":
+        return False
+    host = (u.hostname or "").lower()
+    if not host:
+        return False
+    return host == _READ_IMAGE_ALLOWED_URL_HOST_SUFFIX.lstrip(".") or host.endswith(
+        _READ_IMAGE_ALLOWED_URL_HOST_SUFFIX
+    )
+
+
+async def read_image_handler(
+    *,
+    url: str,
+    question: str,
+    user_id: str,
+    conversation_id: str,
+    main_model_id: str,
+):
+    """把 url 指向的图片 + question 发给视觉模型，返回其文字回答。单轮、无工具、不进任何循环。"""
+    _url = (url or "").strip()
+    _q = (question or "").strip()
+    if not _url:
+        return {"success": False, "error": "read_image 需要 url（图片直链）参数。"}
+    if not _q:
+        return {"success": False, "error": "read_image 需要 question（想了解图片什么）参数。"}
+    if not _read_image_url_is_allowed(_url):
+        return {
+            "success": False,
+            "error": "url 不被允许：read_image 只接受本平台图片直链（https 的 *.myqcloud.com）。"
+            "请从消息里图片占位文案给出的 url 原样复制。",
+        }
+
+    # 视觉旁路模型：恒定走 DashScope qwen-vl（后台 key），与主模型 / BYOK 无关。
+    vision_model = _get_auxiliary_model_id(main_model_id or "", "vision")
+    _lm_model, _lm_kw = _get_litellm_model_and_kwargs(vision_model)
+    if not (_lm_kw.get("api_key") or "").strip():
+        return {
+            "success": False,
+            "error": "视觉模型未配置 API Key（需后台 DASHSCOPE_API_KEY），read_image 暂不可用。",
+        }
+
+    _vision_messages = [
+        {
+            "role": "system",
+            "content": "你是视觉助手。只依据给定图片如实、简洁地回答用户的问题，"
+            "不要编造图片中不存在的内容；无法从图中判断的直接说不确定。",
+        },
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": _q},
+                {"type": "image_url", "image_url": {"url": _url}},
+            ],
+        },
+    ]
+
+    try:
+        # await acompletion：单轮非流式，异步不阻塞事件循环。给自身超时，避免卡死主回合。
+        # 用 llm_proxy_env_for_model 包住：本工具在主对话 tool 执行阶段被调用，若主模型走代理
+        # （OpenRouter 等），外层已把 HTTP(S)_PROXY 注入进程环境；视觉模型恒走 DashScope 直连，
+        # 需借该上下文剥掉外层代理，否则被 Clash 劫持 SSL eof。直连模型下此处对环境无副作用。
+        with llm_proxy_env_for_model(vision_model):
+            _resp = await asyncio.wait_for(
+                litellm.acompletion(
+                    model=_lm_model,
+                    messages=_vision_messages,
+                    stream=False,
+                    temperature=0,
+                    **_lm_kw,
+                ),
+                timeout=120,
+            )
+    except asyncio.TimeoutError:
+        return {"success": False, "error": "视觉模型响应超时（>120s），请稍后重试。"}
+    except Exception as e:
+        logger.warning(f"read_image 视觉调用失败: {e}")
+        return {"success": False, "error": f"视觉模型调用失败: {e}"}
+
+    answer = _litellm_nonstream_message_content(_resp)
+    if not answer:
+        return {"success": False, "error": "视觉模型未返回可用回答。"}
+    _truncated = False
+    if len(answer) > _READ_IMAGE_ANSWER_MAX_CHARS:
+        answer = answer[:_READ_IMAGE_ANSWER_MAX_CHARS] + "…[已截断]"
+        _truncated = True
+
+    return {
+        "success": True,
+        "answer": answer,
+        "vision_model": vision_model,
+        "truncated": _truncated,
+    }
+
+
 # 初始化工具注册表
 def init_tool_registry():
     """初始化工具注册表，注册所有工具"""
@@ -838,6 +950,38 @@ def init_tool_registry():
             },
         },
         memory_recall_handler,
+    )
+
+    # read_image：仅当主模型不支持视觉时才会出现在工具列表（见 build_available_tools_for_chat 反向过滤）。
+    # 让非视觉模型也能通过视觉模型「代看」图片。url 从消息中图片占位文案里原样复制。
+    register_tool(
+        "/tools",
+        "read_image",
+        {
+            "type": "function",
+            "function": {
+                "name": "read_image",
+                "description": "让我（通过一个具备视觉能力的模型）查看某张图片并回答你的提问。"
+                "当前对话模型看不到图片本身——消息里的图片会显示为占位文案，其中带有该图的直链（url）。"
+                "把那个 url 原样传进来，并用 question 说清你想了解什么（如「图里有什么？」「这张表格第三列的数据是什么？」）。"
+                "本工具单轮调用即返回文字答案；一次只看一张图，多张图分多次调用。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "url": {
+                            "type": "string",
+                            "description": "要查看的图片直链，从消息中该图的占位文案里原样复制（形如 https://xxx.myqcloud.com/...）。",
+                        },
+                        "question": {
+                            "type": "string",
+                            "description": "针对这张图片的自然语言提问（想了解/提取的内容）。",
+                        },
+                    },
+                    "required": ["url", "question"],
+                },
+            },
+        },
+        read_image_handler,
     )
 
     register_tool(
@@ -1940,8 +2084,21 @@ def _vision_capability_ok_response(test_kind: str, flat: Dict[str, Any]) -> Dict
 # supports=True(看图、读图中文字任一具备即可)。仅作请求时 sanitize,不写回持久化
 # messages —— 之后再切回视觉模型,原 image_url 还在,模型仍能看。
 _NONVISION_IMAGE_PLACEHOLDER_TEXT = (
-    "[图片已隐藏 — 当前模型不支持视觉,无法显示原图;切回支持视觉的模型后可重新查看]"
+    "[图片已隐藏 — 当前模型不支持视觉。可用 read_image(url=\"<该图直链>\", question=...) "
+    "让我通过视觉模型查看这张图;或切回支持视觉的模型后可直接看到原图]"
 )
+
+
+def _nonvision_image_placeholder_text_for_url(url: str) -> str:
+    """非视觉模型的图片占位文案：把该图的 COS 直链拼进去，让模型能用它调 read_image。
+    url 为空时退回通用文案（不暴露 url，模型仍知道可切视觉模型）。"""
+    u = (url or "").strip()
+    if not u:
+        return _NONVISION_IMAGE_PLACEHOLDER_TEXT
+    return (
+        f"[图片已隐藏 — 当前模型不支持视觉。用 read_image(url=\"{u}\", question=...) "
+        f"让我通过视觉模型查看这张图;或切回支持视觉的模型后可直接看到原图]"
+    )
 
 
 def _strip_image_url_parts_for_nonvision_model(
@@ -1983,7 +2140,13 @@ def _strip_image_url_parts_for_nonvision_model(
         new_parts: List[Any] = []
         for p in c:
             if _is_image_part(p):
-                new_parts.append({"type": "text", "text": _NONVISION_IMAGE_PLACEHOLDER_TEXT})
+                _iu = p.get("image_url")
+                _url = ""
+                if isinstance(_iu, dict):
+                    _url = str(_iu.get("url") or "").strip()
+                elif isinstance(_iu, str):
+                    _url = _iu.strip()
+                new_parts.append({"type": "text", "text": _nonvision_image_placeholder_text_for_url(_url)})
             else:
                 new_parts.append(p)
         new_msg = dict(m)
@@ -3358,6 +3521,20 @@ async def execute_tool(
                 )
             elif function_name == "ask_user_question":
                 result = ask_user_question_handler(arguments)
+            elif function_name == "read_image":
+                _ri_url = ""
+                _ri_q = ""
+                if isinstance(arguments, dict):
+                    _ri_url = str(arguments.get("url") or "").strip()
+                    _ri_q = str(arguments.get("question") or "").strip()
+                _ri_main_model = get_conversation_model(user_id, conversation_id=conversation_id)
+                result = await read_image_handler(
+                    url=_ri_url,
+                    question=_ri_q,
+                    user_id=user_id,
+                    conversation_id=conversation_id,
+                    main_model_id=_ri_main_model,
+                )
             elif function_name == "get_tasks":
                 # FlowTask 工具需要 user_id 和 access_token
                 access_token = get_user_access_token(user_id)
@@ -8760,13 +8937,27 @@ def build_available_tools_for_chat(
     skill_overlay_packages: Optional[List[str]] = None,
     *,
     user_id: Optional[str] = None,
+    model_id: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """
     构建发给 LLM 的可用工具列表：/tools 导航 + 已打开包内工具（含执行端包按能力过滤）。
     与 chat 请求中实际使用的逻辑一致，可供测试脚本等复用。
     skill_overlay_packages：invoke_skill_on_executor 激活的额外包路径，与 opened_packages 合并去重保序。
     user_id：用于 /tools/skills 中仅读 Redis 的工具（如 list_workspace_skills_on_executor）在「无在线执行端但曾注册设备」时仍可出现。
+    model_id：当前对话模型；用于 read_image 的反向过滤——模型自身支持视觉时把 read_image 摘掉（它自己能看图）。
+      为 None 时不做该过滤（read_image 保留可见），供无模型上下文的诊断/导出路径使用。
     """
+    # read_image 是根级常驻工具，但仅对「不支持视觉」的模型有意义：视觉模型自己能看图，应摘掉它。
+    _model_is_vision = False
+    if model_id and str(model_id).strip():
+        try:
+            _caps = _get_model_vision_capabilities(str(model_id).strip())
+            _model_is_vision = bool(
+                _caps.get("image_understanding", {}).get("supports")
+                or _caps.get("text_reading", {}).get("supports")
+            )
+        except Exception:
+            _model_is_vision = False
     union_caps: List[str] = []
     for ex in online_executors or []:
         caps = ex.get("capabilities")
@@ -8798,6 +8989,9 @@ def build_available_tools_for_chat(
             except Exception:
                 tool_name = None
             if not tool_name or tool_name in seen_tool_names:
+                continue
+            # read_image 仅对非视觉模型出现：视觉模型能直接看图，无需旁路工具。
+            if tool_name == "read_image" and _model_is_vision:
                 continue
             if domain.startswith("/tools/on_executor") or domain == "/tools/skills":
                 req = LOCAL_TOOL_CAPABILITY_REQUIREMENTS.get(tool_name) or []
@@ -10259,6 +10453,9 @@ def _build_admin_vision_test_full_agent_like_messages_and_tools(
         online_executors,
         skill_overlay_packages=skill_overlay,
         user_id=uid,
+        # 管理端「视觉测试」诊断上下文：被测模型不在此作用域，且本就是多模态测图场景，
+        # 不做 read_image 反向过滤（保留可见即可，无害）。
+        model_id=None,
     )
     session_default_device_id = _session_default_device_id_for_prompt(synthetic_conv, online_executors)
     package_catalog = get_available_domains()
@@ -16305,6 +16502,8 @@ def _estimate_chat_tools_schema_l1_sizes(
             online_executors,
             skill_overlay,
             user_id=user_id,
+            # 与实际发 LLM 的工具列表同口径：视觉模型会摘掉 read_image，估算需一致。
+            model_id=get_conversation_model(user_id, conversation),
         )
         tools_json = json.dumps(available_tools, ensure_ascii=False)
         return len(tools_json), estimate_tokens(tools_json)
@@ -18818,6 +19017,8 @@ async def chat_stream(
                         online_executors,
                         skill_overlay_packages=skill_overlay,
                         user_id=user_id,
+                        # 视觉模型摘掉 read_image；非视觉模型保留它以便旁路看图。
+                        model_id=model_for_user,
                     )
                     tool_domains = ["/tools"] + list(effective_opened)
                     if online_executors and any(
