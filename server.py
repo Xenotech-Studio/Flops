@@ -7117,7 +7117,7 @@ async def _read_ref_card_excerpt(
     # 极端防线：正文若含闭合串会截断前端成对标签解析，替换成等宽占位符。
     content = content.replace("</flops_ref>", "<​/flops_ref>")
     # card 行数硬上限：引用区间过宽时截断，避免整文件灌入卡片。
-    _MAX_CARD_LINES = 50
+    _MAX_CARD_LINES = 10
     lines = content.split("\n")
     if len(lines) > _MAX_CARD_LINES:
         content = "\n".join(lines[:_MAX_CARD_LINES])
