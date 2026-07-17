@@ -7044,10 +7044,24 @@ def _format_flops_refs_is_meta_content(refs: List[Dict[str, Any]]) -> str:
 _REF_MARKER_RE = re.compile(r"\[\[ref:(.+?)\]\]", re.DOTALL)
 
 
+_REF_MARKER_MODES = ("inline", "card")
+
+
 def _parse_ref_marker_body(body: str):
-    """从 [[ref:...]] 内文解析 (path, start, end, device_id)。路径可含冒号（Windows 盘符），故从右往左切：
-    末段=device_id，倒数第二段=start-end，其余=path。解析/校验失败返回 None（标记原样保留）。"""
+    """从 [[ref:...]] 内文解析 (path, start, end, device_id, mode)。路径可含冒号（Windows 盘符），故从右往左切。
+
+    支持可选的第 5 段「显示模式」后缀：
+      [[ref:/p:40-52:devId]]        → mode='inline'（默认，行内 pill）
+      [[ref:/p:40-52:devId:card]]   → mode='card'（代码片段卡片）
+    先看末段是否是已知 mode 关键字（card/inline）；是则剥掉它、mode 取之，剩下按老口径切
+    device_id / range / path；否则末段即 device_id、mode 退化为 inline。
+    解析/校验失败返回 None（标记原样保留）。device_id 恰为 'card'/'inline' 的极端情形不支持（设备 ID 皆 dev_ 前缀）。"""
     s = str(body or "").strip()
+    mode = "inline"
+    i_tail = s.rfind(":")
+    if i_tail > 0 and s[i_tail + 1:].strip().lower() in _REF_MARKER_MODES:
+        mode = s[i_tail + 1:].strip().lower()
+        s = s[:i_tail]
     i_dev = s.rfind(":")
     if i_dev <= 0:
         return None
@@ -7064,13 +7078,57 @@ def _parse_ref_marker_body(body: str):
     start, end = int(mm.group(1)), int(mm.group(2))
     if start < 1 or end < start:
         return None
-    return path, start, end, device_id
+    return path, start, end, device_id, mode
 
 
-async def _expand_ref_markers_in_assistant(text: str, *, fallback_device_id: str) -> str:
-    """把 assistant 正文里所有 [[ref:...]] 标记替换成纯元信息的自闭合 <flops_ref .../> 标签。
-    不读远端文件、不内嵌 excerpt（详见上方段落说明）；解析失败的标记原样保留。
-    保持 async 仅为兼容调用点的 await；现无任何 I/O。"""
+# card 模式回读时切掉执行端 local_read_file 追加的「本次到第 N 行…继续读。」导航尾注（区间读且后面还有内容时会附上）。
+_REF_CARD_READ_NAV_TAIL_RE = re.compile(r"\n\n\[本次到第 \d+ 行[\s\S]*$")
+
+
+async def _read_ref_card_excerpt(
+    *, user_id: str, device_id: str, path: str, line_start: int, line_end: int
+) -> Optional[str]:
+    """card 模式：现场 local_read_file 回读 [line_start, line_end] 行的当前内容作卡片正文（用户可见，故意重读快照）。
+    执行端离线 / 读失败 / 命中图片 → 返回 None（调用方退化为行内 pill）。"""
+    dev = str(device_id or "").strip()
+    if not dev:
+        return None
+    try:
+        result = await _send_run_tool_and_wait_stream(
+            user_id=user_id,
+            device_id=dev,
+            task_id=uuid.uuid4().hex,
+            tool_name="local_read_file",
+            arguments={"path": path, "offset": int(line_start), "limit": int(line_end) - int(line_start) + 1},
+            stream_sink=None,
+            timeout_seconds=12.0,
+        )
+    except Exception as exc:
+        logger.warning(f"[[ref:card]] 回读文件失败 path={path} dev={dev}: {exc}", exc_info=False)
+        return None
+    if not isinstance(result, dict) or result.get("kind") == "image":
+        return None
+    if result.get("success") is False or result.get("ok") is False:
+        return None
+    content = result.get("content")
+    if not isinstance(content, str) or not content:
+        return None
+    content = _REF_CARD_READ_NAV_TAIL_RE.sub("", content)
+    # 极端防线：正文若含闭合串会截断前端成对标签解析，替换成等宽占位符。
+    return content.replace("</flops_ref>", "<​/flops_ref>")
+
+
+async def _expand_ref_markers_in_assistant(
+    text: str, *, fallback_device_id: str, user_id: str
+) -> str:
+    """把 assistant 正文里所有 [[ref:...]] 标记替换成 <flops_ref> 标签。
+
+    两种显示模式（末段 mode 后缀，见 `_parse_ref_marker_body`）：
+      - inline（默认）：纯元信息自闭合 `<flops_ref ... display="inline"/>`，前端渲染行内 pill；不读远端文件、不嵌 excerpt
+        （快照会过期、污染历史正文、每轮复读增 token——详见上方段落）。
+      - card：现场 local_read_file 回读该行段当前内容，emit 成对 `<flops_ref ... display="card">excerpt</flops_ref>`
+        代码片段卡片。excerpt 是用户可见内容，重读是刻意为之；回读失败则退化为 inline pill。
+    解析失败的标记原样保留。"""
     if not text or "[[ref:" not in text:
         return text
     matches = list(_REF_MARKER_RE.finditer(text))
@@ -7081,7 +7139,7 @@ async def _expand_ref_markers_in_assistant(text: str, *, fallback_device_id: str
         parsed = _parse_ref_marker_body(mk.group(1))
         if not parsed:
             continue
-        path, ls, le, device_id = parsed
+        path, ls, le, device_id, mode = parsed
         dev = device_id or str(fallback_device_id or "").strip()
         filename = re.split(r"[\\/]", path)[-1] or path
         r = {
@@ -7089,7 +7147,16 @@ async def _expand_ref_markers_in_assistant(text: str, *, fallback_device_id: str
             "title": f"{filename}:{ls}-{le}",
             "source": {"path": path, "line_start": ls, "line_end": le, "device_id": dev},
         }
-        block = f"<flops_ref {_flops_ref_assistant_attrs(r)}/>"
+        attrs = _flops_ref_assistant_attrs(r)
+        excerpt = None
+        if mode == "card":
+            excerpt = await _read_ref_card_excerpt(
+                user_id=user_id, device_id=dev, path=path, line_start=ls, line_end=le
+            )
+        if excerpt is not None:
+            block = f'<flops_ref {attrs} display="card">{excerpt}</flops_ref>'
+        else:
+            block = f'<flops_ref {attrs} display="inline"/>'
         replacements.append((mk.start(), mk.end(), block))
     if not replacements:
         return text
@@ -21652,6 +21719,7 @@ async def chat_stream(
                         _ref_last["content"] = await _expand_ref_markers_in_assistant(
                             _ref_last["content"],
                             fallback_device_id=active_device_id,
+                            user_id=user_id,
                         )
                 except Exception as _ref_exc:
                     logger.warning(f"[{request_id}] 展开 [[ref:]] 标记失败: {_ref_exc}", exc_info=False)
