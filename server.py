@@ -7115,7 +7115,14 @@ async def _read_ref_card_excerpt(
         return None
     content = _REF_CARD_READ_NAV_TAIL_RE.sub("", content)
     # 极端防线：正文若含闭合串会截断前端成对标签解析，替换成等宽占位符。
-    return content.replace("</flops_ref>", "<​/flops_ref>")
+    content = content.replace("</flops_ref>", "<​/flops_ref>")
+    # card 行数硬上限：引用区间过宽时截断，避免整文件灌入卡片。
+    _MAX_CARD_LINES = 50
+    lines = content.split("\n")
+    if len(lines) > _MAX_CARD_LINES:
+        content = "\n".join(lines[:_MAX_CARD_LINES])
+        content += f"\n  … 共 {len(lines)} 行（截断于 {_MAX_CARD_LINES} 行），点击跳转 Cocoder 查看完整文件"
+    return content or None
 
 
 async def _expand_ref_markers_in_assistant(
