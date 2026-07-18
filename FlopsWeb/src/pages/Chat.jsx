@@ -82,6 +82,7 @@ import { peekFlowdocTxItemName } from '../flowdoc/txItemSharedFetch.js';
 import { withClientInstanceHeader } from '../utils/clientInstance.js';
 import { modelSupportsVision } from '../utils/models.js';
 import ConversationInfoModal from '../components/ConversationInfoModal';
+import MessageDetailsModal from '../components/MessageDetailsModal.jsx';
 import ConversationDiagModal from '../components/ConversationDiagModal';
 import ConversationHeaderMenu from '../components/ConversationHeaderMenu';
 import EditableTitle from '../components/EditableTitle.jsx';
@@ -716,6 +717,11 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   const [agentIds, setAgentIds] = useState([]);
   /** 对话信息弹窗：null 关闭；有值时展示该摘要并联拉记忆 */
   const [conversationInfoSummary, setConversationInfoSummary] = useState(null);
+  /** 消息详情弹窗：null 关闭；右键「显示消息详情」时置为该本地消息对象（含 llmCalls） */
+  const [messageDetailsTarget, setMessageDetailsTarget] = useState(null);
+  const handleShowMessageDetails = useCallback((msg) => {
+    if (msg) setMessageDetailsTarget(msg);
+  }, []);
   /** 复制诊断资料弹窗（K_conv [+ K_agent] → flops-diag:v1 blob → clipboard） */
   const [diagModalOpen, setDiagModalOpen] = useState(false);
   const [attachmentsPreviewOpen, setAttachmentsPreviewOpen] = useState(false);
@@ -6201,6 +6207,11 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         summary={conversationInfoSummary}
         agentIds={agentIds}
       />
+      <MessageDetailsModal
+        open={Boolean(messageDetailsTarget)}
+        onClose={() => setMessageDetailsTarget(null)}
+        message={messageDetailsTarget}
+      />
       <ConversationDiagModal
         open={diagModalOpen}
         onClose={() => setDiagModalOpen(false)}
@@ -6542,6 +6553,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                     submittingSafetyReviewId={submittingSafetyReviewId}
                     onEditComposerBridgeReady={onEditComposerBridgeReady}
                     onEditComposerBridgeClear={onEditComposerBridgeClear}
+                    onShowMessageDetails={handleShowMessageDetails}
                   />
                   {reloadPending ? (
                     <div className="chat-reload-pending-banner" aria-live="polite">

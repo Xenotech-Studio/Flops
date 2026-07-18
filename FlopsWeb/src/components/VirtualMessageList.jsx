@@ -4,6 +4,7 @@ import { defaultRangeExtractor } from '@tanstack/virtual-core';
 import { MarkdownContent, ContextCompressDivider, UserMessageBubbleRow } from '../flops-chat-ui';
 import TaskEventCard from './TaskEventCard.jsx';
 import { formatUsageHoverDetail, formatUsageTiny } from '../utils/formatUsage.js';
+import { useMessageDetailsMenu } from './useMessageDetailsMenu.jsx';
 
 /**
  * ask_user_question 卡的「问题内容签名」：从 arguments.questions 取 header+question 文本拼成稳定签名。
@@ -114,9 +115,12 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
   mergeStreamIntoLastAssistant,
   canContinueAgentTail,
   renderBlock,
+  onShowMessageDetails,
   },
   ref,
 ) {
+  // 文本消息右键「显示消息详情」菜单（组件顶层单实例，避免在 map/条件里调 hook）
+  const { openMenuAt, menuPortal } = useMessageDetailsMenu(onShowMessageDetails);
   // 只数非 isMeta 的 user：跟 server 跳 isMeta 的口径对齐。
   // 注意这是 windowed messages 上的「局部」序号；发 server 时由 Chat.jsx 在 send 边界
   // 加上 messageWindowMeta.userCountBefore（窗口之前那段的非-meta user 数）转成 server 期望的全局序号。
@@ -309,6 +313,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
       <UserMessageBubbleRow
         content={msg.content}
         metadata={msg.metadata}
+        onContextMenu={onShowMessageDetails ? (e) => openMenuAt(e, msg) : undefined}
         afterUserIndex={afterUserIndex}
         requestRegenerate={requestRegenerate}
         regenDisabled={!conversationId || conversationFetchLoading || (loading && !streaming)}
@@ -409,7 +414,10 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
     const hideStreamToolbar = pinContinueStream;
 
     return (
-      <div className="assistant-bubble-wrap">
+      <div
+        className="assistant-bubble-wrap"
+        onContextMenu={onShowMessageDetails ? (e) => openMenuAt(e, msg) : undefined}
+      >
         <div className="bubble assistant-bubble">
           {!isContinuationAssistant ? (
             <span className="bubble-role">{assistantBubbleName}</span>
@@ -782,6 +790,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
           </div>
         );
       })}
+      {menuPortal}
     </div>
   );
 });
