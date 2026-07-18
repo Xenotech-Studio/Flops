@@ -193,6 +193,7 @@ def build_llm_call_meta(
     finish_reason: Optional[str] = None,
     step: Optional[int] = None,
     duration_s: Optional[float] = None,
+    request_params: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """单次 LLM 调用（agent loop 里的一步）的精简元信息。
 
@@ -233,6 +234,20 @@ def build_llm_call_meta(
             meta["duration_ms"] = int(round(float(duration_s) * 1000))
         except (TypeError, ValueError):
             pass
+    # 请求参数（白名单过滤，不落 messages/api_key 等敏感字段）
+    rp = dict(request_params or {})
+    if rp.get("api_base"):
+        meta["api_base"] = str(rp["api_base"])
+    if rp.get("temperature") is not None:
+        meta["temperature"] = rp["temperature"]
+    if rp.get("max_tokens") is not None:
+        meta["max_tokens"] = rp["max_tokens"]
+    if rp.get("thinking"):
+        meta["thinking"] = rp["thinking"]
+    if rp.get("tools_count") is not None:
+        meta["tools_count"] = rp["tools_count"]
+    if rp.get("extra_headers") is not None:
+        meta["extra_headers"] = bool(rp["extra_headers"])
     return meta
 
 
