@@ -42,6 +42,7 @@ LLM_DIRECT_PREFIXES = (
     "boundlessai/",
     "aiprimetech/",
     "bailianplan/",  # 百炼订阅 Token Plan：国内 maas 域名，走代理会被劫持断连，必须直连
+    "kimicode/",  # Kimi Code API（api.kimi.com）：国内 API，必须直连
     "flops/",  # Flops 资源节点网关 flops.xenotech.studio（自家域名，经本机 nginx）：直连 200、走 Clash 即 SSL eof，必须直连
 )
 

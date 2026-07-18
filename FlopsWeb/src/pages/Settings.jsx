@@ -114,8 +114,6 @@ const API_MODELS_ALLOWLIST = '/api/models/allowlist';
 const API_MODELS_PROVIDER_ALLOWLIST = '/api/models/provider_allowlist';
 const API_MODELS_PROVIDER_KEY = '/api/models/provider_key';
 const API_MODELS_PROVIDER_KEY_TEST = '/api/models/provider_key/test';
-// 可 BYOK 配置 key 的供应商（official=官方套餐 / flops=资源节点 / other 不在此列）
-const BYOK_PROVIDER_KEYS = ['openrouter', 'minimax', 'dashscope', 'deepseek', 'aiprimetech', 'bailianplan'];
 const API_PUSH_PREFS = '/api/push/apns/prefs';
 
 /** 与 backend/common/push_apns.py 的 _PREFS_DEFAULTS 同步；服务端默认全开。 */
@@ -2102,6 +2100,10 @@ export default function Settings({ onClose }) {
                         catalog.length > 0
                           ? catalog.map((e) => e && e.key).filter(Boolean)
                           : [...new Set(Object.keys(groups))].sort();
+                      // BYOK 供应商：允许用户自行配置 key（排除官方/资源节点/其他）
+                      const byokProviderKeys = orderKeys.filter(
+                        (k) => k !== 'official' && k !== 'flops' && k !== 'other',
+                      );
                       const priceRefMap = modelConfigForSettings.model_price_reference || {};
                       const capsMap = modelConfigForSettings.model_capabilities || {};
                       const strengthsMap =
@@ -2151,12 +2153,12 @@ export default function Settings({ onClose }) {
                       };
                       // 用户的 BYOK 列表：已配 key 的供应商（provider_key_status）
                       const configuredProviders = Object.keys(providerKeyStatus);
-                      const shownByok = BYOK_PROVIDER_KEYS.filter((p) => configuredProviders.includes(p));
+                      const shownByok = byokProviderKeys.filter((p) => configuredProviders.includes(p));
                       // 默认只展示订阅 + 在线资源节点 + 用户已添加（已配 key）的 BYOK 供应商
                       const visibleKeys = orderKeys.filter(
                         (pk) => pk === 'official' || pk === 'flops' || shownByok.includes(pk),
                       );
-                      const addableProviders = BYOK_PROVIDER_KEYS.filter((p) => !shownByok.includes(p));
+                      const addableProviders = byokProviderKeys.filter((p) => !shownByok.includes(p));
                       const renderProviderSection = (providerKey) => {
                         const entries = groups[providerKey];
                         if (!entries || entries.length === 0) return null;
@@ -2203,7 +2205,7 @@ export default function Settings({ onClose }) {
                                 ) : null}
                                 <span className="allowlist-provider-count">{entries.length}</span>
                               </button>
-                              {BYOK_PROVIDER_KEYS.includes(providerKey) ? (
+                              {byokProviderKeys.includes(providerKey) ? (
                                 <button
                                   type="button"
                                   className="allowlist-provider-config-btn"
@@ -2252,8 +2254,12 @@ export default function Settings({ onClose }) {
                           const configured = Object.keys(
                             modelConfigForSettings.provider_key_status || {},
                           );
+                          const modalByok = (Array.isArray(cat)
+                            ? cat.map((e) => e && e.key).filter(Boolean)
+                            : []
+                          ).filter((k) => k !== 'official' && k !== 'flops' && k !== 'other');
                           const q = addProviderSearch.trim().toLowerCase();
-                          const addable = BYOK_PROVIDER_KEYS.filter(
+                          const addable = modalByok.filter(
                             (p) =>
                               !configured.includes(p) &&
                               (!q ||

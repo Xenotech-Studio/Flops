@@ -143,6 +143,11 @@ def _detect_thinking_profile(model_id: str) -> str:
             return "always_on_no_knob"
         return "no_thinking_support"
 
+    # Kimi Code API：全部模型永远思考，不支持任何 thinking 控制参数
+    # kimi-k3 仅支持 reasoning_effort=max；k2.7-code 系列永远思考且 thinking 只能 enabled
+    if mid.startswith("kimicode/"):
+        return "always_on_no_knob"
+
     # Moonshot Kimi K2.6 / K2 Thinking：默认开
     if "moonshotai/kimi-k2.6" in mid or "moonshotai/kimi-k2-thinking" in mid:
         return "always_on_no_knob"
