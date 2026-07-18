@@ -66,6 +66,23 @@
   color: var(--color-text);
 }
 
+.message-details-view-toggle {
+  border: 1px solid var(--color-border);
+  background: var(--color-bg-muted);
+  color: var(--color-text-strong);
+  font-size: var(--text-xs);
+  font-weight: var(--font-weight-medium);
+  padding: 4px 10px;
+  border-radius: var(--radius-md);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.message-details-view-toggle:hover {
+  border-color: var(--color-text-subtle);
+  background: var(--color-bg);
+}
+
 .message-details-modal-body {
   padding: 14px 16px 18px;
   overflow-y: auto;

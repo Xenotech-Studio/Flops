@@ -1,4 +1,5 @@
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
+import { createPortal } from 'react-dom';
 import './MessageDetailsModal.css';
 
 /** 消息文本：assistant 用 content 字符串；user content 可能是多模态数组（取 text 部分 + 标注图片数）。 */
@@ -95,6 +96,8 @@ function CallCard({ call, index, total }) {
  * @param {object | null} props.message — 本地合并后的消息 { role, content, blocks?, llmCalls?, metadata? }
  */
 export default function MessageDetailsModal({ open, onClose, message }) {
+  const [viewMode, setViewMode] = useState('single'); // 'single' | 'all'
+
   useEffect(() => {
     if (!open) return undefined;
     function onKey(e) {
@@ -108,11 +111,18 @@ export default function MessageDetailsModal({ open, onClose, message }) {
 
   const role = message.role === 'assistant' ? '助手' : message.role === 'user' ? '用户' : message.role;
   const text = extractDisplayText(message.content);
-  const calls = Array.isArray(message.llmCalls) ? message.llmCalls : [];
-  const agg = calls.length > 1 ? aggregate(calls) : null;
+  const allCalls = Array.isArray(message.llmCalls) ? message.llmCalls : [];
+  const llmIndex = message._llmIndex != null ? message._llmIndex : null;
+  const hasLlmData = allCalls.length > 0;
+
+  // 单次调用视图：只显示该次调用的数据；整轮视图：显示全部调用
+  const calls = viewMode === 'single' && llmIndex != null && allCalls[llmIndex]
+    ? [allCalls[llmIndex]]
+    : allCalls;
+  const agg = viewMode === 'all' && calls.length > 1 ? aggregate(calls) : null;
   const meta = message.metadata && typeof message.metadata === 'object' ? message.metadata : null;
 
-  return (
+  const modal = (
     <div className="message-details-modal-backdrop" role="presentation" onClick={onClose}>
       <div
         className="message-details-modal"
@@ -122,6 +132,16 @@ export default function MessageDetailsModal({ open, onClose, message }) {
         onClick={(e) => e.stopPropagation()}
       >
         <div className="message-details-modal-header">
+          {hasLlmData && (
+            <button
+              type="button"
+              className="message-details-view-toggle"
+              onClick={() => setViewMode(viewMode === 'single' ? 'all' : 'single')}
+              title={viewMode === 'single' ? '切换到整轮视图' : '切换到单次视图'}
+            >
+              {viewMode === 'single' ? '← 整轮' : '← 单次'}
+            </button>
+          )}
           <h2 id="message-details-modal-title">
             消息详情 <span className="message-details-role-badge">{role}</span>
           </h2>
@@ -196,4 +216,6 @@ export default function MessageDetailsModal({ open, onClose, message }) {
       </div>
     </div>
   );
+
+  return createPortal(modal, document.body);
 }
