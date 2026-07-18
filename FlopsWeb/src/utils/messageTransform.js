@@ -147,14 +147,14 @@ export function coalesceAssistantTurn(messages) {
             ? msg.reasoning_seconds
             : Number(msg.reasoning_seconds);
         const seconds = Number.isFinite(rsRaw) && rsRaw > 0 ? rsRaw : null;
-        const block = { type: 'thinking', content: reasoningRaw, closed: true };
+        const block = { type: 'thinking', content: reasoningRaw, closed: true, llm_index: llmCalls.length - 1 };
         if (seconds != null) block.seconds = seconds;
         blocks.push(block);
       }
       const raw = (msg.content != null ? String(msg.content) : '').trim();
       const text = raw || '';
       if (text) {
-        blocks.push({ type: 'text', content: text });
+        blocks.push({ type: 'text', content: text, llm_index: llmCalls.length - 1 });
         fullContent += (fullContent ? '\n\n' : '') + text;
       }
       const toolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
@@ -176,6 +176,7 @@ export function coalesceAssistantTurn(messages) {
             arguments: args,
             result,
             tool_call_id: (tc && tc.id) || null,
+            llm_index: llmCalls.length - 1,
           });
         }
         i += 1 + toolCalls.length;
