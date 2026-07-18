@@ -37,6 +37,7 @@ SHAREHOLDER_PACKAGE_MARKET_IDS: List[str] = [
 FOUNDER_EXTRA_MARKET_IDS: List[str] = [
     "openrouter/anthropic/claude-opus-4.6",
     "openrouter/anthropic/claude-opus-4.8",
+    "kimicode/k3",
 ]
 FOUNDER_PACKAGE_MARKET_IDS: List[str] = SHAREHOLDER_PACKAGE_MARKET_IDS + FOUNDER_EXTRA_MARKET_IDS
 

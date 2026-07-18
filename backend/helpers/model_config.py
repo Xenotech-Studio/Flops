@@ -110,6 +110,10 @@ AVAILABLE_LITELLM_MODEL_MAP = {
     "DeepSeek V4 Flash 直连": "deepseek/deepseek-v4-flash",
     "DeepSeek Chat 直连": "deepseek/deepseek-chat",
     "DeepSeek Reasoner 直连": "deepseek/deepseek-reasoner",
+    # --- Kimi Code API（需配置 KIMICODE_API_KEY；https://www.kimi.com/code/docs/models）---
+    "Kimi K3 (Code)": "kimicode/k3",
+    "Kimi K2.7 Code": "kimicode/kimi-for-coding",
+    "Kimi K2.7 Code 极速": "kimicode/kimi-for-coding-highspeed",
     # --- 百炼订阅 Token Plan 团队版（已停用，改用 Qwen 直连 DashScope）---
     # 专属 OpenAI 兼容口 token-plan.cn-beijing.maas.aliyuncs.com；仅文本生成类（图像生成模型走独立接口，不在此列）。
     # 模型 id 为精确字符串白名单，逐字符匹配，版本号差一个字符即不支持。
@@ -537,6 +541,7 @@ _ALLOWLIST_PROVIDER_CATALOG_RAW = (
     ("deepseek", "DeepSeek 官方 API"),
     ("boundlessai", "BoundlessAI"),
     ("aiprimetech", "aiprime"),
+    ("kimicode", "Kimi Code"),
     # ("bailianplan", "百炼订阅"),  # 已停用 Token Plan，改用 Qwen 直连 DashScope
     ("flops", "Flops Resource Node"),
     ("other", "其他"),
@@ -587,6 +592,8 @@ def _get_allowlist_provider_key(model_id: str) -> str:
         return "aiprimetech"
     if mid.startswith("bailianplan/"):
         return "bailianplan"
+    if mid.startswith("kimicode/"):
+        return "kimicode"
     return "other"
 
 

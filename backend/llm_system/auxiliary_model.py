@@ -29,6 +29,7 @@ try:
     _AIPRIMETECH_API_KEY = getattr(_config, "AIPRIMETECH_API_KEY", os.getenv("AIPRIMETECH_API_KEY", ""))
     _DEEPSEEK_API_KEY = getattr(_config, "DEEPSEEK_API_KEY", os.getenv("DEEPSEEK_API_KEY", ""))
     _BAILIANPLAN_API_KEY = getattr(_config, "BAILIANPLAN_API_KEY", os.getenv("BAILIANPLAN_API_KEY", ""))
+    _KIMICODE_API_KEY = getattr(_config, "KIMICODE_API_KEY", os.getenv("KIMICODE_API_KEY", ""))
 except ImportError:
     _LITELLM_OPENROUTER_API_KEY = os.getenv("LITELLM_OPENROUTER_API_KEY", "")
     _MINIMAX_API_KEY = os.getenv("MINIMAX_API_KEY", "")
@@ -37,12 +38,14 @@ except ImportError:
     _AIPRIMETECH_API_KEY = os.getenv("AIPRIMETECH_API_KEY", "")
     _DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY", "")
     _BAILIANPLAN_API_KEY = os.getenv("BAILIANPLAN_API_KEY", "")
+    _KIMICODE_API_KEY = os.getenv("KIMICODE_API_KEY", "")
 
 BOUNDLESSAI_API_BASE = "http://tokenapi.boundlessai.tech/v1"
 AIPRIMETECH_API_BASE = "https://aiprimetech.io"
 # 百炼订阅（Token Plan 团队版）：专属 OpenAI 兼容口（cn-beijing maas，区别于普通 DashScope）；
 # key 为 sk-sp-* 席位密钥，按 Credits 计费。可用 BAILIANPLAN_API_BASE 环境变量覆盖。
 BAILIANPLAN_API_BASE = (os.getenv("BAILIANPLAN_API_BASE") or "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1").strip().rstrip("/")
+KIMICODE_API_BASE = (os.getenv("KIMICODE_API_BASE") or "https://api.kimi.com/coding/v1").strip().rstrip("/")
 
 # 与主模型同供应商时的「小快」模型（title / sensitive / web_read 共用 minimax、qwen、boundless、deepseek 等）
 MINIMAX_AUXILIARY_MODEL = "minimax/MiniMax-M2.1-highspeed"
@@ -128,6 +131,8 @@ def _server_config_key_for_market(market_id: str) -> str:
         return _DEEPSEEK_API_KEY or ""
     if mid.startswith("bailianplan/"):
         return _BAILIANPLAN_API_KEY or ""
+    if mid.startswith("kimicode/"):
+        return _KIMICODE_API_KEY or ""
     return _LITELLM_OPENROUTER_API_KEY or ""
 
 
@@ -165,6 +170,8 @@ def get_provider_from_model(model_id: str) -> str:
         return "deepseek"
     if mid.startswith("bailianplan/"):
         return "bailianplan"
+    if mid.startswith("kimicode/"):
+        return "kimicode"
     if _is_flops_resource_model(mid):
         return "flops"
     return "other"
@@ -186,6 +193,13 @@ def get_litellm_model_and_kwargs(model_id: str) -> tuple[str, dict]:
     if mid.startswith("bailianplan/"):
         litellm_model = "openai/" + mid[len("bailianplan/") :]
         return (litellm_model, {"api_key": api_key, "api_base": BAILIANPLAN_API_BASE})
+    if mid.startswith("kimicode/"):
+        litellm_model = "openai/" + mid[len("kimicode/") :]
+        return (litellm_model, {
+            "api_key": api_key,
+            "api_base": KIMICODE_API_BASE,
+            "extra_headers": {"User-Agent": "claude-code/2.1.175"},
+        })
     if _is_flops_resource_model(mid):
         rest = _flops_resource_ollama_name(mid)
         return (
@@ -278,6 +292,7 @@ _PROVIDER_TEST_MODEL = {
     "deepseek": "deepseek/deepseek-v4-flash",
     "aiprimetech": "aiprimetech/claude-haiku-4-5-20251001",
     "bailianplan": "bailianplan/qwen3.6-flash",
+    "kimicode": "kimicode/kimi-for-coding",
 }
 
 

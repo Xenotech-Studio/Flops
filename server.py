@@ -11199,10 +11199,12 @@ async def _admin_vision_test_subject_litellm_with_llm_logs(
         "model": lm_model,
         "messages": call_messages,
         "stream": True,
-        "temperature": 0,
         **_stream_kw,
         **_thinking_kw,
     }
+    # Kimi Code API 只接受 temperature=1，传其他值会报错
+    if not model_logical.startswith("kimicode/"):
+        _completion_kw["temperature"] = 0
     if _tools_req:
         _completion_kw["tools"] = _tools_req
 
