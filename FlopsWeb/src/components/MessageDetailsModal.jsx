@@ -47,6 +47,7 @@ function aggregate(calls) {
 }
 
 function CallCard({ call, index, total }) {
+  const hasRequestParams = call.api_base || call.temperature != null || call.max_tokens != null || call.thinking || call.tools_count != null || call.extra_headers != null;
   return (
     <div className="message-details-call">
       <div className="message-details-call-head">
@@ -82,6 +83,51 @@ function CallCard({ call, index, total }) {
           <>
             <dt>本次耗时</dt>
             <dd>{(call.duration_ms / 1000).toFixed(2)} s</dd>
+          </>
+        ) : null}
+        {hasRequestParams ? (
+          <>
+            <dt>请求参数</dt>
+            <dd>
+              <dl className="message-details-kv message-details-kv--nested">
+                {call.api_base ? (
+                  <>
+                    <dt>api_base</dt>
+                    <dd className="message-details-mono">{call.api_base}</dd>
+                  </>
+                ) : null}
+                {call.temperature != null ? (
+                  <>
+                    <dt>temperature</dt>
+                    <dd className="message-details-mono">{call.temperature}</dd>
+                  </>
+                ) : null}
+                {call.max_tokens != null ? (
+                  <>
+                    <dt>max_tokens</dt>
+                    <dd className="message-details-mono">{call.max_tokens}</dd>
+                  </>
+                ) : null}
+                {call.thinking ? (
+                  <>
+                    <dt>thinking</dt>
+                    <dd className="message-details-mono">{JSON.stringify(call.thinking)}</dd>
+                  </>
+                ) : null}
+                {call.tools_count != null ? (
+                  <>
+                    <dt>tools</dt>
+                    <dd>{call.tools_count} 个</dd>
+                  </>
+                ) : null}
+                {call.extra_headers != null ? (
+                  <>
+                    <dt>extra_headers</dt>
+                    <dd>{call.extra_headers ? '有' : '无'}</dd>
+                  </>
+                ) : null}
+              </dl>
+            </dd>
           </>
         ) : null}
       </dl>
