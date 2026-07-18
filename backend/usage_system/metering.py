@@ -186,6 +186,56 @@ def context_cache_effect_label(cache_stats: Mapping[str, Any], explicit_cache_at
     return "no_explicit_attempt"
 
 
+def build_llm_call_meta(
+    model: Optional[str],
+    usage: Optional[Mapping[str, Any]],
+    cache_stats: Optional[Mapping[str, Any]] = None,
+    finish_reason: Optional[str] = None,
+    step: Optional[int] = None,
+    duration_s: Optional[float] = None,
+) -> Dict[str, Any]:
+    """单次 LLM 调用（agent loop 里的一步）的精简元信息。
+
+    体积很小（~10 个标量，JSON < 200B），每条 assistant 消息都记一份，挂到
+    ``msg['metadata']['llm']``，供前端「消息详情」弹窗展示本条消息用了哪个模型、
+    这次调用消耗多少 token、cache 命中率等。没有 usage 也返回（至少带 model /
+    step / finish_reason），保证前端渲染口径统一。
+
+    ``cache_hit_rate`` = cached_tokens / prompt_tokens（prompt=0 时省略，避免除零/误导）。
+    ``step`` 传人类可读的 1-based 序号。``duration_s`` 为本步墙钟秒，落库成 duration_ms。
+    """
+    u = dict(usage or {})
+    cs = dict(cache_stats or {})
+    pt = _coerce_int(u.get("prompt_tokens"))
+    ct = _coerce_int(u.get("completion_tokens"))
+    tt = _coerce_int(u.get("total_tokens")) or (pt + ct)
+    cached = _coerce_int(cs.get("cached_tokens"))
+    cache_created = _coerce_int(cs.get("cache_creation_input_tokens"))
+    meta: Dict[str, Any] = {
+        "model": ((model or "").strip() or None),
+        "prompt_tokens": pt,
+        "completion_tokens": ct,
+        "total_tokens": tt,
+        "cached_tokens": cached,
+        "cache_creation_input_tokens": cache_created,
+    }
+    if step is not None:
+        try:
+            meta["step"] = int(step)
+        except (TypeError, ValueError):
+            pass
+    if pt > 0:
+        meta["cache_hit_rate"] = round(cached / pt, 4)
+    if finish_reason:
+        meta["finish_reason"] = str(finish_reason)
+    if duration_s is not None:
+        try:
+            meta["duration_ms"] = int(round(float(duration_s) * 1000))
+        except (TypeError, ValueError):
+            pass
+    return meta
+
+
 def extract_context_cache_stats_from_stream_chunk(chunk: Any) -> Dict[str, Any]:
     u = getattr(chunk, "usage", None)
     if u is None and isinstance(chunk, dict):

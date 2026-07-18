@@ -201,6 +201,7 @@ from llm_system.thinking_config import (
 )
 from usage_system.metering import (
     ConversationUsageTracker,
+    build_llm_call_meta,
     context_cache_effect_label,
     extract_context_cache_stats_from_usage,
     merge_usage_stats,
@@ -18925,6 +18926,11 @@ async def chat_stream(
             # 与前端手动停止文案一致：须写入 Redis，刷新后仍可见
             _CHAT_INTERRUPT_MARK = "[用户手动打断回复]"
 
+            # 每步 LLM 调用的精简元信息（model / token / cache 命中率 / 耗时），在 add_step 之后刷新，
+            # 落到该步 assistant 消息的 metadata.llm，供前端「消息详情」弹窗展示。generate_response 作用域
+            # 变量，供下面 _assistant_with_reasoning 闭包读取最后一步的元信息。
+            _last_call_meta: Optional[Dict[str, Any]] = None
+
             def _assistant_with_reasoning(content: str) -> dict:
                 # run_id 边界：标记这条 assistant 属于哪个 run（= chat_run_id = 前端 active_chat_v2_run_id）。
                 # 前端据此在恢复时只 truncate「当前 active run 的未完成输出」、保留其它 run 的已落库内容
@@ -18941,6 +18947,8 @@ async def chat_stream(
                         d["reasoning_seconds"] = round(
                             reasoning_ended_ts - reasoning_started_ts, 2
                         )
+                if _last_call_meta:
+                    d.setdefault("metadata", {})["llm"] = _last_call_meta
                 return d
 
             def _persist_messages_after_interrupt() -> None:
@@ -20373,6 +20381,15 @@ async def chat_stream(
 
                         usage_session.add_step(model_for_user, last_step_usage)
                         step_duration = time.time() - step_start_time
+                        # 本步 LLM 调用元信息（每条 assistant 消息一份）：model / token / cache 命中率 / 耗时。
+                        _last_call_meta = build_llm_call_meta(
+                            model=model_for_user,
+                            usage=last_step_usage,
+                            cache_stats=_cache_stats,
+                            finish_reason=stream_finish_reason,
+                            step=step + 1,
+                            duration_s=step_duration,
+                        )
                         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 流式调用完成，耗时: {step_duration:.2f}秒，收到 {chunk_count} 个文本chunks")
                     
                         # 优先使用流式累积的 tool_calls，避免非流式二次请求
@@ -20528,6 +20545,8 @@ async def chat_stream(
                                 # 前端 coalesce 会把它并进续起段、truncate 按 active 整条砍掉 → 挂起前内容全消失。
                                 if chat_run_id and assistant_msg.get("run_id") is None:
                                     assistant_msg["run_id"] = chat_run_id
+                                if _last_call_meta:
+                                    assistant_msg.setdefault("metadata", {})["llm"] = _last_call_meta
                                 messages.append(assistant_msg)
                                 llm_messages.append(assistant_msg)
                                 logger.info(f"[{request_id}] {get_time_offset(request_start_time)} [工具调用JSON]\n{json.dumps(tool_calls_dict, ensure_ascii=False, indent=2)}")
@@ -21714,6 +21733,8 @@ async def chat_stream(
                             final_messages[-1]["reasoning_content"] = reasoning_message_content
                         elif "reasoning_content" in final_messages[-1]:
                             del final_messages[-1]["reasoning_content"]
+                        if _last_call_meta:
+                            final_messages[-1].setdefault("metadata", {})["llm"] = _last_call_meta
 
                 # [[ref:path:start-end:deviceId]] → 可点击 <flops_ref> 引用块（仅纯文本 assistant 尾条；写库前展开）。
                 try:

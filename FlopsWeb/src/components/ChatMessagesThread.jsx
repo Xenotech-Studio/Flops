@@ -41,7 +41,8 @@ function areChatMessagesThreadPropsEqual(prev, next) {
     prev.chatMessagesScrollRef === next.chatMessagesScrollRef &&
     prev.virtualMessageListRef === next.virtualMessageListRef &&
     prev.onEditComposerBridgeReady === next.onEditComposerBridgeReady &&
-    prev.onEditComposerBridgeClear === next.onEditComposerBridgeClear
+    prev.onEditComposerBridgeClear === next.onEditComposerBridgeClear &&
+    prev.onShowMessageDetails === next.onShowMessageDetails
   );
 }
 
@@ -81,6 +82,7 @@ function ChatMessagesThreadInner({
   submittingSafetyReviewId,
   onEditComposerBridgeReady,
   onEditComposerBridgeClear,
+  onShowMessageDetails,
 }) {
   const canContinueAgentTail =
     messages.length > 0 && messages[messages.length - 1]?.role === 'assistant';
@@ -248,6 +250,7 @@ function ChatMessagesThreadInner({
           mergeStreamIntoLastAssistant={mergeStreamIntoLastAssistant}
           canContinueAgentTail={canContinueAgentTail}
           renderBlock={renderBlock}
+          onShowMessageDetails={onShowMessageDetails}
         />
       )}
       <div ref={messagesEndRef} />
