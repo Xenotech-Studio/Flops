@@ -19780,6 +19780,18 @@ async def chat_stream(
                             _timing_kw_built_marked = True
                             _mark_timing("completion_kw_built")
 
+                        # 记录请求参数供消息详情弹窗展示（api_base 可能含敏感域名，只记相对路径）
+                        _request_params = {
+                            "model": _lm_model,
+                            "stream": True,
+                            "temperature": _completion_kw.get("temperature"),
+                            "max_tokens": _completion_kw.get("max_tokens"),
+                            "api_base": _completion_kw.get("api_base"),
+                            "extra_headers": bool(_completion_kw.get("extra_headers")),
+                            "thinking": _thinking_kw,
+                            "tools_count": len(available_tools) if available_tools else 0,
+                        }
+
                         # 用于收集完整响应信息（须在 acompletion 之前初始化，供 CancelledError 收尾）
                         tool_message_content = ""
                         reasoning_message_content = ""
@@ -20389,6 +20401,7 @@ async def chat_stream(
                             finish_reason=stream_finish_reason,
                             step=step + 1,
                             duration_s=step_duration,
+                            request_params=_request_params,
                         )
                         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 流式调用完成，耗时: {step_duration:.2f}秒，收到 {chunk_count} 个文本chunks")
                     
