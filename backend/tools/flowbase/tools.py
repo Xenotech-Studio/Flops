@@ -723,6 +723,12 @@ async def flowbase_app_edit_handler(
             platform=args["platform"] if args.get("platform") is not None else cur.get("platform"),
             base=base,
         )
+        # 方案 A：_normalize_app_config 从零重建 config，只吐白名单字段——前端「小应用信息」面板写在
+        # config 上的 icon / settings（如 settings.disableBackSwipe）不在白名单里。这里把它们从当前
+        # config 显式带回，避免 Agent 改源码时把用户在面板里设的这些元数据抹掉。
+        for _k in ("icon", "settings"):
+            if _k in cur:
+                cfg[_k] = cur[_k]
         kwargs["config"] = cfg
 
     if not kwargs:
