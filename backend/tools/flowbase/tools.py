@@ -34,7 +34,7 @@ import shutil
 from html.parser import HTMLParser
 from typing import Any, Optional
 
-from tools.flowbase import client
+from tools.flowbase import bundler, client
 
 logger = logging.getLogger(__name__)
 
@@ -469,20 +469,34 @@ async def flowbase_dashboard_delete_handler(
 # it in a locked-down sandbox iframe and proxies data reads through a postMessage
 # bridge (base-scoped, read-only by default). We store the source + a small policy
 # blob in ``config``; ``_normalize_app`` sanitizes the Agent-supplied pieces.
-_APP_SOURCE_MAX = 200_000  # refuse pathological blobs (~200KB of HTML/JS)
+#
+# Two authoring models share the same stored shape:
+#   * single-file — ``config.source`` is the HTML the Agent wrote directly;
+#   * multi-file  — the Agent writes a ``config.sources`` file map (import/export
+#     across .js files) and ``config.source`` is the esbuild-bundled, single-file
+#     *derived* artifact. The runtime only ever reads ``config.source``, so it is
+#     oblivious to which model produced it (``config.sources`` is authoring-only).
+_APP_SOURCE_MAX = 200_000  # bundled/served product cap (~200KB of HTML/JS)
 
 
 def _normalize_app_config(
-    *, source: Any, runtime: Any = None, permissions: Any = None,
+    *, source: Any, sources: Any = None, runtime: Any = None, permissions: Any = None,
     tables_declared: Any = None, platform: Any = None, base: Optional[dict] = None,
 ) -> dict:
     """Coerce Agent-supplied app fields into the stored ``config`` shape.
-    ``source`` is the raw HTML document string; ``permissions`` is a small policy
-    blob (MVP: only ``write`` is honored, and the frontend bridge enforces it)."""
+    ``source`` is the (possibly bundled) HTML document served at runtime; ``sources``
+    is the optional authoring-time file map that produced it; ``permissions`` is a
+    small policy blob (MVP: only ``write`` is honored, enforced by the frontend)."""
     src = source if isinstance(source, str) else ""
     if len(src) > _APP_SOURCE_MAX:
-        raise ValueError(f"app source too large (>{_APP_SOURCE_MAX} chars)")
+        raise ValueError(
+            f"打包后产物过大（{len(src)} > {_APP_SOURCE_MAX} 字符）——请精简源码"
+        )
     cfg: dict = {"source": src, "sdk_version": 1}
+    # authoring-time multi-file source map (opaque to the runtime; kept so future
+    # edits can re-bundle from real files instead of the derived blob).
+    if isinstance(sources, dict) and sources:
+        cfg["sources"] = sources
     rt = str(runtime or "html").strip().lower()
     cfg["runtime"] = rt if rt in ("html",) else "html"
     # target platform for the rendered app (drives safe-area / device shim). Default web.
@@ -617,15 +631,83 @@ async def _validate_app_source(source: Any) -> None:
         )
 
 
+# ── multi-file edit ops ───────────────────────────────────────────────────────
+# A file-granular edit applies a list of ops onto the current ``sources`` map and
+# returns the new map + the paths it touched. Each op names one ``path`` and picks
+# exactly one verb: anchor (old_string+new_string, unique swap), full-write
+# (content — creates the file if new), or delete. The map is re-bundled afterwards.
+
+def _apply_file_edits(cur: dict, edits: list) -> tuple[dict, list[str]]:
+    m = dict(cur)
+    changed: list[str] = []
+    for i, op in enumerate(edits):
+        if not isinstance(op, dict):
+            raise ValueError(f"edits[{i}] 必须是对象 {{path, ...}}")
+        rel = bundler.safe_relpath(op.get("path") or "")  # validates path safety
+        is_delete = op.get("delete") is True or str(op.get("op") or "").lower() == "delete"
+        content = op.get("content")
+        old_s, new_s = op.get("old_string"), op.get("new_string")
+        anchor = old_s is not None or new_s is not None
+        if is_delete:
+            if rel not in m:
+                raise ValueError(f"edits[{i}]：要删除的文件不存在：{rel!r}")
+            del m[rel]
+        elif anchor:
+            if content is not None:
+                raise ValueError(f"edits[{i}]：content 不能与 old_string/new_string 同用")
+            if old_s is None or new_s is None:
+                raise ValueError(f"edits[{i}]：锚点编辑需同时提供 old_string 与 new_string")
+            if not isinstance(old_s, str) or not isinstance(new_s, str):
+                raise ValueError(f"edits[{i}]：old_string / new_string 必须是字符串")
+            if old_s == "":
+                raise ValueError(f"edits[{i}]：old_string 不能为空")
+            if old_s == new_s:
+                raise ValueError(f"edits[{i}]：new_string 不能与 old_string 相同")
+            if rel not in m:
+                raise ValueError(f"edits[{i}]：要编辑的文件不存在：{rel!r}")
+            hits = m[rel].count(old_s)
+            if hits == 0:
+                raise ValueError(f"edits[{i}]（{rel}）：old_string 未找到——需与文件逐字符匹配")
+            if hits > 1:
+                raise ValueError(f"edits[{i}]（{rel}）：old_string 不唯一，命中 {hits} 处，请加上下文")
+            m[rel] = m[rel].replace(old_s, new_s)
+        elif content is not None:
+            if not isinstance(content, str):
+                raise ValueError(f"edits[{i}]：content 必须是字符串")
+            m[rel] = content  # add or full-replace
+        else:
+            raise ValueError(
+                f"edits[{i}]：需提供 content（整写/新增）或 old_string+new_string（锚点）或 delete=true"
+            )
+        changed.append(rel)
+    return m, changed
+
+
 async def flowbase_app_create_handler(
     *, args: dict, owner_user_id: str, base_url: Optional[str] = None, auth_header: Optional[str] = None, **_ignored
 ) -> dict:
-    """Create an app from an HTML+CSS+JS source blob. The source runs in a sandboxed
-    iframe and talks to the data layer only through the read-only FlowBaseSDK bridge."""
+    """Create an app. Two authoring inputs (pick one):
+      * ``sources`` — a multi-file map (import/export across files); bundled to a
+        single HTML document before it is stored + served;
+      * ``source`` — a single self-contained HTML document, stored as-is.
+    The runtime always renders the resulting single-file document in a sandboxed
+    iframe, talking to data only through the read-only FlowBaseSDK bridge."""
     base = await _require_owned_base(str(args.get("base_id") or ""), owner_user_id, base_url, auth_header)
     name = str(args.get("name") or args.get("title") or "").strip()
+
+    sources_arg = args.get("sources")
+    if sources_arg is not None:
+        src_map = bundler.normalize_sources(sources_arg)   # BundleError ⊂ ValueError
+        bundled = await bundler.bundle_app(src_map)
+    elif args.get("source") is not None:
+        src_map = None
+        bundled = args.get("source")
+    else:
+        raise ValueError("请提供 sources（多文件源码 map）或 source（单份 HTML）二者之一")
+
     cfg = _normalize_app_config(
-        source=args.get("source"),
+        source=bundled,
+        sources=src_map,
         runtime=args.get("runtime"),
         permissions=args.get("permissions"),
         tables_declared=args.get("tables_declared"),
@@ -640,15 +722,52 @@ async def flowbase_app_create_handler(
 async def flowbase_app_read_handler(
     *, args: dict, owner_user_id: str, base_url: Optional[str] = None, auth_header: Optional[str] = None, **_ignored
 ) -> dict:
-    """Read an app's config (source + permissions) plus the schema of every live
-    Table in the Base, so the Agent has the field ids its source code will query."""
+    """Read an app plus the schema of every live Table in the Base (so the Agent has
+    the field ids its code queries).
+
+    Granularity depends on the app's authoring model:
+      * single-file app — returns its ``config.source`` in full, as before;
+      * multi-file app — by default returns only the **file tree** (path + byte
+        size), *not* the (potentially large) file bodies or the derived bundle. Pass
+        ``paths=[...]`` to get the full text of specific files."""
     base = await _require_owned_base(str(args.get("base_id") or ""), owner_user_id, base_url, auth_header)
     app = await _require_app(base["id"], str(args.get("app_id") or ""), base_url, auth_header)
     tables = [
         {"id": t["id"], "name": t["name"], "schema": t["schema"], "row_count": t["row_count"]}
         for t in await client.list_tables(base_url, auth_header, base["id"])
     ]
-    return {"success": True, "app": app, "tables": tables}
+
+    cfg = app.get("config") or {}
+    sources = cfg.get("sources") if isinstance(cfg.get("sources"), dict) else None
+    if sources is None:
+        # legacy single-file: hand back the whole app (source included) as before.
+        return {"success": True, "app": app, "tables": tables}
+
+    # multi-file: default to a slim tree view; strip the derived bundle + file
+    # bodies from the echoed config so the read stays cheap.
+    tree = [{"path": p, "bytes": len(c)} for p, c in sorted(sources.items())]
+    slim_cfg = {k: v for k, v in cfg.items() if k not in ("source", "sources")}
+    out: dict = {
+        "success": True,
+        "multi_file": True,
+        "app": {**app, "config": slim_cfg},
+        "files": tree,
+        "tables": tables,
+    }
+    paths = args.get("paths")
+    if paths is not None:
+        if not isinstance(paths, list) or not all(isinstance(p, str) for p in paths):
+            raise ValueError("paths 必须是字符串数组（要取全文的文件路径）")
+        selected: dict = {}
+        for p in paths:
+            rel = bundler.safe_relpath(p)
+            if rel not in sources:
+                raise ValueError(f"文件不存在：{p!r}（用不带 paths 的读取查看文件树）")
+            selected[rel] = sources[rel]
+        out["file_contents"] = selected
+    else:
+        out["hint"] = "多文件 app：默认只返回文件树；用 paths=[\"index.js\", …] 取指定文件全文。"
+    return out
 
 
 async def flowbase_app_edit_handler(
@@ -656,37 +775,72 @@ async def flowbase_app_edit_handler(
 ) -> dict:
     """Rename and/or update an app's source / permissions.
 
-    Source updates come two ways (pick one):
-      * **full replace** — pass ``source`` (the whole HTML document);
-      * **incremental** — pass ``old_string`` + ``new_string`` to swap one exact,
-        *unique* snippet in the current source without resending the whole blob.
-        ``old_string`` must occur exactly once (char-for-char, whitespace included);
-        0 hits or >1 hits is an error, and ``new_string`` may not equal ``old_string``.
+    The source-editing verbs depend on the app's authoring model:
 
-    Whichever path, the resulting document is structurally validated (HTML
-    script/style balance + JS syntax) before it is written; a failure aborts the
-    write and nothing is persisted."""
+    *Multi-file* (app has a ``sources`` map — or you migrate a single-file app to
+    one by passing ``sources``):
+      * ``sources`` — replace the whole file map;
+      * ``edits`` — a list of file ops, each ``{path, ...}`` picking one verb:
+        anchor ``{path, old_string, new_string}`` (unique swap in that file) /
+        full-write ``{path, content}`` (creates the file if new) / delete
+        ``{path, delete:true}``.
+      The map is re-bundled to a single HTML document after the edits.
+
+    *Single-file* (legacy — app has no ``sources``):
+      * ``source`` — replace the whole HTML document; or
+      * ``old_string`` + ``new_string`` — swap one exact, *unique* snippet.
+
+    Either way the resulting document is validated (HTML script/style balance + JS
+    syntax; multi-file also passes through esbuild) before it is written; a failure
+    aborts the write and nothing is persisted. The two models can't be mixed in one
+    call."""
     base = await _require_owned_base(str(args.get("base_id") or ""), owner_user_id, base_url, auth_header)
     app = await _require_app(base["id"], str(args.get("app_id") or ""), base_url, auth_header)
+    cur = dict(app.get("config") or {})
+    cur_sources = cur.get("sources") if isinstance(cur.get("sources"), dict) else None
+
     name = args.get("name")
     kwargs: dict = {}
     if name is not None and str(name).strip():
         kwargs["name"] = str(name)
 
-    old_string, new_string = args.get("old_string"), args.get("new_string")
-    incremental = old_string is not None or new_string is not None
+    sources_arg, edits_arg = args.get("sources"), args.get("edits")
     full_source = args.get("source")
-    touches_config = (
-        incremental
-        or full_source is not None
-        or args.get("permissions") is not None
+    old_string, new_string = args.get("old_string"), args.get("new_string")
+    multi_edit = sources_arg is not None or edits_arg is not None
+    legacy_edit = full_source is not None or old_string is not None or new_string is not None
+    if multi_edit and legacy_edit:
+        raise ValueError("多文件编辑（sources/edits）不能与单文件编辑（source/old_string）在同一次调用混用")
+    if legacy_edit and cur_sources is not None:
+        raise ValueError("该 app 使用多文件源码：请用 edits/sources 编辑，而非 source/old_string+new_string")
+
+    meta_touch = (
+        args.get("permissions") is not None
         or args.get("platform") is not None
         or args.get("tables_declared") is not None
     )
+    touches_config = multi_edit or legacy_edit or meta_touch
 
     out_extra: dict = {}
-    if touches_config:
-        cur = dict(app.get("config") or {})
+    new_source: Any = None      # derived HTML to write (None → keep stored)
+    new_sources: Any = None     # authoring map to write (None → keep stored)
+
+    if multi_edit:
+        # build the new file map, then bundle it to the served single-file document.
+        if sources_arg is not None:
+            base_map = bundler.normalize_sources(sources_arg)
+        elif cur_sources is not None:
+            base_map = dict(cur_sources)
+        else:
+            raise ValueError("该 app 尚无多文件源码：请先用 sources 传入完整文件结构，再用 edits 增量编辑")
+        if edits_arg is not None:
+            if not isinstance(edits_arg, list) or not edits_arg:
+                raise ValueError("edits 必须是非空的文件操作列表")
+            base_map, out_extra["files_changed"] = _apply_file_edits(base_map, edits_arg)
+        new_sources = base_map
+        new_source = await bundler.bundle_app(base_map)
+    elif legacy_edit:
+        incremental = old_string is not None or new_string is not None
         if incremental:
             if old_string is None or new_string is None:
                 raise ValueError("增量编辑需同时提供 old_string 与 new_string")
@@ -696,7 +850,6 @@ async def flowbase_app_edit_handler(
                 raise ValueError("old_string 不能为空")
             if old_string == new_string:
                 raise ValueError("new_string 不能与 old_string 相同（那样不会产生任何改动）")
-            # edit on an explicitly passed source if given, else the stored source
             base_source = full_source if full_source is not None else cur.get("source")
             if not isinstance(base_source, str) or base_source == "":
                 raise ValueError("当前 app 没有可供增量编辑的源码")
@@ -710,13 +863,18 @@ async def flowbase_app_edit_handler(
             new_source = base_source.replace(old_string, new_string)
             out_extra["replaced_count"] = hits  # == 1 (uniqueness enforced above)
         else:
-            new_source = full_source if full_source is not None else cur.get("source")
+            new_source = full_source
 
-        # Tier-2: validate the resulting document before writing; abort on failure.
+    if touches_config:
+        if new_source is None:
+            new_source = cur.get("source")
+        if new_sources is None:
+            new_sources = cur_sources
+        # Tier-2: validate the resulting served document before writing; abort on failure.
         await _validate_app_source(new_source)
-
         cfg = _normalize_app_config(
             source=new_source,
+            sources=new_sources,
             runtime=args.get("runtime") or cur.get("runtime"),
             permissions=args["permissions"] if args.get("permissions") is not None else cur.get("permissions"),
             tables_declared=args.get("tables_declared") if args.get("tables_declared") is not None else cur.get("tables_declared"),
@@ -732,7 +890,7 @@ async def flowbase_app_edit_handler(
         kwargs["config"] = cfg
 
     if not kwargs:
-        raise ValueError("provide name and/or source / old_string+new_string / permissions / platform")
+        raise ValueError("provide name and/or sources/edits (multi-file) / source·old_string+new_string (single-file) / permissions / platform")
     updated = await client.update_app(base_url, auth_header, base["id"], app["id"], **kwargs)
     return {"success": True, "app": updated, **out_extra}
 
@@ -1158,6 +1316,30 @@ _APP_SOURCE_DESC = (
     ".then(r=>{out.textContent='总步数 '+(r.groups?.[0]?.aggregates?.s ?? r.rows?.[0]?.field_步数)}).catch(e=>out.textContent='err '+e.message)</script>"
 )
 
+_APP_SOURCES_DESC = (
+    "【多文件源码，import/export 首选】文件路径→文件内容的对象（map），让你把 app 拆成多个文件用 "
+    "ESM `import`/`export` 组织，后端用 esbuild 打包成单份 HTML 再存储/渲染。\n"
+    "约定：**必须含入口 `index.html`**，由它内引脚本/样式：`<script type=\"module\" src=\"./index.js\"></script>`、"
+    "`<link rel=\"stylesheet\" href=\"./style.css\">`；被引用的本地文件（可再彼此 import，支持子目录如 './lib/util.js'）"
+    "会被打包内联进 index.html。\n"
+    "限制：**只支持相对路径 import（'./' 或 '../'）**；**禁止 bare import（如 import x from 'react'）**"
+    "——无 npm、无网络，会直接报错。运行时约束与单文件一致（opaque 沙箱、CSP 封网、只读桥 FlowBaseSDK），"
+    "数据仍只能经 SDK 读。source 与 sources 二选一：给了 sources 就别再给 source。示例：\n"
+    "  {\"index.html\": \"<!doctype html><meta charset=utf-8><body><div id=out></div>"
+    "<script type=module src=./index.js></script>\", "
+    "\"index.js\": \"import {load} from './data.js'; load();\", "
+    "\"data.js\": \"export const load=()=>{/* 用 FlowBaseSDK 取数并渲染 */}\"}"
+)
+
+_APP_EDITS_DESC = (
+    "【多文件 app 的文件级编辑】操作列表，每项 {path, ...} 针对一个文件、三选一动词：\n"
+    "① 锚点替换 {path, old_string, new_string}：把该文件里**唯一且逐字符匹配**的片段换掉（小改首选，省 token；"
+    "old_string 命中 0 或 >1 处会报错）；\n"
+    "② 整写/新增 {path, content}：整体写入该文件内容，文件不存在即新增；\n"
+    "③ 删除 {path, delete:true}。\n"
+    "多个 op 按序作用于当前文件 map，全部应用后重新打包。只适用于多文件 app；单文件 app 用 source/old_string。"
+)
+
 _APP_PLATFORM_DESC = (
     "可选，目标平台：'web'（默认）或 'mobile'。决定渲染态的设备/安全区适配"
     "（mobile 下父页会注入真机安全区并默认给 app 自动内缩）。不确定就省略（按 web）。"
@@ -1168,16 +1350,19 @@ TOOL_FB_APP_CREATE = {
     "function": {
         "name": "flowbase_app_create",
         "description": (
-            "在某 Base 下创建一个自定义**应用页面**（app）：你写一段自包含 HTML+CSS+JS，"
+            "在某 Base 下创建一个自定义**应用页面**（app）：你写自包含 HTML+CSS+JS，"
             "前端把它放进一个锁死的沙箱 iframe 渲染，数据经只读桥 FlowBaseSDK 代理读取（不能写、不能联网、只限本 Base）。"
-            "适合仪表盘做不出的定制交互界面。建前先 flowbase_content_list / flowbase_table_rows_query 拿字段 id。返回 app_id。"
+            "适合仪表盘做不出的定制交互界面。\n"
+            "源码二选一：**sources**（多文件 map，用 ESM import/export 组织，后端 esbuild 打包成单份 HTML——逻辑稍复杂就用它）"
+            "或 **source**（单份自包含 HTML）。建前先 flowbase_content_list / flowbase_table_rows_query 拿字段 id。返回 app_id。"
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "base_id": {"type": "string", "description": _BASE_ID_DESC},
                 "name": {"type": "string", "description": "应用名称。"},
-                "source": {"type": "string", "description": _APP_SOURCE_DESC},
+                "sources": {"type": "object", "description": _APP_SOURCES_DESC},
+                "source": {"type": "string", "description": "（与 sources 二选一）单文件模式：" + _APP_SOURCE_DESC},
                 "runtime": {"type": "string", "description": "可选，默认 'html'（当前仅支持 html）。"},
                 "platform": {"type": "string", "enum": ["web", "mobile"], "description": _APP_PLATFORM_DESC},
                 "permissions": {
@@ -1189,7 +1374,7 @@ TOOL_FB_APP_CREATE = {
                     "description": "可选，声明该 app 会用到的表名/表 id，便于审计。",
                 },
             },
-            "required": ["base_id", "name", "source"],
+            "required": ["base_id", "name"],
         },
     },
 }
@@ -1199,14 +1384,20 @@ TOOL_FB_APP_READ = {
     "function": {
         "name": "flowbase_app_read",
         "description": (
-            "读取一个 app：返回其配置（含 source 源码、permissions）以及本 Base 全部表的 schema"
-            "（tables，含 field id）——方便你据字段 id 修改 app 源码里的查询。"
+            "读取一个 app，并附带本 Base 全部表的 schema（tables，含 field id，便于据字段 id 改查询）。\n"
+            "单文件 app：返回完整 source 源码。\n"
+            "多文件 app：默认只返回**文件树**（files=[{path,bytes}]，省 token），不含文件正文与打包产物；"
+            "要读具体文件全文时传 paths=[\"index.js\", \"data.js\"]，其内容在返回的 file_contents 里。"
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "base_id": {"type": "string", "description": _BASE_ID_DESC},
                 "app_id": {"type": "string", "description": "app id。"},
+                "paths": {
+                    "type": "array", "items": {"type": "string"},
+                    "description": "可选（仅多文件 app）：要取全文的文件路径列表；省略则只返回文件树。",
+                },
             },
             "required": ["base_id", "app_id"],
         },
@@ -1218,14 +1409,13 @@ TOOL_FB_APP_EDIT = {
     "function": {
         "name": "flowbase_app_edit",
         "description": (
-            "编辑一个 app：改名（name）、更新源码、和/或改权限（permissions）。源码有两种更新方式，二选一：\n"
-            "① 整块替换——传 source（完整 HTML 文档）；\n"
-            "② 增量编辑（**小改动首选，省 token**）——传 old_string + new_string，把源码中一段"
-            "**唯一且逐字符匹配**的片段替换掉，无需重发整份源码。\n"
-            "old_string 必须在现有源码中恰好出现一次（含缩进/换行完全一致），否则报错并告知命中次数；"
-            "new_string 不能与 old_string 相同。成功时返回 replaced_count。\n"
-            "无论哪种方式，写入前都会做结构校验（HTML <script>/<style> 开合配平 + 每段内联 <script> 的 JS 语法检查），"
-            "校验不通过则拒绝写入、不落库——所以改完保持文档结构完整、JS 语法正确。"
+            "编辑一个 app：改名（name）、更新源码、和/或改权限（permissions）。源码编辑方式取决于该 app 的组织形态"
+            "（用 flowbase_app_read 可知：多文件 app 返回 files 文件树）：\n"
+            "【多文件 app】用 edits（文件级操作，**小改首选**）或 sources（整份文件 map 替换），改完后端重新打包。\n"
+            "【单文件 app】用 source（整块替换完整 HTML）或 old_string+new_string（替换唯一且逐字符匹配的片段，省 token）。\n"
+            "也可给单文件 app 传 sources/edits 把它迁移成多文件。两种形态的编辑参数**不能在同一次调用混用**。\n"
+            "写入前都会做结构校验（多文件还经 esbuild 打包校验；HTML <script>/<style> 配平 + 内联 JS 语法），"
+            "校验不通过则拒绝写入、不落库。锚点编辑成功返回 replaced_count / files_changed。"
         ),
         "parameters": {
             "type": "object",
@@ -1233,17 +1423,22 @@ TOOL_FB_APP_EDIT = {
                 "base_id": {"type": "string", "description": _BASE_ID_DESC},
                 "app_id": {"type": "string", "description": "app id。"},
                 "name": {"type": "string", "description": "可选。新名称。"},
-                "source": {"type": "string", "description": "可选。整块替换：新的完整 HTML 源码。" + _APP_SOURCE_DESC},
+                "edits": {
+                    "type": "array", "items": {"type": "object"},
+                    "description": "可选（多文件 app）：" + _APP_EDITS_DESC,
+                },
+                "sources": {"type": "object", "description": "可选（多文件 app）：整份替换文件 map。" + _APP_SOURCES_DESC},
+                "source": {"type": "string", "description": "可选（单文件 app）：整块替换新的完整 HTML 源码。" + _APP_SOURCE_DESC},
                 "old_string": {
                     "type": "string",
                     "description": (
-                        "可选。增量编辑：要被替换的旧片段，必须在当前源码中**唯一**且与源码逐字符匹配"
+                        "可选（单文件 app）：要被替换的旧片段，必须在当前源码中**唯一**且逐字符匹配"
                         "（含缩进、换行）。与 new_string 配对使用。"
                     ),
                 },
                 "new_string": {
                     "type": "string",
-                    "description": "可选。增量编辑：替换后的新片段。与 old_string 配对使用，且不能与 old_string 相同。",
+                    "description": "可选（单文件 app）：替换后的新片段。与 old_string 配对使用，且不能与 old_string 相同。",
                 },
                 "platform": {"type": "string", "enum": ["web", "mobile"], "description": _APP_PLATFORM_DESC},
                 "permissions": {"type": "object", "description": "可选权限位（MVP 写恒拒）。"},
