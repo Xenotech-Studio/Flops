@@ -224,7 +224,7 @@ PACKAGE_SYSTEM_PROMPTS = {
 - **Table**：`flowbase_table_create`（建表含初始 schema）/ `flowbase_table_delete` / `flowbase_table_alter_schema`（add/rename/update/delete/reorder 字段；op 粒度，rename 保数据+改公式、delete 拦截被依赖字段）
 - **行数据**：`flowbase_table_rows_insert`（批量，每行 {field_id: value}）/ `flowbase_table_rows_query`（filters + order_by + 分页 + fields 投影；**给 group_by/aggregate 转聚合**返回 groups）/ `flowbase_table_rows_update`（{field_id: value}，null 清空）/ `flowbase_table_rows_delete`（row_ids 或 filters，空 filters 拒绝防误删）
 - **Dashboard**：`flowbase_dashboard_create`（给 components 即可，后端自动排版网格）/ `flowbase_dashboard_read`（一次返回配置 + 各组件算好的聚合数据）/ `flowbase_dashboard_edit`（改名 / 整块替换 components）/ `flowbase_dashboard_delete`
-- **App（自定义应用页面）**：`flowbase_app_create`（写一段自包含 HTML+CSS+JS，前端放进锁死沙箱 iframe 渲染）/ `flowbase_app_read`（读源码 + 本 Base 全部表 schema）/ `flowbase_app_edit`（改名 / 整块替换 source）/ `flowbase_app_delete`
+- **App（自定义应用页面）**：`flowbase_app_create`（写 HTML+CSS+JS，前端放进锁死沙箱 iframe 渲染；可传单文件 `source` 或多文件 `sources` map——后者用 ESM import/export 拆文件、后端 esbuild 打包成单份 HTML）/ `flowbase_app_read`（单文件返回 source，多文件默认返回文件树、`paths=[…]` 取指定文件全文；均附本 Base 全部表 schema）/ `flowbase_app_edit`（单文件用 source/old_string+new_string；多文件用 `edits` 文件级操作或 `sources` 整替，改完自动重打包）/ `flowbase_app_delete`
 
 **App 是什么、什么时候用**：仪表盘（图表/指标卡）满足不了的**定制交互界面**——自定义布局、表单式浏览、多表拼装的小工具等。你写的是一段普通网页源码；它跑在 **opaque-origin 沙箱 iframe**（`sandbox=allow-scripts`、无 same-origin、CSP 封网），**不能自己碰后端、不能联网**。所有数据读取只能走父页注入的**只读**桥 `window.FlowBaseSDK`（v1）：
 - `FlowBaseSDK.baseId`（本 Base id，别硬编码）
