@@ -21,7 +21,7 @@ async def list_tool_packages_handler(user_id: str, conversation_id: str):
     """
     # 新系统：直接返回完整的「工具包目录结构」JSON
     # 旧系统：仅返回 packages 列表（路径 + name + description）
-    from tool_system.registry import get_available_domains, get_tool_catalog_json
+    from tools.registry import get_available_domains, get_tool_catalog_json
 
     domains = get_available_domains()
     catalog = get_tool_catalog_json(include_root=True, include_parameters=False)
@@ -42,7 +42,7 @@ async def open_tool_packages_handler(package_paths, user_id: str, conversation_i
     Args:
         package_paths: list[str] 工具包路径列表（例如 ['/tools/general', '/tools/planning']）
     """
-    from tool_system.registry import TOOL_REGISTRY
+    from tools.registry import TOOL_REGISTRY
 
     if isinstance(package_paths, str):
         package_paths = [package_paths]

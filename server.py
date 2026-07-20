@@ -138,7 +138,7 @@ from helpers.flowtask_helpers import (  # noqa: E402
 import litellm
 
 # 导入工具系统
-from tool_system.registry import (
+from tools.registry import (
     register_tool,
     get_tools_for_domain,
     get_tool_handler,
@@ -154,7 +154,7 @@ from tool_system.registry import (
     get_unified_handler,
     kwargs_adapter,
 )
-from tool_system.navigation import (
+from tools.navigation import (
     set_redis_client,
     open_tool_packages_handler,
     close_tool_packages_handler,
@@ -2868,9 +2868,9 @@ def startup_event():
     app_state.redis_client_user = redis_client_user
     # ── 注入 server 侧 late-bound 全局到从 tool_defs 拆出的模块（修复 __globals__ 悬空）──
     # 这些 helper 定义在本文件，被拆出的模块按名引用；在 redis_client_user 就绪后统一注入。
-    import tool_system.title_agent as _ts_title
-    import tool_system.message_normalize as _ts_msgnorm
-    import tool_system.sensitive_review as _ts_sensrev
+    import tools.title_agent as _ts_title
+    import tools.message_normalize as _ts_msgnorm
+    import tools.sensitive_review as _ts_sensrev
     _ts_title.get_time_offset = get_time_offset
     _ts_msgnorm._enqueue_video_preview_job = _enqueue_video_preview_job
     _ts_msgnorm._send_run_tool_and_wait_stream = _send_run_tool_and_wait_stream
@@ -4501,9 +4501,9 @@ async def cancel_tool_test_run(user_id: str = Depends(get_current_user_id)):
 from tools import init_tool_registry
 
 # ── Tool definitions / config + product helpers, split out of the old tool_defs.py ──
-# (was: from tool_system.tool_defs import *  — the wildcard skipped underscore names and left
+# (was: from tools.tool_defs import *  — the wildcard skipped underscore names and left
 #  the moved helpers' module globals dangling; now explicit imports + late-bound wiring at startup.)
-from tool_system.tool_defs import (
+from tools.tool_defs import (
     ASK_USER_QUESTION_TTL_SECONDS,
     ASK_USER_QUESTION_WAIT_SECONDS,
     LOCAL_EXECUTOR_ONLINE_WINDOW_SECONDS,
@@ -4514,7 +4514,7 @@ from tool_system.tool_defs import (
     SUSPENDED_USER_INPUT_TTL_SECONDS,
     SUSPEND_RESUME_USER_INPUT,
 )
-from tool_system.message_normalize import (
+from tools.message_normalize import (
     _append_conversation_attachment,
     _apply_regenerate_user_message_replace,
     _build_agent_vision_inject_user_message,
@@ -4535,7 +4535,7 @@ from tool_system.message_normalize import (
     _touch_conversation_mentioned_device,
     _vision_multimodal_step0_should_omit_tools,
 )
-from tool_system.sensitive_review import (
+from tools.sensitive_review import (
     _LOCAL_EXEC_CONDA_CAPABILITY,
     _LOCAL_EXEC_WSL_CAPABILITY,
     _detect_executor_os_kind,
@@ -4552,13 +4552,13 @@ from tool_system.sensitive_review import (
     review_sensitive_local_command,
     wait_sensitive_review_decision,
 )
-from tool_system.title_agent import (
+from tools.title_agent import (
     _suggest_conversation_title_sync,
 )
-from tool_system.memory_steward import (
+from tools.memory_steward import (
     _run_memory_steward_background_serialized,
 )
-from tool_system.tool_routing import (
+from tools.tool_routing import (
     SUBAGENT_TOOL_NAMES,
     SUBAGENT_TYPES,
     _is_local_executor_routed_tool,

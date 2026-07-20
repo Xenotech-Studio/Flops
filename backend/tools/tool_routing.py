@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional, Tuple
 
-from tool_system.tool_defs import LOCAL_EXECUTOR_TOOLS_BY_DOMAIN, LOCAL_TOOL_CAPABILITY_REQUIREMENTS
+from tools.tool_defs import LOCAL_EXECUTOR_TOOLS_BY_DOMAIN, LOCAL_TOOL_CAPABILITY_REQUIREMENTS
 
 
 SUBAGENT_TYPES: Dict[str, Dict[str, Any]] = {

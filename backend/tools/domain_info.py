@@ -1,7 +1,7 @@
 """产品侧工具包文案：DOMAIN_INFO + PACKAGE_SYSTEM_PROMPTS。
 
 本文件持有 Flow 系列产品的工具包描述与使用说明（系统提示片段），属于**业务文案**，
-不进开源内核 ``flops_agent``。``tool_system.registry``（产品壳）在 import 时把本文件的
+不进开源内核 ``flops_agent``。``tools.registry``（产品壳）在 import 时把本文件的
 两个表注入 kernel registry，产品行为与拆分前完全一致。
 """
 

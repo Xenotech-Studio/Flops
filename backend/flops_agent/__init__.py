@@ -19,7 +19,7 @@ Subpackages
   kwargs_adapter, register/get APIs, TOOL_REGISTRY, catalog/prompt getters.
   Contains **no** product copy (DOMAIN_INFO / PACKAGE_SYSTEM_PROMPTS are empty
   tables in the kernel; the product injects its copy at init time via
-  ``tool_system.domain_info``). Depends only on the standard library.
+  ``tools.domain_info``). Depends only on the standard library.
 
 The product currently imports this package via the shared ``backend/`` sys.path
 root (``backend/flops_agent``). It also ships its own ``pyproject.toml`` so it can
