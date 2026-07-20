@@ -2758,6 +2758,103 @@ class _FlopsAgentHooks(NoOpHooks):
                     }
         return result
 
+    # ── ask_user_question suspend staging ──
+    # Called from the loop after after_tool, when tool result.status == "presented".
+    # Sets ctx.scratch keys; loop reads them to decide suspend vs block-wait.
+    def _stage_ask_user_question(self, ctx, tool_index, tool_calls_dict):
+        """Prepare ask_user_question suspend path.
+
+        Writes to ctx.scratch:
+          - aq_questions: the questions list
+          - aq_suspend_tcid: tool_call id for tail-truncation
+          - aq_suspend: True → loop emits Suspended event and returns
+          - aq_events: list of AgentEvents to yield before returning
+        """
+        result = ctx.scratch.get("current_tool_result")
+        if not (isinstance(result, dict) and result.get("status") == "presented"
+                and isinstance(result.get("questions"), list) and result.get("questions")):
+            return
+
+        aq_questions = result.get("questions")
+        aq_key = _get_ask_user_question_key(ctx.user_id, ctx.conversation_id)
+
+        # Stash for loop-side use
+        ctx.scratch["aq_questions"] = aq_questions
+        ctx.scratch["aq_suspend_tcid"] = tool_calls_dict[tool_index]['id']
+        ctx.scratch["aq_suspend"] = False
+        ctx.scratch["aq_events"] = []
+
+        # Write redis pending record
+        redis_client_user.set(aq_key, json.dumps({
+            "status": "pending",
+            "questions": aq_questions,
+            "tool_index": tool_index,
+            "created_at": datetime.now().isoformat(),
+        }), ex=(SUSPENDED_USER_INPUT_TTL_SECONDS
+                if (SUSPEND_RESUME_USER_INPUT and not ctx.scratch.get("bridge_subagent_ctx"))
+                else ASK_USER_QUESTION_TTL_SECONDS))
+
+        # Queue the ask_user_question_required event for loop to yield
+        ctx.scratch["aq_events"].append(
+            _ev.ProductEvent('ask_user_question_required',
+                {'type': 'ask_user_question_required', 'tool_name': 'ask_user_question',
+                 'index': tool_index, 'questions': aq_questions},
+                ensure_ascii=False)
+        )
+
+        # APNs push
+        _spawn_apns_push(_apns_push_event(
+            redis_client_user, ctx.user_id,
+            kind="need_confirm",
+            title="Flops 等你选择",
+            body="有一个选择题待你回应",
+            conversation_id=ctx.conversation_id,
+            extra={"tool_name": "ask_user_question"},
+            dedup_ttl=30,
+        ))
+
+        # Suspend path: only for independent questions (not bridge subagent)
+        if SUSPEND_RESUME_USER_INPUT and not ctx.scratch.get("bridge_subagent_ctx"):
+            suspend_tcid = tool_calls_dict[tool_index]['id']
+            # Truncate trailing assistant tool_calls to this tool
+            for _am in reversed(ctx.messages):
+                if (isinstance(_am, dict) and _am.get('role') == 'assistant'
+                        and isinstance(_am.get('tool_calls'), list)):
+                    _cut = None
+                    for _k, _tc in enumerate(_am['tool_calls']):
+                        if isinstance(_tc, dict) and str(_tc.get('id') or '') == suspend_tcid:
+                            _cut = _k
+                            break
+                    if _cut is not None:
+                        _am['tool_calls'] = _am['tool_calls'][: _cut + 1]
+                    break
+
+            _set_pending_user_interaction(ctx.user_id, ctx.conversation_id, {
+                "kind": "ask_user_question",
+                "tool_call_id": suspend_tcid,
+                "tool_name": "ask_user_question",
+                "questions": aq_questions,
+                "run_id": ctx.scratch.get("chat_run_id", ""),
+                "created_at": datetime.now().isoformat(),
+                "msg_count_at_suspend": len([_m for _m in ctx.messages if isinstance(_m, dict)]),
+            })
+
+            try:
+                conversation = ctx.scratch.get("conversation", {})
+                _conversation_store.merge_meta(conversation, ctx.user_id, ctx.conversation_id)
+                conversation["messages"] = ctx.messages
+                conversation["updated_at"] = datetime.now().isoformat()
+                _conversation_store.save(ctx.user_id, ctx.conversation_id, conversation)
+            except Exception as _susp_e:
+                logger.warning(f"[{ctx.request_id}] suspend(ask) save failed: {_susp_e}")
+
+            # Queue Suspended event; loop emits + returns
+            ctx.scratch["aq_suspend"] = True
+            ctx.scratch["aq_events"].append(
+                _ev.Suspended({'kind': 'ask_user_question', 'tool_name': 'ask_user_question',
+                              'index': tool_index, 'done': True})
+            )
+
 
 _flops_hooks = _FlopsAgentHooks()
 
@@ -15014,66 +15111,23 @@ async def chat_stream(
                                 and isinstance(result.get("questions"), list)
                                 and result.get("questions")
                             ):
-                                _aq_questions = result.get("questions")
-                                aq_key = _get_ask_user_question_key(user_id, conversation_id)
-                                redis_client_user.set(aq_key, json.dumps({
-                                    "status": "pending",
-                                    "questions": _aq_questions,
-                                    "tool_index": i,
-                                    "created_at": datetime.now().isoformat(),
-                                }), ex=(SUSPENDED_USER_INPUT_TTL_SECONDS if (SUSPEND_RESUME_USER_INPUT and not _bridge_subagent_ctx) else ASK_USER_QUESTION_TTL_SECONDS))
+                                # ── hook: prepare + suspend staging ──
+                                agent_ctx.scratch["current_tool_result"] = result
+                                agent_ctx.scratch["bridge_subagent_ctx"] = _bridge_subagent_ctx
+                                agent_ctx.scratch["chat_run_id"] = chat_run_id
+                                agent_ctx.scratch["conversation"] = conversation
+                                _flops_hooks._stage_ask_user_question(agent_ctx, i, tool_calls_dict)
 
-                                yield _ev.ProductEvent('ask_user_question_required', {'type': 'ask_user_question_required', 'tool_name': tool_name, 'index': i, 'questions': _aq_questions}, ensure_ascii=False)
-                                await asyncio.sleep(0)
-
-                                # 离线/锁屏时推到手机；前台或偏好关闭会自动跳过
-                                _spawn_apns_push(_apns_push_event(
-                                    redis_client_user,
-                                    user_id,
-                                    kind="need_confirm",
-                                    title="Flops 等你选择",
-                                    body="有一个选择题待你回应",
-                                    conversation_id=conversation_id,
-                                    extra={"tool_name": tool_name},
-                                    dedup_ttl=30,
-                                ))
-
-                                if SUSPEND_RESUME_USER_INPUT and not _bridge_subagent_ctx:
-                                    # 挂起本轮（仅独立提问；桥接子 agent 的提问仍走阻塞，避免丢失自动续接）。
-                                    # 截断尾部 assistant 的 tool_calls 到本工具为止，落 PUI 标记、存 messages、
-                                    # 发挂起终止事件、结束本轮。用户事后经 /ask/answer 回应再自主续起新 run。
-                                    _suspend_tcid = tool_calls_dict[i]['id']
-                                    for _am in reversed(messages):
-                                        if isinstance(_am, dict) and _am.get('role') == 'assistant' and isinstance(_am.get('tool_calls'), list):
-                                            _cut = None
-                                            for _k, _tc in enumerate(_am['tool_calls']):
-                                                if isinstance(_tc, dict) and str(_tc.get('id') or '') == _suspend_tcid:
-                                                    _cut = _k
-                                                    break
-                                            if _cut is not None:
-                                                _am['tool_calls'] = _am['tool_calls'][: _cut + 1]
-                                            break
-                                    _set_pending_user_interaction(user_id, conversation_id, {
-                                        "kind": "ask_user_question",
-                                        "tool_call_id": _suspend_tcid,
-                                        "tool_name": tool_name,
-                                        "questions": _aq_questions,
-                                        "run_id": chat_run_id,
-                                        "created_at": datetime.now().isoformat(),
-                                        # 见 sensitive_review 分支注释：挂起后 msg_count 增长即视同放弃自愈。
-                                        "msg_count_at_suspend": len([_m for _m in messages if isinstance(_m, dict)]),
-                                    })
-                                    try:
-                                        _conversation_store.merge_meta(conversation, user_id, conversation_id)
-                                        conversation["messages"] = messages
-                                        conversation["updated_at"] = datetime.now().isoformat()
-                                        _conversation_store.save(user_id, conversation_id, conversation)
-                                    except Exception as _susp_e:
-                                        logger.warning(f"[{request_id}] suspend(ask) save failed: {_susp_e}")
-                                    yield _ev.Suspended({'kind': 'ask_user_question', 'tool_name': tool_name, 'index': i, 'done': True})
+                                # Yield events queued by the hook (ask_user_question_required, Suspended)
+                                for _ev_item in agent_ctx.scratch.get("aq_events", []):
+                                    yield _ev_item
                                     await asyncio.sleep(0)
+
+                                if agent_ctx.scratch.get("aq_suspend"):
                                     return
 
+                                _aq_questions = agent_ctx.scratch.get("aq_questions")
+                                aq_key = _get_ask_user_question_key(user_id, conversation_id)
                                 _aq_waited = 0.0
                                 _aq_tick = 0
                                 _aq_status = None

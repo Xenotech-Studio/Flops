@@ -38,5 +38,29 @@ class AgentContext:
     # it to pass per-iteration data into hooks and to stage cross-step state.
     scratch: Dict[str, Any] = field(default_factory=dict)
 
+    # Hooks push AgentEvents here; the loop drains after each hook call so
+    # ordering with the loop's own yields is preserved.  Default None — the
+    # loop creates the list.  Products with a zero-emit path never allocate.
+    _event_queue: Optional[List[Any]] = None
+
+    async def emit(self, event: Any) -> None:
+        """Push an event for the loop to yield in-order.
+
+        Hooks call this to surface product frames (e.g. ask_user_question
+        required, safety_review pending) without yielding directly — yielding
+        from a hook would break the loop's step ordering.
+        """
+        if self._event_queue is None:
+            self._event_queue = []
+        self._event_queue.append(event)
+
+    def drain_events(self) -> List[Any]:
+        """Return and clear queued events.  The loop calls this after each hook."""
+        if not self._event_queue:
+            return []
+        out = self._event_queue
+        self._event_queue = []
+        return out
+
 
 __all__ = ["AgentContext"]
