@@ -3427,485 +3427,6 @@ async def execute_tool(
             # 根据工具类型传递参数
             if _uhandler is not None:
                 result = await _uhandler(arguments, ctx)
-            elif function_name == "doc_get_tree":
-                base_url, auth_header = _get_flowdoc_config(
-                    user_id, conversation_id, flops_authorization=flops_authorization
-                )
-                if not base_url:
-                    result = {"success": False, "error": "未配置 FLOWDOC_API_BASE_URL，无法获取文档树"}
-                elif not auth_header:
-                    result = {"success": False, "error": "未配置 FlowDoc 认证（会话 flowdoc_auth_header 或环境变量 FLOWDOC_AUTH_HEADER）"}
-                else:
-                    root_id = (arguments.get("root_id") if isinstance(arguments, dict) else None) or None
-                    result = await handler(
-                        root_id=root_id,
-                        base_url=base_url,
-                        auth_header=auth_header,
-                    )
-            elif function_name == "doc_create_from_md":
-                base_url, auth_header = _get_flowdoc_config(
-                    user_id, conversation_id, flops_authorization=flops_authorization
-                )
-                if not base_url:
-                    result = {"success": False, "error": "未配置 FLOWDOC_API_BASE_URL，无法创建文档"}
-                elif not auth_header:
-                    result = {"success": False, "error": "未配置 FlowDoc 认证"}
-                else:
-                    args = arguments if isinstance(arguments, dict) else {}
-                    parent_id = (args.get("parent_id") or "") or ""
-                    title = (args.get("title") or "") or ""
-                    init_md = args.get("initial_content_from_md")
-                    if init_md is None:
-                        init_md = ""
-                    elif not isinstance(init_md, str):
-                        init_md = str(init_md)
-                    result = await handler(
-                        parent_id=parent_id,
-                        title=title,
-                        initial_content_from_md=init_md,
-                        base_url=base_url,
-                        auth_header=auth_header,
-                    )
-            elif function_name == "doc_create_folder":
-                base_url, auth_header = _get_flowdoc_config(
-                    user_id, conversation_id, flops_authorization=flops_authorization
-                )
-                if not base_url:
-                    result = {"success": False, "error": "未配置 FLOWDOC_API_BASE_URL，无法创建文件夹"}
-                elif not auth_header:
-                    result = {"success": False, "error": "未配置 FlowDoc 认证"}
-                else:
-                    args = arguments if isinstance(arguments, dict) else {}
-                    folder_name = args.get("name")
-                    if folder_name is None:
-                        folder_name = ""
-                    elif not isinstance(folder_name, str):
-                        folder_name = str(folder_name)
-                    parent_for_folder = args.get("parent_id")
-                    if parent_for_folder is None:
-                        parent_for_folder = ""
-                    elif not isinstance(parent_for_folder, str):
-                        parent_for_folder = str(parent_for_folder)
-                    result = await handler(
-                        name=folder_name,
-                        parent_id=parent_for_folder,
-                        base_url=base_url,
-                        auth_header=auth_header,
-                    )
-            elif function_name == "doc_delete":
-                base_url, auth_header = _get_flowdoc_config(
-                    user_id, conversation_id, flops_authorization=flops_authorization
-                )
-                if not base_url:
-                    result = {"success": False, "error": "未配置 FLOWDOC_API_BASE_URL，无法删除文档"}
-                elif not auth_header:
-                    result = {"success": False, "error": "未配置 FlowDoc 认证"}
-                else:
-                    item_ids = (arguments.get("item_ids") if isinstance(arguments, dict) else None) or []
-                    if not isinstance(item_ids, list):
-                        item_ids = [item_ids] if item_ids else []
-                    result = await handler(item_ids=item_ids, base_url=base_url, auth_header=auth_header)
-            elif function_name == "doc_move":
-                base_url, auth_header = _get_flowdoc_config(
-                    user_id, conversation_id, flops_authorization=flops_authorization
-                )
-                if not base_url:
-                    result = {"success": False, "error": "未配置 FLOWDOC_API_BASE_URL，无法移动文档"}
-                elif not auth_header:
-                    result = {"success": False, "error": "未配置 FlowDoc 认证"}
-                else:
-                    item_id = (arguments.get("item_id") if isinstance(arguments, dict) else None) or ""
-                    parent_id = (arguments.get("parent_id") if isinstance(arguments, dict) else None) or ""
-                    result = await handler(
-                        item_id=item_id,
-                        parent_id=parent_id,
-                        base_url=base_url,
-                        auth_header=auth_header,
-                    )
-            elif function_name == "doc_update_meta":
-                base_url, auth_header = _get_flowdoc_config(
-                    user_id, conversation_id, flops_authorization=flops_authorization
-                )
-                if not base_url:
-                    result = {"success": False, "error": "未配置 FLOWDOC_API_BASE_URL，无法更新 meta"}
-                elif not auth_header:
-                    result = {"success": False, "error": "未配置 FlowDoc 认证"}
-                else:
-                    args = arguments if isinstance(arguments, dict) else {}
-                    item_id = (args.get("item_id") or "") or ""
-                    title = args.get("title") if isinstance(args.get("title"), str) else None
-                    result = await handler(
-                        item_id=item_id,
-                        title=title,
-                        base_url=base_url,
-                        auth_header=auth_header,
-                    )
-            elif function_name == "doc_read":
-                base_url, auth_header = _get_flowdoc_config(
-                    user_id, conversation_id, flops_authorization=flops_authorization
-                )
-                if not base_url:
-                    result = {"success": False, "error": "未配置 FLOWDOC_API_BASE_URL，无法读取文档"}
-                elif not auth_header:
-                    result = {"success": False, "error": "未配置 FlowDoc 认证"}
-                else:
-                    doc_id = (arguments.get("doc_id") if isinstance(arguments, dict) else None) or ""
-                    result = await handler(doc_id=doc_id, base_url=base_url, auth_header=auth_header)
-                    if (
-                        isinstance(result, dict)
-                        and result.get("success")
-                        and isinstance(result.get("markdown"), str)
-                    ):
-                        _flowdoc_mark_read_ok(user_id, conversation_id, doc_id)
-            elif function_name == "doc_write_as_md":
-                base_url, auth_header = _get_flowdoc_config(
-                    user_id, conversation_id, flops_authorization=flops_authorization
-                )
-                if not base_url:
-                    result = {"success": False, "error": "未配置 FLOWDOC_API_BASE_URL，无法写入文档"}
-                elif not auth_header:
-                    result = {"success": False, "error": "未配置 FlowDoc 认证"}
-                else:
-                    doc_id = (arguments.get("doc_id") if isinstance(arguments, dict) else None) or ""
-                    markdown = (arguments.get("markdown") if isinstance(arguments, dict) else None) or ""
-                    _gate_w = _flowdoc_require_recent_read(user_id, conversation_id, doc_id)
-                    if _gate_w:
-                        result = {"success": False, "error": _gate_w}
-                    else:
-                        result = await handler(
-                            doc_id=doc_id,
-                            markdown=markdown,
-                            base_url=base_url,
-                            auth_header=auth_header,
-                        )
-                        if isinstance(result, dict) and result.get("success"):
-                            # 门禁有效期 = 一次 agent 循环，而非一次编辑：写成功后刷新（而非清除）read-ok，
-                            # 让同一循环里后续顺序/批量的编辑不再被 coerce 成 doc_read。anti-hallucination
-                            # 仍由"首次写入前 gate 不存在即拦截、强制先 doc_read"保证。
-                            _flowdoc_mark_read_ok(user_id, conversation_id, doc_id)
-            elif function_name == "doc_edit_as_md":
-                base_url, auth_header = _get_flowdoc_config(
-                    user_id, conversation_id, flops_authorization=flops_authorization
-                )
-                if not base_url:
-                    result = {"success": False, "error": "未配置 FLOWDOC_API_BASE_URL，无法编辑文档"}
-                elif not auth_header:
-                    result = {"success": False, "error": "未配置 FlowDoc 认证"}
-                else:
-                    doc_id = (arguments.get("doc_id") if isinstance(arguments, dict) else None) or ""
-                    payload = arguments if isinstance(arguments, dict) else {}
-                    spec, spec_err = _parse_edit_spec_from_payload(payload)
-                    if spec_err:
-                        result = {"success": False, "error": spec_err}
-                    else:
-                        _gate_e = _flowdoc_require_recent_read(user_id, conversation_id, doc_id)
-                        if _gate_e:
-                            result = {"success": False, "error": _gate_e}
-                        else:
-                            replace_all_ed = (
-                                _parse_replace_all_flag(arguments.get("replace_all"))
-                                if isinstance(arguments, dict)
-                                else False
-                            )
-                            handler_kwargs = {
-                                "doc_id": doc_id,
-                                "new_string": spec["new_string"],
-                                "replace_all": replace_all_ed,
-                                "base_url": base_url,
-                                "auth_header": auth_header,
-                            }
-                            if spec["mode"] == "exact":
-                                handler_kwargs["old_string"] = spec["old_string"]
-                            else:
-                                handler_kwargs["prefix"] = spec["prefix"]
-                                handler_kwargs["suffix"] = spec["suffix"]
-                            result = await handler(**handler_kwargs)
-                            if isinstance(result, dict) and result.get("success"):
-                                # 见 doc_write_as_md 处说明：编辑成功刷新门禁，有效期跨整个 agent 循环
-                                _flowdoc_mark_read_ok(user_id, conversation_id, doc_id)
-            elif function_name == "doc_patch_as_md":
-                base_url, auth_header = _get_flowdoc_config(
-                    user_id, conversation_id, flops_authorization=flops_authorization
-                )
-                if not base_url:
-                    result = {"success": False, "error": "未配置 FLOWDOC_API_BASE_URL，无法编辑文档"}
-                elif not auth_header:
-                    result = {"success": False, "error": "未配置 FlowDoc 认证"}
-                else:
-                    doc_id = (arguments.get("doc_id") if isinstance(arguments, dict) else None) or ""
-                    edits = arguments.get("edits") if isinstance(arguments, dict) else None
-                    _gate_p = _flowdoc_require_recent_read(user_id, conversation_id, doc_id)
-                    if _gate_p:
-                        result = {"success": False, "error": _gate_p}
-                    else:
-                        result = await handler(
-                            doc_id=doc_id,
-                            edits=edits if isinstance(edits, list) else [],
-                            base_url=base_url,
-                            auth_header=auth_header,
-                        )
-                        if isinstance(result, dict) and result.get("success"):
-                            # 见 doc_write_as_md 处说明：编辑成功刷新门禁，有效期跨整个 agent 循环
-                            _flowdoc_mark_read_ok(user_id, conversation_id, doc_id)
-            elif function_name == "doc_attach_file_from_url":
-                base_url, auth_header = _get_flowdoc_config(
-                    user_id, conversation_id, flops_authorization=flops_authorization
-                )
-                if not base_url:
-                    result = {"success": False, "error": "未配置 FLOWDOC_API_BASE_URL"}
-                elif not auth_header:
-                    result = {"success": False, "error": "未配置 FlowDoc 认证"}
-                else:
-                    args = arguments if isinstance(arguments, dict) else {}
-                    doc_id = (args.get("doc_id") or "") or ""
-                    source_url = (args.get("source_url") or "") or ""
-                    fn = args.get("filename") if isinstance(args.get("filename"), str) else None
-                    as_image = bool(args.get("as_image"))
-                    alt = args.get("alt") if isinstance(args.get("alt"), str) else None
-                    width_raw = args.get("width")
-                    if isinstance(width_raw, bool):  # 防 True/False 被当 int
-                        width_val = None
-                    elif isinstance(width_raw, int):
-                        width_val = width_raw
-                    elif isinstance(width_raw, str) and width_raw.strip().isdigit():
-                        width_val = int(width_raw.strip())
-                    else:
-                        width_val = None
-                    caption = args.get("caption") if isinstance(args.get("caption"), str) else None
-                    crop_raw = args.get("crop")
-                    crop_val = None
-                    if isinstance(crop_raw, list) and len(crop_raw) == 4:
-                        try:
-                            crop_val = [float(v) for v in crop_raw]
-                        except (TypeError, ValueError):
-                            crop_val = None
-                    result = await handler(
-                        doc_id=doc_id,
-                        source_url=source_url,
-                        base_url=base_url,
-                        auth_header=auth_header,
-                        filename=fn,
-                        as_image=as_image,
-                        alt=alt,
-                        width=width_val,
-                        caption=caption,
-                        crop=crop_val,
-                    )
-            elif function_name == "doc_paper_get_sections":
-                base_url, auth_header = _get_flowdoc_config(
-                    user_id, conversation_id, flops_authorization=flops_authorization
-                )
-                if not base_url:
-                    result = {"success": False, "error": "未配置 FLOWDOC_API_BASE_URL"}
-                elif not auth_header:
-                    result = {"success": False, "error": "未配置 FlowDoc 认证"}
-                else:
-                    doc_id = (arguments.get("doc_id") if isinstance(arguments, dict) else None) or ""
-                    result = await doc_paper_get_sections_handler(
-                        doc_id, base_url=base_url, auth_header=auth_header
-                    )
-            elif function_name == "doc_paper_read":
-                base_url, auth_header = _get_flowdoc_config(
-                    user_id, conversation_id, flops_authorization=flops_authorization
-                )
-                if not base_url:
-                    result = {"success": False, "error": "未配置 FLOWDOC_API_BASE_URL"}
-                elif not auth_header:
-                    result = {"success": False, "error": "未配置 FlowDoc 认证"}
-                else:
-                    args = arguments if isinstance(arguments, dict) else {}
-                    doc_id = (args.get("doc_id") or "") or ""
-                    mc = args.get("max_chars", 24000)
-                    try:
-                        mc_i = int(mc)
-                    except (TypeError, ValueError):
-                        mc_i = 24000
-                    outp = (args.get("output") or "text") or "text"
-                    sp = args.get("section_path")
-                    if not isinstance(sp, list):
-                        sp = None
-                    oi = args.get("outline_index")
-                    if oi is not None:
-                        try:
-                            oi = int(oi)
-                        except (TypeError, ValueError):
-                            oi = None
-                    result = await doc_paper_read_handler(
-                        doc_id,
-                        base_url=base_url,
-                        auth_header=auth_header,
-                        section_id=(args.get("section_id") or None),
-                        outline_index=oi,
-                        section_path=sp,
-                        max_chars=mc_i,
-                        output=str(outp).strip().lower(),
-                    )
-            elif function_name == "doc_transcription_read":
-                base_url, auth_header = _get_flowdoc_config(
-                    user_id, conversation_id, flops_authorization=flops_authorization
-                )
-                if not base_url:
-                    result = {"success": False, "error": "未配置 FLOWDOC_API_BASE_URL"}
-                elif not auth_header:
-                    result = {"success": False, "error": "未配置 FlowDoc 认证"}
-                else:
-                    args = arguments if isinstance(arguments, dict) else {}
-                    doc_id = (args.get("doc_id") or "") or ""
-                    mc = args.get("max_chars", 24000)
-                    try:
-                        mc_i = int(mc)
-                    except (TypeError, ValueError):
-                        mc_i = 24000
-                    outp = (args.get("output") or "text") or "text"
-                    result = await doc_transcription_read_handler(
-                        doc_id,
-                        base_url=base_url,
-                        auth_header=auth_header,
-                        max_chars=mc_i,
-                        output=str(outp).strip().lower(),
-                    )
-            elif function_name == "doc_paper_bake_html":
-                base_url, auth_header = _get_flowdoc_config(
-                    user_id, conversation_id, flops_authorization=flops_authorization
-                )
-                if not base_url:
-                    result = {"success": False, "error": "未配置 FLOWDOC_API_BASE_URL"}
-                elif not auth_header:
-                    result = {"success": False, "error": "未配置 FlowDoc 认证"}
-                else:
-                    args = arguments if isinstance(arguments, dict) else {}
-                    doc_id = (args.get("doc_id") or "") or ""
-                    fr = args.get("force_refresh")
-                    result = await doc_paper_bake_html_handler(
-                        doc_id,
-                        base_url=base_url,
-                        auth_header=auth_header,
-                        force_refresh=bool(fr),
-                    )
-            elif function_name == "doc_paper_import_from_pdf_url":
-                base_url, auth_header = _get_flowdoc_config(
-                    user_id, conversation_id, flops_authorization=flops_authorization
-                )
-                if not base_url:
-                    result = {"success": False, "error": "未配置 FLOWDOC_API_BASE_URL"}
-                elif not auth_header:
-                    result = {"success": False, "error": "未配置 FlowDoc 认证"}
-                else:
-                    args = arguments if isinstance(arguments, dict) else {}
-                    src = (args.get("source_pdf_url") or "").strip()
-                    pid = args.get("parent_id")
-                    pid_s = str(pid).strip() if pid not in (None, "") else None
-                    tit = (args.get("title") or "").strip() or None
-                    tbh = args.get("try_bake_html")
-                    if tbh is None:
-                        tbh = True
-                    result = await doc_paper_import_from_pdf_url_handler(
-                        src,
-                        base_url=base_url,
-                        auth_header=auth_header,
-                        parent_id=pid_s,
-                        title=tit,
-                        try_bake_html=bool(tbh),
-                    )
-            elif function_name == "doc_paper_import_from_arxiv":
-                base_url, auth_header = _get_flowdoc_config(
-                    user_id, conversation_id, flops_authorization=flops_authorization
-                )
-                if not base_url:
-                    result = {"success": False, "error": "未配置 FLOWDOC_API_BASE_URL"}
-                elif not auth_header:
-                    result = {"success": False, "error": "未配置 FlowDoc 认证"}
-                else:
-                    args = arguments if isinstance(arguments, dict) else {}
-                    axid = (args.get("arxiv_id") or "").strip()
-                    pid = args.get("parent_id")
-                    pid_s = str(pid).strip() if pid not in (None, "") else None
-                    tit = (args.get("title") or "").strip() or None
-                    tbh = args.get("try_bake_html")
-                    if tbh is None:
-                        tbh = True
-                    result = await doc_paper_import_from_arxiv_handler(
-                        axid,
-                        base_url=base_url,
-                        auth_header=auth_header,
-                        parent_id=pid_s,
-                        title=tit,
-                        try_bake_html=bool(tbh),
-                    )
-            elif function_name == "doc_create_subdoc":
-                base_url, auth_header = _get_flowdoc_config(
-                    user_id, conversation_id, flops_authorization=flops_authorization
-                )
-                if not base_url:
-                    result = {"success": False, "error": "未配置 FLOWDOC_API_BASE_URL"}
-                elif not auth_header:
-                    result = {"success": False, "error": "未配置 FlowDoc 认证"}
-                else:
-                    args = arguments if isinstance(arguments, dict) else {}
-                    parent_for_sd = (args.get("parent_id") or "") or ""
-                    subdoc_t = (args.get("subdoc_type") or "") or ""
-                    raw_name = args.get("name")
-                    if raw_name is None or raw_name == "":
-                        name_opt = None
-                    else:
-                        name_opt = str(raw_name).strip() or None
-                    result = await doc_create_subdoc_handler(
-                        parent_id=parent_for_sd,
-                        subdoc_type=subdoc_t,
-                        name=name_opt,
-                        base_url=base_url,
-                        auth_header=auth_header,
-                    )
-            elif function_name == "doc_manage_subdoc":
-                base_url, auth_header = _get_flowdoc_config(
-                    user_id, conversation_id, flops_authorization=flops_authorization
-                )
-                if not base_url:
-                    result = {"success": False, "error": "未配置 FLOWDOC_API_BASE_URL"}
-                elif not auth_header:
-                    result = {"success": False, "error": "未配置 FlowDoc 认证"}
-                else:
-                    args = arguments if isinstance(arguments, dict) else {}
-                    sd_id = (args.get("subdoc_id") or "") or ""
-                    sd_action = (args.get("action") or "") or ""
-                    result = await doc_manage_subdoc_handler(
-                        subdoc_id=sd_id,
-                        action=sd_action,
-                        base_url=base_url,
-                        auth_header=auth_header,
-                    )
-            elif function_name == "doc_paper_create_note_subdoc":
-                base_url, auth_header = _get_flowdoc_config(
-                    user_id, conversation_id, flops_authorization=flops_authorization
-                )
-                if not base_url:
-                    result = {"success": False, "error": "未配置 FLOWDOC_API_BASE_URL"}
-                elif not auth_header:
-                    result = {"success": False, "error": "未配置 FlowDoc 认证"}
-                else:
-                    args = arguments if isinstance(arguments, dict) else {}
-                    pid_paper = (args.get("paper_doc_id") or "") or ""
-                    result = await doc_paper_create_note_subdoc_handler(
-                        pid_paper,
-                        base_url=base_url,
-                        auth_header=auth_header,
-                    )
-            elif function_name == "doc_paper_create_exp_subdoc":
-                base_url, auth_header = _get_flowdoc_config(
-                    user_id, conversation_id, flops_authorization=flops_authorization
-                )
-                if not base_url:
-                    result = {"success": False, "error": "未配置 FLOWDOC_API_BASE_URL"}
-                elif not auth_header:
-                    result = {"success": False, "error": "未配置 FlowDoc 认证"}
-                else:
-                    args = arguments if isinstance(arguments, dict) else {}
-                    pid_paper = (args.get("paper_doc_id") or "") or ""
-                    result = await doc_paper_create_exp_subdoc_handler(
-                        pid_paper,
-                        base_url=base_url,
-                        auth_header=auth_header,
-                    )
             elif function_name == "typer_test":
                 msg = (arguments.get("message") if isinstance(arguments, dict) else None) or ""
                 delay = float(arguments.get("delay_per_char", 0.05)) if isinstance(arguments, dict) else 0.05
@@ -9145,6 +8666,415 @@ for _dom, _name, _adapter in [
     ("/tools/web_search", "search_engine", _u_search_or_read_subagent),
     ("/tools/web_search", "read_page_subagent", _u_search_or_read_subagent),
     ("/tools/web_search", "read_page_raw", _u_read_page_raw),
+]:
+    register_unified_handler(_dom, _name, _adapter)
+
+
+# ── flowdoc tools（统一走 _get_flowdoc_config gate；每工具 base_url 错误文案不同，保留原样）──
+def _flowdoc_gate_for_adapter(ctx, *, no_base_msg, no_auth_msg="未配置 FlowDoc 认证"):
+    """复刻历史 doc_* 分支顶部的 base_url/auth_header 门禁；返回 (base_url, auth_header, err_or_None)。"""
+    base_url, auth_header = _get_flowdoc_config(
+        ctx.user_id, ctx.conversation_id, flops_authorization=ctx.flops_authorization
+    )
+    if not base_url:
+        return None, None, {"success": False, "error": no_base_msg}
+    if not auth_header:
+        return None, None, {"success": False, "error": no_auth_msg}
+    return base_url, auth_header, None
+
+
+async def _u_doc_get_tree(arguments, ctx):
+    base_url, auth_header, err = _flowdoc_gate_for_adapter(
+        ctx,
+        no_base_msg="未配置 FLOWDOC_API_BASE_URL，无法获取文档树",
+        no_auth_msg="未配置 FlowDoc 认证（会话 flowdoc_auth_header 或环境变量 FLOWDOC_AUTH_HEADER）",
+    )
+    if err:
+        return err
+    root_id = (arguments.get("root_id") if isinstance(arguments, dict) else None) or None
+    return await doc_get_tree_handler(root_id=root_id, base_url=base_url, auth_header=auth_header)
+
+
+async def _u_doc_create_from_md(arguments, ctx):
+    base_url, auth_header, err = _flowdoc_gate_for_adapter(ctx, no_base_msg="未配置 FLOWDOC_API_BASE_URL，无法创建文档")
+    if err:
+        return err
+    args = arguments if isinstance(arguments, dict) else {}
+    parent_id = (args.get("parent_id") or "") or ""
+    title = (args.get("title") or "") or ""
+    init_md = args.get("initial_content_from_md")
+    if init_md is None:
+        init_md = ""
+    elif not isinstance(init_md, str):
+        init_md = str(init_md)
+    return await doc_create_from_md_handler(
+        parent_id=parent_id,
+        title=title,
+        initial_content_from_md=init_md,
+        base_url=base_url,
+        auth_header=auth_header,
+    )
+
+
+async def _u_doc_create_folder(arguments, ctx):
+    base_url, auth_header, err = _flowdoc_gate_for_adapter(ctx, no_base_msg="未配置 FLOWDOC_API_BASE_URL，无法创建文件夹")
+    if err:
+        return err
+    args = arguments if isinstance(arguments, dict) else {}
+    folder_name = args.get("name")
+    if folder_name is None:
+        folder_name = ""
+    elif not isinstance(folder_name, str):
+        folder_name = str(folder_name)
+    parent_for_folder = args.get("parent_id")
+    if parent_for_folder is None:
+        parent_for_folder = ""
+    elif not isinstance(parent_for_folder, str):
+        parent_for_folder = str(parent_for_folder)
+    return await doc_create_folder_handler(
+        name=folder_name,
+        parent_id=parent_for_folder,
+        base_url=base_url,
+        auth_header=auth_header,
+    )
+
+
+async def _u_doc_delete(arguments, ctx):
+    base_url, auth_header, err = _flowdoc_gate_for_adapter(ctx, no_base_msg="未配置 FLOWDOC_API_BASE_URL，无法删除文档")
+    if err:
+        return err
+    item_ids = (arguments.get("item_ids") if isinstance(arguments, dict) else None) or []
+    if not isinstance(item_ids, list):
+        item_ids = [item_ids] if item_ids else []
+    return await doc_delete_handler(item_ids=item_ids, base_url=base_url, auth_header=auth_header)
+
+
+async def _u_doc_move(arguments, ctx):
+    base_url, auth_header, err = _flowdoc_gate_for_adapter(ctx, no_base_msg="未配置 FLOWDOC_API_BASE_URL，无法移动文档")
+    if err:
+        return err
+    item_id = (arguments.get("item_id") if isinstance(arguments, dict) else None) or ""
+    parent_id = (arguments.get("parent_id") if isinstance(arguments, dict) else None) or ""
+    return await doc_move_handler(item_id=item_id, parent_id=parent_id, base_url=base_url, auth_header=auth_header)
+
+
+async def _u_doc_update_meta(arguments, ctx):
+    base_url, auth_header, err = _flowdoc_gate_for_adapter(ctx, no_base_msg="未配置 FLOWDOC_API_BASE_URL，无法更新 meta")
+    if err:
+        return err
+    args = arguments if isinstance(arguments, dict) else {}
+    item_id = (args.get("item_id") or "") or ""
+    title = args.get("title") if isinstance(args.get("title"), str) else None
+    return await doc_update_meta_handler(item_id=item_id, title=title, base_url=base_url, auth_header=auth_header)
+
+
+async def _u_doc_read(arguments, ctx):
+    base_url, auth_header, err = _flowdoc_gate_for_adapter(ctx, no_base_msg="未配置 FLOWDOC_API_BASE_URL，无法读取文档")
+    if err:
+        return err
+    doc_id = (arguments.get("doc_id") if isinstance(arguments, dict) else None) or ""
+    result = await doc_read_handler(doc_id=doc_id, base_url=base_url, auth_header=auth_header)
+    if (
+        isinstance(result, dict)
+        and result.get("success")
+        and isinstance(result.get("markdown"), str)
+    ):
+        _flowdoc_mark_read_ok(ctx.user_id, ctx.conversation_id, doc_id)
+    return result
+
+
+async def _u_doc_write_as_md(arguments, ctx):
+    base_url, auth_header, err = _flowdoc_gate_for_adapter(ctx, no_base_msg="未配置 FLOWDOC_API_BASE_URL，无法写入文档")
+    if err:
+        return err
+    doc_id = (arguments.get("doc_id") if isinstance(arguments, dict) else None) or ""
+    markdown = (arguments.get("markdown") if isinstance(arguments, dict) else None) or ""
+    _gate_w = _flowdoc_require_recent_read(ctx.user_id, ctx.conversation_id, doc_id)
+    if _gate_w:
+        return {"success": False, "error": _gate_w}
+    result = await doc_write_as_md_handler(
+        doc_id=doc_id,
+        markdown=markdown,
+        base_url=base_url,
+        auth_header=auth_header,
+    )
+    if isinstance(result, dict) and result.get("success"):
+        _flowdoc_mark_read_ok(ctx.user_id, ctx.conversation_id, doc_id)
+    return result
+
+
+async def _u_doc_edit_as_md(arguments, ctx):
+    base_url, auth_header, err = _flowdoc_gate_for_adapter(ctx, no_base_msg="未配置 FLOWDOC_API_BASE_URL，无法编辑文档")
+    if err:
+        return err
+    doc_id = (arguments.get("doc_id") if isinstance(arguments, dict) else None) or ""
+    payload = arguments if isinstance(arguments, dict) else {}
+    spec, spec_err = _parse_edit_spec_from_payload(payload)
+    if spec_err:
+        return {"success": False, "error": spec_err}
+    _gate_e = _flowdoc_require_recent_read(ctx.user_id, ctx.conversation_id, doc_id)
+    if _gate_e:
+        return {"success": False, "error": _gate_e}
+    replace_all_ed = (
+        _parse_replace_all_flag(arguments.get("replace_all"))
+        if isinstance(arguments, dict)
+        else False
+    )
+    handler_kwargs = {
+        "doc_id": doc_id,
+        "new_string": spec["new_string"],
+        "replace_all": replace_all_ed,
+        "base_url": base_url,
+        "auth_header": auth_header,
+    }
+    if spec["mode"] == "exact":
+        handler_kwargs["old_string"] = spec["old_string"]
+    else:
+        handler_kwargs["prefix"] = spec["prefix"]
+        handler_kwargs["suffix"] = spec["suffix"]
+    result = await doc_edit_as_md_handler(**handler_kwargs)
+    if isinstance(result, dict) and result.get("success"):
+        _flowdoc_mark_read_ok(ctx.user_id, ctx.conversation_id, doc_id)
+    return result
+
+
+async def _u_doc_attach_file_from_url(arguments, ctx):
+    base_url, auth_header, err = _flowdoc_gate_for_adapter(ctx, no_base_msg="未配置 FLOWDOC_API_BASE_URL")
+    if err:
+        return err
+    args = arguments if isinstance(arguments, dict) else {}
+    doc_id = (args.get("doc_id") or "") or ""
+    source_url = (args.get("source_url") or "") or ""
+    fn = args.get("filename") if isinstance(args.get("filename"), str) else None
+    as_image = bool(args.get("as_image"))
+    alt = args.get("alt") if isinstance(args.get("alt"), str) else None
+    width_raw = args.get("width")
+    if isinstance(width_raw, bool):  # 防 True/False 被当 int
+        width_val = None
+    elif isinstance(width_raw, int):
+        width_val = width_raw
+    elif isinstance(width_raw, str) and width_raw.strip().isdigit():
+        width_val = int(width_raw.strip())
+    else:
+        width_val = None
+    caption = args.get("caption") if isinstance(args.get("caption"), str) else None
+    crop_raw = args.get("crop")
+    crop_val = None
+    if isinstance(crop_raw, list) and len(crop_raw) == 4:
+        try:
+            crop_val = [float(v) for v in crop_raw]
+        except (TypeError, ValueError):
+            crop_val = None
+    return await doc_attach_file_from_url_handler(
+        doc_id=doc_id,
+        source_url=source_url,
+        base_url=base_url,
+        auth_header=auth_header,
+        filename=fn,
+        as_image=as_image,
+        alt=alt,
+        width=width_val,
+        caption=caption,
+        crop=crop_val,
+    )
+
+
+async def _u_doc_paper_get_sections(arguments, ctx):
+    base_url, auth_header, err = _flowdoc_gate_for_adapter(ctx, no_base_msg="未配置 FLOWDOC_API_BASE_URL")
+    if err:
+        return err
+    doc_id = (arguments.get("doc_id") if isinstance(arguments, dict) else None) or ""
+    return await doc_paper_get_sections_handler(doc_id, base_url=base_url, auth_header=auth_header)
+
+
+async def _u_doc_paper_read(arguments, ctx):
+    base_url, auth_header, err = _flowdoc_gate_for_adapter(ctx, no_base_msg="未配置 FLOWDOC_API_BASE_URL")
+    if err:
+        return err
+    args = arguments if isinstance(arguments, dict) else {}
+    doc_id = (args.get("doc_id") or "") or ""
+    mc = args.get("max_chars", 24000)
+    try:
+        mc_i = int(mc)
+    except (TypeError, ValueError):
+        mc_i = 24000
+    outp = (args.get("output") or "text") or "text"
+    sp = args.get("section_path")
+    if not isinstance(sp, list):
+        sp = None
+    oi = args.get("outline_index")
+    if oi is not None:
+        try:
+            oi = int(oi)
+        except (TypeError, ValueError):
+            oi = None
+    return await doc_paper_read_handler(
+        doc_id,
+        base_url=base_url,
+        auth_header=auth_header,
+        section_id=(args.get("section_id") or None),
+        outline_index=oi,
+        section_path=sp,
+        max_chars=mc_i,
+        output=str(outp).strip().lower(),
+    )
+
+
+async def _u_doc_transcription_read(arguments, ctx):
+    base_url, auth_header, err = _flowdoc_gate_for_adapter(ctx, no_base_msg="未配置 FLOWDOC_API_BASE_URL")
+    if err:
+        return err
+    args = arguments if isinstance(arguments, dict) else {}
+    doc_id = (args.get("doc_id") or "") or ""
+    mc = args.get("max_chars", 24000)
+    try:
+        mc_i = int(mc)
+    except (TypeError, ValueError):
+        mc_i = 24000
+    outp = (args.get("output") or "text") or "text"
+    return await doc_transcription_read_handler(
+        doc_id,
+        base_url=base_url,
+        auth_header=auth_header,
+        max_chars=mc_i,
+        output=str(outp).strip().lower(),
+    )
+
+
+async def _u_doc_paper_bake_html(arguments, ctx):
+    base_url, auth_header, err = _flowdoc_gate_for_adapter(ctx, no_base_msg="未配置 FLOWDOC_API_BASE_URL")
+    if err:
+        return err
+    args = arguments if isinstance(arguments, dict) else {}
+    doc_id = (args.get("doc_id") or "") or ""
+    fr = args.get("force_refresh")
+    return await doc_paper_bake_html_handler(
+        doc_id,
+        base_url=base_url,
+        auth_header=auth_header,
+        force_refresh=bool(fr),
+    )
+
+
+async def _u_doc_paper_import_from_pdf_url(arguments, ctx):
+    base_url, auth_header, err = _flowdoc_gate_for_adapter(ctx, no_base_msg="未配置 FLOWDOC_API_BASE_URL")
+    if err:
+        return err
+    args = arguments if isinstance(arguments, dict) else {}
+    src = (args.get("source_pdf_url") or "").strip()
+    pid = args.get("parent_id")
+    pid_s = str(pid).strip() if pid not in (None, "") else None
+    tit = (args.get("title") or "").strip() or None
+    tbh = args.get("try_bake_html")
+    if tbh is None:
+        tbh = True
+    return await doc_paper_import_from_pdf_url_handler(
+        src,
+        base_url=base_url,
+        auth_header=auth_header,
+        parent_id=pid_s,
+        title=tit,
+        try_bake_html=bool(tbh),
+    )
+
+
+async def _u_doc_paper_import_from_arxiv(arguments, ctx):
+    base_url, auth_header, err = _flowdoc_gate_for_adapter(ctx, no_base_msg="未配置 FLOWDOC_API_BASE_URL")
+    if err:
+        return err
+    args = arguments if isinstance(arguments, dict) else {}
+    axid = (args.get("arxiv_id") or "").strip()
+    pid = args.get("parent_id")
+    pid_s = str(pid).strip() if pid not in (None, "") else None
+    tit = (args.get("title") or "").strip() or None
+    tbh = args.get("try_bake_html")
+    if tbh is None:
+        tbh = True
+    return await doc_paper_import_from_arxiv_handler(
+        axid,
+        base_url=base_url,
+        auth_header=auth_header,
+        parent_id=pid_s,
+        title=tit,
+        try_bake_html=bool(tbh),
+    )
+
+
+async def _u_doc_create_subdoc(arguments, ctx):
+    base_url, auth_header, err = _flowdoc_gate_for_adapter(ctx, no_base_msg="未配置 FLOWDOC_API_BASE_URL")
+    if err:
+        return err
+    args = arguments if isinstance(arguments, dict) else {}
+    parent_for_sd = (args.get("parent_id") or "") or ""
+    subdoc_t = (args.get("subdoc_type") or "") or ""
+    raw_name = args.get("name")
+    if raw_name is None or raw_name == "":
+        name_opt = None
+    else:
+        name_opt = str(raw_name).strip() or None
+    return await doc_create_subdoc_handler(
+        parent_id=parent_for_sd,
+        subdoc_type=subdoc_t,
+        name=name_opt,
+        base_url=base_url,
+        auth_header=auth_header,
+    )
+
+
+async def _u_doc_manage_subdoc(arguments, ctx):
+    base_url, auth_header, err = _flowdoc_gate_for_adapter(ctx, no_base_msg="未配置 FLOWDOC_API_BASE_URL")
+    if err:
+        return err
+    args = arguments if isinstance(arguments, dict) else {}
+    sd_id = (args.get("subdoc_id") or "") or ""
+    sd_action = (args.get("action") or "") or ""
+    return await doc_manage_subdoc_handler(
+        subdoc_id=sd_id,
+        action=sd_action,
+        base_url=base_url,
+        auth_header=auth_header,
+    )
+
+
+async def _u_doc_paper_create_note_subdoc(arguments, ctx):
+    base_url, auth_header, err = _flowdoc_gate_for_adapter(ctx, no_base_msg="未配置 FLOWDOC_API_BASE_URL")
+    if err:
+        return err
+    args = arguments if isinstance(arguments, dict) else {}
+    pid_paper = (args.get("paper_doc_id") or "") or ""
+    return await doc_paper_create_note_subdoc_handler(pid_paper, base_url=base_url, auth_header=auth_header)
+
+
+async def _u_doc_paper_create_exp_subdoc(arguments, ctx):
+    base_url, auth_header, err = _flowdoc_gate_for_adapter(ctx, no_base_msg="未配置 FLOWDOC_API_BASE_URL")
+    if err:
+        return err
+    args = arguments if isinstance(arguments, dict) else {}
+    pid_paper = (args.get("paper_doc_id") or "") or ""
+    return await doc_paper_create_exp_subdoc_handler(pid_paper, base_url=base_url, auth_header=auth_header)
+
+
+for _dom, _name, _adapter in [
+    ("/tools/flowdoc", "doc_get_tree", _u_doc_get_tree),
+    ("/tools/flowdoc", "doc_create_from_md", _u_doc_create_from_md),
+    ("/tools/flowdoc", "doc_create_folder", _u_doc_create_folder),
+    ("/tools/flowdoc", "doc_delete", _u_doc_delete),
+    ("/tools/flowdoc", "doc_move", _u_doc_move),
+    ("/tools/flowdoc", "doc_update_meta", _u_doc_update_meta),
+    ("/tools/flowdoc", "doc_read", _u_doc_read),
+    ("/tools/flowdoc", "doc_write_as_md", _u_doc_write_as_md),
+    ("/tools/flowdoc", "doc_edit_as_md", _u_doc_edit_as_md),
+    ("/tools/flowdoc", "doc_attach_file_from_url", _u_doc_attach_file_from_url),
+    ("/tools/flowdoc", "doc_create_subdoc", _u_doc_create_subdoc),
+    ("/tools/flowdoc", "doc_manage_subdoc", _u_doc_manage_subdoc),
+    ("/tools/flowdoc/paper", "doc_paper_get_sections", _u_doc_paper_get_sections),
+    ("/tools/flowdoc/paper", "doc_paper_read", _u_doc_paper_read),
+    ("/tools/flowdoc/paper", "doc_paper_bake_html", _u_doc_paper_bake_html),
+    ("/tools/flowdoc/paper", "doc_paper_import_from_pdf_url", _u_doc_paper_import_from_pdf_url),
+    ("/tools/flowdoc/paper", "doc_paper_import_from_arxiv", _u_doc_paper_import_from_arxiv),
+    ("/tools/flowdoc/paper", "doc_paper_create_note_subdoc", _u_doc_paper_create_note_subdoc),
+    ("/tools/flowdoc/paper", "doc_paper_create_exp_subdoc", _u_doc_paper_create_exp_subdoc),
+    ("/tools/flowdoc/transcription", "doc_transcription_read", _u_doc_transcription_read),
 ]:
     register_unified_handler(_dom, _name, _adapter)
 
