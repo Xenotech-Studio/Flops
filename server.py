@@ -3427,134 +3427,6 @@ async def execute_tool(
             # 根据工具类型传递参数
             if _uhandler is not None:
                 result = await _uhandler(arguments, ctx)
-            elif function_name == "open_tool_packages":
-                package_paths = arguments.get("package_paths") if isinstance(arguments, dict) else arguments
-                result = await handler(package_paths, user_id, conversation_id)
-            elif function_name == "select_default_executor_for_current_session":
-                raw_ex = (arguments.get("device_id") if isinstance(arguments, dict) else None)
-                result = await handler(raw_ex, user_id, conversation_id)
-            elif function_name == "close_tool_packages":
-                package_paths = arguments.get("package_paths") if isinstance(arguments, dict) else arguments
-                result = await handler(package_paths, user_id, conversation_id)
-            elif function_name == "get_current_time":
-                result = await handler()
-            elif function_name == "get_moon_phase":
-                if isinstance(arguments, dict):
-                    year = arguments.get("year")
-                    month = arguments.get("month")
-                    day = arguments.get("day")
-                    try:
-                        year = int(year) if year is not None else None
-                        month = int(month) if month is not None else None
-                        day = int(day) if day is not None else None
-                    except (ValueError, TypeError):
-                        year = month = day = None
-                else:
-                    year = month = day = None
-                result = await handler(year, month, day)
-            elif function_name == "get_weather":
-                if isinstance(arguments, dict):
-                    city = arguments.get("city")
-                    latitude = arguments.get("latitude")
-                    longitude = arguments.get("longitude")
-                    start_date = arguments.get("start_date")
-                    end_date = arguments.get("end_date")
-                    include_current = arguments.get("include_current")
-                    daily = arguments.get("daily")
-                    hourly = arguments.get("hourly")
-                    daily_variables = arguments.get("daily_variables")
-                    hourly_variables = arguments.get("hourly_variables")
-                else:
-                    city = latitude = longitude = start_date = end_date = None
-                    include_current = daily = hourly = daily_variables = hourly_variables = None
-                result = await handler(
-                    city=city,
-                    latitude=latitude,
-                    longitude=longitude,
-                    client_ip=client_ip,
-                    start_date=start_date,
-                    end_date=end_date,
-                    include_current=include_current,
-                    daily=daily,
-                    hourly=hourly,
-                    daily_variables=daily_variables,
-                    hourly_variables=hourly_variables,
-                )
-            elif function_name == "get_lunar_calendar":
-                if isinstance(arguments, dict):
-                    solar_date = arguments.get("solar_date")
-                    lunar_year = arguments.get("lunar_year")
-                    lunar_month = arguments.get("lunar_month")
-                    lunar_day = arguments.get("lunar_day")
-                    leap_month = arguments.get("leap_month")
-                    festival = arguments.get("festival")
-                    festival_year = arguments.get("festival_year")
-                else:
-                    solar_date = lunar_year = lunar_month = lunar_day = leap_month = festival = festival_year = None
-                result = await handler(
-                    solar_date=solar_date,
-                    lunar_year=lunar_year,
-                    lunar_month=lunar_month,
-                    lunar_day=lunar_day,
-                    leap_month=leap_month,
-                    festival=festival,
-                    festival_year=festival_year,
-                )
-            elif function_name == "memory_recall":
-                q = ""
-                u = ""
-                _explicit_aid = ""
-                if isinstance(arguments, dict):
-                    q = str(arguments.get("query") or "").strip()
-                    u = str(arguments.get("url") or "").strip()
-                    # 工具测试页透传的 bound_agent_id（test endpoint 写进来）；
-                    # pop 掉避免泄漏到 handler 实参
-                    _explicit_aid = str(arguments.pop("_test_bound_agent_id", "") or "").strip()
-                main_model_id = get_conversation_model(user_id, conversation_id=conversation_id)
-                # 工具测试页用虚拟 conv（"tool-test" / "tool-test-inflight"），
-                # 拿不到真实 bound_agent_id。优先用 test endpoint 透传的 _test_bound_agent_id；
-                # 没传则 fallback 用户首个 agent，避免 resolve_conversation_bound_agent_id
-                # 把虚拟 conv 写回 Redis。
-                _bound_override = ""
-                if conversation_id in ("tool-test", FLOPS_TOOL_TEST_INFLIGHT_CONVERSATION_ID):
-                    if _explicit_aid:
-                        _bound_override = _explicit_aid
-                    else:
-                        try:
-                            from agentf_system.storage import (
-                                ensure_user_has_at_least_one_agentf_soul,
-                                list_agentf_soul_agent_ids,
-                            )
-                            ensure_user_has_at_least_one_agentf_soul(redis_client_user, user_id)
-                            _ids = list_agentf_soul_agent_ids(redis_client_user, user_id) or []
-                            _bound_override = _ids[0] if _ids else "default"
-                        except Exception:
-                            _bound_override = "default"
-                result = await memory_recall_handler(
-                    query=q,
-                    url=u,
-                    user_id=user_id,
-                    conversation_id=conversation_id,
-                    main_model_id=main_model_id,
-                    redis_client=redis_client_user,
-                    bound_agent_id_override=_bound_override,
-                )
-            elif function_name == "ask_user_question":
-                result = ask_user_question_handler(arguments)
-            elif function_name == "read_image":
-                _ri_url = ""
-                _ri_q = ""
-                if isinstance(arguments, dict):
-                    _ri_url = str(arguments.get("url") or "").strip()
-                    _ri_q = str(arguments.get("question") or "").strip()
-                _ri_main_model = get_conversation_model(user_id, conversation_id=conversation_id)
-                result = await read_image_handler(
-                    url=_ri_url,
-                    question=_ri_q,
-                    user_id=user_id,
-                    conversation_id=conversation_id,
-                    main_model_id=_ri_main_model,
-                )
             elif function_name == "get_tasks":
                 # FlowTask 工具需要 user_id 和 access_token
                 access_token = get_user_access_token(user_id)
@@ -9071,6 +8943,170 @@ def _required_domain_for_local_executor_tool(function_name: str) -> Optional[str
 
 # 初始化工具注册表（须在 LOCAL_EXECUTOR_TOOLS_BY_DOMAIN / LOCAL_EXECUTOR_TOOLS 定义之后）
 init_tool_registry()
+
+
+# ---------------------------------------------------------------------------
+# Refactor 1 —— 统一签名工具 adapter（产品侧）。每个 adapter 逐字搬自 execute_tool
+# 历史 per-tool 分支，签名统一为 (arguments, ctx)；协议字段从 ctx 取，业务 handler /
+# helper 仍在本产品仓库内直接引用。dispatcher 命中 _uhandler 即走这里，行为不变。
+# 分组迁移：general → flowtask → flowdoc → 4 个 helper-dependent；迁完删空 elif 链。
+# ── general tools ──────────────────────────────────────────────────────────
+async def _u_open_tool_packages(arguments, ctx):
+    package_paths = arguments.get("package_paths") if isinstance(arguments, dict) else arguments
+    return await open_tool_packages_handler(package_paths, ctx.user_id, ctx.conversation_id)
+
+
+async def _u_close_tool_packages(arguments, ctx):
+    package_paths = arguments.get("package_paths") if isinstance(arguments, dict) else arguments
+    return await close_tool_packages_handler(package_paths, ctx.user_id, ctx.conversation_id)
+
+
+async def _u_select_default_executor_for_current_session(arguments, ctx):
+    raw_ex = (arguments.get("device_id") if isinstance(arguments, dict) else None)
+    return await select_default_executor_for_current_session_handler(raw_ex, ctx.user_id, ctx.conversation_id)
+
+
+async def _u_get_current_time(arguments, ctx):
+    return await get_current_time_handler()
+
+
+async def _u_get_moon_phase(arguments, ctx):
+    if isinstance(arguments, dict):
+        year = arguments.get("year")
+        month = arguments.get("month")
+        day = arguments.get("day")
+        try:
+            year = int(year) if year is not None else None
+            month = int(month) if month is not None else None
+            day = int(day) if day is not None else None
+        except (ValueError, TypeError):
+            year = month = day = None
+    else:
+        year = month = day = None
+    return await get_moon_phase_handler(year, month, day)
+
+
+async def _u_get_weather(arguments, ctx):
+    if isinstance(arguments, dict):
+        city = arguments.get("city")
+        latitude = arguments.get("latitude")
+        longitude = arguments.get("longitude")
+        start_date = arguments.get("start_date")
+        end_date = arguments.get("end_date")
+        include_current = arguments.get("include_current")
+        daily = arguments.get("daily")
+        hourly = arguments.get("hourly")
+        daily_variables = arguments.get("daily_variables")
+        hourly_variables = arguments.get("hourly_variables")
+    else:
+        city = latitude = longitude = start_date = end_date = None
+        include_current = daily = hourly = daily_variables = hourly_variables = None
+    return await get_weather_handler(
+        city=city,
+        latitude=latitude,
+        longitude=longitude,
+        client_ip=ctx.client_ip,
+        start_date=start_date,
+        end_date=end_date,
+        include_current=include_current,
+        daily=daily,
+        hourly=hourly,
+        daily_variables=daily_variables,
+        hourly_variables=hourly_variables,
+    )
+
+
+async def _u_get_lunar_calendar(arguments, ctx):
+    if isinstance(arguments, dict):
+        solar_date = arguments.get("solar_date")
+        lunar_year = arguments.get("lunar_year")
+        lunar_month = arguments.get("lunar_month")
+        lunar_day = arguments.get("lunar_day")
+        leap_month = arguments.get("leap_month")
+        festival = arguments.get("festival")
+        festival_year = arguments.get("festival_year")
+    else:
+        solar_date = lunar_year = lunar_month = lunar_day = leap_month = festival = festival_year = None
+    return await get_lunar_calendar_handler(
+        solar_date=solar_date,
+        lunar_year=lunar_year,
+        lunar_month=lunar_month,
+        lunar_day=lunar_day,
+        leap_month=leap_month,
+        festival=festival,
+        festival_year=festival_year,
+    )
+
+
+async def _u_memory_recall(arguments, ctx):
+    q = ""
+    u = ""
+    _explicit_aid = ""
+    if isinstance(arguments, dict):
+        q = str(arguments.get("query") or "").strip()
+        u = str(arguments.get("url") or "").strip()
+        # 工具测试页透传的 bound_agent_id（test endpoint 写进来）；pop 掉避免泄漏到 handler 实参
+        _explicit_aid = str(arguments.pop("_test_bound_agent_id", "") or "").strip()
+    main_model_id = get_conversation_model(ctx.user_id, conversation_id=ctx.conversation_id)
+    _bound_override = ""
+    if ctx.conversation_id in ("tool-test", FLOPS_TOOL_TEST_INFLIGHT_CONVERSATION_ID):
+        if _explicit_aid:
+            _bound_override = _explicit_aid
+        else:
+            try:
+                from agentf_system.storage import (
+                    ensure_user_has_at_least_one_agentf_soul,
+                    list_agentf_soul_agent_ids,
+                )
+                ensure_user_has_at_least_one_agentf_soul(redis_client_user, ctx.user_id)
+                _ids = list_agentf_soul_agent_ids(redis_client_user, ctx.user_id) or []
+                _bound_override = _ids[0] if _ids else "default"
+            except Exception:
+                _bound_override = "default"
+    return await memory_recall_handler(
+        query=q,
+        url=u,
+        user_id=ctx.user_id,
+        conversation_id=ctx.conversation_id,
+        main_model_id=main_model_id,
+        redis_client=redis_client_user,
+        bound_agent_id_override=_bound_override,
+    )
+
+
+async def _u_ask_user_question(arguments, ctx):
+    return ask_user_question_handler(arguments)
+
+
+async def _u_read_image(arguments, ctx):
+    _ri_url = ""
+    _ri_q = ""
+    if isinstance(arguments, dict):
+        _ri_url = str(arguments.get("url") or "").strip()
+        _ri_q = str(arguments.get("question") or "").strip()
+    _ri_main_model = get_conversation_model(ctx.user_id, conversation_id=ctx.conversation_id)
+    return await read_image_handler(
+        url=_ri_url,
+        question=_ri_q,
+        user_id=ctx.user_id,
+        conversation_id=ctx.conversation_id,
+        main_model_id=_ri_main_model,
+    )
+
+
+for _dom, _name, _adapter in [
+    ("/tools", "open_tool_packages", _u_open_tool_packages),
+    ("/tools", "close_tool_packages", _u_close_tool_packages),
+    ("/tools", "select_default_executor_for_current_session", _u_select_default_executor_for_current_session),
+    ("/tools/general", "get_current_time", _u_get_current_time),
+    ("/tools/astro", "get_moon_phase", _u_get_moon_phase),
+    ("/tools/general", "get_weather", _u_get_weather),
+    ("/tools/general", "get_lunar_calendar", _u_get_lunar_calendar),
+    ("/tools", "memory_recall", _u_memory_recall),
+    ("/tools", "ask_user_question", _u_ask_user_question),
+    ("/tools", "read_image", _u_read_image),
+]:
+    register_unified_handler(_dom, _name, _adapter)
 
 def _project_local_exec_command_tool_for_caps(
     tool: Dict[str, Any],
