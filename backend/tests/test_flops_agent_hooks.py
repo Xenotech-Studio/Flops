@@ -11,8 +11,10 @@ Run: ``python3 backend/tests/test_flops_agent_hooks.py`` (or via pytest).
 import ast
 import asyncio
 import builtins
+import json
 import os
 import sys
+from datetime import datetime
 from unittest.mock import MagicMock
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -41,6 +43,7 @@ def _load_flops_hooks_class():
         "StepPlan": StepPlan, "StepAction": StepAction,
         "TurnDecision": TurnDecision, "TurnAction": TurnAction,
         "_ev": _ev, "AgentContext": AgentContext,
+        "json": json, "datetime": datetime,  # real stdlib the methods use verbatim
     }
     ns: dict = dict(provided)
     ns["__name__"] = "flops_hooks_under_test"
@@ -65,7 +68,7 @@ _FlopsAgentHooks, _NS = _load_flops_hooks_class()
 
 
 def _run(coro):
-    return asyncio.new_event_loop().run_until_complete(coro)
+    return asyncio.run(coro)
 
 
 def _ctx(**scratch):
@@ -300,6 +303,76 @@ def test_on_cancelled_noop_persist_without_run_hooks():
     _run(hooks.on_cancelled(ctx))  # marks appended, no persist, no crash
     assert len(ctx.messages) == 1 and len(ctx.llm_messages) == 1
     print("test_on_cancelled_noop_persist_without_run_hooks OK")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  before_step
+# ─────────────────────────────────────────────────────────────────────────────
+
+import json as _json
+import types as _types
+
+_FIXED_UUID = _types.SimpleNamespace(uuid4=lambda: _types.SimpleNamespace(hex="0123456789abcdef"))
+
+
+def test_before_step_proceeds_when_nothing_staged():
+    hooks = _FlopsAgentHooks()
+    dec = _run(hooks.before_step(_ctx(is_chat_v2=False)))
+    assert dec.action is StepAction.PROCEED
+    print("test_before_step_proceeds_when_nothing_staged OK")
+
+
+def test_before_step_ask_bridge_skips_llm():
+    _stub(uuid=_FIXED_UUID)
+    hooks = _FlopsAgentHooks()
+    qs = [{"question": "pick one", "options": ["a", "b"]}]
+    ctx = _ctx(auto_ask_pending_questions=qs, is_chat_v2=False, chat_run_id="")
+    dec = _run(hooks.before_step(ctx))
+    assert dec.action is StepAction.SKIP_LLM
+    assert len(dec.tool_calls) == 1
+    tc = dec.tool_calls[0]
+    assert tc["id"] == "call_0123456789ab_flops_auto_ask"
+    assert tc["function"]["name"] == "ask_user_question"
+    assert _json.loads(tc["function"]["arguments"]) == {"questions": qs}
+    # synthetic assistant appended to both message lists; scratch consumed
+    assert ctx.messages[-1]["tool_calls"] == [tc]
+    assert ctx.llm_messages[-1] is ctx.messages[-1]
+    assert ctx.scratch["auto_ask_pending_questions"] is None
+    assert ctx.scratch["resume_dispatch_only_this_step"] is True
+    print("test_before_step_ask_bridge_skips_llm OK")
+
+
+def test_before_step_subagent_continue_bridge():
+    _stub(uuid=_FIXED_UUID, _format_ask_answers_for_subagent=lambda ans: f"answer:{ans}")
+    hooks = _FlopsAgentHooks()
+    ctx = _ctx(auto_continue_subagent={"agent_type": "cursor", "session_id": "sess_9",
+                                       "answers": ["a"]}, is_chat_v2=False)
+    dec = _run(hooks.before_step(ctx))
+    assert dec.action is StepAction.SKIP_LLM
+    tc = dec.tool_calls[0]
+    assert tc["function"]["name"] == "subagent_continue"
+    args = _json.loads(tc["function"]["arguments"])
+    assert args == {"agent_type": "cursor", "session_id": "sess_9", "prompt": "answer:['a']"}
+    assert ctx.scratch["auto_continue_subagent"] is None
+    print("test_before_step_subagent_continue_bridge OK")
+
+
+def test_before_step_phase5c_resume():
+    _stub(redis_client_user=MagicMock(exists=lambda k: True, hgetall=lambda k: {}),
+          _pending_tool_calls_key=lambda rid: f"pending:{rid}")
+    hooks = _FlopsAgentHooks()
+    tail = {"role": "assistant", "content": "",
+            "tool_calls": [{"id": "tc1", "type": "function",
+                            "function": {"name": "local_exec_command", "arguments": "{}"}}]}
+    ctx = _ctx(is_chat_v2=True, chat_run_id="run1")
+    ctx.messages.append(tail)
+    ctx.step = 0
+    dec = _run(hooks.before_step(ctx))
+    assert dec.action is StepAction.SKIP_LLM
+    assert dec.tool_calls == tail["tool_calls"]  # dispatch the existing tail tool_calls
+    assert ctx.scratch["resume_dispatch_only_this_step"] is True
+    assert ctx.scratch["assistant_msg"]["role"] == "assistant"
+    print("test_before_step_phase5c_resume OK")
 
 
 _TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
