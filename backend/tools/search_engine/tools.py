@@ -478,3 +478,111 @@ async def web_search_handler(
         }
     except Exception as e:
         return {"success": False, "error": str(e)}
+
+# ── 工具 schema 常量（本模块 handler 的 function schema；从 tools/__init__.py 迁入）──
+TOOL_SEARCH_ENGINE = {
+    "type": "function",
+    "function": {
+        "name": "search_engine",
+        "description": "使用搜索引擎获取与查询相关的一系列链接。支持并行多查询：queries 为数组，可传多条搜索句（如 [\"A\", \"B\", \"C\"]），一次调用并行执行后合并去重。top_n 和 search_goal 均为可选、默认不传；**默认不做 AI 精选、直接返回全部去重结果（推荐）**，由你自己在后续读页时挑选链接。仅当去重结果过多、且确需 AI 按目标压缩为少数几条时，才传 top_n（正整数）并附带 search_goal。仅产出链接列表，不获取页面正文；须再调用读页工具：read_page_subagent（有目标概括、产出摘要要点）与 read_page_raw（瘦身后原文）为不同工具，按任务选择或混用；结果中的 title、desc 不能作为事实依据。选择搜索引擎时：参数名必须为 search_mode（不要用 search_engine）；选 Google 时值必须为 google_serp_api（不要写 google）。不传 search_mode 时默认 tencent-api。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "queries": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "参数名必须为 queries（复数）。搜索句数组：单条传 [\"搜索词\"]，多条传 [\"词1\", \"词2\", ...] 会并行执行，每条取 results_per_query 条后合并去重。多角度查证时优先传多条。",
+                },
+                "results_per_query": {"type": "integer", "description": "每条 query 要的结果数（1～50），默认 10。腾讯 API / SerpAPI 每条请求取前 N 条后合并。"},
+                "top_n": {"type": "integer", "description": "可选高级参数，一般不要传。默认（不传或 0）不做 AI 精选、返回全部去重结果，由你在后续读页时自行挑选。仅当去重结果过多、且确需 AI 按 search_goal 压缩为少数几条时，才传正整数，并同时传 search_goal。"},
+                "search_goal": {"type": "string", "description": "可选，仅配合 top_n 使用时的筛选目标/意图（例如：对比 A 与 B、综述某主题、为写报告收集材料）；不传 top_n 时无需提供。"},
+                "search_mode": {
+                    "type": "string",
+                    "enum": ["tencent-api", "google_serp_api", "bing_serp_api", "ddg_serp_api"],
+                    "description": "搜索引擎。参数名必须为 search_mode，取值必须为下列之一（不能写 google/bing 等简称）：tencent-api（默认，腾讯云）；google_serp_api（Google，质量最佳，需 SERPAPI_API_KEY）；bing_serp_api、ddg_serp_api（Bing/DuckDuckGo）。按话题选择：开发/技术/学术/关键实时用 google_serp_api，日常琐事用 tencent-api；tencent 结果不足时可改用 google_serp_api 再搜。不传时默认 tencent-api。",
+                },
+            },
+            "required": ["queries"],
+        },
+    },
+}
+
+TOOL_READ_PAGE_SUBAGENT = {
+    "type": "function",
+    "function": {
+        "name": "read_page_subagent",
+        "description": "有目标阅读（概括 / 侧路子 Agent）：对每个 URL 抓取后由**概括模型**生成结构化摘要、与 goal 相关的要点等；**不是**返回页面全文原文。需要瘦身后**原文**、长段引用或措辞核对请用 **read_page_raw**。**输出参数 JSON 时请按字段顺序：先 goal（阅读目标），再 items（URL 列表）**，便于流式展示。与 search_engine 区别：本工具会抓取并**消化**正文后产出二手摘要。goal 说明要重点查找什么；不传则概括该页要点。返回 readings 为对象：键为 URL（同一批重复 URL 时为 url::__下标），值为该页结果；无 URL 的项键为 __no_url__:下标。每页含 .links（与目标相关的 [{title, url, desc}]），可继续作为 items 调用 read_page_subagent。若某条含 error 或无法得到有效正文，常见原因为反爬、验证墙、超时等工具侧限制，**不代表该 URL 虚假**；搜索引擎已返回的链接通常仍表示页面存在，勿将抓取失败当作「假新闻」依据。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "goal": {
+                    "type": "string",
+                    "description": "阅读目标：需要阅读工具重点查找什么（如用户问题的要点）；建议放在 JSON 第一位。不传则概括该页主要内容。",
+                },
+                "items": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "url": {"type": "string", "description": "网页 URL"},
+                            "title": {"type": "string", "description": "可选，标题"},
+                        },
+                    },
+                    "description": "待读 URL 列表（建议放在 goal 之后）。每项含 url（必填）、可选 title；单页时 items: [{\"url\": \"https://...\"}]。延伸阅读：从上一轮 readings[某URL].links 取项作为本轮 items。",
+                },
+            },
+            "required": ["items"],
+        },
+    },
+}
+
+TOOL_READ_PAGE_RAW = {
+    "type": "function",
+    "function": {
+        "name": "read_page_raw",
+        "description": "批量并行抓取网页「原文」纯文本：与 read_page_subagent 使用相同的无头浏览器/HTTP 抓取与阅读向瘦身（slim），但不调用概括模型；瘦身后再用纯代码去掉残留 HTML 标签。返回 pages：每页含 original_char_count（瘦身后正文字符数）、text_plain（按 oversize_policy 处理后的可见正文）、truncated、policy_applied 等。超长策略 oversize_policy 默认 flowdoc：超长时上下文内仅首尾摘要，完整原文写入 FlowDoc（返回 flowdoc_doc_id，可用 doc_read 慢慢读；用后请 doc_delete 或整理）；head_tail=仅保留开头+结尾、不写 FlowDoc；full=不截断直至单次硬上限。若只需快速了解大意请用 read_page_subagent。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "items": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "url": {"type": "string", "description": "网页 URL"},
+                            "title": {"type": "string", "description": "可选，标题"},
+                        },
+                    },
+                    "description": "待抓取 URL 列表（多 URL 同一调用内并行）；每项含 url（必填）、可选 title。",
+                },
+                "oversize_policy": {
+                    "type": "string",
+                    "enum": ["head_tail", "flowdoc", "full"],
+                    "default": "flowdoc",
+                    "description": "瘦身后正文超过 max_text_chars 阈值时的处理方式；默认 flowdoc（上下文内首尾摘要 + 全文写入 FlowDoc 供 doc_read 慢读）。head_tail：仅保留开头 head_keep_chars + 结尾 tail_keep_chars（中间省略），不写 FlowDoc；flowdoc：同上展示首尾，全文写入 FlowDoc（需已配置文档服务；返回 doc_id）；full：尽量不截断，直至 max_full_chars 硬上限。未超阈值时一般直接返回全文于 text_plain。",
+                },
+                "max_text_chars": {
+                    "type": "integer",
+                    "description": "判定「超长」的阈值（字符数）：超过才对 head_tail/flowdoc 做首尾折叠或对 flowdoc 写入全文。默认约 32000，上限 500000。",
+                },
+                "head_keep_chars": {
+                    "type": "integer",
+                    "description": "oversize_policy 为 head_tail 或 flowdoc 且超长时，保留开头的字符数（默认约 3000，避免预览占用过多上下文）。",
+                },
+                "tail_keep_chars": {
+                    "type": "integer",
+                    "description": "同上，保留结尾的字符数（默认约 3000）。",
+                },
+                "max_full_chars": {
+                    "type": "integer",
+                    "description": "oversize_policy=full 时单次返回的硬上限（默认约 200 万，上限同）。",
+                },
+                "flowdoc_parent_id": {
+                    "type": "string",
+                    "description": "oversize_policy=flowdoc 且需新建文档时，文档父节点 id（空字符串表示根下，与 doc_create_from_md 一致）。",
+                },
+            },
+            "required": ["items"],
+        },
+    },
+}

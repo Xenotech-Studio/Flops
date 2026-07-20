@@ -591,3 +591,138 @@ async def get_weather_handler(
         "message": summary,
     })
 
+# ── 工具 schema 常量（本模块 handler 的 function schema；从 tools/__init__.py 迁入）──
+TOOL_GET_CURRENT_TIME = {
+    "type": "function",
+    "function": {
+        "name": "get_current_time",
+        "description": "获取当前时间，返回ISO格式的时间字符串（例如：2025-11-30T03:13:54.123456）。如果需要日期信息，可以从时间字符串中提取：年份是前4位数字（2025），月份是第6-7位数字（11），日期是第9-10位数字（30）。",
+        "parameters": {
+            "type": "object",
+            "properties": {},
+            "required": []
+        }
+    }
+}
+
+TOOL_GET_MOON_PHASE = {
+    "type": "function",
+    "function": {
+        "name": "get_moon_phase",
+        "description": "根据日期获取月相信息。需要提供年、月、日三个参数。如果需要获取今天的月相，应该先调用get_current_time工具获取当前时间，然后从时间字符串中提取年、月、日三个数字（例如：2025-11-30T03:17:25 中提取 year=2025, month=11, day=30）。返回月相名称（新月、上弦月、满月、下弦月等）和月相百分比（0-100，0表示新月，50表示满月）。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "year": {
+                    "type": "integer",
+                    "description": "年份，例如：2025"
+                },
+                "month": {
+                    "type": "integer",
+                    "description": "月份，范围1-12，例如：11"
+                },
+                "day": {
+                    "type": "integer",
+                    "description": "日期，范围1-31，例如：30"
+                }
+            },
+            "required": ["year", "month", "day"]
+        }
+    }
+}
+
+TOOL_GET_WEATHER = {
+    "type": "function",
+    "function": {
+        "name": "get_weather",
+        "description": "查询天气（Open-Meteo 全能力）。位置：可指定 city 或 latitude/longitude，都不指定则按当前请求公网 IP 定位。时间：不填 start_date/end_date 时仅返回当前天气；填写 start_date 与 end_date（YYYY-MM-DD）时返回该区间的历史或预报（纯过去用历史 API，含今天/未来用预报 API）。可同时要日聚合(daily)、逐小时(hourly)，变量可用 daily_variables/hourly_variables 指定或使用默认（温度、降水、天气现象等）。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "city": {
+                    "type": "string",
+                    "description": "城市名（可选），如「北京」「Shanghai」。与经纬度二选一；都不提供则按 IP 定位。",
+                },
+                "latitude": {
+                    "type": "number",
+                    "description": "纬度（可选），与 longitude 一起使用。",
+                },
+                "longitude": {
+                    "type": "number",
+                    "description": "经度（可选），与 latitude 一起使用。",
+                },
+                "start_date": {
+                    "type": "string",
+                    "description": "区间开始日期，YYYY-MM-DD。与 end_date 同时提供时返回该区间天气（历史或预报），否则仅返回当前天气。",
+                },
+                "end_date": {
+                    "type": "string",
+                    "description": "区间结束日期，YYYY-MM-DD。与 start_date 同时使用。",
+                },
+                "include_current": {
+                    "type": "boolean",
+                    "description": "在请求了 start_date/end_date 时，是否同时包含当前时刻天气。默认 false。",
+                },
+                "daily": {
+                    "type": "boolean",
+                    "description": "区间数据是否包含日聚合（日最高/最低/平均温、降水等）。有区间时默认 true。",
+                },
+                "hourly": {
+                    "type": "boolean",
+                    "description": "区间数据是否包含逐小时数据。有区间时默认 false（数据量较大）。",
+                },
+                "daily_variables": {
+                    "type": "string",
+                    "description": "日变量列表，逗号分隔，如 temperature_2m_max,temperature_2m_min,precipitation_sum。不填则用默认（温度、降水、天气码）。",
+                },
+                "hourly_variables": {
+                    "type": "string",
+                    "description": "小时变量列表，逗号分隔，如 temperature_2m,precipitation,weather_code。不填则用默认。",
+                },
+            },
+            "required": [],
+        },
+    },
+}
+
+TOOL_GET_LUNAR_CALENDAR = {
+    "type": "function",
+    "function": {
+        "name": "get_lunar_calendar",
+        "description": "查询农历（阴历）日历：公历与农历互转、某年春节/端午/中秋等节日的公历日期。支持约1900–2100年。三种用法任选其一：① solar_date（公历 YYYY-MM-DD）→ 得到农历日期及是否节日；② lunar_year + lunar_month + lunar_day（农历年月日，闰月可设 leap_month=true）→ 得到公历日期；③ festival + festival_year（如春节、端午、中秋、元宵、七夕、重阳 + 年份）→ 得到该年该节日的公历日期。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "solar_date": {
+                    "type": "string",
+                    "description": "公历日期 YYYY-MM-DD。传入则返回该日对应的农历日期及是否为常见节日。",
+                },
+                "lunar_year": {
+                    "type": "integer",
+                    "description": "农历年。与 lunar_month、lunar_day 一起使用，得到对应公历日期。",
+                },
+                "lunar_month": {
+                    "type": "integer",
+                    "description": "农历月（1–12）。与 lunar_year、lunar_day 一起使用。",
+                },
+                "lunar_day": {
+                    "type": "integer",
+                    "description": "农历日。与 lunar_year、lunar_month 一起使用。",
+                },
+                "leap_month": {
+                    "type": "boolean",
+                    "description": "是否为闰月。仅在与农历年月日一起使用时有效。",
+                },
+                "festival": {
+                    "type": "string",
+                    "description": "农历节日名：春节、元宵/元宵节、端午/端午节、七夕/七夕节、中秋/中秋节、重阳/重阳节。与 festival_year 一起使用，得到该年该节日的公历日期。",
+                },
+                "festival_year": {
+                    "type": "integer",
+                    "description": "农历年份。与 festival 一起使用，如查询「2026年春节是几号」则 festival=春节、festival_year=2026。",
+                },
+            },
+            "required": [],
+        },
+    },
+}
