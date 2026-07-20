@@ -2653,6 +2653,629 @@ def _auto_resolve_tool_domains_for_execute(
     return td
 
 
+async def _execute_via_executor(
+    tool_call,
+    *,
+    function_name: str,
+    arguments,
+    tool_domains: list,
+    user_id: str,
+    conversation_id: str,
+    stream_sink=None,
+):
+    """执行端路由工具（local_* / install_skill_on_executor / invoke_skill_on_executor 等）的统一入口。
+
+    本函数为 execute_tool 中「执行器路由」块的整体抽取（行为不变）：resume bypass、
+    device 选择/在线/能力校验、skill 与 subagent 特殊 prep、run_tool 下发与流式结果中继。
+    必然 return（执行端路由工具不会落入注册表路径）。
+    """
+    # === Phase 5.C resume bypass ===
+    # 如果当前 tool_call.id 处于 resume 集合（reload 后 step 0 复用 messages 末尾的旧 tool_calls），
+    # 跳过：required_domain / executor 选择 / online 检查 / capability 检查；用 pending_tool_calls
+    # hash 中记录的旧 task_id + 旧 device_id 直接调 _send_run_tool_and_wait_stream。executor 端
+    # 通过 outbox replay 把上次的结果送回（或者工具还在跑、跑完后直接送）。
+    _resume_tc_id = str(getattr(tool_call, "id", "") or "")
+    if _resume_tc_id and _resume_tc_id in _executor_resume_tool_call_ids.get():
+        recovered = _pending_tool_calls_lookup_for_resume(user_id, conversation_id, _resume_tc_id)
+        if recovered and recovered.get("task_id") and recovered.get("device_id"):
+            old_task_id = recovered["task_id"]
+            old_device_id = recovered["device_id"]
+            logger.info(
+                f"Phase 5.C resume bypass: function_name={function_name} tool_call_id={_resume_tc_id} "
+                f"reusing task_id={old_task_id} device_id={old_device_id}"
+            )
+            # 复用旧 task_id（让 _send_run_tool_and_wait_stream 在 ContextVar 中识别为 resume）
+            _resume_args = arguments if isinstance(arguments, dict) else {}
+            _resume_args = _apply_llm_default_timeouts_for_local_tools(function_name, _resume_args)
+            _resume_timeout = _tool_wait_timeout_seconds(function_name, _resume_args)
+            return await _send_run_tool_and_wait_stream(
+                user_id=user_id,
+                device_id=old_device_id,
+                task_id=old_task_id,
+                tool_name=function_name,
+                arguments=_resume_args,
+                stream_sink=stream_sink,
+                timeout_seconds=_resume_timeout,
+                conversation_id=conversation_id,
+            )
+        else:
+            # hash 里没找到 task_id（边界情况：reload 命中"消息已 save 但 hash 还没写 task_id"窗口），
+            # 退化到正常路径——LLM 段已被 skip，但此处 fall-through 让 normal dispatch 跑：
+            # 重新生成 task_id + 通过 ws 发 run_tool。executor 端如果之前已收到过同 tool_call.id 的
+            # run_tool（不太可能，因为 server 没机会发），走重复执行风险；目前接受此小窗口。
+            logger.warning(
+                f"Phase 5.C resume bypass: tool_call_id={_resume_tc_id} no task_id in hash, fallback to normal dispatch"
+            )
+
+    required_domain = _required_domain_for_local_executor_tool(function_name)
+    if required_domain and required_domain not in (tool_domains or []):
+        pkg_info = DOMAIN_INFO.get(required_domain, {})
+        pkg_name = pkg_info.get("name") or required_domain
+        return {
+            "success": False,
+            "error": f"使用工具 {function_name} 前，请先调用 open_tool_packages 打开对应工具包。",
+            "required_package_path": required_domain,
+            "required_package_name": pkg_name,
+            "hint": f"先调用 open_tool_packages(package_paths=[\"{required_domain}\"]) 打开「{pkg_name}」后再重试。",
+        }
+
+    conv_key = f"conversation:{user_id}:{conversation_id}"
+    if not redis_client_user.exists(conv_key):
+        return {"success": False, "error": "Conversation not found while executing local tool"}
+
+    conv_data = json.loads(redis_client_user.get(conv_key))
+    if not isinstance(conv_data, dict):
+        conv_data = {}
+    requested_executor_id = ""
+    if isinstance(arguments, dict):
+        requested_executor_id = str(arguments.get("device_id") or "").strip()
+
+    online_executors = _list_online_local_executors(user_id)
+    online_ids = _online_executor_device_ids(online_executors)
+    required_caps = _subagent_required_caps(function_name, arguments)
+
+    # subagent_continue / subagent_get_session：未显式给 device_id 时，按 session_id 反查其所属执行端。
+    # claude/cursor 的 session 只存在于建它的那台机——自动路由过去，避免多执行端在线时白白报 requires_device_id，
+    # 也避免被路由到没有该 session 的别的机器上失败。
+    if (
+        not requested_executor_id
+        and function_name in ("subagent_continue", "subagent_get_session")
+        and isinstance(arguments, dict)
+    ):
+        _sid = str(arguments.get("session_id") or "").strip()
+        if _sid:
+            _owner = _subagent_session_device(user_id, _sid)
+            if _owner and _owner in online_ids:
+                requested_executor_id = _owner
+                arguments["device_id"] = _owner  # 写回，保证后续 translate/执行端拿到一致 device_id
+                logger.info(
+                    f"[subagent] {function_name} 按 session {_sid[:8]} 反查到执行端 {_owner}，自动路由（无需指定 device_id）"
+                )
+            elif _owner and _owner not in online_ids:
+                return {
+                    "success": False,
+                    "error": f"会话 {_sid} 所属执行端 {_owner} 当前离线，无法续接/查看；请等它上线，或换用其它会话。",
+                    "error_code": "subagent_session_executor_offline",
+                    "session_id": _sid,
+                    "owner_device_id": _owner,
+                    "tool_name": function_name,
+                }
+
+    if len(online_executors) > 1 and not _has_local_tool_default_target(
+        conv_data=conv_data,
+        online_executors=online_executors,
+        requested_executor_id=requested_executor_id,
+    ):
+        return {
+            "success": False,
+            "error": "Multiple local executors are online. Specify device_id, or call select_default_executor_for_current_session first.",
+            "requires_device_id": True,
+            "tool_name": function_name,
+            "required_capabilities": required_caps,
+            "available_executors": [
+                {
+                    "device_id": ex.get("device_id"),
+                    "device_name": ex.get("device_name"),
+                    "capabilities": ex.get("capabilities", []),
+                    "workspace_skills": _normalize_workspace_skills_list(ex.get("workspace_skills")),
+                    "workspace_root": ex.get("workspace_root", ""),
+                    "updated_at": ex.get("updated_at", ""),
+                    "last_heartbeat_at": ex.get("last_heartbeat_at", ""),
+                }
+                for ex in online_executors
+            ],
+            "hint": "Pass device_id on this tool call, or set the session default via select_default_executor_for_current_session(device_id=...).",
+        }
+
+    resolved = None
+    if requested_executor_id:
+        resolved = _resolve_executor_id(user_id, requested_executor_id)
+        if not resolved.get("ok"):
+            reason = resolved.get("reason")
+            if reason == "ambiguous":
+                return {
+                    "success": False,
+                    "error": f"Executor selector '{requested_executor_id}' is ambiguous.",
+                    "error_code": "executor_selector_ambiguous",
+                    "requested_device_id": requested_executor_id,
+                    "candidates": resolved.get("candidates") or [],
+                    "hint": "Please pass exact device_id from the candidates list.",
+                }
+            return {
+                "success": False,
+                "error": f"Executor '{requested_executor_id}' is not registered for this user.",
+                "error_code": "executor_not_registered",
+                "requested_device_id": requested_executor_id,
+                "available_device_ids": resolved.get("available_device_ids") or [],
+                "available_device_names": resolved.get("available_device_names") or [],
+                "hint": "Use exact device_id (preferred) or a unique device_name.",
+            }
+
+    bound_id = _bound_executor_id_from_conversation(conv_data)
+    if isinstance(resolved, dict) and resolved.get("ok") and resolved.get("device_id"):
+        active_device_id = str(resolved.get("device_id") or "").strip()
+    elif bound_id and bound_id in online_ids:
+        active_device_id = bound_id
+    elif len(online_ids) == 1:
+        active_device_id = online_ids[0]
+    else:
+        active_device_id = ""
+
+    if not active_device_id:
+        return {"success": False, "error": "No online local executor available for this user"}
+
+    executor_key = f"local_executor:{user_id}:{active_device_id}"
+    if not redis_client_user.exists(executor_key):
+        return {
+            "success": False,
+            "error": f"Local executor is offline for device {active_device_id}",
+            "error_code": "executor_offline",
+            "device_id": active_device_id,
+        }
+
+    # 能力校验：执行端必须声明具备该工具所需的 capabilities
+    try:
+        executor_data = json.loads(redis_client_user.get(executor_key))
+    except Exception:
+        executor_data = {}
+    if not isinstance(executor_data, dict):
+        executor_data = {}
+    executor_state = _executor_online_state(executor_data)
+    if not executor_state.get("online"):
+        return {
+            "success": False,
+            "error": f"Local executor is offline for device {active_device_id}",
+            "executor_state": executor_state,
+        }
+    executor_caps = executor_data.get("capabilities") if isinstance(executor_data, dict) else []
+    if not isinstance(executor_caps, list):
+        executor_caps = []
+
+    missing = [cap for cap in required_caps if cap not in executor_caps]
+    if missing:
+        return {
+            "success": False,
+            "error": f"Local executor {active_device_id} missing capabilities: {missing}",
+            "device_id": active_device_id,
+            "required_capabilities": required_caps,
+            "executor_capabilities": executor_caps,
+        }
+
+    task_id = uuid.uuid4().hex
+    # Phase 5.C：把 tool_call_id → {task_id, device_id} 映射写进 pending_tool_calls hash，让
+    # reload 后 step 0 resume 能用 messages 里 tool_call_id 反查到旧 task_id 复用。
+    try:
+        _tc_id_for_record = str(getattr(tool_call, "id", "") or "")
+        if _tc_id_for_record:
+            _pending_tool_calls_record_dispatch(
+                user_id=user_id,
+                conversation_id=conversation_id,
+                tool_call_id=_tc_id_for_record,
+                task_id=task_id,
+                tool_name=function_name,
+                device_id=active_device_id,
+            )
+    except Exception as _record_e:
+        logger.warning(f"_pending_tool_calls_record_dispatch failed: {_record_e}")
+    args = arguments if isinstance(arguments, dict) else {}
+    args = _apply_llm_default_timeouts_for_local_tools(function_name, args)
+
+    if function_name == "install_skill_on_executor":
+        prep = await _flops_prepare_local_install_skill(user_id=user_id, arguments=args)
+        if not prep.get("success"):
+            return {
+                "success": False,
+                "error": _skill_install_prep_error_detail(prep.get("error") or "Skill install preparation failed"),
+            }
+        inner_args = prep.get("inner_arguments")
+        if not isinstance(inner_args, dict):
+            return {"success": False, "error": "Internal error: missing inner_arguments for skill install"}
+        timeout_seconds = _tool_wait_timeout_seconds("_flops_install_skill_extract", inner_args)
+        result = await _send_run_tool_and_wait_stream(
+            user_id=user_id,
+            device_id=active_device_id,
+            task_id=task_id,
+            tool_name="_flops_install_skill_extract",
+            arguments=inner_args,
+            stream_sink=stream_sink,
+            timeout_seconds=timeout_seconds,
+            conversation_id=conversation_id,
+        )
+        if isinstance(result, dict) and result.get("ok") is True and conversation_id:
+            try:
+                slug_i = _normalize_clawhub_skill_slug(_coalesce_skill_slug_argument(args))
+                if not slug_i:
+                    slug_i = _normalize_clawhub_skill_slug(inner_args.get("slug"))
+                rel_i = str(result.get("extract_to_relative") or "").strip()
+                if slug_i and active_device_id:
+                    if not rel_i:
+                        rel_i = _flops_default_skill_install_relative(slug_i)
+                    _conversation_skill_catalog_upsert_after_install(
+                        user_id,
+                        conversation_id,
+                        device_id=active_device_id,
+                        skill_slug=slug_i,
+                        extract_to_relative=rel_i,
+                    )
+                    try:
+                        _src_rec = inner_args.get("skill_source_record")
+                        _executor_redis_merge_workspace_skill(
+                            user_id,
+                            active_device_id,
+                            skill_slug=slug_i,
+                            skill_md_relative=rel_i,
+                            skill_source=_src_rec if isinstance(_src_rec, dict) else None,
+                            replace_skill_source=True,
+                        )
+                    except Exception as _e2:
+                        logger.warning("workspace_skills redis merge after install failed: %s", _e2)
+            except Exception as _e:
+                logger.warning("skill catalog upsert after install failed: %s", _e)
+    elif function_name == "invoke_skill_on_executor":
+        slug_inv = _normalize_clawhub_skill_slug(_coalesce_skill_slug_argument(args))
+        if not slug_inv:
+            return {"success": False, "error": "Invalid or missing skill_slug"}
+        inner_inv: Dict[str, Any] = {"skill_slug": slug_inv}
+        srp_inv = args.get("skills_relative_path")
+        if srp_inv is not None and str(srp_inv).strip():
+            inner_inv["skills_relative_path"] = str(srp_inv).strip()
+        timeout_inv = _tool_wait_timeout_seconds("_flops_invoke_skill_prepare", inner_inv)
+        result = await _send_run_tool_and_wait_stream(
+            user_id=user_id,
+            device_id=active_device_id,
+            task_id=task_id,
+            tool_name="_flops_invoke_skill_prepare",
+            arguments=inner_inv,
+            stream_sink=stream_sink,
+            timeout_seconds=timeout_inv,
+            conversation_id=conversation_id,
+        )
+        if not isinstance(result, dict) or result.get("ok") is not True:
+            return result if isinstance(result, dict) else {"success": False, "error": "invoke_skill_on_executor failed"}
+        pkgs_raw = result.get("open_tool_packages") or []
+        pkgs_v = [p for p in pkgs_raw if isinstance(p, str) and _valid_skill_overlay_package_path(p)]
+        body_v = str(result.get("body") or "")
+        args_opt = args.get("args")
+        args_str_v = str(args_opt).strip() if args_opt is not None else ""
+        if conversation_id:
+            try:
+                _conversation_apply_invoke_skill(
+                    user_id,
+                    conversation_id,
+                    device_id=active_device_id,
+                    skill_slug=slug_inv,
+                    skill_md_relative=str(result.get("skill_md_relative") or ""),
+                    open_tool_packages=pkgs_v,
+                    body=body_v,
+                    args_optional=args_str_v,
+                )
+            except Exception as _e:
+                logger.warning("apply invoke_skill conversation update failed: %s", _e)
+        try:
+            _record_executor_memory_success(
+                user_id=user_id,
+                device_id=active_device_id,
+                tool_name=function_name,
+                required_capabilities=required_caps,
+            )
+        except Exception:
+            pass
+        return {
+            "ok": True,
+            "success": True,
+            "skill_slug": slug_inv,
+            "opened_tool_packages": pkgs_v,
+            "skill_md_relative": result.get("skill_md_relative"),
+            "body_char_count": result.get("body_char_count"),
+            "message": "初稿已注入：可见性+SKILL 已进会话，overlay 已合入。对「辅文即核心」类技能，建议紧接着用技能根相对路径做 local_list_files，再按正文读 1 若干份关键辅件，再作面向用户的一句话收尾；本返回≠已读完所有辅文。",
+        }
+    elif function_name == "transfer_skill_to_global":
+        # 读取本地 SKILL.md → AI 评估 is_pure_prompt → 写入用户全局 Redis
+        slug_tr = _normalize_clawhub_skill_slug(_coalesce_skill_slug_argument(args))
+        if not slug_tr:
+            return {"success": False, "error": "Invalid or missing skill_slug"}
+        inner_tr: Dict[str, Any] = {"skill_slug": slug_tr}
+        srp_tr = args.get("skills_relative_path")
+        if srp_tr is not None and str(srp_tr).strip():
+            inner_tr["skills_relative_path"] = str(srp_tr).strip()
+        # 1. 向 executor 读取 SKILL.md 正文（复用 _flops_invoke_skill_prepare）
+        timeout_tr = _tool_wait_timeout_seconds("_flops_invoke_skill_prepare", inner_tr)
+        read_result = await _send_run_tool_and_wait_stream(
+            user_id=user_id,
+            device_id=active_device_id,
+            task_id=task_id,
+            tool_name="_flops_invoke_skill_prepare",
+            arguments=inner_tr,
+            stream_sink=stream_sink,
+            timeout_seconds=timeout_tr,
+            conversation_id=conversation_id,
+        )
+        if not isinstance(read_result, dict) or read_result.get("ok") is not True:
+            return {
+                "success": False,
+                "error": "Failed to read SKILL.md from executor. Is the skill installed?",
+                "executor_result": read_result if isinstance(read_result, dict) else {},
+            }
+        skill_body_tr = str(read_result.get("body") or "").strip()
+        if not skill_body_tr:
+            return {"success": False, "error": "SKILL.md on executor is empty or unreadable"}
+        # 2. 检查是否与 native skill 同名（云端禁止覆盖 native）
+        if skill_system.native.is_native_slug(slug_tr):
+            return {
+                "success": False,
+                "error": f"Cannot install global skill with native skill name '{slug_tr}'. Native skills are reserved by the platform.",
+                "error_code": "native_slug_conflict",
+                "slug": slug_tr,
+            }
+        # 3. AI 评估纯提示词
+        if stream_sink:
+            try:
+                stream_sink({"set": {"status_text": f"正在评估技能「{slug_tr}」是否为纯提示词技能..."}})
+            except Exception:
+                pass
+        purity = await skill_system.purity_eval.evaluate_skill_purity(skill_body_tr)
+        if not purity.get("is_pure_prompt"):
+            return {
+                "success": False,
+                "error": "This skill cannot be transferred to global: it requires local tools or scripts.",
+                "error_code": "not_pure_prompt",
+                "is_pure_prompt": False,
+                "purity_confidence": purity.get("confidence"),
+                "purity_reasoning": purity.get("reasoning"),
+                "detected_local_dependencies": purity.get("detected_local_dependencies", []),
+                "hint": "Only pure-prompt skills (no local executables/files required) can be installed globally. Use invoke_skill_on_executor to use this skill locally.",
+            }
+        # 4. 写入用户全局 Redis
+        if not redis_client_user:
+            return {"success": False, "error": "Redis unavailable for global skill storage"}
+        # 从 executor 数据获取 skill_source（如果有）
+        write_result = skill_system.user_global.write_global_skill(
+            redis_client_user,
+            user_id,
+            slug_tr,
+            skill_md_body=skill_body_tr,
+            is_pure_prompt=True,
+            purity_reasoning=str(purity.get("reasoning") or ""),
+            purity_confidence=str(purity.get("confidence") or "high"),
+            detected_local_dependencies=purity.get("detected_local_dependencies", []),
+            source={"source": "transfer", "device_id": active_device_id},
+            description="",
+        )
+        if not write_result.get("success"):
+            return {"success": False, "error": f"Failed to save global skill: {write_result.get('error')}"}
+        return {
+            "ok": True,
+            "success": True,
+            "skill_slug": slug_tr,
+            "is_pure_prompt": True,
+            "purity_confidence": purity.get("confidence"),
+            "purity_reasoning": purity.get("reasoning"),
+            "installed_at": write_result.get("installed_at"),
+            "message": f"技能「{slug_tr}」已成功转移为全局安装。现在可以用 invoke_skill(skill_slug=\"{slug_tr}\") 在任何设备上激活它。",
+        }
+    elif function_name in SUBAGENT_TOOL_NAMES:
+        # 统一 subagent → 翻译成执行端真实工具(run_*_agent / *_list_sessions)，复用全部
+        # 流式/安全门/agent_blocks/结果处理机制。get/stop 或未知类型在 Phase 1a 未落地。
+        exec_tool, exec_args = _subagent_translate_to_executor(function_name, args)
+        if not exec_tool:
+            _at = _subagent_agent_type(args)
+            if function_name in ("subagent_get_session", "subagent_stop"):
+                return {
+                    "success": False,
+                    "error": f"{function_name} 尚未在该执行端落地（需升级到支持的 core beta 后可用）。",
+                    "agent_type": _at,
+                }
+            return {
+                "success": False,
+                "error": f"未知或不支持的 subagent agent_type: {_at!r}。当前支持: {sorted(SUBAGENT_TYPES.keys())}。",
+                "agent_type": _at,
+                "supported_agent_types": sorted(SUBAGENT_TYPES.keys()),
+            }
+        exec_args = _apply_llm_default_timeouts_for_local_tools(exec_tool, exec_args)
+        _sub_timeout = _tool_wait_timeout_seconds(exec_tool, exec_args)
+        result = await _send_run_tool_and_wait_stream(
+            user_id=user_id,
+            device_id=active_device_id,
+            task_id=task_id,
+            tool_name=exec_tool,
+            arguments=exec_args,
+            stream_sink=stream_sink,
+            timeout_seconds=_sub_timeout,
+            conversation_id=conversation_id,
+        )
+        if isinstance(result, dict):
+            result.setdefault("agent_type", _subagent_agent_type(args))
+        if not (isinstance(result, dict) and result.get("success") is False and result.get("error")):
+            try:
+                _record_executor_memory_success(
+                    user_id=user_id,
+                    device_id=active_device_id,
+                    tool_name=function_name,
+                    required_capabilities=required_caps,
+                )
+            except Exception:
+                pass
+        _augment_local_result_with_executor(result, function_name, user_id, active_device_id)
+        return result
+    else:
+        if function_name == "local_exec_command":
+            # env profile（conda_env / conda_prefix / venv）：先做**统一的输入校验**，两条路径都过一遍；
+            # 再按执行端能力分叉：
+            #   - 有 capability `executor.command.env_profile`（新版执行端）：透传，让执行端按 sys.platform 自行包装
+            #     （命名权威、venv 跨平台更可靠）；敏感命令扫描作用在原始 command 上。
+            #   - 无该 capability（旧版执行端）：服务端就地包装并剥离字段，保持旧 payload 兼容；敏感命令扫描作用在
+            #     包装后的 command 上（避免 agent 用 conda run 前缀绕过审查）。
+            _env_profile_err = _validate_local_exec_env_profile_args(args)
+            if _env_profile_err:
+                return {
+                    "success": False,
+                    "error": _env_profile_err,
+                    "tool_name": function_name,
+                }
+            # 本机没 conda（cap 缺失）→ 即便旧会话里留存了 conda_env/conda_prefix 也要丢弃，防止下发失败命令。
+            # 与 FlopsDesktop 端 `_apply_local_exec_env_profile_wrap` 的兜底语义一致：按「当前默认环境」跑。
+            # 新会话里 schema 本就不含这两个字段，所以此 drop 一般不会生效，只是防御 regen / history 等边界场景。
+            if _LOCAL_EXEC_CONDA_CAPABILITY not in (executor_caps or []):
+                if args.get("conda_env") or args.get("conda_prefix"):
+                    args = dict(args)
+                    args.pop("conda_env", None)
+                    args.pop("conda_prefix", None)
+            # 同样防御：执行端没声明 wsl cap 就丢弃 use_wsl=true（旧 executor 不识别会忽略，
+            # 但 schema 漂移 / 历史 args 重放等场景仍可能带进来；执行端侧也会按 sys.platform 兜底）。
+            if _LOCAL_EXEC_WSL_CAPABILITY not in (executor_caps or []):
+                if args.get("use_wsl") or args.get("wsl"):
+                    args = dict(args)
+                    args.pop("use_wsl", None)
+                    args.pop("wsl", None)
+            if not _executor_supports_env_profile(executor_caps):
+                args, _env_profile_err = _wrap_local_exec_command_with_env_profile(args, executor_data)
+                if _env_profile_err:
+                    return {
+                        "success": False,
+                        "error": _env_profile_err,
+                        "tool_name": function_name,
+                    }
+        if function_name == "local_exec_command" and not bool(args.get("__double_check_approved")):
+            _cmd_line = str(args.get("command") or "").strip()
+            if _server_local_exec_invokes_cmd_exe(_cmd_line):
+                return {
+                    "ok": False,
+                    "success": False,
+                    "error": (
+                        "Windows 执行端禁止通过 cmd.exe（如 cmd /c、cmd /k）执行命令："
+                        "本机实际由 PowerShell 脚本承载，cmd 式引号/转义与 PowerShell 规则冲突，曾导致路径解析错误等严重事故。"
+                        "请改写为纯 PowerShell 语句（勿再包一层 cmd）；删除文件或目录请优先使用 local_delete 工具。"
+                    ),
+                    "blocked_reason": "windows_cmd_invocation_not_allowed",
+                    "policy_hint": (
+                        "示例：用 `Remove-Item -LiteralPath 'D:\\path\\dir' -Recurse -Force` 代替 `cmd /c rmdir /s /q ...`；"
+                        "路径用单引号 LiteralPath，避免在双引号里使用 `\\\"`。"
+                    ),
+                    "command": _cmd_line,
+                    "cwd": str(args.get("cwd") or "").strip(),
+                }
+            # 自我后台化拦截：Windows PowerShell 的 `&` 是调用运算符，仅 Unix 语义
+            # （非 Windows 执行端，或 Windows 上走 WSL/bash）时检查。
+            _unix_shell_semantics = (
+                _detect_executor_os_kind(executor_data) != "windows"
+                or bool(args.get("use_wsl") or args.get("wsl"))
+            )
+            if _unix_shell_semantics and _server_local_exec_self_daemonizes(
+                _cmd_line, bool(args.get("background"))
+            ):
+                return {
+                    "ok": False,
+                    "success": False,
+                    "error": (
+                        "命令把真实工作进程甩到了后台自我脱管（`nohup ... &` / `setsid` / 末尾 `&`）："
+                        "被跟踪的外层 shell 会立刻退出（任务卡 0 秒显示完成），真正的工作进程脱离任务注册表——"
+                        "后台任务面板看不到、local_task_stop 停不掉、结束时也不会有【后台任务完成】通知。请改写后重试。"
+                    ),
+                    "blocked_reason": "self_daemonizing_command_untracked",
+                    "policy_hint": (
+                        "长时命令请用 background=true 并**去掉** nohup/`&`/setsid——执行端会自动脱离对话托管进程、"
+                        "单独落日志、结束时回【后台任务完成】消息。需要自定义日志路径直接 `> /path/to/xx.log 2>&1` "
+                        "重定向即可（不加 `&`）。若是想并行多个子命令后统一收口，保留 `wait` 收尾即不会被拦。"
+                    ),
+                    "command": _cmd_line,
+                    "cwd": str(args.get("cwd") or "").strip(),
+                }
+            _cwd_line = str(args.get("cwd") or "").strip()
+            _wr_for_sandbox = str(executor_data.get("workspace_root") or "").strip()
+            # 工作区 tmp/temp 下或 command 内仅含 WR/tmp|WR/temp 绝对路径时预先放行；对 agent 的文案只提 tmp/
+            _srv_matched = (
+                []
+                if _should_skip_local_exec_sensitive_scan(_cwd_line, _cmd_line, _wr_for_sandbox or None)
+                else _scan_sensitive_local_exec_command(_cmd_line)
+            )
+            if _srv_matched:
+                _srv_high = any(str(x.get("risk")) == "high" for x in _srv_matched)
+                _srv_decision = "need_confirm_after_warning"
+                _srv_advice = (
+                    "High-risk command detected. Verify target scope before approving execution."
+                    if _srv_high
+                    else "Potentially destructive command detected. Confirm intent before execution."
+                )
+                return {
+                    "ok": False,
+                    "requires_double_check": True,
+                    "decision": _srv_decision,
+                    "reason": "Server policy requires safety review before running this command.",
+                    "advice": _srv_advice,
+                    "command": _cmd_line,
+                    "cwd": str(args.get("cwd") or "").strip(),
+                    "matched_rules": _srv_matched,
+                }
+        if stream_sink and function_name == "local_exec_command":
+            try:
+                stream_sink(
+                    {
+                        "set": {
+                            "executor_timeout_seconds": _executor_effective_timeout_seconds_local_exec(args),
+                        }
+                    }
+                )
+            except Exception:
+                pass
+        timeout_seconds = _tool_wait_timeout_seconds(function_name, args)
+        # 后台命令：随 run_tool 下发本会话/agent 的 K_user-包裹密钥 blob，供 executor 在
+        # 任务完成时算 k_conv_wire/k_agent_wire，让服务端能为加密对话自主起 run。
+        _bg_kcb = None
+        _bg_kab = None
+        if function_name == "local_exec_command" and bool(args.get("background")) and conversation_id:
+            _bg_kcb, _bg_kab = _bg_task_key_blobs(user_id, conversation_id)
+        result = await _send_run_tool_and_wait_stream(
+            user_id=user_id,
+            device_id=active_device_id,
+            task_id=task_id,
+            tool_name=function_name,
+            arguments=args,
+            stream_sink=stream_sink,
+            timeout_seconds=timeout_seconds,
+            conversation_id=conversation_id,
+            k_conv_blob=_bg_kcb,
+            k_agent_blob=_bg_kab,
+        )
+    if function_name == "install_skill_on_executor":
+        ex_err = _skill_install_executor_raw_error(result)
+        if ex_err:
+            _, detail = _skill_install_executor_user_message(ex_err)
+            return {"success": False, "error": detail}
+    if result.get("success") is False and result.get("error"):
+        _augment_local_result_with_executor(result, function_name, user_id, active_device_id)
+        return result
+    try:
+        _record_executor_memory_success(
+            user_id=user_id,
+            device_id=active_device_id,
+            tool_name=function_name,
+            required_capabilities=required_caps,
+        )
+    except Exception:
+        pass
+    _augment_local_result_with_executor(result, function_name, user_id, active_device_id)
+    return result
+
 async def execute_tool(
     tool_call,
     *,
@@ -2755,613 +3378,18 @@ async def execute_tool(
             return _handle_invoke_skill(user_id, conversation_id, arguments)
 
     # local_* 与 install_skill_on_executor 通过本地执行器路由，不在云端直接执行
+    # local_* 与 install_skill_on_executor 等执行端路由工具：整体委托给 _execute_via_executor（必然 return）
     if _is_local_executor_routed_tool(function_name):
-        # === Phase 5.C resume bypass ===
-        # 如果当前 tool_call.id 处于 resume 集合（reload 后 step 0 复用 messages 末尾的旧 tool_calls），
-        # 跳过：required_domain / executor 选择 / online 检查 / capability 检查；用 pending_tool_calls
-        # hash 中记录的旧 task_id + 旧 device_id 直接调 _send_run_tool_and_wait_stream。executor 端
-        # 通过 outbox replay 把上次的结果送回（或者工具还在跑、跑完后直接送）。
-        _resume_tc_id = str(getattr(tool_call, "id", "") or "")
-        if _resume_tc_id and _resume_tc_id in _executor_resume_tool_call_ids.get():
-            recovered = _pending_tool_calls_lookup_for_resume(user_id, conversation_id, _resume_tc_id)
-            if recovered and recovered.get("task_id") and recovered.get("device_id"):
-                old_task_id = recovered["task_id"]
-                old_device_id = recovered["device_id"]
-                logger.info(
-                    f"Phase 5.C resume bypass: function_name={function_name} tool_call_id={_resume_tc_id} "
-                    f"reusing task_id={old_task_id} device_id={old_device_id}"
-                )
-                # 复用旧 task_id（让 _send_run_tool_and_wait_stream 在 ContextVar 中识别为 resume）
-                _resume_args = arguments if isinstance(arguments, dict) else {}
-                _resume_args = _apply_llm_default_timeouts_for_local_tools(function_name, _resume_args)
-                _resume_timeout = _tool_wait_timeout_seconds(function_name, _resume_args)
-                return await _send_run_tool_and_wait_stream(
-                    user_id=user_id,
-                    device_id=old_device_id,
-                    task_id=old_task_id,
-                    tool_name=function_name,
-                    arguments=_resume_args,
-                    stream_sink=stream_sink,
-                    timeout_seconds=_resume_timeout,
-                    conversation_id=conversation_id,
-                )
-            else:
-                # hash 里没找到 task_id（边界情况：reload 命中"消息已 save 但 hash 还没写 task_id"窗口），
-                # 退化到正常路径——LLM 段已被 skip，但此处 fall-through 让 normal dispatch 跑：
-                # 重新生成 task_id + 通过 ws 发 run_tool。executor 端如果之前已收到过同 tool_call.id 的
-                # run_tool（不太可能，因为 server 没机会发），走重复执行风险；目前接受此小窗口。
-                logger.warning(
-                    f"Phase 5.C resume bypass: tool_call_id={_resume_tc_id} no task_id in hash, fallback to normal dispatch"
-                )
+        return await _execute_via_executor(
+            tool_call,
+            function_name=function_name,
+            arguments=arguments,
+            tool_domains=tool_domains,
+            user_id=user_id,
+            conversation_id=conversation_id,
+            stream_sink=stream_sink,
+        )
 
-        required_domain = _required_domain_for_local_executor_tool(function_name)
-        if required_domain and required_domain not in (tool_domains or []):
-            pkg_info = DOMAIN_INFO.get(required_domain, {})
-            pkg_name = pkg_info.get("name") or required_domain
-            return {
-                "success": False,
-                "error": f"使用工具 {function_name} 前，请先调用 open_tool_packages 打开对应工具包。",
-                "required_package_path": required_domain,
-                "required_package_name": pkg_name,
-                "hint": f"先调用 open_tool_packages(package_paths=[\"{required_domain}\"]) 打开「{pkg_name}」后再重试。",
-            }
-
-        conv_key = f"conversation:{user_id}:{conversation_id}"
-        if not redis_client_user.exists(conv_key):
-            return {"success": False, "error": "Conversation not found while executing local tool"}
-
-        conv_data = json.loads(redis_client_user.get(conv_key))
-        if not isinstance(conv_data, dict):
-            conv_data = {}
-        requested_executor_id = ""
-        if isinstance(arguments, dict):
-            requested_executor_id = str(arguments.get("device_id") or "").strip()
-
-        online_executors = _list_online_local_executors(user_id)
-        online_ids = _online_executor_device_ids(online_executors)
-        required_caps = _subagent_required_caps(function_name, arguments)
-
-        # subagent_continue / subagent_get_session：未显式给 device_id 时，按 session_id 反查其所属执行端。
-        # claude/cursor 的 session 只存在于建它的那台机——自动路由过去，避免多执行端在线时白白报 requires_device_id，
-        # 也避免被路由到没有该 session 的别的机器上失败。
-        if (
-            not requested_executor_id
-            and function_name in ("subagent_continue", "subagent_get_session")
-            and isinstance(arguments, dict)
-        ):
-            _sid = str(arguments.get("session_id") or "").strip()
-            if _sid:
-                _owner = _subagent_session_device(user_id, _sid)
-                if _owner and _owner in online_ids:
-                    requested_executor_id = _owner
-                    arguments["device_id"] = _owner  # 写回，保证后续 translate/执行端拿到一致 device_id
-                    logger.info(
-                        f"[subagent] {function_name} 按 session {_sid[:8]} 反查到执行端 {_owner}，自动路由（无需指定 device_id）"
-                    )
-                elif _owner and _owner not in online_ids:
-                    return {
-                        "success": False,
-                        "error": f"会话 {_sid} 所属执行端 {_owner} 当前离线，无法续接/查看；请等它上线，或换用其它会话。",
-                        "error_code": "subagent_session_executor_offline",
-                        "session_id": _sid,
-                        "owner_device_id": _owner,
-                        "tool_name": function_name,
-                    }
-
-        if len(online_executors) > 1 and not _has_local_tool_default_target(
-            conv_data=conv_data,
-            online_executors=online_executors,
-            requested_executor_id=requested_executor_id,
-        ):
-            return {
-                "success": False,
-                "error": "Multiple local executors are online. Specify device_id, or call select_default_executor_for_current_session first.",
-                "requires_device_id": True,
-                "tool_name": function_name,
-                "required_capabilities": required_caps,
-                "available_executors": [
-                    {
-                        "device_id": ex.get("device_id"),
-                        "device_name": ex.get("device_name"),
-                        "capabilities": ex.get("capabilities", []),
-                        "workspace_skills": _normalize_workspace_skills_list(ex.get("workspace_skills")),
-                        "workspace_root": ex.get("workspace_root", ""),
-                        "updated_at": ex.get("updated_at", ""),
-                        "last_heartbeat_at": ex.get("last_heartbeat_at", ""),
-                    }
-                    for ex in online_executors
-                ],
-                "hint": "Pass device_id on this tool call, or set the session default via select_default_executor_for_current_session(device_id=...).",
-            }
-
-        resolved = None
-        if requested_executor_id:
-            resolved = _resolve_executor_id(user_id, requested_executor_id)
-            if not resolved.get("ok"):
-                reason = resolved.get("reason")
-                if reason == "ambiguous":
-                    return {
-                        "success": False,
-                        "error": f"Executor selector '{requested_executor_id}' is ambiguous.",
-                        "error_code": "executor_selector_ambiguous",
-                        "requested_device_id": requested_executor_id,
-                        "candidates": resolved.get("candidates") or [],
-                        "hint": "Please pass exact device_id from the candidates list.",
-                    }
-                return {
-                    "success": False,
-                    "error": f"Executor '{requested_executor_id}' is not registered for this user.",
-                    "error_code": "executor_not_registered",
-                    "requested_device_id": requested_executor_id,
-                    "available_device_ids": resolved.get("available_device_ids") or [],
-                    "available_device_names": resolved.get("available_device_names") or [],
-                    "hint": "Use exact device_id (preferred) or a unique device_name.",
-                }
-
-        bound_id = _bound_executor_id_from_conversation(conv_data)
-        if isinstance(resolved, dict) and resolved.get("ok") and resolved.get("device_id"):
-            active_device_id = str(resolved.get("device_id") or "").strip()
-        elif bound_id and bound_id in online_ids:
-            active_device_id = bound_id
-        elif len(online_ids) == 1:
-            active_device_id = online_ids[0]
-        else:
-            active_device_id = ""
-
-        if not active_device_id:
-            return {"success": False, "error": "No online local executor available for this user"}
-
-        executor_key = f"local_executor:{user_id}:{active_device_id}"
-        if not redis_client_user.exists(executor_key):
-            return {
-                "success": False,
-                "error": f"Local executor is offline for device {active_device_id}",
-                "error_code": "executor_offline",
-                "device_id": active_device_id,
-            }
-
-        # 能力校验：执行端必须声明具备该工具所需的 capabilities
-        try:
-            executor_data = json.loads(redis_client_user.get(executor_key))
-        except Exception:
-            executor_data = {}
-        if not isinstance(executor_data, dict):
-            executor_data = {}
-        executor_state = _executor_online_state(executor_data)
-        if not executor_state.get("online"):
-            return {
-                "success": False,
-                "error": f"Local executor is offline for device {active_device_id}",
-                "executor_state": executor_state,
-            }
-        executor_caps = executor_data.get("capabilities") if isinstance(executor_data, dict) else []
-        if not isinstance(executor_caps, list):
-            executor_caps = []
-
-        missing = [cap for cap in required_caps if cap not in executor_caps]
-        if missing:
-            return {
-                "success": False,
-                "error": f"Local executor {active_device_id} missing capabilities: {missing}",
-                "device_id": active_device_id,
-                "required_capabilities": required_caps,
-                "executor_capabilities": executor_caps,
-            }
-
-        task_id = uuid.uuid4().hex
-        # Phase 5.C：把 tool_call_id → {task_id, device_id} 映射写进 pending_tool_calls hash，让
-        # reload 后 step 0 resume 能用 messages 里 tool_call_id 反查到旧 task_id 复用。
-        try:
-            _tc_id_for_record = str(getattr(tool_call, "id", "") or "")
-            if _tc_id_for_record:
-                _pending_tool_calls_record_dispatch(
-                    user_id=user_id,
-                    conversation_id=conversation_id,
-                    tool_call_id=_tc_id_for_record,
-                    task_id=task_id,
-                    tool_name=function_name,
-                    device_id=active_device_id,
-                )
-        except Exception as _record_e:
-            logger.warning(f"_pending_tool_calls_record_dispatch failed: {_record_e}")
-        args = arguments if isinstance(arguments, dict) else {}
-        args = _apply_llm_default_timeouts_for_local_tools(function_name, args)
-
-        if function_name == "install_skill_on_executor":
-            prep = await _flops_prepare_local_install_skill(user_id=user_id, arguments=args)
-            if not prep.get("success"):
-                return {
-                    "success": False,
-                    "error": _skill_install_prep_error_detail(prep.get("error") or "Skill install preparation failed"),
-                }
-            inner_args = prep.get("inner_arguments")
-            if not isinstance(inner_args, dict):
-                return {"success": False, "error": "Internal error: missing inner_arguments for skill install"}
-            timeout_seconds = _tool_wait_timeout_seconds("_flops_install_skill_extract", inner_args)
-            result = await _send_run_tool_and_wait_stream(
-                user_id=user_id,
-                device_id=active_device_id,
-                task_id=task_id,
-                tool_name="_flops_install_skill_extract",
-                arguments=inner_args,
-                stream_sink=stream_sink,
-                timeout_seconds=timeout_seconds,
-                conversation_id=conversation_id,
-            )
-            if isinstance(result, dict) and result.get("ok") is True and conversation_id:
-                try:
-                    slug_i = _normalize_clawhub_skill_slug(_coalesce_skill_slug_argument(args))
-                    if not slug_i:
-                        slug_i = _normalize_clawhub_skill_slug(inner_args.get("slug"))
-                    rel_i = str(result.get("extract_to_relative") or "").strip()
-                    if slug_i and active_device_id:
-                        if not rel_i:
-                            rel_i = _flops_default_skill_install_relative(slug_i)
-                        _conversation_skill_catalog_upsert_after_install(
-                            user_id,
-                            conversation_id,
-                            device_id=active_device_id,
-                            skill_slug=slug_i,
-                            extract_to_relative=rel_i,
-                        )
-                        try:
-                            _src_rec = inner_args.get("skill_source_record")
-                            _executor_redis_merge_workspace_skill(
-                                user_id,
-                                active_device_id,
-                                skill_slug=slug_i,
-                                skill_md_relative=rel_i,
-                                skill_source=_src_rec if isinstance(_src_rec, dict) else None,
-                                replace_skill_source=True,
-                            )
-                        except Exception as _e2:
-                            logger.warning("workspace_skills redis merge after install failed: %s", _e2)
-                except Exception as _e:
-                    logger.warning("skill catalog upsert after install failed: %s", _e)
-        elif function_name == "invoke_skill_on_executor":
-            slug_inv = _normalize_clawhub_skill_slug(_coalesce_skill_slug_argument(args))
-            if not slug_inv:
-                return {"success": False, "error": "Invalid or missing skill_slug"}
-            inner_inv: Dict[str, Any] = {"skill_slug": slug_inv}
-            srp_inv = args.get("skills_relative_path")
-            if srp_inv is not None and str(srp_inv).strip():
-                inner_inv["skills_relative_path"] = str(srp_inv).strip()
-            timeout_inv = _tool_wait_timeout_seconds("_flops_invoke_skill_prepare", inner_inv)
-            result = await _send_run_tool_and_wait_stream(
-                user_id=user_id,
-                device_id=active_device_id,
-                task_id=task_id,
-                tool_name="_flops_invoke_skill_prepare",
-                arguments=inner_inv,
-                stream_sink=stream_sink,
-                timeout_seconds=timeout_inv,
-                conversation_id=conversation_id,
-            )
-            if not isinstance(result, dict) or result.get("ok") is not True:
-                return result if isinstance(result, dict) else {"success": False, "error": "invoke_skill_on_executor failed"}
-            pkgs_raw = result.get("open_tool_packages") or []
-            pkgs_v = [p for p in pkgs_raw if isinstance(p, str) and _valid_skill_overlay_package_path(p)]
-            body_v = str(result.get("body") or "")
-            args_opt = args.get("args")
-            args_str_v = str(args_opt).strip() if args_opt is not None else ""
-            if conversation_id:
-                try:
-                    _conversation_apply_invoke_skill(
-                        user_id,
-                        conversation_id,
-                        device_id=active_device_id,
-                        skill_slug=slug_inv,
-                        skill_md_relative=str(result.get("skill_md_relative") or ""),
-                        open_tool_packages=pkgs_v,
-                        body=body_v,
-                        args_optional=args_str_v,
-                    )
-                except Exception as _e:
-                    logger.warning("apply invoke_skill conversation update failed: %s", _e)
-            try:
-                _record_executor_memory_success(
-                    user_id=user_id,
-                    device_id=active_device_id,
-                    tool_name=function_name,
-                    required_capabilities=required_caps,
-                )
-            except Exception:
-                pass
-            return {
-                "ok": True,
-                "success": True,
-                "skill_slug": slug_inv,
-                "opened_tool_packages": pkgs_v,
-                "skill_md_relative": result.get("skill_md_relative"),
-                "body_char_count": result.get("body_char_count"),
-                "message": "初稿已注入：可见性+SKILL 已进会话，overlay 已合入。对「辅文即核心」类技能，建议紧接着用技能根相对路径做 local_list_files，再按正文读 1 若干份关键辅件，再作面向用户的一句话收尾；本返回≠已读完所有辅文。",
-            }
-        elif function_name == "transfer_skill_to_global":
-            # 读取本地 SKILL.md → AI 评估 is_pure_prompt → 写入用户全局 Redis
-            slug_tr = _normalize_clawhub_skill_slug(_coalesce_skill_slug_argument(args))
-            if not slug_tr:
-                return {"success": False, "error": "Invalid or missing skill_slug"}
-            inner_tr: Dict[str, Any] = {"skill_slug": slug_tr}
-            srp_tr = args.get("skills_relative_path")
-            if srp_tr is not None and str(srp_tr).strip():
-                inner_tr["skills_relative_path"] = str(srp_tr).strip()
-            # 1. 向 executor 读取 SKILL.md 正文（复用 _flops_invoke_skill_prepare）
-            timeout_tr = _tool_wait_timeout_seconds("_flops_invoke_skill_prepare", inner_tr)
-            read_result = await _send_run_tool_and_wait_stream(
-                user_id=user_id,
-                device_id=active_device_id,
-                task_id=task_id,
-                tool_name="_flops_invoke_skill_prepare",
-                arguments=inner_tr,
-                stream_sink=stream_sink,
-                timeout_seconds=timeout_tr,
-                conversation_id=conversation_id,
-            )
-            if not isinstance(read_result, dict) or read_result.get("ok") is not True:
-                return {
-                    "success": False,
-                    "error": "Failed to read SKILL.md from executor. Is the skill installed?",
-                    "executor_result": read_result if isinstance(read_result, dict) else {},
-                }
-            skill_body_tr = str(read_result.get("body") or "").strip()
-            if not skill_body_tr:
-                return {"success": False, "error": "SKILL.md on executor is empty or unreadable"}
-            # 2. 检查是否与 native skill 同名（云端禁止覆盖 native）
-            if skill_system.native.is_native_slug(slug_tr):
-                return {
-                    "success": False,
-                    "error": f"Cannot install global skill with native skill name '{slug_tr}'. Native skills are reserved by the platform.",
-                    "error_code": "native_slug_conflict",
-                    "slug": slug_tr,
-                }
-            # 3. AI 评估纯提示词
-            if stream_sink:
-                try:
-                    stream_sink({"set": {"status_text": f"正在评估技能「{slug_tr}」是否为纯提示词技能..."}})
-                except Exception:
-                    pass
-            purity = await skill_system.purity_eval.evaluate_skill_purity(skill_body_tr)
-            if not purity.get("is_pure_prompt"):
-                return {
-                    "success": False,
-                    "error": "This skill cannot be transferred to global: it requires local tools or scripts.",
-                    "error_code": "not_pure_prompt",
-                    "is_pure_prompt": False,
-                    "purity_confidence": purity.get("confidence"),
-                    "purity_reasoning": purity.get("reasoning"),
-                    "detected_local_dependencies": purity.get("detected_local_dependencies", []),
-                    "hint": "Only pure-prompt skills (no local executables/files required) can be installed globally. Use invoke_skill_on_executor to use this skill locally.",
-                }
-            # 4. 写入用户全局 Redis
-            if not redis_client_user:
-                return {"success": False, "error": "Redis unavailable for global skill storage"}
-            # 从 executor 数据获取 skill_source（如果有）
-            write_result = skill_system.user_global.write_global_skill(
-                redis_client_user,
-                user_id,
-                slug_tr,
-                skill_md_body=skill_body_tr,
-                is_pure_prompt=True,
-                purity_reasoning=str(purity.get("reasoning") or ""),
-                purity_confidence=str(purity.get("confidence") or "high"),
-                detected_local_dependencies=purity.get("detected_local_dependencies", []),
-                source={"source": "transfer", "device_id": active_device_id},
-                description="",
-            )
-            if not write_result.get("success"):
-                return {"success": False, "error": f"Failed to save global skill: {write_result.get('error')}"}
-            return {
-                "ok": True,
-                "success": True,
-                "skill_slug": slug_tr,
-                "is_pure_prompt": True,
-                "purity_confidence": purity.get("confidence"),
-                "purity_reasoning": purity.get("reasoning"),
-                "installed_at": write_result.get("installed_at"),
-                "message": f"技能「{slug_tr}」已成功转移为全局安装。现在可以用 invoke_skill(skill_slug=\"{slug_tr}\") 在任何设备上激活它。",
-            }
-        elif function_name in SUBAGENT_TOOL_NAMES:
-            # 统一 subagent → 翻译成执行端真实工具(run_*_agent / *_list_sessions)，复用全部
-            # 流式/安全门/agent_blocks/结果处理机制。get/stop 或未知类型在 Phase 1a 未落地。
-            exec_tool, exec_args = _subagent_translate_to_executor(function_name, args)
-            if not exec_tool:
-                _at = _subagent_agent_type(args)
-                if function_name in ("subagent_get_session", "subagent_stop"):
-                    return {
-                        "success": False,
-                        "error": f"{function_name} 尚未在该执行端落地（需升级到支持的 core beta 后可用）。",
-                        "agent_type": _at,
-                    }
-                return {
-                    "success": False,
-                    "error": f"未知或不支持的 subagent agent_type: {_at!r}。当前支持: {sorted(SUBAGENT_TYPES.keys())}。",
-                    "agent_type": _at,
-                    "supported_agent_types": sorted(SUBAGENT_TYPES.keys()),
-                }
-            exec_args = _apply_llm_default_timeouts_for_local_tools(exec_tool, exec_args)
-            _sub_timeout = _tool_wait_timeout_seconds(exec_tool, exec_args)
-            result = await _send_run_tool_and_wait_stream(
-                user_id=user_id,
-                device_id=active_device_id,
-                task_id=task_id,
-                tool_name=exec_tool,
-                arguments=exec_args,
-                stream_sink=stream_sink,
-                timeout_seconds=_sub_timeout,
-                conversation_id=conversation_id,
-            )
-            if isinstance(result, dict):
-                result.setdefault("agent_type", _subagent_agent_type(args))
-            if not (isinstance(result, dict) and result.get("success") is False and result.get("error")):
-                try:
-                    _record_executor_memory_success(
-                        user_id=user_id,
-                        device_id=active_device_id,
-                        tool_name=function_name,
-                        required_capabilities=required_caps,
-                    )
-                except Exception:
-                    pass
-            _augment_local_result_with_executor(result, function_name, user_id, active_device_id)
-            return result
-        else:
-            if function_name == "local_exec_command":
-                # env profile（conda_env / conda_prefix / venv）：先做**统一的输入校验**，两条路径都过一遍；
-                # 再按执行端能力分叉：
-                #   - 有 capability `executor.command.env_profile`（新版执行端）：透传，让执行端按 sys.platform 自行包装
-                #     （命名权威、venv 跨平台更可靠）；敏感命令扫描作用在原始 command 上。
-                #   - 无该 capability（旧版执行端）：服务端就地包装并剥离字段，保持旧 payload 兼容；敏感命令扫描作用在
-                #     包装后的 command 上（避免 agent 用 conda run 前缀绕过审查）。
-                _env_profile_err = _validate_local_exec_env_profile_args(args)
-                if _env_profile_err:
-                    return {
-                        "success": False,
-                        "error": _env_profile_err,
-                        "tool_name": function_name,
-                    }
-                # 本机没 conda（cap 缺失）→ 即便旧会话里留存了 conda_env/conda_prefix 也要丢弃，防止下发失败命令。
-                # 与 FlopsDesktop 端 `_apply_local_exec_env_profile_wrap` 的兜底语义一致：按「当前默认环境」跑。
-                # 新会话里 schema 本就不含这两个字段，所以此 drop 一般不会生效，只是防御 regen / history 等边界场景。
-                if _LOCAL_EXEC_CONDA_CAPABILITY not in (executor_caps or []):
-                    if args.get("conda_env") or args.get("conda_prefix"):
-                        args = dict(args)
-                        args.pop("conda_env", None)
-                        args.pop("conda_prefix", None)
-                # 同样防御：执行端没声明 wsl cap 就丢弃 use_wsl=true（旧 executor 不识别会忽略，
-                # 但 schema 漂移 / 历史 args 重放等场景仍可能带进来；执行端侧也会按 sys.platform 兜底）。
-                if _LOCAL_EXEC_WSL_CAPABILITY not in (executor_caps or []):
-                    if args.get("use_wsl") or args.get("wsl"):
-                        args = dict(args)
-                        args.pop("use_wsl", None)
-                        args.pop("wsl", None)
-                if not _executor_supports_env_profile(executor_caps):
-                    args, _env_profile_err = _wrap_local_exec_command_with_env_profile(args, executor_data)
-                    if _env_profile_err:
-                        return {
-                            "success": False,
-                            "error": _env_profile_err,
-                            "tool_name": function_name,
-                        }
-            if function_name == "local_exec_command" and not bool(args.get("__double_check_approved")):
-                _cmd_line = str(args.get("command") or "").strip()
-                if _server_local_exec_invokes_cmd_exe(_cmd_line):
-                    return {
-                        "ok": False,
-                        "success": False,
-                        "error": (
-                            "Windows 执行端禁止通过 cmd.exe（如 cmd /c、cmd /k）执行命令："
-                            "本机实际由 PowerShell 脚本承载，cmd 式引号/转义与 PowerShell 规则冲突，曾导致路径解析错误等严重事故。"
-                            "请改写为纯 PowerShell 语句（勿再包一层 cmd）；删除文件或目录请优先使用 local_delete 工具。"
-                        ),
-                        "blocked_reason": "windows_cmd_invocation_not_allowed",
-                        "policy_hint": (
-                            "示例：用 `Remove-Item -LiteralPath 'D:\\path\\dir' -Recurse -Force` 代替 `cmd /c rmdir /s /q ...`；"
-                            "路径用单引号 LiteralPath，避免在双引号里使用 `\\\"`。"
-                        ),
-                        "command": _cmd_line,
-                        "cwd": str(args.get("cwd") or "").strip(),
-                    }
-                # 自我后台化拦截：Windows PowerShell 的 `&` 是调用运算符，仅 Unix 语义
-                # （非 Windows 执行端，或 Windows 上走 WSL/bash）时检查。
-                _unix_shell_semantics = (
-                    _detect_executor_os_kind(executor_data) != "windows"
-                    or bool(args.get("use_wsl") or args.get("wsl"))
-                )
-                if _unix_shell_semantics and _server_local_exec_self_daemonizes(
-                    _cmd_line, bool(args.get("background"))
-                ):
-                    return {
-                        "ok": False,
-                        "success": False,
-                        "error": (
-                            "命令把真实工作进程甩到了后台自我脱管（`nohup ... &` / `setsid` / 末尾 `&`）："
-                            "被跟踪的外层 shell 会立刻退出（任务卡 0 秒显示完成），真正的工作进程脱离任务注册表——"
-                            "后台任务面板看不到、local_task_stop 停不掉、结束时也不会有【后台任务完成】通知。请改写后重试。"
-                        ),
-                        "blocked_reason": "self_daemonizing_command_untracked",
-                        "policy_hint": (
-                            "长时命令请用 background=true 并**去掉** nohup/`&`/setsid——执行端会自动脱离对话托管进程、"
-                            "单独落日志、结束时回【后台任务完成】消息。需要自定义日志路径直接 `> /path/to/xx.log 2>&1` "
-                            "重定向即可（不加 `&`）。若是想并行多个子命令后统一收口，保留 `wait` 收尾即不会被拦。"
-                        ),
-                        "command": _cmd_line,
-                        "cwd": str(args.get("cwd") or "").strip(),
-                    }
-                _cwd_line = str(args.get("cwd") or "").strip()
-                _wr_for_sandbox = str(executor_data.get("workspace_root") or "").strip()
-                # 工作区 tmp/temp 下或 command 内仅含 WR/tmp|WR/temp 绝对路径时预先放行；对 agent 的文案只提 tmp/
-                _srv_matched = (
-                    []
-                    if _should_skip_local_exec_sensitive_scan(_cwd_line, _cmd_line, _wr_for_sandbox or None)
-                    else _scan_sensitive_local_exec_command(_cmd_line)
-                )
-                if _srv_matched:
-                    _srv_high = any(str(x.get("risk")) == "high" for x in _srv_matched)
-                    _srv_decision = "need_confirm_after_warning"
-                    _srv_advice = (
-                        "High-risk command detected. Verify target scope before approving execution."
-                        if _srv_high
-                        else "Potentially destructive command detected. Confirm intent before execution."
-                    )
-                    return {
-                        "ok": False,
-                        "requires_double_check": True,
-                        "decision": _srv_decision,
-                        "reason": "Server policy requires safety review before running this command.",
-                        "advice": _srv_advice,
-                        "command": _cmd_line,
-                        "cwd": str(args.get("cwd") or "").strip(),
-                        "matched_rules": _srv_matched,
-                    }
-            if stream_sink and function_name == "local_exec_command":
-                try:
-                    stream_sink(
-                        {
-                            "set": {
-                                "executor_timeout_seconds": _executor_effective_timeout_seconds_local_exec(args),
-                            }
-                        }
-                    )
-                except Exception:
-                    pass
-            timeout_seconds = _tool_wait_timeout_seconds(function_name, args)
-            # 后台命令：随 run_tool 下发本会话/agent 的 K_user-包裹密钥 blob，供 executor 在
-            # 任务完成时算 k_conv_wire/k_agent_wire，让服务端能为加密对话自主起 run。
-            _bg_kcb = None
-            _bg_kab = None
-            if function_name == "local_exec_command" and bool(args.get("background")) and conversation_id:
-                _bg_kcb, _bg_kab = _bg_task_key_blobs(user_id, conversation_id)
-            result = await _send_run_tool_and_wait_stream(
-                user_id=user_id,
-                device_id=active_device_id,
-                task_id=task_id,
-                tool_name=function_name,
-                arguments=args,
-                stream_sink=stream_sink,
-                timeout_seconds=timeout_seconds,
-                conversation_id=conversation_id,
-                k_conv_blob=_bg_kcb,
-                k_agent_blob=_bg_kab,
-            )
-        if function_name == "install_skill_on_executor":
-            ex_err = _skill_install_executor_raw_error(result)
-            if ex_err:
-                _, detail = _skill_install_executor_user_message(ex_err)
-                return {"success": False, "error": detail}
-        if result.get("success") is False and result.get("error"):
-            _augment_local_result_with_executor(result, function_name, user_id, active_device_id)
-            return result
-        try:
-            _record_executor_memory_success(
-                user_id=user_id,
-                device_id=active_device_id,
-                tool_name=function_name,
-                required_capabilities=required_caps,
-            )
-        except Exception:
-            pass
-        _augment_local_result_with_executor(result, function_name, user_id, active_device_id)
-        return result
 
     # 非「执行端路由」工具走注册表
     # （local_* / install_skill_on_executor / invoke_skill_on_executor 在上面已 return，不会到这里）
