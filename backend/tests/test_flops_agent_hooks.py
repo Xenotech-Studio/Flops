@@ -114,6 +114,72 @@ def test_finalize_noop_without_run_hooks():
     print("test_finalize_noop_without_run_hooks OK")
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+#  build_request
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _stub(**kw):
+    """Override auto-stubbed server helpers in the exec namespace."""
+    _NS.update(kw)
+
+
+_BR_STUBS = dict(
+    _maybe_apply_dashscope_context_cache=lambda msgs, m: msgs,
+    wire_assistant_messages_for_model=lambda m, msgs: msgs,
+    _strip_image_url_parts_for_nonvision_model=lambda msgs, m: msgs,
+    _balance_tool_calls_for_wire=lambda msgs: msgs,
+    _write_llm_request_log=lambda **k: None,
+    stream_extra_kwargs_for_usage=lambda m: {},
+    _get_model_vision_capabilities=lambda m: {},
+    thinking_kwargs_smart=lambda m, **k: {},
+    default_thinking_strength_for_model=lambda m, measured=None: "off",
+    get_time_offset=lambda t: "0.0s",
+)
+
+
+def test_build_request_builds_completion_kw():
+    _stub(**_BR_STUBS,
+          _vision_multimodal_step0_should_omit_tools=lambda step, msgs: False,
+          _get_litellm_model_and_kwargs=lambda m: (m, {"temperature": 0.5}))
+    hooks = _FlopsAgentHooks()
+    marks = []
+    tools = [{"type": "function", "function": {"name": "t"}}]
+    ctx = _ctx(
+        model_for_user="gpt-x",
+        available_tools=tools,
+        msgs_before_context_cache=[{"role": "user", "content": "hi"}],
+        request_start_time=0.0,
+        mark_timing=marks.append,
+    )
+    ctx.step = 0
+    kw = _run(hooks.build_request(ctx))
+    assert kw["model"] == "gpt-x"
+    assert kw["stream"] is True
+    assert kw["messages"] == [{"role": "user", "content": "hi"}]
+    assert kw["temperature"] == 0.5
+    assert kw["tools"] is tools
+    assert ctx.scratch["omit_tools_for_vision"] is False
+    assert ctx.scratch["call_messages"] == [{"role": "user", "content": "hi"}]
+    assert ctx.scratch["request_params"]["model"] == "gpt-x"
+    assert marks == ["completion_kw_built"]  # timing marker fired once
+    print("test_build_request_builds_completion_kw OK")
+
+
+def test_build_request_omits_tools_for_vision_step0():
+    _stub(**_BR_STUBS,
+          _vision_multimodal_step0_should_omit_tools=lambda step, msgs: True,
+          _get_litellm_model_and_kwargs=lambda m: (m, {}))
+    hooks = _FlopsAgentHooks()
+    ctx = _ctx(model_for_user="gpt-v", available_tools=[{"x": 1}],
+               msgs_before_context_cache=[{"role": "user", "content": "img"}],
+               request_start_time=0.0)
+    ctx.step = 0
+    kw = _run(hooks.build_request(ctx))
+    assert "tools" not in kw  # vision step-0 omits tools
+    assert ctx.scratch["omit_tools_for_vision"] is True
+    print("test_build_request_omits_tools_for_vision_step0 OK")
+
+
 _TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
 
 if __name__ == "__main__":
