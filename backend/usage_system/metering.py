@@ -194,6 +194,7 @@ def build_llm_call_meta(
     step: Optional[int] = None,
     duration_s: Optional[float] = None,
     request_params: Optional[Mapping[str, Any]] = None,
+    time_to_first_token_ms: Optional[int] = None,
 ) -> Dict[str, Any]:
     """单次 LLM 调用（agent loop 里的一步）的精简元信息。
 
@@ -232,6 +233,11 @@ def build_llm_call_meta(
     if duration_s is not None:
         try:
             meta["duration_ms"] = int(round(float(duration_s) * 1000))
+        except (TypeError, ValueError):
+            pass
+    if time_to_first_token_ms is not None:
+        try:
+            meta["time_to_first_token_ms"] = int(time_to_first_token_ms)
         except (TypeError, ValueError):
             pass
     # 请求参数（白名单过滤，不落 messages/api_key 等敏感字段）

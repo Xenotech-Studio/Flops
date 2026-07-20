@@ -20480,6 +20480,7 @@ async def chat_stream(
                             step=step + 1,
                             duration_s=step_duration,
                             request_params=_request_params,
+                            time_to_first_token_ms=_step_timings.get("first_stream_chunk"),
                         )
                         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 流式调用完成，耗时: {step_duration:.2f}秒，收到 {chunk_count} 个文本chunks")
                     
