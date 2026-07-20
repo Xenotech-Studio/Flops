@@ -2622,6 +2622,9 @@ class _FlopsToolExecutor:
 
 _flops_tool_executor = _FlopsToolExecutor()
 
+# 与前端手动停止文案一致（须与 generate_response 内同名闭包常量保持一致）。
+_CHAT_INTERRUPT_MARK = "[用户手动打断回复]"
+
 
 class _FlopsAgentHooks(NoOpHooks):
     """Product agent-loop hooks (flops_agent.hooks.AgentHooks).
@@ -3257,6 +3260,23 @@ class _FlopsAgentHooks(NoOpHooks):
                 return TurnDecision.keep_going()
 
         return TurnDecision.auto()
+
+    # ── lifecycle: on_cancelled (interrupt collateral) ──
+    async def on_cancelled(self, ctx) -> None:
+        """Cancel collateral: append the interrupt mark + persist the snapshot.
+
+        1:1 with the step-top cancel block: append a '[用户手动打断回复]' assistant
+        turn to messages + llm_messages, then persist via
+        run_hooks.persist_after_interrupt (the loop yields the Cancelled event
+        and returns).  conversation + run_hooks come from ctx.scratch.  Pure
+        addition — not yet wired.
+        """
+        run_hooks = ctx.scratch.get("run_hooks")
+        conversation = ctx.scratch.get("conversation", {})
+        ctx.messages.append({"role": "assistant", "content": _CHAT_INTERRUPT_MARK})
+        ctx.llm_messages.append({"role": "assistant", "content": _CHAT_INTERRUPT_MARK})
+        if run_hooks is not None:
+            run_hooks.persist_after_interrupt(conversation, ctx.messages)
 
 
 _flops_hooks = _FlopsAgentHooks()

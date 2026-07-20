@@ -276,6 +276,32 @@ def test_on_turn_end_no_work_is_auto():
     print("test_on_turn_end_no_work_is_auto OK")
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+#  on_cancelled
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_on_cancelled_appends_mark_and_persists():
+    _stub(_CHAT_INTERRUPT_MARK="[用户手动打断回复]")
+    hooks = _FlopsAgentHooks()
+    run_hooks = MagicMock()
+    conv = {"id": "c1"}
+    ctx = _ctx(run_hooks=run_hooks, conversation=conv)
+    _run(hooks.on_cancelled(ctx))
+    assert ctx.messages == [{"role": "assistant", "content": "[用户手动打断回复]"}]
+    assert ctx.llm_messages == [{"role": "assistant", "content": "[用户手动打断回复]"}]
+    run_hooks.persist_after_interrupt.assert_called_once_with(conv, ctx.messages)
+    print("test_on_cancelled_appends_mark_and_persists OK")
+
+
+def test_on_cancelled_noop_persist_without_run_hooks():
+    _stub(_CHAT_INTERRUPT_MARK="[用户手动打断回复]")
+    hooks = _FlopsAgentHooks()
+    ctx = _ctx()  # no run_hooks
+    _run(hooks.on_cancelled(ctx))  # marks appended, no persist, no crash
+    assert len(ctx.messages) == 1 and len(ctx.llm_messages) == 1
+    print("test_on_cancelled_noop_persist_without_run_hooks OK")
+
+
 _TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
 
 if __name__ == "__main__":
