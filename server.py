@@ -25,7 +25,7 @@ import logging
 import re
 import shlex
 import inspect
-import itertools
+from flops_agent.loop import StepLoop
 from urllib.parse import unquote, urlencode
 
 from common.terminal_normalize import normalize_tool_result_terminal_fields
@@ -19231,12 +19231,7 @@ async def chat_stream(
                 # ask_user_question 答完后置入(含 answers)：下一步不经 LLM 直接替 agent 注入 subagent_continue 把答案喂回。
                 _auto_continue_subagent = None
 
-                for step in itertools.count():
-                    if MAX_STEPS >= 0 and step >= MAX_STEPS:
-                        logger.info(
-                            f"[{request_id}] {get_time_offset(request_start_time)} 已达到最大步数 {MAX_STEPS}，结束工具调用循环"
-                        )
-                        break
+                for step in StepLoop(max_steps=MAX_STEPS).steps():
                     # 每步刷新选用模型：对话级模型可在多轮间切换；同 run 内多步也按当前对话模型累计到 by_model
                     model_for_user = get_conversation_model(user_id, conversation)
                     if is_conversation_cancelled(user_id, conversation_id):
