@@ -8,6 +8,7 @@ import 时注入 kernel 注册表。产品内所有 import 路径（``from tool_
 """
 from flops_agent.tools.registry import (
     ToolContext,
+    ToolRouter,
     kwargs_adapter,
     TOOL_REGISTRY,
     register_tool,
@@ -29,6 +30,7 @@ _kernel_registry.PACKAGE_SYSTEM_PROMPTS.update(PACKAGE_SYSTEM_PROMPTS)
 
 __all__ = [
     "ToolContext",
+    "ToolRouter",
     "kwargs_adapter",
     "TOOL_REGISTRY",
     "register_tool",
