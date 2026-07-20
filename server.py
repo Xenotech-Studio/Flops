@@ -14272,7 +14272,7 @@ async def chat_stream(
                                 _args = _fn.get("arguments") or "{}"
                                 if isinstance(_args, dict):
                                     _args = json.dumps(_args, ensure_ascii=False)
-                                yield f"data: {json.dumps({'type': 'tool_call_ready', 'index': _i, 'name': _name, 'arguments': _args})}\n\n"
+                                yield _ev.ToolCallReady(_i, _name, _args)
                                 await asyncio.sleep(0)
                         
                         def _persist_tool_execution_cancelled_from_slot(
@@ -14408,7 +14408,7 @@ async def chat_stream(
                                     if isinstance(tool_args, str)
                                     else json.dumps(tool_args, ensure_ascii=False)
                                 )
-                                yield f"data: {json.dumps({'type': 'tool_call_ready', 'index': i, 'name': tool_name, 'arguments': tool_args_text}, ensure_ascii=False)}\n\n"
+                                yield _ev.ToolCallReady(i, tool_name, tool_args_text)
                                 await asyncio.sleep(0)
                                 logger.info(
                                     f"[{request_id}] {get_time_offset(request_start_time)} "
@@ -14450,7 +14450,7 @@ async def chat_stream(
                                     "tool_args_malformed": True,
                                     "tool_args_fail_kind": _tool_args_fail_kind or "truncated",
                                 }
-                                yield f"data: {json.dumps({'type': 'tool_call_ready', 'index': i, 'name': tool_name, 'arguments': tool_args_text}, ensure_ascii=False)}\n\n"
+                                yield _ev.ToolCallReady(i, tool_name, tool_args_text)
                                 await asyncio.sleep(0)
                                 logger.warning(
                                     f"[{request_id}] {get_time_offset(request_start_time)} "
@@ -14465,7 +14465,7 @@ async def chat_stream(
                             )
 
                             # 通知前端：该工具开始执行（可切换为旋转态）
-                            yield f"data: {json.dumps({'type': 'tool_call_executing', 'index': i})}\n\n"
+                            yield _ev.ToolExecuting(i)
                             await asyncio.sleep(0)
                             # 发送工具调用开始事件（在工具执行之前发送，让前端立即显示工具调用气泡）
                             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 发送 tool_start 事件: {tool_name}")
@@ -14488,7 +14488,7 @@ async def chat_stream(
                             _acc_partial: Dict[str, Any] = {}
                             if flowdoc_skip_execute:
                                 result = flowdoc_prebuilt_result or {"success": False, "error": "flowdoc coerce internal"}
-                                yield f"data: {json.dumps(_sse_tool_result_chunk_payload(i, {'set': {}}), ensure_ascii=False)}\n\n"
+                                yield _ev.ToolResultDelta(i, {'set': {}})
                                 await asyncio.sleep(0)
                             else:
                                 # 统一传输层（见「工具流式：封装边界」）；中间 chunk 仅当 handler 调用 stream_sink
@@ -14522,7 +14522,7 @@ async def chat_stream(
                                     return r
 
                                 task = asyncio.create_task(_run_streaming_tool())
-                                yield f"data: {json.dumps(_sse_tool_result_chunk_payload(i, {'set': {}}), ensure_ascii=False)}\n\n"
+                                yield _ev.ToolResultDelta(i, {'set': {}})
                                 await asyncio.sleep(0)
                                 while True:
                                     try:
@@ -14539,7 +14539,7 @@ async def chat_stream(
                                     if delta is None:
                                         break
                                     _merge_tool_result_chunk_delta(_acc_partial, delta)
-                                    yield f"data: {json.dumps(_sse_tool_result_chunk_payload(i, delta), ensure_ascii=False)}\n\n"
+                                    yield _ev.ToolResultDelta(i, delta)
                                     await asyncio.sleep(0)
                                 try:
                                     result = await task
@@ -15046,7 +15046,7 @@ async def chat_stream(
                                 result.setdefault("duration_seconds", round(tool_duration, 1))
 
                             # 发送工具调用结果事件（保留原格式供老前端使用）
-                            yield f"data: {json.dumps({'type': 'tool_result', 'tool_name': tool_name, 'result': result, 'index': i})}\n\n"
+                            yield _ev.ToolResult(i, tool_name, result)
                             await asyncio.sleep(0)  # 让出控制权，确保事件立即发送
                             # 通知前端：该工具执行完成（可显示对号）；详情在 tool_result 中
                             _ok = not (isinstance(result, dict) and result.get("error"))
