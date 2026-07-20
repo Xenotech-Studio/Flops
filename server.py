@@ -144,6 +144,10 @@ from tool_system.registry import (
     get_opened_package_prompts,
     TOOL_REGISTRY,
     DOMAIN_INFO,
+    ToolContext,
+    register_unified_handler,
+    get_unified_handler,
+    kwargs_adapter,
 )
 from tool_system.navigation import (
     set_redis_client,
@@ -2649,6 +2653,629 @@ def _auto_resolve_tool_domains_for_execute(
     return td
 
 
+async def _execute_via_executor(
+    tool_call,
+    *,
+    function_name: str,
+    arguments,
+    tool_domains: list,
+    user_id: str,
+    conversation_id: str,
+    stream_sink=None,
+):
+    """执行端路由工具（local_* / install_skill_on_executor / invoke_skill_on_executor 等）的统一入口。
+
+    本函数为 execute_tool 中「执行器路由」块的整体抽取（行为不变）：resume bypass、
+    device 选择/在线/能力校验、skill 与 subagent 特殊 prep、run_tool 下发与流式结果中继。
+    必然 return（执行端路由工具不会落入注册表路径）。
+    """
+    # === Phase 5.C resume bypass ===
+    # 如果当前 tool_call.id 处于 resume 集合（reload 后 step 0 复用 messages 末尾的旧 tool_calls），
+    # 跳过：required_domain / executor 选择 / online 检查 / capability 检查；用 pending_tool_calls
+    # hash 中记录的旧 task_id + 旧 device_id 直接调 _send_run_tool_and_wait_stream。executor 端
+    # 通过 outbox replay 把上次的结果送回（或者工具还在跑、跑完后直接送）。
+    _resume_tc_id = str(getattr(tool_call, "id", "") or "")
+    if _resume_tc_id and _resume_tc_id in _executor_resume_tool_call_ids.get():
+        recovered = _pending_tool_calls_lookup_for_resume(user_id, conversation_id, _resume_tc_id)
+        if recovered and recovered.get("task_id") and recovered.get("device_id"):
+            old_task_id = recovered["task_id"]
+            old_device_id = recovered["device_id"]
+            logger.info(
+                f"Phase 5.C resume bypass: function_name={function_name} tool_call_id={_resume_tc_id} "
+                f"reusing task_id={old_task_id} device_id={old_device_id}"
+            )
+            # 复用旧 task_id（让 _send_run_tool_and_wait_stream 在 ContextVar 中识别为 resume）
+            _resume_args = arguments if isinstance(arguments, dict) else {}
+            _resume_args = _apply_llm_default_timeouts_for_local_tools(function_name, _resume_args)
+            _resume_timeout = _tool_wait_timeout_seconds(function_name, _resume_args)
+            return await _send_run_tool_and_wait_stream(
+                user_id=user_id,
+                device_id=old_device_id,
+                task_id=old_task_id,
+                tool_name=function_name,
+                arguments=_resume_args,
+                stream_sink=stream_sink,
+                timeout_seconds=_resume_timeout,
+                conversation_id=conversation_id,
+            )
+        else:
+            # hash 里没找到 task_id（边界情况：reload 命中"消息已 save 但 hash 还没写 task_id"窗口），
+            # 退化到正常路径——LLM 段已被 skip，但此处 fall-through 让 normal dispatch 跑：
+            # 重新生成 task_id + 通过 ws 发 run_tool。executor 端如果之前已收到过同 tool_call.id 的
+            # run_tool（不太可能，因为 server 没机会发），走重复执行风险；目前接受此小窗口。
+            logger.warning(
+                f"Phase 5.C resume bypass: tool_call_id={_resume_tc_id} no task_id in hash, fallback to normal dispatch"
+            )
+
+    required_domain = _required_domain_for_local_executor_tool(function_name)
+    if required_domain and required_domain not in (tool_domains or []):
+        pkg_info = DOMAIN_INFO.get(required_domain, {})
+        pkg_name = pkg_info.get("name") or required_domain
+        return {
+            "success": False,
+            "error": f"使用工具 {function_name} 前，请先调用 open_tool_packages 打开对应工具包。",
+            "required_package_path": required_domain,
+            "required_package_name": pkg_name,
+            "hint": f"先调用 open_tool_packages(package_paths=[\"{required_domain}\"]) 打开「{pkg_name}」后再重试。",
+        }
+
+    conv_key = f"conversation:{user_id}:{conversation_id}"
+    if not redis_client_user.exists(conv_key):
+        return {"success": False, "error": "Conversation not found while executing local tool"}
+
+    conv_data = json.loads(redis_client_user.get(conv_key))
+    if not isinstance(conv_data, dict):
+        conv_data = {}
+    requested_executor_id = ""
+    if isinstance(arguments, dict):
+        requested_executor_id = str(arguments.get("device_id") or "").strip()
+
+    online_executors = _list_online_local_executors(user_id)
+    online_ids = _online_executor_device_ids(online_executors)
+    required_caps = _subagent_required_caps(function_name, arguments)
+
+    # subagent_continue / subagent_get_session：未显式给 device_id 时，按 session_id 反查其所属执行端。
+    # claude/cursor 的 session 只存在于建它的那台机——自动路由过去，避免多执行端在线时白白报 requires_device_id，
+    # 也避免被路由到没有该 session 的别的机器上失败。
+    if (
+        not requested_executor_id
+        and function_name in ("subagent_continue", "subagent_get_session")
+        and isinstance(arguments, dict)
+    ):
+        _sid = str(arguments.get("session_id") or "").strip()
+        if _sid:
+            _owner = _subagent_session_device(user_id, _sid)
+            if _owner and _owner in online_ids:
+                requested_executor_id = _owner
+                arguments["device_id"] = _owner  # 写回，保证后续 translate/执行端拿到一致 device_id
+                logger.info(
+                    f"[subagent] {function_name} 按 session {_sid[:8]} 反查到执行端 {_owner}，自动路由（无需指定 device_id）"
+                )
+            elif _owner and _owner not in online_ids:
+                return {
+                    "success": False,
+                    "error": f"会话 {_sid} 所属执行端 {_owner} 当前离线，无法续接/查看；请等它上线，或换用其它会话。",
+                    "error_code": "subagent_session_executor_offline",
+                    "session_id": _sid,
+                    "owner_device_id": _owner,
+                    "tool_name": function_name,
+                }
+
+    if len(online_executors) > 1 and not _has_local_tool_default_target(
+        conv_data=conv_data,
+        online_executors=online_executors,
+        requested_executor_id=requested_executor_id,
+    ):
+        return {
+            "success": False,
+            "error": "Multiple local executors are online. Specify device_id, or call select_default_executor_for_current_session first.",
+            "requires_device_id": True,
+            "tool_name": function_name,
+            "required_capabilities": required_caps,
+            "available_executors": [
+                {
+                    "device_id": ex.get("device_id"),
+                    "device_name": ex.get("device_name"),
+                    "capabilities": ex.get("capabilities", []),
+                    "workspace_skills": _normalize_workspace_skills_list(ex.get("workspace_skills")),
+                    "workspace_root": ex.get("workspace_root", ""),
+                    "updated_at": ex.get("updated_at", ""),
+                    "last_heartbeat_at": ex.get("last_heartbeat_at", ""),
+                }
+                for ex in online_executors
+            ],
+            "hint": "Pass device_id on this tool call, or set the session default via select_default_executor_for_current_session(device_id=...).",
+        }
+
+    resolved = None
+    if requested_executor_id:
+        resolved = _resolve_executor_id(user_id, requested_executor_id)
+        if not resolved.get("ok"):
+            reason = resolved.get("reason")
+            if reason == "ambiguous":
+                return {
+                    "success": False,
+                    "error": f"Executor selector '{requested_executor_id}' is ambiguous.",
+                    "error_code": "executor_selector_ambiguous",
+                    "requested_device_id": requested_executor_id,
+                    "candidates": resolved.get("candidates") or [],
+                    "hint": "Please pass exact device_id from the candidates list.",
+                }
+            return {
+                "success": False,
+                "error": f"Executor '{requested_executor_id}' is not registered for this user.",
+                "error_code": "executor_not_registered",
+                "requested_device_id": requested_executor_id,
+                "available_device_ids": resolved.get("available_device_ids") or [],
+                "available_device_names": resolved.get("available_device_names") or [],
+                "hint": "Use exact device_id (preferred) or a unique device_name.",
+            }
+
+    bound_id = _bound_executor_id_from_conversation(conv_data)
+    if isinstance(resolved, dict) and resolved.get("ok") and resolved.get("device_id"):
+        active_device_id = str(resolved.get("device_id") or "").strip()
+    elif bound_id and bound_id in online_ids:
+        active_device_id = bound_id
+    elif len(online_ids) == 1:
+        active_device_id = online_ids[0]
+    else:
+        active_device_id = ""
+
+    if not active_device_id:
+        return {"success": False, "error": "No online local executor available for this user"}
+
+    executor_key = f"local_executor:{user_id}:{active_device_id}"
+    if not redis_client_user.exists(executor_key):
+        return {
+            "success": False,
+            "error": f"Local executor is offline for device {active_device_id}",
+            "error_code": "executor_offline",
+            "device_id": active_device_id,
+        }
+
+    # 能力校验：执行端必须声明具备该工具所需的 capabilities
+    try:
+        executor_data = json.loads(redis_client_user.get(executor_key))
+    except Exception:
+        executor_data = {}
+    if not isinstance(executor_data, dict):
+        executor_data = {}
+    executor_state = _executor_online_state(executor_data)
+    if not executor_state.get("online"):
+        return {
+            "success": False,
+            "error": f"Local executor is offline for device {active_device_id}",
+            "executor_state": executor_state,
+        }
+    executor_caps = executor_data.get("capabilities") if isinstance(executor_data, dict) else []
+    if not isinstance(executor_caps, list):
+        executor_caps = []
+
+    missing = [cap for cap in required_caps if cap not in executor_caps]
+    if missing:
+        return {
+            "success": False,
+            "error": f"Local executor {active_device_id} missing capabilities: {missing}",
+            "device_id": active_device_id,
+            "required_capabilities": required_caps,
+            "executor_capabilities": executor_caps,
+        }
+
+    task_id = uuid.uuid4().hex
+    # Phase 5.C：把 tool_call_id → {task_id, device_id} 映射写进 pending_tool_calls hash，让
+    # reload 后 step 0 resume 能用 messages 里 tool_call_id 反查到旧 task_id 复用。
+    try:
+        _tc_id_for_record = str(getattr(tool_call, "id", "") or "")
+        if _tc_id_for_record:
+            _pending_tool_calls_record_dispatch(
+                user_id=user_id,
+                conversation_id=conversation_id,
+                tool_call_id=_tc_id_for_record,
+                task_id=task_id,
+                tool_name=function_name,
+                device_id=active_device_id,
+            )
+    except Exception as _record_e:
+        logger.warning(f"_pending_tool_calls_record_dispatch failed: {_record_e}")
+    args = arguments if isinstance(arguments, dict) else {}
+    args = _apply_llm_default_timeouts_for_local_tools(function_name, args)
+
+    if function_name == "install_skill_on_executor":
+        prep = await _flops_prepare_local_install_skill(user_id=user_id, arguments=args)
+        if not prep.get("success"):
+            return {
+                "success": False,
+                "error": _skill_install_prep_error_detail(prep.get("error") or "Skill install preparation failed"),
+            }
+        inner_args = prep.get("inner_arguments")
+        if not isinstance(inner_args, dict):
+            return {"success": False, "error": "Internal error: missing inner_arguments for skill install"}
+        timeout_seconds = _tool_wait_timeout_seconds("_flops_install_skill_extract", inner_args)
+        result = await _send_run_tool_and_wait_stream(
+            user_id=user_id,
+            device_id=active_device_id,
+            task_id=task_id,
+            tool_name="_flops_install_skill_extract",
+            arguments=inner_args,
+            stream_sink=stream_sink,
+            timeout_seconds=timeout_seconds,
+            conversation_id=conversation_id,
+        )
+        if isinstance(result, dict) and result.get("ok") is True and conversation_id:
+            try:
+                slug_i = _normalize_clawhub_skill_slug(_coalesce_skill_slug_argument(args))
+                if not slug_i:
+                    slug_i = _normalize_clawhub_skill_slug(inner_args.get("slug"))
+                rel_i = str(result.get("extract_to_relative") or "").strip()
+                if slug_i and active_device_id:
+                    if not rel_i:
+                        rel_i = _flops_default_skill_install_relative(slug_i)
+                    _conversation_skill_catalog_upsert_after_install(
+                        user_id,
+                        conversation_id,
+                        device_id=active_device_id,
+                        skill_slug=slug_i,
+                        extract_to_relative=rel_i,
+                    )
+                    try:
+                        _src_rec = inner_args.get("skill_source_record")
+                        _executor_redis_merge_workspace_skill(
+                            user_id,
+                            active_device_id,
+                            skill_slug=slug_i,
+                            skill_md_relative=rel_i,
+                            skill_source=_src_rec if isinstance(_src_rec, dict) else None,
+                            replace_skill_source=True,
+                        )
+                    except Exception as _e2:
+                        logger.warning("workspace_skills redis merge after install failed: %s", _e2)
+            except Exception as _e:
+                logger.warning("skill catalog upsert after install failed: %s", _e)
+    elif function_name == "invoke_skill_on_executor":
+        slug_inv = _normalize_clawhub_skill_slug(_coalesce_skill_slug_argument(args))
+        if not slug_inv:
+            return {"success": False, "error": "Invalid or missing skill_slug"}
+        inner_inv: Dict[str, Any] = {"skill_slug": slug_inv}
+        srp_inv = args.get("skills_relative_path")
+        if srp_inv is not None and str(srp_inv).strip():
+            inner_inv["skills_relative_path"] = str(srp_inv).strip()
+        timeout_inv = _tool_wait_timeout_seconds("_flops_invoke_skill_prepare", inner_inv)
+        result = await _send_run_tool_and_wait_stream(
+            user_id=user_id,
+            device_id=active_device_id,
+            task_id=task_id,
+            tool_name="_flops_invoke_skill_prepare",
+            arguments=inner_inv,
+            stream_sink=stream_sink,
+            timeout_seconds=timeout_inv,
+            conversation_id=conversation_id,
+        )
+        if not isinstance(result, dict) or result.get("ok") is not True:
+            return result if isinstance(result, dict) else {"success": False, "error": "invoke_skill_on_executor failed"}
+        pkgs_raw = result.get("open_tool_packages") or []
+        pkgs_v = [p for p in pkgs_raw if isinstance(p, str) and _valid_skill_overlay_package_path(p)]
+        body_v = str(result.get("body") or "")
+        args_opt = args.get("args")
+        args_str_v = str(args_opt).strip() if args_opt is not None else ""
+        if conversation_id:
+            try:
+                _conversation_apply_invoke_skill(
+                    user_id,
+                    conversation_id,
+                    device_id=active_device_id,
+                    skill_slug=slug_inv,
+                    skill_md_relative=str(result.get("skill_md_relative") or ""),
+                    open_tool_packages=pkgs_v,
+                    body=body_v,
+                    args_optional=args_str_v,
+                )
+            except Exception as _e:
+                logger.warning("apply invoke_skill conversation update failed: %s", _e)
+        try:
+            _record_executor_memory_success(
+                user_id=user_id,
+                device_id=active_device_id,
+                tool_name=function_name,
+                required_capabilities=required_caps,
+            )
+        except Exception:
+            pass
+        return {
+            "ok": True,
+            "success": True,
+            "skill_slug": slug_inv,
+            "opened_tool_packages": pkgs_v,
+            "skill_md_relative": result.get("skill_md_relative"),
+            "body_char_count": result.get("body_char_count"),
+            "message": "初稿已注入：可见性+SKILL 已进会话，overlay 已合入。对「辅文即核心」类技能，建议紧接着用技能根相对路径做 local_list_files，再按正文读 1 若干份关键辅件，再作面向用户的一句话收尾；本返回≠已读完所有辅文。",
+        }
+    elif function_name == "transfer_skill_to_global":
+        # 读取本地 SKILL.md → AI 评估 is_pure_prompt → 写入用户全局 Redis
+        slug_tr = _normalize_clawhub_skill_slug(_coalesce_skill_slug_argument(args))
+        if not slug_tr:
+            return {"success": False, "error": "Invalid or missing skill_slug"}
+        inner_tr: Dict[str, Any] = {"skill_slug": slug_tr}
+        srp_tr = args.get("skills_relative_path")
+        if srp_tr is not None and str(srp_tr).strip():
+            inner_tr["skills_relative_path"] = str(srp_tr).strip()
+        # 1. 向 executor 读取 SKILL.md 正文（复用 _flops_invoke_skill_prepare）
+        timeout_tr = _tool_wait_timeout_seconds("_flops_invoke_skill_prepare", inner_tr)
+        read_result = await _send_run_tool_and_wait_stream(
+            user_id=user_id,
+            device_id=active_device_id,
+            task_id=task_id,
+            tool_name="_flops_invoke_skill_prepare",
+            arguments=inner_tr,
+            stream_sink=stream_sink,
+            timeout_seconds=timeout_tr,
+            conversation_id=conversation_id,
+        )
+        if not isinstance(read_result, dict) or read_result.get("ok") is not True:
+            return {
+                "success": False,
+                "error": "Failed to read SKILL.md from executor. Is the skill installed?",
+                "executor_result": read_result if isinstance(read_result, dict) else {},
+            }
+        skill_body_tr = str(read_result.get("body") or "").strip()
+        if not skill_body_tr:
+            return {"success": False, "error": "SKILL.md on executor is empty or unreadable"}
+        # 2. 检查是否与 native skill 同名（云端禁止覆盖 native）
+        if skill_system.native.is_native_slug(slug_tr):
+            return {
+                "success": False,
+                "error": f"Cannot install global skill with native skill name '{slug_tr}'. Native skills are reserved by the platform.",
+                "error_code": "native_slug_conflict",
+                "slug": slug_tr,
+            }
+        # 3. AI 评估纯提示词
+        if stream_sink:
+            try:
+                stream_sink({"set": {"status_text": f"正在评估技能「{slug_tr}」是否为纯提示词技能..."}})
+            except Exception:
+                pass
+        purity = await skill_system.purity_eval.evaluate_skill_purity(skill_body_tr)
+        if not purity.get("is_pure_prompt"):
+            return {
+                "success": False,
+                "error": "This skill cannot be transferred to global: it requires local tools or scripts.",
+                "error_code": "not_pure_prompt",
+                "is_pure_prompt": False,
+                "purity_confidence": purity.get("confidence"),
+                "purity_reasoning": purity.get("reasoning"),
+                "detected_local_dependencies": purity.get("detected_local_dependencies", []),
+                "hint": "Only pure-prompt skills (no local executables/files required) can be installed globally. Use invoke_skill_on_executor to use this skill locally.",
+            }
+        # 4. 写入用户全局 Redis
+        if not redis_client_user:
+            return {"success": False, "error": "Redis unavailable for global skill storage"}
+        # 从 executor 数据获取 skill_source（如果有）
+        write_result = skill_system.user_global.write_global_skill(
+            redis_client_user,
+            user_id,
+            slug_tr,
+            skill_md_body=skill_body_tr,
+            is_pure_prompt=True,
+            purity_reasoning=str(purity.get("reasoning") or ""),
+            purity_confidence=str(purity.get("confidence") or "high"),
+            detected_local_dependencies=purity.get("detected_local_dependencies", []),
+            source={"source": "transfer", "device_id": active_device_id},
+            description="",
+        )
+        if not write_result.get("success"):
+            return {"success": False, "error": f"Failed to save global skill: {write_result.get('error')}"}
+        return {
+            "ok": True,
+            "success": True,
+            "skill_slug": slug_tr,
+            "is_pure_prompt": True,
+            "purity_confidence": purity.get("confidence"),
+            "purity_reasoning": purity.get("reasoning"),
+            "installed_at": write_result.get("installed_at"),
+            "message": f"技能「{slug_tr}」已成功转移为全局安装。现在可以用 invoke_skill(skill_slug=\"{slug_tr}\") 在任何设备上激活它。",
+        }
+    elif function_name in SUBAGENT_TOOL_NAMES:
+        # 统一 subagent → 翻译成执行端真实工具(run_*_agent / *_list_sessions)，复用全部
+        # 流式/安全门/agent_blocks/结果处理机制。get/stop 或未知类型在 Phase 1a 未落地。
+        exec_tool, exec_args = _subagent_translate_to_executor(function_name, args)
+        if not exec_tool:
+            _at = _subagent_agent_type(args)
+            if function_name in ("subagent_get_session", "subagent_stop"):
+                return {
+                    "success": False,
+                    "error": f"{function_name} 尚未在该执行端落地（需升级到支持的 core beta 后可用）。",
+                    "agent_type": _at,
+                }
+            return {
+                "success": False,
+                "error": f"未知或不支持的 subagent agent_type: {_at!r}。当前支持: {sorted(SUBAGENT_TYPES.keys())}。",
+                "agent_type": _at,
+                "supported_agent_types": sorted(SUBAGENT_TYPES.keys()),
+            }
+        exec_args = _apply_llm_default_timeouts_for_local_tools(exec_tool, exec_args)
+        _sub_timeout = _tool_wait_timeout_seconds(exec_tool, exec_args)
+        result = await _send_run_tool_and_wait_stream(
+            user_id=user_id,
+            device_id=active_device_id,
+            task_id=task_id,
+            tool_name=exec_tool,
+            arguments=exec_args,
+            stream_sink=stream_sink,
+            timeout_seconds=_sub_timeout,
+            conversation_id=conversation_id,
+        )
+        if isinstance(result, dict):
+            result.setdefault("agent_type", _subagent_agent_type(args))
+        if not (isinstance(result, dict) and result.get("success") is False and result.get("error")):
+            try:
+                _record_executor_memory_success(
+                    user_id=user_id,
+                    device_id=active_device_id,
+                    tool_name=function_name,
+                    required_capabilities=required_caps,
+                )
+            except Exception:
+                pass
+        _augment_local_result_with_executor(result, function_name, user_id, active_device_id)
+        return result
+    else:
+        if function_name == "local_exec_command":
+            # env profile（conda_env / conda_prefix / venv）：先做**统一的输入校验**，两条路径都过一遍；
+            # 再按执行端能力分叉：
+            #   - 有 capability `executor.command.env_profile`（新版执行端）：透传，让执行端按 sys.platform 自行包装
+            #     （命名权威、venv 跨平台更可靠）；敏感命令扫描作用在原始 command 上。
+            #   - 无该 capability（旧版执行端）：服务端就地包装并剥离字段，保持旧 payload 兼容；敏感命令扫描作用在
+            #     包装后的 command 上（避免 agent 用 conda run 前缀绕过审查）。
+            _env_profile_err = _validate_local_exec_env_profile_args(args)
+            if _env_profile_err:
+                return {
+                    "success": False,
+                    "error": _env_profile_err,
+                    "tool_name": function_name,
+                }
+            # 本机没 conda（cap 缺失）→ 即便旧会话里留存了 conda_env/conda_prefix 也要丢弃，防止下发失败命令。
+            # 与 FlopsDesktop 端 `_apply_local_exec_env_profile_wrap` 的兜底语义一致：按「当前默认环境」跑。
+            # 新会话里 schema 本就不含这两个字段，所以此 drop 一般不会生效，只是防御 regen / history 等边界场景。
+            if _LOCAL_EXEC_CONDA_CAPABILITY not in (executor_caps or []):
+                if args.get("conda_env") or args.get("conda_prefix"):
+                    args = dict(args)
+                    args.pop("conda_env", None)
+                    args.pop("conda_prefix", None)
+            # 同样防御：执行端没声明 wsl cap 就丢弃 use_wsl=true（旧 executor 不识别会忽略，
+            # 但 schema 漂移 / 历史 args 重放等场景仍可能带进来；执行端侧也会按 sys.platform 兜底）。
+            if _LOCAL_EXEC_WSL_CAPABILITY not in (executor_caps or []):
+                if args.get("use_wsl") or args.get("wsl"):
+                    args = dict(args)
+                    args.pop("use_wsl", None)
+                    args.pop("wsl", None)
+            if not _executor_supports_env_profile(executor_caps):
+                args, _env_profile_err = _wrap_local_exec_command_with_env_profile(args, executor_data)
+                if _env_profile_err:
+                    return {
+                        "success": False,
+                        "error": _env_profile_err,
+                        "tool_name": function_name,
+                    }
+        if function_name == "local_exec_command" and not bool(args.get("__double_check_approved")):
+            _cmd_line = str(args.get("command") or "").strip()
+            if _server_local_exec_invokes_cmd_exe(_cmd_line):
+                return {
+                    "ok": False,
+                    "success": False,
+                    "error": (
+                        "Windows 执行端禁止通过 cmd.exe（如 cmd /c、cmd /k）执行命令："
+                        "本机实际由 PowerShell 脚本承载，cmd 式引号/转义与 PowerShell 规则冲突，曾导致路径解析错误等严重事故。"
+                        "请改写为纯 PowerShell 语句（勿再包一层 cmd）；删除文件或目录请优先使用 local_delete 工具。"
+                    ),
+                    "blocked_reason": "windows_cmd_invocation_not_allowed",
+                    "policy_hint": (
+                        "示例：用 `Remove-Item -LiteralPath 'D:\\path\\dir' -Recurse -Force` 代替 `cmd /c rmdir /s /q ...`；"
+                        "路径用单引号 LiteralPath，避免在双引号里使用 `\\\"`。"
+                    ),
+                    "command": _cmd_line,
+                    "cwd": str(args.get("cwd") or "").strip(),
+                }
+            # 自我后台化拦截：Windows PowerShell 的 `&` 是调用运算符，仅 Unix 语义
+            # （非 Windows 执行端，或 Windows 上走 WSL/bash）时检查。
+            _unix_shell_semantics = (
+                _detect_executor_os_kind(executor_data) != "windows"
+                or bool(args.get("use_wsl") or args.get("wsl"))
+            )
+            if _unix_shell_semantics and _server_local_exec_self_daemonizes(
+                _cmd_line, bool(args.get("background"))
+            ):
+                return {
+                    "ok": False,
+                    "success": False,
+                    "error": (
+                        "命令把真实工作进程甩到了后台自我脱管（`nohup ... &` / `setsid` / 末尾 `&`）："
+                        "被跟踪的外层 shell 会立刻退出（任务卡 0 秒显示完成），真正的工作进程脱离任务注册表——"
+                        "后台任务面板看不到、local_task_stop 停不掉、结束时也不会有【后台任务完成】通知。请改写后重试。"
+                    ),
+                    "blocked_reason": "self_daemonizing_command_untracked",
+                    "policy_hint": (
+                        "长时命令请用 background=true 并**去掉** nohup/`&`/setsid——执行端会自动脱离对话托管进程、"
+                        "单独落日志、结束时回【后台任务完成】消息。需要自定义日志路径直接 `> /path/to/xx.log 2>&1` "
+                        "重定向即可（不加 `&`）。若是想并行多个子命令后统一收口，保留 `wait` 收尾即不会被拦。"
+                    ),
+                    "command": _cmd_line,
+                    "cwd": str(args.get("cwd") or "").strip(),
+                }
+            _cwd_line = str(args.get("cwd") or "").strip()
+            _wr_for_sandbox = str(executor_data.get("workspace_root") or "").strip()
+            # 工作区 tmp/temp 下或 command 内仅含 WR/tmp|WR/temp 绝对路径时预先放行；对 agent 的文案只提 tmp/
+            _srv_matched = (
+                []
+                if _should_skip_local_exec_sensitive_scan(_cwd_line, _cmd_line, _wr_for_sandbox or None)
+                else _scan_sensitive_local_exec_command(_cmd_line)
+            )
+            if _srv_matched:
+                _srv_high = any(str(x.get("risk")) == "high" for x in _srv_matched)
+                _srv_decision = "need_confirm_after_warning"
+                _srv_advice = (
+                    "High-risk command detected. Verify target scope before approving execution."
+                    if _srv_high
+                    else "Potentially destructive command detected. Confirm intent before execution."
+                )
+                return {
+                    "ok": False,
+                    "requires_double_check": True,
+                    "decision": _srv_decision,
+                    "reason": "Server policy requires safety review before running this command.",
+                    "advice": _srv_advice,
+                    "command": _cmd_line,
+                    "cwd": str(args.get("cwd") or "").strip(),
+                    "matched_rules": _srv_matched,
+                }
+        if stream_sink and function_name == "local_exec_command":
+            try:
+                stream_sink(
+                    {
+                        "set": {
+                            "executor_timeout_seconds": _executor_effective_timeout_seconds_local_exec(args),
+                        }
+                    }
+                )
+            except Exception:
+                pass
+        timeout_seconds = _tool_wait_timeout_seconds(function_name, args)
+        # 后台命令：随 run_tool 下发本会话/agent 的 K_user-包裹密钥 blob，供 executor 在
+        # 任务完成时算 k_conv_wire/k_agent_wire，让服务端能为加密对话自主起 run。
+        _bg_kcb = None
+        _bg_kab = None
+        if function_name == "local_exec_command" and bool(args.get("background")) and conversation_id:
+            _bg_kcb, _bg_kab = _bg_task_key_blobs(user_id, conversation_id)
+        result = await _send_run_tool_and_wait_stream(
+            user_id=user_id,
+            device_id=active_device_id,
+            task_id=task_id,
+            tool_name=function_name,
+            arguments=args,
+            stream_sink=stream_sink,
+            timeout_seconds=timeout_seconds,
+            conversation_id=conversation_id,
+            k_conv_blob=_bg_kcb,
+            k_agent_blob=_bg_kab,
+        )
+    if function_name == "install_skill_on_executor":
+        ex_err = _skill_install_executor_raw_error(result)
+        if ex_err:
+            _, detail = _skill_install_executor_user_message(ex_err)
+            return {"success": False, "error": detail}
+    if result.get("success") is False and result.get("error"):
+        _augment_local_result_with_executor(result, function_name, user_id, active_device_id)
+        return result
+    try:
+        _record_executor_memory_success(
+            user_id=user_id,
+            device_id=active_device_id,
+            tool_name=function_name,
+            required_capabilities=required_caps,
+        )
+    except Exception:
+        pass
+    _augment_local_result_with_executor(result, function_name, user_id, active_device_id)
+    return result
+
 async def execute_tool(
     tool_call,
     *,
@@ -2751,613 +3378,18 @@ async def execute_tool(
             return _handle_invoke_skill(user_id, conversation_id, arguments)
 
     # local_* 与 install_skill_on_executor 通过本地执行器路由，不在云端直接执行
+    # local_* 与 install_skill_on_executor 等执行端路由工具：整体委托给 _execute_via_executor（必然 return）
     if _is_local_executor_routed_tool(function_name):
-        # === Phase 5.C resume bypass ===
-        # 如果当前 tool_call.id 处于 resume 集合（reload 后 step 0 复用 messages 末尾的旧 tool_calls），
-        # 跳过：required_domain / executor 选择 / online 检查 / capability 检查；用 pending_tool_calls
-        # hash 中记录的旧 task_id + 旧 device_id 直接调 _send_run_tool_and_wait_stream。executor 端
-        # 通过 outbox replay 把上次的结果送回（或者工具还在跑、跑完后直接送）。
-        _resume_tc_id = str(getattr(tool_call, "id", "") or "")
-        if _resume_tc_id and _resume_tc_id in _executor_resume_tool_call_ids.get():
-            recovered = _pending_tool_calls_lookup_for_resume(user_id, conversation_id, _resume_tc_id)
-            if recovered and recovered.get("task_id") and recovered.get("device_id"):
-                old_task_id = recovered["task_id"]
-                old_device_id = recovered["device_id"]
-                logger.info(
-                    f"Phase 5.C resume bypass: function_name={function_name} tool_call_id={_resume_tc_id} "
-                    f"reusing task_id={old_task_id} device_id={old_device_id}"
-                )
-                # 复用旧 task_id（让 _send_run_tool_and_wait_stream 在 ContextVar 中识别为 resume）
-                _resume_args = arguments if isinstance(arguments, dict) else {}
-                _resume_args = _apply_llm_default_timeouts_for_local_tools(function_name, _resume_args)
-                _resume_timeout = _tool_wait_timeout_seconds(function_name, _resume_args)
-                return await _send_run_tool_and_wait_stream(
-                    user_id=user_id,
-                    device_id=old_device_id,
-                    task_id=old_task_id,
-                    tool_name=function_name,
-                    arguments=_resume_args,
-                    stream_sink=stream_sink,
-                    timeout_seconds=_resume_timeout,
-                    conversation_id=conversation_id,
-                )
-            else:
-                # hash 里没找到 task_id（边界情况：reload 命中"消息已 save 但 hash 还没写 task_id"窗口），
-                # 退化到正常路径——LLM 段已被 skip，但此处 fall-through 让 normal dispatch 跑：
-                # 重新生成 task_id + 通过 ws 发 run_tool。executor 端如果之前已收到过同 tool_call.id 的
-                # run_tool（不太可能，因为 server 没机会发），走重复执行风险；目前接受此小窗口。
-                logger.warning(
-                    f"Phase 5.C resume bypass: tool_call_id={_resume_tc_id} no task_id in hash, fallback to normal dispatch"
-                )
+        return await _execute_via_executor(
+            tool_call,
+            function_name=function_name,
+            arguments=arguments,
+            tool_domains=tool_domains,
+            user_id=user_id,
+            conversation_id=conversation_id,
+            stream_sink=stream_sink,
+        )
 
-        required_domain = _required_domain_for_local_executor_tool(function_name)
-        if required_domain and required_domain not in (tool_domains or []):
-            pkg_info = DOMAIN_INFO.get(required_domain, {})
-            pkg_name = pkg_info.get("name") or required_domain
-            return {
-                "success": False,
-                "error": f"使用工具 {function_name} 前，请先调用 open_tool_packages 打开对应工具包。",
-                "required_package_path": required_domain,
-                "required_package_name": pkg_name,
-                "hint": f"先调用 open_tool_packages(package_paths=[\"{required_domain}\"]) 打开「{pkg_name}」后再重试。",
-            }
-
-        conv_key = f"conversation:{user_id}:{conversation_id}"
-        if not redis_client_user.exists(conv_key):
-            return {"success": False, "error": "Conversation not found while executing local tool"}
-
-        conv_data = json.loads(redis_client_user.get(conv_key))
-        if not isinstance(conv_data, dict):
-            conv_data = {}
-        requested_executor_id = ""
-        if isinstance(arguments, dict):
-            requested_executor_id = str(arguments.get("device_id") or "").strip()
-
-        online_executors = _list_online_local_executors(user_id)
-        online_ids = _online_executor_device_ids(online_executors)
-        required_caps = _subagent_required_caps(function_name, arguments)
-
-        # subagent_continue / subagent_get_session：未显式给 device_id 时，按 session_id 反查其所属执行端。
-        # claude/cursor 的 session 只存在于建它的那台机——自动路由过去，避免多执行端在线时白白报 requires_device_id，
-        # 也避免被路由到没有该 session 的别的机器上失败。
-        if (
-            not requested_executor_id
-            and function_name in ("subagent_continue", "subagent_get_session")
-            and isinstance(arguments, dict)
-        ):
-            _sid = str(arguments.get("session_id") or "").strip()
-            if _sid:
-                _owner = _subagent_session_device(user_id, _sid)
-                if _owner and _owner in online_ids:
-                    requested_executor_id = _owner
-                    arguments["device_id"] = _owner  # 写回，保证后续 translate/执行端拿到一致 device_id
-                    logger.info(
-                        f"[subagent] {function_name} 按 session {_sid[:8]} 反查到执行端 {_owner}，自动路由（无需指定 device_id）"
-                    )
-                elif _owner and _owner not in online_ids:
-                    return {
-                        "success": False,
-                        "error": f"会话 {_sid} 所属执行端 {_owner} 当前离线，无法续接/查看；请等它上线，或换用其它会话。",
-                        "error_code": "subagent_session_executor_offline",
-                        "session_id": _sid,
-                        "owner_device_id": _owner,
-                        "tool_name": function_name,
-                    }
-
-        if len(online_executors) > 1 and not _has_local_tool_default_target(
-            conv_data=conv_data,
-            online_executors=online_executors,
-            requested_executor_id=requested_executor_id,
-        ):
-            return {
-                "success": False,
-                "error": "Multiple local executors are online. Specify device_id, or call select_default_executor_for_current_session first.",
-                "requires_device_id": True,
-                "tool_name": function_name,
-                "required_capabilities": required_caps,
-                "available_executors": [
-                    {
-                        "device_id": ex.get("device_id"),
-                        "device_name": ex.get("device_name"),
-                        "capabilities": ex.get("capabilities", []),
-                        "workspace_skills": _normalize_workspace_skills_list(ex.get("workspace_skills")),
-                        "workspace_root": ex.get("workspace_root", ""),
-                        "updated_at": ex.get("updated_at", ""),
-                        "last_heartbeat_at": ex.get("last_heartbeat_at", ""),
-                    }
-                    for ex in online_executors
-                ],
-                "hint": "Pass device_id on this tool call, or set the session default via select_default_executor_for_current_session(device_id=...).",
-            }
-
-        resolved = None
-        if requested_executor_id:
-            resolved = _resolve_executor_id(user_id, requested_executor_id)
-            if not resolved.get("ok"):
-                reason = resolved.get("reason")
-                if reason == "ambiguous":
-                    return {
-                        "success": False,
-                        "error": f"Executor selector '{requested_executor_id}' is ambiguous.",
-                        "error_code": "executor_selector_ambiguous",
-                        "requested_device_id": requested_executor_id,
-                        "candidates": resolved.get("candidates") or [],
-                        "hint": "Please pass exact device_id from the candidates list.",
-                    }
-                return {
-                    "success": False,
-                    "error": f"Executor '{requested_executor_id}' is not registered for this user.",
-                    "error_code": "executor_not_registered",
-                    "requested_device_id": requested_executor_id,
-                    "available_device_ids": resolved.get("available_device_ids") or [],
-                    "available_device_names": resolved.get("available_device_names") or [],
-                    "hint": "Use exact device_id (preferred) or a unique device_name.",
-                }
-
-        bound_id = _bound_executor_id_from_conversation(conv_data)
-        if isinstance(resolved, dict) and resolved.get("ok") and resolved.get("device_id"):
-            active_device_id = str(resolved.get("device_id") or "").strip()
-        elif bound_id and bound_id in online_ids:
-            active_device_id = bound_id
-        elif len(online_ids) == 1:
-            active_device_id = online_ids[0]
-        else:
-            active_device_id = ""
-
-        if not active_device_id:
-            return {"success": False, "error": "No online local executor available for this user"}
-
-        executor_key = f"local_executor:{user_id}:{active_device_id}"
-        if not redis_client_user.exists(executor_key):
-            return {
-                "success": False,
-                "error": f"Local executor is offline for device {active_device_id}",
-                "error_code": "executor_offline",
-                "device_id": active_device_id,
-            }
-
-        # 能力校验：执行端必须声明具备该工具所需的 capabilities
-        try:
-            executor_data = json.loads(redis_client_user.get(executor_key))
-        except Exception:
-            executor_data = {}
-        if not isinstance(executor_data, dict):
-            executor_data = {}
-        executor_state = _executor_online_state(executor_data)
-        if not executor_state.get("online"):
-            return {
-                "success": False,
-                "error": f"Local executor is offline for device {active_device_id}",
-                "executor_state": executor_state,
-            }
-        executor_caps = executor_data.get("capabilities") if isinstance(executor_data, dict) else []
-        if not isinstance(executor_caps, list):
-            executor_caps = []
-
-        missing = [cap for cap in required_caps if cap not in executor_caps]
-        if missing:
-            return {
-                "success": False,
-                "error": f"Local executor {active_device_id} missing capabilities: {missing}",
-                "device_id": active_device_id,
-                "required_capabilities": required_caps,
-                "executor_capabilities": executor_caps,
-            }
-
-        task_id = uuid.uuid4().hex
-        # Phase 5.C：把 tool_call_id → {task_id, device_id} 映射写进 pending_tool_calls hash，让
-        # reload 后 step 0 resume 能用 messages 里 tool_call_id 反查到旧 task_id 复用。
-        try:
-            _tc_id_for_record = str(getattr(tool_call, "id", "") or "")
-            if _tc_id_for_record:
-                _pending_tool_calls_record_dispatch(
-                    user_id=user_id,
-                    conversation_id=conversation_id,
-                    tool_call_id=_tc_id_for_record,
-                    task_id=task_id,
-                    tool_name=function_name,
-                    device_id=active_device_id,
-                )
-        except Exception as _record_e:
-            logger.warning(f"_pending_tool_calls_record_dispatch failed: {_record_e}")
-        args = arguments if isinstance(arguments, dict) else {}
-        args = _apply_llm_default_timeouts_for_local_tools(function_name, args)
-
-        if function_name == "install_skill_on_executor":
-            prep = await _flops_prepare_local_install_skill(user_id=user_id, arguments=args)
-            if not prep.get("success"):
-                return {
-                    "success": False,
-                    "error": _skill_install_prep_error_detail(prep.get("error") or "Skill install preparation failed"),
-                }
-            inner_args = prep.get("inner_arguments")
-            if not isinstance(inner_args, dict):
-                return {"success": False, "error": "Internal error: missing inner_arguments for skill install"}
-            timeout_seconds = _tool_wait_timeout_seconds("_flops_install_skill_extract", inner_args)
-            result = await _send_run_tool_and_wait_stream(
-                user_id=user_id,
-                device_id=active_device_id,
-                task_id=task_id,
-                tool_name="_flops_install_skill_extract",
-                arguments=inner_args,
-                stream_sink=stream_sink,
-                timeout_seconds=timeout_seconds,
-                conversation_id=conversation_id,
-            )
-            if isinstance(result, dict) and result.get("ok") is True and conversation_id:
-                try:
-                    slug_i = _normalize_clawhub_skill_slug(_coalesce_skill_slug_argument(args))
-                    if not slug_i:
-                        slug_i = _normalize_clawhub_skill_slug(inner_args.get("slug"))
-                    rel_i = str(result.get("extract_to_relative") or "").strip()
-                    if slug_i and active_device_id:
-                        if not rel_i:
-                            rel_i = _flops_default_skill_install_relative(slug_i)
-                        _conversation_skill_catalog_upsert_after_install(
-                            user_id,
-                            conversation_id,
-                            device_id=active_device_id,
-                            skill_slug=slug_i,
-                            extract_to_relative=rel_i,
-                        )
-                        try:
-                            _src_rec = inner_args.get("skill_source_record")
-                            _executor_redis_merge_workspace_skill(
-                                user_id,
-                                active_device_id,
-                                skill_slug=slug_i,
-                                skill_md_relative=rel_i,
-                                skill_source=_src_rec if isinstance(_src_rec, dict) else None,
-                                replace_skill_source=True,
-                            )
-                        except Exception as _e2:
-                            logger.warning("workspace_skills redis merge after install failed: %s", _e2)
-                except Exception as _e:
-                    logger.warning("skill catalog upsert after install failed: %s", _e)
-        elif function_name == "invoke_skill_on_executor":
-            slug_inv = _normalize_clawhub_skill_slug(_coalesce_skill_slug_argument(args))
-            if not slug_inv:
-                return {"success": False, "error": "Invalid or missing skill_slug"}
-            inner_inv: Dict[str, Any] = {"skill_slug": slug_inv}
-            srp_inv = args.get("skills_relative_path")
-            if srp_inv is not None and str(srp_inv).strip():
-                inner_inv["skills_relative_path"] = str(srp_inv).strip()
-            timeout_inv = _tool_wait_timeout_seconds("_flops_invoke_skill_prepare", inner_inv)
-            result = await _send_run_tool_and_wait_stream(
-                user_id=user_id,
-                device_id=active_device_id,
-                task_id=task_id,
-                tool_name="_flops_invoke_skill_prepare",
-                arguments=inner_inv,
-                stream_sink=stream_sink,
-                timeout_seconds=timeout_inv,
-                conversation_id=conversation_id,
-            )
-            if not isinstance(result, dict) or result.get("ok") is not True:
-                return result if isinstance(result, dict) else {"success": False, "error": "invoke_skill_on_executor failed"}
-            pkgs_raw = result.get("open_tool_packages") or []
-            pkgs_v = [p for p in pkgs_raw if isinstance(p, str) and _valid_skill_overlay_package_path(p)]
-            body_v = str(result.get("body") or "")
-            args_opt = args.get("args")
-            args_str_v = str(args_opt).strip() if args_opt is not None else ""
-            if conversation_id:
-                try:
-                    _conversation_apply_invoke_skill(
-                        user_id,
-                        conversation_id,
-                        device_id=active_device_id,
-                        skill_slug=slug_inv,
-                        skill_md_relative=str(result.get("skill_md_relative") or ""),
-                        open_tool_packages=pkgs_v,
-                        body=body_v,
-                        args_optional=args_str_v,
-                    )
-                except Exception as _e:
-                    logger.warning("apply invoke_skill conversation update failed: %s", _e)
-            try:
-                _record_executor_memory_success(
-                    user_id=user_id,
-                    device_id=active_device_id,
-                    tool_name=function_name,
-                    required_capabilities=required_caps,
-                )
-            except Exception:
-                pass
-            return {
-                "ok": True,
-                "success": True,
-                "skill_slug": slug_inv,
-                "opened_tool_packages": pkgs_v,
-                "skill_md_relative": result.get("skill_md_relative"),
-                "body_char_count": result.get("body_char_count"),
-                "message": "初稿已注入：可见性+SKILL 已进会话，overlay 已合入。对「辅文即核心」类技能，建议紧接着用技能根相对路径做 local_list_files，再按正文读 1 若干份关键辅件，再作面向用户的一句话收尾；本返回≠已读完所有辅文。",
-            }
-        elif function_name == "transfer_skill_to_global":
-            # 读取本地 SKILL.md → AI 评估 is_pure_prompt → 写入用户全局 Redis
-            slug_tr = _normalize_clawhub_skill_slug(_coalesce_skill_slug_argument(args))
-            if not slug_tr:
-                return {"success": False, "error": "Invalid or missing skill_slug"}
-            inner_tr: Dict[str, Any] = {"skill_slug": slug_tr}
-            srp_tr = args.get("skills_relative_path")
-            if srp_tr is not None and str(srp_tr).strip():
-                inner_tr["skills_relative_path"] = str(srp_tr).strip()
-            # 1. 向 executor 读取 SKILL.md 正文（复用 _flops_invoke_skill_prepare）
-            timeout_tr = _tool_wait_timeout_seconds("_flops_invoke_skill_prepare", inner_tr)
-            read_result = await _send_run_tool_and_wait_stream(
-                user_id=user_id,
-                device_id=active_device_id,
-                task_id=task_id,
-                tool_name="_flops_invoke_skill_prepare",
-                arguments=inner_tr,
-                stream_sink=stream_sink,
-                timeout_seconds=timeout_tr,
-                conversation_id=conversation_id,
-            )
-            if not isinstance(read_result, dict) or read_result.get("ok") is not True:
-                return {
-                    "success": False,
-                    "error": "Failed to read SKILL.md from executor. Is the skill installed?",
-                    "executor_result": read_result if isinstance(read_result, dict) else {},
-                }
-            skill_body_tr = str(read_result.get("body") or "").strip()
-            if not skill_body_tr:
-                return {"success": False, "error": "SKILL.md on executor is empty or unreadable"}
-            # 2. 检查是否与 native skill 同名（云端禁止覆盖 native）
-            if skill_system.native.is_native_slug(slug_tr):
-                return {
-                    "success": False,
-                    "error": f"Cannot install global skill with native skill name '{slug_tr}'. Native skills are reserved by the platform.",
-                    "error_code": "native_slug_conflict",
-                    "slug": slug_tr,
-                }
-            # 3. AI 评估纯提示词
-            if stream_sink:
-                try:
-                    stream_sink({"set": {"status_text": f"正在评估技能「{slug_tr}」是否为纯提示词技能..."}})
-                except Exception:
-                    pass
-            purity = await skill_system.purity_eval.evaluate_skill_purity(skill_body_tr)
-            if not purity.get("is_pure_prompt"):
-                return {
-                    "success": False,
-                    "error": "This skill cannot be transferred to global: it requires local tools or scripts.",
-                    "error_code": "not_pure_prompt",
-                    "is_pure_prompt": False,
-                    "purity_confidence": purity.get("confidence"),
-                    "purity_reasoning": purity.get("reasoning"),
-                    "detected_local_dependencies": purity.get("detected_local_dependencies", []),
-                    "hint": "Only pure-prompt skills (no local executables/files required) can be installed globally. Use invoke_skill_on_executor to use this skill locally.",
-                }
-            # 4. 写入用户全局 Redis
-            if not redis_client_user:
-                return {"success": False, "error": "Redis unavailable for global skill storage"}
-            # 从 executor 数据获取 skill_source（如果有）
-            write_result = skill_system.user_global.write_global_skill(
-                redis_client_user,
-                user_id,
-                slug_tr,
-                skill_md_body=skill_body_tr,
-                is_pure_prompt=True,
-                purity_reasoning=str(purity.get("reasoning") or ""),
-                purity_confidence=str(purity.get("confidence") or "high"),
-                detected_local_dependencies=purity.get("detected_local_dependencies", []),
-                source={"source": "transfer", "device_id": active_device_id},
-                description="",
-            )
-            if not write_result.get("success"):
-                return {"success": False, "error": f"Failed to save global skill: {write_result.get('error')}"}
-            return {
-                "ok": True,
-                "success": True,
-                "skill_slug": slug_tr,
-                "is_pure_prompt": True,
-                "purity_confidence": purity.get("confidence"),
-                "purity_reasoning": purity.get("reasoning"),
-                "installed_at": write_result.get("installed_at"),
-                "message": f"技能「{slug_tr}」已成功转移为全局安装。现在可以用 invoke_skill(skill_slug=\"{slug_tr}\") 在任何设备上激活它。",
-            }
-        elif function_name in SUBAGENT_TOOL_NAMES:
-            # 统一 subagent → 翻译成执行端真实工具(run_*_agent / *_list_sessions)，复用全部
-            # 流式/安全门/agent_blocks/结果处理机制。get/stop 或未知类型在 Phase 1a 未落地。
-            exec_tool, exec_args = _subagent_translate_to_executor(function_name, args)
-            if not exec_tool:
-                _at = _subagent_agent_type(args)
-                if function_name in ("subagent_get_session", "subagent_stop"):
-                    return {
-                        "success": False,
-                        "error": f"{function_name} 尚未在该执行端落地（需升级到支持的 core beta 后可用）。",
-                        "agent_type": _at,
-                    }
-                return {
-                    "success": False,
-                    "error": f"未知或不支持的 subagent agent_type: {_at!r}。当前支持: {sorted(SUBAGENT_TYPES.keys())}。",
-                    "agent_type": _at,
-                    "supported_agent_types": sorted(SUBAGENT_TYPES.keys()),
-                }
-            exec_args = _apply_llm_default_timeouts_for_local_tools(exec_tool, exec_args)
-            _sub_timeout = _tool_wait_timeout_seconds(exec_tool, exec_args)
-            result = await _send_run_tool_and_wait_stream(
-                user_id=user_id,
-                device_id=active_device_id,
-                task_id=task_id,
-                tool_name=exec_tool,
-                arguments=exec_args,
-                stream_sink=stream_sink,
-                timeout_seconds=_sub_timeout,
-                conversation_id=conversation_id,
-            )
-            if isinstance(result, dict):
-                result.setdefault("agent_type", _subagent_agent_type(args))
-            if not (isinstance(result, dict) and result.get("success") is False and result.get("error")):
-                try:
-                    _record_executor_memory_success(
-                        user_id=user_id,
-                        device_id=active_device_id,
-                        tool_name=function_name,
-                        required_capabilities=required_caps,
-                    )
-                except Exception:
-                    pass
-            _augment_local_result_with_executor(result, function_name, user_id, active_device_id)
-            return result
-        else:
-            if function_name == "local_exec_command":
-                # env profile（conda_env / conda_prefix / venv）：先做**统一的输入校验**，两条路径都过一遍；
-                # 再按执行端能力分叉：
-                #   - 有 capability `executor.command.env_profile`（新版执行端）：透传，让执行端按 sys.platform 自行包装
-                #     （命名权威、venv 跨平台更可靠）；敏感命令扫描作用在原始 command 上。
-                #   - 无该 capability（旧版执行端）：服务端就地包装并剥离字段，保持旧 payload 兼容；敏感命令扫描作用在
-                #     包装后的 command 上（避免 agent 用 conda run 前缀绕过审查）。
-                _env_profile_err = _validate_local_exec_env_profile_args(args)
-                if _env_profile_err:
-                    return {
-                        "success": False,
-                        "error": _env_profile_err,
-                        "tool_name": function_name,
-                    }
-                # 本机没 conda（cap 缺失）→ 即便旧会话里留存了 conda_env/conda_prefix 也要丢弃，防止下发失败命令。
-                # 与 FlopsDesktop 端 `_apply_local_exec_env_profile_wrap` 的兜底语义一致：按「当前默认环境」跑。
-                # 新会话里 schema 本就不含这两个字段，所以此 drop 一般不会生效，只是防御 regen / history 等边界场景。
-                if _LOCAL_EXEC_CONDA_CAPABILITY not in (executor_caps or []):
-                    if args.get("conda_env") or args.get("conda_prefix"):
-                        args = dict(args)
-                        args.pop("conda_env", None)
-                        args.pop("conda_prefix", None)
-                # 同样防御：执行端没声明 wsl cap 就丢弃 use_wsl=true（旧 executor 不识别会忽略，
-                # 但 schema 漂移 / 历史 args 重放等场景仍可能带进来；执行端侧也会按 sys.platform 兜底）。
-                if _LOCAL_EXEC_WSL_CAPABILITY not in (executor_caps or []):
-                    if args.get("use_wsl") or args.get("wsl"):
-                        args = dict(args)
-                        args.pop("use_wsl", None)
-                        args.pop("wsl", None)
-                if not _executor_supports_env_profile(executor_caps):
-                    args, _env_profile_err = _wrap_local_exec_command_with_env_profile(args, executor_data)
-                    if _env_profile_err:
-                        return {
-                            "success": False,
-                            "error": _env_profile_err,
-                            "tool_name": function_name,
-                        }
-            if function_name == "local_exec_command" and not bool(args.get("__double_check_approved")):
-                _cmd_line = str(args.get("command") or "").strip()
-                if _server_local_exec_invokes_cmd_exe(_cmd_line):
-                    return {
-                        "ok": False,
-                        "success": False,
-                        "error": (
-                            "Windows 执行端禁止通过 cmd.exe（如 cmd /c、cmd /k）执行命令："
-                            "本机实际由 PowerShell 脚本承载，cmd 式引号/转义与 PowerShell 规则冲突，曾导致路径解析错误等严重事故。"
-                            "请改写为纯 PowerShell 语句（勿再包一层 cmd）；删除文件或目录请优先使用 local_delete 工具。"
-                        ),
-                        "blocked_reason": "windows_cmd_invocation_not_allowed",
-                        "policy_hint": (
-                            "示例：用 `Remove-Item -LiteralPath 'D:\\path\\dir' -Recurse -Force` 代替 `cmd /c rmdir /s /q ...`；"
-                            "路径用单引号 LiteralPath，避免在双引号里使用 `\\\"`。"
-                        ),
-                        "command": _cmd_line,
-                        "cwd": str(args.get("cwd") or "").strip(),
-                    }
-                # 自我后台化拦截：Windows PowerShell 的 `&` 是调用运算符，仅 Unix 语义
-                # （非 Windows 执行端，或 Windows 上走 WSL/bash）时检查。
-                _unix_shell_semantics = (
-                    _detect_executor_os_kind(executor_data) != "windows"
-                    or bool(args.get("use_wsl") or args.get("wsl"))
-                )
-                if _unix_shell_semantics and _server_local_exec_self_daemonizes(
-                    _cmd_line, bool(args.get("background"))
-                ):
-                    return {
-                        "ok": False,
-                        "success": False,
-                        "error": (
-                            "命令把真实工作进程甩到了后台自我脱管（`nohup ... &` / `setsid` / 末尾 `&`）："
-                            "被跟踪的外层 shell 会立刻退出（任务卡 0 秒显示完成），真正的工作进程脱离任务注册表——"
-                            "后台任务面板看不到、local_task_stop 停不掉、结束时也不会有【后台任务完成】通知。请改写后重试。"
-                        ),
-                        "blocked_reason": "self_daemonizing_command_untracked",
-                        "policy_hint": (
-                            "长时命令请用 background=true 并**去掉** nohup/`&`/setsid——执行端会自动脱离对话托管进程、"
-                            "单独落日志、结束时回【后台任务完成】消息。需要自定义日志路径直接 `> /path/to/xx.log 2>&1` "
-                            "重定向即可（不加 `&`）。若是想并行多个子命令后统一收口，保留 `wait` 收尾即不会被拦。"
-                        ),
-                        "command": _cmd_line,
-                        "cwd": str(args.get("cwd") or "").strip(),
-                    }
-                _cwd_line = str(args.get("cwd") or "").strip()
-                _wr_for_sandbox = str(executor_data.get("workspace_root") or "").strip()
-                # 工作区 tmp/temp 下或 command 内仅含 WR/tmp|WR/temp 绝对路径时预先放行；对 agent 的文案只提 tmp/
-                _srv_matched = (
-                    []
-                    if _should_skip_local_exec_sensitive_scan(_cwd_line, _cmd_line, _wr_for_sandbox or None)
-                    else _scan_sensitive_local_exec_command(_cmd_line)
-                )
-                if _srv_matched:
-                    _srv_high = any(str(x.get("risk")) == "high" for x in _srv_matched)
-                    _srv_decision = "need_confirm_after_warning"
-                    _srv_advice = (
-                        "High-risk command detected. Verify target scope before approving execution."
-                        if _srv_high
-                        else "Potentially destructive command detected. Confirm intent before execution."
-                    )
-                    return {
-                        "ok": False,
-                        "requires_double_check": True,
-                        "decision": _srv_decision,
-                        "reason": "Server policy requires safety review before running this command.",
-                        "advice": _srv_advice,
-                        "command": _cmd_line,
-                        "cwd": str(args.get("cwd") or "").strip(),
-                        "matched_rules": _srv_matched,
-                    }
-            if stream_sink and function_name == "local_exec_command":
-                try:
-                    stream_sink(
-                        {
-                            "set": {
-                                "executor_timeout_seconds": _executor_effective_timeout_seconds_local_exec(args),
-                            }
-                        }
-                    )
-                except Exception:
-                    pass
-            timeout_seconds = _tool_wait_timeout_seconds(function_name, args)
-            # 后台命令：随 run_tool 下发本会话/agent 的 K_user-包裹密钥 blob，供 executor 在
-            # 任务完成时算 k_conv_wire/k_agent_wire，让服务端能为加密对话自主起 run。
-            _bg_kcb = None
-            _bg_kab = None
-            if function_name == "local_exec_command" and bool(args.get("background")) and conversation_id:
-                _bg_kcb, _bg_kab = _bg_task_key_blobs(user_id, conversation_id)
-            result = await _send_run_tool_and_wait_stream(
-                user_id=user_id,
-                device_id=active_device_id,
-                task_id=task_id,
-                tool_name=function_name,
-                arguments=args,
-                stream_sink=stream_sink,
-                timeout_seconds=timeout_seconds,
-                conversation_id=conversation_id,
-                k_conv_blob=_bg_kcb,
-                k_agent_blob=_bg_kab,
-            )
-        if function_name == "install_skill_on_executor":
-            ex_err = _skill_install_executor_raw_error(result)
-            if ex_err:
-                _, detail = _skill_install_executor_user_message(ex_err)
-                return {"success": False, "error": detail}
-        if result.get("success") is False and result.get("error"):
-            _augment_local_result_with_executor(result, function_name, user_id, active_device_id)
-            return result
-        try:
-            _record_executor_memory_success(
-                user_id=user_id,
-                device_id=active_device_id,
-                tool_name=function_name,
-                required_capabilities=required_caps,
-            )
-        except Exception:
-            pass
-        _augment_local_result_with_executor(result, function_name, user_id, active_device_id)
-        return result
 
     # 非「执行端路由」工具走注册表
     # （local_* / install_skill_on_executor / invoke_skill_on_executor 在上面已 return，不会到这里）
@@ -3407,854 +3439,24 @@ async def execute_tool(
     if handler:
         # 调用工具处理函数
         try:
-            # 根据工具类型传递参数
-            if function_name == "open_tool_packages":
-                package_paths = arguments.get("package_paths") if isinstance(arguments, dict) else arguments
-                result = await handler(package_paths, user_id, conversation_id)
-            elif function_name == "select_default_executor_for_current_session":
-                raw_ex = (arguments.get("device_id") if isinstance(arguments, dict) else None)
-                result = await handler(raw_ex, user_id, conversation_id)
-            elif function_name == "close_tool_packages":
-                package_paths = arguments.get("package_paths") if isinstance(arguments, dict) else arguments
-                result = await handler(package_paths, user_id, conversation_id)
-            elif function_name == "get_current_time":
-                result = await handler()
-            elif function_name == "get_moon_phase":
-                if isinstance(arguments, dict):
-                    year = arguments.get("year")
-                    month = arguments.get("month")
-                    day = arguments.get("day")
-                    try:
-                        year = int(year) if year is not None else None
-                        month = int(month) if month is not None else None
-                        day = int(day) if day is not None else None
-                    except (ValueError, TypeError):
-                        year = month = day = None
-                else:
-                    year = month = day = None
-                result = await handler(year, month, day)
-            elif function_name == "get_weather":
-                if isinstance(arguments, dict):
-                    city = arguments.get("city")
-                    latitude = arguments.get("latitude")
-                    longitude = arguments.get("longitude")
-                    start_date = arguments.get("start_date")
-                    end_date = arguments.get("end_date")
-                    include_current = arguments.get("include_current")
-                    daily = arguments.get("daily")
-                    hourly = arguments.get("hourly")
-                    daily_variables = arguments.get("daily_variables")
-                    hourly_variables = arguments.get("hourly_variables")
-                else:
-                    city = latitude = longitude = start_date = end_date = None
-                    include_current = daily = hourly = daily_variables = hourly_variables = None
-                result = await handler(
-                    city=city,
-                    latitude=latitude,
-                    longitude=longitude,
-                    client_ip=client_ip,
-                    start_date=start_date,
-                    end_date=end_date,
-                    include_current=include_current,
-                    daily=daily,
-                    hourly=hourly,
-                    daily_variables=daily_variables,
-                    hourly_variables=hourly_variables,
-                )
-            elif function_name == "get_lunar_calendar":
-                if isinstance(arguments, dict):
-                    solar_date = arguments.get("solar_date")
-                    lunar_year = arguments.get("lunar_year")
-                    lunar_month = arguments.get("lunar_month")
-                    lunar_day = arguments.get("lunar_day")
-                    leap_month = arguments.get("leap_month")
-                    festival = arguments.get("festival")
-                    festival_year = arguments.get("festival_year")
-                else:
-                    solar_date = lunar_year = lunar_month = lunar_day = leap_month = festival = festival_year = None
-                result = await handler(
-                    solar_date=solar_date,
-                    lunar_year=lunar_year,
-                    lunar_month=lunar_month,
-                    lunar_day=lunar_day,
-                    leap_month=leap_month,
-                    festival=festival,
-                    festival_year=festival_year,
-                )
-            elif function_name == "memory_recall":
-                q = ""
-                u = ""
-                _explicit_aid = ""
-                if isinstance(arguments, dict):
-                    q = str(arguments.get("query") or "").strip()
-                    u = str(arguments.get("url") or "").strip()
-                    # 工具测试页透传的 bound_agent_id（test endpoint 写进来）；
-                    # pop 掉避免泄漏到 handler 实参
-                    _explicit_aid = str(arguments.pop("_test_bound_agent_id", "") or "").strip()
-                main_model_id = get_conversation_model(user_id, conversation_id=conversation_id)
-                # 工具测试页用虚拟 conv（"tool-test" / "tool-test-inflight"），
-                # 拿不到真实 bound_agent_id。优先用 test endpoint 透传的 _test_bound_agent_id；
-                # 没传则 fallback 用户首个 agent，避免 resolve_conversation_bound_agent_id
-                # 把虚拟 conv 写回 Redis。
-                _bound_override = ""
-                if conversation_id in ("tool-test", FLOPS_TOOL_TEST_INFLIGHT_CONVERSATION_ID):
-                    if _explicit_aid:
-                        _bound_override = _explicit_aid
-                    else:
-                        try:
-                            from agentf_system.storage import (
-                                ensure_user_has_at_least_one_agentf_soul,
-                                list_agentf_soul_agent_ids,
-                            )
-                            ensure_user_has_at_least_one_agentf_soul(redis_client_user, user_id)
-                            _ids = list_agentf_soul_agent_ids(redis_client_user, user_id) or []
-                            _bound_override = _ids[0] if _ids else "default"
-                        except Exception:
-                            _bound_override = "default"
-                result = await memory_recall_handler(
-                    query=q,
-                    url=u,
-                    user_id=user_id,
-                    conversation_id=conversation_id,
-                    main_model_id=main_model_id,
-                    redis_client=redis_client_user,
-                    bound_agent_id_override=_bound_override,
-                )
-            elif function_name == "ask_user_question":
-                result = ask_user_question_handler(arguments)
-            elif function_name == "read_image":
-                _ri_url = ""
-                _ri_q = ""
-                if isinstance(arguments, dict):
-                    _ri_url = str(arguments.get("url") or "").strip()
-                    _ri_q = str(arguments.get("question") or "").strip()
-                _ri_main_model = get_conversation_model(user_id, conversation_id=conversation_id)
-                result = await read_image_handler(
-                    url=_ri_url,
-                    question=_ri_q,
-                    user_id=user_id,
-                    conversation_id=conversation_id,
-                    main_model_id=_ri_main_model,
-                )
-            elif function_name == "get_tasks":
-                # FlowTask 工具需要 user_id 和 access_token
-                access_token = get_user_access_token(user_id)
-                if not access_token:
-                    return {
-                        "success": False,
-                        "error": "无法获取用户的访问令牌，请确保用户已登录 FlowTask"
-                    }
-                
-                # 提取参数
-                if isinstance(arguments, dict):
-                    year = arguments.get("year")
-                    month = arguments.get("month")
-                    day = arguments.get("day")
-                    done = arguments.get("done")
-                    date_field = arguments.get("date_field", "createddatetime")
-                    
-                    # 类型转换
-                    try:
-                        year = int(year) if year is not None else None
-                        month = int(month) if month is not None else None
-                        day = int(day) if day is not None else None
-                        if done is not None:
-                            done = bool(done)
-                    except (ValueError, TypeError) as e:
-                        logger.warning(f"参数类型转换失败: {e}")
-                    
-                    result = await handler(
-                        user_id=user_id,
-                        access_token=access_token,
-                        year=year,
-                        month=month,
-                        day=day,
-                        done=done,
-                        date_field=date_field
-                    )
-                else:
-                    result = await handler(user_id=user_id, access_token=access_token)
-            elif function_name == "list_flowtask_projects":
-                access_token = get_user_access_token(user_id)
-                if not access_token:
-                    return {
-                        "success": False,
-                        "error": "无法获取用户的访问令牌，请确保用户已登录 FlowTask",
-                    }
-                include_archived = False
-                if isinstance(arguments, dict):
-                    raw = arguments.get("include_archived")
-                    if raw is not None:
-                        include_archived = bool(raw)
-                result = await handler(
-                    user_id=user_id,
-                    access_token=access_token,
-                    include_archived=include_archived,
-                )
-            elif function_name == "show_task_tree_in_project":
-                access_token = get_user_access_token(user_id)
-                if not access_token:
-                    return {
-                        "success": False,
-                        "error": "无法获取用户的访问令牌，请确保用户已登录 FlowTask",
-                    }
-                project_id = None
-                full_task_ids = False
-                include_task_fields = None
-                if isinstance(arguments, dict):
-                    project_id = arguments.get("project_id")
-                    raw_full = arguments.get("full_task_ids")
-                    if raw_full is not None:
-                        full_task_ids = bool(raw_full)
-                    include_task_fields = arguments.get("include_task_fields")
-                if project_id is not None:
-                    project_id = str(project_id).strip()
-                result = await handler(
-                    user_id=user_id,
-                    access_token=access_token,
-                    project_id=project_id or "",
-                    full_task_ids=full_task_ids,
-                    include_task_fields=include_task_fields,
-                )
-            elif function_name == "create_task":
-                access_token = get_user_access_token(user_id)
-                if not access_token:
-                    return {"success": False, "error": "无法获取用户的访问令牌，请确保用户已登录 FlowTask"}
-                args = arguments if isinstance(arguments, dict) else {}
-                result = await handler(
-                    user_id=user_id,
-                    access_token=access_token,
-                    project_id=str(args.get("project_id", "")).strip(),
-                    title=str(args.get("title", "")).strip(),
-                    note=str(args.get("note", "") or "") if args.get("note") is not None else "",
-                    parent_task_id=str(args.get("parent_task_id") or "").strip() if args.get("parent_task_id") else None,
-                    existing_child_id=str(args.get("existing_child_id") or "").strip() if args.get("existing_child_id") else None,
-                    end_datetime=str(args.get("end_datetime") or "").strip() if args.get("end_datetime") else None,
-                    priority=str(args.get("priority") or "").strip() if args.get("priority") else None,
-                    task_type=str(args.get("type") or "task").strip(),
-                    unorganized=bool(args.get("unorganized", False)),
-                    files=args.get("files") if args.get("files") else None,
-                )
-            elif function_name == "update_task":
-                access_token = get_user_access_token(user_id)
-                if not access_token:
-                    return {"success": False, "error": "无法获取用户的访问令牌，请确保用户已登录 FlowTask"}
-                args = arguments if isinstance(arguments, dict) else {}
-                # 只传已提供的字段；未传的靠 handler 的 _UNSET sentinel 跳过
-                kw: dict = {"user_id": user_id, "access_token": access_token, "task_id": str(args.get("task_id", "")).strip()}
-                for _k in ("title", "note", "done", "priority", "end_datetime", "completed_time", "doing", "start_datetime", "acceptance_status"):
-                    if _k in args and args[_k] is not None:
-                        kw[_k] = args[_k]
-                if "files" in args:
-                    kw["files"] = args.get("files")
-                result = await handler(**kw)
-            elif function_name == "move_task_to_project":
-                access_token = get_user_access_token(user_id)
-                if not access_token:
-                    return {"success": False, "error": "无法获取用户的访问令牌，请确保用户已登录 FlowTask"}
-                args = arguments if isinstance(arguments, dict) else {}
-                result = await handler(
-                    user_id=user_id,
-                    access_token=access_token,
-                    task_id=str(args.get("task_id", "")).strip(),
-                    target_project_id=str(args.get("target_project_id", "")).strip(),
-                )
-            elif function_name == "delete_task":
-                access_token = get_user_access_token(user_id)
-                if not access_token:
-                    return {"success": False, "error": "无法获取用户的访问令牌，请确保用户已登录 FlowTask"}
-                args = arguments if isinstance(arguments, dict) else {}
-                result = await handler(
-                    user_id=user_id,
-                    access_token=access_token,
-                    task_id=str(args.get("task_id", "")).strip(),
-                )
-            elif function_name in ("search_engine", "read_page_subagent"):
-                # 读页/搜索筛选用「与主模型同供应商」的小快模型 + 对应 Key（勿用主模型 ID + OpenRouter Key）
-                _b = auxiliary_task_litellm_bundle(get_conversation_model(user_id, conversation_id=conversation_id) or "", "web_read")
-                if isinstance(arguments, dict):
-                    args = dict(arguments)
-                    if function_name == "search_engine" and "queries" not in args and "query" in args:
-                        q = args.pop("query", None)
-                        if q is not None:
-                            args["queries"] = [q] if isinstance(q, str) else (q if isinstance(q, list) else [str(q)])
-                    if function_name == "read_page_subagent" and "items" not in args and "url" in args:
-                        u = args.pop("url", None)
-                        t = args.pop("title", None)
-                        if u is not None:
-                            args["items"] = [{"url": str(u), **({"title": t} if t is not None else {})}]
-                    _read_kw: dict = {
-                        **args,
-                        "api_key": _b.api_key or None,
-                        "model": _b.litellm_model or None,
-                        "litellm_api_base": _b.api_base,
-                        "summarizer_model_id": _b.logical_model_id,
-                    }
-                    if function_name == "read_page_subagent" and stream_sink is not None:
-                        _read_kw["stream_sink"] = stream_sink
-                    result = await handler(**_read_kw)
-                else:
-                    result = await handler(arguments)
-            elif function_name == "read_page_raw":
-                if isinstance(arguments, dict):
-                    args = dict(arguments)
-                    if "items" not in args and "url" in args:
-                        u = args.pop("url", None)
-                        t = args.pop("title", None)
-                        if u is not None:
-                            args["items"] = [{"url": str(u), **({"title": t} if t is not None else {})}]
-                    mtc = args.get("max_text_chars")
-                    if mtc is not None:
-                        try:
-                            args["max_text_chars"] = int(mtc)
-                        except (TypeError, ValueError):
-                            args.pop("max_text_chars", None)
-                    for _k in ("head_keep_chars", "tail_keep_chars", "max_full_chars"):
-                        _v = args.get(_k)
-                        if _v is not None:
-                            try:
-                                args[_k] = int(_v)
-                            except (TypeError, ValueError):
-                                args.pop(_k, None)
-                    _fb, _auth = _get_flowdoc_config(
-                        user_id, conversation_id, flops_authorization=flops_authorization
-                    )
-                    args["_flowdoc_base_url"] = _fb
-                    args["_flowdoc_auth_header"] = _auth
-                    if stream_sink is not None:
-                        args["stream_sink"] = stream_sink
-                    result = await handler(**args)
-                else:
-                    result = await handler(arguments)
-            elif function_name == "doc_get_tree":
-                base_url, auth_header = _get_flowdoc_config(
-                    user_id, conversation_id, flops_authorization=flops_authorization
-                )
-                if not base_url:
-                    result = {"success": False, "error": "未配置 FLOWDOC_API_BASE_URL，无法获取文档树"}
-                elif not auth_header:
-                    result = {"success": False, "error": "未配置 FlowDoc 认证（会话 flowdoc_auth_header 或环境变量 FLOWDOC_AUTH_HEADER）"}
-                else:
-                    root_id = (arguments.get("root_id") if isinstance(arguments, dict) else None) or None
-                    result = await handler(
-                        root_id=root_id,
-                        base_url=base_url,
-                        auth_header=auth_header,
-                    )
-            elif function_name == "doc_create_from_md":
-                base_url, auth_header = _get_flowdoc_config(
-                    user_id, conversation_id, flops_authorization=flops_authorization
-                )
-                if not base_url:
-                    result = {"success": False, "error": "未配置 FLOWDOC_API_BASE_URL，无法创建文档"}
-                elif not auth_header:
-                    result = {"success": False, "error": "未配置 FlowDoc 认证"}
-                else:
-                    args = arguments if isinstance(arguments, dict) else {}
-                    parent_id = (args.get("parent_id") or "") or ""
-                    title = (args.get("title") or "") or ""
-                    init_md = args.get("initial_content_from_md")
-                    if init_md is None:
-                        init_md = ""
-                    elif not isinstance(init_md, str):
-                        init_md = str(init_md)
-                    result = await handler(
-                        parent_id=parent_id,
-                        title=title,
-                        initial_content_from_md=init_md,
-                        base_url=base_url,
-                        auth_header=auth_header,
-                    )
-            elif function_name == "doc_create_folder":
-                base_url, auth_header = _get_flowdoc_config(
-                    user_id, conversation_id, flops_authorization=flops_authorization
-                )
-                if not base_url:
-                    result = {"success": False, "error": "未配置 FLOWDOC_API_BASE_URL，无法创建文件夹"}
-                elif not auth_header:
-                    result = {"success": False, "error": "未配置 FlowDoc 认证"}
-                else:
-                    args = arguments if isinstance(arguments, dict) else {}
-                    folder_name = args.get("name")
-                    if folder_name is None:
-                        folder_name = ""
-                    elif not isinstance(folder_name, str):
-                        folder_name = str(folder_name)
-                    parent_for_folder = args.get("parent_id")
-                    if parent_for_folder is None:
-                        parent_for_folder = ""
-                    elif not isinstance(parent_for_folder, str):
-                        parent_for_folder = str(parent_for_folder)
-                    result = await handler(
-                        name=folder_name,
-                        parent_id=parent_for_folder,
-                        base_url=base_url,
-                        auth_header=auth_header,
-                    )
-            elif function_name == "doc_delete":
-                base_url, auth_header = _get_flowdoc_config(
-                    user_id, conversation_id, flops_authorization=flops_authorization
-                )
-                if not base_url:
-                    result = {"success": False, "error": "未配置 FLOWDOC_API_BASE_URL，无法删除文档"}
-                elif not auth_header:
-                    result = {"success": False, "error": "未配置 FlowDoc 认证"}
-                else:
-                    item_ids = (arguments.get("item_ids") if isinstance(arguments, dict) else None) or []
-                    if not isinstance(item_ids, list):
-                        item_ids = [item_ids] if item_ids else []
-                    result = await handler(item_ids=item_ids, base_url=base_url, auth_header=auth_header)
-            elif function_name == "doc_move":
-                base_url, auth_header = _get_flowdoc_config(
-                    user_id, conversation_id, flops_authorization=flops_authorization
-                )
-                if not base_url:
-                    result = {"success": False, "error": "未配置 FLOWDOC_API_BASE_URL，无法移动文档"}
-                elif not auth_header:
-                    result = {"success": False, "error": "未配置 FlowDoc 认证"}
-                else:
-                    item_id = (arguments.get("item_id") if isinstance(arguments, dict) else None) or ""
-                    parent_id = (arguments.get("parent_id") if isinstance(arguments, dict) else None) or ""
-                    result = await handler(
-                        item_id=item_id,
-                        parent_id=parent_id,
-                        base_url=base_url,
-                        auth_header=auth_header,
-                    )
-            elif function_name == "doc_update_meta":
-                base_url, auth_header = _get_flowdoc_config(
-                    user_id, conversation_id, flops_authorization=flops_authorization
-                )
-                if not base_url:
-                    result = {"success": False, "error": "未配置 FLOWDOC_API_BASE_URL，无法更新 meta"}
-                elif not auth_header:
-                    result = {"success": False, "error": "未配置 FlowDoc 认证"}
-                else:
-                    args = arguments if isinstance(arguments, dict) else {}
-                    item_id = (args.get("item_id") or "") or ""
-                    title = args.get("title") if isinstance(args.get("title"), str) else None
-                    result = await handler(
-                        item_id=item_id,
-                        title=title,
-                        base_url=base_url,
-                        auth_header=auth_header,
-                    )
-            elif function_name == "doc_read":
-                base_url, auth_header = _get_flowdoc_config(
-                    user_id, conversation_id, flops_authorization=flops_authorization
-                )
-                if not base_url:
-                    result = {"success": False, "error": "未配置 FLOWDOC_API_BASE_URL，无法读取文档"}
-                elif not auth_header:
-                    result = {"success": False, "error": "未配置 FlowDoc 认证"}
-                else:
-                    doc_id = (arguments.get("doc_id") if isinstance(arguments, dict) else None) or ""
-                    result = await handler(doc_id=doc_id, base_url=base_url, auth_header=auth_header)
-                    if (
-                        isinstance(result, dict)
-                        and result.get("success")
-                        and isinstance(result.get("markdown"), str)
-                    ):
-                        _flowdoc_mark_read_ok(user_id, conversation_id, doc_id)
-            elif function_name == "doc_write_as_md":
-                base_url, auth_header = _get_flowdoc_config(
-                    user_id, conversation_id, flops_authorization=flops_authorization
-                )
-                if not base_url:
-                    result = {"success": False, "error": "未配置 FLOWDOC_API_BASE_URL，无法写入文档"}
-                elif not auth_header:
-                    result = {"success": False, "error": "未配置 FlowDoc 认证"}
-                else:
-                    doc_id = (arguments.get("doc_id") if isinstance(arguments, dict) else None) or ""
-                    markdown = (arguments.get("markdown") if isinstance(arguments, dict) else None) or ""
-                    _gate_w = _flowdoc_require_recent_read(user_id, conversation_id, doc_id)
-                    if _gate_w:
-                        result = {"success": False, "error": _gate_w}
-                    else:
-                        result = await handler(
-                            doc_id=doc_id,
-                            markdown=markdown,
-                            base_url=base_url,
-                            auth_header=auth_header,
-                        )
-                        if isinstance(result, dict) and result.get("success"):
-                            # 门禁有效期 = 一次 agent 循环，而非一次编辑：写成功后刷新（而非清除）read-ok，
-                            # 让同一循环里后续顺序/批量的编辑不再被 coerce 成 doc_read。anti-hallucination
-                            # 仍由"首次写入前 gate 不存在即拦截、强制先 doc_read"保证。
-                            _flowdoc_mark_read_ok(user_id, conversation_id, doc_id)
-            elif function_name == "doc_edit_as_md":
-                base_url, auth_header = _get_flowdoc_config(
-                    user_id, conversation_id, flops_authorization=flops_authorization
-                )
-                if not base_url:
-                    result = {"success": False, "error": "未配置 FLOWDOC_API_BASE_URL，无法编辑文档"}
-                elif not auth_header:
-                    result = {"success": False, "error": "未配置 FlowDoc 认证"}
-                else:
-                    doc_id = (arguments.get("doc_id") if isinstance(arguments, dict) else None) or ""
-                    payload = arguments if isinstance(arguments, dict) else {}
-                    spec, spec_err = _parse_edit_spec_from_payload(payload)
-                    if spec_err:
-                        result = {"success": False, "error": spec_err}
-                    else:
-                        _gate_e = _flowdoc_require_recent_read(user_id, conversation_id, doc_id)
-                        if _gate_e:
-                            result = {"success": False, "error": _gate_e}
-                        else:
-                            replace_all_ed = (
-                                _parse_replace_all_flag(arguments.get("replace_all"))
-                                if isinstance(arguments, dict)
-                                else False
-                            )
-                            handler_kwargs = {
-                                "doc_id": doc_id,
-                                "new_string": spec["new_string"],
-                                "replace_all": replace_all_ed,
-                                "base_url": base_url,
-                                "auth_header": auth_header,
-                            }
-                            if spec["mode"] == "exact":
-                                handler_kwargs["old_string"] = spec["old_string"]
-                            else:
-                                handler_kwargs["prefix"] = spec["prefix"]
-                                handler_kwargs["suffix"] = spec["suffix"]
-                            result = await handler(**handler_kwargs)
-                            if isinstance(result, dict) and result.get("success"):
-                                # 见 doc_write_as_md 处说明：编辑成功刷新门禁，有效期跨整个 agent 循环
-                                _flowdoc_mark_read_ok(user_id, conversation_id, doc_id)
-            elif function_name == "doc_patch_as_md":
-                base_url, auth_header = _get_flowdoc_config(
-                    user_id, conversation_id, flops_authorization=flops_authorization
-                )
-                if not base_url:
-                    result = {"success": False, "error": "未配置 FLOWDOC_API_BASE_URL，无法编辑文档"}
-                elif not auth_header:
-                    result = {"success": False, "error": "未配置 FlowDoc 认证"}
-                else:
-                    doc_id = (arguments.get("doc_id") if isinstance(arguments, dict) else None) or ""
-                    edits = arguments.get("edits") if isinstance(arguments, dict) else None
-                    _gate_p = _flowdoc_require_recent_read(user_id, conversation_id, doc_id)
-                    if _gate_p:
-                        result = {"success": False, "error": _gate_p}
-                    else:
-                        result = await handler(
-                            doc_id=doc_id,
-                            edits=edits if isinstance(edits, list) else [],
-                            base_url=base_url,
-                            auth_header=auth_header,
-                        )
-                        if isinstance(result, dict) and result.get("success"):
-                            # 见 doc_write_as_md 处说明：编辑成功刷新门禁，有效期跨整个 agent 循环
-                            _flowdoc_mark_read_ok(user_id, conversation_id, doc_id)
-            elif function_name == "doc_attach_file_from_url":
-                base_url, auth_header = _get_flowdoc_config(
-                    user_id, conversation_id, flops_authorization=flops_authorization
-                )
-                if not base_url:
-                    result = {"success": False, "error": "未配置 FLOWDOC_API_BASE_URL"}
-                elif not auth_header:
-                    result = {"success": False, "error": "未配置 FlowDoc 认证"}
-                else:
-                    args = arguments if isinstance(arguments, dict) else {}
-                    doc_id = (args.get("doc_id") or "") or ""
-                    source_url = (args.get("source_url") or "") or ""
-                    fn = args.get("filename") if isinstance(args.get("filename"), str) else None
-                    as_image = bool(args.get("as_image"))
-                    alt = args.get("alt") if isinstance(args.get("alt"), str) else None
-                    width_raw = args.get("width")
-                    if isinstance(width_raw, bool):  # 防 True/False 被当 int
-                        width_val = None
-                    elif isinstance(width_raw, int):
-                        width_val = width_raw
-                    elif isinstance(width_raw, str) and width_raw.strip().isdigit():
-                        width_val = int(width_raw.strip())
-                    else:
-                        width_val = None
-                    caption = args.get("caption") if isinstance(args.get("caption"), str) else None
-                    crop_raw = args.get("crop")
-                    crop_val = None
-                    if isinstance(crop_raw, list) and len(crop_raw) == 4:
-                        try:
-                            crop_val = [float(v) for v in crop_raw]
-                        except (TypeError, ValueError):
-                            crop_val = None
-                    result = await handler(
-                        doc_id=doc_id,
-                        source_url=source_url,
-                        base_url=base_url,
-                        auth_header=auth_header,
-                        filename=fn,
-                        as_image=as_image,
-                        alt=alt,
-                        width=width_val,
-                        caption=caption,
-                        crop=crop_val,
-                    )
-            elif function_name == "doc_paper_get_sections":
-                base_url, auth_header = _get_flowdoc_config(
-                    user_id, conversation_id, flops_authorization=flops_authorization
-                )
-                if not base_url:
-                    result = {"success": False, "error": "未配置 FLOWDOC_API_BASE_URL"}
-                elif not auth_header:
-                    result = {"success": False, "error": "未配置 FlowDoc 认证"}
-                else:
-                    doc_id = (arguments.get("doc_id") if isinstance(arguments, dict) else None) or ""
-                    result = await doc_paper_get_sections_handler(
-                        doc_id, base_url=base_url, auth_header=auth_header
-                    )
-            elif function_name == "doc_paper_read":
-                base_url, auth_header = _get_flowdoc_config(
-                    user_id, conversation_id, flops_authorization=flops_authorization
-                )
-                if not base_url:
-                    result = {"success": False, "error": "未配置 FLOWDOC_API_BASE_URL"}
-                elif not auth_header:
-                    result = {"success": False, "error": "未配置 FlowDoc 认证"}
-                else:
-                    args = arguments if isinstance(arguments, dict) else {}
-                    doc_id = (args.get("doc_id") or "") or ""
-                    mc = args.get("max_chars", 24000)
-                    try:
-                        mc_i = int(mc)
-                    except (TypeError, ValueError):
-                        mc_i = 24000
-                    outp = (args.get("output") or "text") or "text"
-                    sp = args.get("section_path")
-                    if not isinstance(sp, list):
-                        sp = None
-                    oi = args.get("outline_index")
-                    if oi is not None:
-                        try:
-                            oi = int(oi)
-                        except (TypeError, ValueError):
-                            oi = None
-                    result = await doc_paper_read_handler(
-                        doc_id,
-                        base_url=base_url,
-                        auth_header=auth_header,
-                        section_id=(args.get("section_id") or None),
-                        outline_index=oi,
-                        section_path=sp,
-                        max_chars=mc_i,
-                        output=str(outp).strip().lower(),
-                    )
-            elif function_name == "doc_transcription_read":
-                base_url, auth_header = _get_flowdoc_config(
-                    user_id, conversation_id, flops_authorization=flops_authorization
-                )
-                if not base_url:
-                    result = {"success": False, "error": "未配置 FLOWDOC_API_BASE_URL"}
-                elif not auth_header:
-                    result = {"success": False, "error": "未配置 FlowDoc 认证"}
-                else:
-                    args = arguments if isinstance(arguments, dict) else {}
-                    doc_id = (args.get("doc_id") or "") or ""
-                    mc = args.get("max_chars", 24000)
-                    try:
-                        mc_i = int(mc)
-                    except (TypeError, ValueError):
-                        mc_i = 24000
-                    outp = (args.get("output") or "text") or "text"
-                    result = await doc_transcription_read_handler(
-                        doc_id,
-                        base_url=base_url,
-                        auth_header=auth_header,
-                        max_chars=mc_i,
-                        output=str(outp).strip().lower(),
-                    )
-            elif function_name == "doc_paper_bake_html":
-                base_url, auth_header = _get_flowdoc_config(
-                    user_id, conversation_id, flops_authorization=flops_authorization
-                )
-                if not base_url:
-                    result = {"success": False, "error": "未配置 FLOWDOC_API_BASE_URL"}
-                elif not auth_header:
-                    result = {"success": False, "error": "未配置 FlowDoc 认证"}
-                else:
-                    args = arguments if isinstance(arguments, dict) else {}
-                    doc_id = (args.get("doc_id") or "") or ""
-                    fr = args.get("force_refresh")
-                    result = await doc_paper_bake_html_handler(
-                        doc_id,
-                        base_url=base_url,
-                        auth_header=auth_header,
-                        force_refresh=bool(fr),
-                    )
-            elif function_name == "doc_paper_import_from_pdf_url":
-                base_url, auth_header = _get_flowdoc_config(
-                    user_id, conversation_id, flops_authorization=flops_authorization
-                )
-                if not base_url:
-                    result = {"success": False, "error": "未配置 FLOWDOC_API_BASE_URL"}
-                elif not auth_header:
-                    result = {"success": False, "error": "未配置 FlowDoc 认证"}
-                else:
-                    args = arguments if isinstance(arguments, dict) else {}
-                    src = (args.get("source_pdf_url") or "").strip()
-                    pid = args.get("parent_id")
-                    pid_s = str(pid).strip() if pid not in (None, "") else None
-                    tit = (args.get("title") or "").strip() or None
-                    tbh = args.get("try_bake_html")
-                    if tbh is None:
-                        tbh = True
-                    result = await doc_paper_import_from_pdf_url_handler(
-                        src,
-                        base_url=base_url,
-                        auth_header=auth_header,
-                        parent_id=pid_s,
-                        title=tit,
-                        try_bake_html=bool(tbh),
-                    )
-            elif function_name == "doc_paper_import_from_arxiv":
-                base_url, auth_header = _get_flowdoc_config(
-                    user_id, conversation_id, flops_authorization=flops_authorization
-                )
-                if not base_url:
-                    result = {"success": False, "error": "未配置 FLOWDOC_API_BASE_URL"}
-                elif not auth_header:
-                    result = {"success": False, "error": "未配置 FlowDoc 认证"}
-                else:
-                    args = arguments if isinstance(arguments, dict) else {}
-                    axid = (args.get("arxiv_id") or "").strip()
-                    pid = args.get("parent_id")
-                    pid_s = str(pid).strip() if pid not in (None, "") else None
-                    tit = (args.get("title") or "").strip() or None
-                    tbh = args.get("try_bake_html")
-                    if tbh is None:
-                        tbh = True
-                    result = await doc_paper_import_from_arxiv_handler(
-                        axid,
-                        base_url=base_url,
-                        auth_header=auth_header,
-                        parent_id=pid_s,
-                        title=tit,
-                        try_bake_html=bool(tbh),
-                    )
-            elif function_name == "doc_create_subdoc":
-                base_url, auth_header = _get_flowdoc_config(
-                    user_id, conversation_id, flops_authorization=flops_authorization
-                )
-                if not base_url:
-                    result = {"success": False, "error": "未配置 FLOWDOC_API_BASE_URL"}
-                elif not auth_header:
-                    result = {"success": False, "error": "未配置 FlowDoc 认证"}
-                else:
-                    args = arguments if isinstance(arguments, dict) else {}
-                    parent_for_sd = (args.get("parent_id") or "") or ""
-                    subdoc_t = (args.get("subdoc_type") or "") or ""
-                    raw_name = args.get("name")
-                    if raw_name is None or raw_name == "":
-                        name_opt = None
-                    else:
-                        name_opt = str(raw_name).strip() or None
-                    result = await doc_create_subdoc_handler(
-                        parent_id=parent_for_sd,
-                        subdoc_type=subdoc_t,
-                        name=name_opt,
-                        base_url=base_url,
-                        auth_header=auth_header,
-                    )
-            elif function_name == "doc_manage_subdoc":
-                base_url, auth_header = _get_flowdoc_config(
-                    user_id, conversation_id, flops_authorization=flops_authorization
-                )
-                if not base_url:
-                    result = {"success": False, "error": "未配置 FLOWDOC_API_BASE_URL"}
-                elif not auth_header:
-                    result = {"success": False, "error": "未配置 FlowDoc 认证"}
-                else:
-                    args = arguments if isinstance(arguments, dict) else {}
-                    sd_id = (args.get("subdoc_id") or "") or ""
-                    sd_action = (args.get("action") or "") or ""
-                    result = await doc_manage_subdoc_handler(
-                        subdoc_id=sd_id,
-                        action=sd_action,
-                        base_url=base_url,
-                        auth_header=auth_header,
-                    )
-            elif function_name == "doc_paper_create_note_subdoc":
-                base_url, auth_header = _get_flowdoc_config(
-                    user_id, conversation_id, flops_authorization=flops_authorization
-                )
-                if not base_url:
-                    result = {"success": False, "error": "未配置 FLOWDOC_API_BASE_URL"}
-                elif not auth_header:
-                    result = {"success": False, "error": "未配置 FlowDoc 认证"}
-                else:
-                    args = arguments if isinstance(arguments, dict) else {}
-                    pid_paper = (args.get("paper_doc_id") or "") or ""
-                    result = await doc_paper_create_note_subdoc_handler(
-                        pid_paper,
-                        base_url=base_url,
-                        auth_header=auth_header,
-                    )
-            elif function_name == "doc_paper_create_exp_subdoc":
-                base_url, auth_header = _get_flowdoc_config(
-                    user_id, conversation_id, flops_authorization=flops_authorization
-                )
-                if not base_url:
-                    result = {"success": False, "error": "未配置 FLOWDOC_API_BASE_URL"}
-                elif not auth_header:
-                    result = {"success": False, "error": "未配置 FlowDoc 认证"}
-                else:
-                    args = arguments if isinstance(arguments, dict) else {}
-                    pid_paper = (args.get("paper_doc_id") or "") or ""
-                    result = await doc_paper_create_exp_subdoc_handler(
-                        pid_paper,
-                        base_url=base_url,
-                        auth_header=auth_header,
-                    )
-            elif function_name == "typer_test":
-                msg = (arguments.get("message") if isinstance(arguments, dict) else None) or ""
-                delay = float(arguments.get("delay_per_char", 0.05)) if isinstance(arguments, dict) else 0.05
-                result = await typer_test_handler(message=msg, delay_per_char=delay, stream_sink=stream_sink)
-            elif function_name == "progress_test":
-                total = int(arguments.get("total", 10)) if isinstance(arguments, dict) else 10
-                delay = float(arguments.get("delay", 0.3)) if isinstance(arguments, dict) else 0.3
-                result = await progress_test_handler(total=total, delay=delay, stream_sink=stream_sink)
-            elif function_name == "generate_article_test":
-                topic = (arguments.get("topic") or arguments.get("prompt") or "") if isinstance(arguments, dict) else ""
-                model_id = (arguments.get("model_id") or "").strip() or _get_article_gen_model_for_user(user_id)
-                api_key = _get_litellm_api_key(model_id)
-                result = await generate_article_test_handler(
-                    topic=topic, stream_sink=stream_sink, model_id=model_id, api_key=api_key
-                )
-            elif function_name.startswith("sync_"):
-                # 飞书同步工具：base_url/auth_header 转发到 flowdoc-server 的 /api/feishu/sync/*
-                # （见 tools/feishu_sync/client.py），与 flowbase / paper 工具同构。推送时正文由
-                # 服务端从该文档导出 Markdown（crawl_export_doc），无需手动提供。
-                fs_base_url, fs_auth_header = _get_flowdoc_config(
-                    user_id, conversation_id, flops_authorization=flops_authorization
-                )
-                result = await execute_sync_tool(
-                    function_name,
-                    arguments if isinstance(arguments, dict) else {},
-                    base_url=fs_base_url,
-                    auth_header=fs_auth_header,
-                )
-            elif function_name.startswith("flowbase_"):
-                # FlowBase 数据工具：owner_user_id（=user_id）做归属校验；base_url/auth_header
-                # 是访问 FlowBase 后端（在 flowdoc-server，/api/base/*）的传输凭证——所有操作都
-                # 经它走 HTTP（见 tools/flowbase/client.py），与 paper 工具同构。
-                fb_base_url, fb_auth_header = _get_flowdoc_config(
-                    user_id, conversation_id, flops_authorization=flops_authorization
-                )
-                result = await execute_flowbase_tool(
-                    function_name,
-                    arguments if isinstance(arguments, dict) else {},
-                    owner_user_id=user_id,
-                    base_url=fb_base_url,
-                    auth_header=fb_auth_header,
-                )
-            else:
-                # 其他工具：arguments 为 dict 时按需注入 stream_sink
-                if isinstance(arguments, dict):
-                    kwargs = _kwargs_with_stream_sink(handler, dict(arguments), stream_sink)
-                    result = await handler(**kwargs)
-                else:
-                    result = await handler(arguments)
-            
+            # 统一调用协议：每个业务 handler 都以 (arguments, ctx) 形态被调用，
+            # dispatcher 不再持有任何具体工具的参数形状。迁移过的工具在注册表挂了
+            # 专用 _uhandler（产品侧 adapter，自行解包 arguments + 取业务上下文）；
+            # 其余工具用通用 kwargs_adapter 把「按 arguments 键名收 **kwargs」的
+            # handler 现场包成同一签名（含 stream_sink 按需注入）。
+            ctx = ToolContext(
+                user_id=user_id,
+                conversation_id=conversation_id,
+                function_name=function_name,
+                tool_domains=tool_domains,
+                client_ip=client_ip,
+                stream_sink=stream_sink,
+                flops_authorization=flops_authorization,
+                request_id=str(getattr(tool_call, "id", "") or "") or None,
+            )
+            _uhandler = get_unified_handler(domain_hint, function_name) or kwargs_adapter(handler)
+            result = await _uhandler(arguments, ctx)
+
             logger.info(f"工具执行成功: {function_name}, 结果: {result}")
             return result
         except Exception as e:
@@ -9052,6 +8254,882 @@ def _required_domain_for_local_executor_tool(function_name: str) -> Optional[str
 
 # 初始化工具注册表（须在 LOCAL_EXECUTOR_TOOLS_BY_DOMAIN / LOCAL_EXECUTOR_TOOLS 定义之后）
 init_tool_registry()
+
+
+# ---------------------------------------------------------------------------
+# Refactor 1 —— 统一签名工具 adapter（产品侧）。每个 adapter 逐字搬自 execute_tool
+# 历史 per-tool 分支，签名统一为 (arguments, ctx)；协议字段从 ctx 取，业务 handler /
+# helper 仍在本产品仓库内直接引用。dispatcher 命中 _uhandler 即走这里，行为不变。
+# 分组迁移：general → flowtask → flowdoc → 4 个 helper-dependent；迁完删空 elif 链。
+# ── general tools ──────────────────────────────────────────────────────────
+async def _u_open_tool_packages(arguments, ctx):
+    package_paths = arguments.get("package_paths") if isinstance(arguments, dict) else arguments
+    return await open_tool_packages_handler(package_paths, ctx.user_id, ctx.conversation_id)
+
+
+async def _u_close_tool_packages(arguments, ctx):
+    package_paths = arguments.get("package_paths") if isinstance(arguments, dict) else arguments
+    return await close_tool_packages_handler(package_paths, ctx.user_id, ctx.conversation_id)
+
+
+async def _u_select_default_executor_for_current_session(arguments, ctx):
+    raw_ex = (arguments.get("device_id") if isinstance(arguments, dict) else None)
+    return await select_default_executor_for_current_session_handler(raw_ex, ctx.user_id, ctx.conversation_id)
+
+
+async def _u_get_current_time(arguments, ctx):
+    return await get_current_time_handler()
+
+
+async def _u_get_moon_phase(arguments, ctx):
+    if isinstance(arguments, dict):
+        year = arguments.get("year")
+        month = arguments.get("month")
+        day = arguments.get("day")
+        try:
+            year = int(year) if year is not None else None
+            month = int(month) if month is not None else None
+            day = int(day) if day is not None else None
+        except (ValueError, TypeError):
+            year = month = day = None
+    else:
+        year = month = day = None
+    return await get_moon_phase_handler(year, month, day)
+
+
+async def _u_get_weather(arguments, ctx):
+    if isinstance(arguments, dict):
+        city = arguments.get("city")
+        latitude = arguments.get("latitude")
+        longitude = arguments.get("longitude")
+        start_date = arguments.get("start_date")
+        end_date = arguments.get("end_date")
+        include_current = arguments.get("include_current")
+        daily = arguments.get("daily")
+        hourly = arguments.get("hourly")
+        daily_variables = arguments.get("daily_variables")
+        hourly_variables = arguments.get("hourly_variables")
+    else:
+        city = latitude = longitude = start_date = end_date = None
+        include_current = daily = hourly = daily_variables = hourly_variables = None
+    return await get_weather_handler(
+        city=city,
+        latitude=latitude,
+        longitude=longitude,
+        client_ip=ctx.client_ip,
+        start_date=start_date,
+        end_date=end_date,
+        include_current=include_current,
+        daily=daily,
+        hourly=hourly,
+        daily_variables=daily_variables,
+        hourly_variables=hourly_variables,
+    )
+
+
+async def _u_get_lunar_calendar(arguments, ctx):
+    if isinstance(arguments, dict):
+        solar_date = arguments.get("solar_date")
+        lunar_year = arguments.get("lunar_year")
+        lunar_month = arguments.get("lunar_month")
+        lunar_day = arguments.get("lunar_day")
+        leap_month = arguments.get("leap_month")
+        festival = arguments.get("festival")
+        festival_year = arguments.get("festival_year")
+    else:
+        solar_date = lunar_year = lunar_month = lunar_day = leap_month = festival = festival_year = None
+    return await get_lunar_calendar_handler(
+        solar_date=solar_date,
+        lunar_year=lunar_year,
+        lunar_month=lunar_month,
+        lunar_day=lunar_day,
+        leap_month=leap_month,
+        festival=festival,
+        festival_year=festival_year,
+    )
+
+
+async def _u_memory_recall(arguments, ctx):
+    q = ""
+    u = ""
+    _explicit_aid = ""
+    if isinstance(arguments, dict):
+        q = str(arguments.get("query") or "").strip()
+        u = str(arguments.get("url") or "").strip()
+        # 工具测试页透传的 bound_agent_id（test endpoint 写进来）；pop 掉避免泄漏到 handler 实参
+        _explicit_aid = str(arguments.pop("_test_bound_agent_id", "") or "").strip()
+    main_model_id = get_conversation_model(ctx.user_id, conversation_id=ctx.conversation_id)
+    _bound_override = ""
+    if ctx.conversation_id in ("tool-test", FLOPS_TOOL_TEST_INFLIGHT_CONVERSATION_ID):
+        if _explicit_aid:
+            _bound_override = _explicit_aid
+        else:
+            try:
+                from agentf_system.storage import (
+                    ensure_user_has_at_least_one_agentf_soul,
+                    list_agentf_soul_agent_ids,
+                )
+                ensure_user_has_at_least_one_agentf_soul(redis_client_user, ctx.user_id)
+                _ids = list_agentf_soul_agent_ids(redis_client_user, ctx.user_id) or []
+                _bound_override = _ids[0] if _ids else "default"
+            except Exception:
+                _bound_override = "default"
+    return await memory_recall_handler(
+        query=q,
+        url=u,
+        user_id=ctx.user_id,
+        conversation_id=ctx.conversation_id,
+        main_model_id=main_model_id,
+        redis_client=redis_client_user,
+        bound_agent_id_override=_bound_override,
+    )
+
+
+async def _u_ask_user_question(arguments, ctx):
+    return ask_user_question_handler(arguments)
+
+
+async def _u_read_image(arguments, ctx):
+    _ri_url = ""
+    _ri_q = ""
+    if isinstance(arguments, dict):
+        _ri_url = str(arguments.get("url") or "").strip()
+        _ri_q = str(arguments.get("question") or "").strip()
+    _ri_main_model = get_conversation_model(ctx.user_id, conversation_id=ctx.conversation_id)
+    return await read_image_handler(
+        url=_ri_url,
+        question=_ri_q,
+        user_id=ctx.user_id,
+        conversation_id=ctx.conversation_id,
+        main_model_id=_ri_main_model,
+    )
+
+
+for _dom, _name, _adapter in [
+    ("/tools", "open_tool_packages", _u_open_tool_packages),
+    ("/tools", "close_tool_packages", _u_close_tool_packages),
+    ("/tools", "select_default_executor_for_current_session", _u_select_default_executor_for_current_session),
+    ("/tools/general", "get_current_time", _u_get_current_time),
+    ("/tools/astro", "get_moon_phase", _u_get_moon_phase),
+    ("/tools/general", "get_weather", _u_get_weather),
+    ("/tools/general", "get_lunar_calendar", _u_get_lunar_calendar),
+    ("/tools", "memory_recall", _u_memory_recall),
+    ("/tools", "ask_user_question", _u_ask_user_question),
+    ("/tools", "read_image", _u_read_image),
+]:
+    register_unified_handler(_dom, _name, _adapter)
+
+
+# ── flowtask tools（均需 user_id + FlowTask access_token）─────────────────────
+async def _u_get_tasks(arguments, ctx):
+    # FlowTask 工具需要 user_id 和 access_token
+    access_token = get_user_access_token(ctx.user_id)
+    if not access_token:
+        return {
+            "success": False,
+            "error": "无法获取用户的访问令牌，请确保用户已登录 FlowTask"
+        }
+    # 提取参数
+    if isinstance(arguments, dict):
+        year = arguments.get("year")
+        month = arguments.get("month")
+        day = arguments.get("day")
+        done = arguments.get("done")
+        date_field = arguments.get("date_field", "createddatetime")
+        # 类型转换
+        try:
+            year = int(year) if year is not None else None
+            month = int(month) if month is not None else None
+            day = int(day) if day is not None else None
+            if done is not None:
+                done = bool(done)
+        except (ValueError, TypeError) as e:
+            logger.warning(f"参数类型转换失败: {e}")
+        return await get_tasks_handler(
+            user_id=ctx.user_id,
+            access_token=access_token,
+            year=year,
+            month=month,
+            day=day,
+            done=done,
+            date_field=date_field
+        )
+    else:
+        return await get_tasks_handler(user_id=ctx.user_id, access_token=access_token)
+
+
+async def _u_list_flowtask_projects(arguments, ctx):
+    access_token = get_user_access_token(ctx.user_id)
+    if not access_token:
+        return {
+            "success": False,
+            "error": "无法获取用户的访问令牌，请确保用户已登录 FlowTask",
+        }
+    include_archived = False
+    if isinstance(arguments, dict):
+        raw = arguments.get("include_archived")
+        if raw is not None:
+            include_archived = bool(raw)
+    return await list_flowtask_projects_handler(
+        user_id=ctx.user_id,
+        access_token=access_token,
+        include_archived=include_archived,
+    )
+
+
+async def _u_show_task_tree_in_project(arguments, ctx):
+    access_token = get_user_access_token(ctx.user_id)
+    if not access_token:
+        return {
+            "success": False,
+            "error": "无法获取用户的访问令牌，请确保用户已登录 FlowTask",
+        }
+    project_id = None
+    full_task_ids = False
+    include_task_fields = None
+    if isinstance(arguments, dict):
+        project_id = arguments.get("project_id")
+        raw_full = arguments.get("full_task_ids")
+        if raw_full is not None:
+            full_task_ids = bool(raw_full)
+        include_task_fields = arguments.get("include_task_fields")
+    if project_id is not None:
+        project_id = str(project_id).strip()
+    return await show_task_tree_in_project_handler(
+        user_id=ctx.user_id,
+        access_token=access_token,
+        project_id=project_id or "",
+        full_task_ids=full_task_ids,
+        include_task_fields=include_task_fields,
+    )
+
+
+async def _u_create_task(arguments, ctx):
+    access_token = get_user_access_token(ctx.user_id)
+    if not access_token:
+        return {"success": False, "error": "无法获取用户的访问令牌，请确保用户已登录 FlowTask"}
+    args = arguments if isinstance(arguments, dict) else {}
+    return await create_task_handler(
+        user_id=ctx.user_id,
+        access_token=access_token,
+        project_id=str(args.get("project_id", "")).strip(),
+        title=str(args.get("title", "")).strip(),
+        note=str(args.get("note", "") or "") if args.get("note") is not None else "",
+        parent_task_id=str(args.get("parent_task_id") or "").strip() if args.get("parent_task_id") else None,
+        existing_child_id=str(args.get("existing_child_id") or "").strip() if args.get("existing_child_id") else None,
+        end_datetime=str(args.get("end_datetime") or "").strip() if args.get("end_datetime") else None,
+        priority=str(args.get("priority") or "").strip() if args.get("priority") else None,
+        task_type=str(args.get("type") or "task").strip(),
+        unorganized=bool(args.get("unorganized", False)),
+        files=args.get("files") if args.get("files") else None,
+    )
+
+
+async def _u_update_task(arguments, ctx):
+    access_token = get_user_access_token(ctx.user_id)
+    if not access_token:
+        return {"success": False, "error": "无法获取用户的访问令牌，请确保用户已登录 FlowTask"}
+    args = arguments if isinstance(arguments, dict) else {}
+    # 只传已提供的字段；未传的靠 handler 的 _UNSET sentinel 跳过
+    kw: dict = {"user_id": ctx.user_id, "access_token": access_token, "task_id": str(args.get("task_id", "")).strip()}
+    for _k in ("title", "note", "done", "priority", "end_datetime", "completed_time", "doing", "start_datetime", "acceptance_status"):
+        if _k in args and args[_k] is not None:
+            kw[_k] = args[_k]
+    if "files" in args:
+        kw["files"] = args.get("files")
+    return await update_task_handler(**kw)
+
+
+async def _u_move_task_to_project(arguments, ctx):
+    access_token = get_user_access_token(ctx.user_id)
+    if not access_token:
+        return {"success": False, "error": "无法获取用户的访问令牌，请确保用户已登录 FlowTask"}
+    args = arguments if isinstance(arguments, dict) else {}
+    return await move_task_to_project_handler(
+        user_id=ctx.user_id,
+        access_token=access_token,
+        task_id=str(args.get("task_id", "")).strip(),
+        target_project_id=str(args.get("target_project_id", "")).strip(),
+    )
+
+
+async def _u_delete_task(arguments, ctx):
+    access_token = get_user_access_token(ctx.user_id)
+    if not access_token:
+        return {"success": False, "error": "无法获取用户的访问令牌，请确保用户已登录 FlowTask"}
+    args = arguments if isinstance(arguments, dict) else {}
+    return await delete_task_handler(
+        user_id=ctx.user_id,
+        access_token=access_token,
+        task_id=str(args.get("task_id", "")).strip(),
+    )
+
+
+for _dom, _name, _adapter in [
+    ("/tools/planning", "get_tasks", _u_get_tasks),
+    ("/tools/planning", "list_flowtask_projects", _u_list_flowtask_projects),
+    ("/tools/planning", "show_task_tree_in_project", _u_show_task_tree_in_project),
+    ("/tools/planning", "create_task", _u_create_task),
+    ("/tools/planning", "update_task", _u_update_task),
+    ("/tools/planning", "move_task_to_project", _u_move_task_to_project),
+    ("/tools/planning", "delete_task", _u_delete_task),
+]:
+    register_unified_handler(_dom, _name, _adapter)
+
+
+# ── web_search tools（search_engine / read_page_subagent 共用一段；handler 按 name 解析）──
+async def _u_search_or_read_subagent(arguments, ctx):
+    function_name = ctx.function_name
+    handler = get_tool_handler("/tools/web_search", function_name)
+    # 读页/搜索筛选用「与主模型同供应商」的小快模型 + 对应 Key（勿用主模型 ID + OpenRouter Key）
+    _b = auxiliary_task_litellm_bundle(get_conversation_model(ctx.user_id, conversation_id=ctx.conversation_id) or "", "web_read")
+    if isinstance(arguments, dict):
+        args = dict(arguments)
+        if function_name == "search_engine" and "queries" not in args and "query" in args:
+            q = args.pop("query", None)
+            if q is not None:
+                args["queries"] = [q] if isinstance(q, str) else (q if isinstance(q, list) else [str(q)])
+        if function_name == "read_page_subagent" and "items" not in args and "url" in args:
+            u = args.pop("url", None)
+            t = args.pop("title", None)
+            if u is not None:
+                args["items"] = [{"url": str(u), **({"title": t} if t is not None else {})}]
+        _read_kw: dict = {
+            **args,
+            "api_key": _b.api_key or None,
+            "model": _b.litellm_model or None,
+            "litellm_api_base": _b.api_base,
+            "summarizer_model_id": _b.logical_model_id,
+        }
+        if function_name == "read_page_subagent" and ctx.stream_sink is not None:
+            _read_kw["stream_sink"] = ctx.stream_sink
+        return await handler(**_read_kw)
+    else:
+        return await handler(arguments)
+
+
+async def _u_read_page_raw(arguments, ctx):
+    handler = get_tool_handler("/tools/web_search", "read_page_raw")
+    if isinstance(arguments, dict):
+        args = dict(arguments)
+        if "items" not in args and "url" in args:
+            u = args.pop("url", None)
+            t = args.pop("title", None)
+            if u is not None:
+                args["items"] = [{"url": str(u), **({"title": t} if t is not None else {})}]
+        mtc = args.get("max_text_chars")
+        if mtc is not None:
+            try:
+                args["max_text_chars"] = int(mtc)
+            except (TypeError, ValueError):
+                args.pop("max_text_chars", None)
+        for _k in ("head_keep_chars", "tail_keep_chars", "max_full_chars"):
+            _v = args.get(_k)
+            if _v is not None:
+                try:
+                    args[_k] = int(_v)
+                except (TypeError, ValueError):
+                    args.pop(_k, None)
+        _fb, _auth = _get_flowdoc_config(
+            ctx.user_id, ctx.conversation_id, flops_authorization=ctx.flops_authorization
+        )
+        args["_flowdoc_base_url"] = _fb
+        args["_flowdoc_auth_header"] = _auth
+        if ctx.stream_sink is not None:
+            args["stream_sink"] = ctx.stream_sink
+        return await handler(**args)
+    else:
+        return await handler(arguments)
+
+
+for _dom, _name, _adapter in [
+    ("/tools/web_search", "search_engine", _u_search_or_read_subagent),
+    ("/tools/web_search", "read_page_subagent", _u_search_or_read_subagent),
+    ("/tools/web_search", "read_page_raw", _u_read_page_raw),
+]:
+    register_unified_handler(_dom, _name, _adapter)
+
+
+# ── flowdoc tools（统一走 _get_flowdoc_config gate；每工具 base_url 错误文案不同，保留原样）──
+def _flowdoc_gate_for_adapter(ctx, *, no_base_msg, no_auth_msg="未配置 FlowDoc 认证"):
+    """复刻历史 doc_* 分支顶部的 base_url/auth_header 门禁；返回 (base_url, auth_header, err_or_None)。"""
+    base_url, auth_header = _get_flowdoc_config(
+        ctx.user_id, ctx.conversation_id, flops_authorization=ctx.flops_authorization
+    )
+    if not base_url:
+        return None, None, {"success": False, "error": no_base_msg}
+    if not auth_header:
+        return None, None, {"success": False, "error": no_auth_msg}
+    return base_url, auth_header, None
+
+
+async def _u_doc_get_tree(arguments, ctx):
+    base_url, auth_header, err = _flowdoc_gate_for_adapter(
+        ctx,
+        no_base_msg="未配置 FLOWDOC_API_BASE_URL，无法获取文档树",
+        no_auth_msg="未配置 FlowDoc 认证（会话 flowdoc_auth_header 或环境变量 FLOWDOC_AUTH_HEADER）",
+    )
+    if err:
+        return err
+    root_id = (arguments.get("root_id") if isinstance(arguments, dict) else None) or None
+    return await doc_get_tree_handler(root_id=root_id, base_url=base_url, auth_header=auth_header)
+
+
+async def _u_doc_create_from_md(arguments, ctx):
+    base_url, auth_header, err = _flowdoc_gate_for_adapter(ctx, no_base_msg="未配置 FLOWDOC_API_BASE_URL，无法创建文档")
+    if err:
+        return err
+    args = arguments if isinstance(arguments, dict) else {}
+    parent_id = (args.get("parent_id") or "") or ""
+    title = (args.get("title") or "") or ""
+    init_md = args.get("initial_content_from_md")
+    if init_md is None:
+        init_md = ""
+    elif not isinstance(init_md, str):
+        init_md = str(init_md)
+    return await doc_create_from_md_handler(
+        parent_id=parent_id,
+        title=title,
+        initial_content_from_md=init_md,
+        base_url=base_url,
+        auth_header=auth_header,
+    )
+
+
+async def _u_doc_create_folder(arguments, ctx):
+    base_url, auth_header, err = _flowdoc_gate_for_adapter(ctx, no_base_msg="未配置 FLOWDOC_API_BASE_URL，无法创建文件夹")
+    if err:
+        return err
+    args = arguments if isinstance(arguments, dict) else {}
+    folder_name = args.get("name")
+    if folder_name is None:
+        folder_name = ""
+    elif not isinstance(folder_name, str):
+        folder_name = str(folder_name)
+    parent_for_folder = args.get("parent_id")
+    if parent_for_folder is None:
+        parent_for_folder = ""
+    elif not isinstance(parent_for_folder, str):
+        parent_for_folder = str(parent_for_folder)
+    return await doc_create_folder_handler(
+        name=folder_name,
+        parent_id=parent_for_folder,
+        base_url=base_url,
+        auth_header=auth_header,
+    )
+
+
+async def _u_doc_delete(arguments, ctx):
+    base_url, auth_header, err = _flowdoc_gate_for_adapter(ctx, no_base_msg="未配置 FLOWDOC_API_BASE_URL，无法删除文档")
+    if err:
+        return err
+    item_ids = (arguments.get("item_ids") if isinstance(arguments, dict) else None) or []
+    if not isinstance(item_ids, list):
+        item_ids = [item_ids] if item_ids else []
+    return await doc_delete_handler(item_ids=item_ids, base_url=base_url, auth_header=auth_header)
+
+
+async def _u_doc_move(arguments, ctx):
+    base_url, auth_header, err = _flowdoc_gate_for_adapter(ctx, no_base_msg="未配置 FLOWDOC_API_BASE_URL，无法移动文档")
+    if err:
+        return err
+    item_id = (arguments.get("item_id") if isinstance(arguments, dict) else None) or ""
+    parent_id = (arguments.get("parent_id") if isinstance(arguments, dict) else None) or ""
+    return await doc_move_handler(item_id=item_id, parent_id=parent_id, base_url=base_url, auth_header=auth_header)
+
+
+async def _u_doc_update_meta(arguments, ctx):
+    base_url, auth_header, err = _flowdoc_gate_for_adapter(ctx, no_base_msg="未配置 FLOWDOC_API_BASE_URL，无法更新 meta")
+    if err:
+        return err
+    args = arguments if isinstance(arguments, dict) else {}
+    item_id = (args.get("item_id") or "") or ""
+    title = args.get("title") if isinstance(args.get("title"), str) else None
+    return await doc_update_meta_handler(item_id=item_id, title=title, base_url=base_url, auth_header=auth_header)
+
+
+async def _u_doc_read(arguments, ctx):
+    base_url, auth_header, err = _flowdoc_gate_for_adapter(ctx, no_base_msg="未配置 FLOWDOC_API_BASE_URL，无法读取文档")
+    if err:
+        return err
+    doc_id = (arguments.get("doc_id") if isinstance(arguments, dict) else None) or ""
+    result = await doc_read_handler(doc_id=doc_id, base_url=base_url, auth_header=auth_header)
+    if (
+        isinstance(result, dict)
+        and result.get("success")
+        and isinstance(result.get("markdown"), str)
+    ):
+        _flowdoc_mark_read_ok(ctx.user_id, ctx.conversation_id, doc_id)
+    return result
+
+
+async def _u_doc_write_as_md(arguments, ctx):
+    base_url, auth_header, err = _flowdoc_gate_for_adapter(ctx, no_base_msg="未配置 FLOWDOC_API_BASE_URL，无法写入文档")
+    if err:
+        return err
+    doc_id = (arguments.get("doc_id") if isinstance(arguments, dict) else None) or ""
+    markdown = (arguments.get("markdown") if isinstance(arguments, dict) else None) or ""
+    _gate_w = _flowdoc_require_recent_read(ctx.user_id, ctx.conversation_id, doc_id)
+    if _gate_w:
+        return {"success": False, "error": _gate_w}
+    result = await doc_write_as_md_handler(
+        doc_id=doc_id,
+        markdown=markdown,
+        base_url=base_url,
+        auth_header=auth_header,
+    )
+    if isinstance(result, dict) and result.get("success"):
+        _flowdoc_mark_read_ok(ctx.user_id, ctx.conversation_id, doc_id)
+    return result
+
+
+async def _u_doc_edit_as_md(arguments, ctx):
+    base_url, auth_header, err = _flowdoc_gate_for_adapter(ctx, no_base_msg="未配置 FLOWDOC_API_BASE_URL，无法编辑文档")
+    if err:
+        return err
+    doc_id = (arguments.get("doc_id") if isinstance(arguments, dict) else None) or ""
+    payload = arguments if isinstance(arguments, dict) else {}
+    spec, spec_err = _parse_edit_spec_from_payload(payload)
+    if spec_err:
+        return {"success": False, "error": spec_err}
+    _gate_e = _flowdoc_require_recent_read(ctx.user_id, ctx.conversation_id, doc_id)
+    if _gate_e:
+        return {"success": False, "error": _gate_e}
+    replace_all_ed = (
+        _parse_replace_all_flag(arguments.get("replace_all"))
+        if isinstance(arguments, dict)
+        else False
+    )
+    handler_kwargs = {
+        "doc_id": doc_id,
+        "new_string": spec["new_string"],
+        "replace_all": replace_all_ed,
+        "base_url": base_url,
+        "auth_header": auth_header,
+    }
+    if spec["mode"] == "exact":
+        handler_kwargs["old_string"] = spec["old_string"]
+    else:
+        handler_kwargs["prefix"] = spec["prefix"]
+        handler_kwargs["suffix"] = spec["suffix"]
+    result = await doc_edit_as_md_handler(**handler_kwargs)
+    if isinstance(result, dict) and result.get("success"):
+        _flowdoc_mark_read_ok(ctx.user_id, ctx.conversation_id, doc_id)
+    return result
+
+
+async def _u_doc_attach_file_from_url(arguments, ctx):
+    base_url, auth_header, err = _flowdoc_gate_for_adapter(ctx, no_base_msg="未配置 FLOWDOC_API_BASE_URL")
+    if err:
+        return err
+    args = arguments if isinstance(arguments, dict) else {}
+    doc_id = (args.get("doc_id") or "") or ""
+    source_url = (args.get("source_url") or "") or ""
+    fn = args.get("filename") if isinstance(args.get("filename"), str) else None
+    as_image = bool(args.get("as_image"))
+    alt = args.get("alt") if isinstance(args.get("alt"), str) else None
+    width_raw = args.get("width")
+    if isinstance(width_raw, bool):  # 防 True/False 被当 int
+        width_val = None
+    elif isinstance(width_raw, int):
+        width_val = width_raw
+    elif isinstance(width_raw, str) and width_raw.strip().isdigit():
+        width_val = int(width_raw.strip())
+    else:
+        width_val = None
+    caption = args.get("caption") if isinstance(args.get("caption"), str) else None
+    crop_raw = args.get("crop")
+    crop_val = None
+    if isinstance(crop_raw, list) and len(crop_raw) == 4:
+        try:
+            crop_val = [float(v) for v in crop_raw]
+        except (TypeError, ValueError):
+            crop_val = None
+    return await doc_attach_file_from_url_handler(
+        doc_id=doc_id,
+        source_url=source_url,
+        base_url=base_url,
+        auth_header=auth_header,
+        filename=fn,
+        as_image=as_image,
+        alt=alt,
+        width=width_val,
+        caption=caption,
+        crop=crop_val,
+    )
+
+
+async def _u_doc_paper_get_sections(arguments, ctx):
+    base_url, auth_header, err = _flowdoc_gate_for_adapter(ctx, no_base_msg="未配置 FLOWDOC_API_BASE_URL")
+    if err:
+        return err
+    doc_id = (arguments.get("doc_id") if isinstance(arguments, dict) else None) or ""
+    return await doc_paper_get_sections_handler(doc_id, base_url=base_url, auth_header=auth_header)
+
+
+async def _u_doc_paper_read(arguments, ctx):
+    base_url, auth_header, err = _flowdoc_gate_for_adapter(ctx, no_base_msg="未配置 FLOWDOC_API_BASE_URL")
+    if err:
+        return err
+    args = arguments if isinstance(arguments, dict) else {}
+    doc_id = (args.get("doc_id") or "") or ""
+    mc = args.get("max_chars", 24000)
+    try:
+        mc_i = int(mc)
+    except (TypeError, ValueError):
+        mc_i = 24000
+    outp = (args.get("output") or "text") or "text"
+    sp = args.get("section_path")
+    if not isinstance(sp, list):
+        sp = None
+    oi = args.get("outline_index")
+    if oi is not None:
+        try:
+            oi = int(oi)
+        except (TypeError, ValueError):
+            oi = None
+    return await doc_paper_read_handler(
+        doc_id,
+        base_url=base_url,
+        auth_header=auth_header,
+        section_id=(args.get("section_id") or None),
+        outline_index=oi,
+        section_path=sp,
+        max_chars=mc_i,
+        output=str(outp).strip().lower(),
+    )
+
+
+async def _u_doc_transcription_read(arguments, ctx):
+    base_url, auth_header, err = _flowdoc_gate_for_adapter(ctx, no_base_msg="未配置 FLOWDOC_API_BASE_URL")
+    if err:
+        return err
+    args = arguments if isinstance(arguments, dict) else {}
+    doc_id = (args.get("doc_id") or "") or ""
+    mc = args.get("max_chars", 24000)
+    try:
+        mc_i = int(mc)
+    except (TypeError, ValueError):
+        mc_i = 24000
+    outp = (args.get("output") or "text") or "text"
+    return await doc_transcription_read_handler(
+        doc_id,
+        base_url=base_url,
+        auth_header=auth_header,
+        max_chars=mc_i,
+        output=str(outp).strip().lower(),
+    )
+
+
+async def _u_doc_paper_bake_html(arguments, ctx):
+    base_url, auth_header, err = _flowdoc_gate_for_adapter(ctx, no_base_msg="未配置 FLOWDOC_API_BASE_URL")
+    if err:
+        return err
+    args = arguments if isinstance(arguments, dict) else {}
+    doc_id = (args.get("doc_id") or "") or ""
+    fr = args.get("force_refresh")
+    return await doc_paper_bake_html_handler(
+        doc_id,
+        base_url=base_url,
+        auth_header=auth_header,
+        force_refresh=bool(fr),
+    )
+
+
+async def _u_doc_paper_import_from_pdf_url(arguments, ctx):
+    base_url, auth_header, err = _flowdoc_gate_for_adapter(ctx, no_base_msg="未配置 FLOWDOC_API_BASE_URL")
+    if err:
+        return err
+    args = arguments if isinstance(arguments, dict) else {}
+    src = (args.get("source_pdf_url") or "").strip()
+    pid = args.get("parent_id")
+    pid_s = str(pid).strip() if pid not in (None, "") else None
+    tit = (args.get("title") or "").strip() or None
+    tbh = args.get("try_bake_html")
+    if tbh is None:
+        tbh = True
+    return await doc_paper_import_from_pdf_url_handler(
+        src,
+        base_url=base_url,
+        auth_header=auth_header,
+        parent_id=pid_s,
+        title=tit,
+        try_bake_html=bool(tbh),
+    )
+
+
+async def _u_doc_paper_import_from_arxiv(arguments, ctx):
+    base_url, auth_header, err = _flowdoc_gate_for_adapter(ctx, no_base_msg="未配置 FLOWDOC_API_BASE_URL")
+    if err:
+        return err
+    args = arguments if isinstance(arguments, dict) else {}
+    axid = (args.get("arxiv_id") or "").strip()
+    pid = args.get("parent_id")
+    pid_s = str(pid).strip() if pid not in (None, "") else None
+    tit = (args.get("title") or "").strip() or None
+    tbh = args.get("try_bake_html")
+    if tbh is None:
+        tbh = True
+    return await doc_paper_import_from_arxiv_handler(
+        axid,
+        base_url=base_url,
+        auth_header=auth_header,
+        parent_id=pid_s,
+        title=tit,
+        try_bake_html=bool(tbh),
+    )
+
+
+async def _u_doc_create_subdoc(arguments, ctx):
+    base_url, auth_header, err = _flowdoc_gate_for_adapter(ctx, no_base_msg="未配置 FLOWDOC_API_BASE_URL")
+    if err:
+        return err
+    args = arguments if isinstance(arguments, dict) else {}
+    parent_for_sd = (args.get("parent_id") or "") or ""
+    subdoc_t = (args.get("subdoc_type") or "") or ""
+    raw_name = args.get("name")
+    if raw_name is None or raw_name == "":
+        name_opt = None
+    else:
+        name_opt = str(raw_name).strip() or None
+    return await doc_create_subdoc_handler(
+        parent_id=parent_for_sd,
+        subdoc_type=subdoc_t,
+        name=name_opt,
+        base_url=base_url,
+        auth_header=auth_header,
+    )
+
+
+async def _u_doc_manage_subdoc(arguments, ctx):
+    base_url, auth_header, err = _flowdoc_gate_for_adapter(ctx, no_base_msg="未配置 FLOWDOC_API_BASE_URL")
+    if err:
+        return err
+    args = arguments if isinstance(arguments, dict) else {}
+    sd_id = (args.get("subdoc_id") or "") or ""
+    sd_action = (args.get("action") or "") or ""
+    return await doc_manage_subdoc_handler(
+        subdoc_id=sd_id,
+        action=sd_action,
+        base_url=base_url,
+        auth_header=auth_header,
+    )
+
+
+async def _u_doc_paper_create_note_subdoc(arguments, ctx):
+    base_url, auth_header, err = _flowdoc_gate_for_adapter(ctx, no_base_msg="未配置 FLOWDOC_API_BASE_URL")
+    if err:
+        return err
+    args = arguments if isinstance(arguments, dict) else {}
+    pid_paper = (args.get("paper_doc_id") or "") or ""
+    return await doc_paper_create_note_subdoc_handler(pid_paper, base_url=base_url, auth_header=auth_header)
+
+
+async def _u_doc_paper_create_exp_subdoc(arguments, ctx):
+    base_url, auth_header, err = _flowdoc_gate_for_adapter(ctx, no_base_msg="未配置 FLOWDOC_API_BASE_URL")
+    if err:
+        return err
+    args = arguments if isinstance(arguments, dict) else {}
+    pid_paper = (args.get("paper_doc_id") or "") or ""
+    return await doc_paper_create_exp_subdoc_handler(pid_paper, base_url=base_url, auth_header=auth_header)
+
+
+for _dom, _name, _adapter in [
+    ("/tools/flowdoc", "doc_get_tree", _u_doc_get_tree),
+    ("/tools/flowdoc", "doc_create_from_md", _u_doc_create_from_md),
+    ("/tools/flowdoc", "doc_create_folder", _u_doc_create_folder),
+    ("/tools/flowdoc", "doc_delete", _u_doc_delete),
+    ("/tools/flowdoc", "doc_move", _u_doc_move),
+    ("/tools/flowdoc", "doc_update_meta", _u_doc_update_meta),
+    ("/tools/flowdoc", "doc_read", _u_doc_read),
+    ("/tools/flowdoc", "doc_write_as_md", _u_doc_write_as_md),
+    ("/tools/flowdoc", "doc_edit_as_md", _u_doc_edit_as_md),
+    ("/tools/flowdoc", "doc_attach_file_from_url", _u_doc_attach_file_from_url),
+    ("/tools/flowdoc", "doc_create_subdoc", _u_doc_create_subdoc),
+    ("/tools/flowdoc", "doc_manage_subdoc", _u_doc_manage_subdoc),
+    ("/tools/flowdoc/paper", "doc_paper_get_sections", _u_doc_paper_get_sections),
+    ("/tools/flowdoc/paper", "doc_paper_read", _u_doc_paper_read),
+    ("/tools/flowdoc/paper", "doc_paper_bake_html", _u_doc_paper_bake_html),
+    ("/tools/flowdoc/paper", "doc_paper_import_from_pdf_url", _u_doc_paper_import_from_pdf_url),
+    ("/tools/flowdoc/paper", "doc_paper_import_from_arxiv", _u_doc_paper_import_from_arxiv),
+    ("/tools/flowdoc/paper", "doc_paper_create_note_subdoc", _u_doc_paper_create_note_subdoc),
+    ("/tools/flowdoc/paper", "doc_paper_create_exp_subdoc", _u_doc_paper_create_exp_subdoc),
+    ("/tools/flowdoc/transcription", "doc_transcription_read", _u_doc_transcription_read),
+]:
+    register_unified_handler(_dom, _name, _adapter)
+
+
+# ── dev/test tools ───────────────────────────────────────────────────────────
+async def _u_typer_test(arguments, ctx):
+    msg = (arguments.get("message") if isinstance(arguments, dict) else None) or ""
+    delay = float(arguments.get("delay_per_char", 0.05)) if isinstance(arguments, dict) else 0.05
+    return await typer_test_handler(message=msg, delay_per_char=delay, stream_sink=ctx.stream_sink)
+
+
+async def _u_progress_test(arguments, ctx):
+    total = int(arguments.get("total", 10)) if isinstance(arguments, dict) else 10
+    delay = float(arguments.get("delay", 0.3)) if isinstance(arguments, dict) else 0.3
+    return await progress_test_handler(total=total, delay=delay, stream_sink=ctx.stream_sink)
+
+
+for _dom, _name, _adapter in [
+    ("/tools/dev", "typer_test", _u_typer_test),
+    ("/tools/dev", "progress_test", _u_progress_test),
+]:
+    register_unified_handler(_dom, _name, _adapter)
+
+
+# ── helper-dependent tools（generate_article_test + sync_/flowbase_ 前缀族）──────
+async def _u_generate_article_test(arguments, ctx):
+    topic = (arguments.get("topic") or arguments.get("prompt") or "") if isinstance(arguments, dict) else ""
+    model_id = (arguments.get("model_id") or "").strip() or _get_article_gen_model_for_user(ctx.user_id)
+    api_key = _get_litellm_api_key(model_id)
+    return await generate_article_test_handler(
+        topic=topic, stream_sink=ctx.stream_sink, model_id=model_id, api_key=api_key
+    )
+
+
+async def _u_sync(arguments, ctx):
+    # 飞书同步工具：base_url/auth_header 转发到 flowdoc-server 的 /api/feishu/sync/*
+    # （见 tools/feishu_sync/client.py），与 flowbase / paper 工具同构。推送时正文由
+    # 服务端从该文档导出 Markdown（crawl_export_doc），无需手动提供。
+    fs_base_url, fs_auth_header = _get_flowdoc_config(
+        ctx.user_id, ctx.conversation_id, flops_authorization=ctx.flops_authorization
+    )
+    return await execute_sync_tool(
+        ctx.function_name,
+        arguments if isinstance(arguments, dict) else {},
+        base_url=fs_base_url,
+        auth_header=fs_auth_header,
+    )
+
+
+async def _u_flowbase(arguments, ctx):
+    # FlowBase 数据工具：owner_user_id（=user_id）做归属校验；base_url/auth_header
+    # 是访问 FlowBase 后端（在 flowdoc-server，/api/base/*）的传输凭证——所有操作都
+    # 经它走 HTTP（见 tools/flowbase/client.py），与 paper 工具同构。
+    fb_base_url, fb_auth_header = _get_flowdoc_config(
+        ctx.user_id, ctx.conversation_id, flops_authorization=ctx.flops_authorization
+    )
+    return await execute_flowbase_tool(
+        ctx.function_name,
+        arguments if isinstance(arguments, dict) else {},
+        owner_user_id=ctx.user_id,
+        base_url=fb_base_url,
+        auth_header=fb_auth_header,
+    )
+
+
+register_unified_handler("/tools/dev", "generate_article_test", _u_generate_article_test)
+# sync_* / flowbase_* 是前缀族（各自多个已注册工具名），共用一个 adapter，逐个已注册工具挂上：
+for _dom, _defs in list(TOOL_REGISTRY.items()):
+    if not isinstance(_defs, dict):
+        continue
+    for _tn in list(_defs.keys()):
+        if _tn.startswith("sync_"):
+            register_unified_handler(_dom, _tn, _u_sync)
+        elif _tn.startswith("flowbase_"):
+            register_unified_handler(_dom, _tn, _u_flowbase)
 
 def _project_local_exec_command_tool_for_caps(
     tool: Dict[str, Any],
@@ -22372,11 +22450,14 @@ from cryptography.hazmat.primitives import hashes as _hashes
 
 _DAD2026_PW_HASH = "d6f2c05aa03eff073a2d17604b23e0b1687a04a9c0dc66837d1a8142f72e56dd"
 
+# Prod default is the on-server key dir; FLOPS_DAD2026_KEY_DIR lets off-server
+# (local dev) runs point at a locally-generated keypair. Unset ⇒ unchanged.
+_DAD2026_KEY_DIR = _os.getenv("FLOPS_DAD2026_KEY_DIR", "/home/ubuntu/dad2026/private")
 _DAD2026_PRIV_KEY = _serialization.load_pem_private_key(
-    open("/home/ubuntu/dad2026/private/dad2026_priv.pem", "rb").read(),
+    open(_os.path.join(_DAD2026_KEY_DIR, "dad2026_priv.pem"), "rb").read(),
     password=None,
 )
-_DAD2026_PUB_KEY_PEM = open("/home/ubuntu/dad2026/private/dad2026_pub.pem", "rb").read()
+_DAD2026_PUB_KEY_PEM = open(_os.path.join(_DAD2026_KEY_DIR, "dad2026_pub.pem"), "rb").read()
 
 import time as _dad2026_time
 _DAD2026_RATE_LIMIT: dict[str, list[float]] = {}

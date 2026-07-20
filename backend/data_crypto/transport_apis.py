@@ -1,25 +1,4 @@
-"""GET /api/transport/pubkey —— 客户端拉一次 forever 缓存。
+"""Compatibility shim — moved to ``flops_agent.crypto.transport_apis``."""
 
-返回格式跟 /api/srp/pubkey 对齐（同样 RSA PEM 在 pubkey_pem 字段）。
-"""
-
-from __future__ import annotations
-
-from fastapi import HTTPException
-
-from .transport import TransportError, public_key_pem
-
-
-def register_transport_apis(app) -> None:
-    """在传入的 FastAPI app 上注册 transport 相关端点。"""
-
-    @app.get("/api/transport/pubkey")
-    def get_transport_pubkey():
-        try:
-            pem = public_key_pem()
-        except TransportError as e:
-            raise HTTPException(status_code=500, detail=str(e))
-        return {"pubkey_pem": pem, "alg": "RSA-OAEP-SHA256"}
-
-
-__all__ = ["register_transport_apis"]
+from flops_agent.crypto.transport_apis import *  # noqa: F401,F403
+from flops_agent.crypto.transport_apis import register_transport_apis  # noqa: F401
