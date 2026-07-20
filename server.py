@@ -3427,14 +3427,6 @@ async def execute_tool(
             # 根据工具类型传递参数
             if _uhandler is not None:
                 result = await _uhandler(arguments, ctx)
-            elif function_name == "typer_test":
-                msg = (arguments.get("message") if isinstance(arguments, dict) else None) or ""
-                delay = float(arguments.get("delay_per_char", 0.05)) if isinstance(arguments, dict) else 0.05
-                result = await typer_test_handler(message=msg, delay_per_char=delay, stream_sink=stream_sink)
-            elif function_name == "progress_test":
-                total = int(arguments.get("total", 10)) if isinstance(arguments, dict) else 10
-                delay = float(arguments.get("delay", 0.3)) if isinstance(arguments, dict) else 0.3
-                result = await progress_test_handler(total=total, delay=delay, stream_sink=stream_sink)
             elif function_name == "generate_article_test":
                 topic = (arguments.get("topic") or arguments.get("prompt") or "") if isinstance(arguments, dict) else ""
                 model_id = (arguments.get("model_id") or "").strip() or _get_article_gen_model_for_user(user_id)
@@ -9075,6 +9067,26 @@ for _dom, _name, _adapter in [
     ("/tools/flowdoc/paper", "doc_paper_create_note_subdoc", _u_doc_paper_create_note_subdoc),
     ("/tools/flowdoc/paper", "doc_paper_create_exp_subdoc", _u_doc_paper_create_exp_subdoc),
     ("/tools/flowdoc/transcription", "doc_transcription_read", _u_doc_transcription_read),
+]:
+    register_unified_handler(_dom, _name, _adapter)
+
+
+# ── dev/test tools ───────────────────────────────────────────────────────────
+async def _u_typer_test(arguments, ctx):
+    msg = (arguments.get("message") if isinstance(arguments, dict) else None) or ""
+    delay = float(arguments.get("delay_per_char", 0.05)) if isinstance(arguments, dict) else 0.05
+    return await typer_test_handler(message=msg, delay_per_char=delay, stream_sink=ctx.stream_sink)
+
+
+async def _u_progress_test(arguments, ctx):
+    total = int(arguments.get("total", 10)) if isinstance(arguments, dict) else 10
+    delay = float(arguments.get("delay", 0.3)) if isinstance(arguments, dict) else 0.3
+    return await progress_test_handler(total=total, delay=delay, stream_sink=ctx.stream_sink)
+
+
+for _dom, _name, _adapter in [
+    ("/tools/dev", "typer_test", _u_typer_test),
+    ("/tools/dev", "progress_test", _u_progress_test),
 ]:
     register_unified_handler(_dom, _name, _adapter)
 
