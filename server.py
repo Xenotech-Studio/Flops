@@ -2855,6 +2855,159 @@ class _FlopsAgentHooks(NoOpHooks):
                               'index': tool_index, 'done': True})
             )
 
+    # ── safety review staging ──
+    # Called from the loop when tool result has requires_double_check.
+    # Sets ctx.scratch keys; loop drains events + reads suspend/continue.
+    def _stage_safety_review(self, ctx, tool_index, tool_calls_dict, tool_name,
+                              parsed_tool_args, command_text, cwd_text,
+                              matched_rules, local_decision, local_reason, local_advice,
+                              executor_ctx, llm_messages):
+        """Run safety review and stage the result.
+
+        Writes to ctx.scratch:
+          - safety_review: the review result dict
+          - safety_review_events: list of AgentEvents to yield
+          - safety_suspend: True → loop emits Suspended and returns
+          - safety_rejected: True → tool blocked (loop builds error result)
+          - safety_autoapproved: True → re-execute with __double_check_approved
+        """
+        # Late-bound: this lives in the tools package, set by server.py at import
+        import tools.sensitive_review as _sr
+
+        ctx.scratch["safety_review"] = None
+        ctx.scratch["safety_review_events"] = []
+        ctx.scratch["safety_suspend"] = False
+        ctx.scratch["safety_rejected"] = False
+        ctx.scratch["safety_autoapproved"] = False
+
+        safety_review = _sr.review_sensitive_local_command(
+            command_text,
+            cwd_text,
+            llm_messages,
+            matched_rules=matched_rules,
+            local_suggested_decision=local_decision,
+            local_reason=local_reason,
+            local_advice=local_advice,
+            user_id=ctx.user_id,
+            executor_context=executor_ctx or None,
+        )
+        ctx.scratch["safety_review"] = safety_review
+
+        ctx.scratch["safety_review_events"].append(
+            _ev.ProductEvent('safety_review', {
+                'type': 'safety_review',
+                'tool_name': tool_name,
+                'index': tool_index,
+                'review': safety_review,
+            })
+        )
+
+        review_decision = str(safety_review.get("decision") or "need_confirm_after_warning").strip()
+
+        if review_decision == "need_confirm_after_warning":
+            review_id = uuid.uuid4().hex
+            review_key = _get_sensitive_review_key(ctx.user_id, ctx.conversation_id, review_id)
+            now = datetime.now().isoformat()
+            review_payload = {
+                "review_id": review_id,
+                "status": "pending",
+                "decision": review_decision,
+                "reason": safety_review.get("reason"),
+                "advice": safety_review.get("advice"),
+                "command": command_text,
+                "cwd": cwd_text,
+                "matched_rules": safety_review.get("matched_rules", []),
+                "created_at": now,
+            }
+            redis_client_user.set(review_key, json.dumps(review_payload),
+                ex=(SUSPENDED_USER_INPUT_TTL_SECONDS if SUSPEND_RESUME_USER_INPUT else SENSITIVE_REVIEW_TTL_SECONDS))
+
+            confirmation_event = {
+                "type": "safety_confirmation_required",
+                "tool_name": tool_name,
+                "index": tool_index,
+                "review_id": review_id,
+                "command": command_text,
+                "cwd": cwd_text,
+                "review": safety_review,
+                "requires_confirmation": True,
+            }
+            result = ctx.scratch.get("current_tool_result")
+            if tool_name == "local_delete" and isinstance(result, dict):
+                confirmation_event["delete_pending"] = {
+                    "delete_target": result.get("delete_target"),
+                    "preflight_stats": result.get("preflight_stats")
+                    if isinstance(result.get("preflight_stats"), dict) else None,
+                    "description": result.get("description"),
+                }
+                confirmation_event["delete_pending"] = {
+                    k: v for k, v in confirmation_event["delete_pending"].items()
+                    if v is not None and v != ""
+                }
+            ctx.scratch["safety_review_events"].append(
+                _ev.ProductEvent('confirmation', confirmation_event)
+            )
+
+            _spawn_apns_push(_apns_push_event(
+                redis_client_user,
+                ctx.user_id,
+                kind="need_confirm",
+                title="Flops 高风险确认",
+                body=f"{_short_tool_label(tool_name)}待你回应",
+                conversation_id=ctx.conversation_id,
+                extra={"tool_name": tool_name, "review_id": review_id, "decision": review_decision},
+                dedup_ttl=30,
+            ))
+
+            if SUSPEND_RESUME_USER_INPUT:
+                suspend_tcid = tool_calls_dict[tool_index]['id']
+                for _am in reversed(ctx.messages):
+                    if isinstance(_am, dict) and _am.get('role') == 'assistant' and isinstance(_am.get('tool_calls'), list):
+                        _cut = None
+                        for _k, _tc in enumerate(_am['tool_calls']):
+                            if isinstance(_tc, dict) and str(_tc.get('id') or '') == suspend_tcid:
+                                _cut = _k
+                                break
+                        if _cut is not None:
+                            _am['tool_calls'] = _am['tool_calls'][: _cut + 1]
+                        break
+
+                _set_pending_user_interaction(ctx.user_id, ctx.conversation_id, {
+                    "kind": "sensitive_review",
+                    "review_id": review_id,
+                    "tool_call_id": suspend_tcid,
+                    "tool_name": tool_name,
+                    "parsed_tool_args": parsed_tool_args,
+                    "safety_review": safety_review,
+                    "run_id": ctx.scratch.get("chat_run_id", ""),
+                    "created_at": now,
+                    "msg_count_at_suspend": len([_m for _m in ctx.messages if isinstance(_m, dict)]),
+                })
+                try:
+                    conversation = ctx.scratch.get("conversation", {})
+                    _conversation_store.merge_meta(conversation, ctx.user_id, ctx.conversation_id)
+                    conversation["messages"] = ctx.messages
+                    conversation["updated_at"] = datetime.now().isoformat()
+                    _conversation_store.save(ctx.user_id, ctx.conversation_id, conversation)
+                except Exception as _susp_e:
+                    logger.warning(f"[{ctx.request_id}] suspend(sensitive) save failed: {_susp_e}")
+
+                ctx.scratch["safety_suspend"] = True
+                ctx.scratch["safety_review_events"].append(
+                    _ev.Suspended({'kind': 'sensitive_review', 'review_id': review_id,
+                                  'tool_name': tool_name, 'index': tool_index, 'done': True})
+                )
+                return
+
+            # Block-wait path: loop will poll for decision
+            ctx.scratch["safety_review_id"] = review_id
+            return
+
+        if review_decision == "dangerous_without_confirm":
+            ctx.scratch["safety_rejected"] = True
+        else:
+            ctx.scratch["safety_autoapproved"] = True
+
 
 _flops_hooks = _FlopsAgentHooks()
 
@@ -14884,80 +15037,30 @@ async def chat_stream(
                                         }
                                         executor_ctx = {k: v for k, v in executor_ctx.items() if v is not None and v != ""}
 
-                                    safety_review = review_sensitive_local_command(
-                                        command_text,
-                                        cwd_text,
-                                        llm_messages,
-                                        matched_rules=matched_rules,
-                                        local_suggested_decision=local_decision,
-                                        local_reason=local_reason,
-                                        local_advice=local_advice,
-                                        user_id=user_id,
-                                        executor_context=executor_ctx or None,
+                                    # ── hook: safety review staging ──
+                                    agent_ctx.scratch["current_tool_result"] = result
+                                    agent_ctx.scratch["chat_run_id"] = chat_run_id
+                                    agent_ctx.scratch["conversation"] = conversation
+                                    _flops_hooks._stage_safety_review(
+                                        agent_ctx, i, tool_calls_dict, tool_name,
+                                        parsed_tool_args, command_text, cwd_text,
+                                        matched_rules, local_decision, local_reason, local_advice,
+                                        executor_ctx, llm_messages,
                                     )
-    
-                                    yield _ev.ProductEvent('safety_review', {'type': 'safety_review', 'tool_name': tool_name, 'index': i, 'review': safety_review})
-                                    await asyncio.sleep(0)
 
-                                    review_decision = str(safety_review.get("decision") or "need_confirm_after_warning").strip()
-                                    if review_decision == "need_confirm_after_warning":
-                                        review_id = uuid.uuid4().hex
-                                        review_key = _get_sensitive_review_key(user_id, conversation_id, review_id)
-                                        now = datetime.now().isoformat()
-                                        review_payload = {
-                                            "review_id": review_id,
-                                            "status": "pending",
-                                            "decision": review_decision,
-                                            "reason": safety_review.get("reason"),
-                                            "advice": safety_review.get("advice"),
-                                            "command": command_text,
-                                            "cwd": cwd_text,
-                                            "matched_rules": safety_review.get("matched_rules", []),
-                                            "created_at": now,
-                                        }
-                                        redis_client_user.set(review_key, json.dumps(review_payload), ex=(SUSPENDED_USER_INPUT_TTL_SECONDS if SUSPEND_RESUME_USER_INPUT else SENSITIVE_REVIEW_TTL_SECONDS))
+                                    safety_review = agent_ctx.scratch.get("safety_review")
+                                    review_decision = str(safety_review.get("decision") or "need_confirm_after_warning").strip() if isinstance(safety_review, dict) else "need_confirm_after_warning"
 
-                                        confirmation_event = {
-                                            "type": "safety_confirmation_required",
-                                            "tool_name": tool_name,
-                                            "index": i,
-                                            "review_id": review_id,
-                                            "command": command_text,
-                                            "cwd": cwd_text,
-                                            "review": safety_review,
-                                            "requires_confirmation": True,
-                                        }
-                                        if tool_name == "local_delete" and isinstance(result, dict):
-                                            confirmation_event["delete_pending"] = {
-                                                "delete_target": result.get("delete_target"),
-                                                "preflight_stats": result.get("preflight_stats")
-                                                if isinstance(result.get("preflight_stats"), dict)
-                                                else None,
-                                                "description": result.get("description"),
-                                            }
-                                            confirmation_event["delete_pending"] = {
-                                                k: v
-                                                for k, v in confirmation_event["delete_pending"].items()
-                                                if v is not None and v != ""
-                                            }
-                                        yield _ev.ProductEvent('confirmation', confirmation_event)
+                                    # Yield events queued by the hook
+                                    for _ev_item in agent_ctx.scratch.get("safety_review_events", []):
+                                        yield _ev_item
                                         await asyncio.sleep(0)
 
-                                        # 离线/锁屏时把这次 need_confirm 推到手机；前台或偏好关闭会自动跳过
-                                        _spawn_apns_push(_apns_push_event(
-                                            redis_client_user,
-                                            user_id,
-                                            kind="need_confirm",
-                                            title="Flops 高风险确认",
-                                            body=f"{_short_tool_label(tool_name)}待你回应",
-                                            conversation_id=conversation_id,
-                                            extra={
-                                                "tool_name": tool_name,
-                                                "review_id": review_id,
-                                                "decision": review_decision,
-                                            },
-                                            dedup_ttl=30,
-                                        ))
+                                    if agent_ctx.scratch.get("safety_suspend"):
+                                        return
+
+                                    if review_decision == "need_confirm_after_warning":
+                                        review_id = agent_ctx.scratch.get("safety_review_id")
 
                                         if SUSPEND_RESUME_USER_INPUT:
                                             # 挂起本轮：截断尾部 assistant 的 tool_calls 到本工具为止（丢弃其后未跑的
