@@ -146,6 +146,7 @@ from tool_system.registry import (
     DOMAIN_INFO,
     ToolContext,
     ToolRouter,
+    dispatch_tool,
     register_unified_handler,
     get_unified_handler,
     kwargs_adapter,
@@ -3366,81 +3367,9 @@ async def execute_tool(
         request_id=str(getattr(tool_call, "id", "") or "") or None,
     )
 
-    # 执行端路由工具：经 ToolRouter 委托给产品实现（必然 return，不落注册表）
-    if _executor_tool_router.is_executor_routed(function_name):
-        return await _executor_tool_router.dispatch_to_executor(tool_call, arguments, ctx)
-
-    # 非「执行端路由」工具走注册表
-    # （local_* / install_skill_on_executor / invoke_skill_on_executor 在上面已 return，不会到这里）
-    
-    # 从注册表获取工具处理函数（新系统：不依赖会话中的“当前目录”状态）
-    handler = None
-    domain_hint = None
-    try:
-        domain_candidates = [d for d in (tool_domains or []) if isinstance(d, str) and d.strip()]
-    except Exception:
-        domain_candidates = []
-
-    # 仅在本轮已打开的 domains 内查找；未打开包则拒绝执行，避免「未打开就调用」的泄露行为。
-    # 「可分发」= 有原始 _handler 或统一 _uhandler（后者支持仅注册 adapter 的 unified-only 工具）。
-    for d in domain_candidates:
-        h = get_tool_handler(d, function_name)
-        uh = get_unified_handler(d, function_name)
-        if h is not None or uh is not None:
-            handler = h
-            domain_hint = d
-            break
-
-    if domain_hint is None:
-        # 工具不在已打开包中：若注册表里有（_handler 或 _uhandler），提示先打开对应包；否则报未知工具
-        required_domain = None
-        for d, defs in TOOL_REGISTRY.items():
-            if not isinstance(d, str) or not d.strip():
-                continue
-            if function_name in defs and (
-                defs[function_name].get("_handler") is not None
-                or defs[function_name].get("_uhandler") is not None
-            ):
-                required_domain = d
-                break
-        if required_domain and required_domain != "/tools":
-            pkg_info = DOMAIN_INFO.get(required_domain, {})
-            pkg_name = pkg_info.get("name") or required_domain
-            return {
-                "success": False,
-                "error": f"使用工具 {function_name} 前，请先调用 open_tool_packages 打开对应工具包。",
-                "required_package_path": required_domain,
-                "required_package_name": pkg_name,
-                "hint": f"先调用 open_tool_packages(package_paths=[\"{required_domain}\"]) 打开「{pkg_name}」后再重试。",
-            }
-        result = {
-            "success": False,
-            "error": f"未知的工具: {function_name} (tool_domains={tool_domains})"
-        }
-        logger.warning(f"工具执行失败: {function_name}, 错误: {result['error']}")
-        return result
-
-    if domain_hint is not None:
-        # 调用工具处理函数
-        try:
-            # 统一调用协议：每个业务 handler 都以 (arguments, ctx) 形态被调用，
-            # dispatcher 不再持有任何具体工具的参数形状。迁移过的工具在注册表挂了
-            # 专用 _uhandler（产品侧 adapter，自行解包 arguments + 取业务上下文）；
-            # 其余工具用通用 kwargs_adapter 把「按 arguments 键名收 **kwargs」的
-            # handler 现场包成同一签名（含 stream_sink 按需注入）。ctx 见上方（executor 路由前构造）。
-            _uhandler = get_unified_handler(domain_hint, function_name) or kwargs_adapter(handler)
-            result = await _uhandler(arguments, ctx)
-
-            logger.info(f"工具执行成功: {function_name}, 结果: {result}")
-            return result
-        except Exception as e:
-            logger.error(f"工具执行出错: {function_name} (domain_hint={domain_hint}), 错误: {e}")
-            import traceback
-            traceback.print_exc()
-            return {
-                "success": False,
-                "error": f"工具执行出错: {str(e)}"
-            }
+    # 内核薄壳分发：package gate → route(server-side|executor) → invoke。
+    # 执行端路由经注入的 _executor_tool_router（ToolRouter），其余走注册表统一分发。
+    return await dispatch_tool(tool_call, arguments, ctx, router=_executor_tool_router)
 
 # 导入配置
 try:

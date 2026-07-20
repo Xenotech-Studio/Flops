@@ -20,6 +20,7 @@ from flops_agent.tools.registry import (
     get_tool_catalog_json,
     get_opened_package_prompts,
 )
+from flops_agent.tools.dispatch import dispatch_tool
 import flops_agent.tools.registry as _kernel_registry
 
 from tool_system.domain_info import DOMAIN_INFO, PACKAGE_SYSTEM_PROMPTS
@@ -31,6 +32,7 @@ _kernel_registry.PACKAGE_SYSTEM_PROMPTS.update(PACKAGE_SYSTEM_PROMPTS)
 __all__ = [
     "ToolContext",
     "ToolRouter",
+    "dispatch_tool",
     "kwargs_adapter",
     "TOOL_REGISTRY",
     "register_tool",
