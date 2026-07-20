@@ -22422,11 +22422,14 @@ from cryptography.hazmat.primitives import hashes as _hashes
 
 _DAD2026_PW_HASH = "d6f2c05aa03eff073a2d17604b23e0b1687a04a9c0dc66837d1a8142f72e56dd"
 
+# Prod default is the on-server key dir; FLOPS_DAD2026_KEY_DIR lets off-server
+# (local dev) runs point at a locally-generated keypair. Unset ⇒ unchanged.
+_DAD2026_KEY_DIR = _os.getenv("FLOPS_DAD2026_KEY_DIR", "/home/ubuntu/dad2026/private")
 _DAD2026_PRIV_KEY = _serialization.load_pem_private_key(
-    open("/home/ubuntu/dad2026/private/dad2026_priv.pem", "rb").read(),
+    open(_os.path.join(_DAD2026_KEY_DIR, "dad2026_priv.pem"), "rb").read(),
     password=None,
 )
-_DAD2026_PUB_KEY_PEM = open("/home/ubuntu/dad2026/private/dad2026_pub.pem", "rb").read()
+_DAD2026_PUB_KEY_PEM = open(_os.path.join(_DAD2026_KEY_DIR, "dad2026_pub.pem"), "rb").read()
 
 import time as _dad2026_time
 _DAD2026_RATE_LIMIT: dict[str, list[float]] = {}
