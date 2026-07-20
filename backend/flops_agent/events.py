@@ -1,0 +1,211 @@
+"""Kernel agent-loop event vocabulary.
+
+Structured events emitted by the agent loop, one per meaningful thing that
+happens inside a step: text/reasoning deltas, tool-call streaming, tool
+dispatch + results, and step/loop lifecycle.  These are the kernel → product
+contract that replaces the raw ``f"data: {json.dumps(...)}\\n\\n"`` SSE strings
+that used to be yielded inline from ``chat_stream``.
+
+The kernel knows nothing about SSE.  The product owns the wire mapping
+(``server.py``'s ``to_sse``), so the same events can drive SSE today and a
+different transport (WebSocket, a plain callback, a test harness) later.
+
+Design notes:
+- ``ProductEvent`` is the escape hatch.  Product-specific frames that have no
+  generic meaning to the kernel (title suggestion, timing telemetry, safety
+  review, usage, layout hints, …) ride through as an opaque payload so the
+  product can interleave them in-order with kernel events.
+- These are plain data.  No behavior, no I/O, no serialization here.
+
+Extracted from server.py chat_v2 generate_response() — step 1 of the
+AgentLoop kernel extraction (pure transport reformat, no behavior change).
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any, Optional
+
+# ──────────────────────────────────────────────────────────────────────────────
+#  Streaming: text + reasoning
+# ──────────────────────────────────────────────────────────────────────────────
+
+
+@dataclass
+class TextDelta:
+    """A chunk of visible assistant text."""
+
+    text: str
+
+
+@dataclass
+class ReasoningDelta:
+    """A reasoning/thinking signal.
+
+    ``phase="start"`` marks the beginning of a thinking segment (no text);
+    ``phase="delta"`` carries an incremental chunk of reasoning text.
+    """
+
+    text: Optional[str] = None
+    phase: str = "delta"  # "start" | "delta"
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+#  Streaming: tool-call assembly
+# ──────────────────────────────────────────────────────────────────────────────
+
+
+@dataclass
+class ToolCallStarted:
+    """A new tool call began streaming (first fragment carrying its name)."""
+
+    index: int
+    name: str
+
+
+@dataclass
+class ToolCallArgsDelta:
+    """An incremental fragment of a tool call's argument JSON."""
+
+    index: int
+    args_delta: str
+
+
+@dataclass
+class ToolCallReady:
+    """A tool call is fully assembled and about to be dispatched."""
+
+    index: int
+    name: str
+    arguments: str
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+#  Tool dispatch + results
+# ──────────────────────────────────────────────────────────────────────────────
+
+
+@dataclass
+class ToolExecuting:
+    """Dispatch of the tool at ``index`` has begun."""
+
+    index: int
+
+
+@dataclass
+class ToolResultDelta:
+    """A streaming fragment of a tool's result (stdout append / patch / set)."""
+
+    index: int
+    delta: dict
+
+
+@dataclass
+class ToolResult:
+    """Final result of a tool call.
+
+    ``ok`` reflects success (no error in the result); the product decides how
+    to surface it on the wire.
+    """
+
+    index: int
+    name: str
+    result: Any
+    ok: bool = True
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+#  Step / loop lifecycle
+# ──────────────────────────────────────────────────────────────────────────────
+
+
+@dataclass
+class StepCompleted:
+    """One agent step finished (LLM turn + any tool dispatch)."""
+
+    step: int = -1
+
+
+@dataclass
+class LoopFinished:
+    """The agent loop terminated normally (LLM returned no tool calls)."""
+
+    reason: str = "stop"
+    send_queue_pending: Any = None
+
+
+@dataclass
+class Suspended:
+    """The loop paused mid-tool awaiting a user decision (sensitive review /
+    ask_user_question).  ``marker`` carries the product's resume payload."""
+
+    marker: dict = field(default_factory=dict)
+
+
+@dataclass
+class Cancelled:
+    """The run was cancelled (client abort / worker cancel)."""
+
+
+@dataclass
+class Error:
+    """A terminal error ended the run."""
+
+    message: str
+    exc: Optional[BaseException] = None
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+#  Escape hatch
+# ──────────────────────────────────────────────────────────────────────────────
+
+
+@dataclass
+class ProductEvent:
+    """A product-specific frame with no generic kernel meaning.
+
+    ``payload`` is the exact object to emit (already includes its own ``type``
+    field where applicable); ``kind`` is an informational tag for filtering.
+    ``ensure_ascii`` preserves the product's original serialization choice.
+    """
+
+    kind: str
+    payload: dict
+    ensure_ascii: bool = True
+
+
+# All kernel event types (excludes the ProductEvent escape hatch).
+AgentEvent = (
+    TextDelta
+    | ReasoningDelta
+    | ToolCallStarted
+    | ToolCallArgsDelta
+    | ToolCallReady
+    | ToolExecuting
+    | ToolResultDelta
+    | ToolResult
+    | StepCompleted
+    | LoopFinished
+    | Suspended
+    | Cancelled
+    | Error
+    | ProductEvent
+)
+
+
+__all__ = [
+    "TextDelta",
+    "ReasoningDelta",
+    "ToolCallStarted",
+    "ToolCallArgsDelta",
+    "ToolCallReady",
+    "ToolExecuting",
+    "ToolResultDelta",
+    "ToolResult",
+    "StepCompleted",
+    "LoopFinished",
+    "Suspended",
+    "Cancelled",
+    "Error",
+    "ProductEvent",
+    "AgentEvent",
+]

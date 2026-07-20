@@ -26,6 +26,7 @@ import re
 import shlex
 import inspect
 from flops_agent.loop import AgentLoop
+from flops_agent import events as _ev
 from urllib.parse import unquote, urlencode
 
 from common.terminal_normalize import normalize_tool_result_terminal_fields
@@ -11762,6 +11763,64 @@ async def inject_send_queue_item_endpoint(
     return {"ok": True, "injected": item_id}
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+#  Kernel event → SSE wire mapping (product side).
+#
+#  The agent loop (chat_stream → generate_response) is being converted to yield
+#  structured ``flops_agent.events`` objects instead of raw SSE strings.  This
+#  ``to_sse`` reproduces the exact byte format each event used to be emitted as,
+#  so the conversion is a pure transport reformat — the frontend parses the same
+#  JSON frames.  During migration the generator yields a MIX of already-formatted
+#  SSE strings (not yet converted) and event objects; ``_sse_serialize`` below
+#  normalizes both so downstream consumers (run.append / SSE-encrypt) only ever
+#  see strings.
+# ─────────────────────────────────────────────────────────────────────────────
+def to_sse(event) -> str:
+    """Serialize one kernel event to its SSE ``data:`` frame (byte-faithful)."""
+    e = event
+    if isinstance(e, _ev.TextDelta):
+        return f"data: {json.dumps({'content': e.text, 'done': False})}\n\n"
+    if isinstance(e, _ev.ReasoningDelta):
+        if e.phase == "start":
+            return f"data: {json.dumps({'type': 'thinking'})}\n\n"
+        return f"data: {json.dumps({'type': 'thinking_delta', 'content': e.text, 'done': False})}\n\n"
+    if isinstance(e, _ev.ToolCallStarted):
+        return f"data: {json.dumps({'type': 'tool_call_start', 'index': e.index, 'name': e.name})}\n\n"
+    if isinstance(e, _ev.ToolCallArgsDelta):
+        return f"data: {json.dumps({'type': 'tool_call_delta', 'index': e.index, 'arguments_delta': e.args_delta})}\n\n"
+    if isinstance(e, _ev.ToolCallReady):
+        return f"data: {json.dumps({'type': 'tool_call_ready', 'index': e.index, 'name': e.name, 'arguments': e.arguments}, ensure_ascii=False)}\n\n"
+    if isinstance(e, _ev.ToolExecuting):
+        return f"data: {json.dumps({'type': 'tool_call_executing', 'index': e.index})}\n\n"
+    if isinstance(e, _ev.ToolResultDelta):
+        return f"data: {json.dumps(_sse_tool_result_chunk_payload(e.index, e.delta), ensure_ascii=False)}\n\n"
+    if isinstance(e, _ev.ToolResult):
+        return f"data: {json.dumps({'type': 'tool_result', 'tool_name': e.name, 'result': e.result, 'index': e.index})}\n\n"
+    if isinstance(e, _ev.StepCompleted):
+        return f"data: {json.dumps({'type': 'step_complete'})}\n\n"
+    if isinstance(e, _ev.LoopFinished):
+        return f"data: {json.dumps({'content': '', 'done': True, 'send_queue_pending': e.send_queue_pending})}\n\n"
+    if isinstance(e, _ev.Suspended):
+        return f"data: {json.dumps({'type': 'suspended_awaiting_user', **e.marker}, ensure_ascii=False)}\n\n"
+    if isinstance(e, _ev.Cancelled):
+        return f"data: {json.dumps({'type': 'cancelled', 'done': True})}\n\n"
+    if isinstance(e, _ev.Error):
+        return f"data: {json.dumps({'content': '', 'error': e.message, 'done': True})}\n\n"
+    if isinstance(e, _ev.ProductEvent):
+        return f"data: {json.dumps(e.payload, ensure_ascii=e.ensure_ascii)}\n\n"
+    raise TypeError(f"to_sse: unknown event type {type(e).__name__}")
+
+
+async def _sse_serialize(gen):
+    """Normalize a mixed stream of SSE strings + kernel events to SSE strings.
+
+    Pass-through for ``str`` (already-formatted frames not yet converted);
+    ``to_sse`` for event objects.  Lets the loop body migrate incrementally.
+    """
+    async for item in gen:
+        yield item if isinstance(item, str) else to_sse(item)
+
+
 @app.post("/api/conversations/{conversation_id}/chat_v2")
 async def chat_stream(
     conversation_id: str,
@@ -15766,7 +15825,7 @@ async def chat_stream(
 
             async def _v2_worker() -> None:
                 try:
-                    async for chunk in generate_response():
+                    async for chunk in _sse_serialize(generate_response()):
                         await run.append(chunk)
                 except Exception as exc:
                     fallback = f"data: {json.dumps({'content': '', 'error': str(exc), 'done': True})}\n\n"
@@ -15827,7 +15886,7 @@ async def chat_stream(
             from conversation_system.crypto_context import get_active_kconv as _gk2
             _force_kconv_legacy = _gk2()
         return StreamingResponse(
-            _maybe_enc_sse(generate_response(), force_kconv=_force_kconv_legacy),
+            _maybe_enc_sse(_sse_serialize(generate_response()), force_kconv=_force_kconv_legacy),
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache, no-transform",
