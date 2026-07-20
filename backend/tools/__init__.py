@@ -401,40 +401,30 @@ def init_tool_registry():
     # 注册导航工具（/tools 路径）：打开/关闭工具包；包列表已在 system 的「全部可用工具包」中提供，不再提供 list_tool_packages
     # 新系统：打开/关闭工具包（可并列、累加）
     register_tool("/tools", "open_tool_packages", TOOL_OPEN_TOOL_PACKAGES, open_tool_packages_handler)
-
     register_tool("/tools", "close_tool_packages", TOOL_CLOSE_TOOL_PACKAGES, close_tool_packages_handler)
-
     register_tool("/tools", "select_default_executor_for_current_session", TOOL_SELECT_DEFAULT_EXECUTOR_FOR_CURRENT_SESSION, select_default_executor_for_current_session_handler)
-
     register_tool("/tools", "memory_recall", TOOL_MEMORY_RECALL, memory_recall_handler)
 
     # read_image：仅当主模型不支持视觉时才会出现在工具列表（见 build_available_tools_for_chat 反向过滤）。
     # 让非视觉模型也能通过视觉模型「代看」图片。url 从消息中图片占位文案里原样复制。
     register_tool("/tools", "read_image", TOOL_READ_IMAGE, read_image_handler)
-
     register_tool("/tools", "ask_user_question", TOOL_ASK_USER_QUESTION, ask_user_question_handler)
 
     # 注册通用工具（/tools/general 路径）
     register_tool("/tools/general", "get_current_time", TOOL_GET_CURRENT_TIME, get_current_time_handler)
-    
     register_tool("/tools/astro", "get_moon_phase", TOOL_GET_MOON_PHASE, get_moon_phase_handler)
     
     # 新系统：不再注册 exit_tool_package / enter_tool_package
     
     # 注册 Planning 工具包（路径 /tools/planning）
     register_tool("/tools/planning", "get_tasks", TOOL_GET_TASKS, get_tasks_handler)
-
     register_tool("/tools/planning", "list_flowtask_projects", TOOL_LIST_FLOWTASK_PROJECTS, list_flowtask_projects_handler)
-
     register_tool("/tools/planning", "show_task_tree_in_project", TOOL_SHOW_TASK_TREE_IN_PROJECT, show_task_tree_in_project_handler)
 
     # FlowTask 写工具 — 创建任务
     register_tool("/tools/planning", "create_task", TOOL_CREATE_TASK, create_task_handler)
-
     register_tool("/tools/planning", "update_task", TOOL_UPDATE_TASK, update_task_handler)
-
     register_tool("/tools/planning", "move_task_to_project", TOOL_MOVE_TASK_TO_PROJECT, move_task_to_project_handler)
-
     register_tool("/tools/planning", "delete_task", TOOL_DELETE_TASK, delete_task_handler)
 
     # 天气查询：覆盖 Open-Meteo 能力（当前、历史、预报；按日/按小时；可指定变量）
@@ -448,7 +438,6 @@ def init_tool_registry():
 
     # 有目标概括读页：对指定 URL 抓取后经概括模型消化（非返回全文），与 search_engine 同包；goal 可选
     register_tool("/tools/web_search", "read_page_subagent", TOOL_READ_PAGE_SUBAGENT, read_page_subagent_handler)
-
     register_tool("/tools/web_search", "read_page_raw", TOOL_READ_PAGE_RAW, read_page_raw_handler)
 
     # FlowDoc 文档工具包
