@@ -2623,12 +2623,73 @@ _flops_tool_executor = _FlopsToolExecutor()
 class _FlopsAgentHooks(NoOpHooks):
     """Product agent-loop hooks (flops_agent.hooks.AgentHooks).
 
-    Step 2: identity defaults for now (before_tool proceeds, after_tool returns
-    the result unchanged).  Flops middleware — FlowDoc write→read coercion +
-    malformed-args skip (before_tool), terminal-result finalize + agent_blocks
-    fold (after_tool) — is migrated in here in the following commits.  Per-slot
-    data arrives via ``ctx.scratch`` (populated by the loop each iteration).
+    Pre-execute gating (before_tool) owns two args-only skips that funnel into
+    the loop's existing skip-execute channel:
+      * FlowDoc write→read coercion (mutates tool_calls_dict[i] in place, then
+        represents a pre-built doc_read result);
+      * malformed / truncated tool-args → a canned error result.
+    Both return ``ToolGate.deny(prebuilt_result)``; ``ctx.scratch['skip_kind']``
+    tells the loop which log + display path to run.  Everything the hook needs
+    is in ``ctx.scratch`` (the loop fills it each iteration).  after_tool is
+    filled in the next commit; SSE emission stays loop-side (hooks can't yield).
     """
+
+    async def before_tool(self, call, ctx) -> ToolGate:
+        s = ctx.scratch
+        tool_name = s["tool_name"]
+        i = s["slot_index"]
+        tool_calls_dict = s["tool_calls_dict"]
+
+        # FlowDoc 门禁：写工具指向不可写文档时改写成 doc_read 并代执行（就地改 tool_calls_dict[i]）。
+        _coerced, _coerced_res = await _flowdoc_coerce_write_to_read_if_gate_blocked(
+            tool_name=tool_name,
+            parsed_tool_args=s["parsed_tool_args"],
+            user_id=ctx.user_id,
+            conversation_id=ctx.conversation_id,
+            flops_authorization=s["flops_authorization"],
+            tool_calls_dict=tool_calls_dict,
+            assistant_msg=s["assistant_msg"],
+            slot_index=i,
+        )
+        if _coerced and _coerced_res is not None:
+            s["skip_kind"] = "flowdoc"
+            return ToolGate.deny(_coerced_res)
+
+        # 工具参数非法/截断：不执行，回错误结果让模型改正（防 partial-stream 卡死）。
+        if s["tool_args_malformed"]:
+            fail_kind = s["tool_args_fail_kind"]
+            parse_err = s["tool_args_parse_err"]
+            tool_args_text = s["tool_args_text"]
+            if fail_kind == "invalid_json":
+                _malformed_err = (
+                    "工具调用参数不是合法 JSON："
+                    f"模型生成了非法 JSON（{parse_err or '语法错误'}），"
+                    "已跳过本次工具执行；请修正格式后重新发起该工具调用"
+                    "（注意所有字符串值都要用双引号包裹）。"
+                    f"（原始参数片段：{tool_args_text[:200]}）"
+                )
+            elif fail_kind == "not_object":
+                _malformed_err = (
+                    "工具调用参数是合法 JSON 但不是对象（应为 {...} 形式），"
+                    "已跳过本次工具执行；请重新发起该工具调用。"
+                    f"（原始参数片段：{tool_args_text[:200]}）"
+                )
+            else:
+                _malformed_err = (
+                    "工具调用参数不是合法 JSON 对象，疑似流式响应被中断 / 截断，已跳过本次工具执行；"
+                    "请重新发起该工具调用。"
+                    f"（原始参数片段：{tool_args_text[:200]}）"
+                )
+            s["skip_kind"] = "malformed"
+            return ToolGate.deny({
+                "success": False,
+                "error": _malformed_err,
+                "tool_args_malformed": True,
+                "tool_args_fail_kind": fail_kind or "truncated",
+            })
+
+        s["skip_kind"] = None
+        return ToolGate.proceed()
 
 
 _flops_hooks = _FlopsAgentHooks()
@@ -14439,21 +14500,29 @@ async def chat_stream(
                             else:
                                 parsed_tool_args = {}
 
+                            # before_tool 钩子（内核 seam）：pre-execute 门禁。FlowDoc 写→读改写、
+                            # 参数非法/截断跳过都在 hook 内决策，返回 ToolGate.deny(prebuilt)；SSE 发射
+                            # 与日志留在 loop（hook 不能 yield）。per-slot 数据经 scratch 传入。
                             flowdoc_skip_execute = False
                             flowdoc_prebuilt_result: Optional[Dict[str, Any]] = None
-                            _coerced, _coerced_res = await _flowdoc_coerce_write_to_read_if_gate_blocked(
-                                tool_name=tool_name,
-                                parsed_tool_args=parsed_tool_args,
-                                user_id=user_id,
-                                conversation_id=conversation_id,
-                                flops_authorization=(flops_auth or "").strip() or None,
-                                tool_calls_dict=tool_calls_dict,
-                                assistant_msg=assistant_msg,
-                                slot_index=i,
-                            )
-                            if _coerced and _coerced_res is not None:
+                            agent_ctx.scratch.update({
+                                "tool_name": tool_name,
+                                "slot_index": i,
+                                "tool_calls_dict": tool_calls_dict,
+                                "parsed_tool_args": parsed_tool_args,
+                                "flops_authorization": (flops_auth or "").strip() or None,
+                                "assistant_msg": assistant_msg,
+                                "tool_args_malformed": _tool_args_malformed,
+                                "tool_args_fail_kind": _tool_args_fail_kind,
+                                "tool_args_parse_err": _tool_args_parse_err,
+                                "tool_args_text": tool_args_text,
+                            })
+                            _gate = await _flops_hooks.before_tool(tool_calls_dict[i], agent_ctx)
+                            if _gate.action == ToolAction.DENY:
                                 flowdoc_skip_execute = True
-                                flowdoc_prebuilt_result = _coerced_res
+                                flowdoc_prebuilt_result = _gate.result
+                                # FlowDoc coerce 会就地改写 tool_calls_dict[i]（写→doc_read）；重读展示；
+                                # malformed 未改写，重读得同值，安全。
                                 tool_name = tool_calls_dict[i]["function"]["name"]
                                 tool_args = tool_calls_dict[i]["function"]["arguments"]
                                 tool_args_text = (
@@ -14463,53 +14532,17 @@ async def chat_stream(
                                 )
                                 yield _ev.ToolCallReady(i, tool_name, tool_args_text)
                                 await asyncio.sleep(0)
-                                logger.info(
-                                    f"[{request_id}] {get_time_offset(request_start_time)} "
-                                    f"FlowDoc 门禁：已将槽位 {i} 改写为 doc_read 并代执行"
-                                )
-
-                            # 工具调用参数不是合法 JSON 对象（多半是 LLM 流式响应被中断 / 截断）：不执行该工具，
-                            # 直接回一条错误 tool 结果，让模型自行重试或收尾。绝不拿半截参数去调用工具——那正是
-                            # case 1 里 worker 卡死在工具内、留下永不结束 active run 的根因。复用 flowdoc 的
-                            # skip-execute 代执行通道（下方 `if flowdoc_skip_execute:` 分支会把 prebuilt 当 result）。
-                            if _tool_args_malformed and not flowdoc_skip_execute:
-                                flowdoc_skip_execute = True
-                                if _tool_args_fail_kind == "invalid_json":
-                                    # 括号配平 => 结构完整、并非截断，是模型生成了语法非法的 JSON
-                                    # （典型：某字段值缺引号）。给出准确原因，让模型改正格式重发。
-                                    _malformed_err = (
-                                        "工具调用参数不是合法 JSON："
-                                        f"模型生成了非法 JSON（{_tool_args_parse_err or '语法错误'}），"
-                                        "已跳过本次工具执行；请修正格式后重新发起该工具调用"
-                                        "（注意所有字符串值都要用双引号包裹）。"
-                                        f"（原始参数片段：{tool_args_text[:200]}）"
-                                    )
-                                elif _tool_args_fail_kind == "not_object":
-                                    _malformed_err = (
-                                        "工具调用参数是合法 JSON 但不是对象（应为 {...} 形式），"
-                                        "已跳过本次工具执行；请重新发起该工具调用。"
-                                        f"（原始参数片段：{tool_args_text[:200]}）"
+                                if agent_ctx.scratch.get("skip_kind") == "flowdoc":
+                                    logger.info(
+                                        f"[{request_id}] {get_time_offset(request_start_time)} "
+                                        f"FlowDoc 门禁：已将槽位 {i} 改写为 doc_read 并代执行"
                                     )
                                 else:
-                                    # 括号不配平 => 尾部残缺，疑似流式被中断 / 截断
-                                    _malformed_err = (
-                                        "工具调用参数不是合法 JSON 对象，疑似流式响应被中断 / 截断，已跳过本次工具执行；"
-                                        "请重新发起该工具调用。"
-                                        f"（原始参数片段：{tool_args_text[:200]}）"
+                                    logger.warning(
+                                        f"[{request_id}] {get_time_offset(request_start_time)} "
+                                        f"工具 {tool_name} 参数非法 JSON（kind={_tool_args_fail_kind or 'truncated'}），"
+                                        f"跳过执行并回错误结果（防 partial-stream 卡死）"
                                     )
-                                flowdoc_prebuilt_result = {
-                                    "success": False,
-                                    "error": _malformed_err,
-                                    "tool_args_malformed": True,
-                                    "tool_args_fail_kind": _tool_args_fail_kind or "truncated",
-                                }
-                                yield _ev.ToolCallReady(i, tool_name, tool_args_text)
-                                await asyncio.sleep(0)
-                                logger.warning(
-                                    f"[{request_id}] {get_time_offset(request_start_time)} "
-                                    f"工具 {tool_name} 参数非法 JSON（kind={_tool_args_fail_kind or 'truncated'}），"
-                                    f"跳过执行并回错误结果（防 partial-stream 卡死）"
-                                )
 
                             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 执行工具 {i+1}/{len(tool_calls_dict)}: {tool_name}")
                             logger.info(
