@@ -7,6 +7,7 @@ injected at init time).
 """
 from .registry import (
     ToolContext,
+    ToolRouter,
     kwargs_adapter,
     TOOL_REGISTRY,
     register_tool,
@@ -21,6 +22,7 @@ from .registry import (
 
 __all__ = [
     "ToolContext",
+    "ToolRouter",
     "kwargs_adapter",
     "TOOL_REGISTRY",
     "register_tool",

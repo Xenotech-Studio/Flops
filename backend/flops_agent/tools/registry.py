@@ -17,7 +17,7 @@ PACKAGE_SYSTEM_PROMPTS 由产品侧 ``tool_system.domain_info`` 持有，在
 """
 import inspect
 from dataclasses import dataclass
-from typing import Any, Callable, List, Optional
+from typing import Any, Callable, List, Optional, Protocol, runtime_checkable
 
 
 # ---------------------------------------------------------------------------
@@ -69,6 +69,30 @@ def kwargs_adapter(fn: Callable[..., Any]) -> Callable[[dict, "ToolContext"], An
         return await fn(arguments)
 
     return _adapter
+
+
+@runtime_checkable
+class ToolRouter(Protocol):
+    """产品侧「工具路由」实现的协议（kernel dispatch 前置的路由层）。
+
+    kernel dispatcher 用它决定某工具走**远程执行端（executor）**还是**本地注册表
+    handler**。executor 路由的全部实现细节（WS 协议、设备发现/在线/能力校验、
+    skill 与 subagent prep、敏感命令扫描、run_tool 下发与流式结果中继、resume 兜底
+    等）都藏在 ``dispatch_to_executor`` 背后，kernel 完全不感知——它只认这两个方法。
+
+    产品在构造 dispatcher 时注入一个实现本协议的对象；未注入（None）等价于
+    「没有执行端路由」，所有工具走注册表。
+    """
+
+    def is_executor_routed(self, function_name: str) -> bool:
+        """该工具是否应路由到远程执行端（而非本地注册表 handler）。"""
+        ...
+
+    async def dispatch_to_executor(self, tool_call: Any, arguments: Any, ctx: "ToolContext") -> Any:
+        """把工具下发到执行端并返回结果（协议保证：executor 路由工具必然在此 return，
+        不会落回注册表）。所需请求上下文（function_name / tool_domains / user_id /
+        conversation_id / stream_sink）从 ctx 取。"""
+        ...
 
 
 # 工具包元信息（用于给 Agent 展示目录结构）。
