@@ -36,10 +36,20 @@ from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Tuple
 
 from . import events as _ev
 from .context import AgentContext
-from .hooks import AgentHooks, NoOpHooks, ToolAction
+from .hooks import AgentHooks, NoOpHooks, StepAction, ToolAction
 from .executor import ToolExecutor, ToolContext
 
 logger = logging.getLogger(__name__)
+
+# Shared fallback so hooks that implement only part of the surface (e.g. just
+# before_tool / after_tool) still drive the loop — missing lifecycle methods
+# resolve to NoOp defaults.
+_NOOP_HOOKS = NoOpHooks()
+
+
+def _hook(hooks: Any, name: str):
+    """Resolve a lifecycle hook method, falling back to the NoOp default."""
+    return getattr(hooks, name, None) or getattr(_NOOP_HOOKS, name)
 
 
 class AgentLoop:
@@ -149,49 +159,72 @@ class AgentLoop:
         while True:
             if self._max_steps >= 0 and step >= self._max_steps:
                 yield _ev.LoopFinished(reason="max_steps")
+                await _hook(hooks, "finalize")(ctx, "max_steps")
                 return
             if await _cancelled(cancel_check):
+                await _hook(hooks, "on_cancelled")(ctx)
                 yield _ev.Cancelled()
                 return
             ctx.step = step
 
-            # 1) LLM call
-            kwargs: Dict[str, Any] = {"messages": messages, "stream": True}
-            if schemas:
-                kwargs["tools"] = schemas
-            if self._model:
-                kwargs["model"] = self._model
-            kwargs.update(self._completion_kwargs)
-            try:
-                stream = await self._llm.acompletion(**kwargs)
-            except Exception as e:  # provider/setup error → terminal
-                logger.exception("agent loop: acompletion failed")
-                yield _ev.Error(str(e), e)
+            # 0) step plan: normal / skip-LLM (resume + bridges) / stop
+            plan = await _hook(hooks, "before_step")(ctx)
+            for event in ctx.drain_events():
+                yield event
+            if plan.action is StepAction.STOP:
+                yield _ev.LoopFinished(reason=plan.reason or "stop")
+                await _hook(hooks, "finalize")(ctx, plan.reason or "stop")
                 return
 
-            # 2) parse the stream into structured events + accumulate state
-            acc = _StreamAccumulator()
-            async for chunk in stream:
-                for event in acc.feed(chunk):
-                    yield event
+            if plan.action is StepAction.SKIP_LLM:
+                # Product already appended the assistant.tool_calls turn; just dispatch.
+                tool_calls = list(plan.tool_calls)
+            else:
+                # 1) build the completion request (product-owned or kernel default)
+                req = await _hook(hooks, "build_request")(ctx)
+                if req is None:
+                    req = {"messages": messages, "stream": True}
+                    if schemas:
+                        req["tools"] = schemas
+                    if self._model:
+                        req["model"] = self._model
+                    req.update(self._completion_kwargs)
+                try:
+                    stream = await self._llm.acompletion(**req)
+                except Exception as e:  # provider/setup error → terminal
+                    logger.exception("agent loop: acompletion failed")
+                    yield _ev.Error(str(e), e)
+                    await _hook(hooks, "finalize")(ctx, "error")
+                    return
 
-            # 3) commit the assistant turn
-            tool_calls = acc.tool_calls()
-            assistant_msg: Dict[str, Any] = {"role": "assistant", "content": acc.text or ""}
-            if acc.reasoning:
-                assistant_msg["reasoning_content"] = acc.reasoning
-            if tool_calls:
-                assistant_msg["tool_calls"] = [_tc_to_openai(tc) for tc in tool_calls]
-            messages.append(assistant_msg)
+                # 2) parse the stream into structured events (product may transform)
+                acc = _StreamAccumulator()
+                on_event = _hook(hooks, "on_event")
+                async for chunk in stream:
+                    for event in acc.feed(chunk):
+                        event = await on_event(event, ctx)
+                        if event is not None:
+                            yield event
+                    for event in ctx.drain_events():
+                        yield event
 
-            # 4) no tools → the model is done
-            if not tool_calls:
-                yield _ev.LoopFinished(reason="stop")
-                return
+                # 3) commit the assistant turn (product may reshape it)
+                tool_calls = acc.tool_calls()
+                assistant_msg = await _hook(hooks, "build_assistant_message")(
+                    acc.text, acc.reasoning, tool_calls, ctx
+                )
+                if assistant_msg is None:
+                    assistant_msg = {"role": "assistant", "content": acc.text or ""}
+                    if acc.reasoning:
+                        assistant_msg["reasoning_content"] = acc.reasoning
+                    if tool_calls:
+                        assistant_msg["tool_calls"] = [_tc_to_openai(tc) for tc in tool_calls]
+                messages.append(assistant_msg)
 
-            # 5) dispatch each tool call through the hooks + executor
+            # 4) dispatch each tool call through the hooks + executor
             for idx, call in enumerate(tool_calls):
                 if await _cancelled(cancel_check):
+                    await _hook(hooks, "on_cancelled")(ctx)
                     yield _ev.Cancelled()
                     return
 
@@ -234,8 +267,19 @@ class AgentLoop:
                 ok = not (isinstance(result, dict) and result.get("error"))
                 yield _ev.ToolResult(idx, call.function.name, result, ok=ok)
 
-            yield _ev.StepCompleted(step)
-            step += 1
+            # 5) turn end: continue the same run (drained events) or stop
+            had_tools = bool(tool_calls)
+            if had_tools:
+                yield _ev.StepCompleted(step)
+            decision = await _hook(hooks, "on_turn_end")(ctx)
+            for event in ctx.drain_events():
+                yield event
+            if decision.should_continue(had_tools):
+                step += 1
+                continue
+            yield _ev.LoopFinished(reason=decision.reason or "stop")
+            await _hook(hooks, "finalize")(ctx, decision.reason or "stop")
+            return
 
 
 # ──────────────────────────────────────────────────────────────────────────────

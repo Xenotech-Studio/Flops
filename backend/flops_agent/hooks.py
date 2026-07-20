@@ -1,32 +1,36 @@
 """Kernel agent-loop hooks: the product override surface.
 
-The loop wraps tool dispatch with two hook calls:
+``AgentLoop.run()`` is a straight-line generic loop; every place where a
+product needs to diverge is a hook.  With ``NoOpHooks`` (all defaults) the loop
+is a plain agent — that behavior-neutral baseline is the whole point of the
+seam.  A product (Flops) subclasses ``NoOpHooks`` and overrides only what it
+needs to inject its middleware.
 
-    gate = await hooks.before_tool(call, ctx)   # gate / suspend / rewrite / deny
-    ... executor.execute ...
-    result = await hooks.after_tool(call, result, ctx)   # augment / writeback
+Lifecycle, in call order per step:
 
-``AgentHooks`` is a Protocol; ``NoOpHooks`` is the default that overrides
-nothing — the loop then behaves as a plain agent (dispatch every call, keep
-every result verbatim).  The product subclasses to inject Flops middleware
-(sensitive-command review, ask_user_question suspend, vision-inject, subagent
-bridge, …).
+    before_step(ctx)               -> StepPlan     # resume / bridge / stop / normal
+      build_request(ctx)           -> dict|None    # per-step completion kwargs
+      on_event(event, ctx)         -> event|None   # transform/observe stream events
+      build_assistant_message(...) -> dict|None    # shape the assistant turn
+    for each tool call:
+      before_tool(call, ctx)       -> ToolGate     # gate / rewrite / deny / suspend
+      after_tool(call, result, ctx)-> result       # augment the result
+    on_turn_end(ctx)               -> TurnDecision  # drain → continue-same-run?
+    finalize(ctx, reason)                           # steward / usage / persist
+    on_cancelled(ctx)                               # interrupt collateral
 
 Control signals are data, not exceptions, so the loop stays a straight-line
-read: ``before_tool`` returns a ``ToolGate`` telling the loop whether to run
-the call, run a rewritten call, short-circuit with a canned result, or suspend
-the whole run awaiting a user decision.
-
-Step 2 of the AgentLoop extraction — this defines the contract.  The product's
-concrete before/after logic is migrated in later, dedicated commits (it is not
-a behavior-neutral mechanical move; see the extraction notes).
+read.  Everything a hook wants to surface as an event goes through
+``ctx.emit`` (drained by the loop in-order); hooks never yield.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, List, Optional, Protocol, runtime_checkable
 
+
+# ── tool gate (before_tool) ──────────────────────────────────────────────────
 
 class ToolAction(Enum):
     PROCEED = "proceed"    # run the call as-is
@@ -70,17 +74,116 @@ class ToolGate:
         return self.call if self.action is ToolAction.REWRITE else None
 
 
+# ── step plan (before_step) ──────────────────────────────────────────────────
+
+class StepAction(Enum):
+    PROCEED = "proceed"      # normal: build request → LLM → parse → dispatch
+    SKIP_LLM = "skip_llm"    # no LLM this step; dispatch plan.tool_calls (resume / bridge)
+    STOP = "stop"            # end the run now (no LLM, no dispatch)
+
+
+@dataclass
+class StepPlan:
+    """``before_step`` decision — what this step should do.
+
+    ``SKIP_LLM`` covers Flops' Phase-5.C resume and the ask_user_question /
+    subagent-continue / send-queue bridges: the product has already appended
+    the assistant turn (with tool_calls) and just wants the loop to dispatch
+    ``tool_calls`` without another LLM round.
+    """
+
+    action: StepAction = StepAction.PROCEED
+    tool_calls: List[Any] = field(default_factory=list)   # SKIP_LLM: calls to dispatch
+    reason: str = ""                                      # STOP: why
+
+    @classmethod
+    def proceed(cls) -> "StepPlan":
+        return cls(StepAction.PROCEED)
+
+    @classmethod
+    def skip_llm(cls, tool_calls: List[Any]) -> "StepPlan":
+        return cls(StepAction.SKIP_LLM, tool_calls=list(tool_calls))
+
+    @classmethod
+    def stop(cls, reason: str = "stop") -> "StepPlan":
+        return cls(StepAction.STOP, reason=reason)
+
+
+# ── turn decision (on_turn_end) ──────────────────────────────────────────────
+
+class TurnAction(Enum):
+    AUTO = "auto"            # kernel default: continue iff tools were dispatched
+    CONTINUE = "continue"    # loop again even without tools (drained events, etc.)
+    STOP = "stop"            # end the run
+
+
+@dataclass
+class TurnDecision:
+    """``on_turn_end`` decision — continue the same run or stop."""
+
+    action: TurnAction = TurnAction.AUTO
+    reason: str = ""
+
+    @classmethod
+    def auto(cls) -> "TurnDecision":
+        return cls(TurnAction.AUTO)
+
+    @classmethod
+    def keep_going(cls) -> "TurnDecision":
+        return cls(TurnAction.CONTINUE)
+
+    @classmethod
+    def stop(cls, reason: str = "stop") -> "TurnDecision":
+        return cls(TurnAction.STOP, reason=reason)
+
+    def should_continue(self, had_tools: bool) -> bool:
+        if self.action is TurnAction.CONTINUE:
+            return True
+        if self.action is TurnAction.STOP:
+            return False
+        return had_tools  # AUTO: keep the classic agent-loop behavior
+
+
+# ── hook surface ─────────────────────────────────────────────────────────────
+
 @runtime_checkable
 class AgentHooks(Protocol):
-    async def before_tool(self, call: Any, ctx: Any) -> ToolGate:
-        ...
-
-    async def after_tool(self, call: Any, result: Any, ctx: Any) -> Any:
-        ...
+    # per-step
+    async def before_step(self, ctx: Any) -> StepPlan: ...
+    async def build_request(self, ctx: Any) -> Optional[dict]: ...
+    async def on_event(self, event: Any, ctx: Any) -> Any: ...
+    async def build_assistant_message(
+        self, text: str, reasoning: str, tool_calls: List[Any], ctx: Any
+    ) -> Optional[dict]: ...
+    # per-tool
+    async def before_tool(self, call: Any, ctx: Any) -> ToolGate: ...
+    async def after_tool(self, call: Any, result: Any, ctx: Any) -> Any: ...
+    # turn / run lifecycle
+    async def on_turn_end(self, ctx: Any) -> TurnDecision: ...
+    async def finalize(self, ctx: Any, reason: str) -> None: ...
+    async def on_cancelled(self, ctx: Any) -> None: ...
 
 
 class NoOpHooks:
-    """Default hooks: no product behavior.  Execute every call, keep results."""
+    """Default hooks: no product behavior.
+
+    A loop wired with these is a plain agent — normal LLM step, execute every
+    tool, keep every result, stop when the model stops asking for tools.
+    """
+
+    async def before_step(self, ctx: Any) -> StepPlan:
+        return StepPlan.proceed()
+
+    async def build_request(self, ctx: Any) -> Optional[dict]:
+        return None  # kernel builds the default request
+
+    async def on_event(self, event: Any, ctx: Any) -> Any:
+        return event
+
+    async def build_assistant_message(
+        self, text: str, reasoning: str, tool_calls: List[Any], ctx: Any
+    ) -> Optional[dict]:
+        return None  # kernel builds the default assistant message
 
     async def before_tool(self, call: Any, ctx: Any) -> ToolGate:
         return ToolGate.proceed()
@@ -88,5 +191,23 @@ class NoOpHooks:
     async def after_tool(self, call: Any, result: Any, ctx: Any) -> Any:
         return result
 
+    async def on_turn_end(self, ctx: Any) -> TurnDecision:
+        return TurnDecision.auto()
 
-__all__ = ["ToolAction", "ToolGate", "AgentHooks", "NoOpHooks"]
+    async def finalize(self, ctx: Any, reason: str) -> None:
+        return None
+
+    async def on_cancelled(self, ctx: Any) -> None:
+        return None
+
+
+__all__ = [
+    "ToolAction",
+    "ToolGate",
+    "StepAction",
+    "StepPlan",
+    "TurnAction",
+    "TurnDecision",
+    "AgentHooks",
+    "NoOpHooks",
+]
