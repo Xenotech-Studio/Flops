@@ -144,6 +144,10 @@ from tool_system.registry import (
     get_opened_package_prompts,
     TOOL_REGISTRY,
     DOMAIN_INFO,
+    ToolContext,
+    register_unified_handler,
+    get_unified_handler,
+    kwargs_adapter,
 )
 from tool_system.navigation import (
     set_redis_client,
@@ -3407,8 +3411,23 @@ async def execute_tool(
     if handler:
         # 调用工具处理函数
         try:
+            # 统一调用协议：已迁移到 (arguments, ctx) 的工具走 _uhandler；
+            # 未迁移的仍走下面的历史 per-tool 分支（迁移完成后整块删除）。
+            ctx = ToolContext(
+                user_id=user_id,
+                conversation_id=conversation_id,
+                function_name=function_name,
+                tool_domains=tool_domains,
+                client_ip=client_ip,
+                stream_sink=stream_sink,
+                flops_authorization=flops_authorization,
+                request_id=str(getattr(tool_call, "id", "") or "") or None,
+            )
+            _uhandler = get_unified_handler(domain_hint, function_name)
             # 根据工具类型传递参数
-            if function_name == "open_tool_packages":
+            if _uhandler is not None:
+                result = await _uhandler(arguments, ctx)
+            elif function_name == "open_tool_packages":
                 package_paths = arguments.get("package_paths") if isinstance(arguments, dict) else arguments
                 result = await handler(package_paths, user_id, conversation_id)
             elif function_name == "select_default_executor_for_current_session":

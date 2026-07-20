@@ -11,7 +11,60 @@
 /tools/on_executor/coding - 执行端编程工具包（Cursor Agent）
 /tools/skills - Skills 工具包（install_skill_on_executor 安装；invoke_skill_on_executor 激活；list_workspace_skills_on_executor 查询某执行端已记录技能列表）
 """
-from typing import List
+import inspect
+from dataclasses import dataclass
+from typing import Any, Callable, List, Optional
+
+
+# ---------------------------------------------------------------------------
+# 统一工具调用协议（kernel dispatch protocol）
+#
+# 目标：dispatcher 只认一种 handler 签名 —— ``handler(arguments: dict, ctx) -> dict``，
+# 不再持有任何具体工具的参数形状。ctx 只承载「协议级」请求数据，绝不含任何
+# 业务（Flow-family）字段；业务上下文（flowdoc 配置 / LLM key 等）由产品侧
+# 的注册 adapter 自行解析，不经过 kernel。
+# ---------------------------------------------------------------------------
+@dataclass
+class ToolContext:
+    """协议级工具调用上下文。仅含请求维度的通用数据，可整体进 kernel。
+
+    产品侧 adapter 从这里取 user_id / conversation_id / stream_sink 等协议字段，
+    业务配置（如 flowdoc base_url、litellm key）由 adapter 直接调用产品 helper 解析，
+    不放进 ctx —— 保持 kernel 无业务污染。
+    """
+    user_id: str
+    conversation_id: str
+    function_name: str
+    tool_domains: list
+    client_ip: Optional[str] = None
+    stream_sink: Optional[Callable[[dict], None]] = None
+    flops_authorization: Optional[str] = None
+    request_id: Optional[str] = None
+
+
+def kwargs_adapter(fn: Callable[..., Any]) -> Callable[[dict, "ToolContext"], Any]:
+    """把「按 arguments 键名收 **kwargs」的业务 handler 包成统一签名 ``(arguments, ctx)``。
+
+    行为对齐历史 dispatcher 的通用分支：arguments 为 dict 时展开成 kwargs；
+    仅当 fn 签名含 ``stream_sink`` 或 ``**kwargs`` 时注入 ctx.stream_sink，避免无关工具
+    因多余参数报错。arguments 非 dict 时按位置单参调用（历史 ``handler(arguments)``）。
+    """
+    async def _adapter(arguments: dict, ctx: "ToolContext"):
+        if isinstance(arguments, dict):
+            kwargs = dict(arguments)
+            if ctx.stream_sink is not None:
+                try:
+                    sig = inspect.signature(fn)
+                    if "stream_sink" in sig.parameters or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                    ):
+                        kwargs["stream_sink"] = ctx.stream_sink
+                except (ValueError, TypeError):
+                    pass
+            return await fn(**kwargs)
+        return await fn(arguments)
+
+    return _adapter
 
 # 工具包元信息（用于给 Agent 展示目录结构）
 # 注意：此处的 description 会出现在「全部可用工具包」块中，模型在打开包之前就能看到。
@@ -373,17 +426,37 @@ def get_tools_for_domain(domain_path: str):
 def get_tool_handler(domain_path: str, tool_name: str):
     """
     获取工具的执行函数
-    
+
     Args:
         domain_path: 工具路径
         tool_name: 工具名称
-    
+
     Returns:
         function: 工具执行函数，如果不存在返回 None
     """
     if domain_path in TOOL_REGISTRY:
         if tool_name in TOOL_REGISTRY[domain_path]:
             return TOOL_REGISTRY[domain_path][tool_name].get("_handler")
+    return None
+
+
+def register_unified_handler(domain_path: str, tool_name: str, adapter: Callable[[dict, "ToolContext"], Any]):
+    """给已注册工具挂上统一签名 ``(arguments, ctx)`` 的 adapter（``_uhandler``）。
+
+    dispatcher 优先走 ``_uhandler``；产品侧迁移时逐个工具挂上，未挂的仍走历史分支。
+    需在该工具已 register_tool 之后调用（同一 domain/tool 条目）。
+    """
+    entry = TOOL_REGISTRY.get(domain_path, {}).get(tool_name)
+    if entry is None:
+        raise KeyError(f"register_unified_handler: tool not registered: {domain_path}/{tool_name}")
+    entry["_uhandler"] = adapter
+
+
+def get_unified_handler(domain_path: str, tool_name: str):
+    """取工具的统一签名 adapter（``_uhandler``），不存在返回 None。"""
+    if domain_path in TOOL_REGISTRY:
+        if tool_name in TOOL_REGISTRY[domain_path]:
+            return TOOL_REGISTRY[domain_path][tool_name].get("_uhandler")
     return None
 
 def get_available_domains():
