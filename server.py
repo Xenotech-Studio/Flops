@@ -12869,7 +12869,7 @@ async def chat_stream(
                 if not model_for_user or not str(model_for_user).strip():
                     logger.error(f"[{request_id}] {get_time_offset(request_start_time)} 无可用模型（用户未配 key 且非订阅）")
                     error_msg = "当前没有可用模型。请到「设置 → 模型」为某个供应商配置你自己的 API Key，或联系管理员加入股东订阅。"
-                    yield f"data: {json.dumps({'content': '', 'error': error_msg, 'done': True})}\n\n"
+                    yield _ev.Error(error_msg)
                     return
 
                 # 检查当前模型对应供应商的 API Key 是否已设置（BYOK：用户自配；官方套餐：后台订阅 key）
@@ -12877,7 +12877,7 @@ async def chat_stream(
                 if not _api_key or not str(_api_key).strip():
                     logger.error(f"[{request_id}] {get_time_offset(request_start_time)} API Key 未设置（模型: {model_for_user}）")
                     error_msg = "当前模型所需 API Key 未配置。若是你自己的供应商，请到「设置 → 模型」填入该供应商的 API Key；若是股东订阅，请联系管理员。"
-                    yield f"data: {json.dumps({'content': '', 'error': error_msg, 'done': True})}\n\n"
+                    yield _ev.Error(error_msg)
                     return
                 
                 if stream_initial_title is not None:
@@ -13139,7 +13139,7 @@ async def chat_stream(
                         messages.append({"role": "assistant", "content": _CHAT_INTERRUPT_MARK})
                         llm_messages.append({"role": "assistant", "content": _CHAT_INTERRUPT_MARK})
                         _hooks.persist_after_interrupt(conversation, messages)
-                        yield f"data: {json.dumps({'type': 'cancelled', 'done': True})}\n\n"
+                        yield _ev.Cancelled()
                         return
                     if MAX_STEPS < 0:
                         logger.info(
@@ -13666,7 +13666,7 @@ async def chat_stream(
                                     "LLM acompletion 等待中被取消（chat_v2 worker cancel）"
                                 )
                                 _persist_llm_stream_cancelled_snapshot()
-                                yield f"data: {json.dumps({'type': 'cancelled', 'done': True})}\n\n"
+                                yield _ev.Cancelled()
                             raise
 
                         # 将累积的 dict 列表转为下游期望的对象格式（.id, .type, .function.name, .function.arguments）
@@ -13704,7 +13704,7 @@ async def chat_stream(
                                         "LLM 流式 __anext__ 中被取消（chat_v2 worker cancel）"
                                     )
                                     _persist_llm_stream_cancelled_snapshot()
-                                    yield f"data: {json.dumps({'type': 'cancelled', 'done': True})}\n\n"
+                                    yield _ev.Cancelled()
                                 raise
                             if not _timing_first_stream_chunk_marked:
                                 _timing_first_stream_chunk_marked = True
@@ -13746,7 +13746,7 @@ async def chat_stream(
                                     f"[{request_id}] {get_time_offset(request_start_time)} LLM 流式中检测到取消，结束本步响应"
                                 )
                                 _persist_llm_stream_cancelled_snapshot()
-                                yield f"data: {json.dumps({'type': 'cancelled', 'done': True})}\n\n"
+                                yield _ev.Cancelled()
                                 return
                             try:
                                 _u_raw = getattr(chunk, "usage", None)
@@ -13950,7 +13950,7 @@ async def chat_stream(
                                         "LLM 流式处理 await/yield 中被取消（chat_v2 worker cancel）"
                                     )
                                     _persist_llm_stream_cancelled_snapshot()
-                                    yield f"data: {json.dumps({'type': 'cancelled', 'done': True})}\n\n"
+                                    yield _ev.Cancelled()
                                 raise
                             except Exception as e:
                                 logger.warning(f"[{request_id}] {get_time_offset(request_start_time)} 流式处理chunk时出错: {e}")
@@ -14310,7 +14310,7 @@ async def chat_stream(
                             if is_conversation_cancelled(user_id, conversation_id):
                                 logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 工具执行前检测到取消信号")
                                 _persist_tool_execution_cancelled_from_slot(i)
-                                yield f"data: {json.dumps({'type': 'cancelled', 'done': True})}\n\n"
+                                yield _ev.Cancelled()
                                 return
                             # 上一条工具可能已 auto_open 包并写 Redis；刷新 tool_domains 供本轮后续 tool_call 使用
                             try:
@@ -14534,7 +14534,7 @@ async def chat_stream(
                                                 "工具流式队列等待中被取消（chat_v2 worker cancel）"
                                             )
                                             _persist_tool_execution_cancelled_from_slot(i, _partial_for_interrupt())
-                                            yield f"data: {json.dumps({'type': 'cancelled', 'done': True})}\n\n"
+                                            yield _ev.Cancelled()
                                         raise
                                     if delta is None:
                                         break
@@ -14550,7 +14550,7 @@ async def chat_stream(
                                             "工具执行任务 await 中被取消（chat_v2 worker cancel）"
                                         )
                                         _persist_tool_execution_cancelled_from_slot(i, _partial_for_interrupt())
-                                        yield f"data: {json.dumps({'type': 'cancelled', 'done': True})}\n\n"
+                                        yield _ev.Cancelled()
                                     raise
                                 except Exception as e:
                                     result = {"success": False, "error": str(e)}
@@ -14739,7 +14739,7 @@ async def chat_stream(
                                                 _conversation_store.save(user_id, conversation_id, conversation)
                                             except Exception as _susp_e:
                                                 logger.warning(f"[{request_id}] suspend(sensitive) save failed: {_susp_e}")
-                                            yield f"data: {json.dumps({'type': 'suspended_awaiting_user', 'kind': 'sensitive_review', 'review_id': review_id, 'tool_name': tool_name, 'index': i, 'done': True}, ensure_ascii=False)}\n\n"
+                                            yield _ev.Suspended({'kind': 'sensitive_review', 'review_id': review_id, 'tool_name': tool_name, 'index': i, 'done': True})
                                             await asyncio.sleep(0)
                                             return
 
@@ -14905,7 +14905,7 @@ async def chat_stream(
                                         _conversation_store.save(user_id, conversation_id, conversation)
                                     except Exception as _susp_e:
                                         logger.warning(f"[{request_id}] suspend(ask) save failed: {_susp_e}")
-                                    yield f"data: {json.dumps({'type': 'suspended_awaiting_user', 'kind': 'ask_user_question', 'tool_name': tool_name, 'index': i, 'done': True}, ensure_ascii=False)}\n\n"
+                                    yield _ev.Suspended({'kind': 'ask_user_question', 'tool_name': tool_name, 'index': i, 'done': True})
                                     await asyncio.sleep(0)
                                     return
 
@@ -15310,7 +15310,7 @@ async def chat_stream(
                         await asyncio.sleep(0)  # 让出控制权，确保事件立即发送
                         
                         # 发送步骤完成信号，告知前端可以保存这一步了
-                        yield f"data: {json.dumps({'type': 'step_complete'})}\n\n"
+                        yield _ev.StepCompleted()
                         await asyncio.sleep(0)  # 让出控制权，确保信号立即发送
                         # 真实进展(完成一个 step = 提交了新消息) → 清零 resume_count，避免 legit 长会话
                         # (反复热更新但一直在推进)被自动 resume 上限误杀。
@@ -15346,7 +15346,7 @@ async def chat_stream(
                                 conversation.update(recovered)
                             except Exception:
                                 pass
-                        yield f"data: {json.dumps({'type': 'step_complete'})}\n\n"
+                        yield _ev.StepCompleted()
                         await asyncio.sleep(0)
                         if is_chat_v2 and chat_run_id and _chatv2_store is not None:
                             try:
@@ -15623,7 +15623,7 @@ async def chat_stream(
                     )
                 except Exception:
                     _sq_pending = 0
-                yield f"data: {json.dumps({'content': '', 'done': True, 'send_queue_pending': _sq_pending})}\n\n"
+                yield _ev.LoopFinished(send_queue_pending=_sq_pending)
 
                 # 长任务结束推送：耗时 ≥ 60s 才考虑；前台/偏好/节流由 push_event 内部判断
                 if total_duration >= 60.0:
@@ -15730,7 +15730,7 @@ async def chat_stream(
                 # 打印详细错误信息
                 logger.error(f"[{request_id}] {get_time_offset(request_start_time)} 完整错误堆栈:")
                 traceback.print_exc()
-                yield f"data: {json.dumps({'content': '', 'error': error_msg, 'done': True})}\n\n"
+                yield _ev.Error(error_msg)
                 total_duration = time.time() - request_start_time
                 logger.info(f"[{request_id}] {get_time_offset(request_start_time)} ========== 错误处理完成 ==========")
                 logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 总耗时: {total_duration:.2f}秒")
