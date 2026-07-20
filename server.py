@@ -3427,63 +3427,6 @@ async def execute_tool(
             # 根据工具类型传递参数
             if _uhandler is not None:
                 result = await _uhandler(arguments, ctx)
-            elif function_name in ("search_engine", "read_page_subagent"):
-                # 读页/搜索筛选用「与主模型同供应商」的小快模型 + 对应 Key（勿用主模型 ID + OpenRouter Key）
-                _b = auxiliary_task_litellm_bundle(get_conversation_model(user_id, conversation_id=conversation_id) or "", "web_read")
-                if isinstance(arguments, dict):
-                    args = dict(arguments)
-                    if function_name == "search_engine" and "queries" not in args and "query" in args:
-                        q = args.pop("query", None)
-                        if q is not None:
-                            args["queries"] = [q] if isinstance(q, str) else (q if isinstance(q, list) else [str(q)])
-                    if function_name == "read_page_subagent" and "items" not in args and "url" in args:
-                        u = args.pop("url", None)
-                        t = args.pop("title", None)
-                        if u is not None:
-                            args["items"] = [{"url": str(u), **({"title": t} if t is not None else {})}]
-                    _read_kw: dict = {
-                        **args,
-                        "api_key": _b.api_key or None,
-                        "model": _b.litellm_model or None,
-                        "litellm_api_base": _b.api_base,
-                        "summarizer_model_id": _b.logical_model_id,
-                    }
-                    if function_name == "read_page_subagent" and stream_sink is not None:
-                        _read_kw["stream_sink"] = stream_sink
-                    result = await handler(**_read_kw)
-                else:
-                    result = await handler(arguments)
-            elif function_name == "read_page_raw":
-                if isinstance(arguments, dict):
-                    args = dict(arguments)
-                    if "items" not in args and "url" in args:
-                        u = args.pop("url", None)
-                        t = args.pop("title", None)
-                        if u is not None:
-                            args["items"] = [{"url": str(u), **({"title": t} if t is not None else {})}]
-                    mtc = args.get("max_text_chars")
-                    if mtc is not None:
-                        try:
-                            args["max_text_chars"] = int(mtc)
-                        except (TypeError, ValueError):
-                            args.pop("max_text_chars", None)
-                    for _k in ("head_keep_chars", "tail_keep_chars", "max_full_chars"):
-                        _v = args.get(_k)
-                        if _v is not None:
-                            try:
-                                args[_k] = int(_v)
-                            except (TypeError, ValueError):
-                                args.pop(_k, None)
-                    _fb, _auth = _get_flowdoc_config(
-                        user_id, conversation_id, flops_authorization=flops_authorization
-                    )
-                    args["_flowdoc_base_url"] = _fb
-                    args["_flowdoc_auth_header"] = _auth
-                    if stream_sink is not None:
-                        args["stream_sink"] = stream_sink
-                    result = await handler(**args)
-                else:
-                    result = await handler(arguments)
             elif function_name == "doc_get_tree":
                 base_url, auth_header = _get_flowdoc_config(
                     user_id, conversation_id, flops_authorization=flops_authorization
@@ -9129,6 +9072,79 @@ for _dom, _name, _adapter in [
     ("/tools/planning", "update_task", _u_update_task),
     ("/tools/planning", "move_task_to_project", _u_move_task_to_project),
     ("/tools/planning", "delete_task", _u_delete_task),
+]:
+    register_unified_handler(_dom, _name, _adapter)
+
+
+# ── web_search tools（search_engine / read_page_subagent 共用一段；handler 按 name 解析）──
+async def _u_search_or_read_subagent(arguments, ctx):
+    function_name = ctx.function_name
+    handler = get_tool_handler("/tools/web_search", function_name)
+    # 读页/搜索筛选用「与主模型同供应商」的小快模型 + 对应 Key（勿用主模型 ID + OpenRouter Key）
+    _b = auxiliary_task_litellm_bundle(get_conversation_model(ctx.user_id, conversation_id=ctx.conversation_id) or "", "web_read")
+    if isinstance(arguments, dict):
+        args = dict(arguments)
+        if function_name == "search_engine" and "queries" not in args and "query" in args:
+            q = args.pop("query", None)
+            if q is not None:
+                args["queries"] = [q] if isinstance(q, str) else (q if isinstance(q, list) else [str(q)])
+        if function_name == "read_page_subagent" and "items" not in args and "url" in args:
+            u = args.pop("url", None)
+            t = args.pop("title", None)
+            if u is not None:
+                args["items"] = [{"url": str(u), **({"title": t} if t is not None else {})}]
+        _read_kw: dict = {
+            **args,
+            "api_key": _b.api_key or None,
+            "model": _b.litellm_model or None,
+            "litellm_api_base": _b.api_base,
+            "summarizer_model_id": _b.logical_model_id,
+        }
+        if function_name == "read_page_subagent" and ctx.stream_sink is not None:
+            _read_kw["stream_sink"] = ctx.stream_sink
+        return await handler(**_read_kw)
+    else:
+        return await handler(arguments)
+
+
+async def _u_read_page_raw(arguments, ctx):
+    handler = get_tool_handler("/tools/web_search", "read_page_raw")
+    if isinstance(arguments, dict):
+        args = dict(arguments)
+        if "items" not in args and "url" in args:
+            u = args.pop("url", None)
+            t = args.pop("title", None)
+            if u is not None:
+                args["items"] = [{"url": str(u), **({"title": t} if t is not None else {})}]
+        mtc = args.get("max_text_chars")
+        if mtc is not None:
+            try:
+                args["max_text_chars"] = int(mtc)
+            except (TypeError, ValueError):
+                args.pop("max_text_chars", None)
+        for _k in ("head_keep_chars", "tail_keep_chars", "max_full_chars"):
+            _v = args.get(_k)
+            if _v is not None:
+                try:
+                    args[_k] = int(_v)
+                except (TypeError, ValueError):
+                    args.pop(_k, None)
+        _fb, _auth = _get_flowdoc_config(
+            ctx.user_id, ctx.conversation_id, flops_authorization=ctx.flops_authorization
+        )
+        args["_flowdoc_base_url"] = _fb
+        args["_flowdoc_auth_header"] = _auth
+        if ctx.stream_sink is not None:
+            args["stream_sink"] = ctx.stream_sink
+        return await handler(**args)
+    else:
+        return await handler(arguments)
+
+
+for _dom, _name, _adapter in [
+    ("/tools/web_search", "search_engine", _u_search_or_read_subagent),
+    ("/tools/web_search", "read_page_subagent", _u_search_or_read_subagent),
+    ("/tools/web_search", "read_page_raw", _u_read_page_raw),
 ]:
     register_unified_handler(_dom, _name, _adapter)
 
