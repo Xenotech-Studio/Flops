@@ -3035,6 +3035,115 @@ class _FlopsAgentHooks(NoOpHooks):
             _extract_text_from_message_content=_extract_text_from_message_content,
         )
 
+    # ── lifecycle: build_request (per-step LLM completion kwargs) ──
+    async def build_request(self, ctx):
+        """Build this step's LLM completion kwargs (``_completion_kw``).
+
+        Reproduces the inline pre-acompletion block: dashscope context cache →
+        wire assistant messages for model → strip vision parts for non-vision →
+        balance dangling tool_calls → vision step-0 omit-tools decision → LLM
+        request-log → litellm model+kwargs + smart thinking config → assemble
+        ``_completion_kw``.  Inputs come from ``ctx.scratch``; side outputs
+        (``call_messages`` / ``omit_tools_for_vision`` / ``request_params``) go
+        back to ``ctx.scratch``; returns the completion kwargs dict.
+
+        Pure addition — not yet wired into generate_response.
+        """
+        s = ctx.scratch
+        model_for_user = s["model_for_user"]
+        available_tools = s.get("available_tools") or []
+        step = ctx.step
+        request_id = ctx.request_id
+        conversation_id = ctx.conversation_id
+        user_id = ctx.user_id
+        request_start_time = s.get("request_start_time", 0.0)
+
+        msgs_before_context_cache = s["msgs_before_context_cache"]
+        _cm_after_dash = _maybe_apply_dashscope_context_cache(
+            msgs_before_context_cache, model_for_user
+        )
+        dashscope_explicit_cache_attempted = _cm_after_dash is not msgs_before_context_cache
+        call_messages = wire_assistant_messages_for_model(model_for_user, _cm_after_dash)
+        call_messages = _strip_image_url_parts_for_nonvision_model(call_messages, model_for_user)
+        call_messages = _balance_tool_calls_for_wire(call_messages)
+
+        _omit_tools_for_vision = _vision_multimodal_step0_should_omit_tools(step, call_messages)
+        _tools_for_request = [] if _omit_tools_for_vision else available_tools
+        if _omit_tools_for_vision:
+            logger.info(
+                f"[{request_id}] {get_time_offset(request_start_time)} "
+                "多模态首轮本步不传 tools（避免部分供应商丢图）；"
+                "若需强制带工具请设 FLOPS_CHAT_VISION_WITH_TOOLS=1"
+            )
+
+        _write_llm_request_log(
+            tag=f"chat_{request_id}_step{step + 1}_stream",
+            payload={
+                "kind": "chat_stream",
+                "request_id": request_id,
+                "conversation_id": conversation_id,
+                "user_id": user_id,
+                "step": step + 1,
+                "model": model_for_user,
+                "messages": call_messages,
+                "tools": _tools_for_request,
+                "vision_step_omits_tools": _omit_tools_for_vision,
+                "stream": True,
+                "context_cache": {
+                    "dashscope_explicit_attempted": dashscope_explicit_cache_attempted,
+                    "note": "若为 true，表示已在 messages 中注入百炼显式 cache_control；"
+                    "是否命中见同一步的 *_stream_usage 日志中的 cached_tokens。",
+                },
+            },
+        )
+        _lm_model, _lm_kw = _get_litellm_model_and_kwargs(model_for_user)
+        _stream_kw = dict(_lm_kw)
+        _stream_kw.update(stream_extra_kwargs_for_usage(model_for_user))
+        _measured_caps = _get_model_vision_capabilities(model_for_user)
+        _thinking_kw = thinking_kwargs_smart(
+            model_for_user,
+            user_strength=s.get("thinking_strength_request"),
+            measured=_measured_caps,
+        )
+        _thk_label = (
+            s.get("thinking_strength_request")
+            or (default_thinking_strength_for_model(model_for_user, measured=_measured_caps) or "off")
+        )
+        logger.info(
+            f"[{request_id}] {get_time_offset(request_start_time)} "
+            f"请求 LLM acompletion stream=True（tools={'omit' if _omit_tools_for_vision else len(available_tools)}，"
+            f"thinking={_thk_label}）"
+        )
+        _completion_kw: Dict[str, Any] = {
+            "model": _lm_model,
+            "messages": call_messages,
+            "stream": True,
+            **_stream_kw,
+            **_thinking_kw,
+        }
+        if not _omit_tools_for_vision:
+            _completion_kw["tools"] = available_tools
+
+        _mark_timing = s.get("mark_timing")
+        if _mark_timing is not None and not s.get("timing_kw_built_marked"):
+            s["timing_kw_built_marked"] = True
+            _mark_timing("completion_kw_built")
+
+        _request_params = {
+            "model": _lm_model,
+            "stream": True,
+            "temperature": _completion_kw.get("temperature"),
+            "max_tokens": _completion_kw.get("max_tokens"),
+            "api_base": _completion_kw.get("api_base"),
+            "extra_headers": bool(_completion_kw.get("extra_headers")),
+            "thinking": _thinking_kw,
+            "tools_count": len(available_tools) if available_tools else 0,
+        }
+        s["call_messages"] = call_messages
+        s["omit_tools_for_vision"] = _omit_tools_for_vision
+        s["request_params"] = _request_params
+        return _completion_kw
+
 
 _flops_hooks = _FlopsAgentHooks()
 
