@@ -33,6 +33,7 @@ from conversation_system.chatv2_state import ChatV2RunMeta, ChatV2RunStore
 from llm_system.stream_coalescer import ChatV2StreamCoalescer, sse_inject_replay_cursor
 from flops_agent.run import _ChatV2Run, set_run_store as _set_chatv2_run_store
 from flops_agent.conversation_store import ConversationStore
+from flops_agent.llm_client import LLMStreamClient
 
 import httpx
 from collections import deque
@@ -3346,6 +3347,100 @@ class _RedisConversationStore:
 
 # 会话持久化 seam（chat_v2 经它读写；startup 时注入 redis-backed 实现）。
 _conversation_store: Optional[ConversationStore] = None
+
+
+class _LiteLLMStreamClient:
+    """产品侧 ``LLMStreamClient`` 实现：wire sanitize + 瞬时错误退避重试 + litellm.acompletion。
+
+    行为对齐历史内联版：sanitize 逻辑逐字搬入；重试参数（3 次尝试、退避 0.8/2.0s、
+    仅 ``_is_transient_llm_error`` 命中才重试）不变；``CancelledError`` 原样上抛给
+    orchestration 收尾。差异仅日志文案（不再带 conv/run/request_id 前缀）——非功能。
+    """
+
+    _MAX_ATTEMPTS = 3            # 初始 + 2 次重试
+    _BACKOFFS = (0.8, 2.0)       # 秒；attempt i 用 min(i-1, len-1)
+
+    async def acompletion(self, **completion_kwargs):
+        # wire sanitize：把位置上找不到 assistant.tool_calls 锚点的孤儿 tool 消息转 assistant 文本
+        try:
+            _wire = completion_kwargs.get("messages")
+            if isinstance(_wire, list):
+                _sanitized: list = []
+                _active_tcids: set = set()
+                _converted = 0
+                for _wm in _wire:
+                    if not isinstance(_wm, dict):
+                        _sanitized.append(_wm)
+                        continue
+                    _r = _wm.get("role")
+                    if _r == "assistant":
+                        _tcs = _wm.get("tool_calls")
+                        if isinstance(_tcs, list) and _tcs:
+                            _active_tcids = {
+                                _t.get("id") for _t in _tcs
+                                if isinstance(_t, dict) and isinstance(_t.get("id"), str)
+                            }
+                        else:
+                            _active_tcids = set()
+                        _sanitized.append(_wm)
+                    elif _r == "tool":
+                        _wtcid = _wm.get("tool_call_id")
+                        if isinstance(_wtcid, str) and _wtcid in _active_tcids:
+                            _sanitized.append(_wm)
+                        else:
+                            _orig_c = _wm.get("content")
+                            _orig_str = (
+                                _orig_c if isinstance(_orig_c, str)
+                                else json.dumps(_orig_c, ensure_ascii=False) if _orig_c is not None
+                                else ""
+                            )
+                            _preview = _orig_str[:200] + ("..." if len(_orig_str) > 200 else "")
+                            _sanitized.append({
+                                "role": "assistant",
+                                "content": (
+                                    f"[wire sanitize: 此处原是 tool result "
+                                    f"(tool_call_id={_wtcid!r})，但 LLM 上下文中"
+                                    f"找不到匹配的 assistant.tool_calls 锚点。"
+                                    f"原内容片段: {_preview!r}]"
+                                ),
+                            })
+                            _converted += 1
+                        _active_tcids.discard(_wtcid)  # 同一 assistant 可能有多个 tool_call，只消耗当前 id
+                    else:
+                        _sanitized.append(_wm)
+                        _active_tcids = set()
+                if _converted > 0:
+                    completion_kwargs["messages"] = _sanitized
+                    logging.getLogger("flops.wire.sanitize").warning(
+                        "WIRE SANITIZE: converted %d positionally-orphan tool msgs", _converted,
+                    )
+        except Exception as _e:
+            logging.getLogger("flops.wire.sanitize").warning("WIRE SANITIZE failed: %s", _e)
+
+        # 首字节前瞬时错误退避重试：拿到 stream 对象之前尚未发出任何 chunk，重试幂等且安全。
+        # CancelledError 原样上抛（不重试、不吞）——取消收尾由 orchestration 负责。
+        _attempt = 0
+        while True:
+            _attempt += 1
+            try:
+                return await litellm.acompletion(**completion_kwargs)
+            except asyncio.CancelledError:
+                raise
+            except Exception as _err:
+                if _is_transient_llm_error(_err) and _attempt < self._MAX_ATTEMPTS:
+                    _bo = self._BACKOFFS[min(_attempt - 1, len(self._BACKOFFS) - 1)]
+                    logging.getLogger("flops.llm.stream").warning(
+                        "LLM 首字节前瞬时错误，退避重试 attempt=%d/%d backoff=%.1fs type=%s status=%r cause=%r err=%r",
+                        _attempt, self._MAX_ATTEMPTS, _bo, type(_err).__name__,
+                        getattr(_err, "status_code", None), _err.__cause__, str(_err)[:200],
+                    )
+                    await asyncio.sleep(_bo)
+                    continue
+                raise
+
+
+# LLM 流式补全 seam（chat_v2 每步经它调 LLM；无 redis 依赖，import 期即可实例化）。
+_llm_stream_client: LLMStreamClient = _LiteLLMStreamClient()
 
 
 async def execute_tool(
@@ -19809,67 +19904,7 @@ async def chat_stream(
                         # 触发场景：interrupt 占位（"Local executor offline"
                         # / "历史打断残留"等），或加密 ct 历史损坏导致 assistant
                         # 的 tool_calls 丢失但 tool 消息侥幸还在。
-                        try:
-                            _wire = _completion_kw.get("messages")
-                            if isinstance(_wire, list):
-                                _sanitized: list = []
-                                _active_tcids: set = set()
-                                _converted = 0
-                                for _wm in _wire:
-                                    if not isinstance(_wm, dict):
-                                        _sanitized.append(_wm)
-                                        continue
-                                    _r = _wm.get("role")
-                                    if _r == "assistant":
-                                        _tcs = _wm.get("tool_calls")
-                                        if isinstance(_tcs, list) and _tcs:
-                                            _active_tcids = {
-                                                _t.get("id") for _t in _tcs
-                                                if isinstance(_t, dict) and isinstance(_t.get("id"), str)
-                                            }
-                                        else:
-                                            _active_tcids = set()
-                                        _sanitized.append(_wm)
-                                    elif _r == "tool":
-                                        _wtcid = _wm.get("tool_call_id")
-                                        if isinstance(_wtcid, str) and _wtcid in _active_tcids:
-                                            _sanitized.append(_wm)
-                                        else:
-                                            # 转 assistant 文本；保留原内容片段
-                                            _orig_c = _wm.get("content")
-                                            _orig_str = (
-                                                _orig_c if isinstance(_orig_c, str)
-                                                else json.dumps(_orig_c, ensure_ascii=False) if _orig_c is not None
-                                                else ""
-                                            )
-                                            _preview = _orig_str[:200] + ("..." if len(_orig_str) > 200 else "")
-                                            _sanitized.append({
-                                                "role": "assistant",
-                                                "content": (
-                                                    f"[wire sanitize: 此处原是 tool result "
-                                                    f"(tool_call_id={_wtcid!r})，但 LLM 上下文中"
-                                                    f"找不到匹配的 assistant.tool_calls 锚点。"
-                                                    f"原内容片段: {_preview!r}]"
-                                                ),
-                                            })
-                                            _converted += 1
-                                        _active_tcids.discard(_wtcid)  # 同一 assistant 可能有多个 tool_call，只消耗当前 id
-                                    else:
-                                        _sanitized.append(_wm)
-                                        _active_tcids = set()
-                                if _converted > 0:
-                                    _completion_kw["messages"] = _sanitized
-                                    import logging as _san_log
-                                    _san_log.getLogger("flops.wire.sanitize").warning(
-                                        "WIRE SANITIZE: conv=%s run_id=%s converted %d positionally-orphan tool msgs",
-                                        conversation_id, chat_run_id, _converted,
-                                    )
-                        except Exception as _e:
-                            import logging as _san_log
-                            _san_log.getLogger("flops.wire.sanitize").warning(
-                                "WIRE SANITIZE failed: %s", _e,
-                            )
-                        # ── end sanitize ─────────────────────────────────
+                        # wire sanitize（孤儿 tool 消息修复）已下沉到 _llm_stream_client.acompletion。
 
                         if not _timing_step_emitted:
                             _timing_step_emitted = True
@@ -19879,40 +19914,21 @@ async def chat_stream(
                         if not _timing_await_marked:
                             _timing_await_marked = True
                             _mark_timing("llm_call_await_start")
-                        # 首字节前瞬时错误退避重试：DeepSeek "Server disconnected" 等一天几十次的
-                        # 瞬时断连，此处（拿到 stream 对象之前）尚未向客户端发出任何 chunk，重试幂等且安全。
-                        # 途断（下面 __anext__ 抛错）不在此列——那已发出部分内容，不能重放同一 step。
-                        _LLM_SETUP_MAX_ATTEMPTS = 3          # 初始 + 2 次重试
-                        _LLM_SETUP_BACKOFFS = (0.8, 2.0)     # 秒；attempt i 用 min(i-1, len-1)
-                        _llm_setup_attempt = 0
-                        while True:
-                            _llm_setup_attempt += 1
-                            try:
-                                stream_response = await litellm.acompletion(**_completion_kw)
-                                break
-                            except asyncio.CancelledError:
-                                if is_conversation_cancelled(user_id, conversation_id):
-                                    logger.info(
-                                        f"[{request_id}] {get_time_offset(request_start_time)} "
-                                        "LLM acompletion 等待中被取消（chat_v2 worker cancel）"
-                                    )
-                                    _persist_llm_stream_cancelled_snapshot()
-                                    yield f"data: {json.dumps({'type': 'cancelled', 'done': True})}\n\n"
-                                raise
-                            except Exception as _llm_setup_err:
-                                if _is_transient_llm_error(_llm_setup_err) and _llm_setup_attempt < _LLM_SETUP_MAX_ATTEMPTS:
-                                    _bo = _LLM_SETUP_BACKOFFS[min(_llm_setup_attempt - 1, len(_LLM_SETUP_BACKOFFS) - 1)]
-                                    logger.warning(
-                                        f"[{request_id}] {get_time_offset(request_start_time)} "
-                                        f"LLM 首字节前瞬时错误，退避重试 attempt={_llm_setup_attempt}/{_LLM_SETUP_MAX_ATTEMPTS} "
-                                        f"backoff={_bo:.1f}s type={type(_llm_setup_err).__name__} "
-                                        f"status={getattr(_llm_setup_err, 'status_code', None)!r} "
-                                        f"cause={_llm_setup_err.__cause__!r} err={str(_llm_setup_err)[:200]!r}"
-                                    )
-                                    await asyncio.sleep(_bo)
-                                    continue
-                                # 非瞬时 / 重试用尽：上抛给外层 handler（会打印异常链，见那里）。
-                                raise
+                        # 经注入的 LLMStreamClient 发流式请求：wire sanitize + 首字节前瞬时错误退避
+                        # 重试都在其内部（拿到 stream 前尚未发出 chunk，重试幂等安全）。CancelledError
+                        # 原样上抛，这里做取消收尾（持久化快照 + cancelled SSE）；非瞬时/重试用尽的其他
+                        # 异常上抛给外层 handler（会打印异常链）。
+                        try:
+                            stream_response = await _llm_stream_client.acompletion(**_completion_kw)
+                        except asyncio.CancelledError:
+                            if is_conversation_cancelled(user_id, conversation_id):
+                                logger.info(
+                                    f"[{request_id}] {get_time_offset(request_start_time)} "
+                                    "LLM acompletion 等待中被取消（chat_v2 worker cancel）"
+                                )
+                                _persist_llm_stream_cancelled_snapshot()
+                                yield f"data: {json.dumps({'type': 'cancelled', 'done': True})}\n\n"
+                            raise
 
                         # 将累积的 dict 列表转为下游期望的对象格式（.id, .type, .function.name, .function.arguments）
                         def _streamed_tool_calls_to_objects(acc):
