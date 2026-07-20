@@ -10,6 +10,7 @@ transaction context manager.
 """
 from __future__ import annotations
 
+import os
 import sqlite3
 import threading
 from contextlib import contextmanager
@@ -17,7 +18,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Iterator, Optional
 
-DB_PATH = Path("/home/ubuntu/database/flops.sqlite")
+# Prod default is the on-server path; FLOPS_SQLITE_PATH lets off-server (local
+# dev) runs redirect to a writable location. Unset ⇒ identical to before.
+DB_PATH = Path(os.getenv("FLOPS_SQLITE_PATH", "/home/ubuntu/database/flops.sqlite"))
 DB_PATH.parent.mkdir(parents=True, exist_ok=True)
 
 _local = threading.local()

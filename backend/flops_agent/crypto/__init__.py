@@ -1,0 +1,36 @@
+"""flops_agent.crypto —— 服务端用户数据加密引擎（extractable kernel 的地基）。
+
+原 ``backend/data_crypto``。P1 kernel 抽取后搬到 ``flops_agent.crypto``；老路径
+``data_crypto.*`` 由 ``backend/data_crypto/`` 下的 re-export shim 保持可用。
+
+子模块：
+- aes: AES-256-GCM 助手（per-call 随机 nonce），用于消息内容 / K_user wrap / K_conv wrap
+- transport: RSA-4096 transport keypair (服务端加载 priv，client 用 pub 加密 K_conv 包)
+- transport_apis: 暴露 GET /api/transport/pubkey 端点
+- keystash: Linux kernel keyring 暂存 K_conv / K_agent，扛 hot-reload（按需 import，
+  不在包 import 时加载 libkeyutils）
+
+设计原则：
+- nonce 永不复用（每次调用 secrets.token_bytes(12)）
+- 只放纯密码学原语，不依赖任何产品模块（Redis / FastAPI app / user_system / agentf）
+- 不在这里做密钥派生 / SRP / boss-envelope —— 那些仍在 backend/user_system/
+  （argon2id→KDK 的 srp_helper、boss envelope 计划后续切成 flops_agent.crypto.kdf/envelope）
+"""
+
+from .aes import AesGcmError, aes_gcm_encrypt, aes_gcm_decrypt
+from .transport import (
+    TransportError,
+    decrypt_with_transport_priv,
+    public_key_pem,
+    reset_transport_cache,
+)
+
+__all__ = [
+    "AesGcmError",
+    "aes_gcm_encrypt",
+    "aes_gcm_decrypt",
+    "TransportError",
+    "decrypt_with_transport_priv",
+    "public_key_pem",
+    "reset_transport_cache",
+]

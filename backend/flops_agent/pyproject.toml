@@ -1,0 +1,35 @@
+# flops_agent — independently installable FLOPS kernel package.
+#
+# Runtime: the product finds this package via the shared ``backend/`` sys.path
+# root, so `pip install` is NOT required for the product to boot. This manifest
+# exists so the package can ALSO be installed standalone as an internal
+# dependency ("reverse install"):
+#
+#     pip install -e backend/flops_agent
+#
+# `package-dir {"flops_agent": "."}` maps the package name onto this very
+# directory, so the on-disk layout (backend/flops_agent/ = the `flops_agent`
+# package) doubles as an editable-installable distribution with no file moves.
+
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "flops-agent"
+version = "0.1.0"
+description = "FLOPS agent framework — extractable crypto/session kernel"
+requires-python = ">=3.10"
+dependencies = [
+    "cryptography>=42",
+]
+
+[project.optional-dependencies]
+# argon2id KDK derivation + SRP-6a (flops_agent.crypto.kdf, planned next slice).
+kdf = ["argon2-cffi>=21", "srptools>=0.5"]
+
+[tool.setuptools]
+packages = ["flops_agent", "flops_agent.crypto"]
+
+[tool.setuptools.package-dir]
+"flops_agent" = "."
