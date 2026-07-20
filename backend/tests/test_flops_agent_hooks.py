@@ -180,6 +180,58 @@ def test_build_request_omits_tools_for_vision_step0():
     print("test_build_request_omits_tools_for_vision_step0 OK")
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+#  build_assistant_message
+# ─────────────────────────────────────────────────────────────────────────────
+
+from types import SimpleNamespace as _SN
+
+
+def test_build_assistant_message_text_only():
+    hooks = _FlopsAgentHooks()
+    ctx = _ctx(chat_run_id="run1", reasoning_started_ts=1.0, reasoning_ended_ts=2.5,
+               last_call_meta={"model": "x"})
+    d = _run(hooks.build_assistant_message("hello", "thinking", [], ctx))
+    assert d == {
+        "role": "assistant", "content": "hello", "run_id": "run1",
+        "reasoning_content": "thinking", "reasoning_seconds": 1.5,
+        "metadata": {"llm": {"model": "x"}},
+    }
+    assert list(d) == ["role", "content", "run_id", "reasoning_content",
+                       "reasoning_seconds", "metadata"]  # key order
+    print("test_build_assistant_message_text_only OK")
+
+
+def test_build_assistant_message_empty_text_is_empty_string():
+    hooks = _FlopsAgentHooks()
+    d = _run(hooks.build_assistant_message("", "", [], _ctx(chat_run_id="r")))
+    assert d == {"role": "assistant", "content": "", "run_id": "r"}  # "" not None
+    print("test_build_assistant_message_empty_text_is_empty_string OK")
+
+
+def test_build_assistant_message_tool_calls():
+    hooks = _FlopsAgentHooks()
+    tc = _SN(id="c1", type="function", function=_SN(name="add", arguments='{"a":1}'))
+    d = _run(hooks.build_assistant_message("", "", [tc], _ctx(chat_run_id="run1")))
+    assert d == {
+        "role": "assistant", "content": None,  # None (not "") on the tool_calls path
+        "tool_calls": [{"id": "c1", "type": "function",
+                        "function": {"name": "add", "arguments": '{"a":1}'}}],
+        "run_id": "run1",
+    }
+    assert list(d) == ["role", "content", "tool_calls", "run_id"]  # key order
+    print("test_build_assistant_message_tool_calls OK")
+
+
+def test_build_assistant_message_tool_calls_keep_text():
+    hooks = _FlopsAgentHooks()
+    tc = _SN(id="c1", type="function", function=_SN(name="t", arguments="{}"))
+    d = _run(hooks.build_assistant_message("some text", "", [tc], _ctx(chat_run_id="r")))
+    assert d["content"] == "some text"
+    assert d["tool_calls"][0]["function"]["name"] == "t"
+    print("test_build_assistant_message_tool_calls_keep_text OK")
+
+
 _TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
 
 if __name__ == "__main__":
