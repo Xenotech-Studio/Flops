@@ -27,6 +27,8 @@ import shlex
 import inspect
 from flops_agent.loop import AgentLoop
 from flops_agent import events as _ev
+from flops_agent.context import AgentContext
+from flops_agent.hooks import AgentHooks, NoOpHooks, ToolGate, ToolAction
 from urllib.parse import unquote, urlencode
 
 from common.terminal_normalize import normalize_tool_result_terminal_fields
@@ -2616,6 +2618,20 @@ class _FlopsToolExecutor:
 
 
 _flops_tool_executor = _FlopsToolExecutor()
+
+
+class _FlopsAgentHooks(NoOpHooks):
+    """Product agent-loop hooks (flops_agent.hooks.AgentHooks).
+
+    Step 2: identity defaults for now (before_tool proceeds, after_tool returns
+    the result unchanged).  Flops middleware — FlowDoc write→read coercion +
+    malformed-args skip (before_tool), terminal-result finalize + agent_blocks
+    fold (after_tool) — is migrated in here in the following commits.  Per-slot
+    data arrives via ``ctx.scratch`` (populated by the loop each iteration).
+    """
+
+
+_flops_hooks = _FlopsAgentHooks()
 
 
 # -------------------- Server 版本 / changelog --------------------
@@ -13154,6 +13170,17 @@ async def chat_stream(
                 # ask_user_question 答完后置入(含 answers)：下一步不经 LLM 直接替 agent 注入 subagent_continue 把答案喂回。
                 _auto_continue_subagent = None
 
+                # kernel 循环上下文：hooks（before_tool/after_tool）经此拿请求维度数据 +
+                # 每轮由 loop 填入 scratch 的 per-slot 数据。core 字段由 kernel 持有，业务态进 scratch。
+                agent_ctx = AgentContext(
+                    user_id=user_id,
+                    conversation_id=conversation_id,
+                    request_id=request_id,
+                    client_ip=client_ip,
+                    messages=messages,
+                    llm_messages=llm_messages,
+                )
+
                 async for step in _agent_loop.steps(
                     user_id=user_id, conversation_id=conversation_id,
                     cancel_check=lambda: is_conversation_cancelled(user_id, conversation_id),
@@ -15015,6 +15042,11 @@ async def chat_stream(
                                 _bridge_subagent_ctx = None
 
                             tool_duration = time.time() - tool_start_time
+
+                            # after_tool 钩子（内核 seam）：结果整形入口。当前为 identity；
+                            # 后续 commit 把 terminal-result finalize + agent_blocks 兜底折叠迁进来。
+                            agent_ctx.scratch["acc_partial"] = _acc_partial
+                            result = await _flops_hooks.after_tool(tool_call_obj, result, agent_ctx)
 
                             if isinstance(result, dict) and tool_name in (
                                 "local_exec_command",
