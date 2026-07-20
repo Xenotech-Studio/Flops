@@ -3427,139 +3427,6 @@ async def execute_tool(
             # 根据工具类型传递参数
             if _uhandler is not None:
                 result = await _uhandler(arguments, ctx)
-            elif function_name == "get_tasks":
-                # FlowTask 工具需要 user_id 和 access_token
-                access_token = get_user_access_token(user_id)
-                if not access_token:
-                    return {
-                        "success": False,
-                        "error": "无法获取用户的访问令牌，请确保用户已登录 FlowTask"
-                    }
-                
-                # 提取参数
-                if isinstance(arguments, dict):
-                    year = arguments.get("year")
-                    month = arguments.get("month")
-                    day = arguments.get("day")
-                    done = arguments.get("done")
-                    date_field = arguments.get("date_field", "createddatetime")
-                    
-                    # 类型转换
-                    try:
-                        year = int(year) if year is not None else None
-                        month = int(month) if month is not None else None
-                        day = int(day) if day is not None else None
-                        if done is not None:
-                            done = bool(done)
-                    except (ValueError, TypeError) as e:
-                        logger.warning(f"参数类型转换失败: {e}")
-                    
-                    result = await handler(
-                        user_id=user_id,
-                        access_token=access_token,
-                        year=year,
-                        month=month,
-                        day=day,
-                        done=done,
-                        date_field=date_field
-                    )
-                else:
-                    result = await handler(user_id=user_id, access_token=access_token)
-            elif function_name == "list_flowtask_projects":
-                access_token = get_user_access_token(user_id)
-                if not access_token:
-                    return {
-                        "success": False,
-                        "error": "无法获取用户的访问令牌，请确保用户已登录 FlowTask",
-                    }
-                include_archived = False
-                if isinstance(arguments, dict):
-                    raw = arguments.get("include_archived")
-                    if raw is not None:
-                        include_archived = bool(raw)
-                result = await handler(
-                    user_id=user_id,
-                    access_token=access_token,
-                    include_archived=include_archived,
-                )
-            elif function_name == "show_task_tree_in_project":
-                access_token = get_user_access_token(user_id)
-                if not access_token:
-                    return {
-                        "success": False,
-                        "error": "无法获取用户的访问令牌，请确保用户已登录 FlowTask",
-                    }
-                project_id = None
-                full_task_ids = False
-                include_task_fields = None
-                if isinstance(arguments, dict):
-                    project_id = arguments.get("project_id")
-                    raw_full = arguments.get("full_task_ids")
-                    if raw_full is not None:
-                        full_task_ids = bool(raw_full)
-                    include_task_fields = arguments.get("include_task_fields")
-                if project_id is not None:
-                    project_id = str(project_id).strip()
-                result = await handler(
-                    user_id=user_id,
-                    access_token=access_token,
-                    project_id=project_id or "",
-                    full_task_ids=full_task_ids,
-                    include_task_fields=include_task_fields,
-                )
-            elif function_name == "create_task":
-                access_token = get_user_access_token(user_id)
-                if not access_token:
-                    return {"success": False, "error": "无法获取用户的访问令牌，请确保用户已登录 FlowTask"}
-                args = arguments if isinstance(arguments, dict) else {}
-                result = await handler(
-                    user_id=user_id,
-                    access_token=access_token,
-                    project_id=str(args.get("project_id", "")).strip(),
-                    title=str(args.get("title", "")).strip(),
-                    note=str(args.get("note", "") or "") if args.get("note") is not None else "",
-                    parent_task_id=str(args.get("parent_task_id") or "").strip() if args.get("parent_task_id") else None,
-                    existing_child_id=str(args.get("existing_child_id") or "").strip() if args.get("existing_child_id") else None,
-                    end_datetime=str(args.get("end_datetime") or "").strip() if args.get("end_datetime") else None,
-                    priority=str(args.get("priority") or "").strip() if args.get("priority") else None,
-                    task_type=str(args.get("type") or "task").strip(),
-                    unorganized=bool(args.get("unorganized", False)),
-                    files=args.get("files") if args.get("files") else None,
-                )
-            elif function_name == "update_task":
-                access_token = get_user_access_token(user_id)
-                if not access_token:
-                    return {"success": False, "error": "无法获取用户的访问令牌，请确保用户已登录 FlowTask"}
-                args = arguments if isinstance(arguments, dict) else {}
-                # 只传已提供的字段；未传的靠 handler 的 _UNSET sentinel 跳过
-                kw: dict = {"user_id": user_id, "access_token": access_token, "task_id": str(args.get("task_id", "")).strip()}
-                for _k in ("title", "note", "done", "priority", "end_datetime", "completed_time", "doing", "start_datetime", "acceptance_status"):
-                    if _k in args and args[_k] is not None:
-                        kw[_k] = args[_k]
-                if "files" in args:
-                    kw["files"] = args.get("files")
-                result = await handler(**kw)
-            elif function_name == "move_task_to_project":
-                access_token = get_user_access_token(user_id)
-                if not access_token:
-                    return {"success": False, "error": "无法获取用户的访问令牌，请确保用户已登录 FlowTask"}
-                args = arguments if isinstance(arguments, dict) else {}
-                result = await handler(
-                    user_id=user_id,
-                    access_token=access_token,
-                    task_id=str(args.get("task_id", "")).strip(),
-                    target_project_id=str(args.get("target_project_id", "")).strip(),
-                )
-            elif function_name == "delete_task":
-                access_token = get_user_access_token(user_id)
-                if not access_token:
-                    return {"success": False, "error": "无法获取用户的访问令牌，请确保用户已登录 FlowTask"}
-                args = arguments if isinstance(arguments, dict) else {}
-                result = await handler(
-                    user_id=user_id,
-                    access_token=access_token,
-                    task_id=str(args.get("task_id", "")).strip(),
-                )
             elif function_name in ("search_engine", "read_page_subagent"):
                 # 读页/搜索筛选用「与主模型同供应商」的小快模型 + 对应 Key（勿用主模型 ID + OpenRouter Key）
                 _b = auxiliary_task_litellm_bundle(get_conversation_model(user_id, conversation_id=conversation_id) or "", "web_read")
@@ -9105,6 +8972,163 @@ for _dom, _name, _adapter in [
     ("/tools", "memory_recall", _u_memory_recall),
     ("/tools", "ask_user_question", _u_ask_user_question),
     ("/tools", "read_image", _u_read_image),
+]:
+    register_unified_handler(_dom, _name, _adapter)
+
+
+# ── flowtask tools（均需 user_id + FlowTask access_token）─────────────────────
+async def _u_get_tasks(arguments, ctx):
+    # FlowTask 工具需要 user_id 和 access_token
+    access_token = get_user_access_token(ctx.user_id)
+    if not access_token:
+        return {
+            "success": False,
+            "error": "无法获取用户的访问令牌，请确保用户已登录 FlowTask"
+        }
+    # 提取参数
+    if isinstance(arguments, dict):
+        year = arguments.get("year")
+        month = arguments.get("month")
+        day = arguments.get("day")
+        done = arguments.get("done")
+        date_field = arguments.get("date_field", "createddatetime")
+        # 类型转换
+        try:
+            year = int(year) if year is not None else None
+            month = int(month) if month is not None else None
+            day = int(day) if day is not None else None
+            if done is not None:
+                done = bool(done)
+        except (ValueError, TypeError) as e:
+            logger.warning(f"参数类型转换失败: {e}")
+        return await get_tasks_handler(
+            user_id=ctx.user_id,
+            access_token=access_token,
+            year=year,
+            month=month,
+            day=day,
+            done=done,
+            date_field=date_field
+        )
+    else:
+        return await get_tasks_handler(user_id=ctx.user_id, access_token=access_token)
+
+
+async def _u_list_flowtask_projects(arguments, ctx):
+    access_token = get_user_access_token(ctx.user_id)
+    if not access_token:
+        return {
+            "success": False,
+            "error": "无法获取用户的访问令牌，请确保用户已登录 FlowTask",
+        }
+    include_archived = False
+    if isinstance(arguments, dict):
+        raw = arguments.get("include_archived")
+        if raw is not None:
+            include_archived = bool(raw)
+    return await list_flowtask_projects_handler(
+        user_id=ctx.user_id,
+        access_token=access_token,
+        include_archived=include_archived,
+    )
+
+
+async def _u_show_task_tree_in_project(arguments, ctx):
+    access_token = get_user_access_token(ctx.user_id)
+    if not access_token:
+        return {
+            "success": False,
+            "error": "无法获取用户的访问令牌，请确保用户已登录 FlowTask",
+        }
+    project_id = None
+    full_task_ids = False
+    include_task_fields = None
+    if isinstance(arguments, dict):
+        project_id = arguments.get("project_id")
+        raw_full = arguments.get("full_task_ids")
+        if raw_full is not None:
+            full_task_ids = bool(raw_full)
+        include_task_fields = arguments.get("include_task_fields")
+    if project_id is not None:
+        project_id = str(project_id).strip()
+    return await show_task_tree_in_project_handler(
+        user_id=ctx.user_id,
+        access_token=access_token,
+        project_id=project_id or "",
+        full_task_ids=full_task_ids,
+        include_task_fields=include_task_fields,
+    )
+
+
+async def _u_create_task(arguments, ctx):
+    access_token = get_user_access_token(ctx.user_id)
+    if not access_token:
+        return {"success": False, "error": "无法获取用户的访问令牌，请确保用户已登录 FlowTask"}
+    args = arguments if isinstance(arguments, dict) else {}
+    return await create_task_handler(
+        user_id=ctx.user_id,
+        access_token=access_token,
+        project_id=str(args.get("project_id", "")).strip(),
+        title=str(args.get("title", "")).strip(),
+        note=str(args.get("note", "") or "") if args.get("note") is not None else "",
+        parent_task_id=str(args.get("parent_task_id") or "").strip() if args.get("parent_task_id") else None,
+        existing_child_id=str(args.get("existing_child_id") or "").strip() if args.get("existing_child_id") else None,
+        end_datetime=str(args.get("end_datetime") or "").strip() if args.get("end_datetime") else None,
+        priority=str(args.get("priority") or "").strip() if args.get("priority") else None,
+        task_type=str(args.get("type") or "task").strip(),
+        unorganized=bool(args.get("unorganized", False)),
+        files=args.get("files") if args.get("files") else None,
+    )
+
+
+async def _u_update_task(arguments, ctx):
+    access_token = get_user_access_token(ctx.user_id)
+    if not access_token:
+        return {"success": False, "error": "无法获取用户的访问令牌，请确保用户已登录 FlowTask"}
+    args = arguments if isinstance(arguments, dict) else {}
+    # 只传已提供的字段；未传的靠 handler 的 _UNSET sentinel 跳过
+    kw: dict = {"user_id": ctx.user_id, "access_token": access_token, "task_id": str(args.get("task_id", "")).strip()}
+    for _k in ("title", "note", "done", "priority", "end_datetime", "completed_time", "doing", "start_datetime", "acceptance_status"):
+        if _k in args and args[_k] is not None:
+            kw[_k] = args[_k]
+    if "files" in args:
+        kw["files"] = args.get("files")
+    return await update_task_handler(**kw)
+
+
+async def _u_move_task_to_project(arguments, ctx):
+    access_token = get_user_access_token(ctx.user_id)
+    if not access_token:
+        return {"success": False, "error": "无法获取用户的访问令牌，请确保用户已登录 FlowTask"}
+    args = arguments if isinstance(arguments, dict) else {}
+    return await move_task_to_project_handler(
+        user_id=ctx.user_id,
+        access_token=access_token,
+        task_id=str(args.get("task_id", "")).strip(),
+        target_project_id=str(args.get("target_project_id", "")).strip(),
+    )
+
+
+async def _u_delete_task(arguments, ctx):
+    access_token = get_user_access_token(ctx.user_id)
+    if not access_token:
+        return {"success": False, "error": "无法获取用户的访问令牌，请确保用户已登录 FlowTask"}
+    args = arguments if isinstance(arguments, dict) else {}
+    return await delete_task_handler(
+        user_id=ctx.user_id,
+        access_token=access_token,
+        task_id=str(args.get("task_id", "")).strip(),
+    )
+
+
+for _dom, _name, _adapter in [
+    ("/tools/planning", "get_tasks", _u_get_tasks),
+    ("/tools/planning", "list_flowtask_projects", _u_list_flowtask_projects),
+    ("/tools/planning", "show_task_tree_in_project", _u_show_task_tree_in_project),
+    ("/tools/planning", "create_task", _u_create_task),
+    ("/tools/planning", "update_task", _u_update_task),
+    ("/tools/planning", "move_task_to_project", _u_move_task_to_project),
+    ("/tools/planning", "delete_task", _u_delete_task),
 ]:
     register_unified_handler(_dom, _name, _adapter)
 
