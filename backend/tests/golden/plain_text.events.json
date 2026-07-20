@@ -1,0 +1,15 @@
+[
+  {
+    "event": "TextDelta",
+    "text": "Hello "
+  },
+  {
+    "event": "TextDelta",
+    "text": "world."
+  },
+  {
+    "event": "LoopFinished",
+    "reason": "stop",
+    "send_queue_pending": null
+  }
+]
