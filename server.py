@@ -1768,6 +1768,11 @@ def init_tool_registry():
         "search_skills_on_registry",
         "list_hot_skills_on_registry",
         "get_skill_detail_from_registry",
+        # 云端全局技能工具（纯服务端）：历史上在 execute_tool preamble 里硬编码分发，
+        # 现正式注册进注册表（走统一 _uhandler 分发）。schema 同样取自 LOCAL_EXECUTOR_TOOLS。
+        "invoke_skill",
+        "list_global_skills",
+        "install_global_skill",
     ):
         _tdef = next((t for t in LOCAL_EXECUTOR_TOOLS if (t.get("function") or {}).get("name") == _tname), None)
         if _tdef:
@@ -3345,65 +3350,9 @@ async def execute_tool(
         conversation_id=conversation_id,
     )
 
-    if function_name == "list_workspace_skills_on_executor":
-        if "/tools/skills" not in (tool_domains or []):
-            pkg_info = DOMAIN_INFO.get("/tools/skills", {})
-            pkg_name = pkg_info.get("name") or "/tools/skills"
-            return {
-                "success": False,
-                "error": f"使用工具 {function_name} 前，请先调用 open_tool_packages 打开对应工具包。",
-                "required_package_path": "/tools/skills",
-                "required_package_name": pkg_name,
-                "hint": '先调用 open_tool_packages(package_paths=["/tools/skills"]) 打开「Skills 工具包」后再重试。',
-            }
-        conv_data: Dict[str, Any] = {}
-        if redis_client_user and conversation_id:
-            conv_key = f"conversation:{user_id}:{conversation_id}"
-            if redis_client_user.exists(conv_key):
-                try:
-                    raw_conv = redis_client_user.get(conv_key)
-                    conv_data = json.loads(raw_conv) if raw_conv else {}
-                except Exception:
-                    conv_data = {}
-                if not isinstance(conv_data, dict):
-                    conv_data = {}
-        return _list_workspace_skills_payload(user_id, conv_data, arguments)
-
-    if function_name in (
-        "search_skills_on_registry",
-        "list_hot_skills_on_registry",
-        "get_skill_detail_from_registry",
-    ):
-        if "/tools/skills" not in (tool_domains or []):
-            pkg_info = DOMAIN_INFO.get("/tools/skills", {})
-            pkg_name = pkg_info.get("name") or "/tools/skills"
-            return {
-                "success": False,
-                "error": f"使用工具 {function_name} 前，请先调用 open_tool_packages 打开对应工具包。",
-                "required_package_path": "/tools/skills",
-                "required_package_name": pkg_name,
-                "hint": '先调用 open_tool_packages(package_paths=["/tools/skills"]) 打开「Skills 工具包」后再重试。',
-            }
-        return await _skills_registry_dispatch(function_name, arguments)
-
-    # ── 云端全局技能工具（纯服务端，无需 executor）──────────────────────────
-    if function_name in ("invoke_skill", "list_global_skills", "install_global_skill"):
-        if "/tools/skills" not in (tool_domains or []):
-            pkg_info = DOMAIN_INFO.get("/tools/skills", {})
-            pkg_name = pkg_info.get("name") or "/tools/skills"
-            return {
-                "success": False,
-                "error": f"使用工具 {function_name} 前，请先调用 open_tool_packages 打开对应工具包。",
-                "required_package_path": "/tools/skills",
-                "required_package_name": pkg_name,
-                "hint": '先调用 open_tool_packages(package_paths=["/tools/skills"]) 打开「Skills 工具包」后再重试。',
-            }
-        if function_name == "list_global_skills":
-            return _handle_list_global_skills(user_id)
-        if function_name == "install_global_skill":
-            return await _handle_install_global_skill(user_id, arguments)
-        if function_name == "invoke_skill":
-            return _handle_invoke_skill(user_id, conversation_id, arguments)
+    # skills 相关工具（list_workspace_skills_on_executor / *_on_registry / invoke_skill /
+    # list_global_skills / install_global_skill）已正式注册进注册表，走下方统一 dispatch，
+    # 不再在此 preamble 硬编码分发；包门禁由注册表「未打开包」分支产出（文案一致）。
 
     # 协议级 ctx（executor 路由与注册表 dispatch 共用同一个）
     ctx = ToolContext(
@@ -3432,21 +3381,26 @@ async def execute_tool(
     except Exception:
         domain_candidates = []
 
-    # 仅在本轮已打开的 domains 内查找；未打开包则拒绝执行，避免「未打开就调用」的泄露行为
+    # 仅在本轮已打开的 domains 内查找；未打开包则拒绝执行，避免「未打开就调用」的泄露行为。
+    # 「可分发」= 有原始 _handler 或统一 _uhandler（后者支持仅注册 adapter 的 unified-only 工具）。
     for d in domain_candidates:
         h = get_tool_handler(d, function_name)
-        if h:
+        uh = get_unified_handler(d, function_name)
+        if h is not None or uh is not None:
             handler = h
             domain_hint = d
             break
 
-    if not handler:
-        # 工具不在已打开包中：若注册表里有，提示先打开对应包；否则报未知工具
+    if domain_hint is None:
+        # 工具不在已打开包中：若注册表里有（_handler 或 _uhandler），提示先打开对应包；否则报未知工具
         required_domain = None
         for d, defs in TOOL_REGISTRY.items():
             if not isinstance(d, str) or not d.strip():
                 continue
-            if function_name in defs and defs[function_name].get("_handler"):
+            if function_name in defs and (
+                defs[function_name].get("_handler") is not None
+                or defs[function_name].get("_uhandler") is not None
+            ):
                 required_domain = d
                 break
         if required_domain and required_domain != "/tools":
@@ -3466,7 +3420,7 @@ async def execute_tool(
         logger.warning(f"工具执行失败: {function_name}, 错误: {result['error']}")
         return result
 
-    if handler:
+    if domain_hint is not None:
         # 调用工具处理函数
         try:
             # 统一调用协议：每个业务 handler 都以 (arguments, ctx) 形态被调用，
@@ -9150,6 +9104,54 @@ for _dom, _defs in list(TOOL_REGISTRY.items()):
             register_unified_handler(_dom, _tn, _u_sync)
         elif _tn.startswith("flowbase_"):
             register_unified_handler(_dom, _tn, _u_flowbase)
+
+
+# ── skills gates（历史在 execute_tool preamble 硬编码分发；现走注册表 _uhandler）──
+# 包门禁（/tools/skills 未打开时的报错）由注册表 dispatch 的「未打开包」分支自动产出，
+# 与旧 preamble 文案一致；adapter 只保留原分发逻辑（以 ctx 取 user_id/conversation_id）。
+async def _u_list_workspace_skills_on_executor(arguments, ctx):
+    conv_data: Dict[str, Any] = {}
+    if redis_client_user and ctx.conversation_id:
+        conv_key = f"conversation:{ctx.user_id}:{ctx.conversation_id}"
+        if redis_client_user.exists(conv_key):
+            try:
+                raw_conv = redis_client_user.get(conv_key)
+                conv_data = json.loads(raw_conv) if raw_conv else {}
+            except Exception:
+                conv_data = {}
+            if not isinstance(conv_data, dict):
+                conv_data = {}
+    return _list_workspace_skills_payload(ctx.user_id, conv_data, arguments)
+
+
+async def _u_skills_registry_dispatch(arguments, ctx):
+    # search_skills_on_registry / list_hot_skills_on_registry / get_skill_detail_from_registry
+    return await _skills_registry_dispatch(ctx.function_name, arguments)
+
+
+async def _u_list_global_skills(arguments, ctx):
+    return _handle_list_global_skills(ctx.user_id)
+
+
+async def _u_install_global_skill(arguments, ctx):
+    return await _handle_install_global_skill(ctx.user_id, arguments)
+
+
+async def _u_invoke_skill(arguments, ctx):
+    return _handle_invoke_skill(ctx.user_id, ctx.conversation_id, arguments)
+
+
+for _dom, _name, _adapter in [
+    ("/tools/skills", "list_workspace_skills_on_executor", _u_list_workspace_skills_on_executor),
+    ("/tools/skills", "search_skills_on_registry", _u_skills_registry_dispatch),
+    ("/tools/skills", "list_hot_skills_on_registry", _u_skills_registry_dispatch),
+    ("/tools/skills", "get_skill_detail_from_registry", _u_skills_registry_dispatch),
+    ("/tools/skills", "invoke_skill", _u_invoke_skill),
+    ("/tools/skills", "list_global_skills", _u_list_global_skills),
+    ("/tools/skills", "install_global_skill", _u_install_global_skill),
+]:
+    register_unified_handler(_dom, _name, _adapter)
+
 
 def _project_local_exec_command_tool_for_caps(
     tool: Dict[str, Any],
