@@ -12881,7 +12881,7 @@ async def chat_stream(
                     return
                 
                 if stream_initial_title is not None:
-                    yield f"data: {json.dumps({'type': 'conversation_title', 'title': stream_initial_title, 'conversation_id': conversation_id})}\n\n"
+                    yield _ev.ProductEvent('conversation_title', {'type': 'conversation_title', 'title': stream_initial_title, 'conversation_id': conversation_id})
 
                 # 上下文环：此处 messages 已用 K_conv 解成真明文（chat_stream 加密分支 set_active_kconv
                 # → load_merged_conversation 解密），是算投影的**唯一正确时机**。GET 只读路径无钥匙、
@@ -12913,7 +12913,7 @@ async def chat_stream(
                         conversation["context_projection_snapshot"] = _proj_snap
                     except Exception:
                         pass
-                    yield f"data: {json.dumps({'type': 'context_projection_l1', 'conversation_id': conversation_id, 'context_projection_l1': _proj_l1}, ensure_ascii=False)}\n\n"
+                    yield _ev.ProductEvent('context_projection_l1', {'type': 'context_projection_l1', 'conversation_id': conversation_id, 'context_projection_l1': _proj_l1}, ensure_ascii=False)
                 except Exception as _proj_emit_err:
                     logger.debug(
                         f"[{request_id}] context_projection_l1 SSE emit failed: {_proj_emit_err}"
@@ -13649,7 +13649,7 @@ async def chat_stream(
                             _timing_step_emitted = True
                             _mark_timing("llm_call_start")
                             if _timing_enabled:
-                                yield f"data: {json.dumps({'type': 'step_timings', 'conversation_id': conversation_id, 'run_id': chat_run_id, 'timings': dict(_step_timings)})}\n\n"
+                                yield _ev.ProductEvent('step_timings', {'type': 'step_timings', 'conversation_id': conversation_id, 'run_id': chat_run_id, 'timings': dict(_step_timings)})
                         if not _timing_await_marked:
                             _timing_await_marked = True
                             _mark_timing("llm_call_await_start")
@@ -13740,7 +13740,7 @@ async def chat_stream(
                                         for _k in ("completion_kw_built", "llm_call_start", "llm_call_await_start", "first_stream_chunk")
                                         if _k in _step_timings
                                     }
-                                    yield f"data: {json.dumps({'type': 'step_timings_stream', 'conversation_id': conversation_id, 'run_id': chat_run_id, 'timings': _fsc_timings})}\n\n"
+                                    yield _ev.ProductEvent('step_timings_stream', {'type': 'step_timings_stream', 'conversation_id': conversation_id, 'run_id': chat_run_id, 'timings': _fsc_timings})
                             if is_conversation_cancelled(user_id, conversation_id):
                                 logger.info(
                                     f"[{request_id}] {get_time_offset(request_start_time)} LLM 流式中检测到取消，结束本步响应"
@@ -13820,7 +13820,7 @@ async def chat_stream(
                                                     if _k in _step_timings:
                                                         _final_timings[_k] = _step_timings[_k]
                                                 _final_timings["first_text_ms"] = _step_timings["first_text_ms"]
-                                                yield f"data: {json.dumps({'type': 'step_timings_final', 'conversation_id': conversation_id, 'run_id': chat_run_id, 'timings': _final_timings})}\n\n"
+                                                yield _ev.ProductEvent('step_timings_final', {'type': 'step_timings_final', 'conversation_id': conversation_id, 'run_id': chat_run_id, 'timings': _final_timings})
                                         # 立即发送到前端
                                         yield _ev.TextDelta(content_chunk)
                                         # 服务端 TTS：把可见正文喂给合成器切句合成（不含 thinking/reasoning，
@@ -14469,7 +14469,7 @@ async def chat_stream(
                             await asyncio.sleep(0)
                             # 发送工具调用开始事件（在工具执行之前发送，让前端立即显示工具调用气泡）
                             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 发送 tool_start 事件: {tool_name}")
-                            yield f"data: {json.dumps({'type': 'tool_start', 'tool_name': tool_name, 'arguments': tool_args_text, 'index': i})}\n\n"
+                            yield _ev.ProductEvent('tool_start', {'type': 'tool_start', 'tool_name': tool_name, 'arguments': tool_args_text, 'index': i})
                             await asyncio.sleep(0)  # 让出控制权，确保事件立即发送
                             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} tool_start 事件已发送，准备执行工具")
 
@@ -14640,7 +14640,7 @@ async def chat_stream(
                                         executor_context=executor_ctx or None,
                                     )
     
-                                    yield f"data: {json.dumps({'type': 'safety_review', 'tool_name': tool_name, 'index': i, 'review': safety_review})}\n\n"
+                                    yield _ev.ProductEvent('safety_review', {'type': 'safety_review', 'tool_name': tool_name, 'index': i, 'review': safety_review})
                                     await asyncio.sleep(0)
 
                                     review_decision = str(safety_review.get("decision") or "need_confirm_after_warning").strip()
@@ -14684,7 +14684,7 @@ async def chat_stream(
                                                 for k, v in confirmation_event["delete_pending"].items()
                                                 if v is not None and v != ""
                                             }
-                                        yield f"data: {json.dumps(confirmation_event)}\n\n"
+                                        yield _ev.ProductEvent('confirmation', confirmation_event)
                                         await asyncio.sleep(0)
 
                                         # 离线/锁屏时把这次 need_confirm 推到手机；前台或偏好关闭会自动跳过
@@ -14858,7 +14858,7 @@ async def chat_stream(
                                     "created_at": datetime.now().isoformat(),
                                 }), ex=(SUSPENDED_USER_INPUT_TTL_SECONDS if (SUSPEND_RESUME_USER_INPUT and not _bridge_subagent_ctx) else ASK_USER_QUESTION_TTL_SECONDS))
 
-                                yield f"data: {json.dumps({'type': 'ask_user_question_required', 'tool_name': tool_name, 'index': i, 'questions': _aq_questions}, ensure_ascii=False)}\n\n"
+                                yield _ev.ProductEvent('ask_user_question_required', {'type': 'ask_user_question_required', 'tool_name': tool_name, 'index': i, 'questions': _aq_questions}, ensure_ascii=False)
                                 await asyncio.sleep(0)
 
                                 # 离线/锁屏时推到手机；前台或偏好关闭会自动跳过
@@ -15050,7 +15050,7 @@ async def chat_stream(
                             await asyncio.sleep(0)  # 让出控制权，确保事件立即发送
                             # 通知前端：该工具执行完成（可显示对号）；详情在 tool_result 中
                             _ok = not (isinstance(result, dict) and result.get("error"))
-                            yield f"data: {json.dumps({'type': 'tool_call_done', 'index': i, 'success': _ok})}\n\n"
+                            yield _ev.ProductEvent('tool_call_done', {'type': 'tool_call_done', 'index': i, 'success': _ok})
                             await asyncio.sleep(0)
                             
                             # 添加tool结果到消息列表
@@ -15129,7 +15129,7 @@ async def chat_stream(
                                 result,
                             )
                             if _cowriter_layout_evt:
-                                yield f"data: {json.dumps(_cowriter_layout_evt, ensure_ascii=False)}\n\n"
+                                yield _ev.ProductEvent('cowriter_layout', _cowriter_layout_evt, ensure_ascii=False)
                                 await asyncio.sleep(0)
                             # FlowTask 任务读写工具（create/update/delete_task）→ 驱动 CoPlanner 打开对应项目，
                             # 与上面的 cowriter 共用同一套会话 meta（cowriter_layout 分桶 + seq）与 SSE 事件名。
@@ -15141,7 +15141,7 @@ async def chat_stream(
                                 result,
                             )
                             if _coplanner_layout_evt:
-                                yield f"data: {json.dumps(_coplanner_layout_evt, ensure_ascii=False)}\n\n"
+                                yield _ev.ProductEvent('coplanner_layout', _coplanner_layout_evt, ensure_ascii=False)
                                 await asyncio.sleep(0)
                             # 云端 invoke_skill 与执行端 invoke_skill_on_executor 成功时，均从会话根 meta 取出
                             # active_skill_user_injection 并插入 isMeta user（与 prompts 中「新版见元用户消息」一致）；
@@ -15213,18 +15213,15 @@ async def chat_stream(
                         # 与 user_injection 同形态；arrival=injection。失败/成功一视同仁。
                         for _te in _drained_at_loop or []:
                             try:
-                                yield (
-                                    "data: "
-                                    + json.dumps(
-                                        {
-                                            "type": "task_event",
-                                            "content": _format_task_event_as_meta_user_content(_te),
-                                            "task_event": _te,
-                                            "arrival": "injection",
-                                        },
-                                        ensure_ascii=False,
-                                    )
-                                    + "\n\n"
+                                yield _ev.ProductEvent(
+                                    "task_event",
+                                    {
+                                        "type": "task_event",
+                                        "content": _format_task_event_as_meta_user_content(_te),
+                                        "task_event": _te,
+                                        "arrival": "injection",
+                                    },
+                                    ensure_ascii=False,
                                 )
                             except Exception:
                                 pass
@@ -15241,18 +15238,15 @@ async def chat_stream(
                             _drained_inj = []
                         for _inj in _drained_inj or []:
                             try:
-                                yield (
-                                    "data: "
-                                    + json.dumps(
-                                        {
-                                            "type": "user_injection",
-                                            "content": _inj.get("content"),
-                                            "arrival": "injection",
-                                            "metadata": _inj.get("metadata"),
-                                        },
-                                        ensure_ascii=False,
-                                    )
-                                    + "\n\n"
+                                yield _ev.ProductEvent(
+                                    "user_injection",
+                                    {
+                                        "type": "user_injection",
+                                        "content": _inj.get("content"),
+                                        "arrival": "injection",
+                                        "metadata": _inj.get("metadata"),
+                                    },
+                                    ensure_ascii=False,
                                 )
                             except Exception:
                                 pass
@@ -15300,7 +15294,7 @@ async def chat_stream(
                             except Exception:
                                 pass
                         if _tool_step_save_ok and _history_revision_sse:
-                            yield f"data: {json.dumps(_history_revision_sse, ensure_ascii=False)}\n\n"
+                            yield _ev.ProductEvent('history_revision', _history_revision_sse, ensure_ascii=False)
                             await asyncio.sleep(0)
                         
                         # 在发送步骤完成信号之前，先发送"思考中"事件
@@ -15603,7 +15597,7 @@ async def chat_stream(
                                 _ur_last = _ur_list[-1]
                         except Exception:
                             _ur_last = None
-                        yield f"data: {json.dumps({'type': 'usage', 'usage_stats': _us, 'usage_run': _ur_last, 'conversation_id': conversation_id})}\n\n"
+                        yield _ev.ProductEvent('usage', {'type': 'usage', 'usage_stats': _us, 'usage_run': _ur_last, 'conversation_id': conversation_id})
                 except Exception:
                     pass
                 
