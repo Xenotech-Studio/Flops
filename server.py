@@ -13383,7 +13383,7 @@ async def chat_stream(
                     if not _resume_dispatch_only_this_step:
                         # 在开始调用 LLM API 之前，立即发送"思考中"事件，让前端显示加载状态
                         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 发送 thinking 事件（步骤 {step + 1}）")
-                        yield f"data: {json.dumps({'type': 'thinking'})}\n\n"
+                        yield _ev.ReasoningDelta(phase="start")
                         await asyncio.sleep(0)  # 让出控制权，确保事件立即发送
                     
                         step_start_time = time.time()
@@ -13822,8 +13822,7 @@ async def chat_stream(
                                                 _final_timings["first_text_ms"] = _step_timings["first_text_ms"]
                                                 yield f"data: {json.dumps({'type': 'step_timings_final', 'conversation_id': conversation_id, 'run_id': chat_run_id, 'timings': _final_timings})}\n\n"
                                         # 立即发送到前端
-                                        data = f"data: {json.dumps({'content': content_chunk, 'done': False})}\n\n"
-                                        yield data
+                                        yield _ev.TextDelta(content_chunk)
                                         # 服务端 TTS：把可见正文喂给合成器切句合成（不含 thinking/reasoning，
                                         # 那是下方 _rchunk 分支）。同步非阻塞、静默容错，绝不影响文字流。
                                         if _tts_synth is not None:
@@ -13851,7 +13850,7 @@ async def chat_stream(
                                                     )
                                                 reasoning_message_content += _rchunk
                                                 # 实时把思考片段推给前端，与正文 / 工具调用 delta 同等待遇
-                                                yield f"data: {json.dumps({'type': 'thinking_delta', 'content': _rchunk, 'done': False})}\n\n"
+                                                yield _ev.ReasoningDelta(_rchunk, phase="delta")
                                                 await asyncio.sleep(0)
                                                 break
                                 
@@ -13877,13 +13876,13 @@ async def chat_stream(
                                                     if idx not in tool_call_start_emitted:
                                                         tool_call_start_emitted.add(idx)
                                                         _name = accumulated_tool_calls[idx]["function"]["name"]
-                                                        yield f"data: {json.dumps({'type': 'tool_call_start', 'index': idx, 'name': _name})}\n\n"
+                                                        yield _ev.ToolCallStarted(idx, _name)
                                                         await asyncio.sleep(0)
                                                 if getattr(fn, 'arguments', None):
                                                     _args_delta = fn.arguments
                                                     accumulated_tool_calls[idx]["function"]["arguments"] += _args_delta
                                                     # 流式推送参数片段，前端可实时展示或拼接
-                                                    yield f"data: {json.dumps({'type': 'tool_call_delta', 'index': idx, 'arguments_delta': _args_delta})}\n\n"
+                                                    yield _ev.ToolCallArgsDelta(idx, _args_delta)
                                                     await asyncio.sleep(0)
                                                     # FlowDoc 早期门禁：tool_name + doc_id 一旦齐了就判，命中则截流。
                                                     # 拒绝时把 args 改写成只含 doc_id 的清洁 JSON，让 post-stream
@@ -15307,7 +15306,7 @@ async def chat_stream(
                         # 在发送步骤完成信号之前，先发送"思考中"事件
                         # 这样前端在重新加载对话后，仍然能看到思考状态
                         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 发送 thinking 事件（在 step_complete 之前，准备进入步骤 {step + 2}）")
-                        yield f"data: {json.dumps({'type': 'thinking'})}\n\n"
+                        yield _ev.ReasoningDelta(phase="start")
                         await asyncio.sleep(0)  # 让出控制权，确保事件立即发送
                         
                         # 发送步骤完成信号，告知前端可以保存这一步了
