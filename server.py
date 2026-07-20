@@ -2691,6 +2691,38 @@ class _FlopsAgentHooks(NoOpHooks):
         s["skip_kind"] = None
         return ToolGate.proceed()
 
+    async def after_tool(self, call, result, ctx):
+        """Post-execute result shaping (order-safe subset).
+
+        Terminal-result finalize (fold full raw stdout, then re-truncate) +
+        subagent agent_blocks fallback-fold from the stream accumulator.  Runs
+        before the loop's inline pending_question / subagent-bridge block, which
+        reads the folded ``result.agent_blocks`` — order preserved.  duration_seconds
+        and the bridge stay loop-side (bridge is deferred, cross-step state)."""
+        tool_name = call.function.name
+        acc_partial = ctx.scratch.get("acc_partial")
+        if isinstance(result, dict) and tool_name in (
+            "local_exec_command",
+            "local_cursor_agent",
+            "local_claude_agent",
+            "subagent_start",
+            "subagent_continue",
+        ):
+            _raw_stream_stdout = acc_partial.get("stdout") if isinstance(acc_partial, dict) else None
+            result = _finalize_exec_terminal_result(
+                result, raw_stream_stdout=_raw_stream_stdout
+            )
+            if (
+                tool_name in ("subagent_start", "subagent_continue")
+                and isinstance(result, dict)
+                and not result.get("agent_blocks")
+                and isinstance(acc_partial, dict)
+            ):
+                _ab = acc_partial.get("agent_blocks")
+                if isinstance(_ab, list) and _ab:
+                    result["agent_blocks"] = _ab
+        return result
+
 
 _flops_hooks = _FlopsAgentHooks()
 
@@ -15076,8 +15108,9 @@ async def chat_stream(
 
                             tool_duration = time.time() - tool_start_time
 
-                            # after_tool 钩子（内核 seam）：结果整形入口。当前为 identity；
-                            # 后续 commit 把 terminal-result finalize + agent_blocks 兜底折叠迁进来。
+                            # after_tool 钩子（内核 seam）：结果整形入口。terminal-result finalize +
+                            # agent_blocks 兜底折叠在 hook 内执行（gate 同下方 tool_name 列表）；早于
+                            # pending_question 块，顺序不变。duration_seconds / 桥接仍留 loop。
                             agent_ctx.scratch["acc_partial"] = _acc_partial
                             result = await _flops_hooks.after_tool(tool_call_obj, result, agent_ctx)
 
@@ -15088,23 +15121,9 @@ async def chat_stream(
                                 "subagent_start",
                                 "subagent_continue",
                             ):
-                                # 折叠在「完整原始 stdout」上进行（流里未被执行端 [-12000:] 截断），
-                                # 折叠后仍超量再按折叠版末尾截断——agent/存储/计数统一看这个最终态。
-                                _raw_stream_stdout = _acc_partial.get("stdout") if isinstance(_acc_partial, dict) else None
-                                result = _finalize_exec_terminal_result(
-                                    result, raw_stream_stdout=_raw_stream_stdout
-                                )
-                                # subagent：把流式经 set 累积进 _acc_partial 的 agent_blocks 兜底落入最终结果，
-                                # 与 exec 回灌 stdout 同理——确保结构化子 agent 工作进存储、刷新后可重放。
-                                if (
-                                    tool_name in ("subagent_start", "subagent_continue")
-                                    and isinstance(result, dict)
-                                    and not result.get("agent_blocks")
-                                    and isinstance(_acc_partial, dict)
-                                ):
-                                    _ab = _acc_partial.get("agent_blocks")
-                                    if isinstance(_ab, list) and _ab:
-                                        result["agent_blocks"] = _ab
+                                # terminal-result finalize + agent_blocks 兜底折叠已迁到
+                                # _FlopsAgentHooks.after_tool（在上方 after_tool 钩子调用处执行，
+                                # 早于本 pending_question 块，顺序不变）。
                                 # pending_question：子 agent 的 AskUserQuestion 是被我们主动打断的"提问"，不是失败。
                                 # 抹平该工具块的失败态，内层只显示一行中性的工具调用卡（不显示红「失败」）。
                                 if (
