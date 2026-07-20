@@ -31,6 +31,7 @@ from urllib.parse import unquote, urlencode
 from common.terminal_normalize import normalize_tool_result_terminal_fields
 from conversation_system.chatv2_state import ChatV2RunMeta, ChatV2RunStore
 from llm_system.stream_coalescer import ChatV2StreamCoalescer, sse_inject_replay_cursor
+from flops_agent.run import _ChatV2Run, set_run_store as _set_chatv2_run_store
 
 import httpx
 from collections import deque
@@ -3691,6 +3692,8 @@ def startup_event():
     # chat_v2 run 的 Redis 持久化（buffer / meta / active_runs 集合）：
     # 让 SSE 事件历史跨进程存活，使 reload 后前端 subscribe_only 能拿到完整内容。
     _chatv2_store = ChatV2RunStore(redis_client_user)
+    # 把同一个 store 注入内核 flops_agent.run（_ChatV2Run 从那里读，语义同历史模块级 _chatv2_store）。
+    _set_chatv2_run_store(_chatv2_store)
     # 屏蔽部分路径的 Uvicorn 访问日志（local_executor 心跳、/api/llm/v1 LiteLLM 网关等）
     uvicorn_access = logging.getLogger("uvicorn.access")
     uvicorn_access.addFilter(_SuppressNoisyUvicornAccessLog())
@@ -12721,164 +12724,8 @@ _CHATV2_RELOAD_PENDING_CHUNK = (
 )
 
 
-class _ChatV2Run:
-    def __init__(self, user_id: str, conversation_id: str, run_id: str):
-        self.user_id = user_id
-        self.conversation_id = conversation_id
-        self.run_id = run_id
-        self.buffer: List[str] = []
-        self.subscribers: Set[asyncio.Queue] = set()
-        self.done = False
-        self.created_at = time.time()
-        self.finished_at: Optional[float] = None
-        self.worker_task: Optional[asyncio.Task] = None
-        self.lock = asyncio.Lock()
-        self._coalescer = ChatV2StreamCoalescer()
-        # SIGTERM/shutdown 通知本 run 在 finish() 时把状态写成 interrupted_by_reload，而非 done。
-        self.interrupted = False
-        if _chatv2_store is not None:
-            try:
-                _chatv2_store.create_run(run_id, user_id, conversation_id)
-            except Exception:
-                logging.getLogger(__name__).exception(
-                    "chatv2 store create_run failed run_id=%s", run_id
-                )
-
-    async def append(self, chunk: str) -> None:
-        parts = self._coalescer.feed(chunk)
-        async with self.lock:
-            for part in parts:
-                self.buffer.append(part)
-            buf_len = len(self.buffer)
-            subscribers = list(self.subscribers)
-        if parts and _chatv2_store is not None:
-            try:
-                _chatv2_store.append_chunks(self.run_id, parts)
-            except Exception:
-                logging.getLogger(__name__).exception(
-                    "chatv2 store append_chunks failed run_id=%s", self.run_id
-                )
-        live_chunk = sse_inject_replay_cursor(chunk, buf_len)
-        for q in subscribers:
-            try:
-                q.put_nowait(live_chunk)
-            except Exception:
-                pass
-
-    async def finish(self) -> None:
-        flush_parts = self._coalescer.flush()
-        async with self.lock:
-            for part in flush_parts:
-                self.buffer.append(part)
-            buf_len = len(self.buffer)
-            if self.done:
-                return
-            self.done = True
-            self.finished_at = time.time()
-            subscribers = list(self.subscribers)
-            was_interrupted = self.interrupted
-        if flush_parts and _chatv2_store is not None:
-            try:
-                _chatv2_store.append_chunks(self.run_id, flush_parts)
-            except Exception:
-                logging.getLogger(__name__).exception(
-                    "chatv2 store append_chunks (finish flush) failed run_id=%s", self.run_id
-                )
-        if _chatv2_store is not None:
-            try:
-                if was_interrupted:
-                    _chatv2_store.mark_interrupted(self.run_id)
-                else:
-                    _chatv2_store.mark_finished(self.run_id, status="done")
-            except Exception:
-                logging.getLogger(__name__).exception(
-                    "chatv2 store mark_finished/interrupted failed run_id=%s", self.run_id
-                )
-        if flush_parts:
-            cursor = f"data: {json.dumps({'type': 'v2_buffer_cursor', 'replay_from': buf_len}, ensure_ascii=False)}\n\n"
-            for q in subscribers:
-                try:
-                    q.put_nowait(cursor)
-                except Exception:
-                    pass
-        for q in subscribers:
-            try:
-                q.put_nowait(None)
-            except Exception:
-                pass
-
-    async def add_subscriber(self, q: asyncio.Queue) -> None:
-        async with self.lock:
-            self.subscribers.add(q)
-
-    async def remove_subscriber(self, q: asyncio.Queue) -> None:
-        async with self.lock:
-            self.subscribers.discard(q)
-
-    async def snapshot(self, replay_from: int = 0) -> Tuple[List[str], bool]:
-        """复制 buffer 必须在锁外完成：大 buffer 时 list(slice) 很慢，若占锁会阻塞
-        get_conversation 里的 is_active() 等短临界区，表现为有 running 时 GET 偶发数百 ms+。"""
-        idx = max(0, int(replay_from or 0))
-        async with self.lock:
-            done = self.done
-        # 单线程事件循环下 list() 不 await；此处与 append 交错只会多带几条尾部 chunk，对 SSE replay 可接受。
-        return list(self.buffer[idx:]), done
-
-    async def is_active(self) -> bool:
-        async with self.lock:
-            if self.done:
-                return False
-            wt = self.worker_task
-        # done 仍为 False，但 worker_task 已结束（异常逃逸 / 被取消却没翻 done / 被 GC）——视为已死。
-        # 不能再算活跃，否则这种「半死」run 会永久占着会话的 active 锁，把后续 regenerate / 继续生成
-        # 全顶成 409（case 2：标志位与真实存活脱节）。worker_task is None 表示 owned run 还在 spawn
-        # 途中（worker_task 在创建后才赋值）/ 或 from_redis 只读实例（那条已 done，上面已 return），按活跃处理。
-        if wt is not None and wt.done():
-            return False
-        return True
-
-    @classmethod
-    async def from_redis(
-        cls,
-        run_id: str,
-        expect_user_id: Optional[str] = None,
-        expect_conversation_id: Optional[str] = None,
-    ) -> Optional["_ChatV2Run"]:
-        """从 Redis 重建一个只读 run 实例（无 worker、无在线 subscribers）。
-
-        用于 server reload 后前端用旧 run_id subscribe_only 重连：进程内已经没有 owned 实例，
-        但 Redis 里还有完整 buffer 和 meta；该实例的 snapshot 会一次性返回所有历史 chunks，
-        is_active=False，subscribe_stream 回放完即结束。
-        """
-        if _chatv2_store is None:
-            return None
-        meta = _chatv2_store.get_meta(run_id)
-        if not meta:
-            return None
-        if expect_user_id and meta.user_id != expect_user_id:
-            return None
-        if expect_conversation_id and meta.conversation_id != expect_conversation_id:
-            return None
-        inst = cls.__new__(cls)
-        inst.user_id = meta.user_id
-        inst.conversation_id = meta.conversation_id
-        inst.run_id = run_id
-        inst.buffer = _chatv2_store.buffer_range(run_id, 0)
-        inst.subscribers = set()
-        # 关键：read-only 实例必须 done=True，subscribe_stream 才会回放完 buffer 后立即关流。
-        # 若 done=False 会进入 add_subscriber + q.get() 死等——但本实例无 worker 推送，
-        # 永远拿不到新 chunks，流也不结束 → 前端 reader 卡住、外层 reconnect loop 不触发。
-        # 关流后前端 reader 收 done=true → consumeReader break → 外层 while 看 streamCompleted=false
-        # 走 reconnect，下一次 fetch 大概率已能拿到进程内 owned 实例（self_call resume 已 spawn worker）。
-        inst.done = True
-        inst.created_at = meta.created_at
-        inst.finished_at = meta.finished_at
-        inst.worker_task = None
-        inst.lock = asyncio.Lock()
-        inst._coalescer = ChatV2StreamCoalescer()
-        inst.interrupted = (meta.status == "interrupted_by_reload")
-        return inst
-
+# _ChatV2Run 已抽到内核 flops_agent.run（ChatV2Run，_ChatV2Run 为兼容别名）；
+# store 经 set_run_store(_chatv2_store) 注入（见 startup）。此处仅保留使用点。
 
 _chat_v2_runs: Dict[Tuple[str, str, str], _ChatV2Run] = {}
 _chat_v2_latest_run: Dict[Tuple[str, str], str] = {}
