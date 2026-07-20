@@ -2592,6 +2592,32 @@ except ImportError:
 app = FastAPI()
 
 
+class _FlopsToolExecutor:
+    """Product ToolExecutor (flops_agent.executor.ToolExecutor): runs a tool call
+    through ``execute_tool`` — the product wrapper that adds tool-name compat,
+    tool_domains resolution, redis injection, ctx construction, executor routing,
+    sensitive-command scanning and streaming relay before the kernel dispatch.
+
+    Step 2 seam: the agent loop dispatches via ``executor.execute(call, ctx)``
+    instead of calling ``execute_tool`` directly.  This wraps the existing
+    behavior 1:1 — no logic moved, same kwargs in, same result out.
+    """
+
+    async def execute(self, call, ctx: "ToolContext"):
+        return await execute_tool(
+            call,
+            tool_domains=ctx.tool_domains,
+            user_id=ctx.user_id,
+            conversation_id=ctx.conversation_id,
+            client_ip=ctx.client_ip,
+            stream_sink=ctx.stream_sink,
+            flops_authorization=ctx.flops_authorization,
+        )
+
+
+_flops_tool_executor = _FlopsToolExecutor()
+
+
 # -------------------- Server 版本 / changelog --------------------
 # 与 FlopsDesktop python_core / FlopsMobile / FlopsWeb 等子模块保持一致的轻量约定：
 # - version.txt 单行 semver
@@ -14510,13 +14536,16 @@ async def chat_stream(
                                     stream_queue.put_nowait(delta)
 
                                 async def _run_streaming_tool() -> Any:
-                                    r = await execute_tool(
+                                    r = await _flops_tool_executor.execute(
                                         tool_call_obj,
-                                        tool_domains=tool_domains,
-                                        user_id=user_id,
-                                        conversation_id=conversation_id,
-                                        client_ip=client_ip,
-                                        stream_sink=_stream_sink,
+                                        ToolContext(
+                                            user_id=user_id,
+                                            conversation_id=conversation_id,
+                                            function_name=tool_name,
+                                            tool_domains=tool_domains,
+                                            client_ip=client_ip,
+                                            stream_sink=_stream_sink,
+                                        ),
                                     )
                                     stream_queue.put_nowait(None)
                                     return r
@@ -14603,12 +14632,15 @@ async def chat_stream(
                                             'arguments': _tmp_approved_args_text,
                                         })(),
                                     })()
-                                    result = await execute_tool(
+                                    result = await _flops_tool_executor.execute(
                                         _tmp_approved_call_obj,
-                                        tool_domains=tool_domains,
-                                        user_id=user_id,
-                                        conversation_id=conversation_id,
-                                        client_ip=client_ip,
+                                        ToolContext(
+                                            user_id=user_id,
+                                            conversation_id=conversation_id,
+                                            function_name=tool_name,
+                                            tool_domains=tool_domains,
+                                            client_ip=client_ip,
+                                        ),
                                     )
 
                                 if not _tmp_autoapproved:
@@ -14784,12 +14816,15 @@ async def chat_stream(
                                                     'arguments': approved_args_text
                                                 })()
                                             })()
-                                            result = await execute_tool(
+                                            result = await _flops_tool_executor.execute(
                                                 approved_call_obj,
-                                                tool_domains=tool_domains,
-                                                user_id=user_id,
-                                                conversation_id=conversation_id,
-                                                client_ip=client_ip,
+                                                ToolContext(
+                                                    user_id=user_id,
+                                                    conversation_id=conversation_id,
+                                                    function_name=tool_name,
+                                                    tool_domains=tool_domains,
+                                                    client_ip=client_ip,
+                                                ),
                                             )
                                             if isinstance(result, dict) and result.get("requires_double_check"):
                                                 result = {
@@ -14825,12 +14860,15 @@ async def chat_stream(
                                                 'arguments': approved_args_text
                                             })()
                                         })()
-                                        result = await execute_tool(
+                                        result = await _flops_tool_executor.execute(
                                             approved_call_obj,
-                                            tool_domains=tool_domains,
-                                            user_id=user_id,
-                                            conversation_id=conversation_id,
-                                            client_ip=client_ip,
+                                            ToolContext(
+                                                user_id=user_id,
+                                                conversation_id=conversation_id,
+                                                function_name=tool_name,
+                                                tool_domains=tool_domains,
+                                                client_ip=client_ip,
+                                            ),
                                         )
                                         if isinstance(result, dict) and result.get("requires_double_check"):
                                             result = {
