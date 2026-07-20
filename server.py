@@ -28,7 +28,10 @@ import inspect
 from flops_agent.loop import AgentLoop
 from flops_agent import events as _ev
 from flops_agent.context import AgentContext
-from flops_agent.hooks import AgentHooks, NoOpHooks, ToolGate, ToolAction
+from flops_agent.hooks import (
+    AgentHooks, NoOpHooks, ToolGate, ToolAction,
+    StepPlan, StepAction, TurnDecision,
+)
 from urllib.parse import unquote, urlencode
 
 from common.terminal_normalize import normalize_tool_result_terminal_fields
@@ -3209,6 +3212,51 @@ class _FlopsAgentHooks(NoOpHooks):
         if last_meta:
             d.setdefault("metadata", {})["llm"] = last_meta
         return d
+
+    # ── lifecycle: on_turn_end (drain → continue-same-run?) ──
+    async def on_turn_end(self, ctx) -> TurnDecision:
+        """Decide continue-vs-finish at the end of a no-tools step.
+
+        1:1 with the inline finish-path block: try_drain_at_turn_end (task
+        events accumulated since last turn) → if any, emit each as a
+        task_event SSE and CONTINUE the same run; else try_continue_with_send_queue
+        → if a queued message was consumed, emit its trigger SSE and CONTINUE;
+        else AUTO (kernel continues iff tools were dispatched this step).
+
+        run_hooks + the send-queue closure come from ctx.scratch; drained frames
+        are surfaced via ctx.emit (drained by the loop in-order).  Pure addition
+        — not yet wired.
+        """
+        s = ctx.scratch
+        run_hooks = s.get("run_hooks")
+        conversation = s.get("conversation", {})
+        assistant_text = s.get("assistant_message", "")
+        reasoning_text = s.get("reasoning_message_content", "")
+
+        if run_hooks is not None:
+            drained = run_hooks.try_drain_at_turn_end(
+                conversation, ctx.messages, ctx.llm_messages,
+                assistant_text=assistant_text, reasoning_text=reasoning_text,
+            )
+            if drained:
+                for _te in drained:
+                    try:
+                        await ctx.emit(_task_event_injection_sse(_te))
+                    except Exception:
+                        pass
+                return TurnDecision.keep_going()
+
+        try_continue = s.get("try_continue_with_send_queue")
+        if try_continue is not None:
+            consumed = try_continue(assistant_text, reasoning_text)
+            if consumed:
+                try:
+                    await ctx.emit(_send_queue_trigger_sse(consumed))
+                except Exception:
+                    pass
+                return TurnDecision.keep_going()
+
+        return TurnDecision.auto()
 
 
 _flops_hooks = _FlopsAgentHooks()

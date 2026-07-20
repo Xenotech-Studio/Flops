@@ -232,6 +232,50 @@ def test_build_assistant_message_tool_calls_keep_text():
     print("test_build_assistant_message_tool_calls_keep_text OK")
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+#  on_turn_end
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_on_turn_end_drain_continues_and_emits():
+    _stub(_task_event_injection_sse=lambda te: f"data: te:{te}\n\n")
+    hooks = _FlopsAgentHooks()
+    run_hooks = MagicMock()
+    run_hooks.try_drain_at_turn_end.return_value = ["e1", "e2"]
+    ctx = _ctx(run_hooks=run_hooks, conversation={}, assistant_message="hi",
+               reasoning_message_content="")
+    dec = _run(hooks.on_turn_end(ctx))
+    assert dec.action is TurnAction.CONTINUE
+    assert ctx.drain_events() == ["data: te:e1\n\n", "data: te:e2\n\n"]
+    print("test_on_turn_end_drain_continues_and_emits OK")
+
+
+def test_on_turn_end_send_queue_continues():
+    _stub(_send_queue_trigger_sse=lambda t: f"data: sq:{t}\n\n")
+    hooks = _FlopsAgentHooks()
+    run_hooks = MagicMock()
+    run_hooks.try_drain_at_turn_end.return_value = []   # nothing drained
+    ctx = _ctx(run_hooks=run_hooks, conversation={}, assistant_message="hi",
+               try_continue_with_send_queue=lambda a, r: {"trigger": 1})
+    dec = _run(hooks.on_turn_end(ctx))
+    assert dec.action is TurnAction.CONTINUE
+    assert ctx.drain_events() == ["data: sq:{'trigger': 1}\n\n"]
+    print("test_on_turn_end_send_queue_continues OK")
+
+
+def test_on_turn_end_no_work_is_auto():
+    hooks = _FlopsAgentHooks()
+    run_hooks = MagicMock()
+    run_hooks.try_drain_at_turn_end.return_value = None
+    ctx = _ctx(run_hooks=run_hooks, conversation={}, assistant_message="hi",
+               try_continue_with_send_queue=lambda a, r: None)
+    dec = _run(hooks.on_turn_end(ctx))
+    assert dec.action is TurnAction.AUTO
+    assert dec.should_continue(had_tools=True) is True    # tools dispatched → continue
+    assert dec.should_continue(had_tools=False) is False  # no tools → finish
+    assert ctx.drain_events() == []
+    print("test_on_turn_end_no_work_is_auto OK")
+
+
 _TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
 
 if __name__ == "__main__":
