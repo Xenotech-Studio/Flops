@@ -2866,6 +2866,21 @@ def startup_event():
     redis_client_user = app.state.redis_user
     # 同步到 app_state 供各 router / helper 模块使用
     app_state.redis_client_user = redis_client_user
+    # ── 注入 server 侧 late-bound 全局到从 tool_defs 拆出的模块（修复 __globals__ 悬空）──
+    # 这些 helper 定义在本文件，被拆出的模块按名引用；在 redis_client_user 就绪后统一注入。
+    import tool_system.title_agent as _ts_title
+    import tool_system.message_normalize as _ts_msgnorm
+    import tool_system.sensitive_review as _ts_sensrev
+    _ts_title.get_time_offset = get_time_offset
+    _ts_msgnorm._enqueue_video_preview_job = _enqueue_video_preview_job
+    _ts_msgnorm._send_run_tool_and_wait_stream = _send_run_tool_and_wait_stream
+    _ts_sensrev.redis_client_user = redis_client_user
+    _ts_sensrev._write_llm_request_log = _write_llm_request_log
+    _ts_sensrev._list_online_local_executors = _list_online_local_executors
+    _ts_sensrev._resolve_executor_id = _resolve_executor_id
+    _ts_sensrev._bound_executor_id_from_conversation = _bound_executor_id_from_conversation
+    _ts_sensrev._has_local_tool_default_target = _has_local_tool_default_target
+    _ts_sensrev._online_executor_device_ids = _online_executor_device_ids
     # 设置导航工具模块使用的 Redis 客户端
     set_redis_client(redis_client_user)
     # 视频预览镜像 worker 用同一个 db=7 客户端，patch conv root meta.attachments[*].preview
@@ -4485,7 +4500,73 @@ async def cancel_tool_test_run(user_id: str = Depends(get_current_user_id)):
 
 from tools import init_tool_registry
 
-from tool_system.tool_defs import *  # LOCAL_EXECUTOR_TOOLS, config vars, etc.
+# ── Tool definitions / config + product helpers, split out of the old tool_defs.py ──
+# (was: from tool_system.tool_defs import *  — the wildcard skipped underscore names and left
+#  the moved helpers' module globals dangling; now explicit imports + late-bound wiring at startup.)
+from tool_system.tool_defs import (
+    ASK_USER_QUESTION_TTL_SECONDS,
+    ASK_USER_QUESTION_WAIT_SECONDS,
+    LOCAL_EXECUTOR_ONLINE_WINDOW_SECONDS,
+    LOCAL_TOOL_CAPABILITY_REQUIREMENTS,
+    SENSITIVE_REVIEW_TTL_SECONDS,
+    SENSITIVE_REVIEW_WAIT_SECONDS,
+    SUBAGENT_SESSION_DEVICE_TTL_SECONDS,
+    SUSPENDED_USER_INPUT_TTL_SECONDS,
+    SUSPEND_RESUME_USER_INPUT,
+)
+from tool_system.message_normalize import (
+    _append_conversation_attachment,
+    _apply_regenerate_user_message_replace,
+    _build_agent_vision_inject_user_message,
+    _chat_multimodal_max_images,
+    _client_chat_message_nonempty,
+    _continue_agent_strip_trailing_user_interrupt,
+    _expand_ref_markers_in_assistant,
+    _extend_slice_include_following_is_meta_user,
+    _extract_agent_vision_attachment_from_local_read_file_result,
+    _extract_flops_attachments_from_raw_message,
+    _extract_flops_refs_from_request_body,
+    _extract_text_from_message_content,
+    _format_flops_attachment_is_meta_content,
+    _format_flops_refs_is_meta_content,
+    _is_standalone_user_turn,
+    _maybe_enqueue_video_preview,
+    _normalize_client_chat_message,
+    _touch_conversation_mentioned_device,
+    _vision_multimodal_step0_should_omit_tools,
+)
+from tool_system.sensitive_review import (
+    _LOCAL_EXEC_CONDA_CAPABILITY,
+    _LOCAL_EXEC_WSL_CAPABILITY,
+    _detect_executor_os_kind,
+    _executor_supports_env_profile,
+    _get_ask_user_question_key,
+    _get_sensitive_review_key,
+    _get_workspace_root_for_local_tool_session,
+    _scan_sensitive_local_exec_command,
+    _server_local_exec_invokes_cmd_exe,
+    _server_local_exec_self_daemonizes,
+    _should_skip_local_exec_sensitive_scan,
+    _validate_local_exec_env_profile_args,
+    _wrap_local_exec_command_with_env_profile,
+    review_sensitive_local_command,
+    wait_sensitive_review_decision,
+)
+from tool_system.title_agent import (
+    _suggest_conversation_title_sync,
+)
+from tool_system.memory_steward import (
+    _run_memory_steward_background_serialized,
+)
+from tool_system.tool_routing import (
+    SUBAGENT_TOOL_NAMES,
+    SUBAGENT_TYPES,
+    _is_local_executor_routed_tool,
+    _required_domain_for_local_executor_tool,
+    _subagent_agent_type,
+    _subagent_required_caps,
+    _subagent_translate_to_executor,
+)
 
 import tools
 # ── Late-bound wiring ──
