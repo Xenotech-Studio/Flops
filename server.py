@@ -25,7 +25,7 @@ import logging
 import re
 import shlex
 import inspect
-from flops_agent.loop import StepLoop
+from flops_agent.loop import AgentLoop
 from urllib.parse import unquote, urlencode
 
 from common.terminal_normalize import normalize_tool_result_terminal_fields
@@ -19217,7 +19217,8 @@ async def chat_stream(
                         + "\n\n"
                     )
 
-                # 工具调用循环（见 README How the system works）
+                # 工具调用循环（见 README How the system works）— 由内核 AgentLoop 持有步迭代与取消管线
+                _agent_loop = AgentLoop(conversation_store=_conversation_store, max_steps=MAX_STEPS)
                 _max_steps_label = "无限制" if MAX_STEPS < 0 else str(MAX_STEPS)
                 logger.info(
                     f"[{request_id}] {get_time_offset(request_start_time)} 开始工具调用循环，最大步数: {_max_steps_label}"
@@ -19231,11 +19232,14 @@ async def chat_stream(
                 # ask_user_question 答完后置入(含 answers)：下一步不经 LLM 直接替 agent 注入 subagent_continue 把答案喂回。
                 _auto_continue_subagent = None
 
-                for step in StepLoop(max_steps=MAX_STEPS).steps():
+                async for step in _agent_loop.steps(
+                    user_id=user_id, conversation_id=conversation_id,
+                    cancel_check=lambda: is_conversation_cancelled(user_id, conversation_id),
+                ):
                     # 每步刷新选用模型：对话级模型可在多轮间切换；同 run 内多步也按当前对话模型累计到 by_model
                     model_for_user = get_conversation_model(user_id, conversation)
+                    # 取消检查由内核 AgentLoop.steps() 处理；此处做产品侧取消收尾（SSE cancelled 事件 + 持久化中断标）
                     if is_conversation_cancelled(user_id, conversation_id):
-                        logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 对话被取消，结束当前响应")
                         messages.append({"role": "assistant", "content": _CHAT_INTERRUPT_MARK})
                         llm_messages.append({"role": "assistant", "content": _CHAT_INTERRUPT_MARK})
                         _hooks.persist_after_interrupt(conversation, messages)
