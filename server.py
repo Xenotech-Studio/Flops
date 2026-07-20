@@ -2692,13 +2692,14 @@ class _FlopsAgentHooks(NoOpHooks):
         return ToolGate.proceed()
 
     async def after_tool(self, call, result, ctx):
-        """Post-execute result shaping (order-safe subset).
+        """Post-execute result shaping + subagent bridge staging.
 
-        Terminal-result finalize (fold full raw stdout, then re-truncate) +
-        subagent agent_blocks fallback-fold from the stream accumulator.  Runs
-        before the loop's inline pending_question / subagent-bridge block, which
-        reads the folded ``result.agent_blocks`` — order preserved.  duration_seconds
-        and the bridge stay loop-side (bridge is deferred, cross-step state)."""
+        Terminal-result finalize + agent_blocks fallback-fold (order-safe),
+        then pending_question staging: reads result.pending_question and
+        stages the next-step auto-ask / auto-continue via ctx.scratch.
+        ``duration_seconds`` and ask_user_question continue staging stay
+        loop-side (interleaved with tool_result SSE emission).
+        """
         tool_name = call.function.name
         acc_partial = ctx.scratch.get("acc_partial")
         if isinstance(result, dict) and tool_name in (
@@ -2721,6 +2722,40 @@ class _FlopsAgentHooks(NoOpHooks):
                 _ab = acc_partial.get("agent_blocks")
                 if isinstance(_ab, list) and _ab:
                     result["agent_blocks"] = _ab
+
+            # pending_question staging：子 agent 的 AskUserQuestion 是被我们主动打断的
+            # "提问"，不是失败。抹平该工具块的失败态（不显示红「失败」），然后 staging
+            # 下一步自动桥接（auto_ask / auto_continue）。
+            if (
+                tool_name in ("subagent_start", "subagent_continue")
+                and isinstance(result, dict)
+                and result.get("pending_question")
+                and isinstance(result.get("agent_blocks"), list)
+            ):
+                for _b in result["agent_blocks"]:
+                    if (
+                        isinstance(_b, dict)
+                        and _b.get("type") == "tool"
+                        and str(_b.get("tool_name") or "") == "AskUserQuestion"
+                    ):
+                        _b["result"] = {"stdout": "", "success": True}
+                        _b["status"] = "completed"
+                # 触发下一步自动桥接：不经 LLM 直接替 agent 注入 ask_user_question
+                _pq_obj = result.get("pending_question")
+                _pq_qs = _pq_obj.get("questions") if isinstance(_pq_obj, dict) else None
+                _pq_sid = str(result.get("session_id") or "").strip()
+                if isinstance(_pq_qs, list) and _pq_qs and _pq_sid:
+                    ctx.scratch["auto_ask_pending_questions"] = _pq_qs
+                    # 记住是哪个子 agent 会话在等答案，供答完后自动 subagent_continue 回传
+                    ctx.scratch["bridge_subagent_ctx"] = {
+                        "agent_type": str(
+                            (ctx.scratch.get("parsed_tool_args") or {}).get("agent_type")
+                            or result.get("agent_type")
+                            or "claude"
+                        ).strip()
+                        or "claude",
+                        "session_id": _pq_sid,
+                    }
         return result
 
 
@@ -15113,49 +15148,9 @@ async def chat_stream(
                             # pending_question 块，顺序不变。duration_seconds / 桥接仍留 loop。
                             agent_ctx.scratch["acc_partial"] = _acc_partial
                             result = await _flops_hooks.after_tool(tool_call_obj, result, agent_ctx)
-
-                            if isinstance(result, dict) and tool_name in (
-                                "local_exec_command",
-                                "local_cursor_agent",
-                                "local_claude_agent",
-                                "subagent_start",
-                                "subagent_continue",
-                            ):
-                                # terminal-result finalize + agent_blocks 兜底折叠已迁到
-                                # _FlopsAgentHooks.after_tool（在上方 after_tool 钩子调用处执行，
-                                # 早于本 pending_question 块，顺序不变）。
-                                # pending_question：子 agent 的 AskUserQuestion 是被我们主动打断的"提问"，不是失败。
-                                # 抹平该工具块的失败态，内层只显示一行中性的工具调用卡（不显示红「失败」）。
-                                if (
-                                    tool_name in ("subagent_start", "subagent_continue")
-                                    and isinstance(result, dict)
-                                    and result.get("pending_question")
-                                    and isinstance(result.get("agent_blocks"), list)
-                                ):
-                                    for _b in result["agent_blocks"]:
-                                        if (
-                                            isinstance(_b, dict)
-                                            and _b.get("type") == "tool"
-                                            and str(_b.get("tool_name") or "") == "AskUserQuestion"
-                                        ):
-                                            _b["result"] = {"stdout": "", "success": True}
-                                            _b["status"] = "completed"
-                                    # 触发下一步自动桥接：不经 LLM 直接替 agent 注入 ask_user_question
-                                    _pq_obj = result.get("pending_question")
-                                    _pq_qs = _pq_obj.get("questions") if isinstance(_pq_obj, dict) else None
-                                    _pq_sid = str(result.get("session_id") or "").strip()
-                                    if isinstance(_pq_qs, list) and _pq_qs and _pq_sid:
-                                        _auto_ask_pending_questions = _pq_qs
-                                        # 记住是哪个子 agent 会话在等答案，供答完后自动 subagent_continue 回传
-                                        _bridge_subagent_ctx = {
-                                            "agent_type": str(
-                                                (parsed_tool_args or {}).get("agent_type")
-                                                or result.get("agent_type")
-                                                or "claude"
-                                            ).strip()
-                                            or "claude",
-                                            "session_id": _pq_sid,
-                                        }
+                            # after_tool 已把 pending_question staging 写入 scratch，读回 loop 侧闭包变量
+                            _auto_ask_pending_questions = agent_ctx.scratch.get("auto_ask_pending_questions")
+                            _bridge_subagent_ctx = agent_ctx.scratch.get("bridge_subagent_ctx")
 
                             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 工具执行完成，耗时: {tool_duration:.3f}秒")
                             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 工具执行结果: {json.dumps(result)[:200]}{'...' if len(json.dumps(result)) > 200 else ''}")
