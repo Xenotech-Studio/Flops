@@ -32,6 +32,7 @@ from common.terminal_normalize import normalize_tool_result_terminal_fields
 from conversation_system.chatv2_state import ChatV2RunMeta, ChatV2RunStore
 from llm_system.stream_coalescer import ChatV2StreamCoalescer, sse_inject_replay_cursor
 from flops_agent.run import _ChatV2Run, set_run_store as _set_chatv2_run_store
+from flops_agent.conversation_store import ConversationStore
 
 import httpx
 from collections import deque
@@ -3311,6 +3312,42 @@ class _ExecutorToolRouter:
 _executor_tool_router: ToolRouter = _ExecutorToolRouter()
 
 
+class _RedisConversationStore:
+    """产品侧 ``ConversationStore`` 实现：把 ``(user_id, conversation_id)`` 寻址映射到
+    现有的 Redis cache-aside 读 + 「Redis 根 meta/分条 + SQLite dual-write」写路径。
+
+    仅做 (uid, cid) ↔ conv_key 的转接 + 绑定 redis client；底层调用与历史内联版**完全一致**：
+    - load  → hybrid_store.load_merged_conversation(redis, uid, cid)
+    - save  → save_merged_conversation(redis, conv_key, conv, unchanged_prefix_len=...)
+    - merge_meta → _merge_conv_meta_from_redis_meta_key(conv, redis, conv_key)
+    """
+
+    def __init__(self, redis_client):
+        self._redis = redis_client
+
+    @staticmethod
+    def _key(user_id: str, conversation_id: str) -> str:
+        return f"conversation:{user_id}:{conversation_id}"
+
+    def load(self, user_id: str, conversation_id: str):
+        return hybrid_store.load_merged_conversation(self._redis, user_id, conversation_id)
+
+    def save(self, user_id: str, conversation_id: str, conversation: dict, *, unchanged_prefix_len=None):
+        save_merged_conversation(
+            self._redis, self._key(user_id, conversation_id), conversation,
+            unchanged_prefix_len=unchanged_prefix_len,
+        )
+
+    def merge_meta(self, conversation: dict, user_id: str, conversation_id: str) -> None:
+        _merge_conv_meta_from_redis_meta_key(
+            conversation, self._redis, self._key(user_id, conversation_id)
+        )
+
+
+# 会话持久化 seam（chat_v2 经它读写；startup 时注入 redis-backed 实现）。
+_conversation_store: Optional[ConversationStore] = None
+
+
 async def execute_tool(
     tool_call,
     *,
@@ -3694,6 +3731,9 @@ def startup_event():
     _chatv2_store = ChatV2RunStore(redis_client_user)
     # 把同一个 store 注入内核 flops_agent.run（_ChatV2Run 从那里读，语义同历史模块级 _chatv2_store）。
     _set_chatv2_run_store(_chatv2_store)
+    # 会话持久化 seam：注入 redis-backed 实现（chat_v2 经 _conversation_store 读写）。
+    global _conversation_store
+    _conversation_store = _RedisConversationStore(redis_client_user)
     # 屏蔽部分路径的 Uvicorn 访问日志（local_executor 心跳、/api/llm/v1 LiteLLM 网关等）
     uvicorn_access = logging.getLogger("uvicorn.access")
     uvicorn_access.addFilter(_SuppressNoisyUvicornAccessLog())
@@ -17967,7 +18007,7 @@ async def chat_stream(
             if run is None:
                 if run_id_from_client:
                     try:
-                        conv_stale = hybrid_store.load_merged_conversation(redis_client_user, user_id, conversation_id)
+                        conv_stale = _conversation_store.load(user_id, conversation_id)
                         if (
                             conv_stale
                             and str(conv_stale.get("active_chat_v2_run_id") or "").strip() == run_id_from_client
@@ -18175,7 +18215,7 @@ async def chat_stream(
                 messages = nmsgs
                 conversation["messages"] = messages
                 conversation["updated_at"] = datetime.now().isoformat()
-                save_merged_conversation(redis_client_user, key, conversation)
+                _conversation_store.save(user_id, conversation_id, conversation)
                 regenerate = True
                 continue_agent = False
                 if isinstance(request, dict):
@@ -18190,7 +18230,7 @@ async def chat_stream(
                 messages = nmsgs
                 conversation["messages"] = messages
                 conversation["updated_at"] = datetime.now().isoformat()
-                save_merged_conversation(redis_client_user, key, conversation)
+                _conversation_store.save(user_id, conversation_id, conversation)
                 logger.info(
                     f"[{request_id}] {get_time_offset(request_start_time)} continue_agent: 已剥除[用户手动打断回复] 后缀或空占位"
                 )
@@ -18245,8 +18285,7 @@ async def chat_stream(
             conversation["opened_tool_packages"] = _replay_opened_tool_packages_from_messages(messages)
             conversation["updated_at"] = datetime.now().isoformat()
             # 纯截断（只 slice、无 in-place 改正文）→ 保留消息全不变 → 前缀截断快路径。
-            save_merged_conversation(
-                redis_client_user, key, conversation, unchanged_prefix_len=len(messages),
+            _conversation_store.save(user_id, conversation_id, conversation, unchanged_prefix_len=len(messages),
             )
             logger.info(
                 f"[{request_id}] {get_time_offset(request_start_time)} "
@@ -18417,8 +18456,7 @@ async def chat_stream(
                 _regen_unchanged_prefix_len = len(messages)
             # 前缀截断快路径：不变前缀 [0:K] 跳过 re-encrypt + ratchet + upsert，只 trim 尾巴 +
             # 写改动/新增段 + meta，省掉 2500+ 条全量重写的 ~3.3s（见 store._write_messages_prefix_trim）。
-            save_merged_conversation(
-                redis_client_user, key, conversation,
+            _conversation_store.save(user_id, conversation_id, conversation,
                 unchanged_prefix_len=_regen_unchanged_prefix_len,
             )
         elif continue_agent:
@@ -18591,7 +18629,7 @@ async def chat_stream(
             # 先保存用户消息到 Redis
             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 保存用户消息到Redis")
             conversation["messages"] = messages
-            save_merged_conversation(redis_client_user, key, conversation)
+            _conversation_store.save(user_id, conversation_id, conversation)
 
         _bound_agent, _bound_agent_persisted = resolve_conversation_bound_agent_id(
             redis_client_user,
@@ -18684,7 +18722,7 @@ async def chat_stream(
             if _drained_at_entry:
                 conversation["messages"] = messages
                 conversation["updated_at"] = datetime.now().isoformat()
-                save_merged_conversation(redis_client_user, key, conversation)
+                _conversation_store.save(user_id, conversation_id, conversation)
                 logger.info(
                     f"[{request_id}] {get_time_offset(request_start_time)} "
                     f"drained {len(_drained_at_entry)} task_event(s) at chat entry"
@@ -18829,10 +18867,10 @@ async def chat_stream(
 
             def _persist_messages_after_interrupt() -> None:
                 try:
-                    _merge_conv_meta_from_redis_meta_key(conversation, redis_client_user, key)
+                    _conversation_store.merge_meta(conversation, user_id, conversation_id)
                     conversation["messages"] = messages
                     conversation["updated_at"] = datetime.now().isoformat()
-                    save_merged_conversation(redis_client_user, key, conversation)
+                    _conversation_store.save(user_id, conversation_id, conversation)
                 except Exception as e:
                     logger.error(
                         f"[{request_id}] {get_time_offset(request_start_time)} 中断后保存对话到 Redis 失败: {e}"
@@ -19055,7 +19093,7 @@ async def chat_stream(
                     try:
                         conversation["messages"] = messages
                         conversation["updated_at"] = datetime.now().isoformat()
-                        save_merged_conversation(redis_client_user, key, conversation)
+                        _conversation_store.save(user_id, conversation_id, conversation)
                     except Exception as _e:
                         logger.warning(f"[{request_id}] consume send_queue save failed: {_e}")
                     logger.info(
@@ -19124,7 +19162,7 @@ async def chat_stream(
                     try:
                         conversation["messages"] = messages
                         conversation["updated_at"] = datetime.now().isoformat()
-                        save_merged_conversation(redis_client_user, key, conversation)
+                        _conversation_store.save(user_id, conversation_id, conversation)
                     except Exception as _e:
                         logger.warning(f"[{request_id}] drain task_events at turn-end save failed: {_e}")
                     logger.info(
@@ -19174,7 +19212,7 @@ async def chat_stream(
                     
                     # 从 Redis 刷新会话级字段（已打开工具包、设备绑定等），canonical 消息仍以闭包内 messages 为准
                     try:
-                        _merge_conv_meta_from_redis_meta_key(conversation, redis_client_user, key)
+                        _conversation_store.merge_meta(conversation, user_id, conversation_id)
                     except Exception as e:
                         logger.warning(f"[{request_id}] {get_time_offset(request_start_time)} 重新加载对话状态失败: {e}")
                     opened_packages = conversation.get("opened_tool_packages") or []
@@ -19347,7 +19385,7 @@ async def chat_stream(
                                 try:
                                     conversation["messages"] = messages
                                     conversation["updated_at"] = datetime.now().isoformat()
-                                    save_merged_conversation(redis_client_user, key, conversation)
+                                    _conversation_store.save(user_id, conversation_id, conversation)
                                 except Exception:
                                     pass
                                 try:
@@ -20393,7 +20431,7 @@ async def chat_stream(
                             # 静默开包：在首轮执行前插入 open_tool_packages，使历史与 UI 可见，并与 regenerate 重放一致
                             if tool_calls_dict and redis_client_user:
                                 try:
-                                    _merge_conv_meta_from_redis_meta_key(conversation, redis_client_user, key)
+                                    _conversation_store.merge_meta(conversation, user_id, conversation_id)
                                 except Exception:
                                     pass
                                 _auto_prefix = _compute_auto_open_tool_packages_prefix_plan(
@@ -20419,7 +20457,7 @@ async def chat_stream(
                             # invoke_skill 后须 local_* 读辅件：若本轮含 invoke，在 **invoke 之后** 插入 open /tools/on_executor/basic（同静默开包，便于历史重放）
                             if tool_calls_dict and redis_client_user:
                                 try:
-                                    _merge_conv_meta_from_redis_meta_key(conversation, redis_client_user, key)
+                                    _conversation_store.merge_meta(conversation, user_id, conversation_id)
                                 except Exception:
                                     pass
                                 tool_calls_dict = _merge_silent_on_executor_basic_for_invoke_skill_tool_calls(
@@ -20445,10 +20483,10 @@ async def chat_stream(
                                 # "step 已派发但未收齐结果"，跳过 LLM 重调避免重发同一组 tool_calls。
                                 if is_chat_v2 and chat_run_id and redis_client_user:
                                     try:
-                                        _merge_conv_meta_from_redis_meta_key(conversation, redis_client_user, key)
+                                        _conversation_store.merge_meta(conversation, user_id, conversation_id)
                                         conversation["messages"] = messages
                                         conversation["updated_at"] = datetime.now().isoformat()
-                                        save_merged_conversation(redis_client_user, key, conversation)
+                                        _conversation_store.save(user_id, conversation_id, conversation)
                                         pending_key = _pending_tool_calls_key(chat_run_id)
                                         _now_iso = datetime.now().isoformat()
                                         pending_map: Dict[str, str] = {}
@@ -20522,7 +20560,7 @@ async def chat_stream(
                                 return
                             # 上一条工具可能已 auto_open 包并写 Redis；刷新 tool_domains 供本轮后续 tool_call 使用
                             try:
-                                _merge_conv_meta_from_redis_meta_key(conversation, redis_client_user, key)
+                                _conversation_store.merge_meta(conversation, user_id, conversation_id)
                             except Exception:
                                 pass
                             _op_loop = conversation.get("opened_tool_packages") or []
@@ -20941,10 +20979,10 @@ async def chat_stream(
                                                 "msg_count_at_suspend": len([_m for _m in messages if isinstance(_m, dict)]),
                                             })
                                             try:
-                                                _merge_conv_meta_from_redis_meta_key(conversation, redis_client_user, key)
+                                                _conversation_store.merge_meta(conversation, user_id, conversation_id)
                                                 conversation["messages"] = messages
                                                 conversation["updated_at"] = datetime.now().isoformat()
-                                                save_merged_conversation(redis_client_user, key, conversation)
+                                                _conversation_store.save(user_id, conversation_id, conversation)
                                             except Exception as _susp_e:
                                                 logger.warning(f"[{request_id}] suspend(sensitive) save failed: {_susp_e}")
                                             yield f"data: {json.dumps({'type': 'suspended_awaiting_user', 'kind': 'sensitive_review', 'review_id': review_id, 'tool_name': tool_name, 'index': i, 'done': True}, ensure_ascii=False)}\n\n"
@@ -21107,10 +21145,10 @@ async def chat_stream(
                                         "msg_count_at_suspend": len([_m for _m in messages if isinstance(_m, dict)]),
                                     })
                                     try:
-                                        _merge_conv_meta_from_redis_meta_key(conversation, redis_client_user, key)
+                                        _conversation_store.merge_meta(conversation, user_id, conversation_id)
                                         conversation["messages"] = messages
                                         conversation["updated_at"] = datetime.now().isoformat()
-                                        save_merged_conversation(redis_client_user, key, conversation)
+                                        _conversation_store.save(user_id, conversation_id, conversation)
                                     except Exception as _susp_e:
                                         logger.warning(f"[{request_id}] suspend(ask) save failed: {_susp_e}")
                                     yield f"data: {json.dumps({'type': 'suspended_awaiting_user', 'kind': 'ask_user_question', 'tool_name': tool_name, 'index': i, 'done': True}, ensure_ascii=False)}\n\n"
@@ -21475,14 +21513,14 @@ async def chat_stream(
                         _history_revision_sse: Optional[Dict[str, Any]] = None
                         _tool_step_save_ok = False
                         try:
-                            _merge_conv_meta_from_redis_meta_key(conversation, redis_client_user, key)
+                            _conversation_store.merge_meta(conversation, user_id, conversation_id)
                             conversation["messages"] = messages
                             conversation["updated_at"] = datetime.now().isoformat()
                             _history_revision_sse = _prepare_history_revision_sse_after_tool_step_save(
                                 conversation_id,
                                 conversation,
                             )
-                            save_merged_conversation(redis_client_user, key, conversation)
+                            _conversation_store.save(user_id, conversation_id, conversation)
                             _tool_step_save_ok = True
                             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 当前步骤已保存到 Redis，消息数量: {len(messages)}")
                             # Phase 5.C：本 step 全部 tool 已收齐，清 pending_tool_calls hash 标记 step 完成（避免下次 resume 误判）
@@ -21494,7 +21532,7 @@ async def chat_stream(
                         except Exception as e:
                             logger.error(f"[{request_id}] {get_time_offset(request_start_time)} 保存步骤到 Redis 失败: {e}")
                             try:
-                                recovered = hybrid_store.load_merged_conversation(redis_client_user, user_id, conversation_id) or {}
+                                recovered = _conversation_store.load(user_id, conversation_id) or {}
                                 recovered["messages"] = messages
                                 recovered["updated_at"] = datetime.now().isoformat()
                                 if "history_revision_seq" in conversation:
@@ -21502,7 +21540,7 @@ async def chat_stream(
                                 for _fk in ("cowriter_layout_seq", "cowriter_layout"):
                                     if _fk in conversation:
                                         recovered[_fk] = conversation[_fk]
-                                save_merged_conversation(redis_client_user, key, recovered)
+                                _conversation_store.save(user_id, conversation_id, recovered)
                                 conversation.update(recovered)
                                 _tool_step_save_ok = True
                             except Exception:
@@ -21539,18 +21577,18 @@ async def chat_stream(
                         messages.append(assistant_msg)
                         llm_messages.append(assistant_msg)
                         try:
-                            _merge_conv_meta_from_redis_meta_key(conversation, redis_client_user, key)
+                            _conversation_store.merge_meta(conversation, user_id, conversation_id)
                             conversation["messages"] = messages
                             conversation["updated_at"] = datetime.now().isoformat()
-                            save_merged_conversation(redis_client_user, key, conversation)
+                            _conversation_store.save(user_id, conversation_id, conversation)
                             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 当前步骤（仅说话内容）已保存到 Redis，消息数量: {len(messages)}")
                         except Exception as e:
                             logger.error(f"[{request_id}] {get_time_offset(request_start_time)} 保存步骤到 Redis 失败: {e}")
                             try:
-                                recovered = hybrid_store.load_merged_conversation(redis_client_user, user_id, conversation_id) or {}
+                                recovered = _conversation_store.load(user_id, conversation_id) or {}
                                 recovered["messages"] = messages
                                 recovered["updated_at"] = datetime.now().isoformat()
-                                save_merged_conversation(redis_client_user, key, recovered)
+                                _conversation_store.save(user_id, conversation_id, recovered)
                                 conversation.update(recovered)
                             except Exception:
                                 pass
@@ -21583,7 +21621,7 @@ async def chat_stream(
                 # 先保存完整对话到 Redis，再跑标题 agent，最后再发 done
                 logger.info(f"[{request_id}] {get_time_offset(request_start_time)} ========== 开始保存对话到Redis ==========")
                 try:
-                    merged_reload = hybrid_store.load_merged_conversation(redis_client_user, user_id, conversation_id)
+                    merged_reload = _conversation_store.load(user_id, conversation_id)
                     if merged_reload:
                         for _k, _v in merged_reload.items():
                             if _k not in ("messages", "context_summaries"):
@@ -21659,7 +21697,7 @@ async def chat_stream(
                         exc_info=False,
                     )
                 save_start_time = time.time()
-                save_merged_conversation(redis_client_user, key, final_conversation)
+                _conversation_store.save(user_id, conversation_id, final_conversation)
                 save_duration = time.time() - save_start_time
                 logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 对话保存完成，耗时: {save_duration:.3f}秒")
                 logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 最终消息数量: {len(final_messages)}")
