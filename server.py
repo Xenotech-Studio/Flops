@@ -3008,6 +3008,33 @@ class _FlopsAgentHooks(NoOpHooks):
         else:
             ctx.scratch["safety_autoapproved"] = True
 
+    # ── lifecycle: finalize (post-loop) ──
+    async def finalize(self, ctx, reason: str) -> None:
+        """Post-loop finalize: schedule the memory-steward background task.
+
+        Adapts the AgentHooks ``finalize`` onto the per-request
+        ``RunLifecycleHooks`` (stashed in ``ctx.scratch['run_hooks']``), pulling
+        the steward params from ``ctx.scratch``.  1:1 with the inline post-loop
+        ``_hooks.schedule_memory_steward_post_loop(...)`` call.  No-op when
+        run_hooks / required state is absent.
+
+        Pure addition — not yet wired into generate_response; the flip to
+        AgentLoop.run() will call this instead of the inline block.
+        """
+        run_hooks = ctx.scratch.get("run_hooks")
+        final_conversation = ctx.scratch.get("final_conversation")
+        final_messages = ctx.scratch.get("final_messages")
+        if run_hooks is None or final_conversation is None or final_messages is None:
+            return
+        run_hooks.schedule_memory_steward_post_loop(
+            final_conversation=final_conversation,
+            final_messages=final_messages,
+            bound_agent=ctx.scratch.get("bound_agent", ""),
+            model_for_user=ctx.scratch.get("model_for_user", ""),
+            chat_run_id=ctx.scratch.get("chat_run_id", ""),
+            _extract_text_from_message_content=_extract_text_from_message_content,
+        )
+
 
 _flops_hooks = _FlopsAgentHooks()
 
