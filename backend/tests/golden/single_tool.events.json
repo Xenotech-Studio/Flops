@@ -1,0 +1,50 @@
+[
+  {
+    "event": "ToolCallStarted",
+    "index": 0,
+    "name": "_weather"
+  },
+  {
+    "event": "ToolCallArgsDelta",
+    "index": 0,
+    "args_delta": "{\"city\":"
+  },
+  {
+    "event": "ToolCallArgsDelta",
+    "index": 0,
+    "args_delta": "\"Paris\"}"
+  },
+  {
+    "event": "ToolCallReady",
+    "index": 0,
+    "name": "_weather",
+    "arguments": "{\"city\":\"Paris\"}"
+  },
+  {
+    "event": "ToolExecuting",
+    "index": 0
+  },
+  {
+    "event": "ToolResult",
+    "index": 0,
+    "name": "_weather",
+    "result": {
+      "city": "Paris",
+      "temp_c": 21
+    },
+    "ok": true
+  },
+  {
+    "event": "StepCompleted",
+    "step": 0
+  },
+  {
+    "event": "TextDelta",
+    "text": "It is 21C in Paris."
+  },
+  {
+    "event": "LoopFinished",
+    "reason": "stop",
+    "send_queue_pending": null
+  }
+]

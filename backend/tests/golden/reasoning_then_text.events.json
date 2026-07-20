@@ -1,0 +1,16 @@
+[
+  {
+    "event": "ReasoningDelta",
+    "text": "thinking...",
+    "phase": "delta"
+  },
+  {
+    "event": "TextDelta",
+    "text": "Answer: 42"
+  },
+  {
+    "event": "LoopFinished",
+    "reason": "stop",
+    "send_queue_pending": null
+  }
+]
