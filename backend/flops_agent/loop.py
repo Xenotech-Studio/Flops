@@ -1,77 +1,35 @@
 """Kernel agent-loop skeleton.
 
-Owns the outermost step-loop scaffold (step iteration + max_steps guard,
-cancel-check pipe, per-step persistence contract).  The product injects
-its step body — the LLM call, chunk parsing, tool dispatch, SSE event
-emission — as an async generator.  This is honest: the 2 400-line product
-body stays product-side; the kernel owns the *pattern* that the body
-executes inside.
+Owns the outermost step-loop scaffold and nothing more: step iteration,
+the ``max_steps`` guard, and a cancel-check pipe.  The product (server.py
+``chat_stream`` → ``generate_response``) injects its ~3000-line step body
+inline — the LLM call, chunk parsing, tool dispatch, SSE emission — and
+drives it by iterating ``AgentLoop.steps()``.
+
+Deliberately thin: this is essentially ``itertools.count()`` with two
+guards.  It does NOT own what happens inside a step; it owns only *when*
+steps happen and *whether* to continue.  Earlier drafts carried extra
+abstractions (LoopEvent / StepBody / CancelCheck / StepLoop) that never
+gained a consumer — they were removed rather than left as speculative
+scaffolding.
 
 Extracted from server.py chat_v2 generate_response().
 """
 from __future__ import annotations
 
-import asyncio
+import itertools
 import logging
-from dataclasses import dataclass, field
-from typing import Any, AsyncIterator, Dict, List, Optional
+from typing import AsyncIterator
 
 logger = logging.getLogger(__name__)
-
-
-# ──────────────────────────────────────────────────────────────────────────────
-#  Structured events
-# ──────────────────────────────────────────────────────────────────────────────
-
-
-@dataclass
-class LoopEvent:
-    """One structured event from a step body.
-
-    The product converts these to its transport format (SSE, WebSocket, …).
-    """
-
-    kind: str  # content | thinking | tool_call | tool_result | step_done | done | error | cancelled | ...
-    data: Dict[str, Any] = field(default_factory=dict)
-
-
-# ──────────────────────────────────────────────────────────────────────────────
-#  Product-provided hooks
-# ──────────────────────────────────────────────────────────────────────────────
-
-
-StepBody = AsyncIterator[LoopEvent]
-"""A product-side async generator that runs one agent step (LLM call +
-chunk emission + tool dispatch + post-step persist).  Yields transport
-events and MAY mutate the conversation/messages lists in place."""
-
-
-class CancelCheck:
-    """Product-side cancellation probe."""
-
-    def __init__(self, fn):
-        self._fn = fn  # async () → bool
-
-    async def __call__(self) -> bool:
-        try:
-            return await self._fn()
-        except Exception:
-            return False
-
-
-# ──────────────────────────────────────────────────────────────────────────────
-#  AgentLoop
-# ──────────────────────────────────────────────────────────────────────────────
 
 
 class AgentLoop:
     """Kernel agent-loop orchestrator.
 
-    Owns the step-iteration scaffold: step counting, max-steps guard,
-    cancel-check pipe, and the outer done/error envelope.  The product
-    provides the step body (LLM call, chunk parsing, tool dispatch, SSE
-    emission) —  the kernel does not know what happens inside a step;
-    it only owns *when* steps happen and *whether* to continue.
+    Owns the step-iteration scaffold: step counting, the max-steps guard,
+    and a cancel-check pipe.  The product provides the step body (LLM call,
+    chunk parsing, tool dispatch, SSE emission).
 
     Injected dependencies (already extracted during chat_v2 refactoring):
 
@@ -101,12 +59,10 @@ class AgentLoop:
     ) -> AsyncIterator[int]:
         """Async-generator that yields step numbers.
 
-        Terminates silently when max_steps is reached or cancellation
-        is detected.  The product wraps this with its own transport-level
+        Terminates silently when max_steps is reached or cancellation is
+        detected.  The product wraps this with its own transport-level
         cancel-handling (SSE cancelled frame, etc.).
         """
-        import itertools
-
         for step in itertools.count():
             if self._max_steps >= 0 and step >= self._max_steps:
                 logger.info(
@@ -126,27 +82,4 @@ class AgentLoop:
                 except Exception:
                     pass
 
-            yield step
-
-
-# backward-compat: StepLoop (already wired into server.py)
-class StepLoop:
-    """Step-iteration guard: uses itertools.count() with bounds."""
-
-    def __init__(self, max_steps: int = -1):
-        self._max_steps = max_steps
-
-    @property
-    def max_steps(self) -> int:
-        return self._max_steps
-
-    def steps(self, cancel_event: Optional[asyncio.Event] = None):
-        import itertools
-
-        for step in itertools.count():
-            if self._max_steps >= 0 and step >= self._max_steps:
-                logger.info("agent loop: max_steps=%d reached", self._max_steps)
-                break
-            if cancel_event is not None and cancel_event.is_set():
-                break
             yield step
