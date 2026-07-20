@@ -23,9 +23,9 @@ from llm_system.auxiliary_model import (
 from llm_system.dashscope_cache import maybe_apply_dashscope_context_cache as _maybe_apply_dashscope_context_cache
 from usage_system.metering import parse_usage_from_chunk_or_response
 
-from tool_system.tool_defs import TITLE_AGENT_TOOLS
-from tool_system.message_normalize import _extract_text_from_message_content
-from tool_system.sensitive_review import _parse_first_json_object
+from tools.tool_defs import TITLE_AGENT_TOOLS
+from tools.message_normalize import _extract_text_from_message_content
+from tools.sensitive_review import _parse_first_json_object
 
 logger = logging.getLogger(__name__)
 

@@ -31,7 +31,7 @@ from llm_system.auxiliary_model import (
 from llm_system.dashscope_cache import maybe_apply_dashscope_context_cache as _maybe_apply_dashscope_context_cache
 from helpers.model_config import get_user_selected_model
 
-from tool_system.message_normalize import _extract_text_from_message_content
+from tools.message_normalize import _extract_text_from_message_content
 
 logger = logging.getLogger(__name__)
 

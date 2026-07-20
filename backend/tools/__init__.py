@@ -14,7 +14,7 @@ import re
 logger = logging.getLogger(__name__)
 
 # 导入工具系统
-from tool_system.registry import (
+from tools.registry import (
     register_tool,
     get_tools_for_domain,
     get_tool_handler,
@@ -30,13 +30,13 @@ from tool_system.registry import (
     get_unified_handler,
     kwargs_adapter,
 )
-from tool_system.navigation import (
+from tools.navigation import (
     set_redis_client,
     open_tool_packages_handler,
     close_tool_packages_handler,
     select_default_executor_for_current_session_handler,
 )
-from tool_system.tool_defs import LOCAL_EXECUTOR_TOOLS_BY_DOMAIN, LOCAL_EXECUTOR_TOOLS, TITLE_AGENT_TOOLS
+from tools.tool_defs import LOCAL_EXECUTOR_TOOLS_BY_DOMAIN, LOCAL_EXECUTOR_TOOLS, TITLE_AGENT_TOOLS
 
 from tools.general.tools import get_current_time_handler, get_moon_phase_handler, get_weather_handler, get_lunar_calendar_handler
 from tools.memory_recall import memory_recall_handler

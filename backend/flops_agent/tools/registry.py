@@ -2,8 +2,8 @@
 
 本模块为纯协议：ToolContext、kwargs_adapter、register/get API、TOOL_REGISTRY、
 catalog/prompt 读取机制。**不含任何产品文案**——DOMAIN_INFO 与
-PACKAGE_SYSTEM_PROMPTS 由产品侧 ``tool_system.domain_info`` 持有，在
-``tool_system.registry``（产品壳）中组装注入；kernel 包内两者均为空表。
+PACKAGE_SYSTEM_PROMPTS 由产品侧 ``tools.domain_info`` 持有，在
+``tools.registry``（产品壳）中组装注入；kernel 包内两者均为空表。
 
 工具路径结构（产品侧当前实例）：
 /tools - 根路径，显示导航工具与记忆检索
@@ -96,7 +96,7 @@ class ToolRouter(Protocol):
 
 
 # 工具包元信息（用于给 Agent 展示目录结构）。
-# **kernel 内为空表**：产品侧在 init 时从 ``tool_system.domain_info`` 注入。
+# **kernel 内为空表**：产品侧在 init 时从 ``tools.domain_info`` 注入。
 DOMAIN_INFO = {}
 
 # 各工具包的系统提示片段：打开该包时注入到 system。键为 path，与 DOMAIN_INFO 一致。
