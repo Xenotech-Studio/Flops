@@ -3411,8 +3411,11 @@ async def execute_tool(
     if handler:
         # 调用工具处理函数
         try:
-            # 统一调用协议：已迁移到 (arguments, ctx) 的工具走 _uhandler；
-            # 未迁移的仍走下面的历史 per-tool 分支（迁移完成后整块删除）。
+            # 统一调用协议：每个业务 handler 都以 (arguments, ctx) 形态被调用，
+            # dispatcher 不再持有任何具体工具的参数形状。迁移过的工具在注册表挂了
+            # 专用 _uhandler（产品侧 adapter，自行解包 arguments + 取业务上下文）；
+            # 其余工具用通用 kwargs_adapter 把「按 arguments 键名收 **kwargs」的
+            # handler 现场包成同一签名（含 stream_sink 按需注入）。
             ctx = ToolContext(
                 user_id=user_id,
                 conversation_id=conversation_id,
@@ -3423,18 +3426,9 @@ async def execute_tool(
                 flops_authorization=flops_authorization,
                 request_id=str(getattr(tool_call, "id", "") or "") or None,
             )
-            _uhandler = get_unified_handler(domain_hint, function_name)
-            # 根据工具类型传递参数
-            if _uhandler is not None:
-                result = await _uhandler(arguments, ctx)
-            else:
-                # 其他工具：arguments 为 dict 时按需注入 stream_sink
-                if isinstance(arguments, dict):
-                    kwargs = _kwargs_with_stream_sink(handler, dict(arguments), stream_sink)
-                    result = await handler(**kwargs)
-                else:
-                    result = await handler(arguments)
-            
+            _uhandler = get_unified_handler(domain_hint, function_name) or kwargs_adapter(handler)
+            result = await _uhandler(arguments, ctx)
+
             logger.info(f"工具执行成功: {function_name}, 结果: {result}")
             return result
         except Exception as e:
