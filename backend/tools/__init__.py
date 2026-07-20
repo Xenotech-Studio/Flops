@@ -320,26 +320,6 @@ except Exception:
     pass
 
 
-def _make_bg_trigger_logger() -> "logging.Logger":
-    """自主触发(executor 后台任务→空闲起 run)专用文件日志。
-    这条路跑在 executor WS 任务里，没有 session log 上下文，普通 logger 只到 stdout/终端、
-    排查不便；单独落 logs/bg_trigger.log，决策每步都记。"""
-    lg = logging.getLogger("flops.bg_trigger")
-    lg.setLevel(logging.INFO)
-    lg.propagate = False
-    if not lg.handlers:
-        try:
-            os.makedirs("logs", exist_ok=True)
-            h = logging.FileHandler(os.path.join("logs", "bg_trigger.log"), encoding="utf-8")
-            h.setFormatter(logging.Formatter("%(asctime)s %(message)s", datefmt="%Y-%m-%d %H:%M:%S"))
-            lg.addHandler(h)
-        except Exception:
-            pass
-    return lg
-
-
-_bg_trigger_log = _make_bg_trigger_logger()
-
 # ---------------------------------------------------------------------------
 # 卡死诊断探针：收到 SIGUSR1 时把"所有线程"的 Python 栈 dump 到日志。
 # 用途：事件循环被同步 CPU 任务/死循环钉满 100% CPU 时（症状=nginx connect()
