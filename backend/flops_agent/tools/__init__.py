@@ -5,6 +5,7 @@ TOOL_REGISTRY, catalog/prompt getters. Contains NO product copy
 (DOMAIN_INFO / PACKAGE_SYSTEM_PROMPTS live in the product repo and are
 injected at init time).
 """
+from .dispatch import dispatch_tool
 from .registry import (
     ToolContext,
     ToolRouter,
@@ -23,6 +24,7 @@ from .registry import (
 __all__ = [
     "ToolContext",
     "ToolRouter",
+    "dispatch_tool",
     "kwargs_adapter",
     "TOOL_REGISTRY",
     "register_tool",
