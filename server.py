@@ -405,6 +405,7 @@ from memory_system.steward import (
     resolve_memory_steward_requested_phases_sync,
     run_memory_steward_after_turn_sync,
 )
+from conversation_system.run_hooks import RunLifecycleHooks
 try:
     from common.proxy_config import (
         get_proxy_url as get_llm_proxy_url,
@@ -18774,33 +18775,29 @@ async def chat_stream(
                     f"[{request_id}] {get_time_offset(request_start_time)} "
                     f"context_compress repair 写回 Redis 失败: {_cc_save_err}"
                 )
-        _cc_sched = schedule_async_compaction_if_idle(
+        _hooks = RunLifecycleHooks(
+            conversation_store=_conversation_store,
+            redis_client_user=redis_client_user,
             user_id=user_id,
             conversation_id=conversation_id,
-            redis_client=redis_client_user,
-            redis_key=key,
-            main_model_id=main_model_for_compress,
-            primary_system_l1_chars=_primary_cc,
-            tools_schema_l1_chars=_tools_cc,
             request_id=request_id,
-            conversation_hint=conversation,
-        )
-        if _cc_sched in ("scheduled", "running"):
-            logger.info(
-                f"[{request_id}] {get_time_offset(request_start_time)} "
-                f"context_compress 异步状态: {_cc_sched}"
-            )
-        await await_context_compaction_if_past_hard_limit(
-            user_id=user_id,
-            conversation_id=conversation_id,
-            redis_client=redis_client_user,
-            redis_key=key,
+            request_start_time=request_start_time,
+            get_time_offset=get_time_offset,
+            pending_task_events_key=pending_task_events_key,
+            _drain_pending_task_events_into_messages=_drain_pending_task_events_into_messages,
+            _assistant_with_reasoning=_assistant_with_reasoning,
+            schedule_async_compaction_if_idle=schedule_async_compaction_if_idle,
+            await_context_compaction_if_past_hard_limit=await_context_compaction_if_past_hard_limit,
+            run_memory_steward_after_turn_sync=run_memory_steward_after_turn_sync,
+            _run_memory_steward_background_serialized=_run_memory_steward_background_serialized,
+            key=key,
+            primary_cc=_primary_cc,
+            tools_cc=_tools_cc,
+            main_model_for_compress=main_model_for_compress,
             conversation=conversation,
-            main_model_id=main_model_for_compress,
-            primary_system_l1_chars=_primary_cc,
-            tools_schema_l1_chars=_tools_cc,
-            request_id=request_id,
         )
+        await _hooks.await_compaction_pre_loop()
+        _hooks.schedule_compaction_pre_loop()
         messages = conversation.get("messages", messages)
 
         # Drain 后台任务完成事件：从上一回合到现在，这台执行端 / 这个会话累积的所有 task_finished
@@ -18959,17 +18956,6 @@ async def chat_stream(
                 if _last_call_meta:
                     d.setdefault("metadata", {})["llm"] = _last_call_meta
                 return d
-
-            def _persist_messages_after_interrupt() -> None:
-                try:
-                    _conversation_store.merge_meta(conversation, user_id, conversation_id)
-                    conversation["messages"] = messages
-                    conversation["updated_at"] = datetime.now().isoformat()
-                    _conversation_store.save(user_id, conversation_id, conversation)
-                except Exception as e:
-                    logger.error(
-                        f"[{request_id}] {get_time_offset(request_start_time)} 中断后保存对话到 Redis 失败: {e}"
-                    )
 
             model_for_user = get_conversation_model(user_id, conversation)
             usage_session = ConversationUsageTracker(MODEL_PRICE_REFERENCE)
@@ -19230,42 +19216,6 @@ async def chat_stream(
                         + "\n\n"
                     )
 
-                def _try_drain_task_events_at_turn_end(assistant_text, reasoning_text):
-                    """P1 修缝：回合收尾时若 pending_task_events 非空（典型场景：瞬退后台任务的
-                    task_finished 恰在"起它的 run 收尾"那一刻到达 → spawn 被 SKIP[run 还活着]、
-                    injection drain 又因 run 已结束不再触发 → 事件被孤儿化，agent 一直等不到唤醒），
-                    就把它们 drain 进来当穿插 + 续跑同 run（复用活跃 K_conv，不结束 run、不重新供钥）。
-                    返回 drain 的事件列表让调用点 yield task_event SSE + continue；空返回 None。"""
-                    if not redis_client_user:
-                        return None
-                    try:
-                        if int(redis_client_user.llen(pending_task_events_key(user_id, conversation_id)) or 0) <= 0:
-                            return None
-                    except Exception:
-                        return None
-                    # 收尾路径可能还没把当前 assistant 回合 append 进历史，先补上（与 send_queue 续跑一致）
-                    _last = messages[-1] if messages else None
-                    if not (isinstance(_last, dict) and _last.get("role") == "assistant" and not _last.get("tool_calls")):
-                        _amsg = _assistant_with_reasoning(assistant_text or "")
-                        messages.append(_amsg)
-                        llm_messages.append(_amsg)
-                    drained = _drain_pending_task_events_into_messages(
-                        user_id, conversation_id, messages, llm_messages=llm_messages
-                    )
-                    if not drained:
-                        return None
-                    try:
-                        conversation["messages"] = messages
-                        conversation["updated_at"] = datetime.now().isoformat()
-                        _conversation_store.save(user_id, conversation_id, conversation)
-                    except Exception as _e:
-                        logger.warning(f"[{request_id}] drain task_events at turn-end save failed: {_e}")
-                    logger.info(
-                        f"[{request_id}] {get_time_offset(request_start_time)} "
-                        f"回合收尾 drain {len(drained)} 条 task_event → 续跑同 run（复用 K_conv）"
-                    )
-                    return drained
-
                 # 工具调用循环（见 README How the system works）
                 _max_steps_label = "无限制" if MAX_STEPS < 0 else str(MAX_STEPS)
                 logger.info(
@@ -19292,7 +19242,7 @@ async def chat_stream(
                         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 对话被取消，结束当前响应")
                         messages.append({"role": "assistant", "content": _CHAT_INTERRUPT_MARK})
                         llm_messages.append({"role": "assistant", "content": _CHAT_INTERRUPT_MARK})
-                        _persist_messages_after_interrupt()
+                        _hooks.persist_after_interrupt(conversation, messages)
                         yield f"data: {json.dumps({'type': 'cancelled', 'done': True})}\n\n"
                         return
                     if MAX_STEPS < 0:
@@ -19889,13 +19839,13 @@ async def chat_stream(
                                     llm_messages.append(_tm)
                                 messages.append({"role": "assistant", "content": _CHAT_INTERRUPT_MARK})
                                 llm_messages.append({"role": "assistant", "content": _CHAT_INTERRUPT_MARK})
-                                _persist_messages_after_interrupt()
+                                _hooks.persist_after_interrupt(conversation, messages)
                             else:
                                 _body = (_te + "\n\n" + _CHAT_INTERRUPT_MARK) if _te else _CHAT_INTERRUPT_MARK
                                 _m_cancel = _assistant_with_reasoning(_body)
                                 messages.append(_m_cancel)
                                 llm_messages.append(_m_cancel)
-                                _persist_messages_after_interrupt()
+                                _hooks.persist_after_interrupt(conversation, messages)
 
                         # ── wire sanitize：按 DeepSeek 位置规则强清洗 ──
                         # 规则：tool 消息的 tool_call_id 必须匹配"紧邻前一条非 tool
@@ -20355,7 +20305,7 @@ async def chat_stream(
                         if tool_calls is None and stream_finish_reason == "stop":
                             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 流式已返回 finish_reason=stop，确认为纯文本响应，跳过非流式检查")
                             assistant_message = tool_message_content
-                            _te_turnend = _try_drain_task_events_at_turn_end(assistant_message, reasoning_message_content)
+                            _te_turnend = _hooks.try_drain_at_turn_end(conversation, messages, llm_messages, assistant_text=assistant_message, reasoning_text=reasoning_message_content)
                             if _te_turnend:
                                 for _te in _te_turnend:
                                     try:
@@ -20376,7 +20326,7 @@ async def chat_stream(
                         if tool_calls is None:
                             logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 流式未检测到工具调用，按纯文本响应结束")
                             assistant_message = tool_message_content or ""
-                            _te_turnend = _try_drain_task_events_at_turn_end(assistant_message, reasoning_message_content)
+                            _te_turnend = _hooks.try_drain_at_turn_end(conversation, messages, llm_messages, assistant_text=assistant_message, reasoning_text=reasoning_message_content)
                             if _te_turnend:
                                 for _te in _te_turnend:
                                     try:
@@ -20557,7 +20507,7 @@ async def chat_stream(
                                 llm_messages.append(_tm)
                             messages.append({"role": "assistant", "content": _CHAT_INTERRUPT_MARK})
                             llm_messages.append({"role": "assistant", "content": _CHAT_INTERRUPT_MARK})
-                            _persist_messages_after_interrupt()
+                            _hooks.persist_after_interrupt(conversation, messages)
 
                         # 本轮所有 tool_result 处理完后再合并注入一条 isMeta user(image_url part),
                         # 以免在多个 tool_result 之间插 user 违反 OpenAI 顺序协议。
@@ -21617,7 +21567,7 @@ async def chat_stream(
                                 pass
                         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 当前步骤已流式输出，长度: {len(assistant_message)} 字符")
                         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 工具调用循环结束，总步数: {step + 1}")
-                        _te_turnend = _try_drain_task_events_at_turn_end(assistant_message, reasoning_message_content)
+                        _te_turnend = _hooks.try_drain_at_turn_end(conversation, messages, llm_messages, assistant_text=assistant_message, reasoning_text=reasoning_message_content)
                         if _te_turnend:
                             for _te in _te_turnend:
                                 try:
@@ -21793,44 +21743,14 @@ async def chat_stream(
 
                     asyncio.create_task(_title_agent_bg(messages_for_title, _cur_title_for_bg))
 
-                # 记忆管理员 mini-agent：后台异步执行，不阻塞 SSE 结束（FLOPS_MEMORY_STEWARD=0 关闭）
-                if (os.getenv("FLOPS_MEMORY_STEWARD") or "1").strip().lower() not in (
-                    "0",
-                    "false",
-                    "off",
-                    "no",
-                ):
-                    _mem_agent_id = str(final_conversation.get("bound_agent_id") or "").strip() or _bound_agent
-                    _msgs_steward = [
-                        {
-                            "role": m["role"],
-                            "content": _extract_text_from_message_content(m.get("content") or ""),
-                        }
-                        for m in final_messages
-                        if m.get("role") in ("user", "assistant")
-                    ]
-                    if _mem_agent_id and _msgs_steward:
-                        _today_iso = datetime.now().date().isoformat()
-                        asyncio.create_task(
-                            _run_memory_steward_background_serialized(
-                                redis_client_user,
-                                user_id,
-                                key,
-                                chat_run_id,
-                                _mem_agent_id,
-                                _msgs_steward,
-                                model_for_user,
-                                request_id,
-                                request_start_time,
-                                _today_iso,
-                                get_time_offset,
-                                _conversation_id_from_conv_redis_key(key, user_id),
-                            )
-                        )
-                        logger.info(
-                            f"[{request_id}] {get_time_offset(request_start_time)} "
-                            "记忆 steward 已调度后台执行（不阻塞流式结束）"
-                        )
+                _hooks.schedule_memory_steward_post_loop(
+                    final_conversation=final_conversation,
+                    final_messages=final_messages,
+                    bound_agent=_bound_agent,
+                    model_for_user=model_for_user,
+                    chat_run_id=chat_run_id,
+                    _extract_text_from_message_content=_extract_text_from_message_content,
+                )
                 
                 # 单次 run 用量（本条 HTTP 请求），便于前端按轮展示；与 usage_stats 累计并存
                 try:
