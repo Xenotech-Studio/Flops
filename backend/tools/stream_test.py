@@ -139,3 +139,14 @@ TOOL_GENERATE_ARTICLE_TEST = {
         },
     },
 }
+
+
+# ── 本包元数据（tools.packages 发现汇总注入 registry）──
+PACKAGES = [
+    {
+        "path": "/tools/dev",
+        "name": "开发/测试工具包",
+        "description": "流式测试：generate_article_test 用迷你模型流式生成短文，typer_test 逐字输出，progress_test 进度条。用于验证工具结果流式协议。",
+        "system_prompt": "",
+    },
+]

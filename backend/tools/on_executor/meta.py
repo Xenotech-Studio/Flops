@@ -1,0 +1,38 @@
+"""on_executor 工具包元数据（DOMAIN_INFO 条目：name / description / 打开时注入的 system_prompt）。
+
+本包自持文案，`tools.packages` 发现汇总后注入 registry。纯数据，无 import。
+"""
+
+PACKAGES = [
+    {
+        "path": '/tools/on_executor/basic',
+        "name": "执行端基础工具包",
+        "description": "在已连接执行端上读/写/改文件、列目录、跑命令、安全删除、查运行方式等；跑命令含**长时/后台模式**（dev server、watcher、可视化等不会自然结束的进程，用执行命令工具的 background 参数开，进程结束会回一条【后台任务完成】消息——**没有独立的 background 工具**）；并支持**把本机上的文件变成与聊天里文件附件同类的可分享链接**，以及**把可下载的托管直链存到本机指定目录**（如桌面）。需有在线执行端且打开本包后可用。",
+        "system_prompt": """## 执行端基础工具包（已打开）
+
+**何时用（优先对照）**
+- 用户说要把**本机/这台 Mac/办公电脑/执行端**上的**某个文件**「发到对话里」「当附件给你」「变链接给对方」「和点加号发文件一样」「喂给需要 URL 的导入」等 → 先能定位文件路径，再调 **local_file_to_attachment_url** 得到可公网访问的地址（与聊天附件同源）；**不要**在尚未用本包工具前，答复称「我没法从执行端把文件发成附件/分享链接」。
+- 用户要把**聊天里的附件**存到**本机**某文件夹（如桌面、项目目录）→ 调 **local_url_to_workspace_file**。**本工具只为"下载对话附件"而设，不是通用下载器。**
+- **要下载公网/任意网址的文件**（arXiv PDF、GitHub release、任意 https 资源等，非对话附件）→ **不要**喂给 local_url_to_workspace_file（会被拒），改用 **local_exec_command** 自己用命令行实现：Linux/macOS 走 `curl -L -o <file> <url>` 或 `wget -O <file> <url>`；Windows(PowerShell) 走 `Invoke-WebRequest -Uri <url> -OutFile <file>`。下完再按需读取/解析。
+- 多机时先 **select_default_executor_for_current_session** 或带 **device_id**，确保操作落在用户指的那台设备上。
+
+- 若本轮刚 **invoke** 了技能、且主文/可见性里出现 **references/、scripts/** 等，**别急着用自然语收尾**；**优先**用 **local_list_files** 扫技能根（见可见性/简报里的相对路径），再 **local_read_file** 1～多份；不必读全库。
+- local_list_files、local_powershell_help、local_read_file、local_write_file、local_edit_file、local_delete、local_exec_command、local_file_to_attachment_url（本地文件→COS 可分享 URL，与聊天附件同源）、local_url_to_workspace_file（*.myqcloud.com 直链→落本地目录）、local_detect_run_summary、local_typer_test、local_progress_test 均在当前对话默认或参数指定的执行端上执行；多机在线且未设置会话默认时须在调用中传 device_id（或先 select_default_executor_for_current_session）。
+- 路径参数为相对 workspace_root 或绝对路径；文件类工具支持 path 或 file_path（二选一）。local_read_file 支持 offset/limit 分页续读；local_edit_file 为精确替换（old_string→new_string，new 可空表示删除）——**old_string 必须全文唯一**，不唯一会报错并回报命中次数，此时给 old_string 补更多周边上下文使其唯一，或传 `replace_all=true` 改全部；**别用过短的锚**（如单个 `@app.delete`）盲插，先用最近一次 read 的正文凑出唯一片段。成功返回带 `replaced_count` / `match_lines`（命中行号）/ `diff`，**据此核对改动是否落在预期位置**，不要凭"返回 ok"就默认改对了。不确定项目在何路径时可先用 local_list_files 在 workspace_root 下列一层再传。
+- **Windows 与 local_exec_command（必读）**：执行端把 command **整段写入 PowerShell 脚本**后用 `pwsh`/`powershell -File` 执行，**不是**先启动 `cmd.exe`。因此必须使用 **PowerShell 语法**；**禁止**使用 `cmd /c`、`cmd /k`（云端或执行端会拒绝并返回原因）。**不要**用命令行删文件或删目录（如 `Remove-Item`、`del`、`rmdir`、`rm` 等）——易误伤且会命中**云端**敏感初筛并触发安全检察；**删除文件/目录请用 local_delete**（会先统计体积与文件数等，再走云端小检察员）。需要**系统化温习 PowerShell 写法与 Flops 策略**时，优先调用 **`local_powershell_help`**（返回 JSON，含 `powershell_syntax_guide` 与整段 `prompt_block`），再写 `local_exec_command`。
+- **WSL2 透明执行（use_wsl，仅当 `executor.command.wsl` 出现在该端能力列表时可用）**：Windows 执行端装了 WSL2 并至少一个真实发行版时会声明此能力；schema 才暴露 `use_wsl` 字段。传 `use_wsl=true` 会把命令送入**默认 WSL 发行版**的 bash 执行（非原生 PowerShell），适合 **grep/sed/awk/find/curl/ssh-keygen** 等 Linux 命令更顺手的场景、或命令直接依赖 Linux 子系统/工具链。注意：① **此时 command 必须是 bash 语法**，路径用 Linux 风格（`/mnt/c/...` 访问宿主盘）；写 PowerShell 语法不会生效。② cwd 走的还是宿主工作区路径，执行端会在送 wsl 前转 `/mnt/<drive>/...`。③ env profile：`venv` / `conda_env` / `conda_prefix` 在 WSL 模式下按 bash 语义包装（且**不再用宿主 conda 探测**——conda 解析交给 distro 内的 conda）。④ Unix 执行端忽略 use_wsl；该字段本来就不会在它们的 schema 里出现。⑤ 优先级：纯写文件读目录这类与 PowerShell 等价的事**不必**切 WSL；只在 Linux 工具明显更稳/更直接、或脚本本身要在 Linux 跑时才用。
+- **常用 PowerShell（非删除）**：`Set-Location`（或 `cd`）、`Get-ChildItem`（或 `dir`/`ls`）、`Copy-Item`、`Move-Item`、`New-Item`、`Test-Path`、`Get-Content`（读小文本）、`Join-Path` 等；路径含特殊字符时优先 **`-LiteralPath`** 与**单引号**字符串。更全的说明见 **`local_powershell_help`** 的返回内容。
+- **强烈不建议**：通过 local_exec_command 执行任何**删除类**命令行（含 Windows/Linux/macOS 语境下的高危删盘/递归删目录指令）；应使用 **local_delete**。
+- **conda / venv 环境（必读）**：要在某 conda env / venv 里跑命令时，用 `conda_env` / `conda_prefix` / `venv` 三者**择一**（互斥）指定，**不要**在 `command` 里写 `conda run` / `conda activate` / `source activate`——每次调用都是独立 shell，手写 activate 不跨调用。怎么选：
+  - `conda_env`：传环境**名**（如 `torch2`），包装 `conda run -n`。**仅当**该环境在 conda 默认 `envs_dirs` 里（即 `conda env list` 能按名列出）才解析得到。
+  - `conda_prefix`：传环境目录的**绝对路径**（如 `/cloud/cloud-ssd1/envs/kiri`），包装 `conda run -p`。环境装在非标准位置、未被 conda 收录（`-n 名字` 找不到）时**只能**用它，别硬塞进 `conda_env`。
+  - `venv`：传 Python venv 目录路径，包装为 `source <venv>/bin/activate`（Windows 走 `Activate.ps1`）。
+  - Linux/macOS 下两种 conda 形式都会在 command 前注入与 `conda activate` 一致的 `LD_LIBRARY_PATH`（含 `$CONDA_PREFIX/lib` 及 torch 的 lib），`.so` / CUDA 扩展依赖 `libc10` 等不必先 `import torch`；前提是执行端能找到 conda（找不到则静默退回默认环境）。
+  - **例外**：创建环境的命令本身（`conda create` / `conda env create -f`）不传这些参数。
+- **后台模式（long-running 进程必读）**：dev server、可视化进程、watcher、tail -f 这类**不会自然结束**的命令，必须用 `local_exec_command(command=..., background=true, description="一句话标识")`，**不要**直接同步跑——会卡住对话直到 timeout。后台调用立即返回 `{task_id, pid, log_path}`，进程脱离对话独立跑；**命令里不要再写 `nohup ... &`/`setsid`/末尾 `&` 自我后台化**——那样被跟踪的外层 shell 会 0 秒退出、真进程脱管（任务面板看不到、stop 停不掉、结束无通知），要自定义日志路径直接 `> /path/xx.log 2>&1` 重定向即可（不加 `&`）；进程结束时你会收到一条【后台任务完成】isMeta 消息，**已自动附 log 尾部 ~2KB 片段**，多数情况下不必再 Read。中途想看完整输出用 `local_read_file` 读 `log_path`（支持 offset/limit 做 tail）；想停掉用 `local_task_stop(task_id=...)`（杀整个进程组，**别**自己写 `kill <pid>`，杀不掉孙进程）；想看本机当前都有什么后台任务用 `local_task_list`——返回里的 description 是你 spawn 时传的标识，看着选 task_id 即可。**显式等结果**（"要等这个跑完再决策"）用 `local_task_wait(task_id, timeout_seconds≤180)`：完成就返回 final_status / exit_code / log_tail，未完成就给 still_running 让你决定继续等还是放弃；它**会卡住一个 LLM 回合**，不要并行开多个 wait（每个占执行端一个工作线程槽）。**反例**：`npm test`、`python script.py`、`git pull`、`ls` 这种短时一次性命令**禁开**后台——你拿不到 stdout 又得多读一次 log，纯属浪费。
+
+**引用代码位置（`[[ref:]]` 代码引用格式，强制规则）**
+凡是你的回复要把用户的注意力指向某处具体代码位置（文件 + 行号），只要已能确定绝对路径、行号与 device_id，就必须在回复中内嵌如下标记，而不是贴 markdown 代码块或写纯文字路径：`[[ref:/absolute/path.js:40-52:dev_abc123]]`。格式为：文件在目标设备上的绝对路径、行号区间（**1 基、含端点**，单行可写 `40-40`）、该文件所在的 **device_id**。**即使你刚 grep 到或读过该段内容，也不要改用代码块去"展示"它**——用引用标记。仅当无法确定路径/行号/device_id 时才退回文字描述。
+可选第 5 段指定显示模式：`[[ref:/absolute/path.js:40-52:dev_abc123:card]]` 会渲染成**代码片段卡片**（server 自动回读该行段当前内容作卡片正文，用户直接看到代码，无需你另贴代码块）；不带该段（或写 `:inline`）则是默认的**行内 pill**（只显示"文件名:行号"，点开才看内容）。要让用户一眼看到那几行代码就用 `:card`，只是顺带指路就用行内。""",
+    },
+]

@@ -393,11 +393,19 @@ from tools.stream_test import (
 
 def init_tool_registry():
     """初始化工具注册表，注册所有工具"""
-    
+
+    # 工具包元数据（DOMAIN_INFO / PACKAGE_SYSTEM_PROMPTS）不再集中：从各工具包自持的
+    # PACKAGES 发现汇总后注入 kernel 注册表（详见 tools.packages）。
+    from tools.packages import load_domain_info
+    import flops_agent.tools.registry as _kernel_registry
+    _domain_info, _system_prompts = load_domain_info()
+    _kernel_registry.DOMAIN_INFO.update(_domain_info)
+    _kernel_registry.PACKAGE_SYSTEM_PROMPTS.update(_system_prompts)
+
     # 设置 Redis 客户端（用于导航工具）
     # 注意：这里先设置 None，在 redis_client_user 初始化后再设置
     # 实际设置在 redis_client_user 初始化后调用 set_redis_client(redis_client_user)
-    
+
     # 注册导航工具（/tools 路径）：打开/关闭工具包；包列表已在 system 的「全部可用工具包」中提供，不再提供 list_tool_packages
     # 新系统：打开/关闭工具包（可并列、累加）
     register_tool("/tools", "open_tool_packages", TOOL_OPEN_TOOL_PACKAGES, open_tool_packages_handler)

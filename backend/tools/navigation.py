@@ -323,3 +323,13 @@ TOOL_ASK_USER_QUESTION = {
         },
     },
 }
+
+
+# ── 本包元数据（tools.packages 发现汇总注入 registry）──
+PACKAGES = [
+    {
+        "path": "/tools",
+        "name": "工具导航",
+        "description": "工具包目录与包管理（打开/关闭工具包等）；以及按当前逻辑 agent 与对话从已存记忆中检索相关片段（简易关键词匹配，不需先打开子包）。",
+    },
+]
