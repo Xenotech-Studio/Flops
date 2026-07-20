@@ -861,3 +861,27 @@ async def memory_recall_handler(
 
 
 __all__ = ["memory_recall_handler"]
+
+# ── 工具 schema 常量（本模块 handler 的 function schema；从 tools/__init__.py 迁入）──
+TOOL_MEMORY_RECALL = {
+    "type": "function",
+    "function": {
+        "name": "memory_recall",
+        "description": "从当前逻辑 agent 的可检索记忆中查找与问句相关的内容（简易版：用小模型从问句抽取若干「检索词」与可选「按日」指令，再在各记忆块中做子串匹配/grep）。检索词覆盖长期 MEMORY、近期 MEMORY_RECENT、近若干日按日概括、以及本会话的对话级印象摘要。若拆解结果中含严格格式 @DATE:YYYY-MM-DD（公历 ISO），则额外直接返回该日的按日概括，并汇总该用户各会话中该日的对话级印象段落。也可用 url 与 query 二选一：传入 url 时不传 query，用于按「逻辑路径」直接打开某一记忆全文（与检索结果中的 source 字段一致，可带 flops-memory:// 前缀）。"
+        "【重要】仅使用 query 时，返回内容多为节选（grep 片段、按日概括、对话印象摘要等），非完整记忆正文。若要通读某一记忆文件全文，须另行调用本工具且仅传 url，值为前次检索结果中的 source（可带 flops-memory:// 前缀）；仅传 url 时返回该路径下完整正文。未来可升级为向量检索；若结果为空可换关键词或稍后再试。属根级工具，无需先打开其它工具包。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "与 url 二选一。用自然语言描述想回忆的内容或问题（一句即可）。返回多为节选；若要某文件全文请改用仅传 url。",
+                },
+                "url": {
+                    "type": "string",
+                    "description": "与 query 二选一。要通读的某一记忆文件的逻辑路径（与 memory_recall 命中里的 source 一致），例如 flops-memory://{agent_id}/MEMORY.md、…/MEMORY_RECENT.md、…/memory/2026-04-20.md，或 conversation:{conversation_id}/memory_impressions。传本参数时返回该路径完整正文；与仅 query 时的节选不同。",
+                },
+            },
+            "required": [],
+        },
+    },
+}

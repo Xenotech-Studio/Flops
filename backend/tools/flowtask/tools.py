@@ -1477,3 +1477,250 @@ async def get_tasks_handler(
             "error": f"获取任务失败: {str(e)}"
         }
 
+# ── 工具 schema 常量（本模块 handler 的 function schema；从 tools/__init__.py 迁入）──
+TOOL_GET_TASKS = {
+    "type": "function",
+    "function": {
+        "name": "get_tasks",
+        "description": "获取当前用户的任务列表。默认返回当前用户的所有任务（包括所有项目中的任务）。支持按日期和完成状态过滤。返回的每条任务中 id 为完整 UUID；若在 show_task_tree_in_project 树文本中只看到 8 位十六进制，那是同一 id 的缩写（无连字符十六进制前 8 位），FlowTask 服务端对多数「指向已有任务」的接口也接受这种前缀形式（全库唯一时）。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "year": {
+                    "type": "integer",
+                    "description": "年份（可选），用于按日期过滤任务。如果指定了 year，可以进一步指定 month 和 day。"
+                },
+                "month": {
+                    "type": "integer",
+                    "description": "月份 1-12（可选），必须与 year 一起使用。如果指定了 month，可以进一步指定 day。"
+                },
+                "day": {
+                    "type": "integer",
+                    "description": "日期 1-31（可选），必须与 month 和 year 一起使用。"
+                },
+                "done": {
+                    "type": "boolean",
+                    "description": "完成状态（可选）。True 表示只返回已完成的任务，False 表示只返回未完成的任务，不指定则返回所有任务。"
+                },
+                "date_field": {
+                    "type": "string",
+                    "description": "用于过滤的日期字段（可选，默认 'createddatetime'）。FlowTask 中 startdatetime=时段开始，enddatetime=截止/DDL（二者不可混用；查 DDL 必须用 enddatetime，勿用 startdatetime 代替）。创建时间用 createddatetime；最后编辑用 lastediteddatetime。可选值：createddatetime、startdatetime、enddatetime、lastediteddatetime。",
+                    "enum": ["createddatetime", "startdatetime", "enddatetime", "lastediteddatetime"]
+                }
+            },
+            "required": []
+        }
+    }
+}
+
+TOOL_LIST_FLOWTASK_PROJECTS = {
+    "type": "function",
+    "function": {
+        "name": "list_flowtask_projects",
+        "description": "列出当前用户在 FlowTask 中的全部项目（id、名称、是否已归档）。列表中始终含默认个人项目：project_id 为「登录用户 id + _personal」（例 steven → steven_personal）；无需创建、不可删除，适合个人规划与杂务。查看任务树时先取 project_id 再调用 show_task_tree_in_project。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "include_archived": {
+                    "type": "boolean",
+                    "description": "是否包含已归档项目，默认 false。",
+                }
+            },
+            "required": [],
+        },
+    },
+}
+
+TOOL_SHOW_TASK_TREE_IN_PROJECT = {
+    "type": "function",
+    "function": {
+        "name": "show_task_tree_in_project",
+        "description": "展示指定 FlowTask 项目内的任务层次结构，文本格式类似 Linux tree（├── / └── / │）。层级与画布主父（primaryParentId / childrenId）一致。FlowTask 中子相对父的语义是「前置」：子任务应先推进，再收束到父所代表的阶段/目标；读树时可理解为从具体事项逐步走向最终要达成的结果（详见 Planning 包系统说明）。可折叠且已折叠的里程碑类节点（milestone、chore_area、periodic 等）不展开子树，仅一行提示「共 N 条子内容已折叠」；其 childrenId 子图内的节点也不会在树中其它位置重复列出。默认括号里的任务 id **不是完整 id**：仅为完整 UUID 去掉连字符后的**前 8 位十六进制**（省上下文）；完整 id 为 36 字符 UUID。多数 FlowTask「指向已有任务」的接口支持用**任意长度的十六进制前缀**代替完整 id（全库唯一即可）；若前缀冲突服务端会报歧义，此时设 full_task_ids=true 查看完整 UUID 或加长前缀。详见已打开的 Planning 工具包系统说明。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "project_id": {
+                    "type": "string",
+                    "description": "项目 ID。可先调用 list_flowtask_projects 获取。",
+                },
+                "full_task_ids": {
+                    "type": "boolean",
+                    "description": "为 true 时在树中显示完整任务 UUID（前缀冲突或必须复制整 id 时用）；默认 false 为 8 位缩写（非完整 id，含义见工具说明与 Planning 包系统提示）。",
+                },
+                "include_task_fields": {
+                    "type": "array",
+                    "items": {
+                        "type": "string",
+                        "enum": sorted(TASK_TREE_EXTRA_FIELD_KEYS),
+                    },
+                    "description": "可选。每项任务行末尾追加展示的字段（多选，顺序即输出顺序）。startdatetime 仅=时段/区间开始（非 DDL）；enddatetime=截止/DDL（与 start 不可混用，见 Planning 包系统说明）。还可选：lastediteddatetime、createddatetime、completed_time、priority、note、type、doing（仅进行中显示）、acceptance_status、creator、users。done_quality 已弃用，映射为 acceptance_status。",
+                },
+            },
+            "required": ["project_id"],
+        },
+    },
+}
+
+TOOL_CREATE_TASK = {
+    "type": "function",
+    "function": {
+        "name": "create_task",
+        "description": "在指定 FlowTask 项目下新建一个任务。新任务必须有归属，绝不裸建根节点——优先挂到对应目标/里程碑下；杂物挂到「杂项」「其他琐事」等兜底节点；归属不明时列出候选父节点请用户拍板。支持在父子之间中插（existing_child_id）。颗粒度铁律：单任务 1–4 小时可做完，更大的拆成子任务，更小的琐碎步骤写进 note。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "project_id": {
+                    "type": "string",
+                    "description": "目标项目 ID（必填）。可先调用 list_flowtask_projects 获取。",
+                },
+                "title": {
+                    "type": "string",
+                    "description": "任务标题（必填）。简洁、可执行——一眼就知道该干什么。",
+                },
+                "parent_task_id": {
+                    "type": "string",
+                    "description": "此任务所支撑的父任务 ID（必填——任务应有归属）。查 show_task_tree_in_project 找合适的里程碑或下游任务作为父节点。若确实没有合适的父任务，才可省略并接受 warning。",
+                },
+                "existing_child_id": {
+                    "type": "string",
+                    "description": "已有的子任务 ID（可选）。若传了新任务将插在 parent_task_id 和 existing_child_id 之间（父→新→原子），实现父子间中插。须与 parent_task_id 同项目。",
+                },
+                "note": {
+                    "type": "string",
+                    "description": "任务描述/备注（可选）。适合记录小步骤、参考信息、注意事项等，避免为琐碎细节单独建任务节点。",
+                },
+                "priority": {
+                    "type": "string",
+                    "description": "优先级（可选）。high / medium / low。",
+                    "enum": ["high", "medium", "low"],
+                },
+                "type": {
+                    "type": "string",
+                    "description": "任务类型（可选）。默认 task；milestone 为周~月级阶段目标。",
+                    "enum": ["task", "milestone"],
+                },
+                "end_datetime": {
+                    "type": "string",
+                    "description": "截止/DDL（可选）。ISO 格式如 2026-07-01T18:00:00Z。对应 FlowTask 的 enddatetime（勿与 startdatetime 混淆）。",
+                },
+                "files": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "url": {"type": "string", "description": "文件 URL（支持对话附件 COS 直链）"},
+                            "name": {"type": "string", "description": "文件名"},
+                        },
+                        "required": ["url", "name"],
+                    },
+                    "description": "附件列表（可选）。handler 会将 URL 转存为持久链接再写入。",
+                },
+                "unorganized": {
+                    "type": "boolean",
+                    "description": "是否放入未整理区（可选）。仅当画布内确实无合适父节点且用户确认后才设 true。",
+                },
+            },
+            "required": ["project_id", "title"],
+        },
+    },
+}
+
+TOOL_UPDATE_TASK = {
+    "type": "function",
+    "function": {
+        "name": "update_task",
+        "description": "更新一条已有任务的多字段。只改传入的，未传不变。done=true 时自动补 completed_time，done=false 清空；也可用 completed_time 指定/补记具体完成时间（可单独传，不必同时传 done）。不可改 project_id/users（跨项目用 move_task_to_project）。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "task_id": {
+                    "type": "string",
+                    "description": "要更新的任务 ID（必填）。完整 UUID 或前 8 位十六进制前缀均可（全库唯一时）。",
+                },
+                "title": {
+                    "type": "string",
+                    "description": "新标题（可选）。",
+                },
+                "note": {
+                    "type": "string",
+                    "description": "新备注（可选）。",
+                },
+                "done": {
+                    "type": "boolean",
+                    "description": "完成状态（可选）。true 标记完成并自动记完成时间，false 重开（清空完成时间）。",
+                },
+                "completed_time": {
+                    "type": "string",
+                    "description": "完成时间（可选）。ISO 格式。用于补记/修正实际完成日期；可单独传（不必同时传 done），与 done=true 同传时以此为准（覆盖当前时间）。",
+                },
+                "acceptance_status": {
+                    "type": "string",
+                    "description": "验收状态（可选）。仅对已完成任务有意义：reviewing=待验收、done=完全完成、wasted=浪费/白干。标记任务完成时若已确认成果，可一并传 acceptance_status=done，否则默认停留在待验收。",
+                    "enum": ["reviewing", "done", "wasted"],
+                },
+                "priority": {
+                    "type": "string",
+                    "description": "优先级（可选）。high / medium / low。",
+                    "enum": ["high", "medium", "low"],
+                },
+                "end_datetime": {
+                    "type": "string",
+                    "description": "截止/DDL（可选）。ISO 格式。",
+                },
+                "files": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "url": {"type": "string"},
+                            "name": {"type": "string"},
+                        },
+                        "required": ["url", "name"],
+                    },
+                    "description": "附件列表（可选）。传 files 整体替换附件列表。",
+                },
+            },
+            "required": ["task_id"],
+        },
+    },
+}
+
+TOOL_MOVE_TASK_TO_PROJECT = {
+    "type": "function",
+    "function": {
+        "name": "move_task_to_project",
+        "description": "把任务（含子树）整体移到另一个项目下。源和目标都需是当前用户有权操作的项目。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "task_id": {
+                    "type": "string",
+                    "description": "要移动的任务 ID（必填）。",
+                },
+                "target_project_id": {
+                    "type": "string",
+                    "description": "目标项目 ID（必填）。",
+                },
+            },
+            "required": ["task_id", "target_project_id"],
+        },
+    },
+}
+
+TOOL_DELETE_TASK = {
+    "type": "function",
+    "function": {
+        "name": "delete_task",
+        "description": "删除一条任务，**级联删除整棵子树**——破坏性操作，务必先确认影响范围。默认软删（可恢复至 Last-deleted area）。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "task_id": {
+                    "type": "string",
+                    "description": "要删除的任务 ID（必填）。",
+                },
+            },
+            "required": ["task_id"],
+        },
+    },
+}

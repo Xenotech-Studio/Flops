@@ -5,6 +5,9 @@ from .tools import (
     read_page_subagent_handler,
     multi_web_search_handler,
     web_search_handler,
+    TOOL_SEARCH_ENGINE,
+    TOOL_READ_PAGE_SUBAGENT,
+    TOOL_READ_PAGE_RAW,
 )
 
 # 兼容旧 import 名
@@ -21,4 +24,7 @@ __all__ = [
     "goal_reading_handler",
     "fetch_pages_plain_text_handler",
     "extract_search_results_via_llm",
+    "TOOL_SEARCH_ENGINE",
+    "TOOL_READ_PAGE_SUBAGENT",
+    "TOOL_READ_PAGE_RAW",
 ]

@@ -94,3 +94,48 @@ async def generate_article_test_handler(
     except Exception as e:
         return {"success": False, "error": str(e), "stdout": full_text}
     return {"success": True, "stdout": full_text, "topic": topic}
+
+# ── 工具 schema 常量（本模块 handler 的 function schema；从 tools/__init__.py 迁入）──
+TOOL_TYPER_TEST = {
+    "type": "function",
+    "function": {
+        "name": "typer_test",
+        "description": "【测试】在服务端模拟打字机效果：逐字输出 message，用于验证工具结果流式输出。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "message": {"type": "string", "description": "要逐字输出的内容", "default": ""},
+                "delay_per_char": {"type": "number", "description": "每字间隔秒数", "default": 0.05},
+            },
+        },
+    },
+}
+
+TOOL_PROGRESS_TEST = {
+    "type": "function",
+    "function": {
+        "name": "progress_test",
+        "description": "【测试】在服务端模拟进度条：步进 total 步，每步 delay 秒，用于验证工具结果流式更新（set 字段）。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "total": {"type": "integer", "description": "总步数", "default": 10},
+                "delay": {"type": "number", "description": "每步间隔秒数", "default": 0.3},
+            },
+        },
+    },
+}
+
+TOOL_GENERATE_ARTICLE_TEST = {
+    "type": "function",
+    "function": {
+        "name": "generate_article_test",
+        "description": "【测试】用迷你小模型根据主题流式生成一篇短文（200～400 字），结果通过流式输出推给前端。可与 typer_test 配合：先调本工具生成文章，再调 typer_test 用打字机效果逐字输出。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "topic": {"type": "string", "description": "文章主题或简短要求，例如「春天的公园」「介绍 Python」；不传则随机写一篇。"},
+            },
+        },
+    },
+}

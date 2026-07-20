@@ -203,3 +203,123 @@ async def select_default_executor_for_current_session_handler(
         }
     )
 
+# ── 工具 schema 常量（本模块 handler 的 function schema；从 tools/__init__.py 迁入）──
+TOOL_OPEN_TOOL_PACKAGES = {
+    "type": "function",
+    "function": {
+        "name": "open_tool_packages",
+        "description": "打开一个或多个工具包（累加）。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "package_paths": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "要打开的工具包路径列表，例如 ['/tools/general','/tools/planning']（Planning 工具包）",
+                }
+            },
+            "required": ["package_paths"],
+        },
+    },
+}
+
+TOOL_CLOSE_TOOL_PACKAGES = {
+    "type": "function",
+    "function": {
+        "name": "close_tool_packages",
+        "description": "关闭一个或多个工具包。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "package_paths": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "要关闭的工具包路径列表",
+                }
+            },
+            "required": ["package_paths"],
+        },
+    },
+}
+
+TOOL_SELECT_DEFAULT_EXECUTOR_FOR_CURRENT_SESSION = {
+    "type": "function",
+    "function": {
+        "name": "select_default_executor_for_current_session",
+        "description": "设置「当前对话的默认执行端」（device_id）。新对话初始未选择；执行 local_*、install_skill_on_executor、invoke_skill_on_executor、list_workspace_skills_on_executor 需要目标端时，多机在线且未传 device_id 前应先调用本工具或显式传 device_id。search_skills_on_registry / list_hot_skills_on_registry / get_skill_detail_from_registry 为纯服务端查 registry，不依赖执行端。参数须为运行时简报中在线执行端的 device_id。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "device_id": {
+                    "type": "string",
+                    "description": "目标执行端 device_id（与简报中「在线执行端」列表一致）。",
+                }
+            },
+            "required": ["device_id"],
+        },
+    },
+}
+
+TOOL_READ_IMAGE = {
+    "type": "function",
+    "function": {
+        "name": "read_image",
+        "description": "让我（通过一个具备视觉能力的模型）查看某张图片并回答你的提问。"
+        "当前对话模型看不到图片本身——消息里的图片会显示为占位文案，其中带有该图的直链（url）。"
+        "把那个 url 原样传进来，并用 question 说清你想了解什么（如「图里有什么？」「这张表格第三列的数据是什么？」）。"
+        "本工具单轮调用即返回文字答案；一次只看一张图，多张图分多次调用。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "url": {
+                    "type": "string",
+                    "description": "要查看的图片直链，从消息中该图的占位文案里原样复制（形如 https://xxx.myqcloud.com/...）。",
+                },
+                "question": {
+                    "type": "string",
+                    "description": "针对这张图片的自然语言提问（想了解/提取的内容）。",
+                },
+            },
+            "required": ["url", "question"],
+        },
+    },
+}
+
+TOOL_ASK_USER_QUESTION = {
+    "type": "function",
+    "function": {
+        "name": "ask_user_question",
+        "description": "向用户提一个或多个**带明确选项**的问题，让用户单选/多选做决定（前端会渲染成可点击的选项按钮）。当你确实需要用户在若干清楚的备选项里拍板、且自己不宜替他决定时使用（如方案 A/B/C、是否继续某破坏性操作的几种处理、在多个候选会话/文件里选一个）。**这是一个会阻塞、返回用户答案的普通工具**：调用后本轮会暂停等用户点选（不结束本轮），用户选完后其选择作为本工具的返回值 answers 回到你这里，你随即在**同一轮**据此继续——无需也不要新开轮次或重复提问。能合理自行假设推进的就别问；问就一次性把该问的都问清。属根级工具，无需先打开工具包。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "questions": {
+                    "type": "array",
+                    "description": "1~4 个问题。每个问题含 question(问题文本)、header(≤12 字短标签)、multiSelect(是否多选)、options(2~4 个备选，每个 {label, description})。",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "question": {"type": "string", "description": "问题文本。"},
+                            "header": {"type": "string", "description": "很短的标签（≤12 字），如「部署方案」。"},
+                            "multiSelect": {"type": "boolean", "description": "是否允许多选。默认单选。"},
+                            "options": {
+                                "type": "array",
+                                "description": "2~4 个备选项。",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "label": {"type": "string", "description": "选项简短文字（用户会看到并点选）。"},
+                                        "description": {"type": "string", "description": "该选项的简要说明/含义/取舍。"},
+                                    },
+                                    "required": ["label"],
+                                },
+                            },
+                        },
+                        "required": ["question", "options"],
+                    },
+                }
+            },
+            "required": ["questions"],
+        },
+    },
+}
