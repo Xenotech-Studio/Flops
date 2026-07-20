@@ -145,6 +145,7 @@ from tool_system.registry import (
     TOOL_REGISTRY,
     DOMAIN_INFO,
     ToolContext,
+    ToolRouter,
     register_unified_handler,
     get_unified_handler,
     kwargs_adapter,
@@ -3276,6 +3277,33 @@ async def _execute_via_executor(
     _augment_local_result_with_executor(result, function_name, user_id, active_device_id)
     return result
 
+class _ExecutorToolRouter:
+    """产品侧 ``ToolRouter`` 实现：执行端路由判定 + 整体委托给 ``_execute_via_executor``。
+
+    kernel dispatcher 只认 ``is_executor_routed`` / ``dispatch_to_executor`` 两个方法；
+    执行端路由的 ~40 个 helper（WS 协议、设备发现/能力校验、skill/subagent prep、
+    敏感命令扫描、run_tool 下发与流式中继、resume 兜底等）全部藏在
+    ``_execute_via_executor`` 内，不进 kernel。
+    """
+
+    def is_executor_routed(self, function_name: str) -> bool:
+        return _is_local_executor_routed_tool(function_name)
+
+    async def dispatch_to_executor(self, tool_call, arguments, ctx: ToolContext):
+        return await _execute_via_executor(
+            tool_call,
+            function_name=ctx.function_name,
+            arguments=arguments,
+            tool_domains=ctx.tool_domains,
+            user_id=ctx.user_id,
+            conversation_id=ctx.conversation_id,
+            stream_sink=ctx.stream_sink,
+        )
+
+
+_executor_tool_router: ToolRouter = _ExecutorToolRouter()
+
+
 async def execute_tool(
     tool_call,
     *,
@@ -3377,19 +3405,21 @@ async def execute_tool(
         if function_name == "invoke_skill":
             return _handle_invoke_skill(user_id, conversation_id, arguments)
 
-    # local_* 与 install_skill_on_executor 通过本地执行器路由，不在云端直接执行
-    # local_* 与 install_skill_on_executor 等执行端路由工具：整体委托给 _execute_via_executor（必然 return）
-    if _is_local_executor_routed_tool(function_name):
-        return await _execute_via_executor(
-            tool_call,
-            function_name=function_name,
-            arguments=arguments,
-            tool_domains=tool_domains,
-            user_id=user_id,
-            conversation_id=conversation_id,
-            stream_sink=stream_sink,
-        )
+    # 协议级 ctx（executor 路由与注册表 dispatch 共用同一个）
+    ctx = ToolContext(
+        user_id=user_id,
+        conversation_id=conversation_id,
+        function_name=function_name,
+        tool_domains=tool_domains,
+        client_ip=client_ip,
+        stream_sink=stream_sink,
+        flops_authorization=flops_authorization,
+        request_id=str(getattr(tool_call, "id", "") or "") or None,
+    )
 
+    # 执行端路由工具：经 ToolRouter 委托给产品实现（必然 return，不落注册表）
+    if _executor_tool_router.is_executor_routed(function_name):
+        return await _executor_tool_router.dispatch_to_executor(tool_call, arguments, ctx)
 
     # 非「执行端路由」工具走注册表
     # （local_* / install_skill_on_executor / invoke_skill_on_executor 在上面已 return，不会到这里）
@@ -3443,17 +3473,7 @@ async def execute_tool(
             # dispatcher 不再持有任何具体工具的参数形状。迁移过的工具在注册表挂了
             # 专用 _uhandler（产品侧 adapter，自行解包 arguments + 取业务上下文）；
             # 其余工具用通用 kwargs_adapter 把「按 arguments 键名收 **kwargs」的
-            # handler 现场包成同一签名（含 stream_sink 按需注入）。
-            ctx = ToolContext(
-                user_id=user_id,
-                conversation_id=conversation_id,
-                function_name=function_name,
-                tool_domains=tool_domains,
-                client_ip=client_ip,
-                stream_sink=stream_sink,
-                flops_authorization=flops_authorization,
-                request_id=str(getattr(tool_call, "id", "") or "") or None,
-            )
+            # handler 现场包成同一签名（含 stream_sink 按需注入）。ctx 见上方（executor 路由前构造）。
             _uhandler = get_unified_handler(domain_hint, function_name) or kwargs_adapter(handler)
             result = await _uhandler(arguments, ctx)
 
