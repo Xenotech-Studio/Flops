@@ -3427,40 +3427,6 @@ async def execute_tool(
             # 根据工具类型传递参数
             if _uhandler is not None:
                 result = await _uhandler(arguments, ctx)
-            elif function_name == "generate_article_test":
-                topic = (arguments.get("topic") or arguments.get("prompt") or "") if isinstance(arguments, dict) else ""
-                model_id = (arguments.get("model_id") or "").strip() or _get_article_gen_model_for_user(user_id)
-                api_key = _get_litellm_api_key(model_id)
-                result = await generate_article_test_handler(
-                    topic=topic, stream_sink=stream_sink, model_id=model_id, api_key=api_key
-                )
-            elif function_name.startswith("sync_"):
-                # 飞书同步工具：base_url/auth_header 转发到 flowdoc-server 的 /api/feishu/sync/*
-                # （见 tools/feishu_sync/client.py），与 flowbase / paper 工具同构。推送时正文由
-                # 服务端从该文档导出 Markdown（crawl_export_doc），无需手动提供。
-                fs_base_url, fs_auth_header = _get_flowdoc_config(
-                    user_id, conversation_id, flops_authorization=flops_authorization
-                )
-                result = await execute_sync_tool(
-                    function_name,
-                    arguments if isinstance(arguments, dict) else {},
-                    base_url=fs_base_url,
-                    auth_header=fs_auth_header,
-                )
-            elif function_name.startswith("flowbase_"):
-                # FlowBase 数据工具：owner_user_id（=user_id）做归属校验；base_url/auth_header
-                # 是访问 FlowBase 后端（在 flowdoc-server，/api/base/*）的传输凭证——所有操作都
-                # 经它走 HTTP（见 tools/flowbase/client.py），与 paper 工具同构。
-                fb_base_url, fb_auth_header = _get_flowdoc_config(
-                    user_id, conversation_id, flops_authorization=flops_authorization
-                )
-                result = await execute_flowbase_tool(
-                    function_name,
-                    arguments if isinstance(arguments, dict) else {},
-                    owner_user_id=user_id,
-                    base_url=fb_base_url,
-                    auth_header=fb_auth_header,
-                )
             else:
                 # 其他工具：arguments 为 dict 时按需注入 stream_sink
                 if isinstance(arguments, dict):
@@ -9089,6 +9055,59 @@ for _dom, _name, _adapter in [
     ("/tools/dev", "progress_test", _u_progress_test),
 ]:
     register_unified_handler(_dom, _name, _adapter)
+
+
+# ── helper-dependent tools（generate_article_test + sync_/flowbase_ 前缀族）──────
+async def _u_generate_article_test(arguments, ctx):
+    topic = (arguments.get("topic") or arguments.get("prompt") or "") if isinstance(arguments, dict) else ""
+    model_id = (arguments.get("model_id") or "").strip() or _get_article_gen_model_for_user(ctx.user_id)
+    api_key = _get_litellm_api_key(model_id)
+    return await generate_article_test_handler(
+        topic=topic, stream_sink=ctx.stream_sink, model_id=model_id, api_key=api_key
+    )
+
+
+async def _u_sync(arguments, ctx):
+    # 飞书同步工具：base_url/auth_header 转发到 flowdoc-server 的 /api/feishu/sync/*
+    # （见 tools/feishu_sync/client.py），与 flowbase / paper 工具同构。推送时正文由
+    # 服务端从该文档导出 Markdown（crawl_export_doc），无需手动提供。
+    fs_base_url, fs_auth_header = _get_flowdoc_config(
+        ctx.user_id, ctx.conversation_id, flops_authorization=ctx.flops_authorization
+    )
+    return await execute_sync_tool(
+        ctx.function_name,
+        arguments if isinstance(arguments, dict) else {},
+        base_url=fs_base_url,
+        auth_header=fs_auth_header,
+    )
+
+
+async def _u_flowbase(arguments, ctx):
+    # FlowBase 数据工具：owner_user_id（=user_id）做归属校验；base_url/auth_header
+    # 是访问 FlowBase 后端（在 flowdoc-server，/api/base/*）的传输凭证——所有操作都
+    # 经它走 HTTP（见 tools/flowbase/client.py），与 paper 工具同构。
+    fb_base_url, fb_auth_header = _get_flowdoc_config(
+        ctx.user_id, ctx.conversation_id, flops_authorization=ctx.flops_authorization
+    )
+    return await execute_flowbase_tool(
+        ctx.function_name,
+        arguments if isinstance(arguments, dict) else {},
+        owner_user_id=ctx.user_id,
+        base_url=fb_base_url,
+        auth_header=fb_auth_header,
+    )
+
+
+register_unified_handler("/tools/dev", "generate_article_test", _u_generate_article_test)
+# sync_* / flowbase_* 是前缀族（各自多个已注册工具名），共用一个 adapter，逐个已注册工具挂上：
+for _dom, _defs in list(TOOL_REGISTRY.items()):
+    if not isinstance(_defs, dict):
+        continue
+    for _tn in list(_defs.keys()):
+        if _tn.startswith("sync_"):
+            register_unified_handler(_dom, _tn, _u_sync)
+        elif _tn.startswith("flowbase_"):
+            register_unified_handler(_dom, _tn, _u_flowbase)
 
 def _project_local_exec_command_tool_for_caps(
     tool: Dict[str, Any],
