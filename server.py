@@ -416,6 +416,7 @@ from conversation_system.run_hooks import RunLifecycleHooks
 from conversation_system.interrupt_helpers import apply_resume_user_interaction
 from conversation_system import regenerate_prep as _regen_prep
 from llm_system import error_reporting as _err_report
+from conversation_system import run_finalize as _run_finalize
 try:
     from common.proxy_config import (
         get_proxy_url as get_llm_proxy_url,
@@ -4451,19 +4452,7 @@ def _build_chatv2_driver(
         reasoning_started_ts = _ks.get("reasoning_started_ts")
         reasoning_ended_ts = _ks.get("reasoning_ended_ts")
         _last_call_meta = _ks.get("last_call_meta")
-        # 内核循环把每步 assistant 轮都 append 了（含纯文本尾轮）；而下面这段
-        # 收尾整形是从内联原样搬来的 —— 内联在循环里只 append 带 tool_calls 的轮，
-        # 纯文本尾轮留给收尾。故先摘掉内核多加的那条，让状态与内联一致再走同一套逻辑。
-        # 非 continue_agent 时收尾走"覆盖同值"分支，多加一条看不出差异（被掩盖）；
-        # continue_agent 走"追加"分支，不摘就会把续写拼两遍并多留一条消息。
-        if messages and isinstance(messages[-1], dict):
-            _tail = messages[-1]
-            if (
-                _tail.get("role") == "assistant"
-                and not _tail.get("tool_calls")
-                and _tail.get("run_id") == chat_run_id
-            ):
-                messages.pop()
+        _run_finalize.drop_kernel_appended_tail(messages, chat_run_id)
         try:
             _merged = _conversation_store.load(user_id, conversation_id)
             if _merged:
@@ -4473,24 +4462,15 @@ def _build_chatv2_driver(
         except Exception as e:
             logger.warning(f"[{request_id}] {get_time_offset(request_start_time)} 重新加载对话失败，使用内存中的 conversation: {e}")
         final_messages = messages
-        if assistant_message or (reasoning_message_content or "").strip():
-            if final_messages and final_messages[-1].get("role") == "assistant" and final_messages[-1].get("tool_calls"):
-                final_messages.append(_assistant_with_reasoning(assistant_message or ""))
-            elif not final_messages or final_messages[-1].get("role") != "assistant" or final_messages[-1].get("tool_calls"):
-                final_messages.append(_assistant_with_reasoning(assistant_message or ""))
-            elif final_messages[-1].get("role") == "assistant" and not final_messages[-1].get("tool_calls"):
-                if continue_agent:
-                    _prev = final_messages[-1].get("content") or ""
-                    final_messages[-1]["content"] = _prev + (assistant_message or "")
-                else:
-                    final_messages[-1]["content"] = assistant_message
-                _r = (reasoning_message_content or "").strip()
-                if _r:
-                    final_messages[-1]["reasoning_content"] = reasoning_message_content
-                elif "reasoning_content" in final_messages[-1]:
-                    del final_messages[-1]["reasoning_content"]
-                if _last_call_meta:
-                    final_messages[-1].setdefault("metadata", {})["llm"] = _last_call_meta
+        _landed = _run_finalize.land_final_assistant_message(
+            final_messages,
+            text=assistant_message,
+            reasoning=reasoning_message_content,
+            call_meta=_last_call_meta,
+            continue_agent=continue_agent,
+            build_message=_assistant_with_reasoning,
+        )
+        logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 最终 assistant 落位: {_landed}")
         # [[ref:path:start-end:deviceId]] → 可点击 <flops_ref> 引用块
         # （仅纯文本 assistant 尾条；写库前展开。inline 17568 等价）
         try:
@@ -4519,22 +4499,9 @@ def _build_chatv2_driver(
         except Exception as _ue:
             logger.warning(f"[{request_id}] {get_time_offset(request_start_time)} 合并 usage_stats 失败: {_ue}", exc_info=False)
         _conversation_store.save(user_id, conversation_id, final_conversation)
-        # 标题 agent（后台）：与 inline 16419-16492 同判定
-        _messages_for_title = [
-            {"role": m["role"], "content": _extract_text_from_message_content(m.get("content") or "")}
-            for m in final_messages
-            if m.get("role") in ("user", "assistant")
-        ]
-        _fork_meta = final_conversation.get("forked_from")
-        _fork_skip = False
-        if isinstance(_fork_meta, dict):
-            _base_cnt = int(_fork_meta.get("user_msg_count_at_fork") or 0)
-            _cur_cnt = sum(1 for m in final_messages if m.get("role") == "user")
-            if _cur_cnt - _base_cnt < 3:
-                _fork_skip = True
-        if final_conversation.get("title_user_set") or _fork_skip or not _messages_for_title:
-            pass
-        else:
+        # 标题 agent（后台）：触发条件见 run_finalize.should_run_title_agent
+        if _run_finalize.should_run_title_agent(final_conversation, final_messages):
+            _messages_for_title = _run_finalize.build_title_agent_input(final_messages)
             _cur_title = (final_conversation.get("title") or "").strip() or "新对话"
 
             async def _k_title_bg(_msgs, _cur):
