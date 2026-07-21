@@ -37,9 +37,10 @@ from __future__ import annotations
 import json
 import logging
 import uuid
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Mapping, Optional
 
 from . import events as _ev
+from .database import sync_session
 from .execution import Run, RunStatus
 from .interaction import UNSET, Interaction, InteractionKind, StepPlan
 from .loop import (
@@ -82,6 +83,10 @@ class Runner:
         """非空表示这一轮停在了「等用户拍板」处，终态为 ``SUSPENDED``。"""
         self.stopped_reason = ""
         """``plan_step`` 决定就此结束时的原因。"""
+        self.revision = 0
+        """历史修订号，每次落库自增（随 HistoryChanged 发给客户端）。"""
+        self.keys: Optional[Mapping] = None
+        """本轮的解密密钥（零知识加密下由请求带入，内核只透传）。"""
         self._schemas, self._fn_map = _normalize_tools(runtime.tools or [])
 
     # ── 便捷访问 ─────────────────────────────────────────────────────────────
@@ -183,8 +188,10 @@ class Runner:
                 return False
             if not await self.handle_tool_call(index, call):
                 return True                # 挂起：本轮到此为止，等续起
+        # on_step_end 每步都调（纯文本步同样「结束了」，同样要落库与通知）；
+        # StepCompleted 这个**事件**才与工具绑定 —— 它的语义是「一批工具跑完了」。
+        await self.on_step_end()
         if self.tool_calls:
-            await self.on_step_end()
             await self.emit(_ev.StepCompleted(self.step))
         return True
 
@@ -307,8 +314,45 @@ class Runner:
         return None
 
     async def on_step_end(self) -> None:
-        """本步全部工具跑完 —— 产品在此发步收尾帧、做本步落库。"""
-        return None
+        """本步全部工具跑完。
+
+        **基类已带实现**：落库 + 通知历史变更。产品覆写时记得 ``await super()``，
+        否则会丢掉这两件事 —— 或者只覆写下面那两个更小的方法，更安全。
+        """
+        await self.persist()
+        await self.notify_history_changed()
+
+    async def persist(self) -> None:
+        """把会话同步到 database。**只写差异**（追加几条就写那几条）。
+
+        为什么是内核默认而非产品自选：一轮跑十步、第八步崩了不该丢掉前七步 ——
+        这是服务型 agent 的正确性底线，不是可选特性。
+        """
+        database = getattr(self.runtime, "database", None)
+        if database is None:
+            return
+        try:
+            sync_session(database, self.session, keys=self.keys)
+        except Exception:
+            logger.exception("persist failed session=%s", self.session.session_id)
+
+    async def notify_history_changed(self) -> None:
+        """告诉客户端「历史变了，修订号 N」。
+
+        事件流描述的是 agent 做了什么，不等于历史现在长什么样：中途注入的元消息、
+        上下文压缩、工具结果写回都不在事件流里。没有这个信号，重连的客户端无从
+        判断自己是否已经脱节。
+        """
+        self.revision += 1
+        await self.emit(_ev.HistoryChanged(self.revision, message_count=len(self.session)))
+
+    async def pending_input(self) -> List[dict]:
+        """回合边界上有没有新输入到达。
+
+        典型来源：用户在 agent 干活时又发了一条、后台任务跑完了、webhook 到了。
+        默认没有；产品提供来源即可获得「不结束、接着跑」的行为，无需自己实现续跑。
+        """
+        return []
 
     async def on_cancelled(self) -> None:
         """被打断后的收尾 —— 补打断标记、落库。在终止事件发出之前调用。"""
@@ -405,17 +449,26 @@ class Runner:
         }
 
     async def should_continue(self) -> bool:
-        """还要再来一步吗。默认：这一步调了工具就继续（经典 agent 循环）。"""
-        return bool(self.tool_calls)
+        """还要再来一步吗。
+
+        两种情况继续：这一步调了工具（经典 agent 循环），**或者回合边界上有新输入
+        到达**。后者是服务型 agent 的必要行为 —— 用户在 agent 干活时又发了一条，
+        不接着处理就得等这轮结束再手动发一次，体验直接掉一档。
+        """
+        if self.tool_calls:
+            return True
+        arrived = await self.pending_input()
+        if not arrived:
+            return False
+        for message in arrived:
+            self.session.append(message)
+        await self.persist()
+        await self.notify_history_changed()
+        return True
 
     async def finalize(self, status: RunStatus) -> None:
-        """收尾。默认把会话写回 database（若配了的话）。"""
-        database = getattr(self.runtime, "database", None)
-        if database is None:
-            return
-        save = getattr(self.runtime, "save_session", None)
-        if callable(save):
-            save(self.session)
+        """收尾。基类默认落库 —— 无论正常结束、被打断还是失败，都不丢进度。"""
+        await self.persist()
 
     def __repr__(self) -> str:
         return f"<{type(self).__name__} run={self.run.id} step={self.step}>"
