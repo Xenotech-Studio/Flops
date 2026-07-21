@@ -16,6 +16,11 @@
 门面
     AgentRuntime        长生命周期运行时（类比 FastAPI 的 app / redis 的客户端）
     Session             一场对话；按消息 id 操作历史，截断自带防误伤
+    Run                 一轮执行的把手：订阅 / 游标重连 / 打断；执行与订阅分离
+    RunPool             在途 Run 登记表（按会话找到它去打断或接流）
+    Delivery            一次投递：事件 + 游标（重连凭据）
+    RunStatus           终态：done / stopped / failed / suspended
+    Coalescer           实时事件 → 日志段（策略由宿主定；默认恒等）
     Query               这一轮往对话里贡献了什么（只有「贡献」才是 Query）
     Contributor         贡献者：用户说话 / 用户回答 / 系统事件
     AgentContext        单次运行的上下文（类比 FastAPI 的 Request）
@@ -84,6 +89,14 @@ from .hooks import (
     TurnDecision,
 )
 from .llm_client import LLMStreamClient
+from .execution import (
+    Coalescer,
+    Delivery,
+    PassthroughCoalescer,
+    Run,
+    RunPool,
+    RunStatus,
+)
 from .query import Contributor, Query
 from .runtime import AgentRuntime
 from .session import MessageNotFound, Session, TruncationNeedsConsent
@@ -97,6 +110,12 @@ __all__ = [
     # 门面
     "AgentRuntime",
     "Session",
+    "Run",
+    "RunPool",
+    "RunStatus",
+    "Delivery",
+    "Coalescer",
+    "PassthroughCoalescer",
     "Query",
     "Contributor",
     "MessageNotFound",

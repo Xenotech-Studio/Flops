@@ -71,15 +71,18 @@ class Session:
         owner_id: str = "",
         messages: Optional[List[dict]] = None,
         meta: Optional[Dict[str, Any]] = None,
-        guard_user_message_loss: bool = True,
+        guard_user_message_loss: bool = False,
     ):
         """
         Args:
-            guard_user_message_loss: 截断防误伤开关，**默认开**。开启时，任何会丢掉
+            guard_user_message_loss: 截断防误伤开关，**默认关**。开启后，任何会丢掉
                 用户自己写的消息的截断都需显式 ``consent=True``，否则抛
-                :class:`TruncationNeedsConsent`。关掉即无条件按调用方指令截断 ——
-                只有在「调用方自己已经做过等价确认」时才该关（如导入、迁移脚本，
-                或宿主在更上层已经问过用户）。
+                :class:`TruncationNeedsConsent`。
+
+                为什么默认关：这个保护**需要产品层与前端配合**（接住异常、弹确认框、
+                带 consent 重试）。若默认开，没做适配又不知道有这特性的开发者，只会
+                收到一个莫名其妙的报错而无从下手 —— 需要配合才能用对的保护，默认开
+                就是在给没配合的人挖坑。显式打开的人，打开那一刻就知道要处理异常。
         """
         self.session_id = session_id
         self.owner_id = owner_id
