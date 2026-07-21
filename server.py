@@ -14583,6 +14583,9 @@ async def chat_stream(
                             async for chunk in inner:
                                 self._on_chunk(chunk)
                                 yield chunk
+                                # 每个 chunk 处理后让出事件循环，防止连续到达的 token
+                                # 被同步工作（日志/TTS/usage）攒批后才逐帧推送
+                                await asyncio.sleep(0)
                             self._on_stream_end()
 
                         def _on_chunk(self, chunk) -> None:
