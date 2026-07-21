@@ -194,3 +194,4 @@ backend/devtools/hierarchy.txt
 backend/devtools/*.exe
 backend/tests/golden/server/*.produced
 backend/tests/golden/server/*.raw.txt
+backend/tests/golden/server/inventory.json
