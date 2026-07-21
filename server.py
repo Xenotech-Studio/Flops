@@ -15253,6 +15253,9 @@ async def chat_stream(
                                 except Exception:
                                     _kev.send_queue_pending = 0
                             yield _kev
+                            # 与内联各 yield 后的 sleep(0) 同责：立刻让出事件循环，
+                            # 订阅端逐帧取走推送 → 逐 token 丝滑，不攒批
+                            await asyncio.sleep(0)
                     except asyncio.CancelledError:
                         # chat_v2 worker task.cancel()：与内联各 CancelledError 分支同责——
                         # 按阶段落打断快照 + cancelled SSE，再原样上抛让 worker 正常收尾。
