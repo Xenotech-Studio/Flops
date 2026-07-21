@@ -164,7 +164,10 @@ class AgentHooks(Protocol):
     async def after_tool(self, call: Any, result: Any, ctx: Any) -> Any: ...
     async def on_tool_result(self, call: Any, result: Any, idx: int, ctx: Any) -> None: ...
     # turn / run lifecycle
+    async def on_loop_start(self, ctx: Any) -> None: ...
+    async def on_step_end(self, ctx: Any) -> None: ...
     async def on_turn_end(self, ctx: Any) -> TurnDecision: ...
+    async def on_loop_end(self, ctx: Any) -> None: ...
     async def finalize(self, ctx: Any, reason: str) -> None: ...
     async def on_cancelled(self, ctx: Any) -> None: ...
 
@@ -202,8 +205,17 @@ class NoOpHooks:
     async def on_tool_result(self, call: Any, result: Any, idx: int, ctx: Any) -> None:
         return None  # product emits tool_call_done here
 
+    async def on_loop_start(self, ctx: Any) -> None:
+        return None  # product emits entry frames (context_projection_l1 / title)
+
+    async def on_step_end(self, ctx: Any) -> None:
+        return None  # product emits history_revision / vision-inject
+
     async def on_turn_end(self, ctx: Any) -> TurnDecision:
         return TurnDecision.auto()
+
+    async def on_loop_end(self, ctx: Any) -> None:
+        return None  # product emits usage (before the terminal frame)
 
     async def finalize(self, ctx: Any, reason: str) -> None:
         return None
