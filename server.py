@@ -5201,10 +5201,10 @@ def startup_event():
     import tools.executor_workspace as _ts_wr
     _ts_wr.redis_client_user = redis_client_user
     _ts_wr._list_online_local_executors = _list_online_local_executors
-    _ts_wr._resolve_executor_id = _resolve_executor_id
-    _ts_wr._bound_executor_id_from_conversation = _bound_executor_id_from_conversation
-    _ts_wr._has_local_tool_default_target = _has_local_tool_default_target
-    _ts_wr._online_executor_device_ids = _online_executor_device_ids
+    # 其余 4 个已随「执行端路由」搬到 tools.executor_routing，那边直接 import，
+    # 无需再经注入 —— 注入只该用于「真的绕不开循环依赖」的场合。
+    import tools.executor_routing as _ts_route
+    _ts_route.redis_client_user = redis_client_user
     # Admin router 的 redis：模块级 register_admin_routes 调用发生在本 startup 之前，
     # 那时 redis_client_user 还是 None，故在此补注入（其余符号在注册时已注入完毕）。
     import routers.admin as _r_admin_mod
@@ -5982,8 +5982,6 @@ async def _shutdown_chatv2_mark_interrupted():
             )
         else:
             log.info("chatv2 shutdown: no in-flight run to interrupt")
-
-
 
 
 # -------------------- 文件上传接口 --------------------
@@ -6870,6 +6868,13 @@ from tools.sensitive_review import (
     _should_skip_local_exec_sensitive_scan,
     review_sensitive_local_command,
     wait_sensitive_review_decision,
+)
+from tools.executor_routing import (
+    _bound_executor_id_from_conversation,
+    _has_local_tool_default_target,
+    _list_registered_local_executors,
+    _online_executor_device_ids,
+    _resolve_executor_id,
 )
 from tools.executor_workspace import _get_workspace_root_for_local_tool_session
 from tools.local_exec_command import (
@@ -8081,127 +8086,6 @@ def _subagent_session_device(user_id: str, session_id: str) -> str:
     return (v.decode("utf-8") if isinstance(v, (bytes, bytearray)) else str(v)).strip()
 
 
-def _list_registered_local_executors(user_id: str) -> List[Dict[str, Any]]:
-    """获取当前用户已注册执行端（含离线），并附带 online 状态字段。"""
-    if not redis_client_user:
-        return []
-    devices_key = f"local_executors:{user_id}"
-    try:
-        raw_ids = redis_client_user.smembers(devices_key) or set()
-    except Exception:
-        raw_ids = set()
-
-    executors: List[Dict[str, Any]] = []
-    for raw_device_id in raw_ids:
-        device_id = raw_device_id.decode("utf-8") if isinstance(raw_device_id, (bytes, bytearray)) else str(raw_device_id)
-        device_id = (device_id or "").strip()
-        if not device_id:
-            continue
-        key = f"local_executor:{user_id}:{device_id}"
-        if not redis_client_user.exists(key):
-            continue
-        try:
-            payload = json.loads(redis_client_user.get(key))
-            if isinstance(payload, dict):
-                state = _executor_online_state(payload)
-                merged = dict(payload)
-                merged.update(state)
-                if not merged.get("device_id"):
-                    merged["device_id"] = device_id
-                executors.append(merged)
-        except Exception:
-            continue
-    executors.sort(key=lambda x: x.get("last_heartbeat_at", "") or x.get("updated_at", "") or "", reverse=True)
-    return executors
-
-
-def _normalize_executor_token(value: Any) -> str:
-    s = str(value or "").strip().casefold()
-    # 高容错：忽略空格/下划线/连字符等分隔符
-    return re.sub(r"[^0-9a-z]+", "", s)
-
-
-def _resolve_executor_id(user_id: str, requested: str) -> Dict[str, Any]:
-    """
-    将 device_id 做鲁棒匹配：
-    1) device_id 精确
-    2) device_id 规范化后精确
-    3) device_name 大小写精确
-    4) device_name 规范化后精确
-    5) device_name/device_id 子串模糊（唯一命中才接受）
-    """
-    raw = str(requested or "").strip()
-    if not raw:
-        return {"ok": False, "reason": "empty"}
-
-    all_executors = _list_registered_local_executors(user_id)
-    if not all_executors:
-        return {"ok": False, "reason": "no_registered", "available": []}
-
-    all_ids = [str(e.get("device_id") or "").strip() for e in all_executors if str(e.get("device_id") or "").strip()]
-    all_names = [str(e.get("device_name") or "").strip() for e in all_executors if str(e.get("device_name") or "").strip()]
-
-    # 1) device_id 精确
-    for ex in all_executors:
-        did = str(ex.get("device_id") or "").strip()
-        if did == raw:
-            return {"ok": True, "device_id": did, "executor": ex, "match": "device_id_exact"}
-
-    norm_raw = _normalize_executor_token(raw)
-
-    # 2) device_id 规范化精确
-    for ex in all_executors:
-        did = str(ex.get("device_id") or "").strip()
-        if _normalize_executor_token(did) == norm_raw:
-            return {"ok": True, "device_id": did, "executor": ex, "match": "device_id_normalized"}
-
-    # 3) device_name 大小写精确
-    for ex in all_executors:
-        name = str(ex.get("device_name") or "").strip()
-        did = str(ex.get("device_id") or "").strip()
-        if name and name.casefold() == raw.casefold():
-            return {"ok": True, "device_id": did, "executor": ex, "match": "device_name_exact"}
-
-    # 4) device_name 规范化精确
-    for ex in all_executors:
-        name = str(ex.get("device_name") or "").strip()
-        did = str(ex.get("device_id") or "").strip()
-        if name and _normalize_executor_token(name) == norm_raw:
-            return {"ok": True, "device_id": did, "executor": ex, "match": "device_name_normalized"}
-
-    # 5) 子串模糊匹配（唯一命中）
-    fuzzy_hits: List[Dict[str, Any]] = []
-    for ex in all_executors:
-        did = str(ex.get("device_id") or "").strip()
-        name = str(ex.get("device_name") or "").strip()
-        did_n = _normalize_executor_token(did)
-        name_n = _normalize_executor_token(name)
-        if norm_raw and ((norm_raw in did_n) or (norm_raw in name_n)):
-            fuzzy_hits.append(ex)
-    if len(fuzzy_hits) == 1:
-        ex = fuzzy_hits[0]
-        did = str(ex.get("device_id") or "").strip()
-        return {"ok": True, "device_id": did, "executor": ex, "match": "fuzzy_unique"}
-    if len(fuzzy_hits) > 1:
-        return {
-            "ok": False,
-            "reason": "ambiguous",
-            "requested": raw,
-            "candidates": [
-                {"device_id": str(e.get("device_id") or ""), "device_name": str(e.get("device_name") or ""), "online": bool(e.get("online"))}
-                for e in fuzzy_hits
-            ],
-        }
-
-    return {
-        "ok": False,
-        "reason": "not_registered",
-        "requested": raw,
-        "available_device_ids": all_ids,
-        "available_device_names": all_names,
-    }
-
-
 def _parse_iso_datetime(raw_value: Any) -> Optional[datetime]:
     text = str(raw_value or "").strip()
     if not text:
@@ -8214,23 +8098,6 @@ def _parse_iso_datetime(raw_value: Any) -> Optional[datetime]:
     if parsed.tzinfo is not None:
         parsed = parsed.astimezone(timezone.utc).replace(tzinfo=None)
     return parsed
-
-
-def _executor_online_state(executor_data: Dict[str, Any]) -> Dict[str, Any]:
-    """在线 = WebSocket 已连接（ws_connected）；不再依赖心跳时间。"""
-    explicit_status = str(executor_data.get("status") or "").strip().lower()
-    if explicit_status == "offline":
-        return {
-            "online": False,
-            "stale_seconds": None,
-            "ttl_seconds": LOCAL_EXECUTOR_ONLINE_WINDOW_SECONDS,
-        }
-    online = executor_data.get("ws_connected") is True
-    return {
-        "online": online,
-        "stale_seconds": None,
-        "ttl_seconds": LOCAL_EXECUTOR_ONLINE_WINDOW_SECONDS,
-    }
 
 
 def _sanitize_skill_source_payload(raw: Any) -> Optional[Dict[str, Any]]:
@@ -8397,36 +8264,6 @@ def _executor_redis_remove_workspace_skill(user_id: str, device_id: str, skill_s
         pass
 
 
-def _online_executor_device_ids(online_executors: List[Dict[str, Any]]) -> List[str]:
-    out: List[str] = []
-    for ex in online_executors or []:
-        did = str(ex.get("device_id") or "").strip()
-        if did:
-            out.append(did)
-    return out
-
-
-def _bound_executor_id_from_conversation(conversation: Dict[str, Any]) -> str:
-    """
-    会话侧已声明的执行端：显式「当前对话默认」优先，其次历史绑定字段。
-    不含「第一台在线」回退（避免误导模型把排序误当用户选择）。
-    """
-    if not isinstance(conversation, dict):
-        return ""
-    # fallback 顺序：新 key 优先；旧 key (session_default_executor_id / active_executor_id / active_device_id / bound_device_id) 兼容旧 Redis 数据
-    for k in (
-        "session_default_device_id",
-        "session_default_executor_id",
-        "active_device_id",
-        "active_executor_id",
-        "bound_device_id",
-    ):
-        v = str(conversation.get(k) or "").strip()
-        if v:
-            return v
-    return ""
-
-
 def _session_default_device_id_for_prompt(conversation: Dict[str, Any], online_executors: List[Dict[str, Any]]) -> str:
     """仅用于简报展示：显式默认执行端且仍在线时返回。优先新 key session_default_device_id；旧用户数据回退 session_default_executor_id / active_executor_id。"""
     if not isinstance(conversation, dict):
@@ -8437,25 +8274,6 @@ def _session_default_device_id_for_prompt(conversation: Dict[str, Any], online_e
         if sid and sid in online_ids:
             return sid
     return ""
-
-
-def _has_local_tool_default_target(
-    *,
-    conv_data: Dict[str, Any],
-    online_executors: List[Dict[str, Any]],
-    requested_executor_id: str,
-) -> bool:
-    if str(requested_executor_id or "").strip():
-        return True
-    online_ids = _online_executor_device_ids(online_executors)
-    if not online_ids:
-        return False
-    bound = _bound_executor_id_from_conversation(conv_data)
-    if bound and bound in online_ids:
-        return True
-    if len(online_ids) == 1:
-        return True
-    return False
 
 
 def _list_workspace_skills_payload(
@@ -8672,7 +8490,6 @@ def _record_executor_memory_success(
             cap_map[device_id] = cap_stats
 
     _save_executor_memory(user_id, mem)
-
 
 
 # -------------------- Chatbot APIs --------------------
@@ -15788,8 +15605,6 @@ async def delete_conversation(
 # Phase 1：仅做"会话归属 = 侧栏分组"。项目本身（CRUD、归档、改名）由 FlowTask 负责；
 # 这里只读 FlowTask 的项目列表 + 透传创建项目；移入/移出会话由 Flops 自己存。
 # 个人项目（{uid}_personal）与 FlowTask 一致，在侧栏中可见、可分配。
-
-
 
 
 # ── dad2026 父亲节网站：RSA 非对称加密密码验证 ──────────────────────────
