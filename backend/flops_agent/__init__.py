@@ -98,7 +98,8 @@ from .execution import (
     RunStatus,
 )
 from .query import Contributor, Query
-from .runtime import AgentRuntime
+from .runner import Runner
+from .runtime import AgentRuntime, Runtime
 from .session import MessageNotFound, Session, TruncationNeedsConsent
 from .tools.registry import ToolContext
 
@@ -108,7 +109,9 @@ from . import auth, crypto, run, tools  # noqa: E402,F401
 
 __all__ = [
     # 门面
+    "Runtime",
     "AgentRuntime",
+    "Runner",
     "Session",
     "Run",
     "RunPool",

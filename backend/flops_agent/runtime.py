@@ -1,124 +1,213 @@
-"""AgentRuntime —— flops_agent 对外的门面对象。
+"""Runtime —— flops_agent 对外的门面对象。
 
-类比：FastAPI 的 ``app``、redis-py 的 ``Redis`` 客户端 —— **构造一次，服务所有请求**。
+类比 FastAPI 的 ``app``、redis-py 的 ``Redis`` 客户端：**构造一次，服务所有请求**。
 
     # 进程启动时
-    runtime = AgentRuntime(llm=my_llm, tools=[get_weather, search])
+    runtime = Runtime(llm=my_llm, tools=[get_weather, search], database=my_db)
 
     # 每个请求
-    async for event in runtime.run(messages=[{"role": "user", "content": "..."}]):
-        print(event)
+    session = runtime.load_session(conv_id, owner_id=uid, keys=req_keys)
+    run = runtime.start(session, Query.text("帮我看下这个文件"))
+    async for delivery in run:
+        yield to_sse(delivery.event)
 
-宿主产品接入时，把自己的中间件与后端实现注入构造函数，之后每个请求只传上下文：
+**判据：注入 Runtime 的一切必须是无状态的** —— 不记住任何单次请求。一切随请求
+变化的信息走 ``Session`` / ``Query`` / ``Run``。违反这条，Runtime 就会退化成
+「每请求 new 一个」，门面也就不成其为门面。
 
-    runtime = AgentRuntime(llm=..., executor=..., hooks=..., store=..., max_steps=40)
-    async for event in runtime.run(context=ctx, cancel_check=is_cancelled):
-        yield to_sse(event)
-
-**判据**：注入构造函数的东西必须是无状态的（不记住任何单次请求）；一切随请求变化
-的信息走 ``AgentContext``。违反这条就会退化成"每请求 new 一个 runtime"，门面也就
-不成其为门面了。
+同理 ``runner`` 存的是**类**而不是实例：一轮执行的中间状态需要一个容器，
+每轮 new 一个实例才有 ``self`` 可用；存实例就只能靠共享字典传值。
 """
 from __future__ import annotations
 
-from typing import Any, AsyncIterator, List, Optional
+import asyncio
+import uuid
+from typing import Any, AsyncIterator, List, Mapping, Optional, Type
 
-from .context import AgentContext
-from .executor import ToolExecutor
-from .hooks import AgentHooks
-from .loop import AgentLoop
+from .execution import Coalescer, Run, RunPool, RunStatus
+from .query import Query
+from .runner import Runner
+from .session import Session
 
 
-class AgentRuntime:
+class Runtime:
     """长生命周期的 agent 运行时。
 
     Args:
-        llm: ``LLMStreamClient`` —— ``acompletion(**kwargs)`` 返回 chunk 异步迭代器。
-        tools: 工具列表。可以是普通 Python 可调用对象（签名自动转 schema），
-            也可以是 OpenAI 工具 schema dict（或 ``{"schema": ..., "fn": ...}``）。
-        store: ``ConversationStore`` —— 会话持久化后端。冷热分层、加密、键布局
-            都是它的内部实现，运行时不关心。
-        executor: ``ToolExecutor`` —— 自定义工具分发（默认直接调 ``tools`` 里的可调用对象）。
-        hooks: ``AgentHooks`` —— 产品中间件。不给就是纯 agent（``NoOpHooks``）。
-        model: 模型 id，合并进每次请求（客户端自己钉死模型时可不传）。
+        llm: ``acompletion(**kwargs)`` 返回 chunk 异步迭代器的对象。
+        tools: 工具列表。普通 Python 可调用对象（签名自动转 schema）或 OpenAI
+            工具 schema dict（可写成 ``{"schema": ..., "fn": ...}``）。
+        database: 会话持久化后端。冷热分层、键布局、加解密皆为其内部实现。
+        executor: 自定义工具分发；默认直接调 ``tools`` 里的可调用对象。
+        runner: ``Runner`` 的子类（**类，不是实例**），产品在此挂自己的中间件。
+        coalescer: ``Coalescer`` 的类或工厂，每个 Run 一个；默认不合并。
+        session_class: ``Session`` 的子类，``load_session`` 用它实例化。
+        model: 模型 id，合并进每次请求。
         max_steps: 步数上限，-1 = 不限。
-        raise_llm_errors: True 时供应商异常原样上抛，交宿主统一分类；
-            False（默认）时转成 ``Error`` 事件后终止。
         **completion_kwargs: 透传给每次 ``acompletion`` 的额外参数。
     """
 
     def __init__(
         self,
         *,
-        llm: Any,
+        llm: Any = None,
         tools: Optional[list] = None,
-        store: Any = None,
-        executor: Optional[ToolExecutor] = None,
-        hooks: Optional[AgentHooks] = None,
+        database: Any = None,
+        executor: Any = None,
+        runner: Optional[Type[Runner]] = None,
+        coalescer: Optional[Any] = None,
+        session_class: Optional[Type[Session]] = None,
         model: Optional[str] = None,
         max_steps: int = -1,
-        raise_llm_errors: bool = False,
         **completion_kwargs: Any,
     ):
         self.llm = llm
         self.tools = tools
-        self.store = store
+        self.database = database
         self.executor = executor
-        self.hooks = hooks
+        self.runner: Type[Runner] = runner or Runner
+        self.coalescer = coalescer
+        self.session_class: Type[Session] = session_class or Session
         self.model = model
         self.max_steps = max_steps
-        self.raise_llm_errors = raise_llm_errors
         self.completion_kwargs = completion_kwargs
+        self.runs = RunPool()
 
-    def run(
+    # ── 会话装载 ─────────────────────────────────────────────────────────────
+
+    def load_session(
         self,
-        context: Optional[AgentContext] = None,
+        session_id: str,
         *,
-        messages: Optional[List[dict]] = None,
-        cancel_check: Any = None,
-    ) -> AsyncIterator[Any]:
-        """跑一次 agent，产出 ``flops_agent.events`` 里的事件。
+        owner_id: str = "",
+        keys: Optional[Mapping[str, Any]] = None,
+        create_if_missing: bool = True,
+    ) -> Optional[Session]:
+        """从 ``database`` 恢复一场对话。
 
         Args:
-            context: 本次运行的 ``AgentContext``（宿主产品用它携带请求维度信息与
-                中间件状态）。不传则按 ``messages`` 现造一个。
-            messages: 消息列表，就地追加 assistant / tool 轮。``context`` 已带
-                messages 时可不传。
-            cancel_check: ``async () -> bool``，每步与每次工具分发前探测；
-                返回真则产出 ``Cancelled`` 并停止。
+            keys: **解密密钥**。零知识加密下服务端不持钥，密钥随每次请求由客户端
+                带上来，因此必须在装载这一步传入 —— 后端拿不到就只能读出密文。
+                形态由后端定义。
+            create_if_missing: 会话不存在时给一个空的（而非 ``None``）。
 
-        Returns:
-            事件的异步迭代器。注意本方法**不是** async def —— 直接返回迭代器，
-            调用方 ``async for`` 即可，无需先 await。
+        本方法**总是**从 database 读，不查 ``runs`` 池：池只用于找到「正在跑」
+        的那一轮去打断或接流；对话态的唯一真相在 database。
         """
-        loop = AgentLoop(
-            messages=messages,
-            tools=self.tools,
-            llm=self.llm,
-            conversation_store=self.store,
-            executor=self.executor,
-            hooks=self.hooks,
-            model=self.model,
-            max_steps=self.max_steps,
-            context=context,
-            raise_llm_errors=self.raise_llm_errors,
-            **self.completion_kwargs,
+        record = None
+        if self.database is not None:
+            record = self.database.load_session(session_id, owner_id=owner_id, keys=keys)
+        if record is None:
+            if not create_if_missing:
+                return None
+            record = {}
+        return self.session_class(
+            session_id,
+            owner_id=owner_id,
+            messages=record.get("messages") or [],
+            meta=record.get("meta") or {},
         )
-        return loop.run(cancel_check=cancel_check)
 
-    def with_overrides(self, **kwargs: Any) -> "AgentRuntime":
-        """派生一个改了少数配置的新 runtime（如换模型、改步数上限）。
+    def save_session(self, session: Session, *, keys: Optional[Mapping[str, Any]] = None) -> None:
+        """把对话态写回 ``database``（``keys`` 同 :meth:`load_session`）。"""
+        if self.database is None:
+            return
+        self.database.save_session(
+            session.session_id,
+            owner_id=session.owner_id,
+            messages=session.messages,
+            meta=session.meta,
+            keys=keys,
+        )
 
-        原 runtime 不变，可安全用于"同一进程内多种 agent 形态"。
+    # ── 跑一轮 ───────────────────────────────────────────────────────────────
+
+    def start(
+        self,
+        session: Session,
+        query: Optional[Query] = None,
+        *,
+        run_id: Optional[str] = None,
+    ) -> Run:
+        """起一轮执行，**立刻返回把手**（不等它跑完）。
+
+        执行在后台任务里自行推进：没人订阅也照跑，客户端断开也不中止。
+        调用方拿到 :class:`Run` 后自行订阅、打断、或按游标重连。
+
+        ``query`` 省略 = 从会话现状接着跑（「重新生成」与「续写」都走这条 ——
+        二者的差别由会话状态决定，不需要声明）。
         """
+        run = Run(
+            run_id or uuid.uuid4().hex,
+            session_id=session.session_id,
+            coalescer=self._new_coalescer(),
+        )
+        runner = self.runner(runtime=self, session=session, query=query, run=run)
+        self.runs.add(run)
+
+        async def _drive() -> None:
+            try:
+                await runner.drive()
+            finally:
+                self.runs.discard(run)
+
+        run.task = asyncio.create_task(_drive())    # type: ignore[attr-defined]
+        return run
+
+    async def ask(
+        self,
+        text: str,
+        *,
+        session: Optional[Session] = None,
+    ) -> AsyncIterator[Any]:
+        """一次性问答的便捷入口 —— 最小路径用它，不必先建 Session。
+
+            async for event in runtime.ask("今天天气怎样"):
+                print(event)
+
+        产出的是**事件本身**而非 :class:`Delivery`：一次性问答不涉及重连，
+        游标是多余的负担。需要游标就用 :meth:`start`。
+        """
+        session = session or self.session_class(uuid.uuid4().hex)
+        run = self.start(session, Query.text(text))
+        async for delivery in run:
+            yield delivery.event
+
+    def _new_coalescer(self) -> Optional[Coalescer]:
+        """每个 Run 一个合并器 —— 它有状态（攒着未成段的 pending），不能共享。"""
+        factory = self.coalescer
+        if factory is None:
+            return None
+        return factory() if callable(factory) else factory
+
+    # ── 打断 ─────────────────────────────────────────────────────────────────
+
+    async def stop(self, session_id: str) -> bool:
+        """打断这场对话正在跑的那一轮。返回是否找到了在途的 Run。"""
+        run = self.runs.find(session_id)
+        if run is None:
+            return False
+        await run.stop()
+        return True
+
+    def with_overrides(self, **kwargs: Any) -> "Runtime":
+        """派生一个改了少数配置的新 runtime（换模型、改步数上限等）。原实例不变。"""
         base = {
-            "llm": self.llm, "tools": self.tools, "store": self.store,
-            "executor": self.executor, "hooks": self.hooks, "model": self.model,
-            "max_steps": self.max_steps, "raise_llm_errors": self.raise_llm_errors,
+            "llm": self.llm, "tools": self.tools, "database": self.database,
+            "executor": self.executor, "runner": self.runner,
+            "coalescer": self.coalescer, "session_class": self.session_class,
+            "model": self.model, "max_steps": self.max_steps,
             **self.completion_kwargs,
         }
         base.update(kwargs)
-        return AgentRuntime(**base)
+        return Runtime(**base)
+
+    def __repr__(self) -> str:
+        return (f"<Runtime runner={self.runner.__name__} "
+                f"tools={len(self.tools or [])} active_runs={len(self.runs)}>")
 
 
-__all__ = ["AgentRuntime"]
+#: 兼容旧名。``Agent`` 是另一个名词，运行时不该叫 AgentRuntime。
+AgentRuntime = Runtime
+
+__all__ = ["Runtime", "AgentRuntime"]
