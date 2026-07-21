@@ -101,15 +101,16 @@ def test_cmd_exe_invocation_detected():
     print("test_cmd_exe_invocation_detected OK")
 
 
-def test_cmd_exe_detection_does_not_ignore_quotes_known_limitation():
-    """已知局限（记录现状，非期望行为）：引号内的 `cmd /c` 也会被判为调用。
+def test_quoted_text_is_data_not_command_structure():
+    """引号里的内容是**数据**，不参与形态判断（本轮统一口径）。
 
-    同文件的 self_daemonizes 会先剥掉引号内容再判断，此处没有 —— 两者对「引号内
-    的内容不算命令」这件事口径不一致。误报的后果是某些 shell 包装决策偏保守，
-    不致命，故未在结构重构中顺手改动（那是行为变更，应当单独评估）。
+    此前只有 self_daemonizes 做这个剥离，invokes_cmd 没做 —— 同一份命令，两个函数
+    对「引号内算不算命令」给出相反的答案。误报的后果是某些 shell 包装决策偏保守。
     """
-    assert invokes_cmd("echo 'cmd /c'")          # ← 现状如此
-    print("test_cmd_exe_detection_does_not_ignore_quotes_known_limitation OK")
+    assert not invokes_cmd("echo 'cmd /c'")
+    assert not invokes_cmd('printf "run cmd /k here"')
+    assert invokes_cmd("echo 'x' && cmd /c dir")   # 引号外的真调用仍然拦得住
+    print("test_quoted_text_is_data_not_command_structure OK")
 
 
 def test_self_daemonizing_detected():
