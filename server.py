@@ -3748,6 +3748,30 @@ class _FlopsRunHooks(_FlopsAgentHooks):
                     'index': idx, 'done': True,
                 })
             return InteractionPlan.wait(self._block_wait(ctx, "ask"))
+        # 敏感命令二次确认：产品 staging（tmp 预放行 / 审核 / 挂起 / 退回重想 / 阻塞等待）。
+        # 不走基类：基类会把 staged 的 Suspended 先 emit 一次、再返回 SUSPEND 让内核又发一次。
+        if isinstance(result, dict) and result.get("requires_double_check"):
+            prep = s.get("safety_prepare")
+            if prep is not None:
+                handled, result = await prep(call, result, idx)
+                if not handled:
+                    return InteractionPlan.cont(result)
+                _suspend_marker = None
+                for _e in s.get("safety_review_events") or []:
+                    if isinstance(_e, _ev.Suspended):
+                        _suspend_marker = _e.marker
+                        continue
+                    await ctx.emit(_e)
+                if s.get("safety_suspend"):
+                    return InteractionPlan.suspend(_suspend_marker or {
+                        'kind': 'sensitive_review', 'tool_name': call.function.name,
+                        'index': idx, 'done': True,
+                    })
+                if s.get("safety_rejected"):
+                    return InteractionPlan.cont(s.get("safety_result", result))
+                if s.get("safety_poll") is not None:
+                    return InteractionPlan.wait(self._block_wait(ctx, "safety"))
+                return InteractionPlan.cont(s.get("safety_result", result))
         return await super().after_execute(call, result, idx, ctx)
 
     # ── 结果整形（基类）+ subagent duration_seconds + ask 桥接续接 ──
@@ -3803,6 +3827,10 @@ class _FlopsRunHooks(_FlopsAgentHooks):
             await ctx.emit(_ev.ProductEvent('history_revision', out["history_revision"], ensure_ascii=False))
         # step_complete 之前补一帧"思考中"（inline 16269：刷新后仍见思考态）
         await ctx.emit(_ev.ReasoningDelta(phase="start"))
+        # 真实进展 → 清零 resume_count，避免长会话被自动 resume 上限误杀（inline 17454）
+        note = s.get("note_run_progress")
+        if note is not None:
+            note()
 
     # ── 取消收尾：流中/派发中 → 打断快照；步顶干净态 → 基类简单尾注 ──
     async def on_cancelled(self, ctx) -> None:
@@ -3822,7 +3850,7 @@ class _FlopsRunHooks(_FlopsAgentHooks):
     async def on_loop_end(self, ctx) -> None:
         fin = ctx.scratch.get("finish_run")
         if fin is not None:
-            fin()
+            await fin()
         await super().on_loop_end(ctx)
 
 
@@ -15015,7 +15043,7 @@ async def chat_stream(
                             "history_revision": _hr if _save_ok else None,
                         }
 
-                    def _k_finish_run() -> None:
+                    async def _k_finish_run() -> None:
                         """run 收尾（inline 16335-16554 等价，steward 由 finalize 钩子接）。"""
                         nonlocal assistant_message, reasoning_message_content, _last_call_meta
                         nonlocal reasoning_started_ts, reasoning_ended_ts, final_conversation
@@ -15064,6 +15092,24 @@ async def chat_stream(
                                     del final_messages[-1]["reasoning_content"]
                                 if _last_call_meta:
                                     final_messages[-1].setdefault("metadata", {})["llm"] = _last_call_meta
+                        # [[ref:path:start-end:deviceId]] → 可点击 <flops_ref> 引用块
+                        # （仅纯文本 assistant 尾条；写库前展开。inline 17568 等价）
+                        try:
+                            _ref_last = final_messages[-1] if final_messages else None
+                            if (
+                                isinstance(_ref_last, dict)
+                                and _ref_last.get("role") == "assistant"
+                                and not _ref_last.get("tool_calls")
+                                and isinstance(_ref_last.get("content"), str)
+                                and "[[ref:" in _ref_last["content"]
+                            ):
+                                _ref_last["content"] = await _expand_ref_markers_in_assistant(
+                                    _ref_last["content"],
+                                    fallback_device_id=active_device_id,
+                                    user_id=user_id,
+                                )
+                        except Exception as _ref_exc:
+                            logger.warning(f"[{request_id}] 展开 [[ref:]] 标记失败: {_ref_exc}", exc_info=False)
                         conversation["messages"] = final_messages
                         messages[:] = final_messages
                         final_conversation = conversation
@@ -15242,6 +15288,152 @@ async def chat_stream(
                             llm_messages.append(_m_cancel)
                             _hooks.persist_after_interrupt(conversation, messages)
 
+                    async def _k_safety_prepare(call, result, idx):
+                        """敏感命令二次确认 staging（内联 16855-17045 等价）。
+
+                        返回 (handled, result)：
+                          handled=False → 非敏感路径 / tmp 预放行已代执行，直接用 result
+                          handled=True  → 已把审核结论 staged 进 scratch，交 after_execute 分派
+                        """
+                        s = _ks
+                        tool_name = call.function.name
+                        parsed = s.get("parsed_tool_args") or {}
+                        i = int(s.get("slot_index", 0))
+                        tcd = s.get("tool_calls_dict") or []
+                        command_text = str(result.get("command") or parsed.get("command") or "").strip()
+                        cwd_text = str(result.get("cwd") or parsed.get("cwd") or "").strip()
+                        s["safety_stage"] = None
+                        s["safety_poll"] = None
+                        s["safety_suspend"] = False
+                        s["safety_rejected"] = False
+                        s["safety_review_events"] = []
+                        s["safety_result"] = result
+
+                        def _reexec_with_approval():
+                            _args = dict(parsed)
+                            _args["__double_check_approved"] = True
+                            _obj = type('ToolCall', (), {
+                                'id': tcd[i]['id'] if i < len(tcd) else getattr(call, "id", None),
+                                'type': tcd[i].get('type', 'function') if i < len(tcd) else 'function',
+                                'function': type('Function', (), {
+                                    'name': tool_name,
+                                    'arguments': json.dumps(_args, ensure_ascii=False),
+                                })(),
+                            })()
+                            return _flops_tool_executor.execute(_obj, ToolContext(
+                                user_id=user_id, conversation_id=conversation_id,
+                                function_name=tool_name,
+                                tool_domains=s.get("tool_domains_current") or ["/tools"],
+                                client_ip=client_ip,
+                            ))
+
+                        # 工作区 tmp/ 预放行：直接带 __double_check_approved 代执行，不走审核
+                        _wr = _get_workspace_root_for_local_tool_session(user_id, conversation, parsed)
+                        if _should_skip_local_exec_sensitive_scan(cwd_text, command_text, _wr or None):
+                            return False, await _reexec_with_approval()
+
+                        _matched = result.get("matched_rules") if isinstance(result.get("matched_rules"), list) else []
+                        _exec_ctx: Optional[Dict[str, Any]] = None
+                        if tool_name == "local_delete":
+                            _ps = result.get("preflight_stats")
+                            _exec_ctx = {
+                                "operation": "local_delete",
+                                "delete_target": result.get("delete_target") or result.get("path"),
+                                "description": result.get("description"),
+                                "preflight_stats": _ps if isinstance(_ps, dict) else None,
+                            }
+                            _exec_ctx = {k: v for k, v in _exec_ctx.items() if v is not None and v != ""}
+
+                        s["current_tool_result"] = result
+                        _flops_hooks._stage_safety_review(
+                            agent_ctx, i, tcd, tool_name, parsed, command_text, cwd_text,
+                            _matched,
+                            str(result.get("decision") or "need_confirm_after_warning").strip(),
+                            str(result.get("reason") or "").strip(),
+                            str(result.get("advice") or "").strip(),
+                            _exec_ctx, llm_messages,
+                        )
+                        _review = s.get("safety_review")
+                        _decision = (str(_review.get("decision") or "need_confirm_after_warning").strip()
+                                     if isinstance(_review, dict) else "need_confirm_after_warning")
+
+                        if s.get("safety_suspend"):
+                            return True, result  # _stage_safety_review 已 staged 挂起 marker/事件
+
+                        if _decision == "need_confirm_after_warning":
+                            _review_id = s.get("safety_review_id")
+
+                            async def _safety_poll():
+                                """阻塞等待模式：等用户在确认卡上点选，返回最终 result。"""
+                                _payload = await wait_sensitive_review_decision(
+                                    user_id=user_id, conversation_id=conversation_id,
+                                    review_id=_review_id,
+                                    timeout_seconds=SENSITIVE_REVIEW_WAIT_SECONDS,
+                                )
+                                _status = _payload.get("status")
+                                if _status == "approved":
+                                    _r = await _reexec_with_approval()
+                                    if isinstance(_r, dict) and _r.get("requires_double_check"):
+                                        return {
+                                            "success": False,
+                                            "error": "Double-check approved but local executor still requires review; command blocked.",
+                                            "safety_review": _review,
+                                        }
+                                    return _r
+                                if _status == "rejected":
+                                    return {
+                                        "success": False,
+                                        "error": "用户拒绝执行敏感命令",
+                                        "safety_review": _review,
+                                        "review_status": _status,
+                                        "agent_hint": (
+                                            "用户已主动点击「禁止」，这是明确的拒绝指令。"
+                                            "**禁止重试此操作**，请告知用户操作已取消，可询问是否有替代方案。"
+                                            "若操作目标位于工作区 tmp/ 子目录下，可将 cwd 改为 tmp/... 以绕过安全审核。"
+                                        ),
+                                    }
+                                return {
+                                    "success": False,
+                                    "error": "敏感命令确认超时，已阻止执行",
+                                    "safety_review": _review,
+                                    "review_status": _status,
+                                    "agent_hint": (
+                                        "确认超时：用户未在规定时间内点击确认卡，**不代表用户主动拒绝**。"
+                                        "请向用户说明情况，询问是否需要继续；必要时可重新发起。"
+                                        "若操作目标位于工作区 tmp/ 子目录下，可将 cwd 改为 tmp/... 以绕过安全审核。"
+                                    ),
+                                }
+
+                            s["safety_poll"] = _safety_poll
+                            s["safety_keepalive"] = ": safety-keepalive\n\n"
+                            s["safety_timeout"] = float(SENSITIVE_REVIEW_WAIT_SECONDS)
+                            s["safety_timeout_result"] = {
+                                "success": False, "error": "敏感命令确认超时，已阻止执行",
+                                "safety_review": _review, "review_status": "timeout",
+                            }
+                            return True, result
+
+                        if _decision == "withdraw_and_rethink":
+                            _sugg = (str(_review.get("rethink_suggestion") or "").strip()
+                                     or str(_review.get("advice") or "").strip())
+                            s["safety_rejected"] = True
+                            s["safety_result"] = {
+                                "success": False,
+                                "withdraw_and_rethink": True,
+                                "error": "安全审核退回了这次操作：当前做法有更稳妥的替代，请按 next_actions 调整后再继续。",
+                                "safety_review": _review,
+                                "agent_hint": (
+                                    "安全审核判定本次操作应退回重想（withdraw_and_rethink），**这不是用户拒绝、无需弹窗**。"
+                                    "请按 next_actions 的纠正方向调整——可换更稳妥的做法，或先核实范围再重试原动作；"
+                                    "不要原样重试。若该操作确属灾难性且无任何安全替代，则放弃执行并直接向用户说明。"
+                                ),
+                                "next_actions": _sugg,
+                            }
+                            return True, result
+
+                        # allow / 其它：审核放行，带 approved 重跑
+                        return False, await _reexec_with_approval()
+
                     async def _k_ask_poll():
                         """bridge-subagent ask 的 block-wait 轮询（内联同源）：pending → None 续等，
                         answered/timeout/cancelled → 对应结果形态。"""
@@ -15299,7 +15491,16 @@ async def chat_stream(
                             _clear_pending_user_interaction=_clear_pending_user_interaction,
                         )
 
+                    def _k_note_run_progress() -> None:
+                        if is_chat_v2 and chat_run_id and _chatv2_store is not None:
+                            try:
+                                _chatv2_store.note_progress(chat_run_id)
+                            except Exception:
+                                pass
+
                     _ks.update({
+                        "safety_prepare": _k_safety_prepare,
+                        "note_run_progress": _k_note_run_progress,
                         "apply_resume_user_interaction": _k_apply_resume_user_interaction,
                         "persist_cancel_snapshot": _k_persist_cancel_snapshot,
                         "ask_poll": _k_ask_poll,
