@@ -4139,6 +4139,10 @@ def startup_event():
     _ts_sensrev._bound_executor_id_from_conversation = _bound_executor_id_from_conversation
     _ts_sensrev._has_local_tool_default_target = _has_local_tool_default_target
     _ts_sensrev._online_executor_device_ids = _online_executor_device_ids
+    # Admin router 的 redis：模块级 register_admin_routes 调用发生在本 startup 之前，
+    # 那时 redis_client_user 还是 None，故在此补注入（其余符号在注册时已注入完毕）。
+    import routers.admin as _r_admin_mod
+    _r_admin_mod.redis_client_user = redis_client_user
     # 设置导航工具模块使用的 Redis 客户端
     set_redis_client(redis_client_user)
     # 视频预览镜像 worker 用同一个 db=7 客户端，patch conv root meta.attachments[*].preview
@@ -18176,6 +18180,92 @@ async def dad2026_verify_password(request: Request):
 # 必须在本文件所有 @app 路由之后注册，否则 /api/user/{user_id} 会吞掉 /api/user/usage-summary 等路径。
 # 注入 file_to_url（来自 flow_upload）让头像上传不再走 user_system 内置 cos_upload 兼容回退。
 register_user_apis(app, register_redis_init=False, file_to_url=file_to_url)
+
+# ── Admin API router 接线 ────────────────────────────────────────────────────
+# routers/admin.py 是 8ecbab2 从本文件抽取的，但那次抽取只搬了函数体、没搬依赖，
+# import 路径多为臆造 → 模块从未可导入、从未接线，Web Admin 面板 22 个端点全 404
+# （2026-07-21 发现并修复）。抽取出的函数体深度引用本文件的模块级 helper / 常量，
+# 直接 import server 会循环，故沿用本仓库既有 late-bound 注入模式一次性注入。
+#
+# ⚠️ 增减 admin.py 里对本文件符号的引用后，必须跑 scripts/check_admin_deps.py
+#    （AST 静态核对注入完整性）——漏注入只会在该端点被调用时才炸 NameError。
+# 必须在 register_user_apis 之后：admin 路由与 /api/user/{user_id} 无前缀冲突，
+# 但保持"所有 @app 路由之后"的既有约定。
+from routers.admin import register_admin_routes
+register_admin_routes(
+    app,
+    _current_user_id_impl=get_current_user_id,
+    ADMIN_USER_IDS=ADMIN_USER_IDS,
+    FLOPS_ADMIN_VISION_TEST_IMAGE_URL=FLOPS_ADMIN_VISION_TEST_IMAGE_URL,
+    FLOPS_ADMIN_VISION_TEST_TEXT_READING_IMAGE_URL=FLOPS_ADMIN_VISION_TEST_TEXT_READING_IMAGE_URL,
+    FLOPS_VISION_TEST_BASIC_TEXT_USER_PROMPT=FLOPS_VISION_TEST_BASIC_TEXT_USER_PROMPT,
+    FLOPS_VISION_TEST_JUDGE_MODEL=FLOPS_VISION_TEST_JUDGE_MODEL,
+    FLOPS_VISION_TEST_RUBRIC=FLOPS_VISION_TEST_RUBRIC,
+    FLOPS_VISION_TEST_TEXT_READING_RUBRIC=FLOPS_VISION_TEST_TEXT_READING_RUBRIC,
+    FLOPS_VISION_TEST_TEXT_READING_USER_PROMPT=FLOPS_VISION_TEST_TEXT_READING_USER_PROMPT,
+    FLOPS_VISION_TEST_THINKING_EASY_USER_PROMPT=FLOPS_VISION_TEST_THINKING_EASY_USER_PROMPT,
+    FLOPS_VISION_TEST_THINKING_HARD_USER_PROMPT=FLOPS_VISION_TEST_THINKING_HARD_USER_PROMPT,
+    FLOPS_VISION_TEST_THINKING_USER_PROMPT=FLOPS_VISION_TEST_THINKING_USER_PROMPT,
+    FLOPS_VISION_TEST_USER_PROMPT=FLOPS_VISION_TEST_USER_PROMPT,
+    ROUTE_RESOURCE_NODE_ID_HEADER=ROUTE_RESOURCE_NODE_ID_HEADER,
+    _LLM_EXECUTOR_SELECTION_POLICY=_LLM_EXECUTOR_SELECTION_POLICY,
+    _LLM_RUNTIME_GLOSSARY=_LLM_RUNTIME_GLOSSARY,
+    _VISION_TEST_KINDS=_VISION_TEST_KINDS,
+    _estimate_chat_primary_system_prompt_sizes=_estimate_chat_primary_system_prompt_sizes,
+    _estimate_chat_tools_schema_l1_sizes=_estimate_chat_tools_schema_l1_sizes,
+    _get_model_vision_capabilities=_get_model_vision_capabilities,
+    _list_online_local_executors=_list_online_local_executors,
+    _load_all_admin_vision_row_states=_load_all_admin_vision_row_states,
+    _load_executor_memory=_load_executor_memory,
+    _maybe_apply_dashscope_context_cache=_maybe_apply_dashscope_context_cache,
+    _merge_opened_and_skill_overlay=_merge_opened_and_skill_overlay,
+    _normalize_ollama_chat_body=_normalize_ollama_chat_body,
+    _normalize_workspace_skills_list=_normalize_workspace_skills_list,
+    _persist_admin_vision_row_state_branch=_persist_admin_vision_row_state_branch,
+    _persist_vision_capability=_persist_vision_capability,
+    _sanitize_body_for_ollama_proxy=_sanitize_body_for_ollama_proxy,
+    _session_default_device_id_for_prompt=_session_default_device_id_for_prompt,
+    _skill_registry_http_token_proxy=_skill_registry_http_token_proxy,
+    _skill_registry_tool_limit=_skill_registry_tool_limit,
+    _vision_capability_ok_response=_vision_capability_ok_response,
+    _vision_capability_skip_response=_vision_capability_skip_response,
+    _write_llm_request_log=_write_llm_request_log,
+    build_admin_llm_export_how=build_admin_llm_export_how,
+    build_all_models_catalog_map=build_all_models_catalog_map,
+    build_available_tools_for_chat=build_available_tools_for_chat,
+    build_chat_system_prompt_content=build_chat_system_prompt_content,
+    build_llm_messages_with_context_projection=build_llm_messages_with_context_projection,
+    build_llm_messages_with_read_pages_stripped=build_llm_messages_with_read_pages_stripped,
+    build_platform_system_body_for_memory_dedupe=build_platform_system_body_for_memory_dedupe,
+    build_runtime_context_dict=build_runtime_context_dict,
+    check_access_token=check_access_token,
+    context_cache_effect_label=context_cache_effect_label,
+    ensure_agent_soul_file_exists=ensure_agent_soul_file_exists,
+    ensure_user_has_at_least_one_agentf_soul=ensure_user_has_at_least_one_agentf_soul,
+    envelope=envelope,
+    expand_canonical_to_llm_messages=expand_canonical_to_llm_messages,
+    extract_context_cache_stats_from_usage=extract_context_cache_stats_from_usage,
+    filter_ui_hidden_models=filter_ui_hidden_models,
+    get_agent_memory_system_section_text=get_agent_memory_system_section_text,
+    get_available_domains=get_available_domains,
+    get_conversation_model=get_conversation_model,
+    get_opened_package_prompts=get_opened_package_prompts,
+    get_soul_text_for_agent=get_soul_text_for_agent,
+    get_tool_catalog_json=get_tool_catalog_json,
+    iter_chat_completion_sse_via_resource_node=iter_chat_completion_sse_via_resource_node,
+    list_agentf_soul_agent_ids=list_agentf_soul_agent_ids,
+    llm_proxy_env_for_model=llm_proxy_env_for_model,
+    parse_usage_from_chunk_or_response=parse_usage_from_chunk_or_response,
+    resource_node_hub=resource_node_hub,
+    skill_system=skill_system,
+    srp_helper=srp_helper,
+    stream_extra_kwargs_for_usage=stream_extra_kwargs_for_usage,
+    supported_strengths_for_model=supported_strengths_for_model,
+    thinking_kwargs_for_model=thinking_kwargs_for_model,
+    thinking_kwargs_force=thinking_kwargs_force,
+    tool_calls_name_first_in_messages=tool_calls_name_first_in_messages,
+    wire_assistant_messages_for_model=wire_assistant_messages_for_model,
+)
 
 # transport pubkey 端点（Phase 0 加密体系地基）：客户端拉一次 forever 缓存，
 # 用于把 K_conv 加密后发到服务器。priv 在 /home/ubuntu/secrets/transport.priv，
