@@ -173,7 +173,17 @@ class Run:
         *,
         error: Optional[BaseException] = None,
     ) -> None:
-        """收尾：冲出合并器残留、置终态、唤醒所有订阅者。幂等。"""
+        """收尾：冲出合并器残留、置终态、唤醒所有订阅者。幂等。
+
+        失败时**先发一个 Error 事件再发哨兵**。不发的话订阅者只看到流正常结束 ——
+        它无从区分「跑完了」和「炸了」，用户看到的是一段没有下文的回复，没有任何
+        错误提示。终态记在 Run 上不够：断线重连的订阅者拿到的是 log，log 里没有
+        这条它就永远看不到。
+        """
+        if status is RunStatus.FAILED and error is not None and not self.done:
+            from .events import Error as _ErrorEvent
+
+            await self.emit(_ErrorEvent(message=str(error) or type(error).__name__, exc=error))
         async with self._lock:
             if self.done:
                 return

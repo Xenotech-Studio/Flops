@@ -1,0 +1,144 @@
+"""示例产品的回归测试 —— 它必须一直能跑。
+
+示例文件的价值全在「照着写就能用」。一旦内核改了签名而示例没跟上，它就从教程变成
+了陷阱：读者照抄，然后在自己的代码里撞上同一个 TypeError，并且会以为是自己写错了。
+
+所以这里不测输出好不好看，只测**它对着当前内核仍然成立**。
+"""
+import asyncio
+import importlib.util
+import os
+import sys
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(_HERE, ".."))
+
+_SAMPLE = os.path.join(_HERE, "..", "flops_agent", "docs", "sample_product.py")
+
+
+def load_sample():
+    spec = importlib.util.spec_from_file_location("sample_product", _SAMPLE)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+sample = load_sample()
+
+
+def collect(script, text):
+    """跑一轮，收回所有事件类型名。"""
+    async def _run():
+        runtime = sample.build_runtime(script)
+        out = []
+        async for delivery in sample.handle_chat_request(runtime, "t", text):
+            out.append(type(getattr(delivery, "event", delivery)).__name__)
+        return out
+    return asyncio.run(_run())
+
+
+def test_sample_imports_against_the_current_kernel():
+    """示例只 import 契约里有的名字 —— 内核删名字时这里先红。"""
+    assert callable(sample.build_runtime) and callable(sample.handle_chat_request)
+    print("test_sample_imports_against_the_current_kernel OK")
+
+
+def test_plain_text_turn_streams_and_ends():
+    events = collect([{"chunks": ["你好，", "世界"]}], "hi")
+    assert events.count("TextDelta") == 2
+    assert events[-1] == "LoopFinished"
+    assert "Error" not in events
+    print("test_plain_text_turn_streams_and_ends OK")
+
+
+def test_safe_tool_call_actually_executes():
+    events = collect(
+        [{"tool_calls": [{"id": "c1", "name": "run_command",
+                          "arguments": {"command": "ls -la"}}]},
+         {"content": "好了"}],
+        "看看目录",
+    )
+    assert "ToolExecuting" in events, "不在危险规则表里的命令应当照常执行"
+    assert "ToolResult" in events and "Error" not in events
+    print("test_safe_tool_call_actually_executes OK")
+
+
+def test_dangerous_command_is_blocked_before_execution():
+    """核心示范：闸门在**执行前**拦下，不是执行完再说。
+
+    ToolExecuting 出现就意味着命令已经在用户机器上跑了 —— 那时再拒绝毫无意义。
+    """
+    events = collect(
+        [{"tool_calls": [{"id": "c2", "name": "run_command",
+                          "arguments": {"command": "rm -rf /tmp/x"}}]}],
+        "删掉",
+    )
+    assert "ToolExecuting" not in events, "危险命令不该走到执行"
+    assert "ToolResult" in events, "但要把拒绝当作工具结果交回模型，让它能改做法"
+    print("test_dangerous_command_is_blocked_before_execution OK")
+
+
+def test_run_failure_reaches_subscribers_as_an_error_event():
+    """本轮补的内核行为：run 炸了要让订阅者看见。
+
+    此前 finish() 只把错误记在 Run 对象上，订阅者收到的是普通结束哨兵 —— 无从区分
+    「跑完了」和「炸了」，用户看到一段没有下文的回复且没有任何提示。
+    """
+    class Exploding:
+        async def acompletion(self, **kw):
+            raise RuntimeError("provider 挂了")
+
+    async def _run():
+        runtime = sample.build_runtime([])
+        runtime.llm = Exploding()
+        session = runtime.load_session("t")
+        run = runtime.start(session, sample.Query(content="hi", by=sample.Contributor.USER))
+        return [type(getattr(d, "event", d)).__name__ async for d in run.subscribe()]
+
+    events = asyncio.run(_run())
+    assert "Error" in events, "失败必须以 Error 事件送达订阅者"
+    print("test_run_failure_reaches_subscribers_as_an_error_event OK")
+
+
+def test_error_event_carries_the_reason():
+    class Exploding:
+        async def acompletion(self, **kw):
+            raise RuntimeError("provider 挂了")
+
+    async def _run():
+        runtime = sample.build_runtime([])
+        runtime.llm = Exploding()
+        session = runtime.load_session("t")
+        run = runtime.start(session, sample.Query(content="hi", by=sample.Contributor.USER))
+        return [getattr(d, "event", d) async for d in run.subscribe()]
+
+    errors = [e for e in asyncio.run(_run()) if type(e).__name__ == "Error"]
+    assert errors and "provider 挂了" in errors[0].message
+    print("test_error_event_carries_the_reason OK")
+
+
+def test_session_round_trips_through_the_fine_grained_database():
+    """本轮补的另一处：Runtime 用协议里真有的原语装配会话。
+
+    此前它调 database.load_session / save_session —— Database 协议根本没声明这两个，
+    内核自带的 InMemoryDatabase 也没有，照着协议实现后端的人一跑就 AttributeError。
+    """
+    async def _run():
+        runtime = sample.build_runtime([{"chunks": ["记住了"]}])
+        session = runtime.load_session("persist-me")
+        run = runtime.start(session, sample.Query(content="你好", by=sample.Contributor.USER))
+        async for _ in run.subscribe():
+            pass
+        return runtime.load_session("persist-me")
+
+    reloaded = asyncio.run(_run())
+    assert reloaded.messages, "写进去的对话要能重新读出来"
+    print("test_session_round_trips_through_the_fine_grained_database OK")
+
+
+_TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
+
+if __name__ == "__main__":
+    for t in _TESTS:
+        t()
+    print(f"\nALL {len(_TESTS)} SAMPLE-PRODUCT TESTS PASSED")
