@@ -3650,11 +3650,24 @@ class _FlopsRunHooks(_FlopsAgentHooks):
     dispatch 改写、逐步/收尾持久化）经 generate_response staged 在 scratch 里的
     per-request 闭包完成。仅 FLOPS_CHATV2_KERNEL_LOOP=1 的 kernel 路径使用。"""
 
-    # ── step top：产品步态刷新（模型/工具/投影/计时复位）→ 基类桥接/resume ──
+    # ── step top：产品步态刷新 → 挂起重入 → 基类桥接/Phase-5.C resume ──
     async def before_step(self, ctx) -> StepPlan:
-        prep = ctx.scratch.get("prepare_step")
+        s = ctx.scratch
+        prep = s.get("prepare_step")
         if prep is not None:
             prep(ctx.step)
+        # 挂起/恢复重入（内联 15411 同源）：必须在 Phase-5.C 检测之前——
+        # 挂起轮尾部那条 assistant.tool_calls + 残留 pending_tool_calls 会被
+        # Phase-5.C 误判成"派发未收齐"，从而重发 ask_user_question 再问一遍。
+        if ctx.step == 0:
+            resume_ui = s.get("apply_resume_user_interaction")
+            if resume_ui is not None:
+                _rio = await resume_ui()
+                if _rio is not None:
+                    if getattr(_rio, "sse_event", None):
+                        await ctx.emit(f"data: {_rio.sse_event}\n\n")
+                    if getattr(_rio, "should_return", False):
+                        return StepPlan.stop("resume_user_interaction")
         return await super().before_step(ctx)
 
     # ── LLM 请求：先发"思考中"帧（inline 14486），补 llm_call_start 打点 ──
@@ -3826,8 +3839,11 @@ _kernel_loop_flag_cache: Dict[str, Any] = {"mtime": None, "all": False, "users":
 
 
 def _chatv2_kernel_loop_enabled(user_id: str) -> bool:
-    if (os.getenv("FLOPS_CHATV2_KERNEL_LOOP") or "").strip() == "1":
+    _env = (os.getenv("FLOPS_CHATV2_KERNEL_LOOP") or "").strip()
+    if _env == "1":
         return True
+    if _env == "0":
+        return False  # 显式强制走内联老路径（golden harness 录基准用）
     try:
         _mt = _os.path.getmtime(_KERNEL_LOOP_FLAG_PATH)
     except OSError:
@@ -14519,6 +14535,8 @@ async def chat_stream(
                         )
                         _ks["_opened_packages"] = _op
                         _ks["_skill_overlay"] = _sk
+                        # 步顶 tool_domains：挂起重入（before_step 内）要用；每个 slot 再各自刷新
+                        _ks["tool_domains_current"] = ["/tools"] + list(_eff)
                         # 单条 system + 投影（inline 14493-14556）
                         _pkg_catalog = get_available_domains()
                         _opened_prompts = get_opened_package_prompts(_eff)
@@ -15238,7 +15256,38 @@ async def chat_stream(
                                 "error": "提问已取消或失效",
                                 "agent_hint": "提问未得到回应（取消/失效）。不要替用户猜答案；可重新发起或改用文本询问。"}
 
+                    async def _k_apply_resume_user_interaction():
+                        """挂起/恢复重入（内联 15411 等价）：把用户对挂起提问 / 敏感确认的
+                        回应应用回 messages，让本 run 从"已答"状态续跑。非 resume 请求 no-op。"""
+                        if not (resume_user_interaction and redis_client_user and messages):
+                            return None
+                        return await apply_resume_user_interaction(
+                            user_id=user_id,
+                            conversation_id=conversation_id,
+                            messages=messages,
+                            llm_messages=llm_messages,
+                            redis_client=redis_client_user,
+                            conversation_store=_conversation_store,
+                            tool_domains=_ks.get("tool_domains_current") or ["/tools"],
+                            execute_tool_fn=execute_tool,
+                            build_llm_messages_fn=build_llm_messages_with_context_projection,
+                            _format_message_metadata=_format_message_metadata,
+                            _primary_cc=_primary_cc,
+                            _tools_cc=_tools_cc,
+                            main_model_for_compress=main_model_for_compress,
+                            request_id=request_id,
+                            get_time_offset=get_time_offset,
+                            request_start_time=request_start_time,
+                            conversation=conversation,
+                            client_ip=client_ip,
+                            _get_pending_user_interaction=_get_pending_user_interaction,
+                            _get_sensitive_review_key=_get_sensitive_review_key,
+                            _get_ask_user_question_key=_get_ask_user_question_key,
+                            _clear_pending_user_interaction=_clear_pending_user_interaction,
+                        )
+
                     _ks.update({
+                        "apply_resume_user_interaction": _k_apply_resume_user_interaction,
                         "persist_cancel_snapshot": _k_persist_cancel_snapshot,
                         "ask_poll": _k_ask_poll,
                         "ask_timeout_result": {

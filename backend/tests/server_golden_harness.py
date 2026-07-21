@@ -162,6 +162,26 @@ SCENARIOS = {
             [_chunk(content="partial "), {"__cancel__": True}, _chunk(content="never seen")],
         ],
     },
+    # 9) 挂起 → 回答 → 自动续起（两阶段）。第二阶段由 /ask/answer 触发的 resume run
+    #    走 apply_resume_user_interaction 把答案应用回 messages，再让模型收尾。
+    #    这条覆盖 kernel 路径的挂起重入 —— 单请求场景够不到的端到端行为。
+    #    注：续起 run 由 /ask/answer 后台 spawn，与"答案写库"存在代码里已注明的竞态
+    #    （输了就 "response not resolved, ending resume run"，两条路径同源）。故本场景
+    #    不做字节 diff，改断言必须出现的帧型 —— 挂起 + 续起收尾。
+    "ask_suspend_then_resume": {
+        "message": "golden: ask then resume",
+        "answer_after": [{"header": "确认", "question": "继续吗？", "answer": "是"}],
+        "expect_frames": ["ask_user_question_required", "suspended_awaiting_user",
+                          "content_delta", "done"],
+        "scripts": [
+            [_chunk(tool_calls=[_tc(
+                0, "call_1", "ask_user_question",
+                '{"questions": [{"question": "继续吗？", "options": ["是", "否"]}]}',
+            )])],
+            # resume run 的那一步：模型看到答案后收尾
+            [_chunk(content="Got it, continuing.")],
+        ],
+    },
 }
 
 
@@ -306,15 +326,31 @@ async def _amain(args):
                 async for _ in resp.aiter_bytes():
                     pass
 
-            # 等 worker 把 generate_response 消费干净（record 长度稳定 0.5s）
-            stable_len, stable_since = -1, asyncio.get_event_loop().time()
-            while True:
-                if len(record) != stable_len:
-                    stable_len = len(record)
-                    stable_since = asyncio.get_event_loop().time()
-                elif asyncio.get_event_loop().time() - stable_since > 0.5:
-                    break
-                await asyncio.sleep(0.1)
+            async def _settle(quiet: float = 0.5) -> None:
+                """等 worker 把 generate_response 消费干净（record 长度静默 quiet 秒）。"""
+                stable_len, stable_since = -1, asyncio.get_event_loop().time()
+                while True:
+                    if len(record) != stable_len:
+                        stable_len = len(record)
+                        stable_since = asyncio.get_event_loop().time()
+                    elif asyncio.get_event_loop().time() - stable_since > quiet:
+                        return
+                    await asyncio.sleep(0.1)
+
+            await _settle()
+
+            # 两阶段场景：提交答案 → 服务端自动 spawn resume run（走挂起重入路径），
+            # 该 run 的帧同样被 tee 到 record，与首轮拼成一条完整 golden。
+            if spec.get("answer_after"):
+                r2 = await client.post(
+                    f"/api/conversations/{cid}/ask/answer",
+                    json={"answers": spec["answer_after"], "device_id": DEVICE_ID},
+                    headers={"X-Flops-Device-Id": DEVICE_ID},
+                )
+                if r2.status_code >= 400:
+                    print(f"      [{name}] /ask/answer -> {r2.status_code} {r2.text[:120]}")
+                # resume run 是后台 spawn 的，给它更长的静默窗口
+                await _settle(2.0)
 
             frames = list(record)
             normalized = normalize_frames(frames)
@@ -329,7 +365,17 @@ async def _amain(args):
             with open(raw_path, "w", encoding="utf-8") as f:
                 f.write("".join(frames))
 
-            if args.check:
+            expect = spec.get("expect_frames")
+            if expect:
+                # 断言型场景（时序天然不确定，不做字节 diff）：必须出现的帧型
+                missing_types = [t for t in expect if t not in types]
+                if missing_types:
+                    failures.append(
+                        f"{name}: 缺少必须出现的帧型 {missing_types}（实得 {sorted(types)}）"
+                    )
+                print(f"  [{name}] {len(frames)} frames — "
+                      + ("MISSING" if missing_types else "OK（断言型）"))
+            elif args.check:
                 if not os.path.exists(gold_path):
                     failures.append(f"{name}: golden missing ({gold_path})")
                 else:
@@ -369,9 +415,16 @@ def main():
     p.add_argument("--kernel", action="store_true",
                    help="走 AgentLoop.run() kernel 路径（FLOPS_CHATV2_KERNEL_LOOP=1）；"
                         "配合 --check 即为 flip parity 判据")
+    p.add_argument("--inline", action="store_true",
+                   help="强制走内联老路径（FLOPS_CHATV2_KERNEL_LOOP=0），无视 flag 文件；"
+                        "录 golden 基准用（生产 flag 已 all，默认跑会走 kernel）")
     args = p.parse_args()
+    if args.kernel and args.inline:
+        p.error("--kernel 与 --inline 互斥")
     if args.kernel:
         os.environ["FLOPS_CHATV2_KERNEL_LOOP"] = "1"
+    if args.inline:
+        os.environ["FLOPS_CHATV2_KERNEL_LOOP"] = "0"
     sys.exit(asyncio.new_event_loop().run_until_complete(_amain(args)))
 
 
