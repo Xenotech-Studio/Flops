@@ -33,11 +33,24 @@ TOOL_TIMEOUT_LLM_DEFAULT_SECONDS = 3600
 
 _LOCAL_EXEC_CMD_EXE_SWITCH_RE = re.compile(r"(?i)\bcmd(?:\.exe)?\s+/[ck]\b")
 
+_LOCAL_EXEC_QUOTED_SPAN_RE = re.compile(r"'[^']*'|\"[^\"]*\"")
+
+
+def _strip_quoted_spans(command: str) -> str:
+    """剥掉引号内的内容再做形态判断 —— 引号里的是**数据**，不是命令结构。
+
+    `echo 'cmd /c'` 里的 `cmd /c` 是要打印的字符串，`curl 'a?x=1&y=2'` 里的 `&` 是
+    URL 参数分隔符。两者都不该被当成 shell 语义。
+
+    这个剥离此前只有 self_daemonizes 用，invokes_cmd 没用 —— 同一份命令，两个函数
+    对「引号内算不算命令」给出相反的答案。
+    """
+    return _LOCAL_EXEC_QUOTED_SPAN_RE.sub("", command or "")
+
+
 def _server_local_exec_invokes_cmd_exe(command: str) -> bool:
     """执行端在 Windows 上以 PowerShell 承载；cmd /c|/k 易引号错位。与执行端策略一致，在云端先拦。"""
-    return bool(_LOCAL_EXEC_CMD_EXE_SWITCH_RE.search(command or ""))
-
-_LOCAL_EXEC_QUOTED_SPAN_RE = re.compile(r"'[^']*'|\"[^\"]*\"")
+    return bool(_LOCAL_EXEC_CMD_EXE_SWITCH_RE.search(_strip_quoted_spans(command)))
 
 _LOCAL_EXEC_AMP_CONTROL_RE = re.compile(r"(?<![&|<>])&(?![&>])")
 
@@ -53,7 +66,7 @@ def _server_local_exec_self_daemonizes(command: str, background: bool) -> bool:
     - background=true：任何脱管形态都拦（执行端已托管，二次后台化纯粹有害）；
     - 同步调用：仅拦 nohup/setsid/disown 配合的强后台化意图（应改用 background=true）。
     """
-    c = _LOCAL_EXEC_QUOTED_SPAN_RE.sub("", command or "")
+    c = _strip_quoted_spans(command)
     if re.search(r"\bwait\b", c):
         return False
     has_amp = bool(_LOCAL_EXEC_AMP_CONTROL_RE.search(c))
