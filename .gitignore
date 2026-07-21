@@ -192,3 +192,4 @@ yarn.lock
 # devtools 输出/二进制（本地辅助工具，不入仓）
 backend/devtools/hierarchy.txt
 backend/devtools/*.exe
+backend/chatv2_kernel_loop.flag
