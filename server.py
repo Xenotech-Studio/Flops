@@ -3674,6 +3674,148 @@ class _FlopsRunHooks(_FlopsAgentHooks):
                         return StepPlan.stop("resume_user_interaction")
         return await super().before_step(ctx)
 
+    # ── 原始 chunk：计时打点 / usage 捕获 / 正文累积 / TTS 喂流 ──────────────
+    # 这些以前长在 _KernelLLM 里（每请求 new 一个，闭包捕获计时函数、TTS 合成器…），
+    # 导致 LLM client 没法是长生命周期对象。搬到钩子后状态一律走 ctx.scratch，
+    # LLM client 退化成"只管调 litellm 吐 chunk"的无状态组件。
+    async def on_chunk(self, chunk, ctx) -> None:
+        s = ctx.scratch
+        mark = s.get("mark_timing")
+        timings = s.get("step_timings") or {}
+        timing_on = bool(s.get("timing_enabled"))
+
+        delta = chunk.choices[0].delta if (getattr(chunk, "choices", None)) else None
+        has_think = bool(delta is not None and (
+            getattr(delta, "reasoning_content", None) or getattr(delta, "thinking", None)
+            or getattr(delta, "reasoning", None)))
+        has_text = bool(delta is not None and getattr(delta, "content", None))
+        has_tool = bool(delta is not None and getattr(delta, "tool_calls", None))
+
+        # 首 token 打点 + timings_stream staging
+        if not s.get("_ts_first_chunk_marked") and (has_think or has_text):
+            s["_ts_first_chunk_marked"] = True
+            if mark:
+                mark("first_stream_chunk")
+                if has_think:
+                    mark("first_thinking_chunk")
+                if has_text:
+                    mark("first_text_chunk")
+            if timing_on:
+                s["timings_stream"] = {
+                    k: timings[k]
+                    for k in ("completion_kw_built", "llm_call_start", "llm_call_await_start",
+                              "first_stream_chunk", "first_thinking_chunk", "first_text_chunk")
+                    if k in timings
+                }
+        # 真实 TTFT：跳过 role-only 空开场帧
+        if delta is not None and not s.get("_ts_substantive_marked") and (has_think or has_text or has_tool):
+            s["_ts_substantive_marked"] = True
+            if mark:
+                mark("first_substantive_chunk")
+
+        # usage / finish_reason —— 只存在于原始 chunk，进不了事件流，故需本 seam
+        raw_usage = getattr(chunk, "usage", None)
+        if raw_usage is None and isinstance(chunk, dict):
+            raw_usage = chunk.get("usage")
+        if raw_usage is not None:
+            s["_last_stream_usage_raw"] = raw_usage
+        parsed_usage = parse_usage_from_chunk_or_response(chunk)
+        if parsed_usage:
+            s["_last_step_usage"] = parsed_usage
+        if getattr(chunk, "choices", None):
+            fr = getattr(chunk.choices[0], "finish_reason", None)
+            if fr:
+                s["_stream_finish_reason"] = fr
+
+        if has_text:
+            txt = delta.content
+            logger.info(
+                f"[{ctx.request_id}] [TEXT流式] "
+                f"{(txt or '').replace(chr(13), chr(92) + 'r').replace(chr(10), chr(92) + 'n')}"
+            )
+            s["assistant_message"] = (s.get("assistant_message") or "") + txt
+            if s.get("reasoning_started_ts") is not None and s.get("reasoning_ended_ts") is None:
+                s["reasoning_ended_ts"] = time.monotonic()
+            if not s.get("_timing_final_staged"):
+                s["_timing_final_staged"] = True
+                if mark:
+                    mark("first_text_ms")
+                if timing_on and "first_text_ms" in timings:
+                    ft = {
+                        k: timings[k]
+                        for k in ("completion_kw_built", "llm_call_start", "llm_call_await_start",
+                                  "first_stream_chunk", "first_substantive_chunk", "first_thinking_ms")
+                        if k in timings
+                    }
+                    ft["first_text_ms"] = timings["first_text_ms"]
+                    s["timings_final"] = ft
+            tts = s.get("tts_synth")
+            if tts is not None:
+                try:
+                    tts.feed(txt)
+                except Exception:
+                    pass
+
+        if delta is not None:
+            for attr in ("reasoning_content", "thinking", "reasoning"):
+                rchunk = getattr(delta, attr, None)
+                if isinstance(rchunk, str) and rchunk:
+                    if s.get("reasoning_started_ts") is None:
+                        s["reasoning_started_ts"] = time.monotonic()
+                    if not s.get("_ts_first_thinking_ms_marked"):
+                        s["_ts_first_thinking_ms_marked"] = True
+                        if mark:
+                            mark("first_thinking_ms")
+                    s["reasoning_message_content"] = (s.get("reasoning_message_content") or "") + rchunk
+                    break
+
+        # tool_calls 分片累积：供取消快照复原"打断时已生成到哪"
+        if has_tool:
+            acc = s.setdefault("_accumulated_tool_calls", [])
+            for tc in delta.tool_calls:
+                i = getattr(tc, "index", len(acc))
+                while len(acc) <= i:
+                    acc.append({"id": "", "type": "function", "function": {"name": "", "arguments": ""}})
+                if getattr(tc, "id", None):
+                    acc[i]["id"] = tc.id
+                fn = getattr(tc, "function", None)
+                if fn is not None:
+                    if getattr(fn, "name", None):
+                        acc[i]["function"]["name"] += fn.name
+                    if getattr(fn, "arguments", None):
+                        acc[i]["function"]["arguments"] += fn.arguments
+
+    # ── 流结束：本步 usage 记账 + assistant 消息的 metadata.llm ──
+    async def on_stream_end(self, ctx) -> None:
+        s = ctx.scratch
+        if s.get("reasoning_started_ts") is not None and s.get("reasoning_ended_ts") is None:
+            s["reasoning_ended_ts"] = time.monotonic()
+        usage = s.get("_last_step_usage")
+        model = s.get("model_for_user") or ""
+        tracker = s.get("usage_session")
+        if tracker is not None:
+            tracker.add_step(model, usage)
+        mark = s.get("mark_timing")
+        timings = s.get("step_timings") or {}
+        if not s.get("_ts_step_end_marked") and (
+            "first_text_chunk" in timings or "first_stream_chunk" in timings
+        ):
+            s["_ts_step_end_marked"] = True
+            if mark:
+                mark("step_end")
+        s["last_call_meta"] = build_llm_call_meta(
+            model=model,
+            usage=usage,
+            cache_stats=extract_context_cache_stats_from_usage(s.get("_last_stream_usage_raw")),
+            finish_reason=s.get("_stream_finish_reason"),
+            step=ctx.step + 1,
+            duration_s=time.time() - (s.get("_step_started_at") or time.time()),
+            request_params=s.get("request_params"),
+            time_to_first_token_ms=(s.get("compute_ttft_ms") or (lambda: 0))(),
+            thinking_time_ms=(s.get("compute_thinking_ms") or (lambda: None))(),
+            text_generation_ms=(s.get("compute_text_generation_ms") or (lambda: 0))(),
+        )
+
     # ── LLM 请求：先发"思考中"帧（inline 14486），补 llm_call_start 打点 ──
     async def build_request(self, ctx):
         s = ctx.scratch
@@ -3682,7 +3824,14 @@ class _FlopsRunHooks(_FlopsAgentHooks):
         mark = s.get("mark_timing")
         if mark is not None and not s.get("_timing_step_emitted"):
             mark("llm_call_start")
-        return await super().build_request(ctx)
+        req = await super().build_request(ctx)
+        # 请求即将发出：本步计时基线 + TTFT 起点。原先在 _KernelLLM.acompletion 里，
+        # 那个包装类已删（LLM client 现为无状态进程级对象），故落到这里。
+        s["_step_started_at"] = time.time()
+        if mark is not None and not s.get("_ts_await_marked"):
+            s["_ts_await_marked"] = True
+            mark("llm_call_await_start")
+        return req
 
     # ── dispatch 改写：静默开包/invoke_skill 前后插 + pre-dispatch save ──
     async def prepare_dispatch(self, tool_calls, ctx):
@@ -3860,6 +4009,62 @@ class _FlopsRunHooks(_FlopsAgentHooks):
 
 _flops_run_hooks = _FlopsRunHooks()
 
+
+class _FlopsLLMClient:
+    """内核 LLMStreamClient 实现：**无状态、进程级唯一**。
+
+    只做两件事：记一个"请求已发出"的时刻（供 TTFT 计算），然后把 litellm 的
+    chunk 原样吐出去。计时打点 / usage 记账 / 正文累积 / TTS 喂流全部搬到了
+    _FlopsRunHooks.on_chunk —— 那里有 ctx，能拿到本次请求的状态。
+
+    这正是长生命周期组件的判据：不记住任何单次请求的事。它是 AgentRuntime
+    能被"构造一次、服务所有请求"的前提。
+    """
+
+    async def acompletion(self, **kw):
+        return await _llm_stream_client.acompletion(**kw)
+
+
+_flops_llm_client = _FlopsLLMClient()
+
+
+class _FlopsExecAdapter:
+    """内核 ToolExecutor 实现：**无状态、进程级唯一**。
+
+    补齐内核不知道的产品维度（当前已打开的工具包 → tool_domains），并把工具的
+    流式增量同时喂给"打断快照累积器"。运行期状态经 ``tctx.agent_ctx`` 取，
+    不闭包捕获任何请求变量 —— 与 _FlopsLLMClient 同一判据。
+    """
+
+    async def execute(self, call, tctx):
+        actx = tctx.agent_ctx
+        s = actx.scratch if actx is not None else {}
+        s["_tool_started_at"] = time.time()
+        acc: Dict[str, Any] = {}
+        s["acc_partial"] = acc
+        _downstream = tctx.stream_sink
+
+        def _sink(delta: dict) -> None:
+            # 累积完整原始输出：打断时落库回看 + 完成时作为折叠的原始来源
+            _merge_tool_result_chunk_delta(acc, delta)
+            if _downstream is not None:
+                _downstream(delta)
+
+        return await _flops_tool_executor.execute(
+            call,
+            ToolContext(
+                user_id=tctx.user_id,
+                conversation_id=tctx.conversation_id,
+                function_name=call.function.name,
+                tool_domains=s.get("tool_domains_current") or ["/tools"],
+                client_ip=tctx.client_ip,
+                stream_sink=_sink,
+            ),
+        )
+
+
+_flops_exec_adapter = _FlopsExecAdapter()
+
 def _build_chatv2_driver(
     *,
     _assistant_with_reasoning,
@@ -4021,145 +4226,6 @@ def _build_chatv2_driver(
             + buildLLMMessagesWithReadPagesDisplayStripped(llm_messages)
         )
 
-    class _KernelLLM:
-        """产品 LLM seam 的计时/记账包装：chunk 级打点 + usage 捕获 + TTS 喂流。"""
-
-        async def acompletion(self, **kw):
-            _ks["_step_started_at"] = time.time()
-            if not _ks.get("_ts_await_marked"):
-                _ks["_ts_await_marked"] = True
-                _mark_timing("llm_call_await_start")
-            inner = await _llm_stream_client.acompletion(**kw)
-            return self._wrap(inner)
-
-        async def _wrap(self, inner):
-            async for chunk in inner:
-                self._on_chunk(chunk)
-                yield chunk
-                # 每个 chunk 处理后让出事件循环，防止连续到达的 token
-                # 被同步工作（日志/TTS/usage）攒批后才逐帧推送
-                await asyncio.sleep(0)
-            self._on_stream_end()
-
-        def _on_chunk(self, chunk) -> None:
-            _d0 = chunk.choices[0].delta if (hasattr(chunk, "choices") and chunk.choices) else None
-            _has_think = bool(_d0 is not None and (
-                getattr(_d0, "reasoning_content", None) or getattr(_d0, "thinking", None)
-                or getattr(_d0, "reasoning", None)))
-            _has_text = bool(_d0 is not None and getattr(_d0, "content", None))
-            _has_tool = bool(_d0 is not None and getattr(_d0, "tool_calls", None))
-            # 首 token 打点 + timings_stream staging（inline 14809-14846）
-            if not _ks.get("_ts_first_chunk_marked") and (_has_think or _has_text):
-                _ks["_ts_first_chunk_marked"] = True
-                _mark_timing("first_stream_chunk")
-                if _has_think:
-                    _mark_timing("first_thinking_chunk")
-                if _has_text:
-                    _mark_timing("first_text_chunk")
-                if _timing_enabled:
-                    _ks["timings_stream"] = {
-                        _k: _step_timings[_k]
-                        for _k in ("completion_kw_built", "llm_call_start", "llm_call_await_start",
-                                   "first_stream_chunk", "first_thinking_chunk", "first_text_chunk")
-                        if _k in _step_timings
-                    }
-            # 真实 TTFT（inline 14868-14878）
-            if _d0 is not None and not _ks.get("_ts_substantive_marked") and (_has_think or _has_text or _has_tool):
-                _ks["_ts_substantive_marked"] = True
-                _mark_timing("first_substantive_chunk")
-            # usage 捕获（inline 14854-14862）
-            _u_raw = getattr(chunk, "usage", None)
-            if _u_raw is None and isinstance(chunk, dict):
-                _u_raw = chunk.get("usage")
-            if _u_raw is not None:
-                _ks["_last_stream_usage_raw"] = _u_raw
-            _pu = parse_usage_from_chunk_or_response(chunk)
-            if _pu:
-                _ks["_last_step_usage"] = _pu
-            if hasattr(chunk, "choices") and chunk.choices:
-                _ch = chunk.choices[0]
-                if getattr(_ch, "finish_reason", None):
-                    _ks["_stream_finish_reason"] = _ch.finish_reason
-            # 正文/思考累积 + reasoning 时段 + timings_final + TTS（inline 14899-14957）
-            if _has_text:
-                _txt = _d0.content
-                _txt_log = (_txt or "").replace("\r", "\\r").replace("\n", "\\n")
-                logger.info(
-                    f"[{request_id}] {get_time_offset(request_start_time)} "
-                    f"[TEXT流式] {_txt_log}"
-                )
-                _ks["assistant_message"] = (_ks.get("assistant_message") or "") + _txt
-                if _ks.get("reasoning_started_ts") is not None and _ks.get("reasoning_ended_ts") is None:
-                    _ks["reasoning_ended_ts"] = time.monotonic()
-                if not _ks.get("_timing_final_staged"):
-                    _ks["_timing_final_staged"] = True
-                    _mark_timing("first_text_ms")
-                    if _timing_enabled:
-                        _ft = {
-                            _k: _step_timings[_k]
-                            for _k in ("completion_kw_built", "llm_call_start", "llm_call_await_start",
-                                       "first_stream_chunk", "first_substantive_chunk", "first_thinking_ms")
-                            if _k in _step_timings
-                        }
-                        _ft["first_text_ms"] = _step_timings["first_text_ms"]
-                        _ks["timings_final"] = _ft
-                if _tts_synth is not None:
-                    try:
-                        _tts_synth.feed(_txt)
-                    except Exception:
-                        pass
-            if _d0 is not None:
-                for _rattr in ("reasoning_content", "thinking", "reasoning"):
-                    _rchunk = getattr(_d0, _rattr, None)
-                    if isinstance(_rchunk, str) and _rchunk:
-                        if _ks.get("reasoning_started_ts") is None:
-                            _ks["reasoning_started_ts"] = time.monotonic()
-                        if not _ks.get("_ts_first_thinking_ms_marked"):
-                            _ks["_ts_first_thinking_ms_marked"] = True
-                            _mark_timing("first_thinking_ms")
-                        _ks["reasoning_message_content"] = (_ks.get("reasoning_message_content") or "") + _rchunk
-                        break
-            # tool_calls 分片累积（取消快照用；与内联 accumulated_tool_calls 同构）
-            if _has_tool:
-                _atc = _ks.setdefault("_accumulated_tool_calls", [])
-                for _tc in _d0.tool_calls:
-                    _tci = getattr(_tc, "index", len(_atc))
-                    while len(_atc) <= _tci:
-                        _atc.append({"id": "", "type": "function",
-                                     "function": {"name": "", "arguments": ""}})
-                    if getattr(_tc, "id", None):
-                        _atc[_tci]["id"] = _tc.id
-                    _fn = getattr(_tc, "function", None)
-                    if _fn is not None:
-                        if getattr(_fn, "name", None):
-                            _atc[_tci]["function"]["name"] += _fn.name
-                        if getattr(_fn, "arguments", None):
-                            _atc[_tci]["function"]["arguments"] += _fn.arguments
-
-        def _on_stream_end(self) -> None:
-            if _ks.get("reasoning_started_ts") is not None and _ks.get("reasoning_ended_ts") is None:
-                _ks["reasoning_ended_ts"] = time.monotonic()
-            _usage = _ks.get("_last_step_usage")
-            usage_session.add_step(_ks.get("model_for_user") or model_for_user, _usage)
-            if not _ks.get("_ts_step_end_marked") and (
-                "first_text_chunk" in _step_timings or "first_stream_chunk" in _step_timings
-            ):
-                _ks["_ts_step_end_marked"] = True
-                _mark_timing("step_end")
-            _cache_stats = extract_context_cache_stats_from_usage(_ks.get("_last_stream_usage_raw"))
-            _ks["last_call_meta"] = build_llm_call_meta(
-                model=_ks.get("model_for_user") or model_for_user,
-                usage=_usage,
-                cache_stats=_cache_stats,
-                finish_reason=_ks.get("_stream_finish_reason"),
-                step=agent_ctx.step + 1,
-                duration_s=time.time() - (_ks.get("_step_started_at") or time.time()),
-                request_params=_ks.get("request_params"),
-                time_to_first_token_ms=_compute_ttft_ms(),
-                thinking_time_ms=_compute_thinking_ms(),
-                text_generation_ms=_compute_text_generation_ms(),
-            )
-
     def _k_stage_dispatch(tool_calls):
         """dispatch 改写 + pre-dispatch save（inline 15266-15390 等价）。"""
         _ks["_dispatch_slot"] = 0
@@ -4306,30 +4372,6 @@ def _build_chatv2_driver(
             "tool_args_parse_err": _parse_err,
             "tool_args_text": tool_args_text,
         })
-
-    class _KernelExecAdapter:
-        """产品执行器适配：补 tool_domains/client_ip + acc_partial 累积。"""
-
-        async def execute(self, call, tctx):
-            _ks["_tool_started_at"] = time.time()
-            _acc: Dict[str, Any] = {}
-            _ks["acc_partial"] = _acc
-
-            def _sink(delta: dict) -> None:
-                _merge_tool_result_chunk_delta(_acc, delta)
-                tctx.stream_sink(delta)
-
-            return await _flops_tool_executor.execute(
-                call,
-                ToolContext(
-                    user_id=user_id,
-                    conversation_id=conversation_id,
-                    function_name=call.function.name,
-                    tool_domains=_ks.get("tool_domains_current") or ["/tools"],
-                    client_ip=client_ip,
-                    stream_sink=_sink,
-                ),
-            )
 
     def _k_post_tool_slot(tool_name: str, result: Any) -> None:
         """per-slot 副作用（inline 16034-16133 等价）：device touch / 附件 /
@@ -4832,6 +4874,13 @@ def _build_chatv2_driver(
         "request_start_time": request_start_time,
         "mark_timing": _mark_timing,
         "step_timings": _step_timings,
+        # on_chunk / on_stream_end 钩子经 ctx 取用的请求级依赖（原先由 _KernelLLM 闭包捕获）
+        "timing_enabled": _timing_enabled,
+        "tts_synth": _tts_synth,
+        "usage_session": usage_session,
+        "compute_ttft_ms": _compute_ttft_ms,
+        "compute_thinking_ms": _compute_thinking_ms,
+        "compute_text_generation_ms": _compute_text_generation_ms,
         "thinking_strength_request": thinking_strength_request,
         "bound_agent": _bound_agent,
         "model_for_user": model_for_user,
@@ -4855,7 +4904,7 @@ def _build_chatv2_driver(
     })
     # 闭包表已由上面两处 _ks.update 直接写进调用方的 scratch（同一 dict 对象）；
     # 这里只把两个 AgentLoop seam 交回去。
-    return _KernelLLM(), _KernelExecAdapter()
+    return _flops_llm_client, _flops_exec_adapter
 
 
 # -------------------- Server 版本 / changelog --------------------
