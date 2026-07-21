@@ -12,6 +12,7 @@ sys.path.insert(0, os.path.join(_HERE, ".."))
 from tools.executor_target import (  # noqa: E402
     ambiguous_target_refusal as ambiguous,
     bound_device_is_offline as bound_offline,
+    bound_device_offline_refusal as bound_offline_refusal,
     no_target_refusal,
     pick_active_device as pick,
     session_owner_routing as by_session,
@@ -56,19 +57,44 @@ def test_failed_resolution_is_not_treated_as_a_choice():
     print("test_failed_resolution_is_not_treated_as_a_choice OK")
 
 
-def test_offline_binding_falls_through_known_tension():
-    """已知口径张力（记录现状，未改）。
-
-    用户设过「这个对话用桌面机」，桌面机休眠后命令会静默落到笔记本上。多台在线时
-    不会这样（上游闸门判为不明确并拒绝），恰好单台在线时那条闸门根本不触发。
-    两种取舍都说得通（「只有一台还挑什么」vs「用户明确说了哪台」），属产品决策，
-    结构重构里保持原行为，用 bound_device_is_offline 把这个状态显式暴露出来。
-    """
-    assert pick(resolved=None, bound_id="desktop", online_ids=["laptop"]) == "laptop"
+def test_offline_binding_is_detected():
     assert bound_offline(bound_id="desktop", online_ids=["laptop"]) is True
     assert bound_offline(bound_id="desktop", online_ids=["desktop"]) is False
-    assert bound_offline(bound_id="", online_ids=["laptop"]) is False
-    print("test_offline_binding_falls_through_known_tension OK")
+    assert bound_offline(bound_id="", online_ids=["laptop"]) is False   # 没绑定就无从违背
+    print("test_offline_binding_is_detected OK")
+
+
+def test_offline_binding_refuses_instead_of_switching_machines():
+    """用户设过「这个对话用桌面机」，桌面机休眠 —— 不改投笔记本。
+
+    绑定是显式动作，而 device_id 的 schema 说明承诺的就是「当前会话绑定的设备」，
+    没说那台不在时换一台。此前多台在线会拒绝（闸门判为不明确），恰好只剩一台在线
+    反而放行 —— 同一个绑定两种情况下行为相反，这才是说不通的地方。
+    """
+    r = bound_offline_refusal(
+        bound_id="desktop-01", bound_name="书房台式机",
+        online_executors=[{"device_id": "lap-1", "device_name": "笔记本"}],
+        function_name="local_exec_command",
+    )
+    assert r["success"] is False and r["error_code"] == "bound_executor_offline"
+    assert "书房台式机" in r["error"] and r["bound_device_id"] == "desktop-01"
+    assert r["available_executors"] == [{"device_id": "lap-1", "device_name": "笔记本"}]
+    assert "确认" in r["hint"] and "select_default_executor_for_current_session" in r["hint"]
+    print("test_offline_binding_refuses_instead_of_switching_machines OK")
+
+
+def test_offline_binding_refusal_falls_back_to_device_id_for_display():
+    """绑定的那台离线，注册信息可能已过期读不到名字 —— 不能显示成空。"""
+    r = bound_offline_refusal(bound_id="d-9", bound_name="", online_executors=[],
+                              function_name="t")
+    assert "d-9" in r["error"]
+    print("test_offline_binding_refusal_falls_back_to_device_id_for_display OK")
+
+
+def test_sole_online_fallback_only_applies_without_a_binding():
+    """没有绑定时用唯一在线的那台不算「换机器」—— 没有任何用户意图被覆盖。"""
+    assert pick(resolved=None, bound_id="", online_ids=["only"]) == "only"
+    print("test_sole_online_fallback_only_applies_without_a_binding OK")
 
 
 # ── session 反查 ─────────────────────────────────────────────────────────────
