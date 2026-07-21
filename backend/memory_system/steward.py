@@ -43,6 +43,13 @@ from common.proxy_config import llm_proxy_env_for_model
 from llm_system.dashscope_cache import maybe_apply_dashscope_context_cache
 from usage_system.metering import parse_usage_from_chunk_or_response
 
+from memory_system.tool_guard import (
+    conversation_phase_file_refusal,
+    encryption_refusal,
+    target_allowed,
+    tools_for_phase,
+    wrong_target_refusal,
+)
 from memory_system.phases import (
     NO_TOOLS_NUDGE,
     NUDGE,
@@ -261,19 +268,11 @@ MEMORY_STEWARD_TOOLS = [
 _MEMORY_STEWARD_PHASE_ORDER: Tuple[str, ...] = PHASE_ORDER
 
 # 各步允许的文件类 target（conversation 步无文件）
-_PHASE_ALLOWED_TARGETS: Dict[str, Set[str]] = {
-    "conversation": set(),
-    "day": {"day"},
-    "recent": {"recent"},
-    "long": {"long"},
-}
 
 
 def _tools_for_phase(phase: str) -> List[dict]:
     """conversation 步仅印象 + done；其余步为读/改文件 + done。"""
-    names_conv = {"update_conversation_impression", "memory_steward_done"}
-    names_file = {"memory_read_file", "memory_apply_edit", "memory_steward_done"}
-    want = names_conv if phase == "conversation" else names_file
+    want = tools_for_phase(phase)
     out: List[dict] = []
     for t in MEMORY_STEWARD_TOOLS:
         fn = t.get("function") or {}
@@ -1002,45 +1001,24 @@ def _execute_memory_steward_tool(
     # 这里在 tool 入口就拒，配合 chat_v2 入口已有的 k_agent_wire 强制要求形成纵深防御。
     # 参 [[feedback-encryption-field-read-audit]]。
     def _refuse_if_encrypted_no_kagent() -> Optional[str]:
-        try:
+        # 依赖延迟导入（循环依赖）。导入失败同样属于「判定不出加密状态」，
+        # 走同一条拒绝路径 —— 不能让它炸穿整个管家，也不能放行。
+        def _load(*a, **kw):
             from agentf_system.storage import _load_agent_record  # noqa: PLC0415
+            return _load_agent_record(*a, **kw)
+
+        def _kagent():
             from conversation_system.crypto_context import get_active_kagent  # noqa: PLC0415
-            _rec = _load_agent_record(r, uid, aid)
-            if _rec and bool(_rec.get("encrypted")) and get_active_kagent() is None:
-                return json.dumps(
-                    {
-                        "ok": False,
-                        "error": (
-                            f"encrypted agent {aid!r} 的 memory 读写拒绝：本请求 K_agent 不在 "
-                            "contextvar（client 没传 k_agent_wire 或派生失败），强写会用首次写入"
-                            "模式顶掉真实加密 memory。请确认 chat_v2 body 带 k_agent_wire 后重试。"
-                        ),
-                    },
-                    ensure_ascii=False,
-                )
-        except Exception:
-            pass
-        return None
+            return get_active_kagent()
+
+        return encryption_refusal(r, uid, aid, load_agent_record=_load, active_kagent=_kagent)
 
     if name == "memory_read_file":
         if phase == "conversation":
-            return json.dumps(
-                {
-                    "ok": False,
-                    "error": "本步（对话印象）不允许读取文件类记忆，请用 update_conversation_impression 或 memory_steward_done",
-                },
-                ensure_ascii=False,
-            )
+            return conversation_phase_file_refusal(name)
         tgt = (args.get("target") or "").strip().lower()
-        allowed = _PHASE_ALLOWED_TARGETS.get(phase, set())
-        if tgt not in allowed:
-            return json.dumps(
-                {
-                    "ok": False,
-                    "error": f"本步仅允许 target∈{sorted(allowed)}，当前为 {tgt!r}",
-                },
-                ensure_ascii=False,
-            )
+        if not target_allowed(phase, tgt):
+            return wrong_target_refusal(phase, tgt)
         refusal = _refuse_if_encrypted_no_kagent()
         if refusal is not None:
             return refusal
@@ -1065,23 +1043,10 @@ def _execute_memory_steward_tool(
 
     if name == "memory_apply_edit":
         if phase == "conversation":
-            return json.dumps(
-                {
-                    "ok": False,
-                    "error": "本步（对话印象）不允许 memory_apply_edit",
-                },
-                ensure_ascii=False,
-            )
+            return conversation_phase_file_refusal(name)
         tgt = (args.get("target") or "").strip().lower()
-        allowed = _PHASE_ALLOWED_TARGETS.get(phase, set())
-        if tgt not in allowed:
-            return json.dumps(
-                {
-                    "ok": False,
-                    "error": f"本步仅允许 target∈{sorted(allowed)}，当前为 {tgt!r}",
-                },
-                ensure_ascii=False,
-            )
+        if not target_allowed(phase, tgt):
+            return wrong_target_refusal(phase, tgt)
         refusal = _refuse_if_encrypted_no_kagent()
         if refusal is not None:
             return refusal
