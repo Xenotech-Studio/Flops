@@ -415,6 +415,7 @@ from memory_system.steward import (
 from conversation_system.run_hooks import RunLifecycleHooks
 from conversation_system.interrupt_helpers import apply_resume_user_interaction
 from conversation_system import regenerate_prep as _regen_prep
+from llm_system import error_reporting as _err_report
 try:
     from common.proxy_config import (
         get_proxy_url as get_llm_proxy_url,
@@ -15536,98 +15537,19 @@ async def chat_stream(
                     ))
             except Exception as e:
                 import traceback
-                error_str = str(e)
-                logger.error(f"[{request_id}] {get_time_offset(request_start_time)} ========== 发生错误 ==========")
-                logger.error(f"[{request_id}] {get_time_offset(request_start_time)} 错误类型: {type(e).__name__}")
-                logger.error(f"[{request_id}] {get_time_offset(request_start_time)} 错误信息: {error_str}")
-                # 尝试记录异常上的供应商/状态码/原始响应（LiteLLM 异常常有 status_code, llm_provider, response 等）
-                # 注：llm_provider 多为 'openai'，因我们所有供应商都按 OpenAI 兼容格式接入，并非真实调用 OpenAI 官方 API
-                _status = getattr(e, "status_code", None)
-                _provider = getattr(e, "llm_provider", None)
-                _msg_attr = getattr(e, "message", None)
-                _body = getattr(e, "body", None)
-                _response = getattr(e, "response", None)
-                logger.error(
-                    f"[{request_id}] {get_time_offset(request_start_time)} 异常属性: status_code={_status!r} llm_provider={_provider!r} message_attr={_msg_attr!r} body={_body!r} response={type(_response).__name__ if _response is not None else None}"
-                )
-                # 异常链：litellm 常把真实底层错误（httpx RemoteProtocolError / 供应商带 body 的 5xx）
-                # 埋在 __cause__ / __context__。不打就区分不出「纯传输断连(无正文可看)」vs「真 500 带体」
-                # —— 二者在上面都表现成 body=None。
-                _cause = getattr(e, "__cause__", None)
-                _ctx = getattr(e, "__context__", None)
-                if _cause is not None or _ctx is not None:
-                    logger.error(
-                        f"[{request_id}] {get_time_offset(request_start_time)} 异常链: "
-                        f"cause={type(_cause).__name__ if _cause is not None else None}:{str(_cause)[:300]!r} "
-                        f"context={type(_ctx).__name__ if _ctx is not None else None}:{str(_ctx)[:300]!r}"
-                    )
-                if _body is not None:
-                    logger.error(f"[{request_id}] {get_time_offset(request_start_time)} 供应商响应 body 原文: {_body!r}")
-                if _response is not None:
-                    _resp_text = (
-                        getattr(_response, "text", None)
-                        or getattr(_response, "content", None)
-                        or getattr(_response, "body", None)
-                    )
-                    if _resp_text is None and callable(getattr(_response, "read", None)):
-                        try:
-                            _resp_text = _response.read()
-                        except Exception:
-                            pass
-                    if _resp_text is not None and not isinstance(_resp_text, str):
-                        _resp_text = _resp_text.decode("utf-8", errors="replace") if isinstance(_resp_text, bytes) else str(_resp_text)
-                    if _resp_text:
-                        logger.error(f"[{request_id}] {get_time_offset(request_start_time)} 供应商 response 原文: {_resp_text!r}")
-                    else:
-                        _resp_type = type(_response).__name__
-                        _resp_status = getattr(_response, "status_code", getattr(_response, "status", None))
-                        logger.error(f"[{request_id}] {get_time_offset(request_start_time)} 供应商 response 无正文或为空 (type={_resp_type} status={_resp_status})")
-                logger.error(f"[{request_id}] {get_time_offset(request_start_time)} 错误堆栈:")
+                # 诊断字段抽取与文案归类都是纯函数，见 llm_system.error_reporting
+                _pfx = f"[{request_id}] {get_time_offset(request_start_time)} "
+                logger.error(f"{_pfx}========== 发生错误 ==========")
+                for _line in _err_report.diagnostic_lines(e):
+                    logger.error(_pfx + _line)
+                logger.error(f"{_pfx}错误堆栈:")
                 traceback.print_exc()
-                
-                # 格式化错误消息，对用户更友好
-                if "401" in error_str or "Unauthorized" in error_str or "No cookie auth credentials" in error_str:
-                    error_msg = "API Key 认证失败。请检查 config.py 中当前模型对应 Key（OpenRouter / MINIMAX_API_KEY / DASHSCOPE_API_KEY）是否正确。"
-                    logger.error(f"[{request_id}] {get_time_offset(request_start_time)} API Key 认证失败")
-                elif "500" in error_str or "Internal Server Error" in error_str:
-                    error_msg = "当前模型供应商服务器暂时不可用，请稍后重试。"
-                    logger.error(f"[{request_id}] {get_time_offset(request_start_time)} 供应商 500 错误")
-                elif (
-                    "rate limit" in error_str.lower()
-                    or "429" in error_str
-                    or "concurrency limit" in error_str.lower()
-                ):
-                    error_msg = (
-                        "供应商限流：请求过频或并发数达上限，请稍后重试，"
-                        "或减少同时进行的对话 / 多步工具轮次。"
-                    )
-                    logger.warning(f"[{request_id}] {get_time_offset(request_start_time)} API 429 / 并发或频率限制")
-                elif "timeout" in error_str.lower():
-                    error_msg = "请求超时，请稍后重试。"
-                    logger.error(f"[{request_id}] {get_time_offset(request_start_time)} 请求超时")
-                elif "not available in your region" in error_str.lower():
-                    error_msg = (
-                        f"当前模型不可用：{model_for_user}\n"
-                        "原因：该模型在你当前区域不可用（OpenRouter 403）。\n"
-                        "建议：在下方模型选择器切换到其他可用模型。"
-                    )
-                    logger.warning(f"[{request_id}] {get_time_offset(request_start_time)} 区域限制: {model_for_user}")
-                elif "request not allowed" in error_str.lower():
-                    error_msg = (
-                        f"当前模型请求被拒绝：{model_for_user}\n"
-                        "可能原因：账号权限、区域限制或 provider 策略限制。\n"
-                        "建议：切换模型后重试。"
-                    )
-                    logger.warning(f"[{request_id}] {get_time_offset(request_start_time)} 请求被拒绝: {model_for_user}")
-                else:
-                    # per-step 刷新的模型写在 scratch（驱动闭包已搬出本函数作用域）
-                    _cur_model = agent_ctx.scratch.get("model_for_user") or model_for_user
-                    error_msg = f"调用模型 {_cur_model} 时发生错误：{error_str}"
-                    logger.error(f"[{request_id}] {get_time_offset(request_start_time)} 未知错误: {error_str}")
-                
-                # 打印详细错误信息
-                logger.error(f"[{request_id}] {get_time_offset(request_start_time)} 完整错误堆栈:")
-                traceback.print_exc()
+
+                # per-step 刷新的模型写在 scratch（驱动闭包已搬出本函数作用域）
+                _cur_model = agent_ctx.scratch.get("model_for_user") or model_for_user
+                error_msg, _err_category = _err_report.classify_user_facing_error(str(e), _cur_model)
+                _log = logger.warning if _err_report.is_expected_category(_err_category) else logger.error
+                _log(f"{_pfx}错误归类: {_err_category} — {error_msg.splitlines()[0]}")
                 yield _ev.Error(error_msg)
                 total_duration = time.time() - request_start_time
                 logger.info(f"[{request_id}] {get_time_offset(request_start_time)} ========== 错误处理完成 ==========")
