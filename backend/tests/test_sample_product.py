@@ -136,6 +136,55 @@ def test_session_round_trips_through_the_fine_grained_database():
     print("test_session_round_trips_through_the_fine_grained_database OK")
 
 
+def test_agent_identity_reaches_the_llm_request():
+    """接缝是活的：人设与记忆真的进了请求，而不只是实体本身自洽。"""
+    seen = {}
+
+    class Recording:
+        async def acompletion(self, **request):
+            seen.update(request)
+            return sample._ScriptedStream({"chunks": ["好"]})
+
+    async def _go():
+        mem = sample.NotebookMemory()
+        mem.notes.append("用户叫小明")
+        agent = sample.Agent(instructions="你话很少", memory=mem, tools=[])
+        runtime = sample.build_runtime([], agent=agent)
+        runtime.llm = Recording()
+        session = runtime.load_session("t")
+        run = runtime.start(session, sample.Query(content="hi", by=sample.Contributor.USER))
+        async for _ in run.subscribe():
+            pass
+
+    asyncio.run(_go())
+    system = [m for m in seen["messages"] if m.get("role") == "system"]
+    assert len(system) == 1, "只该有一条 system"
+    assert "你话很少" in system[0]["content"] and "用户叫小明" in system[0]["content"]
+    assert seen["tools"] == [], "空工具集要被尊重，不能退回 runtime 全集"
+    print("test_agent_identity_reaches_the_llm_request OK")
+
+
+def test_memory_update_does_not_block_the_subscriber():
+    """订阅者收完流时记忆还没写完 —— 这正是不 await 的意义。"""
+    class SlowMemory(sample.NotebookMemory):
+        async def remember(self, session):
+            await asyncio.sleep(0.2)
+            await super().remember(session)
+
+    async def _go():
+        mem = SlowMemory()
+        agent = sample.Agent(instructions="p", memory=mem)
+        runtime = sample.build_runtime([{"chunks": ["好"]}], agent=agent)
+        session = runtime.load_session("t")
+        run = runtime.start(session, sample.Query(content="hi", by=sample.Contributor.USER))
+        async for _ in run.subscribe():
+            pass
+        return mem.notes                      # 流结束的这一刻
+
+    assert asyncio.run(_go()) == [], "记忆若已写完，说明订阅者被记忆更新拖住了"
+    print("test_memory_update_does_not_block_the_subscriber OK")
+
+
 _TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
 
 if __name__ == "__main__":

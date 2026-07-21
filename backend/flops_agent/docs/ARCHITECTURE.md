@@ -375,7 +375,7 @@ patch_meta(session_id, fields)           元数据局部更新
 | | 状态 |
 |---|---|
 | Runtime / Session / Query / Run / Runner / Event / Database / Coalescer / Interaction | ✅ 已实现，103 个内核单测 |
-| `Agent`（人设 + 记忆 + 工具集） | ❌ 名词已定，**尚未实现** |
+| `Agent`（人设 + 记忆 + 工具集） | ✅ 已实现并接线（`agent.py`；接缝在 `Runner.build_request` / `finalize`） |
 | 供应商坑修补 / usage 归一化 / 参数截断兜底 | ❌ 仍在产品侧（约 7 类） |
 | 安全审核（~1040 行） | ❌ 仍在产品侧 |
 | 本地执行端（~2500 行，散在 server.py） | ❌ 仍在产品侧 |
@@ -409,7 +409,7 @@ patch_meta(session_id, fields)           元数据局部更新
 |---|---|
 | 挂起标记存哪、怎么被下一个请求捡起来 | **未决** —— 决策已抽象成 `Interaction.suspend()`，但「存取」还没有内核形态（可能需要 `SuspensionStore` 协议） |
 | 跨进程续跑（热加载后新进程接管未完成的 run） | **未决** —— 涉及 run 状态序列化与密钥交接 |
-| `Agent` 的接口（人设 / 记忆 / 工具集如何组合进 prompt） | 原则已定，接口未定 |
+| `Agent` 的接口（人设 / 记忆 / 工具集如何组合进 prompt） | 已定：人设在前记忆在后、合并进单条 system；`tools=None` 用全集、`[]` 明确不给；记忆更新在订阅者结束后的后台跑 |
 | `RESUME` / `TRIGGER` 是否也该拆成「先追加再跑」 | 未决（与挂起/恢复归属一并想） |
 | `Run` 与 `Runner` 名字相近是否可接受 | 倾向接受（语义关系本就如此） |
 | 解密时机三选一 | 倾向「按投影解密」 |

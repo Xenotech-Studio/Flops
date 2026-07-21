@@ -372,6 +372,11 @@ class Runner:
         if getattr(self.runtime, "model", None):
             request["model"] = self.runtime.model
         request.update(getattr(self.runtime, "completion_kwargs", None) or {})
+        agent = self.agent
+        if agent is not None:
+            # 身份最后组装：它要能覆盖 runtime 的默认（模型、工具集），
+            # 也要能把人设与记忆放到 system 的最前面。
+            request = await agent.compose_request(request, session=self.session, query=self.query)
         return request
 
     async def on_chunk(self, chunk: Any) -> None:
@@ -466,9 +471,23 @@ class Runner:
         await self.notify_history_changed()
         return True
 
+    @property
+    def agent(self):
+        """本轮的身份。会话级优先于 runtime 级 —— 一个进程可以有多个人设。"""
+        return getattr(self.session, "agent", None) or getattr(self.runtime, "agent", None)
+
     async def finalize(self, status: RunStatus) -> None:
-        """收尾。基类默认落库 —— 无论正常结束、被打断还是失败，都不丢进度。"""
+        """收尾。基类默认落库 —— 无论正常结束、被打断还是失败，都不丢进度。
+
+        随后安排记忆更新。**不 await**：那往往是几次 LLM 调用，等它就意味着订阅者
+        的流要多等几秒才结束，用户已经读完回复了界面还在转。
+        """
         await self.persist()
+        agent = self.agent
+        if agent is not None and status is RunStatus.DONE:
+            # 只在正常结束时更新记忆：被打断/失败的一轮内容不完整，
+            # 拿它去蒸馏会把半截事实写进长期记忆。
+            agent.schedule_remember(self.session)
 
     def __repr__(self) -> str:
         return f"<{type(self).__name__} run={self.run.id} step={self.step}>"
