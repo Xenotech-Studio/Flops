@@ -32,6 +32,7 @@ from typing import Any, Dict, List, Optional
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
 
 from flops_agent import (  # noqa: E402
+    Agent,
     Contributor,
     InMemoryDatabase,
     Query,
@@ -229,9 +230,30 @@ class LocalExecutor:
 # 4. 你的 HTTP 层做的事
 # ══════════════════════════════════════════════════════════════════════════
 
-def build_runtime(script: List[Dict[str, Any]]) -> Runtime:
+class NotebookMemory:
+    """一份最简记忆：记住用户说过的话。
+
+    **存哪、怎么蒸馏、多久过期全是产品的事** —— 内核只规定「拼请求时读、回合后写」。
+    真实产品这里是 Redis + 一轮 LLM 整理。
+    """
+
+    def __init__(self):
+        self.notes: List[str] = []
+
+    async def recall(self, session: Any, *, query: Any = None) -> str:
+        return ("【你记得】\n" + "\n".join(self.notes)) if self.notes else ""
+
+    async def remember(self, session: Any) -> None:
+        for m in getattr(session, "messages", []):
+            if m.get("role") == "user" and m.get("content"):
+                self.notes.append(str(m["content"])[:40])
+        print(f"    [memory] 回合后更新，现有 {len(self.notes)} 条")
+
+
+def build_runtime(script: List[Dict[str, Any]], agent: Optional[Agent] = None) -> Runtime:
     """产品启动时装配一次。之后每个请求都用它。"""
     return Runtime(
+        agent=agent,
         llm=ScriptedLLM(script),
         tools=TOOLS,
         database=InMemoryDatabase(),      # 真实产品换成你的 Redis / Postgres 适配
@@ -261,9 +283,10 @@ async def handle_chat_request(runtime: Runtime, session_id: str, text: str):
 # 5. 跑一遍
 # ══════════════════════════════════════════════════════════════════════════
 
-async def demo(title: str, script: List[Dict[str, Any]], text: str) -> None:
+async def demo(title: str, script: List[Dict[str, Any]], text: str,
+               agent: Optional[Agent] = None) -> None:
     print(f"\n{'=' * 66}\n{title}\n{'=' * 66}")
-    runtime = build_runtime(script)
+    runtime = build_runtime(script, agent=agent)
     try:
         async for delivery in handle_chat_request(runtime, "demo-session", text):
             event = getattr(delivery, "event", delivery)
@@ -295,8 +318,24 @@ async def main() -> None:
         ],
         "把 /tmp/x 删了",
     )
+    memory = NotebookMemory()
+    assistant = Agent(
+        id="a1", name="小助手",
+        instructions="你是一个话很少的助手。",
+        memory=memory,
+        tools=[],                    # 空列表 = 明确不给工具（不同于 None「用全集」）
+    )
+    await demo(
+        "场景四：带人设与记忆的 agent",
+        [{"chunks": ["好的。"]}],
+        "我叫小明",
+        agent=assistant,
+    )
+    await asyncio.sleep(0.05)        # 记忆在后台更新，不挡订阅者 —— 这里等它一下好演示
+    print(f"    记忆内容：{memory.notes}")
+
     print(f"\n{'=' * 66}")
-    print("看点：三个场景里产品代码只写了工具表、危险规则、一个 Runner。")
+    print("看点：四个场景里产品代码只写了工具表、危险规则、一个 Runner、一份记忆。")
     print("循环、订阅、取消、挂起续起全在内核里，一行都没写。")
 
 

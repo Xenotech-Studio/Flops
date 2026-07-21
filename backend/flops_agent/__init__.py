@@ -101,6 +101,7 @@ from .hooks import (
     TurnDecision,
 )
 from .llm_client import LLMStreamClient
+from .agent import Agent, Memory
 from .database import Database, InMemoryDatabase, sync_session
 from .safety import Inspector, Review, Rule, Verdict, fallback_decision, scan
 from .interaction import Interaction, InteractionKind, StepPlan, UNSET
@@ -123,6 +124,8 @@ from .tools.registry import ToolContext
 from . import auth, crypto, run, tools  # noqa: E402,F401
 
 __all__ = [
+    "Agent",
+    "Memory",
     # 门面
     "Runtime",
     "AgentRuntime",

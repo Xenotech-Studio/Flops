@@ -55,6 +55,7 @@ class Runtime:
         tools: Optional[list] = None,
         database: Any = None,
         executor: Any = None,
+        agent: Any = None,
         runner: Optional[Type[Runner]] = None,
         coalescer: Optional[Any] = None,
         session_class: Optional[Type[Session]] = None,
@@ -66,6 +67,7 @@ class Runtime:
         self.tools = tools
         self.database = database
         self.executor = executor
+        self.agent = agent
         self.runner: Type[Runner] = runner or Runner
         self.coalescer = coalescer
         self.session_class: Type[Session] = session_class or Session
