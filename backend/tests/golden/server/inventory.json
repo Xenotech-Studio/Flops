@@ -1,0 +1,57 @@
+{
+  "plain_text": {
+    "frames": 10,
+    "types": {
+      "conversation_title": 1,
+      "context_projection_l1": 1,
+      "thinking": 1,
+      "step_timings": 1,
+      "step_timings_stream": 1,
+      "step_timings_final": 1,
+      "content_delta": 2,
+      "usage": 1,
+      "done": 1
+    },
+    "conversation_id": "3a3a2dd1a87447bab04a15e3f2db9a25"
+  },
+  "reasoning_then_text": {
+    "frames": 11,
+    "types": {
+      "conversation_title": 1,
+      "context_projection_l1": 1,
+      "thinking": 1,
+      "step_timings": 1,
+      "step_timings_stream": 1,
+      "thinking_delta": 2,
+      "step_timings_final": 1,
+      "content_delta": 1,
+      "usage": 1,
+      "done": 1
+    },
+    "conversation_id": "5a547d04b77b4e789aecbd28796bb73c"
+  },
+  "single_tool": {
+    "frames": 26,
+    "types": {
+      "conversation_title": 1,
+      "context_projection_l1": 1,
+      "thinking": 3,
+      "step_timings": 1,
+      "tool_call_start": 1,
+      "tool_call_delta": 1,
+      "tool_call_ready": 2,
+      "tool_call_executing": 2,
+      "tool_start": 2,
+      "tool_result_chunk": 2,
+      "tool_result": 2,
+      "tool_call_done": 2,
+      "step_complete": 1,
+      "step_timings_stream": 1,
+      "step_timings_final": 1,
+      "content_delta": 1,
+      "usage": 1,
+      "done": 1
+    },
+    "conversation_id": "4d56e37098084b5d85d9b4a85bf01ddb"
+  }
+}

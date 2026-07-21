@@ -1,0 +1,22 @@
+data: {"type": "conversation_title", "title": "golden: think then answer", "conversation_id": "5a547d04b77b4e789aecbd28796bb73c"}
+
+data: {"type": "context_projection_l1", "conversation_id": "5a547d04b77b4e789aecbd28796bb73c", "context_projection_l1": {"compress_enabled": true, "verbatim_tail_l1_chars": 125, "verbatim_min_chars": 0, "verbatim_max_chars": 200000, "verbatim_hard_max_chars": 250000, "verbatim_min_tail_chars": 60000, "verbatim_min_tail_messages": 20, "summary_injection_l1_chars": 0, "tools_schema_l1_chars": 3849, "total_projection_l1_chars": 12211, "decision_unit": "token", "verbatim_tail_tokens": 37, "verbatim_max_tokens": 660000, "verbatim_hard_max_tokens": 950000, "verbatim_min_tail_tokens": 20000, "summary_injection_tokens": 0, "primary_system_tokens": 4075, "tools_schema_tokens": 1564, "total_projection_tokens": 5676, "model_max_input_tokens": 1000000, "primary_system_l1_chars": 8237, "plaintext_available": true}}
+
+data: {"type": "thinking"}
+
+data: {"type": "step_timings", "conversation_id": "5a547d04b77b4e789aecbd28796bb73c", "run_id": "4abf93fce3254f41a7a2f44444197e5e", "timings": {"kconv_ready": 0, "load_done": 1, "flowdoc_save_done": 1, "estimates_done": 11, "llm_messages_done": 12, "completion_kw_built": 22, "llm_call_start": 22}}
+
+data: {"type": "step_timings_stream", "conversation_id": "5a547d04b77b4e789aecbd28796bb73c", "run_id": "4abf93fce3254f41a7a2f44444197e5e", "timings": {"completion_kw_built": 22, "llm_call_start": 22, "llm_call_await_start": 22, "first_stream_chunk": 22, "first_thinking_chunk": 22}}
+
+data: {"type": "thinking_delta", "content": "thinking...", "done": false}
+
+data: {"type": "thinking_delta", "content": " more.", "done": false}
+
+data: {"type": "step_timings_final", "conversation_id": "5a547d04b77b4e789aecbd28796bb73c", "run_id": "4abf93fce3254f41a7a2f44444197e5e", "timings": {"completion_kw_built": 22, "llm_call_start": 22, "llm_call_await_start": 22, "first_stream_chunk": 22, "first_substantive_chunk": 23, "first_thinking_ms": 23, "first_text_ms": 23}}
+
+data: {"content": "Answer: 42", "done": false}
+
+data: {"type": "usage", "usage_stats": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "by_model": {}, "estimated_cost_usd": 0.0}, "usage_run": {"run_id": "4abf93fce3254f41a7a2f44444197e5e", "completed_at": "2026-07-21T11:40:52.318059", "regenerate": false, "continue_agent": false, "after_user_index": null, "last_message_index": 1, "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "estimated_cost_usd": 0.0, "by_model": {}}}, "conversation_id": "5a547d04b77b4e789aecbd28796bb73c"}
+
+data: {"content": "", "done": true, "send_queue_pending": 0}
+
