@@ -15,6 +15,9 @@
 
 在线判定用心跳时间窗（``LOCAL_EXECUTOR_ONLINE_WINDOW_SECONDS``）而非连接状态 ——
 WebSocket 断开与「机器不可用」不是一回事，短暂重连期间不该让任务全部失败。
+
+「谁在线」（``_list_online_local_executors``）也在本模块：它既是路由的输入，
+也只有路由关心它的口径（时间窗、能力过滤）。
 """
 from __future__ import annotations
 
@@ -218,8 +221,65 @@ def _resolve_executor_id(user_id: str, requested: str) -> Dict[str, Any]:
         "available_device_names": all_names,
     }
 
+def _list_online_local_executors(user_id: str) -> List[Dict[str, Any]]:
+    """
+    获取当前用户在线/最近注册的本地执行端列表（从 Redis 读取）。
+
+    Returns:
+        list[dict]: executor_data 列表（按 updated_at 倒序）
+    """
+    if not redis_client_user:
+        return []
+    devices_key = f"local_executors:{user_id}"
+    try:
+        raw_ids = redis_client_user.smembers(devices_key) or set()
+    except Exception:
+        raw_ids = set()
+
+    executors: List[Dict[str, Any]] = []
+    for raw_device_id in raw_ids:
+        device_id = raw_device_id.decode("utf-8") if isinstance(raw_device_id, (bytes, bytearray)) else str(raw_device_id)
+        device_id = (device_id or "").strip()
+        if not device_id:
+            continue
+        key = f"local_executor:{user_id}:{device_id}"
+        if not redis_client_user.exists(key):
+            continue
+        try:
+            payload = json.loads(redis_client_user.get(key))
+            if isinstance(payload, dict):
+                state = _executor_online_state(payload)
+                if state["online"]:
+                    merged = dict(payload)
+                    merged.update(state)
+                    executors.append(merged)
+        except Exception:
+            continue
+
+    executors.sort(key=lambda x: x.get("last_heartbeat_at", "") or x.get("updated_at", "") or "", reverse=True)
+    return executors
+
+
+async def _executor_unregister_inflight(
+    user_id: str, conversation_id: str, task_id: str, device_id: str
+) -> None:
+    if not conversation_id or not str(conversation_id).strip() or not task_id:
+        return
+    cid = str(conversation_id).strip()
+    async with _executor_inflight_lock:
+        k = (user_id, cid)
+        lst = _executor_inflight_by_conversation.get(k)
+        if not lst:
+            return
+        _executor_inflight_by_conversation[k] = [(t, d) for t, d in lst if not (t == task_id and d == device_id)]
+        if not _executor_inflight_by_conversation[k]:
+            del _executor_inflight_by_conversation[k]
+
+
 __all__ = [
     "_bound_executor_id_from_conversation",
+    "_executor_unregister_inflight",
+    "_list_online_local_executors",
     "_executor_online_state",
     "_has_local_tool_default_target",
     "_list_registered_local_executors",

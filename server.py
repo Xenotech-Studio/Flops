@@ -5200,11 +5200,12 @@ def startup_event():
     _ts_sensrev._write_llm_request_log = _write_llm_request_log
     import tools.executor_workspace as _ts_wr
     _ts_wr.redis_client_user = redis_client_user
-    _ts_wr._list_online_local_executors = _list_online_local_executors
-    # 其余 4 个已随「执行端路由」搬到 tools.executor_routing，那边直接 import，
-    # 无需再经注入 —— 注入只该用于「真的绕不开循环依赖」的场合。
+    # 执行端相关依赖已全部搬到 tools.executor_routing，那边直接 import 即可，
+    # 无需注入 —— 注入只该用于「真的绕不开循环依赖」的场合。
     import tools.executor_routing as _ts_route
     _ts_route.redis_client_user = redis_client_user
+    import tools.executor_memory as _ts_emem
+    _ts_emem.redis_client_user = redis_client_user
     # Admin router 的 redis：模块级 register_admin_routes 调用发生在本 startup 之前，
     # 那时 redis_client_user 还是 None，故在此补注入（其余符号在注册时已注入完毕）。
     import routers.admin as _r_admin_mod
@@ -6869,8 +6870,14 @@ from tools.sensitive_review import (
     review_sensitive_local_command,
     wait_sensitive_review_decision,
 )
+from tools.executor_memory import (
+    _load_executor_memory,
+    _record_executor_memory_success,
+)
 from tools.executor_routing import (
     _bound_executor_id_from_conversation,
+    _executor_unregister_inflight,
+    _list_online_local_executors,
     _has_local_tool_default_target,
     _list_registered_local_executors,
     _online_executor_device_ids,
@@ -7987,45 +7994,6 @@ def is_conversation_cancelled(user_id: str, conversation_id: str) -> bool:
     return bool(redis_client_user and redis_client_user.exists(key))
 
 
-def _list_online_local_executors(user_id: str) -> List[Dict[str, Any]]:
-    """
-    获取当前用户在线/最近注册的本地执行端列表（从 Redis 读取）。
-
-    Returns:
-        list[dict]: executor_data 列表（按 updated_at 倒序）
-    """
-    if not redis_client_user:
-        return []
-    devices_key = f"local_executors:{user_id}"
-    try:
-        raw_ids = redis_client_user.smembers(devices_key) or set()
-    except Exception:
-        raw_ids = set()
-
-    executors: List[Dict[str, Any]] = []
-    for raw_device_id in raw_ids:
-        device_id = raw_device_id.decode("utf-8") if isinstance(raw_device_id, (bytes, bytearray)) else str(raw_device_id)
-        device_id = (device_id or "").strip()
-        if not device_id:
-            continue
-        key = f"local_executor:{user_id}:{device_id}"
-        if not redis_client_user.exists(key):
-            continue
-        try:
-            payload = json.loads(redis_client_user.get(key))
-            if isinstance(payload, dict):
-                state = _executor_online_state(payload)
-                if state["online"]:
-                    merged = dict(payload)
-                    merged.update(state)
-                    executors.append(merged)
-        except Exception:
-            continue
-
-    executors.sort(key=lambda x: x.get("last_heartbeat_at", "") or x.get("updated_at", "") or "", reverse=True)
-    return executors
-
-
 def _executor_display_name(user_id: str, device_id: str) -> str:
     """读 Redis 拿 device_name；用于把执行端友好名注入 local_* 工具返回，给前端卡片图标 tooltip 用。"""
     if not redis_client_user or not device_id:
@@ -8382,114 +8350,6 @@ def _list_workspace_skills_payload(
         "source": "redis_workspace_skills",
         "note": "数据来自服务端 Redis（由执行端连接/心跳上报；离线时为上次同步结果）。",
     }
-
-
-def _executor_memory_key(user_id: str) -> str:
-    return f"executor_memory:{user_id}"
-
-
-def _load_executor_memory(user_id: str) -> Dict[str, Any]:
-    """
-    读取用户的执行端偏好记忆（JSON）。
-
-    结构（v1）：
-    {
-      "version": 1,
-      "updated_at": "...",
-      "by_capability": {
-        "executor.command.exec": {
-          "dev_xxx": {"count": 3, "last_used_at": "..."}
-        }
-      },
-      "by_tool": {
-        "local_exec_command": {
-          "dev_xxx": {"count": 3, "last_used_at": "..."}
-        }
-      }
-    }
-    """
-    if not redis_client_user:
-        return {"version": 1, "updated_at": "", "by_capability": {}, "by_tool": {}}
-    key = _executor_memory_key(user_id)
-    if not redis_client_user.exists(key):
-        return {"version": 1, "updated_at": "", "by_capability": {}, "by_tool": {}}
-    try:
-        raw = redis_client_user.get(key)
-        parsed = json.loads(raw)
-        if isinstance(parsed, dict):
-            parsed.setdefault("version", 1)
-            parsed.setdefault("by_capability", {})
-            parsed.setdefault("by_tool", {})
-            return parsed
-    except Exception:
-        pass
-    return {"version": 1, "updated_at": "", "by_capability": {}, "by_tool": {}}
-
-
-def _save_executor_memory(user_id: str, memory: Dict[str, Any]) -> None:
-    if not redis_client_user:
-        return
-    try:
-        memory["version"] = 1
-        memory["updated_at"] = datetime.now().isoformat()
-        redis_client_user.set(_executor_memory_key(user_id), json.dumps(memory))
-    except Exception:
-        # 记忆写入失败不影响主流程
-        return
-
-
-def _record_executor_memory_success(
-    *,
-    user_id: str,
-    device_id: str,
-    tool_name: str,
-    required_capabilities: List[str],
-) -> None:
-    """
-    在本地工具成功执行后，写入“偏好记忆”。
-    这里用非常轻量的计数模型：某能力/工具在哪台设备成功次数越多，偏好越强。
-    """
-    device_id = (device_id or "").strip()
-    tool_name = (tool_name or "").strip()
-    if not device_id or not tool_name:
-        return
-    mem = _load_executor_memory(user_id)
-    by_cap = mem.get("by_capability")
-    by_tool = mem.get("by_tool")
-    if not isinstance(by_cap, dict):
-        by_cap = {}
-        mem["by_capability"] = by_cap
-    if not isinstance(by_tool, dict):
-        by_tool = {}
-        mem["by_tool"] = by_tool
-
-    now = datetime.now().isoformat()
-    # 按工具统计
-    tool_map = by_tool.get(tool_name)
-    if not isinstance(tool_map, dict):
-        tool_map = {}
-        by_tool[tool_name] = tool_map
-    tool_stats = tool_map.get(device_id) if isinstance(tool_map.get(device_id), dict) else {}
-    tool_stats["count"] = int(tool_stats.get("count") or 0) + 1
-    tool_stats["last_used_at"] = now
-    tool_map[device_id] = tool_stats
-
-    # 按能力统计
-    if isinstance(required_capabilities, list):
-        for cap in required_capabilities:
-            if not isinstance(cap, str) or not cap.strip():
-                continue
-            cap = cap.strip()
-            cap_map = by_cap.get(cap)
-            if not isinstance(cap_map, dict):
-                cap_map = {}
-                by_cap[cap] = cap_map
-            cap_stats = cap_map.get(device_id) if isinstance(cap_map.get(device_id), dict) else {}
-            cap_stats["count"] = int(cap_stats.get("count") or 0) + 1
-            cap_stats["last_used_at"] = now
-            cap_map[device_id] = cap_stats
-
-    _save_executor_memory(user_id, mem)
 
 
 # -------------------- Chatbot APIs --------------------
@@ -10947,22 +10807,6 @@ async def _executor_register_inflight(
     async with _executor_inflight_lock:
         k = (user_id, cid)
         _executor_inflight_by_conversation.setdefault(k, []).append((task_id, device_id))
-
-
-async def _executor_unregister_inflight(
-    user_id: str, conversation_id: str, task_id: str, device_id: str
-) -> None:
-    if not conversation_id or not str(conversation_id).strip() or not task_id:
-        return
-    cid = str(conversation_id).strip()
-    async with _executor_inflight_lock:
-        k = (user_id, cid)
-        lst = _executor_inflight_by_conversation.get(k)
-        if not lst:
-            return
-        _executor_inflight_by_conversation[k] = [(t, d) for t, d in lst if not (t == task_id and d == device_id)]
-        if not _executor_inflight_by_conversation[k]:
-            del _executor_inflight_by_conversation[k]
 
 
 async def _executor_ws_send_cancel_tool(user_id: str, device_id: str, task_id: str) -> bool:
