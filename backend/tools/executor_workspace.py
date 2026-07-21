@@ -15,13 +15,17 @@ from typing import Any, Dict, Optional
 
 logger = logging.getLogger(__name__)
 
+from tools.executor_routing import (
+    _bound_executor_id_from_conversation,
+    _has_local_tool_default_target,
+    _online_executor_device_ids,
+    _resolve_executor_id,
+)
+
 # ── late-bound server deps（由 server.py 启动时注入）──
+# 只剩这两个：redis 客户端，以及「谁在线」（后者仍长在 server.py 的注册/心跳一段）。
 redis_client_user = None
 _list_online_local_executors = None
-_resolve_executor_id = None
-_bound_executor_id_from_conversation = None
-_has_local_tool_default_target = None
-_online_executor_device_ids = None
 
 
 def _get_workspace_root_for_local_tool_session(
