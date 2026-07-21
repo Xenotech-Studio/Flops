@@ -1,36 +1,134 @@
-"""FLOPS agent framework — extractable kernel.
+"""FLOPS agent framework —— 可独立安装的服务型 agent 运行时内核。
 
-This package is the independently-installable core of FLOPS, carved out of the
-product per the《FLOPS：开源的服务式agent框架》strategy (P1 kernel extraction).
+本文件即**对外契约**：这里导出的名字构成公开 API，其余一律视为内部实现，
+可以随时重构（内部目前仍有大块未拆的历史代码，但不影响这层契约）。
 
-Subpackages
------------
-- ``flops_agent.crypto`` — user-data cryptography engine: AES-256-GCM helpers,
-  the RSA transport keypair (wire wrapping of K_conv / K_agent), and the kernel
-  keyring keystash (hot-reload survival of session keys). Depends only on the
-  standard library + ``cryptography``; it has **no** dependency on any product
-  module (Redis, FastAPI app wiring, user_system, agentf, …).
+最小用法
+--------
+    from flops_agent import AgentRuntime
 
-- ``flops_agent.session`` — SessionStore protocol + host-facing session seam
-  (SRP credential storage, access tokens). Depends only on the standard library
-  (``typing.Protocol``); storage is injected by the host product.
+    runtime = AgentRuntime(llm=my_llm, tools=[get_weather])     # 构造一次
+    async for event in runtime.run(messages=[{"role": "user", "content": "hi"}]):
+        print(event)                                            # 每个请求
 
-- ``flops_agent.tools`` — tool registry & dispatch protocol: ToolContext,
-  kwargs_adapter, register/get APIs, TOOL_REGISTRY, catalog/prompt getters.
-  Contains **no** product copy (DOMAIN_INFO / PACKAGE_SYSTEM_PROMPTS are empty
-  tables in the kernel; the product injects its copy at init time via
-  ``tools.domain_info``). Depends only on the standard library.
+对外实体一览
+------------
+门面
+    AgentRuntime        长生命周期运行时（类比 FastAPI 的 app / redis 的客户端）
+    AgentContext        单次运行的上下文（类比 FastAPI 的 Request）
 
-The product currently imports this package via the shared ``backend/`` sys.path
-root (``backend/flops_agent``). It also ships its own ``pyproject.toml`` so it can
-be ``pip install -e`` -ed as a standalone dependency — the "reverse-install" step —
-without any change to the consuming code.
+输出（事件流）
+    AgentEvent          事件基类
+    TextDelta / ReasoningDelta                  正文与思考增量
+    ToolCallStarted / ToolCallArgsDelta         工具调用的流式装配
+    ToolCallReady / ToolExecuting               工具就绪与开始执行
+    ToolResultDelta / ToolResult                工具输出增量与最终结果
+    StepCompleted / LoopFinished                步与运行的终止
+    Suspended / Cancelled / Error               挂起 / 取消 / 错误
+    ProductEvent        宿主自定义帧的直通通道（内核不解释其内容）
+                        （注：SSE 序列化目前仍在宿主侧 —— 内核尚未提供默认实现，
+                          待补一个 to_sse 默认序列化后并入本契约）
 
-Compatibility: the legacy import path ``data_crypto.*`` is preserved as thin
-re-export shims (``backend/data_crypto/``) so existing call sites keep working
-unchanged.
+扩展点（宿主实现，注入 AgentRuntime）
+    LLMStreamClient     LLM 后端
+    ConversationStore   会话持久化后端（冷热分层 / 加密 / 键布局皆为其内部事）
+    ToolExecutor / ToolContext                  工具分发
+    AgentHooks / NoOpHooks                      产品中间件
+
+中间件控制信号（钩子返回值；一律是数据而非异常，循环因此保持直线可读）
+    StepPlan / StepAction                       本步：正常 / 跳过 LLM / 停止
+    ToolGate / ToolAction                       工具执行前：放行 / 改写 / 拒绝 / 挂起
+    InteractionPlan / InteractionAction         执行后交互：继续 / 阻塞等待 / 挂起
+    TurnDecision / TurnAction                   回合结束：继续同一次运行 / 结束
+
+子包
+    flops_agent.crypto      用户数据加解密（AES-GCM、传输密钥、keystash）
+    flops_agent.session     会话凭据 seam
+    flops_agent.tools       工具注册表与分发协议
+    flops_agent.run         运行态存储（SSE 缓冲、订阅、跨进程续跑）
 """
 
-__all__ = ["crypto", "session", "tools"]
+from .context import AgentContext
+from .conversation_store import ConversationStore
+from .events import (
+    AgentEvent,
+    Cancelled,
+    Error,
+    LoopFinished,
+    ProductEvent,
+    ReasoningDelta,
+    StepCompleted,
+    Suspended,
+    TextDelta,
+    ToolCallArgsDelta,
+    ToolCallReady,
+    ToolCallStarted,
+    ToolExecuting,
+    ToolResult,
+    ToolResultDelta,
+)
+from .executor import ToolExecutor
+from .hooks import (
+    AgentHooks,
+    InteractionAction,
+    InteractionPlan,
+    NoOpHooks,
+    StepAction,
+    StepPlan,
+    ToolAction,
+    ToolGate,
+    TurnAction,
+    TurnDecision,
+)
+from .llm_client import LLMStreamClient
+from .runtime import AgentRuntime
+from .tools.registry import ToolContext
 
-__version__ = "0.1.0"
+# 子包：出现在 __all__ 里就必须真的可取属性，否则 `from flops_agent import *`
+# 与 hasattr 检查都会失败（lazy import 在这里不成立）。
+from . import crypto, run, session, tools  # noqa: E402,F401
+
+__all__ = [
+    # 门面
+    "AgentRuntime",
+    "AgentContext",
+    # 事件
+    "AgentEvent",
+    "TextDelta",
+    "ReasoningDelta",
+    "ToolCallStarted",
+    "ToolCallArgsDelta",
+    "ToolCallReady",
+    "ToolExecuting",
+    "ToolResultDelta",
+    "ToolResult",
+    "StepCompleted",
+    "LoopFinished",
+    "Suspended",
+    "Cancelled",
+    "Error",
+    "ProductEvent",
+    # 扩展点
+    "LLMStreamClient",
+    "ConversationStore",
+    "ToolExecutor",
+    "ToolContext",
+    "AgentHooks",
+    "NoOpHooks",
+    # 控制信号
+    "StepPlan",
+    "StepAction",
+    "ToolGate",
+    "ToolAction",
+    "InteractionPlan",
+    "InteractionAction",
+    "TurnDecision",
+    "TurnAction",
+    # 子包
+    "crypto",
+    "session",
+    "tools",
+    "run",
+]
+
+__version__ = "0.2.0"
