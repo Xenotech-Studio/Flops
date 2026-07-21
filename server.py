@@ -1728,6 +1728,13 @@ def _auto_resolve_tool_domains_for_execute(
     return td
 
 
+INVOKE_SKILL_FOLLOWUP_HINT = (
+    "初稿已注入：可见性+SKILL 已进会话，overlay 已合入。对「辅文即核心」类技能，"
+    "建议紧接着用技能根相对路径做 local_list_files，再按正文读 1 若干份关键辅件，"
+    "再作面向用户的一句话收尾；本返回≠已读完所有辅文。"
+)
+
+
 async def _execute_via_executor(
     tool_call,
     *,
@@ -1915,6 +1922,25 @@ async def _execute_via_executor(
     args = arguments if isinstance(arguments, dict) else {}
     args = _apply_llm_default_timeouts_for_local_tools(function_name, args)
 
+    async def dispatch(inner_tool: str, inner_arguments: Dict[str, Any], **extra):
+        """把内层工具下发到已选定的执行端 —— 五个分支唯一的出口。
+
+        此前各分支重复这 8 个关键字参数，除工具名/参数/超时外完全一致：新增一个下发
+        参数就要记得改五处，漏一处便是一条静默走老路的分支。``extra`` 留给确实只有
+        某条分支需要的东西（后台命令的密钥 blob），其余一律共享。
+        """
+        return await _send_run_tool_and_wait_stream(
+            user_id=user_id,
+            device_id=active_device_id,
+            task_id=task_id,
+            tool_name=inner_tool,
+            arguments=inner_arguments,
+            stream_sink=stream_sink,
+            timeout_seconds=_tool_wait_timeout_seconds(inner_tool, inner_arguments),
+            conversation_id=conversation_id,
+            **extra,
+        )
+
     if function_name == "install_skill_on_executor":
         prep = await _flops_prepare_local_install_skill(user_id=user_id, arguments=args)
         if not prep.get("success"):
@@ -1925,17 +1951,7 @@ async def _execute_via_executor(
         inner_args = prep.get("inner_arguments")
         if not isinstance(inner_args, dict):
             return {"success": False, "error": "Internal error: missing inner_arguments for skill install"}
-        timeout_seconds = _tool_wait_timeout_seconds("_flops_install_skill_extract", inner_args)
-        result = await _send_run_tool_and_wait_stream(
-            user_id=user_id,
-            device_id=active_device_id,
-            task_id=task_id,
-            tool_name="_flops_install_skill_extract",
-            arguments=inner_args,
-            stream_sink=stream_sink,
-            timeout_seconds=timeout_seconds,
-            conversation_id=conversation_id,
-        )
+        result = await dispatch("_flops_install_skill_extract", inner_args)
         if isinstance(result, dict) and result.get("ok") is True and conversation_id:
             try:
                 slug_i = _normalize_clawhub_skill_slug(_coalesce_skill_slug_argument(args))
@@ -1969,26 +1985,14 @@ async def _execute_via_executor(
     elif function_name == "invoke_skill_on_executor":
         slug_inv = _normalize_clawhub_skill_slug(_coalesce_skill_slug_argument(args))
         if not slug_inv:
-            return {"success": False, "error": "Invalid or missing skill_slug"}
-        inner_inv: Dict[str, Any] = {"skill_slug": slug_inv}
-        srp_inv = args.get("skills_relative_path")
-        if srp_inv is not None and str(srp_inv).strip():
-            inner_inv["skills_relative_path"] = str(srp_inv).strip()
-        timeout_inv = _tool_wait_timeout_seconds("_flops_invoke_skill_prepare", inner_inv)
-        result = await _send_run_tool_and_wait_stream(
-            user_id=user_id,
-            device_id=active_device_id,
-            task_id=task_id,
-            tool_name="_flops_invoke_skill_prepare",
-            arguments=inner_inv,
-            stream_sink=stream_sink,
-            timeout_seconds=timeout_inv,
-            conversation_id=conversation_id,
-        )
+            return missing_slug_refusal()
+        inner_inv = invoke_skill_inner_args(args, slug_inv)
+        result = await dispatch("_flops_invoke_skill_prepare", inner_inv)
         if not isinstance(result, dict) or result.get("ok") is not True:
             return result if isinstance(result, dict) else {"success": False, "error": "invoke_skill_on_executor failed"}
-        pkgs_raw = result.get("open_tool_packages") or []
-        pkgs_v = [p for p in pkgs_raw if isinstance(p, str) and _valid_skill_overlay_package_path(p)]
+        pkgs_v = filter_overlay_packages(
+            result.get("open_tool_packages"), _valid_skill_overlay_package_path
+        )
         body_v = str(result.get("body") or "")
         args_opt = args.get("args")
         args_str_v = str(args_opt).strip() if args_opt is not None else ""
@@ -2015,36 +2019,20 @@ async def _execute_via_executor(
             )
         except Exception:
             pass
-        return {
-            "ok": True,
-            "success": True,
-            "skill_slug": slug_inv,
-            "opened_tool_packages": pkgs_v,
-            "skill_md_relative": result.get("skill_md_relative"),
-            "body_char_count": result.get("body_char_count"),
-            "message": "初稿已注入：可见性+SKILL 已进会话，overlay 已合入。对「辅文即核心」类技能，建议紧接着用技能根相对路径做 local_list_files，再按正文读 1 若干份关键辅件，再作面向用户的一句话收尾；本返回≠已读完所有辅文。",
-        }
+        return invoke_skill_success_payload(
+            slug=slug_inv,
+            packages=pkgs_v,
+            prepare_result=result,
+            hint=INVOKE_SKILL_FOLLOWUP_HINT,
+        )
     elif function_name == "transfer_skill_to_global":
         # 读取本地 SKILL.md → AI 评估 is_pure_prompt → 写入用户全局 Redis
         slug_tr = _normalize_clawhub_skill_slug(_coalesce_skill_slug_argument(args))
         if not slug_tr:
-            return {"success": False, "error": "Invalid or missing skill_slug"}
-        inner_tr: Dict[str, Any] = {"skill_slug": slug_tr}
-        srp_tr = args.get("skills_relative_path")
-        if srp_tr is not None and str(srp_tr).strip():
-            inner_tr["skills_relative_path"] = str(srp_tr).strip()
+            return missing_slug_refusal()
+        inner_tr = invoke_skill_inner_args(args, slug_tr)
         # 1. 向 executor 读取 SKILL.md 正文（复用 _flops_invoke_skill_prepare）
-        timeout_tr = _tool_wait_timeout_seconds("_flops_invoke_skill_prepare", inner_tr)
-        read_result = await _send_run_tool_and_wait_stream(
-            user_id=user_id,
-            device_id=active_device_id,
-            task_id=task_id,
-            tool_name="_flops_invoke_skill_prepare",
-            arguments=inner_tr,
-            stream_sink=stream_sink,
-            timeout_seconds=timeout_tr,
-            conversation_id=conversation_id,
-        )
+        read_result = await dispatch("_flops_invoke_skill_prepare", inner_tr)
         if not isinstance(read_result, dict) or read_result.get("ok") is not True:
             return {
                 "success": False,
@@ -2113,34 +2101,16 @@ async def _execute_via_executor(
         # 流式/安全门/agent_blocks/结果处理机制。get/stop 或未知类型在 Phase 1a 未落地。
         exec_tool, exec_args = _subagent_translate_to_executor(function_name, args)
         if not exec_tool:
-            _at = _subagent_agent_type(args)
-            if function_name in ("subagent_get_session", "subagent_stop"):
-                return {
-                    "success": False,
-                    "error": f"{function_name} 尚未在该执行端落地（需升级到支持的 core beta 后可用）。",
-                    "agent_type": _at,
-                }
-            return {
-                "success": False,
-                "error": f"未知或不支持的 subagent agent_type: {_at!r}。当前支持: {sorted(SUBAGENT_TYPES.keys())}。",
-                "agent_type": _at,
-                "supported_agent_types": sorted(SUBAGENT_TYPES.keys()),
-            }
+            return subagent_untranslatable_refusal(
+                function_name=function_name,
+                agent_type=_subagent_agent_type(args),
+                supported_types=list(SUBAGENT_TYPES.keys()),
+            )
         exec_args = _apply_llm_default_timeouts_for_local_tools(exec_tool, exec_args)
-        _sub_timeout = _tool_wait_timeout_seconds(exec_tool, exec_args)
-        result = await _send_run_tool_and_wait_stream(
-            user_id=user_id,
-            device_id=active_device_id,
-            task_id=task_id,
-            tool_name=exec_tool,
-            arguments=exec_args,
-            stream_sink=stream_sink,
-            timeout_seconds=_sub_timeout,
-            conversation_id=conversation_id,
-        )
+        result = await dispatch(exec_tool, exec_args)
         if isinstance(result, dict):
             result.setdefault("agent_type", _subagent_agent_type(args))
-        if not (isinstance(result, dict) and result.get("success") is False and result.get("error")):
+        if not is_failed_result(result):
             try:
                 _record_executor_memory_success(
                     user_id=user_id,
@@ -2272,24 +2242,14 @@ async def _execute_via_executor(
                 )
             except Exception:
                 pass
-        timeout_seconds = _tool_wait_timeout_seconds(function_name, args)
         # 后台命令：随 run_tool 下发本会话/agent 的 K_user-包裹密钥 blob，供 executor 在
         # 任务完成时算 k_conv_wire/k_agent_wire，让服务端能为加密对话自主起 run。
         _bg_kcb = None
         _bg_kab = None
         if function_name == "local_exec_command" and bool(args.get("background")) and conversation_id:
             _bg_kcb, _bg_kab = _bg_task_key_blobs(user_id, conversation_id)
-        result = await _send_run_tool_and_wait_stream(
-            user_id=user_id,
-            device_id=active_device_id,
-            task_id=task_id,
-            tool_name=function_name,
-            arguments=args,
-            stream_sink=stream_sink,
-            timeout_seconds=timeout_seconds,
-            conversation_id=conversation_id,
-            k_conv_blob=_bg_kcb,
-            k_agent_blob=_bg_kab,
+        result = await dispatch(
+            function_name, args, k_conv_blob=_bg_kcb, k_agent_blob=_bg_kab
         )
     if function_name == "install_skill_on_executor":
         ex_err = _skill_install_executor_raw_error(result)
@@ -6852,6 +6812,14 @@ def _check_native_slug_conflict_for_install(*, slug: str, extract_rel: str):
     )
 
 
+from tools.executor_tool_prep import (
+    filter_overlay_packages,
+    invoke_skill_success_payload,
+    invoke_skill_inner_args,
+    is_failed_result,
+    missing_slug_refusal,
+    subagent_untranslatable_refusal,
+)
 from tools.executor_target import (
     ambiguous_target_refusal,
     bound_device_is_offline,
