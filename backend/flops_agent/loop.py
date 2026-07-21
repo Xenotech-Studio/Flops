@@ -92,6 +92,7 @@ class AgentLoop:
         model: Optional[str] = None,
         max_steps: int = -1,
         context: Optional[AgentContext] = None,
+        raise_llm_errors: bool = False,
         **completion_kwargs: Any,
     ):
         self._messages = messages
@@ -103,6 +104,7 @@ class AgentLoop:
         self._model = model
         self._max_steps = max_steps
         self._context = context
+        self._raise_llm_errors = raise_llm_errors
         self._completion_kwargs = completion_kwargs
 
     @property
@@ -221,6 +223,10 @@ class AgentLoop:
                 try:
                     stream = await self._llm.acompletion(**req)
                 except Exception as e:  # provider/setup error → terminal
+                    if self._raise_llm_errors:
+                        # product mode: let the host's own error handler classify,
+                        # persist and emit its error frame
+                        raise
                     logger.exception("agent loop: acompletion failed")
                     yield _ev.Error(str(e), e)
                     await _hook(hooks, "finalize")(ctx, "error")
@@ -230,6 +236,13 @@ class AgentLoop:
                 acc = _StreamAccumulator()
                 on_event = _hook(hooks, "on_event")
                 async for chunk in stream:
+                    # per-chunk cancel probe (mirrors the wired product loop): a
+                    # cancel mark set mid-stream stops the run without draining
+                    # the remaining upstream tokens
+                    if await _cancelled(cancel_check):
+                        await _hook(hooks, "on_cancelled")(ctx)
+                        yield _ev.Cancelled()
+                        return
                     for event in acc.feed(chunk):
                         event = await on_event(event, ctx)
                         # drain BEFORE the stream event: frames a hook stages upon

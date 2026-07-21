@@ -58,11 +58,18 @@ def _tc(index=0, id=None, name=None, arguments=None):
 
 
 class _ScriptedLLM:
-    """按 step 回放固定 chunk 列表；被叫超过脚本数直接抛错（防旁路真调用）。"""
+    """按 step 回放固定 chunk 列表；被叫超过脚本数直接抛错（防旁路真调用）。
+
+    step 形态：
+      [chunk, ...]           正常流；列表项若为 dict 标记则执行副作用不产出 chunk：
+                             {"__cancel__": True} = 给当前会话设取消标记（模拟流中用户点停）
+      {"raise": "msg"}       acompletion 直接抛 RuntimeError（模拟供应商错误）
+    """
 
     def __init__(self, scripts):
         self._scripts = scripts
         self._i = 0
+        self.run_ctx = {}  # harness 每请求前填 {server, user_id, conversation_id}
 
     async def acompletion(self, **kw):
         if self._i >= len(self._scripts):
@@ -70,11 +77,22 @@ class _ScriptedLLM:
                 f"ScriptedLLM exhausted: call #{self._i + 1} but only "
                 f"{len(self._scripts)} step(s) scripted"
             )
-        chunks = self._scripts[self._i]
+        step = self._scripts[self._i]
         self._i += 1
+        if isinstance(step, dict) and step.get("raise"):
+            raise RuntimeError(step["raise"])
+        _ctx = self.run_ctx
 
         async def _gen():
-            for c in chunks:
+            for c in step:
+                if isinstance(c, dict) and c.get("__cancel__"):
+                    _srv = _ctx.get("server")
+                    if _srv is not None:
+                        _srv.redis_client_user.set(
+                            _srv.get_conversation_cancel_key(_ctx["user_id"], _ctx["conversation_id"]),
+                            "1", ex=30,
+                        )
+                    continue
                 yield c
         return _gen()
 
@@ -102,6 +120,46 @@ SCENARIOS = {
         "scripts": [
             [_chunk(tool_calls=[_tc(0, "call_1", "get_current_time", "{}")])],
             [_chunk(content="It is now.")],
+        ],
+    },
+    # 4) 多步：正文+工具混合步 → 收尾步（覆盖每步 timings_stream 重发 / 带文本的
+    #    assistant.tool_calls 消息形态 / step_complete 后续步）
+    "multi_step_tool_with_text": {
+        "message": "golden: check then summarize",
+        "scripts": [
+            [_chunk(content="Let me check. "),
+             _chunk(tool_calls=[_tc(0, "call_1", "get_current_time", "{}")])],
+            [_chunk(content="Done.")],
+        ],
+    },
+    # 5) LLM 供应商错误：走产品统一异常分类/持久化/友好文案（kernel 须 raise-through）
+    "llm_error": {
+        "message": "golden: provoke provider error",
+        "scripts": [{"raise": "scripted provider boom"}],
+    },
+    # 6) 非法工具参数（尾部截断）：DENY 槽帧序 + 错误结果回喂后模型收尾
+    "malformed_args": {
+        "message": "golden: malformed tool args",
+        "scripts": [
+            [_chunk(tool_calls=[_tc(0, "call_1", "get_current_time", '{"broken": ')])],
+            [_chunk(content="I will retry later.")],
+        ],
+    },
+    # 7) ask_user_question 挂起：PUI 标记 + aq redis 记录 + suspended 终帧
+    "ask_suspend": {
+        "message": "golden: ask me something",
+        "scripts": [
+            [_chunk(tool_calls=[_tc(
+                0, "call_1", "ask_user_question",
+                '{"questions": [{"question": "继续吗？", "options": ["是", "否"]}]}',
+            )])],
+        ],
+    },
+    # 8) 流中取消：chunk 间设取消标记 → 后续 token 不再产出，落打断快照 + cancelled
+    "cancel_midstream": {
+        "message": "golden: cancel me midway",
+        "scripts": [
+            [_chunk(content="partial "), {"__cancel__": True}, _chunk(content="never seen")],
         ],
     },
 }
@@ -229,12 +287,14 @@ async def _amain(args):
             if args.scenario and name != args.scenario:
                 continue
             record.clear()
-            server._llm_stream_client = _ScriptedLLM(spec["scripts"])
+            _llm_stub = _ScriptedLLM(spec["scripts"])
+            server._llm_stream_client = _llm_stub
 
             r = await client.post("/api/conversations", json={},
                                   headers={"X-Flops-Device-Id": DEVICE_ID})
             r.raise_for_status()
             cid = r.json()["id"]
+            _llm_stub.run_ctx = {"server": server, "user_id": TEST_USER, "conversation_id": cid}
 
             # 消费订阅流到结束（客户端视角，仅用于驱动请求走完）
             async with client.stream(
