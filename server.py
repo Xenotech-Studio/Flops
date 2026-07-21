@@ -13743,6 +13743,10 @@ async def chat_stream(
                     f"[{request_id}] {get_time_offset(request_start_time)} "
                     f"context_compress repair 写回 Redis 失败: {_cc_save_err}"
                 )
+        # _assistant_with_reasoning 定义在 generate_response 内部（闭包读 reasoning/_last_call_meta
+        # 每步状态），而 hooks 须在此处先构造（pre-loop 压缩要用）：传晚绑定转发，generate_response
+        # 定义完真函数后回填。hooks 内唯一调用点 try_drain_at_turn_end 只在 loop 运行期触发，届时已回填。
+        _assistant_with_reasoning_ref: Dict[str, Any] = {"fn": None}
         _hooks = RunLifecycleHooks(
             conversation_store=_conversation_store,
             redis_client_user=redis_client_user,
@@ -13753,7 +13757,7 @@ async def chat_stream(
             get_time_offset=get_time_offset,
             pending_task_events_key=pending_task_events_key,
             _drain_pending_task_events_into_messages=_drain_pending_task_events_into_messages,
-            _assistant_with_reasoning=_assistant_with_reasoning,
+            _assistant_with_reasoning=lambda content: _assistant_with_reasoning_ref["fn"](content),
             schedule_async_compaction_if_idle=schedule_async_compaction_if_idle,
             await_context_compaction_if_past_hard_limit=await_context_compaction_if_past_hard_limit,
             run_memory_steward_after_turn_sync=run_memory_steward_after_turn_sync,
@@ -13926,6 +13930,8 @@ async def chat_stream(
                 if _last_call_meta:
                     d.setdefault("metadata", {})["llm"] = _last_call_meta
                 return d
+
+            _assistant_with_reasoning_ref["fn"] = _assistant_with_reasoning
 
             model_for_user = get_conversation_model(user_id, conversation)
             usage_session = ConversationUsageTracker(MODEL_PRICE_REFERENCE)
