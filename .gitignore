@@ -193,3 +193,4 @@ yarn.lock
 backend/devtools/hierarchy.txt
 backend/devtools/*.exe
 backend/chatv2_kernel_loop.flag
+backend/tests/golden/server/*.produced
