@@ -21,6 +21,8 @@
     Delivery            一次投递：事件 + 游标（重连凭据）
     RunStatus           终态：done / stopped / failed / suspended
     Coalescer           实时事件 → 日志段（策略由宿主定；默认恒等）
+    Verdict / Review    命令安全审查的结论与结果（提供本地执行就必须自带安全层）
+    Rule / Inspector    危险规则与审核员协议 —— 尺度由宿主定，流程在内核
     StepPlan            本步怎么开始：调 LLM / 直接派发已有调用 / 就此结束
     Interaction         工具跑完后：继续 / 原地等人拍板 / 挂起本轮
     Query               这一轮往对话里贡献了什么（只有「贡献」才是 Query）
@@ -96,6 +98,7 @@ from .hooks import (
 )
 from .llm_client import LLMStreamClient
 from .database import Database, InMemoryDatabase, sync_session
+from .safety import Inspector, Review, Rule, Verdict, fallback_decision, scan
 from .interaction import Interaction, InteractionKind, StepPlan, UNSET
 from .execution import (
     Coalescer,
@@ -131,6 +134,12 @@ __all__ = [
     "InMemoryDatabase",
     "sync_session",
     "HistoryChanged",
+    "Verdict",
+    "Rule",
+    "Review",
+    "Inspector",
+    "scan",
+    "fallback_decision",
     "Interaction",
     "InteractionKind",
     "StepPlan",
