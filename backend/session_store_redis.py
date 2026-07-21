@@ -1,4 +1,4 @@
-"""RedisSessionStore —— product-side ``flops_agent.session.SessionStore`` impl.
+"""RedisSessionStore —— product-side ``flops_agent.auth.SessionStore`` impl.
 
 Lives in the main repo (not the kernel) because it binds product specifics:
 the Redis client, the SQLite dual-write hook, and the token issue/resolve
@@ -35,7 +35,7 @@ def _default_challenge_key(session_id: str) -> str:
 
 
 class RedisSessionStore:
-    """Implements ``flops_agent.session.SessionStore`` over Redis + dual-write.
+    """Implements ``flops_agent.auth.SessionStore`` over Redis + dual-write.
 
     Parameters
     ----------
