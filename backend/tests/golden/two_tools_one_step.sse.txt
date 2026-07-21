@@ -1,0 +1,26 @@
+data: {"type": "tool_call_start", "index": 0, "name": "_add"}
+
+data: {"type": "tool_call_delta", "index": 0, "arguments_delta": "{\"a\":1,\"b\":2}"}
+
+data: {"type": "tool_call_start", "index": 1, "name": "_weather"}
+
+data: {"type": "tool_call_delta", "index": 1, "arguments_delta": "{\"city\":\"NYC\"}"}
+
+data: {"type": "tool_call_ready", "index": 0, "name": "_add", "arguments": "{\"a\":1,\"b\":2}"}
+
+data: {"type": "tool_call_ready", "index": 1, "name": "_weather", "arguments": "{\"city\":\"NYC\"}"}
+
+data: {"type": "tool_call_executing", "index": 0}
+
+data: {"type": "tool_result", "tool_name": "_add", "result": {"sum": 3}, "index": 0}
+
+data: {"type": "tool_call_executing", "index": 1}
+
+data: {"type": "tool_result", "tool_name": "_weather", "result": {"city": "NYC", "temp_c": 21}, "index": 1}
+
+data: {"type": "step_complete"}
+
+data: {"content": "done", "done": false}
+
+data: {"content": "", "done": true, "send_queue_pending": null}
+

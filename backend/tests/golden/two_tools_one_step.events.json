@@ -26,6 +26,12 @@
     "arguments": "{\"a\":1,\"b\":2}"
   },
   {
+    "event": "ToolCallReady",
+    "index": 1,
+    "name": "_weather",
+    "arguments": "{\"city\":\"NYC\"}"
+  },
+  {
     "event": "ToolExecuting",
     "index": 0
   },
@@ -37,12 +43,6 @@
       "sum": 3
     },
     "ok": true
-  },
-  {
-    "event": "ToolCallReady",
-    "index": 1,
-    "name": "_weather",
-    "arguments": "{\"city\":\"NYC\"}"
   },
   {
     "event": "ToolExecuting",

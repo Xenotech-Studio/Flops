@@ -203,10 +203,12 @@ class AgentHooks(Protocol):
         self, text: str, reasoning: str, tool_calls: List[Any], ctx: Any
     ) -> Optional[dict]: ...
     # per-tool
+    async def prepare_dispatch(self, tool_calls: List[Any], ctx: Any) -> Optional[List[Any]]: ...
     async def before_tool(self, call: Any, ctx: Any) -> ToolGate: ...
     async def on_tool_executing(self, call: Any, idx: int, ctx: Any) -> None: ...
     async def after_execute(self, call: Any, result: Any, idx: int, ctx: Any) -> InteractionPlan: ...
     async def after_tool(self, call: Any, result: Any, ctx: Any) -> Any: ...
+    async def build_tool_message(self, call: Any, result: Any, ctx: Any) -> Optional[dict]: ...
     async def on_tool_result(self, call: Any, result: Any, idx: int, ctx: Any) -> None: ...
     # turn / run lifecycle
     async def on_loop_start(self, ctx: Any) -> None: ...
@@ -238,6 +240,9 @@ class NoOpHooks:
     ) -> Optional[dict]:
         return None  # kernel builds the default assistant message
 
+    async def prepare_dispatch(self, tool_calls: List[Any], ctx: Any) -> Optional[List[Any]]:
+        return None  # None = dispatch the accumulated tool_calls as-is
+
     async def before_tool(self, call: Any, ctx: Any) -> ToolGate:
         return ToolGate.proceed()
 
@@ -249,6 +254,9 @@ class NoOpHooks:
 
     async def after_tool(self, call: Any, result: Any, ctx: Any) -> Any:
         return result
+
+    async def build_tool_message(self, call: Any, result: Any, ctx: Any) -> Optional[dict]:
+        return None  # kernel builds the default role=tool message
 
     async def on_tool_result(self, call: Any, result: Any, idx: int, ctx: Any) -> None:
         return None  # product emits tool_call_done here

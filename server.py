@@ -3448,9 +3448,11 @@ class _FlopsAgentHooks(NoOpHooks):
                 assistant_text=assistant_text, reasoning_text=reasoning_text,
             )
             if drained:
+                _te_sse = s.get("task_event_sse")
                 for _te in drained:
                     try:
-                        await ctx.emit(_task_event_injection_sse(_te))
+                        if _te_sse is not None:
+                            await ctx.emit(_te_sse(_te))
                     except Exception:
                         pass
                 return TurnDecision.keep_going()
@@ -3459,8 +3461,10 @@ class _FlopsAgentHooks(NoOpHooks):
         if try_continue is not None:
             consumed = try_continue(assistant_text, reasoning_text)
             if consumed:
+                _sq_sse = s.get("send_queue_trigger_sse")
                 try:
-                    await ctx.emit(_send_queue_trigger_sse(consumed))
+                    if _sq_sse is not None:
+                        await ctx.emit(_sq_sse(consumed))
                 except Exception:
                     pass
                 return TurnDecision.keep_going()
@@ -3639,6 +3643,108 @@ class _FlopsAgentHooks(NoOpHooks):
 
 
 _flops_hooks = _FlopsAgentHooks()
+
+
+class _FlopsRunHooks(_FlopsAgentHooks):
+    """AgentLoop.run() 驱动钩子：帧发射继承 _FlopsAgentHooks，状态工作（步准备、
+    dispatch 改写、逐步/收尾持久化）经 generate_response staged 在 scratch 里的
+    per-request 闭包完成。仅 FLOPS_CHATV2_KERNEL_LOOP=1 的 kernel 路径使用。"""
+
+    # ── step top：产品步态刷新（模型/工具/投影/计时复位）→ 基类桥接/resume ──
+    async def before_step(self, ctx) -> StepPlan:
+        prep = ctx.scratch.get("prepare_step")
+        if prep is not None:
+            prep(ctx.step)
+        return await super().before_step(ctx)
+
+    # ── LLM 请求：先发"思考中"帧（inline 14486），补 llm_call_start 打点 ──
+    async def build_request(self, ctx):
+        s = ctx.scratch
+        if not s.get("resume_dispatch_only_this_step"):
+            await ctx.emit(_ev.ReasoningDelta(phase="start"))
+        mark = s.get("mark_timing")
+        if mark is not None and not s.get("_timing_step_emitted"):
+            mark("llm_call_start")
+        return await super().build_request(ctx)
+
+    # ── dispatch 改写：静默开包/invoke_skill 前后插 + pre-dispatch save ──
+    async def prepare_dispatch(self, tool_calls, ctx):
+        stage = ctx.scratch.get("stage_dispatch")
+        if stage is None:
+            return None
+        return stage(tool_calls)
+
+    # ── per-slot staging（args 解析/malformed 判定）→ 基类门禁 ──
+    async def before_tool(self, call, ctx) -> ToolGate:
+        stage = ctx.scratch.get("stage_tool_slot")
+        if stage is not None:
+            stage(int(ctx.scratch.get("_dispatch_slot", 0)))
+        return await super().before_tool(call, ctx)
+
+    # ── 产品 tool 消息形态（ensure_ascii=False 的 JSON 序列化）──
+    async def build_tool_message(self, call, result, ctx):
+        tcd = ctx.scratch.get("tool_calls_dict") or []
+        i = int(ctx.scratch.get("slot_index", 0))
+        tool_call_id = tcd[i].get("id") if i < len(tcd) else getattr(call, "id", None)
+        return {
+            "role": "tool",
+            "tool_call_id": tool_call_id,
+            "content": json.dumps(result, ensure_ascii=False),
+        }
+
+    # ── 结果整形（基类）+ subagent duration_seconds ──
+    async def after_tool(self, call, result, ctx):
+        result = await super().after_tool(call, result, ctx)
+        t0 = ctx.scratch.get("_tool_started_at")
+        if (
+            t0
+            and call.function.name in (
+                "subagent_start", "subagent_continue", "local_claude_agent", "local_cursor_agent",
+            )
+            and isinstance(result, dict)
+        ):
+            result.setdefault("duration_seconds", round(time.time() - t0, 1))
+        return result
+
+    # ── tool_call_done + 布局帧（基类）→ per-slot 副作用 → 槽位推进 ──
+    async def on_tool_result(self, call, result, idx, ctx) -> None:
+        await super().on_tool_result(call, result, idx, ctx)
+        post = ctx.scratch.get("post_tool_slot")
+        if post is not None:
+            post(call.function.name, result)
+        ctx.scratch["_dispatch_slot"] = int(ctx.scratch.get("_dispatch_slot", 0)) + 1
+
+    # ── tool 步收尾：skill/vision 注入、边界 drain、逐步保存（闭包）+ 帧发射 ──
+    async def on_step_end(self, ctx) -> None:
+        s = ctx.scratch
+        if not s.get("had_tools"):
+            return
+        fin = s.get("finish_tool_step")
+        if fin is None:
+            return
+        out = fin() or {}
+        _te_sse = s.get("task_event_sse")
+        for _te in out.get("task_events") or []:
+            if _te_sse is not None:
+                await ctx.emit(_te_sse(_te))
+        _inj_sse = s.get("user_injection_sse")
+        for _inj in out.get("user_injections") or []:
+            if _inj_sse is not None:
+                await ctx.emit(_inj_sse(_inj))
+        if out.get("history_revision"):
+            await ctx.emit(_ev.ProductEvent('history_revision', out["history_revision"], ensure_ascii=False))
+        # step_complete 之前补一帧"思考中"（inline 16269：刷新后仍见思考态）
+        await ctx.emit(_ev.ReasoningDelta(phase="start"))
+
+    # ── run 收尾：最终落库/usage_runs/标题 agent（闭包）→ 基类 usage 帧 ──
+    async def on_loop_end(self, ctx) -> None:
+        fin = ctx.scratch.get("finish_run")
+        if fin is not None:
+            fin()
+        await super().on_loop_end(ctx)
+
+
+_flops_run_hooks = _FlopsRunHooks()
 
 
 # -------------------- Server 版本 / changelog --------------------
@@ -14217,6 +14323,680 @@ async def chat_stream(
                     messages=messages,
                     llm_messages=llm_messages,
                 )
+
+                # ══ kernel flip（FLOPS_CHATV2_KERNEL_LOOP=1）：AgentLoop.run() + _FlopsRunHooks 驱动 ══
+                # 帧序契约由 server_golden_harness --kernel 对 master golden 逐帧比对保障。
+                # flag off 时走下方内联循环，行为零变化。
+                if (os.getenv("FLOPS_CHATV2_KERNEL_LOOP") or "").strip() == "1":
+                    _ks = agent_ctx.scratch
+
+                    def _k_prepare_step(step: int) -> None:
+                        """步顶产品态刷新（inline 14225-14293 + 14493-14556 等价）。"""
+                        nonlocal model_for_user
+                        model_for_user = get_conversation_model(user_id, conversation)
+                        _ks["model_for_user"] = model_for_user
+                        # 每步计时复位（inline 14244-14252）
+                        for _fk in ("_ts_await_marked", "_ts_first_chunk_marked",
+                                    "_ts_substantive_marked", "_ts_step_end_marked"):
+                            _ks[_fk] = False
+                        for _k in ("first_stream_chunk", "first_thinking_chunk", "first_text_chunk",
+                                   "llm_call_await_start", "step_end"):
+                            _step_timings.pop(_k, None)
+                        _ks["timings_stream"] = None
+                        _ks["_timing_stream_emitted"] = False
+                        # 每步文本/思考累积复位（inline 14644-14648）
+                        _ks["assistant_message"] = ""
+                        _ks["reasoning_message_content"] = ""
+                        _ks["reasoning_started_ts"] = None
+                        _ks["reasoning_ended_ts"] = None
+                        _ks["_stream_finish_reason"] = None
+                        _ks["_last_step_usage"] = None
+                        _ks["_last_stream_usage_raw"] = None
+                        _ks["_dispatch_slot"] = 0
+                        # resume ContextVar 每步复位（inline 14341-14342）
+                        _executor_resume_tool_call_ids.set(frozenset())
+                        _executor_resume_task_ids.set(frozenset())
+                        # 会话级字段刷新 + 可用工具（inline 14254-14293）
+                        try:
+                            _conversation_store.merge_meta(conversation, user_id, conversation_id)
+                        except Exception as e:
+                            logger.warning(f"[{request_id}] {get_time_offset(request_start_time)} 重新加载对话状态失败: {e}")
+                        _op = conversation.get("opened_tool_packages") or []
+                        if not isinstance(_op, list):
+                            _op = []
+                        _op = [p.strip() for p in _op
+                               if isinstance(p, str) and p.strip() and p.startswith("/tools/") and p != "/tools"]
+                        _sk = conversation.get("skill_tool_package_overlay") or []
+                        if not isinstance(_sk, list):
+                            _sk = []
+                        _eff = _merge_opened_and_skill_overlay(_op, _sk)
+                        _online = _list_online_local_executors(user_id)
+                        _ks["available_tools"] = build_available_tools_for_chat(
+                            _op, _online, skill_overlay_packages=_sk,
+                            user_id=user_id, model_id=model_for_user,
+                        )
+                        _ks["_opened_packages"] = _op
+                        _ks["_skill_overlay"] = _sk
+                        # 单条 system + 投影（inline 14493-14556）
+                        _pkg_catalog = get_available_domains()
+                        _opened_prompts = get_opened_package_prompts(_eff)
+                        _skill_cat = conversation.get("skill_catalog") if isinstance(conversation.get("skill_catalog"), list) else []
+                        _active_meta = (conversation.get("active_skill_meta")
+                                        if isinstance(conversation.get("active_skill_meta"), dict) else {})
+                        _active_prompt = str(conversation.get("active_skill_prompt") or "")
+                        _cc_rt = conversation.get("client_context")
+                        if not isinstance(_cc_rt, dict) or not _cc_rt:
+                            _cc_rt = None
+                        _sess_dev = _session_default_device_id_for_prompt(conversation, _online)
+                        _runtime = build_runtime_context_dict(
+                            opened_tool_packages=_op,
+                            tool_catalog=get_tool_catalog_json(include_root=True, include_parameters=False),
+                            online_executors=[
+                                {
+                                    "device_id": ex.get("device_id"),
+                                    "device_name": ex.get("device_name"),
+                                    "capabilities": ex.get("capabilities", []),
+                                    "workspace_skills": _normalize_workspace_skills_list(ex.get("workspace_skills")),
+                                    "workspace_root": ex.get("workspace_root", ""),
+                                    "updated_at": ex.get("updated_at", ""),
+                                    "last_heartbeat_at": ex.get("last_heartbeat_at", ""),
+                                }
+                                for ex in _online
+                            ],
+                            session_default_device_id=_sess_dev or None,
+                            executor_memory=_load_executor_memory(user_id),
+                            executor_selection_policy=_LLM_EXECUTOR_SELECTION_POLICY,
+                            glossary=_LLM_RUNTIME_GLOSSARY,
+                            skill_catalog=_skill_cat,
+                            skill_tool_package_overlay=_sk,
+                            active_skill_meta=_active_meta,
+                            active_skill_prompt=_active_prompt,
+                            client_context=_cc_rt,
+                        )
+                        _baid = str(conversation.get("bound_agent_id") or "").strip() or _bound_agent
+                        ensure_agent_soul_file_exists(redis_client_user, user_id, _baid)
+                        _soul = get_soul_text_for_agent(redis_client_user, user_id, _baid)
+                        _mem_ref = build_platform_system_body_for_memory_dedupe(
+                            _pkg_catalog, _runtime, _opened_prompts, glossary=_runtime.get("glossary"),
+                        )
+                        _mem_sec = get_agent_memory_system_section_text(
+                            redis_client_user, user_id, _baid, extra_reference_text=_mem_ref,
+                        )
+                        _sys_content = build_chat_system_prompt_content(
+                            _soul, _mem_sec, _pkg_catalog, _runtime, _opened_prompts,
+                        )
+                        _ks["msgs_before_context_cache"] = (
+                            [{"role": "system", "content": _sys_content}]
+                            + buildLLMMessagesWithReadPagesDisplayStripped(llm_messages)
+                        )
+
+                    class _KernelLLM:
+                        """产品 LLM seam 的计时/记账包装：chunk 级打点 + usage 捕获 + TTS 喂流。"""
+
+                        async def acompletion(self, **kw):
+                            _ks["_step_started_at"] = time.time()
+                            if not _ks.get("_ts_await_marked"):
+                                _ks["_ts_await_marked"] = True
+                                _mark_timing("llm_call_await_start")
+                            inner = await _llm_stream_client.acompletion(**kw)
+                            return self._wrap(inner)
+
+                        async def _wrap(self, inner):
+                            async for chunk in inner:
+                                self._on_chunk(chunk)
+                                yield chunk
+                            self._on_stream_end()
+
+                        def _on_chunk(self, chunk) -> None:
+                            _d0 = chunk.choices[0].delta if (hasattr(chunk, "choices") and chunk.choices) else None
+                            _has_think = bool(_d0 is not None and (
+                                getattr(_d0, "reasoning_content", None) or getattr(_d0, "thinking", None)
+                                or getattr(_d0, "reasoning", None)))
+                            _has_text = bool(_d0 is not None and getattr(_d0, "content", None))
+                            _has_tool = bool(_d0 is not None and getattr(_d0, "tool_calls", None))
+                            # 首 token 打点 + timings_stream staging（inline 14809-14846）
+                            if not _ks.get("_ts_first_chunk_marked") and (_has_think or _has_text):
+                                _ks["_ts_first_chunk_marked"] = True
+                                _mark_timing("first_stream_chunk")
+                                if _has_think:
+                                    _mark_timing("first_thinking_chunk")
+                                if _has_text:
+                                    _mark_timing("first_text_chunk")
+                                if _timing_enabled:
+                                    _ks["timings_stream"] = {
+                                        _k: _step_timings[_k]
+                                        for _k in ("completion_kw_built", "llm_call_start", "llm_call_await_start",
+                                                   "first_stream_chunk", "first_thinking_chunk", "first_text_chunk")
+                                        if _k in _step_timings
+                                    }
+                            # 真实 TTFT（inline 14868-14878）
+                            if _d0 is not None and not _ks.get("_ts_substantive_marked") and (_has_think or _has_text or _has_tool):
+                                _ks["_ts_substantive_marked"] = True
+                                _mark_timing("first_substantive_chunk")
+                            # usage 捕获（inline 14854-14862）
+                            _u_raw = getattr(chunk, "usage", None)
+                            if _u_raw is None and isinstance(chunk, dict):
+                                _u_raw = chunk.get("usage")
+                            if _u_raw is not None:
+                                _ks["_last_stream_usage_raw"] = _u_raw
+                            _pu = parse_usage_from_chunk_or_response(chunk)
+                            if _pu:
+                                _ks["_last_step_usage"] = _pu
+                            if hasattr(chunk, "choices") and chunk.choices:
+                                _ch = chunk.choices[0]
+                                if getattr(_ch, "finish_reason", None):
+                                    _ks["_stream_finish_reason"] = _ch.finish_reason
+                            # 正文/思考累积 + reasoning 时段 + timings_final + TTS（inline 14899-14957）
+                            if _has_text:
+                                _txt = _d0.content
+                                _ks["assistant_message"] = (_ks.get("assistant_message") or "") + _txt
+                                if _ks.get("reasoning_started_ts") is not None and _ks.get("reasoning_ended_ts") is None:
+                                    _ks["reasoning_ended_ts"] = time.monotonic()
+                                if not _ks.get("_timing_final_staged"):
+                                    _ks["_timing_final_staged"] = True
+                                    _mark_timing("first_text_ms")
+                                    if _timing_enabled:
+                                        _ft = {
+                                            _k: _step_timings[_k]
+                                            for _k in ("completion_kw_built", "llm_call_start", "llm_call_await_start",
+                                                       "first_stream_chunk", "first_substantive_chunk", "first_thinking_ms")
+                                            if _k in _step_timings
+                                        }
+                                        _ft["first_text_ms"] = _step_timings["first_text_ms"]
+                                        _ks["timings_final"] = _ft
+                                if _tts_synth is not None:
+                                    try:
+                                        _tts_synth.feed(_txt)
+                                    except Exception:
+                                        pass
+                            if _d0 is not None:
+                                for _rattr in ("reasoning_content", "thinking", "reasoning"):
+                                    _rchunk = getattr(_d0, _rattr, None)
+                                    if isinstance(_rchunk, str) and _rchunk:
+                                        if _ks.get("reasoning_started_ts") is None:
+                                            _ks["reasoning_started_ts"] = time.monotonic()
+                                        if not _ks.get("_ts_first_thinking_ms_marked"):
+                                            _ks["_ts_first_thinking_ms_marked"] = True
+                                            _mark_timing("first_thinking_ms")
+                                        _ks["reasoning_message_content"] = (_ks.get("reasoning_message_content") or "") + _rchunk
+                                        break
+
+                        def _on_stream_end(self) -> None:
+                            if _ks.get("reasoning_started_ts") is not None and _ks.get("reasoning_ended_ts") is None:
+                                _ks["reasoning_ended_ts"] = time.monotonic()
+                            _usage = _ks.get("_last_step_usage")
+                            usage_session.add_step(_ks.get("model_for_user") or model_for_user, _usage)
+                            if not _ks.get("_ts_step_end_marked") and (
+                                "first_text_chunk" in _step_timings or "first_stream_chunk" in _step_timings
+                            ):
+                                _ks["_ts_step_end_marked"] = True
+                                _mark_timing("step_end")
+                            _cache_stats = extract_context_cache_stats_from_usage(_ks.get("_last_stream_usage_raw"))
+                            _ks["last_call_meta"] = build_llm_call_meta(
+                                model=_ks.get("model_for_user") or model_for_user,
+                                usage=_usage,
+                                cache_stats=_cache_stats,
+                                finish_reason=_ks.get("_stream_finish_reason"),
+                                step=agent_ctx.step + 1,
+                                duration_s=time.time() - (_ks.get("_step_started_at") or time.time()),
+                                request_params=_ks.get("request_params"),
+                                time_to_first_token_ms=_compute_ttft_ms(),
+                                thinking_time_ms=_compute_thinking_ms(),
+                                text_generation_ms=_compute_text_generation_ms(),
+                            )
+
+                    def _k_stage_dispatch(tool_calls):
+                        """dispatch 改写 + pre-dispatch save（inline 15266-15390 等价）。"""
+                        _ks["_dispatch_slot"] = 0
+                        _ks["pending_agent_vision_attachments"] = []
+                        _ks["pending_skill_user_injections"] = []
+                        if _ks.get("resume_dispatch_only_this_step"):
+                            tcd = list((_ks.get("assistant_msg") or {}).get("tool_calls") or [])
+                            _ks["tool_calls_dict"] = tcd
+                        else:
+                            tcd = _FlopsRunHooks._tool_calls_to_dict(tool_calls)
+                            if tcd and redis_client_user:
+                                try:
+                                    _conversation_store.merge_meta(conversation, user_id, conversation_id)
+                                except Exception:
+                                    pass
+                                _auto_prefix = _compute_auto_open_tool_packages_prefix_plan(tcd, conversation)
+                                if _auto_prefix:
+                                    tcd = [{
+                                        "id": f"call_{uuid.uuid4().hex[:12]}_flops_auto_open",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "open_tool_packages",
+                                            "arguments": json.dumps({"package_paths": _auto_prefix}, ensure_ascii=False),
+                                        },
+                                    }] + tcd
+                                tcd = _merge_silent_on_executor_basic_for_invoke_skill_tool_calls(tcd, conversation)
+                            _ks["tool_calls_dict"] = tcd
+                            # 注入结果回写 assistant 轮（build_assistant_message 已 append）
+                            _asst = messages[-1] if messages else {}
+                            if isinstance(_asst, dict) and _asst.get("role") == "assistant":
+                                _asst["tool_calls"] = tcd
+                                _ks["assistant_msg"] = _asst
+                            # pre-dispatch save + pending_tool_calls hash（inline 15358-15390）
+                            if is_chat_v2 and chat_run_id and redis_client_user:
+                                try:
+                                    _conversation_store.merge_meta(conversation, user_id, conversation_id)
+                                    conversation["messages"] = messages
+                                    conversation["updated_at"] = datetime.now().isoformat()
+                                    _conversation_store.save(user_id, conversation_id, conversation)
+                                    _pending_key = _pending_tool_calls_key(chat_run_id)
+                                    _now_iso = datetime.now().isoformat()
+                                    _pending_map: Dict[str, str] = {}
+                                    for _td in tcd:
+                                        _tid = str((_td.get("id") or "")).strip()
+                                        if not _tid:
+                                            continue
+                                        _fn = _td.get("function") or {}
+                                        _pending_map[_tid] = json.dumps({
+                                            "tool_name": _fn.get("name") or "",
+                                            "device_id": active_device_id or "",
+                                            "dispatched_at": _now_iso,
+                                        }, ensure_ascii=False)
+                                    if _pending_map:
+                                        redis_client_user.hset(_pending_key, mapping=_pending_map)
+                                        redis_client_user.expire(_pending_key, 1800)
+                                except Exception as _e:
+                                    logger.warning(
+                                        f"[{request_id}] {get_time_offset(request_start_time)} "
+                                        f"pre-dispatch save / pending_tool_calls write failed: {_e}"
+                                    )
+                        return [
+                            SimpleNamespace(
+                                id=_td.get("id"), type=_td.get("type", "function"),
+                                function=SimpleNamespace(
+                                    name=(_td.get("function") or {}).get("name") or "",
+                                    arguments=(_td.get("function") or {}).get("arguments") or "{}",
+                                ),
+                            )
+                            for _td in _ks["tool_calls_dict"]
+                        ]
+
+                    def _k_stage_tool_slot(i: int) -> None:
+                        """per-slot staging（inline 15438-15528 等价）。"""
+                        try:
+                            _conversation_store.merge_meta(conversation, user_id, conversation_id)
+                        except Exception:
+                            pass
+                        _op2 = conversation.get("opened_tool_packages") or []
+                        if not isinstance(_op2, list):
+                            _op2 = []
+                        _op2 = [p.strip() for p in _op2
+                                if isinstance(p, str) and p.strip() and p.startswith("/tools/") and p != "/tools"]
+                        _sk2 = conversation.get("skill_tool_package_overlay") or []
+                        if not isinstance(_sk2, list):
+                            _sk2 = []
+                        _ks["tool_domains_current"] = ["/tools"] + list(_merge_opened_and_skill_overlay(_op2, _sk2))
+                        tcd = _ks.get("tool_calls_dict") or []
+                        _td = tcd[i] if i < len(tcd) else {"function": {}}
+                        tool_name = (_td.get("function") or {}).get("name") or ""
+                        tool_args = (_td.get("function") or {}).get("arguments")
+                        tool_args_text = tool_args if isinstance(tool_args, str) else json.dumps(tool_args, ensure_ascii=False)
+                        parsed_tool_args: Dict[str, Any] = {}
+                        _malformed = False
+                        _fail_kind = ""
+                        _parse_err = ""
+                        if isinstance(tool_args, dict):
+                            parsed_tool_args = dict(tool_args)
+                        elif isinstance(tool_args, str):
+                            _ta = tool_args.strip()
+                            if _ta:
+                                try:
+                                    _obj = json.loads(_ta)
+                                    if isinstance(_obj, dict):
+                                        parsed_tool_args = _obj
+                                    else:
+                                        _malformed = True
+                                        _fail_kind = "not_object"
+                                except Exception as _je:
+                                    _parse_err = str(_je)
+                                    _rep = _try_repair_unquoted_json_values(_ta)
+                                    if _rep is not None:
+                                        try:
+                                            parsed_tool_args = json.loads(_rep)
+                                        except Exception:
+                                            parsed_tool_args = {}
+                                            _malformed = True
+                                    else:
+                                        _malformed = True
+                                    if _malformed:
+                                        _fail_kind = "invalid_json" if _json_brackets_balanced(_ta) else "truncated"
+                        _ks.update({
+                            "tool_name": tool_name,
+                            "slot_index": i,
+                            "parsed_tool_args": parsed_tool_args,
+                            "flops_authorization": (flops_auth or "").strip() or None,
+                            "tool_args_malformed": _malformed,
+                            "tool_args_fail_kind": _fail_kind,
+                            "tool_args_parse_err": _parse_err,
+                            "tool_args_text": tool_args_text,
+                        })
+
+                    class _KernelExecAdapter:
+                        """产品执行器适配：补 tool_domains/client_ip + acc_partial 累积。"""
+
+                        async def execute(self, call, tctx):
+                            _ks["_tool_started_at"] = time.time()
+                            _acc: Dict[str, Any] = {}
+                            _ks["acc_partial"] = _acc
+
+                            def _sink(delta: dict) -> None:
+                                _merge_tool_result_chunk_delta(_acc, delta)
+                                tctx.stream_sink(delta)
+
+                            return await _flops_tool_executor.execute(
+                                call,
+                                ToolContext(
+                                    user_id=user_id,
+                                    conversation_id=conversation_id,
+                                    function_name=call.function.name,
+                                    tool_domains=_ks.get("tool_domains_current") or ["/tools"],
+                                    client_ip=client_ip,
+                                    stream_sink=_sink,
+                                ),
+                            )
+
+                    def _k_post_tool_slot(tool_name: str, result: Any) -> None:
+                        """per-slot 副作用（inline 16034-16133 等价）：device touch / 附件 /
+                        vision 收集 / skill 正文注入收集。"""
+                        if isinstance(result, dict):
+                            _tool_dev = str(result.get("device_id") or "").strip()
+                            if _tool_dev:
+                                _touch_conversation_mentioned_device(conversation, device_id=_tool_dev)
+                        if (
+                            tool_name == "local_file_to_attachment_url"
+                            and isinstance(result, dict)
+                            and (result.get("ok") is True or result.get("success") is True)
+                        ):
+                            _att_url = str(result.get("url") or "").strip()
+                            if _att_url:
+                                _sz = result.get("size_bytes")
+                                _att_mime = result.get("mime_type") if isinstance(result.get("mime_type"), str) else None
+                                _att_name = str(result.get("filename") or "attachment")
+                                _append_conversation_attachment(
+                                    conversation, url=_att_url, filename=_att_name, mime_type=_att_mime,
+                                    size_bytes=int(_sz) if isinstance(_sz, int) else None, source="agent",
+                                )
+                                _maybe_enqueue_video_preview(
+                                    user_id=user_id, conversation_id=conversation_id,
+                                    url=_att_url, filename=_att_name, mime_type=_att_mime,
+                                )
+                        if tool_name == "local_read_file":
+                            _va = _extract_agent_vision_attachment_from_local_read_file_result(result)
+                            if _va is not None:
+                                _ks["pending_agent_vision_attachments"].append(_va)
+                        if (
+                            tool_name in ("invoke_skill", "invoke_skill_on_executor")
+                            and isinstance(result, dict)
+                            and (result.get("ok") is True or result.get("success") is True)
+                            and redis_client_user
+                        ):
+                            try:
+                                _inj = pop_root_meta_skill_user_injection(redis_client_user, key)
+                                conversation.pop("active_skill_user_injection", None)
+                                conversation["active_skill_prompt"] = ""
+                                if _inj:
+                                    _ks["pending_skill_user_injections"].append(_inj)
+                            except Exception as _skill_inj_err:
+                                logger.warning(
+                                    f"[{request_id}] {get_time_offset(request_start_time)} "
+                                    f"skill isMeta user 注入失败: {_skill_inj_err}"
+                                )
+
+                    def _k_finish_tool_step() -> Dict[str, Any]:
+                        """tool 步收尾（inline 16136-16263 等价）：注入 isMeta user、边界 drain、
+                        逐步保存 + history_revision、pending_tool_calls 清理。"""
+                        for _skill_inj in _ks.get("pending_skill_user_injections") or []:
+                            _meta_user = {"role": "user", "content": _skill_inj, "isMeta": True}
+                            messages.append(_meta_user)
+                            llm_messages.append(_meta_user)
+                        if _ks.get("pending_agent_vision_attachments"):
+                            try:
+                                _vmsg = _build_agent_vision_inject_user_message(
+                                    _ks["pending_agent_vision_attachments"]
+                                )
+                                messages.append(_vmsg)
+                                llm_messages.append(_vmsg)
+                            except Exception as _vision_inj_err:
+                                logger.warning(
+                                    f"[{request_id}] {get_time_offset(request_start_time)} "
+                                    f"agent_vision isMeta user 注入失败: {_vision_inj_err}"
+                                )
+                        try:
+                            _drained_te = _drain_pending_task_events_into_messages(
+                                user_id, conversation_id, messages, llm_messages=llm_messages
+                            ) or []
+                        except Exception:
+                            _drained_te = []
+                        try:
+                            _drained_inj = _drain_pending_user_injections_into_messages(
+                                user_id, conversation_id, messages, llm_messages=llm_messages
+                            ) or []
+                        except Exception:
+                            _drained_inj = []
+                        _hr: Optional[Dict[str, Any]] = None
+                        _save_ok = False
+                        try:
+                            _conversation_store.merge_meta(conversation, user_id, conversation_id)
+                            conversation["messages"] = messages
+                            conversation["updated_at"] = datetime.now().isoformat()
+                            _hr = _prepare_history_revision_sse_after_tool_step_save(conversation_id, conversation)
+                            _conversation_store.save(user_id, conversation_id, conversation)
+                            _save_ok = True
+                            if is_chat_v2 and chat_run_id and redis_client_user:
+                                try:
+                                    redis_client_user.delete(_pending_tool_calls_key(chat_run_id))
+                                except Exception:
+                                    pass
+                        except Exception as e:
+                            logger.error(f"[{request_id}] {get_time_offset(request_start_time)} 保存步骤到 Redis 失败: {e}")
+                            try:
+                                _rec = _conversation_store.load(user_id, conversation_id) or {}
+                                _rec["messages"] = messages
+                                _rec["updated_at"] = datetime.now().isoformat()
+                                if "history_revision_seq" in conversation:
+                                    _rec["history_revision_seq"] = conversation["history_revision_seq"]
+                                for _fk in ("cowriter_layout_seq", "cowriter_layout"):
+                                    if _fk in conversation:
+                                        _rec[_fk] = conversation[_fk]
+                                _conversation_store.save(user_id, conversation_id, _rec)
+                                conversation.update(_rec)
+                                _save_ok = True
+                            except Exception:
+                                pass
+                        return {
+                            "task_events": _drained_te,
+                            "user_injections": _drained_inj,
+                            "history_revision": _hr if _save_ok else None,
+                        }
+
+                    def _k_finish_run() -> None:
+                        """run 收尾（inline 16335-16554 等价，steward 由 finalize 钩子接）。"""
+                        nonlocal assistant_message, reasoning_message_content, _last_call_meta
+                        nonlocal reasoning_started_ts, reasoning_ended_ts, final_conversation
+                        assistant_message = _ks.get("assistant_message") or ""
+                        reasoning_message_content = _ks.get("reasoning_message_content") or ""
+                        reasoning_started_ts = _ks.get("reasoning_started_ts")
+                        reasoning_ended_ts = _ks.get("reasoning_ended_ts")
+                        _last_call_meta = _ks.get("last_call_meta")
+                        try:
+                            _merged = _conversation_store.load(user_id, conversation_id)
+                            if _merged:
+                                for _k, _v in _merged.items():
+                                    if _k not in ("messages", "context_summaries"):
+                                        conversation[_k] = _v
+                        except Exception as e:
+                            logger.warning(f"[{request_id}] {get_time_offset(request_start_time)} 重新加载对话失败，使用内存中的 conversation: {e}")
+                        final_messages = messages
+                        if assistant_message or (reasoning_message_content or "").strip():
+                            if final_messages and final_messages[-1].get("role") == "assistant" and final_messages[-1].get("tool_calls"):
+                                final_messages.append(_assistant_with_reasoning(assistant_message or ""))
+                            elif not final_messages or final_messages[-1].get("role") != "assistant" or final_messages[-1].get("tool_calls"):
+                                final_messages.append(_assistant_with_reasoning(assistant_message or ""))
+                            elif final_messages[-1].get("role") == "assistant" and not final_messages[-1].get("tool_calls"):
+                                if continue_agent:
+                                    _prev = final_messages[-1].get("content") or ""
+                                    final_messages[-1]["content"] = _prev + (assistant_message or "")
+                                else:
+                                    final_messages[-1]["content"] = assistant_message
+                                _r = (reasoning_message_content or "").strip()
+                                if _r:
+                                    final_messages[-1]["reasoning_content"] = reasoning_message_content
+                                elif "reasoning_content" in final_messages[-1]:
+                                    del final_messages[-1]["reasoning_content"]
+                                if _last_call_meta:
+                                    final_messages[-1].setdefault("metadata", {})["llm"] = _last_call_meta
+                        conversation["messages"] = final_messages
+                        messages[:] = final_messages
+                        final_conversation = conversation
+                        try:
+                            final_conversation["usage_stats"] = merge_usage_stats(
+                                usage_stats_at_request_start, usage_session.to_dict(), MODEL_PRICE_REFERENCE,
+                            )
+                        except Exception as _ue:
+                            logger.warning(f"[{request_id}] {get_time_offset(request_start_time)} 合并 usage_stats 失败: {_ue}", exc_info=False)
+                        _conversation_store.save(user_id, conversation_id, final_conversation)
+                        # 标题 agent（后台）：与 inline 16419-16492 同判定
+                        _messages_for_title = [
+                            {"role": m["role"], "content": _extract_text_from_message_content(m.get("content") or "")}
+                            for m in final_messages
+                            if m.get("role") in ("user", "assistant")
+                        ]
+                        _fork_meta = final_conversation.get("forked_from")
+                        _fork_skip = False
+                        if isinstance(_fork_meta, dict):
+                            _base_cnt = int(_fork_meta.get("user_msg_count_at_fork") or 0)
+                            _cur_cnt = sum(1 for m in final_messages if m.get("role") == "user")
+                            if _cur_cnt - _base_cnt < 3:
+                                _fork_skip = True
+                        if final_conversation.get("title_user_set") or _fork_skip or not _messages_for_title:
+                            pass
+                        else:
+                            _cur_title = (final_conversation.get("title") or "").strip() or "新对话"
+
+                            async def _k_title_bg(_msgs, _cur):
+                                try:
+                                    _nu, _nt, _tu = await asyncio.to_thread(
+                                        _suggest_conversation_title_sync, _cur, _msgs,
+                                        request_id, request_start_time, _ks.get("model_for_user") or model_for_user,
+                                    )
+                                    if _nu and _nt:
+                                        final_conversation["title"] = _nt
+                                        _tp = {"title": _nt}
+                                        if _tu:
+                                            try:
+                                                usage_session.add_step(_get_auxiliary_model_id(_ks.get("model_for_user") or model_for_user, "title"), _tu)
+                                                final_conversation["usage_stats"] = merge_usage_stats(
+                                                    usage_stats_at_request_start, usage_session.to_dict(), MODEL_PRICE_REFERENCE,
+                                                )
+                                                _tp["usage_stats"] = final_conversation["usage_stats"]
+                                            except Exception:
+                                                pass
+                                        patch_conversation_root_meta(redis_client_user, key, _tp, encrypt_fields=["title"])
+                                        await _inbox_sse_notify_sidebar_refresh(user_id, reason="title")
+                                except Exception as _te2:
+                                    logger.warning(f"[{request_id}] 标题 agent 后台执行失败: {_te2}", exc_info=False)
+
+                            asyncio.create_task(_k_title_bg(_messages_for_title, _cur_title))
+                        # usage_runs（inline 16503-16554）
+                        try:
+                            _snap = usage_session.to_dict()
+                            _run_entry = {
+                                "run_id": chat_run_id,
+                                "completed_at": datetime.now().isoformat(),
+                                "regenerate": bool(regenerate),
+                                "continue_agent": bool(continue_agent),
+                                "after_user_index": request.get("after_user_index") if regenerate else None,
+                                "last_message_index": len(final_messages) - 1 if final_messages else -1,
+                                "usage": _snap if _snap else {
+                                    "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0,
+                                    "estimated_cost_usd": 0.0, "by_model": {},
+                                },
+                            }
+                            _ur = final_conversation.get("usage_runs")
+                            if not isinstance(_ur, list):
+                                _ur = []
+                            _ur.append(_run_entry)
+                            if len(_ur) > 500:
+                                _ur = _ur[-500:]
+                            final_conversation["usage_runs"] = _ur
+                            patch_conversation_root_meta(redis_client_user, key, {"usage_runs": _ur})
+                            try:
+                                if _snap and (int(_snap.get("prompt_tokens") or 0) or int(_snap.get("completion_tokens") or 0)):
+                                    accumulate_user_usage_for_request(
+                                        redis_client_user, user_id, MODEL_PRICE_REFERENCE, _snap,
+                                    )
+                            except Exception as _ue_agg:
+                                logger.warning(f"[{request_id}] 用户级用量聚合失败: {_ue_agg}", exc_info=False)
+                        except Exception as _ue3:
+                            logger.warning(f"[{request_id}] 写入 usage_runs 失败: {_ue3}", exc_info=False)
+                        _ks["final_conversation"] = final_conversation
+                        _ks["final_messages"] = final_messages
+
+                    _ks.update({
+                        "is_chat_v2": is_chat_v2,
+                        "chat_run_id": chat_run_id,
+                        "conversation": conversation,
+                        "run_hooks": _hooks,
+                        "request_start_time": request_start_time,
+                        "mark_timing": _mark_timing,
+                        "step_timings": _step_timings,
+                        "thinking_strength_request": thinking_strength_request,
+                        "bound_agent": _bound_agent,
+                        "model_for_user": model_for_user,
+                        "try_continue_with_send_queue": _try_continue_with_send_queue,
+                        "task_event_sse": _task_event_injection_sse,
+                        "send_queue_trigger_sse": _send_queue_trigger_sse,
+                        "user_injection_sse": lambda _inj: (
+                            "data: " + json.dumps({
+                                "type": "user_injection",
+                                "content": _inj.get("content"),
+                                "arrival": "injection",
+                                "metadata": _inj.get("metadata"),
+                            }, ensure_ascii=False) + "\n\n"
+                        ),
+                        "prepare_step": _k_prepare_step,
+                        "stage_dispatch": _k_stage_dispatch,
+                        "stage_tool_slot": _k_stage_tool_slot,
+                        "post_tool_slot": _k_post_tool_slot,
+                        "finish_tool_step": _k_finish_tool_step,
+                        "finish_run": _k_finish_run,
+                    })
+                    _kernel_loop = AgentLoop(
+                        llm=_KernelLLM(),
+                        executor=_KernelExecAdapter(),
+                        hooks=_flops_run_hooks,
+                        max_steps=MAX_STEPS,
+                        context=agent_ctx,
+                    )
+                    async for _kev in _kernel_loop.run(
+                        cancel_check=lambda: is_conversation_cancelled(user_id, conversation_id)
+                    ):
+                        if isinstance(_kev, _ev.LoopFinished):
+                            try:
+                                _kev.send_queue_pending = (
+                                    int(redis_client_user.llen(pending_send_queue_key(user_id, conversation_id)) or 0)
+                                    if redis_client_user else 0
+                                )
+                            except Exception:
+                                _kev.send_queue_pending = 0
+                        yield _kev
+                    _total_dur = time.time() - request_start_time
+                    if _total_dur >= 60.0:
+                        _spawn_apns_push(_apns_push_event(
+                            redis_client_user, user_id, kind="turn_done",
+                            title="Flops 已完成本轮",
+                            body=f"耗时 {int(_total_dur)} 秒，可回到对话查看结果",
+                            conversation_id=conversation_id,
+                            extra={"duration_ms": int(_total_dur * 1000)},
+                            dedup_ttl=120,
+                        ))
+                    return
+                # ══ kernel flip 块结束：以下为原内联循环（flag off 默认路径）══
 
                 async for step in _agent_loop.steps(
                     user_id=user_id, conversation_id=conversation_id,

@@ -1,0 +1,6 @@
+data: {"content": "Hello ", "done": false}
+
+data: {"content": "world.", "done": false}
+
+data: {"content": "", "done": true, "send_queue_pending": null}
+

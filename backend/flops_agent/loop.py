@@ -91,6 +91,7 @@ class AgentLoop:
         hooks: Optional[AgentHooks] = None,
         model: Optional[str] = None,
         max_steps: int = -1,
+        context: Optional[AgentContext] = None,
         **completion_kwargs: Any,
     ):
         self._messages = messages
@@ -101,6 +102,7 @@ class AgentLoop:
         self._hooks = hooks
         self._model = model
         self._max_steps = max_steps
+        self._context = context
         self._completion_kwargs = completion_kwargs
 
     @property
@@ -155,11 +157,25 @@ class AgentLoop:
         if self._llm is None:
             raise ValueError("AgentLoop.run() requires an `llm` (LLMStreamClient)")
 
-        messages = self._messages if self._messages is not None else []
         hooks: AgentHooks = self._hooks or NoOpHooks()
         schemas, fn_map = _normalize_tools(self._tools or [])
         executor: ToolExecutor = self._executor or _CallableToolExecutor(fn_map)
-        ctx = AgentContext(messages=messages, llm_messages=messages)
+        if self._context is not None:
+            # Product-injected context: pre-seeded ids + scratch, and possibly a
+            # separate llm_messages projection list (mirrored below on append).
+            ctx = self._context
+            messages = ctx.messages if self._messages is None else self._messages
+        else:
+            messages = self._messages if self._messages is not None else []
+            ctx = AgentContext(messages=messages, llm_messages=messages)
+        # Dual-list support: when the product maintains a distinct LLM projection
+        # list, mirror every turn the loop appends into it as well.
+        llm_messages = ctx.llm_messages if ctx.llm_messages is not None else messages
+
+        def _append_turn(msg: dict) -> None:
+            messages.append(msg)
+            if llm_messages is not messages:
+                llm_messages.append(msg)
 
         # loop-start seam (product: context_projection_l1 / title entry frames)
         await _hook(hooks, "on_loop_start")(ctx)
@@ -216,10 +232,12 @@ class AgentLoop:
                 async for chunk in stream:
                     for event in acc.feed(chunk):
                         event = await on_event(event, ctx)
+                        # drain BEFORE the stream event: frames a hook stages upon
+                        # seeing a delta (e.g. first-token timings) logically precede it
+                        for e in ctx.drain_events():
+                            yield e
                         if event is not None:
                             yield event
-                    for event in ctx.drain_events():
-                        yield event
 
                 # 3) commit the assistant turn (product may reshape it)
                 tool_calls = acc.tool_calls()
@@ -232,7 +250,22 @@ class AgentLoop:
                         assistant_msg["reasoning_content"] = acc.reasoning
                     if tool_calls:
                         assistant_msg["tool_calls"] = [_tc_to_openai(tc) for tc in tool_calls]
-                messages.append(assistant_msg)
+                _append_turn(assistant_msg)
+
+            # 3.5) dispatch prep: the product may rewrite the dispatch list (e.g.
+            # auto-inject open_tool_packages ahead of a closed-package tool) and
+            # run pre-dispatch persistence.  The assistant turn above was already
+            # shaped by build_assistant_message (which sees the same rewrite).
+            prepared = await _hook(hooks, "prepare_dispatch")(tool_calls, ctx)
+            for event in ctx.drain_events():
+                yield event
+            if prepared is not None:
+                tool_calls = list(prepared)
+
+            # announce every call up-front (params complete → waiting state),
+            # matching the product contract: all ready frames precede execution
+            for idx, call in enumerate(tool_calls):
+                yield _ev.ToolCallReady(idx, call.function.name, call.function.arguments)
 
             # 4) dispatch each tool call through the hooks + executor
             for idx, call in enumerate(tool_calls):
@@ -240,8 +273,6 @@ class AgentLoop:
                     await _hook(hooks, "on_cancelled")(ctx)
                     yield _ev.Cancelled()
                     return
-
-                yield _ev.ToolCallReady(idx, call.function.name, call.function.arguments)
 
                 gate = await hooks.before_tool(call, ctx)
                 for event in ctx.drain_events():
@@ -291,11 +322,14 @@ class AgentLoop:
                 for event in ctx.drain_events():
                     yield event
 
-                messages.append({
-                    "role": "tool",
-                    "tool_call_id": getattr(call, "id", None),
-                    "content": _result_to_content(result),
-                })
+                tool_msg = await _hook(hooks, "build_tool_message")(call, result, ctx)
+                if tool_msg is None:
+                    tool_msg = {
+                        "role": "tool",
+                        "tool_call_id": getattr(call, "id", None),
+                        "content": _result_to_content(result),
+                    }
+                _append_turn(tool_msg)
                 ok = not (isinstance(result, dict) and result.get("error"))
                 yield _ev.ToolResult(idx, call.function.name, result, ok=ok)
                 # dispatch-done frames (product tool_call_done)
