@@ -1,4 +1,7 @@
-"""flops_agent.session —— session storage seam for the SRP auth layer.
+"""flops_agent.auth —— SRP 登录凭据的存储 seam。
+
+（原名 flops_agent.session；"session" 一词已让给「对话」这个实体 ——
+ 见 flops_agent.Session。此处管的是登录态：用户记录、SRP challenge、access token。）
 
 This package defines the *interface* between the SRP auth routes (which live in
 the FlowUserSystem submodule) and whatever backing store the host product uses
