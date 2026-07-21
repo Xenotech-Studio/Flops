@@ -11186,6 +11186,40 @@ async def api_admin_flopshub_delete(
     return result
 
 
+@app.get("/api/validate_login")
+async def validate_login_get(user_id: str = "", access_token: str = ""):
+    """GET 版登录校验（query: user_id + access_token），对齐 FlopsWeb userSystem 前端
+    （core/api.js validateLogin 用 GET）。与 user_system 子模块的 POST(cookie/SSO) 版并存——
+    POST 与 GET 是同路径不同方法，FastAPI 各自路由，互不影响。
+    注：admin 抽取时被误扫进 routers/admin.py（死模块），从 v1.0-pre-refactor-merge 原样恢复。"""
+    uid = (user_id or "").strip()
+    tok = (access_token or "").strip()
+    if not uid or not tok:
+        raise HTTPException(status_code=401, detail="user_id and access_token are required")
+    if redis_client_user is None:
+        raise HTTPException(status_code=503, detail="user store not ready")
+    try:
+        authed, device_name = check_access_token(tok, uid, redis_client_user)
+    except Exception:
+        authed, device_name = False, ""
+    if not authed:
+        raise HTTPException(status_code=403, detail="Token validation failed")
+    raw = redis_client_user.get(f"user:{uid}")
+    if not raw:
+        raise HTTPException(status_code=404, detail="User not found")
+    user = json.loads(raw)
+    _sensitive = {
+        "password",
+        "srp_salt",
+        "srp_verifier",
+        "password_envelope",
+        "k_user_envelope",
+        "k_user_recovery_blob",
+    }
+    public_user = {k: v for k, v in user.items() if k not in _sensitive}
+    return {"message": "Login validated successfully", "user": public_user, "device_name": device_name}
+
+
 @app.post("/api/conversations")
 async def create_conversation(
     request: Request,
@@ -14593,6 +14627,11 @@ async def chat_stream(
                             # 正文/思考累积 + reasoning 时段 + timings_final + TTS（inline 14899-14957）
                             if _has_text:
                                 _txt = _d0.content
+                                _txt_log = (_txt or "").replace("\r", "\\r").replace("\n", "\\n")
+                                logger.info(
+                                    f"[{request_id}] {get_time_offset(request_start_time)} "
+                                    f"[TEXT流式] {_txt_log}"
+                                )
                                 _ks["assistant_message"] = (_ks.get("assistant_message") or "") + _txt
                                 if _ks.get("reasoning_started_ts") is not None and _ks.get("reasoning_ended_ts") is None:
                                     _ks["reasoning_ended_ts"] = time.monotonic()
