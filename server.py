@@ -6885,7 +6885,11 @@ from tools.executor_routing import (
 )
 from tools.executor_workspace import _get_workspace_root_for_local_tool_session
 from tools.local_exec_command import (
+    TOOL_TIMEOUT_CAP_SECONDS,
+    TOOL_TIMEOUT_LLM_DEFAULT_SECONDS,
     _LOCAL_EXEC_CONDA_CAPABILITY,
+    _executor_effective_timeout_seconds_local_exec,
+    _project_local_exec_command_tool_for_caps,
     _LOCAL_EXEC_WSL_CAPABILITY,
     _detect_executor_os_kind,
     _executor_supports_env_profile,
@@ -7843,73 +7847,6 @@ for _dom, _name, _adapter in [
     ("/tools/skills", "install_global_skill", _u_install_global_skill),
 ]:
     register_unified_handler(_dom, _name, _adapter)
-
-
-def _project_local_exec_command_tool_for_caps(
-    tool: Dict[str, Any],
-    union_caps: List[str],
-) -> Dict[str, Any]:
-    """根据执行端能力并集，裁剪 local_exec_command 的工具 schema。
-
-    多 cap 投影（按需移除字段）：
-    - `executor.command.conda` 缺失 → 移除 `conda_env` / `conda_prefix`，描述里的 conda 段一并裁掉。
-      venv 永远保留（不依赖 conda）。
-    - `executor.command.wsl` 缺失 → 移除 `use_wsl`，描述里的 WSL 段一并裁掉。
-
-    不会改动输入对象：仅当需要裁剪时返回 deepcopy。
-    """
-    try:
-        fn = tool.get("function") or {}
-        if fn.get("name") != "local_exec_command":
-            return tool
-    except Exception:
-        return tool
-    caps = union_caps or []
-    has_conda = _LOCAL_EXEC_CONDA_CAPABILITY in caps
-    has_wsl = _LOCAL_EXEC_WSL_CAPABILITY in caps
-    if has_conda and has_wsl:
-        return tool
-    import copy as _copy
-
-    cloned = _copy.deepcopy(tool)
-    params = ((cloned.get("function") or {}).get("parameters") or {})
-    props = params.get("properties") or {}
-    if not has_conda:
-        for k in ("conda_env", "conda_prefix"):
-            props.pop(k, None)
-    if not has_wsl:
-        props.pop("use_wsl", None)
-    params["properties"] = props
-
-    # 重新拼描述：按缺失能力拼对应说明
-    fn2 = cloned.get("function") or {}
-    desc_parts = [
-        "在本地执行端上执行命令行命令。适合 git clone、安装依赖、运行构建/测试命令。",
-        "返回 exit_code/stdout/stderr。调用时请先输出 description（目的描述），再输出 command 等其余字段。",
-        "可选传 device_id 指定在哪台设备执行。",
-    ]
-    if has_conda:
-        desc_parts.append(
-            "**要在 conda/venv 环境里跑命令，就传 `conda_env`/`conda_prefix`/`venv` 三选一，"
-            "别把 `conda run` / `conda activate` 写进 command**——服务端会包装。"
-        )
-    else:
-        desc_parts.append(
-            "可选 venv：传入 Python venv 目录路径，系统会自动在该虚拟环境内执行命令，无需在 command 里写 `source activate`。"
-            "（注：当前执行端未检测到 conda，因此不暴露 conda_env / conda_prefix 参数；如需 conda 隔离请先在该设备上安装 conda 并重启执行端。）"
-        )
-    if has_wsl:
-        desc_parts.append(
-            "**WSL2 透明执行**：当前在线执行端中至少一台具备 `executor.command.wsl` 能力（Windows + 已装 WSL2 发行版），"
-            "可传 `use_wsl=true` 把命令送入 WSL2 默认发行版的 bash 执行，而非原生 PowerShell；适合 grep/sed/awk 等 Linux 命令更顺手的场景；"
-            "Unix 执行端忽略此字段。"
-        )
-    else:
-        desc_parts.append(
-            "（注：当前在线执行端均未声明 WSL 能力，不暴露 use_wsl 字段；Windows 执行端如需透明 WSL2 执行请先安装 WSL 发行版并重启执行端。）"
-        )
-    fn2["description"] = "".join(desc_parts)
-    return cloned
 
 
 def build_available_tools_for_chat(
@@ -9622,12 +9559,7 @@ async def ws_executor(websocket: WebSocket):
             pass
 
 
-# 本地工具超时策略（与 FlopsDesktop python_core 执行端一致）：
-# - TOOL_TIMEOUT_CAP_SECONDS：全链路硬上限（24h，近似「不超时」）。
-# - LLM 仅通过 execute_tool 注入 TOOL_TIMEOUT_LLM_DEFAULT_SECONDS（缺省字段时），见 _apply_llm_default_timeouts_for_local_tools。
-# - 服务端等待 WS、执行端子进程：参数缺省不再使用 120/300 等短 fallback，一律按「未提供 = 一天」处理。
-TOOL_TIMEOUT_CAP_SECONDS = 86400
-TOOL_TIMEOUT_LLM_DEFAULT_SECONDS = 3600
+# 超时策略常量已随「按能力构造命令」搬到 tools.local_exec_command（见文件头 import）。
 
 
 def _apply_llm_default_timeouts_for_local_tools(tool_name: str, args: Dict[str, Any]) -> Dict[str, Any]:
@@ -9644,24 +9576,6 @@ def _apply_llm_default_timeouts_for_local_tools(tool_name: str, args: Dict[str, 
         if out.get("timeout_seconds") is None:
             out["timeout_seconds"] = 30
     return out
-
-
-def _executor_effective_timeout_seconds_local_exec(arguments: Dict[str, Any]) -> int:
-    """与 FlopsDesktop python_core shared/service/runtime_service._executor_timeout_seconds 一致。
-
-    表示执行端对本次 run_tool.arguments 实际用于子进程等待的秒数（与发往 WS 的 payload 一致，已含服务端注入后的 timeout_seconds）。
-    """
-    cap = int(TOOL_TIMEOUT_CAP_SECONDS)
-    raw = arguments.get("timeout_seconds")
-    if raw is None or (isinstance(raw, str) and not str(raw).strip()):
-        return cap
-    try:
-        v = int(raw)
-    except (TypeError, ValueError):
-        return cap
-    if v <= 0:
-        return cap
-    return max(1, min(v, cap))
 
 
 FLOPS_SKILL_COS_CACHE_REDIS_PREFIX = "flops_skill_cos:v1:"
