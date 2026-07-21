@@ -37,7 +37,9 @@ from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Tuple
 
 from . import events as _ev
 from .context import AgentContext
-from .hooks import AgentHooks, NoOpHooks, StepAction, ToolAction
+from .hooks import (
+    AgentHooks, NoOpHooks, StepAction, ToolAction, InteractionAction, _UNSET as _INTERACT_UNSET,
+)
 from .executor import ToolExecutor, ToolContext
 
 logger = logging.getLogger(__name__)
@@ -265,6 +267,25 @@ class AgentLoop:
                     async for event, result in self._dispatch(executor, run_call, ctx, idx):
                         if event is not None:
                             yield event
+
+                    # post-execute interaction: the tool may need a user decision
+                    # (ask_user_question presented / sensitive requires_double_check).
+                    # Product either suspends the run or block-waits in-line (poll +
+                    # keepalive frames) and resolves the result (re-exec / answer).
+                    plan = await _hook(hooks, "after_execute")(run_call, result, idx, ctx)
+                    for event in ctx.drain_events():
+                        yield event
+                    if plan.action is InteractionAction.SUSPEND:
+                        yield _ev.Suspended(plan.marker)
+                        return
+                    if plan.action is InteractionAction.WAIT:
+                        async for wevent, wresult in plan.waiter:
+                            if wevent is not None:
+                                yield wevent
+                            if wresult is not _INTERACT_UNSET:
+                                result = wresult
+                    elif plan.result is not _INTERACT_UNSET:
+                        result = plan.result
 
                 result = await hooks.after_tool(call, result, ctx)
                 for event in ctx.drain_events():

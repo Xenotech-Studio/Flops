@@ -26,6 +26,7 @@ from flops_agent import events as _ev  # noqa: E402
 from flops_agent.context import AgentContext  # noqa: E402
 from flops_agent.hooks import (  # noqa: E402
     NoOpHooks, ToolGate, ToolAction, StepPlan, StepAction, TurnDecision, TurnAction,
+    InteractionAction, InteractionPlan, _UNSET as _HOOKS_UNSET,
 )
 
 
@@ -43,7 +44,9 @@ def _load_flops_hooks_class():
         "StepPlan": StepPlan, "StepAction": StepAction,
         "TurnDecision": TurnDecision, "TurnAction": TurnAction,
         "_ev": _ev, "AgentContext": AgentContext,
-        "json": json, "datetime": datetime,  # real stdlib the methods use verbatim
+        "json": json, "datetime": datetime, "asyncio": asyncio,  # real stdlib
+        "InteractionAction": InteractionAction, "InteractionPlan": InteractionPlan,
+        "_INTERACT_UNSET": _HOOKS_UNSET,
     }
     ns: dict = dict(provided)
     ns["__name__"] = "flops_hooks_under_test"
@@ -495,6 +498,86 @@ def test_on_event_emits_streaming_timing():
     _run(hooks.on_event(_ev.TextDelta("hi"), ctx))  # first text → final
     assert [e.kind for e in ctx.drain_events()] == ["step_timings_final"]
     print("test_on_event_emits_streaming_timing OK")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  after_execute / _block_wait (block-wait interaction)
+# ─────────────────────────────────────────────────────────────────────────────
+
+from flops_agent.hooks import InteractionAction, _UNSET as _IUNSET  # noqa: E402
+
+
+def test_after_execute_ask_wait_when_not_suspend_mode():
+    _stub(SUSPEND_RESUME_USER_INPUT=False)
+    hooks = _FlopsAgentHooks()
+    call = _SN(id="c1", function=_SN(name="ask_user_question", arguments="{}"))
+    ctx = _ctx()
+    plan = _run(hooks.after_execute(call, {"status": "presented", "questions": [{"q": 1}]}, 0, ctx))
+    ev = ctx.drain_events()[0]
+    assert ev.kind == "ask_user_question_required"
+    assert ev.payload == {"type": "ask_user_question_required", "tool_name": "ask_user_question",
+                          "index": 0, "questions": [{"q": 1}]}
+    assert plan.action is InteractionAction.WAIT
+    print("test_after_execute_ask_wait_when_not_suspend_mode OK")
+
+
+def test_after_execute_ask_suspend_when_suspend_mode():
+    _stub(SUSPEND_RESUME_USER_INPUT=True)
+    hooks = _FlopsAgentHooks()
+    call = _SN(id="c1", function=_SN(name="ask_user_question", arguments="{}"))
+    ctx = _ctx()  # no bridge_subagent_ctx
+    plan = _run(hooks.after_execute(call, {"status": "presented", "questions": [{"q": 1}]}, 0, ctx))
+    assert plan.action is InteractionAction.SUSPEND
+    assert plan.marker == {"kind": "ask_user_question", "tool_name": "ask_user_question",
+                           "index": 0, "done": True}
+    print("test_after_execute_ask_suspend_when_suspend_mode OK")
+
+
+def test_after_execute_continue_for_normal_result():
+    hooks = _FlopsAgentHooks()
+    call = _SN(id="c1", function=_SN(name="get_weather", arguments="{}"))
+    plan = _run(hooks.after_execute(call, {"temp": 21}, 0, _ctx()))
+    assert plan.action is InteractionAction.CONTINUE
+    print("test_after_execute_continue_for_normal_result OK")
+
+
+def test_block_wait_keepalive_then_resolve():
+    _stub(ASK_USER_QUESTION_WAIT_SECONDS=1800)
+    hooks = _FlopsAgentHooks()
+    n = {"c": 0}
+
+    async def _poll():
+        n["c"] += 1
+        return {"status": "answered"} if n["c"] >= 3 else None
+
+    ctx = _ctx(ask_poll=_poll, ask_keepalive=":ka\n\n", ask_poll_interval=0.0,
+               ask_keepalive_every=0.0, ask_timeout=10.0)
+
+    async def _drive():
+        return [(ev, res) async for ev, res in hooks._block_wait(ctx, "ask")]
+
+    out = _run(_drive())
+    assert out[-1] == (None, {"status": "answered"})          # resolved
+    assert any(ev == ":ka\n\n" and res is _IUNSET for ev, res in out)  # keepalive frames
+    print("test_block_wait_keepalive_then_resolve OK")
+
+
+def test_block_wait_timeout():
+    _stub(ASK_USER_QUESTION_WAIT_SECONDS=1800)
+    hooks = _FlopsAgentHooks()
+
+    async def _poll():
+        return None  # never resolves
+
+    ctx = _ctx(ask_poll=_poll, ask_poll_interval=0.0, ask_keepalive_every=100.0,
+               ask_timeout=0.0, ask_timeout_result={"status": "timeout"})
+
+    async def _drive():
+        return [(ev, res) async for ev, res in hooks._block_wait(ctx, "ask")]
+
+    out = _run(_drive())
+    assert out[-1] == (None, {"status": "timeout"})
+    print("test_block_wait_timeout OK")
 
 
 _TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
