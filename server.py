@@ -6874,6 +6874,24 @@ from tools.executor_memory import (
     _load_executor_memory,
     _record_executor_memory_success,
 )
+from tools.skill_install_paths import (
+    coalesce_slug_argument as _coalesce_skill_slug_argument,
+    default_install_relative as _flops_default_skill_install_relative,
+    github_archive_zip_url as _flops_github_archive_zip_url,
+    install_relative_path_ok as _flops_skills_install_relative_path_ok,
+    native_slug_install_conflict,
+    normalize_skill_md_relative as _normalize_skill_md_relative_for_slug,
+    parse_github_install_url as _flops_parse_github_skill_install_url,
+)
+
+
+def _check_native_slug_conflict_for_install(*, slug: str, extract_rel: str):
+    return native_slug_install_conflict(
+        slug=slug, extract_rel=extract_rel,
+        is_native_slug=skill_system.native.is_native_slug,
+    )
+
+
 from tools.executor_reconcile import (
     dead_tasks_from_snapshot,
     parse_snapshot_task_ids,
@@ -8085,18 +8103,6 @@ def _normalize_workspace_skills_list(raw: Any) -> List[Dict[str, Any]]:
             one["skill_source"] = ss
         out.append(one)
     return out
-
-
-def _normalize_skill_md_relative_for_slug(skill_md_relative: str, skill_slug: str) -> str:
-    r = str(skill_md_relative or "").strip().replace("\\", "/")
-    slug = str(skill_slug or "").strip()
-    if not r and slug:
-        return f".flops/skills/{slug}/SKILL.md"
-    if r.endswith("/"):
-        r = r.rstrip("/")
-    if r.lower().endswith("skill.md"):
-        return r
-    return f"{r}/SKILL.md"
 
 
 def _executor_redis_merge_workspace_skill(
@@ -9605,31 +9611,6 @@ def _normalize_clawhub_skill_slug(raw: Any) -> Optional[str]:
     return skill_system.registry.clawhub_api_skill_slug(str(raw or ""))
 
 
-def _coalesce_skill_slug_argument(arguments: Any) -> Any:
-    """
-    Agent 可能误用 skill_name、skill 等字段名；与 skill_slug、slug、package_slug 一并兼容。
-    按优先级取第一个非空标量；忽略 list/dict，以免误用其它同名语义字段。
-    """
-    if not isinstance(arguments, dict):
-        return None
-    for key in (
-        "skill_slug",
-        "slug",
-        "package_slug",
-        "skill_name",
-        "skill",
-    ):
-        v = arguments.get(key)
-        if v is None:
-            continue
-        if isinstance(v, (list, dict)):
-            continue
-        if isinstance(v, str) and not v.strip():
-            continue
-        return v
-    return None
-
-
 def _valid_skill_overlay_package_path(p: str) -> bool:
     s = (p or "").strip()
     return bool(s.startswith("/tools/") and s != "/tools" and s in TOOL_REGISTRY)
@@ -10072,103 +10053,6 @@ def _conversation_apply_invoke_skill(
         )
     except Exception:
         pass
-
-
-def _flops_skills_install_relative_path_ok(rel: str) -> bool:
-    """安装目标须落在 workspace 的 .flops/skills/ 或兼容路径 skills/ 下。"""
-    norm = rel.replace("\\", "/").strip("/")
-    if not norm:
-        return False
-    parts = norm.split("/")
-    if ".." in parts:
-        return False
-    if parts[0] == "skills":
-        return True
-    if len(parts) >= 2 and parts[0] == ".flops" and parts[1] == "skills":
-        return True
-    return False
-
-
-def _flops_default_skill_install_relative(slug: str) -> str:
-    s = str(slug or "").strip()
-    return f".flops/skills/{s}" if s else ".flops/skills"
-
-
-def _native_slug_install_conflict_response(name: str) -> Optional[Dict[str, Any]]:
-    s = str(name or "").strip()
-    if s and skill_system.native.is_native_slug(s):
-        return {
-            "success": False,
-            "error": (
-                f"Cannot install skill named '{s}' on executor: it collides with a native built-in skill. "
-                f"Native slugs are reserved so that '/{s}' (and invoke_skill) always resolve to the platform version. "
-                "Choose a different skill_slug, or override skills_relative_path so the install folder basename differs."
-            ),
-            "error_code": "native_slug_conflict",
-            "slug": s,
-        }
-    return None
-
-
-def _check_native_slug_conflict_for_install(
-    *, slug: str, extract_rel: str
-) -> Optional[Dict[str, Any]]:
-    if (resp := _native_slug_install_conflict_response(slug)) is not None:
-        return resp
-    folder = str(extract_rel or "").replace("\\", "/").strip("/").split("/")[-1]
-    if folder and folder != slug:
-        if (resp2 := _native_slug_install_conflict_response(folder)) is not None:
-            return resp2
-    return None
-
-
-_GH_SKILL_OWNER_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38}[A-Za-z0-9])?$")
-_GH_SKILL_REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
-
-
-def _flops_parse_github_skill_install_url(raw: str) -> Optional[Tuple[str, str, Optional[str]]]:
-    """解析公开 GitHub 仓库 URL，返回 (owner, repo, ref_from_tree_or_none)。"""
-    from urllib.parse import urlparse, unquote
-
-    s = (raw or "").strip()
-    if not s:
-        return None
-    u = urlparse(s)
-    if u.scheme not in ("http", "https"):
-        return None
-    h = (u.hostname or "").lower()
-    if h == "www.github.com":
-        h = "github.com"
-    if h != "github.com":
-        return None
-    if u.username or u.password:
-        return None
-    if u.port not in (None, 443, 80):
-        return None
-    parts = [p for p in unquote(u.path or "").split("/") if p]
-    if len(parts) < 2:
-        return None
-    owner, repo = parts[0], parts[1]
-    if repo.endswith(".git"):
-        repo = repo[:-4]
-    if not _GH_SKILL_OWNER_RE.match(owner) or not _GH_SKILL_REPO_RE.match(repo):
-        return None
-    if ".." in owner or ".." in repo:
-        return None
-    if len(parts) == 2:
-        return owner, repo, None
-    if parts[2] == "tree" and len(parts) >= 4:
-        ref = "/".join(parts[3:])
-        if not ref or ".." in ref.split("/"):
-            return None
-        return owner, repo, ref
-    return None
-
-
-def _flops_github_archive_zip_url(owner: str, repo: str, ref: str) -> str:
-    from urllib.parse import quote
-
-    return f"https://github.com/{owner}/{repo}/archive/{quote(ref, safe='')}.zip"
 
 
 async def _flops_download_github_archive_zip(
