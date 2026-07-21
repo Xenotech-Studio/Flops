@@ -31,6 +31,7 @@ from flops_agent.context import AgentContext
 from flops_agent.hooks import (
     AgentHooks, NoOpHooks, ToolGate, ToolAction,
     StepPlan, StepAction, TurnDecision,
+    InteractionPlan, InteractionAction, _UNSET as _INTERACT_UNSET,
 )
 from urllib.parse import unquote, urlencode
 
@@ -2881,6 +2882,86 @@ class _FlopsAgentHooks(NoOpHooks):
                 'run_id': s.get("chat_run_id", ""), 'timings': s["timings_final"],
             }))
         return event
+
+    # ── lifecycle: after_execute (block-wait / suspend interaction) ──
+    async def _block_wait(self, ctx, kind):
+        """Generic block-wait async-generator: poll for a resolved result while
+        emitting keepalive frames.  Yields ``(keepalive_event, _UNSET)`` between
+        polls and ``(None, resolved_result)`` once resolved (or on timeout).
+
+        The product supplies, via ctx.scratch: ``<kind>_poll`` (async () ->
+        result|None), and optional ``<kind>_keepalive`` / ``_poll_interval`` /
+        ``_keepalive_every`` / ``_timeout`` / ``_timeout_result``.
+        """
+        s = ctx.scratch
+        poll = s.get(f"{kind}_poll")
+        keepalive = s.get(f"{kind}_keepalive", ": ask-keepalive\n\n")
+        interval = s.get(f"{kind}_poll_interval", 1.0)
+        keepalive_every = s.get(f"{kind}_keepalive_every", 15.0)
+        timeout = s.get(f"{kind}_timeout", float(ASK_USER_QUESTION_WAIT_SECONDS))
+        timeout_result = s.get(f"{kind}_timeout_result", {"success": False, "status": "timeout"})
+        waited = 0.0
+        since_keepalive = 0.0
+        while waited < timeout:
+            res = (await poll()) if poll is not None else None
+            if res is not None:
+                yield None, res
+                return
+            if since_keepalive >= keepalive_every:
+                since_keepalive = 0.0
+                yield keepalive, _INTERACT_UNSET
+            await asyncio.sleep(interval)
+            waited += interval
+            since_keepalive += interval
+        yield None, timeout_result
+
+    async def after_execute(self, call, result, idx, ctx):
+        """Post-execute interaction: ask_user_question / sensitive-command review.
+
+        ask_user_question ``status=presented`` → emit ask_user_question_required,
+        then SUSPEND (suspend-resume mode) or WAIT (block-wait poll for the
+        answer + keepalives).  A sensitive command ``requires_double_check`` →
+        run the review via _stage_safety_review (which stages frames + the
+        decision in ctx.scratch): SUSPEND / CONTINUE(rejected) / WAIT(poll →
+        re-exec on approve).  Otherwise CONTINUE unchanged.  Pure addition.
+        """
+        s = ctx.scratch
+        tool_name = call.function.name
+
+        # ── ask_user_question ──
+        if (tool_name == "ask_user_question" and isinstance(result, dict)
+                and result.get("status") == "presented"
+                and isinstance(result.get("questions"), list)):
+            await ctx.emit(_ev.ProductEvent('ask_user_question_required', {
+                'type': 'ask_user_question_required', 'tool_name': 'ask_user_question',
+                'index': idx, 'questions': result.get("questions"),
+            }, ensure_ascii=False))
+            if SUSPEND_RESUME_USER_INPUT and not s.get("bridge_subagent_ctx"):
+                return InteractionPlan.suspend({
+                    'kind': 'ask_user_question', 'tool_name': 'ask_user_question',
+                    'index': idx, 'done': True,
+                })
+            return InteractionPlan.wait(self._block_wait(ctx, "ask"))
+
+        # ── sensitive command double-check ──
+        if isinstance(result, dict) and result.get("requires_double_check"):
+            stage = s.get("safety_stage")   # loop-provided () -> None (runs _stage_safety_review)
+            if callable(stage):
+                stage()
+            for _e in s.get("safety_review_events", []):
+                await ctx.emit(_e)
+            if s.get("safety_suspend"):
+                return InteractionPlan.suspend(s.get("safety_suspend_marker") or {
+                    'kind': 'sensitive_review', 'tool_name': tool_name, 'index': idx, 'done': True,
+                })
+            if s.get("safety_rejected"):
+                return InteractionPlan.cont(s.get("safety_result", result))
+            # approved / auto-approved → re-execute (poll resolves to the real result)
+            if s.get("safety_poll") is not None:
+                return InteractionPlan.wait(self._block_wait(ctx, "safety"))
+            return InteractionPlan.cont(s.get("safety_result", result))
+
+        return InteractionPlan.cont()
 
     # ── ask_user_question suspend staging ──
     # Called from the loop after after_tool, when tool result.status == "presented".

@@ -112,6 +112,50 @@ class StepPlan:
         return cls(StepAction.STOP, reason=reason)
 
 
+# ── post-execute interaction (after_execute) ─────────────────────────────────
+
+class InteractionAction(Enum):
+    CONTINUE = "continue"    # use the result (optionally overridden) — normal
+    WAIT = "wait"            # block-wait: poll a product waiter, emit keepalives
+    SUSPEND = "suspend"      # pause the run; ``plan.marker`` is the resume payload
+
+
+# sentinel: "no override" for InteractionPlan.result
+_UNSET = object()
+
+
+@dataclass
+class InteractionPlan:
+    """``after_execute`` decision — what to do with a tool's (preflight) result.
+
+    A tool may come back needing a user decision: ``ask_user_question`` returns
+    ``status=presented``; a sensitive command returns ``requires_double_check``.
+    The product either **suspends** the run (resume later as a fresh run) or
+    **block-waits** in-line — polling for the decision while emitting keepalive
+    frames, then resolving the result (re-executing the approved command, or
+    feeding back the answer).  ``WAIT`` carries an async-generator ``waiter``
+    yielding ``(event_or_None, result_or__UNSET)``: events are surfaced in-order,
+    the last ``result`` becomes the tool's result.
+    """
+
+    action: InteractionAction = InteractionAction.CONTINUE
+    result: Any = _UNSET                 # CONTINUE: optional result override
+    marker: dict = field(default_factory=dict)   # SUSPEND: resume payload
+    waiter: Any = None                   # WAIT: async-gen (event_or_None, result_or__UNSET)
+
+    @classmethod
+    def cont(cls, result: Any = _UNSET) -> "InteractionPlan":
+        return cls(InteractionAction.CONTINUE, result=result)
+
+    @classmethod
+    def wait(cls, waiter: Any) -> "InteractionPlan":
+        return cls(InteractionAction.WAIT, waiter=waiter)
+
+    @classmethod
+    def suspend(cls, marker: dict) -> "InteractionPlan":
+        return cls(InteractionAction.SUSPEND, marker=marker)
+
+
 # ── turn decision (on_turn_end) ──────────────────────────────────────────────
 
 class TurnAction(Enum):
@@ -161,6 +205,7 @@ class AgentHooks(Protocol):
     # per-tool
     async def before_tool(self, call: Any, ctx: Any) -> ToolGate: ...
     async def on_tool_executing(self, call: Any, idx: int, ctx: Any) -> None: ...
+    async def after_execute(self, call: Any, result: Any, idx: int, ctx: Any) -> InteractionPlan: ...
     async def after_tool(self, call: Any, result: Any, ctx: Any) -> Any: ...
     async def on_tool_result(self, call: Any, result: Any, idx: int, ctx: Any) -> None: ...
     # turn / run lifecycle
@@ -199,6 +244,9 @@ class NoOpHooks:
     async def on_tool_executing(self, call: Any, idx: int, ctx: Any) -> None:
         return None  # product emits tool_start / stream-open frames here
 
+    async def after_execute(self, call: Any, result: Any, idx: int, ctx: Any) -> InteractionPlan:
+        return InteractionPlan.cont()  # no interaction — use the result as-is
+
     async def after_tool(self, call: Any, result: Any, ctx: Any) -> Any:
         return result
 
@@ -229,6 +277,8 @@ __all__ = [
     "ToolGate",
     "StepAction",
     "StepPlan",
+    "InteractionAction",
+    "InteractionPlan",
     "TurnAction",
     "TurnDecision",
     "AgentHooks",

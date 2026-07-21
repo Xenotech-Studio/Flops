@@ -260,6 +260,59 @@ def _tc_step(name, args="{}"):
     return _chunk(tool_calls=[_tc(0, "c1", name, args)])
 
 
+# ── block-wait interaction (after_execute WAIT / SUSPEND) ─────────────────────
+
+import flops_agent.hooks as _hk  # noqa: E402
+
+
+class _WaitHook(NoOpHooks):
+    async def after_execute(self, call, result, idx, ctx):
+        await ctx.emit(_ev.ProductEvent("ask_required", {"index": idx}))
+
+        async def _waiter():
+            yield ":keepalive\n\n", _hk._UNSET          # one keepalive frame
+            yield None, {"status": "answered", "answers": ["a"]}  # resolved result
+        return _hk.InteractionPlan.wait(_waiter())
+
+
+class _SuspendHook(NoOpHooks):
+    async def after_execute(self, call, result, idx, ctx):
+        return _hk.InteractionPlan.suspend({"kind": "x"})
+
+
+def test_after_execute_block_wait_polls_then_resolves():
+    loop = AgentLoop(
+        messages=[{"role": "user", "content": "go"}], tools=[],
+        llm=_FakeLLM([[_tc_step("ask_user_question")], [_chunk(content="ok")]]),
+        executor=_StreamingExecutor([], {"status": "presented", "questions": [{"q": 1}]}),
+        hooks=_WaitHook(),
+    )
+    events = _run(_collect(loop))
+    assert ":keepalive\n\n" in events  # keepalive yielded verbatim during the wait
+    tr = [e for e in events if type(e).__name__ == "ToolResult"][0]
+    assert tr.result == {"status": "answered", "answers": ["a"]}  # waiter resolved it
+    # ordering: ToolExecuting → ask_required → keepalive → ToolResult
+    order = [e if isinstance(e, str) else type(e).__name__ for e in events]
+    i_exec, i_ka, i_res = (order.index("ToolExecuting"), order.index(":keepalive\n\n"),
+                           order.index("ToolResult"))
+    assert i_exec < i_ka < i_res
+    print("test_after_execute_block_wait_polls_then_resolves OK")
+
+
+def test_after_execute_suspend_stops_before_result():
+    loop = AgentLoop(
+        messages=[{"role": "user", "content": "go"}], tools=[],
+        llm=_FakeLLM([[_tc_step("t")]]),
+        executor=_StreamingExecutor([], {"requires_double_check": True}),
+        hooks=_SuspendHook(),
+    )
+    events = _run(_collect(loop))
+    names = [type(e).__name__ for e in events]
+    assert names[-1] == "Suspended"
+    assert "ToolResult" not in names  # suspend halts before the tool result / writeback
+    print("test_after_execute_suspend_stops_before_result OK")
+
+
 _TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
 
 if __name__ == "__main__":
