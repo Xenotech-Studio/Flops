@@ -375,6 +375,39 @@ def test_before_step_phase5c_resume():
     print("test_before_step_phase5c_resume OK")
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+#  on_tool_executing / on_tool_result (dispatch lifecycle frames)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_on_tool_executing_emits_tool_start_and_stream_open():
+    hooks = _FlopsAgentHooks()
+    call = _SN(id="c1", function=_SN(name="local_exec_command", arguments='{"command":"ls"}'))
+    ctx = _ctx(tool_args_text='{"command":"ls"}')
+    _run(hooks.on_tool_executing(call, 2, ctx))
+    evs = ctx.drain_events()
+    assert len(evs) == 2
+    assert evs[0].kind == "tool_start"
+    assert evs[0].payload == {"type": "tool_start", "tool_name": "local_exec_command",
+                              "arguments": '{"command":"ls"}', "index": 2}
+    assert type(evs[1]).__name__ == "ToolResultDelta"
+    assert evs[1].index == 2 and evs[1].delta == {"set": {}}
+    print("test_on_tool_executing_emits_tool_start_and_stream_open OK")
+
+
+def test_on_tool_result_emits_tool_call_done():
+    hooks = _FlopsAgentHooks()
+    call = _SN(id="c1", function=_SN(name="t", arguments="{}"))
+    ctx = _ctx()
+    _run(hooks.on_tool_result(call, {"ok": True}, 2, ctx))
+    ev = ctx.drain_events()[0]
+    assert ev.kind == "tool_call_done"
+    assert ev.payload == {"type": "tool_call_done", "index": 2, "success": True}
+    ctx2 = _ctx()
+    _run(hooks.on_tool_result(call, {"error": "boom"}, 3, ctx2))  # error → success False
+    assert ctx2.drain_events()[0].payload == {"type": "tool_call_done", "index": 3, "success": False}
+    print("test_on_tool_result_emits_tool_call_done OK")
+
+
 _TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
 
 if __name__ == "__main__":

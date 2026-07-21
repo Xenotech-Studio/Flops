@@ -2764,6 +2764,34 @@ class _FlopsAgentHooks(NoOpHooks):
                     }
         return result
 
+    # ── lifecycle: tool dispatch frames (tool_start / tool_call_done) ──
+    async def on_tool_executing(self, call, idx, ctx) -> None:
+        """Emit the product tool_start frame + the stream-open ToolResultDelta.
+
+        1:1 with the inline frames the loop yields right after ToolExecuting,
+        before streaming: ProductEvent('tool_start', ...) then
+        ToolResultDelta(idx, {'set': {}}).  Surfaced via ctx.emit (drained by the
+        loop).  Pure addition — not yet wired.
+        """
+        tool_name = call.function.name
+        tool_args_text = ctx.scratch.get("tool_args_text")
+        if tool_args_text is None:
+            _ta = getattr(call.function, "arguments", "")
+            tool_args_text = _ta if isinstance(_ta, str) else json.dumps(_ta, ensure_ascii=False)
+        await ctx.emit(_ev.ProductEvent('tool_start', {
+            'type': 'tool_start', 'tool_name': tool_name,
+            'arguments': tool_args_text, 'index': idx,
+        }))
+        await ctx.emit(_ev.ToolResultDelta(idx, {'set': {}}))
+
+    async def on_tool_result(self, call, result, idx, ctx) -> None:
+        """Emit the product tool_call_done frame (1:1 with the inline yield
+        after ToolResult).  Pure addition — not yet wired."""
+        _ok = not (isinstance(result, dict) and result.get("error"))
+        await ctx.emit(_ev.ProductEvent('tool_call_done', {
+            'type': 'tool_call_done', 'index': idx, 'success': _ok,
+        }))
+
     # ── ask_user_question suspend staging ──
     # Called from the loop after after_tool, when tool result.status == "presented".
     # Sets ctx.scratch keys; loop reads them to decide suspend vs block-wait.
