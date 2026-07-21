@@ -15024,6 +15024,19 @@ async def chat_stream(
                         reasoning_started_ts = _ks.get("reasoning_started_ts")
                         reasoning_ended_ts = _ks.get("reasoning_ended_ts")
                         _last_call_meta = _ks.get("last_call_meta")
+                        # 内核循环把每步 assistant 轮都 append 了（含纯文本尾轮）；而下面这段
+                        # 收尾整形是从内联原样搬来的 —— 内联在循环里只 append 带 tool_calls 的轮，
+                        # 纯文本尾轮留给收尾。故先摘掉内核多加的那条，让状态与内联一致再走同一套逻辑。
+                        # 非 continue_agent 时收尾走"覆盖同值"分支，多加一条看不出差异（被掩盖）；
+                        # continue_agent 走"追加"分支，不摘就会把续写拼两遍并多留一条消息。
+                        if messages and isinstance(messages[-1], dict):
+                            _tail = messages[-1]
+                            if (
+                                _tail.get("role") == "assistant"
+                                and not _tail.get("tool_calls")
+                                and _tail.get("run_id") == chat_run_id
+                            ):
+                                messages.pop()
                         try:
                             _merged = _conversation_store.load(user_id, conversation_id)
                             if _merged:

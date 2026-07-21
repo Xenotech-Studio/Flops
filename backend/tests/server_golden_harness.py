@@ -165,6 +165,26 @@ SCENARIOS = {
     # 9) 挂起 → 回答 → 自动续起（两阶段）。第二阶段由 /ask/answer 触发的 resume run
     #    走 apply_resume_user_interaction 把答案应用回 messages，再让模型收尾。
     #    这条覆盖 kernel 路径的挂起重入 —— 单请求场景够不到的端到端行为。
+    # 10) 重新生成：先正常回一轮，再带 regenerate + after_user_index 重发。
+    #     覆盖 regenerate 分支（截断历史到指定 user 之后重跑 + usage_run.regenerate 标记）。
+    "regenerate": {
+        "message": "golden: first answer",
+        "follow_up": {"regenerate": True, "after_user_index": 0},
+        "scripts": [
+            [_chunk(content="First answer.")],
+            [_chunk(content="Regenerated answer.")],
+        ],
+    },
+    # 11) 继续生成：先回一轮（模拟被打断的半截），再带 continue_agent 续写。
+    #     覆盖 continue_agent 分支（尾部 assistant 追加而非覆盖 + ZWSP 投影注入）。
+    "continue_agent": {
+        "message": "golden: partial answer",
+        "follow_up": {"continue_agent": True},
+        "scripts": [
+            [_chunk(content="AAAA BBBB")],
+            [_chunk(content=" CCCC")],
+        ],
+    },
     #    注：续起 run 由 /ask/answer 后台 spawn，与"答案写库"存在代码里已注明的竞态
     #    （输了就 "response not resolved, ending resume run"，两条路径同源）。故本场景
     #    不做字节 diff，改断言必须出现的帧型 —— 挂起 + 续起收尾。
@@ -339,6 +359,22 @@ async def _amain(args):
 
             await _settle()
 
+            # 两阶段场景之一：再发一次 chat_v2（regenerate / continue_agent 等需要
+            # 前置对话状态的分支）。第二次请求的帧同样进 record，与首轮拼成一条 golden。
+            if spec.get("follow_up"):
+                body = {"device_id": DEVICE_ID, **spec["follow_up"]}
+                async with client.stream(
+                    "POST", f"/api/conversations/{cid}/chat_v2",
+                    json=body, headers={"X-Flops-Device-Id": DEVICE_ID},
+                ) as resp2:
+                    if resp2.status_code >= 400:
+                        await resp2.aread()
+                        print(f"      [{name}] follow_up -> {resp2.status_code} {resp2.text[:140]}")
+                    else:
+                        async for _ in resp2.aiter_bytes():
+                            pass
+                await _settle()
+
             # 两阶段场景：提交答案 → 服务端自动 spawn resume run（走挂起重入路径），
             # 该 run 的帧同样被 tee 到 record，与首轮拼成一条完整 golden。
             if spec.get("answer_after"):
@@ -421,6 +457,10 @@ def main():
     args = p.parse_args()
     if args.kernel and args.inline:
         p.error("--kernel 与 --inline 互斥")
+    # 护栏：golden 是"迁移前行为"的基准，只能从内联老路径录。允许 --kernel 写 golden
+    # 会把新路径的 bug 固化成标准答案（对拍从此永远绿）—— 这个坑真踩过。
+    if args.kernel and not args.check:
+        p.error("--kernel 只能配合 --check（golden 基准必须用 --inline 录，否则会把新路径行为固化成标准答案）")
     if args.kernel:
         os.environ["FLOPS_CHATV2_KERNEL_LOOP"] = "1"
     if args.inline:
