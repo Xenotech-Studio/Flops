@@ -27,6 +27,7 @@ Extracted from server.py chat_v2 generate_response().
 """
 from __future__ import annotations
 
+import asyncio
 import inspect
 import itertools
 import json
@@ -40,6 +41,9 @@ from .hooks import AgentHooks, NoOpHooks, StepAction, ToolAction
 from .executor import ToolExecutor, ToolContext
 
 logger = logging.getLogger(__name__)
+
+# Sentinel closing a tool's streaming queue (executor finished / errored).
+_STREAM_END = object()
 
 # Shared fallback so hooks that implement only part of the surface (e.g. just
 # before_tool / after_tool) still drive the loop — missing lifecycle methods
@@ -243,17 +247,17 @@ class AgentLoop:
                 else:
                     run_call = gate.effective_call or call
                     yield _ev.ToolExecuting(idx)
-                    tctx = ToolContext(
-                        user_id=ctx.user_id,
-                        conversation_id=ctx.conversation_id,
-                        function_name=run_call.function.name,
-                        tool_domains=[],
-                    )
-                    try:
-                        result = await executor.execute(run_call, tctx)
-                    except Exception as e:
-                        logger.exception("agent loop: tool %s failed", run_call.function.name)
-                        result = {"error": str(e)}
+                    # dispatch-start frames (product tool_start / stream-open marker)
+                    await _hook(hooks, "on_tool_executing")(run_call, idx, ctx)
+                    for event in ctx.drain_events():
+                        yield event
+                    # streaming dispatch: the executor may call ctx.stream_sink(delta)
+                    # to stream incremental output; each delta becomes a ToolResultDelta.
+                    # A non-streaming executor (the callable default) never calls it, so
+                    # no ToolResultDelta is emitted and the frame stream is unchanged.
+                    async for event, result in self._dispatch(executor, run_call, ctx, idx):
+                        if event is not None:
+                            yield event
 
                 result = await hooks.after_tool(call, result, ctx)
                 for event in ctx.drain_events():
@@ -266,6 +270,10 @@ class AgentLoop:
                 })
                 ok = not (isinstance(result, dict) and result.get("error"))
                 yield _ev.ToolResult(idx, call.function.name, result, ok=ok)
+                # dispatch-done frames (product tool_call_done)
+                await _hook(hooks, "on_tool_result")(call, result, idx, ctx)
+                for event in ctx.drain_events():
+                    yield event
 
             # 5) turn end: continue the same run (drained events) or stop
             had_tools = bool(tool_calls)
@@ -280,6 +288,42 @@ class AgentLoop:
             yield _ev.LoopFinished(reason=decision.reason or "stop")
             await _hook(hooks, "finalize")(ctx, decision.reason or "stop")
             return
+
+    async def _dispatch(self, executor, call, ctx, idx):
+        """Run one tool with streaming support.
+
+        Yields ``(ToolResultDelta, None)`` for each delta the executor streams
+        via ``ctx.stream_sink``, then a final ``(None, result)`` carrying the
+        return value.  A non-streaming executor never calls the sink, so the
+        only tuple is the final ``(None, result)`` — no ToolResultDelta.
+        """
+        q: asyncio.Queue = asyncio.Queue()
+        tctx = ToolContext(
+            user_id=ctx.user_id,
+            conversation_id=ctx.conversation_id,
+            function_name=call.function.name,
+            tool_domains=[],
+            stream_sink=q.put_nowait,
+        )
+
+        async def _runner():
+            try:
+                return await executor.execute(call, tctx)
+            finally:
+                q.put_nowait(_STREAM_END)
+
+        task = asyncio.create_task(_runner())
+        while True:
+            delta = await q.get()
+            if delta is _STREAM_END:
+                break
+            yield _ev.ToolResultDelta(idx, delta), None
+        try:
+            result = await task
+        except Exception as e:
+            logger.exception("agent loop: tool %s failed", call.function.name)
+            result = {"error": str(e)}
+        yield None, result
 
 
 # ──────────────────────────────────────────────────────────────────────────────

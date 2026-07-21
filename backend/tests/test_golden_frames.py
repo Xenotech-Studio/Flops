@@ -192,6 +192,74 @@ def test_sse_golden():
         print(f"  [sse] {name}: OK")
 
 
+# ── streaming tool dispatch + lifecycle-frame seams ──────────────────────────
+
+from flops_agent.hooks import NoOpHooks  # noqa: E402
+
+
+class _StreamingExecutor:
+    """Executor that streams deltas via ctx.stream_sink, then returns a result."""
+
+    def __init__(self, deltas, result):
+        self._deltas, self._result = deltas, result
+
+    async def execute(self, call, ctx):
+        for d in self._deltas:
+            ctx.stream_sink(d)
+        return self._result
+
+
+class _FrameHook(NoOpHooks):
+    async def on_tool_executing(self, call, idx, ctx):
+        await ctx.emit(_ev.ProductEvent("tool_start", {"index": idx}))
+
+    async def on_tool_result(self, call, result, idx, ctx):
+        await ctx.emit(_ev.ProductEvent("tool_call_done", {"index": idx}))
+
+
+async def _collect(loop):
+    return [e async for e in loop.run()]
+
+
+def test_streaming_dispatch_and_lifecycle_frames():
+    loop = AgentLoop(
+        messages=[{"role": "user", "content": "go"}],
+        tools=[],
+        llm=_FakeLLM([[_tc_step("stream_tool")], [_chunk(content="done")]]),
+        executor=_StreamingExecutor([{"stdout_append": "a"}, {"stdout_append": "b"}], {"ok": True}),
+        hooks=_FrameHook(),
+    )
+    events = _run(_collect(loop))
+    names = [type(e).__name__ for e in events]
+    # the dispatch window: ToolExecuting → tool_start → 2 streamed deltas → ToolResult → tool_call_done
+    win = names[names.index("ToolExecuting"):names.index("StepCompleted")]
+    assert win == ["ToolExecuting", "ProductEvent", "ToolResultDelta", "ToolResultDelta",
+                   "ToolResult", "ProductEvent"], win
+    tr_deltas = [e for e in events if type(e).__name__ == "ToolResultDelta"]
+    assert [e.delta for e in tr_deltas] == [{"stdout_append": "a"}, {"stdout_append": "b"}]
+    tr = [e for e in events if type(e).__name__ == "ToolResult"][0]
+    assert tr.result == {"ok": True}
+    print("test_streaming_dispatch_and_lifecycle_frames OK")
+
+
+def test_default_executor_emits_no_stream_deltas():
+    # callable executor never streams → no ToolResultDelta, no lifecycle frames
+    loop = AgentLoop(
+        messages=[{"role": "user", "content": "go"}],
+        tools=[_weather],
+        llm=_FakeLLM([[_tc_step("_weather", '{"city":"X"}')], [_chunk(content="ok")]]),
+    )
+    events = _run(_collect(loop))
+    names = [type(e).__name__ for e in events]
+    assert "ToolResultDelta" not in names
+    assert "ProductEvent" not in names  # NoOpHooks → no tool_start/done
+    print("test_default_executor_emits_no_stream_deltas OK")
+
+
+def _tc_step(name, args="{}"):
+    return _chunk(tool_calls=[_tc(0, "c1", name, args)])
+
+
 _TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
 
 if __name__ == "__main__":

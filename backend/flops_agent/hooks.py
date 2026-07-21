@@ -14,7 +14,10 @@ Lifecycle, in call order per step:
       build_assistant_message(...) -> dict|None    # shape the assistant turn
     for each tool call:
       before_tool(call, ctx)       -> ToolGate     # gate / rewrite / deny / suspend
+      on_tool_executing(call,i,ctx)                 # emit tool_start / stream-open
+        (executor streams ToolResultDelta via ctx.stream_sink)
       after_tool(call, result, ctx)-> result       # augment the result
+      on_tool_result(call,res,i,ctx)                # emit tool_call_done
     on_turn_end(ctx)               -> TurnDecision  # drain → continue-same-run?
     finalize(ctx, reason)                           # steward / usage / persist
     on_cancelled(ctx)                               # interrupt collateral
@@ -157,7 +160,9 @@ class AgentHooks(Protocol):
     ) -> Optional[dict]: ...
     # per-tool
     async def before_tool(self, call: Any, ctx: Any) -> ToolGate: ...
+    async def on_tool_executing(self, call: Any, idx: int, ctx: Any) -> None: ...
     async def after_tool(self, call: Any, result: Any, ctx: Any) -> Any: ...
+    async def on_tool_result(self, call: Any, result: Any, idx: int, ctx: Any) -> None: ...
     # turn / run lifecycle
     async def on_turn_end(self, ctx: Any) -> TurnDecision: ...
     async def finalize(self, ctx: Any, reason: str) -> None: ...
@@ -188,8 +193,14 @@ class NoOpHooks:
     async def before_tool(self, call: Any, ctx: Any) -> ToolGate:
         return ToolGate.proceed()
 
+    async def on_tool_executing(self, call: Any, idx: int, ctx: Any) -> None:
+        return None  # product emits tool_start / stream-open frames here
+
     async def after_tool(self, call: Any, result: Any, ctx: Any) -> Any:
         return result
+
+    async def on_tool_result(self, call: Any, result: Any, idx: int, ctx: Any) -> None:
+        return None  # product emits tool_call_done here
 
     async def on_turn_end(self, ctx: Any) -> TurnDecision:
         return TurnDecision.auto()
