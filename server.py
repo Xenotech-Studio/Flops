@@ -5107,6 +5107,8 @@ def startup_event():
     _ts_route.redis_client_user = redis_client_user
     import tools.executor_memory as _ts_emem
     _ts_emem.redis_client_user = redis_client_user
+    import tools.sensitive_review as _ts_srev
+    _ts_srev.redis_client_user = redis_client_user
     # Admin router 的 redis：模块级 register_admin_routes 调用发生在本 startup 之前，
     # 那时 redis_client_user 还是 None，故在此补注入（其余符号在注册时已注入完毕）。
     import routers.admin as _r_admin_mod
@@ -6837,6 +6839,8 @@ from tools.executor_reconcile import (
 )
 from routers.admin import _litellm_nonstream_message_content
 from tools.executor_routing import (
+    _executor_drain_inflight_for_conversation,
+    _executor_register_inflight,
     _bound_executor_id_from_conversation,
     _executor_online_state,
     _executor_unregister_inflight,
@@ -8277,9 +8281,7 @@ _LLM_EXECUTOR_SELECTION_POLICY: Dict[str, Any] = {
     "require_device_id_when_multiple_online": True,
     "notes": "If more than one executor is online and the session default is not set, local_* / install_skill_on_executor / invoke_skill_on_executor must include device_id or call select_default_executor_for_current_session.",
 }
-# (user_id, conversation_id) -> [(task_id, device_id), ...] 当前正通过 WS 等待的执行端任务，供 /cancel 下发 cancel_tool
-_executor_inflight_lock = asyncio.Lock()
-_executor_inflight_by_conversation: Dict[Tuple[str, str], List[Tuple[str, str]]] = {}
+# 进行中的执行端任务登记表见 tools/executor_routing.py —— 状态与读写它的函数同处一模块。
 
 
 # -------------------- Phase 5：Executor result outbox / 去重 / 等待结果 --------------------
@@ -10536,17 +10538,6 @@ def _raise_executor_skill_uninstall_http(err: str) -> None:
     raise HTTPException(status_code=422, detail=f"卸载失败：{err}")
 
 
-async def _executor_register_inflight(
-    user_id: str, conversation_id: str, task_id: str, device_id: str
-) -> None:
-    if not (conversation_id and str(conversation_id).strip() and task_id and device_id):
-        return
-    cid = str(conversation_id).strip()
-    async with _executor_inflight_lock:
-        k = (user_id, cid)
-        _executor_inflight_by_conversation.setdefault(k, []).append((task_id, device_id))
-
-
 async def _executor_ws_send_cancel_tool(user_id: str, device_id: str, task_id: str) -> bool:
     if not task_id or not device_id:
         return False
@@ -10594,9 +10585,7 @@ async def _executor_cancel_inflight_for_conversation(user_id: str, conversation_
     """对会话内所有进行中的执行端任务发送 cancel_tool（执行端应 terminate 对应子进程）。"""
     if not conversation_id or not str(conversation_id).strip():
         return 0
-    cid = str(conversation_id).strip()
-    async with _executor_inflight_lock:
-        pairs = list(_executor_inflight_by_conversation.pop((user_id, cid), []) or [])
+    pairs = await _executor_drain_inflight_for_conversation(user_id, conversation_id)
     n = 0
     for task_id, device_id in pairs:
         if await _executor_ws_send_cancel_tool(user_id, device_id, task_id):

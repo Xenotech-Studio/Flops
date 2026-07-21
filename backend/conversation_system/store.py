@@ -37,6 +37,7 @@ from .message_crypto import (
 from database import hybrid_store as _hs
 
 _hs_logger = logging.getLogger("flops.store.dualwrite")
+logger = logging.getLogger(__name__)
 
 # 跟 hybrid_store / migration script 同口径的 conv promoted columns
 _CONV_PROMOTED = frozenset({

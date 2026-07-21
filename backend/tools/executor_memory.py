@@ -19,6 +19,8 @@ from typing import Any, Dict, List, Optional
 logger = logging.getLogger(__name__)
 
 # ── late-bound server dep（由 server.py 启动时注入）──
+from datetime import datetime  # noqa: E402
+
 redis_client_user = None
 
 
