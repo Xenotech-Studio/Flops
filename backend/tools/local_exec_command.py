@@ -1,0 +1,208 @@
+"""本地执行命令的构造 —— 环境包装、平台差异、后台化判定。
+
+从 ``tools/sensitive_review.py`` 搬出。这 145 行原本住在安全审核模块里，
+但它跟「这条命令危不危险」毫无关系，管的是**怎么把命令构造出来**：
+
+* conda / venv 环境包装（``conda run`` 前缀、LD 兼容处理）
+* 平台差异（执行端是 Windows 还是 POSIX、WSL、``cmd.exe /c``）
+* 后台化判定（命令是否自己 ``nohup``/``&``/``setsid`` 脱离了托管）
+* 环境参数校验（conda 名与路径的注入防护）
+
+它与安全审核唯一的交集是二者都处理「本地命令」这个对象 —— 但一个关心
+**怎么跑**，一个关心**该不该跑**。放在一起只会让两边都难以单独理解与复用。
+"""
+from __future__ import annotations
+
+import re
+import shlex
+from typing import Any, Dict, List, Optional
+
+
+_LOCAL_EXEC_CMD_EXE_SWITCH_RE = re.compile(r"(?i)\bcmd(?:\.exe)?\s+/[ck]\b")
+
+def _server_local_exec_invokes_cmd_exe(command: str) -> bool:
+    """执行端在 Windows 上以 PowerShell 承载；cmd /c|/k 易引号错位。与执行端策略一致，在云端先拦。"""
+    return bool(_LOCAL_EXEC_CMD_EXE_SWITCH_RE.search(command or ""))
+
+_LOCAL_EXEC_QUOTED_SPAN_RE = re.compile(r"'[^']*'|\"[^\"]*\"")
+
+_LOCAL_EXEC_AMP_CONTROL_RE = re.compile(r"(?<![&|<>])&(?![&>])")
+
+def _server_local_exec_self_daemonizes(command: str, background: bool) -> bool:
+    """检测命令把真实工作进程甩到后台自我脱管（`nohup ... &` / `setsid` / 裸 `&`）。
+
+    这种写法下被跟踪的外层 shell 立刻退出（任务卡 0 秒"完成"），真进程脱离
+    bg_task_registry——任务面板看不到、local_task_stop 停不掉、结束也无通知。
+    仅适用 Unix shell 语义（Windows PowerShell 的 `&` 是调用运算符，调用方需先排除）。
+
+    - 引号内的 `&`（如 curl URL 参数）已剥除，不误伤；
+    - `a & b & wait` 是"并行后收口"，外层 shell 会等到全部结束、跟踪正确，放行；
+    - background=true：任何脱管形态都拦（执行端已托管，二次后台化纯粹有害）；
+    - 同步调用：仅拦 nohup/setsid/disown 配合的强后台化意图（应改用 background=true）。
+    """
+    c = _LOCAL_EXEC_QUOTED_SPAN_RE.sub("", command or "")
+    if re.search(r"\bwait\b", c):
+        return False
+    has_amp = bool(_LOCAL_EXEC_AMP_CONTROL_RE.search(c))
+    has_daemon_tool = bool(re.search(r"\bsetsid\b|\bdisown\b", c))
+    if background:
+        return has_amp or has_daemon_tool
+    return has_daemon_tool or (bool(re.search(r"\bnohup\b", c)) and has_amp)
+
+def _detect_executor_os_kind(executor_data: Optional[Dict[str, Any]]) -> str:
+    """从 executor_data.device_name 的默认前缀粗略识别 OS：'windows' / 'unix' / ''（未知）。
+
+    FlopsDesktop 默认取 f"{platform.system()}-{hostname}"，即 Windows- / Darwin- / Linux- 前缀。
+    用户若手改 device_name 则可能丢失前缀，此时按未知处理，venv 分支会按 Unix 语法回退。
+    """
+    name = str((executor_data or {}).get("device_name") or "").strip()
+    low = name.lower()
+    if low.startswith("windows-") or low.startswith("windows_") or low == "windows":
+        return "windows"
+    if (
+        low.startswith("darwin-")
+        or low.startswith("darwin_")
+        or low.startswith("linux-")
+        or low.startswith("linux_")
+        or low.startswith("mac-")
+        or low.startswith("macos-")
+        or low.startswith("freebsd-")
+    ):
+        return "unix"
+    return ""
+
+def _shell_quote_posix(s: str) -> str:
+    """POSIX 单引号转义，保证含空格/特殊字符的路径在 sh 里被当作一个参数。"""
+    return "'" + str(s).replace("'", "'\"'\"'") + "'"
+
+_LOCAL_EXEC_CONDA_RUN_LD_SH_PREFIX = (
+    'export LD_LIBRARY_PATH="${CONDA_PREFIX}/lib:${LD_LIBRARY_PATH:-}"; '
+    'for d in "${CONDA_PREFIX}"/lib/python*/site-packages/torch/lib; do '
+    '[ -d "$d" ] && export LD_LIBRARY_PATH="$d:${LD_LIBRARY_PATH}"; '
+    "done; "
+)
+
+def _wrap_conda_run_env_profile_for_executor(
+    *,
+    conda_flag: str,
+    raw_cmd: str,
+    executor_data: Optional[Dict[str, Any]],
+) -> str:
+    """构造 `conda run ...` 整段。Windows 保持原样；非 Windows 在 conda 环境内先设置 LD_LIBRARY_PATH 再执行 raw_cmd。"""
+    base = f"conda run {conda_flag} --no-capture-output "
+    if _detect_executor_os_kind(executor_data) == "windows":
+        return f"{base}{raw_cmd}"
+    inner = _LOCAL_EXEC_CONDA_RUN_LD_SH_PREFIX + (raw_cmd or "").strip()
+    return f"{base}bash -c {shlex.quote(inner)}"
+
+_LOCAL_EXEC_ENV_PROFILE_KEYS = ("conda_env", "conda_prefix", "venv")
+
+_LOCAL_EXEC_ENV_PROFILE_CAPABILITY = "executor.command.env_profile"
+
+_LOCAL_EXEC_CONDA_CAPABILITY = "executor.command.conda"
+
+_LOCAL_EXEC_WSL_CAPABILITY = "executor.command.wsl"
+
+_LOCAL_EXEC_ENV_PROFILE_CONDA_NAME_RE = re.compile(r"^[A-Za-z0-9._\-]+$")
+
+_LOCAL_EXEC_ENV_PROFILE_PATH_FORBIDDEN_RE = re.compile(r'[`$"\n\r\x00]')
+
+def _validate_local_exec_env_profile_args(args: Dict[str, Any]) -> Optional[str]:
+    """返回错误描述；无错误返回 None。与执行端 `_validate_local_exec_env_profile` 规则严格一致。
+
+    校验在两条路径（透传 / 服务端包装）之前执行，保证统一的安全策略；执行端同样做一遍（纵深防御）。
+    """
+    selected: List[Tuple[str, str]] = []
+    for key in _LOCAL_EXEC_ENV_PROFILE_KEYS:
+        v = str((args or {}).get(key) or "").strip()
+        if v:
+            selected.append((key, v))
+    if not selected:
+        return None
+    if len(selected) > 1:
+        names = ", ".join(k for k, _ in selected)
+        return (
+            f"local_exec_command env profile 参数互斥，只能在 conda_env / conda_prefix / venv 三者中择一；"
+            f"当前同时提供了: {names}。"
+        )
+    key, val = selected[0]
+    if key == "conda_env":
+        if not _LOCAL_EXEC_ENV_PROFILE_CONDA_NAME_RE.match(val):
+            return (
+                "conda_env 必须仅包含字母、数字、点、下划线、连字符（匹配 ^[A-Za-z0-9._-]+$）；"
+                "其它字符可能被 shell 解释导致注入风险。"
+            )
+    else:
+        if _LOCAL_EXEC_ENV_PROFILE_PATH_FORBIDDEN_RE.search(val):
+            return (
+                f"{key} 路径包含禁止字符（反引号、$、双引号、换行、NUL）；"
+                "请改用普通文件路径或不要包含可被 shell 解释的特殊字符。"
+            )
+    return None
+
+def _executor_supports_env_profile(executor_caps: Optional[List[Any]]) -> bool:
+    caps = executor_caps if isinstance(executor_caps, list) else []
+    return _LOCAL_EXEC_ENV_PROFILE_CAPABILITY in caps
+
+def _wrap_local_exec_command_with_env_profile(
+    args: Dict[str, Any],
+    executor_data: Optional[Dict[str, Any]],
+) -> Tuple[Dict[str, Any], Optional[str]]:
+    """【旧版执行端降级路径】为 local_exec_command 注入 conda/venv 前缀，并剥离服务端私有字段。
+
+    调用前必须已经通过 `_validate_local_exec_env_profile_args`；本函数不再重复做互斥/注入校验。
+    - 未提供三者时直接原样返回（仍会 pop 掉空字段以保持 payload 干净）。
+    - conda_env / conda_prefix 跨平台一致：以 `conda run ... --no-capture-output` 为基座。
+      非 Windows 执行端会在子命令前注入与 `conda activate` 等价的 `LD_LIBRARY_PATH`（见 `_wrap_conda_run_env_profile_for_executor`）。
+    - venv 需 OS 分歧：Unix `. <venv>/bin/activate && <cmd>`；Windows PowerShell `& <venv>\\Scripts\\Activate.ps1; if ($?) { <cmd> }`。
+      OS 通过 executor_data.device_name 前缀识别；此路径仅在新 capability 不可用时使用。
+    - 包装后的 command 仍会进入现有的敏感命令扫描与双检流程（避免被 env profile 绕过）。
+    """
+    out = dict(args or {})
+    conda_env = str(out.pop("conda_env", "") or "").strip()
+    conda_prefix = str(out.pop("conda_prefix", "") or "").strip()
+    venv = str(out.pop("venv", "") or "").strip()
+
+    if not (conda_env or conda_prefix or venv):
+        return out, None
+
+    raw_cmd = str(out.get("command") or "").strip()
+    if not raw_cmd:
+        return out, "local_exec_command: command 为空，无法套用 env profile。"
+
+    if conda_env:
+        out["command"] = _wrap_conda_run_env_profile_for_executor(
+            conda_flag=f'-n "{conda_env}"',
+            raw_cmd=raw_cmd,
+            executor_data=executor_data,
+        )
+        return out, None
+    if conda_prefix:
+        out["command"] = _wrap_conda_run_env_profile_for_executor(
+            conda_flag=f"-p {shlex.quote(conda_prefix)}",
+            raw_cmd=raw_cmd,
+            executor_data=executor_data,
+        )
+        return out, None
+
+    os_kind = _detect_executor_os_kind(executor_data)
+    if os_kind == "windows":
+        # PowerShell 不支持 &&，这里用 `if ($?) { ... }` 串联，activate 失败则不跑后续命令
+        activate = venv.rstrip("/\\") + "\\Scripts\\Activate.ps1"
+        out["command"] = f'& "{activate}"; if ($?) {{ {raw_cmd} }}'
+        return out, None
+    # Unix：未知平台也按 Unix 处理（venv 使用场景大多为 Linux/macOS）
+    activate = venv.rstrip("/\\") + "/bin/activate"
+    out["command"] = f". {_shell_quote_posix(activate)} && {raw_cmd}"
+    return out, None
+
+__all__ = [
+    "_LOCAL_EXEC_CONDA_CAPABILITY",
+    "_LOCAL_EXEC_WSL_CAPABILITY",
+    "_detect_executor_os_kind",
+    "_executor_supports_env_profile",
+    "_server_local_exec_invokes_cmd_exe",
+    "_server_local_exec_self_daemonizes",
+    "_validate_local_exec_env_profile_args",
+    "_wrap_local_exec_command_with_env_profile",
+]
