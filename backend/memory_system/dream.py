@@ -42,6 +42,7 @@ from memory_system.steward import (
     _sanitize_log_path,
     memstew_log_file_path,  # 仅复用其父目录约定（logs/llm_logs/<uid>/）
 )
+from memory_system.tool_guard import encryption_block_reason
 from llm_system.auxiliary_model import get_litellm_model_and_kwargs
 from common.proxy_config import llm_proxy_env_for_model
 from llm_system.dashscope_cache import maybe_apply_dashscope_context_cache
@@ -497,18 +498,19 @@ def run_dream_sync(
     if not r or not uid or not aid:
         return {"ok": False, "note": "missing r/uid/aid"}
 
-    # 加密守卫：与 steward._refuse_if_encrypted_no_kagent 同一防线
-    try:
-        from agentf_system.storage import _load_agent_record
-        from conversation_system.crypto_context import get_active_kagent
-        _rec = _load_agent_record(r, uid, aid)
-        if _rec and bool(_rec.get("encrypted")) and get_active_kagent() is None:
-            return {
-                "ok": False,
-                "note": "encrypted agent 缺 K_agent（现场 wire / 设备协助未提供），拒绝 dream",
-            }
-    except Exception:
-        pass
+    # 加密守卫：与 steward 共用同一判定（fail-closed，理由见 tool_guard）。
+    # dream 比 per-turn steward 更需要它 —— 它做 GC、跨层去重、整层重写。
+    def _load(*a, **kw):
+        from agentf_system.storage import _load_agent_record  # noqa: PLC0415
+        return _load_agent_record(*a, **kw)
+
+    def _kagent():
+        from conversation_system.crypto_context import get_active_kagent  # noqa: PLC0415
+        return get_active_kagent()
+
+    _block = encryption_block_reason(r, uid, aid, load_agent_record=_load, active_kagent=_kagent)
+    if _block is not None:
+        return {"ok": False, "note": _block}
 
     logical_model = (main_model_id or "").strip()
     if not logical_model:

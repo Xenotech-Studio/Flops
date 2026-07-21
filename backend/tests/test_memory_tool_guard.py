@@ -16,6 +16,7 @@ from memory_system.tool_guard import (  # noqa: E402
     PHASE_ALLOWED_TARGETS,
     allowed_targets,
     conversation_phase_file_refusal as conv_refusal,
+    encryption_block_reason as block_reason,
     encryption_refusal,
     target_allowed as allowed,
     tools_for_phase,
@@ -177,6 +178,35 @@ def test_refusal_is_valid_json_for_the_tool_channel():
                                    active_kagent=lambda: None)]:
         assert json.loads(raw)["ok"] is False
     print("test_refusal_is_valid_json_for_the_tool_channel OK")
+
+
+def test_steward_and_dream_share_one_decision():
+    """两处此前各有一份写法相同的守卫，也各自带着同一个 fail-open。
+
+    共用之后方向只需保证一次 —— 这正是重复的代价：同一个 bug 要修两遍，
+    而且第二遍很容易漏掉（dream 做 GC、跨层去重、整层重写，比 steward 更需要它）。
+    """
+    assert block_reason(None, "u", "a", load_agent_record=rec_boom,
+                        active_kagent=lambda: None) is not None
+    assert block_reason(None, "u", "a", load_agent_record=rec_plain,
+                        active_kagent=lambda: None) is None
+    print("test_steward_and_dream_share_one_decision OK")
+
+
+def test_malformed_record_is_also_undeterminable():
+    """record 不是 dict（协议漂移 / 半个写入）—— 同样属于判定不出来。"""
+    for junk in ["a string", 42, ["list"]]:
+        assert block_reason(None, "u", "a", load_agent_record=lambda *a, **k: junk,
+                            active_kagent=lambda: None) is not None, junk
+    print("test_malformed_record_is_also_undeterminable OK")
+
+
+def test_kagent_lookup_failure_is_undeterminable():
+    """取 K_agent 本身抛异常时也不能放行。"""
+    def boom():
+        raise RuntimeError("contextvar gone")
+    assert block_reason(None, "u", "a", load_agent_record=rec_ok, active_kagent=boom) is not None
+    print("test_kagent_lookup_failure_is_undeterminable OK")
 
 
 _TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
