@@ -6454,7 +6454,7 @@ async def test_tool(
                         args.pop(_k, None)
             _auth_hdr_test = (http_request.headers.get("Authorization") or "").strip() or None
             _fb, _auth = _get_flowdoc_config(
-                user_id, conversation_id, flops_authorization=_auth_hdr_test
+                user_id, "tool-test", flops_authorization=_auth_hdr_test
             )
             args["_flowdoc_base_url"] = _fb
             args["_flowdoc_auth_header"] = _auth
@@ -6835,8 +6835,10 @@ from tools.executor_reconcile import (
     pending_death_deadline,
     should_reconcile_disconnected,
 )
+from routers.admin import _litellm_nonstream_message_content
 from tools.executor_routing import (
     _bound_executor_id_from_conversation,
+    _executor_online_state,
     _executor_unregister_inflight,
     _list_online_local_executors,
     _has_local_tool_default_target,
@@ -14843,7 +14845,14 @@ async def chat_stream(
                             "kernel loop 被取消（chat_v2 worker cancel），落打断快照"
                         )
                         try:
-                            _k_persist_cancel_snapshot()
+                            # 闭包由 _build_chatv2_driver 写进 scratch，按名取用 ——
+                            # 直接写裸名会 NameError（它定义在另一个函数里），而这里
+                            # 外层还有 except，于是快照会静默不落盘。
+                            _snap = _ks.get("persist_cancel_snapshot")
+                            if _snap is not None:
+                                _snap()
+                            else:
+                                logger.warning(f"[{request_id}] 取消快照闭包缺失，未落盘")
                         except Exception:
                             logger.exception(f"[{request_id}] kernel 取消快照失败")
                         yield _ev.Cancelled()
