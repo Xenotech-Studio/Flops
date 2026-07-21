@@ -4022,6 +4022,8 @@ app.include_router(resource_node_api_router)
 
 # ── Extracted routers ─────────────────────────────────────────────────────────
 from routers import user_prefs as _r_user_prefs
+# Admin 抽取（8ecbab2）时该 helper 随迁 routers.admin，但会话列表端点仍在用：回导一份
+from routers.admin import _flatten_conv_meta_for_api
 from routers import agentf as _r_agentf
 from routers import models as _r_models
 from routers import flowdoc as _r_flowdoc
