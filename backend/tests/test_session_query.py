@@ -37,7 +37,8 @@ def A(mid, text="a", tool_calls=None):
 
 
 def sess(*msgs):
-    return Session("c1", owner_id="u1", messages=list(msgs))
+    """带防误伤开关的会话（该开关默认关，这里显式打开以测其行为）。"""
+    return Session("c1", owner_id="u1", messages=list(msgs), guard_user_message_loss=True)
 
 
 # ── 「续写 vs 重新生成」由状态判定 ────────────────────────────────────────────
@@ -148,13 +149,13 @@ def test_query_contributor_and_initiation():
     print("test_query_contributor_and_initiation OK")
 
 
-def test_guard_can_be_switched_off():
-    """开关默认开；关掉后按调用方指令无条件截断（导入 / 迁移等场景）。"""
-    s = Session("c1", messages=[U("u1"), A("a1"), U("u2")], guard_user_message_loss=False)
+def test_guard_defaults_off():
+    """开关默认关 —— 需要产品层配合的保护，不该让没适配的人踩坑。"""
+    s = Session("c1", messages=[U("u1"), A("a1"), U("u2")])   # 默认关
     assert s.truncate_after("u1") == 2          # 丢了 u2 也不拦
     assert [m["_msg_id"] for m in s.messages] == ["u1"]
-    assert Session("c2").guard_user_message_loss is True    # 默认开
-    print("test_guard_can_be_switched_off OK")
+    assert Session("c2").guard_user_message_loss is False     # 默认关：不适配也不会被莫名其妙拦住
+    print("test_guard_defaults_off OK")
 
 
 _TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_")]

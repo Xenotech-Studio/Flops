@@ -119,11 +119,15 @@ return StreamingResponse(sse(run))
 
 ```python
 run.id                            # 身份
-async for event in run: ...       # 订阅：补历史 + 追新
+async for d in run: d.event       # 订阅：补历史 + 追新
 run.subscribe(from_cursor=N)      # 从指定游标起（断线重连）
-await run.stop()                  # 打断
+await run.stop()                  # 打断（只置标志，执行方正常收尾）
 run.done / run.status             # 终态
 ```
+
+**投递带游标**：订阅产出的是 `Delivery(event, cursor, replayed)` 而不是裸事件。
+游标是重连凭据，放进每次投递的返回值里，让人想忘也忘不掉 —— 见下方警告。
+`stop()` 只置标志不强杀：强杀会留下半截状态，执行方应在检查点看到标志后正常收尾。
 
 内部结构是本设计里最微妙的一处：
 
@@ -182,7 +186,7 @@ SSE 序列化目前仍在宿主侧 —— 内核尚无默认实现（**欠账**�
 |---|---|---|
 | `Runner` | 驱动一轮执行。产品继承它覆写步骤 | 能跑通的朴素实现 |
 | `Database` | 会话持久化。冷热分层、加密、键布局皆为其内部事 | 内存 / 单 SQLite |
-| `Coalescer` | 实时帧 → 日志段 | 恒等（日志与实时同粒度） |
+| `Coalescer` | 实时事件 → 日志段 | `PassthroughCoalescer`（恒等，游标即事件序号） |
 
 ### 3.1 Runner：为什么是继承而不是钩子
 
