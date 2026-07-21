@@ -160,6 +160,19 @@ class Error:
 
 
 @dataclass
+class HistoryChanged:
+    """会话历史已落库，修订号为 ``revision``。
+
+    为什么需要它：事件流描述的是「agent 做了什么」，不等于「历史现在长什么样」——
+    中途注入的元消息、上下文压缩、工具结果写回都不在事件流里体现。客户端据此判断
+    是否与服务端脱节，脱节就重新拉取。不做实时渲染的调用方可以直接无视。
+    """
+
+    revision: int
+    message_count: int = 0
+
+
+@dataclass
 class ProductEvent:
     """A product-specific frame with no generic kernel meaning.
 
@@ -188,6 +201,7 @@ AgentEvent = (
     | Suspended
     | Cancelled
     | Error
+    | HistoryChanged
     | ProductEvent
 )
 
@@ -206,6 +220,7 @@ __all__ = [
     "Suspended",
     "Cancelled",
     "Error",
+    "HistoryChanged",
     "ProductEvent",
     "AgentEvent",
 ]

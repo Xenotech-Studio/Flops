@@ -41,7 +41,10 @@
 
 扩展点（宿主实现，注入 AgentRuntime）
     LLMStreamClient     LLM 后端
-    ConversationStore   会话持久化后端（冷热分层 / 加密 / 键布局皆为其内部事）
+    Database            会话持久化协议（细粒度：元数据 / 按范围取消息 / 追加 /
+                        截断 / 就地改写 / 局部更新元数据）。冷热分层、加密、
+                        键布局皆为其内部事。InMemoryDatabase 为零配置参考实现
+    ConversationStore   旧的胖协议（load/save），待 Database 取代
     ToolExecutor / ToolContext                  工具分发
     AgentHooks / NoOpHooks                      产品中间件
 
@@ -61,6 +64,7 @@
 from .context import AgentContext
 from .conversation_store import ConversationStore
 from .events import (
+    HistoryChanged,
     AgentEvent,
     Cancelled,
     Error,
@@ -91,6 +95,7 @@ from .hooks import (
     TurnDecision,
 )
 from .llm_client import LLMStreamClient
+from .database import Database, InMemoryDatabase, sync_session
 from .interaction import Interaction, InteractionKind, StepPlan, UNSET
 from .execution import (
     Coalescer,
@@ -122,6 +127,10 @@ __all__ = [
     "Delivery",
     "Coalescer",
     "PassthroughCoalescer",
+    "Database",
+    "InMemoryDatabase",
+    "sync_session",
+    "HistoryChanged",
     "Interaction",
     "InteractionKind",
     "StepPlan",

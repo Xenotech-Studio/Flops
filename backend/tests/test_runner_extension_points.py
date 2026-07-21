@@ -287,7 +287,10 @@ def test_lifecycle_points_fire_in_order():
         runtime = Runtime(llm=FakeLLM([tool_chunk("ping")], [chunk(content="done")]),
                           tools=[ping], runner=TracingRunner)
         await runtime.start(Session("s1"), Query.text("q")).wait()
-        assert seen == ["loop_start", "tool_executing", "tool_result", "step_end"]
+        # step_end 每步都触发（纯文本的收尾步同样要落库与通知），
+        # 故两步共两次；工具相关的两个点只在第一步出现。
+        assert seen == ["loop_start", "tool_executing", "tool_result",
+                        "step_end", "step_end"]
     _run(go())
     print("test_lifecycle_points_fire_in_order OK")
 
