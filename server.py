@@ -2026,31 +2026,26 @@ async def _execute_via_executor(
             hint=INVOKE_SKILL_FOLLOWUP_HINT,
         )
     elif function_name == "transfer_skill_to_global":
-        # 读取本地 SKILL.md → AI 评估 is_pure_prompt → 写入用户全局 Redis
+        # 闸门顺序按代价排：本地免费的在前，网络往返其次，付费 LLM 评估最后。
         slug_tr = _normalize_clawhub_skill_slug(_coalesce_skill_slug_argument(args))
         if not slug_tr:
             return missing_slug_refusal()
-        inner_tr = invoke_skill_inner_args(args, slug_tr)
-        # 1. 向 executor 读取 SKILL.md 正文（复用 _flops_invoke_skill_prepare）
-        read_result = await dispatch("_flops_invoke_skill_prepare", inner_tr)
-        if not isinstance(read_result, dict) or read_result.get("ok") is not True:
-            return {
-                "success": False,
-                "error": "Failed to read SKILL.md from executor. Is the skill installed?",
-                "executor_result": read_result if isinstance(read_result, dict) else {},
-            }
-        skill_body_tr = str(read_result.get("body") or "").strip()
-        if not skill_body_tr:
-            return {"success": False, "error": "SKILL.md on executor is empty or unreadable"}
-        # 2. 检查是否与 native skill 同名（云端禁止覆盖 native）
         if skill_system.native.is_native_slug(slug_tr):
-            return {
-                "success": False,
-                "error": f"Cannot install global skill with native skill name '{slug_tr}'. Native skills are reserved by the platform.",
-                "error_code": "native_slug_conflict",
-                "slug": slug_tr,
-            }
-        # 3. AI 评估纯提示词
+            return reserved_name_refusal(slug_tr)
+        if not redis_client_user:
+            return storage_unavailable_refusal()
+
+        # 1. 从执行端读回 SKILL.md 正文（复用 _flops_invoke_skill_prepare）
+        read_result = await dispatch(
+            "_flops_invoke_skill_prepare", invoke_skill_inner_args(args, slug_tr)
+        )
+        if not read_succeeded(read_result):
+            return unreadable_source_refusal(read_result)
+        skill_body_tr = source_body(read_result)
+        if not skill_body_tr:
+            return empty_source_refusal()
+
+        # 2. LLM 评估是否为纯提示词技能（本流程唯一的付费调用）
         if stream_sink:
             try:
                 stream_sink({"set": {"status_text": f"正在评估技能「{slug_tr}」是否为纯提示词技能..."}})
@@ -2058,44 +2053,20 @@ async def _execute_via_executor(
                 pass
         purity = await skill_system.purity_eval.evaluate_skill_purity(skill_body_tr)
         if not purity.get("is_pure_prompt"):
-            return {
-                "success": False,
-                "error": "This skill cannot be transferred to global: it requires local tools or scripts.",
-                "error_code": "not_pure_prompt",
-                "is_pure_prompt": False,
-                "purity_confidence": purity.get("confidence"),
-                "purity_reasoning": purity.get("reasoning"),
-                "detected_local_dependencies": purity.get("detected_local_dependencies", []),
-                "hint": "Only pure-prompt skills (no local executables/files required) can be installed globally. Use invoke_skill_on_executor to use this skill locally.",
-            }
-        # 4. 写入用户全局 Redis
-        if not redis_client_user:
-            return {"success": False, "error": "Redis unavailable for global skill storage"}
-        # 从 executor 数据获取 skill_source（如果有）
+            return impure_skill_refusal(purity)
+
+        # 3. 落用户云端存储
         write_result = skill_system.user_global.write_global_skill(
-            redis_client_user,
-            user_id,
-            slug_tr,
-            skill_md_body=skill_body_tr,
-            is_pure_prompt=True,
-            purity_reasoning=str(purity.get("reasoning") or ""),
-            purity_confidence=str(purity.get("confidence") or "high"),
-            detected_local_dependencies=purity.get("detected_local_dependencies", []),
-            source={"source": "transfer", "device_id": active_device_id},
-            description="",
+            redis_client_user, user_id, slug_tr,
+            **global_skill_record(
+                body=skill_body_tr, purity=purity, device_id=active_device_id
+            ),
         )
         if not write_result.get("success"):
-            return {"success": False, "error": f"Failed to save global skill: {write_result.get('error')}"}
-        return {
-            "ok": True,
-            "success": True,
-            "skill_slug": slug_tr,
-            "is_pure_prompt": True,
-            "purity_confidence": purity.get("confidence"),
-            "purity_reasoning": purity.get("reasoning"),
-            "installed_at": write_result.get("installed_at"),
-            "message": f"技能「{slug_tr}」已成功转移为全局安装。现在可以用 invoke_skill(skill_slug=\"{slug_tr}\") 在任何设备上激活它。",
-        }
+            return write_failed_refusal(write_result)
+        return transfer_success_payload(
+            slug=slug_tr, purity=purity, write_result=write_result
+        )
     elif function_name in SUBAGENT_TOOL_NAMES:
         # 统一 subagent → 翻译成执行端真实工具(run_*_agent / *_list_sessions)，复用全部
         # 流式/安全门/agent_blocks/结果处理机制。get/stop 或未知类型在 Phase 1a 未落地。
@@ -6812,6 +6783,18 @@ def _check_native_slug_conflict_for_install(*, slug: str, extract_rel: str):
     )
 
 
+from tools.skill_transfer import (
+    empty_source_refusal,
+    global_skill_record,
+    impure_skill_refusal,
+    read_succeeded,
+    reserved_name_refusal,
+    source_body,
+    storage_unavailable_refusal,
+    transfer_success_payload,
+    unreadable_source_refusal,
+    write_failed_refusal,
+)
 from tools.executor_tool_prep import (
     filter_overlay_packages,
     invoke_skill_success_payload,
