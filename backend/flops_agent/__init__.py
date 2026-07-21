@@ -15,6 +15,9 @@
 ------------
 门面
     AgentRuntime        长生命周期运行时（类比 FastAPI 的 app / redis 的客户端）
+    Session             一场对话；按消息 id 操作历史，截断自带防误伤
+    Query               这一轮往对话里贡献了什么（只有「贡献」才是 Query）
+    Contributor         贡献者：用户说话 / 用户回答 / 系统事件
     AgentContext        单次运行的上下文（类比 FastAPI 的 Request）
 
 输出（事件流）
@@ -81,7 +84,9 @@ from .hooks import (
     TurnDecision,
 )
 from .llm_client import LLMStreamClient
+from .query import Contributor, Query
 from .runtime import AgentRuntime
+from .session import MessageNotFound, Session, TruncationNeedsConsent
 from .tools.registry import ToolContext
 
 # 子包：出现在 __all__ 里就必须真的可取属性，否则 `from flops_agent import *`
@@ -91,6 +96,11 @@ from . import auth, crypto, run, tools  # noqa: E402,F401
 __all__ = [
     # 门面
     "AgentRuntime",
+    "Session",
+    "Query",
+    "Contributor",
+    "MessageNotFound",
+    "TruncationNeedsConsent",
     "AgentContext",
     # 事件
     "AgentEvent",
