@@ -6892,6 +6892,13 @@ def _check_native_slug_conflict_for_install(*, slug: str, extract_rel: str):
     )
 
 
+from tools.executor_directory import (
+    device_display_name,
+    list_owned_devices,
+    load_owned_device,
+    save_device,
+    validate_device_name,
+)
 from tools.executor_reconcile import (
     dead_tasks_from_snapshot,
     parse_snapshot_task_ids,
@@ -10791,32 +10798,14 @@ async def _send_run_tool_and_wait_stream(
 # -------------------- Local Executor: devices 列表（在线 = WebSocket 已连接） --------------------
 @app.get("/api/local_executor/devices")
 async def list_local_executors(user_id: str = Depends(get_current_user_id)):
-    """查看当前用户在线/最近注册的本地执行器"""
-    devices_key = f"local_executors:{user_id}"
-    device_ids = redis_client_user.smembers(devices_key)
-    executors = []
+    """查看当前用户在线/最近注册的本地执行器。
 
-    for raw_device_id in device_ids:
-        device_id = raw_device_id.decode('utf-8') if isinstance(raw_device_id, bytes) else raw_device_id
-        key = f"local_executor:{user_id}:{device_id}"
-        if not redis_client_user.exists(key):
-            continue
-        payload = json.loads(redis_client_user.get(key))
-        if not isinstance(payload, dict):
-            continue
-        state = _executor_online_state(payload)
-        merged = dict(payload)
-        merged.update(state)
-        executors.append(merged)
-
-    executors.sort(
-        key=lambda x: (
-            1 if x.get("online") else 0,
-            x.get("last_heartbeat_at", "") or x.get("updated_at", "") or "",
-        ),
-        reverse=True,
+    Redis 读走线程池：同步 redis-py 在 async 端点里逐台循环会钉死事件循环。
+    """
+    devices = await asyncio.to_thread(
+        list_owned_devices, redis_client_user, user_id, _executor_online_state
     )
-    return {"devices": executors}
+    return {"devices": devices}
 
 
 @app.patch("/api/local_executor/devices/{device_id}")
@@ -10831,26 +10820,16 @@ async def rename_local_executor(
     - **离线设备不能改名**：避免 Web 写了 server 但 core 不知道、core 重连上报旧名又把别名冲掉的幽灵态。
     - **core 本地配置即唯一源**：服务端不维护额外别名表；core 收到指令写本地 JSON，下次 auth 上报新名。
     """
-    new_name = str((payload or {}).get("device_name") or "").strip()
-    if not new_name:
-        raise HTTPException(status_code=400, detail="device_name cannot be empty")
-    if len(new_name) > 128:
-        raise HTTPException(status_code=400, detail="device_name too long (max 128)")
-
-    devices_key = f"local_executors:{user_id}"
-    if not redis_client_user.sismember(devices_key, device_id):
-        raise HTTPException(status_code=404, detail="device not found")
-
-    executor_key = f"local_executor:{user_id}:{device_id}"
-    if not redis_client_user.exists(executor_key):
-        raise HTTPException(status_code=404, detail="device not found")
-
     try:
-        payload_obj = json.loads(redis_client_user.get(executor_key))
-    except Exception:
-        raise HTTPException(status_code=500, detail="device payload corrupted")
-    if not isinstance(payload_obj, dict):
-        raise HTTPException(status_code=500, detail="device payload corrupted")
+        new_name = validate_device_name((payload or {}).get("device_name"))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    payload_obj = await asyncio.to_thread(
+        load_owned_device, redis_client_user, user_id, device_id
+    )
+    if payload_obj is None:
+        raise HTTPException(status_code=404, detail="device not found")
 
     state = _executor_online_state(payload_obj)
     if not state.get("online"):
@@ -10861,12 +10840,9 @@ async def rename_local_executor(
         raise HTTPException(status_code=502, detail=str(ack.get("error") or "executor failed to rename"))
 
     saved_name = str(ack.get("device_name") or new_name)
-    try:
-        payload_obj["device_name"] = saved_name
-        payload_obj["updated_at"] = datetime.now().isoformat()
-        redis_client_user.set(executor_key, json.dumps(payload_obj))
-    except Exception:
-        pass
+    payload_obj["device_name"] = saved_name
+    payload_obj["updated_at"] = datetime.now().isoformat()
+    await asyncio.to_thread(save_device, redis_client_user, user_id, device_id, payload_obj)
 
     return {"ok": True, "device_id": device_id, "device_name": saved_name}
 
@@ -10882,20 +10858,13 @@ async def list_local_executor_bg_tasks(
     供前端"对话默认执行端"hover 卡片实时显示该执行端正在跑哪些 bg task。
     设备必须归属当前用户；离线则返回 online=false 且 tasks=[]，不抛 500。
     """
-    devices_key = f"local_executors:{user_id}"
-    if not redis_client_user.sismember(devices_key, device_id):
+    payload_obj = await asyncio.to_thread(
+        load_owned_device, redis_client_user, user_id, device_id
+    )
+    if payload_obj is None:
         raise HTTPException(status_code=404, detail="device not found")
-    executor_key = f"local_executor:{user_id}:{device_id}"
-    if not redis_client_user.exists(executor_key):
-        raise HTTPException(status_code=404, detail="device not found")
-    try:
-        payload_obj = json.loads(redis_client_user.get(executor_key))
-    except Exception:
-        payload_obj = {}
-    if not isinstance(payload_obj, dict):
-        payload_obj = {}
     state = _executor_online_state(payload_obj)
-    device_name = str(payload_obj.get("device_name") or "").strip() or device_id
+    device_name = device_display_name(payload_obj, device_id)
     online = bool(state.get("online"))
     out: Dict[str, Any] = {
         "ok": True,
@@ -10950,20 +10919,13 @@ async def get_local_executor_bg_task_detail(
     旧 core 回落 local_task_list 找快照，无日志尾部，log_tail_supported=False 让前端提示升级。
     任务不存在/已被 GC 时返回 ok=False 软错误，不抛 500。
     """
-    devices_key = f"local_executors:{user_id}"
-    if not redis_client_user.sismember(devices_key, device_id):
+    payload_obj = await asyncio.to_thread(
+        load_owned_device, redis_client_user, user_id, device_id
+    )
+    if payload_obj is None:
         raise HTTPException(status_code=404, detail="device not found")
-    executor_key = f"local_executor:{user_id}:{device_id}"
-    if not redis_client_user.exists(executor_key):
-        raise HTTPException(status_code=404, detail="device not found")
-    try:
-        payload_obj = json.loads(redis_client_user.get(executor_key))
-    except Exception:
-        payload_obj = {}
-    if not isinstance(payload_obj, dict):
-        payload_obj = {}
     state = _executor_online_state(payload_obj)
-    device_name = str(payload_obj.get("device_name") or "").strip() or device_id
+    device_name = device_display_name(payload_obj, device_id)
     online = bool(state.get("online"))
     caps = payload_obj.get("capabilities")
     caps = caps if isinstance(caps, list) else []
