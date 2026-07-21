@@ -1,0 +1,301 @@
+"""Runner —— 驱动一轮执行的机器。
+
+**每轮实例化一个**，产品继承它覆写步骤：
+
+    class MyRunner(Runner):
+        async def build_request(self):
+            req = await super().build_request()
+            req["messages"] = [self.system_message()] + req["messages"]
+            return req
+
+    runtime.runner = MyRunner        # 赋「类」，不是实例
+
+为什么是「每轮一个实例」而不是「进程级单例 + 一堆钩子」：一轮执行有大量中间状态
+（累积的正文、思考时段、本步工具调用、计时打点）。单例装不下它们，就只能找个共享
+字典传来传去 —— 那正是我们要摆脱的东西（历史上是 33 个钩子 + 97 个 scratch 键）。
+每轮一个实例后，``self`` 天然就是状态容器，中间状态变成有类型的实例属性。
+
+覆写点按一轮执行的自然顺序排列，每个都有能跑通的默认实现：
+
+======================  ==========================================================
+步骤                     职责
+======================  ==========================================================
+``accept_query()``       把这次的贡献落进历史（无贡献则跳过）
+``build_request()``      历史 + 工具 → LLM 请求参数
+``on_chunk()``           原始 chunk 到达（usage / finish_reason 等只在这里可见）
+``on_event()``           解析出的事件即将投递（可改写或吞掉）
+``build_reply()``        流结束 → 组装 assistant 消息
+``before_tool()``        工具执行前（放行 / 改写 / 拒绝）
+``execute_tool()``       实际执行
+``after_tool()``         结果整形
+``should_continue()``    还要再来一步吗
+``finalize()``           收尾（落库等）
+======================  ==========================================================
+"""
+from __future__ import annotations
+
+import json
+import logging
+import uuid
+from typing import Any, Dict, List, Optional
+
+from . import events as _ev
+from .execution import Run, RunStatus
+from .loop import (
+    _CallableToolExecutor,
+    _normalize_tools,
+    _result_to_content,
+    _StreamAccumulator,
+    _tc_to_openai,
+)
+from .query import Query
+from .session import Session
+
+logger = logging.getLogger(__name__)
+
+
+class Runner:
+    """一轮执行。默认实现就是一个能跑的朴素 agent 循环。"""
+
+    def __init__(
+        self,
+        *,
+        runtime: Any,
+        session: Session,
+        query: Optional[Query],
+        run: Run,
+    ):
+        self.runtime = runtime
+        self.session = session
+        self.query = query
+        self.run = run
+
+        # ── 本轮状态（原先散在 scratch 里的那些）──────────────────────────
+        self.step = 0
+        self.assistant_text = ""
+        self.reasoning_text = ""
+        self.finish_reason: Optional[str] = None
+        self.usage: Any = None
+        self.tool_calls: List[Any] = []
+        self._schemas, self._fn_map = _normalize_tools(runtime.tools or [])
+
+    # ── 便捷访问 ─────────────────────────────────────────────────────────────
+
+    @property
+    def messages(self) -> List[dict]:
+        """会话历史。就地追加 —— assistant / tool 轮直接进 session。"""
+        return self.session.messages
+
+    async def emit(self, event: Any) -> None:
+        """产出一个事件（进 log + 发给在线订阅者）。"""
+        await self.run.emit(event)
+
+    # ── 主循环：通常不覆写 ───────────────────────────────────────────────────
+
+    async def drive(self) -> RunStatus:
+        """跑完这一轮。由 ``Runtime`` 在后台任务里调用，异常不外泄。"""
+        status = RunStatus.DONE
+        error: Optional[BaseException] = None
+        try:
+            await self.accept_query()
+            status = await self.loop()
+        except Exception as e:                      # noqa: BLE001 —— 终态要落到 Run 上
+            logger.exception("runner failed run=%s", self.run.id)
+            status, error = RunStatus.FAILED, e
+        try:
+            await self.finalize(status)
+        except Exception:
+            logger.exception("runner finalize failed run=%s", self.run.id)
+        await self.run.finish(status, error=error)
+        return status
+
+    async def loop(self) -> RunStatus:
+        """步循环：调 LLM → 落 assistant → 分发工具 → 判断是否继续。"""
+        max_steps = getattr(self.runtime, "max_steps", -1)
+        while True:
+            if self.run.stop_requested:
+                await self.emit(_ev.Cancelled())
+                return RunStatus.STOPPED
+            if max_steps >= 0 and self.step >= max_steps:
+                await self.emit(_ev.LoopFinished(reason="max_steps"))
+                return RunStatus.DONE
+
+            if not await self.run_step():
+                # 流式或工具分发途中被打断 —— 不等这一步跑完
+                await self.emit(_ev.Cancelled())
+                return RunStatus.STOPPED
+
+            if not await self.should_continue():
+                await self.emit(_ev.LoopFinished(reason="stop"))
+                return RunStatus.DONE
+            self.step += 1
+
+    async def run_step(self) -> bool:
+        """一步：请求 LLM、消费流、落 assistant 轮、分发工具。
+
+        返回 ``False`` 表示中途被打断 —— **打断要逐 chunk 检查**，而不是等到步边界：
+        用户按下停止后还硬把这一步跑完（可能几十秒的工具调用），体感上就是没反应。
+        """
+        self.assistant_text = ""
+        self.reasoning_text = ""
+        self.tool_calls = []
+        self.finish_reason = None
+
+        request = await self.build_request()
+        stream = await self.runtime.llm.acompletion(**request)
+
+        acc = _StreamAccumulator()
+        async for chunk in stream:
+            if self.run.stop_requested:
+                return False               # 不再消费上游，尽早松开连接
+            await self.on_chunk(chunk)
+            for event in acc.feed(chunk):
+                event = await self.on_event(event)
+                if event is not None:
+                    await self.emit(event)
+        self.assistant_text = acc.text
+        self.reasoning_text = acc.reasoning
+        self.tool_calls = acc.tool_calls()
+
+        reply = await self.build_reply()
+        if reply is not None:
+            self.session.append(reply)
+
+        for index, call in enumerate(self.tool_calls):
+            if self.run.stop_requested:
+                return False
+            await self.handle_tool_call(index, call)
+        if self.tool_calls:
+            await self.emit(_ev.StepCompleted(self.step))
+        return True
+
+    async def handle_tool_call(self, index: int, call: Any) -> None:
+        """一次工具调用的完整过程：门禁 → 执行 → 整形 → 写回。"""
+        await self.emit(_ev.ToolCallReady(index, call.function.name, call.function.arguments))
+
+        allowed, result = await self.before_tool(call)
+        if allowed:
+            await self.emit(_ev.ToolExecuting(index))
+            try:
+                result = await self.execute_tool(call)
+            except Exception as e:                  # noqa: BLE001 —— 工具失败不该炸整轮
+                logger.exception("tool %s failed", call.function.name)
+                result = {"error": str(e)}
+        result = await self.after_tool(call, result)
+
+        message = await self.build_tool_message(call, result)
+        if message is not None:
+            self.session.append(message)
+        ok = not (isinstance(result, dict) and result.get("error"))
+        await self.emit(_ev.ToolResult(index, call.function.name, result, ok=ok))
+
+    # ── 覆写点 ───────────────────────────────────────────────────────────────
+
+    async def accept_query(self) -> None:
+        """把这次的贡献落进历史。空 Query（或没有 Query）= 从现状接着跑。"""
+        if self.query is None or self.query.is_empty:
+            return
+        self.session.append({"role": "user", "content": self.query.content})
+
+    async def build_request(self) -> Dict[str, Any]:
+        """历史 + 工具 → LLM 请求参数。"""
+        request: Dict[str, Any] = {"messages": self.messages, "stream": True}
+        if self._schemas:
+            request["tools"] = self._schemas
+        if getattr(self.runtime, "model", None):
+            request["model"] = self.runtime.model
+        request.update(getattr(self.runtime, "completion_kwargs", None) or {})
+        return request
+
+    async def on_chunk(self, chunk: Any) -> None:
+        """原始 chunk。usage / finish_reason / 供应商私有字段只在这里可见 ——
+        它们进不了类型化的事件流，需要本覆写点才能拿到。"""
+        usage = getattr(chunk, "usage", None)
+        if usage is not None:
+            self.usage = usage
+        choices = getattr(chunk, "choices", None)
+        if choices and getattr(choices[0], "finish_reason", None):
+            self.finish_reason = choices[0].finish_reason
+
+    async def on_event(self, event: Any) -> Any:
+        """解析出的事件即将投递。返回 ``None`` 可吞掉它，也可换成别的事件。"""
+        return event
+
+    async def build_reply(self) -> Optional[dict]:
+        """流结束 → 组装 assistant 消息。返回 ``None`` 表示本步不落 assistant 轮。
+
+        **续写与新起一轮的分别在这里体现**：尾条若是「未完的助手回复」，就该接着
+        它写而不是新增一条 —— 见 :attr:`Session.ends_with_open_reply`。
+        """
+        if not self.assistant_text and not self.reasoning_text and not self.tool_calls:
+            return None
+        if self.session.ends_with_open_reply and not self.tool_calls:
+            tail = self.session.last
+            tail["content"] = (tail.get("content") or "") + (self.assistant_text or "")
+            if self.reasoning_text:
+                tail["reasoning_content"] = self.reasoning_text
+            return None                              # 就地续写，不新增消息
+        message: Dict[str, Any] = {"role": "assistant", "content": self.assistant_text or ""}
+        if self.reasoning_text:
+            message["reasoning_content"] = self.reasoning_text
+        if self.tool_calls:
+            message["tool_calls"] = [_tc_to_openai(tc) for tc in self.tool_calls]
+        message.setdefault(self.session.id_field, f"msg_{uuid.uuid4().hex[:12]}")
+        return message
+
+    async def before_tool(self, call: Any) -> tuple:
+        """工具执行前。返回 ``(是否放行, 不放行时的替代结果)``。
+
+        产品在这里做安全审核、参数矫正、权限门禁。
+        """
+        return True, None
+
+    async def execute_tool(self, call: Any) -> Any:
+        """实际执行一次工具调用。"""
+        executor = getattr(self.runtime, "executor", None)
+        if executor is None:
+            executor = _CallableToolExecutor(self._fn_map)
+        return await executor.execute(call, self.tool_context(call))
+
+    def tool_context(self, call: Any) -> Any:
+        """构造交给执行器的上下文。产品可在此补自己的维度。"""
+        from .tools.registry import ToolContext
+
+        return ToolContext(
+            user_id=self.session.owner_id,
+            conversation_id=self.session.session_id,
+            function_name=call.function.name,
+            tool_domains=[],
+        )
+
+    async def after_tool(self, call: Any, result: Any) -> Any:
+        """结果整形。"""
+        return result
+
+    async def build_tool_message(self, call: Any, result: Any) -> Optional[dict]:
+        """工具结果 → 写回历史的那条消息。"""
+        return {
+            "role": "tool",
+            "tool_call_id": getattr(call, "id", None),
+            "content": _result_to_content(result),
+            self.session.id_field: f"msg_{uuid.uuid4().hex[:12]}",
+        }
+
+    async def should_continue(self) -> bool:
+        """还要再来一步吗。默认：这一步调了工具就继续（经典 agent 循环）。"""
+        return bool(self.tool_calls)
+
+    async def finalize(self, status: RunStatus) -> None:
+        """收尾。默认把会话写回 database（若配了的话）。"""
+        database = getattr(self.runtime, "database", None)
+        if database is None:
+            return
+        save = getattr(self.runtime, "save_session", None)
+        if callable(save):
+            save(self.session)
+
+    def __repr__(self) -> str:
+        return f"<{type(self).__name__} run={self.run.id} step={self.step}>"
+
+
+__all__ = ["Runner"]
