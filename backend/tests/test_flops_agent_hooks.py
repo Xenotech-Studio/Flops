@@ -408,6 +408,95 @@ def test_on_tool_result_emits_tool_call_done():
     print("test_on_tool_result_emits_tool_call_done OK")
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+#  telemetry & layout (on_loop_start / on_step_end / on_loop_end / on_tool_result
+#  layout / build_request step_timings / on_event streaming timing)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_on_loop_start_emits_context_projection():
+    hooks = _FlopsAgentHooks()
+    ctx = _ctx(context_projection_l1={"a": 1})
+    _run(hooks.on_loop_start(ctx))
+    ev = ctx.drain_events()[0]
+    assert ev.kind == "context_projection_l1"
+    assert ev.payload == {"type": "context_projection_l1", "conversation_id": "c1",
+                          "context_projection_l1": {"a": 1}}
+    ctx2 = _ctx()  # nothing staged → no frame
+    _run(hooks.on_loop_start(ctx2))
+    assert ctx2.drain_events() == []
+    print("test_on_loop_start_emits_context_projection OK")
+
+
+def test_on_loop_end_emits_usage():
+    hooks = _FlopsAgentHooks()
+    ctx = _ctx(final_conversation={"usage_stats": {"tokens": 10}, "usage_runs": [{"r": 1}]})
+    _run(hooks.on_loop_end(ctx))
+    ev = ctx.drain_events()[0]
+    assert ev.kind == "usage"
+    assert ev.payload == {"type": "usage", "usage_stats": {"tokens": 10},
+                          "usage_run": {"r": 1}, "conversation_id": "c1"}
+    ctx2 = _ctx(final_conversation={})  # no usage_stats → no frame
+    _run(hooks.on_loop_end(ctx2))
+    assert ctx2.drain_events() == []
+    print("test_on_loop_end_emits_usage OK")
+
+
+def test_on_step_end_history_revision_and_vision():
+    _stub(_prepare_history_revision_sse_after_tool_step_save=lambda cid, conv: {"type": "history_revision", "rev": 5})
+    hooks = _FlopsAgentHooks()
+    vis = {"role": "user", "content": "[image]", "isMeta": True}
+    ctx = _ctx(had_tools=True, conversation={"x": 1}, vision_inject_message=vis)
+    _run(hooks.on_step_end(ctx))
+    ev = ctx.drain_events()[0]
+    assert ev.kind == "history_revision" and ev.payload == {"type": "history_revision", "rev": 5}
+    assert ctx.messages == [vis] and ctx.llm_messages == [vis]
+    assert ctx.scratch["vision_inject_message"] is None
+    ctx2 = _ctx(had_tools=False)  # no tool step → no history_revision
+    _run(hooks.on_step_end(ctx2))
+    assert ctx2.drain_events() == []
+    print("test_on_step_end_history_revision_and_vision OK")
+
+
+def test_on_tool_result_emits_layout_frames():
+    _stub(apply_cowriter_layout_after_flowdoc_tool=lambda *a: {"type": "cowriter_layout", "cw": 1},
+          apply_coplanner_layout_after_flowtask_tool=lambda *a: None)
+    hooks = _FlopsAgentHooks()
+    call = _SN(id="c1", function=_SN(name="doc_read", arguments="{}"))
+    ctx = _ctx(conversation={}, parsed_tool_args={})
+    _run(hooks.on_tool_result(call, {"ok": True}, 0, ctx))
+    evs = ctx.drain_events()
+    assert [e.kind for e in evs] == ["tool_call_done", "cowriter_layout"]  # coplanner None → skipped
+    assert evs[1].payload == {"type": "cowriter_layout", "cw": 1}
+    print("test_on_tool_result_emits_layout_frames OK")
+
+
+def test_build_request_emits_step_timings():
+    _stub(**_BR_STUBS, _vision_multimodal_step0_should_omit_tools=lambda s, m: False,
+          _get_litellm_model_and_kwargs=lambda m: (m, {}))
+    hooks = _FlopsAgentHooks()
+    ctx = _ctx(model_for_user="gpt-x", available_tools=[],
+               msgs_before_context_cache=[{"role": "user", "content": "hi"}],
+               request_start_time=0.0, step_timings={"t": 1}, chat_run_id="run1")
+    ctx.step = 0
+    _run(hooks.build_request(ctx))
+    ev = ctx.drain_events()[0]
+    assert ev.kind == "step_timings"
+    assert ev.payload == {"type": "step_timings", "conversation_id": "c1",
+                          "run_id": "run1", "timings": {"t": 1}}
+    print("test_build_request_emits_step_timings OK")
+
+
+def test_on_event_emits_streaming_timing():
+    hooks = _FlopsAgentHooks()
+    ctx = _ctx(chat_run_id="run1", timings_stream={"s": 1}, timings_final={"f": 2})
+    r = _run(hooks.on_event(_ev.ReasoningDelta("x"), ctx))
+    assert type(r).__name__ == "ReasoningDelta"  # passthrough
+    assert [e.kind for e in ctx.drain_events()] == ["step_timings_stream"]
+    _run(hooks.on_event(_ev.TextDelta("hi"), ctx))  # first text → final
+    assert [e.kind for e in ctx.drain_events()] == ["step_timings_final"]
+    print("test_on_event_emits_streaming_timing OK")
+
+
 _TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
 
 if __name__ == "__main__":

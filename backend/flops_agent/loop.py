@@ -159,6 +159,11 @@ class AgentLoop:
         executor: ToolExecutor = self._executor or _CallableToolExecutor(fn_map)
         ctx = AgentContext(messages=messages, llm_messages=messages)
 
+        # loop-start seam (product: context_projection_l1 / title entry frames)
+        await _hook(hooks, "on_loop_start")(ctx)
+        for event in ctx.drain_events():
+            yield event
+
         step = 0
         while True:
             if self._max_steps >= 0 and step >= self._max_steps:
@@ -186,6 +191,8 @@ class AgentLoop:
             else:
                 # 1) build the completion request (product-owned or kernel default)
                 req = await _hook(hooks, "build_request")(ctx)
+                for event in ctx.drain_events():  # e.g. step_timings
+                    yield event
                 if req is None:
                     req = {"messages": messages, "stream": True}
                     if schemas:
@@ -275,16 +282,26 @@ class AgentLoop:
                 for event in ctx.drain_events():
                     yield event
 
-            # 5) turn end: continue the same run (drained events) or stop
+            # 5) step end (product: history_revision, vision-inject, step frames)
             had_tools = bool(tool_calls)
+            ctx.scratch["had_tools"] = had_tools
+            await _hook(hooks, "on_step_end")(ctx)
+            for event in ctx.drain_events():
+                yield event
             if had_tools:
                 yield _ev.StepCompleted(step)
+
+            # 6) turn end: continue the same run (drained events) or stop
             decision = await _hook(hooks, "on_turn_end")(ctx)
             for event in ctx.drain_events():
                 yield event
             if decision.should_continue(had_tools):
                 step += 1
                 continue
+            # loop-end seam before the terminal frame (product: usage)
+            await _hook(hooks, "on_loop_end")(ctx)
+            for event in ctx.drain_events():
+                yield event
             yield _ev.LoopFinished(reason=decision.reason or "stop")
             await _hook(hooks, "finalize")(ctx, decision.reason or "stop")
             return
