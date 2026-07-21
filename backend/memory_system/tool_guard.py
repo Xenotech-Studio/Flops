@@ -74,39 +74,52 @@ def wrong_target_refusal(phase: str, target: Any) -> str:
     return _refusal(f"本步仅允许 target∈{sorted(allowed_targets(phase))}，当前为 {target!r}")
 
 
-def encryption_refusal(
+def encryption_block_reason(
     r: Any, uid: str, aid: str, *, load_agent_record: Callable, active_kagent: Callable
 ) -> Optional[str]:
-    """加密 agent 且本请求没有 K_agent 时，拒绝一切记忆读写。
+    """加密 agent 缺 K_agent 时不许动记忆；返回拒绝理由，可以动则返回 ``None``。
 
     **这道守卫防的是一次真实发生过的事故**（2026-05-21，一个 28KB 的长期记忆被抹掉）。
     机制是这样的：解不了密时读取返回空字符串 → 模型看到空文件 → 用
     ``old_string=""`` 走「首次写入」语义 → 真实密文被一段新写的短文本顶掉。
     整个过程每一步都返回成功，而原文已经没了。
 
-    **必须 fail-closed。** 判定不出加密状态时（Redis 抖动、record 读失败、导入异常）
-    一律拒绝，而不是放行：
+    **必须 fail-closed。** 判定不出加密状态时（Redis 抖动、record 读失败、延迟导入
+    异常）一律拒绝，而不是放行：
 
     - 拒绝的代价：这一轮不写记忆，下一轮照写；
     - 放行的代价：可能重演上述事故，且不可恢复。
 
-    此前这里是 ``except Exception: pass`` —— 判定失败即放行，恰好是反的。
+    steward 与 dream 各自有一份写法相同的守卫，此前**两处都是** ``except Exception:
+    pass`` —— 判定失败即放行，恰好是反的。现在两处共用本函数，方向只需在这里保证一次。
     """
     try:
         rec = load_agent_record(r, uid, aid)
+        encrypted = bool(rec.get("encrypted")) if rec else False
+        has_key = active_kagent() is not None
     except Exception as e:
-        return _refusal(
+        return (
             f"无法确认 agent {aid!r} 的加密状态（{e}），出于谨慎拒绝本次记忆读写。"
             "判定不出来时放行可能用「首次写入」顶掉真实加密 memory，代价不可恢复；"
             "本轮跳过记忆写入即可，下一轮会重试。"
         )
-    if rec and bool(rec.get("encrypted")) and active_kagent() is None:
-        return _refusal(
+    if encrypted and not has_key:
+        return (
             f"encrypted agent {aid!r} 的 memory 读写拒绝：本请求 K_agent 不在 "
             "contextvar（client 没传 k_agent_wire 或派生失败），强写会用首次写入"
             "模式顶掉真实加密 memory。请确认 chat_v2 body 带 k_agent_wire 后重试。"
         )
     return None
+
+
+def encryption_refusal(
+    r: Any, uid: str, aid: str, *, load_agent_record: Callable, active_kagent: Callable
+) -> Optional[str]:
+    """:func:`encryption_block_reason` 的 tool 通道形态（JSON 字符串）。"""
+    reason = encryption_block_reason(
+        r, uid, aid, load_agent_record=load_agent_record, active_kagent=active_kagent
+    )
+    return None if reason is None else _refusal(reason)
 
 
 __all__ = [
@@ -118,5 +131,6 @@ __all__ = [
     "target_allowed",
     "conversation_phase_file_refusal",
     "wrong_target_refusal",
+    "encryption_block_reason",
     "encryption_refusal",
 ]
