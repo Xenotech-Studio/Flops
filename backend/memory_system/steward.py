@@ -43,6 +43,16 @@ from common.proxy_config import llm_proxy_env_for_model
 from llm_system.dashscope_cache import maybe_apply_dashscope_context_cache
 from usage_system.metering import parse_usage_from_chunk_or_response
 
+from memory_system.phases import (
+    NO_TOOLS_NUDGE,
+    NUDGE,
+    PHASE_ORDER,
+    STOP,
+    canonical_phase_sequence,
+    capacity_note,
+    turn_action,
+)
+
 logger = logging.getLogger(__name__)
 
 # 写入 logs/llm_logs/<user_id>/<conversation_id>_memstew.log；关闭：FLOPS_MEMORY_STEWARD_LOG=0
@@ -247,7 +257,8 @@ MEMORY_STEWARD_TOOLS = [
 ]
 
 # 分阶段执行顺序（与 user 消息注入顺序一致）
-_MEMORY_STEWARD_PHASE_ORDER: Tuple[str, ...] = ("conversation", "day", "recent", "long")
+# 阶段顺序与相关策略见 memory_system/phases.py（顺序是语义的一部分，不是排列问题）。
+_MEMORY_STEWARD_PHASE_ORDER: Tuple[str, ...] = PHASE_ORDER
 
 # 各步允许的文件类 target（conversation 步无文件）
 _PHASE_ALLOWED_TARGETS: Dict[str, Set[str]] = {
@@ -1275,16 +1286,7 @@ def run_memory_steward_after_turn_sync(
             {"role": "assistant", "content": _synthetic_ack_preview()},
         ]
 
-        allowed_phases = set(_MEMORY_STEWARD_PHASE_ORDER)
-        if requested_phases is None:
-            phases_to_run: Tuple[str, ...] = _MEMORY_STEWARD_PHASE_ORDER
-        else:
-            cleaned = []
-            for p in requested_phases:
-                ps = (p or "").strip().lower()
-                if ps in allowed_phases and ps not in cleaned:
-                    cleaned.append(ps)
-            phases_to_run = tuple(cleaned)
+        phases_to_run = canonical_phase_sequence(requested_phases)
 
         for phase in phases_to_run:
             preview_last_seven = ""
@@ -1305,13 +1307,8 @@ def run_memory_steward_after_turn_sync(
                 preview_last_seven_days=preview_last_seven,
             )
             if phase in _phase_cap:
-                _cap = _phase_cap[phase]
-                _used = _phase_used.get(phase, 0)
-                phase_user += (
-                    f"\n\n【本层容量（务必遵守）】上限 {_cap} 字符，当前已用约 {_used}，"
-                    f"剩余约 {max(0, _cap - _used)}。本层**不再自动截断**：写入后总长超过上限会被直接拒绝。"
-                    "若已接近或超过上限，必须**先删除已过时/重复条目、合并同类项**腾出空间，"
-                    "再写新内容；宁可让本层稳定收敛，也不要靠无限追加堆到撑满。"
+                phase_user += capacity_note(
+                    used=_phase_used.get(phase, 0), cap=_phase_cap[phase]
                 )
             msg_list.append({"role": "user", "content": phase_user})
             tools = _tools_for_phase(phase)
@@ -1350,25 +1347,17 @@ def run_memory_steward_after_turn_sync(
                         "assistant_text: " + _truncate(str(ac), 1500),
                     )
 
-                if not tool_calls:
-                    if not nudged_no_tools:
-                        nudged_no_tools = True
-                        _memstew_log_line(
-                            log_f,
-                            "(no tool_calls — nudge: require memory_steward_done or read/edit)",
-                        )
-                        msg_list.append(
-                            {
-                                "role": "user",
-                                "content": (
-                                    "【系统提示】本步尚未调用任何工具。"
-                                    "若无须写入本层记忆，请调用 memory_steward_done 结束本步；"
-                                    "若要改文件须先 memory_read_file 再 memory_apply_edit。"
-                                    "不要仅回复纯文字。"
-                                ),
-                            },
-                        )
-                        continue
+                action = turn_action(
+                    has_tool_calls=bool(tool_calls), already_nudged=nudged_no_tools
+                )
+                if action == NUDGE:
+                    nudged_no_tools = True
+                    _memstew_log_line(
+                        log_f, "(no tool_calls — nudge: require memory_steward_done or read/edit)"
+                    )
+                    msg_list.append({"role": "user", "content": NO_TOOLS_NUDGE})
+                    continue
+                if action == STOP:
                     _memstew_log_line(log_f, "(no tool_calls after nudge, end phase)")
                     break
 
