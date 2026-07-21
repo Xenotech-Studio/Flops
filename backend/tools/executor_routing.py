@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import logging
+import asyncio
 import re
 import time
 from typing import Any, Dict, List, Optional
@@ -260,6 +261,45 @@ def _list_online_local_executors(user_id: str) -> List[Dict[str, Any]]:
     return executors
 
 
+# ── 进行中的执行端任务登记表 ────────────────────────────────────────────────
+# (user_id, conversation_id) -> [(task_id, device_id), ...]
+# 供 /cancel 找到该会话下所有正在等结果的任务并下发 cancel_tool。
+#
+# **状态与操作它的函数必须同处一个模块**。此前登记表留在 server.py 而 unregister 被搬
+# 到这里，于是 unregister 每次调用都 NameError —— 表只增不减，/cancel 会去取消早就跑完
+# 的任务。搬迁时把行为搬走却把它读写的状态留在原地，是最容易漏的一种拆散。
+_executor_inflight_lock = asyncio.Lock()
+_executor_inflight_by_conversation: Dict[Tuple[str, str], List[Tuple[str, str]]] = {}
+
+
+async def _executor_register_inflight(
+    user_id: str, conversation_id: str, task_id: str, device_id: str
+) -> None:
+    """登记一个正在等结果的执行端任务。"""
+    if not (conversation_id and str(conversation_id).strip() and task_id and device_id):
+        return
+    async with _executor_inflight_lock:
+        _executor_inflight_by_conversation.setdefault(
+            (user_id, str(conversation_id).strip()), []
+        ).append((task_id, device_id))
+
+
+async def _executor_drain_inflight_for_conversation(
+    user_id: str, conversation_id: str
+) -> List[Tuple[str, str]]:
+    """取出并清空该会话的登记，返回 [(task_id, device_id), ...]。
+
+    只负责「有哪些」——「怎么取消」要发 WS，属于连接层，留在 server.py。
+    """
+    if not conversation_id or not str(conversation_id).strip():
+        return []
+    async with _executor_inflight_lock:
+        return list(
+            _executor_inflight_by_conversation.pop((user_id, str(conversation_id).strip()), [])
+            or []
+        )
+
+
 async def _executor_unregister_inflight(
     user_id: str, conversation_id: str, task_id: str, device_id: str
 ) -> None:
@@ -277,6 +317,8 @@ async def _executor_unregister_inflight(
 
 
 __all__ = [
+    "_executor_register_inflight",
+    "_executor_drain_inflight_for_conversation",
     "_bound_executor_id_from_conversation",
     "_executor_unregister_inflight",
     "_list_online_local_executors",

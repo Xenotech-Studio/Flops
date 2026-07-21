@@ -58,11 +58,31 @@ def collect_global_refs(table: symtable.SymbolTable, path: List[str]) -> List[Tu
     return found
 
 
+def dotted_name(source_path: str) -> str:
+    """从路径推出包内点分名，例如 backend/flops_agent/runner.py → flops_agent.runner。
+
+    包内模块用相对 import（``from .events import ...``），按文件路径单独加载会
+    ImportError —— 必须以真实包名导入，Python 才知道 ``.`` 指向哪里。
+    """
+    rel = os.path.relpath(source_path, REPO)
+    parts = os.path.splitext(rel)[0].split(os.sep)
+    if parts and parts[0] == "backend":
+        parts = parts[1:]
+    if parts and parts[-1] == "__init__":
+        parts = parts[:-1]
+    return ".".join(parts)
+
+
 def load_module(source_path: str):
     """真正导入目标模块 —— 命名空间要问它本人，不能靠读 import 语句猜。"""
     for extra in (REPO, os.path.join(REPO, "backend")):
         if extra not in sys.path:
             sys.path.insert(0, extra)
+    dotted = dotted_name(source_path)
+    if "." in dotted or os.path.exists(
+        os.path.join(os.path.dirname(source_path), "__init__.py")
+    ):
+        return importlib.import_module(dotted)
     name = os.path.splitext(os.path.basename(source_path))[0]
     spec = importlib.util.spec_from_file_location(name, source_path)
     module = importlib.util.module_from_spec(spec)

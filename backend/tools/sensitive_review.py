@@ -29,6 +29,11 @@ import shlex
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
+# 由 server.py startup 注入（与 tools.executor_routing / executor_memory 同一形态）。
+# 只有 wait_sensitive_review_decision 用它 —— 那条路径是「危险命令等用户拍板」，
+# 此前这个名字根本不存在，等于用户点确认后的轮询一进来就 NameError。
+redis_client_user = None
+
 import litellm
 
 from llm_system.auxiliary_model import (
