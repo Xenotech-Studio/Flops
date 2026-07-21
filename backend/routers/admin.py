@@ -16,37 +16,77 @@ import random
 import time
 import traceback
 from datetime import datetime, timedelta
-from typing import Any, Dict, List, Optional
+import copy
+import re
+import uuid
+from pathlib import Path
+from datetime import timezone
+from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
 
-from fastapi import APIRouter, Depends, HTTPException
-
-from common.config import config
-from common.config import (
-    FLOPS_VISION_TEST_JUDGE_MODEL,
-    FLOPS_VISION_TEST_USER_PROMPT,
-    FLOPS_VISION_TEST_TEXT_READING_USER_PROMPT,
-    FLOPS_VISION_TEST_THINKING_HARD_USER_PROMPT,
-    FLOPS_VISION_TEST_THINKING_EASY_USER_PROMPT,
+import httpx
+from fastapi import (
+    APIRouter, BackgroundTasks, Body, Cookie, Depends, Header, HTTPException, Query,
 )
-from common.column_widths import load_column_widths, save_column_widths
-from common.reload_touch import touch_reload_trigger_file
-from common.official_subscription import official_subscription as _official_subscription
-from conversation_system.hybrid_store import resolve_conversation_id_from_short_key
-from conversation_system.context_compress import context_compress_enabled
+
+# 真实模块（抽取时这些 import 指向的路径是臆造的，从未存在；下面是查实后的真实位置）
+from llm_system import official_subscription as _official_subscription
+from conversation_system.compress import context_compress_enabled
 from llm_system.auxiliary_model import get_litellm_model_and_kwargs as _get_litellm_model_and_kwargs
-from user_system.user_apis import get_current_user_id, get_user_id_from_token, create_user_with_verifier
+from user_system.user_apis import get_user_id_from_token
+from user_system import self_userinfo_keys_mask
+
+# 鉴权依赖：user_apis 里同名的那个是**会抛 NotImplementedError 的占位桩**，真实实现
+# 由 create_get_current_user_id_dependency(app) 工厂产出（server.py 持有）。路由装饰器
+# 在 import 期就把 Depends(...) 绑死，晚于此的注入改不了绑定，故这里定义一个签名一致的
+# 转发依赖，运行期再委托给注入进来的工厂产物。
+_current_user_id_impl = None  # 由 register_admin_routes 注入
+
+
+def get_current_user_id(
+    authorization: str = Header(None),
+    estore_access_token: Optional[str] = Cookie(None),
+) -> str:
+    if _current_user_id_impl is None:
+        raise HTTPException(status_code=503, detail="admin auth dependency not wired")
+    return _current_user_id_impl(
+        authorization=authorization, estore_access_token=estore_access_token
+    )
+from database import hybrid_store
+from database.hybrid_store import _float_to_iso as _iso_str
 import litellm
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
 
-# ── late-bound deps (set by register_admin_routes from server.py) ──
+# ── late-bound deps（由 server.py 的 register_admin_routes 注入）──────────────
+# 本模块是从 server.py 机械抽取的，函数体大量引用 server.py 的模块级 helper /
+# 常量（深层 chat 内部：system prompt 构建、投影估算、视觉能力探测……）。
+# 直接 import server 会循环，故沿用本仓库既有的 late-bound 注入模式
+# （见 startup_event 里对 tools.title_agent / tools.sensitive_review 的注入）。
+#
+# 注入完整性由 scripts/check_admin_deps.py 静态保证：AST 扫描本文件所有
+# 未解析名字，必须为空。新增引用 server.py 符号时，务必同步加进 server.py 的
+# 注入字典，否则该 admin 端点会在被调用时才炸 NameError。
 redis_client_user = None
 
-def register_admin_routes(app, redis_client):
-    """Wire runtime deps and include this router into the FastAPI app."""
+
+def register_admin_routes(app, redis_client=None, **deps):
+    """接线：注入运行期依赖 + 把 router 挂进 FastAPI app。
+
+    Args:
+        app: FastAPI 应用
+        redis_client: 兼容旧签名的 redis 客户端（可选；通常经 deps 注入 getter）
+        **deps: server.py 模块级符号（helper 函数 / 常量 / 子模块），
+            以同名 global 写入本模块命名空间。
+    """
     global redis_client_user
-    redis_client_user = redis_client
+    if redis_client is not None:
+        redis_client_user = redis_client
+    g = globals()
+    # app 本身也要进命名空间：llm-gateway test-chat 端点用 ASGITransport(app=app) 自调
+    g["app"] = app
+    for _name, _value in deps.items():
+        g[_name] = _value
     app.include_router(router)
 
 
