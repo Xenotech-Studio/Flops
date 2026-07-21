@@ -44,6 +44,10 @@ class ToolContext:
     stream_sink: Optional[Callable[[dict], None]] = None
     flops_authorization: Optional[str] = None
     request_id: Optional[str] = None
+    # 本次运行的 AgentContext（同一 run）。产品 adapter 借它取运行期状态
+    # （如当前已打开的工具包），从而不必闭包捕获请求变量 —— executor 因此
+    # 能是长生命周期对象。kernel 自身不读它。
+    agent_ctx: Optional[Any] = None
 
 
 def kwargs_adapter(fn: Callable[..., Any]) -> Callable[[dict, "ToolContext"], Any]:

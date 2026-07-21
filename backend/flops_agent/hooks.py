@@ -198,6 +198,8 @@ class AgentHooks(Protocol):
     # per-step
     async def before_step(self, ctx: Any) -> StepPlan: ...
     async def build_request(self, ctx: Any) -> Optional[dict]: ...
+    async def on_chunk(self, chunk: Any, ctx: Any) -> None: ...
+    async def on_stream_end(self, ctx: Any) -> None: ...
     async def on_event(self, event: Any, ctx: Any) -> Any: ...
     async def build_assistant_message(
         self, text: str, reasoning: str, tool_calls: List[Any], ctx: Any
@@ -231,6 +233,26 @@ class NoOpHooks:
 
     async def build_request(self, ctx: Any) -> Optional[dict]:
         return None  # kernel builds the default request
+
+    async def on_chunk(self, chunk: Any, ctx: Any) -> None:
+        """Raw provider chunk, before the kernel parses it into events.
+
+        The seam exists because some provider-specific fields (usage,
+        finish_reason, vendor extensions) never make it into the typed event
+        stream.  Products that need them — token accounting, latency marks,
+        TTS feeding — read them here instead of wrapping the LLM client,
+        which is what lets that client stay a long-lived, request-agnostic
+        object.  Per-run state belongs in ``ctx``, never on the client.
+        """
+        return None
+
+    async def on_stream_end(self, ctx: Any) -> None:
+        """One LLM stream finished (before the assistant turn is committed).
+
+        Where per-step accounting lands: usage totals, step duration, the
+        call metadata attached to this step's assistant message.
+        """
+        return None
 
     async def on_event(self, event: Any, ctx: Any) -> Any:
         return event

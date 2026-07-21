@@ -191,7 +191,13 @@ class AgentLoop:
                 # 2) parse the stream into structured events (product may transform)
                 acc = _StreamAccumulator()
                 on_event = _hook(hooks, "on_event")
+                on_chunk = _hook(hooks, "on_chunk")
                 async for chunk in stream:
+                    # raw-chunk seam: provider fields that never become events
+                    # (usage / finish_reason / vendor extensions) + latency marks
+                    await on_chunk(chunk, ctx)
+                    for e in ctx.drain_events():
+                        yield e
                     # per-chunk cancel probe (mirrors the wired product loop): a
                     # cancel mark set mid-stream stops the run without draining
                     # the remaining upstream tokens
@@ -207,6 +213,12 @@ class AgentLoop:
                             yield e
                         if event is not None:
                             yield event
+
+                # stream finished: per-step accounting seam (usage / duration /
+                # call metadata) before the assistant turn is shaped & committed
+                await _hook(hooks, "on_stream_end")(ctx)
+                for event in ctx.drain_events():
+                    yield event
 
                 # 3) commit the assistant turn (product may reshape it)
                 tool_calls = acc.tool_calls()
@@ -344,7 +356,10 @@ class AgentLoop:
             conversation_id=ctx.conversation_id,
             function_name=call.function.name,
             tool_domains=[],
+            client_ip=ctx.client_ip,
+            request_id=ctx.request_id,
             stream_sink=q.put_nowait,
+            agent_ctx=ctx,
         )
 
         async def _runner():
