@@ -195,6 +195,8 @@ def build_llm_call_meta(
     duration_s: Optional[float] = None,
     request_params: Optional[Mapping[str, Any]] = None,
     time_to_first_token_ms: Optional[int] = None,
+    thinking_time_ms: Optional[int] = None,
+    text_generation_ms: Optional[int] = None,
 ) -> Dict[str, Any]:
     """单次 LLM 调用（agent loop 里的一步）的精简元信息。
 
@@ -238,6 +240,17 @@ def build_llm_call_meta(
     if time_to_first_token_ms is not None:
         try:
             meta["time_to_first_token_ms"] = int(time_to_first_token_ms)
+        except (TypeError, ValueError):
+            pass
+    # thinking 耗时：None 表示无 thinking 阶段，不写入 → 前端不显示这一项
+    if thinking_time_ms is not None:
+        try:
+            meta["thinking_time_ms"] = int(thinking_time_ms)
+        except (TypeError, ValueError):
+            pass
+    if text_generation_ms is not None:
+        try:
+            meta["text_generation_ms"] = int(text_generation_ms)
         except (TypeError, ValueError):
             pass
     # 请求参数（白名单过滤，不落 messages/api_key 等敏感字段）
