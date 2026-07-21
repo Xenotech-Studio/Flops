@@ -5194,13 +5194,17 @@ def startup_event():
     _ts_title.get_time_offset = get_time_offset
     _ts_msgnorm._enqueue_video_preview_job = _enqueue_video_preview_job
     _ts_msgnorm._send_run_tool_and_wait_stream = _send_run_tool_and_wait_stream
-    _ts_sensrev.redis_client_user = redis_client_user
+    # 安全审核只需要一件事：审核员的 LLM 调用落盘存证。
+    # 执行端相关的 6 个符号已随「查工作区根目录」一并搬到 tools.executor_workspace
+    # —— 那是执行端域的知识，不该住在安全审核模块里。
     _ts_sensrev._write_llm_request_log = _write_llm_request_log
-    _ts_sensrev._list_online_local_executors = _list_online_local_executors
-    _ts_sensrev._resolve_executor_id = _resolve_executor_id
-    _ts_sensrev._bound_executor_id_from_conversation = _bound_executor_id_from_conversation
-    _ts_sensrev._has_local_tool_default_target = _has_local_tool_default_target
-    _ts_sensrev._online_executor_device_ids = _online_executor_device_ids
+    import tools.executor_workspace as _ts_wr
+    _ts_wr.redis_client_user = redis_client_user
+    _ts_wr._list_online_local_executors = _list_online_local_executors
+    _ts_wr._resolve_executor_id = _resolve_executor_id
+    _ts_wr._bound_executor_id_from_conversation = _bound_executor_id_from_conversation
+    _ts_wr._has_local_tool_default_target = _has_local_tool_default_target
+    _ts_wr._online_executor_device_ids = _online_executor_device_ids
     # Admin router 的 redis：模块级 register_admin_routes 调用发生在本 startup 之前，
     # 那时 redis_client_user 还是 None，故在此补注入（其余符号在注册时已注入完毕）。
     import routers.admin as _r_admin_mod
@@ -6866,7 +6870,6 @@ from tools.sensitive_review import (
     _executor_supports_env_profile,
     _get_ask_user_question_key,
     _get_sensitive_review_key,
-    _get_workspace_root_for_local_tool_session,
     _scan_sensitive_local_exec_command,
     _server_local_exec_invokes_cmd_exe,
     _server_local_exec_self_daemonizes,
@@ -6876,6 +6879,7 @@ from tools.sensitive_review import (
     review_sensitive_local_command,
     wait_sensitive_review_decision,
 )
+from tools.executor_workspace import _get_workspace_root_for_local_tool_session
 from tools.title_agent import (
     _suggest_conversation_title_sync,
 )
