@@ -12893,6 +12893,28 @@ async def chat_stream(
     def _mark_timing(_label: str) -> None:
         if _timing_enabled:
             _step_timings[_label] = int((time.monotonic() - _timing_t0) * 1000)
+    def _compute_ttft_ms() -> int:
+        # 真·首 token 延迟：从 LLM 请求发出（llm_call_await_start）到首 token 到达（first_stream_chunk）。
+        # 二者都相对 _timing_t0（step 入口）计时，相减即抵消掉 Flops 预处理（kconv/构建/sanitize）开销。
+        _t_chunk = _step_timings.get("first_stream_chunk")
+        _t_await = _step_timings.get("llm_call_await_start")
+        if _t_chunk is None or _t_await is None:
+            return 0
+        return max(0, _t_chunk - _t_await)
+    def _compute_thinking_ms() -> Optional[int]:
+        # thinking 耗时：从首 thinking token 到首正文 token。无 thinking 阶段（任一缺失）返回 None，前端据此不显示。
+        _t_think = _step_timings.get("first_thinking_chunk")
+        _t_text = _step_timings.get("first_text_chunk")
+        if _t_think is None or _t_text is None:
+            return None
+        return max(0, _t_text - _t_think)
+    def _compute_text_generation_ms() -> int:
+        # 正文输出耗时：从首正文 token（若无则退化到首 token）到 step 结束。任一缺失返回 0。
+        _t_end = _step_timings.get("step_end")
+        _t_text = _step_timings.get("first_text_chunk") or _step_timings.get("first_stream_chunk")
+        if _t_end is None or _t_text is None:
+            return 0
+        return max(0, _t_end - _t_text)
     # ──────────────────────────────────────────────────────────────────────
     # 加密对话用 contextvar 透传 K_conv 给 store.py；这里先 None 占位，让外层 except
     # 能无脑 reference 而不撞 NameError（异常可能发生在 K_conv 初始化之前的任何点）
@@ -13865,6 +13887,8 @@ async def chat_stream(
             _timing_kw_built_marked = False
             _timing_await_marked = False
             _timing_first_stream_chunk_marked = False
+            # step_end 只在首 token 所在那步收尾时埋一次，让「正文耗时」与 ttft/thinking 同为首轮口径
+            _timing_step_end_marked = False
             # 首个「有实质内容」的 chunk（跳过 DeepSeek role-only 空开场帧）→ 真实 TTFT
             _timing_first_substantive_marked = False
             assistant_message = ""
@@ -14210,7 +14234,17 @@ async def chat_stream(
                             f"[{request_id}] {get_time_offset(request_start_time)} --- 步骤 {step + 1}/{MAX_STEPS} ---"
                         )
                     logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 调用LLM API，消息数量: {len(llm_messages)}")
-                    
+
+                    # 每步重置首 token 打点标记和字典值：确保 _compute_ttft_ms 等使用本步自己的 timings，
+                    # 而不是跨步混用旧值（如 step5 的 llm_call_await_start 减去 step4 的 first_stream_chunk）。
+                    _timing_await_marked = False
+                    _timing_first_stream_chunk_marked = False
+                    _timing_first_substantive_marked = False
+                    _timing_step_end_marked = False
+                    for _k in ("first_stream_chunk", "first_thinking_chunk", "first_text_chunk",
+                               "llm_call_await_start", "step_end"):
+                        _step_timings.pop(_k, None)
+
                     # 从 Redis 刷新会话级字段（已打开工具包、设备绑定等），canonical 消息仍以闭包内 messages 为准
                     try:
                         _conversation_store.merge_meta(conversation, user_id, conversation_id)
@@ -14767,40 +14801,43 @@ async def chat_stream(
                                     yield _ev.Cancelled()
                                 raise
                             if not _timing_first_stream_chunk_marked:
-                                _timing_first_stream_chunk_marked = True
-                                _mark_timing("first_stream_chunk")
-                                _t_call = _step_timings.get("llm_call_start")
-                                _t_kw = _step_timings.get("completion_kw_built")
-                                _t_await = _step_timings.get("llm_call_await_start")
-                                _t_chunk = _step_timings.get("first_stream_chunk")
-                                # 首个 chunk 的形状：判断它是不是 DeepSeek 的空开场帧（role-only，prefill 未完）
-                                _fc_shape = "?"
-                                try:
-                                    _d0 = chunk.choices[0].delta if (hasattr(chunk, "choices") and chunk.choices) else None
-                                    if _d0 is not None:
-                                        _fc_shape = "role=%s content=%s reasoning=%s tool_calls=%s" % (
-                                            getattr(_d0, "role", None),
-                                            bool(getattr(_d0, "content", None)),
-                                            bool(getattr(_d0, "reasoning_content", None) or getattr(_d0, "thinking", None) or getattr(_d0, "reasoning", None)),
-                                            bool(getattr(_d0, "tool_calls", None)),
-                                        )
-                                except Exception:
-                                    _fc_shape = "inspect_failed"
-                                logger.info(
-                                    f"[{request_id}] {get_time_offset(request_start_time)} "
-                                    f"[litellm-timing] kw_built={_t_kw}ms call_start={_t_call}ms "
-                                    f"await_start={_t_await}ms first_chunk={_t_chunk}ms | "
-                                    f"sanitize/setup(call_start-kw_built)={(_t_call - _t_kw) if (_t_call is not None and _t_kw is not None) else None}ms "
-                                    f"await→first_chunk={(_t_chunk - _t_await) if (_t_chunk is not None and _t_await is not None) else None}ms "
-                                    f"first_chunk_shape[{_fc_shape}]"
+                                # first_stream_chunk = thinking 首 token 或正文首 token，先到为准。
+                                # role-only 空开场帧（无 thinking/content）跳过不打点，等真正的首 token。
+                                _d0 = chunk.choices[0].delta if (hasattr(chunk, "choices") and chunk.choices) else None
+                                _has_thinking = bool(
+                                    _d0 is not None and (
+                                        getattr(_d0, "reasoning_content", None)
+                                        or getattr(_d0, "thinking", None)
+                                        or getattr(_d0, "reasoning", None)
+                                    )
                                 )
-                                if _timing_enabled:
-                                    _fsc_timings = {
-                                        _k: _step_timings[_k]
-                                        for _k in ("completion_kw_built", "llm_call_start", "llm_call_await_start", "first_stream_chunk")
-                                        if _k in _step_timings
-                                    }
-                                    yield _ev.ProductEvent('step_timings_stream', {'type': 'step_timings_stream', 'conversation_id': conversation_id, 'run_id': chat_run_id, 'timings': _fsc_timings})
+                                _has_content = bool(_d0 is not None and getattr(_d0, "content", None))
+                                if _has_thinking or _has_content:
+                                    _timing_first_stream_chunk_marked = True
+                                    _mark_timing("first_stream_chunk")
+                                    if _has_thinking:
+                                        _mark_timing("first_thinking_chunk")
+                                    if _has_content:
+                                        _mark_timing("first_text_chunk")
+                                    _t_call = _step_timings.get("llm_call_start")
+                                    _t_kw = _step_timings.get("completion_kw_built")
+                                    _t_await = _step_timings.get("llm_call_await_start")
+                                    _t_chunk = _step_timings.get("first_stream_chunk")
+                                    logger.info(
+                                        f"[{request_id}] {get_time_offset(request_start_time)} "
+                                        f"[litellm-timing] kw_built={_t_kw}ms call_start={_t_call}ms "
+                                        f"await_start={_t_await}ms first_chunk={_t_chunk}ms "
+                                        f"(thinking={_has_thinking} content={_has_content}) | "
+                                        f"sanitize/setup(call_start-kw_built)={(_t_call - _t_kw) if (_t_call is not None and _t_kw is not None) else None}ms "
+                                        f"await→first_token(TTFT)={(_t_chunk - _t_await) if (_t_chunk is not None and _t_await is not None) else None}ms"
+                                    )
+                                    if _timing_enabled:
+                                        _fsc_timings = {
+                                            _k: _step_timings[_k]
+                                            for _k in ("completion_kw_built", "llm_call_start", "llm_call_await_start", "first_stream_chunk", "first_thinking_chunk", "first_text_chunk")
+                                            if _k in _step_timings
+                                        }
+                                        yield _ev.ProductEvent('step_timings_stream', {'type': 'step_timings_stream', 'conversation_id': conversation_id, 'run_id': chat_run_id, 'timings': _fsc_timings})
                             if is_conversation_cancelled(user_id, conversation_id):
                                 logger.info(
                                     f"[{request_id}] {get_time_offset(request_start_time)} LLM 流式中检测到取消，结束本步响应"
@@ -15121,6 +15158,22 @@ async def chat_stream(
 
                         usage_session.add_step(model_for_user, last_step_usage)
                         step_duration = time.time() - step_start_time
+                        # debug: 打印 step_timings 原始值
+                        _t_await = _step_timings.get("llm_call_await_start")
+                        _t_first = _step_timings.get("first_stream_chunk")
+                        _t_think = _step_timings.get("first_thinking_chunk")
+                        _t_text = _step_timings.get("first_text_chunk")
+                        logger.info(
+                            f"[{request_id}] [timing-debug] step={step+1} "
+                            f"llm_call_await_start={_t_await} first_stream_chunk={_t_first} "
+                            f"first_thinking_chunk={_t_think} first_text_chunk={_t_text} "
+                            f"ttft={_t_first - _t_await if _t_first and _t_await else 'N/A'}ms"
+                        )
+                        # step 结束打点：供正文输出耗时（step_end - first_text_chunk）计算。
+                        # 只在首 token 已落点后埋一次，避免后续步覆盖成跨步的膨胀值。
+                        if not _timing_step_end_marked and ("first_text_chunk" in _step_timings or "first_stream_chunk" in _step_timings):
+                            _timing_step_end_marked = True
+                            _mark_timing("step_end")
                         # 本步 LLM 调用元信息（每条 assistant 消息一份）：model / token / cache 命中率 / 耗时。
                         _last_call_meta = build_llm_call_meta(
                             model=model_for_user,
@@ -15130,7 +15183,11 @@ async def chat_stream(
                             step=step + 1,
                             duration_s=step_duration,
                             request_params=_request_params,
-                            time_to_first_token_ms=_step_timings.get("first_stream_chunk"),
+                            # 首 token 延迟 = 从 LLM 请求发出到首 token 到达（不含 Flops 预处理开销）
+                            time_to_first_token_ms=_compute_ttft_ms(),
+                            # thinking 耗时（无 thinking 阶段为 None）+ 正文输出耗时
+                            thinking_time_ms=_compute_thinking_ms(),
+                            text_generation_ms=_compute_text_generation_ms(),
                         )
                         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 流式调用完成，耗时: {step_duration:.2f}秒，收到 {chunk_count} 个文本chunks")
                     
