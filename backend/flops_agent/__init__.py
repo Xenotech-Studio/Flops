@@ -84,13 +84,17 @@ from .events import (
     ToolResultDelta,
 )
 from .executor import ToolExecutor
+# 注意：hooks.StepPlan 是过渡期的旧形态（.proceed/.skip_llm/.stop），与
+# interaction.StepPlan（.call_llm/.dispatch/.finish）同名而不同 API。**契约里只暴露
+# 后者** —— 两个都 import 进来的话后 import 的静默覆盖前者，而且旧那个的
+# __slots__ 让 hasattr("skip_llm") 返回 True，调用时才 TypeError。
+# 需要旧形态的（server.py 的过渡期 hooks 类）直接 from flops_agent.hooks import。
 from .hooks import (
     AgentHooks,
     InteractionAction,
     InteractionPlan,
     NoOpHooks,
     StepAction,
-    StepPlan,
     ToolAction,
     ToolGate,
     TurnAction,
@@ -173,7 +177,6 @@ __all__ = [
     "AgentHooks",
     "NoOpHooks",
     # 控制信号
-    "StepPlan",
     "StepAction",
     "ToolGate",
     "ToolAction",

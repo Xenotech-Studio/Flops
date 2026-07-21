@@ -27,6 +27,7 @@ from typing import Any, AsyncIterator, List, Mapping, Optional, Type
 from .execution import Coalescer, Run, RunPool, RunStatus
 from .query import Query
 from .runner import Runner
+from .database import sync_session
 from .session import Session
 
 
@@ -94,31 +95,50 @@ class Runtime:
         本方法**总是**从 database 读，不查 ``runs`` 池：池只用于找到「正在跑」
         的那一轮去打断或接流；对话态的唯一真相在 database。
         """
-        record = None
+        meta: Optional[Mapping[str, Any]] = None
+        messages: list = []
+        exists = False
         if self.database is not None:
-            record = self.database.load_session(session_id, owner_id=owner_id, keys=keys)
-        if record is None:
+            # 由协议的**细粒度**原语组装，而不是要求后端再实现一个 load_session。
+            # 细粒度是有意的：后端只需实现几个小操作（读一段消息、追加、按下标替换），
+            # 「装配成一场对话」这件每个产品都一样的事由内核做一次。
+            meta = self.database.load_meta(session_id, owner_id=owner_id, keys=keys)
+            # 「存在」不能只看 meta：一场对话完全可以有消息而 meta 为空（还没设过标题、
+            # 没绑过设备）。只认 meta 的话那些会话在重新装载时会凭空变成空的。
+            count = self.database.count_messages(session_id, owner_id=owner_id)
+            exists = meta is not None or count > 0
+            if exists:
+                messages = list(
+                    self.database.load_messages(session_id, owner_id=owner_id, keys=keys) or []
+                )
+        if not exists:
             if not create_if_missing:
                 return None
-            record = {}
+        meta = meta or {}
         return self.session_class(
             session_id,
             owner_id=owner_id,
-            messages=record.get("messages") or [],
-            meta=record.get("meta") or {},
+            messages=messages,
+            meta=dict(meta),
         )
 
     def save_session(self, session: Session, *, keys: Optional[Mapping[str, Any]] = None) -> None:
         """把对话态写回 ``database``（``keys`` 同 :meth:`load_session`）。"""
         if self.database is None:
             return
-        self.database.save_session(
-            session.session_id,
-            owner_id=session.owner_id,
-            messages=session.messages,
-            meta=session.meta,
-            keys=keys,
+        # 先确保会话存在 —— 协议要求 create_session 幂等，重复调用无副作用。
+        # 不建的话，后端可能只存下消息而没有会话记录，取决于它怎么实现 append。
+        self.database.create_session(
+            session.session_id, owner_id=session.owner_id, meta=dict(session.meta or {})
         )
+        # 同样走细粒度原语：sync_session 只追加新增的部分，不整场重写 ——
+        # 全量重写在加密后端上是实打实的开销（几千条消息一次几秒）。
+        sync_session(self.database, session, keys=keys)
+        if session.meta:
+            self.database.patch_meta(
+                session.session_id, dict(session.meta),
+                owner_id=session.owner_id, keys=keys,
+            )
 
     # ── 跑一轮 ───────────────────────────────────────────────────────────────
 
