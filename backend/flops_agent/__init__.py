@@ -21,6 +21,8 @@
     Delivery            一次投递：事件 + 游标（重连凭据）
     RunStatus           终态：done / stopped / failed / suspended
     Coalescer           实时事件 → 日志段（策略由宿主定；默认恒等）
+    StepPlan            本步怎么开始：调 LLM / 直接派发已有调用 / 就此结束
+    Interaction         工具跑完后：继续 / 原地等人拍板 / 挂起本轮
     Query               这一轮往对话里贡献了什么（只有「贡献」才是 Query）
     Contributor         贡献者：用户说话 / 用户回答 / 系统事件
     AgentContext        单次运行的上下文（类比 FastAPI 的 Request）
@@ -89,6 +91,7 @@ from .hooks import (
     TurnDecision,
 )
 from .llm_client import LLMStreamClient
+from .interaction import Interaction, InteractionKind, StepPlan, UNSET
 from .execution import (
     Coalescer,
     Delivery,
@@ -119,6 +122,10 @@ __all__ = [
     "Delivery",
     "Coalescer",
     "PassthroughCoalescer",
+    "Interaction",
+    "InteractionKind",
+    "StepPlan",
+    "UNSET",
     "Query",
     "Contributor",
     "MessageNotFound",

@@ -41,6 +41,7 @@ from typing import Any, Dict, List, Optional
 
 from . import events as _ev
 from .execution import Run, RunStatus
+from .interaction import UNSET, Interaction, InteractionKind, StepPlan
 from .loop import (
     _CallableToolExecutor,
     _normalize_tools,
@@ -77,6 +78,10 @@ class Runner:
         self.finish_reason: Optional[str] = None
         self.usage: Any = None
         self.tool_calls: List[Any] = []
+        self.suspend_marker: Optional[Dict[str, Any]] = None
+        """非空表示这一轮停在了「等用户拍板」处，终态为 ``SUSPENDED``。"""
+        self.stopped_reason = ""
+        """``plan_step`` 决定就此结束时的原因。"""
         self._schemas, self._fn_map = _normalize_tools(runtime.tools or [])
 
     # ── 便捷访问 ─────────────────────────────────────────────────────────────
@@ -98,6 +103,7 @@ class Runner:
         error: Optional[BaseException] = None
         try:
             await self.accept_query()
+            await self.on_loop_start()
             status = await self.loop()
         except Exception as e:                      # noqa: BLE001 —— 终态要落到 Run 上
             logger.exception("runner failed run=%s", self.run.id)
@@ -114,6 +120,7 @@ class Runner:
         max_steps = getattr(self.runtime, "max_steps", -1)
         while True:
             if self.run.stop_requested:
+                await self.on_cancelled()
                 await self.emit(_ev.Cancelled())
                 return RunStatus.STOPPED
             if max_steps >= 0 and self.step >= max_steps:
@@ -122,8 +129,15 @@ class Runner:
 
             if not await self.run_step():
                 # 流式或工具分发途中被打断 —— 不等这一步跑完
+                await self.on_cancelled()
                 await self.emit(_ev.Cancelled())
                 return RunStatus.STOPPED
+
+            if self.suspend_marker is not None:
+                return RunStatus.SUSPENDED     # 停在等用户拍板处，等另一次请求续起
+            if self.stopped_reason:
+                await self.emit(_ev.LoopFinished(reason=self.stopped_reason))
+                return RunStatus.DONE
 
             if not await self.should_continue():
                 await self.emit(_ev.LoopFinished(reason="stop"))
@@ -141,6 +155,41 @@ class Runner:
         self.tool_calls = []
         self.finish_reason = None
 
+        # 本步计划：常态调 LLM；恢复 / 桥接时直接派发已有调用；也可就此结束
+        plan = await self.plan_step()
+        if plan.stop:
+            self.stopped_reason = plan.reason
+            return True
+        if plan.skip_llm:
+            self.tool_calls = list(plan.tool_calls)
+        else:
+            if not await self.stream_llm():
+                return False
+            reply = await self.build_reply()
+            if reply is not None:
+                self.session.append(reply)
+
+        # 派发前可改写整个列表（增删换序），粒度是列表而非单个调用。
+        # 无调用时不进这里：「凭空注入」属于 plan_step 的职责（本步直接派发这些），
+        # 而本方法的语义是「调整模型要求的那批」。分清二者也避免了一个死循环陷阱 ——
+        # 每步都无条件注入会让 should_continue 永远为真。
+        if self.tool_calls:
+            prepared = await self.prepare_dispatch(self.tool_calls)
+            if prepared is not None:
+                self.tool_calls = list(prepared)
+
+        for index, call in enumerate(self.tool_calls):
+            if self.run.stop_requested:
+                return False
+            if not await self.handle_tool_call(index, call):
+                return True                # 挂起：本轮到此为止，等续起
+        if self.tool_calls:
+            await self.on_step_end()
+            await self.emit(_ev.StepCompleted(self.step))
+        return True
+
+    async def stream_llm(self) -> bool:
+        """调 LLM 并消费流。返回 ``False`` 表示中途被打断。"""
         request = await self.build_request()
         stream = await self.runtime.llm.acompletion(**request)
 
@@ -156,31 +205,37 @@ class Runner:
         self.assistant_text = acc.text
         self.reasoning_text = acc.reasoning
         self.tool_calls = acc.tool_calls()
-
-        reply = await self.build_reply()
-        if reply is not None:
-            self.session.append(reply)
-
-        for index, call in enumerate(self.tool_calls):
-            if self.run.stop_requested:
-                return False
-            await self.handle_tool_call(index, call)
-        if self.tool_calls:
-            await self.emit(_ev.StepCompleted(self.step))
+        await self.on_stream_end()
         return True
 
-    async def handle_tool_call(self, index: int, call: Any) -> None:
-        """一次工具调用的完整过程：门禁 → 执行 → 整形 → 写回。"""
+    async def handle_tool_call(self, index: int, call: Any) -> bool:
+        """一次工具调用：门禁 → 执行 → 交互 → 整形 → 写回。
+
+        返回 ``False`` 表示**这一轮挂起了**（停在等用户拍板处），调用方应就此收尾。
+        """
         await self.emit(_ev.ToolCallReady(index, call.function.name, call.function.arguments))
 
         allowed, result = await self.before_tool(call)
         if allowed:
             await self.emit(_ev.ToolExecuting(index))
+            await self.on_tool_executing(call, index)
             try:
                 result = await self.execute_tool(call)
             except Exception as e:                  # noqa: BLE001 —— 工具失败不该炸整轮
                 logger.exception("tool %s failed", call.function.name)
                 result = {"error": str(e)}
+
+            # 工具可能并未给出终态，而是「要一个人来定夺」
+            interaction = await self.after_execute(call, result, index)
+            if interaction.kind is InteractionKind.SUSPEND:
+                self.suspend_marker = dict(interaction.marker)
+                await self.emit(_ev.Suspended(self.suspend_marker))
+                return False
+            if interaction.kind is InteractionKind.WAIT:
+                result = await self._await_interaction(interaction, result)
+            elif interaction.result is not UNSET:
+                result = interaction.result
+
         result = await self.after_tool(call, result)
 
         message = await self.build_tool_message(call, result)
@@ -188,8 +243,76 @@ class Runner:
             self.session.append(message)
         ok = not (isinstance(result, dict) and result.get("error"))
         await self.emit(_ev.ToolResult(index, call.function.name, result, ok=ok))
+        await self.on_tool_result(call, result, index)
+        return True
+
+    async def _await_interaction(self, interaction: Interaction, result: Any) -> Any:
+        """原地等用户回应：期间产出的事件照发（心跳帧），拿到结果即替换。"""
+        resolved = result
+        async for event, value in interaction.waiter:
+            if event is not None:
+                await self.emit(event)
+            if value is not UNSET:
+                resolved = value
+        return resolved
 
     # ── 覆写点 ───────────────────────────────────────────────────────────────
+
+    async def plan_step(self) -> StepPlan:
+        """本步怎么开始：调 LLM（常态）/ 直接派发已有调用 / 就此结束。
+
+        「直接派发」用于两类情形，它们的共同点是**本步没有让模型说话的必要**：
+
+        * **恢复** —— 上一轮已把 tool_calls 发出去了（进程重启、挂起续起），
+          要接着派发；再调一次 LLM 会让模型重复请求同一批工具。
+        * **桥接** —— 产品替 agent 直接注入一次调用（如把子 agent 抛回的问题
+          原样转呈给用户）。
+        """
+        return StepPlan.call_llm()
+
+    async def prepare_dispatch(self, tool_calls: List[Any]) -> Optional[List[Any]]:
+        """派发前改写整个调用列表（增删换序）。返回 ``None`` 表示照原样派发。
+
+        粒度是**列表**而非单个调用，因为真实需求是「在这批前面插一个」「按依赖
+        重排」这类整体操作 —— 例如模型请求了某个未开包的工具时，先替它插一次
+        「打开工具包」。``before_tool`` 的单调用粒度表达不了。
+        """
+        return None
+
+    async def on_stream_end(self) -> None:
+        """一次 LLM 流结束，**assistant 消息尚未组装**。
+
+        本步的用量记账、耗时统计、要挂到消息上的调用元信息都在这一刻算 ——
+        它们依赖流里累积的东西（usage、finish_reason），又必须早于消息成型。
+        """
+        return None
+
+    async def after_execute(self, call: Any, result: Any, index: int) -> Interaction:
+        """工具跑完，但结果可能不是终态 —— 要不要停下等人拍板。
+
+        默认继续。产品在此表达「挂起」或「原地等待」，见 :class:`Interaction`。
+        """
+        return Interaction.proceed()
+
+    async def on_tool_executing(self, call: Any, index: int) -> None:
+        """工具即将执行 —— 产品在此发自己的开始帧。"""
+        return None
+
+    async def on_tool_result(self, call: Any, result: Any, index: int) -> None:
+        """工具结果已落 —— 产品在此发结束帧 / 联动帧（如界面布局变化）。"""
+        return None
+
+    async def on_loop_start(self) -> None:
+        """这一轮开始（第一步之前）—— 产品在此发入口帧。"""
+        return None
+
+    async def on_step_end(self) -> None:
+        """本步全部工具跑完 —— 产品在此发步收尾帧、做本步落库。"""
+        return None
+
+    async def on_cancelled(self) -> None:
+        """被打断后的收尾 —— 补打断标记、落库。在终止事件发出之前调用。"""
+        return None
 
     async def accept_query(self) -> None:
         """把这次的贡献落进历史。空 Query（或没有 Query）= 从现状接着跑。"""
