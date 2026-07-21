@@ -6864,22 +6864,24 @@ from tools.message_normalize import (
     _vision_multimodal_step0_should_omit_tools,
 )
 from tools.sensitive_review import (
-    _LOCAL_EXEC_CONDA_CAPABILITY,
-    _LOCAL_EXEC_WSL_CAPABILITY,
-    _detect_executor_os_kind,
-    _executor_supports_env_profile,
     _get_ask_user_question_key,
     _get_sensitive_review_key,
     _scan_sensitive_local_exec_command,
-    _server_local_exec_invokes_cmd_exe,
-    _server_local_exec_self_daemonizes,
     _should_skip_local_exec_sensitive_scan,
-    _validate_local_exec_env_profile_args,
-    _wrap_local_exec_command_with_env_profile,
     review_sensitive_local_command,
     wait_sensitive_review_decision,
 )
 from tools.executor_workspace import _get_workspace_root_for_local_tool_session
+from tools.local_exec_command import (
+    _LOCAL_EXEC_CONDA_CAPABILITY,
+    _LOCAL_EXEC_WSL_CAPABILITY,
+    _detect_executor_os_kind,
+    _executor_supports_env_profile,
+    _server_local_exec_invokes_cmd_exe,
+    _server_local_exec_self_daemonizes,
+    _validate_local_exec_env_profile_args,
+    _wrap_local_exec_command_with_env_profile,
+)
 from tools.title_agent import (
     _suggest_conversation_title_sync,
 )
