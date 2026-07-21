@@ -53,6 +53,11 @@ def wire_assistant_messages_for_model(model_id: str, messages: List[Any]) -> Lis
     """
     深拷贝 messages，将助理消息中的推理字段整理为**单一** wire 键，避免多别名并发导致下游歧义。
 
+    同时清理 assistant 消息里非法的 ``tool_calls`` 值（``None`` 或空数组）——
+    DeepSeek 等供应商强校验 ``messages[i].tool_calls`` 必须非空，历史打断残留 /
+    旧格式消息里的 ``tool_calls: null`` / ``tool_calls: []`` 会被 400 拒绝。
+    只作用于发往模型的 wire 副本，不动 canonical 存储。
+
     使用场景：在构造最终 ``litellm.acompletion(..., messages=...)`` 之前调用一次。
     """
     out = copy.deepcopy(messages)
@@ -65,4 +70,9 @@ def wire_assistant_messages_for_model(model_id: str, messages: List[Any]) -> Lis
             m.pop(k, None)
         if text:
             m[wire_key] = text
+        # 清理非法 tool_calls：None 或空 list 直接移除该键（等价于「本轮无工具调用」）。
+        # 真实工具调用的 tool_calls 必然是非空 list，不受影响。
+        _tc = m.get("tool_calls")
+        if "tool_calls" in m and (_tc is None or (isinstance(_tc, list) and not _tc)):
+            m.pop("tool_calls", None)
     return out
