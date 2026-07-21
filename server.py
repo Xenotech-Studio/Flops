@@ -414,6 +414,7 @@ from memory_system.steward import (
 )
 from conversation_system.run_hooks import RunLifecycleHooks
 from conversation_system.interrupt_helpers import apply_resume_user_interaction
+from conversation_system import regenerate_prep as _regen_prep
 try:
     from common.proxy_config import (
         get_proxy_url as get_llm_proxy_url,
@@ -14698,166 +14699,49 @@ async def chat_stream(
             )
             _mark_timing("regen_truncate_done")
         if regenerate and not regen_task_id:
-            # 重新回答：截断到指定 user 消息（含）之后，再重新生成。after_user_index 为 0-based 的第几条 user 消息（0=第1条）
-            after_user_index = request.get("after_user_index")
-            if after_user_index is not None:
-                try:
-                    after_user_index = int(after_user_index)
-                except (TypeError, ValueError):
-                    after_user_index = None
-            # 防误删兜底：当 target 不是当前最新一条非 meta user 时，要求 client 显式确认。
-            # 触发原因通常是前端 messages state stale / isMeta 计数口径与后端不一致；
-            # 一旦放行就会把中间所有消息真删掉，所以宁可让 client 弹个确认再 retry。
-            # client retry 时带 confirm_non_latest_regenerate=true（或 force_truncate=true）就绕过这道闸。
-            confirm_non_latest = bool(
-                request.get("confirm_non_latest_regenerate")
-                or request.get("force_truncate")
+            # 重新回答：截断历史到目标 user 消息（含）之后重跑。逐步骤实现见
+            # conversation_system.regenerate_prep（每步一个小函数，可单独单测）。
+            _log_pfx = f"[{request_id}] {get_time_offset(request_start_time)} "
+            after_user_index = _regen_prep.parse_after_user_index(request)
+            _regen_prep.guard_non_latest_regenerate(
+                messages, after_user_index, request, log_prefix=_log_pfx
             )
-            if (
-                after_user_index is not None
-                and after_user_index >= 0
-                and not confirm_non_latest
-            ):
-                non_meta_user_count = 0
-                latest_user_msg_idx_in_array = None
-                for i, m in enumerate(messages):
-                    if _is_standalone_user_turn(m):
-                        non_meta_user_count += 1
-                        latest_user_msg_idx_in_array = i
-                latest_user_index_0based = non_meta_user_count - 1
-                if after_user_index < latest_user_index_0based:
-                    # 找到 target user 消息位置 + 算落差
-                    idx_target = None
-                    target_text = None
-                    running = 0
-                    for i, m in enumerate(messages):
-                        if _is_standalone_user_turn(m):
-                            if running == after_user_index:
-                                idx_target = i
-                                target_text = _extract_text_from_message_content(m.get("content") or "")
-                                break
-                            running += 1
-                    latest_text = None
-                    if latest_user_msg_idx_in_array is not None:
-                        latest_text = _extract_text_from_message_content(
-                            messages[latest_user_msg_idx_in_array].get("content") or ""
-                        )
-                    msgs_to_drop = (
-                        len(messages) - (idx_target + 1) if idx_target is not None else None
-                    )
-                    logger.warning(
-                        f"[{request_id}] {get_time_offset(request_start_time)} regenerate 非最新 user 命中安全闸: "
-                        f"after_user_index={after_user_index} latest={latest_user_index_0based} "
-                        f"would_drop={msgs_to_drop} target_preview={(target_text or '')[:60]!r}"
-                    )
-                    raise HTTPException(
-                        status_code=409,
-                        detail={
-                            "error": "non_latest_regenerate_requires_confirm",
-                            "message": (
-                                "Regenerate target 不是当前最新非 meta user 消息；"
-                                "继续会丢掉中间所有消息。客户端确认后请带 confirm_non_latest_regenerate=true 重试。"
-                            ),
-                            "after_user_index": after_user_index,
-                            "latest_user_index": latest_user_index_0based,
-                            "target_preview": (target_text or "")[:120],
-                            "latest_preview": (latest_text or "")[:120],
-                            "messages_to_drop": msgs_to_drop,
-                            "user_messages_to_drop": (
-                                sum(
-                                    1
-                                    for _m in messages[idx_target + 1:]
-                                    if _is_standalone_user_turn(_m)
-                                )
-                                if idx_target is not None
-                                else None
-                            ),
-                            "total_messages": len(messages),
-                        },
-                    )
-            keep_through_idx = None
-            if after_user_index is not None and after_user_index >= 0:
-                # 找到第 (after_user_index+1) 条 user 消息在 messages 中的下标
-                user_count = 0
-                for i, msg in enumerate(messages):
-                    if _is_standalone_user_turn(msg):
-                        if user_count == after_user_index:
-                            keep_through_idx = i
-                            break
-                        user_count += 1
-                if keep_through_idx is not None:
-                    keep_through_idx = _extend_slice_include_following_is_meta_user(messages, keep_through_idx)
-                    messages = messages[: keep_through_idx + 1]
-                    logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 已截断至第 {after_user_index + 1} 条 user 消息，当前消息数: {len(messages)}")
-                else:
-                    logger.warning(f"[{request_id}] {get_time_offset(request_start_time)} after_user_index={after_user_index} 超出范围，回退到最后一条 user")
-            if keep_through_idx is None:
-                # 未传或无效：截断到最后一条 user 消息（原逻辑）
-                last_user_idx = None
-                for i in range(len(messages) - 1, -1, -1):
-                    if messages[i].get("role") == "user":
-                        if messages[i].get("isMeta"):
-                            continue
-                        last_user_idx = i
-                        break
-                if last_user_idx is None:
-                    logger.warning(f"[{request_id}] {get_time_offset(request_start_time)} 重新回答时未找到 user 消息")
-                    raise HTTPException(status_code=400, detail="No user message to regenerate from")
-                last_user_idx = _extend_slice_include_following_is_meta_user(messages, last_user_idx)
-                messages = messages[: last_user_idx + 1]
-                logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 已截断至最后一条 user 消息，当前消息数: {len(messages)}")
-            # 前缀截断快路径用：本轮未改动的前缀长度 K。
-            # plain regenerate（仅截断，无编辑）→ 全部保留消息原封不动 → K=len(messages)。
-            # 编辑后 regenerate → 由 replace 返回被改 user 下标（其前全不动）。
+            messages, _hit = _regen_prep.truncate_to_user_index(messages, after_user_index)
+            if _hit:
+                logger.info(f"{_log_pfx}已截断至第 {after_user_index + 1} 条 user 消息，当前消息数: {len(messages)}")
+            else:
+                if after_user_index is not None:
+                    logger.warning(f"{_log_pfx}after_user_index={after_user_index} 超出范围，回退到最后一条 user")
+                messages = _regen_prep.truncate_to_last_user(messages)
+                logger.info(f"{_log_pfx}已截断至最后一条 user 消息，当前消息数: {len(messages)}")
+
+            # 落库快路径用的"未改动前缀长度 K"：编辑后重生成 → 被改 user 的下标；
+            # plain regenerate（仅截断无编辑）→ 全部原封不动 → K = len(messages)。
             _regen_unchanged_prefix_len: Optional[int] = None
             if raw_client_message is not None:
-                _edited_idx = _apply_regenerate_user_message_replace(
-                    messages,
-                    message,
-                    flops_attachment_meta,
-                    flops_refs_meta,
-                    active_device_id=active_device_id,
+                _regen_unchanged_prefix_len, _new_title = _regen_prep.apply_client_edit(
+                    messages, message, flops_attachment_meta, flops_refs_meta,
+                    active_device_id=active_device_id, conversation=conversation,
                 )
-                _regen_unchanged_prefix_len = _edited_idx
-                _nu = sum(
-                    1
-                    for m in messages
-                    if isinstance(m, dict) and m.get("role") == "user" and not m.get("isMeta")
+                if _new_title:
+                    stream_initial_title = _new_title
+                    logger.info(f"{_log_pfx}编辑后仅一条 user，已更新标题: {_new_title}")
+                logger.info(
+                    f"{_log_pfx}[用户消息-编辑后重新生成]\n"
+                    f"{message if isinstance(message, str) else _extract_text_from_message_content(message)}"
                 )
-                if _nu == 1:
-                    if isinstance(message, str):
-                        conversation["title"] = message[:50]
-                    else:
-                        _tb = _extract_text_from_message_content(message) or (
-                            "图片"
-                            if any(
-                                isinstance(p, dict) and p.get("type") == "image_url"
-                                for p in (message if isinstance(message, list) else [])
-                            )
-                            else "新对话"
-                        )
-                        conversation["title"] = _tb[:50]
-                    stream_initial_title = conversation["title"]
-                    logger.info(
-                        f"[{request_id}] {get_time_offset(request_start_time)} 编辑后仅一条 user，已更新标题: {conversation['title']}"
-                    )
-                if isinstance(message, str):
-                    logger.info(f"[{request_id}] {get_time_offset(request_start_time)} [用户消息全文-编辑后重新生成]\n{message}")
-                else:
-                    _txt = _extract_text_from_message_content(message)
-                    logger.info(
-                        f"[{request_id}] {get_time_offset(request_start_time)} [用户消息-编辑后重新生成 multimodal]\n{_txt}"
-                    )
+            elif messages and messages[-1].get("role") == "user":
+                logger.info(
+                    f"{_log_pfx}[用户消息全文-重新生成]\n"
+                    f"{_extract_text_from_message_content(messages[-1].get('content') or '')}"
+                )
+
             conversation["messages"] = messages
-            # 根据截断后的历史重放 open/close 工具包，使 opened_tool_packages 与历史一致
+            # 按截断后的历史重放 open/close，使 opened_tool_packages 与历史一致
             conversation["opened_tool_packages"] = _replay_opened_tool_packages_from_messages(messages)
-            logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 重放后 opened_tool_packages: {conversation['opened_tool_packages']}")
-            if raw_client_message is None and messages and messages[-1].get("role") == "user":
-                _last_user_content = _extract_text_from_message_content(messages[-1].get("content") or "")
-                logger.info(f"[{request_id}] {get_time_offset(request_start_time)} [用户消息全文-重新生成]\n{_last_user_content}")
+            logger.info(f"{_log_pfx}重放后 opened_tool_packages: {conversation['opened_tool_packages']}")
             conversation["updated_at"] = datetime.now().isoformat()
             if _regen_unchanged_prefix_len is None:
-                # plain regenerate（无编辑）：只截断尾部，保留消息全部原封不动 → 整段不变前缀。
                 _regen_unchanged_prefix_len = len(messages)
             # 前缀截断快路径：不变前缀 [0:K] 跳过 re-encrypt + ratchet + upsert，只 trim 尾巴 +
             # 写改动/新增段 + meta，省掉 2500+ 条全量重写的 ~3.3s（见 store._write_messages_prefix_trim）。
