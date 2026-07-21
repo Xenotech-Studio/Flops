@@ -1,13 +1,7 @@
 """Kernel agent loop.
 
-Two entry points, one class:
-
-* ``steps()`` — the thin step-iteration scaffold (step counting + max_steps
-  guard + cancel pipe).  The Flops product drives this and keeps its own
-  ~3000-line step body inline in ``server.py`` generate_response.  Unchanged.
-
-* ``run()`` — a complete, zero-injection agent loop.  A third-party developer
-  wires nothing:
+``run()`` — a complete, zero-injection agent loop.  A third-party developer
+wires nothing:
 
       loop = AgentLoop(messages=[...], tools=[get_weather, search], llm=provider)
       async for event in loop.run():
@@ -29,7 +23,6 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-import itertools
 import json
 import logging
 from types import SimpleNamespace
@@ -62,8 +55,8 @@ class AgentLoop:
     """Kernel agent-loop orchestrator.
 
     ``run()`` needs ``messages`` + ``llm`` (and ``tools`` for anything useful);
-    ``steps()`` needs only ``max_steps``.  Everything else is optional with a
-    working default, so a third party injects nothing.
+    everything else is optional with a working default, so a third party
+    injects nothing.
 
     Args:
         messages: conversation list, mutated in place (assistant + tool turns
@@ -71,7 +64,6 @@ class AgentLoop:
         tools: list of plain callables (schema derived from the signature) or
             OpenAI tool-schema dicts (optionally ``{"schema": ..., "fn": ...}``).
         llm: an ``LLMStreamClient`` (``acompletion(**kwargs) -> async-iterable``).
-        conversation_store: legacy ``steps()`` dependency (unused by ``run()``).
         executor: a ``ToolExecutor``; default runs the callables in ``tools``.
         hooks: an ``AgentHooks``; default ``NoOpHooks`` (no product behavior).
         model: model id merged into each completion request (if the client
@@ -110,42 +102,6 @@ class AgentLoop:
     @property
     def max_steps(self) -> int:
         return self._max_steps
-
-    # ── product-driven scaffold (unchanged) ──────────────────────────────────
-
-    async def steps(
-        self,
-        *,
-        user_id: str = "",
-        conversation_id: str = "",
-        cancel_check=None,  # async callable → bool
-    ) -> AsyncIterator[int]:
-        """Async-generator that yields step numbers.
-
-        Terminates silently when max_steps is reached or cancellation is
-        detected.  The product wraps this with its own transport-level
-        cancel-handling (SSE cancelled frame, etc.).
-        """
-        for step in itertools.count():
-            if self._max_steps >= 0 and step >= self._max_steps:
-                logger.info(
-                    "agent loop: max_steps=%d reached user=%s conv=%s",
-                    self._max_steps, user_id, conversation_id,
-                )
-                return
-
-            if cancel_check is not None:
-                try:
-                    if await cancel_check():
-                        logger.info(
-                            "agent loop: cancelled user=%s conv=%s at step=%d",
-                            user_id, conversation_id, step,
-                        )
-                        return
-                except Exception:
-                    pass
-
-            yield step
 
     # ── zero-injection loop ──────────────────────────────────────────────────
 

@@ -1,13 +1,15 @@
-"""Server-side golden harness — 录制真实 generate_response() 的 SSE 帧流。
+"""Server-side golden harness — 锁定 chat_v2 的 SSE 协议契约。
 
-flip（内联循环 → AgentLoop.run()）的字节级护栏分两半：
+原为 flip（内联循环 → AgentLoop.run()）的字节级护栏；内联老路径已于 2026-07-21
+删除后，这批 golden 转为**前后端 SSE 协议的长期回归网**：任何人改帧格式、工具
+分发顺序、timing 埋点、收尾整形，跑一次 ``--check`` 就知道有没有误伤前端契约。
 
-* 录制（本文件）：in-process 驱动真实 ``/api/conversations/{cid}/chat_v2`` 请求
-  （真 Redis、真产品中间件），LLM 打桩为脚本化 chunk 流。录制点是
-  ``_sse_serialize(generate_response())`` —— flip 只改 generate_response 内部，
-  coalescer / 订阅层不动，所以在这层 tee 到的帧序列就是要锁定的行为。
-* 对比（flip 时）：flip 分支上以同样输入重录，与 master 录的 golden 做
-  归一化后 diff（``normalize_frames``），必须逐帧一致。
+* 录制：in-process 驱动真实 ``/api/conversations/{cid}/chat_v2`` 请求（真 Redis、
+  真产品中间件），LLM 打桩为脚本化 chunk 流。录制点是
+  ``_sse_serialize(generate_response())`` —— coalescer / 订阅层不动，所以在这层
+  tee 到的帧序列就是前端实际会收到的东西。
+* 对比：改动后重录，与已存 golden 归一化后 diff（``normalize_frames``）。
+  有差异 = 要么是 bug，要么是有意变更（那就得能解释清楚，并显式重录 golden）。
 
 产物（backend/tests/golden/server/）：
   <scenario>.frames.txt        归一化后的帧流（golden，diff 用这份）
@@ -449,22 +451,8 @@ def main():
     p.add_argument("--check", action="store_true",
                    help="与已有 golden 对比（flip 验证），不覆盖 golden")
     p.add_argument("--kernel", action="store_true",
-                   help="走 AgentLoop.run() kernel 路径（FLOPS_CHATV2_KERNEL_LOOP=1）；"
-                        "配合 --check 即为 flip parity 判据")
-    p.add_argument("--inline", action="store_true",
-                   help="强制走内联老路径（FLOPS_CHATV2_KERNEL_LOOP=0），无视 flag 文件；"
-                        "录 golden 基准用（生产 flag 已 all，默认跑会走 kernel）")
+                   help="已废弃（内联老路径已删除，只剩内核一条路）；保留以兼容旧命令行")
     args = p.parse_args()
-    if args.kernel and args.inline:
-        p.error("--kernel 与 --inline 互斥")
-    # 护栏：golden 是"迁移前行为"的基准，只能从内联老路径录。允许 --kernel 写 golden
-    # 会把新路径的 bug 固化成标准答案（对拍从此永远绿）—— 这个坑真踩过。
-    if args.kernel and not args.check:
-        p.error("--kernel 只能配合 --check（golden 基准必须用 --inline 录，否则会把新路径行为固化成标准答案）")
-    if args.kernel:
-        os.environ["FLOPS_CHATV2_KERNEL_LOOP"] = "1"
-    if args.inline:
-        os.environ["FLOPS_CHATV2_KERNEL_LOOP"] = "0"
     sys.exit(asyncio.new_event_loop().run_until_complete(_amain(args)))
 
 
