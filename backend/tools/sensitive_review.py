@@ -45,6 +45,11 @@ from tools.message_normalize import _extract_text_from_message_content
 from tools.sensitive_rules import SENSITIVE_COMMAND_RULES as _SERVER_SENSITIVE_LOCAL_EXEC_RULES
 # 审核员的判断尺度由提示词决定，同属策略面，宿主可整体替换。
 from tools.sensitive_prompt import build_inspector_system_prompt
+# 审查**机制**在内核：扫描的容错、失败方向的保守兜底、结论的解析。
+# 本模块提供的是**尺度**（规则表、审核员提示词）与产品措辞。
+from flops_agent.safety import Verdict as _Verdict
+from flops_agent.safety import fallback_decision as _kernel_fallback
+from flops_agent.safety import scan as _kernel_scan
 
 logger = logging.getLogger(__name__)
 
@@ -241,27 +246,9 @@ def _collect_recent_dialog_context_for_safety(messages, max_items: int = 12, max
 
 
 def _scan_sensitive_local_exec_command(command: str) -> List[Dict[str, str]]:
-    matched: List[Dict[str, str]] = []
-    normalized = (command or "").strip()
-    if not normalized:
-        return matched
-    for rule in _SERVER_SENSITIVE_LOCAL_EXEC_RULES:
-        pattern = str(rule.get("pattern") or "").strip()
-        if not pattern:
-            continue
-        try:
-            if re.search(pattern, normalized, flags=re.IGNORECASE):
-                matched.append(
-                    {
-                        "id": str(rule.get("id") or ""),
-                        "label": str(rule.get("label") or ""),
-                        "risk": str(rule.get("risk") or "medium"),
-                        "pattern": pattern,
-                    }
-                )
-        except re.error:
-            continue
-    return matched
+    """按规则表扫命令。**机制走内核** —— 逐条容错（坏正则跳过而非整表失效）等
+    安全属性由内核保证，本处只负责把产品的规则表喂进去。"""
+    return _kernel_scan(command, _SERVER_SENSITIVE_LOCAL_EXEC_RULES)
 
 
 def _workspace_root_norm_path(wr: str) -> str:
@@ -366,17 +353,22 @@ def _parse_first_json_object(raw_text: str):
 
 
 def _fallback_sensitive_review(command: str, matched_rules, reason_prefix: str):
-    has_high_risk = any(r.get("risk") == "high" for r in matched_rules)
-    decision = "need_confirm_after_warning"
-    advice = (
-        "建议先执行只读命令（如 ls / git status）确认目标范围，再进行写操作。"
-        if has_high_risk
-        else "建议先确认命令目标路径与参数，再执行。"
-    )
+    """审核员不可用 / 返回不可信时的结论。
+
+    **失败方向由内核固化为「要求确认」**，本处只补产品的措辞（高危命中时
+    额外建议先跑只读命令确认范围）。绝不在此处引入「放行」这一可能。
+    """
+    review = _kernel_fallback(command, matched_rules or [],
+                              f"{reason_prefix}命中敏感规则，需要人工确认。")
+    has_high_risk = any((r or {}).get("risk") == "high" for r in (matched_rules or []))
     return {
-        "decision": decision,
-        "reason": f"{reason_prefix}命中敏感规则，需要人工确认。",
-        "advice": advice,
+        "decision": review.verdict.value,
+        "reason": review.reason,
+        "advice": (
+            "建议先执行只读命令（如 ls / git status）确认目标范围，再进行写操作。"
+            if has_high_risk
+            else "建议先确认命令目标路径与参数，再执行。"
+        ),
         "matched_rules": matched_rules,
         "command": command,
     }
@@ -542,9 +534,11 @@ def review_sensitive_local_command(
             parsed = None
         if not isinstance(parsed, dict):
             return _fallback_sensitive_review(command, matched_rules, "检察员未返回决策；")
-        decision = str(parsed.get("decision") or "").strip()
-        if decision not in ["allow", "withdraw_and_rethink", "need_confirm_after_warning"]:
+        # 结论解析走内核：认不出的一律落到「要确认」，绝不因为拼写差异而放行。
+        _verdict = _Verdict.parse(parsed.get("decision"))
+        if _verdict is _Verdict.DANGEROUS:
             return _fallback_sensitive_review(command, matched_rules, "检察员返回非法决策；")
+        decision = _verdict.value
         # 不再硬钳模型的 allow——按客观安全评估（详见 system prompt 与 docs/claude-code-auto-mode.md）。
         # matched_rules / local_suggested_decision / executor_detail 都已透传给模型作为信号，
         # 由它综合判断；此处只做"强信号丢失"的防御兜底：
