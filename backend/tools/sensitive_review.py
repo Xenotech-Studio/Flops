@@ -5,10 +5,18 @@ its wait/decision poll, the local-exec command scanning / env-profile /
 workspace-sandbox helpers it relies on, and the tool-call projections used to
 build the safety-review context.  Split out of tool_defs.py.
 
-Server-local deps are late-bound (injected by server.py at startup):
-``redis_client_user``, ``_write_llm_request_log``, ``_list_online_local_executors``,
-``_resolve_executor_id``, ``_bound_executor_id_from_conversation``,
-``_has_local_tool_default_target``, ``_online_executor_device_ids``.
+依赖收口
+--------
+
+本模块只需要宿主提供**一件事**：``_write_llm_request_log``（审核员调用的落盘日志）。
+
+此前还注入了 6 个执行端相关符号，它们全部服务于同一个问题 —— 「这次命令要在哪台
+执行端上跑、那台的工作区根目录是什么」（用于判断命令是否落在 tmp/ 沙箱内这条免审
+通道）。那是**执行端域的知识，不是安全审核域的**：审核模块不该自己去查在线执行端、
+解析 device_id、读 Redis。
+
+现改为由调用方把 ``workspace_root`` 作为入参传进来（另一处调用点本来就是这么做的）。
+6 个注入塌缩成 1 个入参，本模块与执行端实现彻底解耦。
 """
 
 from __future__ import annotations
@@ -35,14 +43,9 @@ from tools.message_normalize import _extract_text_from_message_content
 
 logger = logging.getLogger(__name__)
 
-# ── late-bound server globals (set by server.py startup wiring) ──
-redis_client_user = None
+# ── late-bound server dep（由 server.py 启动时注入）──
+# 只剩这一个：审核员的 LLM 调用要落盘存证。
 _write_llm_request_log = None
-_list_online_local_executors = None
-_resolve_executor_id = None
-_bound_executor_id_from_conversation = None
-_has_local_tool_default_target = None
-_online_executor_device_ids = None
 
 
 _SAFETY_REVIEW_TOOL_PROJECTION_SKIPPED = frozenset({
@@ -536,53 +539,6 @@ def _should_skip_local_exec_sensitive_scan(
     if _unsafe_abs_path_outside_workspace_sandbox(wr, command):
         return False
     return True
-
-
-def _get_workspace_root_for_local_tool_session(
-    user_id: str,
-    conv_data: Optional[Dict[str, Any]],
-    tool_arguments: Optional[Dict[str, Any]],
-) -> str:
-    """与 execute_tool 选择活跃执行端方式一致，从 Redis 读 workspace_root。无法唯一确定时返回 ""。
-    """
-    if not redis_client_user or not isinstance(conv_data, dict):
-        return ""
-    online_executors = _list_online_local_executors(user_id)
-    online_ids = _online_executor_device_ids(online_executors)
-    req = str((tool_arguments or {}).get("device_id") or "").strip() if isinstance(tool_arguments, dict) else ""
-    if len(online_executors) > 1 and not _has_local_tool_default_target(
-        conv_data=conv_data,
-        online_executors=online_executors,
-        requested_executor_id=req,
-    ):
-        return ""
-    resolved: Optional[Dict[str, Any]] = None
-    if req:
-        resolved = _resolve_executor_id(user_id, req)
-        if not isinstance(resolved, dict) or not resolved.get("ok"):
-            return ""
-    bound_id = _bound_executor_id_from_conversation(conv_data)
-    active = ""
-    if isinstance(resolved, dict) and resolved.get("ok") and resolved.get("device_id"):
-        active = str(resolved.get("device_id") or "").strip()
-    elif bound_id and bound_id in online_ids:
-        active = bound_id
-    elif len(online_ids) == 1:
-        active = online_ids[0]
-    else:
-        active = ""
-    if not active:
-        return ""
-    ekey = f"local_executor:{user_id}:{active}"
-    if not redis_client_user.exists(ekey):
-        return ""
-    try:
-        raw = json.loads(redis_client_user.get(ekey))
-    except Exception:
-        raw = {}
-    if not isinstance(raw, dict):
-        return ""
-    return str(raw.get("workspace_root") or "").strip()
 
 
 def _get_sensitive_review_key(user_id: str, conversation_id: str, review_id: str) -> str:
