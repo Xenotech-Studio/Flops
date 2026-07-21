@@ -243,12 +243,14 @@ def test_build_assistant_message_tool_calls_keep_text():
 # ─────────────────────────────────────────────────────────────────────────────
 
 def test_on_turn_end_drain_continues_and_emits():
-    _stub(_task_event_injection_sse=lambda te: f"data: te:{te}\n\n")
+    # 契约变更（kernel flip）：SSE builder 经 scratch 注入（task_event_sse），
+    # 不再引用模块级闭包名（那是 generate_response 内的闭包，模块级并不存在）。
     hooks = _FlopsAgentHooks()
     run_hooks = MagicMock()
     run_hooks.try_drain_at_turn_end.return_value = ["e1", "e2"]
     ctx = _ctx(run_hooks=run_hooks, conversation={}, assistant_message="hi",
-               reasoning_message_content="")
+               reasoning_message_content="",
+               task_event_sse=lambda te: f"data: te:{te}\n\n")
     dec = _run(hooks.on_turn_end(ctx))
     assert dec.action is TurnAction.CONTINUE
     assert ctx.drain_events() == ["data: te:e1\n\n", "data: te:e2\n\n"]
@@ -256,12 +258,12 @@ def test_on_turn_end_drain_continues_and_emits():
 
 
 def test_on_turn_end_send_queue_continues():
-    _stub(_send_queue_trigger_sse=lambda t: f"data: sq:{t}\n\n")
     hooks = _FlopsAgentHooks()
     run_hooks = MagicMock()
     run_hooks.try_drain_at_turn_end.return_value = []   # nothing drained
     ctx = _ctx(run_hooks=run_hooks, conversation={}, assistant_message="hi",
-               try_continue_with_send_queue=lambda a, r: {"trigger": 1})
+               try_continue_with_send_queue=lambda a, r: {"trigger": 1},
+               send_queue_trigger_sse=lambda t: f"data: sq:{t}\n\n")
     dec = _run(hooks.on_turn_end(ctx))
     assert dec.action is TurnAction.CONTINUE
     assert ctx.drain_events() == ["data: sq:{'trigger': 1}\n\n"]

@@ -1,0 +1,6 @@
+data: {"type": "thinking_delta", "content": "thinking...", "done": false}
+
+data: {"content": "Answer: 42", "done": false}
+
+data: {"content": "", "done": true, "send_queue_pending": null}
+

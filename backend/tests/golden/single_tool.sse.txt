@@ -1,0 +1,18 @@
+data: {"type": "tool_call_start", "index": 0, "name": "_weather"}
+
+data: {"type": "tool_call_delta", "index": 0, "arguments_delta": "{\"city\":"}
+
+data: {"type": "tool_call_delta", "index": 0, "arguments_delta": "\"Paris\"}"}
+
+data: {"type": "tool_call_ready", "index": 0, "name": "_weather", "arguments": "{\"city\":\"Paris\"}"}
+
+data: {"type": "tool_call_executing", "index": 0}
+
+data: {"type": "tool_result", "tool_name": "_weather", "result": {"city": "Paris", "temp_c": 21}, "index": 0}
+
+data: {"type": "step_complete"}
+
+data: {"content": "It is 21C in Paris.", "done": false}
+
+data: {"content": "", "done": true, "send_queue_pending": null}
+

@@ -306,7 +306,12 @@ def main():
     p.add_argument("--scenario", help="只跑一个场景")
     p.add_argument("--check", action="store_true",
                    help="与已有 golden 对比（flip 验证），不覆盖 golden")
+    p.add_argument("--kernel", action="store_true",
+                   help="走 AgentLoop.run() kernel 路径（FLOPS_CHATV2_KERNEL_LOOP=1）；"
+                        "配合 --check 即为 flip parity 判据")
     args = p.parse_args()
+    if args.kernel:
+        os.environ["FLOPS_CHATV2_KERNEL_LOOP"] = "1"
     sys.exit(asyncio.new_event_loop().run_until_complete(_amain(args)))
 
 
