@@ -12,7 +12,7 @@
       "usage": 1,
       "done": 1
     },
-    "conversation_id": "9316cf968af8458ea14054a2c04159b7"
+    "conversation_id": "306241290914448bae1dbb3351b05048"
   },
   "reasoning_then_text": {
     "frames": 11,
@@ -28,7 +28,7 @@
       "usage": 1,
       "done": 1
     },
-    "conversation_id": "e716f559fac1417297730d655d05324e"
+    "conversation_id": "b31dab3de37c48288f8bc902f098d48e"
   },
   "single_tool": {
     "frames": 26,
@@ -52,7 +52,7 @@
       "usage": 1,
       "done": 1
     },
-    "conversation_id": "cf649dd5309c45dcba9bf2a196007b31"
+    "conversation_id": "c3bb916432f64da6b3b21b1f9502cd99"
   },
   "multi_step_tool_with_text": {
     "frames": 28,
@@ -76,7 +76,7 @@
       "usage": 1,
       "done": 1
     },
-    "conversation_id": "93ab8f498d124ac1a48b7482809db5c2"
+    "conversation_id": "2bb3c2d0ebc5470daf60661c23ea9694"
   },
   "llm_error": {
     "frames": 5,
@@ -87,7 +87,7 @@
       "step_timings": 1,
       "error_done": 1
     },
-    "conversation_id": "e8d0ede3359642169fe8e2b7c9d84ea3"
+    "conversation_id": "04c97d6734bc47d2bcf29d6b3f60a123"
   },
   "malformed_args": {
     "frames": 27,
@@ -111,7 +111,7 @@
       "usage": 1,
       "done": 1
     },
-    "conversation_id": "001a50c7052b40d49840c094c26caf73"
+    "conversation_id": "6f977c42c3184432965ba0338be23c39"
   },
   "ask_suspend": {
     "frames": 12,
@@ -129,7 +129,7 @@
       "ask_user_question_required": 1,
       "suspended_awaiting_user": 1
     },
-    "conversation_id": "87984f9f3acb4bcb9578466298cbc1c6"
+    "conversation_id": "f5b39d8417dc4a32aced614f8684f7e0"
   },
   "cancel_midstream": {
     "frames": 8,
@@ -143,6 +143,30 @@
       "content_delta": 1,
       "cancelled": 1
     },
-    "conversation_id": "f5bf83ccc49c4f118076efac0c491b34"
+    "conversation_id": "c775d109f96b4ec9bdcc0ca4aa9ce991"
+  },
+  "ask_suspend_then_resume": {
+    "frames": 21,
+    "types": {
+      "conversation_title": 1,
+      "context_projection_l1": 2,
+      "thinking": 2,
+      "step_timings": 2,
+      "tool_call_start": 1,
+      "tool_call_delta": 1,
+      "tool_call_ready": 1,
+      "tool_call_executing": 1,
+      "tool_start": 1,
+      "tool_result_chunk": 1,
+      "ask_user_question_required": 1,
+      "suspended_awaiting_user": 1,
+      "tool_result": 1,
+      "step_timings_stream": 1,
+      "step_timings_final": 1,
+      "content_delta": 1,
+      "usage": 1,
+      "done": 1
+    },
+    "conversation_id": "879ffe54c1404263abbadffbca1671ce"
   }
 }
