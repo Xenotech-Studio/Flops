@@ -3,6 +3,7 @@
     "version": "0.1.8",
     "date": "2026-06-04",
     "changes": [
+      "修复上下文压缩预调度未生效（异步钩子漏 await）",
       "FlowBase 自定义应用支持多文件源码：可用 ES import/export 拆分与复用，后端 esbuild 打包成单份 HTML 运行，import 锁死在应用内不能越界读取系统文件",
       "每条 assistant 消息落库时记录本次 LLM 调用明细(模型 / 输入输出 token / cache 命中率 / 首token·思考·正文耗时)，供前端消息详情查看，agent 多步循环逐次记",
       "coplanner 任务可引用进对话：单任务(指针·AI 按需读实时状态)或含整棵子树(发送即内嵌依赖链)",

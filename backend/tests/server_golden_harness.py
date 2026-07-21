@@ -1,0 +1,314 @@
+"""Server-side golden harness — 录制真实 generate_response() 的 SSE 帧流。
+
+flip（内联循环 → AgentLoop.run()）的字节级护栏分两半：
+
+* 录制（本文件）：in-process 驱动真实 ``/api/conversations/{cid}/chat_v2`` 请求
+  （真 Redis、真产品中间件），LLM 打桩为脚本化 chunk 流。录制点是
+  ``_sse_serialize(generate_response())`` —— flip 只改 generate_response 内部，
+  coalescer / 订阅层不动，所以在这层 tee 到的帧序列就是要锁定的行为。
+* 对比（flip 时）：flip 分支上以同样输入重录，与 master 录的 golden 做
+  归一化后 diff（``normalize_frames``），必须逐帧一致。
+
+产物（backend/tests/golden/server/）：
+  <scenario>.frames.txt        归一化后的帧流（golden，diff 用这份）
+  <scenario>.frames.raw.txt    原始帧流（含易变值，调试用，不参与断言）
+  inventory.json               全场景帧型盘点（type → 出现次数）
+
+用法（只在服务器上跑；本地沙箱 import server 会失败）：
+  python3 backend/tests/server_golden_harness.py            # 录制全部场景
+  python3 backend/tests/server_golden_harness.py --check    # 与已有 golden 对比（flip 用）
+  python3 backend/tests/server_golden_harness.py --scenario plain_text
+
+安全设计：测试专用用户（golden_harness_test），不触碰真实用户数据；
+FLOPS_MEMORY_STEWARD=0 + 标题 agent 打桩，测试进程内零真实 LLM 调用；
+每场景新建一个会话，录完保留在 Redis 里便于事后检查（同一测试用户下）。
+"""
+import argparse
+import asyncio
+import json
+import os
+import re
+import sys
+from types import SimpleNamespace as SN
+
+# 必须在 import server 之前：关掉会在后台打真 LLM 的记忆管家
+os.environ["FLOPS_MEMORY_STEWARD"] = "0"
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(_HERE, ".."))          # backend/
+sys.path.insert(0, os.path.join(_HERE, "..", ".."))    # repo root (server.py)
+
+GOLDEN_DIR = os.path.join(_HERE, "golden", "server")
+TEST_USER = "golden_harness_test"
+DEVICE_ID = "golden-harness-dev"
+
+
+# ── 脚本化 LLM ───────────────────────────────────────────────────────────────
+
+def _chunk(**delta):
+    """一个 litellm 流式 chunk 的最小形状（finish_reason/usage 均为 None 兜底）。"""
+    return SN(choices=[SN(delta=SN(**{
+        "content": None, "reasoning_content": None, "tool_calls": None, **delta
+    }), finish_reason=None, index=0)], usage=None, model="scripted")
+
+
+def _tc(index=0, id=None, name=None, arguments=None):
+    return SN(index=index, id=id, type="function",
+              function=SN(name=name, arguments=arguments))
+
+
+class _ScriptedLLM:
+    """按 step 回放固定 chunk 列表；被叫超过脚本数直接抛错（防旁路真调用）。"""
+
+    def __init__(self, scripts):
+        self._scripts = scripts
+        self._i = 0
+
+    async def acompletion(self, **kw):
+        if self._i >= len(self._scripts):
+            raise AssertionError(
+                f"ScriptedLLM exhausted: call #{self._i + 1} but only "
+                f"{len(self._scripts)} step(s) scripted"
+            )
+        chunks = self._scripts[self._i]
+        self._i += 1
+
+        async def _gen():
+            for c in chunks:
+                yield c
+        return _gen()
+
+
+# ── 场景（与 kernel 级 test_golden_frames.py 对齐，工具用真实注册工具） ─────────
+
+SCENARIOS = {
+    # 1) 纯文本回复
+    "plain_text": {
+        "message": "golden: say hello",
+        "scripts": [[_chunk(content="Hello "), _chunk(content="world.")]],
+    },
+    # 2) thinking 后接正文（覆盖 thinking/thinking_delta 帧 + 思考耗时口径）
+    "reasoning_then_text": {
+        "message": "golden: think then answer",
+        "scripts": [[
+            _chunk(reasoning_content="thinking..."),
+            _chunk(reasoning_content=" more."),
+            _chunk(content="Answer: 42"),
+        ]],
+    },
+    # 3) 一次工具调用（真实工具 get_current_time，结果易变 → 归一化掩掉）再收尾
+    "single_tool": {
+        "message": "golden: what time is it",
+        "scripts": [
+            [_chunk(tool_calls=[_tc(0, "call_1", "get_current_time", "{}")])],
+            [_chunk(content="It is now.")],
+        ],
+    },
+}
+
+
+# ── 归一化：掩掉必然易变的值，留下结构与顺序 ─────────────────────────────────
+
+_MASK_KEY_RULES = [
+    # (key 正则, 替换值)。命中的 JSON 字段整值替换。
+    (re.compile(r"^(run_id|request_id|conversation_id|message_id|id)$"), "<ID>"),
+    (re.compile(r"^(created_at|updated_at|timestamp|started_at)$"), "<TS>"),
+    (re.compile(r"^\w*(_ms|_seconds|_at)$"), "<T>"),
+    (re.compile(r"^(step_timings|timings)$"), "<TIMINGS>"),
+    (re.compile(r"^(usage|usage_stats)$"), "<USAGE>"),
+    # 系统提示含当日日期 → 各类尺寸估算跨天必漂；结构在、数值掩掉
+    (re.compile(r"^\w+(_chars|_tokens)$"), "<N>"),
+]
+
+
+def _mask(obj):
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in obj.items():
+            for pat, rep in _MASK_KEY_RULES:
+                if pat.match(str(k)):
+                    out[k] = rep
+                    break
+            else:
+                out[k] = _mask(v)
+        return out
+    if isinstance(obj, list):
+        return [_mask(v) for v in obj]
+    return obj
+
+
+def normalize_frames(frames):
+    """帧列表 → 归一化文本。非 data: 帧（keepalive 等）原样保留。"""
+    lines = []
+    for f in frames:
+        s = f.strip()
+        if not s.startswith("data: "):
+            lines.append(s or "<blank>")
+            continue
+        try:
+            payload = json.loads(s[len("data: "):])
+        except Exception:
+            lines.append(s)  # 非 JSON data 帧原样
+            continue
+        # 工具结果内容易变（如真实时间）：保留形状、掩掉值
+        if payload.get("type") == "tool_result":
+            payload["result"] = "<TOOL_RESULT>"
+        lines.append(json.dumps(_mask(payload), ensure_ascii=False, sort_keys=True))
+    return "\n".join(lines) + "\n"
+
+
+def frame_type(frame: str) -> str:
+    s = frame.strip()
+    if not s.startswith("data: "):
+        return "<keepalive/raw>"
+    try:
+        p = json.loads(s[len("data: "):])
+    except Exception:
+        return "<non-json>"
+    if "type" in p:
+        return str(p["type"])
+    if p.get("done") is True:
+        return "done" if not p.get("error") else "error_done"
+    if "content" in p:
+        return "content_delta"
+    return "<untyped:" + ",".join(sorted(p.keys()))[:60] + ">"
+
+
+# ── 录制主体 ─────────────────────────────────────────────────────────────────
+
+async def _amain(args):
+    import httpx
+    import server  # 重量级：只在服务器上可 import
+
+    # 0) 最小启动接线。绝不跑完整 lifespan：startup 钩子里有 recovery sweep（会把真实
+    #    用户的挂起 run 标记续跑）、各类 janitor/sweeper 守护 —— 测试进程碰不得。
+    #    只复刻第一个 startup_event 的接线，且先桩掉会重新入队真实 pending 任务的恢复步骤。
+    import redis as _redis
+    from user_system import user_apis as _uapis
+    server.app.state.redis_user = _redis.Redis(
+        host=os.getenv("FLOWSYS_REDIS_HOST", _uapis.REDIS_HOST),
+        port=int(os.getenv("FLOWSYS_REDIS_PORT", _uapis.REDIS_PORT)),
+        db=int(os.getenv("FLOWSYS_REDIS_DB", _uapis.REDIS_USER_DB)),
+        decode_responses=False,
+    )
+    server._video_preview_recover_pending_on_boot = lambda r: None
+    server.startup_event()
+
+    # 0.5) 测试用户种一个假 BYOK key：让模型路由（catalog/allowlist/key 门控）全真实走通。
+    #      LLM 客户端整个被打桩，假 key 永远不会被真的用于外呼。
+    from llm_system import user_provider_keys as _upk
+    _upk.set_user_provider_key(TEST_USER, "deepseek", "sk-golden-harness-fake")
+
+    # 1) 零真实 LLM：标题 agent 打桩（返回"不更新"三元组）
+    server._suggest_conversation_title_sync = lambda *a, **k: (False, "", None)
+
+    # 2) 鉴权注入测试用户（依赖对象是 server 里工厂造的那个，不是 user_apis 的原函数）
+    server.app.dependency_overrides[server.get_current_user_id] = lambda: TEST_USER
+
+    # 3) tee _sse_serialize：录 generate_response 产出的每一帧（序列化后）
+    record: list = []
+    _orig_serialize = server._sse_serialize
+
+    def _tee(gen):
+        async def _wrapped():
+            async for item in _orig_serialize(gen):
+                record.append(item)
+                yield item
+        return _wrapped()
+
+    server._sse_serialize = _tee
+
+    os.makedirs(GOLDEN_DIR, exist_ok=True)
+    inventory: dict = {}
+    failures = []
+
+    transport = httpx.ASGITransport(app=server.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://harness",
+                                 timeout=60.0) as client:
+        for name, spec in SCENARIOS.items():
+            if args.scenario and name != args.scenario:
+                continue
+            record.clear()
+            server._llm_stream_client = _ScriptedLLM(spec["scripts"])
+
+            r = await client.post("/api/conversations", json={},
+                                  headers={"X-Flops-Device-Id": DEVICE_ID})
+            r.raise_for_status()
+            cid = r.json()["id"]
+
+            # 消费订阅流到结束（客户端视角，仅用于驱动请求走完）
+            async with client.stream(
+                "POST", f"/api/conversations/{cid}/chat_v2",
+                json={"message": spec["message"], "device_id": DEVICE_ID},
+                headers={"X-Flops-Device-Id": DEVICE_ID},
+            ) as resp:
+                resp.raise_for_status()
+                async for _ in resp.aiter_bytes():
+                    pass
+
+            # 等 worker 把 generate_response 消费干净（record 长度稳定 0.5s）
+            stable_len, stable_since = -1, asyncio.get_event_loop().time()
+            while True:
+                if len(record) != stable_len:
+                    stable_len = len(record)
+                    stable_since = asyncio.get_event_loop().time()
+                elif asyncio.get_event_loop().time() - stable_since > 0.5:
+                    break
+                await asyncio.sleep(0.1)
+
+            frames = list(record)
+            normalized = normalize_frames(frames)
+            types = {}
+            for f in frames:
+                t = frame_type(f)
+                types[t] = types.get(t, 0) + 1
+            inventory[name] = {"frames": len(frames), "types": types, "conversation_id": cid}
+
+            raw_path = os.path.join(GOLDEN_DIR, f"{name}.frames.raw.txt")
+            gold_path = os.path.join(GOLDEN_DIR, f"{name}.frames.txt")
+            with open(raw_path, "w", encoding="utf-8") as f:
+                f.write("".join(frames))
+
+            if args.check:
+                if not os.path.exists(gold_path):
+                    failures.append(f"{name}: golden missing ({gold_path})")
+                else:
+                    with open(gold_path, encoding="utf-8") as f:
+                        golden = f.read()
+                    if golden != normalized:
+                        failures.append(f"{name}: FRAME DRIFT (diff {gold_path} 与重录版)")
+                        with open(gold_path + ".produced", "w", encoding="utf-8") as f:
+                            f.write(normalized)
+                print(f"  [{name}] {len(frames)} frames — "
+                      + ("DRIFT" if any(name in x for x in failures) else "OK"))
+            else:
+                with open(gold_path, "w", encoding="utf-8") as f:
+                    f.write(normalized)
+                print(f"  [{name}] {len(frames)} frames captured → {gold_path}")
+            for t, n in sorted(types.items(), key=lambda kv: -kv[1]):
+                print(f"      {n:3d} × {t}")
+
+    if not args.scenario or not args.check:
+        with open(os.path.join(GOLDEN_DIR, "inventory.json"), "w", encoding="utf-8") as f:
+            json.dump(inventory, f, ensure_ascii=False, indent=2)
+
+    if failures:
+        print("\nFAILURES:")
+        for x in failures:
+            print("  " + x)
+        return 1
+    print("\n" + ("CHECK PASSED" if args.check else "CAPTURE DONE"))
+    return 0
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--scenario", help="只跑一个场景")
+    p.add_argument("--check", action="store_true",
+                   help="与已有 golden 对比（flip 验证），不覆盖 golden")
+    args = p.parse_args()
+    sys.exit(asyncio.new_event_loop().run_until_complete(_amain(args)))
+
+
+if __name__ == "__main__":
+    main()

@@ -13769,7 +13769,7 @@ async def chat_stream(
             conversation=conversation,
         )
         await _hooks.await_compaction_pre_loop()
-        _hooks.schedule_compaction_pre_loop()
+        await _hooks.schedule_compaction_pre_loop()
         messages = conversation.get("messages", messages)
 
         # Drain 后台任务完成事件：从上一回合到现在，这台执行端 / 这个会话累积的所有 task_finished

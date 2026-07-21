@@ -1,0 +1,11 @@
+{"conversation_id": "<ID>", "title": "golden: think then answer", "type": "conversation_title"}
+{"context_projection_l1": {"compress_enabled": true, "decision_unit": "token", "model_max_input_tokens": "<N>", "plaintext_available": true, "primary_system_l1_chars": "<N>", "primary_system_tokens": "<N>", "summary_injection_l1_chars": "<N>", "summary_injection_tokens": "<N>", "tools_schema_l1_chars": "<N>", "tools_schema_tokens": "<N>", "total_projection_l1_chars": "<N>", "total_projection_tokens": "<N>", "verbatim_hard_max_chars": "<N>", "verbatim_hard_max_tokens": "<N>", "verbatim_max_chars": "<N>", "verbatim_max_tokens": "<N>", "verbatim_min_chars": "<N>", "verbatim_min_tail_chars": "<N>", "verbatim_min_tail_messages": 20, "verbatim_min_tail_tokens": "<N>", "verbatim_tail_l1_chars": "<N>", "verbatim_tail_tokens": "<N>"}, "conversation_id": "<ID>", "type": "context_projection_l1"}
+{"type": "thinking"}
+{"conversation_id": "<ID>", "run_id": "<ID>", "timings": "<TIMINGS>", "type": "step_timings"}
+{"conversation_id": "<ID>", "run_id": "<ID>", "timings": "<TIMINGS>", "type": "step_timings_stream"}
+{"content": "thinking...", "done": false, "type": "thinking_delta"}
+{"content": " more.", "done": false, "type": "thinking_delta"}
+{"conversation_id": "<ID>", "run_id": "<ID>", "timings": "<TIMINGS>", "type": "step_timings_final"}
+{"content": "Answer: 42", "done": false}
+{"conversation_id": "<ID>", "type": "usage", "usage_run": {"after_user_index": null, "completed_at": "<T>", "continue_agent": false, "last_message_index": 1, "regenerate": false, "run_id": "<ID>", "usage": "<USAGE>"}, "usage_stats": "<USAGE>"}
+{"content": "", "done": true, "send_queue_pending": 0}
