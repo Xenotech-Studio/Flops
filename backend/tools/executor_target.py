@@ -139,14 +139,9 @@ def pick_active_device(
 
     优先级：调用方明确指定 > 会话绑定（且在线）> 全场唯一在线。
 
-    **已知的口径张力**（记录现状，未改）：绑定的机器离线、恰好另有一台在线时，
-    这里会选那台在线的 —— 用户设过「这个对话用桌面机」，桌面机休眠后命令会静默落到
-    笔记本上。多台在线时不会这样（``_has_local_tool_default_target`` 会判定为不明确并
-    拒绝），单台在线时那条闸门根本不触发。
-
-    两种取舍都说得通（「只有一台还挑什么」vs「用户明确说了哪台」），属于产品决策而非
-    实现疏漏，故在结构重构里保持原行为，由 :func:`bound_device_is_offline` 把这个状态
-    显式暴露给调用方，将来要改就改这一处。
+    第三条只在**根本没有绑定**时才该走到 —— 绑定存在却离线的情况由
+    :func:`bound_device_offline_refusal` 在此之前拦下。没有绑定时用唯一在线的那台
+    不算「换机器」：没有任何用户意图被覆盖。
     """
     if isinstance(resolved, dict) and resolved.get("ok") and resolved.get("device_id"):
         return str(resolved.get("device_id") or "").strip()
@@ -158,8 +153,47 @@ def pick_active_device(
 
 
 def bound_device_is_offline(*, bound_id: str, online_ids: List[str]) -> bool:
-    """会话绑定了一台机器，但它不在线 —— 此时选到的必然不是用户指定的那台。"""
+    """会话绑定了一台机器，但它不在线。"""
     return bool(bound_id) and bound_id not in online_ids
+
+
+def bound_device_offline_refusal(
+    *, bound_id: str, bound_name: str, online_executors: List[Dict[str, Any]],
+    function_name: str,
+) -> Dict[str, Any]:
+    """会话绑定的机器离线时的拒绝。
+
+    为什么是拒绝而不是换一台：绑定是**用户的显式动作**（``select_default_executor_
+    for_current_session``），而工具 schema 对 ``device_id`` 的说明是「不填则使用当前
+    会话绑定的设备」—— 它承诺的就是那一台，没说那台不在时换一台。悄悄改投等于让代码
+    比它自己的文档多做一步，而多做的这一步是「在用户没预期的机器上执行命令」。
+
+    多台在线时本来就会拒绝（``_has_local_tool_default_target`` 判为不明确），恰好只剩
+    一台在线时反而放行 —— 同一个绑定在两种情况下行为相反，这才是真正说不通的地方。
+
+    拒绝里带上在线清单与两条出路，agent 下一轮就能自己处理（问用户，或按用户指示
+    改投）。
+    """
+    return {
+        "success": False,
+        "error": (
+            f'本对话已绑定执行端 "{bound_name or bound_id}"，但它当前不在线，本次未执行。'
+            "不要改投其它机器 —— 用户绑定的就是这一台。"
+        ),
+        "error_code": "bound_executor_offline",
+        "requires_device_id": True,
+        "tool_name": function_name,
+        "bound_device_id": bound_id,
+        "bound_device_name": bound_name,
+        "available_executors": [
+            {"device_id": ex.get("device_id"), "device_name": ex.get("device_name")}
+            for ex in online_executors
+        ],
+        "hint": (
+            "请先与用户确认：是等这台上线，还是换一台跑。换机器时在本次调用传 "
+            "device_id，或用 select_default_executor_for_current_session 改绑定。"
+        ),
+    }
 
 
 def no_target_refusal() -> Dict[str, Any]:
@@ -173,5 +207,6 @@ __all__ = [
     "unresolved_selector_refusal",
     "pick_active_device",
     "bound_device_is_offline",
+    "bound_device_offline_refusal",
     "no_target_refusal",
 ]

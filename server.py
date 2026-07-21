@@ -1852,19 +1852,29 @@ async def _execute_via_executor(
             return unresolved_selector_refusal(requested_executor_id, resolved)
 
     bound_id = _bound_executor_id_from_conversation(conv_data)
+    # 绑定的机器离线 → 拒绝，不改投。绑定是用户的显式动作，而 device_id 的 schema 说明
+    # 承诺的就是「当前会话绑定的设备」——那台不在时换一台属于代码比文档多做一步。
+    if not requested_executor_id and bound_device_is_offline(
+        bound_id=bound_id, online_ids=online_ids
+    ):
+        _bound_rec = await asyncio.to_thread(
+            load_owned_device, redis_client_user, user_id, bound_id
+        )
+        logger.info(
+            "[executor] 会话绑定的 %s 不在线，拒绝本次调用（tool=%s）", bound_id, function_name
+        )
+        return bound_device_offline_refusal(
+            bound_id=bound_id,
+            bound_name=device_display_name(_bound_rec or {}, bound_id),
+            online_executors=online_executors,
+            function_name=function_name,
+        )
+
     active_device_id = pick_active_device(
         resolved=resolved, bound_id=bound_id, online_ids=online_ids
     )
     if not active_device_id:
         return no_target_refusal()
-    if not requested_executor_id and bound_device_is_offline(
-        bound_id=bound_id, online_ids=online_ids
-    ):
-        # 已知口径张力：绑定机离线时会落到别的在线机上（见 executor_target.pick_active_device）。
-        logger.info(
-            "[executor] 会话绑定的 %s 不在线，本次落到 %s（tool=%s）",
-            bound_id, active_device_id, function_name,
-        )
 
     executor_key = f"local_executor:{user_id}:{active_device_id}"
     if not redis_client_user.exists(executor_key):
@@ -6806,6 +6816,7 @@ from tools.executor_tool_prep import (
 from tools.executor_target import (
     ambiguous_target_refusal,
     bound_device_is_offline,
+    bound_device_offline_refusal,
     no_target_refusal,
     pick_active_device,
     session_owner_routing,
