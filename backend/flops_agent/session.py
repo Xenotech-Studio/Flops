@@ -1,0 +1,186 @@
+"""Session —— 一场对话。
+
+即产品里有时叫 conversation、有时叫 chat 的那个东西。
+
+**它是数据 + 对自身历史的操作，不是执行者**：不持有 runtime 反向引用，不会自己跑。
+跑一轮是 ``runtime.run(session, query)``。这样 Session 可独立构造、序列化、单测。
+
+生命周期与部署形态匹配（多 worker + 热加载 + 跨进程续跑）：每次请求从 database
+恢复，跑完即释放，下次用 session_id 再恢复。内存里不长期挂 —— 状态的唯一真相在
+database。
+
+历史操作一律**按消息 id 寻址，不按位置**。位置寻址是错误之源：客户端算出的序号
+与服务端的口径随时可能不一致（元消息计不计、前端 state 过期），一旦错位就会静默
+删掉不该删的消息。按 id 则要么精确命中、要么明确报「找不到」，没有中间地带。
+"""
+from __future__ import annotations
+
+from typing import Any, Dict, List, Optional
+
+
+class MessageNotFound(LookupError):
+    """按 id 找不到消息 —— 通常意味着调用方持有的是过期状态。"""
+
+
+class TruncationNeedsConsent(Exception):
+    """这次截断会丢掉用户自己写的消息，需要调用方明确同意。
+
+    截断是不可逆的。丢掉助手的回答正是「重新生成」的本意，不必拦；**丢掉其它 user
+    消息则是在销毁用户的产出**，必须先问过。触发这条通常意味着调用方拿着过期状态
+    （以为在重答最后一轮，实际目标在很靠前的位置）。
+
+    异常带齐了「问用户」所需的信息，宿主可直接据此组织确认提示。
+    """
+
+    def __init__(
+        self,
+        *,
+        message_id: str,
+        dropped: int,
+        dropped_user_messages: int,
+        total: int,
+    ):
+        self.message_id = message_id
+        self.dropped = dropped
+        self.dropped_user_messages = dropped_user_messages
+        self.total = total
+        super().__init__(
+            f"截断 {message_id!r} 会丢弃 {dropped} 条消息（其中 {dropped_user_messages} 条是用户消息，"
+            f"共 {total} 条）；确认后请以 consent=True 重试"
+        )
+
+
+class Session:
+    """一场对话。宿主可继承覆写。
+
+    Attributes:
+        session_id: 对话 id。
+        owner_id: 归属用户 id。
+        messages: 消息列表（就地增删；落库由 database 负责）。
+        meta: 会话级元数据（标题、已打开工具包、绑定 agent、用量统计…）。
+            内核不解释具体字段。
+    """
+
+    #: 消息 id 所在的键。宿主消息形态不同可覆写。
+    id_field = "_msg_id"
+
+    def __init__(
+        self,
+        session_id: str,
+        *,
+        owner_id: str = "",
+        messages: Optional[List[dict]] = None,
+        meta: Optional[Dict[str, Any]] = None,
+        guard_user_message_loss: bool = True,
+    ):
+        """
+        Args:
+            guard_user_message_loss: 截断防误伤开关，**默认开**。开启时，任何会丢掉
+                用户自己写的消息的截断都需显式 ``consent=True``，否则抛
+                :class:`TruncationNeedsConsent`。关掉即无条件按调用方指令截断 ——
+                只有在「调用方自己已经做过等价确认」时才该关（如导入、迁移脚本，
+                或宿主在更上层已经问过用户）。
+        """
+        self.session_id = session_id
+        self.owner_id = owner_id
+        self.messages: List[dict] = messages if messages is not None else []
+        self.meta: Dict[str, Any] = meta or {}
+        self.guard_user_message_loss = guard_user_message_loss
+
+    # ── 查询 ─────────────────────────────────────────────────────────────────
+
+    def message_id(self, message: dict) -> Optional[str]:
+        """取一条消息的 id。"""
+        value = message.get(self.id_field)
+        return str(value) if value else None
+
+    def index_of(self, message_id: str) -> int:
+        """消息在列表中的下标；找不到抛 :class:`MessageNotFound`。"""
+        for i, m in enumerate(self.messages):
+            if self.message_id(m) == message_id:
+                return i
+        raise MessageNotFound(f"message {message_id!r} not in session {self.session_id!r}")
+
+    @property
+    def last(self) -> Optional[dict]:
+        return self.messages[-1] if self.messages else None
+
+    @property
+    def ends_with_open_reply(self) -> bool:
+        """尾条是不是一段「未完的助手回复」。
+
+        这是「续写」与「重新生成」的**唯一判据** —— 二者都无新输入，行为差别完全由
+        此推出：为真则接着尾条写，为假则追加新的一轮。让状态说话，而不是让调用方
+        声明标志，可杜绝「标志与状态不一致」这类 bug。
+
+        带 tool_calls 的助手轮不算「未完的回复」—— 那是等待工具结果的中间态，
+        它的下一步是执行工具，不是续写正文。
+        """
+        m = self.last
+        return bool(
+            isinstance(m, dict)
+            and m.get("role") == "assistant"
+            and not m.get("tool_calls")
+        )
+
+    # ── 历史操作（按 id 寻址）───────────────────────────────────────────────
+
+    def is_user_turn(self, message: dict) -> bool:
+        """是不是「用户自己写的一条」。
+
+        元消息（系统注入的任务事件、skill 正文、图片注入…）虽然 role 也是 user，
+        但不是用户的产出，丢掉它们无需征得同意。宿主消息形态不同可覆写。
+        """
+        return message.get("role") == "user" and not message.get("isMeta")
+
+    def _truncate(self, idx: int, message_id: str, consent: bool) -> int:
+        """公共截断实现：先算代价，越线则要求同意。"""
+        doomed = self.messages[idx:]
+        user_loss = sum(1 for m in doomed if self.is_user_turn(m))
+        if user_loss and not consent and self.guard_user_message_loss:
+            raise TruncationNeedsConsent(
+                message_id=message_id,
+                dropped=len(doomed),
+                dropped_user_messages=user_loss,
+                total=len(self.messages),
+            )
+        del self.messages[idx:]
+        return len(doomed)
+
+    def truncate_after(self, message_id: str, *, consent: bool = False) -> int:
+        """丢弃这条消息**之后**的全部历史（这条保留）。
+
+        「原样重新生成」用：截到目标 user 消息为止，再无输入地跑一轮。
+
+        丢掉的若全是助手回答（重新生成的常态），直接执行；若会连带丢掉别的用户
+        消息，抛 :class:`TruncationNeedsConsent`，除非显式 ``consent=True``。
+        返回丢弃的条数。
+        """
+        return self._truncate(self.index_of(message_id) + 1, message_id, consent)
+
+    def truncate_before(self, message_id: str, *, consent: bool = False) -> int:
+        """丢弃这条消息**及其之后**的全部历史（这条也丢）。
+
+        「编辑后重新生成」用：连同被改写的那条一起丢，再把新内容作为新贡献跑一轮。
+
+        注意目标消息本身若是用户消息，它当然会被计入损失 —— 但改写它正是本意，
+        所以调用方在这条路径上通常会直接给 ``consent=True``。
+        返回丢弃的条数。
+        """
+        return self._truncate(self.index_of(message_id), message_id, consent)
+
+    def append(self, message: dict) -> dict:
+        """追加一条消息。"""
+        self.messages.append(message)
+        return message
+
+    def __len__(self) -> int:
+        return len(self.messages)
+
+    def __repr__(self) -> str:
+        tail = " open_reply" if self.ends_with_open_reply else ""
+        return (f"<Session {self.session_id} owner={self.owner_id!r} "
+                f"messages={len(self.messages)}{tail}>")
+
+
+__all__ = ["Session", "MessageNotFound"]
