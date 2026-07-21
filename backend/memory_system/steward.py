@@ -526,7 +526,7 @@ def _memory_steward_system_prompt() -> str:
 · 若本步无需修改，可立刻调用 memory_steward_done；**但若摘录中存在用户托付某条信息供日后使用的意图**，须先按各步 user 中的「托付自检」确认本层已落点，再宣称无须修改。
 
 【工具语义】
-· memory_read_file / memory_apply_edit：默认与主对话 local_edit_file 一致（old_string 唯一匹配后替换）。另有保留字：old_string 为字面量 END=末尾追加 new_string；ALL=用 new_string 全文替换（须谨慎，先 read）。空文件首次写入可用 old_string=""。
+· memory_read_file / memory_apply_edit：默认与主对话 local_edit_file 一致（old_string 唯一匹配后替换）。另有保留字：old_string 为字面量 END=末尾追加 new_string；ALL=用 new_string 全文替换（须谨慎，先 read）。**若正文里恰好含有 END/ALL 这个字面量，该次写入会被拒绝**（无法判断你要保留字语义还是要改这处文字）：想改文字就加长 old_string 带上上下文，想整篇覆盖就用当前全文作 old_string。空文件首次写入可用 old_string=""。
 · update_conversation_impression：仅第 1 步可用；无会话 id 时工具会失败，直接 memory_steward_done 即可。
 · memory_steward_done：结束**当前步骤**（不是可选跳过）；每步末尾必须调用一次，系统再发下一类记忆的 user 指引。
 
@@ -879,9 +879,28 @@ def _apply_exact_replace(current: str, old_string: str, new_string: str) -> Tupl
     new_string 不做 strip，与 local_edit 一致按字面替换。
     保留字：old_string 为 END / ALL 时走特殊语义（见工具说明）。
     """
-    cur = (current or "").replace("\r\n", "\n").replace("\r", "\n")
-    old = old_string if isinstance(old_string, str) else ""
-    new = new_string if isinstance(new_string, str) else ""
+    def _lf(x: Any) -> str:
+        return (x if isinstance(x, str) else "").replace("\r\n", "\n").replace("\r", "\n")
+
+    # 三者同口径归一。此前只归一 cur：模型把带 CRLF 的片段原样抄回来时，明明肉眼完全
+    # 一致却报「未找到与 old_string 完全一致的片段」。归一 old 只会让匹配更容易命中，
+    # 不会造成误匹配（cur 里已经没有 \r 了）；归一 new 是为了写回去的内容与库里一致。
+    cur = _lf(current)
+    old = _lf(old_string)
+    new = _lf(new_string)
+
+    # 保留字与真实内容撞车时**拒绝**，不猜。
+    # 撞车的样子：文件里写着「规则: ALL 表示全部」，模型想把这个词改掉，于是发
+    # old_string="ALL" —— 按保留字语义解释就是「用 new_string 替换全文」，整层记忆
+    # 当场消失，而且返回 ok:true，模型不知道自己干了什么。这是不可恢复的损失。
+    # 反过来拒绝的代价只是一次工具调用：两条出路都在错误信息里给了。
+    if old in (_MEMSTEW_OLD_APPEND_END, _MEMSTEW_OLD_REPLACE_ALL) and old in cur:
+        return None, (
+            f"old_string={old!r} 是保留字（{_MEMSTEW_OLD_APPEND_END}=末尾追加，"
+            f"{_MEMSTEW_OLD_REPLACE_ALL}=全文替换），而当前文件正文里也含有这个字面量，"
+            "无法判断你要哪一种。若要改正文里的这处文字，请加长 old_string 使其包含"
+            "上下文并唯一匹配；若确实要整篇覆盖，请用当前全文作为 old_string。"
+        )
 
     if old == _MEMSTEW_OLD_APPEND_END:
         if not cur.strip():
