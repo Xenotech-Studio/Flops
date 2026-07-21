@@ -1809,95 +1809,55 @@ async def _execute_via_executor(
     online_ids = _online_executor_device_ids(online_executors)
     required_caps = _subagent_required_caps(function_name, arguments)
 
-    # subagent_continue / subagent_get_session：未显式给 device_id 时，按 session_id 反查其所属执行端。
-    # claude/cursor 的 session 只存在于建它的那台机——自动路由过去，避免多执行端在线时白白报 requires_device_id，
-    # 也避免被路由到没有该 session 的别的机器上失败。
-    if (
-        not requested_executor_id
-        and function_name in ("subagent_continue", "subagent_get_session")
-        and isinstance(arguments, dict)
-    ):
-        _sid = str(arguments.get("session_id") or "").strip()
-        if _sid:
-            _owner = _subagent_session_device(user_id, _sid)
-            if _owner and _owner in online_ids:
-                requested_executor_id = _owner
-                arguments["device_id"] = _owner  # 写回，保证后续 translate/执行端拿到一致 device_id
-                logger.info(
-                    f"[subagent] {function_name} 按 session {_sid[:8]} 反查到执行端 {_owner}，自动路由（无需指定 device_id）"
-                )
-            elif _owner and _owner not in online_ids:
-                return {
-                    "success": False,
-                    "error": f"会话 {_sid} 所属执行端 {_owner} 当前离线，无法续接/查看；请等它上线，或换用其它会话。",
-                    "error_code": "subagent_session_executor_offline",
-                    "session_id": _sid,
-                    "owner_device_id": _owner,
-                    "tool_name": function_name,
-                }
+    # subagent 续接类工具：session_id 已唯一确定机器，不该再要求调用方指定 device_id。
+    if not requested_executor_id:
+        _owner, _refusal = session_owner_routing(
+            function_name=function_name,
+            arguments=arguments,
+            online_ids=online_ids,
+            session_device=lambda sid: _subagent_session_device(user_id, sid),
+        )
+        if _refusal is not None:
+            return _refusal
+        if _owner:
+            requested_executor_id = _owner
+            arguments["device_id"] = _owner   # 写回，保证后续 translate/执行端拿到一致 device_id
+            logger.info(
+                f"[subagent] {function_name} 按 session 反查到执行端 {_owner}，自动路由"
+            )
 
     if len(online_executors) > 1 and not _has_local_tool_default_target(
         conv_data=conv_data,
         online_executors=online_executors,
         requested_executor_id=requested_executor_id,
     ):
-        return {
-            "success": False,
-            "error": "Multiple local executors are online. Specify device_id, or call select_default_executor_for_current_session first.",
-            "requires_device_id": True,
-            "tool_name": function_name,
-            "required_capabilities": required_caps,
-            "available_executors": [
-                {
-                    "device_id": ex.get("device_id"),
-                    "device_name": ex.get("device_name"),
-                    "capabilities": ex.get("capabilities", []),
-                    "workspace_skills": _normalize_workspace_skills_list(ex.get("workspace_skills")),
-                    "workspace_root": ex.get("workspace_root", ""),
-                    "updated_at": ex.get("updated_at", ""),
-                    "last_heartbeat_at": ex.get("last_heartbeat_at", ""),
-                }
-                for ex in online_executors
-            ],
-            "hint": "Pass device_id on this tool call, or set the session default via select_default_executor_for_current_session(device_id=...).",
-        }
+        return ambiguous_target_refusal(
+            function_name=function_name,
+            online_executors=online_executors,
+            required_caps=required_caps,
+            normalize_skills=_normalize_workspace_skills_list,
+        )
 
     resolved = None
     if requested_executor_id:
         resolved = _resolve_executor_id(user_id, requested_executor_id)
         if not resolved.get("ok"):
-            reason = resolved.get("reason")
-            if reason == "ambiguous":
-                return {
-                    "success": False,
-                    "error": f"Executor selector '{requested_executor_id}' is ambiguous.",
-                    "error_code": "executor_selector_ambiguous",
-                    "requested_device_id": requested_executor_id,
-                    "candidates": resolved.get("candidates") or [],
-                    "hint": "Please pass exact device_id from the candidates list.",
-                }
-            return {
-                "success": False,
-                "error": f"Executor '{requested_executor_id}' is not registered for this user.",
-                "error_code": "executor_not_registered",
-                "requested_device_id": requested_executor_id,
-                "available_device_ids": resolved.get("available_device_ids") or [],
-                "available_device_names": resolved.get("available_device_names") or [],
-                "hint": "Use exact device_id (preferred) or a unique device_name.",
-            }
+            return unresolved_selector_refusal(requested_executor_id, resolved)
 
     bound_id = _bound_executor_id_from_conversation(conv_data)
-    if isinstance(resolved, dict) and resolved.get("ok") and resolved.get("device_id"):
-        active_device_id = str(resolved.get("device_id") or "").strip()
-    elif bound_id and bound_id in online_ids:
-        active_device_id = bound_id
-    elif len(online_ids) == 1:
-        active_device_id = online_ids[0]
-    else:
-        active_device_id = ""
-
+    active_device_id = pick_active_device(
+        resolved=resolved, bound_id=bound_id, online_ids=online_ids
+    )
     if not active_device_id:
-        return {"success": False, "error": "No online local executor available for this user"}
+        return no_target_refusal()
+    if not requested_executor_id and bound_device_is_offline(
+        bound_id=bound_id, online_ids=online_ids
+    ):
+        # 已知口径张力：绑定机离线时会落到别的在线机上（见 executor_target.pick_active_device）。
+        logger.info(
+            "[executor] 会话绑定的 %s 不在线，本次落到 %s（tool=%s）",
+            bound_id, active_device_id, function_name,
+        )
 
     executor_key = f"local_executor:{user_id}:{active_device_id}"
     if not redis_client_user.exists(executor_key):
@@ -6892,6 +6852,14 @@ def _check_native_slug_conflict_for_install(*, slug: str, extract_rel: str):
     )
 
 
+from tools.executor_target import (
+    ambiguous_target_refusal,
+    bound_device_is_offline,
+    no_target_refusal,
+    pick_active_device,
+    session_owner_routing,
+    unresolved_selector_refusal,
+)
 from tools.executor_directory import (
     device_display_name,
     list_owned_devices,
