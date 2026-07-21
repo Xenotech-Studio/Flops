@@ -5913,7 +5913,7 @@ async def _startup_executor_death_sweeper():
                     # 已重连的设备（宽限内回来）此刻应仍在连接表里——跳过对账，顺手清标记。
                     async with _executor_ws_lock:
                         still_connected = (uid, dev) in _executor_ws_connections
-                    if still_connected:
+                    if not should_reconcile_disconnected(still_connected=still_connected):
                         await asyncio.to_thread(
                             clear_executor_pending_death, redis_client_user, uid, dev
                         )
@@ -6873,6 +6873,12 @@ from tools.sensitive_review import (
 from tools.executor_memory import (
     _load_executor_memory,
     _record_executor_memory_success,
+)
+from tools.executor_reconcile import (
+    dead_tasks_from_snapshot,
+    parse_snapshot_task_ids,
+    pending_death_deadline,
+    should_reconcile_disconnected,
 )
 from tools.executor_routing import (
     _bound_executor_id_from_conversation,
@@ -9091,12 +9097,6 @@ async def _inbox_sse_notify_task_status(
     await _inbox_sse_broadcast_line(user_id, line)
 
 
-# 执行端 WS 掉线后，给多久宽限窗口等它重连（覆盖网抖 / server --reload 重启）。逾期未回
-# 才由 sweeper 对账其僵尸后台任务。断电重启的执行端会在这之前重连并补发 task_snapshot 差集，
-# 通常轮不到宽限逾期就已收敛。
-EXECUTOR_PENDING_DEATH_GRACE_SECONDS = 90
-
-
 def _reap_dead_bg_tasks_for_device_sync(
     user_id: str, device_id: str, task_pairs: List[Tuple[str, str]]
 ) -> None:
@@ -9466,16 +9466,17 @@ async def ws_executor(websocket: WebSocket):
                 if not redis_client_user:
                     continue
                 try:
-                    raw_ids = data.get("running_task_ids")
-                    live_ids = {
-                        str(t).strip()
-                        for t in (raw_ids if isinstance(raw_ids, list) else [])
-                        if str(t).strip()
-                    }
+                    live_ids = parse_snapshot_task_ids(data)
+                    if live_ids is None:
+                        # 读不懂的快照不判死 —— 误剔不可恢复，漏剔有 sweeper 兜底。
+                        logger.warning(
+                            "task_snapshot unreadable, skipping diff device=%s", device_id
+                        )
+                        continue
                     indexed = get_running_bg_tasks_for_device(
                         redis_client_user, user_id, device_id
                     )
-                    dead = [(c, t) for (c, t) in indexed if t not in live_ids]
+                    dead = dead_tasks_from_snapshot(indexed, live_ids)
                     if dead:
                         asyncio.create_task(
                             _reap_dead_bg_tasks_for_device(
@@ -9549,7 +9550,7 @@ async def ws_executor(websocket: WebSocket):
                         redis_client_user,
                         user_id,
                         device_id,
-                        time.time() + EXECUTOR_PENDING_DEATH_GRACE_SECONDS,
+                        pending_death_deadline(time.time()),
                     )
                 except Exception as _e:
                     logger.warning(f"mark_executor_pending_death failed device={device_id}: {_e}")
