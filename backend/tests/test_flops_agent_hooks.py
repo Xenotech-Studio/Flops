@@ -19,9 +19,9 @@ sys.path.insert(0, _BACKEND)
 
 from flops_agent import events as _ev  # noqa: E402
 from flops_agent.context import AgentContext  # noqa: E402
-from flops_agent.hooks import (  # noqa: E402
-    ToolGate, ToolAction, StepPlan, StepAction, TurnDecision, TurnAction,
-    InteractionAction, InteractionPlan, _UNSET as _HOOKS_UNSET,
+from flops_agent.interaction import (  # noqa: E402
+    Interaction, InteractionKind, StepPlan, ToolAction, ToolGate,
+    TurnAction, TurnDecision, UNSET as _HOOKS_UNSET,
 )
 
 
@@ -332,7 +332,7 @@ _FIXED_UUID = _types.SimpleNamespace(uuid4=lambda: _types.SimpleNamespace(hex="0
 def test_before_step_proceeds_when_nothing_staged():
     hooks = _mk_runner()
     dec = _run(hooks._plan_step_bridges(_ctx()))
-    assert dec.action is StepAction.PROCEED
+    assert not dec.stop and not dec.skip_llm
     print("test_before_step_proceeds_when_nothing_staged OK")
 
 
@@ -342,7 +342,7 @@ def test_before_step_ask_bridge_skips_llm():
     qs = [{"question": "pick one", "options": ["a", "b"]}]
     ctx = _ctx(auto_ask_pending_questions=qs, chat_run_id="")
     dec = _run(hooks._plan_step_bridges(ctx))
-    assert dec.action is StepAction.SKIP_LLM
+    assert dec.skip_llm
     assert len(dec.tool_calls) == 1
     tc = dec.tool_calls[0]
     assert tc["id"] == "call_0123456789ab_flops_auto_ask"
@@ -363,7 +363,7 @@ def test_before_step_subagent_continue_bridge():
     ctx = _ctx(auto_continue_subagent={"agent_type": "cursor", "session_id": "sess_9",
                                        "answers": ["a"]})
     dec = _run(hooks._plan_step_bridges(ctx))
-    assert dec.action is StepAction.SKIP_LLM
+    assert dec.skip_llm
     tc = dec.tool_calls[0]
     assert tc["function"]["name"] == "subagent_continue"
     args = _json.loads(tc["function"]["arguments"])
@@ -384,7 +384,7 @@ def test_before_step_phase5c_resume():
     ctx.messages.append(tail)
     ctx.step = 0
     dec = _run(hooks._plan_step_bridges(ctx))
-    assert dec.action is StepAction.SKIP_LLM
+    assert dec.skip_llm
     assert dec.tool_calls == tail["tool_calls"]  # dispatch the existing tail tool_calls
     assert hooks.resume_dispatch_only_this_step is True
     assert hooks.assistant_msg["role"] == "assistant"
@@ -510,7 +510,7 @@ def test_on_event_emits_streaming_timing():
 #    ask_suspend 场景端到端覆盖。）
 # ─────────────────────────────────────────────────────────────────────────────
 
-from flops_agent.hooks import InteractionAction, _UNSET as _IUNSET  # noqa: E402
+from flops_agent.interaction import InteractionKind as _IKind, UNSET as _IUNSET  # noqa: E402
 
 
 
@@ -519,7 +519,7 @@ def test_after_execute_continue_for_normal_result():
     hooks = _mk_runner()
     call = _SN(id="c1", function=_SN(name="get_weather", arguments="{}"))
     plan = _run(hooks._h_after_execute(call, {"temp": 21}, 0, _ctx()))
-    assert plan.action is InteractionAction.CONTINUE
+    assert plan.kind is _IKind.CONTINUE
     print("test_after_execute_continue_for_normal_result OK")
 
 

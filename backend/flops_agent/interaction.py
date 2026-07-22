@@ -63,8 +63,10 @@ class Interaction:
         return cls(InteractionKind.WAIT, waiter=waiter)
 
     @classmethod
-    def suspend(cls, **marker: Any) -> "Interaction":
-        return cls(InteractionKind.SUSPEND, marker=marker)
+    def suspend(cls, marker: Optional[Dict[str, Any]] = None, **extra: Any) -> "Interaction":
+        m = dict(marker or {})
+        m.update(extra)
+        return cls(InteractionKind.SUSPEND, marker=m)
 
 
 class StepPlan:
@@ -122,4 +124,90 @@ class StepPlan:
         return "<StepPlan call_llm>"
 
 
-__all__ = ["Interaction", "InteractionKind", "StepPlan", "UNSET"]
+# ── 工具门禁（before_tool）与回合收束（on_turn_end）——原 hooks.py 词汇并入 ──
+
+
+class ToolAction(Enum):
+    PROCEED = "proceed"    # 照原样执行
+    REWRITE = "rewrite"    # 改跑 ``gate.call``
+    DENY = "deny"          # 跳过执行，用 ``gate.result`` 作结果
+    SUSPEND = "suspend"    # 挂起本轮；``gate.marker`` 是续起负载
+
+
+@dataclass
+class ToolGate:
+    """``before_tool`` 的裁决：放行 / 改写 / 拒绝 / 挂起。"""
+
+    action: ToolAction = ToolAction.PROCEED
+    call: Any = None                              # REWRITE：替换调用
+    result: Any = None                            # DENY：短路结果
+    marker: Dict[str, Any] = field(default_factory=dict)  # SUSPEND：续起负载
+
+    @classmethod
+    def proceed(cls) -> "ToolGate":
+        return cls(ToolAction.PROCEED)
+
+    @classmethod
+    def rewrite(cls, call: Any) -> "ToolGate":
+        return cls(ToolAction.REWRITE, call=call)
+
+    @classmethod
+    def deny(cls, result: Any) -> "ToolGate":
+        return cls(ToolAction.DENY, result=result)
+
+    @classmethod
+    def suspend(cls, marker: dict) -> "ToolGate":
+        return cls(ToolAction.SUSPEND, marker=marker)
+
+    @property
+    def proceeding(self) -> bool:
+        return self.action in (ToolAction.PROCEED, ToolAction.REWRITE)
+
+    @property
+    def effective_call(self) -> Any:
+        return self.call if self.action is ToolAction.REWRITE else None
+
+
+class TurnAction(Enum):
+    AUTO = "auto"            # 内核默认：本步派发过工具才继续
+    CONTINUE = "continue"    # 无工具也继续（回合边界有新输入等）
+    STOP = "stop"            # 就此收束
+
+
+@dataclass
+class TurnDecision:
+    """``on_turn_end`` 的裁决 —— 同一 run 续步还是收束。"""
+
+    action: TurnAction = TurnAction.AUTO
+    reason: str = ""
+
+    @classmethod
+    def auto(cls) -> "TurnDecision":
+        return cls(TurnAction.AUTO)
+
+    @classmethod
+    def keep_going(cls) -> "TurnDecision":
+        return cls(TurnAction.CONTINUE)
+
+    @classmethod
+    def stop(cls, reason: str = "stop") -> "TurnDecision":
+        return cls(TurnAction.STOP, reason=reason)
+
+    def should_continue(self, had_tools: bool) -> bool:
+        if self.action is TurnAction.CONTINUE:
+            return True
+        if self.action is TurnAction.STOP:
+            return False
+        return had_tools
+
+
+__all__ = [
+    "Interaction",
+    "InteractionKind",
+    "StepPlan",
+    "ToolAction",
+    "ToolGate",
+    "TurnAction",
+    "TurnDecision",
+    "UNSET",
+]

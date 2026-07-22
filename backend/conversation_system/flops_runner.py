@@ -69,15 +69,13 @@ from flops_agent import Interaction, Runner, StepPlan
 from flops_agent import events as _ev
 from flops_agent.execution import RunStatus
 from flops_agent.executor import ToolContext
-from flops_agent.hooks import (
-    InteractionAction,
-    InteractionPlan,
-    StepAction,
-    StepPlan as _LegacyStepPlan,
+from flops_agent.interaction import (
+    Interaction,
+    InteractionKind,
     ToolAction,
     ToolGate,
     TurnDecision,
-    _UNSET as _INTERACT_UNSET,
+    UNSET as _INTERACT_UNSET,
 )
 from common.terminal_normalize import finalize_exec_terminal_result
 from helpers.flowdoc_gate import _flowdoc_coerce_write_to_read_if_gate_blocked
@@ -1998,7 +1996,7 @@ class FlopsRunner(Runner):
                     if getattr(_rio, "sse_event", None):
                         await ctx.emit(f"data: {_rio.sse_event}\n\n")
                     if getattr(_rio, "should_return", False):
-                        return _LegacyStepPlan.stop("resume_user_interaction")
+                        return StepPlan.finish("resume_user_interaction")
         return await self._plan_step_bridges(ctx)
 
     @staticmethod
@@ -2011,7 +2009,7 @@ class FlopsRunner(Runner):
             for _m in messages[-12:]
         )
 
-    async def _plan_step_bridges(self, ctx) -> _LegacyStepPlan:
+    async def _plan_step_bridges(self, ctx) -> StepPlan:
         """步顶桥接注入 → SKIP_LLM，否则 PROCEED（原基类 before_step 体）。
 
         1. Phase-5.C resume —— step 0 且尾条 assistant.tool_calls 悬空 + Redis
@@ -2071,7 +2069,7 @@ class FlopsRunner(Runner):
                             f"Phase 5.C resume: skip LLM, dispatch existing {len(tool_calls_dict)} tool_call(s); "
                             f"resumed task_ids={len(_resume_task_ids)}"
                         )
-                        return _LegacyStepPlan.skip_llm(tool_calls_dict)
+                        return StepPlan.dispatch(tool_calls_dict)
                 except Exception as _resume_e:
                     logger.warning(f"resume detection failed: {_resume_e}")
 
@@ -2102,7 +2100,7 @@ class FlopsRunner(Runner):
                 f"[{request_id}] {_time_offset(request_start_time)} "
                 f"自动桥接 pending_question → 注入 ask_user_question（无叙述），跳过 LLM 直接 dispatch"
             )
-            return _LegacyStepPlan.skip_llm([_bridge_tc])
+            return StepPlan.dispatch([_bridge_tc])
 
         # 3) subagent_continue bridge
         auto_cont = self.auto_continue_subagent
@@ -2138,9 +2136,9 @@ class FlopsRunner(Runner):
                 f"自动续接 subagent（无叙述）→ 注入 subagent_continue 把用户选择喂回 session "
                 f"{str(_cont_args['session_id'])[:8]}，跳过 LLM 直接 dispatch"
             )
-            return _LegacyStepPlan.skip_llm([_cont_tc])
+            return StepPlan.dispatch([_cont_tc])
 
-        return _LegacyStepPlan.proceed()
+        return StepPlan.call_llm()
 
     async def _h_build_request(self, ctx):
         """LLM 请求：先发"思考中"帧（inline 14486），补 llm_call_start 打点。"""
@@ -2654,11 +2652,11 @@ class FlopsRunner(Runner):
                     continue
                 await ctx.emit(_e)
             if self.aq_suspend:
-                return InteractionPlan.suspend(_suspend_marker or {
+                return Interaction.suspend(_suspend_marker or {
                     'kind': 'ask_user_question', 'tool_name': 'ask_user_question',
                     'index': idx, 'done': True,
                 })
-            return InteractionPlan.wait(self._block_wait(ctx, "ask"))
+            return Interaction.wait_for(self._block_wait(ctx, "ask"))
         # 敏感命令二次确认：产品 staging（tmp 预放行 / 审核 / 挂起 / 退回重想 / 阻塞等待）。
         # 不走帧发射层默认：那边会把 staged 的 Suspended 先 emit 一次、循环又发一次。
         if isinstance(result, dict) and result.get("requires_double_check"):
@@ -2666,7 +2664,7 @@ class FlopsRunner(Runner):
             if prep is not None:
                 handled, result = await prep(call, result, idx)
                 if not handled:
-                    return InteractionPlan.cont(result)
+                    return Interaction.proceed(result)
                 _suspend_marker = None
                 for _e in self.safety_review_events or []:
                     if isinstance(_e, _ev.Suspended):
@@ -2674,15 +2672,15 @@ class FlopsRunner(Runner):
                         continue
                     await ctx.emit(_e)
                 if self.safety_suspend:
-                    return InteractionPlan.suspend(_suspend_marker or {
+                    return Interaction.suspend(_suspend_marker or {
                         'kind': 'sensitive_review', 'tool_name': call.function.name,
                         'index': idx, 'done': True,
                     })
                 if self.safety_rejected:
-                    return InteractionPlan.cont((self.safety_result if self.safety_result is not None else result))
+                    return Interaction.proceed((self.safety_result if self.safety_result is not None else result))
                 if self.safety_poll is not None:
-                    return InteractionPlan.wait(self._block_wait(ctx, "safety"))
-                return InteractionPlan.cont((self.safety_result if self.safety_result is not None else result))
+                    return Interaction.wait_for(self._block_wait(ctx, "safety"))
+                return Interaction.proceed((self.safety_result if self.safety_result is not None else result))
         # ── 原基类 after_execute 兜底尾巴（上面两分支未命中时）────────────────
         # ask/sensitive 的主路径已在本方法上段拦截；下面两个分支只有在 staging 闭包
         # 缺席（safety_prepare is None）等边角才可达，随基类体一并迁入保持语义原样。
@@ -2694,11 +2692,11 @@ class FlopsRunner(Runner):
                 'index': idx, 'questions': result.get("questions"),
             }, ensure_ascii=False))
             if SUSPEND_RESUME_USER_INPUT and not self.bridge_subagent_ctx:
-                return InteractionPlan.suspend({
+                return Interaction.suspend({
                     'kind': 'ask_user_question', 'tool_name': 'ask_user_question',
                     'index': idx, 'done': True,
                 })
-            return InteractionPlan.wait(self._block_wait(ctx, "ask"))
+            return Interaction.wait_for(self._block_wait(ctx, "ask"))
         if isinstance(result, dict) and result.get("requires_double_check"):
             stage = self.safety_stage   # loop 侧注入的 () -> None（跑 _stage_safety_review）
             if callable(stage):
@@ -2706,15 +2704,15 @@ class FlopsRunner(Runner):
             for _e in (self.safety_review_events or []):
                 await ctx.emit(_e)
             if self.safety_suspend:
-                return InteractionPlan.suspend(self.safety_suspend_marker or {
+                return Interaction.suspend(self.safety_suspend_marker or {
                     'kind': 'sensitive_review', 'tool_name': tool_name, 'index': idx, 'done': True,
                 })
             if self.safety_rejected:
-                return InteractionPlan.cont((self.safety_result if self.safety_result is not None else result))
+                return Interaction.proceed((self.safety_result if self.safety_result is not None else result))
             if self.safety_poll is not None:
-                return InteractionPlan.wait(self._block_wait(ctx, "safety"))
-            return InteractionPlan.cont((self.safety_result if self.safety_result is not None else result))
-        return InteractionPlan.cont()
+                return Interaction.wait_for(self._block_wait(ctx, "safety"))
+            return Interaction.proceed((self.safety_result if self.safety_result is not None else result))
+        return Interaction.proceed()
 
     async def _h_prepare_dispatch(self, tool_calls, ctx):
         """dispatch 改写：静默开包/invoke_skill 前后插 + pre-dispatch save。"""
@@ -2971,12 +2969,12 @@ class FlopsRunner(Runner):
             plan = await self._h_before_step(ctx)
             for event in ctx.drain_events():
                 yield event
-            if plan.action is StepAction.STOP:
+            if plan.stop:
                 yield _ev.LoopFinished(reason=plan.reason or "stop")
                 await self._h_finalize(ctx, plan.reason or "stop")
                 return
 
-            if plan.action is StepAction.SKIP_LLM:
+            if plan.skip_llm:
                 # 产品已把 assistant.tool_calls 轮补进历史；这里只管派发。
                 tool_calls = list(plan.tool_calls)
             else:
@@ -3078,10 +3076,10 @@ class FlopsRunner(Runner):
                     plan = await self._h_after_execute(run_call, result, idx, ctx)
                     for event in ctx.drain_events():
                         yield event
-                    if plan.action is InteractionAction.SUSPEND:
+                    if plan.kind is InteractionKind.SUSPEND:
                         yield _ev.Suspended(plan.marker)
                         return
-                    if plan.action is InteractionAction.WAIT:
+                    if plan.kind is InteractionKind.WAIT:
                         async for wevent, wresult in plan.waiter:
                             if wevent is not None:
                                 yield wevent
