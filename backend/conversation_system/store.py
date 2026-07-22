@@ -1857,3 +1857,54 @@ def append_compaction_record_and_set_active(
     _hs_double_write_comp(conversation_id, record)
     _hs_double_write_conv(user_id, conversation_id, meta)
     return True
+def apply_flowdoc_auth_meta(
+    redis_client, conv_key: str, conversation: Dict[str, Any], auth_header: str,
+    *, log=None, log_prefix: str = "",
+) -> None:
+    """Flops 登录凭证落进会话 meta（flowdoc_auth_header），供后台/自主 run 无 live header
+    时回退作 FlowDoc 认证（flowdoc_gate.py）。前台工具直接走 live header，不读这里。
+
+    仅 meta 字段，**绝不 save_merged_conversation**——那会把全部消息全量重写（meta-only
+    改动落进 n_in==n_stored 慢路径，加密大会话≈3.3s）。值未变整次跳过写（token 每轮相同，
+    普通对话近乎零成本）。"""
+    if not auth_header:
+        return
+    conversation["flowdoc_auth_header"] = auth_header  # in-memory：本请求工具直接用
+    try:
+        raw = redis_client.get(conv_key)
+        if raw:
+            meta = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
+            if isinstance(meta, dict) and (meta.get("flowdoc_auth_header") or "") != auth_header:
+                meta["flowdoc_auth_header"] = auth_header
+                redis_client.set(conv_key, json.dumps(meta, ensure_ascii=False))
+    except Exception as e:
+        if log is not None:
+            log.warning(f"{log_prefix}flowdoc_auth_header meta-only write failed: {e}")
+
+
+def apply_client_context_meta(
+    redis_client, conv_key: str, conversation: Dict[str, Any], raw_client_ctx: Any,
+    *, log=None, log_prefix: str = "",
+) -> None:
+    """宿主上下文（FlowDoc CoWriter / FlopsWeb 手动 CoWriter）落进会话 meta，进入 system
+    运行时简报。空 dict = 显式清除。
+
+    CoWriter 每轮都带 → 原先无条件 save_merged_conversation 全量重写（加密大会话 ~3s+）。
+    meta-only patch 自带 change-guard：值未变（CoWriter 常态）整次跳过写。"""
+    if raw_client_ctx is None:
+        return
+    from llm_system.prompts import normalize_client_context_payload
+
+    if isinstance(raw_client_ctx, dict) and len(raw_client_ctx) == 0:
+        conversation.pop("client_context", None)  # in-memory：本请求 system 简报用
+        patch_conversation_root_meta(redis_client, conv_key, remove_fields=["client_context"])
+    elif isinstance(raw_client_ctx, dict):
+        norm = normalize_client_context_payload(raw_client_ctx)
+        if norm:
+            conversation["client_context"] = norm
+            patch_conversation_root_meta(redis_client, conv_key, {"client_context": norm})
+        elif log is not None:
+            log.warning(f"{log_prefix}client_context 无效，已忽略")
+    elif log is not None:
+        log.warning(f"{log_prefix}client_context 类型无效，已忽略")
+

@@ -302,6 +302,8 @@ from conversation_system.store import (
     remove_conversation_from_flowtask_folder,
     remove_conversation_from_flowtask_project,
     patch_conversation_root_meta,
+    apply_client_context_meta,
+    apply_flowdoc_auth_meta,
     save_flowtask_folder,
     save_merged_conversation,
     update_root_meta_active_summary_id,
@@ -1055,6 +1057,7 @@ from tools.chat_dispatch import (
 )
 from conversation_system.task_events import (
     _drain_pending_task_events_into_messages,
+    drain_task_events_at_chat_entry,
     _drain_pending_user_injections_into_messages,
     _format_task_event_as_meta_user_content,
 )
@@ -3851,6 +3854,7 @@ from conversation_system.request_keys import (
     agent_is_encrypted,
     conversation_crypto_state,
     resolve_key,
+    unwrap_request_keys,
 )
 from tools.executor_routing import (
     _executor_drain_inflight_for_conversation,
@@ -10172,6 +10176,112 @@ async def _sse_serialize(gen):
         yield item if isinstance(item, str) else to_sse(item)
 
 
+def _open_conversation_session_log(user_id: str, conversation_id: str):
+    """打开该对话的 LLM 会话日志（追加）并挂上 _session_log_file contextvar；失败静默返 None。"""
+    try:
+        user_dir = Path(__file__).resolve().parent / "logs" / "llm_logs" / _sanitize_log_path(user_id)
+        user_dir.mkdir(parents=True, exist_ok=True)
+        f = open(user_dir / (_sanitize_log_path(conversation_id) + ".log"), "a", encoding="utf-8")
+        _session_log_file.set(f)
+        return f
+    except Exception:
+        return None
+
+
+def _sse_response(stream, *, force_kconv: Optional[bytes] = None) -> StreamingResponse:
+    """SSE 出口统一形状。加密对话把每个 chunk 整体加密成 encrypted_chunk（客户端用 K_conv
+    解开还原内层 JSON 分发），明文对话 pass-through。force_kconv 显式带钥 —— contextvar
+    在 worker task 里可能丢，不能依赖环境。"""
+    from conversation_system.sse_crypto import maybe_encrypt_sse_stream
+    return StreamingResponse(
+        maybe_encrypt_sse_stream(stream, force_kconv=force_kconv),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",  # 禁用 nginx 缓冲
+            "Content-Type": "text/event-stream",
+            "Transfer-Encoding": "chunked",
+        },
+    )
+
+
+async def _chat_v2_clear_stale_active_marker(
+    user_id: str, conversation_id: str, key: str, run_id_from_client: str
+) -> None:
+    """订阅端要找的 run 已不存在：根 meta 还挂着这个 run_id 的 active 标记就剥掉并广播。
+
+    纯 meta 操作 —— 原 save_merged_conversation 会全量重写所有消息（加密大会话约 3s+），
+    改 meta-only patch（删字段）。"""
+    if not run_id_from_client:
+        return
+    try:
+        conv_stale = _conversation_store.load(user_id, conversation_id)
+        if (
+            conv_stale
+            and str(conv_stale.get("active_chat_v2_run_id") or "").strip() == run_id_from_client
+        ):
+            patch_conversation_root_meta(
+                redis_client_user, key,
+                remove_fields=["active_chat_v2_run_id", "active_chat_v2_run_started_at"],
+            )
+            await _inbox_sse_notify_conversation_run(user_id, conversation_id, False, run_id=run_id_from_client)
+    except Exception:
+        pass
+
+
+async def _chat_v2_write_active_run_meta(
+    user_id: str, conversation_id: str, key: str, run_id: str, *, internal_resume: bool
+) -> None:
+    """run 起跑后把 active_chat_v2_run_id 写上根 meta。**只改根 meta 字段，绝不用
+    save_merged_conversation**——后者会用此刻 load 的 messages snapshot 重写整个
+    message_order，可能覆盖并发 run 刚 append 的消息（同一对话多 run 并发时丢消息 /
+    悬空 tool_call 的一个直接来源）。
+
+    普通新 run / regenerate / continue_agent：写 run_id + started_at、清未读并广播。
+    internal_resume（reload 后 recovery 续跑）：正常不重写会话级字段；仅当根 meta 的
+    active_chat_v2_run_id 已被剥离（reload 窗口内前端 GET 撞上 interrupted_by_reload
+    被 sanitize 误清落库）时自愈回写，不动原始 started_at —— 否则前端刷新永远拿不到
+    run_id、挂不上正在续跑的 SSE 流。"""
+    try:
+        raw = redis_client_user.get(key)
+        if not raw:
+            return
+        meta = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
+        if not isinstance(meta, dict):
+            return
+        if not internal_resume:
+            had_unread = bool(meta.pop("chat_v2_unread", None))
+            meta["active_chat_v2_run_id"] = run_id
+            meta["active_chat_v2_run_started_at"] = datetime.now().isoformat()
+            redis_client_user.set(key, json.dumps(meta, ensure_ascii=False))
+            await _inbox_sse_notify_conversation_run(user_id, conversation_id, True, run_id=run_id)
+            if had_unread:
+                await _inbox_sse_notify_conversation_unread(user_id, conversation_id, False)
+        elif str(meta.get("active_chat_v2_run_id") or "").strip() != run_id:
+            meta["active_chat_v2_run_id"] = run_id
+            meta.setdefault("active_chat_v2_run_started_at", datetime.now().isoformat())
+            meta.pop("chat_v2_unread", None)
+            redis_client_user.set(key, json.dumps(meta, ensure_ascii=False))
+            await _inbox_sse_notify_conversation_run(user_id, conversation_id, True, run_id=run_id)
+    except Exception:
+        pass
+
+
+def _chat_v2_prelude_chunks(run_id: str, internal_resume: bool) -> list:
+    """订阅流首帧。普通 run：v2_run（给前端可重连的 run_id；旧前端忽略未知事件类型）。
+    internal_resume（重启续跑）：v2_step_rollback —— buffer 里可能有上一进程未写完的
+    partial assistant content，前端应清空未 step_complete 的 partial chunks（避免 LLM
+    重跑后拼接重复；旧前端不识别会显示重复，协议过渡期可接受）。"""
+    if internal_resume:
+        return [
+            f"data: {json.dumps({'type': 'v2_step_rollback', 'run_id': run_id, 'reason': 'reload_resume'}, ensure_ascii=False)}\n\n"
+        ]
+    return [
+        f"data: {json.dumps({'type': 'v2_run', 'run_id': run_id, 'done': False, 'server_version': SERVER_VERSION})}\n\n"
+    ]
+
+
 @app.post("/api/conversations/{conversation_id}/chat_v2")
 async def chat_stream(
     conversation_id: str,
@@ -10200,16 +10310,7 @@ async def chat_stream(
     )
     request_id = uuid.uuid4().hex[:8]
     request_start_time = time.time()
-    session_log_file = None
-    # ── 耗时刻度（RunTimeline 对象；本地名保持别名，下游传参零改动）────────
-    _tl = RunTimeline(enabled=True)  # 所有 chat 请求都开启（普通发送/regenerate/internal_resume）
-    _timing_enabled = _tl.enabled
-    _step_timings = _tl.timings
-    _mark_timing = _tl.mark
-    _compute_ttft_ms = _tl.ttft_ms
-    _compute_thinking_ms = _tl.thinking_ms
-    _compute_text_generation_ms = _tl.text_generation_ms
-    # ──────────────────────────────────────────────────────────────────────
+    _tl = RunTimeline(enabled=True)  # 耗时刻度：所有 chat 请求都开启（普通发送/regenerate/internal_resume）
     # 加密对话用 contextvar 透传 K_conv 给 store.py；这里先 None 占位，让外层 except
     # 能无脑 reference 而不撞 NameError（异常可能发生在 K_conv 初始化之前的任何点）
     _kconv_token = None
@@ -10221,15 +10322,7 @@ async def chat_stream(
     # 本请求登记进 _inflight_run_keys 的 run_id（None=未登记）；供异常早抛时清理，避免泄漏内存登记。
     # 仅在「未 spawn worker 就出错」时由 except 清；正常 spawn 后由 worker 终态清，故 except 里要判断。
     _inflight_registered_rid: Optional[str] = None
-    try:
-        base_dir = Path(__file__).resolve().parent / "logs" / "llm_logs"
-        user_dir = base_dir / _sanitize_log_path(user_id)
-        user_dir.mkdir(parents=True, exist_ok=True)
-        session_log_path = user_dir / (_sanitize_log_path(conversation_id) + ".log")
-        session_log_file = open(session_log_path, "a", encoding="utf-8")
-        _session_log_file.set(session_log_file)
-    except Exception:
-        pass
+    session_log_file = _open_conversation_session_log(user_id, conversation_id)
     try:
         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} ========== 收到聊天请求 ==========")
         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 用户ID: {user_id}, 对话ID: {conversation_id}")
@@ -10259,102 +10352,30 @@ async def chat_stream(
             logger.error(f"[{request_id}] {get_time_offset(request_start_time)} 对话不存在: {conversation_id}")
             raise HTTPException(status_code=404, detail="Conversation not found")
 
-        # 加密对话/加密 agent 的每请求密钥解包（见 conversation_system/request_keys）。
-        # 零知识：服务端不持钥，K_conv / K_agent 由客户端用传输公钥包好带上来，当场解开
-        # 放进 contextvar，供本请求生命周期内的读写使用，finally 还原。
-        from conversation_system.crypto_context import (
-            get_active_kagent, get_active_kconv, set_active_kagent, set_active_kconv,
+        # 每请求密钥解包（conversation_system/request_keys）：零知识 —— 服务端不持钥，
+        # K_conv / K_agent 由客户端用传输公钥包好带上来，当场解开放进 contextvar，
+        # 本请求生命周期内使用，finally 还原。判断不出加密状态一律 503 拒绝。
+        from agentf_system.storage import _agent_record_key
+        _kconv_bytes, _kagent_bytes, _kconv_token, _kagent_token = unwrap_request_keys(
+            conv_raw_meta=redis_client_user.get(key),
+            body=_req.body,
+            internal_resume=internal_resume,
+            load_agent_raw=lambda aid: redis_client_user.get(_agent_record_key(user_id, aid)),
+            log=logger,
+            log_prefix=f"[{request_id}] ",
+            mark_kconv_ready=lambda: _tl.mark("kconv_ready"),
         )
-        from data_crypto.transport import decrypt_with_transport_priv
 
-        try:
-            _conv_encrypted_flag, _bound_agent_id_for_crypto = conversation_crypto_state(
-                redis_client_user.get(key)
-            )
-        except CryptoStateUnknown as e:
-            # 判断不出是否加密时**拒绝**：当成未加密会把这一轮的消息以明文写进加密对话，
-            # 那是不可逆的 —— 密文明文混在同一场对话里，之后既解不出统一视图，也说不清
-            # 哪些内容曾以明文存在过。用户重试一次的代价小得多。
-            logger.error(f"[{request_id}] 无法确认对话加密状态: {e}")
-            raise HTTPException(status_code=503, detail=f"无法确认对话加密状态，请重试：{e}")
-
-        if _conv_encrypted_flag:
-            try:
-                # internal_resume（恢复流程 self-call）body 里没有 wire —— 上一进程把
-                # K_conv 暂存进 kernel keystash，恢复流程已取出并 set 进 contextvar。
-                _kconv_bytes = resolve_key(
-                    label="K_conv",
-                    wire_b64=_req.body.get("k_conv_wire"),
-                    existing=get_active_kconv() if internal_resume else None,
-                    decrypt=decrypt_with_transport_priv,
-                )
-            except KeyUnwrapError as e:
-                raise HTTPException(status_code=400, detail=str(e))
-            _kconv_token = set_active_kconv(_kconv_bytes)
-        _mark_timing("kconv_ready")
-
-        # K_agent 与 K_conv 独立：per-agent 长期密钥，多场对话共用同一把。
-        if _bound_agent_id_for_crypto:
-            from agentf_system.storage import _agent_record_key
-            try:
-                _agent_encrypted = agent_is_encrypted(
-                    redis_client_user.get(_agent_record_key(user_id, _bound_agent_id_for_crypto))
-                )
-            except CryptoStateUnknown as e:
-                logger.error(f"[{request_id}] 无法确认 agent 加密状态: {e}")
-                raise HTTPException(status_code=503, detail=f"无法确认 agent 加密状态，请重试：{e}")
-            if _agent_encrypted:
-                try:
-                    _kagent_bytes = resolve_key(
-                        label="K_agent",
-                        wire_b64=_req.body.get("k_agent_wire"),
-                        existing=get_active_kagent() if internal_resume else None,
-                        decrypt=decrypt_with_transport_priv,
-                    )
-                except KeyUnwrapError as e:
-                    raise HTTPException(status_code=400, detail=str(e))
-                _kagent_token = set_active_kagent(_kagent_bytes)
-
-        _msg_nonempty = _req.msg_nonempty
         _intent = _req.intent
         if not _intent.starts_execution:
+            # 接流分支：不改历史、不起 run —— 找到正在跑的 run 挂上订阅流即返回。
             run = await _chat_v2_get_run(user_id, conversation_id, run_id_from_client)
             if run is None:
-                if run_id_from_client:
-                    try:
-                        conv_stale = _conversation_store.load(user_id, conversation_id)
-                        if (
-                            conv_stale
-                            and str(conv_stale.get("active_chat_v2_run_id") or "").strip() == run_id_from_client
-                        ):
-                            # 清 stale active run 标记是纯 meta 操作；原 save_merged_conversation 会
-                            # 全量重写所有消息（加密大会话约 3s+）。改 meta-only patch（删字段）。
-                            patch_conversation_root_meta(
-                                redis_client_user, key,
-                                remove_fields=["active_chat_v2_run_id", "active_chat_v2_run_started_at"],
-                            )
-                            await _inbox_sse_notify_conversation_run(user_id, conversation_id, False, run_id=run_id_from_client)
-                    except Exception:
-                        pass
+                await _chat_v2_clear_stale_active_marker(user_id, conversation_id, key, run_id_from_client)
                 raise HTTPException(status_code=404, detail="chat_v2 run not found")
-            from conversation_system.sse_crypto import maybe_encrypt_sse_stream as _maybe_enc_sse_sub
-            _force_kconv_sub = None
-            if _kconv_token is not None:
-                from conversation_system.crypto_context import get_active_kconv as _gk_sub
-                _force_kconv_sub = _gk_sub()
-            return StreamingResponse(
-                _maybe_enc_sse_sub(
-                    _chat_v2_subscribe_stream(run, replay_from=max(0, replay_from)),
-                    force_kconv=_force_kconv_sub,
-                ),
-                media_type="text/event-stream",
-                headers={
-                    "Cache-Control": "no-cache, no-transform",
-                    "Connection": "keep-alive",
-                    "X-Accel-Buffering": "no",
-                    "Content-Type": "text/event-stream",
-                    "Transfer-Encoding": "chunked",
-                },
+            return _sse_response(
+                _chat_v2_subscribe_stream(run, replay_from=max(0, replay_from)),
+                force_kconv=_kconv_bytes,
             )
 
         # 组合合法性（400 序列与文案在 ChatRequest.validate，逐条与历史内联同序同文）
@@ -10384,57 +10405,23 @@ async def chat_stream(
             raise HTTPException(status_code=404, detail="Conversation not found")
         conversation = dict(_ksession.meta)
         conversation["messages"] = _ksession.messages
-        _mark_timing("load_done")
+        _tl.mark("load_done")
         # 本条请求开始前的累计 token（本请求结束后会与 usage_session 合并写入 usage_stats）
         usage_stats_at_request_start = conversation.get("usage_stats")
-        # Flops 与 FlowDoc 用户系统互通：用当前请求的 Flops 登录凭证作为 FlowDoc 认证，供本流内工具调用使用。
-        # 前台工具调用直接走 live header（_get_flowdoc_config(flops_authorization=...)）；这里落进 meta 仅供
-        # 后台/自主 run 无 live header 时回退读取（flowdoc_gate.py）。每条对话每轮都设、与 FlowDoc 是否被用无关。
+        # Flops↔FlowDoc 用户系统互通：本请求登录凭证落 meta，供后台/自主 run 回退认证
+        # （前台工具直接走 live header；见 store.apply_flowdoc_auth_meta 注释）。
         flops_auth = authorization
-        if flops_auth:
-            conversation["flowdoc_auth_header"] = flops_auth  # in-memory：本请求工具直接用
-            # 仅 meta 字段，**不用 save_merged_conversation**——那条会把全部消息走 _write_messages 全量重写
-            # （meta-only 改动落进 n_in==n_stored 慢路径，2576 条≈3.3s）。照 11878 同款模式直接补丁根 meta key；
-            # token 每轮相同，值未变则整次写跳过 → 普通对话近乎零成本。
-            try:
-                _raw_fd_meta = redis_client_user.get(key)
-                if _raw_fd_meta:
-                    _fd_meta = json.loads(
-                        _raw_fd_meta.decode("utf-8") if isinstance(_raw_fd_meta, bytes) else _raw_fd_meta
-                    )
-                    if isinstance(_fd_meta, dict) and (_fd_meta.get("flowdoc_auth_header") or "") != flops_auth:
-                        _fd_meta["flowdoc_auth_header"] = flops_auth
-                        redis_client_user.set(key, json.dumps(_fd_meta, ensure_ascii=False))
-            except Exception as _fd_err:
-                logger.warning(f"[{request_id}] flowdoc_auth_header meta-only write failed: {_fd_err}")
-        _mark_timing("flowdoc_save_done")
+        apply_flowdoc_auth_meta(
+            redis_client_user, key, conversation, flops_auth,
+            log=logger, log_prefix=f"[{request_id}] ",
+        )
+        _tl.mark("flowdoc_save_done")
 
-        # 可选：宿主上下文（FlowDoc CoWriter / 未来 FlopsWeb 手动 CoWriter），写入会话并进入 system 运行时简报
-        _raw_client_ctx = _req.body.get("client_context")
-        if _raw_client_ctx is not None:
-            # client_context 是纯 meta 字段，但 CoWriter 每轮都带 → 原先无条件 save_merged_conversation
-            # 把全部消息全量重写（加密大会话 ~3s+）。改 meta-only patch：helper 自带 change-guard，
-            # 值未变（CoWriter 常态）整次跳过写，普通对话近乎零成本。
-            if isinstance(_raw_client_ctx, dict) and len(_raw_client_ctx) == 0:
-                conversation.pop("client_context", None)  # in-memory：本请求 system 简报用
-                patch_conversation_root_meta(
-                    redis_client_user, key, remove_fields=["client_context"]
-                )
-            elif isinstance(_raw_client_ctx, dict):
-                _norm_cc = normalize_client_context_payload(_raw_client_ctx)
-                if _norm_cc:
-                    conversation["client_context"] = _norm_cc
-                    patch_conversation_root_meta(
-                        redis_client_user, key, {"client_context": _norm_cc}
-                    )
-                else:
-                    logger.warning(
-                        f"[{request_id}] {get_time_offset(request_start_time)} client_context 无效，已忽略"
-                    )
-            else:
-                logger.warning(
-                    f"[{request_id}] {get_time_offset(request_start_time)} client_context 类型无效，已忽略"
-                )
+        # 可选：宿主上下文（FlowDoc CoWriter / FlopsWeb 手动 CoWriter）→ meta + system 运行时简报
+        apply_client_context_meta(
+            redis_client_user, key, conversation, _req.body.get("client_context"),
+            log=logger, log_prefix=f"[{request_id}] {get_time_offset(request_start_time)} ",
+        )
 
         # 内部自起 run（background_trigger / resume_user_interaction）：body 不带 run_id → 空 run_id 回退到
         # latest run，若它恰好 is_active 会被下面的 409 挡死（resume 续起一直不执行的真凶；background_trigger
@@ -10461,7 +10448,7 @@ async def chat_stream(
             conversation_id=conversation_id,
             log=logger,
             log_prefix=lambda: f"[{request_id}] {get_time_offset(request_start_time)} ",
-            mark_timing=_mark_timing,
+            mark_timing=_tl.mark,
         )
         messages = _contrib.messages
         inject_zwsp_user_for_llm = _contrib.inject_zwsp_user_for_llm
@@ -10497,7 +10484,7 @@ async def chat_stream(
         )
         _tools_cc = _tools_sizes[0] if _tools_sizes else 0
         _tools_tok = _tools_sizes[1] if _tools_sizes else None
-        _mark_timing("estimates_done")
+        _tl.mark("estimates_done")
         # repair 是纯 CPU（_compute_tool_tiers + suffix 计数 over in-memory messages），同步阻塞；
         # 丢线程池。就地改 conversation（active_context_summary_id），await 期间主协程挂起、无并发改。
         _cc_dirty = await asyncio.to_thread(
@@ -10546,29 +10533,13 @@ async def chat_stream(
         await _hooks.schedule_compaction_pre_loop()
         messages = conversation.get("messages", messages)
 
-        # Drain 后台任务完成事件：从上一回合到现在，这台执行端 / 这个会话累积的所有 task_finished
-        # 都按发生顺序变为 isMeta user 消息追加到 messages。模型在下一次 LLM call 即可看到。
-        # resume_user_interaction 跳过：要保住 messages 尾部那条带未应答 tool_calls 的 assistant
-        # 消息（step-0 重入据此定位），task 事件留到工具循环边界再 drain。
-        try:
-            _drained_at_entry = [] if resume_user_interaction else _drain_pending_task_events_into_messages(
-                user_id, conversation_id, messages,
-                # 自主 run：这些 task_event 自己起了 run → 触发；普通请求里它们被卷进
-                # 用户/续跑的 run → 穿插（默认）。
-                arrival="trigger" if background_trigger else "injection",
-            )
-            if _drained_at_entry:
-                conversation["messages"] = messages
-                conversation["updated_at"] = datetime.now().isoformat()
-                _conversation_store.save(user_id, conversation_id, conversation)
-                logger.info(
-                    f"[{request_id}] {get_time_offset(request_start_time)} "
-                    f"drained {len(_drained_at_entry)} task_event(s) at chat entry"
-                )
-        except Exception as _drain_err:
-            logger.warning(
-                f"[{request_id}] drain task_events at chat entry failed: {_drain_err}"
-            )
+        # Drain 后台任务完成事件 → isMeta user 消息（conversation_system/task_events）
+        drain_task_events_at_chat_entry(
+            user_id=user_id, conversation_id=conversation_id,
+            messages=messages, conversation=conversation, store=_conversation_store,
+            resume_user_interaction=resume_user_interaction, background_trigger=background_trigger,
+            log_prefix=lambda: f"[{request_id}] {get_time_offset(request_start_time)} ",
+        )
 
 
         # to_thread：build_llm_messages 是发 LLM 前最重的同步 CPU 块（内含 repair 第 2 遍 +
@@ -10585,7 +10556,7 @@ async def chat_stream(
         )
         if inject_zwsp_user_for_llm:
             llm_messages = list(llm_messages) + [{"role": "user", "content": "\u200b"}]
-        _mark_timing("llm_messages_done")
+        _tl.mark("llm_messages_done")
         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 准备发送给LLM的消息数量: {len(llm_messages)}")
         # 本次用户发送/重新回答对应的单次 run id（与 chat_v2 的 v2_run 一致，并写入 usage_runs）
         # internal_resume：复用上一进程被中断时的旧 run_id，让前端 subscribe_only 能续上原 buffer。
@@ -10747,15 +10718,15 @@ async def chat_stream(
                     runner=_flops_runner,
                     _assistant_with_reasoning_ref=_assistant_with_reasoning_ref,
                     _bound_agent=_bound_agent,
-                    _compute_text_generation_ms=_compute_text_generation_ms,
-                    _compute_thinking_ms=_compute_thinking_ms,
-                    _compute_ttft_ms=_compute_ttft_ms,
+                    _compute_text_generation_ms=_tl.text_generation_ms,
+                    _compute_thinking_ms=_tl.thinking_ms,
+                    _compute_ttft_ms=_tl.ttft_ms,
                     _hooks=_hooks,
                     _ks=_ks,
-                    _mark_timing=_mark_timing,
+                    _mark_timing=_tl.mark,
                     _primary_cc=_primary_cc,
-                    _step_timings=_step_timings,
-                    _timing_enabled=_timing_enabled,
+                    _step_timings=_tl.timings,
+                    _timing_enabled=_tl.enabled,
                     _tools_cc=_tools_cc,
                     _tts_synth=_tts_synth,
                     active_device_id=active_device_id,
@@ -10891,18 +10862,7 @@ async def chat_stream(
             # emit 进内核 run）；HTTP 侧 _chat_v2_subscribe_stream 经 run.subscribe(
             # from_cursor=replay_from) 只读订阅。合并与 Redis 落盘单点收在
             # PersistingChatV2Coalescer —— 内核 log 与跨进程 buffer 同源同游标。
-            if internal_resume:
-                # 重启续跑：buffer 里可能有上一进程未写完的 partial assistant content。前端识别此事件后
-                # 应清空当前 step 还没 step_complete 的 partial chunks（避免 LLM 重跑后内容拼接重复）。
-                # 旧前端不识别会显示重复内容，视觉可接受作为协议过渡期表现。
-                _prelude_chunks = [
-                    f"data: {json.dumps({'type': 'v2_step_rollback', 'run_id': run_id, 'reason': 'reload_resume'}, ensure_ascii=False)}\n\n"
-                ]
-            else:
-                # 给前端一个可重连的 run_id；旧前端会忽略未知事件类型。
-                _prelude_chunks = [
-                    f"data: {json.dumps({'type': 'v2_run', 'run_id': run_id, 'done': False, 'server_version': SERVER_VERSION})}\n\n"
-                ]
+            _prelude_chunks = _chat_v2_prelude_chunks(run_id, internal_resume)
 
             # 注意：K_conv / K_agent **不再在此处（run 创建时）写入 keystash** —— 那样密钥整个 run
             # 期间都躺在 kernel keyring 里，泄露面过大。改为运行期只放进程内存（_inflight_run_keys，
@@ -10952,84 +10912,17 @@ async def chat_stream(
                 _chat_v2_latest_run[(user_id, conversation_id)] = run_id
                 await _chat_v2_cleanup_locked(user_id, conversation_id)
 
-            if not internal_resume:
-                # 普通新 run / regenerate / continue_agent：写 active_chat_v2_run_id 与时间戳。
-                # **只改根 meta 字段，绝不用 save_merged_conversation**——后者会用此刻 load 的 messages
-                # snapshot 重写整个 message_order，可能覆盖掉并发 run 刚 append 的消息（这正是同一对话多
-                # run 并发时丢消息 / 悬空 tool_call 的一个直接来源；与 pop_root_meta_skill_user_injection
-                # 同款 meta-only 模式，那里的注释已点破此坑）。key 即会话根 meta key。
-                try:
-                    _raw_meta = redis_client_user.get(key)
-                    if _raw_meta:
-                        _meta = json.loads(_raw_meta.decode("utf-8") if isinstance(_raw_meta, bytes) else _raw_meta)
-                        if isinstance(_meta, dict):
-                            _had_unread = bool(_meta.pop("chat_v2_unread", None))
-                            _meta["active_chat_v2_run_id"] = run_id
-                            _meta["active_chat_v2_run_started_at"] = datetime.now().isoformat()
-                            redis_client_user.set(key, json.dumps(_meta, ensure_ascii=False))
-                            await _inbox_sse_notify_conversation_run(user_id, conversation_id, True, run_id=run_id)
-                            if _had_unread:
-                                await _inbox_sse_notify_conversation_unread(user_id, conversation_id, False)
-                except Exception:
-                    pass
-            else:
-                # internal_resume（reload 后 recovery 续跑）：正常不重写会话级字段。但若根 meta 上的
-                # active_chat_v2_run_id 已被剥离（reload 窗口内前端 GET 撞上 interrupted_by_reload
-                # 被 sanitize 误清并落库——见 _chat_v2_sanitize_conversation_payload 的旧判据），这里
-                # 自愈回写，否则前端刷新永远拿不到 run_id、挂不上正在续跑的 SSE 流。仅在缺失/不一致时
-                # 补写，不动 started_at（保留原始起跑时间）。同款 meta-only 写，绝不 save_merged。
-                try:
-                    _raw_meta = redis_client_user.get(key)
-                    if _raw_meta:
-                        _meta = json.loads(_raw_meta.decode("utf-8") if isinstance(_raw_meta, bytes) else _raw_meta)
-                        if isinstance(_meta, dict) and str(_meta.get("active_chat_v2_run_id") or "").strip() != run_id:
-                            _meta["active_chat_v2_run_id"] = run_id
-                            _meta.setdefault("active_chat_v2_run_started_at", datetime.now().isoformat())
-                            _meta.pop("chat_v2_unread", None)
-                            redis_client_user.set(key, json.dumps(_meta, ensure_ascii=False))
-                            await _inbox_sse_notify_conversation_run(user_id, conversation_id, True, run_id=run_id)
-                except Exception:
-                    pass
-
-            # 加密对话：SSE 出口包一层 —— 每个 chunk 整体加密成 encrypted_chunk；
-            # 客户端用 K_conv 解开后还原内层 JSON 分发。明文 conv 时是 pass-through。
-            from conversation_system.sse_crypto import maybe_encrypt_sse_stream
-            # contextvar 在 worker_task 里可能丢；显式抓本请求的 K_conv 兜底
-            _force_kconv = None
-            if _kconv_token is not None:
-                from conversation_system.crypto_context import get_active_kconv as _gk
-                _force_kconv = _gk()
-            return StreamingResponse(
-                maybe_encrypt_sse_stream(
-                    _chat_v2_subscribe_stream(run, replay_from=max(0, replay_from)),
-                    force_kconv=_force_kconv,
-                ),
-                media_type="text/event-stream",
-                headers={
-                    "Cache-Control": "no-cache, no-transform",
-                    "Connection": "keep-alive",
-                    "X-Accel-Buffering": "no",  # 禁用 nginx 缓冲
-                    "Content-Type": "text/event-stream",
-                    "Transfer-Encoding": "chunked",
-                },
+            await _chat_v2_write_active_run_meta(
+                user_id, conversation_id, key, run_id, internal_resume=internal_resume
             )
 
-        from conversation_system.sse_crypto import maybe_encrypt_sse_stream as _maybe_enc_sse
-        _force_kconv_legacy = None
-        if _kconv_token is not None:
-            from conversation_system.crypto_context import get_active_kconv as _gk2
-            _force_kconv_legacy = _gk2()
-        return StreamingResponse(
-            _maybe_enc_sse(_sse_serialize(generate_response()), force_kconv=_force_kconv_legacy),
-            media_type="text/event-stream",
-            headers={
-                "Cache-Control": "no-cache, no-transform",
-                "Connection": "keep-alive",
-                "X-Accel-Buffering": "no",  # 禁用 nginx 缓冲
-                "Content-Type": "text/event-stream",
-                "Transfer-Encoding": "chunked",
-            },
-        )
+            return _sse_response(
+                _chat_v2_subscribe_stream(run, replay_from=max(0, replay_from)),
+                force_kconv=_kconv_bytes,
+            )
+
+        # 旧版（非 chat_v2）直连出口：执行就在 SSE 生成器里跑，订阅者断线即执行中断
+        return _sse_response(_sse_serialize(generate_response()), force_kconv=_kconv_bytes)
     except BaseException:
         _session_log_file.set(None)
         if session_log_file is not None:
