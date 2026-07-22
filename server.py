@@ -10096,25 +10096,6 @@ async def chat_stream(
         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} ========== 收到聊天请求 ==========")
         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 用户ID: {user_id}, 对话ID: {conversation_id}")
 
-        # _req 已在 HTTP 皮解析（ChatRequest：归一化/七意图/校验/日志）；此处解包成
-        # 既有局部名供下游沿用（端点塌缩推进中，下游收敛后解包块随之消失）。
-        raw_client_message = _req.raw_client_message
-        flops_attachment_meta = _req.attachments
-        flops_refs_meta = _req.refs
-        message = _req.message
-        regenerate = _req.regenerate
-        continue_agent = _req.continue_agent
-        internal_resume_run_id = _req.internal_resume_run_id
-        internal_resume = _req.internal_resume
-        background_trigger = _req.background_trigger
-        resume_user_interaction = _req.resume_user_interaction
-        request_device_id = _req.request_device_id
-        active_device_id = _req.active_device_id
-        subscribe_only = _req.subscribe_only
-        thinking_strength_request = _req.thinking_strength
-        run_id_from_client = _req.run_id_from_client
-        replay_from = _req.replay_from
-
         key = f"conversation:{user_id}:{conversation_id}"
         if not redis_client_user.exists(key):
             logger.error(f"[{request_id}] {get_time_offset(request_start_time)} 对话不存在: {conversation_id}")
@@ -10127,22 +10108,21 @@ async def chat_stream(
         _kconv_bytes, _kagent_bytes, _kconv_token, _kagent_token = unwrap_request_keys(
             conv_raw_meta=redis_client_user.get(key),
             body=_req.body,
-            internal_resume=internal_resume,
+            internal_resume=_req.internal_resume,
             load_agent_raw=lambda aid: redis_client_user.get(_agent_record_key(user_id, aid)),
             log=logger,
             log_prefix=f"[{request_id}] ",
             mark_kconv_ready=lambda: _tl.mark("kconv_ready"),
         )
 
-        _intent = _req.intent
-        if not _intent.starts_execution:
+        if not _req.intent.starts_execution:
             # 接流分支：不改历史、不起 run —— 找到正在跑的 run 挂上订阅流即返回。
-            run = await _chat_v2_get_run(user_id, conversation_id, run_id_from_client)
+            run = await _chat_v2_get_run(user_id, conversation_id, _req.run_id_from_client)
             if run is None:
-                await _chat_v2_clear_stale_active_marker(user_id, conversation_id, key, run_id_from_client)
+                await _chat_v2_clear_stale_active_marker(user_id, conversation_id, key, _req.run_id_from_client)
                 raise HTTPException(status_code=404, detail="chat_v2 run not found")
             return _sse_response(
-                _chat_v2_subscribe_stream(run, replay_from=max(0, replay_from)),
+                _chat_v2_subscribe_stream(run, replay_from=max(0, _req.replay_from)),
                 force_kconv=_kconv_bytes,
             )
 
@@ -10178,9 +10158,8 @@ async def chat_stream(
         usage_stats_at_request_start = conversation.get("usage_stats")
         # Flops↔FlowDoc 用户系统互通：本请求登录凭证落 meta，供后台/自主 run 回退认证
         # （前台工具直接走 live header；见 store.apply_flowdoc_auth_meta 注释）。
-        flops_auth = authorization
         apply_flowdoc_auth_meta(
-            redis_client_user, key, conversation, flops_auth,
+            redis_client_user, key, conversation, authorization,
             log=logger, log_prefix=f"[{request_id}] ",
         )
         _tl.mark("flowdoc_save_done")
@@ -10196,13 +10175,12 @@ async def chat_stream(
         # 触发时通常无 active run 才没暴露）。这俩本就要新起 run（spawner 已基于 active_chat_v2_run_id precheck、
         # 挂起轮的 run 也已 return→finish），故只对「普通外部请求」做 active-run 检查，internal self-call 不进
         # 此分支、自动跳过 latest-run 409。
-        if not background_trigger and not resume_user_interaction:
-            existing_run = await _chat_v2_get_run(user_id, conversation_id, run_id_from_client)
+        if not _req.background_trigger and not _req.resume_user_interaction:
+            existing_run = await _chat_v2_get_run(user_id, conversation_id, _req.run_id_from_client)
             if existing_run is not None and await existing_run.is_active():
                 raise HTTPException(status_code=409, detail="A chat_v2 run is already active for this conversation")
-        cancel_key = get_conversation_cancel_key(user_id, conversation_id)
         # 新一轮请求开始时清理旧取消标记
-        redis_client_user.delete(cancel_key)
+        redis_client_user.delete(get_conversation_cancel_key(user_id, conversation_id))
         # 贡献落位（端点塌缩第 2 项）：四类改写历史的意图（新消息/重答/继续/续跑）
         # 全部收进 conversation_system.contribution —— 截断/编辑/落库策略、ZWSP 注入
         # 判定、continue→regenerate 转换（就地改写 _req 与 request dict）都在那边。
@@ -10218,17 +10196,12 @@ async def chat_stream(
             log_prefix=lambda: f"[{request_id}] {get_time_offset(request_start_time)} ",
             mark_timing=_tl.mark,
         )
-        messages = _contrib.messages
-        inject_zwsp_user_for_llm = _contrib.inject_zwsp_user_for_llm
-        stream_initial_title = _contrib.stream_initial_title
-        regenerate = _contrib.regenerate
-        continue_agent = _contrib.continue_agent
 
         # （pre-loop 装配 —— 逻辑 agent 解析 / 压缩估算与 repair / RunLifecycleHooks /
         #   入口 drain / llm_messages 投影 —— 已随 emit 翻转收进 FlopsRunner._generate_events。）
         # 本次用户发送/重新回答对应的单次 run id（与 chat_v2 的 v2_run 一致，并写入 usage_runs）
         # internal_resume：复用上一进程被中断时的旧 run_id，让前端 subscribe_only 能续上原 buffer。
-        chat_run_id = internal_resume_run_id if internal_resume else uuid.uuid4().hex
+        chat_run_id = _req.internal_resume_run_id if _req.internal_resume else uuid.uuid4().hex
 
         # 加密对话：把本 run 的 K_conv/K_agent 登记进进程内存表（不进 keystash）。登记点在前奏
         # （load+解密+投影）之前，确保「还在驱动中」的 run 也能被 SIGTERM flush 拿到。续起路径
@@ -10252,7 +10225,7 @@ async def chat_stream(
         # ── 本轮 Runner 的请求级装配参数（emit 翻转后 generate_response 消亡，
         #    事件流生成即 FlopsRunner._generate_events；chat_v2 / 旧版直连共用）──
         _attach_kwargs = dict(
-            background_trigger=background_trigger,
+            background_trigger=_req.background_trigger,
             inject_zwsp_user_for_llm=_contrib.inject_zwsp_user_for_llm,
             _compute_text_generation_ms=_tl.text_generation_ms,
             _compute_thinking_ms=_tl.thinking_ms,
@@ -10261,26 +10234,26 @@ async def chat_stream(
             _step_timings=_tl.timings,
             _timing_enabled=_tl.enabled,
             _tts_synth=_tts_synth,
-            active_device_id=active_device_id,
+            active_device_id=_req.active_device_id,
             chat_run_id=chat_run_id,
             client_ip=client_ip,
-            continue_agent=continue_agent,
+            continue_agent=_contrib.continue_agent,
             conversation=conversation,
             conversation_id=conversation_id,
-            flops_auth=flops_auth,
+            flops_auth=authorization,
             is_cancelled=lambda: is_conversation_cancelled(user_id, conversation_id),
             key=key,
             max_steps=MAX_STEPS,
-            messages=messages,
-            regenerate=regenerate,
+            messages=_contrib.messages,
+            regenerate=_contrib.regenerate,
             request=_req.body,
             request_start_time=request_start_time,
-            resume_user_interaction=resume_user_interaction,
+            resume_user_interaction=_req.resume_user_interaction,
             session_log_file=session_log_file,
             session_log_var=_session_log_file,
             sse_serialize=_sse_serialize,
-            stream_initial_title=stream_initial_title,
-            thinking_strength_request=thinking_strength_request,
+            stream_initial_title=_contrib.stream_initial_title,
+            thinking_strength_request=_req.thinking_strength,
             usage_stats_at_request_start=usage_stats_at_request_start,
             user_id=user_id,
         )
@@ -10290,7 +10263,7 @@ async def chat_stream(
         # 内核 run）；HTTP 侧 _chat_v2_subscribe_stream 经 run.subscribe(
         # from_cursor=replay_from) 只读订阅。
         run_id = chat_run_id
-        _prelude_chunks = _chat_v2_prelude_chunks(run_id, internal_resume)
+        _prelude_chunks = _chat_v2_prelude_chunks(run_id, _req.internal_resume)
 
         # 注意：K_conv / K_agent **不再在此处（run 创建时）写入 keystash** —— 那样密钥整个 run
         # 期间都躺在 kernel keyring 里，泄露面过大。改为运行期只放进程内存（_inflight_run_keys，
@@ -10342,11 +10315,11 @@ async def chat_stream(
         run.conversation_id = conversation_id
 
         await _chat_v2_write_active_run_meta(
-            user_id, conversation_id, key, run_id, internal_resume=internal_resume
+            user_id, conversation_id, key, run_id, internal_resume=_req.internal_resume
         )
 
         return _sse_response(
-            _chat_v2_subscribe_stream(run, replay_from=max(0, replay_from)),
+            _chat_v2_subscribe_stream(run, replay_from=max(0, _req.replay_from)),
             force_kconv=_kconv_bytes,
         )
 
