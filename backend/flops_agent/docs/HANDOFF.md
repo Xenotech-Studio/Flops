@@ -102,8 +102,13 @@
         metadata 格式化归模块（6 工厂参消失）、assistant/try_continue 真捕获
         迁工厂、计时四闭包 → `RunTimeline` 对象。generate_response 只剩
         pre-loop 帧 + 循环驱动 + 错误归类。
-        **剩**：Phase B 状态键与 per-step 键溶 self（工厂 ~100 处 `_ks[...]`）、
-        闭包体变方法体、`run_events` 翻 emit（**先双点录基准**）、registry 退役。
+      - ✅ Phase B（`6bfc8ae`）：87 个 scratch 字符串键溶为 Runner 实例属性
+        （`_init_chat_state()` 一处声明；staging 函数带 runner 参；三处
+        `_ks.update` 展开；`_block_wait` 动态键改 getattr + presence 默认）。
+        scratch 仅剩 dispatch 适配器共享三键（acc_partial/_tool_started_at/
+        tool_domains_current），随 emit 翻转溶解。
+        **剩**：闭包体变方法体（工厂消亡）、`run_events` 翻 emit
+        （**先双点录基准**）、registry 退役。
       - ✅ 周边收编（`f1ca0f2`）：chat_stream 885→667 行 —— 密钥解包整段 →
         `request_keys.unwrap_request_keys`；flowdoc 凭证/client_context 两段
         meta patch → store；入口 drain → task_events；SSE 出口三处 →
