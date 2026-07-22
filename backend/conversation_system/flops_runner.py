@@ -1065,6 +1065,10 @@ class FlopsRunner(Runner):
                 llm_messages=self.llm_messages,
             )
             self.agent_ctx = agent_ctx
+            if self.run is not None and _executor_inflight_cancel is not None:
+                # 打断传播到在途工具执行：stop 生效即对执行端下发 cancel_tool。
+                _uid, _cid = self.user_id, self.conversation_id
+                self.run.on_stop(lambda: _executor_inflight_cancel(_uid, _cid))
 
             async def _cancel_check() -> bool:
                 # 打断入口只有 run.stop() 一个（RUN_UNIFICATION §1 修订）：store 里的
@@ -3276,6 +3280,17 @@ class FlopsRunner(Runner):
 
 
 __all__ = ["FlopsRunner"]
+
+# 执行端在途任务喊停（WS 传输是宿主部署事实）：startup 经 setter 注入。
+# run.stop() 生效时经 Run.on_stop 触发 —— 检查点轮询只能停在边界，用户机器上
+# 正在跑的子进程需要有人当场去 terminate（RUN_UNIFICATION §1 修订第 3 条）。
+_executor_inflight_cancel: Any = None
+
+
+def set_executor_inflight_cancel(fn: Any) -> None:
+    global _executor_inflight_cancel
+    _executor_inflight_cancel = fn
+
 
 # 侧栏刷新通知（进程内 SSE 基础设施在宿主）：startup 经 setter 注入。
 _sidebar_refresh_notifier: Any = None
