@@ -97,7 +97,7 @@ class _ScriptedLLM:
                             _srv.get_conversation_cancel_key(_ctx["user_id"], _ctx["conversation_id"]),
                             "1", ex=30,
                         )
-                        _run_obj = _srv._chatv2_kernel_runtime.runs.find(_ctx["conversation_id"])
+                        _run_obj = _srv.runtime.runs.find(_ctx["conversation_id"])
                         if _run_obj is not None:
                             await _run_obj.stop()
                     continue
