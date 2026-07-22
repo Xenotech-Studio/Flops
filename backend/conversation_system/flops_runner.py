@@ -104,11 +104,24 @@ from .store import pending_send_queue_key, pop_send_queue_head
 from .task_events import send_queue_trigger_sse, task_event_injection_sse
 from .interrupt_helpers import set_pending_user_interaction
 from usage_system.metering import (
+    ConversationUsageTracker,
     build_llm_call_meta,
     extract_context_cache_stats_from_usage,
     parse_usage_from_chunk_or_response,
+    reset_conversation_usage_tracker,
+    set_conversation_usage_tracker,
     stream_extra_kwargs_for_usage,
 )
+from flops_agent.context import AgentContext
+from llm_system import error_reporting as _err_report
+try:
+    from common.proxy_config import llm_proxy_env_for_model
+except Exception:
+    class llm_proxy_env_for_model:  # type: ignore[no-redef]
+        """proxy_config 不可用时的 no-op 兜底（与 server 同款）。"""
+        def __init__(self, _model_id: str): ...
+        def __enter__(self): return self
+        def __exit__(self, *_a): return None
 from flops_agent.loop import (
     _STREAM_END,
     _StreamAccumulator,
@@ -117,7 +130,7 @@ from flops_agent.loop import (
     _result_to_content,
     _tc_to_openai,
 )
-from llm_system.auxiliary_model import get_litellm_model_and_kwargs
+from llm_system.auxiliary_model import get_litellm_api_key, get_litellm_model_and_kwargs
 from llm_system.cowriter_layout import (
     apply_coplanner_layout_after_flowtask_tool,
     apply_cowriter_layout_after_flowdoc_tool,
@@ -144,7 +157,10 @@ from agentf_system.storage import (
 )
 from common.json_repair import _json_brackets_balanced, _try_repair_unquoted_json_values
 from conversation_system import run_finalize as _run_finalize
-from conversation_system.compress import build_llm_messages_with_context_projection
+from conversation_system.compress import (
+    build_context_projection_l1_for_api,
+    build_llm_messages_with_context_projection,
+)
 from conversation_system.interrupt_helpers import (
     apply_resume_user_interaction,
     clear_pending_user_interaction as _clear_pending_user_interaction,
@@ -651,6 +667,16 @@ class FlopsRunner(Runner):
         self.tools_cc = 0
         self.main_model_for_compress = ""
         self.usage_stats_at_request_start: Any = None
+        self.primary_tok: Any = None
+        self.tools_tok: Any = None
+        self.stream_initial_title: Any = None
+        self.session_log_file: Any = None
+        self.session_log_var: Any = None
+        self.sse_serialize: Any = None
+        self.is_cancelled: Any = None
+        self.max_steps = -1
+        self.prelude_chunks: Any = None
+        self.run_teardown: Any = None
         # ── 每步 LLM 流累积态（_k_prepare_step 每步复位）─────────────────
         self.assistant_message = ""
         self.reasoning_message_content = ""
@@ -787,10 +813,228 @@ class FlopsRunner(Runner):
         if self.hooks is not None:
             await self.hooks.on_cancelled(self._ctx)
 
+    # ── emit 形态（Run 统一第 9 步翻转）：内核 drive() 直接驱动本类 ────────────
+    #
+    # drive() = accept_query（no-op）→ on_loop_start（默认）→ loop（下面这份，
+    # 原 _ChatV2PipeRunner.loop 逐句等价）→ finalize（no-op）→ run.finish。
+
+    async def accept_query(self) -> None:
+        """no-op：贡献已由 conversation_system.contribution 在端点侧落位并持久化
+        （含附件 isMeta / 首条标题 / 设备绑定的产品语义）。基类会把 query.content
+        再追加一遍，绝不能走；贡献落位迁入 Runner 后恢复基类语义。"""
+        return None
+
     async def finalize(self, status: RunStatus) -> None:
-        await super().finalize(status)
-        if self.hooks is not None:
-            await self.hooks.on_loop_end(self._ctx)
+        """no-op：产品收尾在 _generate_events（_h_finalize / run_teardown）里；
+        内核默认 finalize 的落库与记忆蒸馏在 chat 形态下不适用。"""
+        return None
+
+    async def loop(self) -> RunStatus:
+        """chat_v2 执行体（原 _ChatV2PipeRunner.loop 逐句等价）：prelude → 事件流
+        序列化 emit → finally 先 tts 收尾、再 ``run.finish()``、再 teardown ——
+        SIGTERM cancel 路径下 finish 内的 await 再抛 CancelledError 时 teardown
+        不执行（密钥登记留给 recovery，设计如此，勿对 BaseException 强行兜底）。"""
+        try:
+            for _pc in (self.prelude_chunks or []):
+                await self.emit(_pc)
+            async for _chunk in self.sse_serialize(self._generate_events()):
+                await self.emit(_chunk)
+        except Exception as exc:
+            fallback = f"data: {json.dumps({'content': '', 'error': str(exc), 'done': True})}\n\n"
+            await self.emit(fallback)
+        finally:
+            # 文本流收尾：通知合成器把残余半句合成完并结束会话（同步非阻塞、幂等）。
+            # 放在 run.finish() 之前，确保即便 run.finish() 抛（reload cancel）也已通知。
+            if self.tts_synth is not None:
+                try:
+                    self.tts_synth.finish()
+                except Exception:
+                    pass
+            await self.run.finish()
+            if self.run_teardown is not None:
+                await self.run_teardown()
+        return RunStatus.DONE
+
+    async def _generate_events(self):
+        """一轮 chat 的事件流（原 server.generate_response 整体迁入）：
+        pre-loop 帧（标题 / 上下文投影）→ run_events 步循环 → 错误归类 → 收尾。"""
+        # regenerate timing：step 循环跨多轮 LLM call，用本生成器作用域的 guard
+        # 保证首个 litellm 调用、首 thinking token、首文字 token 各只埋点 / 推送一次。
+        request_id = self.request_id
+        request_start_time = self.request_start_time
+        conversation = self.conversation
+        model_for_user = get_conversation_model(self.user_id, conversation)
+        self.model_for_user = model_for_user
+        usage_session = ConversationUsageTracker(MODEL_PRICE_REFERENCE)
+        self.usage_session = usage_session
+        _usage_ctx_token = set_conversation_usage_tracker(usage_session)
+        # 主对话与管理端能力测试共用 common.proxy_config.llm_proxy_env_for_model：
+        # OpenRouter 等走代理避区域锁；MiniMax / DashScope / DeepSeek / BoundlessAI / AIPrime Tech 直连。
+        _llm_proxy_ctx = llm_proxy_env_for_model(model_for_user)
+        _llm_proxy_ctx.__enter__()
+        try:
+            logger.info(f"[{request_id}] {_time_offset(request_start_time)} ========== 开始生成响应 ==========")
+            logger.info(f"[{request_id}] {_time_offset(request_start_time)} 使用模型: {model_for_user}")
+
+            # 无可用模型：用户没在 allowlist 页配置任何供应商 key，也不在官方套餐订阅组
+            if not model_for_user or not str(model_for_user).strip():
+                logger.error(f"[{request_id}] {_time_offset(request_start_time)} 无可用模型（用户未配 key 且非订阅）")
+                error_msg = "当前没有可用模型。请到「设置 → 模型」为某个供应商配置你自己的 API Key，或联系管理员加入股东订阅。"
+                yield _ev.Error(error_msg)
+                return
+
+            # 检查当前模型对应供应商的 API Key 是否已设置（BYOK：用户自配；官方套餐：后台订阅 key）
+            _api_key = get_litellm_api_key(model_for_user)
+            if not _api_key or not str(_api_key).strip():
+                logger.error(f"[{request_id}] {_time_offset(request_start_time)} API Key 未设置（模型: {model_for_user}）")
+                error_msg = "当前模型所需 API Key 未配置。若是你自己的供应商，请到「设置 → 模型」填入该供应商的 API Key；若是股东订阅，请联系管理员。"
+                yield _ev.Error(error_msg)
+                return
+
+            if self.stream_initial_title is not None:
+                yield _ev.ProductEvent('conversation_title', {'type': 'conversation_title', 'title': self.stream_initial_title, 'conversation_id': self.conversation_id})
+
+            # 上下文环：此处 messages 已用 K_conv 解成真明文（chat_stream 加密分支
+            # set_active_kconv → 装载解密），是算投影的**唯一正确时机**。GET 只读路径
+            # 无钥匙、content 是占位符，那条已不再产出投影。客户端缓存此真投影并覆盖。
+            try:
+                _proj_conv = dict(conversation)
+                _proj_conv["messages"] = self.chat_messages
+                # to_thread：上下文环 L1 投影（含 repair 第 3 遍 + 计数）是同步 CPU；丢线程池。
+                _proj_l1 = await asyncio.to_thread(
+                    build_context_projection_l1_for_api,
+                    _proj_conv,
+                    primary_system_l1_chars=self.primary_cc,
+                    tools_schema_l1_chars=self.tools_cc,
+                    primary_system_l1_tokens=self.primary_tok,
+                    tools_schema_l1_tokens=self.tools_tok,
+                    model_id=self.main_model_for_compress or str(conversation.get("model") or ""),
+                )
+                _proj_l1["plaintext_available"] = True
+                # 纯数字投影落库：E2E 只读 GET 无 K_conv 时据此快照直接回数字环。
+                # 随本 run 末尾保存一并落 Redis 根 meta + SQLite。每次发消息都刷新一次。
+                try:
+                    _proj_snap = {k: v for k, v in _proj_l1.items() if k != "plaintext_available"}
+                    _proj_snap["as_of"] = datetime.now().isoformat()
+                    conversation["context_projection_snapshot"] = _proj_snap
+                except Exception:
+                    pass
+                yield _ev.ProductEvent('context_projection_l1', {'type': 'context_projection_l1', 'conversation_id': self.conversation_id, 'context_projection_l1': _proj_l1}, ensure_ascii=False)
+            except Exception as _proj_emit_err:
+                logger.debug(
+                    f"[{request_id}] context_projection_l1 SSE emit failed: {_proj_emit_err}"
+                )
+
+            # 工具调用循环（见 README How the system works）— run_events() 驱动
+            _max_steps_label = "无限制" if self.max_steps < 0 else str(self.max_steps)
+            logger.info(
+                f"[{request_id}] {_time_offset(request_start_time)} 开始工具调用循环，最大步数: {_max_steps_label}"
+            )
+
+            # kernel 循环上下文：per-slot 数据经 scratch 只剩 dispatch 适配器三键，
+            # 其余业务态全在 self（Phase B）。
+            agent_ctx = AgentContext(
+                user_id=self.user_id,
+                conversation_id=self.conversation_id,
+                request_id=request_id,
+                client_ip=self.client_ip,
+                messages=self.chat_messages,
+                llm_messages=self.llm_messages,
+            )
+            self.agent_ctx = agent_ctx
+            self.scratch = agent_ctx.scratch
+
+            async def _cancel_check() -> bool:
+                # 打断意愿两个入口：内核 run.stop()（统一入口）与 Redis 取消键
+                # （跨进程/跨设备，/cancel 端点直写；保留直读保证检测时机逐 chunk 确定）。
+                if self.run is not None and self.run.stop_requested:
+                    return True
+                return bool(self.is_cancelled()) if self.is_cancelled is not None else False
+
+            try:
+                async for _kev in self.run_events(
+                    llm=_flops_llm_client,
+                    executor=_flops_exec_adapter,
+                    context=agent_ctx,
+                    cancel_check=_cancel_check,
+                    max_steps=self.max_steps,
+                ):
+                    if isinstance(_kev, _ev.LoopFinished):
+                        try:
+                            _r = app_state.redis_client_user
+                            _kev.send_queue_pending = (
+                                int(_r.llen(pending_send_queue_key(self.user_id, self.conversation_id)) or 0)
+                                if _r else 0
+                            )
+                        except Exception:
+                            _kev.send_queue_pending = 0
+                    yield _kev
+                    # 每帧后立刻让出事件循环，订阅端逐帧取走推送 → 逐 token 丝滑，不攒批
+                    await asyncio.sleep(0)
+            except asyncio.CancelledError:
+                # chat_v2 worker task.cancel()：按阶段落打断快照 + cancelled SSE，
+                # 再原样上抛让 worker 正常收尾。
+                if self.is_cancelled is not None and self.is_cancelled():
+                    logger.info(
+                        f"[{request_id}] {_time_offset(request_start_time)} "
+                        "kernel loop 被取消（chat_v2 worker cancel），落打断快照"
+                    )
+                    try:
+                        self.drv_persist_cancel_snapshot()
+                    except Exception:
+                        logger.exception(f"[{request_id}] kernel 取消快照失败")
+                    yield _ev.Cancelled()
+                raise
+            _total_dur = time.time() - request_start_time
+            if _total_dur >= 60.0:
+                spawn_push(apns_push_event(
+                    app_state.redis_client_user, self.user_id, kind="turn_done",
+                    title="Flops 已完成本轮",
+                    body=f"耗时 {int(_total_dur)} 秒，可回到对话查看结果",
+                    conversation_id=self.conversation_id,
+                    extra={"duration_ms": int(_total_dur * 1000)},
+                    dedup_ttl=120,
+                ))
+        except Exception as e:
+            import traceback
+            # 诊断字段抽取与文案归类都是纯函数，见 llm_system.error_reporting
+            _pfx = f"[{request_id}] {_time_offset(request_start_time)} "
+            logger.error(f"{_pfx}========== 发生错误 ==========")
+            for _line in _err_report.diagnostic_lines(e):
+                logger.error(_pfx + _line)
+            logger.error(f"{_pfx}错误堆栈:")
+            traceback.print_exc()
+
+            _cur_model = self.model_for_user or model_for_user
+            error_msg, _err_category = _err_report.classify_user_facing_error(str(e), _cur_model)
+            _log = logger.warning if _err_report.is_expected_category(_err_category) else logger.error
+            _log(f"{_pfx}错误归类: {_err_category} — {error_msg.splitlines()[0]}")
+            yield _ev.Error(error_msg)
+            total_duration = time.time() - request_start_time
+            logger.info(f"[{request_id}] {_time_offset(request_start_time)} ========== 错误处理完成 ==========")
+            logger.info(f"[{request_id}] {_time_offset(request_start_time)} 总耗时: {total_duration:.2f}秒")
+
+            # 失败/异常推送：不卡耗时阈值，被中途打断的对话用户更需要被叫回来
+            spawn_push(apns_push_event(
+                app_state.redis_client_user,
+                self.user_id,
+                kind="turn_failed",
+                title="Flops 本轮中断",
+                body=(error_msg[:80] + "…") if isinstance(error_msg, str) and len(error_msg) > 80 else (error_msg or "本轮对话发生错误"),
+                conversation_id=self.conversation_id,
+                extra={"duration_ms": int(total_duration * 1000)},
+                dedup_ttl=60,
+            ))
+        finally:
+            reset_conversation_usage_tracker(_usage_ctx_token)
+            if self.session_log_var is not None:
+                self.session_log_var.set(None)
+            if self.session_log_file is not None:
+                try:
+                    self.session_log_file.close()
+                except Exception:
+                    pass
+            _llm_proxy_ctx.__exit__(None, None, None)
 
     def _assistant_with_reasoning(self, content: str) -> dict:
         # run_id 边界：标记这条 assistant 属于哪个 run（= chat_run_id = 前端 active_chat_v2_run_id）。
@@ -1610,6 +1854,16 @@ class FlopsRunner(Runner):
         self,
         *,
         _assistant_with_reasoning_ref,
+        is_cancelled,
+        max_steps,
+        prelude_chunks=None,
+        primary_tok=None,
+        run_teardown=None,
+        session_log_file=None,
+        session_log_var=None,
+        sse_serialize=None,
+        stream_initial_title=None,
+        tools_tok=None,
         _bound_agent,
         _compute_text_generation_ms,
         _compute_thinking_ms,
@@ -1622,7 +1876,6 @@ class FlopsRunner(Runner):
         _tools_cc,
         _tts_synth,
         active_device_id,
-        agent_ctx,
         chat_run_id,
         client_ip,
         continue_agent,
@@ -1639,10 +1892,8 @@ class FlopsRunner(Runner):
         request_start_time,
         resume_user_interaction,
         thinking_strength_request,
-        usage_session,
         usage_stats_at_request_start,
         user_id,
-        model_for_user,
     ):
         """把一次 chat 请求的请求级依赖装上本轮 Runner 实例。
 
@@ -1667,19 +1918,16 @@ class FlopsRunner(Runner):
         # on_chunk / on_stream_end 经属性取用的请求级依赖（原先由 _KernelLLM 闭包捕获）
         self.timing_enabled = _timing_enabled
         self.tts_synth = _tts_synth
-        self.usage_session = usage_session
         self.compute_ttft_ms = _compute_ttft_ms
         self.compute_thinking_ms = _compute_thinking_ms
         self.compute_text_generation_ms = _compute_text_generation_ms
         self.thinking_strength_request = thinking_strength_request
         self.bound_agent = _bound_agent
-        self.model_for_user = model_for_user
         self.user_id = user_id
         self.conversation_id = conversation_id
         self.conv_key = key
         self.chat_messages = messages
         self.llm_messages = llm_messages
-        self.agent_ctx = agent_ctx
         self.client_ip = client_ip
         self.active_device_id = active_device_id
         self.regenerate = regenerate
@@ -1691,7 +1939,16 @@ class FlopsRunner(Runner):
         self.tools_cc = _tools_cc
         self.main_model_for_compress = main_model_for_compress
         self.usage_stats_at_request_start = usage_stats_at_request_start
-        return _flops_llm_client, _flops_exec_adapter
+        self.is_cancelled = is_cancelled
+        self.max_steps = max_steps
+        self.prelude_chunks = prelude_chunks
+        self.primary_tok = primary_tok
+        self.tools_tok = tools_tok
+        self.run_teardown = run_teardown
+        self.session_log_file = session_log_file
+        self.session_log_var = session_log_var
+        self.sse_serialize = sse_serialize
+        self.stream_initial_title = stream_initial_title
 
 
     # ── 已迁入的钩子体（Run 统一第 8 步：逐条从 _FlopsRunHooks 搬来）────────
