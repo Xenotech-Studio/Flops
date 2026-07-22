@@ -95,8 +95,13 @@
         conversation_system/task_events（drain 双函数）、common/json_repair、
         prompts 两常量、misc 归位。**工厂本体已移入 flops_runner**（25 模块
         import 按 server 原绑定自动解析；store=get_run_store、侧栏刷新 setter）。
-      - 下一刀：**闭包体逐条溶进 Runner `self`**（单文件重构，scratch 键随之
-        消亡）→ `run_events` 翻 emit（golden 采样点挪订阅流，**先双点录基准**）。
+      - 🔶 闭包溶解 Phase A 完成（`1d2a40a`）：14 个驱动闭包从 scratch 字符串键
+        改挂 `runner.drv_*` 实例属性（工厂收 runner 参、读点全改 self）。
+        **Phase B**：请求级状态键（chat_run_id/conversation/run_hooks/mark_timing/
+        computes/tts_synth/usage_session/model_for_user…）与 per-step 可变键
+        （assistant_message/reasoning_*/tool_calls_dict/_dispatch_slot…）溶进
+        self —— 闭包已持 runner 引用，工厂内 ~100 处 `_ks[...]` 触点逐批改写；
+        然后闭包体逐条变方法体、`run_events` 翻 emit（**先双点录基准**）。
 - 🔶 9. ✅ 两个钩子类已删（`4558aad`）；剩 `_build_chatv2_driver`（840 行闭包态
       挪 Runner `self`）+ `ChatV2Run` 类本体（已不在服务路径）+ emit 翻转。
 
