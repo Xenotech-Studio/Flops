@@ -3553,26 +3553,6 @@ class _FlopsRunHooks(_FlopsAgentHooks):
     dispatch 改写、逐步/收尾持久化）经 generate_response staged 在 scratch 里的
     per-request 闭包完成。chat_v2 的唯一驱动路径（内联老循环已于 2026-07-21 删除）。"""
 
-    # ── step top：产品步态刷新 → 挂起重入 → 基类桥接/Phase-5.C resume ──
-    async def before_step(self, ctx) -> StepPlan:
-        s = ctx.scratch
-        prep = s.get("prepare_step")
-        if prep is not None:
-            prep(ctx.step)
-        # 挂起/恢复重入（内联 15411 同源）：必须在 Phase-5.C 检测之前——
-        # 挂起轮尾部那条 assistant.tool_calls + 残留 pending_tool_calls 会被
-        # Phase-5.C 误判成"派发未收齐"，从而重发 ask_user_question 再问一遍。
-        if ctx.step == 0:
-            resume_ui = s.get("apply_resume_user_interaction")
-            if resume_ui is not None:
-                _rio = await resume_ui()
-                if _rio is not None:
-                    if getattr(_rio, "sse_event", None):
-                        await ctx.emit(f"data: {_rio.sse_event}\n\n")
-                    if getattr(_rio, "should_return", False):
-                        return StepPlan.stop("resume_user_interaction")
-        return await super().before_step(ctx)
-
     # ── 原始 chunk：计时打点 / usage 捕获 / 正文累积 / TTS 喂流 ──────────────
     # 这些以前长在 _KernelLLM 里（每请求 new 一个，闭包捕获计时函数、TTS 合成器…），
     # 导致 LLM client 没法是长生命周期对象。搬到钩子后状态一律走 ctx.scratch，
@@ -3684,54 +3664,6 @@ class _FlopsRunHooks(_FlopsAgentHooks):
                     if getattr(fn, "arguments", None):
                         acc[i]["function"]["arguments"] += fn.arguments
 
-    # ── 流结束：本步 usage 记账 + assistant 消息的 metadata.llm ──
-    async def on_stream_end(self, ctx) -> None:
-        s = ctx.scratch
-        if s.get("reasoning_started_ts") is not None and s.get("reasoning_ended_ts") is None:
-            s["reasoning_ended_ts"] = time.monotonic()
-        usage = s.get("_last_step_usage")
-        model = s.get("model_for_user") or ""
-        tracker = s.get("usage_session")
-        if tracker is not None:
-            tracker.add_step(model, usage)
-        mark = s.get("mark_timing")
-        timings = s.get("step_timings") or {}
-        if not s.get("_ts_step_end_marked") and (
-            "first_text_chunk" in timings or "first_stream_chunk" in timings
-        ):
-            s["_ts_step_end_marked"] = True
-            if mark:
-                mark("step_end")
-        s["last_call_meta"] = build_llm_call_meta(
-            model=model,
-            usage=usage,
-            cache_stats=extract_context_cache_stats_from_usage(s.get("_last_stream_usage_raw")),
-            finish_reason=s.get("_stream_finish_reason"),
-            step=ctx.step + 1,
-            duration_s=time.time() - (s.get("_step_started_at") or time.time()),
-            request_params=s.get("request_params"),
-            time_to_first_token_ms=(s.get("compute_ttft_ms") or (lambda: 0))(),
-            thinking_time_ms=(s.get("compute_thinking_ms") or (lambda: None))(),
-            text_generation_ms=(s.get("compute_text_generation_ms") or (lambda: 0))(),
-        )
-
-    # ── LLM 请求：先发"思考中"帧（inline 14486），补 llm_call_start 打点 ──
-    async def build_request(self, ctx):
-        s = ctx.scratch
-        if not s.get("resume_dispatch_only_this_step"):
-            await ctx.emit(_ev.ReasoningDelta(phase="start"))
-        mark = s.get("mark_timing")
-        if mark is not None and not s.get("_timing_step_emitted"):
-            mark("llm_call_start")
-        req = await super().build_request(ctx)
-        # 请求即将发出：本步计时基线 + TTFT 起点。原先在 _KernelLLM.acompletion 里，
-        # 那个包装类已删（LLM client 现为无状态进程级对象），故落到这里。
-        s["_step_started_at"] = time.time()
-        if mark is not None and not s.get("_ts_await_marked"):
-            s["_ts_await_marked"] = True
-            mark("llm_call_await_start")
-        return req
-
     # ── per-slot staging（args 解析/malformed 判定）→ 基类门禁 ──
     async def before_tool(self, call, ctx) -> ToolGate:
         s = ctx.scratch
@@ -3808,31 +3740,8 @@ class _FlopsRunHooks(_FlopsAgentHooks):
                 return InteractionPlan.cont(s.get("safety_result", result))
         return await super().after_execute(call, result, idx, ctx)
 
-    # ── 结果整形（基类）+ subagent duration_seconds + ask 桥接续接 ──
-    async def after_tool(self, call, result, ctx):
-        result = await super().after_tool(call, result, ctx)
-        s = ctx.scratch
-        tool_name = call.function.name
-        t0 = s.get("_tool_started_at")
-        if (
-            t0
-            and tool_name in (
-                "subagent_start", "subagent_continue", "local_claude_agent", "local_cursor_agent",
-            )
-            and isinstance(result, dict)
-        ):
-            result.setdefault("duration_seconds", round(time.time() - t0, 1))
-        # 桥接收尾（内联 15986 同源）：替子 agent 转呈的提问答完 → 下一步自动 subagent_continue
-        if tool_name == "ask_user_question" and s.get("bridge_subagent_ctx"):
-            if isinstance(result, dict) and result.get("status") == "answered":
-                s["auto_continue_subagent"] = {
-                    **s["bridge_subagent_ctx"],
-                    "answers": result.get("answers"),
-                }
-            s["bridge_subagent_ctx"] = None
-        return result
-
-    # （prepare_dispatch / build_tool_message / on_tool_result / on_step_end /
+    # （before_step / build_request / on_stream_end / prepare_dispatch /
+    #   build_tool_message / after_tool / on_tool_result / on_step_end /
     #   on_cancelled / on_loop_end 已迁入 conversation_system.flops_runner 的
     #   _h_* 方法 —— Run 统一第 8 步逐条搬迁中，搬完本类消失。）
 
