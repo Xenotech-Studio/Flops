@@ -4191,28 +4191,8 @@ async def _startup_clawhub_hot_cache_scheduler():
         logging.getLogger(__name__).warning("clawhub hot cache scheduler init failed: %s", e)
 
 
-def _build_internal_request(method: str, path: str) -> Request:
-    """最小化 Starlette Request：仅用于 startup recovery 内部直接 await chat_stream(...) 时填充
-    http_request 参数。FastAPI 的 Depends 注入不会触发（手动 await 的不是 ASGI 路径），所以
-    user_id 等通过关键字参数显式传入即可。
-    """
-    scope = {
-        "type": "http",
-        "method": method,
-        "scheme": "http",
-        "path": path,
-        "raw_path": path.encode("utf-8"),
-        "query_string": b"",
-        "headers": [],
-        "server": ("internal", 0),
-        "client": None,
-    }
 
-    async def _receive() -> Dict[str, Any]:
-        return {"type": "http.request", "body": b"", "more_body": False}
-
-    return Request(scope, _receive)
-
+# （_build_internal_request 已退役：内部起 run 直接调 _chatv2_execute，无需伪装 HTTP。）
 
 async def _chatv2_self_call_resume(meta: ChatV2RunMeta) -> None:
     """对自身 chat_v2 endpoint 直接发起 in-process 调用，触发 internal_resume 分支。
@@ -4268,18 +4248,13 @@ async def _chatv2_self_call_resume(meta: ChatV2RunMeta) -> None:
         except Exception:
             log.exception("chatv2 self-call: set_active_kagent failed run_id=%s", rid)
 
-    fake_req = _build_internal_request(
-        "POST", f"/api/conversations/{meta.conversation_id}/chat_v2"
-    )
     body = {"internal_resume_run_id": rid}
     try:
-        # 直接调用 endpoint async function：绕过 FastAPI 的 Depends/Header 注入层。
-        await chat_stream(
+        # 直接调 _chatv2_execute（HTTP 无关本体）——恢复续跑不再伪装 HTTP 自调用。
+        await _chatv2_execute(
+            parse_chat_request(body, path="/chat_v2", device_header=None),
             conversation_id=meta.conversation_id,
-            request=body,
-            http_request=fake_req,
             user_id=meta.user_id,
-            x_flops_device_id=None,
         )
     except HTTPException as he:
         log.warning("chatv2 self-call resume HTTP %s run_id=%s detail=%s", he.status_code, rid, he.detail)
@@ -4402,21 +4377,16 @@ async def _maybe_spawn_background_run_for_task(
         body["k_conv_wire"] = k_conv_wire.strip()
     if k_agent_wire and k_agent_wire.strip():
         body["k_agent_wire"] = k_agent_wire.strip()
-    fake_req = _build_internal_request(
-        "POST", f"/api/conversations/{conversation_id}/chat_v2"
-    )
     _bg_trigger_log.info(
         "SPAWN background_trigger run conv=%s (k_conv_wire=%s k_agent_wire=%s)",
         conversation_id, bool(k_conv_wire), bool(k_agent_wire),
     )
     try:
-        # endpoint 内部 asyncio.create_task spawn _v2_worker；返回的 StreamingResponse 不消费。
-        await chat_stream(
+        # runtime.start 在本体内 spawn 驱动任务；返回的 StreamingResponse 不消费。
+        await _chatv2_execute(
+            parse_chat_request(body, path="/chat_v2", device_header=None),
             conversation_id=conversation_id,
-            request=body,
-            http_request=fake_req,
             user_id=user_id,
-            x_flops_device_id=None,
         )
     except HTTPException as he:
         # 409 = 期间已有 run 起来了（穿插会处理）；400 = 缺 key 等。都只记日志。
@@ -4623,18 +4593,15 @@ async def _spawn_user_interaction_resume_run(
         body["k_conv_wire"] = k_conv_wire.strip()
     if k_agent_wire and k_agent_wire.strip():
         body["k_agent_wire"] = k_agent_wire.strip()
-    fake_req = _build_internal_request("POST", f"/api/conversations/{conversation_id}/chat_v2")
     _bg_trigger_log.info(
         "SPAWN resume_user_interaction run conv=%s (k_conv_wire=%s)",
         conversation_id, bool(k_conv_wire),
     )
     try:
-        await chat_stream(
+        await _chatv2_execute(
+            parse_chat_request(body, path="/chat_v2", device_header=None),
             conversation_id=conversation_id,
-            request=body,
-            http_request=fake_req,
             user_id=user_id,
-            x_flops_device_id=None,
         )
     except HTTPException as he:
         log.info(
@@ -5828,7 +5795,7 @@ from tools.executor_reconcile import (
     should_reconcile_disconnected,
 )
 from routers.admin import _litellm_nonstream_message_content
-from conversation_system.request_intent import parse_chat_request
+from conversation_system.request_intent import ChatRequest, parse_chat_request
 from conversation_system.request_keys import (
     CryptoStateUnknown,
     KeyUnwrapError,
@@ -12568,10 +12535,33 @@ async def chat_stream(
     user_id: str = Depends(get_current_user_id),
     x_flops_device_id: str = Header(None, alias="X-Flops-Device-Id")
 ):
-    """流式对话接口（SSE），支持工具调用。每个请求独立并发，对话内轮次与工具调用串行。"""
+    """流式对话接口（SSE）的 HTTP 皮：解析请求 + 提取传输层事实，本体在 _chatv2_execute。
+
+    服务端内部起 run（恢复续跑 / 后台触发 / 挂起续起）**直接调 _chatv2_execute**，
+    不再构造假 Request 伪装 HTTP 自调用。"""
+    return await _chatv2_execute(
+        parse_chat_request(
+            request, path=str(http_request.url.path or ""), device_header=x_flops_device_id
+        ),
+        conversation_id=conversation_id,
+        user_id=user_id,
+        client_ip=_get_client_ip_from_request(http_request),
+        authorization=(http_request.headers.get("Authorization") or "").strip(),
+    )
+
+
+async def _chatv2_execute(
+    _req: ChatRequest,
+    *,
+    conversation_id: str,
+    user_id: str,
+    client_ip: str = "internal",
+    authorization: str = "",
+) -> StreamingResponse:
+    """一次 chat 调用的本体（HTTP 无关）：装载 → 贡献落位 → 起 run → 订阅流。
+    每个调用独立并发，对话内轮次与工具调用串行。"""
     request_id = uuid.uuid4().hex[:8]
     request_start_time = time.time()
-    client_ip = _get_client_ip_from_request(http_request)
     session_log_file = None
     # ── regenerate timing 埋点 ────────────────────────────────────────────
     # 仅 regenerate 请求（带 regenerate_after_task_id）开启，避免生产全量请求带开销。
@@ -12630,12 +12620,8 @@ async def chat_stream(
         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} ========== 收到聊天请求 ==========")
         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 用户ID: {user_id}, 对话ID: {conversation_id}")
 
-        # 请求解析 + 意图判定收拢为一个实体（conversation_system/request_intent.ChatRequest）：
-        # 归一化、七意图判定、组合校验、入站日志全在那边；这里解包成既有局部名供下游沿用
-        #（端点塌缩推进中，下游收敛后解包块随之消失）。
-        _req = parse_chat_request(
-            request, path=str(http_request.url.path or ""), device_header=x_flops_device_id
-        )
+        # _req 已在 HTTP 皮解析（ChatRequest：归一化/七意图/校验/日志）；此处解包成
+        # 既有局部名供下游沿用（端点塌缩推进中，下游收敛后解包块随之消失）。
         is_chat_v2 = _req.is_chat_v2
         raw_client_message = _req.raw_client_message
         flops_attachment_meta = _req.attachments
@@ -12684,7 +12670,7 @@ async def chat_stream(
                 # K_conv 暂存进 kernel keystash，恢复流程已取出并 set 进 contextvar。
                 _kconv_bytes = resolve_key(
                     label="K_conv",
-                    wire_b64=request.get("k_conv_wire"),
+                    wire_b64=_req.body.get("k_conv_wire"),
                     existing=get_active_kconv() if internal_resume else None,
                     decrypt=decrypt_with_transport_priv,
                 )
@@ -12707,7 +12693,7 @@ async def chat_stream(
                 try:
                     _kagent_bytes = resolve_key(
                         label="K_agent",
-                        wire_b64=request.get("k_agent_wire"),
+                        wire_b64=_req.body.get("k_agent_wire"),
                         existing=get_active_kagent() if internal_resume else None,
                         decrypt=decrypt_with_transport_priv,
                     )
@@ -12790,7 +12776,7 @@ async def chat_stream(
         # Flops 与 FlowDoc 用户系统互通：用当前请求的 Flops 登录凭证作为 FlowDoc 认证，供本流内工具调用使用。
         # 前台工具调用直接走 live header（_get_flowdoc_config(flops_authorization=...)）；这里落进 meta 仅供
         # 后台/自主 run 无 live header 时回退读取（flowdoc_gate.py）。每条对话每轮都设、与 FlowDoc 是否被用无关。
-        flops_auth = (http_request.headers.get("Authorization") or "").strip()
+        flops_auth = authorization
         if flops_auth:
             conversation["flowdoc_auth_header"] = flops_auth  # in-memory：本请求工具直接用
             # 仅 meta 字段，**不用 save_merged_conversation**——那条会把全部消息走 _write_messages 全量重写
@@ -12810,7 +12796,7 @@ async def chat_stream(
         _mark_timing("flowdoc_save_done")
 
         # 可选：宿主上下文（FlowDoc CoWriter / 未来 FlopsWeb 手动 CoWriter），写入会话并进入 system 运行时简报
-        _raw_client_ctx = request.get("client_context")
+        _raw_client_ctx = _req.body.get("client_context")
         if _raw_client_ctx is not None:
             # client_context 是纯 meta 字段，但 CoWriter 每轮都带 → 原先无条件 save_merged_conversation
             # 把全部消息全量重写（加密大会话 ~3s+）。改 meta-only patch：helper 自带 change-guard，
@@ -13391,7 +13377,7 @@ async def chat_stream(
                     main_model_for_compress=main_model_for_compress,
                     messages=messages,
                     regenerate=regenerate,
-                    request=request,
+                    request=_req.body,
                     request_id=request_id,
                     request_start_time=request_start_time,
                     resume_user_interaction=resume_user_interaction,
