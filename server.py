@@ -28,7 +28,6 @@ import inspect
 from flops_agent import events as _ev
 from conversation_system.flops_runner import (
     FlopsRunner,
-    RunTimeline,
     CHAT_INTERRUPT_MARK,
     set_conversation_store as _set_flops_runner_conversation_store,
     stage_safety_review,
@@ -10066,7 +10065,6 @@ async def chat_stream(
     )
     request_id = uuid.uuid4().hex[:8]
     request_start_time = time.time()
-    _tl = RunTimeline(enabled=True)  # 耗时刻度：所有 chat 请求都开启（普通发送/regenerate/internal_resume）
     # 加密对话用 contextvar 透传 K_conv 给 store.py；这里先 None 占位，让外层 except
     # 能无脑 reference 而不撞 NameError（异常可能发生在 K_conv 初始化之前的任何点）
     _kconv_token = None
@@ -10099,7 +10097,6 @@ async def chat_stream(
             load_agent_raw=lambda aid: redis_client_user.get(_agent_record_key(user_id, aid)),
             log=logger,
             log_prefix=f"[{request_id}] ",
-            mark_kconv_ready=lambda: _tl.mark("kconv_ready"),
         )
 
         if not _req.intent.starts_execution:
@@ -10140,7 +10137,6 @@ async def chat_stream(
             raise HTTPException(status_code=404, detail="Conversation not found")
         conversation = dict(_ksession.meta)
         conversation["messages"] = _ksession.messages
-        _tl.mark("load_done")
         # 本条请求开始前的累计 token（本请求结束后会与 usage_session 合并写入 usage_stats）
         usage_stats_at_request_start = conversation.get("usage_stats")
         # Flops↔FlowDoc 用户系统互通：本请求登录凭证落 meta，供后台/自主 run 回退认证
@@ -10149,7 +10145,6 @@ async def chat_stream(
             redis_client_user, key, conversation, authorization,
             log=logger, log_prefix=f"[{request_id}] ",
         )
-        _tl.mark("flowdoc_save_done")
 
         # 可选：宿主上下文（FlowDoc CoWriter / FlopsWeb 手动 CoWriter）→ meta + system 运行时简报
         apply_client_context_meta(
@@ -10179,7 +10174,6 @@ async def chat_stream(
             redis_client=redis_client_user, conv_key=key,
             user_id=user_id, conversation_id=conversation_id, log=logger,
             log_prefix=lambda: f"[{request_id}] {get_time_offset(request_start_time)} ",
-            mark_timing=_tl.mark,
         )
         # continue 前置：剥打断尾注，剥出锚点则就地转 regenerate（改写 _req 与 body）
         maybe_convert_continue_to_regenerate(_req, **_cenv)
@@ -10201,8 +10195,6 @@ async def chat_stream(
                 unchanged_prefix_len=_prefix_len,
                 log=logger, log_prefix=_cenv["log_prefix"],
             )
-            if _anchor.kind == "task_event":
-                _tl.mark("regen_truncate_done")
         elif _req.continue_agent:
             prepare_continue(_req, **_cenv)             # 尾部形态校验（400）+ meta patch
         elif _req.internal_resume:
@@ -10243,12 +10235,6 @@ async def chat_stream(
         #    事件流生成即 FlopsRunner._generate_events；chat_v2 / 旧版直连共用）──
         _attach_kwargs = dict(
             background_trigger=_req.background_trigger,
-            _compute_text_generation_ms=_tl.text_generation_ms,
-            _compute_thinking_ms=_tl.thinking_ms,
-            _compute_ttft_ms=_tl.ttft_ms,
-            _mark_timing=_tl.mark,
-            _step_timings=_tl.timings,
-            _timing_enabled=_tl.enabled,
             _tts_synth=_tts_synth,
             active_device_id=_req.active_device_id,
             chat_run_id=chat_run_id,
