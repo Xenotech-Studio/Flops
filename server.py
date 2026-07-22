@@ -55,6 +55,7 @@ from conversation_system.kernel_chatv2 import KernelChatV2Run as _ChatV2Run
 from flops_agent.runtime import Runtime as _KernelRuntime
 from flops_agent.runner import Runner as _KernelRunner
 from flops_agent.execution import RunStatus as _KernelRunStatus
+from conversation_system.contribution import apply_contribution
 from conversation_system.flops_database import FlopsDatabase
 from flops_agent.conversation_store import ConversationStore
 from flops_agent.llm_client import LLMStreamClient
@@ -5752,6 +5753,7 @@ from tools.message_normalize import (
     _normalize_client_chat_message,
     _touch_conversation_mentioned_device,
     _vision_multimodal_step0_should_omit_tools,
+    replay_opened_tool_packages_from_messages,
 )
 from tools.sensitive_review import (
     _get_ask_user_question_key,
@@ -12371,48 +12373,8 @@ def _get_client_ip_from_request(req: Request) -> Optional[str]:
     return None
 
 
-def _replay_opened_tool_packages_from_messages(messages: List[dict]) -> List[str]:
-    """
-    根据消息历史重放 open_tool_packages / close_tool_packages 调用，
-    返回截断后应有的 opened_tool_packages 列表（与 navigation 的语义一致）。
-    """
-    opened_set = set()
-    for msg in messages:
-        if msg.get("role") != "assistant":
-            continue
-        tool_calls = msg.get("tool_calls") or []
-        for tc in tool_calls:
-            if not isinstance(tc, dict):
-                continue
-            func = tc.get("function") or {}
-            name = func.get("name")
-            args_raw = func.get("arguments")
-            if not name or name not in ("open_tool_packages", "close_tool_packages"):
-                continue
-            if isinstance(args_raw, dict):
-                args = args_raw
-            else:
-                try:
-                    args = json.loads(args_raw) if args_raw else {}
-                except Exception:
-                    args = {}
-            if not isinstance(args, dict):
-                continue
-            package_paths = args.get("package_paths")
-            if isinstance(package_paths, str):
-                package_paths = [package_paths]
-            if not isinstance(package_paths, list):
-                continue
-            for p in package_paths:
-                p = (p or "").strip()
-                if not p or p == "/tools":
-                    continue
-                if name == "open_tool_packages":
-                    if p.startswith("/tools/"):
-                        opened_set.add(p)
-                elif name == "close_tool_packages":
-                    opened_set.discard(p)
-    return sorted(opened_set)
+# 已搬入 tools.message_normalize（随贡献分支收敛）；保留旧名引用。
+_replay_opened_tool_packages_from_messages = replay_opened_tool_packages_from_messages
 
 
 @app.post("/api/conversations/{conversation_id}/chat")
@@ -12862,315 +12824,26 @@ async def chat_stream(
         cancel_key = get_conversation_cancel_key(user_id, conversation_id)
         # 新一轮请求开始时清理旧取消标记
         redis_client_user.delete(cancel_key)
-        messages = conversation.get("messages", [])
-        # 仅「继续且尾部为 assistant」时：勿写 Redis 的 isMeta+ZWSP，只在下方 llm 投影中注入一条，避免会话里多一条空 user
-        inject_zwsp_user_for_llm = False
-        logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 当前对话已有 {len(messages)} 条消息")
-        # 继续生成：若最后一条是「[用户手动打断回复]」或正文后的打断后缀，先剥掉/删空后必要时转 regenerate
-        if continue_agent and not regenerate:
-            nmsgs, mchanged, raui = _continue_agent_strip_trailing_user_interrupt(messages)
-            if mchanged and raui is not None:
-                messages = nmsgs
-                conversation["messages"] = messages
-                conversation["updated_at"] = datetime.now().isoformat()
-                _conversation_store.save(user_id, conversation_id, conversation)
-                regenerate = True
-                continue_agent = False
-                if isinstance(request, dict):
-                    request["regenerate"] = True
-                    request["after_user_index"] = raui
-                else:
-                    request.update({"regenerate": True, "after_user_index": raui})
-                logger.info(
-                    f"[{request_id}] {get_time_offset(request_start_time)} continue_agent: 去打断后改走 regenerate, after_user_index={raui}"
-                )
-            elif mchanged and raui is None:
-                messages = nmsgs
-                conversation["messages"] = messages
-                conversation["updated_at"] = datetime.now().isoformat()
-                _conversation_store.save(user_id, conversation_id, conversation)
-                logger.info(
-                    f"[{request_id}] {get_time_offset(request_start_time)} continue_agent: 已剥除[用户手动打断回复] 后缀或空占位"
-                )
-        stream_initial_title = None  # 若本条请求刚设置了标题，在流开头下发一次供前端更新
-        # P1d：trigger task_event 的"重新处理"——按 task_event.task_id 锚定截断
-        # （trigger 不是 user，无 after_user_index；task_id 在 payload 里、前端必有、不被剥离）。
-        regen_task_id = (
-            str(request.get("regenerate_after_task_id") or "").strip()
-            if isinstance(request, dict)
-            else ""
+        # 贡献落位（端点塌缩第 2 项）：四类改写历史的意图（新消息/重答/继续/续跑）
+        # 全部收进 conversation_system.contribution —— 截断/编辑/落库策略、ZWSP 注入
+        # 判定、continue→regenerate 转换（就地改写 _req 与 request dict）都在那边。
+        _contrib = apply_contribution(
+            _req,
+            conversation=conversation,
+            store=_conversation_store,
+            redis_client=redis_client_user,
+            conv_key=key,
+            user_id=user_id,
+            conversation_id=conversation_id,
+            log=logger,
+            log_prefix=lambda: f"[{request_id}] {get_time_offset(request_start_time)} ",
+            mark_timing=_mark_timing,
         )
-        if regenerate and regen_task_id:
-            anchor_idx = None
-            for _i, _m in enumerate(messages):
-                if (
-                    isinstance(_m, dict)
-                    and _m.get("kind") == "task_event"
-                    and isinstance(_m.get("task_event"), dict)
-                    and str(_m["task_event"].get("task_id") or "") == regen_task_id
-                ):
-                    anchor_idx = _i
-                    break
-            if anchor_idx is None:
-                raise HTTPException(status_code=404, detail="regenerate_after_task_id not found")
-            keep_idx = _extend_slice_include_following_is_meta_user(messages, anchor_idx)
-            # 安全闸：锚点之后若还有非-meta user（= 后面还有真人发言会被删）→ 要求 client 确认
-            drop_users = sum(
-                1
-                for _m in messages[keep_idx + 1:]
-                if _is_standalone_user_turn(_m)
-            )
-            confirm_non_latest = bool(
-                request.get("confirm_non_latest_regenerate") or request.get("force_truncate")
-            )
-            if drop_users > 0 and not confirm_non_latest:
-                raise HTTPException(
-                    status_code=409,
-                    detail={
-                        "error": "non_latest_regenerate_requires_confirm",
-                        "message": (
-                            "重新处理的锚点之后还有用户消息，继续会丢掉它们。"
-                            "客户端确认后带 confirm_non_latest_regenerate=true 重试。"
-                        ),
-                        "regenerate_after_task_id": regen_task_id,
-                        "messages_to_drop": len(messages) - (keep_idx + 1),
-                        "user_messages_to_drop": drop_users,
-                        "total_messages": len(messages),
-                    },
-                )
-            messages = messages[: keep_idx + 1]
-            conversation["messages"] = messages
-            conversation["opened_tool_packages"] = _replay_opened_tool_packages_from_messages(messages)
-            conversation["updated_at"] = datetime.now().isoformat()
-            # 纯截断（只 slice、无 in-place 改正文）→ 保留消息全不变 → 前缀截断快路径。
-            _conversation_store.save(user_id, conversation_id, conversation, unchanged_prefix_len=len(messages),
-            )
-            logger.info(
-                f"[{request_id}] {get_time_offset(request_start_time)} "
-                f"regenerate_after_task_id 截断至 {len(messages)} 条（drop_users={drop_users}）"
-            )
-            _mark_timing("regen_truncate_done")
-        if regenerate and not regen_task_id:
-            # 重新回答：截断历史到目标 user 消息（含）之后重跑。逐步骤实现见
-            # conversation_system.regenerate_prep（每步一个小函数，可单独单测）。
-            _log_pfx = f"[{request_id}] {get_time_offset(request_start_time)} "
-            after_user_index = _regen_prep.parse_after_user_index(request)
-            _regen_prep.guard_non_latest_regenerate(
-                messages, after_user_index, request, log_prefix=_log_pfx
-            )
-            messages, _hit = _regen_prep.truncate_to_user_index(messages, after_user_index)
-            if _hit:
-                logger.info(f"{_log_pfx}已截断至第 {after_user_index + 1} 条 user 消息，当前消息数: {len(messages)}")
-            else:
-                if after_user_index is not None:
-                    logger.warning(f"{_log_pfx}after_user_index={after_user_index} 超出范围，回退到最后一条 user")
-                messages = _regen_prep.truncate_to_last_user(messages)
-                logger.info(f"{_log_pfx}已截断至最后一条 user 消息，当前消息数: {len(messages)}")
-
-            # 落库快路径用的"未改动前缀长度 K"：编辑后重生成 → 被改 user 的下标；
-            # plain regenerate（仅截断无编辑）→ 全部原封不动 → K = len(messages)。
-            _regen_unchanged_prefix_len: Optional[int] = None
-            if raw_client_message is not None:
-                _regen_unchanged_prefix_len, _new_title = _regen_prep.apply_client_edit(
-                    messages, message, flops_attachment_meta, flops_refs_meta,
-                    active_device_id=active_device_id, conversation=conversation,
-                )
-                if _new_title:
-                    stream_initial_title = _new_title
-                    logger.info(f"{_log_pfx}编辑后仅一条 user，已更新标题: {_new_title}")
-                logger.info(
-                    f"{_log_pfx}[用户消息-编辑后重新生成]\n"
-                    f"{message if isinstance(message, str) else _extract_text_from_message_content(message)}"
-                )
-            elif messages and messages[-1].get("role") == "user":
-                logger.info(
-                    f"{_log_pfx}[用户消息全文-重新生成]\n"
-                    f"{_extract_text_from_message_content(messages[-1].get('content') or '')}"
-                )
-
-            conversation["messages"] = messages
-            # 按截断后的历史重放 open/close，使 opened_tool_packages 与历史一致
-            conversation["opened_tool_packages"] = _replay_opened_tool_packages_from_messages(messages)
-            logger.info(f"{_log_pfx}重放后 opened_tool_packages: {conversation['opened_tool_packages']}")
-            conversation["updated_at"] = datetime.now().isoformat()
-            if _regen_unchanged_prefix_len is None:
-                _regen_unchanged_prefix_len = len(messages)
-            # 前缀截断快路径：不变前缀 [0:K] 跳过 re-encrypt + ratchet + upsert，只 trim 尾巴 +
-            # 写改动/新增段 + meta，省掉 2500+ 条全量重写的 ~3.3s（见 store._write_messages_prefix_trim）。
-            _conversation_store.save(user_id, conversation_id, conversation,
-                unchanged_prefix_len=_regen_unchanged_prefix_len,
-            )
-        elif continue_agent:
-            if not is_chat_v2:
-                raise HTTPException(status_code=400, detail="continue_agent is only supported on chat_v2")
-            if messages and messages[-1].get("role") == "user" and messages[-1].get("isMeta"):
-                raise HTTPException(
-                    status_code=400,
-                    detail="Cannot continue: conversation ends with a meta user message; refresh the page and try again",
-                )
-            i = len(messages) - 1
-            while i >= 0 and messages[i].get("role") == "user" and messages[i].get("isMeta"):
-                i -= 1
-            if i < 0:
-                raise HTTPException(status_code=400, detail="No messages to continue from")
-            last_role = messages[i].get("role")
-            if last_role not in ("assistant", "tool"):
-                raise HTTPException(
-                    status_code=400, detail="continue_agent only applies when the last turn is assistant or tool"
-                )
-            messages = list(messages)
-            if last_role == "assistant" and not messages[i].get("tool_calls"):
-                # 不写入 Redis isMeta+ZWSP；只在对 LLM 的 wire 中追加（见下方 build_llm_messages 之后）
-                # 排除 assistant.tool_calls：那条之后正常会跟 tool result，再注 ZWSP 会被夹到
-                # tool 段尾巴，DeepSeek 字面读成"用户发空消息"。
-                inject_zwsp_user_for_llm = True
-            current_timestamp = datetime.now().isoformat()
-            conversation["messages"] = messages
-            conversation["updated_at"] = current_timestamp
-            # continue_agent 不新增消息（messages 仅是 list() 拷贝、内容与库内一致）——只需更新
-            # updated_at + 设备绑定等 meta；原 save_merged_conversation 会全量重写所有消息
-            # （加密大会话约 3s+）。改 meta-only patch。
-            _ca_patch: Dict[str, Any] = {"updated_at": current_timestamp}
-            if active_device_id:
-                if not conversation.get("bound_device_id"):
-                    conversation["bound_device_id"] = active_device_id
-                    _ca_patch["bound_device_id"] = active_device_id
-                conversation["active_device_id"] = active_device_id
-                _ca_patch["active_device_id"] = active_device_id
-                _touch_conversation_mentioned_device(
-                    conversation, device_id=active_device_id, at=current_timestamp,
-                )
-                _ca_patch["mentioned_devices"] = conversation["mentioned_devices"]
-            patch_conversation_root_meta(redis_client_user, key, _ca_patch)
-            logger.info(
-                f"[{request_id}] {get_time_offset(request_start_time)} continue_agent: last={last_role}, "
-                f"llm_only_synthetic_user={bool(inject_zwsp_user_for_llm)}"
-            )
-        elif internal_resume:
-            # startup recovery sweep 内部触发：从 Redis 当前 messages 状态接着跑 step 循环。
-            # 与 continue_agent 不同：不要求 last_role 是 assistant/tool——LLM 还没产出 assistant 时
-            # 被 SIGTERM，messages 末尾可能仍是 user。也不写 Redis：messages 本就是 Redis 状态。
-            if not messages:
-                raise HTTPException(status_code=400, detail="internal_resume: no messages to resume from")
-            i = len(messages) - 1
-            while i >= 0 and messages[i].get("role") == "user" and messages[i].get("isMeta"):
-                i -= 1
-            if i < 0:
-                raise HTTPException(status_code=400, detail="internal_resume: no resumable message")
-            last_role = messages[i].get("role")
-            messages = list(messages)
-            if last_role == "assistant" and not messages[i].get("tool_calls"):
-                # 同 continue_agent：assistant.tool_calls 后还要走 tool 回合，不能注 ZWSP
-                inject_zwsp_user_for_llm = True
-            logger.info(
-                f"[{request_id}] {get_time_offset(request_start_time)} internal_resume: "
-                f"run_id={internal_resume_run_id}, last_role={last_role}, "
-                f"llm_only_synthetic_user={bool(inject_zwsp_user_for_llm)}"
-            )
-        elif background_trigger:
-            # executor 后台任务在 agent 空闲时自主起的 run：不写任何新用户消息。
-            # 触发物是下面 chat-entry drain 出来的 task_event（盖 arrival='trigger'），
-            # drain 后 messages 末尾即该 isMeta user 消息，LLM 下一轮就看到。
-            messages = list(messages)
-            logger.info(
-                f"[{request_id}] {get_time_offset(request_start_time)} background_trigger run starting"
-            )
-        elif resume_user_interaction:
-            # 用户回应了挂起的敏感确认/提问：从 Redis 当前 messages 续跑。messages 末尾应是挂起本轮时
-            # 落库的、带未应答 tool_calls 的 assistant 消息。step-0 的 resume 重入会检测
-            # pending_user_interaction 标记、重派那个 tool_call 并应用已存回应，不经 LLM。
-            if not messages:
-                raise HTTPException(status_code=400, detail="resume_user_interaction: no messages to resume from")
-            messages = list(messages)
-            logger.info(
-                f"[{request_id}] {get_time_offset(request_start_time)} resume_user_interaction run starting"
-            )
-        else:
-            # 获取当前时间戳
-            current_timestamp = datetime.now().isoformat()
-            
-            # 添加用户消息（包含时间戳 metadata；非图片附件摘要写入 metadata 供桌面端渲染，正文仍为 OpenAI 可识别的 text/image_url）
-            _umeta: Dict[str, Any] = {
-                "timestamp": current_timestamp,
-                "device_id": active_device_id if active_device_id else None,
-            }
-            if flops_attachment_meta:
-                _umeta["flops_attachments"] = flops_attachment_meta
-                for _att in flops_attachment_meta:
-                    _att_url = str(_att.get("url") or "")
-                    _att_mime = _att.get("mime_type") if isinstance(_att.get("mime_type"), str) else None
-                    _att_name = str(_att.get("filename") or "")
-                    _append_conversation_attachment(
-                        conversation,
-                        url=_att_url,
-                        filename=_att_name,
-                        mime_type=_att_mime,
-                        source="user",
-                        created_at=current_timestamp,
-                    )
-                    _maybe_enqueue_video_preview(
-                        user_id=user_id,
-                        conversation_id=conversation_id,
-                        url=_att_url,
-                        filename=_att_name,
-                        mime_type=_att_mime,
-                    )
-            if flops_refs_meta:
-                _umeta["flops_refs"] = flops_refs_meta
-            user_message = {
-                "role": "user",
-                "content": message,
-                "metadata": _umeta,
-                # P1：用户从 composer 发起的消息一律是触发（agent 据此渲染为独立 turn 头 + 结尾按钮）。
-                # 队列/穿插（P2）会在那时改盖 'injection'。
-                "arrival": "trigger",
-            }
-            messages.append(user_message)
-            if flops_attachment_meta:
-                messages.append(
-                    {
-                        "role": "user",
-                        "content": _format_flops_attachment_is_meta_content(flops_attachment_meta),
-                        "isMeta": True,
-                    }
-                )
-            if flops_refs_meta:
-                messages.append(
-                    {
-                        "role": "user",
-                        "content": _format_flops_refs_is_meta_content(flops_refs_meta),
-                        "isMeta": True,
-                    }
-                )
-            
-            # 如果是第一条消息，更新对话标题
-            if len(messages) == 1:
-                if isinstance(message, str):
-                    conversation["title"] = message[:50]
-                else:
-                    _tb = _extract_text_from_message_content(message) or (
-                        "图片" if any(
-                            isinstance(p, dict) and p.get("type") == "image_url" for p in message
-                        ) else "新对话"
-                    )
-                    conversation["title"] = _tb[:50]
-                stream_initial_title = conversation["title"]
-                logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 这是第一条消息，设置对话标题: {conversation['title']}")
-            
-            # 更新对话时间
-            conversation["updated_at"] = current_timestamp
-            if active_device_id:
-                if not conversation.get("bound_device_id"):
-                    conversation["bound_device_id"] = active_device_id
-                conversation["active_device_id"] = active_device_id
-                _touch_conversation_mentioned_device(
-                    conversation, device_id=active_device_id, at=current_timestamp,
-                )
-
-            # 先保存用户消息到 Redis
-            logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 保存用户消息到Redis")
-            conversation["messages"] = messages
-            _conversation_store.save(user_id, conversation_id, conversation)
+        messages = _contrib.messages
+        inject_zwsp_user_for_llm = _contrib.inject_zwsp_user_for_llm
+        stream_initial_title = _contrib.stream_initial_title
+        regenerate = _contrib.regenerate
+        continue_agent = _contrib.continue_agent
 
         _bound_agent, _bound_agent_persisted = resolve_conversation_bound_agent_id(
             redis_client_user,
