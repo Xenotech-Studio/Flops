@@ -257,6 +257,40 @@ def normalize_frames(frames):
     return "\n".join(lines) + "\n"
 
 
+def split_sse_bytes(raw: bytes):
+    """HTTP 响应字节流 → SSE 帧列表（含尾分隔符，与 record 帧同形）。"""
+    text = raw.decode("utf-8", errors="replace")
+    return [seg + "\n\n" for seg in text.split("\n\n") if seg.strip()]
+
+
+def normalize_sub_frames(frames):
+    """订阅出口帧 → 归一化文本。
+
+    实时订阅侧转发的是合并前原始帧（coalescer 只作用于回放 buffer），确定性的
+    差异只有：keepalive 注释帧（时序性，丢弃）、``_replay_from`` 装饰与
+    ``v2_buffer_cursor`` 尾帧（buffer 下标受 trc 快照节流影响，掩值）、
+    ``server_version``（随发版漂，掩值）。其余与主采样点同一套掩码。"""
+    lines = []
+    for f in frames:
+        s = f.strip()
+        if not s.startswith("data: "):
+            continue  # keepalive / 注释帧：时序性，不进基准
+        try:
+            payload = json.loads(s[len("data: "):])
+        except Exception:
+            lines.append(s)
+            continue
+        payload.pop("_replay_from", None)
+        if payload.get("type") == "v2_buffer_cursor":
+            payload["replay_from"] = "<N>"
+        if "server_version" in payload:
+            payload["server_version"] = "<V>"
+        if payload.get("type") == "tool_result":
+            payload["result"] = "<TOOL_RESULT>"
+        lines.append(json.dumps(_mask(payload), ensure_ascii=False, sort_keys=True))
+    return "\n".join(lines) + "\n"
+
+
 def frame_type(frame: str) -> str:
     s = frame.strip()
     if not s.startswith("data: "):
@@ -329,6 +363,7 @@ async def _amain(args):
             if args.scenario and name != args.scenario:
                 continue
             record.clear()
+            sub_raw = bytearray()
             _llm_stub = _ScriptedLLM(spec["scripts"])
             import tools.chat_dispatch as _chat_dispatch
             _chat_dispatch.set_llm_stream_client(_llm_stub)
@@ -346,8 +381,8 @@ async def _amain(args):
                 headers={"X-Flops-Device-Id": DEVICE_ID},
             ) as resp:
                 resp.raise_for_status()
-                async for _ in resp.aiter_bytes():
-                    pass
+                async for _b in resp.aiter_bytes():
+                    sub_raw.extend(_b)
 
             async def _settle(quiet: float = 0.5) -> None:
                 """等 worker 把 generate_response 消费干净（record 长度静默 quiet 秒）。"""
@@ -374,8 +409,8 @@ async def _amain(args):
                         await resp2.aread()
                         print(f"      [{name}] follow_up -> {resp2.status_code} {resp2.text[:140]}")
                     else:
-                        async for _ in resp2.aiter_bytes():
-                            pass
+                        async for _b in resp2.aiter_bytes():
+                            sub_raw.extend(_b)
                 await _settle()
 
             # 两阶段场景：提交答案 → 服务端自动 spawn resume run（走挂起重入路径），
@@ -404,6 +439,11 @@ async def _amain(args):
             with open(raw_path, "w", encoding="utf-8") as f:
                 f.write("".join(frames))
 
+            # 第二采样点：订阅出口（客户端可见流）。断言型场景时序不定，不做字节基准。
+            sub_frames = split_sse_bytes(bytes(sub_raw))
+            sub_norm = normalize_sub_frames(sub_frames)
+            sub_path = os.path.join(GOLDEN_DIR, f"{name}.sub.frames.txt")
+
             expect = spec.get("expect_frames")
             if expect:
                 # 断言型场景（时序天然不确定，不做字节 diff）：必须出现的帧型
@@ -424,12 +464,21 @@ async def _amain(args):
                         failures.append(f"{name}: FRAME DRIFT (diff {gold_path} 与重录版)")
                         with open(gold_path + ".produced", "w", encoding="utf-8") as f:
                             f.write(normalized)
+                if os.path.exists(sub_path):
+                    with open(sub_path, encoding="utf-8") as f:
+                        sub_golden = f.read()
+                    if sub_golden != sub_norm:
+                        failures.append(f"{name}: SUB-POINT DRIFT (diff {sub_path} 与重录版)")
+                        with open(sub_path + ".produced", "w", encoding="utf-8") as f:
+                            f.write(sub_norm)
                 print(f"  [{name}] {len(frames)} frames — "
                       + ("DRIFT" if any(name in x for x in failures) else "OK"))
             else:
                 with open(gold_path, "w", encoding="utf-8") as f:
                     f.write(normalized)
-                print(f"  [{name}] {len(frames)} frames captured → {gold_path}")
+                with open(sub_path, "w", encoding="utf-8") as f:
+                    f.write(sub_norm)
+                print(f"  [{name}] {len(frames)} frames + {len(sub_frames)} sub-frames captured → {gold_path}")
             for t, n in sorted(types.items(), key=lambda kv: -kv[1]):
                 print(f"      {n:3d} × {t}")
 
