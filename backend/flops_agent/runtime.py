@@ -60,6 +60,7 @@ class Runtime:
         coalescer: Optional[Any] = None,
         session_class: Optional[Type[Session]] = None,
         run_class: Optional[Type[Run]] = None,
+        run_store: Any = None,
         model: Optional[str] = None,
         max_steps: int = -1,
         **completion_kwargs: Any,
@@ -73,6 +74,7 @@ class Runtime:
         self.coalescer = coalescer
         self.session_class: Type[Session] = session_class or Session
         self.run_class: Type[Run] = run_class or Run
+        self.run_store = run_store
         self.model = model
         self.max_steps = max_steps
         self.completion_kwargs = completion_kwargs
@@ -162,11 +164,13 @@ class Runtime:
         二者的差别由会话状态决定，不需要声明）。
         """
         # run_class 与 session_class 同款注入点：宿主的 Run 子类可携带自己的
-        # 持久化 / 生命周期字段（跨进程重连、店内标记），内核只认基类协议。
+        # 产品字段；持久化（RunStore）与生命周期由基类机制承担。
         run = self.run_class(
             run_id or uuid.uuid4().hex,
             session_id=session.session_id,
+            owner_id=session.owner_id,
             coalescer=self._new_coalescer(),
+            store=self.run_store,
         )
         runner = self.runner(runtime=self, session=session, query=query, run=run)
         self.runs.add(run)
@@ -216,18 +220,39 @@ class Runtime:
         await run.stop()
         return True
 
+    async def shutdown(self) -> int:
+        """优雅关停清扫：所有在途 run 标 interrupted（store 落标）+ 唤醒订阅者。
+
+        **不取消驱动任务、不置终态** —— 任务由宿主的进程生命周期（SIGTERM /
+        事件循环关闭）收走；store 里的 interrupted 标记是重启后恢复流程找回
+        这些 run 的凭据。宿主在自己的关停钩子里调本方法（连同它自己的部署事实：
+        密钥暂存 flush 等）。返回清扫的 run 数。
+        """
+        swept = 0
+        for run in self.runs.active():
+            if run.done:
+                continue
+            await run.interrupt_for_shutdown()
+            swept += 1
+        return swept
+
     def with_overrides(self, **kwargs: Any) -> "Runtime":
         """派生一个改了少数配置的新 runtime（换模型、改步数上限等）。原实例不变。"""
         base = {
             "llm": self.llm, "tools": self.tools, "database": self.database,
             "executor": self.executor, "runner": self.runner,
             "coalescer": self.coalescer, "session_class": self.session_class,
-            "run_class": self.run_class,
+            "run_class": self.run_class, "run_store": self.run_store,
             "model": self.model, "max_steps": self.max_steps,
             **self.completion_kwargs,
         }
         base.update(kwargs)
-        return Runtime(**base)
+        derived = Runtime(**base)
+        # 派生 runtime **共享父级的 RunPool**：派生的语义是"同一运行时、改几项配置"，
+        # 运行监护（shutdown 清扫、runs.find 接流）必须看到全部在途 run —— 各派生体
+        # 各自一个池的话，基座 shutdown() 只能清到零。
+        derived.runs = self.runs
+        return derived
 
     def __repr__(self) -> str:
         return (f"<Runtime runner={self.runner.__name__} "

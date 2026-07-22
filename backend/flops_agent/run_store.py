@@ -1,0 +1,54 @@
+"""RunStore —— Run 日志与终态的持久化协议。
+
+服务式内核的运行监护（后台执行、优雅关停、重启续跑、跨进程接流）需要 run 的
+事件日志与状态**跨进程存活**；用哪种存储（Redis / SQLite / 内存）是宿主的事，
+内核只认这组操作 —— 与 ``Database`` 协议同构的边界：**编排机制在内核，部署
+事实走协议注入**。
+
+接线：``Runtime(run_store=...)``（或启动时赋 ``runtime.run_store``）。接上后：
+
+- ``Run`` 构造即 ``create_run``（宿主可据此建 meta：状态 running、起始时间）；
+- 每段合并产物随 ``emit`` 落 ``append_chunks``（**合并后**的日志段 —— 与内核
+  log / 重连游标同一口径，见 execution.Delivery 的警告）；
+- ``finish`` 落 ``mark_finished`` / ``mark_interrupted``（后者对应关停打断，
+  见 ``Runtime.shutdown``）；
+- 重启后旧 run_id 重连：宿主经 ``get_meta`` + ``buffer_range`` 重建只读 run 回放。
+
+所有方法同步（现有后端是快 Redis 调用）；实现内部失败应自行兜底（记日志、
+不上抛）—— 持久化是尽力而为的副轨，绝不该炸断正在跑的 run。
+"""
+from __future__ import annotations
+
+from typing import Any, List, Optional, Protocol, runtime_checkable
+
+
+@runtime_checkable
+class RunStore(Protocol):
+    """Run 日志/终态的持久化边界。"""
+
+    def create_run(self, run_id: str, owner_id: str, session_id: str) -> None:
+        """登记一个新 run（状态 running）。"""
+        ...
+
+    def append_chunks(self, run_id: str, parts: List[str]) -> None:
+        """追加若干段**合并后**日志（下标即重连游标）。"""
+        ...
+
+    def mark_finished(self, run_id: str, status: str = "done") -> None:
+        """正常终态。"""
+        ...
+
+    def mark_interrupted(self, run_id: str) -> None:
+        """被关停/重载打断（非用户取消）：宿主的恢复流程据此找回续跑。"""
+        ...
+
+    def get_meta(self, run_id: str) -> Optional[Any]:
+        """run 元信息（owner/session/状态/起止时间…），无则 None。形态由实现定义。"""
+        ...
+
+    def buffer_range(self, run_id: str, start: int) -> List[str]:
+        """从 ``start`` 起读日志段（重连回放用）。"""
+        ...
+
+
+__all__ = ["RunStore"]

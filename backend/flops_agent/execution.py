@@ -35,9 +35,13 @@ ChatV2 专用包占着 —— 那是产品代码住在内核里，待搬回产�
 from __future__ import annotations
 
 import asyncio
+import logging
+import time
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, AsyncIterator, Dict, List, Optional, Protocol, runtime_checkable
+
+logger = logging.getLogger(__name__)
 
 
 class RunStatus(str, Enum):
@@ -108,10 +112,13 @@ class Run:
         run_id: str,
         *,
         session_id: str = "",
+        owner_id: str = "",
         coalescer: Optional[Coalescer] = None,
+        store: Any = None,
     ):
         self.id = run_id
         self.session_id = session_id
+        self.owner_id = owner_id
         self._coalescer: Coalescer = coalescer or PassthroughCoalescer()
         self._log: List[Any] = []
         self._subscribers: set = set()
@@ -120,6 +127,19 @@ class Run:
         self._stop_requested = False
         self._lock = asyncio.Lock()
         self._finished = asyncio.Event()
+        self.created_at = time.time()
+        self.finished_at: Optional[float] = None
+        #: 被关停/重载打断（非用户取消）。``Runtime.shutdown`` 置位；``finish`` 据此
+        #: 在 store 落 interrupted 而非 done，宿主的恢复流程据此找回续跑。
+        self.interrupted = False
+        # RunStore（可选）：日志段与终态跨进程存活。构造即登记；store 实现自行兜底
+        # 异常 —— 持久化是尽力而为的副轨，绝不炸断 run（这里再兜一层是防实现漏兜）。
+        self._store = store
+        if store is not None:
+            try:
+                store.create_run(run_id, owner_id, session_id)
+            except Exception:
+                logger.exception("run store create_run failed run=%s", run_id)
 
     # ── 状态 ─────────────────────────────────────────────────────────────────
 
@@ -153,12 +173,13 @@ class Run:
     # ── 写入侧（Runner 调用）────────────────────────────────────────────────
 
     async def emit(self, event: Any) -> None:
-        """产出一个事件：进合并器攒 log，同时原样发给在线订阅者。"""
+        """产出一个事件：进合并器攒 log（接了 store 则同步落盘），原样发给在线订阅者。"""
         parts = self._coalescer.feed(event)
         async with self._lock:
             self._log.extend(parts)
             cursor = len(self._log)
             targets = list(self._subscribers)
+        self._persist_parts(parts)
         delivery = Delivery(event=event, cursor=cursor, replayed=False)
         for q in targets:
             try:
@@ -166,6 +187,14 @@ class Run:
             except Exception:
                 # 订阅者队列满 / 已弃：丢这一份即可，它重连时能从 log 补回
                 pass
+
+    def _persist_parts(self, parts: List[Any]) -> None:
+        if not parts or self._store is None:
+            return
+        try:
+            self._store.append_chunks(self.id, parts)
+        except Exception:
+            logger.exception("run store append_chunks failed run=%s", self.id)
 
     async def finish(
         self,
@@ -184,20 +213,67 @@ class Run:
             from .events import Error as _ErrorEvent
 
             await self.emit(_ErrorEvent(message=str(error) or type(error).__name__, exc=error))
+        flush_parts = self._coalescer.flush()
         async with self._lock:
             if self.done:
                 return
-            self._log.extend(self._coalescer.flush())
+            self._log.extend(flush_parts)
+            buf_len = len(self._log)
             self._status = status
             self._error = error
             targets = list(self._subscribers)
             self._subscribers.clear()
+        self.finished_at = time.time()
+        self._persist_parts(flush_parts)
+        if self._store is not None:
+            try:
+                if self.interrupted:
+                    self._store.mark_interrupted(self.id)
+                else:
+                    self._store.mark_finished(self.id, status="done")
+            except Exception:
+                logger.exception("run store mark_finished/interrupted failed run=%s", self.id)
+        # 哨兵前投递 seam：宿主可给在线订阅者补终帧（如"最终重连游标"——flush 残段
+        # 订阅者已实时看过，只差新游标；这类帧**不进 log**，进了会让重连者收到陈旧游标）。
+        for extra in self._pre_sentinel_deliveries(flush_parts, buf_len):
+            for q in targets:
+                try:
+                    q.put_nowait(extra)
+                except Exception:
+                    pass
         for q in targets:
             try:
                 q.put_nowait(None)     # 哨兵：订阅者据此结束迭代
             except Exception:
                 pass
         self._finished.set()
+
+    def _pre_sentinel_deliveries(self, flush_parts: List[Any], buf_len: int) -> List["Delivery"]:
+        """finish 收尾、哨兵之前要补投给在线订阅者的 Delivery（不进 log）。默认无。"""
+        return []
+
+    async def interrupt_for_shutdown(self) -> None:
+        """关停打断：置 interrupted、store 落标、唤醒全部订阅者 —— **不置终态**。
+
+        与 :meth:`finish` 的分别：关停时驱动任务尚在（随后被宿主/事件循环取消），
+        run 不该被标成 done —— 恢复流程要靠 store 里的 interrupted 找回它续跑。
+        订阅者收哨兵立即关流（前端据此走重连），与历史产品清扫钩子语义一致。
+        """
+        async with self._lock:
+            if self.done:
+                return
+            self.interrupted = True
+            targets = list(self._subscribers)
+        if self._store is not None:
+            try:
+                self._store.mark_interrupted(self.id)
+            except Exception:
+                logger.exception("run store mark_interrupted failed run=%s", self.id)
+        for q in targets:
+            try:
+                q.put_nowait(None)
+            except Exception:
+                pass
 
     # ── 读取侧（订阅者）─────────────────────────────────────────────────────
 
@@ -293,6 +369,10 @@ class RunPool:
 
     def active_sessions(self) -> List[str]:
         return list(self._by_session)
+
+    def active(self) -> List["Run"]:
+        """全部在途 Run 的快照（关停清扫 / 监护巡检用）。"""
+        return list(self._by_id.values())
 
     def __len__(self) -> int:
         return len(self._by_id)
