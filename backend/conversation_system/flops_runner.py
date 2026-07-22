@@ -1008,7 +1008,6 @@ class FlopsRunner(Runner):
 
             try:
                 async for _kev in self.run_events(
-                    llm=_flops_llm_client,
                     context=agent_ctx,
                     cancel_check=_cancel_check,
                     max_steps=self.max_steps,
@@ -2943,7 +2942,6 @@ class FlopsRunner(Runner):
     async def run_events(
         self,
         *,
-        llm: Any,
         context: Any,
         cancel_check: Any = None,
         max_steps: int = -1,
@@ -2996,7 +2994,7 @@ class FlopsRunner(Runner):
                     req = {"messages": messages, "stream": True}
                 # LLM 异常上抛（生产恒 raise_llm_errors=True）：宿主自己的错误
                 # 处理归类、落库并发它的错误帧。
-                stream = await llm.acompletion(**req)
+                stream = await self.runtime.llm.acompletion(**req)
 
                 # 2) 流解析为结构化事件（产品可改写）
                 acc = _StreamAccumulator()

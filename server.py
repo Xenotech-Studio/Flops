@@ -5450,6 +5450,7 @@ runtime = _KernelRuntime(
     session_class=FlopsSession,
     runner=FlopsRunner,
     coalescer=ChatV2StreamCoalescer,
+    llm=_flops_llm_client,        # LLM seam 归位内核（B1）：稳定包装对象，桩点 set_llm_stream_client 仍生效
     max_steps=MAX_STEPS,
 )
 # 记忆 seam：进程级 Agent 身份（现阶段只承载 Memory；人设组装仍在 prompts 侧）
