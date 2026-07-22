@@ -80,21 +80,10 @@
       _format_ask_answers_for_subagent → flops_runner（server 旧名重绑同一对象，
       **contextvar 读写必须同源**）。测试从 AST 抽取逐个改指真模块。
       **还剩**：
-      - `build_request`（基类 115 行）。依赖 4 个 server 本地 LLM-wire 助手，且
-        每个还拖着自己的簇（2026-07-22 深夜勘探结论，动手前按簇规划）：
-        * `_strip_image_url_parts_for_nonvision_model` + `_balance_tool_calls_for_wire`
-          （含 `_DANGLING_TOOL_CALL_FILLER`）—— 纯 wire 修复，可直搬 llm_system
-          新模块（建议 `llm_system/wire_prep.py`）；
-        * `_write_llm_request_log` —— 连 debug-log 簇（`_llm_logs_dir` /
-          `_truncate_for_llm_log` / `FLOPS_DEBUG_LLM_LOGS` / `..._MAX_CHARS`），
-          整簇一起搬；
-        * `_get_model_vision_capabilities` —— 连视觉能力表簇（`_VISION_CAP_*` 常量 /
-          `_normalize_vision_caps_stored` / `market_id_of`），且与 admin 视觉测试的
-          `_persist_vision_capability` 共享——**读侧搬走时写侧要么同搬要么同模块**，
-          拆开会重演"read 路径漏审计"那类事故。
-        不要用 admin router 式的 71 符号晚绑注入来绕（那是已定性的假模块边界）。
-      - `generate_response` 内嵌 `_assistant_with_reasoning` 闭包与 `_h_build_assistant_message`
-        语义重合（纯文本轮同款）——build_request 迁移时可一并收敛。
+      - ✅ build_request 已迁（`d3c81dc`，_build_completion_kw）；三依赖簇已按簇
+        搬入 llm_system（`a4ed17d`：request_log / vision_caps 读写同模块 / wire_prep）。
+      - `generate_response` 内嵌 `_assistant_with_reasoning` 闭包与
+        `_h_build_assistant_message` 语义重合——emit 翻转时一并收敛。
       - `_stage_ask_user_question`(94) / `_stage_safety_review`(150) 两个 staging
         助手（PUI/redis/截断/APNs 耦合重；`_h_after_execute` 经 self.hooks 调用
         前者，driver 闭包 3887 经 `_flops_hooks` 调用后者）；
