@@ -654,7 +654,6 @@ class FlopsRunner(Runner):
         收编而入 self）；``self.scratch`` 与 ``_HookContext.scratch`` 仅为
         测试装载器兼容保留，运行期空置。"""
         # ── 请求级依赖（工厂 attach 时注入）───────────────────────────────
-        self.is_chat_v2 = False
         self.chat_run_id = ""
         self.conversation: Dict[str, Any] = {}
         self.run_hooks: Any = None
@@ -1378,7 +1377,7 @@ class FlopsRunner(Runner):
                 _asst["tool_calls"] = tcd
                 self.assistant_msg = _asst
             # pre-dispatch save + pending_tool_calls hash（inline 15358-15390）
-            if self.is_chat_v2 and self.chat_run_id and app_state.redis_client_user:
+            if self.chat_run_id and app_state.redis_client_user:
                 try:
                     _conversation_store.merge_meta(self.conversation, self.user_id, self.conversation_id)
                     self.conversation["messages"] = self.chat_messages
@@ -1562,7 +1561,7 @@ class FlopsRunner(Runner):
             _hr = _prepare_history_revision_sse_after_tool_step_save(self.conversation_id, self.conversation)
             _conversation_store.save(self.user_id, self.conversation_id, self.conversation)
             _save_ok = True
-            if self.is_chat_v2 and self.chat_run_id and app_state.redis_client_user:
+            if self.chat_run_id and app_state.redis_client_user:
                 try:
                     app_state.redis_client_user.delete(pending_tool_calls_key(self.chat_run_id))
                 except Exception:
@@ -1947,7 +1946,7 @@ class FlopsRunner(Runner):
         )
 
     def drv_note_run_progress(self) -> None:
-        if self.is_chat_v2 and self.chat_run_id and get_run_store() is not None:
+        if self.chat_run_id and get_run_store() is not None:
             try:
                 get_run_store().note_progress(self.chat_run_id)
             except Exception:
@@ -2000,7 +1999,6 @@ class FlopsRunner(Runner):
         conversation,
         conversation_id,
         flops_auth,
-        is_chat_v2,
         key,
         messages,
         regenerate,
@@ -2023,7 +2021,6 @@ class FlopsRunner(Runner):
             "error": "用户未在规定时间内做出选择",
             "agent_hint": "提问超时：用户未点选，**不代表拒绝**。可向用户说明并询问是否继续；不要替用户猜答案。",
         }
-        self.is_chat_v2 = is_chat_v2
         self.chat_run_id = chat_run_id
         self.conversation = conversation
         self.request_start_time = request_start_time
@@ -2106,7 +2103,6 @@ class FlopsRunner(Runner):
         step = ctx.step
         request_id = ctx.request_id
         request_start_time = (self.request_start_time or 0.0)
-        is_chat_v2 = bool(self.is_chat_v2)
         chat_run_id = (self.chat_run_id or "")
         messages = ctx.messages
         llm_messages = ctx.llm_messages
@@ -2114,7 +2110,7 @@ class FlopsRunner(Runner):
         redis_client = app_state.redis_client_user
 
         # 1) Phase-5.C resume
-        if step == 0 and is_chat_v2 and chat_run_id and redis_client and messages:
+        if step == 0 and chat_run_id and redis_client and messages:
             _last_msg = messages[-1] if isinstance(messages[-1], dict) else None
             if (
                 _last_msg

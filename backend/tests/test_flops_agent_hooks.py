@@ -319,7 +319,7 @@ _FIXED_UUID = _types.SimpleNamespace(uuid4=lambda: _types.SimpleNamespace(hex="0
 
 def test_before_step_proceeds_when_nothing_staged():
     hooks = _mk_runner()
-    dec = _run(hooks._plan_step_bridges(_ctx(is_chat_v2=False)))
+    dec = _run(hooks._plan_step_bridges(_ctx()))
     assert dec.action is StepAction.PROCEED
     print("test_before_step_proceeds_when_nothing_staged OK")
 
@@ -328,7 +328,7 @@ def test_before_step_ask_bridge_skips_llm():
     _frmod.uuid = _FIXED_UUID
     hooks = _mk_runner()
     qs = [{"question": "pick one", "options": ["a", "b"]}]
-    ctx = _ctx(auto_ask_pending_questions=qs, is_chat_v2=False, chat_run_id="")
+    ctx = _ctx(auto_ask_pending_questions=qs, chat_run_id="")
     dec = _run(hooks._plan_step_bridges(ctx))
     assert dec.action is StepAction.SKIP_LLM
     assert len(dec.tool_calls) == 1
@@ -349,7 +349,7 @@ def test_before_step_subagent_continue_bridge():
     _frmod._format_ask_answers_for_subagent = lambda ans: f"answer:{ans}"
     hooks = _mk_runner()
     ctx = _ctx(auto_continue_subagent={"agent_type": "cursor", "session_id": "sess_9",
-                                       "answers": ["a"]}, is_chat_v2=False)
+                                       "answers": ["a"]})
     dec = _run(hooks._plan_step_bridges(ctx))
     assert dec.action is StepAction.SKIP_LLM
     tc = dec.tool_calls[0]
@@ -368,7 +368,7 @@ def test_before_step_phase5c_resume():
     tail = {"role": "assistant", "content": "",
             "tool_calls": [{"id": "tc1", "type": "function",
                             "function": {"name": "local_exec_command", "arguments": "{}"}}]}
-    ctx = _ctx(is_chat_v2=True, chat_run_id="run1")
+    ctx = _ctx(chat_run_id="run1")
     ctx.messages.append(tail)
     ctx.step = 0
     dec = _run(hooks._plan_step_bridges(ctx))

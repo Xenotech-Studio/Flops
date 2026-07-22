@@ -215,8 +215,6 @@ def apply_contribution(
             unchanged_prefix_len=_regen_unchanged_prefix_len,
         )
     elif continue_agent:
-        if not req.is_chat_v2:
-            raise HTTPException(status_code=400, detail="continue_agent is only supported on chat_v2")
         if messages and messages[-1].get("role") == "user" and messages[-1].get("isMeta"):
             raise HTTPException(
                 status_code=400,

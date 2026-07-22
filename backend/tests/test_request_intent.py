@@ -17,8 +17,8 @@ from conversation_system.request_intent import (  # noqa: E402
 )
 
 
-def kind(body, *, v2=True, msg=False):
-    return classify(body, is_chat_v2=v2, message_nonempty=msg)
+def kind(body, *, msg=False):
+    return classify(body, message_nonempty=msg)
 
 
 # ── 带新发言 ─────────────────────────────────────────────────────────────────
@@ -56,11 +56,6 @@ def test_empty_v2_body_means_subscribe():
     print("test_empty_v2_body_means_subscribe OK")
 
 
-def test_v1_has_no_subscribe_concept():
-    """v1 没有 run 的概念，空 body 仍按新消息走，由下游报参数错误。"""
-    assert kind({}, v2=False) is Intent.NEW_MESSAGE
-    assert kind({"subscribe_only": True}, v2=False) is Intent.NEW_MESSAGE
-    print("test_v1_has_no_subscribe_concept OK")
 
 
 # ── 内部自调用 ───────────────────────────────────────────────────────────────
@@ -83,12 +78,6 @@ def test_internal_intents_are_marked_as_such():
     print("test_internal_intents_are_marked_as_such OK")
 
 
-def test_internal_intents_are_v2_only():
-    """v1 上不存在 run，这些内部形态无从谈起。"""
-    for body in [{"internal_resume_run_id": "r1"}, {"background_trigger": True},
-                 {"resume_user_interaction": True}]:
-        assert not kind(body, v2=False).is_internal, body
-    print("test_internal_intents_are_v2_only OK")
 
 
 def test_blank_resume_id_is_not_a_resume():
@@ -138,13 +127,13 @@ def test_a_single_request_is_not_a_conflict():
 
 # ── 穷举等价对拍 ─────────────────────────────────────────────────────────────
 
-def _legacy_is_subscribe(b, v2, msg):
-    """重构前那个五项布尔式，逐字照抄。"""
-    internal_resume = bool(str(b.get("internal_resume_run_id") or "").strip()) and v2
-    background_trigger = (b.get("background_trigger") is True) and v2
-    resume_interaction = (b.get("resume_user_interaction") is True) and v2
+def _legacy_is_subscribe(b, msg):
+    """重构前那个五项布尔式，逐字照抄（v1 已删，v2 恒真代入化简）。"""
+    internal_resume = bool(str(b.get("internal_resume_run_id") or "").strip())
+    background_trigger = b.get("background_trigger") is True
+    resume_interaction = b.get("resume_user_interaction") is True
     return (
-        v2 and not internal_resume and not background_trigger and not resume_interaction
+        not internal_resume and not background_trigger and not resume_interaction
         and (bool(b.get("subscribe_only"))
              or (not msg and b.get("regenerate") is not True
                  and b.get("continue_agent") is not True))
@@ -152,7 +141,7 @@ def _legacy_is_subscribe(b, v2, msg):
 
 
 def test_exhaustive_equivalence_with_the_old_boolean():
-    """全部 256 组组合上与原条件式等价。
+    """全部 128 组组合上与原条件式等价。
 
     抽查几个用例正好会漏掉那些没人想过的组合 —— 而「没人想过」恰恰是这种五项布尔式
     出错的地方。
@@ -161,17 +150,16 @@ def test_exhaustive_equivalence_with_the_old_boolean():
               "subscribe_only", "regenerate", "continue_agent"]
     checked = 0
     for values in itertools.product([None, True], repeat=len(fields)):
-        for v2 in (True, False):
-            for msg in (True, False):
-                body = {
-                    f: (("r1" if f.endswith("_id") else True) if v else None)
-                    for f, v in zip(fields, values)
-                }
-                expected = _legacy_is_subscribe(body, v2, msg)
-                actual = not classify(body, is_chat_v2=v2, message_nonempty=msg).starts_execution
-                assert actual == expected, (body, v2, msg)
-                checked += 1
-    assert checked == 256
+        for msg in (True, False):
+            body = {
+                f: (("r1" if f.endswith("_id") else True) if v else None)
+                for f, v in zip(fields, values)
+            }
+            expected = _legacy_is_subscribe(body, msg)
+            actual = not classify(body, message_nonempty=msg).starts_execution
+            assert actual == expected, (body, msg)
+            checked += 1
+    assert checked == 128
     print(f"test_exhaustive_equivalence_with_the_old_boolean OK ({checked} 组)")
 
 
@@ -183,8 +171,8 @@ from fastapi import HTTPException as _HTTPExc  # noqa: E402
 from conversation_system.request_intent import parse_chat_request  # noqa: E402
 
 
-def _parse(body, path="/api/conversations/c1/chat_v2", header=None):
-    return parse_chat_request(body, path=path, device_header=header)
+def _parse(body, header=None):
+    return parse_chat_request(body, device_header=header)
 
 
 def _expect_400(body, needle):
@@ -199,14 +187,13 @@ def _expect_400(body, needle):
 def test_parse_normalization():
     r = _parse({"message": "hi", "thinking_strength": "AUTO", "replay_from": "x",
                 "run_id": " r1 "}, header=" dev9 ")
-    assert r.is_chat_v2 and r.msg_nonempty
+    assert r.msg_nonempty
     assert r.thinking_strength is None          # auto → None（老前端兼容）
     assert r.replay_from == 0                    # 非法值静默归 0
     assert r.run_id_from_client == "r1"
     assert r.active_device_id == "dev9"          # body 无 device_id → header 回退
     r2 = _parse({"message": "hi", "device_id": "body-dev"}, header="hdr-dev")
     assert r2.active_device_id == "body-dev"     # body 优先
-    assert not _parse({"message": "hi"}, path="/api/conversations/c1/chat").is_chat_v2
     print("test_parse_normalization OK")
 
 

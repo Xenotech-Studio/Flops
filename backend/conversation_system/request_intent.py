@@ -96,7 +96,6 @@ _INTERNAL_ORDER = (
 def classify(
     body: Optional[Dict[str, Any]],
     *,
-    is_chat_v2: bool,
     message_nonempty: bool,
 ) -> Intent:
     """判定这次请求的意图。
@@ -110,18 +109,18 @@ def classify(
     2. **显式 subscribe_only** —— 客户端明说了只是来接流；
     3. **重新生成 / 继续** —— 不带新发言但要跑；
     4. **有新发言** → 新消息；
-    5. **什么都没有** —— v2 下视同接流（刷新页面、换设备的常态），v1 没有这个概念
-       所以仍按新消息处理，由下游报参数错误。
+    5. **什么都没有** —— 视同接流（刷新页面、换设备的常态）。
+
+    （v1 ``/chat`` 端点已删除；本函数只描述 chat_v2 语义。）
     """
     body = body if isinstance(body, dict) else {}
 
-    if is_chat_v2:
-        for field, intent in _INTERNAL_ORDER:
-            value = body.get(field)
-            if (str(value).strip() if field.endswith("_id") else value is True) and value:
-                return intent
-        if bool(body.get("subscribe_only")):
-            return Intent.SUBSCRIBE
+    for field, intent in _INTERNAL_ORDER:
+        value = body.get(field)
+        if (str(value).strip() if field.endswith("_id") else value is True) and value:
+            return intent
+    if bool(body.get("subscribe_only")):
+        return Intent.SUBSCRIBE
 
     if body.get("regenerate") is True:
         return Intent.REGENERATE
@@ -129,7 +128,7 @@ def classify(
         return Intent.CONTINUE
     if message_nonempty:
         return Intent.NEW_MESSAGE
-    return Intent.SUBSCRIBE if is_chat_v2 else Intent.NEW_MESSAGE
+    return Intent.SUBSCRIBE
 
 
 def conflicting_fields(body: Optional[Dict[str, Any]], *, message_nonempty: bool) -> list:
@@ -160,7 +159,6 @@ class ChatRequest:
     """
 
     body: Dict[str, Any]
-    is_chat_v2: bool
     raw_client_message: Any
     message: Any
     attachments: List[dict]
@@ -252,14 +250,13 @@ class ChatRequest:
             log.info(f"{prefix}[用户消息 multimodal 共 {len(message)} 段]")
 
 
-def parse_chat_request(body: Any, *, path: str, device_header: Optional[str]) -> ChatRequest:
+def parse_chat_request(body: Any, *, device_header: Optional[str]) -> ChatRequest:
     """HTTP body → :class:`ChatRequest`（归一化 + 意图判定，纯函数不抛业务错）。
 
     逐字段与历史端点内联解析同语义；``thinking_strength`` 的 auto/空归一为 None
     （老前端不更新也正常），``replay_from`` 非法值静默归 0。
     """
     b = body if isinstance(body, dict) else {}
-    is_chat_v2 = str(path or "").endswith("/chat_v2")
     raw_client_message = b.get("message")
     attachments = _extract_flops_attachments_from_raw_message(raw_client_message)
     refs = _extract_flops_refs_from_request_body(b)
@@ -267,9 +264,9 @@ def parse_chat_request(body: Any, *, path: str, device_header: Optional[str]) ->
     regenerate = b.get("regenerate") is True
     continue_agent = b.get("continue_agent") is True
     internal_resume_run_id = str(b.get("internal_resume_run_id") or "").strip()
-    internal_resume = bool(internal_resume_run_id) and is_chat_v2
-    background_trigger = (b.get("background_trigger") is True) and is_chat_v2
-    resume_user_interaction = (b.get("resume_user_interaction") is True) and is_chat_v2
+    internal_resume = bool(internal_resume_run_id)
+    background_trigger = b.get("background_trigger") is True
+    resume_user_interaction = b.get("resume_user_interaction") is True
     request_device_id = (b.get("device_id") or "").strip()
     active_device_id = request_device_id or (device_header or "").strip()
     subscribe_only = bool(b.get("subscribe_only"))
@@ -290,7 +287,6 @@ def parse_chat_request(body: Any, *, path: str, device_header: Optional[str]) ->
     )
     req = ChatRequest(
         body=b,
-        is_chat_v2=is_chat_v2,
         raw_client_message=raw_client_message,
         message=message,
         attachments=attachments,
@@ -309,5 +305,5 @@ def parse_chat_request(body: Any, *, path: str, device_header: Optional[str]) ->
         replay_from=replay_from,
         msg_nonempty=bool(msg_nonempty),
     )
-    req.intent = classify(b, is_chat_v2=is_chat_v2, message_nonempty=req.msg_nonempty)
+    req.intent = classify(b, message_nonempty=req.msg_nonempty)
     return req

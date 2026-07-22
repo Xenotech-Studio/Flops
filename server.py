@@ -9791,7 +9791,6 @@ def _get_client_ip_from_request(req: Request) -> Optional[str]:
 _replay_opened_tool_packages_from_messages = replay_opened_tool_packages_from_messages
 
 
-@app.post("/api/conversations/{conversation_id}/chat")
 def _resolve_kconv_for_queue(request: Any, user_id: str, conversation_id: str) -> Optional[bytes]:
     """加密对话：从请求 k_conv_wire 解出 K_conv（用于入队时加密 content 落盘）；非加密返回 None。失败 400。"""
     try:
@@ -10070,11 +10069,7 @@ async def chat_stream(
     服务端内部起 run（恢复续跑 / 后台触发 / 挂起续起）**直接调本函数并传
     ``http_request=None``**：内部调用没有传输层事实（path / client_ip /
     Authorization 取内部默认），不构造假 Request 伪装 HTTP。"""
-    _req = parse_chat_request(
-        request,
-        path=str(http_request.url.path or "") if http_request is not None else "/chat_v2",
-        device_header=x_flops_device_id,
-    )
+    _req = parse_chat_request(request, device_header=x_flops_device_id)
     client_ip = (
         _get_client_ip_from_request(http_request) if http_request is not None else "internal"
     )
@@ -10103,7 +10098,6 @@ async def chat_stream(
 
         # _req 已在 HTTP 皮解析（ChatRequest：归一化/七意图/校验/日志）；此处解包成
         # 既有局部名供下游沿用（端点塌缩推进中，下游收敛后解包块随之消失）。
-        is_chat_v2 = _req.is_chat_v2
         raw_client_message = _req.raw_client_message
         flops_attachment_meta = _req.attachments
         flops_refs_meta = _req.refs
@@ -10202,7 +10196,7 @@ async def chat_stream(
         # 触发时通常无 active run 才没暴露）。这俩本就要新起 run（spawner 已基于 active_chat_v2_run_id precheck、
         # 挂起轮的 run 也已 return→finish），故只对「普通外部请求」做 active-run 检查，internal self-call 不进
         # 此分支、自动跳过 latest-run 409。
-        if is_chat_v2 and not background_trigger and not resume_user_interaction:
+        if not background_trigger and not resume_user_interaction:
             existing_run = await _chat_v2_get_run(user_id, conversation_id, run_id_from_client)
             if existing_run is not None and await existing_run.is_active():
                 raise HTTPException(status_code=409, detail="A chat_v2 run is already active for this conversation")
@@ -10239,24 +10233,21 @@ async def chat_stream(
         # 加密对话：把本 run 的 K_conv/K_agent 登记进进程内存表（不进 keystash）。登记点在前奏
         # （load+解密+投影）之前，确保「还在驱动中」的 run 也能被 SIGTERM flush 拿到。续起路径
         # 已在 _chatv2_self_call_resume.take 后登记过，这里对其是同值重申（幂等）；新 run 则首次登记。
-        if is_chat_v2 and (_kconv_bytes is not None or _kagent_bytes is not None):
+        if _kconv_bytes is not None or _kagent_bytes is not None:
             _inflight_run_keys[chat_run_id] = (_kconv_bytes, _kagent_bytes)
             _inflight_registered_rid = chat_run_id
 
         # 服务端驱动 TTS：本 run 的合成器（懒启动；无音频订阅者 / 未配置 / 出错则自停用，绝不连火山
         # 也绝不触碰 LLM 生成）。仅 chat_v2 有音频订阅模型。feed()/finish() 同步非阻塞，不拖慢 token 循环。
         _tts_synth = None
-        if is_chat_v2:
-            try:
-                from tts_system.audio_broker import make_run_synthesizer
-                # 加密对话：把本 run 的 K_conv（与上面登记 _inflight_run_keys 的同一 32B 明文密钥，
-                # 非加密对话为 None）交给合成器，落库时用它 AES-GCM 加密 mp3 再传 COS（不新增服务端存储）。
-                _tts_synth = make_run_synthesizer(user_id, conversation_id, chat_run_id, k_conv=_kconv_bytes)
-            except Exception:
-                _tts_synth = None
+        try:
+            from tts_system.audio_broker import make_run_synthesizer
+            # 加密对话：把本 run 的 K_conv（与上面登记 _inflight_run_keys 的同一 32B 明文密钥，
+            # 非加密对话为 None）交给合成器，落库时用它 AES-GCM 加密 mp3 再传 COS（不新增服务端存储）。
+            _tts_synth = make_run_synthesizer(user_id, conversation_id, chat_run_id, k_conv=_kconv_bytes)
+        except Exception:
+            _tts_synth = None
 
-        # 内核 run 把手引用（Run 统一第 6 步）：generate_response 先于 runtime.start 定义，
-        # 经此 ref 在 run 起跑后读到把手（取消检查读 run.stop_requested）。
 
         # ── 本轮 Runner 的请求级装配参数（emit 翻转后 generate_response 消亡，
         #    事件流生成即 FlopsRunner._generate_events；chat_v2 / 旧版直连共用）──
@@ -10278,7 +10269,6 @@ async def chat_stream(
             conversation_id=conversation_id,
             flops_auth=flops_auth,
             is_cancelled=lambda: is_conversation_cancelled(user_id, conversation_id),
-            is_chat_v2=is_chat_v2,
             key=key,
             max_steps=MAX_STEPS,
             messages=messages,
@@ -10295,83 +10285,71 @@ async def chat_stream(
             user_id=user_id,
         )
         
-        if is_chat_v2:
-            run_id = chat_run_id
-            # ══ Run 统一第 6 步：执行与投递由内核 Run 承载 ═══════════════════════
-            # runtime.start() 起后台任务（管道 Runner 把 generate_response 的序列化帧
-            # emit 进内核 run）；HTTP 侧 _chat_v2_subscribe_stream 经 run.subscribe(
-            # from_cursor=replay_from) 只读订阅。合并与 Redis 落盘单点收在
-            # PersistingChatV2Coalescer —— 内核 log 与跨进程 buffer 同源同游标。
-            _prelude_chunks = _chat_v2_prelude_chunks(run_id, internal_resume)
+        # ══ 起 run（v1 /chat 直连端点已删除，chat_v2 是唯一通道）══════════════
+        # runtime.start() 起后台任务（FlopsRunner 由内核 drive() 直驱、帧 emit 进
+        # 内核 run）；HTTP 侧 _chat_v2_subscribe_stream 经 run.subscribe(
+        # from_cursor=replay_from) 只读订阅。
+        run_id = chat_run_id
+        _prelude_chunks = _chat_v2_prelude_chunks(run_id, internal_resume)
 
-            # 注意：K_conv / K_agent **不再在此处（run 创建时）写入 keystash** —— 那样密钥整个 run
-            # 期间都躺在 kernel keyring 里，泄露面过大。改为运行期只放进程内存（_inflight_run_keys，
-            # 已在 chat_run_id 赋值处登记），仅在 SIGTERM 早期 wrapper 里 flush 进 keystash 供新进程
-            # recovery take。代价：非优雅死亡（SIGKILL/OOM/崩溃）下密钥没机会落盘 → 该 run 不可恢复，
-            # 这是有意接受的取舍。
+        # 注意：K_conv / K_agent **不再在此处（run 创建时）写入 keystash** —— 那样密钥整个 run
+        # 期间都躺在 kernel keyring 里，泄露面过大。改为运行期只放进程内存（_inflight_run_keys，
+        # 已在 chat_run_id 赋值处登记），仅在 SIGTERM 早期 wrapper 里 flush 进 keystash 供新进程
+        # recovery take。代价：非优雅死亡（SIGKILL/OOM/崩溃）下密钥没机会落盘 → 该 run 不可恢复，
+        # 这是有意接受的取舍。
 
-            async def _pipe_teardown() -> None:
-                # 历史 _v2_worker finally 的后半段（run.finish() 之后）：清 active run 指针 +
-                # 内存密钥登记 + keystash 暂存。SIGTERM cancel 路径下 run.finish() 内的 await
-                # 会再抛 CancelledError → 本函数不执行 → 密钥登记保留（已由早期 wrapper flush
-                # 进 keystash 供新进程 recovery take）、keystash 条目也不被误删。设计如此 ——
-                # 不要在管道 Runner 的 finally 里对 BaseException 强行兜底。
-                await _chat_v2_clear_redis_active_run(user_id, conversation_id, run_id)
-                _inflight_run_keys.pop(run_id, None)
-                if _kconv_bytes is not None or _kagent_bytes is not None:
-                    try:
-                        from data_crypto import keystash as _keystash
-                        if _kconv_bytes is not None:
-                            _keystash.evict(f"kconv:{run_id}")
-                        if _kagent_bytes is not None:
-                            _keystash.evict(f"kagent:{run_id}")
-                    except Exception:
-                        pass
+        async def _pipe_teardown() -> None:
+            # 历史 _v2_worker finally 的后半段（run.finish() 之后）：清 active run 指针 +
+            # 内存密钥登记 + keystash 暂存。SIGTERM cancel 路径下 run.finish() 内的 await
+            # 会再抛 CancelledError → 本函数不执行 → 密钥登记保留（已由早期 wrapper flush
+            # 进 keystash 供新进程 recovery take）、keystash 条目也不被误删。设计如此 ——
+            # 不要在管道 Runner 的 finally 里对 BaseException 强行兜底。
+            await _chat_v2_clear_redis_active_run(user_id, conversation_id, run_id)
+            _inflight_run_keys.pop(run_id, None)
+            if _kconv_bytes is not None or _kagent_bytes is not None:
+                try:
+                    from data_crypto import keystash as _keystash
+                    if _kconv_bytes is not None:
+                        _keystash.evict(f"kconv:{run_id}")
+                    if _kagent_bytes is not None:
+                        _keystash.evict(f"kagent:{run_id}")
+                except Exception:
+                    pass
 
-            def _chatv2_runner_factory(*, runtime, session, query, run):
-                # runtime.start 的 runner 注入点：构造 + 装配在同一同步段完成，
-                # drive 任务在下一个 await 点才起跑。
-                r = FlopsRunner(runtime=runtime, session=session, query=query, run=run)
-                r.request_id = request_id
-                r.attach_chat_request(
-                    prelude_chunks=_prelude_chunks,
-                    run_teardown=_pipe_teardown,
-                    **_attach_kwargs,
-                )
-                return r
-
-            _pipe_runtime = _chatv2_kernel_runtime.with_overrides(
-                runner=_chatv2_runner_factory,
-                coalescer=ChatV2StreamCoalescer,  # 落盘由内核 RunStore 机制承担，合并器回归纯合并
+        def _chatv2_runner_factory(*, runtime, session, query, run):
+            # runtime.start 的 runner 注入点：构造 + 装配在同一同步段完成，
+            # drive 任务在下一个 await 点才起跑。
+            r = FlopsRunner(runtime=runtime, session=session, query=query, run=run)
+            r.request_id = request_id
+            r.attach_chat_request(
+                prelude_chunks=_prelude_chunks,
+                run_teardown=_pipe_teardown,
+                **_attach_kwargs,
             )
-            # start() 内无 await：Run 构造（含 create_run 落盘 + store latest 索引 +
-            # 内核池注册）在同一同步段完成，驱动任务在下一个 await 点才开始跑 ——
-            # 可查先于任何可观察副作用，与历史「先注册再 spawn worker」的保护序一致。
-            # query 实体化：NEW_MESSAGE 的贡献以内核 Query 流经 start（其余意图 None）。
-            # 贡献的追加/持久化已由 contribution 完成，FlopsRunner.accept_query 为 no-op。
-            run = _pipe_runtime.start(_ksession, _contrib.query, run_id=run_id)
-            run.user_id = user_id
-            run.conversation_id = conversation_id
+            return r
 
-            await _chat_v2_write_active_run_meta(
-                user_id, conversation_id, key, run_id, internal_resume=internal_resume
-            )
-
-            return _sse_response(
-                _chat_v2_subscribe_stream(run, replay_from=max(0, replay_from)),
-                force_kconv=_kconv_bytes,
-            )
-
-        # 旧版（非 chat_v2）直连出口：执行就在 SSE 生成器里跑，订阅者断线即执行中断。
-        # 不经内核 run（run=None），事件流直接序列化进响应。
-        _legacy_runner = FlopsRunner(
-            runtime=_chatv2_kernel_runtime, session=_ksession, query=_contrib.query, run=None,
+        _pipe_runtime = _chatv2_kernel_runtime.with_overrides(
+            runner=_chatv2_runner_factory,
+            coalescer=ChatV2StreamCoalescer,  # 落盘由内核 RunStore 机制承担，合并器回归纯合并
         )
-        _legacy_runner.request_id = request_id
-        _legacy_runner.attach_chat_request(**_attach_kwargs)
+        # start() 内无 await：Run 构造（含 create_run 落盘 + store latest 索引 +
+        # 内核池注册）在同一同步段完成，驱动任务在下一个 await 点才开始跑 ——
+        # 可查先于任何可观察副作用，与历史「先注册再 spawn worker」的保护序一致。
+        # query 实体化：NEW_MESSAGE 的贡献以内核 Query 流经 start（其余意图 None）。
+        # 贡献的追加/持久化已由 contribution 完成，FlopsRunner.accept_query 为 no-op。
+        run = _pipe_runtime.start(_ksession, _contrib.query, run_id=run_id)
+        run.user_id = user_id
+        run.conversation_id = conversation_id
+
+        await _chat_v2_write_active_run_meta(
+            user_id, conversation_id, key, run_id, internal_resume=internal_resume
+        )
+
         return _sse_response(
-            _sse_serialize(_legacy_runner._generate_events()), force_kconv=_kconv_bytes
+            _chat_v2_subscribe_stream(run, replay_from=max(0, replay_from)),
+            force_kconv=_kconv_bytes,
         )
+
     except BaseException:
         _session_log_file.set(None)
         if session_log_file is not None:
