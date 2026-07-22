@@ -41,6 +41,31 @@
 **不要做的**：给内核 `Run` 加一个 `cancel_check` 回调参数。那会让内核凭空知道
 「打断意愿可能来自别处」这件宿主细节，而收益只是省掉产品侧十几行。
 
+**2026-07-23 修订（用户定向）：上面这条也画保守了 —— 取消整套是运行监护的一部分，
+应内核自带。** 与第 3 节修订同一逻辑：每个采用者都要手搓「跨进程打断 + 重启存活 +
+传播到在途工具」，内核就退化成循环库。修订后的设计：
+
+1. **打断意愿持久化进 RunStore 协议**：`request_stop(run_id)` /
+   `stop_requested(run_id) -> bool`（或并进 run meta 字段）。跨进程与 reload
+   窗口存活由 store 天然获得；Redis 键形态与 TTL 是产品 store 实现的部署事实。
+2. **store → 内存的搬运上收内核**：`Runtime.start` 起 run 时自动起 watcher
+   （即今天产品侧 cancel_bridge 的整个上收），poll store 意愿 → `run.stop()`。
+   检查点仍逐 chunk 读**内存标志**（零成本、灵敏度不降）；打断入口仍只有
+   `run.stop()` 一个 —— 原「不要加 cancel_check 回调」的判断保持成立，
+   变的只是标志的权威源从进程内存升级为 store。
+3. **传播到在途工具执行**：ToolExecutor 协议加可选 `abort(call, tctx)` /
+   `abort_inflight(session_id)`；run 停止生效时内核通知 executor seam。产品实现
+   = 对执行端 WS 下发 cancel_tool；/cancel 端点不再带外自己拼这一步。
+4. **产品侧退役清单**：is_conversation_cancelled / get_conversation_cancel_key /
+   cancel_bridge / FlopsRunner 的 cancel_check 注入 —— /cancel 端点收缩为
+   「conversation → run 翻译 + runtime.stop(run_id)」。
+
+**实施注意（golden 影响，动手前先想清楚）**：cancel_midstream 场景今天靠
+「chunk 间设 Redis 键 → 下一 chunk 探测到」拿到确定性帧序；watcher 化后
+store→内存有 tick 延迟，逐字节时序不再保证。对策：harness 的 __cancel__ 标记
+改为直接 `run.stop()`（表达同一用户语义、保确定性），该场景 golden 有解释地
+重录一次；生产路径的打断延迟特性 = watcher 间隔（可配，默认 0.5s）。
+
 ---
 
 ## 2. 游标
