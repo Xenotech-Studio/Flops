@@ -1,13 +1,7 @@
-"""Compatibility shim — moved to ``flops_agent.run.coalescer``.
+"""SSE chunk 合并 / patch —— 帧形态是 Flops 与自家前端的约定，属产品层。
 
-Kept so ``from llm_system.stream_coalescer import ChatV2StreamCoalescer, sse_inject_replay_cursor``
-(and the other SSE-merge helpers) keep working after the chat_v2 detached-run kernel extraction.
+历史上被搬进过 ``flops_agent.run.coalescer``，2026-07-22 搬回。内核里对应的抽象是
+``flops_agent.execution.Coalescer`` 协议（内核只规定「实时事件 → 日志段」这件事本身）。
 """
-from flops_agent.run.coalescer import *  # noqa: F401,F403
-from flops_agent.run.coalescer import (  # noqa: F401
-    ChatV2StreamCoalescer,
-    sse_inject_replay_cursor,
-    merge_tool_result_chunk,
-    apply_tool_result_patches,
-    cast_dict,
-)
+from llm_system.stream_coalescer_impl import *  # noqa: F401,F403
+from llm_system.stream_coalescer_impl import ChatV2StreamCoalescer  # noqa: F401

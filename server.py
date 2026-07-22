@@ -38,7 +38,7 @@ from urllib.parse import unquote, urlencode
 from common.terminal_normalize import normalize_tool_result_terminal_fields
 from conversation_system.chatv2_state import ChatV2RunMeta, ChatV2RunStore
 from llm_system.stream_coalescer import ChatV2StreamCoalescer, sse_inject_replay_cursor
-from flops_agent.run import _ChatV2Run, set_run_store as _set_chatv2_run_store
+from conversation_system.chatv2_run import _ChatV2Run, set_run_store as _set_chatv2_run_store
 from flops_agent.conversation_store import ConversationStore
 from flops_agent.llm_client import LLMStreamClient
 
