@@ -59,13 +59,16 @@ from flops_agent.runtime import Runtime as _KernelRuntime
 from flops_agent.runner import Runner as _KernelRunner
 from flops_agent.execution import RunStatus as _KernelRunStatus
 from conversation_system.contribution import (
+    ContributionOutcome,
+    apply_regenerate_edit,
     contribute_background_trigger,
     contribute_continue,
     contribute_internal_resume,
     contribute_new_message,
-    contribute_regenerate,
     contribute_resume_interaction,
     maybe_convert_continue_to_regenerate,
+    persist_rewound_history,
+    resolve_regenerate_anchor,
 )
 from conversation_system.flops_database import FlopsDatabase
 from flops_agent.conversation_store import ConversationStore
@@ -10204,7 +10207,29 @@ async def chat_stream(
         # continue 前置：剥打断尾注，剥出锚点则就地转 regenerate（改写 _req 与 body）
         maybe_convert_continue_to_regenerate(_req, **_cenv)
         if _req.regenerate:
-            _contrib = contribute_regenerate(_req, **_cenv)          # 截断到锚点 + 可选编辑 + 落库
+            # 重答 = 会话实体操作序列：定位锚点（404/409/400 安全闸在内）→ 截断
+            # → 可选就地编辑（编辑后重答）→ 落库（前缀快路径）。
+            _anchor = resolve_regenerate_anchor(
+                _req, session=_ksession, log=logger, log_prefix=_cenv["log_prefix"]
+            )
+            _ksession.truncate_after(_anchor.message_id, consent=True)
+            _prefix_len, _regen_title = apply_regenerate_edit(
+                _req, session=_ksession, conversation=conversation,
+                log=logger, log_prefix=_cenv["log_prefix"],
+            )
+            persist_rewound_history(
+                _ksession, conversation, store=_conversation_store,
+                user_id=user_id, conversation_id=conversation_id,
+                unchanged_prefix_len=_prefix_len,
+                log=logger, log_prefix=_cenv["log_prefix"],
+            )
+            if _anchor.kind == "task_event":
+                _tl.mark("regen_truncate_done")
+            _contrib = ContributionOutcome(
+                messages=_ksession.messages,
+                stream_initial_title=_regen_title,
+                regenerate=True,
+            )
         elif _req.continue_agent:
             _contrib = contribute_continue(_req, **_cenv)            # 尾部形态校验 + ZWSP 判定
         elif _req.internal_resume:

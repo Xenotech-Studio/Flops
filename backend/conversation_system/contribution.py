@@ -81,54 +81,47 @@ def maybe_convert_continue_to_regenerate(
     messages = conversation.get("messages", [])
     request = req.body
     nmsgs, mchanged, raui = _continue_agent_strip_trailing_user_interrupt(messages)
-    if mchanged and raui is not None:
-        messages = nmsgs
-        conversation["messages"] = messages
-        conversation["updated_at"] = datetime.now().isoformat()
-        store.save(user_id, conversation_id, conversation)
-        regenerate = True
-        continue_agent = False
+    if not mchanged:
+        return
+    # 就地覆写：messages 与 session.messages / conversation["messages"] 是同一列表，
+    # 保持身份让后续 session 实体操作（truncate_after 等）作用在同一份历史上。
+    messages[:] = nmsgs
+    conversation["updated_at"] = datetime.now().isoformat()
+    store.save(user_id, conversation_id, conversation)
+    if raui is not None:
         req.regenerate, req.continue_agent = True, False
         request["regenerate"] = True
         request["after_user_index"] = raui
         log.info(
             f"{log_prefix()}continue_agent: 去打断后改走 regenerate, after_user_index={raui}"
         )
-    elif mchanged and raui is None:
-        messages = nmsgs
-        conversation["messages"] = messages
-        conversation["updated_at"] = datetime.now().isoformat()
-        store.save(user_id, conversation_id, conversation)
+    else:
         log.info(
             f"{log_prefix()}continue_agent: 已剥除[用户手动打断回复] 后缀或空占位"
         )
 
 
-def contribute_regenerate(
-    req: Any,
-    *,
-    conversation: Dict[str, Any],
-    store: Any,
-    redis_client: Any,
-    conv_key: str,
-    user_id: str,
-    conversation_id: str,
-    log: Any,
-    log_prefix: Callable[[], str],
-    mark_timing: Callable[[str], None] = lambda _l: None,
-) -> ContributionOutcome:
-    """REGENERATE：截断历史到锚点后落库。两种锚：``after_user_index``（重新回答 /
-    编辑后重答）与 ``regenerate_after_task_id``（trigger task_event 的重新处理）。"""
-    messages = conversation.get("messages", [])
+@dataclass
+class RegenAnchor:
+    """重答锚点：历史截断保留到这条消息（含）为止。id 寻址 —— 与内核
+    ``Session.truncate_after`` 的哲学一致（位置寻址是错误之源）。"""
+
+    message_id: str
+    index: int
+    kind: str  # "user" | "task_event"
+
+
+def resolve_regenerate_anchor(req: Any, *, session: Any, log: Any, log_prefix: Callable[[], str]) -> RegenAnchor:
+    """定位重答锚点，**不动历史**。两种锚与全部安全闸都在这里：
+
+    - ``regenerate_after_task_id``（trigger task_event 的重新处理）：404 锚不存在、
+      409 越过其他用户消息需确认；
+    - ``after_user_index``（重新回答 / 编辑后重答）：非最新需确认（regenerate_prep
+    　守卫）、越界回退最后一条 user、400 无 user 可答。
+
+    锚点均扩到紧随的 isMeta user（附件/引用说明与正文同生死）。"""
+    messages = session.messages
     request = req.body
-    message = req.message
-    raw_client_message = req.raw_client_message
-    flops_attachment_meta = req.attachments
-    flops_refs_meta = req.refs
-    active_device_id = req.active_device_id
-    stream_initial_title: Optional[str] = None
-    # P1d：trigger task_event 的"重新处理"——按 task_event.task_id 锚定截断
-    # （trigger 不是 user，无 after_user_index；task_id 在 payload 里、前端必有、不被剥离）。
     regen_task_id = (
         str(request.get("regenerate_after_task_id") or "").strip()
         if isinstance(request, dict)
@@ -172,75 +165,94 @@ def contribute_regenerate(
                     "total_messages": len(messages),
                 },
             )
-        messages = messages[: keep_idx + 1]
-        conversation["messages"] = messages
-        conversation["opened_tool_packages"] = replay_opened_tool_packages_from_messages(messages)
-        conversation["updated_at"] = datetime.now().isoformat()
-        # 纯截断（只 slice、无 in-place 改正文）→ 保留消息全不变 → 前缀截断快路径。
-        store.save(user_id, conversation_id, conversation, unchanged_prefix_len=len(messages),
-        )
         log.info(
-            f"{log_prefix()}"
-            f"regenerate_after_task_id 截断至 {len(messages)} 条（drop_users={drop_users}）"
+            f"{log_prefix()}regenerate_after_task_id 锚定 index={keep_idx}（drop_users={drop_users}）"
         )
-        mark_timing("regen_truncate_done")
+        kind = "task_event"
     else:
-        # 重新回答：截断历史到目标 user 消息（含）之后重跑。逐步骤实现见
-        # conversation_system.regenerate_prep（每步一个小函数，可单独单测）。
         _log_pfx = log_prefix()
         after_user_index = _regen_prep.parse_after_user_index(request)
         _regen_prep.guard_non_latest_regenerate(
             messages, after_user_index, request, log_prefix=_log_pfx
         )
-        messages, _hit = _regen_prep.truncate_to_user_index(messages, after_user_index)
-        if _hit:
-            log.info(f"{_log_pfx}已截断至第 {after_user_index + 1} 条 user 消息，当前消息数: {len(messages)}")
-        else:
+        idx = (
+            _regen_prep.locate_target_user_index(messages, after_user_index)
+            if after_user_index is not None and after_user_index >= 0
+            else None
+        )
+        if idx is None:
             if after_user_index is not None:
                 log.warning(f"{_log_pfx}after_user_index={after_user_index} 超出范围，回退到最后一条 user")
-            messages = _regen_prep.truncate_to_last_user(messages)
-            log.info(f"{_log_pfx}已截断至最后一条 user 消息，当前消息数: {len(messages)}")
+            for _i in range(len(messages) - 1, -1, -1):
+                if messages[_i].get("role") == "user" and not messages[_i].get("isMeta"):
+                    idx = _i
+                    break
+            if idx is None:
+                raise HTTPException(status_code=400, detail="No user message to regenerate from")
+        keep_idx = _extend_slice_include_following_is_meta_user(messages, idx)
+        kind = "user"
+    anchor = messages[keep_idx]
+    mid = session.message_id(anchor)
+    if not mid:
+        raise HTTPException(status_code=500, detail="regenerate anchor message has no id")
+    return RegenAnchor(message_id=mid, index=keep_idx, kind=kind)
 
-        # 落库快路径用的"未改动前缀长度 K"：编辑后重生成 → 被改 user 的下标；
-        # plain regenerate（仅截断无编辑）→ 全部原封不动 → K = len(messages)。
-        _regen_unchanged_prefix_len: Optional[int] = None
-        if raw_client_message is not None:
-            _regen_unchanged_prefix_len, _new_title = _regen_prep.apply_client_edit(
-                messages, message, flops_attachment_meta, flops_refs_meta,
-                active_device_id=active_device_id, conversation=conversation,
-            )
-            if _new_title:
-                stream_initial_title = _new_title
-                log.info(f"{_log_pfx}编辑后仅一条 user，已更新标题: {_new_title}")
+
+def apply_regenerate_edit(
+    req: Any, *, session: Any, conversation: Dict[str, Any], log: Any, log_prefix: Callable[[], str]
+) -> tuple:
+    """编辑后重答：把客户端改写的 user 正文就地落到截断后的尾部（附件/引用/设备一并）。
+
+    返回 ``(unchanged_prefix_len, new_title)``：非编辑路径 ``(None, None)``（此时只
+    记录被重答消息的全文日志）；编辑路径返回被改 user 的下标（供落库快路径）与
+    可能更新的标题（编辑后全历史仅剩一条 user 时）。"""
+    messages = session.messages
+    if req.raw_client_message is None:
+        if messages and messages[-1].get("role") == "user":
             log.info(
-                f"{_log_pfx}[用户消息-编辑后重新生成]\n"
-                f"{message if isinstance(message, str) else _extract_text_from_message_content(message)}"
-            )
-        elif messages and messages[-1].get("role") == "user":
-            log.info(
-                f"{_log_pfx}[用户消息全文-重新生成]\n"
+                f"{log_prefix()}[用户消息全文-重新生成]\n"
                 f"{_extract_text_from_message_content(messages[-1].get('content') or '')}"
             )
-
-        conversation["messages"] = messages
-        # 按截断后的历史重放 open/close，使 opened_tool_packages 与历史一致
-        conversation["opened_tool_packages"] = replay_opened_tool_packages_from_messages(messages)
-        log.info(f"{_log_pfx}重放后 opened_tool_packages: {conversation['opened_tool_packages']}")
-        conversation["updated_at"] = datetime.now().isoformat()
-        if _regen_unchanged_prefix_len is None:
-            _regen_unchanged_prefix_len = len(messages)
-        # 前缀截断快路径：不变前缀 [0:K] 跳过 re-encrypt + ratchet + upsert，只 trim 尾巴 +
-        # 写改动/新增段 + meta，省掉 2500+ 条全量重写的 ~3.3s（见 store._write_messages_prefix_trim）。
-        store.save(user_id, conversation_id, conversation,
-            unchanged_prefix_len=_regen_unchanged_prefix_len,
-        )
-    return ContributionOutcome(
-        messages=messages,
-        stream_initial_title=stream_initial_title,
-        regenerate=bool(req.regenerate),
-        continue_agent=bool(req.continue_agent),
+        return None, None
+    unchanged_prefix_len, new_title = _regen_prep.apply_client_edit(
+        messages, req.message, req.attachments, req.refs,
+        active_device_id=req.active_device_id, conversation=conversation,
     )
+    if new_title:
+        log.info(f"{log_prefix()}编辑后仅一条 user，已更新标题: {new_title}")
+    log.info(
+        f"{log_prefix()}[用户消息-编辑后重新生成]\n"
+        f"{req.message if isinstance(req.message, str) else _extract_text_from_message_content(req.message)}"
+    )
+    return unchanged_prefix_len, new_title
 
+
+def persist_rewound_history(
+    session: Any,
+    conversation: Dict[str, Any],
+    *,
+    store: Any,
+    user_id: str,
+    conversation_id: str,
+    unchanged_prefix_len: Optional[int] = None,
+    log: Any,
+    log_prefix: Callable[[], str],
+) -> None:
+    """截断/编辑后的历史落库：按新历史重放 opened_tool_packages、updated_at、
+    前缀截断快路径 save（不变前缀跳过 re-encrypt + ratchet + upsert，省掉加密
+    大会话 ~3.3s 的全量重写）。"""
+    messages = session.messages
+    conversation["messages"] = messages
+    conversation["opened_tool_packages"] = replay_opened_tool_packages_from_messages(messages)
+    conversation["updated_at"] = datetime.now().isoformat()
+    log.info(
+        f"{log_prefix()}重答截断后 {len(messages)} 条；"
+        f"重放 opened_tool_packages: {conversation['opened_tool_packages']}"
+    )
+    store.save(
+        user_id, conversation_id, conversation,
+        unchanged_prefix_len=(unchanged_prefix_len if unchanged_prefix_len is not None else len(messages)),
+    )
 
 def contribute_continue(
     req: Any,
@@ -523,7 +535,10 @@ __all__ = [
     "ContributionOutcome",
     "maybe_convert_continue_to_regenerate",
     "contribute_new_message",
-    "contribute_regenerate",
+    "RegenAnchor",
+    "resolve_regenerate_anchor",
+    "apply_regenerate_edit",
+    "persist_rewound_history",
     "contribute_continue",
     "contribute_internal_resume",
     "contribute_background_trigger",
