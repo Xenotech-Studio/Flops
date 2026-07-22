@@ -219,6 +219,62 @@ class Runtime:
 
         asyncio.create_task(_watch(), name=f"stop-watch:{run.id}")
 
+    # ── 重启续跑（运行监护的一部分）──────────────────────────────────────────
+
+    async def recover(self, resume: Any, *, on_gave_up: Any = None) -> int:
+        """把上一进程被打断的 run 重新拉起。
+
+        内核负责编排：枚举 store 待恢复 run → 元数据缺失的孤儿清理 →
+        ``mark_resuming`` 断路器（毒丸 run 熔断由 store 计数承担）→ 逐个把
+        meta 交给宿主的 ``resume`` 钩子后台调度。**怎么重建会话、密钥从哪来、
+        以什么方式重新起跑**是部署事实，全在 resume 里；熔断放弃时调
+        ``on_gave_up(meta)`` 让宿主清掉外部指针。
+
+        store 未实现恢复语义（list_active_run_ids / mark_resuming）则 no-op。
+        返回已调度续跑的 run 数。
+        """
+        lister = getattr(self.run_store, "list_active_run_ids", None)
+        resumer = getattr(self.run_store, "mark_resuming", None)
+        if lister is None or resumer is None:
+            return 0
+        try:
+            run_ids = lister()
+        except Exception:
+            logger.warning("recover: list_active_run_ids failed", exc_info=True)
+            return 0
+        if not run_ids:
+            return 0
+        logger.info("recover: found %d run(s) to resume from previous process", len(run_ids))
+        scheduled = 0
+        for rid in run_ids:
+            try:
+                meta = self.run_store.get_meta(rid)
+                if not meta:
+                    deleter = getattr(self.run_store, "delete_run", None)
+                    if deleter is not None:
+                        deleter(rid)
+                    continue
+                if resumer(rid) == 0:
+                    logger.warning("recover: gave up run=%s (resume budget exceeded)", rid)
+                    if on_gave_up is not None:
+                        try:
+                            await on_gave_up(meta)
+                        except Exception:
+                            logger.exception("recover: on_gave_up failed run=%s", rid)
+                    continue
+                logger.info("recover: scheduling resume run=%s", rid)
+                asyncio.create_task(self._resume_one(resume, meta, rid))
+                scheduled += 1
+            except Exception:
+                logger.exception("recover: scheduling failed run=%s", rid)
+        return scheduled
+
+    async def _resume_one(self, resume: Any, meta: Any, rid: str) -> None:
+        try:
+            await resume(meta)
+        except Exception:
+            logger.exception("recover: resume hook failed run=%s", rid)
+
     async def ask(
         self,
         text: str,

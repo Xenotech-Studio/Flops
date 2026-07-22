@@ -54,6 +54,21 @@ class RunStore(Protocol):
         搬成 ``run.stop()``；检查点只读内存标志，不直接触存储。"""
         ...
 
+    def list_active_run_ids(self) -> List[str]:
+        """（可选）待恢复 run 的枚举 —— 上一进程留下的未完结 run。
+        ``Runtime.recover`` 据此驱动重启续跑；未实现则恢复为 no-op。"""
+        ...
+
+    def mark_resuming(self, run_id: str) -> int:
+        """（可选）恢复前的状态过渡 + 断路器：返回新的 resume 计数，
+        **返回 0 = 熔断**（毒丸 run 反复崩起；实现应自行 finalize 并让订阅者
+        体面收场），Runtime.recover 据此放弃并触发宿主的 on_gave_up。"""
+        ...
+
+    def delete_run(self, run_id: str) -> None:
+        """（可选）清除一个 run 的全部持久化痕迹（元数据缺失时的孤儿清理）。"""
+        ...
+
     def get_meta(self, run_id: str) -> Optional[Any]:
         """run 元信息（owner/session/状态/起止时间…），无则 None。形态由实现定义。"""
         ...

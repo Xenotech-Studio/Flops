@@ -2775,54 +2775,24 @@ async def _startup_chatv2_install_sigterm_early_event():
 
 @app.on_event("startup")
 async def _startup_chatv2_recovery_sweep():
-    """启动时扫 chatv2:active_runs：上次 SIGTERM 留下的未完成 run 在此被自动续跑。
+    """启动时恢复上一进程被打断的 run。编排在内核 ``Runtime.recover``（枚举 /
+    孤儿清理 / mark_resuming 断路器 / 后台调度）；此处只提供两个部署钩子：
+    以 endpoint 自调用方式重新起跑（_chatv2_self_call_resume，含 keystash 取钥），
+    熔断放弃时清 conversation 上的 active_chat_v2_run_id（防前端再订阅一个已
+    resume_failed 的 run）。
 
-    流程：mark_resuming（status: running, resume_count++）→ asyncio.create_task 后台调自身的
-    chat_v2 endpoint with internal_resume_run_id → endpoint 走 internal_resume 分支创建 _ChatV2Run +
-    spawn _v2_worker → worker 跑 generate_response 从 Redis messages 当前状态续 step 循环。
-
-    用户视角：reload 期间 SSE 短暂断；前端 EventSource 重连（subscribe_only + 旧 run_id）拿到
-    Redis buffer 全部历史 + 新 chunks 续推；中间收到一条 v2_step_rollback 事件提示"当前 step 重发"。
+    用户视角：reload 期间 SSE 短暂断；前端 EventSource 重连（subscribe_only +
+    旧 run_id）拿到 buffer 全部历史 + 新 chunks 续推，中间收到一条
+    v2_step_rollback 提示"当前 step 重发"。
     """
     if _chatv2_store is None or redis_client_user is None:
         return
-    try:
-        run_ids = _chatv2_store.list_active_run_ids()
-    except Exception as e:
-        logging.getLogger(__name__).warning("chatv2 recovery: list_active_run_ids failed: %s", e)
-        return
-    if not run_ids:
-        return
-    log = logging.getLogger(__name__)
-    log.info("chatv2 recovery: found %d run(s) to resume from previous reload", len(run_ids))
-    for rid in run_ids:
-        try:
-            meta = _chatv2_store.get_meta(rid)
-            if not meta:
-                _chatv2_store.delete_run(rid)
-                continue
-            new_count = _chatv2_store.mark_resuming(rid)
-            if new_count == 0:
-                # 超过 _MAX_RESUME_COUNT 上限：mark_resuming 内部已经 mark_finished("resume_failed")
-                # 并写过 v2_resume_failed done=true 事件，这里直接跳过 spawn worker，避免无限循环。
-                log.warning(
-                    "chatv2 recovery: skipping run_id=%s — resume_count exceeded max (run finalized as resume_failed)",
-                    rid,
-                )
-                # 同步清掉 conversation 上的 active_chat_v2_run_id，防止前端再来订阅一个已 resume_failed 的 run
-                try:
-                    await _chat_v2_clear_redis_active_run(meta.user_id, meta.conversation_id, rid)
-                except Exception:
-                    log.exception("chatv2 recovery: clear_redis_active_run failed run_id=%s", rid)
-                continue
-            log.info(
-                "chatv2 recovery: scheduling resume run_id=%s user=%s conv=%s resume_count=%d",
-                rid, meta.user_id, meta.conversation_id, new_count,
-            )
-            # fire-and-forget：在后台 spawn endpoint 自调用，让 _v2_worker 在新进程里跑起来。
-            asyncio.create_task(_chatv2_self_call_resume(meta))
-        except Exception:
-            log.exception("chatv2 recovery: failed scheduling resume for run_id=%s", rid)
+    await _chatv2_kernel_runtime.recover(
+        _chatv2_self_call_resume,
+        on_gave_up=lambda meta: _chat_v2_clear_redis_active_run(
+            meta.user_id, meta.conversation_id, meta.run_id
+        ),
+    )
 
 
 @app.on_event("startup")
