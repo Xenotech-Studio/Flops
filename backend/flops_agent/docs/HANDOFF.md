@@ -107,8 +107,13 @@
         `_ks.update` 展开；`_block_wait` 动态键改 getattr + presence 默认）。
         scratch 仅剩 dispatch 适配器共享三键（acc_partial/_tool_started_at/
         tool_domains_current），随 emit 翻转溶解。
-        **剩**：闭包体变方法体（工厂消亡）、`run_events` 翻 emit
-        （**先双点录基准**）、registry 退役。
+      - ✅ 闭包转正（`1f9007f` Stage 1 + `734e34d` Stage 2）：工厂参数全部
+        挂为 runner 属性（35 个，messages 因基类同名视图改 chat_messages）；
+        13 闭包 + 3 SSE builder 整体提升为类方法（drv_* 直接是方法名，调用点
+        guard 不变；裸 runner 单测以实例属性 None 遮蔽驱动层）；
+        `_build_chatv2_driver` 消亡，剩 `attach_chat_request` 纯参数装配。
+        **剩**：`run_events` 翻 emit（**先双点录基准**；届时 generate_response
+        与 SSE 直连出口消亡、scratch 残余三键溶解）、registry 退役。
       - ✅ 周边收编（`f1ca0f2`）：chat_stream 885→667 行 —— 密钥解包整段 →
         `request_keys.unwrap_request_keys`；flowdoc 凭证/client_context 两段
         meta patch → store；入口 drain → task_events；SSE 出口三处 →
