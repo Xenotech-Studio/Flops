@@ -87,6 +87,8 @@ class Runner:
         """历史修订号，每次落库自增（随 HistoryChanged 发给客户端）。"""
         self.keys: Optional[Mapping] = None
         """本轮的解密密钥（零知识加密下由请求带入，内核只透传）。"""
+        self.context: Any = None
+        """宿主的本轮上下文（``Runtime.start(context=…)`` 透传，内核不解释）。"""
         self._schemas, self._fn_map = _normalize_tools(runtime.tools or [])
 
     # ── 便捷访问 ─────────────────────────────────────────────────────────────

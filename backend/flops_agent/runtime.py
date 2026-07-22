@@ -158,6 +158,8 @@ class Runtime:
         query: Optional[Query] = None,
         *,
         run_id: Optional[str] = None,
+        keys: Optional[Mapping[str, Any]] = None,
+        context: Any = None,
     ) -> Run:
         """起一轮执行，**立刻返回把手**（不等它跑完）。
 
@@ -166,6 +168,10 @@ class Runtime:
 
         ``query`` 省略 = 从会话现状接着跑（「重新生成」与「续写」都走这条 ——
         二者的差别由会话状态决定，不需要声明）。
+
+        ``keys``：本轮解密密钥，透传 ``runner.keys``（persist 已在用的槽位）。
+        ``context``：宿主的本轮上下文（如原始请求对象），透传 ``runner.context``，
+        内核**不解释** —— 与 Database 协议同款中立。
         """
         # run_class 与 session_class 同款注入点：宿主的 Run 子类可携带自己的
         # 产品字段；持久化（RunStore）与生命周期由基类机制承担。
@@ -177,6 +183,9 @@ class Runtime:
             store=self.run_store,
         )
         runner = self.runner(runtime=self, session=session, query=query, run=run)
+        if keys is not None:
+            runner.keys = keys
+        runner.context = context
         self.runs.add(run)
 
         async def _drive() -> None:
