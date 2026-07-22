@@ -132,8 +132,15 @@
       - ✅ chat v1 退役（`5c7f3c0`，用户定夺）：/chat 老端点（路由早已错挂
         断路、零流量）连同 is_chat_v2 全链删除——legacy 直连出口、ChatRequest
         字段、classify v1 语义、runner 守卫、坏挂装饰器全清。chat_stream 321 行。
+      - ✅ 贡献分派+执行上提（`9cd2316` + `dee5c09`，用户定界）：
+        apply_contribution 解体，chat_stream 按意图显式分派；regenerate 支
+        进一步展开为会话实体操作序列（resolve_regenerate_anchor →
+        session.truncate_after（内核 id 寻址、in-place）→ apply_regenerate_edit
+        → persist_rewound_history），session.messages 与 conversation 历史
+        保持同一份。方向：其余支也逐步翻成 session 词汇。
         **剩（可选收尾）**：run_events 仍是 loop() 内的 pull 生成器（三层生成器
-        链）——最后收敛是步循环改 emit-native、_generate_events 融入 drive 流程。
+        链）——最后收敛是步循环改 emit-native、_generate_events 融入 drive 流程；
+        continue/resume 支的 list() 防御拷贝与 session 身份统一。
       - ✅ 周边收编（`f1ca0f2`）：chat_stream 885→667 行 —— 密钥解包整段 →
         `request_keys.unwrap_request_keys`；flowdoc 凭证/client_context 两段
         meta patch → store；入口 drain → task_events；SSE 出口三处 →
