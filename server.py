@@ -2980,71 +2980,7 @@ class _FlopsAgentHooks(NoOpHooks):
         s["request_params"] = _request_params
         return _completion_kw
 
-    # ── lifecycle: build_assistant_message (shape the assistant turn) ──
-    @staticmethod
-    def _tool_calls_to_dict(tool_calls):
-        """Convert accumulated tool_call objects to OpenAI dict form
-        (1:1 with the inline `转换tool_calls为字典格式` block)."""
-        out = []
-        for tc in tool_calls:
-            if hasattr(tc, 'function'):
-                out.append({
-                    "id": tc.id if hasattr(tc, 'id') else f"call_{uuid.uuid4().hex[:8]}",
-                    "type": tc.type if hasattr(tc, 'type') else "function",
-                    "function": {
-                        "name": tc.function.name if hasattr(tc.function, 'name') else "",
-                        "arguments": tc.function.arguments if hasattr(tc.function, 'arguments') else "{}",
-                    },
-                })
-            else:
-                out.append({
-                    "id": f"call_{uuid.uuid4().hex[:8]}",
-                    "type": "function",
-                    "function": {
-                        "name": tc.name if hasattr(tc, 'name') else "",
-                        "arguments": tc.arguments if hasattr(tc, 'arguments') else "{}",
-                    },
-                })
-        return out
-
-    async def build_assistant_message(self, text, reasoning, tool_calls, ctx):
-        """Shape the assistant turn.
-
-        No tool_calls → the text-only turn, 1:1 with the ``_assistant_with_reasoning``
-        closure (content = ``text or ""``, run_id, reasoning_content/seconds,
-        metadata.llm).  With tool_calls → the tool-calling turn (content =
-        ``text or None``, reasoning, tool_calls in OpenAI dict form, run_id patch,
-        metadata.llm), matching that inline construction's exact key order.
-
-        Scope is message *shaping*: the silent auto-open-packages / invoke-skill
-        tool_call injection + merge_meta side effects are dispatch-prep and stay
-        loop-side.  Reasoning timing + chat_run_id + last_call_meta come from
-        ``ctx.scratch``.  Pure addition — not yet wired.
-        """
-        s = ctx.scratch
-        r = (reasoning or "").strip()
-        _rs, _re = s.get("reasoning_started_ts"), s.get("reasoning_ended_ts")
-        chat_run_id = s.get("chat_run_id", "")
-        last_meta = s.get("last_call_meta")
-
-        def _add_reasoning(d):
-            if r:
-                d["reasoning_content"] = reasoning
-                if _rs is not None and _re is not None and _re >= _rs:
-                    d["reasoning_seconds"] = round(_re - _rs, 2)
-
-        if tool_calls:
-            d = {"role": "assistant", "content": text if text else None}
-            _add_reasoning(d)
-            d["tool_calls"] = self._tool_calls_to_dict(tool_calls)
-            if chat_run_id and d.get("run_id") is None:
-                d["run_id"] = chat_run_id
-        else:
-            d = {"role": "assistant", "content": text or "", "run_id": chat_run_id}
-            _add_reasoning(d)
-        if last_meta:
-            d.setdefault("metadata", {})["llm"] = last_meta
-        return d
+    # （build_assistant_message / _tool_calls_to_dict 已迁入 flops_runner。）
 
     # ── lifecycle: before_step (Phase-5.C resume + auto-bridges) ──
     @staticmethod
