@@ -90,10 +90,16 @@ class _ScriptedLLM:
                 if isinstance(c, dict) and c.get("__cancel__"):
                     _srv = _ctx.get("server")
                     if _srv is not None:
+                        # 与生产同语义的两个动作：store 意愿（供 watcher/跨进程）+
+                        # 进程内 run.stop()（保证下一 chunk 检查点确定性看到 ——
+                        # watcher tick 不进 golden 时序）。
                         _srv.redis_client_user.set(
                             _srv.get_conversation_cancel_key(_ctx["user_id"], _ctx["conversation_id"]),
                             "1", ex=30,
                         )
+                        _run_obj = _srv._chatv2_kernel_runtime.runs.find(_ctx["conversation_id"])
+                        if _run_obj is not None:
+                            await _run_obj.stop()
                     continue
                 yield c
         return _gen()
