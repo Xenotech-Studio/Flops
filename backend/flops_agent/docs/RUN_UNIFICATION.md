@@ -72,6 +72,21 @@ Flops 有一套内核没有的东西：进程重启后接着跑。涉及
 
 内核这三样都已具备。产品用它们拼出恢复流程即可。
 
+**2026-07-22 修订（用户定向）：上面这条画保守了。** 服务式内核的本体就是运行
+监护 —— 后台执行、优雅关停、打断标记、重启续跑、跨进程接流、半死检测；每个
+采用者手搓一遍，内核就退化成循环库。修订后的边界：**编排机制进内核，部署事实
+走协议注入**（与 Database 协议同构）。内核补四样：
+
+1. `RunStore` 协议（run 日志持久化）—— 现有 `ChatV2RunStore` 的形状直接升协议，
+   `kernel_chatv2.py` 的落盘/finish 覆写/from_redis 重建变成内核机制 + 瘦实现；
+2. `Runtime.shutdown()` —— 在途 run 标 interrupted + 唤醒订阅者（替产品清扫钩子）；
+3. `Runtime.recover()` —— 启动时从 RunStore 找 interrupted → load_session +
+   start(run_id=旧) 续跑（**internal_resume 的 HTTP self-call 伪装整支退役**）；
+4. Run 活性/半死检测 + `runs.find` 的 store 回退（替 `_chat_v2_runs` registry）。
+
+宿主只剩三样：OS/进程层（uvicorn/reload/信号接线）、密钥监护（keystash
+flush/take，零知识密钥不进通用内核）、存储客户端供给。
+
 ---
 
 ## 4. 执行与订阅的关系
