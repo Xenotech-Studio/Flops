@@ -1913,6 +1913,7 @@ from llm_system.prompts import (
 from conversation_system.flops_runner import (
     _estimate_chat_primary_system_prompt_sizes,
     _estimate_chat_tools_schema_l1_sizes,
+    set_executor_inflight_cancel as _set_flops_runner_executor_cancel,
     set_sidebar_refresh_notifier as _set_flops_runner_sidebar_notifier,
 )
 
@@ -2242,6 +2243,9 @@ def startup_event():
     # staging 的挂起落库用同一 ConversationStore（flops_runner 模块注入，set_run_store 同款模式）
     _set_flops_runner_conversation_store(_conversation_store)
     _set_flops_runner_sidebar_notifier(_inbox_sse_notify_sidebar_refresh)
+    # run.stop() → 执行端在途任务 cancel_tool（/cancel 端点仍保留直接下发以覆盖
+    # 无活跃 run 的后台任务场景；双发幂等——执行端对已结束任务的 terminate 是 no-op）
+    _set_flops_runner_executor_cancel(_executor_cancel_inflight_for_conversation)
     # 内核 Database 协议实现（Run 统一第 3 步）：Runtime.load_session/save_session 走它。
     # 第 6 步切换前 chat_v2 尚不经过这里；先注入是为了让接线路径在生产环境随启动被验证。
     global _kernel_database
