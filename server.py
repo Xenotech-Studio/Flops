@@ -39,6 +39,7 @@ from common.terminal_normalize import normalize_tool_result_terminal_fields
 from conversation_system.chatv2_state import ChatV2RunMeta, ChatV2RunStore
 from llm_system.stream_coalescer import ChatV2StreamCoalescer, sse_inject_replay_cursor
 from conversation_system.chatv2_run import _ChatV2Run, set_run_store as _set_chatv2_run_store
+from conversation_system.flops_database import FlopsDatabase
 from flops_agent.conversation_store import ConversationStore
 from flops_agent.llm_client import LLMStreamClient
 
@@ -2300,6 +2301,9 @@ class _RedisConversationStore:
 
 # 会话持久化 seam（chat_v2 经它读写；startup 时注入 redis-backed 实现）。
 _conversation_store: Optional[ConversationStore] = None
+
+# 内核 Database 协议实现（Run 统一第 3 步；第 6 步切换后 Runtime 经它装载/落库会话）。
+_kernel_database: Optional[FlopsDatabase] = None
 
 
 class _LiteLLMStreamClient:
@@ -5117,6 +5121,12 @@ def startup_event():
     # 会话持久化 seam：注入 redis-backed 实现（chat_v2 经 _conversation_store 读写）。
     global _conversation_store
     _conversation_store = _RedisConversationStore(redis_client_user)
+    # 内核 Database 协议实现（Run 统一第 3 步）：Runtime.load_session/save_session 走它。
+    # 第 6 步切换前 chat_v2 尚不经过这里；先注入是为了让接线路径在生产环境随启动被验证。
+    global _kernel_database
+    _kernel_database = FlopsDatabase(
+        redis_client_user, merge_root_meta=_merge_conv_meta_from_redis_meta_key
+    )
     # 屏蔽部分路径的 Uvicorn 访问日志（local_executor 心跳、/api/llm/v1 LiteLLM 网关等）
     uvicorn_access = logging.getLogger("uvicorn.access")
     uvicorn_access.addFilter(_SuppressNoisyUvicornAccessLog())

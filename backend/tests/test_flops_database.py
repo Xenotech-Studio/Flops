@@ -1,0 +1,340 @@
+"""FlopsDatabase（内核 Database 协议的产品实现）单测。
+
+主线三条：
+1. 协议一致性 —— 同一串操作在 FlopsDatabase 与内核参考实现 InMemoryDatabase 上
+   跑出同样的可观测状态（消息序列、条数、meta）。
+2. 不退化 —— append/truncate/replace 都不触发全量重写：追加不重写既有消息体，
+   截断一个消息体都不碰（LTRIM + meta），替换只写目标那一条。
+3. 加密回环 —— K_conv 经 keys 透传落密文；title 哨兵回环不销毁密文
+   （encryption-field-read-audit 那类事故的回归钉）。
+
+存储桩：FakeRedis 承担 legacy keyspace；SQLite dual-write 走 FLOPS_SQLITE_PATH
+指向的临时库（app_state.redis_client_user 保持 None → hybrid 读走纯 SQLite，
+与 standalone 脚本同形态）。
+"""
+import json
+import os
+import sys
+import tempfile
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_TMPDIR = tempfile.mkdtemp(prefix="flops_db_test_")
+os.environ["FLOPS_SQLITE_PATH"] = os.path.join(_TMPDIR, "test.sqlite")
+sys.path.insert(0, os.path.join(_HERE, ".."))
+
+from conversation_system.flops_database import FlopsDatabase  # noqa: E402
+from conversation_system.store import (  # noqa: E402
+    conversation_meta_key,
+    message_data_key,
+    save_merged_conversation,
+)
+from flops_agent.database import Database, InMemoryDatabase, sync_session  # noqa: E402
+from flops_agent.session import Session  # noqa: E402
+
+
+# ── FakeRedis：够用的字符串 + list + pipeline ────────────────────────────────
+
+class FakeRedis:
+    def __init__(self):
+        self.strings = {}
+        self.lists = {}
+        self.set_calls = []      # 观测：哪些 key 被 SET 过（验"不重写"用）
+
+    # strings
+    def get(self, key):
+        v = self.strings.get(key)
+        return v.encode("utf-8") if isinstance(v, str) else v
+
+    def set(self, key, value):
+        self.set_calls.append(key)
+        self.strings[key] = value if isinstance(value, str) else value.decode("utf-8")
+
+    def exists(self, key):
+        return 1 if (key in self.strings or key in self.lists) else 0
+
+    def delete(self, *keys):
+        n = 0
+        for key in keys:
+            n += int(self.strings.pop(key, None) is not None)
+            n += int(self.lists.pop(key, None) is not None)
+        return n
+
+    # lists
+    def rpush(self, key, *values):
+        self.lists.setdefault(key, []).extend(str(v) for v in values)
+
+    def lrange(self, key, start, end):
+        lst = self.lists.get(key, [])
+        end = len(lst) if end == -1 else end + 1
+        return [x.encode("utf-8") for x in lst[start:end]]
+
+    def llen(self, key):
+        return len(self.lists.get(key, []))
+
+    def ltrim(self, key, start, end):
+        lst = self.lists.get(key, [])
+        self.lists[key] = lst[start:end + 1] if end != -1 else lst[start:]
+
+    def pipeline(self, transaction=True):
+        return _FakePipeline(self)
+
+
+class _FakePipeline:
+    """把命令攒起来，execute 时按序打回 FakeRedis。"""
+
+    def __init__(self, r):
+        self._r = r
+        self._ops = []
+
+    def __getattr__(self, name):
+        def _queue(*a, **k):
+            self._ops.append((name, a, k))
+            return self
+        return _queue
+
+    def execute(self):
+        out = []
+        for name, a, k in self._ops:
+            out.append(getattr(self._r, name)(*a, **k))
+        self._ops.clear()
+        return out
+
+
+def make_db(r=None):
+    return FlopsDatabase(r or FakeRedis()), r
+
+
+UID = "u_test"
+
+
+def msg(role, text, **extra):
+    return {"role": role, "content": text, **extra}
+
+
+def visible(m):
+    """对齐两个实现的可比视图：只比 role/content（id 是实现细节且随机）。"""
+    return {"role": m.get("role"), "content": m.get("content")}
+
+
+# ── 1. 协议一致性：与 InMemoryDatabase 对拍 ─────────────────────────────────
+
+def test_protocol_parity_with_inmemory():
+    r = FakeRedis()
+    flops = FlopsDatabase(r)
+    ref = InMemoryDatabase()
+    cid = "c_parity"
+
+    for db, owner in ((flops, UID), (ref, UID)):
+        db.create_session(cid, owner_id=owner, meta={"title": "hello"})
+        db.create_session(cid, owner_id=owner, meta={"title": "IGNORED"})  # 幂等：第二次不动
+        db.append_messages(cid, [msg("user", "q1"), msg("assistant", "a1")], owner_id=owner)
+        db.append_messages(cid, [msg("user", "q2"), msg("assistant", "a2")], owner_id=owner)
+        assert db.count_messages(cid, owner_id=owner) == 4
+        db.truncate_messages(cid, keep=3, owner_id=owner)
+        assert db.count_messages(cid, owner_id=owner) == 3
+        db.replace_message(cid, 2, msg("user", "q2-edited"), owner_id=owner)
+        db.append_messages(cid, [msg("assistant", "a2-new")], owner_id=owner)
+
+    a = [visible(m) for m in flops.load_messages(cid, owner_id=UID)]
+    b = [visible(m) for m in ref.load_messages(cid, owner_id=UID)]
+    assert a == b, f"\nflops={a}\nref  ={b}"
+    assert flops.count_messages(cid, owner_id=UID) == ref.count_messages(cid, owner_id=UID) == 4
+    # 范围读同口径
+    assert [visible(m) for m in flops.load_messages(cid, owner_id=UID, start=1, limit=2)] == \
+           [visible(m) for m in ref.load_messages(cid, owner_id=UID, start=1, limit=2)]
+    # meta：产品侧会多 message_count 等落库字段，只验注入字段幂等语义
+    fm = flops.load_meta(cid, owner_id=UID)
+    rm = ref.load_meta(cid, owner_id=UID)
+    assert fm["title"] == rm["title"] == "hello"
+    # 协议 runtime_checkable 结构校验
+    assert isinstance(flops, Database)
+    print("test_protocol_parity_with_inmemory OK")
+
+
+# ── 2. 不退化：细粒度写不触发全量重写 ───────────────────────────────────────
+
+def test_append_does_not_rewrite_existing_bodies():
+    r = FakeRedis()
+    db = FlopsDatabase(r)
+    cid = "c_incr"
+    db.create_session(cid, owner_id=UID)
+    db.append_messages(cid, [msg("user", "q1"), msg("assistant", "a1")], owner_id=UID)
+    before = list(r.set_calls)
+    db.append_messages(cid, [msg("user", "q2")], owner_id=UID)
+    new_sets = r.set_calls[len(before):]
+    msg_sets = [k for k in new_sets if k.startswith("message:")]
+    assert len(msg_sets) == 1, f"追加 1 条只该写 1 个消息体，实际 SET 了 {msg_sets}"
+    print("test_append_does_not_rewrite_existing_bodies OK")
+
+
+def test_truncate_touches_no_message_bodies_and_keeps_orphans():
+    r = FakeRedis()
+    db = FlopsDatabase(r)
+    cid = "c_trunc"
+    db.create_session(cid, owner_id=UID)
+    db.append_messages(cid, [msg("user", "q1"), msg("assistant", "a1"),
+                             msg("user", "q2"), msg("assistant", "a2")], owner_id=UID)
+    order_key = conversation_meta_key(UID, cid) + ":message_order"
+    dropped_ids = [x.decode() for x in r.lrange(order_key, 0, -1)][2:]
+    before = list(r.set_calls)
+    db.truncate_messages(cid, keep=2, owner_id=UID)
+    new_sets = r.set_calls[len(before):]
+    assert not any(k.startswith("message:") for k in new_sets), \
+        f"截断不该重写任何消息体，实际 SET 了 {new_sets}"
+    assert db.count_messages(cid, owner_id=UID) == 2
+    # 被截掉的消息体保留为 orphan（"硬找回"兜底，与全量重写路径同款不变量）
+    for mid in dropped_ids:
+        assert r.get(message_data_key(UID, cid, mid)) is not None, f"orphan {mid} 不该被删"
+    print("test_truncate_touches_no_message_bodies_and_keeps_orphans OK")
+
+
+def test_replace_rewrites_exactly_one_body_and_keeps_identity():
+    r = FakeRedis()
+    db = FlopsDatabase(r)
+    cid = "c_repl"
+    db.create_session(cid, owner_id=UID)
+    db.append_messages(cid, [msg("user", "q1"), msg("assistant", "a1")], owner_id=UID)
+    order_key = conversation_meta_key(UID, cid) + ":message_order"
+    ids_before = [x.decode() for x in r.lrange(order_key, 0, -1)]
+    before = list(r.set_calls)
+    db.replace_message(cid, 1, msg("assistant", "a1-rewritten"), owner_id=UID)
+    new_sets = [k for k in r.set_calls[len(before):] if k.startswith("message:")]
+    assert new_sets == [message_data_key(UID, cid, ids_before[1])], new_sets
+    ids_after = [x.decode() for x in r.lrange(order_key, 0, -1)]
+    assert ids_after == ids_before, "替换不该改 message_order / 消息身份"
+    got = [visible(m) for m in db.load_messages(cid, owner_id=UID)]
+    assert got == [{"role": "user", "content": "q1"},
+                   {"role": "assistant", "content": "a1-rewritten"}]
+    # 越界 / 过期身份 → 响亮失败，不静默落空
+    try:
+        db.replace_message(cid, 9, msg("user", "x"), owner_id=UID)
+        raise AssertionError("越界替换应抛 IndexError")
+    except IndexError:
+        pass
+    try:
+        db.replace_message(cid, 0, {"role": "user", "content": "x", "_msg_id": "m_stale"},
+                           owner_id=UID)
+        raise AssertionError("身份不匹配的替换应抛 ValueError")
+    except ValueError:
+        pass
+    print("test_replace_rewrites_exactly_one_body_and_keeps_identity OK")
+
+
+# ── 3. 与全量重写等价：同一目标态，两条路径读出来一致 ───────────────────────
+
+def test_equivalence_with_full_rewrite():
+    r = FakeRedis()
+    db = FlopsDatabase(r)
+    # A：细粒度路径
+    db.create_session("c_a", owner_id=UID, meta={"title": "t"})
+    db.append_messages("c_a", [msg("user", "q1"), msg("assistant", "a1"),
+                               msg("user", "q2"), msg("assistant", "a2")], owner_id=UID)
+    db.truncate_messages("c_a", keep=3, owner_id=UID)
+    db.append_messages("c_a", [msg("assistant", "a2v2")], owner_id=UID)
+    # B：全量 save_merged_conversation 直达同一目标态
+    db.create_session("c_b", owner_id=UID, meta={"title": "t"})
+    save_merged_conversation(r, conversation_meta_key(UID, "c_b"), {
+        "title": "t",
+        "messages": [msg("user", "q1"), msg("assistant", "a1"),
+                     msg("user", "q2"), msg("assistant", "a2v2")],
+        "context_summaries": [],
+    })
+    a = [visible(m) for m in db.load_messages("c_a", owner_id=UID)]
+    b = [visible(m) for m in db.load_messages("c_b", owner_id=UID)]
+    assert a == b, f"\nA={a}\nB={b}"
+    assert db.count_messages("c_a", owner_id=UID) == db.count_messages("c_b", owner_id=UID)
+    # 根 meta message_count 也同口径
+    ma = json.loads(r.get(conversation_meta_key(UID, "c_a")))
+    mb = json.loads(r.get(conversation_meta_key(UID, "c_b")))
+    assert ma["message_count"] == mb["message_count"] == 4
+    print("test_equivalence_with_full_rewrite OK")
+
+
+# ── 4. 加密：keys 透传 + 密文落库 + 哨兵回环不毁 title ──────────────────────
+
+KCONV = bytes(range(32))
+
+
+def test_encrypted_roundtrip_via_keys():
+    r = FakeRedis()
+    db = FlopsDatabase(r)
+    cid = "c_enc"
+    db.create_session(cid, owner_id=UID, meta={"encrypted": True, "title": "secret-title"})
+    keys = {"k_conv": KCONV}
+    db.append_messages(cid, [msg("user", "plain-q"), msg("assistant", "plain-a")],
+                       owner_id=UID, keys=keys)
+    # 落盘必须是密文形态：无明文 content
+    order_key = conversation_meta_key(UID, cid) + ":message_order"
+    for x in r.lrange(order_key, 0, -1):
+        stored = json.loads(r.get(message_data_key(UID, cid, x.decode())))
+        assert "content_ciphertext" in stored, stored.keys()
+        assert stored.get("content") in (None, "",) or "plain" not in str(stored.get("content")), \
+            f"明文泄漏进存储: {stored.get('content')!r}"
+    # 带 keys 读回明文
+    got = [visible(m) for m in db.load_messages(cid, owner_id=UID, keys=keys)]
+    assert got == [{"role": "user", "content": "plain-q"},
+                   {"role": "assistant", "content": "plain-a"}]
+    # 替换同样走加密
+    db.replace_message(cid, 1, msg("assistant", "plain-a-v2"), owner_id=UID, keys=keys)
+    got = [visible(m) for m in db.load_messages(cid, owner_id=UID, keys=keys)]
+    assert got[1]["content"] == "plain-a-v2"
+    print("test_encrypted_roundtrip_via_keys OK")
+
+
+def test_patch_meta_sentinel_roundtrip_keeps_title_ciphertext():
+    r = FakeRedis()
+    db = FlopsDatabase(r)
+    cid = "c_enc_meta"
+    db.create_session(cid, owner_id=UID, meta={"encrypted": True})
+    keys = {"k_conv": KCONV}
+    # 先经 patch 写入明文 title → 落成密文 + 哨兵
+    db.patch_meta(cid, {"title": "real-title"}, owner_id=UID, keys=keys)
+    meta1 = json.loads(r.get(conversation_meta_key(UID, cid)))
+    assert meta1.get("title_ciphertext"), "title 应已加密落库"
+    ct = meta1["title_ciphertext"]
+    assert meta1["title"] == "[encrypted title]"
+    # 回环：load_meta 读出的整包（title=哨兵 + 密文 + 改别的字段）再 patch 回去
+    loaded = db.load_meta(cid, owner_id=UID, keys=keys)
+    loaded["some_flag"] = True
+    db.patch_meta(cid, dict(loaded), owner_id=UID, keys=keys)
+    meta2 = json.loads(r.get(conversation_meta_key(UID, cid)))
+    assert meta2.get("title_ciphertext") == ct, "哨兵回环销毁了 title 密文"
+    assert meta2.get("some_flag") is True
+    print("test_patch_meta_sentinel_roundtrip_keeps_title_ciphertext OK")
+
+
+# ── 5. 内核 Runtime 集成：load_session / save_session 走细粒度原语 ──────────
+
+def test_kernel_sync_session_appends_only_tail():
+    r = FakeRedis()
+    db = FlopsDatabase(r)
+    cid = "c_sync"
+    db.create_session(cid, owner_id=UID)
+    db.append_messages(cid, [msg("user", "q1"), msg("assistant", "a1")], owner_id=UID)
+    # 模拟 Runtime.save_session：Session 带着已存 2 条 + 新 2 条
+    session = Session(cid, owner_id=UID, messages=db.load_messages(cid, owner_id=UID))
+    session.append(msg("user", "q2"))
+    session.append(msg("assistant", "a2"))
+    before = list(r.set_calls)
+    appended = sync_session(db, session)
+    assert appended == 2
+    msg_sets = [k for k in r.set_calls[len(before):] if k.startswith("message:")]
+    assert len(msg_sets) == 2, f"sync 只该写新增 2 条，实际 {msg_sets}"
+    assert db.count_messages(cid, owner_id=UID) == 4
+    # 截断形态（重新生成）
+    session.messages = session.messages[:1]
+    assert sync_session(db, session) == -3
+    assert db.count_messages(cid, owner_id=UID) == 1
+    print("test_kernel_sync_session_appends_only_tail OK")
+
+
+if __name__ == "__main__":
+    test_protocol_parity_with_inmemory()
+    test_append_does_not_rewrite_existing_bodies()
+    test_truncate_touches_no_message_bodies_and_keeps_orphans()
+    test_replace_rewrites_exactly_one_body_and_keeps_identity()
+    test_equivalence_with_full_rewrite()
+    test_kernel_sync_session_appends_only_tail()
+    test_encrypted_roundtrip_via_keys()
+    test_patch_meta_sentinel_roundtrip_keeps_title_ciphertext()
+    print("ALL OK")
