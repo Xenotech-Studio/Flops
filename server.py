@@ -7769,6 +7769,13 @@ def _make_chatv2_pipe_runner(*, gen_factory, prelude_chunks, tts_synth, teardown
     """
 
     class _ChatV2PipeRunner(_KernelRunner):
+        async def accept_query(self) -> None:
+            # 过渡期 no-op：贡献已由 conversation_system.contribution 落位并持久化
+            # （含附件 isMeta / 首条标题 / 设备绑定的产品语义）——基类的 accept_query
+            # 会把 query.content 再追加一遍，绝不能走。emit 翻转、贡献落位迁入
+            # Runner 后恢复基类语义。
+            return None
+
         async def loop(self) -> _KernelRunStatus:
             try:
                 for _pc in prelude_chunks:
@@ -13386,7 +13393,7 @@ async def chat_stream(
                 _flops_runner = FlopsRunner(
                     runtime=_chatv2_kernel_runtime,
                     session=_ksession,
-                    query=None,
+                    query=_contrib.query,
                     run=_krun_ref.get("run"),  # 旧版直连 SSE 路径为 None：run_events 不触 self.run
                 )
                 # 基座 runtime 上没有 product_* 属性：钩子对象 / scratch / request_id 直挂
@@ -13552,7 +13559,10 @@ async def chat_stream(
                 # start() 内无 await：Run 构造（含 coalescer 工厂的 create_run 落盘）与
                 # 注册在同一同步段完成，驱动任务在下一个 await 点才开始跑 —— registry
                 # 先于任何可观察副作用，与历史「先注册再 spawn worker」的保护序一致。
-                run = _pipe_runtime.start(_ksession, None, run_id=run_id)
+                # query 实体化：NEW_MESSAGE 的贡献以内核 Query 流经 start（其余意图 None）。
+                # 过渡期贡献的追加/持久化已由 contribution 完成，管道 Runner 的
+                # accept_query 为 no-op（见工厂注释），不会二次落位。
+                run = _pipe_runtime.start(_ksession, _contrib.query, run_id=run_id)
                 run.user_id = user_id
                 run.conversation_id = conversation_id
                 _krun_ref["run"] = run
