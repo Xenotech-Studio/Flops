@@ -34,6 +34,8 @@
 """
 from __future__ import annotations
 
+import asyncio
+
 import json
 import logging
 import uuid
@@ -334,7 +336,8 @@ class Runner:
         if database is None:
             return
         try:
-            sync_session(database, self.session, keys=self.keys)
+            # 落库可能是加密后端上的重活：内核负责丢线程池，不卡事件循环。
+            await asyncio.to_thread(sync_session, database, self.session, keys=self.keys)
         except Exception:
             logger.exception("persist failed session=%s", self.session.session_id)
 

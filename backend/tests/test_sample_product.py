@@ -91,7 +91,7 @@ def test_run_failure_reaches_subscribers_as_an_error_event():
     async def _run():
         runtime = sample.build_runtime([])
         runtime.llm = Exploding()
-        session = runtime.load_session("t")
+        session = runtime.load_session_sync("t")
         run = runtime.start(session, sample.Query(content="hi", by=sample.Contributor.USER))
         return [type(getattr(d, "event", d)).__name__ async for d in run.subscribe()]
 
@@ -108,7 +108,7 @@ def test_error_event_carries_the_reason():
     async def _run():
         runtime = sample.build_runtime([])
         runtime.llm = Exploding()
-        session = runtime.load_session("t")
+        session = runtime.load_session_sync("t")
         run = runtime.start(session, sample.Query(content="hi", by=sample.Contributor.USER))
         return [getattr(d, "event", d) async for d in run.subscribe()]
 
@@ -125,11 +125,11 @@ def test_session_round_trips_through_the_fine_grained_database():
     """
     async def _run():
         runtime = sample.build_runtime([{"chunks": ["记住了"]}])
-        session = runtime.load_session("persist-me")
+        session = runtime.load_session_sync("persist-me")
         run = runtime.start(session, sample.Query(content="你好", by=sample.Contributor.USER))
         async for _ in run.subscribe():
             pass
-        return runtime.load_session("persist-me")
+        return runtime.load_session_sync("persist-me")
 
     reloaded = asyncio.run(_run())
     assert reloaded.messages, "写进去的对话要能重新读出来"
@@ -151,7 +151,7 @@ def test_agent_identity_reaches_the_llm_request():
         agent = sample.Agent(instructions="你话很少", memory=mem, tools=[])
         runtime = sample.build_runtime([], agent=agent)
         runtime.llm = Recording()
-        session = runtime.load_session("t")
+        session = runtime.load_session_sync("t")
         run = runtime.start(session, sample.Query(content="hi", by=sample.Contributor.USER))
         async for _ in run.subscribe():
             pass
@@ -175,7 +175,7 @@ def test_memory_update_does_not_block_the_subscriber():
         mem = SlowMemory()
         agent = sample.Agent(instructions="p", memory=mem)
         runtime = sample.build_runtime([{"chunks": ["好"]}], agent=agent)
-        session = runtime.load_session("t")
+        session = runtime.load_session_sync("t")
         run = runtime.start(session, sample.Query(content="hi", by=sample.Contributor.USER))
         async for _ in run.subscribe():
             pass

@@ -269,7 +269,7 @@ async def handle_chat_request(runtime: Runtime, session_id: str, text: str):
     注意这里**没有循环**：起一个 run 就返回，然后订阅它。执行在后台继续，
     订阅者断线不影响 —— 这是内核「执行与订阅分离」的直接结果。
     """
-    session = runtime.load_session(session_id)
+    session = runtime.load_session_sync(session_id)
     query = Query(content=text, by=Contributor.USER)
     # start() 是**同步**的：它起一个 run 就返回，执行在后台跑。
     # 订阅者断线、超时、换设备接管都不影响那个 run —— 这是「执行与订阅分离」。
