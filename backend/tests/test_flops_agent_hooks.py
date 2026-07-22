@@ -101,7 +101,7 @@ def _mk_runner():
 # ─────────────────────────────────────────────────────────────────────────────
 
 def test_finalize_delegates_to_run_hooks():
-    hooks = _FlopsAgentHooks()
+    hooks = _mk_runner()
     run_hooks = MagicMock()
     conv = {"id": "c1"}
     msgs = [{"role": "user", "content": "hi"}]
@@ -113,7 +113,7 @@ def test_finalize_delegates_to_run_hooks():
         model_for_user="gpt-x",
         chat_run_id="run_9",
     )
-    _run(hooks.finalize(ctx, "stop"))
+    _run(hooks._h_finalize(ctx, "stop"))
 
     run_hooks.schedule_memory_steward_post_loop.assert_called_once()
     kw = run_hooks.schedule_memory_steward_post_loop.call_args.kwargs
@@ -127,11 +127,11 @@ def test_finalize_delegates_to_run_hooks():
 
 
 def test_finalize_noop_without_run_hooks():
-    hooks = _FlopsAgentHooks()
+    hooks = _mk_runner()
     # missing run_hooks → no crash, nothing scheduled
-    _run(hooks.finalize(_ctx(final_conversation={}, final_messages=[]), "stop"))
+    _run(hooks._h_finalize(_ctx(final_conversation={}, final_messages=[]), "stop"))
     # missing final state → no crash
-    _run(hooks.finalize(_ctx(run_hooks=MagicMock()), "stop"))
+    _run(hooks._h_finalize(_ctx(run_hooks=MagicMock()), "stop"))
     print("test_finalize_noop_without_run_hooks OK")
 
 
@@ -260,38 +260,38 @@ def test_build_assistant_message_tool_calls_keep_text():
 def test_on_turn_end_drain_continues_and_emits():
     # 契约变更（kernel flip）：SSE builder 经 scratch 注入（task_event_sse），
     # 不再引用模块级闭包名（那是 generate_response 内的闭包，模块级并不存在）。
-    hooks = _FlopsAgentHooks()
+    hooks = _mk_runner()
     run_hooks = MagicMock()
     run_hooks.try_drain_at_turn_end.return_value = ["e1", "e2"]
     ctx = _ctx(run_hooks=run_hooks, conversation={}, assistant_message="hi",
                reasoning_message_content="",
                task_event_sse=lambda te: f"data: te:{te}\n\n")
-    dec = _run(hooks.on_turn_end(ctx))
+    dec = _run(hooks._h_on_turn_end(ctx))
     assert dec.action is TurnAction.CONTINUE
     assert ctx.drain_events() == ["data: te:e1\n\n", "data: te:e2\n\n"]
     print("test_on_turn_end_drain_continues_and_emits OK")
 
 
 def test_on_turn_end_send_queue_continues():
-    hooks = _FlopsAgentHooks()
+    hooks = _mk_runner()
     run_hooks = MagicMock()
     run_hooks.try_drain_at_turn_end.return_value = []   # nothing drained
     ctx = _ctx(run_hooks=run_hooks, conversation={}, assistant_message="hi",
                try_continue_with_send_queue=lambda a, r: {"trigger": 1},
                send_queue_trigger_sse=lambda t: f"data: sq:{t}\n\n")
-    dec = _run(hooks.on_turn_end(ctx))
+    dec = _run(hooks._h_on_turn_end(ctx))
     assert dec.action is TurnAction.CONTINUE
     assert ctx.drain_events() == ["data: sq:{'trigger': 1}\n\n"]
     print("test_on_turn_end_send_queue_continues OK")
 
 
 def test_on_turn_end_no_work_is_auto():
-    hooks = _FlopsAgentHooks()
+    hooks = _mk_runner()
     run_hooks = MagicMock()
     run_hooks.try_drain_at_turn_end.return_value = None
     ctx = _ctx(run_hooks=run_hooks, conversation={}, assistant_message="hi",
                try_continue_with_send_queue=lambda a, r: None)
-    dec = _run(hooks.on_turn_end(ctx))
+    dec = _run(hooks._h_on_turn_end(ctx))
     assert dec.action is TurnAction.AUTO
     assert dec.should_continue(had_tools=True) is True    # tools dispatched → continue
     assert dec.should_continue(had_tools=False) is False  # no tools → finish
