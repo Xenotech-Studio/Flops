@@ -104,6 +104,12 @@
         pre-loop 帧 + 循环驱动 + 错误归类。
         **剩**：Phase B 状态键与 per-step 键溶 self（工厂 ~100 处 `_ks[...]`）、
         闭包体变方法体、`run_events` 翻 emit（**先双点录基准**）、registry 退役。
+      - ✅ 周边收编（`f1ca0f2`）：chat_stream 885→667 行 —— 密钥解包整段 →
+        `request_keys.unwrap_request_keys`；flowdoc 凭证/client_context 两段
+        meta patch → store；入口 drain → task_events；SSE 出口三处 →
+        `_sse_response`；active-run meta / stale 标记 / prelude 帧 / 会话日志
+        四个命名 helper；RunTimeline 别名块删除。余下大头 = generate_response
+        ~370 行（死期在 emit 翻转）。
 - 🔶 9. ✅ 两个钩子类已删（`4558aad`）；剩 `_build_chatv2_driver`（840 行闭包态
       挪 Runner `self`）+ `ChatV2Run` 类本体（已不在服务路径）+ emit 翻转。
 
