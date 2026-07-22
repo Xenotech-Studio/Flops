@@ -22,6 +22,8 @@ from typing import Any, Callable, Dict, List, Optional
 
 from fastapi import HTTPException
 
+from flops_agent.query import Contributor, Query
+
 from tools.message_normalize import (
     _append_conversation_attachment,
     _continue_agent_strip_trailing_user_interrupt,
@@ -48,6 +50,11 @@ class ContributionOutcome:
     stream_initial_title: Optional[str] = None
     regenerate: bool = False
     continue_agent: bool = False
+    #: 本轮的内核 Query（仅 NEW_MESSAGE 非 None——七意图里唯一真正"贡献"的那种；
+    #: 重答/继续/续跑按 Query 模块的定义都不是贡献）。过渡期贡献的追加与持久化
+    #: 仍由本模块完成，Query 作为实体流经 runtime.start(session, query)；emit
+    #: 翻转后由 Runner.accept_query 消费。
+    query: Optional[Query] = None
 
 
 def apply_contribution(
@@ -374,6 +381,21 @@ def apply_contribution(
         log.info(f"{log_prefix()}保存用户消息到Redis")
         conversation["messages"] = messages
         store.save(user_id, conversation_id, conversation)
+
+        return ContributionOutcome(
+            messages=messages,
+            inject_zwsp_user_for_llm=inject_zwsp_user_for_llm,
+            stream_initial_title=stream_initial_title,
+            regenerate=regenerate,
+            continue_agent=continue_agent,
+            query=Query(
+                content=message,
+                by=Contributor.USER,
+                attachments=list(flops_attachment_meta or []),
+                refs=list(flops_refs_meta or []),
+                metadata=dict(_umeta),
+            ),
+        )
 
     return ContributionOutcome(
         messages=messages,
