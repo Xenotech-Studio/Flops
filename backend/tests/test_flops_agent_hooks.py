@@ -217,9 +217,9 @@ def test_on_turn_end_drain_continues_and_emits():
     hooks = _mk_runner()
     run_hooks = MagicMock()
     run_hooks.try_drain_at_turn_end.return_value = ["e1", "e2"]
+    hooks.drv_task_event_sse = lambda te: f"data: te:{te}\n\n"
     ctx = _ctx(run_hooks=run_hooks, conversation={}, assistant_message="hi",
-               reasoning_message_content="",
-               task_event_sse=lambda te: f"data: te:{te}\n\n")
+               reasoning_message_content="")
     dec = _run(hooks._h_on_turn_end(ctx))
     assert dec.action is TurnAction.CONTINUE
     assert ctx.drain_events() == ["data: te:e1\n\n", "data: te:e2\n\n"]
@@ -230,9 +230,9 @@ def test_on_turn_end_send_queue_continues():
     hooks = _mk_runner()
     run_hooks = MagicMock()
     run_hooks.try_drain_at_turn_end.return_value = []   # nothing drained
-    ctx = _ctx(run_hooks=run_hooks, conversation={}, assistant_message="hi",
-               try_continue_with_send_queue=lambda a, r: {"trigger": 1},
-               send_queue_trigger_sse=lambda t: f"data: sq:{t}\n\n")
+    hooks.drv_try_continue_with_send_queue = lambda a, r: {"trigger": 1}
+    hooks.drv_send_queue_trigger_sse = lambda t: f"data: sq:{t}\n\n"
+    ctx = _ctx(run_hooks=run_hooks, conversation={}, assistant_message="hi")
     dec = _run(hooks._h_on_turn_end(ctx))
     assert dec.action is TurnAction.CONTINUE
     assert ctx.drain_events() == ["data: sq:{'trigger': 1}\n\n"]
@@ -243,8 +243,8 @@ def test_on_turn_end_no_work_is_auto():
     hooks = _mk_runner()
     run_hooks = MagicMock()
     run_hooks.try_drain_at_turn_end.return_value = None
-    ctx = _ctx(run_hooks=run_hooks, conversation={}, assistant_message="hi",
-               try_continue_with_send_queue=lambda a, r: None)
+    hooks.drv_try_continue_with_send_queue = lambda a, r: None
+    ctx = _ctx(run_hooks=run_hooks, conversation={}, assistant_message="hi")
     dec = _run(hooks._h_on_turn_end(ctx))
     assert dec.action is TurnAction.AUTO
     assert dec.should_continue(had_tools=True) is True    # tools dispatched → continue
@@ -281,8 +281,8 @@ def test_on_cancelled_prefers_cancel_snapshot_when_mid_stream():
     """流中被打断（有已累积正文）→ 走 persist_cancel_snapshot，不补打断尾注。"""
     r = _mk_runner()
     called = {"n": 0}
-    ctx = _ctx(persist_cancel_snapshot=lambda: called.__setitem__("n", called["n"] + 1),
-               assistant_message="半截")
+    r.drv_persist_cancel_snapshot = lambda: called.__setitem__("n", called["n"] + 1)
+    ctx = _ctx(assistant_message="半截")
     _run(r._h_on_cancelled(ctx))
     assert called["n"] == 1 and ctx.messages == []
     print("test_on_cancelled_prefers_cancel_snapshot_when_mid_stream OK")

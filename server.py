@@ -10981,7 +10981,17 @@ async def _chatv2_execute(
                 _ks = agent_ctx.scratch
                 # 产品侧驱动闭包（步准备 / dispatch 改写 / 槽位 staging / 收尾 / 取消快照
                 # / 敏感审核 / 挂起重入…）全部由模块级工厂构造并写进 scratch，钩子按名取用。
+                # Runner 先建，驱动闭包由工厂直接挂到实例属性（scratch 字符串键溶解中）。
+                _flops_runner = FlopsRunner(
+                    runtime=_chatv2_kernel_runtime,
+                    session=_ksession,
+                    query=_contrib.query,
+                    run=_krun_ref.get("run"),  # 旧版直连 SSE 路径为 None：run_events 不触 self.run
+                )
+                _flops_runner.scratch = _ks
+                _flops_runner.request_id = request_id
                 _k_llm, _k_executor = _build_chatv2_driver(
+                    runner=_flops_runner,
                     _assistant_with_reasoning=_assistant_with_reasoning,
                     _bound_agent=_bound_agent,
                     _compute_text_generation_ms=_compute_text_generation_ms,
@@ -11024,22 +11034,6 @@ async def _chatv2_execute(
                     user_id=user_id,
                     model_for_user=model_for_user,
                 )
-                logger.info(
-                    f"[{request_id}] {get_time_offset(request_start_time)} "
-                    "chat_v2 agent loop 启动（FlopsRunner.run_events + _FlopsRunHooks）"
-                )
-                # Run 统一第 8 步第一刀：步循环住进产品 FlopsRunner（AgentLoop.run 的
-                # 忠实移植），钩子调用点自此可逐条换成 Runner 方法体（每换一条跑 golden）。
-                _flops_runner = FlopsRunner(
-                    runtime=_chatv2_kernel_runtime,
-                    session=_ksession,
-                    query=_contrib.query,
-                    run=_krun_ref.get("run"),  # 旧版直连 SSE 路径为 None：run_events 不触 self.run
-                )
-                # 基座 runtime 上没有 product_* 属性：scratch / request_id 直挂
-                #（钩子类已退役，hooks 保持 None——运行路径全为 _h_* 方法体）
-                _flops_runner.scratch = _ks
-                _flops_runner.request_id = request_id
 
                 async def _k_cancel_check() -> bool:
                     # 打断意愿两个入口：内核 run.stop()（统一入口，Run 统一第 6 步起）
@@ -11082,7 +11076,7 @@ async def _chatv2_execute(
                             # 闭包由 _build_chatv2_driver 写进 scratch，按名取用 ——
                             # 直接写裸名会 NameError（它定义在另一个函数里），而这里
                             # 外层还有 except，于是快照会静默不落盘。
-                            _snap = _ks.get("persist_cancel_snapshot")
+                            _snap = _flops_runner.drv_persist_cancel_snapshot
                             if _snap is not None:
                                 _snap()
                             else:
