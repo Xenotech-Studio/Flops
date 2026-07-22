@@ -58,6 +58,7 @@ import asyncio
 import json
 import logging
 import time
+import uuid
 from typing import Any, AsyncIterator, Dict, List, Optional
 
 from flops_agent import Interaction, Runner, StepPlan
@@ -758,6 +759,59 @@ class FlopsRunner(Runner):
         if run_hooks is not None:
             run_hooks.persist_after_interrupt(conversation, ctx.messages)
 
+    @staticmethod
+    def _tool_calls_to_dict(tool_calls):
+        """累积的 tool_call 对象 → OpenAI dict 形态（与内联「转换tool_calls为字典格式」1:1）。"""
+        out = []
+        for tc in tool_calls:
+            if hasattr(tc, 'function'):
+                out.append({
+                    "id": tc.id if hasattr(tc, 'id') else f"call_{uuid.uuid4().hex[:8]}",
+                    "type": tc.type if hasattr(tc, 'type') else "function",
+                    "function": {
+                        "name": tc.function.name if hasattr(tc.function, 'name') else "",
+                        "arguments": tc.function.arguments if hasattr(tc.function, 'arguments') else "{}",
+                    },
+                })
+            else:
+                out.append({
+                    "id": f"call_{uuid.uuid4().hex[:8]}",
+                    "type": "function",
+                    "function": {
+                        "name": tc.name if hasattr(tc, 'name') else "",
+                        "arguments": tc.arguments if hasattr(tc, 'arguments') else "{}",
+                    },
+                })
+        return out
+
+    async def _h_build_assistant_message(self, text, reasoning, tool_calls, ctx):
+        """assistant 轮成型：纯文本轮（与 _assistant_with_reasoning 闭包 1:1）或
+        工具调用轮（content=text or None + OpenAI dict tool_calls），键序一致。"""
+        s = ctx.scratch
+        r = (reasoning or "").strip()
+        _rs, _re = s.get("reasoning_started_ts"), s.get("reasoning_ended_ts")
+        chat_run_id = s.get("chat_run_id", "")
+        last_meta = s.get("last_call_meta")
+
+        def _add_reasoning(d):
+            if r:
+                d["reasoning_content"] = reasoning
+                if _rs is not None and _re is not None and _re >= _rs:
+                    d["reasoning_seconds"] = round(_re - _rs, 2)
+
+        if tool_calls:
+            d = {"role": "assistant", "content": text if text else None}
+            _add_reasoning(d)
+            d["tool_calls"] = self._tool_calls_to_dict(tool_calls)
+            if chat_run_id and d.get("run_id") is None:
+                d["run_id"] = chat_run_id
+        else:
+            d = {"role": "assistant", "content": text or "", "run_id": chat_run_id}
+            _add_reasoning(d)
+        if last_meta:
+            d.setdefault("metadata", {})["llm"] = last_meta
+        return d
+
     async def _h_on_turn_end(self, ctx) -> TurnDecision:
         """无工具步末的续跑判定：turn-end drain（任务事件）→ 待发队列 → AUTO。"""
         s = ctx.scratch
@@ -936,7 +990,7 @@ class FlopsRunner(Runner):
 
                 # 3) 落 assistant 轮（产品可重塑）
                 tool_calls = acc.tool_calls()
-                assistant_msg = await _hook(hooks, "build_assistant_message")(
+                assistant_msg = await self._h_build_assistant_message(
                     acc.text, acc.reasoning, tool_calls, ctx
                 )
                 if assistant_msg is None:
