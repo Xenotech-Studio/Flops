@@ -112,8 +112,16 @@
         13 闭包 + 3 SSE builder 整体提升为类方法（drv_* 直接是方法名，调用点
         guard 不变；裸 runner 单测以实例属性 None 遮蔽驱动层）；
         `_build_chatv2_driver` 消亡，剩 `attach_chat_request` 纯参数装配。
-        **剩**：`run_events` 翻 emit（**先双点录基准**；届时 generate_response
-        与 SSE 直连出口消亡、scratch 残余三键溶解）、registry 退役。
+      - ✅ emit 翻转（`9714584` 双点基准 + `120fbef` 翻转）：generate_response
+        整体迁为 `FlopsRunner._generate_events()`；管道壳 loop 逐句等价迁为
+        `FlopsRunner.loop()`（accept_query/finalize no-op）；runtime.start 经
+        runner 工厂注入（构造+attach 同步段，_krun_ref 退役）；旧版直连改
+        `_legacy_runner._generate_events()`。双点 golden（主采样 + 订阅出口）
+        逐帧一致。chat_stream 454 行。
+        **剩**：registry 退役（`_chat_v2_runs` → runtime.runs + store latest
+        索引）、scratch 残余三键（dispatch 适配器）、pre-loop 装配吸收、
+        `run_events` 内层 pull 循环换基类 loop（现在 loop() 包着 run_events，
+        双层循环收敛为一层是 ChatV2Run 类退役的前置）。
       - ✅ 周边收编（`f1ca0f2`）：chat_stream 885→667 行 —— 密钥解包整段 →
         `request_keys.unwrap_request_keys`；flowdoc 凭证/client_context 两段
         meta patch → store；入口 drain → task_events；SSE 出口三处 →

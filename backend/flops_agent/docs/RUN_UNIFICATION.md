@@ -130,5 +130,9 @@ subscribers 自己实现了这个分离 —— 换句话说**产品已经把内�
    流式工具 sink、on_loop_end 先于 LoopFinished —— 这些是 Runner 基类循环与
    AgentLoop 的既知差异，换循环前逐条对齐）
 9. 删掉 `_FlopsAgentHooks` / `_FlopsRunHooks` / `_build_chatv2_driver` / `ChatV2Run`
+   —— 2026-07-22：钩子类已删、工厂已消亡（闭包全转正为方法）、emit 已翻转
+   （`120fbef`：generate_response 消亡、管道壳消亡、FlopsRunner 由内核 drive()
+   直驱、双点 golden 一致）；剩 `ChatV2Run` 类本体（已不在服务路径）与
+   run_events 内层循环收敛。
 
 第 3~5 步各自独立可验证；第 6 步是唯一不可分割的切换。
