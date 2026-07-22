@@ -3732,13 +3732,6 @@ class _FlopsRunHooks(_FlopsAgentHooks):
             mark("llm_call_await_start")
         return req
 
-    # ── dispatch 改写：静默开包/invoke_skill 前后插 + pre-dispatch save ──
-    async def prepare_dispatch(self, tool_calls, ctx):
-        stage = ctx.scratch.get("stage_dispatch")
-        if stage is None:
-            return None
-        return stage(tool_calls)
-
     # ── per-slot staging（args 解析/malformed 判定）→ 基类门禁 ──
     async def before_tool(self, call, ctx) -> ToolGate:
         s = ctx.scratch
@@ -3763,17 +3756,6 @@ class _FlopsRunHooks(_FlopsAgentHooks):
             }))
             await ctx.emit(_ev.ToolResultDelta(i, {'set': {}}))
         return gate
-
-    # ── 产品 tool 消息形态（ensure_ascii=False 的 JSON 序列化）──
-    async def build_tool_message(self, call, result, ctx):
-        tcd = ctx.scratch.get("tool_calls_dict") or []
-        i = int(ctx.scratch.get("slot_index", 0))
-        tool_call_id = tcd[i].get("id") if i < len(tcd) else getattr(call, "id", None)
-        return {
-            "role": "tool",
-            "tool_call_id": tool_call_id,
-            "content": json.dumps(result, ensure_ascii=False),
-        }
 
     # ── ask_user_question：完整 staging（PUI/redis/截断/落库）→ 挂起或 block-wait ──
     async def after_execute(self, call, result, idx, ctx):
@@ -3850,60 +3832,9 @@ class _FlopsRunHooks(_FlopsAgentHooks):
             s["bridge_subagent_ctx"] = None
         return result
 
-    # ── tool_call_done + 布局帧（基类）→ per-slot 副作用 → 槽位推进 ──
-    async def on_tool_result(self, call, result, idx, ctx) -> None:
-        await super().on_tool_result(call, result, idx, ctx)
-        post = ctx.scratch.get("post_tool_slot")
-        if post is not None:
-            post(call.function.name, result)
-        ctx.scratch["_dispatch_slot"] = int(ctx.scratch.get("_dispatch_slot", 0)) + 1
-
-    # ── tool 步收尾：skill/vision 注入、边界 drain、逐步保存（闭包）+ 帧发射 ──
-    async def on_step_end(self, ctx) -> None:
-        s = ctx.scratch
-        if not s.get("had_tools"):
-            return
-        fin = s.get("finish_tool_step")
-        if fin is None:
-            return
-        out = fin() or {}
-        _te_sse = s.get("task_event_sse")
-        for _te in out.get("task_events") or []:
-            if _te_sse is not None:
-                await ctx.emit(_te_sse(_te))
-        _inj_sse = s.get("user_injection_sse")
-        for _inj in out.get("user_injections") or []:
-            if _inj_sse is not None:
-                await ctx.emit(_inj_sse(_inj))
-        if out.get("history_revision"):
-            await ctx.emit(_ev.ProductEvent('history_revision', out["history_revision"], ensure_ascii=False))
-        # step_complete 之前补一帧"思考中"（inline 16269：刷新后仍见思考态）
-        await ctx.emit(_ev.ReasoningDelta(phase="start"))
-        # 真实进展 → 清零 resume_count，避免长会话被自动 resume 上限误杀（inline 17454）
-        note = s.get("note_run_progress")
-        if note is not None:
-            note()
-
-    # ── 取消收尾：流中/派发中 → 打断快照；步顶干净态 → 基类简单尾注 ──
-    async def on_cancelled(self, ctx) -> None:
-        s = ctx.scratch
-        snap = s.get("persist_cancel_snapshot")
-        if snap is not None and (
-            s.get("_in_dispatch")
-            or s.get("assistant_message")
-            or s.get("reasoning_message_content")
-            or s.get("_accumulated_tool_calls")
-        ):
-            snap()
-            return
-        await super().on_cancelled(ctx)
-
-    # ── run 收尾：最终落库/usage_runs/标题 agent（闭包）→ 基类 usage 帧 ──
-    async def on_loop_end(self, ctx) -> None:
-        fin = ctx.scratch.get("finish_run")
-        if fin is not None:
-            await fin()
-        await super().on_loop_end(ctx)
+    # （prepare_dispatch / build_tool_message / on_tool_result / on_step_end /
+    #   on_cancelled / on_loop_end 已迁入 conversation_system.flops_runner 的
+    #   _h_* 方法 —— Run 统一第 8 步逐条搬迁中，搬完本类消失。）
 
 
 _flops_run_hooks = _FlopsRunHooks()

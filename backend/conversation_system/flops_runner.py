@@ -55,6 +55,7 @@ LLM、``on_stream_end``、``prepare_dispatch``、``after_execute`` 交互、产�
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from typing import Any, AsyncIterator, Dict, List, Optional
 
@@ -207,6 +208,85 @@ class FlopsRunner(Runner):
         if self.hooks is not None:
             await self.hooks.on_loop_end(self._ctx)
 
+    # ── 已迁入的钩子体（Run 统一第 8 步：逐条从 _FlopsRunHooks 搬来）────────
+    #
+    # 命名 `_h_<hook>` = 过渡期 pull 形态的产品步骤；体内 `self.hooks.X(...)` 是
+    # 原 `super().X(...)`（该方法已从 _FlopsRunHooks 删除，属性解析恰好落到基类
+    # _FlopsAgentHooks 的同一实现——帧发射层还没搬，搬完后这些调用再逐条内联）。
+
+    async def _h_prepare_dispatch(self, tool_calls, ctx):
+        """dispatch 改写：静默开包/invoke_skill 前后插 + pre-dispatch save。"""
+        stage = ctx.scratch.get("stage_dispatch")
+        if stage is None:
+            return None
+        return stage(tool_calls)
+
+    async def _h_build_tool_message(self, call, result, ctx):
+        """产品 tool 消息形态（ensure_ascii=False 的 JSON 序列化）。"""
+        tcd = ctx.scratch.get("tool_calls_dict") or []
+        i = int(ctx.scratch.get("slot_index", 0))
+        tool_call_id = tcd[i].get("id") if i < len(tcd) else getattr(call, "id", None)
+        return {
+            "role": "tool",
+            "tool_call_id": tool_call_id,
+            "content": json.dumps(result, ensure_ascii=False),
+        }
+
+    async def _h_on_tool_result(self, call, result, idx, ctx) -> None:
+        """tool_call_done + 布局帧（帧发射层）→ per-slot 副作用 → 槽位推进。"""
+        await self.hooks.on_tool_result(call, result, idx, ctx)
+        post = ctx.scratch.get("post_tool_slot")
+        if post is not None:
+            post(call.function.name, result)
+        ctx.scratch["_dispatch_slot"] = int(ctx.scratch.get("_dispatch_slot", 0)) + 1
+
+    async def _h_on_step_end(self, ctx) -> None:
+        """tool 步收尾：skill/vision 注入、边界 drain、逐步保存（闭包）+ 帧发射。"""
+        s = ctx.scratch
+        if not s.get("had_tools"):
+            return
+        fin = s.get("finish_tool_step")
+        if fin is None:
+            return
+        out = fin() or {}
+        _te_sse = s.get("task_event_sse")
+        for _te in out.get("task_events") or []:
+            if _te_sse is not None:
+                await ctx.emit(_te_sse(_te))
+        _inj_sse = s.get("user_injection_sse")
+        for _inj in out.get("user_injections") or []:
+            if _inj_sse is not None:
+                await ctx.emit(_inj_sse(_inj))
+        if out.get("history_revision"):
+            await ctx.emit(_ev.ProductEvent('history_revision', out["history_revision"], ensure_ascii=False))
+        # step_complete 之前补一帧"思考中"（inline 16269：刷新后仍见思考态）
+        await ctx.emit(_ev.ReasoningDelta(phase="start"))
+        # 真实进展 → 清零 resume_count，避免长会话被自动 resume 上限误杀（inline 17454）
+        note = s.get("note_run_progress")
+        if note is not None:
+            note()
+
+    async def _h_on_cancelled(self, ctx) -> None:
+        """取消收尾：流中/派发中 → 打断快照；步顶干净态 → 帧发射层简单尾注。"""
+        s = ctx.scratch
+        snap = s.get("persist_cancel_snapshot")
+        if snap is not None and (
+            s.get("_in_dispatch")
+            or s.get("assistant_message")
+            or s.get("reasoning_message_content")
+            or s.get("_accumulated_tool_calls")
+        ):
+            snap()
+            return
+        await self.hooks.on_cancelled(ctx)
+
+    async def _h_on_loop_end(self, ctx) -> None:
+        """run 收尾：最终落库/usage_runs/标题 agent（闭包）→ 帧发射层 usage 帧。"""
+        fin = ctx.scratch.get("finish_run")
+        if fin is not None:
+            await fin()
+        await self.hooks.on_loop_end(ctx)
+
     # ── 过渡期主循环（Run 统一第 8 步第一刀）────────────────────────────────
     #
     # AgentLoop.run() 的**忠实移植**：生产 chat_v2 的步循环自此住在产品 Runner 上，
@@ -251,7 +331,7 @@ class FlopsRunner(Runner):
                 await _hook(hooks, "finalize")(ctx, "max_steps")
                 return
             if await _cancelled(cancel_check):
-                await _hook(hooks, "on_cancelled")(ctx)
+                await self._h_on_cancelled(ctx)
                 yield _ev.Cancelled()
                 return
             ctx.step = step
@@ -290,7 +370,7 @@ class FlopsRunner(Runner):
                         yield e
                     # 逐 chunk 取消探测：流中途设了取消标记就停，不再排空上游 token
                     if await _cancelled(cancel_check):
-                        await _hook(hooks, "on_cancelled")(ctx)
+                        await self._h_on_cancelled(ctx)
                         yield _ev.Cancelled()
                         return
                     for event in acc.feed(chunk):
@@ -323,7 +403,7 @@ class FlopsRunner(Runner):
 
             # 3.5) 派发预备：产品可改写整个派发列表（如闭包工具前插 open_tool_packages）
             # 并做派发前落库。上面的 assistant 轮已由 build_assistant_message 同步该改写。
-            prepared = await _hook(hooks, "prepare_dispatch")(tool_calls, ctx)
+            prepared = await self._h_prepare_dispatch(tool_calls, ctx)
             for event in ctx.drain_events():
                 yield event
             if prepared is not None:
@@ -337,7 +417,7 @@ class FlopsRunner(Runner):
             # 4) 逐个派发
             for idx, call in enumerate(tool_calls):
                 if await _cancelled(cancel_check):
-                    await _hook(hooks, "on_cancelled")(ctx)
+                    await self._h_on_cancelled(ctx)
                     yield _ev.Cancelled()
                     return
 
@@ -385,7 +465,7 @@ class FlopsRunner(Runner):
                 for event in ctx.drain_events():
                     yield event
 
-                tool_msg = await _hook(hooks, "build_tool_message")(call, result, ctx)
+                tool_msg = await self._h_build_tool_message(call, result, ctx)
                 if tool_msg is None:
                     tool_msg = {
                         "role": "tool",
@@ -396,14 +476,14 @@ class FlopsRunner(Runner):
                 ok = not (isinstance(result, dict) and result.get("error"))
                 yield _ev.ToolResult(idx, call.function.name, result, ok=ok)
                 # dispatch-done 帧（产品 tool_call_done）
-                await _hook(hooks, "on_tool_result")(call, result, idx, ctx)
+                await self._h_on_tool_result(call, result, idx, ctx)
                 for event in ctx.drain_events():
                     yield event
 
             # 5) step end（产品：history_revision / vision-inject / step 帧）
             had_tools = bool(tool_calls)
             ctx.scratch["had_tools"] = had_tools
-            await _hook(hooks, "on_step_end")(ctx)
+            await self._h_on_step_end(ctx)
             for event in ctx.drain_events():
                 yield event
             if had_tools:
@@ -417,7 +497,7 @@ class FlopsRunner(Runner):
                 step += 1
                 continue
             # loop-end seam：终帧之前（产品：usage）
-            await _hook(hooks, "on_loop_end")(ctx)
+            await self._h_on_loop_end(ctx)
             for event in ctx.drain_events():
                 yield event
             yield _ev.LoopFinished(reason=decision.reason or "stop")
