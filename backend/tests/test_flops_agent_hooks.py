@@ -345,18 +345,18 @@ _FIXED_UUID = _types.SimpleNamespace(uuid4=lambda: _types.SimpleNamespace(hex="0
 
 
 def test_before_step_proceeds_when_nothing_staged():
-    hooks = _FlopsAgentHooks()
-    dec = _run(hooks.before_step(_ctx(is_chat_v2=False)))
+    hooks = _mk_runner()
+    dec = _run(hooks._plan_step_bridges(_ctx(is_chat_v2=False)))
     assert dec.action is StepAction.PROCEED
     print("test_before_step_proceeds_when_nothing_staged OK")
 
 
 def test_before_step_ask_bridge_skips_llm():
-    _stub(uuid=_FIXED_UUID)
-    hooks = _FlopsAgentHooks()
+    _frmod.uuid = _FIXED_UUID
+    hooks = _mk_runner()
     qs = [{"question": "pick one", "options": ["a", "b"]}]
     ctx = _ctx(auto_ask_pending_questions=qs, is_chat_v2=False, chat_run_id="")
-    dec = _run(hooks.before_step(ctx))
+    dec = _run(hooks._plan_step_bridges(ctx))
     assert dec.action is StepAction.SKIP_LLM
     assert len(dec.tool_calls) == 1
     tc = dec.tool_calls[0]
@@ -372,11 +372,12 @@ def test_before_step_ask_bridge_skips_llm():
 
 
 def test_before_step_subagent_continue_bridge():
-    _stub(uuid=_FIXED_UUID, _format_ask_answers_for_subagent=lambda ans: f"answer:{ans}")
-    hooks = _FlopsAgentHooks()
+    _frmod.uuid = _FIXED_UUID
+    _frmod._format_ask_answers_for_subagent = lambda ans: f"answer:{ans}"
+    hooks = _mk_runner()
     ctx = _ctx(auto_continue_subagent={"agent_type": "cursor", "session_id": "sess_9",
                                        "answers": ["a"]}, is_chat_v2=False)
-    dec = _run(hooks.before_step(ctx))
+    dec = _run(hooks._plan_step_bridges(ctx))
     assert dec.action is StepAction.SKIP_LLM
     tc = dec.tool_calls[0]
     assert tc["function"]["name"] == "subagent_continue"
@@ -387,16 +388,17 @@ def test_before_step_subagent_continue_bridge():
 
 
 def test_before_step_phase5c_resume():
-    _stub(redis_client_user=MagicMock(exists=lambda k: True, hgetall=lambda k: {}),
-          _pending_tool_calls_key=lambda rid: f"pending:{rid}")
-    hooks = _FlopsAgentHooks()
+    import types as _t2
+    _frmod.app_state = _t2.SimpleNamespace(
+        redis_client_user=MagicMock(exists=lambda k: True, hgetall=lambda k: {}))
+    hooks = _mk_runner()
     tail = {"role": "assistant", "content": "",
             "tool_calls": [{"id": "tc1", "type": "function",
                             "function": {"name": "local_exec_command", "arguments": "{}"}}]}
     ctx = _ctx(is_chat_v2=True, chat_run_id="run1")
     ctx.messages.append(tail)
     ctx.step = 0
-    dec = _run(hooks.before_step(ctx))
+    dec = _run(hooks._plan_step_bridges(ctx))
     assert dec.action is StepAction.SKIP_LLM
     assert dec.tool_calls == tail["tool_calls"]  # dispatch the existing tail tool_calls
     assert ctx.scratch["resume_dispatch_only_this_step"] is True
