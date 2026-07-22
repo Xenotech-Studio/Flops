@@ -2264,10 +2264,10 @@ def startup_event():
         redis_client_user, merge_root_meta=_merge_conv_meta_from_redis_meta_key
     )
     # chat_v2 基座 runtime 接上 Database：chat_stream 前奏经 runtime.load_session 装载会话。
-    _chatv2_kernel_runtime.database = _kernel_database
+    runtime.database = _kernel_database
     # 接上 RunStore（同一 ChatV2RunStore 实例）：run 日志/终态持久化由内核机制承担
     #（构造 create_run、emit 落段、finish/interrupt 落标），产品不再自己 tee。
-    _chatv2_kernel_runtime.run_store = _chatv2_store
+    runtime.run_store = _chatv2_store
     # 屏蔽部分路径的 Uvicorn 访问日志（local_executor 心跳、/api/llm/v1 LiteLLM 网关等）
     uvicorn_access = logging.getLogger("uvicorn.access")
     uvicorn_access.addFilter(_SuppressNoisyUvicornAccessLog())
@@ -2798,7 +2798,7 @@ async def _startup_chatv2_recovery_sweep():
     """
     if _chatv2_store is None or redis_client_user is None:
         return
-    await _chatv2_kernel_runtime.recover(
+    await runtime.recover(
         _chatv2_self_call_resume,
         on_gave_up=lambda meta: _chat_v2_clear_redis_active_run(
             meta.user_id, meta.conversation_id, meta.run_id
@@ -2905,7 +2905,7 @@ async def _shutdown_chatv2_mark_interrupted():
     _keystash_flush_inflight("lifespan-shutdown")
     swept = 0
     try:
-        swept = await _chatv2_kernel_runtime.shutdown()
+        swept = await runtime.shutdown()
     except Exception:
         log.exception("chatv2 shutdown: runtime.shutdown failed")
     finally:
@@ -5372,7 +5372,7 @@ async def _chat_v2_get_run(user_id: str, conversation_id: str, run_id: str) -> O
     归属校验不省：run_id 来自客户端，池按全局 id 索引，重建时 expect_* 双校验。"""
     target_run_id = run_id
     if target_run_id:
-        _pr = _chatv2_kernel_runtime.runs.get(target_run_id)
+        _pr = runtime.runs.get(target_run_id)
         if (
             isinstance(_pr, _ChatV2Run)
             and _pr.user_id == user_id
@@ -5380,7 +5380,7 @@ async def _chat_v2_get_run(user_id: str, conversation_id: str, run_id: str) -> O
         ):
             return _pr
     else:
-        _pr = _chatv2_kernel_runtime.runs.find(conversation_id)
+        _pr = runtime.runs.find(conversation_id)
         if isinstance(_pr, _ChatV2Run) and _pr.user_id == user_id:
             return _pr
         if _chatv2_store is not None:
@@ -5449,7 +5449,7 @@ async def _chat_v2_subscribe_stream(run: _ChatV2Run, replay_from: int = 0):
 # Run 统一第 6 步：chat_v2 的内核 Runtime 基座（进程级、无状态）。每请求以
 # with_overrides 派生 —— 挂当次的管道 Runner 与落盘合并器；run_class 恒为产品子类
 #（KernelChatV2Run：is_active / from_redis / finish 落 store 标记等外围面）。
-_chatv2_kernel_runtime = _KernelRuntime(
+runtime = _KernelRuntime(
     run_class=_ChatV2Run,
     session_class=FlopsSession,
     runner=FlopsRunner,
@@ -5496,7 +5496,7 @@ async def _chat_v2_sanitize_conversation_payload(
     rid = str(conversation.get("active_chat_v2_run_id") or "").strip()
     if not rid:
         return False
-    run = _chatv2_kernel_runtime.runs.get(rid)
+    run = runtime.runs.get(rid)
     if not isinstance(run, _ChatV2Run) or run.user_id != user_id or run.conversation_id != conversation_id:
         run = None
     if run is not None and await run.is_active():
@@ -5609,7 +5609,7 @@ async def _chat_v2_abort_active_run(
     run: Optional[_ChatV2Run] = None
     task: Optional[asyncio.Task] = None
 
-    _pr = _chatv2_kernel_runtime.runs.find(conversation_id)
+    _pr = runtime.runs.find(conversation_id)
     if isinstance(_pr, _ChatV2Run) and _pr.user_id == user_id:
         run = _pr
         run_id = str(getattr(run, "run_id", "") or "").strip() or None
@@ -10174,7 +10174,7 @@ async def chat_stream(
         # contextvars（K_conv 解密环境）自动随行。
         # 与旧行为的一处有意差异：meta 在装载时即并入根 key 手术字段
         # （merge_root_meta），run-scoped 镜像字段从此整个请求期与根 key 精确一致。
-        _ksession = await _chatv2_kernel_runtime.load_session(
+        session = await runtime.load_session(
             conversation_id,
             owner_id=user_id,
             # 显式传钥（伪代码形态 keys=request_keys）；contextvar 环境仍在（本请求
@@ -10182,12 +10182,12 @@ async def chat_stream(
             keys={"k_conv": _kconv_bytes} if _kconv_bytes is not None else None,
             create_if_missing=False,
         )
-        if _ksession is None or not _ksession.meta:
+        if session is None or not session.meta:
             raise HTTPException(status_code=404, detail="Conversation not found")
         # conversation ≡ session.meta 的先导别名（§5）：不再复制 —— 端点与 Runner
         # 对 meta 的读写从此同一份；彻底消灭 conversation 名字留给第 4 步（殿后）。
-        conversation = _ksession.meta
-        conversation["messages"] = _ksession.messages
+        conversation = session.meta
+        conversation["messages"] = session.messages
         # 本条请求开始前的累计 token（本请求结束后会与 usage_session 合并写入 usage_stats）
         usage_stats_at_request_start = conversation.get("usage_stats")
         # Flops↔FlowDoc 用户系统互通：本请求登录凭证落 meta，供后台/自主 run 回退认证
@@ -10220,7 +10220,7 @@ async def chat_stream(
         )
         # ── 贡献落位：本接口对历史的六种写行为，在此分派执行 ─────────────────
         _cenv = dict(
-            session=_ksession,
+            session=session,
             conversation=conversation, store=_conversation_store,
             redis_client=redis_client_user, conv_key=key,
             user_id=user_id, conversation_id=conversation_id, log=logger,
@@ -10236,31 +10236,31 @@ async def chat_stream(
             # 由内核 consent 守卫承担，端点只做 404/400/409 的 HTTP 翻译。
             try:
                 if _req.regenerate_after_task_id:
-                    _mid = _ksession.locate_task_event(_req.regenerate_after_task_id)
+                    _mid = session.locate_task_event(_req.regenerate_after_task_id)
                     if not _mid:
                         raise HTTPException(status_code=404, detail="regenerate_after_task_id not found")
-                    _ksession.truncate_after(_mid, consent=_req.confirm_truncate)
+                    session.truncate_after(_mid, consent=_req.confirm_truncate)
                 else:
-                    if not _ksession.user_turns():
+                    if not session.user_turns():
                         raise HTTPException(status_code=400, detail="No user message to regenerate from")
                     _aui = _req.after_user_index
-                    _n = _aui if (_aui is not None and 0 <= _aui < len(_ksession.user_turns())) else -1
+                    _n = _aui if (_aui is not None and 0 <= _aui < len(session.user_turns())) else -1
                     if _n == -1 and _aui is not None:
                         logger.warning(
                             f"[{request_id}] after_user_index={_aui} 超出范围，回退到最后一条 user"
                         )
-                    _ksession.rewind_to_user_turn(_n, consent=_req.confirm_truncate)
+                    session.rewind_to_user_turn(_n, consent=_req.confirm_truncate)
             except TruncationNeedsConsent as _tc:
                 logger.warning(
                     f"[{request_id}] regenerate 命中截断确认闸: {_tc}"
                 )
-                raise HTTPException(status_code=409, detail=_regenerate_confirm_detail(_req, _ksession, _tc))
+                raise HTTPException(status_code=409, detail=_regenerate_confirm_detail(_req, session, _tc))
             _prefix_len = apply_regenerate_edit(
-                _req, session=_ksession, conversation=conversation,
+                _req, session=session, conversation=conversation,
                 log=logger, log_prefix=_cenv["log_prefix"],
             )
             persist_rewound_history(
-                _ksession, conversation, store=_conversation_store,
+                session, conversation, store=_conversation_store,
                 user_id=user_id, conversation_id=conversation_id,
                 unchanged_prefix_len=_prefix_len,
                 log=logger, log_prefix=_cenv["log_prefix"],
@@ -10295,8 +10295,8 @@ async def chat_stream(
         # start() 内无 await：Run 构造（create_run 落盘 + latest 索引 + 池注册）在同一
         # 同步段完成，驱动任务在下一个 await 点才起跑。TTS / prelude 帧 / teardown /
         # 会话日志 / 计时器全部由 Runner 自绑自算。
-        run = _chatv2_kernel_runtime.start(
-            _ksession, _query, run_id=run_id,
+        run = runtime.start(
+            session, _query, run_id=run_id,
             keys={"k_conv": _kconv_bytes, "k_agent": _kagent_bytes},
             context=_req,
         )
