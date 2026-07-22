@@ -129,10 +129,11 @@
         `_execute_tool_slot`，最后三键溶 self；97 键全部类型化。
       - ✅ 历史 ChatV2Run 类退役：行为快照冻结为 LEGACY_* 字面量基准，
         chatv2_run.py 只剩 run store 注入点。第 9 步删除清单全清。
-        **剩（收尾）**：run_events 仍是 loop() 内的 pull 生成器（三层生成器链：
-        loop→sse_serialize→_generate_events→run_events）——可选的最后收敛是把
-        步循环改 emit-native、_generate_events 融入 drive 流程；以及 legacy
-        直连出口（非 chat_v2 老客户端）待 min-version 网关淘汰后删除。
+      - ✅ chat v1 退役（`5c7f3c0`，用户定夺）：/chat 老端点（路由早已错挂
+        断路、零流量）连同 is_chat_v2 全链删除——legacy 直连出口、ChatRequest
+        字段、classify v1 语义、runner 守卫、坏挂装饰器全清。chat_stream 321 行。
+        **剩（可选收尾）**：run_events 仍是 loop() 内的 pull 生成器（三层生成器
+        链）——最后收敛是步循环改 emit-native、_generate_events 融入 drive 流程。
       - ✅ 周边收编（`f1ca0f2`）：chat_stream 885→667 行 —— 密钥解包整段 →
         `request_keys.unwrap_request_keys`；flowdoc 凭证/client_context 两段
         meta patch → store；入口 drain → task_events；SSE 出口三处 →
