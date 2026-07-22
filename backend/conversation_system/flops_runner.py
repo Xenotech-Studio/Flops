@@ -72,7 +72,6 @@ from flops_agent.executor import ToolContext
 from flops_agent.hooks import (
     InteractionAction,
     InteractionPlan,
-    NoOpHooks,
     StepAction,
     StepPlan as _LegacyStepPlan,
     ToolAction,
@@ -136,7 +135,6 @@ from flops_agent.loop import (
     _STREAM_END,
     _StreamAccumulator,
     _cancelled,
-    _hook,
     _result_to_content,
     _tc_to_openai,
 )
@@ -578,51 +576,6 @@ class RunTimeline:
         return max(0, _t_end - _t_text)
 
 
-class _HookContext:
-    """给旧钩子看的 ``ctx``。
-
-    钩子只用到四样东西（逐个核实过：``emit`` / ``request_id`` / ``scratch`` / ``step``），
-    所以桥接面很小。它们全部转成 Runner 上的对应物 —— 尤其 ``scratch``：per-run Runner
-    实例的意义正是让状态住在 ``self`` 上，这里先原样透出，等逻辑搬完就随钩子一起消失。
-    """
-
-    __slots__ = ("_runner",)
-
-    def __init__(self, runner: "FlopsRunner"):
-        self._runner = runner
-
-    @property
-    def scratch(self) -> Dict[str, Any]:
-        return self._runner.scratch
-
-    @property
-    def step(self) -> int:
-        return self._runner.step
-
-    @property
-    def request_id(self) -> str:
-        return self._runner.request_id
-
-    async def emit(self, event: Any) -> None:
-        await self._runner.emit(event)
-
-
-def _to_step_plan(legacy: Any) -> StepPlan:
-    """旧 ``hooks.StepPlan``（proceed / skip_llm / stop）→ 实体 ``StepPlan``。
-
-    两者同名而不同 API，**这正是今天在内核契约里撞到的那次同名覆盖**。转换收在这里
-    一处：钩子退役时连同本函数一起删，不会留下两套语义并存的余地。
-    """
-    action = getattr(getattr(legacy, "action", None), "value", None) or str(
-        getattr(legacy, "action", "")
-    )
-    if "skip" in action:
-        return StepPlan.dispatch(list(getattr(legacy, "tool_calls", None) or []))
-    if "stop" in action:
-        return StepPlan.finish(str(getattr(legacy, "reason", "") or "stop"))
-    return StepPlan.call_llm()
-
-
 class FlopsRunner(Runner):
     """Flops 的一轮对话执行。**生产 chat_v2 步循环即本类 ``run_events()``。**
 
@@ -632,16 +585,11 @@ class FlopsRunner(Runner):
     翻 emit 时启用。
     """
 
-    #: 产品把旧钩子对象与 scratch 交给它；两者都会随迁移完成而消失。
-    hooks: Any = None
-
 
     def __init__(self, *, runtime: Any, session: Any, query: Any, run: Any):
         super().__init__(runtime=runtime, session=session, query=query, run=run)
-        self.hooks = getattr(runtime, "product_hooks", None)
         self.scratch: Dict[str, Any] = getattr(runtime, "product_scratch", None) or {}
         self.request_id: str = getattr(runtime, "request_id", "") or ""
-        self._ctx = _HookContext(self)
         self._init_chat_state()
 
     def _init_chat_state(self) -> None:
@@ -776,63 +724,6 @@ class FlopsRunner(Runner):
         self.final_conversation: Any = None
         self.final_messages: Any = None
         self._remember_pending = False
-
-    # ── 委托：每个覆写点一行 ────────────────────────────────────────────────
-
-    async def plan_step(self) -> StepPlan:
-        if self.hooks is None:
-            return await super().plan_step()
-        return _to_step_plan(await self.hooks.before_step(self._ctx))
-
-    async def build_request(self) -> Dict[str, Any]:
-        if self.hooks is None:
-            return await super().build_request()
-        return await self.hooks.build_request(self._ctx)
-
-    async def on_chunk(self, chunk: Any) -> None:
-        if self.hooks is not None:
-            await self.hooks.on_chunk(chunk, self._ctx)
-
-    async def on_stream_end(self) -> None:
-        if self.hooks is not None:
-            await self.hooks.on_stream_end(self._ctx)
-
-    async def prepare_dispatch(self, tool_calls: List[Any]) -> Optional[List[Any]]:
-        if self.hooks is None:
-            return await super().prepare_dispatch(tool_calls)
-        return await self.hooks.prepare_dispatch(tool_calls, self._ctx)
-
-    async def before_tool(self, call: Any) -> tuple:
-        if self.hooks is None:
-            return await super().before_tool(call)
-        return await self.hooks.before_tool(call, self._ctx)
-
-    async def build_tool_message(self, call: Any, result: Any) -> Optional[dict]:
-        if self.hooks is None:
-            return await super().build_tool_message(call, result)
-        return await self.hooks.build_tool_message(call, result, self._ctx)
-
-    async def after_execute(self, call: Any, result: Any, index: int) -> Interaction:
-        if self.hooks is None:
-            return await super().after_execute(call, result, index)
-        return await self.hooks.after_execute(call, result, index, self._ctx)
-
-    async def after_tool(self, call: Any, result: Any) -> Any:
-        if self.hooks is None:
-            return await super().after_tool(call, result)
-        return await self.hooks.after_tool(call, result, self._ctx)
-
-    async def on_tool_result(self, call: Any, result: Any, index: int) -> None:
-        if self.hooks is not None:
-            await self.hooks.on_tool_result(call, result, index, self._ctx)
-
-    async def on_step_end(self) -> None:
-        if self.hooks is not None:
-            await self.hooks.on_step_end(self._ctx)
-
-    async def on_cancelled(self) -> None:
-        if self.hooks is not None:
-            await self.hooks.on_cancelled(self._ctx)
 
     # ── emit 形态（Run 统一第 9 步翻转）：内核 drive() 直接驱动本类 ────────────
     #
@@ -3057,7 +2948,6 @@ class FlopsRunner(Runner):
         cancel_check: Any = None,
         max_steps: int = -1,
     ) -> AsyncIterator[Any]:
-        hooks = self.hooks or NoOpHooks()
         ctx = context
         messages = ctx.messages
         # 双列表：产品维护独立的 LLM 投影列表时，循环追加的每一轮同步镜像进去。

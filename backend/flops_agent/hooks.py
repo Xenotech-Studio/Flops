@@ -193,115 +193,8 @@ class TurnDecision:
 
 # ── hook surface ─────────────────────────────────────────────────────────────
 
-@runtime_checkable
-class AgentHooks(Protocol):
-    # per-step
-    async def before_step(self, ctx: Any) -> StepPlan: ...
-    async def build_request(self, ctx: Any) -> Optional[dict]: ...
-    async def on_chunk(self, chunk: Any, ctx: Any) -> None: ...
-    async def on_stream_end(self, ctx: Any) -> None: ...
-    async def on_event(self, event: Any, ctx: Any) -> Any: ...
-    async def build_assistant_message(
-        self, text: str, reasoning: str, tool_calls: List[Any], ctx: Any
-    ) -> Optional[dict]: ...
-    # per-tool
-    async def prepare_dispatch(self, tool_calls: List[Any], ctx: Any) -> Optional[List[Any]]: ...
-    async def before_tool(self, call: Any, ctx: Any) -> ToolGate: ...
-    async def on_tool_executing(self, call: Any, idx: int, ctx: Any) -> None: ...
-    async def after_execute(self, call: Any, result: Any, idx: int, ctx: Any) -> InteractionPlan: ...
-    async def after_tool(self, call: Any, result: Any, ctx: Any) -> Any: ...
-    async def build_tool_message(self, call: Any, result: Any, ctx: Any) -> Optional[dict]: ...
-    async def on_tool_result(self, call: Any, result: Any, idx: int, ctx: Any) -> None: ...
-    # turn / run lifecycle
-    async def on_loop_start(self, ctx: Any) -> None: ...
-    async def on_step_end(self, ctx: Any) -> None: ...
-    async def on_turn_end(self, ctx: Any) -> TurnDecision: ...
-    async def on_loop_end(self, ctx: Any) -> None: ...
-    async def finalize(self, ctx: Any, reason: str) -> None: ...
-    async def on_cancelled(self, ctx: Any) -> None: ...
-
-
-class NoOpHooks:
-    """Default hooks: no product behavior.
-
-    A loop wired with these is a plain agent — normal LLM step, execute every
-    tool, keep every result, stop when the model stops asking for tools.
-    """
-
-    async def before_step(self, ctx: Any) -> StepPlan:
-        return StepPlan.proceed()
-
-    async def build_request(self, ctx: Any) -> Optional[dict]:
-        return None  # kernel builds the default request
-
-    async def on_chunk(self, chunk: Any, ctx: Any) -> None:
-        """Raw provider chunk, before the kernel parses it into events.
-
-        The seam exists because some provider-specific fields (usage,
-        finish_reason, vendor extensions) never make it into the typed event
-        stream.  Products that need them — token accounting, latency marks,
-        TTS feeding — read them here instead of wrapping the LLM client,
-        which is what lets that client stay a long-lived, request-agnostic
-        object.  Per-run state belongs in ``ctx``, never on the client.
-        """
-        return None
-
-    async def on_stream_end(self, ctx: Any) -> None:
-        """One LLM stream finished (before the assistant turn is committed).
-
-        Where per-step accounting lands: usage totals, step duration, the
-        call metadata attached to this step's assistant message.
-        """
-        return None
-
-    async def on_event(self, event: Any, ctx: Any) -> Any:
-        return event
-
-    async def build_assistant_message(
-        self, text: str, reasoning: str, tool_calls: List[Any], ctx: Any
-    ) -> Optional[dict]:
-        return None  # kernel builds the default assistant message
-
-    async def prepare_dispatch(self, tool_calls: List[Any], ctx: Any) -> Optional[List[Any]]:
-        return None  # None = dispatch the accumulated tool_calls as-is
-
-    async def before_tool(self, call: Any, ctx: Any) -> ToolGate:
-        return ToolGate.proceed()
-
-    async def on_tool_executing(self, call: Any, idx: int, ctx: Any) -> None:
-        return None  # product emits tool_start / stream-open frames here
-
-    async def after_execute(self, call: Any, result: Any, idx: int, ctx: Any) -> InteractionPlan:
-        return InteractionPlan.cont()  # no interaction — use the result as-is
-
-    async def after_tool(self, call: Any, result: Any, ctx: Any) -> Any:
-        return result
-
-    async def build_tool_message(self, call: Any, result: Any, ctx: Any) -> Optional[dict]:
-        return None  # kernel builds the default role=tool message
-
-    async def on_tool_result(self, call: Any, result: Any, idx: int, ctx: Any) -> None:
-        return None  # product emits tool_call_done here
-
-    async def on_loop_start(self, ctx: Any) -> None:
-        return None  # product emits entry frames (context_projection_l1 / title)
-
-    async def on_step_end(self, ctx: Any) -> None:
-        return None  # product emits history_revision / vision-inject
-
-    async def on_turn_end(self, ctx: Any) -> TurnDecision:
-        return TurnDecision.auto()
-
-    async def on_loop_end(self, ctx: Any) -> None:
-        return None  # product emits usage (before the terminal frame)
-
-    async def finalize(self, ctx: Any, reason: str) -> None:
-        return None
-
-    async def on_cancelled(self, ctx: Any) -> None:
-        return None
-
-
+# （AgentHooks / NoOpHooks 帧发射基类已随 product_hooks 委托机制退役 ——
+#   2026-07-23 对齐审计 A1；本模块只剩 run_events 在用的数据契约。）
 __all__ = [
     "ToolAction",
     "ToolGate",
@@ -311,6 +204,4 @@ __all__ = [
     "InteractionPlan",
     "TurnAction",
     "TurnDecision",
-    "AgentHooks",
-    "NoOpHooks",
-]
+    ]

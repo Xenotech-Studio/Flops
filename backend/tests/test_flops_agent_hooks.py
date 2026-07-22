@@ -20,7 +20,7 @@ sys.path.insert(0, _BACKEND)
 from flops_agent import events as _ev  # noqa: E402
 from flops_agent.context import AgentContext  # noqa: E402
 from flops_agent.hooks import (  # noqa: E402
-    NoOpHooks, ToolGate, ToolAction, StepPlan, StepAction, TurnDecision, TurnAction,
+    ToolGate, ToolAction, StepPlan, StepAction, TurnDecision, TurnAction,
     InteractionAction, InteractionPlan, _UNSET as _HOOKS_UNSET,
 )
 
@@ -55,7 +55,6 @@ def _mk_runner():
     runtime/session/run。"""
     global _CUR_RUNNER
     r = FlopsRunner.__new__(FlopsRunner)
-    r.hooks = None
     r.scratch = {}
     r.request_id = "r1"
     r._init_chat_state()
