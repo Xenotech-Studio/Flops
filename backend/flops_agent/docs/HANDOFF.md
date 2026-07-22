@@ -121,7 +121,7 @@ return sse(run.subscribe())
 
 | 伪代码行 | 现状 | 差什么 |
 |---|---|---|
-| `load_session(keys=…)` | 仍是 890 行前置（解密/装载/投影/模型解析） | `_kernel_database` 已备好；前置无测试覆盖，接管前先补 |
+| `load_session(keys=…)` | ✅ **已落地**（`6f39784`）：前奏装载 = `runtime.load_session(cid, owner_id, keys={"k_conv": …})`，真实 Session 流入 `runtime.start` 与 FlopsRunner | 前奏其余编排（门/regenerate 准备/注入 drain/部署耦合件）仍在端点，按件收敛 |
 | `classify(...)` | ✅ 已是此形态（`classify_request_intent`） | — |
 | 接流分支 `run.subscribe(from_cursor)` | ✅ 内核语义已生效（第 6 步） | 表皮仍叫 `_chat_v2_subscribe_stream`；`runtime.runs.find` 替代 `_chat_v2_runs` 需先安置 from_redis 跨进程回退 |
 | `runtime.start(session, query)` | 字面已是，但内跑管道 Runner | 第 8 步搬完钩子体、翻 emit 后 generate_response 消失 |
