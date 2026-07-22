@@ -29,6 +29,8 @@ from flops_agent import events as _ev
 from conversation_system.flops_runner import (
     FlopsRunner,
     CHAT_INTERRUPT_MARK,
+    set_conversation_store as _set_flops_runner_conversation_store,
+    stage_safety_review,
     pending_tool_calls_key,
     _executor_resume_task_ids,
     _executor_resume_tool_call_ids,
@@ -2174,303 +2176,9 @@ _flops_tool_executor = _FlopsToolExecutor()
 _CHAT_INTERRUPT_MARK = CHAT_INTERRUPT_MARK
 
 
-class _FlopsAgentHooks(NoOpHooks):
-    """Product agent-loop hooks (flops_agent.hooks.AgentHooks).
-
-    Pre-execute gating (before_tool) owns two args-only skips that funnel into
-    the loop's existing skip-execute channel:
-      * FlowDoc write→read coercion (mutates tool_calls_dict[i] in place, then
-        represents a pre-built doc_read result);
-      * malformed / truncated tool-args → a canned error result.
-    Both return ``ToolGate.deny(prebuilt_result)``; ``ctx.scratch['skip_kind']``
-    tells the loop which log + display path to run.  Everything the hook needs
-    is in ``ctx.scratch`` (the loop fills it each iteration).  after_tool is
-    filled in the next commit; SSE emission stays loop-side (hooks can't yield).
-    """
-
-    # （before_tool 门禁与 after_tool 整形已迁入 flops_runner._gate_tool /
-    #   _h_after_tool —— Run 统一第 8 步。）
-
-    # （on_tool_executing / on_tool_result / on_loop_start / on_loop_end /
-    #   on_event / on_cancelled 已迁入 conversation_system.flops_runner 的 _h_*；
-    #   on_step_end 的基类版是死代码直接删除 —— _FlopsRunHooks.on_step_end 从不调
-    #   super，vision_inject_message 亦无生产写入点。）
-
-    # （after_execute 兜底与 _block_wait 已迁入 flops_runner。）
-
-    # ── ask_user_question suspend staging ──
-    # Called from the loop after after_tool, when tool result.status == "presented".
-    # Sets ctx.scratch keys; loop reads them to decide suspend vs block-wait.
-    def _stage_ask_user_question(self, ctx, tool_index, tool_calls_dict):
-        """Prepare ask_user_question suspend path.
-
-        Writes to ctx.scratch:
-          - aq_questions: the questions list
-          - aq_suspend_tcid: tool_call id for tail-truncation
-          - aq_suspend: True → loop emits Suspended event and returns
-          - aq_events: list of AgentEvents to yield before returning
-        """
-        result = ctx.scratch.get("current_tool_result")
-        if not (isinstance(result, dict) and result.get("status") == "presented"
-                and isinstance(result.get("questions"), list) and result.get("questions")):
-            return
-
-        aq_questions = result.get("questions")
-        aq_key = _get_ask_user_question_key(ctx.user_id, ctx.conversation_id)
-
-        # Stash for loop-side use
-        ctx.scratch["aq_questions"] = aq_questions
-        ctx.scratch["aq_suspend_tcid"] = tool_calls_dict[tool_index]['id']
-        ctx.scratch["aq_suspend"] = False
-        ctx.scratch["aq_events"] = []
-
-        # Write redis pending record
-        redis_client_user.set(aq_key, json.dumps({
-            "status": "pending",
-            "questions": aq_questions,
-            "tool_index": tool_index,
-            "created_at": datetime.now().isoformat(),
-        }), ex=(SUSPENDED_USER_INPUT_TTL_SECONDS
-                if (SUSPEND_RESUME_USER_INPUT and not ctx.scratch.get("bridge_subagent_ctx"))
-                else ASK_USER_QUESTION_TTL_SECONDS))
-
-        # Queue the ask_user_question_required event for loop to yield
-        ctx.scratch["aq_events"].append(
-            _ev.ProductEvent('ask_user_question_required',
-                {'type': 'ask_user_question_required', 'tool_name': 'ask_user_question',
-                 'index': tool_index, 'questions': aq_questions},
-                ensure_ascii=False)
-        )
-
-        # APNs push
-        _spawn_apns_push(_apns_push_event(
-            redis_client_user, ctx.user_id,
-            kind="need_confirm",
-            title="Flops 等你选择",
-            body="有一个选择题待你回应",
-            conversation_id=ctx.conversation_id,
-            extra={"tool_name": "ask_user_question"},
-            dedup_ttl=30,
-        ))
-
-        # Suspend path: only for independent questions (not bridge subagent)
-        if SUSPEND_RESUME_USER_INPUT and not ctx.scratch.get("bridge_subagent_ctx"):
-            suspend_tcid = tool_calls_dict[tool_index]['id']
-            # Truncate trailing assistant tool_calls to this tool
-            for _am in reversed(ctx.messages):
-                if (isinstance(_am, dict) and _am.get('role') == 'assistant'
-                        and isinstance(_am.get('tool_calls'), list)):
-                    _cut = None
-                    for _k, _tc in enumerate(_am['tool_calls']):
-                        if isinstance(_tc, dict) and str(_tc.get('id') or '') == suspend_tcid:
-                            _cut = _k
-                            break
-                    if _cut is not None:
-                        _am['tool_calls'] = _am['tool_calls'][: _cut + 1]
-                    break
-
-            _set_pending_user_interaction(ctx.user_id, ctx.conversation_id, {
-                "kind": "ask_user_question",
-                "tool_call_id": suspend_tcid,
-                "tool_name": "ask_user_question",
-                "questions": aq_questions,
-                "run_id": ctx.scratch.get("chat_run_id", ""),
-                "created_at": datetime.now().isoformat(),
-                "msg_count_at_suspend": len([_m for _m in ctx.messages if isinstance(_m, dict)]),
-            })
-
-            try:
-                conversation = ctx.scratch.get("conversation", {})
-                _conversation_store.merge_meta(conversation, ctx.user_id, ctx.conversation_id)
-                conversation["messages"] = ctx.messages
-                conversation["updated_at"] = datetime.now().isoformat()
-                _conversation_store.save(ctx.user_id, ctx.conversation_id, conversation)
-            except Exception as _susp_e:
-                logger.warning(f"[{ctx.request_id}] suspend(ask) save failed: {_susp_e}")
-
-            # Queue Suspended event; loop emits + returns
-            ctx.scratch["aq_suspend"] = True
-            ctx.scratch["aq_events"].append(
-                _ev.Suspended({'kind': 'ask_user_question', 'tool_name': 'ask_user_question',
-                              'index': tool_index, 'done': True})
-            )
-
-    # ── safety review staging ──
-    # Called from the loop when tool result has requires_double_check.
-    # Sets ctx.scratch keys; loop drains events + reads suspend/continue.
-    def _stage_safety_review(self, ctx, tool_index, tool_calls_dict, tool_name,
-                              parsed_tool_args, command_text, cwd_text,
-                              matched_rules, local_decision, local_reason, local_advice,
-                              executor_ctx, llm_messages):
-        """Run safety review and stage the result.
-
-        Writes to ctx.scratch:
-          - safety_review: the review result dict
-          - safety_review_events: list of AgentEvents to yield
-          - safety_suspend: True → loop emits Suspended and returns
-          - safety_rejected: True → tool blocked (loop builds error result)
-          - safety_autoapproved: True → re-execute with __double_check_approved
-        """
-        # Late-bound: this lives in the tools package, set by server.py at import
-        import tools.sensitive_review as _sr
-
-        ctx.scratch["safety_review"] = None
-        ctx.scratch["safety_review_events"] = []
-        ctx.scratch["safety_suspend"] = False
-        ctx.scratch["safety_rejected"] = False
-        ctx.scratch["safety_autoapproved"] = False
-
-        safety_review = _sr.review_sensitive_local_command(
-            command_text,
-            cwd_text,
-            llm_messages,
-            matched_rules=matched_rules,
-            local_suggested_decision=local_decision,
-            local_reason=local_reason,
-            local_advice=local_advice,
-            user_id=ctx.user_id,
-            executor_context=executor_ctx or None,
-        )
-        ctx.scratch["safety_review"] = safety_review
-
-        ctx.scratch["safety_review_events"].append(
-            _ev.ProductEvent('safety_review', {
-                'type': 'safety_review',
-                'tool_name': tool_name,
-                'index': tool_index,
-                'review': safety_review,
-            })
-        )
-
-        review_decision = str(safety_review.get("decision") or "need_confirm_after_warning").strip()
-
-        if review_decision == "need_confirm_after_warning":
-            review_id = uuid.uuid4().hex
-            review_key = _get_sensitive_review_key(ctx.user_id, ctx.conversation_id, review_id)
-            now = datetime.now().isoformat()
-            review_payload = {
-                "review_id": review_id,
-                "status": "pending",
-                "decision": review_decision,
-                "reason": safety_review.get("reason"),
-                "advice": safety_review.get("advice"),
-                "command": command_text,
-                "cwd": cwd_text,
-                "matched_rules": safety_review.get("matched_rules", []),
-                "created_at": now,
-            }
-            redis_client_user.set(review_key, json.dumps(review_payload),
-                ex=(SUSPENDED_USER_INPUT_TTL_SECONDS if SUSPEND_RESUME_USER_INPUT else SENSITIVE_REVIEW_TTL_SECONDS))
-
-            confirmation_event = {
-                "type": "safety_confirmation_required",
-                "tool_name": tool_name,
-                "index": tool_index,
-                "review_id": review_id,
-                "command": command_text,
-                "cwd": cwd_text,
-                "review": safety_review,
-                "requires_confirmation": True,
-            }
-            result = ctx.scratch.get("current_tool_result")
-            if tool_name == "local_delete" and isinstance(result, dict):
-                confirmation_event["delete_pending"] = {
-                    "delete_target": result.get("delete_target"),
-                    "preflight_stats": result.get("preflight_stats")
-                    if isinstance(result.get("preflight_stats"), dict) else None,
-                    "description": result.get("description"),
-                }
-                confirmation_event["delete_pending"] = {
-                    k: v for k, v in confirmation_event["delete_pending"].items()
-                    if v is not None and v != ""
-                }
-            ctx.scratch["safety_review_events"].append(
-                _ev.ProductEvent('confirmation', confirmation_event)
-            )
-
-            _spawn_apns_push(_apns_push_event(
-                redis_client_user,
-                ctx.user_id,
-                kind="need_confirm",
-                title="Flops 高风险确认",
-                body=f"{_short_tool_label(tool_name)}待你回应",
-                conversation_id=ctx.conversation_id,
-                extra={"tool_name": tool_name, "review_id": review_id, "decision": review_decision},
-                dedup_ttl=30,
-            ))
-
-            if SUSPEND_RESUME_USER_INPUT:
-                suspend_tcid = tool_calls_dict[tool_index]['id']
-                for _am in reversed(ctx.messages):
-                    if isinstance(_am, dict) and _am.get('role') == 'assistant' and isinstance(_am.get('tool_calls'), list):
-                        _cut = None
-                        for _k, _tc in enumerate(_am['tool_calls']):
-                            if isinstance(_tc, dict) and str(_tc.get('id') or '') == suspend_tcid:
-                                _cut = _k
-                                break
-                        if _cut is not None:
-                            _am['tool_calls'] = _am['tool_calls'][: _cut + 1]
-                        break
-
-                _set_pending_user_interaction(ctx.user_id, ctx.conversation_id, {
-                    "kind": "sensitive_review",
-                    "review_id": review_id,
-                    "tool_call_id": suspend_tcid,
-                    "tool_name": tool_name,
-                    "parsed_tool_args": parsed_tool_args,
-                    "safety_review": safety_review,
-                    "run_id": ctx.scratch.get("chat_run_id", ""),
-                    "created_at": now,
-                    "msg_count_at_suspend": len([_m for _m in ctx.messages if isinstance(_m, dict)]),
-                })
-                try:
-                    conversation = ctx.scratch.get("conversation", {})
-                    _conversation_store.merge_meta(conversation, ctx.user_id, ctx.conversation_id)
-                    conversation["messages"] = ctx.messages
-                    conversation["updated_at"] = datetime.now().isoformat()
-                    _conversation_store.save(ctx.user_id, ctx.conversation_id, conversation)
-                except Exception as _susp_e:
-                    logger.warning(f"[{ctx.request_id}] suspend(sensitive) save failed: {_susp_e}")
-
-                ctx.scratch["safety_suspend"] = True
-                ctx.scratch["safety_review_events"].append(
-                    _ev.Suspended({'kind': 'sensitive_review', 'review_id': review_id,
-                                  'tool_name': tool_name, 'index': tool_index, 'done': True})
-                )
-                return
-
-            # Block-wait path: loop will poll for decision
-            ctx.scratch["safety_review_id"] = review_id
-            return
-
-        if review_decision == "dangerous_without_confirm":
-            ctx.scratch["safety_rejected"] = True
-        else:
-            ctx.scratch["safety_autoapproved"] = True
-
-    # （finalize / on_turn_end 已迁入 flops_runner._h_finalize / _h_on_turn_end。）
-
-    # （build_request 已迁入 flops_runner._build_completion_kw。）
-
-    # （build_assistant_message / _tool_calls_to_dict 已迁入 flops_runner。）
-
-    # （before_step 的 Phase-5.C resume 与双桥接已迁入 flops_runner._plan_step_bridges。）
-
-
-_flops_hooks = _FlopsAgentHooks()
-
-
-class _FlopsRunHooks(_FlopsAgentHooks):
-    """AgentLoop.run() 驱动钩子：帧发射继承 _FlopsAgentHooks，状态工作（步准备、
-    dispatch 改写、逐步/收尾持久化）经 generate_response staged 在 scratch 里的
-    per-request 闭包完成。chat_v2 的唯一驱动路径（内联老循环已于 2026-07-21 删除）。"""
-
-    # （13 条驱动钩子体已全部迁入 conversation_system.flops_runner 的 _h_* 方法 ——
-    #   本类只剩继承壳：帧发射与 staging 基础设施仍在基类 _FlopsAgentHooks，
-    #   随后续搬迁逐条迁入 FlopsRunner 后连同本壳一起删除（第 9 步）。）
-
-
-_flops_run_hooks = _FlopsRunHooks()
+# （_FlopsAgentHooks / _FlopsRunHooks 及其实例已整体退役 —— 全部钩子体与两个
+#   staging 助手（stage_ask_user_question / stage_safety_review）迁入
+#   conversation_system.flops_runner；Run 统一第 9 步的钩子部分完成。）
 
 
 class _FlopsLLMClient:
@@ -3205,7 +2913,7 @@ def _build_chatv2_driver(
         _exec_ctx = _sens_dec.build_delete_review_context(tool_name, result)
 
         s["current_tool_result"] = result
-        _flops_hooks._stage_safety_review(
+        stage_safety_review(
             agent_ctx, i, tcd, tool_name, parsed, command_text, cwd_text,
             _matched,
             str(result.get("decision") or "need_confirm_after_warning").strip(),
@@ -3692,6 +3400,8 @@ def startup_event():
     # 会话持久化 seam：注入 redis-backed 实现（chat_v2 经 _conversation_store 读写）。
     global _conversation_store
     _conversation_store = _RedisConversationStore(redis_client_user)
+    # staging 的挂起落库用同一 ConversationStore（flops_runner 模块注入，set_run_store 同款模式）
+    _set_flops_runner_conversation_store(_conversation_store)
     # 内核 Database 协议实现（Run 统一第 3 步）：Runtime.load_session/save_session 走它。
     # 第 6 步切换前 chat_v2 尚不经过这里；先注入是为了让接线路径在生产环境随启动被验证。
     global _kernel_database
@@ -3968,47 +3678,13 @@ async def _maybe_spawn_background_run_for_task(
 # 定位信息（哪个 tool_call 在等、哪种交互、重跑需要的参数），真正的用户回应仍写在各自
 # 原有的 sensitive_review:/ask_user_question: 键里（端点与客户端契约不变）。
 # ============================================================================
-def _get_pending_user_interaction_key(user_id: str, conversation_id: str) -> str:
-    return f"pending_user_interaction:{user_id}:{conversation_id}"
-
-
-def _set_pending_user_interaction(user_id: str, conversation_id: str, marker: Dict[str, Any]) -> None:
-    """挂起本轮时落'待用户回应'标记。marker 至少含：kind / interaction_id / tool_call_id /
-    tool_index / run_id / created_at；敏感确认还含重跑所需的 tool_name + parsed_tool_args。"""
-    if not redis_client_user or not user_id or not conversation_id:
-        return
-    try:
-        redis_client_user.set(
-            _get_pending_user_interaction_key(user_id, conversation_id),
-            json.dumps(marker, ensure_ascii=False),
-            ex=SUSPENDED_USER_INPUT_TTL_SECONDS,
-        )
-    except Exception:
-        logging.getLogger(__name__).exception(
-            "set pending_user_interaction failed conv=%s", conversation_id
-        )
-
-
-def _get_pending_user_interaction(user_id: str, conversation_id: str) -> Optional[Dict[str, Any]]:
-    if not redis_client_user or not user_id or not conversation_id:
-        return None
-    try:
-        raw = redis_client_user.get(_get_pending_user_interaction_key(user_id, conversation_id))
-        if not raw:
-            return None
-        obj = json.loads(raw)
-        return obj if isinstance(obj, dict) else None
-    except Exception:
-        return None
-
-
-def _clear_pending_user_interaction(user_id: str, conversation_id: str) -> None:
-    if not redis_client_user or not user_id or not conversation_id:
-        return
-    try:
-        redis_client_user.delete(_get_pending_user_interaction_key(user_id, conversation_id))
-    except Exception:
-        pass
+# PUI 原语已迁 conversation_system.interrupt_helpers；保留旧名引用。
+from conversation_system.interrupt_helpers import (
+    pending_user_interaction_key as _get_pending_user_interaction_key,
+    set_pending_user_interaction as _set_pending_user_interaction,
+    get_pending_user_interaction as _get_pending_user_interaction,
+    clear_pending_user_interaction as _clear_pending_user_interaction,
+)
 
 
 def _get_live_pending_user_interaction(
@@ -4600,32 +4276,8 @@ from common.push_apns import register_push_apns_routes, push_event as _apns_push
 register_push_apns_routes(app, get_current_user_id)
 
 
-def _short_tool_label(tool_name: str) -> str:
-    """提醒文案里给 tool_name 的简短中文化（未命中即原样返回）。"""
-    return {
-        "local_exec_command": "本地命令",
-        "local_delete": "本地删除",
-    }.get(tool_name, tool_name)
-
-
-def _spawn_apns_push(coro) -> None:
-    """把 push_event 放到事件循环里跑，吞掉所有异常 — 推送失败绝不影响主对话流。
-
-    所有调用点都在 chat_v2 的 async generator 里，运行循环必然存在。
-    """
-    async def _wrap():
-        try:
-            await coro
-        except Exception as _e:
-            logger.warning("[apns] push_event task failed: %s", _e)
-    try:
-        asyncio.create_task(_wrap())
-    except RuntimeError:
-        # 不在事件循环里（理论不会发生）：避免 coro 泄漏，直接 close
-        try:
-            coro.close()
-        except Exception:
-            pass
+# 已迁 common.push_apns.spawn_push / conversation_system.flops_runner._short_tool_label；保留旧名。
+from common.push_apns import spawn_push as _spawn_apns_push
 
 
 @app.get("/api/executor/compatibility")
@@ -12963,8 +12615,8 @@ async def _chatv2_execute(
                     query=_contrib.query,
                     run=_krun_ref.get("run"),  # 旧版直连 SSE 路径为 None：run_events 不触 self.run
                 )
-                # 基座 runtime 上没有 product_* 属性：钩子对象 / scratch / request_id 直挂
-                _flops_runner.hooks = _flops_run_hooks
+                # 基座 runtime 上没有 product_* 属性：scratch / request_id 直挂
+                #（钩子类已退役，hooks 保持 None——运行路径全为 _h_* 方法体）
                 _flops_runner.scratch = _ks
                 _flops_runner.request_id = request_id
 
