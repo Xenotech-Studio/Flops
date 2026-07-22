@@ -84,6 +84,7 @@ from common.terminal_normalize import finalize_exec_terminal_result
 from helpers.flowdoc_gate import _flowdoc_coerce_write_to_read_if_gate_blocked
 from tools.message_normalize import (
     _extract_text_from_message_content,
+    format_message_metadata,
     _vision_multimodal_step0_should_omit_tools,
 )
 from tools.sensitive_review import (
@@ -99,6 +100,8 @@ from tools.tool_defs import (
 )
 from common.push_apns import push_event as apns_push_event, spawn_push
 from .chatv2_run import get_run_store
+from .store import pending_send_queue_key, pop_send_queue_head
+from .task_events import send_queue_trigger_sse, task_event_injection_sse
 from .interrupt_helpers import set_pending_user_interaction
 from usage_system.metering import (
     build_llm_call_meta,
@@ -129,6 +132,7 @@ from llm_system.thinking_config import (
 from llm_system.vision_caps import get_model_vision_capabilities
 from llm_system.wire_prep import (
     balance_tool_calls_for_wire,
+    build_llm_messages_with_read_pages_display_stripped,
     strip_image_url_parts_for_nonvision_model,
 )
 
@@ -497,6 +501,46 @@ def stage_safety_review(ctx, tool_index, tool_calls_dict, tool_name,
         ctx.scratch["safety_rejected"] = True
     else:
         ctx.scratch["safety_autoapproved"] = True
+
+
+
+class RunTimeline:
+    """一次调用的耗时刻度（原 _chatv2_execute 四个计时闭包）。
+
+    mark() 逐标签记相对起点的毫秒；三个派生口径与历史闭包逐字一致：
+    ttft = LLM 请求发出 → 首 token；thinking = 首思考 token → 首正文 token
+    （任一缺失返 None，前端据此不显示）；text = 首正文（缺则首 token）→ step_end。
+    """
+
+    def __init__(self, enabled: bool = True):
+        self.t0 = time.monotonic()
+        self.enabled = enabled
+        self.timings: Dict[str, int] = {}
+
+    def mark(self, label: str) -> None:
+        if self.enabled:
+            self.timings[label] = int((time.monotonic() - self.t0) * 1000)
+
+    def ttft_ms(self) -> int:
+        _t_chunk = self.timings.get("first_stream_chunk")
+        _t_await = self.timings.get("llm_call_await_start")
+        if _t_chunk is None or _t_await is None:
+            return 0
+        return max(0, _t_chunk - _t_await)
+
+    def thinking_ms(self) -> Optional[int]:
+        _t_think = self.timings.get("first_thinking_chunk")
+        _t_text = self.timings.get("first_text_chunk")
+        if _t_think is None or _t_text is None:
+            return None
+        return max(0, _t_text - _t_think)
+
+    def text_generation_ms(self) -> int:
+        _t_end = self.timings.get("step_end")
+        _t_text = self.timings.get("first_text_chunk") or self.timings.get("first_stream_chunk")
+        if _t_end is None or _t_text is None:
+            return 0
+        return max(0, _t_end - _t_text)
 
 
 class _HookContext:
@@ -1877,26 +1921,21 @@ def set_sidebar_refresh_notifier(fn: Any) -> None:
 def _build_chatv2_driver(
     *,
     runner,
-    _assistant_with_reasoning,
+    _assistant_with_reasoning_ref,
     _bound_agent,
     _compute_text_generation_ms,
     _compute_thinking_ms,
     _compute_ttft_ms,
-    _format_message_metadata,
     _hooks,
     _ks,
     _mark_timing,
     _primary_cc,
-    _send_queue_trigger_sse,
     _step_timings,
-    _task_event_injection_sse,
     _timing_enabled,
     _tools_cc,
-    _try_continue_with_send_queue,
     _tts_synth,
     active_device_id,
     agent_ctx,
-    buildLLMMessagesWithReadPagesDisplayStripped,
     chat_run_id,
     client_ip,
     continue_agent,
@@ -1931,6 +1970,77 @@ def _build_chatv2_driver(
     副作用：闭包表直接写进传入的 ``_ks``（= ``agent_ctx.scratch``），钩子按名取用。
     返回 ``(llm_client, executor_adapter)`` —— 交给 ``AgentLoop`` 的两个 seam 实现。
     """
+    def _assistant_with_reasoning(content: str) -> dict:
+        # run_id 边界：标记这条 assistant 属于哪个 run（= chat_run_id = 前端 active_chat_v2_run_id）。
+        # 前端据此在恢复时只 truncate「当前 active run 的未完成输出」、保留其它 run 的已落库内容
+        # （如挂起轮的 assistant），解决续起后刷新/接流时本轮挂起前消息丢失的问题。
+        #
+        # 每步元信息（reasoning / 耗时 / last_call_meta）从 agent_ctx.scratch 读：
+        # 写它们的是驱动闭包（已搬到模块级工厂），跨函数作用域，只能经 scratch 传递。
+        _s = agent_ctx.scratch
+        d: Dict[str, Any] = {"role": "assistant", "content": content or "", "run_id": chat_run_id}
+        _rc = _s.get("reasoning_message_content") or ""
+        if _rc.strip():
+            d["reasoning_content"] = _rc
+            _rs, _re = _s.get("reasoning_started_ts"), _s.get("reasoning_ended_ts")
+            if _rs is not None and _re is not None and _re >= _rs:
+                d["reasoning_seconds"] = round(_re - _rs, 2)
+        _meta = _s.get("last_call_meta")
+        if _meta:
+            d.setdefault("metadata", {})["llm"] = _meta
+        return d
+
+    _assistant_with_reasoning_ref["fn"] = _assistant_with_reasoning
+    _assistant_with_reasoning_ref["fn"] = _assistant_with_reasoning
+
+    def _try_continue_with_send_queue(assistant_text, reasoning_text):
+        """P2 回合收尾：用户待发队列非空时，把当前 assistant 回合补进历史（早 break 路径还没
+        append），再弹队首作为新 user 回合（arrival=trigger）续跑——复用当前 run 还活着的
+        K_conv（contextvar），不结束 run、不重新提供密钥。返回消费的 user 消息 dict 让循环
+        continue（调用点据此往 SSE 推 send_queue_trigger）；队列空返回 None（正常结束）。"""
+        if not app_state.redis_client_user:
+            return None
+        try:
+            if int(app_state.redis_client_user.llen(pending_send_queue_key(user_id, conversation_id)) or 0) <= 0:
+                return None
+        except Exception:
+            return None
+        _last = messages[-1] if messages else None
+        if not (isinstance(_last, dict) and _last.get("role") == "assistant" and not _last.get("tool_calls")):
+            _amsg = _assistant_with_reasoning(assistant_text or "")
+            messages.append(_amsg)
+            llm_messages.append(_amsg)
+        item = pop_send_queue_head(app_state.redis_client_user, user_id, conversation_id)
+        if not item:
+            return None
+        _msg = item
+        try:
+            from conversation_system.crypto_context import get_active_kconv as _gk
+            _kconv = _gk()
+        except Exception:
+            _kconv = None
+        if _kconv is not None and "content_ciphertext" in item:
+            try:
+                from conversation_system.message_crypto import decrypt_message_for_use as _dec
+                _msg = _dec(item, _kconv)
+            except Exception:
+                _msg = item
+        _umsg = {"role": "user", "content": _msg.get("content"), "arrival": "trigger"}
+        if isinstance(_msg.get("metadata"), dict):
+            _umsg["metadata"] = _msg["metadata"]
+        messages.append(_umsg)
+        llm_messages.append(_umsg)
+        try:
+            conversation["messages"] = messages
+            conversation["updated_at"] = datetime.now().isoformat()
+            _conversation_store.save(user_id, conversation_id, conversation)
+        except Exception as _e:
+            logger.warning(f"[{request_id}] consume send_queue save failed: {_e}")
+        logger.info(
+            f"[{request_id}] {_time_offset(request_start_time)} 待发队列消费一条 → 续跑同 run（复用 K_conv）"
+        )
+        return _umsg
+
 
     def _k_prepare_step(step: int) -> None:
         """步顶产品态刷新（inline 14225-14293 + 14493-14556 等价）。"""
@@ -2033,7 +2143,7 @@ def _build_chatv2_driver(
         )
         _ks["msgs_before_context_cache"] = (
             [{"role": "system", "content": _sys_content}]
-            + buildLLMMessagesWithReadPagesDisplayStripped(llm_messages)
+            + build_llm_messages_with_read_pages_display_stripped(llm_messages)
         )
 
     def _k_stage_dispatch(tool_calls):
@@ -2641,7 +2751,7 @@ def _build_chatv2_driver(
             tool_domains=_ks.get("tool_domains_current") or ["/tools"],
             execute_tool_fn=execute_tool,
             build_llm_messages_fn=build_llm_messages_with_context_projection,
-            _format_message_metadata=_format_message_metadata,
+            _format_message_metadata=format_message_metadata,
             _primary_cc=_primary_cc,
             _tools_cc=_tools_cc,
             main_model_for_compress=main_model_for_compress,
@@ -2696,8 +2806,8 @@ def _build_chatv2_driver(
         "model_for_user": model_for_user,
     })
     runner.drv_try_continue_with_send_queue = _try_continue_with_send_queue
-    runner.drv_task_event_sse = _task_event_injection_sse
-    runner.drv_send_queue_trigger_sse = _send_queue_trigger_sse
+    runner.drv_task_event_sse = task_event_injection_sse
+    runner.drv_send_queue_trigger_sse = send_queue_trigger_sse
     runner.drv_user_injection_sse = lambda _inj: (
         "data: " + json.dumps({
             "type": "user_injection",

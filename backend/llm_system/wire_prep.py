@@ -6,6 +6,8 @@ from __future__ import annotations
 import json
 from typing import Any, Dict, List, Set
 
+from common.terminal_normalize import normalize_tool_result_terminal_fields
+from llm_system.reasoning_wire import extract_canonical_reasoning_text
 from llm_system.vision_caps import get_model_vision_capabilities
 
 _NONVISION_IMAGE_PLACEHOLDER_TEXT = (
@@ -153,3 +155,116 @@ def balance_tool_calls_for_wire(messages: Any) -> Any:
 
 
 __all__ = ["balance_tool_calls_for_wire", "strip_image_url_parts_for_nonvision_model"]
+
+
+# read_page_subagent 的 page_preview_data_url（data:image/... base64）仅用于前端缩略图，
+# 不应进入发送给 LLM 的上下文，避免上下文膨胀。
+def strip_read_pages_display_only_for_llm(input_obj):
+    if input_obj is None:
+        return None
+    if isinstance(input_obj, list):
+        return [strip_read_pages_display_only_for_llm(x) for x in input_obj]
+    if isinstance(input_obj, dict):
+        out = {}
+        for k, v in input_obj.items():
+            if k == "page_preview_data_url":
+                continue
+            out[k] = strip_read_pages_display_only_for_llm(v)
+        return out
+    return input_obj
+
+def _strip_to_llm_wire_message(m: dict) -> dict:
+    """仅保留 OpenAI/LiteLLM 线路可识别的字段；去掉 isMeta 等仅 UI / 存储用键。"""
+    out: Dict[str, Any] = {}
+    for _k in ("role", "content", "tool_calls", "tool_call_id", "name"):
+        if _k in m:
+            out[_k] = m[_k]
+    if m.get("role") == "assistant":
+        r = extract_canonical_reasoning_text(m)
+        if r:
+            out["reasoning_content"] = r
+    return out
+
+def build_llm_messages_with_read_pages_display_stripped(messages):
+    """
+    仅用于发给 LLM 的 messages 版本：
+    - 前端展示仍保留原始 tool result（含 page_preview_data_url、results_by_query）
+    - LLM 上下文里移除：read_page_subagent / read_pages（旧名） 的 page_preview_data_url；search_engine 的 results_by_query（各 query 直接结果仅前端展示，对 Agent 隐藏）
+    """
+    # tool_call_id -> tool_name
+    id_to_tool_name = {}
+    for m in messages or []:
+        if not isinstance(m, dict):
+            continue
+        if m.get("role") != "assistant":
+            continue
+        tcs = m.get("tool_calls")
+        if not isinstance(tcs, list):
+            continue
+        for tc in tcs:
+            if not isinstance(tc, dict):
+                continue
+            tc_id = tc.get("id") or tc.get("tool_call_id")
+            fn = tc.get("function")
+            fn_name = fn.get("name") if isinstance(fn, dict) else None
+            if tc_id and fn_name:
+                id_to_tool_name[str(tc_id)] = str(fn_name)
+
+    out = []
+    for m in messages or []:
+        if not isinstance(m, dict):
+            out.append(m)
+            continue
+        if m.get("role") != "tool":
+            out.append(_strip_to_llm_wire_message(m))
+            continue
+
+        tool_call_id = m.get("tool_call_id")
+        tool_name = id_to_tool_name.get(str(tool_call_id)) if tool_call_id is not None else None
+        raw_content = m.get("content")
+        if not isinstance(raw_content, str) or not raw_content.strip():
+            out.append(_strip_to_llm_wire_message(m))
+            continue
+
+        if tool_name in ("read_page_subagent", "read_pages"):
+            try:
+                parsed = json.loads(raw_content)
+                sanitized = strip_read_pages_display_only_for_llm(parsed)
+                mm = _strip_to_llm_wire_message(dict(m))
+                mm["content"] = json.dumps(sanitized, ensure_ascii=False)
+                out.append(mm)
+            except Exception:
+                out.append(_strip_to_llm_wire_message(m))
+            continue
+        if tool_name == "search_engine":
+            try:
+                parsed = json.loads(raw_content)
+                if isinstance(parsed, dict) and "results_by_query" in parsed:
+                    parsed = {k: v for k, v in parsed.items() if k != "results_by_query"}
+                mm = _strip_to_llm_wire_message(dict(m))
+                mm["content"] = json.dumps(parsed, ensure_ascii=False)
+                out.append(mm)
+            except Exception:
+                out.append(_strip_to_llm_wire_message(m))
+            continue
+        if tool_name in ("local_exec_command", "local_cursor_agent", "local_claude_agent", "subagent_start", "subagent_continue"):
+            try:
+                parsed = json.loads(raw_content)
+                if isinstance(parsed, dict):
+                    sanitized = normalize_tool_result_terminal_fields(parsed, keep_sgr=True)
+                    # 结构化 agent_blocks 体量大、仅供前端卡渲染与 subagent_get_session 回看；
+                    # 主 agent 上下文只需 stdout 摘要——从 LLM-wire 剥掉（存储/前端仍保留全量）。
+                    if isinstance(sanitized, dict) and isinstance(sanitized.get("agent_blocks"), list):
+                        _n_ab = len(sanitized["agent_blocks"])
+                        sanitized = {k: v for k, v in sanitized.items() if k != "agent_blocks"}
+                        sanitized["agent_blocks_omitted"] = _n_ab
+                    mm = _strip_to_llm_wire_message(dict(m))
+                    mm["content"] = json.dumps(sanitized, ensure_ascii=False)
+                    out.append(mm)
+                else:
+                    out.append(_strip_to_llm_wire_message(m))
+            except Exception:
+                out.append(_strip_to_llm_wire_message(m))
+            continue
+        out.append(_strip_to_llm_wire_message(m))
+    return out

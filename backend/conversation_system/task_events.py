@@ -2,6 +2,7 @@
 原 server.py task-event 簇，随 driver 收尾战役迁入。"""
 from __future__ import annotations
 
+import json
 import logging
 
 from typing import Any, Dict, List, Optional
@@ -139,3 +140,39 @@ def _drain_pending_user_injections_into_messages(
             llm_messages.append(umsg)
         appended.append(umsg)
     return appended
+
+
+def task_event_injection_sse(te):
+    """把（穿插 / 收尾 drain 的）后台任务事件实时推给订阅端，内联卡片显示。"""
+    return (
+        "data: "
+        + json.dumps(
+            {
+                "type": "task_event",
+                "content": _format_task_event_as_meta_user_content(te),
+                "task_event": te,
+                "arrival": "injection",
+            },
+            ensure_ascii=False,
+        )
+        + "\n\n"
+    )
+
+
+def send_queue_trigger_sse(umsg):
+    """把消费的待发队首作为 trigger 用户回合推给客户端：流式期间客户端据此定格当前
+    assistant 回合 + 加 user 气泡 + 重置流式累积块 + 移除待发条（done 再 re-fetch 纠正）。
+    content 随同 SSE 走加密包裹（同 user_injection），明文不出传输层。"""
+    return (
+        "data: "
+        + json.dumps(
+            {
+                "type": "send_queue_trigger",
+                "content": umsg.get("content"),
+                "arrival": "trigger",
+                "metadata": umsg.get("metadata"),
+            },
+            ensure_ascii=False,
+        )
+        + "\n\n"
+    )
