@@ -880,6 +880,25 @@ class FlopsRunner(Runner):
                 await self.run_teardown()
         return RunStatus.DONE
 
+    def _derive_wire_tail_placeholder(self) -> bool:
+        """续写口径（continue / reload 续跑）且历史尾部是**不带 tool_calls 的半截
+        assistant** → 对 LLM 的 wire 末尾补一条 ZWSP 合成 user（只进 wire 不落库）。
+        排除 assistant.tool_calls：那条之后正常会跟 tool result，再注 ZWSP 会被夹进
+        tool 段尾巴，DeepSeek 会字面读成「用户发空消息」。"""
+        internal_resume = bool(
+            str((self.request_body or {}).get("internal_resume_run_id") or "").strip()
+        )
+        if not (self.continue_agent or internal_resume):
+            return False
+        messages = self.chat_messages or []
+        i = len(messages) - 1
+        while i >= 0 and messages[i].get("role") == "user" and messages[i].get("isMeta"):
+            i -= 1
+        if i < 0:
+            return False
+        tail = messages[i]
+        return tail.get("role") == "assistant" and not tail.get("tool_calls")
+
     async def _generate_events(self):
         """一轮 chat 的事件流（原 server.generate_response 整体迁入）：
         pre-loop 帧（标题 / 上下文投影）→ run_events 步循环 → 错误归类 → 收尾。"""
@@ -888,6 +907,14 @@ class FlopsRunner(Runner):
         request_id = self.request_id
         request_start_time = self.request_start_time
         conversation = self.conversation
+
+        # 「贡献」不是 API 概念：改名帧与续写口径的 wire 占位由本轮事实自推导 ——
+        # 前者取内核 Session 的 renamed 事实，后者看请求形态 + 历史尾部。
+        # 必须在入口 drain（会往尾部追加 task_event isMeta user）之前定格。
+        self.stream_initial_title = (
+            self.session.take_renamed() if self.session is not None else None
+        )
+        self.inject_zwsp_user_for_llm = self._derive_wire_tail_placeholder()
 
         # ── pre-loop 装配（原 chat_stream 内联段，随 emit 翻转收进 Runner）──────
         _r = app_state.redis_client_user
@@ -1976,7 +2003,6 @@ class FlopsRunner(Runner):
         self,
         *,
         background_trigger,
-        inject_zwsp_user_for_llm,
         max_steps,
         prelude_chunks=None,
         primary_tok=None,
@@ -1984,7 +2010,6 @@ class FlopsRunner(Runner):
         session_log_file=None,
         session_log_var=None,
         sse_serialize=None,
-        stream_initial_title=None,
         _compute_text_generation_ms,
         _compute_thinking_ms,
         _compute_ttft_ms,
@@ -2043,7 +2068,6 @@ class FlopsRunner(Runner):
         self.continue_agent = continue_agent
         self.resume_user_interaction = resume_user_interaction
         self.background_trigger = background_trigger
-        self.inject_zwsp_user_for_llm = inject_zwsp_user_for_llm
         self.request_body = request
         self.flops_auth = flops_auth
         self.usage_stats_at_request_start = usage_stats_at_request_start
@@ -2053,7 +2077,6 @@ class FlopsRunner(Runner):
         self.session_log_file = session_log_file
         self.session_log_var = session_log_var
         self.sse_serialize = sse_serialize
-        self.stream_initial_title = stream_initial_title
 
 
     # ── 已迁入的钩子体（Run 统一第 8 步：逐条从 _FlopsRunHooks 搬来）────────

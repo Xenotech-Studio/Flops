@@ -58,16 +58,16 @@ from conversation_system.kernel_chatv2 import KernelChatV2Run as _ChatV2Run
 from flops_agent.runtime import Runtime as _KernelRuntime
 from flops_agent.runner import Runner as _KernelRunner
 from flops_agent.execution import RunStatus as _KernelRunStatus
-from conversation_system.contribution import (
-    ContributionOutcome,
+from conversation_system.flops_session import FlopsSession
+from conversation_system.session_ops import (
+    append_user_message,
     apply_regenerate_edit,
-    contribute_background_trigger,
-    contribute_continue,
-    contribute_internal_resume,
-    contribute_new_message,
-    contribute_resume_interaction,
     maybe_convert_continue_to_regenerate,
     persist_rewound_history,
+    prepare_background_trigger,
+    prepare_continue,
+    prepare_internal_resume,
+    prepare_resume_interaction,
     resolve_regenerate_anchor,
 )
 from conversation_system.flops_database import FlopsDatabase
@@ -5444,7 +5444,7 @@ async def _chat_v2_subscribe_stream(run: _ChatV2Run, replay_from: int = 0):
 # Run 统一第 6 步：chat_v2 的内核 Runtime 基座（进程级、无状态）。每请求以
 # with_overrides 派生 —— 挂当次的管道 Runner 与落盘合并器；run_class 恒为产品子类
 #（KernelChatV2Run：is_active / from_redis / finish 落 store 标记等外围面）。
-_chatv2_kernel_runtime = _KernelRuntime(run_class=_ChatV2Run)
+_chatv2_kernel_runtime = _KernelRuntime(run_class=_ChatV2Run, session_class=FlopsSession)
 
 
 def _chat_v2_run_is_live(run_id: Any) -> bool:
@@ -10174,6 +10174,7 @@ async def chat_stream(
         )
         # ── 贡献落位：本接口对历史的六种写行为，在此分派执行 ─────────────────
         _cenv = dict(
+            session=_ksession,
             conversation=conversation, store=_conversation_store,
             redis_client=redis_client_user, conv_key=key,
             user_id=user_id, conversation_id=conversation_id, log=logger,
@@ -10182,14 +10183,15 @@ async def chat_stream(
         )
         # continue 前置：剥打断尾注，剥出锚点则就地转 regenerate（改写 _req 与 body）
         maybe_convert_continue_to_regenerate(_req, **_cenv)
+        _query = None   # 六种写行为里只有新消息产生内核 Query
         if _req.regenerate:
             # 重答 = 会话实体操作序列：定位锚点（404/409/400 安全闸在内）→ 截断
-            # → 可选就地编辑（编辑后重答）→ 落库（前缀快路径）。
+            # → 可选就地编辑（编辑重命名走 session.title，内核 renamed 置位）→ 落库。
             _anchor = resolve_regenerate_anchor(
                 _req, session=_ksession, log=logger, log_prefix=_cenv["log_prefix"]
             )
             _ksession.truncate_after(_anchor.message_id, consent=True)
-            _prefix_len, _regen_title = apply_regenerate_edit(
+            _prefix_len = apply_regenerate_edit(
                 _req, session=_ksession, conversation=conversation,
                 log=logger, log_prefix=_cenv["log_prefix"],
             )
@@ -10201,21 +10203,16 @@ async def chat_stream(
             )
             if _anchor.kind == "task_event":
                 _tl.mark("regen_truncate_done")
-            _contrib = ContributionOutcome(
-                messages=_ksession.messages,
-                stream_initial_title=_regen_title,
-                regenerate=True,
-            )
         elif _req.continue_agent:
-            _contrib = contribute_continue(_req, **_cenv)            # 尾部形态校验 + ZWSP 判定
+            prepare_continue(_req, **_cenv)             # 尾部形态校验（400）+ meta patch
         elif _req.internal_resume:
-            _contrib = contribute_internal_resume(_req, **_cenv)     # reload 恢复：按库内现状续跑
+            prepare_internal_resume(_req, **_cenv)      # reload 恢复：可续检查
         elif _req.background_trigger:
-            _contrib = contribute_background_trigger(_req, **_cenv)  # 自主 run：无新用户消息
+            prepare_background_trigger(_req, **_cenv)   # 自主 run：无新用户消息
         elif _req.resume_user_interaction:
-            _contrib = contribute_resume_interaction(_req, **_cenv)  # 挂起回应续跑
+            prepare_resume_interaction(_req, **_cenv)   # 挂起回应续跑：可续检查
         else:
-            _contrib = contribute_new_message(_req, **_cenv)         # 追加用户消息（唯一产生 Query）
+            _query = append_user_message(_req, **_cenv)  # 新消息落历史（内核自动命名标题）
 
         # （pre-loop 装配 —— 逻辑 agent 解析 / 压缩估算与 repair / RunLifecycleHooks /
         #   入口 drain / llm_messages 投影 —— 已随 emit 翻转收进 FlopsRunner._generate_events。）
@@ -10246,7 +10243,6 @@ async def chat_stream(
         #    事件流生成即 FlopsRunner._generate_events；chat_v2 / 旧版直连共用）──
         _attach_kwargs = dict(
             background_trigger=_req.background_trigger,
-            inject_zwsp_user_for_llm=_contrib.inject_zwsp_user_for_llm,
             _compute_text_generation_ms=_tl.text_generation_ms,
             _compute_thinking_ms=_tl.thinking_ms,
             _compute_ttft_ms=_tl.ttft_ms,
@@ -10257,21 +10253,20 @@ async def chat_stream(
             active_device_id=_req.active_device_id,
             chat_run_id=chat_run_id,
             client_ip=client_ip,
-            continue_agent=_contrib.continue_agent,
+            continue_agent=_req.continue_agent,
             conversation=conversation,
             conversation_id=conversation_id,
             flops_auth=authorization,
             key=key,
             max_steps=MAX_STEPS,
-            messages=_contrib.messages,
-            regenerate=_contrib.regenerate,
+            messages=_ksession.messages,
+            regenerate=_req.regenerate,
             request=_req.body,
             request_start_time=request_start_time,
             resume_user_interaction=_req.resume_user_interaction,
             session_log_file=session_log_file,
             session_log_var=_session_log_file,
             sse_serialize=_sse_serialize,
-            stream_initial_title=_contrib.stream_initial_title,
             thinking_strength_request=_req.thinking_strength,
             usage_stats_at_request_start=usage_stats_at_request_start,
             user_id=user_id,
@@ -10329,7 +10324,7 @@ async def chat_stream(
         # 可查先于任何可观察副作用，与历史「先注册再 spawn worker」的保护序一致。
         # query 实体化：NEW_MESSAGE 的贡献以内核 Query 流经 start（其余意图 None）。
         # 贡献的追加/持久化已由 contribution 完成，FlopsRunner.accept_query 为 no-op。
-        run = _pipe_runtime.start(_ksession, _contrib.query, run_id=run_id)
+        run = _pipe_runtime.start(_ksession, _query, run_id=run_id)
         run.user_id = user_id
         run.conversation_id = conversation_id
 

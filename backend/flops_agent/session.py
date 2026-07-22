@@ -64,6 +64,9 @@ class Session:
     #: 消息 id 所在的键。宿主消息形态不同可覆写。
     id_field = "_msg_id"
 
+    #: 标题所在的 meta 键。宿主字段名不同可覆写。
+    title_field = "title"
+
     def __init__(
         self,
         session_id: str,
@@ -89,6 +92,7 @@ class Session:
         self.messages: List[dict] = messages if messages is not None else []
         self.meta: Dict[str, Any] = meta or {}
         self.guard_user_message_loss = guard_user_message_loss
+        self._renamed = False
 
     # ── 查询 ─────────────────────────────────────────────────────────────────
 
@@ -172,9 +176,51 @@ class Session:
         """
         return self._truncate(self.index_of(message_id), message_id, consent)
 
+    # ── 标题 ─────────────────────────────────────────────────────────────────
+    #
+    # 「这场对话叫什么」是会话自己的事，不是宿主端点的：第一条用户发言命名会话
+    # （内核默认规则），改写唯一用户发言时宿主可经 setter 重命名。宿主要做的只有
+    # 两件：覆写 derive_title 给出产品文案（多模态 fallback 等），以及在合适的时机
+    # 用 take_renamed() 把「改名了」翻译成自己的界面通知。
+
+    @property
+    def title(self) -> str:
+        return str((self.meta or {}).get(self.title_field) or "")
+
+    @title.setter
+    def title(self, value: str) -> None:
+        if self.meta is None:
+            self.meta = {}
+        self.meta[self.title_field] = value
+        self._renamed = True
+
+    @property
+    def renamed(self) -> bool:
+        """本轮是否改过名（非消费读；take_renamed 消费）。"""
+        return self._renamed
+
+    def take_renamed(self) -> Optional[str]:
+        """本轮改过名则返回新标题并复位 —— 宿主据此发一次「会话改名」通知。"""
+        if not self._renamed:
+            return None
+        self._renamed = False
+        return self.title
+
+    def derive_title(self, message: dict) -> str:
+        """从一条用户消息推导标题。默认取字符串正文前 50 字；多模态由宿主覆写。
+        返回空串 = 不命名。"""
+        content = message.get("content")
+        return content[:50] if isinstance(content, str) else ""
+
     def append(self, message: dict) -> dict:
-        """追加一条消息。"""
+        """追加一条消息。**第一条用户发言命名会话**（内核默认；推导可覆写）。"""
         self.messages.append(message)
+        if self.is_user_turn(message) and sum(
+            1 for m in self.messages if self.is_user_turn(m)
+        ) == 1:
+            derived = self.derive_title(message)
+            if derived:
+                self.title = derived
         return message
 
     def __len__(self) -> int:
