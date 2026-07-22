@@ -916,3 +916,18 @@ def replay_opened_tool_packages_from_messages(messages: List[dict]) -> List[str]
                 elif name == "close_tool_packages":
                     opened_set.discard(p)
     return sorted(opened_set)
+
+
+from tools.executor_routing import _online_executor_device_ids  # noqa: E402
+
+
+def _session_default_device_id_for_prompt(conversation: Dict[str, Any], online_executors: List[Dict[str, Any]]) -> str:
+    """仅用于简报展示：显式默认执行端且仍在线时返回。优先新 key session_default_device_id；旧用户数据回退 session_default_executor_id / active_executor_id。"""
+    if not isinstance(conversation, dict):
+        return ""
+    online_ids = set(_online_executor_device_ids(online_executors))
+    for k in ("session_default_device_id", "session_default_executor_id", "active_executor_id"):
+        sid = str(conversation.get(k) or "").strip()
+        if sid and sid in online_ids:
+            return sid
+    return ""
