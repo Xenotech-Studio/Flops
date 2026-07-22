@@ -76,39 +76,52 @@ def _mk_runner():
 #  finalize
 # ─────────────────────────────────────────────────────────────────────────────
 
-def test_finalize_delegates_to_run_hooks():
+def test_finalize_marks_then_remembers_via_kernel_seam():
+    """_h_finalize 只置收束标志；记忆蒸馏经内核 seam：finalize(DONE) →
+    Agent.schedule_remember(session)（挂起/取消的半截轮不蒸馏）。"""
+    from flops_agent.execution import RunStatus as _RS
+
     hooks = _mk_runner()
-    run_hooks = MagicMock()
-    conv = {"id": "c1"}
-    msgs = [{"role": "user", "content": "hi"}]
-    ctx = _ctx(
-        run_hooks=run_hooks,
-        final_conversation=conv,
-        final_messages=msgs,
-        bound_agent="agent_x",
-        model_for_user="gpt-x",
-        chat_run_id="run_9",
-    )
+    ctx = _ctx(final_conversation={"id": "c1"}, final_messages=[{"role": "user", "content": "hi"}])
     _run(hooks._h_finalize(ctx, "stop"))
+    assert hooks._remember_pending is True
 
-    run_hooks.schedule_memory_steward_post_loop.assert_called_once()
-    kw = run_hooks.schedule_memory_steward_post_loop.call_args.kwargs
-    assert kw["final_conversation"] is conv
-    assert kw["final_messages"] is msgs
-    assert kw["bound_agent"] == "agent_x"
-    assert kw["model_for_user"] == "gpt-x"
-    assert kw["chat_run_id"] == "run_9"
-    assert "_extract_text_from_message_content" in kw
-    print("test_finalize_delegates_to_run_hooks OK")
+    agent = MagicMock()
+    hooks.session = MagicMock()
+    hooks.runtime = MagicMock(agent=agent)
+    hooks.session.agent = None
+    hooks.chat_run_id = "run_9"
+    _run(hooks.finalize(_RS.DONE))
+    agent.schedule_remember.assert_called_once_with(hooks.session)
+    assert hooks.session.last_run_id == "run_9"
+
+    # 非 DONE（挂起/失败）不蒸馏
+    agent.reset_mock()
+    hooks._remember_pending = True
+    _run(hooks.finalize(_RS.SUSPENDED))
+    agent.schedule_remember.assert_not_called()
+    print("test_finalize_marks_then_remembers_via_kernel_seam OK")
 
 
-def test_finalize_noop_without_run_hooks():
+def test_finalize_noop_without_completion_or_agent():
+    from flops_agent.execution import RunStatus as _RS
+
     hooks = _mk_runner()
-    # missing run_hooks → no crash, nothing scheduled
-    _run(hooks._h_finalize(_ctx(final_conversation={}, final_messages=[]), "stop"))
-    # missing final state → no crash
-    _run(hooks._h_finalize(_ctx(run_hooks=MagicMock()), "stop"))
-    print("test_finalize_noop_without_run_hooks OK")
+    # 未收束（_h_finalize 没跑）→ 不蒸馏
+    hooks.runtime = MagicMock(agent=MagicMock())
+    hooks.session = MagicMock(agent=None)
+    _run(hooks.finalize(_RS.DONE))
+    hooks.runtime.agent.schedule_remember.assert_not_called()
+    # final state 缺失 → _h_finalize 不置标志
+    _run(hooks._h_finalize(_ctx(final_conversation={}), "stop"))
+    assert hooks._remember_pending is False
+    # 收束但无 agent → 不炸
+    hooks2 = _mk_runner()
+    hooks2._remember_pending = True
+    hooks2.session = MagicMock(agent=None)
+    hooks2.runtime = MagicMock(agent=None)
+    _run(hooks2.finalize(_RS.DONE))
+    print("test_finalize_noop_without_completion_or_agent OK")
 
 
 # ─────────────────────────────────────────────────────────────────────────────

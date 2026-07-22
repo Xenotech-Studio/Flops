@@ -180,8 +180,6 @@ from conversation_system.compress import (
     schedule_async_compaction_if_idle,
 )
 from conversation_system.run_hooks import RunLifecycleHooks
-from memory_system.steward import run_memory_steward_after_turn_sync
-from tools.memory_steward import _run_memory_steward_background_serialized
 from conversation_system.interrupt_helpers import (
     apply_resume_user_interaction,
     clear_pending_user_interaction as _clear_pending_user_interaction,
@@ -777,6 +775,7 @@ class FlopsRunner(Runner):
         # ── 收尾 ─────────────────────────────────────────────────────────
         self.final_conversation: Any = None
         self.final_messages: Any = None
+        self._remember_pending = False
 
     # ── 委托：每个覆写点一行 ────────────────────────────────────────────────
 
@@ -847,9 +846,18 @@ class FlopsRunner(Runner):
         return None
 
     async def finalize(self, status: RunStatus) -> None:
-        """no-op：产品收尾在 _generate_events（_h_finalize / run_teardown）里；
-        内核默认 finalize 的落库与记忆蒸馏在 chat 形态下不适用。"""
-        return None
+        """记忆经内核 seam：``Agent.schedule_remember``（后台、失败不影响本轮）。
+
+        只在整轮真正收束时蒸馏（run_events 走到 _h_finalize 置 _remember_pending；
+        挂起/取消的半截轮不进长期记忆——与内核「只在 DONE 时记」的约定叠加）。
+        落库不走内核默认 persist：产品各保存点已细粒度落库。"""
+        if not self._remember_pending or status is not RunStatus.DONE:
+            return
+        agent = self.agent
+        if agent is None:
+            return
+        self.session.last_run_id = self.chat_run_id or ""
+        agent.schedule_remember(self.session)
 
     async def loop(self) -> RunStatus:
         """chat_v2 执行体（原 _ChatV2PipeRunner.loop 逐句等价）：prelude → 事件流
@@ -981,8 +989,6 @@ class FlopsRunner(Runner):
             _assistant_with_reasoning=self._assistant_with_reasoning,
             schedule_async_compaction_if_idle=schedule_async_compaction_if_idle,
             await_context_compaction_if_past_hard_limit=await_context_compaction_if_past_hard_limit,
-            run_memory_steward_after_turn_sync=run_memory_steward_after_turn_sync,
-            _run_memory_steward_background_serialized=_run_memory_steward_background_serialized,
             key=self.conv_key,
             primary_cc=self.primary_cc,
             tools_cc=self.tools_cc,
@@ -3001,20 +3007,11 @@ class FlopsRunner(Runner):
         return TurnDecision.auto()
 
     async def _h_finalize(self, ctx, reason: str) -> None:
-        """post-loop 收束：调度记忆蒸馏后台任务（RunLifecycleHooks 适配）。"""
-        run_hooks = self.run_hooks
-        final_conversation = self.final_conversation
-        final_messages = self.final_messages
-        if run_hooks is None or final_conversation is None or final_messages is None:
+        """post-loop 收束：标记「整轮已收束」——记忆蒸馏由内核 seam 在 drive 的
+        finalize(status=DONE) 时经 Agent.schedule_remember 调度（FlopsMemory）。"""
+        if self.final_conversation is None or self.final_messages is None:
             return
-        run_hooks.schedule_memory_steward_post_loop(
-            final_conversation=final_conversation,
-            final_messages=final_messages,
-            bound_agent=(self.bound_agent or ""),
-            model_for_user=(self.model_for_user or ""),
-            chat_run_id=(self.chat_run_id or ""),
-            _extract_text_from_message_content=_extract_text_from_message_content,
-        )
+        self._remember_pending = True
 
     async def _h_on_loop_end(self, ctx) -> None:
         """run 收尾：最终落库/usage_runs/标题 agent（闭包）→ usage 帧（终帧之前）。"""

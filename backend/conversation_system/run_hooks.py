@@ -34,8 +34,6 @@ class RunLifecycleHooks:
         _assistant_with_reasoning,      # callable(str) -> dict
         schedule_async_compaction_if_idle,
         await_context_compaction_if_past_hard_limit,
-        run_memory_steward_after_turn_sync,
-        _run_memory_steward_background_serialized,
         key: str = "",                  # conversation redis key
         primary_cc: int = 0,
         tools_cc: int = 0,
@@ -54,8 +52,6 @@ class RunLifecycleHooks:
         self._assistant_msg = _assistant_with_reasoning
         self._sched_compaction = schedule_async_compaction_if_idle
         self._await_compaction = await_context_compaction_if_past_hard_limit
-        self._memory_steward = _memory_steward_sync = run_memory_steward_after_turn_sync
-        self._memory_steward_serialized = _run_memory_steward_background_serialized
 
         # pre-loop compaction params
         self._key = key
@@ -177,50 +173,6 @@ class RunLifecycleHooks:
 
     # ── post-loop ────────────────────────────────────────────
 
-    def schedule_memory_steward_post_loop(
-        self,
-        *,
-        final_conversation: dict,
-        final_messages: list,
-        bound_agent: str,
-        model_for_user: str,
-        chat_run_id: str,
-        _extract_text_from_message_content,
-    ) -> None:
-        """记忆管理员 mini-agent：后台异步执行，不阻塞 SSE 结束。"""
-        if (os.getenv("FLOPS_MEMORY_STEWARD") or "1").strip().lower() in (
-            "0", "false", "off", "no",
-        ):
-            return
-        _mem_agent_id = (
-            str(final_conversation.get("bound_agent_id") or "").strip()
-            or bound_agent
-        )
-        _msgs_steward = [
-            {"role": m["role"], "content": _extract_text_from_message_content(m.get("content") or "")}
-            for m in final_messages
-            if m.get("role") in ("user", "assistant")
-        ]
-        if not _mem_agent_id or not _msgs_steward:
-            return
-        _today_iso = datetime.now().date().isoformat()
-        asyncio.create_task(
-            self._memory_steward_serialized(
-                self._redis,
-                self._uid,
-                self._key,
-                chat_run_id,
-                _mem_agent_id,
-                _msgs_steward,
-                model_for_user,
-                self._rid,
-                self._start,
-                _today_iso,
-                self._offset,
-                self._cid,
-            )
-        )
-        logger.info(
-            f"[{self._rid}] {self._offset(self._start)} "
-            f"已调度记忆管理员后台任务（agent={_mem_agent_id}）"
-        )
+    # （schedule_memory_steward_post_loop 已退役：记忆蒸馏经内核 seam ——
+    #   Runner.finalize → Agent.schedule_remember → FlopsMemory.remember。）
+

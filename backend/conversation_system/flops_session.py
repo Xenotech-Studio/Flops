@@ -14,6 +14,8 @@ class FlopsSession(Session):
         # TruncationNeedsConsent 翻成 409 确认流）。
         kwargs.setdefault("guard_user_message_loss", True)
         super().__init__(*args, **kwargs)
+        #: 本会话最近一轮 run 的 id（Runner finalize 时盖；记忆蒸馏日志/锁用）
+        self.last_run_id: str = ""
 
     def derive_title(self, message: dict) -> str:
         return title_from_user_message(message.get("content"))
