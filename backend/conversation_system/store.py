@@ -683,11 +683,14 @@ def _persist_one_message(
     prev_id: Optional[str],
     encrypted: bool,
     kconv: Any,
+    *,
+    push_order: bool = True,
 ) -> str:
     """落一条 canonical 消息：发 _msg_id（缺则生成、回写）、定 parent、加密、ratchet 防覆盖、
     SET message:* + RPUSH order + SQLite dual-write。返回 msg_id。
 
     **全量重写与增量追加共用此函数**，保证两条路径对单条消息的写字节完全一致（见等价测试）。
+    ``push_order=False``：只重写消息体，不动 message_order（就地替换既有位置用）。
     """
     msg_id = msg.get("_msg_id")
     if not isinstance(msg_id, str) or not msg_id:
@@ -720,7 +723,8 @@ def _persist_one_message(
             if isinstance(old_existing, dict):
                 stored = merge_preexisting_ciphertext(stored, old_existing)
     exe.set(mk, json.dumps(stored, ensure_ascii=False))
-    exe.rpush(order_k, msg_id)
+    if push_order:
+        exe.rpush(order_k, msg_id)
     _hs_double_write_msg(user_id, conversation_id, stored, idx)
     return msg_id
 
@@ -1478,13 +1482,138 @@ def save_merged_conversation(
     _hs_double_write_conv(user_id, conversation_id, meta)
 
 
+# ── 细粒度写原语（内核 Database 协议适配用）─────────────────────────────────
+# append / truncate / replace 三个操作各自独立落库，O(改动条数)，不装载、不重写全量。
+# 单条消息的写字节与全量重写完全一致（共用 _persist_one_message）。
+# 与 save_merged_conversation 的差别：调用方直接声明"做什么"，不需要送全量 messages
+# 让实现去猜哪段变了 —— 这正是内核协议拆细的意义（见 flops_agent/database.py 模块注释）。
+
+
+def _load_root_meta_strict(r: Any, conv_key: str) -> Tuple[str, str, dict]:
+    """读根 meta；key 非法 / 会话不存在 / 解析失败一律抛错。
+
+    细粒度写的前提是会话已存在（内核 create_session 先行）。判定不出来时选择拒绝
+    而不是放行 —— 静默把消息写进不存在的会话，等于造出一个没有根 meta 的半截会话。
+    """
+    parsed = parse_conversation_key(conv_key)
+    if not parsed:
+        raise ValueError(f"invalid conversation key: {conv_key}")
+    raw = _decode_redis(r.get(conv_key))
+    if not raw:
+        raise ValueError(f"conversation not found: {conv_key}")
+    meta = json.loads(raw)
+    if not isinstance(meta, dict):
+        raise ValueError(f"conversation meta is not a dict: {conv_key}")
+    return parsed[0], parsed[1], meta
+
+
+def append_conversation_messages(r: Any, conv_key: str, new_messages: List[dict]) -> None:
+    """只追加：把 new_messages 落到既有历史之后，不读不写既有前缀。O(新增条数)。
+
+    加密对话沿用 contextvar 里的 active K_conv（与 save_merged_conversation 同源）。
+    根 meta 的 message_count 同步推进；leaf_msg_id 仅在增量开关开时维护（与
+    save_merged_conversation 同口径）。
+    """
+    msgs = [m for m in new_messages if isinstance(m, dict)]
+    if not msgs:
+        return
+    user_id, conversation_id, meta = _load_root_meta_strict(r, conv_key)
+    encrypted = bool(meta.get("encrypted"))
+    kconv = get_active_kconv() if encrypted else None
+    order_k = message_order_key(user_id, conversation_id)
+    stored_ids = [(_decode_redis(x) or "") for x in (r.lrange(order_k, 0, -1) or [])]
+    n_stored = len(stored_ids)
+    prev_id: Optional[str] = stored_ids[-1] if stored_ids else None
+    pipe = r.pipeline(transaction=True)
+    for offset, msg in enumerate(msgs):
+        prev_id = _persist_one_message(
+            r, pipe, order_k, user_id, conversation_id,
+            msg, n_stored + offset, prev_id, encrypted, kconv,
+        )
+    meta["message_count"] = n_stored + len(msgs)
+    if _incremental_msg_write_enabled(r):
+        meta["leaf_msg_id"] = msgs[-1].get("_msg_id")
+    pipe.set(conv_key, json.dumps(meta, ensure_ascii=False))
+    pipe.execute()
+    _hs_double_write_conv(user_id, conversation_id, meta)
+
+
+def truncate_conversation_messages(r: Any, conv_key: str, keep: int) -> None:
+    """只保留前 keep 条（重新生成的截断形态）。不重写任何消息体，O(1) Redis 写。
+
+    被截掉的 message:* 子键保留为 orphan（与 _write_messages 同款"硬找回"兜底）；
+    SQLite 侧按剩余 canonical 反向清扫对齐。
+    """
+    if not isinstance(keep, int) or isinstance(keep, bool) or keep < 0:
+        raise ValueError(f"keep must be a non-negative int, got {keep!r}")
+    user_id, conversation_id, meta = _load_root_meta_strict(r, conv_key)
+    order_k = message_order_key(user_id, conversation_id)
+    stored_ids = [(_decode_redis(x) or "") for x in (r.lrange(order_k, 0, -1) or [])]
+    n_keep = min(keep, len(stored_ids))
+    if n_keep == len(stored_ids) and meta.get("message_count") == n_keep:
+        return  # 没有可截的，meta 也已对齐
+    pipe = r.pipeline(transaction=True)
+    if n_keep == 0:
+        pipe.delete(order_k)
+    else:
+        pipe.ltrim(order_k, 0, n_keep - 1)
+    meta["message_count"] = n_keep
+    if _incremental_msg_write_enabled(r):
+        meta["leaf_msg_id"] = stored_ids[n_keep - 1] if n_keep else None
+    pipe.set(conv_key, json.dumps(meta, ensure_ascii=False))
+    pipe.execute()
+    _hs_trim_orphan_msgs(conversation_id, stored_ids[:n_keep])
+    _hs_double_write_conv(user_id, conversation_id, meta)
+
+
+def replace_conversation_message(r: Any, conv_key: str, index: int, message: dict) -> None:
+    """就地改写第 index 条（续写落位 / 编辑用）。只重写这一条的消息体，不动 message_order。
+
+    身份保持：这条消息沿用存储中该位置的 _msg_id。incoming 若带着**不同的** _msg_id，
+    视为调用方持有过期状态，抛错而不是静默改错人。越界同理抛 IndexError ——
+    "替换"静默落空是一类数据丢失。
+    """
+    if not isinstance(message, dict):
+        raise TypeError("message must be a dict")
+    user_id, conversation_id, meta = _load_root_meta_strict(r, conv_key)
+    order_k = message_order_key(user_id, conversation_id)
+    stored_ids = [(_decode_redis(x) or "") for x in (r.lrange(order_k, 0, -1) or [])]
+    if not (0 <= index < len(stored_ids)):
+        raise IndexError(
+            f"message index {index} out of range (0..{len(stored_ids) - 1}) in {conv_key}"
+        )
+    stored_id = stored_ids[index]
+    incoming_id = message.get("_msg_id")
+    if incoming_id and incoming_id != stored_id:
+        raise ValueError(
+            f"replace at index {index}: incoming _msg_id {incoming_id!r} != stored {stored_id!r} "
+            "(caller state is stale)"
+        )
+    message["_msg_id"] = stored_id
+    encrypted = bool(meta.get("encrypted"))
+    kconv = get_active_kconv() if encrypted else None
+    prev_id: Optional[str] = stored_ids[index - 1] if index > 0 else None
+    pipe = r.pipeline(transaction=True)
+    _persist_one_message(
+        r, pipe, order_k, user_id, conversation_id,
+        message, index, prev_id, encrypted, kconv, push_order=False,
+    )
+    pipe.execute()
+
+
+def encrypted_meta_sentinel(field: str) -> str:
+    """加密 meta string 字段落库后 plain 位置放的哨兵值。调用方判断"这个字段还是
+    加密占位、本轮没被改成新明文"时，必须用这个口径（别自己拼字符串）。"""
+    return f"[encrypted {field}]"
+
+
 def _encrypt_conv_meta_string_field(meta: dict, field: str) -> None:
     """加密对话 meta 里的 string 字段：plain → field_ciphertext (base64) + plain=sentinel。
     幂等；K_conv 缺时只在已有 ct 时收尾（drop plain sentinel 留 ct），别的状态原样。"""
     import base64
     from data_crypto.aes import aes_gcm_encrypt
     ct_key = f"{field}_ciphertext"
-    sentinel = f"[encrypted {field}]"
+    sentinel = encrypted_meta_sentinel(field)
     has_plain = field in meta and meta[field] not in (None, "", sentinel)
     has_ct = ct_key in meta and meta[ct_key]
     if has_plain and has_ct:
