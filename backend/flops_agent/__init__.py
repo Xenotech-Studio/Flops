@@ -60,7 +60,6 @@
     flops_agent.crypto      用户数据加解密（AES-GCM、传输密钥、keystash）
     flops_agent.auth        登录凭据 seam（SRP / access token）
     flops_agent.tools       工具注册表与分发协议
-    flops_agent.run         运行态存储（SSE 缓冲、订阅、跨进程续跑）
 """
 
 from .context import AgentContext
@@ -121,7 +120,7 @@ from .tools.registry import ToolContext
 
 # 子包：出现在 __all__ 里就必须真的可取属性，否则 `from flops_agent import *`
 # 与 hasattr 检查都会失败（lazy import 在这里不成立）。
-from . import auth, crypto, run, tools  # noqa: E402,F401
+from . import auth, crypto, tools  # noqa: E402,F401
 
 __all__ = [
     "Agent",
@@ -191,7 +190,6 @@ __all__ = [
     "crypto",
     "auth",
     "tools",
-    "run",
 ]
 
 __version__ = "0.2.0"

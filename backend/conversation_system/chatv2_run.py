@@ -16,8 +16,8 @@ import logging
 import time
 from typing import Dict, List, Optional, Set, Tuple
 
-from .coalescer import ChatV2StreamCoalescer, sse_inject_replay_cursor
-from .state import ChatV2RunStore
+from llm_system.stream_coalescer_impl import ChatV2StreamCoalescer, sse_inject_replay_cursor
+from conversation_system.chatv2_state_impl import ChatV2RunStore
 
 
 # 宿主注入的 run 持久化 store（redis-backed）。None = 纯进程内（无跨进程 buffer/meta）。
