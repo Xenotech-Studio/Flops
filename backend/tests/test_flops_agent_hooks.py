@@ -144,25 +144,29 @@ def _stub(**kw):
     _NS.update(kw)
 
 
-_BR_STUBS = dict(
-    _maybe_apply_dashscope_context_cache=lambda msgs, m: msgs,
-    wire_assistant_messages_for_model=lambda m, msgs: msgs,
-    _strip_image_url_parts_for_nonvision_model=lambda msgs, m: msgs,
-    _balance_tool_calls_for_wire=lambda msgs: msgs,
-    _write_llm_request_log=lambda **k: None,
-    stream_extra_kwargs_for_usage=lambda m: {},
-    _get_model_vision_capabilities=lambda m: {},
-    thinking_kwargs_smart=lambda m, **k: {},
-    default_thinking_strength_for_model=lambda m, measured=None: "off",
-    get_time_offset=lambda t: "0.0s",
-)
+def _br_stub_module(**over):
+    """build_request 已迁 flops_runner._build_completion_kw：桩打在真模块属性上。"""
+    stubs = dict(
+        maybe_apply_dashscope_context_cache=lambda msgs, m: msgs,
+        wire_assistant_messages_for_model=lambda m, msgs: msgs,
+        strip_image_url_parts_for_nonvision_model=lambda msgs, m: msgs,
+        balance_tool_calls_for_wire=lambda msgs: msgs,
+        write_llm_request_log=lambda **k: None,
+        stream_extra_kwargs_for_usage=lambda m: {},
+        get_model_vision_capabilities=lambda m: {},
+        thinking_kwargs_smart=lambda m, **k: {},
+        default_thinking_strength_for_model=lambda m, measured=None: "off",
+        _vision_multimodal_step0_should_omit_tools=lambda step, msgs: False,
+        get_litellm_model_and_kwargs=lambda m: (m, {}),
+    )
+    stubs.update(over)
+    for k, v in stubs.items():
+        setattr(_frmod, k, v)
 
 
 def test_build_request_builds_completion_kw():
-    _stub(**_BR_STUBS,
-          _vision_multimodal_step0_should_omit_tools=lambda step, msgs: False,
-          _get_litellm_model_and_kwargs=lambda m: (m, {"temperature": 0.5}))
-    hooks = _FlopsAgentHooks()
+    _br_stub_module(get_litellm_model_and_kwargs=lambda m: (m, {"temperature": 0.5}))
+    hooks = _mk_runner()
     marks = []
     tools = [{"type": "function", "function": {"name": "t"}}]
     ctx = _ctx(
@@ -173,7 +177,7 @@ def test_build_request_builds_completion_kw():
         mark_timing=marks.append,
     )
     ctx.step = 0
-    kw = _run(hooks.build_request(ctx))
+    kw = _run(hooks._build_completion_kw(ctx))
     assert kw["model"] == "gpt-x"
     assert kw["stream"] is True
     assert kw["messages"] == [{"role": "user", "content": "hi"}]
@@ -187,15 +191,13 @@ def test_build_request_builds_completion_kw():
 
 
 def test_build_request_omits_tools_for_vision_step0():
-    _stub(**_BR_STUBS,
-          _vision_multimodal_step0_should_omit_tools=lambda step, msgs: True,
-          _get_litellm_model_and_kwargs=lambda m: (m, {}))
-    hooks = _FlopsAgentHooks()
+    _br_stub_module(_vision_multimodal_step0_should_omit_tools=lambda step, msgs: True)
+    hooks = _mk_runner()
     ctx = _ctx(model_for_user="gpt-v", available_tools=[{"x": 1}],
                msgs_before_context_cache=[{"role": "user", "content": "img"}],
                request_start_time=0.0)
     ctx.step = 0
-    kw = _run(hooks.build_request(ctx))
+    kw = _run(hooks._build_completion_kw(ctx))
     assert "tools" not in kw  # vision step-0 omits tools
     assert ctx.scratch["omit_tools_for_vision"] is True
     print("test_build_request_omits_tools_for_vision_step0 OK")
@@ -494,14 +496,13 @@ def test_on_tool_result_emits_layout_frames():
 
 
 def test_build_request_emits_step_timings():
-    _stub(**_BR_STUBS, _vision_multimodal_step0_should_omit_tools=lambda s, m: False,
-          _get_litellm_model_and_kwargs=lambda m: (m, {}))
-    hooks = _FlopsAgentHooks()
+    _br_stub_module()
+    hooks = _mk_runner()
     ctx = _ctx(model_for_user="gpt-x", available_tools=[],
                msgs_before_context_cache=[{"role": "user", "content": "hi"}],
                request_start_time=0.0, step_timings={"t": 1}, chat_run_id="run1")
     ctx.step = 0
-    _run(hooks.build_request(ctx))
+    _run(hooks._build_completion_kw(ctx))
     ev = ctx.drain_events()[0]
     assert ev.kind == "step_timings"
     assert ev.payload == {"type": "step_timings", "conversation_id": "c1",
