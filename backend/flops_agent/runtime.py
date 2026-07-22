@@ -6,7 +6,7 @@
     runtime = Runtime(llm=my_llm, tools=[get_weather, search], database=my_db)
 
     # 每个请求
-    session = runtime.load_session(conv_id, owner_id=uid, keys=req_keys)
+    session = await runtime.load_session(conv_id, owner_id=uid, keys=req_keys)
     run = runtime.start(session, Query.text("帮我看下这个文件"))
     async for delivery in run:
         yield to_sse(delivery.event)
@@ -86,7 +86,7 @@ class Runtime:
 
     # ── 会话装载 ─────────────────────────────────────────────────────────────
 
-    def load_session(
+    def load_session_sync(
         self,
         session_id: str,
         *,
@@ -104,6 +104,10 @@ class Runtime:
 
         本方法**总是**从 database 读，不查 ``runs`` 池：池只用于找到「正在跑」
         的那一轮去打断或接流；对话态的唯一真相在 database。
+
+        **同步变体**（脚本 / 测试 / 本就在工作线程里的场景用）。async 服务里
+        用 :meth:`load_session` —— 装载可能是全量解密级别的重活，卡不卡事件循环
+        不该靠每个宿主记得包 to_thread。
         """
         meta: Optional[Mapping[str, Any]] = None
         messages: list = []
@@ -132,8 +136,30 @@ class Runtime:
             meta=dict(meta),
         )
 
-    def save_session(self, session: Session, *, keys: Optional[Mapping[str, Any]] = None) -> None:
-        """把对话态写回 ``database``（``keys`` 同 :meth:`load_session`）。"""
+    async def load_session(
+        self,
+        session_id: str,
+        *,
+        owner_id: str = "",
+        keys: Optional[Mapping[str, Any]] = None,
+        create_if_missing: bool = True,
+    ) -> Optional[Session]:
+        """异步装载（:meth:`load_session_sync` 的线程池包装）。
+
+        「别让阻塞卡事件循环」是服务式内核的分内事：装载可能是 SQLite 扫描 +
+        全量解密级别的重活，内核负责丢线程池，宿主直接 ``await``。
+        contextvars（如零知识解密的密钥环境）由 to_thread 自动随行。
+        """
+        return await asyncio.to_thread(
+            self.load_session_sync,
+            session_id,
+            owner_id=owner_id,
+            keys=keys,
+            create_if_missing=create_if_missing,
+        )
+
+    def save_session_sync(self, session: Session, *, keys: Optional[Mapping[str, Any]] = None) -> None:
+        """把对话态写回 ``database``（``keys`` 同 :meth:`load_session`）。同步变体。"""
         if self.database is None:
             return
         # 先确保会话存在 —— 协议要求 create_session 幂等，重复调用无副作用。
@@ -149,6 +175,10 @@ class Runtime:
                 session.session_id, dict(session.meta),
                 owner_id=session.owner_id, keys=keys,
             )
+
+    async def save_session(self, session: Session, *, keys: Optional[Mapping[str, Any]] = None) -> None:
+        """异步写回（:meth:`save_session_sync` 的线程池包装，同 load 的理由）。"""
+        await asyncio.to_thread(self.save_session_sync, session, keys=keys)
 
     # ── 跑一轮 ───────────────────────────────────────────────────────────────
 

@@ -10149,13 +10149,11 @@ async def chat_stream(
         # Run 统一：会话装载走内核 load_session（Database 细粒度原语组装）。底层读与
         # 旧 load_merged_conversation 同源（hybrid_store），解密沿用请求段设好的
         # K_conv contextvar（FlopsDatabase 环境取钥）。
-        # to_thread：SQLite 扫描 + 全量解密（2600 条约 360ms）不占事件循环，
-        # contextvars 由 to_thread 自动 copy_context。
+        # 线程下放在内核 load_session 内部（重活不卡事件循环是内核分内事），
+        # contextvars（K_conv 解密环境）自动随行。
         # 与旧行为的一处有意差异：meta 在装载时即并入根 key 手术字段
-        # （merge_root_meta），run-scoped 镜像字段从此整个请求期与根 key 精确一致
-        # （旧行为是各保存点前才并入；并入逻辑同一份，只是提前）。
-        _ksession = await asyncio.to_thread(
-            _chatv2_kernel_runtime.load_session,
+        # （merge_root_meta），run-scoped 镜像字段从此整个请求期与根 key 精确一致。
+        _ksession = await _chatv2_kernel_runtime.load_session(
             conversation_id,
             owner_id=user_id,
             # 显式传钥（伪代码形态 keys=request_keys）；contextvar 环境仍在（本请求
