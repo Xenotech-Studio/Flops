@@ -2,17 +2,11 @@
 
 **位置刻意在产品侧**：内核里出现产品专用 Runner，就等于产品知识又住回内核了。
 
-现状：生产还没跑这个类
-----------------------
-
-生产的 ``chat_stream`` 走的是**旧形态**的内核：``AgentLoop(llm, executor, hooks=…)``
-加两个钩子类（``_FlopsAgentHooks`` 1012 行 + ``_FlopsRunHooks`` 355 行）加一个闭包
-工厂（``_build_chatv2_driver`` 840 行）。产品逻辑塞在 ``ctx.scratch`` 字典里，钩子按
-名字取用。
-
-新形态（``Runtime`` → ``Run`` → ``Runner``）已经建好并测过（runtime e2e 17 个用例、
-``docs/sample_product.py`` 可直接运行），但**还没接进生产**。把生产迁过来，就是让
-``chat_stream`` 变成白皮书那段伪代码的那一步。
+现状（2026-07-22，Run 统一第 8 步进行中）：**生产步循环已由本类驱动** ——
+``run_events()``（AgentLoop.run 的移植）在 chat_v2 的 generate_response 里跑，
+钩子调用点全部在本类上。产品逻辑仍在两个钩子类（``_FlopsAgentHooks`` 1012 行 +
+``_FlopsRunHooks`` 355 行）与闭包工厂（``_build_chatv2_driver`` 840 行）里、经
+``ctx.scratch`` 传递 —— 第 8 步的余下工作就是把它们逐条搬成本类方法体。
 
 覆写点映射（2026-07-22 逐个核实）
 ---------------------------------
@@ -60,10 +54,31 @@ LLM、``on_stream_end``、``prepare_dispatch``、``after_execute`` 交互、产�
 """
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+import asyncio
+import logging
+from typing import Any, AsyncIterator, Dict, List, Optional
 
 from flops_agent import Interaction, Runner, StepPlan
+from flops_agent import events as _ev
 from flops_agent.execution import RunStatus
+from flops_agent.executor import ToolContext
+from flops_agent.hooks import (
+    InteractionAction,
+    NoOpHooks,
+    StepAction,
+    ToolAction,
+    _UNSET as _INTERACT_UNSET,
+)
+from flops_agent.loop import (
+    _STREAM_END,
+    _StreamAccumulator,
+    _cancelled,
+    _hook,
+    _result_to_content,
+    _tc_to_openai,
+)
+
+logger = logging.getLogger(__name__)
 
 
 class _HookContext:
@@ -112,15 +127,12 @@ def _to_step_plan(legacy: Any) -> StepPlan:
 
 
 class FlopsRunner(Runner):
-    """Flops 的一轮对话执行。
+    """Flops 的一轮对话执行。**生产 chat_v2 步循环即本类 ``run_events()``。**
 
-    **尚未接入生产** —— 生产 chat_v2 仍走 AgentLoop + 两个钩子类。覆写点按模块文档
-    里的映射逐个搬进来，每搬一条跑一次 golden。
-
-    **第一步：原样委托。** 每个覆写点只把调用转给现有钩子对象，行为逐帧不变，
-    可以用 golden 验证「换了驱动方式而输出没变」这一件事。之后再把钩子方法体一条条
-    搬进这里，每搬一条验一次 —— 跳过这一步直接重写的话，帧序一旦对不上就无从判断
-    是搬错了哪条。
+    迁移纪律：钩子方法体一条条搬进本类，每搬一条跑一次 golden —— 跳过委托期直接
+    重写的话，帧序一旦对不上就无从判断是搬错了哪条。上面的 kernel 契约覆写点
+    （plan_step / build_request / …）是 emit 形态的落点，等钩子体搬完、run_events
+    翻 emit 时启用。
     """
 
     #: 产品把旧钩子对象与 scratch 交给它；两者都会随迁移完成而消失。
@@ -194,6 +206,260 @@ class FlopsRunner(Runner):
         await super().finalize(status)
         if self.hooks is not None:
             await self.hooks.on_loop_end(self._ctx)
+
+    # ── 过渡期主循环（Run 统一第 8 步第一刀）────────────────────────────────
+    #
+    # AgentLoop.run() 的**忠实移植**：生产 chat_v2 的步循环自此住在产品 Runner 上，
+    # 钩子调用点全部经 `_hook(self.hooks, ...)` —— 第 8 步的逐条搬迁就是把这些调用点
+    # 换成本类方法体（每换一条跑一次 golden）。与 AgentLoop 的差异仅两处，均为
+    # 生产固定配置的内联：raise_llm_errors 恒 True（LLM 异常上抛给宿主归类）、
+    # tools 恒 None（schemas 恒空，请求由钩子 build_request 构造）。
+    #
+    # 形态仍是 pull（异步生成器）而非内核 Runner 的 emit：golden 采样点在宿主
+    # `_sse_serialize`，保持 pull 才能逐条搬迁逐次对拍。全部搬完后（第 9 步）
+    # 再翻成 emit 形态并删除本方法。
+
+    async def run_events(
+        self,
+        *,
+        llm: Any,
+        executor: Any,
+        context: Any,
+        cancel_check: Any = None,
+        max_steps: int = -1,
+    ) -> AsyncIterator[Any]:
+        hooks = self.hooks or NoOpHooks()
+        ctx = context
+        messages = ctx.messages
+        # 双列表：产品维护独立的 LLM 投影列表时，循环追加的每一轮同步镜像进去。
+        llm_messages = ctx.llm_messages if ctx.llm_messages is not None else messages
+
+        def _append_turn(msg: dict) -> None:
+            messages.append(msg)
+            if llm_messages is not messages:
+                llm_messages.append(msg)
+
+        # loop-start seam（产品：context_projection_l1 / 标题入场帧）
+        await _hook(hooks, "on_loop_start")(ctx)
+        for event in ctx.drain_events():
+            yield event
+
+        step = 0
+        while True:
+            if max_steps >= 0 and step >= max_steps:
+                yield _ev.LoopFinished(reason="max_steps")
+                await _hook(hooks, "finalize")(ctx, "max_steps")
+                return
+            if await _cancelled(cancel_check):
+                await _hook(hooks, "on_cancelled")(ctx)
+                yield _ev.Cancelled()
+                return
+            ctx.step = step
+
+            # 0) step plan：常态 / skip-LLM（恢复 + 桥接）/ 停止
+            plan = await _hook(hooks, "before_step")(ctx)
+            for event in ctx.drain_events():
+                yield event
+            if plan.action is StepAction.STOP:
+                yield _ev.LoopFinished(reason=plan.reason or "stop")
+                await _hook(hooks, "finalize")(ctx, plan.reason or "stop")
+                return
+
+            if plan.action is StepAction.SKIP_LLM:
+                # 产品已把 assistant.tool_calls 轮补进历史；这里只管派发。
+                tool_calls = list(plan.tool_calls)
+            else:
+                # 1) 构造本步 completion 请求（产品钩子构造；None 时内核兜底）
+                req = await _hook(hooks, "build_request")(ctx)
+                for event in ctx.drain_events():  # e.g. step_timings
+                    yield event
+                if req is None:
+                    req = {"messages": messages, "stream": True}
+                # LLM 异常上抛（生产恒 raise_llm_errors=True）：宿主自己的错误
+                # 处理归类、落库并发它的错误帧。
+                stream = await llm.acompletion(**req)
+
+                # 2) 流解析为结构化事件（产品可改写）
+                acc = _StreamAccumulator()
+                on_event = _hook(hooks, "on_event")
+                on_chunk = _hook(hooks, "on_chunk")
+                async for chunk in stream:
+                    # raw-chunk seam：usage / finish_reason / 供应商私有字段 + 延迟打点
+                    await on_chunk(chunk, ctx)
+                    for e in ctx.drain_events():
+                        yield e
+                    # 逐 chunk 取消探测：流中途设了取消标记就停，不再排空上游 token
+                    if await _cancelled(cancel_check):
+                        await _hook(hooks, "on_cancelled")(ctx)
+                        yield _ev.Cancelled()
+                        return
+                    for event in acc.feed(chunk):
+                        event = await on_event(event, ctx)
+                        # 先 drain 再发流事件：钩子见到 delta 时 staged 的帧
+                        #（如首 token 计时）逻辑上先于它
+                        for e in ctx.drain_events():
+                            yield e
+                        if event is not None:
+                            yield event
+
+                # 流结束：per-step 记账 seam（usage / 耗时 / 调用元信息），
+                # 先于 assistant 轮成型与落位
+                await _hook(hooks, "on_stream_end")(ctx)
+                for event in ctx.drain_events():
+                    yield event
+
+                # 3) 落 assistant 轮（产品可重塑）
+                tool_calls = acc.tool_calls()
+                assistant_msg = await _hook(hooks, "build_assistant_message")(
+                    acc.text, acc.reasoning, tool_calls, ctx
+                )
+                if assistant_msg is None:
+                    assistant_msg = {"role": "assistant", "content": acc.text or ""}
+                    if acc.reasoning:
+                        assistant_msg["reasoning_content"] = acc.reasoning
+                    if tool_calls:
+                        assistant_msg["tool_calls"] = [_tc_to_openai(tc) for tc in tool_calls]
+                _append_turn(assistant_msg)
+
+            # 3.5) 派发预备：产品可改写整个派发列表（如闭包工具前插 open_tool_packages）
+            # 并做派发前落库。上面的 assistant 轮已由 build_assistant_message 同步该改写。
+            prepared = await _hook(hooks, "prepare_dispatch")(tool_calls, ctx)
+            for event in ctx.drain_events():
+                yield event
+            if prepared is not None:
+                tool_calls = list(prepared)
+
+            # 全部调用先行通告（参数完整 → waiting 态）：产品契约是 ready 帧全部
+            # 先于任何执行
+            for idx, call in enumerate(tool_calls):
+                yield _ev.ToolCallReady(idx, call.function.name, call.function.arguments)
+
+            # 4) 逐个派发
+            for idx, call in enumerate(tool_calls):
+                if await _cancelled(cancel_check):
+                    await _hook(hooks, "on_cancelled")(ctx)
+                    yield _ev.Cancelled()
+                    return
+
+                gate = await hooks.before_tool(call, ctx)
+                for event in ctx.drain_events():
+                    yield event
+
+                if gate.action is ToolAction.SUSPEND:
+                    yield _ev.Suspended(gate.marker)
+                    return
+
+                if gate.action is ToolAction.DENY:
+                    result = gate.result
+                else:
+                    run_call = gate.effective_call or call
+                    yield _ev.ToolExecuting(idx)
+                    # dispatch-start 帧（产品 tool_start / 流打开标记）
+                    await _hook(hooks, "on_tool_executing")(run_call, idx, ctx)
+                    for event in ctx.drain_events():
+                        yield event
+                    # 流式派发：执行器可经 ctx.stream_sink(delta) 增量输出，
+                    # 每个 delta 成为一条 ToolResultDelta；非流式执行器不触 sink。
+                    async for event, result in self._dispatch_streaming(executor, run_call, ctx, idx):
+                        if event is not None:
+                            yield event
+
+                    # 执行后交互：工具可能要求用户拍板（ask_user_question / 敏感复核）。
+                    # 产品要么挂起本轮，要么原地阻塞等待（轮询 + 心跳帧）并解出结果。
+                    plan = await _hook(hooks, "after_execute")(run_call, result, idx, ctx)
+                    for event in ctx.drain_events():
+                        yield event
+                    if plan.action is InteractionAction.SUSPEND:
+                        yield _ev.Suspended(plan.marker)
+                        return
+                    if plan.action is InteractionAction.WAIT:
+                        async for wevent, wresult in plan.waiter:
+                            if wevent is not None:
+                                yield wevent
+                            if wresult is not _INTERACT_UNSET:
+                                result = wresult
+                    elif plan.result is not _INTERACT_UNSET:
+                        result = plan.result
+
+                result = await hooks.after_tool(call, result, ctx)
+                for event in ctx.drain_events():
+                    yield event
+
+                tool_msg = await _hook(hooks, "build_tool_message")(call, result, ctx)
+                if tool_msg is None:
+                    tool_msg = {
+                        "role": "tool",
+                        "tool_call_id": getattr(call, "id", None),
+                        "content": _result_to_content(result),
+                    }
+                _append_turn(tool_msg)
+                ok = not (isinstance(result, dict) and result.get("error"))
+                yield _ev.ToolResult(idx, call.function.name, result, ok=ok)
+                # dispatch-done 帧（产品 tool_call_done）
+                await _hook(hooks, "on_tool_result")(call, result, idx, ctx)
+                for event in ctx.drain_events():
+                    yield event
+
+            # 5) step end（产品：history_revision / vision-inject / step 帧）
+            had_tools = bool(tool_calls)
+            ctx.scratch["had_tools"] = had_tools
+            await _hook(hooks, "on_step_end")(ctx)
+            for event in ctx.drain_events():
+                yield event
+            if had_tools:
+                yield _ev.StepCompleted(step)
+
+            # 6) turn end：续跑同一 run 或收束
+            decision = await _hook(hooks, "on_turn_end")(ctx)
+            for event in ctx.drain_events():
+                yield event
+            if decision.should_continue(had_tools):
+                step += 1
+                continue
+            # loop-end seam：终帧之前（产品：usage）
+            await _hook(hooks, "on_loop_end")(ctx)
+            for event in ctx.drain_events():
+                yield event
+            yield _ev.LoopFinished(reason=decision.reason or "stop")
+            await _hook(hooks, "finalize")(ctx, decision.reason or "stop")
+            return
+
+    async def _dispatch_streaming(self, executor: Any, call: Any, ctx: Any, idx: int):
+        """一次带流式支持的工具执行（AgentLoop._dispatch 的移植）。
+
+        执行器经 ``ctx.stream_sink`` 每推一个 delta 便 yield 一条
+        ``(ToolResultDelta, None)``，收尾 yield ``(None, result)`` 携带返回值。
+        """
+        q: asyncio.Queue = asyncio.Queue()
+        tctx = ToolContext(
+            user_id=ctx.user_id,
+            conversation_id=ctx.conversation_id,
+            function_name=call.function.name,
+            tool_domains=[],
+            client_ip=ctx.client_ip,
+            request_id=ctx.request_id,
+            stream_sink=q.put_nowait,
+            agent_ctx=ctx,
+        )
+
+        async def _exec_task():
+            try:
+                return await executor.execute(call, tctx)
+            finally:
+                q.put_nowait(_STREAM_END)
+
+        task = asyncio.create_task(_exec_task())
+        while True:
+            delta = await q.get()
+            if delta is _STREAM_END:
+                break
+            yield _ev.ToolResultDelta(idx, delta), None
+        try:
+            result = await task
+        except Exception as e:
+            logger.exception("flops runner: tool %s failed", call.function.name)
+            result = {"error": str(e)}
+        yield None, result
 
 
 __all__ = ["FlopsRunner"]
