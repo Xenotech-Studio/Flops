@@ -136,3 +136,59 @@ subscribers 自己实现了这个分离 —— 换句话说**产品已经把内�
    run_events 内层循环收敛。
 
 第 3~5 步各自独立可验证；第 6 步是唯一不可分割的切换。
+
+---
+
+## 5. 请求级装配的消亡（设计，2026-07-23，未实施）
+
+**症状**：伪代码里没有 `_chatv2_runner_factory`，更没有 34 个参数的
+`_attach_kwargs`。终态应是构建期 `runtime.runner = FlopsRunner`（配类，一次），
+请求期 `runtime.start(session, query)`（一行）。工厂与 attach 是重构途中
+「先把闭包捕获显式化」的脚手架，现在到了拆脚手架的时候。
+
+**34 个 attach 参数逐一归宿（五类）**：
+
+| 类 | 参数 | 归宿 |
+|---|---|---|
+| A. 进程常量 | max_steps / sse_serialize / is_cancelled / session_log_* / (runner/coalescer/run_class/store/database) | **构建期 runtime 一次配好**。max_steps 是内核既有字段；sse_serialize、cancel_probe（`lambda session: is_conversation_cancelled(owner, sid)`，cancel_bridge 同形）、session_log_opener、server_version 走注入。`with_overrides` 退役 |
+| B. 身份事实 | user_id / conversation_id / chat_run_id / messages / key / conversation | **内核实体已有**：session.owner_id / session.session_id / run.id / session.messages；conv redis key 由 ids 派生；`conversation ≡ session.meta` 是最深一刀（单列第 4 步） |
+| C. 请求事实 | regenerate / continue_agent / resume_user_interaction / background_trigger / active_device_id / thinking_strength_request / request(body) | **ChatRequest 本来就承载**，整只传一次即可；client_ip / authorization 补进 ChatRequest（parse 时从传输层收） |
+| D. 本轮衍生 | usage_stats_at_request_start / tts_synth / prelude_chunks / run_teardown / (primary_tok 死参) | **runner 自算**：usage 快照在 _generate_events 起步取（contribution 不改 usage_stats，值相同）；tts 懒建（ids+keys 齐备）；prelude 由 run.id + req.internal_resume + server_version 生成；teardown 由 ids + keystash + 迁入 conversation_system 的 _inflight_run_keys 自理 |
+| E. 本轮横切 | request 整体 / timeline（六个 timing 参 + request_start_time 收敛为一个对象）/ stream_initial_title / inject_zwsp（贡献落位产物）/ keys | **一个小实体 `ChatTurnContext`** 经内核 start 透传；K_conv/K_agent 走内核 **既有** `runner.keys` 槽位 |
+
+**内核改动（最小且正当）**：
+
+    Runtime.start(session, query=None, *, run_id=None, keys=None, context=None)
+
+- ``keys`` → ``runner.keys``（persist 已在用的槽位，只是今天没人从 start 喂）；
+- ``context`` → ``runner.context``，内核**不解释**（与 Database 协议同款中立）。
+
+**请求期终态**：
+
+    session = runtime.load_session(cid, owner_id=user_id, keys=request_keys)
+    …意图分派 + 会话实体操作（贡献落位）…
+    run = runtime.start(session, query, run_id=…, keys=request_keys,
+                        context=ChatTurnContext(request=_req, timeline=_tl,
+                                                title=…, zwsp=…))
+    return sse(run.subscribe(from_cursor=replay_from))
+
+**实施四步（每步 golden 双点）**：
+
+1. 常量上收：runtime 单例构建期配 runner=FlopsRunner / coalescer / max_steps；
+   with_overrides 退役；四个进程服务走注入。工厂只剩 attach；
+2. 内核 start 加 keys/context；定义 ChatTurnContext；attach_chat_request 消亡
+   （runner 在 drive 前从 self.context / self.keys / self.session 自取）；
+   工厂消亡；
+3. 衍生自算入 runner；_inflight_run_keys 迁 conversation_system；
+4. conversation ≡ session.meta 统一（风险最大，殿后）：端点 meta patch 与
+   贡献操作全部改 session 词汇，conversation 复制视图消失。
+
+**待用户拍板的三个点**：
+
+1. title / zwsp 放 ChatTurnContext 还是并进 Query.metadata？倾向前者——Query
+   语义纯守「贡献」，续写口径的投影细节不该混进去；
+2. timeline 的 pre-start 打点（kconv_ready / load_done / flowdoc_save_done）
+   发生在 start 之前 → timeline 必须在端点出生、经 context 交接。接受，
+   还是砍掉 pre-start 打点让 runner 全责计时？
+3. 第 4 步（conversation≡session.meta）动到所有 meta patch 读写方，
+   是否确认殿后单独打。
