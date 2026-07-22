@@ -1,0 +1,141 @@
+"""后台任务事件 / 用户穿插的消息注入：drain 队列 → isMeta user 消息。
+原 server.py task-event 簇，随 driver 收尾战役迁入。"""
+from __future__ import annotations
+
+import logging
+
+from typing import Any, Dict, List, Optional
+
+import app_state
+from conversation_system.store import drain_pending_task_events, drain_user_injections
+from conversation_system.crypto_context import get_active_kconv
+from conversation_system.message_crypto import decrypt_message_for_use
+
+
+logger = logging.getLogger(__name__)
+
+
+def _format_task_event_as_meta_user_content(event: Dict[str, Any]) -> str:
+    """把执行端送过来的 task_finished payload 渲染成 isMeta user 消息正文。
+    用 Flops 现有 prompt 习惯的【】块 + 缩进键值，不用 XML tag。
+    带 log_tail 的就直接把尾部输出片段附进来，省一次 local_read_file。"""
+    status = str(event.get("status") or "exited")
+    exit_code = event.get("exit_code")
+    runtime = event.get("runtime_seconds")
+    description = (event.get("description") or "").strip()
+    command = (event.get("command") or "").strip()
+    cwd = (event.get("cwd") or "").strip()
+    log_path = (event.get("log_path") or "").strip()
+    log_size = event.get("log_size_bytes")
+    log_tail = event.get("log_tail") or ""
+    log_tail_truncated = bool(event.get("log_tail_truncated"))
+    task_id = (event.get("task_id") or "").strip()
+    device_id = (event.get("device_id") or "").strip()
+    ended_at = (event.get("ended_at") or "").strip()
+
+    lines: List[str] = ["【后台任务完成】"]
+    if description:
+        lines.append(f"- description: {description}")
+    if task_id:
+        lines.append(f"- task_id: {task_id}")
+    lines.append(f"- status: {status}" + (f" (exit_code={exit_code})" if exit_code is not None else ""))
+    if runtime is not None:
+        lines.append(f"- runtime: {runtime}s")
+    if command:
+        cmd_display = command if len(command) <= 240 else command[:237] + "..."
+        lines.append(f"- command: {cmd_display}")
+    if cwd:
+        lines.append(f"- cwd: {cwd}")
+    if log_path:
+        size_hint = f"  ({log_size} bytes)" if isinstance(log_size, int) and log_size > 0 else ""
+        lines.append(f"- log: {log_path}{size_hint}")
+    if device_id:
+        lines.append(f"- device_id: {device_id}")
+    if ended_at:
+        lines.append(f"- ended_at: {ended_at}")
+
+    # 输出片段：log_tail 已经在执行端按 ~2KB 截过；exit_code==0 也保留（成本低、模型偶尔仍想看）。
+    tail_text = log_tail.strip()
+    if tail_text:
+        lines.append("")
+        header = "【输出片段（log 尾部）】" + ("  …前略" if log_tail_truncated else "")
+        lines.append(header)
+        lines.append(tail_text)
+
+    lines.append("")
+    lines.append("完整输出用 local_read_file 读 log 路径（支持 offset/limit 分页）。")
+    return "\n".join(lines)
+
+def _drain_pending_task_events_into_messages(
+    user_id: str,
+    conversation_id: str,
+    messages: List[Dict[str, Any]],
+    llm_messages: Optional[List[Dict[str, Any]]] = None,
+    arrival: str = "injection",
+) -> List[Dict[str, Any]]:
+    """从 Redis 队列拿完所有 task_finished，渲染为 isMeta user 消息追加到 messages。
+    可选同时追加进 llm_messages（tool-loop 边界用得到，避免再 rebuild）。
+    arrival：这些事件落进对话时是被卷进一个活跃 run（'injection'，默认）还是它们自己
+    起了一个新 run（'trigger'，自主 run 路径传入）。纯 UI/路由字段，不进 LLM 内容。
+    返回追加的事件列表，便于调用方记日志。"""
+    if not app_state.redis_client_user:
+        return []
+    events = drain_pending_task_events(app_state.redis_client_user, user_id, conversation_id) or []
+    if not events:
+        return []
+    for ev in events:
+        content = _format_task_event_as_meta_user_content(ev)
+        meta_msg = {
+            "role": "user",
+            "content": content,
+            "isMeta": True,
+            "kind": "task_event",
+            "task_event": ev,  # 完整 payload，UI 可以拿来做轻量样式
+            "arrival": arrival,
+        }
+        messages.append(meta_msg)
+        if llm_messages is not None:
+            llm_messages.append(meta_msg)
+    return events
+
+def _drain_pending_user_injections_into_messages(
+    user_id: str,
+    conversation_id: str,
+    messages: List[Dict[str, Any]],
+    llm_messages: Optional[List[Dict[str, Any]]] = None,
+) -> List[Any]:
+    """P2「立刻穿插」：drain 用户穿插队列 → 用当前活 run 的 K_conv 解密 → 作为 role=user /
+    arrival=injection 的真实消息追加（内联进当前 assistant 工作块渲染），agent 下一轮即见。
+    与 task_event injection 同形态（同在 tool-loop 边界 drain），区别是真实用户消息、需解密。"""
+    if not app_state.redis_client_user:
+        return []
+    items = drain_user_injections(app_state.redis_client_user, user_id, conversation_id) or []
+    if not items:
+        return []
+    kconv = None
+    try:
+        from conversation_system.crypto_context import get_active_kconv
+        kconv = get_active_kconv()
+    except Exception:
+        kconv = None
+    appended: List[Dict[str, Any]] = []
+    for it in items:
+        msg = it
+        if kconv is not None and isinstance(it, dict) and "content_ciphertext" in it:
+            try:
+                from conversation_system.message_crypto import decrypt_message_for_use
+                msg = decrypt_message_for_use(it, kconv)
+            except Exception:
+                msg = it
+        umsg: Dict[str, Any] = {
+            "role": "user",
+            "content": msg.get("content"),
+            "arrival": "injection",
+        }
+        if isinstance(msg.get("metadata"), dict):
+            umsg["metadata"] = msg["metadata"]
+        messages.append(umsg)
+        if llm_messages is not None:
+            llm_messages.append(umsg)
+        appended.append(umsg)
+    return appended

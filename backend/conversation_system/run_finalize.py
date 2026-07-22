@@ -124,3 +124,28 @@ def should_run_title_agent(
         if current - base < 3:
             return False
     return True
+
+
+def prepare_history_revision_sse_after_tool_step_save(
+    conversation_id: str,
+    conversation: Dict[str, Any],
+) -> Optional[Dict[str, Any]]:
+    """
+    在 chat_v2 每步工具轮次写入 Redis 前调用：若本轮对会话做了「流式中不可见」的持久化修订，
+    则消费 conversation['_history_revision']，递增 history_revision_seq，并返回待下发的 SSE 负载。
+
+    协议：type=history_revision，action=refetch_messages 表示客户端宜重新拉取 GET 会话以与 canonical 对齐。
+    """
+    raw_hr = conversation.pop("_history_revision", None)
+    if not raw_hr:
+        return None
+    seq = int(conversation.get("history_revision_seq") or 0) + 1
+    conversation["history_revision_seq"] = seq
+    reason = raw_hr.get("reason") if isinstance(raw_hr, dict) else str(raw_hr or "unspecified")
+    return {
+        "type": "history_revision",
+        "conversation_id": conversation_id,
+        "seq": seq,
+        "reason": reason,
+        "action": "refetch_messages",
+    }

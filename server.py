@@ -1028,67 +1028,49 @@ def _sse_tool_result_chunk_payload(index: int, delta: dict) -> dict:
     return payload
 
 
-def _merge_tool_result_chunk_delta(acc: Dict[str, Any], delta: dict) -> Dict[str, Any]:
-    """把一条流式 delta 合并进累计结果 acc（镜像前端 mergeToolResultChunk，原地修改并返回 acc）。
-    用于打断时把进行中工具的已流式产出（stdout / executor_elapsed_seconds 等）落库，供卡片回看
-    输出与已运行时长。仅做根浅合并：stdout_append 追加、set 浅覆盖、readings/pages 逐键合并；
-    patches 等复杂增量忽略（打断回看价值低）。"""
-    if not isinstance(acc, dict):
-        acc = {}
-    if not isinstance(delta, dict):
-        return acc
-    sa = delta.get("stdout_append")
-    if isinstance(sa, str) and sa:
-        _new = (acc.get("stdout") or "") + sa
-        # 滚动封顶：只留末尾，避免长命令把整段 stdout 堆进服务器内存 / 把超大串喂给折叠器。
-        # 256KB 远大于任何终端屏宽，折叠后的「最终态」不受影响。
-        if len(_new) > _EXEC_STREAM_RAW_ACCUM_CAP:
-            _new = _new[-_EXEC_STREAM_RAW_ACCUM_CAP:]
-        acc["stdout"] = _new
-    s = delta.get("set")
-    if isinstance(s, dict):
-        for k, v in s.items():
-            acc[k] = v
-    for _key, _field in (("readings_by_url", "readings"), ("pages_by_url", "pages")):
-        d = delta.get(_key)
-        if isinstance(d, dict) and d:
-            base = acc.get(_field)
-            base = dict(base) if isinstance(base, dict) else {}
-            base.update(d)
-            acc[_field] = base
-    return acc
+# ── driver 收尾战役（Run 统一第 9 步）：三簇已迁出，保留旧名引用 ─────────────
+from tools.chat_toolset import (
+    _FLOPS_ON_EXECUTOR_BASIC_PACKAGE_PATH,
+    _compute_auto_open_tool_packages_prefix_plan,
+    _merge_opened_and_skill_overlay,
+    _merge_silent_on_executor_basic_for_invoke_skill_tool_calls,
+    _normalize_workspace_skills_list,
+    _package_paths_from_open_close_args,
+    _required_package_path_for_tool_name,
+    _sanitize_skill_source_payload,
+    _tc_dict_parsed_arguments,
+    _tool_registry_domain_for_function,
+    _try_persist_auto_open_tool_package,
+    build_available_tools_for_chat,
+)
+from tools.chat_dispatch import (
+    _flops_exec_adapter,
+    _flops_llm_client,
+    _flops_tool_executor,
+    _merge_tool_result_chunk_delta,
+    execute_tool,
+    set_executor_router as _set_chat_dispatch_router,
+    set_llm_stream_client as _set_chat_dispatch_llm,
+)
+from conversation_system.task_events import (
+    _drain_pending_task_events_into_messages,
+    _drain_pending_user_injections_into_messages,
+    _format_task_event_as_meta_user_content,
+)
+from conversation_system.run_finalize import (
+    prepare_history_revision_sse_after_tool_step_save as _prepare_history_revision_sse_after_tool_step_save,
+)
+from tools.message_normalize import (
+    _session_default_device_id_for_prompt,
+)
 
 
 # 流式累积原始 stdout 的滚动封顶（仅折叠前的内存/性能护栏，非语义截断；折叠后另按下方上限）。
-_EXEC_STREAM_RAW_ACCUM_CAP = 262144
 # exec 类工具结果的「折叠最终态」末尾上限：与执行端 stdout[-12000:] 同口径，但作用在折叠之后。
 # 已搬入 common.terminal_normalize（Run 统一第 8 步）；此处保留旧名引用给存量调用点。
 _finalize_exec_terminal_result = finalize_exec_terminal_result
 
 
-def _prepare_history_revision_sse_after_tool_step_save(
-    conversation_id: str,
-    conversation: Dict[str, Any],
-) -> Optional[Dict[str, Any]]:
-    """
-    在 chat_v2 每步工具轮次写入 Redis 前调用：若本轮对会话做了「流式中不可见」的持久化修订，
-    则消费 conversation['_history_revision']，递增 history_revision_seq，并返回待下发的 SSE 负载。
-
-    协议：type=history_revision，action=refetch_messages 表示客户端宜重新拉取 GET 会话以与 canonical 对齐。
-    """
-    raw_hr = conversation.pop("_history_revision", None)
-    if not raw_hr:
-        return None
-    seq = int(conversation.get("history_revision_seq") or 0) + 1
-    conversation["history_revision_seq"] = seq
-    reason = raw_hr.get("reason") if isinstance(raw_hr, dict) else str(raw_hr or "unspecified")
-    return {
-        "type": "history_revision",
-        "conversation_id": conversation_id,
-        "seq": seq,
-        "reason": reason,
-        "action": "refetch_messages",
-    }
 
 
 def _skill_registry_tool_limit(raw: Any, default: int = 25, cap: int = 200) -> int:
@@ -1150,227 +1132,24 @@ async def _skills_registry_dispatch(function_name: str, arguments: Any) -> Dict[
     return {"success": False, "error": f"Unknown registry skill tool: {function_name}"}
 
 
-def _tool_registry_domain_for_function(function_name: str) -> Optional[str]:
-    """返回 TOOL_REGISTRY 中注册了带 _handler 的该工具的路径（不含 /tools 根）。"""
-    for d, defs in TOOL_REGISTRY.items():
-        if not isinstance(d, str) or not d.strip() or d == "/tools":
-            continue
-        ent = defs.get(function_name) if isinstance(defs, dict) else None
-        if isinstance(ent, dict) and ent.get("_handler"):
-            return d
-    return None
 
 
-def _try_persist_auto_open_tool_package(user_id: str, conversation_id: str, package_path: str) -> bool:
-    """
-    将已注册的非根工具包并入 opened_tool_packages 并写回 Redis。
-    已在 opened 中则返回 True；路径非法或未注册则 False。
-    """
-    p = (package_path or "").strip()
-    if not p or p == "/tools" or not p.startswith("/tools/"):
-        return False
-    if p not in TOOL_REGISTRY or not TOOL_REGISTRY.get(p):
-        return False
-    if not redis_client_user:
-        return False
-    key = f"conversation:{user_id}:{conversation_id}"
-    if not redis_client_user.exists(key):
-        return False
-    try:
-        conv = hybrid_store.load_merged_conversation(redis_client_user, user_id, conversation_id)
-        if not isinstance(conv, dict):
-            return False
-        opened = conv.get("opened_tool_packages") or []
-        if not isinstance(opened, list):
-            opened = []
-        opened_set = {
-            x.strip()
-            for x in opened
-            if isinstance(x, str) and x.strip() and x.startswith("/tools/") and x != "/tools"
-        }
-        if p in opened_set:
-            return True
-        opened_set.add(p)
-        conv["opened_tool_packages"] = sorted(opened_set)
-        # 只动 opened_tool_packages 一个 meta 字段；原 save_merged_conversation 全量重写所有消息
-        # （加密大会话约 3s+）。改 meta-only patch。
-        patch_conversation_root_meta(
-            redis_client_user, key, {"opened_tool_packages": conv["opened_tool_packages"]}
-        )
-        logger.info("auto_open_tool_package: %s conversation=%s", p, conversation_id)
-        return True
-    except Exception as _e:
-        logger.warning("auto_open_tool_package failed: %s err=%s", p, _e)
-        return False
 
 
 # invoke_skill 之后用 local_* 读辅件：在含 invoke_skill_on_executor 的轮次里，静默**紧跟**在 invoke 之后插入
 # open_tool_packages（/tools/on_executor/basic），不插在 invoke 之前（与 _compute_auto_open 的前置开包相区分）
-_FLOPS_ON_EXECUTOR_BASIC_PACKAGE_PATH = "/tools/on_executor/basic"
 
 
-def _merge_silent_on_executor_basic_for_invoke_skill_tool_calls(
-    tool_calls_dict: List[dict],
-    conversation: dict,
-) -> List[dict]:
-    """
-    若本轮含有 invoke_skill_on_executor 且 /tools/on_executor/basic 尚不在已开包+overlay 的等效集合中：
-    在**最后一条** `invoke_skill_on_executor` **之后** 插入一条仅打开该包的 `open_tool_packages`
-   （与「静默开包」历史形态一致，便于重放；执行顺序为 … → invoke → open_basic → …）。
-    """
-    if not tool_calls_dict:
-        return tool_calls_dict
-    p_basic = _FLOPS_ON_EXECUTOR_BASIC_PACKAGE_PATH
-    if p_basic not in TOOL_REGISTRY or not TOOL_REGISTRY.get(p_basic):
-        return tool_calls_dict
-    _op = conversation.get("opened_tool_packages") or []
-    if not isinstance(_op, list):
-        _op = []
-    _sk = conversation.get("skill_tool_package_overlay") or []
-    if not isinstance(_sk, list):
-        _sk = []
-    if p_basic in set(_merge_opened_and_skill_overlay(_op, _sk)):
-        return tool_calls_dict
-    last_inv: int = -1
-    for i, tc in enumerate(tool_calls_dict):
-        if not isinstance(tc, dict):
-            continue
-        fn = str((tc.get("function") or {}).get("name") or "")
-        if fn == "invoke_skill_on_executor":
-            last_inv = i
-    if last_inv < 0:
-        return tool_calls_dict
-    _syn_id = f"call_{uuid.uuid4().hex[:12]}_flops_open_on_ex_basic"
-    syn = {
-        "id": _syn_id,
-        "type": "function",
-        "function": {
-            "name": "open_tool_packages",
-            "arguments": json.dumps({"package_paths": [p_basic]}, ensure_ascii=False),
-        },
-    }
-    out = list(tool_calls_dict)
-    out[last_inv + 1 : last_inv + 1] = [syn]
-    return out
 
 
-def _required_package_path_for_tool_name(function_name: str) -> Optional[str]:
-    """子包内工具所需的包路径（不含根 /tools）；无则 None。"""
-    if function_name == "list_workspace_skills_on_executor":
-        return "/tools/skills"
-    if function_name in (
-        "search_skills_on_registry",
-        "list_hot_skills_on_registry",
-        "get_skill_detail_from_registry",
-        "invoke_skill",
-        "list_global_skills",
-        "install_global_skill",
-        "transfer_skill_to_global",
-    ):
-        return "/tools/skills"
-    if _is_local_executor_routed_tool(function_name):
-        return _required_domain_for_local_executor_tool(function_name)
-    reg_dom = _tool_registry_domain_for_function(function_name)
-    if reg_dom:
-        return reg_dom
-    return None
 
 
-def _tc_dict_parsed_arguments(tc: dict) -> dict:
-    fn = tc.get("function") if isinstance(tc, dict) else None
-    if not isinstance(fn, dict):
-        return {}
-    args_raw = fn.get("arguments")
-    if isinstance(args_raw, dict):
-        return args_raw
-    try:
-        obj = json.loads(args_raw) if args_raw else {}
-        return obj if isinstance(obj, dict) else {}
-    except Exception:
-        return {}
 
 
-def _package_paths_from_open_close_args(args: dict) -> List[str]:
-    package_paths = args.get("package_paths") if isinstance(args, dict) else None
-    if isinstance(package_paths, str):
-        package_paths = [package_paths]
-    if not isinstance(package_paths, list):
-        return []
-    out: List[str] = []
-    for p in package_paths:
-        ps = (p or "").strip()
-        if ps and ps.startswith("/tools/") and ps != "/tools":
-            out.append(ps)
-    return out
 
 
-def _compute_auto_open_tool_packages_prefix_plan(
-    tool_calls_dict: List[dict],
-    conversation: dict,
-) -> List[str]:
-    """
-    若本轮 assistant 的 tool_calls 会触发静默开包，则应在执行前插入 open_tool_packages，
-    使持久化消息与 UI 历史中出现「打开工具包」记录，并与 regenerate 时 _replay_opened_tool_packages_from_messages 一致。
-    按 tool_calls 顺序扫描，尊重同轮中模型显式 open/close 的先后语义。
-    """
-    if not tool_calls_dict:
-        return []
-    _op_loop = conversation.get("opened_tool_packages") or []
-    if not isinstance(_op_loop, list):
-        _op_loop = []
-    _op_loop = [
-        p.strip()
-        for p in _op_loop
-        if isinstance(p, str) and p.strip() and p.startswith("/tools/") and p != "/tools"
-    ]
-    _sk_ov = conversation.get("skill_tool_package_overlay") or []
-    if not isinstance(_sk_ov, list):
-        _sk_ov = []
-    eff_list = _merge_opened_and_skill_overlay(_op_loop, _sk_ov)
-    eff: Set[str] = set(eff_list)
-    plan: List[str] = []
-    plan_seen: Set[str] = set()
-    for tc in tool_calls_dict:
-        if not isinstance(tc, dict):
-            continue
-        fn = tc.get("function") or {}
-        name = fn.get("name") if isinstance(fn, dict) else None
-        name = str(name or "").strip()
-        args = _tc_dict_parsed_arguments(tc)
-        if name == "open_tool_packages":
-            for p in _package_paths_from_open_close_args(args):
-                if p in TOOL_REGISTRY and TOOL_REGISTRY.get(p):
-                    eff.add(p)
-            continue
-        if name == "close_tool_packages":
-            for p in _package_paths_from_open_close_args(args):
-                eff.discard(p)
-            continue
-        need = _required_package_path_for_tool_name(name)
-        if need and need not in eff:
-            if need not in plan_seen:
-                plan.append(need)
-                plan_seen.add(need)
-            eff.add(need)
-    return plan
 
 
-def _auto_resolve_tool_domains_for_execute(
-    function_name: str,
-    tool_domains: list,
-    *,
-    user_id: str,
-    conversation_id: str,
-) -> list:
-    """
-    模型未先 open_tool_packages 即调用子包内工具时，将对应包路径并入会话并扩展本轮 tool_domains。
-    """
-    td = [d for d in (tool_domains or []) if isinstance(d, str) and d.strip()]
-    need = _required_package_path_for_tool_name(function_name)
-    if need and need not in td:
-        if _try_persist_auto_open_tool_package(user_id, conversation_id, need):
-            td = [*td, need]
-    return td
 
 
 INVOKE_SKILL_FOLLOWUP_HINT = (
@@ -1922,6 +1701,7 @@ class _ExecutorToolRouter:
 
 
 _executor_tool_router: ToolRouter = _ExecutorToolRouter()
+_set_chat_dispatch_router(_executor_tool_router)
 
 
 class _RedisConversationStore:
@@ -2055,68 +1835,9 @@ class _LiteLLMStreamClient:
 
 # LLM 流式补全 seam（chat_v2 每步经它调 LLM；无 redis 依赖，import 期即可实例化）。
 _llm_stream_client: LLMStreamClient = _LiteLLMStreamClient()
+_set_chat_dispatch_llm(_llm_stream_client)
 
 
-async def execute_tool(
-    tool_call,
-    *,
-    tool_domains: list,
-    user_id: str,
-    conversation_id: str,
-    client_ip: Optional[str] = None,
-    stream_sink: Optional[Callable[[dict], None]] = None,
-    flops_authorization: Optional[str] = None,
-):
-    """
-    执行工具。流式「写什么、何时写」由可选的 stream_sink 决定（见本文件「工具流式：封装边界」注释块）。
-    delta 字段：stdout_append、set（根浅合并）、patches（路径 append/set）。
-    无 stream_sink 形参的 handler：正常 return；聊天侧仍会先推空 chunk 再推最终 tool_result。
-    """
-    function_name = tool_call.function.name
-    arguments = json.loads(tool_call.function.arguments) if isinstance(tool_call.function.arguments, str) else tool_call.function.arguments
-
-    # 向后兼容旧工具名（历史会话 / 旧 prompt）
-    if function_name == "read_pages":
-        function_name = "read_page_subagent"
-    elif function_name == "fetch_pages_plain_text":
-        function_name = "read_page_raw"
-
-    logger.info(f"执行工具: {function_name}, 参数: {arguments}, tool_domains: {tool_domains}")
-
-    # 确保 tools/navigation.py 使用的是当前进程的 Redis 连接。
-    # 在多进程/热重载/启动时序下，模块级全局变量可能未被正确注入。
-    try:
-        if redis_client_user:
-            set_redis_client(redis_client_user)
-    except Exception as _e:
-        pass
-
-    tool_domains = _auto_resolve_tool_domains_for_execute(
-        function_name,
-        tool_domains,
-        user_id=user_id,
-        conversation_id=conversation_id,
-    )
-
-    # skills 相关工具（list_workspace_skills_on_executor / *_on_registry / invoke_skill /
-    # list_global_skills / install_global_skill）已正式注册进注册表，走下方统一 dispatch，
-    # 不再在此 preamble 硬编码分发；包门禁由注册表「未打开包」分支产出（文案一致）。
-
-    # 协议级 ctx（executor 路由与注册表 dispatch 共用同一个）
-    ctx = ToolContext(
-        user_id=user_id,
-        conversation_id=conversation_id,
-        function_name=function_name,
-        tool_domains=tool_domains,
-        client_ip=client_ip,
-        stream_sink=stream_sink,
-        flops_authorization=flops_authorization,
-        request_id=str(getattr(tool_call, "id", "") or "") or None,
-    )
-
-    # 内核薄壳分发：package gate → route(server-side|executor) → invoke。
-    # 执行端路由经注入的 _executor_tool_router（ToolRouter），其余走注册表统一分发。
-    return await dispatch_tool(tool_call, arguments, ctx, router=_executor_tool_router)
 
 # 导入配置
 try:
@@ -2145,30 +1866,8 @@ except ImportError:
 app = FastAPI()
 
 
-class _FlopsToolExecutor:
-    """Product ToolExecutor (flops_agent.executor.ToolExecutor): runs a tool call
-    through ``execute_tool`` — the product wrapper that adds tool-name compat,
-    tool_domains resolution, redis injection, ctx construction, executor routing,
-    sensitive-command scanning and streaming relay before the kernel dispatch.
-
-    Step 2 seam: the agent loop dispatches via ``executor.execute(call, ctx)``
-    instead of calling ``execute_tool`` directly.  This wraps the existing
-    behavior 1:1 — no logic moved, same kwargs in, same result out.
-    """
-
-    async def execute(self, call, ctx: "ToolContext"):
-        return await execute_tool(
-            call,
-            tool_domains=ctx.tool_domains,
-            user_id=ctx.user_id,
-            conversation_id=ctx.conversation_id,
-            client_ip=ctx.client_ip,
-            stream_sink=ctx.stream_sink,
-            flops_authorization=ctx.flops_authorization,
-        )
 
 
-_flops_tool_executor = _FlopsToolExecutor()
 
 # 与前端手动停止文案一致（须与 generate_response 内同名闭包常量保持一致）。
 # 唯一定义点在 conversation_system.flops_runner（continue_agent 剥离逻辑按字面匹配，
@@ -2181,60 +1880,12 @@ _CHAT_INTERRUPT_MARK = CHAT_INTERRUPT_MARK
 #   conversation_system.flops_runner；Run 统一第 9 步的钩子部分完成。）
 
 
-class _FlopsLLMClient:
-    """内核 LLMStreamClient 实现：**无状态、进程级唯一**。
-
-    只做两件事：记一个"请求已发出"的时刻（供 TTFT 计算），然后把 litellm 的
-    chunk 原样吐出去。计时打点 / usage 记账 / 正文累积 / TTS 喂流全部搬到了
-    _FlopsRunHooks.on_chunk —— 那里有 ctx，能拿到本次请求的状态。
-
-    这正是长生命周期组件的判据：不记住任何单次请求的事。它是 AgentRuntime
-    能被"构造一次、服务所有请求"的前提。
-    """
-
-    async def acompletion(self, **kw):
-        return await _llm_stream_client.acompletion(**kw)
 
 
-_flops_llm_client = _FlopsLLMClient()
 
 
-class _FlopsExecAdapter:
-    """内核 ToolExecutor 实现：**无状态、进程级唯一**。
-
-    补齐内核不知道的产品维度（当前已打开的工具包 → tool_domains），并把工具的
-    流式增量同时喂给"打断快照累积器"。运行期状态经 ``tctx.agent_ctx`` 取，
-    不闭包捕获任何请求变量 —— 与 _FlopsLLMClient 同一判据。
-    """
-
-    async def execute(self, call, tctx):
-        actx = tctx.agent_ctx
-        s = actx.scratch if actx is not None else {}
-        s["_tool_started_at"] = time.time()
-        acc: Dict[str, Any] = {}
-        s["acc_partial"] = acc
-        _downstream = tctx.stream_sink
-
-        def _sink(delta: dict) -> None:
-            # 累积完整原始输出：打断时落库回看 + 完成时作为折叠的原始来源
-            _merge_tool_result_chunk_delta(acc, delta)
-            if _downstream is not None:
-                _downstream(delta)
-
-        return await _flops_tool_executor.execute(
-            call,
-            ToolContext(
-                user_id=tctx.user_id,
-                conversation_id=tctx.conversation_id,
-                function_name=call.function.name,
-                tool_domains=s.get("tool_domains_current") or ["/tools"],
-                client_ip=tctx.client_ip,
-                stream_sink=_sink,
-            ),
-        )
 
 
-_flops_exec_adapter = _FlopsExecAdapter()
 
 def _build_chatv2_driver(
     *,
@@ -5997,77 +5648,6 @@ for _dom, _name, _adapter in [
     register_unified_handler(_dom, _name, _adapter)
 
 
-def build_available_tools_for_chat(
-    opened_packages: List[str],
-    online_executors: List[Dict[str, Any]],
-    skill_overlay_packages: Optional[List[str]] = None,
-    *,
-    user_id: Optional[str] = None,
-    model_id: Optional[str] = None,
-) -> List[Dict[str, Any]]:
-    """
-    构建发给 LLM 的可用工具列表：/tools 导航 + 已打开包内工具（含执行端包按能力过滤）。
-    与 chat 请求中实际使用的逻辑一致，可供测试脚本等复用。
-    skill_overlay_packages：invoke_skill_on_executor 激活的额外包路径，与 opened_packages 合并去重保序。
-    user_id：用于 /tools/skills 中仅读 Redis 的工具（如 list_workspace_skills_on_executor）在「无在线执行端但曾注册设备」时仍可出现。
-    model_id：当前对话模型；用于 read_image 的反向过滤——模型自身支持视觉时把 read_image 摘掉（它自己能看图）。
-      为 None 时不做该过滤（read_image 保留可见），供无模型上下文的诊断/导出路径使用。
-    """
-    # read_image 是根级常驻工具，但仅对「不支持视觉」的模型有意义：视觉模型自己能看图，应摘掉它。
-    _model_is_vision = False
-    if model_id and str(model_id).strip():
-        try:
-            _caps = _get_model_vision_capabilities(str(model_id).strip())
-            _model_is_vision = bool(
-                _caps.get("image_understanding", {}).get("supports")
-                or _caps.get("text_reading", {}).get("supports")
-            )
-        except Exception:
-            _model_is_vision = False
-    union_caps: List[str] = []
-    for ex in online_executors or []:
-        caps = ex.get("capabilities")
-        if isinstance(caps, list):
-            for c in caps:
-                if isinstance(c, str) and c not in union_caps:
-                    union_caps.append(c)
-    merged_opened = _merge_opened_and_skill_overlay(opened_packages, skill_overlay_packages)
-    tool_domains = ["/tools"] + list(merged_opened)
-    available_tools: List[Dict[str, Any]] = []
-    seen_tool_names = set()
-    reg_has_executors = False
-    uid = str(user_id or "").strip()
-    if uid and redis_client_user:
-        try:
-            reg_has_executors = (redis_client_user.scard(f"local_executors:{uid}") or 0) > 0
-        except Exception:
-            reg_has_executors = False
-    for domain in tool_domains:
-        if domain.startswith("/tools/on_executor"):
-            if not online_executors:
-                continue
-        elif domain == "/tools/skills":
-            if not online_executors and not reg_has_executors:
-                continue
-        for tool in get_tools_for_domain(domain):
-            try:
-                tool_name = tool.get("function", {}).get("name")
-            except Exception:
-                tool_name = None
-            if not tool_name or tool_name in seen_tool_names:
-                continue
-            # read_image 仅对非视觉模型出现：视觉模型能直接看图，无需旁路工具。
-            if tool_name == "read_image" and _model_is_vision:
-                continue
-            if domain.startswith("/tools/on_executor") or domain == "/tools/skills":
-                req = LOCAL_TOOL_CAPABILITY_REQUIREMENTS.get(tool_name) or []
-                if req and any(r not in union_caps for r in req):
-                    continue
-            if tool_name == "local_exec_command":
-                tool = _project_local_exec_command_tool_for_caps(tool, union_caps)
-            seen_tool_names.add(tool_name)
-            available_tools.append(tool)
-    return available_tools
 
 
 def get_conversation_cancel_key(user_id: str, conversation_id: str) -> str:
@@ -6153,80 +5733,8 @@ def _parse_iso_datetime(raw_value: Any) -> Optional[datetime]:
     return parsed
 
 
-def _sanitize_skill_source_payload(raw: Any) -> Optional[Dict[str, Any]]:
-    """
-    与 FlopsDesktop/python_core/shared/flops_skill_source.sanitize_skill_source_record 保持语义一致。
-    仅允许 github / clawhub；字段超长截断。
-    """
-    if not isinstance(raw, dict):
-        return None
-    src = str(raw.get("source") or "").strip().lower()
-    if src not in ("github", "clawhub"):
-        return None
-    out: Dict[str, Any] = {"schema_version": 1, "source": src}
-    if isinstance(raw.get("installed_at"), str) and str(raw.get("installed_at") or "").strip():
-        out["installed_at"] = str(raw["installed_at"]).strip()[:80]
-    if isinstance(raw.get("installed_version"), str) and str(raw.get("installed_version") or "").strip():
-        out["installed_version"] = str(raw["installed_version"]).strip()[:200]
-    gh = raw.get("github")
-    if isinstance(gh, dict):
-        url = str(gh.get("url") or "").strip()[:2000]
-        ref = str(gh.get("ref") or "").strip()[:200]
-        gho: Dict[str, str] = {}
-        if url:
-            gho["url"] = url
-        if ref:
-            gho["ref"] = ref
-        if src == "github" and not gho.get("url"):
-            return None
-        if gho:
-            out["github"] = gho
-    ch = raw.get("clawhub")
-    if isinstance(ch, dict):
-        reg = str(ch.get("registry") or "clawhub").strip()[:64] or "clawhub"
-        slug = str(ch.get("slug") or "").strip()[:200]
-        ver = str(ch.get("version") or "").strip()[:200]
-        site = str(ch.get("site") or "").strip()[:500]
-        cho: Dict[str, str] = {"registry": reg}
-        if slug:
-            cho["slug"] = slug
-        if ver:
-            cho["version"] = ver
-        if site:
-            cho["site"] = site
-        if src == "clawhub" and not cho.get("slug"):
-            return None
-        out["clawhub"] = cho
-    if src == "github" and "github" not in out:
-        return None
-    if src == "clawhub" and "clawhub" not in out:
-        return None
-    return out
 
 
-def _normalize_workspace_skills_list(raw: Any) -> List[Dict[str, Any]]:
-    """规范化执行端上报的 workspace_skills（写入 Redis / 注入 runtime）。skill_source 为安装来源缓存，非权威。"""
-    if not isinstance(raw, list):
-        return []
-    out: List[Dict[str, Any]] = []
-    for item in raw:
-        if not isinstance(item, dict):
-            continue
-        slug = str(item.get("skill_slug") or "").strip()
-        if not slug:
-            continue
-        rel = str(item.get("skill_md_relative") or "").strip().replace("\\", "/")
-        desc = str(item.get("description") or "").strip()
-        one: Dict[str, Any] = {"skill_slug": slug}
-        if rel:
-            one["skill_md_relative"] = rel
-        if desc:
-            one["description"] = desc
-        ss = _sanitize_skill_source_payload(item.get("skill_source"))
-        if ss:
-            one["skill_source"] = ss
-        out.append(one)
-    return out
 
 
 def _executor_redis_merge_workspace_skill(
@@ -6305,16 +5813,6 @@ def _executor_redis_remove_workspace_skill(user_id: str, device_id: str, skill_s
         pass
 
 
-def _session_default_device_id_for_prompt(conversation: Dict[str, Any], online_executors: List[Dict[str, Any]]) -> str:
-    """仅用于简报展示：显式默认执行端且仍在线时返回。优先新 key session_default_device_id；旧用户数据回退 session_default_executor_id / active_executor_id。"""
-    if not isinstance(conversation, dict):
-        return ""
-    online_ids = set(_online_executor_device_ids(online_executors))
-    for k in ("session_default_device_id", "session_default_executor_id", "active_executor_id"):
-        sid = str(conversation.get(k) or "").strip()
-        if sid and sid in online_ids:
-            return sid
-    return ""
 
 
 def _list_workspace_skills_payload(
@@ -6484,132 +5982,10 @@ def _executor_result_park_key(task_id: str) -> str:
 _pending_tool_calls_key = pending_tool_calls_key
 
 
-def _format_task_event_as_meta_user_content(event: Dict[str, Any]) -> str:
-    """把执行端送过来的 task_finished payload 渲染成 isMeta user 消息正文。
-    用 Flops 现有 prompt 习惯的【】块 + 缩进键值，不用 XML tag。
-    带 log_tail 的就直接把尾部输出片段附进来，省一次 local_read_file。"""
-    status = str(event.get("status") or "exited")
-    exit_code = event.get("exit_code")
-    runtime = event.get("runtime_seconds")
-    description = (event.get("description") or "").strip()
-    command = (event.get("command") or "").strip()
-    cwd = (event.get("cwd") or "").strip()
-    log_path = (event.get("log_path") or "").strip()
-    log_size = event.get("log_size_bytes")
-    log_tail = event.get("log_tail") or ""
-    log_tail_truncated = bool(event.get("log_tail_truncated"))
-    task_id = (event.get("task_id") or "").strip()
-    device_id = (event.get("device_id") or "").strip()
-    ended_at = (event.get("ended_at") or "").strip()
-
-    lines: List[str] = ["【后台任务完成】"]
-    if description:
-        lines.append(f"- description: {description}")
-    if task_id:
-        lines.append(f"- task_id: {task_id}")
-    lines.append(f"- status: {status}" + (f" (exit_code={exit_code})" if exit_code is not None else ""))
-    if runtime is not None:
-        lines.append(f"- runtime: {runtime}s")
-    if command:
-        cmd_display = command if len(command) <= 240 else command[:237] + "..."
-        lines.append(f"- command: {cmd_display}")
-    if cwd:
-        lines.append(f"- cwd: {cwd}")
-    if log_path:
-        size_hint = f"  ({log_size} bytes)" if isinstance(log_size, int) and log_size > 0 else ""
-        lines.append(f"- log: {log_path}{size_hint}")
-    if device_id:
-        lines.append(f"- device_id: {device_id}")
-    if ended_at:
-        lines.append(f"- ended_at: {ended_at}")
-
-    # 输出片段：log_tail 已经在执行端按 ~2KB 截过；exit_code==0 也保留（成本低、模型偶尔仍想看）。
-    tail_text = log_tail.strip()
-    if tail_text:
-        lines.append("")
-        header = "【输出片段（log 尾部）】" + ("  …前略" if log_tail_truncated else "")
-        lines.append(header)
-        lines.append(tail_text)
-
-    lines.append("")
-    lines.append("完整输出用 local_read_file 读 log 路径（支持 offset/limit 分页）。")
-    return "\n".join(lines)
 
 
-def _drain_pending_task_events_into_messages(
-    user_id: str,
-    conversation_id: str,
-    messages: List[Dict[str, Any]],
-    llm_messages: Optional[List[Dict[str, Any]]] = None,
-    arrival: str = "injection",
-) -> List[Dict[str, Any]]:
-    """从 Redis 队列拿完所有 task_finished，渲染为 isMeta user 消息追加到 messages。
-    可选同时追加进 llm_messages（tool-loop 边界用得到，避免再 rebuild）。
-    arrival：这些事件落进对话时是被卷进一个活跃 run（'injection'，默认）还是它们自己
-    起了一个新 run（'trigger'，自主 run 路径传入）。纯 UI/路由字段，不进 LLM 内容。
-    返回追加的事件列表，便于调用方记日志。"""
-    if not redis_client_user:
-        return []
-    events = drain_pending_task_events(redis_client_user, user_id, conversation_id) or []
-    if not events:
-        return []
-    for ev in events:
-        content = _format_task_event_as_meta_user_content(ev)
-        meta_msg = {
-            "role": "user",
-            "content": content,
-            "isMeta": True,
-            "kind": "task_event",
-            "task_event": ev,  # 完整 payload，UI 可以拿来做轻量样式
-            "arrival": arrival,
-        }
-        messages.append(meta_msg)
-        if llm_messages is not None:
-            llm_messages.append(meta_msg)
-    return events
 
 
-def _drain_pending_user_injections_into_messages(
-    user_id: str,
-    conversation_id: str,
-    messages: List[Dict[str, Any]],
-    llm_messages: Optional[List[Dict[str, Any]]] = None,
-) -> List[Any]:
-    """P2「立刻穿插」：drain 用户穿插队列 → 用当前活 run 的 K_conv 解密 → 作为 role=user /
-    arrival=injection 的真实消息追加（内联进当前 assistant 工作块渲染），agent 下一轮即见。
-    与 task_event injection 同形态（同在 tool-loop 边界 drain），区别是真实用户消息、需解密。"""
-    if not redis_client_user:
-        return []
-    items = drain_user_injections(redis_client_user, user_id, conversation_id) or []
-    if not items:
-        return []
-    kconv = None
-    try:
-        from conversation_system.crypto_context import get_active_kconv
-        kconv = get_active_kconv()
-    except Exception:
-        kconv = None
-    appended: List[Dict[str, Any]] = []
-    for it in items:
-        msg = it
-        if kconv is not None and isinstance(it, dict) and "content_ciphertext" in it:
-            try:
-                from conversation_system.message_crypto import decrypt_message_for_use
-                msg = decrypt_message_for_use(it, kconv)
-            except Exception:
-                msg = it
-        umsg: Dict[str, Any] = {
-            "role": "user",
-            "content": msg.get("content"),
-            "arrival": "injection",
-        }
-        if isinstance(msg.get("metadata"), dict):
-            umsg["metadata"] = msg["metadata"]
-        messages.append(umsg)
-        if llm_messages is not None:
-            llm_messages.append(umsg)
-        appended.append(umsg)
-    return appended
 
 
 def _executor_result_dedup_already_seen(task_id: str) -> bool:
@@ -7813,19 +7189,6 @@ def _valid_skill_overlay_package_path(p: str) -> bool:
     return bool(s.startswith("/tools/") and s != "/tools" and s in TOOL_REGISTRY)
 
 
-def _merge_opened_and_skill_overlay(
-    opened_packages: List[str],
-    overlay: Optional[List[str]],
-) -> List[str]:
-    seen: set[str] = set()
-    out: List[str] = []
-    for p in list(opened_packages or []) + list(overlay or []):
-        ps = str(p or "").strip()
-        if not ps or ps == "/tools" or ps in seen:
-            continue
-        seen.add(ps)
-        out.append(ps)
-    return out
 
 
 def _json_brackets_balanced(s: str) -> bool:

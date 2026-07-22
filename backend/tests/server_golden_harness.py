@@ -330,7 +330,8 @@ async def _amain(args):
                 continue
             record.clear()
             _llm_stub = _ScriptedLLM(spec["scripts"])
-            server._llm_stream_client = _llm_stub
+            import tools.chat_dispatch as _chat_dispatch
+            _chat_dispatch.set_llm_stream_client(_llm_stub)
 
             r = await client.post("/api/conversations", json={},
                                   headers={"X-Flops-Device-Id": DEVICE_ID})
