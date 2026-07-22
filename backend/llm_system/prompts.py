@@ -832,3 +832,20 @@ def format_runtime_context_for_llm(
         lines.append("")
 
     return "\n".join(lines).rstrip()
+
+
+# ── 运行时简报文本（原 server.py，随 driver 收尾战役迁入）──
+_LLM_RUNTIME_GLOSSARY: Dict[str, str] = {
+    "executor": "本地执行端/执行器（桌面端或 headless runtime 注册到服务器的设备）",
+    "executer": "同 executor（用户可能拼写为 executer）",
+    "device_id": "执行端的稳定唯一 ID。用户改设备名（device_name）后它仍然不变；工具参数、跨轮记忆、内部引用一律用它。",
+    "device_name": "执行端的人类可读备注，用户可在 Web 设置 → 可用设备页面随时改，不稳定；仅在面向用户的措辞里用更友好，跨轮引用与工具参数请始终用 device_id。",
+    "session_default_device_id": "当前对话的默认执行端 device_id（仅当已调用 select_default_executor_for_current_session 设置且该端仍在线时有值）。未设置时简报为未选择；多机在线且未设置时须在工具参数中传 device_id。",
+    "executor.cursor.agent": "执行端已安装 Cursor CLI（cursor 在 PATH），可通过 local_cursor_agent 工具在该端运行 Cursor Agent 完成代码级任务。本系统「支持 Cursor」即指有在线执行端具备此能力。",
+    "executor.claude.agent": "执行端已安装 Claude Code CLI（claude 在 PATH），可通过 local_claude_agent 工具在该端运行 Claude Code Agent 完成代码级任务。本系统「支持 Claude Code」即指有在线执行端具备此能力。",
+}
+
+_LLM_EXECUTOR_SELECTION_POLICY: Dict[str, Any] = {
+    "require_device_id_when_multiple_online": True,
+    "notes": "If more than one executor is online and the session default is not set, local_* / install_skill_on_executor / invoke_skill_on_executor must include device_id or call select_default_executor_for_current_session.",
+}
