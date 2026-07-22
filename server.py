@@ -5826,7 +5826,7 @@ from tools.executor_reconcile import (
     should_reconcile_disconnected,
 )
 from routers.admin import _litellm_nonstream_message_content
-from conversation_system.request_intent import Intent as RequestIntent, classify as classify_request_intent
+from conversation_system.request_intent import parse_chat_request
 from conversation_system.request_keys import (
     CryptoStateUnknown,
     KeyUnwrapError,
@@ -12644,46 +12644,29 @@ async def chat_stream(
         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} ========== 收到聊天请求 ==========")
         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 用户ID: {user_id}, 对话ID: {conversation_id}")
 
-        is_chat_v2 = str(http_request.url.path or "").endswith("/chat_v2")
-        raw_client_message = request.get("message")
-        flops_attachment_meta = _extract_flops_attachments_from_raw_message(raw_client_message)
-        flops_refs_meta = _extract_flops_refs_from_request_body(request)
-        message = _normalize_client_chat_message(raw_client_message)
-        regenerate = request.get("regenerate") is True
-        continue_agent = request.get("continue_agent") is True
-        # internal_resume_run_id：仅由 startup recovery sweep 内部直接 await chat_stream(...) 时设置，
-        # 不在 HTTP 上下文出现（外部带也无害——会与 message/regenerate/continue_agent 互斥校验失败）。
-        # 设置时表示「以该 run_id 为身份，从 Redis 当前 messages 状态接着跑 step 循环」。
-        internal_resume_run_id = str(request.get("internal_resume_run_id") or "").strip()
-        internal_resume = bool(internal_resume_run_id) and is_chat_v2
-        # background_trigger：executor 后台任务在 agent 空闲时由 _spawn_background_run 自主 self-call
-        # 触发（不在外部 HTTP 出现）。无新用户消息——触发物是 chat-entry drain 出来的 task_event
-        # （盖 arrival='trigger'）。语义介于 internal_resume 与新消息之间：从 Redis 当前 messages 跑，
-        # 但是一个全新 run（要写 active_chat_v2_run_id + inbox notify，故 != internal_resume）。
-        background_trigger = (request.get("background_trigger") is True) and is_chat_v2
-        # resume_user_interaction：用户回应了挂起的敏感确认/提问后，由 _spawn_user_interaction_resume_run
-        # 自主 self-call 触发（不在外部 HTTP 出现）。语义同 background_trigger（全新 run、无新消息、从
-        # Redis 当前 messages 跑），差别仅在 step-0 不 drain 任务事件，而是检测 pending_user_interaction
-        # 标记、重入那个被挂起的 tool_call 并应用已存回应。
-        resume_user_interaction = (request.get("resume_user_interaction") is True) and is_chat_v2
-        request_device_id = (request.get("device_id") or "").strip()
-        active_device_id = request_device_id or (x_flops_device_id or "").strip()
-        subscribe_only = bool(request.get("subscribe_only"))
-        # 新前端可显式选择思考强度（adaptive / low / medium / high / disabled / enabled / auto）。
-        # 不传 / 传空 / 传 "auto" 都视为 None，server 走 thinking_kwargs_smart 的 auto 分支
-        # —— 这保证老前端不更新也能正常工作。校验在 thinking_kwargs_smart 里做，无效值静默回退 auto。
-        _raw_strength = request.get("thinking_strength")
-        thinking_strength_request: Optional[str] = (
-            str(_raw_strength).strip() if _raw_strength is not None else ""
-        ) or None
-        if thinking_strength_request and thinking_strength_request.lower() == "auto":
-            thinking_strength_request = None
-        run_id_from_client = str(request.get("run_id") or "").strip()
-        replay_from = request.get("replay_from")
-        try:
-            replay_from = int(replay_from) if replay_from is not None else 0
-        except (TypeError, ValueError):
-            replay_from = 0
+        # 请求解析 + 意图判定收拢为一个实体（conversation_system/request_intent.ChatRequest）：
+        # 归一化、七意图判定、组合校验、入站日志全在那边；这里解包成既有局部名供下游沿用
+        #（端点塌缩推进中，下游收敛后解包块随之消失）。
+        _req = parse_chat_request(
+            request, path=str(http_request.url.path or ""), device_header=x_flops_device_id
+        )
+        is_chat_v2 = _req.is_chat_v2
+        raw_client_message = _req.raw_client_message
+        flops_attachment_meta = _req.attachments
+        flops_refs_meta = _req.refs
+        message = _req.message
+        regenerate = _req.regenerate
+        continue_agent = _req.continue_agent
+        internal_resume_run_id = _req.internal_resume_run_id
+        internal_resume = _req.internal_resume
+        background_trigger = _req.background_trigger
+        resume_user_interaction = _req.resume_user_interaction
+        request_device_id = _req.request_device_id
+        active_device_id = _req.active_device_id
+        subscribe_only = _req.subscribe_only
+        thinking_strength_request = _req.thinking_strength
+        run_id_from_client = _req.run_id_from_client
+        replay_from = _req.replay_from
 
         key = f"conversation:{user_id}:{conversation_id}"
         if not redis_client_user.exists(key):
@@ -12746,16 +12729,8 @@ async def chat_stream(
                     raise HTTPException(status_code=400, detail=str(e))
                 _kagent_token = set_active_kagent(_kagent_bytes)
 
-        _msg_nonempty = (
-            _client_chat_message_nonempty(message)
-            or bool(flops_attachment_meta)
-            or bool(flops_refs_meta)
-        )
-        # 意图判定收在一处（见 conversation_system/request_intent）——此前是一个五项
-        # 布尔式，加一种意图就要回去检查每一处条件式有没有漏掉它。
-        _intent = classify_request_intent(
-            request, is_chat_v2=is_chat_v2, message_nonempty=bool(_msg_nonempty)
-        )
+        _msg_nonempty = _req.msg_nonempty
+        _intent = _req.intent
         if not _intent.starts_execution:
             run = await _chat_v2_get_run(user_id, conversation_id, run_id_from_client)
             if run is None:
@@ -12796,63 +12771,11 @@ async def chat_stream(
                 },
             )
 
-        if not regenerate and not continue_agent and not internal_resume and not background_trigger and not resume_user_interaction and not _msg_nonempty:
-            logger.warning(f"[{request_id}] {get_time_offset(request_start_time)} 消息为空，返回400错误")
-            raise HTTPException(status_code=400, detail="Message is required")
+        # 组合合法性（400 序列与文案在 ChatRequest.validate，逐条与历史内联同序同文）
+        _req.validate()
+        _req.log_user_message(logger, f"[{request_id}] {get_time_offset(request_start_time)} ")
 
-        if background_trigger and (regenerate or continue_agent or internal_resume or _msg_nonempty or bool(flops_attachment_meta) or bool(flops_refs_meta) or subscribe_only):
-            raise HTTPException(
-                status_code=400,
-                detail="background_trigger cannot combine with message, attachments, regenerate, continue_agent, internal_resume, or subscribe_only",
-            )
 
-        if resume_user_interaction and (regenerate or continue_agent or internal_resume or background_trigger or _msg_nonempty or bool(flops_attachment_meta) or bool(flops_refs_meta) or subscribe_only):
-            raise HTTPException(
-                status_code=400,
-                detail="resume_user_interaction cannot combine with message, attachments, regenerate, continue_agent, internal_resume, background_trigger, or subscribe_only",
-            )
-
-        if internal_resume and (regenerate or continue_agent or _msg_nonempty or bool(flops_attachment_meta) or bool(flops_refs_meta) or subscribe_only):
-            raise HTTPException(
-                status_code=400,
-                detail="internal_resume_run_id cannot combine with message, attachments, regenerate, continue_agent, or subscribe_only",
-            )
-
-        if continue_agent and (regenerate or _msg_nonempty or bool(flops_attachment_meta) or bool(flops_refs_meta) or subscribe_only):
-            raise HTTPException(
-                status_code=400,
-                detail="continue_agent cannot combine with message, attachments, subscribe_only, or regenerate",
-            )
-
-        if regenerate and raw_client_message is not None and not _msg_nonempty:
-            raise HTTPException(status_code=400, detail="Edited message cannot be empty")
-
-        if isinstance(message, list):
-            _n_img = sum(1 for p in message if isinstance(p, dict) and p.get("type") == "image_url")
-            if _n_img > _chat_multimodal_max_images():
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"单条消息图片数量超过上限（最多 {_chat_multimodal_max_images()} 张）",
-                )
-
-        if not regenerate and not continue_agent:
-            if isinstance(message, str):
-                _prev = message[:100] + ("..." if len(message) > 100 else "")
-                logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 用户消息: {_prev}")
-                logger.info(f"[{request_id}] {get_time_offset(request_start_time)} [用户消息全文]\n{message}")
-            else:
-                _txt = _extract_text_from_message_content(message)
-                _prev = _txt[:100] + ("..." if len(_txt) > 100 else "")
-                _nimg = sum(
-                    1 for p in message if isinstance(p, dict) and p.get("type") == "image_url"
-                )
-                logger.info(
-                    f"[{request_id}] {get_time_offset(request_start_time)} 用户消息(多模态): {_prev or '(无文字)'} 含图 {_nimg} 张"
-                )
-                logger.info(
-                    f"[{request_id}] {get_time_offset(request_start_time)} [用户消息 multimodal 共 {len(message)} 段]"
-                )
-        
         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 装载会话（runtime.load_session → FlopsDatabase，SQLite source-of-truth）")
         # Run 统一：会话装载走内核 load_session（Database 细粒度原语组装）。底层读与
         # 旧 load_merged_conversation 同源（hybrid_store），解密沿用请求段设好的
