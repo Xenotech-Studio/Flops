@@ -123,9 +123,13 @@ class Session:
         声明标志，可杜绝「标志与状态不一致」这类 bug。
 
         带 tool_calls 的助手轮不算「未完的回复」—— 那是等待工具结果的中间态，
-        它的下一步是执行工具，不是续写正文。
+        它的下一步是执行工具，不是续写正文。尾部的**伴随元消息**
+        （:meth:`is_companion`）不参与判定 —— 它们附着于更早的发言。
         """
-        m = self.last
+        i = len(self.messages) - 1
+        while i >= 0 and self.is_companion(self.messages[i]):
+            i -= 1
+        m = self.messages[i] if i >= 0 else None
         return bool(
             isinstance(m, dict)
             and m.get("role") == "assistant"
