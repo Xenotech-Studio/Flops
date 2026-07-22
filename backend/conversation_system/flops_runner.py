@@ -66,6 +66,7 @@ from flops_agent.execution import RunStatus
 from flops_agent.executor import ToolContext
 from flops_agent.hooks import (
     InteractionAction,
+    InteractionPlan,
     NoOpHooks,
     StepAction,
     StepPlan as _LegacyStepPlan,
@@ -75,6 +76,7 @@ from flops_agent.hooks import (
 from usage_system.metering import (
     build_llm_call_meta,
     extract_context_cache_stats_from_usage,
+    parse_usage_from_chunk_or_response,
 )
 from flops_agent.loop import (
     _STREAM_END,
@@ -311,6 +313,192 @@ class FlopsRunner(Runner):
             s["bridge_subagent_ctx"] = None
         return result
 
+    async def _h_on_chunk(self, chunk, ctx) -> None:
+        """原始 chunk：计时打点 / usage 捕获 / 正文累积 / TTS 喂流。"""
+        s = ctx.scratch
+        mark = s.get("mark_timing")
+        timings = s.get("step_timings") or {}
+        timing_on = bool(s.get("timing_enabled"))
+
+        delta = chunk.choices[0].delta if (getattr(chunk, "choices", None)) else None
+        has_think = bool(delta is not None and (
+            getattr(delta, "reasoning_content", None) or getattr(delta, "thinking", None)
+            or getattr(delta, "reasoning", None)))
+        has_text = bool(delta is not None and getattr(delta, "content", None))
+        has_tool = bool(delta is not None and getattr(delta, "tool_calls", None))
+
+        # 首 token 打点 + timings_stream staging
+        if not s.get("_ts_first_chunk_marked") and (has_think or has_text):
+            s["_ts_first_chunk_marked"] = True
+            if mark:
+                mark("first_stream_chunk")
+                if has_think:
+                    mark("first_thinking_chunk")
+                if has_text:
+                    mark("first_text_chunk")
+            if timing_on:
+                s["timings_stream"] = {
+                    k: timings[k]
+                    for k in ("completion_kw_built", "llm_call_start", "llm_call_await_start",
+                              "first_stream_chunk", "first_thinking_chunk", "first_text_chunk")
+                    if k in timings
+                }
+        # 真实 TTFT：跳过 role-only 空开场帧
+        if delta is not None and not s.get("_ts_substantive_marked") and (has_think or has_text or has_tool):
+            s["_ts_substantive_marked"] = True
+            if mark:
+                mark("first_substantive_chunk")
+
+        # usage / finish_reason —— 只存在于原始 chunk，进不了事件流，故需本 seam
+        raw_usage = getattr(chunk, "usage", None)
+        if raw_usage is None and isinstance(chunk, dict):
+            raw_usage = chunk.get("usage")
+        if raw_usage is not None:
+            s["_last_stream_usage_raw"] = raw_usage
+        parsed_usage = parse_usage_from_chunk_or_response(chunk)
+        if parsed_usage:
+            s["_last_step_usage"] = parsed_usage
+        if getattr(chunk, "choices", None):
+            fr = getattr(chunk.choices[0], "finish_reason", None)
+            if fr:
+                s["_stream_finish_reason"] = fr
+
+        if has_text:
+            txt = delta.content
+            logger.info(
+                f"[{ctx.request_id}] [TEXT流式] "
+                f"{(txt or '').replace(chr(13), chr(92) + 'r').replace(chr(10), chr(92) + 'n')}"
+            )
+            s["assistant_message"] = (s.get("assistant_message") or "") + txt
+            if s.get("reasoning_started_ts") is not None and s.get("reasoning_ended_ts") is None:
+                s["reasoning_ended_ts"] = time.monotonic()
+            if not s.get("_timing_final_staged"):
+                s["_timing_final_staged"] = True
+                if mark:
+                    mark("first_text_ms")
+                if timing_on and "first_text_ms" in timings:
+                    ft = {
+                        k: timings[k]
+                        for k in ("completion_kw_built", "llm_call_start", "llm_call_await_start",
+                                  "first_stream_chunk", "first_substantive_chunk", "first_thinking_ms")
+                        if k in timings
+                    }
+                    ft["first_text_ms"] = timings["first_text_ms"]
+                    s["timings_final"] = ft
+            tts = s.get("tts_synth")
+            if tts is not None:
+                try:
+                    tts.feed(txt)
+                except Exception:
+                    pass
+
+        if delta is not None:
+            for attr in ("reasoning_content", "thinking", "reasoning"):
+                rchunk = getattr(delta, attr, None)
+                if isinstance(rchunk, str) and rchunk:
+                    if s.get("reasoning_started_ts") is None:
+                        s["reasoning_started_ts"] = time.monotonic()
+                    if not s.get("_ts_first_thinking_ms_marked"):
+                        s["_ts_first_thinking_ms_marked"] = True
+                        if mark:
+                            mark("first_thinking_ms")
+                    s["reasoning_message_content"] = (s.get("reasoning_message_content") or "") + rchunk
+                    break
+
+        # tool_calls 分片累积：供取消快照复原"打断时已生成到哪"
+        if has_tool:
+            acc = s.setdefault("_accumulated_tool_calls", [])
+            for tc in delta.tool_calls:
+                i = getattr(tc, "index", len(acc))
+                while len(acc) <= i:
+                    acc.append({"id": "", "type": "function", "function": {"name": "", "arguments": ""}})
+                if getattr(tc, "id", None):
+                    acc[i]["id"] = tc.id
+                fn = getattr(tc, "function", None)
+                if fn is not None:
+                    if getattr(fn, "name", None):
+                        acc[i]["function"]["name"] += fn.name
+                    if getattr(fn, "arguments", None):
+                        acc[i]["function"]["arguments"] += fn.arguments
+
+    async def _h_before_tool(self, call, ctx):
+        """per-slot staging（args 解析/malformed 判定）→ 帧发射层门禁；DENY 槽补帧。"""
+        s = ctx.scratch
+        stage = s.get("stage_tool_slot")
+        i = int(s.get("_dispatch_slot", 0))
+        if stage is not None:
+            stage(i)
+        gate = await self.hooks.before_tool(call, ctx)
+        if gate.action is ToolAction.DENY:
+            # 内联 15542-15586 帧序：DENY 槽同样走 ready(改写后)/executing/tool_start/
+            # 流开启 set{}，内核 DENY 短路不发这些帧 → 在此补齐
+            tcd = s.get("tool_calls_dict") or []
+            _td = tcd[i] if i < len(tcd) else {"function": {}}
+            _name = (_td.get("function") or {}).get("name") or ""
+            _args = (_td.get("function") or {}).get("arguments")
+            _args_text = _args if isinstance(_args, str) else json.dumps(_args, ensure_ascii=False)
+            await ctx.emit(_ev.ToolCallReady(i, _name, _args_text))
+            await ctx.emit(_ev.ToolExecuting(i))
+            await ctx.emit(_ev.ProductEvent('tool_start', {
+                'type': 'tool_start', 'tool_name': _name,
+                'arguments': _args_text, 'index': i,
+            }))
+            await ctx.emit(_ev.ToolResultDelta(i, {'set': {}}))
+        return gate
+
+    async def _h_after_execute(self, call, result, idx, ctx):
+        """ask_user_question 完整 staging（PUI/redis/截断/落库）→ 挂起或 block-wait；
+        敏感命令二次确认同款。staging 闭包与 _stage_ask_user_question/_block_wait
+        仍住在帧发射层（self.hooks），随基类搬迁一起迁入。"""
+        s = ctx.scratch
+        tool_name = call.function.name
+        if (
+            tool_name == "ask_user_question" and isinstance(result, dict)
+            and result.get("status") == "presented"
+            and isinstance(result.get("questions"), list)
+        ):
+            # 与内联 16723 同源：写 aq redis 记录 + PUI 标记 + 尾截断 + 落库 + APNs，
+            # 事件（ask_user_question_required / Suspended）staged 进 aq_events。
+            s["current_tool_result"] = result
+            self.hooks._stage_ask_user_question(ctx, idx, s.get("tool_calls_dict") or [])
+            _suspend_marker = None
+            for _e in s.get("aq_events") or []:
+                if isinstance(_e, _ev.Suspended):
+                    _suspend_marker = _e.marker
+                    continue
+                await ctx.emit(_e)
+            if s.get("aq_suspend"):
+                return InteractionPlan.suspend(_suspend_marker or {
+                    'kind': 'ask_user_question', 'tool_name': 'ask_user_question',
+                    'index': idx, 'done': True,
+                })
+            return InteractionPlan.wait(self.hooks._block_wait(ctx, "ask"))
+        # 敏感命令二次确认：产品 staging（tmp 预放行 / 审核 / 挂起 / 退回重想 / 阻塞等待）。
+        # 不走帧发射层默认：那边会把 staged 的 Suspended 先 emit 一次、循环又发一次。
+        if isinstance(result, dict) and result.get("requires_double_check"):
+            prep = s.get("safety_prepare")
+            if prep is not None:
+                handled, result = await prep(call, result, idx)
+                if not handled:
+                    return InteractionPlan.cont(result)
+                _suspend_marker = None
+                for _e in s.get("safety_review_events") or []:
+                    if isinstance(_e, _ev.Suspended):
+                        _suspend_marker = _e.marker
+                        continue
+                    await ctx.emit(_e)
+                if s.get("safety_suspend"):
+                    return InteractionPlan.suspend(_suspend_marker or {
+                        'kind': 'sensitive_review', 'tool_name': call.function.name,
+                        'index': idx, 'done': True,
+                    })
+                if s.get("safety_rejected"):
+                    return InteractionPlan.cont(s.get("safety_result", result))
+                if s.get("safety_poll") is not None:
+                    return InteractionPlan.wait(self.hooks._block_wait(ctx, "safety"))
+                return InteractionPlan.cont(s.get("safety_result", result))
+        return await self.hooks.after_execute(call, result, idx, ctx)
+
     async def _h_prepare_dispatch(self, tool_calls, ctx):
         """dispatch 改写：静默开包/invoke_skill 前后插 + pre-dispatch save。"""
         stage = ctx.scratch.get("stage_dispatch")
@@ -459,10 +647,9 @@ class FlopsRunner(Runner):
                 # 2) 流解析为结构化事件（产品可改写）
                 acc = _StreamAccumulator()
                 on_event = _hook(hooks, "on_event")
-                on_chunk = _hook(hooks, "on_chunk")
                 async for chunk in stream:
                     # raw-chunk seam：usage / finish_reason / 供应商私有字段 + 延迟打点
-                    await on_chunk(chunk, ctx)
+                    await self._h_on_chunk(chunk, ctx)
                     for e in ctx.drain_events():
                         yield e
                     # 逐 chunk 取消探测：流中途设了取消标记就停，不再排空上游 token
@@ -518,7 +705,7 @@ class FlopsRunner(Runner):
                     yield _ev.Cancelled()
                     return
 
-                gate = await hooks.before_tool(call, ctx)
+                gate = await self._h_before_tool(call, ctx)
                 for event in ctx.drain_events():
                     yield event
 
@@ -543,7 +730,7 @@ class FlopsRunner(Runner):
 
                     # 执行后交互：工具可能要求用户拍板（ask_user_question / 敏感复核）。
                     # 产品要么挂起本轮，要么原地阻塞等待（轮询 + 心跳帧）并解出结果。
-                    plan = await _hook(hooks, "after_execute")(run_call, result, idx, ctx)
+                    plan = await self._h_after_execute(run_call, result, idx, ctx)
                     for event in ctx.drain_events():
                         yield event
                     if plan.action is InteractionAction.SUSPEND:
