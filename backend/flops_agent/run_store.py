@@ -42,6 +42,18 @@ class RunStore(Protocol):
         """被关停/重载打断（非用户取消）：宿主的恢复流程据此找回续跑。"""
         ...
 
+    def request_stop(self, run_id: str) -> None:
+        """（可选）把打断意愿写进共享存储 —— 跨进程与重启窗口存活。
+
+        存储形态（按 run 还是按会话、TTL 多长）是实现的部署事实。未实现此语义的
+        store 仍然合法：打断退化为进程内 ``run.stop()``。"""
+        ...
+
+    def stop_requested(self, run_id: str) -> bool:
+        """（可选）共享存储里是否已有打断意愿。Runtime 的 stop watcher 轮询它并
+        搬成 ``run.stop()``；检查点只读内存标志，不直接触存储。"""
+        ...
+
     def get_meta(self, run_id: str) -> Optional[Any]:
         """run 元信息（owner/session/状态/起止时间…），无则 None。形态由实现定义。"""
         ...

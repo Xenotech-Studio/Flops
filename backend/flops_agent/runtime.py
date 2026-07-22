@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import uuid
 from typing import Any, AsyncIterator, List, Mapping, Optional, Type
 
@@ -29,6 +30,9 @@ from .query import Query
 from .runner import Runner
 from .database import sync_session
 from .session import Session
+
+
+logger = logging.getLogger(__name__)
 
 
 class Runtime:
@@ -182,7 +186,38 @@ class Runtime:
                 self.runs.discard(run)
 
         run.task = asyncio.create_task(_drive())    # type: ignore[attr-defined]
+        self._spawn_stop_watcher(run)
         return run
+
+    #: stop watcher 轮询间隔（秒）——外部「停止」到 run 开始收尾的最大附加延迟。
+    stop_poll_interval: float = 0.5
+
+    def _spawn_stop_watcher(self, run: Run) -> None:
+        """把 store 里的打断意愿搬成 ``run.stop()``（运行监护的一部分）。
+
+        跨进程/跨重启的打断需要共享存储承载意愿，而检查点只读内存标志 ——
+        这个 watcher 就是两者之间的搬运工（原宿主侧 cancel_bridge 的上收）。
+        store 未实现 stop 语义则不起；probe 异常**不视为已打断**（误判会把跑到
+        一半的工作杀掉且不可恢复，漏判只是延迟到下个 tick）。"""
+        probe = getattr(self.run_store, "stop_requested", None)
+        if probe is None:
+            return
+
+        async def _watch() -> None:
+            while not run.done:
+                try:
+                    if probe(run.id):
+                        await run.stop()
+                        return
+                except Exception as e:
+                    logger.warning("stop watcher probe failed (treated as not-stopped): %s", e)
+                try:
+                    await asyncio.wait_for(run.wait(), timeout=self.stop_poll_interval)
+                    return
+                except asyncio.TimeoutError:
+                    pass
+
+        asyncio.create_task(_watch(), name=f"stop-watch:{run.id}")
 
     async def ask(
         self,

@@ -125,6 +125,7 @@ class Run:
         self._status = RunStatus.RUNNING
         self._error: Optional[BaseException] = None
         self._stop_requested = False
+        self._stop_listeners: List[Any] = []
         self._lock = asyncio.Lock()
         self._finished = asyncio.Event()
         self.created_at = time.time()
@@ -323,13 +324,36 @@ class Run:
 
     # ── 打断 ─────────────────────────────────────────────────────────────────
 
+    def on_stop(self, fn: Any) -> None:
+        """注册打断监听器（同步或 async 可调用）。首次 ``stop()`` 生效时逐个调用。
+
+        用途：把「这一轮停了」传播给**在途的**外部执行 —— 检查点轮询只能在边界
+        停下，正在跑的长工具（如宿主执行端上的子进程）需要有人当场去喊停。
+        监听器异常只记日志，不影响打断本身。已停后再注册立即触发。"""
+        if self._stop_requested:
+            self._fire_stop_listener(fn)
+            return
+        self._stop_listeners.append(fn)
+
+    def _fire_stop_listener(self, fn: Any) -> None:
+        try:
+            result = fn()
+            if asyncio.iscoroutine(result):
+                asyncio.ensure_future(result)
+        except Exception:
+            logger.exception("run stop listener failed run=%s", self.id)
+
     async def stop(self) -> None:
         """请求打断。
 
         **只置标志，不强杀** —— 执行方会在下一个检查点看到并正常收尾（落库、
-        发终止事件）。强杀会留下半截状态，那正是要避免的。
-        """
+        发终止事件）。强杀会留下半截状态，那正是要避免的。幂等；首次生效时
+        触发 ``on_stop`` 监听器（传播到在途外部执行）。"""
+        if self._stop_requested:
+            return
         self._stop_requested = True
+        for fn in self._stop_listeners:
+            self._fire_stop_listener(fn)
 
     def __repr__(self) -> str:
         return (f"<Run {self.id} session={self.session_id} {self._status.value} "
