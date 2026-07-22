@@ -128,6 +128,75 @@ def resolve_key(
     return unwrap_key(wire_b64, label=label, decrypt=decrypt)
 
 
+def unwrap_request_keys(
+    *,
+    conv_raw_meta: Any,
+    body: dict,
+    internal_resume: bool,
+    load_agent_raw: Callable[[str], Any],
+    log,
+    log_prefix: str = "",
+    mark_kconv_ready: Callable[[], None] = lambda: None,
+) -> Tuple[Optional[bytes], Optional[bytes], Any, Any]:
+    """一次 chat 请求的密钥解包编排：判断对话/bound agent 是否加密 → 解包 → 放进
+    contextvar。返回 ``(k_conv, k_agent, kconv_token, kagent_token)``，未加密的位为 None。
+
+    ``internal_resume``（恢复流程 self-call）body 里没有 wire —— 上一进程把密钥暂存进
+    kernel keystash，恢复流程已取出 set 进 contextvar，此处复用。判断不出加密状态抛 503、
+    解包失败抛 400（直接 HTTPException，与内联时代码同文案同码）。
+    """
+    from fastapi import HTTPException
+
+    from data_crypto.transport import decrypt_with_transport_priv
+
+    from .crypto_context import (
+        get_active_kagent, get_active_kconv, set_active_kagent, set_active_kconv,
+    )
+
+    kconv_bytes: Optional[bytes] = None
+    kagent_bytes: Optional[bytes] = None
+    kconv_token = None
+    kagent_token = None
+
+    try:
+        conv_encrypted, bound_agent_id = conversation_crypto_state(conv_raw_meta)
+    except CryptoStateUnknown as e:
+        log.error(f"{log_prefix}无法确认对话加密状态: {e}")
+        raise HTTPException(status_code=503, detail=f"无法确认对话加密状态，请重试：{e}")
+    if conv_encrypted:
+        try:
+            kconv_bytes = resolve_key(
+                label="K_conv",
+                wire_b64=body.get("k_conv_wire"),
+                existing=get_active_kconv() if internal_resume else None,
+                decrypt=decrypt_with_transport_priv,
+            )
+        except KeyUnwrapError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        kconv_token = set_active_kconv(kconv_bytes)
+    mark_kconv_ready()
+
+    # K_agent 与 K_conv 独立：per-agent 长期密钥，多场对话共用同一把。
+    if bound_agent_id:
+        try:
+            agent_encrypted = agent_is_encrypted(load_agent_raw(bound_agent_id))
+        except CryptoStateUnknown as e:
+            log.error(f"{log_prefix}无法确认 agent 加密状态: {e}")
+            raise HTTPException(status_code=503, detail=f"无法确认 agent 加密状态，请重试：{e}")
+        if agent_encrypted:
+            try:
+                kagent_bytes = resolve_key(
+                    label="K_agent",
+                    wire_b64=body.get("k_agent_wire"),
+                    existing=get_active_kagent() if internal_resume else None,
+                    decrypt=decrypt_with_transport_priv,
+                )
+            except KeyUnwrapError as e:
+                raise HTTPException(status_code=400, detail=str(e))
+            kagent_token = set_active_kagent(kagent_bytes)
+    return kconv_bytes, kagent_bytes, kconv_token, kagent_token
+
+
 __all__ = [
     "KeyUnwrapError",
     "CryptoStateUnknown",
@@ -136,4 +205,5 @@ __all__ = [
     "agent_is_encrypted",
     "unwrap_key",
     "resolve_key",
+    "unwrap_request_keys",
 ]

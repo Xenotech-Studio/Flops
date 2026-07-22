@@ -176,3 +176,36 @@ def send_queue_trigger_sse(umsg):
         )
         + "\n\n"
     )
+def drain_task_events_at_chat_entry(
+    *,
+    user_id: str,
+    conversation_id: str,
+    messages: List[Dict[str, Any]],
+    conversation: Dict[str, Any],
+    store,
+    resume_user_interaction: bool,
+    background_trigger: bool,
+    log_prefix,
+) -> None:
+    """chat 入口 drain 后台任务完成事件：上一回合以来累积的所有 task_finished 按发生顺序
+    变为 isMeta user 消息追加进 messages，模型下一次 LLM call 即可看到；有增量才落库。
+
+    resume_user_interaction 跳过：要保住 messages 尾部那条带未应答 tool_calls 的 assistant
+    消息（step-0 重入据此定位），task 事件留到工具循环边界再 drain。自主 run
+    （background_trigger）：这些 task_event 自己起了 run → arrival=trigger；普通请求里
+    它们被卷进用户/续跑的 run → injection（默认）。"""
+    from datetime import datetime
+
+    try:
+        drained = [] if resume_user_interaction else _drain_pending_task_events_into_messages(
+            user_id, conversation_id, messages,
+            arrival="trigger" if background_trigger else "injection",
+        )
+        if drained:
+            conversation["messages"] = messages
+            conversation["updated_at"] = datetime.now().isoformat()
+            store.save(user_id, conversation_id, conversation)
+            logger.info(f"{log_prefix()}drained {len(drained)} task_event(s) at chat entry")
+    except Exception as e:
+        logger.warning(f"{log_prefix()}drain task_events at chat entry failed: {e}")
+
