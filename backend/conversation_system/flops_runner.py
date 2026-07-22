@@ -61,7 +61,7 @@ import logging
 import time
 import uuid
 from datetime import datetime
-from typing import Any, AsyncIterator, Dict, List, Optional
+from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
 
 import app_state
 
@@ -694,12 +694,8 @@ class FlopsRunner(Runner):
         self.primary_tok: Any = None
         self.tools_tok: Any = None
         self.stream_initial_title: Any = None
-        self.session_log_file: Any = None
-        self.session_log_var: Any = None
-        self.sse_serialize: Any = None
+        self._session_log: Any = None
         self.max_steps = -1
-        self.prelude_chunks: Any = None
-        self.run_teardown: Any = None
         # ── 每步 LLM 流累积态（_k_prepare_step 每步复位）─────────────────
         self.assistant_message = ""
         self.reasoning_message_content = ""
@@ -860,10 +856,21 @@ class FlopsRunner(Runner):
         序列化 emit → finally 先 tts 收尾、再 ``run.finish()``、再 teardown ——
         SIGTERM cancel 路径下 finish 内的 await 再抛 CancelledError 时 teardown
         不执行（密钥登记留给 recovery，设计如此，勿对 BaseException 强行兜底）。"""
+        self._bind_request_facts()
+        # 服务端驱动 TTS：本 run 的合成器（懒启动；无音频订阅者 / 未配置 / 出错则
+        # 自停用，绝不连火山也绝不触碰 LLM 生成）。feed()/finish() 同步非阻塞。
         try:
-            for _pc in (self.prelude_chunks or []):
+            from tts_system.audio_broker import make_run_synthesizer
+            self.tts_synth = make_run_synthesizer(
+                self.user_id, self.conversation_id, self.chat_run_id,
+                k_conv=(self.keys or {}).get("k_conv"),
+            )
+        except Exception:
+            self.tts_synth = None
+        try:
+            for _pc in self._prelude_frames():
                 await self.emit(_pc)
-            async for _chunk in self.sse_serialize(self._generate_events()):
+            async for _chunk in _sse_serializer(self._generate_events()):
                 await self.emit(_chunk)
         except Exception as exc:
             fallback = f"data: {json.dumps({'content': '', 'error': str(exc), 'done': True})}\n\n"
@@ -877,8 +884,7 @@ class FlopsRunner(Runner):
                 except Exception:
                     pass
             await self.run.finish()
-            if self.run_teardown is not None:
-                await self.run_teardown()
+            await self._teardown_run()
         return RunStatus.DONE
 
     def _derive_wire_tail_placeholder(self) -> bool:
@@ -1178,11 +1184,9 @@ class FlopsRunner(Runner):
             ))
         finally:
             reset_conversation_usage_tracker(_usage_ctx_token)
-            if self.session_log_var is not None:
-                self.session_log_var.set(None)
-            if self.session_log_file is not None:
+            if getattr(self, "_session_log", None) is not None:
                 try:
-                    self.session_log_file.close()
+                    self._session_log.close()
                 except Exception:
                     pass
             _llm_proxy_ctx.__exit__(None, None, None)
@@ -2000,53 +2004,40 @@ class FlopsRunner(Runner):
 
     # ── 请求装配（原 _build_chatv2_driver 工厂；闭包已全部转正为上面的方法）────
 
-    def attach_chat_request(
-        self,
-        *,
-        background_trigger,
-        max_steps,
-        prelude_chunks=None,
-        primary_tok=None,
-        run_teardown=None,
-        session_log_file=None,
-        session_log_var=None,
-        sse_serialize=None,
-        _tts_synth,
-        active_device_id,
-        chat_run_id,
-        client_ip,
-        continue_agent,
-        conversation,
-        conversation_id,
-        flops_auth,
-        key,
-        messages,
-        regenerate,
-        request,
-        request_start_time,
-        resume_user_interaction,
-        thinking_strength_request,
-        usage_stats_at_request_start,
-        user_id,
-    ):
-        """把一次 chat 请求的请求级依赖装上本轮 Runner 实例。
+    def _bind_request_facts(self) -> None:
+        """自绑本轮请求级事实 —— 端点不再向 Runner 递任何装配参数（attach 消亡）。
 
-        原 _build_chatv2_driver 工厂：闭包体已全部转正为 drv_* 方法
-        （状态在 self 上），工厂只剩这份参数装配。返回
-        (llm_client, executor_adapter) —— 交给 AgentLoop 的两个 seam 实现。
-        """
+        身份自内核实体（session / run），请求事实自 ``self.context``（即 ChatRequest，
+        经 ``runtime.start(context=req)`` 透传），其余当场衍生。"""
+        req = self.context
+        self.request_id = req.request_id
+        self.request_start_time = req.received_at
+        self.user_id = self.session.owner_id
+        self.conversation_id = self.session.session_id
+        self.chat_run_id = self.run.id if self.run is not None else ""
+        self.conv_key = f"conversation:{self.user_id}:{self.conversation_id}"
+        self.chat_messages = self.session.messages
+        # conversation 视图：端点已把 session.meta 作为唯一 meta（含 messages 键）；
+        # 彻底消灭 conversation 名字是 §5 第 4 步（殿后）。
+        self.conversation = self.session.meta
+        self.request_body = req.body
+        self.client_ip = req.client_ip
+        self.flops_auth = req.authorization
+        self.active_device_id = req.active_device_id
+        self.regenerate = req.regenerate
+        self.continue_agent = req.continue_agent
+        self.resume_user_interaction = req.resume_user_interaction
+        self.background_trigger = req.background_trigger
+        self.thinking_strength_request = req.thinking_strength
+        self.max_steps = getattr(self.runtime, "max_steps", -1)
+        self.usage_stats_at_request_start = self.conversation.get("usage_stats")
         self.ask_poll = self.drv_ask_poll
         self.ask_timeout_result = {
             "success": False, "status": "timeout", "questions": None,
             "error": "用户未在规定时间内做出选择",
             "agent_hint": "提问超时：用户未点选，**不代表拒绝**。可向用户说明并询问是否继续；不要替用户猜答案。",
         }
-        self.chat_run_id = chat_run_id
-        self.conversation = conversation
-        self.request_start_time = request_start_time
-        # 计时器完全在 Runner 内（用户定界）：诊断刻度零点 = 本轮装配时刻；
-        # ttft/thinking/text 三个派生口径全是打点差值，不受零点影响。
-        # 端点阶段的三个旧打点（kconv_ready/load_done/flowdoc_save_done）随之消亡。
+        # 计时器完全在 Runner 内：诊断刻度零点 = 本轮起跑时刻；三个派生口径全是差值。
         _tl = RunTimeline(enabled=True)
         self.timeline = _tl
         self.mark_timing = _tl.mark
@@ -2055,27 +2046,44 @@ class FlopsRunner(Runner):
         self.compute_ttft_ms = _tl.ttft_ms
         self.compute_thinking_ms = _tl.thinking_ms
         self.compute_text_generation_ms = _tl.text_generation_ms
-        self.tts_synth = _tts_synth
-        self.thinking_strength_request = thinking_strength_request
-        self.user_id = user_id
-        self.conversation_id = conversation_id
-        self.conv_key = key
-        self.chat_messages = messages
-        self.client_ip = client_ip
-        self.active_device_id = active_device_id
-        self.regenerate = regenerate
-        self.continue_agent = continue_agent
-        self.resume_user_interaction = resume_user_interaction
-        self.background_trigger = background_trigger
-        self.request_body = request
-        self.flops_auth = flops_auth
-        self.usage_stats_at_request_start = usage_stats_at_request_start
-        self.max_steps = max_steps
-        self.prelude_chunks = prelude_chunks
-        self.run_teardown = run_teardown
-        self.session_log_file = session_log_file
-        self.session_log_var = session_log_var
-        self.sse_serialize = sse_serialize
+        self._session_log = (
+            _session_log_opener(self.user_id, self.conversation_id)
+            if _session_log_opener is not None else None
+        )
+
+    def _prelude_frames(self) -> List[str]:
+        """订阅流首帧（原 server 侧 helper 收编）。普通 run：v2_run（可重连的
+        run_id；旧前端忽略未知事件类型）。reload 续跑：v2_step_rollback —— buffer
+        里可能有上一进程未写完的 partial content，前端应清空未 step_complete 的
+        partial chunks 避免重跑后拼接重复。"""
+        rid = self.chat_run_id
+        if self.context is not None and self.context.internal_resume:
+            return [
+                f"data: {json.dumps({'type': 'v2_step_rollback', 'run_id': rid, 'reason': 'reload_resume'}, ensure_ascii=False)}\n\n"
+            ]
+        return [
+            f"data: {json.dumps({'type': 'v2_run', 'run_id': rid, 'done': False, 'server_version': _server_version})}\n\n"
+        ]
+
+    async def _teardown_run(self) -> None:
+        """历史 _v2_worker finally 的后半段（run.finish() 之后）：清 active run 指针
+        + 内存密钥登记 + keystash 暂存。SIGTERM cancel 路径下 finish 内的 await 再抛
+        CancelledError → 本方法不执行 —— 密钥登记留给 recovery，设计如此，勿对
+        BaseException 强行兜底。"""
+        rid = self.chat_run_id
+        if _active_run_cleaner is not None:
+            await _active_run_cleaner(self.user_id, self.conversation_id, rid)
+        inflight_run_keys.pop(rid, None)
+        keys = self.keys or {}
+        if keys.get("k_conv") is not None or keys.get("k_agent") is not None:
+            try:
+                from data_crypto import keystash as _keystash
+                if keys.get("k_conv") is not None:
+                    _keystash.evict(f"kconv:{rid}")
+                if keys.get("k_agent") is not None:
+                    _keystash.evict(f"kagent:{rid}")
+            except Exception:
+                pass
 
 
     # ── 已迁入的钩子体（Run 统一第 8 步：逐条从 _FlopsRunHooks 搬来）────────
@@ -3302,6 +3310,42 @@ class FlopsRunner(Runner):
 
 
 __all__ = ["FlopsRunner"]
+
+# 进行中 run 的 K_conv / K_agent 暂存（仅进程内存，run_id -> (kconv, kagent)）。
+# 设计：加密对话的密钥运行期一律不进 keystash，只在宿主 SIGTERM 早期 wrapper 里把
+# 这张表 flush 进 keystash 供新进程 recovery take。模块内存而非 Run 字段：续起 run
+# 在前奏（load+解密）阶段还没有 Run 对象，且 SIGTERM 时 worker task 的 contextvar
+# 已不可达。端点在 run_id 确定后登记；run 终态（_teardown_run）/ 续起失败 / 端点
+# 早抛时清理。（原 server._inflight_run_keys 迁入。）
+inflight_run_keys: Dict[str, Tuple[Optional[bytes], Optional[bytes]]] = {}
+
+# 进程级注入（部署事实，startup 一次）：SSE 序列化器 / 版本号 / active-run 指针清理
+# / 会话日志开启器。
+_sse_serializer: Any = None
+_server_version: str = ""
+_active_run_cleaner: Any = None
+_session_log_opener: Any = None
+
+
+def set_sse_serializer(fn: Any) -> None:
+    global _sse_serializer
+    _sse_serializer = fn
+
+
+def set_server_version(v: str) -> None:
+    global _server_version
+    _server_version = str(v or "")
+
+
+def set_active_run_cleaner(fn: Any) -> None:
+    global _active_run_cleaner
+    _active_run_cleaner = fn
+
+
+def set_session_log_opener(fn: Any) -> None:
+    global _session_log_opener
+    _session_log_opener = fn
+
 
 # 执行端在途任务喊停（WS 传输是宿主部署事实）：startup 经 setter 注入。
 # run.stop() 生效时经 Run.on_stop 触发 —— 检查点轮询只能停在边界，用户机器上
