@@ -1901,7 +1901,6 @@ from llm_system.prompts import (
     _LLM_RUNTIME_GLOSSARY,
 )
 from conversation_system.flops_runner import (
-    _build_chatv2_driver,
     set_sidebar_refresh_notifier as _set_flops_runner_sidebar_notifier,
 )
 
@@ -10606,7 +10605,7 @@ async def chat_stream(
             # 与前端手动停止文案一致：须写入 Redis，刷新后仍可见
             _CHAT_INTERRUPT_MARK = "[用户手动打断回复]"
             # 注：每步累积态（assistant_message / reasoning_* / last_call_meta /
-            # final_conversation）已随驱动闭包搬进 _build_chatv2_driver，经 scratch 传递。
+            # final_conversation）已随驱动方法收进 FlopsRunner 实例属性。
 
 
             model_for_user = get_conversation_model(user_id, conversation)
@@ -10717,15 +10716,13 @@ async def chat_stream(
                 )
                 _flops_runner.scratch = _ks
                 _flops_runner.request_id = request_id
-                _k_llm, _k_executor = _build_chatv2_driver(
-                    runner=_flops_runner,
+                _k_llm, _k_executor = _flops_runner.attach_chat_request(
                     _assistant_with_reasoning_ref=_assistant_with_reasoning_ref,
                     _bound_agent=_bound_agent,
                     _compute_text_generation_ms=_tl.text_generation_ms,
                     _compute_thinking_ms=_tl.thinking_ms,
                     _compute_ttft_ms=_tl.ttft_ms,
                     _hooks=_hooks,
-                    _ks=_ks,
                     _mark_timing=_tl.mark,
                     _primary_cc=_primary_cc,
                     _step_timings=_tl.timings,
@@ -10747,7 +10744,6 @@ async def chat_stream(
                     messages=messages,
                     regenerate=regenerate,
                     request=_req.body,
-                    request_id=request_id,
                     request_start_time=request_start_time,
                     resume_user_interaction=resume_user_interaction,
                     thinking_strength_request=thinking_strength_request,
@@ -10795,9 +10791,9 @@ async def chat_stream(
                             "kernel loop 被取消（chat_v2 worker cancel），落打断快照"
                         )
                         try:
-                            # 闭包由 _build_chatv2_driver 写进 scratch，按名取用 ——
-                            # 直接写裸名会 NameError（它定义在另一个函数里），而这里
-                            # 外层还有 except，于是快照会静默不落盘。
+                            # 取消快照现在是 Runner 方法（drv_persist_cancel_snapshot），
+                            # 这里仍经属性引用：裸 runner 可能未 attach（测试/早退），
+                            # 且外层还有 except，直接调用失败会让快照静默不落盘。
                             _snap = _flops_runner.drv_persist_cancel_snapshot
                             if _snap is not None:
                                 _snap()

@@ -59,6 +59,15 @@ def _mk_runner():
     r.scratch = {}
     r.request_id = "r1"
     r._init_chat_state()
+    # drv_* 已从 attach 时注入的闭包转正为类方法：裸 runner 单测仍要求驱动层静默
+    # （旧语义 = 挂载点 None → 调用点 guard 跳过），逐个用实例属性遮蔽。
+    for _n in ("drv_prepare_step", "drv_stage_dispatch", "drv_stage_tool_slot",
+               "drv_post_tool_slot", "drv_finish_tool_step", "drv_finish_run",
+               "drv_persist_cancel_snapshot", "drv_safety_prepare",
+               "drv_apply_resume_user_interaction", "drv_note_run_progress",
+               "drv_task_event_sse", "drv_user_injection_sse",
+               "drv_send_queue_trigger_sse", "drv_try_continue_with_send_queue"):
+        setattr(r, _n, None)
     _CUR_RUNNER = r
     return r
 
