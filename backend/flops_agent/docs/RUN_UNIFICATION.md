@@ -54,7 +54,7 @@
 
 ---
 
-## 待实施设计：请求级装配的消亡（2026-07-23，已按取消内核化后现状更新）
+## 请求级装配的消亡（2026-07-23 设计并实施完毕；第 4 步殿后）
 
 **症状**：伪代码里没有 `_chatv2_runner_factory`，更没有 `_attach_kwargs`。
 终态应是构建期 `runtime.runner = FlopsRunner`（配类，一次），请求期
@@ -89,14 +89,16 @@
 
 **实施四步（每步 golden 双点）**：
 
-1. 常量上收：runtime 单例构建期配 runner=FlopsRunner / coalescer / max_steps；
-   with_overrides 退役；进程服务走注入。工厂只剩 attach；
-2. 内核 start 加 keys/context；定义 ChatTurnContext；attach_chat_request 消亡
-   （runner 在 drive 前从 self.context / self.keys / self.session 自取）；
-   工厂消亡；
-3. 衍生自算入 runner；_inflight_run_keys 迁 conversation_system；
-4. conversation ≡ session.meta 统一（风险最大，殿后）：端点 meta patch 与
-   贡献操作全部改 session 词汇，conversation 复制视图消失。
+1. ✅ 常量上收（`c7e5cf4`）：runtime 构建期配 runner=FlopsRunner / coalescer /
+   max_steps；with_overrides 退役；sse_serializer（lambda 晚绑定保 harness tee）
+   / server_version / active_run_cleaner / session_log_opener 四注入；
+2. ✅ 内核 start(keys/context)（`cc12541`）+ attach/工厂消亡（`c7e5cf4`）：
+   context 就是 ChatRequest，Runner drive 时 _bind_request_facts 自取自算；
+3. ✅ 衍生自算（同 `c7e5cf4`）：TTS 懒建 / prelude 帧 / teardown / usage 快照 /
+   会话日志 / 计时器全入 Runner；inflight_run_keys 迁 flops_runner；
+   conversation ≡ session.meta 先导别名（端点不再复制 meta）；
+4. 🔶 conversation 名字彻底消灭（风险最大，殿后，用户已确认）：端点 meta patch
+   与会话操作全部改 session 词汇。
 
 **待用户拍板的点**（第 1、2 点已消解：title 内核化 + zwsp 自推导 `a5db4fa`；
 计时器 Runner 内部化、pre-start 打点砍掉 `1fbfc73`——context 因此就是
