@@ -25,8 +25,8 @@ import logging
 import re
 import shlex
 import inspect
-from flops_agent.loop import AgentLoop
 from flops_agent import events as _ev
+from conversation_system.flops_runner import FlopsRunner
 from flops_agent.context import AgentContext
 from flops_agent.hooks import (
     AgentHooks, NoOpHooks, ToolGate, ToolAction,
@@ -14715,7 +14715,7 @@ async def chat_stream(
                         + "\n\n"
                     )
 
-                # 工具调用循环（见 README How the system works）— 由内核 AgentLoop.run() 驱动
+                # 工具调用循环（见 README How the system works）— 由 FlopsRunner.run_events() 驱动
                 _max_steps_label = "无限制" if MAX_STEPS < 0 else str(MAX_STEPS)
                 logger.info(
                     f"[{request_id}] {get_time_offset(request_start_time)} 开始工具调用循环，最大步数: {_max_steps_label}"
@@ -14740,9 +14740,8 @@ async def chat_stream(
                     llm_messages=llm_messages,
                 )
 
-                # ══ agent loop：内核 AgentLoop.run() + _FlopsRunHooks（产品中间件全部挂在钩子上）══
-                # 帧序契约由 server_golden_harness --kernel 对 master golden 逐帧比对保障。
-                # flag off 时走下方内联循环，行为零变化。
+                # ══ agent loop：FlopsRunner.run_events()（AgentLoop.run 移植）+ _FlopsRunHooks ══
+                # 帧序契约由 server_golden_harness --check 逐帧比对保障。
                 _ks = agent_ctx.scratch
                 # 产品侧驱动闭包（步准备 / dispatch 改写 / 槽位 staging / 收尾 / 取消快照
                 # / 敏感审核 / 挂起重入…）全部由模块级工厂构造并写进 scratch，钩子按名取用。
@@ -14791,16 +14790,20 @@ async def chat_stream(
                 )
                 logger.info(
                     f"[{request_id}] {get_time_offset(request_start_time)} "
-                    "chat_v2 agent loop 启动（AgentLoop.run + _FlopsRunHooks）"
+                    "chat_v2 agent loop 启动（FlopsRunner.run_events + _FlopsRunHooks）"
                 )
-                _kernel_loop = AgentLoop(
-                    llm=_k_llm,
-                    executor=_k_executor,
-                    hooks=_flops_run_hooks,
-                    max_steps=MAX_STEPS,
-                    context=agent_ctx,
-                    raise_llm_errors=True,
+                # Run 统一第 8 步第一刀：步循环住进产品 FlopsRunner（AgentLoop.run 的
+                # 忠实移植），钩子调用点自此可逐条换成 Runner 方法体（每换一条跑 golden）。
+                _flops_runner = FlopsRunner(
+                    runtime=_chatv2_kernel_runtime,
+                    session=_KernelSession(conversation_id, owner_id=user_id),
+                    query=None,
+                    run=_krun_ref.get("run"),  # 旧版直连 SSE 路径为 None：run_events 不触 self.run
                 )
+                # 基座 runtime 上没有 product_* 属性：钩子对象 / scratch / request_id 直挂
+                _flops_runner.hooks = _flops_run_hooks
+                _flops_runner.scratch = _ks
+                _flops_runner.request_id = request_id
 
                 async def _k_cancel_check() -> bool:
                     # 打断意愿两个入口：内核 run.stop()（统一入口，Run 统一第 6 步起）
@@ -14812,7 +14815,13 @@ async def chat_stream(
                     return is_conversation_cancelled(user_id, conversation_id)
 
                 try:
-                    async for _kev in _kernel_loop.run(cancel_check=_k_cancel_check):
+                    async for _kev in _flops_runner.run_events(
+                        llm=_k_llm,
+                        executor=_k_executor,
+                        context=agent_ctx,
+                        cancel_check=_k_cancel_check,
+                        max_steps=MAX_STEPS,
+                    ):
                         if isinstance(_kev, _ev.LoopFinished):
                             try:
                                 _kev.send_queue_pending = (
