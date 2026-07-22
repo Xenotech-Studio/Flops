@@ -53,7 +53,6 @@ from conversation_system.chatv2_run import set_run_store as _set_chatv2_run_stor
 from conversation_system.kernel_chatv2 import KernelChatV2Run as _ChatV2Run, PersistingChatV2Coalescer
 from flops_agent.runtime import Runtime as _KernelRuntime
 from flops_agent.runner import Runner as _KernelRunner
-from flops_agent.session import Session as _KernelSession
 from flops_agent.execution import RunStatus as _KernelRunStatus
 from conversation_system.flops_database import FlopsDatabase
 from flops_agent.conversation_store import ConversationStore
@@ -4133,6 +4132,8 @@ def startup_event():
     _kernel_database = FlopsDatabase(
         redis_client_user, merge_root_meta=_merge_conv_meta_from_redis_meta_key
     )
+    # chat_v2 基座 runtime 接上 Database：chat_stream 前奏经 runtime.load_session 装载会话。
+    _chatv2_kernel_runtime.database = _kernel_database
     # 屏蔽部分路径的 Uvicorn 访问日志（local_executor 心跳、/api/llm/v1 LiteLLM 网关等）
     uvicorn_access = logging.getLogger("uvicorn.access")
     uvicorn_access.addFilter(_SuppressNoisyUvicornAccessLog())
@@ -12868,15 +12869,28 @@ async def chat_stream(
                     f"[{request_id}] {get_time_offset(request_start_time)} [用户消息 multimodal 共 {len(message)} 段]"
                 )
         
-        logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 从 hybrid_store 加载对话数据（SQLite source-of-truth）")
-        # to_thread：SQLite 扫描 + 全量解密（2600 条约 360ms）原本同步阻塞事件循环，
-        # 并发请求时会卡住其它流的 SSE。丢线程池后单请求延迟不变、但不再独占循环。
-        # contextvars（K_conv/K_agent）由 asyncio.to_thread 自动 copy_context → 解密照常。
-        conversation = await asyncio.to_thread(
-            hybrid_store.load_merged_conversation, redis_client_user, user_id, conversation_id
+        logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 装载会话（runtime.load_session → FlopsDatabase，SQLite source-of-truth）")
+        # Run 统一：会话装载走内核 load_session（Database 细粒度原语组装）。底层读与
+        # 旧 load_merged_conversation 同源（hybrid_store），解密沿用请求段设好的
+        # K_conv contextvar（FlopsDatabase 环境取钥）。
+        # to_thread：SQLite 扫描 + 全量解密（2600 条约 360ms）不占事件循环，
+        # contextvars 由 to_thread 自动 copy_context。
+        # 与旧行为的一处有意差异：meta 在装载时即并入根 key 手术字段
+        # （merge_root_meta），run-scoped 镜像字段从此整个请求期与根 key 精确一致
+        # （旧行为是各保存点前才并入；并入逻辑同一份，只是提前）。
+        _ksession = await asyncio.to_thread(
+            _chatv2_kernel_runtime.load_session,
+            conversation_id,
+            owner_id=user_id,
+            # 显式传钥（伪代码形态 keys=request_keys）；contextvar 环境仍在（本请求
+            # 其余读写路径继续用），两者同一把 K_conv。
+            keys={"k_conv": _kconv_bytes} if _kconv_bytes is not None else None,
+            create_if_missing=False,
         )
-        if not conversation:
+        if _ksession is None or not _ksession.meta:
             raise HTTPException(status_code=404, detail="Conversation not found")
+        conversation = dict(_ksession.meta)
+        conversation["messages"] = _ksession.messages
         _mark_timing("load_done")
         # 本条请求开始前的累计 token（本请求结束后会与 usage_session 合并写入 usage_stats）
         usage_stats_at_request_start = conversation.get("usage_stats")
@@ -13791,7 +13805,7 @@ async def chat_stream(
                 # 忠实移植），钩子调用点自此可逐条换成 Runner 方法体（每换一条跑 golden）。
                 _flops_runner = FlopsRunner(
                     runtime=_chatv2_kernel_runtime,
-                    session=_KernelSession(conversation_id, owner_id=user_id),
+                    session=_ksession,
                     query=None,
                     run=_krun_ref.get("run"),  # 旧版直连 SSE 路径为 None：run_events 不触 self.run
                 )
@@ -13958,9 +13972,7 @@ async def chat_stream(
                 # start() 内无 await：Run 构造（含 coalescer 工厂的 create_run 落盘）与
                 # 注册在同一同步段完成，驱动任务在下一个 await 点才开始跑 —— registry
                 # 先于任何可观察副作用，与历史「先注册再 spawn worker」的保护序一致。
-                run = _pipe_runtime.start(
-                    _KernelSession(conversation_id, owner_id=user_id), None, run_id=run_id
-                )
+                run = _pipe_runtime.start(_ksession, None, run_id=run_id)
                 run.user_id = user_id
                 run.conversation_id = conversation_id
                 _krun_ref["run"] = run
