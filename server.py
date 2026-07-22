@@ -5324,15 +5324,11 @@ _CHATV2_RELOAD_PENDING_CHUNK = (
 #（内核 flops_agent.execution.Run 的产品子类）。store 仍经 set_run_store(_chatv2_store)
 # 注入（见 startup），由 PersistingChatV2Coalescer 落盘。此处仅保留使用点。
 
-_chat_v2_runs: Dict[Tuple[str, str, str], _ChatV2Run] = {}
-_chat_v2_latest_run: Dict[Tuple[str, str], str] = {}
-_chat_v2_lock = asyncio.Lock()
-
 # 进行中 run 的 K_conv / K_agent 暂存（仅进程内存，run_id -> (kconv_bytes, kagent_bytes)）。
 # 设计：加密对话的密钥**运行期一律不进 keystash**（kernel keyring），只在 SIGTERM 早期 wrapper
 # 里把这张表 flush 进 keystash 供新进程 recovery take —— 把密钥落 keyring 的暴露面压缩到「reload
 # 握手期」这一小段。用模块级 dict 而非 _ChatV2Run 字段：因为续起 run 在前奏（load+解密）阶段
-# 还没创建 _ChatV2Run、不在 _chat_v2_runs 里，且 SIGTERM 时 worker task 的 contextvar 已随 task
+# 还没创建 _ChatV2Run、不在内核池里，且 SIGTERM 时 worker task 的 contextvar 已随 task
 # cancel 而不可达——只有模块内存既能在前奏期被登记、又能被挂起逻辑（异 task）读到。
 # 在 chat_stream 入口（run_id 确定后）登记，在 worker 终态 / 续起失败 / chat_stream 早抛时清理。
 _inflight_run_keys: Dict[str, Tuple[Optional[bytes], Optional[bytes]]] = {}
@@ -5378,40 +5374,13 @@ _inbox_sse_subscribers: Dict[str, Set[asyncio.Queue]] = {}
 _inbox_sse_lock = asyncio.Lock()
 
 
-async def _chat_v2_cleanup_locked(user_id: str, conversation_id: str) -> None:
-    """清理该会话的旧 run，避免 buffer 无限增长。需在 _chat_v2_lock 内调用。"""
-    conv_key = (user_id, conversation_id)
-    now = time.time()
-    stale_keys: List[Tuple[str, str, str]] = []
-    finished_keys: List[Tuple[str, str, str]] = []
-    for k, run in _chat_v2_runs.items():
-        if k[0] != user_id or k[1] != conversation_id:
-            continue
-        if run.done and run.finished_at and (now - run.finished_at) > 1800:
-            stale_keys.append(k)
-            continue
-        if run.done:
-            finished_keys.append(k)
-    for k in stale_keys:
-        _chat_v2_runs.pop(k, None)
-    if len(finished_keys) > 3:
-        finished_keys.sort(key=lambda key: _chat_v2_runs[key].finished_at or 0.0, reverse=True)
-        for k in finished_keys[3:]:
-            _chat_v2_runs.pop(k, None)
-    latest = _chat_v2_latest_run.get(conv_key)
-    if latest:
-        rk = (user_id, conversation_id, latest)
-        if rk not in _chat_v2_runs:
-            _chat_v2_latest_run.pop(conv_key, None)
-
-
 async def _chat_v2_get_run(user_id: str, conversation_id: str, run_id: str) -> Optional[_ChatV2Run]:
-    """查找一个 run：内核 RunPool（运行中的权威源）→ 进程 registry（近完成 run 的
-    回放缓存）→ RunStore 只读重建（reload 后旧 run_id 重连）。
+    """查找一个 run：内核 RunPool（运行中的权威源）→ store latest 索引（run_id 为空
+    时定位近完成 run）→ RunStore 只读重建（完结回放 / reload 后旧 run_id 重连）。
 
-    池优先是"runs.find 替代 registry"的第一步：运行中的 run 只由内核池回答，
-    registry 只剩已完成 run 的 30 分钟回放窗口职责（届时随 store 侧索引一并退役）。
-    归属校验不省：run_id 来自客户端，池按全局 id 索引。"""
+    进程 registry 已退役：近完成 run 的 30 分钟回放窗口由 store（meta/buffer 的
+    _DONE_TTL + latest 指针降 TTL）承载，重连一律从 Redis 重建只读 run。
+    归属校验不省：run_id 来自客户端，池按全局 id 索引，重建时 expect_* 双校验。"""
     target_run_id = run_id
     if target_run_id:
         _pr = _chatv2_kernel_runtime.runs.get(target_run_id)
@@ -5425,19 +5394,8 @@ async def _chat_v2_get_run(user_id: str, conversation_id: str, run_id: str) -> O
         _pr = _chatv2_kernel_runtime.runs.find(conversation_id)
         if isinstance(_pr, _ChatV2Run) and _pr.user_id == user_id:
             return _pr
-    async with _chat_v2_lock:
-        if target_run_id:
-            r = _chat_v2_runs.get((user_id, conversation_id, target_run_id))
-            if r is not None:
-                return r
-        else:
-            latest = _chat_v2_latest_run.get((user_id, conversation_id))
-            if not latest:
-                return None
-            r = _chat_v2_runs.get((user_id, conversation_id, latest))
-            if r is not None:
-                return r
-            target_run_id = latest
+        if _chatv2_store is not None:
+            target_run_id = _chatv2_store.get_latest_run_id(user_id, conversation_id)
     if not target_run_id or _chatv2_store is None:
         return None
     return await _ChatV2Run.from_redis(
@@ -5543,8 +5501,9 @@ async def _chat_v2_sanitize_conversation_payload(
     rid = str(conversation.get("active_chat_v2_run_id") or "").strip()
     if not rid:
         return False
-    async with _chat_v2_lock:
-        run = _chat_v2_runs.get((user_id, conversation_id, rid))
+    run = _chatv2_kernel_runtime.runs.get(rid)
+    if not isinstance(run, _ChatV2Run) or run.user_id != user_id or run.conversation_id != conversation_id:
+        run = None
     if run is not None and await run.is_active():
         return False
     # owned run 存在但已不活跃：要么已正常 done，要么 worker_task 已结束却没来得及 finish（半死）。
@@ -5655,14 +5614,13 @@ async def _chat_v2_abort_active_run(
     run: Optional[_ChatV2Run] = None
     task: Optional[asyncio.Task] = None
 
-    async with _chat_v2_lock:
-        latest = _chat_v2_latest_run.get((user_id, conversation_id))
-        if latest:
-            run_id = str(latest).strip() or None
-            run = _chat_v2_runs.get((user_id, conversation_id, latest))
-        if run and not run.done and run.worker_task and not run.worker_task.done():
-            task = run.worker_task
-            out["had_in_process_run"] = True
+    _pr = _chatv2_kernel_runtime.runs.find(conversation_id)
+    if isinstance(_pr, _ChatV2Run) and _pr.user_id == user_id:
+        run = _pr
+        run_id = str(getattr(run, "run_id", "") or "").strip() or None
+    if run and not run.done and run.worker_task and not run.worker_task.done():
+        task = run.worker_task
+        out["had_in_process_run"] = True
 
     if not run_id:
         try:
@@ -10628,19 +10586,14 @@ async def chat_stream(
                 runner=_chatv2_runner_factory,
                 coalescer=ChatV2StreamCoalescer,  # 落盘由内核 RunStore 机制承担，合并器回归纯合并
             )
-            async with _chat_v2_lock:
-                # start() 内无 await：Run 构造（含 coalescer 工厂的 create_run 落盘）与
-                # 注册在同一同步段完成，驱动任务在下一个 await 点才开始跑 —— registry
-                # 先于任何可观察副作用，与历史「先注册再 spawn worker」的保护序一致。
-                # query 实体化：NEW_MESSAGE 的贡献以内核 Query 流经 start（其余意图 None）。
-                # 过渡期贡献的追加/持久化已由 contribution 完成，FlopsRunner.accept_query
-                # 为 no-op，不会二次落位。
-                run = _pipe_runtime.start(_ksession, _contrib.query, run_id=run_id)
-                run.user_id = user_id
-                run.conversation_id = conversation_id
-                _chat_v2_runs[(user_id, conversation_id, run_id)] = run
-                _chat_v2_latest_run[(user_id, conversation_id)] = run_id
-                await _chat_v2_cleanup_locked(user_id, conversation_id)
+            # start() 内无 await：Run 构造（含 create_run 落盘 + store latest 索引 +
+            # 内核池注册）在同一同步段完成，驱动任务在下一个 await 点才开始跑 ——
+            # 可查先于任何可观察副作用，与历史「先注册再 spawn worker」的保护序一致。
+            # query 实体化：NEW_MESSAGE 的贡献以内核 Query 流经 start（其余意图 None）。
+            # 贡献的追加/持久化已由 contribution 完成，FlopsRunner.accept_query 为 no-op。
+            run = _pipe_runtime.start(_ksession, _contrib.query, run_id=run_id)
+            run.user_id = user_id
+            run.conversation_id = conversation_id
 
             await _chat_v2_write_active_run_meta(
                 user_id, conversation_id, key, run_id, internal_resume=internal_resume

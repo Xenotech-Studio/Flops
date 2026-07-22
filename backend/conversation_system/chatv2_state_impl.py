@@ -57,6 +57,10 @@ def _active_runs_key() -> str:
     return f"{_KEY_PREFIX}:active_runs"
 
 
+def _latest_key(user_id: str, conversation_id: str) -> str:
+    return f"{_KEY_PREFIX}:conv:{user_id}:{conversation_id}:latest_run"
+
+
 def _decode(v: Any) -> str:
     if v is None:
         return ""
@@ -108,6 +112,10 @@ class ChatV2RunStore:
         pipe.persist(_meta_key(run_id))
         pipe.persist(_buffer_key(run_id))
         pipe.sadd(_active_runs_key(), run_id)
+        # latest 索引（进程 registry 退役后 run_id 为空的订阅经此找近完成 run）：
+        # 运行期不设 TTL（run 时长无上界），完结时降为 _DONE_TTL 回放窗口。
+        pipe.set(_latest_key(user_id, conversation_id), run_id)
+        pipe.persist(_latest_key(user_id, conversation_id))
         pipe.execute()
 
     def get_meta(self, run_id: str) -> Optional[ChatV2RunMeta]:
@@ -132,6 +140,13 @@ class ChatV2RunStore:
     def list_active_run_ids(self) -> List[str]:
         members = self.r.smembers(_active_runs_key()) or set()
         return sorted(_decode(x) for x in members)
+
+    def get_latest_run_id(self, user_id: str, conversation_id: str) -> str:
+        """该会话最近一个 run 的 id（运行中或 30min 回放窗口内）；没有返回空串。"""
+        try:
+            return _decode(self.r.get(_latest_key(user_id, conversation_id))).strip()
+        except Exception:
+            return ""
 
     def is_active_member(self, run_id: str) -> bool:
         """run_id 是否在 chatv2:active_runs 集合中（= 未完结）。单次 SISMEMBER，供陈旧指针
@@ -168,6 +183,17 @@ class ChatV2RunStore:
         pipe.expire(_buffer_key(run_id), _DONE_TTL_SECONDS)
         pipe.srem(_active_runs_key(), run_id)
         pipe.execute()
+        # latest 指针仍指向本 run → 降 TTL 进入回放窗口；已被新 run 覆盖则不动
+        # （GET-比对与新 run 覆写存在微小竞态，最坏是指针 30min 后过期而新 run 仍在跑 ——
+        # 运行中的查找由内核池回答，不受影响）。
+        try:
+            m = self.get_meta(run_id)
+            if m and m.user_id and m.conversation_id:
+                lk = _latest_key(m.user_id, m.conversation_id)
+                if _decode(self.r.get(lk)) == run_id:
+                    self.r.expire(lk, _DONE_TTL_SECONDS)
+        except Exception:
+            pass
 
     def mark_interrupted(self, run_id: str) -> None:
         """SIGTERM 时调用：保留 active_runs 与 buffer，不设 TTL，等待启动恢复扫描接管。"""
