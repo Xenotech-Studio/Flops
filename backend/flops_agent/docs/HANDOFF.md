@@ -118,8 +118,9 @@
         runner 工厂注入（构造+attach 同步段，_krun_ref 退役）；旧版直连改
         `_legacy_runner._generate_events()`。双点 golden（主采样 + 订阅出口）
         逐帧一致。chat_stream 454 行。
-        **剩**：registry 退役（`_chat_v2_runs` → runtime.runs + store latest
-        索引）、scratch 残余三键（dispatch 适配器）、pre-loop 装配吸收、
+      - ✅ registry 退役：运行中问内核池，回放问 store（latest 索引 +
+        from_redis 重建）；_chat_v2_runs/_latest_run/_lock/_cleanup 全删。
+        **剩**：scratch 残余三键（dispatch 适配器）、pre-loop 装配吸收、
         `run_events` 内层 pull 循环换基类 loop（现在 loop() 包着 run_events，
         双层循环收敛为一层是 ChatV2Run 类退役的前置）。
       - ✅ 周边收编（`f1ca0f2`）：chat_stream 885→667 行 —— 密钥解包整段 →
