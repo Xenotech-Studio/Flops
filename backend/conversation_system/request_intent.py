@@ -38,6 +38,9 @@
 """
 from __future__ import annotations
 
+import time
+import uuid
+
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Dict, List, Optional
@@ -176,6 +179,11 @@ class ChatRequest:
     run_id_from_client: str
     replay_from: int
     msg_nonempty: bool
+    # 传输层事实（内部自调用取默认；随 runtime.start(context=req) 直达 Runner）
+    client_ip: str = "internal"
+    authorization: str = ""
+    received_at: float = 0.0
+    request_id: str = ""
     intent: Intent = field(default=Intent.SUBSCRIBE)
 
     def validate(self) -> None:
@@ -250,7 +258,13 @@ class ChatRequest:
             log.info(f"{prefix}[用户消息 multimodal 共 {len(message)} 段]")
 
 
-def parse_chat_request(body: Any, *, device_header: Optional[str]) -> ChatRequest:
+def parse_chat_request(
+    body: Any,
+    *,
+    device_header: Optional[str],
+    client_ip: str = "internal",
+    authorization: str = "",
+) -> ChatRequest:
     """HTTP body → :class:`ChatRequest`（归一化 + 意图判定，纯函数不抛业务错）。
 
     逐字段与历史端点内联解析同语义；``thinking_strength`` 的 auto/空归一为 None
@@ -286,6 +300,10 @@ def parse_chat_request(body: Any, *, device_header: Optional[str]) -> ChatReques
         _client_chat_message_nonempty(message) or bool(attachments) or bool(refs)
     )
     req = ChatRequest(
+        client_ip=(client_ip or "internal"),
+        authorization=(authorization or "").strip(),
+        received_at=time.time(),
+        request_id=uuid.uuid4().hex[:8],
         body=b,
         raw_client_message=raw_client_message,
         message=message,
