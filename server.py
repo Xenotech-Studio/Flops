@@ -10587,6 +10587,9 @@ async def chat_stream(
 
         async def generate_response():
             nonlocal conversation, messages, llm_messages
+            # 错误分支要读 per-step 刷新的模型（现挂 runner 实例属性）；异常可能早于
+            # runner 构造，先占位。
+            _flops_runner = None
             # regenerate timing：step 循环跨多轮 LLM call，用 generate_response 作用域的 guard
             # 保证首个 litellm 调用、首 thinking token、首文字 token 各只埋点 / 推送一次。
             _timing_step_emitted = False
@@ -10824,8 +10827,8 @@ async def chat_stream(
                 logger.error(f"{_pfx}错误堆栈:")
                 traceback.print_exc()
 
-                # per-step 刷新的模型写在 scratch（驱动闭包已搬出本函数作用域）
-                _cur_model = agent_ctx.scratch.get("model_for_user") or model_for_user
+                # per-step 刷新的模型挂在 runner 实例属性（驱动闭包已搬出本函数作用域）
+                _cur_model = (_flops_runner.model_for_user if _flops_runner is not None else "") or model_for_user
                 error_msg, _err_category = _err_report.classify_user_facing_error(str(e), _cur_model)
                 _log = logger.warning if _err_report.is_expected_category(_err_category) else logger.error
                 _log(f"{_pfx}错误归类: {_err_category} — {error_msg.splitlines()[0]}")

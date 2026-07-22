@@ -269,13 +269,13 @@ def _short_tool_label(tool_name: str) -> str:
     }.get(tool_name, tool_name)
 
 
-def stage_ask_user_question(ctx, tool_index, tool_calls_dict) -> None:
+def stage_ask_user_question(runner, ctx, tool_index, tool_calls_dict) -> None:
     """ask_user_question 挂起预备（原 _FlopsAgentHooks._stage_ask_user_question）。
 
-    写 ctx.scratch：aq_questions / aq_suspend_tcid / aq_suspend / aq_events；
+    写 runner 态：aq_questions / aq_suspend_tcid / aq_suspend / aq_events；
     写 redis pending 记录 + APNs 提醒；SUSPEND 模式下截断尾部 tool_calls、落 PUI
     标记并保存会话。"""
-    result = ctx.scratch.get("current_tool_result")
+    result = runner.current_tool_result
     if not (isinstance(result, dict) and result.get("status") == "presented"
             and isinstance(result.get("questions"), list) and result.get("questions")):
         return
@@ -284,10 +284,10 @@ def stage_ask_user_question(ctx, tool_index, tool_calls_dict) -> None:
     aq_key = _get_ask_user_question_key(ctx.user_id, ctx.conversation_id)
     redis_client_user = app_state.redis_client_user
 
-    ctx.scratch["aq_questions"] = aq_questions
-    ctx.scratch["aq_suspend_tcid"] = tool_calls_dict[tool_index]['id']
-    ctx.scratch["aq_suspend"] = False
-    ctx.scratch["aq_events"] = []
+    runner.aq_questions = aq_questions
+    runner.aq_suspend_tcid = tool_calls_dict[tool_index]['id']
+    runner.aq_suspend = False
+    runner.aq_events = []
 
     redis_client_user.set(aq_key, json.dumps({
         "status": "pending",
@@ -295,10 +295,10 @@ def stage_ask_user_question(ctx, tool_index, tool_calls_dict) -> None:
         "tool_index": tool_index,
         "created_at": datetime.now().isoformat(),
     }), ex=(SUSPENDED_USER_INPUT_TTL_SECONDS
-            if (SUSPEND_RESUME_USER_INPUT and not ctx.scratch.get("bridge_subagent_ctx"))
+            if (SUSPEND_RESUME_USER_INPUT and not runner.bridge_subagent_ctx)
             else ASK_USER_QUESTION_TTL_SECONDS))
 
-    ctx.scratch["aq_events"].append(
+    runner.aq_events.append(
         _ev.ProductEvent('ask_user_question_required',
             {'type': 'ask_user_question_required', 'tool_name': 'ask_user_question',
              'index': tool_index, 'questions': aq_questions},
@@ -316,7 +316,7 @@ def stage_ask_user_question(ctx, tool_index, tool_calls_dict) -> None:
     ))
 
     # 挂起路径：仅独立提问（非子 agent 桥接）
-    if SUSPEND_RESUME_USER_INPUT and not ctx.scratch.get("bridge_subagent_ctx"):
+    if SUSPEND_RESUME_USER_INPUT and not runner.bridge_subagent_ctx:
         suspend_tcid = tool_calls_dict[tool_index]['id']
         for _am in reversed(ctx.messages):
             if (isinstance(_am, dict) and _am.get('role') == 'assistant'
@@ -335,13 +335,13 @@ def stage_ask_user_question(ctx, tool_index, tool_calls_dict) -> None:
             "tool_call_id": suspend_tcid,
             "tool_name": "ask_user_question",
             "questions": aq_questions,
-            "run_id": ctx.scratch.get("chat_run_id", ""),
+            "run_id": (runner.chat_run_id or ""),
             "created_at": datetime.now().isoformat(),
             "msg_count_at_suspend": len([_m for _m in ctx.messages if isinstance(_m, dict)]),
         })
 
         try:
-            conversation = ctx.scratch.get("conversation", {})
+            conversation = (runner.conversation or {})
             _conversation_store.merge_meta(conversation, ctx.user_id, ctx.conversation_id)
             conversation["messages"] = ctx.messages
             conversation["updated_at"] = datetime.now().isoformat()
@@ -349,14 +349,14 @@ def stage_ask_user_question(ctx, tool_index, tool_calls_dict) -> None:
         except Exception as _susp_e:
             logger.warning(f"[{ctx.request_id}] suspend(ask) save failed: {_susp_e}")
 
-        ctx.scratch["aq_suspend"] = True
-        ctx.scratch["aq_events"].append(
+        runner.aq_suspend = True
+        runner.aq_events.append(
             _ev.Suspended({'kind': 'ask_user_question', 'tool_name': 'ask_user_question',
                           'index': tool_index, 'done': True})
         )
 
 
-def stage_safety_review(ctx, tool_index, tool_calls_dict, tool_name,
+def stage_safety_review(runner, ctx, tool_index, tool_calls_dict, tool_name,
                         parsed_tool_args, command_text, cwd_text,
                         matched_rules, local_decision, local_reason, local_advice,
                         executor_ctx, llm_messages) -> None:
@@ -368,11 +368,11 @@ def stage_safety_review(ctx, tool_index, tool_calls_dict, tool_name,
     import tools.sensitive_review as _sr
 
     redis_client_user = app_state.redis_client_user
-    ctx.scratch["safety_review"] = None
-    ctx.scratch["safety_review_events"] = []
-    ctx.scratch["safety_suspend"] = False
-    ctx.scratch["safety_rejected"] = False
-    ctx.scratch["safety_autoapproved"] = False
+    runner.safety_review = None
+    runner.safety_review_events = []
+    runner.safety_suspend = False
+    runner.safety_rejected = False
+    runner.safety_autoapproved = False
 
     safety_review = _sr.review_sensitive_local_command(
         command_text,
@@ -385,9 +385,9 @@ def stage_safety_review(ctx, tool_index, tool_calls_dict, tool_name,
         user_id=ctx.user_id,
         executor_context=executor_ctx or None,
     )
-    ctx.scratch["safety_review"] = safety_review
+    runner.safety_review = safety_review
 
-    ctx.scratch["safety_review_events"].append(
+    runner.safety_review_events.append(
         _ev.ProductEvent('safety_review', {
             'type': 'safety_review',
             'tool_name': tool_name,
@@ -426,7 +426,7 @@ def stage_safety_review(ctx, tool_index, tool_calls_dict, tool_name,
             "review": safety_review,
             "requires_confirmation": True,
         }
-        result = ctx.scratch.get("current_tool_result")
+        result = runner.current_tool_result
         if tool_name == "local_delete" and isinstance(result, dict):
             confirmation_event["delete_pending"] = {
                 "delete_target": result.get("delete_target"),
@@ -438,7 +438,7 @@ def stage_safety_review(ctx, tool_index, tool_calls_dict, tool_name,
                 k: v for k, v in confirmation_event["delete_pending"].items()
                 if v is not None and v != ""
             }
-        ctx.scratch["safety_review_events"].append(
+        runner.safety_review_events.append(
             _ev.ProductEvent('confirmation', confirmation_event)
         )
 
@@ -473,12 +473,12 @@ def stage_safety_review(ctx, tool_index, tool_calls_dict, tool_name,
                 "tool_name": tool_name,
                 "parsed_tool_args": parsed_tool_args,
                 "safety_review": safety_review,
-                "run_id": ctx.scratch.get("chat_run_id", ""),
+                "run_id": (runner.chat_run_id or ""),
                 "created_at": now,
                 "msg_count_at_suspend": len([_m for _m in ctx.messages if isinstance(_m, dict)]),
             })
             try:
-                conversation = ctx.scratch.get("conversation", {})
+                conversation = (runner.conversation or {})
                 _conversation_store.merge_meta(conversation, ctx.user_id, ctx.conversation_id)
                 conversation["messages"] = ctx.messages
                 conversation["updated_at"] = datetime.now().isoformat()
@@ -486,21 +486,21 @@ def stage_safety_review(ctx, tool_index, tool_calls_dict, tool_name,
             except Exception as _susp_e:
                 logger.warning(f"[{ctx.request_id}] suspend(sensitive) save failed: {_susp_e}")
 
-            ctx.scratch["safety_suspend"] = True
-            ctx.scratch["safety_review_events"].append(
+            runner.safety_suspend = True
+            runner.safety_review_events.append(
                 _ev.Suspended({'kind': 'sensitive_review', 'review_id': review_id,
                               'tool_name': tool_name, 'index': tool_index, 'done': True})
             )
             return
 
         # 阻塞等待模式：循环轮询用户决定
-        ctx.scratch["safety_review_id"] = review_id
+        runner.safety_review_id = review_id
         return
 
     if review_decision == "dangerous_without_confirm":
-        ctx.scratch["safety_rejected"] = True
+        runner.safety_rejected = True
     else:
-        ctx.scratch["safety_autoapproved"] = True
+        runner.safety_autoapproved = True
 
 
 
@@ -623,6 +623,111 @@ class FlopsRunner(Runner):
         self.scratch: Dict[str, Any] = getattr(runtime, "product_scratch", None) or {}
         self.request_id: str = getattr(runtime, "request_id", "") or ""
         self._ctx = _HookContext(self)
+        self._init_chat_state()
+
+    def _init_chat_state(self) -> None:
+        """一轮 chat 的全部产品状态（原 97 个 scratch 字符串键，Phase B 溶为实例属性）。
+
+        scratch 仅剩 dispatch 适配器（进程级无状态，经 agent_ctx 取数）共享的
+        ``acc_partial`` / ``_tool_started_at`` / ``tool_domains_current`` 三键，
+        随 emit 翻转（execute_tool 收归方法）一并溶解。"""
+        # ── 请求级依赖（工厂 attach 时注入）───────────────────────────────
+        self.is_chat_v2 = False
+        self.chat_run_id = ""
+        self.conversation: Dict[str, Any] = {}
+        self.run_hooks: Any = None
+        self.request_start_time = 0.0
+        self.mark_timing: Any = None
+        self.step_timings: Any = None
+        self.timing_enabled = False
+        self.tts_synth: Any = None
+        self.usage_session: Any = None
+        self.compute_ttft_ms: Any = None
+        self.compute_thinking_ms: Any = None
+        self.compute_text_generation_ms: Any = None
+        self.thinking_strength_request: Any = None
+        self.bound_agent = ""
+        self.model_for_user = ""
+        self.msgs_before_context_cache: Any = None
+        self.context_projection_l1: Any = None
+        # ── 每步 LLM 流累积态（_k_prepare_step 每步复位）─────────────────
+        self.assistant_message = ""
+        self.reasoning_message_content = ""
+        self.reasoning_started_ts: Any = None
+        self.reasoning_ended_ts: Any = None
+        self._stream_finish_reason: Any = None
+        self._last_step_usage: Any = None
+        self._last_stream_usage_raw: Any = None
+        self._accumulated_tool_calls: List[Any] = []
+        self.last_call_meta: Any = None
+        self.call_messages: Any = None
+        self.request_params: Any = None
+        self.omit_tools_for_vision = False
+        self.had_tools = False
+        self._step_started_at: Any = None
+        # ── 每步计时打点标志 ─────────────────────────────────────────────
+        self.timings_stream: Any = None
+        self.timings_final: Any = None
+        self._timing_stream_emitted = False
+        self._timing_step_emitted = False
+        self._timing_final_staged = False
+        self._timing_final_emitted = False
+        self.timing_kw_built_marked = False
+        self._ts_await_marked = False
+        self._ts_first_chunk_marked = False
+        self._ts_first_thinking_ms_marked = False
+        self._ts_step_end_marked = False
+        self._ts_substantive_marked = False
+        # ── 工具目录（每步刷新）─────────────────────────────────────────
+        self.available_tools: Any = None
+        self._opened_packages: List[str] = []
+        self._skill_overlay: List[str] = []
+        # ── dispatch 槽位态 ──────────────────────────────────────────────
+        self.tool_calls_dict: List[Dict[str, Any]] = []
+        self.assistant_msg: Any = None
+        self._dispatch_slot = 0
+        self._in_dispatch = False
+        self.slot_index = 0
+        self.tool_name: Any = None
+        self.parsed_tool_args: Any = None
+        self.tool_args_text: Any = None
+        self.tool_args_malformed = False
+        self.tool_args_fail_kind: Any = None
+        self.tool_args_parse_err: Any = None
+        self.flops_authorization: Any = None
+        self.current_tool_result: Any = None
+        self.tool_message_content: Any = None
+        self.skip_kind: Any = None
+        self.pending_agent_vision_attachments: List[Any] = []
+        self.pending_skill_user_injections: List[Any] = []
+        self.resume_dispatch_only_this_step = False
+        # ── ask_user_question / 敏感审核 staging ─────────────────────────
+        self.aq_questions: Any = None
+        self.aq_suspend_tcid: Any = None
+        self.aq_suspend = False
+        self.aq_events: List[Any] = []
+        self.ask_poll: Any = None
+        self.ask_timeout_result: Any = None
+        self.safety_review: Any = None
+        self.safety_review_events: List[Any] = []
+        self.safety_review_id: Any = None
+        self.safety_suspend = False
+        self.safety_suspend_marker: Any = None
+        self.safety_rejected = False
+        self.safety_autoapproved = False
+        self.safety_result: Any = None
+        self.safety_stage: Any = None
+        self.safety_poll: Any = None
+        self.safety_keepalive: Any = None
+        self.safety_timeout: Any = None
+        self.safety_timeout_result: Any = None
+        # ── 桥接 / 续跑 ─────────────────────────────────────────────────
+        self.bridge_subagent_ctx: Any = None
+        self.auto_ask_pending_questions: Any = None
+        self.auto_continue_subagent: Any = None
+        # ── 收尾 ─────────────────────────────────────────────────────────
+        self.final_conversation: Any = None
+        self.final_messages: Any = None
 
     # ── 委托：每个覆写点一行 ────────────────────────────────────────────────
 
@@ -694,7 +799,6 @@ class FlopsRunner(Runner):
 
     async def _h_before_step(self, ctx):
         """step top：产品步态刷新 → 挂起重入 → 帧发射层桥接/Phase-5.C resume。"""
-        s = ctx.scratch
         prep = self.drv_prepare_step
         if prep is not None:
             prep(ctx.step)
@@ -730,15 +834,14 @@ class FlopsRunner(Runner):
         2. ask_user_question 桥接 —— staged 的子 agent 提问 → 注入合成 ask_user_question。
         3. subagent_continue 桥接 —— staged 的用户答案 → 注入合成 subagent_continue。
         """
-        s = ctx.scratch
         step = ctx.step
         request_id = ctx.request_id
-        request_start_time = s.get("request_start_time", 0.0)
-        is_chat_v2 = s.get("is_chat_v2", False)
-        chat_run_id = s.get("chat_run_id", "")
+        request_start_time = (self.request_start_time or 0.0)
+        is_chat_v2 = bool(self.is_chat_v2)
+        chat_run_id = (self.chat_run_id or "")
         messages = ctx.messages
         llm_messages = ctx.llm_messages
-        s["resume_dispatch_only_this_step"] = False
+        self.resume_dispatch_only_this_step = False
         redis_client = app_state.redis_client_user
 
         # 1) Phase-5.C resume
@@ -754,8 +857,8 @@ class FlopsRunner(Runner):
                     pending_key = pending_tool_calls_key(chat_run_id)
                     if redis_client.exists(pending_key):
                         tool_calls_dict = list(_last_msg['tool_calls'])
-                        s["assistant_msg"] = dict(_last_msg)
-                        s["tool_message_content"] = _last_msg.get('content') or ''
+                        self.assistant_msg = dict(_last_msg)
+                        self.tool_message_content = _last_msg.get('content') or ''
                         _resume_tool_call_ids = {
                             str((tc.get('id') if isinstance(tc, dict) else None) or '')
                             for tc in tool_calls_dict
@@ -778,7 +881,7 @@ class FlopsRunner(Runner):
                             pass
                         _executor_resume_tool_call_ids.set(frozenset(_resume_tool_call_ids))
                         _executor_resume_task_ids.set(frozenset(_resume_task_ids))
-                        s["resume_dispatch_only_this_step"] = True
+                        self.resume_dispatch_only_this_step = True
                         logger.info(
                             f"[{request_id}] {_time_offset(request_start_time)} "
                             f"Phase 5.C resume: skip LLM, dispatch existing {len(tool_calls_dict)} tool_call(s); "
@@ -789,9 +892,9 @@ class FlopsRunner(Runner):
                     logger.warning(f"resume detection failed: {_resume_e}")
 
         # 2) ask_user_question bridge
-        auto_ask = s.get("auto_ask_pending_questions")
+        auto_ask = self.auto_ask_pending_questions
         if auto_ask:
-            s["auto_ask_pending_questions"] = None
+            self.auto_ask_pending_questions = None
             _bridge_id = f"call_{uuid.uuid4().hex[:12]}_flops_auto_ask"
             _bridge_tc = {
                 "id": _bridge_id,
@@ -808,9 +911,9 @@ class FlopsRunner(Runner):
                 )
             messages.append(_bridge_asst)
             llm_messages.append(_bridge_asst)
-            s["assistant_msg"] = _bridge_asst
-            s["tool_message_content"] = ""
-            s["resume_dispatch_only_this_step"] = True
+            self.assistant_msg = _bridge_asst
+            self.tool_message_content = ""
+            self.resume_dispatch_only_this_step = True
             logger.info(
                 f"[{request_id}] {_time_offset(request_start_time)} "
                 f"自动桥接 pending_question → 注入 ask_user_question（无叙述），跳过 LLM 直接 dispatch"
@@ -818,9 +921,9 @@ class FlopsRunner(Runner):
             return _LegacyStepPlan.skip_llm([_bridge_tc])
 
         # 3) subagent_continue bridge
-        auto_cont = s.get("auto_continue_subagent")
+        auto_cont = self.auto_continue_subagent
         if auto_cont:
-            s["auto_continue_subagent"] = None
+            self.auto_continue_subagent = None
             _cont_prompt = _format_ask_answers_for_subagent(auto_cont.get("answers"))
             _cont_args = {
                 "agent_type": auto_cont.get("agent_type") or "claude",
@@ -843,9 +946,9 @@ class FlopsRunner(Runner):
                 )
             messages.append(_cont_asst)
             llm_messages.append(_cont_asst)
-            s["assistant_msg"] = _cont_asst
-            s["tool_message_content"] = ""
-            s["resume_dispatch_only_this_step"] = True
+            self.assistant_msg = _cont_asst
+            self.tool_message_content = ""
+            self.resume_dispatch_only_this_step = True
             logger.info(
                 f"[{request_id}] {_time_offset(request_start_time)} "
                 f"自动续接 subagent（无叙述）→ 注入 subagent_continue 把用户选择喂回 session "
@@ -857,17 +960,16 @@ class FlopsRunner(Runner):
 
     async def _h_build_request(self, ctx):
         """LLM 请求：先发"思考中"帧（inline 14486），补 llm_call_start 打点。"""
-        s = ctx.scratch
-        if not s.get("resume_dispatch_only_this_step"):
+        if not self.resume_dispatch_only_this_step:
             await ctx.emit(_ev.ReasoningDelta(phase="start"))
-        mark = s.get("mark_timing")
-        if mark is not None and not s.get("_timing_step_emitted"):
+        mark = self.mark_timing
+        if mark is not None and not self._timing_step_emitted:
             mark("llm_call_start")
         req = await self._build_completion_kw(ctx)
         # 请求即将发出：本步计时基线 + TTFT 起点。
-        s["_step_started_at"] = time.time()
-        if mark is not None and not s.get("_ts_await_marked"):
-            s["_ts_await_marked"] = True
+        self._step_started_at = time.time()
+        if mark is not None and not self._ts_await_marked:
+            self._ts_await_marked = True
             mark("llm_call_await_start")
         return req
 
@@ -878,16 +980,15 @@ class FlopsRunner(Runner):
         判定 → 请求落盘 → litellm model/kwargs + smart thinking → 组装。
         输入取 scratch；旁路输出（call_messages / omit_tools_for_vision /
         request_params）写回 scratch。"""
-        s = ctx.scratch
-        model_for_user = s["model_for_user"]
-        available_tools = s.get("available_tools") or []
+        model_for_user = self.model_for_user
+        available_tools = self.available_tools or []
         step = ctx.step
         request_id = ctx.request_id
         conversation_id = ctx.conversation_id
         user_id = ctx.user_id
-        request_start_time = s.get("request_start_time", 0.0)
+        request_start_time = (self.request_start_time or 0.0)
 
-        msgs_before_context_cache = s["msgs_before_context_cache"]
+        msgs_before_context_cache = self.msgs_before_context_cache
         _cm_after_dash = maybe_apply_dashscope_context_cache(
             msgs_before_context_cache, model_for_user
         )
@@ -931,11 +1032,11 @@ class FlopsRunner(Runner):
         _measured_caps = get_model_vision_capabilities(model_for_user)
         _thinking_kw = thinking_kwargs_smart(
             model_for_user,
-            user_strength=s.get("thinking_strength_request"),
+            user_strength=self.thinking_strength_request,
             measured=_measured_caps,
         )
         _thk_label = (
-            s.get("thinking_strength_request")
+            self.thinking_strength_request
             or (default_thinking_strength_for_model(model_for_user, measured=_measured_caps) or "off")
         )
         logger.info(
@@ -953,16 +1054,16 @@ class FlopsRunner(Runner):
         if not _omit_tools_for_vision:
             _completion_kw["tools"] = available_tools
 
-        _mark_timing = s.get("mark_timing")
-        if _mark_timing is not None and not s.get("timing_kw_built_marked"):
-            s["timing_kw_built_marked"] = True
+        _mark_timing = self.mark_timing
+        if _mark_timing is not None and not self.timing_kw_built_marked:
+            self.timing_kw_built_marked = True
             _mark_timing("completion_kw_built")
         # step_timings frame (once per step) when the loop has staged the dict
-        if s.get("step_timings") is not None and not s.get("_timing_step_emitted"):
-            s["_timing_step_emitted"] = True
+        if self.step_timings is not None and not self._timing_step_emitted:
+            self._timing_step_emitted = True
             await ctx.emit(_ev.ProductEvent('step_timings', {
                 'type': 'step_timings', 'conversation_id': ctx.conversation_id,
-                'run_id': s.get("chat_run_id", ""), 'timings': dict(s["step_timings"]),
+                'run_id': (self.chat_run_id or ""), 'timings': dict(self.step_timings),
             }))
 
         _request_params = {
@@ -975,40 +1076,39 @@ class FlopsRunner(Runner):
             "thinking": _thinking_kw,
             "tools_count": len(available_tools) if available_tools else 0,
         }
-        s["call_messages"] = call_messages
-        s["omit_tools_for_vision"] = _omit_tools_for_vision
-        s["request_params"] = _request_params
+        self.call_messages = call_messages
+        self.omit_tools_for_vision = _omit_tools_for_vision
+        self.request_params = _request_params
         return _completion_kw
 
     async def _h_on_stream_end(self, ctx) -> None:
         """流结束：本步 usage 记账 + assistant 消息的 metadata.llm。"""
-        s = ctx.scratch
-        if s.get("reasoning_started_ts") is not None and s.get("reasoning_ended_ts") is None:
-            s["reasoning_ended_ts"] = time.monotonic()
-        usage = s.get("_last_step_usage")
-        model = s.get("model_for_user") or ""
-        tracker = s.get("usage_session")
+        if self.reasoning_started_ts is not None and self.reasoning_ended_ts is None:
+            self.reasoning_ended_ts = time.monotonic()
+        usage = self._last_step_usage
+        model = self.model_for_user or ""
+        tracker = self.usage_session
         if tracker is not None:
             tracker.add_step(model, usage)
-        mark = s.get("mark_timing")
-        timings = s.get("step_timings") or {}
-        if not s.get("_ts_step_end_marked") and (
+        mark = self.mark_timing
+        timings = self.step_timings or {}
+        if not self._ts_step_end_marked and (
             "first_text_chunk" in timings or "first_stream_chunk" in timings
         ):
-            s["_ts_step_end_marked"] = True
+            self._ts_step_end_marked = True
             if mark:
                 mark("step_end")
-        s["last_call_meta"] = build_llm_call_meta(
+        self.last_call_meta = build_llm_call_meta(
             model=model,
             usage=usage,
-            cache_stats=extract_context_cache_stats_from_usage(s.get("_last_stream_usage_raw")),
-            finish_reason=s.get("_stream_finish_reason"),
+            cache_stats=extract_context_cache_stats_from_usage(self._last_stream_usage_raw),
+            finish_reason=self._stream_finish_reason,
             step=ctx.step + 1,
-            duration_s=time.time() - (s.get("_step_started_at") or time.time()),
-            request_params=s.get("request_params"),
-            time_to_first_token_ms=(s.get("compute_ttft_ms") or (lambda: 0))(),
-            thinking_time_ms=(s.get("compute_thinking_ms") or (lambda: None))(),
-            text_generation_ms=(s.get("compute_text_generation_ms") or (lambda: 0))(),
+            duration_s=time.time() - (self._step_started_at or time.time()),
+            request_params=self.request_params,
+            time_to_first_token_ms=(self.compute_ttft_ms or (lambda: 0))(),
+            thinking_time_ms=(self.compute_thinking_ms or (lambda: None))(),
+            text_generation_ms=(self.compute_text_generation_ms or (lambda: 0))(),
         )
 
     async def _h_after_tool(self, call, result, ctx):
@@ -1061,11 +1161,11 @@ class FlopsRunner(Runner):
                 _pq_qs = _pq_obj.get("questions") if isinstance(_pq_obj, dict) else None
                 _pq_sid = str(result.get("session_id") or "").strip()
                 if isinstance(_pq_qs, list) and _pq_qs and _pq_sid:
-                    s["auto_ask_pending_questions"] = _pq_qs
+                    self.auto_ask_pending_questions = _pq_qs
                     # 记住是哪个子 agent 会话在等答案，供答完后自动 subagent_continue 回传
-                    s["bridge_subagent_ctx"] = {
+                    self.bridge_subagent_ctx = {
                         "agent_type": str(
-                            (s.get("parsed_tool_args") or {}).get("agent_type")
+                            (self.parsed_tool_args or {}).get("agent_type")
                             or result.get("agent_type")
                             or "claude"
                         ).strip()
@@ -1082,18 +1182,18 @@ class FlopsRunner(Runner):
         ):
             result.setdefault("duration_seconds", round(time.time() - t0, 1))
         # 桥接收尾（内联 15986 同源）：替子 agent 转呈的提问答完 → 下一步自动 subagent_continue
-        if tool_name == "ask_user_question" and s.get("bridge_subagent_ctx"):
+        if tool_name == "ask_user_question" and self.bridge_subagent_ctx:
             if isinstance(result, dict) and result.get("status") == "answered":
-                s["auto_continue_subagent"] = {
-                    **s["bridge_subagent_ctx"],
+                self.auto_continue_subagent = {
+                    **self.bridge_subagent_ctx,
                     "answers": result.get("answers"),
                 }
-            s["bridge_subagent_ctx"] = None
+            self.bridge_subagent_ctx = None
         return result
 
     async def _h_on_loop_start(self, ctx) -> None:
         """入场帧：context_projection_l1（循环侧 staged 时）。"""
-        _proj_l1 = ctx.scratch.get("context_projection_l1")
+        _proj_l1 = self.context_projection_l1
         if _proj_l1 is not None:
             await ctx.emit(_ev.ProductEvent('context_projection_l1', {
                 'type': 'context_projection_l1', 'conversation_id': ctx.conversation_id,
@@ -1102,27 +1202,26 @@ class FlopsRunner(Runner):
 
     async def _h_on_event(self, event, ctx):
         """流事件透传，在首个实质 chunk / 首个正文处发流式计时帧。"""
-        s = ctx.scratch
         tname = type(event).__name__
         if tname in ("TextDelta", "ReasoningDelta", "ToolCallStarted", "ToolCallArgsDelta"):
-            if not s.get("_timing_stream_emitted") and s.get("timings_stream") is not None:
-                s["_timing_stream_emitted"] = True
+            if not self._timing_stream_emitted and self.timings_stream is not None:
+                self._timing_stream_emitted = True
                 await ctx.emit(_ev.ProductEvent('step_timings_stream', {
                     'type': 'step_timings_stream', 'conversation_id': ctx.conversation_id,
-                    'run_id': s.get("chat_run_id", ""), 'timings': s["timings_stream"],
+                    'run_id': (self.chat_run_id or ""), 'timings': self.timings_stream,
                 }))
-        if tname == "TextDelta" and not s.get("_timing_final_emitted") and s.get("timings_final") is not None:
-            s["_timing_final_emitted"] = True
+        if tname == "TextDelta" and not self._timing_final_emitted and self.timings_final is not None:
+            self._timing_final_emitted = True
             await ctx.emit(_ev.ProductEvent('step_timings_final', {
                 'type': 'step_timings_final', 'conversation_id': ctx.conversation_id,
-                'run_id': s.get("chat_run_id", ""), 'timings': s["timings_final"],
+                'run_id': (self.chat_run_id or ""), 'timings': self.timings_final,
             }))
         return event
 
     async def _h_on_tool_executing(self, call, idx, ctx) -> None:
         """产品 tool_start 帧 + 流打开 ToolResultDelta（紧随 ToolExecuting 之后）。"""
         tool_name = call.function.name
-        tool_args_text = ctx.scratch.get("tool_args_text")
+        tool_args_text = self.tool_args_text
         if tool_args_text is None:
             _ta = getattr(call.function, "arguments", "")
             tool_args_text = _ta if isinstance(_ta, str) else json.dumps(_ta, ensure_ascii=False)
@@ -1134,10 +1233,9 @@ class FlopsRunner(Runner):
 
     async def _h_on_chunk(self, chunk, ctx) -> None:
         """原始 chunk：计时打点 / usage 捕获 / 正文累积 / TTS 喂流。"""
-        s = ctx.scratch
-        mark = s.get("mark_timing")
-        timings = s.get("step_timings") or {}
-        timing_on = bool(s.get("timing_enabled"))
+        mark = self.mark_timing
+        timings = self.step_timings or {}
+        timing_on = bool(self.timing_enabled)
 
         delta = chunk.choices[0].delta if (getattr(chunk, "choices", None)) else None
         has_think = bool(delta is not None and (
@@ -1147,8 +1245,8 @@ class FlopsRunner(Runner):
         has_tool = bool(delta is not None and getattr(delta, "tool_calls", None))
 
         # 首 token 打点 + timings_stream staging
-        if not s.get("_ts_first_chunk_marked") and (has_think or has_text):
-            s["_ts_first_chunk_marked"] = True
+        if not self._ts_first_chunk_marked and (has_think or has_text):
+            self._ts_first_chunk_marked = True
             if mark:
                 mark("first_stream_chunk")
                 if has_think:
@@ -1156,15 +1254,15 @@ class FlopsRunner(Runner):
                 if has_text:
                     mark("first_text_chunk")
             if timing_on:
-                s["timings_stream"] = {
+                self.timings_stream = {
                     k: timings[k]
                     for k in ("completion_kw_built", "llm_call_start", "llm_call_await_start",
                               "first_stream_chunk", "first_thinking_chunk", "first_text_chunk")
                     if k in timings
                 }
         # 真实 TTFT：跳过 role-only 空开场帧
-        if delta is not None and not s.get("_ts_substantive_marked") and (has_think or has_text or has_tool):
-            s["_ts_substantive_marked"] = True
+        if delta is not None and not self._ts_substantive_marked and (has_think or has_text or has_tool):
+            self._ts_substantive_marked = True
             if mark:
                 mark("first_substantive_chunk")
 
@@ -1173,14 +1271,14 @@ class FlopsRunner(Runner):
         if raw_usage is None and isinstance(chunk, dict):
             raw_usage = chunk.get("usage")
         if raw_usage is not None:
-            s["_last_stream_usage_raw"] = raw_usage
+            self._last_stream_usage_raw = raw_usage
         parsed_usage = parse_usage_from_chunk_or_response(chunk)
         if parsed_usage:
-            s["_last_step_usage"] = parsed_usage
+            self._last_step_usage = parsed_usage
         if getattr(chunk, "choices", None):
             fr = getattr(chunk.choices[0], "finish_reason", None)
             if fr:
-                s["_stream_finish_reason"] = fr
+                self._stream_finish_reason = fr
 
         if has_text:
             txt = delta.content
@@ -1188,11 +1286,11 @@ class FlopsRunner(Runner):
                 f"[{ctx.request_id}] [TEXT流式] "
                 f"{(txt or '').replace(chr(13), chr(92) + 'r').replace(chr(10), chr(92) + 'n')}"
             )
-            s["assistant_message"] = (s.get("assistant_message") or "") + txt
-            if s.get("reasoning_started_ts") is not None and s.get("reasoning_ended_ts") is None:
-                s["reasoning_ended_ts"] = time.monotonic()
-            if not s.get("_timing_final_staged"):
-                s["_timing_final_staged"] = True
+            self.assistant_message = (self.assistant_message or "") + txt
+            if self.reasoning_started_ts is not None and self.reasoning_ended_ts is None:
+                self.reasoning_ended_ts = time.monotonic()
+            if not self._timing_final_staged:
+                self._timing_final_staged = True
                 if mark:
                     mark("first_text_ms")
                 if timing_on and "first_text_ms" in timings:
@@ -1203,8 +1301,8 @@ class FlopsRunner(Runner):
                         if k in timings
                     }
                     ft["first_text_ms"] = timings["first_text_ms"]
-                    s["timings_final"] = ft
-            tts = s.get("tts_synth")
+                    self.timings_final = ft
+            tts = self.tts_synth
             if tts is not None:
                 try:
                     tts.feed(txt)
@@ -1215,18 +1313,18 @@ class FlopsRunner(Runner):
             for attr in ("reasoning_content", "thinking", "reasoning"):
                 rchunk = getattr(delta, attr, None)
                 if isinstance(rchunk, str) and rchunk:
-                    if s.get("reasoning_started_ts") is None:
-                        s["reasoning_started_ts"] = time.monotonic()
-                    if not s.get("_ts_first_thinking_ms_marked"):
-                        s["_ts_first_thinking_ms_marked"] = True
+                    if self.reasoning_started_ts is None:
+                        self.reasoning_started_ts = time.monotonic()
+                    if not self._ts_first_thinking_ms_marked:
+                        self._ts_first_thinking_ms_marked = True
                         if mark:
                             mark("first_thinking_ms")
-                    s["reasoning_message_content"] = (s.get("reasoning_message_content") or "") + rchunk
+                    self.reasoning_message_content = (self.reasoning_message_content or "") + rchunk
                     break
 
         # tool_calls 分片累积：供取消快照复原"打断时已生成到哪"
         if has_tool:
-            acc = s.setdefault("_accumulated_tool_calls", [])
+            acc = self._accumulated_tool_calls
             for tc in delta.tool_calls:
                 i = getattr(tc, "index", len(acc))
                 while len(acc) <= i:
@@ -1243,16 +1341,15 @@ class FlopsRunner(Runner):
     async def _h_before_tool(self, call, ctx):
         """per-slot staging（args 解析/malformed 判定）→ FlowDoc 门禁 / malformed 拒执行；
         DENY 槽补帧。"""
-        s = ctx.scratch
         stage = self.drv_stage_tool_slot
-        i = int(s.get("_dispatch_slot", 0))
+        i = int((self._dispatch_slot or 0))
         if stage is not None:
             stage(i)
         gate = await self._gate_tool(call, ctx)
         if gate.action is ToolAction.DENY:
             # 内联 15542-15586 帧序：DENY 槽同样走 ready(改写后)/executing/tool_start/
             # 流开启 set{}，内核 DENY 短路不发这些帧 → 在此补齐
-            tcd = s.get("tool_calls_dict") or []
+            tcd = self.tool_calls_dict or []
             _td = tcd[i] if i < len(tcd) else {"function": {}}
             _name = (_td.get("function") or {}).get("name") or ""
             _args = (_td.get("function") or {}).get("arguments")
@@ -1270,30 +1367,29 @@ class FlopsRunner(Runner):
         """执行前门禁（原基类 before_tool 体）：两类 args-only skip 走既有跳执行通道。
         - FlowDoc 写→读矫正（就地改 tool_calls_dict[i]，代执行出预构造 doc_read 结果）
         - 参数非法/截断 → 罐头错误结果让模型改正（防 partial-stream 卡死）
-        ``ctx.scratch['skip_kind']`` 告诉循环走哪条日志/展示路径。"""
-        s = ctx.scratch
-        tool_name = s["tool_name"]
-        i = s["slot_index"]
-        tool_calls_dict = s["tool_calls_dict"]
+        ``runner.skip_kind`` 告诉循环走哪条日志/展示路径。"""
+        tool_name = self.tool_name
+        i = self.slot_index
+        tool_calls_dict = self.tool_calls_dict
 
         _coerced, _coerced_res = await _flowdoc_coerce_write_to_read_if_gate_blocked(
             tool_name=tool_name,
-            parsed_tool_args=s["parsed_tool_args"],
+            parsed_tool_args=self.parsed_tool_args,
             user_id=ctx.user_id,
             conversation_id=ctx.conversation_id,
-            flops_authorization=s["flops_authorization"],
+            flops_authorization=self.flops_authorization,
             tool_calls_dict=tool_calls_dict,
-            assistant_msg=s["assistant_msg"],
+            assistant_msg=self.assistant_msg,
             slot_index=i,
         )
         if _coerced and _coerced_res is not None:
-            s["skip_kind"] = "flowdoc"
+            self.skip_kind = "flowdoc"
             return ToolGate.deny(_coerced_res)
 
-        if s["tool_args_malformed"]:
-            fail_kind = s["tool_args_fail_kind"]
-            parse_err = s["tool_args_parse_err"]
-            tool_args_text = s["tool_args_text"]
+        if self.tool_args_malformed:
+            fail_kind = self.tool_args_fail_kind
+            parse_err = self.tool_args_parse_err
+            tool_args_text = self.tool_args_text
             if fail_kind == "invalid_json":
                 _malformed_err = (
                     "工具调用参数不是合法 JSON："
@@ -1314,7 +1410,7 @@ class FlopsRunner(Runner):
                     "请重新发起该工具调用。"
                     f"（原始参数片段：{tool_args_text[:200]}）"
                 )
-            s["skip_kind"] = "malformed"
+            self.skip_kind = "malformed"
             return ToolGate.deny({
                 "success": False,
                 "error": _malformed_err,
@@ -1322,21 +1418,23 @@ class FlopsRunner(Runner):
                 "tool_args_fail_kind": fail_kind or "truncated",
             })
 
-        s["skip_kind"] = None
+        self.skip_kind = None
         return ToolGate.proceed()
 
     async def _block_wait(self, ctx, kind):
         """通用阻塞等待异步生成器：轮询已解出的结果，间歇发保活帧。
-        产品经 scratch 提供 ``<kind>_poll``（async () -> result|None）及可选
-        ``<kind>_keepalive`` / ``_poll_interval`` / ``_keepalive_every`` /
-        ``_timeout`` / ``_timeout_result``。"""
-        s = ctx.scratch
-        poll = s.get(f"{kind}_poll")
-        keepalive = s.get(f"{kind}_keepalive", ": ask-keepalive\n\n")
-        interval = s.get(f"{kind}_poll_interval", 1.0)
-        keepalive_every = s.get(f"{kind}_keepalive_every", 15.0)
-        timeout = s.get(f"{kind}_timeout", float(ASK_USER_QUESTION_WAIT_SECONDS))
-        timeout_result = s.get(f"{kind}_timeout_result", {"success": False, "status": "timeout"})
+        产品经 runner 属性提供 ``<kind>_poll``（async () -> result|None）及可选
+        ``<kind>_keepalive`` / ``_timeout`` / ``_timeout_result``（None = 用默认）。"""
+        def _a(suffix, default):
+            v = getattr(self, f"{kind}{suffix}", None)
+            return default if v is None else v
+
+        poll = _a("_poll", None)
+        keepalive = _a("_keepalive", ": ask-keepalive\n\n")
+        interval = _a("_poll_interval", 1.0)
+        keepalive_every = _a("_keepalive_every", 15.0)
+        timeout = _a("_timeout", float(ASK_USER_QUESTION_WAIT_SECONDS))
+        timeout_result = _a("_timeout_result", {"success": False, "status": "timeout"})
         waited = 0.0
         since_keepalive = 0.0
         while waited < timeout:
@@ -1356,7 +1454,6 @@ class FlopsRunner(Runner):
         """ask_user_question 完整 staging（PUI/redis/截断/落库）→ 挂起或 block-wait；
         敏感命令二次确认同款。staging 闭包与 _stage_ask_user_question/_block_wait
         仍住在帧发射层（self.hooks），随基类搬迁一起迁入。"""
-        s = ctx.scratch
         tool_name = call.function.name
         if (
             tool_name == "ask_user_question" and isinstance(result, dict)
@@ -1365,15 +1462,15 @@ class FlopsRunner(Runner):
         ):
             # 与内联 16723 同源：写 aq redis 记录 + PUI 标记 + 尾截断 + 落库 + APNs，
             # 事件（ask_user_question_required / Suspended）staged 进 aq_events。
-            s["current_tool_result"] = result
-            stage_ask_user_question(ctx, idx, s.get("tool_calls_dict") or [])
+            self.current_tool_result = result
+            stage_ask_user_question(self, ctx, idx, self.tool_calls_dict or [])
             _suspend_marker = None
-            for _e in s.get("aq_events") or []:
+            for _e in self.aq_events or []:
                 if isinstance(_e, _ev.Suspended):
                     _suspend_marker = _e.marker
                     continue
                 await ctx.emit(_e)
-            if s.get("aq_suspend"):
+            if self.aq_suspend:
                 return InteractionPlan.suspend(_suspend_marker or {
                     'kind': 'ask_user_question', 'tool_name': 'ask_user_question',
                     'index': idx, 'done': True,
@@ -1388,21 +1485,21 @@ class FlopsRunner(Runner):
                 if not handled:
                     return InteractionPlan.cont(result)
                 _suspend_marker = None
-                for _e in s.get("safety_review_events") or []:
+                for _e in self.safety_review_events or []:
                     if isinstance(_e, _ev.Suspended):
                         _suspend_marker = _e.marker
                         continue
                     await ctx.emit(_e)
-                if s.get("safety_suspend"):
+                if self.safety_suspend:
                     return InteractionPlan.suspend(_suspend_marker or {
                         'kind': 'sensitive_review', 'tool_name': call.function.name,
                         'index': idx, 'done': True,
                     })
-                if s.get("safety_rejected"):
-                    return InteractionPlan.cont(s.get("safety_result", result))
-                if s.get("safety_poll") is not None:
+                if self.safety_rejected:
+                    return InteractionPlan.cont((self.safety_result if self.safety_result is not None else result))
+                if self.safety_poll is not None:
                     return InteractionPlan.wait(self._block_wait(ctx, "safety"))
-                return InteractionPlan.cont(s.get("safety_result", result))
+                return InteractionPlan.cont((self.safety_result if self.safety_result is not None else result))
         # ── 原基类 after_execute 兜底尾巴（上面两分支未命中时）────────────────
         # ask/sensitive 的主路径已在本方法上段拦截；下面两个分支只有在 staging 闭包
         # 缺席（safety_prepare is None）等边角才可达，随基类体一并迁入保持语义原样。
@@ -1413,27 +1510,27 @@ class FlopsRunner(Runner):
                 'type': 'ask_user_question_required', 'tool_name': 'ask_user_question',
                 'index': idx, 'questions': result.get("questions"),
             }, ensure_ascii=False))
-            if SUSPEND_RESUME_USER_INPUT and not s.get("bridge_subagent_ctx"):
+            if SUSPEND_RESUME_USER_INPUT and not self.bridge_subagent_ctx:
                 return InteractionPlan.suspend({
                     'kind': 'ask_user_question', 'tool_name': 'ask_user_question',
                     'index': idx, 'done': True,
                 })
             return InteractionPlan.wait(self._block_wait(ctx, "ask"))
         if isinstance(result, dict) and result.get("requires_double_check"):
-            stage = s.get("safety_stage")   # loop 侧注入的 () -> None（跑 _stage_safety_review）
+            stage = self.safety_stage   # loop 侧注入的 () -> None（跑 _stage_safety_review）
             if callable(stage):
                 stage()
-            for _e in s.get("safety_review_events", []):
+            for _e in (self.safety_review_events or []):
                 await ctx.emit(_e)
-            if s.get("safety_suspend"):
-                return InteractionPlan.suspend(s.get("safety_suspend_marker") or {
+            if self.safety_suspend:
+                return InteractionPlan.suspend(self.safety_suspend_marker or {
                     'kind': 'sensitive_review', 'tool_name': tool_name, 'index': idx, 'done': True,
                 })
-            if s.get("safety_rejected"):
-                return InteractionPlan.cont(s.get("safety_result", result))
-            if s.get("safety_poll") is not None:
+            if self.safety_rejected:
+                return InteractionPlan.cont((self.safety_result if self.safety_result is not None else result))
+            if self.safety_poll is not None:
                 return InteractionPlan.wait(self._block_wait(ctx, "safety"))
-            return InteractionPlan.cont(s.get("safety_result", result))
+            return InteractionPlan.cont((self.safety_result if self.safety_result is not None else result))
         return InteractionPlan.cont()
 
     async def _h_prepare_dispatch(self, tool_calls, ctx):
@@ -1445,8 +1542,8 @@ class FlopsRunner(Runner):
 
     async def _h_build_tool_message(self, call, result, ctx):
         """产品 tool 消息形态（ensure_ascii=False 的 JSON 序列化）。"""
-        tcd = ctx.scratch.get("tool_calls_dict") or []
-        i = int(ctx.scratch.get("slot_index", 0))
+        tcd = self.tool_calls_dict or []
+        i = int((self.slot_index or 0))
         tool_call_id = tcd[i].get("id") if i < len(tcd) else getattr(call, "id", None)
         return {
             "role": "tool",
@@ -1460,9 +1557,9 @@ class FlopsRunner(Runner):
         await ctx.emit(_ev.ProductEvent('tool_call_done', {
             'type': 'tool_call_done', 'index': idx, 'success': _ok,
         }))
-        conversation = ctx.scratch.get("conversation") or {}
+        conversation = self.conversation or {}
         tool_name = call.function.name
-        parsed_tool_args = ctx.scratch.get("parsed_tool_args")
+        parsed_tool_args = self.parsed_tool_args
         _cowriter = apply_cowriter_layout_after_flowdoc_tool(
             conversation, ctx.conversation_id, tool_name, parsed_tool_args, result
         )
@@ -1476,12 +1573,11 @@ class FlopsRunner(Runner):
         post = self.drv_post_tool_slot
         if post is not None:
             post(call.function.name, result)
-        ctx.scratch["_dispatch_slot"] = int(ctx.scratch.get("_dispatch_slot", 0)) + 1
+        self._dispatch_slot = int((self._dispatch_slot or 0)) + 1
 
     async def _h_on_step_end(self, ctx) -> None:
         """tool 步收尾：skill/vision 注入、边界 drain、逐步保存（闭包）+ 帧发射。"""
-        s = ctx.scratch
-        if not s.get("had_tools"):
+        if not self.had_tools:
             return
         fin = self.drv_finish_tool_step
         if fin is None:
@@ -1506,19 +1602,18 @@ class FlopsRunner(Runner):
 
     async def _h_on_cancelled(self, ctx) -> None:
         """取消收尾：流中/派发中 → 打断快照；步顶干净态 → 帧发射层简单尾注。"""
-        s = ctx.scratch
         snap = self.drv_persist_cancel_snapshot
         if snap is not None and (
-            s.get("_in_dispatch")
-            or s.get("assistant_message")
-            or s.get("reasoning_message_content")
-            or s.get("_accumulated_tool_calls")
+            self._in_dispatch
+            or self.assistant_message
+            or self.reasoning_message_content
+            or self._accumulated_tool_calls
         ):
             snap()
             return
         # 步顶干净态：补打断尾注 + 落库（原基类 on_cancelled 体）
-        run_hooks = s.get("run_hooks")
-        conversation = s.get("conversation", {})
+        run_hooks = self.run_hooks
+        conversation = (self.conversation or {})
         ctx.messages.append({"role": "assistant", "content": CHAT_INTERRUPT_MARK})
         ctx.llm_messages.append({"role": "assistant", "content": CHAT_INTERRUPT_MARK})
         if run_hooks is not None:
@@ -1552,11 +1647,10 @@ class FlopsRunner(Runner):
     async def _h_build_assistant_message(self, text, reasoning, tool_calls, ctx):
         """assistant 轮成型：纯文本轮（与 _assistant_with_reasoning 闭包 1:1）或
         工具调用轮（content=text or None + OpenAI dict tool_calls），键序一致。"""
-        s = ctx.scratch
         r = (reasoning or "").strip()
-        _rs, _re = s.get("reasoning_started_ts"), s.get("reasoning_ended_ts")
-        chat_run_id = s.get("chat_run_id", "")
-        last_meta = s.get("last_call_meta")
+        _rs, _re = self.reasoning_started_ts, self.reasoning_ended_ts
+        chat_run_id = (self.chat_run_id or "")
+        last_meta = self.last_call_meta
 
         def _add_reasoning(d):
             if r:
@@ -1579,11 +1673,10 @@ class FlopsRunner(Runner):
 
     async def _h_on_turn_end(self, ctx) -> TurnDecision:
         """无工具步末的续跑判定：turn-end drain（任务事件）→ 待发队列 → AUTO。"""
-        s = ctx.scratch
-        run_hooks = s.get("run_hooks")
-        conversation = s.get("conversation", {})
-        assistant_text = s.get("assistant_message", "")
-        reasoning_text = s.get("reasoning_message_content", "")
+        run_hooks = self.run_hooks
+        conversation = (self.conversation or {})
+        assistant_text = (self.assistant_message or "")
+        reasoning_text = (self.reasoning_message_content or "")
 
         if run_hooks is not None:
             drained = run_hooks.try_drain_at_turn_end(
@@ -1616,17 +1709,17 @@ class FlopsRunner(Runner):
 
     async def _h_finalize(self, ctx, reason: str) -> None:
         """post-loop 收束：调度记忆蒸馏后台任务（RunLifecycleHooks 适配）。"""
-        run_hooks = ctx.scratch.get("run_hooks")
-        final_conversation = ctx.scratch.get("final_conversation")
-        final_messages = ctx.scratch.get("final_messages")
+        run_hooks = self.run_hooks
+        final_conversation = self.final_conversation
+        final_messages = self.final_messages
         if run_hooks is None or final_conversation is None or final_messages is None:
             return
         run_hooks.schedule_memory_steward_post_loop(
             final_conversation=final_conversation,
             final_messages=final_messages,
-            bound_agent=ctx.scratch.get("bound_agent", ""),
-            model_for_user=ctx.scratch.get("model_for_user", ""),
-            chat_run_id=ctx.scratch.get("chat_run_id", ""),
+            bound_agent=(self.bound_agent or ""),
+            model_for_user=(self.model_for_user or ""),
+            chat_run_id=(self.chat_run_id or ""),
             _extract_text_from_message_content=_extract_text_from_message_content,
         )
 
@@ -1635,8 +1728,8 @@ class FlopsRunner(Runner):
         fin = self.drv_finish_run
         if fin is not None:
             await fin()
-        final_conversation = (ctx.scratch.get("final_conversation")
-                              or ctx.scratch.get("conversation") or {})
+        final_conversation = (self.final_conversation
+                              or self.conversation or {})
         try:
             _us = final_conversation.get("usage_stats")
         except Exception:
@@ -1847,7 +1940,7 @@ class FlopsRunner(Runner):
 
             # 5) step end（产品：history_revision / vision-inject / step 帧）
             had_tools = bool(tool_calls)
-            ctx.scratch["had_tools"] = had_tools
+            self.had_tools = had_tools
             await self._h_on_step_end(ctx)
             for event in ctx.drain_events():
                 yield event
@@ -1977,15 +2070,14 @@ def _build_chatv2_driver(
         #
         # 每步元信息（reasoning / 耗时 / last_call_meta）从 agent_ctx.scratch 读：
         # 写它们的是驱动闭包（已搬到模块级工厂），跨函数作用域，只能经 scratch 传递。
-        _s = agent_ctx.scratch
         d: Dict[str, Any] = {"role": "assistant", "content": content or "", "run_id": chat_run_id}
-        _rc = _s.get("reasoning_message_content") or ""
+        _rc = runner.reasoning_message_content or ""
         if _rc.strip():
             d["reasoning_content"] = _rc
-            _rs, _re = _s.get("reasoning_started_ts"), _s.get("reasoning_ended_ts")
+            _rs, _re = runner.reasoning_started_ts, runner.reasoning_ended_ts
             if _rs is not None and _re is not None and _re >= _rs:
                 d["reasoning_seconds"] = round(_re - _rs, 2)
-        _meta = _s.get("last_call_meta")
+        _meta = runner.last_call_meta
         if _meta:
             d.setdefault("metadata", {})["llm"] = _meta
         return d
@@ -2046,27 +2138,28 @@ def _build_chatv2_driver(
         """步顶产品态刷新（inline 14225-14293 + 14493-14556 等价）。"""
         nonlocal model_for_user
         model_for_user = get_conversation_model(user_id, conversation)
-        _ks["model_for_user"] = model_for_user
+        runner.model_for_user = model_for_user
         # 每步计时复位（inline 14244-14252）
-        for _fk in ("_ts_await_marked", "_ts_first_chunk_marked",
-                    "_ts_substantive_marked", "_ts_step_end_marked"):
-            _ks[_fk] = False
+        runner._ts_await_marked = False
+        runner._ts_first_chunk_marked = False
+        runner._ts_substantive_marked = False
+        runner._ts_step_end_marked = False
         for _k in ("first_stream_chunk", "first_thinking_chunk", "first_text_chunk",
                    "llm_call_await_start", "step_end"):
             _step_timings.pop(_k, None)
-        _ks["timings_stream"] = None
-        _ks["_timing_stream_emitted"] = False
+        runner.timings_stream = None
+        runner._timing_stream_emitted = False
         # 每步文本/思考累积复位（inline 14644-14648）
-        _ks["assistant_message"] = ""
-        _ks["reasoning_message_content"] = ""
-        _ks["reasoning_started_ts"] = None
-        _ks["reasoning_ended_ts"] = None
-        _ks["_stream_finish_reason"] = None
-        _ks["_last_step_usage"] = None
-        _ks["_last_stream_usage_raw"] = None
-        _ks["_dispatch_slot"] = 0
-        _ks["_accumulated_tool_calls"] = []
-        _ks["_in_dispatch"] = False
+        runner.assistant_message = ""
+        runner.reasoning_message_content = ""
+        runner.reasoning_started_ts = None
+        runner.reasoning_ended_ts = None
+        runner._stream_finish_reason = None
+        runner._last_step_usage = None
+        runner._last_stream_usage_raw = None
+        runner._dispatch_slot = 0
+        runner._accumulated_tool_calls = []
+        runner._in_dispatch = False
         # resume ContextVar 每步复位（inline 14341-14342）
         _executor_resume_tool_call_ids.set(frozenset())
         _executor_resume_task_ids.set(frozenset())
@@ -2085,12 +2178,12 @@ def _build_chatv2_driver(
             _sk = []
         _eff = _merge_opened_and_skill_overlay(_op, _sk)
         _online = _list_online_local_executors(user_id)
-        _ks["available_tools"] = build_available_tools_for_chat(
+        runner.available_tools = build_available_tools_for_chat(
             _op, _online, skill_overlay_packages=_sk,
             user_id=user_id, model_id=model_for_user,
         )
-        _ks["_opened_packages"] = _op
-        _ks["_skill_overlay"] = _sk
+        runner._opened_packages = _op
+        runner._skill_overlay = _sk
         # 步顶 tool_domains：挂起重入（before_step 内）要用；每个 slot 再各自刷新
         _ks["tool_domains_current"] = ["/tools"] + list(_eff)
         # 单条 system + 投影（inline 14493-14556）
@@ -2141,20 +2234,20 @@ def _build_chatv2_driver(
         _sys_content = build_chat_system_prompt_content(
             _soul, _mem_sec, _pkg_catalog, _runtime, _opened_prompts,
         )
-        _ks["msgs_before_context_cache"] = (
+        runner.msgs_before_context_cache = (
             [{"role": "system", "content": _sys_content}]
             + build_llm_messages_with_read_pages_display_stripped(llm_messages)
         )
 
     def _k_stage_dispatch(tool_calls):
         """dispatch 改写 + pre-dispatch save（inline 15266-15390 等价）。"""
-        _ks["_dispatch_slot"] = 0
-        _ks["_in_dispatch"] = True
-        _ks["pending_agent_vision_attachments"] = []
-        _ks["pending_skill_user_injections"] = []
-        if _ks.get("resume_dispatch_only_this_step"):
-            tcd = list((_ks.get("assistant_msg") or {}).get("tool_calls") or [])
-            _ks["tool_calls_dict"] = tcd
+        runner._dispatch_slot = 0
+        runner._in_dispatch = True
+        runner.pending_agent_vision_attachments = []
+        runner.pending_skill_user_injections = []
+        if runner.resume_dispatch_only_this_step:
+            tcd = list((runner.assistant_msg or {}).get("tool_calls") or [])
+            runner.tool_calls_dict = tcd
         else:
             # 与内联 _streamed_tool_calls_to_objects 同语义：name/args strip，空 args → "{}"
             tcd = []
@@ -2188,12 +2281,12 @@ def _build_chatv2_driver(
                         },
                     }] + tcd
                 tcd = _merge_silent_on_executor_basic_for_invoke_skill_tool_calls(tcd, conversation)
-            _ks["tool_calls_dict"] = tcd
+            runner.tool_calls_dict = tcd
             # 注入结果回写 assistant 轮（build_assistant_message 已 append）
             _asst = messages[-1] if messages else {}
             if isinstance(_asst, dict) and _asst.get("role") == "assistant":
                 _asst["tool_calls"] = tcd
-                _ks["assistant_msg"] = _asst
+                runner.assistant_msg = _asst
             # pre-dispatch save + pending_tool_calls hash（inline 15358-15390）
             if is_chat_v2 and chat_run_id and app_state.redis_client_user:
                 try:
@@ -2230,7 +2323,7 @@ def _build_chatv2_driver(
                     arguments=(_td.get("function") or {}).get("arguments") or "{}",
                 ),
             )
-            for _td in _ks["tool_calls_dict"]
+            for _td in runner.tool_calls_dict
         ]
 
     def _k_stage_tool_slot(i: int) -> None:
@@ -2248,7 +2341,7 @@ def _build_chatv2_driver(
         if not isinstance(_sk2, list):
             _sk2 = []
         _ks["tool_domains_current"] = ["/tools"] + list(_merge_opened_and_skill_overlay(_op2, _sk2))
-        tcd = _ks.get("tool_calls_dict") or []
+        tcd = runner.tool_calls_dict or []
         _td = tcd[i] if i < len(tcd) else {"function": {}}
         tool_name = (_td.get("function") or {}).get("name") or ""
         tool_args = (_td.get("function") or {}).get("arguments")
@@ -2282,16 +2375,14 @@ def _build_chatv2_driver(
                         _malformed = True
                     if _malformed:
                         _fail_kind = "invalid_json" if _json_brackets_balanced(_ta) else "truncated"
-        _ks.update({
-            "tool_name": tool_name,
-            "slot_index": i,
-            "parsed_tool_args": parsed_tool_args,
-            "flops_authorization": (flops_auth or "").strip() or None,
-            "tool_args_malformed": _malformed,
-            "tool_args_fail_kind": _fail_kind,
-            "tool_args_parse_err": _parse_err,
-            "tool_args_text": tool_args_text,
-        })
+        runner.tool_name = tool_name
+        runner.slot_index = i
+        runner.parsed_tool_args = parsed_tool_args
+        runner.flops_authorization = (flops_auth or "").strip() or None
+        runner.tool_args_malformed = _malformed
+        runner.tool_args_fail_kind = _fail_kind
+        runner.tool_args_parse_err = _parse_err
+        runner.tool_args_text = tool_args_text
 
     def _k_post_tool_slot(tool_name: str, result: Any) -> None:
         """per-slot 副作用（inline 16034-16133 等价）：device touch / 附件 /
@@ -2321,7 +2412,7 @@ def _build_chatv2_driver(
         if tool_name == "local_read_file":
             _va = _extract_agent_vision_attachment_from_local_read_file_result(result)
             if _va is not None:
-                _ks["pending_agent_vision_attachments"].append(_va)
+                runner.pending_agent_vision_attachments.append(_va)
         if (
             tool_name in ("invoke_skill", "invoke_skill_on_executor")
             and isinstance(result, dict)
@@ -2333,7 +2424,7 @@ def _build_chatv2_driver(
                 conversation.pop("active_skill_user_injection", None)
                 conversation["active_skill_prompt"] = ""
                 if _inj:
-                    _ks["pending_skill_user_injections"].append(_inj)
+                    runner.pending_skill_user_injections.append(_inj)
             except Exception as _skill_inj_err:
                 logger.warning(
                     f"[{request_id}] {_time_offset(request_start_time)} "
@@ -2343,15 +2434,15 @@ def _build_chatv2_driver(
     def _k_finish_tool_step() -> Dict[str, Any]:
         """tool 步收尾（inline 16136-16263 等价）：注入 isMeta user、边界 drain、
         逐步保存 + history_revision、pending_tool_calls 清理。"""
-        _ks["_in_dispatch"] = False
-        for _skill_inj in _ks.get("pending_skill_user_injections") or []:
+        runner._in_dispatch = False
+        for _skill_inj in runner.pending_skill_user_injections or []:
             _meta_user = {"role": "user", "content": _skill_inj, "isMeta": True}
             messages.append(_meta_user)
             llm_messages.append(_meta_user)
-        if _ks.get("pending_agent_vision_attachments"):
+        if runner.pending_agent_vision_attachments:
             try:
                 _vmsg = _build_agent_vision_inject_user_message(
-                    _ks["pending_agent_vision_attachments"]
+                    runner.pending_agent_vision_attachments
                 )
                 messages.append(_vmsg)
                 llm_messages.append(_vmsg)
@@ -2410,11 +2501,11 @@ def _build_chatv2_driver(
 
     async def _k_finish_run() -> None:
         """run 收尾（inline 16335-16554 等价，steward 由 finalize 钩子接）。"""
-        assistant_message = _ks.get("assistant_message") or ""
-        reasoning_message_content = _ks.get("reasoning_message_content") or ""
-        reasoning_started_ts = _ks.get("reasoning_started_ts")
-        reasoning_ended_ts = _ks.get("reasoning_ended_ts")
-        _last_call_meta = _ks.get("last_call_meta")
+        assistant_message = runner.assistant_message or ""
+        reasoning_message_content = runner.reasoning_message_content or ""
+        reasoning_started_ts = runner.reasoning_started_ts
+        reasoning_ended_ts = runner.reasoning_ended_ts
+        _last_call_meta = runner.last_call_meta
         _run_finalize.drop_kernel_appended_tail(messages, chat_run_id)
         try:
             _merged = _conversation_store.load(user_id, conversation_id)
@@ -2471,14 +2562,14 @@ def _build_chatv2_driver(
                 try:
                     _nu, _nt, _tu = await asyncio.to_thread(
                         _suggest_conversation_title_sync, _cur, _msgs,
-                        request_id, request_start_time, _ks.get("model_for_user") or model_for_user,
+                        request_id, request_start_time, runner.model_for_user or model_for_user,
                     )
                     if _nu and _nt:
                         final_conversation["title"] = _nt
                         _tp = {"title": _nt}
                         if _tu:
                             try:
-                                usage_session.add_step(_get_auxiliary_model_id(_ks.get("model_for_user") or model_for_user, "title"), _tu)
+                                usage_session.add_step(_get_auxiliary_model_id(runner.model_for_user or model_for_user, "title"), _tu)
                                 final_conversation["usage_stats"] = merge_usage_stats(
                                     usage_stats_at_request_start, usage_session.to_dict(), MODEL_PRICE_REFERENCE,
                                 )
@@ -2523,22 +2614,22 @@ def _build_chatv2_driver(
                 logger.warning(f"[{request_id}] 用户级用量聚合失败: {_ue_agg}", exc_info=False)
         except Exception as _ue3:
             logger.warning(f"[{request_id}] 写入 usage_runs 失败: {_ue3}", exc_info=False)
-        _ks["final_conversation"] = final_conversation
-        _ks["final_messages"] = final_messages
+        runner.final_conversation = final_conversation
+        runner.final_messages = final_messages
 
     def _k_persist_cancel_snapshot() -> None:
         """chat_v2 worker task.cancel() 收尾（内联 _persist_llm_stream_cancelled_snapshot
         与 _persist_tool_execution_cancelled_from_slot 的 kernel 版）：按取消时所处阶段
         （dispatch 中 / LLM 流中带 tool 分片 / 纯文本）落打断快照。"""
-        assistant_message = _ks.get("assistant_message") or ""
-        reasoning_message_content = _ks.get("reasoning_message_content") or ""
-        reasoning_started_ts = _ks.get("reasoning_started_ts")
-        reasoning_ended_ts = _ks.get("reasoning_ended_ts")
-        _last_call_meta = _ks.get("last_call_meta")
-        if _ks.get("_in_dispatch"):
+        assistant_message = runner.assistant_message or ""
+        reasoning_message_content = runner.reasoning_message_content or ""
+        reasoning_started_ts = runner.reasoning_started_ts
+        reasoning_ended_ts = runner.reasoning_ended_ts
+        _last_call_meta = runner.last_call_meta
+        if runner._in_dispatch:
             # 工具执行期被打断：从当前槽起补 synthetic tool 行 + 尾注
-            tcd = _ks.get("tool_calls_dict") or []
-            _slot = int(_ks.get("_dispatch_slot", 0))
+            tcd = runner.tool_calls_dict or []
+            _slot = int((runner._dispatch_slot or 0))
             _partial = None
             try:
                 _p = finalize_exec_terminal_result(dict(_ks.get("acc_partial") or {}))
@@ -2564,7 +2655,7 @@ def _build_chatv2_driver(
             llm_messages.append({"role": "assistant", "content": CHAT_INTERRUPT_MARK})
             _hooks.persist_after_interrupt(conversation, messages)
             return
-        _atc = _ks.get("_accumulated_tool_calls") or []
+        _atc = runner._accumulated_tool_calls or []
         _tcd_snap: List[Dict[str, Any]] = []
         for _d in _atc:
             _fn = _d.get("function") or {}
@@ -2624,16 +2715,16 @@ def _build_chatv2_driver(
         """
         s = _ks
         tool_name = call.function.name
-        parsed = s.get("parsed_tool_args") or {}
-        i = int(s.get("slot_index", 0))
-        tcd = s.get("tool_calls_dict") or []
+        parsed = runner.parsed_tool_args or {}
+        i = int((runner.slot_index or 0))
+        tcd = runner.tool_calls_dict or []
         command_text, cwd_text = _sens_dec.extract_command_and_cwd(result, parsed)
-        s["safety_stage"] = None
-        s["safety_poll"] = None
-        s["safety_suspend"] = False
-        s["safety_rejected"] = False
-        s["safety_review_events"] = []
-        s["safety_result"] = result
+        runner.safety_stage = None
+        runner.safety_poll = None
+        runner.safety_suspend = False
+        runner.safety_rejected = False
+        runner.safety_review_events = []
+        runner.safety_result = result
 
         def _reexec_with_approval():
             _args = dict(parsed)
@@ -2661,23 +2752,23 @@ def _build_chatv2_driver(
         _matched = result.get("matched_rules") if isinstance(result.get("matched_rules"), list) else []
         _exec_ctx = _sens_dec.build_delete_review_context(tool_name, result)
 
-        s["current_tool_result"] = result
+        runner.current_tool_result = result
         stage_safety_review(
-            agent_ctx, i, tcd, tool_name, parsed, command_text, cwd_text,
+            runner, agent_ctx, i, tcd, tool_name, parsed, command_text, cwd_text,
             _matched,
             str(result.get("decision") or "need_confirm_after_warning").strip(),
             str(result.get("reason") or "").strip(),
             str(result.get("advice") or "").strip(),
             _exec_ctx, llm_messages,
         )
-        _review = s.get("safety_review")
+        _review = runner.safety_review
         _decision = _sens_dec.normalize_review_decision(_review)
 
-        if s.get("safety_suspend"):
+        if runner.safety_suspend:
             return True, result  # _stage_safety_review 已 staged 挂起 marker/事件
 
         if _decision == _sens_dec.DECISION_NEED_CONFIRM:
-            _review_id = s.get("safety_review_id")
+            _review_id = runner.safety_review_id
 
             async def _safety_poll():
                 """阻塞等待模式：等用户在确认卡上点选，返回最终 result。"""
@@ -2695,15 +2786,15 @@ def _build_chatv2_driver(
                     return _sens_dec.still_blocked_result(_review)
                 return _r
 
-            s["safety_poll"] = _safety_poll
-            s["safety_keepalive"] = ": safety-keepalive\n\n"
-            s["safety_timeout"] = float(SENSITIVE_REVIEW_WAIT_SECONDS)
-            s["safety_timeout_result"] = _sens_dec.timeout_result(_review)
+            runner.safety_poll = _safety_poll
+            runner.safety_keepalive = ": safety-keepalive\n\n"
+            runner.safety_timeout = float(SENSITIVE_REVIEW_WAIT_SECONDS)
+            runner.safety_timeout_result = _sens_dec.timeout_result(_review)
             return True, result
 
         if _decision == _sens_dec.DECISION_WITHDRAW:
-            s["safety_rejected"] = True
-            s["safety_result"] = _sens_dec.withdraw_and_rethink_result(_review)
+            runner.safety_rejected = True
+            runner.safety_result = _sens_dec.withdraw_and_rethink_result(_review)
             return True, result
 
         # allow / 其它：审核放行，带 approved 重跑
@@ -2716,7 +2807,7 @@ def _build_chatv2_driver(
             _raw = app_state.redis_client_user.get(_get_ask_user_question_key(user_id, conversation_id))
         except Exception:
             return None
-        _qs = _ks.get("aq_questions")
+        _qs = runner.aq_questions
         if not _raw:
             return {"success": False, "status": "expired", "questions": _qs,
                     "error": "提问已取消或失效",
@@ -2777,34 +2868,30 @@ def _build_chatv2_driver(
     runner.drv_note_run_progress = _k_note_run_progress
     runner.drv_apply_resume_user_interaction = _k_apply_resume_user_interaction
     runner.drv_persist_cancel_snapshot = _k_persist_cancel_snapshot
-    _ks.update({
-        "ask_poll": _k_ask_poll,
-        "ask_timeout_result": {
-            "success": False, "status": "timeout", "questions": None,
-            "error": "用户未在规定时间内做出选择",
-            "agent_hint": "提问超时：用户未点选，**不代表拒绝**。可向用户说明并询问是否继续；不要替用户猜答案。",
-        },
-    })
+    runner.ask_poll = _k_ask_poll
+    runner.ask_timeout_result = {
+        "success": False, "status": "timeout", "questions": None,
+        "error": "用户未在规定时间内做出选择",
+        "agent_hint": "提问超时：用户未点选，**不代表拒绝**。可向用户说明并询问是否继续；不要替用户猜答案。",
+    }
 
-    _ks.update({
-        "is_chat_v2": is_chat_v2,
-        "chat_run_id": chat_run_id,
-        "conversation": conversation,
-        "run_hooks": _hooks,
-        "request_start_time": request_start_time,
-        "mark_timing": _mark_timing,
-        "step_timings": _step_timings,
-        # on_chunk / on_stream_end 钩子经 ctx 取用的请求级依赖（原先由 _KernelLLM 闭包捕获）
-        "timing_enabled": _timing_enabled,
-        "tts_synth": _tts_synth,
-        "usage_session": usage_session,
-        "compute_ttft_ms": _compute_ttft_ms,
-        "compute_thinking_ms": _compute_thinking_ms,
-        "compute_text_generation_ms": _compute_text_generation_ms,
-        "thinking_strength_request": thinking_strength_request,
-        "bound_agent": _bound_agent,
-        "model_for_user": model_for_user,
-    })
+    runner.is_chat_v2 = is_chat_v2
+    runner.chat_run_id = chat_run_id
+    runner.conversation = conversation
+    runner.run_hooks = _hooks
+    runner.request_start_time = request_start_time
+    runner.mark_timing = _mark_timing
+    runner.step_timings = _step_timings
+    # on_chunk / on_stream_end 钩子经 runner 属性取用的请求级依赖（原先由 _KernelLLM 闭包捕获）
+    runner.timing_enabled = _timing_enabled
+    runner.tts_synth = _tts_synth
+    runner.usage_session = usage_session
+    runner.compute_ttft_ms = _compute_ttft_ms
+    runner.compute_thinking_ms = _compute_thinking_ms
+    runner.compute_text_generation_ms = _compute_text_generation_ms
+    runner.thinking_strength_request = thinking_strength_request
+    runner.bound_agent = _bound_agent
+    runner.model_for_user = model_for_user
     runner.drv_try_continue_with_send_queue = _try_continue_with_send_queue
     runner.drv_task_event_sse = task_event_injection_sse
     runner.drv_send_queue_trigger_sse = send_queue_trigger_sse
@@ -2822,6 +2909,6 @@ def _build_chatv2_driver(
     runner.drv_post_tool_slot = _k_post_tool_slot
     runner.drv_finish_tool_step = _k_finish_tool_step
     runner.drv_finish_run = _k_finish_run
-    # 闭包表已由上面两处 _ks.update 直接写进调用方的 scratch（同一 dict 对象）；
-    # 这里只把两个 AgentLoop seam 交回去。
+    # 状态与闭包表已直接挂 runner 实例属性（scratch 仅剩 dispatch 适配器共享的
+    # acc_partial / _tool_started_at / tool_domains_current 三键）；这里只把两个 AgentLoop seam 交回去。
     return _flops_llm_client, _flops_exec_adapter
