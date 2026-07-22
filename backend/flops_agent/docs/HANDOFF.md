@@ -84,13 +84,14 @@
         搬入 llm_system（`a4ed17d`：request_log / vision_caps 读写同模块 / wire_prep）。
       - `generate_response` 内嵌 `_assistant_with_reasoning` 闭包与
         `_h_build_assistant_message` 语义重合——emit 翻转时一并收敛。
-      - `_stage_ask_user_question`(94) / `_stage_safety_review`(150) 两个 staging
-        助手（PUI/redis/截断/APNs 耦合重；`_h_after_execute` 经 self.hooks 调用
-        前者，driver 闭包 3887 经 `_flops_hooks` 调用后者）；
-      - 之后：删两个钩子类壳 + `_build_chatv2_driver` 闭包态挪进 `self` +
-        `run_events` 翻 emit（golden 采样点同步挪订阅流，先双点录基准）= 第 9 步。
-- ⬜ 9. 删掉两个钩子类 + `_build_chatv2_driver` + `ChatV2Run`（chatv2_run.py 的
-      类本体已不在服务路径，store 注入 `set_run_store` 仍在用）。
+      - ✅ 两 staging 助手已迁 + **两钩子类整体退役**（`4558aad`）：
+        stage_ask_user_question / stage_safety_review 为 flops_runner 模块函数；
+        随迁 PUI 四原语→interrupt_helpers、spawn_push→push_apns；挂起落库
+        store 经 set_conversation_store 注入；测试的 AST 抽取装载器退役。
+      - 之后：`_build_chatv2_driver` 闭包态挪进 `self` + `run_events` 翻 emit
+        （golden 采样点同步挪订阅流，先双点录基准）= 第 9 步收尾。
+- 🔶 9. ✅ 两个钩子类已删（`4558aad`）；剩 `_build_chatv2_driver`（840 行闭包态
+      挪 Runner `self`）+ `ChatV2Run` 类本体（已不在服务路径）+ emit 翻转。
 
 ---
 
