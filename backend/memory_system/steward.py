@@ -43,6 +43,7 @@ from common.proxy_config import llm_proxy_env_for_model
 from llm_system.dashscope_cache import maybe_apply_dashscope_context_cache
 from usage_system.metering import parse_usage_from_chunk_or_response
 
+from memory_system.kernel_runner import StewardPolicy, run_steward_on_kernel
 from memory_system.tool_guard import (
     conversation_phase_file_refusal,
     encryption_refusal,
@@ -1253,12 +1254,11 @@ def run_memory_steward_after_turn_sync(
 
         phases_to_run = canonical_phase_sequence(requested_phases)
 
-        for phase in phases_to_run:
+        def _build_phase_user(phase: str) -> str:
             preview_last_seven = ""
             if phase == "recent":
                 preview_last_seven = _truncate(
-                    get_agent_daily_memory_snapshot_text(r, uid, aid),
-                    12000,
+                    get_agent_daily_memory_snapshot_text(r, uid, aid), 12000
                 )
             phase_user = _phase_user_message(
                 phase,
@@ -1275,114 +1275,55 @@ def run_memory_steward_after_turn_sync(
                 phase_user += capacity_note(
                     used=_phase_used.get(phase, 0), cap=_phase_cap[phase]
                 )
-            msg_list.append({"role": "user", "content": phase_user})
-            tools = _tools_for_phase(phase)
-            phase_label = _phase_log_label(phase)
-            _memstew_log_line(log_f, f"=== phase {phase} ({phase_label})")
+            return phase_user
 
-            saw_done_this_phase = False
-            nudged_no_tools = False
-            for turn_i in range(max_turns):
-                _memstew_log_line(log_f, f"--- turn {turn_i + 1}/{max_turns} [{phase}]")
-                _msgs_for_api = maybe_apply_dashscope_context_cache(msg_list, logical_model)
-                # 后台 steward agent loop：按模型 scoped 设/还原 proxy env（同模型贯穿全循环）
-                with llm_proxy_env_for_model(logical_model):
-                    response = litellm.completion(
-                        model=_lm_model,
-                        messages=_msgs_for_api,
-                        tools=tools,
-                        tool_choice="auto",
-                        temperature=0,
-                        **_lm_kw,
-                    )
-                step_u = parse_usage_from_chunk_or_response(response)
-                usage_acc = _merge_usage(usage_acc, step_u)
-                if step_u:
-                    _memstew_log_line(log_f, f"usage_step: {step_u}")
-
-                if not hasattr(response, "choices") or not response.choices:
-                    _memstew_log_line(log_f, "(no choices in response, stop phase)")
-                    break
-                message = response.choices[0].message
-                tool_calls = getattr(message, "tool_calls", None)
-                ac = getattr(message, "content", None)
-                if ac:
-                    _memstew_log_line(
-                        log_f,
-                        "assistant_text: " + _truncate(str(ac), 1500),
-                    )
-
-                action = turn_action(
-                    has_tool_calls=bool(tool_calls), already_nudged=nudged_no_tools
-                )
-                if action == NUDGE:
-                    nudged_no_tools = True
-                    _memstew_log_line(
-                        log_f, "(no tool_calls — nudge: require memory_steward_done or read/edit)"
-                    )
-                    msg_list.append({"role": "user", "content": NO_TOOLS_NUDGE})
-                    continue
-                if action == STOP:
-                    _memstew_log_line(log_f, "(no tool_calls after nudge, end phase)")
-                    break
-
-                msg_list.append(_assistant_message_to_dict(message))
-
-                saw_done = False
-                for tc in tool_calls:
-                    fn = getattr(tc, "function", None)
-                    fn_name = getattr(fn, "name", None) or ""
-                    args = _parse_tool_arguments(getattr(fn, "arguments", None) if fn else None)
-                    tid = getattr(tc, "id", None) or ""
-                    _memstew_log_line(
-                        log_f,
-                        f"tool_call {fn_name} id={tid} args={_format_tool_args_for_log(fn_name, args)}",
-                    )
-                    result = _execute_memory_steward_tool(
-                        fn_name,
-                        args,
-                        r,
-                        uid,
-                        aid,
-                        today_iso,
-                        conv_id,
-                        request_id,
-                        request_start_time,
-                        get_time_offset,
-                        applied_set,
-                        phase,
-                    )
-                    _memstew_log_line(
-                        log_f,
-                        f"tool_result {fn_name}: {_format_tool_result_for_log(result)}",
-                    )
-                    msg_list.append(
-                        {
-                            "role": "tool",
-                            "tool_call_id": tid,
-                            "content": result,
-                        }
-                    )
-                    if fn_name == "memory_steward_done":
-                        saw_done = True
-
-                if saw_done:
-                    saw_done_this_phase = True
-                    _memstew_log_line(log_f, "(memory_steward_done, next phase)")
-                    break
-
-            if not saw_done_this_phase:
-                _memstew_log_line(
-                    log_f,
-                    f"WARNING phase {phase} ended without memory_steward_done",
+        def _call_llm(messages: List[dict], tools: Any):
+            # 全部策略（模型/代理/缓存/温度）收在这个闭包；litellm 经模块全局晚绑定
+            # （测试 harness 打桩 steward.litellm 仍然生效）。
+            _msgs_for_api = maybe_apply_dashscope_context_cache(messages, logical_model)
+            with llm_proxy_env_for_model(logical_model):
+                return litellm.completion(
+                    model=_lm_model,
+                    messages=_msgs_for_api,
+                    tools=tools,
+                    tool_choice="auto",
+                    temperature=0,
+                    **_lm_kw,
                 )
 
-            msg_list.append(
-                {
-                    "role": "assistant",
-                    "content": _synthetic_phase_closed(phase_label),
-                }
-            )
+        def _on_usage(resp: Any) -> None:
+            nonlocal usage_acc
+            step_u = parse_usage_from_chunk_or_response(resp) if resp is not None else None
+            usage_acc = _merge_usage(usage_acc, step_u)
+            if step_u:
+                _memstew_log_line(log_f, f"usage_step: {step_u}")
+
+        # 机械换内核循环（memory_system.kernel_runner）：阶段机 = plan_step、
+        # nudge = should_continue、工具 = execute_tool 覆写；本函数只供策略。
+        run_steward_on_kernel(
+            call_llm=_call_llm,
+            msg_list=msg_list,
+            policy=StewardPolicy(
+                phases=list(phases_to_run),
+                max_turns=max_turns,
+                done_name="memory_steward_done",
+                nudge_text=NO_TOOLS_NUDGE,
+                build_phase_user=_build_phase_user,
+                tools_for=_tools_for_phase,
+                phase_label=_phase_log_label,
+                synth_ack=_synthetic_phase_closed,
+                exec_tool=lambda name, args, phase: _execute_memory_steward_tool(
+                    name, args, r, uid, aid, today_iso, conv_id, request_id,
+                    request_start_time, get_time_offset, applied_set, phase,
+                ),
+                parse_args=_parse_tool_arguments,
+                fmt_args=_format_tool_args_for_log,
+                fmt_result=_format_tool_result_for_log,
+                trunc=_truncate,
+                log=lambda line: _memstew_log_line(log_f, line),
+                on_usage=_on_usage,
+            ),
+        )
 
         applied = sorted(applied_set)
         _memstew_log_line(
