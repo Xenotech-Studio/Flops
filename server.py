@@ -6838,6 +6838,7 @@ from tools.executor_reconcile import (
     should_reconcile_disconnected,
 )
 from routers.admin import _litellm_nonstream_message_content
+from conversation_system.request_intent import Intent as RequestIntent, classify as classify_request_intent
 from tools.executor_routing import (
     _executor_drain_inflight_for_conversation,
     _executor_register_inflight,
@@ -13723,7 +13724,12 @@ async def chat_stream(
             or bool(flops_attachment_meta)
             or bool(flops_refs_meta)
         )
-        if is_chat_v2 and not internal_resume and not background_trigger and not resume_user_interaction and (subscribe_only or (not _msg_nonempty and not regenerate and not continue_agent)):
+        # 意图判定收在一处（见 conversation_system/request_intent）——此前是一个五项
+        # 布尔式，加一种意图就要回去检查每一处条件式有没有漏掉它。
+        _intent = classify_request_intent(
+            request, is_chat_v2=is_chat_v2, message_nonempty=bool(_msg_nonempty)
+        )
+        if not _intent.starts_execution:
             run = await _chat_v2_get_run(user_id, conversation_id, run_id_from_client)
             if run is None:
                 if run_id_from_client:
