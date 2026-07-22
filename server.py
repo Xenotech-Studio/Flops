@@ -10214,7 +10214,10 @@ async def chat_stream(
             _anchor = resolve_regenerate_anchor(
                 _req, session=_ksession, log=logger, log_prefix=_cenv["log_prefix"]
             )
-            _ksession.truncate_after(_anchor.message_id, consent=True)
+            if _anchor.kind == "task_event":
+                _ksession.truncate_after(_anchor.message_id, consent=True)
+            else:
+                _ksession.rewind_to_user_turn(_anchor.user_turn, consent=True)
             _prefix_len = apply_regenerate_edit(
                 _req, session=_ksession, conversation=conversation,
                 log=logger, log_prefix=_cenv["log_prefix"],
