@@ -37,11 +37,8 @@ def test_every_exported_name_exists():
 
 
 KNOWN_COLLISIONS = {
-    # 名字: (定义它的子模块, 到期条件)
-    "StepPlan": (
-        {"hooks", "interaction"},
-        "server.py 的过渡期 hooks 类退役后删掉 hooks.StepPlan",
-    ),
+    # 名字: (定义它的子模块, 到期条件)。2026-07-23 起为空 —— hooks.StepPlan 撞名
+    # 已随双词汇合并（对齐审计 B3）消失。
 }
 """**已知**的同名不同源，各自都有到期条件。
 
@@ -87,13 +84,15 @@ def test_no_new_name_collisions_appear():
     print("test_no_new_name_collisions_appear OK")
 
 
-def test_known_collisions_are_still_real():
-    """已知清单不该留着过期条目 —— 问题解决了就该从清单里去掉，否则它会盖住复发。"""
-    import flops_agent.hooks as _h
-    import flops_agent.interaction as _i
-
-    assert _h.StepPlan is not _i.StepPlan, "StepPlan 撞名已消失，请从 KNOWN_COLLISIONS 删除"
-    print("test_known_collisions_are_still_real OK")
+def test_hooks_module_is_gone():
+    """双词汇已合并（2026-07-23 对齐审计 B3）：hooks.py 退役，ToolGate/TurnDecision
+    并入 interaction；StepPlan/Interaction 只剩实体形态一套。"""
+    try:
+        import flops_agent.hooks  # noqa: F401
+    except ModuleNotFoundError:
+        print("test_hooks_module_is_gone OK")
+        return
+    raise AssertionError("flops_agent.hooks 应已退役")
 
 
 def test_step_plan_is_the_entity_form():
@@ -103,19 +102,6 @@ def test_step_plan_is_the_entity_form():
         assert callable(getattr(fa.StepPlan, verb)), verb
     print("test_step_plan_is_the_entity_form OK")
 
-
-def test_legacy_hook_form_is_still_reachable_directly():
-    """server.py 过渡期还在用旧形态 —— 它从 flops_agent.hooks 直接 import，不受影响。
-
-    这条同时是一道提醒：这两个东西并存是过渡态，等 server.py 的 hooks 类退役就该
-    删掉旧的。
-    """
-    from flops_agent.hooks import StepPlan as LegacyStepPlan
-
-    assert LegacyStepPlan is not fa.StepPlan
-    for verb in ("proceed", "skip_llm", "stop"):
-        assert callable(getattr(LegacyStepPlan, verb)), verb
-    print("test_legacy_hook_form_is_still_reachable_directly OK")
 
 
 def test_callable_looking_attributes_are_actually_callable():
@@ -143,7 +129,9 @@ def test_contract_is_not_accidentally_shrinking():
 
     这个下限值随白皮书走；真要缩减契约就连同这里一起改，让删除必须过一次脑子。
     """
-    assert len(fa.__all__) >= 60, f"导出数掉到 {len(fa.__all__)}，是有意删的吗"
+    # 2026-07-23 基线下调：product_hooks 委托机制 + AgentLoop + 旧词汇（对齐审计
+    # A1/A2/B3）有意退役，导出面净减。
+    assert len(fa.__all__) >= 55, f"导出数掉到 {len(fa.__all__)}，是有意删的吗"
     print("test_contract_is_not_accidentally_shrinking OK")
 
 
