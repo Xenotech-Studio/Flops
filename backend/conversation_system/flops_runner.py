@@ -666,6 +666,7 @@ class FlopsRunner(Runner):
         self.compute_ttft_ms: Any = None
         self.compute_thinking_ms: Any = None
         self.compute_text_generation_ms: Any = None
+        self.timeline: Any = None
         self.thinking_strength_request: Any = None
         self.bound_agent = ""
         self.model_for_user = ""
@@ -2010,12 +2011,6 @@ class FlopsRunner(Runner):
         session_log_file=None,
         session_log_var=None,
         sse_serialize=None,
-        _compute_text_generation_ms,
-        _compute_thinking_ms,
-        _compute_ttft_ms,
-        _mark_timing,
-        _step_timings,
-        _timing_enabled,
         _tts_synth,
         active_device_id,
         chat_run_id,
@@ -2049,14 +2044,18 @@ class FlopsRunner(Runner):
         self.chat_run_id = chat_run_id
         self.conversation = conversation
         self.request_start_time = request_start_time
-        self.mark_timing = _mark_timing
-        self.step_timings = _step_timings
-        # on_chunk / on_stream_end 经属性取用的请求级依赖（原先由 _KernelLLM 闭包捕获）
-        self.timing_enabled = _timing_enabled
+        # 计时器完全在 Runner 内（用户定界）：诊断刻度零点 = 本轮装配时刻；
+        # ttft/thinking/text 三个派生口径全是打点差值，不受零点影响。
+        # 端点阶段的三个旧打点（kconv_ready/load_done/flowdoc_save_done）随之消亡。
+        _tl = RunTimeline(enabled=True)
+        self.timeline = _tl
+        self.mark_timing = _tl.mark
+        self.step_timings = _tl.timings
+        self.timing_enabled = _tl.enabled
+        self.compute_ttft_ms = _tl.ttft_ms
+        self.compute_thinking_ms = _tl.thinking_ms
+        self.compute_text_generation_ms = _tl.text_generation_ms
         self.tts_synth = _tts_synth
-        self.compute_ttft_ms = _compute_ttft_ms
-        self.compute_thinking_ms = _compute_thinking_ms
-        self.compute_text_generation_ms = _compute_text_generation_ms
         self.thinking_strength_request = thinking_strength_request
         self.user_id = user_id
         self.conversation_id = conversation_id
