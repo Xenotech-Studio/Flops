@@ -1,9 +1,7 @@
 """KernelChatV2Run（内核 Run 承载 chat_v2，Run 统一第 6 步）对拍测试。
 
-golden 只对比 ``_sse_serialize`` 产出的事件帧；订阅侧的机械（buffer/store 落盘、
-实时游标注入、finish 尾帧、重连回放）在切换中整个换了实现 —— 这里拿**同一 chunk
-序列**分别喂历史 ``ChatV2Run`` 与新 ``KernelChatV2Run``，要求以下四路输出逐字节
-一致：
+golden 只对比事件帧；订阅侧的机械（buffer/store 落盘、实时游标注入、finish
+尾帧、重连回放）由本测试钉住 —— 拿固定 chunk 序列喂 ``KernelChatV2Run``，要求四路输出与退役前实录的 LEGACY_* 字面量逐字节一致：
 
 1. store 落盘序列（append_chunks 的每一批）
 2. 合并后 buffer（旧 buffer vs 内核 log）
@@ -19,7 +17,6 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(_HERE, ".."))
 
 from conversation_system import chatv2_run as cr  # noqa: E402
-from conversation_system.chatv2_run import ChatV2Run  # noqa: E402
 from conversation_system.kernel_chatv2 import KernelChatV2Run  # noqa: E402
 from llm_system.stream_coalescer_impl import ChatV2StreamCoalescer  # noqa: E402
 from flops_agent.execution import RunStatus  # noqa: E402
@@ -38,6 +35,42 @@ CHUNKS = [
     sse({"type": "tool_call_delta", "index": 0, "arguments_delta": ": 1}"}),
     sse({"type": "tool_result", "index": 0, "result": "ok"}),
     sse({"content": "尾段未冲"}),   # finish 时仍 pending → 走 flush + v2_buffer_cursor
+]
+
+
+# ── 冻结基准：历史 ChatV2Run 对同一 CHUNKS 的四路输出（老类退役前实录）────────
+# 旧实现已删除；这些字面量就是它的行为快照，KernelChatV2Run 必须逐字节复现。
+LEGACY_STORE_BATCHES = [
+    [
+        "data: {\"content\": \"你好\", \"done\": false}\n\n",
+        "data: {\"type\": \"tool_call\", \"name\": \"t\"}\n\n"
+    ],
+    [
+        "data: {\"type\": \"tool_call_delta\", \"index\": 0, \"arguments_delta\": \"{\\\"a\\\": 1}\"}\n\n",
+        "data: {\"type\": \"tool_result\", \"index\": 0, \"result\": \"ok\"}\n\n"
+    ],
+    [
+        "data: {\"content\": \"尾段未冲\"}\n\n"
+    ]
+]
+
+LEGACY_BUFFER = [
+    "data: {\"content\": \"你好\", \"done\": false}\n\n",
+    "data: {\"type\": \"tool_call\", \"name\": \"t\"}\n\n",
+    "data: {\"type\": \"tool_call_delta\", \"index\": 0, \"arguments_delta\": \"{\\\"a\\\": 1}\"}\n\n",
+    "data: {\"type\": \"tool_result\", \"index\": 0, \"result\": \"ok\"}\n\n",
+    "data: {\"content\": \"尾段未冲\"}\n\n"
+]
+
+LEGACY_LIVE = [
+    "data: {\"content\": \"你\", \"_replay_from\": 0}\n\n",
+    "data: {\"content\": \"好\", \"_replay_from\": 0}\n\n",
+    "data: {\"type\": \"tool_call\", \"name\": \"t\", \"_replay_from\": 2}\n\n",
+    "data: {\"type\": \"tool_call_delta\", \"index\": 0, \"arguments_delta\": \"{\\\"a\\\"\", \"_replay_from\": 2}\n\n",
+    "data: {\"type\": \"tool_call_delta\", \"index\": 0, \"arguments_delta\": \": 1}\", \"_replay_from\": 2}\n\n",
+    "data: {\"type\": \"tool_result\", \"index\": 0, \"result\": \"ok\", \"_replay_from\": 4}\n\n",
+    "data: {\"content\": \"尾段未冲\", \"_replay_from\": 4}\n\n",
+    "data: {\"type\": \"v2_buffer_cursor\", \"replay_from\": 5}\n\n"
 ]
 
 
@@ -89,24 +122,6 @@ def with_store(store):
     cr.set_run_store(store)
 
 
-async def _drive_legacy(chunks, *, interrupted=False):
-    """老路径：ChatV2Run.append 逐条 + finish；带一个在线订阅者。"""
-    run = ChatV2Run(user_id="u", conversation_id="c", run_id="r_old")
-    q: asyncio.Queue = asyncio.Queue()
-    await run.add_subscriber(q)
-    for c in chunks:
-        await run.append(c)
-    run.interrupted = interrupted
-    await run.finish()
-    live = []
-    while True:
-        item = q.get_nowait()
-        if item is None:
-            break
-        live.append(item)
-    return run, live
-
-
 async def _drive_kernel(chunks, *, interrupted=False, store=None):
     """新路径：KernelChatV2Run.emit 逐条 + finish；落盘走内核 RunStore 机制。"""
     store = store if store is not None else cr.get_run_store()
@@ -132,49 +147,42 @@ async def _drive_kernel(chunks, *, interrupted=False, store=None):
 
 
 def test_store_buffer_live_parity():
-    old_store, new_store = FakeStore(), FakeStore()
-    with_store(old_store)
-    old_run, old_live = asyncio.run(_drive_legacy(CHUNKS))
+    new_store = FakeStore()
     with_store(new_store)
     new_run, new_live = asyncio.run(_drive_kernel(CHUNKS))
 
     # 1. store 落盘批次逐一致（去掉 run_id 维度）
-    assert [p for _, p in old_store.appended] == [p for _, p in new_store.appended], (
-        f"\nold={old_store.appended}\nnew={new_store.appended}"
+    assert [p for _, p in new_store.appended] == LEGACY_STORE_BATCHES, (
+        f"\nnew={new_store.appended}"
     )
-    # 2. 合并后 buffer == 内核 log
-    assert old_run.buffer == new_run._log
+    # 2. 合并后内核 log == 冻结 buffer
+    assert new_run._log == LEGACY_BUFFER
     # 3. 在线实时流逐字节一致（含 _replay_from 注入值与 v2_buffer_cursor 尾帧）
-    assert old_live == new_live, f"\nold={old_live}\nnew={new_live}"
+    assert new_live == LEGACY_LIVE, f"\nnew={new_live}"
     # 4. store 终态标记一致
-    assert [m for m, _ in old_store.marks] == [m for m, _ in new_store.marks] == ["done"]
+    assert [m for m, _ in new_store.marks] == ["done"]
     print("test_store_buffer_live_parity OK")
 
 
 def test_replay_parity_at_every_cursor():
-    old_store, new_store = FakeStore(), FakeStore()
-    with_store(old_store)
-    old_run, _ = asyncio.run(_drive_legacy(CHUNKS))
+    new_store = FakeStore()
     with_store(new_store)
     new_run, _ = asyncio.run(_drive_kernel(CHUNKS))
 
     async def _replay(run, k):
         return [d.event async for d in run.subscribe(from_cursor=k)]
 
-    for k in range(len(old_run.buffer) + 1):
-        old_tail = old_run.buffer[k:]                     # 老 snapshot(replay_from=k) 语义
+    for k in range(len(LEGACY_BUFFER) + 1):
         new_tail = asyncio.run(_replay(new_run, k))
-        assert old_tail == new_tail, f"from_cursor={k} 回放错位"
+        assert LEGACY_BUFFER[k:] == new_tail, f"from_cursor={k} 回放错位"
     print("test_replay_parity_at_every_cursor OK")
 
 
 def test_interrupted_mark_parity():
-    old_store, new_store = FakeStore(), FakeStore()
-    with_store(old_store)
-    asyncio.run(_drive_legacy(CHUNKS, interrupted=True))
+    new_store = FakeStore()
     with_store(new_store)
     asyncio.run(_drive_kernel(CHUNKS, interrupted=True))
-    assert [m for m, _ in old_store.marks] == [m for m, _ in new_store.marks] == ["interrupted"]
+    assert [m for m, _ in new_store.marks] == ["interrupted"]
     print("test_interrupted_mark_parity OK")
 
 
