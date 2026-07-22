@@ -38,8 +38,20 @@
 """
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
+
+from fastapi import HTTPException
+
+from tools.message_normalize import (
+    _chat_multimodal_max_images,
+    _client_chat_message_nonempty,
+    _extract_flops_attachments_from_raw_message,
+    _extract_flops_refs_from_request_body,
+    _extract_text_from_message_content,
+    _normalize_client_chat_message,
+)
 
 
 class Intent(str, Enum):
@@ -136,3 +148,166 @@ def conflicting_fields(body: Optional[Dict[str, Any]], *, message_nonempty: bool
 
 
 __all__ = ["Intent", "classify", "conflicting_fields"]
+
+
+@dataclass
+class ChatRequest:
+    """一次 /chat 调用的**解析结果**：归一化字段 + 意图。
+
+    解析（本类构造）是纯函数；:meth:`validate`（组合合法性 400）与
+    :meth:`log_user_message` 由端点在**原有时序位置**调用 —— 解析先于会话存在性
+    404 与密钥解包，校验在其后，保持错误码优先级与历史一致。
+    """
+
+    body: Dict[str, Any]
+    is_chat_v2: bool
+    raw_client_message: Any
+    message: Any
+    attachments: List[dict]
+    refs: List[dict]
+    regenerate: bool
+    continue_agent: bool
+    internal_resume_run_id: str
+    internal_resume: bool
+    background_trigger: bool
+    resume_user_interaction: bool
+    request_device_id: str
+    active_device_id: str
+    subscribe_only: bool
+    thinking_strength: Optional[str]
+    run_id_from_client: str
+    replay_from: int
+    msg_nonempty: bool
+    intent: Intent = field(default=Intent.SUBSCRIBE)
+
+    def validate(self) -> None:
+        """组合合法性检查（逐条与历史端点内联版同序同文案）。"""
+        b = self
+        if (not b.regenerate and not b.continue_agent and not b.internal_resume
+                and not b.background_trigger and not b.resume_user_interaction
+                and not b.msg_nonempty):
+            raise HTTPException(status_code=400, detail="Message is required")
+
+        if b.background_trigger and (
+            b.regenerate or b.continue_agent or b.internal_resume or b.msg_nonempty
+            or bool(b.attachments) or bool(b.refs) or b.subscribe_only
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="background_trigger cannot combine with message, attachments, regenerate, continue_agent, internal_resume, or subscribe_only",
+            )
+
+        if b.resume_user_interaction and (
+            b.regenerate or b.continue_agent or b.internal_resume or b.background_trigger
+            or b.msg_nonempty or bool(b.attachments) or bool(b.refs) or b.subscribe_only
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="resume_user_interaction cannot combine with message, attachments, regenerate, continue_agent, internal_resume, background_trigger, or subscribe_only",
+            )
+
+        if b.internal_resume and (
+            b.regenerate or b.continue_agent or b.msg_nonempty
+            or bool(b.attachments) or bool(b.refs) or b.subscribe_only
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="internal_resume_run_id cannot combine with message, attachments, regenerate, continue_agent, or subscribe_only",
+            )
+
+        if b.continue_agent and (
+            b.regenerate or b.msg_nonempty or bool(b.attachments) or bool(b.refs)
+            or b.subscribe_only
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="continue_agent cannot combine with message, attachments, subscribe_only, or regenerate",
+            )
+
+        if b.regenerate and b.raw_client_message is not None and not b.msg_nonempty:
+            raise HTTPException(status_code=400, detail="Edited message cannot be empty")
+
+        if isinstance(b.message, list):
+            _n_img = sum(1 for p in b.message if isinstance(p, dict) and p.get("type") == "image_url")
+            if _n_img > _chat_multimodal_max_images():
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"单条消息图片数量超过上限（最多 {_chat_multimodal_max_images()} 张）",
+                )
+
+    def log_user_message(self, log: Any, prefix: str) -> None:
+        """入站用户消息日志（与历史端点内联版同文案）。"""
+        if self.regenerate or self.continue_agent:
+            return
+        message = self.message
+        if isinstance(message, str):
+            _prev = message[:100] + ("..." if len(message) > 100 else "")
+            log.info(f"{prefix}用户消息: {_prev}")
+            log.info(f"{prefix}[用户消息全文]\n{message}")
+        elif isinstance(message, list):
+            _txt = _extract_text_from_message_content(message)
+            _prev = _txt[:100] + ("..." if len(_txt) > 100 else "")
+            _nimg = sum(1 for p in message if isinstance(p, dict) and p.get("type") == "image_url")
+            log.info(f"{prefix}用户消息(多模态): {_prev or '(无文字)'} 含图 {_nimg} 张")
+            log.info(f"{prefix}[用户消息 multimodal 共 {len(message)} 段]")
+
+
+def parse_chat_request(body: Any, *, path: str, device_header: Optional[str]) -> ChatRequest:
+    """HTTP body → :class:`ChatRequest`（归一化 + 意图判定，纯函数不抛业务错）。
+
+    逐字段与历史端点内联解析同语义；``thinking_strength`` 的 auto/空归一为 None
+    （老前端不更新也正常），``replay_from`` 非法值静默归 0。
+    """
+    b = body if isinstance(body, dict) else {}
+    is_chat_v2 = str(path or "").endswith("/chat_v2")
+    raw_client_message = b.get("message")
+    attachments = _extract_flops_attachments_from_raw_message(raw_client_message)
+    refs = _extract_flops_refs_from_request_body(b)
+    message = _normalize_client_chat_message(raw_client_message)
+    regenerate = b.get("regenerate") is True
+    continue_agent = b.get("continue_agent") is True
+    internal_resume_run_id = str(b.get("internal_resume_run_id") or "").strip()
+    internal_resume = bool(internal_resume_run_id) and is_chat_v2
+    background_trigger = (b.get("background_trigger") is True) and is_chat_v2
+    resume_user_interaction = (b.get("resume_user_interaction") is True) and is_chat_v2
+    request_device_id = (b.get("device_id") or "").strip()
+    active_device_id = request_device_id or (device_header or "").strip()
+    subscribe_only = bool(b.get("subscribe_only"))
+    _raw_strength = b.get("thinking_strength")
+    thinking_strength: Optional[str] = (
+        str(_raw_strength).strip() if _raw_strength is not None else ""
+    ) or None
+    if thinking_strength and thinking_strength.lower() == "auto":
+        thinking_strength = None
+    run_id_from_client = str(b.get("run_id") or "").strip()
+    replay_from = b.get("replay_from")
+    try:
+        replay_from = int(replay_from) if replay_from is not None else 0
+    except (TypeError, ValueError):
+        replay_from = 0
+    msg_nonempty = (
+        _client_chat_message_nonempty(message) or bool(attachments) or bool(refs)
+    )
+    req = ChatRequest(
+        body=b,
+        is_chat_v2=is_chat_v2,
+        raw_client_message=raw_client_message,
+        message=message,
+        attachments=attachments,
+        refs=refs,
+        regenerate=regenerate,
+        continue_agent=continue_agent,
+        internal_resume_run_id=internal_resume_run_id,
+        internal_resume=internal_resume,
+        background_trigger=background_trigger,
+        resume_user_interaction=resume_user_interaction,
+        request_device_id=request_device_id,
+        active_device_id=active_device_id,
+        subscribe_only=subscribe_only,
+        thinking_strength=thinking_strength,
+        run_id_from_client=run_id_from_client,
+        replay_from=replay_from,
+        msg_nonempty=bool(msg_nonempty),
+    )
+    req.intent = classify(b, is_chat_v2=is_chat_v2, message_nonempty=req.msg_nonempty)
+    return req

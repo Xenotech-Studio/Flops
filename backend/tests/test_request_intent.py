@@ -175,6 +175,66 @@ def test_exhaustive_equivalence_with_the_old_boolean():
     print(f"test_exhaustive_equivalence_with_the_old_boolean OK ({checked} 组)")
 
 
+
+
+# ── ChatRequest：解析 + 组合校验（端点塌缩第 1 项迁入后可直接单测）──────────
+
+from fastapi import HTTPException as _HTTPExc  # noqa: E402
+from conversation_system.request_intent import parse_chat_request  # noqa: E402
+
+
+def _parse(body, path="/api/conversations/c1/chat_v2", header=None):
+    return parse_chat_request(body, path=path, device_header=header)
+
+
+def _expect_400(body, needle):
+    try:
+        _parse(body).validate()
+    except _HTTPExc as e:
+        assert e.status_code == 400 and needle in str(e.detail), e.detail
+        return
+    raise AssertionError(f"应 400（{needle}）: {body}")
+
+
+def test_parse_normalization():
+    r = _parse({"message": "hi", "thinking_strength": "AUTO", "replay_from": "x",
+                "run_id": " r1 "}, header=" dev9 ")
+    assert r.is_chat_v2 and r.msg_nonempty
+    assert r.thinking_strength is None          # auto → None（老前端兼容）
+    assert r.replay_from == 0                    # 非法值静默归 0
+    assert r.run_id_from_client == "r1"
+    assert r.active_device_id == "dev9"          # body 无 device_id → header 回退
+    r2 = _parse({"message": "hi", "device_id": "body-dev"}, header="hdr-dev")
+    assert r2.active_device_id == "body-dev"     # body 优先
+    assert not _parse({"message": "hi"}, path="/api/conversations/c1/chat").is_chat_v2
+    print("test_parse_normalization OK")
+
+
+def test_validate_mutual_exclusions():
+    _expect_400({}, "Message is required")
+    _expect_400({"background_trigger": True, "message": "x"}, "background_trigger cannot combine")
+    _expect_400({"resume_user_interaction": True, "regenerate": True}, "resume_user_interaction cannot combine")
+    _expect_400({"internal_resume_run_id": "r", "message": "x"}, "internal_resume_run_id cannot combine")
+    _expect_400({"continue_agent": True, "message": "x"}, "continue_agent cannot combine")
+    _expect_400({"regenerate": True, "message": ""}, "Edited message cannot be empty")
+    # 合法组合不抛
+    _parse({"message": "hi"}).validate()
+    _parse({"regenerate": True}).validate()                       # 无编辑正文的重答
+    _parse({"background_trigger": True}).validate()
+    _parse({"internal_resume_run_id": "r_x"}).validate()
+    print("test_validate_mutual_exclusions OK")
+
+
+def test_validate_image_cap():
+    from tools.message_normalize import _chat_multimodal_max_images
+    cap = _chat_multimodal_max_images()
+    imgs = [{"type": "image_url", "image_url": {"url": f"u{i}"}} for i in range(cap + 1)]
+    _expect_400({"message": imgs + [{"type": "text", "text": "看图"}]}, "图片数量超过上限")
+    ok = [{"type": "image_url", "image_url": {"url": "u"}}, {"type": "text", "text": "k"}]
+    _parse({"message": ok}).validate()
+    print("test_validate_image_cap OK")
+
+
 _TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
 
 if __name__ == "__main__":
