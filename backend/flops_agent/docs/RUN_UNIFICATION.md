@@ -97,10 +97,17 @@ subscribers 自己实现了这个分离 —— 换句话说**产品已经把内�
    + store.py 细粒度写原语），`Runtime` 可装载 `Session`
 4. ✅ `ChatV2StreamCoalescer` 即内核 `Coalescer`（`2d57fd0`，零改码 + 协议/游标回归钉）
 5. ✅ 产品侧 Redis 取消轮询 → `run.stop()`（`5bf796a`，`cancel_bridge.py`）
-6. `chat_stream` 里 `AgentLoop(...)` + `async for` 换成 `runtime.start()` +
-   `run.subscribe()`；`replay_from` → `from_cursor`
-7. golden 逐帧比对 —— 帧序一致即两条驱动路径等价
-8. 钩子方法体逐条搬进 `FlopsRunner`，每搬一条验一次
+6. ✅ `chat_stream` 换 `runtime.start()` + `run.subscribe(from_cursor=replay_from)`
+   （`7ab9675`）—— 执行/投递由内核 Run 承载；过渡期管道 Runner 把
+   generate_response 的序列化帧 emit 进 run（内层 AgentLoop 原样，第 8 步再换）；
+   `KernelChatV2Run` + `PersistingChatV2Coalescer`（conversation_system/
+   kernel_chatv2.py）补产品外围；内核 Runtime 新增 `run_class` 注入点
+7. ✅ golden 11 场景逐帧一致 + 新旧 Run 四路逐字节对拍
+   （`test_kernel_chatv2_run.py`：store 批次 / buffer=log / 实时流含游标 / 任意游标回放）
+8. 钩子方法体逐条搬进 `FlopsRunner`，每搬一条验一次；管道 Runner 换真内核步循环
+   （届时补齐：ToolCallReady 全前置时序、ToolGate 契约、llm_messages 双列表镜像、
+   流式工具 sink、on_loop_end 先于 LoopFinished —— 这些是 Runner 基类循环与
+   AgentLoop 的既知差异，换循环前逐条对齐）
 9. 删掉 `_FlopsAgentHooks` / `_FlopsRunHooks` / `_build_chatv2_driver` / `ChatV2Run`
 
 第 3~5 步各自独立可验证；第 6 步是唯一不可分割的切换。

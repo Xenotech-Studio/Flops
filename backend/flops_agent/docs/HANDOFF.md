@@ -58,17 +58,26 @@
 - ✅ 5. Redis 取消意愿 → `run.stop()`（`5bf796a`）——
       `conversation_system/cancel_bridge.py`；探测异常不算取消（失败方向）。
       切换后在 chat_stream 里 `start_cancel_bridge(run, lambda: is_conversation_cancelled(...))` 即用。
-- ⬜ 6. **`chat_stream` 里 `AgentLoop(...)` + `async for` 换成 `runtime.start()` +
-      `run.subscribe()`** ← 唯一不可分割的切换
-- ⬜ 7. golden 逐帧比对
-- ⬜ 8. 钩子方法体逐条搬进 `FlopsRunner`，每搬一条验一次
-- ⬜ 9. 删掉两个钩子类 + `_build_chatv2_driver` + `ChatV2Run`
-
-**下一步就是第 6 步 —— 大刀，单独找一个完整回合做，别在长回合末尾动它。**
-开工前先把三条线在纸上对齐内核形态再动手：谁 emit（现 `_kernel_loop.run(
-cancel_check=...)`，server.py 搜 `_k_cancel_check`）、谁攒 buffer / 发 SSE
-（现 `ChatV2Run` + `sse_inject_replay_cursor`）、谁落库（现 `_conversation_store`，
-切换后 `runtime.save_session` 走 `_kernel_database`）。切完必跑 golden `--check`。
+- ✅ 6. `chat_stream` 换 `runtime.start()` + `run.subscribe(from_cursor)`（`7ab9675`，
+      2026-07-22 下午）—— 执行/投递由内核 Run 承载：过渡期管道 Runner 把
+      generate_response 的序列化帧 emit 进内核 run（内层 AgentLoop 原样保留，
+      第 8 步再换真内核步循环）；`_v2_worker` / `ChatV2Run` 的 buffer+subscribers
+      退出服务路径。产品外围收在 `conversation_system/kernel_chatv2.py`
+      （`KernelChatV2Run`：is_active / worker_task / interrupted / from_redis /
+      finish 落 store 标记 + v2_buffer_cursor 尾帧；`PersistingChatV2Coalescer`：
+      合并单点 + Redis 落盘，内核 log 与跨进程 buffer 同源同游标）。内核 Runtime
+      新增 `run_class` 注入点。取消双入口：run.stop() + Redis 键直读。
+- ✅ 7. golden 11 场景逐帧一致；订阅侧另有新旧 Run 四路逐字节对拍
+      （`test_kernel_chatv2_run.py`）。生产已热重载实跑本路径。
+- ⬜ 8. 钩子方法体逐条搬进 `FlopsRunner`，每搬一条验一次；末了把管道 Runner 换成
+      真内核步循环。**换循环前先逐条对齐 Runner 基类与 AgentLoop 的既知帧序差异**：
+      ToolCallReady 全前置、ToolGate（DENY/SUSPEND/effective_call）vs (allowed,
+      result) 元组、llm_messages 双列表镜像、流式工具 ctx.stream_sink →
+      ToolResultDelta、on_loop_end 先于 LoopFinished、FlopsRunner 缺
+      should_continue（on_turn_end）委托 —— 见 flops_runner.py 映射表与本次
+      切换时的盘点。
+- ⬜ 9. 删掉两个钩子类 + `_build_chatv2_driver` + `ChatV2Run`（chatv2_run.py 的
+      类本体已不在服务路径，store 注入 `set_run_store` 仍在用）。
 
 ---
 
