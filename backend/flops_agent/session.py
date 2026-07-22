@@ -174,9 +174,13 @@ class Session:
 
         丢掉的若全是助手回答（重新生成的常态），直接执行；若会连带丢掉别的用户
         消息，抛 :class:`TruncationNeedsConsent`，除非显式 ``consent=True``。
+        紧随其后的**伴随元消息**（:meth:`is_companion`）与这条同生死，一并保留。
         返回丢弃的条数。
         """
-        return self._truncate(self.index_of(message_id) + 1, message_id, consent)
+        idx = self.index_of(message_id)
+        while idx + 1 < len(self.messages) and self.is_companion(self.messages[idx + 1]):
+            idx += 1
+        return self._truncate(idx + 1, message_id, consent)
 
     def truncate_before(self, message_id: str, *, consent: bool = False) -> int:
         """丢弃这条消息**及其之后**的全部历史（这条也丢）。
@@ -229,11 +233,12 @@ class Session:
         """回卷到第 ``index`` 条用户回合（0 起；该回合及其伴随元消息保留，
         之后全部丢弃）。「重新回答第 N 轮」的实体操作。
 
+        负数按 Python 惯例从末尾数（``-1`` = 最新一轮）。
         序号越界抛 :class:`MessageNotFound`（明确报错，绝不静默近似）；截断会
         连带丢掉其它用户回合时按 ``consent`` 走 :class:`TruncationNeedsConsent`
         守卫。返回丢弃的条数。"""
         turns = self.user_turns()
-        if index < 0 or index >= len(turns):
+        if not turns or not (-len(turns) <= index < len(turns)):
             raise MessageNotFound(f"user turn #{index} not found (have {len(turns)})")
         keep = turns[index]
         while keep + 1 < len(self.messages) and self.is_companion(self.messages[keep + 1]):
@@ -261,4 +266,4 @@ class Session:
                 f"messages={len(self.messages)}{tail}>")
 
 
-__all__ = ["Session", "MessageNotFound"]
+__all__ = ["Session", "MessageNotFound", "TruncationNeedsConsent"]

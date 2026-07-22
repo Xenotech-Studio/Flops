@@ -10,8 +10,9 @@
 - ``append_user_message`` —— 新消息落历史（经 session.append，内核自动命名标题；
   附件/引用 isMeta、设备绑定、落库），返回内核 Query —— 六种写行为里唯一产生
   Query 的
-- ``resolve_regenerate_anchor`` / ``apply_regenerate_edit`` / ``persist_rewound_history``
-  —— 重答的实体操作三件套（配 session.truncate_after 用）
+- ``apply_regenerate_edit`` / ``persist_rewound_history`` —— 重答的编辑与落库
+  （锚定与截断全在内核：rewind_to_user_turn / truncate_after + consent 守卫；
+  task 锚定位在 FlopsSession）
 - ``prepare_continue`` / ``prepare_internal_resume`` / ``prepare_background_trigger`` /
   ``prepare_resume_interaction`` —— 各自的可续检查与 meta patch，无返回值
 """
@@ -80,98 +81,6 @@ def maybe_convert_continue_to_regenerate(
         log.info(
             f"{log_prefix()}continue_agent: 已剥除[用户手动打断回复] 后缀或空占位"
         )
-
-
-@dataclass
-class RegenAnchor:
-    """重答锚点。两种寻址都是内核词汇：``user`` 锚是用户回合序号
-    （``session.rewind_to_user_turn``），``task_event`` 锚解析为消息 id
-    （``session.truncate_after``）。"""
-
-    kind: str  # "user" | "task_event"
-    message_id: str = ""
-    user_turn: int = -1
-
-
-def resolve_regenerate_anchor(req: Any, *, session: Any, log: Any, log_prefix: Callable[[], str]) -> RegenAnchor:
-    """定位重答锚点，**不动历史**。两种锚与全部安全闸都在这里：
-
-    - ``regenerate_after_task_id``（trigger task_event 的重新处理）：404 锚不存在、
-      409 越过其他用户消息需确认；
-    - ``after_user_index``（重新回答 / 编辑后重答）：非最新需确认（regenerate_prep
-    　守卫）、越界回退最后一条 user、400 无 user 可答 —— 解析产物就是内核的
-      用户回合序号（伴随元消息的同生死由 ``rewind_to_user_turn`` 承担）。
-
-    task 锚扩到紧随的 isMeta user 后解析为消息 id。"""
-    messages = session.messages
-    request = req.body
-    regen_task_id = (
-        str(request.get("regenerate_after_task_id") or "").strip()
-        if isinstance(request, dict)
-        else ""
-    )
-    if regen_task_id:
-        anchor_idx = None
-        for _i, _m in enumerate(messages):
-            if (
-                isinstance(_m, dict)
-                and _m.get("kind") == "task_event"
-                and isinstance(_m.get("task_event"), dict)
-                and str(_m["task_event"].get("task_id") or "") == regen_task_id
-            ):
-                anchor_idx = _i
-                break
-        if anchor_idx is None:
-            raise HTTPException(status_code=404, detail="regenerate_after_task_id not found")
-        keep_idx = _extend_slice_include_following_is_meta_user(messages, anchor_idx)
-        # 安全闸：锚点之后若还有非-meta user（= 后面还有真人发言会被删）→ 要求 client 确认
-        drop_users = sum(
-            1
-            for _m in messages[keep_idx + 1:]
-            if _is_standalone_user_turn(_m)
-        )
-        confirm_non_latest = bool(
-            request.get("confirm_non_latest_regenerate") or request.get("force_truncate")
-        )
-        if drop_users > 0 and not confirm_non_latest:
-            raise HTTPException(
-                status_code=409,
-                detail={
-                    "error": "non_latest_regenerate_requires_confirm",
-                    "message": (
-                        "重新处理的锚点之后还有用户消息，继续会丢掉它们。"
-                        "客户端确认后带 confirm_non_latest_regenerate=true 重试。"
-                    ),
-                    "regenerate_after_task_id": regen_task_id,
-                    "messages_to_drop": len(messages) - (keep_idx + 1),
-                    "user_messages_to_drop": drop_users,
-                    "total_messages": len(messages),
-                },
-            )
-        log.info(
-            f"{log_prefix()}regenerate_after_task_id 锚定 index={keep_idx}（drop_users={drop_users}）"
-        )
-        anchor = messages[keep_idx]
-        mid = session.message_id(anchor)
-        if not mid:
-            raise HTTPException(status_code=500, detail="regenerate anchor message has no id")
-        return RegenAnchor(kind="task_event", message_id=mid)
-
-    _log_pfx = log_prefix()
-    after_user_index = _regen_prep.parse_after_user_index(request)
-    _regen_prep.guard_non_latest_regenerate(
-        messages, after_user_index, request, log_prefix=_log_pfx
-    )
-    turns = session.user_turns()
-    if not turns:
-        raise HTTPException(status_code=400, detail="No user message to regenerate from")
-    if after_user_index is not None and 0 <= after_user_index < len(turns):
-        n = after_user_index
-    else:
-        if after_user_index is not None:
-            log.warning(f"{_log_pfx}after_user_index={after_user_index} 超出范围，回退到最后一条 user")
-        n = len(turns) - 1
-    return RegenAnchor(kind="user", user_turn=n)
 
 
 def apply_regenerate_edit(
@@ -473,8 +382,6 @@ def append_user_message(
 __all__ = [
     "maybe_convert_continue_to_regenerate",
     "append_user_message",
-    "RegenAnchor",
-    "resolve_regenerate_anchor",
     "apply_regenerate_edit",
     "persist_rewound_history",
     "prepare_continue",

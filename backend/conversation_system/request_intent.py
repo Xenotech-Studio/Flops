@@ -184,6 +184,10 @@ class ChatRequest:
     authorization: str = ""
     received_at: float = 0.0
     request_id: str = ""
+    # 重答锚（协议解析在此收口；语义执行是内核会话操作）
+    after_user_index: Optional[int] = None
+    regenerate_after_task_id: str = ""
+    confirm_truncate: bool = False
     intent: Intent = field(default=Intent.SUBSCRIBE)
 
     def validate(self) -> None:
@@ -299,7 +303,17 @@ def parse_chat_request(
     msg_nonempty = (
         _client_chat_message_nonempty(message) or bool(attachments) or bool(refs)
     )
+    _raw_aui = b.get("after_user_index")
+    try:
+        _aui = int(_raw_aui) if _raw_aui is not None else None
+    except (TypeError, ValueError):
+        _aui = None
     req = ChatRequest(
+        after_user_index=_aui,
+        regenerate_after_task_id=str(b.get("regenerate_after_task_id") or "").strip(),
+        confirm_truncate=bool(
+            b.get("confirm_non_latest_regenerate") or b.get("force_truncate")
+        ),
         client_ip=(client_ip or "internal"),
         authorization=(authorization or "").strip(),
         received_at=time.time(),

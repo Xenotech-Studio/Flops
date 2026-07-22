@@ -58,6 +58,8 @@ from flops_agent.runtime import Runtime as _KernelRuntime
 from flops_agent.runner import Runner as _KernelRunner
 from flops_agent.execution import RunStatus as _KernelRunStatus
 from conversation_system.flops_session import FlopsSession
+from flops_agent.session import MessageNotFound, TruncationNeedsConsent
+from conversation_system.regenerate_prep import build_non_latest_confirm_detail
 from conversation_system.session_ops import (
     append_user_message,
     apply_regenerate_edit,
@@ -67,7 +69,6 @@ from conversation_system.session_ops import (
     prepare_continue,
     prepare_internal_resume,
     prepare_resume_interaction,
-    resolve_regenerate_anchor,
 )
 from conversation_system.flops_database import FlopsDatabase
 from flops_agent.conversation_store import ConversationStore
@@ -9958,6 +9959,26 @@ def _open_conversation_session_log(user_id: str, conversation_id: str):
         return None
 
 
+def _regenerate_confirm_detail(req, session, exc: TruncationNeedsConsent) -> dict:
+    """内核 TruncationNeedsConsent → 产品 409 payload（重答确认流）。异常带齐计数，
+    user 锚补 preview 等前端确认框字段。"""
+    if req.regenerate_after_task_id:
+        return {
+            "error": "non_latest_regenerate_requires_confirm",
+            "message": (
+                "重新处理的锚点之后还有用户消息，继续会丢掉它们。"
+                "客户端确认后带 confirm_non_latest_regenerate=true 重试。"
+            ),
+            "regenerate_after_task_id": req.regenerate_after_task_id,
+            "messages_to_drop": exc.dropped,
+            "user_messages_to_drop": exc.dropped_user_messages,
+            "total_messages": exc.total,
+        }
+    return build_non_latest_confirm_detail(
+        session.messages, req.after_user_index or 0, len(session.user_turns()) - 1
+    )
+
+
 def _flops_session_log_open(user_id: str, conversation_id: str):
     """Runner 注入的会话日志开启器：打开文件 + 挂 contextvar，close() 一并还原。"""
     f = _open_conversation_session_log(user_id, conversation_id)
@@ -10209,15 +10230,31 @@ async def chat_stream(
         maybe_convert_continue_to_regenerate(_req, **_cenv)
         _query = None   # 六种写行为里只有新消息产生内核 Query
         if _req.regenerate:
-            # 重答 = 会话实体操作序列：定位锚点（404/409/400 安全闸在内）→ 截断
-            # → 可选就地编辑（编辑重命名走 session.title，内核 renamed 置位）→ 落库。
-            _anchor = resolve_regenerate_anchor(
-                _req, session=_ksession, log=logger, log_prefix=_cenv["log_prefix"]
-            )
-            if _anchor.kind == "task_event":
-                _ksession.truncate_after(_anchor.message_id, consent=True)
-            else:
-                _ksession.rewind_to_user_turn(_anchor.user_turn, consent=True)
+            # 重答 = 会话实体操作直写：user 锚是内核序号（rewind_to_user_turn，
+            # 越界回退最后一轮），task 锚经 FlopsSession 解析为消息 id
+            # （truncate_after；伴随元消息同生死在内核）。「越过其他用户发言须确认」
+            # 由内核 consent 守卫承担，端点只做 404/400/409 的 HTTP 翻译。
+            try:
+                if _req.regenerate_after_task_id:
+                    _mid = _ksession.locate_task_event(_req.regenerate_after_task_id)
+                    if not _mid:
+                        raise HTTPException(status_code=404, detail="regenerate_after_task_id not found")
+                    _ksession.truncate_after(_mid, consent=_req.confirm_truncate)
+                else:
+                    if not _ksession.user_turns():
+                        raise HTTPException(status_code=400, detail="No user message to regenerate from")
+                    _aui = _req.after_user_index
+                    _n = _aui if (_aui is not None and 0 <= _aui < len(_ksession.user_turns())) else -1
+                    if _n == -1 and _aui is not None:
+                        logger.warning(
+                            f"[{request_id}] after_user_index={_aui} 超出范围，回退到最后一条 user"
+                        )
+                    _ksession.rewind_to_user_turn(_n, consent=_req.confirm_truncate)
+            except TruncationNeedsConsent as _tc:
+                logger.warning(
+                    f"[{request_id}] regenerate 命中截断确认闸: {_tc}"
+                )
+                raise HTTPException(status_code=409, detail=_regenerate_confirm_detail(_req, _ksession, _tc))
             _prefix_len = apply_regenerate_edit(
                 _req, session=_ksession, conversation=conversation,
                 log=logger, log_prefix=_cenv["log_prefix"],
