@@ -1,0 +1,19 @@
+{
+ "applied": [
+  "memory_day",
+  "memory_long",
+  "memory_recent"
+ ],
+ "state": {
+  "agent_id": "stewgold_agent",
+  "created_at": "<T>",
+  "memory": "- 长期：用户是 Flops 作者",
+  "memory_days": {
+   "2026-01-01": "- 完成了 steward 基准"
+  },
+  "memory_recent": "- 本周在做内核统一",
+  "soul": "你是 Flops 助手，一名个人助手，具备工具调用与设备操作能力，用于帮助用户解决其提出的各类需求。",
+  "updated_at": "<T>",
+  "version": 1
+ }
+}
