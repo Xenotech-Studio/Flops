@@ -612,71 +612,20 @@ def get_time_offset(start_time):
 # 可在 config.py 中设置 FLOPS_AGENT_MAX_STEPS 覆盖（例如 10）。
 MAX_STEPS = -1 if _FLOPS_AGENT_MAX_STEPS is None else int(_FLOPS_AGENT_MAX_STEPS)
 
-# -------------------- LLM Debug Logging --------------------
-# 仅用于 debug：把每次发给 LLM 的“原始请求负载”写入 logs/llm_logs_raw/ 下的独立文件。
-# 默认关闭，避免长期落盘对话内容。
-# 主对话每步：chat_*_stream.json（请求，含 context_cache.dashscope_explicit_attempted）、
-# chat_*_stream_usage.json（流式结束后：百炼缓存命中/创建见 cached_tokens、cache_creation_input_tokens、effect）。
-# 管理端视觉测试被测模型：admin_vision_test_<kind>_<run>_stream*.json / *_stream_usage*.json（kind 含 image_understanding、text_reading；默认落盘；可关 save_llm_logs，与 FLOPS_DEBUG_LLM_LOGS 无关）。
-FLOPS_DEBUG_LLM_LOGS = False
-FLOPS_DEBUG_LLM_LOG_MAX_CHARS = 2_000_000  # 约 2M 字符上限（由 config.py 覆盖）
-
-
-def _llm_logs_dir() -> Path:
-    # 固定落在仓库根目录下的 logs/llm_logs_raw/（与 server.py 同级的 logs/）
-    return Path(__file__).resolve().parent / "logs" / "llm_logs_raw"
-
-
-def _truncate_for_llm_log(value: Any, *, max_chars: int) -> Any:
-    """
-    防止极端情况下日志文件爆炸；尽量保留原始结构，仅对超长字符串做截断。
-    """
-    if max_chars <= 0:
-        return value
-    if isinstance(value, str):
-        if len(value) <= max_chars:
-            return value
-        return value[:max_chars] + f"\n...[truncated {len(value) - max_chars} chars]"
-    if isinstance(value, list):
-        return [_truncate_for_llm_log(v, max_chars=max_chars) for v in value]
-    if isinstance(value, dict):
-        return {k: _truncate_for_llm_log(v, max_chars=max_chars) for k, v in value.items()}
-    return value
-
-
-def _write_llm_request_log(
-    *,
-    tag: str,
-    payload: Dict[str, Any],
-    force: bool = False,
-    subdir: Optional[str] = None,
-) -> None:
-    """
-    force=True 时跳过 FLOPS_DEBUG_LLM_LOGS（供管理端视觉测试等必落盘场景）。
-    subdir 非空时落到 logs/llm_logs_raw/<subdir>/ 下（用于按"一次点击"归档同一组测试）。
-    """
-    if not force and not FLOPS_DEBUG_LLM_LOGS:
-        return
-    try:
-        log_dir = _llm_logs_dir()
-        if subdir:
-            safe_sub = re.sub(r"[^a-zA-Z0-9._-]+", "_", str(subdir)).strip("_")
-            if safe_sub:
-                log_dir = log_dir / safe_sub
-        log_dir.mkdir(parents=True, exist_ok=True)
-
-        safe_tag = re.sub(r"[^a-zA-Z0-9._-]+", "_", tag).strip("_") or "llm"
-        ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-        suffix = uuid.uuid4().hex[:8]
-        path = log_dir / f"{ts}_{safe_tag}_{suffix}.json"
-
-        to_write = _truncate_for_llm_log(payload, max_chars=FLOPS_DEBUG_LLM_LOG_MAX_CHARS)
-        with path.open("w", encoding="utf-8") as f:
-            json.dump(to_write, f, ensure_ascii=False, indent=2)
-    except Exception:
-        # debug 日志失败不影响主流程
-        return
-
+# ── 已搬入 llm_system 的三簇（Run 统一第 8 步 build_request 前置）；保留旧名引用 ──
+from llm_system.request_log import write_llm_request_log as _write_llm_request_log
+from llm_system.vision_caps import (
+    VISION_CAP_BRANCHES as _VISION_CAP_BRANCHES,
+    VISION_CAP_RESPONSE_KEY as _VISION_CAP_RESPONSE_KEY,
+    VISION_CAP_SUPPORTS_KEY as _VISION_CAP_SUPPORTS_KEY,
+    get_model_vision_capabilities as _get_model_vision_capabilities,
+    normalize_vision_caps_stored as _normalize_vision_caps_stored,
+    persist_vision_capability as _persist_vision_capability,
+)
+from llm_system.wire_prep import (
+    balance_tool_calls_for_wire as _balance_tool_calls_for_wire,
+    strip_image_url_parts_for_nonvision_model as _strip_image_url_parts_for_nonvision_model,
+)
 
 
 def ask_user_question_handler(arguments):
@@ -929,9 +878,7 @@ FLOPS_VISION_TEST_BASIC_TEXT_USER_PROMPT = (
 # 用同一道思考题，但强制下发 disable 信号；判定**反转** —— pass = reasoning_content 为空且 subject_reply 非空。
 # 永远思考的模型（MiniMax M2 / Magistral）会失败，符合预期。
 
-# 管理端能力测试：各 model_id 的多项能力（Redis Hash，JSON；未记录的分项视为不支持）
-FLOPS_MODEL_IMAGE_UNDERSTANDING_HASH = "flops:model_image_understanding"
-# 管理端视觉测试每行的最新一次详情（subject_reply / thinking / subcalls / judge…），
+# 管理端能力测试：各 model_id 的多项能力（Redis Hash，JSON；未记录的分项视为不支持）# 管理端视觉测试每行的最新一次详情（subject_reply / thinking / subcalls / judge…），
 # 与能力画像不同：能力画像是 supports 布尔，这里是"上次跑的完整结果"，跨浏览器共享。
 # field=model_id，value=JSON 形如 { status:"done", basic:{...}, image:{...}, text:{...}, thinkingBoth:{...}, thinkingDisabled:{...} }
 FLOPS_ADMIN_VISION_TEST_ROW_STATE_HASH = "flops:admin_vision_test_row_state"
@@ -953,126 +900,6 @@ _VISION_TEST_KINDS = frozenset(
         "basic_text",
     }
 )
-
-
-def _redis_str(v: Any) -> str:
-    if v is None:
-        return ""
-    if isinstance(v, bytes):
-        return v.decode("utf-8", errors="replace")
-    return str(v)
-
-
-_VISION_CAP_BRANCHES: Tuple[str, ...] = (
-    "image_understanding",
-    "text_reading",
-    "thinking",
-    "thinking_adaptive",
-    "thinking_disabled",
-    "basic_text",
-)
-_VISION_CAP_RESPONSE_KEY = {
-    "image_understanding": "model_image_understanding",
-    "text_reading": "model_text_reading",
-    "thinking": "model_thinking",
-    "thinking_adaptive": "model_thinking_adaptive",
-    "thinking_disabled": "model_thinking_disabled",
-    "basic_text": "model_basic_text",
-}
-_VISION_CAP_SUPPORTS_KEY = {
-    "image_understanding": "supports_image_understanding",
-    "text_reading": "supports_text_reading",
-    "thinking": "supports_thinking",
-    "thinking_adaptive": "supports_thinking_adaptive",
-    "thinking_disabled": "supports_thinking_disabled",
-    "basic_text": "supports_basic_text",
-}
-
-
-def _normalize_vision_caps_stored(d: Dict[str, Any]) -> Dict[str, Any]:
-    """统一为 { image_understanding: {...}, text_reading: {...}, thinking: {...} }（supports / updated_at / last_run_id）。"""
-    if not isinstance(d, dict):
-        d = {}
-    has_nested = all(isinstance(d.get(br), dict) for br in ("image_understanding", "text_reading"))
-    if has_nested:
-        out = dict(d)
-    else:
-        # 旧版扁平：仅图片理解
-        legacy_ok = bool(d.get("supports_image_understanding"))
-        out = {
-            "image_understanding": {
-                "supports": legacy_ok,
-                "updated_at": d.get("updated_at"),
-                "last_run_id": d.get("last_vision_test_run_id") or d.get("last_run_id"),
-            },
-            "text_reading": {"supports": False, "updated_at": None, "last_run_id": None},
-        }
-    for br in _VISION_CAP_BRANCHES:
-        sub = out.get(br)
-        if not isinstance(sub, dict):
-            sub = {}
-        out[br] = {
-            "supports": bool(sub.get("supports")),
-            "updated_at": sub.get("updated_at"),
-            "last_run_id": sub.get("last_run_id"),
-        }
-    return out
-
-
-def _get_model_vision_capabilities(model_id: str) -> Dict[str, Any]:
-    """返回归一化 capabilities（无 Redis 记录则各分支均为不支持）。"""
-    empty = {
-        br: {"supports": False, "updated_at": None, "last_run_id": None}
-        for br in _VISION_CAP_BRANCHES
-    }
-    # 能力表以 **market_id** 为键（owner 无关：视觉是 market 模型固有属性，跟谁付钱的 key 无关）。
-    # 运行时传进来的多是 owner 命名空间全 id（如 flops_official:dashscope/qwen3.6-plus），
-    # 须先剥 owner 再查，否则精确 hget miss → 误判非视觉 → 剥图。与管理端 catalog / 设置页显示同口径。
-    mid = market_id_of((model_id or "").strip())
-    if not redis_client_user or not mid:
-        return empty
-    raw = redis_client_user.hget(FLOPS_MODEL_IMAGE_UNDERSTANDING_HASH, mid)
-    if not raw:
-        return empty
-    try:
-        d = json.loads(_redis_str(raw))
-        if not isinstance(d, dict):
-            return empty
-        return _normalize_vision_caps_stored(d)
-    except Exception:
-        return empty
-
-
-def _persist_vision_capability(
-    model_id: str,
-    branch: str,
-    supports: bool,
-    *,
-    vision_test_run_id: Optional[str] = None,
-) -> Dict[str, Any]:
-    """更新 Redis 中一分支；返回供 API 拼入 model_image_understanding / model_text_reading / model_thinking 的扁平字段。"""
-    mid = market_id_of((model_id or "").strip())  # 与 _get_model_vision_capabilities 同口径，按 market_id 落库
-    if branch not in _VISION_CAP_BRANCHES:
-        branch = "image_understanding"
-    base = _get_model_vision_capabilities(mid)
-    now = datetime.now(timezone.utc).isoformat()
-    base[branch] = {
-        "supports": bool(supports),
-        "updated_at": now,
-        "last_run_id": vision_test_run_id or None,
-    }
-    to_store = {br: base[br] for br in _VISION_CAP_BRANCHES}
-    if redis_client_user and mid:
-        redis_client_user.hset(
-            FLOPS_MODEL_IMAGE_UNDERSTANDING_HASH,
-            mid,
-            json.dumps(to_store, ensure_ascii=False),
-        )
-    return {
-        _VISION_CAP_SUPPORTS_KEY[branch]: bool(supports),
-        "updated_at": now,
-        "last_vision_test_run_id": vision_test_run_id or "",
-    }
 
 
 def _persist_admin_vision_row_state_branch(
@@ -1147,77 +974,6 @@ def _vision_capability_ok_response(test_kind: str, flat: Dict[str, Any]) -> Dict
 # 能力的模型直接 400 / 500。视觉判定 = image_understanding 或 text_reading 任一
 # supports=True(看图、读图中文字任一具备即可)。仅作请求时 sanitize,不写回持久化
 # messages —— 之后再切回视觉模型,原 image_url 还在,模型仍能看。
-_NONVISION_IMAGE_PLACEHOLDER_TEXT = (
-    "[图片已隐藏 — 当前模型不支持视觉。可用 read_image(url=\"<该图直链>\", question=...) "
-    "让我通过视觉模型查看这张图;或切回支持视觉的模型后可直接看到原图]"
-)
-
-
-def _nonvision_image_placeholder_text_for_url(url: str) -> str:
-    """非视觉模型的图片占位文案：把该图的 COS 直链拼进去，让模型能用它调 read_image。
-    url 为空时退回通用文案（不暴露 url，模型仍知道可切视觉模型）。"""
-    u = (url or "").strip()
-    if not u:
-        return _NONVISION_IMAGE_PLACEHOLDER_TEXT
-    return (
-        f"[图片已隐藏 — 当前模型不支持视觉。用 read_image(url=\"{u}\", question=...) "
-        f"让我通过视觉模型查看这张图;或切回支持视觉的模型后可直接看到原图]"
-    )
-
-
-def _strip_image_url_parts_for_nonvision_model(
-    messages: List[Any], model_id: str
-) -> List[Any]:
-    """非视觉模型时把所有 message.content 里的 image_url part 替换成文字占位。
-
-    视觉判定走 _get_model_vision_capabilities;任一分支 supports=True 即视觉,
-    本函数 no-op 原样返回输入 list(零拷贝)。无 image_url 的消息亦原样返回。
-    """
-    caps = _get_model_vision_capabilities(model_id)
-    if caps.get("image_understanding", {}).get("supports") or caps.get("text_reading", {}).get("supports"):
-        return messages
-
-    def _is_image_part(p: Any) -> bool:
-        return isinstance(p, dict) and p.get("type") == "image_url"
-
-    # quick scan 先决定要不要拷
-    has_any = False
-    for m in messages:
-        if not isinstance(m, dict):
-            continue
-        c = m.get("content")
-        if isinstance(c, list) and any(_is_image_part(p) for p in c):
-            has_any = True
-            break
-    if not has_any:
-        return messages
-
-    out: List[Any] = []
-    for m in messages:
-        if not isinstance(m, dict):
-            out.append(m)
-            continue
-        c = m.get("content")
-        if not isinstance(c, list) or not any(_is_image_part(p) for p in c):
-            out.append(m)
-            continue
-        new_parts: List[Any] = []
-        for p in c:
-            if _is_image_part(p):
-                _iu = p.get("image_url")
-                _url = ""
-                if isinstance(_iu, dict):
-                    _url = str(_iu.get("url") or "").strip()
-                elif isinstance(_iu, str):
-                    _url = _iu.strip()
-                new_parts.append({"type": "text", "text": _nonvision_image_placeholder_text_for_url(_url)})
-            else:
-                new_parts.append(p)
-        new_msg = dict(m)
-        new_msg["content"] = new_parts
-        out.append(new_msg)
-    return out
-
 
 # ---------------------------------------------------------------------------
 # 工具流式：封装边界（给后续维护者）
@@ -1306,78 +1062,6 @@ _EXEC_STREAM_RAW_ACCUM_CAP = 262144
 # exec 类工具结果的「折叠最终态」末尾上限：与执行端 stdout[-12000:] 同口径，但作用在折叠之后。
 # 已搬入 common.terminal_normalize（Run 统一第 8 步）；此处保留旧名引用给存量调用点。
 _finalize_exec_terminal_result = finalize_exec_terminal_result
-
-
-# 发往 LLM 前的兜底：OpenAI/DeepSeek 强校验「assistant.tool_calls 必须紧跟每个 tool_call_id 的 tool 响应」。
-# 历史里可能因打断竞态留下悬空 tool_calls（assistant 已落、tool 响应未落，如 LLM 刚生成完 tool_calls 即被
-# task.cancel）。这里就地为缺失的 tool_call_id 补一条合成 tool 行，避免 400 invalid_request_error。
-# 只作用于发往模型的副本，不改 canonical 存储（前端 coalesce 仍按原样显示）。
-_DANGLING_TOOL_CALL_FILLER = json.dumps(
-    {"cancelled": True, "error": "[工具调用未完成：历史打断残留，已补占位]"}, ensure_ascii=False
-)
-
-
-def _balance_tool_calls_for_wire(messages: Any) -> Any:
-    """为每个 assistant.tool_calls 补齐/归位后继 tool 响应。
-
-    两类历史损伤都在这里就地修复（只改发往模型的副本，不改 canonical 存储）：
-    1. 悬空 tool_calls：响应缺失的 id 补合成 tool 行；
-    2. tool 响应被非 tool 消息切断（如旧版 skill 注入在并行 tool_calls 循环内插了
-       isMeta user）：把本段（到下一条 assistant 为止）内 id 匹配的 tool 消息提前到
-       紧跟 assistant 之后，被夹的其他消息按原相对顺序后移。
-    """
-    if not isinstance(messages, list) or not messages:
-        return messages
-    out: List[Dict[str, Any]] = []
-    n = len(messages)
-    i = 0
-    while i < n:
-        m = messages[i]
-        out.append(m)
-        if (
-            isinstance(m, dict)
-            and m.get("role") == "assistant"
-            and isinstance(m.get("tool_calls"), list)
-            and m.get("tool_calls")
-        ):
-            want_ids: List[str] = []
-            for tc in m["tool_calls"]:
-                if isinstance(tc, dict):
-                    _tid = str(tc.get("id") or "").strip()
-                    if _tid:
-                        want_ids.append(_tid)
-            # 段边界：到下一条 assistant（或末尾）为止
-            seg_end = i + 1
-            while seg_end < n and not (
-                isinstance(messages[seg_end], dict) and messages[seg_end].get("role") == "assistant"
-            ):
-                seg_end += 1
-            matched: List[Dict[str, Any]] = []
-            rest: List[Any] = []
-            responded: Set[str] = set()
-            for j in range(i + 1, seg_end):
-                mj = messages[j]
-                _tid = (
-                    str(mj.get("tool_call_id") or "").strip()
-                    if isinstance(mj, dict) and mj.get("role") == "tool"
-                    else ""
-                )
-                if _tid and _tid in want_ids and _tid not in responded:
-                    matched.append(mj)
-                    responded.add(_tid)
-                else:
-                    rest.append(mj)
-            out.extend(matched)
-            for _tid in want_ids:
-                if _tid not in responded:
-                    out.append(
-                        {"role": "tool", "tool_call_id": _tid, "content": _DANGLING_TOOL_CALL_FILLER}
-                    )
-            out.extend(rest)
-            i = seg_end
-            continue
-        i += 1
-    return out
 
 
 def _prepare_history_revision_sse_after_tool_step_save(
@@ -2443,13 +2127,7 @@ try:
     DEEPSEEK_API_KEY = getattr(_config, "DEEPSEEK_API_KEY", os.getenv("DEEPSEEK_API_KEY", ""))
     BAILIANPLAN_API_KEY = getattr(_config, "BAILIANPLAN_API_KEY", os.getenv("BAILIANPLAN_API_KEY", ""))
 
-    # LLM 调用落盘日志：只读 config.py，不读环境变量（debug 用）
-    FLOPS_DEBUG_LLM_LOGS = bool(getattr(_config, "FLOPS_DEBUG_LLM_LOGS", False))
-    try:
-        FLOPS_DEBUG_LLM_LOG_MAX_CHARS = int(getattr(_config, "FLOPS_DEBUG_LLM_LOG_MAX_CHARS", FLOPS_DEBUG_LLM_LOG_MAX_CHARS))
-    except Exception:
-        # 保留默认值
-        pass
+    # LLM 调用落盘日志开关已随 llm_system.request_log 模块自读 config。
 except ImportError:
     # 如果 config.py 不存在，使用环境变量作为后备
     LITELLM_OPENROUTER_API_KEY = os.getenv("LITELLM_OPENROUTER_API_KEY", "")
