@@ -556,6 +556,23 @@ class FlopsRunner(Runner):
     #: 产品把旧钩子对象与 scratch 交给它；两者都会随迁移完成而消失。
     hooks: Any = None
 
+    # ── 驱动闭包挂载点（_build_chatv2_driver 溶解中：scratch 字符串键 → 实例属性，
+    #    由 attach 时的工厂直接赋值；全部溶完后闭包体逐条变方法体）──
+    drv_prepare_step: Any = None
+    drv_stage_dispatch: Any = None
+    drv_stage_tool_slot: Any = None
+    drv_post_tool_slot: Any = None
+    drv_finish_tool_step: Any = None
+    drv_finish_run: Any = None
+    drv_persist_cancel_snapshot: Any = None
+    drv_safety_prepare: Any = None
+    drv_apply_resume_user_interaction: Any = None
+    drv_note_run_progress: Any = None
+    drv_task_event_sse: Any = None
+    drv_user_injection_sse: Any = None
+    drv_send_queue_trigger_sse: Any = None
+    drv_try_continue_with_send_queue: Any = None
+
     def __init__(self, *, runtime: Any, session: Any, query: Any, run: Any):
         super().__init__(runtime=runtime, session=session, query=query, run=run)
         self.hooks = getattr(runtime, "product_hooks", None)
@@ -634,14 +651,14 @@ class FlopsRunner(Runner):
     async def _h_before_step(self, ctx):
         """step top：产品步态刷新 → 挂起重入 → 帧发射层桥接/Phase-5.C resume。"""
         s = ctx.scratch
-        prep = s.get("prepare_step")
+        prep = self.drv_prepare_step
         if prep is not None:
             prep(ctx.step)
         # 挂起/恢复重入（内联 15411 同源）：必须在 Phase-5.C 检测之前——
         # 挂起轮尾部那条 assistant.tool_calls + 残留 pending_tool_calls 会被
         # Phase-5.C 误判成"派发未收齐"，从而重发 ask_user_question 再问一遍。
         if ctx.step == 0:
-            resume_ui = s.get("apply_resume_user_interaction")
+            resume_ui = self.drv_apply_resume_user_interaction
             if resume_ui is not None:
                 _rio = await resume_ui()
                 if _rio is not None:
@@ -1183,7 +1200,7 @@ class FlopsRunner(Runner):
         """per-slot staging（args 解析/malformed 判定）→ FlowDoc 门禁 / malformed 拒执行；
         DENY 槽补帧。"""
         s = ctx.scratch
-        stage = s.get("stage_tool_slot")
+        stage = self.drv_stage_tool_slot
         i = int(s.get("_dispatch_slot", 0))
         if stage is not None:
             stage(i)
@@ -1321,7 +1338,7 @@ class FlopsRunner(Runner):
         # 敏感命令二次确认：产品 staging（tmp 预放行 / 审核 / 挂起 / 退回重想 / 阻塞等待）。
         # 不走帧发射层默认：那边会把 staged 的 Suspended 先 emit 一次、循环又发一次。
         if isinstance(result, dict) and result.get("requires_double_check"):
-            prep = s.get("safety_prepare")
+            prep = self.drv_safety_prepare
             if prep is not None:
                 handled, result = await prep(call, result, idx)
                 if not handled:
@@ -1377,7 +1394,7 @@ class FlopsRunner(Runner):
 
     async def _h_prepare_dispatch(self, tool_calls, ctx):
         """dispatch 改写：静默开包/invoke_skill 前后插 + pre-dispatch save。"""
-        stage = ctx.scratch.get("stage_dispatch")
+        stage = self.drv_stage_dispatch
         if stage is None:
             return None
         return stage(tool_calls)
@@ -1412,7 +1429,7 @@ class FlopsRunner(Runner):
         )
         if _coplanner:
             await ctx.emit(_ev.ProductEvent('coplanner_layout', _coplanner, ensure_ascii=False))
-        post = ctx.scratch.get("post_tool_slot")
+        post = self.drv_post_tool_slot
         if post is not None:
             post(call.function.name, result)
         ctx.scratch["_dispatch_slot"] = int(ctx.scratch.get("_dispatch_slot", 0)) + 1
@@ -1422,15 +1439,15 @@ class FlopsRunner(Runner):
         s = ctx.scratch
         if not s.get("had_tools"):
             return
-        fin = s.get("finish_tool_step")
+        fin = self.drv_finish_tool_step
         if fin is None:
             return
         out = fin() or {}
-        _te_sse = s.get("task_event_sse")
+        _te_sse = self.drv_task_event_sse
         for _te in out.get("task_events") or []:
             if _te_sse is not None:
                 await ctx.emit(_te_sse(_te))
-        _inj_sse = s.get("user_injection_sse")
+        _inj_sse = self.drv_user_injection_sse
         for _inj in out.get("user_injections") or []:
             if _inj_sse is not None:
                 await ctx.emit(_inj_sse(_inj))
@@ -1439,14 +1456,14 @@ class FlopsRunner(Runner):
         # step_complete 之前补一帧"思考中"（inline 16269：刷新后仍见思考态）
         await ctx.emit(_ev.ReasoningDelta(phase="start"))
         # 真实进展 → 清零 resume_count，避免长会话被自动 resume 上限误杀（inline 17454）
-        note = s.get("note_run_progress")
+        note = self.drv_note_run_progress
         if note is not None:
             note()
 
     async def _h_on_cancelled(self, ctx) -> None:
         """取消收尾：流中/派发中 → 打断快照；步顶干净态 → 帧发射层简单尾注。"""
         s = ctx.scratch
-        snap = s.get("persist_cancel_snapshot")
+        snap = self.drv_persist_cancel_snapshot
         if snap is not None and (
             s.get("_in_dispatch")
             or s.get("assistant_message")
@@ -1530,7 +1547,7 @@ class FlopsRunner(Runner):
                 assistant_text=assistant_text, reasoning_text=reasoning_text,
             )
             if drained:
-                _te_sse = s.get("task_event_sse")
+                _te_sse = self.drv_task_event_sse
                 for _te in drained:
                     try:
                         if _te_sse is not None:
@@ -1539,11 +1556,11 @@ class FlopsRunner(Runner):
                         pass
                 return TurnDecision.keep_going()
 
-        try_continue = s.get("try_continue_with_send_queue")
+        try_continue = self.drv_try_continue_with_send_queue
         if try_continue is not None:
             consumed = try_continue(assistant_text, reasoning_text)
             if consumed:
-                _sq_sse = s.get("send_queue_trigger_sse")
+                _sq_sse = self.drv_send_queue_trigger_sse
                 try:
                     if _sq_sse is not None:
                         await ctx.emit(_sq_sse(consumed))
@@ -1571,7 +1588,7 @@ class FlopsRunner(Runner):
 
     async def _h_on_loop_end(self, ctx) -> None:
         """run 收尾：最终落库/usage_runs/标题 agent（闭包）→ usage 帧（终帧之前）。"""
-        fin = ctx.scratch.get("finish_run")
+        fin = self.drv_finish_run
         if fin is not None:
             await fin()
         final_conversation = (ctx.scratch.get("final_conversation")
@@ -1859,6 +1876,7 @@ def set_sidebar_refresh_notifier(fn: Any) -> None:
 
 def _build_chatv2_driver(
     *,
+    runner,
     _assistant_with_reasoning,
     _bound_agent,
     _compute_text_generation_ms,
@@ -2645,11 +2663,11 @@ def _build_chatv2_driver(
             except Exception:
                 pass
 
+    runner.drv_safety_prepare = _k_safety_prepare
+    runner.drv_note_run_progress = _k_note_run_progress
+    runner.drv_apply_resume_user_interaction = _k_apply_resume_user_interaction
+    runner.drv_persist_cancel_snapshot = _k_persist_cancel_snapshot
     _ks.update({
-        "safety_prepare": _k_safety_prepare,
-        "note_run_progress": _k_note_run_progress,
-        "apply_resume_user_interaction": _k_apply_resume_user_interaction,
-        "persist_cancel_snapshot": _k_persist_cancel_snapshot,
         "ask_poll": _k_ask_poll,
         "ask_timeout_result": {
             "success": False, "status": "timeout", "questions": None,
@@ -2676,24 +2694,24 @@ def _build_chatv2_driver(
         "thinking_strength_request": thinking_strength_request,
         "bound_agent": _bound_agent,
         "model_for_user": model_for_user,
-        "try_continue_with_send_queue": _try_continue_with_send_queue,
-        "task_event_sse": _task_event_injection_sse,
-        "send_queue_trigger_sse": _send_queue_trigger_sse,
-        "user_injection_sse": lambda _inj: (
-            "data: " + json.dumps({
-                "type": "user_injection",
-                "content": _inj.get("content"),
-                "arrival": "injection",
-                "metadata": _inj.get("metadata"),
-            }, ensure_ascii=False) + "\n\n"
-        ),
-        "prepare_step": _k_prepare_step,
-        "stage_dispatch": _k_stage_dispatch,
-        "stage_tool_slot": _k_stage_tool_slot,
-        "post_tool_slot": _k_post_tool_slot,
-        "finish_tool_step": _k_finish_tool_step,
-        "finish_run": _k_finish_run,
     })
+    runner.drv_try_continue_with_send_queue = _try_continue_with_send_queue
+    runner.drv_task_event_sse = _task_event_injection_sse
+    runner.drv_send_queue_trigger_sse = _send_queue_trigger_sse
+    runner.drv_user_injection_sse = lambda _inj: (
+        "data: " + json.dumps({
+            "type": "user_injection",
+            "content": _inj.get("content"),
+            "arrival": "injection",
+            "metadata": _inj.get("metadata"),
+        }, ensure_ascii=False) + "\n\n"
+    )
+    runner.drv_prepare_step = _k_prepare_step
+    runner.drv_stage_dispatch = _k_stage_dispatch
+    runner.drv_stage_tool_slot = _k_stage_tool_slot
+    runner.drv_post_tool_slot = _k_post_tool_slot
+    runner.drv_finish_tool_step = _k_finish_tool_step
+    runner.drv_finish_run = _k_finish_run
     # 闭包表已由上面两处 _ks.update 直接写进调用方的 scratch（同一 dict 对象）；
     # 这里只把两个 AgentLoop seam 交回去。
     return _flops_llm_client, _flops_exec_adapter
