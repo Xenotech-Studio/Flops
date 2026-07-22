@@ -93,10 +93,10 @@ subscribers 自己实现了这个分离 —— 换句话说**产品已经把内�
 
 1. ✅ `FlopsRunner` 接上 13 个覆写点，原样委托给现有钩子（`bc4e60b`）
 2. ✅ Flops 专用 run 实现搬出内核包（`46d3ba3`）
-3. **产品实现内核的 `Database` 协议**（现有 `hybrid_store` 包一层），让 `Runtime`
-   能装载 `Session`
-4. `ChatV2StreamCoalescer` 实现内核 `Coalescer` 协议
-5. 产品侧起 Redis 取消轮询 → `run.stop()`
+3. ✅ 产品实现内核的 `Database` 协议（`c46aaa3`，`conversation_system/flops_database.py`
+   + store.py 细粒度写原语），`Runtime` 可装载 `Session`
+4. ✅ `ChatV2StreamCoalescer` 即内核 `Coalescer`（`2d57fd0`，零改码 + 协议/游标回归钉）
+5. ✅ 产品侧 Redis 取消轮询 → `run.stop()`（`5bf796a`，`cancel_bridge.py`）
 6. `chat_stream` 里 `AgentLoop(...)` + `async for` 换成 `runtime.start()` +
    `run.subscribe()`；`replay_from` → `from_cursor`
 7. golden 逐帧比对 —— 帧序一致即两条驱动路径等价

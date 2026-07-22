@@ -42,25 +42,33 @@
 
 ## 下一步（唯一重要的事）
 
-按 `RUN_UNIFICATION.md` 的九步走。前两步已完成：
+按 `RUN_UNIFICATION.md` 的九步走。前五步已完成（3~5 于 2026-07-22 下午）：
 
 - ✅ 1. `FlopsRunner` 接上 13 个覆写点，原样委托现有钩子（`bc4e60b`）
 - ✅ 2. Flops 专用 run 实现搬出内核包（`46d3ba3`）
-- ⬜ **3. 产品实现内核 `Database` 协议**（包一层 `hybrid_store` / `conversation_system.store`）
-- ⬜ 4. `ChatV2StreamCoalescer` 实现内核 `Coalescer` 协议
-- ⬜ 5. 产品侧 Redis 取消轮询 → `run.stop()`
+- ✅ 3. 产品实现内核 `Database` 协议（`c46aaa3`）——
+      `conversation_system/flops_database.py` + store.py 三个细粒度写原语
+      （append/truncate/replace，共用 `_persist_one_message` 保证与全量重写
+      单条写字节一致，O(改动条数) 不退化）。startup 已注入 `_kernel_database`，
+      切换前 chat_v2 不经过它。坑已埋钉：`patch_meta` 必须剥离加密哨兵字段，
+      否则 meta 回环会销毁 title 密文（见 `test_flops_database.py`）。
+- ✅ 4. `ChatV2StreamCoalescer` 即内核 `Coalescer`（`2d57fd0`）—— 零改码，
+      feed/flush 本就契合；`test_coalescer_kernel_protocol.py` 钉死游标按合并
+      日志计、段边界重放不重不漏（防有人在它之外再合一层）。
+- ✅ 5. Redis 取消意愿 → `run.stop()`（`5bf796a`）——
+      `conversation_system/cancel_bridge.py`；探测异常不算取消（失败方向）。
+      切换后在 chat_stream 里 `start_cancel_bridge(run, lambda: is_conversation_cancelled(...))` 即用。
 - ⬜ 6. **`chat_stream` 里 `AgentLoop(...)` + `async for` 换成 `runtime.start()` +
       `run.subscribe()`** ← 唯一不可分割的切换
 - ⬜ 7. golden 逐帧比对
 - ⬜ 8. 钩子方法体逐条搬进 `FlopsRunner`，每搬一条验一次
 - ⬜ 9. 删掉两个钩子类 + `_build_chatv2_driver` + `ChatV2Run`
 
-第 3~5 步各自独立可验证，可以分开做。**第 6 步做完 `chat_stream` 才会真正塌下去。**
-
-第 3 步的注意点：`conversation_system/store.py` 的 `save_merged_conversation` 有前缀截断
-快路径（`unchanged_prefix_len`）与加密参数，适配器要把内核的细粒度原语
-（`append_messages` / `truncate_messages` / `replace_message`）映到它上面，不要退化成
-每次全量重写 —— 加密大会话全量重写约 3 秒。
+**下一步就是第 6 步 —— 大刀，单独找一个完整回合做，别在长回合末尾动它。**
+开工前先把三条线在纸上对齐内核形态再动手：谁 emit（现 `_kernel_loop.run(
+cancel_check=...)`，server.py 搜 `_k_cancel_check`）、谁攒 buffer / 发 SSE
+（现 `ChatV2Run` + `sse_inject_replay_cursor`）、谁落库（现 `_conversation_store`，
+切换后 `runtime.save_session` 走 `_kernel_database`）。切完必跑 golden `--check`。
 
 ---
 
