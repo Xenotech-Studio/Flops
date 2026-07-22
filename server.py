@@ -28,6 +28,7 @@ import inspect
 from flops_agent import events as _ev
 from conversation_system.flops_runner import (
     FlopsRunner,
+    RunTimeline,
     CHAT_INTERRUPT_MARK,
     set_conversation_store as _set_flops_runner_conversation_store,
     stage_safety_review,
@@ -3743,6 +3744,7 @@ from tools.tool_defs import (
 )
 from tools.message_normalize import (
     _append_conversation_attachment,
+    format_message_metadata,
     _apply_regenerate_user_message_replace,
     _build_agent_vision_inject_user_message,
     _chat_multimodal_max_images,
@@ -10200,38 +10202,14 @@ async def _chatv2_execute(
     request_id = uuid.uuid4().hex[:8]
     request_start_time = time.time()
     session_log_file = None
-    # ── regenerate timing 埋点 ────────────────────────────────────────────
-    # 仅 regenerate 请求（带 regenerate_after_task_id）开启，避免生产全量请求带开销。
-    # 通过 SSE step_timings / step_timings_final 事件把各步骤相对函数入口的耗时推给客户端，
-    # 与 Desktop 端计时器配合定位「首个 SSE 事件 → 首 token」之间的服务器侧黑洞。
-    _timing_t0 = time.monotonic()
-    _timing_enabled = True  # 所有 chat 请求都开启 timing（普通发送/regenerate/internal_resume）
-    _step_timings: Dict[str, int] = {}
-    def _mark_timing(_label: str) -> None:
-        if _timing_enabled:
-            _step_timings[_label] = int((time.monotonic() - _timing_t0) * 1000)
-    def _compute_ttft_ms() -> int:
-        # 真·首 token 延迟：从 LLM 请求发出（llm_call_await_start）到首 token 到达（first_stream_chunk）。
-        # 二者都相对 _timing_t0（step 入口）计时，相减即抵消掉 Flops 预处理（kconv/构建/sanitize）开销。
-        _t_chunk = _step_timings.get("first_stream_chunk")
-        _t_await = _step_timings.get("llm_call_await_start")
-        if _t_chunk is None or _t_await is None:
-            return 0
-        return max(0, _t_chunk - _t_await)
-    def _compute_thinking_ms() -> Optional[int]:
-        # thinking 耗时：从首 thinking token 到首正文 token。无 thinking 阶段（任一缺失）返回 None，前端据此不显示。
-        _t_think = _step_timings.get("first_thinking_chunk")
-        _t_text = _step_timings.get("first_text_chunk")
-        if _t_think is None or _t_text is None:
-            return None
-        return max(0, _t_text - _t_think)
-    def _compute_text_generation_ms() -> int:
-        # 正文输出耗时：从首正文 token（若无则退化到首 token）到 step 结束。任一缺失返回 0。
-        _t_end = _step_timings.get("step_end")
-        _t_text = _step_timings.get("first_text_chunk") or _step_timings.get("first_stream_chunk")
-        if _t_end is None or _t_text is None:
-            return 0
-        return max(0, _t_end - _t_text)
+    # ── 耗时刻度（RunTimeline 对象；本地名保持别名，下游传参零改动）────────
+    _tl = RunTimeline(enabled=True)  # 所有 chat 请求都开启（普通发送/regenerate/internal_resume）
+    _timing_enabled = _tl.enabled
+    _step_timings = _tl.timings
+    _mark_timing = _tl.mark
+    _compute_ttft_ms = _tl.ttft_ms
+    _compute_thinking_ms = _tl.thinking_ms
+    _compute_text_generation_ms = _tl.text_generation_ms
     # ──────────────────────────────────────────────────────────────────────
     # 加密对话用 contextvar 透传 K_conv 给 store.py；这里先 None 占位，让外层 except
     # 能无脑 reference 而不撞 NameError（异常可能发生在 K_conv 初始化之前的任何点）
@@ -10593,19 +10571,6 @@ async def _chatv2_execute(
                 f"[{request_id}] drain task_events at chat entry failed: {_drain_err}"
             )
 
-        # 准备发送给 LLM 的消息
-        # 用户消息的 metadata（发送时间等）通过紧挨在其前的 system 消息传递，不写入用户 content，避免模型误判、前端误展示
-        def _format_message_metadata(meta: dict) -> str:
-            parts = []
-            if meta.get("timestamp"):
-                parts.append(f"sent_at={meta['timestamp']}")
-            if meta.get("device_id"):
-                parts.append(f"device_id={meta['device_id']}")
-            for k, v in meta.items():
-                if k in ("timestamp", "device_id", "isMeta", "flops_attachments", "flops_refs") or v is None:
-                    continue
-                parts.append(f"{k}={v}")
-            return "; ".join(parts) if parts else ""
 
         # to_thread：build_llm_messages 是发 LLM 前最重的同步 CPU 块（内含 repair 第 2 遍 +
         # _compute_tool_tiers + 全量 expand/读时裁剪 over 投影窗），同步会独占事件循环。丢线程池。
@@ -10614,7 +10579,7 @@ async def _chatv2_execute(
             build_llm_messages_with_context_projection,
             messages,
             conversation,
-            format_metadata=_format_message_metadata,
+            format_metadata=format_message_metadata,
             primary_system_l1_chars=_primary_cc,
             tools_schema_l1_chars=_tools_cc,
             model_id=main_model_for_compress,
@@ -10670,27 +10635,6 @@ async def _chatv2_execute(
             # 注：每步累积态（assistant_message / reasoning_* / last_call_meta /
             # final_conversation）已随驱动闭包搬进 _build_chatv2_driver，经 scratch 传递。
 
-            def _assistant_with_reasoning(content: str) -> dict:
-                # run_id 边界：标记这条 assistant 属于哪个 run（= chat_run_id = 前端 active_chat_v2_run_id）。
-                # 前端据此在恢复时只 truncate「当前 active run 的未完成输出」、保留其它 run 的已落库内容
-                # （如挂起轮的 assistant），解决续起后刷新/接流时本轮挂起前消息丢失的问题。
-                #
-                # 每步元信息（reasoning / 耗时 / last_call_meta）从 agent_ctx.scratch 读：
-                # 写它们的是驱动闭包（已搬到模块级工厂），跨函数作用域，只能经 scratch 传递。
-                _s = agent_ctx.scratch
-                d: Dict[str, Any] = {"role": "assistant", "content": content or "", "run_id": chat_run_id}
-                _rc = _s.get("reasoning_message_content") or ""
-                if _rc.strip():
-                    d["reasoning_content"] = _rc
-                    _rs, _re = _s.get("reasoning_started_ts"), _s.get("reasoning_ended_ts")
-                    if _rs is not None and _re is not None and _re >= _rs:
-                        d["reasoning_seconds"] = round(_re - _rs, 2)
-                _meta = _s.get("last_call_meta")
-                if _meta:
-                    d.setdefault("metadata", {})["llm"] = _meta
-                return d
-
-            _assistant_with_reasoning_ref["fn"] = _assistant_with_reasoning
 
             model_for_user = get_conversation_model(user_id, conversation)
             usage_session = ConversationUsageTracker(MODEL_PRICE_REFERENCE)
@@ -10757,199 +10701,9 @@ async def _chatv2_execute(
                         f"[{request_id}] context_projection_l1 SSE emit failed: {_proj_emit_err}"
                     )
 
-                # read_page_subagent 的 page_preview_data_url（data:image/... base64）仅用于前端缩略图，
-                # 不应进入发送给 LLM 的上下文，避免上下文膨胀。
-                def stripReadPagesDisplayOnlyForLLM(input_obj):
-                    if input_obj is None:
-                        return None
-                    if isinstance(input_obj, list):
-                        return [stripReadPagesDisplayOnlyForLLM(x) for x in input_obj]
-                    if isinstance(input_obj, dict):
-                        out = {}
-                        for k, v in input_obj.items():
-                            if k == "page_preview_data_url":
-                                continue
-                            out[k] = stripReadPagesDisplayOnlyForLLM(v)
-                        return out
-                    return input_obj
 
-                def _strip_to_llm_wire_message(m: dict) -> dict:
-                    """仅保留 OpenAI/LiteLLM 线路可识别的字段；去掉 isMeta 等仅 UI / 存储用键。"""
-                    out: Dict[str, Any] = {}
-                    for _k in ("role", "content", "tool_calls", "tool_call_id", "name"):
-                        if _k in m:
-                            out[_k] = m[_k]
-                    if m.get("role") == "assistant":
-                        r = extract_canonical_reasoning_text(m)
-                        if r:
-                            out["reasoning_content"] = r
-                    return out
 
-                def buildLLMMessagesWithReadPagesDisplayStripped(messages):
-                    """
-                    仅用于发给 LLM 的 messages 版本：
-                    - 前端展示仍保留原始 tool result（含 page_preview_data_url、results_by_query）
-                    - LLM 上下文里移除：read_page_subagent / read_pages（旧名） 的 page_preview_data_url；search_engine 的 results_by_query（各 query 直接结果仅前端展示，对 Agent 隐藏）
-                    """
-                    # tool_call_id -> tool_name
-                    id_to_tool_name = {}
-                    for m in messages or []:
-                        if not isinstance(m, dict):
-                            continue
-                        if m.get("role") != "assistant":
-                            continue
-                        tcs = m.get("tool_calls")
-                        if not isinstance(tcs, list):
-                            continue
-                        for tc in tcs:
-                            if not isinstance(tc, dict):
-                                continue
-                            tc_id = tc.get("id") or tc.get("tool_call_id")
-                            fn = tc.get("function")
-                            fn_name = fn.get("name") if isinstance(fn, dict) else None
-                            if tc_id and fn_name:
-                                id_to_tool_name[str(tc_id)] = str(fn_name)
 
-                    out = []
-                    for m in messages or []:
-                        if not isinstance(m, dict):
-                            out.append(m)
-                            continue
-                        if m.get("role") != "tool":
-                            out.append(_strip_to_llm_wire_message(m))
-                            continue
-
-                        tool_call_id = m.get("tool_call_id")
-                        tool_name = id_to_tool_name.get(str(tool_call_id)) if tool_call_id is not None else None
-                        raw_content = m.get("content")
-                        if not isinstance(raw_content, str) or not raw_content.strip():
-                            out.append(_strip_to_llm_wire_message(m))
-                            continue
-
-                        if tool_name in ("read_page_subagent", "read_pages"):
-                            try:
-                                parsed = json.loads(raw_content)
-                                sanitized = stripReadPagesDisplayOnlyForLLM(parsed)
-                                mm = _strip_to_llm_wire_message(dict(m))
-                                mm["content"] = json.dumps(sanitized, ensure_ascii=False)
-                                out.append(mm)
-                            except Exception:
-                                out.append(_strip_to_llm_wire_message(m))
-                            continue
-                        if tool_name == "search_engine":
-                            try:
-                                parsed = json.loads(raw_content)
-                                if isinstance(parsed, dict) and "results_by_query" in parsed:
-                                    parsed = {k: v for k, v in parsed.items() if k != "results_by_query"}
-                                mm = _strip_to_llm_wire_message(dict(m))
-                                mm["content"] = json.dumps(parsed, ensure_ascii=False)
-                                out.append(mm)
-                            except Exception:
-                                out.append(_strip_to_llm_wire_message(m))
-                            continue
-                        if tool_name in ("local_exec_command", "local_cursor_agent", "local_claude_agent", "subagent_start", "subagent_continue"):
-                            try:
-                                parsed = json.loads(raw_content)
-                                if isinstance(parsed, dict):
-                                    sanitized = normalize_tool_result_terminal_fields(parsed, keep_sgr=True)
-                                    # 结构化 agent_blocks 体量大、仅供前端卡渲染与 subagent_get_session 回看；
-                                    # 主 agent 上下文只需 stdout 摘要——从 LLM-wire 剥掉（存储/前端仍保留全量）。
-                                    if isinstance(sanitized, dict) and isinstance(sanitized.get("agent_blocks"), list):
-                                        _n_ab = len(sanitized["agent_blocks"])
-                                        sanitized = {k: v for k, v in sanitized.items() if k != "agent_blocks"}
-                                        sanitized["agent_blocks_omitted"] = _n_ab
-                                    mm = _strip_to_llm_wire_message(dict(m))
-                                    mm["content"] = json.dumps(sanitized, ensure_ascii=False)
-                                    out.append(mm)
-                                else:
-                                    out.append(_strip_to_llm_wire_message(m))
-                            except Exception:
-                                out.append(_strip_to_llm_wire_message(m))
-                            continue
-                        out.append(_strip_to_llm_wire_message(m))
-                    return out
-
-                def _try_continue_with_send_queue(assistant_text, reasoning_text):
-                    """P2 回合收尾：用户待发队列非空时，把当前 assistant 回合补进历史（早 break 路径还没
-                    append），再弹队首作为新 user 回合（arrival=trigger）续跑——复用当前 run 还活着的
-                    K_conv（contextvar），不结束 run、不重新提供密钥。返回消费的 user 消息 dict 让循环
-                    continue（调用点据此往 SSE 推 send_queue_trigger）；队列空返回 None（正常结束）。"""
-                    if not redis_client_user:
-                        return None
-                    try:
-                        if int(redis_client_user.llen(pending_send_queue_key(user_id, conversation_id)) or 0) <= 0:
-                            return None
-                    except Exception:
-                        return None
-                    _last = messages[-1] if messages else None
-                    if not (isinstance(_last, dict) and _last.get("role") == "assistant" and not _last.get("tool_calls")):
-                        _amsg = _assistant_with_reasoning(assistant_text or "")
-                        messages.append(_amsg)
-                        llm_messages.append(_amsg)
-                    item = pop_send_queue_head(redis_client_user, user_id, conversation_id)
-                    if not item:
-                        return None
-                    _msg = item
-                    try:
-                        from conversation_system.crypto_context import get_active_kconv as _gk
-                        _kconv = _gk()
-                    except Exception:
-                        _kconv = None
-                    if _kconv is not None and "content_ciphertext" in item:
-                        try:
-                            from conversation_system.message_crypto import decrypt_message_for_use as _dec
-                            _msg = _dec(item, _kconv)
-                        except Exception:
-                            _msg = item
-                    _umsg = {"role": "user", "content": _msg.get("content"), "arrival": "trigger"}
-                    if isinstance(_msg.get("metadata"), dict):
-                        _umsg["metadata"] = _msg["metadata"]
-                    messages.append(_umsg)
-                    llm_messages.append(_umsg)
-                    try:
-                        conversation["messages"] = messages
-                        conversation["updated_at"] = datetime.now().isoformat()
-                        _conversation_store.save(user_id, conversation_id, conversation)
-                    except Exception as _e:
-                        logger.warning(f"[{request_id}] consume send_queue save failed: {_e}")
-                    logger.info(
-                        f"[{request_id}] {get_time_offset(request_start_time)} 待发队列消费一条 → 续跑同 run（复用 K_conv）"
-                    )
-                    return _umsg
-
-                def _send_queue_trigger_sse(umsg):
-                    """把消费的待发队首作为 trigger 用户回合推给客户端：流式期间客户端据此定格当前
-                    assistant 回合 + 加 user 气泡 + 重置流式累积块 + 移除待发条（done 再 re-fetch 纠正）。
-                    content 随同 SSE 走加密包裹（同 user_injection），明文不出传输层。"""
-                    return (
-                        "data: "
-                        + json.dumps(
-                            {
-                                "type": "send_queue_trigger",
-                                "content": umsg.get("content"),
-                                "arrival": "trigger",
-                                "metadata": umsg.get("metadata"),
-                            },
-                            ensure_ascii=False,
-                        )
-                        + "\n\n"
-                    )
-
-                def _task_event_injection_sse(te):
-                    """把（穿插 / 收尾 drain 的）后台任务事件实时推给订阅端，内联卡片显示。"""
-                    return (
-                        "data: "
-                        + json.dumps(
-                            {
-                                "type": "task_event",
-                                "content": _format_task_event_as_meta_user_content(te),
-                                "task_event": te,
-                                "arrival": "injection",
-                            },
-                            ensure_ascii=False,
-                        )
-                        + "\n\n"
-                    )
 
                 # 工具调用循环（见 README How the system works）— 由 FlopsRunner.run_events() 驱动
                 _max_steps_label = "无限制" if MAX_STEPS < 0 else str(MAX_STEPS)
@@ -10992,26 +10746,21 @@ async def _chatv2_execute(
                 _flops_runner.request_id = request_id
                 _k_llm, _k_executor = _build_chatv2_driver(
                     runner=_flops_runner,
-                    _assistant_with_reasoning=_assistant_with_reasoning,
+                    _assistant_with_reasoning_ref=_assistant_with_reasoning_ref,
                     _bound_agent=_bound_agent,
                     _compute_text_generation_ms=_compute_text_generation_ms,
                     _compute_thinking_ms=_compute_thinking_ms,
                     _compute_ttft_ms=_compute_ttft_ms,
-                    _format_message_metadata=_format_message_metadata,
                     _hooks=_hooks,
                     _ks=_ks,
                     _mark_timing=_mark_timing,
                     _primary_cc=_primary_cc,
-                    _send_queue_trigger_sse=_send_queue_trigger_sse,
                     _step_timings=_step_timings,
-                    _task_event_injection_sse=_task_event_injection_sse,
                     _timing_enabled=_timing_enabled,
                     _tools_cc=_tools_cc,
-                    _try_continue_with_send_queue=_try_continue_with_send_queue,
                     _tts_synth=_tts_synth,
                     active_device_id=active_device_id,
                     agent_ctx=agent_ctx,
-                    buildLLMMessagesWithReadPagesDisplayStripped=buildLLMMessagesWithReadPagesDisplayStripped,
                     chat_run_id=chat_run_id,
                     client_ip=client_ip,
                     continue_agent=continue_agent,
