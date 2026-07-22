@@ -31,10 +31,17 @@ def _run(coro):
     return asyncio.run(coro)
 
 
+_CUR_RUNNER = None  # 最近一次 _mk_runner 的产物；scratch 键已溶为实例属性（Phase B）
+
+
 def _ctx(**scratch):
     c = AgentContext(user_id="u1", conversation_id="c1", request_id="r1",
                      messages=[], llm_messages=[])
-    c.scratch.update(scratch)
+    c.scratch.update(scratch)  # dispatch 适配器共享的三键仍走 scratch
+    if _CUR_RUNNER is not None:
+        _CUR_RUNNER._init_chat_state()   # 每个 ctx = 一份干净步态（与旧 fresh-dict 语义对齐）
+        for k, v in scratch.items():
+            setattr(_CUR_RUNNER, k, v)
     return c
 
 
@@ -46,10 +53,13 @@ from conversation_system.flops_runner import FlopsRunner  # noqa: E402
 def _mk_runner():
     """裸 FlopsRunner（绕过 __init__）：被测的 _h_* 帧发射方法只用 ctx，不触
     runtime/session/run。"""
+    global _CUR_RUNNER
     r = FlopsRunner.__new__(FlopsRunner)
     r.hooks = None
     r.scratch = {}
     r.request_id = "r1"
+    r._init_chat_state()
+    _CUR_RUNNER = r
     return r
 
 
@@ -135,9 +145,9 @@ def test_build_request_builds_completion_kw():
     assert kw["messages"] == [{"role": "user", "content": "hi"}]
     assert kw["temperature"] == 0.5
     assert kw["tools"] is tools
-    assert ctx.scratch["omit_tools_for_vision"] is False
-    assert ctx.scratch["call_messages"] == [{"role": "user", "content": "hi"}]
-    assert ctx.scratch["request_params"]["model"] == "gpt-x"
+    assert hooks.omit_tools_for_vision is False
+    assert hooks.call_messages == [{"role": "user", "content": "hi"}]
+    assert hooks.request_params["model"] == "gpt-x"
     assert marks == ["completion_kw_built"]  # timing marker fired once
     print("test_build_request_builds_completion_kw OK")
 
@@ -151,7 +161,7 @@ def test_build_request_omits_tools_for_vision_step0():
     ctx.step = 0
     kw = _run(hooks._build_completion_kw(ctx))
     assert "tools" not in kw  # vision step-0 omits tools
-    assert ctx.scratch["omit_tools_for_vision"] is True
+    assert hooks.omit_tools_for_vision is True
     print("test_build_request_omits_tools_for_vision_step0 OK")
 
 
@@ -320,8 +330,8 @@ def test_before_step_ask_bridge_skips_llm():
     # synthetic assistant appended to both message lists; scratch consumed
     assert ctx.messages[-1]["tool_calls"] == [tc]
     assert ctx.llm_messages[-1] is ctx.messages[-1]
-    assert ctx.scratch["auto_ask_pending_questions"] is None
-    assert ctx.scratch["resume_dispatch_only_this_step"] is True
+    assert hooks.auto_ask_pending_questions is None
+    assert hooks.resume_dispatch_only_this_step is True
     print("test_before_step_ask_bridge_skips_llm OK")
 
 
@@ -337,7 +347,7 @@ def test_before_step_subagent_continue_bridge():
     assert tc["function"]["name"] == "subagent_continue"
     args = _json.loads(tc["function"]["arguments"])
     assert args == {"agent_type": "cursor", "session_id": "sess_9", "prompt": "answer:['a']"}
-    assert ctx.scratch["auto_continue_subagent"] is None
+    assert hooks.auto_continue_subagent is None
     print("test_before_step_subagent_continue_bridge OK")
 
 
@@ -355,8 +365,8 @@ def test_before_step_phase5c_resume():
     dec = _run(hooks._plan_step_bridges(ctx))
     assert dec.action is StepAction.SKIP_LLM
     assert dec.tool_calls == tail["tool_calls"]  # dispatch the existing tail tool_calls
-    assert ctx.scratch["resume_dispatch_only_this_step"] is True
-    assert ctx.scratch["assistant_msg"]["role"] == "assistant"
+    assert hooks.resume_dispatch_only_this_step is True
+    assert hooks.assistant_msg["role"] == "assistant"
     print("test_before_step_phase5c_resume OK")
 
 
