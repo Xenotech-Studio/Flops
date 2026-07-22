@@ -787,23 +787,17 @@ class FlopsRunner(Runner):
         return RunStatus.DONE
 
     def _derive_wire_tail_placeholder(self) -> bool:
-        """续写口径（continue / reload 续跑）且历史尾部是**不带 tool_calls 的半截
-        assistant** → 对 LLM 的 wire 末尾补一条 ZWSP 合成 user（只进 wire 不落库）。
-        排除 assistant.tool_calls：那条之后正常会跟 tool result，再注 ZWSP 会被夹进
-        tool 段尾巴，DeepSeek 会字面读成「用户发空消息」。"""
+        """续写口径（continue / reload 续跑）且会话**以未完的助手回复收尾**（内核
+        ``Session.ends_with_open_reply``，伴随元消息不参与判定）→ 对 LLM 的 wire
+        末尾补一条 ZWSP 合成 user（只进 wire 不落库）。排除 assistant.tool_calls
+        在内核判据里：那是等工具结果的中间态，再注 ZWSP 会被夹进 tool 段尾巴，
+        DeepSeek 会字面读成「用户发空消息」。"""
         internal_resume = bool(
             str((self.request_body or {}).get("internal_resume_run_id") or "").strip()
         )
         if not (self.continue_agent or internal_resume):
             return False
-        messages = self.chat_messages or []
-        i = len(messages) - 1
-        while i >= 0 and messages[i].get("role") == "user" and messages[i].get("isMeta"):
-            i -= 1
-        if i < 0:
-            return False
-        tail = messages[i]
-        return tail.get("role") == "assistant" and not tail.get("tool_calls")
+        return self.session is not None and self.session.ends_with_open_reply
 
     async def _generate_events(self):
         """一轮 chat 的事件流（原 server.generate_response 整体迁入）：
