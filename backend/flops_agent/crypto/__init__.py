@@ -13,8 +13,9 @@
 设计原则：
 - nonce 永不复用（每次调用 secrets.token_bytes(12)）
 - 只放纯密码学原语，不依赖任何产品模块（Redis / FastAPI app / user_system / agentf）
-- 不在这里做密钥派生 / SRP / boss-envelope —— 那些仍在 backend/user_system/
-  （argon2id→KDK 的 srp_helper、boss envelope 计划后续切成 flops_agent.crypto.kdf/envelope）
+- 不在这里做密钥派生 / SRP / boss-envelope —— 那些**归属 user_system**（共享用户池
+  鉴权域，5 个 server 共用的 submodule，必须零内核依赖）。2026-07-22 决定：曾短暂
+  vendor 进来的 srp.py / envelope.py 已搬回 user_system 并从内核删除，不再回迁。
 """
 
 from .aes import AesGcmError, aes_gcm_encrypt, aes_gcm_decrypt
