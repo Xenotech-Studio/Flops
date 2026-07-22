@@ -37,8 +37,15 @@ from urllib.parse import unquote, urlencode
 
 from common.terminal_normalize import normalize_tool_result_terminal_fields
 from conversation_system.chatv2_state import ChatV2RunMeta, ChatV2RunStore
-from llm_system.stream_coalescer import ChatV2StreamCoalescer, sse_inject_replay_cursor
-from conversation_system.chatv2_run import _ChatV2Run, set_run_store as _set_chatv2_run_store
+from llm_system.stream_coalescer import sse_inject_replay_cursor
+from conversation_system.chatv2_run import set_run_store as _set_chatv2_run_store
+# Run 统一第 6 步起：chat_v2 的执行/投递由内核 Run 承载，_ChatV2Run 绑定到内核子类
+#（外围 registry / abort / sanitize / shutdown 清扫的属性面保持兼容）。
+from conversation_system.kernel_chatv2 import KernelChatV2Run as _ChatV2Run, PersistingChatV2Coalescer
+from flops_agent.runtime import Runtime as _KernelRuntime
+from flops_agent.runner import Runner as _KernelRunner
+from flops_agent.session import Session as _KernelSession
+from flops_agent.execution import RunStatus as _KernelRunStatus
 from conversation_system.flops_database import FlopsDatabase
 from flops_agent.conversation_store import ConversationStore
 from flops_agent.llm_client import LLMStreamClient
@@ -8600,8 +8607,9 @@ _CHATV2_RELOAD_PENDING_CHUNK = (
 )
 
 
-# _ChatV2Run 已抽到内核 flops_agent.run（ChatV2Run，_ChatV2Run 为兼容别名）；
-# store 经 set_run_store(_chatv2_store) 注入（见 startup）。此处仅保留使用点。
+# Run 统一第 6 步起：_ChatV2Run = conversation_system.kernel_chatv2.KernelChatV2Run
+#（内核 flops_agent.execution.Run 的产品子类）。store 仍经 set_run_store(_chatv2_store)
+# 注入（见 startup），由 PersistingChatV2Coalescer 落盘。此处仅保留使用点。
 
 _chat_v2_runs: Dict[Tuple[str, str, str], _ChatV2Run] = {}
 _chat_v2_latest_run: Dict[Tuple[str, str], str] = {}
@@ -8710,13 +8718,15 @@ async def _chat_v2_get_run(user_id: str, conversation_id: str, run_id: str) -> O
 
 
 async def _chat_v2_subscribe_stream(run: _ChatV2Run, replay_from: int = 0):
-    replay, done = await run.snapshot(replay_from=replay_from)
-    for chunk in replay:
-        yield chunk
-    if done:
-        return
-    q: asyncio.Queue = asyncio.Queue()
-    await run.add_subscriber(q)
+    """订阅一个内核 Run 的 SSE 流（Run 统一第 6 步起走 ``run.subscribe(from_cursor)``）。
+
+    对客户端字节不变的三条约定：
+    - 回放段（Delivery.replayed=True，来自合并后 log）原样吐，不注入游标；
+    - 实时段注入 ``_replay_from``（值 = Delivery.cursor，与历史 buf_len 同口径 ——
+      单实例合并，见 PersistingChatV2Coalescer）；
+    - SIGTERM 时抢在 ASGI cancel 之前吐 reload_pending。
+    """
+    agen = run.subscribe(from_cursor=max(0, int(replay_from or 0)))
     try:
         while True:
             shutdown_evt = _chatv2_shutdown_event
@@ -8725,33 +8735,85 @@ async def _chat_v2_subscribe_stream(run: _ChatV2Run, replay_from: int = 0):
                 yield _CHATV2_RELOAD_PENDING_CHUNK
                 return
             if shutdown_evt is None:
-                # 启动阶段 event 还没建：退化为原行为
-                item = await q.get()
+                # 启动阶段 event 还没建：退化为直取
+                try:
+                    delivery = await agen.__anext__()
+                except StopAsyncIteration:
+                    return
             else:
-                get_task = asyncio.create_task(q.get())
+                get_task = asyncio.create_task(agen.__anext__())
                 shutdown_task = asyncio.create_task(shutdown_evt.wait())
                 try:
                     done_set, _ = await asyncio.wait(
                         [get_task, shutdown_task], return_when=asyncio.FIRST_COMPLETED,
                     )
                 finally:
-                    if not get_task.done():
-                        get_task.cancel()
                     if not shutdown_task.done():
                         shutdown_task.cancel()
-                if shutdown_task in done_set:
+                if shutdown_task in done_set and not get_task.done():
+                    # 真关机：先取消挂着的 __anext__ 再吐 reload_pending（finally 会 aclose 生成器）
+                    get_task.cancel()
                     yield _CHATV2_RELOAD_PENDING_CHUNK
                     return
-                # 取 get_task 的结果；如被取消则 result() 抛 CancelledError，循环顶部会重新挂等
                 try:
-                    item = get_task.result()
+                    delivery = get_task.result()
+                except StopAsyncIteration:
+                    return
                 except asyncio.CancelledError:
                     continue
-            if item is None:
-                break
-            yield item
+            if delivery.replayed:
+                yield delivery.event
+            else:
+                yield sse_inject_replay_cursor(delivery.event, delivery.cursor)
     finally:
-        await run.remove_subscriber(q)
+        await agen.aclose()
+
+
+# Run 统一第 6 步：chat_v2 的内核 Runtime 基座（进程级、无状态）。每请求以
+# with_overrides 派生 —— 挂当次的管道 Runner 与落盘合并器；run_class 恒为产品子类
+#（KernelChatV2Run：is_active / from_redis / finish 落 store 标记等外围面）。
+_chatv2_kernel_runtime = _KernelRuntime(run_class=_ChatV2Run)
+
+
+def _make_chatv2_pipe_runner(*, gen_factory, prelude_chunks, tts_synth, teardown):
+    """过渡期管道 Runner（Run 统一第 6 步）：内核 Run 拥有执行与投递，本 Runner 只把
+    generate_response 的序列化帧 emit 进 run。第 8 步钩子体搬进 FlopsRunner 后，
+    这里换成真正的内核步循环（届时事件才类型化）。
+
+    ``loop`` 的 try/except/finally 逐句对应历史 ``_v2_worker``：异常兜底帧字节一致；
+    finally 先 tts 收尾、再 ``run.finish()``、再 teardown —— SIGTERM cancel 路径下
+    finish 内的 await 再抛 CancelledError 时 teardown 不执行（密钥登记留给
+    recovery，设计如此，勿对 BaseException 强行兜底）。
+    """
+
+    class _ChatV2PipeRunner(_KernelRunner):
+        async def loop(self) -> _KernelRunStatus:
+            try:
+                for _pc in prelude_chunks:
+                    await self.emit(_pc)
+                async for _chunk in _sse_serialize(gen_factory()):
+                    await self.emit(_chunk)
+            except Exception as exc:
+                fallback = f"data: {json.dumps({'content': '', 'error': str(exc), 'done': True})}\n\n"
+                await self.emit(fallback)
+            finally:
+                # 文本流收尾：通知合成器把残余半句合成完并结束会话（同步非阻塞、幂等）。
+                # 放在 run.finish() 之前，确保即便 run.finish() 抛（reload cancel）也已通知。
+                if tts_synth is not None:
+                    try:
+                        tts_synth.finish()
+                    except Exception:
+                        pass
+                await self.run.finish()
+                await teardown()
+            return _KernelRunStatus.DONE
+
+        async def finalize(self, status) -> None:
+            # 产品收尾全在 generate_response / teardown 里；内核默认 finalize 的落库
+            # 与记忆蒸馏在管道形态下不适用（第 8 步接真 Runner 循环时再启用）。
+            return None
+
+    return _ChatV2PipeRunner
 
 
 def _chat_v2_run_is_live(run_id: Any) -> bool:
@@ -14348,6 +14410,10 @@ async def chat_stream(
             except Exception:
                 _tts_synth = None
 
+        # 内核 run 把手引用（Run 统一第 6 步）：generate_response 先于 runtime.start 定义，
+        # 经此 ref 在 run 起跑后读到把手（取消检查读 run.stop_requested）。
+        _krun_ref: Dict[str, Any] = {}
+
         async def generate_response():
             nonlocal conversation, messages, llm_messages
             # regenerate timing：step 循环跨多轮 LLM call，用 generate_response 作用域的 guard
@@ -14737,6 +14803,12 @@ async def chat_stream(
                 )
 
                 async def _k_cancel_check() -> bool:
+                    # 打断意愿两个入口：内核 run.stop()（统一入口，Run 统一第 6 步起）
+                    # 与 Redis 取消键（跨进程/跨设备，/cancel 端点直写；保留直读保证
+                    # 检测时机逐 chunk 确定 —— 第 8 步循环换内核形态后由 cancel_bridge 汇入）。
+                    _kr = _krun_ref.get("run")
+                    if _kr is not None and _kr.stop_requested:
+                        return True
                     return is_conversation_cancelled(user_id, conversation_id)
 
                 try:
@@ -14827,17 +14899,70 @@ async def chat_stream(
         
         if is_chat_v2:
             run_id = chat_run_id
-            run = _ChatV2Run(user_id=user_id, conversation_id=conversation_id, run_id=run_id)
-            async with _chat_v2_lock:
-                _chat_v2_runs[(user_id, conversation_id, run_id)] = run
-                _chat_v2_latest_run[(user_id, conversation_id)] = run_id
-                await _chat_v2_cleanup_locked(user_id, conversation_id)
+            # ══ Run 统一第 6 步：执行与投递由内核 Run 承载 ═══════════════════════
+            # runtime.start() 起后台任务（管道 Runner 把 generate_response 的序列化帧
+            # emit 进内核 run）；HTTP 侧 _chat_v2_subscribe_stream 经 run.subscribe(
+            # from_cursor=replay_from) 只读订阅。合并与 Redis 落盘单点收在
+            # PersistingChatV2Coalescer —— 内核 log 与跨进程 buffer 同源同游标。
+            if internal_resume:
+                # 重启续跑：buffer 里可能有上一进程未写完的 partial assistant content。前端识别此事件后
+                # 应清空当前 step 还没 step_complete 的 partial chunks（避免 LLM 重跑后内容拼接重复）。
+                # 旧前端不识别会显示重复内容，视觉可接受作为协议过渡期表现。
+                _prelude_chunks = [
+                    f"data: {json.dumps({'type': 'v2_step_rollback', 'run_id': run_id, 'reason': 'reload_resume'}, ensure_ascii=False)}\n\n"
+                ]
+            else:
+                # 给前端一个可重连的 run_id；旧前端会忽略未知事件类型。
+                _prelude_chunks = [
+                    f"data: {json.dumps({'type': 'v2_run', 'run_id': run_id, 'done': False, 'server_version': SERVER_VERSION})}\n\n"
+                ]
 
             # 注意：K_conv / K_agent **不再在此处（run 创建时）写入 keystash** —— 那样密钥整个 run
             # 期间都躺在 kernel keyring 里，泄露面过大。改为运行期只放进程内存（_inflight_run_keys，
             # 已在 chat_run_id 赋值处登记），仅在 SIGTERM 早期 wrapper 里 flush 进 keystash 供新进程
             # recovery take。代价：非优雅死亡（SIGKILL/OOM/崩溃）下密钥没机会落盘 → 该 run 不可恢复，
             # 这是有意接受的取舍。
+
+            async def _pipe_teardown() -> None:
+                # 历史 _v2_worker finally 的后半段（run.finish() 之后）：清 active run 指针 +
+                # 内存密钥登记 + keystash 暂存。SIGTERM cancel 路径下 run.finish() 内的 await
+                # 会再抛 CancelledError → 本函数不执行 → 密钥登记保留（已由早期 wrapper flush
+                # 进 keystash 供新进程 recovery take）、keystash 条目也不被误删。设计如此 ——
+                # 不要在管道 Runner 的 finally 里对 BaseException 强行兜底。
+                await _chat_v2_clear_redis_active_run(user_id, conversation_id, run_id)
+                _inflight_run_keys.pop(run_id, None)
+                if _kconv_bytes is not None or _kagent_bytes is not None:
+                    try:
+                        from data_crypto import keystash as _keystash
+                        if _kconv_bytes is not None:
+                            _keystash.evict(f"kconv:{run_id}")
+                        if _kagent_bytes is not None:
+                            _keystash.evict(f"kagent:{run_id}")
+                    except Exception:
+                        pass
+
+            _pipe_runtime = _chatv2_kernel_runtime.with_overrides(
+                runner=_make_chatv2_pipe_runner(
+                    gen_factory=generate_response,
+                    prelude_chunks=_prelude_chunks,
+                    tts_synth=_tts_synth,
+                    teardown=_pipe_teardown,
+                ),
+                coalescer=lambda: PersistingChatV2Coalescer(run_id, user_id, conversation_id),
+            )
+            async with _chat_v2_lock:
+                # start() 内无 await：Run 构造（含 coalescer 工厂的 create_run 落盘）与
+                # 注册在同一同步段完成，驱动任务在下一个 await 点才开始跑 —— registry
+                # 先于任何可观察副作用，与历史「先注册再 spawn worker」的保护序一致。
+                run = _pipe_runtime.start(
+                    _KernelSession(conversation_id, owner_id=user_id), None, run_id=run_id
+                )
+                run.user_id = user_id
+                run.conversation_id = conversation_id
+                _krun_ref["run"] = run
+                _chat_v2_runs[(user_id, conversation_id, run_id)] = run
+                _chat_v2_latest_run[(user_id, conversation_id)] = run_id
+                await _chat_v2_cleanup_locked(user_id, conversation_id)
 
             if not internal_resume:
                 # 普通新 run / regenerate / continue_agent：写 active_chat_v2_run_id 与时间戳。
@@ -14878,53 +15003,6 @@ async def chat_stream(
                 except Exception:
                     pass
 
-            if internal_resume:
-                # 重启续跑：buffer 里可能有上一进程未写完的 partial assistant content。前端识别此事件后
-                # 应清空当前 step 还没 step_complete 的 partial chunks（避免 LLM 重跑后内容拼接重复）。
-                # 旧前端不识别会显示重复内容，视觉可接受作为协议过渡期表现。
-                await run.append(
-                    f"data: {json.dumps({'type': 'v2_step_rollback', 'run_id': run_id, 'reason': 'reload_resume'}, ensure_ascii=False)}\n\n"
-                )
-            else:
-                # 给前端一个可重连的 run_id；旧前端会忽略未知事件类型。
-                await run.append(
-                    f"data: {json.dumps({'type': 'v2_run', 'run_id': run_id, 'done': False, 'server_version': SERVER_VERSION})}\n\n"
-                )
-
-            async def _v2_worker() -> None:
-                try:
-                    async for chunk in _sse_serialize(generate_response()):
-                        await run.append(chunk)
-                except Exception as exc:
-                    fallback = f"data: {json.dumps({'content': '', 'error': str(exc), 'done': True})}\n\n"
-                    await run.append(fallback)
-                finally:
-                    # 文本流收尾：通知合成器把残余半句合成完并结束会话（同步非阻塞、幂等）。
-                    # 放在 run.finish() 之前，确保即便 run.finish() 抛（reload cancel）也已通知。
-                    if _tts_synth is not None:
-                        try:
-                            _tts_synth.finish()
-                        except Exception:
-                            pass
-                    await run.finish()
-                    await _chat_v2_clear_redis_active_run(user_id, conversation_id, run_id)
-                    # 正常完成 / LLM 异常：清掉本 run 的内存密钥登记 + keystash 暂存的 K_conv / K_agent。
-                    # 关键：SIGTERM reload 路径下 task 被 cancel，上面的 `await run.finish()`
-                    # 重抛 CancelledError → 这里以下代码 *不会执行* → 内存登记保留（已由早期 wrapper
-                    # flush 进 keystash 供新进程 recovery take）、keystash 条目也不被误删。这是设计——
-                    # 不要在 finally 里用 try/except BaseException 强行兜底，否则 reload 时会误删 key。
-                    _inflight_run_keys.pop(run_id, None)
-                    if _kconv_bytes is not None or _kagent_bytes is not None:
-                        try:
-                            from data_crypto import keystash as _keystash
-                            if _kconv_bytes is not None:
-                                _keystash.evict(f"kconv:{run_id}")
-                            if _kagent_bytes is not None:
-                                _keystash.evict(f"kagent:{run_id}")
-                        except Exception:
-                            pass
-
-            run.worker_task = asyncio.create_task(_v2_worker())
             # 加密对话：SSE 出口包一层 —— 每个 chunk 整体加密成 encrypted_chunk；
             # 客户端用 K_conv 解开后还原内层 JSON 分发。明文 conv 时是 pass-through。
             from conversation_system.sse_crypto import maybe_encrypt_sse_stream
