@@ -82,6 +82,7 @@ from flops_agent.hooks import (
 from common.terminal_normalize import finalize_exec_terminal_result
 from helpers.flowdoc_gate import _flowdoc_coerce_write_to_read_if_gate_blocked
 from tools.message_normalize import _extract_text_from_message_content
+from tools.tool_defs import ASK_USER_QUESTION_WAIT_SECONDS, SUSPEND_RESUME_USER_INPUT
 from usage_system.metering import (
     build_llm_call_meta,
     extract_context_cache_stats_from_usage,
@@ -807,6 +808,33 @@ class FlopsRunner(Runner):
         s["skip_kind"] = None
         return ToolGate.proceed()
 
+    async def _block_wait(self, ctx, kind):
+        """通用阻塞等待异步生成器：轮询已解出的结果，间歇发保活帧。
+        产品经 scratch 提供 ``<kind>_poll``（async () -> result|None）及可选
+        ``<kind>_keepalive`` / ``_poll_interval`` / ``_keepalive_every`` /
+        ``_timeout`` / ``_timeout_result``。"""
+        s = ctx.scratch
+        poll = s.get(f"{kind}_poll")
+        keepalive = s.get(f"{kind}_keepalive", ": ask-keepalive\n\n")
+        interval = s.get(f"{kind}_poll_interval", 1.0)
+        keepalive_every = s.get(f"{kind}_keepalive_every", 15.0)
+        timeout = s.get(f"{kind}_timeout", float(ASK_USER_QUESTION_WAIT_SECONDS))
+        timeout_result = s.get(f"{kind}_timeout_result", {"success": False, "status": "timeout"})
+        waited = 0.0
+        since_keepalive = 0.0
+        while waited < timeout:
+            res = (await poll()) if poll is not None else None
+            if res is not None:
+                yield None, res
+                return
+            if since_keepalive >= keepalive_every:
+                since_keepalive = 0.0
+                yield keepalive, _INTERACT_UNSET
+            await asyncio.sleep(interval)
+            waited += interval
+            since_keepalive += interval
+        yield None, timeout_result
+
     async def _h_after_execute(self, call, result, idx, ctx):
         """ask_user_question 完整 staging（PUI/redis/截断/落库）→ 挂起或 block-wait；
         敏感命令二次确认同款。staging 闭包与 _stage_ask_user_question/_block_wait
@@ -833,7 +861,7 @@ class FlopsRunner(Runner):
                     'kind': 'ask_user_question', 'tool_name': 'ask_user_question',
                     'index': idx, 'done': True,
                 })
-            return InteractionPlan.wait(self.hooks._block_wait(ctx, "ask"))
+            return InteractionPlan.wait(self._block_wait(ctx, "ask"))
         # 敏感命令二次确认：产品 staging（tmp 预放行 / 审核 / 挂起 / 退回重想 / 阻塞等待）。
         # 不走帧发射层默认：那边会把 staged 的 Suspended 先 emit 一次、循环又发一次。
         if isinstance(result, dict) and result.get("requires_double_check"):
@@ -856,9 +884,40 @@ class FlopsRunner(Runner):
                 if s.get("safety_rejected"):
                     return InteractionPlan.cont(s.get("safety_result", result))
                 if s.get("safety_poll") is not None:
-                    return InteractionPlan.wait(self.hooks._block_wait(ctx, "safety"))
+                    return InteractionPlan.wait(self._block_wait(ctx, "safety"))
                 return InteractionPlan.cont(s.get("safety_result", result))
-        return await self.hooks.after_execute(call, result, idx, ctx)
+        # ── 原基类 after_execute 兜底尾巴（上面两分支未命中时）────────────────
+        # ask/sensitive 的主路径已在本方法上段拦截；下面两个分支只有在 staging 闭包
+        # 缺席（safety_prepare is None）等边角才可达，随基类体一并迁入保持语义原样。
+        if (tool_name == "ask_user_question" and isinstance(result, dict)
+                and result.get("status") == "presented"
+                and isinstance(result.get("questions"), list)):
+            await ctx.emit(_ev.ProductEvent('ask_user_question_required', {
+                'type': 'ask_user_question_required', 'tool_name': 'ask_user_question',
+                'index': idx, 'questions': result.get("questions"),
+            }, ensure_ascii=False))
+            if SUSPEND_RESUME_USER_INPUT and not s.get("bridge_subagent_ctx"):
+                return InteractionPlan.suspend({
+                    'kind': 'ask_user_question', 'tool_name': 'ask_user_question',
+                    'index': idx, 'done': True,
+                })
+            return InteractionPlan.wait(self._block_wait(ctx, "ask"))
+        if isinstance(result, dict) and result.get("requires_double_check"):
+            stage = s.get("safety_stage")   # loop 侧注入的 () -> None（跑 _stage_safety_review）
+            if callable(stage):
+                stage()
+            for _e in s.get("safety_review_events", []):
+                await ctx.emit(_e)
+            if s.get("safety_suspend"):
+                return InteractionPlan.suspend(s.get("safety_suspend_marker") or {
+                    'kind': 'sensitive_review', 'tool_name': tool_name, 'index': idx, 'done': True,
+                })
+            if s.get("safety_rejected"):
+                return InteractionPlan.cont(s.get("safety_result", result))
+            if s.get("safety_poll") is not None:
+                return InteractionPlan.wait(self._block_wait(ctx, "safety"))
+            return InteractionPlan.cont(s.get("safety_result", result))
+        return InteractionPlan.cont()
 
     async def _h_prepare_dispatch(self, tool_calls, ctx):
         """dispatch 改写：静默开包/invoke_skill 前后插 + pre-dispatch save。"""

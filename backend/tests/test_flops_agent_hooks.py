@@ -522,48 +522,25 @@ def test_on_event_emits_streaming_timing():
 
 # ─────────────────────────────────────────────────────────────────────────────
 #  after_execute / _block_wait (block-wait interaction)
+#  （ask 分支两测试已删：基类死分支随方法删除；live 挂起/阻塞路径由 golden
+#    ask_suspend 场景端到端覆盖。）
 # ─────────────────────────────────────────────────────────────────────────────
 
 from flops_agent.hooks import InteractionAction, _UNSET as _IUNSET  # noqa: E402
 
 
-def test_after_execute_ask_wait_when_not_suspend_mode():
-    _stub(SUSPEND_RESUME_USER_INPUT=False)
-    hooks = _FlopsAgentHooks()
-    call = _SN(id="c1", function=_SN(name="ask_user_question", arguments="{}"))
-    ctx = _ctx()
-    plan = _run(hooks.after_execute(call, {"status": "presented", "questions": [{"q": 1}]}, 0, ctx))
-    ev = ctx.drain_events()[0]
-    assert ev.kind == "ask_user_question_required"
-    assert ev.payload == {"type": "ask_user_question_required", "tool_name": "ask_user_question",
-                          "index": 0, "questions": [{"q": 1}]}
-    assert plan.action is InteractionAction.WAIT
-    print("test_after_execute_ask_wait_when_not_suspend_mode OK")
-
-
-def test_after_execute_ask_suspend_when_suspend_mode():
-    _stub(SUSPEND_RESUME_USER_INPUT=True)
-    hooks = _FlopsAgentHooks()
-    call = _SN(id="c1", function=_SN(name="ask_user_question", arguments="{}"))
-    ctx = _ctx()  # no bridge_subagent_ctx
-    plan = _run(hooks.after_execute(call, {"status": "presented", "questions": [{"q": 1}]}, 0, ctx))
-    assert plan.action is InteractionAction.SUSPEND
-    assert plan.marker == {"kind": "ask_user_question", "tool_name": "ask_user_question",
-                           "index": 0, "done": True}
-    print("test_after_execute_ask_suspend_when_suspend_mode OK")
 
 
 def test_after_execute_continue_for_normal_result():
-    hooks = _FlopsAgentHooks()
+    hooks = _mk_runner()
     call = _SN(id="c1", function=_SN(name="get_weather", arguments="{}"))
-    plan = _run(hooks.after_execute(call, {"temp": 21}, 0, _ctx()))
+    plan = _run(hooks._h_after_execute(call, {"temp": 21}, 0, _ctx()))
     assert plan.action is InteractionAction.CONTINUE
     print("test_after_execute_continue_for_normal_result OK")
 
 
 def test_block_wait_keepalive_then_resolve():
-    _stub(ASK_USER_QUESTION_WAIT_SECONDS=1800)
-    hooks = _FlopsAgentHooks()
+    hooks = _mk_runner()
     n = {"c": 0}
 
     async def _poll():
@@ -583,8 +560,7 @@ def test_block_wait_keepalive_then_resolve():
 
 
 def test_block_wait_timeout():
-    _stub(ASK_USER_QUESTION_WAIT_SECONDS=1800)
-    hooks = _FlopsAgentHooks()
+    hooks = _mk_runner()
 
     async def _poll():
         return None  # never resolves
