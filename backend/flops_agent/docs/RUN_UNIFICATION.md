@@ -69,7 +69,7 @@
 | B. 身份事实 | user_id / conversation_id / chat_run_id / messages / key / conversation | **内核实体已有**：session.owner_id / session.session_id / run.id / session.messages；conv redis key 由 ids 派生；`conversation ≡ session.meta` 是最深一刀（第 4 步殿后） |
 | C. 请求事实 | regenerate / continue_agent / resume_user_interaction / background_trigger / active_device_id / thinking_strength_request / request(body) | **ChatRequest 本来就承载**，整只传一次；client_ip / authorization 补进 ChatRequest（parse 时从传输层收） |
 | D. 本轮衍生 | usage_stats_at_request_start / tts_synth / prelude_chunks / run_teardown | **runner 自算**：usage 快照起步取；tts 懒建（ids+keys 齐备）；prelude 由 run.id + req.internal_resume + server_version 生成；teardown 由 ids + keystash + 迁入 conversation_system 的 _inflight_run_keys 自理 |
-| E. 本轮横切 | request 整体 / timeline / keys | **小实体 `ChatTurnContext`** 经内核 start 透传（已收缩为 request+timeline）；K_conv/K_agent 走内核既有 `runner.keys` 槽位。~~stream_initial_title / inject_zwsp~~ 已消亡：标题语义进内核 Session（append 自动命名 + take_renamed 改名事实），zwsp 是 Runner 起跑自推导（续写口径+尾部形态）——「贡献」不是 API 概念（`a5db4fa`） |
+| E. 本轮横切 | request 整体 / keys | `context` **就是 ChatRequest**（无需 ChatTurnContext dataclass）；K_conv/K_agent 走内核既有 `runner.keys` 槽位。~~stream_initial_title / inject_zwsp~~ 已消亡（标题内核化 + zwsp 自推导，`a5db4fa`）；~~timeline~~ 已内部化（Runner 内出生，`1fbfc73`） |
 
 **内核改动（最小且正当）**：
 
@@ -98,11 +98,9 @@
 4. conversation ≡ session.meta 统一（风险最大，殿后）：端点 meta patch 与
    贡献操作全部改 session 词汇，conversation 复制视图消失。
 
-**待用户拍板的点**（第 1 点已消解：title/zwsp 都不该被传递——前者内核化、
-后者自推导，`a5db4fa`）：
+**待用户拍板的点**（第 1、2 点已消解：title 内核化 + zwsp 自推导 `a5db4fa`；
+计时器 Runner 内部化、pre-start 打点砍掉 `1fbfc73`——context 因此就是
+ChatRequest 本身）：
 
-2. timeline 的 pre-start 打点（kconv_ready / load_done / flowdoc_save_done）
-   发生在 start 之前 → timeline 必须在端点出生、经 context 交接。接受，
-   还是砍掉 pre-start 打点让 runner 全责计时？
 3. 第 4 步（conversation≡session.meta）动到所有 meta patch 读写方，
    是否确认殿后单独打。
