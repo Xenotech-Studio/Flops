@@ -7675,8 +7675,25 @@ async def _chat_v2_cleanup_locked(user_id: str, conversation_id: str) -> None:
 
 
 async def _chat_v2_get_run(user_id: str, conversation_id: str, run_id: str) -> Optional[_ChatV2Run]:
-    """优先返回进程内 owned run；找不到时尝试从 Redis 重建只读 run（reload 后旧 run_id 重连场景）。"""
+    """查找一个 run：内核 RunPool（运行中的权威源）→ 进程 registry（近完成 run 的
+    回放缓存）→ RunStore 只读重建（reload 后旧 run_id 重连）。
+
+    池优先是"runs.find 替代 registry"的第一步：运行中的 run 只由内核池回答，
+    registry 只剩已完成 run 的 30 分钟回放窗口职责（届时随 store 侧索引一并退役）。
+    归属校验不省：run_id 来自客户端，池按全局 id 索引。"""
     target_run_id = run_id
+    if target_run_id:
+        _pr = _chatv2_kernel_runtime.runs.get(target_run_id)
+        if (
+            isinstance(_pr, _ChatV2Run)
+            and _pr.user_id == user_id
+            and _pr.conversation_id == conversation_id
+        ):
+            return _pr
+    else:
+        _pr = _chatv2_kernel_runtime.runs.find(conversation_id)
+        if isinstance(_pr, _ChatV2Run) and _pr.user_id == user_id:
+            return _pr
     async with _chat_v2_lock:
         if target_run_id:
             r = _chat_v2_runs.get((user_id, conversation_id, target_run_id))
