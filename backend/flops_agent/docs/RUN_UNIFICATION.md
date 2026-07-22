@@ -77,12 +77,15 @@ Flops 有一套内核没有的东西：进程重启后接着跑。涉及
 采用者手搓一遍，内核就退化成循环库。修订后的边界：**编排机制进内核，部署事实
 走协议注入**（与 Database 协议同构）。内核补四样：
 
-1. `RunStore` 协议（run 日志持久化）—— 现有 `ChatV2RunStore` 的形状直接升协议，
-   `kernel_chatv2.py` 的落盘/finish 覆写/from_redis 重建变成内核机制 + 瘦实现；
-2. `Runtime.shutdown()` —— 在途 run 标 interrupted + 唤醒订阅者（替产品清扫钩子）；
-3. `Runtime.recover()` —— 启动时从 RunStore 找 interrupted → load_session +
-   start(run_id=旧) 续跑（**internal_resume 的 HTTP self-call 伪装整支退役**）；
-4. Run 活性/半死检测 + `runs.find` 的 store 回退（替 `_chat_v2_runs` registry）。
+1. ✅ `RunStore` 协议（`44d28a4`）—— ChatV2RunStore 形状升协议；Run 构造即
+   create_run、emit 落段、finish 落标 + `_pre_sentinel_deliveries` seam；
+   PersistingChatV2Coalescer 删除，KernelChatV2Run 只剩产品面；
+2. ✅ `Runtime.shutdown()`（同 commit）—— `interrupt_for_shutdown` 打断不终结；
+   with_overrides 派生共享基座 RunPool（**监护单池**）；server 清扫钩子已换；
+3. ⬜ `Runtime.recover()` —— 启动时从 RunStore 找 interrupted → load_session +
+   start(run_id=旧) 续跑（**internal_resume 的 HTTP self-call 伪装整支退役**）。
+   依赖端点塌缩到"驱动可脱离请求上下文构造"（贡献分支 Query 化之后）；
+4. ⬜ `runs.find` 的 store 回退（替 `_chat_v2_runs` registry + `_chat_v2_get_run`）。
 
 宿主只剩三样：OS/进程层（uvicorn/reload/信号接线）、密钥监护（keystash
 flush/take，零知识密钥不进通用内核）、存储客户端供给。
