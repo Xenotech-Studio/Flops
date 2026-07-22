@@ -60,7 +60,55 @@ LLM、``on_stream_end``、``prepare_dispatch``、``after_execute`` 交互、产�
 """
 from __future__ import annotations
 
-from flops_agent import Runner
+from typing import Any, Dict, List, Optional
+
+from flops_agent import Interaction, Runner, StepPlan
+from flops_agent.execution import RunStatus
+
+
+class _HookContext:
+    """给旧钩子看的 ``ctx``。
+
+    钩子只用到四样东西（逐个核实过：``emit`` / ``request_id`` / ``scratch`` / ``step``），
+    所以桥接面很小。它们全部转成 Runner 上的对应物 —— 尤其 ``scratch``：per-run Runner
+    实例的意义正是让状态住在 ``self`` 上，这里先原样透出，等逻辑搬完就随钩子一起消失。
+    """
+
+    __slots__ = ("_runner",)
+
+    def __init__(self, runner: "FlopsRunner"):
+        self._runner = runner
+
+    @property
+    def scratch(self) -> Dict[str, Any]:
+        return self._runner.scratch
+
+    @property
+    def step(self) -> int:
+        return self._runner.step
+
+    @property
+    def request_id(self) -> str:
+        return self._runner.request_id
+
+    async def emit(self, event: Any) -> None:
+        await self._runner.emit(event)
+
+
+def _to_step_plan(legacy: Any) -> StepPlan:
+    """旧 ``hooks.StepPlan``（proceed / skip_llm / stop）→ 实体 ``StepPlan``。
+
+    两者同名而不同 API，**这正是今天在内核契约里撞到的那次同名覆盖**。转换收在这里
+    一处：钩子退役时连同本函数一起删，不会留下两套语义并存的余地。
+    """
+    action = getattr(getattr(legacy, "action", None), "value", None) or str(
+        getattr(legacy, "action", "")
+    )
+    if "skip" in action:
+        return StepPlan.dispatch(list(getattr(legacy, "tool_calls", None) or []))
+    if "stop" in action:
+        return StepPlan.finish(str(getattr(legacy, "reason", "") or "stop"))
+    return StepPlan.call_llm()
 
 
 class FlopsRunner(Runner):
@@ -69,9 +117,83 @@ class FlopsRunner(Runner):
     **尚未接入生产** —— 生产 chat_v2 仍走 AgentLoop + 两个钩子类。覆写点按模块文档
     里的映射逐个搬进来，每搬一条跑一次 golden。
 
-    暂时空着是有意的：先照映射委托、再搬实现，顺序反了就会为了对齐而写出
-    「把状态塞进某个字典再从另一个方法里捞出来」这类代码 —— 那正是要摆脱的东西。
+    **第一步：原样委托。** 每个覆写点只把调用转给现有钩子对象，行为逐帧不变，
+    可以用 golden 验证「换了驱动方式而输出没变」这一件事。之后再把钩子方法体一条条
+    搬进这里，每搬一条验一次 —— 跳过这一步直接重写的话，帧序一旦对不上就无从判断
+    是搬错了哪条。
     """
+
+    #: 产品把旧钩子对象与 scratch 交给它；两者都会随迁移完成而消失。
+    hooks: Any = None
+
+    def __init__(self, *, runtime: Any, session: Any, query: Any, run: Any):
+        super().__init__(runtime=runtime, session=session, query=query, run=run)
+        self.hooks = getattr(runtime, "product_hooks", None)
+        self.scratch: Dict[str, Any] = getattr(runtime, "product_scratch", None) or {}
+        self.request_id: str = getattr(runtime, "request_id", "") or ""
+        self._ctx = _HookContext(self)
+
+    # ── 委托：每个覆写点一行 ────────────────────────────────────────────────
+
+    async def plan_step(self) -> StepPlan:
+        if self.hooks is None:
+            return await super().plan_step()
+        return _to_step_plan(await self.hooks.before_step(self._ctx))
+
+    async def build_request(self) -> Dict[str, Any]:
+        if self.hooks is None:
+            return await super().build_request()
+        return await self.hooks.build_request(self._ctx)
+
+    async def on_chunk(self, chunk: Any) -> None:
+        if self.hooks is not None:
+            await self.hooks.on_chunk(chunk, self._ctx)
+
+    async def on_stream_end(self) -> None:
+        if self.hooks is not None:
+            await self.hooks.on_stream_end(self._ctx)
+
+    async def prepare_dispatch(self, tool_calls: List[Any]) -> Optional[List[Any]]:
+        if self.hooks is None:
+            return await super().prepare_dispatch(tool_calls)
+        return await self.hooks.prepare_dispatch(tool_calls, self._ctx)
+
+    async def before_tool(self, call: Any) -> tuple:
+        if self.hooks is None:
+            return await super().before_tool(call)
+        return await self.hooks.before_tool(call, self._ctx)
+
+    async def build_tool_message(self, call: Any, result: Any) -> Optional[dict]:
+        if self.hooks is None:
+            return await super().build_tool_message(call, result)
+        return await self.hooks.build_tool_message(call, result, self._ctx)
+
+    async def after_execute(self, call: Any, result: Any, index: int) -> Interaction:
+        if self.hooks is None:
+            return await super().after_execute(call, result, index)
+        return await self.hooks.after_execute(call, result, index, self._ctx)
+
+    async def after_tool(self, call: Any, result: Any) -> Any:
+        if self.hooks is None:
+            return await super().after_tool(call, result)
+        return await self.hooks.after_tool(call, result, self._ctx)
+
+    async def on_tool_result(self, call: Any, result: Any, index: int) -> None:
+        if self.hooks is not None:
+            await self.hooks.on_tool_result(call, result, index, self._ctx)
+
+    async def on_step_end(self) -> None:
+        if self.hooks is not None:
+            await self.hooks.on_step_end(self._ctx)
+
+    async def on_cancelled(self) -> None:
+        if self.hooks is not None:
+            await self.hooks.on_cancelled(self._ctx)
+
+    async def finalize(self, status: RunStatus) -> None:
+        await super().finalize(status)
+        if self.hooks is not None:
+            await self.hooks.on_loop_end(self._ctx)
 
 
 __all__ = ["FlopsRunner"]
