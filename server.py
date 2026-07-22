@@ -58,6 +58,7 @@ from flops_agent.runtime import Runtime as _KernelRuntime
 from flops_agent.runner import Runner as _KernelRunner
 from flops_agent.execution import RunStatus as _KernelRunStatus
 from conversation_system.flops_session import FlopsSession
+from conversation_system.flops_memory import flops_identity as _flops_identity
 from flops_agent.session import MessageNotFound, TruncationNeedsConsent
 from conversation_system.regenerate_prep import build_non_latest_confirm_detail
 from conversation_system.session_ops import (
@@ -5456,6 +5457,8 @@ runtime = _KernelRuntime(
     coalescer=ChatV2StreamCoalescer,
     max_steps=MAX_STEPS,
 )
+# 记忆 seam：进程级 Agent 身份（现阶段只承载 Memory；人设组装仍在 prompts 侧）
+runtime.agent = _flops_identity()
 
 
 def _chat_v2_run_is_live(run_id: Any) -> bool:
