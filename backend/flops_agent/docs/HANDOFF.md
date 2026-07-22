@@ -88,8 +88,24 @@
         stage_ask_user_question / stage_safety_review 为 flops_runner 模块函数；
         随迁 PUI 四原语→interrupt_helpers、spawn_push→push_apns；挂起落库
         store 经 set_conversation_store 注入；测试的 AST 抽取装载器退役。
-      - 之后：`_build_chatv2_driver` 闭包态挪进 `self` + `run_events` 翻 emit
-        （golden 采样点同步挪订阅流，先双点录基准）= 第 9 步收尾。
+      - **`_build_chatv2_driver`（840 行，第 9 步收尾的主战役）**：2026-07-23
+        凌晨依赖普查 —— 73 个 server 模块级自由名。约半数已是模块重绑（顺走），
+        真正要搬的是四个 server 本地子系统簇，按序：
+        1. **prompt/工具目录簇**：build_chat_system_prompt_content /
+           build_available_tools_for_chat / get_opened_package_prompts /
+           get_tool_catalog_json / build_runtime_context_dict /
+           _merge_opened_and_skill_overlay 等 → llm_system 或 tools 新模块；
+        2. **工具执行管线簇**：execute_tool / _flops_tool_executor /
+           _flops_exec_adapter / _flops_llm_client / executor 目录与 memory
+           （_list_online_local_executors / _load_executor_memory）→ tools/；
+        3. **敏感审核 wait 簇**：wait_sensitive_review_decision +
+           SENSITIVE_REVIEW_WAIT_SECONDS（sensitive_review 已有家）；
+        4. **收尾簇**：_run_finalize（已是模块？核对）/ 标题 agent
+           _suggest_conversation_title_sync / usage（accumulate_user_usage_for_request /
+           merge_usage_stats）。
+        每簇一批：搬家 → server 重绑 → golden。全搬完后 driver 工厂移入
+        flops_runner、闭包体逐条溶进 Runner `self`（scratch 键随之消亡），
+        最后 `run_events` 翻 emit（golden 采样点挪订阅流，**先双点录基准**）。
 - 🔶 9. ✅ 两个钩子类已删（`4558aad`）；剩 `_build_chatv2_driver`（840 行闭包态
       挪 Runner `self`）+ `ChatV2Run` 类本体（已不在服务路径）+ emit 翻转。
 
