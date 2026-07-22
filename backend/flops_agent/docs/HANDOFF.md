@@ -69,17 +69,42 @@
       新增 `run_class` 注入点。取消双入口：run.stop() + Redis 键直读。
 - ✅ 7. golden 11 场景逐帧一致；订阅侧另有新旧 Run 四路逐字节对拍
       （`test_kernel_chatv2_run.py`）。生产已热重载实跑本路径。
-- ⬜ 8. 钩子方法体逐条搬进 `FlopsRunner`，每搬一条验一次；末了把管道 Runner 换成
-      真内核步循环。**换循环前先逐条对齐 Runner 基类与 AgentLoop 的既知帧序差异**：
-      ToolCallReady 全前置、ToolGate（DENY/SUSPEND/effective_call）vs (allowed,
-      result) 元组、llm_messages 双列表镜像、流式工具 ctx.stream_sink →
-      ToolResultDelta、on_loop_end 先于 LoopFinished、FlopsRunner 缺
-      should_continue（on_turn_end）委托 —— 见 flops_runner.py 映射表与本次
-      切换时的盘点。
+- 🔶 8. **进行中**。第一刀已完成（`c742ce7`）：步循环本体移植进
+      `FlopsRunner.run_events()`（AgentLoop.run 的忠实移植，生产 chat_v2 已由它
+      驱动，server.py 不再 import AgentLoop）。**两代循环的帧序差异因此不再需要
+      对齐内核 Runner 基类** —— 产品序列就住在产品 Runner 的 loop 里，基类默认
+      循环保持中立。余下工作：
+      - 钩子方法体逐条从 `_FlopsAgentHooks`(1012 行) / `_FlopsRunHooks`(355 行)
+        搬成 FlopsRunner 方法体，`_build_chatv2_driver`(840 行) 的闭包状态挪进
+        `self`，**每搬一条跑一次 golden `--check`**；
+      - 全部搬完后把 `run_events` 从 pull 翻成 emit（届时 golden 采样点要同步
+        挪到订阅流，先双点录基准再翻）、删管道 Runner 与两个钩子类（即第 9 步）。
 - ⬜ 9. 删掉两个钩子类 + `_build_chatv2_driver` + `ChatV2Run`（chatv2_run.py 的
       类本体已不在服务路径，store 注入 `set_run_store` 仍在用）。
 
 ---
+
+## 终态形状（用户 2026-07-22 确认）与逐行现状
+
+`chat_stream` 最终塌缩成白皮书伪代码 —— 全内核词汇、零平铺逻辑：
+
+```python
+session = runtime.load_session(conversation_id, owner_id=user_id, keys=request_keys)
+intent = classify(request, is_chat_v2=True, message_nonempty=...)
+if not intent.starts_execution:
+    run = runtime.runs.find(session.session_id)
+    return sse(run.subscribe(from_cursor=replay_from))
+run = runtime.start(session, Query(content=message, by=Contributor.USER))
+return sse(run.subscribe())
+```
+
+| 伪代码行 | 现状 | 差什么 |
+|---|---|---|
+| `load_session(keys=…)` | 仍是 890 行前置（解密/装载/投影/模型解析） | `_kernel_database` 已备好；前置无测试覆盖，接管前先补 |
+| `classify(...)` | ✅ 已是此形态（`classify_request_intent`） | — |
+| 接流分支 `run.subscribe(from_cursor)` | ✅ 内核语义已生效（第 6 步） | 表皮仍叫 `_chat_v2_subscribe_stream`；`runtime.runs.find` 替代 `_chat_v2_runs` 需先安置 from_redis 跨进程回退 |
+| `runtime.start(session, query)` | 字面已是，但内跑管道 Runner | 第 8 步搬完钩子体、翻 emit 后 generate_response 消失 |
+| `sse(...)` 出口序列化 | 仍在宿主 `_sse_serialize`（golden 采样点） | 搬迁期故意不动；翻 emit 时一并收进订阅出口 |
 
 ## 跑什么来验证
 
