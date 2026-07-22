@@ -58,7 +58,15 @@ from conversation_system.kernel_chatv2 import KernelChatV2Run as _ChatV2Run
 from flops_agent.runtime import Runtime as _KernelRuntime
 from flops_agent.runner import Runner as _KernelRunner
 from flops_agent.execution import RunStatus as _KernelRunStatus
-from conversation_system.contribution import apply_contribution
+from conversation_system.contribution import (
+    contribute_background_trigger,
+    contribute_continue,
+    contribute_internal_resume,
+    contribute_new_message,
+    contribute_regenerate,
+    contribute_resume_interaction,
+    maybe_convert_continue_to_regenerate,
+)
 from conversation_system.flops_database import FlopsDatabase
 from flops_agent.conversation_store import ConversationStore
 from flops_agent.llm_client import LLMStreamClient
@@ -10181,21 +10189,32 @@ async def chat_stream(
                 raise HTTPException(status_code=409, detail="A chat_v2 run is already active for this conversation")
         # 新一轮请求开始时清理旧取消标记
         redis_client_user.delete(get_conversation_cancel_key(user_id, conversation_id))
-        # 贡献落位（端点塌缩第 2 项）：四类改写历史的意图（新消息/重答/继续/续跑）
-        # 全部收进 conversation_system.contribution —— 截断/编辑/落库策略、ZWSP 注入
-        # 判定、continue→regenerate 转换（就地改写 _req 与 request dict）都在那边。
-        _contrib = apply_contribution(
-            _req,
-            conversation=conversation,
-            store=_conversation_store,
-            redis_client=redis_client_user,
-            conv_key=key,
-            user_id=user_id,
-            conversation_id=conversation_id,
-            log=logger,
+        logger.info(
+            f"[{request_id}] {get_time_offset(request_start_time)} "
+            f"当前对话已有 {len(conversation.get('messages', []))} 条消息"
+        )
+        # ── 贡献落位：本接口对历史的六种写行为，在此分派执行 ─────────────────
+        _cenv = dict(
+            conversation=conversation, store=_conversation_store,
+            redis_client=redis_client_user, conv_key=key,
+            user_id=user_id, conversation_id=conversation_id, log=logger,
             log_prefix=lambda: f"[{request_id}] {get_time_offset(request_start_time)} ",
             mark_timing=_tl.mark,
         )
+        # continue 前置：剥打断尾注，剥出锚点则就地转 regenerate（改写 _req 与 body）
+        maybe_convert_continue_to_regenerate(_req, **_cenv)
+        if _req.regenerate:
+            _contrib = contribute_regenerate(_req, **_cenv)          # 截断到锚点 + 可选编辑 + 落库
+        elif _req.continue_agent:
+            _contrib = contribute_continue(_req, **_cenv)            # 尾部形态校验 + ZWSP 判定
+        elif _req.internal_resume:
+            _contrib = contribute_internal_resume(_req, **_cenv)     # reload 恢复：按库内现状续跑
+        elif _req.background_trigger:
+            _contrib = contribute_background_trigger(_req, **_cenv)  # 自主 run：无新用户消息
+        elif _req.resume_user_interaction:
+            _contrib = contribute_resume_interaction(_req, **_cenv)  # 挂起回应续跑
+        else:
+            _contrib = contribute_new_message(_req, **_cenv)         # 追加用户消息（唯一产生 Query）
 
         # （pre-loop 装配 —— 逻辑 agent 解析 / 压缩估算与 repair / RunLifecycleHooks /
         #   入口 drain / llm_messages 投影 —— 已随 emit 翻转收进 FlopsRunner._generate_events。）
