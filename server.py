@@ -35,7 +35,10 @@ from flops_agent.hooks import (
 )
 from urllib.parse import unquote, urlencode
 
-from common.terminal_normalize import normalize_tool_result_terminal_fields
+from common.terminal_normalize import (
+    finalize_exec_terminal_result,
+    normalize_tool_result_terminal_fields,
+)
 from conversation_system.chatv2_state import ChatV2RunMeta, ChatV2RunStore
 from llm_system.stream_coalescer import sse_inject_replay_cursor
 from conversation_system.chatv2_run import set_run_store as _set_chatv2_run_store
@@ -1315,33 +1318,8 @@ def _merge_tool_result_chunk_delta(acc: Dict[str, Any], delta: dict) -> Dict[str
 # 流式累积原始 stdout 的滚动封顶（仅折叠前的内存/性能护栏，非语义截断；折叠后另按下方上限）。
 _EXEC_STREAM_RAW_ACCUM_CAP = 262144
 # exec 类工具结果的「折叠最终态」末尾上限：与执行端 stdout[-12000:] 同口径，但作用在折叠之后。
-_EXEC_TERMINAL_FOLDED_TAIL_CAP = 12000
-
-
-def _finalize_exec_terminal_result(
-    result: Any,
-    *,
-    raw_stream_stdout: Optional[str] = None,
-    cap: int = _EXEC_TERMINAL_FOLDED_TAIL_CAP,
-) -> Any:
-    """把 exec 类工具结果归一为「折叠后的最终态」——agent 读取、token 统计、是否需要截断均以此版本为准。
-    1) 若提供完整流式原始 stdout（raw_stream_stdout，未被执行端 [-12000:] 截断过），用它覆盖 result.stdout，
-       使折叠发生在「完整原始输出」上，而非已被截断的尾段；
-    2) 折叠 stdout/stderr 的终端控制符（\\r 回车覆盖 / \\b / CSI 光标擦除等，keep_sgr 保留颜色供前端着色）；
-    3) 折叠后仍超 cap，才在「折叠版」基础上按末尾截断——即先折叠再按最终态计数/截断，不对未折叠版下手。
-    非 dict 原样返回。"""
-    if not isinstance(result, dict):
-        return result
-    out = dict(result)
-    if isinstance(raw_stream_stdout, str) and raw_stream_stdout:
-        out["stdout"] = raw_stream_stdout
-    out = normalize_tool_result_terminal_fields(out, keep_sgr=True)
-    if isinstance(out, dict):
-        for _k in ("stdout", "stderr"):
-            _v = out.get(_k)
-            if isinstance(_v, str) and len(_v) > cap:
-                out[_k] = _v[-cap:]
-    return out
+# 已搬入 common.terminal_normalize（Run 统一第 8 步）；此处保留旧名引用给存量调用点。
+_finalize_exec_terminal_result = finalize_exec_terminal_result
 
 
 # 发往 LLM 前的兜底：OpenAI/DeepSeek 强校验「assistant.tool_calls 必须紧跟每个 tool_call_id 的 tool 响应」。
@@ -2546,129 +2524,8 @@ class _FlopsAgentHooks(NoOpHooks):
     filled in the next commit; SSE emission stays loop-side (hooks can't yield).
     """
 
-    async def before_tool(self, call, ctx) -> ToolGate:
-        s = ctx.scratch
-        tool_name = s["tool_name"]
-        i = s["slot_index"]
-        tool_calls_dict = s["tool_calls_dict"]
-
-        # FlowDoc 门禁：写工具指向不可写文档时改写成 doc_read 并代执行（就地改 tool_calls_dict[i]）。
-        _coerced, _coerced_res = await _flowdoc_coerce_write_to_read_if_gate_blocked(
-            tool_name=tool_name,
-            parsed_tool_args=s["parsed_tool_args"],
-            user_id=ctx.user_id,
-            conversation_id=ctx.conversation_id,
-            flops_authorization=s["flops_authorization"],
-            tool_calls_dict=tool_calls_dict,
-            assistant_msg=s["assistant_msg"],
-            slot_index=i,
-        )
-        if _coerced and _coerced_res is not None:
-            s["skip_kind"] = "flowdoc"
-            return ToolGate.deny(_coerced_res)
-
-        # 工具参数非法/截断：不执行，回错误结果让模型改正（防 partial-stream 卡死）。
-        if s["tool_args_malformed"]:
-            fail_kind = s["tool_args_fail_kind"]
-            parse_err = s["tool_args_parse_err"]
-            tool_args_text = s["tool_args_text"]
-            if fail_kind == "invalid_json":
-                _malformed_err = (
-                    "工具调用参数不是合法 JSON："
-                    f"模型生成了非法 JSON（{parse_err or '语法错误'}），"
-                    "已跳过本次工具执行；请修正格式后重新发起该工具调用"
-                    "（注意所有字符串值都要用双引号包裹）。"
-                    f"（原始参数片段：{tool_args_text[:200]}）"
-                )
-            elif fail_kind == "not_object":
-                _malformed_err = (
-                    "工具调用参数是合法 JSON 但不是对象（应为 {...} 形式），"
-                    "已跳过本次工具执行；请重新发起该工具调用。"
-                    f"（原始参数片段：{tool_args_text[:200]}）"
-                )
-            else:
-                _malformed_err = (
-                    "工具调用参数不是合法 JSON 对象，疑似流式响应被中断 / 截断，已跳过本次工具执行；"
-                    "请重新发起该工具调用。"
-                    f"（原始参数片段：{tool_args_text[:200]}）"
-                )
-            s["skip_kind"] = "malformed"
-            return ToolGate.deny({
-                "success": False,
-                "error": _malformed_err,
-                "tool_args_malformed": True,
-                "tool_args_fail_kind": fail_kind or "truncated",
-            })
-
-        s["skip_kind"] = None
-        return ToolGate.proceed()
-
-    async def after_tool(self, call, result, ctx):
-        """Post-execute result shaping + subagent bridge staging.
-
-        Terminal-result finalize + agent_blocks fallback-fold (order-safe),
-        then pending_question staging: reads result.pending_question and
-        stages the next-step auto-ask / auto-continue via ctx.scratch.
-        ``duration_seconds`` and ask_user_question continue staging stay
-        loop-side (interleaved with tool_result SSE emission).
-        """
-        tool_name = call.function.name
-        acc_partial = ctx.scratch.get("acc_partial")
-        if isinstance(result, dict) and tool_name in (
-            "local_exec_command",
-            "local_cursor_agent",
-            "local_claude_agent",
-            "subagent_start",
-            "subagent_continue",
-        ):
-            _raw_stream_stdout = acc_partial.get("stdout") if isinstance(acc_partial, dict) else None
-            result = _finalize_exec_terminal_result(
-                result, raw_stream_stdout=_raw_stream_stdout
-            )
-            if (
-                tool_name in ("subagent_start", "subagent_continue")
-                and isinstance(result, dict)
-                and not result.get("agent_blocks")
-                and isinstance(acc_partial, dict)
-            ):
-                _ab = acc_partial.get("agent_blocks")
-                if isinstance(_ab, list) and _ab:
-                    result["agent_blocks"] = _ab
-
-            # pending_question staging：子 agent 的 AskUserQuestion 是被我们主动打断的
-            # "提问"，不是失败。抹平该工具块的失败态（不显示红「失败」），然后 staging
-            # 下一步自动桥接（auto_ask / auto_continue）。
-            if (
-                tool_name in ("subagent_start", "subagent_continue")
-                and isinstance(result, dict)
-                and result.get("pending_question")
-                and isinstance(result.get("agent_blocks"), list)
-            ):
-                for _b in result["agent_blocks"]:
-                    if (
-                        isinstance(_b, dict)
-                        and _b.get("type") == "tool"
-                        and str(_b.get("tool_name") or "") == "AskUserQuestion"
-                    ):
-                        _b["result"] = {"stdout": "", "success": True}
-                        _b["status"] = "completed"
-                # 触发下一步自动桥接：不经 LLM 直接替 agent 注入 ask_user_question
-                _pq_obj = result.get("pending_question")
-                _pq_qs = _pq_obj.get("questions") if isinstance(_pq_obj, dict) else None
-                _pq_sid = str(result.get("session_id") or "").strip()
-                if isinstance(_pq_qs, list) and _pq_qs and _pq_sid:
-                    ctx.scratch["auto_ask_pending_questions"] = _pq_qs
-                    # 记住是哪个子 agent 会话在等答案，供答完后自动 subagent_continue 回传
-                    ctx.scratch["bridge_subagent_ctx"] = {
-                        "agent_type": str(
-                            (ctx.scratch.get("parsed_tool_args") or {}).get("agent_type")
-                            or result.get("agent_type")
-                            or "claude"
-                        ).strip()
-                        or "claude",
-                        "session_id": _pq_sid,
-                    }
-        return result
+    # （before_tool 门禁与 after_tool 整形已迁入 flops_runner._gate_tool /
+    #   _h_after_tool —— Run 统一第 8 步。）
 
     # （on_tool_executing / on_tool_result / on_loop_start / on_loop_end /
     #   on_event / on_cancelled 已迁入 conversation_system.flops_runner 的 _h_*；

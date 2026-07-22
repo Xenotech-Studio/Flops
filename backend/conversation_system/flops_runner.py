@@ -71,8 +71,11 @@ from flops_agent.hooks import (
     StepAction,
     StepPlan as _LegacyStepPlan,
     ToolAction,
+    ToolGate,
     _UNSET as _INTERACT_UNSET,
 )
+from common.terminal_normalize import finalize_exec_terminal_result
+from helpers.flowdoc_gate import _flowdoc_coerce_write_to_read_if_gate_blocked
 from usage_system.metering import (
     build_llm_call_meta,
     extract_context_cache_stats_from_usage,
@@ -299,10 +302,66 @@ class FlopsRunner(Runner):
         )
 
     async def _h_after_tool(self, call, result, ctx):
-        """结果整形（帧发射层）+ subagent duration_seconds + ask 桥接续接。"""
-        result = await self.hooks.after_tool(call, result, ctx)
+        """结果整形（终端折叠归一 + agent_blocks 兜底 + pending_question staging）
+        + subagent duration_seconds + ask 桥接续接。"""
         s = ctx.scratch
         tool_name = call.function.name
+        # ── 原基类 after_tool 体：终端结果归一 + 子 agent 提问桥接 staging ──
+        acc_partial = s.get("acc_partial")
+        if isinstance(result, dict) and tool_name in (
+            "local_exec_command",
+            "local_cursor_agent",
+            "local_claude_agent",
+            "subagent_start",
+            "subagent_continue",
+        ):
+            _raw_stream_stdout = acc_partial.get("stdout") if isinstance(acc_partial, dict) else None
+            result = finalize_exec_terminal_result(
+                result, raw_stream_stdout=_raw_stream_stdout
+            )
+            if (
+                tool_name in ("subagent_start", "subagent_continue")
+                and isinstance(result, dict)
+                and not result.get("agent_blocks")
+                and isinstance(acc_partial, dict)
+            ):
+                _ab = acc_partial.get("agent_blocks")
+                if isinstance(_ab, list) and _ab:
+                    result["agent_blocks"] = _ab
+
+            # pending_question staging：子 agent 的 AskUserQuestion 是被我们主动打断的
+            # "提问"，不是失败。抹平该工具块的失败态（不显示红「失败」），然后 staging
+            # 下一步自动桥接（auto_ask / auto_continue）。
+            if (
+                tool_name in ("subagent_start", "subagent_continue")
+                and isinstance(result, dict)
+                and result.get("pending_question")
+                and isinstance(result.get("agent_blocks"), list)
+            ):
+                for _b in result["agent_blocks"]:
+                    if (
+                        isinstance(_b, dict)
+                        and _b.get("type") == "tool"
+                        and str(_b.get("tool_name") or "") == "AskUserQuestion"
+                    ):
+                        _b["result"] = {"stdout": "", "success": True}
+                        _b["status"] = "completed"
+                # 触发下一步自动桥接：不经 LLM 直接替 agent 注入 ask_user_question
+                _pq_obj = result.get("pending_question")
+                _pq_qs = _pq_obj.get("questions") if isinstance(_pq_obj, dict) else None
+                _pq_sid = str(result.get("session_id") or "").strip()
+                if isinstance(_pq_qs, list) and _pq_qs and _pq_sid:
+                    s["auto_ask_pending_questions"] = _pq_qs
+                    # 记住是哪个子 agent 会话在等答案，供答完后自动 subagent_continue 回传
+                    s["bridge_subagent_ctx"] = {
+                        "agent_type": str(
+                            (s.get("parsed_tool_args") or {}).get("agent_type")
+                            or result.get("agent_type")
+                            or "claude"
+                        ).strip()
+                        or "claude",
+                        "session_id": _pq_sid,
+                    }
         t0 = s.get("_tool_started_at")
         if (
             t0
@@ -472,13 +531,14 @@ class FlopsRunner(Runner):
                         acc[i]["function"]["arguments"] += fn.arguments
 
     async def _h_before_tool(self, call, ctx):
-        """per-slot staging（args 解析/malformed 判定）→ 帧发射层门禁；DENY 槽补帧。"""
+        """per-slot staging（args 解析/malformed 判定）→ FlowDoc 门禁 / malformed 拒执行；
+        DENY 槽补帧。"""
         s = ctx.scratch
         stage = s.get("stage_tool_slot")
         i = int(s.get("_dispatch_slot", 0))
         if stage is not None:
             stage(i)
-        gate = await self.hooks.before_tool(call, ctx)
+        gate = await self._gate_tool(call, ctx)
         if gate.action is ToolAction.DENY:
             # 内联 15542-15586 帧序：DENY 槽同样走 ready(改写后)/executing/tool_start/
             # 流开启 set{}，内核 DENY 短路不发这些帧 → 在此补齐
@@ -495,6 +555,65 @@ class FlopsRunner(Runner):
             }))
             await ctx.emit(_ev.ToolResultDelta(i, {'set': {}}))
         return gate
+
+    async def _gate_tool(self, call, ctx) -> ToolGate:
+        """执行前门禁（原基类 before_tool 体）：两类 args-only skip 走既有跳执行通道。
+        - FlowDoc 写→读矫正（就地改 tool_calls_dict[i]，代执行出预构造 doc_read 结果）
+        - 参数非法/截断 → 罐头错误结果让模型改正（防 partial-stream 卡死）
+        ``ctx.scratch['skip_kind']`` 告诉循环走哪条日志/展示路径。"""
+        s = ctx.scratch
+        tool_name = s["tool_name"]
+        i = s["slot_index"]
+        tool_calls_dict = s["tool_calls_dict"]
+
+        _coerced, _coerced_res = await _flowdoc_coerce_write_to_read_if_gate_blocked(
+            tool_name=tool_name,
+            parsed_tool_args=s["parsed_tool_args"],
+            user_id=ctx.user_id,
+            conversation_id=ctx.conversation_id,
+            flops_authorization=s["flops_authorization"],
+            tool_calls_dict=tool_calls_dict,
+            assistant_msg=s["assistant_msg"],
+            slot_index=i,
+        )
+        if _coerced and _coerced_res is not None:
+            s["skip_kind"] = "flowdoc"
+            return ToolGate.deny(_coerced_res)
+
+        if s["tool_args_malformed"]:
+            fail_kind = s["tool_args_fail_kind"]
+            parse_err = s["tool_args_parse_err"]
+            tool_args_text = s["tool_args_text"]
+            if fail_kind == "invalid_json":
+                _malformed_err = (
+                    "工具调用参数不是合法 JSON："
+                    f"模型生成了非法 JSON（{parse_err or '语法错误'}），"
+                    "已跳过本次工具执行；请修正格式后重新发起该工具调用"
+                    "（注意所有字符串值都要用双引号包裹）。"
+                    f"（原始参数片段：{tool_args_text[:200]}）"
+                )
+            elif fail_kind == "not_object":
+                _malformed_err = (
+                    "工具调用参数是合法 JSON 但不是对象（应为 {...} 形式），"
+                    "已跳过本次工具执行；请重新发起该工具调用。"
+                    f"（原始参数片段：{tool_args_text[:200]}）"
+                )
+            else:
+                _malformed_err = (
+                    "工具调用参数不是合法 JSON 对象，疑似流式响应被中断 / 截断，已跳过本次工具执行；"
+                    "请重新发起该工具调用。"
+                    f"（原始参数片段：{tool_args_text[:200]}）"
+                )
+            s["skip_kind"] = "malformed"
+            return ToolGate.deny({
+                "success": False,
+                "error": _malformed_err,
+                "tool_args_malformed": True,
+                "tool_args_fail_kind": fail_kind or "truncated",
+            })
+
+        s["skip_kind"] = None
+        return ToolGate.proceed()
 
     async def _h_after_execute(self, call, result, idx, ctx):
         """ask_user_question 完整 staging（PUI/redis/截断/落库）→ 挂起或 block-wait；
