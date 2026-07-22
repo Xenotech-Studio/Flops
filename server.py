@@ -2862,32 +2862,7 @@ class _FlopsAgentHooks(NoOpHooks):
         else:
             ctx.scratch["safety_autoapproved"] = True
 
-    # ── lifecycle: finalize (post-loop) ──
-    async def finalize(self, ctx, reason: str) -> None:
-        """Post-loop finalize: schedule the memory-steward background task.
-
-        Adapts the AgentHooks ``finalize`` onto the per-request
-        ``RunLifecycleHooks`` (stashed in ``ctx.scratch['run_hooks']``), pulling
-        the steward params from ``ctx.scratch``.  1:1 with the inline post-loop
-        ``_hooks.schedule_memory_steward_post_loop(...)`` call.  No-op when
-        run_hooks / required state is absent.
-
-        Pure addition — not yet wired into generate_response; the flip to
-        AgentLoop.run() will call this instead of the inline block.
-        """
-        run_hooks = ctx.scratch.get("run_hooks")
-        final_conversation = ctx.scratch.get("final_conversation")
-        final_messages = ctx.scratch.get("final_messages")
-        if run_hooks is None or final_conversation is None or final_messages is None:
-            return
-        run_hooks.schedule_memory_steward_post_loop(
-            final_conversation=final_conversation,
-            final_messages=final_messages,
-            bound_agent=ctx.scratch.get("bound_agent", ""),
-            model_for_user=ctx.scratch.get("model_for_user", ""),
-            chat_run_id=ctx.scratch.get("chat_run_id", ""),
-            _extract_text_from_message_content=_extract_text_from_message_content,
-        )
+    # （finalize / on_turn_end 已迁入 flops_runner._h_finalize / _h_on_turn_end。）
 
     # ── lifecycle: build_request (per-step LLM completion kwargs) ──
     async def build_request(self, ctx):
@@ -3070,55 +3045,6 @@ class _FlopsAgentHooks(NoOpHooks):
         if last_meta:
             d.setdefault("metadata", {})["llm"] = last_meta
         return d
-
-    # ── lifecycle: on_turn_end (drain → continue-same-run?) ──
-    async def on_turn_end(self, ctx) -> TurnDecision:
-        """Decide continue-vs-finish at the end of a no-tools step.
-
-        1:1 with the inline finish-path block: try_drain_at_turn_end (task
-        events accumulated since last turn) → if any, emit each as a
-        task_event SSE and CONTINUE the same run; else try_continue_with_send_queue
-        → if a queued message was consumed, emit its trigger SSE and CONTINUE;
-        else AUTO (kernel continues iff tools were dispatched this step).
-
-        run_hooks + the send-queue closure come from ctx.scratch; drained frames
-        are surfaced via ctx.emit (drained by the loop in-order).  Pure addition
-        — not yet wired.
-        """
-        s = ctx.scratch
-        run_hooks = s.get("run_hooks")
-        conversation = s.get("conversation", {})
-        assistant_text = s.get("assistant_message", "")
-        reasoning_text = s.get("reasoning_message_content", "")
-
-        if run_hooks is not None:
-            drained = run_hooks.try_drain_at_turn_end(
-                conversation, ctx.messages, ctx.llm_messages,
-                assistant_text=assistant_text, reasoning_text=reasoning_text,
-            )
-            if drained:
-                _te_sse = s.get("task_event_sse")
-                for _te in drained:
-                    try:
-                        if _te_sse is not None:
-                            await ctx.emit(_te_sse(_te))
-                    except Exception:
-                        pass
-                return TurnDecision.keep_going()
-
-        try_continue = s.get("try_continue_with_send_queue")
-        if try_continue is not None:
-            consumed = try_continue(assistant_text, reasoning_text)
-            if consumed:
-                _sq_sse = s.get("send_queue_trigger_sse")
-                try:
-                    if _sq_sse is not None:
-                        await ctx.emit(_sq_sse(consumed))
-                except Exception:
-                    pass
-                return TurnDecision.keep_going()
-
-        return TurnDecision.auto()
 
     # ── lifecycle: before_step (Phase-5.C resume + auto-bridges) ──
     @staticmethod

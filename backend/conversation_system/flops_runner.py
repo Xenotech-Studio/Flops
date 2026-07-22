@@ -72,10 +72,12 @@ from flops_agent.hooks import (
     StepPlan as _LegacyStepPlan,
     ToolAction,
     ToolGate,
+    TurnDecision,
     _UNSET as _INTERACT_UNSET,
 )
 from common.terminal_normalize import finalize_exec_terminal_result
 from helpers.flowdoc_gate import _flowdoc_coerce_write_to_read_if_gate_blocked
+from tools.message_normalize import _extract_text_from_message_content
 from usage_system.metering import (
     build_llm_call_meta,
     extract_context_cache_stats_from_usage,
@@ -756,6 +758,59 @@ class FlopsRunner(Runner):
         if run_hooks is not None:
             run_hooks.persist_after_interrupt(conversation, ctx.messages)
 
+    async def _h_on_turn_end(self, ctx) -> TurnDecision:
+        """无工具步末的续跑判定：turn-end drain（任务事件）→ 待发队列 → AUTO。"""
+        s = ctx.scratch
+        run_hooks = s.get("run_hooks")
+        conversation = s.get("conversation", {})
+        assistant_text = s.get("assistant_message", "")
+        reasoning_text = s.get("reasoning_message_content", "")
+
+        if run_hooks is not None:
+            drained = run_hooks.try_drain_at_turn_end(
+                conversation, ctx.messages, ctx.llm_messages,
+                assistant_text=assistant_text, reasoning_text=reasoning_text,
+            )
+            if drained:
+                _te_sse = s.get("task_event_sse")
+                for _te in drained:
+                    try:
+                        if _te_sse is not None:
+                            await ctx.emit(_te_sse(_te))
+                    except Exception:
+                        pass
+                return TurnDecision.keep_going()
+
+        try_continue = s.get("try_continue_with_send_queue")
+        if try_continue is not None:
+            consumed = try_continue(assistant_text, reasoning_text)
+            if consumed:
+                _sq_sse = s.get("send_queue_trigger_sse")
+                try:
+                    if _sq_sse is not None:
+                        await ctx.emit(_sq_sse(consumed))
+                except Exception:
+                    pass
+                return TurnDecision.keep_going()
+
+        return TurnDecision.auto()
+
+    async def _h_finalize(self, ctx, reason: str) -> None:
+        """post-loop 收束：调度记忆蒸馏后台任务（RunLifecycleHooks 适配）。"""
+        run_hooks = ctx.scratch.get("run_hooks")
+        final_conversation = ctx.scratch.get("final_conversation")
+        final_messages = ctx.scratch.get("final_messages")
+        if run_hooks is None or final_conversation is None or final_messages is None:
+            return
+        run_hooks.schedule_memory_steward_post_loop(
+            final_conversation=final_conversation,
+            final_messages=final_messages,
+            bound_agent=ctx.scratch.get("bound_agent", ""),
+            model_for_user=ctx.scratch.get("model_for_user", ""),
+            chat_run_id=ctx.scratch.get("chat_run_id", ""),
+            _extract_text_from_message_content=_extract_text_from_message_content,
+        )
+
     async def _h_on_loop_end(self, ctx) -> None:
         """run 收尾：最终落库/usage_runs/标题 agent（闭包）→ usage 帧（终帧之前）。"""
         fin = ctx.scratch.get("finish_run")
@@ -821,7 +876,7 @@ class FlopsRunner(Runner):
         while True:
             if max_steps >= 0 and step >= max_steps:
                 yield _ev.LoopFinished(reason="max_steps")
-                await _hook(hooks, "finalize")(ctx, "max_steps")
+                await self._h_finalize(ctx, "max_steps")
                 return
             if await _cancelled(cancel_check):
                 await self._h_on_cancelled(ctx)
@@ -835,7 +890,7 @@ class FlopsRunner(Runner):
                 yield event
             if plan.action is StepAction.STOP:
                 yield _ev.LoopFinished(reason=plan.reason or "stop")
-                await _hook(hooks, "finalize")(ctx, plan.reason or "stop")
+                await self._h_finalize(ctx, plan.reason or "stop")
                 return
 
             if plan.action is StepAction.SKIP_LLM:
@@ -981,7 +1036,7 @@ class FlopsRunner(Runner):
                 yield _ev.StepCompleted(step)
 
             # 6) turn end：续跑同一 run 或收束
-            decision = await _hook(hooks, "on_turn_end")(ctx)
+            decision = await self._h_on_turn_end(ctx)
             for event in ctx.drain_events():
                 yield event
             if decision.should_continue(had_tools):
@@ -992,7 +1047,7 @@ class FlopsRunner(Runner):
             for event in ctx.drain_events():
                 yield event
             yield _ev.LoopFinished(reason=decision.reason or "stop")
-            await _hook(hooks, "finalize")(ctx, decision.reason or "stop")
+            await self._h_finalize(ctx, decision.reason or "stop")
             return
 
     async def _dispatch_streaming(self, executor: Any, call: Any, ctx: Any, idx: int):
