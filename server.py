@@ -1901,6 +1901,8 @@ from llm_system.prompts import (
     _LLM_RUNTIME_GLOSSARY,
 )
 from conversation_system.flops_runner import (
+    _estimate_chat_primary_system_prompt_sizes,
+    _estimate_chat_tools_schema_l1_sizes,
     set_sidebar_refresh_notifier as _set_flops_runner_sidebar_notifier,
 )
 
@@ -8825,144 +8827,8 @@ def _flops_apply_messages_window(out: dict, messages_limit: Optional[int]) -> No
     }
 
 
-def _estimate_chat_primary_system_prompt_sizes(
-    r: Optional[Redis],
-    user_id: str,
-    conversation: dict,
-) -> Optional[Tuple[int, int]]:
-    """
-    与 chat_stream 每步首条 system（build_chat_system_prompt_content）同口径，返回
-    (字符数, CJK-aware token 估值)。token 走 estimate_tokens 在真原文上算（中英文分别
-    1.7 / 4.0 字符/tok ×1.15）——比 latin 粗折准得多，环形 system 段不再低估。
-    不含 tools schema（见 _estimate_chat_tools_schema_l1_sizes）；tool 消息软裁剪与
-    read_page_subagent/search_engine 等剥离仅在最终 llm_messages 上发生，本估算与构造
-    system_msg 时一致。失败 → None。
-    """
-    if not r or not user_id or not isinstance(conversation, dict):
-        return None
-    try:
-        opened_packages = conversation.get("opened_tool_packages") or []
-        if not isinstance(opened_packages, list):
-            opened_packages = []
-        opened_packages = [
-            p.strip()
-            for p in opened_packages
-            if isinstance(p, str) and p.strip() and p.startswith("/tools/") and p != "/tools"
-        ]
-        skill_overlay = conversation.get("skill_tool_package_overlay") or []
-        if not isinstance(skill_overlay, list):
-            skill_overlay = []
-        effective_opened = _merge_opened_and_skill_overlay(opened_packages, skill_overlay)
-        online_executors = _list_online_local_executors(user_id)
-        session_default_device_id = _session_default_device_id_for_prompt(conversation, online_executors)
-        package_catalog = get_available_domains()
-        opened_package_prompts = get_opened_package_prompts(effective_opened)
-        skill_cat = conversation.get("skill_catalog") if isinstance(conversation.get("skill_catalog"), list) else []
-        active_meta = (
-            conversation.get("active_skill_meta")
-            if isinstance(conversation.get("active_skill_meta"), dict)
-            else {}
-        )
-        active_prompt = str(conversation.get("active_skill_prompt") or "")
-        _cc_for_runtime = conversation.get("client_context")
-        if not isinstance(_cc_for_runtime, dict) or not _cc_for_runtime:
-            _cc_for_runtime = None
-        runtime_dict = build_runtime_context_dict(
-            opened_tool_packages=opened_packages,
-            tool_catalog=get_tool_catalog_json(include_root=True, include_parameters=False),
-            online_executors=[
-                {
-                    "device_id": ex.get("device_id"),
-                    "device_name": ex.get("device_name"),
-                    "capabilities": ex.get("capabilities", []),
-                    "workspace_skills": _normalize_workspace_skills_list(ex.get("workspace_skills")),
-                    "workspace_root": ex.get("workspace_root", ""),
-                    "updated_at": ex.get("updated_at", ""),
-                    "last_heartbeat_at": ex.get("last_heartbeat_at", ""),
-                }
-                for ex in online_executors
-            ],
-            session_default_device_id=session_default_device_id or None,
-            executor_memory=_load_executor_memory(user_id),
-            executor_selection_policy=_LLM_EXECUTOR_SELECTION_POLICY,
-            glossary=_LLM_RUNTIME_GLOSSARY,
-            skill_catalog=skill_cat,
-            skill_tool_package_overlay=skill_overlay,
-            active_skill_meta=active_meta,
-            active_skill_prompt=active_prompt,
-            client_context=_cc_for_runtime,
-        )
-        bound_agent_id = str(conversation.get("bound_agent_id") or "").strip()
-        if not bound_agent_id or not is_valid_bound_agent_id(bound_agent_id):
-            ensure_user_has_at_least_one_agentf_soul(r, user_id)
-            aids = list_agentf_soul_agent_ids(r, user_id)
-            bound_agent_id = aids[0] if aids else "default"
-        ensure_agent_soul_file_exists(r, user_id, bound_agent_id)
-        soul_raw = get_soul_text_for_agent(r, user_id, bound_agent_id)
-        _mem_ref_platform = build_platform_system_body_for_memory_dedupe(
-            package_catalog,
-            runtime_dict,
-            opened_package_prompts,
-            glossary=runtime_dict.get("glossary"),
-        )
-        _mem_sec = get_agent_memory_system_section_text(
-            r,
-            user_id,
-            bound_agent_id,
-            extra_reference_text=_mem_ref_platform,
-        )
-        system_content = build_chat_system_prompt_content(
-            soul_raw,
-            _mem_sec,
-            package_catalog,
-            runtime_dict,
-            opened_package_prompts,
-        )
-        return len(system_content), estimate_tokens(system_content)
-    except Exception as exc:
-        logger.debug("context_projection_l1 primary system size estimate failed: %s", exc)
-        return None
 
 
-def _estimate_chat_tools_schema_l1_sizes(
-    r: Optional[Redis],
-    user_id: str,
-    conversation: dict,
-) -> Optional[Tuple[int, int]]:
-    """
-    与 chat_stream 每步传入 litellm 的 tools 列表同口径：build_available_tools_for_chat 结果
-    的 JSON。返回 (字符数, CJK-aware token 估值)。工具中文描述 + JSON 密度都让 latin 粗折
-    低估，token 走 estimate_tokens 在真 JSON 上算。多模态首轮省略 tools 时实际请求会更小，
-    此处按「带工具」估算偏保守。失败 → None。
-    """
-    if not r or not user_id or not isinstance(conversation, dict):
-        return None
-    try:
-        opened_packages = conversation.get("opened_tool_packages") or []
-        if not isinstance(opened_packages, list):
-            opened_packages = []
-        opened_packages = [
-            p.strip()
-            for p in opened_packages
-            if isinstance(p, str) and p.strip() and p.startswith("/tools/") and p != "/tools"
-        ]
-        skill_overlay = conversation.get("skill_tool_package_overlay") or []
-        if not isinstance(skill_overlay, list):
-            skill_overlay = []
-        online_executors = _list_online_local_executors(user_id)
-        available_tools = build_available_tools_for_chat(
-            opened_packages,
-            online_executors,
-            skill_overlay,
-            user_id=user_id,
-            # 与实际发 LLM 的工具列表同口径：视觉模型会摘掉 read_image，估算需一致。
-            model_id=get_conversation_model(user_id, conversation),
-        )
-        tools_json = json.dumps(available_tools, ensure_ascii=False)
-        return len(tools_json), estimate_tokens(tools_json)
-    except Exception as exc:
-        logger.debug("context_projection_l1 tools schema size estimate failed: %s", exc)
-        return None
 
 
 def _is_root_conversation_redis_key(key: Any) -> bool:
@@ -10365,108 +10231,8 @@ async def chat_stream(
         regenerate = _contrib.regenerate
         continue_agent = _contrib.continue_agent
 
-        _bound_agent, _bound_agent_persisted = resolve_conversation_bound_agent_id(
-            redis_client_user,
-            user_id,
-            conversation_id,
-            conversation,
-            redis_key=key,
-        )
-        logger.info(
-            f"[{request_id}] {get_time_offset(request_start_time)} "
-            f"逻辑 agent: {_bound_agent!r}, 绑定写回 Redis: {_bound_agent_persisted}"
-        )
-
-        # 对话内上下文压缩（可选）：与逐条 messages 共存，仅影响下方 LLM 投影。
-        # 软上限：超过则异步派发压缩（已有任务则跳过）；硬上限：须排空压缩后再调主模型。
-        main_model_for_compress = get_conversation_model(user_id, conversation)
-        # to_thread：两个估算函数同步构建整套 system prompt + 41 个 tools schema（含若干 Redis 读）
-        # 只为量 char/token 尺寸，是 CPU+IO 阻塞段。丢线程池不卡事件循环；顺序不变（仍先估算后 repair，
-        # repair 依赖估算出的 _primary_cc/_tools_cc）。Redis 客户端连接池线程安全。
-        _primary_sizes = await asyncio.to_thread(
-            _estimate_chat_primary_system_prompt_sizes, redis_client_user, user_id, conversation
-        )
-        _primary_cc = _primary_sizes[0] if _primary_sizes else 0
-        _primary_tok = _primary_sizes[1] if _primary_sizes else None
-        _tools_sizes = await asyncio.to_thread(
-            _estimate_chat_tools_schema_l1_sizes, redis_client_user, user_id, conversation
-        )
-        _tools_cc = _tools_sizes[0] if _tools_sizes else 0
-        _tools_tok = _tools_sizes[1] if _tools_sizes else None
-        _tl.mark("estimates_done")
-        # repair 是纯 CPU（_compute_tool_tiers + suffix 计数 over in-memory messages），同步阻塞；
-        # 丢线程池。就地改 conversation（active_context_summary_id），await 期间主协程挂起、无并发改。
-        _cc_dirty = await asyncio.to_thread(
-            repair_stale_context_summary,
-            conversation,
-            primary_system_l1_chars=_primary_cc,
-            tools_schema_l1_chars=_tools_cc,
-            model_id=main_model_for_compress,
-        )
-        if _cc_dirty:
-            try:
-                update_root_meta_active_summary_id(
-                    redis_client_user, key, conversation.get("active_context_summary_id")
-                )
-            except Exception as _cc_save_err:
-                logger.warning(
-                    f"[{request_id}] {get_time_offset(request_start_time)} "
-                    f"context_compress repair 写回 Redis 失败: {_cc_save_err}"
-                )
-        # _assistant_with_reasoning 定义在 generate_response 内部（闭包读 reasoning/_last_call_meta
-        # 每步状态），而 hooks 须在此处先构造（pre-loop 压缩要用）：传晚绑定转发，generate_response
-        # 定义完真函数后回填。hooks 内唯一调用点 try_drain_at_turn_end 只在 loop 运行期触发，届时已回填。
-        _assistant_with_reasoning_ref: Dict[str, Any] = {"fn": None}
-        _hooks = RunLifecycleHooks(
-            conversation_store=_conversation_store,
-            redis_client_user=redis_client_user,
-            user_id=user_id,
-            conversation_id=conversation_id,
-            request_id=request_id,
-            request_start_time=request_start_time,
-            get_time_offset=get_time_offset,
-            pending_task_events_key=pending_task_events_key,
-            _drain_pending_task_events_into_messages=_drain_pending_task_events_into_messages,
-            _assistant_with_reasoning=lambda content: _assistant_with_reasoning_ref["fn"](content),
-            schedule_async_compaction_if_idle=schedule_async_compaction_if_idle,
-            await_context_compaction_if_past_hard_limit=await_context_compaction_if_past_hard_limit,
-            run_memory_steward_after_turn_sync=run_memory_steward_after_turn_sync,
-            _run_memory_steward_background_serialized=_run_memory_steward_background_serialized,
-            key=key,
-            primary_cc=_primary_cc,
-            tools_cc=_tools_cc,
-            main_model_for_compress=main_model_for_compress,
-            conversation=conversation,
-        )
-        await _hooks.await_compaction_pre_loop()
-        await _hooks.schedule_compaction_pre_loop()
-        messages = conversation.get("messages", messages)
-
-        # Drain 后台任务完成事件 → isMeta user 消息（conversation_system/task_events）
-        drain_task_events_at_chat_entry(
-            user_id=user_id, conversation_id=conversation_id,
-            messages=messages, conversation=conversation, store=_conversation_store,
-            resume_user_interaction=resume_user_interaction, background_trigger=background_trigger,
-            log_prefix=lambda: f"[{request_id}] {get_time_offset(request_start_time)} ",
-        )
-
-
-        # to_thread：build_llm_messages 是发 LLM 前最重的同步 CPU 块（内含 repair 第 2 遍 +
-        # _compute_tool_tiers + 全量 expand/读时裁剪 over 投影窗），同步会独占事件循环。丢线程池。
-        # _format_message_metadata 闭包在 worker 线程被调用安全（纯函数、不碰 loop / 不依赖 contextvar）。
-        llm_messages = await asyncio.to_thread(
-            build_llm_messages_with_context_projection,
-            messages,
-            conversation,
-            format_metadata=format_message_metadata,
-            primary_system_l1_chars=_primary_cc,
-            tools_schema_l1_chars=_tools_cc,
-            model_id=main_model_for_compress,
-        )
-        if inject_zwsp_user_for_llm:
-            llm_messages = list(llm_messages) + [{"role": "user", "content": "\u200b"}]
-        _tl.mark("llm_messages_done")
-        logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 准备发送给LLM的消息数量: {len(llm_messages)}")
+        # （pre-loop 装配 —— 逻辑 agent 解析 / 压缩估算与 repair / RunLifecycleHooks /
+        #   入口 drain / llm_messages 投影 —— 已随 emit 翻转收进 FlopsRunner._generate_events。）
         # 本次用户发送/重新回答对应的单次 run id（与 chat_v2 的 v2_run 一致，并写入 usage_runs）
         # internal_resume：复用上一进程被中断时的旧 run_id，让前端 subscribe_only 能续上原 buffer。
         chat_run_id = internal_resume_run_id if internal_resume else uuid.uuid4().hex
@@ -10496,17 +10262,14 @@ async def chat_stream(
         # ── 本轮 Runner 的请求级装配参数（emit 翻转后 generate_response 消亡，
         #    事件流生成即 FlopsRunner._generate_events；chat_v2 / 旧版直连共用）──
         _attach_kwargs = dict(
-            _assistant_with_reasoning_ref=_assistant_with_reasoning_ref,
-            _bound_agent=_bound_agent,
+            background_trigger=background_trigger,
+            inject_zwsp_user_for_llm=_contrib.inject_zwsp_user_for_llm,
             _compute_text_generation_ms=_tl.text_generation_ms,
             _compute_thinking_ms=_tl.thinking_ms,
             _compute_ttft_ms=_tl.ttft_ms,
-            _hooks=_hooks,
             _mark_timing=_tl.mark,
-            _primary_cc=_primary_cc,
             _step_timings=_tl.timings,
             _timing_enabled=_tl.enabled,
-            _tools_cc=_tools_cc,
             _tts_synth=_tts_synth,
             active_device_id=active_device_id,
             chat_run_id=chat_run_id,
@@ -10518,11 +10281,8 @@ async def chat_stream(
             is_cancelled=lambda: is_conversation_cancelled(user_id, conversation_id),
             is_chat_v2=is_chat_v2,
             key=key,
-            llm_messages=llm_messages,
-            main_model_for_compress=main_model_for_compress,
             max_steps=MAX_STEPS,
             messages=messages,
-            primary_tok=_primary_tok,
             regenerate=regenerate,
             request=_req.body,
             request_start_time=request_start_time,
@@ -10532,7 +10292,6 @@ async def chat_stream(
             sse_serialize=_sse_serialize,
             stream_initial_title=stream_initial_title,
             thinking_strength_request=thinking_strength_request,
-            tools_tok=_tools_tok,
             usage_stats_at_request_start=usage_stats_at_request_start,
             user_id=user_id,
         )
