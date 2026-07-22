@@ -57,6 +57,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from typing import Any, AsyncIterator, Dict, List, Optional
 
 from flops_agent import Interaction, Runner, StepPlan
@@ -67,8 +68,13 @@ from flops_agent.hooks import (
     InteractionAction,
     NoOpHooks,
     StepAction,
+    StepPlan as _LegacyStepPlan,
     ToolAction,
     _UNSET as _INTERACT_UNSET,
+)
+from usage_system.metering import (
+    build_llm_call_meta,
+    extract_context_cache_stats_from_usage,
 )
 from flops_agent.loop import (
     _STREAM_END,
@@ -214,6 +220,97 @@ class FlopsRunner(Runner):
     # 原 `super().X(...)`（该方法已从 _FlopsRunHooks 删除，属性解析恰好落到基类
     # _FlopsAgentHooks 的同一实现——帧发射层还没搬，搬完后这些调用再逐条内联）。
 
+    async def _h_before_step(self, ctx):
+        """step top：产品步态刷新 → 挂起重入 → 帧发射层桥接/Phase-5.C resume。"""
+        s = ctx.scratch
+        prep = s.get("prepare_step")
+        if prep is not None:
+            prep(ctx.step)
+        # 挂起/恢复重入（内联 15411 同源）：必须在 Phase-5.C 检测之前——
+        # 挂起轮尾部那条 assistant.tool_calls + 残留 pending_tool_calls 会被
+        # Phase-5.C 误判成"派发未收齐"，从而重发 ask_user_question 再问一遍。
+        if ctx.step == 0:
+            resume_ui = s.get("apply_resume_user_interaction")
+            if resume_ui is not None:
+                _rio = await resume_ui()
+                if _rio is not None:
+                    if getattr(_rio, "sse_event", None):
+                        await ctx.emit(f"data: {_rio.sse_event}\n\n")
+                    if getattr(_rio, "should_return", False):
+                        return _LegacyStepPlan.stop("resume_user_interaction")
+        return await self.hooks.before_step(ctx)
+
+    async def _h_build_request(self, ctx):
+        """LLM 请求：先发"思考中"帧（inline 14486），补 llm_call_start 打点。"""
+        s = ctx.scratch
+        if not s.get("resume_dispatch_only_this_step"):
+            await ctx.emit(_ev.ReasoningDelta(phase="start"))
+        mark = s.get("mark_timing")
+        if mark is not None and not s.get("_timing_step_emitted"):
+            mark("llm_call_start")
+        req = await self.hooks.build_request(ctx)
+        # 请求即将发出：本步计时基线 + TTFT 起点。
+        s["_step_started_at"] = time.time()
+        if mark is not None and not s.get("_ts_await_marked"):
+            s["_ts_await_marked"] = True
+            mark("llm_call_await_start")
+        return req
+
+    async def _h_on_stream_end(self, ctx) -> None:
+        """流结束：本步 usage 记账 + assistant 消息的 metadata.llm。"""
+        s = ctx.scratch
+        if s.get("reasoning_started_ts") is not None and s.get("reasoning_ended_ts") is None:
+            s["reasoning_ended_ts"] = time.monotonic()
+        usage = s.get("_last_step_usage")
+        model = s.get("model_for_user") or ""
+        tracker = s.get("usage_session")
+        if tracker is not None:
+            tracker.add_step(model, usage)
+        mark = s.get("mark_timing")
+        timings = s.get("step_timings") or {}
+        if not s.get("_ts_step_end_marked") and (
+            "first_text_chunk" in timings or "first_stream_chunk" in timings
+        ):
+            s["_ts_step_end_marked"] = True
+            if mark:
+                mark("step_end")
+        s["last_call_meta"] = build_llm_call_meta(
+            model=model,
+            usage=usage,
+            cache_stats=extract_context_cache_stats_from_usage(s.get("_last_stream_usage_raw")),
+            finish_reason=s.get("_stream_finish_reason"),
+            step=ctx.step + 1,
+            duration_s=time.time() - (s.get("_step_started_at") or time.time()),
+            request_params=s.get("request_params"),
+            time_to_first_token_ms=(s.get("compute_ttft_ms") or (lambda: 0))(),
+            thinking_time_ms=(s.get("compute_thinking_ms") or (lambda: None))(),
+            text_generation_ms=(s.get("compute_text_generation_ms") or (lambda: 0))(),
+        )
+
+    async def _h_after_tool(self, call, result, ctx):
+        """结果整形（帧发射层）+ subagent duration_seconds + ask 桥接续接。"""
+        result = await self.hooks.after_tool(call, result, ctx)
+        s = ctx.scratch
+        tool_name = call.function.name
+        t0 = s.get("_tool_started_at")
+        if (
+            t0
+            and tool_name in (
+                "subagent_start", "subagent_continue", "local_claude_agent", "local_cursor_agent",
+            )
+            and isinstance(result, dict)
+        ):
+            result.setdefault("duration_seconds", round(time.time() - t0, 1))
+        # 桥接收尾（内联 15986 同源）：替子 agent 转呈的提问答完 → 下一步自动 subagent_continue
+        if tool_name == "ask_user_question" and s.get("bridge_subagent_ctx"):
+            if isinstance(result, dict) and result.get("status") == "answered":
+                s["auto_continue_subagent"] = {
+                    **s["bridge_subagent_ctx"],
+                    "answers": result.get("answers"),
+                }
+            s["bridge_subagent_ctx"] = None
+        return result
+
     async def _h_prepare_dispatch(self, tool_calls, ctx):
         """dispatch 改写：静默开包/invoke_skill 前后插 + pre-dispatch save。"""
         stage = ctx.scratch.get("stage_dispatch")
@@ -337,7 +434,7 @@ class FlopsRunner(Runner):
             ctx.step = step
 
             # 0) step plan：常态 / skip-LLM（恢复 + 桥接）/ 停止
-            plan = await _hook(hooks, "before_step")(ctx)
+            plan = await self._h_before_step(ctx)
             for event in ctx.drain_events():
                 yield event
             if plan.action is StepAction.STOP:
@@ -350,7 +447,7 @@ class FlopsRunner(Runner):
                 tool_calls = list(plan.tool_calls)
             else:
                 # 1) 构造本步 completion 请求（产品钩子构造；None 时内核兜底）
-                req = await _hook(hooks, "build_request")(ctx)
+                req = await self._h_build_request(ctx)
                 for event in ctx.drain_events():  # e.g. step_timings
                     yield event
                 if req is None:
@@ -384,7 +481,7 @@ class FlopsRunner(Runner):
 
                 # 流结束：per-step 记账 seam（usage / 耗时 / 调用元信息），
                 # 先于 assistant 轮成型与落位
-                await _hook(hooks, "on_stream_end")(ctx)
+                await self._h_on_stream_end(ctx)
                 for event in ctx.drain_events():
                     yield event
 
@@ -461,7 +558,7 @@ class FlopsRunner(Runner):
                     elif plan.result is not _INTERACT_UNSET:
                         result = plan.result
 
-                result = await hooks.after_tool(call, result, ctx)
+                result = await self._h_after_tool(call, result, ctx)
                 for event in ctx.drain_events():
                     yield event
 
