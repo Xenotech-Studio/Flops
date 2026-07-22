@@ -81,12 +81,16 @@ from flops_agent.hooks import (
 )
 from common.terminal_normalize import finalize_exec_terminal_result
 from helpers.flowdoc_gate import _flowdoc_coerce_write_to_read_if_gate_blocked
-from tools.message_normalize import _extract_text_from_message_content
+from tools.message_normalize import (
+    _extract_text_from_message_content,
+    _vision_multimodal_step0_should_omit_tools,
+)
 from tools.tool_defs import ASK_USER_QUESTION_WAIT_SECONDS, SUSPEND_RESUME_USER_INPUT
 from usage_system.metering import (
     build_llm_call_meta,
     extract_context_cache_stats_from_usage,
     parse_usage_from_chunk_or_response,
+    stream_extra_kwargs_for_usage,
 )
 from flops_agent.loop import (
     _STREAM_END,
@@ -96,9 +100,22 @@ from flops_agent.loop import (
     _result_to_content,
     _tc_to_openai,
 )
+from llm_system.auxiliary_model import get_litellm_model_and_kwargs
 from llm_system.cowriter_layout import (
     apply_coplanner_layout_after_flowtask_tool,
     apply_cowriter_layout_after_flowdoc_tool,
+)
+from llm_system.dashscope_cache import maybe_apply_dashscope_context_cache
+from llm_system.reasoning_wire import wire_assistant_messages_for_model
+from llm_system.request_log import write_llm_request_log
+from llm_system.thinking_config import (
+    default_thinking_strength_for_model,
+    thinking_kwargs_smart,
+)
+from llm_system.vision_caps import get_model_vision_capabilities
+from llm_system.wire_prep import (
+    balance_tool_calls_for_wire,
+    strip_image_url_parts_for_nonvision_model,
 )
 
 logger = logging.getLogger(__name__)
@@ -455,13 +472,122 @@ class FlopsRunner(Runner):
         mark = s.get("mark_timing")
         if mark is not None and not s.get("_timing_step_emitted"):
             mark("llm_call_start")
-        req = await self.hooks.build_request(ctx)
+        req = await self._build_completion_kw(ctx)
         # 请求即将发出：本步计时基线 + TTFT 起点。
         s["_step_started_at"] = time.time()
         if mark is not None and not s.get("_ts_await_marked"):
             s["_ts_await_marked"] = True
             mark("llm_call_await_start")
         return req
+
+
+    async def _build_completion_kw(self, ctx):
+        """本步 LLM completion kwargs（原基类 build_request 体）：dashscope 显式
+        cache → wire 整形 → 非视觉剥图 → tool_calls 补齐归位 → 视觉首轮省 tools
+        判定 → 请求落盘 → litellm model/kwargs + smart thinking → 组装。
+        输入取 scratch；旁路输出（call_messages / omit_tools_for_vision /
+        request_params）写回 scratch。"""
+        s = ctx.scratch
+        model_for_user = s["model_for_user"]
+        available_tools = s.get("available_tools") or []
+        step = ctx.step
+        request_id = ctx.request_id
+        conversation_id = ctx.conversation_id
+        user_id = ctx.user_id
+        request_start_time = s.get("request_start_time", 0.0)
+
+        msgs_before_context_cache = s["msgs_before_context_cache"]
+        _cm_after_dash = maybe_apply_dashscope_context_cache(
+            msgs_before_context_cache, model_for_user
+        )
+        dashscope_explicit_cache_attempted = _cm_after_dash is not msgs_before_context_cache
+        call_messages = wire_assistant_messages_for_model(model_for_user, _cm_after_dash)
+        call_messages = strip_image_url_parts_for_nonvision_model(call_messages, model_for_user)
+        call_messages = balance_tool_calls_for_wire(call_messages)
+
+        _omit_tools_for_vision = _vision_multimodal_step0_should_omit_tools(step, call_messages)
+        _tools_for_request = [] if _omit_tools_for_vision else available_tools
+        if _omit_tools_for_vision:
+            logger.info(
+                f"[{request_id}] {_time_offset(request_start_time)} "
+                "多模态首轮本步不传 tools（避免部分供应商丢图）；"
+                "若需强制带工具请设 FLOPS_CHAT_VISION_WITH_TOOLS=1"
+            )
+
+        write_llm_request_log(
+            tag=f"chat_{request_id}_step{step + 1}_stream",
+            payload={
+                "kind": "chat_stream",
+                "request_id": request_id,
+                "conversation_id": conversation_id,
+                "user_id": user_id,
+                "step": step + 1,
+                "model": model_for_user,
+                "messages": call_messages,
+                "tools": _tools_for_request,
+                "vision_step_omits_tools": _omit_tools_for_vision,
+                "stream": True,
+                "context_cache": {
+                    "dashscope_explicit_attempted": dashscope_explicit_cache_attempted,
+                    "note": "若为 true，表示已在 messages 中注入百炼显式 cache_control；"
+                    "是否命中见同一步的 *_stream_usage 日志中的 cached_tokens。",
+                },
+            },
+        )
+        _lm_model, _lm_kw = get_litellm_model_and_kwargs(model_for_user)
+        _stream_kw = dict(_lm_kw)
+        _stream_kw.update(stream_extra_kwargs_for_usage(model_for_user))
+        _measured_caps = get_model_vision_capabilities(model_for_user)
+        _thinking_kw = thinking_kwargs_smart(
+            model_for_user,
+            user_strength=s.get("thinking_strength_request"),
+            measured=_measured_caps,
+        )
+        _thk_label = (
+            s.get("thinking_strength_request")
+            or (default_thinking_strength_for_model(model_for_user, measured=_measured_caps) or "off")
+        )
+        logger.info(
+            f"[{request_id}] {_time_offset(request_start_time)} "
+            f"请求 LLM acompletion stream=True（tools={'omit' if _omit_tools_for_vision else len(available_tools)}，"
+            f"thinking={_thk_label}）"
+        )
+        _completion_kw: Dict[str, Any] = {
+            "model": _lm_model,
+            "messages": call_messages,
+            "stream": True,
+            **_stream_kw,
+            **_thinking_kw,
+        }
+        if not _omit_tools_for_vision:
+            _completion_kw["tools"] = available_tools
+
+        _mark_timing = s.get("mark_timing")
+        if _mark_timing is not None and not s.get("timing_kw_built_marked"):
+            s["timing_kw_built_marked"] = True
+            _mark_timing("completion_kw_built")
+        # step_timings frame (once per step) when the loop has staged the dict
+        if s.get("step_timings") is not None and not s.get("_timing_step_emitted"):
+            s["_timing_step_emitted"] = True
+            await ctx.emit(_ev.ProductEvent('step_timings', {
+                'type': 'step_timings', 'conversation_id': ctx.conversation_id,
+                'run_id': s.get("chat_run_id", ""), 'timings': dict(s["step_timings"]),
+            }))
+
+        _request_params = {
+            "model": _lm_model,
+            "stream": True,
+            "temperature": _completion_kw.get("temperature"),
+            "max_tokens": _completion_kw.get("max_tokens"),
+            "api_base": _completion_kw.get("api_base"),
+            "extra_headers": bool(_completion_kw.get("extra_headers")),
+            "thinking": _thinking_kw,
+            "tools_count": len(available_tools) if available_tools else 0,
+        }
+        s["call_messages"] = call_messages
+        s["omit_tools_for_vision"] = _omit_tools_for_vision
+        s["request_params"] = _request_params
+        return _completion_kw
 
     async def _h_on_stream_end(self, ctx) -> None:
         """流结束：本步 usage 记账 + assistant 消息的 metadata.llm。"""
