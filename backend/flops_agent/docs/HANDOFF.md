@@ -69,16 +69,26 @@
       新增 `run_class` 注入点。取消双入口：run.stop() + Redis 键直读。
 - ✅ 7. golden 11 场景逐帧一致；订阅侧另有新旧 Run 四路逐字节对拍
       （`test_kernel_chatv2_run.py`）。生产已热重载实跑本路径。
-- 🔶 8. **进行中**。第一刀已完成（`c742ce7`）：步循环本体移植进
-      `FlopsRunner.run_events()`（AgentLoop.run 的忠实移植，生产 chat_v2 已由它
-      驱动，server.py 不再 import AgentLoop）。**两代循环的帧序差异因此不再需要
-      对齐内核 Runner 基类** —— 产品序列就住在产品 Runner 的 loop 里，基类默认
-      循环保持中立。余下工作：
-      - 钩子方法体逐条从 `_FlopsAgentHooks`(1012 行) / `_FlopsRunHooks`(355 行)
-        搬成 FlopsRunner 方法体，`_build_chatv2_driver`(840 行) 的闭包状态挪进
-        `self`，**每搬一条跑一次 golden `--check`**；
-      - 全部搬完后把 `run_events` 从 pull 翻成 emit（届时 golden 采样点要同步
-        挪到订阅流，先双点录基准再翻）、删管道 Runner 与两个钩子类（即第 9 步）。
+- 🔶 8. **大部完成（2026-07-22 晚，批次 1~9，`328e10f`..`2d07a4c`）**。
+      步循环本体已移植进 `FlopsRunner.run_events()`（AgentLoop.run 忠实移植，
+      生产由它驱动，server.py 不再 import AgentLoop）；`_FlopsRunHooks` 13 条
+      驱动钩子体 + `_FlopsAgentHooks` 大部（帧发射 6 条、门禁/整形、finalize、
+      on_turn_end、before_step Phase-5.C 双桥接、after_execute 兜底、_block_wait、
+      build_assistant_message）全部搬成 FlopsRunner `_h_*` 方法体并从钩子类删除；
+      随迁搬家：finalize_exec_terminal_result → common.terminal_normalize、
+      CHAT_INTERRUPT_MARK / pending_tool_calls_key / executor-resume contextvars /
+      _format_ask_answers_for_subagent → flops_runner（server 旧名重绑同一对象，
+      **contextvar 读写必须同源**）。测试从 AST 抽取逐个改指真模块。
+      **还剩**：
+      - `build_request`（基类 115 行，依赖 4 个 server 本地 LLM-wire 助手：
+        _strip_image_url_parts_for_nonvision_model / _balance_tool_calls_for_wire /
+        _write_llm_request_log / _get_model_vision_capabilities —— 先搬这四个去
+        llm_system 再迁方法体）；
+      - `_stage_ask_user_question`(94) / `_stage_safety_review`(150) 两个 staging
+        助手（PUI/redis/截断/APNs 耦合重；`_h_after_execute` 经 self.hooks 调用
+        前者，driver 闭包 3887 经 `_flops_hooks` 调用后者）；
+      - 之后：删两个钩子类壳 + `_build_chatv2_driver` 闭包态挪进 `self` +
+        `run_events` 翻 emit（golden 采样点同步挪订阅流，先双点录基准）= 第 9 步。
 - ⬜ 9. 删掉两个钩子类 + `_build_chatv2_driver` + `ChatV2Run`（chatv2_run.py 的
       类本体已不在服务路径，store 注入 `set_run_store` 仍在用）。
 
