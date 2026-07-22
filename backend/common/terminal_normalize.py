@@ -396,3 +396,33 @@ def normalize_tool_result_terminal_fields(result: Any, *, keep_sgr: bool = True)
         if isinstance(v, str) and v:
             out[key] = normalize_terminal_output(v, keep_sgr=keep_sgr)
     return out
+
+
+# 折叠后仍保留的 stdout/stderr 尾部上限（字符）。
+EXEC_TERMINAL_FOLDED_TAIL_CAP = 12000
+
+
+def finalize_exec_terminal_result(
+    result: Any,
+    *,
+    raw_stream_stdout: Optional[str] = None,
+    cap: int = EXEC_TERMINAL_FOLDED_TAIL_CAP,
+) -> Any:
+    """把 exec 类工具结果归一为「折叠后的最终态」——agent 读取、token 统计、是否需要截断均以此版本为准。
+    1) 若提供完整流式原始 stdout（raw_stream_stdout，未被执行端 [-12000:] 截断过），用它覆盖 result.stdout，
+       使折叠发生在「完整原始输出」上，而非已被截断的尾段；
+    2) 折叠 stdout/stderr 的终端控制符（\\r 回车覆盖 / \\b / CSI 光标擦除等，keep_sgr 保留颜色供前端着色）；
+    3) 折叠后仍超 cap，才在「折叠版」基础上按末尾截断——即先折叠再按最终态计数/截断，不对未折叠版下手。
+    非 dict 原样返回。（原 server.py `_finalize_exec_terminal_result`，随 Run 统一第 8 步搬入。）"""
+    if not isinstance(result, dict):
+        return result
+    out = dict(result)
+    if isinstance(raw_stream_stdout, str) and raw_stream_stdout:
+        out["stdout"] = raw_stream_stdout
+    out = normalize_tool_result_terminal_fields(out, keep_sgr=True)
+    if isinstance(out, dict):
+        for _k in ("stdout", "stderr"):
+            _v = out.get(_k)
+            if isinstance(_v, str) and len(_v) > cap:
+                out[_k] = _v[-cap:]
+    return out
