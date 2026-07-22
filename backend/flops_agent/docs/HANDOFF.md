@@ -1,0 +1,165 @@
+# 交接：flops_agent 重构现状
+
+写于 2026-07-22。给接手的下一位（人或 agent）。读完这份 + `RUN_UNIFICATION.md`
+就能直接开工，不必重新推导。
+
+---
+
+## 一句话现状
+
+**内核有两代，生产跑的是第一代。** 第二代（白皮书那套实体）已建好、测试齐全、
+示例可运行，**但一行没接进生产** —— 这就是 `chat_stream` 还有 1457 行、看起来不像
+白皮书伪代码的原因。
+
+```
+第一代（生产在跑）    AgentLoop(llm, executor, hooks=…)
+                     + _FlopsAgentHooks     1012 行  ┐
+                     + _FlopsRunHooks        355 行  │ 产品逻辑塞在 ctx.scratch
+                     + _build_chatv2_driver  840 行  │ 字典里，钩子按名取用
+                     + ChatV2Run（产品自己实现的执行/订阅分离）┘
+
+第二代（建好未接）    Runtime → Run → Runner + Session / Query / Agent / Database
+                     17 个 e2e 用例 + docs/sample_product.py 可直接运行
+```
+
+## 数字（诚实版）
+
+| | 重构前 | 现在 |
+|---|---|---|
+| `server.py` | 22617 行 | 15300 行 |
+| `chat_stream` | 4370 行 | 1457 行 |
+
+**但要分清三段**：
+
+1. **4370 → ~1530**：删掉 2416 行内联 agent 循环、换成 `AgentLoop.run()`。最大的一刀，
+   逐帧对拍零漂移。
+2. **1534 → 1457**（2026-07-22 这一天，23 个 commit）：只减 77 行。这天搬的是 server.py
+   的**其它部分**（执行端 ~950 行、技能安装、API 端点、记忆系统），不是 `chat_stream`。
+3. **剩下的 1457 行**：大部分是产品在手工做 `Runtime`/`Session`/`Runner` 本该做的事。
+   **不会因为再搬几个 helper 出去而变短** —— 必须换驱动方式。
+
+---
+
+## 下一步（唯一重要的事）
+
+按 `RUN_UNIFICATION.md` 的九步走。前两步已完成：
+
+- ✅ 1. `FlopsRunner` 接上 13 个覆写点，原样委托现有钩子（`bc4e60b`）
+- ✅ 2. Flops 专用 run 实现搬出内核包（`46d3ba3`）
+- ⬜ **3. 产品实现内核 `Database` 协议**（包一层 `hybrid_store` / `conversation_system.store`）
+- ⬜ 4. `ChatV2StreamCoalescer` 实现内核 `Coalescer` 协议
+- ⬜ 5. 产品侧 Redis 取消轮询 → `run.stop()`
+- ⬜ 6. **`chat_stream` 里 `AgentLoop(...)` + `async for` 换成 `runtime.start()` +
+      `run.subscribe()`** ← 唯一不可分割的切换
+- ⬜ 7. golden 逐帧比对
+- ⬜ 8. 钩子方法体逐条搬进 `FlopsRunner`，每搬一条验一次
+- ⬜ 9. 删掉两个钩子类 + `_build_chatv2_driver` + `ChatV2Run`
+
+第 3~5 步各自独立可验证，可以分开做。**第 6 步做完 `chat_stream` 才会真正塌下去。**
+
+第 3 步的注意点：`conversation_system/store.py` 的 `save_merged_conversation` 有前缀截断
+快路径（`unchanged_prefix_len`）与加密参数，适配器要把内核的细粒度原语
+（`append_messages` / `truncate_messages` / `replace_message`）映到它上面，不要退化成
+每次全量重写 —— 加密大会话全量重写约 3 秒。
+
+---
+
+## 跑什么来验证
+
+```bash
+# 帧序回归（生产 11 个场景逐帧比对）—— 每次改完必跑
+python3 backend/tests/server_golden_harness.py --check
+
+# 未定义全局名（symtable + 真实导入比对）—— 搬迁之后必跑，**两边都要扫**
+python3 scripts/check_undefined_globals.py server.py
+python3 scripts/check_undefined_globals.py backend/<搬到的模块>.py
+
+# admin.py 专用（它走晚绑定注入，上面那个脚本会误报，已 SKIP）
+python3 scripts/check_admin_deps.py
+
+# 内核契约（__all__ 自洽、无同名覆盖）
+python3 backend/tests/test_kernel_contract.py
+
+# 示例产品（内核契约的第一个真实使用者，必须一直能跑）
+python3 backend/flops_agent/docs/sample_product.py
+
+# 全部单测
+for f in backend/tests/test_*.py; do python3 "$f" 2>&1 | tail -1; done
+```
+
+`server_golden_harness.py --kernel` **必须配 `--check`**（有守卫）—— 曾经用它写坏过
+golden 基准。
+
+---
+
+## 这一天踩过的坑（会再犯的那种）
+
+**1. 搬迁之后要扫的是两边。** 两次生产 NameError 都是「函数搬进新模块，忘了在 import
+列表里加上它」或反过来「行为搬走而它读写的状态留在原地」。`py_compile` 查不出（语法没
+问题）、`import` 查不出（函数没被调）、单测查不出（没覆盖那条路径）——只能等用户点到。
+`check_undefined_globals.py` 就是为此写的，全 backend 扫过一遍，当时干净。
+
+**2. 长回合末尾不要继续搬迁。** 两次事故都出在这个位置。
+
+**3. 失败方向是这个代码库的系统性问题。** 一天里修了 5 处方向反了的守卫：
+
+| 位置 | 原本 | 后果 |
+|---|---|---|
+| task_snapshot 差集 | 读不懂 = 判死全部任务 | ⏳ 提前熄灯，结果全丢，不可恢复 |
+| 技能安装围墙 | 先 strip 再判首段 | `/skills/x` 过墙，zip 解到文件系统根 |
+| 记忆保留字 | 文件含 "ALL" 时 old_string="ALL" | 整层记忆被替换，返回 ok:true |
+| 记忆加密守卫 ×2 | `except: pass` = 判定失败即放行 | 可能重演 28KB 记忆被顶掉的事故 |
+| 对话加密判定 | 读 meta 失败 = 当成未加密 | 明文写进加密对话，不可逆 |
+
+**规律**：`except Exception: pass` 出现在守卫里，几乎总是方向反的。改动这类代码时先问
+「判定不出来时它做了什么」。
+
+**4. 布尔式重构要穷举对拍。** 请求意图那个五项布尔式，用 256 组组合与原式逐一比对，
+并把对拍固化成测试。抽查用例正好会漏掉没人想过的组合，而那正是出错的地方。
+
+**5. 死代码会伪装成功能。** 「投影后解密」探针调的函数在整个代码库里不存在 —— 一打开
+就 AttributeError，从没跑过。搬它之前先确认它活着。
+
+---
+
+## 内核现状
+
+`backend/flops_agent/`：17 个模块，61 个导出实体。
+
+- `session.py` / `query.py` / `execution.py`（`Run`/`RunPool`/`Delivery`/`Coalescer`）
+- `runner.py`（~15 个覆写点，基类实现是能用的默认而非空占位）/ `runtime.py`
+- `agent.py`（人设 + 记忆 + 工具集 + 模型；`Memory` 协议）
+- `database.py`（**细粒度**协议 + `InMemoryDatabase` + `sync_session`）
+- `safety.py`（机制在内核，尺度在产品；`fallback_decision` 固化「审核不可用 = 要求确认」）
+- `interaction.py` / `hooks.py`（**过渡期**，钩子退役后删）/ `loop.py`（第一代循环）
+
+**已知过渡态**：`hooks.StepPlan`（`.proceed/.skip_llm/.stop`）与
+`interaction.StepPlan`（`.call_llm/.dispatch/.finish`）同名不同 API。契约只导出后者；
+转换收在 `conversation_system/flops_runner._to_step_plan` 一处。
+`test_kernel_contract.py` 的 `KNOWN_COLLISIONS` 登记着它与到期条件，另有一条测试确保
+问题解决后清单条目被清理（否则清单本身会盖住复发）。
+
+---
+
+## 未决 / 未做
+
+- **本地执行端归属**：用户 2026-07-22 明确「先不管，无论走 flops_agent 还是开发者按协议
+  自行实现都是未来的事」。今天建的 9 个执行端模块全在 `backend/tools/`（产品层）。
+- **安全层**：用户确认「现在确实没有，未来计划要加，不是今天的任务」。
+- **install_skill 编排重构**：`_flops_prepare_local_install_skill`(268) /
+  `_flops_prepare_github_skill_install`(166) 已是独立函数，缺的是内部拆解。
+- **`chat_stream` 前置 890 行**：解密、历史装载、压缩投影、模型解析等，尚无测试覆盖。
+  动它之前先补覆盖。
+- **SSE 序列化**：白皮书记为欠账 —— 内核尚无默认实现，仍在宿主侧。
+
+---
+
+## 用户的工作偏好（今天确认过的）
+
+- 提交一波 = commit + push
+- 不加 `Co-Authored-By: Claude` trailer
+- 用户可见中文文案不用「」方括号
+- 小修小补优先 amend，不堆小 commit
+- 讨论架构时不要动代码；架构要从原理含义出发，不是给现有代码改名
+- 「少跟我确认直接做」—— 但**方向性决策**（如绑定机离线要不要改投）仍要问
+- 行为变更如果只是「顺手改」，记录为已知局限，不在结构重构里夹带
