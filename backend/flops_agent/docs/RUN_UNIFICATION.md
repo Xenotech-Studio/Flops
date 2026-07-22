@@ -82,10 +82,12 @@ Flops 有一套内核没有的东西：进程重启后接着跑。涉及
    PersistingChatV2Coalescer 删除，KernelChatV2Run 只剩产品面；
 2. ✅ `Runtime.shutdown()`（同 commit）—— `interrupt_for_shutdown` 打断不终结；
    with_overrides 派生共享基座 RunPool（**监护单池**）；server 清扫钩子已换；
-3. ⬜ `Runtime.recover()` —— 启动时从 RunStore 找 interrupted → load_session +
-   start(run_id=旧) 续跑（**internal_resume 的 HTTP self-call 伪装整支退役**）。
-   依赖端点塌缩到"驱动可脱离请求上下文构造"（贡献分支 Query 化之后）；
-4. ⬜ `runs.find` 的 store 回退（替 `_chat_v2_runs` registry + `_chat_v2_get_run`）。
+3. ✅ 恢复编排非 HTTP 化（`3ba2457`）—— chat_stream 拆薄皮 + `_chatv2_execute`
+   本体（HTTP 无关）；恢复续跑/后台触发/挂起续起三处直接调本体，假 Request
+   构造器删除。内核形态的 `Runtime.recover()` 待产品 sweep 稳定后再上收
+   （现 sweep = 枚举 store interrupted → keystash peek → `_chatv2_execute`）；
+4. 🔶 `runs.find`：内核池已是运行中 run 的权威源（`8d2c4f0`）；registry 彻底
+   退役需 store 侧 "latest by conversation" 索引。
 
 宿主只剩三样：OS/进程层（uvicorn/reload/信号接线）、密钥监护（keystash
 flush/take，零知识密钥不进通用内核）、存储客户端供给。
