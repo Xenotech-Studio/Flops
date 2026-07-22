@@ -41,8 +41,8 @@
 **不要做的**：给内核 `Run` 加一个 `cancel_check` 回调参数。那会让内核凭空知道
 「打断意愿可能来自别处」这件宿主细节，而收益只是省掉产品侧十几行。
 
-**2026-07-23 修订（用户定向）：上面这条也画保守了 —— 取消整套是运行监护的一部分，
-应内核自带。** 与第 3 节修订同一逻辑：每个采用者都要手搓「跨进程打断 + 重启存活 +
+**2026-07-23 修订（用户定向，已实施 `1f5c99d`/`d6ae7fb`/`75b2a4a`）：上面这条
+也画保守了 —— 取消整套是运行监护的一部分，应内核自带。** 与第 3 节修订同一逻辑：每个采用者都要手搓「跨进程打断 + 重启存活 +
 传播到在途工具」，内核就退化成循环库。修订后的设计：
 
 1. **打断意愿持久化进 RunStore 协议**：`request_stop(run_id)` /
@@ -114,11 +114,9 @@ Flops 有一套内核没有的东西：进程重启后接着跑。涉及
    PersistingChatV2Coalescer 删除，KernelChatV2Run 只剩产品面；
 2. ✅ `Runtime.shutdown()`（同 commit）—— `interrupt_for_shutdown` 打断不终结；
    with_overrides 派生共享基座 RunPool（**监护单池**）；server 清扫钩子已换；
-3. ✅ 恢复编排非 HTTP 化（`3ba2457`，`f9f9714` 合回单函数）—— 恢复续跑/
-   后台触发/挂起续起三处直接调 `chat_stream(http_request=None)`，假 Request
-   构造器删除；传输层事实（path/client_ip/Authorization/device）None-guard
-   取内部默认。内核形态的 `Runtime.recover()` 待产品 sweep 稳定后再上收
-   （现 sweep = 枚举 store interrupted → keystash peek → chat_stream 直呼）；
+3. ✅ 恢复编排非 HTTP 化（`3ba2457`，`f9f9714` 合回单函数）；✅ **Runtime.recover()
+   已上收**（2026-07-23）：枚举/孤儿清理/mark_resuming 断路器/后台调度全在内核，
+   宿主只注入两个部署钩子（self-call 重起跑含 keystash 取钥；熔断清 active 指针）；
 4. 🔶 `runs.find`：内核池已是运行中 run 的权威源（`8d2c4f0`）；registry 彻底
    退役需 store 侧 "latest by conversation" 索引。
 
