@@ -20,10 +20,8 @@ sys.path.insert(0, os.path.join(_HERE, ".."))
 
 from conversation_system import chatv2_run as cr  # noqa: E402
 from conversation_system.chatv2_run import ChatV2Run  # noqa: E402
-from conversation_system.kernel_chatv2 import (  # noqa: E402
-    KernelChatV2Run,
-    PersistingChatV2Coalescer,
-)
+from conversation_system.kernel_chatv2 import KernelChatV2Run  # noqa: E402
+from llm_system.stream_coalescer_impl import ChatV2StreamCoalescer  # noqa: E402
 from flops_agent.execution import RunStatus  # noqa: E402
 from llm_system.stream_coalescer_impl import sse_inject_replay_cursor  # noqa: E402
 
@@ -109,10 +107,12 @@ async def _drive_legacy(chunks, *, interrupted=False):
     return run, live
 
 
-async def _drive_kernel(chunks, *, interrupted=False):
-    """新路径：KernelChatV2Run.emit 逐条 + finish；订阅者经内核队列收 Delivery。"""
+async def _drive_kernel(chunks, *, interrupted=False, store=None):
+    """新路径：KernelChatV2Run.emit 逐条 + finish；落盘走内核 RunStore 机制。"""
+    store = store if store is not None else cr.get_run_store()
     run = KernelChatV2Run(
-        "r_new", session_id="c", coalescer=PersistingChatV2Coalescer("r_new", "u", "c")
+        "r_new", session_id="c", owner_id="u",
+        coalescer=ChatV2StreamCoalescer(), store=store,
     )
     run.user_id, run.conversation_id = "u", "c"
     live = []
@@ -217,10 +217,48 @@ def test_is_active_semantics():
     print("test_is_active_semantics OK")
 
 
+def test_runtime_shutdown_sweeps_shared_pool():
+    """内核监护：派生 runtime 共享基座 RunPool；shutdown 标 interrupted + store 落标
+    + 唤醒订阅者，**不置终态**（任务由进程生命周期收走，恢复流程靠 store 标记找回）。"""
+    from flops_agent.runtime import Runtime
+    from flops_agent.runner import Runner
+    from flops_agent.session import Session
+
+    class _Idle(Runner):
+        async def loop(self):
+            while not self.run.interrupted:
+                await asyncio.sleep(0.005)
+            return RunStatus.STOPPED
+
+    async def _t():
+        store = FakeStore()
+        base = Runtime(run_class=KernelChatV2Run, run_store=store)
+        derived = base.with_overrides(runner=_Idle)
+        assert derived.runs is base.runs, "派生 runtime 必须共享基座 RunPool"
+        run = derived.start(Session("c1", owner_id="u"), None, run_id="r_sd")
+        got = []
+
+        async def _sub():
+            async for d in run.subscribe(from_cursor=0):
+                got.append(d)
+
+        sub = asyncio.create_task(_sub())
+        await asyncio.sleep(0.02)
+        swept = await base.shutdown()
+        assert swept == 1
+        assert run.interrupted and not run.done, "shutdown 只打断不终结"
+        assert ("interrupted", "r_sd") in store.marks
+        await asyncio.wait_for(sub, timeout=1.0)   # 订阅者被哨兵唤醒关流
+        await asyncio.wait_for(run.wait(), timeout=1.0)  # 驱动任务随后自行收尾
+    asyncio.run(_t())
+    print("test_runtime_shutdown_sweeps_shared_pool OK")
+
+
 if __name__ == "__main__":
     test_store_buffer_live_parity()
     test_replay_parity_at_every_cursor()
     test_interrupted_mark_parity()
     test_from_redis_readonly_replay()
     test_is_active_semantics()
+    test_runtime_shutdown_sweeps_shared_pool()
     print("ALL OK")

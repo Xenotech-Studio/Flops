@@ -46,11 +46,12 @@ from common.terminal_normalize import (
     normalize_tool_result_terminal_fields,
 )
 from conversation_system.chatv2_state import ChatV2RunMeta, ChatV2RunStore
-from llm_system.stream_coalescer import sse_inject_replay_cursor
+from llm_system.stream_coalescer import ChatV2StreamCoalescer, sse_inject_replay_cursor
 from conversation_system.chatv2_run import set_run_store as _set_chatv2_run_store
 # Run 统一第 6 步起：chat_v2 的执行/投递由内核 Run 承载，_ChatV2Run 绑定到内核子类
 #（外围 registry / abort / sanitize / shutdown 清扫的属性面保持兼容）。
-from conversation_system.kernel_chatv2 import KernelChatV2Run as _ChatV2Run, PersistingChatV2Coalescer
+# 落盘走内核 RunStore 机制（runtime.run_store = ChatV2RunStore，startup 接线）。
+from conversation_system.kernel_chatv2 import KernelChatV2Run as _ChatV2Run
 from flops_agent.runtime import Runtime as _KernelRuntime
 from flops_agent.runner import Runner as _KernelRunner
 from flops_agent.execution import RunStatus as _KernelRunStatus
@@ -4134,6 +4135,9 @@ def startup_event():
     )
     # chat_v2 基座 runtime 接上 Database：chat_stream 前奏经 runtime.load_session 装载会话。
     _chatv2_kernel_runtime.database = _kernel_database
+    # 接上 RunStore（同一 ChatV2RunStore 实例）：run 日志/终态持久化由内核机制承担
+    #（构造 create_run、emit 落段、finish/interrupt 落标），产品不再自己 tee。
+    _chatv2_kernel_runtime.run_store = _chatv2_store
     # 屏蔽部分路径的 Uvicorn 访问日志（local_executor 心跳、/api/llm/v1 LiteLLM 网关等）
     uvicorn_access = logging.getLogger("uvicorn.access")
     uvicorn_access.addFilter(_SuppressNoisyUvicornAccessLog())
@@ -4854,40 +4858,20 @@ async def _shutdown_chatv2_mark_interrupted():
     不同于用户主动 cancel：不写「[用户手动打断回复]」、不动 messages，对用户透明。
     """
     log = logging.getLogger(__name__)
-    awakened = 0
-    run_ids: List[str] = []
     # flush#2（可靠兜底）：lifespan shutdown 钩子确定会在 --reload 下执行（它写 interrupted_by_reload
     # 标记，实测必跑）。即便它在 task cancel 之后才跑也无妨——_inflight_run_keys 是模块内存、worker
     # finally 在 cancel 路径会跳过 pop，故登记仍在，能在这里 flush 进 keystash 供新进程 recovery take。
+    # 密钥监护是宿主部署事实，留在这里；run 清扫（标 interrupted + store 落标 + 唤醒订阅者）
+    # 已是内核机制（Runtime.shutdown，派生 runtime 共享同一 RunPool）。
     _keystash_flush_inflight("lifespan-shutdown")
+    swept = 0
     try:
-        if _chatv2_store is None:
-            return
-        async with _chat_v2_lock:
-            runs_snapshot = [r for r in _chat_v2_runs.values() if not r.done]
-            for r in runs_snapshot:
-                r.interrupted = True
-        run_ids = [r.run_id for r in runs_snapshot]
-        # 兜底：v2_reload_pending 已由 SIGTERM signal wrapper 在 ASGI cancel 之前推给 client。
-        # 这里 push None 仅作为兜底，确保 subscribe_stream 没看到 shutdown event 时也能正常关。
-        for r in runs_snapshot:
-            for q in list(r.subscribers):
-                try:
-                    q.put_nowait(None)
-                    awakened += 1
-                except Exception:
-                    pass
-        for rid in run_ids:
-            try:
-                _chatv2_store.mark_interrupted(rid)
-            except Exception:
-                log.exception("chatv2 shutdown: mark_interrupted failed run_id=%s", rid)
+        swept = await _chatv2_kernel_runtime.shutdown()
+    except Exception:
+        log.exception("chatv2 shutdown: runtime.shutdown failed")
     finally:
-        if run_ids:
-            log.info(
-                "chatv2 shutdown: %d run(s) interrupted_by_reload, woke %d residual subscriber(s)",
-                len(run_ids), awakened,
-            )
+        if swept:
+            log.info("chatv2 shutdown: %d run(s) interrupted_by_reload（内核清扫）", swept)
         else:
             log.info("chatv2 shutdown: no in-flight run to interrupt")
 
@@ -13966,7 +13950,7 @@ async def chat_stream(
                     tts_synth=_tts_synth,
                     teardown=_pipe_teardown,
                 ),
-                coalescer=lambda: PersistingChatV2Coalescer(run_id, user_id, conversation_id),
+                coalescer=ChatV2StreamCoalescer,  # 落盘由内核 RunStore 机制承担，合并器回归纯合并
             )
             async with _chat_v2_lock:
                 # start() 内无 await：Run 构造（含 coalescer 工厂的 create_run 落盘）与
