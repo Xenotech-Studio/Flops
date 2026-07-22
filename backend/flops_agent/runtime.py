@@ -59,6 +59,7 @@ class Runtime:
         runner: Optional[Type[Runner]] = None,
         coalescer: Optional[Any] = None,
         session_class: Optional[Type[Session]] = None,
+        run_class: Optional[Type[Run]] = None,
         model: Optional[str] = None,
         max_steps: int = -1,
         **completion_kwargs: Any,
@@ -71,6 +72,7 @@ class Runtime:
         self.runner: Type[Runner] = runner or Runner
         self.coalescer = coalescer
         self.session_class: Type[Session] = session_class or Session
+        self.run_class: Type[Run] = run_class or Run
         self.model = model
         self.max_steps = max_steps
         self.completion_kwargs = completion_kwargs
@@ -159,7 +161,9 @@ class Runtime:
         ``query`` 省略 = 从会话现状接着跑（「重新生成」与「续写」都走这条 ——
         二者的差别由会话状态决定，不需要声明）。
         """
-        run = Run(
+        # run_class 与 session_class 同款注入点：宿主的 Run 子类可携带自己的
+        # 持久化 / 生命周期字段（跨进程重连、店内标记），内核只认基类协议。
+        run = self.run_class(
             run_id or uuid.uuid4().hex,
             session_id=session.session_id,
             coalescer=self._new_coalescer(),
@@ -218,6 +222,7 @@ class Runtime:
             "llm": self.llm, "tools": self.tools, "database": self.database,
             "executor": self.executor, "runner": self.runner,
             "coalescer": self.coalescer, "session_class": self.session_class,
+            "run_class": self.run_class,
             "model": self.model, "max_steps": self.max_steps,
             **self.completion_kwargs,
         }
