@@ -26,7 +26,7 @@ import re
 import shlex
 import inspect
 from flops_agent import events as _ev
-from conversation_system.flops_runner import FlopsRunner
+from conversation_system.flops_runner import FlopsRunner, CHAT_INTERRUPT_MARK
 from flops_agent.context import AgentContext
 from flops_agent.hooks import (
     AgentHooks, NoOpHooks, ToolGate, ToolAction,
@@ -2527,7 +2527,9 @@ class _FlopsToolExecutor:
 _flops_tool_executor = _FlopsToolExecutor()
 
 # 与前端手动停止文案一致（须与 generate_response 内同名闭包常量保持一致）。
-_CHAT_INTERRUPT_MARK = "[用户手动打断回复]"
+# 唯一定义点在 conversation_system.flops_runner（continue_agent 剥离逻辑按字面匹配，
+# 两处字面量不许漂移）；此处仅保留旧名引用。
+_CHAT_INTERRUPT_MARK = CHAT_INTERRUPT_MARK
 
 
 class _FlopsAgentHooks(NoOpHooks):
@@ -2668,123 +2670,10 @@ class _FlopsAgentHooks(NoOpHooks):
                     }
         return result
 
-    # ── lifecycle: tool dispatch frames (tool_start / tool_call_done) ──
-    async def on_tool_executing(self, call, idx, ctx) -> None:
-        """Emit the product tool_start frame + the stream-open ToolResultDelta.
-
-        1:1 with the inline frames the loop yields right after ToolExecuting,
-        before streaming: ProductEvent('tool_start', ...) then
-        ToolResultDelta(idx, {'set': {}}).  Surfaced via ctx.emit (drained by the
-        loop).  Pure addition — not yet wired.
-        """
-        tool_name = call.function.name
-        tool_args_text = ctx.scratch.get("tool_args_text")
-        if tool_args_text is None:
-            _ta = getattr(call.function, "arguments", "")
-            tool_args_text = _ta if isinstance(_ta, str) else json.dumps(_ta, ensure_ascii=False)
-        await ctx.emit(_ev.ProductEvent('tool_start', {
-            'type': 'tool_start', 'tool_name': tool_name,
-            'arguments': tool_args_text, 'index': idx,
-        }))
-        await ctx.emit(_ev.ToolResultDelta(idx, {'set': {}}))
-
-    async def on_tool_result(self, call, result, idx, ctx) -> None:
-        """Emit tool_call_done, then the CoWriter / CoPlanner layout frames.
-
-        1:1 with the inline yields after a tool result: tool_call_done, then
-        cowriter_layout (after a FlowDoc tool) / coplanner_layout (after a
-        FlowTask tool) when the layout helper returns a non-empty event.  Pure
-        addition — not yet wired."""
-        _ok = not (isinstance(result, dict) and result.get("error"))
-        await ctx.emit(_ev.ProductEvent('tool_call_done', {
-            'type': 'tool_call_done', 'index': idx, 'success': _ok,
-        }))
-        conversation = ctx.scratch.get("conversation") or {}
-        tool_name = call.function.name
-        parsed_tool_args = ctx.scratch.get("parsed_tool_args")
-        _cowriter = apply_cowriter_layout_after_flowdoc_tool(
-            conversation, ctx.conversation_id, tool_name, parsed_tool_args, result
-        )
-        if _cowriter:
-            await ctx.emit(_ev.ProductEvent('cowriter_layout', _cowriter, ensure_ascii=False))
-        _coplanner = apply_coplanner_layout_after_flowtask_tool(
-            conversation, ctx.conversation_id, tool_name, parsed_tool_args, result
-        )
-        if _coplanner:
-            await ctx.emit(_ev.ProductEvent('coplanner_layout', _coplanner, ensure_ascii=False))
-
-    # ── lifecycle: telemetry & layout (entry / per-step / usage) ──
-    async def on_loop_start(self, ctx) -> None:
-        """Entry frame: context_projection_l1 (when the loop staged it).
-
-        1:1 with the inline entry yield.  Pure addition — not yet wired."""
-        _proj_l1 = ctx.scratch.get("context_projection_l1")
-        if _proj_l1 is not None:
-            await ctx.emit(_ev.ProductEvent('context_projection_l1', {
-                'type': 'context_projection_l1', 'conversation_id': ctx.conversation_id,
-                'context_projection_l1': _proj_l1,
-            }, ensure_ascii=False))
-
-    async def on_step_end(self, ctx) -> None:
-        """After all tools this step: history_revision (when a tool step saved)
-        + vision-inject (append the staged isMeta image_url user message).
-
-        history_revision is 1:1 with the inline post-tool-step-save yield; the
-        vision message is a staged mutation (no SSE frame).  Pure addition."""
-        if ctx.scratch.get("had_tools"):
-            conversation = ctx.scratch.get("conversation") or {}
-            _hr = _prepare_history_revision_sse_after_tool_step_save(ctx.conversation_id, conversation)
-            if _hr:
-                await ctx.emit(_ev.ProductEvent('history_revision', _hr, ensure_ascii=False))
-        _vis = ctx.scratch.get("vision_inject_message")
-        if _vis is not None:
-            ctx.messages.append(_vis)
-            ctx.llm_messages.append(_vis)
-            ctx.scratch["vision_inject_message"] = None
-
-    async def on_loop_end(self, ctx) -> None:
-        """Emit usage before the terminal frame (1:1 with the inline post-loop
-        usage yield).  Pure addition — not yet wired."""
-        final_conversation = (ctx.scratch.get("final_conversation")
-                              or ctx.scratch.get("conversation") or {})
-        try:
-            _us = final_conversation.get("usage_stats")
-        except Exception:
-            _us = None
-        if _us:
-            _ur_last = None
-            try:
-                _ur_list = final_conversation.get("usage_runs")
-                if isinstance(_ur_list, list) and _ur_list:
-                    _ur_last = _ur_list[-1]
-            except Exception:
-                _ur_last = None
-            await ctx.emit(_ev.ProductEvent('usage', {
-                'type': 'usage', 'usage_stats': _us, 'usage_run': _ur_last,
-                'conversation_id': ctx.conversation_id,
-            }))
-
-    async def on_event(self, event, ctx):
-        """Pass stream events through, emitting the streaming timing frames at
-        the first substantive chunk / first text (when the loop has staged the
-        timing dicts in ctx.scratch).  1:1 with the inline step_timings_stream /
-        step_timings_final yields.  Pure addition — not yet wired."""
-        s = ctx.scratch
-        tname = type(event).__name__
-        if tname in ("TextDelta", "ReasoningDelta", "ToolCallStarted", "ToolCallArgsDelta"):
-            if not s.get("_timing_stream_emitted") and s.get("timings_stream") is not None:
-                s["_timing_stream_emitted"] = True
-                await ctx.emit(_ev.ProductEvent('step_timings_stream', {
-                    'type': 'step_timings_stream', 'conversation_id': ctx.conversation_id,
-                    'run_id': s.get("chat_run_id", ""), 'timings': s["timings_stream"],
-                }))
-        if tname == "TextDelta" and not s.get("_timing_final_emitted") and s.get("timings_final") is not None:
-            s["_timing_final_emitted"] = True
-            await ctx.emit(_ev.ProductEvent('step_timings_final', {
-                'type': 'step_timings_final', 'conversation_id': ctx.conversation_id,
-                'run_id': s.get("chat_run_id", ""), 'timings': s["timings_final"],
-            }))
-        return event
+    # （on_tool_executing / on_tool_result / on_loop_start / on_loop_end /
+    #   on_event / on_cancelled 已迁入 conversation_system.flops_runner 的 _h_*；
+    #   on_step_end 的基类版是死代码直接删除 —— _FlopsRunHooks.on_step_end 从不调
+    #   super，vision_inject_message 亦无生产写入点。）
 
     # ── lifecycle: after_execute (block-wait / suspend interaction) ──
     async def _block_wait(self, ctx, kind):
@@ -3373,23 +3262,6 @@ class _FlopsAgentHooks(NoOpHooks):
                 return TurnDecision.keep_going()
 
         return TurnDecision.auto()
-
-    # ── lifecycle: on_cancelled (interrupt collateral) ──
-    async def on_cancelled(self, ctx) -> None:
-        """Cancel collateral: append the interrupt mark + persist the snapshot.
-
-        1:1 with the step-top cancel block: append a '[用户手动打断回复]' assistant
-        turn to messages + llm_messages, then persist via
-        run_hooks.persist_after_interrupt (the loop yields the Cancelled event
-        and returns).  conversation + run_hooks come from ctx.scratch.  Pure
-        addition — not yet wired.
-        """
-        run_hooks = ctx.scratch.get("run_hooks")
-        conversation = ctx.scratch.get("conversation", {})
-        ctx.messages.append({"role": "assistant", "content": _CHAT_INTERRUPT_MARK})
-        ctx.llm_messages.append({"role": "assistant", "content": _CHAT_INTERRUPT_MARK})
-        if run_hooks is not None:
-            run_hooks.persist_after_interrupt(conversation, ctx.messages)
 
     # ── lifecycle: before_step (Phase-5.C resume + auto-bridges) ──
     @staticmethod

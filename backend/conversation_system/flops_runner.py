@@ -86,8 +86,17 @@ from flops_agent.loop import (
     _result_to_content,
     _tc_to_openai,
 )
+from llm_system.cowriter_layout import (
+    apply_coplanner_layout_after_flowtask_tool,
+    apply_cowriter_layout_after_flowdoc_tool,
+)
 
 logger = logging.getLogger(__name__)
+
+# 手动打断时补进历史的 assistant 尾注。**唯一定义点**（server.py 的
+# _CHAT_INTERRUPT_MARK 引用本常量）：continue_agent 的剥离逻辑按字面匹配它，
+# 两处字面量一旦漂移，打断痕迹就剥不掉。
+CHAT_INTERRUPT_MARK = "[用户手动打断回复]"
 
 
 class _HookContext:
@@ -313,6 +322,47 @@ class FlopsRunner(Runner):
             s["bridge_subagent_ctx"] = None
         return result
 
+    async def _h_on_loop_start(self, ctx) -> None:
+        """入场帧：context_projection_l1（循环侧 staged 时）。"""
+        _proj_l1 = ctx.scratch.get("context_projection_l1")
+        if _proj_l1 is not None:
+            await ctx.emit(_ev.ProductEvent('context_projection_l1', {
+                'type': 'context_projection_l1', 'conversation_id': ctx.conversation_id,
+                'context_projection_l1': _proj_l1,
+            }, ensure_ascii=False))
+
+    async def _h_on_event(self, event, ctx):
+        """流事件透传，在首个实质 chunk / 首个正文处发流式计时帧。"""
+        s = ctx.scratch
+        tname = type(event).__name__
+        if tname in ("TextDelta", "ReasoningDelta", "ToolCallStarted", "ToolCallArgsDelta"):
+            if not s.get("_timing_stream_emitted") and s.get("timings_stream") is not None:
+                s["_timing_stream_emitted"] = True
+                await ctx.emit(_ev.ProductEvent('step_timings_stream', {
+                    'type': 'step_timings_stream', 'conversation_id': ctx.conversation_id,
+                    'run_id': s.get("chat_run_id", ""), 'timings': s["timings_stream"],
+                }))
+        if tname == "TextDelta" and not s.get("_timing_final_emitted") and s.get("timings_final") is not None:
+            s["_timing_final_emitted"] = True
+            await ctx.emit(_ev.ProductEvent('step_timings_final', {
+                'type': 'step_timings_final', 'conversation_id': ctx.conversation_id,
+                'run_id': s.get("chat_run_id", ""), 'timings': s["timings_final"],
+            }))
+        return event
+
+    async def _h_on_tool_executing(self, call, idx, ctx) -> None:
+        """产品 tool_start 帧 + 流打开 ToolResultDelta（紧随 ToolExecuting 之后）。"""
+        tool_name = call.function.name
+        tool_args_text = ctx.scratch.get("tool_args_text")
+        if tool_args_text is None:
+            _ta = getattr(call.function, "arguments", "")
+            tool_args_text = _ta if isinstance(_ta, str) else json.dumps(_ta, ensure_ascii=False)
+        await ctx.emit(_ev.ProductEvent('tool_start', {
+            'type': 'tool_start', 'tool_name': tool_name,
+            'arguments': tool_args_text, 'index': idx,
+        }))
+        await ctx.emit(_ev.ToolResultDelta(idx, {'set': {}}))
+
     async def _h_on_chunk(self, chunk, ctx) -> None:
         """原始 chunk：计时打点 / usage 捕获 / 正文累积 / TTS 喂流。"""
         s = ctx.scratch
@@ -518,8 +568,24 @@ class FlopsRunner(Runner):
         }
 
     async def _h_on_tool_result(self, call, result, idx, ctx) -> None:
-        """tool_call_done + 布局帧（帧发射层）→ per-slot 副作用 → 槽位推进。"""
-        await self.hooks.on_tool_result(call, result, idx, ctx)
+        """tool_call_done + CoWriter/CoPlanner 布局帧 → per-slot 副作用 → 槽位推进。"""
+        _ok = not (isinstance(result, dict) and result.get("error"))
+        await ctx.emit(_ev.ProductEvent('tool_call_done', {
+            'type': 'tool_call_done', 'index': idx, 'success': _ok,
+        }))
+        conversation = ctx.scratch.get("conversation") or {}
+        tool_name = call.function.name
+        parsed_tool_args = ctx.scratch.get("parsed_tool_args")
+        _cowriter = apply_cowriter_layout_after_flowdoc_tool(
+            conversation, ctx.conversation_id, tool_name, parsed_tool_args, result
+        )
+        if _cowriter:
+            await ctx.emit(_ev.ProductEvent('cowriter_layout', _cowriter, ensure_ascii=False))
+        _coplanner = apply_coplanner_layout_after_flowtask_tool(
+            conversation, ctx.conversation_id, tool_name, parsed_tool_args, result
+        )
+        if _coplanner:
+            await ctx.emit(_ev.ProductEvent('coplanner_layout', _coplanner, ensure_ascii=False))
         post = ctx.scratch.get("post_tool_slot")
         if post is not None:
             post(call.function.name, result)
@@ -563,14 +629,37 @@ class FlopsRunner(Runner):
         ):
             snap()
             return
-        await self.hooks.on_cancelled(ctx)
+        # 步顶干净态：补打断尾注 + 落库（原基类 on_cancelled 体）
+        run_hooks = s.get("run_hooks")
+        conversation = s.get("conversation", {})
+        ctx.messages.append({"role": "assistant", "content": CHAT_INTERRUPT_MARK})
+        ctx.llm_messages.append({"role": "assistant", "content": CHAT_INTERRUPT_MARK})
+        if run_hooks is not None:
+            run_hooks.persist_after_interrupt(conversation, ctx.messages)
 
     async def _h_on_loop_end(self, ctx) -> None:
-        """run 收尾：最终落库/usage_runs/标题 agent（闭包）→ 帧发射层 usage 帧。"""
+        """run 收尾：最终落库/usage_runs/标题 agent（闭包）→ usage 帧（终帧之前）。"""
         fin = ctx.scratch.get("finish_run")
         if fin is not None:
             await fin()
-        await self.hooks.on_loop_end(ctx)
+        final_conversation = (ctx.scratch.get("final_conversation")
+                              or ctx.scratch.get("conversation") or {})
+        try:
+            _us = final_conversation.get("usage_stats")
+        except Exception:
+            _us = None
+        if _us:
+            _ur_last = None
+            try:
+                _ur_list = final_conversation.get("usage_runs")
+                if isinstance(_ur_list, list) and _ur_list:
+                    _ur_last = _ur_list[-1]
+            except Exception:
+                _ur_last = None
+            await ctx.emit(_ev.ProductEvent('usage', {
+                'type': 'usage', 'usage_stats': _us, 'usage_run': _ur_last,
+                'conversation_id': ctx.conversation_id,
+            }))
 
     # ── 过渡期主循环（Run 统一第 8 步第一刀）────────────────────────────────
     #
@@ -605,7 +694,7 @@ class FlopsRunner(Runner):
                 llm_messages.append(msg)
 
         # loop-start seam（产品：context_projection_l1 / 标题入场帧）
-        await _hook(hooks, "on_loop_start")(ctx)
+        await self._h_on_loop_start(ctx)
         for event in ctx.drain_events():
             yield event
 
@@ -646,7 +735,6 @@ class FlopsRunner(Runner):
 
                 # 2) 流解析为结构化事件（产品可改写）
                 acc = _StreamAccumulator()
-                on_event = _hook(hooks, "on_event")
                 async for chunk in stream:
                     # raw-chunk seam：usage / finish_reason / 供应商私有字段 + 延迟打点
                     await self._h_on_chunk(chunk, ctx)
@@ -658,7 +746,7 @@ class FlopsRunner(Runner):
                         yield _ev.Cancelled()
                         return
                     for event in acc.feed(chunk):
-                        event = await on_event(event, ctx)
+                        event = await self._h_on_event(event, ctx)
                         # 先 drain 再发流事件：钩子见到 delta 时 staged 的帧
                         #（如首 token 计时）逻辑上先于它
                         for e in ctx.drain_events():
@@ -719,7 +807,7 @@ class FlopsRunner(Runner):
                     run_call = gate.effective_call or call
                     yield _ev.ToolExecuting(idx)
                     # dispatch-start 帧（产品 tool_start / 流打开标记）
-                    await _hook(hooks, "on_tool_executing")(run_call, idx, ctx)
+                    await self._h_on_tool_executing(run_call, idx, ctx)
                     for event in ctx.drain_events():
                         yield event
                     # 流式派发：执行器可经 ctx.stream_sink(delta) 增量输出，

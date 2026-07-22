@@ -81,6 +81,21 @@ def _ctx(**scratch):
     return c
 
 
+# ── 已迁入 FlopsRunner 的钩子体：直接测真模块（可 import，无需 AST 抽取）────
+import conversation_system.flops_runner as _frmod  # noqa: E402
+from conversation_system.flops_runner import FlopsRunner  # noqa: E402
+
+
+def _mk_runner():
+    """裸 FlopsRunner（绕过 __init__）：被测的 _h_* 帧发射方法只用 ctx，不触
+    runtime/session/run。"""
+    r = FlopsRunner.__new__(FlopsRunner)
+    r.hooks = None
+    r.scratch = {}
+    r.request_id = "r1"
+    return r
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 #  finalize
 # ─────────────────────────────────────────────────────────────────────────────
@@ -289,12 +304,11 @@ def test_on_turn_end_no_work_is_auto():
 # ─────────────────────────────────────────────────────────────────────────────
 
 def test_on_cancelled_appends_mark_and_persists():
-    _stub(_CHAT_INTERRUPT_MARK="[用户手动打断回复]")
-    hooks = _FlopsAgentHooks()
+    r = _mk_runner()
     run_hooks = MagicMock()
     conv = {"id": "c1"}
     ctx = _ctx(run_hooks=run_hooks, conversation=conv)
-    _run(hooks.on_cancelled(ctx))
+    _run(r._h_on_cancelled(ctx))
     assert ctx.messages == [{"role": "assistant", "content": "[用户手动打断回复]"}]
     assert ctx.llm_messages == [{"role": "assistant", "content": "[用户手动打断回复]"}]
     run_hooks.persist_after_interrupt.assert_called_once_with(conv, ctx.messages)
@@ -302,12 +316,22 @@ def test_on_cancelled_appends_mark_and_persists():
 
 
 def test_on_cancelled_noop_persist_without_run_hooks():
-    _stub(_CHAT_INTERRUPT_MARK="[用户手动打断回复]")
-    hooks = _FlopsAgentHooks()
+    r = _mk_runner()
     ctx = _ctx()  # no run_hooks
-    _run(hooks.on_cancelled(ctx))  # marks appended, no persist, no crash
+    _run(r._h_on_cancelled(ctx))  # marks appended, no persist, no crash
     assert len(ctx.messages) == 1 and len(ctx.llm_messages) == 1
     print("test_on_cancelled_noop_persist_without_run_hooks OK")
+
+
+def test_on_cancelled_prefers_cancel_snapshot_when_mid_stream():
+    """流中被打断（有已累积正文）→ 走 persist_cancel_snapshot，不补打断尾注。"""
+    r = _mk_runner()
+    called = {"n": 0}
+    ctx = _ctx(persist_cancel_snapshot=lambda: called.__setitem__("n", called["n"] + 1),
+               assistant_message="半截")
+    _run(r._h_on_cancelled(ctx))
+    assert called["n"] == 1 and ctx.messages == []
+    print("test_on_cancelled_prefers_cancel_snapshot_when_mid_stream OK")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -385,10 +409,10 @@ def test_before_step_phase5c_resume():
 # ─────────────────────────────────────────────────────────────────────────────
 
 def test_on_tool_executing_emits_tool_start_and_stream_open():
-    hooks = _FlopsAgentHooks()
+    r = _mk_runner()
     call = _SN(id="c1", function=_SN(name="local_exec_command", arguments='{"command":"ls"}'))
     ctx = _ctx(tool_args_text='{"command":"ls"}')
-    _run(hooks.on_tool_executing(call, 2, ctx))
+    _run(r._h_on_tool_executing(call, 2, ctx))
     evs = ctx.drain_events()
     assert len(evs) == 2
     assert evs[0].kind == "tool_start"
@@ -400,15 +424,17 @@ def test_on_tool_executing_emits_tool_start_and_stream_open():
 
 
 def test_on_tool_result_emits_tool_call_done():
-    hooks = _FlopsAgentHooks()
+    _frmod.apply_cowriter_layout_after_flowdoc_tool = lambda *a: None
+    _frmod.apply_coplanner_layout_after_flowtask_tool = lambda *a: None
+    r = _mk_runner()
     call = _SN(id="c1", function=_SN(name="t", arguments="{}"))
     ctx = _ctx()
-    _run(hooks.on_tool_result(call, {"ok": True}, 2, ctx))
+    _run(r._h_on_tool_result(call, {"ok": True}, 2, ctx))
     ev = ctx.drain_events()[0]
     assert ev.kind == "tool_call_done"
     assert ev.payload == {"type": "tool_call_done", "index": 2, "success": True}
     ctx2 = _ctx()
-    _run(hooks.on_tool_result(call, {"error": "boom"}, 3, ctx2))  # error → success False
+    _run(r._h_on_tool_result(call, {"error": "boom"}, 3, ctx2))  # error → success False
     assert ctx2.drain_events()[0].payload == {"type": "tool_call_done", "index": 3, "success": False}
     print("test_on_tool_result_emits_tool_call_done OK")
 
@@ -419,56 +445,46 @@ def test_on_tool_result_emits_tool_call_done():
 # ─────────────────────────────────────────────────────────────────────────────
 
 def test_on_loop_start_emits_context_projection():
-    hooks = _FlopsAgentHooks()
+    r = _mk_runner()
     ctx = _ctx(context_projection_l1={"a": 1})
-    _run(hooks.on_loop_start(ctx))
+    _run(r._h_on_loop_start(ctx))
     ev = ctx.drain_events()[0]
     assert ev.kind == "context_projection_l1"
     assert ev.payload == {"type": "context_projection_l1", "conversation_id": "c1",
                           "context_projection_l1": {"a": 1}}
     ctx2 = _ctx()  # nothing staged → no frame
-    _run(hooks.on_loop_start(ctx2))
+    _run(r._h_on_loop_start(ctx2))
     assert ctx2.drain_events() == []
     print("test_on_loop_start_emits_context_projection OK")
 
 
 def test_on_loop_end_emits_usage():
-    hooks = _FlopsAgentHooks()
+    r = _mk_runner()
     ctx = _ctx(final_conversation={"usage_stats": {"tokens": 10}, "usage_runs": [{"r": 1}]})
-    _run(hooks.on_loop_end(ctx))
+    _run(r._h_on_loop_end(ctx))
     ev = ctx.drain_events()[0]
     assert ev.kind == "usage"
     assert ev.payload == {"type": "usage", "usage_stats": {"tokens": 10},
                           "usage_run": {"r": 1}, "conversation_id": "c1"}
     ctx2 = _ctx(final_conversation={})  # no usage_stats → no frame
-    _run(hooks.on_loop_end(ctx2))
+    _run(r._h_on_loop_end(ctx2))
     assert ctx2.drain_events() == []
     print("test_on_loop_end_emits_usage OK")
 
 
-def test_on_step_end_history_revision_and_vision():
-    _stub(_prepare_history_revision_sse_after_tool_step_save=lambda cid, conv: {"type": "history_revision", "rev": 5})
-    hooks = _FlopsAgentHooks()
-    vis = {"role": "user", "content": "[image]", "isMeta": True}
-    ctx = _ctx(had_tools=True, conversation={"x": 1}, vision_inject_message=vis)
-    _run(hooks.on_step_end(ctx))
-    ev = ctx.drain_events()[0]
-    assert ev.kind == "history_revision" and ev.payload == {"type": "history_revision", "rev": 5}
-    assert ctx.messages == [vis] and ctx.llm_messages == [vis]
-    assert ctx.scratch["vision_inject_message"] is None
-    ctx2 = _ctx(had_tools=False)  # no tool step → no history_revision
-    _run(hooks.on_step_end(ctx2))
-    assert ctx2.drain_events() == []
-    print("test_on_step_end_history_revision_and_vision OK")
+# （test_on_step_end_history_revision_and_vision 已删：基类 on_step_end 是死代码
+#   —— _FlopsRunHooks.on_step_end 从不调 super、vision_inject_message 无生产写入点，
+#   随方法一并移除。生产路径的步收尾语义由 FlopsRunner._h_on_step_end 承担，
+#   经 finish_tool_step 闭包驱动，由 golden 端到端覆盖。）
 
 
 def test_on_tool_result_emits_layout_frames():
-    _stub(apply_cowriter_layout_after_flowdoc_tool=lambda *a: {"type": "cowriter_layout", "cw": 1},
-          apply_coplanner_layout_after_flowtask_tool=lambda *a: None)
-    hooks = _FlopsAgentHooks()
+    _frmod.apply_cowriter_layout_after_flowdoc_tool = lambda *a: {"type": "cowriter_layout", "cw": 1}
+    _frmod.apply_coplanner_layout_after_flowtask_tool = lambda *a: None
+    r = _mk_runner()
     call = _SN(id="c1", function=_SN(name="doc_read", arguments="{}"))
     ctx = _ctx(conversation={}, parsed_tool_args={})
-    _run(hooks.on_tool_result(call, {"ok": True}, 0, ctx))
+    _run(r._h_on_tool_result(call, {"ok": True}, 0, ctx))
     evs = ctx.drain_events()
     assert [e.kind for e in evs] == ["tool_call_done", "cowriter_layout"]  # coplanner None → skipped
     assert evs[1].payload == {"type": "cowriter_layout", "cw": 1}
@@ -492,12 +508,12 @@ def test_build_request_emits_step_timings():
 
 
 def test_on_event_emits_streaming_timing():
-    hooks = _FlopsAgentHooks()
+    runner = _mk_runner()
     ctx = _ctx(chat_run_id="run1", timings_stream={"s": 1}, timings_final={"f": 2})
-    r = _run(hooks.on_event(_ev.ReasoningDelta("x"), ctx))
+    r = _run(runner._h_on_event(_ev.ReasoningDelta("x"), ctx))
     assert type(r).__name__ == "ReasoningDelta"  # passthrough
     assert [e.kind for e in ctx.drain_events()] == ["step_timings_stream"]
-    _run(hooks.on_event(_ev.TextDelta("hi"), ctx))  # first text → final
+    _run(runner._h_on_event(_ev.TextDelta("hi"), ctx))  # first text → final
     assert [e.kind for e in ctx.drain_events()] == ["step_timings_final"]
     print("test_on_event_emits_streaming_timing OK")
 
