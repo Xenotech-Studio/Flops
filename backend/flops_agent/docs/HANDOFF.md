@@ -96,7 +96,9 @@
         prompts 两常量、misc 归位。**工厂本体已移入 flops_runner**（25 模块
         import 按 server 原绑定自动解析；store=get_run_store、侧栏刷新 setter）。
       - 🔶 闭包溶解进行中：Phase A（`1d2a40a`）14 驱动闭包挂 `runner.drv_*`；
-        `_chatv2_execute` 闭包拆解（`17d5dae`）——wire 剥离三件套/SSE builder/
+        chat 端点闭包拆解（`17d5dae`；曾短拆皮/体两函数，用户定界无意义，
+        `f9f9714` 合回单 `chat_stream`，内部起 run 直呼传 http_request=None
+        + x_flops_device_id=None）——wire 剥离三件套/SSE builder/
         metadata 格式化归模块（6 工厂参消失）、assistant/try_continue 真捕获
         迁工厂、计时四闭包 → `RunTimeline` 对象。generate_response 只剩
         pre-loop 帧 + 循环驱动 + 错误归类。
