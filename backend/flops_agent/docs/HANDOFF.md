@@ -125,9 +125,14 @@
         `_generate_events` 顶部；两个估算器随迁（server 回导）；hooks 晚绑定
         ref 机制退役；attach 再收 9 参。**有意语义变化**：装配移入 run 驱动
         任务，SSE 流先建立、硬上限压缩排空在流内进行。chat_stream 342 行。
-        **剩**：scratch 残余三键（dispatch 适配器）、`run_events` 内层 pull
-        循环换基类 loop（现在 loop() 包着 run_events 双层循环，收敛为一层是
-        ChatV2Run 类退役的前置）。
+      - ✅ scratch 归零（`3664867`）：_FlopsExecAdapter 收编为
+        `_execute_tool_slot`，最后三键溶 self；97 键全部类型化。
+      - ✅ 历史 ChatV2Run 类退役：行为快照冻结为 LEGACY_* 字面量基准，
+        chatv2_run.py 只剩 run store 注入点。第 9 步删除清单全清。
+        **剩（收尾）**：run_events 仍是 loop() 内的 pull 生成器（三层生成器链：
+        loop→sse_serialize→_generate_events→run_events）——可选的最后收敛是把
+        步循环改 emit-native、_generate_events 融入 drive 流程；以及 legacy
+        直连出口（非 chat_v2 老客户端）待 min-version 网关淘汰后删除。
       - ✅ 周边收编（`f1ca0f2`）：chat_stream 885→667 行 —— 密钥解包整段 →
         `request_keys.unwrap_request_keys`；flowdoc 凭证/client_context 两段
         meta patch → store；入口 drain → task_events；SSE 出口三处 →
