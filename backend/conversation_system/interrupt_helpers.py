@@ -203,3 +203,61 @@ async def apply_resume_user_interaction(
         out.ui_result = _ui_result
 
     return out
+
+
+# ── 挂起/恢复用户输入标记（PUI）────────────────────────────────────────────
+# 统一驱动敏感确认 + ask_user_question 的"挂起本轮 → 事后续起"。标记键独立于会话
+# meta，避免与会话并发写互相 clobber；只承载 resume 检测所需的定位信息。
+# 原 server.py PUI 原语，随 staging 助手迁移搬家；redis 经 app_state 活取。
+import json as _json
+import logging as _logging
+from typing import Any as _Any, Dict as _Dict, Optional as _Optional
+
+import app_state as _app_state
+from tools.tool_defs import SUSPENDED_USER_INPUT_TTL_SECONDS as _PUI_TTL
+
+
+def pending_user_interaction_key(user_id: str, conversation_id: str) -> str:
+    return f"pending_user_interaction:{user_id}:{conversation_id}"
+
+
+def set_pending_user_interaction(user_id: str, conversation_id: str, marker: _Dict[str, _Any]) -> None:
+    """挂起本轮时落'待用户回应'标记。marker 至少含：kind / interaction_id / tool_call_id /
+    tool_index / run_id / created_at；敏感确认还含重跑所需的 tool_name + parsed_tool_args。"""
+    r = _app_state.redis_client_user
+    if not r or not user_id or not conversation_id:
+        return
+    try:
+        r.set(
+            pending_user_interaction_key(user_id, conversation_id),
+            _json.dumps(marker, ensure_ascii=False),
+            ex=_PUI_TTL,
+        )
+    except Exception:
+        _logging.getLogger(__name__).exception(
+            "set pending_user_interaction failed conv=%s", conversation_id
+        )
+
+
+def get_pending_user_interaction(user_id: str, conversation_id: str) -> _Optional[_Dict[str, _Any]]:
+    r = _app_state.redis_client_user
+    if not r or not user_id or not conversation_id:
+        return None
+    try:
+        raw = r.get(pending_user_interaction_key(user_id, conversation_id))
+        if not raw:
+            return None
+        obj = _json.loads(raw)
+        return obj if isinstance(obj, dict) else None
+    except Exception:
+        return None
+
+
+def clear_pending_user_interaction(user_id: str, conversation_id: str) -> None:
+    r = _app_state.redis_client_user
+    if not r or not user_id or not conversation_id:
+        return
+    try:
+        r.delete(pending_user_interaction_key(user_id, conversation_id))
+    except Exception:
+        pass

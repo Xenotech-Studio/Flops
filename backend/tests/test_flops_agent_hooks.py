@@ -1,16 +1,12 @@
-"""Unit tests for server.py ``_FlopsAgentHooks`` lifecycle methods.
+"""FlopsRunner 生命周期方法单测（原 _FlopsAgentHooks 测试）。
 
-server.py can't be imported standalone (it reads key files at module load), so
-we extract the ``_FlopsAgentHooks`` class *source* and exec it in a controlled
-namespace: real kernel types (flops_agent.hooks / events / context), and every
-server-helper free name auto-stubbed as a MagicMock.  That exercises the actual
-method source without importing the whole product.
+钩子类已整体退役（Run 统一第 9 步）：全部方法体住在可直接 import 的
+conversation_system.flops_runner —— 不再需要历史上的 AST 抽取 + MagicMock
+命名空间技巧。桩打在真模块属性上。
 
 Run: ``python3 backend/tests/test_flops_agent_hooks.py`` (or via pytest).
 """
-import ast
 import asyncio
-import builtins
 import json
 import os
 import sys
@@ -19,7 +15,6 @@ from unittest.mock import MagicMock
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _BACKEND = os.path.join(_HERE, "..")
-_SERVER = os.path.join(_BACKEND, "..", "server.py")
 sys.path.insert(0, _BACKEND)
 
 from flops_agent import events as _ev  # noqa: E402
@@ -30,44 +25,6 @@ from flops_agent.hooks import (  # noqa: E402
 )
 
 
-def _load_flops_hooks_class():
-    """Extract `_FlopsAgentHooks` from server.py and exec it with stubs."""
-    src = open(_SERVER, encoding="utf-8").read()
-    tree = ast.parse(src)
-    cls = next(n for n in tree.body
-               if isinstance(n, ast.ClassDef) and n.name == "_FlopsAgentHooks")
-    class_src = ast.get_source_segment(src, cls)
-
-    # names bound inside the class (defs) + kernel/base names we provide for real
-    provided = {
-        "NoOpHooks": NoOpHooks, "ToolGate": ToolGate, "ToolAction": ToolAction,
-        "StepPlan": StepPlan, "StepAction": StepAction,
-        "TurnDecision": TurnDecision, "TurnAction": TurnAction,
-        "_ev": _ev, "AgentContext": AgentContext,
-        "json": json, "datetime": datetime, "asyncio": asyncio,  # real stdlib
-        "InteractionAction": InteractionAction, "InteractionPlan": InteractionPlan,
-        "_INTERACT_UNSET": _HOOKS_UNSET,
-    }
-    ns: dict = dict(provided)
-    ns["__name__"] = "flops_hooks_under_test"
-
-    # auto-stub every remaining free global the class references
-    class _Load(ast.NodeVisitor):
-        def __init__(self): self.names = set()
-        def visit_Name(self, n):
-            if isinstance(n.ctx, ast.Load):
-                self.names.add(n.id)
-    lv = _Load(); lv.visit(cls)
-    for name in lv.names:
-        if name in ns or name in dir(builtins):
-            continue
-        ns[name] = MagicMock(name=name)
-
-    exec(compile(class_src, "<_FlopsAgentHooks>", "exec"), ns)
-    return ns["_FlopsAgentHooks"], ns
-
-
-_FlopsAgentHooks, _NS = _load_flops_hooks_class()
 
 
 def _run(coro):
@@ -138,11 +95,6 @@ def test_finalize_noop_without_run_hooks():
 # ─────────────────────────────────────────────────────────────────────────────
 #  build_request
 # ─────────────────────────────────────────────────────────────────────────────
-
-def _stub(**kw):
-    """Override auto-stubbed server helpers in the exec namespace."""
-    _NS.update(kw)
-
 
 def _br_stub_module(**over):
     """build_request 已迁 flops_runner._build_completion_kw：桩打在真模块属性上。"""

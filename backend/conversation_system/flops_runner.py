@@ -60,6 +60,7 @@ import json
 import logging
 import time
 import uuid
+from datetime import datetime
 from typing import Any, AsyncIterator, Dict, List, Optional
 
 import app_state
@@ -85,7 +86,19 @@ from tools.message_normalize import (
     _extract_text_from_message_content,
     _vision_multimodal_step0_should_omit_tools,
 )
-from tools.tool_defs import ASK_USER_QUESTION_WAIT_SECONDS, SUSPEND_RESUME_USER_INPUT
+from tools.sensitive_review import (
+    _get_ask_user_question_key,
+    _get_sensitive_review_key,
+)
+from tools.tool_defs import (
+    ASK_USER_QUESTION_TTL_SECONDS,
+    ASK_USER_QUESTION_WAIT_SECONDS,
+    SENSITIVE_REVIEW_TTL_SECONDS,
+    SUSPENDED_USER_INPUT_TTL_SECONDS,
+    SUSPEND_RESUME_USER_INPUT,
+)
+from common.push_apns import push_event as apns_push_event, spawn_push
+from .interrupt_helpers import set_pending_user_interaction
 from usage_system.metering import (
     build_llm_call_meta,
     extract_context_cache_stats_from_usage,
@@ -167,6 +180,258 @@ def _format_ask_answers_for_subagent(answers: Any) -> str:
 def _time_offset(start_time: float) -> str:
     """日志前缀用的相对时刻（与 server.get_time_offset 同格式；仅日志，不进帧）。"""
     return f"+{time.time() - start_time:.3f}s"
+
+
+# 会话存储注入（chatv2_run.set_run_store 同款模式）：staging 的挂起落库要用
+# ConversationStore（merge_meta/save）；startup 一次性注入，None 时挂起落库跳过。
+_conversation_store: Any = None
+
+
+def set_conversation_store(store: Any) -> None:
+    global _conversation_store
+    _conversation_store = store
+
+
+def _short_tool_label(tool_name: str) -> str:
+    """提醒文案里给 tool_name 的简短中文化（未命中即原样返回）。"""
+    return {
+        "local_exec_command": "本地命令",
+        "local_delete": "本地删除",
+    }.get(tool_name, tool_name)
+
+
+def stage_ask_user_question(ctx, tool_index, tool_calls_dict) -> None:
+    """ask_user_question 挂起预备（原 _FlopsAgentHooks._stage_ask_user_question）。
+
+    写 ctx.scratch：aq_questions / aq_suspend_tcid / aq_suspend / aq_events；
+    写 redis pending 记录 + APNs 提醒；SUSPEND 模式下截断尾部 tool_calls、落 PUI
+    标记并保存会话。"""
+    result = ctx.scratch.get("current_tool_result")
+    if not (isinstance(result, dict) and result.get("status") == "presented"
+            and isinstance(result.get("questions"), list) and result.get("questions")):
+        return
+
+    aq_questions = result.get("questions")
+    aq_key = _get_ask_user_question_key(ctx.user_id, ctx.conversation_id)
+    redis_client_user = app_state.redis_client_user
+
+    ctx.scratch["aq_questions"] = aq_questions
+    ctx.scratch["aq_suspend_tcid"] = tool_calls_dict[tool_index]['id']
+    ctx.scratch["aq_suspend"] = False
+    ctx.scratch["aq_events"] = []
+
+    redis_client_user.set(aq_key, json.dumps({
+        "status": "pending",
+        "questions": aq_questions,
+        "tool_index": tool_index,
+        "created_at": datetime.now().isoformat(),
+    }), ex=(SUSPENDED_USER_INPUT_TTL_SECONDS
+            if (SUSPEND_RESUME_USER_INPUT and not ctx.scratch.get("bridge_subagent_ctx"))
+            else ASK_USER_QUESTION_TTL_SECONDS))
+
+    ctx.scratch["aq_events"].append(
+        _ev.ProductEvent('ask_user_question_required',
+            {'type': 'ask_user_question_required', 'tool_name': 'ask_user_question',
+             'index': tool_index, 'questions': aq_questions},
+            ensure_ascii=False)
+    )
+
+    spawn_push(apns_push_event(
+        redis_client_user, ctx.user_id,
+        kind="need_confirm",
+        title="Flops 等你选择",
+        body="有一个选择题待你回应",
+        conversation_id=ctx.conversation_id,
+        extra={"tool_name": "ask_user_question"},
+        dedup_ttl=30,
+    ))
+
+    # 挂起路径：仅独立提问（非子 agent 桥接）
+    if SUSPEND_RESUME_USER_INPUT and not ctx.scratch.get("bridge_subagent_ctx"):
+        suspend_tcid = tool_calls_dict[tool_index]['id']
+        for _am in reversed(ctx.messages):
+            if (isinstance(_am, dict) and _am.get('role') == 'assistant'
+                    and isinstance(_am.get('tool_calls'), list)):
+                _cut = None
+                for _k, _tc in enumerate(_am['tool_calls']):
+                    if isinstance(_tc, dict) and str(_tc.get('id') or '') == suspend_tcid:
+                        _cut = _k
+                        break
+                if _cut is not None:
+                    _am['tool_calls'] = _am['tool_calls'][: _cut + 1]
+                break
+
+        set_pending_user_interaction(ctx.user_id, ctx.conversation_id, {
+            "kind": "ask_user_question",
+            "tool_call_id": suspend_tcid,
+            "tool_name": "ask_user_question",
+            "questions": aq_questions,
+            "run_id": ctx.scratch.get("chat_run_id", ""),
+            "created_at": datetime.now().isoformat(),
+            "msg_count_at_suspend": len([_m for _m in ctx.messages if isinstance(_m, dict)]),
+        })
+
+        try:
+            conversation = ctx.scratch.get("conversation", {})
+            _conversation_store.merge_meta(conversation, ctx.user_id, ctx.conversation_id)
+            conversation["messages"] = ctx.messages
+            conversation["updated_at"] = datetime.now().isoformat()
+            _conversation_store.save(ctx.user_id, ctx.conversation_id, conversation)
+        except Exception as _susp_e:
+            logger.warning(f"[{ctx.request_id}] suspend(ask) save failed: {_susp_e}")
+
+        ctx.scratch["aq_suspend"] = True
+        ctx.scratch["aq_events"].append(
+            _ev.Suspended({'kind': 'ask_user_question', 'tool_name': 'ask_user_question',
+                          'index': tool_index, 'done': True})
+        )
+
+
+def stage_safety_review(ctx, tool_index, tool_calls_dict, tool_name,
+                        parsed_tool_args, command_text, cwd_text,
+                        matched_rules, local_decision, local_reason, local_advice,
+                        executor_ctx, llm_messages) -> None:
+    """敏感命令审核 + staging（原 _FlopsAgentHooks._stage_safety_review）。
+
+    写 ctx.scratch：safety_review / safety_review_events / safety_suspend /
+    safety_rejected / safety_autoapproved（need_confirm 阻塞等待时另写
+    safety_review_id）。"""
+    import tools.sensitive_review as _sr
+
+    redis_client_user = app_state.redis_client_user
+    ctx.scratch["safety_review"] = None
+    ctx.scratch["safety_review_events"] = []
+    ctx.scratch["safety_suspend"] = False
+    ctx.scratch["safety_rejected"] = False
+    ctx.scratch["safety_autoapproved"] = False
+
+    safety_review = _sr.review_sensitive_local_command(
+        command_text,
+        cwd_text,
+        llm_messages,
+        matched_rules=matched_rules,
+        local_suggested_decision=local_decision,
+        local_reason=local_reason,
+        local_advice=local_advice,
+        user_id=ctx.user_id,
+        executor_context=executor_ctx or None,
+    )
+    ctx.scratch["safety_review"] = safety_review
+
+    ctx.scratch["safety_review_events"].append(
+        _ev.ProductEvent('safety_review', {
+            'type': 'safety_review',
+            'tool_name': tool_name,
+            'index': tool_index,
+            'review': safety_review,
+        })
+    )
+
+    review_decision = str(safety_review.get("decision") or "need_confirm_after_warning").strip()
+
+    if review_decision == "need_confirm_after_warning":
+        review_id = uuid.uuid4().hex
+        review_key = _get_sensitive_review_key(ctx.user_id, ctx.conversation_id, review_id)
+        now = datetime.now().isoformat()
+        review_payload = {
+            "review_id": review_id,
+            "status": "pending",
+            "decision": review_decision,
+            "reason": safety_review.get("reason"),
+            "advice": safety_review.get("advice"),
+            "command": command_text,
+            "cwd": cwd_text,
+            "matched_rules": safety_review.get("matched_rules", []),
+            "created_at": now,
+        }
+        redis_client_user.set(review_key, json.dumps(review_payload),
+            ex=(SUSPENDED_USER_INPUT_TTL_SECONDS if SUSPEND_RESUME_USER_INPUT else SENSITIVE_REVIEW_TTL_SECONDS))
+
+        confirmation_event = {
+            "type": "safety_confirmation_required",
+            "tool_name": tool_name,
+            "index": tool_index,
+            "review_id": review_id,
+            "command": command_text,
+            "cwd": cwd_text,
+            "review": safety_review,
+            "requires_confirmation": True,
+        }
+        result = ctx.scratch.get("current_tool_result")
+        if tool_name == "local_delete" and isinstance(result, dict):
+            confirmation_event["delete_pending"] = {
+                "delete_target": result.get("delete_target"),
+                "preflight_stats": result.get("preflight_stats")
+                if isinstance(result.get("preflight_stats"), dict) else None,
+                "description": result.get("description"),
+            }
+            confirmation_event["delete_pending"] = {
+                k: v for k, v in confirmation_event["delete_pending"].items()
+                if v is not None and v != ""
+            }
+        ctx.scratch["safety_review_events"].append(
+            _ev.ProductEvent('confirmation', confirmation_event)
+        )
+
+        spawn_push(apns_push_event(
+            redis_client_user,
+            ctx.user_id,
+            kind="need_confirm",
+            title="Flops 高风险确认",
+            body=f"{_short_tool_label(tool_name)}待你回应",
+            conversation_id=ctx.conversation_id,
+            extra={"tool_name": tool_name, "review_id": review_id, "decision": review_decision},
+            dedup_ttl=30,
+        ))
+
+        if SUSPEND_RESUME_USER_INPUT:
+            suspend_tcid = tool_calls_dict[tool_index]['id']
+            for _am in reversed(ctx.messages):
+                if isinstance(_am, dict) and _am.get('role') == 'assistant' and isinstance(_am.get('tool_calls'), list):
+                    _cut = None
+                    for _k, _tc in enumerate(_am['tool_calls']):
+                        if isinstance(_tc, dict) and str(_tc.get('id') or '') == suspend_tcid:
+                            _cut = _k
+                            break
+                    if _cut is not None:
+                        _am['tool_calls'] = _am['tool_calls'][: _cut + 1]
+                    break
+
+            set_pending_user_interaction(ctx.user_id, ctx.conversation_id, {
+                "kind": "sensitive_review",
+                "review_id": review_id,
+                "tool_call_id": suspend_tcid,
+                "tool_name": tool_name,
+                "parsed_tool_args": parsed_tool_args,
+                "safety_review": safety_review,
+                "run_id": ctx.scratch.get("chat_run_id", ""),
+                "created_at": now,
+                "msg_count_at_suspend": len([_m for _m in ctx.messages if isinstance(_m, dict)]),
+            })
+            try:
+                conversation = ctx.scratch.get("conversation", {})
+                _conversation_store.merge_meta(conversation, ctx.user_id, ctx.conversation_id)
+                conversation["messages"] = ctx.messages
+                conversation["updated_at"] = datetime.now().isoformat()
+                _conversation_store.save(ctx.user_id, ctx.conversation_id, conversation)
+            except Exception as _susp_e:
+                logger.warning(f"[{ctx.request_id}] suspend(sensitive) save failed: {_susp_e}")
+
+            ctx.scratch["safety_suspend"] = True
+            ctx.scratch["safety_review_events"].append(
+                _ev.Suspended({'kind': 'sensitive_review', 'review_id': review_id,
+                              'tool_name': tool_name, 'index': tool_index, 'done': True})
+            )
+            return
+
+        # 阻塞等待模式：循环轮询用户决定
+        ctx.scratch["safety_review_id"] = review_id
+        return
+
+    if review_decision == "dangerous_without_confirm":
+        ctx.scratch["safety_rejected"] = True
+    else:
+        ctx.scratch["safety_autoapproved"] = True
 
 
 class _HookContext:
@@ -975,7 +1240,7 @@ class FlopsRunner(Runner):
             # 与内联 16723 同源：写 aq redis 记录 + PUI 标记 + 尾截断 + 落库 + APNs，
             # 事件（ask_user_question_required / Suspended）staged 进 aq_events。
             s["current_tool_result"] = result
-            self.hooks._stage_ask_user_question(ctx, idx, s.get("tool_calls_dict") or [])
+            stage_ask_user_question(ctx, idx, s.get("tool_calls_dict") or [])
             _suspend_marker = None
             for _e in s.get("aq_events") or []:
                 if isinstance(_e, _ev.Suspended):

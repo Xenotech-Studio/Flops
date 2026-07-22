@@ -591,3 +591,23 @@ def register_push_apns_routes(
 
         any_ok = any(x.get("ok") for x in results)
         return {"ok": any_ok, "count": len(results), "results": results}
+
+
+def spawn_push(coro) -> None:
+    """把 push_event 放到事件循环里跑，吞掉所有异常 — 推送失败绝不影响主对话流。
+    不在事件循环时直接 close coro 防泄漏（理论不会发生）。原 server._spawn_apns_push。"""
+    import asyncio as _asyncio
+    import logging as _logging
+
+    async def _wrap():
+        try:
+            await coro
+        except Exception as _e:
+            _logging.getLogger(__name__).warning("[apns] push_event task failed: %s", _e)
+    try:
+        _asyncio.create_task(_wrap())
+    except RuntimeError:
+        try:
+            coro.close()
+        except Exception:
+            pass
