@@ -6839,6 +6839,13 @@ from tools.executor_reconcile import (
 )
 from routers.admin import _litellm_nonstream_message_content
 from conversation_system.request_intent import Intent as RequestIntent, classify as classify_request_intent
+from conversation_system.request_keys import (
+    CryptoStateUnknown,
+    KeyUnwrapError,
+    agent_is_encrypted,
+    conversation_crypto_state,
+    resolve_key,
+)
 from tools.executor_routing import (
     _executor_drain_inflight_for_conversation,
     _executor_register_inflight,
@@ -13644,80 +13651,61 @@ async def chat_stream(
             logger.error(f"[{request_id}] {get_time_offset(request_start_time)} 对话不存在: {conversation_id}")
             raise HTTPException(status_code=404, detail="Conversation not found")
 
-        # 加密对话：从 request body 拿 k_conv_wire（RSA-OAEP(K_conv, transport.pub)），
-        # 解出 K_conv 后用 contextvar 在本请求生命周期内透传给 store.py 的读 / 写。
-        # 任何错误（缺 wire / RSA decrypt 失败 / 不是 32B）→ 400，挡住明文写进加密 conv。
-        # 注意 contextvar 不会跨 asyncio task；agent 跑 LLM / 工具用 run_in_executor 起子任务时
-        # 用 contextvars.copy_context() 包一下（要看具体哪几个 await 跨 task）。
-        _conv_encrypted_flag = False
-        _bound_agent_id_for_crypto = None
+        # 加密对话/加密 agent 的每请求密钥解包（见 conversation_system/request_keys）。
+        # 零知识：服务端不持钥，K_conv / K_agent 由客户端用传输公钥包好带上来，当场解开
+        # 放进 contextvar，供本请求生命周期内的读写使用，finally 还原。
+        from conversation_system.crypto_context import (
+            get_active_kagent, get_active_kconv, set_active_kagent, set_active_kconv,
+        )
+        from data_crypto.transport import decrypt_with_transport_priv
+
         try:
-            _root_meta_raw = redis_client_user.get(key)
-            if _root_meta_raw:
-                _root_meta_check = json.loads(_root_meta_raw)
-                _conv_encrypted_flag = bool(_root_meta_check.get("encrypted"))
-                _bound_agent_id_for_crypto = str(_root_meta_check.get("bound_agent_id") or "").strip() or None
-        except Exception:
-            pass
+            _conv_encrypted_flag, _bound_agent_id_for_crypto = conversation_crypto_state(
+                redis_client_user.get(key)
+            )
+        except CryptoStateUnknown as e:
+            # 判断不出是否加密时**拒绝**：当成未加密会把这一轮的消息以明文写进加密对话，
+            # 那是不可逆的 —— 密文明文混在同一场对话里，之后既解不出统一视图，也说不清
+            # 哪些内容曾以明文存在过。用户重试一次的代价小得多。
+            logger.error(f"[{request_id}] 无法确认对话加密状态: {e}")
+            raise HTTPException(status_code=503, detail=f"无法确认对话加密状态，请重试：{e}")
+
         if _conv_encrypted_flag:
-            # internal_resume 路径（recovery sweep self-call）没带 k_conv_wire ——
-            # 上一进程已把 K_conv 暂存到 kernel keystash，recovery sweep 已 take 出来
-            # 并 set 进 contextvar。这里识别出"已有 K_conv"就走 bypass，不再要求 wire。
-            from conversation_system.crypto_context import get_active_kconv, set_active_kconv
-            _existing_kconv = get_active_kconv() if internal_resume else None
-            if _existing_kconv is not None:
-                _kconv_bytes = _existing_kconv
-                _kconv_token = set_active_kconv(_existing_kconv)  # 同值 re-set 拿一个 token 便于 finally 还原
-            else:
-                k_conv_wire_b64 = (request.get("k_conv_wire") or "").strip() if isinstance(request.get("k_conv_wire"), str) else ""
-                if not k_conv_wire_b64:
-                    raise HTTPException(
-                        status_code=400,
-                        detail="encrypted conversation requires k_conv_wire in chat_v2 body",
-                    )
-                try:
-                    from data_crypto.transport import decrypt_with_transport_priv
-                    _kconv_bytes = decrypt_with_transport_priv(base64.b64decode(k_conv_wire_b64))
-                    if len(_kconv_bytes) != 32:
-                        raise ValueError(f"K_conv must be 32 bytes (got {len(_kconv_bytes)})")
-                    _kconv_token = set_active_kconv(_kconv_bytes)
-                except HTTPException:
-                    raise
-                except Exception as e:
-                    raise HTTPException(status_code=400, detail=f"K_conv decrypt failed: {e}")
+            try:
+                # internal_resume（恢复流程 self-call）body 里没有 wire —— 上一进程把
+                # K_conv 暂存进 kernel keystash，恢复流程已取出并 set 进 contextvar。
+                _kconv_bytes = resolve_key(
+                    label="K_conv",
+                    wire_b64=request.get("k_conv_wire"),
+                    existing=get_active_kconv() if internal_resume else None,
+                    decrypt=decrypt_with_transport_priv,
+                )
+            except KeyUnwrapError as e:
+                raise HTTPException(status_code=400, detail=str(e))
+            _kconv_token = set_active_kconv(_kconv_bytes)
         _mark_timing("kconv_ready")
 
-        # 加密 agent 同理：bound agent encrypted=True 时 body 必须带 k_agent_wire。
-        # 跟 K_conv 独立的一把（K_agent 是 per-agent 长期密钥；多个 conv 共享同一 K_agent）。
+        # K_agent 与 K_conv 独立：per-agent 长期密钥，多场对话共用同一把。
         if _bound_agent_id_for_crypto:
+            from agentf_system.storage import _agent_record_key
             try:
-                from agentf_system.storage import _agent_record_key
-                _agent_raw = redis_client_user.get(_agent_record_key(user_id, _bound_agent_id_for_crypto))
-                if _agent_raw:
-                    _agent_meta_check = json.loads(_agent_raw)
-                    if bool(_agent_meta_check.get("encrypted")):
-                        # internal_resume 同 K_conv：从 contextvar 拿恢复的 K_agent。
-                        from conversation_system.crypto_context import get_active_kagent, set_active_kagent
-                        _existing_kagent = get_active_kagent() if internal_resume else None
-                        if _existing_kagent is not None:
-                            _kagent_bytes = _existing_kagent
-                            _kagent_token = set_active_kagent(_existing_kagent)
-                        else:
-                            k_agent_wire_b64 = (request.get("k_agent_wire") or "").strip() if isinstance(request.get("k_agent_wire"), str) else ""
-                            if not k_agent_wire_b64:
-                                raise HTTPException(
-                                    status_code=400,
-                                    detail="encrypted bound agent requires k_agent_wire in chat_v2 body",
-                                )
-                            from data_crypto.transport import decrypt_with_transport_priv
-                            _kagent_bytes = decrypt_with_transport_priv(base64.b64decode(k_agent_wire_b64))
-                            if len(_kagent_bytes) != 32:
-                                raise ValueError(f"K_agent must be 32 bytes (got {len(_kagent_bytes)})")
-                            _kagent_token = set_active_kagent(_kagent_bytes)
-            except HTTPException:
-                raise
-            except Exception as e:
-                raise HTTPException(status_code=400, detail=f"K_agent decrypt failed: {e}")
+                _agent_encrypted = agent_is_encrypted(
+                    redis_client_user.get(_agent_record_key(user_id, _bound_agent_id_for_crypto))
+                )
+            except CryptoStateUnknown as e:
+                logger.error(f"[{request_id}] 无法确认 agent 加密状态: {e}")
+                raise HTTPException(status_code=503, detail=f"无法确认 agent 加密状态，请重试：{e}")
+            if _agent_encrypted:
+                try:
+                    _kagent_bytes = resolve_key(
+                        label="K_agent",
+                        wire_b64=request.get("k_agent_wire"),
+                        existing=get_active_kagent() if internal_resume else None,
+                        decrypt=decrypt_with_transport_priv,
+                    )
+                except KeyUnwrapError as e:
+                    raise HTTPException(status_code=400, detail=str(e))
+                _kagent_token = set_active_kagent(_kagent_bytes)
 
         _msg_nonempty = (
             _client_chat_message_nonempty(message)
