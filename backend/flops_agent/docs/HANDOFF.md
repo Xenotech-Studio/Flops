@@ -120,9 +120,14 @@
         逐帧一致。chat_stream 454 行。
       - ✅ registry 退役：运行中问内核池，回放问 store（latest 索引 +
         from_redis 重建）；_chat_v2_runs/_latest_run/_lock/_cleanup 全删。
-        **剩**：scratch 残余三键（dispatch 适配器）、pre-loop 装配吸收、
-        `run_events` 内层 pull 循环换基类 loop（现在 loop() 包着 run_events，
-        双层循环收敛为一层是 ChatV2Run 类退役的前置）。
+      - ✅ pre-loop 装配吸收（`eaeeda7`）：逻辑 agent 解析 / 估算与 repair /
+        RunLifecycleHooks 构造 / 入口 drain / llm_messages 投影全段迁入
+        `_generate_events` 顶部；两个估算器随迁（server 回导）；hooks 晚绑定
+        ref 机制退役；attach 再收 9 参。**有意语义变化**：装配移入 run 驱动
+        任务，SSE 流先建立、硬上限压缩排空在流内进行。chat_stream 342 行。
+        **剩**：scratch 残余三键（dispatch 适配器）、`run_events` 内层 pull
+        循环换基类 loop（现在 loop() 包着 run_events 双层循环，收敛为一层是
+        ChatV2Run 类退役的前置）。
       - ✅ 周边收编（`f1ca0f2`）：chat_stream 885→667 行 —— 密钥解包整段 →
         `request_keys.unwrap_request_keys`；flowdoc 凭证/client_context 两段
         meta patch → store；入口 drain → task_events；SSE 出口三处 →
