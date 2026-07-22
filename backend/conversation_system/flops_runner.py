@@ -696,7 +696,6 @@ class FlopsRunner(Runner):
         self.session_log_file: Any = None
         self.session_log_var: Any = None
         self.sse_serialize: Any = None
-        self.is_cancelled: Any = None
         self.max_steps = -1
         self.prelude_chunks: Any = None
         self.run_teardown: Any = None
@@ -1068,11 +1067,9 @@ class FlopsRunner(Runner):
             self.agent_ctx = agent_ctx
 
             async def _cancel_check() -> bool:
-                # 打断意愿两个入口：内核 run.stop()（统一入口）与 Redis 取消键
-                # （跨进程/跨设备，/cancel 端点直写；保留直读保证检测时机逐 chunk 确定）。
-                if self.run is not None and self.run.stop_requested:
-                    return True
-                return bool(self.is_cancelled()) if self.is_cancelled is not None else False
+                # 打断入口只有 run.stop() 一个（RUN_UNIFICATION §1 修订）：store 里的
+                # 意愿由内核 stop watcher 搬成内存标志，检查点零 IO 逐 chunk 读。
+                return self.run is not None and self.run.stop_requested
 
             try:
                 async for _kev in self.run_events(
@@ -1096,7 +1093,7 @@ class FlopsRunner(Runner):
             except asyncio.CancelledError:
                 # chat_v2 worker task.cancel()：按阶段落打断快照 + cancelled SSE，
                 # 再原样上抛让 worker 正常收尾。
-                if self.is_cancelled is not None and self.is_cancelled():
+                if self.run is not None and self.run.stop_requested:
                     logger.info(
                         f"[{request_id}] {_time_offset(request_start_time)} "
                         "kernel loop 被取消（chat_v2 worker cancel），落打断快照"
@@ -1976,7 +1973,6 @@ class FlopsRunner(Runner):
         *,
         background_trigger,
         inject_zwsp_user_for_llm,
-        is_cancelled,
         max_steps,
         prelude_chunks=None,
         primary_tok=None,
@@ -2047,7 +2043,6 @@ class FlopsRunner(Runner):
         self.request_body = request
         self.flops_auth = flops_auth
         self.usage_stats_at_request_start = usage_stats_at_request_start
-        self.is_cancelled = is_cancelled
         self.max_steps = max_steps
         self.prelude_chunks = prelude_chunks
         self.run_teardown = run_teardown

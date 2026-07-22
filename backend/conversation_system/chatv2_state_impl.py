@@ -61,6 +61,11 @@ def _latest_key(user_id: str, conversation_id: str) -> str:
     return f"{_KEY_PREFIX}:conv:{user_id}:{conversation_id}:latest_run"
 
 
+def conversation_cancel_key(user_id: str, conversation_id: str) -> str:
+    """打断意愿键（按会话）。历史沿用：/cancel 写、新 run 起跑时端点清。"""
+    return f"conversation_cancel:{user_id}:{conversation_id}"
+
+
 def _decode(v: Any) -> str:
     if v is None:
         return ""
@@ -140,6 +145,27 @@ class ChatV2RunStore:
     def list_active_run_ids(self) -> List[str]:
         members = self.r.smembers(_active_runs_key()) or set()
         return sorted(_decode(x) for x in members)
+
+    # -------------------- 打断意愿（RunStore 协议 stop 语义）--------------------
+    #
+    # 部署事实：按会话存而非按 run —— 与既有 /cancel 的 conversation 级取消键同一块
+    # 存储，天然兼容全部既有写方；「取消这场对话当前的 run」也正是产品语义。
+    # 新 run 起跑时端点清键（沿用既有行为），意愿不会误伤下一轮。
+
+    def request_stop(self, run_id: str) -> None:
+        m = self.get_meta(run_id)
+        if not m or not m.user_id:
+            return
+        self.r.set(conversation_cancel_key(m.user_id, m.conversation_id), "1", ex=120)
+
+    def stop_requested(self, run_id: str) -> bool:
+        try:
+            m = self.get_meta(run_id)
+            if not m or not m.user_id:
+                return False
+            return bool(self.r.exists(conversation_cancel_key(m.user_id, m.conversation_id)))
+        except Exception:
+            return False
 
     def get_latest_run_id(self, user_id: str, conversation_id: str) -> str:
         """该会话最近一个 run 的 id（运行中或 30min 回放窗口内）；没有返回空串。"""

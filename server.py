@@ -4847,13 +4847,11 @@ for _dom, _name, _adapter in [
 
 
 
-def get_conversation_cancel_key(user_id: str, conversation_id: str) -> str:
-    return f"conversation_cancel:{user_id}:{conversation_id}"
-
-
-def is_conversation_cancelled(user_id: str, conversation_id: str) -> bool:
-    key = get_conversation_cancel_key(user_id, conversation_id)
-    return bool(redis_client_user and redis_client_user.exists(key))
+from conversation_system.chatv2_state_impl import (
+    conversation_cancel_key as get_conversation_cancel_key,
+)
+# （is_conversation_cancelled 已退役：打断意愿的读方只剩内核 stop watcher——
+#   store.stop_requested；检查点读 run.stop_requested 内存标志。）
 
 
 def _executor_display_name(user_id: str, device_id: str) -> str:
@@ -5633,6 +5631,10 @@ async def _chat_v2_abort_active_run(
     if run and not run.done and run.worker_task and not run.worker_task.done():
         task = run.worker_task
         out["had_in_process_run"] = True
+    if run is not None and not run.done:
+        # 进程内直接置停：不等 stop watcher 的 tick —— 让随后 task.cancel 触发的
+        # CancelledError 分支确定性地看到 stop_requested（打断快照据此落盘）。
+        await run.stop()
 
     if not run_id:
         try:
@@ -10285,7 +10287,6 @@ async def chat_stream(
             conversation=conversation,
             conversation_id=conversation_id,
             flops_auth=authorization,
-            is_cancelled=lambda: is_conversation_cancelled(user_id, conversation_id),
             key=key,
             max_steps=MAX_STEPS,
             messages=_contrib.messages,
