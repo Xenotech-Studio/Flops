@@ -9,9 +9,11 @@
 恢复，跑完即释放，下次用 session_id 再恢复。内存里不长期挂 —— 状态的唯一真相在
 database。
 
-历史操作一律**按消息 id 寻址，不按位置**。位置寻址是错误之源：客户端算出的序号
-与服务端的口径随时可能不一致（元消息计不计、前端 state 过期），一旦错位就会静默
-删掉不该删的消息。按 id 则要么精确命中、要么明确报「找不到」，没有中间地带。
+历史操作按**消息 id** 或**用户回合序号**寻址。裸下标是错误之源（元消息计不计、
+前端 state 过期，错位即静默错删）；「第 N 条用户发言」则是跨端稳定的口径，可以
+作为一等寻址方式 —— 但与 id 寻址同样受两道保护：找不到**明确报错**（没有中间
+地带），会连带丢掉用户产出的截断须显式 ``consent``（见
+:class:`TruncationNeedsConsent`）。
 """
 from __future__ import annotations
 
@@ -132,6 +134,17 @@ class Session:
 
     # ── 历史操作（按 id 寻址）───────────────────────────────────────────────
 
+    def is_companion(self, message: dict) -> bool:
+        """是不是「附着在前一条真实发言上的伴随元消息」（附件/引用说明等）。
+
+        截断保留某条消息时，紧随其后的伴随消息与它同生死。宿主消息形态不同可覆写。
+        """
+        return message.get("role") == "user" and bool(message.get("isMeta"))
+
+    def user_turns(self) -> List[int]:
+        """全部「用户回合」（用户自己写的独立发言）的消息下标，按序。"""
+        return [i for i, m in enumerate(self.messages) if self.is_user_turn(m)]
+
     def is_user_turn(self, message: dict) -> bool:
         """是不是「用户自己写的一条」。
 
@@ -211,6 +224,22 @@ class Session:
         返回空串 = 不命名。"""
         content = message.get("content")
         return content[:50] if isinstance(content, str) else ""
+
+    def rewind_to_user_turn(self, index: int, *, consent: bool = False) -> int:
+        """回卷到第 ``index`` 条用户回合（0 起；该回合及其伴随元消息保留，
+        之后全部丢弃）。「重新回答第 N 轮」的实体操作。
+
+        序号越界抛 :class:`MessageNotFound`（明确报错，绝不静默近似）；截断会
+        连带丢掉其它用户回合时按 ``consent`` 走 :class:`TruncationNeedsConsent`
+        守卫。返回丢弃的条数。"""
+        turns = self.user_turns()
+        if index < 0 or index >= len(turns):
+            raise MessageNotFound(f"user turn #{index} not found (have {len(turns)})")
+        keep = turns[index]
+        while keep + 1 < len(self.messages) and self.is_companion(self.messages[keep + 1]):
+            keep += 1
+        anchor_id = self.message_id(self.messages[turns[index]]) or f"user_turn[{index}]"
+        return self._truncate(keep + 1, anchor_id, consent)
 
     def append(self, message: dict) -> dict:
         """追加一条消息。**第一条用户发言命名会话**（内核默认；推导可覆写）。"""

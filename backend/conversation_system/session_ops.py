@@ -84,12 +84,13 @@ def maybe_convert_continue_to_regenerate(
 
 @dataclass
 class RegenAnchor:
-    """重答锚点：历史截断保留到这条消息（含）为止。id 寻址 —— 与内核
-    ``Session.truncate_after`` 的哲学一致（位置寻址是错误之源）。"""
+    """重答锚点。两种寻址都是内核词汇：``user`` 锚是用户回合序号
+    （``session.rewind_to_user_turn``），``task_event`` 锚解析为消息 id
+    （``session.truncate_after``）。"""
 
-    message_id: str
-    index: int
     kind: str  # "user" | "task_event"
+    message_id: str = ""
+    user_turn: int = -1
 
 
 def resolve_regenerate_anchor(req: Any, *, session: Any, log: Any, log_prefix: Callable[[], str]) -> RegenAnchor:
@@ -98,9 +99,10 @@ def resolve_regenerate_anchor(req: Any, *, session: Any, log: Any, log_prefix: C
     - ``regenerate_after_task_id``（trigger task_event 的重新处理）：404 锚不存在、
       409 越过其他用户消息需确认；
     - ``after_user_index``（重新回答 / 编辑后重答）：非最新需确认（regenerate_prep
-    　守卫）、越界回退最后一条 user、400 无 user 可答。
+    　守卫）、越界回退最后一条 user、400 无 user 可答 —— 解析产物就是内核的
+      用户回合序号（伴随元消息的同生死由 ``rewind_to_user_turn`` 承担）。
 
-    锚点均扩到紧随的 isMeta user（附件/引用说明与正文同生死）。"""
+    task 锚扩到紧随的 isMeta user 后解析为消息 id。"""
     messages = session.messages
     request = req.body
     regen_task_id = (
@@ -149,34 +151,27 @@ def resolve_regenerate_anchor(req: Any, *, session: Any, log: Any, log_prefix: C
         log.info(
             f"{log_prefix()}regenerate_after_task_id 锚定 index={keep_idx}（drop_users={drop_users}）"
         )
-        kind = "task_event"
+        anchor = messages[keep_idx]
+        mid = session.message_id(anchor)
+        if not mid:
+            raise HTTPException(status_code=500, detail="regenerate anchor message has no id")
+        return RegenAnchor(kind="task_event", message_id=mid)
+
+    _log_pfx = log_prefix()
+    after_user_index = _regen_prep.parse_after_user_index(request)
+    _regen_prep.guard_non_latest_regenerate(
+        messages, after_user_index, request, log_prefix=_log_pfx
+    )
+    turns = session.user_turns()
+    if not turns:
+        raise HTTPException(status_code=400, detail="No user message to regenerate from")
+    if after_user_index is not None and 0 <= after_user_index < len(turns):
+        n = after_user_index
     else:
-        _log_pfx = log_prefix()
-        after_user_index = _regen_prep.parse_after_user_index(request)
-        _regen_prep.guard_non_latest_regenerate(
-            messages, after_user_index, request, log_prefix=_log_pfx
-        )
-        idx = (
-            _regen_prep.locate_target_user_index(messages, after_user_index)
-            if after_user_index is not None and after_user_index >= 0
-            else None
-        )
-        if idx is None:
-            if after_user_index is not None:
-                log.warning(f"{_log_pfx}after_user_index={after_user_index} 超出范围，回退到最后一条 user")
-            for _i in range(len(messages) - 1, -1, -1):
-                if messages[_i].get("role") == "user" and not messages[_i].get("isMeta"):
-                    idx = _i
-                    break
-            if idx is None:
-                raise HTTPException(status_code=400, detail="No user message to regenerate from")
-        keep_idx = _extend_slice_include_following_is_meta_user(messages, idx)
-        kind = "user"
-    anchor = messages[keep_idx]
-    mid = session.message_id(anchor)
-    if not mid:
-        raise HTTPException(status_code=500, detail="regenerate anchor message has no id")
-    return RegenAnchor(message_id=mid, index=keep_idx, kind=kind)
+        if after_user_index is not None:
+            log.warning(f"{_log_pfx}after_user_index={after_user_index} 超出范围，回退到最后一条 user")
+        n = len(turns) - 1
+    return RegenAnchor(kind="user", user_turn=n)
 
 
 def apply_regenerate_edit(
