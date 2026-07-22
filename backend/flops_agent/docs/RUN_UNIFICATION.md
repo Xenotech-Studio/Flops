@@ -106,3 +106,31 @@ ChatRequest 本身）：
 
 3. 第 4 步（conversation≡session.meta）动到所有 meta patch 读写方，
    是否确认殿后单独打。
+
+---
+
+## 内核-产品对齐审计（2026-07-23）
+
+普查「内核有架构、产品仍自铸」。两类：
+
+### A. 纯死架构（已清，2026-07-23）
+
+| 项 | 事实 | 处置 |
+|---|---|---|
+| product_hooks 委托机制 | `runtime.product_hooks` 无人设置 → `self.hooks` 产线恒 None：FlopsRunner 14 个委托覆写、`_HookContext`、`_to_step_plan`、hooks.py 的 `AgentHooks`/`NoOpHooks` 基类全为第 8 步迁移脚手架残骸 | ✅ 删除（hooks.py 的数据类型 ToolGate/StepPlan/InteractionPlan/TurnDecision 是 run_events 活契约，保留） |
+| AgentLoop（loop.py 主体） | 生产走 run_events 移植版、steward 走 Runner 基循环、runtime.ask 走 start；唯一消费者是内核级 test_golden_frames | ✅ 删除（含 `_hook`；`_StreamAccumulator` 等五个共用件保留；test_golden_frames 随葬——生产由 server 双点 golden + steward 基准护航） |
+| flops_agent/auth/ | 空目录 | ✅ 删除 |
+
+### B. 内核有一等概念、产品仍自铸（对齐候选）
+
+| # | 项 | 现状 | 状态 |
+|---|---|---|---|
+| B1 | `runtime.llm` 被 chat 旁路 | run_events 显式收 llm 参数，构建期 runtime.llm 空置（steward 已走 runtime.llm） | 待做（小刀） |
+| B2 | `Session.ends_with_open_reply` | continue 尾部形态判定与 zwsp 推导手写 tail-walk | 待做（小刀） |
+| B3 | interaction.py 与 hooks.py 双词汇 | `Interaction`/`StepPlan`（内核循环用）vs `InteractionPlan`/`StepPlan`（run_events 用）两套并存 | 待做（A1 清完后合并） |
+| B4 | `Session.truncate_before` | 编辑后重答走 truncate_after+就地替换（保原消息 id）而非内核 truncate_before（换新消息）——语义差异可能有意 | **待用户裁定** |
+| B5 | `Agent.compose_request`/`recall`/`tools`/`model` + `session.agent` | 人设与记忆注入由 prompts.py 手拼；FlopsMemory.recall 返空；多人设未挂 session.agent | 待做（大仗，先设计） |
+| B6 | `notify_history_changed`/`HistoryChanged` | 产品 history_revision 帧自发，内核通知机制未用 | 记录 |
+
+正常不算账：`Runtime.ask`/`model`/`completion_kwargs`（DX 面）；`ConversationStore`/
+`LLMStreamClient`/tools 注册协议（产品实现在用）；crypto（shim 在用）。

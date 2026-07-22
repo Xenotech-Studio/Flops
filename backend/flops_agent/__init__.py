@@ -89,10 +89,8 @@ from .executor import ToolExecutor
 # __slots__ 让 hasattr("skip_llm") 返回 True，调用时才 TypeError。
 # 需要旧形态的（server.py 的过渡期 hooks 类）直接 from flops_agent.hooks import。
 from .hooks import (
-    AgentHooks,
     InteractionAction,
     InteractionPlan,
-    NoOpHooks,
     StepAction,
     ToolAction,
     ToolGate,
@@ -178,8 +176,6 @@ __all__ = [
     "ConversationStore",
     "ToolExecutor",
     "ToolContext",
-    "AgentHooks",
-    "NoOpHooks",
     # 控制信号
     "StepAction",
     "ToolGate",
