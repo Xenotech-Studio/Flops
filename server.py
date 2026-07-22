@@ -589,19 +589,6 @@ def get_time_offset(start_time):
     return f"+{offset:.3f}s"
 
 
-def _is_decrypt_probe_enabled() -> bool:
-    """「投影后解密」实测探针开关。热加载进程不必重启即可切换：
-    - 环境变量 FLOPS_DECRYPT_PROBE truthy，或
-    - backend/.decrypt_probe 哨兵文件存在（每请求实时 stat，便于 touch/rm 即时生效）。
-    关闭时 chat_stream 加密对话走原 load(decrypt=True) 一次性全解，与历史零差异。"""
-    try:
-        _env = (os.getenv("FLOPS_DECRYPT_PROBE", "") or "").strip().lower()
-        if _env not in ("", "0", "false", "no", "off"):
-            return True
-        return (Path(__file__).resolve().parent / "backend" / ".decrypt_probe").exists()
-    except Exception:
-        return False
-
 # -------------------- Tool System --------------------
 # 每轮用户消息内 LLM↔工具循环最大步数。负数（通常为 -1）表示不限制。
 # 可在 config.py 中设置 FLOPS_AGENT_MAX_STEPS 覆盖（例如 10）。
@@ -13815,44 +13802,12 @@ async def chat_stream(
                 )
         
         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 从 hybrid_store 加载对话数据（SQLite source-of-truth）")
-        # ── 「投影后解密」实测探针 ────────────────────────────────────────────
-        # 默认关闭 → 生产路径与历史完全一致（load decrypt=True 一次性全解）。
-        # 打开方式（热加载进程无需重启）：在 backend/ 下 `touch .decrypt_probe`，或设
-        # 环境变量 FLOPS_DECRYPT_PROBE=1。打开后对**加密对话**走「先不解密加载 → 量 load
-        # 耗时 → 全量解密 → 量解密耗时」，并保留一份密文快照，待投影定出存活窗后再量
-        # 「只解密存活消息」耗时。三个墙钟数字写日志，用户做一次 regenerate 后即可读出。
-        _decrypt_probe = bool(_conv_encrypted_flag) and _is_decrypt_probe_enabled()
-        _cipher_snapshot = None   # 密文消息快照（仅 probe 命中时非 None）
-        _probe_kconv = _kconv_bytes if _decrypt_probe else None
-        if _decrypt_probe and _probe_kconv is not None:
-            _t_load = time.monotonic()
-            conversation = hybrid_store.load_merged_conversation(
-                redis_client_user, user_id, conversation_id, decrypt=False
-            )
-            _load_ms = (time.monotonic() - _t_load) * 1000.0
-            if conversation is not None:
-                _cipher_snapshot = conversation.get("messages", []) or []
-                _n_total = len(_cipher_snapshot)
-                _t_dec = time.monotonic()
-                conversation["messages"] = hybrid_store.decrypt_loaded_messages(
-                    _cipher_snapshot, encrypted=True, kconv=_probe_kconv
-                )
-                _dec_ms = (time.monotonic() - _t_dec) * 1000.0
-                logger.info(
-                    f"[{request_id}] {get_time_offset(request_start_time)} "
-                    f"[decrypt-probe] load(no-decrypt)={_load_ms:.0f}ms · "
-                    f"full-decrypt={_dec_ms:.0f}ms over {_n_total} msgs"
-                )
-            else:
-                _cipher_snapshot = None
-        else:
-            # to_thread：SQLite 扫描 + 全量解密（2600 条 ~360ms）原本同步阻塞事件循环，
-            # 并发请求时会卡住其它流的 SSE。丢线程池后单请求延迟不变、但不再独占循环。
-            # contextvars（K_conv/K_agent）由 asyncio.to_thread 自动 copy_context → 解密照常；
-            # SQLite 连接是 threading.local + check_same_thread=False + WAL，worker 线程各持己连，安全。
-            conversation = await asyncio.to_thread(
-                hybrid_store.load_merged_conversation, redis_client_user, user_id, conversation_id
-            )
+        # to_thread：SQLite 扫描 + 全量解密（2600 条约 360ms）原本同步阻塞事件循环，
+        # 并发请求时会卡住其它流的 SSE。丢线程池后单请求延迟不变、但不再独占循环。
+        # contextvars（K_conv/K_agent）由 asyncio.to_thread 自动 copy_context → 解密照常。
+        conversation = await asyncio.to_thread(
+            hybrid_store.load_merged_conversation, redis_client_user, user_id, conversation_id
+        )
         if not conversation:
             raise HTTPException(status_code=404, detail="Conversation not found")
         _mark_timing("load_done")
@@ -14360,37 +14315,6 @@ async def chat_stream(
             llm_messages = list(llm_messages) + [{"role": "user", "content": "\u200b"}]
         _mark_timing("llm_messages_done")
         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 准备发送给LLM的消息数量: {len(llm_messages)}")
-        # ── 「投影后解密」实测探针（续）：只解密存活窗 ───────────────────────────
-        # 投影已跑完 → active 摘要的 covers_exclusive_end 即压缩切分点；尾部
-        # [tail_start, L) 才是真正进 LLM 的存活消息（外加 ≤K 条 reinject，量级可忽略）。
-        # 在密文快照上只解这部分，量出墙钟——就是「投影后解密」方案能省到的下限耗时，
-        # 用以判断是否还需并行解密。仅 probe 命中时跑，失败不影响主流程。
-        if _decrypt_probe and _cipher_snapshot is not None and _probe_kconv is not None:
-            try:
-                from conversation_system.compress import (
-                    _get_active_summary as _probe_active_summary,
-                    _adjust_tail_start_for_tool_protocol as _probe_adjust_tail,
-                )
-                from conversation_system.message_crypto import decrypt_message_for_use as _probe_decrypt
-                _snap_n = len(_cipher_snapshot)
-                _active = _probe_active_summary(conversation)
-                _end_exc = _active.get("covers_exclusive_end") if isinstance(_active, dict) else None
-                if isinstance(_end_exc, int) and 0 <= _end_exc <= _snap_n:
-                    _tail_start = _probe_adjust_tail(_cipher_snapshot, _end_exc)
-                else:
-                    _tail_start = 0  # 无有效 active 摘要 → 全量 verbatim，存活 = 全部
-                _survivors = _cipher_snapshot[_tail_start:]
-                _t_sv = time.monotonic()
-                for _sm in _survivors:
-                    _probe_decrypt(_sm, _probe_kconv)
-                _sv_ms = (time.monotonic() - _t_sv) * 1000.0
-                logger.info(
-                    f"[{request_id}] {get_time_offset(request_start_time)} "
-                    f"[decrypt-probe] survivors-only decrypt={_sv_ms:.0f}ms over "
-                    f"{len(_survivors)} msgs (tail_start={_tail_start}/{_snap_n})"
-                )
-            except Exception as _probe_err:
-                logger.warning(f"[{request_id}] [decrypt-probe] survivors decrypt failed: {_probe_err}")
         # 本次用户发送/重新回答对应的单次 run id（与 chat_v2 的 v2_run 一致，并写入 usage_runs）
         # internal_resume：复用上一进程被中断时的旧 run_id，让前端 subscribe_only 能续上原 buffer。
         chat_run_id = internal_resume_run_id if internal_resume else uuid.uuid4().hex
