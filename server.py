@@ -2292,7 +2292,7 @@ async def _startup_clawhub_hot_cache_scheduler():
 
 
 
-# （_build_internal_request 已退役：内部起 run 直接调 _chatv2_execute，无需伪装 HTTP。）
+# （_build_internal_request 已退役：内部起 run 直接调 chat_stream(http_request=None)。）
 
 async def _chatv2_self_call_resume(meta: ChatV2RunMeta) -> None:
     """对自身 chat_v2 endpoint 直接发起 in-process 调用，触发 internal_resume 分支。
@@ -2350,11 +2350,13 @@ async def _chatv2_self_call_resume(meta: ChatV2RunMeta) -> None:
 
     body = {"internal_resume_run_id": rid}
     try:
-        # 直接调 _chatv2_execute（HTTP 无关本体）——恢复续跑不再伪装 HTTP 自调用。
-        await _chatv2_execute(
-            parse_chat_request(body, path="/chat_v2", device_header=None),
+        # 直接调 chat_stream(http_request=None)——恢复续跑不再伪装 HTTP 自调用。
+        await chat_stream(
             conversation_id=meta.conversation_id,
+            request=body,
+            http_request=None,
             user_id=meta.user_id,
+            x_flops_device_id=None,
         )
     except HTTPException as he:
         log.warning("chatv2 self-call resume HTTP %s run_id=%s detail=%s", he.status_code, rid, he.detail)
@@ -2482,11 +2484,13 @@ async def _maybe_spawn_background_run_for_task(
         conversation_id, bool(k_conv_wire), bool(k_agent_wire),
     )
     try:
-        # runtime.start 在本体内 spawn 驱动任务；返回的 StreamingResponse 不消费。
-        await _chatv2_execute(
-            parse_chat_request(body, path="/chat_v2", device_header=None),
+        # runtime.start 在函数内 spawn 驱动任务；返回的 StreamingResponse 不消费。
+        await chat_stream(
             conversation_id=conversation_id,
+            request=body,
+            http_request=None,
             user_id=user_id,
+            x_flops_device_id=None,
         )
     except HTTPException as he:
         # 409 = 期间已有 run 起来了（穿插会处理）；400 = 缺 key 等。都只记日志。
@@ -2664,10 +2668,12 @@ async def _spawn_user_interaction_resume_run(
         conversation_id, bool(k_conv_wire),
     )
     try:
-        await _chatv2_execute(
-            parse_chat_request(body, path="/chat_v2", device_header=None),
+        await chat_stream(
             conversation_id=conversation_id,
+            request=body,
+            http_request=None,
             user_id=user_id,
+            x_flops_device_id=None,
         )
     except HTTPException as he:
         log.info(
@@ -10172,33 +10178,26 @@ async def chat_stream(
     request: dict,
     http_request: Request,
     user_id: str = Depends(get_current_user_id),
-    x_flops_device_id: str = Header(None, alias="X-Flops-Device-Id")
-):
-    """流式对话接口（SSE）的 HTTP 皮：解析请求 + 提取传输层事实，本体在 _chatv2_execute。
-
-    服务端内部起 run（恢复续跑 / 后台触发 / 挂起续起）**直接调 _chatv2_execute**，
-    不再构造假 Request 伪装 HTTP 自调用。"""
-    return await _chatv2_execute(
-        parse_chat_request(
-            request, path=str(http_request.url.path or ""), device_header=x_flops_device_id
-        ),
-        conversation_id=conversation_id,
-        user_id=user_id,
-        client_ip=_get_client_ip_from_request(http_request),
-        authorization=(http_request.headers.get("Authorization") or "").strip(),
-    )
-
-
-async def _chatv2_execute(
-    _req: ChatRequest,
-    *,
-    conversation_id: str,
-    user_id: str,
-    client_ip: str = "internal",
-    authorization: str = "",
+    x_flops_device_id: str = Header(None, alias="X-Flops-Device-Id"),
 ) -> StreamingResponse:
-    """一次 chat 调用的本体（HTTP 无关）：装载 → 贡献落位 → 起 run → 订阅流。
-    每个调用独立并发，对话内轮次与工具调用串行。"""
+    """流式对话接口（SSE）：装载 → 贡献落位 → 起 run → 订阅流。每个调用独立并发，
+    对话内轮次与工具调用串行。
+
+    服务端内部起 run（恢复续跑 / 后台触发 / 挂起续起）**直接调本函数并传
+    ``http_request=None``**：内部调用没有传输层事实（path / client_ip /
+    Authorization 取内部默认），不构造假 Request 伪装 HTTP。"""
+    _req = parse_chat_request(
+        request,
+        path=str(http_request.url.path or "") if http_request is not None else "/chat_v2",
+        device_header=x_flops_device_id,
+    )
+    client_ip = (
+        _get_client_ip_from_request(http_request) if http_request is not None else "internal"
+    )
+    authorization = (
+        (http_request.headers.get("Authorization") or "").strip()
+        if http_request is not None else ""
+    )
     request_id = uuid.uuid4().hex[:8]
     request_start_time = time.time()
     session_log_file = None
