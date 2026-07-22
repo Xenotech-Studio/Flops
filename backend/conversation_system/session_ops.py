@@ -1,21 +1,19 @@
-"""贡献落位 —— 把这次调用的"输入"落进会话历史（端点塌缩第 2 项）。
+"""会话输入操作 —— 一次 chat 调用对历史的写行为（端点按意图分派执行）。
 
-**分派在端点**（用户定界：接口有哪几种写行为要在主函数一眼可见），本模块只提供
-每种行为的实现，全部同一签名：
+**没有「贡献步」这种 API 概念**（用户定界）：端点看到的是意图分派 + 会话实体操作
+（session.truncate_after / session.append / meta patch…），本模块只是这些操作的
+实现集合。标题命名在内核 Session（第一条用户发言自动命名 + renamed 事实）；
+续写口径的 ZWSP 占位由 Runner 起跑时自推导 —— 两者都不再跨层传递。
 
 - ``maybe_convert_continue_to_regenerate`` —— continue 前置：剥打断尾注，剥出锚点
-  则**就地把 req 改写成 regenerate**（含 req.body —— 与端点收到的 request dict
-  同一对象）
-- ``contribute_new_message``   —— 追加用户消息（附件/引用 isMeta、首条设标题、
-  设备绑定、落库；七行为里唯一产生内核 Query 的）
-- ``contribute_regenerate``    —— 截断到锚点（after_user_index / task_id 锚）
-  + 可选就地编辑 + 落库（前缀截断快路径）
-- ``contribute_continue``      —— 尾部形态校验 / ZWSP 注入判定 / meta-only patch
-- ``contribute_internal_resume`` / ``contribute_background_trigger`` /
-  ``contribute_resume_interaction`` —— 三种服务端续起：不产生新内容，只做各自的
-  可续检查与列表拷贝
-
-全部逻辑自历史端点内联块逐字迁入，行为同序同文案。
+  则就地把 req 改写成 regenerate（含 req.body）
+- ``append_user_message`` —— 新消息落历史（经 session.append，内核自动命名标题；
+  附件/引用 isMeta、设备绑定、落库），返回内核 Query —— 六种写行为里唯一产生
+  Query 的
+- ``resolve_regenerate_anchor`` / ``apply_regenerate_edit`` / ``persist_rewound_history``
+  —— 重答的实体操作三件套（配 session.truncate_after 用）
+- ``prepare_continue`` / ``prepare_internal_resume`` / ``prepare_background_trigger`` /
+  ``prepare_resume_interaction`` —— 各自的可续检查与 meta patch，无返回值
 """
 from __future__ import annotations
 
@@ -43,27 +41,10 @@ from tools.message_normalize import (
 from . import regenerate_prep as _regen_prep
 from .store import patch_conversation_root_meta
 
-
-@dataclass
-class ContributionOutcome:
-    """贡献落位后的会话侧状态（端点解包沿用既有局部名）。"""
-
-    messages: List[dict]
-    inject_zwsp_user_for_llm: bool = False
-    stream_initial_title: Optional[str] = None
-    regenerate: bool = False
-    continue_agent: bool = False
-    #: 本轮的内核 Query（仅 NEW_MESSAGE 非 None——七意图里唯一真正"贡献"的那种；
-    #: 重答/继续/续跑按 Query 模块的定义都不是贡献）。过渡期贡献的追加与持久化
-    #: 仍由本模块完成，Query 作为实体流经 runtime.start(session, query)；emit
-    #: 翻转后由 Runner.accept_query 消费。
-    query: Optional[Query] = None
-
-
-
 def maybe_convert_continue_to_regenerate(
     req: Any,
     *,
+    session: Any,
     conversation: Dict[str, Any],
     store: Any,
     redis_client: Any,
@@ -203,9 +184,9 @@ def apply_regenerate_edit(
 ) -> tuple:
     """编辑后重答：把客户端改写的 user 正文就地落到截断后的尾部（附件/引用/设备一并）。
 
-    返回 ``(unchanged_prefix_len, new_title)``：非编辑路径 ``(None, None)``（此时只
-    记录被重答消息的全文日志）；编辑路径返回被改 user 的下标（供落库快路径）与
-    可能更新的标题（编辑后全历史仅剩一条 user 时）。"""
+    返回 ``unchanged_prefix_len``（被改 user 的下标，供落库快路径；非编辑路径
+    None）。编辑后全历史仅剩一条 user 时经 ``session.title`` 重命名（内核 renamed
+    事实置位，改名帧由 Runner 发）。"""
     messages = session.messages
     if req.raw_client_message is None:
         if messages and messages[-1].get("role") == "user":
@@ -213,18 +194,19 @@ def apply_regenerate_edit(
                 f"{log_prefix()}[用户消息全文-重新生成]\n"
                 f"{_extract_text_from_message_content(messages[-1].get('content') or '')}"
             )
-        return None, None
+        return None
     unchanged_prefix_len, new_title = _regen_prep.apply_client_edit(
         messages, req.message, req.attachments, req.refs,
         active_device_id=req.active_device_id, conversation=conversation,
     )
     if new_title:
+        session.title = new_title   # 内核 renamed 置位 → Runner 发改名帧
         log.info(f"{log_prefix()}编辑后仅一条 user，已更新标题: {new_title}")
     log.info(
         f"{log_prefix()}[用户消息-编辑后重新生成]\n"
         f"{req.message if isinstance(req.message, str) else _extract_text_from_message_content(req.message)}"
     )
-    return unchanged_prefix_len, new_title
+    return unchanged_prefix_len
 
 
 def persist_rewound_history(
@@ -254,9 +236,10 @@ def persist_rewound_history(
         unchanged_prefix_len=(unchanged_prefix_len if unchanged_prefix_len is not None else len(messages)),
     )
 
-def contribute_continue(
+def prepare_continue(
     req: Any,
     *,
+    session: Any,
     conversation: Dict[str, Any],
     store: Any,
     redis_client: Any,
@@ -267,10 +250,9 @@ def contribute_continue(
     log_prefix: Callable[[], str],
     mark_timing: Callable[[str], None] = lambda _l: None,
 ) -> ContributionOutcome:
-    """CONTINUE：不新增消息，校验尾部形态、判定 ZWSP 注入、meta-only patch。"""
+    """CONTINUE：不新增消息 —— 校验尾部形态（400 守卫）+ meta-only patch。"""
     messages = conversation.get("messages", [])
     active_device_id = req.active_device_id
-    inject_zwsp_user_for_llm = False
     if messages and messages[-1].get("role") == "user" and messages[-1].get("isMeta"):
         raise HTTPException(
             status_code=400,
@@ -286,14 +268,7 @@ def contribute_continue(
         raise HTTPException(
             status_code=400, detail="continue_agent only applies when the last turn is assistant or tool"
         )
-    messages = list(messages)
-    if last_role == "assistant" and not messages[i].get("tool_calls"):
-        # 不写入 Redis isMeta+ZWSP；只在对 LLM 的 wire 中追加（见 build_llm_messages 之后）
-        # 排除 assistant.tool_calls：那条之后正常会跟 tool result，再注 ZWSP 会被夹到
-        # tool 段尾巴，DeepSeek 字面读成"用户发空消息"。
-        inject_zwsp_user_for_llm = True
     current_timestamp = datetime.now().isoformat()
-    conversation["messages"] = messages
     conversation["updated_at"] = current_timestamp
     # continue_agent 不新增消息（messages 仅是 list() 拷贝、内容与库内一致）——只需更新
     # updated_at + 设备绑定等 meta；原 save_merged_conversation 会全量重写所有消息
@@ -310,21 +285,13 @@ def contribute_continue(
         )
         _ca_patch["mentioned_devices"] = conversation["mentioned_devices"]
     patch_conversation_root_meta(redis_client, conv_key, _ca_patch)
-    log.info(
-        f"{log_prefix()}continue_agent: last={last_role}, "
-        f"llm_only_synthetic_user={bool(inject_zwsp_user_for_llm)}"
-    )
-    return ContributionOutcome(
-        messages=messages,
-        inject_zwsp_user_for_llm=inject_zwsp_user_for_llm,
-        regenerate=bool(req.regenerate),
-        continue_agent=bool(req.continue_agent),
-    )
+    log.info(f"{log_prefix()}continue_agent: last={last_role}")
 
 
-def contribute_internal_resume(
+def prepare_internal_resume(
     req: Any,
     *,
+    session: Any,
     conversation: Dict[str, Any],
     store: Any,
     redis_client: Any,
@@ -335,9 +302,8 @@ def contribute_internal_resume(
     log_prefix: Callable[[], str],
     mark_timing: Callable[[str], None] = lambda _l: None,
 ) -> ContributionOutcome:
-    """RESUME_RUN（reload 恢复）：从库内现状续跑 step 循环。"""
+    """RESUME_RUN（reload 恢复）：从库内现状续跑 step 循环（可续检查）。"""
     messages = conversation.get("messages", [])
-    inject_zwsp_user_for_llm = False
     # startup recovery sweep 内部触发：从 Redis 当前 messages 状态接着跑 step 循环。
     # 与 continue_agent 不同：不要求 last_role 是 assistant/tool——LLM 还没产出 assistant 时
     # 被 SIGTERM，messages 末尾可能仍是 user。也不写 Redis：messages 本就是 Redis 状态。
@@ -349,24 +315,16 @@ def contribute_internal_resume(
     if i < 0:
         raise HTTPException(status_code=400, detail="internal_resume: no resumable message")
     last_role = messages[i].get("role")
-    messages = list(messages)
-    if last_role == "assistant" and not messages[i].get("tool_calls"):
-        # 同 continue_agent：assistant.tool_calls 后还要走 tool 回合，不能注 ZWSP
-        inject_zwsp_user_for_llm = True
     log.info(
         f"{log_prefix()}internal_resume: "
-        f"run_id={req.internal_resume_run_id}, last_role={last_role}, "
-        f"llm_only_synthetic_user={bool(inject_zwsp_user_for_llm)}"
-    )
-    return ContributionOutcome(
-        messages=messages,
-        inject_zwsp_user_for_llm=inject_zwsp_user_for_llm,
+        f"run_id={req.internal_resume_run_id}, last_role={last_role}"
     )
 
 
-def contribute_background_trigger(
+def prepare_background_trigger(
     req: Any,
     *,
+    session: Any,
     conversation: Dict[str, Any],
     store: Any,
     redis_client: Any,
@@ -378,18 +336,16 @@ def contribute_background_trigger(
     mark_timing: Callable[[str], None] = lambda _l: None,
 ) -> ContributionOutcome:
     """BACKGROUND_TRIGGER（自主 run）：不写新用户消息，触发物是入口 drain 的 task_event。"""
-    messages = conversation.get("messages", [])
     # executor 后台任务在 agent 空闲时自主起的 run：不写任何新用户消息。
     # 触发物是 chat-entry drain 出来的 task_event（盖 arrival='trigger'），
     # drain 后 messages 末尾即该 isMeta user 消息，LLM 下一轮就看到。
-    messages = list(messages)
     log.info(f"{log_prefix()}background_trigger run starting")
-    return ContributionOutcome(messages=messages)
 
 
-def contribute_resume_interaction(
+def prepare_resume_interaction(
     req: Any,
     *,
+    session: Any,
     conversation: Dict[str, Any],
     store: Any,
     redis_client: Any,
@@ -407,14 +363,13 @@ def contribute_resume_interaction(
     # pending_user_interaction 标记、重派那个 tool_call 并应用已存回应，不经 LLM。
     if not messages:
         raise HTTPException(status_code=400, detail="resume_user_interaction: no messages to resume from")
-    messages = list(messages)
     log.info(f"{log_prefix()}resume_user_interaction run starting")
-    return ContributionOutcome(messages=messages)
 
 
-def contribute_new_message(
+def append_user_message(
     req: Any,
     *,
+    session: Any,
     conversation: Dict[str, Any],
     store: Any,
     redis_client: Any,
@@ -425,7 +380,8 @@ def contribute_new_message(
     log_prefix: Callable[[], str],
     mark_timing: Callable[[str], None] = lambda _l: None,
 ) -> ContributionOutcome:
-    """NEW_MESSAGE：追加用户消息 —— 七行为里唯一真正"贡献"、产生内核 Query 的。"""
+    """新消息落历史：经 session.append（第一条用户发言由内核自动命名标题），
+    附件/引用 isMeta 伴随、设备绑定、落库。返回内核 Query。"""
     messages = conversation.get("messages", [])
     message = req.message
     flops_attachment_meta = req.attachments
@@ -471,9 +427,9 @@ def contribute_new_message(
         # 队列/穿插（P2）会在那时改盖 'injection'。
         "arrival": "trigger",
     }
-    messages.append(user_message)
+    session.append(user_message)   # 第一条用户发言 → 内核自动命名标题（session.renamed 置位）
     if flops_attachment_meta:
-        messages.append(
+        session.append(
             {
                 "role": "user",
                 "content": _format_flops_attachment_is_meta_content(flops_attachment_meta),
@@ -481,7 +437,7 @@ def contribute_new_message(
             }
         )
     if flops_refs_meta:
-        messages.append(
+        session.append(
             {
                 "role": "user",
                 "content": _format_flops_refs_is_meta_content(flops_refs_meta),
@@ -489,18 +445,10 @@ def contribute_new_message(
             }
         )
 
-    # 如果是第一条消息，更新对话标题
-    if len(messages) == 1:
-        if isinstance(message, str):
-            conversation["title"] = message[:50]
-        else:
-            _tb = _extract_text_from_message_content(message) or (
-                "图片" if any(
-                    isinstance(p, dict) and p.get("type") == "image_url" for p in message
-                ) else "新对话"
-            )
-            conversation["title"] = _tb[:50]
-        stream_initial_title = conversation["title"]
+    if session.renamed:
+        # conversation 视图与 session.meta 尚未统一（RUN_UNIFICATION §5 第 4 步殿后）：
+        # 落库走 conversation dict，这里镜像一行。改名帧由 Runner 经 take_renamed 发。
+        conversation["title"] = session.title
         log.info(f"{log_prefix()}这是第一条消息，设置对话标题: {conversation['title']}")
 
     # 更新对话时间
@@ -518,29 +466,24 @@ def contribute_new_message(
     conversation["messages"] = messages
     store.save(user_id, conversation_id, conversation)
 
-    return ContributionOutcome(
-        messages=messages,
-        stream_initial_title=stream_initial_title,
-        query=Query(
-            content=message,
-            by=Contributor.USER,
-            attachments=list(flops_attachment_meta or []),
-            refs=list(flops_refs_meta or []),
-            metadata=dict(_umeta),
-        ),
+    return Query(
+        content=message,
+        by=Contributor.USER,
+        attachments=list(flops_attachment_meta or []),
+        refs=list(flops_refs_meta or []),
+        metadata=dict(_umeta),
     )
 
 
 __all__ = [
-    "ContributionOutcome",
     "maybe_convert_continue_to_regenerate",
-    "contribute_new_message",
+    "append_user_message",
     "RegenAnchor",
     "resolve_regenerate_anchor",
     "apply_regenerate_edit",
     "persist_rewound_history",
-    "contribute_continue",
-    "contribute_internal_resume",
-    "contribute_background_trigger",
-    "contribute_resume_interaction",
+    "prepare_continue",
+    "prepare_internal_resume",
+    "prepare_background_trigger",
+    "prepare_resume_interaction",
 ]
