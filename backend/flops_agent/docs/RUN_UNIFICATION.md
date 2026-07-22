@@ -125,9 +125,9 @@ ChatRequest 本身）：
 
 | # | 项 | 现状 | 状态 |
 |---|---|---|---|
-| B1 | `runtime.llm` 被 chat 旁路 | run_events 显式收 llm 参数，构建期 runtime.llm 空置（steward 已走 runtime.llm） | 待做（小刀） |
-| B2 | `Session.ends_with_open_reply` | continue 尾部形态判定与 zwsp 推导手写 tail-walk | 待做（小刀） |
-| B3 | interaction.py 与 hooks.py 双词汇 | `Interaction`/`StepPlan`（内核循环用）vs `InteractionPlan`/`StepPlan`（run_events 用）两套并存 | 待做（A1 清完后合并） |
+| B1 | `runtime.llm` 被 chat 旁路 | run_events 显式收 llm 参数，构建期 runtime.llm 空置 | ✅ 已清（`8175b63`） |
+| B2 | `Session.ends_with_open_reply` | zwsp 推导手写 tail-walk | ✅ 已清（`ce9ace0`，内核属性升级跳伴随） |
+| B3 | interaction.py 与 hooks.py 双词汇 | 两套循环裁决词汇并存 | ✅ 已清（hooks.py 退役，ToolGate/TurnDecision 并入 interaction） |
 | B4 | `Session.truncate_before` | 编辑后重答走 truncate_after+就地替换（保原消息 id）而非内核 truncate_before（换新消息）——语义差异可能有意 | **待用户裁定** |
 | B5 | `Agent.compose_request`/`recall`/`tools`/`model` + `session.agent` | 人设与记忆注入由 prompts.py 手拼；FlopsMemory.recall 返空；多人设未挂 session.agent | 待做（大仗，先设计） |
 | B6 | `notify_history_changed`/`HistoryChanged` | 产品 history_revision 帧自发，内核通知机制未用 | 记录 |
