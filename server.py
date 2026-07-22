@@ -1047,7 +1047,6 @@ from tools.chat_toolset import (
     build_available_tools_for_chat,
 )
 from tools.chat_dispatch import (
-    _flops_exec_adapter,
     _flops_llm_client,
     _flops_tool_executor,
     _merge_tool_result_chunk_delta,

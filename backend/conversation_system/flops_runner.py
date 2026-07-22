@@ -201,9 +201,9 @@ from llm_system.prompts import (
 )
 from tools import sensitive_decision as _sens_dec
 from tools.chat_dispatch import (
-    _flops_exec_adapter,
     _flops_llm_client,
     _flops_tool_executor,
+    _merge_tool_result_chunk_delta,
     execute_tool,
 )
 from tools.chat_toolset import (
@@ -649,9 +649,10 @@ class FlopsRunner(Runner):
     def _init_chat_state(self) -> None:
         """一轮 chat 的全部产品状态（原 97 个 scratch 字符串键，Phase B 溶为实例属性）。
 
-        scratch 仅剩 dispatch 适配器（进程级无状态，经 agent_ctx 取数）共享的
-        ``acc_partial`` / ``_tool_started_at`` / ``tool_domains_current`` 三键，
-        随 emit 翻转（execute_tool 收归方法）一并溶解。"""
+        scratch 字符串键已**全部溶解**（最后三键 ``acc_partial`` /
+        ``_tool_started_at`` / ``tool_domains_current`` 随 ``_execute_tool_slot``
+        收编而入 self）；``self.scratch`` 与 ``_HookContext.scratch`` 仅为
+        测试装载器兼容保留，运行期空置。"""
         # ── 请求级依赖（工厂 attach 时注入）───────────────────────────────
         self.is_chat_v2 = False
         self.chat_run_id = ""
@@ -750,6 +751,9 @@ class FlopsRunner(Runner):
         self.skip_kind: Any = None
         self.pending_agent_vision_attachments: List[Any] = []
         self.pending_skill_user_injections: List[Any] = []
+        self.tool_domains_current: Any = None
+        self.acc_partial: Any = None
+        self._tool_started_at: Any = None
         self.resume_dispatch_only_this_step = False
         # ── ask_user_question / 敏感审核 staging ─────────────────────────
         self.aq_questions: Any = None
@@ -1063,7 +1067,6 @@ class FlopsRunner(Runner):
                 llm_messages=self.llm_messages,
             )
             self.agent_ctx = agent_ctx
-            self.scratch = agent_ctx.scratch
 
             async def _cancel_check() -> bool:
                 # 打断意愿两个入口：内核 run.stop()（统一入口）与 Redis 取消键
@@ -1075,7 +1078,6 @@ class FlopsRunner(Runner):
             try:
                 async for _kev in self.run_events(
                     llm=_flops_llm_client,
-                    executor=_flops_exec_adapter,
                     context=agent_ctx,
                     cancel_check=_cancel_check,
                     max_steps=self.max_steps,
@@ -1273,7 +1275,7 @@ class FlopsRunner(Runner):
         self._opened_packages = _op
         self._skill_overlay = _sk
         # 步顶 tool_domains：挂起重入（before_step 内）要用；每个 slot 再各自刷新
-        self.scratch["tool_domains_current"] = ["/tools"] + list(_eff)
+        self.tool_domains_current = ["/tools"] + list(_eff)
         # 单条 system + 投影（inline 14493-14556）
         _pkg_catalog = get_available_domains()
         _opened_prompts = get_opened_package_prompts(_eff)
@@ -1428,7 +1430,7 @@ class FlopsRunner(Runner):
         _sk2 = self.conversation.get("skill_tool_package_overlay") or []
         if not isinstance(_sk2, list):
             _sk2 = []
-        self.scratch["tool_domains_current"] = ["/tools"] + list(_merge_opened_and_skill_overlay(_op2, _sk2))
+        self.tool_domains_current = ["/tools"] + list(_merge_opened_and_skill_overlay(_op2, _sk2))
         tcd = self.tool_calls_dict or []
         _td = tcd[i] if i < len(tcd) else {"function": {}}
         tool_name = (_td.get("function") or {}).get("name") or ""
@@ -1720,9 +1722,9 @@ class FlopsRunner(Runner):
             _slot = int((self._dispatch_slot or 0))
             _partial = None
             try:
-                _p = finalize_exec_terminal_result(dict(self.scratch.get("acc_partial") or {}))
+                _p = finalize_exec_terminal_result(dict(self.acc_partial or {}))
                 if isinstance(_p, dict):
-                    _t0 = self.scratch.get("_tool_started_at")
+                    _t0 = self._tool_started_at
                     if _t0 and "executor_elapsed_seconds" not in _p:
                         _p["executor_elapsed_seconds"] = max(0, int(time.time() - _t0))
                     _partial = _p
@@ -1799,9 +1801,8 @@ class FlopsRunner(Runner):
 
         返回 (handled, result)：
           handled=False → 非敏感路径 / tmp 预放行已代执行，直接用 result
-          handled=True  → 已把审核结论 staged 进 scratch，交 after_execute 分派
+          handled=True  → 已把审核结论 staged 进 runner 态，交 after_execute 分派
         """
-        s = self.scratch
         tool_name = call.function.name
         parsed = self.parsed_tool_args or {}
         i = int((self.slot_index or 0))
@@ -1828,7 +1829,7 @@ class FlopsRunner(Runner):
             return _flops_tool_executor.execute(_obj, ToolContext(
                 user_id=self.user_id, conversation_id=self.conversation_id,
                 function_name=tool_name,
-                tool_domains=s.get("tool_domains_current") or ["/tools"],
+                tool_domains=self.tool_domains_current or ["/tools"],
                 client_ip=self.client_ip,
             ))
 
@@ -1927,7 +1928,7 @@ class FlopsRunner(Runner):
             llm_messages=self.llm_messages,
             redis_client=app_state.redis_client_user,
             conversation_store=_conversation_store,
-            tool_domains=self.scratch.get("tool_domains_current") or ["/tools"],
+            tool_domains=self.tool_domains_current or ["/tools"],
             execute_tool_fn=execute_tool,
             build_llm_messages_fn=build_llm_messages_with_context_projection,
             _format_message_metadata=format_message_metadata,
@@ -2382,10 +2383,9 @@ class FlopsRunner(Runner):
     async def _h_after_tool(self, call, result, ctx):
         """结果整形（终端折叠归一 + agent_blocks 兜底 + pending_question staging）
         + subagent duration_seconds + ask 桥接续接。"""
-        s = ctx.scratch
         tool_name = call.function.name
         # ── 原基类 after_tool 体：终端结果归一 + 子 agent 提问桥接 staging ──
-        acc_partial = s.get("acc_partial")
+        acc_partial = self.acc_partial
         if isinstance(result, dict) and tool_name in (
             "local_exec_command",
             "local_cursor_agent",
@@ -2440,7 +2440,7 @@ class FlopsRunner(Runner):
                         or "claude",
                         "session_id": _pq_sid,
                     }
-        t0 = s.get("_tool_started_at")
+        t0 = self._tool_started_at
         if (
             t0
             and tool_name in (
@@ -3031,7 +3031,6 @@ class FlopsRunner(Runner):
         self,
         *,
         llm: Any,
-        executor: Any,
         context: Any,
         cancel_check: Any = None,
         max_steps: int = -1,
@@ -3166,7 +3165,7 @@ class FlopsRunner(Runner):
                         yield event
                     # 流式派发：执行器可经 ctx.stream_sink(delta) 增量输出，
                     # 每个 delta 成为一条 ToolResultDelta；非流式执行器不触 sink。
-                    async for event, result in self._dispatch_streaming(executor, run_call, ctx, idx):
+                    async for event, result in self._dispatch_streaming(run_call, ctx, idx):
                         if event is not None:
                             yield event
 
@@ -3230,27 +3229,44 @@ class FlopsRunner(Runner):
             await self._h_finalize(ctx, decision.reason or "stop")
             return
 
-    async def _dispatch_streaming(self, executor: Any, call: Any, ctx: Any, idx: int):
+    async def _execute_tool_slot(self, call: Any, stream_sink: Any) -> Any:
+        """内核 ToolExecutor seam 的本类实现（原 chat_dispatch._FlopsExecAdapter，
+        scratch 三键随收编溶为实例属性）：补齐产品维度（当前打开的工具包 →
+        tool_domains），并把工具的流式增量同时喂给打断快照累积器。"""
+        self._tool_started_at = time.time()
+        acc: Dict[str, Any] = {}
+        self.acc_partial = acc
+        _downstream = stream_sink
+
+        def _sink(delta: dict) -> None:
+            # 累积完整原始输出：打断时落库回看 + 完成时作为折叠的原始来源
+            _merge_tool_result_chunk_delta(acc, delta)
+            if _downstream is not None:
+                _downstream(delta)
+
+        return await _flops_tool_executor.execute(
+            call,
+            ToolContext(
+                user_id=self.user_id,
+                conversation_id=self.conversation_id,
+                function_name=call.function.name,
+                tool_domains=self.tool_domains_current or ["/tools"],
+                client_ip=self.client_ip,
+                stream_sink=_sink,
+            ),
+        )
+
+    async def _dispatch_streaming(self, call: Any, ctx: Any, idx: int):
         """一次带流式支持的工具执行（AgentLoop._dispatch 的移植）。
 
-        执行器经 ``ctx.stream_sink`` 每推一个 delta 便 yield 一条
+        执行经 stream_sink 每推一个 delta 便 yield 一条
         ``(ToolResultDelta, None)``，收尾 yield ``(None, result)`` 携带返回值。
         """
         q: asyncio.Queue = asyncio.Queue()
-        tctx = ToolContext(
-            user_id=ctx.user_id,
-            conversation_id=ctx.conversation_id,
-            function_name=call.function.name,
-            tool_domains=[],
-            client_ip=ctx.client_ip,
-            request_id=ctx.request_id,
-            stream_sink=q.put_nowait,
-            agent_ctx=ctx,
-        )
 
         async def _exec_task():
             try:
-                return await executor.execute(call, tctx)
+                return await self._execute_tool_slot(call, q.put_nowait)
             finally:
                 q.put_nowait(_STREAM_END)
 

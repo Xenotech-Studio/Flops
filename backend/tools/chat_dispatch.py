@@ -178,41 +178,7 @@ class _FlopsLLMClient:
     async def acompletion(self, **kw):
         return await _llm_stream_client.acompletion(**kw)
 
-class _FlopsExecAdapter:
-    """内核 ToolExecutor 实现：**无状态、进程级唯一**。
-
-    补齐内核不知道的产品维度（当前已打开的工具包 → tool_domains），并把工具的
-    流式增量同时喂给"打断快照累积器"。运行期状态经 ``tctx.agent_ctx`` 取，
-    不闭包捕获任何请求变量 —— 与 _FlopsLLMClient 同一判据。
-    """
-
-    async def execute(self, call, tctx):
-        actx = tctx.agent_ctx
-        s = actx.scratch if actx is not None else {}
-        s["_tool_started_at"] = time.time()
-        acc: Dict[str, Any] = {}
-        s["acc_partial"] = acc
-        _downstream = tctx.stream_sink
-
-        def _sink(delta: dict) -> None:
-            # 累积完整原始输出：打断时落库回看 + 完成时作为折叠的原始来源
-            _merge_tool_result_chunk_delta(acc, delta)
-            if _downstream is not None:
-                _downstream(delta)
-
-        return await _flops_tool_executor.execute(
-            call,
-            ToolContext(
-                user_id=tctx.user_id,
-                conversation_id=tctx.conversation_id,
-                function_name=call.function.name,
-                tool_domains=s.get("tool_domains_current") or ["/tools"],
-                client_ip=tctx.client_ip,
-                stream_sink=_sink,
-            ),
-        )
-
-
 _flops_tool_executor = _FlopsToolExecutor()
 _flops_llm_client = _FlopsLLMClient()
-_flops_exec_adapter = _FlopsExecAdapter()
+# （_FlopsExecAdapter 已收编为 FlopsRunner._execute_tool_slot —— 执行态挂 runner 实例，
+#   scratch 传递退役。）
