@@ -55,11 +55,14 @@ LLM、``on_stream_end``、``prepare_dispatch``、``after_execute`` 交互、产�
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 import logging
 import time
 import uuid
 from typing import Any, AsyncIterator, Dict, List, Optional
+
+import app_state
 
 from flops_agent import Interaction, Runner, StepPlan
 from flops_agent import events as _ev
@@ -103,6 +106,49 @@ logger = logging.getLogger(__name__)
 # _CHAT_INTERRUPT_MARK 引用本常量）：continue_agent 的剥离逻辑按字面匹配它，
 # 两处字面量一旦漂移，打断痕迹就剥不掉。
 CHAT_INTERRUPT_MARK = "[用户手动打断回复]"
+
+
+def pending_tool_calls_key(run_id: str) -> str:
+    """Phase-5.C：run 的未收齐工具派发登记（Redis HASH）。原 server._pending_tool_calls_key。"""
+    return f"pending_tool_calls:{run_id}"
+
+
+# Phase-5.C resume 的请求内传递：本步以旧 run_id 接管派发时，执行端路由据此识别
+# "这些 tool_call/task 是续跑不是新发"。原 server 同名 contextvars（server 侧旧名重绑）。
+_executor_resume_tool_call_ids: contextvars.ContextVar[frozenset] = contextvars.ContextVar(
+    "_executor_resume_tool_call_ids", default=frozenset()
+)
+_executor_resume_task_ids: contextvars.ContextVar[frozenset] = contextvars.ContextVar(
+    "_executor_resume_task_ids", default=frozenset()
+)
+
+
+def _format_ask_answers_for_subagent(answers: Any) -> str:
+    """把 ask_user_question 的用户选择(answers=[{header,question,answer}])拼成喂回子 agent 的 prompt。
+
+    单题：直接就是选项结果本身（如 "川菜"），不加任何前缀——子 agent 刚问完，自然能对应。
+    多题（一个 AskUserQuestion 里问了多个）：逐题列出 "题目：答案"，让子 agent 一一对上。
+    """
+    items: List[Dict[str, Any]] = []
+    if isinstance(answers, list):
+        for a in answers:
+            if isinstance(a, dict) and str(a.get("answer") or "").strip():
+                items.append(a)
+    if not items:
+        return "用户已做出选择。"
+    if len(items) == 1:
+        return str(items[0].get("answer") or "").strip()
+    lines: List[str] = []
+    for a in items:
+        v = str(a.get("answer") or "").strip()
+        label = str(a.get("header") or a.get("question") or "").strip()
+        lines.append(f"{label}：{v}" if label else v)
+    return "\n".join(lines)
+
+
+def _time_offset(start_time: float) -> str:
+    """日志前缀用的相对时刻（与 server.get_time_offset 同格式；仅日志，不进帧）。"""
+    return f"+{time.time() - start_time:.3f}s"
 
 
 class _HookContext:
@@ -255,7 +301,150 @@ class FlopsRunner(Runner):
                         await ctx.emit(f"data: {_rio.sse_event}\n\n")
                     if getattr(_rio, "should_return", False):
                         return _LegacyStepPlan.stop("resume_user_interaction")
-        return await self.hooks.before_step(ctx)
+        return await self._plan_step_bridges(ctx)
+
+    @staticmethod
+    def _recent_assistant_has_reasoning(messages) -> bool:
+        """近 12 条里有带 reasoning 的 assistant 轮（合成轮据此补一段思考，与历史一致）。"""
+        return any(
+            isinstance(_m, dict)
+            and _m.get("role") == "assistant"
+            and (_m.get("reasoning_content") or "").strip()
+            for _m in messages[-12:]
+        )
+
+    async def _plan_step_bridges(self, ctx) -> _LegacyStepPlan:
+        """步顶桥接注入 → SKIP_LLM，否则 PROCEED（原基类 before_step 体）。
+
+        1. Phase-5.C resume —— step 0 且尾条 assistant.tool_calls 悬空 + Redis
+           pending_tool_calls 存在 → 直接派发既有调用（设 resume contextvars），跳过 LLM。
+        2. ask_user_question 桥接 —— staged 的子 agent 提问 → 注入合成 ask_user_question。
+        3. subagent_continue 桥接 —— staged 的用户答案 → 注入合成 subagent_continue。
+        """
+        s = ctx.scratch
+        step = ctx.step
+        request_id = ctx.request_id
+        request_start_time = s.get("request_start_time", 0.0)
+        is_chat_v2 = s.get("is_chat_v2", False)
+        chat_run_id = s.get("chat_run_id", "")
+        messages = ctx.messages
+        llm_messages = ctx.llm_messages
+        s["resume_dispatch_only_this_step"] = False
+        redis_client = app_state.redis_client_user
+
+        # 1) Phase-5.C resume
+        if step == 0 and is_chat_v2 and chat_run_id and redis_client and messages:
+            _last_msg = messages[-1] if isinstance(messages[-1], dict) else None
+            if (
+                _last_msg
+                and _last_msg.get('role') == 'assistant'
+                and isinstance(_last_msg.get('tool_calls'), list)
+                and _last_msg['tool_calls']
+            ):
+                try:
+                    pending_key = pending_tool_calls_key(chat_run_id)
+                    if redis_client.exists(pending_key):
+                        tool_calls_dict = list(_last_msg['tool_calls'])
+                        s["assistant_msg"] = dict(_last_msg)
+                        s["tool_message_content"] = _last_msg.get('content') or ''
+                        _resume_tool_call_ids = {
+                            str((tc.get('id') if isinstance(tc, dict) else None) or '')
+                            for tc in tool_calls_dict
+                        }
+                        _resume_tool_call_ids.discard('')
+                        _resume_task_ids = set()
+                        try:
+                            _hash_raw = redis_client.hgetall(pending_key) or {}
+                            for _k_b, _v_b in _hash_raw.items():
+                                _v_s = _v_b.decode("utf-8") if isinstance(_v_b, bytes) else str(_v_b)
+                                try:
+                                    _entry = json.loads(_v_s)
+                                except Exception:
+                                    continue
+                                if isinstance(_entry, dict):
+                                    _tid = str(_entry.get("task_id") or "").strip()
+                                    if _tid:
+                                        _resume_task_ids.add(_tid)
+                        except Exception:
+                            pass
+                        _executor_resume_tool_call_ids.set(frozenset(_resume_tool_call_ids))
+                        _executor_resume_task_ids.set(frozenset(_resume_task_ids))
+                        s["resume_dispatch_only_this_step"] = True
+                        logger.info(
+                            f"[{request_id}] {_time_offset(request_start_time)} "
+                            f"Phase 5.C resume: skip LLM, dispatch existing {len(tool_calls_dict)} tool_call(s); "
+                            f"resumed task_ids={len(_resume_task_ids)}"
+                        )
+                        return _LegacyStepPlan.skip_llm(tool_calls_dict)
+                except Exception as _resume_e:
+                    logger.warning(f"resume detection failed: {_resume_e}")
+
+        # 2) ask_user_question bridge
+        auto_ask = s.get("auto_ask_pending_questions")
+        if auto_ask:
+            s["auto_ask_pending_questions"] = None
+            _bridge_id = f"call_{uuid.uuid4().hex[:12]}_flops_auto_ask"
+            _bridge_tc = {
+                "id": _bridge_id,
+                "type": "function",
+                "function": {
+                    "name": "ask_user_question",
+                    "arguments": json.dumps({"questions": auto_ask}, ensure_ascii=False),
+                },
+            }
+            _bridge_asst = {"role": "assistant", "content": "", "tool_calls": [_bridge_tc]}
+            if self._recent_assistant_has_reasoning(messages):
+                _bridge_asst["reasoning_content"] = (
+                    "子 agent 需要用户在几个选项里拍板。我直接把这个问题原样转呈给用户选择，不替他猜。"
+                )
+            messages.append(_bridge_asst)
+            llm_messages.append(_bridge_asst)
+            s["assistant_msg"] = _bridge_asst
+            s["tool_message_content"] = ""
+            s["resume_dispatch_only_this_step"] = True
+            logger.info(
+                f"[{request_id}] {_time_offset(request_start_time)} "
+                f"自动桥接 pending_question → 注入 ask_user_question（无叙述），跳过 LLM 直接 dispatch"
+            )
+            return _LegacyStepPlan.skip_llm([_bridge_tc])
+
+        # 3) subagent_continue bridge
+        auto_cont = s.get("auto_continue_subagent")
+        if auto_cont:
+            s["auto_continue_subagent"] = None
+            _cont_prompt = _format_ask_answers_for_subagent(auto_cont.get("answers"))
+            _cont_args = {
+                "agent_type": auto_cont.get("agent_type") or "claude",
+                "session_id": auto_cont.get("session_id") or "",
+                "prompt": _cont_prompt,
+            }
+            _cont_id = f"call_{uuid.uuid4().hex[:12]}_flops_auto_continue"
+            _cont_tc = {
+                "id": _cont_id,
+                "type": "function",
+                "function": {
+                    "name": "subagent_continue",
+                    "arguments": json.dumps(_cont_args, ensure_ascii=False),
+                },
+            }
+            _cont_asst = {"role": "assistant", "content": "", "tool_calls": [_cont_tc]}
+            if self._recent_assistant_has_reasoning(messages):
+                _cont_asst["reasoning_content"] = (
+                    "用户已做出选择。我把结果原样喂回子 agent 让它继续，不另外发挥。"
+                )
+            messages.append(_cont_asst)
+            llm_messages.append(_cont_asst)
+            s["assistant_msg"] = _cont_asst
+            s["tool_message_content"] = ""
+            s["resume_dispatch_only_this_step"] = True
+            logger.info(
+                f"[{request_id}] {_time_offset(request_start_time)} "
+                f"自动续接 subagent（无叙述）→ 注入 subagent_continue 把用户选择喂回 session "
+                f"{str(_cont_args['session_id'])[:8]}，跳过 LLM 直接 dispatch"
+            )
+            return _LegacyStepPlan.skip_llm([_cont_tc])
+
+        return _LegacyStepPlan.proceed()
 
     async def _h_build_request(self, ctx):
         """LLM 请求：先发"思考中"帧（inline 14486），补 llm_call_start 打点。"""
