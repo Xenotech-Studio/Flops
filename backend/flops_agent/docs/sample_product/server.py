@@ -29,6 +29,7 @@ from flops_agent import (  # noqa: E402
     Query,
     Runner,
     Runtime,
+    SampleDeepseekClient,
     ToolContext,
 )
 
@@ -111,8 +112,8 @@ class SampleRunner(Runner):
 # ══════════════════════════════════════════════════════════════════════════
 
 class ScriptedLLM:
-    """脚本化流式 client。真实产品换成 litellm 包装（wire sanitize + 退避重试 ——
-    provider 细节；内核只要求 acompletion 返回异步可迭代流、CancelledError 上抛）。"""
+    """脚本化流式 client —— **测试替身**：按剧本回放固定 chunk，离线确定性。
+    真实运行用内核自带的 SampleDeepseekClient（见 main），或自实现 LLMStreamClient。"""
 
     def __init__(self, script: List[Dict[str, Any]]):
         self._script, self._i = script, 0
@@ -226,11 +227,12 @@ class InMemoryRunStore:
 # 5. 端点 —— 聊天 / 取消 / 启动恢复
 # ══════════════════════════════════════════════════════════════════════════
 
-def build_runtime(script: List[Dict[str, Any]], agent: Optional[Agent] = None) -> Runtime:
-    """产品启动时装配一次。全部 seam 在此接线；之后每个请求只 start。"""
+def build_runtime(llm: Any, agent: Optional[Agent] = None) -> Runtime:
+    """产品启动时装配一次。全部 seam 在此接线；之后每个请求只 start。
+    ``llm`` 是任意 LLMStreamClient —— 真实运行传 SampleDeepseekClient，测试传 ScriptedLLM。"""
     return Runtime(
         agent=agent,
-        llm=ScriptedLLM(script),
+        llm=llm,
         tools=TOOLS,
         database=InMemoryDatabase(),      # 真实产品：Redis cache-aside + SQLite
         run_store=InMemoryRunStore(),     # 真实产品：Redis
@@ -293,22 +295,29 @@ async def on_startup(runtime: Runtime) -> int:
 # 6. 跑一遍（in-process 演示；真实部署是三进程 —— local_executor.py / frontend.html）
 # ══════════════════════════════════════════════════════════════════════════
 
-async def _demo(title: str, script, text, agent=None):
+async def _demo(title: str, llm, text, agent=None):
     print(f"\n{'=' * 66}\n{title}\n{'=' * 66}")
-    runtime = build_runtime(script, agent=agent)
+    runtime = build_runtime(llm, agent=agent)
     async for line in handle_chat_request(runtime, "demo", text):
         print("  " + line.strip())
 
 
 async def main() -> None:
-    await _demo("纯文字", [{"chunks": ["你好，", "我是示例。"]}], "你好")
-    await _demo("安全工具", [
+    # 真实 LLM：给了 DEEPSEEK_API_KEY 就用内核自带的 SampleDeepseekClient 真连 DeepSeek
+    key = os.environ.get("DEEPSEEK_API_KEY")
+    if key:
+        await _demo("真连 DeepSeek", SampleDeepseekClient(key), "用一句话说你是谁")
+    else:
+        print("（设 DEEPSEEK_API_KEY 可看真连 DeepSeek；以下用脚本替身演示机制）")
+
+    # 机制展示用脚本替身（工具调用/安全门禁/记忆需要确定性，真模型不会按剧本调工具）
+    await _demo("安全工具（脚本）", ScriptedLLM([
         {"tool_calls": [{"id": "c1", "name": "run_command", "arguments": {"command": "ls"}}]},
         {"content": "列好了。"},
-    ], "看看目录")
+    ]), "看看目录")
     mem = NotebookMemory()
     agent = Agent(id="a1", name="小助手", instructions="话很少。", memory=mem, tools=[])
-    await _demo("带人设与记忆", [{"chunks": ["好的。"]}], "我叫小明", agent=agent)
+    await _demo("带人设与记忆（脚本）", ScriptedLLM([{"chunks": ["好的。"]}]), "我叫小明", agent=agent)
     await asyncio.sleep(0.05)
     print(f"    记忆：{mem.notes}")
     print("\n真实部署：本进程起 HTTP/WS server，另跑 python local_executor.py 连上来，"
