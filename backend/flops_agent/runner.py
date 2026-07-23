@@ -149,6 +149,7 @@ class Runner:
                 return RunStatus.DONE
 
             if not await self.should_continue():
+                await self.on_loop_end()
                 await self.emit(_ev.LoopFinished(reason="stop"))
                 return RunStatus.DONE
             self.step += 1
@@ -315,6 +316,12 @@ class Runner:
 
     async def on_loop_start(self) -> None:
         """这一轮开始（第一步之前）—— 产品在此发入口帧。"""
+        return None
+
+    async def on_loop_end(self) -> None:
+        """这一轮正常收束、终帧 ``LoopFinished`` 之前 —— 产品在此发收尾帧（如用量
+        汇总）。仅在 ``should_continue`` 判定收束时调用；挂起 / 打断 / max_steps
+        提前退出不经此。"""
         return None
 
     async def on_step_end(self) -> None:

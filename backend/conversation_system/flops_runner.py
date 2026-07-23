@@ -2,11 +2,10 @@
 
 **位置刻意在产品侧**：内核里出现产品专用 Runner，就等于产品知识又住回内核了。
 
-现状（2026-07-22，Run 统一第 8 步进行中）：**生产步循环已由本类驱动** ——
-``run_events()``（AgentLoop.run 的移植）在 chat_v2 的 generate_response 里跑，
-钩子调用点全部在本类上。产品逻辑仍在两个钩子类（``_FlopsAgentHooks`` 1012 行 +
-``_FlopsRunHooks`` 355 行）与闭包工厂（``_build_chatv2_driver`` 840 行）里、经
-``ctx.scratch`` 传递 —— 第 8 步的余下工作就是把它们逐条搬成本类方法体。
+现状（2026-07-23，循环塌缩完成）：**内核 ``Runner.loop()`` 是唯一生产步循环**，
+驱动本类的 ``run_step()``（一步的产品步体）与钩子（``_h_*`` 帧发射体）。已无
+平行的 ``run_events`` 生成器、无 ``ctx`` 事件队列、无 ``drv_*_sse`` 桥接：钩子
+直接 ``await self.emit(事件对象)``，``FlopsRunner.emit`` 收口 wire 序列化。
 
 覆写点映射（2026-07-22 逐个核实）
 ---------------------------------
@@ -575,12 +574,10 @@ class RunTimeline:
 
 
 class FlopsRunner(Runner):
-    """Flops 的一轮对话执行。**生产 chat_v2 步循环即本类 ``run_events()``。**
-
-    迁移纪律：钩子方法体一条条搬进本类，每搬一条跑一次 golden —— 跳过委托期直接
-    重写的话，帧序一旦对不上就无从判断是搬错了哪条。上面的 kernel 契约覆写点
-    （plan_step / build_request / …）是 emit 形态的落点，等钩子体搬完、run_events
-    翻 emit 时启用。
+    """Flops 的一轮对话执行。**内核 ``Runner.loop()`` 驱动本类的 ``run_step()``** ——
+    步循环（max_steps / 取消 / step++ / should_continue / 收束 + 终帧）归内核，
+    产品只提供一步的步体（run_step）与各钩子（``_h_*`` 帧发射体）。emit 经
+    ``FlopsRunner.emit`` 序列化为 SSE 字节。
     """
 
 
@@ -721,7 +718,6 @@ class FlopsRunner(Runner):
         # ── 收尾 ─────────────────────────────────────────────────────────
         self.final_conversation: Any = None
         self.final_messages: Any = None
-        self._remember_pending = False
 
     # ── emit 形态（Run 统一第 9 步翻转）：内核 drive() 直接驱动本类 ────────────
     #
@@ -735,12 +731,15 @@ class FlopsRunner(Runner):
         return None
 
     async def finalize(self, status: RunStatus) -> None:
-        """记忆经内核 seam：``Agent.schedule_remember``（后台、失败不影响本轮）。
+        """内核 drive() 在 loop() 之后调本方法：记忆经内核 seam
+        ``Agent.schedule_remember``（后台、失败不影响本轮）。
 
-        只在整轮真正收束时蒸馏（run_events 走到 _h_finalize 置 _remember_pending；
-        挂起/取消的半截轮不进长期记忆——与内核「只在 DONE 时记」的约定叠加）。
-        落库不走内核默认 persist：产品各保存点已细粒度落库。"""
-        if not self._remember_pending or status is not RunStatus.DONE:
+        只在整轮**正常收束**（status=DONE 且 on_loop_end 已落 final_*）时蒸馏 ——
+        挂起 / 取消 / max_steps / plan.stop 的半截轮 final_* 为空或状态非 DONE，不进
+        长期记忆。落库不走内核默认 persist：产品各保存点已细粒度落库。"""
+        if status is not RunStatus.DONE:
+            return
+        if self.final_conversation is None or self.final_messages is None:
             return
         agent = self.agent
         if agent is None:
@@ -1013,24 +1012,20 @@ class FlopsRunner(Runner):
                 llm_messages=self.llm_messages,
             )
             self.agent_ctx = agent_ctx
+            self._loop_ctx = agent_ctx   # run_step / 收束钩子从此取 ctx
             if self.run is not None and _executor_inflight_cancel is not None:
                 # 打断传播到在途工具执行：stop 生效即对执行端下发 cancel_tool。
                 _uid, _cid = self.user_id, self.conversation_id
                 self.run.on_stop(lambda: _executor_inflight_cancel(_uid, _cid))
 
-            async def _cancel_check() -> bool:
-                # 打断入口只有 run.stop() 一个（RUN_UNIFICATION §1 修订）：store 里的
-                # 意愿由内核 stop watcher 搬成内存标志，检查点零 IO 逐 chunk 读。
-                return self.run is not None and self.run.stop_requested
+            # loop-start seam（产品：context_projection_l1 —— 生产恒 None，投影帧已在上方直接发）
+            await self._h_on_loop_start(agent_ctx)
 
             try:
-                # run_events 现在 emit-native（直接 await self.emit）：LoopFinished 的
-                # send_queue_pending 与逐帧让出事件循环都在 FlopsRunner.emit 里统一处理。
-                await self.run_events(
-                    context=agent_ctx,
-                    cancel_check=_cancel_check,
-                    max_steps=self.max_steps,
-                )
+                # 内核 loop() 驱动本类 run_step —— 步循环（max_steps / 取消 / step++ /
+                # should_continue / 收束 + 终帧）归内核；run_step 只是一步的产品步体。
+                # LoopFinished.send_queue_pending 与逐帧让出事件循环在 FlopsRunner.emit 统一处理。
+                await super().loop()
             except asyncio.CancelledError:
                 # chat_v2 worker task.cancel()：按阶段落打断快照 + cancelled SSE，
                 # 再原样上抛让 worker 正常收尾。
@@ -2885,13 +2880,6 @@ class FlopsRunner(Runner):
 
         return TurnDecision.auto()
 
-    async def _h_finalize(self, ctx, reason: str) -> None:
-        """post-loop 收束：标记「整轮已收束」——记忆蒸馏由内核 seam 在 drive 的
-        finalize(status=DONE) 时经 Agent.schedule_remember 调度（FlopsMemory）。"""
-        if self.final_conversation is None or self.final_messages is None:
-            return
-        self._remember_pending = True
-
     async def _h_on_loop_end(self, ctx) -> None:
         """run 收尾：最终落库/usage_runs/标题 agent（闭包）→ usage 帧（终帧之前）。"""
         fin = self.drv_finish_run
@@ -2928,16 +2916,19 @@ class FlopsRunner(Runner):
     # `_sse_serialize`，保持 pull 才能逐条搬迁逐次对拍。全部搬完后（第 9 步）
     # 再翻成 emit 形态并删除本方法。
 
-    async def run_events(
-        self,
-        *,
-        context: Any,
-        cancel_check: Any = None,
-        max_steps: int = -1,
-    ) -> AsyncIterator[Any]:
-        ctx = context
+    async def run_step(self) -> bool:
+        """一步 chat_v2（原 run_events 步体，emit-native）。**内核 loop() 驱动本方法** —— 
+        步循环（max_steps / 取消 / step++ / should_continue / 收束）归内核，产品只提供
+        步体与钩子。
+
+        返回 ``False`` = 流 / 派发途中被打断（内核 loop 发 on_cancelled + Cancelled）。
+        挂起：置 ``self.suspend_marker`` + 发 Suspended、返回 True（内核 loop 见
+        suspend_marker → SUSPENDED，不发 LoopFinished）。plan.stop：置
+        ``self.stopped_reason``、返回 True（内核 loop 发 LoopFinished + DONE）。
+        帧序契约（ready 全前置 / 流式 delta / DENY 补帧 / 取消时机）逐条保留。
+        """
+        ctx = self._loop_ctx
         messages = ctx.messages
-        # 双列表：产品维护独立的 LLM 投影列表时，循环追加的每一轮同步镜像进去。
         llm_messages = ctx.llm_messages if ctx.llm_messages is not None else messages
 
         def _append_turn(msg: dict) -> None:
@@ -2945,158 +2936,135 @@ class FlopsRunner(Runner):
             if llm_messages is not messages:
                 llm_messages.append(msg)
 
-        # loop-start seam（产品：context_projection_l1 / 标题入场帧）
-        await self._h_on_loop_start(ctx)
+        ctx.step = self.step
 
-        step = 0
-        while True:
-            if max_steps >= 0 and step >= max_steps:
-                await self.emit(_ev.LoopFinished(reason="max_steps"))
-                await self._h_finalize(ctx, "max_steps")
-                return
-            if await _cancelled(cancel_check):
-                await self._h_on_cancelled(ctx)
-                await self.emit(_ev.Cancelled())
-                return
-            ctx.step = step
+        # 0) step plan：常态 / skip-LLM（恢复 + 桥接）/ 停止
+        plan = await self._h_before_step(ctx)
+        if plan.stop:
+            self.stopped_reason = plan.reason or "stop"
+            return True
 
-            # 0) step plan：常态 / skip-LLM（恢复 + 桥接）/ 停止
-            plan = await self._h_before_step(ctx)
-            if plan.stop:
-                await self.emit(_ev.LoopFinished(reason=plan.reason or "stop"))
-                await self._h_finalize(ctx, plan.reason or "stop")
-                return
+        if plan.skip_llm:
+            # 产品已把 assistant.tool_calls 轮补进历史；这里只管派发。
+            tool_calls = list(plan.tool_calls)
+        else:
+            # 1) 构造本步 completion 请求（产品钩子构造；None 时内核兜底）
+            req = await self._h_build_request(ctx)
+            if req is None:
+                req = {"messages": messages, "stream": True}
+            # LLM 异常上抛（生产恒 raise_llm_errors=True）：宿主自己错误归类、落库并发错误帧。
+            stream = await self.runtime.llm.acompletion(**req)
 
-            if plan.skip_llm:
-                # 产品已把 assistant.tool_calls 轮补进历史；这里只管派发。
-                tool_calls = list(plan.tool_calls)
+            # 2) 流解析为结构化事件（产品可改写）
+            acc = _StreamAccumulator()
+            async for chunk in stream:
+                # raw-chunk seam：usage / finish_reason / 供应商私有字段 + 延迟打点
+                await self._h_on_chunk(chunk, ctx)
+                # 逐 chunk 取消探测（在 on_chunk 之后，与旧 run_events 同时机）：
+                # 流中途设了取消标记就停，不再排空上游 token。返回 False → 内核 loop 收尾。
+                if self.run is not None and self.run.stop_requested:
+                    return False
+                for event in acc.feed(chunk):
+                    event = await self._h_on_event(event, ctx)
+                    if event is not None:
+                        await self.emit(event)
+
+            # 流结束：per-step 记账 seam（usage / 耗时 / 调用元信息），先于 assistant 轮成型
+            await self._h_on_stream_end(ctx)
+
+            # 3) 落 assistant 轮（产品可重塑）
+            tool_calls = acc.tool_calls()
+            assistant_msg = await self._h_build_assistant_message(
+                acc.text, acc.reasoning, tool_calls, ctx
+            )
+            if assistant_msg is None:
+                assistant_msg = {"role": "assistant", "content": acc.text or ""}
+                if acc.reasoning:
+                    assistant_msg["reasoning_content"] = acc.reasoning
+                if tool_calls:
+                    assistant_msg["tool_calls"] = [_tc_to_openai(tc) for tc in tool_calls]
+            _append_turn(assistant_msg)
+
+        # 3.5) 派发预备：产品可改写整个派发列表 + 派发前落库
+        prepared = await self._h_prepare_dispatch(tool_calls, ctx)
+        if prepared is not None:
+            tool_calls = list(prepared)
+
+        # 全部调用先行通告（参数完整 → waiting 态）：产品契约是 ready 帧全部先于任何执行
+        for idx, call in enumerate(tool_calls):
+            await self.emit(_ev.ToolCallReady(idx, call.function.name, call.function.arguments))
+
+        # 4) 逐个派发
+        for idx, call in enumerate(tool_calls):
+            if self.run is not None and self.run.stop_requested:
+                return False
+
+            gate = await self._h_before_tool(call, ctx)
+            if gate.action is ToolAction.SUSPEND:
+                self.suspend_marker = dict(gate.marker)
+                await self.emit(_ev.Suspended(gate.marker))
+                return True
+
+            if gate.action is ToolAction.DENY:
+                result = gate.result
             else:
-                # 1) 构造本步 completion 请求（产品钩子构造；None 时内核兜底）
-                req = await self._h_build_request(ctx)
-                if req is None:
-                    req = {"messages": messages, "stream": True}
-                # LLM 异常上抛（生产恒 raise_llm_errors=True）：宿主自己的错误
-                # 处理归类、落库并发它的错误帧。
-                stream = await self.runtime.llm.acompletion(**req)
+                run_call = gate.effective_call or call
+                await self.emit(_ev.ToolExecuting(idx))
+                # dispatch-start 帧（产品 tool_start / 流打开标记）
+                await self._h_on_tool_executing(run_call, idx, ctx)
+                # 流式派发：执行器经 stream_sink(delta) 增量输出，每个 delta 成一条 ToolResultDelta
+                async for event, result in self._dispatch_streaming(run_call, ctx, idx):
+                    if event is not None:
+                        await self.emit(event)
 
-                # 2) 流解析为结构化事件（产品可改写）
-                acc = _StreamAccumulator()
-                async for chunk in stream:
-                    # raw-chunk seam：usage / finish_reason / 供应商私有字段 + 延迟打点
-                    await self._h_on_chunk(chunk, ctx)
-                    # 逐 chunk 取消探测：流中途设了取消标记就停，不再排空上游 token
-                    if await _cancelled(cancel_check):
-                        await self._h_on_cancelled(ctx)
-                        await self.emit(_ev.Cancelled())
-                        return
-                    for event in acc.feed(chunk):
-                        event = await self._h_on_event(event, ctx)
-                        # 先 drain 再发流事件：钩子见到 delta 时 staged 的帧
-                        #（如首 token 计时）逻辑上先于它
-                        if event is not None:
-                            await self.emit(event)
+                # 执行后交互：ask_user_question / 敏感复核 —— 挂起或原地阻塞等待
+                iplan = await self._h_after_execute(run_call, result, idx, ctx)
+                if iplan.kind is InteractionKind.SUSPEND:
+                    self.suspend_marker = dict(iplan.marker)
+                    await self.emit(_ev.Suspended(iplan.marker))
+                    return True
+                if iplan.kind is InteractionKind.WAIT:
+                    async for wevent, wresult in iplan.waiter:
+                        if wevent is not None:
+                            await self.emit(wevent)
+                        if wresult is not _INTERACT_UNSET:
+                            result = wresult
+                elif iplan.result is not _INTERACT_UNSET:
+                    result = iplan.result
 
-                # 流结束：per-step 记账 seam（usage / 耗时 / 调用元信息），
-                # 先于 assistant 轮成型与落位
-                await self._h_on_stream_end(ctx)
+            result = await self._h_after_tool(call, result, ctx)
+            tool_msg = await self._h_build_tool_message(call, result, ctx)
+            if tool_msg is None:
+                tool_msg = {
+                    "role": "tool",
+                    "tool_call_id": getattr(call, "id", None),
+                    "content": _result_to_content(result),
+                }
+            _append_turn(tool_msg)
+            ok = not (isinstance(result, dict) and result.get("error"))
+            await self.emit(_ev.ToolResult(idx, call.function.name, result, ok=ok))
+            # dispatch-done 帧（产品 tool_call_done）
+            await self._h_on_tool_result(call, result, idx, ctx)
 
-                # 3) 落 assistant 轮（产品可重塑）
-                tool_calls = acc.tool_calls()
-                assistant_msg = await self._h_build_assistant_message(
-                    acc.text, acc.reasoning, tool_calls, ctx
-                )
-                if assistant_msg is None:
-                    assistant_msg = {"role": "assistant", "content": acc.text or ""}
-                    if acc.reasoning:
-                        assistant_msg["reasoning_content"] = acc.reasoning
-                    if tool_calls:
-                        assistant_msg["tool_calls"] = [_tc_to_openai(tc) for tc in tool_calls]
-                _append_turn(assistant_msg)
+        # 5) step end（产品：history_revision / vision-inject / step 帧）
+        had_tools = bool(tool_calls)
+        self.had_tools = had_tools
+        await self._h_on_step_end(ctx)
+        if had_tools:
+            await self.emit(_ev.StepCompleted(self.step))
+        return True
 
-            # 3.5) 派发预备：产品可改写整个派发列表（如闭包工具前插 open_tool_packages）
-            # 并做派发前落库。上面的 assistant 轮已由 build_assistant_message 同步该改写。
-            prepared = await self._h_prepare_dispatch(tool_calls, ctx)
-            if prepared is not None:
-                tool_calls = list(prepared)
+    # ── 内核 loop() 的收束/取消/续跑钩子（委托到已迁入的 _h_* 体）────────────
 
-            # 全部调用先行通告（参数完整 → waiting 态）：产品契约是 ready 帧全部
-            # 先于任何执行
-            for idx, call in enumerate(tool_calls):
-                await self.emit(_ev.ToolCallReady(idx, call.function.name, call.function.arguments))
+    async def on_cancelled(self) -> None:
+        await self._h_on_cancelled(self._loop_ctx)
 
-            # 4) 逐个派发
-            for idx, call in enumerate(tool_calls):
-                if await _cancelled(cancel_check):
-                    await self._h_on_cancelled(ctx)
-                    await self.emit(_ev.Cancelled())
-                    return
+    async def should_continue(self) -> bool:
+        decision = await self._h_on_turn_end(self._loop_ctx)
+        return decision.should_continue(self.had_tools)
 
-                gate = await self._h_before_tool(call, ctx)
-
-                if gate.action is ToolAction.SUSPEND:
-                    await self.emit(_ev.Suspended(gate.marker))
-                    return
-
-                if gate.action is ToolAction.DENY:
-                    result = gate.result
-                else:
-                    run_call = gate.effective_call or call
-                    await self.emit(_ev.ToolExecuting(idx))
-                    # dispatch-start 帧（产品 tool_start / 流打开标记）
-                    await self._h_on_tool_executing(run_call, idx, ctx)
-                    # 流式派发：执行器可经 ctx.stream_sink(delta) 增量输出，
-                    # 每个 delta 成为一条 ToolResultDelta；非流式执行器不触 sink。
-                    async for event, result in self._dispatch_streaming(run_call, ctx, idx):
-                        if event is not None:
-                            await self.emit(event)
-
-                    # 执行后交互：工具可能要求用户拍板（ask_user_question / 敏感复核）。
-                    # 产品要么挂起本轮，要么原地阻塞等待（轮询 + 心跳帧）并解出结果。
-                    plan = await self._h_after_execute(run_call, result, idx, ctx)
-                    if plan.kind is InteractionKind.SUSPEND:
-                        await self.emit(_ev.Suspended(plan.marker))
-                        return
-                    if plan.kind is InteractionKind.WAIT:
-                        async for wevent, wresult in plan.waiter:
-                            if wevent is not None:
-                                await self.emit(wevent)
-                            if wresult is not _INTERACT_UNSET:
-                                result = wresult
-                    elif plan.result is not _INTERACT_UNSET:
-                        result = plan.result
-
-                result = await self._h_after_tool(call, result, ctx)
-
-                tool_msg = await self._h_build_tool_message(call, result, ctx)
-                if tool_msg is None:
-                    tool_msg = {
-                        "role": "tool",
-                        "tool_call_id": getattr(call, "id", None),
-                        "content": _result_to_content(result),
-                    }
-                _append_turn(tool_msg)
-                ok = not (isinstance(result, dict) and result.get("error"))
-                await self.emit(_ev.ToolResult(idx, call.function.name, result, ok=ok))
-                # dispatch-done 帧（产品 tool_call_done）
-                await self._h_on_tool_result(call, result, idx, ctx)
-
-            # 5) step end（产品：history_revision / vision-inject / step 帧）
-            had_tools = bool(tool_calls)
-            self.had_tools = had_tools
-            await self._h_on_step_end(ctx)
-            if had_tools:
-                await self.emit(_ev.StepCompleted(step))
-
-            # 6) turn end：续跑同一 run 或收束
-            decision = await self._h_on_turn_end(ctx)
-            if decision.should_continue(had_tools):
-                step += 1
-                continue
-            # loop-end seam：终帧之前（产品：usage）
-            await self._h_on_loop_end(ctx)
-            await self.emit(_ev.LoopFinished(reason=decision.reason or "stop"))
-            await self._h_finalize(ctx, decision.reason or "stop")
-            return
+    async def on_loop_end(self) -> None:
+        await self._h_on_loop_end(self._loop_ctx)
 
     async def _execute_tool_slot(self, call: Any, stream_sink: Any) -> Any:
         """内核 ToolExecutor seam 的本类实现（原 chat_dispatch._FlopsExecAdapter，
