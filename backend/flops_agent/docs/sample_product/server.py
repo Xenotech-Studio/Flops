@@ -6,7 +6,7 @@
 
 这一层的职责是**接线**：把内核的机制（执行、投递、持久化、打断、恢复）接上具体
 部署事实（用哪个库、密钥从哪来、HTTP 长什么样）。凡是这里出现了本该是机制的
-东西，都标了 ``GAP:``（汇总见 GAPS.md）。
+东西，都标了 ``GAP:``（汇总见 ../TODO.md）。
 
 对照 Flops：真实 server.py 就是这个形状，只是 InMemory* 换 Redis/SQLite、
 ScriptedLLM 换 litellm 包装、进程内执行器换成 WS 转发到 local_executor 进程。
@@ -211,7 +211,7 @@ async def handle_chat_request(runtime: Runtime, session_id: str, text: str,
     session = await runtime.load_session(session_id, owner_id=owner_id)
     # GAP-2（贡献分派）：真实产品这里有意图分派层（新消息/重答/继续/续跑…）。
     # 最小示例只有新消息 → 一个 Query。会话实体操作已是内核词汇，但「HTTP 请求
-    # 翻成哪种意图」是产品协议，不该内核化 —— 见 GAPS.md。
+    # 翻成哪种意图」是产品协议，不该内核化 —— 见 ../TODO.md。
     query = Query(content=text, by=Contributor.USER)
     run = runtime.start(session, query, context={"owner_id": owner_id})
     # 真实产品在这里先发 prelude 帧（v2_run/run_id），略。
@@ -237,7 +237,7 @@ async def on_startup(runtime: Runtime) -> int:
     """进程启动：把上一进程被打断的 run 接着跑。编排全在内核 recover，产品只给
     两个部署钩子（怎么重起跑、熔断放弃时清什么）。"""
     async def _resume(meta):
-        pass   # GAP-4：怎么重起跑（密钥来源/session 重建）是部署事实，见 GAPS.md
+        pass   # GAP-4：怎么重起跑（密钥来源/session 重建）是部署事实，见 ../TODO.md
 
     return await runtime.recover(_resume, on_gave_up=lambda meta: None)
 

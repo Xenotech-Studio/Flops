@@ -83,7 +83,9 @@ seam 协议（产品实现、内核注入）：`LLMStreamClient` / `Database` / 
 ## 文档地图
 
 - **[ARCHITECTURE.md](ARCHITECTURE.md)** —— 设计依据：每个名词为什么存在、
-  内核拥有什么 vs 宿主注入什么、扩展点、加密边界、演进纪律、已知缺口。
+  内核拥有什么 vs 宿主注入什么、扩展点、加密边界、演进纪律（待办另见 TODO.md）。
 - **[sample_product/](sample_product/)** —— 三个独立进程的最小产品
   （server / local_executor / frontend），只靠 wire 通信，各自 `python xxx.py`
-  直接跑；[`GAPS.md`](sample_product/GAPS.md) 记录写示例照出的内核缺口。
+  直接跑。
+- **[TODO.md](TODO.md)** —— 内核演进的**唯一待办**：新增能力 / 产品→内核对齐 /
+  文档欠账 / 非缺口澄清。别处只指向它，不复列。

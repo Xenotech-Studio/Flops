@@ -396,18 +396,7 @@ patch_meta(session_id, fields)           元数据局部更新
 2. **每一步双点 golden 对拍**（`server_golden_harness.py` 的
    `_sse_serialize` 采样 + 订阅出口字节）。帧序一旦对不上，逐条改才知道是哪条错了。
 
-## 6. 未决事项与已知缺口
+## 6. 待办
 
-**内核尚缺的能力**（写示例产品照出）——权威清单在
-[`sample_product/GAPS.md`](sample_product/GAPS.md)（含 SSE 序列化 / 客户端 wire
-契约 / 按会话取消便捷面，及「不该内核化」的澄清与「抽象够用」的证据）。此处不复列，
-以免两处失同步。
-
-**产品仍自铸、可继续往内核收的**（对齐候选，此表是 GAPS 之外的路线图）：
-
-| 项 | 现状 |
-|---|---|
-| `Agent.compose_request` / 多人设 `session.agent` | 人设与记忆注入仍由产品 prompts 手拼；`FlopsMemory.recall` 返空占位。迁到内核 `compose_request` 是一整场战役 |
-| `Session.truncate_before` | 「编辑后重答」走 truncate_after + 就地替换（保原消息 id）而非内核 truncate_before（换新消息）——语义差异，可能有意 |
-| `notify_history_changed` / `HistoryChanged` | 产品的 history_revision 帧自发，内核通知机制未接 |
-| `conversation ≡ session.meta` | 端点仍有一份 conversation 视图别名 session.meta；彻底消灭 conversation 名字（全改 session 词汇）是风险最大的一刀，殿后 |
+内核演进的全部待办（新增能力 / 产品→内核对齐 / 文档欠账 / 非缺口澄清）收在唯一
+一份 [`TODO.md`](TODO.md)。此处不复列，以免两处失同步。
