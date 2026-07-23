@@ -183,6 +183,19 @@ SCENARIOS = {
             [_chunk(content="Regenerated answer.")],
         ],
     },
+    # 10b) 编辑后重新生成：follow_up 带改写正文 → 走 apply_client_edit（截断 + 尾部
+    #      user 替换 + 标题重推导）。2026-07-23 词汇改名把这条无覆盖路径打断过
+    #      （kwarg 跨模块失配 TypeError）——断言型堵回归。
+    "regenerate_with_edit": {
+        "message": "golden: original question",
+        "follow_up": {"regenerate": True, "after_user_index": 0,
+                      "message": "golden: edited question"},
+        "expect_frames": ["content_delta", "done"],
+        "scripts": [
+            [_chunk(content="First answer.")],
+            [_chunk(content="Answer to edited question.")],
+        ],
+    },
     # 11) 继续生成：先回一轮（模拟被打断的半截），再带 continue_agent 续写。
     #     覆盖 continue_agent 分支（尾部 assistant 追加而非覆盖 + ZWSP 投影注入）。
     "continue_agent": {
