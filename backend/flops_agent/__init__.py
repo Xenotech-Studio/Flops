@@ -95,7 +95,7 @@ from .interaction import (
 from .llm_client import LLMStreamClient
 from .agent import Agent, Memory
 from .database import Database, InMemoryDatabase, sync_session
-from .run_store import RunStore
+from .run_store import RunStore, InMemoryRunStore
 from .safety import Inspector, Review, Rule, Verdict, fallback_decision, scan
 from .interaction import Interaction, InteractionKind, StepPlan, UNSET
 from .execution import (
@@ -133,6 +133,7 @@ __all__ = [
     "PassthroughCoalescer",
     "Database",
     "RunStore",
+    "InMemoryRunStore",
     "InMemoryDatabase",
     "sync_session",
     "HistoryChanged",

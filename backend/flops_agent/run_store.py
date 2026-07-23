@@ -19,7 +19,9 @@
 """
 from __future__ import annotations
 
-from typing import Any, List, Optional, Protocol, runtime_checkable
+import time
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional, Protocol, runtime_checkable
 
 
 @runtime_checkable
@@ -78,4 +80,79 @@ class RunStore(Protocol):
         ...
 
 
-__all__ = ["RunStore"]
+@dataclass
+class RunMeta:
+    """``InMemoryRunStore.get_meta`` 的返回形态（宿主实现可自定义字段）。"""
+
+    run_id: str
+    owner_id: str
+    session_id: str
+    status: str
+    created_at: float
+    finished_at: Optional[float] = None
+    resume_count: int = 0
+
+
+class InMemoryRunStore:
+    """``RunStore`` 的零配置参考实现（对齐 ``InMemoryDatabase``）—— 进程内 dict。
+
+    足够跑通断线重连 / 打断 / 恢复的**全部**协议语义，用于示例、测试、单机小工具。
+    真实部署换成跨进程存储（Redis 等）：日志段落盘、latest 索引、取消意愿键都是
+    实现里的部署事实。**不跨进程**（进程一死就没了），所以别拿它上生产。
+    """
+
+    def __init__(self) -> None:
+        self._buffers: Dict[str, List[str]] = {}
+        self._meta: Dict[str, RunMeta] = {}
+        self._stop: set = set()
+
+    # 日志段 + 终态
+    def create_run(self, run_id: str, owner_id: str, session_id: str) -> None:
+        self._meta[run_id] = RunMeta(run_id, owner_id, session_id, "running", time.time())
+        self._buffers.setdefault(run_id, [])
+
+    def append_chunks(self, run_id: str, parts: List[str]) -> None:
+        self._buffers.setdefault(run_id, []).extend(parts)
+
+    def buffer_range(self, run_id: str, start: int) -> List[str]:
+        return self._buffers.get(run_id, [])[max(0, start):]
+
+    def get_meta(self, run_id: str) -> Optional[RunMeta]:
+        return self._meta.get(run_id)
+
+    def mark_finished(self, run_id: str, status: str = "done") -> None:
+        m = self._meta.get(run_id)
+        if m is not None:
+            m.status = status
+            m.finished_at = time.time()
+
+    def mark_interrupted(self, run_id: str) -> None:
+        m = self._meta.get(run_id)
+        if m is not None:
+            m.status = "interrupted"
+
+    # 打断意愿（跨进程/重启存活的那份；内存版仅进程内）
+    def request_stop(self, run_id: str) -> None:
+        self._stop.add(run_id)
+
+    def stop_requested(self, run_id: str) -> bool:
+        return run_id in self._stop
+
+    # 恢复
+    def list_active_run_ids(self) -> List[str]:
+        return [rid for rid, m in self._meta.items() if m.status in ("running", "interrupted")]
+
+    def mark_resuming(self, run_id: str) -> int:
+        m = self._meta.get(run_id)
+        if m is None:
+            return 0
+        m.status = "running"
+        m.resume_count += 1
+        return m.resume_count
+
+    def delete_run(self, run_id: str) -> None:
+        self._meta.pop(run_id, None)
+        self._buffers.pop(run_id, None)
+
+
+__all__ = ["RunStore", "RunMeta", "InMemoryRunStore"]
