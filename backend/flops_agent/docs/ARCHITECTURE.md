@@ -385,9 +385,7 @@ patch_meta(session_id, fields)           元数据局部更新
 ### 已知的设计-实施偏差（有意保留，非欠账）
 
 - `/cancel` 端点仍**直接**下发 executor cancel_tool（覆盖无活跃 run 的后台任务
-  场景；与 on_stop 监听的双发幂等）；
-- `run_events` 仍是 `loop()` 内的 pull 生成器（三层生成器链）——emit-native
-  收敛是可选收尾，不改变对外行为。
+  场景；与 on_stop 监听的双发幂等）。
 
 ### 演进纪律
 
