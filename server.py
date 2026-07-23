@@ -2002,7 +2002,7 @@ app.add_middleware(
 # backend/min_supported_versions.json 中该 platform 的阈值，直接返回 426。
 # 客户端在网络层拦截 426 → 弹强制升级遮罩，避免旧端继续打老 schema。
 from starlette.middleware.base import BaseHTTPMiddleware
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, Response
 from common.client_compat import is_client_version_supported, get_min_supported_versions
 
 # 兜底接口（即便客户端被网关锁住，这些路径仍要能访问）
@@ -9255,7 +9255,14 @@ async def get_conversation(
         _g_end - _g_proj_done,
         _g_end - _g0,
     )
-    return out
+    # 大会话响应（MB 级）不走 FastAPI 默认序列化：jsonable_encoder 递归 + json.dumps
+    # 都在事件循环上跑，~1s 级钉住整个 loop —— 正在流式的对话 token 被攒住成"末 token
+    # 迟到"（LOOPLAG 探针实锤，2026-07-23）。payload 本就是纯 JSON dict，直接线程里
+    # dumps（separators 与 FastAPI JSONResponse 对齐，字节兼容）。
+    _content = await asyncio.to_thread(
+        json.dumps, out, ensure_ascii=False, separators=(",", ":")
+    )
+    return Response(content=_content, media_type="application/json")
 
 
 @app.get("/api/conversations/{conversation_id}/meta")
