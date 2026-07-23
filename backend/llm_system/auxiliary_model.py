@@ -11,6 +11,7 @@
 """
 from __future__ import annotations
 
+import re
 import os
 from typing import Literal, NamedTuple
 
@@ -344,3 +345,19 @@ __all__ = [
     "get_provider_from_model",
     "test_provider_api_key",
 ]
+
+
+_TEMPERATURE_LOCKED = re.compile(r"^(gpt-5|o\d($|[-.]))")
+
+
+def temperature_kwargs(litellm_model: str, temperature: float) -> dict:
+    """辅助调用的温度参数统一出口。
+
+    OpenAI reasoning 系（gpt-5* / o1 / o3 / o4…）温度锁 1，显式传 temperature 会
+    400（"only 1 is allowed"）——这类模型返回空 dict，其余返回 {"temperature": t}。
+    主对话路径从不传温度所以无此雷；所有裸传 temperature 的辅助 completion 一律
+    经此出口（2026-07-23 生产 400 后全量清扫）。"""
+    name = str(litellm_model or "").split("/")[-1].lower()
+    if _TEMPERATURE_LOCKED.match(name):
+        return {}
+    return {"temperature": temperature}

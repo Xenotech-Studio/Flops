@@ -11,6 +11,8 @@
 """
 from __future__ import annotations
 
+from llm_system.auxiliary_model import temperature_kwargs
+
 import asyncio
 import base64
 import copy
@@ -294,7 +296,7 @@ def _litellm_reading_stream_worker(
                 {"role": "system", "content": _READING_SYSTEM_PROMPT},
                 {"role": "user", "content": user_prompt},
             ],
-            temperature=0,
+            **temperature_kwargs(model, 0),
             **_kw,
         )
         last_u = None
@@ -1336,7 +1338,7 @@ def extract_links_from_html(
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
-            temperature=0,
+            **temperature_kwargs(model, 0),
             **_kw,
         )
     except Exception as e:
@@ -1497,7 +1499,7 @@ URL：{url}
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
-            temperature=0,
+            **temperature_kwargs(model, 0),
             **_kw,
         )
     except Exception as e:

@@ -43,7 +43,7 @@ from memory_system.steward import (
     memstew_log_file_path,  # 仅复用其父目录约定（logs/llm_logs/<uid>/）
 )
 from memory_system.tool_guard import encryption_block_reason
-from llm_system.auxiliary_model import get_litellm_model_and_kwargs
+from llm_system.auxiliary_model import temperature_kwargs, get_litellm_model_and_kwargs
 from common.proxy_config import llm_proxy_env_for_model
 from llm_system.dashscope_cache import maybe_apply_dashscope_context_cache
 from usage_system.metering import parse_usage_from_chunk_or_response
@@ -548,7 +548,7 @@ def run_dream_sync(
                     messages=_msgs,
                     tools=DREAM_TOOLS,
                     tool_choice="auto",
-                    temperature=0,
+                    **temperature_kwargs(_lm_model, 0),
                     **_lm_kw,
                 )
             step_u = parse_usage_from_chunk_or_response(response)

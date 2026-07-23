@@ -17,6 +17,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import litellm
 
 from llm_system.auxiliary_model import (
+    temperature_kwargs,
     get_auxiliary_model_id as _get_auxiliary_model_id,
     get_litellm_model_and_kwargs as _get_litellm_model_and_kwargs,
 )
@@ -117,7 +118,7 @@ def _suggest_conversation_title_sync(
                 messages=_title_msgs,
                 tools=TITLE_AGENT_TOOLS,
                 tool_choice="auto",
-                temperature=0,
+                **temperature_kwargs(_lm_model, 0),
                 **_lm_kw,
             )
             title_usage = parse_usage_from_chunk_or_response(response)

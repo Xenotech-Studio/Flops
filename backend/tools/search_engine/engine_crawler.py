@@ -7,6 +7,8 @@
 
 from __future__ import annotations
 
+from llm_system.auxiliary_model import temperature_kwargs
+
 import asyncio
 import json
 import logging
@@ -703,7 +705,7 @@ HTML：
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_prompt},
                 ],
-                temperature=0,
+                **temperature_kwargs(model, 0),
                 api_key=api_key,
                 stream=True,
                 **_stream_ex,
@@ -730,7 +732,7 @@ HTML：
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_prompt},
                 ],
-                temperature=0,
+                **temperature_kwargs(model, 0),
                 api_key=api_key,
                 **_stream_ex,
             )
@@ -848,7 +850,7 @@ HTML：
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
-            temperature=0,
+            **temperature_kwargs(model, 0),
             api_key=api_key,
             stream=True,
             **_kw,
@@ -984,7 +986,7 @@ def pick_top_n_results_via_llm(
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
-            temperature=0,
+            **temperature_kwargs(model, 0),
             api_key=api_key,
             **stream_extra_kwargs_for_usage(_lid),
         )
@@ -1085,7 +1087,7 @@ def pick_top_n_results_via_llm_mask(
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
-            temperature=0,
+            **temperature_kwargs(model, 0),
             **_kw,
         )
     except Exception as e:

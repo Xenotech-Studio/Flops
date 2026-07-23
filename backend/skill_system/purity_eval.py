@@ -20,6 +20,8 @@ from typing import Any, Dict, List, Optional
 
 import litellm
 
+from llm_system.auxiliary_model import temperature_kwargs
+
 logger = logging.getLogger(__name__)
 
 # 默认用较快、便宜的模型做评估
@@ -88,7 +90,7 @@ async def evaluate_skill_purity(
                         "content": f"请评估以下 SKILL.md 内容：\n\n```markdown\n{preview}\n```",
                     },
                 ],
-                temperature=0.1,
+                **temperature_kwargs(m, 0.1),
                 max_tokens=512,
                 response_format={"type": "json_object"},
             ),
