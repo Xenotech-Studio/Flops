@@ -299,7 +299,7 @@ def _short_tool_label(tool_name: str) -> str:
     }.get(tool_name, tool_name)
 
 
-def stage_ask_user_question(runner, ctx, tool_index, tool_calls_dict) -> None:
+def stage_ask_user_question(runner, tool_index, tool_calls_dict) -> None:
     """ask_user_question 挂起预备（原 _FlopsAgentHooks._stage_ask_user_question）。
 
     写 runner 态：aq_questions / aq_suspend_tcid / aq_suspend / aq_events；
@@ -311,7 +311,7 @@ def stage_ask_user_question(runner, ctx, tool_index, tool_calls_dict) -> None:
         return
 
     aq_questions = result.get("questions")
-    aq_key = _get_ask_user_question_key(ctx.user_id, ctx.conversation_id)
+    aq_key = _get_ask_user_question_key(runner.user_id, runner.conversation_id)
     redis_client_user = app_state.redis_client_user
 
     runner.aq_questions = aq_questions
@@ -336,11 +336,11 @@ def stage_ask_user_question(runner, ctx, tool_index, tool_calls_dict) -> None:
     )
 
     spawn_push(apns_push_event(
-        redis_client_user, ctx.user_id,
+        redis_client_user, runner.user_id,
         kind="need_confirm",
         title="Flops 等你选择",
         body="有一个选择题待你回应",
-        conversation_id=ctx.conversation_id,
+        conversation_id=runner.conversation_id,
         extra={"tool_name": "ask_user_question"},
         dedup_ttl=30,
     ))
@@ -348,7 +348,7 @@ def stage_ask_user_question(runner, ctx, tool_index, tool_calls_dict) -> None:
     # 挂起路径：仅独立提问（非子 agent 桥接）
     if SUSPEND_RESUME_USER_INPUT and not runner.bridge_subagent_ctx:
         suspend_tcid = tool_calls_dict[tool_index]['id']
-        for _am in reversed(ctx.messages):
+        for _am in reversed(runner.chat_messages):
             if (isinstance(_am, dict) and _am.get('role') == 'assistant'
                     and isinstance(_am.get('tool_calls'), list)):
                 _cut = None
@@ -360,24 +360,24 @@ def stage_ask_user_question(runner, ctx, tool_index, tool_calls_dict) -> None:
                     _am['tool_calls'] = _am['tool_calls'][: _cut + 1]
                 break
 
-        set_pending_user_interaction(ctx.user_id, ctx.conversation_id, {
+        set_pending_user_interaction(runner.user_id, runner.conversation_id, {
             "kind": "ask_user_question",
             "tool_call_id": suspend_tcid,
             "tool_name": "ask_user_question",
             "questions": aq_questions,
             "run_id": (runner.chat_run_id or ""),
             "created_at": datetime.now().isoformat(),
-            "msg_count_at_suspend": len([_m for _m in ctx.messages if isinstance(_m, dict)]),
+            "msg_count_at_suspend": len([_m for _m in runner.chat_messages if isinstance(_m, dict)]),
         })
 
         try:
             conversation = (runner.conversation or {})
-            _conversation_store.merge_meta(conversation, ctx.user_id, ctx.conversation_id)
-            conversation["messages"] = ctx.messages
+            _conversation_store.merge_meta(conversation, runner.user_id, runner.conversation_id)
+            conversation["messages"] = runner.chat_messages
             conversation["updated_at"] = datetime.now().isoformat()
-            _conversation_store.save(ctx.user_id, ctx.conversation_id, conversation)
+            _conversation_store.save(runner.user_id, runner.conversation_id, conversation)
         except Exception as _susp_e:
-            logger.warning(f"[{ctx.request_id}] suspend(ask) save failed: {_susp_e}")
+            logger.warning(f"[{runner.request_id}] suspend(ask) save failed: {_susp_e}")
 
         runner.aq_suspend = True
         runner.aq_events.append(
@@ -386,13 +386,13 @@ def stage_ask_user_question(runner, ctx, tool_index, tool_calls_dict) -> None:
         )
 
 
-def stage_safety_review(runner, ctx, tool_index, tool_calls_dict, tool_name,
+def stage_safety_review(runner, tool_index, tool_calls_dict, tool_name,
                         parsed_tool_args, command_text, cwd_text,
                         matched_rules, local_decision, local_reason, local_advice,
                         executor_ctx, llm_messages) -> None:
     """敏感命令审核 + staging（原 _FlopsAgentHooks._stage_safety_review）。
 
-    写 ctx.scratch：safety_review / safety_review_events / safety_suspend /
+    写 runner 态：safety_review / safety_review_events / safety_suspend /
     safety_rejected / safety_autoapproved（need_confirm 阻塞等待时另写
     safety_review_id）。"""
     import tools.sensitive_review as _sr
@@ -412,7 +412,7 @@ def stage_safety_review(runner, ctx, tool_index, tool_calls_dict, tool_name,
         local_suggested_decision=local_decision,
         local_reason=local_reason,
         local_advice=local_advice,
-        user_id=ctx.user_id,
+        user_id=runner.user_id,
         executor_context=executor_ctx or None,
     )
     runner.safety_review = safety_review
@@ -430,7 +430,7 @@ def stage_safety_review(runner, ctx, tool_index, tool_calls_dict, tool_name,
 
     if review_decision == "need_confirm_after_warning":
         review_id = uuid.uuid4().hex
-        review_key = _get_sensitive_review_key(ctx.user_id, ctx.conversation_id, review_id)
+        review_key = _get_sensitive_review_key(runner.user_id, runner.conversation_id, review_id)
         now = datetime.now().isoformat()
         review_payload = {
             "review_id": review_id,
@@ -474,18 +474,18 @@ def stage_safety_review(runner, ctx, tool_index, tool_calls_dict, tool_name,
 
         spawn_push(apns_push_event(
             redis_client_user,
-            ctx.user_id,
+            runner.user_id,
             kind="need_confirm",
             title="Flops 高风险确认",
             body=f"{_short_tool_label(tool_name)}待你回应",
-            conversation_id=ctx.conversation_id,
+            conversation_id=runner.conversation_id,
             extra={"tool_name": tool_name, "review_id": review_id, "decision": review_decision},
             dedup_ttl=30,
         ))
 
         if SUSPEND_RESUME_USER_INPUT:
             suspend_tcid = tool_calls_dict[tool_index]['id']
-            for _am in reversed(ctx.messages):
+            for _am in reversed(runner.chat_messages):
                 if isinstance(_am, dict) and _am.get('role') == 'assistant' and isinstance(_am.get('tool_calls'), list):
                     _cut = None
                     for _k, _tc in enumerate(_am['tool_calls']):
@@ -496,7 +496,7 @@ def stage_safety_review(runner, ctx, tool_index, tool_calls_dict, tool_name,
                         _am['tool_calls'] = _am['tool_calls'][: _cut + 1]
                     break
 
-            set_pending_user_interaction(ctx.user_id, ctx.conversation_id, {
+            set_pending_user_interaction(runner.user_id, runner.conversation_id, {
                 "kind": "sensitive_review",
                 "review_id": review_id,
                 "tool_call_id": suspend_tcid,
@@ -505,16 +505,16 @@ def stage_safety_review(runner, ctx, tool_index, tool_calls_dict, tool_name,
                 "safety_review": safety_review,
                 "run_id": (runner.chat_run_id or ""),
                 "created_at": now,
-                "msg_count_at_suspend": len([_m for _m in ctx.messages if isinstance(_m, dict)]),
+                "msg_count_at_suspend": len([_m for _m in runner.chat_messages if isinstance(_m, dict)]),
             })
             try:
                 conversation = (runner.conversation or {})
-                _conversation_store.merge_meta(conversation, ctx.user_id, ctx.conversation_id)
-                conversation["messages"] = ctx.messages
+                _conversation_store.merge_meta(conversation, runner.user_id, runner.conversation_id)
+                conversation["messages"] = runner.chat_messages
                 conversation["updated_at"] = datetime.now().isoformat()
-                _conversation_store.save(ctx.user_id, ctx.conversation_id, conversation)
+                _conversation_store.save(runner.user_id, runner.conversation_id, conversation)
             except Exception as _susp_e:
-                logger.warning(f"[{ctx.request_id}] suspend(sensitive) save failed: {_susp_e}")
+                logger.warning(f"[{runner.request_id}] suspend(sensitive) save failed: {_susp_e}")
 
             runner.safety_suspend = True
             runner.safety_review_events.append(
@@ -1777,7 +1777,7 @@ class FlopsRunner(Runner):
 
         self.current_tool_result = result
         stage_safety_review(
-            self, self.agent_ctx, i, tcd, tool_name, parsed, command_text, cwd_text,
+            self, i, tcd, tool_name, parsed, command_text, cwd_text,
             _matched,
             str(result.get("decision") or "need_confirm_after_warning").strip(),
             str(result.get("reason") or "").strip(),
@@ -2645,7 +2645,7 @@ class FlopsRunner(Runner):
             # 与内联 16723 同源：写 aq redis 记录 + PUI 标记 + 尾截断 + 落库 + APNs，
             # 事件（ask_user_question_required / Suspended）staged 进 aq_events。
             self.current_tool_result = result
-            stage_ask_user_question(self, ctx, idx, self.tool_calls_dict or [])
+            stage_ask_user_question(self, idx, self.tool_calls_dict or [])
             _suspend_marker = None
             for _e in self.aq_events or []:
                 if isinstance(_e, _ev.Suspended):
