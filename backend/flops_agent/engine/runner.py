@@ -41,8 +41,8 @@ import logging
 import uuid
 from typing import Any, Dict, List, Mapping, Optional
 
-from . import events as _ev
-from .database import sync_session
+from flops_agent.entities import events as _ev
+from flops_agent.seams.database import sync_session
 from .execution import Run, RunStatus
 from .interaction import UNSET, Interaction, InteractionKind, StepPlan
 from .loop import (
@@ -52,8 +52,8 @@ from .loop import (
     _StreamAccumulator,
     _tc_to_openai,
 )
-from .query import Query
-from .session import Session
+from flops_agent.entities.query import Query
+from flops_agent.entities.session import Session
 
 logger = logging.getLogger(__name__)
 
@@ -443,7 +443,7 @@ class Runner:
 
     def tool_context(self, call: Any) -> Any:
         """构造交给执行器的上下文。产品可在此补自己的维度。"""
-        from .tools.registry import ToolContext
+        from flops_agent.tools.registry import ToolContext
 
         return ToolContext(
             user_id=self.session.owner_id,

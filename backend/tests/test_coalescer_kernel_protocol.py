@@ -5,7 +5,7 @@ ChatV2StreamCoalescer 必须直接作为内核 ``Run`` 的合并器使用（一�
 而不是在它之外再合一层 —— 合两次游标就对不上，表现为重连后重复或丢帧。
 
 测试三件事：
-1. 协议一致：结构上是 ``flops_agent.execution.Coalescer``，且能以类为工厂注入 Runtime。
+1. 协议一致：结构上是 ``flops_agent.engine.execution.Coalescer``，且能以类为工厂注入 Runtime。
 2. 合并语义挂进内核 Run 后成立：log 存合并段、实时订阅收原始粒度、finish 冲尾巴。
 3. 游标语义：重连按合并日志下标重放，段边界处不重不漏。
 """
@@ -17,7 +17,7 @@ import sys
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(_HERE, ".."))
 
-from flops_agent.execution import Coalescer, Run, RunStatus  # noqa: E402
+from flops_agent.engine.execution import Coalescer, Run, RunStatus  # noqa: E402
 from flops_agent.runtime import Runtime  # noqa: E402
 from llm_system.stream_coalescer_impl import ChatV2StreamCoalescer  # noqa: E402
 

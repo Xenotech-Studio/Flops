@@ -56,7 +56,7 @@ def _key_scope(keys: Optional[Mapping]):
 
 
 class FlopsDatabase:
-    """内核 ``flops_agent.database.Database`` 的产品实现。
+    """内核 ``flops_agent.seams.database.Database`` 的产品实现。
 
     Args:
         redis_client: 用户池 redis client（legacy 根 key / message_order 所在）。

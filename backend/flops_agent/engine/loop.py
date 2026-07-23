@@ -28,8 +28,8 @@ import logging
 from types import SimpleNamespace
 from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Tuple
 
-from . import events as _ev
-from .executor import ToolContext
+from flops_agent.entities import events as _ev
+from flops_agent.seams.executor import ToolContext
 
 logger = logging.getLogger(__name__)
 

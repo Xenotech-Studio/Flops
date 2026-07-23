@@ -28,8 +28,8 @@ from conversation_system.store import (  # noqa: E402
     message_data_key,
     save_merged_conversation,
 )
-from flops_agent.database import Database, InMemoryDatabase, sync_session  # noqa: E402
-from flops_agent.session import Session  # noqa: E402
+from flops_agent.seams.database import Database, InMemoryDatabase, sync_session  # noqa: E402
+from flops_agent.entities.session import Session  # noqa: E402
 
 
 # ── FakeRedis：够用的字符串 + list + pipeline ────────────────────────────────

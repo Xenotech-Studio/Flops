@@ -25,7 +25,7 @@ import logging
 import re
 import shlex
 import inspect
-from flops_agent import events as _ev
+from flops_agent.entities import events as _ev
 from conversation_system.flops_runner import (
     FlopsRunner,
     CHAT_INTERRUPT_MARK,
@@ -35,7 +35,7 @@ from conversation_system.flops_runner import (
     _executor_resume_task_ids,
     _executor_resume_tool_call_ids,
 )
-from flops_agent.context import AgentContext
+from flops_agent.engine.context import AgentContext
 from urllib.parse import unquote, urlencode
 
 from common.terminal_normalize import (
@@ -50,11 +50,11 @@ from conversation_system.chatv2_run import set_run_store as _set_chatv2_run_stor
 # 落盘走内核 RunStore 机制（runtime.run_store = ChatV2RunStore，startup 接线）。
 from conversation_system.kernel_chatv2 import KernelChatV2Run as _ChatV2Run
 from flops_agent.runtime import Runtime as _KernelRuntime
-from flops_agent.runner import Runner as _KernelRunner
-from flops_agent.execution import RunStatus as _KernelRunStatus
+from flops_agent.engine.runner import Runner as _KernelRunner
+from flops_agent.engine.execution import RunStatus as _KernelRunStatus
 from conversation_system.flops_session import FlopsSession
 from conversation_system.flops_memory import flops_identity as _flops_identity
-from flops_agent.session import MessageNotFound, TruncationNeedsConsent
+from flops_agent.entities.session import MessageNotFound, TruncationNeedsConsent
 from conversation_system.session_ops import (
     append_user_message,
     apply_regenerate_edit,
@@ -66,8 +66,8 @@ from conversation_system.session_ops import (
     prepare_resume_interaction,
 )
 from conversation_system.flops_database import FlopsDatabase
-from flops_agent.conversation_store import ConversationStore
-from flops_agent.llm_client import LLMStreamClient
+from flops_agent.seams.conversation_store import ConversationStore
+from flops_agent.seams.llm_client import LLMStreamClient
 
 import httpx
 from collections import deque
@@ -5313,7 +5313,7 @@ _CHATV2_RELOAD_PENDING_CHUNK = (
 
 
 # Run 统一第 6 步起：_ChatV2Run = conversation_system.kernel_chatv2.KernelChatV2Run
-#（内核 flops_agent.execution.Run 的产品子类）。store 仍经 set_run_store(_chatv2_store)
+#（内核 flops_agent.engine.execution.Run 的产品子类）。store 仍经 set_run_store(_chatv2_store)
 # 注入（见 startup），由 PersistingChatV2Coalescer 落盘。此处仅保留使用点。
 
 # （_inflight_run_keys 已迁 conversation_system.flops_runner.inflight_run_keys —— 运行监护
@@ -9893,7 +9893,7 @@ async def inject_send_queue_item_endpoint(
 #  Kernel event → SSE wire mapping (product side).
 #
 #  The agent loop (chat_stream → generate_response) is being converted to yield
-#  structured ``flops_agent.events`` objects instead of raw SSE strings.  This
+#  structured ``flops_agent.entities.events`` objects instead of raw SSE strings.  This
 #  ``to_sse`` reproduces the exact byte format each event used to be emitted as,
 #  so the conversion is a pure transport reformat — the frontend parses the same
 #  JSON frames.  During migration the generator yields a MIX of already-formatted

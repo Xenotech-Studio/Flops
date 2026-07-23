@@ -20,11 +20,11 @@ from dataclasses import dataclass
 from types import SimpleNamespace as SN
 from typing import Any, Callable, Dict, List, Optional
 
-from flops_agent.execution import Run
-from flops_agent.interaction import StepPlan
-from flops_agent.runner import Runner
+from flops_agent.engine.execution import Run
+from flops_agent.engine.interaction import StepPlan
+from flops_agent.engine.runner import Runner
 from flops_agent.runtime import Runtime
-from flops_agent.session import Session
+from flops_agent.entities.session import Session
 
 
 class CompletionAsKernelLLM:
@@ -163,7 +163,7 @@ class StewardRunner(Runner):
             self.p.log("assistant_text: " + self.p.trunc(str(self.assistant_text), 1500))
         if not self.tool_calls:
             return None   # 原实现：无工具调用的轮不落 assistant（nudge 语义）
-        from flops_agent.loop import _tc_to_openai
+        from flops_agent.engine.loop import _tc_to_openai
         return {
             "role": "assistant",
             "content": self.assistant_text or "",

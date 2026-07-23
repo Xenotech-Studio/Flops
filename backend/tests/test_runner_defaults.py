@@ -16,8 +16,8 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(_HERE, ".."))
 
 from flops_agent import Query, Runner, Runtime, Session  # noqa: E402
-from flops_agent import events as ev  # noqa: E402
-from flops_agent.database import InMemoryDatabase, sync_session  # noqa: E402
+from flops_agent.entities import events as ev  # noqa: E402
+from flops_agent.seams.database import InMemoryDatabase, sync_session  # noqa: E402
 
 
 def _run(coro):

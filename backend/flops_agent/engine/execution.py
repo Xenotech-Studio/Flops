@@ -211,7 +211,7 @@ class Run:
         这条它就永远看不到。
         """
         if status is RunStatus.FAILED and error is not None and not self.done:
-            from .events import Error as _ErrorEvent
+            from flops_agent.entities.events import Error as _ErrorEvent
 
             await self.emit(_ErrorEvent(message=str(error) or type(error).__name__, exc=error))
         flush_parts = self._coalescer.flush()

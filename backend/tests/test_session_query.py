@@ -14,8 +14,8 @@ import sys
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(_HERE, ".."))
 
-from flops_agent.query import Contributor, Query  # noqa: E402
-from flops_agent.session import (  # noqa: E402
+from flops_agent.entities.query import Contributor, Query  # noqa: E402
+from flops_agent.entities.session import (  # noqa: E402
     MessageNotFound,
     Session,
     TruncationNeedsConsent,

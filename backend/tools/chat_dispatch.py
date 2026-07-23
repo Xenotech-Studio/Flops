@@ -143,7 +143,7 @@ async def execute_tool(
     return await dispatch_tool(tool_call, arguments, ctx, router=_executor_tool_router)
 
 class _FlopsToolExecutor:
-    """Product ToolExecutor (flops_agent.executor.ToolExecutor): runs a tool call
+    """Product ToolExecutor (flops_agent.seams.executor.ToolExecutor): runs a tool call
     through ``execute_tool`` — the product wrapper that adds tool-name compat,
     tool_domains resolution, redis injection, ctx construction, executor routing,
     sensitive-command scanning and streaming relay before the kernel dispatch.

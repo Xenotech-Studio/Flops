@@ -189,7 +189,7 @@ def test_runner_only_remembers_completed_turns():
     """被打断/失败的一轮内容不完整，拿它去蒸馏会把半截事实写进长期记忆。"""
     import inspect
 
-    from flops_agent.runner import Runner
+    from flops_agent.engine.runner import Runner
 
     src = inspect.getsource(Runner.finalize)
     assert "schedule_remember" in src and "RunStatus.DONE" in src
@@ -198,7 +198,7 @@ def test_runner_only_remembers_completed_turns():
 
 def test_session_agent_wins_over_runtime_agent():
     """一个进程可以有多个人设 —— 会话级要能盖过 runtime 级。"""
-    from flops_agent.runner import Runner
+    from flops_agent.engine.runner import Runner
 
     runner = Runner.__new__(Runner)
     runner.session = type("S", (), {"agent": "session-agent"})()

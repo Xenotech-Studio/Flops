@@ -28,8 +28,8 @@ import json
 import logging
 from typing import Any, Optional, Protocol, runtime_checkable
 
-from .tools.registry import ToolContext
-from .tools.dispatch import dispatch_tool
+from flops_agent.tools.registry import ToolContext
+from flops_agent.tools.dispatch import dispatch_tool
 
 logger = logging.getLogger(__name__)
 

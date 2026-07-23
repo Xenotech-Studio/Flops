@@ -56,16 +56,19 @@
     InteractionPlan / InteractionAction         执行后交互：继续 / 阻塞等待 / 挂起
     TurnDecision / TurnAction                   回合结束：继续同一次运行 / 结束
 
-子包
+内部子包（公共 API 已在上方全部 re-export，一般无需直接 import 这些）
+    flops_agent.engine      运行引擎（Runtime 之下的循环机器）
+    flops_agent.entities    领域实体（Session / Query / Agent / Event）
+    flops_agent.seams       seam 协议 + 零配置参考实现
+    flops_agent.providers   自带电池（SampleDeepseekClient 等）
     flops_agent.crypto      用户数据加解密（AES-GCM、传输密钥、keystash）
-    flops_agent.auth        登录凭据 seam（SRP / access token）
     flops_agent.tools       工具注册表与分发协议
 """
 
-from .context import AgentContext
-from .llm import SampleDeepseekClient
-from .conversation_store import ConversationStore
-from .events import (
+from .engine.context import AgentContext
+from .providers.deepseek import SampleDeepseekClient
+from .seams.conversation_store import ConversationStore
+from .entities.events import (
     HistoryChanged,
     AgentEvent,
     Cancelled,
@@ -83,22 +86,22 @@ from .events import (
     ToolResult,
     ToolResultDelta,
 )
-from .executor import ToolExecutor
+from .seams.executor import ToolExecutor
 # （hooks.py 已退役 —— 2026-07-23 对齐审计 B3：双词汇合并，ToolGate/TurnDecision
 #   并入 interaction，StepPlan/Interaction 只剩实体形态一套。）
-from .interaction import (
+from .engine.interaction import (
     ToolAction,
     ToolGate,
     TurnAction,
     TurnDecision,
 )
-from .llm_client import LLMStreamClient
-from .agent import Agent, Memory
-from .database import Database, InMemoryDatabase, sync_session
-from .run_store import RunStore, InMemoryRunStore
+from .seams.llm_client import LLMStreamClient
+from .entities.agent import Agent, Memory
+from .seams.database import Database, InMemoryDatabase, sync_session
+from .seams.run_store import RunStore, InMemoryRunStore
 from .safety import Inspector, Review, Rule, Verdict, fallback_decision, scan
-from .interaction import Interaction, InteractionKind, StepPlan, UNSET
-from .execution import (
+from .engine.interaction import Interaction, InteractionKind, StepPlan, UNSET
+from .engine.execution import (
     Coalescer,
     Delivery,
     PassthroughCoalescer,
@@ -106,15 +109,15 @@ from .execution import (
     RunPool,
     RunStatus,
 )
-from .query import Contributor, Query
-from .runner import Runner
+from .entities.query import Contributor, Query
+from .engine.runner import Runner
 from .runtime import AgentRuntime, Runtime
-from .session import MessageNotFound, Session, TruncationNeedsConsent
+from .entities.session import MessageNotFound, Session, TruncationNeedsConsent
 from .tools.registry import ToolContext
 
 # 子包：出现在 __all__ 里就必须真的可取属性，否则 `from flops_agent import *`
 # 与 hasattr 检查都会失败（lazy import 在这里不成立）。
-from . import auth, crypto, tools  # noqa: E402,F401
+from . import crypto, tools  # noqa: E402,F401
 
 __all__ = [
     "SampleDeepseekClient",
@@ -180,7 +183,6 @@ __all__ = [
     "TurnAction",
     # 子包
     "crypto",
-    "auth",
     "tools",
 ]
 

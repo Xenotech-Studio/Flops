@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Optional
 
-from flops_agent.session import Session
+from flops_agent.entities.session import Session
 
 from .regenerate_prep import title_from_user_message
 from tools.message_normalize import _is_standalone_user_turn
