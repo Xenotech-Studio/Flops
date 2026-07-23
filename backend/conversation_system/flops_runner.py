@@ -2,57 +2,22 @@
 
 **位置刻意在产品侧**：内核里出现产品专用 Runner，就等于产品知识又住回内核了。
 
-现状（2026-07-23，指向内核塌缩完成）：**内核 ``Runner.loop()`` 是唯一生产步循环**，
-驱动本类的 ``run_step()``（一步的产品步体）；每个覆写点是内核钩子的**直接实现**
-（``plan_step`` / ``build_request`` / ``on_chunk`` / ``on_event`` / ``on_stream_end``
-/ ``build_reply`` / ``prepare_dispatch`` / ``before_tool`` / ``after_execute`` /
-``after_tool`` / ``build_tool_message`` / ``on_step_end`` / ``on_cancelled`` /
-``on_loop_end`` …），无 ``_h_*`` 间接层、无 ``ctx`` 事件队列、无 ``drv_*_sse`` 桥接：
-钩子直接 ``await self.emit(事件对象)``，``FlopsRunner.emit`` 收口 wire 序列化。
+现状（2026-07-23，内核塌缩完成）：**内核 ``Runner.drive()`` → ``loop()`` 是唯一生产
+路径**。``FlopsRunner.loop()`` 只是生命周期外壳（prelude 帧 → pre-loop 装配 →
+``super().loop()`` 内核步循环 → 错误归类 → 收尾），步循环本身（max_steps / 取消 /
+step++ / suspend / should_continue / LoopFinished）归内核，驱动本类 ``run_step()``
+（一步的产品步体）。每个覆写点是内核钩子的**直接实现**（``plan_step`` /
+``build_request`` / ``on_chunk`` / ``on_event`` / ``on_stream_end`` / ``build_reply``
+/ ``prepare_dispatch`` / ``before_tool`` / ``after_execute`` / ``after_tool`` /
+``build_tool_message`` / ``on_step_end`` / ``on_cancelled`` / ``on_loop_end`` /
+``finalize`` …）：无 ``_h_*`` 间接层、无 ``ctx`` 事件队列、无 ``drv_*`` 驱动层 ——
+钩子直接调私有 helper（``_prepare_step`` / ``_safety_prepare`` / ``_finish_run``
+/ ``_persist_cancel_snapshot`` 等）并 ``await self.emit(事件对象)``，
+``FlopsRunner.emit`` 收口 wire 序列化。
 
-覆写点映射（2026-07-22 逐个核实）
----------------------------------
-
-=========================================  ==========================
-现有钩子                                     Runner 覆写点
-=========================================  ==========================
-before_step                                 ``plan_step``
-build_request                               ``build_request``
-on_chunk                                    ``on_chunk``
-on_stream_end                               ``on_stream_end``
-build_assistant_message                     ``build_reply``
-prepare_dispatch                            ``prepare_dispatch``
-before_tool / after_tool                    同名
-after_execute                               ``after_execute``
-build_tool_message                          ``build_tool_message``
-on_step_end / on_tool_result / on_cancelled 同名
-on_turn_end                                 ``should_continue``（语义更宽）
-finalize                                    ``finalize``
-_block_wait / _stage_* / _tool_calls_to_dict  内部 helper，非覆写点
-=========================================  ==========================
-
-**曾经的五个「内核缺口」已全部闭合。** 本文件早先那张表列出 ``before_step`` 一步不调
-LLM、``on_stream_end``、``prepare_dispatch``、``after_execute`` 交互、产品自定义帧五处
-装不进 ``Runner``；那是写这份骨架时的实情。此后内核补齐了 ``plan_step``（返回
-``StepPlan.dispatch(...)`` 即本步不调 LLM）、``prepare_dispatch``、``after_execute``
-（返回 ``Interaction``，可 proceed / wait_for / suspend）、``on_stream_end``、以及
-``emit(ProductEvent(...))``。留着那张表比没有更糟 —— 它会让下一个人以为内核还缺东西，
-从而在产品侧硬凑。
-
-迁移怎么走
-----------
-
-主要是**改名 + 把 ``self.scratch`` 里的状态挪到 ``self``**：per-run Runner 实例本来就是
-为了消灭 scratch 字典而设的（状态住在 ``self`` 上，不必按字符串键存取）。
-
-顺序建议：
-
-1. 本类逐个实现覆写点，先原样委托给 ``_build_chatv2_driver`` 造出的闭包 ——
-   行为零变化，可用 golden 逐帧验证；
-2. 再把闭包体一条条搬进方法，每搬一条跑一次 golden；
-3. 全搬完后删掉两个钩子类与闭包工厂。
-
-**不要跳过第 1 步直接重写。** 那样一旦帧序对不上，无从判断是搬错了哪一条。
+``_block_wait`` / 模块级 ``stage_*`` / ``_tool_calls_to_dict`` 是内部 helper，
+非覆写点。改帧格式 / 分发顺序 / 收尾整形前后，跑
+``backend/tests/server_golden_harness.py --check`` 锁字节级 SSE 契约。
 """
 from __future__ import annotations
 
@@ -703,11 +668,9 @@ class FlopsRunner(Runner):
         self.safety_review_events: List[Any] = []
         self.safety_review_id: Any = None
         self.safety_suspend = False
-        self.safety_suspend_marker: Any = None
         self.safety_rejected = False
         self.safety_autoapproved = False
         self.safety_result: Any = None
-        self.safety_stage: Any = None
         self.safety_poll: Any = None
         self.safety_keepalive: Any = None
         self.safety_timeout: Any = None
@@ -774,15 +737,20 @@ class FlopsRunner(Runner):
         await asyncio.sleep(0)
 
     async def loop(self) -> RunStatus:
-        """chat_v2 一轮的生命周期外壳 —— **不复刻步循环**：prelude 帧 → 交
-        ``_generate_events``（pre-loop 装配 + ``super().loop()`` 即内核步循环驱动
-        ``run_step``）→ finally 先 tts 收尾、再 ``run.finish()``、再 teardown。
-        SIGTERM cancel 路径下 finish 内的 await 再抛 CancelledError 时 teardown
-        不执行（密钥登记留给 recovery，设计如此，勿对 BaseException 强行兜底）。
+        """chat_v2 一轮的生命周期外壳 —— **步循环归内核**：prelude 帧 → pre-loop 装配
+        （``_assemble_run_context``）→ 模型/Key 门槛 + 入场帧 → ``super().loop()``
+        （内核步循环：max_steps / 取消 / step++ / suspend / should_continue /
+        LoopFinished，驱动本类 ``run_step``）→ 错误归类 → 收尾。原
+        server.generate_response 的外壳整体住此，不另设中间层。
 
-        步循环本身（max_steps / 取消 / step++ / suspend / should_continue /
-        LoopFinished）归内核 ``Runner.loop()``；本类只提供外壳与 ``run_step`` 步体。"""
+        错误分两层：内层（模型检查起）走 ``error_reporting`` 归类出用户可读文案；
+        外层（prelude / 装配段）只能发裸 ``{'error': str(exc), 'done': True}`` 兜底帧。
+        finally 先 tts 收尾、再 ``run.finish()``、再 teardown。SIGTERM cancel 路径下
+        finish 内的 await 再抛 CancelledError 时 teardown 不执行（密钥登记留给
+        recovery，设计如此，勿对 BaseException 强行兜底）。"""
         self._bind_request_facts()
+        request_id = self.request_id
+        request_start_time = self.request_start_time
         # 服务端驱动 TTS：本 run 的合成器（懒启动；无音频订阅者 / 未配置 / 出错则
         # 自停用，绝不连火山也绝不触碰 LLM 生成）。feed()/finish() 同步非阻塞。
         try:
@@ -796,8 +764,150 @@ class FlopsRunner(Runner):
         try:
             for _pc in self._prelude_frames():
                 await self.emit(_pc)
-            # _generate_events 现在 emit-native（直接 await self.emit），不再是生成器。
-            await self._generate_events()
+            # ── pre-loop 装配：标题/ZWSP 事实、bound_agent、压缩、入口 drain、llm_messages ──
+            await self._assemble_run_context()
+            conversation = self.conversation
+
+            model_for_user = get_conversation_model(self.user_id, conversation)
+            self.model_for_user = model_for_user
+            usage_session = ConversationUsageTracker(MODEL_PRICE_REFERENCE)
+            self.usage_session = usage_session
+            _usage_ctx_token = set_conversation_usage_tracker(usage_session)
+            # 主对话与管理端能力测试共用 common.proxy_config.llm_proxy_env_for_model：
+            # OpenRouter 等走代理避区域锁；MiniMax / DashScope / DeepSeek / BoundlessAI / AIPrime Tech 直连。
+            _llm_proxy_ctx = llm_proxy_env_for_model(model_for_user)
+            _llm_proxy_ctx.__enter__()
+            try:
+                logger.info(f"[{request_id}] {_time_offset(request_start_time)} ========== 开始生成响应 ==========")
+                logger.info(f"[{request_id}] {_time_offset(request_start_time)} 使用模型: {model_for_user}")
+
+                # 无可用模型：用户没在 allowlist 页配置任何供应商 key，也不在官方套餐订阅组
+                if not model_for_user or not str(model_for_user).strip():
+                    logger.error(f"[{request_id}] {_time_offset(request_start_time)} 无可用模型（用户未配 key 且非订阅）")
+                    error_msg = "当前没有可用模型。请到「设置 → 模型」为某个供应商配置你自己的 API Key，或联系管理员加入股东订阅。"
+                    await self.emit(_ev.Error(error_msg))
+                    return RunStatus.DONE
+
+                # 检查当前模型对应供应商的 API Key 是否已设置（BYOK：用户自配；官方套餐：后台订阅 key）
+                _api_key = get_litellm_api_key(model_for_user)
+                if not _api_key or not str(_api_key).strip():
+                    logger.error(f"[{request_id}] {_time_offset(request_start_time)} API Key 未设置（模型: {model_for_user}）")
+                    error_msg = "当前模型所需 API Key 未配置。若是你自己的供应商，请到「设置 → 模型」填入该供应商的 API Key；若是股东订阅，请联系管理员。"
+                    await self.emit(_ev.Error(error_msg))
+                    return RunStatus.DONE
+
+                if self.stream_initial_title is not None:
+                    await self.emit(_ev.ProductEvent('conversation_title', {'type': 'conversation_title', 'title': self.stream_initial_title, 'conversation_id': self.conversation_id}))
+
+                # 上下文环：此处 messages 已用 K_conv 解成真明文（chat_stream 加密分支
+                # set_active_kconv → 装载解密），是算投影的**唯一正确时机**。GET 只读路径
+                # 无钥匙、content 是占位符，那条已不再产出投影。客户端缓存此真投影并覆盖。
+                try:
+                    _proj_conv = dict(conversation)
+                    _proj_conv["messages"] = self.chat_messages
+                    # to_thread：上下文环 L1 投影（含 repair 第 3 遍 + 计数）是同步 CPU；丢线程池。
+                    _proj_l1 = await asyncio.to_thread(
+                        build_context_projection_l1_for_api,
+                        _proj_conv,
+                        primary_system_l1_chars=self.primary_cc,
+                        tools_schema_l1_chars=self.tools_cc,
+                        primary_system_l1_tokens=self.primary_tok,
+                        tools_schema_l1_tokens=self.tools_tok,
+                        model_id=self.main_model_for_compress or str(conversation.get("model") or ""),
+                    )
+                    _proj_l1["plaintext_available"] = True
+                    # 纯数字投影落库：E2E 只读 GET 无 K_conv 时据此快照直接回数字环。
+                    # 随本 run 末尾保存一并落 Redis 根 meta + SQLite。每次发消息都刷新一次。
+                    try:
+                        _proj_snap = {k: v for k, v in _proj_l1.items() if k != "plaintext_available"}
+                        _proj_snap["as_of"] = datetime.now().isoformat()
+                        conversation["context_projection_snapshot"] = _proj_snap
+                    except Exception:
+                        pass
+                    await self.emit(_ev.ProductEvent('context_projection_l1', {'type': 'context_projection_l1', 'conversation_id': self.conversation_id, 'context_projection_l1': _proj_l1}, ensure_ascii=False))
+                except Exception as _proj_emit_err:
+                    logger.debug(
+                        f"[{request_id}] context_projection_l1 SSE emit failed: {_proj_emit_err}"
+                    )
+
+                # 工具调用循环（见 README How the system works）— 内核 Runner.loop() 驱动 run_step
+                _max_steps_label = "无限制" if self.max_steps < 0 else str(self.max_steps)
+                logger.info(
+                    f"[{request_id}] {_time_offset(request_start_time)} 开始工具调用循环，最大步数: {_max_steps_label}"
+                )
+
+                if self.run is not None and _executor_inflight_cancel is not None:
+                    # 打断传播到在途工具执行：stop 生效即对执行端下发 cancel_tool。
+                    _uid, _cid = self.user_id, self.conversation_id
+                    self.run.on_stop(lambda: _executor_inflight_cancel(_uid, _cid))
+
+                try:
+                    # 内核 loop() 驱动本类 run_step —— 步循环（max_steps / 取消 / step++ /
+                    # should_continue / 收束 + 终帧）归内核；run_step 只是一步的产品步体。
+                    # LoopFinished.send_queue_pending 与逐帧让出事件循环在 FlopsRunner.emit 统一处理。
+                    await super().loop()
+                except asyncio.CancelledError:
+                    # chat_v2 worker task.cancel()：按阶段落打断快照 + cancelled SSE，
+                    # 再原样上抛让 worker 正常收尾。
+                    if self.run is not None and self.run.stop_requested:
+                        logger.info(
+                            f"[{request_id}] {_time_offset(request_start_time)} "
+                            "kernel loop 被取消（chat_v2 worker cancel），落打断快照"
+                        )
+                        try:
+                            self._persist_cancel_snapshot()
+                        except Exception:
+                            logger.exception(f"[{request_id}] kernel 取消快照失败")
+                        await self.emit(_ev.Cancelled())
+                    raise
+                _total_dur = time.time() - request_start_time
+                if _total_dur >= 60.0:
+                    spawn_push(apns_push_event(
+                        app_state.redis_client_user, self.user_id, kind="turn_done",
+                        title="Flops 已完成本轮",
+                        body=f"耗时 {int(_total_dur)} 秒，可回到对话查看结果",
+                        conversation_id=self.conversation_id,
+                        extra={"duration_ms": int(_total_dur * 1000)},
+                        dedup_ttl=120,
+                    ))
+            except Exception as e:
+                import traceback
+                # 诊断字段抽取与文案归类都是纯函数，见 llm_system.error_reporting
+                _pfx = f"[{request_id}] {_time_offset(request_start_time)} "
+                logger.error(f"{_pfx}========== 发生错误 ==========")
+                for _line in _err_report.diagnostic_lines(e):
+                    logger.error(_pfx + _line)
+                logger.error(f"{_pfx}错误堆栈:")
+                traceback.print_exc()
+
+                _cur_model = self.model_for_user or model_for_user
+                error_msg, _err_category = _err_report.classify_user_facing_error(str(e), _cur_model)
+                _log = logger.warning if _err_report.is_expected_category(_err_category) else logger.error
+                _log(f"{_pfx}错误归类: {_err_category} — {error_msg.splitlines()[0]}")
+                await self.emit(_ev.Error(error_msg))
+                total_duration = time.time() - request_start_time
+                logger.info(f"[{request_id}] {_time_offset(request_start_time)} ========== 错误处理完成 ==========")
+                logger.info(f"[{request_id}] {_time_offset(request_start_time)} 总耗时: {total_duration:.2f}秒")
+
+                # 失败/异常推送：不卡耗时阈值，被中途打断的对话用户更需要被叫回来
+                spawn_push(apns_push_event(
+                    app_state.redis_client_user,
+                    self.user_id,
+                    kind="turn_failed",
+                    title="Flops 本轮中断",
+                    body=(error_msg[:80] + "…") if isinstance(error_msg, str) and len(error_msg) > 80 else (error_msg or "本轮对话发生错误"),
+                    conversation_id=self.conversation_id,
+                    extra={"duration_ms": int(total_duration * 1000)},
+                    dedup_ttl=60,
+                ))
+            finally:
+                reset_conversation_usage_tracker(_usage_ctx_token)
+                if getattr(self, "_session_log", None) is not None:
+                    try:
+                        self._session_log.close()
+                    except Exception:
+                        pass
+                _llm_proxy_ctx.__exit__(None, None, None)
         except Exception as exc:
             fallback = f"data: {json.dumps({'content': '', 'error': str(exc), 'done': True})}\n\n"
             await self.emit(fallback)
@@ -826,11 +936,10 @@ class FlopsRunner(Runner):
             return False
         return self.session is not None and self.session.ends_with_open_reply
 
-    async def _generate_events(self):
-        """一轮 chat 的事件流（原 server.generate_response 整体迁入）：
-        pre-loop 帧（标题 / 上下文投影）→ 内核 loop() 步循环（驱动 run_step）→ 错误归类 → 收尾。"""
-        # regenerate timing：step 循环跨多轮 LLM call，用本生成器作用域的 guard
-        # 保证首个 litellm 调用、首 thinking token、首文字 token 各只埋点 / 推送一次。
+    async def _assemble_run_context(self) -> None:
+        """pre-loop 装配（原 server.generate_response 开场段）：标题/ZWSP 事实定格 →
+        bound_agent 解析 → 上下文压缩（尺寸估算 / repair / 软硬上限排空）→ 入口
+        drain → LLM 投影消息。结果全部落 ``self.*``，本方法不发帧。"""
         request_id = self.request_id
         request_start_time = self.request_start_time
         conversation = self.conversation
@@ -938,150 +1047,6 @@ class FlopsRunner(Runner):
         self.mark_timing("llm_messages_done")
         logger.info(f"[{request_id}] {_time_offset(request_start_time)} 准备发送给LLM的消息数量: {len(llm_messages)}")
 
-        model_for_user = get_conversation_model(self.user_id, conversation)
-        self.model_for_user = model_for_user
-        usage_session = ConversationUsageTracker(MODEL_PRICE_REFERENCE)
-        self.usage_session = usage_session
-        _usage_ctx_token = set_conversation_usage_tracker(usage_session)
-        # 主对话与管理端能力测试共用 common.proxy_config.llm_proxy_env_for_model：
-        # OpenRouter 等走代理避区域锁；MiniMax / DashScope / DeepSeek / BoundlessAI / AIPrime Tech 直连。
-        _llm_proxy_ctx = llm_proxy_env_for_model(model_for_user)
-        _llm_proxy_ctx.__enter__()
-        try:
-            logger.info(f"[{request_id}] {_time_offset(request_start_time)} ========== 开始生成响应 ==========")
-            logger.info(f"[{request_id}] {_time_offset(request_start_time)} 使用模型: {model_for_user}")
-
-            # 无可用模型：用户没在 allowlist 页配置任何供应商 key，也不在官方套餐订阅组
-            if not model_for_user or not str(model_for_user).strip():
-                logger.error(f"[{request_id}] {_time_offset(request_start_time)} 无可用模型（用户未配 key 且非订阅）")
-                error_msg = "当前没有可用模型。请到「设置 → 模型」为某个供应商配置你自己的 API Key，或联系管理员加入股东订阅。"
-                await self.emit(_ev.Error(error_msg))
-                return
-
-            # 检查当前模型对应供应商的 API Key 是否已设置（BYOK：用户自配；官方套餐：后台订阅 key）
-            _api_key = get_litellm_api_key(model_for_user)
-            if not _api_key or not str(_api_key).strip():
-                logger.error(f"[{request_id}] {_time_offset(request_start_time)} API Key 未设置（模型: {model_for_user}）")
-                error_msg = "当前模型所需 API Key 未配置。若是你自己的供应商，请到「设置 → 模型」填入该供应商的 API Key；若是股东订阅，请联系管理员。"
-                await self.emit(_ev.Error(error_msg))
-                return
-
-            if self.stream_initial_title is not None:
-                await self.emit(_ev.ProductEvent('conversation_title', {'type': 'conversation_title', 'title': self.stream_initial_title, 'conversation_id': self.conversation_id}))
-
-            # 上下文环：此处 messages 已用 K_conv 解成真明文（chat_stream 加密分支
-            # set_active_kconv → 装载解密），是算投影的**唯一正确时机**。GET 只读路径
-            # 无钥匙、content 是占位符，那条已不再产出投影。客户端缓存此真投影并覆盖。
-            try:
-                _proj_conv = dict(conversation)
-                _proj_conv["messages"] = self.chat_messages
-                # to_thread：上下文环 L1 投影（含 repair 第 3 遍 + 计数）是同步 CPU；丢线程池。
-                _proj_l1 = await asyncio.to_thread(
-                    build_context_projection_l1_for_api,
-                    _proj_conv,
-                    primary_system_l1_chars=self.primary_cc,
-                    tools_schema_l1_chars=self.tools_cc,
-                    primary_system_l1_tokens=self.primary_tok,
-                    tools_schema_l1_tokens=self.tools_tok,
-                    model_id=self.main_model_for_compress or str(conversation.get("model") or ""),
-                )
-                _proj_l1["plaintext_available"] = True
-                # 纯数字投影落库：E2E 只读 GET 无 K_conv 时据此快照直接回数字环。
-                # 随本 run 末尾保存一并落 Redis 根 meta + SQLite。每次发消息都刷新一次。
-                try:
-                    _proj_snap = {k: v for k, v in _proj_l1.items() if k != "plaintext_available"}
-                    _proj_snap["as_of"] = datetime.now().isoformat()
-                    conversation["context_projection_snapshot"] = _proj_snap
-                except Exception:
-                    pass
-                await self.emit(_ev.ProductEvent('context_projection_l1', {'type': 'context_projection_l1', 'conversation_id': self.conversation_id, 'context_projection_l1': _proj_l1}, ensure_ascii=False))
-            except Exception as _proj_emit_err:
-                logger.debug(
-                    f"[{request_id}] context_projection_l1 SSE emit failed: {_proj_emit_err}"
-                )
-
-            # 工具调用循环（见 README How the system works）— 内核 Runner.loop() 驱动 run_step
-            _max_steps_label = "无限制" if self.max_steps < 0 else str(self.max_steps)
-            logger.info(
-                f"[{request_id}] {_time_offset(request_start_time)} 开始工具调用循环，最大步数: {_max_steps_label}"
-            )
-
-            if self.run is not None and _executor_inflight_cancel is not None:
-                # 打断传播到在途工具执行：stop 生效即对执行端下发 cancel_tool。
-                _uid, _cid = self.user_id, self.conversation_id
-                self.run.on_stop(lambda: _executor_inflight_cancel(_uid, _cid))
-
-            # loop-start seam（产品：context_projection_l1 —— 生产恒 None，投影帧已在上方直接发）
-            await self.on_loop_start()
-
-            try:
-                # 内核 loop() 驱动本类 run_step —— 步循环（max_steps / 取消 / step++ /
-                # should_continue / 收束 + 终帧）归内核；run_step 只是一步的产品步体。
-                # LoopFinished.send_queue_pending 与逐帧让出事件循环在 FlopsRunner.emit 统一处理。
-                await super().loop()
-            except asyncio.CancelledError:
-                # chat_v2 worker task.cancel()：按阶段落打断快照 + cancelled SSE，
-                # 再原样上抛让 worker 正常收尾。
-                if self.run is not None and self.run.stop_requested:
-                    logger.info(
-                        f"[{request_id}] {_time_offset(request_start_time)} "
-                        "kernel loop 被取消（chat_v2 worker cancel），落打断快照"
-                    )
-                    try:
-                        self.drv_persist_cancel_snapshot()
-                    except Exception:
-                        logger.exception(f"[{request_id}] kernel 取消快照失败")
-                    await self.emit(_ev.Cancelled())
-                raise
-            _total_dur = time.time() - request_start_time
-            if _total_dur >= 60.0:
-                spawn_push(apns_push_event(
-                    app_state.redis_client_user, self.user_id, kind="turn_done",
-                    title="Flops 已完成本轮",
-                    body=f"耗时 {int(_total_dur)} 秒，可回到对话查看结果",
-                    conversation_id=self.conversation_id,
-                    extra={"duration_ms": int(_total_dur * 1000)},
-                    dedup_ttl=120,
-                ))
-        except Exception as e:
-            import traceback
-            # 诊断字段抽取与文案归类都是纯函数，见 llm_system.error_reporting
-            _pfx = f"[{request_id}] {_time_offset(request_start_time)} "
-            logger.error(f"{_pfx}========== 发生错误 ==========")
-            for _line in _err_report.diagnostic_lines(e):
-                logger.error(_pfx + _line)
-            logger.error(f"{_pfx}错误堆栈:")
-            traceback.print_exc()
-
-            _cur_model = self.model_for_user or model_for_user
-            error_msg, _err_category = _err_report.classify_user_facing_error(str(e), _cur_model)
-            _log = logger.warning if _err_report.is_expected_category(_err_category) else logger.error
-            _log(f"{_pfx}错误归类: {_err_category} — {error_msg.splitlines()[0]}")
-            await self.emit(_ev.Error(error_msg))
-            total_duration = time.time() - request_start_time
-            logger.info(f"[{request_id}] {_time_offset(request_start_time)} ========== 错误处理完成 ==========")
-            logger.info(f"[{request_id}] {_time_offset(request_start_time)} 总耗时: {total_duration:.2f}秒")
-
-            # 失败/异常推送：不卡耗时阈值，被中途打断的对话用户更需要被叫回来
-            spawn_push(apns_push_event(
-                app_state.redis_client_user,
-                self.user_id,
-                kind="turn_failed",
-                title="Flops 本轮中断",
-                body=(error_msg[:80] + "…") if isinstance(error_msg, str) and len(error_msg) > 80 else (error_msg or "本轮对话发生错误"),
-                conversation_id=self.conversation_id,
-                extra={"duration_ms": int(total_duration * 1000)},
-                dedup_ttl=60,
-            ))
-        finally:
-            reset_conversation_usage_tracker(_usage_ctx_token)
-            if getattr(self, "_session_log", None) is not None:
-                try:
-                    self._session_log.close()
-                except Exception:
-                    pass
-            _llm_proxy_ctx.__exit__(None, None, None)
-
     def _assistant_with_reasoning(self, content: str) -> dict:
         # run_id 边界：标记这条 assistant 属于哪个 run（= chat_run_id = 前端 active_chat_v2_run_id）。
         # 前端据此在恢复时只 truncate「当前 active run 的未完成输出」、保留其它 run 的已落库内容
@@ -1100,7 +1065,7 @@ class FlopsRunner(Runner):
             d.setdefault("metadata", {})["llm"] = _meta
         return d
 
-    def drv_try_continue_with_send_queue(self, assistant_text, reasoning_text):
+    def _try_continue_with_send_queue(self, assistant_text, reasoning_text):
         """P2 回合收尾：用户待发队列非空时，把当前 assistant 回合补进历史（早 break 路径还没
         append），再弹队首作为新 user 回合（arrival=trigger）续跑——复用当前 run 还活着的
         K_conv（contextvar），不结束 run、不重新提供密钥。返回消费的 user 消息 dict 让循环
@@ -1148,7 +1113,7 @@ class FlopsRunner(Runner):
         )
         return _umsg
 
-    def drv_prepare_step(self, step: int) -> None:
+    def _prepare_step(self) -> None:
         """步顶产品态刷新（inline 14225-14293 + 14493-14556 等价）。"""
         self.model_for_user = get_conversation_model(self.user_id, self.conversation)
         # 每步计时复位（inline 14244-14252）
@@ -1251,8 +1216,10 @@ class FlopsRunner(Runner):
             + build_llm_messages_with_read_pages_display_stripped(self.llm_messages)
         )
 
-    def drv_stage_dispatch(self, tool_calls):
-        """dispatch 改写 + pre-dispatch save（inline 15266-15390 等价）。"""
+    async def prepare_dispatch(self, tool_calls):
+        """dispatch 改写 + pre-dispatch save（内核 prepare_dispatch 覆写；inline
+        15266-15390 等价）：静默开包 / invoke_skill 前后插，写回 assistant 轮 +
+        pending_tool_calls hash。"""
         self._dispatch_slot = 0
         self._in_dispatch = True
         self.pending_agent_vision_attachments = []
@@ -1338,7 +1305,7 @@ class FlopsRunner(Runner):
             for _td in self.tool_calls_dict
         ]
 
-    def drv_stage_tool_slot(self, i: int) -> None:
+    def _stage_tool_slot(self, i: int) -> None:
         """per-slot staging（inline 15438-15528 等价）。"""
         try:
             _conversation_store.merge_meta(self.conversation, self.user_id, self.conversation_id)
@@ -1396,56 +1363,12 @@ class FlopsRunner(Runner):
         self.tool_args_parse_err = _parse_err
         self.tool_args_text = tool_args_text
 
-    def drv_post_tool_slot(self, tool_name: str, result: Any) -> None:
-        """per-slot 副作用（inline 16034-16133 等价）：device touch / 附件 /
-        vision 收集 / skill 正文注入收集。"""
-        if isinstance(result, dict):
-            _tool_dev = str(result.get("device_id") or "").strip()
-            if _tool_dev:
-                _touch_conversation_mentioned_device(self.conversation, device_id=_tool_dev)
-        if (
-            tool_name == "local_file_to_attachment_url"
-            and isinstance(result, dict)
-            and (result.get("ok") is True or result.get("success") is True)
-        ):
-            _att_url = str(result.get("url") or "").strip()
-            if _att_url:
-                _sz = result.get("size_bytes")
-                _att_mime = result.get("mime_type") if isinstance(result.get("mime_type"), str) else None
-                _att_name = str(result.get("filename") or "attachment")
-                _append_conversation_attachment(
-                    self.conversation, url=_att_url, filename=_att_name, mime_type=_att_mime,
-                    size_bytes=int(_sz) if isinstance(_sz, int) else None, source="agent",
-                )
-                _maybe_enqueue_video_preview(
-                    user_id=self.user_id, conversation_id=self.conversation_id,
-                    url=_att_url, filename=_att_name, mime_type=_att_mime,
-                )
-        if tool_name == "local_read_file":
-            _va = _extract_agent_vision_attachment_from_local_read_file_result(result)
-            if _va is not None:
-                self.pending_agent_vision_attachments.append(_va)
-        if (
-            tool_name in ("invoke_skill", "invoke_skill_on_executor")
-            and isinstance(result, dict)
-            and (result.get("ok") is True or result.get("success") is True)
-            and app_state.redis_client_user
-        ):
-            try:
-                _inj = pop_root_meta_skill_user_injection(app_state.redis_client_user, self.conv_key)
-                self.conversation.pop("active_skill_user_injection", None)
-                self.conversation["active_skill_prompt"] = ""
-                if _inj:
-                    self.pending_skill_user_injections.append(_inj)
-            except Exception as _skill_inj_err:
-                logger.warning(
-                    f"[{self.request_id}] {_time_offset(self.request_start_time)} "
-                    f"skill isMeta user 注入失败: {_skill_inj_err}"
-                )
-
-    def drv_finish_tool_step(self) -> Dict[str, Any]:
-        """tool 步收尾（inline 16136-16263 等价）：注入 isMeta user、边界 drain、
-        逐步保存 + history_revision、pending_tool_calls 清理。"""
+    async def on_step_end(self) -> None:
+        """tool 步收尾（内核 on_step_end 覆写；inline 16136-16263 等价）：注入
+        isMeta user、边界 drain、逐步保存 + history_revision 帧、pending_tool_calls
+        清理、"思考中"帧、run 进度清零。纯文本步（无工具）不进。"""
+        if not self.had_tools:
+            return
         self._in_dispatch = False
         for _skill_inj in self.pending_skill_user_injections or []:
             _meta_user = {"role": "user", "content": _skill_inj, "isMeta": True}
@@ -1505,13 +1428,25 @@ class FlopsRunner(Runner):
                 _save_ok = True
             except Exception:
                 pass
-        return {
-            "task_events": _drained_te,
-            "user_injections": _drained_inj,
-            "history_revision": _hr if _save_ok else None,
-        }
+        for _te in _drained_te:
+            await self.emit(task_event_injection_sse(_te))
+        for _inj in _drained_inj:
+            await self.emit(_ev.ProductEvent('user_injection', {
+                'type': 'user_injection', 'content': _inj.get('content'),
+                'arrival': 'injection', 'metadata': _inj.get('metadata'),
+            }, ensure_ascii=False))
+        if _save_ok and _hr:
+            await self.emit(_ev.ProductEvent('history_revision', _hr, ensure_ascii=False))
+        # step_complete 之前补一帧"思考中"（inline 16269：刷新后仍见思考态）
+        await self.emit(_ev.ReasoningDelta(phase="start"))
+        # 真实进展 → 清零 resume_count，避免长会话被自动 resume 上限误杀（inline 17454）
+        if self.chat_run_id and get_run_store() is not None:
+            try:
+                get_run_store().note_progress(self.chat_run_id)
+            except Exception:
+                pass
 
-    async def drv_finish_run(self) -> None:
+    async def _finish_run(self) -> None:
         """run 收尾（inline 16335-16554 等价，steward 由 finalize 钩子接）。"""
         assistant_message = self.assistant_message or ""
         reasoning_message_content = self.reasoning_message_content or ""
@@ -1629,7 +1564,7 @@ class FlopsRunner(Runner):
         self.final_conversation = final_conversation
         self.final_messages = final_messages
 
-    def drv_persist_cancel_snapshot(self) -> None:
+    def _persist_cancel_snapshot(self) -> None:
         """chat_v2 worker task.cancel() 收尾（内联 _persist_llm_stream_cancelled_snapshot
         与 _persist_tool_execution_cancelled_from_slot 的 kernel 版）：按取消时所处阶段
         （dispatch 中 / LLM 流中带 tool 分片 / 纯文本）落打断快照。"""
@@ -1718,7 +1653,7 @@ class FlopsRunner(Runner):
             self.llm_messages.append(_m_cancel)
             self.run_hooks.persist_after_interrupt(self.conversation, self.chat_messages)
 
-    async def drv_safety_prepare(self, call, result, idx):
+    async def _safety_prepare(self, call, result, idx):
         """敏感命令二次确认 staging（内联 16855-17045 等价）。
 
         返回 (handled, result)：
@@ -1730,7 +1665,6 @@ class FlopsRunner(Runner):
         i = int((self.slot_index or 0))
         tcd = self.tool_calls_dict or []
         command_text, cwd_text = _sens_dec.extract_command_and_cwd(result, parsed)
-        self.safety_stage = None
         self.safety_poll = None
         self.safety_suspend = False
         self.safety_rejected = False
@@ -1811,7 +1745,7 @@ class FlopsRunner(Runner):
         # allow / 其它：审核放行，带 approved 重跑
         return False, await _reexec_with_approval()
 
-    async def drv_ask_poll(self):
+    async def _ask_poll(self):
         """bridge-subagent ask 的 block-wait 轮询（内联同源）：pending → None 续等，
         answered/timeout/cancelled → 对应结果形态。"""
         try:
@@ -1838,7 +1772,7 @@ class FlopsRunner(Runner):
                 "error": "提问已取消或失效",
                 "agent_hint": "提问未得到回应（取消/失效）。不要替用户猜答案；可重新发起或改用文本询问。"}
 
-    async def drv_apply_resume_user_interaction(self):
+    async def _apply_resume_user_interaction(self):
         """挂起/恢复重入（内联 15411 等价）：把用户对挂起提问 / 敏感确认的
         回应应用回 self.chat_messages，让本 run 从"已答"状态续跑。非 resume 请求 no-op。"""
         if not (self.resume_user_interaction and app_state.redis_client_user and self.chat_messages):
@@ -1868,18 +1802,7 @@ class FlopsRunner(Runner):
             _clear_pending_user_interaction=_clear_pending_user_interaction,
         )
 
-    def drv_note_run_progress(self) -> None:
-        if self.chat_run_id and get_run_store() is not None:
-            try:
-                get_run_store().note_progress(self.chat_run_id)
-            except Exception:
-                pass
-
-    # （drv_task_event_sse / drv_send_queue_trigger_sse / drv_user_injection_sse
-    #  已退役：循环直接 await self.emit(task_event_injection_sse(...)) /
-    #  send_queue_trigger_sse(...) / ProductEvent('user_injection', ...)。）
-
-    # ── 请求装配（原 _build_chatv2_driver 工厂；闭包已全部转正为上面的方法）────
+    # ── 请求装配 ─────────────────────────────────────────────────────────────
 
     def _bind_request_facts(self) -> None:
         """自绑本轮请求级事实 —— 端点不再向 Runner 递任何装配参数（attach 消亡）。
@@ -1908,7 +1831,7 @@ class FlopsRunner(Runner):
         self.thinking_strength_request = req.thinking_strength
         self.max_steps = getattr(self.runtime, "max_steps", -1)
         self.usage_stats_at_request_start = self.conversation.get("usage_stats")
-        self.ask_poll = self.drv_ask_poll
+        self.ask_poll = self._ask_poll
         self.ask_timeout_result = {
             "success": False, "status": "timeout", "questions": None,
             "error": "用户未在规定时间内做出选择",
@@ -1966,22 +1889,18 @@ class FlopsRunner(Runner):
     # ── 内核钩子的产品覆写（内核 run_step / loop 直接驱动，无 _h_* 间接层）──────
 
     async def plan_step(self) -> StepPlan:
-        """step top：产品步态刷新 → 挂起重入 → 帧发射层桥接/Phase-5.C resume。"""
-        prep = self.drv_prepare_step
-        if prep is not None:
-            prep(self.step)
+        """step top：产品步态刷新 → 挂起重入 → 桥接/Phase-5.C resume。"""
+        self._prepare_step()
         # 挂起/恢复重入（内联 15411 同源）：必须在 Phase-5.C 检测之前——
         # 挂起轮尾部那条 assistant.tool_calls + 残留 pending_tool_calls 会被
         # Phase-5.C 误判成"派发未收齐"，从而重发 ask_user_question 再问一遍。
         if self.step == 0:
-            resume_ui = self.drv_apply_resume_user_interaction
-            if resume_ui is not None:
-                _rio = await resume_ui()
-                if _rio is not None:
-                    if getattr(_rio, "sse_event", None):
-                        await self.emit(f"data: {_rio.sse_event}\n\n")
-                    if getattr(_rio, "should_return", False):
-                        return StepPlan.finish("resume_user_interaction")
+            _rio = await self._apply_resume_user_interaction()
+            if _rio is not None:
+                if getattr(_rio, "sse_event", None):
+                    await self.emit(f"data: {_rio.sse_event}\n\n")
+                if getattr(_rio, "should_return", False):
+                    return StepPlan.finish("resume_user_interaction")
         return await self._plan_step_bridges()
 
     @staticmethod
@@ -2358,7 +2277,9 @@ class FlopsRunner(Runner):
         return result
 
     async def on_loop_start(self) -> None:
-        """入场帧：context_projection_l1（循环侧 staged 时）。"""
+        """内核 drive() 在 loop() 之前调的入场 seam：context_projection_l1
+        （``self.context_projection_l1`` staged 时才发；生产恒 None —— 投影帧由
+        loop() 在装配后直接发，此处保留 seam 供测试/派生注入）。"""
         _proj_l1 = self.context_projection_l1
         if _proj_l1 is not None:
             await self.emit(_ev.ProductEvent('context_projection_l1', {
@@ -2507,10 +2428,8 @@ class FlopsRunner(Runner):
     async def before_tool(self, call):
         """per-slot staging（args 解析/malformed 判定）→ FlowDoc 门禁 / malformed 拒执行；
         DENY 槽补帧。"""
-        stage = self.drv_stage_tool_slot
         i = int((self._dispatch_slot or 0))
-        if stage is not None:
-            stage(i)
+        self._stage_tool_slot(i)
         gate = await self._gate_tool(call)
         if gate.action is ToolAction.DENY:
             # 内联 15542-15586 帧序：DENY 槽同样走 ready(改写后)/executing/tool_start/
@@ -2618,8 +2537,7 @@ class FlopsRunner(Runner):
 
     async def after_execute(self, call, result, idx):
         """ask_user_question 完整 staging（PUI/redis/截断/落库）→ 挂起或 block-wait；
-        敏感命令二次确认同款。staging 闭包与 _stage_ask_user_question/_block_wait
-        仍住在帧发射层（self.hooks），随基类搬迁一起迁入。"""
+        敏感命令二次确认（_safety_prepare）同款。"""
         tool_name = call.function.name
         if (
             tool_name == "ask_user_question" and isinstance(result, dict)
@@ -2643,54 +2561,20 @@ class FlopsRunner(Runner):
                 })
             return Interaction.wait_for(self._block_wait("ask"))
         # 敏感命令二次确认：产品 staging（tmp 预放行 / 审核 / 挂起 / 退回重想 / 阻塞等待）。
-        # 不走帧发射层默认：那边会把 staged 的 Suspended 先 emit 一次、循环又发一次。
         if isinstance(result, dict) and result.get("requires_double_check"):
-            prep = self.drv_safety_prepare
-            if prep is not None:
-                handled, result = await prep(call, result, idx)
-                if not handled:
-                    return Interaction.proceed(result)
-                _suspend_marker = None
-                for _e in self.safety_review_events or []:
-                    if isinstance(_e, _ev.Suspended):
-                        _suspend_marker = _e.marker
-                        continue
-                    await self.emit(_e)
-                if self.safety_suspend:
-                    return Interaction.suspend(_suspend_marker or {
-                        'kind': 'sensitive_review', 'tool_name': call.function.name,
-                        'index': idx, 'done': True,
-                    })
-                if self.safety_rejected:
-                    return Interaction.proceed((self.safety_result if self.safety_result is not None else result))
-                if self.safety_poll is not None:
-                    return Interaction.wait_for(self._block_wait("safety"))
-                return Interaction.proceed((self.safety_result if self.safety_result is not None else result))
-        # ── 原基类 after_execute 兜底尾巴（上面两分支未命中时）────────────────
-        # ask/sensitive 的主路径已在本方法上段拦截；下面两个分支只有在 staging 闭包
-        # 缺席（safety_prepare is None）等边角才可达，随基类体一并迁入保持语义原样。
-        if (tool_name == "ask_user_question" and isinstance(result, dict)
-                and result.get("status") == "presented"
-                and isinstance(result.get("questions"), list)):
-            await self.emit(_ev.ProductEvent('ask_user_question_required', {
-                'type': 'ask_user_question_required', 'tool_name': 'ask_user_question',
-                'index': idx, 'questions': result.get("questions"),
-            }, ensure_ascii=False))
-            if SUSPEND_RESUME_USER_INPUT and not self.bridge_subagent_ctx:
-                return Interaction.suspend({
-                    'kind': 'ask_user_question', 'tool_name': 'ask_user_question',
-                    'index': idx, 'done': True,
-                })
-            return Interaction.wait_for(self._block_wait("ask"))
-        if isinstance(result, dict) and result.get("requires_double_check"):
-            stage = self.safety_stage   # loop 侧注入的 () -> None（跑 _stage_safety_review）
-            if callable(stage):
-                stage()
-            for _e in (self.safety_review_events or []):
+            handled, result = await self._safety_prepare(call, result, idx)
+            if not handled:
+                return Interaction.proceed(result)
+            _suspend_marker = None
+            for _e in self.safety_review_events or []:
+                if isinstance(_e, _ev.Suspended):
+                    _suspend_marker = _e.marker
+                    continue
                 await self.emit(_e)
             if self.safety_suspend:
-                return Interaction.suspend(self.safety_suspend_marker or {
-                    'kind': 'sensitive_review', 'tool_name': tool_name, 'index': idx, 'done': True,
+                return Interaction.suspend(_suspend_marker or {
+                    'kind': 'sensitive_review', 'tool_name': call.function.name,
+                    'index': idx, 'done': True,
                 })
             if self.safety_rejected:
                 return Interaction.proceed((self.safety_result if self.safety_result is not None else result))
@@ -2698,13 +2582,6 @@ class FlopsRunner(Runner):
                 return Interaction.wait_for(self._block_wait("safety"))
             return Interaction.proceed((self.safety_result if self.safety_result is not None else result))
         return Interaction.proceed()
-
-    async def prepare_dispatch(self, tool_calls):
-        """dispatch 改写：静默开包/invoke_skill 前后插 + pre-dispatch save。"""
-        stage = self.drv_stage_dispatch
-        if stage is None:
-            return None
-        return stage(tool_calls)
 
     async def build_tool_message(self, call, result):
         """产品 tool 消息形态（ensure_ascii=False 的 JSON 序列化）。"""
@@ -2736,45 +2613,62 @@ class FlopsRunner(Runner):
         )
         if _coplanner:
             await self.emit(_ev.ProductEvent('coplanner_layout', _coplanner, ensure_ascii=False))
-        post = self.drv_post_tool_slot
-        if post is not None:
-            post(call.function.name, result)
+        # ── per-slot 副作用（inline 16034-16133 等价）：device touch / 附件 /
+        # vision 收集 / skill 正文注入收集 ──
+        if isinstance(result, dict):
+            _tool_dev = str(result.get("device_id") or "").strip()
+            if _tool_dev:
+                _touch_conversation_mentioned_device(self.conversation, device_id=_tool_dev)
+        if (
+            tool_name == "local_file_to_attachment_url"
+            and isinstance(result, dict)
+            and (result.get("ok") is True or result.get("success") is True)
+        ):
+            _att_url = str(result.get("url") or "").strip()
+            if _att_url:
+                _sz = result.get("size_bytes")
+                _att_mime = result.get("mime_type") if isinstance(result.get("mime_type"), str) else None
+                _att_name = str(result.get("filename") or "attachment")
+                _append_conversation_attachment(
+                    self.conversation, url=_att_url, filename=_att_name, mime_type=_att_mime,
+                    size_bytes=int(_sz) if isinstance(_sz, int) else None, source="agent",
+                )
+                _maybe_enqueue_video_preview(
+                    user_id=self.user_id, conversation_id=self.conversation_id,
+                    url=_att_url, filename=_att_name, mime_type=_att_mime,
+                )
+        if tool_name == "local_read_file":
+            _va = _extract_agent_vision_attachment_from_local_read_file_result(result)
+            if _va is not None:
+                self.pending_agent_vision_attachments.append(_va)
+        if (
+            tool_name in ("invoke_skill", "invoke_skill_on_executor")
+            and isinstance(result, dict)
+            and (result.get("ok") is True or result.get("success") is True)
+            and app_state.redis_client_user
+        ):
+            try:
+                _inj = pop_root_meta_skill_user_injection(app_state.redis_client_user, self.conv_key)
+                self.conversation.pop("active_skill_user_injection", None)
+                self.conversation["active_skill_prompt"] = ""
+                if _inj:
+                    self.pending_skill_user_injections.append(_inj)
+            except Exception as _skill_inj_err:
+                logger.warning(
+                    f"[{self.request_id}] {_time_offset(self.request_start_time)} "
+                    f"skill isMeta user 注入失败: {_skill_inj_err}"
+                )
         self._dispatch_slot = int((self._dispatch_slot or 0)) + 1
 
-    async def on_step_end(self) -> None:
-        """tool 步收尾：skill/vision 注入、边界 drain、逐步保存（闭包）+ 帧发射。"""
-        if not self.had_tools:
-            return
-        fin = self.drv_finish_tool_step
-        if fin is None:
-            return
-        out = fin() or {}
-        for _te in out.get("task_events") or []:
-            await self.emit(task_event_injection_sse(_te))
-        for _inj in out.get("user_injections") or []:
-            await self.emit(_ev.ProductEvent('user_injection', {
-                'type': 'user_injection', 'content': _inj.get('content'),
-                'arrival': 'injection', 'metadata': _inj.get('metadata'),
-            }, ensure_ascii=False))
-        if out.get("history_revision"):
-            await self.emit(_ev.ProductEvent('history_revision', out["history_revision"], ensure_ascii=False))
-        # step_complete 之前补一帧"思考中"（inline 16269：刷新后仍见思考态）
-        await self.emit(_ev.ReasoningDelta(phase="start"))
-        # 真实进展 → 清零 resume_count，避免长会话被自动 resume 上限误杀（inline 17454）
-        note = self.drv_note_run_progress
-        if note is not None:
-            note()
-
     async def on_cancelled(self) -> None:
-        """取消收尾：流中/派发中 → 打断快照；步顶干净态 → 帧发射层简单尾注。"""
-        snap = self.drv_persist_cancel_snapshot
-        if snap is not None and (
+        """取消收尾：流中/派发中 → 打断快照；步顶干净态 → 简单尾注 + 落库。"""
+        if (
             self._in_dispatch
             or self.assistant_message
             or self.reasoning_message_content
             or self._accumulated_tool_calls
         ):
-            snap()
+            self._persist_cancel_snapshot()
             return
         # 步顶干净态：补打断尾注 + 落库（原基类 on_cancelled 体）
         run_hooks = self.run_hooks
@@ -2856,23 +2750,19 @@ class FlopsRunner(Runner):
                         pass
                 return TurnDecision.keep_going()
 
-        try_continue = self.drv_try_continue_with_send_queue
-        if try_continue is not None:
-            consumed = try_continue(assistant_text, reasoning_text)
-            if consumed:
-                try:
-                    await self.emit(send_queue_trigger_sse(consumed))
-                except Exception:
-                    pass
-                return TurnDecision.keep_going()
+        consumed = self._try_continue_with_send_queue(assistant_text, reasoning_text)
+        if consumed:
+            try:
+                await self.emit(send_queue_trigger_sse(consumed))
+            except Exception:
+                pass
+            return TurnDecision.keep_going()
 
         return TurnDecision.auto()
 
     async def on_loop_end(self) -> None:
-        """run 收尾：最终落库/usage_runs/标题 agent（闭包）→ usage 帧（终帧之前）。"""
-        fin = self.drv_finish_run
-        if fin is not None:
-            await fin()
+        """run 收尾：最终落库/usage_runs/标题 agent（_finish_run）→ usage 帧（终帧之前）。"""
+        await self._finish_run()
         final_conversation = (self.final_conversation
                               or self.conversation or {})
         try:
