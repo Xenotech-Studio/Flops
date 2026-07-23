@@ -33,6 +33,21 @@ def _run(coro):
 
 _CUR_RUNNER = None  # 最近一次 _mk_runner 的产物；scratch 键已溶为实例属性（Phase B）
 
+# 帧捕获：钩子现在经 self.emit(obj) 发帧（Commit 2 起，不再 ctx.emit 暂存）。裸 runner
+# 的 emit 被替换为捕获到 _EMITTED；emitted() 读并清空（取代旧的 emitted()）。
+import types as _types_cap  # noqa: E402
+_EMITTED: list = []
+
+
+async def _capture_emit(self, item):
+    _EMITTED.append(item)
+
+
+def emitted():
+    out = list(_EMITTED)
+    _EMITTED.clear()
+    return out
+
 
 def _ctx(**scratch):
     c = AgentContext(user_id="u1", conversation_id="c1", request_id="r1",
@@ -58,14 +73,15 @@ def _mk_runner():
     r.scratch = {}
     r.request_id = "r1"
     r._init_chat_state()
-    # drv_* 已从 attach 时注入的闭包转正为类方法：裸 runner 单测仍要求驱动层静默
-    # （旧语义 = 挂载点 None → 调用点 guard 跳过），逐个用实例属性遮蔽。
+    # emit → 捕获（不触 run/序列化）；每个 runner 一份干净捕获缓冲。
+    r.emit = _types_cap.MethodType(_capture_emit, r)
+    _EMITTED.clear()
+    # drv_* 驱动闭包：裸 runner 单测要求驱动层静默（挂载点 None → 调用点 guard 跳过）。
     for _n in ("drv_prepare_step", "drv_stage_dispatch", "drv_stage_tool_slot",
                "drv_post_tool_slot", "drv_finish_tool_step", "drv_finish_run",
                "drv_persist_cancel_snapshot", "drv_safety_prepare",
                "drv_apply_resume_user_interaction", "drv_note_run_progress",
-               "drv_task_event_sse", "drv_user_injection_sse",
-               "drv_send_queue_trigger_sse", "drv_try_continue_with_send_queue"):
+               "drv_try_continue_with_send_queue"):
         setattr(r, _n, None)
     _CUR_RUNNER = r
     return r
@@ -248,12 +264,16 @@ def test_on_turn_end_drain_continues_and_emits():
     hooks = _mk_runner()
     run_hooks = MagicMock()
     run_hooks.try_drain_at_turn_end.return_value = ["e1", "e2"]
-    hooks.drv_task_event_sse = lambda te: f"data: te:{te}\n\n"
-    ctx = _ctx(run_hooks=run_hooks, conversation={}, assistant_message="hi",
-               reasoning_message_content="")
-    dec = _run(hooks._h_on_turn_end(ctx))
+    _orig_te = _frmod.task_event_injection_sse
+    _frmod.task_event_injection_sse = lambda te: f"data: te:{te}\n\n"
+    try:
+        ctx = _ctx(run_hooks=run_hooks, conversation={}, assistant_message="hi",
+                   reasoning_message_content="")
+        dec = _run(hooks._h_on_turn_end(ctx))
+    finally:
+        _frmod.task_event_injection_sse = _orig_te
     assert dec.action is TurnAction.CONTINUE
-    assert ctx.drain_events() == ["data: te:e1\n\n", "data: te:e2\n\n"]
+    assert emitted() == ["data: te:e1\n\n", "data: te:e2\n\n"]
     print("test_on_turn_end_drain_continues_and_emits OK")
 
 
@@ -262,11 +282,15 @@ def test_on_turn_end_send_queue_continues():
     run_hooks = MagicMock()
     run_hooks.try_drain_at_turn_end.return_value = []   # nothing drained
     hooks.drv_try_continue_with_send_queue = lambda a, r: {"trigger": 1}
-    hooks.drv_send_queue_trigger_sse = lambda t: f"data: sq:{t}\n\n"
-    ctx = _ctx(run_hooks=run_hooks, conversation={}, assistant_message="hi")
-    dec = _run(hooks._h_on_turn_end(ctx))
+    _orig_sq = _frmod.send_queue_trigger_sse
+    _frmod.send_queue_trigger_sse = lambda t: f"data: sq:{t}\n\n"
+    try:
+        ctx = _ctx(run_hooks=run_hooks, conversation={}, assistant_message="hi")
+        dec = _run(hooks._h_on_turn_end(ctx))
+    finally:
+        _frmod.send_queue_trigger_sse = _orig_sq
     assert dec.action is TurnAction.CONTINUE
-    assert ctx.drain_events() == ["data: sq:{'trigger': 1}\n\n"]
+    assert emitted() == ["data: sq:{'trigger': 1}\n\n"]
     print("test_on_turn_end_send_queue_continues OK")
 
 
@@ -280,7 +304,7 @@ def test_on_turn_end_no_work_is_auto():
     assert dec.action is TurnAction.AUTO
     assert dec.should_continue(had_tools=True) is True    # tools dispatched → continue
     assert dec.should_continue(had_tools=False) is False  # no tools → finish
-    assert ctx.drain_events() == []
+    assert emitted() == []
     print("test_on_turn_end_no_work_is_auto OK")
 
 
@@ -400,7 +424,7 @@ def test_on_tool_executing_emits_tool_start_and_stream_open():
     call = _SN(id="c1", function=_SN(name="local_exec_command", arguments='{"command":"ls"}'))
     ctx = _ctx(tool_args_text='{"command":"ls"}')
     _run(r._h_on_tool_executing(call, 2, ctx))
-    evs = ctx.drain_events()
+    evs = emitted()
     assert len(evs) == 2
     assert evs[0].kind == "tool_start"
     assert evs[0].payload == {"type": "tool_start", "tool_name": "local_exec_command",
@@ -417,12 +441,12 @@ def test_on_tool_result_emits_tool_call_done():
     call = _SN(id="c1", function=_SN(name="t", arguments="{}"))
     ctx = _ctx()
     _run(r._h_on_tool_result(call, {"ok": True}, 2, ctx))
-    ev = ctx.drain_events()[0]
+    ev = emitted()[0]
     assert ev.kind == "tool_call_done"
     assert ev.payload == {"type": "tool_call_done", "index": 2, "success": True}
     ctx2 = _ctx()
     _run(r._h_on_tool_result(call, {"error": "boom"}, 3, ctx2))  # error → success False
-    assert ctx2.drain_events()[0].payload == {"type": "tool_call_done", "index": 3, "success": False}
+    assert emitted()[0].payload == {"type": "tool_call_done", "index": 3, "success": False}
     print("test_on_tool_result_emits_tool_call_done OK")
 
 
@@ -435,13 +459,13 @@ def test_on_loop_start_emits_context_projection():
     r = _mk_runner()
     ctx = _ctx(context_projection_l1={"a": 1})
     _run(r._h_on_loop_start(ctx))
-    ev = ctx.drain_events()[0]
+    ev = emitted()[0]
     assert ev.kind == "context_projection_l1"
     assert ev.payload == {"type": "context_projection_l1", "conversation_id": "c1",
                           "context_projection_l1": {"a": 1}}
     ctx2 = _ctx()  # nothing staged → no frame
     _run(r._h_on_loop_start(ctx2))
-    assert ctx2.drain_events() == []
+    assert emitted() == []
     print("test_on_loop_start_emits_context_projection OK")
 
 
@@ -449,13 +473,13 @@ def test_on_loop_end_emits_usage():
     r = _mk_runner()
     ctx = _ctx(final_conversation={"usage_stats": {"tokens": 10}, "usage_runs": [{"r": 1}]})
     _run(r._h_on_loop_end(ctx))
-    ev = ctx.drain_events()[0]
+    ev = emitted()[0]
     assert ev.kind == "usage"
     assert ev.payload == {"type": "usage", "usage_stats": {"tokens": 10},
                           "usage_run": {"r": 1}, "conversation_id": "c1"}
     ctx2 = _ctx(final_conversation={})  # no usage_stats → no frame
     _run(r._h_on_loop_end(ctx2))
-    assert ctx2.drain_events() == []
+    assert emitted() == []
     print("test_on_loop_end_emits_usage OK")
 
 
@@ -472,7 +496,7 @@ def test_on_tool_result_emits_layout_frames():
     call = _SN(id="c1", function=_SN(name="doc_read", arguments="{}"))
     ctx = _ctx(conversation={}, parsed_tool_args={})
     _run(r._h_on_tool_result(call, {"ok": True}, 0, ctx))
-    evs = ctx.drain_events()
+    evs = emitted()
     assert [e.kind for e in evs] == ["tool_call_done", "cowriter_layout"]  # coplanner None → skipped
     assert evs[1].payload == {"type": "cowriter_layout", "cw": 1}
     print("test_on_tool_result_emits_layout_frames OK")
@@ -486,7 +510,7 @@ def test_build_request_emits_step_timings():
                request_start_time=0.0, step_timings={"t": 1}, chat_run_id="run1")
     ctx.step = 0
     _run(hooks._build_completion_kw(ctx))
-    ev = ctx.drain_events()[0]
+    ev = emitted()[0]
     assert ev.kind == "step_timings"
     assert ev.payload == {"type": "step_timings", "conversation_id": "c1",
                           "run_id": "run1", "timings": {"t": 1}}
@@ -498,9 +522,9 @@ def test_on_event_emits_streaming_timing():
     ctx = _ctx(chat_run_id="run1", timings_stream={"s": 1}, timings_final={"f": 2})
     r = _run(runner._h_on_event(_ev.ReasoningDelta("x"), ctx))
     assert type(r).__name__ == "ReasoningDelta"  # passthrough
-    assert [e.kind for e in ctx.drain_events()] == ["step_timings_stream"]
+    assert [e.kind for e in emitted()] == ["step_timings_stream"]
     _run(runner._h_on_event(_ev.TextDelta("hi"), ctx))  # first text → final
-    assert [e.kind for e in ctx.drain_events()] == ["step_timings_final"]
+    assert [e.kind for e in emitted()] == ["step_timings_final"]
     print("test_on_event_emits_streaming_timing OK")
 
 
