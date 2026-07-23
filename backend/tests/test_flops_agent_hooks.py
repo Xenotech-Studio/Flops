@@ -79,13 +79,9 @@ def _mk_runner():
     # emit → 捕获（不触 run/序列化）；每个 runner 一份干净捕获缓冲。
     r.emit = _types_cap.MethodType(_capture_emit, r)
     _EMITTED.clear()
-    # drv_* 驱动闭包：裸 runner 单测要求驱动层静默（挂载点 None → 调用点 guard 跳过）。
-    for _n in ("drv_prepare_step", "drv_stage_dispatch", "drv_stage_tool_slot",
-               "drv_post_tool_slot", "drv_finish_tool_step", "drv_finish_run",
-               "drv_persist_cancel_snapshot", "drv_safety_prepare",
-               "drv_apply_resume_user_interaction", "drv_note_run_progress",
-               "drv_try_continue_with_send_queue"):
-        setattr(r, _n, None)
+    # drv_* 驱动层已消亡（钩子直调私有 helper）：触及重活 helper（_finish_run /
+    # _persist_cancel_snapshot / _try_continue_with_send_queue…）的测试在实例上
+    # 按需打桩，见各测试体。
     _CUR_RUNNER = r
     return r
 
@@ -281,7 +277,7 @@ def test_on_turn_end_send_queue_continues():
     hooks = _mk_runner()
     run_hooks = MagicMock()
     run_hooks.try_drain_at_turn_end.return_value = []   # nothing drained
-    hooks.drv_try_continue_with_send_queue = lambda a, r: {"trigger": 1}
+    hooks._try_continue_with_send_queue = lambda a, r: {"trigger": 1}
     _orig_sq = _frmod.send_queue_trigger_sse
     _frmod.send_queue_trigger_sse = lambda t: f"data: sq:{t}\n\n"
     try:
@@ -298,7 +294,7 @@ def test_on_turn_end_no_work_is_auto():
     hooks = _mk_runner()
     run_hooks = MagicMock()
     run_hooks.try_drain_at_turn_end.return_value = None
-    hooks.drv_try_continue_with_send_queue = lambda a, r: None
+    hooks._try_continue_with_send_queue = lambda a, r: None
     ctx = _ctx(run_hooks=run_hooks, conversation={}, assistant_message="hi")
     dec = _run(hooks._turn_end())
     assert dec.action is TurnAction.AUTO
@@ -336,7 +332,7 @@ def test_on_cancelled_prefers_cancel_snapshot_when_mid_stream():
     """流中被打断（有已累积正文）→ 走 persist_cancel_snapshot，不补打断尾注。"""
     r = _mk_runner()
     called = {"n": 0}
-    r.drv_persist_cancel_snapshot = lambda: called.__setitem__("n", called["n"] + 1)
+    r._persist_cancel_snapshot = lambda: called.__setitem__("n", called["n"] + 1)
     ctx = _ctx(assistant_message="半截")
     _run(r.on_cancelled())
     assert called["n"] == 1 and ctx.chat_messages == []
@@ -472,6 +468,11 @@ def test_on_loop_start_emits_context_projection():
 
 def test_on_loop_end_emits_usage():
     r = _mk_runner()
+
+    async def _noop_finish_run():   # 重活 helper（落库/标题 agent）桩掉，只测 usage 帧
+        return None
+
+    r._finish_run = _noop_finish_run
     ctx = _ctx(final_conversation={"usage_stats": {"tokens": 10}, "usage_runs": [{"r": 1}]})
     _run(r.on_loop_end())
     ev = emitted()[0]
