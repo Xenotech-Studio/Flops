@@ -27,6 +27,8 @@ dependencies = [
 [project.optional-dependencies]
 # argon2id KDK derivation + SRP-6a (flops_agent.crypto.kdf, planned next slice).
 kdf = ["argon2-cffi>=21", "srptools>=0.5"]
+# 自带的 OpenAI 协议 LLM 客户端（flops_agent.llm.OpenAIStreamClient，对接 DeepSeek 等）
+providers = ["httpx>=0.24"]
 
 [tool.setuptools]
 packages = ["flops_agent", "flops_agent.crypto"]

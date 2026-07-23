@@ -63,6 +63,7 @@
 """
 
 from .context import AgentContext
+from .llm import OpenAIStreamClient
 from .conversation_store import ConversationStore
 from .events import (
     HistoryChanged,
@@ -116,6 +117,7 @@ from .tools.registry import ToolContext
 from . import auth, crypto, tools  # noqa: E402,F401
 
 __all__ = [
+    "OpenAIStreamClient",
     "Agent",
     "Memory",
     # 门面

@@ -14,38 +14,33 @@
 
 ## 最小可跑
 
-下面这段**复制粘贴就能跑**（只用内核自带的 `InMemoryDatabase` + 一个十行的 echo
-LLM，其余 seam 全走默认）：
+给个 DeepSeek key 就能跑——LLM 客户端和内存数据库都是内核**自带**的
+（`pip install "flops-agent[providers]"` 装上 httpx）：
 
 ```python
 import asyncio
-from types import SimpleNamespace as SN
-from flops_agent import Runtime, Query, Contributor, InMemoryDatabase
+from flops_agent import (
+    Runtime, Query, Contributor, InMemoryDatabase, OpenAIStreamClient,
+)
 
-class EchoLLM:                                    # 真实产品换成 litellm 包装
-    async def acompletion(self, **req):
-        last = next((m["content"] for m in reversed(req["messages"])
-                     if m.get("role") == "user"), "")
-        async def gen():
-            for piece in ("你说了：", last):
-                yield SN(choices=[SN(delta=SN(content=piece, reasoning_content=None,
-                                              tool_calls=None), finish_reason=None, index=0)],
-                         usage=None)
-        return gen()
-
-runtime = Runtime(llm=EchoLLM(), database=InMemoryDatabase())
+runtime = Runtime(
+    llm=OpenAIStreamClient(api_key="sk-..."),     # 默认对接 DeepSeek；换 base_url/model 即换供应商
+    database=InMemoryDatabase(),                   # 其余 seam 全走默认
+)
 
 async def main():
     session = await runtime.load_session("demo", owner_id="u1")
-    run = runtime.start(session, Query(content="你好", by=Contributor.USER))
-    async for delivery in run.subscribe():        # 你的 HTTP 层在这里翻译成 SSE
+    run = runtime.start(session, Query(content="用一句话说你是谁", by=Contributor.USER))
+    async for delivery in run.subscribe():         # 你的 HTTP 层在这里翻译成 SSE
         print(type(delivery.event).__name__, getattr(delivery.event, "text", ""))
 
 asyncio.run(main())
-# → TextDelta 你说了： / TextDelta 你好 / HistoryChanged / LoopFinished
+# → TextDelta … / HistoryChanged / LoopFinished
 ```
 
-没有循环、没有取消/续跑/挂起的样板——那些全在内核里。
+没有循环、没有取消/续跑/挂起的样板——那些全在内核里。`OpenAIStreamClient` 是
+「最短可用路径」；真实生产往往用 litellm 之类做多供应商路由，那时自己实现
+`LLMStreamClient` 协议即可。
 
 ## 完整形态
 
