@@ -1,124 +1,91 @@
 """执行端（local_executor 层）—— 工具跑在用户自己的机器上。
 
-真实拓扑：这是一个独立进程，跑在用户的笔记本/服务器上，用 WebSocket 连回 server。
-server 侧有一个 ToolExecutor 适配器把工具调用**转发**到这个进程；本进程收到后在
-本地跑命令，把输出**流式**回传，并能被**当场打断**（server 的 run.stop 传播过来）。
+这是三个**独立进程**之一，跑在用户的笔记本/服务器上。它**不 import flops_agent，
+也不 import server** —— 执行端只认一件事：从 WS 收到 ``{run_tool, task_id, name,
+args}`` 就在本地跑，把输出流式回传，收到 ``{cancel_tool, task_id}`` 就 terminate。
+工具的 schema 在 server（它拼 LLM 请求），执行端只按 ``name`` 分发。跑：
+``python local_executor.py``（自带 self-demo，无需 server 在场）。
 
-内核在这一层要求的很薄（这说明 ToolExecutor seam 抽象是够的）：
-- server 侧实现 ``ToolExecutor.execute(call, ctx)`` —— ctx.stream_sink 是流式出口；
-- run.stop() 生效时经 ``Run.on_stop`` 通知 server 侧适配器，适配器对本进程下发
-  「杀在途任务」，本进程 terminate 对应子进程。
-
-WS 传输、任务注册、断线重连全是**部署事实**，本文件示意其形状。
+内核在这一层要求的很薄（说明 ToolExecutor seam 抽象够用）：server 侧的
+``ExecutorAdapter`` 实现 ``ToolExecutor.execute`` 把调用转发到这里；本进程的输出
+经 WS 回去后由那个适配器喂进 ``ctx.stream_sink``。WS 传输、任务注册、断线重连
+全是**部署事实**，本文件示意其形状（用一个进程内 driver 代替真 WS）。
 """
 from __future__ import annotations
 
 import asyncio
-import json
+import subprocess
 from typing import Any, Callable, Dict, List, Optional
 
 
-# ── 工具目录（server 侧声明 schema；执行在本进程）──────────────────────────
+# ── 执行端：收到一个 dispatch 就跑，可被 cancel_tool 打断 ────────────────────
 
-TOOLS: List[dict] = [
-    {
-        "type": "function",
-        "function": {
-            "name": "run_command",
-            "description": "在执行端机器上跑一条 shell 命令",
-            "parameters": {
-                "type": "object",
-                "properties": {"command": {"type": "string"}},
-                "required": ["command"],
-            },
-        },
-    },
-]
-
-
-class SafetyInspector:
-    """危险命令识别（server 侧 before_tool 用）。真实产品是规则库 + LLM 审核，
-    这里只认一个模式。"""
-
-    @staticmethod
-    def inspect(command: str) -> str:
-        return "block" if "rm -rf" in command else "allow"
-
-
-# ── server 侧：ToolExecutor 适配器（转发到执行端进程）───────────────────────
-
-class LocalExecutorHub:
-    """内核 ToolExecutor 实现（跑在 server 进程）：把工具调用转发到执行端 WS，
-    流式增量经 ``ctx.stream_sink`` 回喂内核，收尾返回终态。
-
-    这里用进程内 ``_LocalWorker`` 模拟 WS 对端。真实产品：
-    - execute → 经 WS 下发 {run_tool, task_id, name, args}；
-    - 执行端每段 stdout → WS 回 {tool_delta, task_id, ...} → ctx.stream_sink；
-    - run.stop → server 的 on_stop 监听 → 本 Hub.abort(task_id) → WS 下发
-      {cancel_tool, task_id} → 执行端 terminate 子进程。
-    """
+class LocalExecutor:
+    """跑在用户机器上的那一半。真实实现：subprocess + WS 回传 + 信号 terminate。"""
 
     def __init__(self):
-        self._worker = _LocalWorker()
-        self._inflight: Dict[str, asyncio.Event] = {}
+        self._inflight: Dict[str, subprocess.Popen] = {}
 
-    async def execute(self, call: Any, ctx: ToolContextLike) -> Any:
-        name = call.function.name
-        args = json.loads(call.function.arguments or "{}")
-        task_id = getattr(call, "id", None) or "t0"
-        abort = asyncio.Event()
-        self._inflight[task_id] = abort
+    async def run_tool(self, msg: Dict[str, Any], *,
+                       send: Callable[[Dict[str, Any]], None]) -> Dict[str, Any]:
+        """处理一条 WS dispatch。``send`` 是回传通道（真实是 WS.send_json）。"""
+        task_id = msg["task_id"]
+        name = msg["name"]
+        args = msg.get("args", {})
+        if name != "run_command":
+            return {"task_id": task_id, "error": f"unknown tool {name}"}
+
+        command = args.get("command", "")
+        proc = subprocess.Popen(
+            command, shell=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        )
+        self._inflight[task_id] = proc
+        stdout = ""
         try:
-            return await self._worker.run(
-                name, args,
-                sink=ctx.stream_sink,     # 流式出口：每段增量回喂内核（→ ToolResultDelta）
-                abort=abort,
-            )
+            # 逐行读子进程输出，每行经回传通道流式送回（→ server 的 stream_sink）
+            assert proc.stdout is not None
+            loop = asyncio.get_event_loop()
+            while True:
+                line = await loop.run_in_executor(None, proc.stdout.readline)
+                if not line:
+                    break
+                stdout += line
+                send({"tool_delta": task_id, "op": "append", "path": "stdout", "value": line})
+            await loop.run_in_executor(None, proc.wait)
+            return {"task_id": task_id, "ok": True, "stdout": stdout}
         finally:
             self._inflight.pop(task_id, None)
 
-    def abort(self, task_id: str) -> None:
-        """server 的 on_stop 监听触发：喊停在途任务（→ WS cancel_tool）。"""
-        ev = self._inflight.get(task_id)
-        if ev is not None:
-            ev.set()
-
-    def abort_all(self) -> None:
-        for ev in self._inflight.values():
-            ev.set()
+    def cancel_tool(self, task_id: str) -> None:
+        """收到 {cancel_tool, task_id}：terminate 对应子进程（run.stop 传播到这里）。"""
+        proc = self._inflight.get(task_id)
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
 
 
-class ToolContextLike:
-    """占位：真实内核 ToolContext 的形状（本文件不 import 内核，保持执行端视角）。"""
-    user_id: str = ""
-    conversation_id: str = ""
-    stream_sink: Optional[Callable[[dict], None]] = None
+# ── self-demo：无需 server，直接演示「跑命令 + 流式回传 + 打断」──────────────
+
+async def _demo() -> None:
+    ex = LocalExecutor()
+    print("== 执行一条命令，流式回传每行 ==")
+    out = await ex.run_tool(
+        {"task_id": "t1", "name": "run_command", "args": {"command": "printf 'a\\nb\\nc\\n'"}},
+        send=lambda m: print("  → WS 回传:", m),
+    )
+    print("  终态:", out)
+
+    print("\n== 打断一条长命令 ==")
+    task = asyncio.create_task(ex.run_tool(
+        {"task_id": "t2", "name": "run_command", "args": {"command": "sleep 5; echo done"}},
+        send=lambda m: print("  → WS 回传:", m),
+    ))
+    await asyncio.sleep(0.2)
+    ex.cancel_tool("t2")            # 相当于收到 {cancel_tool: t2}
+    print("  终态:", await task)
+
+    print("\n真实部署：本进程用 WS 连回 server，收 {run_tool}/{cancel_tool}、回传 "
+          "{tool_delta}。server 侧 ExecutorAdapter 把这些接进内核 ToolExecutor seam。")
 
 
-# ── 执行端进程：实际跑命令（模拟）───────────────────────────────────────────
-
-class _LocalWorker:
-    """跑在用户机器上的那一半。真实实现：subprocess + WS 回传 + 信号 terminate。"""
-
-    async def run(self, name: str, args: dict, *,
-                  sink: Optional[Callable[[dict], None]], abort: asyncio.Event) -> dict:
-        if name != "run_command":
-            return {"error": f"unknown tool {name}"}
-        command = args.get("command", "")
-        # 模拟分段流式输出，每段之间检查打断
-        stdout = ""
-        for seg in _fake_output(command):
-            if abort.is_set():
-                return {"cancelled": True, "stdout": stdout, "note": "aborted by cancel_tool"}
-            stdout += seg
-            if sink is not None:
-                sink({"op": "append", "path": "stdout", "value": seg})
-            await asyncio.sleep(0)
-        return {"ok": True, "stdout": stdout}
-
-
-def _fake_output(command: str) -> List[str]:
-    return [f"$ {command}\n", "line-1\n", "line-2\n", "(done)\n"]
-
-
-__all__ = ["TOOLS", "SafetyInspector", "LocalExecutorHub"]
+if __name__ == "__main__":
+    asyncio.run(_demo())
