@@ -1,8 +1,8 @@
-"""OpenAIStreamClient 的 SSE 解析单测（无网络）—— chunk 形状必须与内核累积器对齐。"""
+"""SampleDeepseekClient 的 SSE 解析单测（无网络）—— chunk 形状必须与内核累积器对齐。"""
 import os, sys
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from flops_agent.llm import _chunk_from_json, OpenAIStreamClient
+from flops_agent.llm import _chunk_from_json, SampleDeepseekClient
 from flops_agent.loop import _StreamAccumulator
 
 
@@ -32,7 +32,7 @@ def test_usage_and_finish_reason_reach_on_chunk():
 
 
 def test_done_sentinel_and_defaults():
-    cli = OpenAIStreamClient("sk-x")
+    cli = SampleDeepseekClient("sk-x")
     assert cli.model == "deepseek-chat" and cli.base_url == "https://api.deepseek.com"
     print("test_done_sentinel_and_defaults OK")
 

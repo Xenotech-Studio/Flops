@@ -20,11 +20,13 @@
 ```python
 import asyncio
 from flops_agent import (
-    Runtime, Query, Contributor, InMemoryDatabase, OpenAIStreamClient,
+    Runtime, Query, Contributor, InMemoryDatabase, SampleDeepseekClient,
 )
 
+deepseek_client = SampleDeepseekClient(api_key="sk-...")   # 默认对接 DeepSeek
+
 runtime = Runtime(
-    llm=OpenAIStreamClient(api_key="sk-..."),     # 默认对接 DeepSeek；换 base_url/model 即换供应商
+    llm=deepseek_client,
     database=InMemoryDatabase(),                   # 其余 seam 全走默认
 )
 
@@ -38,9 +40,10 @@ asyncio.run(main())
 # → TextDelta … / HistoryChanged / LoopFinished
 ```
 
-没有循环、没有取消/续跑/挂起的样板——那些全在内核里。`OpenAIStreamClient` 是
-「最短可用路径」；真实生产往往用 litellm 之类做多供应商路由，那时自己实现
-`LLMStreamClient` 协议即可。
+没有循环、没有取消/续跑/挂起的样板——那些全在内核里。`SampleDeepseekClient`
+是「最短可用路径」（名字里的 Sample 即此意）；真实生产往往用 litellm 之类做多
+供应商路由，那时自己实现 `LLMStreamClient` 协议即可。换 `base_url` + `model`
+就能对接任意 OpenAI 兼容端点。
 
 ## 完整形态
 

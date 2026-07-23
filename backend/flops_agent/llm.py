@@ -1,4 +1,4 @@
-"""自带电池的 LLM 客户端 —— OpenAI 协议，给个 key 就能用（默认对接 DeepSeek）。
+"""自带电池的起步 LLM 客户端 —— 给个 DeepSeek key 就能跑。
 
 内核只要求 :class:`LLMStreamClient`（``async acompletion(**request) -> 异步可迭代流``）；
 本模块给一个开箱即用的实现，省得每个采用者为「跑个 demo」先手搓一个假 client。
@@ -7,7 +7,7 @@
 
 依赖 ``httpx``（可选组）：``pip install "flops-agent[providers]"``。真实生产往往用
 litellm 之类做多供应商路由 + 更细的坑修补，那时自己实现 LLMStreamClient 即可 ——
-本类是「最短可用路径」，不是「唯一正确路径」。
+本类是「最短可用路径」，不是「唯一正确路径」——名字里的 Sample 就是这个意思。
 """
 from __future__ import annotations
 
@@ -57,10 +57,12 @@ def _chunk_from_json(obj: Dict[str, Any]) -> Any:
     return _NS(choices=choices, usage=obj.get("usage"))
 
 
-class OpenAIStreamClient:
-    """一个 OpenAI 协议的流式 LLM 客户端。默认对接 DeepSeek。
+class SampleDeepseekClient:
+    """起步用的流式 LLM 客户端。默认对接 DeepSeek，底子是 OpenAI 协议，
+    换 ``base_url`` + ``model`` 即对接任意兼容端点（OpenAI / 本地 vllm / OpenRouter…）。
 
-        runtime = Runtime(llm=OpenAIStreamClient(api_key="sk-..."), database=...)
+        deepseek = SampleDeepseekClient(api_key="sk-...")
+        runtime = Runtime(llm=deepseek, database=...)
 
     Args:
         api_key: 供应商 key（DeepSeek 就是 DeepSeek 的 key）。
@@ -79,7 +81,7 @@ class OpenAIStreamClient:
     ):
         if httpx is None:
             raise RuntimeError(
-                "OpenAIStreamClient 需要 httpx：pip install \"flops-agent[providers]\""
+                "SampleDeepseekClient 需要 httpx：pip install \"flops-agent[providers]\""
             )
         self.api_key = api_key
         self.model = model
@@ -119,4 +121,4 @@ class OpenAIStreamClient:
         return _gen()
 
 
-__all__ = ["OpenAIStreamClient"]
+__all__ = ["SampleDeepseekClient"]
