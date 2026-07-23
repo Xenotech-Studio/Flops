@@ -36,6 +36,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import litellm
 
 from llm_system.auxiliary_model import (
+    temperature_kwargs,
     auxiliary_task_litellm_bundle,
     get_litellm_model_and_kwargs,
 )
@@ -1695,7 +1696,7 @@ def _call_summary_llm(
                 },
                 {"role": "user", "content": user_prompt},
             ],
-            temperature=0.2,
+            **temperature_kwargs(litellm_model, 0.2),
             max_tokens=max_output_tokens(),
             **kwargs,
         )

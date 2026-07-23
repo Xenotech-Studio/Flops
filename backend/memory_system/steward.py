@@ -38,7 +38,7 @@ from agentf_system.storage import (
     get_agentf_text,
     set_agentf_text,
 )
-from llm_system.auxiliary_model import get_litellm_model_and_kwargs
+from llm_system.auxiliary_model import temperature_kwargs, get_litellm_model_and_kwargs
 from common.proxy_config import llm_proxy_env_for_model
 from llm_system.dashscope_cache import maybe_apply_dashscope_context_cache
 from usage_system.metering import parse_usage_from_chunk_or_response
@@ -463,7 +463,7 @@ def resolve_memory_steward_requested_phases_sync(
                     {"role": "system", "content": sys_msg},
                     {"role": "user", "content": user_msg},
                 ],
-                temperature=0,
+                **temperature_kwargs(_lm_model, 0),
                 **_lm_kw,
             )
         usage = parse_usage_from_chunk_or_response(response)
@@ -1287,7 +1287,7 @@ def run_memory_steward_after_turn_sync(
                     messages=_msgs_for_api,
                     tools=tools,
                     tool_choice="auto",
-                    temperature=0,
+                    **temperature_kwargs(_lm_model, 0),
                     **_lm_kw,
                 )
 
