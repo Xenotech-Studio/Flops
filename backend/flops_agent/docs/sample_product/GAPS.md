@@ -62,7 +62,7 @@ session 重建）是部署事实，留在产品钩子里正确。但值得有一
   换 Redis 只换实现不改机制。
 - **打断传播到在途工具**：`Run.on_stop` → executor 适配器 → local_executor 的
   `cancel_tool`——三层链路各司其职，`ToolExecutor` seam + `stream_sink` 足够薄
-  （local_executor.py 通篇是传输事实，零机制）。
+  （local_executor.py 通篇是传输事实、纯 stdlib，不 import flops_agent —— 零机制）。
 - **人设/记忆**：`Agent` + `Memory` 协议——NotebookMemory 十行，recall/remember
   的时机由内核规定，存储由产品定。
 - **工具流式**：`ctx.stream_sink(delta)` → `ToolResultDelta`——增量出口清晰。
