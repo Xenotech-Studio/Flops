@@ -5624,6 +5624,7 @@ async def _chat_v2_subscribe_stream(run: _ChatV2Run, replay_from: int = 0):
     - SIGTERM 时抢在 ASGI cancel 之前吐 reload_pending。
     """
     agen = run.subscribe(from_cursor=max(0, int(replay_from or 0)))
+    get_task = None
     try:
         while True:
             shutdown_evt = _chatv2_shutdown_event
@@ -5663,7 +5664,19 @@ async def _chat_v2_subscribe_stream(run: _ChatV2Run, replay_from: int = 0):
             else:
                 yield sse_inject_replay_cursor(delivery.event, delivery.cursor)
     finally:
-        await agen.aclose()
+        # 断连竞态：ASGI cancel 打在 asyncio.wait 上不会连带取消 get_task，
+        # agen 帧仍在 __anext__ 里 running，直接 aclose 会炸
+        # "aclose(): asynchronous generator is already running" —— 先掐灭在途 __anext__。
+        if get_task is not None and not get_task.done():
+            get_task.cancel()
+            try:
+                await get_task
+            except BaseException:
+                pass
+        try:
+            await agen.aclose()
+        except RuntimeError:
+            pass
 
 
 # Run 统一第 6 步：chat_v2 的内核 Runtime 基座（进程级、无状态）。每请求以
