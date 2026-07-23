@@ -228,7 +228,7 @@ def test_is_active_semantics():
 def test_runtime_shutdown_sweeps_shared_pool():
     """内核监护：派生 runtime 共享基座 RunPool；shutdown 标 interrupted + store 落标
     + 唤醒订阅者，**不置终态**（任务由进程生命周期收走，恢复流程靠 store 标记找回）。"""
-    from flops_agent.runtime import Runtime
+    from flops_agent.engine.runtime import Runtime
     from flops_agent.engine.runner import Runner
     from flops_agent.entities.session import Session
 

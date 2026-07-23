@@ -111,7 +111,7 @@ from .engine.execution import (
 )
 from .entities.query import Contributor, Query
 from .engine.runner import Runner
-from .runtime import AgentRuntime, Runtime
+from .engine.runtime import AgentRuntime, Runtime
 from .entities.session import MessageNotFound, Session, TruncationNeedsConsent
 from .tools.registry import ToolContext
 
