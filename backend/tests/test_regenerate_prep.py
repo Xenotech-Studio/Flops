@@ -119,6 +119,39 @@ def test_title_from_user_message():
     print("test_title_from_user_message OK")
 
 
+def test_flops_session_user_turn_excludes_injection():
+    """回归：FlopsSession.is_user_turn 必须与前端 _is_standalone_user_turn 同口径
+    —— arrival=='injection' 的 user 消息不算独立回合。否则重答「最新一轮」时，
+    尾部被折叠的 injection 消息会被内核当成「会丢的用户消息」→ 凭空弹「丢 0 条」确认。"""
+    import sys, os
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+    from conversation_system.flops_session import FlopsSession
+    from flops_agent.session import TruncationNeedsConsent
+
+    def M(role, txt, **kw):
+        return {"role": role, "content": txt, "_msg_id": txt, **kw}
+
+    # u0 / a0 / injection-user / a1  —— 只有 u0 是独立回合
+    s = FlopsSession("c", messages=[
+        M("user", "u0"), M("assistant", "a0"),
+        M("user", "inj", arrival="injection"), M("assistant", "a1"),
+    ])
+    assert [s.messages[i]["content"] for i in s.user_turns()] == ["u0"]
+    # 重答最新独立回合（-1=u0）：尾部只有 injection-user + assistant → 无独立 user 丢失
+    s.rewind_to_user_turn(-1)          # 不该抛 TruncationNeedsConsent
+    # 对照：真丢一条独立 user 仍要 consent
+    s2 = FlopsSession("c", messages=[
+        M("user", "u0"), M("assistant", "a0"), M("user", "u1"), M("assistant", "a1"),
+    ])
+    try:
+        s2.rewind_to_user_turn(0)
+    except TruncationNeedsConsent as e:
+        assert e.dropped_user_messages == 1
+        print("test_flops_session_user_turn_excludes_injection OK")
+        return
+    raise AssertionError("真丢独立 user 应抛 TruncationNeedsConsent")
+
+
 _TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
 
 if __name__ == "__main__":

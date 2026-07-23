@@ -55,7 +55,6 @@ from flops_agent.execution import RunStatus as _KernelRunStatus
 from conversation_system.flops_session import FlopsSession
 from conversation_system.flops_memory import flops_identity as _flops_identity
 from flops_agent.session import MessageNotFound, TruncationNeedsConsent
-from conversation_system.regenerate_prep import build_non_latest_confirm_detail
 from conversation_system.session_ops import (
     append_user_message,
     apply_regenerate_edit,
@@ -9961,23 +9960,34 @@ def _open_conversation_session_log(user_id: str, conversation_id: str):
 
 
 def _regenerate_confirm_detail(req, session, exc: TruncationNeedsConsent) -> dict:
-    """内核 TruncationNeedsConsent → 产品 409 payload（重答确认流）。异常带齐计数，
-    user 锚补 preview 等前端确认框字段。"""
+    """内核 TruncationNeedsConsent → 产品 409 payload（重答确认流）。
+
+    计数一律取自异常（内核用 FlopsSession.is_user_turn 判定，与前端 after_user_index
+    口径一致——守卫只在真丢独立用户回合时才抛，绝不会出现「0 条」凭空确认）。
+    user 锚再补 preview 等确认框字段。"""
+    detail = {
+        "error": "non_latest_regenerate_requires_confirm",
+        "message": (
+            "重新处理的锚点之后还有用户消息，继续会丢掉它们。"
+            "客户端确认后带 confirm_non_latest_regenerate=true 重试。"
+        ),
+        "messages_to_drop": exc.dropped,
+        "user_messages_to_drop": exc.dropped_user_messages,
+        "total_messages": exc.total,
+    }
     if req.regenerate_after_task_id:
-        return {
-            "error": "non_latest_regenerate_requires_confirm",
-            "message": (
-                "重新处理的锚点之后还有用户消息，继续会丢掉它们。"
-                "客户端确认后带 confirm_non_latest_regenerate=true 重试。"
-            ),
-            "regenerate_after_task_id": req.regenerate_after_task_id,
-            "messages_to_drop": exc.dropped,
-            "user_messages_to_drop": exc.dropped_user_messages,
-            "total_messages": exc.total,
-        }
-    return build_non_latest_confirm_detail(
-        session.messages, req.after_user_index or 0, len(session.user_turns()) - 1
-    )
+        detail["regenerate_after_task_id"] = req.regenerate_after_task_id
+        return detail
+    # user 锚：补 target/latest preview（前端确认框展示用）
+    turns = session.user_turns()
+    n = req.after_user_index if (req.after_user_index is not None
+                                 and 0 <= req.after_user_index < len(turns)) else len(turns) - 1
+    from tools.message_normalize import _extract_text_from_message_content as _txt
+    detail["after_user_index"] = n
+    detail["latest_user_index"] = len(turns) - 1
+    detail["target_preview"] = (_txt(session.messages[turns[n]].get("content") or "") or "")[:120] if turns else ""
+    detail["latest_preview"] = (_txt(session.messages[turns[-1]].get("content") or "") or "")[:120] if turns else ""
+    return detail
 
 
 def _flops_session_log_open(user_id: str, conversation_id: str):

@@ -6,6 +6,7 @@ from typing import Optional
 from flops_agent.session import Session
 
 from .regenerate_prep import title_from_user_message
+from tools.message_normalize import _is_standalone_user_turn
 
 
 class FlopsSession(Session):
@@ -16,6 +17,16 @@ class FlopsSession(Session):
         super().__init__(*args, **kwargs)
         #: 本会话最近一轮 run 的 id（Runner finalize 时盖；记忆蒸馏日志/锁用）
         self.last_run_id: str = ""
+
+    def is_user_turn(self, message: dict) -> bool:
+        """「独立用户回合」的产品口径——必须与前端 after_user_index 计数一致，
+        否则 rewind_to_user_turn / 截断 consent 守卫会误判「非最新」（凭空弹确认）。
+
+        比内核默认多排除一条：``arrival == "injection"``（待发队列/后台事件穿插进
+        某条 assistant 回合、前端不另起独立气泡，故不计入 after_user_index）。
+        isMeta（附件/引用/task_event）两边都排除。见
+        tools.message_normalize._is_standalone_user_turn（同一口径的唯一来源）。"""
+        return _is_standalone_user_turn(message)
 
     def derive_title(self, message: dict) -> str:
         return title_from_user_message(message.get("content"))
