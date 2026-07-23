@@ -61,9 +61,12 @@ BAILIANPLAN_AUXILIARY_MODEL = "bailianplan/qwen3.6-flash"
 # 因为并非所有供应商都有可靠的视觉档；可用 FLOPS_READ_IMAGE_VISION_MODEL 覆盖。
 QWEN_VISION_MODEL = (os.getenv("FLOPS_READ_IMAGE_VISION_MODEL") or "dashscope/qwen-vl-max").strip()
 
-_SENSITIVE_REVIEW_MODEL = os.getenv("LITELLM_SAFETY_REVIEW_MODEL", "openrouter/qwen/qwen-plus")
+# 兜底不再走 OpenRouter：主模型供应商无专属分支时（如 kimicode），OpenRouter 断供/欠费
+# 会让安全审核/标题/读页整族静默失败（2026-07-23：402 Insufficient credits 全挂过）。
+# DashScope 直连 + 后台 key（与 vision 旁路同款恒定可用）。
+_SENSITIVE_REVIEW_MODEL = os.getenv("LITELLM_SAFETY_REVIEW_MODEL", "dashscope/qwen-turbo")
 _TITLE_AGENT_MODEL = os.getenv("LITELLM_TITLE_AGENT_MODEL", _SENSITIVE_REVIEW_MODEL)
-_WEB_READ_OPENROUTER_MODEL = os.getenv("LITELLM_WEB_READ_MODEL", "openrouter/google/gemini-2.0-flash-001")
+_WEB_READ_OPENROUTER_MODEL = os.getenv("LITELLM_WEB_READ_MODEL", "dashscope/qwen-plus")
 
 AuxiliaryPurpose = Literal["web_read", "title", "sensitive", "recall", "vision"]
 
@@ -347,7 +350,8 @@ __all__ = [
 ]
 
 
-_TEMPERATURE_LOCKED = re.compile(r"^(gpt-5|o\d($|[-.]))")
+# gpt-5*/o 系 + kimi k3 系（coding API 同样 "only 1 is allowed"）温度锁死
+_TEMPERATURE_LOCKED = re.compile(r"^(gpt-5|o\d($|[-.])|k3($|[-.]))")
 
 
 def temperature_kwargs(litellm_model: str, temperature: float) -> dict:
